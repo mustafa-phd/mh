@@ -533,23 +533,33 @@ impl HeaderMap {
     pub fn extend_from_headers(&mut self, buf: &[u8], headers: &[Header]) -> Result<(), SecureError> {
         self.extend_from_headers_with_flags(buf, headers, |_| false)
     }
+}
+struct RollbackGuard<'a> {
+    map: &'a mut HeaderMap,
+    snap: ExtendSnap,
+    armed: bool,
+}
+impl Drop for RollbackGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.map.rollback_extend(self.snap);
+        }
+    }
+}
+impl HeaderMap {
+    #[inline]
+    fn extend_guard(&mut self) -> RollbackGuard<'_> {
+        let snap = self.capture_snap();
+        RollbackGuard { map: self, snap, armed: true }
+    }
+}
+impl HeaderMap {
     #[doc = "Validates and appends parsed [`Header`] spans referencing `buf` atomically in a single pass, marking entries sensitive where `is_sensitive(index)` returns `true`."]
     pub fn extend_from_headers_with_flags(&mut self, buf: &[u8], headers: &[Header], mut is_sensitive: impl FnMut(usize) -> bool) -> Result<(), SecureError> {
         if headers.is_empty() {
             return Ok(());
         }
         if self.len == 0 {
-            struct EmptyExtendGuard<'a> {
-                map: &'a mut HeaderMap,
-                armed: bool,
-            }
-            impl Drop for EmptyExtendGuard<'_> {
-                fn drop(&mut self) {
-                    if self.armed {
-                        self.map.clear();
-                    }
-                }
-            }
             ensure!(headers.len() < SLOT_NONE as usize, SecureError::TooLarge);
             let (mut total_bytes, mut max_n, mut max_v) = (0u64, 0u32, 0u32);
             for h in headers {
@@ -560,7 +570,7 @@ impl HeaderMap {
             ensure!(total_bytes <= u32::MAX as u64, SecureError::TooLarge);
             self.buf.reserve(total_bytes as usize);
             self.entries.reserve(headers.len());
-            let mut guard = EmptyExtendGuard { map: self, armed: true };
+            let mut guard = self.extend_guard();
             let (mut has_us, mut has_up, mut sec_mask) = (false, false, 0u8);
             headers.iter().enumerate().try_for_each(|(i, h)| {
                 let (n, v, known, us) = Self::validate_hdr_span(buf, h)?;
@@ -599,21 +609,8 @@ impl HeaderMap {
             guard.armed = false;
             return Ok(());
         }
-        struct RollbackGuard<'a> {
-            map: &'a mut HeaderMap,
-            snap: ExtendSnap,
-            armed: bool,
-        }
-        impl Drop for RollbackGuard<'_> {
-            fn drop(&mut self) {
-                if self.armed {
-                    self.map.rollback_extend(self.snap);
-                }
-            }
-        }
-        let snap = self.capture_snap();
         self.entries.reserve(headers.len());
-        let mut guard = RollbackGuard { map: self, snap, armed: true };
+        let mut guard = self.extend_guard();
         headers.iter().enumerate().try_for_each(|(i, h)| {
             let (n, v, known, us) = Self::validate_hdr_span(buf, h)?;
             let map = &mut *guard.map;
@@ -629,6 +626,8 @@ impl HeaderMap {
         guard.armed = false;
         Ok(())
     }
+}
+impl HeaderMap {
     #[doc = "Returns the total number of header entries (including multi-value occurrences)."]
     #[inline(always)]
     pub const fn len(&self) -> usize {
@@ -1309,7 +1308,7 @@ impl HeaderMap {
             self.buf.truncate(buf_start);
             return Err(crate::TypedInsertError::Header(SecureError::MalformedHeaderValue));
         }
-        if self.buf.len() > u32::MAX as usize {
+        let existed = if self.buf.len() > u32::MAX as usize {
             let tail = self.buf.split_off(val_start);
             self.buf.truncate(buf_start);
             self.compact();
@@ -1321,24 +1320,22 @@ impl HeaderMap {
             if known.is_none() {
                 self.may_have_custom_uppercase |= has_ascii_upper(raw_name);
             }
-            let (existed, _) = self.push_validated(known, raw_name, &tail, replace, false);
-            if replace && existed {
-                self.maybe_compact();
+            self.push_validated(known, raw_name, &tail, replace, false).0
+        } else {
+            if self.free_head == SLOT_NONE && self.entries.len() >= SLOT_NONE as usize {
+                self.buf.truncate(buf_start);
+                return Err(crate::TypedInsertError::Header(SecureError::TooLarge));
             }
-            return Ok(existed);
-        }
-        if self.free_head == SLOT_NONE && self.entries.len() >= SLOT_NONE as usize {
-            self.buf.truncate(buf_start);
-            return Err(crate::TypedInsertError::Header(SecureError::TooLarge));
-        }
-        self.may_have_underscore |= has_us;
-        if known.is_none() {
-            self.may_have_custom_uppercase |= has_ascii_upper(raw_name);
-        }
-        let (loc, existed, known_id, tail) = self.prepare_chain(known, raw_name, replace);
-        let is_head = replace || !existed;
-        let idx = self.alloc_slot_spans(Span { off: buf_start as u32, len: raw_name.len() as u32 }, Span { off: val_start as u32, len: (self.buf.len() - val_start) as u32 }, is_head, known_id, false);
-        self.link_into_chain(loc, idx, tail, is_head);
+            self.may_have_underscore |= has_us;
+            if known.is_none() {
+                self.may_have_custom_uppercase |= has_ascii_upper(raw_name);
+            }
+            let (loc, existed, known_id, tail) = self.prepare_chain(known, raw_name, replace);
+            let is_head = replace || !existed;
+            let idx = self.alloc_slot_spans(Span { off: buf_start as u32, len: raw_name.len() as u32 }, Span { off: val_start as u32, len: (self.buf.len() - val_start) as u32 }, is_head, known_id, false);
+            self.link_into_chain(loc, idx, tail, is_head);
+            existed
+        };
         if replace && existed {
             self.maybe_compact();
         }
@@ -1402,12 +1399,7 @@ impl HeaderMap {
     #[doc = "Removes all entries matching `key` (ASCII case-insensitive), returning `true` if any were removed."]
     #[inline]
     pub fn remove<K: HeaderKey>(&mut self, key: K) -> bool {
-        let loc = if let Some(kh) = key.known() {
-            EntryLoc::Known(kh)
-        } else {
-            let Some(s) = self.find_custom_slot(key.as_bytes()) else { return false };
-            EntryLoc::Custom(s)
-        };
+        let Some(loc) = self.find_loc(key) else { return false };
         self.remove_loc(loc)
     }
     #[inline]
@@ -1479,25 +1471,12 @@ impl HeaderMap {
     }
     #[doc = "Validates and appends all `(name, value)` pairs from `iter` atomically (no mutation on error)."]
     pub fn try_extend<K: HeaderKey, V: AsRef<[u8]>>(&mut self, iter: impl IntoIterator<Item = (K, V)>) -> Result<(), SecureError> {
-        struct TryExtendGuard<'a> {
-            map: &'a mut HeaderMap,
-            snap: ExtendSnap,
-            armed: bool,
-        }
-        impl Drop for TryExtendGuard<'_> {
-            fn drop(&mut self) {
-                if self.armed {
-                    self.map.rollback_extend(self.snap);
-                }
-            }
-        }
-        let snap = self.capture_snap();
         let it = iter.into_iter();
         let (lower, _) = it.size_hint();
         if lower > 0 {
             self.reserve(lower);
         }
-        let mut guard = TryExtendGuard { map: self, snap, armed: true };
+        let mut guard = self.extend_guard();
         for (k, v) in it {
             guard.map.append(k, v)?;
         }

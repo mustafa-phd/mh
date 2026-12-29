@@ -1,3 +1,7 @@
+#[path = "common/enc.rs"]
+mod enc;
+
+use enc::enc_with;
 use marbhttp_header_secure::{
     altsvc::{encode_entries, AltSvc, AltSvcEntry, AltSvcError},
     csp::{encode_default_policy, ContentSecurityPolicy, ContentSecurityPolicyReportOnly, CspBuilder, CspDirective, CspError, CspHashAlgorithm, CspKeyword, CspSource},
@@ -9,8 +13,7 @@ use marbhttp_header_secure::{
 
 #[test]
 fn csp_directive_classification_and_parsing() {
-    assert_eq!(KnownHeader::COUNT, 70);
-    assert_eq!(core::mem::size_of::<HeaderIndex>(), 80);
+    assert_eq!((KnownHeader::COUNT, core::mem::size_of::<HeaderIndex>()), (70, 80));
 
     let all_dirs = [
         (b"base-uri".as_slice(), CspDirective::BaseUri),
@@ -44,38 +47,44 @@ fn csp_directive_classification_and_parsing() {
         (b"worker-src", CspDirective::WorkerSrc),
     ];
     for (wire, dir) in all_dirs {
-        assert_eq!(CspDirective::from_bytes(wire), Some(dir));
-        assert_eq!(dir.as_bytes(), wire);
+        assert_eq!((CspDirective::from_bytes(wire), dir.as_bytes()), (Some(dir), wire));
     }
-    assert_eq!(CspDirective::from_bytes(b"SCRIPT-SRC"), Some(CspDirective::ScriptSrc));
-    assert_eq!(CspDirective::from_bytes(b"x-custom-dir"), None);
+    assert_eq!((CspDirective::from_bytes(b"SCRIPT-SRC"), CspDirective::from_bytes(b"x-custom-dir")), (Some(CspDirective::ScriptSrc), None));
 
     // First-directive-wins & multi-policy comma list
     let csp = ContentSecurityPolicy::parse(b"default-src 'self'; script-src 'none'; script-src 'unsafe-inline'; ; upgrade-insecure-requests, img-src https: data:").unwrap();
-    assert_eq!(csp.get(CspDirective::ScriptSrc).unwrap().value, b"'none'");
-    assert_eq!(csp.get_name(b"DEFAULT-SRC").unwrap().value, b"'self'");
-    assert_eq!(csp.get(CspDirective::UpgradeInsecureRequests).unwrap().value, b"");
     let mut policies = csp.policies();
-    let p1 = policies.next().unwrap();
-    let p2 = policies.next().unwrap();
-    assert!(policies.next().is_none());
-    assert_eq!(p1.get(CspDirective::DefaultSrc).unwrap().value, b"'self'");
-    assert_eq!(p2.get(CspDirective::ImgSrc).unwrap().sources().count(), 2);
+    let (p1, p2) = (policies.next().unwrap(), policies.next().unwrap());
+    assert_eq!(
+        (
+            csp.get(CspDirective::ScriptSrc).unwrap().value,
+            csp.get_name(b"DEFAULT-SRC").unwrap().value,
+            csp.get(CspDirective::UpgradeInsecureRequests).unwrap().value,
+            policies.next().is_none(),
+            p1.get(CspDirective::DefaultSrc).unwrap().value,
+            p2.get(CspDirective::ImgSrc).unwrap().sources().count(),
+        ),
+        (b"'none'".as_slice(), b"'self'".as_slice(), b"".as_slice(), true, b"'self'".as_slice(), 2)
+    );
 
     // Report-Only wrapper
     let ro = ContentSecurityPolicyReportOnly::decode(b"default-src 'none'; report-to csp-endpoint").unwrap();
-    assert_eq!(ContentSecurityPolicy::NAME, TypedHeaderName::Custom(b"content-security-policy"));
-    assert_eq!(ContentSecurityPolicyReportOnly::NAME, TypedHeaderName::Custom(b"content-security-policy-report-only"));
-    assert_eq!(ro.get(CspDirective::ReportTo).unwrap().value, b"csp-endpoint");
+    assert_eq!(
+        (ContentSecurityPolicy::NAME, ContentSecurityPolicyReportOnly::NAME, ro.get(CspDirective::ReportTo).unwrap().value),
+        (TypedHeaderName::Custom(b"content-security-policy"), TypedHeaderName::Custom(b"content-security-policy-report-only"), b"csp-endpoint".as_slice())
+    );
 
-    // Rejections
-    assert_eq!(ContentSecurityPolicy::parse(b""), Err(CspError::Empty));
-    assert_eq!(ContentSecurityPolicy::parse(b"   ;  "), Err(CspError::Empty));
-    assert_eq!(ContentSecurityPolicy::parse(b"default-src 'self', "), Err(CspError::Empty));
-    assert_eq!(ContentSecurityPolicy::parse(b"default-src 'self'\r\nX-Evil: 1"), Err(CspError::InvalidControlByte));
-    assert_eq!(ContentSecurityPolicy::parse(b"default-src 'self'\0"), Err(CspError::InvalidControlByte));
-    assert_eq!(ContentSecurityPolicy::parse(b"default-src \x80"), Err(CspError::InvalidControlByte));
-    assert_eq!(ContentSecurityPolicy::parse(b"bad_name 'self'"), Err(CspError::InvalidDirectiveName));
+    for (raw, err) in [
+        (b"".as_slice(), CspError::Empty),
+        (b"   ;  ", CspError::Empty),
+        (b"default-src 'self', ", CspError::Empty),
+        (b"default-src 'self'\r\nX-Evil: 1", CspError::InvalidControlByte),
+        (b"default-src 'self'\0", CspError::InvalidControlByte),
+        (b"default-src \x80", CspError::InvalidControlByte),
+        (b"bad_name 'self'", CspError::InvalidDirectiveName),
+    ] {
+        assert_eq!(ContentSecurityPolicy::parse(raw), Err(err));
+    }
 }
 
 #[test]
@@ -89,180 +98,147 @@ fn csp_builder_injection_guards_and_atomicity() {
     b.flag(CspDirective::UpgradeInsecureRequests).unwrap();
     let written = b.finish().unwrap();
     let parsed = ContentSecurityPolicy::parse(&sink.as_slice()[..written]).unwrap();
-    assert_eq!(parsed.get(CspDirective::DefaultSrc).unwrap().value, b"'self'");
-    assert_eq!(parsed.get(CspDirective::ScriptSrc).unwrap().value, b"'strict-dynamic' 'nonce-YWJjZGVmMTIzNDU2'");
+    assert_eq!((parsed.get(CspDirective::DefaultSrc).unwrap().value, parsed.get(CspDirective::ScriptSrc).unwrap().value), (b"'self'".as_slice(), b"'strict-dynamic' 'nonce-YWJjZGVmMTIzNDU2'".as_slice()));
 
     // Injection attempts must fail and leave sink untouched
     let before = sink.len();
     {
         let mut b2 = CspBuilder::new(&mut sink);
         assert_eq!(b2.directive_name(b"bad;name", &[CspKeyword::Self_.into()]).unwrap_err(), CspError::InvalidDirectiveName);
-        assert_eq!(b2.directive(CspDirective::ImgSrc, &[CspSource::Raw(b"https:; script-src 'unsafe-inline'")]).unwrap_err(), CspError::InvalidSource);
-        assert_eq!(b2.directive(CspDirective::ImgSrc, &[CspSource::Raw(b"https:, evil")]).unwrap_err(), CspError::InvalidSource);
-        assert_eq!(b2.directive(CspDirective::ImgSrc, &[CspSource::Raw(b"https:\r\nX-Inject: 1")]).unwrap_err(), CspError::InvalidControlByte);
-        assert_eq!(b2.directive_nonce(CspDirective::ScriptSrc, &[], b"abc;def").unwrap_err(), CspError::InvalidSource);
-        assert_eq!(b2.directive_nonce(CspDirective::ScriptSrc, &[], b"abc\ndef").unwrap_err(), CspError::InvalidControlByte);
+        for (raw, err) in [(b"https:; script-src 'unsafe-inline'".as_slice(), CspError::InvalidSource), (b"https:, evil", CspError::InvalidSource), (b"https:\r\nX-Inject: 1", CspError::InvalidControlByte)] {
+            assert_eq!(b2.directive(CspDirective::ImgSrc, &[CspSource::Raw(raw)]).unwrap_err(), err);
+        }
+        for (nonce, err) in [(b"abc;def".as_slice(), CspError::InvalidSource), (b"abc\ndef", CspError::InvalidControlByte)] {
+            assert_eq!(b2.directive_nonce(CspDirective::ScriptSrc, &[], nonce).unwrap_err(), err);
+        }
     }
     assert_eq!(sink.len(), before);
 
-    // Overflow atomicity
+    // Overflow atomicity & default helmet-compatible strict policy
     let mut tiny = [0u8; 8];
     let mut tsink = SliceSink::new(&mut tiny);
-    assert_eq!(encode_default_policy(&mut tsink), Err(CspError::Overflow));
-    assert_eq!(tsink.len(), 0);
+    assert_eq!((encode_default_policy(&mut tsink), tsink.len()), (Err(CspError::Overflow), 0));
 
-    // Default helmet-compatible strict policy
-    let mut def_buf = [0u8; 320];
-    let mut dsink = SliceSink::new(&mut def_buf);
-    let n = encode_default_policy(&mut dsink).unwrap();
-    let def_csp = ContentSecurityPolicy::parse(&dsink.as_slice()[..n]).unwrap();
-    assert_eq!(def_csp.get(CspDirective::ObjectSrc).unwrap().value, b"'none'");
-    assert_eq!(def_csp.get(CspDirective::FrameAncestors).unwrap().value, b"'self'");
+    let def_wire = enc_with(320, |s| encode_default_policy(s));
+    let def_csp = ContentSecurityPolicy::parse(&def_wire).unwrap();
+    assert_eq!((def_csp.get(CspDirective::ObjectSrc).unwrap().value, def_csp.get(CspDirective::FrameAncestors).unwrap().value), (b"'none'".as_slice(), b"'self'".as_slice()));
 }
 
 #[test]
 fn altsvc_rfc7838_parse_encode_and_typed_header() {
     assert_eq!(AltSvc::NAME, TypedHeaderName::Known(KnownHeader::AltSvc));
-
     let clear = AltSvc::parse(b" clear ").unwrap();
-    assert!(clear.is_clear());
-    assert!(clear.iter().next().is_none());
+    assert!(clear.is_clear() && clear.iter().next().is_none());
 
     let multi = AltSvc::parse(b"h3=\":443\"; ma=2592000; persist=1, h3-29=\"alt.example.com:8443\"; ma=3600, h2=\"[::1]:443\"; foo=\"bar\"").unwrap();
     assert!(!multi.is_clear());
     let mut it = multi.iter();
-    let e0 = it.next().unwrap();
-    assert_eq!((e0.protocol_id, e0.host, e0.port, e0.max_age, e0.persist), (b"h3".as_slice(), None, 443, Some(2_592_000), true));
-    let e1 = it.next().unwrap();
-    assert_eq!((e1.protocol_id, e1.host, e1.port, e1.max_age, e1.persist), (b"h3-29".as_slice(), Some(b"alt.example.com".as_slice()), 8443, Some(3600), false));
-    let e2 = it.next().unwrap();
-    assert_eq!((e2.protocol_id, e2.host, e2.port, e2.max_age, e2.persist), (b"h2".as_slice(), Some(b"[::1]".as_slice()), 443, None, false));
+    for exp in [(b"h3".as_slice(), None, 443, Some(2_592_000), true), (b"h3-29", Some(b"alt.example.com".as_slice()), 8443, Some(3600), false), (b"h2", Some(b"[::1]".as_slice()), 443, None, false)] {
+        let e = it.next().unwrap();
+        assert_eq!((e.protocol_id, e.host, e.port, e.max_age, e.persist), exp);
+    }
     assert!(it.next().is_none());
 
     // Encode + round-trip + overflow atomicity
-    let mut buf = [0u8; 128];
-    let mut sink = SliceSink::new(&mut buf);
     let entries = [AltSvcEntry::new(b"h3", None, 443).with_max_age(86_400).with_persist(true), AltSvcEntry::new(b"h2", Some(b"cdn.example.com"), 8443)];
-    encode_entries(&entries, &mut sink).unwrap();
-    assert_eq!(sink.as_slice(), b"h3=\":443\"; ma=86400; persist=1, h2=\"cdn.example.com:8443\"");
-    assert!(AltSvc::parse(sink.as_slice()).is_ok());
+    let wire = enc_with(128, |s| encode_entries(&entries, s));
+    assert_eq!(wire, b"h3=\":443\"; ma=86400; persist=1, h2=\"cdn.example.com:8443\"");
+    assert!(AltSvc::parse(&wire).is_ok());
 
     let mut tiny = [0u8; 6];
     let mut tsink = SliceSink::new(&mut tiny);
-    assert_eq!(encode_entries(&entries, &mut tsink), Err(AltSvcError::Overflow));
-    assert_eq!(tsink.len(), 0);
+    assert_eq!((encode_entries(&entries, &mut tsink), tsink.len()), (Err(AltSvcError::Overflow), 0));
 
-    // Rejections
-    assert_eq!(AltSvc::parse(b""), Err(AltSvcError::Empty));
-    assert_eq!(AltSvc::parse(b"CLEAR"), Err(AltSvcError::InvalidSyntax));
-    assert_eq!(AltSvc::parse(b"h3=:443"), Err(AltSvcError::InvalidAuthority));
-    assert_eq!(AltSvc::parse(b"h3=\"example.com\""), Err(AltSvcError::InvalidAuthority));
-    assert_eq!(AltSvc::parse(b"h3=\":99999\""), Err(AltSvcError::InvalidAuthority));
-    assert_eq!(AltSvc::parse(b"h3=\":443\"; ma=abc"), Err(AltSvcError::InvalidParameter));
-    assert_eq!(AltSvc::parse(b"h3=\":443\","), Err(AltSvcError::InvalidSyntax));
+    for (raw, err) in [
+        (b"".as_slice(), AltSvcError::Empty),
+        (b"CLEAR", AltSvcError::InvalidSyntax),
+        (b"h3=:443", AltSvcError::InvalidAuthority),
+        (b"h3=\"example.com\"", AltSvcError::InvalidAuthority),
+        (b"h3=\":99999\"", AltSvcError::InvalidAuthority),
+        (b"h3=\":443\"; ma=abc", AltSvcError::InvalidParameter),
+        (b"h3=\":443\",", AltSvcError::InvalidSyntax),
+    ] {
+        assert_eq!(AltSvc::parse(raw), Err(err));
+    }
 
     // O(1) HeaderIndex lookup via KnownHeader::AltSvc
     let raw = b"Alt-Svc: h3=\":443\"; ma=60\r\n";
     let hdrs = [Header { name: Span { off: 0, len: 7 }, value: Span { off: 9, len: 16 } }];
-    let idx = HeaderIndex::from_headers(raw, &hdrs);
-    let parsed = idx.typed_try_get::<AltSvc>(raw, &hdrs).unwrap().unwrap();
+    let parsed = HeaderIndex::from_headers(raw, &hdrs).typed_try_get::<AltSvc>(raw, &hdrs).unwrap().unwrap();
     assert_eq!(parsed.iter().next().unwrap().port, 443);
 }
 
 #[test]
 fn digest_rfc9530_parse_encode_and_validation() {
-    assert_eq!(ContentDigest::NAME, TypedHeaderName::Custom(b"content-digest"));
-    assert_eq!(ReprDigest::NAME, TypedHeaderName::Custom(b"repr-digest"));
-    assert_eq!(WantContentDigest::NAME, TypedHeaderName::Custom(b"want-content-digest"));
-    assert_eq!(WantReprDigest::NAME, TypedHeaderName::Custom(b"want-repr-digest"));
+    assert_eq!(
+        (ContentDigest::NAME, ReprDigest::NAME, WantContentDigest::NAME, WantReprDigest::NAME),
+        (TypedHeaderName::Custom(b"content-digest"), TypedHeaderName::Custom(b"repr-digest"), TypedHeaderName::Custom(b"want-content-digest"), TypedHeaderName::Custom(b"want-repr-digest"))
+    );
 
     let cd = ContentDigest::parse(b"sha-256=:X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=:, sha-512=:WZDPaVn/7XgHaAy8pmojAkGWoRx2UFChF41A2svX+TaPm+AbwAgBWnrIiYllu7BNNyealdVLvRwEmTHWXvJwew==:").unwrap();
-    assert_eq!(cd.get(b"sha-256"), Some(b"X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=".as_slice()));
-    assert_eq!(cd.iter().count(), 2);
-
     let rd = ReprDigest::parse(b"sha-256=:AAAA:, sha-256=:BBBB:").unwrap();
-    assert_eq!(rd.get(b"sha-256"), Some(b"BBBB".as_slice()));
-
     let wcd = WantContentDigest::parse(b"sha-512=3, sha-256=10, md5=0").unwrap();
-    assert_eq!((wcd.get(b"sha-512"), wcd.get(b"sha-256"), wcd.get(b"md5")), (Some(3), Some(10), Some(0)));
     let wrd = WantReprDigest::parse(b"sha-256=5").unwrap();
-    assert_eq!(wrd.get(b"sha-256"), Some(5));
+    assert_eq!(
+        (cd.get(b"sha-256"), cd.iter().count(), rd.get(b"sha-256"), wcd.get(b"sha-512"), wcd.get(b"sha-256"), wcd.get(b"md5"), wrd.get(b"sha-256")),
+        (Some(b"X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=".as_slice()), 2, Some(b"BBBB".as_slice()), Some(3), Some(10), Some(0), Some(5))
+    );
 
-    // Rejections
-    assert_eq!(ContentDigest::parse(b""), Err(DigestError::Empty));
-    assert_eq!(ContentDigest::parse(b"sha-256=\"not-a-byte-seq\""), Err(DigestError::InvalidDigestValue));
-    assert_eq!(ContentDigest::parse(b"sha-256=(:AAAA:)"), Err(DigestError::InvalidDigestValue));
-    assert_eq!(WantContentDigest::parse(b""), Err(DigestError::Empty));
-    assert_eq!(WantContentDigest::parse(b"sha-256=11"), Err(DigestError::InvalidPreference));
-    assert_eq!(WantContentDigest::parse(b"sha-256=-1"), Err(DigestError::InvalidPreference));
-    assert_eq!(WantContentDigest::parse(b"sha-256=:AAAA:"), Err(DigestError::InvalidPreference));
+    for (raw, err) in [(b"".as_slice(), DigestError::Empty), (b"sha-256=\"not-a-byte-seq\"", DigestError::InvalidDigestValue), (b"sha-256=(:AAAA:)", DigestError::InvalidDigestValue)] {
+        assert_eq!(ContentDigest::parse(raw), Err(err));
+    }
+    for (raw, err) in [(b"".as_slice(), DigestError::Empty), (b"sha-256=11", DigestError::InvalidPreference), (b"sha-256=-1", DigestError::InvalidPreference), (b"sha-256=:AAAA:", DigestError::InvalidPreference)] {
+        assert_eq!(WantContentDigest::parse(raw), Err(err));
+    }
 
     // Encode + overflow rollback
-    let mut buf = [0u8; 128];
-    let mut sink = SliceSink::new(&mut buf);
-    encode_digests(&[DigestEntry { algorithm: b"sha-256", value: b"AAAA" }], &mut sink).unwrap();
-    assert_eq!(sink.as_slice(), b"sha-256=:AAAA:");
-
+    assert_eq!(enc_with(128, |s| encode_digests(&[DigestEntry { algorithm: b"sha-256", value: b"AAAA" }], s)), b"sha-256=:AAAA:");
     let mut wbuf = [0u8; 64];
     let mut wsink = SliceSink::new(&mut wbuf);
     encode_want_digests(&[DigestPreference { algorithm: b"sha-256", weight: 10 }, DigestPreference { algorithm: b"sha-512", weight: 3 }], &mut wsink).unwrap();
     assert_eq!(wsink.as_slice(), b"sha-256=10, sha-512=3");
-    assert_eq!(encode_want_digests(&[DigestPreference { algorithm: b"sha-256", weight: 11 }], &mut wsink), Err(DigestError::InvalidPreference));
-    assert_eq!(wsink.as_slice(), b"sha-256=10, sha-512=3");
+    assert_eq!((encode_want_digests(&[DigestPreference { algorithm: b"sha-256", weight: 11 }], &mut wsink), wsink.as_slice()), (Err(DigestError::InvalidPreference), b"sha-256=10, sha-512=3".as_slice()));
 }
 
 #[test]
 fn trace_context_w3c_parse_combine_and_encode() {
-    assert_eq!(Traceparent::NAME, TypedHeaderName::Custom(b"traceparent"));
-    assert_eq!(Tracestate::NAME, TypedHeaderName::Custom(b"tracestate"));
+    assert_eq!((Traceparent::NAME, Tracestate::NAME), (TypedHeaderName::Custom(b"traceparent"), TypedHeaderName::Custom(b"tracestate")));
 
     let raw = b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
     let tp = Traceparent::parse(raw).unwrap();
-    assert_eq!(tp.version, 0);
-    assert!(tp.is_sampled());
     let mut fixed = [0u8; 55];
-    assert_eq!(tp.format_into(&mut fixed), raw);
     let updated = tp.with_parent_id([1, 2, 3, 4, 5, 6, 7, 8]).with_sampled(false);
-    assert!(!updated.is_sampled());
-    let mut buf = [0u8; 64];
-    let mut sink = SliceSink::new(&mut buf);
-    updated.encode(&mut sink).unwrap();
-    assert_eq!(sink.as_slice(), b"00-4bf92f3577b34da6a3ce929d0e0e4736-0102030405060708-00");
+    assert_eq!((tp.version, tp.is_sampled(), tp.format_into(&mut fixed), updated.is_sampled()), (0, true, raw.as_slice(), false));
+    assert_eq!(enc_with(64, |s| updated.encode(s)), b"00-4bf92f3577b34da6a3ce929d0e0e4736-0102030405060708-00");
+    assert_eq!(Traceparent::parse(b"01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra").unwrap().version, 1);
 
-    // Future version with trailing extension allowed
-    let tp_v1 = Traceparent::parse(b"01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra").unwrap();
-    assert_eq!(tp_v1.version, 1);
-
-    // Rejections: version ff, zero trace-id, zero parent-id, uppercase hex, wrong len
-    assert_eq!(Traceparent::parse(b"ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"), Err(TraceContextError::UnsupportedVersion));
-    assert_eq!(Traceparent::parse(b"00-00000000000000000000000000000000-00f067aa0ba902b7-01"), Err(TraceContextError::ZeroTraceId));
-    assert_eq!(Traceparent::parse(b"00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01"), Err(TraceContextError::ZeroParentId));
-    assert_eq!(Traceparent::parse(b"00-4BF92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"), Err(TraceContextError::InvalidHex));
-    assert_eq!(Traceparent::parse(b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra"), Err(TraceContextError::InvalidLength));
-    assert_eq!(Traceparent::parse(b"00-short"), Err(TraceContextError::InvalidLength));
+    for (bad, err) in [
+        (b"ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".as_slice(), TraceContextError::UnsupportedVersion),
+        (b"00-00000000000000000000000000000000-00f067aa0ba902b7-01", TraceContextError::ZeroTraceId),
+        (b"00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01", TraceContextError::ZeroParentId),
+        (b"00-4BF92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", TraceContextError::InvalidHex),
+        (b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra", TraceContextError::InvalidLength),
+        (b"00-short", TraceContextError::InvalidLength),
+    ] {
+        assert_eq!(Traceparent::parse(bad), Err(err));
+    }
 
     // Tracestate parsing, multi-tenant keys, and RFC 9110 §5.3 multi-header combination
     let combined = decode_combined::<Tracestate>([b"rojo=00f067aa0ba902b7, tenant1@vendor=v1".as_slice(), b"congo=t61rcWkgMzE"].into_iter()).unwrap().unwrap();
-    assert_eq!(combined.len(), 3);
-    assert_eq!(combined.get(b"rojo"), Some(b"00f067aa0ba902b7".as_slice()));
-    assert_eq!(combined.get(b"tenant1@vendor"), Some(b"v1".as_slice()));
-    assert_eq!(combined.get(b"congo"), Some(b"t61rcWkgMzE".as_slice()));
-
-    let mut ts_buf = [0u8; 128];
-    let mut ts_sink = SliceSink::new(&mut ts_buf);
-    combined.encode(&mut ts_sink).unwrap();
-    assert_eq!(ts_sink.as_slice(), b"rojo=00f067aa0ba902b7,tenant1@vendor=v1,congo=t61rcWkgMzE");
+    assert_eq!(
+        (combined.len(), combined.get(b"rojo"), combined.get(b"tenant1@vendor"), combined.get(b"congo"), enc_with(128, |s| combined.encode(s)).as_slice()),
+        (3, Some(b"00f067aa0ba902b7".as_slice()), Some(b"v1".as_slice()), Some(b"t61rcWkgMzE".as_slice()), b"rojo=00f067aa0ba902b7,tenant1@vendor=v1,congo=t61rcWkgMzE".as_slice())
+    );
 
     // Duplicate key across combined headers rolls back cleanly
     let mut ts = Tracestate::parse(b"rojo=1").unwrap();
-    assert_eq!(ts.append_header(b"congo=2, rojo=3"), Err(TraceContextError::DuplicateKey));
-    assert_eq!(ts.len(), 1);
+    assert_eq!((ts.append_header(b"congo=2, rojo=3"), ts.len()), (Err(TraceContextError::DuplicateKey), 1));
 
-    // Invalid keys/values and >32 members
-    assert_eq!(Tracestate::parse(b"UPPER=1"), Err(TraceContextError::InvalidKey));
-    assert_eq!(Tracestate::parse(b"key=bad=val"), Err(TraceContextError::InvalidValue));
-    assert_eq!(Tracestate::parse(b"key=bad\tval"), Err(TraceContextError::InvalidValue));
-    assert_eq!(Tracestate::parse(b"key="), Err(TraceContextError::InvalidValue));
+    for (bad, err) in
+        [(b"UPPER=1".as_slice(), TraceContextError::InvalidKey), (b"key=bad=val", TraceContextError::InvalidValue), (b"key=bad\tval", TraceContextError::InvalidValue), (b"key=", TraceContextError::InvalidValue)]
+    {
+        assert_eq!(Tracestate::parse(bad), Err(err));
+    }
     assert_eq!(Tracestate::parse(b"key=ok ").unwrap().get(b"key"), Some(b"ok".as_slice()));
     let mut full = Tracestate::empty();
     let keys: [&[u8]; 33] = [
@@ -296,11 +272,10 @@ fn csp_altsvc_digest_trace_context_header_map_integration() {
     map.typed_insert(&ts).unwrap();
     map.append(b"tracestate", b"congo=2").unwrap();
 
-    assert_eq!(map.typed_try_get::<ContentSecurityPolicy>(), Ok(Some(csp)));
-    assert_eq!(map.typed_try_get::<ContentSecurityPolicyReportOnly>(), Ok(Some(ro)));
-    assert_eq!(map.typed_try_get::<AltSvc>(), Ok(Some(alt)));
-    assert_eq!(map.typed_try_get::<ContentDigest>(), Ok(Some(cd)));
-    assert_eq!(map.typed_try_get::<Traceparent>(), Ok(Some(tp)));
+    assert_eq!(
+        (map.typed_try_get::<ContentSecurityPolicy>(), map.typed_try_get::<ContentSecurityPolicyReportOnly>(), map.typed_try_get::<AltSvc>(), map.typed_try_get::<ContentDigest>(), map.typed_try_get::<Traceparent>(),),
+        (Ok(Some(csp)), Ok(Some(ro)), Ok(Some(alt)), Ok(Some(cd)), Ok(Some(tp)))
+    );
     let combined_ts = map.typed_get_combined::<Tracestate>().unwrap().unwrap();
     assert_eq!((combined_ts.get(b"rojo"), combined_ts.get(b"congo")), (Some(b"1".as_slice()), Some(b"2".as_slice())));
 }

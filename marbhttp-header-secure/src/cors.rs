@@ -1144,14 +1144,17 @@ impl<'a> CorsPolicy<'a> {
         }
     }
     #[inline]
+    fn bloom_list_contains(list: &[&[u8]], key: &[u8], bloom: u64, seed: u64) -> bool {
+        let bits = bloom_bits_ci(key, seed);
+        (bloom & bits) == bits && list.iter().any(|a| crate::eq_ascii_ci_fast(key, a))
+    }
+    #[inline]
     fn origin_list_contains(&self, list: &[&[u8]], trimmed: &[u8]) -> bool {
-        let bits = bloom_bits_ci(trimmed, self.origin_seed);
-        (self.origin_bloom & bits) == bits && list.iter().any(|a| crate::eq_ascii_ci_fast(trimmed, a))
+        Self::bloom_list_contains(list, trimmed, self.origin_bloom, self.origin_seed)
     }
     #[inline]
     fn custom_header_allowed(&self, h: &[u8]) -> bool {
-        let bits = bloom_bits_ci(h, self.header_seed);
-        (self.allowed_custom_bloom & bits) == bits && self.allowed_headers.iter().any(|a| crate::eq_ascii_ci_fast(h, a))
+        Self::bloom_list_contains(self.allowed_headers, h, self.allowed_custom_bloom, self.header_seed)
     }
     #[inline]
     fn resolve_origin_with<'b>(&self, origin: Option<&'b [u8]>, origin_contains: impl FnOnce(&[&[u8]], &[u8]) -> bool) -> Result<(AccessControlAllowOrigin<'b>, bool), CorsRejectReason> {

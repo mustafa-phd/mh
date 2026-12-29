@@ -13,29 +13,21 @@
 //! ```
 
 use crate::{
-    _swar::{find_byte_from_swar, scan_quoted_end, word_has_mask},
-    doc_enum, ensure, eq_ascii_ci_fast, impl_error_display, is_tchar, read_le_u64, scan_quoted_checked, scan_tchar_end,
+    _swar::{find_byte_from_swar, scan_comma_outside_quotes, scan_quoted_end, word_has_mask},
+    doc_err_enum, ensure, eq_ascii_ci_fast, is_tchar, read_le_u64, scan_quoted_checked, scan_tchar_end,
     sink::write_atomic,
-    skip_ows, skip_ows_comma as skip_ows_commas, trim_ows, ByteSink, SinkOverflow,
+    skip_ows, skip_ows_comma as skip_ows_commas, trim_ows, write_quoted_escaped, ByteSink, SinkOverflow,
 };
 
-doc_enum! { /// Error returned when parsing or encoding an RFC 8288 `Link` header value.
+doc_err_enum! { /// Error returned when parsing or encoding an RFC 8288 `Link` header value.
 #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum LinkError {
-    Empty => "`Link` header value was empty.";
-    MissingOpenAngle => "`Link` entry was missing the opening `<` URI-reference delimiter.";
-    MissingCloseAngle => "`Link` target URI-reference was missing the closing `>`.";
-    InvalidTarget => "`Link` target URI-reference was empty or contained forbidden bytes.";
-    InvalidParameter => "`Link` parameter violated RFC 8288 `link-param` syntax.";
-    Overflow => "Destination [`ByteSink`] overflowed.";
+    Empty => "`Link` header value was empty.", "empty Link header value";
+    MissingOpenAngle => "`Link` entry was missing the opening `<` URI-reference delimiter.", "missing '<' in Link header";
+    MissingCloseAngle => "`Link` target URI-reference was missing the closing `>`.", "missing '>' in Link header";
+    InvalidTarget => "`Link` target URI-reference was empty or contained forbidden bytes.", "invalid Link target URI-reference";
+    InvalidParameter => "`Link` parameter violated RFC 8288 `link-param` syntax.", "invalid Link parameter";
+    Overflow => "Destination [`ByteSink`] overflowed.", "Link sink overflow";
 } }
-impl_error_display!(LinkError {
-    Empty => "empty Link header value",
-    MissingOpenAngle => "missing '<' in Link header",
-    MissingCloseAngle => "missing '>' in Link header",
-    InvalidTarget => "invalid Link target URI-reference",
-    InvalidParameter => "invalid Link parameter",
-    Overflow => "Link sink overflow",
-});
 impl From<SinkOverflow> for LinkError {
     #[inline(always)]
     fn from(_: SinkOverflow) -> Self {
@@ -230,26 +222,7 @@ fn scan_link_value<const VALIDATE: bool>(b: &[u8], mut i: usize) -> Result<(Link
         }
         ensure!(i >= len || b[i] == b',', LinkError::InvalidParameter);
     } else {
-        while i < len {
-            let mut k = i;
-            while k + 8 <= len {
-                let w = read_le_u64(b, k);
-                let m = word_has_mask(w, b',') | word_has_mask(w, b'"');
-                if m != 0 {
-                    k += (m.trailing_zeros() as usize) >> 3;
-                    break;
-                }
-                k += 8;
-            }
-            while k < len && b[k] != b',' && b[k] != b'"' {
-                k += 1;
-            }
-            i = k;
-            if i >= len || b[i] == b',' {
-                break;
-            }
-            i = scan_quoted_end(b, i + 1).ok_or(LinkError::InvalidParameter)? + 1;
-        }
+        i = scan_comma_outside_quotes(b, i).ok_or(LinkError::InvalidParameter)?;
     }
     Ok((LinkValue { target, params: &b[ps..i] }, i))
 }
@@ -262,27 +235,7 @@ fn write_param(name: &[u8], value: &[u8], out: &mut dyn ByteSink) -> Result<(), 
     if !value.is_empty() && is_tchar(value) {
         out.try_extend_from_slice(value)?;
     } else {
-        out.try_push(b'"')?;
-        let (len, mut start, mut i) = (value.len(), 0usize, 0usize);
-        while i < len {
-            let ch = value[i];
-            if (ch < 0x20 && ch != b'\t') || ch == 0x7f {
-                return Err(LinkError::InvalidParameter);
-            }
-            if matches!(ch, b'"' | b'\\') {
-                if i > start {
-                    out.try_extend_from_slice(&value[start..i])?;
-                }
-                out.try_push(b'\\')?;
-                out.try_push(ch)?;
-                start = i + 1;
-            }
-            i += 1;
-        }
-        if start < len {
-            out.try_extend_from_slice(&value[start..len])?;
-        }
-        out.try_push(b'"')?;
+        write_quoted_escaped(value, |ch| (ch < 0x20 && ch != b'\t') || ch == 0x7f, LinkError::InvalidParameter, out)?;
     }
     Ok(())
 }

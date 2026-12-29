@@ -294,11 +294,10 @@ fn auth_credentials_basic_ct_and_challenges() {
         assert_eq!(AuthScheme::parse(raw).unwrap(), exp);
     }
     assert_eq!((AuthScheme::parse(b""), AuthScheme::parse(b"bad scheme"), parse_authorization(b"\"bad\" tok")), (Err(AuthError::InvalidScheme), Err(AuthError::InvalidScheme), Err(AuthError::InvalidScheme)));
-    let (mut wire, mut dec) = ([0u8; 128], [0u8; 128]);
+    let mut dec = [0u8; 128];
     for &(user, pass) in &[(b"Aladdin".as_slice(), b"open sesame".as_slice()), (b"alice", b""), (b"bob", b"p:a:s:s"), (b"", b"secret")] {
-        let mut sink = SliceSink::new(&mut wire);
-        encode_basic(user, pass, &mut sink).unwrap();
-        let creds = parse_authorization(sink.as_slice()).unwrap();
+        let wire = enc_with(128, |s| encode_basic(user, pass, s));
+        let creds = parse_authorization(&wire).unwrap();
         let dbg = format!("{creds:?}");
         assert!(dbg.contains("<redacted>") && !dbg.contains("open sesame") && !dbg.contains("secret") && !dbg.contains("QWxh"));
         let Credentials::Basic(b64) = creds else { panic!("expected Basic") };
@@ -316,10 +315,10 @@ fn auth_credentials_basic_ct_and_challenges() {
     ] {
         assert_eq!(decode_basic_into(b64, &mut dec), Err(err));
     }
+    let (mut wire, mut tiny) = ([0u8; 128], [0u8; 4]);
     assert_eq!((encode_basic(b"a:b", b"c", &mut SliceSink::new(&mut wire)), encode_basic(b"a", b"b\r\nc", &mut SliceSink::new(&mut wire))), (Err(AuthError::InvalidSyntax), Err(AuthError::InvalidControlByte)));
-    let (mut sink, mut tiny) = (SliceSink::new(&mut wire), [0u8; 4]);
-    encode_bearer(b"eyJhbGciOiJIUzI1NiJ9.payload.sig==", &mut sink).unwrap();
-    let (bcred, mut tsink) = (parse_authorization(sink.as_slice()).unwrap(), SliceSink::new(&mut tiny));
+    let bwire = enc_with(128, |s| encode_bearer(b"eyJhbGciOiJIUzI1NiJ9.payload.sig==", s));
+    let (bcred, mut tsink) = (parse_authorization(&bwire).unwrap(), SliceSink::new(&mut tiny));
     assert!(
         matches!(bcred, Credentials::Bearer(b"eyJhbGciOiJIUzI1NiJ9.payload.sig=="))
             && !format!("{bcred:?}").contains("eyJhbGci")
@@ -559,8 +558,8 @@ fn forwarded_xff_via_swar_and_round_trip() {
         (append_forwarded(Some(b"for=192.0.2.1;x=\"\x80\""), &el, &mut out), out.is_empty(), append_via(Some(b"1.1 proxy (\x80)"), &hop, &mut out), out.is_empty()),
         (Err(ForwardedError::InvalidSyntax), true, Err(ForwardedError::InvalidVia), true)
     );
-    append_via(Some(b"1.1 edge-a.example.com:8080, 1.1 pseudonym_01"), &hop, &mut out).unwrap();
-    let via_hops: Vec<_> = parse_via(out.as_slice()).map(Result::unwrap).collect();
+    let via_wire = enc_with(256, |s| append_via(Some(b"1.1 edge-a.example.com:8080, 1.1 pseudonym_01"), &hop, s));
+    let via_hops: Vec<_> = parse_via(&via_wire).map(Result::unwrap).collect();
     assert_eq!((via_hops.len(), via_hops[2]), (3, hop));
 }
 #[test]

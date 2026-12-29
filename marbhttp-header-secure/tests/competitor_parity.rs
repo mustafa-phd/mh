@@ -1,3 +1,7 @@
+#[path = "common/enc.rs"]
+mod enc;
+
+use enc::enc_with;
 use marbhttp_header_secure::{
     content_disposition::{encode_ext_value, encode_utf8_ext_value, parse_content_disposition, ContentDisposition, DispositionError, DispositionType},
     cookie::{default_path, domain_matches, find_cookie_multi, parse_cookies_multi, parse_set_cookie, path_matches, CookieError, HttpDate, SetCookie},
@@ -27,9 +31,7 @@ fn http_date_parsing_and_formatting() {
     let imf = HttpDate::parse(b"Wed, 21 Oct 2015 07:28:00 GMT").unwrap();
     assert_eq!((imf, imf.to_unix_secs(), HttpDate::from_unix_secs(1_445_412_480)), (HttpDate { year: 2015, month: 10, day: 21, hour: 7, minute: 28, second: 0 }, 1_445_412_480, Some(imf)));
 
-    let mut buf = [0u8; 32];
-    let mut sink = SliceSink::new(&mut buf);
-    assert_eq!((imf.encode(&mut sink).unwrap(), sink.as_slice()), (29, b"Wed, 21 Oct 2015 07:28:00 GMT".as_slice()));
+    assert_eq!(enc_with(32, |s| imf.encode(s)), b"Wed, 21 Oct 2015 07:28:00 GMT");
 
     // RFC 6265 hyphenated 4-digit year, RFC 850 (2-digit year), and asctime formats
     let hyphen4 = HttpDate::parse(b"Thu, 01-Jan-1970 00:00:00 GMT").unwrap();
@@ -134,20 +136,18 @@ fn set_cookie_rfc6265_domain_and_path_matching() {
 fn structured_query_encoding_no_std() {
     let mut buf = [0u8; 128];
     let mut sink = SliceSink::new(&mut buf);
-    let n = encode_query_component(b"hello world&a=b+c/d?e#f%g", &mut sink).unwrap();
-    assert_eq!(&sink.as_slice()[..n], b"hello%20world%26a%3Db%2Bc%2Fd%3Fe%23f%25g");
+    assert_eq!(enc_with(128, |s| encode_query_component(b"hello world&a=b+c/d?e#f%g", s)), b"hello%20world%26a%3Db%2Bc%2Fd%3Fe%23f%25g");
 
     // Reject CR/LF/NUL/CTL injection atomically
-    sink.clear();
     for bad in [b"a\r\nb".as_slice(), b"a\nb", b"a\0b", b"a\tb", b"a\x7fb"] {
         assert_eq!((encode_query_component(bad, &mut sink), sink.as_slice().is_empty()), (Err(UriBuildError::InvalidControlByte), true));
     }
 
     // encode_query_pairs + round-trip via QueryIter and percent_decode_slice
-    encode_query_pairs(&[(b"q", b"rust & http"), (b"page", b"2"), (b"tag", "café".as_bytes())], &mut sink).unwrap();
-    assert_eq!(sink.as_slice(), b"q=rust%20%26%20http&page=2&tag=caf%C3%A9");
+    let qwire = enc_with(128, |s| encode_query_pairs(&[(b"q", b"rust & http"), (b"page", b"2"), (b"tag", "café".as_bytes())], s));
+    assert_eq!(qwire, b"q=rust%20%26%20http&page=2&tag=caf%C3%A9");
 
-    let mut pairs = QueryIter::new(sink.as_slice());
+    let mut pairs = QueryIter::new(&qwire);
     let mut dec = [0u8; 32];
     let (k1, v1) = pairs.next().unwrap();
     assert_eq!((k1, percent_decode_slice(v1, &mut dec).unwrap(), pairs.next()), (b"q".as_slice(), b"rust & http".as_slice(), Some((b"page".as_slice(), b"2".as_slice()))));
@@ -167,11 +167,9 @@ fn structured_query_encoding_no_std() {
 fn structured_content_disposition_builder_and_rfc8187_no_std() {
     let mut buf = [0u8; 160];
     let mut sink = SliceSink::new(&mut buf);
-    encode_utf8_ext_value(Some(b"en"), "résumé 2026.pdf", &mut sink).unwrap();
-    assert_eq!(sink.as_slice(), b"UTF-8'en'r%C3%A9sum%C3%A9%202026.pdf");
+    assert_eq!(enc_with(160, |s| encode_utf8_ext_value(Some(b"en"), "résumé 2026.pdf", s)), b"UTF-8'en'r%C3%A9sum%C3%A9%202026.pdf");
 
     // Reject CR/LF/NUL/CTL in value, charset, language
-    sink.clear();
     for bad in ["bad\r\nname", "bad\nname", "bad\0name", "bad\tname", "bad\x7fname"] {
         assert_eq!((encode_utf8_ext_value(None, bad, &mut sink), sink.as_slice().is_empty()), (Err(DispositionError::ControlChar), true));
     }
@@ -179,15 +177,12 @@ fn structured_content_disposition_builder_and_rfc8187_no_std() {
 
     // Fluent builder + encode_with_filename_utf8 + full round-trip
     let cd = ContentDisposition::attachment().with_name(b"upload").with_filename(b"resume.pdf");
-    cd.encode_with_filename_utf8(None, "résumé.pdf", &mut sink).unwrap();
-    assert_eq!(sink.as_slice(), b"attachment; name=\"upload\"; filename=\"resume.pdf\"; filename*=UTF-8''r%C3%A9sum%C3%A9.pdf");
+    let cd_wire = enc_with(160, |s| cd.encode_with_filename_utf8(None, "résumé.pdf", s));
+    assert_eq!(cd_wire, b"attachment; name=\"upload\"; filename=\"resume.pdf\"; filename*=UTF-8''r%C3%A9sum%C3%A9.pdf");
 
-    let parsed = parse_content_disposition(sink.as_slice()).unwrap();
+    let parsed = parse_content_disposition(&cd_wire).unwrap();
     assert_eq!((parsed.kind, parsed.name, parsed.filename), (DispositionType::Attachment, Some(b"upload".as_slice()), Some(b"resume.pdf".as_slice())));
-    let mut dec_buf = [0u8; 32];
-    let mut dec_sink = SliceSink::new(&mut dec_buf);
-    parsed.filename_ext.unwrap().decode(&mut dec_sink).unwrap();
-    assert_eq!(dec_sink.as_slice(), "résumé.pdf".as_bytes());
+    assert_eq!(enc_with(32, |s| parsed.filename_ext.unwrap().decode(s)), "résumé.pdf".as_bytes());
 
     // Duplicate filename_ext is rejected
     let dup_cd = ContentDisposition::inline().with_filename_ext(parsed.filename_ext.unwrap());
@@ -370,84 +365,45 @@ fn macro_typed_headers_round_trip_ows_and_errors_no_std() {
 
     let mut buf = [0u8; 128];
     macro_rules! check_rt {
-        ($ty:ty, $kh:ident, $input:expr, $expected:expr) => {{
+        ($ty:ty, $kh:ident, $input:expr, $expected:expr $(; err $($bad:expr),+ )?) => {{
             assert_eq!(<$ty as TypedHeader<'_>>::NAME, TypedHeaderName::Known(KnownHeader::$kh));
             let val = <$ty as TypedHeader<'_>>::decode($input).unwrap();
             let mut sink = SliceSink::new(&mut buf);
             <$ty as TypedHeader<'_>>::encode(&val, &mut sink).unwrap();
             assert_eq!(sink.as_slice(), $expected);
+            $($(assert!(<$ty as TypedHeader<'_>>::decode($bad).is_err());)+)?
             val
         }};
     }
 
-    let host = check_rt!(Host, Host, b" example.com:8080 ", b"example.com:8080");
-    assert_eq!(host.authority().unwrap().port, Some(8080));
-    assert!(Host::decode(b"bad host").is_err());
-
-    let cl = check_rt!(ContentLength, ContentLength, b" 4096 ", b"4096");
-    assert_eq!(cl.0, 4096);
-    assert!(ContentLength::decode(b"12a").is_err());
-
+    assert_eq!(check_rt!(Host, Host, b" example.com:8080 ", b"example.com:8080"; err b"bad host").authority().unwrap().port, Some(8080));
+    assert_eq!(check_rt!(ContentLength, ContentLength, b" 4096 ", b"4096"; err b"12a").0, 4096);
     let dt = b"Wed, 21 Oct 2015 07:28:00 GMT";
-    let lm = check_rt!(LastModified, LastModified, dt, dt);
-    let exp = check_rt!(Expires, Expires, dt, dt);
-    let ims = check_rt!(IfModifiedSince, IfModifiedSince, dt, dt);
-    let ius = check_rt!(IfUnmodifiedSince, IfUnmodifiedSince, dt, dt);
+    let (lm, exp, ims, ius) = (
+        check_rt!(LastModified, LastModified, dt, dt; err b"not-a-date"),
+        check_rt!(Expires, Expires, dt, dt),
+        check_rt!(IfModifiedSince, IfModifiedSince, dt, dt),
+        check_rt!(IfUnmodifiedSince, IfUnmodifiedSince, dt, dt),
+    );
     assert_eq!((lm.0, exp.0, ims.0), (ius.0, ius.0, ius.0));
-    assert!(LastModified::decode(b"not-a-date").is_err());
+    assert!(matches!(check_rt!(ProxyAuthorization, ProxyAuthorization, b"Bearer tok123", b"Bearer tok123"; err b"").0, Credentials::Bearer(b"tok123")));
+    assert!(check_rt!(AccessControlAllowCredentials, AccessControlAllowCredentials, b" true ", b"true"; err b"false").0);
+    assert_eq!(check_rt!(AccessControlMaxAge, AccessControlMaxAge, b" 86400 ", b"86400"; err b"-5").0, 86_400);
+    let _ = check_rt!(AccessControlExposeHeaders, AccessControlExposeHeaders, b"X-Req-Id, X-Rate", b"X-Req-Id, X-Rate"; err b"");
+    assert_eq!(check_rt!(AcceptRanges, AcceptRanges, b" bytes ", b"bytes"; err b"bad range").as_bytes(), b"bytes");
+    assert_eq!(check_rt!(Location, Location, b" /next/page?a=1 ", b"/next/page?a=1"; err b"/bad\r\npath", b"/bad path").as_bytes(), b"/next/page?a=1");
+    assert_eq!(check_rt!(Referer, Referer, b" https://example.com/ref ", b"https://example.com/ref"; err b"").as_bytes(), b"https://example.com/ref");
+    assert_eq!(check_rt!(UserAgent, UserAgent, b" mh/1.0 (no_std) ", b"mh/1.0 (no_std)"; err b"bad\x00ua").as_bytes(), b"mh/1.0 (no_std)");
+    assert_eq!(check_rt!(Server, Server, b" marbhttp/1.0 ", b"marbhttp/1.0"; err b"bad\nsrv").as_bytes(), b"marbhttp/1.0");
+    assert_eq!(check_rt!(MaxForwards, MaxForwards, b" 5 ", b"5"; err b"xyz").0, 5);
 
-    let pa = check_rt!(ProxyAuthorization, ProxyAuthorization, b"Bearer tok123", b"Bearer tok123");
-    assert!(matches!(pa.0, Credentials::Bearer(b"tok123")));
-    assert!(ProxyAuthorization::decode(b"").is_err());
-
-    let acac = check_rt!(AccessControlAllowCredentials, AccessControlAllowCredentials, b" true ", b"true");
-    assert!(acac.0);
-    assert!(AccessControlAllowCredentials::decode(b"false").is_err());
-
-    let acma = check_rt!(AccessControlMaxAge, AccessControlMaxAge, b" 86400 ", b"86400");
-    assert_eq!(acma.0, 86_400);
-    assert!(AccessControlMaxAge::decode(b"-5").is_err());
-
-    let _aceh = check_rt!(AccessControlExposeHeaders, AccessControlExposeHeaders, b"X-Req-Id, X-Rate", b"X-Req-Id, X-Rate");
-    assert!(AccessControlExposeHeaders::decode(b"").is_err());
-
-    let ar = check_rt!(AcceptRanges, AcceptRanges, b" bytes ", b"bytes");
-    assert_eq!(ar.as_bytes(), b"bytes");
-    assert!(AcceptRanges::decode(b"bad range").is_err());
-
-    let loc = check_rt!(Location, Location, b" /next/page?a=1 ", b"/next/page?a=1");
-    assert_eq!(loc.as_bytes(), b"/next/page?a=1");
-    assert!(Location::decode(b"/bad\r\npath").is_err());
-    assert!(Location::decode(b"/bad path").is_err());
-
-    let referer = check_rt!(Referer, Referer, b" https://example.com/ref ", b"https://example.com/ref");
-    assert_eq!(referer.as_bytes(), b"https://example.com/ref");
-    assert!(Referer::decode(b"").is_err());
-
-    let ua = check_rt!(UserAgent, UserAgent, b" mh/1.0 (no_std) ", b"mh/1.0 (no_std)");
-    assert_eq!(ua.as_bytes(), b"mh/1.0 (no_std)");
-    assert!(UserAgent::decode(b"bad\x00ua").is_err());
-
-    let srv = check_rt!(Server, Server, b" marbhttp/1.0 ", b"marbhttp/1.0");
-    assert_eq!(srv.as_bytes(), b"marbhttp/1.0");
-    assert!(Server::decode(b"bad\nsrv").is_err());
-
-    let mf = check_rt!(MaxForwards, MaxForwards, b" 5 ", b"5");
-    assert_eq!(mf.0, 5);
-    assert!(MaxForwards::decode(b"xyz").is_err());
-
-    let conn = check_rt!(Connection, Connection, b" keep-alive, upgrade ", b"keep-alive, upgrade");
-    assert!(conn.has_keep_alive() && conn.has_upgrade() && !conn.has_close());
+    let conn = check_rt!(Connection, Connection, b" keep-alive, upgrade ", b"keep-alive, upgrade"; err b"bad token!@");
     let conn_comb = decode_combined::<Connection>([b"keep-alive".as_slice(), b"close"].into_iter()).unwrap().unwrap();
-    assert!(conn_comb.has_keep_alive() && conn_comb.has_close());
-    assert!(Connection::decode(b"bad token!@").is_err());
+    assert!(conn.has_keep_alive() && conn.has_upgrade() && !conn.has_close() && conn_comb.has_keep_alive() && conn_comb.has_close());
 
     let te = check_rt!(TransferEncoding, TransferEncoding, b" gzip, chunked ", b"gzip, chunked");
-    assert!(te.is_chunked());
     let te_comb = decode_combined::<TransferEncoding>([b"gzip".as_slice(), b"chunked"].into_iter()).unwrap().unwrap();
-    assert!(te_comb.is_chunked());
-    // Rejects another coding after chunked
-    assert!(decode_combined::<TransferEncoding>([b"chunked".as_slice(), b"gzip"].into_iter()).unwrap().is_err());
+    assert!(te.is_chunked() && te_comb.is_chunked() && decode_combined::<TransferEncoding>([b"chunked".as_slice(), b"gzip"].into_iter()).unwrap().is_err());
 
     // O(1) HeaderIndex lookup
     let raw = b"Host: api.example\r\nContent-Length: 99\r\nMax-Forwards: 3\r\n";
@@ -477,12 +433,15 @@ fn macro_typed_headers_header_map_integration() {
     map.typed_append(&TransferEncoding::parse(b"gzip").unwrap()).unwrap();
     map.typed_append(&TransferEncoding::parse(b"chunked").unwrap()).unwrap();
 
-    assert_eq!(map.typed_try_get::<Host>().unwrap().unwrap().as_bytes(), b"example.com");
-    assert_eq!(map.typed_try_get::<ContentLength>(), Ok(Some(ContentLength(128))));
-    assert_eq!(map.typed_try_get::<Location>().unwrap().unwrap().as_bytes(), b"/v2");
-    assert_eq!(map.typed_try_get::<Server>().unwrap().unwrap().as_bytes(), b"mh");
+    assert_eq!(
+        (
+            map.typed_try_get::<Host>().unwrap().unwrap().as_bytes(),
+            map.typed_try_get::<ContentLength>(),
+            map.typed_try_get::<Location>().unwrap().unwrap().as_bytes(),
+            map.typed_try_get::<Server>().unwrap().unwrap().as_bytes()
+        ),
+        (b"example.com".as_slice(), Ok(Some(ContentLength(128))), b"/v2".as_slice(), b"mh".as_slice())
+    );
     let conn = map.typed_get_combined::<Connection>().unwrap().unwrap();
-    assert!(conn.has_keep_alive() && conn.has_upgrade());
-    let te = map.typed_get_combined::<TransferEncoding>().unwrap().unwrap();
-    assert!(te.is_chunked());
+    assert!(conn.has_keep_alive() && conn.has_upgrade() && map.typed_get_combined::<TransferEncoding>().unwrap().unwrap().is_chunked());
 }

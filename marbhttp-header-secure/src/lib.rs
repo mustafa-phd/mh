@@ -561,6 +561,32 @@ pub mod _swar {
     pub fn scan_quoted_end(s: &[u8], i: usize) -> Option<usize> {
         scan_quoted_checked(s, i, is_ctl_byte, (), ()).ok().map(|(_, e, _)| e - 1)
     }
+    #[doc = "Scans from `start` to the next unquoted `,` or end of `s`, skipping RFC 9110 quoted-strings."]
+    #[inline(always)]
+    pub(crate) fn scan_comma_outside_quotes(s: &[u8], mut i: usize) -> Option<usize> {
+        let len = s.len();
+        while i < len {
+            let mut k = i;
+            while k + 8 <= len {
+                let w = read_le_u64(s, k);
+                let m = word_has_mask(w, b',') | word_has_mask(w, b'"');
+                if m != 0 {
+                    k += (m.trailing_zeros() as usize) >> 3;
+                    break;
+                }
+                k += 8;
+            }
+            while k < len && s[k] != b',' && s[k] != b'"' {
+                k += 1;
+            }
+            i = k;
+            if i >= len || s[i] == b',' {
+                break;
+            }
+            i = scan_quoted_end(s, i + 1)? + 1;
+        }
+        Some(i)
+    }
     #[doc = "200-byte two-digit ASCII decimal lookup table (`00`..`99`)."]
     pub const DEC_PAIRS: &[u8; 200] = super::DEC_PAIRS;
     #[doc = "Formats `v` as ASCII decimal into an uninitialized slice `dst` without `unsafe`, returning bytes written or `None` if `dst` is too small."]

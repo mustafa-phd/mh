@@ -386,48 +386,44 @@ impl<'a> SetCookie<'a> {
         Ok(())
     }
     #[inline(always)]
-    fn write_into_slice(&self, ma_slice: &[u8], dst: &mut [u8]) {
-        let mut s = crate::SliceSink::new(dst);
-        let _ = s.try_extend_from_slice(self.name);
-        let _ = s.try_push(b'=');
-        let _ = s.try_extend_from_slice(self.value);
+    fn write_attrs<S: ByteSink + ?Sized>(&self, ma_slice: &[u8], s: &mut S) -> Result<(), SinkOverflow> {
+        s.try_extend_from_slice(self.name)?;
+        s.try_push(b'=')?;
+        s.try_extend_from_slice(self.value)?;
         if let Some(v) = self.expires {
-            let _ = s.try_extend_from_slice(b"; Expires=");
-            let _ = s.try_extend_from_slice(v);
+            s.try_extend_from_slice(b"; Expires=")?;
+            s.try_extend_from_slice(v)?;
         }
         if !ma_slice.is_empty() {
-            let _ = s.try_extend_from_slice(b"; Max-Age=");
-            let _ = s.try_extend_from_slice(ma_slice);
+            s.try_extend_from_slice(b"; Max-Age=")?;
+            s.try_extend_from_slice(ma_slice)?;
         }
         if let Some(v) = self.domain {
-            let _ = s.try_extend_from_slice(b"; Domain=");
-            let _ = s.try_extend_from_slice(v);
+            s.try_extend_from_slice(b"; Domain=")?;
+            s.try_extend_from_slice(v)?;
         }
         if let Some(v) = self.path {
-            let _ = s.try_extend_from_slice(b"; Path=");
-            let _ = s.try_extend_from_slice(v);
+            s.try_extend_from_slice(b"; Path=")?;
+            s.try_extend_from_slice(v)?;
         }
         if self.secure {
-            let _ = s.try_extend_from_slice(b"; Secure");
+            s.try_extend_from_slice(b"; Secure")?;
         }
         if self.http_only {
-            let _ = s.try_extend_from_slice(b"; HttpOnly");
+            s.try_extend_from_slice(b"; HttpOnly")?;
         }
         if let Some(ss) = self.same_site {
-            let _ = s.try_extend_from_slice(match ss {
-                SameSite::Strict => b"; SameSite=Strict",
-                SameSite::Lax => b"; SameSite=Lax",
-                SameSite::None => b"; SameSite=None",
-            });
+            s.try_extend_from_slice(same_site_attr(ss))?;
         }
         if self.partitioned {
-            let _ = s.try_extend_from_slice(b"; Partitioned");
+            s.try_extend_from_slice(b"; Partitioned")?;
         }
+        Ok(())
     }
     #[inline(never)]
     fn write_staged_cookie(&self, ma_slice: &[u8], total: usize, sink: &mut dyn ByteSink) -> Result<usize, CookieError> {
         let mut buf = [0u8; 256];
-        self.write_into_slice(ma_slice, &mut buf[..total]);
+        let _ = self.write_attrs(ma_slice, &mut crate::SliceSink::new(&mut buf[..total]));
         sink.try_extend_from_slice(&buf[..total])?;
         Ok(total)
     }
@@ -449,11 +445,6 @@ impl<'a> SetCookie<'a> {
             0
         };
         let ma_slice = &ma_buf[..ma_len];
-        let ss_slice = self.same_site.map(|ss| match ss {
-            SameSite::Strict => b"; SameSite=Strict".as_slice(),
-            SameSite::Lax => b"; SameSite=Lax",
-            SameSite::None => b"; SameSite=None",
-        });
         let total = self.name.len()
             + 1
             + self.value.len()
@@ -463,12 +454,12 @@ impl<'a> SetCookie<'a> {
             + self.path.map_or(0, |v| 7 + v.len())
             + if self.secure { 8 } else { 0 }
             + if self.http_only { 10 } else { 0 }
-            + ss_slice.map_or(0, <[u8]>::len)
+            + self.same_site.map_or(0, |ss| same_site_attr(ss).len())
             + if self.partitioned { 13 } else { 0 };
         if !sink.claim_is_zero_fill()
             && let Some(dst) = sink.try_claim_slice(total)
         {
-            self.write_into_slice(ma_slice, dst);
+            let _ = self.write_attrs(ma_slice, &mut crate::SliceSink::new(dst));
             return Ok(total);
         }
         if total <= 256 {
@@ -477,44 +468,7 @@ impl<'a> SetCookie<'a> {
         if sink.is_unbounded() {
             sink.reserve(total);
         }
-        write_atomic(sink, |s| {
-            s.try_extend_from_slice(self.name)?;
-            s.try_push(b'=')?;
-            s.try_extend_from_slice(self.value)?;
-            if let Some(v) = self.expires {
-                s.try_extend_from_slice(b"; Expires=")?;
-                s.try_extend_from_slice(v)?;
-            }
-            if !ma_slice.is_empty() {
-                s.try_extend_from_slice(b"; Max-Age=")?;
-                s.try_extend_from_slice(ma_slice)?;
-            }
-            if let Some(v) = self.domain {
-                s.try_extend_from_slice(b"; Domain=")?;
-                s.try_extend_from_slice(v)?;
-            }
-            if let Some(v) = self.path {
-                s.try_extend_from_slice(b"; Path=")?;
-                s.try_extend_from_slice(v)?;
-            }
-            if self.secure {
-                s.try_extend_from_slice(b"; Secure")?;
-            }
-            if self.http_only {
-                s.try_extend_from_slice(b"; HttpOnly")?;
-            }
-            if let Some(ss) = self.same_site {
-                s.try_extend_from_slice(match ss {
-                    SameSite::Strict => b"; SameSite=Strict",
-                    SameSite::Lax => b"; SameSite=Lax",
-                    SameSite::None => b"; SameSite=None",
-                })?;
-            }
-            if self.partitioned {
-                s.try_extend_from_slice(b"; Partitioned")?;
-            }
-            Ok(())
-        })
+        write_atomic(sink, |s| Ok(self.write_attrs(ma_slice, s)?))
     }
     #[doc = "Transactionally validates and serializes this [`SetCookie`] into `sink` without heap allocation."]
     #[inline(always)]
@@ -740,37 +694,16 @@ impl<'b, 'a> Iterator for CookiesIter<'b, 'a> {
 }
 #[cfg(feature = "alloc")]
 impl core::iter::FusedIterator for CookiesIter<'_, '_> {}
-static DAYS_4: [[u8; 4]; 7] = [*b"Sun,", *b"Mon,", *b"Tue,", *b"Wed,", *b"Thu,", *b"Fri,", *b"Sat,"];
-static MONTHS_4: [[u8; 4]; 12] = [*b"Jan ", *b"Feb ", *b"Mar ", *b"Apr ", *b"May ", *b"Jun ", *b"Jul ", *b"Aug ", *b"Sep ", *b"Oct ", *b"Nov ", *b"Dec "];
 #[inline(always)]
-const fn day4_const(dow: usize) -> [u8; 4] {
-    match dow {
-        0 => *b"Sun,",
-        1 => *b"Mon,",
-        2 => *b"Tue,",
-        3 => *b"Wed,",
-        4 => *b"Thu,",
-        5 => *b"Fri,",
-        _ => *b"Sat,",
+const fn same_site_attr(ss: SameSite) -> &'static [u8] {
+    match ss {
+        SameSite::Strict => b"; SameSite=Strict",
+        SameSite::Lax => b"; SameSite=Lax",
+        SameSite::None => b"; SameSite=None",
     }
 }
-#[inline(always)]
-const fn month4_const(month: u8) -> [u8; 4] {
-    match month {
-        1 => *b"Jan ",
-        2 => *b"Feb ",
-        3 => *b"Mar ",
-        4 => *b"Apr ",
-        5 => *b"May ",
-        6 => *b"Jun ",
-        7 => *b"Jul ",
-        8 => *b"Aug ",
-        9 => *b"Sep ",
-        10 => *b"Oct ",
-        11 => *b"Nov ",
-        _ => *b"Dec ",
-    }
-}
+const DAYS_4: [[u8; 4]; 7] = [*b"Sun,", *b"Mon,", *b"Tue,", *b"Wed,", *b"Thu,", *b"Fri,", *b"Sat,"];
+const MONTHS_4: [[u8; 4]; 12] = [*b"Jan ", *b"Feb ", *b"Mar ", *b"Apr ", *b"May ", *b"Jun ", *b"Jul ", *b"Aug ", *b"Sep ", *b"Oct ", *b"Nov ", *b"Dec "];
 #[inline(always)]
 const fn is_day3(b: &[u8]) -> bool {
     matches!(&[b[0], b[1], b[2]], b"Sun" | b"Mon" | b"Tue" | b"Wed" | b"Thu" | b"Fri" | b"Sat")
@@ -964,23 +897,6 @@ impl HttpDate {
             let i = (v as usize) * 2;
             [_swar::DEC_PAIRS[i], _swar::DEC_PAIRS[i + 1]]
         }
-        let day4 = day4_const(((civil_era_doe(self.year, self.month, self.day).1 + 3) % 7) as usize);
-        let mon4 = month4_const(self.month);
-        let (d, y_hi, y_lo, h, m, s) = (d2(self.day), d2((self.year / 100) as u8), d2((self.year % 100) as u8), d2(self.hour), d2(self.minute), d2(self.second));
-        Some([
-            day4[0], day4[1], day4[2], day4[3], b' ', d[0], d[1], b' ', mon4[0], mon4[1], mon4[2], mon4[3], y_hi[0], y_hi[1], y_lo[0], y_lo[1], b' ', h[0], h[1], b':', m[0], m[1], b':', s[0], s[1], b' ', b'G', b'M',
-            b'T',
-        ])
-    }
-    #[inline]
-    fn to_imf_fixdate_rt(self) -> Option<[u8; 29]> {
-        if !self.is_valid() {
-            return None;
-        }
-        let d2 = |v: u8| {
-            let i = (v as usize) * 2;
-            [crate::DEC_PAIRS_STATIC[i], crate::DEC_PAIRS_STATIC[i + 1]]
-        };
         let day4 = DAYS_4[((civil_era_doe(self.year, self.month, self.day).1 + 3) % 7) as usize];
         let mon4 = MONTHS_4[(self.month - 1) as usize];
         let (d, y_hi, y_lo, h, m, s) = (d2(self.day), d2((self.year / 100) as u8), d2((self.year % 100) as u8), d2(self.hour), d2(self.minute), d2(self.second));
@@ -992,14 +908,14 @@ impl HttpDate {
     #[doc = "Encodes this date as a canonical 29-byte RFC 9110 `IMF-fixdate` into `out`."]
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(self, out: &mut S) -> Result<usize, SinkOverflow> {
-        let arr = self.to_imf_fixdate_rt().ok_or(SinkOverflow)?;
+        let arr = self.to_imf_fixdate().ok_or(SinkOverflow)?;
         out.try_extend_from_slice(&arr)?;
         Ok(29)
     }
     #[doc = "Formats this date as a canonical 29-byte RFC 9110 `IMF-fixdate` into `buf`, returning `None` if `buf.len() < 29` or any field is invalid."]
     #[inline]
     pub fn format_into(self, buf: &mut [u8]) -> Option<&str> {
-        let arr = self.to_imf_fixdate_rt()?;
+        let arr = self.to_imf_fixdate()?;
         let out = buf.get_mut(..29)?;
         out.copy_from_slice(&arr);
         core::str::from_utf8(out).ok()

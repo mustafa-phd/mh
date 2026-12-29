@@ -17,6 +17,20 @@ fn pack_hdrs(pairs: &[(&[u8], &[u8])]) -> (Vec<u8>, Vec<marbhttp_header_secure::
     (raw, hs)
 }
 
+type ReqSpans = (marbhttp_header_secure::Span, Option<marbhttp_header_secure::Span>, Option<marbhttp_header_secure::Span>, Option<marbhttp_header_secure::Span>);
+
+fn pack_req_spans(method: &[u8], auth: Option<&[u8]>, path: Option<&[u8]>, pairs: &[(&[u8], &[u8])]) -> (Vec<u8>, ReqSpans, Vec<marbhttp_header_secure::Header>) {
+    let (mut raw, hs) = pack_hdrs(pairs);
+    let mut push = |s: &[u8]| {
+        let off = raw.len() as u32;
+        raw.extend_from_slice(s);
+        marbhttp_header_secure::Span { off, len: s.len() as u32 }
+    };
+    let host = pairs.iter().zip(&hs).find(|((k, _), _)| k.eq_ignore_ascii_case(b"host")).map(|(_, h)| h.value);
+    let spans = (push(method), auth.map(&mut push), path.map(&mut push), host);
+    (raw, spans, hs)
+}
+
 fn assert_enc_err<T: PartialEq + core::fmt::Debug, E: PartialEq + core::fmt::Debug>(cap: usize, expected: E, f: impl FnOnce(&mut marbhttp_header_secure::SliceSink<'_>) -> Result<T, E>) {
     let mut buf = vec![0u8; cap];
     let mut sink = marbhttp_header_secure::SliceSink::new(&mut buf);
@@ -274,25 +288,10 @@ mod header_map {
         use marbhttp_header_secure::binary_http::{verify_http1_request_head, write_verified_http1_request, BinaryHttpError};
         let mut cfg = SecureConfig::new();
         cfg.max_content_length = 100;
-        let sp = |b: &mut Vec<u8>, s: &[u8]| {
-            let off = b.len() as u32;
-            b.extend_from_slice(s);
-            Span { off, len: s.len() as u32 }
-        };
         let run_case = |method: &[u8], auth: Option<&[u8]>, path: Option<&[u8]>, hdrs: &[(&[u8], &[u8])], c: &SecureConfig| {
-            let mut buf = Vec::new();
-            let (m, a, p) = (sp(&mut buf, method), auth.map(|x| sp(&mut buf, x)), path.map(|x| sp(&mut buf, x)));
-            let mut host = None;
-            let mut hs = Vec::new();
-            for &(k, v) in hdrs {
-                let (ks, vs) = (sp(&mut buf, k), sp(&mut buf, v));
-                if k.eq_ignore_ascii_case(b"host") {
-                    host = Some(vs);
-                }
-                hs.push(Header { name: ks, value: vs });
-            }
+            let (buf, spans, hs) = super::pack_req_spans(method, auth, path, hdrs);
             let mut wire = Vec::new();
-            let res = write_verified_http1_request((m, a, p, host), &hs, &buf, c, &mut wire);
+            let res = write_verified_http1_request(spans, &hs, &buf, c, &mut wire);
             (res, wire)
         };
         type Case<'a> = (&'a [u8], Option<&'a [u8]>, Option<&'a [u8]>, &'a [(&'a [u8], &'a [u8])]);
@@ -1105,21 +1104,9 @@ mod sfv_escape {
     }
     #[test]
     fn binary_http_multi_cookie_write_and_rollback() {
-        let mut hbuf = Vec::new();
-        let mut add = |s: &[u8]| {
-            let off = hbuf.len() as u32;
-            hbuf.extend_from_slice(s);
-            Span { off, len: s.len() as u32 }
-        };
-        let (m, a, p) = (add(b"GET"), add(b"example.com"), add(b"/"));
-        let reg = [Header { name: add(b"cookie"), value: add(b"a=1") }, Header { name: add(b"x-id"), value: add(b"9") }, Header { name: add(b"cookie"), value: add(b"b=2") }];
-        let mut out = [0u8; 128];
-        let mut sink = SliceSink::new(&mut out);
-        write_http1_request(m, Some(a), Some(p), None, &reg, &hbuf, &mut sink).unwrap();
-        assert_eq!(sink.as_slice(), b"GET / HTTP/1.1\r\nhost: example.com\r\nx-id: 9\r\ncookie: a=1; b=2\r\n\r\n");
-        let mut tiny = [0u8; 12];
-        let mut tsink = SliceSink::new(&mut tiny);
-        assert_eq!((write_http1_request(m, Some(a), Some(p), None, &reg, &hbuf, &mut tsink), tsink.as_slice().is_empty()), (Err(BinaryHttpError::BufferTooSmall), true));
+        let (hbuf, (m, a, p, _), reg) = super::pack_req_spans(b"GET", Some(b"example.com"), Some(b"/"), &[(b"cookie", b"a=1"), (b"x-id", b"9"), (b"cookie", b"b=2")]);
+        assert_eq!(enc_with(128, |s| write_http1_request(m, a, p, None, &reg, &hbuf, s)), b"GET / HTTP/1.1\r\nhost: example.com\r\nx-id: 9\r\ncookie: a=1; b=2\r\n\r\n");
+        assert_enc_err(12, BinaryHttpError::BufferTooSmall, |s| write_http1_request(m, a, p, None, &reg, &hbuf, s));
     }
     #[test]
     fn content_disposition_raw_and_ext_reject_percent_decoded_ctls() {
@@ -1257,43 +1244,29 @@ mod sfv_escape {
     #[test]
     fn binary_http_write_http1_swar_and_multi_cookie_round_trip() {
         use marbhttp_header_secure::{binary_http::verify_http1_request_head, SecureConfig};
-        let pack_req = |m: &[u8], auth: &[u8], path: &[u8], host: Option<&[u8]>, pairs: &[(&[u8], &[u8])]| {
-            let (mut raw, mut hs) = super::pack_hdrs(pairs);
-            let mut push = |s: &[u8]| {
-                let off = raw.len() as u32;
-                raw.extend_from_slice(s);
-                Span { off, len: s.len() as u32 }
-            };
-            let (ms, as_, ps, host_s) = (push(m), push(auth), push(path), host.map(&mut push));
-            if let Some(hv) = host_s {
-                hs.insert(0, Header { name: push(b"host"), value: hv });
-            }
-            (raw, ms, as_, ps, host_s, hs)
-        };
-        let (buf, m, auth, path, host_val, hdrs) = pack_req(
+        let (buf, (m, auth, path, host_val), hdrs) = super::pack_req_spans(
             b"POST",
-            b"api.example.com:443",
-            b"/v1/orders?limit=25",
-            Some(b"API.EXAMPLE.COM:443"),
-            &[(b"cookie", b"sid=abc123"), (b"content-type", b"application/json"), (b"cookie", b"theme=dark"), (b"cookie", b"lang=en-US"), (b"te", b"trailers")],
+            Some(b"api.example.com:443"),
+            Some(b"/v1/orders?limit=25"),
+            &[(b"host", b"API.EXAMPLE.COM:443"), (b"cookie", b"sid=abc123"), (b"content-type", b"application/json"), (b"cookie", b"theme=dark"), (b"cookie", b"lang=en-US"), (b"te", b"trailers")],
         );
-        let (cfg, wire) = (SecureConfig::default(), enc_with(512, |s| write_http1_request(m, Some(auth), Some(path), host_val, &hdrs, &buf, s)));
+        let (cfg, wire) = (SecureConfig::default(), enc_with(512, |s| write_http1_request(m, auth, path, host_val, &hdrs, &buf, s)));
         assert!(
-            wire == enc_with(512, |s| write_http1_request(m, Some(auth), Some(path), host_val, &hdrs, &buf, s))
+            wire == enc_with(512, |s| write_http1_request(m, auth, path, host_val, &hdrs, &buf, s))
                 && wire.windows(b"cookie: sid=abc123; theme=dark; lang=en-US\r\n".len()).any(|w| w == b"cookie: sid=abc123; theme=dark; lang=en-US\r\n")
                 && verify_http1_request_head(&wire, &cfg).is_ok()
         );
 
         let big_val = [b'x'; 300];
-        let (lbuf, lm, lauth, lpath, _, lhdrs) = pack_req(b"GET", b"example.com", b"/big", None, &[(b"cookie", &big_val), (b"cookie", &big_val)]);
-        assert!(verify_http1_request_head(&enc_with(1024, |s| write_http1_request(lm, Some(lauth), Some(lpath), None, &lhdrs, &lbuf, s)), &cfg).is_ok());
+        let (lbuf, (lm, lauth, lpath, _), lhdrs) = super::pack_req_spans(b"GET", Some(b"example.com"), Some(b"/big"), &[(b"cookie", &big_val), (b"cookie", &big_val)]);
+        assert!(verify_http1_request_head(&enc_with(1024, |s| write_http1_request(lm, lauth, lpath, None, &lhdrs, &lbuf, s)), &cfg).is_ok());
 
         for forbidden in [b"connection".as_slice(), b"upgrade", b"keep-alive", b"proxy-connection", b"transfer-encoding"] {
-            let (fbuf, fm, fa, fp, _, fh) = pack_req(b"GET", b"example.com", b"/", None, &[(forbidden, b"close")]);
-            assert_enc_err(128, BinaryHttpError::ForbiddenHeader, |s| write_http1_request(fm, Some(fa), Some(fp), None, &fh, &fbuf, s));
+            let (fbuf, (fm, fa, fp, _), fh) = super::pack_req_spans(b"GET", Some(b"example.com"), Some(b"/"), &[(forbidden, b"close")]);
+            assert_enc_err(128, BinaryHttpError::ForbiddenHeader, |s| write_http1_request(fm, fa, fp, None, &fh, &fbuf, s));
         }
-        let (mbuf, mm, ma, mp, mh_val, mhdrs) = pack_req(b"GET", b"a.example.com", b"/", Some(b"b.example.com"), &[]);
-        assert_enc_err(128, BinaryHttpError::HeaderSecurity(SecureError::HostAuthorityMismatch), |s| write_http1_request(mm, Some(ma), Some(mp), mh_val, &mhdrs, &mbuf, s));
+        let (mbuf, (mm, ma, mp, mh_val), mhdrs) = super::pack_req_spans(b"GET", Some(b"a.example.com"), Some(b"/"), &[(b"host", b"b.example.com")]);
+        assert_enc_err(128, BinaryHttpError::HeaderSecurity(SecureError::HostAuthorityMismatch), |s| write_http1_request(mm, ma, mp, mh_val, &mhdrs, &mbuf, s));
 
         let (rbuf, cl) = super::pack_hdrs(&[(b"content-length", b"10")]);
         assert_enc_err(128, BinaryHttpError::HeaderSecurity(SecureError::UnexpectedBody), |s| write_http1_response(204, &cl, &rbuf, s));
@@ -1504,12 +1477,9 @@ mod sfv_escape {
         assert!(out.starts_with(b"k00=0, k01=1, k02=2, k03=3, k04=4, k05=36, k06=6"));
 
         // 2. ExtValue::decode truncated UTF-8 before ASCII + SWAR re-entry after %XX.
-        let mut dec_buf = [0u8; 128];
-        assert_eq!(ExtValue { charset: b"UTF-8", language: None, value: b"%C3a" }.decode(&mut SliceSink::new(&mut dec_buf)), Err(DispositionError::InvalidUtf8));
+        assert_enc_err(128, DispositionError::InvalidUtf8, |s| ExtValue { charset: b"UTF-8", language: None, value: b"%C3a" }.decode(s));
         let long_ascii_after_pct = b"%200123456789abcdef_ghijklmnop%C3%A9_0123456789abcdef";
-        let mut dec = SliceSink::new(&mut dec_buf);
-        ExtValue { charset: b"UTF-8", language: None, value: long_ascii_after_pct }.decode(&mut dec).unwrap();
-        assert_eq!(dec.as_slice(), " 0123456789abcdef_ghijklmnopé_0123456789abcdef".as_bytes());
+        assert_eq!(enc_with(128, |s| ExtValue { charset: b"UTF-8", language: None, value: long_ascii_after_pct }.decode(s)), " 0123456789abcdef_ghijklmnopé_0123456789abcdef".as_bytes());
 
         // 3. HSTS error precedence (InvalidSyntax > DuplicateDirective > InvalidMaxAge) + 19/20-digit u64 boundaries.
         for &(raw, err) in &[
@@ -1528,11 +1498,8 @@ mod sfv_escape {
         let mut hop = ForwardedElement::empty();
         hop.for_node = Some(Node { id: NodeId::Ipv6(b"2001:db8:85a3:0:0:8a2e:370:7334"), port: Some(NodePort::Numeric(8443)) });
         hop.host = Some(b"[2001:db8::1]:8443");
-        let mut fbuf = [0u8; 128];
-        let mut fsink = SliceSink::new(&mut fbuf);
-        hop.encode(&mut fsink).unwrap();
-        assert_eq!(fsink.as_slice(), br#"for="[2001:db8:85a3:0:0:8a2e:370:7334]:8443";host="[2001:db8::1]:8443""#);
-        assert_eq!(ForwardedElement::parse(fsink.as_slice()).unwrap(), hop);
+        let fwire = enc_with(128, |s| hop.encode(s));
+        assert_eq!((fwire.as_slice(), ForwardedElement::parse(&fwire).unwrap()), (br#"for="[2001:db8:85a3:0:0:8a2e:370:7334]:8443";host="[2001:db8::1]:8443""#.as_slice(), hop));
         let mut tiny_via = [0u8; 12];
         let mut vsink = SliceSink::new(&mut tiny_via);
         vsink.try_extend_from_slice(b"keep").unwrap();
@@ -1594,24 +1561,18 @@ mod wave_46a_nostd {
         );
 
         // Quoted-string parameter round-trip must NOT double-escape \" or \\!
-        let mut buf = [0u8; 256];
-        let mut sink = SliceSink::new(&mut buf);
-        v0.encode(&mut sink).unwrap();
-        assert_eq!(sink.as_slice(), br#"<https://api.example.com/items?page=2>; rel=next; type="application/json"; title="Page \"2\" \\ Next"; hreflang=en"#);
-        assert_eq!(LinkValue::parse(sink.as_slice()).unwrap().title(), v0.title());
+        let v0_wire = super::enc_with(256, |s| v0.encode(s));
+        assert_eq!(v0_wire.as_slice(), br#"<https://api.example.com/items?page=2>; rel=next; type="application/json"; title="Page \"2\" \\ Next"; hreflang=en"#);
+        assert_eq!(LinkValue::parse(&v0_wire).unwrap().title(), v0.title());
 
         // LinkValue::new and encode_link_value
-        sink.clear();
-        LinkValue::new(b"/bare").encode(&mut sink).unwrap();
-        assert_eq!(sink.as_slice(), b"</bare>");
-        sink.clear();
-        encode_link_value(b"/next", &[(b"rel", b"next"), (b"title", b"Next \"Page\""), (b"nopreload", b"")], &mut sink).unwrap();
-        assert_eq!(sink.as_slice(), br#"</next>; rel=next; title="Next \"Page\""; nopreload="""#);
+        assert_eq!(super::enc_with(64, |s| LinkValue::new(b"/bare").encode(s)), b"</bare>");
+        assert_eq!(super::enc_with(128, |s| encode_link_value(b"/next", &[(b"rel", b"next"), (b"title", b"Next \"Page\""), (b"nopreload", b"")], s)), br#"</next>; rel=next; title="Next \"Page\""; nopreload="""#);
 
         // Non-ASCII bytes in Link target must be rejected per RFC 8288
         assert_eq!((parse_link(b"</caf\xc3\xa9>; rel=next"), LinkValue::parse(b"</bad\x80target>")), (Err(LinkError::InvalidTarget), Err(LinkError::InvalidTarget)));
-        sink.clear();
-        assert_eq!((LinkValue::new(b"/caf\xc3\xa9").encode(&mut sink), encode_link_value(b"/\xff", &[], &mut sink), sink.is_empty()), (Err(LinkError::InvalidTarget), Err(LinkError::InvalidTarget), true));
+        super::assert_enc_err(64, LinkError::InvalidTarget, |s| LinkValue::new(b"/caf\xc3\xa9").encode(s));
+        super::assert_enc_err(64, LinkError::InvalidTarget, |s| encode_link_value(b"/\xff", &[], s));
 
         // Transactional rollback on overflow
         let mut tiny = [0u8; 8];

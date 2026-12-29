@@ -56,7 +56,7 @@ pub mod sfv {
         DisplayString(&'a [u8]),
     }
     #[doc = "Zero-copy RFC 9651 §3.1.2 Parameters slice (`;k=v;k2`)."]
-    #[derive(Clone, Copy, Debug)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct Params<'a> {
         raw: &'a [u8],
     }
@@ -67,19 +67,6 @@ pub mod sfv {
         assert!(core::mem::size_of::<InnerList<'_>>() == 32);
         assert!(core::mem::size_of::<ListMember<'_>>() <= 48);
     };
-    impl PartialEq for Params<'_> {
-        #[inline(always)]
-        fn eq(&self, other: &Self) -> bool {
-            self.raw == other.raw
-        }
-    }
-    impl Eq for Params<'_> {}
-    impl core::hash::Hash for Params<'_> {
-        #[inline(always)]
-        fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
-            self.raw.hash(state);
-        }
-    }
     #[doc = "Zero-copy iterator over validated [`Params`] `(key, BareItem)` entries."]
     #[derive(Clone, Debug)]
     pub struct ParamsIter<'a> {
@@ -95,25 +82,11 @@ pub mod sfv {
         pub params: Params<'a>,
     }
     #[doc = "Zero-copy RFC 9651 §3.1.1 Inner List (`(item1 item2);params`)."]
-    #[derive(Clone, Copy, Debug)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct InnerList<'a> {
         inner: &'a [u8],
         #[doc = "Parameters attached to the inner list."]
         pub params: Params<'a>,
-    }
-    impl PartialEq for InnerList<'_> {
-        #[inline(always)]
-        fn eq(&self, other: &Self) -> bool {
-            self.inner == other.inner && self.params == other.params
-        }
-    }
-    impl Eq for InnerList<'_> {}
-    impl core::hash::Hash for InnerList<'_> {
-        #[inline(always)]
-        fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
-            self.inner.hash(state);
-            self.params.hash(state);
-        }
     }
     #[doc = "Zero-copy iterator over [`Item`] elements of an [`InnerList`]."]
     #[derive(Clone, Debug)]

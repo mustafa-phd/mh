@@ -94,6 +94,11 @@ fn referrer_policy_o1_dispatch_all_variants() {
 }
 
 #[cfg(feature = "alloc")]
+fn assert_panics(f: impl FnOnce()) {
+    assert!(catch_unwind(AssertUnwindSafe(f)).is_err());
+}
+
+#[cfg(feature = "alloc")]
 #[test]
 fn header_map_retain_is_unwind_safe_and_preserves_invariants() {
     let mut map = HeaderMap::new();
@@ -102,7 +107,7 @@ fn header_map_retain_is_unwind_safe_and_preserves_invariants() {
     }
 
     // Panic mid-retain after removing head of Accept and head of x-custom.
-    let res = catch_unwind(AssertUnwindSafe(|| {
+    assert_panics(|| {
         let mut seen = 0usize;
         map.retain(|name, val| {
             seen += 1;
@@ -111,8 +116,7 @@ fn header_map_retain_is_unwind_safe_and_preserves_invariants() {
             }
             !(name.eq_ignore_ascii_case(b"accept") && val == b"text/html") && !(name.eq_ignore_ascii_case(b"x-custom") && val == b"one")
         });
-    }));
-    assert!(res.is_err());
+    });
 
     // Map must remain 100% consistent after caught panic!
     assert_eq!(
@@ -167,17 +171,16 @@ fn extensions_small_to_map_and_unwind_safety() {
     assert_eq!((ext.len(), ext.get::<T<1>>(), ext.get::<T<5>>()), (5, Some(&T::<1>(1)), Some(&T::<5>(5))));
 
     // Panicking closure in get_or_insert_with must not corrupt Extensions.
-    assert!(catch_unwind(AssertUnwindSafe(|| {
+    assert_panics(|| {
         let _ = ext.get_or_insert_with::<u64, _>(|| panic!("boom"));
-    }))
-    .is_err());
+    });
     assert_eq!((ext.len(), ext.contains::<u64>(), ext.get::<T<5>>()), (5, false, Some(&T::<5>(5))));
 
     // Panicking Drop during clear() in both Small and Map modes must leave Extensions empty & reusable.
     let drops = Arc::new(AtomicUsize::new(0));
     let check_clear_unwind = |mut e: Extensions| {
         e.insert(PanicOnDrop { should_panic: true, drops: drops.clone() });
-        assert!(catch_unwind(AssertUnwindSafe(|| e.clear())).is_err());
+        assert_panics(|| e.clear());
         assert_eq!((e.is_empty(), e.len(), e.get::<T<1>>()), (true, 0, None));
         e.insert(T::<2>(20));
         assert_eq!((e.len(), e.get::<T<2>>()), (1, Some(&T::<2>(20))));
@@ -187,10 +190,7 @@ fn extensions_small_to_map_and_unwind_safety() {
     check_clear_unwind(small_ext);
 
     let mut map_ext = Extensions::new();
-    map_ext.insert(T::<1>(1));
-    map_ext.insert(T::<2>(2));
-    map_ext.insert(T::<3>(3));
-    map_ext.insert(T::<4>(4));
+    let _ = (map_ext.insert(T::<1>(1)), map_ext.insert(T::<2>(2)), map_ext.insert(T::<3>(3)), map_ext.insert(T::<4>(4)));
     check_clear_unwind(map_ext);
 }
 
@@ -222,33 +222,25 @@ fn header_map_extend_and_try_extend_are_unwind_safe() {
 
     // 1. Empty-map fast path: panic mid-loop in is_sensitive must roll back to clean empty state.
     let mut empty_map = HeaderMap::new();
-    let res = catch_unwind(AssertUnwindSafe(|| {
+    assert_panics(|| {
         let _ = empty_map.extend_from_headers_with_flags(raw, &hs, |i| {
-            if i == 1 {
-                panic!("is_sensitive panic on empty fast path");
-            }
+            assert!(i != 1, "is_sensitive panic on empty fast path");
             false
         });
-    }));
-    assert!(res.is_err());
+    });
     assert_eq!((empty_map.len(), empty_map.is_empty(), empty_map.iter().count()), (0, true, 0));
-    // Subsequent insert + remove must not underflow wire_bytes.
     empty_map.insert(KnownHeader::Host, b"after.example").unwrap();
-    assert!(empty_map.remove(KnownHeader::Host));
-    assert!(empty_map.is_empty());
+    assert!(empty_map.remove(KnownHeader::Host) && empty_map.is_empty());
 
     // 2. Non-empty path: panic mid-loop in is_sensitive must roll back to exact prior snapshot.
     let mut non_empty = HeaderMap::new();
     non_empty.insert(KnownHeader::Server, b"mh").unwrap();
-    let res = catch_unwind(AssertUnwindSafe(|| {
+    assert_panics(|| {
         let _ = non_empty.extend_from_headers_with_flags(raw, &hs, |i| {
-            if i == 2 {
-                panic!("is_sensitive panic on non-empty path");
-            }
+            assert!(i != 2, "is_sensitive panic on non-empty path");
             false
         });
-    }));
-    assert!(res.is_err());
+    });
     assert_eq!((non_empty.len(), non_empty.iter().count(), non_empty.get(KnownHeader::Server), non_empty.get(KnownHeader::Host)), (1, 1, Some(b"mh".as_slice()), None));
 
     // 3. try_extend: panicking iterator must roll back partial insertions.
@@ -264,13 +256,11 @@ fn header_map_extend_and_try_extend_are_unwind_safe() {
             }
         }
     }
-    let res = catch_unwind(AssertUnwindSafe(|| {
+    assert_panics(|| {
         let _ = non_empty.try_extend(PanicIter(0));
-    }));
-    assert!(res.is_err());
+    });
     assert_eq!((non_empty.len(), non_empty.iter().count(), non_empty.get(KnownHeader::Server), non_empty.get(KnownHeader::Accept)), (1, 1, Some(b"mh".as_slice()), None));
-    assert!(non_empty.remove(KnownHeader::Server));
-    assert!(non_empty.is_empty());
+    assert!(non_empty.remove(KnownHeader::Server) && non_empty.is_empty());
 }
 
 #[cfg(feature = "alloc")]
@@ -282,35 +272,35 @@ fn slab_priority_scheduler_drain_pending_recheck_is_unwind_safe() {
     };
 
     let prio = ExtensiblePriority { urgency: 3, incremental: true };
+    let setup_pending = |ids: &[u32]| {
+        let mut s = SlabPriorityScheduler::<u32>::new();
+        for &id in ids {
+            s.push(id, prio);
+            assert!(s.mark_blocked(id));
+        }
+        s.move_blocked_to_pending_recheck();
+        s
+    };
+    let drain_all = |s: &mut SlabPriorityScheduler<u32>| {
+        let mut out = Vec::new();
+        s.drain_pending_recheck(|id| {
+            out.push(id);
+            PendingRecheckAction::Unblock
+        });
+        out
+    };
 
     // Case A: panic on middle stream; earlier transition commits, remaining streams stay validly linked.
-    let mut sched = SlabPriorityScheduler::<u32>::new();
-    for id in [1u32, 3, 5, 7] {
-        sched.push(id, prio);
-        assert!(sched.mark_blocked(id));
-    }
-    sched.move_blocked_to_pending_recheck();
-
-    let res = catch_unwind(AssertUnwindSafe(|| {
+    let mut sched = setup_pending(&[1, 3, 5, 7]);
+    assert_panics(|| {
         sched.drain_pending_recheck(|id| match id {
             1 => PendingRecheckAction::Unblock,
             3 => panic!("decide panic on stream 3"),
             _ => PendingRecheckAction::KeepBlocked,
         });
-    }));
-    assert!(res.is_err());
-
-    // Stream 1 was unblocked; streams 3, 5, 7 remain queued in pending_recheck.
-    // Removing stream 3 must NOT wipe streams 5 and 7.
-    assert!(sched.remove(3));
-    assert!(sched.mark_unblocked(5));
-    let mut drained = Vec::new();
-    sched.drain_pending_recheck(|id| {
-        drained.push(id);
-        PendingRecheckAction::Unblock
     });
-    assert_eq!(drained, vec![7]);
-
+    assert!(sched.remove(3) && sched.mark_unblocked(5));
+    assert_eq!(drain_all(&mut sched), vec![7]);
     let mut active = Vec::new();
     while let Some(id) = sched.next_stream() {
         active.push(id);
@@ -319,26 +309,13 @@ fn slab_priority_scheduler_drain_pending_recheck_is_unwind_safe() {
     assert_eq!(active, vec![1, 5, 7]);
 
     // Case B: panic on head stream followed immediately by mark_unblocked(head) must preserve tail.
-    let mut sched2 = SlabPriorityScheduler::<u32>::new();
-    for id in [11u32, 13] {
-        sched2.push(id, prio);
-        assert!(sched2.mark_blocked(id));
-    }
-    sched2.move_blocked_to_pending_recheck();
-    let res2 = catch_unwind(AssertUnwindSafe(|| {
+    let mut sched2 = setup_pending(&[11, 13]);
+    assert_panics(|| {
         sched2.drain_pending_recheck(|id| {
-            if id == 11 {
-                panic!("decide panic on head stream");
-            }
+            assert!(id != 11, "decide panic on head stream");
             PendingRecheckAction::Unblock
         });
-    }));
-    assert!(res2.is_err());
-    assert!(sched2.mark_unblocked(11));
-    let mut drained2 = Vec::new();
-    sched2.drain_pending_recheck(|id| {
-        drained2.push(id);
-        PendingRecheckAction::Unblock
     });
-    assert_eq!(drained2, vec![13]);
+    assert!(sched2.mark_unblocked(11));
+    assert_eq!(drain_all(&mut sched2), vec![13]);
 }

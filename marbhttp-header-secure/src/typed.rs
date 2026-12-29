@@ -182,32 +182,17 @@ macro_rules! def_known_newtype {
             }
         }
 
-        impl<'a> TypedHeader<'a> for $ty {
-            type DecodeError = $de;
-            type EncodeError = $ee;
-            const NAME: TypedHeaderName = TypedHeaderName::Known(KnownHeader::$kh);
-
-            #[inline]
-            fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> {
-                Self::parse(value)
-            }
-
-            #[inline]
-            fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> {
-                Self::encode(self, out)
-            }
+        impl_typed_headers! {
+            $ty => (TypedHeaderName::Known(KnownHeader::$kh), $de, $ee, Self::parse, Self::encode);
         }
     };
-}
-
-macro_rules! def_known_ref_newtype {
     (
         $(#[$m:meta])*
         pub struct $ty:ident <'a> ($inner:ty) => $kh:ident, $de:ty, $ee:ty, $dec:expr, $enc:expr;
     ) => {
         $(#[$m])*
         #[repr(transparent)]
-        #[derive(Clone, Copy, PartialEq, Eq)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub struct $ty<'a>(pub $inner);
 
         impl<'a> $ty<'a> {
@@ -224,21 +209,22 @@ macro_rules! def_known_ref_newtype {
             }
         }
 
-        impl<'a> TypedHeader<'a> for $ty<'a> {
-            type DecodeError = $de;
-            type EncodeError = $ee;
-            const NAME: TypedHeaderName = TypedHeaderName::Known(KnownHeader::$kh);
-
-            #[inline]
-            fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> {
-                Self::parse(value)
-            }
-
-            #[inline]
-            fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> {
-                Self::encode(self, out)
-            }
+        impl_typed_headers! {
+            $ty<'a> => (TypedHeaderName::Known(KnownHeader::$kh), $de, $ee, Self::parse, Self::encode);
         }
+    };
+}
+
+macro_rules! def_date_headers {
+    ($( $(#[$m:meta])* pub struct $ty:ident => $kh:ident; )+) => {
+        $(
+            def_known_newtype! {
+                $(#[$m])*
+                pub struct $ty(HttpDate) => $kh, CookieError, SinkOverflow,
+                    HttpDate::_parse_rfc9110,
+                    |d: &HttpDate, out: &mut S| HttpDate::encode(*d, out);
+            }
+        )+
     };
 }
 
@@ -274,20 +260,8 @@ macro_rules! def_validated_slice_header {
             }
         }
 
-        impl<'a> TypedHeader<'a> for $ty<'a> {
-            type DecodeError = SecureError;
-            type EncodeError = SinkOverflow;
-            const NAME: TypedHeaderName = TypedHeaderName::Known(KnownHeader::$kh);
-
-            #[inline]
-            fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> {
-                Self::parse(value)
-            }
-
-            #[inline]
-            fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> {
-                Self::encode(self, out)
-            }
+        impl_typed_headers! {
+            $ty<'a> => (TypedHeaderName::Known(KnownHeader::$kh), SecureError, SinkOverflow, Self::parse, Self::encode);
         }
     };
 }
@@ -336,45 +310,22 @@ def_known_newtype! {
         |n: &u64, out: &mut S| crate::sink::write_atomic(out, |s| crate::write_u64_sink(*n, s));
 }
 
-def_known_newtype! {
+def_date_headers! {
     /// Typed RFC 9110 §8.8.2 `Last-Modified` header.
-    pub struct LastModified(HttpDate) => LastModified, CookieError, SinkOverflow,
-        HttpDate::_parse_rfc9110,
-        |d: &HttpDate, out: &mut S| HttpDate::encode(*d, out);
-}
-
-def_known_newtype! {
+    pub struct LastModified => LastModified;
     /// Typed RFC 9111 §5.3 `Expires` header.
-    pub struct Expires(HttpDate) => Expires, CookieError, SinkOverflow,
-        HttpDate::_parse_rfc9110,
-        |d: &HttpDate, out: &mut S| HttpDate::encode(*d, out);
-}
-
-def_known_newtype! {
+    pub struct Expires => Expires;
     /// Typed RFC 9110 §13.1.3 `If-Modified-Since` header.
-    pub struct IfModifiedSince(HttpDate) => IfModifiedSince, CookieError, SinkOverflow,
-        HttpDate::_parse_rfc9110,
-        |d: &HttpDate, out: &mut S| HttpDate::encode(*d, out);
+    pub struct IfModifiedSince => IfModifiedSince;
+    /// Typed RFC 9110 §13.1.4 `If-Unmodified-Since` header.
+    pub struct IfUnmodifiedSince => IfUnmodifiedSince;
 }
 
 def_known_newtype! {
-    /// Typed RFC 9110 §13.1.4 `If-Unmodified-Since` header.
-    pub struct IfUnmodifiedSince(HttpDate) => IfUnmodifiedSince, CookieError, SinkOverflow,
-        HttpDate::_parse_rfc9110,
-        |d: &HttpDate, out: &mut S| HttpDate::encode(*d, out);
-}
-
-def_known_ref_newtype! {
     /// Typed RFC 9110 §11.7.2 `Proxy-Authorization` header.
     pub struct ProxyAuthorization<'a>(Credentials<'a>) => ProxyAuthorization, AuthError, AuthError,
         parse_authorization,
         |c: &Credentials<'a>, out: &mut S| c.encode(out);
-}
-
-impl core::fmt::Debug for ProxyAuthorization<'_> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_tuple("ProxyAuthorization").field(&self.0).finish()
-    }
 }
 
 def_known_newtype! {
@@ -391,17 +342,11 @@ def_known_newtype! {
         |secs: &u64, out: &mut S| crate::cors::encode_max_age(*secs, out);
 }
 
-def_known_ref_newtype! {
+def_known_newtype! {
     /// Typed Fetch `Access-Control-Expose-Headers` header.
     pub struct AccessControlExposeHeaders<'a>(CorsHeaderList<'a>) => AccessControlExposeHeaders, CorsError, CorsError,
         crate::cors::parse_expose_headers,
         |list: &CorsHeaderList<'a>, out: &mut S| list.encode(out);
-}
-
-impl core::fmt::Debug for AccessControlExposeHeaders<'_> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_tuple("AccessControlExposeHeaders").field(&self.0).finish()
-    }
 }
 
 def_validated_slice_header! {
@@ -437,6 +382,19 @@ def_known_newtype! {
 }
 
 const MAX_COMBINED_LINES: usize = 8;
+
+#[inline]
+fn encode_combined_lines<S: ByteSink + ?Sized>(lines: &[&[u8]], out: &mut S) -> Result<usize, SinkOverflow> {
+    crate::sink::write_atomic(out, |s| {
+        for (idx, &line) in lines.iter().enumerate() {
+            if idx > 0 {
+                s.try_extend_from_slice(b", ")?;
+            }
+            s.try_extend_from_slice(line)?;
+        }
+        Ok(())
+    })
+}
 
 #[inline]
 fn validate_connection_line(raw: &[u8]) -> Result<&[u8], SecureError> {
@@ -513,31 +471,7 @@ impl<'a> Connection<'a> {
     /// Transactionally encodes the combined `Connection` header value into `out`.
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
-        crate::sink::write_atomic(out, |s| {
-            for (idx, &line) in self.lines().iter().enumerate() {
-                if idx > 0 {
-                    s.try_extend_from_slice(b", ")?;
-                }
-                s.try_extend_from_slice(line)?;
-            }
-            Ok(())
-        })
-    }
-}
-
-impl<'a> TypedHeader<'a> for Connection<'a> {
-    type DecodeError = SecureError;
-    type EncodeError = SinkOverflow;
-    const NAME: TypedHeaderName = TypedHeaderName::Known(KnownHeader::Connection);
-
-    #[inline]
-    fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> {
-        Self::parse(value)
-    }
-
-    #[inline]
-    fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> {
-        Self::encode(self, out)
+        encode_combined_lines(self.lines(), out)
     }
 }
 
@@ -586,32 +520,13 @@ impl<'a> TransferEncoding<'a> {
     /// Transactionally encodes the combined `Transfer-Encoding` header value into `out`.
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
-        crate::sink::write_atomic(out, |s| {
-            for (idx, &line) in self.lines().iter().enumerate() {
-                if idx > 0 {
-                    s.try_extend_from_slice(b", ")?;
-                }
-                s.try_extend_from_slice(line)?;
-            }
-            Ok(())
-        })
+        encode_combined_lines(self.lines(), out)
     }
 }
 
-impl<'a> TypedHeader<'a> for TransferEncoding<'a> {
-    type DecodeError = SecureError;
-    type EncodeError = SinkOverflow;
-    const NAME: TypedHeaderName = TypedHeaderName::Known(KnownHeader::TransferEncoding);
-
-    #[inline]
-    fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> {
-        Self::parse(value)
-    }
-
-    #[inline]
-    fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> {
-        Self::encode(self, out)
-    }
+impl_typed_headers! {
+    Connection<'a> => (TypedHeaderName::Known(KnownHeader::Connection), SecureError, SinkOverflow, Self::parse, Self::encode);
+    TransferEncoding<'a> => (TypedHeaderName::Known(KnownHeader::TransferEncoding), SecureError, SinkOverflow, Self::parse, Self::encode);
 }
 
 impl<'a> CombinableTypedHeader<'a> for TransferEncoding<'a> {

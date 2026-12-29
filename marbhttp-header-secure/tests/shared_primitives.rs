@@ -126,15 +126,15 @@ fn trailer_allowlist_stack_and_large_paths() {
 fn outbound_header_validator_step_and_cache_meta() {
     let cfg = SecureConfig::default();
     let mut v = OutboundHeaderValidator::new(OutboundMode::Request);
-    for &(n, val, reg, exp) in &[
-        (b":method".as_slice(), b"GET".as_slice(), false, OutboundStepInfo { is_pseudo: true, is_priority: false, is_capsule_protocol: false }),
-        (b":scheme", b"https", false, OutboundStepInfo { is_pseudo: true, is_priority: false, is_capsule_protocol: false }),
-        (b":authority", b"example.com", false, OutboundStepInfo { is_pseudo: true, is_priority: false, is_capsule_protocol: false }),
-        (b":path", b"/v1/items?a=1", false, OutboundStepInfo { is_pseudo: true, is_priority: false, is_capsule_protocol: false }),
-        (b"priority", b"u=1, i", true, OutboundStepInfo { is_pseudo: false, is_priority: true, is_capsule_protocol: false }),
-        (b"capsule-protocol", b"?1", true, OutboundStepInfo { is_pseudo: false, is_priority: false, is_capsule_protocol: true }),
+    for &(n, val, reg, is_pseudo, is_priority, is_capsule_protocol) in &[
+        (b":method".as_slice(), b"GET".as_slice(), false, true, false, false),
+        (b":scheme", b"https", false, true, false, false),
+        (b":authority", b"example.com", false, true, false, false),
+        (b":path", b"/v1/items?a=1", false, true, false, false),
+        (b"priority", b"u=1, i", true, false, true, false),
+        (b"capsule-protocol", b"?1", true, false, false, true),
     ] {
-        assert_eq!(v.step(n, val, reg, false, &cfg).unwrap(), exp);
+        assert_eq!(v.step(n, val, reg, false, &cfg).unwrap(), OutboundStepInfo { is_pseudo, is_priority, is_capsule_protocol });
     }
     let meta = v.cache_meta();
     assert_eq!((meta.header_count, meta.max_name_len, meta.max_val_len, meta.path_len), (6, 16, 13, 13));
@@ -290,26 +290,28 @@ fn base64_shared_primitives_standard_and_url() {
     }
 
     // Standard Base64 validation & constant-time decode
-    assert!(base64::is_valid_standard(b"", true));
-    assert!(!base64::is_valid_standard(b"", false));
-    assert!(base64::is_valid_standard(b"Zm9vYmFy", false));
-    assert!(base64::is_valid_standard(b"Zm9vYg==", false));
-    assert!(base64::is_valid_standard(b"Zm9vYmE=", false));
-    assert!(!base64::is_valid_standard(b"Zm9vY===", false));
-    assert!(!base64::is_valid_standard(b"Zm9vYg", false));
-    assert!(!base64::is_valid_standard(b"Zm9v-g==", false));
+    for &(raw, allow_empty, ok) in &[
+        (b"".as_slice(), true, true),
+        (b"", false, false),
+        (b"Zm9vYmFy", false, true),
+        (b"Zm9vYg==", false, true),
+        (b"Zm9vYmE=", false, true),
+        (b"Zm9vY===", false, false),
+        (b"Zm9vYg", false, false),
+        (b"Zm9v-g==", false, false),
+    ] {
+        assert_eq!(base64::is_valid_standard(raw, allow_empty), ok);
+    }
 
     let mut decoded = [0u8; 16];
     let (dec_len, bad) = base64::decode_standard_ct(b"dGhlIHNhbXBsZSBub25jZQ==", &mut decoded).unwrap();
     assert_eq!((dec_len, bad, &decoded[..dec_len]), (16, 0, b"the sample nonce".as_slice()));
-    assert!(base64::is_valid_standard_fixed(b"dGhlIHNhbXBsZSBub25jZQ==", 24, 2));
-    assert!(!base64::is_valid_standard_fixed(b"dGhlIHNhbXBsZSBub25jZQ==", 24, 1));
-    assert!(!base64::is_valid_standard_fixed(b"dGhlIHNhbXBsZSBub25jZQ==", 20, 2));
-
-    // CSP token allows both standard and base64url chars with valid padding
-    assert!(base64::is_valid_csp_token(b"abc-_+/="));
-    assert!(!base64::is_valid_csp_token(b"abc=def="));
-    assert!(!base64::is_valid_csp_token(b"abc def"));
+    for (len, pad, ok) in [(24, 2, true), (24, 1, false), (20, 2, false)] {
+        assert_eq!(base64::is_valid_standard_fixed(b"dGhlIHNhbXBsZSBub25jZQ==", len, pad), ok);
+    }
+    for &(tok, ok) in &[(b"abc-_+/=".as_slice(), true), (b"abc=def=", false), (b"abc def", false)] {
+        assert_eq!(base64::is_valid_csp_token(tok), ok);
+    }
 }
 
 #[test]
@@ -337,46 +339,34 @@ fn validate_fast_bailout_resumes_and_preserves_errors() {
     }
 
     let cfg = SecureConfig::default();
+    let check_req = |raw: &[u8]| validate_request_headers_strict(raw, &parse_hdrs(raw), &cfg, None, 1, None);
 
     // 1. Mid-list bailout on Connection: keep-alive, upgrade + Upgrade after ordinary headers
     let raw_upgrade = b"Host: example.com\r\nUser-Agent: test/1.0\r\nAccept: */*\r\nConnection: keep-alive, upgrade\r\nUpgrade: websocket\r\n\r\n";
     let hdrs_up = parse_hdrs(raw_upgrade);
     let ok = validate_request_headers_strict(raw_upgrade, &hdrs_up, &cfg, None, 1, None).unwrap();
     assert!(ok.upgrade.is_some() && ok.connection.has_upgrade() && ok.host.is_some());
-    let ok_pre = validate_preparsed_request_headers(raw_upgrade, &hdrs_up, &cfg, None, 1, None).unwrap();
-    assert_eq!(ok_pre, ok);
+    assert_eq!(validate_preparsed_request_headers(raw_upgrade, &hdrs_up, &cfg, None, 1, None).unwrap(), ok);
 
     // 2. Mid-list bailout on Expect: 100-continue after Host + ordinary headers + Content-Length
-    let raw_expect = b"Host: example.com\r\nX-A: 1\r\nX-B: 2\r\nContent-Length: 42\r\nExpect: 100-continue\r\n\r\n";
-    let hdrs_exp = parse_hdrs(raw_expect);
-    let ok_exp = validate_request_headers_strict(raw_expect, &hdrs_exp, &cfg, None, 1, None).unwrap();
+    let ok_exp = check_req(b"Host: example.com\r\nX-A: 1\r\nX-B: 2\r\nContent-Length: 42\r\nExpect: 100-continue\r\n\r\n").unwrap();
     assert!(ok_exp.expect_100_continue && ok_exp.content_length == Some(42));
 
-    // 3. Duplicate Host after bailout trigger (Connection) must still be caught
-    let raw_dup_host = b"Host: a.example\r\nConnection: keep-alive\r\nHost: b.example\r\n\r\n";
-    let hdrs_dup = parse_hdrs(raw_dup_host);
-    assert_eq!(validate_request_headers_strict(raw_dup_host, &hdrs_dup, &cfg, None, 1, None).unwrap_err(), SecureError::DuplicateHost);
-
-    // 4. Bare LF BEFORE a bailout header must still be rejected (forces full fallback from 0)
-    let raw_bare_before = b"Host: a.example\nX-A: 1\r\nExpect: 100-continue\r\n\r\n";
-    let hdrs_bb = parse_hdrs(raw_bare_before);
-    assert_eq!(validate_request_headers_strict(raw_bare_before, &hdrs_bb, &cfg, None, 1, None).unwrap_err(), SecureError::BareLineEnding);
-
-    // 5. Bare LF AFTER a bailout header must also be rejected
-    let raw_bare_after = b"Host: a.example\r\nExpect: 100-continue\r\nX-A: 1\n\r\n";
-    let hdrs_ba = parse_hdrs(raw_bare_after);
-    assert_eq!(validate_request_headers_strict(raw_bare_after, &hdrs_ba, &cfg, None, 1, None).unwrap_err(), SecureError::BareLineEnding);
+    // 3-5. Duplicate Host and bare LF before/after bailout header must be rejected
+    for &(raw, exp) in &[
+        (b"Host: a.example\r\nConnection: keep-alive\r\nHost: b.example\r\n\r\n".as_slice(), SecureError::DuplicateHost),
+        (b"Host: a.example\nX-A: 1\r\nExpect: 100-continue\r\n\r\n", SecureError::BareLineEnding),
+        (b"Host: a.example\r\nExpect: 100-continue\r\nX-A: 1\n\r\n", SecureError::BareLineEnding),
+    ] {
+        assert_eq!(check_req(raw), Err(exp));
+    }
 
     // 6. Tab in header value triggers bailout and succeeds via slow-path resume
-    let raw_tab = b"Host: example.com\r\nX-One: alpha\r\nX-Tab: a\tb\r\nX-Two: beta\r\n\r\n";
-    let hdrs_tab = parse_hdrs(raw_tab);
-    let ok_tab = validate_request_headers_strict(raw_tab, &hdrs_tab, &cfg, None, 1, None).unwrap();
-    assert!(ok_tab.host.is_some());
+    assert!(check_req(b"Host: example.com\r\nX-One: alpha\r\nX-Tab: a\tb\r\nX-Two: beta\r\n\r\n").unwrap().host.is_some());
 
     // 7. Response bailout on Connection: close + Content-Length after normal headers
     let raw_resp = b"Server: mh\r\nX-A: 1\r\nConnection: close\r\nContent-Length: 10\r\n\r\n";
-    let hdrs_resp = parse_hdrs(raw_resp);
-    let ok_resp = validate_response_headers(raw_resp, &hdrs_resp, &cfg, 1, Some(200)).unwrap();
+    let ok_resp = validate_response_headers(raw_resp, &parse_hdrs(raw_resp), &cfg, 1, Some(200)).unwrap();
     assert!(ok_resp.connection.has_close() && ok_resp.content_length == Some(10));
 }
 
@@ -395,16 +385,18 @@ fn traceparent_fused_swar_hex_decode() {
     let tp_ext = Traceparent::parse(b"01-0123456789abcdef0123456789abcdef-fedcba9876543210-00-ext").unwrap();
     assert_eq!(tp_ext.version, 0x01);
 
-    // Uppercase hex must be rejected
-    assert_eq!(Traceparent::parse(b"00-0123456789ABCDEF0123456789abcdef-fedcba9876543210-01"), Err(TraceContextError::InvalidHex));
-    // Non-hex chars in every 8-byte lane
-    assert_eq!(Traceparent::parse(b"00-g123456789abcdef0123456789abcdef-fedcba9876543210-01"), Err(TraceContextError::InvalidHex));
-    assert_eq!(Traceparent::parse(b"00-0123456789abcdef0123456789abcdeg-fedcba9876543210-01"), Err(TraceContextError::InvalidHex));
-    assert_eq!(Traceparent::parse(b"00-0123456789abcdef0123456789abcdef-fedcba987654321g-01"), Err(TraceContextError::InvalidHex));
-    // Zero trace-id / zero parent-id / unsupported version ff
-    assert_eq!(Traceparent::parse(b"00-00000000000000000000000000000000-fedcba9876543210-01"), Err(TraceContextError::ZeroTraceId));
-    assert_eq!(Traceparent::parse(b"00-0123456789abcdef0123456789abcdef-0000000000000000-01"), Err(TraceContextError::ZeroParentId));
-    assert_eq!(Traceparent::parse(b"ff-0123456789abcdef0123456789abcdef-fedcba9876543210-01"), Err(TraceContextError::UnsupportedVersion));
+    // Uppercase, non-hex in every 8-byte lane, zero IDs, and unsupported version ff
+    for &(raw, err) in &[
+        (b"00-0123456789ABCDEF0123456789abcdef-fedcba9876543210-01".as_slice(), TraceContextError::InvalidHex),
+        (b"00-g123456789abcdef0123456789abcdef-fedcba9876543210-01", TraceContextError::InvalidHex),
+        (b"00-0123456789abcdef0123456789abcdeg-fedcba9876543210-01", TraceContextError::InvalidHex),
+        (b"00-0123456789abcdef0123456789abcdef-fedcba987654321g-01", TraceContextError::InvalidHex),
+        (b"00-00000000000000000000000000000000-fedcba9876543210-01", TraceContextError::ZeroTraceId),
+        (b"00-0123456789abcdef0123456789abcdef-0000000000000000-01", TraceContextError::ZeroParentId),
+        (b"ff-0123456789abcdef0123456789abcdef-fedcba9876543210-01", TraceContextError::UnsupportedVersion),
+    ] {
+        assert_eq!(Traceparent::parse(raw), Err(err));
+    }
 }
 
 #[test]
@@ -463,23 +455,8 @@ fn direct_vec_huffman_stage_buf_and_generic_capsule() {
     use marbhttp_header_secure::ByteSink;
 
     // Direct Vec<u8> prefixed string encoding parity with ByteSink path across prefix_bits & boundaries
-    let mut inputs: Vec<Vec<u8>> = vec![
-        b"".to_vec(),
-        b"a".to_vec(),
-        b"ab".to_vec(),
-        b"abc".to_vec(),
-        b"www.example.com".to_vec(),
-        b"/api/v1/items/1234567890?filter=active".to_vec(),
-        vec![0xff; 16],
-        vec![b'a'; 126],
-        vec![b'a'; 127],
-        vec![b'a'; 128],
-        vec![0xff; 126],
-        vec![0xff; 127],
-        vec![0xff; 128],
-        vec![b'e'; 300],
-        vec![0xff; 300],
-    ];
+    let mut inputs: Vec<Vec<u8>> = [b"".as_slice(), b"a", b"ab", b"abc", b"www.example.com", b"/api/v1/items/1234567890?filter=active"].into_iter().map(<[u8]>::to_vec).collect();
+    inputs.extend([16, 126, 127, 128, 300].into_iter().flat_map(|n| [vec![b'a'; n], vec![0xff; n]]));
     inputs.push((0u8..=255).collect());
     for pb in [3u8, 5, 7, 8] {
         let h_bit = if pb < 8 { 1u8 << pb } else { 0 };
@@ -500,30 +477,21 @@ fn direct_vec_huffman_stage_buf_and_generic_capsule() {
 
     // StageBuf inline -> spill -> truncate behavior
     let mut sb = StageBuf::new(4);
-    assert!(sb.is_inline());
     sb.push_byte(0xAA);
     sb.push_prefixed_int(1337, 5, 0x20);
     sb.push_str_prefixed(b"www.example.com", (7, 0x80, 0x00), true);
-    assert!(sb.is_inline());
-    assert!(sb.inline_slice_mut().is_some());
+    assert!(sb.is_inline() && sb.inline_slice_mut().is_some());
     let before_spill = sb.payload_from(4).to_vec();
     sb.try_extend_from_slice(&[0x55; 300]).unwrap();
-    assert!(!sb.is_inline());
-    assert!(sb.inline_slice_mut().is_none());
-    assert_eq!(&sb.payload_from(4)[..before_spill.len()], before_spill.as_slice());
+    assert!(!sb.is_inline() && sb.inline_slice_mut().is_none() && &sb.payload_from(4)[..before_spill.len()] == before_spill.as_slice());
     sb.truncate(4 + before_spill.len());
     assert_eq!(sb.payload_from(4), before_spill.as_slice());
 
     // Generic RFC 9297 Capsule encode/decode round-trip
     let mut wire = Vec::new();
-    let dgram = Capsule::Datagram { payload: b"hello" };
-    let n = encode_capsule(&dgram, &mut wire).unwrap();
-    assert_eq!((dgram.capsule_type(), dgram.payload(), dgram.is_unknown()), (CAPSULE_TYPE_DATAGRAM, b"hello".as_slice(), false));
-    assert_eq!(decode_capsule(&wire, 64).unwrap(), (dgram, n));
-
-    wire.clear();
-    let unk = Capsule::Unknown { capsule_type: 0x42, value: b"ext" };
-    let n2 = encode_capsule(&unk, &mut wire).unwrap();
-    assert_eq!((unk.capsule_type(), unk.payload(), unk.is_unknown()), (0x42, b"ext".as_slice(), true));
-    assert_eq!(decode_capsule(&wire, 64).unwrap(), (unk, n2));
+    for (cap, ty, payload, is_unk) in [(Capsule::Datagram { payload: b"hello" }, CAPSULE_TYPE_DATAGRAM, b"hello".as_slice(), false), (Capsule::Unknown { capsule_type: 0x42, value: b"ext" }, 0x42, b"ext", true)] {
+        wire.clear();
+        let n = encode_capsule(&cap, &mut wire).unwrap();
+        assert_eq!((cap.capsule_type(), cap.payload(), cap.is_unknown(), decode_capsule(&wire, 64).unwrap()), (ty, payload, is_unk, (cap, n)));
+    }
 }

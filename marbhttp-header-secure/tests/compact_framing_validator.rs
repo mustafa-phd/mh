@@ -1,6 +1,10 @@
 //! Integration tests for static LUTs, compact stack containers, single-pass RFC codecs,
 //! resumable framing, unified HTTP/1.1 encoding, strict RequestHead, and OutboundHeaderValidator.
 
+#[path = "common/enc.rs"]
+mod enc;
+
+use enc::enc_with;
 use marbhttp_header_secure::auth::{parse_authorization, parse_challenges, AuthPayload, AuthScheme, Credentials};
 use marbhttp_header_secure::binary_http::{write_http1_request, BinaryHttpError, OutboundHeaderValidator, OutboundMode, RequestMethod};
 use marbhttp_header_secure::sfv::Item;
@@ -44,10 +48,7 @@ fn sfv_params_dedup_many_unique_keys_nostd_compatible() {
     k30=30;k31=31;k32=32;k33=33;k34=34;k35=35;k36=36;k37=37;k38=38;k39=39;\
     k00=100;k19=119;k39=139";
     let item = Item::parse(raw).unwrap();
-    let mut buf = [0u8; 1024];
-    let mut sink = SliceSink::new(&mut buf);
-    item.encode(&mut sink).unwrap();
-    let out = sink.as_slice();
+    let out = enc_with(1024, |s| item.encode(s));
     // Last-wins deduplication: k00=100, k19=119, k39=139, and each key appears once.
     assert!(
         out.windows(8).any(|w| w == b";k00=100")
@@ -57,10 +58,7 @@ fn sfv_params_dedup_many_unique_keys_nostd_compatible() {
             && out.iter().filter(|&&b| b == b';').count() == 40
     );
     // Direct Params::encode with >=4 params and no duplicates.
-    let mut s2_buf = [0u8; 64];
-    let mut s2 = SliceSink::new(&mut s2_buf);
-    Item::parse(b"1;a=1;b=2;c=3;d=4;e=5").unwrap().params.encode(&mut s2).unwrap();
-    assert_eq!(s2.as_slice(), b";a=1;b=2;c=3;d=4;e=5");
+    assert_eq!(enc_with(64, |s| Item::parse(b"1;a=1;b=2;c=3;d=4;e=5").unwrap().params.encode(s)), b";a=1;b=2;c=3;d=4;e=5");
 }
 #[test]
 fn auth_cached_and_fallback_param_iter() {
@@ -257,7 +255,6 @@ mod alloc_tests {
     #[test]
     fn binary_http_macro_heads_methods_and_http1_translation() {
         use marbhttp_header_secure::binary_http::{RequestMethod, ValidationProvenance};
-        use marbhttp_header_secure::SliceSink;
         struct MockScratch {
             buf: Vec<u8>,
             hdrs: Vec<Header>,
@@ -302,36 +299,27 @@ mod alloc_tests {
         // Request with :authority and host: effective_host prefers :authority, regular_headers skips pseudos.
         let sc = MockScratch::from_pairs(&[(b":method", b"HEAD"), (b":scheme", b"https"), (b":authority", b"auth.example"), (b":path", b"/v1"), (b"host", b"AUTH.EXAMPLE"), (b"x-id", b"7")]);
         let req = validate_mock_req(&sc, &cfg).unwrap();
-        assert_eq!(req.effective_host(&sc), Some(b"auth.example".as_slice()));
-        assert_eq!(req.regular_headers(&sc).len(), 2);
-        assert_eq!(req.request_method(&sc), RequestMethod::Head);
-        let mut raw = [0u8; 256];
-        let mut sink = SliceSink::new(&mut raw);
-        req.write_http1(&sc, &mut sink).unwrap();
-        assert_eq!(sink.as_slice(), b"HEAD /v1 HTTP/1.1\r\nhost: AUTH.EXAMPLE\r\nx-id: 7\r\n\r\n");
+        assert_eq!((req.effective_host(&sc), req.regular_headers(&sc).len(), req.request_method(&sc)), (Some(b"auth.example".as_slice()), 2, RequestMethod::Head));
+        let wire = super::enc_with(256, |s| req.write_http1(&sc, s));
+        assert_eq!(wire, b"HEAD /v1 HTTP/1.1\r\nhost: AUTH.EXAMPLE\r\nx-id: 7\r\n\r\n");
         let mut verified = Vec::new();
         let outcome = req.to_verified_http1(&sc, &cfg, &mut verified).unwrap();
-        assert_eq!(verified.as_slice(), sink.as_slice());
-        assert_eq!(outcome.header_count, 2);
+        assert_eq!((verified.as_slice(), outcome.header_count), (wire.as_slice(), 2));
         // Request with only host (no :authority): effective_host falls back to host.
         let sc_host = MockScratch::from_pairs(&[(b":method", b"GET"), (b":scheme", b"http"), (b":path", b"/"), (b"host", b"fallback.example")]);
         let req_host = validate_mock_req(&sc_host, &cfg).unwrap();
-        assert_eq!(req_host.effective_host(&sc_host), Some(b"fallback.example".as_slice()));
-        assert_eq!(req_host.request_method(&sc_host), RequestMethod::Other);
+        assert_eq!((req_host.effective_host(&sc_host), req_host.request_method(&sc_host)), (Some(b"fallback.example".as_slice()), RequestMethod::Other));
         // Extended CONNECT rejects write_http1 and to_verified_http1 with InvalidPseudoHeader.
         let sc_ext = MockScratch::from_pairs(&[(b":method", b"CONNECT"), (b":protocol", b"websocket"), (b":scheme", b"https"), (b":authority", b"ws.example"), (b":path", b"/ws")]);
         let req_ext = validate_mock_req(&sc_ext, &cfg).unwrap();
-        assert_eq!(req_ext.request_method(&sc_ext), RequestMethod::Connect);
-        assert_eq!(req_ext.write_http1(&sc_ext, &mut Vec::new()), Err(MockErr::InvalidPseudoHeader));
-        assert_eq!(req_ext.to_verified_http1(&sc_ext, &cfg, &mut Vec::new()), Err(MockErr::InvalidPseudoHeader));
+        assert_eq!(
+            (req_ext.request_method(&sc_ext), req_ext.write_http1(&sc_ext, &mut Vec::new()), req_ext.to_verified_http1(&sc_ext, &cfg, &mut Vec::new())),
+            (RequestMethod::Connect, Err(MockErr::InvalidPseudoHeader), Err(MockErr::InvalidPseudoHeader))
+        );
         // Response regular_headers and write_http1.
         let sc_resp = MockScratch::from_pairs(&[(b":status", b"200"), (b"content-length", b"5"), (b"x-r", b"ok")]);
         let resp = validate_mock_resp(&sc_resp, &cfg).unwrap();
-        assert_eq!(resp.regular_headers(&sc_resp).len(), 2);
-        let mut rwire = [0u8; 128];
-        let mut rsink = SliceSink::new(&mut rwire);
-        resp.write_http1(&sc_resp, &mut rsink).unwrap();
-        assert_eq!(rsink.as_slice(), b"HTTP/1.1 200 \r\ncontent-length: 5\r\nx-r: ok\r\n\r\n");
+        assert_eq!((resp.regular_headers(&sc_resp).len(), super::enc_with(128, |s| resp.write_http1(&sc_resp, s)).as_slice()), (2, b"HTTP/1.1 200 \r\ncontent-length: 5\r\nx-r: ok\r\n\r\n".as_slice()));
         // Trailers helper sanity.
         let sc_trl = MockScratch::from_pairs(&[(b"x-checksum", b"abc")]);
         assert!(validate_mock_trailers(&sc_trl, &cfg).is_ok());
