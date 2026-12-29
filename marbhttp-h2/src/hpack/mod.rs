@@ -336,7 +336,7 @@ pub(super) trait CacheSlot {
 #[repr(C)]
 #[derive(Clone, Debug)]
 pub(super) struct SlotRing<T: CacheSlot, const N: usize> {
-    slots: alloc::boxed::Box<[T]>,
+    pub(super) slots: [T; N],
     pub(super) used: u8,
     order: [u8; N],
     pub(super) tags: [u16; N],
@@ -345,43 +345,18 @@ pub(super) struct SlotRing<T: CacheSlot, const N: usize> {
 impl<T: CacheSlot, const N: usize> SlotRing<T, N> {
     #[inline]
     pub(super) fn new() -> Self {
-        let mut slots = Vec::with_capacity(N);
-        for _ in 0..N {
-            slots.push(T::empty());
-        }
-        Self { slots: slots.into_boxed_slice(), used: 0, order: init_order(), tags: [0; N] }
+        Self { slots: core::array::from_fn(|_| T::empty()), used: 0, order: init_order(), tags: [0; N] }
     }
 
     #[inline(always)]
-    pub(super) fn mru(&self) -> Option<&T> {
-        (self.used > 0).then(|| &self.slots[self.order[0] as usize])
+    pub(super) fn slot_id(&self, rank: usize) -> usize {
+        let idx = if rank < N { rank } else { 0 };
+        self.order[idx] as usize
     }
 
     #[inline(always)]
     pub(super) fn slot(&self, rank: usize) -> &T {
-        let idx = if rank < N { rank } else { 0 };
-        &self.slots[self.order[idx] as usize]
-    }
-
-    #[inline(always)]
-    pub(super) fn slot_mut(&mut self, rank: usize) -> &mut T {
-        let idx = if rank < N { rank } else { 0 };
-        &mut self.slots[self.order[idx] as usize]
-    }
-
-    #[inline(always)]
-    pub(super) fn has_other_tag(&self, want: u16) -> bool {
-        let used = self.used as usize;
-        if used <= 1 {
-            return false;
-        }
-        let mut hit = false;
-        let mut i = 1usize;
-        while i < N {
-            hit |= (i < used) & (self.tags[i] == want);
-            i += 1;
-        }
-        hit
+        &self.slots[self.slot_id(rank)]
     }
 
     #[inline]
@@ -393,7 +368,7 @@ impl<T: CacheSlot, const N: usize> SlotRing<T, N> {
     }
 
     #[inline]
-    pub(super) fn alloc_mru(&mut self, tag: u16) -> &mut T {
+    pub(super) fn alloc_mru_id(&mut self, tag: u16) -> usize {
         let used = self.used as usize;
         if used < N {
             if used > 0 {
@@ -406,13 +381,13 @@ impl<T: CacheSlot, const N: usize> SlotRing<T, N> {
             self.tags.rotate_right(1);
         }
         self.tags[0] = tag;
-        &mut self.slots[self.order[0] as usize]
+        self.order[0] as usize
     }
 
     #[inline]
     pub(super) fn clear(&mut self, reset_meta: bool) {
         self.tags = [0; N];
-        for s in &mut *self.slots {
+        for s in &mut self.slots {
             s.clear_slot();
         }
         if reset_meta {
@@ -420,6 +395,51 @@ impl<T: CacheSlot, const N: usize> SlotRing<T, N> {
             self.order = init_order();
         }
     }
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn compact_byte_arena<S>(buf: &mut Vec<u8>, mru: &mut S, rest: &mut [S], get_span: impl Fn(&S) -> (usize, usize), set_off: impl Fn(&mut S, usize)) -> usize {
+    let mut order = [0usize; CACHE_SLOTS];
+    let mut count = 0usize;
+    if get_span(mru).1 > 0 {
+        order[count] = 0;
+        count += 1;
+    }
+    for (i, s) in rest.iter().enumerate() {
+        if count < CACHE_SLOTS && get_span(s).1 > 0 {
+            order[count] = i + 1;
+            count += 1;
+        }
+    }
+    let span_of = |idx: usize, m: &S, r: &[S]| if idx == 0 { get_span(m) } else { get_span(&r[idx - 1]) };
+    let mut i = 1usize;
+    while i < count {
+        let idx = order[i];
+        let off = span_of(idx, mru, rest).0;
+        let mut j = i;
+        while j > 0 && span_of(order[j - 1], mru, rest).0 > off {
+            order[j] = order[j - 1];
+            j -= 1;
+        }
+        order[j] = idx;
+        i += 1;
+    }
+    let mut write_pos = 0usize;
+    for &idx in &order[..count] {
+        let (off, len) = span_of(idx, mru, rest);
+        if off != write_pos {
+            buf.copy_within(off..off + len, write_pos);
+            if idx == 0 {
+                set_off(mru, write_pos);
+            } else {
+                set_off(&mut rest[idx - 1], write_pos);
+            }
+        }
+        write_pos += len;
+    }
+    buf.truncate(write_pos);
+    write_pos
 }
 
 /// Decodes an RFC 7541 §5.1 variable-length integer with `prefix_bits` in `1..=8`, returning `(value, bytes_consumed)`.

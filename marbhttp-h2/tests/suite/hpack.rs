@@ -1607,3 +1607,90 @@ fn dec_cache_slot_ring_and_single_pass_mid_diff_roundtrip() {
         assert!(validate_h2_request(&sc2, &sec).is_ok());
     }
 }
+
+#[test]
+fn hpack_flat_arena_compaction_wraparound_eviction_and_reset_hygiene() {
+    let sec = SecureConfig::new();
+    let (mut enc, mut dec, mut sc) = enc_dec_sc(4096);
+
+    // Phase 1: Drive > 36 distinct repeated templates (both small inline-wire <= 192 B and overflow-wire > 192 B)
+    // to force repeated flat byte-arena compaction, LRU wraparound, and eviction across both DecCache & EncCache.
+    for tpl in 0..36usize {
+        let auth = format!("arena-{tpl:02}.example.com");
+        let path = format!("/v2/arena/template-{tpl:02}/items?page={tpl}");
+        let mut owned = owned_req("POST", &auth, &path, [(format!("x-tpl-{tpl:02}"), format!("value-{tpl:02}-payload-0123456789abcdef"))]);
+        if tpl % 3 == 0 {
+            for j in 0..5usize {
+                owned.push((format!("x-extra-{tpl:02}-{j}"), format!("long-arena-value-{tpl:02}-{j}-abcdefghijklmnopqrstuvwxyz0123456789")));
+            }
+        }
+        let refs: Vec<(&[u8], &[u8])> = owned.iter().map(|(k, v)| (k.as_bytes(), v.as_bytes())).collect();
+        for _ in 0..3 {
+            rt_decode(&mut enc, &mut dec, &mut sc, &refs);
+            assert_scratch_eq(&sc, &refs);
+            assert!(validate_h2_request(&sc, &sec).is_ok());
+        }
+    }
+
+    // Phase 2: Direct DecCache flat-arena replay across 16 static-wire templates (no dynamic-table epoch drift)
+    // so saved wire blocks replay directly out of the compacted flat arena.
+    let mut enc_nod = HpackEncoder::new(0);
+    let mut cached_wires = Vec::new();
+    for tpl in 0..16usize {
+        let auth = format!("replay-{tpl:02}.example.com");
+        let path = format!("/v2/replay/{tpl:02}");
+        let mut owned = owned_req("GET", &auth, &path, [(format!("x-r-{tpl:02}"), format!("val-{tpl:02}-0123456789abcdef"))]);
+        if tpl % 2 == 0 {
+            for j in 0..5usize {
+                owned.push((format!("x-pad-{tpl:02}-{j}"), format!("pad-arena-wire-{tpl:02}-{j}-abcdefghijklmnopqrstuvwxyz")));
+            }
+        }
+        let refs: Vec<(&[u8], &[u8])> = owned.iter().map(|(k, v)| (k.as_bytes(), v.as_bytes())).collect();
+        let mut wire = Vec::new();
+        enc_nod.encode_into(&refs, &mut wire);
+        for _ in 0..2 {
+            dec.decode_into(&wire, &mut sc, 65_536).unwrap();
+            assert_scratch_eq(&sc, &refs);
+        }
+        if tpl >= 8 {
+            cached_wires.push((wire, owned));
+        }
+    }
+
+    // Re-decode the most recent 8 cached templates directly after arena compaction.
+    for (wire, owned) in &cached_wires {
+        let refs: Vec<(&[u8], &[u8])> = owned.iter().map(|(k, v)| (k.as_bytes(), v.as_bytes())).collect();
+        dec.decode_into(wire, &mut sc, 65_536).unwrap();
+        assert_scratch_eq(&sc, &refs);
+        assert!(validate_h2_request(&sc, &sec).is_ok());
+    }
+
+    // Error-path hygiene: invalid Huffman and HeaderListTooLarge must clear scratch and preserve warm flat-arena slots.
+    let mut bad_huff = cached_wires[0].0.clone();
+    bad_huff.extend_from_slice(&[0x00, 0x03, b'x', b'-', b'z', 0x81, 0x00]);
+    assert_eq!(dec.decode_into(&bad_huff, &mut sc, 65_536), Err(H2Error::InvalidHuffman));
+    assert!(sc.is_empty());
+    assert_eq!(dec.decode_into(&cached_wires[0].0, &mut sc, 64), Err(H2Error::HeaderListTooLarge));
+    assert!(sc.is_empty());
+
+    // Previously cached flat-arena slots remain valid and decodable after errors.
+    for (wire, owned) in &cached_wires {
+        let refs: Vec<(&[u8], &[u8])> = owned.iter().map(|(k, v)| (k.as_bytes(), v.as_bytes())).collect();
+        dec.decode_into(wire, &mut sc, 65_536).unwrap();
+        assert_scratch_eq(&sc, &refs);
+    }
+
+    // Phase 3: Reset hygiene: protocol max table size change & Huffman toggle must reset arenas cleanly.
+    dec.set_protocol_max_table_size(1024);
+    enc.set_max_table_size(1024);
+    enc.set_use_huffman(false);
+    for tpl in 0..12usize {
+        let auth = format!("post-reset-{tpl:02}.example.com");
+        let path = format!("/v2/reset/{tpl:02}");
+        let hdrs = get5(auth.as_bytes(), path.as_bytes(), b"x-reset", auth.as_bytes());
+        for _ in 0..2 {
+            rt_check(&mut enc, &mut dec, &mut sc, &hdrs);
+            assert_eq!(validate_h2_request(&sc, &sec).unwrap().path(&sc), Some(path.as_bytes()));
+        }
+    }
+}

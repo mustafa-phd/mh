@@ -7,16 +7,31 @@ use crate::{
 };
 use alloc::{boxed::Box, vec::Vec};
 use marbhttp_header_secure::{
+    _swar::splitmix64_mix,
     binary_http::{next_intmap_seed, BodyTracker, IntMap, IntrusiveKey, IntrusiveLink, IntrusiveList, PendingRecheckAction, RequestMethod, SlabPriorityScheduler, UrgencyBuckets},
     impl_default,
 };
 
 pub(crate) const SLOT_NONE: u32 = u32::MAX;
 const INLINE_SLOTS: usize = 1;
+const STREAM_SEED_FALLBACK: u64 = 0x9E37_79B9_7F4A_7C15;
 const EMPTY_BODY_TRACKER: BodyTracker = match BodyTracker::new(None, u64::MAX) {
     Ok(t) => t,
     Err(_) => panic!("BodyTracker::new(None, u64::MAX) is infallible"),
 };
+#[inline(always)]
+pub(crate) const fn normalize_stream_seed(seed: u64) -> u64 {
+    if seed == 0 {
+        STREAM_SEED_FALLBACK
+    } else {
+        seed | 1
+    }
+}
+#[inline(always)]
+const fn derive_dir_seed(hash_seed: u64) -> u32 {
+    let mixed = splitmix64_mix(normalize_stream_seed(hash_seed));
+    ((mixed ^ (mixed >> 32)) as u32) | 1
+}
 #[inline]
 pub(crate) fn next_seed32() -> u32 {
     next_intmap_seed() as u32
@@ -361,21 +376,31 @@ struct StreamOverflow {
     dir_mask: u32,
     last_sid: u32,
     last_slot: u32,
+    dir_shift: u8,
     sorted: bool,
 }
 impl StreamOverflow {
     #[inline]
     fn new(hash_seed: u64) -> Self {
-        let dir_seed = if hash_seed != 0 { (hash_seed ^ (hash_seed >> 32)) as u32 | 1 } else { 0 };
-        Self { entries: Vec::new(), dir: Vec::new(), index: None, active: IntrusiveList::EMPTY, active_links: Vec::new(), free_head: SLOT_NONE, dir_seed, dir_mask: 0, last_sid: 0, last_slot: 0, sorted: true }
+        let dir_seed = derive_dir_seed(hash_seed);
+        Self {
+            entries: Vec::new(),
+            dir: Vec::new(),
+            index: None,
+            active: IntrusiveList::EMPTY,
+            active_links: Vec::new(),
+            free_head: SLOT_NONE,
+            dir_seed,
+            dir_mask: 0,
+            last_sid: 0,
+            last_slot: 0,
+            dir_shift: 26,
+            sorted: true,
+        }
     }
     #[inline(always)]
     fn dir_index(&self, sid: u32) -> usize {
-        if self.dir_seed == 0 {
-            ((sid >> 1) & self.dir_mask) as usize
-        } else {
-            ((((sid >> 1) ^ (sid >> 16)).wrapping_mul(self.dir_seed)) & self.dir_mask) as usize
-        }
+        ((((sid >> 1) ^ (sid >> 16)).wrapping_mul(self.dir_seed) >> self.dir_shift) & self.dir_mask) as usize
     }
     #[inline]
     fn reset_retaining_capacity(&mut self) {
@@ -391,7 +416,7 @@ impl StreamOverflow {
     }
     #[inline]
     fn new_index(seed: u64) -> Box<IntMap<u32>> {
-        Box::new(if seed != 0 { IntMap::with_seed(seed) } else { IntMap::new() })
+        Box::new(IntMap::with_seed(normalize_stream_seed(seed)))
     }
     #[inline(always)]
     fn link_active(&mut self, slot: u32) {
@@ -425,6 +450,7 @@ impl StreamOverflow {
     fn rebuild_dir(&mut self, next_len: usize, hash_seed: u64) {
         let cap = next_len.next_power_of_two().max(64);
         self.dir_mask = (cap - 1) as u32;
+        self.dir_shift = (32 - cap.trailing_zeros()) as u8;
         self.dir.clear();
         self.dir.resize(cap, SLOT_NONE);
         if let Some(ix) = self.index.as_deref_mut() {
@@ -506,9 +532,13 @@ pub(crate) struct StreamTable {
     hash_seed: u64,
 }
 impl StreamTable {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self::with_hash_seed(next_intmap_seed())
+    }
     #[inline(always)]
-    pub(crate) const fn new() -> Self {
-        Self { inline: StreamEntry::EMPTY, overflow: None, count: 0, retain_cap: 16, hash_seed: 0 }
+    pub(crate) const fn with_hash_seed(seed: u64) -> Self {
+        Self { inline: StreamEntry::EMPTY, overflow: None, count: 0, retain_cap: 16, hash_seed: normalize_stream_seed(seed) }
     }
     #[inline(always)]
     pub(crate) fn set_retain_cap(&mut self, cap: u32) {
@@ -516,10 +546,6 @@ impl StreamTable {
         if self.count == 0 {
             self.on_empty_overflow();
         }
-    }
-    #[inline(always)]
-    pub(crate) fn set_hash_seed(&mut self, seed: u64) {
-        self.hash_seed = seed;
     }
     #[inline(always)]
     pub(crate) const fn hash_seed(&self) -> u64 {

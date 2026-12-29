@@ -757,14 +757,13 @@ impl H2Connection {
         self.last_stream_error = None;
         self.flags = flags;
     }
-    /// Creates a new [`H2Connection`] using `config` (defaults to [`H2Role::Server`]).
     #[inline]
-    pub fn new(config: H2Config) -> Self {
+    fn new_inner(config: H2Config, streams: StreamTable, hpack: HpackDecoder) -> Self {
         let (config, enc_cap, flags) = Self::normalize_config(config);
-        let mut streams = StreamTable::new();
+        let mut streams = streams;
         streams.set_retain_cap(config.max_concurrent_streams);
         Self {
-            hpack: HpackDecoder::new(config.header_table_size),
+            hpack,
             scratch: HeaderBlockScratch::new(),
             outbound: None,
             streams,
@@ -795,13 +794,17 @@ impl H2Connection {
             config,
         }
     }
+    /// Creates a new [`H2Connection`] using `config` (defaults to [`H2Role::Server`]).
+    #[inline]
+    pub fn new(config: H2Config) -> Self {
+        let hpack = HpackDecoder::new(config.header_table_size);
+        Self::new_inner(config, StreamTable::new(), hpack)
+    }
     /// Creates a new [`H2Connection`] with an explicit `no_std` CSPRNG hash seed for HashDoS resistance parity with [`marbhttp_header_secure::HeaderMap::with_seed`].
     #[inline]
     pub fn with_seed(config: H2Config, seed: u64) -> Self {
-        let mut conn = Self::new(config);
-        conn.hpack = HpackDecoder::with_seed(conn.config.header_table_size, seed);
-        conn.streams.set_hash_seed(seed);
-        conn
+        let hpack = HpackDecoder::with_seed(config.header_table_size, seed);
+        Self::new_inner(config, StreamTable::with_hash_seed(seed), hpack)
     }
     /// Creates a new client-role [`H2Connection`].
     pub fn new_client(config: H2Config) -> Self {
