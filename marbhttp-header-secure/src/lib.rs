@@ -32,6 +32,7 @@
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
+pub mod altsvc;
 #[cfg(feature = "alloc")]
 mod arena;
 pub mod auth;
@@ -42,6 +43,8 @@ mod codec;
 pub mod content_disposition;
 pub mod cookie;
 pub mod cors;
+pub mod csp;
+pub mod digest;
 #[cfg(feature = "alloc")]
 mod extensions;
 pub mod forwarded;
@@ -58,6 +61,7 @@ pub mod link;
 mod priority;
 pub mod range;
 mod sink;
+pub mod trace_context;
 mod typed;
 mod types;
 pub mod uri;
@@ -90,7 +94,10 @@ pub use sink::write_atomic;
 #[cfg(feature = "alloc")]
 pub use sink::BoundedVecSink;
 pub use sink::{as_dyn_sink, ByteSink, DynSinkRef, SinkOverflow, SliceSink};
-pub use typed::{decode_combined, CombinableTypedHeader, TypedHeader, TypedHeaderName, TypedInsertError};
+pub use typed::{
+    decode_combined, AcceptRanges, AccessControlAllowCredentials, AccessControlExposeHeaders, AccessControlMaxAge, CombinableTypedHeader, Connection, ContentLength, Expires, Host, IfModifiedSince, IfUnmodifiedSince,
+    LastModified, Location, MaxForwards, ProxyAuthorization, Referer, Server, TransferEncoding, TypedHeader, TypedHeaderName, TypedInsertError, UserAgent,
+};
 pub(crate) use types::{is_connect_2xx, is_no_body_response};
 pub use types::{ConnectionSignals, HeadMeta, Header, ParseError, ResponseFraming, SecureConfig, SecureError, SecureMetadata, SecureOutcome, SecureResponseOutcome, SecureResponseStatus, SecureStatus, Span};
 use validate::NameKind;

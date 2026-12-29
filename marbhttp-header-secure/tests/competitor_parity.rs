@@ -357,3 +357,132 @@ fn http_date_system_time_round_trip() {
     let st = dt.to_system_time().unwrap();
     assert_eq!(HttpDate::from_system_time(st), Some(dt));
 }
+
+#[test]
+fn macro_typed_headers_round_trip_ows_and_errors_no_std() {
+    use marbhttp_header_secure::{
+        auth::Credentials, decode_combined, AcceptRanges, AccessControlAllowCredentials, AccessControlExposeHeaders, AccessControlMaxAge, Connection, ContentLength, Expires, Header, HeaderIndex, Host, IfModifiedSince,
+        IfUnmodifiedSince, KnownHeader, LastModified, Location, MaxForwards, ProxyAuthorization, Referer, Server, Span, TransferEncoding, TypedHeader, TypedHeaderName, UserAgent,
+    };
+
+    assert_eq!(KnownHeader::COUNT, 70);
+    assert_eq!(core::mem::size_of::<HeaderIndex>(), 80);
+
+    let mut buf = [0u8; 128];
+    macro_rules! check_rt {
+        ($ty:ty, $kh:ident, $input:expr, $expected:expr) => {{
+            assert_eq!(<$ty as TypedHeader<'_>>::NAME, TypedHeaderName::Known(KnownHeader::$kh));
+            let val = <$ty as TypedHeader<'_>>::decode($input).unwrap();
+            let mut sink = SliceSink::new(&mut buf);
+            <$ty as TypedHeader<'_>>::encode(&val, &mut sink).unwrap();
+            assert_eq!(sink.as_slice(), $expected);
+            val
+        }};
+    }
+
+    let host = check_rt!(Host, Host, b" example.com:8080 ", b"example.com:8080");
+    assert_eq!(host.authority().unwrap().port, Some(8080));
+    assert!(Host::decode(b"bad host").is_err());
+
+    let cl = check_rt!(ContentLength, ContentLength, b" 4096 ", b"4096");
+    assert_eq!(cl.0, 4096);
+    assert!(ContentLength::decode(b"12a").is_err());
+
+    let dt = b"Wed, 21 Oct 2015 07:28:00 GMT";
+    let lm = check_rt!(LastModified, LastModified, dt, dt);
+    let exp = check_rt!(Expires, Expires, dt, dt);
+    let ims = check_rt!(IfModifiedSince, IfModifiedSince, dt, dt);
+    let ius = check_rt!(IfUnmodifiedSince, IfUnmodifiedSince, dt, dt);
+    assert_eq!((lm.0, exp.0, ims.0), (ius.0, ius.0, ius.0));
+    assert!(LastModified::decode(b"not-a-date").is_err());
+
+    let pa = check_rt!(ProxyAuthorization, ProxyAuthorization, b"Bearer tok123", b"Bearer tok123");
+    assert!(matches!(pa.0, Credentials::Bearer(b"tok123")));
+    assert!(ProxyAuthorization::decode(b"").is_err());
+
+    let acac = check_rt!(AccessControlAllowCredentials, AccessControlAllowCredentials, b" true ", b"true");
+    assert!(acac.0);
+    assert!(AccessControlAllowCredentials::decode(b"false").is_err());
+
+    let acma = check_rt!(AccessControlMaxAge, AccessControlMaxAge, b" 86400 ", b"86400");
+    assert_eq!(acma.0, 86_400);
+    assert!(AccessControlMaxAge::decode(b"-5").is_err());
+
+    let _aceh = check_rt!(AccessControlExposeHeaders, AccessControlExposeHeaders, b"X-Req-Id, X-Rate", b"X-Req-Id, X-Rate");
+    assert!(AccessControlExposeHeaders::decode(b"").is_err());
+
+    let ar = check_rt!(AcceptRanges, AcceptRanges, b" bytes ", b"bytes");
+    assert_eq!(ar.as_bytes(), b"bytes");
+    assert!(AcceptRanges::decode(b"bad range").is_err());
+
+    let loc = check_rt!(Location, Location, b" /next/page?a=1 ", b"/next/page?a=1");
+    assert_eq!(loc.as_bytes(), b"/next/page?a=1");
+    assert!(Location::decode(b"/bad\r\npath").is_err());
+    assert!(Location::decode(b"/bad path").is_err());
+
+    let referer = check_rt!(Referer, Referer, b" https://example.com/ref ", b"https://example.com/ref");
+    assert_eq!(referer.as_bytes(), b"https://example.com/ref");
+    assert!(Referer::decode(b"").is_err());
+
+    let ua = check_rt!(UserAgent, UserAgent, b" mh/1.0 (no_std) ", b"mh/1.0 (no_std)");
+    assert_eq!(ua.as_bytes(), b"mh/1.0 (no_std)");
+    assert!(UserAgent::decode(b"bad\x00ua").is_err());
+
+    let srv = check_rt!(Server, Server, b" marbhttp/1.0 ", b"marbhttp/1.0");
+    assert_eq!(srv.as_bytes(), b"marbhttp/1.0");
+    assert!(Server::decode(b"bad\nsrv").is_err());
+
+    let mf = check_rt!(MaxForwards, MaxForwards, b" 5 ", b"5");
+    assert_eq!(mf.0, 5);
+    assert!(MaxForwards::decode(b"xyz").is_err());
+
+    let conn = check_rt!(Connection, Connection, b" keep-alive, upgrade ", b"keep-alive, upgrade");
+    assert!(conn.has_keep_alive() && conn.has_upgrade() && !conn.has_close());
+    let conn_comb = decode_combined::<Connection>([b"keep-alive".as_slice(), b"close"].into_iter()).unwrap().unwrap();
+    assert!(conn_comb.has_keep_alive() && conn_comb.has_close());
+    assert!(Connection::decode(b"bad token!@").is_err());
+
+    let te = check_rt!(TransferEncoding, TransferEncoding, b" gzip, chunked ", b"gzip, chunked");
+    assert!(te.is_chunked());
+    let te_comb = decode_combined::<TransferEncoding>([b"gzip".as_slice(), b"chunked"].into_iter()).unwrap().unwrap();
+    assert!(te_comb.is_chunked());
+    // Rejects another coding after chunked
+    assert!(decode_combined::<TransferEncoding>([b"chunked".as_slice(), b"gzip"].into_iter()).unwrap().is_err());
+
+    // O(1) HeaderIndex lookup
+    let raw = b"Host: api.example\r\nContent-Length: 99\r\nMax-Forwards: 3\r\n";
+    let hdrs = [
+        Header { name: Span { off: 0, len: 4 }, value: Span { off: 6, len: 11 } },
+        Header { name: Span { off: 19, len: 14 }, value: Span { off: 35, len: 2 } },
+        Header { name: Span { off: 39, len: 12 }, value: Span { off: 53, len: 1 } },
+    ];
+    let idx = HeaderIndex::from_headers(raw, &hdrs);
+    assert_eq!(idx.typed_try_get::<Host>(raw, &hdrs).unwrap().unwrap().as_bytes(), b"api.example");
+    assert_eq!(idx.typed_try_get::<ContentLength>(raw, &hdrs), Ok(Some(ContentLength(99))));
+    assert_eq!(idx.typed_try_get::<MaxForwards>(raw, &hdrs), Ok(Some(MaxForwards(3))));
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn macro_typed_headers_header_map_integration() {
+    use marbhttp_header_secure::{Connection, ContentLength, HeaderMap, Host, Location, Server, TransferEncoding};
+
+    let mut map = HeaderMap::new();
+    map.typed_insert(&Host::parse(b"example.com").unwrap()).unwrap();
+    map.typed_insert(&ContentLength(128)).unwrap();
+    map.typed_insert(&Location::parse(b"/v2").unwrap()).unwrap();
+    map.typed_insert(&Server::parse(b"mh").unwrap()).unwrap();
+    map.typed_append(&Connection::parse(b"keep-alive").unwrap()).unwrap();
+    map.typed_append(&Connection::parse(b"upgrade").unwrap()).unwrap();
+    map.typed_append(&TransferEncoding::parse(b"gzip").unwrap()).unwrap();
+    map.typed_append(&TransferEncoding::parse(b"chunked").unwrap()).unwrap();
+
+    assert_eq!(map.typed_try_get::<Host>().unwrap().unwrap().as_bytes(), b"example.com");
+    assert_eq!(map.typed_try_get::<ContentLength>(), Ok(Some(ContentLength(128))));
+    assert_eq!(map.typed_try_get::<Location>().unwrap().unwrap().as_bytes(), b"/v2");
+    assert_eq!(map.typed_try_get::<Server>().unwrap().unwrap().as_bytes(), b"mh");
+    let conn = map.typed_get_combined::<Connection>().unwrap().unwrap();
+    assert!(conn.has_keep_alive() && conn.has_upgrade());
+    let te = map.typed_get_combined::<TransferEncoding>().unwrap().unwrap();
+    assert!(te.is_chunked());
+}
