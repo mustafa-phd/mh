@@ -880,19 +880,19 @@ fn deflate_streaming_incremental_freqs_reset_and_huffman_clamping() {
     }
 }
 
+fn ref_crc32(mut crc: u32, data: &[u8]) -> u32 {
+    crc = !crc;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 { 0xEDB8_8320 ^ (crc >> 1) } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
 #[test]
 fn crc32_parallel_slice_by_4_matches_reference_across_lengths_and_splits() {
-    fn ref_crc32(mut crc: u32, data: &[u8]) -> u32 {
-        crc = !crc;
-        for &b in data {
-            crc ^= u32::from(b);
-            for _ in 0..8 {
-                crc = if (crc & 1) != 0 { 0xEDB8_8320 ^ (crc >> 1) } else { crc >> 1 };
-            }
-        }
-        !crc
-    }
-
     let mut data = [0u8; 8192];
     let mut state = 0x9E37_79B9u32;
     for b in &mut data {
@@ -912,10 +912,7 @@ fn crc32_parallel_slice_by_4_matches_reference_across_lengths_and_splits() {
     // Arbitrary multi-chunk streaming splits must match one-shot reference.
     let expected_full = ref_crc32(0, &data);
     for split in [1usize, 3, 7, 17, 511, 512, 513, 1024, 2047, 2048, 2049, 3001] {
-        let mut running = 0u32;
-        for chunk in data.chunks(split) {
-            running = crc32_update(running, chunk);
-        }
+        let running = data.chunks(split).fold(0u32, crc32_update);
         assert_eq!(running, expected_full, "streaming mismatch at split={split}");
     }
 }
@@ -928,51 +925,32 @@ fn deflate_gzip_zlib_oneshot_reuse_mixed_sizes_and_empty_non_eof() {
     fn make_payload(len: usize, seed: u8) -> alloc::vec::Vec<u8> {
         (0..len).map(|i| if i % 11 < 7 { b'a' + ((i + usize::from(seed)) % 19) as u8 } else { ((i * 29) ^ usize::from(seed)) as u8 }).collect()
     }
+    fn check_reuse<E: StreamCodec, D: StreamCodec>(enc: &mut E, dec: &mut D, sizes: &[usize], seed_off: u8) {
+        for (idx, &sz) in sizes.iter().enumerate() {
+            let payload = make_payload(sz, idx as u8 + seed_off);
+            let wire = run_codec_chunked(enc, &payload, payload.len().max(1), 8192).unwrap();
+            assert_eq!(run_codec_chunked(dec, &wire, 4096, 8192).unwrap(), payload, "roundtrip failed at step {idx} len={sz}");
+            enc.reset();
+            dec.reset();
+        }
+    }
 
     let sizes = [0usize, 2, 128, 512, 2048, 16_384, 65_535, 70_000, 65_535, 512, 2, 16_384, 70_000, 128];
-
-    // DeflateEncoder reuse across small, MAX_STORED_BLOCK, and >65,535B streaming payloads.
-    let mut d_enc = DeflateEncoder::with_level(CompressionLevel::Default);
-    let mut d_dec = DeflateDecoder::new();
-    for (idx, &sz) in sizes.iter().enumerate() {
-        let payload = make_payload(sz, idx as u8);
-        let wire = run_codec_chunked(&mut d_enc, &payload, payload.len().max(1), 8192).unwrap();
-        let decoded = run_codec_chunked(&mut d_dec, &wire, 4096, 8192).unwrap();
-        assert_eq!(decoded, payload, "deflate roundtrip failed at step {idx} len={sz}");
-        d_enc.reset();
-        d_dec.reset();
-    }
+    let (mut d_enc, mut d_dec) = (DeflateEncoder::with_level(CompressionLevel::Default), DeflateDecoder::new());
+    check_reuse(&mut d_enc, &mut d_dec, &sizes, 0);
 
     // Empty non-EOF call followed by <=65,535B EOF call (keeps self.end == 0 && self.pos == 0).
     let mut out = alloc::vec![0u8; 80_000];
     let p0 = d_enc.process(b"", &mut out, false).unwrap();
     assert_eq!((p0.consumed, p0.produced, p0.finished), (0, 0, false));
     let payload = make_payload(4096, 7);
-    let mut wire = alloc::vec::Vec::new();
-    let mut in_pos = 0usize;
-    loop {
-        let p = d_enc.process(&payload[in_pos..], &mut out, true).unwrap();
-        in_pos += p.consumed;
-        wire.extend_from_slice(&out[..p.produced]);
-        if p.finished {
-            break;
-        }
-    }
+    let wire = run_codec_chunked(&mut d_enc, &payload, payload.len(), out.len()).unwrap();
     assert_eq!(codec_all(DeflateDecoder::new(), &wire).unwrap(), payload);
 
     // GzipEncoder and ZlibEncoder reuse across mixed sizes.
-    let mut g_enc = GzipEncoder::with_level(CompressionLevel::Default);
-    let mut z_enc = ZlibEncoder::with_level(CompressionLevel::Default);
-    for (idx, &sz) in [128usize, 65_535, 70_000, 512, 65_535].iter().enumerate() {
-        let payload = make_payload(sz, idx as u8 + 33);
-        let gwire = run_codec_chunked(&mut g_enc, &payload, payload.len().max(1), 8192).unwrap();
-        assert_eq!(codec_all(GzipDecoder::new(), &gwire).unwrap(), payload);
-        g_enc.reset();
-
-        let zwire = run_codec_chunked(&mut z_enc, &payload, payload.len().max(1), 8192).unwrap();
-        assert_eq!(codec_all(ZlibDecoder::new(), &zwire).unwrap(), payload);
-        z_enc.reset();
-    }
+    let mixed = [128usize, 65_535, 70_000, 512, 65_535];
+    check_reuse(&mut GzipEncoder::with_level(CompressionLevel::Default), &mut GzipDecoder::new(), &mixed, 33);
+    check_reuse(&mut ZlibEncoder::with_level(CompressionLevel::Default), &mut ZlibDecoder::new(), &mixed, 33);
 }
 
 #[cfg(feature = "alloc")]
@@ -1027,23 +1005,10 @@ fn deflate_deep_huffman_oneshot_64k_streaming_none_and_checksum_boundaries() {
         }
         (s2 << 16) | s1
     };
-    let ref_crc32 = |data: &[u8]| -> u32 {
-        let mut c = !0u32;
-        for &b in data {
-            c ^= u32::from(b);
-            for _ in 0..8 {
-                c = if (c & 1) != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
-            }
-        }
-        !c
-    };
     for &len in &[0usize, 1, 7, 8, 15, 16, 17, 31, 32, 2047, 2048, 2049, 5551, 5552, 5553, 11_104, 16_384, 65_536] {
         let slice = &rand_64k[..len];
-        assert_eq!(adler32_update(1, slice), ref_adler32(slice));
-        assert_eq!(crc32_update(0, slice), ref_crc32(slice));
-        // Incremental split check
         let mid = len / 2;
-        assert_eq!(adler32_update(adler32_update(1, &slice[..mid]), &slice[mid..]), ref_adler32(slice));
-        assert_eq!(crc32_update(crc32_update(0, &slice[..mid]), &slice[mid..]), ref_crc32(slice));
+        assert_eq!((adler32_update(1, slice), adler32_update(adler32_update(1, &slice[..mid]), &slice[mid..])), (ref_adler32(slice), ref_adler32(slice)));
+        assert_eq!((crc32_update(0, slice), crc32_update(crc32_update(0, &slice[..mid]), &slice[mid..])), (ref_crc32(0, slice), ref_crc32(0, slice)));
     }
 }

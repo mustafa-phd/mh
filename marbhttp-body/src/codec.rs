@@ -389,7 +389,7 @@ const fn gf2_matrix_square(mat: &[u32; 32]) -> [u32; 32] {
     out
 }
 
-static CRC32_COMBINE_512: [u32; 32] = {
+static CRC32_COMBINE_512_NIB: [[u32; 16]; 8] = {
     let mut m = [0u32; 32];
     m[0] = 0xEDB8_8320;
     let mut row = 1u32;
@@ -405,18 +405,29 @@ static CRC32_COMBINE_512: [u32; 32] = {
         m = gf2_matrix_square(&m);
         s += 1;
     }
-    m
+    let mut lut = [[0u32; 16]; 8];
+    let mut nib = 0usize;
+    while nib < 8 {
+        let mut v = 0usize;
+        while v < 16 {
+            lut[nib][v] = gf2_matrix_times_const(&m, (v as u32) << (nib * 4));
+            v += 1;
+        }
+        nib += 1;
+    }
+    lut
 };
 
 #[inline(always)]
-fn crc32_fold_512(mut vec: u32) -> u32 {
-    let mut sum = 0u32;
-    while vec != 0 {
-        let tz = vec.trailing_zeros() as usize;
-        sum ^= CRC32_COMBINE_512[tz];
-        vec &= vec - 1;
-    }
-    sum
+fn crc32_fold_512(vec: u32) -> u32 {
+    CRC32_COMBINE_512_NIB[0][(vec & 0xF) as usize]
+        ^ CRC32_COMBINE_512_NIB[1][((vec >> 4) & 0xF) as usize]
+        ^ CRC32_COMBINE_512_NIB[2][((vec >> 8) & 0xF) as usize]
+        ^ CRC32_COMBINE_512_NIB[3][((vec >> 12) & 0xF) as usize]
+        ^ CRC32_COMBINE_512_NIB[4][((vec >> 16) & 0xF) as usize]
+        ^ CRC32_COMBINE_512_NIB[5][((vec >> 20) & 0xF) as usize]
+        ^ CRC32_COMBINE_512_NIB[6][((vec >> 24) & 0xF) as usize]
+        ^ CRC32_COMBINE_512_NIB[7][(vec >> 28) as usize]
 }
 
 #[inline(always)]
@@ -439,7 +450,7 @@ fn crc32_step8(c: u32, ch: [u8; 8]) -> u32 {
         ^ CRC32_TABLES[0][(hi >> 24) as usize]
 }
 
-/// Updates a running ISO 3309 / RFC 1952 IEEE CRC-32 checksum (pass `0` initially) using 4-way parallel slice-by-8 lookup with GF(2) folding.
+/// Updates a running ISO 3309 / RFC 1952 IEEE CRC-32 checksum (pass `0` initially) using 4-way parallel slice-by-8 lookup with O(1) GF(2) folding.
 #[inline]
 pub fn crc32_update(crc: u32, data: &[u8]) -> u32 {
     let mut c = !crc;
@@ -472,38 +483,35 @@ pub fn crc32_update(crc: u32, data: &[u8]) -> u32 {
     !c
 }
 
-/// Updates a running RFC 1950 Adler-32 checksum (pass `1` initially) using 16-lane vertical column accumulation over 5552-byte chunks.
+static ADLER_W256: [u16; 256] = {
+    let mut w = [0u16; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        w[i] = (256 - i) as u16;
+        i += 1;
+    }
+    w
+};
+
+/// Updates a running RFC 1950 Adler-32 checksum (pass `1` initially) using auto-vectorized 256-byte weighted dot-product blocks.
 #[inline]
 pub fn adler32_update(adler: u32, data: &[u8]) -> u32 {
     const MOD: u32 = 65521;
     let (mut s1, mut s2) = (adler & 0xFFFF, (adler >> 16) & 0xFFFF);
-    for chunk in data.chunks(5552) {
-        let (blocks, rem) = chunk.as_chunks::<16>();
-        let mut c0 = [0u32; 8];
-        let mut c1 = [0u32; 8];
-        let mut t0 = [0u32; 8];
-        let mut t1 = [0u32; 8];
-        for b in blocks {
-            for j in 0..8 {
-                t0[j] = t0[j].wrapping_add(c0[j]);
-                c0[j] = c0[j].wrapping_add(u32::from(b[j]));
+    // 21 * 256 = 5376 <= 5552 (NMAX): s1 and s2 never overflow u32 before modulo.
+    for chunk in data.chunks(5376) {
+        let (sub_chunks, tail) = chunk.as_chunks::<256>();
+        for sub in sub_chunks {
+            let (mut sum_b, mut sum_w) = (0u32, 0u32);
+            for (&b, &w) in sub.iter().zip(&ADLER_W256) {
+                let bu = u32::from(b);
+                sum_b += bu;
+                sum_w += bu * u32::from(w);
             }
-            for j in 0..8 {
-                t1[j] = t1[j].wrapping_add(c1[j]);
-                c1[j] = c1[j].wrapping_add(u32::from(b[j + 8]));
-            }
+            s2 = s2.wrapping_add(s1 << 8).wrapping_add(sum_w);
+            s1 = s1.wrapping_add(sum_b);
         }
-        let mut sum_col = 0u32;
-        let mut sum_t = 0u32;
-        let mut weighted = 0u32;
-        for j in 0..8 {
-            sum_col = sum_col.wrapping_add(c0[j]).wrapping_add(c1[j]);
-            sum_t = sum_t.wrapping_add(t0[j]).wrapping_add(t1[j]);
-            weighted = weighted.wrapping_add(c0[j].wrapping_mul(16 - j as u32)).wrapping_add(c1[j].wrapping_mul(8 - j as u32));
-        }
-        s2 = s2.wrapping_add(s1.wrapping_mul(blocks.len() as u32).wrapping_add(sum_t).wrapping_mul(16)).wrapping_add(weighted);
-        s1 = s1.wrapping_add(sum_col);
-        for &b in rem {
+        for &b in tail {
             s1 += u32::from(b);
             s2 += s1;
         }
@@ -582,7 +590,7 @@ mod inflate {
     }
 
     #[inline(always)]
-    fn finish_step(res: Result<bool, CE>, is_eof: bool, in_pos: usize, in_len: usize, out_pos: usize, out_len: usize, latch: impl FnOnce(CE)) -> Result<CodecProgress, CE> {
+    pub(super) fn finish_step(res: Result<bool, CE>, is_eof: bool, in_pos: usize, in_len: usize, out_pos: usize, out_len: usize, latch: impl FnOnce(CE)) -> Result<CodecProgress, CE> {
         match res {
             Ok(finished) => {
                 if !finished && is_eof && in_pos == in_len && out_pos == 0 && out_len > 0 {
@@ -984,25 +992,30 @@ mod inflate {
             }
         }
 
+        #[inline(always)]
+        pub(super) fn copy_match_in_output(output: &mut [u8], start: usize, dist: usize, take: usize) {
+            let src = start - dist;
+            if dist >= take {
+                output.copy_within(src..src + take, start);
+            } else if dist == 1 {
+                let b = output[src];
+                output[start..start + take].fill(b);
+            } else {
+                output.copy_within(src..start, start);
+                let mut copied = dist;
+                while copied < take {
+                    let step = copied.min(take - copied);
+                    output.copy_within(start..start + step, start + copied);
+                    copied += step;
+                }
+            }
+        }
+
         #[inline]
         fn copy_match(&self, take: usize, dist: usize, output: &mut [u8], out_pos: &mut usize) {
             let start = *out_pos;
             if dist <= start {
-                let src = start - dist;
-                if dist == 1 {
-                    let b = output[src];
-                    output[start..start + take].fill(b);
-                } else if dist >= take {
-                    output.copy_within(src..src + take, start);
-                } else {
-                    output.copy_within(src..start, start);
-                    let mut copied = dist;
-                    while copied < take {
-                        let step = copied.min(take - copied);
-                        output.copy_within(start..start + step, start + copied);
-                        copied += step;
-                    }
-                }
+                Self::copy_match_in_output(output, start, dist, take);
             } else {
                 let from_win = dist - start;
                 let win_take = take.min(from_win);
@@ -1074,7 +1087,7 @@ mod inflate {
                     let dt = if FIXED { None } else { Some(self.dyn_tables.as_deref().ok_or(CE::InvalidData)?) };
 
                     while op <= out_fast_end {
-                        if nbits < 32 {
+                        if nbits < 48 {
                             if ip <= in_fast_end && in_len >= 8 {
                                 let _ = Self::refill_fast64(input, &mut ip, &mut bits, &mut nbits);
                             } else {
@@ -1083,11 +1096,9 @@ mod inflate {
                                     nbits += 8;
                                     ip += 1;
                                 }
-                                if nbits < 48 {
-                                    break;
-                                }
                             }
                         }
+                        let (saved_bits, saved_nbits) = (bits, nbits);
                         let (sym, bu) = if FIXED {
                             let entry = FIXED_LIT_FAST[(bits & FIXED_LIT_MASK) as usize];
                             (entry & 0x1FF, (entry >> 9) as u8)
@@ -1096,6 +1107,9 @@ mod inflate {
                         } else {
                             return Err(CE::InvalidData);
                         };
+                        if nbits < bu {
+                            break;
+                        }
                         bits >>= bu;
                         nbits -= bu;
                         if sym < 256 {
@@ -1121,20 +1135,13 @@ mod inflate {
                             self.state = if self.bfinal { InfState::Done } else { InfState::BlockHeader };
                             return Ok(true);
                         } else if sym <= 285 {
-                            if nbits < 36 {
-                                if ip <= in_fast_end && in_len >= 8 {
-                                    let _ = Self::refill_fast64(input, &mut ip, &mut bits, &mut nbits);
-                                } else {
-                                    while ip < in_len && nbits <= 56 {
-                                        bits |= u64::from(input[ip]) << nbits;
-                                        nbits += 8;
-                                        ip += 1;
-                                    }
-                                }
-                            }
                             let idx = (sym - 257) as usize;
                             let (mut mlen, le) = (usize::from(LEN_BASE[idx]), LEN_EXTRA[idx]);
                             if le > 0 {
+                                if nbits < le {
+                                    (bits, nbits) = (saved_bits, saved_nbits);
+                                    break;
+                                }
                                 mlen += (bits & ((1u64 << le) - 1)) as usize;
                                 bits >>= le;
                                 nbits -= le;
@@ -1146,6 +1153,10 @@ mod inflate {
                             } else {
                                 return Err(CE::InvalidData);
                             };
+                            if nbits < dbu {
+                                (bits, nbits) = (saved_bits, saved_nbits);
+                                break;
+                            }
                             bail_if!(dsym >= 30, CE::InvalidData);
                             bits >>= dbu;
                             nbits -= dbu;
@@ -1153,6 +1164,10 @@ mod inflate {
                             let dist = if de == 0 {
                                 db
                             } else {
+                                if nbits < de {
+                                    (bits, nbits) = (saved_bits, saved_nbits);
+                                    break;
+                                }
                                 let v = (bits & ((1u64 << de) - 1)) as usize;
                                 bits >>= de;
                                 nbits -= de;
@@ -1160,21 +1175,7 @@ mod inflate {
                             };
                             bail_if!(dist > win_filled.saturating_add(op), CE::InvalidData);
                             if dist <= op {
-                                let src = op - dist;
-                                if dist >= mlen {
-                                    output.copy_within(src..src + mlen, op);
-                                } else if dist == 1 {
-                                    let b = output[src];
-                                    output[op..op + mlen].fill(b);
-                                } else {
-                                    output.copy_within(src..op, op);
-                                    let mut copied = dist;
-                                    while copied < mlen {
-                                        let step = copied.min(mlen - copied);
-                                        output.copy_within(op..op + step, op + copied);
-                                        copied += step;
-                                    }
-                                }
+                                Self::copy_match_in_output(output, op, dist, mlen);
                                 op += mlen;
                             } else {
                                 self.copy_match(mlen, dist, output, &mut op);
@@ -1318,10 +1319,12 @@ mod inflate {
             let in_len = input.len();
             macro_rules! refill_local {
                 () => {
-                    while ip < in_len && nbits <= 56 {
-                        bits |= u64::from(input[ip]) << nbits;
-                        nbits += 8;
-                        ip += 1;
+                    if !Self::refill_fast64(input, &mut ip, &mut bits, &mut nbits) {
+                        while ip < in_len && nbits <= 56 {
+                            bits |= u64::from(input[ip]) << nbits;
+                            nbits += 8;
+                            ip += 1;
+                        }
                     }
                 };
             }
@@ -1365,14 +1368,24 @@ mod inflate {
             }
             let total = usize::from(self.hlit) + usize::from(self.hdist);
             let mut cur = usize::from(self.cl_idx);
+            let cl_mask = dt.cl.fast_mask;
             while cur < total {
                 if nbits < 15 {
                     refill_local!();
                 }
-                let Some((sym, bu)) = dt.cl.decode(bits, nbits)? else {
+                let entry = dt.cl.fast[(bits & cl_mask) as usize];
+                if entry == 0 {
+                    if nbits == 0 {
+                        (self.cl_idx, self.bits, self.nbits, *in_pos) = (cur as u16, bits, nbits, ip);
+                        return Ok(false);
+                    }
+                    return Err(CE::InvalidData);
+                }
+                let (sym, bu) = (entry & 0x1FF, (entry >> 9) as u8);
+                if nbits < bu {
                     (self.cl_idx, self.bits, self.nbits, *in_pos) = (cur as u16, bits, nbits, ip);
                     return Ok(false);
-                };
+                }
                 if sym <= 15 {
                     bits >>= bu;
                     nbits -= bu;
@@ -2691,8 +2704,6 @@ mod deflate {
 
     struct BitWriter<'a> {
         out: &'a mut Vec<u8>,
-        buf: [u8; 512],
-        pos: usize,
         bit_buf: u64,
         bit_len: u8,
     }
@@ -2700,7 +2711,7 @@ mod deflate {
     impl<'a> BitWriter<'a> {
         #[inline(always)]
         fn new(out: &'a mut Vec<u8>, bit_buf: u64, bit_len: u8) -> Self {
-            Self { out, buf: [0u8; 512], pos: 0, bit_buf, bit_len }
+            Self { out, bit_buf, bit_len }
         }
 
         #[inline(always)]
@@ -2708,12 +2719,7 @@ mod deflate {
             self.bit_buf |= u64::from(bits) << self.bit_len;
             self.bit_len += nbits;
             if self.bit_len >= 32 {
-                if self.pos + 4 > self.buf.len() {
-                    self.out.extend_from_slice(&self.buf[..self.pos]);
-                    self.pos = 0;
-                }
-                self.buf[self.pos..self.pos + 4].copy_from_slice(&(self.bit_buf as u32).to_le_bytes());
-                self.pos += 4;
+                self.out.extend_from_slice(&(self.bit_buf as u32).to_le_bytes());
                 self.bit_buf >>= 32;
                 self.bit_len -= 32;
             }
@@ -2721,9 +2727,6 @@ mod deflate {
 
         #[inline(always)]
         fn finish(self) -> (u64, u8) {
-            if self.pos > 0 {
-                self.out.extend_from_slice(&self.buf[..self.pos]);
-            }
             (self.bit_buf, self.bit_len)
         }
     }
@@ -2740,9 +2743,9 @@ mod deflate {
     }
 
     #[inline(never)]
-    fn build_huff_lengths(freqs: &[u32], max_bits: u8, lens: &mut [u8]) {
+    fn build_huff_lengths<const N: usize>(freqs: &[u32], max_bits: u8, lens: &mut [u8]) {
         lens.fill(0);
-        let mut a = [0u32; 286];
+        let mut a = [0u32; N];
         let mut n = 0usize;
         for (s, &f) in freqs.iter().enumerate() {
             if f > 0 {
@@ -2758,7 +2761,7 @@ mod deflate {
             return;
         }
         a[..n].sort_unstable();
-        let mut sym_ids = [0u16; 286];
+        let mut sym_ids = [0u16; N];
         for i in 0..n {
             sym_ids[i] = (a[i] & 0x1FF) as u16;
             a[i] >>= 9;
@@ -3168,6 +3171,7 @@ mod deflate {
         finished_encoding: bool,
         sync_flushing: bool,
         done: bool,
+        hash_dirty: bool,
     }
 
     impl Default for DeflateEncoder {
@@ -3204,6 +3208,7 @@ mod deflate {
                 finished_encoding: false,
                 sync_flushing: false,
                 done: false,
+                hash_dirty: false,
             }
         }
 
@@ -3215,14 +3220,18 @@ mod deflate {
 
         #[inline(always)]
         fn ensure_lz77_tables(&mut self, est_out: usize) {
-            if self.win.is_empty() {
+            let init = self.win.is_empty();
+            if init {
                 self.win = vec![0u8; 2 * WIN_SIZE];
+                self.freqs = Some(Box::new(BlockFreqsBuf::new()));
+                self.out_buf.reserve(est_out.clamp(256, 8192));
+            }
+            if init || self.hash_dirty {
                 if self.tables.len() < TABLES_LEN {
                     self.tables.resize(TABLES_LEN, 0);
                 }
                 self.tables[..HASH_SIZE].fill(0);
-                self.freqs = Some(Box::new(BlockFreqsBuf::new()));
-                self.out_buf.reserve(est_out.clamp(256, 8192));
+                self.hash_dirty = false;
             }
         }
 
@@ -3315,11 +3324,11 @@ mod deflate {
             let (lit_freq, dist_freq) = (&freqs.lit, &freqs.dist);
             let mut lit_lens = [0u8; 286];
             let mut dist_lens = [0u8; 30];
-            build_huff_lengths(lit_freq, 15, &mut lit_lens);
+            build_huff_lengths::<286>(lit_freq, 15, &mut lit_lens);
             if lit_lens[256] == 1 && lit_freq.iter().filter(|&&f| f > 0).count() == 1 {
                 lit_lens[0] = 1;
             }
-            build_huff_lengths(dist_freq, 15, &mut dist_lens);
+            build_huff_lengths::<30>(dist_freq, 15, &mut dist_lens);
             let mut hlit = 286usize;
             while hlit > 257 && lit_lens[hlit - 1] == 0 {
                 hlit -= 1;
@@ -3338,7 +3347,7 @@ mod deflate {
                 cl_freq[usize::from(sym)] += 1;
             }
             let mut cl_lens = [0u8; 19];
-            build_huff_lengths(&cl_freq, 7, &mut cl_lens);
+            build_huff_lengths::<19>(&cl_freq, 7, &mut cl_lens);
             if cl_freq.iter().filter(|&&f| f > 0).count() == 1 {
                 let only = cl_freq.iter().position(|&f| f > 0).unwrap_or(0);
                 let other = if only == 0 { 1 } else { 0 };
@@ -3385,9 +3394,9 @@ mod deflate {
         }
 
         fn write_block(out_buf: &mut Vec<u8>, bit_buf: &mut u64, bit_len: &mut u8, tokens: &[u16], raw: &[u8], freqs: &BlockFreqsBuf, is_final: bool) {
-            let (lit_freq, dist_freq, extra_bits, match_count) = (&freqs.lit, &freqs.dist, freqs.extra_bits, freqs.match_count);
+            let (lit_freq, extra_bits, match_count) = (&freqs.lit, freqs.extra_bits, freqs.match_count);
             let raw_len = raw.len();
-            let fixed_bits = 3u64 + extra_bits + weighted_bits(lit_freq, &FIXED_LITLEN.1) + dist_freq.iter().map(|&f| u64::from(f) * 5).sum::<u64>();
+            let fixed_bits = 3u64 + extra_bits + weighted_bits(lit_freq, &FIXED_LITLEN.1) + (match_count as u64) * 5;
 
             let stored_bits = if raw_len <= MAX_STORED_BLOCK {
                 let pad = (8 - ((usize::from(*bit_len) + 3) & 7)) & 7;
@@ -3458,6 +3467,7 @@ mod deflate {
                 self.tables.resize(needed, 0);
             }
             self.tables[..hash_size].fill(0);
+            self.hash_dirty = true;
             let (head, rest) = self.tables[..needed].split_at_mut(hash_size);
             let (prev, tokens) = rest.split_at_mut(prev_len);
             let freqs = self.freqs.get_or_insert_with(|| Box::new(BlockFreqsBuf::new()));
@@ -3672,10 +3682,11 @@ mod deflate {
             if self.level == CompressionLevel::None {
                 self.win.clear();
             } else if !self.tables.is_empty() {
-                let clear_len = self.tables.len().min(HASH_SIZE);
-                self.tables[..clear_len].fill(0);
+                self.hash_dirty = true;
             }
-            if let Some(f) = self.freqs.as_deref_mut() {
+            if self.tok_len > 0
+                && let Some(f) = self.freqs.as_deref_mut()
+            {
                 f.reset();
             }
             self.out_buf.clear();
