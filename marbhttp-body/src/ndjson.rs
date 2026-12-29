@@ -323,25 +323,46 @@ pub trait NdjsonStreamEncoder {
     #[doc = "Atomically writes one framed record into `out`, returning wire bytes written."]
     fn write_record<S: ByteSink + ?Sized>(&mut self, record: &[u8], out: &mut S) -> Result<usize, NE>;
 }
+#[doc = "Zero-cost outbound policy trait parameterizing [`NdjsonEncoder`]."]
+pub trait NdjsonEncodePolicy: Copy {
+    #[doc = "Returns the encoder's wire format."]
+    fn format(&self) -> NdjsonFormat;
+    #[doc = "Returns optional DoS/UTF-8 enforcement limits (`None` for unchecked framing)."]
+    #[inline(always)]
+    fn limits(&self) -> Option<NdjsonConfig> {
+        None
+    }
+}
+impl NdjsonEncodePolicy for NdjsonFormat {
+    #[inline(always)]
+    fn format(&self) -> NdjsonFormat {
+        *self
+    }
+}
+impl NdjsonEncodePolicy for NdjsonConfig {
+    #[inline(always)]
+    fn format(&self) -> NdjsonFormat {
+        self.format
+    }
+    #[inline(always)]
+    fn limits(&self) -> Option<NdjsonConfig> {
+        Some(*self)
+    }
+}
 #[doc = "Stack-allocated, zero-allocation streaming encoder for NDJSON (`application/x-ndjson`) and RFC 7464 JSON Text Sequences (`application/json-seq`) targeting any [`ByteSink`]."]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NdjsonEncoder {
-    format: NdjsonFormat,
+pub struct NdjsonEncoder<P = NdjsonFormat> {
+    policy: P,
     records_written: usize,
     wire_written: u64,
 }
-impl Default for NdjsonEncoder {
+impl Default for NdjsonEncoder<NdjsonFormat> {
     #[inline(always)]
     fn default() -> Self {
         Self::ndjson()
     }
 }
-impl NdjsonEncoder {
-    #[doc = "Creates a new encoder for `format`."]
-    #[inline(always)]
-    pub const fn new(format: NdjsonFormat) -> Self {
-        Self { format, records_written: 0, wire_written: 0 }
-    }
+impl NdjsonEncoder<NdjsonFormat> {
     #[doc = "Creates a new NDJSON (`application/x-ndjson`) encoder."]
     #[inline(always)]
     pub const fn ndjson() -> Self {
@@ -352,15 +373,17 @@ impl NdjsonEncoder {
     pub const fn json_seq() -> Self {
         Self::new(NdjsonFormat::JsonSeq)
     }
-    #[doc = "Resets counters while preserving format."]
+}
+impl<P> NdjsonEncoder<P> {
+    #[doc = "Creates a new encoder from `policy` (an [`NdjsonFormat`] or policy config such as `SecureNdjsonConfig`)."]
+    #[inline(always)]
+    pub const fn new(policy: P) -> Self {
+        Self { policy, records_written: 0, wire_written: 0 }
+    }
+    #[doc = "Resets counters while preserving format and policy."]
     #[inline(always)]
     pub fn reset(&mut self) {
         (self.records_written, self.wire_written) = (0, 0);
-    }
-    #[doc = "Returns the encoder's wire format."]
-    #[inline(always)]
-    pub const fn format(&self) -> NdjsonFormat {
-        self.format
     }
     #[doc = "Returns the number of records written so far."]
     #[inline(always)]
@@ -371,6 +394,29 @@ impl NdjsonEncoder {
     #[inline(always)]
     pub const fn wire_written(&self) -> u64 {
         self.wire_written
+    }
+    #[cfg(feature = "std")]
+    #[doc = "Wraps this encoder around `writer` as a streaming [`NdjsonWriter`]."]
+    #[inline(always)]
+    pub const fn into_writer<W>(self, writer: W) -> NdjsonWriter<W, Self> {
+        NdjsonWriter::new(writer, self)
+    }
+}
+impl<P: NdjsonEncodePolicy> NdjsonEncoder<P> {
+    #[doc = "Returns the encoder's wire format."]
+    #[inline(always)]
+    pub fn format(&self) -> NdjsonFormat {
+        self.policy.format()
+    }
+    #[doc = "Returns a copy of the encoder's policy."]
+    #[inline(always)]
+    pub const fn policy(&self) -> P {
+        self.policy
+    }
+    #[doc = "Returns a copy of the effective underlying [`NdjsonConfig`] limits."]
+    #[inline(always)]
+    pub fn config(&self) -> NdjsonConfig {
+        self.policy.limits().unwrap_or_else(|| NdjsonConfig::new().with_format(self.policy.format()))
     }
     #[inline(never)]
     fn write_record_raw_dyn(&mut self, record: &[u8], is_seq: bool, total: usize, out: &mut dyn ByteSink) -> Result<usize, NE> {
@@ -400,7 +446,7 @@ impl NdjsonEncoder {
     }
     #[inline(never)]
     fn write_record_dyn(&mut self, record: &[u8], out: &mut dyn ByteSink) -> Result<usize, NE> {
-        let is_seq = matches!(self.format, NdjsonFormat::JsonSeq);
+        let is_seq = matches!(self.policy.format(), NdjsonFormat::JsonSeq);
         let (bad, _) = if is_seq { scan_outbound_fused::<true, false>(record) } else { scan_outbound_fused::<false, false>(record) };
         bail_if!(bad, NE::InvalidRecord);
         let total = record.len().checked_add(1 + usize::from(is_seq)).ok_or(NE::SinkOverflow)?;
@@ -408,7 +454,7 @@ impl NdjsonEncoder {
     }
     #[inline(never)]
     fn write_record_checked_dyn(&mut self, record: &[u8], cfg: &NdjsonConfig, out: &mut dyn ByteSink) -> Result<usize, NE> {
-        let is_seq = matches!(self.format, NdjsonFormat::JsonSeq);
+        let is_seq = matches!(cfg.format, NdjsonFormat::JsonSeq);
         bail_if!(record.len() > cfg.max_record_bytes, NE::RecordTooLarge);
         bail_if!(self.records_written >= cfg.max_records, NE::TooManyRecords);
         let total = record.len().checked_add(1 + usize::from(is_seq)).ok_or(NE::SinkOverflow)?;
@@ -423,24 +469,22 @@ impl NdjsonEncoder {
         bail_if!(cfg.require_utf8 && non_ascii && core::str::from_utf8(record).is_err(), NE::InvalidUtf8);
         self.write_record_raw_dyn(record, is_seq, total, out)
     }
-    #[doc = "Atomically writes one framed record into `out`, rejecting embedded CR, LF, or (for JSON-seq) RS (`0x1E`) bytes."]
+    #[doc = "Atomically writes one framed record into `out`, enforcing any configured policy limits and rejecting embedded CR, LF, or (for JSON-seq) RS (`0x1E`) bytes."]
     #[inline(always)]
     pub fn write_record<S: ByteSink + ?Sized>(&mut self, record: &[u8], out: &mut S) -> Result<usize, NE> {
-        self.write_record_dyn(record, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
+        let sink = &mut marbhttp_header_secure::binary_http::as_dyn_sink(out);
+        match self.policy.limits() {
+            Some(cfg) => self.write_record_checked_dyn(record, &cfg, sink),
+            None => self.write_record_dyn(record, sink),
+        }
     }
     #[doc = "Atomically writes one framed record into `out` while enforcing `cfg`'s DoS limits (`max_record_bytes`, `max_records`, `max_stream_bytes`) and optional UTF-8 validation in a single pass."]
     #[inline(always)]
     pub fn write_record_checked<S: ByteSink + ?Sized>(&mut self, record: &[u8], cfg: &NdjsonConfig, out: &mut S) -> Result<usize, NE> {
         self.write_record_checked_dyn(record, cfg, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
     }
-    #[cfg(feature = "std")]
-    #[doc = "Wraps this encoder around `writer` as a streaming [`NdjsonWriter`]."]
-    #[inline(always)]
-    pub const fn into_writer<W>(self, writer: W) -> NdjsonWriter<W> {
-        NdjsonWriter::new(writer, self)
-    }
 }
-impl NdjsonStreamEncoder for NdjsonEncoder {
+impl<P: NdjsonEncodePolicy> NdjsonStreamEncoder for NdjsonEncoder<P> {
     #[inline(always)]
     fn format(&self) -> NdjsonFormat {
         NdjsonEncoder::format(self)

@@ -1497,4 +1497,46 @@ fn multipart_rule_session_and_swapped_slice_soundness() {
         assert_eq!(collected[1].name_str(), Some("esc\"name"));
         assert_eq!(collected[2].name_str(), Some("field_19"));
     }
+
+    // Soundness of miss-path invalidation when caller mutates a >8-rule slice in place to ADD a new rule at the exact same stack address.
+    let mut add_rules = [
+        FieldRule::new(b"r0"),
+        FieldRule::new(b"r1"),
+        FieldRule::new(b"r2"),
+        FieldRule::new(b"r3"),
+        FieldRule::new(b"r4"),
+        FieldRule::new(b"r5"),
+        FieldRule::new(b"r6"),
+        FieldRule::new(b"r7"),
+        FieldRule::new(b"r8"),
+        FieldRule::new(b"r9"),
+    ];
+    let add_wire = b"--ad\r\nContent-Disposition: form-data; name=\"r0\"\r\n\r\na\r\n--ad\r\nContent-Disposition: form-data; name=\"added_rule\"\r\n\r\nb\r\n--ad--\r\n";
+    let mut dec_add = mp_dec(b"ad", MultipartConfig::new());
+    let mut pos_add = 0usize;
+    loop {
+        let r = MultipartFieldRules::allowlist(&add_rules);
+        match dec_add.step_with_rules(&add_wire[pos_add..], &r).unwrap() {
+            MultipartStep::PartEnd { consumed } => {
+                pos_add += consumed;
+                break;
+            }
+            MultipartStep::PartStart { consumed } | MultipartStep::Header { consumed, .. } | MultipartStep::HeadersEnd { consumed } | MultipartStep::Body { consumed, .. } => {
+                pos_add += consumed;
+            }
+            other => panic!("unexpected step: {other:?}"),
+        }
+    }
+    add_rules[9] = FieldRule::new(b"added_rule").with_max_body(1);
+    while pos_add < add_wire.len() {
+        let r = MultipartFieldRules::allowlist(&add_rules);
+        match dec_add.step_with_rules(&add_wire[pos_add..], &r).unwrap() {
+            MultipartStep::Done { .. } => break,
+            MultipartStep::PartStart { consumed } | MultipartStep::Header { consumed, .. } | MultipartStep::HeadersEnd { consumed } | MultipartStep::Body { consumed, .. } | MultipartStep::PartEnd { consumed } => {
+                pos_add += consumed;
+            }
+            other => panic!("unexpected step: {other:?}"),
+        }
+    }
+    assert!(dec_add.is_done());
 }

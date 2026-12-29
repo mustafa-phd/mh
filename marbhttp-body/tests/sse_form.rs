@@ -207,7 +207,7 @@ fn form_batched_decode_error_precedence_overflow_and_bitmask_parity() {
 
     // NullByte > InvalidUtf8 > TotalBytesTooLarge > SinkOverflow.
     let cfg = FormConfig::new().with_max_total_bytes(4).with_reject_nul(true).with_require_utf8(true);
-    let (mut tiny, mut enc) = ([0u8; 2], FormEncoder::new());
+    let (mut tiny, mut enc) = ([0u8; 2], FormEncoder::with_policy(cfg));
     for (k, v, err) in [
         (b"\xff\x00long".as_slice(), b"val".as_slice(), FormError::NullByte),
         (b"key", b"\xff\x00long", FormError::NullByte),
@@ -216,7 +216,7 @@ fn form_batched_decode_error_precedence_overflow_and_bitmask_parity() {
         (b"longkey", b"val", FormError::TotalBytesTooLarge),
         (b"a", b"b", FormError::SinkOverflow),
     ] {
-        assert_eq!(enc.field_checked(k, v, &cfg, &mut SliceSink::new(&mut tiny)), Err(err));
+        assert_eq!(enc.field(k, v, &mut SliceSink::new(&mut tiny)), Err(err));
     }
 
     for b in 0u8..=255 {

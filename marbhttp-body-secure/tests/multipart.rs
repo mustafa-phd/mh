@@ -505,3 +505,99 @@ fn secure_multipart_body_builder_single_pass_validation_and_rollback() {
     assert_eq!(wrapped.next_frame().unwrap(), Some(BodyFrame::Trailers(5usize)));
     assert_eq!(wrapped.next_frame().unwrap(), None);
 }
+
+#[test]
+fn secure_multipart_encoder_enforces_write_body_boundary_and_all_7_budgets() {
+    let base = SecureMultipartConfig::new();
+
+    // 1. write_body must reject an invalid random boundary.
+    let (mut bad_enc, mut buf) = (SecureMultipartEncoder::from_random_bytes([0x11; 30], base.with_max_boundary_len(32)), [0u8; 256]);
+    let mut sink = SliceSink::new(&mut buf);
+    assert_eq!(bad_enc.write_body(b"payload", &mut sink), Err(MultipartError::InvalidBoundary));
+    assert!(sink.as_slice().is_empty());
+
+    // 2. max_parts
+    let (mut e, mut b) = (SecureMultipartEncoder::new(b"b", base.with_max_parts(1)).unwrap(), [0u8; 512]);
+    let mut s = SliceSink::new(&mut b);
+    e.start_form_part(b"p1", None, None, [], &mut s).unwrap();
+    e.write_body(b"ok", &mut s).unwrap();
+    let before = s.as_slice().len();
+    assert_eq!(e.start_form_part(b"p2", None, None, [], &mut s), Err(MultipartError::TooManyParts));
+    assert_eq!(s.as_slice().len(), before);
+    e.reset();
+    e.start_form_part(b"p1", None, None, [], &mut s).unwrap();
+
+    // 3. max_part_headers
+    let (mut e, mut b) = (SecureMultipartEncoder::new(b"b", base.with_max_part_headers(1)).unwrap(), [0u8; 512]);
+    assert_eq!(e.start_form_part(b"f", Some(b"a.txt"), Some(b"text/plain"), [], &mut SliceSink::new(&mut b)), Err(MultipartError::TooManyHeaders));
+
+    // 4. max_part_header_line
+    let (mut e, mut b) = (SecureMultipartEncoder::new(b"b", base.with_max_part_header_line(20)).unwrap(), [0u8; 512]);
+    assert_eq!(e.start_form_part(b"a", None, None, [], &mut SliceSink::new(&mut b)), Err(MultipartError::HeaderLineTooLong));
+
+    // 5. max_header_bytes_per_part
+    let (mut e, mut b) = (SecureMultipartEncoder::new(b"b", base.with_max_header_bytes_per_part(40)).unwrap(), [0u8; 512]);
+    assert_eq!(e.start_form_part(b"a", None, Some(b"text/plain"), [], &mut SliceSink::new(&mut b)), Err(MultipartError::HeaderBytesTooLarge));
+
+    // 6. max_total_header_bytes
+    let (mut e, mut b) = (SecureMultipartEncoder::new(b"b", base.with_max_total_header_bytes(60)).unwrap(), [0u8; 512]);
+    let mut s = SliceSink::new(&mut b);
+    e.start_form_part(b"a", None, None, [], &mut s).unwrap();
+    let before = s.as_slice().len();
+    assert_eq!(e.start_form_part(b"b", None, None, [], &mut s), Err(MultipartError::HeaderBytesTooLarge));
+    assert_eq!(s.as_slice().len(), before);
+
+    // 7. max_part_body & max_total_body (plus atomicity + reset)
+    let (mut e, mut b) = (SecureMultipartEncoder::new(b"b", base.with_max_part_body(4).with_max_total_body(6)).unwrap(), [0u8; 512]);
+    let mut s = SliceSink::new(&mut b);
+    e.start_form_part(b"p1", None, None, [], &mut s).unwrap();
+    e.write_body(b"123", &mut s).unwrap();
+    let before = s.as_slice().len();
+    assert_eq!(e.write_body(b"45", &mut s), Err(MultipartError::PartBodyTooLarge));
+    assert_eq!(s.as_slice().len(), before);
+    e.write_body(b"4", &mut s).unwrap();
+    e.start_form_part(b"p2", None, None, [], &mut s).unwrap();
+    let before2 = s.as_slice().len();
+    assert_eq!(e.write_body(b"567", &mut s), Err(MultipartError::TotalBodyTooLarge));
+    assert_eq!(s.as_slice().len(), before2);
+    e.write_body(b"56", &mut s).unwrap();
+    e.finish(&mut s).unwrap();
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn secure_multipart_body_builder_enforces_part_and_total_body_budgets() {
+    use marbhttp_body_secure::multipart::SecureMultipartBodyBuilder;
+    use marbhttp_body_secure::{Body, BodyFrame, Full, IterBody};
+
+    let cfg = SecureMultipartConfig::new().with_max_part_body(4).with_max_total_body(6);
+
+    // In-memory field/file/byterange_bytes part and total body budgets.
+    assert_eq!(SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"b", cfg).unwrap().field(b"a", b"12345").err(), Some(MultipartError::PartBodyTooLarge));
+    assert_eq!(SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"b", cfg).unwrap().file(b"f", b"a.txt", None, b"12345").err(), Some(MultipartError::PartBodyTooLarge));
+    assert_eq!(SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"b", cfg).unwrap().field(b"a", b"1234").unwrap().field(b"b", b"567").err(), Some(MultipartError::TotalBodyTooLarge));
+    assert_eq!(SecureMultipartBodyBuilder::<core::convert::Infallible>::byteranges_with_config(b"b", cfg).unwrap().byterange_bytes(b"text/plain", 0, 4, 10, b"12345").err(), Some(MultipartError::PartBodyTooLarge));
+
+    // Streaming known-size part budgets (rejected eagerly at registration).
+    assert_eq!(SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"b", cfg).unwrap().stream_part(b"s", None, None, Full::new(b"12345")).err(), Some(MultipartError::PartBodyTooLarge));
+    assert_eq!(
+        SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"b", cfg).unwrap().field(b"a", b"1234").unwrap().stream_part(b"s", None, None, Full::new(b"567")).err(),
+        Some(MultipartError::TotalBodyTooLarge)
+    );
+    assert_eq!(
+        SecureMultipartBodyBuilder::<core::convert::Infallible>::byteranges_with_config(b"b", cfg).unwrap().byterange_stream(b"text/plain", 0, 4, 10, Full::new(b"12345")).err(),
+        Some(MultipartError::PartBodyTooLarge)
+    );
+
+    // Unknown-size streaming part (no size_hint upper) is accepted up to exact total budget.
+    let iter_ok = IterBody::new([Ok::<_, core::convert::Infallible>(BodyFrame::<Vec<u8>, ()>::Data(b"ab".to_vec())), Ok(BodyFrame::Data(b"cd".to_vec()))].into_iter());
+    let mut body = SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"b", cfg).unwrap().field(b"a", b"12").unwrap().stream_part(b"s", None, None, iter_ok).unwrap().build().unwrap();
+    let mut wire = Vec::new();
+    while let Some(frame) = body.next_frame().unwrap() {
+        if let BodyFrame::Data(d) = frame {
+            wire.extend_from_slice(&d);
+        }
+    }
+    let parts = sec_dec(b"b", cfg).collect_bounded(&wire, 64).unwrap();
+    assert_eq!((parts.len(), parts[0].body.as_slice(), parts[1].body.as_slice()), (2, b"12".as_slice(), b"abcd".as_slice()));
+}

@@ -52,32 +52,35 @@ impl Default for SecureFormConfig {
         Self::new()
     }
 }
-crate::define_secure_decoder!(#[doc = "Policy-enforcing streaming `application/x-www-form-urlencoded` decoder delegating to [`FormDecoder`]."] SecureFormDecoder(FormDecoder, FormConfig, SecureFormConfig) {
-    #[doc = "Creates a new hardened form decoder enforcing `config`."] #[inline(always)] pub const fn new(config: SecureFormConfig) -> Self { Self { inner: FormDecoder::new(config.inner.with_strict_percent(true)) } }
-    #[doc = "Advances form decoding on `buf`, enforcing all security caps."] #[inline] pub fn step<'a>(&'a mut self, buf: &'a [u8]) -> Result<FormStep<'a>, FormError> { self.inner.step(buf) } #[doc = "Signals EOF on the form stream; call until [`FormStep::End`]."] #[inline] pub fn finish(&mut self) -> Result<FormStep<'_>, FormError> { self.inner.finish() }
-    crate::delegate_methods!(inner => const is_done(&self) -> bool : "Returns `true` once [`Self::finish`] has emitted [`FormStep::End`]."; const field_count(&self) -> usize : "Returns the number of non-empty fields started so far."; const total_bytes(&self) -> u64 : "Returns cumulative wire bytes consumed so far."; mut reset(&mut self) -> () : "Resets the decoder for reuse while preserving policy.";);
-});
-#[doc = "Policy-enforcing `application/x-www-form-urlencoded` encoder delegating to [`FormEncoder`]."]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SecureFormEncoder {
-    inner: FormEncoder,
-    config: SecureFormConfig,
+impl marbhttp_body::form::FormPolicy for SecureFormConfig {
+    #[inline(always)]
+    fn config(&self) -> FormConfig {
+        self.inner.with_strict_percent(true)
+    }
 }
+impl marbhttp_body::form::FormEncodePolicy for SecureFormConfig {
+    #[inline(always)]
+    fn limits(&self) -> Option<FormConfig> {
+        Some(self.inner.with_strict_percent(true))
+    }
+}
+#[doc = "Policy-enforcing streaming `application/x-www-form-urlencoded` decoder backed by [`FormDecoder`]."]
+pub type SecureFormDecoder = FormDecoder<SecureFormConfig>;
+#[doc = "Policy-enforcing `application/x-www-form-urlencoded` encoder backed by [`FormEncoder`]."]
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SecureFormEncoder(FormEncoder<SecureFormConfig>);
 impl SecureFormEncoder {
     #[doc = "Creates a new hardened form encoder enforcing `config`."]
     #[inline(always)]
     pub const fn new(config: SecureFormConfig) -> Self {
-        Self { inner: FormEncoder::new(), config }
+        Self(FormEncoder::with_policy(config))
     }
-    crate::delegate_methods!(inner => const fields_written(&self) -> usize : "Returns the number of fields written so far."; const wire_written(&self) -> u64 : "Returns total wire bytes written so far."; mut reset(&mut self) -> () : "Resets the encoder for reuse while preserving policy.";);
-    #[inline(never)]
-    fn field_dyn(&mut self, name: &[u8], value: &[u8], out: &mut dyn ByteSink) -> Result<usize, FormError> {
-        self.inner.field_checked(name, value, &self.config.inner, out)
-    }
+    crate::delegate_methods!(0 => const fields_written(&self) -> usize : "Returns the number of fields written so far."; const wire_written(&self) -> u64 : "Returns total wire bytes written so far."; mut reset(&mut self) -> () : "Resets the encoder for reuse while preserving policy.";);
     #[doc = "Validates `(name, value)` against [`SecureFormConfig`] and encodes the pair atomically into `out`."]
     #[inline(always)]
     pub fn field<S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], out: &mut S) -> Result<usize, FormError> {
-        self.field_dyn(name, value, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
+        self.0.field(name, value, out)
     }
     #[cfg(feature = "std")]
     #[doc = "Wraps this encoder around `writer` as a streaming [`SecureFormWriter`]."]
@@ -92,40 +95,22 @@ impl Default for SecureFormEncoder {
         Self::new(SecureFormConfig::new())
     }
 }
-impl FormStreamDecoder for SecureFormDecoder {
-    #[inline]
-    fn step<'a>(&'a mut self, buf: &'a [u8]) -> Result<FormStep<'a>, FormError> {
-        self.inner.step(buf)
-    }
-    #[inline]
-    fn finish(&mut self) -> Result<FormStep<'_>, FormError> {
-        self.inner.finish()
-    }
-    #[inline(always)]
-    fn config(&self) -> FormConfig {
-        self.inner.config()
-    }
-    #[inline(always)]
-    fn is_done(&self) -> bool {
-        self.inner.is_done()
-    }
-}
 impl FormStreamEncoder for SecureFormEncoder {
     #[inline]
     fn field<S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], out: &mut S) -> Result<usize, FormError> {
-        SecureFormEncoder::field(self, name, value, out)
+        self.0.field(name, value, out)
     }
     #[inline(always)]
     fn fields_written(&self) -> usize {
-        self.inner.fields_written()
+        self.0.fields_written()
     }
     #[inline(always)]
     fn wire_written(&self) -> u64 {
-        self.inner.wire_written()
+        self.0.wire_written()
     }
     #[inline(always)]
     fn reset(&mut self) {
-        self.inner.reset()
+        self.0.reset()
     }
 }
 #[cfg(feature = "std")]

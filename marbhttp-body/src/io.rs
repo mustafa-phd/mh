@@ -47,70 +47,8 @@ pub(crate) enum Refill {
     Eof,
     Exhausted,
 }
-#[derive(Debug)]
-pub(crate) struct SpillBuf<const BUF: usize> {
-    buf: std::vec::Vec<u8>,
-    pos: usize,
-    filled: usize,
-}
+pub(crate) use crate::codec::SpillBuf;
 impl<const BUF: usize> SpillBuf<BUF> {
-    #[inline(always)]
-    pub(crate) const fn new() -> Self {
-        Self { buf: std::vec::Vec::new(), pos: 0, filled: 0 }
-    }
-    #[inline]
-    pub(crate) fn with_prefill(prefill: &[u8]) -> Self {
-        if prefill.is_empty() {
-            return Self::new();
-        }
-        let mut buf = std::vec::Vec::with_capacity(prefill.len());
-        buf.extend_from_slice(prefill);
-        Self { buf, pos: 0, filled: prefill.len() }
-    }
-    #[inline(always)]
-    pub(crate) fn buffered(&self) -> &[u8] {
-        &self.buf[self.pos..self.filled]
-    }
-    #[inline(always)]
-    pub(crate) fn base_and_slice(&self) -> (usize, &[u8]) {
-        (self.buf.as_ptr() as usize, &self.buf[self.pos..self.filled])
-    }
-    #[inline(always)]
-    pub(crate) fn slice_range(&self, start: usize, end: usize) -> &[u8] {
-        &self.buf[start..end]
-    }
-    #[inline(always)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.pos == self.filled
-    }
-    #[inline(always)]
-    pub(crate) fn maybe_reset(&mut self) {
-        if self.pos == self.filled {
-            (self.pos, self.filled) = (0, 0);
-            let steady = BUF.max(64);
-            if self.buf.len() > steady {
-                self.buf.truncate(steady);
-                if self.buf.capacity() > steady.saturating_mul(4) {
-                    self.buf.shrink_to(steady);
-                }
-            }
-        }
-    }
-    #[inline(always)]
-    pub(crate) fn advance(&mut self, consumed: usize, allow_reset: bool) {
-        self.pos += consumed;
-        if allow_reset {
-            self.maybe_reset();
-        }
-    }
-    #[inline]
-    pub(crate) fn into_remaining_vec(mut self) -> std::vec::Vec<u8> {
-        self.buf.truncate(self.filled);
-        if self.pos > 0 {
-            self.buf.drain(..self.pos);
-        }
-        self.buf
-    }
     pub(crate) fn refill<R: Read>(&mut self, reader: &mut R, cap: usize) -> io::Result<Refill> {
         self.maybe_reset();
         let base_cap = BUF.max(1);
@@ -1114,7 +1052,7 @@ impl<R: Read, const BUF: usize> Body for ReadBody<R, BUF> {
         } else if n == want && want < max_read {
             self.next_want = want.saturating_mul(4).min(max_read);
         }
-        if self.remaining == Some(0) && n >= self.scratch.len() / 2 {
+        if self.remaining == Some(0) || n >= want / 4 {
             let mut out = core::mem::take(&mut self.scratch);
             out.truncate(n);
             return Ok(Some(BodyFrame::Data(out)));
