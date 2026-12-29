@@ -4,7 +4,7 @@ use super::{BLOCK_HDR_MAX, HASH_INIT_CAP, HASH_MAX_PROBE, SPAN_NONE, STATIC_AREN
 use crate::error::H2Error;
 use alloc::vec::Vec;
 use marbhttp_header_secure::{
-    binary_http::{pack_prov, BinaryRequestHead, DynamicArena, FieldBlock, FieldBlockInlineParts, ValidationProvenance},
+    binary_http::{pack_prov, BinaryRequestHead, DynamicArena, FieldBlock, FieldBlockInlineParts, ValidationProvenance, FIELD_BLOCK_INLINE_HDRS},
     host_valid, impl_default, parse_content_length, Header as SpanHeader, SecureConfig, Span,
 };
 
@@ -228,7 +228,7 @@ pub struct HeaderBlockScratch {
     pub(super) lazy_hi_cl: u8,
     pub(super) lazy_flags: u8,
     pub(super) max_name_len: u16,
-    pub(super) never_indexed_mask: u32,
+    pub(super) never_indexed_mask: u64,
     pub(super) fast_req_valid: bool,
     pub(super) slow_dirty: bool,
 }
@@ -430,7 +430,7 @@ impl HeaderBlockScratch {
 
     #[inline(always)]
     pub(super) fn prepare_inline(&mut self) -> Option<FieldBlockInlineParts<'_>> {
-        if self.slow_dirty || self.block.len() > 16 || self.block.inline_parts_mut().is_none() {
+        if self.slow_dirty || self.block.len() > FIELD_BLOCK_INLINE_HDRS || self.block.inline_parts_mut().is_none() {
             self.clear_cold();
         }
         self.block.inline_parts_mut()

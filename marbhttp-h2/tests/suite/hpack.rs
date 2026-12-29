@@ -1785,3 +1785,275 @@ fn hpack_wire_tail4_varied_blocks_and_inline_overflow_spill() {
     dec.decode_into(&w_big, &mut sc, 65_536).unwrap();
     assert_scratch_eq(&sc, big_mid);
 }
+
+#[test]
+fn hpack_scaled_64_slot_multiplexed_decode_and_encode() {
+    for table_size in [0usize, 4096usize] {
+        let (mut enc, mut dec, mut sc) = enc_dec_sc(table_size);
+        let shapes: Vec<Vec<(Vec<u8>, Vec<u8>)>> = (0..40usize)
+            .map(|i| {
+                vec![
+                    (b":method".to_vec(), b"GET".to_vec()),
+                    (b":scheme".to_vec(), b"https".to_vec()),
+                    (b":authority".to_vec(), format!("svc-{i:02}.example.com").into_bytes()),
+                    (b":path".to_vec(), format!("/api/v1/endpoint/{i:02}").into_bytes()),
+                    (b"x-tenant".to_vec(), format!("tenant-{i:02}").into_bytes()),
+                    (b"x-request-id".to_vec(), format!("req-{i:02}-base").into_bytes()),
+                ]
+            })
+            .collect();
+        // Warm all 40 shapes (well above the old 8-slot limit) across 3 passes.
+        let mut wires = Vec::with_capacity(shapes.len());
+        for pass in 0..3 {
+            wires.clear();
+            for shape in &shapes {
+                let pairs: Vec<(&[u8], &[u8])> = shape.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
+                let mut wire = Vec::new();
+                enc.encode_into(&pairs, &mut wire);
+                dec.decode_into(&wire, &mut sc, 65_536).unwrap();
+                assert_scratch_eq(&sc, &pairs);
+                if pass == 2 {
+                    wires.push(wire);
+                }
+            }
+        }
+        // Re-decode all 40 cached wire blocks in reverse order (non-MRU O(1) lookups).
+        for (shape, wire) in shapes.iter().zip(&wires).rev() {
+            let pairs: Vec<(&[u8], &[u8])> = shape.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
+            dec.decode_into(wire, &mut sc, 65_536).unwrap();
+            assert_scratch_eq(&sc, &pairs);
+        }
+        // Varied tail values across all 40 multiplexed shapes.
+        for (i, shape) in shapes.iter().enumerate() {
+            let mut varied = shape.clone();
+            varied[5].1 = format!("req-{i:02}-varied-999").into_bytes();
+            let pairs: Vec<(&[u8], &[u8])> = varied.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
+            let mut wire = Vec::new();
+            enc.encode_into(&pairs, &mut wire);
+            dec.decode_into(&wire, &mut sc, 65_536).unwrap();
+            assert_scratch_eq(&sc, &pairs);
+        }
+    }
+}
+
+#[test]
+fn hpack_17_to_64_headers_inline_and_cache_fast_paths() {
+    for &count in &[17usize, 24, 33, 48, 64] {
+        for &table_size in &[0usize, 4096] {
+            let (mut enc, mut dec, mut sc) = enc_dec_sc(table_size);
+            let mut owned: Vec<(Vec<u8>, Vec<u8>)> =
+                vec![(b":method".to_vec(), b"POST".to_vec()), (b":scheme".to_vec(), b"https".to_vec()), (b":authority".to_vec(), b"wide.example.com".to_vec()), (b":path".to_vec(), b"/v2/wide".to_vec())];
+            for i in 4..count {
+                owned.push((format!("x-h-{i:02}").into_bytes(), format!("val-{i:02}").into_bytes()));
+            }
+            let pairs: Vec<(&[u8], &[u8])> = owned.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
+            // Run 4 rounds to trigger cache admission, replay, and steady-state cache hits.
+            for _ in 0..4 {
+                let mut wire = Vec::new();
+                enc.encode_into(&pairs, &mut wire);
+                dec.decode_into(&wire, &mut sc, 131_072).unwrap();
+                assert_scratch_eq(&sc, &pairs);
+            }
+            // Varied middle and tail values on wide blocks.
+            let mut varied_tail = owned.clone();
+            varied_tail[count - 1].1 = b"varied-tail-value".to_vec();
+            let vtail_pairs: Vec<(&[u8], &[u8])> = varied_tail.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
+            let mut wire = Vec::new();
+            enc.encode_into(&vtail_pairs, &mut wire);
+            dec.decode_into(&wire, &mut sc, 131_072).unwrap();
+            assert_scratch_eq(&sc, &vtail_pairs);
+        }
+    }
+
+    // Verify 64-bit never_indexed_mask tracks never-indexed headers at indices >= 32 (up to 63).
+    let (mut enc, mut dec, mut sc) = enc_dec_sc(4096);
+    let owned: Vec<(Vec<u8>, Vec<u8>, IndexingMode)> = (0..64usize)
+        .map(|i| {
+            let mode = if i == 0 || i == 17 || i == 32 || i == 47 || i == 63 { IndexingMode::NeverIndexed } else { IndexingMode::Indexed };
+            (format!("x-ni-{i:02}").into_bytes(), format!("secret-{i:02}").into_bytes(), mode)
+        })
+        .collect();
+    let modes: Vec<(&[u8], &[u8], IndexingMode)> = owned.iter().map(|(k, v, m)| (k.as_slice(), v.as_slice(), *m)).collect();
+    for _ in 0..4 {
+        let _ = rt_modes(&mut enc, &mut dec, &mut sc, &modes);
+        assert_eq!(sc.len(), 64);
+        for (i, (k, v, m)) in owned.iter().enumerate() {
+            assert_eq!(sc.get(i), Some((k.as_slice(), v.as_slice())));
+            assert_eq!(sc.is_never_indexed(i), *m == IndexingMode::NeverIndexed, "idx {i}");
+        }
+    }
+}
+
+#[test]
+fn hpack_varied_sensitive_mixed_case_headermap_and_modes() {
+    // 1. encode_header_map + encode_header_map_into_sink with varying sensitive & mixed-case headers.
+    let (mut enc, mut dec, mut sc) = enc_dec_sc(4096);
+    let make_hm = |tok: &[u8], trace: &[u8]| hm_from(&[(b"accept", b"application/json", false), (b"X-Trace-Id", trace, false), (b"authorization", tok, true), (b"X-Custom-Secret", tok, true)]);
+    let base = make_hm(b"Bearer tok-0", b"trace-0");
+    // Admit into cache.
+    for _ in 0..3 {
+        let mut wire = Vec::new();
+        enc.encode_header_map(&base, &mut wire);
+        dec.decode_into(&wire, &mut sc, 65_536).unwrap();
+        assert_ni(&sc, b"authorization", Some(b"Bearer tok-0"), true);
+        assert_ni(&sc, b"x-custom-secret", Some(b"Bearer tok-0"), true);
+        assert_ni(&sc, b"x-trace-id", Some(b"trace-0"), false);
+    }
+    let dyn_before = dec.dynamic_table().len();
+    // Vary sensitive header value via encode_header_map AND encode_header_map_into_sink.
+    for i in 1..=5 {
+        let tok = format!("Bearer secret-token-{i:04}");
+        let hm = make_hm(tok.as_bytes(), b"trace-0");
+        let mut wire = Vec::new();
+        enc.encode_header_map(&hm, &mut wire);
+        dec.decode_into(&wire, &mut sc, 65_536).unwrap();
+        assert_ni(&sc, b"authorization", Some(tok.as_bytes()), true);
+        assert_ni(&sc, b"x-custom-secret", Some(tok.as_bytes()), true);
+        assert_eq!(dec.dynamic_table().len(), dyn_before, "sensitive varied header must never be indexed");
+
+        let mut sink_buf = [0u8; 512];
+        let mut sink = SliceSink::new(&mut sink_buf);
+        let n = enc.encode_header_map_into_sink(&hm, &mut sink).unwrap();
+        dec.decode_into(&sink_buf[..n], &mut sc, 65_536).unwrap();
+        assert_ni(&sc, b"authorization", Some(tok.as_bytes()), true);
+        assert_ni(&sc, b"x-custom-secret", Some(tok.as_bytes()), true);
+        assert_eq!(dec.dynamic_table().len(), dyn_before);
+    }
+    // Vary mixed-case non-sensitive header value.
+    for i in 1..=4 {
+        let tr = format!("trace-varied-{i}");
+        let hm = make_hm(b"Bearer tok-0", tr.as_bytes());
+        let mut wire = Vec::new();
+        enc.encode_header_map(&hm, &mut wire);
+        dec.decode_into(&wire, &mut sc, 65_536).unwrap();
+        assert_ni(&sc, b"x-trace-id", Some(tr.as_bytes()), false);
+        assert_ni(&sc, b"authorization", Some(b"Bearer tok-0"), true);
+    }
+
+    // 2. encode_headers_with_modes + encode_headers_with_modes_into_sink with varying NeverIndexed/WithoutIndexing.
+    let (mut enc, mut dec, mut sc) = enc_dec_sc(4096);
+    let base_modes: &[(&[u8], &[u8], IndexingMode)] = &[
+        (b":method", b"GET", IndexingMode::Indexed),
+        (b":scheme", b"https", IndexingMode::Indexed),
+        (b":authority", b"modes.example", IndexingMode::Indexed),
+        (b":path", b"/m", IndexingMode::Indexed),
+        (b"x-api-key", b"key-0", IndexingMode::NeverIndexed),
+        (b"x-nonce", b"nonce-0", IndexingMode::WithoutIndexing),
+    ];
+    for _ in 0..3 {
+        let _ = rt_modes(&mut enc, &mut dec, &mut sc, base_modes);
+    }
+    let dyn_before = dec.dynamic_table().len();
+    for i in 1..=4 {
+        let k = format!("key-varied-{i}");
+        let varied: &[(&[u8], &[u8], IndexingMode)] = &[
+            (b":method", b"GET", IndexingMode::Indexed),
+            (b":scheme", b"https", IndexingMode::Indexed),
+            (b":authority", b"modes.example", IndexingMode::Indexed),
+            (b":path", b"/m", IndexingMode::Indexed),
+            (b"x-api-key", k.as_bytes(), IndexingMode::NeverIndexed),
+            (b"x-nonce", b"nonce-0", IndexingMode::WithoutIndexing),
+        ];
+        let _ = rt_modes(&mut enc, &mut dec, &mut sc, varied);
+        assert_ni(&sc, b"x-api-key", Some(k.as_bytes()), true);
+        assert_ni(&sc, b"x-nonce", Some(b"nonce-0"), false);
+        assert_eq!(dec.dynamic_table().len(), dyn_before);
+
+        let mut sink_buf = [0u8; 512];
+        let mut sink = SliceSink::new(&mut sink_buf);
+        let n = enc.encode_headers_with_modes_into_sink(varied, &mut sink).unwrap();
+        dec.decode_into(&sink_buf[..n], &mut sc, 65_536).unwrap();
+        assert_ni(&sc, b"x-api-key", Some(k.as_bytes()), true);
+        assert_eq!(dec.dynamic_table().len(), dyn_before);
+    }
+
+    // 3. Outbound H2Connection: send_request_head & send_request_with_modes with varying sensitive & mixed-case headers.
+    let (mut cli, mut srv) = cli_srv();
+    let make_req = |tok: &[u8]| {
+        let mut req = RequestHead::new(b"GET", b"/secure").unwrap();
+        req.headers_mut().append(b"X-Client-Ver", b"2.0").unwrap();
+        req.headers_mut().append_sensitive(b"authorization", tok).unwrap();
+        req
+    };
+    for _ in 0..3 {
+        let (_, rh, _) = send_req_head_feed(&mut cli, &mut srv, &make_req(b"Bearer init"), b"sec.example");
+        assert_eq!(rh.header_count, 6);
+    }
+    for i in 1..=4 {
+        let tok = format!("Bearer conn-secret-{i}");
+        let (_, rh, _) = send_req_head_feed(&mut cli, &mut srv, &make_req(tok.as_bytes()), b"sec.example");
+        assert_eq!(rh.header_count, 6);
+    }
+    // Modes on H2Connection with varying NeverIndexed header + uppercase rejection invariant.
+    for i in 0..5 {
+        let key = format!("mode-secret-{i}");
+        let hdrs: &[(&[u8], &[u8], IndexingMode)] = &[
+            (b":method", b"GET", IndexingMode::Indexed),
+            (b":scheme", b"https", IndexingMode::Indexed),
+            (b":authority", b"sec.example", IndexingMode::Indexed),
+            (b":path", b"/modes", IndexingMode::Indexed),
+            (b"x-secret", key.as_bytes(), IndexingMode::NeverIndexed),
+        ];
+        let mut wire = Vec::new();
+        let sid = cli.send_request_with_modes(hdrs, true, &mut wire).unwrap();
+        let (H2Event::RequestHeaders { stream_id, head, end_stream: true }, _) = srv.feed_frame(&wire).unwrap() else { panic!("expected RequestHeaders") };
+        assert_eq!((stream_id, head.header_count), (sid, 5));
+    }
+    // Security invariant: uppercase header names in Pairs and Modes must still be rejected by H2Connection.
+    let mut bad_wire = Vec::new();
+    let bad_modes: &[(&[u8], &[u8], IndexingMode)] = &[
+        (b":method", b"GET", IndexingMode::Indexed),
+        (b":scheme", b"https", IndexingMode::Indexed),
+        (b":authority", b"sec.example", IndexingMode::Indexed),
+        (b":path", b"/bad", IndexingMode::Indexed),
+        (b"X-Upper-Bad", b"v", IndexingMode::NeverIndexed),
+    ];
+    assert!(cli.send_request_with_modes(bad_modes, true, &mut bad_wire).is_err());
+    assert!(bad_wire.is_empty());
+}
+
+#[test]
+fn hpack_large_varied_outbound_block_vec_fallback() {
+    let (mut cli, mut srv) = cli_srv();
+    let mut owned: Vec<(Vec<u8>, Vec<u8>)> =
+        vec![(b":method".to_vec(), b"POST".to_vec()), (b":scheme".to_vec(), b"https".to_vec()), (b":authority".to_vec(), b"large.example.com".to_vec()), (b":path".to_vec(), b"/v1/large".to_vec())];
+    // 40 headers totaling >1200 bytes on wire (exceeding the 1024B stack buffer in validate_and_write_headers).
+    for i in 4..40 {
+        owned.push((format!("x-large-hdr-{i:02}").into_bytes(), format!("payload-value-{i:02}-0123456789abcdef0123456789").into_bytes()));
+    }
+    let pairs: Vec<(&[u8], &[u8])> = owned.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
+    for _ in 0..3 {
+        let mut wire = Vec::new();
+        let sid = cli.send_request(&pairs, true, &mut wire).unwrap();
+        let (H2Event::RequestHeaders { stream_id, head, end_stream: true }, _) = srv.feed_frame(&wire).unwrap() else { panic!("expected RequestHeaders") };
+        assert_eq!((stream_id, head.header_count), (sid, 40));
+    }
+    // Vary the tail header value -> exercises try_splice_varied_outbound_vec fallback!
+    for i in 1..=3 {
+        let mut varied = owned.clone();
+        varied[39].1 = format!("varied-large-tail-{i:04}-abcdefghijklmnopqrstuvwxyz").into_bytes();
+        let vpairs: Vec<(&[u8], &[u8])> = varied.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
+        let mut wire = Vec::new();
+        let sid = cli.send_request(&vpairs, true, &mut wire).unwrap();
+        let (H2Event::RequestHeaders { stream_id, head, end_stream: true }, _) = srv.feed_frame(&wire).unwrap() else { panic!("expected RequestHeaders") };
+        assert_eq!((stream_id, head.header_count), (sid, 40));
+    }
+}
+
+#[test]
+fn hpack_cache_init_small_stack_thread() {
+    let handle = std::thread::Builder::new()
+        .stack_size(64 * 1024)
+        .spawn(|| {
+            let (mut enc, mut dec, mut sc) = enc_dec_sc(4096);
+            let hdrs = STD_POST_HDRS;
+            for _ in 0..4 {
+                let mut wire = Vec::new();
+                enc.encode_into(hdrs, &mut wire);
+                dec.decode_into(&wire, &mut sc, 65_536).unwrap();
+                assert_scratch_eq(&sc, hdrs);
+            }
+        })
+        .unwrap();
+    handle.join().unwrap();
+}

@@ -323,52 +323,34 @@ pub(super) const fn static_span_header(m: u32) -> SpanHeader {
     SpanHeader { name: Span { off: o, len: nl }, value: Span { off: o + nl, len: t - nl } }
 }
 
-pub(super) const BLOCK_HDR_MAX: usize = 32;
-pub(super) const CACHE_SLOTS: usize = 8;
-pub(super) const CACHE_RECENT_SIGS: usize = 16;
-
-const fn init_order<const N: usize>() -> [u8; N] {
-    let mut order = [0u8; N];
-    let mut i = 0usize;
-    while i < N {
-        order[i] = i as u8;
-        i += 1;
-    }
-    order
-}
+pub(super) const BLOCK_HDR_MAX: usize = 64;
+pub(super) const CACHE_SETS: usize = 16;
+pub(super) const CACHE_WAYS: usize = 4;
+pub(super) const CACHE_SLOTS: usize = CACHE_SETS * CACHE_WAYS;
+pub(super) const CACHE_RECENT_LEN: usize = 128;
 
 #[inline(always)]
-const fn fold_sig32(s: u64) -> u32 {
-    ((s ^ (s >> 32)) as u32) | 1
+fn check_or_insert_recent(table: &mut [u16; CACHE_RECENT_LEN], sig: u64) -> bool {
+    let tag = ((sig ^ (sig >> 32)) as u16) | 1;
+    let base = (((sig >> 16) as usize) & ((CACHE_RECENT_LEN / 2) - 1)) * 2;
+    if table[base] == tag || table[base + 1] == tag {
+        return true;
+    }
+    table[base + 1] = table[base];
+    table[base] = tag;
+    false
 }
 
 #[inline]
-pub(super) fn admit_or_init_sig<C, const N: usize>(
+pub(super) fn admit_or_init_sig<C>(
     cache: &mut Option<alloc::boxed::Box<C>>, last_sig: &mut u64, sig: u64, shape_sig: u64, alloc_cache: impl FnOnce(&mut Option<alloc::boxed::Box<C>>) -> &mut C,
-    recent_parts: impl FnOnce(&mut C) -> (&mut [u32; N], &mut u8, &mut [u32; N], &mut u8),
+    recent_parts: impl FnOnce(&mut C) -> (&mut [u16; CACHE_RECENT_LEN], &mut [u16; CACHE_RECENT_LEN]),
 ) -> bool {
     if let Some(c) = cache.as_deref_mut() {
-        let (recent_exact, exact_pos, recent_shape, shape_pos) = recent_parts(c);
-        let exact_tag = fold_sig32(sig);
-        let shape_tag = if shape_sig != 0 { fold_sig32(shape_sig) } else { 0 };
-        let mut hit = false;
-        let mut i = 0usize;
-        while i < N {
-            hit |= (recent_exact[i] == exact_tag) | (shape_tag != 0 && recent_shape[i] == shape_tag);
-            i += 1;
-        }
-        if hit {
-            return true;
-        }
-        let pe = *exact_pos as usize;
-        recent_exact[pe] = exact_tag;
-        *exact_pos = ((pe + 1) & (N - 1)) as u8;
-        if shape_tag != 0 {
-            let ps = *shape_pos as usize;
-            recent_shape[ps] = shape_tag;
-            *shape_pos = ((ps + 1) & (N - 1)) as u8;
-        }
-        false
+        let (recent_exact, recent_shape) = recent_parts(c);
+        let exact_hit = check_or_insert_recent(recent_exact, sig);
+        let shape_hit = shape_sig != 0 && check_or_insert_recent(recent_shape, shape_sig);
+        exact_hit || shape_hit
     } else if *last_sig == 0 {
         *last_sig = sig;
         false
@@ -376,255 +358,14 @@ pub(super) fn admit_or_init_sig<C, const N: usize>(
         true
     } else {
         let prev = *last_sig;
-        let (recent_exact, exact_pos, recent_shape, shape_pos) = recent_parts(alloc_cache(cache));
-        recent_exact[0] = fold_sig32(prev);
-        recent_exact[1] = fold_sig32(sig);
-        *exact_pos = 2;
+        let (recent_exact, recent_shape) = recent_parts(alloc_cache(cache));
+        let _ = check_or_insert_recent(recent_exact, prev);
+        let _ = check_or_insert_recent(recent_exact, sig);
         if shape_sig != 0 {
-            recent_shape[0] = fold_sig32(shape_sig);
-            *shape_pos = 1;
+            let _ = check_or_insert_recent(recent_shape, shape_sig);
         }
         false
     }
-}
-
-pub(super) trait CacheSlot {
-    fn empty() -> Self;
-    fn clear_slot(&mut self);
-}
-
-pub(super) trait MruArenaSlot: CacheSlot {
-    fn tag(&self) -> u16;
-    fn buf_span(&self) -> (usize, usize);
-    fn set_buf_off(&mut self, off: usize);
-    fn take_buf_len(&mut self) -> usize;
-    fn wire_inline(&self) -> Option<&[u8]>;
-    fn wire_buf_span(&self) -> (usize, usize);
-}
-
-pub(super) trait MruArenaRest<S: CacheSlot, const N: usize> {
-    fn new_rest() -> Self;
-    fn ring(&self) -> &SlotRing<S, N>;
-    fn ring_mut(&mut self) -> &mut SlotRing<S, N>;
-}
-
-#[repr(C)]
-#[derive(Clone, Debug)]
-pub(super) struct MruByteArena<S: MruArenaSlot, R: MruArenaRest<S, N>, const N: usize> {
-    pub(super) mru: S,
-    pub(super) buf: Vec<u8>,
-    pub(super) live_buf: usize,
-    pub(super) rest: Option<alloc::boxed::Box<R>>,
-}
-
-impl<S: MruArenaSlot, R: MruArenaRest<S, N>, const N: usize> MruByteArena<S, R, N> {
-    #[inline]
-    pub(super) fn new() -> Self {
-        Self { mru: S::empty(), buf: Vec::new(), live_buf: 0, rest: None }
-    }
-
-    #[inline(always)]
-    pub(super) fn used_len(&self) -> usize {
-        usize::from(self.mru.tag() != 0) + self.rest.as_deref().map_or(0, |r| r.ring().used as usize)
-    }
-
-    #[inline(always)]
-    pub(super) fn tag(&self, rank: usize) -> u16 {
-        if rank == 0 {
-            self.mru.tag()
-        } else {
-            self.rest.as_deref().map_or(0, |r| r.ring().tags[rank - 1])
-        }
-    }
-
-    #[inline(always)]
-    pub(super) fn slot(&self, rank: usize) -> &S {
-        if rank == 0 {
-            &self.mru
-        } else {
-            match self.rest.as_deref() {
-                Some(r) => r.ring().slot(rank - 1),
-                None => &self.mru,
-            }
-        }
-    }
-
-    #[inline(always)]
-    pub(super) fn slot_buf(&self, slot: &S) -> &[u8] {
-        let (off, len) = slot.buf_span();
-        &self.buf[off..off + len]
-    }
-
-    #[inline(always)]
-    pub(super) fn slot_wire<'a>(&'a self, slot: &'a S) -> &'a [u8] {
-        if let Some(inline) = slot.wire_inline() {
-            inline
-        } else {
-            let (off, len) = slot.wire_buf_span();
-            &self.buf[off..off + len]
-        }
-    }
-
-    #[inline(always)]
-    pub(super) fn promote_to_mru(&mut self, rank: usize) {
-        if rank == 0 {
-            return;
-        }
-        if let Some(r) = self.rest.as_deref_mut() {
-            let rr = rank - 1;
-            let ring = r.ring_mut();
-            let idx = ring.slot_id(rr);
-            core::mem::swap(&mut self.mru, &mut ring.slots[idx]);
-            ring.tags[rr] = ring.slots[idx].tag();
-            ring.promote_to_mru(rr);
-        }
-    }
-
-    #[inline]
-    pub(super) fn alloc_mru_buf(&mut self, need: usize) -> usize {
-        let mru_tag = self.mru.tag();
-        let evicted_blen = if mru_tag != 0 {
-            let r = self.rest.get_or_insert_with(|| alloc::boxed::Box::new(R::new_rest()));
-            let ring = r.ring_mut();
-            let vid = ring.alloc_mru_id(mru_tag);
-            let old = ring.slots[vid].take_buf_len();
-            core::mem::swap(&mut self.mru, &mut ring.slots[vid]);
-            old
-        } else {
-            self.mru.take_buf_len()
-        };
-        self.live_buf = self.live_buf.saturating_sub(evicted_blen);
-        if self.live_buf == 0 {
-            self.buf.clear();
-        } else if self.buf.len() + need > self.live_buf.max(1024) * 2 || (self.buf.len() + need > self.buf.capacity() && self.buf.len() > self.live_buf) {
-            let rest_slice = match self.rest.as_deref_mut() {
-                Some(r) => &mut r.ring_mut().slots[..],
-                None => &mut [],
-            };
-            self.live_buf = compact_byte_arena(&mut self.buf, &mut self.mru, rest_slice, S::buf_span, S::set_buf_off);
-        }
-        self.buf.reserve(need);
-        self.buf.len()
-    }
-
-    #[inline]
-    pub(super) fn clear(&mut self, reset_meta: bool) {
-        self.mru.clear_slot();
-        if let Some(r) = self.rest.as_deref_mut() {
-            r.ring_mut().clear(reset_meta);
-        }
-        self.buf.clear();
-        self.live_buf = 0;
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Debug)]
-pub(super) struct SlotRing<T: CacheSlot, const N: usize> {
-    pub(super) slots: [T; N],
-    pub(super) used: u8,
-    order: [u8; N],
-    pub(super) tags: [u16; N],
-}
-
-impl<T: CacheSlot, const N: usize> SlotRing<T, N> {
-    #[inline]
-    pub(super) fn new() -> Self {
-        Self { slots: core::array::from_fn(|_| T::empty()), used: 0, order: init_order(), tags: [0; N] }
-    }
-
-    #[inline(always)]
-    pub(super) fn slot_id(&self, rank: usize) -> usize {
-        let idx = if rank < N { rank } else { 0 };
-        self.order[idx] as usize
-    }
-
-    #[inline(always)]
-    pub(super) fn slot(&self, rank: usize) -> &T {
-        &self.slots[self.slot_id(rank)]
-    }
-
-    #[inline]
-    pub(super) fn promote_to_mru(&mut self, rank: usize) {
-        if rank > 0 && rank < self.used as usize {
-            self.order[..=rank].rotate_right(1);
-            self.tags[..=rank].rotate_right(1);
-        }
-    }
-
-    #[inline]
-    pub(super) fn alloc_mru_id(&mut self, tag: u16) -> usize {
-        let used = self.used as usize;
-        if used < N {
-            if used > 0 {
-                self.order[..=used].rotate_right(1);
-                self.tags[..=used].rotate_right(1);
-            }
-            self.used = (used + 1) as u8;
-        } else {
-            self.order.rotate_right(1);
-            self.tags.rotate_right(1);
-        }
-        self.tags[0] = tag;
-        self.order[0] as usize
-    }
-
-    #[inline]
-    pub(super) fn clear(&mut self, reset_meta: bool) {
-        self.tags = [0; N];
-        for s in &mut self.slots {
-            s.clear_slot();
-        }
-        if reset_meta {
-            self.used = 0;
-            self.order = init_order();
-        }
-    }
-}
-
-#[cold]
-#[inline(never)]
-pub(super) fn compact_byte_arena<S>(buf: &mut Vec<u8>, mru: &mut S, rest: &mut [S], get_span: impl Fn(&S) -> (usize, usize), set_off: impl Fn(&mut S, usize)) -> usize {
-    let mut order = [0usize; CACHE_SLOTS];
-    let mut count = 0usize;
-    if get_span(mru).1 > 0 {
-        order[count] = 0;
-        count += 1;
-    }
-    for (i, s) in rest.iter().enumerate() {
-        if count < CACHE_SLOTS && get_span(s).1 > 0 {
-            order[count] = i + 1;
-            count += 1;
-        }
-    }
-    let span_of = |idx: usize, m: &S, r: &[S]| if idx == 0 { get_span(m) } else { get_span(&r[idx - 1]) };
-    let mut i = 1usize;
-    while i < count {
-        let idx = order[i];
-        let off = span_of(idx, mru, rest).0;
-        let mut j = i;
-        while j > 0 && span_of(order[j - 1], mru, rest).0 > off {
-            order[j] = order[j - 1];
-            j -= 1;
-        }
-        order[j] = idx;
-        i += 1;
-    }
-    let mut write_pos = 0usize;
-    for &idx in &order[..count] {
-        let (off, len) = span_of(idx, mru, rest);
-        if off != write_pos {
-            buf.copy_within(off..off + len, write_pos);
-            if idx == 0 {
-                set_off(mru, write_pos);
-            } else {
-                set_off(&mut rest[idx - 1], write_pos);
-            }
-        }
-        write_pos += len;
-    }
-    buf.truncate(write_pos);
-    write_pos
 }
 
 /// Decodes an RFC 7541 §5.1 variable-length integer with `prefix_bits` in `1..=8`, returning `(value, bytes_consumed)`.
