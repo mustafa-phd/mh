@@ -429,27 +429,44 @@ impl H2Connection {
         let (max_f, max_list, sec_cfg) = (self.remote_max_frame_size, self.has_flag(F_HAS_REM_MAX_HDR_LIST).then_some(self.remote_max_header_list_size), self.config.header_security);
         let kind_tag = kind.tag();
         if !matches!(precond, OutboundPrecond::PushPromise { .. }) && matches!(headers, OutboundHeaders::Pairs(_) | OutboundHeaders::Head { .. }) && self.outbound.is_some() {
-            if let Some((_, meta)) = self.outbound.as_deref_mut().and_then(|ob| ob.hpack.try_find_cached_outbound(headers, kind_tag, max_list)) {
-                let extra = self.check_outbound_precond(precond, meta)?;
-                if let Some(wire) = self.outbound.as_deref().and_then(|ob| ob.hpack.mru_cached_outbound_wire()) {
-                    let w = Self::write_cached_headers_frame(stream_id, end_stream, wire, max_f, out)?;
-                    self.mark_ping_strikes_reset();
-                    return Ok((meta, extra, w));
+            if let Some(hit) = self.outbound.as_deref_mut().and_then(|ob| ob.hpack.try_find_cached_outbound(headers, kind_tag, max_list, &sec_cfg)) {
+                match hit {
+                    crate::hpack::OutboundCacheMatch::Exact(meta) => {
+                        let extra = self.check_outbound_precond(precond, meta)?;
+                        if let Some(wire) = self.outbound.as_deref().and_then(|ob| ob.hpack.mru_cached_outbound_wire()) {
+                            let w = Self::write_cached_headers_frame(stream_id, end_stream, wire, max_f, out)?;
+                            self.mark_ping_strikes_reset();
+                            return Ok((meta, extra, w));
+                        }
+                    }
+                    crate::hpack::OutboundCacheMatch::VariedVal { rank, idx, meta } => {
+                        let extra = self.check_outbound_precond(precond, meta)?;
+                        let mut stack = [0u8; 1024];
+                        if let Some((plen, dyn_fp, path_fp)) = self.outbound.as_deref_mut().and_then(|ob| ob.hpack.try_splice_varied_outbound(rank, idx, headers, &mut stack[FRAME_HEADER_LEN..]))
+                            && plen <= max_f as usize
+                        {
+                            let w = Self::write_single_headers_frame(stream_id, end_stream, &mut stack[..FRAME_HEADER_LEN + plen], out)?;
+                            if let Some(ob) = self.outbound.as_deref_mut() {
+                                ob.hpack.commit_miss_fps(dyn_fp, path_fp);
+                            }
+                            self.mark_ping_strikes_reset();
+                            return Ok((meta, extra, w));
+                        }
+                    }
                 }
             }
             let mut val = H2OutboundValidator::new(kind, max_list, &sec_cfg);
             if let Some(ob) = self.outbound.as_ref() {
-                let mut stack = [0u8; 512];
-                match ob.hpack.try_encode_warm_direct_validated(headers, &mut stack[FRAME_HEADER_LEN..], |n, v| val.push(n, v)) {
+                let mut stack = [0u8; 1024];
+                let mut wmeta = [(0u16, 0u16, 0u8); crate::hpack::ENC_SEC_HDR_MAX];
+                match ob.hpack.try_encode_warm_direct_validated(headers, &mut stack[FRAME_HEADER_LEN..], &mut wmeta, |n, v| val.push(n, v)) {
                     Ok(Ok((plen, dyn_fp, path_fp))) if plen <= max_f as usize => {
                         let meta = val.finish()?;
                         let extra = self.check_outbound_precond(precond, meta)?;
                         let w = Self::write_single_headers_frame(stream_id, end_stream, &mut stack[..FRAME_HEADER_LEN + plen], out)?;
                         if let Some(ob) = self.outbound.as_deref_mut() {
                             ob.hpack.commit_miss_fps(dyn_fp, path_fp);
-                            if dyn_fp.is_none() && path_fp.is_none() {
-                                ob.hpack.maybe_cache_outbound(headers, &stack[FRAME_HEADER_LEN..FRAME_HEADER_LEN + plen], kind_tag, meta);
-                            }
+                            ob.hpack.maybe_cache_outbound(headers, &stack[FRAME_HEADER_LEN..FRAME_HEADER_LEN + plen], kind_tag, meta, &wmeta);
                         }
                         self.mark_ping_strikes_reset();
                         return Ok((meta, extra, w));
@@ -520,7 +537,7 @@ impl H2Connection {
             ob.hpack.commit_tx_log(&log);
             ob.hpack.commit_pending_size_updates();
             if !matches!(precond, OutboundPrecond::PushPromise { .. }) && log.is_no_mutation() && matches!(headers, OutboundHeaders::Pairs(_) | OutboundHeaders::Head { .. }) {
-                ob.hpack.maybe_cache_outbound(headers, &ob.buf[FRAME_HEADER_LEN..], kind_tag, meta);
+                ob.hpack.maybe_cache_outbound(headers, &ob.buf[FRAME_HEADER_LEN..], kind_tag, meta, &[(0, 0, 0); crate::hpack::ENC_SEC_HDR_MAX]);
             }
             self.mark_ping_strikes_reset();
             Ok((meta, extra, w))
