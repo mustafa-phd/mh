@@ -44,6 +44,51 @@ const fn xxh64_merge_round(acc: u64, val: u64) -> u64 {
     (acc ^ xxh64_round(0, val)).wrapping_mul(PRIME64_1).wrapping_add(PRIME64_4)
 }
 
+#[inline(always)]
+const fn le_u32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+#[inline(always)]
+const fn le_u64(b: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3], b[off + 4], b[off + 5], b[off + 6], b[off + 7]])
+}
+
+#[inline(always)]
+fn parse_frame_header_bytes(fhd: u8, bytes: &[u8], max_window_bytes: usize) -> Result<(Option<u64>, usize, usize), CE> {
+    let (fcs_flag, single_segment) = (fhd >> 6, (fhd & 0x20) != 0);
+    let mut pos = 0usize;
+    let window_size: u64 = if !single_segment {
+        bail_if!(pos >= bytes.len(), CE::InvalidData);
+        let wd = bytes[pos];
+        pos += 1;
+        let base = 1u64 << (10u32 + u32::from(wd >> 3));
+        let ws = base.checked_add((base >> 3) * u64::from(wd & 0x07)).ok_or(CE::DecompressedTooLarge)?;
+        bail_if!(ws > max_window_bytes as u64, CE::DecompressedTooLarge);
+        ws
+    } else {
+        0
+    };
+    let fcs_len = [usize::from(single_segment), 2, 4, 8][usize::from(fcs_flag)];
+    bail_if!(pos + fcs_len > bytes.len(), CE::InvalidData);
+    let fcs = match fcs_len {
+        0 => None,
+        1 => Some(u64::from(bytes[pos])),
+        2 => Some(u64::from(u16::from_le_bytes([bytes[pos], bytes[pos + 1]])) + 256),
+        4 => Some(u64::from(le_u32(bytes, pos))),
+        _ => Some(le_u64(bytes, pos)),
+    };
+    pos += fcs_len;
+    let effective_window = if single_segment {
+        let size = fcs.ok_or(CE::InvalidData)?;
+        bail_if!(size > max_window_bytes as u64, CE::DecompressedTooLarge);
+        size as usize
+    } else {
+        window_size as usize
+    };
+    Ok((fcs, effective_window, pos))
+}
+
 #[derive(Clone, Debug)]
 struct XxHash64 {
     total_len: u64,
@@ -68,14 +113,25 @@ impl XxHash64 {
 
     #[inline(always)]
     fn consume_stripe(&mut self, stripe: &[u8; 32]) {
-        let k1 = u64::from_le_bytes([stripe[0], stripe[1], stripe[2], stripe[3], stripe[4], stripe[5], stripe[6], stripe[7]]);
-        let k2 = u64::from_le_bytes([stripe[8], stripe[9], stripe[10], stripe[11], stripe[12], stripe[13], stripe[14], stripe[15]]);
-        let k3 = u64::from_le_bytes([stripe[16], stripe[17], stripe[18], stripe[19], stripe[20], stripe[21], stripe[22], stripe[23]]);
-        let k4 = u64::from_le_bytes([stripe[24], stripe[25], stripe[26], stripe[27], stripe[28], stripe[29], stripe[30], stripe[31]]);
-        self.v1 = xxh64_round(self.v1, k1);
-        self.v2 = xxh64_round(self.v2, k2);
-        self.v3 = xxh64_round(self.v3, k3);
-        self.v4 = xxh64_round(self.v4, k4);
+        self.v1 = xxh64_round(self.v1, le_u64(stripe, 0));
+        self.v2 = xxh64_round(self.v2, le_u64(stripe, 8));
+        self.v3 = xxh64_round(self.v3, le_u64(stripe, 16));
+        self.v4 = xxh64_round(self.v4, le_u64(stripe, 24));
+    }
+
+    #[inline(always)]
+    fn fill_pending(&mut self, len: usize, write: impl FnOnce(&mut [u8])) -> Option<usize> {
+        let need = 32 - self.mem_len;
+        if len < need {
+            write(&mut self.mem[self.mem_len..self.mem_len + len]);
+            self.mem_len += len;
+            return None;
+        }
+        write(&mut self.mem[self.mem_len..32]);
+        let stripe = self.mem;
+        self.consume_stripe(&stripe);
+        self.mem_len = 0;
+        Some(need)
     }
 
     fn update(&mut self, mut data: &[u8]) {
@@ -84,25 +140,55 @@ impl XxHash64 {
         }
         self.total_len = self.total_len.wrapping_add(data.len() as u64);
         if self.mem_len > 0 {
-            let need = 32 - self.mem_len;
-            if data.len() < need {
-                self.mem[self.mem_len..self.mem_len + data.len()].copy_from_slice(data);
-                self.mem_len += data.len();
+            let Some(used) = self.fill_pending(data.len(), |dst| dst.copy_from_slice(&data[..dst.len()])) else {
                 return;
-            }
-            self.mem[self.mem_len..32].copy_from_slice(&data[..need]);
-            let stripe = self.mem;
-            self.consume_stripe(&stripe);
-            self.mem_len = 0;
-            data = &data[need..];
+            };
+            data = &data[used..];
         }
         let (stripes, rem) = data.as_chunks::<32>();
-        for stripe in stripes {
-            self.consume_stripe(stripe);
+        if !stripes.is_empty() {
+            let (mut v1, mut v2, mut v3, mut v4) = (self.v1, self.v2, self.v3, self.v4);
+            for stripe in stripes {
+                v1 = xxh64_round(v1, le_u64(stripe, 0));
+                v2 = xxh64_round(v2, le_u64(stripe, 8));
+                v3 = xxh64_round(v3, le_u64(stripe, 16));
+                v4 = xxh64_round(v4, le_u64(stripe, 24));
+            }
+            (self.v1, self.v2, self.v3, self.v4) = (v1, v2, v3, v4);
         }
         if !rem.is_empty() {
             self.mem[..rem.len()].copy_from_slice(rem);
             self.mem_len = rem.len();
+        }
+    }
+
+    fn update_repeated(&mut self, byte: u8, mut count: usize) {
+        if count == 0 {
+            return;
+        }
+        self.total_len = self.total_len.wrapping_add(count as u64);
+        if self.mem_len > 0 {
+            let Some(used) = self.fill_pending(count, |dst| dst.fill(byte)) else {
+                return;
+            };
+            count -= used;
+        }
+        let n_stripes = count >> 5;
+        if n_stripes > 0 {
+            let k_mul = u64::from_ne_bytes([byte; 8]).wrapping_mul(PRIME64_2);
+            let (mut v1, mut v2, mut v3, mut v4) = (self.v1, self.v2, self.v3, self.v4);
+            for _ in 0..n_stripes {
+                v1 = v1.wrapping_add(k_mul).rotate_left(31).wrapping_mul(PRIME64_1);
+                v2 = v2.wrapping_add(k_mul).rotate_left(31).wrapping_mul(PRIME64_1);
+                v3 = v3.wrapping_add(k_mul).rotate_left(31).wrapping_mul(PRIME64_1);
+                v4 = v4.wrapping_add(k_mul).rotate_left(31).wrapping_mul(PRIME64_1);
+            }
+            (self.v1, self.v2, self.v3, self.v4) = (v1, v2, v3, v4);
+        }
+        let rem = count & 31;
+        if rem > 0 {
+            self.mem[..rem].fill(byte);
+            self.mem_len = rem;
         }
     }
 
@@ -120,14 +206,12 @@ impl XxHash64 {
         let mut p = 0usize;
         let rem = &self.mem[..self.mem_len];
         while p + 8 <= rem.len() {
-            let k1 = u64::from_le_bytes([rem[p], rem[p + 1], rem[p + 2], rem[p + 3], rem[p + 4], rem[p + 5], rem[p + 6], rem[p + 7]]);
-            h ^= xxh64_round(0, k1);
+            h ^= xxh64_round(0, le_u64(rem, p));
             h = h.rotate_left(27).wrapping_mul(PRIME64_1).wrapping_add(PRIME64_4);
             p += 8;
         }
         if p + 4 <= rem.len() {
-            let k1 = u64::from(u32::from_le_bytes([rem[p], rem[p + 1], rem[p + 2], rem[p + 3]]));
-            h ^= k1.wrapping_mul(PRIME64_1);
+            h ^= u64::from(le_u32(rem, p)).wrapping_mul(PRIME64_1);
             h = h.rotate_left(23).wrapping_mul(PRIME64_2).wrapping_add(PRIME64_3);
             p += 4;
         }
@@ -367,7 +451,7 @@ fn read_fse_header(data: &[u8], max_symbol: usize, max_log: u8, probs: &mut [i16
         let byte_idx = pos / 8;
         let bit_off = pos % 8;
         let word = if byte_idx + 8 <= data.len() {
-            u64::from_le_bytes([data[byte_idx], data[byte_idx + 1], data[byte_idx + 2], data[byte_idx + 3], data[byte_idx + 4], data[byte_idx + 5], data[byte_idx + 6], data[byte_idx + 7]])
+            le_u64(data, byte_idx)
         } else {
             let mut raw = [0u8; 8];
             let avail = data.len().saturating_sub(byte_idx);
@@ -464,21 +548,6 @@ impl FseBank {
         self.slot = FseSlot::Unset;
     }
 
-    #[inline(always)]
-    const fn is_set(&self) -> bool {
-        !matches!(self.slot, FseSlot::Unset)
-    }
-
-    #[inline(always)]
-    fn set_predef(&mut self, table: &'static [FseEntry], accuracy_log: u8) {
-        self.slot = FseSlot::Predef(table, accuracy_log);
-    }
-
-    #[inline(always)]
-    fn set_rle(&mut self, symbol: u8) {
-        self.slot = FseSlot::Rle([FseEntry { symbol, num_bits: 0, baseline: 0 }]);
-    }
-
     fn read_custom(&mut self, data: &[u8], max_symbol: usize, max_log: u8) -> Result<usize, CE> {
         let mut probs = [0i16; 64];
         let (accuracy_log, sym_count, bytes_read) = read_fse_header(data, max_symbol, max_log, &mut probs)?;
@@ -493,19 +562,16 @@ impl FseBank {
 
     fn configure_mode(&mut self, mode: u8, data: &[u8], pos: &mut usize, (predef, predef_log): (&'static [FseEntry], u8), (max_symbol, max_log): (usize, u8)) -> Result<(), CE> {
         match mode {
-            0 => self.set_predef(predef, predef_log),
+            0 => self.slot = FseSlot::Predef(predef, predef_log),
             1 => {
                 bail_if!(*pos >= data.len(), CE::InvalidData);
                 let sym = data[*pos];
                 *pos += 1;
                 bail_if!(usize::from(sym) > max_symbol, CE::InvalidData);
-                self.set_rle(sym);
+                self.slot = FseSlot::Rle([FseEntry { symbol: sym, num_bits: 0, baseline: 0 }]);
             }
-            2 => {
-                let used = self.read_custom(&data[*pos..], max_symbol, max_log)?;
-                *pos += used;
-            }
-            _ => bail_if!(!self.is_set(), CE::InvalidData),
+            2 => *pos += self.read_custom(&data[*pos..], max_symbol, max_log)?,
+            _ => bail_if!(matches!(self.slot, FseSlot::Unset), CE::InvalidData),
         }
         Ok(())
     }
@@ -558,8 +624,7 @@ impl RevBitReader {
     fn refill(&mut self, data: &[u8]) {
         if self.bits_in_buf <= 56 && self.byte_pos > 0 {
             if self.byte_pos >= 8 {
-                let start = self.byte_pos - 8;
-                let word = u64::from_le_bytes([data[start], data[start + 1], data[start + 2], data[start + 3], data[start + 4], data[start + 5], data[start + 6], data[start + 7]]);
+                let word = le_u64(data, self.byte_pos - 8);
                 let take_bytes = (64 - self.bits_in_buf) >> 3;
                 let new_bits = self.bits_in_buf + (take_bytes << 3);
                 self.bits = (self.bits | (word >> self.bits_in_buf)) & (!0u64 << (64 - new_bits));
@@ -677,36 +742,22 @@ impl HuffTable {
             bail_if!(hdr_len >= stream.len(), CE::InvalidData);
             let bit_data = &stream[hdr_len..];
             let mut reader = RevBitReader::init(bit_data)?;
-            let mut state1 = reader.read_bits(bit_data, acc_log)? as usize;
-            let mut state2 = reader.read_bits(bit_data, acc_log)? as usize;
+            let mut states = [reader.read_bits(bit_data, acc_log)? as usize, reader.read_bits(bit_data, acc_log)? as usize];
             let fse = &fse_entries[..fse_size];
-            let mut n = 0usize;
+            let (mut n, mut cur) = (0usize, 0usize);
             loop {
                 bail_if!(n >= 255, CE::InvalidData);
-                let e1 = *fse.get(state1).ok_or(CE::InvalidData)?;
-                weights[n] = e1.symbol;
+                let e = *fse.get(states[cur]).ok_or(CE::InvalidData)?;
+                weights[n] = e.symbol;
                 n += 1;
-                if reader.bits_remaining() < usize::from(e1.num_bits) {
+                if reader.bits_remaining() < usize::from(e.num_bits) {
                     bail_if!(n >= 255, CE::InvalidData);
-                    let e2 = *fse.get(state2).ok_or(CE::InvalidData)?;
-                    weights[n] = e2.symbol;
+                    weights[n] = fse.get(states[cur ^ 1]).ok_or(CE::InvalidData)?.symbol;
                     n += 1;
                     break;
                 }
-                state1 = usize::from(e1.baseline) + reader.read_bits(bit_data, e1.num_bits)? as usize;
-
-                bail_if!(n >= 255, CE::InvalidData);
-                let e2 = *fse.get(state2).ok_or(CE::InvalidData)?;
-                weights[n] = e2.symbol;
-                n += 1;
-                if reader.bits_remaining() < usize::from(e2.num_bits) {
-                    bail_if!(n >= 255, CE::InvalidData);
-                    let e1_last = *fse.get(state1).ok_or(CE::InvalidData)?;
-                    weights[n] = e1_last.symbol;
-                    n += 1;
-                    break;
-                }
-                state2 = usize::from(e2.baseline) + reader.read_bits(bit_data, e2.num_bits)? as usize;
+                states[cur] = usize::from(e.baseline) + reader.read_bits(bit_data, e.num_bits)? as usize;
+                cur ^= 1;
             }
             (n, 1 + comp_len)
         };
@@ -774,18 +825,11 @@ impl HuffTable {
             if reader.bits_in_buf < 44 {
                 break;
             }
-            let e0 = entries[reader.peek_padded(max_bits)];
-            reader.consume_fast(e0.num_bits);
-            let e1 = entries[reader.peek_padded(max_bits)];
-            reader.consume_fast(e1.num_bits);
-            let e2 = entries[reader.peek_padded(max_bits)];
-            reader.consume_fast(e2.num_bits);
-            let e3 = entries[reader.peek_padded(max_bits)];
-            reader.consume_fast(e3.num_bits);
-            out[i] = e0.symbol;
-            out[i + 1] = e1.symbol;
-            out[i + 2] = e2.symbol;
-            out[i + 3] = e3.symbol;
+            for slot in &mut out[i..i + 4] {
+                let e = entries[reader.peek_padded(max_bits)];
+                reader.consume_fast(e.num_bits);
+                *slot = e.symbol;
+            }
             i += 4;
         }
         while i < len {
@@ -800,16 +844,12 @@ impl HuffTable {
     }
 
     fn decode_4streams_into(&self, streams: [&[u8]; 4], out: &mut [u8], q: usize) -> Result<(), CE> {
-        let [st1, st2, st3, st4] = streams;
         let (o1, rest) = out.split_at_mut(q);
         let (o2, rest) = rest.split_at_mut(q);
         let (o3, o4) = rest.split_at_mut(q);
         let rem = o4.len();
-
-        let mut r1 = RevBitReader::init(st1)?;
-        let mut r2 = RevBitReader::init(st2)?;
-        let mut r3 = RevBitReader::init(st3)?;
-        let mut r4 = RevBitReader::init(st4)?;
+        let outs = [o1, o2, o3, o4];
+        let mut readers = [RevBitReader::init(streams[0])?, RevBitReader::init(streams[1])?, RevBitReader::init(streams[2])?, RevBitReader::init(streams[3])?];
 
         let max_bits = self.max_bits;
         let shift = 64 - max_bits;
@@ -818,47 +858,34 @@ impl HuffTable {
 
         let mut i = 0usize;
         while i + 4 <= rem {
-            if r1.bits_in_buf < min_bits_4 {
-                r1.refill(st1);
+            let mut ready = true;
+            for j in 0..4 {
+                if readers[j].bits_in_buf < min_bits_4 {
+                    readers[j].refill(streams[j]);
+                }
+                ready &= readers[j].bits_in_buf >= min_bits_4;
             }
-            if r2.bits_in_buf < min_bits_4 {
-                r2.refill(st2);
-            }
-            if r3.bits_in_buf < min_bits_4 {
-                r3.refill(st3);
-            }
-            if r4.bits_in_buf < min_bits_4 {
-                r4.refill(st4);
-            }
-            if r1.bits_in_buf < min_bits_4 || r2.bits_in_buf < min_bits_4 || r3.bits_in_buf < min_bits_4 || r4.bits_in_buf < min_bits_4 {
+            if !ready {
                 break;
             }
             for k in 0..4 {
-                let e1 = entries[(r1.bits >> shift) as usize];
-                let e2 = entries[(r2.bits >> shift) as usize];
-                let e3 = entries[(r3.bits >> shift) as usize];
-                let e4 = entries[(r4.bits >> shift) as usize];
-                r1.consume_fast(e1.num_bits);
-                r2.consume_fast(e2.num_bits);
-                r3.consume_fast(e3.num_bits);
-                r4.consume_fast(e4.num_bits);
-                o1[i + k] = e1.symbol;
-                o2[i + k] = e2.symbol;
-                o3[i + k] = e3.symbol;
-                o4[i + k] = e4.symbol;
+                for j in 0..4 {
+                    let e = entries[(readers[j].bits >> shift) as usize];
+                    readers[j].consume_fast(e.num_bits);
+                    outs[j][i + k] = e.symbol;
+                }
             }
             i += 4;
         }
 
-        // Finish tails of all 4 streams
-        for (reader, stream, dst) in [(&mut r1, st1, &mut o1[i..]), (&mut r2, st2, &mut o2[i..]), (&mut r3, st3, &mut o3[i..]), (&mut r4, st4, &mut o4[i..])] {
-            for slot in dst.iter_mut() {
-                reader.refill(stream);
-                let e = entries[reader.peek_padded(max_bits)];
-                reader.consume(e.num_bits)?;
+        for j in 0..4 {
+            for slot in &mut outs[j][i..] {
+                readers[j].refill(streams[j]);
+                let e = entries[readers[j].peek_padded(max_bits)];
+                readers[j].consume(e.num_bits)?;
                 *slot = e.symbol;
             }
-            bail_if!(reader.bits_remaining() != 0, CE::InvalidData);
+            bail_if!(readers[j].bits_remaining() != 0, CE::InvalidData);
         }
         Ok(())
     }
@@ -930,6 +957,7 @@ struct ZstdInner {
     has_checksum: bool,
     last_block: bool,
     rle_byte: u8,
+    frame_clean: bool,
 }
 
 impl ZstdInner {
@@ -958,21 +986,16 @@ impl ZstdInner {
             has_checksum: false,
             last_block: false,
             rle_byte: 0,
+            frame_clean: true,
         }
     }
 
     fn reset_frame_state(&mut self) {
-        self.hdr_len = 0;
-        self.hdr_need = 0;
-        self.fhd = 0;
-        self.has_checksum = false;
-        self.fcs = None;
-        self.frame_window_size = 0;
-        self.max_block_size = MAX_BLOCK_SIZE;
-        self.frame_produced = 0;
-        self.last_block = false;
-        self.block_rem = 0;
-        self.rle_byte = 0;
+        if self.frame_clean {
+            return;
+        }
+        (self.hdr_len, self.hdr_need, self.fhd, self.has_checksum, self.fcs, self.frame_window_size, self.max_block_size, self.frame_produced, self.last_block, self.block_rem, self.rle_byte) =
+            (0, 0, 0, false, None, 0, MAX_BLOCK_SIZE, 0, false, 0, 0);
         self.ring.reset_frame(0);
         self.hasher.reset();
         self.block_buf.clear();
@@ -982,8 +1005,7 @@ impl ZstdInner {
         self.ll_bank.clear_slot();
         self.of_bank.clear_slot();
         self.ml_bank.clear_slot();
-        self.rep_offsets = [1, 4, 8];
-        self.seq_exec = None;
+        (self.rep_offsets, self.seq_exec, self.frame_clean) = ([1, 4, 8], None, true);
     }
 
     #[inline(always)]
@@ -1008,88 +1030,42 @@ impl ZstdInner {
     }
 
     #[inline(always)]
-    fn record_output(&mut self, written: &[u8]) -> Result<(), CE> {
-        if written.is_empty() {
-            return Ok(());
-        }
-        self.frame_produced = self.frame_produced.checked_add(written.len() as u64).ok_or(CE::InvalidData)?;
+    fn advance_frame_produced(&mut self, count: usize) -> Result<(), CE> {
+        self.frame_produced = self.frame_produced.checked_add(count as u64).ok_or(CE::InvalidData)?;
         if let Some(fcs) = self.fcs {
             bail_if!(self.frame_produced > fcs, CE::InvalidData);
         }
-        if self.has_checksum {
-            self.hasher.update(written);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn record_output(&mut self, written: &[u8]) -> Result<(), CE> {
+        if !written.is_empty() {
+            self.advance_frame_produced(written.len())?;
+            if self.has_checksum {
+                self.hasher.update(written);
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn record_output_repeated(&mut self, byte: u8, count: usize) -> Result<(), CE> {
+        if count > 0 {
+            self.advance_frame_produced(count)?;
+            if self.has_checksum {
+                self.hasher.update_repeated(byte, count);
+            }
         }
         Ok(())
     }
 
     fn parse_frame_header(&mut self, max_window_bytes: usize) -> Result<(), CE> {
-        let fhd = self.fhd;
-        let fcs_flag = fhd >> 6;
-        let single_segment = (fhd & 0x20) != 0;
-        let mut pos = 0usize;
-
-        let window_size: u64 = if !single_segment {
-            let wd = self.hdr_buf[pos];
-            pos += 1;
-            let exponent = wd >> 3;
-            let mantissa = wd & 0x07;
-            let window_log = 10u32 + u32::from(exponent);
-            let base = 1u64 << window_log;
-            let add = (base >> 3) * u64::from(mantissa);
-            let ws = base.checked_add(add).ok_or(CE::DecompressedTooLarge)?;
-            bail_if!(ws > max_window_bytes as u64, CE::DecompressedTooLarge);
-            ws
-        } else {
-            0
-        };
-
-        let fcs: Option<u64> = match (fcs_flag, single_segment) {
-            (0, false) => None,
-            (0, true) => {
-                let v = u64::from(self.hdr_buf[pos]);
-                pos += 1;
-                Some(v)
-            }
-            (1, _) => {
-                let v = u64::from(u16::from_le_bytes([self.hdr_buf[pos], self.hdr_buf[pos + 1]])) + 256;
-                pos += 2;
-                Some(v)
-            }
-            (2, _) => {
-                let v = u64::from(u32::from_le_bytes([self.hdr_buf[pos], self.hdr_buf[pos + 1], self.hdr_buf[pos + 2], self.hdr_buf[pos + 3]]));
-                pos += 4;
-                Some(v)
-            }
-            _ => {
-                let v = u64::from_le_bytes([
-                    self.hdr_buf[pos],
-                    self.hdr_buf[pos + 1],
-                    self.hdr_buf[pos + 2],
-                    self.hdr_buf[pos + 3],
-                    self.hdr_buf[pos + 4],
-                    self.hdr_buf[pos + 5],
-                    self.hdr_buf[pos + 6],
-                    self.hdr_buf[pos + 7],
-                ]);
-                pos += 8;
-                Some(v)
-            }
-        };
-        let _ = pos;
-
-        let effective_window = if single_segment {
-            let size = fcs.ok_or(CE::InvalidData)?;
-            bail_if!(size > max_window_bytes as u64, CE::DecompressedTooLarge);
-            size as usize
-        } else {
-            window_size as usize
-        };
-
+        let (fcs, effective_window, _) = parse_frame_header_bytes(self.fhd, &self.hdr_buf[..usize::from(self.hdr_need)], max_window_bytes)?;
         self.fcs = fcs;
         self.frame_window_size = effective_window;
         self.max_block_size = effective_window.min(MAX_BLOCK_SIZE);
-        self.ring.reset_frame(effective_window);
-        self.hasher.reset();
+        self.ring.cap = effective_window;
         self.hdr_len = 0;
         Ok(())
     }
@@ -1135,7 +1111,7 @@ impl ZstdInner {
             }
             2 => {
                 bail_if!(data.len() < 4, CE::InvalidData);
-                let v = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+                let v = le_u32(data, 0);
                 (true, ((v >> 4) & 0x3FFF) as usize, ((v >> 18) & 0x3FFF) as usize, 4usize)
             }
             _ => {
@@ -1160,17 +1136,12 @@ impl ZstdInner {
             self.huff_table.decode_stream_into(huff_payload, &mut self.literals_buf)?;
         } else {
             bail_if!(huff_payload.len() < 6 || regen_size < 6, CE::InvalidData);
-            let s1 = usize::from(u16::from_le_bytes([huff_payload[0], huff_payload[1]]));
-            let s2 = usize::from(u16::from_le_bytes([huff_payload[2], huff_payload[3]]));
-            let s3 = usize::from(u16::from_le_bytes([huff_payload[4], huff_payload[5]]));
-            let total_streams = huff_payload.len() - 6;
-            let sum123 = s1.checked_add(s2).and_then(|x| x.checked_add(s3)).ok_or(CE::InvalidData)?;
-            bail_if!(sum123 > total_streams, CE::InvalidData);
-            let streams = &huff_payload[6..];
-            let st1 = &streams[..s1];
-            let st2 = &streams[s1..s1 + s2];
-            let st3 = &streams[s1 + s2..sum123];
-            let st4 = &streams[sum123..];
+            let s = [0, 2, 4].map(|o| usize::from(u16::from_le_bytes([huff_payload[o], huff_payload[o + 1]])));
+            let sum123 = s[0].checked_add(s[1]).and_then(|x| x.checked_add(s[2])).ok_or(CE::InvalidData)?;
+            bail_if!(sum123 > huff_payload.len() - 6, CE::InvalidData);
+            let (st1, rest) = huff_payload[6..].split_at(s[0]);
+            let (st2, rest) = rest.split_at(s[1]);
+            let (st3, st4) = rest.split_at(s[2]);
             let q = regen_size.div_ceil(4);
             bail_if!(regen_size < 3 * q, CE::InvalidData);
             self.huff_table.decode_4streams_into([st1, st2, st3, st4], &mut self.literals_buf, q)?;
@@ -1255,18 +1226,6 @@ impl ZstdInner {
                 output[op..op + take].fill(b);
             } else if offset >= take {
                 output.copy_within(src..src + take, op);
-            } else if offset >= 8 {
-                let mut copied = 0usize;
-                while copied + 8 <= take {
-                    let s = src + copied;
-                    let w = [output[s], output[s + 1], output[s + 2], output[s + 3], output[s + 4], output[s + 5], output[s + 6], output[s + 7]];
-                    output[op + copied..op + copied + 8].copy_from_slice(&w);
-                    copied += 8;
-                }
-                while copied < take {
-                    output[op + copied] = output[src + copied];
-                    copied += 1;
-                }
             } else {
                 output.copy_within(src..op, op);
                 let mut copied = offset;
@@ -1395,12 +1354,12 @@ impl ZstdInner {
                         let off = usize::try_from(offset_val - 3).map_err(|_| CE::InvalidData)?;
                         self.rep_offsets = [off, self.rep_offsets[0], self.rep_offsets[1]];
                         off
-                    } else if ll == 0 {
-                        match offset_val {
+                    } else {
+                        match offset_val as usize - usize::from(ll != 0) {
+                            0 => self.rep_offsets[0],
                             1 => {
-                                let off = self.rep_offsets[1];
-                                self.rep_offsets = [off, self.rep_offsets[0], self.rep_offsets[2]];
-                                off
+                                self.rep_offsets.swap(0, 1);
+                                self.rep_offsets[0]
                             }
                             2 => {
                                 let off = self.rep_offsets[2];
@@ -1410,20 +1369,6 @@ impl ZstdInner {
                             _ => {
                                 bail_if!(self.rep_offsets[0] <= 1, CE::InvalidData);
                                 let off = self.rep_offsets[0] - 1;
-                                self.rep_offsets = [off, self.rep_offsets[0], self.rep_offsets[1]];
-                                off
-                            }
-                        }
-                    } else {
-                        match offset_val {
-                            1 => self.rep_offsets[0],
-                            2 => {
-                                let off = self.rep_offsets[1];
-                                self.rep_offsets = [off, self.rep_offsets[0], self.rep_offsets[2]];
-                                off
-                            }
-                            _ => {
-                                let off = self.rep_offsets[2];
                                 self.rep_offsets = [off, self.rep_offsets[0], self.rep_offsets[1]];
                                 off
                             }
@@ -1545,6 +1490,7 @@ impl ZstdDecoder {
         self.inner.get_or_insert_with(Self::alloc_inner)
     }
 
+    #[inline]
     fn finish_block(state: &mut ZstdState, inner: &mut ZstdInner) -> Result<(), CE> {
         if inner.last_block {
             if let Some(fcs) = inner.fcs {
@@ -1562,6 +1508,58 @@ impl ZstdDecoder {
         }
         Ok(())
     }
+
+    #[inline]
+    fn try_decode_oneshot(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Option<Result<CodecProgress, CE>> {
+        if input.len() < 10 || le_u32(input, 0) != ZSTD_MAGIC {
+            return None;
+        }
+        let fhd = input[4];
+        if (fhd & 0x1B) != 0 {
+            return None;
+        }
+        let has_checksum = (fhd & 0x04) != 0;
+        let (fcs, effective_window, hdr_used) = match parse_frame_header_bytes(fhd, &input[5..], self.max_window_bytes) {
+            Ok(v) => v,
+            Err(CE::DecompressedTooLarge) => return Some(Err(CE::DecompressedTooLarge)),
+            Err(_) => return None,
+        };
+        let pos = 5 + hdr_used;
+        let bh = input.get(pos..pos + 3)?;
+        let pos = pos + 3;
+        let hdr = u32::from_le_bytes([bh[0], bh[1], bh[2], 0]);
+        let (last_block, block_type, block_size) = ((hdr & 1) != 0, (hdr >> 1) & 3, (hdr >> 3) as usize);
+        if !last_block || block_type > 1 || block_size > effective_window.min(MAX_BLOCK_SIZE) || block_size > output.len() {
+            return None;
+        }
+        if fcs.is_some_and(|expected| block_size as u64 != expected) {
+            return Some(Err(CE::InvalidData));
+        }
+        let payload_in = if block_type == 0 { block_size } else { 1 };
+        let total_in = pos + payload_in + usize::from(has_checksum) * 4;
+        if total_in != input.len() {
+            return None;
+        }
+        let mut h = XxHash64::new();
+        if block_type == 0 {
+            let src = &input[pos..pos + block_size];
+            output[..block_size].copy_from_slice(src);
+            if has_checksum {
+                h.update(src);
+            }
+        } else {
+            let byte = input[pos];
+            output[..block_size].fill(byte);
+            if has_checksum {
+                h.update_repeated(byte, block_size);
+            }
+        }
+        if has_checksum && le_u32(input, pos + payload_in) != h.digest_u32() {
+            return Some(Err(CE::ChecksumMismatch));
+        }
+        self.state = if is_eof { ZstdState::Done } else { ZstdState::BetweenFrames };
+        Some(Ok(CodecProgress { consumed: total_in, produced: block_size, finished: is_eof }))
+    }
 }
 
 impl StreamCodec for ZstdDecoder {
@@ -1576,6 +1574,16 @@ impl StreamCodec for ZstdDecoder {
                 self.state = ZstdState::Errored(CE::AlreadyFinished);
                 Err(CE::AlreadyFinished)
             };
+        }
+
+        if matches!(self.state, ZstdState::FrameMagic)
+            && self.inner.as_deref().is_none_or(|i| i.hdr_len == 0)
+            && let Some(res) = self.try_decode_oneshot(input, output, is_eof)
+        {
+            if let Err(e) = res {
+                self.state = ZstdState::Errored(e);
+            }
+            return res;
         }
 
         let max_window_bytes = self.max_window_bytes;
@@ -1594,10 +1602,11 @@ impl StreamCodec for ZstdDecoder {
                     if !inner.fill_hdr(4, input, &mut in_pos) {
                         return Ok(false);
                     }
-                    let magic = u32::from_le_bytes([inner.hdr_buf[0], inner.hdr_buf[1], inner.hdr_buf[2], inner.hdr_buf[3]]);
+                    let magic = le_u32(&inner.hdr_buf, 0);
                     inner.hdr_len = 0;
                     if magic == ZSTD_MAGIC {
                         inner.reset_frame_state();
+                        inner.frame_clean = false;
                         state = ZstdState::FrameHeaderDesc;
                     } else if (magic & SKIPPABLE_MAGIC_MASK) == SKIPPABLE_MAGIC_BASE {
                         state = ZstdState::SkippableSize;
@@ -1609,7 +1618,7 @@ impl StreamCodec for ZstdDecoder {
                     if !inner.fill_hdr(4, input, &mut in_pos) {
                         return Ok(false);
                     }
-                    skip_rem = u32::from_le_bytes([inner.hdr_buf[0], inner.hdr_buf[1], inner.hdr_buf[2], inner.hdr_buf[3]]);
+                    skip_rem = le_u32(&inner.hdr_buf, 0);
                     inner.hdr_len = 0;
                     state = ZstdState::SkippableSkip;
                 }
@@ -1635,20 +1644,12 @@ impl StreamCodec for ZstdDecoder {
                     // Unused bit (bit 4) must be 0; Reserved bit (bit 3) and external dictionaries (bits 1..0) are unsupported.
                     bail_if!((fhd & 0x10) != 0, CE::InvalidData);
                     bail_if!((fhd & 0x08) != 0 || (fhd & 0x03) != 0, CE::UnsupportedMethod);
-                    let fcs_flag = fhd >> 6;
                     let single_segment = (fhd & 0x20) != 0;
-                    let wd_len = usize::from(!single_segment);
-                    let fcs_len = match (fcs_flag, single_segment) {
-                        (0, false) => 0usize,
-                        (0, true) => 1usize,
-                        (1, _) => 2usize,
-                        (2, _) => 4usize,
-                        _ => 8usize,
-                    };
+                    let fcs_len = [usize::from(single_segment), 2, 4, 8][usize::from(fhd >> 6)];
                     inner.fhd = fhd;
                     inner.has_checksum = (fhd & 0x04) != 0;
                     inner.hdr_len = 0;
-                    inner.hdr_need = (wd_len + fcs_len) as u8;
+                    inner.hdr_need = (usize::from(!single_segment) + fcs_len) as u8;
                     state = ZstdState::FrameHeaderRest;
                 }
                 ZstdState::FrameHeaderRest => {
@@ -1668,15 +1669,10 @@ impl StreamCodec for ZstdDecoder {
                     let block_type = (hdr >> 1) & 3;
                     let block_size = (hdr >> 3) as usize;
                     match block_type {
-                        0 => {
+                        0 | 1 => {
                             bail_if!(block_size > inner.max_block_size, CE::InvalidData);
                             inner.block_rem = block_size;
-                            state = ZstdState::RawBlock;
-                        }
-                        1 => {
-                            bail_if!(block_size > inner.max_block_size, CE::InvalidData);
-                            inner.block_rem = block_size;
-                            state = ZstdState::RleBlockByte;
+                            state = if block_type == 0 { ZstdState::RawBlock } else { ZstdState::RleBlockByte };
                         }
                         2 => {
                             bail_if!(block_size == 0 || block_size > inner.max_block_size, CE::InvalidData);
@@ -1726,12 +1722,11 @@ impl StreamCodec for ZstdDecoder {
                         return Ok(false);
                     }
                     let take = inner.block_rem.min(avail_out);
-                    let dst = &mut output[out_pos..out_pos + take];
-                    dst.fill(inner.rle_byte);
+                    output[out_pos..out_pos + take].fill(inner.rle_byte);
                     if !inner.last_block {
                         inner.ring.push_repeated(inner.rle_byte, take);
                     }
-                    inner.record_output(dst)?;
+                    inner.record_output_repeated(inner.rle_byte, take)?;
                     out_pos += take;
                     inner.block_rem -= take;
                 }
@@ -1760,7 +1755,7 @@ impl StreamCodec for ZstdDecoder {
                     if !inner.fill_hdr(4, input, &mut in_pos) {
                         return Ok(false);
                     }
-                    let expected = u32::from_le_bytes([inner.hdr_buf[0], inner.hdr_buf[1], inner.hdr_buf[2], inner.hdr_buf[3]]);
+                    let expected = le_u32(&inner.hdr_buf, 0);
                     inner.hdr_len = 0;
                     bail_if!(expected != inner.hasher.digest_u32(), CE::ChecksumMismatch);
                     state = ZstdState::BetweenFrames;
