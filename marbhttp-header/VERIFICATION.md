@@ -115,10 +115,8 @@ RUSTFLAGS="-D warnings -C target-feature=+avx2,-bmi1,-bmi2" cargo test --release
 RUSTFLAGS="-D warnings -C target-feature=+avx512f,+avx512bw,+avx512vl,+avx2,+bmi1,+bmi2" cargo check -p marbhttp-header --all-targets --target-dir target/simd-avx512
 bash scripts/miri_verify.sh --check-targets
 sh -n .githooks/pre-commit .githooks/pre-push
-bash -n scripts/miri_verify.sh scripts/test_debug_fast.sh bench/verify/check_bytesink_bloat.sh bench/verify/run_security_verify.sh bench/verify/fetch_official_corpora.sh bench/competitors_ext/common.sh bench/competitors_ext/run_all.sh bench/competitors_ext/run_h2_h3.sh bench/competitors_ext/test_llhttp_sha256.sh bench/competitors_ext/test_picohttpparser_avx2_pin.sh bench/competitors_ext/test_h2_h3_competitors.sh
-bash bench/competitors_ext/test_llhttp_sha256.sh
-bash bench/competitors_ext/test_picohttpparser_avx2_pin.sh
-bash bench/competitors_ext/test_h2_h3_competitors.sh
+bash -n scripts/*.sh bench/verify/*.sh bench/competitors_ext/*.sh
+for s in bench/competitors_ext/test_*.sh; do bash "$s"; done
 python3 -B -m unittest bench/competitors_ext/test_merge_report.py
 # Split no_std Clippy so H2/H3 `alloc` does not unify onto alloc-free HTTP/1.x crates
 cargo clippy --no-deps --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --lib --tests -- -D warnings
