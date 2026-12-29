@@ -23,8 +23,8 @@ struct LoopbackH3 {
 }
 #[cfg(feature = "tokio-quiche")]
 impl LoopbackH3 {
-    fn new(cfg: H3Config, with_qpack: bool) -> Self {
-        let mut pair = quiche_loopback::QuicheLoopback::new(false);
+    fn new_with_pem_paths(cfg: H3Config, with_qpack: bool) -> (Self, [std::path::PathBuf; 2]) {
+        let (mut pair, pem_paths) = quiche_loopback::QuicheLoopback::new_with_pem_paths(false);
         pair.handshake();
         let (mut c, mut s) = (H3TransportDriver::new(H3Connection::new_client(cfg)), H3TransportDriver::new(H3Connection::new(cfg)));
         let init_side = |conn: &mut tokio_quiche::quic::QuicheConnection, drv: &mut H3TransportDriver, ctrl: u64, enc: u64, dec: u64| {
@@ -41,7 +41,10 @@ impl LoopbackH3 {
         let mut h = Self { pair, c, s };
         h.x_poll_s(|_, _| {}).unwrap();
         h.poll_c(|_, _| {}).unwrap();
-        h
+        (h, pem_paths)
+    }
+    fn new(cfg: H3Config, with_qpack: bool) -> Self {
+        Self::new_with_pem_paths(cfg, with_qpack).0
     }
     fn c_tr(&mut self) -> TokioQuicheTransport<'_> {
         TokioQuicheTransport::new(&mut self.pair.client)
@@ -917,10 +920,13 @@ fn invalid_connection_close_and_push_promise_fin_regressions() {
 #[test]
 fn tokio_quiche_loopback_dynamic_qpack_wt_partial_stop_sending_alpn_0rtt() {
     use marbhttp_h3::{QuicTransport, TokioQuicheTransport};
-    use quiche_loopback::{make_client_config, make_client_config_with_alpn, make_server_config, make_server_config_with_alpn, QuicheLoopback};
+    use quiche_loopback::{make_client_config, make_client_config_with_alpn, make_server_config_with_alpn_and_pem_paths, QuicheLoopback};
 
+    let mut pem_paths = Vec::new();
     {
-        let (mut ccfg, mut scfg) = (make_client_config_with_alpn(&[b"hq-interop"], false), make_server_config_with_alpn(&[b"hq-interop"], false));
+        let mut ccfg = make_client_config_with_alpn(&[b"hq-interop"], false);
+        let (mut scfg, p) = make_server_config_with_alpn_and_pem_paths(&[b"hq-interop"], false);
+        pem_paths.extend(p);
         let mut pair = QuicheLoopback::with_configs(&mut ccfg, &mut scfg, None);
         pair.handshake();
         let mut cdrv = H3TransportDriver::new(H3Connection::new_client(H3Config::new()));
@@ -928,7 +934,8 @@ fn tokio_quiche_loopback_dynamic_qpack_wt_partial_stop_sending_alpn_0rtt() {
     }
     {
         let cfg = wt_cfg(4).with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(4);
-        let mut h = LoopbackH3::new(cfg, true);
+        let (mut h, p) = LoopbackH3::new_with_pem_paths(cfg, true);
+        pem_paths.extend(p);
 
         h.c_req(0, &req5(b"GET", b"dyn.loopback", b"/items", b"x-custom-dyn", b"dynamic-table-value-12345"), None, true).unwrap();
         let mut got_req = false;
@@ -980,7 +987,9 @@ fn tokio_quiche_loopback_dynamic_qpack_wt_partial_stop_sending_alpn_0rtt() {
         assert_eq!(saw_stop, Some(H3ErrorCode::RequestCancelled));
     }
     {
-        let (mut scfg, mut ccfg1) = (make_server_config(true), make_client_config(true));
+        let (mut scfg, p) = make_server_config_with_alpn_and_pem_paths(&[b"h3"], true);
+        pem_paths.extend(p);
+        let mut ccfg1 = make_client_config(true);
         let mut pair1 = QuicheLoopback::with_configs(&mut ccfg1, &mut scfg, None);
         pair1.handshake();
         pair1.exchange();
@@ -1002,8 +1011,36 @@ fn tokio_quiche_loopback_dynamic_qpack_wt_partial_stop_sending_alpn_0rtt() {
         assert!(pair2.pump_s2c() > 0);
         assert_eq!(pair2.client.stream_recv(0, &mut [0u8; 64]), Err(tokio_quiche::quiche::Error::StreamReset(H3ErrorCode::RequestRejected.as_u64())));
     }
-    let leaked: Vec<_> = std::fs::read_dir(std::env::temp_dir()).unwrap().filter_map(Result::ok).filter(|e| e.file_name().to_str().is_some_and(|s| s.starts_with("marbhttp_h3_test_") && s.ends_with(".pem"))).collect();
-    assert!(leaked.is_empty(), "leaked temp PEM files: {leaked:?}");
+    assert_eq!(pem_paths.len(), 6);
+    for path in &pem_paths {
+        assert!(!path.exists(), "leaked temp PEM file: {}", path.display());
+    }
+}
+
+#[cfg(feature = "tokio-quiche")]
+#[test]
+fn tokio_quiche_temp_pem_guard_cleans_up_on_drop_and_unwind() {
+    use quiche_loopback::TempPemGuard;
+
+    let (cert, key) = {
+        let guard = TempPemGuard::new();
+        let paths = (guard.cert.clone(), guard.key.clone());
+        assert!(paths.0.exists() && paths.1.exists());
+        paths
+    };
+    assert!(!cert.exists() && !key.exists(), "TempPemGuard leaked files on drop: {cert:?}, {key:?}");
+
+    let mut unwind_paths = None;
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let guard = TempPemGuard::new();
+        let paths = (guard.cert.clone(), guard.key.clone());
+        assert!(paths.0.exists() && paths.1.exists());
+        unwind_paths = Some(paths);
+        panic!("simulated setup panic");
+    }));
+    assert!(res.is_err());
+    let (cert, key) = unwind_paths.unwrap();
+    assert!(!cert.exists() && !key.exists(), "TempPemGuard leaked files on unwind: {cert:?}, {key:?}");
 }
 
 #[test]
