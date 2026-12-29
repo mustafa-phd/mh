@@ -70,4 +70,13 @@ items! {
         let (mask, mut idx) = (item_count - 1, 0usize);
         print_tsv_row(kind, name, parser, wire_bytes, bench_ns_checked(EXT_WARMUP, EXT_ROUND, EXT_ROUNDS, EXT_BATCH, None, || { let i = idx & mask; idx = idx.wrapping_add(1); f(i) }));
     }
+    pub fn accum_varints<E>(expected_count: usize, mut next: impl FnMut() -> Option<Result<(u64, usize), E>>) -> usize {
+        let (mut acc, mut count) = (0usize, 0usize);
+        while let Some(res) = next() {
+            let Ok((val, consumed)) = res else { return 0 };
+            acc = acc.wrapping_add(val as usize).wrapping_add(consumed);
+            count += 1;
+        }
+        if expected_count != 0 && count != expected_count { 0 } else { acc }
+    }
 }

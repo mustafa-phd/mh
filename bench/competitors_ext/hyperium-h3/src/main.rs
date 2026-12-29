@@ -21,9 +21,9 @@ fn decode_h3_frame_header_once(buf: &[u8]) -> usize {
     (ty.into_inner() as usize) + (len.into_inner() as usize) + (cur.position() as usize)
 }
 fn decode_quic_varint_once(buf: &[u8], exp: usize) -> usize {
-    use proto::{coding::Decode, varint::VarInt}; let (mut cur, mut acc, mut n) = (Cursor::new(buf), 0usize, 0usize);
-    while (cur.position() as usize) < buf.len() { let st = cur.position() as usize; let Ok(v) = VarInt::decode(&mut cur) else { return 0 }; acc = acc.wrapping_add(v.into_inner() as usize).wrapping_add((cur.position() as usize) - st); n += 1; }
-    if exp != 0 && n != exp { 0 } else { acc }
+    use proto::{coding::Decode, varint::VarInt};
+    let mut cur = Cursor::new(buf);
+    timing::accum_varints(exp, || ((cur.position() as usize) < buf.len()).then(|| { let st = cur.position() as usize; VarInt::decode(&mut cur).map(|v| (v.into_inner(), (cur.position() as usize) - st)) }))
 }
 fn decode_h3_frames_once(buf: &Bytes, exp: usize) -> usize {
     let (mut cur, mut acc, mut frames) = (buf.clone(), 0usize, 0usize);
@@ -52,16 +52,8 @@ fn main() {
             }
             ("h3-validate" | "h3-conn" | "h3-conn-varied", _) => h3_harness::skip_h3_unsupported(p, "hyperium-h3"),
             ("h3-encode", _) => {
-                let (hs, mut out): (Vec<_>, _) = (
-                    timing::parse_kv_headers(&p.raw)
-                        .into_iter()
-                        .map(|(k, v)| qpack::HeaderField::new(k, v))
-                        .collect(),
-                    Vec::with_capacity(4096),
-                );
-                timing::run_ext_row("h3", &p.name, "hyperium-h3", p.wire_bytes, || {
-                    encode_qpack_stateless(black_box(&hs), &mut out)
-                });
+                let mut out = Vec::with_capacity(4096);
+                h3_harness::run_h3_encode(p, "hyperium-h3", |k, v| qpack::HeaderField::new(k, v), |hs| encode_qpack_stateless(hs, &mut out));
             }
             ("h3-encode-varied", _) => {
                 let mut out = Vec::with_capacity(4096);

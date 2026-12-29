@@ -4,12 +4,8 @@ use std::hint::black_box;
 mod timing;
 
 fn decode_varint_once(buf: &[u8], expected_count: usize) -> usize {
-    let (mut dec, mut acc, mut count) = (DecoderBuffer::new(buf), 0usize, 0usize);
-    while !dec.is_empty() {
-        let before = dec.len(); let Ok((val, rem)) = VarInt::decode(dec) else { return 0 };
-        acc = acc.wrapping_add(val.as_u64() as usize).wrapping_add(before - rem.len()); dec = rem; count += 1;
-    }
-    if expected_count != 0 && count != expected_count { 0 } else { acc }
+    let mut dec = DecoderBuffer::new(buf);
+    timing::accum_varints(expected_count, || (!dec.is_empty()).then(|| { let before = dec.len(); VarInt::decode(dec).map(|(val, rem)| { dec = rem; (val.as_u64(), before - dec.len()) }) }))
 }
 fn decode_packet_once(buf: &mut [u8], conn_info: &ConnectionInfo, cid_len: usize) -> usize {
     let Ok((pkt, _)) = ProtectedPacket::decode(DecoderBufferMut::new(buf), conn_info, &cid_len) else { return 0 };

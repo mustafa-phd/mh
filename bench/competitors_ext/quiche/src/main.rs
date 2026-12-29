@@ -18,9 +18,8 @@ use h3::NameValue;
 fn decode_qpack_once(dec: &mut h3::qpack::Decoder, buf: &[u8], exp: usize) -> usize { dec.decode(buf, 65_536).ok().filter(|h| h.len() == exp).map_or(0, |h| h.iter().map(|x| x.name().len() + x.value().len()).sum()) }
 fn decode_h3_frame_header_once(buf: &[u8]) -> usize { let mut b = octets::Octets::with_slice(buf); let (Ok(ty), Ok(len)) = (b.get_varint(), b.get_varint()) else { return 0 }; (ty as usize) + (len as usize) + b.off() }
 fn decode_quic_varint_once(buf: &[u8], exp: usize) -> usize {
-    let (mut b, mut acc, mut n) = (octets::Octets::with_slice(buf), 0usize, 0usize);
-    while b.cap() > 0 { let st = b.off(); let Ok(v) = b.get_varint() else { return 0 }; acc = acc.wrapping_add(v as usize).wrapping_add(b.off() - st); n += 1; }
-    if exp != 0 && n != exp { 0 } else { acc }
+    let mut b = octets::Octets::with_slice(buf);
+    timing::accum_varints(exp, || (b.cap() > 0).then(|| { let st = b.off(); b.get_varint().map(|v| (v, b.off() - st)) }))
 }
 fn decode_quic_header_once(buf: &mut [u8], dcid_len: usize) -> usize { quic_hdr::Header::from_slice(buf, dcid_len).map_or(0, |h| (h.version as usize).wrapping_add(h.dcid.len()).wrapping_add(h.scid.len()).wrapping_add(1)) }
 fn decode_h3_frames_once(buf: &[u8], exp: usize) -> usize {
@@ -58,17 +57,8 @@ fn main() {
             }
             ("h3-validate" | "h3-conn" | "h3-conn-varied", _) => h3_harness::skip_h3_unsupported(p, "quiche"),
             ("h3-encode", _) => {
-                let (hs, mut enc, mut out): (Vec<_>, _, _) = (
-                    timing::parse_kv_headers(&p.raw)
-                        .into_iter()
-                        .map(|(k, v)| h3::Header::new(k, v))
-                        .collect(),
-                    h3::qpack::Encoder::new(),
-                    vec![0u8; 4096],
-                );
-                timing::run_ext_row("h3", &p.name, "quiche", p.wire_bytes, || {
-                    enc.encode(black_box(&hs), &mut out).unwrap_or(0)
-                });
+                let (mut enc, mut out) = (h3::qpack::Encoder::new(), vec![0u8; 4096]);
+                h3_harness::run_h3_encode(p, "quiche", h3::Header::new, |hs| enc.encode(hs, &mut out).unwrap_or(0));
             }
             ("h3-encode-varied", _) => {
                 let (mut enc, mut out) = (h3::qpack::Encoder::new(), vec![0u8; 4096]);

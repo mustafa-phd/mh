@@ -1,9 +1,9 @@
 use bench::{
     diff_oracle::{
-        check_strict_and_ntex, oracle_mode_seeds, record_capped, seed_corpus, verify_chunked_parity_verdict, verify_static_protocol_invariants, verify_uri_invariants_verdict, HttpMessageOracle, ParseVerdict,
+        oracle_mode_seeds, record_capped, run_http_message_oracle_raw, seed_corpus, verify_chunked_parity_verdict, verify_static_protocol_invariants, verify_uri_invariants_verdict, HttpMessageOracle, HttpOracleFailure,
         RequestOracle, ResponseOracle, ORACLE_MODES,
     },
-    run_help_only_bin, DiffReport,
+    run_help_only_bin, DiffReport, SHARED_REJECT_CHUNKED, SHARED_REJECT_H1_REQUESTS,
 };
 use marbhttp_h2::{validate_h2_request, HeaderBlockScratch, HpackDecoder};
 use marbhttp_h3::{parse_h3_frame, validate_h3_request, QpackDecoder, QpackScratch};
@@ -34,62 +34,64 @@ impl DiffReport for SecDiffReport {
 
 fn sweep_msg<M: HttpMessageOracle>(sample: &[u8], hand: &[(&[u8], bool)], valid: &[&[u8]], trunc_stride: usize, r: &mut SecDiffReport) -> (usize, usize, usize, usize) {
     let (mut tm, mut cm, mut trunc_n) = (0, 0, 0);
-    let check_common =
-        |buf: &[u8], sp: &Result<(bench::diff_oracle::MsgSnapshot, M::SpanMsg), marbhttp_header::span::Error>, sec: &(M::SpanMsg, M::SecRes), ctx: &str, r: &mut SecDiffReport| -> Option<(usize, usize, usize, u16)> {
-            let si = M::secure_info(&sec.0, &sec.1);
-            if let Some((c, hc, oc, _)) = si {
-                if c > buf.len() || hc > 64 || oc > 64 {
-                    record_capped(&mut r.fails[6], 5, || format!("SECURE-{}-OOB {ctx} len={} c={c} hc={hc} oc={oc}", M::TAG, buf.len()));
-                }
-                if sp.is_err() {
-                    record_capped(&mut r.fails[6], 5, || format!("SECURE-{}-MONOTONIC {ctx} secure accepted but normal rejected", M::TAG));
-                }
+    let record_fail = |kind: HttpOracleFailure, msg: String, ctx: &str, cap: usize, strict_m: &mut usize, r: &mut SecDiffReport| {
+        let slot = match kind {
+            HttpOracleFailure::Strict => {
+                record_capped(strict_m, cap, || format!("{ctx} {msg}"));
+                return;
             }
-            if let Ok((_, msg)) = sp
-                && let Err(e) = M::verify_framing_parity_parsed(buf, msg, sec)
-            {
-                record_capped(&mut r.fails[13], 5, || format!("{}-FRAMING-{ctx} {e}", M::TAG));
-            }
-            si
+            HttpOracleFailure::Ntex => 2,
+            HttpOracleFailure::Span => 5,
+            HttpOracleFailure::PrefixOob | HttpOracleFailure::SecureMonotonic => 6,
+            HttpOracleFailure::Lazy => 7,
+            HttpOracleFailure::Resume => 8,
+            HttpOracleFailure::Framing => 13,
         };
+        record_capped(&mut r.fails[slot], cap, || format!("{ctx} {msg}"));
+    };
     for len in (0..sample.len()).step_by(trunc_stride).chain(std::iter::once(sample.len())) {
         trunc_n += 1;
-        let buf = &sample[..len];
-        let (sp, sec) = (M::parse_span_raw(buf), M::parse_secure_raw(buf));
-        check_strict_and_ntex::<M>(buf, &format!("TRUNC trunc={len}"), 5, &mut tm, &mut r.fails[2]);
-        assert!(sp.as_ref().is_ok_and(|(s, _)| s.consumed <= len && s.headers.len() <= 64) || sp.is_err());
-        assert!(M::lazy_consumed(buf).is_none_or(|n| n <= len));
-        check_common(buf, &sp, &sec, &format!("trunc={len}"), r);
+        let ctx = format!("TRUNC trunc={len}");
+        run_http_message_oracle_raw::<M>(&sample[..len], None, false, |k, m| record_fail(k, m, &ctx, 5, &mut tm, r));
     }
     for (i, &(buf, exp)) in hand.iter().enumerate() {
-        check_strict_and_ntex::<M>(buf, &format!("CASE {i}"), usize::MAX, &mut cm, &mut r.fails[2]);
-        let (sp, sec) = (M::parse_span_raw(buf), M::parse_secure_raw(buf));
-        let si = check_common(buf, &sp, &sec, &format!("CASE {i}"), r);
-        if si.is_some() != exp {
-            record_capped(&mut r.fails[6], usize::MAX, || format!("SECURE-{}-VERDICT CASE {i} expected_accept={exp} got={si:?}", M::TAG));
-        }
-        if let Err(e) = M::verify_resume(buf, i, &sp, &sec) {
-            record_capped(&mut r.fails[8], usize::MAX, || format!("{}-CASE-RESUME-DIFF {i} {e}", M::TAG));
+        let ctx = format!("CASE {i}");
+        let (_, _, sec_ok) = run_http_message_oracle_raw::<M>(buf, Some(i), false, |k, m| record_fail(k, m, &ctx, usize::MAX, &mut cm, r));
+        if sec_ok != exp {
+            record_capped(&mut r.fails[6], usize::MAX, || format!("SECURE-{}-VERDICT CASE {i} expected_accept={exp} got={sec_ok}", M::TAG));
         }
     }
     for (i, &buf) in valid.iter().enumerate() {
-        let (sp, sec) = (M::parse_span_raw(buf), M::parse_secure_raw(buf));
-        match (&sp, M::parse_strict(buf)) {
-            (Ok((s, msg)), ParseVerdict::Complete(st)) if *s == st => {
-                if let Err(e) = M::verify_lazy_with(buf, s, msg) {
-                    record_capped(&mut r.fails[7], usize::MAX, || format!("FAST-VS-LAZY-DIFF {i} {e}"));
-                }
-            }
-            (a, b) => record_capped(&mut r.fails[5], usize::MAX, || format!("FAST-VS-STRICT-{}-DIFF {i} fast={:?} strict={b:?}", M::TAG, a.as_ref().map(|(s, _)| s))),
+        let ctx = format!("VALID {i}");
+        let mut strict_fail = 0usize;
+        let (_, sp, sec_ok) = run_http_message_oracle_raw::<M>(buf, Some(i), false, |k, m| record_fail(k, m, &ctx, usize::MAX, &mut strict_fail, r));
+        r.fails[5] += strict_fail;
+        if sp.is_none() {
+            record_capped(&mut r.fails[5], usize::MAX, || format!("FAST-VS-STRICT-{}-DIFF {i} valid case rejected", M::TAG));
         }
-        if check_common(buf, &sp, &sec, &format!("VALID {i}"), r).is_none() {
+        if !sec_ok {
             record_capped(&mut r.fails[6], usize::MAX, || format!("SECURE-{}-VALID-REJECT {i}", M::TAG));
-        }
-        if let Err(e) = M::verify_resume(buf, i, &sp, &sec) {
-            record_capped(&mut r.fails[8], usize::MAX, || format!("FAST-{}-RESUME-DIFF {i} {e}", M::TAG));
         }
     }
     (trunc_n, tm, hand.len(), cm)
+}
+
+fn rejects_decompression_bomb<C: marbhttp_body::codec::StreamCodec>(codec: &mut C, wire: &[u8], max_steps: usize) -> bool {
+    use marbhttp_body::codec::CodecError;
+    let (mut out, mut pos) = ([0u8; 256], 0usize);
+    for _ in 0..max_steps {
+        match codec.process(&wire[pos..], &mut out, true) {
+            Ok(step) => {
+                pos += step.consumed;
+                if step.finished {
+                    return false;
+                }
+            }
+            Err(CodecError::ExpansionRatioExceeded | CodecError::DecompressedTooLarge) => return true,
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 fn sweep_truncs<T>(sample: &[u8], trunc_stride: usize, tag: &str, f: fn(&[u8]) -> Result<T, String>, fail: &mut usize) -> usize {
@@ -131,29 +133,18 @@ fn run_sec_diff() -> SecDiffReport {
 
 fn run_sec_diff_with_stride(trunc_stride: usize) -> SecDiffReport {
     let trunc_stride = trunc_stride.max(1);
-    let req_c: &[(&[u8], bool)] = &[
+    let mut req_c: Vec<(&[u8], bool)> = SHARED_REJECT_H1_REQUESTS.iter().map(|&(_, b)| (b, false)).collect();
+    req_c.extend_from_slice(&[
         (b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", true),
-        (b"GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", false),
-        (b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n", false),
-        (b"GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n", false),
-        (b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +5\r\n\r\n", false),
-        (b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: -5\r\n\r\n", false),
         (b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5, 5\r\n\r\n", false),
         (b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 05\r\n\r\n", true),
-        (b"GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, chunked\r\n\r\n", false),
         (b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: xchunked\r\n\r\n", false),
         (b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, identity\r\n\r\n", false),
         (b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: \x0bchunked\r\n\r\n", false),
-        (b"GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding : chunked\r\n\r\n", false),
-        (b"GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding\t: chunked\r\n\r\n", false),
         (b"GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding\x0b: chunked\r\n\r\n", false),
         (b"GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding\x0c: chunked\r\n\r\n", false),
-        (b"GET / HTTP/1.1\r\nHost: a\r\n Content-Length: 5\r\n\r\n", false),
         (b"GET / HTTP/1.1\r\nHost: a\r\n\tContent-Length: 5\r\n\r\n", false),
-        (b"GET / HTTP/1.1\r\nHo\x00st: a\r\n\r\n", false),
-        (b"GET / HTTP/1.1\r\nHost: a\x00b\r\n\r\n", false),
         (b"GET / HTTP/1.1\rX: y\r\n\r\n", false),
-        (b"GET / HTTP/1.1\nHost: a\n\n", false),
         (b"GET / HTTP/1.1\r\nHost: a\r\n\r\nEXTRA", true),
         (b"POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n", true),
         (b"FOO / HTTP/1.1\r\nHost: a\r\n\r\n", false),
@@ -163,7 +154,6 @@ fn run_sec_diff_with_stride(trunc_stride: usize) -> SecDiffReport {
         (b"GET / HTTP/1.9\r\nHost: a\r\n\r\n", false),
         (b"GET / HTTP/2.0\r\nHost: a\r\n\r\n", false),
         (b"GET /a b HTTP/1.1\r\nHost: a\r\n\r\n", false),
-        (b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", false),
         (b"GET / HTTP/1.1\r\nHost: a\r\nX: \xff\xfe\r\n\r\n", true),
         (b"GET / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQCAAAAAAIAAAAA\r\n\r\n", true),
         (b"GET /admin HTTP/1.1\r\nHost: a\r\nConnection: close, X-Forwarded-For, Upgrade\r\nUpgrade: h2c\r\nX-Forwarded-For: 127.0.0.1\r\n\r\n", true),
@@ -177,7 +167,7 @@ fn run_sec_diff_with_stride(trunc_stride: usize) -> SecDiffReport {
         (b"GET / HTTP/1.1\r\nHost: a\r\nX-Ctl: \x7f\r\n\r\n", false),
         (b"GET / HTTP/0.9\r\nHost: a\r\n\r\n", false),
         (b"GET / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", false),
-    ];
+    ]);
     let resp_c: &[(&[u8], bool)] = &[
         (b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", true),
         (b"HTTP/1.1 204 No Content\r\n\r\n", true),
@@ -196,23 +186,17 @@ fn run_sec_diff_with_stride(trunc_stride: usize) -> SecDiffReport {
         (b"HTTP/1.1 20a OK\r\nX: 1\r\n\r\n", false),
         (b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n", true),
     ];
-    let chk_c: &[(&[u8], bool)] = &[
+    let mut chk_c: Vec<(&[u8], bool)> = SHARED_REJECT_CHUNKED.iter().map(|&(_, b)| (b, false)).collect();
+    chk_c.extend_from_slice(&[
         (b"0\r\n\r\n", true),
-        (b"0\r\nContent-Length: 5\r\n\r\n", false),
-        (b"0\r\nTransfer-Encoding: chunked\r\n\r\n", false),
-        (b"0\r\nHost: evil.com\r\n\r\n", false),
         (b"0\r\nX_Under: 1\r\n\r\n", false),
-        (b"5\nhello\n0\n\n", false),
-        (b"ffffffffffffffff\r\n", false),
-        (b"10000000000000000\r\n", false),
-        (b"+5\r\nhello\r\n0\r\n\r\n", false),
         (b"-5\r\nhello\r\n0\r\n\r\n", false),
         (b"0x5\r\nhello\r\n0\r\n\r\n", false),
         (b" 5\r\nhello\r\n0\r\n\r\n", false),
         (b"5;ext=\"a\rb\"\r\nhello\r\n0\r\n\r\n", false),
         (b"5;ext=1\r\nhello\r\n0\r\n\r\nPIPELINED", true),
         (b"0\r\n\r\nGET /smuggled HTTP/1.1\r\nHost: evil\r\n\r\n", true),
-    ];
+    ]);
     let sc = seed_corpus();
     let seeds = oracle_mode_seeds(sc);
     let uri_c: &[(&[u8], bool)] = &[
@@ -256,14 +240,14 @@ fn run_sec_diff_with_stride(trunc_stride: usize) -> SecDiffReport {
         record_capped(&mut r.fails[12], usize::MAX, || format!("STATIC-PROTO {e}"));
     }
     (r.totals[0], r.fails[0], r.totals[3], r.fails[3]) =
-        sweep_msg::<RequestOracle>(h, req_c, &[h, b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", b"POST /api HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\n"], trunc_stride, &mut r);
+        sweep_msg::<RequestOracle>(h, &req_c, &[h, b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", b"POST /api HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\n"], trunc_stride, &mut r);
     (r.totals[1], r.fails[1], r.totals[4], r.fails[4]) =
         sweep_msg::<ResponseOracle>(RESP_SAMPLE, resp_c, &[RESP_SAMPLE, b"HTTP/1.1 204 No Content\r\n\r\n", b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"], trunc_stride, &mut r);
     println!(
         "strict-req-truncations total={} mismatches={}\nreq-hand-cases mismatches={}/{}\nstrict-resp-truncations total={} mismatches={}\nresp-hand-cases mismatches={}/{}",
         r.totals[0], r.fails[0], r.fails[3], r.totals[3], r.totals[1], r.fails[1], r.fails[4], r.totals[4]
     );
-    r.totals[2] = sweep_verdict(CHUNKED_SAMPLE, chk_c, trunc_stride, ("CHUNKED", "SECURE-CHUNKED-VERDICT"), verify_chunked_parity_verdict, &mut r.fails[9]);
+    r.totals[2] = sweep_verdict(CHUNKED_SAMPLE, &chk_c, trunc_stride, ("CHUNKED", "SECURE-CHUNKED-VERDICT"), verify_chunked_parity_verdict, &mut r.fails[9]);
     r.totals[10] = sweep_verdict(URI_SAMPLE, uri_c, trunc_stride, ("URI", "SECURE-URI-VERDICT"), verify_uri_invariants_verdict, &mut r.fails[15]);
     for (ti, fi, mode_idx, sample, cases, tag) in [
         (5usize, 10usize, 5usize, RANGE_SAMPLE, seeds[5], "RANGE"),
@@ -327,27 +311,12 @@ fn run_sec_diff_with_stride(trunc_stride: usize) -> SecDiffReport {
         fail_if(13, g.record(1, 21) != Err(CodecError::ExpansionRatioExceeded) || g.latched_error() != Some(CodecError::ExpansionRatioExceeded), "DECOMP-GUARD-RATIO-FAILED");
         g.reset();
         fail_if(13, g.record(200, 129) != Err(CodecError::DecompressedTooLarge) || g.latched_error() != Some(CodecError::DecompressedTooLarge), "DECOMP-GUARD-CEILING-FAILED");
+        let bomb_guard = DecompressionGuardConfig::new().with_max_output_bytes(512).with_max_expansion_ratio(5).with_ratio_grace_bytes(32);
         let (bomb_plain, mut gz_wire) = (vec![b'A'; 4096], vec![0u8; 512]);
         if let Ok(p) = GzipEncoder::new().process(&bomb_plain, &mut gz_wire, true) {
             gz_wire.truncate(p.produced);
-            let mut bdec = BoundedDecoder::new(GzipDecoder::new(), DecompressionGuardConfig::new().with_max_output_bytes(512).with_max_expansion_ratio(5).with_ratio_grace_bytes(32));
-            let (mut out, mut pos, mut rejected) = ([0u8; 256], 0usize, false);
-            for _ in 0..32 {
-                match bdec.process(&gz_wire[pos..], &mut out, true) {
-                    Ok(step) => {
-                        pos += step.consumed;
-                        if step.finished {
-                            break;
-                        }
-                    }
-                    Err(CodecError::ExpansionRatioExceeded | CodecError::DecompressedTooLarge) => {
-                        rejected = true;
-                        break;
-                    }
-                    Err(_) => break,
-                }
-            }
-            fail_if(13, !rejected, "DECOMP-GUARD-GZIP-BOMB-ACCEPTED");
+            let mut bdec = BoundedDecoder::new(GzipDecoder::new(), bomb_guard);
+            fail_if(13, !rejects_decompression_bomb(&mut bdec, &gz_wire, 32), "DECOMP-GUARD-GZIP-BOMB-ACCEPTED");
         }
         {
             use marbhttp_body::codec::{ContentEncodingDecoder, ZstdDecoder};
@@ -359,47 +328,15 @@ fn run_sec_diff_with_stride(trunc_stride: usize) -> SecDiffReport {
             use std::time::Duration;
             fail_if(13, ContentEncodingDecoder::from_header_with_max_depth(b"gzip, deflate, gzip", 2).err() != Some(CodecError::EncodingDepthExceeded), "CE-DECODER-MAX-DEPTH-BYPASSED");
             fail_if(13, ContentEncodingDecoder::from_header_with_max_depth(b"br", 4).is_ok(), "CE-DECODER-UNSUPPORTED-ACCEPTED");
-            let bomb_guard = DecompressionGuardConfig::new().with_max_output_bytes(512).with_max_expansion_ratio(5).with_ratio_grace_bytes(32);
             let mut ce_bomb = ContentEncodingDecoder::from_header_guarded(b"gzip", 2, bomb_guard).expect("guarded ce");
-            let (mut out, mut pos, mut ce_rejected) = ([0u8; 256], 0usize, false);
-            for _ in 0..32 {
-                match ce_bomb.process(&gz_wire[pos..], &mut out, true) {
-                    Ok(step) => {
-                        pos += step.consumed;
-                        if step.finished {
-                            break;
-                        }
-                    }
-                    Err(CodecError::ExpansionRatioExceeded | CodecError::DecompressedTooLarge) => {
-                        ce_rejected = true;
-                        break;
-                    }
-                    Err(_) => break,
-                }
-            }
-            fail_if(13, !ce_rejected, "CE-DECODER-GUARDED-BOMB-ACCEPTED");
+            fail_if(13, !rejects_decompression_bomb(&mut ce_bomb, &gz_wire, 32), "CE-DECODER-GUARDED-BOMB-ACCEPTED");
             let zstd_bomb = bench::zstd_fixtures::rle_frame(b'A', 8192, false);
             let zstd_big_win = bench::zstd_fixtures::oversized_window_frame(14);
-            let run_bomb_check = |codec: &mut dyn marbhttp_body::codec::StreamCodec, wire: &[u8]| -> bool {
-                let (mut obuf, mut p) = ([0u8; 256], 0usize);
-                for _ in 0..64 {
-                    match codec.process(&wire[p..], &mut obuf, true) {
-                        Ok(step) => {
-                            p += step.consumed;
-                            if step.finished {
-                                return false;
-                            }
-                        }
-                        Err(CodecError::ExpansionRatioExceeded | CodecError::DecompressedTooLarge) => return true,
-                        Err(_) => return false,
-                    }
-                }
-                false
-            };
             let mut z_bounded = BoundedDecoder::new(ZstdDecoder::new(), bomb_guard);
-            fail_if(13, !run_bomb_check(&mut z_bounded, &zstd_bomb), "DECOMP-GUARD-ZSTD-BOMB-ACCEPTED");
+            fail_if(13, !rejects_decompression_bomb(&mut z_bounded, &zstd_bomb, 64), "DECOMP-GUARD-ZSTD-BOMB-ACCEPTED");
             let mut z_ce_bomb = ContentEncodingDecoder::from_header_guarded_with_max_zstd_window(b"zstd", 2, bomb_guard, 128 * 1024).expect("guarded zstd ce");
-            fail_if(13, !run_bomb_check(&mut z_ce_bomb, &zstd_bomb), "CE-DECODER-ZSTD-BOMB-ACCEPTED");
+            fail_if(13, !rejects_decompression_bomb(&mut z_ce_bomb, &zstd_bomb, 64), "CE-DECODER-ZSTD-BOMB-ACCEPTED");
+            let mut out = [0u8; 256];
             let mut z_sec_bomb_out = Vec::new();
             let z_sec_bomb_res = SecureDecompressionConfig::new().with_limits(bomb_guard).zstd_reader(Cursor::new(&zstd_bomb)).read_to_end(&mut z_sec_bomb_out);
             fail_if(13, z_sec_bomb_res.is_ok(), "SECURE-ZSTD-READER-BOMB-ACCEPTED");
