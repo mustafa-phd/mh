@@ -407,29 +407,25 @@ impl DecCache {
     }
 
     #[inline(always)]
-    fn slot_headers(&self, slot: &BlockSlot, len: usize) -> &[SpanHeader] {
+    fn slab_slice<'a, T>(&'a self, slot: &BlockSlot, len: usize, mru: &'a [T; BLOCK_HDR_MAX], rest: impl FnOnce(&'a DecCacheRest) -> &'a [T]) -> &'a [T] {
         let sid = slot.slab_id as usize;
-        if sid == 0 {
-            &self.mru_headers[..len]
-        } else if let Some(r) = self.arena.rest.as_deref() {
+        if sid != 0
+            && let Some(r) = self.arena.rest.as_deref()
+        {
             let base = (sid - 1) * BLOCK_HDR_MAX;
-            &r.headers[base..base + len]
-        } else {
-            &self.mru_headers[..len]
+            return &rest(r)[base..base + len];
         }
+        &mru[..len]
+    }
+
+    #[inline(always)]
+    fn slot_headers(&self, slot: &BlockSlot, len: usize) -> &[SpanHeader] {
+        self.slab_slice(slot, len, &self.mru_headers, |r| &r.headers)
     }
 
     #[inline(always)]
     fn slot_hdr_meta(&self, slot: &BlockSlot, len: usize) -> &[DecHdrMeta] {
-        let sid = slot.slab_id as usize;
-        if sid == 0 {
-            &self.mru_hdr_meta[..len]
-        } else if let Some(r) = self.arena.rest.as_deref() {
-            let base = (sid - 1) * BLOCK_HDR_MAX;
-            &r.hdr_meta[base..base + len]
-        } else {
-            &self.mru_hdr_meta[..len]
-        }
+        self.slab_slice(slot, len, &self.mru_hdr_meta, |r| &r.hdr_meta)
     }
 
     #[inline(always)]
@@ -890,7 +886,7 @@ impl HpackDecoder {
                 let hl = slot.hdr_len as usize;
                 let k = hl - 1;
                 let vstart = slot.tail_vstart as usize;
-                if let Some(parts) = scratch.block.inline_parts_mut() {
+                if let Some(parts) = scratch.block.try_inline_parts_mut() {
                     let Some((vlen, vf)) = Self::decode_str_inline(raw_v, v_huff, HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_PCHAR, parts.buf, vstart)? else {
                         scratch.clear();
                         return Ok(false);
