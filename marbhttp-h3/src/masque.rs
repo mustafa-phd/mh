@@ -770,6 +770,16 @@ pub enum IpPacketError {
     InvalidChecksum,
     #[doc = "IPv4 TTL or IPv6 Hop Limit was `<= 1` and cannot be forwarded."]
     TtlExpired,
+    #[doc = "Output [`ByteSink`] did not have enough capacity to write the IP/ICMP packet."]
+    BufferTooSmall,
+    #[doc = "Packet was not an ICMPv4 or ICMPv6 error message."]
+    NotIcmpError,
+    #[doc = "ICMPv4 or ICMPv6 16-bit one's-complement checksum was invalid."]
+    InvalidIcmpChecksum,
+    #[doc = "Embedded invoking IP packet inside an ICMP error was malformed or mismatched the outer IP version."]
+    InvalidInvokingPacket,
+    #[doc = "Embedded invoking IP packet failed outer-destination, assigned-address, or route-authorization anti-spoofing checks."]
+    SpoofedInvokingPacket,
 }
 impl core::fmt::Display for IpPacketError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -780,21 +790,315 @@ impl core::fmt::Display for IpPacketError {
             Self::LengthMismatch => "IP packet length mismatch",
             Self::InvalidChecksum => "invalid IPv4 header checksum",
             Self::TtlExpired => "IP packet TTL/Hop Limit expired",
+            Self::BufferTooSmall => "output buffer too small",
+            Self::NotIcmpError => "packet is not an ICMPv4 or ICMPv6 error message",
+            Self::InvalidIcmpChecksum => "invalid ICMPv4 or ICMPv6 checksum",
+            Self::InvalidInvokingPacket => "malformed or mismatched invoking IP packet in ICMP error",
+            Self::SpoofedInvokingPacket => "invoking IP packet failed anti-spoofing validation",
         })
     }
 }
 impl core::error::Error for IpPacketError {}
 
+#[doc = "IPv4 Protocol number for ICMPv4 (`1`, RFC 792)."]
+pub const IP_PROTOCOL_ICMPV4: u8 = 1;
+#[doc = "IPv6 Next Header number for ICMPv6 (`58`, RFC 4443)."]
+pub const IP_PROTOCOL_ICMPV6: u8 = 58;
+#[doc = "ICMPv4 Destination Unreachable message type (`3`, RFC 792)."]
+pub const ICMPV4_TYPE_DEST_UNREACHABLE: u8 = 3;
+#[doc = "ICMPv4 Destination Unreachable code for Fragmentation Needed and DF Set (`4`, RFC 792 / RFC 1191)."]
+pub const ICMPV4_CODE_FRAGMENTATION_NEEDED: u8 = 4;
+#[doc = "ICMPv4 Time Exceeded message type (`11`, RFC 792)."]
+pub const ICMPV4_TYPE_TIME_EXCEEDED: u8 = 11;
+#[doc = "ICMPv6 Destination Unreachable message type (`1`, RFC 4443)."]
+pub const ICMPV6_TYPE_DEST_UNREACHABLE: u8 = 1;
+#[doc = "ICMPv6 Packet Too Big message type (`2`, RFC 4443)."]
+pub const ICMPV6_TYPE_PACKET_TOO_BIG: u8 = 2;
+#[doc = "ICMPv6 Time Exceeded message type (`3`, RFC 4443)."]
+pub const ICMPV6_TYPE_TIME_EXCEEDED: u8 = 3;
+#[doc = "Maximum total IPv4 packet length for a generated ICMPv4 error message (`576` bytes, RFC 1812 §4.3.2.3)."]
+pub const ICMPV4_MAX_PACKET_LEN: usize = 576;
+#[doc = "Maximum total IPv6 packet length for a generated ICMPv6 error message (`1280` bytes, RFC 4443 §2.4)."]
+pub const ICMPV6_MAX_PACKET_LEN: usize = 1280;
+
 #[inline]
-fn verify_ipv4_checksum(header: &[u8]) -> bool {
-    let mut sum = 0u32;
-    let (chunks, _) = header.as_chunks::<2>();
+fn ones_complement_sum(mut sum: u32, data: &[u8]) -> u32 {
+    let (chunks, rem) = data.as_chunks::<2>();
     for &c in chunks {
         sum += u16::from_be_bytes(c) as u32;
     }
+    if let Some(&last) = rem.first() {
+        sum += (last as u32) << 8;
+    }
+    sum
+}
+#[inline]
+const fn fold_ones_complement(mut sum: u32) -> u16 {
     sum = (sum & 0xffff) + (sum >> 16);
     sum = (sum & 0xffff) + (sum >> 16);
-    (sum as u16) == 0xffff
+    !(sum as u16)
+}
+#[doc = "Computes the RFC 1071 16-bit one's-complement internet checksum over `data` (used by IPv4 headers and ICMPv4 messages)."]
+#[inline]
+pub fn ipv4_checksum(data: &[u8]) -> u16 {
+    fold_ones_complement(ones_complement_sum(0, data))
+}
+#[doc = "Computes the RFC 4443 §2.3 / RFC 8200 §8.1 ICMPv6 checksum over the IPv6 pseudo-header (`src`, `dst`, `icmpv6_packet.len()`, `58`) and `icmpv6_packet`."]
+#[inline]
+pub fn icmpv6_checksum(src: Ipv6Addr, dst: Ipv6Addr, icmpv6_packet: &[u8]) -> u16 {
+    let mut sum = ones_complement_sum(0, &src.octets());
+    sum = ones_complement_sum(sum, &dst.octets());
+    let len_be = (icmpv6_packet.len() as u32).to_be_bytes();
+    sum = ones_complement_sum(sum, &len_be);
+    sum += IP_PROTOCOL_ICMPV6 as u32;
+    sum = ones_complement_sum(sum, icmpv6_packet);
+    fold_ones_complement(sum)
+}
+#[inline]
+fn verify_ipv4_checksum(header: &[u8]) -> bool {
+    ipv4_checksum(header) == 0
+}
+
+/// RFC 792 / RFC 1191 / RFC 9484 ICMPv4 error message parameters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Icmpv4Error {
+    #[doc = "Destination Unreachable (Type `3`, caller-supplied `code`, e.g. `0` Net, `1` Host, `3` Port, `13` Admin Prohibited)."]
+    DestinationUnreachable {
+        #[doc = "ICMPv4 Destination Unreachable code."]
+        code: u8,
+    },
+    #[doc = "Fragmentation Needed and DF Set (Type `3`, Code `4`) carrying the RFC 1191 `next_hop_mtu`."]
+    FragmentationNeeded {
+        #[doc = "Next-hop path MTU in bytes."]
+        next_hop_mtu: u16,
+    },
+    #[doc = "Time Exceeded (Type `11`, `code = 0` for TTL exceeded in transit)."]
+    TimeExceeded {
+        #[doc = "ICMPv4 Time Exceeded code (`0` for TTL exceeded in transit)."]
+        code: u8,
+    },
+}
+impl Icmpv4Error {
+    #[inline]
+    const fn header_fields(self) -> (u8, u8, [u8; 4]) {
+        match self {
+            Self::DestinationUnreachable { code } => (ICMPV4_TYPE_DEST_UNREACHABLE, code, [0, 0, 0, 0]),
+            Self::FragmentationNeeded { next_hop_mtu } => {
+                let mtu = next_hop_mtu.to_be_bytes();
+                (ICMPV4_TYPE_DEST_UNREACHABLE, ICMPV4_CODE_FRAGMENTATION_NEEDED, [0, 0, mtu[0], mtu[1]])
+            }
+            Self::TimeExceeded { code } => (ICMPV4_TYPE_TIME_EXCEEDED, code, [0, 0, 0, 0]),
+        }
+    }
+}
+
+/// RFC 4443 / RFC 9484 ICMPv6 error message parameters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Icmpv6Error {
+    #[doc = "Destination Unreachable (Type `1`, caller-supplied `code`, e.g. `0` No Route, `1` Admin Prohibited, `3` Address, `4` Port)."]
+    DestinationUnreachable {
+        #[doc = "ICMPv6 Destination Unreachable code."]
+        code: u8,
+    },
+    #[doc = "Packet Too Big (Type `2`, Code `0`) carrying the 32-bit next-hop `mtu`."]
+    PacketTooBig {
+        #[doc = "Next-hop link MTU in bytes."]
+        mtu: u32,
+    },
+    #[doc = "Time Exceeded (Type `3`, `code = 0` for Hop Limit exceeded in transit)."]
+    TimeExceeded {
+        #[doc = "ICMPv6 Time Exceeded code (`0` for Hop Limit exceeded in transit)."]
+        code: u8,
+    },
+}
+impl Icmpv6Error {
+    #[inline]
+    const fn header_fields(self) -> (u8, u8, [u8; 4]) {
+        match self {
+            Self::DestinationUnreachable { code } => (ICMPV6_TYPE_DEST_UNREACHABLE, code, [0, 0, 0, 0]),
+            Self::PacketTooBig { mtu } => (ICMPV6_TYPE_PACKET_TOO_BIG, 0, mtu.to_be_bytes()),
+            Self::TimeExceeded { code } => (ICMPV6_TYPE_TIME_EXCEEDED, code, [0, 0, 0, 0]),
+        }
+    }
+}
+
+#[inline(never)]
+fn build_icmpv4_error_dyn(src: Ipv4Addr, invoking_packet: &[u8], error: Icmpv4Error, out: &mut dyn ByteSink) -> Result<usize, IpPacketError> {
+    let info = validate_ip_packet(invoking_packet)?;
+    let IpAddr::V4(dst) = info.src else {
+        return Err(IpPacketError::UnsupportedVersion);
+    };
+    let embedded = &invoking_packet[..invoking_packet.len().min(ICMPV4_MAX_PACKET_LEN - 28)];
+    let total_len = 28 + embedded.len();
+    let mut ip_hdr = [0u8; 20];
+    ip_hdr[0] = 0x45;
+    ip_hdr[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    ip_hdr[8] = 64;
+    ip_hdr[9] = IP_PROTOCOL_ICMPV4;
+    ip_hdr[12..16].copy_from_slice(&src.octets());
+    ip_hdr[16..20].copy_from_slice(&dst.octets());
+    let ip_csum = ipv4_checksum(&ip_hdr);
+    ip_hdr[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+    let (icmp_type, icmp_code, rest) = error.header_fields();
+    let mut icmp_hdr = [icmp_type, icmp_code, 0, 0, rest[0], rest[1], rest[2], rest[3]];
+    let icmp_sum = ones_complement_sum(ones_complement_sum(0, &icmp_hdr), embedded);
+    icmp_hdr[2..4].copy_from_slice(&fold_ones_complement(icmp_sum).to_be_bytes());
+    let start = out.len();
+    if out.try_extend_from_slice(&ip_hdr).is_err() || out.try_extend_from_slice(&icmp_hdr).is_err() || out.try_extend_from_slice(embedded).is_err() {
+        out.truncate(start);
+        return Err(IpPacketError::BufferTooSmall);
+    }
+    Ok(total_len)
+}
+#[doc = "Builds a complete RFC 792 / RFC 9484 IPv4 + ICMPv4 error packet addressed to `invoking_packet`'s source IP with accurate RFC 1071 IPv4 and ICMPv4 checksums, capped at 576 bytes total."]
+#[inline(always)]
+pub fn build_icmpv4_error<S: ByteSink + ?Sized>(src: Ipv4Addr, invoking_packet: &[u8], error: Icmpv4Error, out: &mut S) -> Result<usize, IpPacketError> {
+    build_icmpv4_error_dyn(src, invoking_packet, error, &mut as_dyn_sink(out))
+}
+#[doc = "Builds an ICMPv4 Time Exceeded (Type `11`, Code `0`: TTL exceeded in transit) packet for `invoking_packet`."]
+#[inline(always)]
+pub fn build_icmpv4_time_exceeded<S: ByteSink + ?Sized>(src: Ipv4Addr, invoking_packet: &[u8], out: &mut S) -> Result<usize, IpPacketError> {
+    build_icmpv4_error(src, invoking_packet, Icmpv4Error::TimeExceeded { code: 0 }, out)
+}
+#[doc = "Builds an ICMPv4 Fragmentation Needed (Type `3`, Code `4`) packet advertising `next_hop_mtu` for `invoking_packet`."]
+#[inline(always)]
+pub fn build_icmpv4_fragmentation_needed<S: ByteSink + ?Sized>(src: Ipv4Addr, invoking_packet: &[u8], next_hop_mtu: u16, out: &mut S) -> Result<usize, IpPacketError> {
+    build_icmpv4_error(src, invoking_packet, Icmpv4Error::FragmentationNeeded { next_hop_mtu }, out)
+}
+#[doc = "Builds an ICMPv4 Destination Unreachable (Type `3`, `code`) packet for `invoking_packet`."]
+#[inline(always)]
+pub fn build_icmpv4_dest_unreachable<S: ByteSink + ?Sized>(src: Ipv4Addr, invoking_packet: &[u8], code: u8, out: &mut S) -> Result<usize, IpPacketError> {
+    build_icmpv4_error(src, invoking_packet, Icmpv4Error::DestinationUnreachable { code }, out)
+}
+
+#[inline(never)]
+fn build_icmpv6_error_dyn(src: Ipv6Addr, invoking_packet: &[u8], error: Icmpv6Error, out: &mut dyn ByteSink) -> Result<usize, IpPacketError> {
+    let info = validate_ip_packet(invoking_packet)?;
+    let IpAddr::V6(dst) = info.src else {
+        return Err(IpPacketError::UnsupportedVersion);
+    };
+    let embedded = &invoking_packet[..invoking_packet.len().min(ICMPV6_MAX_PACKET_LEN - 48)];
+    let payload_len = 8 + embedded.len();
+    let total_len = 40 + payload_len;
+    let mut ip_hdr = [0u8; 40];
+    ip_hdr[0] = 0x60;
+    ip_hdr[4..6].copy_from_slice(&(payload_len as u16).to_be_bytes());
+    ip_hdr[6] = IP_PROTOCOL_ICMPV6;
+    ip_hdr[7] = 64;
+    ip_hdr[8..24].copy_from_slice(&src.octets());
+    ip_hdr[24..40].copy_from_slice(&dst.octets());
+    let (icmp_type, icmp_code, rest) = error.header_fields();
+    let mut icmp_hdr = [icmp_type, icmp_code, 0, 0, rest[0], rest[1], rest[2], rest[3]];
+    let mut sum = ones_complement_sum(0, &src.octets());
+    sum = ones_complement_sum(sum, &dst.octets());
+    sum = ones_complement_sum(sum, &(payload_len as u32).to_be_bytes());
+    sum += IP_PROTOCOL_ICMPV6 as u32;
+    sum = ones_complement_sum(sum, &icmp_hdr);
+    sum = ones_complement_sum(sum, embedded);
+    icmp_hdr[2..4].copy_from_slice(&fold_ones_complement(sum).to_be_bytes());
+    let start = out.len();
+    if out.try_extend_from_slice(&ip_hdr).is_err() || out.try_extend_from_slice(&icmp_hdr).is_err() || out.try_extend_from_slice(embedded).is_err() {
+        out.truncate(start);
+        return Err(IpPacketError::BufferTooSmall);
+    }
+    Ok(total_len)
+}
+#[doc = "Builds a complete RFC 4443 / RFC 9484 IPv6 + ICMPv6 error packet addressed to `invoking_packet`'s source IP with accurate IPv6 pseudo-header checksum, capped at 1280 bytes total."]
+#[inline(always)]
+pub fn build_icmpv6_error<S: ByteSink + ?Sized>(src: Ipv6Addr, invoking_packet: &[u8], error: Icmpv6Error, out: &mut S) -> Result<usize, IpPacketError> {
+    build_icmpv6_error_dyn(src, invoking_packet, error, &mut as_dyn_sink(out))
+}
+#[doc = "Builds an ICMPv6 Time Exceeded (Type `3`, Code `0`: Hop Limit exceeded in transit) packet for `invoking_packet`."]
+#[inline(always)]
+pub fn build_icmpv6_time_exceeded<S: ByteSink + ?Sized>(src: Ipv6Addr, invoking_packet: &[u8], out: &mut S) -> Result<usize, IpPacketError> {
+    build_icmpv6_error(src, invoking_packet, Icmpv6Error::TimeExceeded { code: 0 }, out)
+}
+#[doc = "Builds an ICMPv6 Packet Too Big (Type `2`, Code `0`) packet advertising `mtu` for `invoking_packet`."]
+#[inline(always)]
+pub fn build_icmpv6_packet_too_big<S: ByteSink + ?Sized>(src: Ipv6Addr, invoking_packet: &[u8], mtu: u32, out: &mut S) -> Result<usize, IpPacketError> {
+    build_icmpv6_error(src, invoking_packet, Icmpv6Error::PacketTooBig { mtu }, out)
+}
+#[doc = "Builds an ICMPv6 Destination Unreachable (Type `1`, `code`) packet for `invoking_packet`."]
+#[inline(always)]
+pub fn build_icmpv6_dest_unreachable<S: ByteSink + ?Sized>(src: Ipv6Addr, invoking_packet: &[u8], code: u8, out: &mut S) -> Result<usize, IpPacketError> {
+    build_icmpv6_error(src, invoking_packet, Icmpv6Error::DestinationUnreachable { code }, out)
+}
+
+/// Validated metadata extracted from an ICMPv4 or ICMPv6 error packet and its embedded invoking IP header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct IcmpErrorInfo {
+    #[doc = "IP version (`4` for ICMPv4, `6` for ICMPv6)."]
+    pub version: u8,
+    #[doc = "ICMPv4 or ICMPv6 error type."]
+    pub icmp_type: u8,
+    #[doc = "ICMPv4 or ICMPv6 error code."]
+    pub icmp_code: u8,
+    #[doc = "Four-byte ICMP rest-of-header field (e.g. next-hop MTU)."]
+    pub rest_of_header: [u8; 4],
+    #[doc = "Validated outer IP header metadata."]
+    pub outer: IpPacketInfo,
+    #[doc = "Validated embedded invoking IP header metadata (note: `total_len` reflects the invoking header's declared length, which may exceed `invoking_len`)."]
+    pub invoking: IpPacketInfo,
+    #[doc = "Number of embedded invoking packet bytes actually present in the ICMP error payload."]
+    pub invoking_len: usize,
+}
+
+fn parse_invoking_ip_header(expected_version: u8, embedded: &[u8]) -> Result<IpPacketInfo, IpPacketError> {
+    let &v_ihl = embedded.first().ok_or(IpPacketError::InvalidInvokingPacket)?;
+    bail_if!((v_ihl >> 4) != expected_version, IpPacketError::InvalidInvokingPacket);
+    if expected_version == 4 {
+        bail_if!(embedded.len() < 20, IpPacketError::InvalidInvokingPacket);
+        let ihl = (v_ihl & 0x0f) as usize;
+        let header_len = ihl * 4;
+        bail_if!(ihl < 5 || header_len > embedded.len(), IpPacketError::InvalidInvokingPacket);
+        let total_len = u16::from_be_bytes([embedded[2], embedded[3]]) as usize;
+        bail_if!(total_len < header_len || !verify_ipv4_checksum(&embedded[..header_len]), IpPacketError::InvalidInvokingPacket);
+        let src = IpAddr::V4(Ipv4Addr::new(embedded[12], embedded[13], embedded[14], embedded[15]));
+        let dst = IpAddr::V4(Ipv4Addr::new(embedded[16], embedded[17], embedded[18], embedded[19]));
+        Ok(IpPacketInfo { version: 4, header_len, total_len, src, dst, ip_protocol: embedded[9], ttl: embedded[8] })
+    } else {
+        bail_if!(embedded.len() < 40, IpPacketError::InvalidInvokingPacket);
+        let total_len = 40 + u16::from_be_bytes([embedded[4], embedded[5]]) as usize;
+        let (Some(src), Some(dst)) = (embedded[8..24].first_chunk::<16>(), embedded[24..40].first_chunk::<16>()) else {
+            return Err(IpPacketError::InvalidInvokingPacket);
+        };
+        Ok(IpPacketInfo { version: 6, header_len: 40, total_len, src: IpAddr::V6(Ipv6Addr::from(*src)), dst: IpAddr::V6(Ipv6Addr::from(*dst)), ip_protocol: embedded[6], ttl: embedded[7] })
+    }
+}
+
+#[doc = "Validates an ICMPv4 or ICMPv6 error packet (outer IP header, ICMP checksum, ICMP error type, and embedded invoking IP header) in a single zero-allocation pass."]
+pub fn parse_icmp_error_packet(packet: &[u8]) -> Result<IcmpErrorInfo, IpPacketError> {
+    let outer = validate_ip_packet(packet)?;
+    let icmp = &packet[outer.header_len..];
+    let Some((&hdr, embedded)) = icmp.split_first_chunk::<8>() else {
+        return Err(IpPacketError::NotIcmpError);
+    };
+    let (icmp_type, icmp_code, rest_of_header) = (hdr[0], hdr[1], [hdr[4], hdr[5], hdr[6], hdr[7]]);
+    match (outer.version, outer.ip_protocol) {
+        (4, IP_PROTOCOL_ICMPV4) => {
+            bail_if!(!matches!(icmp_type, 3 | 4 | 5 | 11 | 12), IpPacketError::NotIcmpError);
+            bail_if!(ipv4_checksum(icmp) != 0, IpPacketError::InvalidIcmpChecksum);
+        }
+        (6, IP_PROTOCOL_ICMPV6) => {
+            bail_if!(icmp_type >= 128, IpPacketError::NotIcmpError);
+            let (IpAddr::V6(src), IpAddr::V6(dst)) = (outer.src, outer.dst) else {
+                return Err(IpPacketError::UnsupportedVersion);
+            };
+            bail_if!(icmpv6_checksum(src, dst, icmp) != 0, IpPacketError::InvalidIcmpChecksum);
+        }
+        _ => return Err(IpPacketError::NotIcmpError),
+    }
+    let invoking = parse_invoking_ip_header(outer.version, embedded)?;
+    Ok(IcmpErrorInfo { version: outer.version, icmp_type, icmp_code, rest_of_header, outer, invoking, invoking_len: embedded.len() })
+}
+
+#[doc = "Validates a tunneled ICMPv4/ICMPv6 error packet for a CONNECT-IP client per RFC 9484 §6/§9, verifying outer/invoking consistency (`outer.dst == invoking.src`), assigned client IP ownership, and (when non-empty) advertised route authorization to block cross-client ICMP spoofing."]
+pub fn validate_tunneled_icmp_error(packet: &[u8], assigned_addresses: &[AssignedAddress], allowed_routes: &[IpAddressRange]) -> Result<IcmpErrorInfo, IpPacketError> {
+    let info = parse_icmp_error_packet(packet)?;
+    bail_if!(info.outer.dst != info.invoking.src, IpPacketError::SpoofedInvokingPacket);
+    bail_if!(!assigned_addresses.iter().any(|a| a.contains(info.invoking.src)), IpPacketError::SpoofedInvokingPacket);
+    bail_if!(!allowed_routes.is_empty() && !allowed_routes.iter().any(|r| r.matches(info.invoking.dst, info.invoking.ip_protocol)), IpPacketError::SpoofedInvokingPacket);
+    Ok(info)
 }
 
 #[doc = "Validates an encapsulated IPv4 or IPv6 packet in a single O(1), allocation-free pass per RFC 9484 §6."]
