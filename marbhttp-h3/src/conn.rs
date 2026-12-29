@@ -667,10 +667,6 @@ impl H3Connection {
         enc
     }
     #[inline(always)]
-    fn is_encoder_static_only(&self) -> bool {
-        self.encoder.as_deref().is_none_or(QpackEncoder::is_static_only)
-    }
-    #[inline(always)]
     pub(crate) fn transport_bidi(&self) -> Option<&crate::conn_state::TransportBidiState> {
         self.streams.transport()
     }
@@ -2488,31 +2484,40 @@ impl H3Connection {
             return Ok(None);
         }
         let (is_client_req, req_m, _) = self.prepare_outbound_ctx(stream_id, false, false)?;
-        if let Some((wire, checked)) = enc.try_encode_framed_static_cached_slice(headers, 0, |meta| {
-            OutboundVal::check_cached_raw(meta, &self.config.header_security, self.peer_settings.max_field_section_size, req_m, headers.len(), (false, is_client_req, track_prio), (body_len, fin, true))
-        })? {
-            if wire.len() > dst.len() || (merge_prio && checked.merged_prio.is_some()) {
-                return Ok(None);
-            }
-            let wlen = wire.len();
-            marbhttp_header_secure::binary_http::copy_short_inline(&mut dst[..wlen], wire);
-            self.apply_outbound_post_state(stream_id, checked, false, fin);
-            return Ok(Some(wlen));
+        let Some((wire, meta)) = enc.try_encode_framed_static_cached_slice(headers, 0) else {
+            return Ok(None);
+        };
+        let wlen = wire.len();
+        if wlen > dst.len() {
+            return Ok(None);
         }
-        Ok(None)
+        let Some(checked) = OutboundVal::check_cached_raw(meta, &self.config.header_security, self.peer_settings.max_field_section_size, req_m, headers.len(), (false, is_client_req, track_prio), (body_len, fin, true))?
+        else {
+            return Ok(None);
+        };
+        if merge_prio && checked.merged_prio.is_some() {
+            return Ok(None);
+        }
+        marbhttp_header_secure::binary_http::copy_short_inline(&mut dst[..wlen], wire);
+        self.apply_outbound_post_state(stream_id, checked, false, fin);
+        Ok(Some(wlen))
     }
     #[inline(always)]
-    fn encode_headers_fused_inner<const STATIC: bool>(
+    fn encode_headers_fused(
         &mut self, stream_id: u64, headers: &[(&[u8], &[u8])], sens_mask: u32, (is_trailers, body_len, fin, track_prio): (bool, usize, bool, bool), out: &mut dyn ByteSink,
         mut encoder_stream_out: Option<&mut dyn ByteSink>,
     ) -> OutboundHdrResult {
         let (is_client_req, req_m, base_prio) = self.prepare_outbound_ctx(stream_id, is_trailers, track_prio)?;
         let (cfg, peer, seed, cap) = (&self.config, self.peer_settings, self.streams.hash_seed(), self.metadata_cap());
         let enc = self.encoder.get_or_insert_with(|| Self::alloc_encoder_box(cfg, peer, seed, cap));
-        if STATIC {
-            if let Some((written, checked)) = enc.try_encode_framed_static_cached(headers, sens_mask, out, |meta| {
-                OutboundVal::check_cached_raw(meta, &self.config.header_security, self.peer_settings.max_field_section_size, req_m, headers.len(), (is_trailers, is_client_req, track_prio), (body_len, fin, true))
-            })? {
+        let is_static = enc.is_static_only();
+        if is_static {
+            if let Some((wire, meta)) = enc.try_encode_framed_static_cached_slice(headers, sens_mask)
+                && let Some(checked) =
+                    OutboundVal::check_cached_raw(meta, &self.config.header_security, self.peer_settings.max_field_section_size, req_m, headers.len(), (is_trailers, is_client_req, track_prio), (body_len, fin, true))?
+            {
+                let written = wire.len();
+                out.try_extend_from_slice(wire).map_err(H3Error::from)?;
                 self.apply_outbound_post_state(stream_id, checked, is_trailers, fin);
                 return Ok((written, checked.expected_body, checked.is_info, checked.merged_prio));
             }
@@ -2525,7 +2530,7 @@ impl H3Connection {
             return Ok((written, checked.expected_body, checked.is_info, checked.merged_prio));
         }
         let mut val = Self::make_outbound_val(&self.config.header_security, self.peer_settings.max_field_section_size, req_m, base_prio, headers.len(), (is_trailers, is_client_req, track_prio), (body_len, fin, true));
-        let encoded = if STATIC {
+        let encoded = if is_static {
             enc.encode_framed_static_fused_miss(headers, sens_mask, out, encoder_stream_out.as_deref_mut(), &mut val)?
         } else {
             enc.encode_framed_dyn_fused((stream_id, sens_mask, None), headers, out, encoder_stream_out.as_deref_mut(), &mut val, |_| Ok(()))?
@@ -2546,22 +2551,6 @@ impl H3Connection {
                 enc.encode_framed_headers_with_modes(stream_id, &modes[..n], out, encoder_stream_out)
             }
         })
-    }
-    #[cold]
-    #[inline(never)]
-    fn encode_headers_dyn_cold(
-        &mut self, stream_id: u64, headers: &[(&[u8], &[u8])], sens_mask: u32, flags: (bool, usize, bool, bool), out: &mut dyn ByteSink, encoder_stream_out: Option<&mut dyn ByteSink>,
-    ) -> OutboundHdrResult {
-        self.encode_headers_fused_inner::<false>(stream_id, headers, sens_mask, flags, out, encoder_stream_out)
-    }
-    #[inline(always)]
-    fn encode_headers_fused(
-        &mut self, stream_id: u64, headers: &[(&[u8], &[u8])], sens_mask: u32, flags: (bool, usize, bool, bool), out: &mut dyn ByteSink, encoder_stream_out: Option<&mut dyn ByteSink>,
-    ) -> OutboundHdrResult {
-        if !self.is_encoder_static_only() {
-            return self.encode_headers_dyn_cold(stream_id, headers, sens_mask, flags, out, encoder_stream_out);
-        }
-        self.encode_headers_fused_inner::<true>(stream_id, headers, sens_mask, flags, out, encoder_stream_out)
     }
     #[inline(never)]
     fn encode_header_map_fast(
@@ -2955,6 +2944,41 @@ impl H3Connection {
             }
         };
         Ok((ev, consumed))
+    }
+    #[inline(always)]
+    pub(crate) fn feed_request_frame_with<'a, F: FnOnce(H3Event<'a>, &Self)>(&mut self, stream_id: u64, buf: &'a [u8], fin: bool, on_event: F) -> Result<(bool, usize), H3Error> {
+        let level = if self.lifecycle.is_one_rtt_open() {
+            bail_if!((stream_id & 0xc000_0000_0000_0003) != 0, H3Error::IdError);
+            if let Some(&c3) = buf.first_chunk::<3>()
+                && c3[0] <= 1
+                && c3[1] < 0x80
+            {
+                let (hlen, plen) = if c3[1] < 0x40 { (2usize, c3[1] as usize) } else { (3usize, (((c3[1] & 0x3f) as usize) << 8) | (c3[2] as usize)) };
+                if plen <= self.config.max_frame_payload_size {
+                    let consumed = hlen + plen;
+                    if buf.len() < consumed {
+                        return Err(H3Error::Incomplete);
+                    }
+                    let (payload, is_last) = (&buf[hlen..consumed], fin && consumed == buf.len());
+                    if c3[0] == 0 {
+                        self.handle_request_data(stream_id, payload, is_last)?;
+                        on_event(H3Event::Data { stream_id, data: payload, fin: is_last }, self);
+                        return Ok((false, consumed));
+                    }
+                    let ev = self.handle_request_headers(stream_id, payload, is_last, EncryptionLevel::OneRtt)?;
+                    let blocked = matches!(ev, H3Event::HeadersBlocked { .. });
+                    on_event(ev, self);
+                    return Ok((blocked, consumed));
+                }
+            }
+            EncryptionLevel::OneRtt
+        } else {
+            self.check_bidi_stream_slow(stream_id)?
+        };
+        let (ev, consumed) = self.feed_request_frame_slow(stream_id, buf, fin, level)?;
+        let blocked = matches!(ev, H3Event::HeadersBlocked { .. });
+        on_event(ev, self);
+        Ok((blocked, consumed))
     }
     #[doc = "Processes a single HTTP/3 frame from a client-initiated bidirectional stream (`stream_id % 4 == 0`)."]
     #[inline(always)]
@@ -3464,7 +3488,7 @@ impl<'a> OutboundVal<'a, '_> {
     fn check_body_len(&self, expected_body: Option<u64>, is_info: bool) -> Result<(), H3Error> {
         Self::check_body_len_raw(self.check_body, self.body_len, self.fin, expected_body, is_info)
     }
-    #[inline]
+    #[inline(always)]
     fn finish_response_raw(req_m: RequestMethod, (check_body, body_len, fin): (bool, usize, bool), c: u16, cl_opt: Option<u64>, merged_prio: Option<H3Priority>) -> Result<OutboundChecked<'a>, H3Error> {
         bail_if!((c < 200 || c == 204 || (req_m == RequestMethod::Connect && (200..300).contains(&c))) && cl_opt.is_some(), H3Error::HeaderSecurity(SecureError::UnexpectedBody));
         let (is_info, expected_body) = ((100..200).contains(&c), expected_response_body_len(c, cl_opt, req_m));

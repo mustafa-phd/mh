@@ -9,88 +9,17 @@ use crate::{
     validate::RequestMethod,
 };
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
+pub(crate) use marbhttp_header_secure::binary_http::CursorBuf;
 use marbhttp_header_secure::binary_http::{BoundedIdSet, IntMap, IntSet, IntrusiveLink, IntrusiveList, SlabPriorityScheduler};
 
-#[derive(Clone, Debug, Default)]
-pub(crate) struct CursorBuf {
-    buf: Vec<u8>,
-    head: usize,
+pub(crate) trait CursorBufExt {
+    fn append(&mut self, data: &[u8], max_buf: usize) -> Result<(), H3Error>;
 }
-impl CursorBuf {
-    #[inline(always)]
-    pub(crate) const fn new() -> Self {
-        Self { buf: Vec::new(), head: 0 }
-    }
-    #[inline(always)]
-    pub(crate) fn len(&self) -> usize {
-        self.buf.len() - self.head
-    }
-    #[inline(always)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.head >= self.buf.len()
-    }
-    #[inline(always)]
-    pub(crate) fn as_slice(&self) -> &[u8] {
-        &self.buf[self.head..]
-    }
+impl CursorBufExt for CursorBuf {
     #[inline]
-    pub(crate) fn clear(&mut self) {
-        self.buf.clear();
-        self.head = 0;
-    }
-    #[inline]
-    pub(crate) fn compact(&mut self) {
-        if self.head > 0 {
-            let rem = self.buf.len() - self.head;
-            self.buf.copy_within(self.head.., 0);
-            self.buf.truncate(rem);
-            self.head = 0;
-        }
-    }
-    #[inline]
-    pub(crate) fn compact_for(&mut self, extra: usize, max_buf: usize) {
-        if self.head > 0 && self.buf.len().saturating_add(extra) > max_buf {
-            self.compact();
-        }
-    }
-    #[inline]
-    pub(crate) fn extend_from_slice(&mut self, data: &[u8]) {
-        self.buf.extend_from_slice(data);
-    }
-    #[inline]
-    pub(crate) fn append(&mut self, data: &[u8], max_buf: usize) -> Result<(), H3Error> {
-        bail_if!(self.len().saturating_add(data.len()) > max_buf, H3Error::FrameTooLarge);
-        self.compact_for(data.len(), max_buf);
-        self.buf.extend_from_slice(data);
+    fn append(&mut self, data: &[u8], max_buf: usize) -> Result<(), H3Error> {
+        bail_if!(!self.try_append(data, max_buf), H3Error::FrameTooLarge);
         Ok(())
-    }
-    #[inline]
-    pub(crate) fn vec_mut(&mut self) -> &mut Vec<u8> {
-        &mut self.buf
-    }
-    #[inline]
-    pub(crate) fn take_vec(&mut self) -> Vec<u8> {
-        let head = self.head;
-        self.head = 0;
-        if head == 0 {
-            core::mem::take(&mut self.buf)
-        } else {
-            let out = self.buf[head..].to_vec();
-            self.buf.clear();
-            out
-        }
-    }
-    #[inline]
-    pub(crate) fn consume(&mut self, n: usize) {
-        let rem = self.len();
-        if n >= rem {
-            self.clear();
-        } else if n > 0 {
-            self.head += n;
-            if self.head >= 4096 && self.head.saturating_mul(2) >= self.buf.len() {
-                self.compact();
-            }
-        }
     }
 }
 
@@ -362,20 +291,28 @@ pub(crate) const WT_ST_EXT_CONNECT_PENDING: u8 = 8;
 pub(crate) const WT_ST_DRAINING: u8 = 16;
 
 #[derive(Clone, Debug)]
-pub(crate) struct ExtConnState {
-    pub(crate) zero_rtt_peer_settings: Option<PeerSettings>,
-    pub(crate) peer_max_push_id: Option<u64>,
-    pub(crate) local_max_push_id: Option<u64>,
-    pub(crate) max_received_push_id_plus1: u64,
-    pub(crate) promised_pushes: BoundedIdSet,
-    pub(crate) cancelled_pushes: BoundedIdSet,
-    pub(crate) opened_push_ids: BoundedIdSet,
-    pub(crate) push_streams: IntMap<PushStreamState>,
-    pub(crate) push_id_to_stream: IntMap<u64>,
-    pub(crate) cancelled_push_stream: Option<u64>,
-    pub(crate) blocked_push_meta: IntMap<BlockedQueue<BlockedPushMeta>>,
-    pub(crate) push_priorities: PriorityTable,
-    pub(crate) push_methods: MethodTable,
+pub(crate) struct ExtConnWtStreams {
+    pub(crate) wt_uni_streams: IntMap<u64>,
+    pub(crate) wt_out_uni_streams: IntMap<u64>,
+    pub(crate) wt_bidi_streams: IntMap<u64>,
+    pub(crate) wt_session_children: IntMap<IntMap<()>>,
+    pub(crate) wt_aborted_children: Vec<(u64, bool, bool)>,
+}
+impl ExtConnWtStreams {
+    #[cold]
+    #[inline(never)]
+    fn alloc_boxed(seed: u64) -> Box<Self> {
+        Box::new(Self {
+            wt_uni_streams: IntMap::with_seed(seed),
+            wt_out_uni_streams: IntMap::with_seed(seed),
+            wt_bidi_streams: IntMap::with_seed(seed),
+            wt_session_children: IntMap::with_seed(seed),
+            wt_aborted_children: Vec::new(),
+        })
+    }
+}
+#[derive(Clone, Debug)]
+pub(crate) struct ExtConnWt {
     pub(crate) wt_session_states: IntMap<u8>,
     wt_active_count: u32,
     wt_pending_client_count: u32,
@@ -385,16 +322,137 @@ pub(crate) struct ExtConnState {
     pub(crate) wt_flow_control: IntMap<WtFlowControlState>,
     pub(crate) capsule_readers: IntMap<CapsuleReader>,
     pub(crate) capsule_buffered_bytes: usize,
-    pub(crate) wt_uni_streams: IntMap<u64>,
-    pub(crate) wt_out_uni_streams: IntMap<u64>,
-    pub(crate) wt_bidi_streams: IntMap<u64>,
-    pub(crate) wt_session_children: IntMap<IntMap<()>>,
-    pub(crate) wt_aborted_children: Vec<(u64, bool, bool)>,
+    pub(crate) wt_streams: Box<ExtConnWtStreams>,
+}
+impl ExtConnWt {
+    #[cold]
+    #[inline(never)]
+    fn alloc_boxed(seed: u64) -> Box<Self> {
+        Box::new(Self {
+            wt_session_states: IntMap::with_seed(seed),
+            wt_active_count: 0,
+            wt_pending_client_count: 0,
+            wt_pending_server_count: 0,
+            ext_connect_pending_count: 0,
+            wt_closed_sessions: BoundedIdSet::with_seed(seed),
+            wt_flow_control: IntMap::with_seed(seed),
+            capsule_readers: IntMap::with_seed(seed),
+            capsule_buffered_bytes: 0,
+            wt_streams: ExtConnWtStreams::alloc_boxed(seed),
+        })
+    }
+}
+impl core::ops::Deref for ExtConnWt {
+    type Target = ExtConnWtStreams;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.wt_streams
+    }
+}
+impl core::ops::DerefMut for ExtConnWt {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.wt_streams
+    }
+}
+#[derive(Clone, Debug)]
+pub(crate) struct ExtConnPushIds {
+    pub(crate) peer_max_push_id: Option<u64>,
+    pub(crate) local_max_push_id: Option<u64>,
+    pub(crate) max_received_push_id_plus1: u64,
+    pub(crate) promised_pushes: BoundedIdSet,
+    pub(crate) cancelled_pushes: BoundedIdSet,
+    pub(crate) opened_push_ids: BoundedIdSet,
+    pub(crate) cancelled_push_stream: Option<u64>,
+    pub(crate) wt: Box<ExtConnWt>,
+}
+impl ExtConnPushIds {
+    #[cold]
+    #[inline(never)]
+    fn alloc_boxed(seed: u64) -> Box<Self> {
+        Box::new(Self {
+            peer_max_push_id: None,
+            local_max_push_id: None,
+            max_received_push_id_plus1: 0,
+            promised_pushes: BoundedIdSet::with_seed(seed),
+            cancelled_pushes: BoundedIdSet::with_seed(seed),
+            opened_push_ids: BoundedIdSet::with_seed(seed),
+            cancelled_push_stream: None,
+            wt: ExtConnWt::alloc_boxed(seed),
+        })
+    }
+}
+impl core::ops::Deref for ExtConnPushIds {
+    type Target = ExtConnWt;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.wt
+    }
+}
+impl core::ops::DerefMut for ExtConnPushIds {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.wt
+    }
+}
+#[derive(Clone, Debug)]
+pub(crate) struct ExtConnPush {
+    pub(crate) push_streams: IntMap<PushStreamState>,
+    pub(crate) push_id_to_stream: IntMap<u64>,
+    pub(crate) blocked_push_meta: IntMap<BlockedQueue<BlockedPushMeta>>,
+    pub(crate) push_priorities: PriorityTable,
+    pub(crate) push_methods: MethodTable,
+    pub(crate) push_ids: Box<ExtConnPushIds>,
+}
+impl ExtConnPush {
+    #[cold]
+    #[inline(never)]
+    fn alloc_boxed(seed: u64) -> Box<Self> {
+        Box::new(Self {
+            push_streams: IntMap::with_seed(seed),
+            push_id_to_stream: IntMap::with_seed(seed),
+            blocked_push_meta: IntMap::with_seed(seed),
+            push_priorities: PriorityTable::with_seed(seed),
+            push_methods: MethodTable::with_seed(seed),
+            push_ids: ExtConnPushIds::alloc_boxed(seed),
+        })
+    }
+}
+impl core::ops::Deref for ExtConnPush {
+    type Target = ExtConnPushIds;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.push_ids
+    }
+}
+impl core::ops::DerefMut for ExtConnPush {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.push_ids
+    }
+}
+#[derive(Clone, Debug)]
+pub(crate) struct ExtConnState {
+    pub(crate) zero_rtt_peer_settings: Option<PeerSettings>,
     pub(crate) custom_settings: Vec<H3Setting>,
     pub(crate) unknown_peer_settings: Vec<H3Setting>,
     pub(crate) extension_frame_types: IntSet,
     pub(crate) decoder_stream_out: CursorBuf,
     hash_seed: u64,
+    pub(crate) push: Box<ExtConnPush>,
+}
+impl core::ops::Deref for ExtConnState {
+    type Target = ExtConnPush;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.push
+    }
+}
+impl core::ops::DerefMut for ExtConnState {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.push
+    }
 }
 impl Default for ExtConnState {
     #[inline]
@@ -408,37 +466,12 @@ impl ExtConnState {
     pub(crate) fn with_seed(seed: u64) -> Self {
         Self {
             zero_rtt_peer_settings: None,
-            peer_max_push_id: None,
-            local_max_push_id: None,
-            max_received_push_id_plus1: 0,
-            promised_pushes: BoundedIdSet::with_seed(seed),
-            cancelled_pushes: BoundedIdSet::with_seed(seed),
-            opened_push_ids: BoundedIdSet::with_seed(seed),
-            push_streams: IntMap::with_seed(seed),
-            push_id_to_stream: IntMap::with_seed(seed),
-            cancelled_push_stream: None,
-            blocked_push_meta: IntMap::with_seed(seed),
-            push_priorities: PriorityTable::with_seed(seed),
-            push_methods: MethodTable::with_seed(seed),
-            wt_session_states: IntMap::with_seed(seed),
-            wt_active_count: 0,
-            wt_pending_client_count: 0,
-            wt_pending_server_count: 0,
-            ext_connect_pending_count: 0,
-            wt_closed_sessions: BoundedIdSet::with_seed(seed),
-            wt_flow_control: IntMap::with_seed(seed),
-            capsule_readers: IntMap::with_seed(seed),
-            capsule_buffered_bytes: 0,
-            wt_uni_streams: IntMap::with_seed(seed),
-            wt_out_uni_streams: IntMap::with_seed(seed),
-            wt_bidi_streams: IntMap::with_seed(seed),
-            wt_session_children: IntMap::with_seed(seed),
-            wt_aborted_children: Vec::new(),
             custom_settings: Vec::new(),
             unknown_peer_settings: Vec::new(),
             extension_frame_types: IntSet::with_seed(seed),
             decoder_stream_out: CursorBuf::new(),
             hash_seed: seed,
+            push: ExtConnPush::alloc_boxed(seed),
         }
     }
     #[cold]
@@ -451,19 +484,19 @@ impl ExtConnState {
         self.wt_session_states.get(id).is_some_and(|&f| (f & mask) != 0)
     }
     #[inline(always)]
-    pub(crate) const fn wt_active_count(&self) -> usize {
+    pub(crate) fn wt_active_count(&self) -> usize {
         self.wt_active_count as usize
     }
     #[inline(always)]
-    pub(crate) const fn wt_pending_client_count(&self) -> usize {
+    pub(crate) fn wt_pending_client_count(&self) -> usize {
         self.wt_pending_client_count as usize
     }
     #[inline(always)]
-    pub(crate) const fn wt_pending_server_count(&self) -> usize {
+    pub(crate) fn wt_pending_server_count(&self) -> usize {
         self.wt_pending_server_count as usize
     }
     #[inline(always)]
-    pub(crate) const fn ext_connect_pending_count(&self) -> usize {
+    pub(crate) fn ext_connect_pending_count(&self) -> usize {
         self.ext_connect_pending_count as usize
     }
     #[inline]
@@ -557,7 +590,8 @@ impl ExtConnState {
         self.wt_flow_control.remove(session_id);
         self.remove_capsule_reader(session_id);
         if let Some(mut children) = self.wt_session_children.remove(session_id) {
-            let (wt_uni, wt_out_uni, wt_bidi, aborted) = (&mut self.wt_uni_streams, &mut self.wt_out_uni_streams, &mut self.wt_bidi_streams, &mut self.wt_aborted_children);
+            let ws = &mut *self.push.push_ids.wt.wt_streams;
+            let (wt_uni, wt_out_uni, wt_bidi, aborted) = (&mut ws.wt_uni_streams, &mut ws.wt_out_uni_streams, &mut ws.wt_bidi_streams, &mut ws.wt_aborted_children);
             children.for_each_mut(|cid, _| {
                 let entry = if (cid & 0x02) != 0 {
                     if wt_uni.remove(cid).is_some() {
@@ -656,30 +690,37 @@ struct InactiveEntry {
     link: IntrusiveLink<u64>,
 }
 #[derive(Clone, Debug)]
-struct InactiveLruCore {
+pub(crate) struct InactiveLruTable<T: PackedU16> {
     entries: IntMap<InactiveEntry>,
     inactive: IntrusiveList<u64>,
+    _marker: core::marker::PhantomData<T>,
 }
-impl InactiveLruCore {
+impl<T: PackedU16> Default for InactiveLruTable<T> {
     #[inline]
-    const fn with_seed(seed: u64) -> Self {
-        Self { entries: IntMap::with_seed(seed), inactive: IntrusiveList::EMPTY }
+    fn default() -> Self {
+        Self::with_seed(crate::default_hash_seed())
+    }
+}
+impl<T: PackedU16> InactiveLruTable<T> {
+    #[inline]
+    pub(crate) const fn with_seed(seed: u64) -> Self {
+        Self { entries: IntMap::with_seed(seed), inactive: IntrusiveList::EMPTY, _marker: core::marker::PhantomData }
     }
     #[inline]
     fn link_mut(m: &mut IntMap<InactiveEntry>, k: u64) -> Option<&mut IntrusiveLink<u64>> {
         m.get_mut(k).map(|e| &mut e.link)
     }
     #[inline]
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
     #[inline]
-    fn get(&self, id: u64) -> Option<u16> {
-        self.entries.get(id).map(|e| e.val)
+    pub(crate) fn get_or(&self, id: u64, default: T) -> T {
+        self.entries.get(id).map_or(default, |e| T::unpack_u16(e.val))
     }
     #[cold]
     #[inline(never)]
-    fn mark_inactive(&mut self, id: u64) {
+    pub(crate) fn mark_inactive(&mut self, id: u64) {
         let old_tail = self.inactive.tail_link();
         let Some(e) = self.entries.get_mut(id) else { return };
         if e.in_inactive {
@@ -690,24 +731,19 @@ impl InactiveLruCore {
     }
     #[cold]
     #[inline(never)]
-    fn mark_active(&mut self, id: u64) {
-        if let Some(link) = (!self.entries.is_empty())
-            .then(|| {
-                self.entries.get_mut(id).and_then(|e| {
-                    e.in_inactive.then(|| {
-                        e.in_inactive = false;
-                        core::mem::replace(&mut e.link, IntrusiveLink::EMPTY)
-                    })
-                })
-            })
-            .flatten()
+    pub(crate) fn mark_active(&mut self, id: u64) {
+        if !self.entries.is_empty()
+            && let Some(e) = self.entries.get_mut(id)
+            && e.in_inactive
         {
+            e.in_inactive = false;
+            let link = core::mem::replace(&mut e.link, IntrusiveLink::EMPTY);
             self.inactive.unlink_links(link, &mut self.entries, Self::link_mut);
         }
     }
     #[cold]
     #[inline(never)]
-    fn remove(&mut self, id: u64) {
+    pub(crate) fn remove(&mut self, id: u64) {
         if !self.entries.is_empty()
             && let Some(e) = self.entries.remove(id)
             && e.in_inactive
@@ -717,10 +753,11 @@ impl InactiveLruCore {
     }
     #[cold]
     #[inline(never)]
-    fn record(&mut self, id: u64, val: u16, override_existing: bool, is_active: bool, cap: usize) {
+    pub(crate) fn record(&mut self, id: u64, val: T, override_existing: bool, is_active: bool, cap: usize) {
+        let raw = val.pack_u16();
         if let Some(e) = self.entries.get_mut(id) {
             if override_existing {
-                e.val = val;
+                e.val = raw;
             }
             return;
         }
@@ -728,7 +765,7 @@ impl InactiveLruCore {
             let Some(evict_id) = self.inactive.head() else { return };
             self.remove(evict_id);
         }
-        self.entries.insert(id, InactiveEntry { val, in_inactive: false, link: IntrusiveLink::EMPTY });
+        self.entries.insert(id, InactiveEntry { val: raw, in_inactive: false, link: IntrusiveLink::EMPTY });
         if !is_active {
             self.mark_inactive(id);
         }
@@ -770,52 +807,10 @@ impl PackedU16 for RequestMethod {
     }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct InactiveLruTable<T: PackedU16> {
-    core: InactiveLruCore,
-    _marker: core::marker::PhantomData<T>,
-}
-impl<T: PackedU16> Default for InactiveLruTable<T> {
-    #[inline]
-    fn default() -> Self {
-        Self::with_seed(crate::default_hash_seed())
-    }
-}
-impl<T: PackedU16> InactiveLruTable<T> {
-    #[inline]
-    pub(crate) const fn with_seed(seed: u64) -> Self {
-        Self { core: InactiveLruCore::with_seed(seed), _marker: core::marker::PhantomData }
-    }
-    #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.core.is_empty()
-    }
-    #[inline]
-    pub(crate) fn get_or(&self, id: u64, default: T) -> T {
-        self.core.get(id).map_or(default, T::unpack_u16)
-    }
-    #[inline]
-    pub(crate) fn mark_inactive(&mut self, id: u64) {
-        self.core.mark_inactive(id);
-    }
-    #[inline]
-    pub(crate) fn mark_active(&mut self, id: u64) {
-        self.core.mark_active(id);
-    }
-    #[inline]
-    pub(crate) fn remove(&mut self, id: u64) {
-        self.core.remove(id);
-    }
-    #[inline]
-    pub(crate) fn record(&mut self, id: u64, val: T, override_existing: bool, is_active: bool, cap: usize) {
-        self.core.record(id, val.pack_u16(), override_existing, is_active, cap);
-    }
-}
-
 pub(crate) type PriorityTable = InactiveLruTable<H3Priority>;
 pub(crate) type MethodTable = InactiveLruTable<RequestMethod>;
 
-const FAST_STREAMS: usize = 32;
+const FAST_STREAMS: usize = 64;
 const PROBE_LEN: usize = 4;
 const SLOW_STREAMS: u8 = 1;
 const SLOW_BLOCKED: u8 = 2;
@@ -1281,13 +1276,14 @@ impl SlowStreamMaps {
 #[repr(C)]
 #[derive(Clone, Debug)]
 pub(crate) struct StreamRegistry {
-    active_mask: u32,
+    active_mask: u64,
+    blocked_unstarted: u32,
+    active_count: u8,
     slow_flags: u8,
     displaced_count: u8,
     fast: Option<Box<FastStreamSlots>>,
     slow: Option<Box<SlowStreamMaps>>,
     transport: Option<Box<TransportBidiState>>,
-    blocked_unstarted: usize,
     hash_seed: u64,
     slot_mul: u64,
 }
@@ -1301,7 +1297,7 @@ impl StreamRegistry {
     #[inline]
     pub(crate) const fn with_seed(seed: u64) -> Self {
         let non_zero_seed = if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed };
-        Self { active_mask: 0, slow_flags: 0, displaced_count: 0, fast: None, slow: None, transport: None, blocked_unstarted: 0, hash_seed: non_zero_seed, slot_mul: slot_mul_from_seed(non_zero_seed) }
+        Self { active_mask: 0, active_count: 0, slow_flags: 0, displaced_count: 0, fast: None, slow: None, transport: None, blocked_unstarted: 0, hash_seed: non_zero_seed, slot_mul: slot_mul_from_seed(non_zero_seed) }
     }
     #[inline]
     pub(crate) const fn hash_seed(&self) -> u64 {
@@ -1331,7 +1327,12 @@ impl StreamRegistry {
     #[cold]
     #[inline(never)]
     fn alloc_fast() -> Box<FastStreamSlots> {
-        crate::qpack::boxed_array((0, EMPTY_REQ_STATE))
+        #[cold]
+        #[inline(never)]
+        fn fallback() -> Box<FastStreamSlots> {
+            Box::new([(0, EMPTY_REQ_STATE); FAST_STREAMS])
+        }
+        alloc::vec![(0, EMPTY_REQ_STATE); FAST_STREAMS].into_boxed_slice().try_into().unwrap_or_else(|_| fallback())
     }
     #[inline(always)]
     fn fast_mut(&mut self) -> &mut FastStreamSlots {
@@ -1352,7 +1353,7 @@ impl StreamRegistry {
     }
     #[inline(always)]
     pub(crate) fn active_count(&self) -> usize {
-        let fast = self.active_mask.count_ones() as usize;
+        let fast = self.active_count as usize;
         if (self.slow_flags & SLOW_STREAMS) == 0 {
             fast
         } else {
@@ -1365,13 +1366,13 @@ impl StreamRegistry {
     }
     #[inline(always)]
     pub(crate) const fn blocked_unstarted_count(&self) -> usize {
-        self.blocked_unstarted
+        self.blocked_unstarted as usize
     }
     #[inline(always)]
     pub(crate) const fn slot_idx(&self, id: u64) -> usize {
         let x = id >> 2;
         let lo = x.wrapping_mul(self.slot_mul);
-        let hi = (x >> 5).wrapping_mul(self.slot_mul) >> 59;
+        let hi = (x >> 6).wrapping_mul(self.slot_mul) >> 58;
         ((lo ^ hi ^ self.hash_seed) as usize) & (FAST_STREAMS - 1)
     }
     #[inline(always)]
@@ -1382,13 +1383,13 @@ impl StreamRegistry {
         }
         let fast = self.fast.as_deref()?;
         let base = self.slot_idx(id);
-        if (mask & (1u32 << base)) != 0 && fast[base].0 == id {
+        if (mask & (1u64 << base)) != 0 && fast[base].0 == id {
             return Some(base);
         }
-        if (self.slow_flags & SLOW_DISPLACED) != 0 && (mask & 0x0eu32.rotate_left(base as u32)) != 0 {
+        if (self.slow_flags & SLOW_DISPLACED) != 0 && (mask & 0x0eu64.rotate_left(base as u32)) != 0 {
             for d in 1..PROBE_LEN {
                 let i = (base + d) & (FAST_STREAMS - 1);
-                if (mask & (1u32 << i)) != 0 && fast[i].0 == id {
+                if (mask & (1u64 << i)) != 0 && fast[i].0 == id {
                     return Some(i);
                 }
             }
@@ -1398,12 +1399,12 @@ impl StreamRegistry {
     #[inline(always)]
     fn find_free_slot(&self, base: usize) -> Option<usize> {
         let mask = self.active_mask;
-        if (mask & (1u32 << base)) == 0 {
+        if (mask & (1u64 << base)) == 0 {
             return Some(base);
         }
         for d in 1..PROBE_LEN {
             let i = (base + d) & (FAST_STREAMS - 1);
-            if (mask & (1u32 << i)) == 0 {
+            if (mask & (1u64 << i)) == 0 {
                 return Some(i);
             }
         }
@@ -1537,7 +1538,8 @@ impl StreamRegistry {
     }
     #[inline(always)]
     fn clear_fast_slot(&mut self, i: usize, id: u64) {
-        self.active_mask &= !(1u32 << i);
+        self.active_mask &= !(1u64 << i);
+        self.active_count -= 1;
         if i != self.slot_idx(id) {
             self.displaced_count = self.displaced_count.saturating_sub(1);
             if self.displaced_count == 0 {
@@ -1549,7 +1551,8 @@ impl StreamRegistry {
     pub(crate) fn insert_new(&mut self, id: u64, state: RequestStreamState) {
         let base = self.slot_idx(id);
         if let Some(i) = self.find_free_slot(base) {
-            self.active_mask |= 1u32 << i;
+            self.active_mask |= 1u64 << i;
+            self.active_count += 1;
             self.fast_mut()[i] = (id, state);
             if i != base {
                 self.displaced_count += 1;
@@ -1579,9 +1582,9 @@ impl StreamRegistry {
     pub(crate) fn try_insert_new_fast(&mut self, id: u64, max_concurrent: usize, expected_body: Option<u64>, max_body: u64) -> Option<Result<(), H3Error>> {
         if self.slow_flags == 0 {
             let base = self.slot_idx(id);
-            let bit = 1u32 << base;
+            let bit = 1u64 << base;
             if (self.active_mask & bit) == 0 {
-                if max_concurrent < FAST_STREAMS && (self.active_mask.count_ones() as usize) >= max_concurrent {
+                if max_concurrent < FAST_STREAMS && (self.active_count as usize) >= max_concurrent {
                     return None;
                 }
                 let state = match RequestStreamState::new(expected_body, max_body, 0, 0) {
@@ -1589,6 +1592,7 @@ impl StreamRegistry {
                     Err(e) => return Some(Err(e)),
                 };
                 self.active_mask |= bit;
+                self.active_count += 1;
                 self.fast_mut()[base] = (id, state);
                 return Some(Ok(()));
             }
@@ -1696,9 +1700,9 @@ impl StreamRegistry {
     }
     #[inline(always)]
     pub(crate) fn finish_fast_data_server(&mut self, id: u64, data_len: usize) -> Option<Result<(), H3Error>> {
-        if self.slow_flags == 0 {
+        if (self.slow_flags & (SLOW_PRIOS | SLOW_METHODS)) == 0 {
             let base = self.slot_idx(id);
-            let bit = 1u32 << base;
+            let bit = 1u64 << base;
             if (self.active_mask & bit) != 0
                 && let Some(fast) = self.fast.as_deref()
             {
@@ -1708,10 +1712,13 @@ impl StreamRegistry {
                         return None;
                     }
                     self.active_mask &= !bit;
+                    self.active_count -= 1;
                     return Some(Self::check_fin_body(st, data_len));
                 }
             }
-            return None;
+            if self.slow_flags == 0 {
+                return None;
+            }
         }
         self.finish_fast_data_server_slow(id, data_len)
     }

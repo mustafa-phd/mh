@@ -377,29 +377,77 @@ fn encode_quic_packet_header_slow(header: &QuicPacketHeader<'_>, out: &mut dyn B
         }
     }
 }
+#[inline(always)]
+fn short_header_first_byte(spin_bit: bool, key_phase: bool, pn_len: u8) -> u8 {
+    let mut b = 0x40 | (pn_len - 1);
+    if spin_bit {
+        b |= 0x20;
+    }
+    if key_phase {
+        b |= 0x04;
+    }
+    b
+}
+#[cold]
+#[inline(never)]
+fn encode_quic_packet_header_into_slice_slow(header: &QuicPacketHeader<'_>, dst: &mut [u8]) -> Result<usize, H3Error> {
+    let mut sink = crate::SliceSink::new(dst);
+    encode_quic_packet_header_slow(header, &mut sink)
+}
+#[doc = "Encodes a [`QuicPacketHeader`] directly into `dst`, returning the number of bytes written or [`H3Error::BufferTooSmall`]."]
+#[inline(always)]
+pub fn encode_quic_packet_header_into_slice(header: &QuicPacketHeader<'_>, dst: &mut [u8]) -> Result<usize, H3Error> {
+    if let QuicPacketHeader::ShortOneRtt { spin_bit, key_phase, pn_len, dcid } = *header
+        && pn_len.wrapping_sub(1) < 4
+        && let Ok(&d) = <&[u8; 8]>::try_from(dcid)
+    {
+        let Some(out) = dst.first_chunk_mut::<9>() else {
+            return Err(H3Error::BufferTooSmall);
+        };
+        out[0] = short_header_first_byte(spin_bit, key_phase, pn_len);
+        out[1..9].copy_from_slice(&u64::from_ne_bytes(d).to_ne_bytes());
+        return Ok(9);
+    }
+    if let QuicPacketHeader::Initial { version: QUIC_VERSION_1, dcid, scid, token, payload_len, pn_len } = *header
+        && pn_len.wrapping_sub(1) < 4
+        && token.is_empty()
+        && payload_len.wrapping_sub(MAX_VARINT_1B + 1) < (MAX_VARINT_2B - MAX_VARINT_1B)
+        && let (Ok(&d), Ok(&s)) = (<&[u8; 8]>::try_from(dcid), <&[u8; 8]>::try_from(scid))
+    {
+        let Some(out) = dst.first_chunk_mut::<26>() else {
+            return Err(H3Error::BufferTooSmall);
+        };
+        let p = ((payload_len as u16) | 0x4000).to_be_bytes();
+        out[0..6].copy_from_slice(&[0xc0 | (pn_len - 1), 0, 0, 0, 1, 8]);
+        out[6..14].copy_from_slice(&u64::from_ne_bytes(d).to_ne_bytes());
+        out[14] = 8;
+        out[15..23].copy_from_slice(&u64::from_ne_bytes(s).to_ne_bytes());
+        out[23..26].copy_from_slice(&[0, p[0], p[1]]);
+        return Ok(26);
+    }
+    encode_quic_packet_header_into_slice_slow(header, dst)
+}
 #[doc = "Encodes a [`QuicPacketHeader`] into any [`ByteSink`], returning the number of bytes written."]
 #[inline(always)]
 pub fn encode_quic_packet_header<S: ByteSink + ?Sized>(header: &QuicPacketHeader<'_>, out: &mut S) -> Result<usize, H3Error> {
-    match *header {
-        QuicPacketHeader::ShortOneRtt { spin_bit, key_phase, pn_len, dcid }
-            if pn_len.wrapping_sub(1) < 4
-                && let Ok(&d) = <&[u8; 8]>::try_from(dcid) =>
-        {
-            out.try_extend_from_slice(&[0x40 | (u8::from(spin_bit) << 5) | (u8::from(key_phase) << 2) | (pn_len - 1), d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])?;
-            Ok(9)
-        }
-        QuicPacketHeader::Initial { version: QUIC_VERSION_1, dcid, scid, token, payload_len, pn_len }
-            if pn_len.wrapping_sub(1) < 4
-                && token.is_empty()
-                && payload_len.wrapping_sub(MAX_VARINT_1B + 1) < (MAX_VARINT_2B - MAX_VARINT_1B)
-                && let (Ok(&d), Ok(&s)) = (<&[u8; 8]>::try_from(dcid), <&[u8; 8]>::try_from(scid)) =>
-        {
-            let p = ((payload_len as u16) | 0x4000).to_be_bytes();
-            out.try_extend_from_slice(&[0xc0 | (pn_len - 1), 0, 0, 0, 1, 8, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], 8, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], 0, p[0], p[1]])?;
-            Ok(26)
-        }
-        _ => encode_quic_packet_header_slow(header, &mut as_dyn_sink(out)),
+    if let QuicPacketHeader::ShortOneRtt { spin_bit, key_phase, pn_len, dcid } = *header
+        && pn_len.wrapping_sub(1) < 4
+        && let Ok(&d) = <&[u8; 8]>::try_from(dcid)
+    {
+        out.try_extend_from_slice(&[short_header_first_byte(spin_bit, key_phase, pn_len), d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])?;
+        return Ok(9);
     }
+    if let QuicPacketHeader::Initial { version: QUIC_VERSION_1, dcid, scid, token, payload_len, pn_len } = *header
+        && pn_len.wrapping_sub(1) < 4
+        && token.is_empty()
+        && payload_len.wrapping_sub(MAX_VARINT_1B + 1) < (MAX_VARINT_2B - MAX_VARINT_1B)
+        && let (Ok(&d), Ok(&s)) = (<&[u8; 8]>::try_from(dcid), <&[u8; 8]>::try_from(scid))
+    {
+        let p = ((payload_len as u16) | 0x4000).to_be_bytes();
+        out.try_extend_from_slice(&[0xc0 | (pn_len - 1), 0, 0, 0, 1, 8, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], 8, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], 0, p[0], p[1]])?;
+        return Ok(26);
+    }
+    encode_quic_packet_header_slow(header, &mut as_dyn_sink(out))
 }
 #[doc = "Detects an RFC 9000 §10.3 Stateless Reset datagram in constant time over the trailing 16-byte token."]
 #[inline]

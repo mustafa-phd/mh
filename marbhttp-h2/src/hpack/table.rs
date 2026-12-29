@@ -4,7 +4,7 @@ use super::{BLOCK_HDR_MAX, HASH_INIT_CAP, HASH_MAX_PROBE, SPAN_NONE, STATIC_AREN
 use crate::error::H2Error;
 use alloc::vec::Vec;
 use marbhttp_header_secure::{
-    binary_http::{pack_prov, BinaryRequestHead, DynamicArena, FieldBlock, FieldBlockInlineParts, ValidationProvenance, FIELD_BLOCK_INLINE_BUF, FIELD_BLOCK_INLINE_HDRS},
+    binary_http::{pack_prov, BinaryRequestHead, DynamicArena, FieldBlock, FieldBlockInlineParts, ValidationProvenance},
     host_valid, impl_default, parse_content_length, Header as SpanHeader, SecureConfig, Span,
 };
 
@@ -424,7 +424,7 @@ impl HeaderBlockScratch {
 
     #[cold]
     #[inline(never)]
-    fn clear_cold(&mut self) {
+    pub(super) fn clear_cold(&mut self) {
         self.clear();
     }
 
@@ -437,39 +437,26 @@ impl HeaderBlockScratch {
     }
 
     #[inline(always)]
-    fn reset_for_fresh_write(&mut self) {
-        (self.block_stamp, self.static_len, self.priority_val, self.never_indexed_mask, self.slow_dirty) = (0, 0, SPAN_NONE, 0, false);
-        self.reset_fast_meta();
-    }
-
-    #[inline(always)]
-    pub(crate) fn begin_h2c_inline(&mut self) -> Option<FieldBlockInlineParts<'_>> {
-        self.reset_for_fresh_write();
-        if self.block.inline_parts_mut().is_none() {
+    pub(crate) fn begin_h2c_inline(&mut self) -> bool {
+        if self.slow_dirty || self.static_len != 0 || !self.block.is_empty() || self.block.inline_parts_mut().is_none() {
             self.clear_cold();
         }
-        self.block.inline_parts_mut()
+        let Some(parts) = self.block.inline_parts_mut() else { return false };
+        *parts.buf_len = 0;
+        *parts.hdr_len = 0;
+        *parts.prov_packed = 0;
+        true
     }
 
     #[inline(always)]
-    pub(crate) fn h2c_inline_parts_mut(&mut self) -> Option<FieldBlockInlineParts<'_>> {
-        self.block.inline_parts_mut()
+    pub(crate) fn h2c_try_inline_parts_mut(&mut self) -> Option<FieldBlockInlineParts<'_>> {
+        self.block.try_inline_parts_mut()
     }
 
     #[cold]
     #[inline(never)]
-    pub(crate) fn spill_h2c_inline_to_heap(&mut self, bp: usize, hi: usize, add_bytes: usize) {
-        let mut tmp_buf = [0u8; FIELD_BLOCK_INLINE_BUF];
-        let mut tmp_hdrs = [SpanHeader { name: super::ZERO_SPAN, value: super::ZERO_SPAN }; FIELD_BLOCK_INLINE_HDRS];
-        if let Some(parts) = self.block.inline_parts_mut() {
-            tmp_buf[..bp].copy_from_slice(&parts.buf[..bp]);
-            tmp_hdrs[..hi].copy_from_slice(&parts.headers[..hi]);
-        }
-        self.block.prepare_heap_with_reserved(bp.saturating_add(add_bytes).max(512), hi.saturating_add(8).max(32), 4);
-        let (hbuf, hhdrs) = self.block.heap_parts_mut();
-        hbuf.extend_from_slice(&tmp_buf[..bp]);
-        hhdrs.extend_from_slice(&tmp_hdrs[4..hi]);
-        self.slow_dirty = true;
+    pub(crate) fn promote_h2c_to_heap(&mut self, buf_len: usize, hdr_len: usize, extra_buf: usize, extra_hdrs: usize) {
+        self.block.promote_inline_to_heap(buf_len, hdr_len, extra_buf, extra_hdrs);
     }
 
     #[inline(always)]

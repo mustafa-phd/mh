@@ -475,6 +475,17 @@ pub mod frame {
             out.try_extend_from_slice(&tmp[..n1 + n2])?;
             Ok(n1 + n2)
         }
+        #[cold]
+        #[inline(never)]
+        fn encode_into_slice_slow(ft: H3FrameType, len: u64, dst: &mut [u8]) -> Result<usize, H3Error> {
+            let mut tmp = [0u8; 16];
+            let n1 = encode_varint(ft.as_u64(), &mut tmp)?;
+            let n2 = encode_varint(len, &mut tmp[n1..])?;
+            let total = n1 + n2;
+            bail_if!(dst.len() < total, H3Error::BufferTooSmall);
+            dst[..total].copy_from_slice(&tmp[..total]);
+            Ok(total)
+        }
         #[doc = "Decodes an HTTP/3 frame header from `buf`, returning `(H3FrameHeader, bytes_consumed)`."]
         #[inline(always)]
         pub fn decode(buf: &[u8]) -> Result<(Self, usize), H3Error> {
@@ -505,6 +516,35 @@ pub mod frame {
                 return Ok((Self { frame_type, length: (u16::from_be_bytes([c0, c1]) & 0x3fff) as u64 }, 3));
             }
             Self::decode_slow(buf)
+        }
+        #[doc = "Encodes this frame header directly into `dst`, returning the number of bytes written or [`H3Error::BufferTooSmall`]."]
+        #[inline(always)]
+        pub fn encode_into_slice(self, dst: &mut [u8]) -> Result<usize, H3Error> {
+            if matches!(self.frame_type, H3FrameType::Data | H3FrameType::Headers) && self.length <= MAX_VARINT_4B {
+                let (ty_b, len) = (u8::from(self.frame_type == H3FrameType::Headers), self.length);
+                if len <= MAX_VARINT_1B {
+                    let Some(out) = dst.first_chunk_mut::<2>() else {
+                        return Err(H3Error::BufferTooSmall);
+                    };
+                    *out = [ty_b, len as u8];
+                    return Ok(2);
+                }
+                if len <= MAX_VARINT_2B {
+                    let Some(out) = dst.first_chunk_mut::<3>() else {
+                        return Err(H3Error::BufferTooSmall);
+                    };
+                    let b = ((len as u16) | 0x4000).to_be_bytes();
+                    *out = [ty_b, b[0], b[1]];
+                    return Ok(3);
+                }
+                let Some(out) = dst.first_chunk_mut::<5>() else {
+                    return Err(H3Error::BufferTooSmall);
+                };
+                let b = ((len as u32) | 0x8000_0000).to_be_bytes();
+                *out = [ty_b, b[0], b[1], b[2], b[3]];
+                return Ok(5);
+            }
+            Self::encode_into_slice_slow(self.frame_type, self.length, dst)
         }
         #[doc = "Encodes this frame header into `out`, returning the number of bytes written."]
         #[inline(always)]

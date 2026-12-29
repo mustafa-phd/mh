@@ -534,10 +534,6 @@ pub(crate) struct StreamTable {
     inline_mask: u16,
 }
 impl StreamTable {
-    #[inline]
-    pub(crate) const fn new() -> Self {
-        Self { inline: [StreamEntry::EMPTY; INLINE_SLOTS], inline_sids: [0; INLINE_SLOTS], overflow: None, count: 0, retain_cap: 16, hash_seed: 0, inline_mask: 0 }
-    }
     #[inline(always)]
     pub(crate) const fn with_hash_seed(seed: u64) -> Self {
         Self { inline: [StreamEntry::EMPTY; INLINE_SLOTS], inline_sids: [0; INLINE_SLOTS], overflow: None, count: 0, retain_cap: 16, hash_seed: normalize_stream_seed(seed), inline_mask: 0 }
