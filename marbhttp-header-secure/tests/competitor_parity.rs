@@ -59,7 +59,7 @@ fn http_date_parsing_and_formatting() {
         b"Xxx, 21 Oct 2015 07:28:00 GMT",
         b"Wed, 21 Oct 2015 07:28:00 UTC",
     ] {
-        assert!(HttpDate::parse(bad).is_err());
+        assert_eq!(HttpDate::parse(bad), Err(CookieError::InvalidAttribute));
     }
 
     // SetCookie::expires_date and is_expired_at
@@ -303,7 +303,7 @@ mod alloc_tests {
         assert!(
             built.len() == 2
                 && matches!(HeaderMap::try_from_iter([(b"X-Ok".as_slice(), b"1".as_slice()), (b"X-Bad", b"v\r\n")]), Err(SecureError::MalformedHeaderValue))
-                && atomic.try_extend([(b"X-New".as_slice(), b"ok".as_slice()), (b"X-Bad", b"nope\n")]).is_err()
+                && matches!(atomic.try_extend([(b"X-New".as_slice(), b"ok".as_slice()), (b"X-Bad", b"nope\n")]), Err(SecureError::MalformedHeaderValue))
                 && atomic == built
         );
     }

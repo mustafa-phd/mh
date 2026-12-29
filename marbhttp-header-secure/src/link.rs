@@ -71,7 +71,7 @@ impl<'a> Iterator for LinkParamsIter<'a> {
             self.rest = b"";
             return None;
         }
-        let Some((param, ni)) = scan_link_param_trusted(self.rest, i) else {
+        let Some((param, ni)) = scan_link_param::<false>(self.rest, i).ok() else {
             self.rest = b"";
             return None;
         };
@@ -103,7 +103,7 @@ impl<'a> Iterator for LinkIter<'a> {
             self.rest = b"";
             return None;
         }
-        let Some((lv, ni)) = scan_link_value_trusted(self.rest, i) else {
+        let Some((lv, ni)) = scan_link_value::<false>(self.rest, i).ok() else {
             self.rest = b"";
             return None;
         };
@@ -156,39 +156,6 @@ fn skip_ows_commas(b: &[u8], i: usize) -> usize {
     crate::skip_ows_sep(b, i, b',')
 }
 #[inline(always)]
-fn scan_link_value_trusted(b: &[u8], i: usize) -> Option<(LinkValue<'_>, usize)> {
-    if i >= b.len() || b[i] != b'<' {
-        return None;
-    }
-    let ts = i + 1;
-    let te = find_byte_from_swar(b, ts, b'>')?;
-    let target = &b[ts..te];
-    let ps = skip_ows(b, te + 1);
-    let mut j = ps;
-    let len = b.len();
-    while j < len {
-        let mut k = j;
-        while k + 8 <= len {
-            let w = read_le_u64(b, k);
-            let m = word_has_mask(w, b',') | word_has_mask(w, b'"');
-            if m != 0 {
-                k += (m.trailing_zeros() as usize) >> 3;
-                break;
-            }
-            k += 8;
-        }
-        while k < len && b[k] != b',' && b[k] != b'"' {
-            k += 1;
-        }
-        j = k;
-        if j >= len || b[j] == b',' {
-            break;
-        }
-        j = scan_quoted_end(b, j + 1)? + 1;
-    }
-    Some((LinkValue { target, params: &b[ps..j] }, j))
-}
-#[inline(always)]
 fn scan_link_token_end_trusted(b: &[u8], mut i: usize) -> usize {
     let len = b.len();
     while i < len && !matches!(b[i], b'=' | b';' | b',' | b' ' | b'\t') {
@@ -197,38 +164,8 @@ fn scan_link_token_end_trusted(b: &[u8], mut i: usize) -> usize {
     i
 }
 #[inline(always)]
-fn scan_link_param_trusted(b: &[u8], start: usize) -> Option<(LinkParam<'_>, usize)> {
-    let ne = scan_link_token_end_trusted(b, start);
-    if ne == start {
-        return None;
-    }
-    let name = &b[start..ne];
-    let mut i = skip_ows(b, ne);
-    if i >= b.len() || matches!(b[i], b';' | b',') {
-        return Some((LinkParam { name, value: b"", quoted: false }, i));
-    }
-    if b[i] != b'=' {
-        return None;
-    }
-    i = skip_ows(b, i + 1);
-    if i >= b.len() {
-        return None;
-    }
-    if b[i] == b'"' {
-        let end = scan_quoted_end(b, i + 1)?;
-        let value = &b[i + 1..end];
-        Some((LinkParam { name, value, quoted: true }, skip_ows(b, end + 1)))
-    } else {
-        let ve = scan_link_token_end_trusted(b, i);
-        if ve == i {
-            return None;
-        }
-        Some((LinkParam { name, value: &b[i..ve], quoted: false }, skip_ows(b, ve)))
-    }
-}
-#[inline(always)]
-fn scan_link_param(b: &[u8], start: usize) -> Result<(LinkParam<'_>, usize), LinkError> {
-    let ne = scan_tchar_end(b, start);
+fn scan_link_param<const VALIDATE: bool>(b: &[u8], start: usize) -> Result<(LinkParam<'_>, usize), LinkError> {
+    let ne = if VALIDATE { scan_tchar_end(b, start) } else { scan_link_token_end_trusted(b, start) };
     ensure!(ne > start, LinkError::InvalidParameter);
     let name = &b[start..ne];
     let mut i = skip_ows(b, ne);
@@ -239,51 +176,85 @@ fn scan_link_param(b: &[u8], start: usize) -> Result<(LinkParam<'_>, usize), Lin
     i = skip_ows(b, i + 1);
     ensure!(i < b.len(), LinkError::InvalidParameter);
     if b[i] == b'"' {
-        let (value, next, _) = scan_quoted_checked(b, i + 1, |c| c < 0x20 && c != b'\t' || c == 0x7f, LinkError::InvalidParameter, LinkError::InvalidParameter)?;
-        i = skip_ows(b, next);
-        ensure!(i >= b.len() || matches!(b[i], b';' | b','), LinkError::InvalidParameter);
-        Ok((LinkParam { name, value, quoted: true }, i))
+        if VALIDATE {
+            let (value, next, _) = scan_quoted_checked(b, i + 1, |c| c < 0x20 && c != b'\t' || c == 0x7f, LinkError::InvalidParameter, LinkError::InvalidParameter)?;
+            i = skip_ows(b, next);
+            ensure!(i >= b.len() || matches!(b[i], b';' | b','), LinkError::InvalidParameter);
+            Ok((LinkParam { name, value, quoted: true }, i))
+        } else {
+            let end = scan_quoted_end(b, i + 1).ok_or(LinkError::InvalidParameter)?;
+            Ok((LinkParam { name, value: &b[i + 1..end], quoted: true }, skip_ows(b, end + 1)))
+        }
     } else {
-        let ve = scan_tchar_end(b, i);
+        let ve = if VALIDATE { scan_tchar_end(b, i) } else { scan_link_token_end_trusted(b, i) };
         ensure!(ve > i, LinkError::InvalidParameter);
         let value = &b[i..ve];
         i = skip_ows(b, ve);
-        ensure!(i >= b.len() || matches!(b[i], b';' | b','), LinkError::InvalidParameter);
+        if VALIDATE {
+            ensure!(i >= b.len() || matches!(b[i], b';' | b','), LinkError::InvalidParameter);
+        }
         Ok((LinkParam { name, value, quoted: false }, i))
     }
 }
 #[inline]
-fn scan_link_value(b: &[u8], mut i: usize) -> Result<(LinkValue<'_>, usize), LinkError> {
+fn scan_link_value<const VALIDATE: bool>(b: &[u8], mut i: usize) -> Result<(LinkValue<'_>, usize), LinkError> {
     let len = b.len();
     ensure!(i < len && b[i] == b'<', LinkError::MissingOpenAngle);
     i += 1;
     let ts = i;
-    while i + 8 <= len {
-        let m = target_stop_mask(read_le_u64(b, i));
-        if m != 0 {
-            i += (m.trailing_zeros() as usize) >> 3;
-            break;
+    if VALIDATE {
+        while i + 8 <= len {
+            let m = target_stop_mask(read_le_u64(b, i));
+            if m != 0 {
+                i += (m.trailing_zeros() as usize) >> 3;
+                break;
+            }
+            i += 8;
         }
-        i += 8;
+        while i < len && b[i] != b'>' {
+            ensure!(is_valid_target_byte(b[i]), LinkError::InvalidTarget);
+            i += 1;
+        }
+        ensure!(i < len && b[i] == b'>', LinkError::MissingCloseAngle);
+        ensure!(i > ts, LinkError::InvalidTarget);
+    } else {
+        i = find_byte_from_swar(b, ts, b'>').ok_or(LinkError::MissingCloseAngle)?;
     }
-    while i < len && b[i] != b'>' {
-        ensure!(is_valid_target_byte(b[i]), LinkError::InvalidTarget);
-        i += 1;
-    }
-    ensure!(i < len && b[i] == b'>', LinkError::MissingCloseAngle);
-    ensure!(i > ts, LinkError::InvalidTarget);
     let target = &b[ts..i];
     i = skip_ows(b, i + 1);
     let ps = i;
-    while i < len && b[i] == b';' {
-        i = skip_ows(b, i + 1);
-        if i >= len || matches!(b[i], b';' | b',') {
-            return Err(LinkError::InvalidParameter);
+    if VALIDATE {
+        while i < len && b[i] == b';' {
+            i = skip_ows(b, i + 1);
+            if i >= len || matches!(b[i], b';' | b',') {
+                return Err(LinkError::InvalidParameter);
+            }
+            let (_, ni) = scan_link_param::<true>(b, i)?;
+            i = ni;
         }
-        let (_, ni) = scan_link_param(b, i)?;
-        i = ni;
+        ensure!(i >= len || b[i] == b',', LinkError::InvalidParameter);
+    } else {
+        while i < len {
+            let mut k = i;
+            while k + 8 <= len {
+                let w = read_le_u64(b, k);
+                let m = word_has_mask(w, b',') | word_has_mask(w, b'"');
+                if m != 0 {
+                    k += (m.trailing_zeros() as usize) >> 3;
+                    break;
+                }
+                k += 8;
+            }
+            while k < len && b[k] != b',' && b[k] != b'"' {
+                k += 1;
+            }
+            i = k;
+            if i >= len || b[i] == b',' {
+                break;
+            }
+            i = scan_quoted_end(b, i + 1).ok_or(LinkError::InvalidParameter)? + 1;
+        }
     }
-    ensure!(i >= len || b[i] == b',', LinkError::InvalidParameter);
     Ok((LinkValue { target, params: &b[ps..i] }, i))
 }
 #[inline(never)]
@@ -331,7 +302,7 @@ impl<'a> LinkValue<'a> {
     pub fn parse(input: &'a [u8]) -> Result<Self, LinkError> {
         let s = trim_ows(input);
         ensure!(!s.is_empty(), LinkError::Empty);
-        let (lv, end) = scan_link_value(s, 0)?;
+        let (lv, end) = scan_link_value::<true>(s, 0)?;
         ensure!(end == s.len(), LinkError::InvalidParameter);
         Ok(lv)
     }
@@ -439,8 +410,23 @@ impl<'a> Link<'a> {
     }
 }
 
-#[doc = "Parses and validates an RFC 8288 `Link` header value into a zero-copy [`Link`]."]
-pub fn parse_link(input: &[u8]) -> Result<Link<'_>, LinkError> {
+/// Validates an RFC 8288 `Link` header value and invokes `visit` for each [`LinkValue`] in a single pass, returning the number of link-values visited.
+///
+/// Because validation and visitation happen in one pass, `visit` may be called for earlier valid
+/// entries before an error is returned on a later malformed entry.
+///
+/// ```
+/// use marbhttp_header_secure::link::parse_link_each;
+/// let mut next_target = None;
+/// let count = parse_link_each(b"</p/2>; rel=\"next\", </s.css>; rel=preload", |lv| {
+///     if lv.has_rel(b"next") {
+///         next_target = Some(lv.target);
+///     }
+/// }).unwrap();
+/// assert_eq!((count, next_target), (2, Some(b"/p/2".as_slice())));
+/// ```
+#[inline]
+pub fn parse_link_each<'a>(input: &'a [u8], mut visit: impl FnMut(LinkValue<'a>)) -> Result<usize, LinkError> {
     let s = trim_ows(input);
     ensure!(!s.is_empty(), LinkError::Empty);
     let (mut i, mut count) = (0usize, 0usize);
@@ -449,7 +435,8 @@ pub fn parse_link(input: &[u8]) -> Result<Link<'_>, LinkError> {
         if i >= s.len() {
             break;
         }
-        let (_, ni) = scan_link_value(s, i)?;
+        let (lv, ni) = scan_link_value::<true>(s, i)?;
+        visit(lv);
         count += 1;
         i = skip_ows(s, ni);
         if i < s.len() {
@@ -458,6 +445,13 @@ pub fn parse_link(input: &[u8]) -> Result<Link<'_>, LinkError> {
         }
     }
     ensure!(count > 0, LinkError::Empty);
+    Ok(count)
+}
+
+#[doc = "Parses and validates an RFC 8288 `Link` header value into a zero-copy [`Link`]."]
+pub fn parse_link(input: &[u8]) -> Result<Link<'_>, LinkError> {
+    let s = trim_ows(input);
+    parse_link_each(s, |_| {})?;
     Ok(Link { raw: s })
 }
 

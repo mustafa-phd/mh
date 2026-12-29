@@ -1,5 +1,10 @@
 //! HeaderMap and RFC 9651 Structured Field Values integration tests.
 
+#[path = "common/enc.rs"]
+mod enc;
+
+use enc::enc_with;
+
 fn pack_hdrs(pairs: &[(&[u8], &[u8])]) -> (Vec<u8>, Vec<marbhttp_header_secure::Header>) {
     let (mut raw, mut hs) = (Vec::new(), Vec::with_capacity(pairs.len()));
     for &(k, v) in pairs {
@@ -10,13 +15,6 @@ fn pack_hdrs(pairs: &[(&[u8], &[u8])]) -> (Vec<u8>, Vec<marbhttp_header_secure::
         hs.push(marbhttp_header_secure::Header { name: marbhttp_header_secure::Span { off: no, len: k.len() as u32 }, value: marbhttp_header_secure::Span { off: vo, len: v.len() as u32 } });
     }
     (raw, hs)
-}
-
-fn enc_with<T, E: core::fmt::Debug>(cap: usize, f: impl FnOnce(&mut marbhttp_header_secure::SliceSink<'_>) -> Result<T, E>) -> Vec<u8> {
-    let mut buf = vec![0u8; cap];
-    let mut sink = marbhttp_header_secure::SliceSink::new(&mut buf);
-    f(&mut sink).expect("encode should succeed");
-    sink.as_slice().to_vec()
 }
 
 fn assert_enc_err<T: PartialEq + core::fmt::Debug, E: PartialEq + core::fmt::Debug>(cap: usize, expected: E, f: impl FnOnce(&mut marbhttp_header_secure::SliceSink<'_>) -> Result<T, E>) {
@@ -1938,7 +1936,7 @@ mod wave_46a_parity {
         let raw = b"Hostexample.comX-Up1bad\x00namev";
         let ok_hdrs = [Header { name: Span { off: 0, len: 4 }, value: Span { off: 4, len: 11 } }, Header { name: Span { off: 15, len: 4 }, value: Span { off: 19, len: 1 } }];
         let bad_hdrs = [ok_hdrs[0], ok_hdrs[1], Header { name: Span { off: 20, len: 8 }, value: Span { off: 28, len: 1 } }];
-        assert!(map.extend_from_headers(raw, &bad_hdrs).is_err());
+        assert_eq!(map.extend_from_headers(raw, &bad_hdrs), Err(SecureError::MalformedHeaderName));
         assert!(map.is_empty() && map._all_custom_names_lowercase());
         map.extend_from_headers(raw, &ok_hdrs).unwrap();
         assert!(!map._all_custom_names_lowercase() && map._max_name_len() == 4 && map._max_value_len() == 11);
@@ -1958,11 +1956,16 @@ mod wave_46a_parity {
 
             // Reject CTL byte (0x01 and 0x7F) at start, middle, and end of value
             if len > 0 {
-                for &bad_b in &[0x01u8, 0x7Fu8, b'\r', b'\n'] {
+                for &(bad_b, expected_err) in &[
+                    (0x01u8, SecureError::Parse(marbhttp_header_secure::ParseError::Invalid)),
+                    (0x7Fu8, SecureError::Parse(marbhttp_header_secure::ParseError::Invalid)),
+                    (b'\r', SecureError::BareLineEnding),
+                    (b'\n', SecureError::BareLineEnding),
+                ] {
                     for pos in [0, len / 2, len - 1] {
                         let mut bad = req.clone();
                         bad[43 + pos] = bad_b;
-                        assert!(verify_http1_request_head(&bad, &cfg).is_err(), "len={len} pos={pos} bad_b={bad_b:#x}");
+                        assert_eq!(verify_http1_request_head(&bad, &cfg), Err(expected_err), "len={len} pos={pos} bad_b={bad_b:#x}");
                     }
                 }
             }
