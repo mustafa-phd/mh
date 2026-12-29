@@ -260,7 +260,7 @@ pub fn decode_http2_settings(input: &[u8], max_frame_size: u32, out: &mut Vec<u8
     out.clear();
     decode_http2_settings_into(input, max_frame_size, out).map(|_| ())
 }
-#[inline(always)]
+#[inline]
 pub(crate) fn decode_h2c_settings_state(input: &[u8], max_frame_size: u32, max_settings_entries: usize, eff_enc_hts: usize, mut on_ext: impl FnMut(u16, u32)) -> Result<RemoteSettingsState, H2Error> {
     let mut st = RemoteSettingsState::default_initial();
     for_each_http2_setting(input, max_frame_size, max_settings_entries.saturating_mul(6), |s, _| {

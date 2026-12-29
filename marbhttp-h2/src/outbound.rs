@@ -85,7 +85,7 @@ impl<'a> H2OutboundValidator<'a> {
         };
         Self { inner: OutboundHeaderValidator::new(mode), kind, cfg: eff_cfg, max_list }
     }
-    #[inline(always)]
+    #[inline]
     pub(crate) fn push(&mut self, name: &[u8], value: &'a [u8]) -> Result<(), H2Error> {
         if name.first() == Some(&b':') {
             match self.kind {

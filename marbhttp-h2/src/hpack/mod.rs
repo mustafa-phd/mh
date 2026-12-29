@@ -111,7 +111,6 @@ pub(super) const STATIC_FAST_CAP: usize = 6;
 pub(super) const NO_REQ_TABLE_SIZE_UPDATE: usize = usize::MAX;
 pub(super) const DYN_META_IS_PRIORITY: u8 = 1 << 7;
 pub(super) const SPAN_NONE: Span = Span { off: u32::MAX, len: 0 };
-pub(super) const ZERO_SPAN: Span = Span { off: 0, len: 0 };
 pub(super) const HASH_INIT_CAP: usize = 128;
 pub(super) const HASH_MAX_PROBE: usize = 16;
 pub(super) const RK_REG: u8 = 0;

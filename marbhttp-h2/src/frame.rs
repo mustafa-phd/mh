@@ -95,16 +95,7 @@ doc_struct_enum! {
         Unknown => "Unknown extension frame (ignored per RFC 9113 §4.1)." { header: FrameHeader => "Raw frame header.", payload: &'a [u8] => "Raw frame payload.", }
     }
 }
-doc_struct_enum! {
-    /// RFC 9297 §3.2 HTTP Capsule borrowing its payload slice directly from the stream `DATA` buffer.
-    #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum Capsule<'a> {
-        Datagram => "RFC 9297 §3.5 `DATAGRAM` (`0x00`) capsule carrying an HTTP Datagram payload." { payload: &'a [u8] => "HTTP Datagram payload bytes.", }
-        Unknown => "Unknown or extension capsule type (RFC 9297 §3.2: endpoints skip; intermediaries may forward)." { capsule_type: u64 => "Raw capsule type VarInt identifier.", value: &'a [u8] => "Raw capsule value bytes.", }
-    }
-}
-
-pub use capsule::CAPSULE_TYPE_DATAGRAM;
+pub use capsule::{Capsule, CAPSULE_TYPE_DATAGRAM};
 
 macro_rules! flag_if {
     ($c:expr, $f:expr) => {
@@ -491,7 +482,7 @@ fn validate_settings_payload(ack: bool, payload: &[u8], validate_entries: bool) 
     }
     Ok(())
 }
-#[inline(always)]
+#[inline]
 fn copy_frame_parts(dst: &mut [u8], hdr: &[u8; FRAME_HEADER_LEN], p0: &[u8], p1: &[u8], pad_zeros: usize) {
     dst[..FRAME_HEADER_LEN].copy_from_slice(hdr);
     let mut off = FRAME_HEADER_LEN;
@@ -707,46 +698,14 @@ const fn map_capsule_err(e: capsule::CapsuleCodecError) -> H2Error {
         _ => H2Error::CapsuleError,
     }
 }
-impl<'a> Capsule<'a> {
-    #[doc = "Returns the wire VarInt capsule type identifier."]
-    #[inline]
-    pub const fn capsule_type(&self) -> u64 {
-        match *self {
-            Self::Datagram { .. } => CAPSULE_TYPE_DATAGRAM,
-            Self::Unknown { capsule_type, .. } => capsule_type,
-        }
-    }
-    #[doc = "Returns the borrowed capsule value/payload slice."]
-    #[inline]
-    pub const fn payload(&self) -> &'a [u8] {
-        match *self {
-            Self::Datagram { payload } => payload,
-            Self::Unknown { value, .. } => value,
-        }
-    }
-    #[doc = "Returns `true` if this capsule has an unrecognized type."]
-    #[inline]
-    pub const fn is_unknown(&self) -> bool {
-        matches!(self, Self::Unknown { .. })
-    }
-}
-#[inline]
-const fn make_capsule(capsule_type: u64, value: &[u8]) -> Capsule<'_> {
-    if capsule_type == CAPSULE_TYPE_DATAGRAM {
-        Capsule::Datagram { payload: value }
-    } else {
-        Capsule::Unknown { capsule_type, value }
-    }
-}
 #[doc = "Decodes a single RFC 9297 §3.2 HTTP Capsule (`Type` VarInt + `Length` VarInt + `Value`) from `buf`."]
 #[inline]
 pub fn decode_capsule(buf: &[u8], max_capsule_len: usize) -> Result<(Capsule<'_>, usize), H2Error> {
-    let (ty, value, total) = capsule::decode_raw_capsule(buf, max_capsule_len).map_err(map_capsule_err)?;
-    Ok((make_capsule(ty, value), total))
+    capsule::decode_capsule(buf, max_capsule_len).map_err(map_capsule_err)
 }
 #[inline(never)]
 fn encode_capsule_dyn(capsule: &Capsule<'_>, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
-    capsule::encode_raw_capsule_parts(capsule.capsule_type(), &[], capsule.payload(), out).map_err(map_capsule_err)
+    capsule::encode_capsule(capsule, out).map_err(map_capsule_err)
 }
 #[doc = "Encodes an RFC 9297 §3.2 [`Capsule`] directly into any [`ByteSink`] with zero intermediate heap allocations."]
 #[inline(always)]
@@ -761,5 +720,5 @@ marbhttp_header_secure::define_capsule_reader!(
     H2Error,
     H2Error::CapsuleError,
     map_capsule_err,
-    make_capsule
+    Capsule::from_raw
 );

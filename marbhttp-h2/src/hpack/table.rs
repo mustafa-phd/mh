@@ -1,14 +1,14 @@
 //! HPACK dynamic table, reusable scratch buffer, fast-request metadata cache, and shared open-addressed hash probing.
 
-use super::{BLOCK_HDR_MAX, HASH_INIT_CAP, HASH_MAX_PROBE, SPAN_NONE, STATIC_ARENA_LEN, STATIC_FAST_CAP, STATIC_META_U32, STATIC_PACKED_BUF, ZERO_SPAN};
+use super::{BLOCK_HDR_MAX, HASH_INIT_CAP, HASH_MAX_PROBE, SPAN_NONE, STATIC_ARENA_LEN, STATIC_FAST_CAP, STATIC_META_U32, STATIC_PACKED_BUF};
 use crate::error::H2Error;
 use alloc::vec::Vec;
 use marbhttp_header_secure::{
-    binary_http::{pack_prov, BinaryRequestHead, DynamicArena, FieldBlock, FieldBlockInlineParts, ValidationProvenance, FIELD_BLOCK_INLINE_HDRS},
-    host_valid, impl_default, parse_content_length, Header as SpanHeader, SecureConfig, Span,
+    binary_http::{pack_prov, BinaryRequestHead, DynamicArena, FastReqCache, FieldBlock, FieldBlockInlineParts, ValidationProvenance, FIELD_BLOCK_INLINE_HDRS},
+    impl_default, Header as SpanHeader, SecureConfig, Span,
 };
 
-#[inline(always)]
+#[inline]
 pub(super) fn probe_insert(slots: &mut [(u32, u32)], used: &mut usize, hash: usize, val: (u32, u32), dropped: u32, count: u32) -> bool {
     let (mask, mut i, mut oldest_i, mut oldest_age) = (slots.len() - 1, hash & (slots.len() - 1), 0usize, u32::MAX);
     for _ in 0..HASH_MAX_PROBE {
@@ -32,7 +32,7 @@ pub(super) fn probe_insert(slots: &mut [(u32, u32)], used: &mut usize, hash: usi
     *used * 4 >= slots.len() * 3 || (count as usize) * 4 >= slots.len() * 3
 }
 
-#[inline(always)]
+#[inline]
 pub(super) fn probe_find(slots: &[(u32, u32)], hash: usize, want_fp: u32, mut on_match: impl FnMut(u32) -> Option<usize>) -> Option<usize> {
     let mask = slots.len() - 1;
     let mut i = hash & mask;
@@ -51,75 +51,7 @@ pub(super) fn probe_find(slots: &[(u32, u32)], hash: usize, want_fp: u32, mut on
     None
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(super) struct FastReqCache {
-    pub(super) method: Span,
-    pub(super) scheme: Span,
-    pub(super) authority: Span,
-    pub(super) path: Span,
-    pub(super) cl_val: u64,
-    pub(super) dec_len: u16,
-    pub(super) hdr_len: u8,
-    pub(super) has_cl: bool,
-}
-
-pub(super) const EMPTY_FAST_REQ: FastReqCache = FastReqCache { method: ZERO_SPAN, scheme: ZERO_SPAN, authority: ZERO_SPAN, path: ZERO_SPAN, cl_val: 0, dec_len: 0, hdr_len: 0, has_cl: false };
-
-#[inline(never)]
-pub(super) fn compute_fast_req(hdrs: &[SpanHeader], buf: &[u8], prov: u64, rk_p: u64, hi_ok: bool, hi_cl: Option<usize>) -> Option<FastReqCache> {
-    let n = hdrs.len();
-    if !(4..=BLOCK_HDR_MAX).contains(&n) || !hi_ok || buf.len() > u16::MAX as usize {
-        return None;
-    }
-    let (m_sp, s_sp, a_sp, p_sp, a_i, p_i) = if (rk_p & 0xFFFF) == 0x4321 {
-        (hdrs[0].value, hdrs[1].value, hdrs[2].value, hdrs[3].value, 2usize, 3usize)
-    } else {
-        let (mut idx, mut seen, mut p4) = ([0usize; 4], 0u8, (rk_p & 0xFFFF) as u16);
-        for i in 0..4 {
-            let r = (p4 & 0xF) as u8;
-            p4 >>= 4;
-            if r == 0 || r > 4 {
-                return None;
-            }
-            let b = 1u8 << (r - 1);
-            if (seen & b) != 0 {
-                return None;
-            }
-            seen |= b;
-            idx[(r - 1) as usize] = i;
-        }
-        (hdrs[idx[0]].value, hdrs[idx[1]].value, hdrs[idx[2]].value, hdrs[idx[3]].value, idx[2], idx[3])
-    };
-    let rest = rk_p >> 16;
-    let lo_cl = if rest == 0 {
-        None
-    } else {
-        let tz = rest.trailing_zeros() & !3;
-        if (rest >> tz) != 5 {
-            return None;
-        }
-        Some(4 + ((tz >> 2) as usize))
-    };
-    let cl_idx = match (lo_cl, hi_cl) {
-        (Some(_), Some(_)) => return None,
-        (Some(c), None) | (None, Some(c)) => Some(c),
-        (None, None) => None,
-    };
-    let mut reg_mask = ((1u64 << n.min(16)) - 1) & !0xFu64;
-    if let Some(ci) = lo_cl {
-        reg_mask &= !(1u64 << ci);
-    }
-    let (valid_value, valid_pchar) = ((prov >> 16) & 0xFFFF, prov >> 48);
-    if (valid_value & reg_mask) != reg_mask || ((valid_pchar >> p_i) & 1) == 0 {
-        return None;
-    }
-    let path = p_sp.as_slice(buf);
-    if path.first() != Some(&b'/') || path.get(1) == Some(&b'/') || (((valid_pchar >> a_i) & 1) == 0 && !host_valid(a_sp.as_slice(buf))) {
-        return None;
-    }
-    let (has_cl, cl_val) = if let Some(ci) = cl_idx { (true, parse_content_length(hdrs.get(ci)?.value.as_slice(buf))?) } else { (false, 0) };
-    Some(FastReqCache { method: m_sp, scheme: s_sp, authority: a_sp, path: p_sp, cl_val, dec_len: buf.len() as u16, hdr_len: n as u8, has_cl })
-}
+pub(super) const EMPTY_FAST_REQ: FastReqCache = FastReqCache::empty_with_val_bound(0);
 
 #[derive(Clone, Debug)]
 pub(super) struct DynIndex {
@@ -223,11 +155,6 @@ pub struct HeaderBlockScratch {
     pub(super) static_len: u8,
     pub(super) priority_val: Span,
     pub(super) fast_req: FastReqCache,
-    pub(super) lazy_rk_packed: u64,
-    pub(super) lazy_prov: u64,
-    pub(super) lazy_hi_cl: u8,
-    pub(super) lazy_flags: u8,
-    pub(super) max_name_len: u16,
     pub(super) never_indexed_mask: u64,
     pub(super) fast_req_valid: bool,
     pub(super) slow_dirty: bool,
@@ -253,11 +180,6 @@ impl HeaderBlockScratch {
             static_len: 0,
             priority_val: SPAN_NONE,
             fast_req: EMPTY_FAST_REQ,
-            lazy_rk_packed: 0,
-            lazy_prov: 0,
-            lazy_hi_cl: u8::MAX,
-            lazy_flags: 0,
-            max_name_len: 0,
             never_indexed_mask: 0,
             fast_req_valid: false,
             slow_dirty: false,
@@ -266,7 +188,7 @@ impl HeaderBlockScratch {
 
     #[inline(always)]
     pub(super) fn reset_fast_meta(&mut self) {
-        (self.fast_req_valid, self.lazy_flags, self.lazy_rk_packed, self.lazy_prov, self.lazy_hi_cl, self.max_name_len) = (false, 0, 0, 0, u8::MAX, 0);
+        self.fast_req_valid = false;
     }
 
     /// Clears decoded headers while preserving allocated capacity.
@@ -369,31 +291,14 @@ impl HeaderBlockScratch {
         Ok(m)
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn try_fast_request(&self, cfg: &SecureConfig) -> Option<BinaryRequestHead> {
-        let f = if self.fast_req_valid {
-            self.fast_req
-        } else if self.lazy_flags != 0 && self.static_len == 0 {
-            compute_fast_req(self.block.headers(), self.block.buffer(), self.lazy_prov, self.lazy_rk_packed, (self.lazy_flags & 2) != 0, (self.lazy_hi_cl != u8::MAX).then_some(self.lazy_hi_cl as usize))?
-        } else {
-            return None;
-        };
-        let n = f.hdr_len as usize;
-        if n > cfg.max_headers || (self.max_name_len as usize) > cfg.max_name || (f.dec_len as usize) > cfg.max_value || (f.path.len as usize) > cfg.max_target || (f.has_cl && f.cl_val > cfg.max_content_length) {
+        if !self.fast_req_valid {
             return None;
         }
-        Some(BinaryRequestHead {
-            method: f.method,
-            scheme: Some(f.scheme),
-            authority: Some(f.authority),
-            path: Some(f.path),
-            protocol: None,
-            host: None,
-            priority: self.priority_value(),
-            content_length: f.has_cl.then_some(f.cl_val),
-            regular_start: 4,
-            header_count: n,
-        })
+        let mut head = self.fast_req.to_head(self.block.len(), cfg)?;
+        head.priority = self.priority_value();
+        Some(head)
     }
 
     #[inline(always)]
