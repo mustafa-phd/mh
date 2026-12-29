@@ -1,14 +1,9 @@
+mod common;
+use common::with_sink;
 use marbhttp_header::content_disposition::{encode_rfc8187_utf8, parse_content_disposition, ContentDispositionBuilder, DispositionError, DispositionType};
 use marbhttp_header::media::{encode_content_encoding, encode_media_type, format_media_type_into, parse_media_type, ContentCoding, MediaTypeBuildError, MediaTypeBuilder};
 use marbhttp_header::uri::{encode_query_pairs, encode_query_pairs_slice, parse_target_bytes, percent_decode, QueryBuildError, QueryBuilder, QueryIter};
 use marbhttp_header::{encode_allow, ByteSink, Method, SinkOverflow, SliceSink};
-
-fn with_sink<const N: usize, R>(f: impl FnOnce(&mut SliceSink<'_>) -> R) -> (R, Vec<u8>) {
-    let mut buf = [0u8; N];
-    let mut sink = SliceSink::new(&mut buf);
-    let r = f(&mut sink);
-    (r, sink.as_slice().to_vec())
-}
 
 #[test]
 fn query_builder_roundtrip_and_encoding() {
@@ -93,6 +88,8 @@ fn media_type_builder_rejects_injection_and_invalid_tokens() {
     for &(ty, sub, params, err) in &[
         (b"".as_slice(), b"json".as_slice(), &[][..], MediaTypeBuildError::InvalidType),
         (b"text/html", b"plain", &[], MediaTypeBuildError::InvalidType),
+        (b"text", b"", &[], MediaTypeBuildError::InvalidSubtype),
+        (b"text", b"plain/extra", &[], MediaTypeBuildError::InvalidSubtype),
         (b"text\r\n", b"plain", &[], MediaTypeBuildError::ControlChar),
         (b"text", b"plain\nEvil: 1", &[], MediaTypeBuildError::ControlChar),
         (b"text", b"plain", &[(b"bad name".as_slice(), b"v".as_slice())], MediaTypeBuildError::InvalidParamName),

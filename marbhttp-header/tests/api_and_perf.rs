@@ -1,11 +1,7 @@
 //! API symmetry, cross-crate parity, and performance/regression guard integration tests.
 
-fn with_sink<const N: usize, R>(f: impl FnOnce(&mut marbhttp_header::SliceSink<'_>) -> R) -> (R, Vec<u8>) {
-    let mut buf = [0u8; N];
-    let mut sink = marbhttp_header::SliceSink::new(&mut buf);
-    let r = f(&mut sink);
-    (r, sink.as_slice().to_vec())
-}
+mod common;
+use common::with_sink;
 
 mod api_symmetry {
     use marbhttp_header::{
@@ -437,7 +433,7 @@ mod perf_and_api_parity {
             .expect("secure resume should complete");
         assert_eq!((got.consumed, got.content_length, s_req.headers_slice()), (s_ref.consumed, s_ref.content_length, s_ref_req.headers_slice()));
         let (mut r_req, mut r_cur) = (Request::default(), ParseCursor::new());
-        assert!([40, 140, req.len()].iter().any(|&end| span::parse_request_secure_resume(&req[..end], &mut r_req, &mut r_cur, &cfg_reject).is_err()));
+        assert!([40, 140, req.len()].iter().any(|&end| span::parse_request_secure_resume(&req[..end], &mut r_req, &mut r_cur, &cfg_reject) == Err(span::SecureError::UnderscoreInHeaderName)));
     }
     #[test]
     fn lazy_index_headers_and_build_header_index_parity() {
@@ -1247,21 +1243,21 @@ mod wave_55a2_header_simd_tests {
         // Transfer-Encoding: chunked on response (200 OK ok, 304 / HTTP/1.0 rejected)
         let te_ok = b"HTTP/1.1 200 OK\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n";
         assert!(matches!(parse_response_secure_default(te_ok, &mut resp), Ok(SecureResponseStatus::Complete(o)) if o.is_chunked && o.connection.has_keep_alive()));
-        for bad_resp in [
-            b"HTTP/1.1 304 Not Modified\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\nTransfer-Encoding: chunked\r\n\r\n".as_slice(),
-            b"HTTP/1.0 200 OK\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\nTransfer-Encoding: chunked\r\n\r\n",
+        for &(bad_resp, expected_err) in &[
+            (b"HTTP/1.1 304 Not Modified\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\nTransfer-Encoding: chunked\r\n\r\n".as_slice(), SecureError::UnexpectedBody),
+            (b"HTTP/1.0 200 OK\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\nTransfer-Encoding: chunked\r\n\r\n".as_slice(), SecureError::MalformedTransferEncoding),
         ] {
-            assert!(parse_response_secure_default(bad_resp, &mut resp).is_err());
+            assert_eq!(parse_response_secure_default(bad_resp, &mut resp), Err(expected_err));
         }
 
         // CL + TE conflict and duplicate TE/CL/Host rejected
         assert_eq!(
             (
                 parse_request_secure_default(b"POST /x HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\nUser-Agent: ua/1\r\n\r\n", &mut req),
-                parse_request_secure_default(b"POST /x HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\nUser-Agent: ua/1\r\n\r\n", &mut req).is_err(),
+                parse_request_secure_default(b"POST /x HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\nUser-Agent: ua/1\r\n\r\n", &mut req),
                 parse_request_secure_default(b"GET /x HTTP/1.1\r\nHost: a.com\r\nHost: b.com\r\nUser-Agent: ua/1\r\nAccept: */*\r\n\r\n", &mut req)
             ),
-            (Err(SecureError::ContentLengthAndTransferEncoding), true, Err(SecureError::DuplicateHost))
+            (Err(SecureError::ContentLengthAndTransferEncoding), Err(SecureError::DuplicateTransferEncoding), Err(SecureError::DuplicateHost))
         );
 
         // HTTP2-Settings header (len 14, 'h') must be detected by sec_mask
