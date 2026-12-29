@@ -1346,3 +1346,155 @@ fn wave41a_multipart_constraints_hash_reexports_rfc8187_tab_and_utf8_filenames()
         assert_eq!(field_res.unwrap().unwrap().text().unwrap(), "v");
     }
 }
+
+#[test]
+fn multipart_rule_session_and_swapped_slice_soundness() {
+    assert!(core::mem::size_of::<MultipartDecoder>() <= 272);
+
+    // Build > RULE_INDEX_THRESHOLD (8) rules including an escaped field name.
+    let names: Vec<Vec<u8>> = (0..20).map(|i| format!("field_{i}").into_bytes()).collect();
+    let mut rule_list: Vec<FieldRule<'_>> = names.iter().map(|n| FieldRule::new(n.as_slice()).with_max_body(16)).collect();
+    rule_list.push(FieldRule::new(b"esc\"name").with_max_body(8));
+    let rules = MultipartFieldRules::allowlist(&rule_list);
+
+    let wire = enc_ts(b"sess-bnd", |enc, w| {
+        enc.start_form_part(b"field_0", None, Some(b"text/plain"), [(b"X-Custom".as_slice(), b"1".as_slice())], w).unwrap();
+        enc.write_body(b"hello", w).unwrap();
+        enc.start_form_part_escaped(b"esc\"name", None, Some(b"text/plain"), [], w).unwrap();
+        enc.write_body(b"12345678", w).unwrap();
+        enc.start_form_part(b"field_19", None, Some(b"application/octet-stream"), [], w).unwrap();
+        enc.write_body(b"tail", w).unwrap();
+    });
+
+    // Stream through MultipartRuleSession across small and full chunk sizes.
+    for step_sz in [1usize, 7, 32, wire.len()] {
+        let mut dec = mp_dec(b"sess-bnd", MultipartConfig::new());
+        let mut sess = dec.rule_session(&rules);
+        assert_eq!(sess.boundary(), b"sess-bnd");
+        let (mut pos, mut avail, mut bodies, mut cur_body) = (0usize, step_sz.min(wire.len()), Vec::new(), Vec::new());
+        loop {
+            match sess.step(&wire[pos..avail]).unwrap() {
+                MultipartStep::PartStart { consumed } => {
+                    pos += consumed;
+                    cur_body.clear();
+                }
+                MultipartStep::Header { consumed, .. } | MultipartStep::HeadersEnd { consumed } => {
+                    pos += consumed;
+                }
+                MultipartStep::Body { data, consumed } => {
+                    cur_body.extend_from_slice(data);
+                    pos += consumed;
+                }
+                MultipartStep::PartEnd { consumed } => {
+                    pos += consumed;
+                    bodies.push(core::mem::take(&mut cur_body));
+                }
+                MultipartStep::Done { consumed } => {
+                    pos += consumed;
+                    if pos >= wire.len() {
+                        break;
+                    }
+                    if pos == avail {
+                        avail = (avail + step_sz).min(wire.len());
+                    }
+                }
+                MultipartStep::Incomplete { consumed } => {
+                    pos += consumed;
+                    if avail == wire.len() && consumed == 0 {
+                        break;
+                    }
+                    avail = (avail + step_sz).min(wire.len());
+                }
+            }
+        }
+        sess.finish_eof().unwrap();
+        assert!(sess.is_done() && sess.part_count() == 3 && sess.total_body_bytes() == 17);
+        assert_eq!(bodies, vec![b"hello".to_vec(), b"12345678".to_vec(), b"tail".to_vec()]);
+    }
+
+    // Error parity under MultipartRuleSession: FieldNotAllowed, PartBodyTooLarge, InvalidContentDisposition, unnamed part.
+    for (bad_wire, expected) in [
+        (b"--sess-bnd\r\nContent-Disposition: form-data; name=\"nope\"\r\n\r\nhi\r\n--sess-bnd--\r\n".as_slice(), MultipartError::FieldNotAllowed),
+        (b"--sess-bnd\r\nContent-Disposition: form-data; name=\"esc\\\"name\"\r\n\r\n123456789\r\n--sess-bnd--\r\n".as_slice(), MultipartError::PartBodyTooLarge),
+        (b"--sess-bnd\r\nContent-Disposition: form-data; name=\"field_0\"\r\nContent-Disposition: form-data; name=\"field_1\"\r\n\r\nhi\r\n--sess-bnd--\r\n".as_slice(), MultipartError::InvalidContentDisposition),
+        (b"--sess-bnd\r\nContent-Type: text/plain\r\n\r\nhi\r\n--sess-bnd--\r\n".as_slice(), MultipartError::FieldNotAllowed),
+    ] {
+        let mut dec = mp_dec(b"sess-bnd", MultipartConfig::new());
+        let mut sess = dec.rule_session(&rules);
+        let mut pos = 0usize;
+        let mut err = None;
+        while pos < bad_wire.len() {
+            match sess.step(&bad_wire[pos..]) {
+                Ok(
+                    MultipartStep::PartStart { consumed } | MultipartStep::Header { consumed, .. } | MultipartStep::HeadersEnd { consumed } | MultipartStep::Body { consumed, .. } | MultipartStep::PartEnd { consumed },
+                ) => {
+                    pos += consumed;
+                }
+                Ok(MultipartStep::Done { .. } | MultipartStep::Incomplete { .. }) => break,
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+        assert_eq!(err, Some(expected));
+    }
+
+    // Soundness of step_with_rules when caller mutates/swaps two >8-rule slices at the exact same stack address.
+    let mut stack_rules = [
+        FieldRule::new(b"a0"),
+        FieldRule::new(b"a1"),
+        FieldRule::new(b"a2"),
+        FieldRule::new(b"a3"),
+        FieldRule::new(b"a4"),
+        FieldRule::new(b"a5"),
+        FieldRule::new(b"a6"),
+        FieldRule::new(b"a7"),
+        FieldRule::new(b"a8"),
+        FieldRule::new(b"only_first"),
+    ];
+    let swap_wire = b"--sw\r\nContent-Disposition: form-data; name=\"only_first\"\r\nContent-Type: text/plain\r\n\r\nok\r\n--sw\r\nContent-Disposition: form-data; name=\"only_first\"\r\n\r\nok\r\n--sw--\r\n";
+    let mut dec = mp_dec(b"sw", MultipartConfig::new());
+    let mut pos = 0usize;
+    // Decode first part with `only_first` allowed.
+    loop {
+        let r = MultipartFieldRules::allowlist(&stack_rules);
+        match dec.step_with_rules(&swap_wire[pos..], &r).unwrap() {
+            MultipartStep::PartEnd { consumed } => {
+                pos += consumed;
+                break;
+            }
+            MultipartStep::PartStart { consumed } | MultipartStep::Header { consumed, .. } | MultipartStep::HeadersEnd { consumed } | MultipartStep::Body { consumed, .. } => {
+                pos += consumed;
+            }
+            other => panic!("unexpected step: {other:?}"),
+        }
+    }
+    // Mutate the last rule in place at the exact same stack address!
+    stack_rules[9] = FieldRule::new(b"only_second");
+    let mut err = None;
+    while pos < swap_wire.len() {
+        let r = MultipartFieldRules::allowlist(&stack_rules);
+        match dec.step_with_rules(&swap_wire[pos..], &r) {
+            Ok(MultipartStep::PartStart { consumed } | MultipartStep::Header { consumed, .. } | MultipartStep::HeadersEnd { consumed } | MultipartStep::Body { consumed, .. } | MultipartStep::PartEnd { consumed }) => {
+                pos += consumed;
+            }
+            Ok(MultipartStep::Done { .. } | MultipartStep::Incomplete { .. }) => break,
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+        }
+    }
+    assert_eq!(err, Some(MultipartError::FieldNotAllowed));
+
+    #[cfg(feature = "alloc")]
+    {
+        let mut dec2 = mp_dec(b"sess-bnd", MultipartConfig::new());
+        let collected = dec2.collect_bounded_with_rules(&wire, 1024, &rules).unwrap();
+        assert_eq!(collected.len(), 3);
+        assert_eq!(collected[0].name_str(), Some("field_0"));
+        assert_eq!(collected[1].name_str(), Some("esc\"name"));
+        assert_eq!(collected[2].name_str(), Some("field_19"));
+    }
+}

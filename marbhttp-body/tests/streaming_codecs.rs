@@ -848,3 +848,98 @@ fn deflate_streaming_incremental_freqs_reset_and_huffman_clamping() {
         assert_eq!(decoded, sample);
     }
 }
+
+#[test]
+fn crc32_parallel_slice_by_4_matches_reference_across_lengths_and_splits() {
+    fn ref_crc32(mut crc: u32, data: &[u8]) -> u32 {
+        crc = !crc;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if (crc & 1) != 0 { 0xEDB8_8320 ^ (crc >> 1) } else { crc >> 1 };
+            }
+        }
+        !crc
+    }
+
+    let mut data = [0u8; 8192];
+    let mut state = 0x9E37_79B9u32;
+    for b in &mut data {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        *b = (state >> 24) as u8;
+    }
+
+    // Exhaustive lengths 0..=2100 plus superblock boundary lengths up to 8192.
+    for len in 0..=2100usize {
+        assert_eq!(crc32_update(0, &data[..len]), ref_crc32(0, &data[..len]), "mismatch at len={len}");
+    }
+    for len in [2559, 2560, 2561, 4095, 4096, 4097, 6143, 6144, 6145, 8191, 8192] {
+        assert_eq!(crc32_update(0, &data[..len]), ref_crc32(0, &data[..len]), "mismatch at len={len}");
+        assert_eq!(crc32_update(0x1234_5678, &data[..len]), ref_crc32(0x1234_5678, &data[..len]), "seeded mismatch at len={len}");
+    }
+
+    // Arbitrary multi-chunk streaming splits must match one-shot reference.
+    let expected_full = ref_crc32(0, &data);
+    for split in [1usize, 3, 7, 17, 511, 512, 513, 1024, 2047, 2048, 2049, 3001] {
+        let mut running = 0u32;
+        for chunk in data.chunks(split) {
+            running = crc32_update(running, chunk);
+        }
+        assert_eq!(running, expected_full, "streaming mismatch at split={split}");
+    }
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn deflate_gzip_zlib_oneshot_reuse_mixed_sizes_and_empty_non_eof() {
+    use marbhttp_body::codec::{CompressionLevel, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, ZlibDecoder, ZlibEncoder};
+
+    fn make_payload(len: usize, seed: u8) -> alloc::vec::Vec<u8> {
+        (0..len).map(|i| if i % 11 < 7 { b'a' + ((i + usize::from(seed)) % 19) as u8 } else { ((i * 29) ^ usize::from(seed)) as u8 }).collect()
+    }
+
+    let sizes = [0usize, 2, 128, 512, 2048, 16_384, 65_535, 70_000, 65_535, 512, 2, 16_384, 70_000, 128];
+
+    // DeflateEncoder reuse across small, MAX_STORED_BLOCK, and >65,535B streaming payloads.
+    let mut d_enc = DeflateEncoder::with_level(CompressionLevel::Default);
+    let mut d_dec = DeflateDecoder::new();
+    for (idx, &sz) in sizes.iter().enumerate() {
+        let payload = make_payload(sz, idx as u8);
+        let wire = run_codec_chunked(&mut d_enc, &payload, payload.len().max(1), 8192).unwrap();
+        let decoded = run_codec_chunked(&mut d_dec, &wire, 4096, 8192).unwrap();
+        assert_eq!(decoded, payload, "deflate roundtrip failed at step {idx} len={sz}");
+        d_enc.reset();
+        d_dec.reset();
+    }
+
+    // Empty non-EOF call followed by <=65,535B EOF call (keeps self.end == 0 && self.pos == 0).
+    let mut out = alloc::vec![0u8; 80_000];
+    let p0 = d_enc.process(b"", &mut out, false).unwrap();
+    assert_eq!((p0.consumed, p0.produced, p0.finished), (0, 0, false));
+    let payload = make_payload(4096, 7);
+    let mut wire = alloc::vec::Vec::new();
+    let mut in_pos = 0usize;
+    loop {
+        let p = d_enc.process(&payload[in_pos..], &mut out, true).unwrap();
+        in_pos += p.consumed;
+        wire.extend_from_slice(&out[..p.produced]);
+        if p.finished {
+            break;
+        }
+    }
+    assert_eq!(codec_all(DeflateDecoder::new(), &wire).unwrap(), payload);
+
+    // GzipEncoder and ZlibEncoder reuse across mixed sizes.
+    let mut g_enc = GzipEncoder::with_level(CompressionLevel::Default);
+    let mut z_enc = ZlibEncoder::with_level(CompressionLevel::Default);
+    for (idx, &sz) in [128usize, 65_535, 70_000, 512, 65_535].iter().enumerate() {
+        let payload = make_payload(sz, idx as u8 + 33);
+        let gwire = run_codec_chunked(&mut g_enc, &payload, payload.len().max(1), 8192).unwrap();
+        assert_eq!(codec_all(GzipDecoder::new(), &gwire).unwrap(), payload);
+        g_enc.reset();
+
+        let zwire = run_codec_chunked(&mut z_enc, &payload, payload.len().max(1), 8192).unwrap();
+        assert_eq!(codec_all(ZlibDecoder::new(), &zwire).unwrap(), payload);
+        z_enc.reset();
+    }
+}

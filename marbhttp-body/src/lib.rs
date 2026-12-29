@@ -54,7 +54,7 @@ pub use crate::form::{FormReadError, FormReader, FormWriteError, FormWriter};
 pub use crate::io::{BodyReader, BodyStreamReader, BodyWriter, Channel, ReadBody, Sender};
 pub use crate::multipart::{
     byteranges_wire_len, decode_rfc8187_utf8, extract_multipart_boundary, parse_content_disposition, unescape_quoted_string, validate_boundary, ContentDisposition, ContentRange, FieldRule, FormPartSpec, MultipartConfig,
-    MultipartDecoder, MultipartEncoder, MultipartError, MultipartFieldRules, MultipartPolicy, MultipartRuleMatcher, MultipartStep, MultipartStreamEncoder,
+    MultipartDecoder, MultipartEncoder, MultipartError, MultipartFieldRules, MultipartPolicy, MultipartRuleMatcher, MultipartRuleSession, MultipartStep, MultipartStreamEncoder,
 };
 #[cfg(feature = "alloc")]
 pub use crate::multipart::{collect_multipart_bounded, collect_multipart_bounded_with_rules, CollectedPart, MultipartBody, MultipartBodyBuilder, MultipartConstraints};

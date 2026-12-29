@@ -177,6 +177,12 @@ pub trait MultipartRuleMatcher {
     fn step_decoder<'a, D: MultipartStreamDecoder + ?Sized>(&self, dec: &mut D, buf: &'a [u8]) -> Result<MS<'a>, ME> {
         dec.step(buf)
     }
+    #[doc(hidden)]
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn collect_bounded<D: MultipartStreamDecoder>(&self, dec: &mut D, input: &[u8], max_total_bytes: usize) -> Result<alloc::vec::Vec<CollectedPart>, ME> {
+        collect_multipart_inner(dec, input, max_total_bytes, |d, b| self.step_decoder(d, b))
+    }
 }
 impl<T: MultipartRuleMatcher + ?Sized> MultipartRuleMatcher for &T {
     #[inline(always)]
@@ -195,6 +201,11 @@ impl<T: MultipartRuleMatcher + ?Sized> MultipartRuleMatcher for &T {
     fn step_decoder<'a, D: MultipartStreamDecoder + ?Sized>(&self, dec: &mut D, buf: &'a [u8]) -> Result<MS<'a>, ME> {
         (**self).step_decoder(dec, buf)
     }
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn collect_bounded<D: MultipartStreamDecoder>(&self, dec: &mut D, input: &[u8], max_total_bytes: usize) -> Result<alloc::vec::Vec<CollectedPart>, ME> {
+        (**self).collect_bounded(dec, input, max_total_bytes)
+    }
 }
 impl MultipartRuleMatcher for MultipartFieldRules<'_> {
     #[inline(always)]
@@ -212,6 +223,11 @@ impl MultipartRuleMatcher for MultipartFieldRules<'_> {
     #[inline]
     fn step_decoder<'a, D: MultipartStreamDecoder + ?Sized>(&self, dec: &mut D, buf: &'a [u8]) -> Result<MS<'a>, ME> {
         dec.step_with_rules(buf, self)
+    }
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn collect_bounded<D: MultipartStreamDecoder>(&self, dec: &mut D, input: &[u8], max_total_bytes: usize) -> Result<alloc::vec::Vec<CollectedPart>, ME> {
+        dec.collect_with_field_rules(input, max_total_bytes, self)
     }
 }
 #[cfg(feature = "alloc")]
@@ -752,6 +768,84 @@ impl MultipartRuleMatcher for IndexedFieldRules<'_, '_> {
     }
 }
 
+#[cfg(feature = "alloc")]
+#[inline(always)]
+fn is_content_disposition_line(buf: &[u8]) -> bool {
+    buf.len() >= 20 && buf[..19].eq_ignore_ascii_case(b"content-disposition") && buf[19] == b':'
+}
+
+#[doc = "Lifetime-bound streaming session that borrows [`MultipartFieldRules`] for a multipart stream and compiles or reuses an O(1) rule index once on entry (under `alloc`)."]
+#[derive(Debug)]
+pub struct MultipartRuleSession<'d, 'r, P = MultipartConfig> {
+    decoder: &'d mut MultipartDecoder<P>,
+    rules: &'r MultipartFieldRules<'r>,
+    #[cfg(feature = "alloc")]
+    index: Option<alloc::boxed::Box<RuleIndex>>,
+}
+
+impl<P> Drop for MultipartRuleSession<'_, '_, P> {
+    #[inline]
+    fn drop(&mut self) {
+        #[cfg(feature = "alloc")]
+        if let Some(idx) = self.index.take()
+            && self.decoder.rule_index.is_none()
+        {
+            self.decoder.rule_index = Some(idx);
+        }
+    }
+}
+
+impl<P: MultipartPolicy> MultipartRuleSession<'_, '_, P> {
+    #[doc = "Advances decoding on `buf` while enforcing the session's borrowed [`MultipartFieldRules`]."]
+    #[inline]
+    pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<MS<'a>, ME> {
+        if self.decoder.state != DecState::Headers {
+            return self.decoder.step_inner::<MultipartFieldRules<'_>>(buf, None).map_err(|e| self.decoder.latch(e));
+        }
+        #[cfg(feature = "alloc")]
+        if let Some(ref idx) = self.index {
+            let matcher = IndexedFieldRules { rules: self.rules, index: idx };
+            return self.decoder.step_inner(buf, Some(&matcher)).map_err(|e| self.decoder.latch(e));
+        }
+        self.decoder.step_inner(buf, Some(self.rules)).map_err(|e| self.decoder.latch(e))
+    }
+    #[doc = "Verifies that the multipart stream reached its closing `--boundary--` before EOF."]
+    #[inline]
+    pub fn finish_eof(&mut self) -> Result<(), ME> {
+        self.decoder.finish_eof()
+    }
+    #[doc = "Returns `true` once the closing `--boundary--` delimiter has been reached cleanly."]
+    #[inline(always)]
+    pub const fn is_done(&self) -> bool {
+        self.decoder.is_done()
+    }
+    #[doc = "Returns the validated boundary bytes."]
+    #[inline(always)]
+    pub const fn boundary(&self) -> &[u8] {
+        self.decoder.boundary()
+    }
+    #[doc = "Returns the number of parts started so far."]
+    #[inline(always)]
+    pub const fn part_count(&self) -> usize {
+        self.decoder.part_count()
+    }
+    #[doc = "Returns cumulative part payload bytes emitted so far."]
+    #[inline(always)]
+    pub const fn total_body_bytes(&self) -> u64 {
+        self.decoder.total_body_bytes()
+    }
+    #[doc = "Returns a shared reference to the underlying [`MultipartDecoder`]."]
+    #[inline(always)]
+    pub const fn decoder(&self) -> &MultipartDecoder<P> {
+        self.decoder
+    }
+    #[doc = "Returns a mutable reference to the underlying [`MultipartDecoder`]."]
+    #[inline(always)]
+    pub fn decoder_mut(&mut self) -> &mut MultipartDecoder<P> {
+        self.decoder
+    }
+}
+
 #[doc = "Stack-allocated, zero-copy streaming multipart decoder with SIMD/SWAR boundary search and cached O(N) KMP fallback."]
 #[derive(Clone, Debug)]
 pub struct MultipartDecoder<P = MultipartConfig> {
@@ -938,6 +1032,25 @@ impl<P: MultipartPolicy> MultipartDecoder<P> {
             None => self.step_inner::<MultipartFieldRules<'_>>(buf, None).map_err(|e| self.latch(e)),
         }
     }
+    #[doc = "Starts a lifetime-bound streaming rule session borrowing `rules` immutably, building or reusing an O(1) index once on entry (under `alloc`)."]
+    #[inline]
+    pub fn rule_session<'r>(&mut self, rules: &'r MultipartFieldRules<'r>) -> MultipartRuleSession<'_, 'r, P> {
+        #[cfg(feature = "alloc")]
+        let index = if rules.rules.len() > RULE_INDEX_THRESHOLD {
+            Some(match self.rule_index.take() {
+                Some(idx) if !idx.is_static_stored && idx.matches_slice(rules.rules) => idx,
+                _ => alloc::boxed::Box::new(RuleIndex::build(rules.rules, false)),
+            })
+        } else {
+            None
+        };
+        MultipartRuleSession {
+            decoder: self,
+            rules,
+            #[cfg(feature = "alloc")]
+            index,
+        }
+    }
     #[doc = "Advances decoding on `buf` while enforcing runtime-scoped `rules` (per-field size limits and optional field allowlist)."]
     pub fn step_with_rules<'a>(&mut self, buf: &'a [u8], rules: &MultipartFieldRules<'_>) -> Result<MS<'a>, ME> {
         self.step_with_rules_inner(buf, rules, false)
@@ -948,7 +1061,7 @@ impl<P: MultipartPolicy> MultipartDecoder<P> {
             return self.step_inner::<MultipartFieldRules<'_>>(buf, None).map_err(|e| self.latch(e));
         }
         #[cfg(feature = "alloc")]
-        if rules.rules.len() > RULE_INDEX_THRESHOLD && (self.phase_bytes != 0 || buf.first().is_some_and(|&b| (b | 0x20) == b'c')) {
+        if rules.rules.len() > RULE_INDEX_THRESHOLD && (self.flags & MP_FLG_SEEN_CD) == 0 && is_content_disposition_line(buf) {
             let idx_box = match self.rule_index.take() {
                 Some(idx) if (is_static_stored && idx.matches_static_stored(rules.rules)) || (!is_static_stored && idx.matches_slice(rules.rules)) => idx,
                 _ => alloc::boxed::Box::new(RuleIndex::build(rules.rules, is_static_stored)),
@@ -2280,6 +2393,15 @@ pub trait MultipartStreamDecoder {
     fn last_parsed_cd_flags(&self) -> u8 {
         0
     }
+    #[doc(hidden)]
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn collect_with_field_rules(&mut self, input: &[u8], max_total_bytes: usize, rules: &MultipartFieldRules<'_>) -> Result<alloc::vec::Vec<CollectedPart>, ME>
+    where
+        Self: Sized,
+    {
+        collect_multipart_inner(self, input, max_total_bytes, |d, b| d.step_with_rules(b, rules))
+    }
 }
 impl<P: MultipartPolicy> MultipartStreamDecoder for MultipartDecoder<P> {
     #[inline]
@@ -2326,6 +2448,59 @@ impl<P: MultipartPolicy> MultipartStreamDecoder for MultipartDecoder<P> {
     #[inline(always)]
     fn last_parsed_cd_flags(&self) -> u8 {
         self.flags & (MP_FLG_CD_NAME_NO_ESC | MP_FLG_CD_FN_NO_ESC)
+    }
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn collect_with_field_rules(&mut self, input: &[u8], max_total_bytes: usize, rules: &MultipartFieldRules<'_>) -> Result<alloc::vec::Vec<CollectedPart>, ME> {
+        let mut session = self.rule_session(rules);
+        collect_multipart_inner(&mut session, input, max_total_bytes, |s, b| s.step(b))
+    }
+}
+impl<P: MultipartPolicy> MultipartStreamDecoder for MultipartRuleSession<'_, '_, P> {
+    #[inline]
+    fn step<'a>(&mut self, buf: &'a [u8]) -> Result<MS<'a>, ME> {
+        MultipartRuleSession::step(self, buf)
+    }
+    #[inline]
+    fn step_with_rules<'a>(&mut self, buf: &'a [u8], rules: &MultipartFieldRules<'_>) -> Result<MS<'a>, ME> {
+        self.decoder.step_with_rules(buf, rules)
+    }
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn step_with_constraints<'a>(&mut self, buf: &'a [u8], constraints: &MultipartConstraints) -> Result<MS<'a>, ME> {
+        self.decoder.step_with_constraints(buf, constraints)
+    }
+    #[inline]
+    fn finish_eof(&mut self) -> Result<(), ME> {
+        self.decoder.finish_eof()
+    }
+    #[inline(always)]
+    fn is_done(&self) -> bool {
+        self.decoder.is_done()
+    }
+    #[inline(always)]
+    fn boundary(&self) -> &[u8] {
+        self.decoder.boundary()
+    }
+    #[inline(always)]
+    fn part_count(&self) -> usize {
+        self.decoder.part_count()
+    }
+    #[inline(always)]
+    fn total_body_bytes(&self) -> u64 {
+        self.decoder.total_body_bytes()
+    }
+    #[inline(always)]
+    fn max_buffered_bytes(&self) -> usize {
+        MultipartStreamDecoder::max_buffered_bytes(self.decoder)
+    }
+    #[inline(always)]
+    fn last_parsed_cd<'a>(&self, value: &'a [u8]) -> Option<ContentDisposition<'a>> {
+        MultipartStreamDecoder::last_parsed_cd(self.decoder, value)
+    }
+    #[inline(always)]
+    fn last_parsed_cd_flags(&self) -> u8 {
+        MultipartStreamDecoder::last_parsed_cd_flags(self.decoder)
     }
 }
 #[cfg(feature = "alloc")]
@@ -2485,7 +2660,7 @@ pub fn collect_multipart_bounded<D: MultipartStreamDecoder>(dec: &mut D, input: 
 #[cfg(feature = "alloc")]
 #[doc = "Collects all parts from `input` using any [`MultipartStreamDecoder`] while enforcing runtime `rules` ([`MultipartFieldRules`] or [`MultipartConstraints`]) and `max_total_bytes`."]
 pub fn collect_multipart_bounded_with_rules<D: MultipartStreamDecoder, M: MultipartRuleMatcher + ?Sized>(dec: &mut D, input: &[u8], max_total_bytes: usize, rules: &M) -> Result<alloc::vec::Vec<CollectedPart>, ME> {
-    collect_multipart_inner(dec, input, max_total_bytes, |d, b| rules.step_decoder(d, b))
+    rules.collect_bounded(dec, input, max_total_bytes)
 }
 #[cfg(feature = "alloc")]
 impl<P: MultipartPolicy> MultipartDecoder<P> {
