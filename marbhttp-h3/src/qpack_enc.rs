@@ -4,8 +4,8 @@ use crate::{
     error::H3Error,
     frame::{H3FrameHeader, H3FrameType},
     qpack::{
-        boxed_array, compact_vec_in_place, drain_decoder_stream, encode_encoder_instruction_into, encode_prefixed_int_into, encode_required_insert_count, eq_bytes_eqlen, eq_diff_eqlen, eq_diff_name, seeded_hash_pair,
-        seeded_hash_slice, static_lookup, IndexingMode, Lru4, Lru4ArenaSlot, Lru4SectionArena, QpackDecoderInstruction, QpackDynamicTable, QpackEncoderInstruction, QPACK_ENTRY_OVERHEAD, STATIC_SENSITIVE_MASK,
+        boxed_array, drain_decoder_stream, encode_encoder_instruction_into, encode_prefixed_int_into, encode_required_insert_count, eq_bytes_eqlen, eq_diff_eqlen, eq_diff_name, seeded_hash_pair, seeded_hash_slice,
+        static_lookup, IndexingMode, Lru4ArenaSlot, Lru4SectionArena, QpackDecoderInstruction, QpackDynamicTable, QpackEncoderInstruction, QPACK_ENTRY_OVERHEAD, STATIC_SENSITIVE_MASK,
     },
 };
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
@@ -708,14 +708,41 @@ impl DynSecTemplate {
         })
     }
 }
+impl Lru4ArenaSlot for DynSecEntry {
+    const EMPTY: Self = Self::EMPTY;
+    #[inline(always)]
+    fn is_live(&self) -> bool {
+        self.valid
+    }
+    #[inline(always)]
+    fn invalidate(&mut self) {
+        self.valid = false;
+    }
+    #[inline(always)]
+    fn buf_span(&self) -> (usize, usize) {
+        let total = (self.wire_off as usize).saturating_sub(self.kv_off as usize) + (self.hdr_pfx_len as usize) + (self.wire_len as usize);
+        (self.kv_off as usize, total)
+    }
+    #[inline(always)]
+    fn aux_span(&self) -> (usize, usize) {
+        (self.meta_off as usize, self.hdr_len as usize)
+    }
+    #[inline(always)]
+    fn set_buf_off(&mut self, new_off: usize) {
+        let kv_len = self.wire_off.saturating_sub(self.kv_off);
+        self.kv_off = new_off as u32;
+        self.wire_off = (new_off as u32) + kv_len;
+    }
+    #[inline(always)]
+    fn set_aux_off(&mut self, new_off: usize) {
+        self.meta_off = new_off as u16;
+    }
+}
 #[derive(Clone, Debug)]
 struct DynSecCache {
-    orders: [Lru4; DYN_ENC_SEC_SETS],
+    arena: Lru4SectionArena<DynSecEntry, u32, DYN_ENC_SEC_SETS, DYN_ENC_SEC_SLOTS>,
     last_slot: u8,
     last_was_tpl: bool,
-    entries: Box<[DynSecEntry; DYN_ENC_SEC_SLOTS]>,
-    kv_meta: Vec<u32>,
-    buf: Vec<u8>,
     tpl: Option<Box<DynSecTemplate>>,
 }
 #[derive(Clone, Debug)]
@@ -761,52 +788,24 @@ impl DynSecCache {
     #[cold]
     #[inline(never)]
     fn alloc_boxed() -> Box<Self> {
-        Box::new(Self { orders: [Lru4::INIT; DYN_ENC_SEC_SETS], last_slot: 0, last_was_tpl: false, entries: boxed_array(DynSecEntry::EMPTY), kv_meta: Vec::new(), buf: Vec::new(), tpl: None })
+        Box::new(Self { arena: Lru4SectionArena::new(), last_slot: 0, last_was_tpl: false, tpl: None })
     }
     #[inline(always)]
     const fn set_of(sig: u64) -> usize {
-        ((sig >> 4) as usize) & (DYN_ENC_SEC_SETS - 1)
+        Lru4SectionArena::<DynSecEntry, u32, DYN_ENC_SEC_SETS, DYN_ENC_SEC_SLOTS>::set_of(sig)
     }
     #[inline(always)]
     fn kv_matches(&self, ds: &DynSecEntry, headers: &[(&[u8], &[u8])]) -> bool {
-        pooled_kv_matches(&self.buf, &self.kv_meta, (ds.kv_off as usize, ds.wire_off as usize, ds.meta_off as usize), headers)
+        pooled_kv_matches(&self.arena.buf, &self.arena.aux, (ds.kv_off as usize, ds.wire_off as usize, ds.meta_off as usize), headers)
     }
     #[inline(always)]
     fn wire_slice(&self, ds: &DynSecEntry, framed: bool) -> &[u8] {
         let w0 = ds.wire_off as usize;
         if framed {
-            &self.buf[w0..w0 + (ds.hdr_pfx_len as usize) + (ds.wire_len as usize)]
+            &self.arena.buf[w0..w0 + (ds.hdr_pfx_len as usize) + (ds.wire_len as usize)]
         } else {
             let start = w0 + (ds.hdr_pfx_len as usize);
-            &self.buf[start..start + (ds.wire_len as usize)]
-        }
-    }
-    #[cold]
-    #[inline(never)]
-    fn compact_excluding(&mut self, victim: usize) {
-        let mut buf_spans = [(0u8, 0usize, 0usize); DYN_ENC_SEC_SLOTS];
-        let mut meta_spans = [(0u8, 0usize, 0usize); DYN_ENC_SEC_SLOTS];
-        let mut live = 0usize;
-        for (idx, s) in self.entries.iter_mut().enumerate() {
-            if idx == victim || !s.valid {
-                s.valid = false;
-                continue;
-            }
-            let total_bytes = (s.wire_off as usize).saturating_sub(s.kv_off as usize) + (s.hdr_pfx_len as usize) + (s.wire_len as usize);
-            buf_spans[live] = (idx as u8, s.kv_off as usize, total_bytes);
-            meta_spans[live] = (idx as u8, s.meta_off as usize, s.hdr_len as usize);
-            live += 1;
-        }
-        compact_vec_in_place(&mut self.buf, &mut buf_spans[..live]);
-        compact_vec_in_place(&mut self.kv_meta, &mut meta_spans[..live]);
-        for &(idx, new_kv0, _) in &buf_spans[..live] {
-            let s = &mut self.entries[idx as usize];
-            let kv_len = s.wire_off.saturating_sub(s.kv_off);
-            s.kv_off = new_kv0 as u32;
-            s.wire_off = (new_kv0 as u32) + kv_len;
-        }
-        for &(idx, new_m0, _) in &meta_spans[..live] {
-            self.entries[idx as usize].meta_off = new_m0 as u16;
+            &self.arena.buf[start..start + (ds.wire_len as usize)]
         }
     }
     #[cold]
@@ -829,11 +828,10 @@ impl DynSecCache {
         let hs = write_headers_prefix(wire.len(), &mut hdr);
         let need_bytes = kv_len + hs + wire.len();
         let set = Self::set_of(sig);
-        let base = set * DYN_ENC_SEC_WAYS;
         let mut victim_ord = None;
         for ord in 0..DYN_ENC_SEC_WAYS {
-            let idx = base + self.orders[set].slot(ord);
-            let e = &self.entries[idx];
+            let idx = self.arena.slot_idx(set, ord);
+            let e = &self.arena.slots[idx];
             if e.valid && e.sig == sig && (e.hdr_len as usize) == headers.len() && self.kv_matches(e, headers) {
                 victim_ord = Some((ord, idx));
                 break;
@@ -841,31 +839,28 @@ impl DynSecCache {
         }
         let (victim, existing_ord) = match victim_ord {
             Some((ord, idx)) => (idx, Some(ord)),
-            None => (base + self.orders[set].victim(), None),
+            None => (self.arena.victim_idx(set), None),
         };
-        if self.buf.len().saturating_add(need_bytes) > DYN_ENC_POOL_MAX || self.kv_meta.len().saturating_add(headers.len()) > DYN_ENC_META_MAX {
-            self.compact_excluding(victim);
-            if self.buf.len().saturating_add(need_bytes) > DYN_ENC_POOL_MAX || self.kv_meta.len().saturating_add(headers.len()) > DYN_ENC_META_MAX {
-                return;
-            }
+        if !self.arena.ensure_space(victim, need_bytes, headers.len(), DYN_ENC_POOL_MAX, DYN_ENC_META_MAX) {
+            return;
         }
-        let (meta_off, kv_off) = (self.kv_meta.len() as u16, self.buf.len() as u32);
+        let (meta_off, kv_off) = (self.arena.aux.len() as u16, self.arena.buf.len() as u32);
         let mut rel = 0usize;
         for &(n, v) in headers {
-            self.kv_meta.push(((rel as u32) << 20) | ((n.len() as u32) << 12) | (v.len() as u32));
-            self.buf.extend_from_slice(n);
-            self.buf.extend_from_slice(v);
+            self.arena.aux.push(((rel as u32) << 20) | ((n.len() as u32) << 12) | (v.len() as u32));
+            self.arena.buf.extend_from_slice(n);
+            self.arena.buf.extend_from_slice(v);
             rel += n.len() + v.len();
         }
-        let wire_off = self.buf.len() as u32;
-        self.buf.extend_from_slice(&hdr[..hs]);
-        self.buf.extend_from_slice(wire);
-        self.entries[victim] =
+        let wire_off = self.arena.buf.len() as u32;
+        self.arena.buf.extend_from_slice(&hdr[..hs]);
+        self.arena.buf.extend_from_slice(wire);
+        self.arena.slots[victim] =
             DynSecEntry { sig, ric, kv_off, wire_off, meta_off, wire_len: wire.len() as u16, hdr_len: headers.len() as u8, hdr_pfx_len: hs as u8, refs_len, drain_ok, valid: true, out_meta, ref_rels, ref_abs };
         if let Some(ord) = existing_ord {
-            self.orders[set].promote(ord);
+            self.arena.promote(set, ord);
         } else {
-            self.orders[set].promote_victim();
+            self.arena.promote_victim(set);
         }
         self.last_slot = victim as u8;
         self.last_was_tpl = false;
@@ -1258,7 +1253,24 @@ pub struct QpackEncoder {
     dyn_state: Option<Box<EncoderDynState>>,
 }
 
+pub(crate) static EMPTY_STATIC_ENCODER: QpackEncoder = QpackEncoder::EMPTY_STATIC;
+
 impl QpackEncoder {
+    pub(crate) const EMPTY_STATIC: Self = Self {
+        dynamic: QpackDynamicTable::with_seed(0, 0),
+        peer_max_table_capacity: 0,
+        use_huffman: true,
+        static_enc_seen: false,
+        announced_capacity: 0,
+        known_received_count: 0,
+        max_blocked_streams: 0,
+        max_tracked_sections: 0,
+        total_unacked_sections: 0,
+        blocked_streams_count: 0,
+        lit_cache: None,
+        dyn_sec: None,
+        dyn_state: None,
+    };
     #[doc = "Returns a reference to the encoder's [`QpackDynamicTable`]."]
     #[inline]
     pub const fn dynamic_table(&self) -> &QpackDynamicTable {
@@ -1388,11 +1400,11 @@ impl QpackEncoder {
     #[inline(always)]
     fn invalidate_dyn_sec(&mut self) {
         if let Some(ds) = self.dyn_sec.as_deref_mut() {
-            for e in &mut ds.entries {
+            for e in ds.arena.slots.iter_mut() {
                 e.valid = false;
             }
-            ds.buf.clear();
-            ds.kv_meta.clear();
+            ds.arena.buf.clear();
+            ds.arena.aux.clear();
             if let Some(tpl) = ds.tpl.as_deref_mut() {
                 tpl.valid = false;
             }
@@ -1867,15 +1879,14 @@ impl QpackEncoder {
                     && let Some(cache) = self.dyn_sec.as_deref_mut()
                 {
                     let set = DynSecCache::set_of(sig);
-                    let base = set * DYN_ENC_SEC_WAYS;
                     for ord in 0..DYN_ENC_SEC_WAYS {
-                        let idx = base + cache.orders[set].slot(ord);
-                        let ds = cache.entries[idx];
+                        let idx = cache.arena.slot_idx(set, ord);
+                        let ds = cache.arena.slots[idx];
                         if ds.valid && ds.sig == sig && (ds.hdr_len as usize) == headers.len() && (!has_enc_stream || ds.drain_ok) && (ds.ric == 0 || ds.ric <= max_abs) && cache.kv_matches(&ds, headers) {
                             let wire = cache.wire_slice(&ds, framed);
                             let total = wire.len();
                             let res = field_section_out.try_extend_from_slice(wire).map(|()| total).map_err(H3Error::from);
-                            cache.orders[set].promote(ord);
+                            cache.arena.promote(set, ord);
                             cache.last_slot = idx as u8;
                             cache.last_was_tpl = false;
                             if res.is_ok()
@@ -2197,7 +2208,7 @@ impl QpackEncoder {
                     None => {}
                 }
             } else {
-                let ds = &cache.entries[(cache.last_slot as usize) & (DYN_ENC_SEC_SLOTS - 1)];
+                let ds = &cache.arena.slots[(cache.last_slot as usize) & (DYN_ENC_SEC_SLOTS - 1)];
                 if ds.valid && (ds.hdr_len as usize) == headers.len() && (!has_enc_stream || ds.drain_ok) {
                     let can_use = if self.total_unacked_sections == 0 && ds.ric <= self.known_received_count { stream_id.is_none() || self.max_tracked_sections > 0 } else { self.can_use_dyn_mru_slow(stream_id, ds.ric) };
                     if can_use && cache.kv_matches(ds, headers) {
@@ -2412,36 +2423,86 @@ impl QpackEncoder {
     }
     #[cold]
     #[inline(never)]
-    fn encode_header_map_heap_cold(
+    pub(crate) fn encode_header_map_static_stream(
+        &mut self, framed: bool, prefix: &[(&[u8], &[u8])], headers: &HeaderMap, (skip_host, skip_protocol): (bool, bool), field_section_out: &mut dyn ByteSink,
+    ) -> Result<usize, H3Error> {
+        let all_lower = headers._all_custom_names_lowercase();
+        let use_huff = self.use_huffman;
+        let encode_body = |sink: &mut dyn ByteSink| -> Result<usize, H3Error> {
+            let start = sink.len();
+            let mut buf = [0u8; STAGE_BUF_LEN];
+            let mut pos = 2usize;
+            let mut lower_stack = [0u8; 256];
+            let mut lower_heap = Vec::new();
+            for &(k, v) in prefix {
+                pos = Self::encode_static_uncached(&mut buf, pos, sink, (k, v, IndexingMode::Indexed), use_huff)?;
+            }
+            for (name, value, known, sensitive) in headers._iter_outbound() {
+                if crate::conn::should_skip_header_map_entry(skip_host, skip_protocol, name, known) {
+                    continue;
+                }
+                let raw_mode = if sensitive { IndexingMode::NeverIndexed } else { IndexingMode::Indexed };
+                let n: &[u8] = if known.is_none() && !all_lower && has_ascii_upper(name) {
+                    if name.len() <= lower_stack.len() {
+                        for (dst, &b) in lower_stack[..name.len()].iter_mut().zip(name.iter()) {
+                            *dst = b.to_ascii_lowercase();
+                        }
+                        &lower_stack[..name.len()]
+                    } else {
+                        lower_heap.clear();
+                        lower_heap.extend(name.iter().map(u8::to_ascii_lowercase));
+                        &lower_heap
+                    }
+                } else {
+                    name
+                };
+                pos = Self::encode_static_uncached(&mut buf, pos, sink, (n, value, raw_mode), use_huff)?;
+            }
+            if pos > 0 {
+                sink.try_extend_from_slice(&buf[..pos])?;
+            }
+            Ok(sink.len() - start)
+        };
+        if framed {
+            write_framed_via_stack(None, field_section_out, encode_body)
+        } else {
+            encode_body(field_section_out)
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn encode_header_map_heap_cold(
         &mut self, (stream_id, framed): (Option<u64>, bool), prefix: &[(&[u8], &[u8])], headers: &HeaderMap, (skip_host, skip_protocol): (bool, bool), field_section_out: &mut dyn ByteSink,
         encoder_stream_out: Option<&mut dyn ByteSink>,
     ) -> Result<usize, H3Error> {
-        let all_lower = headers._all_custom_names_lowercase();
-        let total_cap = prefix.len().saturating_add(headers.len());
-        type MapEntry<'a> = (Option<(usize, usize)>, &'a [u8], &'a [u8], IndexingMode);
-        let mut lower_arena = Vec::<u8>::new();
-        let mut entries: Vec<MapEntry<'_>> = Vec::with_capacity(total_cap);
-        for &(k, v) in prefix {
-            entries.push((None, k, v, IndexingMode::Indexed));
+        if self.is_static_only() {
+            return self.encode_header_map_static_stream(framed, prefix, headers, (skip_host, skip_protocol), field_section_out);
         }
+        let all_lower = headers._all_custom_names_lowercase();
+        let mut lower_arena = Vec::<u8>::new();
+        if !all_lower {
+            for (name, _, known, _) in headers._iter_outbound() {
+                if !crate::conn::should_skip_header_map_entry(skip_host, skip_protocol, name, known) && known.is_none() && has_ascii_upper(name) {
+                    lower_arena.extend(name.iter().map(u8::to_ascii_lowercase));
+                }
+            }
+        }
+        let mut modes: Vec<(&[u8], &[u8], IndexingMode)> = Vec::with_capacity(prefix.len().saturating_add(headers.len()));
+        for &(k, v) in prefix {
+            modes.push((k, v, IndexingMode::Indexed));
+        }
+        let mut loff = 0usize;
         for (name, value, known, sensitive) in headers._iter_outbound() {
             if crate::conn::should_skip_header_map_entry(skip_host, skip_protocol, name, known) {
                 continue;
             }
             let mode = if sensitive { IndexingMode::NeverIndexed } else { IndexingMode::Indexed };
-            if known.is_none() && !all_lower && has_ascii_upper(name) {
-                let start = lower_arena.len();
-                lower_arena.extend(name.iter().map(u8::to_ascii_lowercase));
-                entries.push((Some((start, name.len())), &[], value, mode));
+            let n = if known.is_none() && !all_lower && has_ascii_upper(name) {
+                let s = &lower_arena[loff..loff + name.len()];
+                loff += name.len();
+                s
             } else {
-                entries.push((None, name, value, mode));
-            }
-        }
-        let mut modes: Vec<(&[u8], &[u8], IndexingMode)> = Vec::with_capacity(entries.len());
-        for &(lspan, name, value, mode) in &entries {
-            let n = match lspan {
-                Some((off, len)) => &lower_arena[off..off + len],
-                None => name,
+                name
             };
             modes.push((n, value, mode));
         }
@@ -3119,17 +3180,16 @@ impl QpackEncoder {
             return Ok(None);
         };
         let last = (cache.last_slot as usize) & (DYN_ENC_SEC_SLOTS - 1);
-        let mru = cache.entries[last];
+        let mru = cache.arena.slots[last];
         let hit = if mru.valid && mru.out_meta.valid && (mru.hdr_len as usize) == headers.len() && (!has_enc_stream || mru.drain_ok) && cache.kv_matches(&mru, headers) {
             Some((last, mru, None))
         } else {
             let sig = Self::enc_sec_sig64(self.dynamic.hash_seed(), headers, 0, false);
             let set = DynSecCache::set_of(sig);
-            let base = set * DYN_ENC_SEC_WAYS;
             let mut found = None;
             for ord in 0..DYN_ENC_SEC_WAYS {
-                let idx = base + cache.orders[set].slot(ord);
-                let ds = cache.entries[idx];
+                let idx = cache.arena.slot_idx(set, ord);
+                let ds = cache.arena.slots[idx];
                 if ds.valid && ds.out_meta.valid && ds.sig == sig && (ds.hdr_len as usize) == headers.len() && (!has_enc_stream || ds.drain_ok) && cache.kv_matches(&ds, headers) {
                     found = Some((idx, ds, Some((set, ord))));
                     break;
@@ -3155,7 +3215,7 @@ impl QpackEncoder {
             let len = wire.len();
             out.try_extend_from_slice(wire).map_err(H3Error::from)?;
             if let Some((set, ord)) = promote {
-                cache.orders[set].promote(ord);
+                cache.arena.promote(set, ord);
                 cache.last_slot = idx as u8;
             }
             cache.last_was_tpl = false;

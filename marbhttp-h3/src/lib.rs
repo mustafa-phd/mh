@@ -1182,18 +1182,66 @@ pub mod validate {
         }
         inner::validate_with_priority_slow(sc, cfg)
     }
-    #[doc = "Validates a decoded HTTP/3 response field section per RFC 9114 §4.3.2 & `marbhttp-header-secure`, extracting the optional RFC 9218 §8 `Priority` header (ignoring malformed values per RFC 9218 §4/§8)."]
+    #[doc = "Validates a decoded HTTP/3 response field section per RFC 9114 §4.3.2 & `marbhttp-header-secure`, extracting the optional RFC 9218 §8 `Priority` header (ignoring malformed values per RFC 9218 §4/§8) in a single pass."]
     #[inline]
     pub fn validate_h3_response_with_priority(sc: &crate::qpack::QpackScratch, cfg: &marbhttp_header_secure::SecureConfig) -> Result<(H3ResponseHead, Option<crate::H3Priority>), crate::error::H3Error> {
-        let head = validate_h3_response(sc, cfg)?;
-        let mut prio = None;
-        for (name, value) in sc.iter() {
-            if name.len() == 8 && name == b"priority" {
-                prio = crate::H3Priority::parse(value);
-                break;
+        use marbhttp_header_secure::{
+            binary_http::{is_forbidden_regular, parse_cl_checked, parse_status, validate_name, validate_value, BinaryResponseHead},
+            SecureError,
+        };
+        let (headers, buf) = (sc.headers(), sc.buffer());
+        bail_if!(headers.len() > cfg.max_headers, crate::error::H3Error::HeaderSecurity(SecureError::TooLarge));
+        let Some((&h0, rest)) = headers.split_first() else {
+            return Err(crate::error::H3Error::InvalidPseudoHeader);
+        };
+        let span_slice = |sp: marbhttp_header_secure::Span| -> Result<&[u8], crate::error::H3Error> {
+            let off = sp.off as usize;
+            let end = off.checked_add(sp.len as usize).ok_or(crate::error::H3Error::HeaderSecurity(SecureError::MalformedHeaderName))?;
+            buf.get(off..end).ok_or(crate::error::H3Error::HeaderSecurity(SecureError::MalformedHeaderName))
+        };
+        let (n0, v0) = (span_slice(h0.name)?, span_slice(h0.value)?);
+        bail_if!(n0 != b":status", crate::error::H3Error::InvalidPseudoHeader);
+        let code = if let Some(c) = parse_status(v0)
+            && 3 <= cfg.max_value
+        {
+            c
+        } else {
+            validate_value(v0, cfg).map_err(map_bin_err)?;
+            return Err(crate::error::H3Error::InvalidPseudoHeader);
+        };
+        let prov = sc.validation_provenance();
+        let (mut content_length, mut prio, mut seen_priority) = (None, None, false);
+        for (i, &h) in rest.iter().enumerate() {
+            let (name, value) = (span_slice(h.name)?, span_slice(h.value)?);
+            let hi = i + 1;
+            let is_vn = hi < 64 && ((prov.valid_name >> hi) & 1) != 0;
+            let is_vv = hi < 64 && ((prov.valid_value >> hi) & 1) != 0;
+            let is_nf = hi < 64 && ((prov.non_forbidden >> hi) & 1) != 0;
+            bail_if!(name.first() == Some(&b':'), crate::error::H3Error::InvalidPseudoHeader);
+            if !is_vn {
+                validate_name(name, cfg).map_err(map_bin_err)?;
+            } else {
+                bail_if!(name.len() > cfg.max_name, crate::error::H3Error::HeaderSecurity(SecureError::TooLarge));
+            }
+            if name.len() == 14 && name == b"content-length" {
+                parse_cl_checked(value, &mut content_length, cfg).map_err(map_bin_err)?;
+            } else {
+                if !is_nf {
+                    bail_if!(is_forbidden_regular(name, value), crate::error::H3Error::ForbiddenHeader);
+                }
+                if !is_vv {
+                    validate_value(value, cfg).map_err(map_bin_err)?;
+                } else {
+                    bail_if!(value.len() > cfg.max_value, crate::error::H3Error::HeaderSecurity(SecureError::TooLarge));
+                }
+                if !seen_priority && name.len() == 8 && name == b"priority" {
+                    seen_priority = true;
+                    prio = crate::H3Priority::parse(value);
+                }
             }
         }
-        Ok((head, prio))
+        bail_if!((code < 200 || code == 204) && content_length.is_some(), crate::error::H3Error::HeaderSecurity(SecureError::UnexpectedBody));
+        Ok((H3ResponseHead::from(BinaryResponseHead { status: code, content_length, regular_start: 1, header_count: headers.len() }), prio))
     }
     #[doc = "Validates a decoded HTTP/3 trailing header block and enforces an explicit RFC 9110 §6.5.1 `Trailer` field-name allowlist in O(N + M) expected time."]
     pub fn validate_h3_trailers_allowlist(sc: &crate::qpack::QpackScratch, cfg: &marbhttp_header_secure::SecureConfig, allowed_names: &[&[u8]]) -> Result<(), crate::error::H3Error> {
