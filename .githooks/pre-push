@@ -60,7 +60,13 @@ else
 fi
 run_step sh -n .githooks/pre-commit .githooks/pre-push
 run_step bash -n bench/competitors_ext/common.sh bench/competitors_ext/run_all.sh bench/competitors_ext/run_h2_h3.sh bench/competitors_ext/test_llhttp_sha256.sh bench/competitors_ext/test_picohttpparser_avx2_pin.sh bench/competitors_ext/test_h2_h3_competitors.sh
-run_step bash -n bench/verify/run_security_verify.sh bench/verify/fetch_official_corpora.sh
+if [ -d bench/verify ]; then
+    for s in bench/verify/*.sh; do
+        if [ -f "$s" ]; then
+            run_step bash -n "$s"
+        fi
+    done
+fi
 if [ -d scripts ]; then
     for s in scripts/*.sh; do
         [ -f "$s" ] && run_step bash -n "$s"

@@ -23,7 +23,7 @@ Options:
   --doc-only             Only run parallel per-crate doctests across the 6 library crates.
   --no-default-features  Build and test with `--no-default-features` (split HTTP/1.x vs H2/H3).
   --alloc                Build and test HTTP/1.x crates with `--no-default-features --features alloc`.
-  --all-features         Build and test HTTP/1.x + H2 with `--all-features` and H3 with `--features std`.
+  --all-features         Build and test HTTP/1.x + H2 with `--all-features` and H3 with `--features std,quinn-proto`.
   --no-cache             Bypass the content-addressed doctest cache and re-run all doctests.
   -h, --help             Show this help message and exit.
 EOF
@@ -102,13 +102,13 @@ case "$FEATURE_MODE" in
         ;;
     all_features)
         AF_JSON="${TMP_DIR}/all_features.json"
-        H3_JSON="${TMP_DIR}/h3_std.json"
+        H3_JSON="${TMP_DIR}/h3_features.json"
         if [ "$DOC_ONLY" -eq 1 ]; then
             cargo build --all-features --lib -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 --message-format=json >"$AF_JSON"
-            cargo build --features std --lib -p marbhttp-h3 --message-format=json >"$H3_JSON"
+            cargo build --features std,quinn-proto --lib -p marbhttp-h3 --message-format=json >"$H3_JSON"
         else
             cargo test --all-features --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 --no-run --message-format=json >"$AF_JSON"
-            cargo test --features std --lib --tests -p marbhttp-h3 --no-run --message-format=json >"$H3_JSON"
+            cargo test --features std,quinn-proto --lib --tests -p marbhttp-h3 --no-run --message-format=json >"$H3_JSON"
         fi
         JSON_SPECS=("af:${AF_JSON}:marbhttp_header,marbhttp_header_secure,marbhttp_body,marbhttp_body_secure,marbhttp_h2" "h3:${H3_JSON}:marbhttp_h3")
         ;;
@@ -197,6 +197,8 @@ for spec in specs:
     group, json_path, crate_csv = spec.split(":", 2)
     target_crates = set(crate_csv.split(","))
     libs = {}
+    ext_rlibs = {}
+    dup_rlibs = set()
     dep_dirs = set()
     with open(json_path, "r", encoding="utf-8") as fh:
         for line in fh:
@@ -215,13 +217,21 @@ for spec in specs:
                 if exe not in seen_bins:
                     seen_bins.add(exe)
                     test_bins.append((target.get("name", os.path.basename(exe)), exe))
-            if "lib" in target.get("kind", []) and not profile.get("test"):
+            kinds = target.get("kind", [])
+            if ("lib" in kinds or "rlib" in kinds or "proc-macro" in kinds) and not profile.get("test"):
                 crate_name = target["name"].replace("-", "_")
-                if crate_name.startswith("marbhttp_"):
-                    for fname in msg.get("filenames", []):
-                        if fname.endswith(".rlib"):
-                            dep_dirs.add(os.path.dirname(fname))
+                for fname in msg.get("filenames", []):
+                    if fname.endswith((".rlib", ".so", ".dylib", ".dll")):
+                        dep_dirs.add(os.path.dirname(fname))
+                    if fname.endswith(".rlib"):
+                        if crate_name.startswith("marbhttp_"):
                             libs[crate_name] = (target["src_path"], fname, msg.get("features", []))
+                        elif crate_name in ext_rlibs and ext_rlibs[crate_name] != fname:
+                            dup_rlibs.add(crate_name)
+                        else:
+                            ext_rlibs[crate_name] = fname
+    for dup in dup_rlibs:
+        ext_rlibs.pop(dup, None)
     for crate_name in sorted(target_crates):
         if crate_name not in libs:
             sys.stderr.write(f"[test_debug_fast] ERROR: missing rlib for {crate_name} in group {group}\n")
@@ -247,6 +257,9 @@ for spec in specs:
         ]
         for dep_name, (_, dep_rlib, _) in sorted(libs.items()):
             if dep_name != crate_name:
+                cmd.extend(["--extern", f"{dep_name}={dep_rlib}"])
+        for dep_name, dep_rlib in sorted(ext_rlibs.items()):
+            if dep_name != crate_name and dep_name not in libs:
                 cmd.extend(["--extern", f"{dep_name}={dep_rlib}"])
         for d in sorted(dep_dirs):
             cmd.extend(["-L", f"dependency={d}"])

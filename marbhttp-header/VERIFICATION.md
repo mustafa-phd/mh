@@ -115,7 +115,7 @@ RUSTFLAGS="-D warnings -C target-feature=+avx2,-bmi1,-bmi2" cargo test --release
 RUSTFLAGS="-D warnings -C target-feature=+avx512f,+avx512bw,+avx512vl,+avx2,+bmi1,+bmi2" cargo check -p marbhttp-header --all-targets --target-dir target/simd-avx512
 bash scripts/miri_verify.sh --check-targets
 sh -n .githooks/pre-commit .githooks/pre-push
-bash -n scripts/miri_verify.sh scripts/test_debug_fast.sh bench/verify/run_security_verify.sh bench/verify/fetch_official_corpora.sh bench/competitors_ext/common.sh bench/competitors_ext/run_all.sh bench/competitors_ext/run_h2_h3.sh bench/competitors_ext/test_llhttp_sha256.sh bench/competitors_ext/test_picohttpparser_avx2_pin.sh bench/competitors_ext/test_h2_h3_competitors.sh
+bash -n scripts/miri_verify.sh scripts/test_debug_fast.sh bench/verify/check_bytesink_bloat.sh bench/verify/run_security_verify.sh bench/verify/fetch_official_corpora.sh bench/competitors_ext/common.sh bench/competitors_ext/run_all.sh bench/competitors_ext/run_h2_h3.sh bench/competitors_ext/test_llhttp_sha256.sh bench/competitors_ext/test_picohttpparser_avx2_pin.sh bench/competitors_ext/test_h2_h3_competitors.sh
 bash bench/competitors_ext/test_llhttp_sha256.sh
 bash bench/competitors_ext/test_picohttpparser_avx2_pin.sh
 bash bench/competitors_ext/test_h2_h3_competitors.sh
@@ -131,7 +131,7 @@ cargo check --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --target-di
 cargo clippy --no-deps --locked --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir target/fuzz --all-targets -- -D warnings
 ```
 
-- Optional HTTP/3 transport-adapter Clippy (`quinn-proto` is pure Rust; `tokio-quiche` is run automatically by `.githooks/pre-push` when `cmake`, `clang`, `perl`, and `go` are installed): `cargo clippy --no-deps -p marbhttp-h3 --features quinn-proto --all-targets -- -D warnings` and `cargo clippy --no-deps -p marbhttp-h3 --features tokio-quiche --all-targets -- -D warnings`
+- Optional HTTP/3 transport-adapter Clippy & tests (`quinn-proto` is pure Rust; `tokio-quiche` is run automatically by `.githooks/pre-push` when `cmake`, `clang`, `perl`, and `go` are installed): `cargo clippy --no-deps -p marbhttp-h3 --features quinn-proto --all-targets -- -D warnings`, `cargo clippy --no-deps -p marbhttp-h3 --features tokio-quiche --all-targets -- -D warnings`, and `cargo test -p marbhttp-h3 --features tokio-quiche --lib --tests`
 
 - Differential & security parity: `cargo run --release --bin difffuzz -p bench` and `cargo run --release --bin sec_diff -p bench`
 - HTTP/2 & HTTP/3 benchmarks: `cargo run --release --bin h2bench -p bench` and `cargo run --release --bin h3bench -p bench`
