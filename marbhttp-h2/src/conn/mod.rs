@@ -1260,11 +1260,16 @@ impl H2Connection {
         ensure!(e.local_headers_sent() == expect_headers_sent, H2Error::ProtocolError);
         Ok(slot)
     }
+    #[cold]
     #[inline(never)]
-    fn finish_h2c_upgrade_prechecked(&mut self, raw: &[u8], pre: H2cPreLine<'_>) -> Result<(H2RequestHead, usize), H2Error> {
+    fn record_remote_ext_setting_cold(&mut self, id: u16, val: u32) {
+        self.cold_mut().record_remote_ext_setting(id, val);
+    }
+    #[inline]
+    fn finish_h2c_upgrade_prechecked(&mut self, raw: &[u8], pre: H2cPreLine) -> Result<(H2RequestHead, usize), H2Error> {
         let eff_enc_hts = self.config.encoder_header_table_size.unwrap_or(self.config.header_table_size);
         let parsed = parse_h2c_upgrade_into_scratch(raw, &self.config, self.hpack.hash_seed(), &mut self.scratch, pre)?;
-        let st = decode_h2c_settings_state(parsed.settings_raw, self.active_max_frame_size, eff_enc_hts, |id, val| self.cold_mut().record_remote_ext_setting(id, val))?;
+        let st = decode_h2c_settings_state(parsed.settings_raw, self.active_max_frame_size, eff_enc_hts, |id, val| self.record_remote_ext_setting_cold(id, val))?;
         self.last_remote_stream_id = 1;
         let iws = st.iws;
         self.commit_remote_settings(st);
@@ -1298,12 +1303,14 @@ impl H2Connection {
             self.cold = None;
         })
     }
+    #[inline(always)]
     fn new_maybe_seeded(config: H2Config, seed: Option<u64>) -> Self {
         match seed {
             Some(s) => Self::with_seed(config, s),
             None => Self::new(config),
         }
     }
+    #[inline(always)]
     fn from_h2c_upgrade_new(config: H2Config, raw: &[u8], seed: Option<u64>) -> Result<(Self, H2RequestHead, usize), H2Error> {
         let pre = precheck_h2c_upgrade(&config, raw)?;
         let mut conn = Self::new_maybe_seeded(config, seed);
@@ -1311,10 +1318,12 @@ impl H2Connection {
         Ok((conn, head, consumed))
     }
     /// Accepts a cleartext HTTP/1.1 `Upgrade: h2c` request from raw wire bytes (RFC 7540 §3.2).
+    #[inline]
     pub fn from_h2c_upgrade(config: H2Config, raw: &[u8]) -> Result<(Self, H2RequestHead, usize), H2Error> {
         Self::from_h2c_upgrade_new(config, raw, None)
     }
     /// Accepts a cleartext HTTP/1.1 `Upgrade: h2c` request from raw wire bytes (RFC 7540 §3.2) with an explicit `no_std` CSPRNG hash seed.
+    #[inline]
     pub fn from_h2c_upgrade_with_seed(config: H2Config, raw: &[u8], seed: u64) -> Result<(Self, H2RequestHead, usize), H2Error> {
         Self::from_h2c_upgrade_new(config, raw, Some(seed))
     }
