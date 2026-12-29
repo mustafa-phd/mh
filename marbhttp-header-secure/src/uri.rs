@@ -60,13 +60,39 @@ const fn swar_bad_pchar4(w: u32) -> u32 {
     (w | (swar_out4(w | 0x2020_2020, b'a', b'z') & (swar_out4(w, 0x26, 0x3f) | _swar::word_has_mask4(w | 0x0202_0202, b'>')) & !_swar::word_has_mask4(w, b'_'))) & 0x8080_8080
 }
 #[inline(always)]
+fn bad_pchar_byte(b: u8) -> u8 {
+    (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(0x26).saturating_sub(25) | if (b | 2) == b'>' { 0xff } else { 0 }).min(b ^ b'_')
+}
+#[inline(always)]
 pub(crate) fn bad_pchar(c: &[u8; 16]) -> [u8; 16] {
     let mut r = [0u8; 16];
     for i in 0..16 {
-        let b = c[i];
-        r[i] = (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(0x26).saturating_sub(25) | 1u8.saturating_sub((b | 2) ^ b'>')).min(b ^ b'_');
+        r[i] = bad_pchar_byte(c[i]);
     }
     r
+}
+#[cfg(target_feature = "avx2")]
+#[inline(always)]
+fn bad_pchar32(c: &[u8; 32]) -> [u8; 32] {
+    let mut r = [0u8; 32];
+    for i in 0..32 {
+        r[i] = bad_pchar_byte(c[i]);
+    }
+    r
+}
+#[cfg(target_feature = "avx2")]
+#[inline(always)]
+fn byte_mask_32(c: &[u8; 32], target: u8) -> u32 {
+    let mut m = 0u32;
+    for (i, &b) in c.iter().enumerate() {
+        m |= u32::from(b == target) << i;
+    }
+    m
+}
+#[cfg(target_feature = "avx2")]
+#[inline(always)]
+fn is_nonzero32(a: [u8; 32]) -> bool {
+    crate::is_nonzero16(crate::or16(*chunk16(&a, 0), *chunk16(&a, 16)))
 }
 #[inline(always)]
 pub(crate) fn parse_port_u16(p: &[u8]) -> Option<u16> {
@@ -201,12 +227,10 @@ pub fn _ipv6_masks_valid(n: usize, col: u64, bad: u64) -> bool {
     }
     let (c, last) = (col & mask, 1u64 << (n - 1));
     let dc = c & (c >> 1);
-    if (c & (c >> 1) & (c >> 2)) != 0 || (dc & dc.wrapping_sub(1)) != 0 || ((c & 1) != 0 && (c & 2) == 0) || ((c & last) != 0 && (c & (last >> 1)) == 0) {
-        return false;
-    }
     let h = (!c) & mask;
     let h1 = h & (h >> 1);
-    if (h1 & (h1 >> 2) & (h >> 4)) != 0 {
+    let bad_bits = (dc & (dc >> 1)) | (dc & dc.wrapping_sub(1)) | (c & !(c >> 1) & 1) | (c & !(c << 1) & last) | (h1 & (h1 >> 2) & (h >> 4));
+    if bad_bits != 0 {
         return false;
     }
     let g = (h & !(h << 1)).count_ones();
@@ -264,6 +288,16 @@ fn scan_ipv6_short(v: &[u8], s_off: usize) -> Option<usize> {
     _ipv6_masks_valid(n, col, bad).then_some(s_off + n)
 }
 #[inline(always)]
+fn ipv6_masks_valid_le15(n: usize, col: u32) -> bool {
+    let mask = (1u32 << n) - 1;
+    let c = col & mask;
+    let dc = c & (c >> 1);
+    let h = (!c) & mask;
+    let h1 = h & (h >> 1);
+    let bad_bits = (dc & (dc >> 1)) | (dc & dc.wrapping_sub(1)) | (c & !(c >> 1) & 1) | (c & !(c << 1) & (1u32 << (n - 1))) | (h1 & (h1 >> 2) & (h >> 4));
+    bad_bits == 0 && (dc != 0 || (n == 15 && c == 0x2AAA))
+}
+#[inline(always)]
 fn scan_ipv6_fast(v: &[u8], s_off: usize) -> Option<usize> {
     if s_off + 16 <= v.len() {
         let ch = chunk16(v, s_off);
@@ -271,7 +305,7 @@ fn scan_ipv6_fast(v: &[u8], s_off: usize) -> Option<usize> {
         let bm = nonzero_mask_16(bad_ipv6_char(ch));
         if bm != 0 {
             let n = bm.trailing_zeros() as usize;
-            return (n >= 2 && ch[n] == b']' && _ipv6_masks_valid(n, col0, 0)).then_some(s_off + n);
+            return (n >= 2 && ch[n] == b']' && ipv6_masks_valid_le15(n, col0 as u32)).then_some(s_off + n);
         }
         let (rb, col_rest, bad) = scan_ipv6_masks::<true>(v, s_off + 16, 32);
         if rb == 0 {
@@ -787,27 +821,71 @@ fn scan_pq_fast(s: &[u8], base_off: u32) -> Option<PathAndQuery> {
             let (Some(c0), Some(c1)) = (s.first_chunk::<16>(), s.last_chunk::<16>()) else {
                 return None;
             };
-            if crate::is_nonzero16(crate::or16(bad_pchar(c0), bad_pchar(c1))) {
-                return None;
+            #[cfg(target_feature = "avx2")]
+            {
+                let mut both = [0u8; 32];
+                both[..16].copy_from_slice(c0);
+                both[16..].copy_from_slice(c1);
+                if is_nonzero32(bad_pchar32(&both)) {
+                    return None;
+                }
+                let qm = byte_mask_32(&both, b'?');
+                let q0 = qm as u16;
+                if q0 != 0 {
+                    Some(q0.trailing_zeros() as usize)
+                } else if qm != 0 {
+                    Some(len - 16 + (qm >> 16).trailing_zeros() as usize)
+                } else {
+                    None
+                }
             }
-            let q0 = byte_mask_16(c0, b'?');
-            if q0 != 0 {
-                Some(q0.trailing_zeros() as usize)
-            } else {
-                let q1 = byte_mask_16(c1, b'?');
-                (q1 != 0).then(|| len - 16 + q1.trailing_zeros() as usize)
+            #[cfg(not(target_feature = "avx2"))]
+            {
+                if crate::is_nonzero16(crate::or16(bad_pchar(c0), bad_pchar(c1))) {
+                    return None;
+                }
+                let q0 = byte_mask_16(c0, b'?');
+                if q0 != 0 {
+                    Some(q0.trailing_zeros() as usize)
+                } else {
+                    let q1 = byte_mask_16(c1, b'?');
+                    (q1 != 0).then(|| len - 16 + q1.trailing_zeros() as usize)
+                }
             }
         } else if len <= 64 {
-            let (c0, c1, c2, c3) = (chunk16(s, 0), chunk16(s, 16), chunk16(s, len - 32), chunk16(s, len - 16));
-            if crate::is_nonzero16(crate::or16(crate::or16(bad_pchar(c0), bad_pchar(c1)), crate::or16(bad_pchar(c2), bad_pchar(c3)))) {
-                return None;
+            #[cfg(target_feature = "avx2")]
+            {
+                let (Some(c0), Some(c1)) = (s.first_chunk::<32>(), s.last_chunk::<32>()) else {
+                    return None;
+                };
+                let (mut b0, b1) = (bad_pchar32(c0), bad_pchar32(c1));
+                for i in 0..32 {
+                    b0[i] |= b1[i];
+                }
+                if is_nonzero32(b0) {
+                    return None;
+                }
+                let q01 = byte_mask_32(c0, b'?');
+                if q01 != 0 {
+                    Some(q01.trailing_zeros() as usize)
+                } else {
+                    let q23 = byte_mask_32(c1, b'?');
+                    (q23 != 0).then(|| len - 32 + q23.trailing_zeros() as usize)
+                }
             }
-            let q01 = (byte_mask_16(c0, b'?') as u32) | ((byte_mask_16(c1, b'?') as u32) << 16);
-            if q01 != 0 {
-                Some(q01.trailing_zeros() as usize)
-            } else {
-                let q23 = (byte_mask_16(c2, b'?') as u32) | ((byte_mask_16(c3, b'?') as u32) << 16);
-                (q23 != 0).then(|| len - 32 + q23.trailing_zeros() as usize)
+            #[cfg(not(target_feature = "avx2"))]
+            {
+                let (c0, c1, c2, c3) = (chunk16(s, 0), chunk16(s, 16), chunk16(s, len - 32), chunk16(s, len - 16));
+                if crate::is_nonzero16(crate::or16(crate::or16(bad_pchar(c0), bad_pchar(c1)), crate::or16(bad_pchar(c2), bad_pchar(c3)))) {
+                    return None;
+                }
+                let q01 = (byte_mask_16(c0, b'?') as u32) | ((byte_mask_16(c1, b'?') as u32) << 16);
+                if q01 != 0 {
+                    Some(q01.trailing_zeros() as usize)
+                } else {
+                    let q23 = (byte_mask_16(c2, b'?') as u32) | ((byte_mask_16(c3, b'?') as u32) << 16);
+                    (q23 != 0).then(|| len - 32 + q23.trailing_zeros() as usize)
+                }
             }
         } else {
             return None;
@@ -1034,19 +1112,19 @@ pub fn _scan_regname_prefix_swar(ps: &[u8], a_start: usize) -> Option<usize> {
     if rest.len() >= 16 {
         let c = chunk16(rest, 0);
         let bm = nonzero_mask_16(bad_host(c));
+        let dm = (movemask8(_swar::word_has_mask(read_le_u64(rest, 0), b'.')) | (movemask8(_swar::word_has_mask(read_le_u64(rest, 8), b'.')) << 8)) as u16;
         if bm != 0 {
             let h = bm.trailing_zeros() as usize;
             if h == 0 {
                 return None;
             }
-            let d = byte_mask_16(c, b'.') & ((1u16 << h) - 1);
+            let d = dm & ((1u16 << h) - 1);
             if (d & (d >> 1)) != 0 || ((d >> (h - 1)) & 1) != 0 {
                 return None;
             }
             let last_ls = if d != 0 { 16 - d.leading_zeros() as usize } else { 0 };
             return (!c[last_ls].is_ascii_digit()).then_some(h);
         }
-        let dm = byte_mask_16(c, b'.');
         if (dm & (dm >> 1)) != 0 {
             return None;
         }
@@ -1106,7 +1184,7 @@ pub fn _parse_abs_prefix_fast(ps: &[u8]) -> Option<(usize, usize, Option<u16>, H
 }
 #[doc = "Internal fast path for non-origin HTTP request targets (absolute-form, authority-form, asterisk-form)."]
 #[doc(hidden)]
-#[inline(never)]
+#[inline]
 pub fn _parse_target_non_origin(ps: &[u8], base_off: u32, br: bool) -> Result<ParsedTarget, SecureError> {
     let len = ps.len();
     if let Some(ss) = fast_http_scheme_len(ps) {

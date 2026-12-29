@@ -136,26 +136,36 @@ fn retain_multi_value_chain_patterns_known_and_custom() {
     }
 }
 
+fn assert_retain_panics(map: &mut HeaderMap, panic_at: usize, mut keep: impl FnMut(usize) -> bool) {
+    assert!(catch_unwind(AssertUnwindSafe(|| {
+        let mut idx = 0usize;
+        map.retain(|_, _| {
+            let cur = idx;
+            idx += 1;
+            if cur == panic_at {
+                panic!("boom at {cur}");
+            }
+            keep(cur)
+        });
+    }))
+    .is_err());
+}
+
 #[test]
 fn retain_clears_security_header_masks_and_known_bits() {
     let mut map = HeaderMap::new();
-    map.insert(KnownHeader::Host, b"example.com").unwrap();
-    map.insert(KnownHeader::ContentLength, b"42").unwrap();
-    map.insert(KnownHeader::TransferEncoding, b"chunked").unwrap();
-    map.insert(KnownHeader::Connection, b"keep-alive").unwrap();
-    map.insert(KnownHeader::Accept, b"*/*").unwrap();
+    for (k, v) in
+        [(KnownHeader::Host, b"example.com".as_slice()), (KnownHeader::ContentLength, b"42"), (KnownHeader::TransferEncoding, b"chunked"), (KnownHeader::Connection, b"keep-alive"), (KnownHeader::Accept, b"*/*")]
+    {
+        map.insert(k, v).unwrap();
+    }
     map.insert(b"x-keep", b"1").unwrap();
-
-    // Remove all security headers (ki < 7) while keeping Accept and x-keep.
     map.retain(|k, _| k.eq_ignore_ascii_case(b"accept") || k.eq_ignore_ascii_case(b"x-keep"));
 
-    assert!(!map.contains_key(KnownHeader::Host));
-    assert!(!map.contains_key(KnownHeader::ContentLength));
-    assert!(!map.contains_key(KnownHeader::TransferEncoding));
-    assert!(!map.contains_key(KnownHeader::Connection));
+    for kh in [KnownHeader::Host, KnownHeader::ContentLength, KnownHeader::TransferEncoding, KnownHeader::Connection] {
+        assert!(!map.contains_key(kh));
+    }
     assert_map_consistent(&map, &[(b"accept", b"*/*"), (b"x-keep", b"1")]);
-
-    // Re-inserting previously cleared security headers must work cleanly.
     map.insert(KnownHeader::Host, b"new.example").unwrap();
     assert_eq!(map.get(KnownHeader::Host), Some(b"new.example".as_slice()));
 }
@@ -227,18 +237,7 @@ fn retain_panic_safety_mid_iteration_known_and_custom() {
     }
 
     // Remove c1, c2, a1, b1, then panic when visiting g1.
-    let res = catch_unwind(AssertUnwindSafe(|| {
-        let mut idx = 0usize;
-        map.retain(|_, _| {
-            let cur = idx;
-            idx += 1;
-            if cur == 7 {
-                panic!("boom at g1");
-            }
-            !matches!(cur, 1 | 2 | 4 | 6)
-        });
-    }));
-    assert!(res.is_err());
+    assert_retain_panics(&mut map, 7, |cur| !matches!(cur, 1 | 2 | 4 | 6));
 
     // Entries visited before panic and rejected are gone; unvisited entries (g1, g2) remain intact!
     assert!(!map.contains_key(b"x-beta"));
@@ -257,18 +256,7 @@ fn retain_panic_safety_when_one_or_zero_entries_remain() {
     let mut map = HeaderMap::new();
     map.append(b"x-only", b"v0").unwrap();
     map.append(b"x-only", b"v1").unwrap();
-    let res = catch_unwind(AssertUnwindSafe(|| {
-        let mut i = 0usize;
-        map.retain(|_, _| {
-            let cur = i;
-            i += 1;
-            if cur == 1 {
-                panic!("panic on second entry after removing first");
-            }
-            false
-        });
-    }));
-    assert!(res.is_err());
+    assert_retain_panics(&mut map, 1, |_| false);
     assert_map_consistent(&map, &[(b"x-only", b"v1")]);
     map.append(b"x-only", b"v2").unwrap();
     assert_map_consistent(&map, &[(b"x-only", b"v1"), (b"x-only", b"v2")]);
@@ -290,18 +278,7 @@ fn retain_panic_safety_when_one_or_zero_entries_remain() {
     for i in 0..320usize {
         map3.append(b"x-bulk", format!("value-{i:04}").as_bytes()).unwrap();
     }
-    let res3 = catch_unwind(AssertUnwindSafe(|| {
-        let mut i = 0usize;
-        map3.retain(|_, _| {
-            let cur = i;
-            i += 1;
-            if cur == 220 {
-                panic!("panic after triggering compaction threshold");
-            }
-            false
-        });
-    }));
-    assert!(res3.is_err());
+    assert_retain_panics(&mut map3, 220, |_| false);
     assert_eq!(map3.len(), 100);
     assert_eq!(map3.get(b"x-bulk"), Some(b"value-0220".as_slice()));
     assert_eq!(map3.get_all(b"x-bulk").count(), 100);

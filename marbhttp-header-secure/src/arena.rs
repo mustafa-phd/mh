@@ -1650,15 +1650,19 @@ impl<K: Copy + Eq + Into<u64>> Default for SlabPriorityScheduler<K> {
     }
 }
 impl<K: Copy + Eq + Into<u64>> SlabPriorityScheduler<K> {
+    #[inline(always)]
+    const fn from_index(index: IntMap<u32>) -> Self {
+        Self { nodes: Vec::new(), free_head: u32::MAX, index, buckets: UrgencyBuckets::EMPTY, blocked: IntrusiveList::EMPTY, pending_recheck: IntrusiveList::EMPTY, active_len: 0, blocked_len: 0 }
+    }
     /// Creates an empty [`SlabPriorityScheduler`] with zero initial heap allocations.
     #[inline]
     pub const fn new() -> Self {
-        Self { nodes: Vec::new(), free_head: u32::MAX, index: IntMap::new(), buckets: UrgencyBuckets::EMPTY, blocked: IntrusiveList::EMPTY, pending_recheck: IntrusiveList::EMPTY, active_len: 0, blocked_len: 0 }
+        Self::from_index(IntMap::new())
     }
     /// Creates an empty [`SlabPriorityScheduler`] seeded explicitly with `seed` for stream-ID hashing.
     #[inline]
     pub const fn with_seed(seed: u64) -> Self {
-        Self { nodes: Vec::new(), free_head: u32::MAX, index: IntMap::with_seed(seed), buckets: UrgencyBuckets::EMPTY, blocked: IntrusiveList::EMPTY, pending_recheck: IntrusiveList::EMPTY, active_len: 0, blocked_len: 0 }
+        Self::from_index(IntMap::with_seed(seed))
     }
     /// Returns the total number of tracked streams (active + blocked + pending recheck).
     #[inline(always)]
@@ -1720,9 +1724,14 @@ impl<K: Copy + Eq + Into<u64>> SlabPriorityScheduler<K> {
     #[inline(always)]
     fn free_slot(&mut self, idx: u32) {
         let n = &mut self.nodes[idx as usize];
-        n.state = SchedState::Free;
-        n.link = IntrusiveLink { prev: u32::MAX, next: self.free_head };
-        self.free_head = idx;
+        (n.state, n.link, self.free_head) = (SchedState::Free, IntrusiveLink { prev: u32::MAX, next: self.free_head }, idx);
+    }
+    #[inline(always)]
+    fn detach_and_free_active(&mut self, u: usize, idx: u32, key: K) {
+        self.detach_active(u, idx);
+        self.active_len -= 1;
+        let _ = self.index.remove(key.into());
+        self.free_slot(idx);
     }
     /// Inserts `key` with `priority` into its active urgency bucket, or updates its priority if already tracked.
     #[inline]
@@ -1902,10 +1911,7 @@ impl<K: Copy + Eq + Into<u64>> SlabPriorityScheduler<K> {
                     if requeue_if_incremental {
                         self.rotate_if_incremental(u, idx);
                     } else {
-                        self.detach_active(u, idx);
-                        self.active_len -= 1;
-                        let _ = self.index.remove(n.key.into());
-                        self.free_slot(idx);
+                        self.detach_and_free_active(u, idx, n.key);
                     }
                     return Some((n.key, prio));
                 }
@@ -1914,12 +1920,7 @@ impl<K: Copy + Eq + Into<u64>> SlabPriorityScheduler<K> {
                     self.active_len -= 1;
                     self.enqueue_blocked(idx);
                 }
-                StreamSelectAction::Remove => {
-                    self.detach_active(u, idx);
-                    self.active_len -= 1;
-                    let _ = self.index.remove(n.key.into());
-                    self.free_slot(idx);
-                }
+                StreamSelectAction::Remove => self.detach_and_free_active(u, idx, n.key),
             }
         }
     }
@@ -1932,13 +1933,8 @@ impl<K: Copy + Eq + Into<u64>> SlabPriorityScheduler<K> {
     #[inline]
     pub fn clear(&mut self) {
         self.nodes.clear();
-        self.free_head = u32::MAX;
         self.index.clear();
-        self.buckets = UrgencyBuckets::EMPTY;
-        self.blocked = IntrusiveList::EMPTY;
-        self.pending_recheck = IntrusiveList::EMPTY;
-        self.active_len = 0;
-        self.blocked_len = 0;
+        (self.free_head, self.buckets, self.blocked, self.pending_recheck, self.active_len, self.blocked_len) = (u32::MAX, UrgencyBuckets::EMPTY, IntrusiveList::EMPTY, IntrusiveList::EMPTY, 0, 0);
     }
 }
 

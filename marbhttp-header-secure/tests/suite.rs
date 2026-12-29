@@ -2357,22 +2357,17 @@ mod consistency {
     #[test]
     fn forwarded_appenders_accept_htab_and_reject_ctls_and_obs_text() {
         use marbhttp_header_secure::forwarded::ForwardedError;
-        let (mut hop, via_hop, mut buf) = (ForwardedElement::empty(), ViaHop { protocol_name: Some(b"HTTP"), protocol_version: b"2", received_by: b"edge1", comment: None }, [0u8; 256]);
+        let (mut hop, via_hop) = (ForwardedElement::empty(), ViaHop { protocol_name: Some(b"HTTP"), protocol_version: b"2", received_by: b"edge1", comment: None });
         hop.for_node = Some(Node { id: NodeId::Ipv4(b"10.0.0.1"), port: None });
-        let mut sink = SliceSink::new(&mut buf);
-        append_forwarded(Some(b"for=192.0.2.1;\tproto=https,\tfor=198.51.100.1;ext=\"a\tb\""), &hop, &mut sink).unwrap();
-        assert_eq!(sink.as_slice(), b"for=192.0.2.1;\tproto=https,\tfor=198.51.100.1;ext=\"a\tb\", for=10.0.0.1");
-        sink.clear();
-        append_x_forwarded_for(Some(b"192.0.2.1,\t198.51.100.1"), b"10.0.0.1", &mut sink).unwrap();
-        assert_eq!(sink.as_slice(), b"192.0.2.1,\t198.51.100.1, 10.0.0.1");
-        sink.clear();
-        append_via(Some(b"1.1\tproxy1,\t1.1\tproxy2 (a\tb)"), &via_hop, &mut sink).unwrap();
-        assert_eq!(sink.as_slice(), b"1.1\tproxy1,\t1.1\tproxy2 (a\tb), HTTP/2 edge1");
+        assert_eq!(
+            super::with_sink::<256, _>(|s| append_forwarded(Some(b"for=192.0.2.1;\tproto=https,\tfor=198.51.100.1;ext=\"a\tb\""), &hop, s).unwrap()).1,
+            b"for=192.0.2.1;\tproto=https,\tfor=198.51.100.1;ext=\"a\tb\", for=10.0.0.1"
+        );
+        assert_eq!(super::with_sink::<256, _>(|s| append_x_forwarded_for(Some(b"192.0.2.1,\t198.51.100.1"), b"10.0.0.1", s).unwrap()).1, b"192.0.2.1,\t198.51.100.1, 10.0.0.1");
+        assert_eq!(super::with_sink::<256, _>(|s| append_via(Some(b"1.1\tproxy1,\t1.1\tproxy2 (a\tb)"), &via_hop, s).unwrap()).1, b"1.1\tproxy1,\t1.1\tproxy2 (a\tb), HTTP/2 edge1");
         fn check_bad<F: FnMut(&[u8], &mut SliceSink<'_>) -> Result<usize, ForwardedError>>(inputs: &[&[u8]], err: ForwardedError, mut f: F) {
-            let mut b = [0u8; 256];
             for &bad in inputs {
-                let mut s = SliceSink::new(&mut b);
-                assert_eq!((f(bad, &mut s), s.as_slice().is_empty()), (Err(err), true));
+                assert_eq!(super::with_sink::<256, _>(|s| f(bad, s)), (Err(err), Vec::new()));
             }
         }
         check_bad(&[b"for=192.0.2.1\r\n", b"for=192.0.2.1;ext=\"a\x00b\"", b"for=192.0.2.1;ext=\"a\x7fb\"", b"for=192.0.2.1;ext=\"a\x80b\"", b"for=192.0.2.1;ext=\"a\xffb\""], ForwardedError::InvalidSyntax, |x, s| {
@@ -2412,11 +2407,11 @@ mod consistency {
         for bad in [b"*, X-Custom".as_slice(), b"X-Custom, *", b"*, *", b"*,", b", *", b"Content-Type, *, X-Trace"] {
             assert_eq!((parse_allow_headers(bad), parse_expose_headers(bad), parse_request_headers(bad)), (Err(CorsError::InvalidHeaderName), Err(CorsError::InvalidHeaderName), Err(CorsError::InvalidHeaderName)));
         }
-        let mut buf = [0u8; 64];
-        let mut sink = SliceSink::new(&mut buf);
-        assert_eq!((encode_header_names(&[b"*"], &mut sink), sink.as_slice()), (Ok(1), b"*".as_slice()));
-        sink.clear();
-        assert_eq!((encode_header_names(&[b"*", b"X-Custom"], &mut sink), encode_header_names(&[b"X-Custom", b"*"], &mut sink)), (Err(CorsError::InvalidHeaderName), Err(CorsError::InvalidHeaderName)));
+        assert_eq!(super::with_sink::<64, _>(|s| encode_header_names(&[b"*"], s)), (Ok(1), b"*".to_vec()));
+        assert_eq!(
+            (super::with_sink::<64, _>(|s| encode_header_names(&[b"*", b"X-Custom"], s)).0, super::with_sink::<64, _>(|s| encode_header_names(&[b"X-Custom", b"*"], s)).0),
+            (Err(CorsError::InvalidHeaderName), Err(CorsError::InvalidHeaderName))
+        );
     }
     #[cfg(feature = "alloc")]
     #[test]
@@ -2502,10 +2497,7 @@ mod security_and_api_parity {
         }
 
         let valid = mk(DispositionType::Attachment, Some(b"upload"), Some(b"report 2026.pdf"), true, Some(ExtValue { charset: b"UTF-8", language: Some(b"en"), value: b"report%202026.pdf" }));
-        let mut raw_buf = [0u8; 256];
-        let mut out = SliceSink::new(&mut raw_buf);
-        let n = valid.encode(&mut out).unwrap();
-        assert_eq!(&out.as_slice()[..n], b"attachment; name=\"upload\"; filename=\"report 2026.pdf\"; filename*=UTF-8'en'report%202026.pdf");
+        assert_eq!(super::with_sink::<256, _>(|s| valid.encode(s).unwrap()).1, b"attachment; name=\"upload\"; filename=\"report 2026.pdf\"; filename*=UTF-8'en'report%202026.pdf");
     }
 
     #[cfg(feature = "alloc")]
@@ -2609,10 +2601,7 @@ mod security_and_api_parity {
         assert_eq!(h.to_string(), "max-age=31536000; includeSubDomains; preload");
         assert!(h.format_into(&mut buf[..10]).is_none());
 
-        let mut small = [0u8; 10];
-        let mut sink = SliceSink::new(&mut small);
-        assert_eq!(h.encode(&mut sink), Err(marbhttp_header_secure::SinkOverflow));
-        assert_eq!(sink.len(), 0);
+        assert_eq!(super::with_sink::<10, _>(|s| h.encode(s)), (Err(marbhttp_header_secure::SinkOverflow), Vec::new()));
 
         for &(raw, err) in &[
             (b"".as_slice(), HstsError::MissingMaxAge),
@@ -2635,7 +2624,7 @@ mod security_and_api_parity {
 mod validate_and_auth_perf {
     use marbhttp_header_secure::{
         auth::{encode_challenge, parse_authorization, parse_challenges, AuthError, AuthParam, AuthPayload, AuthScheme, Credentials},
-        host_valid, validate_preparsed_request_headers, validate_preparsed_response_headers, validate_request_headers_strict, FramingState, Header, SecureConfig, SecureError, SliceSink, Span,
+        host_valid, validate_preparsed_request_headers, validate_preparsed_response_headers, validate_request_headers_strict, FramingState, Header, SecureConfig, SecureError, Span,
     };
 
     fn build_req_with_headers(method: &[u8], path: &[u8], ver: u8, headers: &[(&[u8], &[u8])]) -> (Vec<u8>, Span, Span, Vec<Header>) {
@@ -2711,16 +2700,15 @@ mod validate_and_auth_perf {
             (5, AuthScheme::Other(b"Negotiate"), AuthScheme::Other(b"CustomTok"), AuthScheme::Basic, AuthScheme::Bearer, AuthScheme::Digest, 2, 2, 3)
         );
         assert!(matches!(chs[0].payload, AuthPayload::Empty) && matches!(chs[1].payload, AuthPayload::Token68(b"abcDEF0123456789-_~+/==")));
-        let (mut out, mut out2, mut out3, mut tiny) = ([0u8; 256], [0u8; 128], [0u8; 128], [0u8; 10]);
-        let (mut sink, mut sink2, mut sink3, mut tsink) = (SliceSink::new(&mut out), SliceSink::new(&mut out2), SliceSink::new(&mut out3), SliceSink::new(&mut tiny));
         let clean_params: &[(&[u8], &[u8])] = &[(b"realm", b"example.com"), (b"qop", b"auth,auth-int"), (b"nonce", b"7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v")];
-        let n = encode_challenge(AuthScheme::Digest, clean_params, &mut sink).unwrap();
-        assert_eq!(&sink.as_slice()[..n], b"Digest realm=\"example.com\", qop=\"auth,auth-int\", nonce=\"7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v\"");
-        encode_challenge(AuthScheme::Basic, &[(b"realm", b"a\"b\\c")], &mut sink2).unwrap();
-        assert_eq!(sink2.as_slice(), b"Basic realm=\"a\\\"b\\\\c\"");
         assert_eq!(
-            (encode_challenge(AuthScheme::Basic, &[(b"realm", b"bad\r\n")], &mut sink3), sink3.as_slice().is_empty(), encode_challenge(AuthScheme::Digest, clean_params, &mut tsink), tsink.as_slice().is_empty()),
-            (Err(AuthError::InvalidControlByte), true, Err(AuthError::BufferTooSmall), true)
+            super::with_sink::<256, _>(|s| encode_challenge(AuthScheme::Digest, clean_params, s).unwrap()).1,
+            b"Digest realm=\"example.com\", qop=\"auth,auth-int\", nonce=\"7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v\""
+        );
+        assert_eq!(super::with_sink::<128, _>(|s| encode_challenge(AuthScheme::Basic, &[(b"realm", b"a\"b\\c")], s).unwrap()).1, b"Basic realm=\"a\\\"b\\\\c\"");
+        assert_eq!(
+            (super::with_sink::<128, _>(|s| encode_challenge(AuthScheme::Basic, &[(b"realm", b"bad\r\n")], s)), super::with_sink::<10, _>(|s| encode_challenge(AuthScheme::Digest, clean_params, s))),
+            ((Err(AuthError::InvalidControlByte), Vec::new()), (Err(AuthError::BufferTooSmall), Vec::new()))
         );
     }
     #[test]
@@ -3154,21 +3142,13 @@ mod validate_and_auth_perf {
         assert!(rwire.starts_with(b"HTTP/1.0 201 Created\r\n"));
 
         // Low-level version-parameterized encoders (HTTP/1.0, HTTP/1.1, invalid version).
-        let mut out = Vec::new();
-        encode_http1_request_head_version(b"GET", b"/", 0, &[(b"host", b"example.com")], &cfg, &mut out).unwrap();
-        assert_eq!(out, b"GET / HTTP/1.0\r\nhost: example.com\r\n\r\n");
-        out.clear();
-        assert_eq!(encode_http1_request_head_version(b"GET", b"/", 2, &[(b"host", b"example.com")], &cfg, &mut out), Err(Http1EncodeError::Security(SecureError::Parse(ParseError::Invalid))));
-        assert!(out.is_empty());
-        encode_http1_response_head_version(0, 200, &[], &cfg, &mut out).unwrap();
-        assert_eq!(out, b"HTTP/1.0 200 OK\r\n\r\n");
-        out.clear();
-        assert_eq!(encode_http1_response_head_version(9, 200, &[], &cfg, &mut out), Err(Http1EncodeError::Security(SecureError::Parse(ParseError::Invalid))));
-        encode_http1_request_head_map_version(b"GET", b"/", 0, req_from.headers(), &cfg, &mut out).unwrap();
-        assert_eq!(out, b"GET / HTTP/1.0\r\nhost: example.com\r\n\r\n");
-        out.clear();
-        encode_http1_response_head_map_version(0, 204, resp.headers(), &cfg, &mut out).unwrap();
-        assert!(out.starts_with(b"HTTP/1.0 204 No Content\r\n"));
+        let inv = Err(Http1EncodeError::Security(SecureError::Parse(ParseError::Invalid)));
+        assert_eq!(super::with_sink::<128, _>(|s| encode_http1_request_head_version(b"GET", b"/", 0, &[(b"host", b"example.com")], &cfg, s).unwrap()).1, b"GET / HTTP/1.0\r\nhost: example.com\r\n\r\n");
+        assert_eq!(super::with_sink::<128, _>(|s| encode_http1_request_head_version(b"GET", b"/", 2, &[(b"host", b"example.com")], &cfg, s)), (inv, Vec::new()));
+        assert_eq!(super::with_sink::<128, _>(|s| encode_http1_response_head_version(0, 200, &[], &cfg, s).unwrap()).1, b"HTTP/1.0 200 OK\r\n\r\n");
+        assert_eq!(super::with_sink::<128, _>(|s| encode_http1_response_head_version(9, 200, &[], &cfg, s)), (inv, Vec::new()));
+        assert_eq!(super::with_sink::<128, _>(|s| encode_http1_request_head_map_version(b"GET", b"/", 0, req_from.headers(), &cfg, s).unwrap()).1, b"GET / HTTP/1.0\r\nhost: example.com\r\n\r\n");
+        assert!(super::with_sink::<256, _>(|s| encode_http1_response_head_map_version(0, 204, resp.headers(), &cfg, s).unwrap()).1.starts_with(b"HTTP/1.0 204 No Content\r\n"));
     }
 
     #[test]

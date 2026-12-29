@@ -629,18 +629,16 @@ const fn span_hdr_bad(h: Header, blen: u64, mn: u64, mv: u64) -> bool {
     let (no, nl, vo, vl) = (h.name.off as u64, h.name.len as u64, h.value.off as u64, h.value.len as u64);
     (no + nl > blen) | (vo + vl > blen) | (nl.wrapping_sub(1) >= mn) | (vl > mv)
 }
+type PseudoParts<'a> = (Option<&'a [u8]>, Option<&'a [u8]>, Option<&'a [u8]>, Option<&'a [u8]>);
 #[cold]
 #[inline(never)]
-fn validate_connect_request(
-    buf: &[u8], (scheme, authority, path, protocol): (Option<Span>, Option<Span>, Option<Span>, Option<Span>), content_length: Option<u64>, path_pchar_clean: bool, check_path_value: bool, cfg: &SecureConfig,
-) -> Result<(), BinaryHttpError> {
-    let auth_span = authority.ok_or(BinaryHttpError::InvalidPseudoHeader)?;
+fn validate_connect_request((scheme, authority, path, protocol): PseudoParts<'_>, content_length: Option<u64>, path_pchar_clean: bool, check_path_value: bool, cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
+    let auth = authority.ok_or(BinaryHttpError::InvalidPseudoHeader)?;
     bail_if!(content_length.is_some(), BinaryHttpError::HeaderSecurity(SecureError::UnexpectedBody));
     if protocol.is_some() {
-        let (Some(_), Some(p)) = (scheme, path) else {
+        let (Some(_), Some(path_sl)) = (scheme, path) else {
             return Err(BinaryHttpError::InvalidPseudoHeader);
         };
-        let path_sl = p.as_slice(buf);
         if let Err(e) = path_valid_provenance(path_sl, b"CONNECT", path_pchar_clean, cfg) {
             if check_path_value {
                 validate_value(path_sl, cfg)?;
@@ -649,7 +647,28 @@ fn validate_connect_request(
         }
     } else {
         bail_if!(scheme.is_some() || path.is_some(), BinaryHttpError::InvalidPseudoHeader);
-        bail_if!(!has_non_empty_port(auth_span.as_slice(buf)), BinaryHttpError::HeaderSecurity(SecureError::MalformedHost));
+        bail_if!(!has_non_empty_port(auth), BinaryHttpError::HeaderSecurity(SecureError::MalformedHost));
+    }
+    Ok(())
+}
+#[inline(always)]
+fn validate_request_pseudos_final(
+    method_sl: &[u8], pseudos: PseudoParts<'_>, has_host: bool, content_length: Option<u64>, (path_pchar_clean, check_path_value, allow_options_star_no_host): (bool, bool, bool), cfg: &SecureConfig,
+) -> Result<(), BinaryHttpError> {
+    if method_sl == b"CONNECT" {
+        return validate_connect_request(pseudos, content_length, path_pchar_clean, check_path_value, cfg);
+    }
+    let (scheme, authority, path, protocol) = pseudos;
+    bail_if!(protocol.is_some(), BinaryHttpError::InvalidPseudoHeader);
+    let (scheme_sl, path_sl) = (scheme.ok_or(BinaryHttpError::InvalidPseudoHeader)?, path.ok_or(BinaryHttpError::InvalidPseudoHeader)?);
+    if let Err(e) = path_valid_provenance(path_sl, method_sl, path_pchar_clean, cfg) {
+        if check_path_value {
+            validate_value(path_sl, cfg)?;
+        }
+        return Err(e);
+    }
+    if cfg.require_authority_or_host && authority.is_none() && !has_host && !(allow_options_star_no_host && method_sl == b"OPTIONS" && path_sl == b"*") {
+        bail_if!(scheme_sl.eq_ignore_ascii_case(b"http") || scheme_sl.eq_ignore_ascii_case(b"https"), BinaryHttpError::HeaderSecurity(SecureError::MissingHost));
     }
     Ok(())
 }
@@ -864,24 +883,14 @@ fn validate_request_core(headers: &[Header], buf: &[u8], prov: ValidationProvena
         })?;
     let RegReqState { host, priority, content_length, host_eq_auth } = if fast_ok { st } else { validate_request_reg_slow(headers, buf, prov, static_masks, regular_start, authority, cfg)? };
     let method_span = method.ok_or(BinaryHttpError::InvalidPseudoHeader)?;
-    let method_sl = method_span.as_slice(buf);
-    if method_sl == b"CONNECT" {
-        validate_connect_request(buf, (scheme, authority, path, protocol), content_length, path_pchar_clean, check_path_value, cfg)?;
-    } else {
-        bail_if!(protocol.is_some(), BinaryHttpError::InvalidPseudoHeader);
-        let (scheme_span, path_span) = (scheme.ok_or(BinaryHttpError::InvalidPseudoHeader)?, path.ok_or(BinaryHttpError::InvalidPseudoHeader)?);
-        let path_sl = path_span.as_slice(buf);
-        if let Err(e) = path_valid_provenance(path_sl, method_sl, path_pchar_clean, cfg) {
-            if check_path_value {
-                validate_value(path_sl, cfg)?;
-            }
-            return Err(e);
-        }
-        if cfg.require_authority_or_host && authority.is_none() && host.is_none() && !(allow_options_star_no_host && method_sl == b"OPTIONS" && path_sl == b"*") {
-            let s = scheme_span.as_slice(buf);
-            bail_if!(s.eq_ignore_ascii_case(b"http") || s.eq_ignore_ascii_case(b"https"), BinaryHttpError::HeaderSecurity(SecureError::MissingHost));
-        }
-    }
+    validate_request_pseudos_final(
+        method_span.as_slice(buf),
+        (scheme.map(|s| s.as_slice(buf)), authority.map(|s| s.as_slice(buf)), path.map(|s| s.as_slice(buf)), protocol.map(|s| s.as_slice(buf))),
+        host.is_some(),
+        content_length,
+        (path_pchar_clean, check_path_value, allow_options_star_no_host),
+        cfg,
+    )?;
     if let (Some(a), Some(h)) = (authority, host)
         && !host_eq_auth
     {
@@ -997,6 +1006,14 @@ fn trailer_allow_table_contains(allowed: &[&[u8]], seed: u64, tab: &[usize], nam
         slot = (slot + 1) & mask;
     }
 }
+#[inline]
+fn check_trailer_allow_table<'a>(first: &'a [u8], allowed: &[&[u8]], seed: u64, tab: &[usize], next_name: &mut dyn FnMut() -> Result<Option<&'a [u8]>, BinaryHttpError>) -> Result<(), BinaryHttpError> {
+    bail_if!(!trailer_allow_table_contains(allowed, seed, tab, first), BinaryHttpError::ForbiddenHeader);
+    while let Some(name) = next_name()? {
+        bail_if!(!trailer_allow_table_contains(allowed, seed, tab, name), BinaryHttpError::ForbiddenHeader);
+    }
+    Ok(())
+}
 #[cold]
 #[inline(never)]
 fn validate_trailer_allowlist_large<'a>(first: &'a [u8], allowed: &[&[u8]], next_name: &mut dyn FnMut() -> Result<Option<&'a [u8]>, BinaryHttpError>) -> Result<(), BinaryHttpError> {
@@ -1006,11 +1023,7 @@ fn validate_trailer_allowlist_large<'a>(first: &'a [u8], allowed: &[&[u8]], next
         let seed = _swar::next_intmap_seed();
         let mut tab = alloc::vec![0usize; cap];
         build_trailer_allow_table(allowed, seed, &mut tab);
-        bail_if!(!trailer_allow_table_contains(allowed, seed, &tab, first), BinaryHttpError::ForbiddenHeader);
-        while let Some(name) = next_name()? {
-            bail_if!(!trailer_allow_table_contains(allowed, seed, &tab, name), BinaryHttpError::ForbiddenHeader);
-        }
-        Ok(())
+        check_trailer_allow_table(first, allowed, seed, &tab, next_name)
     }
     #[cfg(not(feature = "alloc"))]
     {
@@ -1042,11 +1055,7 @@ fn validate_trailer_allowlist_core<'a>(allowed: &[&[u8]], next_name: &mut dyn Fn
         let seed = _swar::splitmix64((allowed.as_ptr() as usize as u64) ^ (allowed.len() as u64)) | 1;
         let mut tab = [0usize; TRAILER_ALLOW_STACK_CAP];
         build_trailer_allow_table(allowed, seed, &mut tab);
-        bail_if!(!trailer_allow_table_contains(allowed, seed, &tab, first), BinaryHttpError::ForbiddenHeader);
-        while let Some(name) = next_name()? {
-            bail_if!(!trailer_allow_table_contains(allowed, seed, &tab, name), BinaryHttpError::ForbiddenHeader);
-        }
-        return Ok(());
+        return check_trailer_allow_table(first, allowed, seed, &tab, next_name);
     }
     validate_trailer_allowlist_large(first, allowed, next_name)
 }
@@ -1245,35 +1254,32 @@ impl<'a> OutboundHeaderValidator<'a> {
         self.account(name.len(), value.len(), cfg)?;
         bail_if!(self.seen_regular, BinaryHttpError::InvalidPseudoHeader);
         match self.mode {
-            OutboundMode::Request => match name {
-                b":method" if self.method.is_none() => {
-                    validate_pseudo_method(value, cfg)?;
-                    self.method = Some(value);
-                    Ok(())
+            OutboundMode::Request => {
+                match name {
+                    b":method" if self.method.is_none() => {
+                        validate_pseudo_method(value, cfg)?;
+                        self.method = Some(value);
+                    }
+                    b":scheme" if self.scheme.is_none() => {
+                        validate_pseudo_scheme(value, cfg)?;
+                        self.scheme = Some(value);
+                    }
+                    b":authority" if self.authority.is_none() => {
+                        validate_pseudo_authority(value, cfg)?;
+                        self.authority = Some(value);
+                    }
+                    b":path" if self.path.is_none() => {
+                        bail_if!(value.len() > cfg.max_value, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
+                        (self.path, self.path_len) = (Some(value), value.len());
+                    }
+                    b":protocol" if cfg.allow_extended_connect && self.protocol.is_none() => {
+                        validate_pseudo_protocol(value, cfg)?;
+                        self.protocol = Some(value);
+                    }
+                    _ => return Err(BinaryHttpError::InvalidPseudoHeader),
                 }
-                b":scheme" if self.scheme.is_none() => {
-                    validate_pseudo_scheme(value, cfg)?;
-                    self.scheme = Some(value);
-                    Ok(())
-                }
-                b":authority" if self.authority.is_none() => {
-                    validate_pseudo_authority(value, cfg)?;
-                    self.authority = Some(value);
-                    Ok(())
-                }
-                b":path" if self.path.is_none() => {
-                    bail_if!(value.len() > cfg.max_value, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
-                    self.path = Some(value);
-                    self.path_len = value.len();
-                    Ok(())
-                }
-                b":protocol" if cfg.allow_extended_connect && self.protocol.is_none() => {
-                    validate_pseudo_protocol(value, cfg)?;
-                    self.protocol = Some(value);
-                    Ok(())
-                }
-                _ => Err(BinaryHttpError::InvalidPseudoHeader),
-            },
+                Ok(())
+            }
             OutboundMode::Response => {
                 bail_if!(name != b":status" || self.status.is_some(), BinaryHttpError::InvalidPseudoHeader);
                 if let Some(c) = parse_status(value)
@@ -1379,24 +1385,7 @@ impl<'a> OutboundHeaderValidator<'a> {
         match self.mode {
             OutboundMode::Request => {
                 let m = self.method.ok_or(BinaryHttpError::InvalidPseudoHeader)?;
-                if m == b"CONNECT" {
-                    let a = self.authority.ok_or(BinaryHttpError::InvalidPseudoHeader)?;
-                    bail_if!(self.content_length.is_some(), BinaryHttpError::HeaderSecurity(SecureError::UnexpectedBody));
-                    if self.protocol.is_some() {
-                        bail_if!(self.scheme.is_none(), BinaryHttpError::InvalidPseudoHeader);
-                        path_valid_provenance(self.path.ok_or(BinaryHttpError::InvalidPseudoHeader)?, m, false, cfg)?;
-                    } else {
-                        bail_if!(self.scheme.is_some() || self.path.is_some(), BinaryHttpError::InvalidPseudoHeader);
-                        bail_if!(!has_non_empty_port(a), BinaryHttpError::HeaderSecurity(SecureError::MalformedHost));
-                    }
-                } else {
-                    bail_if!(self.protocol.is_some(), BinaryHttpError::InvalidPseudoHeader);
-                    let (s, p) = (self.scheme.ok_or(BinaryHttpError::InvalidPseudoHeader)?, self.path.ok_or(BinaryHttpError::InvalidPseudoHeader)?);
-                    path_valid_provenance(p, m, false, cfg)?;
-                    if cfg.require_authority_or_host && self.authority.is_none() && !self.has_host && !(m == b"OPTIONS" && p == b"*") {
-                        bail_if!(s.eq_ignore_ascii_case(b"http") || s.eq_ignore_ascii_case(b"https"), BinaryHttpError::HeaderSecurity(SecureError::MissingHost));
-                    }
-                }
+                validate_request_pseudos_final(m, (self.scheme, self.authority, self.path, self.protocol), self.has_host, self.content_length, (false, false, true), cfg)?;
                 method = Some(RequestMethod::from_bytes(m));
             }
             OutboundMode::Response => {
@@ -1854,49 +1843,41 @@ impl FastReqAcc {
     pub fn init_method_scheme(&mut self, req: &mut FastReqCache, s0: Header, s1: Header, is_head: bool) {
         (req.method, req.scheme, self.state, self.max_nl, self.max_vl, self.is_head) = (s0.value, s1.value, 0xff43, 7, s0.value.len.max(s1.value.len), is_head);
     }
+    #[inline(always)]
+    fn mark_regular_start(&mut self, hdr_i: usize) {
+        if (self.state & 0xff00) == 0xff00 {
+            self.state = (self.state & !0xff00) | (((hdr_i.min(254)) as u32) << 8);
+        }
+    }
+    #[inline(always)]
+    fn record_cl(&mut self, vspan: Span) {
+        if (self.state & (1 << 4)) != 0 {
+            self.state &= !(1 << 6);
+        } else {
+            (self.state, self.cl_span) = (self.state | (1 << 4), vspan);
+        }
+    }
     /// Records a static-table entry at `hdr_i`, updating `req` and `prov`.
     #[inline]
     pub fn push_static<P: StaticProv>(&mut self, req: &mut FastReqCache, hdr_i: usize, is_head_idx: bool, sp: Header, sf: u8, prov: &mut P) {
         (self.max_nl, self.max_vl) = (self.max_nl.max(sp.name.len), self.max_vl.max(sp.value.len));
         if (sf & SM_REG) != 0 {
             prov.set_reg(hdr_i);
-            if (self.state & 0xff00) == 0xff00 {
-                self.state = (self.state & !0xff00) | (((hdr_i.min(254)) as u32) << 8);
-            }
+            self.mark_regular_start(hdr_i);
             if (sf & SM_KIND_MASK) == SM_KIND_CL {
-                if (self.state & (1 << 4)) != 0 {
-                    self.state &= !(1 << 6);
-                } else {
-                    self.state |= 1 << 4;
-                    self.cl_span = sp.value;
-                }
+                self.record_cl(sp.value);
             }
-        } else {
-            prov.set_val(hdr_i);
-            if (self.state & 0xff00) == 0xff00 {
-                match sf & SM_KIND_MASK {
-                    SM_KIND_METHOD if (self.state & 1) == 0 => {
-                        self.state |= 1;
-                        req.method = sp.value;
-                        self.is_head = is_head_idx;
-                    }
-                    SM_KIND_SCHEME if (self.state & 2) == 0 => {
-                        self.state |= 2;
-                        req.scheme = sp.value;
-                    }
-                    SM_KIND_PATH if (self.state & 8) == 0 => {
-                        self.state |= 8;
-                        req.path = sp.value;
-                        prov.set_pchar(hdr_i);
-                    }
-                    _ => {
-                        self.state &= !(1 << 6);
-                        if (sf & SM_PCHAR) != 0 {
-                            prov.set_pchar(hdr_i);
-                        }
-                    }
-                }
-            } else {
+            return;
+        }
+        prov.set_val(hdr_i);
+        match (self.state & 0xff00 == 0xff00, sf & SM_KIND_MASK) {
+            (true, SM_KIND_METHOD) if (self.state & 1) == 0 => (self.state, req.method, self.is_head) = (self.state | 1, sp.value, is_head_idx),
+            (true, SM_KIND_SCHEME) if (self.state & 2) == 0 => (self.state, req.scheme) = (self.state | 2, sp.value),
+            (true, SM_KIND_PATH) if (self.state & 8) == 0 => {
+                (self.state, req.path) = (self.state | 8, sp.value);
+                prov.set_pchar(hdr_i);
+            }
+            _ => {
                 self.state &= !(1 << 6);
                 if (sf & SM_PCHAR) != 0 {
                     prov.set_pchar(hdr_i);
@@ -1908,54 +1889,22 @@ impl FastReqAcc {
     #[inline]
     pub fn push_field<const ALLOW_DYN_PSEUDO: bool>(&mut self, req: &mut FastReqCache, hdr_i: usize, kind: u8, nlen: u32, vspan: Span, (val_ok, host_ok, path_ok, is_head): (bool, bool, bool, bool)) {
         (self.max_nl, self.max_vl) = (self.max_nl.max(nlen), self.max_vl.max(vspan.len));
-        if kind == SM_KIND_REG {
-            if (self.state & 0xff00) == 0xff00 {
-                self.state = (self.state & !0xff00) | (((hdr_i.min(254)) as u32) << 8);
+        match kind {
+            SM_KIND_REG => {
+                self.mark_regular_start(hdr_i);
+                if !val_ok {
+                    self.state &= !(1 << 6);
+                }
             }
-            if !val_ok {
-                self.state &= !(1 << 6);
+            SM_KIND_AUTHORITY if (self.state & 0xff04) == 0xff00 && host_ok => (self.state, req.authority) = (self.state | 4, vspan),
+            SM_KIND_PATH if (self.state & 0xff08) == 0xff00 && path_ok => (self.state, req.path) = (self.state | 8, vspan),
+            SM_KIND_METHOD if ALLOW_DYN_PSEUDO && (self.state & 0xff01) == 0xff00 => (self.state, req.method, self.is_head) = (self.state | 1, vspan, is_head),
+            SM_KIND_SCHEME if ALLOW_DYN_PSEUDO && (self.state & 0xff02) == 0xff00 => (self.state, req.scheme) = (self.state | 2, vspan),
+            SM_KIND_CL => {
+                self.mark_regular_start(hdr_i);
+                self.record_cl(vspan);
             }
-        } else if kind == SM_KIND_AUTHORITY {
-            if (self.state & 0xff04) == 0xff00 && host_ok {
-                self.state |= 4;
-                req.authority = vspan;
-            } else {
-                self.state &= !(1 << 6);
-            }
-        } else if kind == SM_KIND_PATH {
-            if (self.state & 0xff08) == 0xff00 && path_ok {
-                self.state |= 8;
-                req.path = vspan;
-            } else {
-                self.state &= !(1 << 6);
-            }
-        } else if ALLOW_DYN_PSEUDO && kind == SM_KIND_METHOD {
-            if (self.state & 0xff01) == 0xff00 {
-                self.state |= 1;
-                req.method = vspan;
-                self.is_head = is_head;
-            } else {
-                self.state &= !(1 << 6);
-            }
-        } else if ALLOW_DYN_PSEUDO && kind == SM_KIND_SCHEME {
-            if (self.state & 0xff02) == 0xff00 {
-                self.state |= 2;
-                req.scheme = vspan;
-            } else {
-                self.state &= !(1 << 6);
-            }
-        } else if kind == SM_KIND_CL {
-            if (self.state & 0xff00) == 0xff00 {
-                self.state = (self.state & !0xff00) | (((hdr_i.min(254)) as u32) << 8);
-            }
-            if (self.state & (1 << 4)) != 0 {
-                self.state &= !(1 << 6);
-            } else {
-                self.state |= 1 << 4;
-                self.cl_span = vspan;
-            }
-        } else {
-            self.state &= !(1 << 6);
+            _ => self.state &= !(1 << 6),
         }
     }
     /// Finalizes `req` after all `hdr_len` headers have been pushed, returning `true` if fast-request valid.

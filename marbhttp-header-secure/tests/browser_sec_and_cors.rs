@@ -76,38 +76,36 @@ fn fetch_metadata_csrf_resource_isolation_policy() {
     }
 }
 
+fn mk_methods(ms: &[CorsMethod]) -> CorsMethodMask {
+    let mut mask = CorsMethodMask::EMPTY;
+    for &m in ms {
+        mask.insert(m);
+    }
+    mask
+}
+
 #[test]
 fn cors_policy_actual_and_preflight_evaluation() {
-    let mut methods = CorsMethodMask::EMPTY;
-    methods.insert(CorsMethod::Get);
-    methods.insert(CorsMethod::Post);
-    methods.insert(CorsMethod::Put);
-
+    let methods = mk_methods(&[CorsMethod::Get, CorsMethod::Post, CorsMethod::Put]);
     let origins: &[&[u8]] = &[b"https://app.example.com", b"https://admin.example.com"];
     let headers: &[&[u8]] = &[b"content-type", b"x-api-key"];
     let policy = CorsPolicy::new(CorsAllowedOrigins::List(origins)).with_methods(methods).with_headers(headers).with_credentials(true).with_max_age(600);
 
     let act = policy.evaluate_actual(Some(b"https://app.example.com")).unwrap();
-    assert!(act.allow_credentials && act.vary_origin);
-    assert!(matches!(act.allow_origin, AccessControlAllowOrigin::Origin(_)));
-    assert_eq!(policy.evaluate_actual(Some(b"https://evil.example.com")), Err(CorsRejectReason::OriginNotAllowed));
-    assert_eq!(policy.evaluate_actual(None), Err(CorsRejectReason::MissingOrigin));
+    assert!(act.allow_credentials && act.vary_origin && matches!(act.allow_origin, AccessControlAllowOrigin::Origin(_)));
+    assert_eq!((policy.evaluate_actual(Some(b"https://evil.example.com")), policy.evaluate_actual(None)), (Err(CorsRejectReason::OriginNotAllowed), Err(CorsRejectReason::MissingOrigin)));
 
     let pre = policy.evaluate_preflight(Some(b"https://admin.example.com"), Some(b"PUT"), Some(b"Content-Type, X-Api-Key")).unwrap();
-    assert_eq!(pre.max_age, Some(600));
-    assert!(pre.allow_credentials && pre.vary_origin);
-    assert_eq!(policy.evaluate_preflight(Some(b"https://app.example.com"), Some(b"DELETE"), None), Err(CorsRejectReason::MethodNotAllowed));
-    assert_eq!(policy.evaluate_preflight(Some(b"https://app.example.com"), Some(b"POST"), Some(b"X-Forbidden")), Err(CorsRejectReason::HeaderNotAllowed));
+    assert!(pre.max_age == Some(600) && pre.allow_credentials && pre.vary_origin);
+    assert_eq!(
+        (policy.evaluate_preflight(Some(b"https://app.example.com"), Some(b"DELETE"), None), policy.evaluate_preflight(Some(b"https://app.example.com"), Some(b"POST"), Some(b"X-Forbidden"))),
+        (Err(CorsRejectReason::MethodNotAllowed), Err(CorsRejectReason::HeaderNotAllowed))
+    );
 
-    // Fetch spec: wildcard + credentials MUST fail closed
-    let bad_cred = CorsPolicy::new(CorsAllowedOrigins::Any).with_credentials(true);
-    assert_eq!(bad_cred.evaluate_actual(Some(b"https://app.example.com")), Err(CorsRejectReason::WildcardWithCredentials));
-
-    // Wildcard without credentials succeeds without Vary: Origin
-    let open = CorsPolicy::new(CorsAllowedOrigins::Any);
-    let d = open.evaluate_actual(Some(b"https://any.example.com")).unwrap();
-    assert_eq!(d.allow_origin, AccessControlAllowOrigin::Any);
-    assert!(!d.vary_origin && !d.allow_credentials);
+    // Fetch spec: wildcard + credentials MUST fail closed; wildcard without credentials succeeds without Vary: Origin.
+    assert_eq!(CorsPolicy::new(CorsAllowedOrigins::Any).with_credentials(true).evaluate_actual(Some(b"https://app.example.com")), Err(CorsRejectReason::WildcardWithCredentials));
+    let d = CorsPolicy::new(CorsAllowedOrigins::Any).evaluate_actual(Some(b"https://any.example.com")).unwrap();
+    assert!(d.allow_origin == AccessControlAllowOrigin::Any && !d.vary_origin && !d.allow_credentials);
 }
 
 #[test]
@@ -142,19 +140,17 @@ fn combinable_typed_header_and_browser_sec_in_header_map() {
 
 #[test]
 fn cors_policy_edge_cases_error_variants_and_preindexed_tables() {
-    let mut methods = CorsMethodMask::EMPTY;
-    methods.insert(CorsMethod::Get);
-    methods.insert(CorsMethod::Post);
+    let methods = mk_methods(&[CorsMethod::Get, CorsMethod::Post]);
 
     // Edge case 1: Origin: null MUST be rejected for Exact("null") and List(&["null"]),
     // while Any without credentials accepts it and emits `*`.
     let exact_null = CorsPolicy::new(CorsAllowedOrigins::Exact(b"null")).with_methods(methods);
-    assert_eq!(exact_null.evaluate_actual(Some(b"null")), Err(CorsRejectReason::OriginNotAllowed));
-    assert_eq!(exact_null.evaluate_preflight(Some(b"null"), Some(b"GET"), None), Err(CorsRejectReason::OriginNotAllowed));
     let list_null = CorsPolicy::new(CorsAllowedOrigins::List(&[b"null", b"https://app.example.com"])).with_methods(methods);
-    assert_eq!(list_null.evaluate_actual(Some(b"null")), Err(CorsRejectReason::OriginNotAllowed));
     let open = CorsPolicy::new(CorsAllowedOrigins::Any).with_methods(methods);
-    assert_eq!(open.evaluate_actual(Some(b"null")).unwrap().allow_origin, AccessControlAllowOrigin::Any);
+    assert_eq!(
+        (exact_null.evaluate_actual(Some(b"null")), exact_null.evaluate_preflight(Some(b"null"), Some(b"GET"), None), list_null.evaluate_actual(Some(b"null")), open.evaluate_actual(Some(b"null")).unwrap().allow_origin),
+        (Err(CorsRejectReason::OriginNotAllowed), Err(CorsRejectReason::OriginNotAllowed), Err(CorsRejectReason::OriginNotAllowed), AccessControlAllowOrigin::Any)
+    );
 
     // Edge case 2: allow_any_header(true) + credentials(true) disables wildcard `*` and enforces explicit allowlist.
     let cred_any_hdr = CorsPolicy::new(CorsAllowedOrigins::Exact(b"https://app.example.com")).with_methods(methods).with_allow_any_header(true).with_credentials(true).with_headers(&[b"Content-Type", b"X-Allowed"]);
@@ -419,18 +415,15 @@ fn cors_policy_randomized_seeds_and_deterministic_with_seed() {
 
     for (pol, comp) in [(&p1, &c1), (&p2, &c2)] {
         for &ok in &origins {
-            assert!(pol.evaluate_actual(Some(ok)).is_ok());
-            assert_eq!(pol.evaluate_actual(Some(ok)), comp.evaluate_actual(Some(ok)));
-            assert!(pol.evaluate_preflight(Some(ok), Some(b"PUT"), Some(b"content-type, x-tenant-id, X-CUSTOM-AUTH")).is_ok());
-            assert_eq!(
-                pol.evaluate_preflight(Some(ok), Some(b"PUT"), Some(b"content-type, x-tenant-id, X-CUSTOM-AUTH")),
-                comp.evaluate_preflight(Some(ok), Some(b"PUT"), Some(b"content-type, x-tenant-id, X-CUSTOM-AUTH"))
-            );
+            let (act, pre) = (pol.evaluate_actual(Some(ok)), pol.evaluate_preflight(Some(ok), Some(b"PUT"), Some(b"content-type, x-tenant-id, X-CUSTOM-AUTH")));
+            assert!(act.is_ok() && pre.is_ok());
+            assert_eq!((act, pre), (comp.evaluate_actual(Some(ok)), comp.evaluate_preflight(Some(ok), Some(b"PUT"), Some(b"content-type, x-tenant-id, X-CUSTOM-AUTH"))));
         }
-        assert_eq!(pol.evaluate_actual(Some(b"https://omega.example.com")), Err(CorsRejectReason::OriginNotAllowed));
-        assert_eq!(comp.evaluate_actual(Some(b"https://omega.example.com")), Err(CorsRejectReason::OriginNotAllowed));
-        assert_eq!(pol.evaluate_preflight(Some(b"https://alpha.example.com"), Some(b"PUT"), Some(b"X-Unknown-Hdr")), Err(CorsRejectReason::HeaderNotAllowed));
-        assert_eq!(comp.evaluate_preflight(Some(b"https://alpha.example.com"), Some(b"PUT"), Some(b"X-Unknown-Hdr")), Err(CorsRejectReason::HeaderNotAllowed));
+        assert_eq!((pol.evaluate_actual(Some(b"https://omega.example.com")), comp.evaluate_actual(Some(b"https://omega.example.com"))), (Err(CorsRejectReason::OriginNotAllowed), Err(CorsRejectReason::OriginNotAllowed)));
+        assert_eq!(
+            (pol.evaluate_preflight(Some(b"https://alpha.example.com"), Some(b"PUT"), Some(b"X-Unknown-Hdr")), comp.evaluate_preflight(Some(b"https://alpha.example.com"), Some(b"PUT"), Some(b"X-Unknown-Hdr"))),
+            (Err(CorsRejectReason::HeaderNotAllowed), Err(CorsRejectReason::HeaderNotAllowed))
+        );
     }
 
     // Explicit .with_seed(...) remains 100% deterministic (regardless of order with .with_headers).

@@ -19,7 +19,7 @@
 
 use core::fmt;
 
-use crate::{base64, doc_err_enum, ensure, eq_ascii_ci_fast, sink::write_atomic, ByteSink, SinkOverflow, TypedHeader, TypedHeaderName};
+use crate::{base64, doc_err_enum, ensure, eq_ascii_ci_fast, sink::write_atomic, trim_ows, ByteSink, SinkOverflow, TypedHeader, TypedHeaderName};
 
 doc_err_enum! {
     /// Error returned when parsing or building a W3C CSP Level 3 header value.
@@ -41,68 +41,86 @@ impl From<SinkOverflow> for CspError {
     }
 }
 
-/// Standard W3C Content Security Policy Level 3 directives.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum CspDirective {
+macro_rules! def_csp_directives {
+    ($( $(#[$m:meta])* $var:ident => $wire:literal ),+ $(,)?) => {
+        /// Standard W3C Content Security Policy Level 3 directives.
+        #[non_exhaustive]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum CspDirective {
+            $( $(#[$m])* $var, )+
+        }
+
+        impl CspDirective {
+            /// Returns the canonical lowercase wire directive name bytes.
+            #[inline(always)]
+            pub const fn as_bytes(self) -> &'static [u8] {
+                match self {
+                    $( Self::$var => $wire, )+
+                }
+            }
+        }
+    };
+}
+
+def_csp_directives! {
     /// `base-uri`
-    BaseUri,
+    BaseUri => b"base-uri",
     /// `block-all-mixed-content`
-    BlockAllMixedContent,
+    BlockAllMixedContent => b"block-all-mixed-content",
     /// `child-src`
-    ChildSrc,
+    ChildSrc => b"child-src",
     /// `connect-src`
-    ConnectSrc,
+    ConnectSrc => b"connect-src",
     /// `default-src`
-    DefaultSrc,
+    DefaultSrc => b"default-src",
     /// `fenced-frame-src`
-    FencedFrameSrc,
+    FencedFrameSrc => b"fenced-frame-src",
     /// `font-src`
-    FontSrc,
+    FontSrc => b"font-src",
     /// `form-action`
-    FormAction,
+    FormAction => b"form-action",
     /// `frame-ancestors`
-    FrameAncestors,
+    FrameAncestors => b"frame-ancestors",
     /// `frame-src`
-    FrameSrc,
+    FrameSrc => b"frame-src",
     /// `img-src`
-    ImgSrc,
+    ImgSrc => b"img-src",
     /// `manifest-src`
-    ManifestSrc,
+    ManifestSrc => b"manifest-src",
     /// `media-src`
-    MediaSrc,
+    MediaSrc => b"media-src",
     /// `navigate-to`
-    NavigateTo,
+    NavigateTo => b"navigate-to",
     /// `object-src`
-    ObjectSrc,
+    ObjectSrc => b"object-src",
     /// `prefetch-src`
-    PrefetchSrc,
+    PrefetchSrc => b"prefetch-src",
     /// `report-to`
-    ReportTo,
+    ReportTo => b"report-to",
     /// `report-uri`
-    ReportUri,
+    ReportUri => b"report-uri",
     /// `require-trusted-types-for`
-    RequireTrustedTypesFor,
+    RequireTrustedTypesFor => b"require-trusted-types-for",
     /// `sandbox`
-    Sandbox,
+    Sandbox => b"sandbox",
     /// `script-src`
-    ScriptSrc,
+    ScriptSrc => b"script-src",
     /// `script-src-attr`
-    ScriptSrcAttr,
+    ScriptSrcAttr => b"script-src-attr",
     /// `script-src-elem`
-    ScriptSrcElem,
+    ScriptSrcElem => b"script-src-elem",
     /// `style-src`
-    StyleSrc,
+    StyleSrc => b"style-src",
     /// `style-src-attr`
-    StyleSrcAttr,
+    StyleSrcAttr => b"style-src-attr",
     /// `style-src-elem`
-    StyleSrcElem,
+    StyleSrcElem => b"style-src-elem",
     /// `trusted-types`
-    TrustedTypes,
+    TrustedTypes => b"trusted-types",
     /// `upgrade-insecure-requests`
-    UpgradeInsecureRequests,
+    UpgradeInsecureRequests => b"upgrade-insecure-requests",
     /// `worker-src`
-    WorkerSrc,
+    WorkerSrc => b"worker-src",
 }
 
 impl CspDirective {
@@ -111,106 +129,67 @@ impl CspDirective {
     pub fn from_bytes(name: &[u8]) -> Option<Self> {
         let candidate = match name.len() {
             7 => match name[0] | 0x20 {
-                b'i' => Some((Self::ImgSrc, b"img-src".as_slice())),
-                b's' => Some((Self::Sandbox, b"sandbox".as_slice())),
+                b'i' => Some(Self::ImgSrc),
+                b's' => Some(Self::Sandbox),
                 _ => None,
             },
             8 => match name[0] | 0x20 {
-                b'b' => Some((Self::BaseUri, b"base-uri".as_slice())),
-                b'f' => Some((Self::FontSrc, b"font-src".as_slice())),
+                b'b' => Some(Self::BaseUri),
+                b'f' => Some(Self::FontSrc),
                 _ => None,
             },
             9 => match name[0] | 0x20 {
-                b'c' => Some((Self::ChildSrc, b"child-src".as_slice())),
-                b'f' => Some((Self::FrameSrc, b"frame-src".as_slice())),
-                b'm' => Some((Self::MediaSrc, b"media-src".as_slice())),
-                b'r' => Some((Self::ReportTo, b"report-to".as_slice())),
-                b's' => Some((Self::StyleSrc, b"style-src".as_slice())),
+                b'c' => Some(Self::ChildSrc),
+                b'f' => Some(Self::FrameSrc),
+                b'm' => Some(Self::MediaSrc),
+                b'r' => Some(Self::ReportTo),
+                b's' => Some(Self::StyleSrc),
                 _ => None,
             },
             10 => match name[0] | 0x20 {
-                b'o' => Some((Self::ObjectSrc, b"object-src".as_slice())),
-                b'r' => Some((Self::ReportUri, b"report-uri".as_slice())),
-                b's' => Some((Self::ScriptSrc, b"script-src".as_slice())),
-                b'w' => Some((Self::WorkerSrc, b"worker-src".as_slice())),
+                b'o' => Some(Self::ObjectSrc),
+                b'r' => Some(Self::ReportUri),
+                b's' => Some(Self::ScriptSrc),
+                b'w' => Some(Self::WorkerSrc),
                 _ => None,
             },
             11 => match name[0] | 0x20 {
-                b'c' => Some((Self::ConnectSrc, b"connect-src".as_slice())),
-                b'd' => Some((Self::DefaultSrc, b"default-src".as_slice())),
-                b'f' => Some((Self::FormAction, b"form-action".as_slice())),
-                b'n' => Some((Self::NavigateTo, b"navigate-to".as_slice())),
+                b'c' => Some(Self::ConnectSrc),
+                b'd' => Some(Self::DefaultSrc),
+                b'f' => Some(Self::FormAction),
+                b'n' => Some(Self::NavigateTo),
                 _ => None,
             },
             12 => match name[0] | 0x20 {
-                b'm' => Some((Self::ManifestSrc, b"manifest-src".as_slice())),
-                b'p' => Some((Self::PrefetchSrc, b"prefetch-src".as_slice())),
+                b'm' => Some(Self::ManifestSrc),
+                b'p' => Some(Self::PrefetchSrc),
                 _ => None,
             },
-            13 => Some((Self::TrustedTypes, b"trusted-types".as_slice())),
+            13 => Some(Self::TrustedTypes),
             14 => match name[10] | 0x20 {
-                b'a' => Some((Self::StyleSrcAttr, b"style-src-attr".as_slice())),
-                b'e' => Some((Self::StyleSrcElem, b"style-src-elem".as_slice())),
+                b'a' => Some(Self::StyleSrcAttr),
+                b'e' => Some(Self::StyleSrcElem),
                 _ => None,
             },
             15 => match name[0] | 0x20 {
-                b'f' => Some((Self::FrameAncestors, b"frame-ancestors".as_slice())),
+                b'f' => Some(Self::FrameAncestors),
                 b's' => match name[11] | 0x20 {
-                    b'a' => Some((Self::ScriptSrcAttr, b"script-src-attr".as_slice())),
-                    b'e' => Some((Self::ScriptSrcElem, b"script-src-elem".as_slice())),
+                    b'a' => Some(Self::ScriptSrcAttr),
+                    b'e' => Some(Self::ScriptSrcElem),
                     _ => None,
                 },
                 _ => None,
             },
-            16 => Some((Self::FencedFrameSrc, b"fenced-frame-src".as_slice())),
-            23 => Some((Self::BlockAllMixedContent, b"block-all-mixed-content".as_slice())),
+            16 => Some(Self::FencedFrameSrc),
+            23 => Some(Self::BlockAllMixedContent),
             25 => match name[0] | 0x20 {
-                b'r' => Some((Self::RequireTrustedTypesFor, b"require-trusted-types-for".as_slice())),
-                b'u' => Some((Self::UpgradeInsecureRequests, b"upgrade-insecure-requests".as_slice())),
+                b'r' => Some(Self::RequireTrustedTypesFor),
+                b'u' => Some(Self::UpgradeInsecureRequests),
                 _ => None,
             },
             _ => None,
         };
-        match candidate {
-            Some((dir, wire)) if eq_ascii_ci_fast(name, wire) => Some(dir),
-            _ => None,
-        }
-    }
-
-    /// Returns the canonical lowercase wire directive name bytes.
-    #[inline(always)]
-    pub const fn as_bytes(self) -> &'static [u8] {
-        match self {
-            Self::BaseUri => b"base-uri",
-            Self::BlockAllMixedContent => b"block-all-mixed-content",
-            Self::ChildSrc => b"child-src",
-            Self::ConnectSrc => b"connect-src",
-            Self::DefaultSrc => b"default-src",
-            Self::FencedFrameSrc => b"fenced-frame-src",
-            Self::FontSrc => b"font-src",
-            Self::FormAction => b"form-action",
-            Self::FrameAncestors => b"frame-ancestors",
-            Self::FrameSrc => b"frame-src",
-            Self::ImgSrc => b"img-src",
-            Self::ManifestSrc => b"manifest-src",
-            Self::MediaSrc => b"media-src",
-            Self::NavigateTo => b"navigate-to",
-            Self::ObjectSrc => b"object-src",
-            Self::PrefetchSrc => b"prefetch-src",
-            Self::ReportTo => b"report-to",
-            Self::ReportUri => b"report-uri",
-            Self::RequireTrustedTypesFor => b"require-trusted-types-for",
-            Self::Sandbox => b"sandbox",
-            Self::ScriptSrc => b"script-src",
-            Self::ScriptSrcAttr => b"script-src-attr",
-            Self::ScriptSrcElem => b"script-src-elem",
-            Self::StyleSrc => b"style-src",
-            Self::StyleSrcAttr => b"style-src-attr",
-            Self::StyleSrcElem => b"style-src-elem",
-            Self::TrustedTypes => b"trusted-types",
-            Self::UpgradeInsecureRequests => b"upgrade-insecure-requests",
-            Self::WorkerSrc => b"worker-src",
-        }
+        candidate.filter(|d| eq_ascii_ci_fast(name, d.as_bytes()))
     }
 
     /// Returns the canonical lowercase wire directive name as `&'static str`.
@@ -330,22 +309,16 @@ const fn is_csp_allowed_wire_byte(b: u8) -> bool {
 }
 
 #[inline(always)]
-fn trim_csp_ws(mut s: &[u8]) -> &[u8] {
-    while let Some((&b, rest)) = s.split_first() {
-        if is_csp_ws(b) {
-            s = rest;
-        } else {
-            break;
-        }
+fn split_next_byte<'a>(rest: &mut &'a [u8], delim: u8) -> Option<&'a [u8]> {
+    if rest.is_empty() {
+        return None;
     }
-    while let Some((&b, rest)) = s.split_last() {
-        if is_csp_ws(b) {
-            s = rest;
-        } else {
-            break;
-        }
-    }
-    s
+    let (seg, tail) = match rest.iter().position(|&b| b == delim) {
+        Some(idx) => (&rest[..idx], &rest[idx + 1..]),
+        None => (*rest, b"".as_slice()),
+    };
+    *rest = tail;
+    Some(seg)
 }
 
 #[inline]
@@ -469,7 +442,7 @@ impl<'a> Iterator for CspSourceIter<'a> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let s = trim_csp_ws(self.rest);
+        let s = trim_ows(self.rest);
         if s.is_empty() {
             self.rest = b"";
             return None;
@@ -493,24 +466,17 @@ impl<'a> Iterator for CspDirectiveIter<'a> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if self.rest.is_empty() {
-                return None;
-            }
-            let (seg, tail) = match self.rest.iter().position(|&b| b == b';') {
-                Some(idx) => (&self.rest[..idx], &self.rest[idx + 1..]),
-                None => (self.rest, b"".as_slice()),
-            };
-            self.rest = tail;
-            let trimmed = trim_csp_ws(seg);
+        while let Some(seg) = split_next_byte(&mut self.rest, b';') {
+            let trimmed = trim_ows(seg);
             if trimmed.is_empty() {
                 continue;
             }
             let name_end = trimmed.iter().position(|&b| is_csp_ws(b)).unwrap_or(trimmed.len());
             let name = &trimmed[..name_end];
-            let value = trim_csp_ws(&trimmed[name_end..]);
+            let value = trim_ows(&trimmed[name_end..]);
             return Some(CspDirectiveEntry { name, kind: CspDirective::from_bytes(name), value });
         }
+        None
     }
 }
 
@@ -559,15 +525,7 @@ impl<'a> Iterator for CspPolicyIter<'a> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        if self.rest.is_empty() {
-            return None;
-        }
-        let (seg, tail) = match self.rest.iter().position(|&b| b == b',') {
-            Some(idx) => (&self.rest[..idx], &self.rest[idx + 1..]),
-            None => (self.rest, b"".as_slice()),
-        };
-        self.rest = tail;
-        Some(CspPolicy { raw: trim_csp_ws(seg) })
+        split_next_byte(&mut self.rest, b',').map(|seg| CspPolicy { raw: trim_ows(seg) })
     }
 }
 
@@ -586,7 +544,7 @@ macro_rules! def_csp_header {
             #[inline]
             pub fn parse(input: &'a [u8]) -> Result<Self, CspError> {
                 validate_csp_wire(input)?;
-                Ok(Self { raw: trim_csp_ws(input) })
+                Ok(Self { raw: trim_ows(input) })
             }
 
             /// Returns the validated raw wire bytes of this CSP header value.
@@ -605,7 +563,7 @@ macro_rules! def_csp_header {
             #[inline]
             pub fn first_policy(&self) -> CspPolicy<'a> {
                 let end = self.raw.iter().position(|&b| b == b',').unwrap_or(self.raw.len());
-                CspPolicy { raw: trim_csp_ws(&self.raw[..end]) }
+                CspPolicy { raw: trim_ows(&self.raw[..end]) }
             }
 
             /// Returns a zero-copy fused iterator over directives in the first serialized policy.
@@ -663,25 +621,19 @@ def_csp_header! {
 
 #[inline]
 fn write_csp_source(src: CspSource<'_>, out: &mut dyn ByteSink) -> Result<(), CspError> {
-    match src {
-        CspSource::Keyword(kw) => Ok(out.try_extend_from_slice(kw.as_bytes())?),
-        CspSource::Nonce(val) => {
-            validate_b64_token(val)?;
-            out.try_extend_from_slice(b"'nonce-")?;
-            out.try_extend_from_slice(val)?;
-            Ok(out.try_push(b'\'')?)
-        }
-        CspSource::Hash(alg, val) => {
-            validate_b64_token(val)?;
-            out.try_extend_from_slice(alg.prefix_bytes())?;
-            out.try_extend_from_slice(val)?;
-            Ok(out.try_push(b'\'')?)
-        }
+    let (prefix, val) = match src {
+        CspSource::Keyword(kw) => return Ok(out.try_extend_from_slice(kw.as_bytes())?),
         CspSource::Raw(raw) => {
             validate_raw_source(raw)?;
-            Ok(out.try_extend_from_slice(raw)?)
+            return Ok(out.try_extend_from_slice(raw)?);
         }
-    }
+        CspSource::Nonce(val) => (b"'nonce-".as_slice(), val),
+        CspSource::Hash(alg, val) => (alg.prefix_bytes(), val),
+    };
+    validate_b64_token(val)?;
+    out.try_extend_from_slice(prefix)?;
+    out.try_extend_from_slice(val)?;
+    Ok(out.try_push(b'\'')?)
 }
 
 #[inline(never)]

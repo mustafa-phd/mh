@@ -15,8 +15,8 @@
 use core::fmt;
 
 use crate::{
-    _swar::{scan_quoted_end, word_has_mask},
-    base64, doc_err_enum, ensure, eq_ascii_ci_fast, is_ctl_byte, is_tchar, read_le_u64, scan_quoted_checked, scan_tchar_end,
+    _swar::{scan_comma_outside_quotes, scan_quoted_end},
+    base64, doc_err_enum, ensure, eq_ascii_ci_fast, is_ctl_byte, is_tchar, scan_quoted_checked, scan_tchar_end,
     sink::write_atomic,
     skip_ows, skip_ows_comma, trim_ows, value_control_free, ByteSink, SinkOverflow,
 };
@@ -608,29 +608,7 @@ fn scan_extension_end_trusted(s: &[u8], start: usize) -> Option<(usize, usize)> 
     if ne == start {
         return None;
     }
-    let len = s.len();
-    let mut j = ne;
-    while j < len {
-        let mut k = j;
-        while k + 8 <= len {
-            let w = read_le_u64(s, k);
-            let m = word_has_mask(w, b',') | word_has_mask(w, b'"');
-            if m != 0 {
-                k += (m.trailing_zeros() as usize) >> 3;
-                break;
-            }
-            k += 8;
-        }
-        while k < len && s[k] != b',' && s[k] != b'"' {
-            k += 1;
-        }
-        j = k;
-        if j >= len || s[j] == b',' {
-            break;
-        }
-        j = scan_quoted_end(s, j + 1)? + 1;
-    }
-    Some((ne, j))
+    Some((ne, scan_comma_outside_quotes(s, ne)?))
 }
 #[doc = "Zero-copy iterator over validated [`WebSocketExtension`] offers in [`SecWebSocketExtensions`]."]
 #[derive(Clone, Debug)]

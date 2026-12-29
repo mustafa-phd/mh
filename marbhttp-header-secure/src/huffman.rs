@@ -743,8 +743,8 @@ const DECODE_ERR_INVALID: u64 = u64::MAX;
 const DECODE_ERR_TOO_LARGE: u64 = u64::MAX - 1;
 #[cold]
 #[inline(never)]
-fn decode_slice_resume(bits: u64, avail: u32, rem: &[u8], out_pos: usize, cc: u32, dst: &mut [u8], max_out: usize) -> u64 {
-    match decode_resume(ResumeState { br: BitReader { bits, avail, rem }, extra_bits: 0, last8_val: 0, out_pos, rem_limit: max_out, cc, first_byte: 0, last_byte: 0, total_written: 0 }, &mut dst[..max_out], None) {
+fn pack_decode_resume(st: ResumeState<'_>, dst: &mut [u8], max_out: usize) -> u64 {
+    match decode_resume(st, &mut dst[..max_out], None) {
         Ok((n, fl)) => ((n as u64) << 8) | (fl as u64),
         Err(HuffmanError::OutputTooLarge) => DECODE_ERR_TOO_LARGE,
         Err(HuffmanError::InvalidCode) => DECODE_ERR_INVALID,
@@ -752,14 +752,14 @@ fn decode_slice_resume(bits: u64, avail: u32, rem: &[u8], out_pos: usize, cc: u3
 }
 #[cold]
 #[inline(never)]
+fn decode_slice_resume(bits: u64, avail: u32, rem: &[u8], out_pos: usize, cc: u32, dst: &mut [u8], max_out: usize) -> u64 {
+    pack_decode_resume(ResumeState { br: BitReader { bits, avail, rem }, extra_bits: 0, last8_val: 0, out_pos, rem_limit: max_out, cc, first_byte: 0, last_byte: 0, total_written: 0 }, dst, max_out)
+}
+#[cold]
+#[inline(never)]
 fn decode_slice_resume_lo((bits, avail): (u64, u32), (lo, rem_bits): (u64, u32), out_pos: usize, cc: u32, dst: &mut [u8], max_out: usize) -> u64 {
     let last8_val = if rem_bits == 0 { 0 } else { lo >> (64 - rem_bits) };
-    match decode_resume(ResumeState { br: BitReader { bits, avail, rem: &[] }, extra_bits: rem_bits, last8_val, out_pos, rem_limit: max_out, cc, first_byte: 0, last_byte: 0, total_written: 0 }, &mut dst[..max_out], None)
-    {
-        Ok((n, fl)) => ((n as u64) << 8) | (fl as u64),
-        Err(HuffmanError::OutputTooLarge) => DECODE_ERR_TOO_LARGE,
-        Err(HuffmanError::InvalidCode) => DECODE_ERR_INVALID,
-    }
+    pack_decode_resume(ResumeState { br: BitReader { bits, avail, rem: &[] }, extra_bits: rem_bits, last8_val, out_pos, rem_limit: max_out, cc, first_byte: 0, last_byte: 0, total_written: 0 }, dst, max_out)
 }
 #[inline(always)]
 fn lookup_e1_spec(fast: &[u32; FAST_SIZE], bits: u64, e0: u32) -> u32 {
