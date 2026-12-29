@@ -1431,6 +1431,39 @@ fn parse_cl_digits_fast(v: &[u8], max_cl: u64) -> Option<u64> {
     }
     (acc <= max_cl).then_some(acc)
 }
+#[cold]
+#[inline(never)]
+fn classify_rare_sec_header_cold<const IS_RESP: bool>(pre_n: &[u8], h: Header, idx: usize, ver: u8, code: u16, fl: &mut u8, rem_mask: &mut u64) -> bool {
+    let (off, nl) = (h.name.off as usize, h.name.len as usize);
+    if nl == 17 {
+        if let Some(ns) = pre_n.get(off..off + 17)
+            && marbhttp_header_secure::_swar::is_transfer_encoding_17(ns)
+        {
+            if (*fl & 12) != 0 {
+                return false;
+            }
+            let (vo, vl) = (h.value.off as usize, h.value.len as usize);
+            if ver == 1 && !(IS_RESP && (code < 200 || code == 204 || code == 304)) && vl == 7 && marbhttp_header_secure::_swar::is_chunked_7(pre_n, vo) {
+                *fl |= 8;
+            } else {
+                *rem_mask |= 1u64 << idx;
+            }
+        }
+    } else if let Some(&b0) = pre_n.get(off) {
+        let lc = b0 | 0x20;
+        if (nl == 6 && !IS_RESP && lc == b'e') || (nl == 7 && lc == b'u') {
+            *rem_mask |= 1u64 << idx;
+        }
+    }
+    true
+}
+#[cold]
+#[inline(never)]
+fn finish_rem_mask_cold<const IS_RESP: bool>(pre_n: &[u8], init: &[Header], rem_mask: u64, (ver, code): (u8, u16), g: &SecureConfig, (host_p, cl_val, fl): (u64, u64, u8)) -> Option<(u64, u64, u64, u8)> {
+    let (_, cl2, rem, fl2) = FramingState::_scan_fused_masked::<IS_RESP>(pre_n, init, rem_mask, ver, code, g)?;
+    let fl_all = fl | fl2;
+    ((fl_all & 12) != 12).then_some((host_p, if (fl & 4) != 0 { cl_val } else { cl2 }, rem, fl_all))
+}
 #[inline]
 fn scan_fused_masked_hot<const IS_RESP: bool>(pre_n: &[u8], init: &[Header], mut sec_mask: u64, ver: u8, code: u16, g: &SecureConfig) -> Option<(u64, u64, u64, u8)> {
     let (mut host_p, mut cl_val, mut rem_mask, mut fl) = (0u64, 0u64, 0u64, 0u8);
@@ -1449,7 +1482,9 @@ fn scan_fused_masked_hot<const IS_RESP: bool>(pre_n: &[u8], init: &[Header], mut
                 fl |= 16;
                 host_p = (h.value.off as u64) | ((h.value.len as u64) << 32);
             }
-        } else if nl == 10 {
+            continue;
+        }
+        if nl == 10 {
             if marbhttp_header_secure::_swar::is_connection_10(pre_n, off) {
                 let (vo, vl) = (h.value.off as usize, h.value.len as usize);
                 if vl == 10 && marbhttp_header_secure::_swar::is_keep_alive_10(pre_n, vo) {
@@ -1460,7 +1495,9 @@ fn scan_fused_masked_hot<const IS_RESP: bool>(pre_n: &[u8], init: &[Header], mut
                     rem_mask |= 1u64 << idx;
                 }
             }
-        } else if nl == 14 {
+            continue;
+        }
+        if nl == 14 {
             if let Some(ns) = pre_n.get(off..off + 14) {
                 if marbhttp_header_secure::_swar::is_content_length_14(ns) {
                     if (fl & 12) != 0 || (IS_RESP && (code < 200 || code == 204)) {
@@ -1472,33 +1509,16 @@ fn scan_fused_masked_hot<const IS_RESP: bool>(pre_n: &[u8], init: &[Header], mut
                     rem_mask |= 1u64 << idx;
                 }
             }
-        } else if nl == 17 {
-            if let Some(ns) = pre_n.get(off..off + 17)
-                && marbhttp_header_secure::_swar::is_transfer_encoding_17(ns)
-            {
-                if (fl & 12) != 0 {
-                    return None;
-                }
-                let (vo, vl) = (h.value.off as usize, h.value.len as usize);
-                if ver == 1 && !(IS_RESP && (code < 200 || code == 204 || code == 304)) && vl == 7 && marbhttp_header_secure::_swar::is_chunked_7(pre_n, vo) {
-                    fl |= 8;
-                } else {
-                    rem_mask |= 1u64 << idx;
-                }
-            }
-        } else if let Some(&b0) = pre_n.get(off) {
-            let lc = b0 | 0x20;
-            if (nl == 6 && !IS_RESP && lc == b'e') || (nl == 7 && lc == b'u') {
-                rem_mask |= 1u64 << idx;
-            }
+            continue;
+        }
+        if !classify_rare_sec_header_cold::<IS_RESP>(pre_n, h, idx, ver, code, &mut fl, &mut rem_mask) {
+            return None;
         }
     }
     if rem_mask == 0 {
         Some((host_p, cl_val, 0, fl))
     } else {
-        let (_, cl2, rem, fl2) = FramingState::_scan_fused_masked::<IS_RESP>(pre_n, init, rem_mask, ver, code, g)?;
-        let fl_all = fl | fl2;
-        ((fl_all & 12) != 12).then_some((host_p, if (fl & 4) != 0 { cl_val } else { cl2 }, rem, fl_all))
+        finish_rem_mask_cold::<IS_RESP>(pre_n, init, rem_mask, (ver, code), g, (host_p, cl_val, fl))
     }
 }
 #[inline]

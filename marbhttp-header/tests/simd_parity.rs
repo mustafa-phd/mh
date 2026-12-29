@@ -466,3 +466,185 @@ fn simd_tier_parity_resume_full_header_slice() {
     );
     check_all_tiers(&base, "resume full header slice", eval_resume_full);
 }
+
+#[test]
+fn simd_tier_parity_header_index_and_index_headers_into() {
+    let mut boundary_req = b"GET /idx HTTP/1.1\r\nHost: a.example\r\n".to_vec();
+    boundary_req.extend_from_slice(b"X-Pad-Name-To-Hit-Sixty-Four-Byte-Boundary: 0123456789abcdef\r\n");
+    boundary_req.extend_from_slice(b"Content-Length: 123\r\nConnection: keep-alive\r\nUser-Agent: marb/1.0\r\n\r\n");
+
+    let bare_lf_req = b"GET /lf HTTP/1.1\nHost: lf.example\nContent-Type: text/plain\nX-No-Colon-Long-Name-Spanning-More-Than-Sixty-Four-Bytes-Without-Any-Delimiter\nContent-Length: 7\n\n";
+    let synth_raw = b"GET /s HTTP/1.1\r\nHost: synth.example\r\nContent-Length: 9\r\n";
+    let synth_head = lazy::LazyHead { method: span::Span { off: 0, len: 3 }, path: span::Span { off: 4, len: 2 }, version: 1, headers_start: 17, headers_end: synth_raw.len() as u32 };
+
+    let eval_idx = || {
+        let (h1, _) = lazy::parse_head(&boundary_req).unwrap();
+        let bi1 = lazy::build_header_index(&boundary_req, &h1);
+        let mut out1 = [span::Header::default(); 16];
+        let mut idx1 = marbhttp_header::HeaderIndex::empty();
+        let act1 = lazy::index_headers_into(&boundary_req, &h1, &mut out1, &mut idx1).unwrap();
+        let mut out1_pair = [span::Header::default(); 16];
+        let (idx1_pair, act1_pair) = lazy::index_headers(&boundary_req, &h1, &mut out1_pair).unwrap();
+        assert_eq!(idx1, idx1_pair);
+        assert_eq!(act1.len(), act1_pair.len());
+
+        let (h2, _) = lazy::parse_head(bare_lf_req).unwrap();
+        let bi2 = lazy::build_header_index(bare_lf_req, &h2);
+        let err2 = lazy::index_headers_into(bare_lf_req, &h2, &mut [span::Header::default(); 16], &mut marbhttp_header::HeaderIndex::empty()).unwrap_err();
+
+        let mut out3 = [span::Header::default(); 8];
+        let mut idx3 = marbhttp_header::HeaderIndex::empty();
+        let act3 = lazy::index_headers_into(synth_raw, &synth_head, &mut out3, &mut idx3).unwrap();
+        let s_host = idx3.get(KnownHeader::Host, synth_raw, act3).map(|v| v.to_vec());
+        let s_cl = idx3.get(KnownHeader::ContentLength, synth_raw, act3).map(|v| v.to_vec());
+
+        (bi1, idx1, idx1.get(KnownHeader::ContentLength, &boundary_req, act1).map(|v| v.to_vec()), bi2, err2, s_host, s_cl)
+    };
+    let base = eval_base(eval_idx);
+    assert_eq!(base.0, base.1);
+    assert_eq!(base.2.as_deref(), Some(b"123".as_slice()));
+    assert_eq!(base.4, span::Error::Invalid);
+    assert_eq!(base.5.as_deref(), Some(b"synth.example".as_slice()));
+    assert_eq!(base.6.as_deref(), Some(b"9".as_slice()));
+    check_all_tiers(&base, "header_index and index_headers_into", eval_idx);
+}
+
+#[test]
+fn simd_tier_parity_compat_short_error_restoration() {
+    let req_cases: &[&[u8]] =
+        &[b"GET /a HTTP/1.1\r\nHost: a.b\r\n\r\n", b"GET /a HTTP/1.1\r\nHost: a.b\r\nX-A: 1\r\nX-B: 2\r\n\r\n", b"GET /a HTTP/1.1\r\nHost: a.b\r\nBad Header: x\r\n\r\n", b"GET /a HTTP/1.1\r\nHost: a.b\r\nX-Part: 1"];
+    let resp_cases: &[&[u8]] = &[b"HTTP/1.1 200 OK\r\nHost: a.b\r\n\r\n", b"HTTP/1.1 200 OK\r\nA: 1\r\nB: 2\r\nC: 3\r\n\r\n", b"HTTP/1.1 200 OK\r\nA: 1\r\nBad Hdr: x\r\n\r\n", b"HTTP/1.1 200 OK\r\nA: 1\r\nB: 2"];
+    let hdr_cases: &[&[u8]] = &[b"Host: a.b\r\nX-A: 1\r\n\r\n", b"A: 1\r\nB: 2\r\nC: 3\r\n\r\n", b"A: 1\r\nBad Hdr: x\r\n\r\n", b"A: 1\r\nB: 2"];
+    let eval_compat = || {
+        let mut results = Vec::new();
+        for &raw in req_cases {
+            let mut hs = [EMPTY_HEADER; 2];
+            let mut req = Request::new(&mut hs);
+            let r = req.parse(raw);
+            if matches!(r, Ok(marbhttp_header::Status::Partial)) {
+                assert!(req.headers.iter().all(|h| *h == EMPTY_HEADER), "req partial leaked header slot for {:?}", core::str::from_utf8(raw));
+            } else if r.is_err() {
+                for h in req.headers.iter() {
+                    let _ = (h.name.as_bytes(), h.value);
+                }
+            }
+            let mut uninit = [const { core::mem::MaybeUninit::uninit() }; 2];
+            let mut req_u = Request::new(&mut []);
+            let ru = req_u.parse_with_uninit_headers(raw, &mut uninit);
+            assert_eq!(r, ru);
+            results.push(r);
+        }
+        for &raw in resp_cases {
+            let mut hs = [EMPTY_HEADER; 2];
+            let mut resp = Response::new(&mut hs);
+            let r = resp.parse(raw);
+            if matches!(r, Ok(marbhttp_header::Status::Partial)) {
+                assert!(resp.headers.iter().all(|h| *h == EMPTY_HEADER), "resp partial leaked header slot for {:?}", core::str::from_utf8(raw));
+            } else if r.is_err() {
+                for h in resp.headers.iter() {
+                    let _ = (h.name.as_bytes(), h.value);
+                }
+            }
+            results.push(r);
+        }
+        for &raw in hdr_cases {
+            let mut hs = [EMPTY_HEADER; 2];
+            let r = marbhttp_header::parse_headers(raw, &mut hs).map(|st| match st {
+                marbhttp_header::Status::Complete((n, _)) => marbhttp_header::Status::Complete(n),
+                marbhttp_header::Status::Partial => marbhttp_header::Status::Partial,
+            });
+            if matches!(r, Ok(marbhttp_header::Status::Partial)) {
+                assert!(hs.iter().all(|h| *h == EMPTY_HEADER), "headers partial leaked header slot for {:?}", core::str::from_utf8(raw));
+            } else if r.is_err() {
+                for h in hs.iter() {
+                    let _ = (h.name.as_bytes(), h.value);
+                }
+            }
+            results.push(r);
+        }
+        results
+    };
+    let base = eval_base(eval_compat);
+    check_all_tiers(&base, "compat short error restoration", eval_compat);
+}
+
+#[test]
+fn simd_tier_parity_lazy_batch_iter_and_folded_tiers() {
+    let mut multi = b"GET /batch HTTP/1.1\r\nHost: ex.com\r\n".to_vec();
+    for i in 0..12 {
+        multi.extend_from_slice(format!("X-Item: v{i:02}\r\nX-Other-{i:02}: pad-0123456789\r\n").as_bytes());
+    }
+    multi.extend_from_slice(b"\r\n");
+
+    let fold_small_no = b"GET / HTTP/1.1\r\nA: 1\r\n\r\n";
+    let fold_small_yes = b"GET / HTTP/1.1\r\nA: 1\r\n 2\r\n\r\n";
+    let fold_mid_no = b"GET / HTTP/1.1\r\nHost: ex.com\r\nA: 1234\r\n\r\n";
+    let fold_mid_yes = b"GET / HTTP/1.1\r\nHost: ex.com\r\n\tcont\r\n\r\n";
+    let fold_big_yes = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Long-Header: 0123456789abcdef\r\n folded\r\n\r\n";
+
+    let eval_lazy = || {
+        let (head, _) = lazy::parse_head(&multi).unwrap();
+        let iter = lazy::get_all(&multi, &head, b"x-item");
+        let cloned = iter.clone();
+        let mut by_next = Vec::new();
+        let mut it = iter;
+        for sp in it.by_ref() {
+            by_next.push(sp.as_slice(&multi).to_vec());
+        }
+        assert_eq!(it.next(), None);
+        let by_fold = cloned.fold(Vec::new(), |mut acc, sp| {
+            acc.push(sp.as_slice(&multi).to_vec());
+            acc
+        });
+        assert_eq!(by_next, by_fold);
+        assert_eq!(by_next.len(), 12);
+
+        for bad in [b"a:b".as_slice(), b"a\rb", b"a\nb"] {
+            assert_eq!(lazy::get_header(&multi, &head, bad), None);
+            assert_eq!(lazy::get_all(&multi, &head, bad).count(), 0);
+        }
+
+        let folds = [fold_small_no.as_slice(), fold_small_yes, fold_mid_no, fold_mid_yes, fold_big_yes]
+            .into_iter()
+            .map(|raw| {
+                let (h, _) = lazy::parse_head(raw).unwrap();
+                lazy::has_folded_line(raw, &h)
+            })
+            .collect::<Vec<_>>();
+        (by_next, folds)
+    };
+    let base = eval_base(eval_lazy);
+    assert_eq!(base.1, vec![false, true, false, true, true]);
+    check_all_tiers(&base, "lazy batch iter and folded tiers", eval_lazy);
+}
+
+#[test]
+fn simd_tier_parity_resume_64b_splits_and_pipelined() {
+    let mut raw = b"GET /pipe HTTP/1.1\r\nHost: pipe.example.com\r\n".to_vec();
+    for i in 0..8 {
+        raw.extend_from_slice(format!("X-Line-{i:02}: val-{i:02}-0123456789abcdef\r\n").as_bytes());
+    }
+    raw.extend_from_slice(b"\r\nBODY-PAYLOAD-AND-NEXT-REQUEST");
+    let head_len = raw.len() - b"BODY-PAYLOAD-AND-NEXT-REQUEST".len();
+
+    let eval_pipe = || {
+        let mut outs = Vec::new();
+        for &split in &[31usize, 32, 63, 64, 95, 96, 127, 128, head_len - 2, head_len - 1] {
+            let mut req = RequestN::<32>::default();
+            let mut cur = ParseCursor::new();
+            let r1 = span::parse_request_resume(&raw[..split], &mut req, &mut cur);
+            assert_eq!(r1, Err(span::Error::Incomplete), "split={split}");
+            let r2 = span::parse_request_resume(&raw, &mut req, &mut cur).unwrap();
+            assert_eq!(r2, head_len);
+            assert_eq!(req.count, 9);
+            outs.push((split, r2, req.count));
+        }
+        let mut req_full = RequestN::<32>::default();
+        let mut cur_full = ParseCursor::new();
+        let r_full = span::parse_request_resume(&raw, &mut req_full, &mut cur_full).unwrap();
+        assert_eq!(r_full, head_len);
+        outs
+    };
+    let base = eval_base(eval_pipe);
+    check_all_tiers(&base, "resume 64B splits and pipelined", eval_pipe);
+}
