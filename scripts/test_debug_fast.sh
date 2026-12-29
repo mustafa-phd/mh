@@ -5,24 +5,36 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
 DOC_ONLY=0
-NO_DEFAULT_FEATURES=0
+FEATURE_MODE="default"
 NO_CACHE=0
 
 usage() {
     cat <<'EOF'
-Usage: scripts/test_debug_fast.sh [--doc-only] [--no-default-features] [--no-cache]
+Usage: scripts/test_debug_fast.sh [--doc-only] [--no-default-features | --alloc | --all-features] [--no-cache]
 
 Runs fast local debug verification without Cargo build-lock contention:
   1. Single non-contending Cargo build (`--no-run --message-format=json`)
-  2. Parallel execution of compiled test binaries (unless `--doc-only` is set)
-     and content-hashed parallel `rustdoc --test` across all 6 library crates.
+  2. Longest-processing-time-first (LPT) parallel execution of compiled test
+     binaries (unless `--doc-only` is set, with `--test-threads=1` to avoid
+     vCPU oversubscription) and content-hashed parallel merged `rustdoc --test`
+     across all 6 library crates.
 
 Options:
   --doc-only             Only run parallel per-crate doctests across the 6 library crates.
   --no-default-features  Build and test with `--no-default-features` (split HTTP/1.x vs H2/H3).
+  --alloc                Build and test HTTP/1.x crates with `--no-default-features --features alloc`.
+  --all-features         Build and test HTTP/1.x + H2 with `--all-features` and H3 with `--features std`.
   --no-cache             Bypass the content-addressed doctest cache and re-run all doctests.
   -h, --help             Show this help message and exit.
 EOF
+}
+
+set_feature_mode() {
+    if [ "$FEATURE_MODE" != "default" ] && [ "$FEATURE_MODE" != "$1" ]; then
+        printf '[test_debug_fast] ERROR: conflicting feature flags: %s vs %s\n' "$FEATURE_MODE" "$1" >&2
+        exit 2
+    fi
+    FEATURE_MODE="$1"
 }
 
 while [ "$#" -gt 0 ]; do
@@ -32,7 +44,15 @@ while [ "$#" -gt 0 ]; do
             shift
             ;;
         --no-default-features)
-            NO_DEFAULT_FEATURES=1
+            set_feature_mode "no_default"
+            shift
+            ;;
+        --alloc)
+            set_feature_mode "alloc"
+            shift
+            ;;
+        --all-features)
+            set_feature_mode "all_features"
             shift
             ;;
         --no-cache)
@@ -58,28 +78,52 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 
 # Single non-contending Cargo build step emits JSON artifacts so test binaries
 # and rustdoc --test invocations can execute in parallel with zero .cargo-lock waits.
-if [ "$NO_DEFAULT_FEATURES" -eq 1 ]; then
-    H1_JSON="${TMP_DIR}/h1.json"
-    H23_JSON="${TMP_DIR}/h23.json"
-    if [ "$DOC_ONLY" -eq 1 ]; then
-        cargo build --no-default-features --lib -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --message-format=json >"$H1_JSON"
-        cargo build --no-default-features --lib -p marbhttp-h2 -p marbhttp-h3 --message-format=json >"$H23_JSON"
-    else
-        cargo test --no-default-features --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --no-run --message-format=json >"$H1_JSON"
-        cargo test --no-default-features --lib --tests -p marbhttp-h2 -p marbhttp-h3 --no-run --message-format=json >"$H23_JSON"
-    fi
-    JSON_SPECS=("h1:${H1_JSON}:marbhttp_header,marbhttp_header_secure,marbhttp_body,marbhttp_body_secure" "h23:${H23_JSON}:marbhttp_h2,marbhttp_h3")
-else
-    WS_JSON="${TMP_DIR}/ws.json"
-    if [ "$DOC_ONLY" -eq 1 ]; then
-        cargo build --lib -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3 --message-format=json >"$WS_JSON"
-    else
-        cargo test --workspace --lib --tests --bins --no-run --message-format=json >"$WS_JSON"
-    fi
-    JSON_SPECS=("ws:${WS_JSON}:marbhttp_header,marbhttp_header_secure,marbhttp_body,marbhttp_body_secure,marbhttp_h2,marbhttp_h3")
-fi
+case "$FEATURE_MODE" in
+    no_default)
+        H1_JSON="${TMP_DIR}/h1.json"
+        H23_JSON="${TMP_DIR}/h23.json"
+        if [ "$DOC_ONLY" -eq 1 ]; then
+            cargo build --no-default-features --lib -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --message-format=json >"$H1_JSON"
+            cargo build --no-default-features --lib -p marbhttp-h2 -p marbhttp-h3 --message-format=json >"$H23_JSON"
+        else
+            cargo test --no-default-features --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --no-run --message-format=json >"$H1_JSON"
+            cargo test --no-default-features --lib --tests -p marbhttp-h2 -p marbhttp-h3 --no-run --message-format=json >"$H23_JSON"
+        fi
+        JSON_SPECS=("h1:${H1_JSON}:marbhttp_header,marbhttp_header_secure,marbhttp_body,marbhttp_body_secure" "h23:${H23_JSON}:marbhttp_h2,marbhttp_h3")
+        ;;
+    alloc)
+        ALLOC_JSON="${TMP_DIR}/alloc.json"
+        if [ "$DOC_ONLY" -eq 1 ]; then
+            cargo build --no-default-features --features alloc --lib -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --message-format=json >"$ALLOC_JSON"
+        else
+            cargo test --no-default-features --features alloc --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --no-run --message-format=json >"$ALLOC_JSON"
+        fi
+        JSON_SPECS=("alloc:${ALLOC_JSON}:marbhttp_header,marbhttp_header_secure,marbhttp_body,marbhttp_body_secure")
+        ;;
+    all_features)
+        AF_JSON="${TMP_DIR}/all_features.json"
+        H3_JSON="${TMP_DIR}/h3_std.json"
+        if [ "$DOC_ONLY" -eq 1 ]; then
+            cargo build --all-features --lib -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 --message-format=json >"$AF_JSON"
+            cargo build --features std --lib -p marbhttp-h3 --message-format=json >"$H3_JSON"
+        else
+            cargo test --all-features --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 --no-run --message-format=json >"$AF_JSON"
+            cargo test --features std --lib --tests -p marbhttp-h3 --no-run --message-format=json >"$H3_JSON"
+        fi
+        JSON_SPECS=("af:${AF_JSON}:marbhttp_header,marbhttp_header_secure,marbhttp_body,marbhttp_body_secure,marbhttp_h2" "h3:${H3_JSON}:marbhttp_h3")
+        ;;
+    default)
+        WS_JSON="${TMP_DIR}/ws.json"
+        if [ "$DOC_ONLY" -eq 1 ]; then
+            cargo build --lib -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3 --message-format=json >"$WS_JSON"
+        else
+            cargo test --workspace --lib --tests --bins --no-run --message-format=json >"$WS_JSON"
+        fi
+        JSON_SPECS=("ws:${WS_JSON}:marbhttp_header,marbhttp_header_secure,marbhttp_body,marbhttp_body_secure,marbhttp_h2,marbhttp_h3")
+        ;;
+esac
 
-python3 -B - "$DOC_ONLY" "$NO_DEFAULT_FEATURES" "$NO_CACHE" "$CACHE_DIR" "${JSON_SPECS[@]}" <<'PY'
+python3 -B - "$DOC_ONLY" "$FEATURE_MODE" "$NO_CACHE" "$CACHE_DIR" "${JSON_SPECS[@]}" <<'PY'
 import concurrent.futures
 import hashlib
 import json
@@ -87,15 +131,27 @@ import os
 import re
 import subprocess
 import sys
+import time
 
+t_start = time.monotonic()
 doc_only = sys.argv[1] == "1"
-no_default_features = int(sys.argv[2])
+feature_mode = sys.argv[2]
 no_cache = sys.argv[3] == "1"
 cache_dir = sys.argv[4]
 specs = sys.argv[5:]
 
 os.makedirs(cache_dir, exist_ok=True)
 rustdoc_ver = subprocess.check_output(["rustdoc", "--version"], text=True).strip()
+timings_file = os.path.join(cache_dir, "job_timings.json")
+prior_timings = {}
+try:
+    if os.path.isfile(timings_file):
+        with open(timings_file, "r", encoding="utf-8") as tf:
+            loaded = json.load(tf)
+        if isinstance(loaded, dict):
+            prior_timings = {str(k): float(v) for k, v in loaded.items() if isinstance(v, (int, float))}
+except Exception:
+    prior_timings = {}
 
 def sha256_file(h, path):
     with open(path, "rb") as f:
@@ -172,7 +228,7 @@ for spec in specs:
             sys.exit(1)
         src_path, rlib_path, features = libs[crate_name]
         fp = crate_fingerprint(crate_name, src_path, features, libs)
-        cache_file = os.path.join(cache_dir, f"{crate_name}_ndf{no_default_features}.json")
+        cache_file = os.path.join(cache_dir, f"{crate_name}_{feature_mode}.json")
         cmd = [
             "rustdoc",
             "--edition=2024",
@@ -182,6 +238,10 @@ for spec in specs:
             crate_name,
             "--test",
             src_path,
+            "-C",
+            "debuginfo=0",
+            "-C",
+            "codegen-units=4",
             "--extern",
             f"{crate_name}={rlib_path}",
         ]
@@ -196,22 +256,50 @@ for spec in specs:
 
 passed_re = re.compile(r"^test result: ok\. (\d+) passed;", re.MULTILINE)
 
-def run_test_bin(item):
-    name, exe = item
-    p = subprocess.run([exe, "--quiet"], capture_output=True, text=True)
-    return ("test", name, p.returncode, p.stdout, p.stderr, 0, False)
-
-def run_doctest(item):
+# Check which doctests hit cache upfront so uncached doctests get LPT priority.
+def check_doc_cache(item):
     name, cmd, fp, cache_file = item
     if not no_cache and os.path.isfile(cache_file):
         try:
             with open(cache_file, "r", encoding="utf-8") as cf:
                 entry = json.load(cf)
             if entry.get("fingerprint") == fp and isinstance(entry.get("passed"), int):
-                return ("doc", name, 0, "", "", entry["passed"], True)
+                return entry["passed"]
         except Exception:
             pass
+    return None
+
+def est_cost(kind, name, exe=""):
+    key = f"{kind}:{os.path.basename(exe) if exe else name}"
+    if key in prior_timings:
+        return prior_timings[key]
+    if kind == "doc":
+        return {"marbhttp_header_secure": 1.6, "marbhttp_body": 1.3, "marbhttp_h3": 1.1, "marbhttp_h2": 1.1, "marbhttp_header": 1.0, "marbhttp_body_secure": 0.9}.get(name, 1.0)
+    if name == "chunked":
+        return 1.2
+    if name in ("streaming_codecs", "proto_harness", "suite"):
+        return 0.3
+    try:
+        return min(0.25, os.path.getsize(exe) / 50_000_000.0)
+    except OSError:
+        return 0.05
+
+def run_test_bin(item):
+    name, exe = item
+    ts = time.monotonic()
+    p = subprocess.run([exe, "--quiet", "--test-threads=1"], capture_output=True, text=True)
+    dt = time.monotonic() - ts
+    passed = 0
+    if p.returncode == 0:
+        for m in passed_re.finditer(p.stdout):
+            passed += int(m.group(1))
+    return ("test", name, os.path.basename(exe), p.returncode, p.stdout, p.stderr, passed, False, dt)
+
+def run_doctest(item):
+    name, cmd, fp, cache_file = item
+    ts = time.monotonic()
     p = subprocess.run(cmd, capture_output=True, text=True)
+    dt = time.monotonic() - ts
     passed = 0
     if p.returncode == 0:
         for m in passed_re.finditer(p.stdout):
@@ -220,31 +308,57 @@ def run_doctest(item):
         with open(tmp_cache, "w", encoding="utf-8") as cf:
             json.dump({"fingerprint": fp, "passed": passed}, cf)
         os.replace(tmp_cache, cache_file)
-    return ("doc", name, p.returncode, p.stdout, p.stderr, passed, False)
+    return ("doc", name, name, p.returncode, p.stdout, p.stderr, passed, False, dt)
 
 workers = max(2, os.cpu_count() or 4)
 failed = False
 doc_passed = 0
 doc_cached = 0
+bin_passed = 0
+work = []
+
+for job in doctest_jobs:
+    cached_n = check_doc_cache(job)
+    if cached_n is not None:
+        doc_passed += cached_n
+        doc_cached += 1
+    else:
+        work.append((est_cost("doc", job[0]), run_doctest, job))
+
+for item in test_bins:
+    work.append((est_cost("test", item[0], item[1]), run_test_bin, item))
+
+work.sort(key=lambda w: w[0], reverse=True)
+new_timings = dict(prior_timings)
 
 with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-    futures = [pool.submit(run_doctest, job) for job in doctest_jobs]
-    futures.extend(pool.submit(run_test_bin, item) for item in test_bins)
+    futures = [pool.submit(fn, arg) for _, fn, arg in work]
     for fut in concurrent.futures.as_completed(futures):
-        kind, name, rc, stdout, stderr, passed, cached = fut.result()
+        kind, name, tkey, rc, stdout, stderr, passed, cached, dt = fut.result()
+        new_timings[f"{kind}:{tkey}"] = round(dt, 4)
         if rc != 0:
             failed = True
             sys.stderr.write(f"[test_debug_fast] FAILED {kind} {name} (exit {rc}):\n{stdout}{stderr}\n")
         elif kind == "doc":
             doc_passed += passed
-            if cached:
-                doc_cached += 1
+        else:
+            bin_passed += passed
+
+try:
+    tmp_t = f"{timings_file}.{os.getpid()}.tmp"
+    with open(tmp_t, "w", encoding="utf-8") as tf:
+        json.dump(new_timings, tf)
+    os.replace(tmp_t, timings_file)
+except Exception:
+    pass
 
 if failed:
     sys.exit(1)
 
+elapsed = time.monotonic() - t_start
 print(
-    f"[test_debug_fast] OK: {doc_passed} doctest(s) passed in parallel across {len(doctest_jobs)} crates "
-    f"(cached={doc_cached}, no_default_features={no_default_features})."
+    f"[test_debug_fast] OK: {bin_passed} unit/integration test(s) across {len(test_bins)} binaries + "
+    f"{doc_passed} doctest(s) across {len(doctest_jobs)} crates "
+    f"(cached={doc_cached}, mode={feature_mode}, elapsed={elapsed:.2f}s)."
 )
 PY

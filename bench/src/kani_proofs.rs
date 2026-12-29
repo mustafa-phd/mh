@@ -693,6 +693,82 @@ fn check_stateful_qpack_bounds(val: &[u8], shrink_cap: usize) {
     assert!(QpackDecoder::new(64, 0).feed_encoder_stream(&[0x3f, 0xe1, 0x1f]).is_err() && QpackDecoder::new(512, 0).decode_field_section(&[0x02, 0x00, 0x80], &mut sc, 4096).is_err());
 }
 
+fn check_body_timeout_guard_bounds(idle_ms: u32, total_ms: u32, min_bps: u32, b1: usize, t1_ms: u32, b2: usize, t2_ms: u32) {
+    use core::time::Duration;
+    use marbhttp_body_secure::timeout::{BodyTimeoutConfig, BodyTimeoutGuard};
+    let cfg = BodyTimeoutConfig::new()
+        .with_idle_timeout(Some(Duration::from_millis(u64::from(idle_ms))))
+        .with_total_deadline(Some(Duration::from_millis(u64::from(total_ms))))
+        .with_min_bytes_per_sec(u64::from(min_bps))
+        .with_throughput_grace(Duration::from_millis(u64::from(idle_ms)));
+    let mut g = BodyTimeoutGuard::new(cfg);
+    let r1 = g.record_progress(b1, Duration::from_millis(u64::from(t1_ms)));
+    assert_eq!(r1.err(), g.latched_error());
+    let r2 = g.record_progress(b2, Duration::from_millis(u64::from(t2_ms)));
+    if let Err(e1) = r1 {
+        assert_eq!(r2, Err(e1));
+    } else {
+        assert_eq!(r2.err(), g.latched_error());
+    }
+    g.reset();
+    assert_eq!((g.bytes_received(), g.latched_error()), (0, None));
+}
+
+fn check_header_map_retain_bounds(val: &[u8], keep_mask: u8) {
+    let mut hm = HeaderMap::new();
+    let entries: [(&[u8], &[u8]); 4] = [(b"host", b"a.example"), (b"x-a", b"v1"), (b"x-a", b"v2"), (b"cache-control", b"no-cache")];
+    for &(k, v) in &entries {
+        hm.append(k, v).expect("static valid header");
+    }
+    if hm.append(b"x-sym", val).is_ok() {
+        assert!(hm.contains_key(b"x-sym".as_slice()));
+    }
+    let before: Vec<(Vec<u8>, Vec<u8>)> = hm.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
+    let mut idx = 0u8;
+    let expected: Vec<(Vec<u8>, Vec<u8>)> = before
+        .iter()
+        .filter(|_| {
+            let bit = 1u8.wrapping_shl(u32::from(idx & 7));
+            idx = idx.wrapping_add(1);
+            (keep_mask & bit) != 0
+        })
+        .cloned()
+        .collect();
+    let mut midx = 0u8;
+    hm.retain(|_, _| {
+        let bit = 1u8.wrapping_shl(u32::from(midx & 7));
+        midx = midx.wrapping_add(1);
+        (keep_mask & bit) != 0
+    });
+    assert_eq!(hm.len(), expected.len());
+    assert_eq!(hm.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect::<Vec<_>>(), expected);
+    assert!(hm.append(b"x-a", b"post").is_ok());
+    assert!(hm.get_all(b"x-a".as_slice()).any(|v| v == b"post"));
+}
+
+fn check_content_encoding_decoder_bounds(s: &[u8], max_depth: usize) {
+    use marbhttp_body::codec::{parse_content_encoding, ContentEncodingDecoder};
+    let cap = max_depth % 5;
+    match parse_content_encoding(s, cap) {
+        Ok(encs) => {
+            let dec = ContentEncodingDecoder::from_encodings(&encs);
+            assert!(dec.depth() <= cap);
+            let dec2 = ContentEncodingDecoder::from_header_with_max_depth(s, cap).expect("parsed header builds decoder");
+            assert_eq!(dec.depth(), dec2.depth());
+        }
+        Err(_) => assert!(ContentEncodingDecoder::from_header_with_max_depth(s, cap).is_err()),
+    }
+}
+
+fn check_multipart_body_builder_bounds(s: &[u8]) {
+    use marbhttp_body::{multipart::MultipartBodyBuilder, Body as _};
+    use marbhttp_body_secure::multipart::{SecureMultipartConfig, SecureMultipartDecoder};
+    let body = MultipartBodyBuilder::<core::convert::Infallible>::new(b"kanibnd").expect("valid boundary").field(b"f", s.to_vec()).expect("valid field").build().expect("build multipart body");
+    let wire = body.collect().collect().expect("infallible collect").body;
+    let parts = SecureMultipartDecoder::new(b"kanibnd", SecureMultipartConfig::new()).expect("dec").collect_bounded(&wire, 256).expect("decode multipart");
+    assert_eq!((parts.len(), parts[0].body.as_slice()), (1, s));
+}
+
 pub fn run_smoke_checks() {
     [&b""[..], b"0", b"42", b"abc", b"18446744073709551615", b"18446744073709551616"].into_iter().for_each(check_content_length_bounds);
     (*b"0569a").into_iter().for_each(check_content_length_u64_overflow_boundary);
@@ -753,6 +829,17 @@ pub fn run_smoke_checks() {
         check_stateful_hpack_bounds(v, cap);
         check_stateful_qpack_bounds(v, cap);
     }
+    [(100u32, 500u32, 10u32, 5usize, 0u32, 5usize, 200u32), (100, 500, 1000, 1, 0, 1, 250), (50, 100, 0, 10, 0, 0, 150)]
+        .into_iter()
+        .for_each(|(im, tm, bps, b1, t1, b2, t2)| check_body_timeout_guard_bounds(im, tm, bps, b1, t1, b2, t2));
+    for mask in [0u8, 0x05, 0x0a, 0x1f] {
+        check_header_map_retain_bounds(b"ok", mask);
+        check_header_map_retain_bounds(b"bad\r\n", mask);
+    }
+    for s in [&b""[..], b"identity", b"gzip", b"gzip, deflate", b"gzip, deflate, gzip", b"br", b"bad\x00"] {
+        check_content_encoding_decoder_bounds(s, 2);
+    }
+    [&b""[..], b"hello", b"--kanibnd"].into_iter().for_each(check_multipart_body_builder_bounds);
 }
 
 #[cfg(not(kani))]
@@ -894,6 +981,10 @@ pub mod kani_harnesses {
     kani_harness!(kani_decompression_guard_bounds, check_decompression_guard_bounds(kani::any(), kani::any(), kani::any(), kani::any(), kani::any(), kani::any(), kani::any()));
     kani_harness!(kani_stateful_hpack_bounds, unwind = 16, buf = 6, |s| check_stateful_hpack_bounds(s, kani::any()));
     kani_harness!(kani_stateful_qpack_bounds, unwind = 16, buf = 6, |s| check_stateful_qpack_bounds(s, kani::any()));
+    kani_harness!(kani_body_timeout_guard_bounds, check_body_timeout_guard_bounds(kani::any(), kani::any(), kani::any(), kani::any(), kani::any(), kani::any(), kani::any()));
+    kani_harness!(kani_header_map_retain_bounds, unwind = 12, buf = 6, |s| check_header_map_retain_bounds(s, kani::any()));
+    kani_harness!(kani_content_encoding_decoder_bounds, unwind = 16, buf = 12, |s| check_content_encoding_decoder_bounds(s, kani::any()));
+    kani_harness!(kani_multipart_body_builder_bounds, unwind = 12, buf = 6, |s| check_multipart_body_builder_bounds(s));
 }
 
 #[cfg(test)]
