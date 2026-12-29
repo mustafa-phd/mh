@@ -308,7 +308,7 @@ pub fn parse_headers_uninit<'h>(b: &[u8], o: &'h mut [MaybeUninit<Header>]) -> R
 }
 #[doc = "Incrementally parses a standalone HTTP/1.x header block across fragmented reads without rescanning completed headers."]
 pub fn parse_headers_resume(b: &[u8], o: &mut [Header], c: &mut ParseCursor) -> Result<(usize, usize), Error> {
-    if c.is_fresh() && (b.starts_with(b"\r\n") || b.starts_with(b"\n") || crate::simd::has_head_terminator(b)) {
+    if c.is_fresh() {
         match dispatch_parse_headers(capped_head(b), slice_as_uninit_mut(o)) {
             Ok(v) => return Ok(v),
             Err(Error::Incomplete) if b.len() <= crate::simd::MAX_TOTAL => {}
@@ -697,7 +697,7 @@ fn parse_msg_cfg<H: Copy + Default>(
 }
 macro_rules! try_fast_cfg {
     ($b:expr, $c:expr, $cfg:expr, $is_resp:expr, $on_err:expr, |$cap:ident| $call:expr, |$ok:ident| $post:expr) => {
-        if $c.as_deref().is_none_or(|k: &ParseCursor| k.is_fresh() && crate::simd::has_head_terminator($b)) {
+        if $c.as_deref().is_none_or(ParseCursor::is_fresh) {
             let $cap = capped_head($b);
             match $call {
                 Ok($ok) => {
@@ -1685,11 +1685,11 @@ macro_rules! define_msg_pipeline { (@short_fast , $b:ident, $o:ident) => {
             #[doc = "Parses an HTTP/1.x message head into `h` and caller-provided header slice `hs`."] #[inline] pub fn $wh(b: &[u8], h: &mut $H, hs: &mut [Header]) -> Result<usize, Error> { parse_capped(b, h, |x, o| $d(x, o, slice_as_uninit_mut(hs)), $rh) }
             #[doc = "Parses an HTTP/1.x message head into `h` and uninitialized header storage `hs`."] #[inline] pub fn $wu<'h>(b: &[u8], h: &mut $H, hs: &'h mut [MaybeUninit<Header>]) -> Result<(usize, &'h [Header]), Error> { parse_uninit_headers(hs, |x| parse_capped(b, h, |bx, o| $d(bx, o, x), $rh).map(|n| (n, h.count))) }
             #[doc = "Incrementally parses an HTTP/1.x message head into `h` and `hs` across fragmented reads without rescanning completed lines."] pub fn $rwh(b: &[u8], h: &mut $H, hs: &mut [Header], c: &mut ParseCursor) -> Result<usize, Error> {
-                if c.is_fresh() && b.len() > define_msg_pipeline!(@fresh_eager_min $($len)?,) && crate::simd::has_head_terminator(b) {
+                if c.is_fresh() && b.len() > define_msg_pipeline!(@fresh_eager_min $($len)?,) {
                     match define_msg_pipeline!(@dispatch_inline $($len)?, $d)(capped_head(b), h, slice_as_uninit_mut(hs)) { Ok(n) => return Ok(n), Err(Error::Incomplete) if b.len() <= crate::simd::MAX_TOTAL => {} Err(e) => { $rh(h); return Err(cap_inc(e, b.len() > crate::simd::MAX_TOTAL)); } } }
                 run_capped_resume(b, h, c, $rh, |x, o, k| $scr::<false>(x, o, hs, k)).map(|(n, _, _)| n) }
             #[doc = "Incrementally parses an HTTP/1.x message head into inline storage `o` without rescanning completed lines."] pub fn $res<const N: usize>(b: &[u8], o: &mut $C<N>, c: &mut ParseCursor) -> Result<usize, Error> {
-                if c.is_fresh() && crate::simd::has_head_terminator(b) { define_msg_pipeline!(@short_fast $($len)?, b, o); if b.len() > define_msg_pipeline!(@fresh_eager_min $($len)?,) { let mut h = <$H>::default();
+                if c.is_fresh() { define_msg_pipeline!(@short_fast $($len)?, b, o); if b.len() > define_msg_pipeline!(@fresh_eager_min $($len)?,) { let mut h = <$H>::default();
                         match define_msg_pipeline!(@dispatch_inline $($len)?, $d)(capped_head(b), &mut h, slice_as_uninit_mut(&mut o.headers)) { Ok(n) => { o.apply_head_clear(h); return Ok(n); } Err(Error::Incomplete) if b.len() <= crate::simd::MAX_TOTAL => {} Err(e) => { $rc(o); return Err(cap_inc(e, b.len() > crate::simd::MAX_TOTAL)); } } } }
                 let mut h = o.head(); let r = run_capped_resume(b, &mut h, c, $rh, |x, ho, k| $scr::<false>(x, ho, &mut o.headers, k)).map(|(n, _, _)| n); if matches!(r, Ok(_) | Err(Error::Incomplete)) { o.apply_head_clear(h); } else { $rc(o); } r }
             #[doc = "Parses an HTTP/1.x message head into inline storage `o` with `SpanConfig` leniency."] #[inline] pub fn $cf<const N: usize>(b: &[u8], o: &mut $C<N>, g: &SpanConfig) -> Result<usize, Error> { let mut h = <$H>::default(); let r = $cfgin(b, &mut h, slice_as_uninit_mut(&mut o.headers), None, g); if r.is_err() { $rc(o); } else { o.apply_head_clear(h); } r }
@@ -1718,7 +1718,7 @@ macro_rules! define_msg_pipeline { (@short_fast , $b:ident, $o:ident) => {
                 match $sraw(b, h, hs, g) { Ok($St::Complete(o)) => Ok(($St::Complete(o), unsafe { crate::simd::assume_init_slice(hs, h.count) })), Ok($St::Partial) => { $rh(h); Ok(($St::Partial, &[])) } Err(e) => { $rh(h); Err(e) } } }
             #[doc = "Parses and security-validates an HTTP/1.x message head using default `SecureConfig` settings."] #[inline] pub fn $sdef<const N: usize>(b: &[u8], o: &mut $C<N>) -> Result<$St, SecureError> { let g = &const { SecureConfig::new().with_max_headers(N) }; define_msg_pipeline!(@short_fast_secure_inline $($len)?, b, o, g, $H); $sraw_def(b, o) }
             #[inline(never)] fn $srwh_in(b: &[u8], h: &mut $H, hs: &mut [Header], c: &mut ParseCursor, g: &SecureConfig) -> Result<$St, SecureError> {
-                if c.is_fresh() && crate::simd::has_head_terminator(b) $( && !g.has_response_leniency() && { let _ = $len as fn(&[u8], &[u8], &mut ResponseHead, &mut [MaybeUninit<Header>], Option<&mut ParseCursor>, &SecureConfig, usize) -> Result<SecureResponseStatus, SecureError>; true } )? {
+                if c.is_fresh() $( && !g.has_response_leniency() && { let _ = $len as fn(&[u8], &[u8], &mut ResponseHead, &mut [MaybeUninit<Header>], Option<&mut ParseCursor>, &SecureConfig, usize) -> Result<SecureResponseStatus, SecureError>; true } )? {
                     match $swh(b, h, hs, g) { Ok($St::Complete(out)) => return Ok($St::Complete(out)), Ok($St::Partial) => {} Err(e) => { $rh(h); *c = ParseCursor::default(); return Err(e); } } } let res = (|| {
                     let (pre, mh) = if c.offset == 0 { let (p, m, _, _) = prepare_secure_prefix(b, g)?; (p, m) } else { let m = g.max_head.min(crate::simd::MAX_TOTAL); (&b[..if b.len() > m { (m + 1).min(crate::simd::MAX_TOTAL) } else { b.len() }], m) }; $( if g.has_response_leniency() { return $len(b, pre, h, slice_as_uninit_mut(hs), Some(c), g, mh); } )?
                     match run_capped_resume(pre, h, c, $rh, |x, o, k| $scr::<true>(x, o, hs, k)) { Ok((n, flags, sec_mask)) => { let (crlf, init) = ((flags & CUR_NON_CRLF) == 0, &hs[..h.count]);

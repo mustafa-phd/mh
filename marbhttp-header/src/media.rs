@@ -750,8 +750,12 @@ fn param_val_eq_escaped(a: &[u8], b: &[u8]) -> bool {
 }
 const HASH_SEED: u64 = 0x517c_c1b7_2722_0a95;
 #[inline(always)]
+fn hash_bytes_ci_seeded(b: &[u8], seed: u64) -> usize {
+    marbhttp_header_secure::_swar::hash_bytes_wy::<true>(b, seed) as usize
+}
+#[inline(always)]
 fn hash_bytes_ci(b: &[u8]) -> usize {
-    marbhttp_header_secure::_swar::hash_bytes_wy::<true>(b, HASH_SEED) as usize
+    hash_bytes_ci_seeded(b, HASH_SEED)
 }
 #[inline(always)]
 fn hash_media_ci(ty: &[u8], sub: &[u8]) -> usize {
@@ -789,11 +793,12 @@ fn match_params_slow(range_params: &[u8], cand_params: &[u8]) -> bool {
         let cur = unsafe { crate::simd::assume_init_slice(&entries, cn) };
         return (MediaParamsIter { rest: range_params }).all(|(k, v)| cur.iter().find(|&&(ck, _)| eq_ci(ck, k)).is_some_and(|&(_, ov)| param_val_eq(ov, v)));
     }
+    let seed = marbhttp_header_secure::_swar::splitmix64(marbhttp_header_secure::_swar::next_intmap_seed() ^ (range_params.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (cand_params.len() as u64).rotate_left(19));
     let (mut tab, mut tail) = ([0u8; TAB], b"".as_slice());
     for (i, entry) in entries.iter().enumerate().take(cn) {
         // SAFETY: `entries[..cn]` was initialized by the linear loop above.
         let ek = unsafe { entry.assume_init().0 };
-        let mut s = hash_bytes_ci(ek) & MASK;
+        let mut s = hash_bytes_ci_seeded(ek, seed) & MASK;
         while tab[s] != 0 {
             s = (s + 1) & MASK;
         }
@@ -804,7 +809,7 @@ fn match_params_slow(range_params: &[u8], cand_params: &[u8]) -> bool {
         let Some((ck, cv)) = iter.next() else {
             break;
         };
-        let (mut s, mut exists) = (hash_bytes_ci(ck) & MASK, false);
+        let (mut s, mut exists) = (hash_bytes_ci_seeded(ck, seed) & MASK, false);
         while tab[s] != 0 {
             // SAFETY: `tab[s] - 1 < cn` points to an initialized entry.
             let ek = unsafe { entries[(tab[s] - 1) as usize].assume_init().0 };
@@ -827,7 +832,7 @@ fn match_params_slow(range_params: &[u8], cand_params: &[u8]) -> bool {
     // SAFETY: `entries[..cn]` was initialized by the loops above.
     let init = unsafe { crate::simd::assume_init_slice(&entries, cn) };
     (MediaParamsIter { rest: range_params }).all(|(k, v)| {
-        let mut s = hash_bytes_ci(k) & MASK;
+        let mut s = hash_bytes_ci_seeded(k, seed) & MASK;
         while tab[s] != 0 {
             let (ck, ov) = init[(tab[s] - 1) as usize];
             if eq_ci(ck, k) {

@@ -797,4 +797,63 @@ mod avx2_compaction_guards {
         check_oob((&resp_raw[..resp_split], resp_raw), 1, (Err(SpanErr::Incomplete), Err(SpanErr::TooManyHeaders)), false, |b, h, c| parse_response_resume_with_headers(b, &mut phead, h, c));
         check_oob((&resp_raw[..resp_split], resp_raw), 1, (Ok(SecureResponseStatus::Partial), Err(SecureError::TooLarge)), false, |b, h, c| parse_response_secure_resume_with_headers(b, &mut phead, h, c, &cfg));
     }
+    #[test]
+    fn fresh_resume_with_trailing_body_matches_one_shot() {
+        use marbhttp_header::span::{
+            parse_headers, parse_headers_resume, parse_headers_resume_with_config, parse_headers_with_config, parse_request, parse_request_resume, parse_request_resume_with_config, parse_request_resume_with_headers,
+            parse_request_secure, parse_request_secure_resume, parse_request_with_config, parse_request_with_headers, parse_response, parse_response_resume, parse_response_resume_with_config, parse_response_secure,
+            parse_response_secure_resume, parse_response_with_config, Header as SpanHdr, ParseCursor, Request, RequestHead, Response, SecureConfig, SpanConfig,
+        };
+        let cfg = SecureConfig::default();
+        let scfg = SpanConfig::new();
+        for req_raw in [
+            b"POST /v1 HTTP/1.1\r\nHost: a.test\r\nContent-Length: 5\r\n\r\nhello".as_slice(),
+            b"POST /api/v1/items/1234567890 HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 11\r\nX-Trace-Id: abcdef0123456789\r\n\r\nhello world",
+        ] {
+            let (mut r1, mut r2, mut c) = (Request::default(), Request::default(), ParseCursor::new());
+            assert_eq!(parse_request_resume(req_raw, &mut r2, &mut c), parse_request(req_raw, &mut r1));
+            assert_eq!((r2, c.is_fresh()), (r1, true));
+            let (mut h1, mut h2, mut hs1, mut hs2, mut ch) = (RequestHead::default(), RequestHead::default(), [SpanHdr::default(); 8], [SpanHdr::default(); 8], ParseCursor::new());
+            assert_eq!(parse_request_resume_with_headers(req_raw, &mut h2, &mut hs2, &mut ch), parse_request_with_headers(req_raw, &mut h1, &mut hs1));
+            assert_eq!((h2, ch.is_fresh()), (h1, true));
+            let (mut rc1, mut rc2, mut cc) = (Request::default(), Request::default(), ParseCursor::new());
+            assert_eq!(parse_request_resume_with_config(req_raw, &mut rc2, &mut cc, &scfg), parse_request_with_config(req_raw, &mut rc1, &scfg));
+            assert_eq!((rc2, cc.is_fresh()), (rc1, true));
+            let (mut rs1, mut rs2, mut cs) = (Request::default(), Request::default(), ParseCursor::new());
+            assert_eq!(parse_request_secure_resume(req_raw, &mut rs2, &mut cs, &cfg), parse_request_secure(req_raw, &mut rs1, &cfg));
+            assert_eq!((rs2, cs.is_fresh()), (rs1, true));
+        }
+        for resp_raw in [b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".as_slice(), b"HTTP/1.1 200 OK\r\nServer: marbhttp/1.0\r\nContent-Length: 11\r\nX-Request-Id: 0123456789abcdef\r\n\r\nhello world"] {
+            let (mut p1, mut p2, mut c) = (Response::default(), Response::default(), ParseCursor::new());
+            assert_eq!(parse_response_resume(resp_raw, &mut p2, &mut c), parse_response(resp_raw, &mut p1));
+            assert_eq!((p2, c.is_fresh()), (p1, true));
+            let (mut pc1, mut pc2, mut cc) = (Response::default(), Response::default(), ParseCursor::new());
+            assert_eq!(parse_response_resume_with_config(resp_raw, &mut pc2, &mut cc, &scfg), parse_response_with_config(resp_raw, &mut pc1, &scfg));
+            assert_eq!((pc2, cc.is_fresh()), (pc1, true));
+            let (mut ps1, mut ps2, mut cs) = (Response::default(), Response::default(), ParseCursor::new());
+            assert_eq!(parse_response_secure_resume(resp_raw, &mut ps2, &mut cs, &cfg), parse_response_secure(resp_raw, &mut ps1, &cfg));
+            assert_eq!((ps2, cs.is_fresh()), (ps1, true));
+        }
+        let hdr_raw = b"Host: example.com\r\nContent-Length: 4\r\n\r\nbody";
+        let (mut o1, mut o2, mut c) = ([SpanHdr::default(); 8], [SpanHdr::default(); 8], ParseCursor::new());
+        assert_eq!(parse_headers_resume(hdr_raw, &mut o2, &mut c), parse_headers(hdr_raw, &mut o1));
+        assert!(c.is_fresh());
+        assert_eq!(parse_headers_resume_with_config(hdr_raw, &mut o2, &mut c, &scfg), parse_headers_with_config(hdr_raw, &mut o1, &scfg));
+        assert!(c.is_fresh());
+    }
+    #[test]
+    fn media_accept_many_params_randomized_seed_table_and_tail() {
+        use marbhttp_header::media::parse_accept;
+        let mut cand = b"application/vnd.test".to_vec();
+        for i in 0..40usize {
+            cand.extend_from_slice(format!("; p{i}=v{i}").as_bytes());
+        }
+        cand.extend_from_slice(b"; p0=shadowed");
+        let acc_match = parse_accept(b"application/vnd.test; P0=v0; p15=v15; P31=v31; p39=v39; q=0.9").unwrap();
+        assert_eq!(acc_match.negotiate(&[&cand]), Some(cand.as_slice()));
+        let acc_miss = parse_accept(b"application/vnd.test; p0=shadowed; p15=v15; q=0.9").unwrap();
+        assert_eq!(acc_miss.negotiate(&[&cand]), None);
+        let acc_tail_miss = parse_accept(b"application/vnd.test; p39=wrong; q=0.9").unwrap();
+        assert_eq!(acc_tail_miss.negotiate(&[&cand]), None);
+    }
 }
