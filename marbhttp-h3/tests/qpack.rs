@@ -1808,4 +1808,152 @@ mod qpack_security {
             }
         }
     }
+
+    #[test]
+    fn qpack_32_header_map_mixed_case_and_sensitive_cache_isolation() {
+        use marbhttp_header_secure::{HeaderMap, RequestHead};
+        for use_dyn in [false, true] {
+            let cap = if use_dyn { 4096 } else { 0 };
+            let cfg = H3Config::new().with_qpack_max_table_capacity(cap).with_qpack_blocked_streams(16);
+            let (mut client, mut server) = exchange_ctrl(cfg);
+            let make_req = |mark_sensitive: bool| -> RequestHead {
+                let mut hmap = HeaderMap::new();
+                for i in 0..14usize {
+                    let name = format!("X-Custom-Mixed-{i:02}");
+                    let val = format!("val-{i:02}-payload");
+                    if mark_sensitive && (i == 0 || i == 13) {
+                        hmap.append_sensitive(name.as_bytes(), val.as_bytes()).unwrap();
+                    } else {
+                        hmap.append(name.as_bytes(), val.as_bytes()).unwrap();
+                    }
+                }
+                let mut head = RequestHead::new(b"GET", b"/api/v2/items").unwrap();
+                *head.headers_mut() = hmap;
+                head
+            };
+            // Encode 18-header request (4 pseudos + 14 mixed-case headers) with sensitive=false, then sensitive=true, then repeat to hit cache.
+            for (pass, sens) in [(0u64, false), (4, true), (8, false), (12, true)] {
+                let req = make_req(sens);
+                let (mut frame, mut es) = (Vec::new(), Vec::new());
+                client.encode_request_head(pass, &req, b"https", Some(b"api.example.com"), &mut frame, if use_dyn { Some(&mut es) } else { None }).unwrap();
+                if !es.is_empty() {
+                    server.feed_qpack_encoder_stream(&es).unwrap();
+                }
+                let (ev, _) = server.feed_request_frame(pass, &frame, true).unwrap();
+                assert!(matches!(ev, H3Event::RequestHeaders { .. }), "use_dyn={use_dyn} pass={pass} sens={sens}: expected RequestHeaders");
+            }
+            // Also verify wire-level never-indexed preservation via QpackEncoder::encode_header_map + QpackDecoder.
+            let req_sens = make_req(true);
+            let req_plain = make_req(false);
+            let mut enc = QpackEncoder::with_seed(cap, true, 0x4242);
+            let mut dec = QpackDecoder::with_seed(cap, 16, 0x4242);
+            let mut scratch = QpackScratch::new();
+            for (sens, hmap) in [(false, req_plain.headers()), (true, req_sens.headers()), (false, req_plain.headers()), (true, req_sens.headers())] {
+                let (mut fs, mut es) = (Vec::new(), Vec::new());
+                enc.encode_header_map(hmap, &mut fs, if use_dyn { Some(&mut es) } else { None });
+                if !es.is_empty() {
+                    dec.feed_encoder_stream(&es).unwrap();
+                }
+                dec.decode_field_section(&fs, &mut scratch, 8192).unwrap();
+                assert_eq!(scratch.len(), 14);
+                let ni0 = scratch.iter_with_flags().find(|(k, _, _)| *k == b"x-custom-mixed-00").unwrap().2;
+                let ni13 = scratch.iter_with_flags().find(|(k, _, _)| *k == b"x-custom-mixed-13").unwrap().2;
+                assert_eq!((ni0, ni13), (sens, sens), "use_dyn={use_dyn} sens={sens}: cache must isolate sensitive vs non-sensitive wire");
+            }
+        }
+    }
+
+    #[test]
+    fn qpack_set_assoc_32_slot_caches_compaction_and_large_dyn_wire() {
+        let sec_cfg = SecureConfig::default();
+        // 1) Static + dynamic set-associative 32-slot caches across 16 alternating endpoints + compaction cycles (>40 distinct sections).
+        for use_dyn in [false, true] {
+            let cap = if use_dyn { 4096 } else { 0 };
+            let mut qp = qp_seed(cap, true, 32, 0x5151);
+            let endpoints: Vec<(String, String, String)> =
+                (0..48usize).map(|i| (format!("/v1/resource/{i:03}/detail"), format!("bearer-tok-{i:03}-{}", "x".repeat(40 + (i % 5) * 32)), format!("trace-{i:03}-{}", "y".repeat(24)))).collect();
+            for round in 0..3usize {
+                for (i, (path, tok, trace)) in endpoints.iter().enumerate() {
+                    let hdrs: [(&[u8], &[u8]); 6] =
+                        [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"cache.example"), (b":path", path.as_bytes()), (b"authorization", tok.as_bytes()), (b"x-trace-id", trace.as_bytes())];
+                    qp.rt(&hdrs, use_dyn);
+                    assert_eq!(qp.sc.len(), 6, "use_dyn={use_dyn} round={round} i={i}");
+                    assert!(validate_h3_request(&qp.sc, &sec_cfg).is_ok());
+                    // authorization is always never-indexed
+                    assert!(qp.sc.is_never_indexed(4), "use_dyn={use_dyn} round={round} i={i}: authorization must stay never-indexed");
+                }
+            }
+        }
+        // 2) H3Connection::encode_headers dynamic cache hit (with ack) + tracking_full static fallback.
+        let cfg = H3Config::new().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(4);
+        let (mut client, mut server) = exchange_ctrl(cfg);
+        let long_ua = "Mozilla/5.0 (compatible; marbhttp-h3-test/1.0; +https://example.com/bench-agent-long-value)";
+        let hdrs: [(&[u8], &[u8]); 6] =
+            [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"dyn.example"), (b":path", b"/items/12345"), (b"user-agent", long_ua.as_bytes()), (b"x-tenant", b"tenant-alpha-999")];
+        // Warm up & ack so DynSecCache serves subsequent requests, then flood unacked streams to exercise tracking_full static cached fallback.
+        for i in 0..10u64 {
+            let sid = i * 4;
+            let (mut frame, mut es) = (Vec::new(), Vec::new());
+            client.encode_headers(sid, &hdrs, &mut frame, Some(&mut es)).unwrap();
+            if !es.is_empty() {
+                server.feed_qpack_encoder_stream(&es).unwrap();
+            }
+            let (ev, _) = server.feed_request_frame(sid, &frame, true).unwrap();
+            assert!(matches!(ev, H3Event::RequestHeaders { .. }));
+            let dec_ack = server.take_decoder_stream_bytes();
+            if i < 2 && !dec_ack.is_empty() {
+                client.feed_qpack_decoder_stream(&dec_ack).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn qpack_general_decode_fast_req_cache_and_never_indexed_parity() {
+        let sec_cfg = SecureConfig::default();
+        for use_dyn in [false, true] {
+            let cap = if use_dyn { 4096 } else { 0 };
+            let mut qp = qp_seed(cap, true, 16, 0x6161);
+            // 18-header valid request with never-indexed authorization & cookie (forces decode_general + FastReqCache + ni_mask).
+            let mut valid_hdrs: Vec<(String, String)> = vec![
+                (":method".into(), "POST".into()),
+                (":scheme".into(), "https".into()),
+                (":authority".into(), "jwt.example".into()),
+                (":path".into(), "/v2/submit".into()),
+                ("content-length".into(), "42".into()),
+                ("authorization".into(), format!("Bearer {}", "A".repeat(120))),
+                ("cookie".into(), format!("sid={}", "B".repeat(64))),
+            ];
+            for i in 7..18usize {
+                valid_hdrs.push((format!("x-extra-{i:02}"), format!("val-{i:02}")));
+            }
+            let refs: Vec<(&[u8], &[u8])> = valid_hdrs.iter().map(|(k, v)| (k.as_bytes(), v.as_bytes())).collect();
+            for pass in 0..3 {
+                qp.rt(&refs, use_dyn);
+                let res = validate_h3_request(&qp.sc, &sec_cfg).expect("valid 18-header request must pass");
+                assert_eq!((res.header_count, res.content_length), (18, Some(42)));
+                assert!(qp.sc.is_never_indexed(5), "use_dyn={use_dyn} pass={pass}: authorization must be never-indexed");
+                assert!(qp.sc.is_never_indexed(6), "use_dyn={use_dyn} pass={pass}: cookie must be never-indexed");
+                assert!(!qp.sc.is_never_indexed(4), "use_dyn={use_dyn} pass={pass}: content-length must not be never-indexed");
+            }
+            // Valid `te: trailers` must pass on both cold and cached decode.
+            let mut te_ok = valid_hdrs.clone();
+            te_ok[17] = ("te".into(), "trailers".into());
+            let te_ok_refs: Vec<(&[u8], &[u8])> = te_ok.iter().map(|(k, v)| (k.as_bytes(), v.as_bytes())).collect();
+            for _ in 0..2 {
+                qp.rt(&te_ok_refs, use_dyn);
+                assert!(validate_h3_request(&qp.sc, &sec_cfg).is_ok());
+            }
+            // Malformed 18-header requests must be rejected on BOTH cold and cached decode.
+            let bad_cases: [(&str, &str); 4] = [("te", "chunked"), ("connection", "keep-alive"), ("transfer-encoding", "chunked"), (":status", "200")];
+            for (bk, bv) in bad_cases {
+                let mut bad = valid_hdrs.clone();
+                bad[17] = (bk.into(), bv.into());
+                let bad_refs: Vec<(&[u8], &[u8])> = bad.iter().map(|(k, v)| (k.as_bytes(), v.as_bytes())).collect();
+                for pass in 0..2 {
+                    qp.rt(&bad_refs, use_dyn);
+                    assert!(validate_h3_request(&qp.sc, &sec_cfg).is_err(), "use_dyn={use_dyn} pass={pass} bad=({bk}, {bv}) must be rejected");
+                }
+            }
+        }
+    }
 }
