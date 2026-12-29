@@ -31,7 +31,7 @@ use crate::{
 pub use crate::{h2c, sched::PriorityScheduler};
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 use marbhttp_header_secure::{
-    binary_http::{BoundedIdSet, IntMap, IntSet},
+    binary_http::{next_intmap_seed, BoundedIdSet, IntMap, IntSet},
     ByteSink, SecureConfig,
 };
 
@@ -797,8 +797,10 @@ impl H2Connection {
     /// Creates a new [`H2Connection`] using `config` (defaults to [`H2Role::Server`]).
     #[inline]
     pub fn new(config: H2Config) -> Self {
-        let hpack = HpackDecoder::new(config.header_table_size);
-        Self::new_inner(config, StreamTable::new(), hpack)
+        let seed = next_intmap_seed();
+        let hpack = HpackDecoder::with_seed(config.header_table_size, seed);
+        let stream_seed = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x517C_C1B7_2722_0A95;
+        Self::new_inner(config, StreamTable::with_hash_seed(stream_seed), hpack)
     }
     /// Creates a new [`H2Connection`] with an explicit `no_std` CSPRNG hash seed for HashDoS resistance parity with [`marbhttp_header_secure::HeaderMap::with_seed`].
     #[inline]

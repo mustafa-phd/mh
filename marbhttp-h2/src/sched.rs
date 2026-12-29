@@ -528,10 +528,6 @@ pub(crate) struct StreamTable {
     hash_seed: u64,
 }
 impl StreamTable {
-    #[inline]
-    pub(crate) fn new() -> Self {
-        Self::with_hash_seed(next_intmap_seed())
-    }
     #[inline(always)]
     pub(crate) const fn with_hash_seed(seed: u64) -> Self {
         Self { inline: StreamEntry::EMPTY, overflow: None, count: 0, retain_cap: 16, hash_seed: normalize_stream_seed(seed) }

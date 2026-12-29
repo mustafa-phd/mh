@@ -422,24 +422,41 @@ impl HeaderBlockScratch {
         Ok(self.block.push_prefixed(name, val_prefix, value))
     }
 
+    #[cold]
+    #[inline(never)]
+    pub(super) fn clear_cold(&mut self) {
+        self.clear();
+    }
+
     #[inline(always)]
     pub(super) fn prepare_inline(&mut self) -> Option<FieldBlockInlineParts<'_>> {
         if self.slow_dirty || self.block.len() > 16 || self.block.inline_parts_mut().is_none() {
-            self.clear();
+            self.clear_cold();
         }
         self.block.inline_parts_mut()
     }
 
     #[inline(always)]
-    fn reset_for_fresh_write(&mut self) {
-        (self.block_stamp, self.static_len, self.priority_val, self.never_indexed_mask) = (0, 0, SPAN_NONE, 0);
-        self.reset_fast_meta();
+    pub(crate) fn begin_h2c_inline(&mut self) -> bool {
+        if self.slow_dirty || self.static_len != 0 || !self.block.is_empty() || self.block.inline_parts_mut().is_none() {
+            self.clear_cold();
+        }
+        let Some(parts) = self.block.inline_parts_mut() else { return false };
+        *parts.buf_len = 0;
+        *parts.hdr_len = 0;
+        *parts.prov_packed = 0;
+        true
     }
 
     #[inline(always)]
-    pub(crate) fn begin_h2c_write(&mut self, reserve_buf: usize, reserve_hdrs: usize) {
-        self.reset_for_fresh_write();
-        self.block.prepare_heap_with_reserved(reserve_buf, reserve_hdrs, 4);
+    pub(crate) fn h2c_try_inline_parts_mut(&mut self) -> Option<FieldBlockInlineParts<'_>> {
+        self.block.try_inline_parts_mut()
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn promote_h2c_to_heap(&mut self, buf_len: usize, hdr_len: usize, extra_buf: usize, extra_hdrs: usize) {
+        self.block.promote_inline_to_heap(buf_len, hdr_len, extra_buf, extra_hdrs);
     }
 
     #[inline(always)]
