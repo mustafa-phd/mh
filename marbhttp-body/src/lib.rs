@@ -32,13 +32,14 @@ use marbhttp_header_secure::{
 };
 
 pub use crate::body::{
-    Body, BodyDataIter, BodyFrame, BodyFrames, Chain, Either, Empty, Full, Fuse, InspectErr, InspectFrame, IterBody, LengthLimitError, Limited, LimitedError, MapErr, MapFrame, MergeTrailers, WithTrailers,
+    Body, BodyDataIter, BodyFrame, BodyFrames, Chain, Either, Empty, Full, Fuse, InspectErr, InspectFrame, IterBody, LengthLimitError, Limited, LimitedError, MapErr, MapFrame, MergeTrailers, WithDeferredTrailers,
+    WithTrailers,
 };
 #[cfg(feature = "alloc")]
 pub use crate::body::{BoxBody, Collect, IntoCollectedTrailers, LocalBoxBody, SyncBoxBody};
 pub use crate::codec::{adler32_update, crc32_update, BoundedDecoder, CodecError, CodecProgress, ContentEncoding, DecompressionGuard, DecompressionGuardConfig, IdentityCodec, StreamCodec, DEFAULT_MAX_ENCODING_DEPTH};
 #[cfg(feature = "alloc")]
-pub use crate::codec::{parse_content_encoding, CodecBody, CompressionLevel, ContentEncodingDecoder, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, ZlibDecoder, ZlibEncoder};
+pub use crate::codec::{parse_content_encoding, CodecBody, CompressionLevel, ContentEncodingDecoder, ContentEncodingEncoder, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, ZlibDecoder, ZlibEncoder};
 #[cfg(feature = "std")]
 pub use crate::codec::{CodecReader, CodecWriter};
 pub use crate::encode::{

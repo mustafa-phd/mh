@@ -25,6 +25,9 @@ fn content_encoding_token_parsing_no_std() {
     ] {
         assert_eq!(ContentEncoding::from_token(tok), exp);
     }
+    assert_eq!((ContentEncoding::Identity.as_str(), ContentEncoding::Identity.header_value()), ("identity", None));
+    assert_eq!((ContentEncoding::Gzip.as_str(), ContentEncoding::Gzip.header_value()), ("gzip", Some("gzip")));
+    assert_eq!((ContentEncoding::Deflate.as_str(), ContentEncoding::Deflate.header_value()), ("deflate", Some("deflate")));
 }
 
 #[cfg(feature = "alloc")]
@@ -38,7 +41,9 @@ mod codec_driver;
 mod mp_driver;
 
 #[cfg(feature = "alloc")]
-use marbhttp_body::codec::{parse_content_encoding, CodecBody, CompressionLevel, ContentEncodingDecoder, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, StreamCodec, ZlibDecoder, ZlibEncoder};
+use marbhttp_body::codec::{
+    parse_content_encoding, CodecBody, CompressionLevel, ContentEncodingDecoder, ContentEncodingEncoder, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, StreamCodec, ZlibDecoder, ZlibEncoder,
+};
 #[cfg(feature = "std")]
 use marbhttp_body::codec::{CodecReader, CodecWriter};
 #[cfg(feature = "alloc")]
@@ -261,4 +266,96 @@ fn codec_reader_from_content_encoding_stacked() {
     let mut out = Vec::new();
     CodecReader::from_content_encoding(Cursor::new(stacked), b"deflate, gzip").unwrap().read_to_end(&mut out).unwrap();
     assert_eq!(out, plain);
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn content_encoding_encoder_and_codec_body_encode() {
+    fn assert_send_sync<T: Send + Sync + Clone + Default + core::fmt::Debug>() {}
+    assert_send_sync::<ContentEncodingEncoder>();
+
+    let def_enc = ContentEncodingEncoder::default();
+    assert_eq!((def_enc.encoding(), def_enc.content_encoding_header()), (ContentEncoding::Identity, None));
+    assert_eq!(ContentEncodingEncoder::from_token(b"br").unwrap_err(), CodecError::UnsupportedEncoding);
+    assert_eq!(ContentEncodingEncoder::from_token_with_level(b"zstd", CompressionLevel::Fast).unwrap_err(), CodecError::UnsupportedEncoding);
+
+    let plain = b"Dynamic outbound ContentEncodingEncoder payload! ".repeat(48);
+    for (enc_kind, token, expected_hdr) in [(ContentEncoding::Identity, b"IDENTITY".as_slice(), None), (ContentEncoding::Gzip, b"x-gzip", Some("gzip")), (ContentEncoding::Deflate, b"DeFlAtE", Some("deflate"))] {
+        for level in [CompressionLevel::None, CompressionLevel::Fast, CompressionLevel::Default] {
+            let mut enc = ContentEncodingEncoder::from_token_with_level(token, level).unwrap();
+            assert_eq!((enc.encoding(), enc.content_encoding_header()), (enc_kind, expected_hdr));
+            // Encode twice across reset() to verify reuse.
+            for _ in 0..2 {
+                let wire = codec_driver::run_codec_chunked(&mut enc, &plain, 19, 23).unwrap();
+                assert!(enc.is_finished());
+                let decoded = codec_driver::codec_all(ContentEncodingDecoder::from_header(enc_kind.as_str().as_bytes()).unwrap(), &wire).unwrap();
+                assert_eq!(decoded, plain);
+                enc.reset();
+                assert!(!enc.is_finished());
+            }
+            if enc_kind != ContentEncoding::Identity {
+                verify_sync_flush_pair(ContentEncodingEncoder::with_level(enc_kind, level), ContentEncodingDecoder::from_header(enc_kind.as_str().as_bytes()).unwrap(), 17);
+            } else {
+                let mut id_enc = ContentEncodingEncoder::new(ContentEncoding::Identity);
+                let mut out = [0u8; 32];
+                let p = id_enc.process(b"pass", &mut out, false).unwrap();
+                assert_eq!((p.consumed, p.produced, p.finished, &out[..p.produced]), (4, 4, false, b"pass".as_slice()));
+                let f = id_enc.sync_flush(&mut out).unwrap();
+                assert_eq!((f.consumed, f.produced, f.finished), (0, 0, true));
+            }
+
+            // CodecBody::encode* constructors.
+            for encoded_body in [
+                CodecBody::encode(Full::new(plain.clone()), enc_kind),
+                CodecBody::encode_with_level(Full::new(plain.clone()), enc_kind, level),
+                CodecBody::encode_from_token(Full::new(plain.clone()), token).unwrap(),
+                CodecBody::encode_from_token_with_level(Full::new(plain.clone()), token, level).unwrap(),
+            ] {
+                let wire = body_drain::drain_body_data(encoded_body).unwrap();
+                let decoded = body_drain::drain_body_data(CodecBody::from_content_encoding(Full::new(wire), enc_kind.as_str().as_bytes()).unwrap()).unwrap();
+                assert_eq!(decoded, plain);
+            }
+        }
+    }
+    assert_eq!(CodecBody::encode_from_token(Full::new(b"".to_vec()), b"br").unwrap_err(), CodecError::UnsupportedEncoding);
+    assert_eq!(CodecBody::encode_from_token_with_level(Full::new(b"".to_vec()), b"zstd", CompressionLevel::Fast).unwrap_err(), CodecError::UnsupportedEncoding);
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn codec_writer_and_reader_dynamic_content_encoding() {
+    let plain = b"Dynamic CodecWriter & CodecReader round-trip payload! ".repeat(40);
+    for (enc_kind, token) in [(ContentEncoding::Identity, b"identity".as_slice()), (ContentEncoding::Gzip, b"gzip"), (ContentEncoding::Deflate, b"deflate")] {
+        // CodecWriter::from_encoding / from_encoding_with_level / from_token / from_token_with_level.
+        for mut writer in [
+            CodecWriter::from_encoding(Vec::new(), enc_kind),
+            CodecWriter::from_encoding_with_level(Vec::new(), enc_kind, CompressionLevel::Fast),
+            CodecWriter::from_token(Vec::new(), token).unwrap(),
+            CodecWriter::from_token_with_level(Vec::new(), token, CompressionLevel::Default).unwrap(),
+        ] {
+            writer.write_all(&plain[..100]).unwrap();
+            writer.flush().unwrap();
+            writer.write_all(&plain[100..]).unwrap();
+            let wire = writer.finish().unwrap();
+            let mut decoded = Vec::new();
+            CodecReader::from_content_encoding(Cursor::new(wire), enc_kind.as_str().as_bytes()).unwrap().read_to_end(&mut decoded).unwrap();
+            assert_eq!(decoded, plain);
+        }
+
+        // CodecReader::encode / encode_with_level / encode_from_token / encode_from_token_with_level.
+        for mut reader in [
+            CodecReader::encode(Cursor::new(plain.clone()), enc_kind),
+            CodecReader::encode_with_level(Cursor::new(plain.clone()), enc_kind, CompressionLevel::Fast),
+            CodecReader::encode_from_token(Cursor::new(plain.clone()), token).unwrap(),
+            CodecReader::encode_from_token_with_level(Cursor::new(plain.clone()), token, CompressionLevel::Default).unwrap(),
+        ] {
+            let mut wire = Vec::new();
+            reader.read_to_end(&mut wire).unwrap();
+            let mut decoded = Vec::new();
+            CodecReader::from_content_encoding(Cursor::new(wire), enc_kind.as_str().as_bytes()).unwrap().read_to_end(&mut decoded).unwrap();
+            assert_eq!(decoded, plain);
+        }
+    }
+    assert_eq!(CodecWriter::<Vec<u8>, ContentEncodingEncoder>::from_token(Vec::new(), b"br").unwrap_err(), CodecError::UnsupportedEncoding);
+    assert_eq!(CodecReader::<Cursor<&[u8]>, ContentEncodingEncoder>::encode_from_token(Cursor::new(b"".as_slice()), b"br").unwrap_err(), CodecError::UnsupportedEncoding);
 }

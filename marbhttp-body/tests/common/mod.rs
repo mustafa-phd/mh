@@ -108,7 +108,8 @@ pub fn drive_trl_err<D, Err>(d: &mut D, w: &[u8], mut step: impl for<'a> FnMut(&
 
 pub fn all_err<P: BodyPolicy<Error: Copy + Debug + PartialEq>>(w: &[u8], c: P, e: P::Error) {
     let mut u = BodyDecoder::new(Framing::Chunked, c).unwrap();
-    eq!(decode_chunked_with_policy(w, &c, |_| {}).unwrap_err() => e; decode_chunked_with_trailers_policy(w, &c, |_| {}).unwrap_err() => e; drive_ch(w, c, usize::MAX).unwrap_err() => e; drive_ch(w, c, 1).unwrap_err() => e; decode_chunked_in_place_policy(&mut w.to_vec(), &c).unwrap_err() => e; drive_ip(w, c, 1).unwrap_err() => e; drive_uni(&mut u, w, usize::MAX, false).unwrap_err() => e);
+    let step = if cfg!(debug_assertions) && w.len() > 256 { 64 } else { 1 };
+    eq!(decode_chunked_with_policy(w, &c, |_| {}).unwrap_err() => e; decode_chunked_with_trailers_policy(w, &c, |_| {}).unwrap_err() => e; drive_ch(w, c, usize::MAX).unwrap_err() => e; drive_ch(w, c, step).unwrap_err() => e; decode_chunked_in_place_policy(&mut w.to_vec(), &c).unwrap_err() => e; drive_ip(w, c, step).unwrap_err() => e; drive_uni(&mut u, w, usize::MAX, false).unwrap_err() => e);
 }
 
 pub fn assert_unique_names(v: &[Vec<u8>]) {

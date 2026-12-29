@@ -430,3 +430,78 @@ fn secure_multipart_rule_session_and_many_rules_enforcement() {
         assert_eq!(collect_multipart_bounded_with_rules(&mut sec_dec(b"sec-sess", cfg), forbidden, 64, &rules), Err(MultipartError::ForbiddenHeader));
     }
 }
+
+#[cfg(feature = "alloc")]
+#[test]
+fn secure_multipart_body_builder_single_pass_validation_and_rollback() {
+    use marbhttp_body_secure::multipart::SecureMultipartBodyBuilder;
+    use marbhttp_body_secure::{Body, BodyFrame, Full, WithDeferredTrailers};
+
+    fn drain(mut b: impl Body<Data = Vec<u8>, Error = core::convert::Infallible>) -> Vec<u8> {
+        let mut out = Vec::new();
+        while let Some(frame) = b.next_frame().unwrap() {
+            if let BodyFrame::Data(d) = frame {
+                out.extend_from_slice(&d);
+            }
+        }
+        out
+    }
+
+    let cfg = SecureMultipartConfig::new();
+    // Valid form-data + UTF-8 filename + extra headers round-trip.
+    let body = SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"sec-bb", cfg)
+        .unwrap()
+        .field(b"a", b"one")
+        .unwrap()
+        .file_utf8_with_headers(b"doc", "café.txt", Some(b"text/plain"), [(b"X-Safe".as_slice(), b"ok".as_slice())], b"two")
+        .unwrap()
+        .build()
+        .unwrap();
+    let wire = drain(body);
+    let parts = sec_dec(b"sec-bb", cfg).collect_bounded(&wire, 256).unwrap();
+    assert_eq!((parts.len(), parts[0].name_str(), parts[0].body.as_slice(), parts[1].filename_str(), parts[1].body.as_slice()), (2, Some("a"), b"one".as_slice(), Some("café.txt"), b"two".as_slice()));
+
+    // Error precedence and atomic rollback on synthesized header line limit, header count, total header bytes, and forbidden headers.
+    let tight_line = cfg.with_max_part_header_line(24);
+    assert_eq!(SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"b", tight_line).unwrap().field(b"a", b"1").err(), Some(MultipartError::HeaderLineTooLong));
+    assert_eq!(SecureMultipartBodyBuilder::<core::convert::Infallible>::byteranges_with_config(b"b", tight_line).unwrap().byterange_bytes(b"text/plain", 0, 1, 10, b"ab").err(), Some(MultipartError::HeaderLineTooLong));
+
+    let tight_count = cfg.with_max_part_headers(1);
+    assert_eq!(SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"b", tight_count).unwrap().file(b"f", b"a.txt", Some(b"text/plain"), b"x").err(), Some(MultipartError::TooManyHeaders));
+    assert_eq!(
+        SecureMultipartBodyBuilder::<core::convert::Infallible>::byteranges_with_config(b"b", tight_count).unwrap().byterange_stream(b"text/plain", 0, 1, 10, Full::new(b"ab")).err(),
+        Some(MultipartError::TooManyHeaders)
+    );
+
+    // Invalid range precedes budget checks on byteranges.
+    assert_eq!(SecureMultipartBodyBuilder::<core::convert::Infallible>::byteranges_with_config(b"b", tight_line).unwrap().byterange_bytes(b"text/plain", 5, 2, 10, b"").err(), Some(MultipartError::InvalidRange));
+
+    // Forbidden header / duplicate synthesized header rejection.
+    assert_eq!(
+        SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"b", cfg).unwrap().field_with_headers(b"a", b"1", [(b"X_Bad".as_slice(), b"1".as_slice())]).err(),
+        Some(MultipartError::ForbiddenHeader)
+    );
+    assert_eq!(
+        SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"b", cfg).unwrap().field_with_headers(b"a", b"1", [(b"Content-Disposition".as_slice(), b"form-data; name=\"a\"".as_slice())]).err(),
+        Some(MultipartError::InvalidField)
+    );
+
+    // Byterange bytes & stream round-trip.
+    let br_body = SecureMultipartBodyBuilder::<core::convert::Infallible>::byteranges_with_config(b"sec-br", cfg)
+        .unwrap()
+        .byterange_bytes(b"text/plain", 0, 2, 10, b"abc")
+        .unwrap()
+        .byterange_stream(b"text/plain", 5, 6, 10, Full::new(b"fg"))
+        .unwrap()
+        .build()
+        .unwrap();
+    let br_wire = drain(br_body);
+    let br_parts = sec_dec(b"sec-br", cfg).collect_bounded(&br_wire, 256).unwrap();
+    assert_eq!((br_parts.len(), br_parts[0].body.as_slice(), br_parts[1].body.as_slice()), (2, b"abc".as_slice(), b"fg".as_slice()));
+
+    // Verify `WithDeferredTrailers` is re-exported at the crate root of `marbhttp-body-secure`.
+    let mut wrapped: WithDeferredTrailers<_, _, _, _> = Full::new(b"hello".as_slice()).with_deferred_trailers(0usize, |acc, d| *acc += d.len(), Some);
+    assert_eq!(wrapped.next_frame().unwrap(), Some(BodyFrame::Data(b"hello".as_slice())));
+    assert_eq!(wrapped.next_frame().unwrap(), Some(BodyFrame::Trailers(5usize)));
+    assert_eq!(wrapped.next_frame().unwrap(), None);
+}

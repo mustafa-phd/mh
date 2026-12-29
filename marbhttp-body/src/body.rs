@@ -139,6 +139,18 @@ pub trait Body {
     {
         WithTrailers::new(self, trailers)
     }
+    #[doc = "Wraps this body in a [`WithDeferredTrailers`] combinator folding streamed data slices into `state` via `on_data` and emitting optional computed trailers at EOF via `finish`."]
+    #[inline(always)]
+    fn with_deferred_trailers<S, O, F, T>(self, state: S, on_data: O, finish: F) -> WithDeferredTrailers<Self, S, O, F>
+    where
+        Self: Sized,
+        Self::Data: AsRef<[u8]>,
+        O: FnMut(&mut S, &[u8]),
+        F: FnOnce(S) -> Option<T>,
+        Self::Trailers: MergeTrailers<T>,
+    {
+        WithDeferredTrailers::new(self, state, on_data, finish)
+    }
     #[doc = "Chains `other` immediately after this body finishes."]
     #[inline(always)]
     fn chain<B>(self, other: B) -> Chain<Self, B>
@@ -705,6 +717,75 @@ where
     #[inline(always)]
     fn is_end_stream(&self) -> bool {
         (self.inner_done || self.inner.is_end_stream()) && self.trailers.is_none()
+    }
+    #[inline(always)]
+    fn size_hint(&self) -> SizeHint {
+        if self.inner_done {
+            SizeHint::with_exact(0)
+        } else {
+            self.inner.size_hint()
+        }
+    }
+}
+#[doc = "Streaming [`Body`] combinator folding data slices into caller state in a single pass and emitting optional computed trailers at EOF."]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WithDeferredTrailers<B, S, O, F> {
+    inner: B,
+    on_data: O,
+    deferred: Option<(S, F)>,
+    inner_done: bool,
+}
+impl<B, S, O, F> WithDeferredTrailers<B, S, O, F> {
+    #[doc = "Wraps `inner` with initial fold `state`, per-chunk observer `on_data`, and EOF trailer finalizer `finish`."]
+    #[inline(always)]
+    pub const fn new(inner: B, state: S, on_data: O, finish: F) -> Self {
+        Self { inner, on_data, deferred: Some((state, finish)), inner_done: false }
+    }
+    impl_inner_accessors!(B);
+}
+impl<B, S, O, F, T> Body for WithDeferredTrailers<B, S, O, F>
+where
+    B: Body,
+    B::Data: AsRef<[u8]>,
+    O: FnMut(&mut S, &[u8]),
+    F: FnOnce(S) -> Option<T>,
+    B::Trailers: MergeTrailers<T>,
+{
+    type Data = B::Data;
+    type Trailers = <B::Trailers as MergeTrailers<T>>::Output;
+    type Error = B::Error;
+    #[inline]
+    fn next_frame(&mut self) -> NextFrame<Self::Data, Self::Trailers, Self::Error> {
+        while !self.inner_done {
+            match self.inner.next_frame() {
+                Ok(Some(BodyFrame::Data(d))) => {
+                    if let Some((ref mut state, _)) = self.deferred {
+                        (self.on_data)(state, d.as_ref());
+                    }
+                    return Ok(Some(BodyFrame::Data(d)));
+                }
+                Ok(Some(BodyFrame::Trailers(t))) => {
+                    if let Some((state, finish)) = self.deferred.take()
+                        && let Some(extra) = finish(state)
+                    {
+                        return Ok(Some(BodyFrame::Trailers(t.merge_trailers(extra))));
+                    }
+                    if let Some(out) = t.into_output() {
+                        return Ok(Some(BodyFrame::Trailers(out)));
+                    }
+                }
+                Ok(None) => self.inner_done = true,
+                Err(e) => {
+                    self.deferred = None;
+                    return Err(e);
+                }
+            }
+        }
+        Ok(self.deferred.take().and_then(|(state, finish)| finish(state)).map(|t| BodyFrame::Trailers(B::Trailers::from_extra(t))))
+    }
+    #[inline(always)]
+    fn is_end_stream(&self) -> bool {
+        (self.inner_done || self.inner.is_end_stream()) && self.deferred.is_none()
     }
     #[inline(always)]
     fn size_hint(&self) -> SizeHint {

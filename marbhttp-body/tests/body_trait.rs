@@ -4,7 +4,7 @@ mod hash_util;
 #[path = "common/io_err.rs"]
 mod io_err;
 use hash_util::assert_hash_eq;
-use marbhttp_body::{Body, BodyFrame, Empty, Full, LengthLimitError, Limited, LimitedError, MapFrame, SizeHint};
+use marbhttp_body::{Body, BodyFrame, Empty, Full, LengthLimitError, Limited, LimitedError, MapFrame, SizeHint, WithDeferredTrailers};
 type TrailerSlice<'a> = &'a [(&'a [u8], &'a [u8])];
 
 struct ErrBody<D, E>(fn() -> E, core::marker::PhantomData<D>);
@@ -610,4 +610,127 @@ fn std_read_body_stream_reader_channel_and_accessors() {
     assert_eq!(rb_acc.into_inner().position(), 1);
     let mut bsr = BodyStreamReader::new(Full::new(b"sr".as_slice()));
     assert_eq!((bsr.get_ref().size_hint(), bsr.get_mut().size_hint(), bsr.into_inner().size_hint()), (SizeHint::with_exact(2), SizeHint::with_exact(2), SizeHint::with_exact(2)));
+}
+
+#[test]
+fn with_deferred_trailers_streaming_no_std() {
+    use marbhttp_body::{IterBody, MergeTrailers};
+
+    // 1. Streaming single-pass digest over multiple data frames, emitted at EOF.
+    let inner = Full::new(b"hello ".as_slice()).chain(Full::new(b"world".as_slice()));
+    let mut b: WithDeferredTrailers<_, _, _, _> = inner.with_deferred_trailers(
+        (0u64, 0u8),
+        |(len, xor), chunk| {
+            *len += chunk.len() as u64;
+            for &byte in chunk {
+                *xor ^= byte;
+            }
+        },
+        |(len, xor)| Some((len, xor)),
+    );
+    assert_eq!(b.size_hint(), SizeHint::with_exact(11));
+    assert!(!b.is_end_stream());
+    assert_eq!(b.get_ref().size_hint(), SizeHint::with_exact(11));
+    assert_eq!(b.next_frame().unwrap(), Some(BodyFrame::Data(b"hello ".as_slice())));
+    assert_eq!(b.size_hint(), SizeHint::with_exact(5));
+    assert_eq!(b.next_frame().unwrap(), Some(BodyFrame::Data(b"world".as_slice())));
+    // Inner is at EOF, but deferred trailers have not been emitted yet.
+    assert!(!b.is_end_stream());
+    let expected_xor = b"hello world".iter().fold(0u8, |a, &x| a ^ x);
+    assert_eq!(b.next_frame().unwrap(), Some(BodyFrame::Trailers((11, expected_xor))));
+    assert!(b.is_end_stream());
+    assert_eq!(b.next_frame().unwrap(), None);
+    assert!(b.into_inner().is_end_stream());
+
+    // 2. Empty body still emits deferred trailer when finish returns Some.
+    let mut empty = Empty::<&[u8]>::new().with_deferred_trailers(42u32, |acc, d| *acc += d.len() as u32, Some);
+    assert!(!empty.is_end_stream());
+    assert_eq!(empty.next_frame().unwrap(), Some(BodyFrame::Trailers(42u32)));
+    assert!(empty.is_end_stream());
+    assert_eq!(empty.next_frame().unwrap(), None);
+
+    // 3. When finish returns None on a `Trailers = ()` inner body, no trailer frame is emitted.
+    let mut skipped = Full::new(b"abc".as_slice()).with_deferred_trailers(0usize, |acc, d| *acc += d.len(), |_| None::<usize>);
+    assert_eq!(skipped.next_frame().unwrap(), Some(BodyFrame::Data(b"abc".as_slice())));
+    assert_eq!(skipped.next_frame().unwrap(), None);
+    assert!(skipped.is_end_stream());
+
+    // 4. Inner trailers are merged with deferred trailers via MergeTrailers without waiting for EOF.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Tag(u8);
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Pair(u8, u8);
+    impl MergeTrailers for Tag {
+        type Output = Pair;
+        fn merge_trailers(self, extra: Self) -> Pair {
+            Pair(self.0, extra.0)
+        }
+        fn from_extra(extra: Self) -> Pair {
+            Pair(0, extra.0)
+        }
+        fn into_output(self) -> Option<Pair> {
+            Some(Pair(self.0, 0))
+        }
+    }
+    let src = [Ok::<_, ()>(BodyFrame::Data(b"ab".as_slice())), Ok(BodyFrame::Trailers(Tag(7)))];
+    let mut merged = IterBody::new(src.into_iter()).with_deferred_trailers(0u8, |acc, d| *acc += d.len() as u8, |n| Some(Tag(n)));
+    assert_eq!(merged.next_frame(), Ok(Some(BodyFrame::Data(b"ab".as_slice()))));
+    assert_eq!(merged.next_frame(), Ok(Some(BodyFrame::Trailers(Pair(7, 2)))));
+    assert_eq!(merged.next_frame(), Ok(None));
+
+    // When finish returns None but inner yielded trailers, inner trailers pass through via into_output.
+    let src2 = [Ok::<_, ()>(BodyFrame::Data(b"ab".as_slice())), Ok(BodyFrame::Trailers(Tag(9)))];
+    let mut inner_only = IterBody::new(src2.into_iter()).with_deferred_trailers(0u8, |acc, d| *acc += d.len() as u8, |_| None::<Tag>);
+    assert_eq!(inner_only.next_frame(), Ok(Some(BodyFrame::Data(b"ab".as_slice()))));
+    assert_eq!(inner_only.next_frame(), Ok(Some(BodyFrame::Trailers(Pair(9, 0)))));
+    assert_eq!(inner_only.next_frame(), Ok(None));
+
+    // 5. Inner error suppresses deferred trailers permanently.
+    let mut finish_called = false;
+    let mut err_body = ErrBody::<&[u8], &'static str>::new(|| "boom").with_deferred_trailers(
+        (),
+        |_, _| {},
+        |()| {
+            finish_called = true;
+            Some(1u8)
+        },
+    );
+    assert_eq!(err_body.next_frame(), Err("boom"));
+    assert_eq!(err_body.next_frame(), Err("boom"));
+    let _ = err_body.get_mut();
+    assert!(!finish_called);
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn with_deferred_trailers_alloc_merges_and_streams() {
+    extern crate alloc;
+    use alloc::vec::Vec;
+    use marbhttp_body::Empty;
+
+    let mut b = Full::new(b"checksum-me".as_slice()).with_deferred_trailers(
+        0u32,
+        |h, d| {
+            for &byte in d {
+                *h = h.wrapping_mul(31).wrapping_add(u32::from(byte));
+            }
+        },
+        |h| Some(alloc::vec![(b"x-hash".to_vec(), alloc::format!("{h:08x}").into_bytes())]),
+    );
+    let mut data = Vec::new();
+    let mut trailers = Vec::new();
+    while let Some(frame) = b.next_frame().unwrap() {
+        match frame {
+            BodyFrame::Data(d) => data.extend_from_slice(d),
+            BodyFrame::Trailers(t) => trailers.extend(t),
+        }
+    }
+    assert_eq!(data, b"checksum-me");
+    assert_eq!(trailers.len(), 1);
+    assert_eq!(trailers[0].0, b"x-hash");
+    assert_eq!(trailers[0].1.len(), 8);
+
+    // Works with Empty + None finish.
+    let mut e = Empty::<&[u8]>::new().with_deferred_trailers((), |_, _| {}, |()| None::<Vec<(Vec<u8>, Vec<u8>)>>);
+    assert_eq!(e.next_frame().unwrap(), None);
 }

@@ -643,6 +643,7 @@ where
                     let _ = self.decoder.step_non_chunked(&probe[..1]).map_err(|e| LimitedError::Inner(to_io_err(ErrorKind::InvalidData, e)))?;
                 }
                 if CHECK && remaining == 0 {
+                    self.buf = SpillBuf::with_prefill(&probe[..1]);
                     return Err(LimitedError::LimitExceeded(LengthLimitError { limit: max_bytes }));
                 }
             }

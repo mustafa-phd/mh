@@ -56,6 +56,7 @@ fn boundary_needs_quotes(bnd: &[u8]) -> bool {
     false
 }
 define_body_error!(#[doc = "Errors returned by streaming multipart decoders, encoders, and `Content-Disposition` parsing."] MultipartError { InvalidBoundary => "invalid RFC 2046 multipart boundary", TooManyParts => "multipart stream exceeds maximum part count", TooManyHeaders => "multipart part exceeds maximum header count", HeaderLineTooLong => "multipart part header line exceeds maximum length", HeaderBytesTooLarge => "multipart headers exceed maximum byte budget", MalformedHeader => "malformed multipart part header", PartBodyTooLarge => "multipart part body exceeds maximum size", TotalBodyTooLarge => "multipart total body exceeds maximum size", PreambleTooLarge => "multipart preamble exceeds maximum size", EpilogueTooLarge => "multipart epilogue exceeds maximum size", MalformedDelimiter => "malformed multipart boundary delimiter", PrematureEof => "multipart stream ended before closing boundary", InvalidContentDisposition => "malformed Content-Disposition header", InvalidField => "invalid control or forbidden character in multipart field", InvalidRange => "invalid byte range for multipart/byteranges", AlreadyFinished => "multipart encoder already finished", SinkOverflow => "destination byte sink overflow", ForbiddenHeader => "multipart header rejected by security policy", FieldNotAllowed => "multipart field name not permitted by allowlist" });
+type HeaderCheck<'a> = &'a mut dyn FnMut(&[u8], usize, Option<bool>, bool) -> Result<(), MultipartError>;
 define_config_builders!(#[doc = "Secure-by-default limits for streaming multipart decoding."] MultipartConfig {
     max_parts: usize = 1024 => with_max_parts : "Maximum number of parts in a multipart stream (default: 1024).", max_part_headers: usize = 64 => with_max_part_headers : "Maximum number of header lines per part (default: 64).",
     max_part_header_line: usize = 8192 => with_max_part_header_line : "Maximum byte length of a single part header line excluding line terminator (default: 8192).", max_header_bytes_per_part: usize = 16 * 1024 => with_max_header_bytes_per_part : "Maximum cumulative header bytes per part (default: 16 KiB).",
@@ -1784,6 +1785,10 @@ impl<'a> BatchSink<'a> {
     fn new(out: &'a mut dyn ByteSink, buf: &'a mut [u8]) -> Self {
         Self { out, buf, pos: 0 }
     }
+    #[inline(always)]
+    fn total_len(&self) -> usize {
+        self.out.len() + self.pos
+    }
     #[inline]
     fn flush(&mut self) -> Result<(), ME> {
         if self.pos > 0 {
@@ -1983,9 +1988,9 @@ impl MultipartEncoder {
         Ok(n)
     }
     #[inline]
-    fn write_headers_checked_kv<'a>(headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, b: &mut BatchSink<'_>, mut check: impl FnMut(&[u8], &[u8], Option<bool>, bool) -> Result<(), ME>) -> Result<(), ME> {
+    fn write_headers_checked_kv<'a>(headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, b: &mut BatchSink<'_>, mut check: impl FnMut(&[u8], usize, Option<bool>, bool) -> Result<(), ME>) -> Result<(), ME> {
         for (n, v) in headers {
-            check(n, v, validate_token_name(n), value_control_free(v))?;
+            check(n, v.len(), validate_token_name(n), value_control_free(v))?;
             b.put(&[n, b": ", v, b"\r\n"])?;
         }
         Ok(())
@@ -2013,7 +2018,7 @@ impl MultipartEncoder {
     }
     #[inline]
     pub(crate) fn start_part_checked_kv<'a>(
-        &mut self, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut dyn ByteSink, mut check: impl FnMut(&[u8], &[u8], Option<bool>, bool) -> Result<(), ME>,
+        &mut self, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut dyn ByteSink, mut check: impl FnMut(&[u8], usize, Option<bool>, bool) -> Result<(), ME>,
     ) -> Result<usize, ME> {
         let mut iter = Some(headers.into_iter());
         self.emit_part_dyn(out, &mut |b| {
@@ -2024,7 +2029,7 @@ impl MultipartEncoder {
         })
     }
     #[inline(always)]
-    fn adapt_checked(mut check: impl FnMut(&[u8], bool, bool) -> Result<(), ME>) -> impl FnMut(&[u8], &[u8], Option<bool>, bool) -> Result<(), ME> {
+    fn adapt_checked(mut check: impl FnMut(&[u8], bool, bool) -> Result<(), ME>) -> impl FnMut(&[u8], usize, Option<bool>, bool) -> Result<(), ME> {
         move |n, _, tok, ctl| check(n, tok.ok_or(ME::InvalidField)?, ctl)
     }
     #[doc(hidden)]
@@ -2033,28 +2038,36 @@ impl MultipartEncoder {
         self.start_part_checked_kv(headers, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out), Self::adapt_checked(check))
     }
     #[inline(always)]
-    fn ctl_only_kv(_: &[u8], _: &[u8], tok: Option<bool>, ok: bool) -> Result<(), ME> {
+    fn ctl_only_kv(_: &[u8], _: usize, tok: Option<bool>, ok: bool) -> Result<(), ME> {
         tok.ok_or(ME::InvalidField)?;
         ok.then_some(()).ok_or(ME::InvalidField)
     }
     #[inline]
-    fn emit_form_part_kv<'a>(
-        &mut self, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut dyn ByteSink, mut check: impl FnMut(&[u8], &[u8], Option<bool>, bool) -> Result<(), ME>,
+    fn emit_form_part_kv<'a, const CHARGE_SYNTH: bool>(
+        &mut self, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut dyn ByteSink, mut check: impl FnMut(&[u8], usize, Option<bool>, bool) -> Result<(), ME>,
         mut write_cd: impl FnMut(&mut BatchSink<'_>) -> Result<(), ME>,
     ) -> Result<usize, ME> {
         let mut has_ct = content_type.is_some();
         let mut iter = Some(extra_headers.into_iter());
         self.emit_part_dyn(out, &mut |b| {
             bail_if!(content_type.is_some_and(|ct| ct.is_empty() || !value_control_free(ct)), ME::InvalidField);
-            b.push(b"Content-Disposition: form-data; name=\"")?;
+            b.push(b"Content-Disposition: ")?;
+            let cd_val_start = b.total_len();
+            b.push(b"form-data; name=\"")?;
             write_cd(b)?;
+            if CHARGE_SYNTH {
+                check(b"Content-Disposition", b.total_len() - cd_val_start, Some(false), true)?;
+            }
             b.push(b"\r\n")?;
             if let Some(ct) = content_type {
+                if CHARGE_SYNTH {
+                    check(b"Content-Type", ct.len(), Some(false), true)?;
+                }
                 b.put(&[b"Content-Type: ", ct, b"\r\n"])?;
             }
             if let Some(it) = iter.take() {
-                Self::write_headers_checked_kv(it, b, |n, v, tok, ctl_ok| {
-                    check(n, v, tok, ctl_ok)?;
+                Self::write_headers_checked_kv(it, b, |n, vlen, tok, ctl_ok| {
+                    check(n, vlen, tok, ctl_ok)?;
                     bail_if!(n.eq_ignore_ascii_case(b"content-disposition"), ME::InvalidField);
                     if n.eq_ignore_ascii_case(b"content-type") {
                         bail_if!(has_ct, ME::InvalidField);
@@ -2069,7 +2082,6 @@ impl MultipartEncoder {
     #[inline(never)]
     fn emit_form_part_fast_dyn(&mut self, name: &[u8], filename: Option<&[u8]>, utf8_ext: bool, content_type: Option<&[u8]>, out: &mut dyn ByteSink) -> Result<usize, ME> {
         bail_if!(self.is_finished(), ME::AlreadyFinished);
-        bail_if!(content_type.is_some_and(|ct| ct.is_empty() || !value_control_free(ct)), ME::InvalidField);
         let (fn_pre, fn_val, fn_ext_pre, fn_ext_val, fn_suf) = match (filename, utf8_ext) {
             (Some(f), true) => (b"; filename=\"".as_slice(), f, b"\"; filename*=UTF-8''".as_slice(), f, b"".as_slice()),
             (Some(f), false) => (b"; filename=\"".as_slice(), f, b"".as_slice(), b"".as_slice(), b"\"".as_slice()),
@@ -2083,13 +2095,13 @@ impl MultipartEncoder {
         self.commit_part(n)
     }
     #[inline]
-    pub(crate) fn start_form_part_checked_kv<'a>(
+    pub(crate) fn start_form_part_checked_kv<'a, const CHARGE_SYNTH: bool>(
         &mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut dyn ByteSink,
-        check: impl FnMut(&[u8], &[u8], Option<bool>, bool) -> Result<(), ME>,
+        mut check: impl FnMut(&[u8], usize, Option<bool>, bool) -> Result<(), ME>,
     ) -> Result<usize, ME> {
         let mut extra = extra_headers.into_iter();
         if let Some(first) = extra.next() {
-            return self.emit_form_part_kv(content_type, core::iter::once(first).chain(extra), out, check, |b| {
+            return self.emit_form_part_kv::<CHARGE_SYNTH>(content_type, core::iter::once(first).chain(extra), out, check, |b| {
                 bail_if!(!is_safe_quoted_param(name) || filename.is_some_and(|f| !is_safe_quoted_param(f)), ME::InvalidField);
                 b.put(&[name, b"\""])?;
                 if let Some(f) = filename {
@@ -2100,6 +2112,17 @@ impl MultipartEncoder {
             });
         }
         bail_if!(!is_safe_quoted_param(name) || filename.is_some_and(|f| !is_safe_quoted_param(f)), ME::InvalidField);
+        bail_if!(content_type.is_some_and(|ct| ct.is_empty() || !value_control_free(ct)), ME::InvalidField);
+        if CHARGE_SYNTH {
+            let mut cd_len = 18usize.saturating_add(name.len());
+            if let Some(f) = filename {
+                cd_len = cd_len.saturating_add(13).saturating_add(f.len());
+            }
+            check(b"Content-Disposition", cd_len, Some(false), true)?;
+            if let Some(ct) = content_type {
+                check(b"Content-Type", ct.len(), Some(false), true)?;
+            }
+        }
         self.emit_form_part_fast_dyn(name, filename, false, content_type, out)
     }
     #[doc(hidden)]
@@ -2107,7 +2130,7 @@ impl MultipartEncoder {
     pub fn start_form_part_checked<'a, S: ByteSink + ?Sized>(
         &mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S, check: impl FnMut(&[u8], bool, bool) -> Result<(), ME>,
     ) -> Result<usize, ME> {
-        self.start_form_part_checked_kv(name, filename, content_type, extra_headers, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out), Self::adapt_checked(check))
+        self.start_form_part_checked_kv::<false>(name, filename, content_type, extra_headers, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out), Self::adapt_checked(check))
     }
     #[inline]
     fn write_utf8_filename_params(fb: &[u8], pref: usize, b: &mut BatchSink<'_>) -> Result<(), ME> {
@@ -2154,9 +2177,9 @@ impl MultipartEncoder {
         pref
     }
     #[inline]
-    pub(crate) fn start_form_part_utf8_checked_kv<'a>(
+    pub(crate) fn start_form_part_utf8_checked_kv<'a, const CHARGE_SYNTH: bool>(
         &mut self, name: &[u8], filename_utf8: Option<&str>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut dyn ByteSink,
-        check: impl FnMut(&[u8], &[u8], Option<bool>, bool) -> Result<(), ME>,
+        mut check: impl FnMut(&[u8], usize, Option<bool>, bool) -> Result<(), ME>,
     ) -> Result<usize, ME> {
         let mut extra = extra_headers.into_iter();
         let first_extra = extra.next();
@@ -2164,13 +2187,21 @@ impl MultipartEncoder {
             if let Some(fb) = filename_utf8.map(str::as_bytes) {
                 if Self::attr_char_prefix(fb) == fb.len() {
                     bail_if!(!is_safe_quoted_param(name), ME::InvalidField);
+                    bail_if!(content_type.is_some_and(|ct| ct.is_empty() || !value_control_free(ct)), ME::InvalidField);
+                    if CHARGE_SYNTH {
+                        let cd_len = 18usize.saturating_add(name.len()).saturating_add(32).saturating_add(fb.len().saturating_mul(2));
+                        check(b"Content-Disposition", cd_len, Some(false), true)?;
+                        if let Some(ct) = content_type {
+                            check(b"Content-Type", ct.len(), Some(false), true)?;
+                        }
+                    }
                     return self.emit_form_part_fast_dyn(name, Some(fb), true, content_type, out);
                 }
             } else {
-                return self.start_form_part_checked_kv(name, None, content_type, core::iter::empty(), out, check);
+                return self.start_form_part_checked_kv::<CHARGE_SYNTH>(name, None, content_type, core::iter::empty(), out, check);
             }
         }
-        self.emit_form_part_kv(content_type, first_extra.into_iter().chain(extra), out, check, |b| {
+        self.emit_form_part_kv::<CHARGE_SYNTH>(content_type, first_extra.into_iter().chain(extra), out, check, |b| {
             bail_if!(!is_safe_quoted_param(name), ME::InvalidField);
             b.put(&[name, b"\""])?;
             if let Some(fb) = filename_utf8.map(str::as_bytes) {
@@ -2185,7 +2216,7 @@ impl MultipartEncoder {
         &mut self, name: &[u8], filename_utf8: Option<&str>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S,
         check: impl FnMut(&[u8], bool, bool) -> Result<(), ME>,
     ) -> Result<usize, ME> {
-        self.start_form_part_utf8_checked_kv(name, filename_utf8, content_type, extra_headers, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out), Self::adapt_checked(check))
+        self.start_form_part_utf8_checked_kv::<false>(name, filename_utf8, content_type, extra_headers, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out), Self::adapt_checked(check))
     }
     #[doc = "Starts a new generic multipart part with validated `headers`, returning wire bytes written."]
     #[inline(always)]
@@ -2197,19 +2228,18 @@ impl MultipartEncoder {
     pub fn start_form_part<'a, S: ByteSink + ?Sized>(
         &mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S,
     ) -> Result<usize, ME> {
-        self.start_form_part_checked_kv(name, filename, content_type, extra_headers, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out), Self::ctl_only_kv)
+        self.start_form_part_checked_kv::<false>(name, filename, content_type, extra_headers, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out), Self::ctl_only_kv)
     }
     #[doc = "Starts a `multipart/form-data` part emitting an RFC 8187 `filename*=UTF-8''...` parameter (plus safe ASCII fallback `filename`)."]
     #[inline(always)]
     pub fn start_form_part_utf8<'a, S: ByteSink + ?Sized>(
         &mut self, name: &[u8], filename_utf8: Option<&str>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S,
     ) -> Result<usize, ME> {
-        self.start_form_part_utf8_checked_kv(name, filename_utf8, content_type, extra_headers, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out), Self::ctl_only_kv)
+        self.start_form_part_utf8_checked_kv::<false>(name, filename_utf8, content_type, extra_headers, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out), Self::ctl_only_kv)
     }
     #[inline(never)]
-    fn start_byterange_part_dyn(&mut self, content_type: &[u8], start: u64, end: u64, total: u64, out: &mut dyn ByteSink) -> Result<usize, ME> {
+    pub(crate) fn start_byterange_part_inner_dyn(&mut self, content_type: &[u8], start: u64, end: u64, total: u64, out: &mut dyn ByteSink, mut check: Option<HeaderCheck<'_>>) -> Result<usize, ME> {
         bail_if!(self.is_finished(), ME::AlreadyFinished);
-        bail_if!(start > end || end >= total, ME::InvalidRange);
         bail_if!(content_type.is_empty() || !value_control_free(content_type), ME::InvalidField);
         let (mut tail, mut p) = ([0u8; 66], 0usize);
         p += write_u64_slice(start, &mut tail[p..]).unwrap_or(0);
@@ -2219,6 +2249,10 @@ impl MultipartEncoder {
         tail[p] = b'/';
         p += 1;
         p += write_u64_slice(total, &mut tail[p..]).unwrap_or(0);
+        if let Some(chk) = check.as_mut() {
+            chk(b"Content-Type", content_type.len(), Some(false), true)?;
+            chk(b"Content-Range", 6usize.saturating_add(p), Some(false), true)?;
+        }
         copy_at(&mut tail, &mut p, b"\r\n\r\n");
         let n = write_segments_dyn(out, &[self.delim_prefix(), self.boundary(), b"\r\nContent-Type: ", content_type, b"\r\nContent-Range: bytes ", &tail[..p]])?;
         self.commit_part(n)
@@ -2226,7 +2260,8 @@ impl MultipartEncoder {
     #[doc = "Starts a `multipart/byteranges` part with `Content-Type` and `Content-Range: bytes start-end/total`."]
     #[inline(always)]
     pub fn start_byterange_part<S: ByteSink + ?Sized>(&mut self, content_type: &[u8], start: u64, end: u64, total: u64, out: &mut S) -> Result<usize, ME> {
-        self.start_byterange_part_dyn(content_type, start, end, total, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
+        bail_if!(start > end || end >= total, ME::InvalidRange);
+        self.start_byterange_part_inner_dyn(content_type, start, end, total, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out), None)
     }
     #[doc = "Writes part payload bytes directly into `out`."]
     #[inline]
@@ -2266,14 +2301,15 @@ impl MultipartEncoder {
     #[inline]
     fn start_form_part_escaped_checked_kv<'a>(
         &mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut dyn ByteSink,
-        check: impl FnMut(&[u8], &[u8], Option<bool>, bool) -> Result<(), ME>,
+        check: impl FnMut(&[u8], usize, Option<bool>, bool) -> Result<(), ME>,
     ) -> Result<usize, ME> {
         let mut extra = extra_headers.into_iter();
         let first_extra = extra.next();
         if first_extra.is_none() && is_safe_quoted_param(name) && filename.is_none_or(is_safe_quoted_param) {
+            bail_if!(content_type.is_some_and(|ct| ct.is_empty() || !value_control_free(ct)), ME::InvalidField);
             return self.emit_form_part_fast_dyn(name, filename, false, content_type, out);
         }
-        self.emit_form_part_kv(content_type, first_extra.into_iter().chain(extra), out, check, |b| {
+        self.emit_form_part_kv::<false>(content_type, first_extra.into_iter().chain(extra), out, check, |b| {
             push_escaped_quoted(name, b)?;
             b.push(b"\"")?;
             if let Some(f) = filename {
@@ -3439,45 +3475,6 @@ mod body_builder {
         Raw,
     }
 
-    impl PartHeaderSpec<'_> {
-        /// Validates synthesized form header inputs and returns exact wire value lengths
-        /// `(content_disposition_val_len, optional_content_type_val_len)`, or `None` for `Raw`.
-        #[doc(hidden)]
-        #[inline]
-        pub fn synthesized_header_lens(&self) -> Result<Option<(usize, Option<usize>)>, ME> {
-            match *self {
-                Self::Form { name, filename, content_type } => {
-                    super::bail_if!(!super::is_safe_quoted_param(name) || filename.is_some_and(|f| !super::is_safe_quoted_param(f)), ME::InvalidField);
-                    super::bail_if!(content_type.is_some_and(|ct| ct.is_empty() || !super::value_control_free(ct)), ME::InvalidField);
-                    let mut cd_len = 18usize.saturating_add(name.len());
-                    if let Some(f) = filename {
-                        cd_len = cd_len.saturating_add(13).saturating_add(f.len());
-                    }
-                    Ok(Some((cd_len, content_type.map(<[u8]>::len))))
-                }
-                Self::FormUtf8 { name, filename_utf8, content_type } => {
-                    super::bail_if!(!super::is_safe_quoted_param(name), ME::InvalidField);
-                    super::bail_if!(content_type.is_some_and(|ct| ct.is_empty() || !super::value_control_free(ct)), ME::InvalidField);
-                    let mut cd_len = 18usize.saturating_add(name.len());
-                    if let Some(fb) = filename_utf8.map(str::as_bytes) {
-                        let mut ext_len = 0usize;
-                        for &c in fb {
-                            if super::is_attr_char(c) {
-                                ext_len = ext_len.saturating_add(1);
-                            } else {
-                                super::bail_if!(super::is_strict_ctl(c), ME::InvalidField);
-                                ext_len = ext_len.saturating_add(3);
-                            }
-                        }
-                        cd_len = cd_len.saturating_add(32).saturating_add(fb.len()).saturating_add(ext_len);
-                    }
-                    Ok(Some((cd_len, content_type.map(<[u8]>::len))))
-                }
-                Self::Raw => Ok(None),
-            }
-        }
-    }
-
     /// Pull-based streaming multipart [`Body`] builder supporting both `multipart/form-data` and `multipart/byteranges`.
     ///
     /// Computes an exact [`SizeHint`] whenever all parts have known sizes (including in-memory fields/files and sized streaming parts).
@@ -3497,16 +3494,18 @@ mod body_builder {
 
     #[inline]
     fn with_tail_buf<E, R>(items: &mut VecDeque<QueueItem<E>>, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
-        let mut buf = match items.pop_back() {
-            Some(QueueItem::Bytes(b)) => b,
+        let (mut buf, existed) = match items.pop_back() {
+            Some(QueueItem::Bytes(b)) => (b, true),
             Some(other) => {
                 items.push_back(other);
-                Vec::new()
+                (Vec::new(), false)
             }
-            None => Vec::new(),
+            None => (Vec::new(), false),
         };
         let r = f(&mut buf);
-        items.push_back(QueueItem::Bytes(buf));
+        if existed || !buf.is_empty() {
+            items.push_back(QueueItem::Bytes(buf));
+        }
         r
     }
 
@@ -3574,26 +3573,12 @@ mod body_builder {
             Ok(())
         }
 
-        /// Internal form-data kind check shared with `marbhttp-body-secure`.
-        #[doc(hidden)]
-        #[inline(always)]
-        pub fn check_form_data(&self) -> Result<(), ME> {
-            self.require_form_data()
-        }
-
         #[inline(always)]
         fn check_byterange(&self, start: u64, end: u64, total: u64) -> Result<u64, ME> {
             if self.kind != MultipartKind::ByteRanges || start > end || end >= total {
                 return Err(ME::InvalidRange);
             }
             Ok(end - start + 1)
-        }
-
-        /// Internal byterange kind and range check shared with `marbhttp-body-secure`.
-        #[doc(hidden)]
-        #[inline(always)]
-        pub fn check_byterange_range(&self, start: u64, end: u64, total: u64) -> Result<u64, ME> {
-            self.check_byterange(start, end, total)
         }
 
         #[inline]
@@ -3629,32 +3614,30 @@ mod body_builder {
         }
 
         #[inline]
-        fn write_part_header_checked<'a, 'b>(
-            enc: &mut MultipartEncoder, spec: PartHeaderSpec<'a>, headers: impl IntoIterator<Item = (&'b [u8], &'b [u8])>, buf: &mut Vec<u8>, check: impl FnMut(&[u8], &[u8], Option<bool>, bool) -> Result<(), ME>,
+        fn write_part_header_checked<'a, 'b, const CHARGE_SYNTH: bool>(
+            enc: &mut MultipartEncoder, spec: PartHeaderSpec<'a>, headers: impl IntoIterator<Item = (&'b [u8], &'b [u8])>, buf: &mut Vec<u8>, check: impl FnMut(&[u8], usize, Option<bool>, bool) -> Result<(), ME>,
         ) -> Result<usize, ME> {
             let mut sink = marbhttp_header_secure::binary_http::as_dyn_sink(buf);
             match spec {
-                PartHeaderSpec::Form { name, filename, content_type } => enc.start_form_part_checked_kv(name, filename, content_type, headers, &mut sink, check),
-                PartHeaderSpec::FormUtf8 { name, filename_utf8, content_type } => enc.start_form_part_utf8_checked_kv(name, filename_utf8, content_type, headers, &mut sink, check),
+                PartHeaderSpec::Form { name, filename, content_type } => enc.start_form_part_checked_kv::<CHARGE_SYNTH>(name, filename, content_type, headers, &mut sink, check),
+                PartHeaderSpec::FormUtf8 { name, filename_utf8, content_type } => enc.start_form_part_utf8_checked_kv::<CHARGE_SYNTH>(name, filename_utf8, content_type, headers, &mut sink, check),
                 PartHeaderSpec::Raw => enc.start_part_checked_kv(headers, &mut sink, check),
             }
         }
 
-        #[doc(hidden)]
         #[inline]
-        pub fn push_part_bytes_checked<'a, 'b>(
-            &mut self, spec: PartHeaderSpec<'a>, headers: impl IntoIterator<Item = (&'b [u8], &'b [u8])>, data: Vec<u8>, check: impl FnMut(&[u8], &[u8], Option<bool>, bool) -> Result<(), ME>,
+        fn push_part_bytes_inner<'a, 'b, const CHARGE_SYNTH: bool>(
+            &mut self, spec: PartHeaderSpec<'a>, headers: impl IntoIterator<Item = (&'b [u8], &'b [u8])>, data: Vec<u8>, check: impl FnMut(&[u8], usize, Option<bool>, bool) -> Result<(), ME>,
         ) -> Result<(), ME> {
             if !matches!(spec, PartHeaderSpec::Raw) {
                 self.require_form_data()?;
             }
-            self.push_in_memory(data, |enc, buf| Self::write_part_header_checked(enc, spec, headers, buf, check))
+            self.push_in_memory(data, |enc, buf| Self::write_part_header_checked::<CHARGE_SYNTH>(enc, spec, headers, buf, check))
         }
 
-        #[doc(hidden)]
         #[inline]
-        pub fn push_part_stream_checked<'a, 'b, B>(
-            &mut self, spec: PartHeaderSpec<'a>, headers: impl IntoIterator<Item = (&'b [u8], &'b [u8])>, body: B, check: impl FnMut(&[u8], &[u8], Option<bool>, bool) -> Result<(), ME>,
+        fn push_part_stream_inner<'a, 'b, B, const CHARGE_SYNTH: bool>(
+            &mut self, spec: PartHeaderSpec<'a>, headers: impl IntoIterator<Item = (&'b [u8], &'b [u8])>, body: B, check: impl FnMut(&[u8], usize, Option<bool>, bool) -> Result<(), ME>,
         ) -> Result<(), ME>
         where
             B: Body<Error = E> + Send + 'static,
@@ -3663,7 +3646,52 @@ mod body_builder {
             if !matches!(spec, PartHeaderSpec::Raw) {
                 self.require_form_data()?;
             }
-            self.push_stream(body, |enc, buf| Self::write_part_header_checked(enc, spec, headers, buf, check))
+            self.push_stream(body, |enc, buf| Self::write_part_header_checked::<CHARGE_SYNTH>(enc, spec, headers, buf, check))
+        }
+
+        #[doc(hidden)]
+        #[inline]
+        pub fn push_part_bytes_checked<'a, 'b>(
+            &mut self, spec: PartHeaderSpec<'a>, headers: impl IntoIterator<Item = (&'b [u8], &'b [u8])>, data: Vec<u8>, check: impl FnMut(&[u8], usize, Option<bool>, bool) -> Result<(), ME>,
+        ) -> Result<(), ME> {
+            self.push_part_bytes_inner::<true>(spec, headers, data, check)
+        }
+
+        #[doc(hidden)]
+        #[inline]
+        pub fn push_part_stream_checked<'a, 'b, B>(
+            &mut self, spec: PartHeaderSpec<'a>, headers: impl IntoIterator<Item = (&'b [u8], &'b [u8])>, body: B, check: impl FnMut(&[u8], usize, Option<bool>, bool) -> Result<(), ME>,
+        ) -> Result<(), ME>
+        where
+            B: Body<Error = E> + Send + 'static,
+            B::Data: Into<Vec<u8>>,
+        {
+            self.push_part_stream_inner::<B, true>(spec, headers, body, check)
+        }
+
+        #[doc(hidden)]
+        #[inline]
+        pub fn push_byterange_bytes_checked(&mut self, content_type: &[u8], start: u64, end: u64, total: u64, data: Vec<u8>, mut check: impl FnMut(&[u8], usize, Option<bool>, bool) -> Result<(), ME>) -> Result<(), ME> {
+            let expected = self.check_byterange(start, end, total)?;
+            if (data.len() as u64) != expected {
+                return Err(ME::InvalidRange);
+            }
+            self.push_in_memory(data, |enc, buf| enc.start_byterange_part_inner_dyn(content_type, start, end, total, &mut marbhttp_header_secure::binary_http::as_dyn_sink(buf), Some(&mut check)))
+        }
+
+        #[doc(hidden)]
+        #[inline]
+        pub fn push_byterange_stream_checked<B>(&mut self, content_type: &[u8], start: u64, end: u64, total: u64, body: B, mut check: impl FnMut(&[u8], usize, Option<bool>, bool) -> Result<(), ME>) -> Result<(), ME>
+        where
+            B: Body<Error = E> + Send + 'static,
+            B::Data: Into<Vec<u8>>,
+        {
+            let expected = self.check_byterange(start, end, total)?;
+            let hint = body.size_hint();
+            if hint.lower() > expected || hint.upper().is_some_and(|u| u < expected) {
+                return Err(ME::InvalidRange);
+            }
+            self.push_stream(body, |enc, buf| enc.start_byterange_part_inner_dyn(content_type, start, end, total, &mut marbhttp_header_secure::binary_http::as_dyn_sink(buf), Some(&mut check)))
         }
 
         /// Adds an in-memory `multipart/form-data` field part (`name` and `value`).
@@ -3673,7 +3701,7 @@ mod body_builder {
 
         /// Adds an in-memory `multipart/form-data` field part with additional per-part headers.
         pub fn field_with_headers<'a>(mut self, name: &[u8], value: impl Into<Vec<u8>>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>) -> Result<Self, ME> {
-            self.push_part_bytes_checked(PartHeaderSpec::Form { name, filename: None, content_type: None }, extra_headers, value.into(), MultipartEncoder::ctl_only_kv)?;
+            self.push_part_bytes_inner::<false>(PartHeaderSpec::Form { name, filename: None, content_type: None }, extra_headers, value.into(), MultipartEncoder::ctl_only_kv)?;
             Ok(self)
         }
 
@@ -3684,7 +3712,7 @@ mod body_builder {
 
         /// Adds an in-memory `multipart/form-data` file part with ASCII `filename`, optional `content_type`, and additional per-part headers.
         pub fn file_with_headers<'a>(mut self, name: &[u8], filename: &[u8], content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, data: impl Into<Vec<u8>>) -> Result<Self, ME> {
-            self.push_part_bytes_checked(PartHeaderSpec::Form { name, filename: Some(filename), content_type }, extra_headers, data.into(), MultipartEncoder::ctl_only_kv)?;
+            self.push_part_bytes_inner::<false>(PartHeaderSpec::Form { name, filename: Some(filename), content_type }, extra_headers, data.into(), MultipartEncoder::ctl_only_kv)?;
             Ok(self)
         }
 
@@ -3697,7 +3725,7 @@ mod body_builder {
         pub fn file_utf8_with_headers<'a>(
             mut self, name: &[u8], filename_utf8: &str, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, data: impl Into<Vec<u8>>,
         ) -> Result<Self, ME> {
-            self.push_part_bytes_checked(PartHeaderSpec::FormUtf8 { name, filename_utf8: Some(filename_utf8), content_type }, extra_headers, data.into(), MultipartEncoder::ctl_only_kv)?;
+            self.push_part_bytes_inner::<false>(PartHeaderSpec::FormUtf8 { name, filename_utf8: Some(filename_utf8), content_type }, extra_headers, data.into(), MultipartEncoder::ctl_only_kv)?;
             Ok(self)
         }
 
@@ -3716,7 +3744,7 @@ mod body_builder {
             B: Body<Error = E> + Send + 'static,
             B::Data: Into<Vec<u8>>,
         {
-            self.push_part_stream_checked(PartHeaderSpec::Form { name, filename, content_type }, extra_headers, body, MultipartEncoder::ctl_only_kv)?;
+            self.push_part_stream_inner::<B, false>(PartHeaderSpec::Form { name, filename, content_type }, extra_headers, body, MultipartEncoder::ctl_only_kv)?;
             Ok(self)
         }
 
@@ -3737,13 +3765,13 @@ mod body_builder {
             B: Body<Error = E> + Send + 'static,
             B::Data: Into<Vec<u8>>,
         {
-            self.push_part_stream_checked(PartHeaderSpec::FormUtf8 { name, filename_utf8, content_type }, extra_headers, body, MultipartEncoder::ctl_only_kv)?;
+            self.push_part_stream_inner::<B, false>(PartHeaderSpec::FormUtf8 { name, filename_utf8, content_type }, extra_headers, body, MultipartEncoder::ctl_only_kv)?;
             Ok(self)
         }
 
         /// Adds a generic in-memory multipart part with caller-specified `headers` and payload `data`.
         pub fn part_with_headers<'a>(mut self, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, data: impl Into<Vec<u8>>) -> Result<Self, ME> {
-            self.push_part_bytes_checked(PartHeaderSpec::Raw, headers, data.into(), MultipartEncoder::ctl_only_kv)?;
+            self.push_part_bytes_inner::<false>(PartHeaderSpec::Raw, headers, data.into(), MultipartEncoder::ctl_only_kv)?;
             Ok(self)
         }
 
@@ -3753,7 +3781,7 @@ mod body_builder {
             B: Body<Error = E> + Send + 'static,
             B::Data: Into<Vec<u8>>,
         {
-            self.push_part_stream_checked(PartHeaderSpec::Raw, headers, body, MultipartEncoder::ctl_only_kv)?;
+            self.push_part_stream_inner::<B, false>(PartHeaderSpec::Raw, headers, body, MultipartEncoder::ctl_only_kv)?;
             Ok(self)
         }
 
@@ -3764,7 +3792,7 @@ mod body_builder {
             if (data.len() as u64) != expected {
                 return Err(ME::InvalidRange);
             }
-            self.push_in_memory(data, |enc, buf| enc.start_byterange_part(content_type, start, end, total, buf))?;
+            self.push_in_memory(data, |enc, buf| enc.start_byterange_part_inner_dyn(content_type, start, end, total, &mut marbhttp_header_secure::binary_http::as_dyn_sink(buf), None))?;
             Ok(self)
         }
 
@@ -3779,7 +3807,7 @@ mod body_builder {
             if hint.lower() > expected || hint.upper().is_some_and(|u| u < expected) {
                 return Err(ME::InvalidRange);
             }
-            self.push_stream(body, |enc, buf| enc.start_byterange_part(content_type, start, end, total, buf))?;
+            self.push_stream(body, |enc, buf| enc.start_byterange_part_inner_dyn(content_type, start, end, total, &mut marbhttp_header_secure::binary_http::as_dyn_sink(buf), None))?;
             Ok(self)
         }
 
