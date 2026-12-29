@@ -11,7 +11,7 @@
 
 pub use marbhttp_body::multipart::{
     byteranges_wire_len, decode_rfc8187_utf8, extract_multipart_boundary, parse_content_disposition, unescape_quoted_string, validate_boundary, ContentDisposition, ContentRange, FieldRule, FormPartSpec, MultipartConfig,
-    MultipartError, MultipartFieldRules, MultipartPolicy, MultipartRuleMatcher, MultipartStep, MultipartStreamDecoder, MultipartStreamEncoder, MAX_BOUNDARY_LEN,
+    MultipartError, MultipartFieldRules, MultipartPolicy, MultipartRuleMatcher, MultipartRuleSession, MultipartStep, MultipartStreamDecoder, MultipartStreamEncoder, MAX_BOUNDARY_LEN,
 };
 #[cfg(feature = "alloc")]
 pub use marbhttp_body::multipart::{collect_multipart_bounded, collect_multipart_bounded_with_rules, CollectedPart, MultipartBody, MultipartConstraints};

@@ -381,3 +381,52 @@ fn std_secure_multipart_reader_writer_random_boundary_and_constraints() {
     let tight_w = SecureMultipartEncoder::with_random_boundary(tight_cfg).into_writer(Vec::new());
     assert!(tight_w.content_type().is_empty() && matches!(tight_w.finish(), Err(MultipartWriteError::Multipart(MultipartError::InvalidBoundary))));
 }
+
+#[test]
+fn secure_multipart_rule_session_and_many_rules_enforcement() {
+    use marbhttp_body_secure::multipart::MultipartRuleSession;
+    let cfg = SecureMultipartConfig::new();
+    let names: Vec<Vec<u8>> = (0..16).map(|i| format!("sec_field_{i}").into_bytes()).collect();
+    let rule_list: Vec<FieldRule<'_>> = names.iter().map(|n| FieldRule::new(n.as_slice()).with_max_body(12)).collect();
+    let rules = MultipartFieldRules::allowlist(&rule_list);
+
+    let wire = enc_one(b"sec-sess", cfg, |e, s| {
+        e.start_form_part(b"sec_field_0", None, Some(b"text/plain"), [], s)?;
+        e.write_body(b"ok-1", s)?;
+        e.start_form_part(b"sec_field_15", None, Some(b"text/plain"), [], s)?;
+        e.write_body(b"ok-2", s).map(|_| ())
+    });
+
+    let mut dec = sec_dec(b"sec-sess", cfg);
+    let mut sess: MultipartRuleSession<'_, '_, SecureMultipartConfig> = dec.rule_session(&rules);
+    let mut pos = 0usize;
+    while pos < wire.len() {
+        match sess.step(&wire[pos..]).unwrap() {
+            MultipartStep::Done { consumed } => {
+                pos += consumed;
+                if consumed == 0 || pos >= wire.len() {
+                    break;
+                }
+            }
+            MultipartStep::PartStart { consumed }
+            | MultipartStep::Header { consumed, .. }
+            | MultipartStep::HeadersEnd { consumed }
+            | MultipartStep::Body { consumed, .. }
+            | MultipartStep::PartEnd { consumed }
+            | MultipartStep::Incomplete { consumed } => {
+                pos += consumed;
+            }
+        }
+    }
+    sess.finish_eof().unwrap();
+    assert_eq!((sess.part_count(), sess.total_body_bytes(), sess.is_done()), (2, 8, true));
+
+    #[cfg(feature = "alloc")]
+    {
+        use marbhttp_body_secure::multipart::collect_multipart_bounded_with_rules;
+        let parts = collect_multipart_bounded_with_rules(&mut sec_dec(b"sec-sess", cfg), &wire, 64, &rules).unwrap();
+        assert_eq!((parts.len(), parts[0].name_str(), parts[1].name_str()), (2, Some("sec_field_0"), Some("sec_field_15")));
+        let forbidden = b"--sec-sess\r\nContent-Disposition: form-data; name=\"sec_field_0\"\r\nX_Bad: 1\r\n\r\nhi\r\n--sec-sess--\r\n";
+        assert_eq!(collect_multipart_bounded_with_rules(&mut sec_dec(b"sec-sess", cfg), forbidden, 64, &rules), Err(MultipartError::ForbiddenHeader));
+    }
+}

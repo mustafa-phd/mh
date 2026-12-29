@@ -306,8 +306,8 @@ impl<C: StreamCodec> StreamCodec for BoundedDecoder<C> {
     }
 }
 
-static CRC32_TABLES: [[u32; 256]; 8] = {
-    let mut tables = [[0u32; 256]; 8];
+static CRC32_TABLES: [[u32; 256]; 4] = {
+    let mut tables = [[0u32; 256]; 4];
     let mut i = 0usize;
     while i < 256 {
         let mut c = i as u32;
@@ -320,7 +320,7 @@ static CRC32_TABLES: [[u32; 256]; 8] = {
         i += 1;
     }
     let mut t = 1usize;
-    while t < 8 {
+    while t < 4 {
         let mut j = 0usize;
         while j < 256 {
             let prev = tables[t - 1][j];
@@ -332,18 +332,89 @@ static CRC32_TABLES: [[u32; 256]; 8] = {
     tables
 };
 
-/// Updates a running ISO 3309 / RFC 1952 IEEE CRC-32 checksum (pass `0` initially) using slice-by-8 table lookup.
+const fn gf2_matrix_times_const(mat: &[u32; 32], mut vec: u32) -> u32 {
+    let mut sum = 0u32;
+    let mut i = 0usize;
+    while vec != 0 {
+        if (vec & 1) != 0 {
+            sum ^= mat[i];
+        }
+        vec >>= 1;
+        i += 1;
+    }
+    sum
+}
+
+const fn gf2_matrix_square(mat: &[u32; 32]) -> [u32; 32] {
+    let mut out = [0u32; 32];
+    let mut n = 0usize;
+    while n < 32 {
+        out[n] = gf2_matrix_times_const(mat, mat[n]);
+        n += 1;
+    }
+    out
+}
+
+static CRC32_COMBINE_512: [u32; 32] = {
+    let mut m = [0u32; 32];
+    m[0] = 0xEDB8_8320;
+    let mut row = 1u32;
+    let mut i = 1usize;
+    while i < 32 {
+        m[i] = row;
+        row <<= 1;
+        i += 1;
+    }
+    // 3 squares -> 8 bits (1 byte); 9 more squares -> 512 bytes (2^12 bits).
+    let mut s = 0usize;
+    while s < 12 {
+        m = gf2_matrix_square(&m);
+        s += 1;
+    }
+    m
+};
+
+#[inline(always)]
+fn crc32_fold_512(mut vec: u32) -> u32 {
+    let mut sum = 0u32;
+    while vec != 0 {
+        let tz = vec.trailing_zeros() as usize;
+        sum ^= CRC32_COMBINE_512[tz];
+        vec &= vec - 1;
+    }
+    sum
+}
+
+#[inline(always)]
+fn crc32_step4(c: u32, ch: [u8; 4]) -> u32 {
+    let w = c ^ u32::from_le_bytes(ch);
+    CRC32_TABLES[3][(w & 0xFF) as usize] ^ CRC32_TABLES[2][((w >> 8) & 0xFF) as usize] ^ CRC32_TABLES[1][((w >> 16) & 0xFF) as usize] ^ CRC32_TABLES[0][(w >> 24) as usize]
+}
+
+/// Updates a running ISO 3309 / RFC 1952 IEEE CRC-32 checksum (pass `0` initially) using 4-way parallel slice-by-4 lookup with GF(2) folding.
 #[inline]
 pub fn crc32_update(crc: u32, data: &[u8]) -> u32 {
     let mut c = !crc;
-    let (chunks8, rem) = data.as_chunks::<8>();
-    for ch in chunks8 {
-        let lo = c ^ u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
-        let hi = u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]);
-        c = (CRC32_TABLES[7][(lo & 0xFF) as usize] ^ CRC32_TABLES[6][((lo >> 8) & 0xFF) as usize] ^ CRC32_TABLES[5][((lo >> 16) & 0xFF) as usize] ^ CRC32_TABLES[4][(lo >> 24) as usize])
-            ^ (CRC32_TABLES[3][(hi & 0xFF) as usize] ^ CRC32_TABLES[2][((hi >> 8) & 0xFF) as usize] ^ CRC32_TABLES[1][((hi >> 16) & 0xFF) as usize] ^ CRC32_TABLES[0][(hi >> 24) as usize]);
+    let (blocks, rem) = data.as_chunks::<2048>();
+    for blk in blocks {
+        let (w0, _) = blk[..512].as_chunks::<4>();
+        let (w1, _) = blk[512..1024].as_chunks::<4>();
+        let (w2, _) = blk[1024..1536].as_chunks::<4>();
+        let (w3, _) = blk[1536..2048].as_chunks::<4>();
+        let (mut c0, mut c1, mut c2, mut c3) = (c, 0u32, 0u32, 0u32);
+        for (((&a, &b), &d), &e) in w0.iter().zip(w1).zip(w2).zip(w3) {
+            c0 = crc32_step4(c0, a);
+            c1 = crc32_step4(c1, b);
+            c2 = crc32_step4(c2, d);
+            c3 = crc32_step4(c3, e);
+        }
+        c = crc32_fold_512(crc32_fold_512(crc32_fold_512(c0) ^ c1) ^ c2) ^ c3;
     }
-    for &b in rem {
+    let (chunks4, tail) = rem.as_chunks::<4>();
+    for &ch in chunks4 {
+        c = crc32_step4(c, ch);
+    }
+    for &b in tail {
         c = CRC32_TABLES[0][((c ^ u32::from(b)) & 0xFF) as usize] ^ (c >> 8);
     }
     !c
@@ -515,7 +586,7 @@ mod inflate {
 
     #[derive(Clone, Debug)]
     struct HuffTable {
-        fast: [u16; FAST_SIZE],
+        fast: Box<[u16; FAST_SIZE]>,
         counts: [u16; 16],
         first_code: [u16; 16],
         first_sym: [u16; 16],
@@ -524,8 +595,15 @@ mod inflate {
     }
 
     impl HuffTable {
+        fn alloc_fast_table() -> Box<[u16; FAST_SIZE]> {
+            match alloc::vec![0u16; FAST_SIZE].into_boxed_slice().try_into() {
+                Ok(b) => b,
+                Err(_) => unreachable!(),
+            }
+        }
+
         fn empty() -> Self {
-            Self { fast: [0; FAST_SIZE], counts: [0; 16], first_code: [0; 16], first_sym: [0; 16], syms: Vec::new(), max_bits: 0 }
+            Self { fast: Self::alloc_fast_table(), counts: [0; 16], first_code: [0; 16], first_sym: [0; 16], syms: Vec::new(), max_bits: 0 }
         }
 
         #[inline(always)]
@@ -691,9 +769,14 @@ mod inflate {
             }
         }
 
-        #[inline(always)]
+        #[cold]
+        #[inline(never)]
+        fn alloc_dyn_tables() -> Box<DynTables> {
+            Box::new(DynTables::new())
+        }
+
         fn ensure_dyn_tables(&mut self) -> &mut DynTables {
-            self.dyn_tables.get_or_insert_with(|| Box::new(DynTables::new()))
+            self.dyn_tables.get_or_insert_with(Self::alloc_dyn_tables)
         }
 
         #[inline(always)]
@@ -2858,7 +2941,10 @@ mod deflate {
         fn ensure_lz77_tables(&mut self, est_out: usize) {
             if self.win.is_empty() {
                 self.win = vec![0u8; 2 * WIN_SIZE];
-                self.tables = vec![0u16; TABLES_LEN];
+                if self.tables.len() < TABLES_LEN {
+                    self.tables.resize(TABLES_LEN, 0);
+                }
+                self.tables[..HASH_SIZE].fill(0);
                 self.freqs = Some(Box::new(BlockFreqsBuf::new()));
                 self.out_buf.reserve(est_out.clamp(256, 8192));
             }
@@ -3126,8 +3212,12 @@ mod deflate {
                 max_insert: self.level.max_insert(),
             };
             let tok_cap = end.min(TOK_CAP) + 2;
-            let mut tables = vec![0u16; hash_size + prev_len + tok_cap];
-            let (head, rest) = tables.split_at_mut(hash_size);
+            let needed = hash_size + prev_len + tok_cap;
+            if self.tables.len() < needed {
+                self.tables.resize(needed, 0);
+            }
+            self.tables[..hash_size].fill(0);
+            let (head, rest) = self.tables[..needed].split_at_mut(hash_size);
             let (prev, tokens) = rest.split_at_mut(prev_len);
             let mut freqs = BlockFreqsBuf::new();
             let (mut pos, mut misses) = (0usize, 0usize);
@@ -3141,7 +3231,7 @@ mod deflate {
                 let is_final = pos == end;
                 Self::write_block(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, &tokens[..tok_len], &input[block_start..pos], &freqs, is_final);
                 if is_final {
-                    self.flush_bits();
+                    flush_bit_buf(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len);
                     self.finished_encoding = true;
                 }
             }
@@ -3268,7 +3358,7 @@ mod deflate {
                 return Ok(self.finish_drain(output, out_pos, in_pos));
             }
 
-            if self.win.is_empty() && is_eof && input.len() < MIN_MATCH {
+            if self.end == 0 && self.pos == 0 && is_eof && input.len() < MIN_MATCH {
                 put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, 0b011, 3);
                 for &b in input {
                     let s = usize::from(b);
@@ -3280,7 +3370,7 @@ mod deflate {
                 return Ok(self.finish_drain(output, out_pos, input.len()));
             }
 
-            if self.win.is_empty() && is_eof && input.len() <= MAX_STORED_BLOCK {
+            if self.end == 0 && self.pos == 0 && is_eof && input.len() <= MAX_STORED_BLOCK {
                 self.encode_oneshot(input);
                 return Ok(self.finish_drain(output, out_pos, input.len()));
             }
@@ -3344,7 +3434,8 @@ mod deflate {
             if self.level == CompressionLevel::None {
                 self.win.clear();
             } else if !self.tables.is_empty() {
-                self.tables[..HASH_SIZE].fill(0);
+                let clear_len = self.tables.len().min(HASH_SIZE);
+                self.tables[..clear_len].fill(0);
             }
             if let Some(f) = self.freqs.as_deref_mut() {
                 f.reset();
