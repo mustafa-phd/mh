@@ -923,3 +923,40 @@ fn secure_trailer_single_pass_underscore_and_malformed_precedence() {
         assert_eq!(validate_trailers(raw, &c), exp);
     }
 }
+
+#[test]
+fn seeded_trailer_allowlist_semantic_eq_hash_and_compact_default_encoders() {
+    assert!(core::mem::size_of::<TrailerAllowlist<'_>>() <= 312);
+    assert!(core::mem::size_of::<SecureEncodePolicy>() <= 336);
+    assert!(core::mem::size_of::<SecureChunkedEncoder>() <= 96);
+    assert!(core::mem::size_of::<SecureBodyEncoder>() <= 96);
+
+    let a1 = TrailerAllowlist::from_slice_with_seed(&[b"X-Alpha", b"X-Beta", b"ETag"], 0x1111_2222_3333_4444);
+    let a2 = TrailerAllowlist::from_slice_with_seed(&[b"etag", b"x-beta", b"x-alpha"], 0x9999_AAAA_BBBB_CCCC);
+    let a3 = TrailerAllowlist::from_trailer_header_with_seed(b"X-Beta, ETag, X-Alpha", 0xDEAD_BEEF_CAFE_BABE).unwrap();
+    let a_diff = TrailerAllowlist::from_slice_with_seed(&[b"X-Alpha", b"X-Gamma", b"ETag"], 0x1111_2222_3333_4444);
+
+    assert_eq!(a1, a2);
+    assert_eq!(a1, a3);
+    assert_ne!(a1, a_diff);
+    assert!(a1.contains(b"x-alpha") && a2.contains(b"X-BETA") && a3.contains(b"ETag"));
+
+    #[cfg(feature = "std")]
+    {
+        use core::hash::{Hash, Hasher};
+        let hash_of = |v: &TrailerAllowlist<'_>| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            v.hash(&mut h);
+            h.finish()
+        };
+        assert_eq!(hash_of(&a1), hash_of(&a2));
+        assert_eq!(hash_of(&a1), hash_of(&a3));
+    }
+
+    // Default compact encoders transition smoothly to allowlist-carrying policy.
+    let mut buf = [0u8; 64];
+    let mut ce = SecureChunkedEncoder::new().with_compiled_allowlist(TrailerAllowlist::from_slice(&[b"X-Digest"]));
+    assert_eq!(ce.finish_with_trailers([(b"X-Other".as_slice(), b"1".as_slice())], &mut SliceSink::new(&mut buf)), Err(EE::ForbiddenTrailer));
+    let mut sink = SliceSink::new(&mut buf);
+    assert_eq!((ce.finish_with_trailers([(b"X-Digest".as_slice(), b"ok".as_slice())], &mut sink), sink.as_slice()), (Ok(19), b"0\r\nX-Digest: ok\r\n\r\n".as_slice()));
+}

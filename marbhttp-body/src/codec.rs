@@ -614,25 +614,18 @@ mod inflate {
     }
 
     #[derive(Clone, Debug)]
-    struct HuffTable {
-        fast: Box<[u16; FAST_SIZE]>,
+    struct HuffTable<const MAX_SYMS: usize> {
+        fast: [u16; FAST_SIZE],
         counts: [u16; 16],
         first_code: [u16; 16],
         first_sym: [u16; 16],
-        syms: Vec<u16>,
+        syms: [u16; MAX_SYMS],
         max_bits: u8,
     }
 
-    impl HuffTable {
-        fn alloc_fast_table() -> Box<[u16; FAST_SIZE]> {
-            match alloc::vec![0u16; FAST_SIZE].into_boxed_slice().try_into() {
-                Ok(b) => b,
-                Err(_) => unreachable!(),
-            }
-        }
-
-        fn empty() -> Self {
-            Self { fast: Self::alloc_fast_table(), counts: [0; 16], first_code: [0; 16], first_sym: [0; 16], syms: Vec::new(), max_bits: 0 }
+    impl<const MAX_SYMS: usize> HuffTable<MAX_SYMS> {
+        const fn empty() -> Self {
+            Self { fast: [0; FAST_SIZE], counts: [0; 16], first_code: [0; 16], first_sym: [0; 16], syms: [0; MAX_SYMS], max_bits: 0 }
         }
 
         #[inline(always)]
@@ -678,7 +671,6 @@ mod inflate {
             self.max_bits = max_bits;
             if max_bits == 0 {
                 bail_if!(!allow_single, CE::InvalidData);
-                self.syms.clear();
                 return Ok(());
             }
             let mut left = 1i32;
@@ -693,8 +685,7 @@ mod inflate {
                 code = code.wrapping_add(self.counts[b]) << 1;
                 sym_off += self.counts[b];
             }
-            self.syms.clear();
-            self.syms.resize(sym_off as usize, 0);
+            bail_if!((sym_off as usize) > MAX_SYMS, CE::InvalidData);
             let mut cur_off = self.first_sym;
             for (sym, &len) in lengths.iter().enumerate() {
                 if len == 0 {
@@ -719,14 +710,14 @@ mod inflate {
 
     #[derive(Clone, Debug)]
     struct DynTables {
-        lit: HuffTable,
-        dist: HuffTable,
+        lit: HuffTable<288>,
+        dist: HuffTable<32>,
         cl_lens: [u8; 19],
         code_lens: [u8; 320],
     }
 
     impl DynTables {
-        fn new() -> Self {
+        const fn new() -> Self {
             Self { lit: HuffTable::empty(), dist: HuffTable::empty(), cl_lens: [0; 19], code_lens: [0; 320] }
         }
     }
@@ -2018,7 +2009,7 @@ mod inflate {
                     self.codec_done = true;
                 }
                 if p.produced > 0 {
-                    let data = if self.codec_done && p.produced >= out_cap / 2 {
+                    let data = if self.codec_done || p.produced >= out_cap / 4 {
                         let mut buf = core::mem::take(&mut self.scratch);
                         buf.truncate(p.produced);
                         buf
@@ -2162,56 +2153,122 @@ mod inflate {
     const INTER_BUF_CAP: usize = 8192;
 
     #[derive(Clone, Debug)]
-    struct InterBuf {
-        buf: Vec<u8>,
-        pos: usize,
-        len: usize,
+    pub(crate) struct SpillBuf<const BUF: usize> {
+        pub(crate) buf: Vec<u8>,
+        pub(crate) pos: usize,
+        pub(crate) filled: usize,
     }
 
-    impl InterBuf {
+    impl<const BUF: usize> SpillBuf<BUF> {
+        #[inline(always)]
+        pub(crate) const fn new() -> Self {
+            Self { buf: Vec::new(), pos: 0, filled: 0 }
+        }
+
+        #[cfg(feature = "std")]
         #[inline]
-        fn new() -> Self {
-            Self { buf: alloc::vec![0u8; INTER_BUF_CAP], pos: 0, len: 0 }
+        pub(crate) fn with_prefill(prefill: &[u8]) -> Self {
+            if prefill.is_empty() {
+                return Self::new();
+            }
+            let mut buf = Vec::with_capacity(prefill.len());
+            buf.extend_from_slice(prefill);
+            Self { buf, pos: 0, filled: prefill.len() }
         }
 
         #[inline(always)]
-        fn is_empty(&self) -> bool {
-            self.pos == self.len
+        pub(crate) fn is_empty(&self) -> bool {
+            self.pos == self.filled
+        }
+
+        #[inline(always)]
+        pub(crate) fn buffered(&self) -> &[u8] {
+            &self.buf[self.pos..self.filled]
+        }
+
+        #[cfg(feature = "std")]
+        #[inline(always)]
+        pub(crate) fn base_and_slice(&self) -> (usize, &[u8]) {
+            (self.buf.as_ptr() as usize, &self.buf[self.pos..self.filled])
+        }
+
+        #[cfg(feature = "std")]
+        #[inline(always)]
+        pub(crate) fn slice_range(&self, start: usize, end: usize) -> &[u8] {
+            &self.buf[start..end]
+        }
+
+        #[cfg(feature = "std")]
+        #[inline(always)]
+        pub(crate) fn maybe_reset(&mut self) {
+            if self.pos == self.filled {
+                (self.pos, self.filled) = (0, 0);
+                let steady = BUF.max(64);
+                if self.buf.len() > steady {
+                    self.buf.truncate(steady);
+                    if self.buf.capacity() > steady.saturating_mul(4) {
+                        self.buf.shrink_to(steady);
+                    }
+                }
+            }
+        }
+
+        #[cfg(feature = "std")]
+        #[inline(always)]
+        pub(crate) fn advance(&mut self, consumed: usize, allow_reset: bool) {
+            self.pos += consumed;
+            if allow_reset {
+                self.maybe_reset();
+            }
+        }
+
+        #[cfg(feature = "std")]
+        #[inline]
+        pub(crate) fn into_remaining_vec(mut self) -> Vec<u8> {
+            self.buf.truncate(self.filled);
+            if self.pos > 0 {
+                self.buf.drain(..self.pos);
+            }
+            self.buf
         }
 
         #[inline(always)]
         fn readable(&self) -> &[u8] {
-            &self.buf[self.pos..self.len]
+            self.buffered()
         }
 
         #[inline(always)]
         fn consume(&mut self, n: usize) {
             self.pos += n;
-            if self.pos == self.len {
-                (self.pos, self.len) = (0, 0);
+            if self.pos == self.filled {
+                (self.pos, self.filled) = (0, 0);
             }
         }
 
         #[inline]
         fn writable(&mut self) -> &mut [u8] {
-            if self.pos > 0 && self.len == self.buf.len() {
-                let live = self.len - self.pos;
-                self.buf.copy_within(self.pos..self.len, 0);
-                (self.pos, self.len) = (0, live);
+            if self.buf.is_empty() {
+                self.buf.resize(BUF.max(1), 0);
+            } else if self.pos > 0 && self.filled == self.buf.len() {
+                let live = self.filled - self.pos;
+                self.buf.copy_within(self.pos..self.filled, 0);
+                (self.pos, self.filled) = (0, live);
             }
-            &mut self.buf[self.len..]
+            &mut self.buf[self.filled..]
         }
 
         #[inline(always)]
         fn commit(&mut self, n: usize) {
-            self.len += n;
+            self.filled += n;
         }
 
         #[inline(always)]
         fn reset(&mut self) {
-            (self.pos, self.len) = (0, 0);
+            (self.pos, self.filled) = (0, 0);
         }
     }
+
+    type InterBuf = SpillBuf<INTER_BUF_CAP>;
 
     /// Dynamic header-driven streaming `Content-Encoding` decoder supporting `identity`, `gzip`/`x-gzip`,
     /// `deflate`, `zstd`, and stacked coding chains (e.g. `zstd, gzip`) in RFC 9110 §8.4 reverse application order.
@@ -2235,7 +2292,7 @@ mod inflate {
         #[inline]
         pub fn from_header_with_max_depth(content_encoding: &[u8], max_depth: usize) -> Result<Self, CE> {
             let encodings = parse_content_encoding(content_encoding, max_depth)?;
-            Ok(Self::build(&encodings, None, super::DEFAULT_MAX_ZSTD_WINDOW_BYTES))
+            Ok(Self::build(&encodings, None, super::DEFAULT_MAX_ZSTD_WINDOW_BYTES, false))
         }
 
         /// Parses `content_encoding` and builds a streaming decoder enforcing `max_depth` and per-layer
@@ -2250,21 +2307,30 @@ mod inflate {
         #[inline]
         pub fn from_header_guarded_with_max_zstd_window(content_encoding: &[u8], max_depth: usize, guard: DecompressionGuardConfig, max_zstd_window_bytes: usize) -> Result<Self, CE> {
             let encodings = parse_content_encoding(content_encoding, max_depth)?;
-            Ok(Self::build(&encodings, Some(guard), max_zstd_window_bytes))
+            Ok(Self::build(&encodings, Some(guard), max_zstd_window_bytes, false))
+        }
+
+        #[doc(hidden)]
+        #[inline]
+        pub fn from_header_outer_guarded_with_max_zstd_window(content_encoding: &[u8], max_depth: usize, guard: DecompressionGuardConfig, max_zstd_window_bytes: usize) -> Result<Self, CE> {
+            let encodings = parse_content_encoding(content_encoding, max_depth)?;
+            Ok(Self::build(&encodings, Some(guard), max_zstd_window_bytes, true))
         }
 
         /// Builds a streaming decoder from an explicit slice of [`ContentEncoding`] values in decode order
         /// (outermost first; [`ContentEncoding::Identity`] entries are ignored).
         #[inline]
         pub fn from_encodings(encodings: &[ContentEncoding]) -> Self {
-            Self::build(encodings, None, super::DEFAULT_MAX_ZSTD_WINDOW_BYTES)
+            Self::build(encodings, None, super::DEFAULT_MAX_ZSTD_WINDOW_BYTES, false)
         }
 
-        fn build(encodings: &[ContentEncoding], guard_cfg: Option<DecompressionGuardConfig>, max_zstd_window_bytes: usize) -> Self {
-            let mut layers = Vec::with_capacity(encodings.len());
+        fn build(encodings: &[ContentEncoding], guard_cfg: Option<DecompressionGuardConfig>, max_zstd_window_bytes: usize, outer_guarded: bool) -> Self {
+            let non_id = encodings.iter().filter(|&&e| e != ContentEncoding::Identity).count();
+            let mut layers = Vec::with_capacity(non_id);
             for &enc in encodings {
                 if let Some(lc) = LayerCodec::from_encoding(enc, max_zstd_window_bytes) {
-                    layers.push(StackLayer::new(lc, guard_cfg));
+                    let layer_guard = if outer_guarded && layers.len() + 1 == non_id { None } else { guard_cfg };
+                    layers.push(StackLayer::new(lc, layer_guard));
                 }
             }
             let inter_count = layers.len().saturating_sub(1);
@@ -2272,7 +2338,7 @@ mod inflate {
             for _ in 0..inter_count {
                 inter.push(InterBuf::new());
             }
-            let identity_guard = if layers.is_empty() { guard_cfg.map(DecompressionGuard::new) } else { None };
+            let identity_guard = if layers.is_empty() && !outer_guarded { guard_cfg.map(DecompressionGuard::new) } else { None };
             Self { identity: IdentityCodec::new(), identity_guard, layers, inter, latched_err: None }
         }
 
@@ -2399,6 +2465,8 @@ mod inflate {
 #[path = "zstd.rs"]
 mod zstd;
 
+#[cfg(feature = "std")]
+pub(crate) use inflate::SpillBuf;
 #[cfg(feature = "alloc")]
 pub use inflate::{parse_content_encoding, CodecBody, ContentEncodingDecoder, DeflateDecoder, GzipDecoder, ZlibDecoder};
 #[cfg(feature = "alloc")]
@@ -3274,17 +3342,17 @@ mod deflate {
             self.tables[..hash_size].fill(0);
             let (head, rest) = self.tables[..needed].split_at_mut(hash_size);
             let (prev, tokens) = rest.split_at_mut(prev_len);
-            let mut freqs = BlockFreqsBuf::new();
+            let freqs = self.freqs.get_or_insert_with(|| Box::new(BlockFreqsBuf::new()));
             let (mut pos, mut misses) = (0usize, 0usize);
 
             while pos < end {
                 let block_start = pos;
                 freqs.reset();
                 let tok_len;
-                (pos, tok_len) = lz77_scan_block(input, (pos, end, 1, end), (head, prev), (tokens, 0), &mut freqs, params, &mut misses);
+                (pos, tok_len) = lz77_scan_block(input, (pos, end, 1, end), (head, prev), (tokens, 0), freqs, params, &mut misses);
                 freqs.lit[256] = 1;
                 let is_final = pos == end;
-                Self::write_block(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, &tokens[..tok_len], &input[block_start..pos], &freqs, is_final);
+                Self::write_block(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, &tokens[..tok_len], &input[block_start..pos], freqs, is_final);
                 if is_final {
                     flush_bit_buf(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len);
                     self.finished_encoding = true;

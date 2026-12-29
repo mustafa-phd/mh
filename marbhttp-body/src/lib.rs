@@ -779,6 +779,14 @@ pub mod encode {
             Self::with_policy(())
         }
     }
+    impl<P: Copy> ChunkedEncoder<P> {
+        #[doc = "Replaces the active encoding policy with `policy`, returning the updated encoder and previous policy."]
+        #[inline(always)]
+        pub const fn swap_policy<Q>(self, policy: Q) -> (ChunkedEncoder<Q>, P) {
+            let Self { payload_written, wire_written, finished, policy: old } = self;
+            (ChunkedEncoder { payload_written, wire_written, finished, policy }, old)
+        }
+    }
     impl<P: EncodePolicy> ChunkedEncoder<P> {
         #[doc = "Creates a new chunked encoder with the given trailer [`EncodePolicy`]."]
         #[inline(always)]
@@ -954,6 +962,14 @@ pub mod encode {
         #[inline(always)]
         pub const fn for_request(version: u8, content_length: Option<u64>, chunked: bool) -> Result<Self, EE> {
             Self::for_request_with_policy(version, content_length, chunked, ())
+        }
+    }
+    impl<P: Copy> BodyEncoder<P> {
+        #[doc = "Replaces the active encoding policy with `policy`, returning the updated encoder and previous policy."]
+        #[inline(always)]
+        pub const fn swap_policy<Q>(self, policy: Q) -> (BodyEncoder<Q>, P) {
+            let Self { a, b, state, policy: old } = self;
+            (BodyEncoder { a, b, state, policy }, old)
         }
     }
     impl<P: EncodePolicy> BodyEncoder<P> {
@@ -1858,23 +1874,17 @@ pub fn scan_trailer_line_fast<const CHECK_CTL: bool>(rem: &[u8], max_line: usize
 pub fn find_colon_swar(s: &[u8]) -> usize {
     marbhttp_header_secure::_swar::find_colon_swar(s, 0).unwrap_or(s.len())
 }
-/// Single-pass pure-safe AVX2+SWAR trailer scanner for chunked trailer blocks.
-#[doc(hidden)]
 #[inline(always)]
-pub fn scan_trailers_block<'a, const HAS_CB: bool, const CHECK_CTL: bool, F: FnMut(&[u8]) -> bool, T: FnMut(Trailer<'a>)>(
-    buf: &'a [u8], (pos, cnt, lim, rem_bytes): (usize, usize, usize, usize), strict_crlf: bool, (max_trailers, max_line, max_name): (usize, usize, usize), mut check_name: F, mut on_trl: T,
-) -> FastTrailerScan {
-    let Some(s) = (strict_crlf && max_name >= 16).then(|| buf.get(pos..)).flatten() else {
-        return FastTrailerScan::Partial { pos, count: cnt, bytes: 0 };
-    };
-    let (max_consumed, mut cur, mut count) = (lim.saturating_sub(pos), 0usize, cnt);
-    let hard_end = max_consumed.saturating_sub(1).min(rem_bytes);
+fn scan_trailer_lines_core<'a, const HAS_CB: bool, const CHECK_CTL: bool, const STOP_CRLF: bool, B, F: FnMut(&[u8]) -> bool, T: FnMut(B, Trailer<'a>) -> B>(
+    s: &'a [u8], (mut count, max_trailers): (usize, usize), (max_line, max_name): (usize, usize), (max_consumed, hard_end): (usize, usize), mut check_name: F, mut init: B, mut on_trl: T,
+) -> (usize, usize, Option<(usize, usize)>, B) {
+    let mut cur = 0usize;
     while cur < s.len() {
         let rem = &s[cur..];
-        if starts_with_crlf(rem) {
+        if STOP_CRLF && starts_with_crlf(rem) {
             let c = cur + 2;
             if c < max_consumed {
-                return FastTrailerScan::Complete { end: pos + cur, consumed: pos + c };
+                return (cur, count, Some((cur, c)), init);
             }
             break;
         }
@@ -1883,16 +1893,33 @@ pub fn scan_trailers_block<'a, const HAS_CB: bool, const CHECK_CTL: bool, F: FnM
         }
         let Some((col, eol, line_len)) = scan_trailer_line_fast::<CHECK_CTL>(rem, max_line, max_name, true) else { break };
         let Some(name) = rem.get(..col) else { break };
-        if cur + line_len > hard_end || !check_name(name) {
+        if (STOP_CRLF && cur + line_len > hard_end) || !check_name(name) {
             break;
         }
         count += 1;
         if HAS_CB {
-            on_trl(Trailer { name, value: trim_ows(&rem[col + 1..eol]) });
+            init = on_trl(init, Trailer { name, value: trim_ows(&rem[col + 1..eol]) });
         }
         cur += line_len;
     }
-    FastTrailerScan::Partial { pos: pos + cur, count, bytes: cur }
+    (cur, count, None, init)
+}
+/// Single-pass pure-safe AVX2+SWAR trailer scanner for chunked trailer blocks.
+#[doc(hidden)]
+#[inline(always)]
+pub fn scan_trailers_block<'a, const HAS_CB: bool, const CHECK_CTL: bool, F: FnMut(&[u8]) -> bool, T: FnMut(Trailer<'a>)>(
+    buf: &'a [u8], (pos, cnt, lim, rem_bytes): (usize, usize, usize, usize), strict_crlf: bool, (max_trailers, max_line, max_name): (usize, usize, usize), check_name: F, mut on_trl: T,
+) -> FastTrailerScan {
+    let Some(s) = (strict_crlf && max_name >= 16).then(|| buf.get(pos..)).flatten() else {
+        return FastTrailerScan::Partial { pos, count: cnt, bytes: 0 };
+    };
+    let max_consumed = lim.saturating_sub(pos);
+    let hard_end = max_consumed.saturating_sub(1).min(rem_bytes);
+    let (cur, count, done, ()) = scan_trailer_lines_core::<HAS_CB, CHECK_CTL, true, (), _, _>(s, (cnt, max_trailers), (max_line, max_name), (max_consumed, hard_end), check_name, (), |(), t| on_trl(t));
+    match done {
+        Some((end, c)) => FastTrailerScan::Complete { end: pos + end, consumed: pos + c },
+        None => FastTrailerScan::Partial { pos: pos + cur, count, bytes: cur },
+    }
 }
 #[doc(hidden)]
 #[inline(always)]
@@ -1905,26 +1932,13 @@ pub fn scan_standalone_trailers_fast<'a, const HAS_CB: bool, const CHECK_CTL: bo
 #[doc(hidden)]
 #[inline(always)]
 pub fn scan_standalone_trailers_fast_fold<'a, const HAS_CB: bool, const CHECK_CTL: bool, B, F: FnMut(&[u8]) -> bool, T: FnMut(B, Trailer<'a>) -> B>(
-    raw: &'a [u8], strict_crlf: bool, (max_trailers, max_line, max_name, max_total_bytes): (usize, usize, usize, usize), mut check_name: F, mut init: B, mut on_trl: T,
+    raw: &'a [u8], strict_crlf: bool, (max_trailers, max_line, max_name, max_total_bytes): (usize, usize, usize, usize), check_name: F, init: B, on_trl: T,
 ) -> (usize, usize, B) {
     if !strict_crlf || max_name < 16 || raw.is_empty() || raw.len() > max_total_bytes {
         return (0, 0, init);
     }
-    let (mut cur, mut count) = (0usize, 0usize);
-    while cur < raw.len() && count < max_trailers {
-        let rem = &raw[cur..];
-        let Some((col, eol, line_len)) = scan_trailer_line_fast::<CHECK_CTL>(rem, max_line, max_name, true) else { break };
-        let Some(name) = rem.get(..col) else { break };
-        if !check_name(name) {
-            break;
-        }
-        count += 1;
-        if HAS_CB {
-            init = on_trl(init, Trailer { name, value: trim_ows(&rem[col + 1..eol]) });
-        }
-        cur += line_len;
-    }
-    (cur, count, init)
+    let (cur, count, _, acc) = scan_trailer_lines_core::<HAS_CB, CHECK_CTL, false, B, _, _>(raw, (0, max_trailers), (max_line, max_name), (0, usize::MAX), check_name, init, on_trl);
+    (cur, count, acc)
 }
 #[doc(hidden)]
 #[inline(always)]
@@ -2902,8 +2916,8 @@ impl ChunkedPullCore {
     }
     #[cold]
     #[inline(never)]
-    fn in_place_size_loop_checked<const ONESHOT: bool, const STREAM: bool, P: BodyPolicy, F: FnMut(Trailer<'_>)>(&mut self, b: &mut [u8], rw: (usize, usize), policy: &P, on_trailer: F) -> Result<InPlaceStep, P::Error> {
-        self.in_place_size_loop::<true, ONESHOT, STREAM, P, F>(b, rw, policy, on_trailer)
+    fn in_place_size_loop_checked<const ONESHOT: bool, P: BodyPolicy>(&mut self, b: &mut [u8], rw: (usize, usize), policy: &P) -> Result<InPlaceLoopOut, P::Error> {
+        self.in_place_size_loop::<true, ONESHOT, P>(b, rw, policy)
     }
     #[inline]
     fn in_place_step_with<P: BodyPolicy>(&mut self, b: &mut [u8], policy: &P) -> Result<InPlaceStep, P::Error> {
@@ -2956,10 +2970,9 @@ impl ChunkedPullCore {
             PS::Trailers => return self.pull_trailers_in_place::<STREAM, P, F>(policy, b, 0, 0, 0, on_trailer),
             PS::Done | PS::Fixed => return Ok(InPlaceStep::End { written: 0, consumed: 0, trailers_start: 0, trailers_end: 0 }),
         };
-        if (self.read - self.total).saturating_add(b.len() as u64) < 102_400 {
-            self.in_place_size_loop::<false, false, STREAM, P, F>(b, rw, policy, on_trailer)
-        } else {
-            self.in_place_size_loop_checked::<false, STREAM, P, F>(b, rw, policy, on_trailer)
+        match if (self.read - self.total).saturating_add(b.len() as u64) < 102_400 { self.in_place_size_loop::<false, false, P>(b, rw, policy)? } else { self.in_place_size_loop_checked::<false, P>(b, rw, policy)? } {
+            InPlaceLoopOut::Step(step) => Ok(step),
+            InPlaceLoopOut::Trailers { w, read, ds } => self.pull_trailers_in_place::<STREAM, P, F>(policy, b, w, read, ds, on_trailer),
         }
     }
     #[inline(always)]
@@ -3175,9 +3188,7 @@ impl ChunkedPullCore {
         Some((data, step))
     }
     #[inline(always)]
-    fn in_place_size_loop<const CHK: bool, const ONESHOT: bool, const STREAM: bool, P: BodyPolicy, F: FnMut(Trailer<'_>)>(
-        &mut self, buf: &mut [u8], (sr, sw): (usize, usize), policy: &P, on_trailer: F,
-    ) -> Result<InPlaceStep, P::Error> {
+    fn in_place_size_loop<const CHK: bool, const ONESHOT: bool, P: BodyPolicy>(&mut self, buf: &mut [u8], (sr, sw): (usize, usize), policy: &P) -> Result<InPlaceLoopOut, P::Error> {
         let ((mb, me, st), (max_ext_total, _)) = (policy.limits(), policy.total_budgets());
         let (len, base, mut read, mut w, mut rem_max, mut rem_ext_total) = (
             buf.len(),
@@ -3210,7 +3221,7 @@ impl ChunkedPullCore {
                 let (ds, end, tot) = (read + 3, read + 5, mb - rem_max);
                 chk_ovh!(base + end as u64, tot);
                 set!(read = base + end as u64, total = tot, budget_bytes = 0, state = PS::Done);
-                return Ok(InPlaceStep::End { written: w, consumed: end, trailers_start: ds, trailers_end: ds });
+                return Ok(InPlaceLoopOut::Step(InPlaceStep::End { written: w, consumed: end, trailers_start: ds, trailers_end: ds }));
             } else {
                 let parsed = if ONESHOT {
                     let eff_me = me.min(rem_ext_total);
@@ -3238,7 +3249,7 @@ impl ChunkedPullCore {
                         set!(read = base + read as u64, total = mb - rem_max);
                         bail_if!(e != BE::Incomplete, P::Error::from(e));
                         chk_ovh!(base + len as u64, mb - rem_max);
-                        return if ONESHOT { Err(P::Error::from(BE::Incomplete)) } else { Ok(InPlaceStep::Incomplete { written: w, consumed: read }) };
+                        return if ONESHOT { Err(P::Error::from(BE::Incomplete)) } else { Ok(InPlaceLoopOut::Step(InPlaceStep::Incomplete { written: w, consumed: read })) };
                     }
                 }
             };
@@ -3252,14 +3263,14 @@ impl ChunkedPullCore {
                     let end = ds + 2;
                     chk_ovh!(base + end as u64, tot);
                     set!(read = base + end as u64, total = tot, budget_bytes = 0, state = PS::Done);
-                    return Ok(InPlaceStep::End { written: w, consumed: end, trailers_start: ds, trailers_end: ds });
+                    return Ok(InPlaceLoopOut::Step(InPlaceStep::End { written: w, consumed: end, trailers_start: ds, trailers_end: ds }));
                 }
                 if ONESHOT {
                     let d = trailers_slice_inner::<false, P>(policy, buf, ds, tot, noop_trailer)?;
-                    return Ok(InPlaceStep::End { written: w, consumed: d.consumed, trailers_start: ds, trailers_end: ds + d.trailers.len() });
+                    return Ok(InPlaceLoopOut::Step(InPlaceStep::End { written: w, consumed: d.consumed, trailers_start: ds, trailers_end: ds + d.trailers.len() }));
                 }
                 set!(read = base + read as u64, total = tot, trailer_cursor = 0, trailer_count = 0, budget_bytes = 0, remaining = 0, state = PS::Trailers);
-                return self.pull_trailers_in_place::<STREAM, P, F>(policy, buf, w, read, ds, on_trailer);
+                return Ok(InPlaceLoopOut::Trailers { w, read, ds });
             }
             let av = len - ds;
             if sz > av as u64 {
@@ -3273,7 +3284,7 @@ impl ChunkedPullCore {
                 (w, rem_max) = (w + av, rem_max - av as u64);
                 set!(read = base + len as u64, total = mb - rem_max, remaining = sz - av as u64, state = PS::Data);
                 chk_ovh!(self.read, self.total);
-                return Ok(InPlaceStep::Incomplete { written: w, consumed: len });
+                return Ok(InPlaceLoopOut::Step(InPlaceStep::Incomplete { written: w, consumed: len }));
             }
             let (szu, mut de) = (sz as usize, ds + sz as usize);
             if ds != w {
@@ -3288,7 +3299,7 @@ impl ChunkedPullCore {
                 if UniformChunkMatcher::match_crlf_zero_end::<CHK, P::Error>(&buf[de..], base + de as u64, mb - rem_max)? {
                     let (ts, end, tot) = (de + 5, de + 7, mb - rem_max);
                     set!(read = base + end as u64, total = tot, budget_bytes = 0, state = PS::Done);
-                    return Ok(InPlaceStep::End { written: w, consumed: end, trailers_start: ts, trailers_end: ts });
+                    return Ok(InPlaceLoopOut::Step(InPlaceStep::End { written: w, consumed: end, trailers_start: ts, trailers_end: ts }));
                 }
             }
             if starts_with_crlf(&buf[de..]) {
@@ -3312,12 +3323,16 @@ impl ChunkedPullCore {
                         chk_ovh!(base + de as u64, tot);
                         bail_if!(!inc, P::Error::from(BE::MissingChunkTerminator));
                         chk_ovh!(base + len as u64, tot);
-                        return if ONESHOT { Err(P::Error::from(BE::Incomplete)) } else { Ok(InPlaceStep::Incomplete { written: w, consumed: de }) };
+                        return if ONESHOT { Err(P::Error::from(BE::Incomplete)) } else { Ok(InPlaceLoopOut::Step(InPlaceStep::Incomplete { written: w, consumed: de })) };
                     }
                 }
             }
         }
     }
+}
+enum InPlaceLoopOut {
+    Step(InPlaceStep),
+    Trailers { w: usize, read: usize, ds: usize },
 }
 const FA_CLOSE: u16 = 1 << 0;
 const FA_KEEP_ALIVE: u16 = 1 << 1;
@@ -3498,13 +3513,9 @@ pub fn decode_chunked_with_trailer_cb_policy<'a, P: BodyPolicy, F: FnMut(&'a [u8
 #[inline(always)]
 pub fn decode_chunked_in_place_policy<P: BodyPolicy>(buf: &mut [u8], policy: &P) -> Result<InPlaceDecoded, P::Error> {
     let mut core = ChunkedPullCore::new();
-    match if buf.len() < 102_400 {
-        core.in_place_size_loop::<false, true, false, P, _>(buf, (0, 0), policy, noop_trailer)?
-    } else {
-        core.in_place_size_loop_checked::<true, false, P, _>(buf, (0, 0), policy, noop_trailer)?
-    } {
-        InPlaceStep::End { written, consumed, trailers_start, trailers_end } => Ok(InPlaceDecoded { decoded_len: written, consumed, trailers_start, trailers_end }),
-        InPlaceStep::Incomplete { .. } => Err(P::Error::from(BE::Incomplete)),
+    match if buf.len() < 102_400 { core.in_place_size_loop::<false, true, P>(buf, (0, 0), policy)? } else { core.in_place_size_loop_checked::<true, P>(buf, (0, 0), policy)? } {
+        InPlaceLoopOut::Step(InPlaceStep::End { written, consumed, trailers_start, trailers_end }) => Ok(InPlaceDecoded { decoded_len: written, consumed, trailers_start, trailers_end }),
+        InPlaceLoopOut::Step(InPlaceStep::Incomplete { .. }) | InPlaceLoopOut::Trailers { .. } => Err(P::Error::from(BE::Incomplete)),
     }
 }
 #[doc = "Zero-copy streaming / pull Content-Length decoder."]

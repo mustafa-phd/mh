@@ -288,9 +288,35 @@ enum FormState {
     Done,
     Errored,
 }
+#[doc = "Zero-cost decode policy trait parameterizing [`FormDecoder`]."]
+pub trait FormPolicy: Copy {
+    #[doc = "Returns the effective [`FormConfig`] limits for this policy."]
+    fn config(&self) -> FormConfig;
+}
+impl FormPolicy for FormConfig {
+    #[inline(always)]
+    fn config(&self) -> FormConfig {
+        *self
+    }
+}
+#[doc = "Zero-cost encode policy trait parameterizing [`FormEncoder`]."]
+pub trait FormEncodePolicy: Copy {
+    #[doc = "Returns optional outbound [`FormConfig`] enforcement limits (`None` for unchecked encoding)."]
+    #[inline(always)]
+    fn limits(&self) -> Option<FormConfig> {
+        None
+    }
+}
+impl FormEncodePolicy for () {}
+impl FormEncodePolicy for FormConfig {
+    #[inline(always)]
+    fn limits(&self) -> Option<FormConfig> {
+        Some(*self)
+    }
+}
 #[doc = "Stack-allocated, zero-allocation streaming pull decoder for `application/x-www-form-urlencoded` bodies."]
 #[derive(Clone, Debug)]
-pub struct FormDecoder {
+pub struct FormDecoder<P = FormConfig> {
     state: FormState,
     latched_err: u8,
     carry_len: u8,
@@ -300,24 +326,19 @@ pub struct FormDecoder {
     field_count: usize,
     cur_len: usize,
     total_bytes: u64,
-    config: FormConfig,
+    config: P,
     scratch: [u8; 64],
 }
-impl FormDecoder {
+impl<P> FormDecoder<P> {
     #[doc = "Creates a new streaming form decoder enforcing `config`."]
     #[inline(always)]
-    pub const fn new(config: FormConfig) -> Self {
+    pub const fn new(config: P) -> Self {
         Self { config, state: FormState::Between, latched_err: 0, carry: [0; 2], carry_len: 0, scratch: [0; 64], utf8_buf: [0; 4], utf8_len: 0, field_count: 0, cur_len: 0, total_bytes: 0 }
     }
     #[doc = "Resets the decoder for reuse while preserving configuration."]
     #[inline]
     pub fn reset(&mut self) {
         (self.state, self.latched_err, self.carry_len, self.utf8_len, self.field_count, self.cur_len, self.total_bytes) = (FormState::Between, 0, 0, 0, 0, 0, 0);
-    }
-    #[doc = "Returns a copy of the decoder's configuration."]
-    #[inline(always)]
-    pub const fn config(&self) -> FormConfig {
-        self.config
     }
     #[doc = "Returns `true` once [`Self::finish`] has emitted [`FormStep::End`]."]
     #[inline(always)]
@@ -334,6 +355,23 @@ impl FormDecoder {
     pub const fn total_bytes(&self) -> u64 {
         self.total_bytes
     }
+}
+impl<P: FormPolicy> FormDecoder<P> {
+    #[doc = "Returns a copy of the effective [`FormConfig`] limits."]
+    #[inline(always)]
+    pub fn config(&self) -> FormConfig {
+        self.config.config()
+    }
+    #[doc = "Returns a copy of the decoder's full policy configuration."]
+    #[inline(always)]
+    pub const fn policy(&self) -> P {
+        self.config
+    }
+    #[doc = "Returns a copy of the decoder's full policy configuration (compatibility alias for [`Self::policy`])."]
+    #[inline(always)]
+    pub const fn secure_config(&self) -> P {
+        self.config
+    }
     #[cold]
     #[inline(never)]
     fn fail(&mut self, err: FE) -> FE {
@@ -348,7 +386,7 @@ impl FormDecoder {
     #[inline(always)]
     fn charge_wire(&mut self, n: usize) -> Result<(), FE> {
         let next = self.total_bytes.saturating_add(n as u64);
-        if next > self.config.max_total_bytes {
+        if next > self.config.config().max_total_bytes {
             return Err(self.fail(FE::TotalBytesTooLarge));
         }
         self.total_bytes = next;
@@ -369,14 +407,16 @@ impl FormDecoder {
     }
     #[inline(always)]
     fn emit_checked<'a>(&mut self, data: &'a [u8], consumed: usize, is_name: bool, check_nul: bool, has_non_ascii: bool) -> Result<FS<'a>, FE> {
-        if let Err(e) = Self::validate_decoded(&self.config, &mut self.cur_len, &mut self.utf8_buf, &mut self.utf8_len, data, (is_name, check_nul, has_non_ascii)) {
+        let cfg = self.config.config();
+        if let Err(e) = Self::validate_decoded(&cfg, &mut self.cur_len, &mut self.utf8_buf, &mut self.utf8_len, data, (is_name, check_nul, has_non_ascii)) {
             return Err(self.fail(e));
         }
         Ok(if is_name { FS::Name { data, consumed } } else { FS::Value { data, consumed } })
     }
     #[inline(always)]
     fn emit_scratch_checked<'a>(&'a mut self, w: usize, consumed: usize, is_name: bool, check_nul: bool, check_utf8: bool) -> Result<FS<'a>, FE> {
-        if let Err(e) = Self::validate_decoded(&self.config, &mut self.cur_len, &mut self.utf8_buf, &mut self.utf8_len, &self.scratch[..w], (is_name, check_nul, check_utf8)) {
+        let cfg = self.config.config();
+        if let Err(e) = Self::validate_decoded(&cfg, &mut self.cur_len, &mut self.utf8_buf, &mut self.utf8_len, &self.scratch[..w], (is_name, check_nul, check_utf8)) {
             return Err(self.fail(e));
         }
         let data = &self.scratch[..w];
@@ -396,6 +436,7 @@ impl FormDecoder {
         } else if matches!(self.state, FormState::Done | FormState::Finishing) {
             return Ok(FS::End { consumed: 0 });
         }
+        let cfg = self.config.config();
         let mut pos = 0usize;
         loop {
             if pos >= buf.len() {
@@ -411,7 +452,7 @@ impl FormDecoder {
                 }
                 if pos >= buf.len() {
                     return Ok(FS::Incomplete { consumed: pos });
-                } else if self.field_count >= self.config.max_fields {
+                } else if self.field_count >= cfg.max_fields {
                     return Err(self.fail(FE::TooManyFields));
                 }
                 (self.field_count, self.cur_len, self.utf8_len, self.carry_len, self.state) = (self.field_count + 1, 0, 0, 0, FormState::Name);
@@ -420,7 +461,7 @@ impl FormDecoder {
             if self.carry_len > 0 {
                 let b = buf[pos];
                 if HEX_LUT[b as usize] == 0xFF {
-                    return if self.config.strict_percent { Err(self.fail(FE::InvalidPercentEncoding)) } else { self.flush_carry(pos, is_name) };
+                    return if cfg.strict_percent { Err(self.fail(FE::InvalidPercentEncoding)) } else { self.flush_carry(pos, is_name) };
                 }
                 self.charge_wire(1)?;
                 pos += 1;
@@ -433,7 +474,7 @@ impl FormDecoder {
             }
             let b = buf[pos];
             if b == b'&' || (is_name && b == b'=') {
-                if self.config.require_utf8 && self.utf8_len != 0 {
+                if cfg.require_utf8 && self.utf8_len != 0 {
                     return Err(self.fail(FE::InvalidUtf8));
                 }
                 self.charge_wire(1)?;
@@ -476,7 +517,7 @@ impl FormDecoder {
                             has_nul |= dec == 0;
                             hi_bits |= dec;
                             continue;
-                        } else if self.config.strict_percent {
+                        } else if cfg.strict_percent {
                             if w > 0 {
                                 break;
                             }
@@ -495,7 +536,7 @@ impl FormDecoder {
                         if pos < buf.len() {
                             let nxt = buf[pos];
                             if HEX_LUT[nxt as usize] == 0xFF {
-                                return if self.config.strict_percent { Err(self.fail(FE::InvalidPercentEncoding)) } else { self.flush_carry(pos, is_name) };
+                                return if cfg.strict_percent { Err(self.fail(FE::InvalidPercentEncoding)) } else { self.flush_carry(pos, is_name) };
                             }
                             self.charge_wire(1)?;
                             pos += 1;
@@ -518,6 +559,7 @@ impl FormDecoder {
     }
     #[doc = "Signals EOF on the form stream; call in a loop until [`FormStep::End`] to flush any final field boundary (or non-strict trailing `%`)."]
     pub fn finish(&mut self) -> Result<FS<'_>, FE> {
+        let cfg = self.config.config();
         match self.state {
             FormState::Errored => Err(self.latched()),
             FormState::Done => Ok(FS::End { consumed: 0 }),
@@ -528,8 +570,8 @@ impl FormDecoder {
             FormState::Name | FormState::Value => {
                 let is_name = matches!(self.state, FormState::Name);
                 if self.carry_len > 0 {
-                    return if self.config.strict_percent { Err(self.fail(FE::InvalidPercentEncoding)) } else { self.flush_carry(0, is_name) };
-                } else if self.config.require_utf8 && self.utf8_len != 0 {
+                    return if cfg.strict_percent { Err(self.fail(FE::InvalidPercentEncoding)) } else { self.flush_carry(0, is_name) };
+                } else if cfg.require_utf8 && self.utf8_len != 0 {
                     return Err(self.fail(FE::InvalidUtf8));
                 }
                 self.state = FormState::Finishing;
@@ -618,15 +660,34 @@ fn encode_component_inner<const CHECK: bool>(raw: &[u8], first: usize, reject_nu
 }
 #[doc = "Stack-allocated, zero-allocation `application/x-www-form-urlencoded` encoder (WHATWG URL Standard §5.2) targeting any [`ByteSink`]."]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct FormEncoder {
+pub struct FormEncoder<P = ()> {
     fields_written: usize,
     wire_written: u64,
+    policy: P,
 }
-impl FormEncoder {
+impl FormEncoder<()> {
     #[doc = "Creates a new form encoder."]
     #[inline(always)]
     pub const fn new() -> Self {
-        Self { fields_written: 0, wire_written: 0 }
+        Self::with_policy(())
+    }
+    #[doc = "Returns the exact WHATWG §5.2 encoded byte length of one field name or value."]
+    #[inline]
+    pub const fn encoded_len(raw: &[u8]) -> usize {
+        let (mut i, mut len) = (0usize, 0usize);
+        while i < raw.len() {
+            let b = raw[i];
+            len += if is_form_safe(b) || b == b' ' { 1 } else { 3 };
+            i += 1;
+        }
+        len
+    }
+}
+impl<P> FormEncoder<P> {
+    #[doc = "Creates a new form encoder enforcing `policy`."]
+    #[inline(always)]
+    pub const fn with_policy(policy: P) -> Self {
+        Self { fields_written: 0, wire_written: 0, policy }
     }
     #[doc = "Resets the encoder for a new form payload."]
     #[inline(always)]
@@ -643,17 +704,14 @@ impl FormEncoder {
     pub const fn wire_written(&self) -> u64 {
         self.wire_written
     }
-    #[doc = "Returns the exact WHATWG §5.2 encoded byte length of one field name or value."]
-    #[inline]
-    pub const fn encoded_len(raw: &[u8]) -> usize {
-        let (mut i, mut len) = (0usize, 0usize);
-        while i < raw.len() {
-            let b = raw[i];
-            len += if is_form_safe(b) || b == b' ' { 1 } else { 3 };
-            i += 1;
-        }
-        len
+    #[cfg(feature = "std")]
+    #[doc = "Wraps this encoder around `writer` as a streaming [`FormWriter`]."]
+    #[inline(always)]
+    pub const fn into_writer<W>(self, writer: W) -> FormWriter<W, Self> {
+        FormWriter::new(writer, self)
     }
+}
+impl<P: FormEncodePolicy> FormEncoder<P> {
     #[cold]
     #[inline(never)]
     fn scan_overflow_part(raw: &[u8]) -> (u64, bool, bool) {
@@ -744,21 +802,14 @@ impl FormEncoder {
         (self.fields_written, self.wire_written) = (self.fields_written + 1, self.wire_written.saturating_add(n as u64));
         Ok(n)
     }
-    #[doc(hidden)]
-    #[inline(always)]
-    pub fn field_checked<S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], cfg: &FormConfig, out: &mut S) -> Result<usize, FE> {
-        self.field_inner_dyn::<true>(name, value, Some(cfg), &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
-    }
-    #[doc = "Encodes one `(name, value)` pair atomically into `out` per WHATWG URL Standard §5.2, returning wire bytes written."]
+    #[doc = "Encodes one `(name, value)` pair atomically into `out` per WHATWG URL Standard §5.2, enforcing any configured policy and returning wire bytes written."]
     #[inline(always)]
     pub fn field<S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], out: &mut S) -> Result<usize, FE> {
-        self.field_inner_dyn::<false>(name, value, None, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
-    }
-    #[cfg(feature = "std")]
-    #[doc = "Wraps this encoder around `writer` as a streaming [`FormWriter`]."]
-    #[inline(always)]
-    pub const fn into_writer<W>(self, writer: W) -> FormWriter<W, Self> {
-        FormWriter::new(writer, self)
+        let sink = &mut marbhttp_header_secure::binary_http::as_dyn_sink(out);
+        match self.policy.limits() {
+            Some(cfg) => self.field_inner_dyn::<true>(name, value, Some(&cfg), sink),
+            None => self.field_inner_dyn::<false>(name, value, None, sink),
+        }
     }
 }
 #[doc = "Streaming `application/x-www-form-urlencoded` encoder interface shared by [`FormEncoder`] and hardened wrappers (such as `SecureFormEncoder`)."]
@@ -772,7 +823,7 @@ pub trait FormStreamEncoder {
     #[doc = "Resets the encoder for a new form payload."]
     fn reset(&mut self);
 }
-impl FormStreamEncoder for FormEncoder {
+impl<P: FormEncodePolicy> FormStreamEncoder for FormEncoder<P> {
     #[inline]
     fn field<S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], out: &mut S) -> Result<usize, FE> {
         FormEncoder::field(self, name, value, out)
@@ -801,7 +852,7 @@ pub trait FormStreamDecoder {
     #[doc = "Returns `true` once [`Self::finish`] has emitted [`FormStep::End`]."]
     fn is_done(&self) -> bool;
 }
-impl FormStreamDecoder for FormDecoder {
+impl<P: FormPolicy> FormStreamDecoder for FormDecoder<P> {
     #[inline]
     fn step<'a>(&'a mut self, buf: &'a [u8]) -> Result<FormStep<'a>, FE> {
         FormDecoder::step(self, buf)
