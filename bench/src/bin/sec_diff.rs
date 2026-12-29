@@ -350,13 +350,17 @@ fn run_sec_diff_with_stride(trunc_stride: usize) -> SecDiffReport {
             fail_if(13, !rejected, "DECOMP-GUARD-GZIP-BOMB-ACCEPTED");
         }
         {
-            use marbhttp_body::codec::ContentEncodingDecoder;
-            use marbhttp_body_secure::timeout::{BodyTimeoutConfig, BodyTimeoutError, BodyTimeoutGuard};
+            use marbhttp_body::codec::{ContentEncodingDecoder, ZstdDecoder};
+            use marbhttp_body_secure::{
+                timeout::{BodyTimeoutConfig, BodyTimeoutError, BodyTimeoutGuard},
+                SecureDecompressionConfig,
+            };
+            use std::io::{Cursor, Read as _};
             use std::time::Duration;
             fail_if(13, ContentEncodingDecoder::from_header_with_max_depth(b"gzip, deflate, gzip", 2).err() != Some(CodecError::EncodingDepthExceeded), "CE-DECODER-MAX-DEPTH-BYPASSED");
             fail_if(13, ContentEncodingDecoder::from_header_with_max_depth(b"br", 4).is_ok(), "CE-DECODER-UNSUPPORTED-ACCEPTED");
-            let mut ce_bomb =
-                ContentEncodingDecoder::from_header_guarded(b"gzip", 2, DecompressionGuardConfig::new().with_max_output_bytes(512).with_max_expansion_ratio(5).with_ratio_grace_bytes(32)).expect("guarded ce");
+            let bomb_guard = DecompressionGuardConfig::new().with_max_output_bytes(512).with_max_expansion_ratio(5).with_ratio_grace_bytes(32);
+            let mut ce_bomb = ContentEncodingDecoder::from_header_guarded(b"gzip", 2, bomb_guard).expect("guarded ce");
             let (mut out, mut pos, mut ce_rejected) = ([0u8; 256], 0usize, false);
             for _ in 0..32 {
                 match ce_bomb.process(&gz_wire[pos..], &mut out, true) {
@@ -374,6 +378,38 @@ fn run_sec_diff_with_stride(trunc_stride: usize) -> SecDiffReport {
                 }
             }
             fail_if(13, !ce_rejected, "CE-DECODER-GUARDED-BOMB-ACCEPTED");
+            let zstd_bomb = bench::zstd_fixtures::rle_frame(b'A', 8192, false);
+            let zstd_big_win = bench::zstd_fixtures::oversized_window_frame(14);
+            let run_bomb_check = |codec: &mut dyn marbhttp_body::codec::StreamCodec, wire: &[u8]| -> bool {
+                let (mut obuf, mut p) = ([0u8; 256], 0usize);
+                for _ in 0..64 {
+                    match codec.process(&wire[p..], &mut obuf, true) {
+                        Ok(step) => {
+                            p += step.consumed;
+                            if step.finished {
+                                return false;
+                            }
+                        }
+                        Err(CodecError::ExpansionRatioExceeded | CodecError::DecompressedTooLarge) => return true,
+                        Err(_) => return false,
+                    }
+                }
+                false
+            };
+            let mut z_bounded = BoundedDecoder::new(ZstdDecoder::new(), bomb_guard);
+            fail_if(13, !run_bomb_check(&mut z_bounded, &zstd_bomb), "DECOMP-GUARD-ZSTD-BOMB-ACCEPTED");
+            let mut z_ce_bomb = ContentEncodingDecoder::from_header_guarded_with_max_zstd_window(b"zstd", 2, bomb_guard, 128 * 1024).expect("guarded zstd ce");
+            fail_if(13, !run_bomb_check(&mut z_ce_bomb, &zstd_bomb), "CE-DECODER-ZSTD-BOMB-ACCEPTED");
+            let mut z_sec_bomb_out = Vec::new();
+            let z_sec_bomb_res = SecureDecompressionConfig::new().with_limits(bomb_guard).zstd_reader(Cursor::new(&zstd_bomb)).read_to_end(&mut z_sec_bomb_out);
+            fail_if(13, z_sec_bomb_res.is_ok(), "SECURE-ZSTD-READER-BOMB-ACCEPTED");
+            let mut z_win_bounded = BoundedDecoder::new(ZstdDecoder::with_max_window_bytes(4096), bomb_guard);
+            fail_if(13, z_win_bounded.process(&zstd_big_win, &mut out, true) != Err(CodecError::DecompressedTooLarge), "ZSTD-BOUNDED-OVERSIZED-WINDOW-ACCEPTED");
+            let mut z_win_ce = ContentEncodingDecoder::from_header_guarded_with_max_zstd_window(b"zstd", 2, bomb_guard, 4096).expect("guarded zstd win ce");
+            fail_if(13, z_win_ce.process(&zstd_big_win, &mut out, true) != Err(CodecError::DecompressedTooLarge), "CE-DECODER-ZSTD-OVERSIZED-WINDOW-ACCEPTED");
+            let mut z_sec_win_out = Vec::new();
+            let z_sec_win_res = SecureDecompressionConfig::new().with_max_zstd_window_bytes(4096).zstd_reader(Cursor::new(&zstd_big_win)).read_to_end(&mut z_sec_win_out);
+            fail_if(13, z_sec_win_res.is_ok(), "SECURE-ZSTD-READER-OVERSIZED-WINDOW-ACCEPTED");
             let mut tg = BodyTimeoutGuard::new(
                 BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_secs(5))).with_total_deadline(Some(Duration::from_secs(10))).with_min_bytes_per_sec(100).with_throughput_grace(Duration::from_secs(1)),
             );

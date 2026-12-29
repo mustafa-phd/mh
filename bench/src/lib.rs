@@ -14,6 +14,155 @@ pub mod bytesink_mono;
 pub mod kani_proofs;
 pub mod parser_competitors;
 pub mod timing;
+
+/// Shared minimal RFC 8878 Zstandard frame builders for verification and benchmark harnesses.
+pub mod zstd_fixtures {
+    const ZSTD_MAGIC: [u8; 4] = 0xFD2F_B528u32.to_le_bytes();
+
+    /// Computes the low 32 bits of XXH64 (seed = 0) used by RFC 8878 content checksums.
+    pub fn xxh64_u32(data: &[u8]) -> u32 {
+        const P1: u64 = 0x9E37_79B1_85EB_CA87;
+        const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+        const P3: u64 = 0x1656_67B1_9E37_79F9;
+        const P4: u64 = 0x85EB_CA77_C2B2_AE63;
+        const P5: u64 = 0x27D4_EB2F_1656_67C5;
+        let round = |acc: u64, x: u64| acc.wrapping_add(x.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
+        let merge = |acc: u64, v: u64| (acc ^ round(0, v)).wrapping_mul(P1).wrapping_add(P4);
+
+        let mut h = if data.len() >= 32 {
+            let (mut v1, mut v2, mut v3, mut v4) = (P1.wrapping_add(P2), P2, 0u64, 0u64.wrapping_sub(P1));
+            let (stripes, _) = data.as_chunks::<32>();
+            for s in stripes {
+                v1 = round(v1, u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]));
+                v2 = round(v2, u64::from_le_bytes([s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15]]));
+                v3 = round(v3, u64::from_le_bytes([s[16], s[17], s[18], s[19], s[20], s[21], s[22], s[23]]));
+                v4 = round(v4, u64::from_le_bytes([s[24], s[25], s[26], s[27], s[28], s[29], s[30], s[31]]));
+            }
+            let mut acc = v1.rotate_left(1).wrapping_add(v2.rotate_left(7)).wrapping_add(v3.rotate_left(12)).wrapping_add(v4.rotate_left(18));
+            acc = merge(acc, v1);
+            acc = merge(acc, v2);
+            acc = merge(acc, v3);
+            merge(acc, v4)
+        } else {
+            P5
+        };
+        h = h.wrapping_add(data.len() as u64);
+        let mut rem = &data[(data.len() / 32) * 32..];
+        while let Some((chunk, rest)) = rem.split_first_chunk::<8>() {
+            h ^= round(0, u64::from_le_bytes(*chunk));
+            h = h.rotate_left(27).wrapping_mul(P1).wrapping_add(P4);
+            rem = rest;
+        }
+        if let Some((chunk, rest)) = rem.split_first_chunk::<4>() {
+            h ^= u64::from(u32::from_le_bytes(*chunk)).wrapping_mul(P1);
+            h = h.rotate_left(23).wrapping_mul(P2).wrapping_add(P3);
+            rem = rest;
+        }
+        for &b in rem {
+            h ^= u64::from(b).wrapping_mul(P5);
+            h = h.rotate_left(11).wrapping_mul(P1);
+        }
+        h ^= h >> 33;
+        h = h.wrapping_mul(P2);
+        h ^= h >> 29;
+        h = h.wrapping_mul(P3);
+        h ^= h >> 32;
+        h as u32
+    }
+
+    fn push_block_header(dst: &mut Vec<u8>, last: bool, block_type: u8, size: usize) {
+        let v = u32::from(last) | (u32::from(block_type) << 1) | ((size as u32) << 3);
+        dst.extend_from_slice(&v.to_le_bytes()[..3]);
+    }
+
+    /// Builds an RFC 8878 raw-block zstd frame for `payload`.
+    pub fn raw_frame(payload: &[u8], single_segment: bool, checksum: bool, window_descriptor: u8) -> Vec<u8> {
+        let mut out = Vec::with_capacity(payload.len() + 24);
+        out.extend_from_slice(&ZSTD_MAGIC);
+        let mut fhd = if checksum { 0x04 } else { 0 };
+        if single_segment {
+            fhd |= 0x20;
+            if payload.len() <= 255 {
+                out.push(fhd);
+                out.push(payload.len() as u8);
+            } else if payload.len() <= 65535 + 256 {
+                fhd |= 1 << 6;
+                out.push(fhd);
+                out.extend_from_slice(&((payload.len() - 256) as u16).to_le_bytes());
+            } else {
+                fhd |= 2 << 6;
+                out.push(fhd);
+                out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            }
+        } else {
+            out.push(fhd);
+            out.push(window_descriptor);
+        }
+        if payload.is_empty() {
+            push_block_header(&mut out, true, 0, 0);
+        } else {
+            let mut rem = payload;
+            while !rem.is_empty() {
+                let take = rem.len().min(128 * 1024);
+                let (chunk, rest) = rem.split_at(take);
+                push_block_header(&mut out, rest.is_empty(), 0, chunk.len());
+                out.extend_from_slice(chunk);
+                rem = rest;
+            }
+        }
+        if checksum {
+            out.extend_from_slice(&xxh64_u32(payload).to_le_bytes());
+        }
+        out
+    }
+
+    /// Builds an RFC 8878 RLE-block zstd frame expanding to `count` copies of `byte`.
+    pub fn rle_frame(byte: u8, count: usize, checksum: bool) -> Vec<u8> {
+        let mut out = Vec::with_capacity(32);
+        out.extend_from_slice(&ZSTD_MAGIC);
+        let fhd = (if checksum { 0x04 } else { 0 }) | (2 << 6);
+        out.push(fhd);
+        out.push(0x38); // window = 128 KiB (exponent 7 -> 2^17)
+        out.extend_from_slice(&(count as u32).to_le_bytes());
+        if count == 0 {
+            push_block_header(&mut out, true, 1, 0);
+            out.push(byte);
+        } else {
+            let mut rem = count;
+            while rem > 0 {
+                let take = rem.min(128 * 1024);
+                rem -= take;
+                push_block_header(&mut out, rem == 0, 1, take);
+                out.push(byte);
+            }
+        }
+        if checksum {
+            let full = vec![byte; count];
+            out.extend_from_slice(&xxh64_u32(&full).to_le_bytes());
+        }
+        out
+    }
+
+    /// Builds an RFC 8878 zstd frame header advertising a window size of `1 << (10 + exponent)` bytes.
+    pub fn oversized_window_frame(exponent: u8) -> Vec<u8> {
+        let mut out = Vec::with_capacity(9);
+        out.extend_from_slice(&ZSTD_MAGIC);
+        out.push(0x00); // single_segment = 0, no checksum, no dict
+        out.push((exponent & 0x1F) << 3);
+        push_block_header(&mut out, true, 0, 0);
+        out
+    }
+
+    /// Builds an RFC 8878 skippable frame with low magic nibble `magic_low & 0x0F`.
+    pub fn skippable_frame(magic_low: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + payload.len());
+        let magic = 0x184D_2A50u32 | u32::from(magic_low & 0x0F);
+        out.extend_from_slice(&magic.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+}
 pub(crate) use marbhttp_header_secure::is_tchar_byte as is_tchar;
 use timing::bench_ns_per_iter;
 #[cfg(test)]
@@ -3134,8 +3283,8 @@ pub mod diff_oracle {
         {
             use marbhttp_body::body::{Body as _, Full};
             use marbhttp_body::codec::{
-                parse_content_encoding, CodecBody, CodecError, ContentEncoding, ContentEncodingDecoder, DecompressionGuardConfig, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, StreamCodec, ZlibDecoder,
-                ZlibEncoder,
+                parse_content_encoding, CodecBody, CodecError, ContentEncoding, ContentEncodingDecoder, ContentEncodingEncoder, DecompressionGuardConfig, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder,
+                StreamCodec, ZlibDecoder, ZlibEncoder, ZstdDecoder,
             };
             use marbhttp_body::multipart::MultipartBodyBuilder;
             use marbhttp_body_secure::multipart::{SecureMultipartBodyBuilder, SecureMultipartConfig, SecureMultipartDecoder};
@@ -3150,6 +3299,29 @@ pub mod diff_oracle {
             chk_codec_rt("gzip", sample, GzipEncoder::new(), GzipDecoder::new())?;
             chk_codec_rt("zlib", sample, ZlibEncoder::new(), ZlibDecoder::new())?;
             chk_codec_rt("deflate", sample, DeflateEncoder::new(), DeflateDecoder::new())?;
+            let zstd_wire = crate::zstd_fixtures::raw_frame(sample, true, true, 0);
+            let zstd_out = dbg_ctx("CodecBody zstd dec", CodecBody::<_, _, 512>::new(Full::new(zstd_wire.as_slice()), ZstdDecoder::new()).collect().collect())?.body;
+            cbytes("CodecBody zstd rt", &zstd_out, sample)?;
+            let zstd_then_gz = dbg_ctx("ce zstd+gz enc", CodecBody::<_, _, 512>::new(Full::new(zstd_wire.as_slice()), GzipEncoder::new()).collect().collect())?.body;
+            let ce_zstd_gz = dbg_ctx("ce zstd+gz hdr", ContentEncodingDecoder::from_header_with_max_depth(b"zstd, gzip", 4))?;
+            ceq("ContentEncodingDecoder zstd+gz depth", &ce_zstd_gz.depth(), &2)?;
+            let ce_zstd_gz_out = dbg_ctx("ce zstd+gz dec", CodecBody::<_, _, 512>::new(Full::new(zstd_then_gz.as_slice()), ce_zstd_gz).collect().collect())?.body;
+            cbytes("ContentEncodingDecoder zstd+gzip", &ce_zstd_gz_out, sample)?;
+            let cee_id = dbg_ctx("ContentEncodingEncoder identity", ContentEncodingEncoder::from_token(b"identity"))?;
+            ensure!(cee_id.content_encoding_header().is_none(), "identity encoder must have no Content-Encoding header");
+            let cee_id_out = dbg_ctx("cee identity enc", CodecBody::<_, _, 512>::new(Full::new(sample), cee_id).collect().collect())?.body;
+            cbytes("ContentEncodingEncoder identity rt", &cee_id_out, sample)?;
+            let cee_gz = dbg_ctx("ContentEncodingEncoder gzip", ContentEncodingEncoder::from_token(b"gzip"))?;
+            ceq("cee gzip header", &cee_gz.content_encoding_header(), &Some("gzip"))?;
+            chk_codec_rt("ce-enc-gzip", sample, cee_gz, GzipDecoder::new())?;
+            let cee_def = dbg_ctx("ContentEncodingEncoder deflate", ContentEncodingEncoder::from_token(b"deflate"))?;
+            ceq("cee deflate header", &cee_def.content_encoding_header(), &Some("deflate"))?;
+            chk_codec_rt("ce-enc-deflate", sample, cee_def, ZlibDecoder::new())?;
+            ceq("ContentEncodingEncoder zstd token rejected", &ContentEncodingEncoder::from_token(b"zstd").err(), &Some(CodecError::UnsupportedEncoding))?;
+            let mut cee_zstd = ContentEncodingEncoder::new(ContentEncoding::Zstd);
+            let mut ztmp = [0u8; 16];
+            ceq("ContentEncodingEncoder zstd process rejected", &cee_zstd.process(sample, &mut ztmp, true), &Err(CodecError::UnsupportedEncoding))?;
+            ceq("ContentEncodingEncoder zstd flush rejected", &cee_zstd.sync_flush(&mut ztmp), &Err(CodecError::UnsupportedEncoding))?;
             let gz_wire = dbg_ctx("ce gz enc", CodecBody::<_, _, 512>::new(Full::new(sample), GzipEncoder::new()).collect().collect())?.body;
             let ce_gz = dbg_ctx("ce gz hdr", ContentEncodingDecoder::from_header_with_max_depth(b"gzip", 4))?;
             let ce_gz_out = dbg_ctx("ce gz dec", CodecBody::<_, _, 512>::new(Full::new(gz_wire.as_slice()), ce_gz).collect().collect())?.body;
@@ -3431,13 +3603,15 @@ pub mod diff_oracle {
             let id_cb_col = dbg_ctx("CodecBody Identity", id_cb.collect().collect())?;
             cbytes("CodecBody Identity rt", &id_cb_col.body, buf)?;
             let sd_cfg = SecureDecompressionConfig::new();
-            for kind in 0u8..4 {
+            for kind in 0u8..6 {
                 let mut out = Vec::new();
                 let _ = match kind {
                     0 => CodecReader::<_, _, 32>::new(Cursor::new(buf), BoundedDecoder::new(DeflateDecoder::new(), gcfg)).read_to_end(&mut out),
                     1 => CodecReader::<_, _, 32>::new(Cursor::new(buf), BoundedDecoder::new(ZlibDecoder::new(), gcfg)).read_to_end(&mut out),
                     2 => CodecReader::<_, _, 32>::new(Cursor::new(buf), BoundedDecoder::new(GzipDecoder::new(), gcfg)).read_to_end(&mut out),
-                    _ => sd_cfg.gzip_reader(Cursor::new(buf)).read_to_end(&mut out),
+                    3 => CodecReader::<_, _, 32>::new(Cursor::new(buf), BoundedDecoder::new(marbhttp_body::codec::ZstdDecoder::with_max_window_bytes(64 * 1024), gcfg)).read_to_end(&mut out),
+                    4 => sd_cfg.gzip_reader(Cursor::new(buf)).read_to_end(&mut out),
+                    _ => sd_cfg.with_max_zstd_window_bytes(64 * 1024).zstd_reader(Cursor::new(buf)).read_to_end(&mut out),
                 };
                 ensure!(out.len() <= (sd_cfg.inner.max_output_bytes as usize).max(2048), "decompression exceeded guard cap");
             }

@@ -182,6 +182,12 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
     run_miri "marbhttp-body/streaming_codecs_std" -p marbhttp-body --test streaming_codecs -- \
         std_tests::form_sse_and_ndjson_std_reader_writer_roundtrips \
         std_tests::codec_reader_writer_bombs_stalled_cap_multimember_and_trailing_bytes
+    run_miri "marbhttp-body/zstd_conformance_quick" --no-default-features -p marbhttp-body --test zstd_conformance -- \
+        zstd_content_encoding_and_defaults_no_std
+    run_miri "marbhttp-body/zstd_conformance_alloc" --no-default-features --features alloc -p marbhttp-body --test zstd_conformance -- \
+        zstd_content_encoding_and_defaults_no_std \
+        raw_rle_skippable_multiframe_and_1byte_streaming \
+        prealloc_window_rejection_dict_rejection_checksum_trailing_eof_and_latching
     run_miri "marbhttp-body/std_body_trait" -p marbhttp-body --test body_trait
     run_miri "marbhttp-body-secure/body_trait" --no-default-features -p marbhttp-body-secure --test body_trait
     run_miri "marbhttp-body-secure/chunked_quick" --no-default-features -p marbhttp-body-secure --test chunked -- rfc9110_trailer_header_parsing_and_inbound_chunked_allowlisting
