@@ -1,5 +1,5 @@
 use marbhttp_header_secure::{
-    binary_http::validate_trailer_allowlist,
+    binary_http::{validate_trailer_allowlist, BinaryHttpError},
     capsule::{decode_raw_capsule, encode_raw_capsule_parts, CapsuleCodecError},
     content_disposition::{ContentDisposition, DispositionType},
     cookie::domain_matches,
@@ -8,7 +8,7 @@ use marbhttp_header_secure::{
     link::{parse_link, LinkValue},
     uri::{encode_query_component, encode_query_pairs, resolve_reference_slice, QueryEncoder, UriBuildError, UriResolveError},
     websocket::SecWebSocketExtensions,
-    SecureConfig, SliceSink,
+    Http1EncodeError, SecureConfig, SecureError, SliceSink,
 };
 
 #[test]
@@ -29,7 +29,11 @@ fn avx2_header_value_boundaries_all_positions() {
                 let mut buf = [b'x'; 256];
                 buf[pos] = bad;
                 let mut s = SliceSink::new(&mut out);
-                assert!(encode_http1_response_head(200, &[(b"x-test", &buf[..len])], &cfg, &mut s).is_err(), "expected err for bad=0x{bad:02x} at pos={pos}, len={len}");
+                assert_eq!(
+                    encode_http1_response_head(200, &[(b"x-test", &buf[..len])], &cfg, &mut s),
+                    Err(Http1EncodeError::Security(SecureError::MalformedHeaderValue)),
+                    "expected MalformedHeaderValue for bad=0x{bad:02x} at pos={pos}, len={len}"
+                );
             }
             if pos > 0 && pos + 1 < len {
                 let mut buf = [b'x'; 256];
@@ -71,12 +75,12 @@ fn trailer_allowlist_empty_small_and_large() {
     let small: &[&[u8]] = &[b"ETag", b"Server-Timing", b"x-checksum"];
     assert!(validate_trailer_allowlist(empty, small).is_ok());
     assert!(validate_trailer_allowlist([b"etag".as_slice(), b"SERVER-TIMING".as_slice()], small).is_ok());
-    assert!(validate_trailer_allowlist([b"x-other".as_slice()], small).is_err());
+    assert_eq!(validate_trailer_allowlist([b"x-other".as_slice()], small), Err(BinaryHttpError::ForbiddenHeader));
 
     let large: &[&[u8]] = &[b"h0", b"h1", b"h2", b"h3", b"h4", b"h5", b"h6", b"h7", b"h8", b"h9", b"h10"];
     assert!(validate_trailer_allowlist(empty, large).is_ok());
     assert!(validate_trailer_allowlist([b"H0".as_slice(), b"h10".as_slice()], large).is_ok());
-    assert!(validate_trailer_allowlist([b"h11".as_slice()], large).is_err());
+    assert_eq!(validate_trailer_allowlist([b"h11".as_slice()], large), Err(BinaryHttpError::ForbiddenHeader));
 }
 
 #[test]
@@ -106,7 +110,7 @@ fn uri_relative_ref_simd_and_query_encoding() {
     {
         let mut qe = QueryEncoder::new(&mut esink);
         qe.pair(b"a", b"1").unwrap();
-        assert!(qe.pair(b"overflow_key", b"val").is_err());
+        assert_eq!(qe.pair(b"overflow_key", b"val").err(), Some(UriBuildError::BufferTooSmall));
         assert_eq!(qe.pair(b"bad\r\n", b"x").err(), Some(UriBuildError::InvalidControlByte));
     }
     assert_eq!(esink.as_slice(), b"a=1");

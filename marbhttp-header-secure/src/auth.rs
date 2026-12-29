@@ -258,32 +258,116 @@ fn scan_param_name_eq(s: &[u8], i: usize) -> Result<usize, AuthError> {
     ensure!(s.get(eq) == Some(&b'='), AuthError::InvalidParam);
     Ok(eq)
 }
+#[inline(always)]
+fn scan_auth_param<const VALIDATE: bool>(s: &[u8], i: usize) -> Result<(AuthParam<'_>, usize), AuthError> {
+    let len = s.len();
+    let (name, eq) = if VALIDATE {
+        if let Some(eq) = scan_alnum_until16(s, i, b'=') {
+            (&s[i..eq], eq)
+        } else {
+            let ne = scan_token(s, i);
+            ensure!(ne > i, AuthError::InvalidParam);
+            let eq = skip_ows(s, ne);
+            ensure!(s.get(eq) == Some(&b'='), AuthError::InvalidParam);
+            (&s[i..ne], eq)
+        }
+    } else {
+        let eq = find_byte_from(s, i, b'=');
+        let mut ne = eq;
+        while ne > i && (CHAR_FLAGS[s[ne - 1] as usize] & CF_AUTH_OWS) != 0 {
+            ne -= 1;
+        }
+        (&s[i..ne], eq)
+    };
+    let vs = skip_ows_opt(s, eq + 1);
+    let (value, quoted, nx) = if VALIDATE {
+        let &first = s.get(vs).ok_or(AuthError::InvalidParam)?;
+        if first == b'"' {
+            let (v, nx, _) = scan_quoted_checked(s, vs + 1, is_ctl_byte, AuthError::InvalidControlByte, AuthError::InvalidParam)?;
+            (v, true, nx)
+        } else if let Some(end) = scan_alnum_until16(s, vs, b',') {
+            (&s[vs..end], false, end)
+        } else {
+            let ve = scan_token(s, vs);
+            ensure!(ve > vs, AuthError::InvalidParam);
+            (&s[vs..ve], false, ve)
+        }
+    } else if vs < len && s[vs] == b'"' {
+        let (v, nx) = scan_quoted_trusted(s, vs);
+        (v, true, nx)
+    } else {
+        let ve = find_byte_from(s, vs, b',');
+        let mut vt = ve;
+        while vt > vs && (CHAR_FLAGS[s[vt - 1] as usize] & CF_AUTH_OWS) != 0 {
+            vt -= 1;
+        }
+        (&s[vs..vt], false, ve)
+    };
+    let next = if VALIDATE {
+        if nx == len {
+            len
+        } else if s[nx] == b',' {
+            nx + 1 + usize::from(nx + 1 < len && s[nx + 1] == b' ')
+        } else {
+            let after = skip_ows(s, nx);
+            if after == len {
+                len
+            } else {
+                ensure!(s[after] == b',', AuthError::InvalidParam);
+                after + 1
+            }
+        }
+    } else {
+        let mut tail = nx;
+        while tail < len && s[tail] != b',' {
+            tail += 1;
+        }
+        if tail < len {
+            tail + 1
+        } else {
+            len
+        }
+    };
+    Ok((AuthParam { name, value, quoted }, next))
+}
 #[inline]
-fn validate_params_fast(s: &[u8]) -> Result<AuthParamIter<'_>, AuthError> {
+fn validate_params_each<'a>(s: &'a [u8], mut visit: impl FnMut(AuthParam<'a>)) -> Result<usize, AuthError> {
     let (mut i, len, mut count) = (0usize, s.len(), 0usize);
     loop {
         i = skip_oc_opt(s, i);
         if i == len {
             break;
         }
-        let eq = scan_param_name_eq(s, i)?;
-        let nx = parse_param_val_end(s, skip_ows_opt(s, eq + 1))?;
+        let (param, next) = scan_auth_param::<true>(s, i)?;
+        visit(param);
         count += 1;
-        if nx == len {
-            break;
-        }
-        if s[nx] == b',' {
-            i = nx + 1 + usize::from(nx + 1 < len && s[nx + 1] == b' ');
-            continue;
-        }
-        i = skip_ows(s, nx);
-        if i == len {
-            break;
-        }
-        ensure!(s[i] == b',', AuthError::InvalidParam);
-        i += 1;
+        i = next;
     }
     ensure!(count > 0, AuthError::InvalidParam);
+    Ok(count)
+}
+/// Validates comma-separated RFC 9110 §11.2 `auth-param` pairs and invokes `visit` for each [`AuthParam`] in a single pass, returning the number of parameters visited.
+///
+/// Because validation and visitation happen in one pass, `visit` may be invoked for earlier valid
+/// parameters before an error is returned on a later malformed parameter.
+///
+/// ```
+/// use marbhttp_header_secure::auth::parse_auth_params_each;
+/// let mut realm = None;
+/// let count = parse_auth_params_each(b"realm=\"api\", qop=auth", |p| {
+///     if p.name == b"realm" {
+///         realm = Some(p.value);
+///     }
+/// }).unwrap();
+/// assert_eq!((count, realm), (2, Some(b"api".as_slice())));
+/// ```
+#[inline]
+pub fn parse_auth_params_each<'a>(input: &'a [u8], visit: impl FnMut(AuthParam<'a>)) -> Result<usize, AuthError> {
+    validate_params_each(input, visit).map_err(|e| if e == AuthError::InvalidControlByte { e } else { ctl_or(input, e) })
+}
+#[inline]
+fn validate_params_fast(s: &[u8]) -> Result<AuthParamIter<'_>, AuthError> {
+    validate_params_each(s, |_| {})?;
     Ok(AuthParamIter::new(s))
 }
 #[inline(always)]
@@ -337,29 +421,12 @@ impl<'a> Iterator for AuthParamIter<'a> {
             self.rest = b"";
             return None;
         }
-        let (ns, eq) = (i, find_byte_from(s, i, b'='));
-        let mut ne = eq;
-        while ne > ns && (CHAR_FLAGS[s[ne - 1] as usize] & CF_AUTH_OWS) != 0 {
-            ne -= 1;
-        }
-        let vs = skip_ows_opt(s, eq + 1);
-        let (value, quoted, nx) = if vs < len && s[vs] == b'"' {
-            let (v, nx) = scan_quoted_trusted(s, vs);
-            (v, true, nx)
-        } else {
-            let ve = find_byte_from(s, vs, b',');
-            let mut vt = ve;
-            while vt > vs && (CHAR_FLAGS[s[vt - 1] as usize] & CF_AUTH_OWS) != 0 {
-                vt -= 1;
-            }
-            (&s[vs..vt], false, ve)
+        let Ok((param, next)) = scan_auth_param::<false>(s, i) else {
+            self.rest = b"";
+            return None;
         };
-        let mut tail = nx;
-        while tail < len && s[tail] != b',' {
-            tail += 1;
-        }
-        self.rest = if tail < len { &s[tail + 1..] } else { b"" };
-        Some(Ok(AuthParam { name: &s[ns..ne], value, quoted }))
+        self.rest = &s[next..];
+        Some(Ok(param))
     }
 }
 impl core::iter::FusedIterator for AuthParamIter<'_> {}
