@@ -61,71 +61,100 @@ fn word_delim_mask<const CHECK_CR: bool, const CHECK_RS: bool>(w: u64) -> u64 {
 }
 
 #[inline(always)]
-fn scan_swar_prefix<const CHECK_CR: bool, const CHECK_RS: bool, const TRACK_ASCII: bool>(bytes: &[u8]) -> (usize, bool) {
-    let (mut i, mut non_ascii) = (0usize, false);
-    let (chunks32, _) = bytes.as_chunks::<32>();
-    for ch in chunks32 {
-        let w0 = u64::from_ne_bytes([ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7]]);
-        let w1 = u64::from_ne_bytes([ch[8], ch[9], ch[10], ch[11], ch[12], ch[13], ch[14], ch[15]]);
-        let w2 = u64::from_ne_bytes([ch[16], ch[17], ch[18], ch[19], ch[20], ch[21], ch[22], ch[23]]);
-        let w3 = u64::from_ne_bytes([ch[24], ch[25], ch[26], ch[27], ch[28], ch[29], ch[30], ch[31]]);
-        if (word_delim_mask::<CHECK_CR, CHECK_RS>(w0) | word_delim_mask::<CHECK_CR, CHECK_RS>(w1) | word_delim_mask::<CHECK_CR, CHECK_RS>(w2) | word_delim_mask::<CHECK_CR, CHECK_RS>(w3)) != 0 {
-            break;
+fn swar_hit_pos<const TRACK_ASCII: bool>(base: usize, w: u64, m: u64, hi_acc: u64) -> (Option<usize>, bool) {
+    let rel = (m.trailing_zeros() >> 3) as usize;
+    let non_ascii = if TRACK_ASCII {
+        let lo_mask = if rel == 0 { 0u64 } else { (1u64 << (rel << 3)).wrapping_sub(1) };
+        ((hi_acc | (w & lo_mask)) & SWAR_HI) != 0
+    } else {
+        false
+    };
+    (Some(base + rel), non_ascii)
+}
+
+#[inline(always)]
+fn scan_delim_fused<const CHECK_CR: bool, const CHECK_RS: bool, const TRACK_ASCII: bool>(bytes: &[u8]) -> (Option<usize>, bool) {
+    let (mut i, mut hi_acc) = (0usize, 0u64);
+    let (c32, r32) = bytes.as_chunks::<32>();
+    for ch in c32 {
+        let w0 = u64::from_le_bytes([ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7]]);
+        let w1 = u64::from_le_bytes([ch[8], ch[9], ch[10], ch[11], ch[12], ch[13], ch[14], ch[15]]);
+        let w2 = u64::from_le_bytes([ch[16], ch[17], ch[18], ch[19], ch[20], ch[21], ch[22], ch[23]]);
+        let w3 = u64::from_le_bytes([ch[24], ch[25], ch[26], ch[27], ch[28], ch[29], ch[30], ch[31]]);
+        let m0 = word_delim_mask::<CHECK_CR, CHECK_RS>(w0);
+        let m1 = word_delim_mask::<CHECK_CR, CHECK_RS>(w1);
+        let m2 = word_delim_mask::<CHECK_CR, CHECK_RS>(w2);
+        let m3 = word_delim_mask::<CHECK_CR, CHECK_RS>(w3);
+        if (m0 | m1 | m2 | m3) != 0 {
+            if m0 != 0 {
+                return swar_hit_pos::<TRACK_ASCII>(i, w0, m0, hi_acc);
+            }
+            if TRACK_ASCII {
+                hi_acc |= w0;
+            }
+            if m1 != 0 {
+                return swar_hit_pos::<TRACK_ASCII>(i + 8, w1, m1, hi_acc);
+            }
+            if TRACK_ASCII {
+                hi_acc |= w1;
+            }
+            if m2 != 0 {
+                return swar_hit_pos::<TRACK_ASCII>(i + 16, w2, m2, hi_acc);
+            }
+            if TRACK_ASCII {
+                hi_acc |= w2;
+            }
+            return swar_hit_pos::<TRACK_ASCII>(i + 24, w3, m3, hi_acc);
         }
         if TRACK_ASCII {
-            non_ascii |= ((w0 | w1 | w2 | w3) & SWAR_HI) != 0;
+            hi_acc |= w0 | w1 | w2 | w3;
         }
         i += 32;
     }
-    while i + 8 <= bytes.len() {
-        let w = u64::from_ne_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3], bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]]);
-        if word_delim_mask::<CHECK_CR, CHECK_RS>(w) != 0 {
-            break;
+    let (c8, _) = r32.as_chunks::<8>();
+    for ch in c8 {
+        let w = u64::from_le_bytes(*ch);
+        let m = word_delim_mask::<CHECK_CR, CHECK_RS>(w);
+        if m != 0 {
+            return swar_hit_pos::<TRACK_ASCII>(i, w, m, hi_acc);
         }
         if TRACK_ASCII {
-            non_ascii |= (w & SWAR_HI) != 0;
+            hi_acc |= w;
         }
         i += 8;
     }
-    (i, non_ascii)
+    let mut hi_tail = 0u8;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' || (CHECK_CR && b == b'\r') || (CHECK_RS && b == RS) {
+            return (Some(i), TRACK_ASCII && (((hi_acc & SWAR_HI) != 0) || ((hi_tail & 0x80) != 0)));
+        }
+        if TRACK_ASCII {
+            hi_tail |= b;
+        }
+        i += 1;
+    }
+    (None, TRACK_ASCII && (((hi_acc & SWAR_HI) != 0) || ((hi_tail & 0x80) != 0)))
 }
 
 #[inline]
-fn scan_line_fused<const CHECK_RS: bool>(bytes: &[u8]) -> (Option<usize>, bool, bool) {
-    let ((mut i, mut non_ascii), mut saw_rs) = (scan_swar_prefix::<false, CHECK_RS, true>(bytes), false);
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\n' {
-            return (Some(i), non_ascii, saw_rs);
-        }
-        if CHECK_RS && b == RS {
-            saw_rs = true;
-            i += 1;
-            let (adv, na) = scan_swar_prefix::<false, false, true>(&bytes[i..]);
-            non_ascii |= na;
-            i += adv;
-            continue;
-        }
-        non_ascii |= (b & 0x80) != 0;
-        i += 1;
+fn scan_line_fused<const CHECK_RS: bool, const TRACK_ASCII: bool>(bytes: &[u8]) -> (Option<usize>, bool, bool) {
+    let (hit, mut non_ascii) = scan_delim_fused::<false, CHECK_RS, TRACK_ASCII>(bytes);
+    let Some(pos) = hit else {
+        return (None, non_ascii, false);
+    };
+    if !CHECK_RS || bytes[pos] == b'\n' {
+        return (Some(pos), non_ascii, false);
     }
-    (None, non_ascii, saw_rs)
+    let (lf_rel, na2) = scan_delim_fused::<false, false, TRACK_ASCII>(&bytes[pos + 1..]);
+    non_ascii |= na2;
+    (lf_rel.map(|rel| pos + 1 + rel), non_ascii, true)
 }
 
 #[inline]
 fn scan_outbound_fused<const CHECK_RS: bool, const TRACK_ASCII: bool>(bytes: &[u8]) -> (bool, bool) {
-    let (mut i, mut non_ascii) = scan_swar_prefix::<true, CHECK_RS, TRACK_ASCII>(bytes);
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\n' || b == b'\r' || (CHECK_RS && b == RS) {
-            return (true, non_ascii);
-        }
-        if TRACK_ASCII {
-            non_ascii |= (b & 0x80) != 0;
-        }
-        i += 1;
-    }
-    (false, non_ascii)
+    let (hit, non_ascii) = scan_delim_fused::<true, CHECK_RS, TRACK_ASCII>(bytes);
+    (hit.is_some(), non_ascii)
 }
 
 impl From<SinkOverflow> for NE {
@@ -189,112 +218,129 @@ impl NdjsonDecoder {
     fn latched(&self) -> NE {
         NE::_from_u8(self.latched_err).unwrap_or(NE::InvalidRecord)
     }
-    #[inline(always)]
-    fn charge_stream(&mut self, n: usize) -> Result<(), NE> {
-        let next = self.total_bytes.saturating_add(n as u64);
-        if next > self.config.max_stream_bytes {
-            return Err(self.fail(NE::StreamTooLarge));
+    #[inline]
+    fn check_record_valid(&self, data: &[u8], non_ascii: bool) -> Result<(), NE> {
+        if data.len() > self.config.max_record_bytes {
+            return Err(NE::RecordTooLarge);
+        } else if self.record_count >= self.config.max_records {
+            return Err(NE::TooManyRecords);
+        } else if self.config.require_utf8 && non_ascii && core::str::from_utf8(data).is_err() {
+            return Err(NE::InvalidUtf8);
         }
-        self.total_bytes = next;
         Ok(())
     }
     #[inline]
-    fn validate_record_inner(&mut self, data: &[u8], non_ascii: bool) -> Result<(), NE> {
-        if data.len() > self.config.max_record_bytes {
-            return Err(self.fail(NE::RecordTooLarge));
-        } else if self.record_count >= self.config.max_records {
-            return Err(self.fail(NE::TooManyRecords));
-        } else if self.config.require_utf8 && non_ascii && core::str::from_utf8(data).is_err() {
-            return Err(self.fail(NE::InvalidUtf8));
-        }
-        self.record_count += 1;
-        Ok(())
-    }
-    #[doc = "Advances decoding on `buf`, yielding the next [`NdjsonStep`] and exact wire bytes consumed."]
-    pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<NS<'a>, NE> {
+    fn step_with_sink<'a>(&mut self, buf: &'a [u8], mut on_record: impl FnMut(&'a [u8]) -> Result<(), SinkOverflow>) -> Result<NS<'a>, NE> {
         if matches!(self.state, NdState::Errored) {
             return Err(self.latched());
         }
         let mut pos = 0usize;
-        if matches!(self.state, NdState::Start) {
+        let mut pending_total = self.total_bytes;
+        let mut cur_state = self.state;
+        let mut cur_flags = self.line_flags;
+        let mut cur_scanned = self.scanned;
+        if matches!(cur_state, NdState::Start) {
             match crate::check_utf8_bom(buf) {
                 crate::BomCheck::Incomplete => return Ok(NS::Incomplete { consumed: 0 }),
                 crate::BomCheck::Strip => {
-                    self.charge_stream(3)?;
+                    let next = pending_total.saturating_add(3);
+                    if next > self.config.max_stream_bytes {
+                        return Err(self.fail(NE::StreamTooLarge));
+                    }
+                    pending_total = next;
                     pos = 3;
-                    self.line_flags |= LINE_SAW_BOM;
-                    self.state = NdState::Line;
+                    cur_flags |= LINE_SAW_BOM;
+                    cur_state = NdState::Line;
                 }
                 crate::BomCheck::None => {
-                    self.state = NdState::Line;
+                    cur_state = NdState::Line;
                 }
             }
         }
-        let (is_seq, max_raw) = (matches!(self.config.format, NdjsonFormat::JsonSeq), self.config.max_record_bytes.saturating_add(1));
+        let (is_seq, max_raw, req_utf8) = (matches!(self.config.format, NdjsonFormat::JsonSeq), self.config.max_record_bytes.saturating_add(1), self.config.require_utf8);
         loop {
             if pos >= buf.len() {
+                (self.state, self.total_bytes, self.line_flags, self.scanned) = (cur_state, pending_total, cur_flags, cur_scanned);
                 return Ok(NS::Incomplete { consumed: pos });
             }
             let rem = &buf[pos..];
-            if self.scanned > rem.len() {
-                self.scanned = 0;
-                self.line_flags = 0;
+            if cur_scanned > rem.len() {
+                cur_scanned = 0;
+                cur_flags = 0;
             }
             if is_seq && rem[0] != RS {
                 return Err(self.fail(NE::MissingRecordSeparator));
             }
-            let scan_start = if is_seq { self.scanned.max(1) } else { self.scanned };
+            let scan_start = if is_seq { cur_scanned.max(1) } else { cur_scanned };
             let scan_end = rem.len().min(max_raw.saturating_add(1));
             let (lf_opt, chunk_non_ascii, chunk_saw_rs) = if scan_start < scan_end {
-                if is_seq {
-                    scan_line_fused::<true>(&rem[scan_start..scan_end])
-                } else {
-                    scan_line_fused::<false>(&rem[scan_start..scan_end])
+                match (is_seq, req_utf8) {
+                    (true, true) => scan_line_fused::<true, true>(&rem[scan_start..scan_end]),
+                    (true, false) => scan_line_fused::<true, false>(&rem[scan_start..scan_end]),
+                    (false, true) => scan_line_fused::<false, true>(&rem[scan_start..scan_end]),
+                    (false, false) => scan_line_fused::<false, false>(&rem[scan_start..scan_end]),
                 }
             } else {
                 (None, false, false)
             };
-            let non_ascii = (self.line_flags & LINE_NON_ASCII) != 0 || chunk_non_ascii;
-            let saw_rs = (self.line_flags & LINE_SAW_RS) != 0 || chunk_saw_rs;
-            let had_bom = (self.line_flags & LINE_SAW_BOM) != 0;
+            let non_ascii = (cur_flags & LINE_NON_ASCII) != 0 || chunk_non_ascii;
+            let saw_rs = (cur_flags & LINE_SAW_RS) != 0 || chunk_saw_rs;
+            let had_bom = (cur_flags & LINE_SAW_BOM) != 0;
             let lf = match lf_opt {
                 Some(rel) => {
                     let e = scan_start + rel;
-                    self.scanned = 0;
-                    self.line_flags = 0;
+                    cur_scanned = 0;
+                    cur_flags = 0;
                     e
                 }
                 None => {
                     if rem.len() > max_raw {
                         return Err(self.fail(NE::RecordTooLarge));
-                    } else if self.total_bytes.saturating_add(rem.len() as u64) > self.config.max_stream_bytes {
+                    } else if pending_total.saturating_add(rem.len() as u64) > self.config.max_stream_bytes {
                         return Err(self.fail(NE::StreamTooLarge));
                     }
+                    self.state = cur_state;
+                    self.total_bytes = pending_total;
                     self.scanned = rem.len();
                     self.line_flags = (u8::from(non_ascii) * LINE_NON_ASCII) | (u8::from(saw_rs) * LINE_SAW_RS) | (u8::from(had_bom) * LINE_SAW_BOM);
                     return Ok(NS::Incomplete { consumed: pos });
                 }
             };
-            self.charge_stream(lf + 1)?;
+            let next_total = pending_total.saturating_add((lf + 1) as u64);
+            if next_total > self.config.max_stream_bytes {
+                return Err(self.fail(NE::StreamTooLarge));
+            }
+            pending_total = next_total;
             pos += lf + 1;
-            if is_seq {
-                let payload = &rem[1..lf];
+            let payload = if is_seq {
                 if saw_rs {
                     return Err(self.fail(NE::InvalidRecord));
                 }
-                self.validate_record_inner(payload, non_ascii)?;
-                return Ok(NS::Record { data: payload, consumed: pos });
+                &rem[1..lf]
+            } else {
+                let line = if lf > 0 && rem[lf - 1] == b'\r' { &rem[..lf - 1] } else { &rem[..lf] };
+                if line.is_empty() && self.config.skip_empty_lines && !had_bom {
+                    continue;
+                }
+                line
+            };
+            if let Err(e) = self.check_record_valid(payload, non_ascii) {
+                return Err(self.fail(e));
             }
-            let line = if lf > 0 && rem[lf - 1] == b'\r' { &rem[..lf - 1] } else { &rem[..lf] };
-            if line.is_empty() && self.config.skip_empty_lines && !had_bom {
-                continue;
+            if on_record(payload).is_err() {
+                return Err(NE::SinkOverflow);
             }
-            self.validate_record_inner(line, non_ascii)?;
-            return Ok(NS::Record { data: line, consumed: pos });
+            (self.state, self.total_bytes, self.line_flags, self.scanned) = (cur_state, pending_total, 0, 0);
+            self.record_count += 1;
+            return Ok(NS::Record { data: payload, consumed: pos });
         }
     }
-    #[doc = "Finalizes decoding at EOF given any unconsumed trailing bytes `rem`, returning an optional final NDJSON record when `allow_trailing_without_lf` is enabled."]
-    pub fn finish_eof<'a>(&mut self, rem: &'a [u8]) -> Result<Option<&'a [u8]>, NE> {
+    #[doc = "Advances decoding on `buf`, yielding the next [`NdjsonStep`] and exact wire bytes consumed."]
+    pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<NS<'a>, NE> {
+        self.step_with_sink(buf, |_| Ok(()))
+    }
+    #[inline]
+    fn finish_eof_with_sink<'a>(&mut self, rem: &'a [u8], on_record: impl FnOnce(&'a [u8]) -> Result<(), SinkOverflow>) -> Result<Option<&'a [u8]>, NE> {
         if matches!(self.state, NdState::Errored) {
             return Err(self.latched());
         } else if rem.is_empty() {
@@ -302,14 +348,29 @@ impl NdjsonDecoder {
         } else if matches!(self.config.format, NdjsonFormat::JsonSeq) || !self.config.allow_trailing_without_lf {
             return Err(self.fail(NE::TruncatedRecord));
         }
-        self.charge_stream(rem.len())?;
+        let next_total = self.total_bytes.saturating_add(rem.len() as u64);
+        if next_total > self.config.max_stream_bytes {
+            return Err(self.fail(NE::StreamTooLarge));
+        }
         let line = rem.strip_suffix(b"\r").unwrap_or(rem);
         if line.is_empty() && self.config.skip_empty_lines {
+            self.total_bytes = next_total;
             return Ok(None);
         }
-        let non_ascii = !line.is_ascii();
-        self.validate_record_inner(line, non_ascii)?;
+        let non_ascii = self.config.require_utf8 && !line.is_ascii();
+        if let Err(e) = self.check_record_valid(line, non_ascii) {
+            return Err(self.fail(e));
+        }
+        if on_record(line).is_err() {
+            return Err(NE::SinkOverflow);
+        }
+        self.total_bytes = next_total;
+        self.record_count += 1;
         Ok(Some(line))
+    }
+    #[doc = "Finalizes decoding at EOF given any unconsumed trailing bytes `rem`, returning an optional final NDJSON record when `allow_trailing_without_lf` is enabled."]
+    pub fn finish_eof<'a>(&mut self, rem: &'a [u8]) -> Result<Option<&'a [u8]>, NE> {
+        self.finish_eof_with_sink(rem, |_| Ok(()))
     }
 }
 #[doc = "Shared streaming NDJSON / RFC 7464 JSON-seq encoder interface unifying [`NdjsonEncoder`] and policy-enforcing wrappers."]
@@ -570,34 +631,40 @@ impl<R: std::io::Read, const BUF: usize> NdjsonReader<R, BUF> {
         }
         loop {
             self.buf.maybe_reset();
-            let saved = self.decoder.clone();
-            match self.decoder.step(self.buf.buffered()).map_err(|e| Self::latch(&mut self.latched_err, e))? {
-                NS::Record { data, consumed } => {
+            let step_res = self.decoder.step_with_sink(self.buf.buffered(), |data| {
+                out.truncate(0);
+                if out.try_extend_from_slice(data).is_err() {
                     out.truncate(0);
-                    if out.try_extend_from_slice(data).is_err() {
-                        out.truncate(0);
-                        self.decoder = saved;
-                        return Err(NdjsonReadError::Ndjson(NE::SinkOverflow));
-                    }
+                    return Err(SinkOverflow);
+                }
+                Ok(())
+            });
+            match step_res {
+                Ok(NS::Record { consumed, .. }) => {
                     self.buf.advance(consumed, true);
                     return Ok(true);
                 }
-                NS::Incomplete { consumed } => {
+                Ok(NS::Incomplete { consumed }) => {
                     self.buf.advance(consumed, true);
                     let refilled = self.refill().map_err(|err| match err {
                         NdjsonReadError::Ndjson(e) => Self::latch(&mut self.latched_err, e),
                         other => other,
                     })?;
                     if !refilled {
-                        let saved_eof = self.decoder.clone();
-                        let tail = self.decoder.finish_eof(self.buf.buffered()).map_err(|e| Self::latch(&mut self.latched_err, e))?;
-                        if let Some(rec) = tail {
+                        let eof_res = self.decoder.finish_eof_with_sink(self.buf.buffered(), |rec| {
                             out.truncate(0);
                             if out.try_extend_from_slice(rec).is_err() {
                                 out.truncate(0);
-                                self.decoder = saved_eof;
-                                return Err(NdjsonReadError::Ndjson(NE::SinkOverflow));
+                                return Err(SinkOverflow);
                             }
+                            Ok(())
+                        });
+                        let tail = match eof_res {
+                            Ok(t) => t,
+                            Err(NE::SinkOverflow) => return Err(NdjsonReadError::Ndjson(NE::SinkOverflow)),
+                            Err(e) => return Err(Self::latch(&mut self.latched_err, e)),
+                        };
+                        if tail.is_some() {
                             let n = self.buf.buffered().len();
                             self.buf.advance(n, true);
                             self.done = true;
@@ -607,6 +674,8 @@ impl<R: std::io::Read, const BUF: usize> NdjsonReader<R, BUF> {
                         return Ok(false);
                     }
                 }
+                Err(NE::SinkOverflow) => return Err(NdjsonReadError::Ndjson(NE::SinkOverflow)),
+                Err(e) => return Err(Self::latch(&mut self.latched_err, e)),
             }
         }
     }

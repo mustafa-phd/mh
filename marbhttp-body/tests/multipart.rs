@@ -1540,3 +1540,32 @@ fn multipart_rule_session_and_swapped_slice_soundness() {
     }
     assert!(dec_add.is_done());
 }
+
+#[test]
+fn multipart_utf8_filename_batching_and_swar_unescape() {
+    let fname = "résumé-über-naïve-データ-report-2026.pdf";
+    let mut enc_slice = MultipartEncoder::new(b"bnd-utf8").unwrap();
+    let mut out_buf = [0u8; 512];
+    let mut out_slice = SliceSink::new(&mut out_buf);
+
+    enc_slice.start_form_part_utf8(b"doc", Some(fname), Some(b"application/pdf"), [], &mut out_slice).unwrap();
+    enc_slice.write_body(b"PDF", &mut out_slice).unwrap();
+    enc_slice.finish(&mut out_slice).unwrap();
+    #[cfg(feature = "alloc")]
+    {
+        let mut enc_vec = MultipartEncoder::new(b"bnd-utf8").unwrap();
+        let mut out_vec = Vec::new();
+        enc_vec.start_form_part_utf8(b"doc", Some(fname), Some(b"application/pdf"), [], &mut out_vec).unwrap();
+        enc_vec.write_body(b"PDF", &mut out_vec).unwrap();
+        enc_vec.finish(&mut out_vec).unwrap();
+        assert_eq!(out_vec.as_slice(), out_slice.as_slice());
+    }
+
+    // Long clean runs (> 32 bytes) + escapes + tab + unescaped quote/trailing backslash rejection in SWAR unescape.
+    let mut dst = [0u8; 128];
+    let raw = b"0123456789abcdef0123456789abcdef\\\"quoted\\\\tail\tok";
+    let out = marbhttp_body::multipart::unescape_quoted_string(raw, &mut dst).unwrap();
+    assert_eq!(out, b"0123456789abcdef0123456789abcdef\"quoted\\tail\tok");
+    assert_eq!(marbhttp_body::multipart::unescape_quoted_string(b"0123456789abcdef\"bad", &mut dst), Err(MultipartError::InvalidContentDisposition));
+    assert_eq!(marbhttp_body::multipart::unescape_quoted_string(b"0123456789abcdef\\", &mut dst), Err(MultipartError::InvalidContentDisposition));
+}

@@ -30,6 +30,14 @@ const FORM_SAFE_MASK: [u64; 2] = {
     }
     m
 };
+static FORM_SAFE_LUT: [bool; 256] = {
+    let (mut t, mut i) = ([false; 256], 0usize);
+    while i < 128 {
+        t[i] = (FORM_SAFE_MASK[i >> 6] & (1u64 << (i & 63))) != 0;
+        i += 1;
+    }
+    t
+};
 #[inline(always)]
 const fn is_form_safe(b: u8) -> bool {
     b < 128 && (FORM_SAFE_MASK[(b >> 6) as usize] & (1u64 << (b & 63))) != 0
@@ -64,28 +72,50 @@ impl From<SinkOverflow> for FE {
     }
 }
 #[inline(always)]
-fn scan_form_unquoted_run(s: &[u8], is_name: bool) -> (usize, bool) {
-    let (mut i, mut hi) = (0usize, 0u64);
-    let (chunks, _) = s.as_chunks::<8>();
-    for c in chunks {
-        let w = u64::from_ne_bytes(*c);
-        let m = word_has_mask(w, 0) | word_has_mask(w, b'&') | word_has_mask(w, b'+') | word_has_mask(w, b'%') | if is_name { word_has_mask(w, b'=') } else { 0 };
-        if m != 0 {
-            break;
+fn scan_form_unquoted_run<const IS_NAME: bool, const TRACK_ASCII: bool>(s: &[u8]) -> (usize, bool) {
+    let (mut i, mut hi_acc) = (0usize, 0u64);
+    let (c16, _) = s.as_chunks::<16>();
+    for c in c16 {
+        let mut any = 0u8;
+        let mut k = 0;
+        while k < 16 {
+            let b = c[k];
+            any |= u8::from((b == 0) | (b == b'&') | (b == b'+') | (b == b'%') | (IS_NAME && b == b'='));
+            k += 1;
         }
-        hi |= w & 0x8080_8080_8080_8080;
-        i += 8;
+        if any != 0 {
+            let mut hi_tail = 0u8;
+            let mut j = 0;
+            while j < 16 {
+                let b = c[j];
+                if !is_form_unquoted(b, IS_NAME) {
+                    return (i + j, TRACK_ASCII && (((hi_acc & 0x8080_8080_8080_8080) != 0) || ((hi_tail & 0x80) != 0)));
+                }
+                if TRACK_ASCII {
+                    hi_tail |= b;
+                }
+                j += 1;
+            }
+        }
+        if TRACK_ASCII {
+            let w0 = u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+            let w1 = u64::from_ne_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]);
+            hi_acc |= w0 | w1;
+        }
+        i += 16;
     }
     let mut hi_tail = 0u8;
     while i < s.len() {
         let c = s[i];
-        if !is_form_unquoted(c, is_name) {
+        if !is_form_unquoted(c, IS_NAME) {
             break;
         }
-        hi_tail |= c;
+        if TRACK_ASCII {
+            hi_tail |= c;
+        }
         i += 1;
     }
-    (i, hi != 0 || (hi_tail & 0x80) != 0)
+    (i, TRACK_ASCII && (((hi_acc & 0x8080_8080_8080_8080) != 0) || ((hi_tail & 0x80) != 0)))
 }
 #[inline(always)]
 fn find_form_esc(s: &[u8]) -> usize {
@@ -494,7 +524,12 @@ impl<P: FormPolicy> FormDecoder<P> {
             }
             if is_form_unquoted(b, is_name) {
                 let start = pos;
-                let (run, has_non_ascii) = scan_form_unquoted_run(&buf[pos..], is_name);
+                let (run, has_non_ascii) = match (is_name, cfg.require_utf8) {
+                    (true, false) => scan_form_unquoted_run::<true, false>(&buf[pos..]),
+                    (false, false) => scan_form_unquoted_run::<false, false>(&buf[pos..]),
+                    (true, true) => scan_form_unquoted_run::<true, true>(&buf[pos..]),
+                    (false, true) => scan_form_unquoted_run::<false, true>(&buf[pos..]),
+                };
                 pos += run;
                 self.charge_wire(run)?;
                 return self.emit_checked(&buf[start..pos], pos, is_name, false, has_non_ascii);
@@ -641,16 +676,31 @@ fn encode_component_inner<const CHECK: bool>(raw: &[u8], first: usize, reject_nu
             slen += 3;
         }
         i += 1;
-        if i < raw.len() && is_form_safe(raw[i]) {
-            let run = 1 + find_form_unsafe(&raw[i + 1..]);
-            if slen + run <= stage.len() {
-                stage[slen..slen + run].copy_from_slice(&raw[i..i + run]);
-                slen += run;
-            } else {
+        let mut run = 0usize;
+        while i < raw.len() && FORM_SAFE_LUT[raw[i] as usize] {
+            if slen == stage.len() {
                 flush!();
-                out.try_extend_from_slice(&raw[i..i + run])?;
             }
-            i += run;
+            stage[slen] = raw[i];
+            slen += 1;
+            i += 1;
+            run += 1;
+            if run == 16 {
+                if raw.len() - i >= 16 {
+                    let wide = find_form_unsafe(&raw[i..]);
+                    if wide > 0 {
+                        if slen + wide <= stage.len() {
+                            stage[slen..slen + wide].copy_from_slice(&raw[i..i + wide]);
+                            slen += wide;
+                        } else {
+                            flush!();
+                            out.try_extend_from_slice(&raw[i..i + wide])?;
+                        }
+                        i += wide;
+                    }
+                }
+                break;
+            }
         }
     }
     if slen > 0 {

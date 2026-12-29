@@ -183,6 +183,15 @@ fn is_forbidden_trailer_obf_classified(name: &[u8], known: Option<KnownHeader>, 
 }
 #[inline(always)]
 fn check_trailer_name_with_allowlist(name: &[u8], allow: &TrailerAllowlist<'_>) -> R<()> {
+    if !allow.has_known() {
+        if is_forbidden_trailer_fast(name) {
+            return Err(SE::TrailerFramingHeader);
+        }
+        if !allow.contains_custom(name) {
+            return Err(SE::TrailerNotAllowed);
+        }
+        return Ok(());
+    }
     let known = classify_known_header(name);
     if is_forbidden_classified(name, known) {
         return Err(SE::TrailerFramingHeader);
@@ -204,13 +213,15 @@ fn validate_token_and_us(name: &[u8]) -> (bool, bool) {
 fn validate_secure_trailer_fields(name: &[u8], val_ok: bool, c: &SC, allow: Option<&TrailerAllowlist<'_>>) -> R<()> {
     bail_if!(name.len() > c.max_trailer_name, SE::TrailerMalformedName);
     let (valid, has_us) = validate_token_and_us(name);
-    let known = if allow.is_some() && !has_us && valid { classify_known_header(name) } else { None };
-    bail_if!(if allow.is_some() { is_forbidden_trailer_obf_classified(name, known, has_us) } else { is_forbidden_trailer_obf(name, has_us) }, SE::TrailerFramingHeader);
+    let need_known = allow.is_some_and(TrailerAllowlist::has_known);
+    let known = if need_known && !has_us && valid { classify_known_header(name) } else { None };
+    bail_if!(if need_known { is_forbidden_trailer_obf_classified(name, known, has_us) } else { is_forbidden_trailer_obf(name, has_us) }, SE::TrailerFramingHeader);
     bail_if!(has_us && c.strict_no_underscores, SE::TrailerUnderscore);
     bail_if!(!valid, SE::TrailerMalformedName);
     bail_if!(!val_ok, SE::TrailerMalformedValue);
     if let Some(a) = allow {
-        bail_if!(!a.contains_classified(name, known), SE::TrailerNotAllowed);
+        let allowed = if need_known { a.contains_classified(name, known) } else { a.contains_custom(name) };
+        bail_if!(!allowed, SE::TrailerNotAllowed);
     }
     Ok(())
 }
@@ -299,14 +310,18 @@ pub fn validate_trailers(rem: &[u8], c: &SC) -> R<()> {
 #[doc = "Validates a raw trailer block against [`SecureBodyConfig`] and an inbound [`TrailerAllowlist`]."]
 #[inline]
 pub fn validate_trailers_with_allowlist(rem: &[u8], c: &SC, allowlist: &TrailerAllowlist<'_>) -> R<()> {
-    validate_trailers_with(rem, c, Some(allowlist), |n| secure_trailer_name_fast_with_allow(n, allowlist))
+    if !allowlist.has_known() {
+        validate_trailers_with(rem, c, Some(allowlist), |n| !is_forbidden_trailer_fast(n) && allowlist.contains_custom(n))
+    } else {
+        validate_trailers_with(rem, c, Some(allowlist), |n| secure_trailer_name_fast_with_allow(n, allowlist))
+    }
 }
 #[doc = "Maximum number of non-[`KnownHeader`] custom trailer names stored in a [`TrailerAllowlist`] (`16`)."]
 pub const MAX_CUSTOM_ALLOWLIST: usize = 16;
 const ALLOWLIST_OVERFLOW: u8 = u8::MAX;
-const ALLOWLIST_SLOTS: usize = 32;
-const ALLOWLIST_EMPTY_SLOT: u8 = 0x1F;
-const ALLOWLIST_EMPTY_SLOTS: [u64; 3] = [(1u64 << 60) - 1, (1u64 << 60) - 1, (1u64 << 40) - 1];
+const ALLOWLIST_SLOTS: usize = 24;
+const ALLOWLIST_EMPTY_SLOT: u8 = 0;
+const ALLOWLIST_EMPTY_SLOTS: [u8; ALLOWLIST_SLOTS] = [ALLOWLIST_EMPTY_SLOT; ALLOWLIST_SLOTS];
 const _: () = assert!(KnownHeader::COUNT <= 128);
 #[inline(always)]
 const fn known_has(mask: [u64; 2], idx: usize) -> bool {
@@ -337,31 +352,17 @@ fn hash_header_ci(name: &[u8], seed: u64) -> u32 {
     (mixed ^ (mixed >> 32)) as u32
 }
 #[inline(always)]
-fn allowlist_slot_pos(slot: usize) -> (usize, usize) {
-    if slot < 12 {
-        (0, slot * 5)
-    } else if slot < 24 {
-        (1, (slot - 12) * 5)
-    } else {
-        (2, (slot - 24) * 5)
-    }
+fn allowlist_slot_and_tag(h: u32) -> (usize, u8) {
+    let slot = ((u64::from(h) * (ALLOWLIST_SLOTS as u64)) >> 32) as usize;
+    let tag = ((h >> 24) as u8) & 0x0F;
+    (slot, (if tag == 0 { 1 } else { tag }) << 4)
 }
-#[inline(always)]
-fn allowlist_slot_get(slots: &[u64; 3], slot: usize) -> u8 {
-    let (word, shift) = allowlist_slot_pos(slot);
-    ((slots[word] >> shift) & 0x1F) as u8
-}
-#[inline(always)]
-fn allowlist_slot_set(slots: &mut [u64; 3], slot: usize, val: u8) {
-    let (word, shift) = allowlist_slot_pos(slot);
-    slots[word] = (slots[word] & !(0x1Fu64 << shift)) | (((val & 0x1F) as u64) << shift);
-}
-#[doc = "Compiled O(1) trailer allowlist using a 128-bit [`KnownHeader`] bitmask plus up to [`MAX_CUSTOM_ALLOWLIST`] (16) custom names indexed by a seeded 32-slot open-addressed hash table."]
+#[doc = "Compiled O(1) trailer allowlist using a 128-bit [`KnownHeader`] bitmask plus up to [`MAX_CUSTOM_ALLOWLIST`] (16) custom names indexed by a seeded 24-slot tagged open-addressed hash table."]
 #[derive(Clone, Copy, Debug)]
 pub struct TrailerAllowlist<'a> {
     known_mask: [u64; 2],
     seed: u64,
-    slots: [u64; 3],
+    slots: [u8; ALLOWLIST_SLOTS],
     custom_len_mask: u32,
     custom_len: u8,
     custom: [&'a [u8]; MAX_CUSTOM_ALLOWLIST],
@@ -380,7 +381,7 @@ impl PartialEq for TrailerAllowlist<'_> {
         let n = self.custom_len as usize;
         let mut i = 0;
         while i < n {
-            if !other.contains_classified(self.custom[i], None) {
+            if !other.contains_custom(self.custom[i]) {
                 return false;
             }
             i += 1;
@@ -441,6 +442,10 @@ impl<'a> TrailerAllowlist<'a> {
         }
         self
     }
+    #[inline(always)]
+    const fn has_known(&self) -> bool {
+        (self.known_mask[0] | self.known_mask[1]) != 0
+    }
     #[inline]
     fn push_name_classified(&mut self, n: &'a [u8], known: Option<KnownHeader>) -> bool {
         if let Some(kh) = known {
@@ -448,22 +453,25 @@ impl<'a> TrailerAllowlist<'a> {
             return true;
         }
         let len = self.custom_len as usize;
-        let mut slot = (hash_header_ci(n, self.seed) as usize) & (ALLOWLIST_SLOTS - 1);
+        let (mut slot, want_tag) = allowlist_slot_and_tag(hash_header_ci(n, self.seed));
         loop {
-            let entry = allowlist_slot_get(&self.slots, slot);
+            let entry = self.slots[slot];
             if entry == ALLOWLIST_EMPTY_SLOT {
                 if len >= MAX_CUSTOM_ALLOWLIST {
                     return false;
                 }
                 self.custom[len] = n;
-                allowlist_slot_set(&mut self.slots, slot, len as u8);
+                self.slots[slot] = want_tag | (len as u8);
                 self.custom_len = (len + 1) as u8;
                 self.custom_len_mask |= 1u32 << n.len().min(31);
                 return true;
-            } else if n.eq_ignore_ascii_case(self.custom[entry as usize]) {
+            } else if (entry & 0xF0) == want_tag && marbhttp_header_secure::_swar::eq_ascii_ci(n, self.custom[(entry & 0x0F) as usize]) {
                 return true;
             }
-            slot = (slot + 1) & (ALLOWLIST_SLOTS - 1);
+            slot += 1;
+            if slot == ALLOWLIST_SLOTS {
+                slot = 0;
+            }
         }
     }
     #[inline]
@@ -486,11 +494,14 @@ impl<'a> TrailerAllowlist<'a> {
             self.slots = ALLOWLIST_EMPTY_SLOTS;
             let mut j = 0;
             while j < prev {
-                let mut slot = (hash_header_ci(self.custom[j], self.seed) as usize) & (ALLOWLIST_SLOTS - 1);
-                while allowlist_slot_get(&self.slots, slot) != ALLOWLIST_EMPTY_SLOT {
-                    slot = (slot + 1) & (ALLOWLIST_SLOTS - 1);
+                let (mut slot, want_tag) = allowlist_slot_and_tag(hash_header_ci(self.custom[j], self.seed));
+                while self.slots[slot] != ALLOWLIST_EMPTY_SLOT {
+                    slot += 1;
+                    if slot == ALLOWLIST_SLOTS {
+                        slot = 0;
+                    }
                 }
-                allowlist_slot_set(&mut self.slots, slot, j as u8);
+                self.slots[slot] = want_tag | (j as u8);
                 j += 1;
             }
         }
@@ -562,30 +573,47 @@ impl<'a> TrailerAllowlist<'a> {
         Self::from_trailer_header_with_seed(value, next_allowlist_seed())
     }
     #[inline(always)]
+    fn contains_custom(&self, name: &[u8]) -> bool {
+        if (self.custom_len_mask & (1u32 << name.len().min(31))) == 0 {
+            return false;
+        }
+        if self.custom_len <= 2 {
+            if marbhttp_header_secure::_swar::eq_ascii_ci(name, self.custom[0]) {
+                return true;
+            }
+            return self.custom_len == 2 && marbhttp_header_secure::_swar::eq_ascii_ci(name, self.custom[1]);
+        }
+        let (mut slot, want_tag) = allowlist_slot_and_tag(hash_header_ci(name, self.seed));
+        loop {
+            let entry = self.slots[slot];
+            if entry == ALLOWLIST_EMPTY_SLOT {
+                return false;
+            } else if (entry & 0xF0) == want_tag && marbhttp_header_secure::_swar::eq_ascii_ci(name, self.custom[(entry & 0x0F) as usize]) {
+                return true;
+            }
+            slot += 1;
+            if slot == ALLOWLIST_SLOTS {
+                slot = 0;
+            }
+        }
+    }
+    #[inline(always)]
     fn contains_classified(&self, name: &[u8], known: Option<KnownHeader>) -> bool {
         if name.is_empty() || self.is_overflowed() {
             return false;
         } else if let Some(kh) = known {
             return known_has(self.known_mask, kh.index());
-        } else if self.custom_len == 0 || (self.custom_len_mask & (1u32 << name.len().min(31))) == 0 {
-            return false;
         }
-        let mut slot = (hash_header_ci(name, self.seed) as usize) & (ALLOWLIST_SLOTS - 1);
-        loop {
-            let entry = allowlist_slot_get(&self.slots, slot);
-            if entry == ALLOWLIST_EMPTY_SLOT {
-                return false;
-            } else if name.eq_ignore_ascii_case(self.custom[entry as usize]) {
-                return true;
-            }
-            slot = (slot + 1) & (ALLOWLIST_SLOTS - 1);
-        }
+        self.contains_custom(name)
     }
     #[doc = "Returns `true` if `name` is permitted by this allowlist (always `false` if [`Self::is_overflowed`])."]
     #[inline(always)]
     pub fn contains(&self, name: &[u8]) -> bool {
         if name.is_empty() || self.is_overflowed() {
             return false;
+        }
+        if !self.has_known() {
+            return self.contains_custom(name);
         }
         self.contains_classified(name, classify_known_header(name))
     }
@@ -752,20 +780,28 @@ fn check_outbound_trailer_dual(count: usize, total_bytes: usize, name: &[u8], va
             Ok(())
         }
         [Some(a), None] | [None, Some(a)] => {
-            let known = if has_us { None } else { classify_known_header(name) };
-            bail_if!(is_forbidden_classified(name, known) || !a.contains_classified(name, known), EncodeError::ForbiddenTrailer);
+            if has_us || !a.has_known() {
+                bail_if!(is_forbidden_trailer_fast(name) || !a.contains_custom(name), EncodeError::ForbiddenTrailer);
+            } else {
+                let known = classify_known_header(name);
+                bail_if!(is_forbidden_classified(name, known) || !a.contains_classified(name, known), EncodeError::ForbiddenTrailer);
+            }
             Ok(())
         }
         [Some(a1), Some(a2)] => {
-            let known = if has_us { None } else { classify_known_header(name) };
-            bail_if!(is_forbidden_classified(name, known) || !a1.contains_classified(name, known) || !a2.contains_classified(name, known), EncodeError::ForbiddenTrailer);
+            if has_us || (!a1.has_known() && !a2.has_known()) {
+                bail_if!(is_forbidden_trailer_fast(name) || !a1.contains_custom(name) || !a2.contains_custom(name), EncodeError::ForbiddenTrailer);
+            } else {
+                let known = classify_known_header(name);
+                bail_if!(is_forbidden_classified(name, known) || !a1.contains_classified(name, known) || !a2.contains_classified(name, known), EncodeError::ForbiddenTrailer);
+            }
             Ok(())
         }
     }
 }
 #[inline]
 fn slice_allowlist_contains(allow: &[&[u8]], name: &[u8]) -> bool {
-    !name.is_empty() && allow.iter().any(|&a| !a.is_empty() && a.eq_ignore_ascii_case(name))
+    !name.is_empty() && allow.iter().any(|&a| !a.is_empty() && marbhttp_header_secure::_swar::eq_ascii_ci(a, name))
 }
 #[inline]
 fn check_outbound_trailer(count: usize, total_bytes: usize, name: &[u8], value: &[u8], has_us: bool, lim: OutboundTrailerLimits, allowlist: Option<&TrailerAllowlist<'_>>) -> Result<(), EncodeError> {

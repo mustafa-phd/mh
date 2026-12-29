@@ -116,6 +116,9 @@ impl<'a, W: Write> VecFlushSink<'a, W> {
     }
     #[inline]
     fn flush_buf(&mut self) -> Result<(), SinkOverflow> {
+        if self.io_err.is_some() {
+            return Err(SinkOverflow);
+        }
         if !self.buf.is_empty() {
             if let Err(e) = self.inner.write_all(self.buf) {
                 self.io_err = Some(e);
@@ -156,8 +159,32 @@ impl<W: Write> ByteSink for VecFlushSink<'_, W> {
     fn reserve(&mut self, additional: usize) {
         self.buf.reserve(additional.min(Self::FLUSH_THRESHOLD));
     }
+    #[inline(always)]
+    fn is_unbounded(&self) -> bool {
+        true
+    }
+    #[inline(always)]
+    fn claim_is_zero_fill(&self) -> bool {
+        true
+    }
+    #[inline(always)]
+    fn try_claim_slice(&mut self, len: usize) -> Option<&mut [u8]> {
+        if self.io_err.is_some() || len > Self::FLUSH_THRESHOLD {
+            return None;
+        }
+        if self.buf.len().saturating_add(len) > Self::FLUSH_THRESHOLD && self.flush_buf().is_err() {
+            return None;
+        }
+        let s = self.buf.len();
+        let e = s + len;
+        self.buf.resize(e, 0);
+        Some(&mut self.buf[s..e])
+    }
     #[inline]
     fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> {
+        if self.io_err.is_some() {
+            return Err(SinkOverflow);
+        }
         if self.buf.len() >= Self::FLUSH_THRESHOLD {
             self.flush_buf()?;
         }
@@ -166,6 +193,9 @@ impl<W: Write> ByteSink for VecFlushSink<'_, W> {
     }
     #[inline]
     fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> {
+        if self.io_err.is_some() {
+            return Err(SinkOverflow);
+        }
         if self.buf.len().saturating_add(bytes.len()) <= Self::FLUSH_THRESHOLD {
             self.buf.extend_from_slice(bytes);
             return Ok(());
