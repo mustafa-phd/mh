@@ -8,14 +8,15 @@ Guardrails for contributors and automated coding agents working in `mustafa-phd/
 - **Zero third-party runtime dependencies** on the 6 `marbhttp-*` library crates.
 - **`no_std` compatibility**: all 6 library crates must continue to compile with `--no-default-features`.
 - **Safety & MSRV**: preserve `#![forbid(unsafe_code)]` on `marbhttp-header-secure`, `marbhttp-body`, `marbhttp-body-secure`, `marbhttp-h2`, and `marbhttp-h3`, and keep MSRV at Rust 1.89.
-- **Structural guardrails** (blocking in `.githooks/pre-commit`):
+- **Structural guardrails** (blocking in `.githooks/pre-commit` via `scripts/verify_guardrails.sh`):
   - **Zero forbidden attributes**: no `#[allow(...)]`, `#[ignore]`, or `#[rustfmt::skip]` (inner or outer) in `marbhttp-*` or `bench`.
   - **Zero inline `#[cfg(test)]` modules**: no inline `#[cfg(*test*)]` blocks in `src/` across any of the 6 `marbhttp-*` library crates (keep tests in `tests/`).
+  - **Panic-freedom in library `src/`**: zero `.unwrap()`, `todo!(`, or `unimplemented!(` in `marbhttp-*/src/`, and zero `.expect(`, `panic!(`, or `unreachable!(` in hot parser/decoder/encoder paths or outside audited cold/infallible sites.
 - **Lightweight workflows**: keep `.github/workflows/` lightweight auto-merge only (do not modify `.github/workflows/instant-merge.yml` or add heavy CI jobs).
 
 ## Required Local Verification
 
-Enable the versioned repository Git hooks once per clone (`.githooks/pre-commit` enforces the structural guardrails—zero forbidden attributes and zero inline `#[cfg(test)]` in `marbhttp-*/src`—plus locked workspace + fuzz metadata, workspace + tracked `.rs` (`check_rustfmt_tracked`) + fuzz formatting, split `no_std` `--lib --tests` Clippy across alloc-free HTTP/1.x, `--no-default-features --features alloc` across all 4 HTTP/1.x crates, and `alloc` HTTP/2 & HTTP/3 crates, and workspace + optional-feature + HTTP/3 (`std`) + fuzz Clippy; `.githooks/pre-push` runs debug workspace tests + parallel per-crate doctests, release `--lib --tests --bins` tests, `rfc_conformance`, `sec_diff`, `difffuzz`, `fuzz_all`, `proto_harness --self-test`, warning-free default + split `no_std` and `alloc` rustdoc checks, split `no_std` unit + parallel doc tests, `alloc` tests, all 5 x86_64 SIMD tiers including non-BMI AVX2 and AVX-512, `scripts/miri_verify.sh --check-targets`, optional Miri (`--quick`), optional tool-gated `marbhttp-h3 --features tokio-quiche` Clippy + tests when `cmake`/`clang`/`perl`/`go` are installed, shell syntax checks, offline competitor tests, and locked fuzz fmt + check + Clippy):
+Enable the versioned repository Git hooks once per clone (`.githooks/pre-commit` enforces the structural guardrails via `scripts/verify_guardrails.sh`—zero forbidden attributes, zero inline `#[cfg(test)]` in `marbhttp-*/src`, and library `src/` panic-freedom—plus locked workspace + fuzz metadata, workspace + tracked `.rs` (`check_rustfmt_tracked`) + fuzz formatting, split `no_std` `--lib --tests` Clippy across alloc-free HTTP/1.x, `--no-default-features --features alloc` across all 4 HTTP/1.x crates, and `alloc` HTTP/2 & HTTP/3 crates, and workspace + optional-feature + HTTP/3 (`std`) + fuzz Clippy; `.githooks/pre-push` runs debug workspace tests + parallel per-crate doctests, release `--lib --tests --bins` tests, `rfc_conformance`, `sec_diff`, `difffuzz`, `fuzz_all`, `proto_harness --self-test`, warning-free default + split `no_std` and `alloc` rustdoc checks, split `no_std` unit + parallel doc tests, `alloc` tests, all 5 x86_64 SIMD tiers including non-BMI AVX2 and AVX-512, `scripts/miri_verify.sh --check-targets`, optional Miri (`--quick`), optional tool-gated `marbhttp-h3 --features tokio-quiche` Clippy + tests when `cmake`/`clang`/`perl`/`go` are installed, shell syntax checks, offline competitor tests, and locked fuzz fmt + check + Clippy):
 
 ```bash
 git config core.hooksPath .githooks
@@ -24,6 +25,7 @@ git config core.hooksPath .githooks
 Run all of the following locally before opening or updating a PR (use `bash scripts/test_debug_fast.sh` as the primary fast debug test entry point—it runs workspace `--lib --tests --bins` plus parallel per-crate doctests in under 3s warm, and is shared by `.githooks/pre-push` and `bench/verify/run_security_verify.sh`):
 
 ```bash
+bash scripts/verify_guardrails.sh
 cargo metadata --locked --format-version 1 >/dev/null
 cargo metadata --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --format-version 1 >/dev/null
 cargo fmt --all -- --check

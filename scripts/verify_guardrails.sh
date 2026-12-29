@@ -57,13 +57,8 @@ cold_only_panic_re = re.compile(r'\.expect\s*\(|\b(?:panic|unreachable)!\s*[(\[{
 # Audited cold/infallible sites in marbhttp-*/src/ (NOT hot parser paths).
 # Any new `.expect(`, `panic!(`, or `unreachable!(` outside these files fails loudly.
 audited_cold_panic_files = {
-    "marbhttp-body/src/codec.rs",
-    "marbhttp-h2/src/sched.rs",
-    "marbhttp-h3/src/conn.rs",
     "marbhttp-header/src/lib.rs",
-    "marbhttp-header/src/simd.rs",
     "marbhttp-header-secure/src/extensions.rs",
-    "marbhttp-header-secure/src/head.rs",
 }
 
 # Hot parser/decoder/encoder paths that must remain 100% free of all panicking ops.

@@ -83,9 +83,10 @@ errors. A Garden run remains open work for a machine with Docker.
 
 ## Reproduce
 
-Matches `.githooks/pre-commit` and `.githooks/pre-push`:
+Matches `.githooks/pre-commit` (including `scripts/verify_guardrails.sh` for forbidden attributes, inline `#[cfg(test)]`, and library `src/` panic-freedom) and `.githooks/pre-push`:
 
 ```bash
+bash scripts/verify_guardrails.sh
 cargo metadata --locked --format-version 1 >/dev/null
 cargo metadata --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --format-version 1 >/dev/null
 cargo fmt --all -- --check

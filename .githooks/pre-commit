@@ -11,22 +11,6 @@ run_step() {
     fi
 }
 
-check_forbidden_attrs() {
-    hits=$(find marbhttp-* bench -name '*.rs' -not -path '*/target/*' -exec grep -HnE '#!?\[(allow\(|ignore(\]| |=|\()|rustfmt::skip\])' {} + || true)
-    if [ -n "$hits" ]; then
-        printf '[pre-commit] ERROR: forbidden attributes (#[allow(...)], #[ignore], #[rustfmt::skip]) found:\n%s\n' "$hits" >&2
-        return 1
-    fi
-}
-
-check_inline_tests() {
-    hits=$(find marbhttp-*/src -name '*.rs' -exec grep -HnE '#!?\[cfg\(.*test' {} + || true)
-    if [ -n "$hits" ]; then
-        printf '[pre-commit] ERROR: inline #[cfg(*test*)] found in marbhttp-*/src:\n%s\n' "$hits" >&2
-        return 1
-    fi
-}
-
 check_lockfile() {
     cargo metadata --locked --format-version 1 >/dev/null
     cargo metadata --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --format-version 1 >/dev/null
@@ -38,8 +22,7 @@ check_rustfmt_tracked() {
     done | xargs rustfmt --config-path rustfmt.toml --edition 2024 --check
 }
 
-run_step check_forbidden_attrs
-run_step check_inline_tests
+run_step bash scripts/verify_guardrails.sh
 run_step check_lockfile
 run_step cargo fmt --all -- --check
 run_step check_rustfmt_tracked

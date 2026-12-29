@@ -152,14 +152,15 @@ cargo run --example h3_roundtrip -p marbhttp-h3
 
 ## Local Verification & Benchmarks
 
-`.githooks/pre-commit` enforces blocking structural guardrails alongside `no_std` (`--no-default-features`), `#![forbid(unsafe_code)]`, rustfmt, and Clippy checks:
+`.githooks/pre-commit` enforces blocking structural guardrails via `scripts/verify_guardrails.sh` alongside `no_std` (`--no-default-features`), `#![forbid(unsafe_code)]`, rustfmt, and Clippy checks:
 
 - **Zero forbidden attributes**: no `#[allow(...)]`, `#[ignore]`, or `#[rustfmt::skip]` in `marbhttp-*` or `bench`.
 - **Zero inline `#[cfg(test)]` modules**: no inline `#[cfg(*test*)]` blocks in `src/` across any of the 6 `marbhttp-*` library crates.
+- **Panic-freedom in library `src/`**: zero `.unwrap()`, `todo!(`, or `unimplemented!(` in `marbhttp-*/src/`, and zero `.expect(`, `panic!(`, or `unreachable!(` in hot parser/decoder/encoder paths or outside audited cold/infallible sites.
 
 ```bash
 # Enable versioned repository Git hooks once per clone
-# (.githooks/pre-commit runs the structural guardrails above, locked workspace + fuzz metadata,
+# (.githooks/pre-commit runs `scripts/verify_guardrails.sh` for the structural guardrails above, locked workspace + fuzz metadata,
 #  workspace + tracked `.rs` (`check_rustfmt_tracked`) + fuzz fmt, split no_std `--lib --tests` Clippy
 #  (alloc-free HTTP/1.x, `--no-default-features --features alloc` across all 4 HTTP/1.x crates, and alloc HTTP/2 & HTTP/3),
 #  and workspace + optional-feature + HTTP/3 (`std`) + fuzz Clippy;
@@ -170,6 +171,9 @@ cargo run --example h3_roundtrip -p marbhttp-h3
 #  (`--quick`), optional tool-gated `marbhttp-h3 --features tokio-quiche` Clippy + tests (requires `cmake`, `clang`, `perl`, and
 #  `go`), shell syntax checks, bench/competitors_ext offline tests, and locked fuzz fmt + check + Clippy)
 git config core.hooksPath .githooks
+
+# Run static structural and panic-freedom guardrails
+bash scripts/verify_guardrails.sh
 
 # Verify locked Cargo metadata across workspace and fuzz crate
 cargo metadata --locked --format-version 1 >/dev/null
