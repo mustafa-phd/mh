@@ -265,3 +265,179 @@ fn typed_extended_connect_head_and_capsule_roundtrip() {
     .unwrap();
     assert_eq!(caps, vec![(CAPSULE_TYPE_DATAGRAM, b"ext-connect-dgram".to_vec())]);
 }
+
+#[test]
+fn configurable_local_reset_stream_cap_burst_overflow_and_pruning() {
+    use super::common::{data_f, hdr_f};
+
+    assert_eq!(H2Config::new().max_local_reset_streams, 1_024);
+
+    // 1. Burst >64 local resets (100 streams) with cap=128 promotes seamlessly from inline to overflow without evicting stream 1.
+    let mut srv = H2Connection::new(H2Config::new().with_max_concurrent_streams(200).with_max_control_frames(1_000).with_max_local_reset_streams(128));
+    let req_blk = enc_headers(&get4(b"burst.example", b"/item"), 0);
+    let mut rst_out = Vec::new();
+    for i in 0..100u32 {
+        let sid = 1 + i * 2;
+        srv.feed_frame(&hdr_f(sid, false, true, &req_blk)).unwrap();
+        srv.send_rst_stream(sid, ErrorCode::Cancel, &mut rst_out).unwrap();
+    }
+    assert_eq!(srv.local_reset_stream_count(), 100);
+    // Both oldest (1) and newest (199) locally reset streams ignore late peer DATA/HEADERS frames instead of ConnectionStreamClosed.
+    assert_eq!(srv.feed_frame(&data_f(1, false, b"late")).unwrap().0, H2Event::Ignored { frame_type: FrameType::Data, stream_id: 1 });
+    assert_eq!(srv.feed_frame(&hdr_f(1, true, true, &req_blk)).unwrap().0, H2Event::Ignored { frame_type: FrameType::Headers, stream_id: 1 });
+    assert_eq!(srv.feed_frame(&data_f(199, true, b"late")).unwrap().0, H2Event::Ignored { frame_type: FrameType::Data, stream_id: 199 });
+
+    // Prune <= 100 removes streams 1..=99 (50 streams) while retaining 101..=199 (50 streams).
+    srv.prune_local_reset_streams(100);
+    assert_eq!(srv.local_reset_stream_count(), 50);
+    assert_eq!(srv.feed_frame(&data_f(1, false, b"after-prune")), Err(H2Error::ConnectionStreamClosed));
+    assert_eq!(srv.feed_frame(&data_f(101, false, b"still-tracked")).unwrap().0, H2Event::Ignored { frame_type: FrameType::Data, stream_id: 101 });
+
+    // 2. Tightened inline cap=4 evicts FIFO without heap overflow, and inline prune_local_reset_streams works.
+    let mut small = H2Connection::new(H2Config::new().with_max_local_reset_streams(4));
+    for i in 0..6u32 {
+        let sid = 1 + i * 2;
+        small.feed_frame(&hdr_f(sid, false, true, &req_blk)).unwrap();
+        small.send_rst_stream(sid, ErrorCode::Cancel, &mut rst_out).unwrap();
+    }
+    assert_eq!(small.local_reset_stream_count(), 4);
+    assert_eq!(small.feed_frame(&data_f(1, false, b"evicted")), Err(H2Error::ConnectionStreamClosed));
+    assert_eq!(small.feed_frame(&data_f(3, false, b"evicted")), Err(H2Error::ConnectionStreamClosed));
+    for sid in [5, 7, 9, 11] {
+        assert_eq!(small.feed_frame(&data_f(sid, false, b"kept")).unwrap().0, H2Event::Ignored { frame_type: FrameType::Data, stream_id: sid });
+    }
+    small.prune_local_reset_streams(7);
+    assert_eq!(small.local_reset_stream_count(), 2);
+    assert_eq!(small.feed_frame(&data_f(7, false, b"pruned")), Err(H2Error::ConnectionStreamClosed));
+    assert_eq!(small.feed_frame(&data_f(9, false, b"kept")).unwrap().0, H2Event::Ignored { frame_type: FrameType::Data, stream_id: 9 });
+
+    // 3. Cap=0 disables local reset retention completely.
+    let mut zero = H2Connection::new(H2Config::new().with_max_local_reset_streams(0));
+    zero.feed_frame(&hdr_f(1, false, true, &req_blk)).unwrap();
+    zero.send_rst_stream(1, ErrorCode::Cancel, &mut rst_out).unwrap();
+    assert_eq!(zero.local_reset_stream_count(), 0);
+    assert_eq!(zero.feed_frame(&data_f(1, false, b"no-grace")), Err(H2Error::ConnectionStreamClosed));
+}
+
+#[test]
+fn configurable_max_settings_entries_inbound_outbound_and_h2c() {
+    use super::common::enc_raw_settings;
+    use marbhttp_h2::encode_http2_settings;
+
+    assert_eq!(H2Config::new().max_settings_entries, 64);
+    assert_eq!(H2Config::new().with_max_settings_entries(100_000).max_settings_entries, 4_096);
+
+    let mk_exts = |n: usize| -> Vec<Setting> { (0..n).map(|i| Setting { id: SettingId::Unknown(0x7000 + i as u16), value: i as u32 }).collect() };
+    let mk_raw = |n: usize| -> Vec<(u16, u32)> { (0..n).map(|i| (0x7000 + i as u16, i as u32)).collect() };
+    let mk_h2c = |n: usize| -> Vec<u8> {
+        let mut b64 = Vec::new();
+        encode_http2_settings(&mk_exts(n), &mut b64).unwrap();
+        upg_req("GET", "/cfg", "settings.example", core::str::from_utf8(&b64).unwrap(), "")
+    };
+
+    // 1. Tightened cap = 32 across inbound, outbound (send_settings + send_local_settings_with_extensions), and h2c.
+    let cfg32 = H2Config::new().with_max_settings_entries(32);
+    let mut s32 = H2Connection::new(cfg32);
+    assert_eq!(s32.feed_frame(&enc_raw_settings(&mk_raw(32))).unwrap().0, H2Event::Settings { ack: false });
+    assert_eq!(s32.feed_frame(&enc_raw_settings(&mk_raw(33))), Err(H2Error::ControlFrameLimitExceeded));
+
+    let mut out = Vec::new();
+    let mut s32_out = H2Connection::new(cfg32);
+    assert_eq!((s32_out.send_settings(&mk_exts(33), &mut out), out.is_empty()), (Err(H2Error::ControlFrameLimitExceeded), true));
+    assert!(s32_out.send_settings(&mk_exts(32), &mut out).is_ok());
+    out.clear();
+    // Server local settings emit 5 base parameters, so 27 extensions = 32 total (allowed), 28 = 33 (rejected).
+    assert_eq!((s32_out.send_local_settings_with_extensions(&mk_exts(28), &mut out), out.is_empty()), (Err(H2Error::ControlFrameLimitExceeded), true));
+    assert!(s32_out.send_local_settings_with_extensions(&mk_exts(27), &mut out).is_ok());
+    out.clear();
+    // Subsequent call after initial local settings sent checks extensions.len() directly against 32.
+    assert_eq!((s32_out.send_local_settings_with_extensions(&mk_exts(33), &mut out), out.is_empty()), (Err(H2Error::ControlFrameLimitExceeded), true));
+    assert!(s32_out.send_local_settings_with_extensions(&mk_exts(32), &mut out).is_ok());
+
+    assert!(H2Connection::from_h2c_upgrade(cfg32, &mk_h2c(32)).is_ok());
+    assert_eq!(H2Connection::from_h2c_upgrade(cfg32, &mk_h2c(33)).unwrap_err(), H2Error::ControlFrameLimitExceeded);
+
+    // 2. Raised cap = 128 across inbound (including >64 ext spill & rollback), outbound, and h2c.
+    let cfg128 = H2Config::new().with_max_settings_entries(128);
+    let mut s128_bad = H2Connection::new(cfg128);
+    let mut bad_pairs = mk_raw(100);
+    bad_pairs.push((SettingId::MaxFrameSize.as_u16(), 100));
+    assert_eq!((s128_bad.feed_frame(&enc_raw_settings(&bad_pairs)), s128_bad.remote_extension_settings().len()), (Err(H2Error::ProtocolError), 0));
+
+    let mut s128 = H2Connection::new(cfg128);
+    assert_eq!(s128.feed_frame(&enc_raw_settings(&mk_raw(128))).unwrap().0, H2Event::Settings { ack: false });
+    assert_eq!(s128.remote_extension_settings().len(), 32);
+    assert_eq!(s128.feed_frame(&enc_raw_settings(&mk_raw(129))), Err(H2Error::ControlFrameLimitExceeded));
+
+    out.clear();
+    let mut s128_out = H2Connection::new(cfg128);
+    assert_eq!((s128_out.send_settings(&mk_exts(129), &mut out), out.is_empty()), (Err(H2Error::ControlFrameLimitExceeded), true));
+    assert!(s128_out.send_settings(&mk_exts(128), &mut out).is_ok());
+    out.clear();
+    assert_eq!((s128_out.send_local_settings_with_extensions(&mk_exts(124), &mut out), out.is_empty()), (Err(H2Error::ControlFrameLimitExceeded), true));
+    assert!(s128_out.send_local_settings_with_extensions(&mk_exts(123), &mut out).is_ok());
+    let mut c128 = H2Connection::new_client(cfg128);
+    assert_eq!(c128.feed_frame(&out).unwrap().0, H2Event::Settings { ack: false });
+    assert_eq!(c128.remote_extension_setting(0x7000), Some(0));
+
+    let (h2c_conn, _, _) = H2Connection::from_h2c_upgrade(cfg128, &mk_h2c(128)).unwrap();
+    assert_eq!(h2c_conn.remote_extension_setting(0x7000), Some(0));
+    assert_eq!(H2Connection::from_h2c_upgrade(cfg128, &mk_h2c(129)).unwrap_err(), H2Error::ControlFrameLimitExceeded);
+}
+
+#[test]
+fn typed_header_map_trailers_sensitive_wire_encoding_and_validation() {
+    use marbhttp_h2::{Header, HeaderMap, Span, StreamState};
+
+    let (mut cli, mut srv, mut wire) = (cli(), srv(), Vec::new());
+    let sid = cli.send_request(&get4(b"trailers.example", b"/upload"), false, &mut wire).unwrap();
+    srv.feed_frame(&wire).unwrap();
+    wire.clear();
+    srv.send_response(sid, &[(b":status", b"200")], false, &mut wire).unwrap();
+    cli.feed_frame(&wire).unwrap();
+    wire.clear();
+
+    // 1. Reject pseudo-headers and RFC 9113 / RFC 9110 forbidden headers atomically.
+    let pseudo_hdr = Header { name: Span { off: 0, len: 7 }, value: Span { off: 7, len: 3 } };
+    assert_eq!(HeaderMap::from_headers(b":status200", &[pseudo_hdr]), Err(SecureError::MalformedHeaderName));
+    for forbidden in [b"Host".as_slice(), b"Content-Length", b"Transfer-Encoding", b"Connection", b"TE"] {
+        let mut bad = HeaderMap::new();
+        bad.insert(forbidden, b"1").unwrap();
+        assert_eq!((srv.send_trailers_map(sid, &bad, &mut wire), wire.is_empty(), srv.stream_state(sid)), (Err(H2Error::ForbiddenHeader), true, StreamState::Open));
+    }
+
+    // 2. SliceSink overflow leaves wire & stream state intact.
+    let mut trailers = HeaderMap::new();
+    trailers.insert(b"X-Digest-Algo", b"sha256").unwrap();
+    trailers.insert_sensitive(b"X-Auth-Signature", b"sig-secret-999").unwrap();
+    trailers.insert(b"grpc-status", b"0").unwrap();
+    assert_sink_too_small(8, |s| srv.send_trailers_map(sid, &trailers, s));
+    assert_eq!(srv.stream_state(sid), StreamState::Open);
+
+    // 3. Emit typed trailers via send_trailers_map: verify lowercase normalization and 0x10 never-indexed wire encoding.
+    let n = srv.send_trailers_map(sid, &trailers, &mut wire).unwrap();
+    assert_eq!(n, wire.len());
+    let (Frame::Headers { stream_id: 1, end_stream: true, end_headers: true, header_block, .. }, _) = pf(&wire) else { panic!("expected trailing HEADERS frame") };
+    // Sensitive entry "x-auth-signature" is encoded as Literal Header Field Never Indexed (0x10..=0x1f).
+    assert!(header_block.contains(&0x10), "expected 0x10 never-indexed literal prefix in HPACK trailer block");
+
+    assert_eq!(cli.feed_frame(&wire).unwrap().0, H2Event::Trailers { stream_id: sid });
+    let got: Vec<_> = cli.header_scratch().iter().collect();
+    assert!(got.contains(&(b"x-digest-algo".as_slice(), b"sha256".as_slice())));
+    assert!(got.contains(&(b"x-auth-signature".as_slice(), b"sig-secret-999".as_slice())));
+    assert!(got.contains(&(b"grpc-status".as_slice(), b"0".as_slice())));
+    let sig_idx = cli.header_scratch().iter().position(|(k, _)| k == b"x-auth-signature").unwrap();
+    let algo_idx = cli.header_scratch().iter().position(|(k, _)| k == b"x-digest-algo").unwrap();
+    assert!(cli.header_scratch().is_never_indexed(sig_idx));
+    assert!(!cli.header_scratch().is_never_indexed(algo_idx));
+    // Sensitive trailer must never enter the peer HPACK dynamic table.
+    let dyn_tbl = cli.hpack().dynamic_table();
+    assert!((0..dyn_tbl.len()).all(|i| dyn_tbl.get(i).is_none_or(|(_, v)| v != b"sig-secret-999")));
+
+    // 4. Client closes its half with empty HeaderMap via encode_trailers_map alias.
+    wire.clear();
+    let empty = HeaderMap::new();
+    cli.encode_trailers_map(sid, &empty, &mut wire).unwrap();
+    assert_eq!(srv.feed_frame(&wire).unwrap().0, H2Event::Trailers { stream_id: sid });
+    assert_eq!((cli.stream_state(sid), srv.stream_state(sid)), (StreamState::Closed, StreamState::Closed));
+}

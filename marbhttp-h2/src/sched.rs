@@ -529,7 +529,7 @@ pub(crate) struct StreamTable {
     inline_sids: [u32; INLINE_SLOTS],
     overflow: Option<Box<StreamOverflow>>,
     count: u32,
-    retain_cap: u32,
+    retain_cap: u16,
     hash_seed: u64,
     inline_mask: u16,
 }
@@ -547,7 +547,7 @@ impl StreamTable {
     }
     #[inline(always)]
     pub(crate) fn set_retain_cap(&mut self, cap: u32) {
-        self.retain_cap = cap.clamp(16, 4096);
+        self.retain_cap = cap.clamp(16, 4096) as u16;
         if self.count == 0 {
             self.on_empty_overflow();
         }
@@ -846,7 +846,7 @@ impl StreamTable {
         self.inline_sids = [0; INLINE_SLOTS];
         self.inline_mask = 0;
         self.count = 0;
-        self.retain_cap = retain_cap.clamp(16, 4096);
+        self.retain_cap = retain_cap.clamp(16, 4096) as u16;
         if self.overflow.is_some() {
             self.on_empty_overflow();
         }
@@ -883,27 +883,25 @@ impl StreamTable {
 #[derive(Clone, Debug)]
 pub(crate) struct StreamQueues {
     inner: Option<Box<[UrgencyBuckets<u32>; 2]>>,
-    lazy_u3: bool,
 }
 impl StreamQueues {
     #[inline(always)]
     pub(crate) const fn new() -> Self {
-        Self { inner: None, lazy_u3: true }
+        Self { inner: None }
     }
     #[inline(always)]
     pub(crate) fn reset(&mut self) {
         if self.inner.is_some() {
             self.inner = None;
         }
-        self.lazy_u3 = true;
     }
     #[inline(always)]
     pub(crate) const fn is_lazy_u3(&self) -> bool {
-        self.lazy_u3
+        self.inner.is_none()
     }
     #[inline(always)]
     fn after_insert(&mut self, table: &mut StreamTable, slot: u32, writable: bool, u: usize) {
-        if self.lazy_u3 && writable && u == 3 {
+        if self.inner.is_none() && writable && u == 3 {
             return;
         }
         let _ = self.ensure_inner(table);
@@ -920,7 +918,6 @@ impl StreamQueues {
     #[cold]
     #[inline(never)]
     fn materialize_inner(&mut self, table: &mut StreamTable) -> &mut [UrgencyBuckets<u32>; 2] {
-        self.lazy_u3 = false;
         let (mut buckets, mut cur) = ([UrgencyBuckets::EMPTY; 2], table.active_head());
         while let Some(slot) = cur {
             cur = table.next_active(slot);
@@ -948,7 +945,7 @@ impl StreamQueues {
         }
         let slot = if let Some(inner) = self.inner.as_deref() {
             inner[Q].peek_highest()
-        } else if Q == QUEUE_WRITABLE && self.lazy_u3 {
+        } else if Q == QUEUE_WRITABLE {
             table.active_head()
         } else {
             None
@@ -1021,7 +1018,7 @@ impl StreamQueues {
     }
     #[inline(always)]
     pub(crate) fn on_half_closed_local_slot(&mut self, table: &mut StreamTable, slot: u32) {
-        if self.lazy_u3 {
+        if self.inner.is_none() {
             let _ = self.materialize_inner(table);
         }
         let e = table.get_slot(slot);
@@ -1081,7 +1078,7 @@ impl StreamQueues {
         let e = table.get_slot(slot);
         let (writable, u, ready) = (e.is_writable(), e.priority.urgency.min(7) as usize, e.is_data_ready());
         if writable {
-            if self.lazy_u3 && u == 3 {
+            if self.inner.is_none() && u == 3 {
                 return;
             }
             self.on_window_opened_slot(table, slot, u, ready);
@@ -1117,7 +1114,7 @@ impl StreamQueues {
             let was = e.is_writable();
             e.send_window = ((e.send_window as i64) + delta) as i32;
             let now = e.is_writable();
-            if self.lazy_u3 {
+            if self.inner.is_none() {
                 any_blocked |= !now;
             } else if was != now {
                 let (u, ready) = (e.priority.urgency.min(7) as usize, e.is_data_ready());
@@ -1128,7 +1125,7 @@ impl StreamQueues {
                 }
             }
         }
-        if self.lazy_u3 && any_blocked {
+        if self.inner.is_none() && any_blocked {
             let _ = self.materialize_inner(table);
         }
     }

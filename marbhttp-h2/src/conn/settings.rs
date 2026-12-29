@@ -1,8 +1,8 @@
 //! RFC 9113 §6.5 `SETTINGS` negotiation, transactional ACK application, and peer header-table-size tracking.
 
 use super::{
-    H2Connection, H2Role, DEFAULT_PRE_ACK_MAX_CONCURRENT_STREAMS, F_CONN_WIN_ANNOUNCED, F_HAS_REM_MAX_CONCURRENT, F_HAS_REM_MAX_HDR_LIST, F_LOC_NO_PRIO_SET, F_LOC_NO_PRIO_VAL, F_LOC_PUSH_DISABLED, F_LOC_SETTINGS_SENT,
-    F_REM_EXT_CONNECT, F_REM_NO_PRIO_SET, F_REM_NO_PRIO_VAL, F_REM_PUSH_DISABLED, MAX_PENDING_LOCAL_SETTINGS, MAX_SETTINGS_PARAMS,
+    H2Connection, H2Role, DEFAULT_MAX_SETTINGS_ENTRIES, DEFAULT_PRE_ACK_MAX_CONCURRENT_STREAMS, F_CONN_WIN_ANNOUNCED, F_HAS_REM_MAX_CONCURRENT, F_HAS_REM_MAX_HDR_LIST, F_LOC_NO_PRIO_SET, F_LOC_NO_PRIO_VAL,
+    F_LOC_PUSH_DISABLED, F_LOC_SETTINGS_SENT, F_REM_EXT_CONNECT, F_REM_NO_PRIO_SET, F_REM_NO_PRIO_VAL, F_REM_PUSH_DISABLED, MAX_LOCAL_SETTINGS_COUNT, MAX_PENDING_LOCAL_SETTINGS,
 };
 use crate::{
     error::H2Error,
@@ -10,6 +10,7 @@ use crate::{
     hpack::DEFAULT_HEADER_TABLE_SIZE,
     lifecycle::PendingLocalSettings,
 };
+use alloc::vec::Vec;
 use marbhttp_header_secure::{
     binary_http::{as_dyn_sink, write_atomic},
     ByteSink,
@@ -98,7 +99,7 @@ impl RemoteSettingsState {
 }
 
 #[inline]
-pub(crate) fn collect_local_settings(config: &super::H2Config, out: &mut [Setting; MAX_SETTINGS_PARAMS]) -> usize {
+pub(crate) fn collect_local_settings(config: &super::H2Config, out: &mut [Setting; MAX_LOCAL_SETTINGS_COUNT]) -> usize {
     let mut n = 0usize;
     let mut push = |id, value| {
         out[n] = Setting { id, value };
@@ -139,6 +140,7 @@ impl H2Connection {
     pub(crate) fn send_settings_dyn(&mut self, settings: &[Setting], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         ensure!(self.pending_settings_acks() < MAX_PENDING_LOCAL_SETTINGS as u32, H2Error::ControlFrameLimitExceeded);
         ensure!(settings.len().checked_mul(6).is_some_and(|l| l <= self.remote_max_frame_size as usize), H2Error::FrameSizeError);
+        ensure!(settings.len() <= self.config.max_settings_entries, H2Error::ControlFrameLimitExceeded);
         let (role, mut enable_connect, mut no_prio, mut pending) = (self.config.role, self.config.enable_connect_protocol, self.opt_bool_flag(F_LOC_NO_PRIO_SET, F_LOC_NO_PRIO_VAL), PendingLocalSettings::default());
         let written = encode_settings_with_dyn(settings, out, &mut |s| {
             s.validate()?;
@@ -190,21 +192,31 @@ impl H2Connection {
         for &s in extensions {
             ensure!(matches!(s.id, SettingId::Unknown(_)), H2Error::ProtocolError);
         }
+        let max_entries = self.config.max_settings_entries;
         if self.has_flag(F_LOC_SETTINGS_SENT) {
-            ensure!(extensions.len() <= MAX_SETTINGS_PARAMS, H2Error::ControlFrameLimitExceeded);
+            ensure!(extensions.len() <= max_entries, H2Error::ControlFrameLimitExceeded);
             ensure!(extensions.len().checked_mul(6).is_some_and(|l| l <= self.remote_max_frame_size as usize), H2Error::FrameSizeError);
             let w = encode_settings_unchecked(extensions, out)?;
             self.push_pending_local_settings(PendingLocalSettings::default());
             return Ok(w);
         }
-        let mut settings = [Setting { id: SettingId::HeaderTableSize, value: 0 }; MAX_SETTINGS_PARAMS];
-        let n = collect_local_settings(&self.config, &mut settings);
-        ensure!(n.checked_add(extensions.len()).is_some_and(|tot| tot <= MAX_SETTINGS_PARAMS), H2Error::ControlFrameLimitExceeded);
-        let total = n + extensions.len();
+        let mut local = [Setting { id: SettingId::HeaderTableSize, value: 0 }; MAX_LOCAL_SETTINGS_COUNT];
+        let n = collect_local_settings(&self.config, &mut local);
+        let total = n.checked_add(extensions.len()).ok_or(H2Error::ControlFrameLimitExceeded)?;
+        ensure!(total <= max_entries, H2Error::ControlFrameLimitExceeded);
         ensure!(total.checked_mul(6).is_some_and(|l| l <= self.remote_max_frame_size as usize), H2Error::FrameSizeError);
-        settings[n..total].copy_from_slice(extensions);
         let written = write_atomic(out, |out| -> Result<(), H2Error> {
-            encode_settings_unchecked(&settings[..total], out)?;
+            if total <= DEFAULT_MAX_SETTINGS_ENTRIES {
+                let mut settings = [Setting { id: SettingId::HeaderTableSize, value: 0 }; DEFAULT_MAX_SETTINGS_ENTRIES];
+                settings[..n].copy_from_slice(&local[..n]);
+                settings[n..total].copy_from_slice(extensions);
+                encode_settings_unchecked(&settings[..total], out)?;
+            } else {
+                let mut settings = Vec::with_capacity(total);
+                settings.extend_from_slice(&local[..n]);
+                settings.extend_from_slice(extensions);
+                encode_settings_unchecked(&settings, out)?;
+            }
             let d = self.config.initial_connection_window_size - DEFAULT_INITIAL_WINDOW_SIZE;
             if !self.has_flag(F_CONN_WIN_ANNOUNCED) && d > 0 {
                 encode_frame(&Frame::WindowUpdate { stream_id: 0, increment: d }, out)?;
@@ -360,7 +372,7 @@ impl H2Connection {
     #[cold]
     #[inline(never)]
     pub(super) fn apply_remote_settings(&mut self, payload: &[u8]) -> Result<(), H2Error> {
-        ensure!(payload.len() <= MAX_SETTINGS_PARAMS * 6, H2Error::ControlFrameLimitExceeded);
+        ensure!(payload.len() / 6 <= self.config.max_settings_entries, H2Error::ControlFrameLimitExceeded);
         let (orig_iws, mut seen_iws, mut min_delta, mut max_delta, mut final_delta) = (self.remote_initial_window_size as i64, false, 0i64, 0i64, 0i64);
         let (eff_enc_hts, is_client) = (self.effective_encoder_header_table_size(), self.config.role == H2Role::Client);
         let mut st = RemoteSettingsState {
@@ -376,7 +388,7 @@ impl H2Connection {
             hts_final: None,
             hts_shrunk: false,
         };
-        let (mut ext_buf, mut ext_n) = ([(0u16, 0u32); MAX_SETTINGS_PARAMS], 0usize);
+        let (mut ext_buf, mut ext_n, mut ext_spill) = ([(0u16, 0u32); DEFAULT_MAX_SETTINGS_ENTRIES], 0usize, Vec::new());
         for c in payload.as_chunks::<6>().0 {
             let s = Setting::from_bytes(c);
             if let Err(e) = s.validate() {
@@ -384,8 +396,12 @@ impl H2Connection {
                 return Err(e);
             }
             if let SettingId::Unknown(id) = s.id {
-                ext_buf[ext_n] = (id, s.value);
-                ext_n += 1;
+                if ext_n < ext_buf.len() {
+                    ext_buf[ext_n] = (id, s.value);
+                    ext_n += 1;
+                } else {
+                    ext_spill.push((id, s.value));
+                }
                 continue;
             }
             st.apply_setting(s, eff_enc_hts, is_client)?;
@@ -401,6 +417,9 @@ impl H2Connection {
         if ext_n > 0 {
             let c = self.cold_mut();
             for &(id, val) in &ext_buf[..ext_n] {
+                c.record_remote_ext_setting(id, val);
+            }
+            for (id, val) in ext_spill {
                 c.record_remote_ext_setting(id, val);
             }
         }
