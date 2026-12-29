@@ -46,18 +46,9 @@ const fn map_sfv_err(err: SfvError) -> H3Error {
     }
 }
 
-#[inline]
-fn validate_sfv_string_bytes(bytes: &[u8]) -> Result<(), H3Error> {
-    bail_if!(bytes.iter().any(|&b| !(0x20..=0x7e).contains(&b)), H3Error::InvalidHeaderValue);
-    Ok(())
-}
-
 #[inline(never)]
 fn encode_wt_available_protocols_dyn(protocols: &[&[u8]], out: &mut dyn ByteSink) -> Result<usize, H3Error> {
     bail_if!(protocols.is_empty(), H3Error::InvalidHeaderValue);
-    for &proto in protocols {
-        validate_sfv_string_bytes(proto)?;
-    }
     write_atomic(out, |sink| {
         for (idx, &proto) in protocols.iter().enumerate() {
             if idx > 0 {
@@ -77,7 +68,6 @@ pub fn encode_wt_available_protocols<S: ByteSink + ?Sized>(protocols: &[&[u8]], 
 
 #[inline(never)]
 fn encode_wt_protocol_dyn(protocol: &[u8], out: &mut dyn ByteSink) -> Result<usize, H3Error> {
-    validate_sfv_string_bytes(protocol)?;
     write_atomic(out, |sink| {
         sfv::encode_item(BareItem::String(protocol), &[], sink).map_err(map_sfv_err)?;
         Ok(())

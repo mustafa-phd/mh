@@ -663,12 +663,31 @@ pub fn eq_diff_eqlen<const LONG_INLINE: bool>(a: &[u8], b: &[u8]) -> u64 {
             };
             return (u64::from_ne_bytes(a0) ^ u64::from_ne_bytes(b0)) | (u64::from_ne_bytes(a1) ^ u64::from_ne_bytes(b1));
         }
-        if LONG_INLINE && n <= 32 {
-            let (Some(&a0), Some(&b0), Some(&a1), Some(&b1)) = (a.first_chunk::<16>(), b.first_chunk::<16>(), a.last_chunk::<16>(), b.last_chunk::<16>()) else {
-                return 1;
-            };
-            let d = (u128::from_ne_bytes(a0) ^ u128::from_ne_bytes(b0)) | (u128::from_ne_bytes(a1) ^ u128::from_ne_bytes(b1));
-            return (d as u64) | ((d >> 64) as u64);
+        if LONG_INLINE {
+            if n <= 32 {
+                let (Some(&a0), Some(&b0), Some(&a1), Some(&b1)) = (a.first_chunk::<16>(), b.first_chunk::<16>(), a.last_chunk::<16>(), b.last_chunk::<16>()) else {
+                    return 1;
+                };
+                let d = (u128::from_ne_bytes(a0) ^ u128::from_ne_bytes(b0)) | (u128::from_ne_bytes(a1) ^ u128::from_ne_bytes(b1));
+                return (d as u64) | ((d >> 64) as u64);
+            }
+            if n <= 64 {
+                let (Some(a0), Some(b0), Some(a1), Some(b1)) = (a.first_chunk::<32>(), b.first_chunk::<32>(), a.last_chunk::<32>(), b.last_chunk::<32>()) else {
+                    return 1;
+                };
+                let (Some(&a00), Some(&b00), Some(&a01), Some(&b01)) = (a0.first_chunk::<16>(), b0.first_chunk::<16>(), a0.last_chunk::<16>(), b0.last_chunk::<16>()) else {
+                    return 1;
+                };
+                let (Some(&a10), Some(&b10), Some(&a11), Some(&b11)) = (a1.first_chunk::<16>(), b1.first_chunk::<16>(), a1.last_chunk::<16>(), b1.last_chunk::<16>()) else {
+                    return 1;
+                };
+                let d = (u128::from_ne_bytes(a00) ^ u128::from_ne_bytes(b00))
+                    | (u128::from_ne_bytes(a01) ^ u128::from_ne_bytes(b01))
+                    | (u128::from_ne_bytes(a10) ^ u128::from_ne_bytes(b10))
+                    | (u128::from_ne_bytes(a11) ^ u128::from_ne_bytes(b11));
+                return (d as u64) | ((d >> 64) as u64);
+            }
+            return u64::from(!eq_bytes_gt32(a, b));
         }
         return eq_diff_swar_cold(a, b);
     }
@@ -681,13 +700,13 @@ pub fn eq_diff_eqlen<const LONG_INLINE: bool>(a: &[u8], b: &[u8]) -> u64 {
     if !LONG_INLINE {
         return eq_diff_swar_cold(a, b);
     }
-    match (a, b) {
-        ([], []) => 0,
-        (&[x0], &[y0]) => (x0 ^ y0) as u64,
-        (&[x0, x1], &[y0, y1]) => ((x0 ^ y0) | (x1 ^ y1)) as u64,
-        (&[x0, x1, x2], &[y0, y1, y2]) => ((x0 ^ y0) | (x1 ^ y1) | (x2 ^ y2)) as u64,
-        _ => 1,
+    if b.len() != n {
+        return 1;
     }
+    let (Some(&a0), Some(&b0), Some(&am), Some(&bm), Some(&ae), Some(&be)) = (a.first(), b.first(), a.get(n >> 1), b.get(n >> 1), a.last(), b.last()) else {
+        return u64::from(n != 0);
+    };
+    ((a0 ^ b0) | (am ^ bm) | (ae ^ be)) as u64
 }
 #[doc = "SWAR-accelerated byte-slice equality check for equal-length slices."]
 #[doc(hidden)]
