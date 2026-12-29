@@ -391,21 +391,21 @@ impl HeaderMap {
     pub const fn with_seed(seed: u64) -> Self {
         Self::from_table(KeyTable::with_seed(seed))
     }
+    #[inline]
+    fn with_cap_inner(mut self, capacity: usize) -> Self {
+        self.entries.reserve(capacity);
+        self.buf.reserve(capacity.saturating_mul(32));
+        self
+    }
     #[doc = "Creates an empty [`HeaderMap`] pre-allocated for at least `capacity` header entries."]
     #[inline]
     pub fn with_capacity(capacity: usize) -> Self {
-        let mut m = Self::new();
-        m.entries.reserve(capacity);
-        m.buf.reserve(capacity.saturating_mul(32));
-        m
+        Self::new().with_cap_inner(capacity)
     }
     #[doc = "Creates an empty [`HeaderMap`] pre-allocated for at least `capacity` header entries and seeded explicitly with `seed` for custom-header hashing."]
     #[inline]
     pub fn with_capacity_and_seed(capacity: usize, seed: u64) -> Self {
-        let mut m = Self::with_seed(seed);
-        m.entries.reserve(capacity);
-        m.buf.reserve(capacity.saturating_mul(32));
-        m
+        Self::with_seed(seed).with_cap_inner(capacity)
     }
     #[inline(always)]
     const fn known_has(&self, idx: usize) -> bool {
@@ -1697,9 +1697,33 @@ impl<'a, K: HeaderKey> VacantEntry<'a, K> {
         Ok(())
     }
 }
-macro_rules! impl_order_iter { ($ty:ident, $item:ty, |$e:ident, $buf:ident| $proj:expr) => {
-        impl<'a> Iterator for $ty<'a> { type Item = $item; #[inline] fn next(&mut self) -> Option<Self::Item> { if self.cur == ORDER_NONE { return None; } let ($e, $buf) = (self.map.entries[self.cur as usize], &self.map.buf); (self.cur, self.rem) = ($e.order.next, self.rem - 1); Some($proj) } #[inline(always)] fn size_hint(&self) -> (usize, Option<usize>) { (self.rem, Some(self.rem)) } }
-        impl ExactSizeIterator for $ty<'_> { #[inline(always)] fn len(&self) -> usize { self.rem } } impl core::iter::FusedIterator for $ty<'_> {} }; }
+macro_rules! impl_order_iter {
+    ($ty:ident $(<$lt:lifetime>)?, $item:ty, |$e:ident, $buf:ident| $proj:expr) => {
+        impl $(<$lt>)? Iterator for $ty $(<$lt>)? {
+            type Item = $item;
+            #[inline]
+            fn next(&mut self) -> Option<Self::Item> {
+                if self.cur == ORDER_NONE {
+                    return None;
+                }
+                let ($e, $buf) = (self.map.entries[self.cur as usize], &self.map.buf);
+                (self.cur, self.rem) = ($e.order.next, self.rem - 1);
+                Some($proj)
+            }
+            #[inline(always)]
+            fn size_hint(&self) -> (usize, Option<usize>) {
+                (self.rem, Some(self.rem))
+            }
+        }
+        impl $(<$lt>)? ExactSizeIterator for $ty $(<$lt>)? {
+            #[inline(always)]
+            fn len(&self) -> usize {
+                self.rem
+            }
+        }
+        impl $(<$lt>)? core::iter::FusedIterator for $ty $(<$lt>)? {}
+    };
+}
 impl<'a> IntoIterator for &'a HeaderMap {
     type Item = (&'a [u8], &'a [u8]);
     type IntoIter = HeaderMapIter<'a>;
@@ -1717,29 +1741,7 @@ impl IntoIterator for HeaderMap {
         HeaderMapIntoIter { map: self, cur, rem }
     }
 }
-impl Iterator for HeaderMapIntoIter {
-    type Item = (Vec<u8>, Vec<u8>);
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.cur == ORDER_NONE {
-            return None;
-        }
-        let e = self.map.entries[self.cur as usize];
-        (self.cur, self.rem) = (e.order.next, self.rem - 1);
-        Some((e.name.as_slice(&self.map.buf).to_vec(), e.value.as_slice(&self.map.buf).to_vec()))
-    }
-    #[inline(always)]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.rem, Some(self.rem))
-    }
-}
-impl ExactSizeIterator for HeaderMapIntoIter {
-    #[inline(always)]
-    fn len(&self) -> usize {
-        self.rem
-    }
-}
-impl core::iter::FusedIterator for HeaderMapIntoIter {}
+impl_order_iter!(HeaderMapIntoIter, (Vec<u8>, Vec<u8>), |e, buf| (e.name.as_slice(buf).to_vec(), e.value.as_slice(buf).to_vec()));
 impl<K: HeaderKey, V: AsRef<[u8]>> core::iter::Extend<(K, V)> for HeaderMap {
     #[doc = "Appends all valid `(name, value)` pairs from `iter` in order, skipping any entry that fails header validation.\n\nUse [`HeaderMap::try_extend`] when you need fallible, atomic error reporting on invalid entries."]
     fn extend<T: IntoIterator<Item = (K, V)>>(&mut self, iter: T) {
@@ -1761,14 +1763,14 @@ impl<K: HeaderKey, V: AsRef<[u8]>> core::iter::FromIterator<(K, V)> for HeaderMa
         map
     }
 }
-impl_order_iter!(HeaderMapIter, (&'a [u8], &'a [u8]), |e, buf| (e.name.as_slice(buf), e.value.as_slice(buf)));
-impl_order_iter!(HeaderMapFlagsIter, (&'a [u8], &'a [u8], bool), |e, buf| (e.name.as_slice(buf), e.value.as_slice(buf), e.is_sensitive()));
-impl_order_iter!(HeaderMapIndexingIter, (&'a [u8], &'a [u8], crate::codec::IndexingMode), |e, buf| (
+impl_order_iter!(HeaderMapIter<'a>, (&'a [u8], &'a [u8]), |e, buf| (e.name.as_slice(buf), e.value.as_slice(buf)));
+impl_order_iter!(HeaderMapFlagsIter<'a>, (&'a [u8], &'a [u8], bool), |e, buf| (e.name.as_slice(buf), e.value.as_slice(buf), e.is_sensitive()));
+impl_order_iter!(HeaderMapIndexingIter<'a>, (&'a [u8], &'a [u8], crate::codec::IndexingMode), |e, buf| (
     e.name.as_slice(buf),
     e.value.as_slice(buf),
     if e.is_sensitive() { crate::codec::IndexingMode::NeverIndexed } else { crate::codec::IndexingMode::Indexed }
 ));
-impl_order_iter!(HeaderMapOutboundIter, (&'a [u8], &'a [u8], Option<KnownHeader>, bool), |e, buf| {
+impl_order_iter!(HeaderMapOutboundIter<'a>, (&'a [u8], &'a [u8], Option<KnownHeader>, bool), |e, buf| {
     let kid = e.known_id() as usize;
     let (name, known) = if kid < KnownHeader::COUNT {
         let kh = KnownHeader::ALL[kid];
@@ -1778,8 +1780,8 @@ impl_order_iter!(HeaderMapOutboundIter, (&'a [u8], &'a [u8], Option<KnownHeader>
     };
     (name, e.value.as_slice(buf), known, e.is_sensitive())
 });
-impl_order_iter!(HeaderMapAllValues, &'a [u8], |e, buf| e.value.as_slice(buf));
-impl_order_iter!(HeaderMapDrain, (Vec<u8>, Vec<u8>), |e, buf| (e.name.as_slice(buf).to_vec(), e.value.as_slice(buf).to_vec()));
+impl_order_iter!(HeaderMapAllValues<'a>, &'a [u8], |e, buf| e.value.as_slice(buf));
+impl_order_iter!(HeaderMapDrain<'a>, (Vec<u8>, Vec<u8>), |e, buf| (e.name.as_slice(buf).to_vec(), e.value.as_slice(buf).to_vec()));
 impl Drop for HeaderMapDrain<'_> {
     #[inline]
     fn drop(&mut self) {

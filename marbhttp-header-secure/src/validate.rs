@@ -3,8 +3,8 @@
 use crate::{
     _swar, bad_alnum, bad_alnum_mask16, bad_val, chunk16, classify_name_kind, classify_name_trusted, classify_name_untrusted, ensure, eq_ascii_4, eq_ascii_7, eq_ascii_ci_fast, has_underscore_fast, has_us_le16,
     host_valid, is_connection_name_10, is_host_name_4, is_nonzero16, is_standard_method, masked_nonzero16, maybe_security_header_first_rt, name_has_no_us_fast, or16, parse_cl_le19, parse_content_length, read_le_u16,
-    read_le_u32, read_le_u64, reject_if_forbidden_underscore, span_bytes, tchar_name_valid, te_list_line, trim_slice, trim_slice_slow, uri, us16, us_bits_16, value_control_free, ConnectionSignals, Header, ParseError,
-    SecureConfig, SecureError, SecureMetadata, Span, LEN_MASK, SEC_FIRST_BYTE_STATIC,
+    read_le_u32, read_le_u64, reject_if_forbidden_underscore, span_bytes, tchar_name_valid, te_list_line, trim_slice, trim_slice_slow, uri, us16, value_control_free, ConnectionSignals, Header, ParseError, SecureConfig,
+    SecureError, SecureMetadata, Span, LEN_MASK, SEC_FIRST_BYTE_STATIC,
 };
 
 /// Typed result of a fused SIMD framing header scan.
@@ -868,7 +868,7 @@ fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs
     let (mut flags, mut host_p, mut cl_value, mut crlf_diff, mut prev_end, mut name_acc) = (0u32, 0u64, 0u64, 0u32, no0, [0u8; 16]);
     let sec_first_bits = if RESP { &SEC_FIRST_BITS_RESP } else { &SEC_FIRST_BITS_REQ };
     let bail = |idx: usize, flags: u32, host_p: u64, cl_value: u64, crlf_diff: u32, name_acc: [u8; 16]| {
-        if crlf_diff == 0 && (TRUSTED || !is_nonzero16(name_acc)) {
+        if crlf_diff == 0 && !is_nonzero16(name_acc) {
             FastScan::Bail(FastResume { start_idx: idx, flags, host_p, cl_value })
         } else {
             FastScan::FullFallback
@@ -899,7 +899,10 @@ fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs
             }
             let c = chunk16(buf, no);
             if TRUSTED {
-                crlf_diff |= (us_bits_16(c) as u32) & ((1u32 << nl) - 1);
+                let (u, m) = (us16(c), &LEN_MASK[nl]);
+                for i in 0..16 {
+                    name_acc[i] |= u[i] & m[i];
+                }
             } else {
                 name_acc = or16(name_acc, bad_alnum_mask16(c, &LEN_MASK[nl]));
             }
@@ -944,7 +947,7 @@ fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs
                 } else {
                     let (c0, c1) = (chunk16(buf, no), chunk16(buf, no + nl - 16));
                     if TRUSTED {
-                        crlf_diff |= (us_bits_16(c0) | us_bits_16(c1)) as u32;
+                        name_acc = or16(name_acc, or16(us16(c0), us16(c1)));
                     } else {
                         name_acc = or16(name_acc, or16(bad_alnum(c0), bad_alnum(c1)));
                     }
@@ -954,7 +957,7 @@ fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs
             }
         }
     }
-    if crlf_diff == 0 && (TRUSTED || !is_nonzero16(name_acc)) {
+    if crlf_diff == 0 && !is_nonzero16(name_acc) {
         FastScan::Done(flags, host_p, cl_value)
     } else {
         FastScan::FullFallback

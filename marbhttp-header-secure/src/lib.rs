@@ -1212,13 +1212,9 @@ pub(crate) fn write_i64_sink<S: ByteSink + ?Sized>(v: i64, out: &mut S) -> Resul
 }
 #[inline(always)]
 pub(crate) fn byte_mask_16(c: &[u8; 16], target: u8) -> u16 {
-    let mut r = [0u8; 16];
-    for i in 0..16 {
-        r[i] = c[i] ^ target;
-    }
     let mut m = 0u16;
-    for (i, &b) in r.iter().enumerate() {
-        m |= u16::from(b == 0) << i;
+    for (i, &b) in c.iter().enumerate() {
+        m |= u16::from(b == target) << i;
     }
     m
 }
@@ -1400,16 +1396,8 @@ pub(crate) fn us16(c: &[u8; 16]) -> [u8; 16] {
     r
 }
 #[inline(always)]
-pub(crate) fn us_bits_16(c: &[u8; 16]) -> u16 {
-    let mut m = 0u16;
-    for (i, &b) in c.iter().enumerate() {
-        m |= u16::from(b == b'_') << i;
-    }
-    m
-}
-#[inline(always)]
 pub(crate) fn has_us_le16(c: &[u8; 16], nl: usize) -> bool {
-    ((us_bits_16(c) as u32) & ((1u32 << nl) - 1)) != 0
+    ((byte_mask_16(c, b'_') as u32) & ((1u32 << nl) - 1)) != 0
 }
 #[inline(always)]
 pub(crate) fn classify_name_kind(n: &[u8]) -> NameKind {
@@ -1596,6 +1584,13 @@ pub(crate) fn is_all_vchar_sp_ge32(value: &[u8]) -> bool {
     #[cfg(target_feature = "avx2")]
     {
         #[inline(always)]
+        fn max_sub20_32(mut a: [u8; 32], c: &[u8; 32]) -> [u8; 32] {
+            for i in 0..32 {
+                a[i] = a[i].max(c[i].wrapping_sub(0x20));
+            }
+            a
+        }
+        #[inline(always)]
         fn is_zero_32(acc: [u8; 32]) -> bool {
             let mut any = 0u8;
             for &b in &acc {
@@ -1608,22 +1603,29 @@ pub(crate) fn is_all_vchar_sp_ge32(value: &[u8]) -> bool {
         {
             let mut acc = [0u8; 32];
             for i in 0..32 {
-                acc[i] = f[i].wrapping_sub(0x20).saturating_sub(0x5e) | t[i].wrapping_sub(0x20).saturating_sub(0x5e);
+                acc[i] = f[i].wrapping_sub(0x20).max(t[i].wrapping_sub(0x20)).saturating_sub(0x5e);
             }
             return is_zero_32(acc);
         }
-        let (mut acc, (chunks, _)) = ([0u8; 32], value.as_chunks::<32>());
+        let (mut a0, mut a1, (chunks, rem)) = ([0u8; 32], [0u8; 32], value.as_chunks::<64>());
         for ch in chunks {
-            for i in 0..32 {
-                acc[i] |= ch[i].wrapping_sub(0x20).saturating_sub(0x5e);
+            let (c0, c1) = (ch.first_chunk::<32>(), ch.last_chunk::<32>());
+            if let (Some(c0), Some(c1)) = (c0, c1) {
+                a0 = max_sub20_32(a0, c0);
+                a1 = max_sub20_32(a1, c1);
             }
+        }
+        if let Some(r0) = rem.first_chunk::<32>() {
+            a0 = max_sub20_32(a0, r0);
         }
         if let Some(tail) = value.last_chunk::<32>() {
-            for i in 0..32 {
-                acc[i] |= tail[i].wrapping_sub(0x20).saturating_sub(0x5e);
-            }
+            a1 = max_sub20_32(a1, tail);
         }
-        is_zero_32(acc)
+        let mut bad = [0u8; 32];
+        for i in 0..32 {
+            bad[i] = a0[i].max(a1[i]).saturating_sub(0x5e);
+        }
+        is_zero_32(bad)
     }
     #[cfg(not(target_feature = "avx2"))]
     {

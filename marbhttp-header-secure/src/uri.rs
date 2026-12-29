@@ -779,11 +779,14 @@ fn pick_q(q0: u64, q1: impl FnOnce() -> u64, off1: usize, shift: u32) -> Option<
         (m != 0).then(|| off1 + ((m.trailing_zeros() >> shift) as usize))
     }
 }
-#[inline]
-fn scan_pq_fast(buf: &[u8], off: usize, len: usize, base_off: u32) -> Option<PathAndQuery> {
+#[inline(always)]
+fn scan_pq_fast(s: &[u8], base_off: u32) -> Option<PathAndQuery> {
+    let len = s.len();
     let q = if len >= 16 {
         if len <= 32 {
-            let (c0, c1) = (chunk16(buf, off), chunk16(buf, off + len - 16));
+            let (Some(c0), Some(c1)) = (s.first_chunk::<16>(), s.last_chunk::<16>()) else {
+                return None;
+            };
             if crate::is_nonzero16(crate::or16(bad_pchar(c0), bad_pchar(c1))) {
                 return None;
             }
@@ -795,7 +798,7 @@ fn scan_pq_fast(buf: &[u8], off: usize, len: usize, base_off: u32) -> Option<Pat
                 (q1 != 0).then(|| len - 16 + q1.trailing_zeros() as usize)
             }
         } else if len <= 64 {
-            let (c0, c1, c2, c3) = (chunk16(buf, off), chunk16(buf, off + 16), chunk16(buf, off + len - 32), chunk16(buf, off + len - 16));
+            let (c0, c1, c2, c3) = (chunk16(s, 0), chunk16(s, 16), chunk16(s, len - 32), chunk16(s, len - 16));
             if crate::is_nonzero16(crate::or16(crate::or16(bad_pchar(c0), bad_pchar(c1)), crate::or16(bad_pchar(c2), bad_pchar(c3)))) {
                 return None;
             }
@@ -810,13 +813,13 @@ fn scan_pq_fast(buf: &[u8], off: usize, len: usize, base_off: u32) -> Option<Pat
             return None;
         }
     } else if len >= 8 {
-        let (w0, w1) = (read_le_u64(buf, off), read_le_u64(buf, off + len - 8));
+        let (w0, w1) = (read_le_u64(s, 0), read_le_u64(s, len - 8));
         if (_swar_bad_pchar8(w0) | _swar_bad_pchar8(w1)) != 0 {
             return None;
         }
         pick_q(_swar::word_has_mask(w0, b'?'), || _swar::word_has_mask(w1, b'?'), len - 8, 3)
     } else if len >= 4 {
-        let (w0, w1) = (read_le_u32(buf, off), read_le_u32(buf, off + len - 4));
+        let (w0, w1) = (read_le_u32(s, 0), read_le_u32(s, len - 4));
         if (swar_bad_pchar4(w0) | swar_bad_pchar4(w1)) != 0 {
             return None;
         }
@@ -834,7 +837,7 @@ fn parse_pq_slow(buf: &[u8], off: usize, len: usize, base_off: u32, br: bool) ->
 }
 #[inline]
 fn parse_pq_inner(buf: &[u8], off: usize, len: usize, base_off: u32, br: bool) -> Result<PathAndQuery, SecureError> {
-    if let Some(pq) = scan_pq_fast(buf, off, len, base_off) {
+    if let Some(pq) = scan_pq_fast(&buf[off..off + len], base_off) {
         return Ok(pq);
     }
     parse_pq_slow(buf, off, len, base_off, br)
@@ -1103,7 +1106,6 @@ pub fn _parse_abs_prefix_fast(ps: &[u8]) -> Option<(usize, usize, Option<u16>, H
 }
 #[doc = "Internal fast path for non-origin HTTP request targets (absolute-form, authority-form, asterisk-form)."]
 #[doc(hidden)]
-#[cold]
 #[inline(never)]
 pub fn _parse_target_non_origin(ps: &[u8], base_off: u32, br: bool) -> Result<ParsedTarget, SecureError> {
     let len = ps.len();
@@ -1113,7 +1115,7 @@ pub fn _parse_target_non_origin(ps: &[u8], base_off: u32, br: bool) -> Result<Pa
             let pq = if p == len {
                 None
             } else {
-                Some(match scan_pq_fast(ps, p, len - p, base_off + p as u32) {
+                Some(match scan_pq_fast(&ps[p..], base_off + p as u32) {
                     Some(pq) => pq,
                     None => parse_pq_slow(ps, p, len - p, base_off + p as u32, br)?,
                 })
@@ -1140,7 +1142,7 @@ fn parse_target_fast_entry(_buf: &[u8], span: Span, ps: &[u8], br: bool) -> Resu
             return Ok(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(PathAndQuery { path: Span { off: span.off, len: 1 }, query: None }) });
         }
         bail_if!(ps[1] == b'/', SecureError::MalformedRequestTarget);
-        let pq = match scan_pq_fast(ps, 0, len, span.off) {
+        let pq = match scan_pq_fast(ps, span.off) {
             Some(pq) => pq,
             None => parse_pq_slow(ps, 0, len, span.off, br)?,
         };
