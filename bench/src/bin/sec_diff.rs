@@ -349,6 +349,58 @@ fn run_sec_diff_with_stride(trunc_stride: usize) -> SecDiffReport {
             }
             fail_if(13, !rejected, "DECOMP-GUARD-GZIP-BOMB-ACCEPTED");
         }
+        {
+            use marbhttp_body::codec::ContentEncodingDecoder;
+            use marbhttp_body_secure::timeout::{BodyTimeoutConfig, BodyTimeoutError, BodyTimeoutGuard};
+            use std::time::Duration;
+            fail_if(13, ContentEncodingDecoder::from_header_with_max_depth(b"gzip, deflate, gzip", 2).err() != Some(CodecError::EncodingDepthExceeded), "CE-DECODER-MAX-DEPTH-BYPASSED");
+            fail_if(13, ContentEncodingDecoder::from_header_with_max_depth(b"br", 4).is_ok(), "CE-DECODER-UNSUPPORTED-ACCEPTED");
+            let mut ce_bomb =
+                ContentEncodingDecoder::from_header_guarded(b"gzip", 2, DecompressionGuardConfig::new().with_max_output_bytes(512).with_max_expansion_ratio(5).with_ratio_grace_bytes(32)).expect("guarded ce");
+            let (mut out, mut pos, mut ce_rejected) = ([0u8; 256], 0usize, false);
+            for _ in 0..32 {
+                match ce_bomb.process(&gz_wire[pos..], &mut out, true) {
+                    Ok(step) => {
+                        pos += step.consumed;
+                        if step.finished {
+                            break;
+                        }
+                    }
+                    Err(CodecError::ExpansionRatioExceeded | CodecError::DecompressedTooLarge) => {
+                        ce_rejected = true;
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            fail_if(13, !ce_rejected, "CE-DECODER-GUARDED-BOMB-ACCEPTED");
+            let mut tg = BodyTimeoutGuard::new(
+                BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_secs(5))).with_total_deadline(Some(Duration::from_secs(10))).with_min_bytes_per_sec(100).with_throughput_grace(Duration::from_secs(1)),
+            );
+            fail_if(13, tg.record_progress(10, Duration::from_secs(0)).is_err(), "BODY-TIMEOUT-INIT-FAILED");
+            fail_if(13, tg.record_progress(1, Duration::from_secs(2)) != Err(BodyTimeoutError::ThroughputTooLow), "BODY-TIMEOUT-SLOWLORIS-ACCEPTED");
+            fail_if(13, tg.record_progress(10_000, Duration::from_secs(2)) != Err(BodyTimeoutError::ThroughputTooLow), "BODY-TIMEOUT-LATCH-BYPASSED");
+        }
+        {
+            use marbhttp_header_secure::{HeaderMap, KnownHeader};
+            let mut hm = HeaderMap::new();
+            let _ = hm.append(KnownHeader::Authorization, b"Bearer secret1");
+            let _ = hm.append(KnownHeader::Host, b"safe.example");
+            let _ = hm.append(KnownHeader::Authorization, b"Bearer secret2");
+            let _ = hm.append(b"x-keep", b"v1");
+            let _ = hm.append(b"x-strip", b"s1");
+            let _ = hm.append(b"x-keep", b"v2");
+            hm.retain(|k, _| !k.eq_ignore_ascii_case(b"authorization") && !k.eq_ignore_ascii_case(b"x-strip"));
+            fail_if(
+                16,
+                hm.contains_key(KnownHeader::Authorization)
+                    || hm.get(KnownHeader::Authorization).is_some()
+                    || hm.contains_key(b"x-strip".as_slice())
+                    || hm.len() != 3
+                    || hm.get_all(b"x-keep".as_slice()).collect::<Vec<_>>() != vec![b"v1".as_slice(), b"v2".as_slice()],
+                "HMAP-RETAIN-SENSITIVE-LEAK",
+            );
+        }
     }
     println!("chunked={} range={} h2={} h3={} body={} cond={} uri={} hmap={} fails={:?}", r.totals[2], r.totals[5], r.totals[6], r.totals[7], r.totals[8], r.totals[9], r.totals[10], r.totals[11], r.fails);
     r

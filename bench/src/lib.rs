@@ -3133,18 +3133,43 @@ pub mod diff_oracle {
         )?;
         {
             use marbhttp_body::body::{Body as _, Full};
-            use marbhttp_body::codec::{CodecBody, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, StreamCodec, ZlibDecoder, ZlibEncoder};
+            use marbhttp_body::codec::{
+                parse_content_encoding, CodecBody, CodecError, ContentEncoding, ContentEncodingDecoder, DecompressionGuardConfig, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, StreamCodec, ZlibDecoder,
+                ZlibEncoder,
+            };
             use marbhttp_body::multipart::MultipartBodyBuilder;
-            use marbhttp_body_secure::timeout::{BodyTimeoutConfig, TimeoutBody};
+            use marbhttp_body_secure::multipart::{SecureMultipartBodyBuilder, SecureMultipartConfig, SecureMultipartDecoder};
+            use marbhttp_body_secure::timeout::{BodyTimeoutConfig, BodyTimeoutError, BodyTimeoutGuard, TimeoutBody};
+            use std::time::Duration;
             fn chk_codec_rt<E: StreamCodec, D: StreamCodec>(lbl: &str, sample: &[u8], enc: E, dec: D) -> Result<(), String> {
                 let wire = dbg_ctx(&format!("CodecBody {lbl} enc"), CodecBody::<_, _, 512>::new(Full::new(sample), enc).collect().collect())?.body;
                 let out = dbg_ctx(&format!("CodecBody {lbl} dec"), CodecBody::<_, _, 512>::new(Full::new(wire.as_slice()), dec).collect().collect())?.body;
                 cbytes(&format!("CodecBody {lbl} rt"), &out, sample)
             }
-            let sample = &buf[..buf.len().min(128)];
+            let sample = &buf[..buf.len().min(64)];
             chk_codec_rt("gzip", sample, GzipEncoder::new(), GzipDecoder::new())?;
             chk_codec_rt("zlib", sample, ZlibEncoder::new(), ZlibDecoder::new())?;
             chk_codec_rt("deflate", sample, DeflateEncoder::new(), DeflateDecoder::new())?;
+            let gz_wire = dbg_ctx("ce gz enc", CodecBody::<_, _, 512>::new(Full::new(sample), GzipEncoder::new()).collect().collect())?.body;
+            let ce_gz = dbg_ctx("ce gz hdr", ContentEncodingDecoder::from_header_with_max_depth(b"gzip", 4))?;
+            let ce_gz_out = dbg_ctx("ce gz dec", CodecBody::<_, _, 512>::new(Full::new(gz_wire.as_slice()), ce_gz).collect().collect())?.body;
+            cbytes("ContentEncodingDecoder gzip", &ce_gz_out, sample)?;
+            let def_then_gz = dbg_ctx("ce stacked enc", CodecBody::<_, _, 512>::new(Full::new(gz_wire.as_slice()), ZlibEncoder::new()).collect().collect())?.body;
+            let ce_stack = dbg_ctx("ce stack hdr", ContentEncodingDecoder::from_header_with_max_depth(b"gzip, deflate", 4))?;
+            ceq("ContentEncodingDecoder depth", &ce_stack.depth(), &2)?;
+            let ce_stack_out = dbg_ctx("ce stack dec", CodecBody::<_, _, 512>::new(Full::new(def_then_gz.as_slice()), ce_stack).collect().collect())?.body;
+            cbytes("ContentEncodingDecoder stacked", &ce_stack_out, sample)?;
+            let ce_from_enc = ContentEncodingDecoder::from_encodings(&[ContentEncoding::Deflate, ContentEncoding::Identity, ContentEncoding::Gzip]);
+            let ce_from_enc_out = dbg_ctx("ce from_encodings dec", CodecBody::<_, _, 512>::new(Full::new(def_then_gz.as_slice()), ce_from_enc).collect().collect())?.body;
+            cbytes("ContentEncodingDecoder from_encodings", &ce_from_enc_out, sample)?;
+            ensure!(ContentEncodingDecoder::from_header_with_max_depth(b"gzip, deflate", 1).is_err(), "ContentEncodingDecoder max_depth bypassed");
+            if let Ok(parsed_ce) = parse_content_encoding(sample, 4) {
+                let d_parsed = ContentEncodingDecoder::from_encodings(&parsed_ce);
+                ensure!(d_parsed.depth() <= 4, "ContentEncodingDecoder parsed depth > max_depth");
+            }
+            let _ = ContentEncodingDecoder::from_header_guarded(b"gzip", 2, DecompressionGuardConfig::new().with_max_output_bytes(256));
+            let _ = ContentEncodingDecoder::from_header_with_max_depth(sample, 2);
+            let _ = CodecError::EncodingDepthExceeded;
             let mb = dbg_ctx(
                 "MultipartBodyBuilder build",
                 dbg_ctx(
@@ -3155,9 +3180,34 @@ pub mod diff_oracle {
             )?;
             let mb_wire = dbg_ctx("MultipartBody collect", mb.collect().collect())?.body;
             cbytes("MultipartBodyBuilder vs encoder", &mb_wire, &mpw)?;
+            let smb = dbg_ctx(
+                "SecureMultipartBodyBuilder build",
+                dbg_ctx(
+                    "SecureMultipartBodyBuilder field",
+                    dbg_ctx("SecureMultipartBodyBuilder new", SecureMultipartBodyBuilder::<std::convert::Infallible>::new(b"sbnd"))?.field_with_headers(b"k", sample.to_vec(), [(b"x-meta".as_slice(), b"1".as_slice())]),
+                )?
+                .build(),
+            )?;
+            let smb_wire = dbg_ctx("SecureMultipartBody collect", smb.collect().collect())?.body;
+            let smb_parts = dbg_ctx("SecureMultipartBody decode", dbg_ctx("SecureMultipartDecoder new", SecureMultipartDecoder::new(b"sbnd", SecureMultipartConfig::new()))?.collect_bounded(&smb_wire, 4096))?;
+            ensure!(smb_parts.len() == 1 && smb_parts[0].body.as_slice() == sample, "SecureMultipartBodyBuilder roundtrip mismatch");
             let tb = TimeoutBody::with_std_clock(Full::new(sample), BodyTimeoutConfig::disabled());
             let tb_out = dbg_ctx("TimeoutBody collect", tb.collect().collect())?.body;
             cbytes("TimeoutBody passthrough", &tb_out, sample)?;
+            let idle_ms = u64::from(buf.first().copied().unwrap_or(5)).max(1) * 10;
+            let total_ms = idle_ms * 3;
+            let mut tg = BodyTimeoutGuard::new(
+                BodyTimeoutConfig::new()
+                    .with_idle_timeout(Some(Duration::from_millis(idle_ms)))
+                    .with_total_deadline(Some(Duration::from_millis(total_ms)))
+                    .with_min_bytes_per_sec(100)
+                    .with_throughput_grace(Duration::from_millis(idle_ms)),
+            );
+            dbg_ctx("tg init", tg.record_progress(sample.len().max(1), Duration::from_millis(0)))?;
+            ceq("tg idle breach", &tg.check(Duration::from_millis(idle_ms + 1)), &Err(BodyTimeoutError::IdleTimeout))?;
+            ceq("tg latched", &tg.latched_error(), &Some(BodyTimeoutError::IdleTimeout))?;
+            tg.reset();
+            ensure!(tg.latched_error().is_none() && tg.bytes_received() == 0, "BodyTimeoutGuard reset failed");
         }
         verify_body_io_parity(buf)
     }
@@ -3482,6 +3532,42 @@ pub mod diff_oracle {
                 ensure!(!map.contains_key(KnownHeader::Host), "Host still present after remove");
                 cbytes("entry or_insert", dbg_ctx("or_insert", map.entry(b"X-Oracle-Test".as_slice()).or_insert(b"v1"))?, b"v1")?;
                 cbytes("entry or_insert_with", dbg_ctx("or_insert_with", map.entry(b"x-oracle-test".as_slice()).or_insert_with(|| b"v2"))?, b"v1")?;
+                {
+                    let mut rmap = map.clone();
+                    let _ = rmap.append(b"x-oracle-test", b"v2");
+                    let _ = rmap.append(KnownHeader::CacheControl, b"no-cache");
+                    let _ = rmap.append(KnownHeader::CacheControl, b"no-store");
+                    let seed_parity = buf.first().copied().unwrap_or(0) & 1;
+                    let ref_before: HeaderPairs = rmap.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
+                    let mut keep_idx = 0usize;
+                    let ref_after: HeaderPairs = ref_before
+                        .iter()
+                        .filter(|(k, v)| {
+                            let i = keep_idx;
+                            keep_idx += 1;
+                            ((i & 1) as u8 == seed_parity) || (k.len() + v.len()).is_multiple_of(3)
+                        })
+                        .cloned()
+                        .collect();
+                    let mut map_idx = 0usize;
+                    rmap.retain(|k, v| {
+                        let i = map_idx;
+                        map_idx += 1;
+                        ((i & 1) as u8 == seed_parity) || (k.len() + v.len()).is_multiple_of(3)
+                    });
+                    ceq("HeaderMap::retain len", &(rmap.len(), rmap.is_empty()), &(ref_after.len(), ref_after.is_empty()))?;
+                    ceq("HeaderMap::retain iter", &rmap.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect::<HeaderPairs>(), &ref_after)?;
+                    for (k, _) in &ref_before {
+                        let exp_vals: Vec<&[u8]> = ref_after.iter().filter(|(rk, _)| rk.eq_ignore_ascii_case(k)).map(|(_, rv)| rv.as_slice()).collect();
+                        ceq("HeaderMap::retain contains_key", &rmap.contains_key(k.as_slice()), &!exp_vals.is_empty())?;
+                        ceq("HeaderMap::retain get", &rmap.get(k.as_slice()), &exp_vals.first().copied())?;
+                        ceq("HeaderMap::retain get_all", &rmap.get_all(k.as_slice()).collect::<Vec<_>>(), &exp_vals)?;
+                    }
+                    dbg_ctx("HeaderMap post-retain append", rmap.append(b"x-oracle-test", b"post-retain"))?;
+                    ensure!(rmap.get_all(b"x-oracle-test".as_slice()).any(|v| v == b"post-retain"), "HeaderMap post-retain append missing");
+                    rmap.retain(|_, _| false);
+                    ensure!(rmap.is_empty() && rmap.iter().next().is_none(), "HeaderMap retain(false) not empty");
+                }
                 {
                     use marbhttp_header_secure::{sanitize_hop_by_hop, RequestHead, ResponseHead};
                     let (mut s_false, mut s_method, mut s_true) = (map.clone(), map.clone(), map.clone());
@@ -4661,6 +4747,54 @@ pub mod diff_oracle {
             dbg_ctx("SetCookie removal enc", rem.encode(&mut rem_w))?;
             let rem_p = dbg_ctx("SetCookie removal parse", SetCookie::parse(&rem_w))?;
             ensure!(rem_p.max_age == Some(0) && rem_p.value.is_empty(), "SetCookie removal semantics");
+            let mut ub = marbhttp_header_secure::binary_http::BodyTracker::UNBOUNDED;
+            dbg_ctx("BodyTracker::UNBOUNDED push", ub.push(1024))?;
+            dbg_ctx("BodyTracker::UNBOUNDED finish", ub.finish())?;
+            {
+                use marbhttp_h2::{HeaderBlockScratch, HpackDecoder, HpackEncoder};
+                let (mut henc, mut hdec, mut hsc, mut hwire) = (HpackEncoder::new(4096), HpackDecoder::default(), HeaderBlockScratch::new(), Vec::new());
+                let wide_hdrs: [(&[u8], &[u8]); 20] = [
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"wide.example"),
+                    (b":path", b"/w62"),
+                    (b"x-h01", b"v01"),
+                    (b"x-h02", b"v02"),
+                    (b"x-h03", b"v03"),
+                    (b"x-h04", b"v04"),
+                    (b"x-h05", b"v05"),
+                    (b"x-h06", b"v06"),
+                    (b"x-h07", b"v07"),
+                    (b"x-h08", b"v08"),
+                    (b"x-h09", b"v09"),
+                    (b"x-h10", b"v10"),
+                    (b"x-h11", b"v11"),
+                    (b"x-h12", b"v12"),
+                    (b"x-h13", b"v13"),
+                    (b"x-h14", b"v14"),
+                    (b"x-h15", b"v15"),
+                    (b"x-h16", b"v16"),
+                ];
+                for _ in 0..2 {
+                    hwire.clear();
+                    henc.encode_into(&wide_hdrs, &mut hwire);
+                    dbg_ctx("h2 >16-hdr HPACK dec", hdec.decode_into(&hwire, &mut hsc, 65_536))?;
+                    ceq("h2 >16-hdr HPACK count", &hsc.len(), &20)?;
+                }
+            }
+            {
+                use marbhttp_h3::{QpackDecoder, QpackEncoder, QpackScratch};
+                let (mut qenc, mut qdec, mut qsc, mut qes, mut qfb) = (QpackEncoder::new(4096, true), QpackDecoder::new(4096, 4), QpackScratch::new(), Vec::new(), Vec::new());
+                for path in [&b"/tpl/a"[..], &b"/tpl/b"[..], &b"/tpl/a"[..]] {
+                    qes.clear();
+                    qfb.clear();
+                    let hdrs: [(&[u8], &[u8]); 4] = [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"h3.example"), (b":path", path)];
+                    qenc.encode_field_section(&hdrs, &mut qfb, Some(&mut qes));
+                    dbg_ctx("h3 qpack tpl es", qdec.feed_encoder_stream(&qes))?;
+                    dbg_ctx("h3 qpack tpl dec", qdec.decode_field_section(&qfb, &mut qsc, 65_536))?;
+                    ceq("h3 qpack tpl headers", &qsc.iter().collect::<Vec<_>>(), &hdrs.to_vec())?;
+                }
+            }
             let bad_cred = marbhttp_header_secure::cors::CorsPolicy::new(marbhttp_header_secure::cors::CorsAllowedOrigins::Any).with_credentials(true);
             ceq("cors wildcard+creds valid origin", &bad_cred.evaluate_actual(Some(b"https://a.example")), &Err(marbhttp_header_secure::cors::CorsRejectReason::WildcardWithCredentials))?;
             let mut rguard = marbhttp_body::codec::DecompressionGuard::new(marbhttp_body::codec::DecompressionGuardConfig::new().with_max_output_bytes(64).with_max_expansion_ratio(2).with_ratio_grace_bytes(8));

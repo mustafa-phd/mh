@@ -12,6 +12,8 @@ ITERS=5000
 FUZZ_SECS=10
 RUN_FUZZ=1
 SHOW_INVENTORY=0
+STRICT_MODE=0
+REQUIRE_H2SPEC=0
 CORPORA_DIR="${MH_CORPORA_DIR:-}"
 EXPLICIT_CORPORA_DIR=0
 if [ -n "$CORPORA_DIR" ]; then
@@ -51,6 +53,8 @@ Options:
   --corpora-dir <dir>  Pass official upstream corpora cache to rfc_conformance (defaults to $MH_CORPORA_DIR or ${XDG_CACHE_HOME:-$HOME/.cache}/mh_corpora if present).
   --fetch-corpora      Fetch/verify pinned official upstream corpora via fetch_official_corpora.sh before running rfc_conformance.
   --skip-fuzz          Skip external fuzzing targets even if installed.
+  --strict             Fail non-zero if any executable verification gate (e.g. h2spec, corpora, Miri, Kani, Valgrind, CBMC, tokio-quiche) is skipped.
+  --require-h2spec     Fail non-zero if h2spec is not installed locally (instead of skipping).
   --inventory          Also probe and report unexecuted external tool inventory.
   -h, --help           Show this help message and exit.
 EOF
@@ -94,6 +98,15 @@ while [ "$#" -gt 0 ]; do
             ;;
         --fetch-corpora)
             FETCH_CORPORA=1
+            shift
+            ;;
+        --strict)
+            STRICT_MODE=1
+            REQUIRE_H2SPEC=1
+            shift
+            ;;
+        --require-h2spec)
+            REQUIRE_H2SPEC=1
             shift
             ;;
         --inventory)
@@ -187,6 +200,10 @@ detect_external_tool() {
 # =============================================================================
 step "1/5 Built-in fast local verification gates"
 
+printf '  [run] bash scripts/verify_guardrails.sh (forbidden attributes, inline #[cfg(test)], panic-freedom sweep)\n'
+bash scripts/verify_guardrails.sh
+record_result "Core" "scripts/verify_guardrails.sh" "PASS" "0 forbidden attrs, 0 inline #[cfg(test)], 0 hot-path panic ops"
+
 printf '  [run] bash scripts/test_debug_fast.sh (debug workspace + parallel doctests)\n'
 bash scripts/test_debug_fast.sh
 record_result "Core" "scripts/test_debug_fast.sh" "PASS" "debug workspace tests + parallel per-crate doctests passed"
@@ -203,6 +220,11 @@ record_result "Core" "pure no_std tests" "PASS" "split --no-default-features HTT
 printf '  [run] alloc feature tests (marbhttp-header, marbhttp-header-secure, marbhttp-body, marbhttp-body-secure)\n'
 cargo test --no-default-features --features alloc --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 record_result "Core" "alloc feature tests" "PASS" "no_std+alloc suite tests passed"
+
+printf '  [run] all-features tests (HTTP/1.x + H2 --all-features, H3 --features std)\n'
+cargo test --all-features --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2
+cargo test --features std --lib --tests -p marbhttp-h3
+record_result "Core" "all-features tests" "PASS" "HTTP/1.x+H2 --all-features and H3 --features std tests passed"
 
 case "$(uname -m)" in
     x86_64|amd64)
@@ -413,8 +435,11 @@ if [ -n "$H2SPEC_BIN" ]; then
         exit "$h2_rc"
     fi
     record_result "RFC/Conformance" "h2spec" "PASS" "executed against proto_harness --h2-tcp-server (port ${H2_PORT})"
+elif [ "$REQUIRE_H2SPEC" -eq 1 ]; then
+    echo "error: h2spec is required (--strict / --require-h2spec) but not found in PATH or \$H2SPEC_DIR (install: go install github.com/summerwind/h2spec/cmd/h2spec@latest)" >&2
+    exit 1
 else
-    echo "  [SKIP: install go install github.com/summerwind/h2spec/cmd/h2spec@latest] h2spec not installed locally."
+    echo "  [SKIP: install go install github.com/summerwind/h2spec/cmd/h2spec@latest] h2spec not installed locally (pass --require-h2spec or --strict to fail on missing h2spec)."
     record_result "RFC/Conformance" "h2spec" "SKIP" "install: go install github.com/summerwind/h2spec/cmd/h2spec@latest"
 fi
 
@@ -543,4 +568,12 @@ printf '| %-16s | %-30s | %-10s | %s\n' "Category" "Tool" "Status" "Details"
 printf '|------------------|--------------------------------|------------|----------------------------------------------\n'
 printf '%s\n' "$SUMMARY_ROWS"
 printf '====================================================================================================\n'
-printf '[verify] Summary: %d PASSED, %d DETECTED, %d SKIPPED, 0 FAILED.\n' "$PASS_COUNT" "$DETECTED_COUNT" "$SKIP_COUNT"
+if [ "$STRICT_MODE" -eq 1 ] && [ "$SKIP_COUNT" -gt 0 ]; then
+    printf '[verify] FAILED (strict mode): %d PASSED, %d DETECTED, %d SKIPPED (refusing exit 0 with skipped gates).\n' "$PASS_COUNT" "$DETECTED_COUNT" "$SKIP_COUNT" >&2
+    exit 1
+fi
+if [ "$SKIP_COUNT" -gt 0 ]; then
+    printf '[verify] Summary (optional mode): %d PASSED, %d DETECTED, %d SKIPPED, 0 FAILED (pass --strict to fail on skips).\n' "$PASS_COUNT" "$DETECTED_COUNT" "$SKIP_COUNT"
+else
+    printf '[verify] Summary: %d PASSED, %d DETECTED, 0 SKIPPED, 0 FAILED.\n' "$PASS_COUNT" "$DETECTED_COUNT"
+fi
