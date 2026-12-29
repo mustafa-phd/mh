@@ -168,44 +168,44 @@ impl RingWindow {
         self.total_written = 0;
     }
 
-    fn push_slice(&mut self, data: &[u8]) {
-        if data.is_empty() {
+    fn push_inner(&mut self, len: usize, src: RingSrc<'_>) {
+        if len == 0 {
             return;
         }
-        self.total_written = self.total_written.saturating_add(data.len() as u64);
+        self.total_written = self.total_written.saturating_add(len as u64);
         let cap = self.cap;
         if cap == 0 {
             return;
         }
-        if data.len() >= cap {
-            let tail = &data[data.len() - cap..];
+        if len >= cap {
+            let start = len - cap;
             if self.buf.len() < cap {
                 self.buf.clear();
-                self.buf.extend_from_slice(tail);
+                src.extend_into(&mut self.buf, start, cap);
             } else {
-                self.buf[..cap].copy_from_slice(tail);
+                src.write_into(&mut self.buf[..cap], start);
             }
             self.head = 0;
             return;
         }
         if self.buf.len() < cap {
             let room = cap - self.buf.len();
-            if data.len() <= room {
-                self.buf.extend_from_slice(data);
+            if len <= room {
+                src.extend_into(&mut self.buf, 0, len);
                 self.head = if self.buf.len() == cap { 0 } else { self.buf.len() };
                 return;
             }
-            self.buf.extend_from_slice(&data[..room]);
-            let rest = &data[room..];
-            self.buf[..rest.len()].copy_from_slice(rest);
-            self.head = rest.len();
+            src.extend_into(&mut self.buf, 0, room);
+            let rest = len - room;
+            src.write_into(&mut self.buf[..rest], room);
+            self.head = rest;
             return;
         }
-        let first = (cap - self.head).min(data.len());
-        self.buf[self.head..self.head + first].copy_from_slice(&data[..first]);
-        let rem = data.len() - first;
+        let first = (cap - self.head).min(len);
+        src.write_into(&mut self.buf[self.head..self.head + first], 0);
+        let rem = len - first;
         if rem > 0 {
-            self.buf[..rem].copy_from_slice(&data[first..]);
+            src.write_into(&mut self.buf[..rem], first);
             self.head = rem;
         } else {
             self.head += first;
@@ -215,46 +215,14 @@ impl RingWindow {
         }
     }
 
+    #[inline]
+    fn push_slice(&mut self, data: &[u8]) {
+        self.push_inner(data.len(), RingSrc::Slice(data));
+    }
+
+    #[inline]
     fn push_repeated(&mut self, byte: u8, count: usize) {
-        if count == 0 {
-            return;
-        }
-        self.total_written = self.total_written.saturating_add(count as u64);
-        let cap = self.cap;
-        if cap == 0 {
-            return;
-        }
-        if count >= cap {
-            self.buf.resize(cap, byte);
-            self.buf[..cap].fill(byte);
-            self.head = 0;
-            return;
-        }
-        if self.buf.len() < cap {
-            let room = cap - self.buf.len();
-            if count <= room {
-                self.buf.resize(self.buf.len() + count, byte);
-                self.head = if self.buf.len() == cap { 0 } else { self.buf.len() };
-                return;
-            }
-            self.buf.resize(cap, byte);
-            let rest = count - room;
-            self.buf[..rest].fill(byte);
-            self.head = rest;
-            return;
-        }
-        let first = (cap - self.head).min(count);
-        self.buf[self.head..self.head + first].fill(byte);
-        let rem = count - first;
-        if rem > 0 {
-            self.buf[..rem].fill(byte);
-            self.head = rem;
-        } else {
-            self.head += first;
-            if self.head == cap {
-                self.head = 0;
-            }
-        }
+        self.push_inner(count, RingSrc::Repeat(byte));
     }
 
     /// Copies `dst.len()` bytes starting `offset` bytes back in the history window into `dst`
@@ -275,6 +243,30 @@ impl RingWindow {
     }
 }
 
+#[derive(Clone, Copy)]
+enum RingSrc<'a> {
+    Slice(&'a [u8]),
+    Repeat(u8),
+}
+
+impl RingSrc<'_> {
+    #[inline(always)]
+    fn extend_into(self, buf: &mut Vec<u8>, off: usize, count: usize) {
+        match self {
+            Self::Slice(data) => buf.extend_from_slice(&data[off..off + count]),
+            Self::Repeat(byte) => buf.resize(buf.len() + count, byte),
+        }
+    }
+
+    #[inline(always)]
+    fn write_into(self, dst: &mut [u8], off: usize) {
+        match self {
+            Self::Slice(data) => dst.copy_from_slice(&data[off..off + dst.len()]),
+            Self::Repeat(byte) => dst.fill(byte),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct FseEntry {
     symbol: u8,
@@ -284,11 +276,18 @@ struct FseEntry {
 
 const EMPTY_FSE_ENTRY: FseEntry = FseEntry { symbol: 0, num_bits: 0, baseline: 0 };
 
-const fn build_predef_fse<const N: usize>(accuracy_log: u8, probs: &[i16]) -> [FseEntry; N] {
-    let table_size = N;
+const fn build_fse_into(entries: &mut [FseEntry], accuracy_log: u8, probs: &[i16]) -> Result<(), CE> {
+    let table_size = 1usize << accuracy_log;
+    if entries.len() < table_size || probs.len() > 64 {
+        return Err(CE::InvalidData);
+    }
+    let mut idx = 0usize;
+    while idx < table_size {
+        entries[idx] = EMPTY_FSE_ENTRY;
+        idx += 1;
+    }
     let mask = table_size - 1;
     let step = (table_size >> 1) + (table_size >> 3) + 3;
-    let mut entries = [EMPTY_FSE_ENTRY; N];
     let mut symbol_next = [0u16; 64];
     let mut high_threshold = table_size;
 
@@ -296,6 +295,9 @@ const fn build_predef_fse<const N: usize>(accuracy_log: u8, probs: &[i16]) -> [F
     while sym < probs.len() {
         let prob = probs[sym];
         if prob == -1 {
+            if high_threshold == 0 {
+                return Err(CE::InvalidData);
+            }
             high_threshold -= 1;
             entries[high_threshold].symbol = sym as u8;
             symbol_next[sym] = 1;
@@ -322,75 +324,41 @@ const fn build_predef_fse<const N: usize>(accuracy_log: u8, probs: &[i16]) -> [F
         }
         sym += 1;
     }
+    if pos != 0 {
+        return Err(CE::InvalidData);
+    }
 
-    let mut idx = 0usize;
+    idx = 0;
     while idx < table_size {
         let s = entries[idx].symbol as usize;
         let next_state = symbol_next[s];
+        if next_state == 0 {
+            return Err(CE::InvalidData);
+        }
         symbol_next[s] = next_state.wrapping_add(1);
         let high_bit = (15 - next_state.leading_zeros()) as u8;
-        let num_bits = accuracy_log - high_bit;
-        let baseline = ((next_state as usize) << num_bits) - table_size;
+        let num_bits = accuracy_log.saturating_sub(high_bit);
+        let shifted = (next_state as usize) << num_bits;
+        if shifted < table_size {
+            return Err(CE::InvalidData);
+        }
+        let baseline = shifted - table_size;
         entries[idx].num_bits = num_bits;
         entries[idx].baseline = baseline as u16;
         idx += 1;
     }
+    Ok(())
+}
+
+const fn build_predef_fse<const N: usize>(accuracy_log: u8, probs: &[i16]) -> [FseEntry; N] {
+    let mut entries = [EMPTY_FSE_ENTRY; N];
+    assert!(build_fse_into(&mut entries, accuracy_log, probs).is_ok());
     entries
 }
 
 static PREDEF_LL_TABLE: [FseEntry; 64] = build_predef_fse::<64>(6, &PREDEF_LL_DIST);
 static PREDEF_OF_TABLE: [FseEntry; 32] = build_predef_fse::<32>(5, &PREDEF_OF_DIST);
 static PREDEF_ML_TABLE: [FseEntry; 64] = build_predef_fse::<64>(6, &PREDEF_ML_DIST);
-
-fn build_fse_into(entries: &mut [FseEntry], accuracy_log: u8, probs: &[i16]) -> Result<(), CE> {
-    let table_size = 1usize << accuracy_log;
-    bail_if!(entries.len() < table_size || probs.len() > 64, CE::InvalidData);
-    let table = &mut entries[..table_size];
-    table.fill(EMPTY_FSE_ENTRY);
-    let mask = table_size - 1;
-    let step = (table_size >> 1) + (table_size >> 3) + 3;
-    let mut symbol_next = [0u16; 64];
-    let mut high_threshold = table_size;
-
-    for (sym, &prob) in probs.iter().enumerate() {
-        if prob == -1 {
-            bail_if!(high_threshold == 0, CE::InvalidData);
-            high_threshold -= 1;
-            table[high_threshold].symbol = sym as u8;
-            symbol_next[sym] = 1;
-        } else if prob > 0 {
-            symbol_next[sym] = prob as u16;
-        }
-    }
-
-    let mut pos = 0usize;
-    for (sym, &prob) in probs.iter().enumerate() {
-        if prob <= 0 {
-            continue;
-        }
-        for _ in 0..prob {
-            table[pos].symbol = sym as u8;
-            pos = (pos + step) & mask;
-            while pos >= high_threshold {
-                pos = (pos + step) & mask;
-            }
-        }
-    }
-    bail_if!(pos != 0, CE::InvalidData);
-
-    for entry in table.iter_mut() {
-        let sym = usize::from(entry.symbol);
-        let next_state = symbol_next[sym];
-        bail_if!(next_state == 0, CE::InvalidData);
-        symbol_next[sym] = next_state.wrapping_add(1);
-        let high_bit = (15 - next_state.leading_zeros()) as u8;
-        let num_bits = accuracy_log.saturating_sub(high_bit);
-        let baseline = (usize::from(next_state) << num_bits).checked_sub(table_size).ok_or(CE::InvalidData)?;
-        entry.num_bits = num_bits;
-        entry.baseline = baseline as u16;
-    }
-    Ok(())
-}
 
 fn read_fse_header(data: &[u8], max_symbol: usize, max_log: u8, probs: &mut [i16; 64]) -> Result<(u8, usize, usize), CE> {
     bail_if!(data.is_empty() || max_symbol >= 64, CE::InvalidData);
@@ -521,6 +489,25 @@ impl FseBank {
         build_fse_into(&mut self.custom_buf[..table_size], accuracy_log, &probs[..sym_count])?;
         self.slot = FseSlot::Custom { accuracy_log, len: table_size };
         Ok(bytes_read)
+    }
+
+    fn configure_mode(&mut self, mode: u8, data: &[u8], pos: &mut usize, (predef, predef_log): (&'static [FseEntry], u8), (max_symbol, max_log): (usize, u8)) -> Result<(), CE> {
+        match mode {
+            0 => self.set_predef(predef, predef_log),
+            1 => {
+                bail_if!(*pos >= data.len(), CE::InvalidData);
+                let sym = data[*pos];
+                *pos += 1;
+                bail_if!(usize::from(sym) > max_symbol, CE::InvalidData);
+                self.set_rle(sym);
+            }
+            2 => {
+                let used = self.read_custom(&data[*pos..], max_symbol, max_log)?;
+                *pos += used;
+            }
+            _ => bail_if!(!self.is_set(), CE::InvalidData),
+        }
+        Ok(())
     }
 
     #[inline(always)]
@@ -911,6 +898,13 @@ struct SeqExecState {
     block_produced: usize,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum LiteralSource {
+    Decoded,
+    Raw { start: usize, len: usize },
+    Rle { byte: u8, len: usize },
+}
+
 #[derive(Clone, Debug)]
 struct ZstdInner {
     fcs: Option<u64>,
@@ -922,6 +916,7 @@ struct ZstdInner {
     hasher: XxHash64,
     block_buf: Vec<u8>,
     literals_buf: Vec<u8>,
+    lit_source: LiteralSource,
     huff_table: HuffTable,
     ll_bank: FseBank,
     of_bank: FseBank,
@@ -949,6 +944,7 @@ impl ZstdInner {
             hasher: XxHash64::new(),
             block_buf: Vec::new(),
             literals_buf: Vec::new(),
+            lit_source: LiteralSource::Decoded,
             huff_table: HuffTable::new(),
             ll_bank: FseBank::new(),
             of_bank: FseBank::new(),
@@ -981,12 +977,21 @@ impl ZstdInner {
         self.hasher.reset();
         self.block_buf.clear();
         self.literals_buf.clear();
+        self.lit_source = LiteralSource::Decoded;
         self.huff_table.invalidate();
         self.ll_bank.clear_slot();
         self.of_bank.clear_slot();
         self.ml_bank.clear_slot();
         self.rep_offsets = [1, 4, 8];
         self.seq_exec = None;
+    }
+
+    #[inline(always)]
+    fn lit_len(&self) -> usize {
+        match self.lit_source {
+            LiteralSource::Decoded => self.literals_buf.len(),
+            LiteralSource::Raw { len, .. } | LiteralSource::Rle { len, .. } => len,
+        }
     }
 
     #[inline(always)]
@@ -1095,6 +1100,7 @@ impl ZstdInner {
         let lh0 = data[0];
         let lit_type = lh0 & 0x03;
         let size_format = (lh0 >> 2) & 0x03;
+        self.lit_source = LiteralSource::Decoded;
         self.literals_buf.clear();
 
         if lit_type == 0 || lit_type == 1 {
@@ -1112,12 +1118,11 @@ impl ZstdInner {
             bail_if!(regen_size > self.max_block_size, CE::InvalidData);
             if lit_type == 0 {
                 bail_if!(hdr_size + regen_size > data.len(), CE::InvalidData);
-                self.literals_buf.extend_from_slice(&data[hdr_size..hdr_size + regen_size]);
+                self.lit_source = LiteralSource::Raw { start: hdr_size, len: regen_size };
                 return Ok(hdr_size + regen_size);
             }
             bail_if!(hdr_size + 1 > data.len(), CE::InvalidData);
-            let byte = data[hdr_size];
-            self.literals_buf.resize(regen_size, byte);
+            self.lit_source = LiteralSource::Rle { byte: data[hdr_size], len: regen_size };
             return Ok(hdr_size + 1);
         }
 
@@ -1206,7 +1211,7 @@ impl ZstdInner {
                 of_state: 0,
                 ml_state: 0,
                 lit_pos: 0,
-                pending_lit_rem: self.literals_buf.len(),
+                pending_lit_rem: self.lit_len(),
                 pending_match_rem: 0,
                 pending_match_offset: 0,
                 block_produced: 0,
@@ -1222,53 +1227,9 @@ impl ZstdInner {
         let of_mode = (modes >> 4) & 0x03;
         let ml_mode = (modes >> 2) & 0x03;
 
-        match ll_mode {
-            0 => self.ll_bank.set_predef(&PREDEF_LL_TABLE, 6),
-            1 => {
-                bail_if!(pos >= data_len, CE::InvalidData);
-                let sym = self.block_buf[pos];
-                pos += 1;
-                bail_if!(usize::from(sym) >= LL_BASE.len(), CE::InvalidData);
-                self.ll_bank.set_rle(sym);
-            }
-            2 => {
-                let used = self.ll_bank.read_custom(&self.block_buf[pos..], LL_BASE.len() - 1, MAX_LL_LOG)?;
-                pos += used;
-            }
-            _ => bail_if!(!self.ll_bank.is_set(), CE::InvalidData),
-        }
-
-        match of_mode {
-            0 => self.of_bank.set_predef(&PREDEF_OF_TABLE, 5),
-            1 => {
-                bail_if!(pos >= data_len, CE::InvalidData);
-                let sym = self.block_buf[pos];
-                pos += 1;
-                bail_if!(sym > 31, CE::InvalidData);
-                self.of_bank.set_rle(sym);
-            }
-            2 => {
-                let used = self.of_bank.read_custom(&self.block_buf[pos..], 31, MAX_OF_LOG)?;
-                pos += used;
-            }
-            _ => bail_if!(!self.of_bank.is_set(), CE::InvalidData),
-        }
-
-        match ml_mode {
-            0 => self.ml_bank.set_predef(&PREDEF_ML_TABLE, 6),
-            1 => {
-                bail_if!(pos >= data_len, CE::InvalidData);
-                let sym = self.block_buf[pos];
-                pos += 1;
-                bail_if!(usize::from(sym) >= ML_BASE.len(), CE::InvalidData);
-                self.ml_bank.set_rle(sym);
-            }
-            2 => {
-                let used = self.ml_bank.read_custom(&self.block_buf[pos..], ML_BASE.len() - 1, MAX_ML_LOG)?;
-                pos += used;
-            }
-            _ => bail_if!(!self.ml_bank.is_set(), CE::InvalidData),
-        }
+        self.ll_bank.configure_mode(ll_mode, &self.block_buf, &mut pos, (&PREDEF_LL_TABLE, 6), (LL_BASE.len() - 1, MAX_LL_LOG))?;
+        self.of_bank.configure_mode(of_mode, &self.block_buf, &mut pos, (&PREDEF_OF_TABLE, 5), (31, MAX_OF_LOG))?;
+        self.ml_bank.configure_mode(ml_mode, &self.block_buf, &mut pos, (&PREDEF_ML_TABLE, 6), (ML_BASE.len() - 1, MAX_ML_LOG))?;
 
         let seq_data = &self.block_buf[pos..];
         let mut reader = RevBitReader::init(seq_data)?;
@@ -1284,7 +1245,7 @@ impl ZstdInner {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     fn copy_match_direct(ring: &RingWindow, start_out: usize, op: usize, offset: usize, take: usize, output: &mut [u8]) {
         let op_rel = op - start_out;
         if offset <= op_rel {
@@ -1329,12 +1290,22 @@ impl ZstdInner {
         }
     }
 
+    #[inline(always)]
+    fn copy_literals(source: LiteralSource, block_buf: &[u8], literals_buf: &[u8], lit_pos: usize, dst: &mut [u8]) {
+        match source {
+            LiteralSource::Decoded => dst.copy_from_slice(&literals_buf[lit_pos..lit_pos + dst.len()]),
+            LiteralSource::Raw { start, .. } => dst.copy_from_slice(&block_buf[start + lit_pos..start + lit_pos + dst.len()]),
+            LiteralSource::Rle { byte, .. } => dst.fill(byte),
+        }
+    }
+
     fn step_compressed_exec(&mut self, output: &mut [u8], out_pos: &mut usize) -> Result<bool, CE> {
         let mut exec = self.seq_exec.take().ok_or(CE::InvalidData)?;
         let start_out = *out_pos;
         let out_len = output.len();
         let mut op = start_out;
-        let lit_len = self.literals_buf.len();
+        let lit_source = self.lit_source;
+        let lit_len = self.lit_len();
         let max_block_size = self.max_block_size;
         let frame_window_size = self.frame_window_size as u64;
         let ring_total_base = self.ring.total_written;
@@ -1349,6 +1320,7 @@ impl ZstdInner {
                 (&[][..], &[][..], &[][..])
             };
             let seq_data = &self.block_buf[exec.seq_data_start..];
+            let block_buf = &self.block_buf[..];
             let literals = &self.literals_buf[..];
 
             loop {
@@ -1358,7 +1330,7 @@ impl ZstdInner {
                         return Ok(false);
                     }
                     let take = exec.pending_lit_rem.min(avail_out);
-                    output[op..op + take].copy_from_slice(&literals[exec.lit_pos..exec.lit_pos + take]);
+                    Self::copy_literals(lit_source, block_buf, literals, exec.lit_pos, &mut output[op..op + take]);
                     exec.lit_pos += take;
                     exec.pending_lit_rem -= take;
                     exec.block_produced += take;
@@ -1468,7 +1440,7 @@ impl ZstdInner {
                     // Fast path: full sequence fits in output buffer
                     if seq_total <= out_len - op {
                         if ll > 0 {
-                            output[op..op + ll].copy_from_slice(&literals[exec.lit_pos..exec.lit_pos + ll]);
+                            Self::copy_literals(lit_source, block_buf, literals, exec.lit_pos, &mut output[op..op + ll]);
                             exec.lit_pos += ll;
                             op += ll;
                         }
@@ -1490,7 +1462,7 @@ impl ZstdInner {
                     let next_block_produced = exec.block_produced.checked_add(rem).ok_or(CE::InvalidData)?;
                     bail_if!(next_block_produced > max_block_size, CE::InvalidData);
                     if rem <= out_len - op {
-                        output[op..op + rem].copy_from_slice(&literals[exec.lit_pos..lit_len]);
+                        Self::copy_literals(lit_source, block_buf, literals, exec.lit_pos, &mut output[op..op + rem]);
                         exec.lit_pos = lit_len;
                         exec.block_produced = next_block_produced;
                         op += rem;
@@ -1728,7 +1700,9 @@ impl StreamCodec for ZstdDecoder {
                     let take = inner.block_rem.min(avail_in).min(avail_out);
                     let src = &input[in_pos..in_pos + take];
                     output[out_pos..out_pos + take].copy_from_slice(src);
-                    inner.ring.push_slice(src);
+                    if !inner.last_block {
+                        inner.ring.push_slice(src);
+                    }
                     inner.record_output(src)?;
                     in_pos += take;
                     out_pos += take;
@@ -1754,7 +1728,9 @@ impl StreamCodec for ZstdDecoder {
                     let take = inner.block_rem.min(avail_out);
                     let dst = &mut output[out_pos..out_pos + take];
                     dst.fill(inner.rle_byte);
-                    inner.ring.push_repeated(inner.rle_byte, take);
+                    if !inner.last_block {
+                        inner.ring.push_repeated(inner.rle_byte, take);
+                    }
                     inner.record_output(dst)?;
                     out_pos += take;
                     inner.block_rem -= take;

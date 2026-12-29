@@ -509,9 +509,7 @@ pub fn adler32_update(adler: u32, data: &[u8]) -> u32 {
 }
 
 #[cfg(feature = "alloc")]
-const LEN_BASE_INIT: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
-#[cfg(feature = "alloc")]
-static LEN_BASE: [u16; 29] = LEN_BASE_INIT;
+const LEN_BASE: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
 #[cfg(feature = "alloc")]
 static LEN_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
 #[cfg(feature = "alloc")]
@@ -536,6 +534,17 @@ const fn bit_rev_u16(mut v: u16, bits: u8) -> u16 {
 }
 
 #[cfg(feature = "alloc")]
+static FIXED_DIST_LUT: [u8; 32] = {
+    let mut t = [0u8; 32];
+    let mut i = 0usize;
+    while i < 32 {
+        t[i] = bit_rev_u16(i as u16, 5) as u8;
+        i += 1;
+    }
+    t
+};
+
+#[cfg(feature = "alloc")]
 mod inflate {
     use alloc::boxed::Box;
     use alloc::vec::Vec;
@@ -543,7 +552,7 @@ mod inflate {
 
     use super::{
         adler32_update, bit_rev_u16, crc32_update, CodecError as CE, CodecProgress, ContentEncoding, DecompressionGuard, DecompressionGuardConfig, IdentityCodec, StreamCodec, CL_ORDER, DEFAULT_MAX_ENCODING_DEPTH,
-        DIST_BASE, DIST_EXTRA, LEN_BASE, LEN_EXTRA,
+        DIST_BASE, DIST_EXTRA, FIXED_DIST_LUT, LEN_BASE, LEN_EXTRA,
     };
     use crate::body::{Body, BodyFrame};
     use crate::SizeHint;
@@ -560,16 +569,6 @@ mod inflate {
     const SUB_FLAG: u16 = 0x8000;
     const DEFAULT_MAX_GZIP_HEADER_BYTES: u32 = 64 * 1024;
     const MAX_PENDING_IN_STALL: usize = 64 * 1024;
-
-    static FIXED_DIST_LUT: [u8; 32] = {
-        let mut t = [0u8; 32];
-        let mut i = 0usize;
-        while i < 32 {
-            t[i] = bit_rev_u16(i as u16, 5) as u8;
-            i += 1;
-        }
-        t
-    };
 
     #[inline(always)]
     fn fill_fixed(buf: &mut [u8], buf_len: &mut u8, target: usize, input: &[u8], in_pos: &mut usize) -> bool {
@@ -2110,10 +2109,8 @@ mod inflate {
         }
     }
 
-    /// Parses an HTTP `Content-Encoding` header value into non-identity [`ContentEncoding`] layers
-    /// ordered in RFC 9110 §8.4 decoding order (reverse of application order), enforcing `max_depth`.
-    pub fn parse_content_encoding(header_value: &[u8], max_depth: usize) -> Result<Vec<ContentEncoding>, CE> {
-        let mut layers = Vec::new();
+    fn parse_content_encoding_with(header_value: &[u8], max_depth: usize, mut push: impl FnMut(ContentEncoding)) -> Result<(), CE> {
+        let mut count = 0usize;
         for part in header_value.split(|&b| b == b',') {
             let tok = marbhttp_header_secure::trim_ows(part);
             if tok.is_empty() {
@@ -2122,13 +2119,22 @@ mod inflate {
             match ContentEncoding::from_token(tok)? {
                 ContentEncoding::Identity => {}
                 enc => {
-                    if layers.len() >= max_depth {
+                    if count >= max_depth {
                         return Err(CE::EncodingDepthExceeded);
                     }
-                    layers.push(enc);
+                    push(enc);
+                    count += 1;
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Parses an HTTP `Content-Encoding` header value into non-identity [`ContentEncoding`] layers
+    /// ordered in RFC 9110 §8.4 decoding order (reverse of application order), enforcing `max_depth`.
+    pub fn parse_content_encoding(header_value: &[u8], max_depth: usize) -> Result<Vec<ContentEncoding>, CE> {
+        let mut layers = Vec::new();
+        parse_content_encoding_with(header_value, max_depth, |enc| layers.push(enc))?;
         layers.reverse();
         Ok(layers)
     }
@@ -2386,22 +2392,10 @@ mod inflate {
             if max_depth <= 4 {
                 let mut inline = [ContentEncoding::Identity; 4];
                 let mut count = 0usize;
-                for part in content_encoding.split(|&b| b == b',') {
-                    let tok = marbhttp_header_secure::trim_ows(part);
-                    if tok.is_empty() {
-                        continue;
-                    }
-                    match ContentEncoding::from_token(tok)? {
-                        ContentEncoding::Identity => {}
-                        enc => {
-                            if count >= max_depth {
-                                return Err(CE::EncodingDepthExceeded);
-                            }
-                            inline[count] = enc;
-                            count += 1;
-                        }
-                    }
-                }
+                parse_content_encoding_with(content_encoding, max_depth, |enc| {
+                    inline[count] = enc;
+                    count += 1;
+                })?;
                 inline[..count].reverse();
                 return Ok(Self::build(&inline[..count], guard_cfg, max_zstd_window_bytes, outer_guarded));
             }
@@ -2623,7 +2617,7 @@ mod deflate {
     const TABLES_LEN: usize = HASH_SIZE + WIN_SIZE + TOK_CAP;
     const MAX_STORED_BLOCK: usize = 65535;
 
-    use super::{bit_rev_u16, CL_ORDER, DIST_BASE, DIST_EXTRA, LEN_BASE, LEN_BASE_INIT, LEN_EXTRA};
+    use super::{bit_rev_u16, CL_ORDER, DIST_BASE, DIST_EXTRA, FIXED_DIST_LUT, LEN_BASE, LEN_EXTRA};
 
     static FIXED_LITLEN: ([u16; 286], [u8; 286]) = {
         let mut codes = [0u16; 286];
@@ -2646,24 +2640,12 @@ mod deflate {
         (codes, lens)
     };
 
-    static FIXED_DIST: [u16; 30] = {
-        let mut codes = [0u16; 30];
-        let mut sym = 0usize;
-        while sym < 30 {
-            codes[sym] = bit_rev_u16(sym as u16, 5);
-            sym += 1;
-        }
-        codes
-    };
-
-    static FIXED_DIST_LENS: [u8; 30] = [5; 30];
-
     static LEN_CODE_TABLE: [u8; 259] = {
         let mut t = [0u8; 259];
         let mut idx = 0usize;
         while idx < 29 {
-            let base = LEN_BASE_INIT[idx] as usize;
-            let end = if idx == 28 { 259 } else { LEN_BASE_INIT[idx + 1] as usize };
+            let base = LEN_BASE[idx] as usize;
+            let end = if idx == 28 { 259 } else { LEN_BASE[idx + 1] as usize };
             let mut l = base;
             while l < end {
                 t[l] = idx as u8;
@@ -3097,7 +3079,7 @@ mod deflate {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn lz77_scan_block(
         buf: &[u8], (mut pos, end, min_lookahead, raw_limit): (usize, usize, usize, usize), (head, prev): (&mut [u16], &mut [u16]), (tokens, mut tok_len): (&mut [u16], usize), freqs: &mut BlockFreqsBuf,
         params: Lz77Params, misses: &mut usize,
@@ -3264,7 +3246,7 @@ mod deflate {
             }
         }
 
-        fn emit_tokens(bw: &mut BitWriter<'_>, tokens: &[u16], (lit_codes, lit_lens): (&[u16; 286], &[u8; 286]), (dist_codes, dist_lens): (&[u16; 30], &[u8; 30])) {
+        fn emit_tokens(bw: &mut BitWriter<'_>, tokens: &[u16], (lit_codes, lit_lens): (&[u16; 286], &[u8; 286]), dist_table: Option<(&[u16; 30], &[u8; 30])>) {
             let mut i = 0usize;
             while i < tokens.len() {
                 let t = tokens[i];
@@ -3283,9 +3265,12 @@ mod deflate {
                     let lbits = u32::from(lit_codes[lsym]) | (((len - usize::from(LEN_BASE[lidx])) as u32) << llen);
                     bw.put_bits(lbits, llen + lextra);
                     let didx = dist_code_index(dist);
-                    let dlen = dist_lens[didx];
+                    let (dcode, dlen) = match dist_table {
+                        Some((dist_codes, dist_lens)) => (u32::from(dist_codes[didx]), dist_lens[didx]),
+                        None => (u32::from(FIXED_DIST_LUT[didx]), 5),
+                    };
                     let dextra = DIST_EXTRA[didx];
-                    let dbits = u32::from(dist_codes[didx]) | (((dist - usize::from(DIST_BASE[didx])) as u32) << dlen);
+                    let dbits = dcode | (((dist - usize::from(DIST_BASE[didx])) as u32) << dlen);
                     bw.put_bits(dbits, dlen + dextra);
                 }
             }
@@ -3379,7 +3364,7 @@ mod deflate {
                     _ => {}
                 }
             }
-            Self::emit_tokens(&mut bw, tokens, (&lit_codes, &lit_lens), (&dist_codes, &dist_lens));
+            Self::emit_tokens(&mut bw, tokens, (&lit_codes, &lit_lens), Some((&dist_codes, &dist_lens)));
             (*bit_buf, *bit_len) = bw.finish();
             true
         }
@@ -3425,7 +3410,7 @@ mod deflate {
             } else {
                 let mut bw = BitWriter::new(out_buf, *bit_buf, *bit_len);
                 bw.put_bits(fin_bit | 0b010, 3);
-                Self::emit_tokens(&mut bw, tokens, (&FIXED_LITLEN.0, &FIXED_LITLEN.1), (&FIXED_DIST, &FIXED_DIST_LENS));
+                Self::emit_tokens(&mut bw, tokens, (&FIXED_LITLEN.0, &FIXED_LITLEN.1), None);
                 (*bit_buf, *bit_len) = bw.finish();
             }
         }
@@ -4426,16 +4411,26 @@ mod std_io {
             if self.prepare_read()? {
                 return Ok(0);
             }
+            const CHUNK: usize = 16384;
             let start = out.len();
-            let mut tmp = [0u8; 16384];
+            let mut valid = start;
             loop {
-                let (produced, finished) = self.step_read(&mut tmp)?;
-                if produced > 0 {
-                    out.extend_from_slice(&tmp[..produced]);
+                if out.len() == valid {
+                    out.resize(valid.saturating_add(CHUNK), 0);
                 }
-                if finished {
-                    self.check_trailing_eof()?;
-                    return Ok(out.len() - start);
+                match self.step_read(&mut out[valid..]) {
+                    Ok((produced, finished)) => {
+                        valid += produced;
+                        if finished {
+                            out.truncate(valid);
+                            self.check_trailing_eof()?;
+                            return Ok(valid - start);
+                        }
+                    }
+                    Err(e) => {
+                        out.truncate(valid);
+                        return Err(e);
+                    }
                 }
             }
         }
