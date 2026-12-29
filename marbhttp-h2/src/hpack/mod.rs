@@ -14,6 +14,7 @@ mod table;
 
 pub use self::decode::HpackDecoder;
 pub use self::encode::HpackEncoder;
+pub(crate) use self::encode::{OutboundCacheMatch, ENC_SEC_HDR_MAX};
 pub use self::table::{DynamicTable, HeaderBlockScratch};
 pub use marbhttp_header_secure::binary_http::IndexingMode;
 
@@ -262,23 +263,41 @@ pub(super) const fn static_span_header(m: u32) -> SpanHeader {
     SpanHeader { name: Span { off: o, len: nl }, value: Span { off: o + nl, len: t - nl } }
 }
 
+pub(super) const BLOCK_HDR_MAX: usize = 32;
+pub(super) const CACHE_SLOTS: usize = 8;
+pub(super) const CACHE_RECENT_SIGS: usize = 16;
+const INIT_ORDER: [u8; CACHE_SLOTS] = [0, 1, 2, 3, 4, 5, 6, 7];
+
+#[inline(always)]
+const fn fold_sig32(s: u64) -> u32 {
+    ((s ^ (s >> 32)) as u32) | 1
+}
+
 #[inline]
 pub(super) fn admit_or_init_sig<C, const N: usize>(
     cache: &mut Option<alloc::boxed::Box<C>>, last_sig: &mut u64, sig: u64, shape_sig: u64, alloc_cache: impl FnOnce(&mut Option<alloc::boxed::Box<C>>) -> &mut C,
-    recent_parts: impl FnOnce(&mut C) -> (&mut [u64; N], &mut u8),
+    recent_parts: impl FnOnce(&mut C) -> (&mut [u32; N], &mut u8, &mut [u32; N], &mut u8),
 ) -> bool {
     if let Some(c) = cache.as_deref_mut() {
-        let (recent_sigs, recent_pos) = recent_parts(c);
-        if recent_sigs.iter().any(|&s| s == sig || (shape_sig != 0 && s == shape_sig)) {
+        let (recent_exact, exact_pos, recent_shape, shape_pos) = recent_parts(c);
+        let exact_tag = fold_sig32(sig);
+        let shape_tag = if shape_sig != 0 { fold_sig32(shape_sig) } else { 0 };
+        let mut hit = false;
+        let mut i = 0usize;
+        while i < N {
+            hit |= (recent_exact[i] == exact_tag) | (shape_tag != 0 && recent_shape[i] == shape_tag);
+            i += 1;
+        }
+        if hit {
             return true;
         }
-        let p = *recent_pos as usize;
-        recent_sigs[p] = sig;
-        *recent_pos = ((p + 1) & (N - 1)) as u8;
-        if shape_sig != 0 {
-            let p2 = *recent_pos as usize;
-            recent_sigs[p2] = shape_sig;
-            *recent_pos = ((p2 + 1) & (N - 1)) as u8;
+        let pe = *exact_pos as usize;
+        recent_exact[pe] = exact_tag;
+        *exact_pos = ((pe + 1) & (N - 1)) as u8;
+        if shape_tag != 0 {
+            let ps = *shape_pos as usize;
+            recent_shape[ps] = shape_tag;
+            *shape_pos = ((ps + 1) & (N - 1)) as u8;
         }
         false
     } else if *last_sig == 0 {
@@ -288,22 +307,17 @@ pub(super) fn admit_or_init_sig<C, const N: usize>(
         true
     } else {
         let prev = *last_sig;
-        let (recent_sigs, recent_pos) = recent_parts(alloc_cache(cache));
-        recent_sigs[0] = prev;
-        recent_sigs[1] = sig;
-        *recent_pos = if shape_sig != 0 {
-            recent_sigs[2] = shape_sig;
-            3
-        } else {
-            2
-        };
+        let (recent_exact, exact_pos, recent_shape, shape_pos) = recent_parts(alloc_cache(cache));
+        recent_exact[0] = fold_sig32(prev);
+        recent_exact[1] = fold_sig32(sig);
+        *exact_pos = 2;
+        if shape_sig != 0 {
+            recent_shape[0] = fold_sig32(shape_sig);
+            *shape_pos = 1;
+        }
         false
     }
 }
-
-pub(super) const CACHE_SLOTS: usize = 8;
-pub(super) const CACHE_RECENT_SIGS: usize = 8;
-const INIT_ORDER: [u8; CACHE_SLOTS] = [0, 1, 2, 3, 4, 5, 6, 7];
 
 pub(super) trait CacheSlot {
     fn empty() -> Self;
@@ -313,18 +327,24 @@ pub(super) trait CacheSlot {
 #[repr(C)]
 #[derive(Clone, Debug)]
 pub(super) struct SlotCache<T: CacheSlot> {
-    slots: [T; CACHE_SLOTS],
+    slots: alloc::boxed::Box<[T]>,
     pub(super) used: u8,
-    pub(super) recent_pos: u8,
+    pub(super) recent_exact_pos: u8,
+    pub(super) recent_shape_pos: u8,
     order: [u8; CACHE_SLOTS],
     pub(super) tags: [u16; CACHE_SLOTS],
-    pub(super) recent_sigs: [u64; CACHE_RECENT_SIGS],
+    pub(super) recent_exact: [u32; CACHE_RECENT_SIGS],
+    pub(super) recent_shape: [u32; CACHE_RECENT_SIGS],
 }
 
 impl<T: CacheSlot> SlotCache<T> {
     #[inline]
     pub(super) fn new() -> Self {
-        Self { slots: core::array::from_fn(|_| T::empty()), used: 0, recent_pos: 0, order: INIT_ORDER, tags: [0; CACHE_SLOTS], recent_sigs: [0; CACHE_RECENT_SIGS] }
+        let mut slots = Vec::with_capacity(CACHE_SLOTS);
+        for _ in 0..CACHE_SLOTS {
+            slots.push(T::empty());
+        }
+        Self { slots: slots.into_boxed_slice(), used: 0, recent_exact_pos: 0, recent_shape_pos: 0, order: INIT_ORDER, tags: [0; CACHE_SLOTS], recent_exact: [0; CACHE_RECENT_SIGS], recent_shape: [0; CACHE_RECENT_SIGS] }
     }
 
     #[inline(always)]
@@ -385,12 +405,13 @@ impl<T: CacheSlot> SlotCache<T> {
     #[inline]
     pub(super) fn clear(&mut self, reset_meta: bool) {
         self.tags = [0; CACHE_SLOTS];
-        for s in &mut self.slots {
+        for s in &mut *self.slots {
             s.clear_slot();
         }
         if reset_meta {
-            (self.used, self.recent_pos, self.order) = (0, 0, INIT_ORDER);
-            self.recent_sigs = [0; CACHE_RECENT_SIGS];
+            (self.used, self.recent_exact_pos, self.recent_shape_pos, self.order) = (0, 0, 0, INIT_ORDER);
+            self.recent_exact = [0; CACHE_RECENT_SIGS];
+            self.recent_shape = [0; CACHE_RECENT_SIGS];
         }
     }
 }

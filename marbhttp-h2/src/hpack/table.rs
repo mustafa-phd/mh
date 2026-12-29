@@ -1,10 +1,10 @@
 //! HPACK dynamic table, reusable scratch buffer, fast-request metadata cache, and shared open-addressed hash probing.
 
-use super::{HASH_INIT_CAP, HASH_MAX_PROBE, SPAN_NONE, STATIC_ARENA_LEN, STATIC_FAST_CAP, STATIC_META_U32, STATIC_PACKED_BUF, ZERO_SPAN};
+use super::{BLOCK_HDR_MAX, HASH_INIT_CAP, HASH_MAX_PROBE, SPAN_NONE, STATIC_ARENA_LEN, STATIC_FAST_CAP, STATIC_META_U32, STATIC_PACKED_BUF, ZERO_SPAN};
 use crate::error::H2Error;
 use alloc::vec::Vec;
 use marbhttp_header_secure::{
-    binary_http::{pack_prov, BinaryRequestHead, DynamicArena, FieldBlock, FieldBlockInlineParts, ValidationProvenance, FIELD_BLOCK_INLINE_HDRS},
+    binary_http::{pack_prov, BinaryRequestHead, DynamicArena, FieldBlock, FieldBlockInlineParts, ValidationProvenance},
     host_valid, impl_default, parse_content_length, Header as SpanHeader, SecureConfig, Span,
 };
 
@@ -68,7 +68,7 @@ pub(super) const EMPTY_FAST_REQ: FastReqCache = FastReqCache { method: ZERO_SPAN
 #[inline(never)]
 pub(super) fn compute_fast_req(hdrs: &[SpanHeader], buf: &[u8], prov: u64, rk_p: u64, hi_ok: bool, hi_cl: Option<usize>) -> Option<FastReqCache> {
     let n = hdrs.len();
-    if !(4..=24).contains(&n) || !hi_ok || buf.len() > u16::MAX as usize {
+    if !(4..=BLOCK_HDR_MAX).contains(&n) || !hi_ok || buf.len() > u16::MAX as usize {
         return None;
     }
     let (m_sp, s_sp, a_sp, p_sp, a_i, p_i) = if (rk_p & 0xFFFF) == 0x4321 {
@@ -317,7 +317,7 @@ impl HeaderBlockScratch {
     /// Returns `true` if the decoded header at `idx` was encoded as HPACK Never Indexed (`0001xxxx`).
     #[inline]
     pub fn is_never_indexed(&self, idx: usize) -> bool {
-        self.static_len == 0 && ((idx < FIELD_BLOCK_INLINE_HDRS && ((self.never_indexed_mask >> idx) & 1) != 0) || self.block.is_never_indexed(idx))
+        self.static_len == 0 && ((idx < BLOCK_HDR_MAX && ((self.never_indexed_mask >> idx) & 1) != 0) || self.block.is_never_indexed(idx))
     }
 
     /// Appends a `(name, value)` pair directly into the scratch buffer.
