@@ -25,11 +25,8 @@ use crate::{doc_struct, impl_default, ByteSink, SinkOverflow};
 /// ```
 pub mod sfv {
     use crate::{
-        _swar,
-        auth::{b64_pad_len, b64_trailing_bits_ok},
-        doc_enum, ensure, impl_error_display, read_le_u64, scan_all_16, scan_clean_quoted,
-        sink::write_atomic,
-        split_byte_swar, swar_bad_alnum8, swar_bad_vchar8, swar_out8, write_i64_sink, write_quoted_escaped, ByteSink, SinkOverflow, Utf8ByteStepper, CF_SFV_B64, CF_SFV_KEY, CF_SFV_TOKEN, CHAR_FLAGS,
+        _swar, base64, doc_enum, ensure, impl_error_display, lower_hex_nibble, read_le_u64, scan_clean_quoted, sink::write_atomic, split_byte_swar, swar_bad_alnum8, swar_bad_vchar8, swar_out8, write_i64_sink,
+        write_quoted_escaped, ByteSink, SinkOverflow, Utf8ByteStepper, CF_SFV_B64, CF_SFV_KEY, CF_SFV_TOKEN, CHAR_FLAGS,
     };
 
     const MAX_INT: i64 = 999_999_999_999_999;
@@ -232,27 +229,7 @@ pub mod sfv {
     }
     #[inline]
     fn is_valid_sfv_base64(b: &[u8]) -> bool {
-        if b.is_empty() {
-            return true;
-        }
-        let Some(pad) = b64_pad_len(b) else { return false };
-        let body = &b[..b.len() - pad];
-        if body.len() >= 16 {
-            if !scan_all_16(body, crate::bad_b64_16) {
-                return false;
-            }
-        } else if body.iter().any(|&c| (CHAR_FLAGS[c as usize] & CF_SFV_B64) == 0) {
-            return false;
-        }
-        b64_trailing_bits_ok(b, pad)
-    }
-    #[inline(always)]
-    fn lower_hex_val(b: u8) -> Option<u8> {
-        match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'a'..=b'f' => Some(b - b'a' + 10),
-            _ => None,
-        }
+        base64::is_valid_standard(b, true)
     }
     #[inline]
     fn scan_display_string_end<const REQUIRE_QUOTE: bool>(s: &[u8], start: usize) -> Option<usize> {
@@ -276,7 +253,7 @@ pub mod sfv {
                 b'"' if REQUIRE_QUOTE => return utf8.is_complete().then_some(i),
                 b'%' => {
                     let [h0, h1] = *s.get(i + 1..i + 3)?.first_chunk::<2>()?;
-                    let (n0, n1) = (lower_hex_val(h0)?, lower_hex_val(h1)?);
+                    let (n0, n1) = (lower_hex_nibble(h0)?, lower_hex_nibble(h1)?);
                     i += 3;
                     (n0 << 4) | n1
                 }
@@ -479,7 +456,7 @@ pub mod sfv {
                     ensure!(s.get(j) == Some(&b':'), SfvError::InvalidSyntax);
                     let out = &s[start..j];
                     if !out.is_empty() {
-                        ensure!((out.len() & 3) == 0 && b64_trailing_bits_ok(out, pad), SfvError::InvalidSyntax);
+                        ensure!((out.len() & 3) == 0 && base64::trailing_bits_ok(out, pad), SfvError::InvalidSyntax);
                     }
                     *i = j + 1;
                     Ok(BareItem::ByteSequence(out))

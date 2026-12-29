@@ -341,16 +341,21 @@ impl<const N: usize> SmallBytesSink<N> {
     }
     #[cold]
     #[inline(never)]
-    fn spill(&mut self, extra: usize) -> &mut Vec<u8> {
-        if let SmallBytes::Inline { buf, len } = &self.0 {
-            let cur = *len as usize;
-            let mut v = Vec::with_capacity(cur.saturating_add(extra).max(N * 2));
-            v.extend_from_slice(&buf[..cur]);
-            self.0 = SmallBytes::Heap(v);
-        }
+    fn spill_with(&mut self, extra: usize, s: &[u8]) {
         match &mut self.0 {
-            SmallBytes::Heap(v) => v,
-            SmallBytes::Inline { .. } => unreachable!(),
+            SmallBytes::Heap(v) => {
+                if extra > s.len() {
+                    v.reserve(extra);
+                }
+                v.extend_from_slice(s);
+            }
+            SmallBytes::Inline { buf, len } => {
+                let cur = *len as usize;
+                let mut v = Vec::with_capacity(cur.saturating_add(extra.max(s.len())).max(N * 2));
+                v.extend_from_slice(&buf[..cur]);
+                v.extend_from_slice(s);
+                self.0 = SmallBytes::Heap(v);
+            }
         }
     }
 }
@@ -363,7 +368,7 @@ impl<const N: usize> ByteSink for SmallBytesSink<N> {
                 *len += 1;
             }
             SmallBytes::Heap(v) => v.push(b),
-            _ => self.spill(1).push(b),
+            _ => self.spill_with(1, &[b]),
         }
         Ok(())
     }
@@ -376,7 +381,7 @@ impl<const N: usize> ByteSink for SmallBytesSink<N> {
                 *len = (l + s.len()) as u8;
             }
             SmallBytes::Heap(v) => v.extend_from_slice(s),
-            _ => self.spill(s.len()).extend_from_slice(s),
+            _ => self.spill_with(s.len(), s),
         }
         Ok(())
     }
@@ -403,7 +408,7 @@ impl<const N: usize> ByteSink for SmallBytesSink<N> {
     fn reserve(&mut self, additional: usize) {
         match &mut self.0 {
             SmallBytes::Inline { len, .. } if (*len as usize).saturating_add(additional) > N => {
-                let _ = self.spill(additional);
+                self.spill_with(additional, b"");
             }
             SmallBytes::Heap(v) => v.reserve(additional),
             _ => {}

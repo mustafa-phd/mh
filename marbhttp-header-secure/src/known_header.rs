@@ -16,7 +16,7 @@ macro_rules! define_known_headers { ($($v:ident => $name:literal),* $(,)?) => {
     impl KnownHeader {
         #[doc = "Total number of [`KnownHeader`] variants (`70`)."] pub const COUNT: usize = [$(Self::$v,)*].len();
         #[doc = "All [`KnownHeader`] variants in discriminant order."] pub const ALL: [Self; Self::COUNT] = [$(Self::$v,)*];
-        #[doc = "Returns the canonical lowercase HTTP header name as a byte slice."] #[inline(always)] pub const fn as_bytes(self) -> &'static [u8] { let id = self as usize; let (s, e) = (KNOWN_TABLE.offsets[id] as usize, if id + 1 < Self::COUNT { KNOWN_TABLE.offsets[id + 1] as usize } else { KNOWN_PACKED_LEN }); KNOWN_TABLE.buf.split_at(e).0.split_at(s).1 }
+        #[doc = "Returns the canonical lowercase HTTP header name as a byte slice."] #[inline(always)] pub const fn as_bytes(self) -> &'static [u8] { match self { $(Self::$v => $name.as_bytes(),)* } }
         #[doc = "Returns the canonical lowercase HTTP header name as a `&'static str`."] #[inline(always)] pub const fn as_str(self) -> &'static str { match core::str::from_utf8(self.as_bytes()) { Ok(s) => s, Err(_) => "" } }
         #[doc = "Returns the compact `0..70` table index for this header."] #[inline(always)] pub const fn index(self) -> usize { self as usize }
         #[doc = "Returns `true` if this header is forbidden in HTTP trailer sections per RFC 9110 §6.5.1."] #[inline(always)] pub const fn is_forbidden_trailer(self) -> bool { crate::validate::is_forbidden_trailer_known(self) } }
@@ -82,11 +82,10 @@ const fn phf_slot(len: usize, b0: u8, bm2: u8, bm1: u8) -> usize {
 }
 struct KnownTable {
     phf: [PhfSlot; 256],
-    offsets: [u16; KnownHeader::COUNT],
     buf: [u8; KNOWN_PACKED_LEN],
 }
 const fn build_known_table() -> KnownTable {
-    let (mut phf, mut offsets, mut buf, mut off, mut id) = ([PHF_EMPTY; 256], [0u16; KnownHeader::COUNT], [0u8; KNOWN_PACKED_LEN], 0usize, 0usize);
+    let (mut phf, mut buf, mut off, mut id) = ([PHF_EMPTY; 256], [0u8; KNOWN_PACKED_LEN], 0usize, 0usize);
     while id < KnownHeader::COUNT {
         let b = RAW_KNOWN_NAMES[id].as_bytes();
         let len = b.len();
@@ -94,7 +93,6 @@ const fn build_known_table() -> KnownTable {
         let slot = phf_slot(len, b[0], b[len - 2], b[len - 1]);
         assert!(phf[slot].len == 0);
         phf[slot] = PhfSlot { off: off as u16, len: len as u8, hdr: Some(KnownHeader::ALL[id]) };
-        offsets[id] = off as u16;
         let mut j = 0;
         while j < len {
             (buf[off + j], j) = (b[j], j + 1);
@@ -102,9 +100,8 @@ const fn build_known_table() -> KnownTable {
         (off, id) = (off + len, id + 1);
     }
     assert!(off == KNOWN_PACKED_LEN);
-    KnownTable { phf, offsets, buf }
+    KnownTable { phf, buf }
 }
-const KNOWN_TABLE: &KnownTable = &build_known_table();
 static KNOWN_TABLE_STATIC: KnownTable = build_known_table();
 #[inline(always)]
 fn eq_known_lower8(a: &[u8], b: &[u8], off: usize) -> bool {
@@ -160,22 +157,27 @@ pub(crate) const fn classify_known_header_const(name: &[u8]) -> Option<KnownHead
     if len < 2 || len > 32 {
         return None;
     }
-    let tail2 = u16::from_le_bytes([name[len - 2], name[len - 1]]) | 0x2020;
-    let slot = KNOWN_TABLE.phf[(((len as u32) | (((name[0] | 0x20) as u32) << 8) | ((tail2 as u32) << 16)).wrapping_mul(PHF_MUL) >> 24) as usize];
-    if slot.len as usize != len {
-        return None;
-    }
-    let off = slot.off as usize;
-    let mut i = 0usize;
-    while i < len {
-        let row_b = KNOWN_TABLE.buf[off + i];
-        let name_b = name[i] | ((row_b & 0x40) >> 1);
-        if name_b != row_b {
-            return None;
+    let mut id = 0usize;
+    while id < KnownHeader::COUNT {
+        let row = RAW_KNOWN_NAMES[id].as_bytes();
+        if row.len() == len {
+            let mut i = 0usize;
+            let mut matched = true;
+            while i < len {
+                let row_b = row[i];
+                if (name[i] | ((row_b & 0x40) >> 1)) != row_b {
+                    matched = false;
+                    break;
+                }
+                i += 1;
+            }
+            if matched {
+                return Some(KnownHeader::ALL[id]);
+            }
         }
-        i += 1;
+        id += 1;
     }
-    slot.hdr
+    None
 }
 pub(crate) const HOP_BY_HOP_KNOWN_MASK: u64 = {
     let headers = [KnownHeader::Connection, KnownHeader::ProxyAuthenticate, KnownHeader::ProxyAuthorization, KnownHeader::Trailer, KnownHeader::TransferEncoding, KnownHeader::Upgrade, KnownHeader::Te];

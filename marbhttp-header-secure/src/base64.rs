@@ -1,0 +1,318 @@
+//! Shared, zero-allocation, constant-time Base64 and Base64URL codecs (`no_std`, `#![forbid(unsafe_code)]`).
+//!
+//! Consolidates standard RFC 4648 Base64 encoding, decoding, and validation used across
+//! `auth`, `websocket`, `csp`, and `sfv`/`priority`, plus unpadded Base64URL helpers for `h2c`.
+
+use crate::{bad_b64_16, chunk16, is_nonzero16, or16, scan_all_16, CF_SFV_B64, CHAR_FLAGS};
+
+/// Constant-time standard Base64 character decoder returning `(6-bit value, 0x00 if valid else 0xFF)`.
+#[inline(always)]
+pub fn ct_val(b: u8) -> (u8, u8) {
+    let (m_up, m_lo, m_dg, m_pl, m_sl) = (
+        0u8.wrapping_sub(u8::from(b.wrapping_sub(b'A') <= 25)),
+        0u8.wrapping_sub(u8::from(b.wrapping_sub(b'a') <= 25)),
+        0u8.wrapping_sub(u8::from(b.wrapping_sub(b'0') <= 9)),
+        0u8.wrapping_sub(u8::from(b == b'+')),
+        0u8.wrapping_sub(u8::from(b == b'/')),
+    );
+    ((m_up & b.wrapping_sub(b'A')) | (m_lo & b.wrapping_sub(b'a' - 26)) | (m_dg & b.wrapping_add(4)) | (m_pl & 62) | (m_sl & 63), !(m_up | m_lo | m_dg | m_pl | m_sl))
+}
+
+/// Constant-time standard Base64 6-bit value encoder.
+#[inline(always)]
+pub fn ct_enc(v: u8) -> u8 {
+    let x = v & 0x3F;
+    x.wrapping_add(65)
+        .wrapping_add(0u8.wrapping_sub(u8::from(x >= 26)) & 6)
+        .wrapping_sub(0u8.wrapping_sub(u8::from(x >= 52)) & 75)
+        .wrapping_sub(0u8.wrapping_sub(u8::from(x >= 62)) & 15)
+        .wrapping_add(0u8.wrapping_sub(u8::from(x == 63)) & 3)
+}
+
+/// Returns the valid trailing `'='` padding count (`0`, `1`, or `2`) for a non-empty multiple-of-4 Base64 slice.
+#[inline(always)]
+pub fn pad_len(b: &[u8]) -> Option<usize> {
+    let len = b.len();
+    if len == 0 || !len.is_multiple_of(4) {
+        return None;
+    }
+    let pad = usize::from(b[len - 1] == b'=') + usize::from(b[len - 2] == b'=');
+    (!(pad == 1 && b[len - 2] == b'=')).then_some(pad)
+}
+
+/// Returns `true` when canonical non-zero trailing padding bits are clear for a standard Base64 slice with `pad` trailing `'='`.
+#[inline(always)]
+pub fn trailing_bits_ok(b: &[u8], pad: usize) -> bool {
+    let len = b.len();
+    if pad == 2 {
+        (ct_val(b[len - 3]).0 & 0x0F) == 0
+    } else if pad == 1 {
+        (ct_val(b[len - 2]).0 & 0x03) == 0
+    } else {
+        true
+    }
+}
+
+/// Decodes four 6-bit Base64 values into 3 output bytes.
+#[inline(always)]
+pub fn decode_quad([v0, v1, v2, v3]: [u8; 4], out: &mut [u8]) {
+    (out[0], out[1], out[2]) = ((v0 << 2) | (v1 >> 4), (v1 << 4) | (v2 >> 2), (v2 << 6) | v3);
+}
+
+/// Constant-time decodes 16 standard Base64 characters into 12 bytes, accumulating invalid-byte masks into `err_acc`.
+#[inline(always)]
+pub fn decode_16(inp: &[u8; 16], out: &mut [u8; 12], err_acc: &mut [u8; 16]) {
+    let mut v = [0u8; 16];
+    for i in 0..16 {
+        let (val, e) = ct_val(inp[i]);
+        v[i] = val;
+        err_acc[i] |= e;
+    }
+    for q in 0..4 {
+        decode_quad([v[q * 4], v[q * 4 + 1], v[q * 4 + 2], v[q * 4 + 3]], &mut out[q * 3..q * 3 + 3]);
+    }
+}
+
+#[inline(always)]
+fn pack_3(b0: u8, b1: u8, b2: u8) -> [u8; 4] {
+    [b0 >> 2, ((b0 & 3) << 4) | (b1 >> 4), ((b1 & 0xF) << 2) | (b2 >> 6), b2 & 0x3F]
+}
+
+/// Constant-time encodes 12 bytes into 16 standard Base64 characters.
+#[inline(always)]
+pub fn encode_12(inp: &[u8; 12], out: &mut [u8; 16]) {
+    let mut idx = [0u8; 16];
+    for q in 0..4 {
+        idx[q * 4..q * 4 + 4].copy_from_slice(&pack_3(inp[q * 3], inp[q * 3 + 1], inp[q * 3 + 2]));
+    }
+    for i in 0..16 {
+        out[i] = ct_enc(idx[i]);
+    }
+}
+
+/// Constant-time encodes 3 bytes into 4 standard Base64 characters.
+#[inline(always)]
+pub fn encode_3(inp: &[u8; 3], out: &mut [u8; 4]) {
+    let idx = pack_3(inp[0], inp[1], inp[2]);
+    for i in 0..4 {
+        out[i] = ct_enc(idx[i]);
+    }
+}
+
+/// Constant-time encodes complete 3-byte groups of `src` into `dst`, returning `(remaining_bytes, bytes_written)`.
+#[inline(never)]
+pub fn encode_slice<'a>(src: &'a [u8], mut dst: &mut [u8]) -> (&'a [u8], usize) {
+    let ((in12, rem12), (out16, _), mut written) = (src.as_chunks::<12>(), dst.as_chunks_mut::<16>(), 0usize);
+    for (ic, oc) in in12.iter().zip(out16.iter_mut()) {
+        encode_12(ic, oc);
+        written += 16;
+    }
+    dst = &mut dst[written..];
+    let ((in3, rem3), (out4, _)) = (rem12.as_chunks::<3>(), dst.as_chunks_mut::<4>());
+    for (ic, oc) in in3.iter().zip(out4.iter_mut()).take(3) {
+        encode_3(ic, oc);
+        written += 4;
+    }
+    (rem3, written)
+}
+
+/// Constant-time encodes a 1- or 2-byte trailing remainder into 4 padded standard Base64 characters in `dst`.
+#[inline(always)]
+pub fn encode_tail(rem: &[u8], dst: &mut [u8]) {
+    if !rem.is_empty() {
+        let (b0, b1) = (rem[0], if rem.len() > 1 { rem[1] } else { 0 });
+        (dst[0], dst[1], dst[2], dst[3]) = (ct_enc(b0 >> 2), ct_enc(((b0 & 3) << 4) | (b1 >> 4)), if rem.len() > 1 { ct_enc((b1 & 0xF) << 2) } else { b'=' }, b'=');
+    }
+}
+
+/// Constant-time encodes `src` into `dst` as padded standard Base64, returning bytes written.
+#[inline]
+pub fn encode_standard(src: &[u8], dst: &mut [u8]) -> usize {
+    let (rem, wi) = encode_slice(src, dst);
+    if rem.is_empty() {
+        wi
+    } else {
+        encode_tail(rem, &mut dst[wi..]);
+        wi + 4
+    }
+}
+
+/// Constant-time decodes padded standard Base64 `encoded` into `out`, returning `(decoded_len, bad_mask)` or `None` if `encoded` has invalid length/padding or `out` is too small.
+#[inline]
+pub fn decode_standard_ct(encoded: &[u8], out: &mut [u8]) -> Option<(usize, u8)> {
+    let pad = pad_len(encoded)?;
+    let len = encoded.len();
+    let (out_len, full_quads) = ((len / 4) * 3 - pad, len / 4 - usize::from(pad > 0));
+    if out.len() < out_len {
+        return None;
+    }
+    let ((in16, in_rem), (out12, out_rem), mut err_acc, mut bad, mut pos) = (encoded[..full_quads * 4].as_chunks::<16>(), out[..full_quads * 3].as_chunks_mut::<12>(), [0u8; 16], 0u8, 0usize);
+    for (ic, oc) in in16.iter().zip(out12.iter_mut()) {
+        decode_16(ic, oc, &mut err_acc);
+        pos += 12;
+    }
+    bad |= u8::from(u128::from_ne_bytes(err_acc) != 0);
+    for (ic, oc) in in_rem.as_chunks::<4>().0.iter().zip(out_rem.as_chunks_mut::<3>().0.iter_mut()).take(3) {
+        let ((v0, e0), (v1, e1), (v2, e2), (v3, e3)) = (ct_val(ic[0]), ct_val(ic[1]), ct_val(ic[2]), ct_val(ic[3]));
+        bad |= e0 | e1 | e2 | e3;
+        decode_quad([v0, v1, v2, v3], oc);
+        pos += 3;
+    }
+    if pad > 0 {
+        let tail = &encoded[full_quads * 4..];
+        let ((v0, e0), (v1, e1)) = (ct_val(tail[0]), ct_val(tail[1]));
+        (bad, out[pos]) = (bad | e0 | e1, (v0 << 2) | (v1 >> 4));
+        if pad == 2 {
+            bad |= v1 & 0x0F;
+        } else {
+            let (v2, e2) = ct_val(tail[2]);
+            (bad, out[pos + 1]) = (bad | e2 | (v2 & 0x03), (v1 << 4) | (v2 >> 2));
+        }
+    }
+    Some((out_len, bad))
+}
+
+/// Returns `true` when every byte in `body` is in the standard Base64 alphabet (`A-Za-z0-9+/`).
+#[inline]
+pub fn is_valid_standard_body(body: &[u8]) -> bool {
+    if body.len() >= 16 {
+        if body.len() <= 32 {
+            !is_nonzero16(or16(bad_b64_16(chunk16(body, 0)), bad_b64_16(chunk16(body, body.len() - 16))))
+        } else {
+            scan_all_16(body, bad_b64_16)
+        }
+    } else {
+        body.iter().all(|&c| (CHAR_FLAGS[c as usize] & CF_SFV_B64) != 0)
+    }
+}
+
+/// Validates a canonical standard Base64 slice (with optional `allow_empty` for RFC 9651 Byte Sequences).
+#[inline]
+pub fn is_valid_standard(b: &[u8], allow_empty: bool) -> bool {
+    if b.is_empty() {
+        return allow_empty;
+    }
+    let Some(pad) = pad_len(b) else { return false };
+    is_valid_standard_body(&b[..b.len() - pad]) && trailing_bits_ok(b, pad)
+}
+
+/// Validates a fixed-length canonical standard Base64 token with exact expected padding (`expected_pad`).
+#[inline]
+pub fn is_valid_standard_fixed(s: &[u8], expected_len: usize, expected_pad: usize) -> bool {
+    s.len() == expected_len && pad_len(s) == Some(expected_pad) && trailing_bits_ok(s, expected_pad) && is_valid_standard_body(&s[..expected_len - expected_pad])
+}
+
+/// Validates a CSP Level 3 Base64 / Base64URL nonce or digest token.
+#[inline]
+pub fn is_valid_csp_token(val: &[u8]) -> bool {
+    let pad = val.iter().rev().take_while(|&&b| b == b'=').count();
+    if pad > 2 {
+        return false;
+    }
+    let body = &val[..val.len() - pad];
+    if body.is_empty() || !body.iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_')) {
+        return false;
+    }
+    if pad > 0 {
+        if !val.len().is_multiple_of(4) {
+            return false;
+        }
+        if !body.iter().any(|&b| b == b'-' || b == b'_') && (pad_len(val) != Some(pad) || !trailing_bits_ok(val, pad)) {
+            return false;
+        }
+    }
+    true
+}
+
+static B64URL_ENC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+static B64URL_DEC: [u8; 128] = {
+    let (mut t, mut i) = ([0xFFu8; 128], 0usize);
+    while i < 26 {
+        (t[b'A' as usize + i], t[b'a' as usize + i]) = (i as u8, (i + 26) as u8);
+        if i < 10 {
+            t[b'0' as usize + i] = (i + 52) as u8;
+        }
+        i += 1;
+    }
+    (t[b'-' as usize], t[b'_' as usize]) = (62, 63);
+    t
+};
+
+/// Decodes a single Base64URL character (`A-Za-z0-9-_`) to `0..=63`, or `0xFF` if invalid.
+#[inline(always)]
+pub fn url_dec(b: u8) -> u8 {
+    B64URL_DEC[(b & 0x7F) as usize] | ((b as i8 >> 7) as u8)
+}
+
+/// Encodes a 6-bit value (`0..=63`) as a Base64URL character.
+#[inline(always)]
+pub fn url_enc(v: u8) -> u8 {
+    B64URL_ENC[(v & 0x3F) as usize]
+}
+
+/// Encodes `src` as unpadded Base64URL into `dst`, returning the number of bytes written or `None` if `dst` is too small.
+#[inline]
+pub fn encode_url_nopad_into(src: &[u8], dst: &mut [u8]) -> Option<usize> {
+    let full = src.len() / 3;
+    let rem_len = src.len() % 3;
+    let out_len = full * 4 + if rem_len == 0 { 0 } else { rem_len + 1 };
+    if dst.len() < out_len {
+        return None;
+    }
+    let (in3, rem) = src.as_chunks::<3>();
+    let (out4, out_tail) = dst[..out_len].as_chunks_mut::<4>();
+    for (ic, oc) in in3.iter().zip(out4.iter_mut()) {
+        let idx = pack_3(ic[0], ic[1], ic[2]);
+        for i in 0..4 {
+            oc[i] = url_enc(idx[i]);
+        }
+    }
+    match rem {
+        [b0] => (out_tail[0], out_tail[1]) = (url_enc(b0 >> 2), url_enc((b0 & 3) << 4)),
+        [b0, b1] => (out_tail[0], out_tail[1], out_tail[2]) = (url_enc(b0 >> 2), url_enc(((b0 & 3) << 4) | (b1 >> 4)), url_enc((b1 & 0xF) << 2)),
+        _ => {}
+    }
+    Some(out_len)
+}
+
+/// Decodes unpadded canonical Base64URL `src` into `dst`, returning the decoded length or `None` on invalid alphabet, length, non-canonical trailing bits, or insufficient `dst` capacity.
+#[inline]
+pub fn decode_url_nopad_into(src: &[u8], dst: &mut [u8]) -> Option<usize> {
+    let rem_len = src.len() & 3;
+    if rem_len == 1 {
+        return None;
+    }
+    let full = src.len() / 4;
+    let out_len = full * 3 + rem_len.saturating_sub(1);
+    if dst.len() < out_len {
+        return None;
+    }
+    let (in4, tail) = src.as_chunks::<4>();
+    let (out3, out_tail) = dst[..out_len].as_chunks_mut::<3>();
+    for (&[c0, c1, c2, c3], oc) in in4.iter().zip(out3.iter_mut()) {
+        let (a, b, c, d) = (url_dec(c0), url_dec(c1), url_dec(c2), url_dec(c3));
+        if (a | b | c | d) == 0xFF {
+            return None;
+        }
+        decode_quad([a, b, c, d], oc);
+    }
+    match tail {
+        [] => {}
+        [c0, c1] => {
+            let (a, b) = (url_dec(*c0), url_dec(*c1));
+            if (a | b) == 0xFF || (b & 0x0F) != 0 {
+                return None;
+            }
+            out_tail[0] = (a << 2) | (b >> 4);
+        }
+        [c0, c1, c2] => {
+            let (a, b, c) = (url_dec(*c0), url_dec(*c1), url_dec(*c2));
+            if (a | b | c) == 0xFF || (c & 0x03) != 0 {
+                return None;
+            }
+            (out_tail[0], out_tail[1]) = ((a << 2) | (b >> 4), (b << 4) | (c >> 2));
+        }
+        _ => return None,
+    }
+    Some(out_len)
+}

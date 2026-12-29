@@ -1513,9 +1513,7 @@ fn write_http1_block(
     let mut meta = H1BlockMeta { exact_total: 0, emitted_count: 0, content_length: None, host_span: None, expect_100: false };
     write_atomic(out, |o| {
         let mut st = crate::http1_encode::H1Stage::new(o);
-        for s in prefix {
-            st.push(s)?;
-        }
+        st.push_slices(prefix)?;
         let (mut nc_total, mut cookies, mut cookie_vlen, mut first_cookie, mut second_cookie_idx, mut hosts, mut cl_val, mut host_pos, mut expect_100) =
             (prefix_len, 0usize, 0usize, Span::default(), usize::MAX, 0usize, None::<u64>, None::<(usize, usize)>, false);
         for (idx, h) in headers.iter().enumerate() {
@@ -1568,7 +1566,7 @@ fn write_http1_block(
                 _ => {}
             }
             if !is_cookie {
-                let step = name.len().checked_add(val.len()).and_then(|n| n.checked_add(4)).ok_or(BinaryHttpError::BufferTooSmall)?;
+                let step = crate::http1_encode::hdr_wire_step(name.len(), val.len()).ok_or(BinaryHttpError::BufferTooSmall)?;
                 nc_total = nc_total.checked_add(step).ok_or(BinaryHttpError::BufferTooSmall)?;
                 if let Some(c) = cfg {
                     bail_if!(nc_total.saturating_add(2) > c.max_head, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
@@ -1591,11 +1589,10 @@ fn write_http1_block(
                 st.flush()?;
                 write_cookie_overflow(headers, buf, second_cookie_idx, st.out)?;
             }
-            st.push(b"\r\n\r\n")?;
+            st.finish(b"\r\n\r\n")?;
         } else {
-            st.push(b"\r\n")?;
+            st.finish(b"\r\n")?;
         }
-        st.flush()?;
         meta = H1BlockMeta { exact_total, emitted_count, content_length: cl_val, host_span: synth_host.or_else(|| host_pos.map(|(off, len)| Span { off: off as u32, len: len as u32 })), expect_100 };
         Ok(())
     })?;

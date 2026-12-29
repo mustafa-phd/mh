@@ -16,10 +16,9 @@ use core::fmt;
 
 use crate::{
     _swar::{scan_quoted_end, word_has_mask},
-    auth::{b64_pad_len, b64_trailing_bits_ok, ct_b64_enc, ct_b64_val},
-    doc_err_enum, ensure, eq_ascii_ci_fast, is_ctl_byte, is_tchar, read_le_u64, scan_quoted_checked, scan_tchar_end,
+    base64, doc_err_enum, ensure, eq_ascii_ci_fast, is_ctl_byte, is_tchar, read_le_u64, scan_quoted_checked, scan_tchar_end,
     sink::write_atomic,
-    skip_ows, trim_ows, value_control_free, ByteSink, SinkOverflow,
+    skip_ows, skip_ows_comma, trim_ows, value_control_free, ByteSink, SinkOverflow,
 };
 
 const WS_GUID: &[u8; 36] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -40,10 +39,6 @@ impl From<SinkOverflow> for WebSocketError {
     fn from(_: SinkOverflow) -> Self {
         Self::BufferTooSmall
     }
-}
-#[inline(always)]
-fn skip_ows_comma(s: &[u8], i: usize) -> usize {
-    crate::skip_ows_sep(s, i, b',')
 }
 #[cold]
 #[inline(never)]
@@ -85,33 +80,10 @@ fn parse_ws_list(input: &[u8], err: WebSocketError, mut item_end: impl FnMut(&[u
     ensure!(count > 0, WebSocketError::Empty);
     Ok(s)
 }
-#[inline(always)]
-fn encode_b64_groups(src: &[u8], dst: &mut [u8], groups: usize) {
-    let mut g = 0usize;
-    while g < groups {
-        let (b0, b1, b2) = (src[g * 3], src[g * 3 + 1], src[g * 3 + 2]);
-        (dst[g * 4], dst[g * 4 + 1], dst[g * 4 + 2], dst[g * 4 + 3]) = (ct_b64_enc(b0 >> 2), ct_b64_enc(((b0 & 3) << 4) | (b1 >> 4)), ct_b64_enc(((b1 & 0x0F) << 2) | (b2 >> 6)), ct_b64_enc(b2 & 0x3F));
-        g += 1;
-    }
-}
 #[inline]
 fn validate_b64_fixed<const N: usize>(input: &[u8], expected_pad: usize, invalid_err: WebSocketError) -> Result<[u8; N], WebSocketError> {
     let s = trim_ws_input(input)?;
-    if s.len() != N || b64_pad_len(s) != Some(expected_pad) || !b64_trailing_bits_ok(s, expected_pad) {
-        return Err(classify_ws_err(s, invalid_err));
-    }
-    let data_len = N - expected_pad;
-    let is_bad = if (16..=32).contains(&data_len) {
-        crate::is_nonzero16(crate::or16(crate::bad_b64_16(crate::chunk16(s, 0)), crate::bad_b64_16(crate::chunk16(s, data_len - 16))))
-    } else {
-        let (mut bad, mut i) = (0u8, 0usize);
-        while i < data_len {
-            bad |= ct_b64_val(s[i]).1;
-            i += 1;
-        }
-        bad != 0
-    };
-    if is_bad {
+    if !base64::is_valid_standard_fixed(s, N, expected_pad) {
         return Err(classify_ws_err(s, invalid_err));
     }
     let mut out = [0u8; N];
@@ -309,9 +281,7 @@ impl SecWebSocketKey {
     #[inline]
     pub fn from_nonce(nonce: [u8; 16]) -> Self {
         let mut out = [0u8; 24];
-        encode_b64_groups(&nonce, &mut out, 5);
-        let b15 = nonce[15];
-        (out[20], out[21], out[22], out[23]) = (ct_b64_enc(b15 >> 2), ct_b64_enc((b15 & 3) << 4), b'=', b'=');
+        base64::encode_standard(&nonce, &mut out);
         Self(out)
     }
 }
@@ -402,9 +372,7 @@ impl SecWebSocketAccept {
     #[inline]
     pub fn from_key(key: SecWebSocketKey) -> Self {
         let (digest, mut out) = (sha1_ws_accept_digest(&key.0), [0u8; 28]);
-        encode_b64_groups(&digest, &mut out, 6);
-        let (b18, b19) = (digest[18], digest[19]);
-        (out[24], out[25], out[26], out[27]) = (ct_b64_enc(b18 >> 2), ct_b64_enc(((b18 & 3) << 4) | (b19 >> 4)), ct_b64_enc((b19 & 0x0F) << 2), b'=');
+        base64::encode_standard(&digest, &mut out);
         Self(out)
     }
 }

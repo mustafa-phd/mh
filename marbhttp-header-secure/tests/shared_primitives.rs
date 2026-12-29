@@ -263,3 +263,146 @@ fn header_map_with_capacity_and_seed_and_capsule_reader_helpers() {
     let _ = reader.feed_parsed(&wire[..1], |e| e, |ty, p| Ok((ty, p.to_vec())), |_| Ok(())).unwrap();
     assert_eq!(reader.finish_or(|e| e), Err(CapsuleCodecError::Incomplete));
 }
+
+#[test]
+fn base64_shared_primitives_standard_and_url() {
+    use marbhttp_header_secure::base64;
+
+    // Base64URL no-pad round-trips across all length mod 3 classes (0, 1, 2)
+    for raw in [b"".as_slice(), b"f", b"fo", b"foo", b"foob", b"fooba", b"foobar", &[0x00, 0xFF, 0xFE, 0xFB, 0xEF, 0xBE]] {
+        let mut enc = [0u8; 32];
+        let enc_len = base64::encode_url_nopad_into(raw, &mut enc).unwrap();
+        let mut dec = [0u8; 32];
+        let dec_len = base64::decode_url_nopad_into(&enc[..enc_len], &mut dec).unwrap();
+        assert_eq!(&dec[..dec_len], raw);
+        // Buffer too small checks
+        if enc_len > 0 {
+            assert_eq!(base64::encode_url_nopad_into(raw, &mut enc[..enc_len - 1]), None);
+        }
+        if dec_len > 0 {
+            assert_eq!(base64::decode_url_nopad_into(&enc[..enc_len], &mut dec[..dec_len - 1]), None);
+        }
+    }
+    // Reject invalid Base64URL inputs: len%4==1, padding '=', standard '+'/'/', non-canonical trailing bits
+    let mut out = [0u8; 16];
+    for bad in [b"A".as_slice(), b"AAAA=", b"AB+C", b"AB/C", b"AB", b"AAB"] {
+        assert_eq!(base64::decode_url_nopad_into(bad, &mut out), None, "expected None for {:?}", bad);
+    }
+
+    // Standard Base64 validation & constant-time decode
+    assert!(base64::is_valid_standard(b"", true));
+    assert!(!base64::is_valid_standard(b"", false));
+    assert!(base64::is_valid_standard(b"Zm9vYmFy", false));
+    assert!(base64::is_valid_standard(b"Zm9vYg==", false));
+    assert!(base64::is_valid_standard(b"Zm9vYmE=", false));
+    assert!(!base64::is_valid_standard(b"Zm9vY===", false));
+    assert!(!base64::is_valid_standard(b"Zm9vYg", false));
+    assert!(!base64::is_valid_standard(b"Zm9v-g==", false));
+
+    let mut decoded = [0u8; 16];
+    let (dec_len, bad) = base64::decode_standard_ct(b"dGhlIHNhbXBsZSBub25jZQ==", &mut decoded).unwrap();
+    assert_eq!((dec_len, bad, &decoded[..dec_len]), (16, 0, b"the sample nonce".as_slice()));
+    assert!(base64::is_valid_standard_fixed(b"dGhlIHNhbXBsZSBub25jZQ==", 24, 2));
+    assert!(!base64::is_valid_standard_fixed(b"dGhlIHNhbXBsZSBub25jZQ==", 24, 1));
+    assert!(!base64::is_valid_standard_fixed(b"dGhlIHNhbXBsZSBub25jZQ==", 20, 2));
+
+    // CSP token allows both standard and base64url chars with valid padding
+    assert!(base64::is_valid_csp_token(b"abc-_+/="));
+    assert!(!base64::is_valid_csp_token(b"abc=def="));
+    assert!(!base64::is_valid_csp_token(b"abc def"));
+}
+
+#[test]
+fn validate_fast_bailout_resumes_and_preserves_errors() {
+    use marbhttp_header_secure::{validate_preparsed_request_headers, validate_request_headers_strict, validate_response_headers, Header, SecureConfig, SecureError, Span};
+
+    fn parse_hdrs(raw: &[u8]) -> Vec<Header> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < raw.len() {
+            let line_end = raw[i..].iter().position(|&b| b == b'\n').map_or(raw.len(), |p| i + p);
+            let content_end = if line_end > i && raw[line_end - 1] == b'\r' { line_end - 1 } else { line_end };
+            if content_end == i {
+                break;
+            }
+            let colon = raw[i..content_end].iter().position(|&b| b == b':').unwrap() + i;
+            let mut vstart = colon + 1;
+            while vstart < content_end && (raw[vstart] == b' ' || raw[vstart] == b'\t') {
+                vstart += 1;
+            }
+            out.push(Header { name: Span { off: i as u32, len: (colon - i) as u32 }, value: Span { off: vstart as u32, len: (content_end - vstart) as u32 } });
+            i = (line_end + 1).min(raw.len());
+        }
+        out
+    }
+
+    let cfg = SecureConfig::default();
+
+    // 1. Mid-list bailout on Connection: keep-alive, upgrade + Upgrade after ordinary headers
+    let raw_upgrade = b"Host: example.com\r\nUser-Agent: test/1.0\r\nAccept: */*\r\nConnection: keep-alive, upgrade\r\nUpgrade: websocket\r\n\r\n";
+    let hdrs_up = parse_hdrs(raw_upgrade);
+    let ok = validate_request_headers_strict(raw_upgrade, &hdrs_up, &cfg, None, 1, None).unwrap();
+    assert!(ok.upgrade.is_some() && ok.connection.has_upgrade() && ok.host.is_some());
+    let ok_pre = validate_preparsed_request_headers(raw_upgrade, &hdrs_up, &cfg, None, 1, None).unwrap();
+    assert_eq!(ok_pre, ok);
+
+    // 2. Mid-list bailout on Expect: 100-continue after Host + ordinary headers + Content-Length
+    let raw_expect = b"Host: example.com\r\nX-A: 1\r\nX-B: 2\r\nContent-Length: 42\r\nExpect: 100-continue\r\n\r\n";
+    let hdrs_exp = parse_hdrs(raw_expect);
+    let ok_exp = validate_request_headers_strict(raw_expect, &hdrs_exp, &cfg, None, 1, None).unwrap();
+    assert!(ok_exp.expect_100_continue && ok_exp.content_length == Some(42));
+
+    // 3. Duplicate Host after bailout trigger (Connection) must still be caught
+    let raw_dup_host = b"Host: a.example\r\nConnection: keep-alive\r\nHost: b.example\r\n\r\n";
+    let hdrs_dup = parse_hdrs(raw_dup_host);
+    assert_eq!(validate_request_headers_strict(raw_dup_host, &hdrs_dup, &cfg, None, 1, None).unwrap_err(), SecureError::DuplicateHost);
+
+    // 4. Bare LF BEFORE a bailout header must still be rejected (forces full fallback from 0)
+    let raw_bare_before = b"Host: a.example\nX-A: 1\r\nExpect: 100-continue\r\n\r\n";
+    let hdrs_bb = parse_hdrs(raw_bare_before);
+    assert_eq!(validate_request_headers_strict(raw_bare_before, &hdrs_bb, &cfg, None, 1, None).unwrap_err(), SecureError::BareLineEnding);
+
+    // 5. Bare LF AFTER a bailout header must also be rejected
+    let raw_bare_after = b"Host: a.example\r\nExpect: 100-continue\r\nX-A: 1\n\r\n";
+    let hdrs_ba = parse_hdrs(raw_bare_after);
+    assert_eq!(validate_request_headers_strict(raw_bare_after, &hdrs_ba, &cfg, None, 1, None).unwrap_err(), SecureError::BareLineEnding);
+
+    // 6. Tab in header value triggers bailout and succeeds via slow-path resume
+    let raw_tab = b"Host: example.com\r\nX-One: alpha\r\nX-Tab: a\tb\r\nX-Two: beta\r\n\r\n";
+    let hdrs_tab = parse_hdrs(raw_tab);
+    let ok_tab = validate_request_headers_strict(raw_tab, &hdrs_tab, &cfg, None, 1, None).unwrap();
+    assert!(ok_tab.host.is_some());
+
+    // 7. Response bailout on Connection: close + Content-Length after normal headers
+    let raw_resp = b"Server: mh\r\nX-A: 1\r\nConnection: close\r\nContent-Length: 10\r\n\r\n";
+    let hdrs_resp = parse_hdrs(raw_resp);
+    let ok_resp = validate_response_headers(raw_resp, &hdrs_resp, &cfg, 1, Some(200)).unwrap();
+    assert!(ok_resp.connection.has_close() && ok_resp.content_length == Some(10));
+}
+
+#[test]
+fn traceparent_fused_swar_hex_decode() {
+    use marbhttp_header_secure::trace_context::{TraceContextError, Traceparent};
+
+    // Valid with all hex nibbles 0-9 and a-f
+    let tp = Traceparent::parse(b"00-0123456789abcdef0123456789abcdef-fedcba9876543210-01").unwrap();
+    assert_eq!(tp.version, 0x00);
+    assert_eq!(tp.trace_id, [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]);
+    assert_eq!(tp.parent_id, [0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10]);
+    assert_eq!(tp.trace_flags, 0x01);
+
+    // Version 01 with trailing extension is allowed per W3C Trace Context
+    let tp_ext = Traceparent::parse(b"01-0123456789abcdef0123456789abcdef-fedcba9876543210-00-ext").unwrap();
+    assert_eq!(tp_ext.version, 0x01);
+
+    // Uppercase hex must be rejected
+    assert_eq!(Traceparent::parse(b"00-0123456789ABCDEF0123456789abcdef-fedcba9876543210-01"), Err(TraceContextError::InvalidHex));
+    // Non-hex chars in every 8-byte lane
+    assert_eq!(Traceparent::parse(b"00-g123456789abcdef0123456789abcdef-fedcba9876543210-01"), Err(TraceContextError::InvalidHex));
+    assert_eq!(Traceparent::parse(b"00-0123456789abcdef0123456789abcdeg-fedcba9876543210-01"), Err(TraceContextError::InvalidHex));
+    assert_eq!(Traceparent::parse(b"00-0123456789abcdef0123456789abcdef-fedcba987654321g-01"), Err(TraceContextError::InvalidHex));
+    // Zero trace-id / zero parent-id / unsupported version ff
+    assert_eq!(Traceparent::parse(b"00-00000000000000000000000000000000-fedcba9876543210-01"), Err(TraceContextError::ZeroTraceId));
+    assert_eq!(Traceparent::parse(b"00-0123456789abcdef0123456789abcdef-0000000000000000-01"), Err(TraceContextError::ZeroParentId));
+    assert_eq!(Traceparent::parse(b"ff-0123456789abcdef0123456789abcdef-fedcba9876543210-01"), Err(TraceContextError::UnsupportedVersion));
+}
