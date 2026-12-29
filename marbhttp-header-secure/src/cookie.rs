@@ -899,8 +899,7 @@ impl HttpDate {
             return None;
         }
         const fn d2(v: u8) -> [u8; 2] {
-            let i = (v as usize) * 2;
-            [_swar::DEC_PAIRS[i], _swar::DEC_PAIRS[i + 1]]
+            [b'0' + (v / 10), b'0' + (v % 10)]
         }
         let day4 = DAYS_4[((civil_era_doe(self.year, self.month, self.day).1 + 3) % 7) as usize];
         let mon4 = MONTHS_4[(self.month - 1) as usize];

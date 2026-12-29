@@ -694,7 +694,6 @@ crate::doc_err_enum! { /// Reason a CORS actual or preflight request was rejecte
     }
 }
 const CORS_ORIGIN_TAB: usize = 256;
-const CORS_ORIGIN_MASK: usize = CORS_ORIGIN_TAB - 1;
 const CORS_ORIGIN_MAX: usize = 192;
 const CORS_HEADER_TAB: usize = 128;
 const CORS_HEADER_MASK: usize = CORS_HEADER_TAB - 1;
@@ -747,19 +746,19 @@ const fn insert_ci_slot<const TAB: usize>(tab: &mut [u8; TAB], list: &[&[u8]], i
     }
     Some(slot)
 }
-const fn build_origin_index(list: &[&[u8]], seed: u64) -> ([u8; CORS_ORIGIN_TAB], bool) {
-    let mut tab = [0u8; CORS_ORIGIN_TAB];
-    if list.len() <= 4 || list.len() > CORS_ORIGIN_MAX {
-        return (tab, false);
-    }
+const CORS_ORIGIN_SMALL_TAB: usize = 128;
+const CORS_ORIGIN_SMALL_MAX: usize = 96;
+const fn build_origin_index_tab<const TAB: usize>(list: &[&[u8]], seed: u64) -> [u8; TAB] {
+    let mut tab = [0u8; TAB];
+    let mask = TAB - 1;
     let mut i = 0usize;
     while i < list.len() {
-        if let Some(slot) = insert_ci_slot(&mut tab, list, i, seed, CORS_ORIGIN_MASK) {
+        if let Some(slot) = insert_ci_slot(&mut tab, list, i, seed, mask) {
             tab[slot] = (i + 1) as u8;
         }
         i += 1;
     }
-    (tab, true)
+    tab
 }
 const fn build_header_meta(headers: &[&[u8]], seed: u64) -> (KnownHeaderMask, u64, bool) {
     let (mut known_bits, mut custom_bloom, mut has_custom, mut i) = (0u128, 0u64, false, 0usize);
@@ -1040,18 +1039,39 @@ impl core::fmt::Debug for CorsPolicy<'_> {
             .finish()
     }
 }
+#[derive(Clone)]
+enum CorsOriginIndex {
+    None,
+    InlineSmall([u8; CORS_ORIGIN_SMALL_TAB]),
+    InlineLarge([u8; CORS_ORIGIN_TAB]),
+    #[cfg(feature = "alloc")]
+    Dynamic(alloc::boxed::Box<[u32]>),
+}
+impl CorsOriginIndex {
+    #[inline(always)]
+    const fn is_indexed(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+#[derive(Clone)]
+enum CorsHeaderIndex {
+    None,
+    Inline([u8; CORS_HEADER_TAB]),
+    #[cfg(feature = "alloc")]
+    Dynamic(alloc::boxed::Box<[u32]>),
+}
+impl CorsHeaderIndex {
+    #[inline(always)]
+    const fn is_indexed(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
 #[doc = "Pre-indexed CORS policy with O(1) hash tables for large origin and custom-header allow-lists."]
 #[derive(Clone)]
 pub struct CompiledCorsPolicy<'a> {
     policy: CorsPolicy<'a>,
-    origin_index: [u8; CORS_ORIGIN_TAB],
-    header_index: [u8; CORS_HEADER_TAB],
-    #[cfg(feature = "alloc")]
-    origin_dynamic: Option<alloc::boxed::Box<[u32]>>,
-    #[cfg(feature = "alloc")]
-    header_dynamic: Option<alloc::boxed::Box<[u32]>>,
-    origin_indexed: bool,
-    header_indexed: bool,
+    origin_index: CorsOriginIndex,
+    header_index: CorsHeaderIndex,
 }
 impl PartialEq for CompiledCorsPolicy<'_> {
     fn eq(&self, other: &Self) -> bool {
@@ -1061,11 +1081,7 @@ impl PartialEq for CompiledCorsPolicy<'_> {
 impl Eq for CompiledCorsPolicy<'_> {}
 impl core::fmt::Debug for CompiledCorsPolicy<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        #[cfg(feature = "alloc")]
-        let (origin_indexed, header_indexed) = (self.origin_indexed || self.origin_dynamic.is_some(), self.header_indexed || self.header_dynamic.is_some());
-        #[cfg(not(feature = "alloc"))]
-        let (origin_indexed, header_indexed) = (self.origin_indexed, self.header_indexed);
-        f.debug_struct("CompiledCorsPolicy").field("policy", &self.policy).field("origin_indexed", &origin_indexed).field("header_indexed", &header_indexed).finish()
+        f.debug_struct("CompiledCorsPolicy").field("policy", &self.policy).field("origin_indexed", &self.origin_index.is_indexed()).field("header_indexed", &self.header_index.is_indexed()).finish()
     }
 }
 impl<'a> CorsPolicy<'a> {
@@ -1172,22 +1188,22 @@ impl<'a> CorsPolicy<'a> {
     #[doc = "Compiles this policy into a [`CompiledCorsPolicy`] in `const` contexts using fixed-size inline O(1) hash tables (up to 192 origins and 95 custom headers)."]
     #[inline]
     pub const fn compile_const(&self) -> CompiledCorsPolicy<'a> {
-        let (origin_index, origin_indexed) = match self.allowed_origins {
-            CorsAllowedOrigins::List(l) => build_origin_index(l, self.origin_seed),
-            _ => ([0u8; CORS_ORIGIN_TAB], false),
+        let origin_index = match self.allowed_origins {
+            CorsAllowedOrigins::List(l) if l.len() > 4 && l.len() <= CORS_ORIGIN_SMALL_MAX => CorsOriginIndex::InlineSmall(build_origin_index_tab::<CORS_ORIGIN_SMALL_TAB>(l, self.origin_seed)),
+            CorsAllowedOrigins::List(l) if l.len() > CORS_ORIGIN_SMALL_MAX && l.len() <= CORS_ORIGIN_MAX => CorsOriginIndex::InlineLarge(build_origin_index_tab::<CORS_ORIGIN_TAB>(l, self.origin_seed)),
+            _ => CorsOriginIndex::None,
         };
-        let (header_index, header_indexed) = if self.allowed_has_custom { build_header_index(self.allowed_headers, self.header_seed) } else { ([0u8; CORS_HEADER_TAB], false) };
-        CompiledCorsPolicy {
-            policy: *self,
-            origin_index,
-            header_index,
-            #[cfg(feature = "alloc")]
-            origin_dynamic: None,
-            #[cfg(feature = "alloc")]
-            header_dynamic: None,
-            origin_indexed,
-            header_indexed,
-        }
+        let header_index = if self.allowed_has_custom {
+            let (tab, ok) = build_header_index(self.allowed_headers, self.header_seed);
+            if ok {
+                CorsHeaderIndex::Inline(tab)
+            } else {
+                CorsHeaderIndex::None
+            }
+        } else {
+            CorsHeaderIndex::None
+        };
+        CompiledCorsPolicy { policy: *self, origin_index, header_index }
     }
     #[doc = "Compiles this policy into a [`CompiledCorsPolicy`] with O(1) origin and custom-header hash tables.\n\nUses fixed-size inline tables for up to 192 origins and 95 custom headers, and dynamically sized power-of-two open-addressing tables when the `alloc` feature is enabled and allowlists exceed the inline limits."]
     #[inline]
@@ -1198,14 +1214,18 @@ impl<'a> CorsPolicy<'a> {
         let compiled = self.compile_const();
         #[cfg(feature = "alloc")]
         {
-            if !compiled.origin_indexed
+            if !compiled.origin_index.is_indexed()
                 && let CorsAllowedOrigins::List(l) = self.allowed_origins
                 && l.len() > CORS_ORIGIN_MAX
+                && let Some(tab) = build_dynamic_origin_index(l, self.origin_seed)
             {
-                compiled.origin_dynamic = build_dynamic_origin_index(l, self.origin_seed);
+                compiled.origin_index = CorsOriginIndex::Dynamic(tab);
             }
-            if self.allowed_has_custom && !compiled.header_indexed {
-                compiled.header_dynamic = build_dynamic_header_index(self.allowed_headers, self.header_seed);
+            if self.allowed_has_custom
+                && !compiled.header_index.is_indexed()
+                && let Some(tab) = build_dynamic_header_index(self.allowed_headers, self.header_seed)
+            {
+                compiled.header_index = CorsHeaderIndex::Dynamic(tab);
             }
         }
         compiled
@@ -1373,25 +1393,22 @@ impl<'a> CompiledCorsPolicy<'a> {
     }
     #[inline]
     fn origin_list_contains(&self, list: &[&[u8]], trimmed: &[u8]) -> bool {
-        if self.origin_indexed {
-            return CorsPolicy::probe_ci_table(&self.origin_index, list, trimmed, self.policy.origin_seed);
+        match &self.origin_index {
+            CorsOriginIndex::InlineSmall(tab) => CorsPolicy::probe_ci_table(tab, list, trimmed, self.policy.origin_seed),
+            CorsOriginIndex::InlineLarge(tab) => CorsPolicy::probe_ci_table(tab, list, trimmed, self.policy.origin_seed),
+            #[cfg(feature = "alloc")]
+            CorsOriginIndex::Dynamic(tab) => CorsPolicy::probe_ci_table_u32(tab, list, trimmed, self.policy.origin_seed),
+            CorsOriginIndex::None => self.policy.origin_list_contains(list, trimmed),
         }
-        #[cfg(feature = "alloc")]
-        if let Some(ref tab) = self.origin_dynamic {
-            return CorsPolicy::probe_ci_table_u32(tab, list, trimmed, self.policy.origin_seed);
-        }
-        self.policy.origin_list_contains(list, trimmed)
     }
     #[inline]
     fn custom_header_allowed(&self, h: &[u8]) -> bool {
-        if self.header_indexed {
-            return CorsPolicy::probe_ci_table(&self.header_index, self.policy.allowed_headers, h, self.policy.header_seed);
+        match &self.header_index {
+            CorsHeaderIndex::Inline(tab) => CorsPolicy::probe_ci_table(tab, self.policy.allowed_headers, h, self.policy.header_seed),
+            #[cfg(feature = "alloc")]
+            CorsHeaderIndex::Dynamic(tab) => CorsPolicy::probe_ci_table_u32(tab, self.policy.allowed_headers, h, self.policy.header_seed),
+            CorsHeaderIndex::None => self.policy.custom_header_allowed(h),
         }
-        #[cfg(feature = "alloc")]
-        if let Some(ref tab) = self.header_dynamic {
-            return CorsPolicy::probe_ci_table_u32(tab, self.policy.allowed_headers, h, self.policy.header_seed);
-        }
-        self.policy.custom_header_allowed(h)
     }
     #[doc = "Evaluates an actual (non-preflight) CORS request using the pre-compiled lookup tables."]
     #[inline]

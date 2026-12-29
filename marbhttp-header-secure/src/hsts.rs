@@ -52,8 +52,8 @@ impl StrictTransportSecurity {
         parse_hsts(input)
     }
     #[inline(always)]
-    const fn encoded_len(&self) -> usize {
-        8 + crate::_swar::u64_dec_len(self.max_age) as usize + if self.include_sub_domains { 19 } else { 0 } + if self.preload { 9 } else { 0 }
+    fn encoded_len(&self) -> usize {
+        8 + crate::_swar::u64_dec_len_rt(self.max_age) + if self.include_sub_domains { 19 } else { 0 } + if self.preload { 9 } else { 0 }
     }
     #[inline(always)]
     fn write_into_slice(&self, dst: &mut [u8]) -> Option<usize> {

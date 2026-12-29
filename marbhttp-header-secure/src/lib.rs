@@ -460,7 +460,15 @@ pub mod _swar {
             return false;
         }
         let f = first_byte | 0x20;
-        (f == super::SEC_FIRST_BYTE[len]) | ((len == 14) & (f == b'h'))
+        let expected = match len {
+            4 => b'h',
+            6 => b'e',
+            7 => b'u',
+            10 | 14 => b'c',
+            17 => b't',
+            _ => 0,
+        };
+        (f == expected) | ((len == 14) & (f == b'h'))
     }
     #[doc = "Returns a SWAR bitmask with bit 7 set in each byte of `w` outside `lo..=hi`."]
     #[inline(always)]
@@ -498,7 +506,7 @@ pub mod _swar {
             super::tchar_name_valid_no_us(name).ok()
         }
     }
-    const P10_CONST: [u64; 20] = [
+    static P10: [u64; 20] = [
         0,
         10,
         100,
@@ -520,15 +528,27 @@ pub mod _swar {
         1_000_000_000_000_000_000,
         10_000_000_000_000_000_000,
     ];
-    static P10: [u64; 20] = P10_CONST;
+    #[inline(always)]
+    const fn pow10_const(t: usize) -> u64 {
+        if t == 0 {
+            return 0;
+        }
+        let mut p = 1u64;
+        let mut i = 0usize;
+        while i < t {
+            p *= 10;
+            i += 1;
+        }
+        p
+    }
     #[doc = "Returns the decimal digit count of `n` in O(1) time."]
     #[inline(always)]
     pub const fn u64_dec_len(n: u64) -> u64 {
         let t = ((64 - (n | 1).leading_zeros()) as usize * 1233) >> 12;
-        (t + (n >= P10_CONST[t]) as usize) as u64
+        (t + (n >= pow10_const(t)) as usize) as u64
     }
     #[inline(always)]
-    fn u64_dec_len_rt(n: u64) -> usize {
+    pub(crate) fn u64_dec_len_rt(n: u64) -> usize {
         let t = ((64 - (n | 1).leading_zeros()) as usize * 1233) >> 12;
         t + (n >= P10[t]) as usize
     }
@@ -1212,8 +1232,7 @@ pub(crate) static LEN_MASK: [[u8; 16]; 17] = {
     }
     t
 };
-pub(crate) const SEC_FIRST_BYTE: [u8; 18] = [0, 0, 0, 0, b'h', 0, b'e', b'u', 0, 0, b'c', 0, 0, 0, b'c', 0, 0, b't'];
-pub(crate) static SEC_FIRST_BYTE_STATIC: [u8; 18] = SEC_FIRST_BYTE;
+pub(crate) static SEC_FIRST_BYTE_STATIC: [u8; 18] = [0, 0, 0, 0, b'h', 0, b'e', b'u', 0, 0, b'c', 0, 0, 0, b'c', 0, 0, b't'];
 #[inline(always)]
 pub(crate) fn maybe_security_header_first_rt(len: usize, first_byte: u8) -> bool {
     if len > 17 {

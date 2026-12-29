@@ -655,26 +655,37 @@ fn pchar_step(pq: &[u8], i: usize, br: bool) -> usize {
         _ => 0,
     }
 }
-#[cold]
-#[inline(never)]
-fn pchar_scalar_scan<const FIND_Q: bool>(pq: &[u8], br: bool, mut q: Option<usize>, base: usize) -> Option<Option<usize>> {
-    let mut i = 0;
-    while i < pq.len() {
-        let s = pchar_step(pq, i, br);
-        if s == 0 {
-            return None;
-        } else if FIND_Q && q.is_none() && pq[i] == b'?' {
-            q = Some(base + i);
-        }
-        i += s;
+#[inline]
+fn pchar_scan<const FIND_Q: bool, const FAST_ONLY: bool>(buf: &[u8], off: usize, len: usize, br: bool) -> Option<Option<usize>> {
+    if len == 0 {
+        return Some(None);
     }
-    Some(q)
-}
-#[cold]
-#[inline(never)]
-fn pchar_hybrid_scan<const FIND_Q: bool>(pq: &[u8], mut i: usize, br: bool, mut q: Option<usize>) -> Option<Option<usize>> {
-    while pq.len() - i >= 16 {
-        let c = chunk16(pq, i);
+    let s = &buf[off..off + len];
+    if len <= 16 {
+        let fast_ok = if len <= 8 {
+            if buf.len() - off >= 8 {
+                let mask = u64::MAX >> (64 - 8 * len);
+                (swar_bad_path_fast8(read_le_u64(buf, off) & mask) & mask) == 0
+            } else if len >= 4 {
+                (swar_bad_path_fast4(read_le_u32(buf, off)) | swar_bad_path_fast4(read_le_u32(buf, off + len - 4))) == 0
+            } else {
+                false
+            }
+        } else {
+            (swar_bad_path_fast8(read_le_u64(buf, off)) | swar_bad_path_fast8(read_le_u64(buf, off + len - 8))) == 0
+        };
+        if fast_ok {
+            return Some(None);
+        }
+        if FAST_ONLY {
+            return None;
+        }
+    } else if FAST_ONLY {
+        return None;
+    }
+    let (mut i, mut q) = (0usize, None);
+    while len - i >= 16 {
+        let c = chunk16(s, i);
         let bm = nonzero_mask_16(bad_pchar(c));
         if bm == 0 {
             if FIND_Q && q.is_none() {
@@ -694,69 +705,32 @@ fn pchar_hybrid_scan<const FIND_Q: bool>(pq: &[u8], mut i: usize, br: bool, mut 
             }
         }
         i += adv;
-        let s = pchar_step(pq, i, br);
-        if s == 0 {
+        let step = pchar_step(s, i, br);
+        if step == 0 {
             return None;
-        } else if FIND_Q && q.is_none() && pq[i] == b'?' {
+        } else if FIND_Q && q.is_none() && s[i] == b'?' {
             q = Some(i);
         }
-        i += s;
+        i += step;
     }
-    if i >= pq.len() {
-        Some(q)
-    } else {
-        pchar_scalar_scan::<FIND_Q>(&pq[i..], br, q, i)
-    }
-}
-#[inline(never)]
-fn pchar_long_scan(pq: &[u8], br: bool) -> Option<Option<usize>> {
-    let (len, (chunks, rem), mut i, mut q) = (pq.len(), pq.as_chunks::<16>(), 0usize, None);
-    for c in chunks {
-        if u128::from_ne_bytes(bad_pchar(c)) != 0 {
-            return pchar_hybrid_scan::<true>(pq, i, br, q);
-        } else if q.is_none() {
-            let qm = byte_mask_16(c, b'?');
-            if qm != 0 {
-                q = Some(i + qm.trailing_zeros() as usize);
-            }
+    while i < len {
+        let step = pchar_step(s, i, br);
+        if step == 0 {
+            return None;
+        } else if FIND_Q && q.is_none() && s[i] == b'?' {
+            q = Some(i);
         }
-        i += 16;
-    }
-    if !rem.is_empty() {
-        let (tail, c) = (len - 16, chunk16(pq, len - 16));
-        if u128::from_ne_bytes(bad_pchar(c)) != 0 {
-            return pchar_hybrid_scan::<true>(pq, i, br, q);
-        } else if q.is_none() {
-            let qm = byte_mask_16(c, b'?') >> (i - tail);
-            if qm != 0 {
-                q = Some(i + qm.trailing_zeros() as usize);
-            }
-        }
+        i += step;
     }
     Some(q)
 }
 #[inline(always)]
-fn pchar_fast_no_query(buf: &[u8], off: usize, len: usize) -> bool {
-    if len <= 8 {
-        if buf.len() - off >= 8 {
-            let mask = u64::MAX >> (64 - 8 * len);
-            return (swar_bad_path_fast8(read_le_u64(buf, off) & mask) & mask) == 0;
-        }
-        if len >= 4 {
-            return (swar_bad_path_fast4(read_le_u32(buf, off)) | swar_bad_path_fast4(read_le_u32(buf, off + len - 4))) == 0;
-        }
-    } else if len <= 16 {
-        return (swar_bad_path_fast8(read_le_u64(buf, off)) | swar_bad_path_fast8(read_le_u64(buf, off + len - 8))) == 0;
-    }
-    false
-}
-#[inline(always)]
 fn pchar_in_buf(buf: &[u8], off: usize, len: usize, br: bool) -> bool {
     let s = &buf[off..off + len];
-    if len >= 16 {
-        return scan_all_16(s, bad_pchar) || pchar_hybrid_scan::<false>(s, 0, br, None).is_some();
+    if len >= 16 && scan_all_16(s, bad_pchar) {
+        return true;
     }
-    len == 0 || pchar_fast_no_query(buf, off, len) || (len < 4 && s.iter().all(|&b| (CHAR_FLAGS[b as usize] & CF_PCHAR_MASK) == 1)) || pchar_scalar_scan::<false>(s, br, None, 0).is_some()
+    pchar_scan::<false, false>(buf, off, len, br).is_some()
 }
 #[inline]
 pub(crate) fn pchar_valid(pq: &[u8], br: bool) -> bool {
@@ -813,7 +787,7 @@ fn pick_q(q0: u64, q1: impl FnOnce() -> u64, off1: usize, shift: u32) -> Option<
         (m != 0).then(|| off1 + ((m.trailing_zeros() >> shift) as usize))
     }
 }
-#[inline(always)]
+#[inline]
 fn scan_pq_fast(s: &[u8], base_off: u32) -> Option<PathAndQuery> {
     let len = s.len();
     let q = if len >= 16 {
@@ -910,7 +884,7 @@ fn scan_pq_fast(s: &[u8], base_off: u32) -> Option<PathAndQuery> {
 #[cold]
 #[inline(never)]
 fn parse_pq_slow(buf: &[u8], off: usize, len: usize, base_off: u32, br: bool) -> Result<PathAndQuery, SecureError> {
-    let q = if len >= 16 { pchar_long_scan(&buf[off..off + len], br) } else { pchar_scalar_scan::<true>(&buf[off..off + len], br, None, 0) }.ok_or(SecureError::MalformedRequestTarget)?;
+    let q = pchar_scan::<true, false>(buf, off, len, br).ok_or(SecureError::MalformedRequestTarget)?;
     Ok(_make_pq(base_off, len, q))
 }
 #[inline]
@@ -980,7 +954,7 @@ pub(crate) fn origin_target_fast(buf: &[u8], off: usize, len: usize) -> bool {
     if len >= 16 {
         !crate::is_nonzero16(crate::or16(bad_pchar(chunk16(s, 0)), bad_pchar(chunk16(s, len - 16))))
     } else {
-        pchar_fast_no_query(buf, off, len)
+        pchar_scan::<false, true>(buf, off, len, false).is_some()
     }
 }
 #[cold]
@@ -1517,7 +1491,7 @@ fn path_bad_pct_nul16(c: &[u8; 16]) -> [u8; 16] {
     }
     r
 }
-#[inline(always)]
+#[inline]
 fn scan_path_chunk16<const NORM: bool, const COUNT_SL: bool>(path: &[u8], off: usize, c: &[u8; 16], prev_sl: bool, slashes: &mut usize) -> Result<(Option<usize>, bool), UriNormalizeError> {
     let zp = path_bad_pct_nul16(c);
     if !NORM {
@@ -1973,17 +1947,21 @@ fn scan_seg_delim_swar(path: &[u8], mut i: usize) -> Result<usize, UriNormalizeE
     Ok(path.len())
 }
 #[inline(always)]
-fn begin_segment<const CAP: usize>(seg_starts: &mut [u32; CAP], depth: &mut usize, start: usize, out: &mut dyn ByteSink) -> Result<bool, UriNormalizeError> {
+fn begin_dot_segment<const CAP: usize, const LEADING_SLASH: bool>(seg_starts: &mut [u32; CAP], depth: &mut usize, start: usize, has_leading: bool, out: &mut dyn ByteSink) -> Result<bool, UriNormalizeError> {
     if *depth >= CAP {
         bail_if!(CAP >= MAX_NORMALIZE_DEPTH, UriNormalizeError::PathTooDeep);
         return Ok(false);
     }
     seg_starts[*depth] = u32::try_from(out.len() - start).map_err(|_| UriNormalizeError::BufferTooSmall)?;
-    if *depth > 0 {
+    if (LEADING_SLASH && has_leading) || *depth > 0 {
         out.try_push(b'/')?;
     }
     *depth += 1;
     Ok(true)
+}
+#[inline(always)]
+fn begin_segment<const CAP: usize>(seg_starts: &mut [u32; CAP], depth: &mut usize, start: usize, out: &mut dyn ByteSink) -> Result<bool, UriNormalizeError> {
+    begin_dot_segment::<CAP, false>(seg_starts, depth, start, false, out)
 }
 #[inline(always)]
 fn finish_segment_body(path: &[u8], i: &mut usize, trailing_slash: &mut bool, cur: &mut Option<u8>, o: &mut dyn ByteSink) -> Result<(), UriNormalizeError> {
@@ -2225,14 +2203,7 @@ fn classify_build_err(s: &[u8], err: UriBuildError) -> UriBuildError {
 }
 #[inline]
 fn path_no_query_valid(path: &[u8]) -> bool {
-    let len = path.len();
-    if len == 0 {
-        return true;
-    }
-    if len >= 16 {
-        return pchar_long_scan(path, false) == Some(None);
-    }
-    pchar_fast_no_query(path, 0, len) || pchar_scalar_scan::<true>(path, false, None, 0) == Some(None)
+    pchar_scan::<true, false>(path, 0, path.len(), false) == Some(None)
 }
 #[inline]
 fn validate_host_parts(host: &[u8]) -> Result<(&[u8], bool), UriBuildError> {
@@ -2483,7 +2454,7 @@ impl<'a> UriBuilder<'a> {
             }
             let mut total_len = scheme.len() + 3 + host.len() + if bracket_ipv6 { 2 } else { 0 };
             if let Some(p) = port {
-                total_len += 1 + crate::_swar::u64_dec_len(p as u64) as usize;
+                total_len += 1 + crate::_swar::u64_dec_len_rt(p as u64);
             }
             if let Some(p) = path {
                 total_len += p.len();
@@ -2498,7 +2469,7 @@ impl<'a> UriBuilder<'a> {
             let (host, bracket_ipv6, port) = self.validate_authority(true)?;
             let mut total_len = host.len() + if bracket_ipv6 { 2 } else { 0 };
             if let Some(p) = port {
-                total_len += 1 + crate::_swar::u64_dec_len(p as u64) as usize;
+                total_len += 1 + crate::_swar::u64_dec_len_rt(p as u64);
             }
             return Ok(ValidatedUri { form: TargetForm::Authority, scheme: None, host: Some(host), bracket_ipv6, port, path: None, query: None, total_len });
         }
@@ -2759,9 +2730,8 @@ fn slice_has_dot_segment(a: &[u8]) -> bool {
     }
     false
 }
-#[cold]
-#[inline(never)]
-fn remove_dot_segments_pair_inner(a: &[u8], b: &[u8], seg_starts: &mut [usize], out: &mut dyn ByteSink) -> Result<bool, UriResolveError> {
+#[inline]
+fn remove_dot_segments_pair_inner<const CAP: usize>(a: &[u8], b: &[u8], base_out: usize, seg_starts: &mut [u32; CAP], out: &mut dyn ByteSink) -> Result<bool, UriResolveError> {
     let total = a.len().saturating_add(b.len());
     let mut depth = 0usize;
     let has_leading = pair_byte(a, b, 0) == b'/';
@@ -2784,7 +2754,7 @@ fn remove_dot_segments_pair_inner(a: &[u8], b: &[u8], seg_starts: &mut [usize], 
         if seg_len == 2 && pair_byte(a, b, start) == b'.' && pair_byte(a, b, start + 1) == b'.' {
             if depth > 0 {
                 depth -= 1;
-                out.truncate(seg_starts[depth]);
+                out.truncate(base_out + seg_starts[depth] as usize);
             }
             trailing_slash = true;
             continue;
@@ -2793,18 +2763,16 @@ fn remove_dot_segments_pair_inner(a: &[u8], b: &[u8], seg_starts: &mut [usize], 
             trailing_slash = true;
             break;
         }
-        if depth >= seg_starts.len() {
-            bail_if!(seg_starts.len() >= MAX_NORMALIZE_DEPTH, UriResolveError::PathTooDeep);
+        let ok = begin_dot_segment::<CAP, true>(seg_starts, &mut depth, base_out, has_leading, out).map_err(|e| match e {
+            UriNormalizeError::PathTooDeep => UriResolveError::PathTooDeep,
+            _ => UriResolveError::BufferTooSmall,
+        })?;
+        if !ok {
             return Ok(false);
-        }
-        seg_starts[depth] = out.len();
-        if has_leading || depth > 0 {
-            out.try_push(b'/')?;
         }
         if seg_len > 0 {
             write_pair_range(a, b, start, start + seg_len, out)?;
         }
-        depth += 1;
         trailing_slash = had_slash;
     }
     if trailing_slash && (depth > 0 || has_leading) {
@@ -2814,16 +2782,21 @@ fn remove_dot_segments_pair_inner(a: &[u8], b: &[u8], seg_starts: &mut [usize], 
 }
 #[cold]
 #[inline(never)]
+fn remove_dot_segments_pair_deep(a: &[u8], b: &[u8], base_out: usize, out: &mut dyn ByteSink) -> Result<(), UriResolveError> {
+    out.truncate(base_out);
+    let mut deep = [0u32; MAX_NORMALIZE_DEPTH];
+    let _ = remove_dot_segments_pair_inner::<MAX_NORMALIZE_DEPTH>(a, b, base_out, &mut deep, out)?;
+    Ok(())
+}
+#[cold]
+#[inline(never)]
 fn remove_dot_segments_pair_slow(a: &[u8], b: &[u8], out: &mut dyn ByteSink) -> Result<(), UriResolveError> {
     let base_out = out.len();
-    let mut seg_starts = [0usize; 32];
-    if remove_dot_segments_pair_inner(a, b, &mut seg_starts, out)? {
+    let mut seg_starts = [0u32; 64];
+    if remove_dot_segments_pair_inner::<64>(a, b, base_out, &mut seg_starts, out)? {
         return Ok(());
     }
-    out.truncate(base_out);
-    let mut deep = [0usize; MAX_NORMALIZE_DEPTH];
-    let _ = remove_dot_segments_pair_inner(a, b, &mut deep, out)?;
-    Ok(())
+    remove_dot_segments_pair_deep(a, b, base_out, out)
 }
 #[inline(always)]
 fn count_slashes_simd(s: &[u8]) -> usize {

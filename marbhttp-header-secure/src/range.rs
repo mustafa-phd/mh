@@ -95,17 +95,17 @@ impl ContentRange {
         }
     }
     #[inline(always)]
-    const fn encoded_len(self) -> usize {
+    fn encoded_len(self) -> usize {
         match self {
             Self::Bytes { start, end, complete_len } => {
-                8 + crate::_swar::u64_dec_len(start) as usize
-                    + crate::_swar::u64_dec_len(end) as usize
+                8 + crate::_swar::u64_dec_len_rt(start)
+                    + crate::_swar::u64_dec_len_rt(end)
                     + match complete_len {
-                        Some(len) => crate::_swar::u64_dec_len(len) as usize,
+                        Some(len) => crate::_swar::u64_dec_len_rt(len),
                         None => 1,
                     }
             }
-            Self::Unsatisfied { complete_len } => 8 + crate::_swar::u64_dec_len(complete_len) as usize,
+            Self::Unsatisfied { complete_len } => 8 + crate::_swar::u64_dec_len_rt(complete_len),
         }
     }
     #[inline(always)]
