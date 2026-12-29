@@ -760,6 +760,53 @@ fn check_content_encoding_decoder_bounds(s: &[u8], max_depth: usize) {
     }
 }
 
+fn check_zstd_decoder_header_and_window_bounds(s: &[u8], max_win_shift: u8) {
+    use marbhttp_body::codec::{CodecError, StreamCodec as _, ZstdDecoder};
+    let max_win = 1usize << (10 + usize::from(max_win_shift % 4));
+    let mut dec = ZstdDecoder::with_max_window_bytes(max_win);
+    assert_eq!(dec.max_window_bytes(), max_win);
+    let mut out = [0u8; 16];
+    match dec.process(s, &mut out, true) {
+        Ok(p) => assert!(p.consumed <= s.len() && p.produced <= out.len()),
+        Err(e) => assert_eq!(dec.process(b"", &mut out, true), Err(e)),
+    }
+    dec.reset();
+    let big_win = [0x28u8, 0xB5, 0x2F, 0xFD, 0x00, 14 << 3];
+    assert_eq!(dec.process(&big_win, &mut out, true), Err(CodecError::DecompressedTooLarge));
+    dec.reset();
+    let tiny_raw = [0x28u8, 0xB5, 0x2F, 0xFD, 0x20, 0x02, 0x11, 0x00, 0x00, b'o', b'k'];
+    let pr = dec.process(&tiny_raw, &mut out, true).expect("tiny raw zstd frame");
+    assert!(pr.finished && pr.consumed == tiny_raw.len() && pr.produced == 2 && out[0] == b'o' && out[1] == b'k');
+    dec.reset();
+    let tiny_rle = [0x28u8, 0xB5, 0x2F, 0xFD, 0x20, 0x04, 0x23, 0x00, 0x00, b'x'];
+    let pr2 = dec.process(&tiny_rle, &mut out, true).expect("tiny rle zstd frame");
+    assert!(pr2.finished && pr2.consumed == tiny_rle.len() && pr2.produced == 4 && out[0] == b'x' && out[3] == b'x');
+}
+
+fn check_content_encoding_encoder_dispatch_bounds(s: &[u8]) {
+    use marbhttp_body::codec::{CodecError, ContentEncoding, ContentEncodingEncoder, StreamCodec as _};
+    match ContentEncoding::from_token(s) {
+        Ok(ContentEncoding::Zstd) => {
+            assert_eq!(ContentEncodingEncoder::from_token(s).err(), Some(CodecError::UnsupportedEncoding));
+            let mut zenc = ContentEncodingEncoder::new(ContentEncoding::Zstd);
+            assert_eq!(zenc.encoding(), ContentEncoding::Zstd);
+            assert_eq!(zenc.process(b"a", &mut [0u8; 8], true), Err(CodecError::UnsupportedEncoding));
+            assert_eq!(zenc.sync_flush(&mut [0u8; 8]), Err(CodecError::UnsupportedEncoding));
+        }
+        Ok(enc) => {
+            let mut e = ContentEncodingEncoder::from_token(s).expect("supported token builds encoder");
+            assert_eq!(e.encoding(), enc);
+            assert_eq!(e.content_encoding_header(), enc.header_value());
+            if enc == ContentEncoding::Identity {
+                let mut out = [0u8; 12];
+                let p = e.process(s, &mut out, true).expect("identity encode");
+                assert!(p.consumed == s.len() && p.produced == s.len() && p.finished);
+            }
+        }
+        Err(_) => assert!(ContentEncodingEncoder::from_token(s).is_err()),
+    }
+}
+
 fn check_multipart_body_builder_bounds(s: &[u8]) {
     use marbhttp_body::{multipart::MultipartBodyBuilder, Body as _};
     use marbhttp_body_secure::multipart::{SecureMultipartConfig, SecureMultipartDecoder};
@@ -836,8 +883,16 @@ pub fn run_smoke_checks() {
         check_header_map_retain_bounds(b"ok", mask);
         check_header_map_retain_bounds(b"bad\r\n", mask);
     }
-    for s in [&b""[..], b"identity", b"gzip", b"gzip, deflate", b"gzip, deflate, gzip", b"br", b"bad\x00"] {
+    for s in [&b""[..], b"identity", b"gzip", b"zstd", b"zstd, gzip", b"gzip, deflate", b"gzip, deflate, gzip", b"br", b"bad\x00"] {
         check_content_encoding_decoder_bounds(s, 2);
+        check_content_encoding_encoder_dispatch_bounds(s);
+    }
+    let z_raw = crate::zstd_fixtures::raw_frame(b"hi", true, false, 0);
+    let z_rle = crate::zstd_fixtures::rle_frame(b'a', 4, false);
+    let z_win = crate::zstd_fixtures::oversized_window_frame(14);
+    let z_skip = crate::zstd_fixtures::skippable_frame(0, b"sk");
+    for s in [&b""[..], b"\x28\xb5\x2f\xfd", z_raw.as_slice(), z_rle.as_slice(), z_win.as_slice(), z_skip.as_slice()] {
+        check_zstd_decoder_header_and_window_bounds(s, 1);
     }
     [&b""[..], b"hello", b"--kanibnd"].into_iter().for_each(check_multipart_body_builder_bounds);
 }
@@ -984,6 +1039,8 @@ pub mod kani_harnesses {
     kani_harness!(kani_body_timeout_guard_bounds, check_body_timeout_guard_bounds(kani::any(), kani::any(), kani::any(), kani::any(), kani::any(), kani::any(), kani::any()));
     kani_harness!(kani_header_map_retain_bounds, unwind = 12, buf = 6, |s| check_header_map_retain_bounds(s, kani::any()));
     kani_harness!(kani_content_encoding_decoder_bounds, unwind = 16, buf = 12, |s| check_content_encoding_decoder_bounds(s, kani::any()));
+    kani_harness!(kani_zstd_decoder_header_and_window_bounds, unwind = 16, buf = 12, |s| check_zstd_decoder_header_and_window_bounds(s, kani::any()));
+    kani_harness!(kani_content_encoding_encoder_dispatch_bounds, unwind = 14, buf = 10, |s| check_content_encoding_encoder_dispatch_bounds(s));
     kani_harness!(kani_multipart_body_builder_bounds, unwind = 12, buf = 6, |s| check_multipart_body_builder_bounds(s));
 }
 

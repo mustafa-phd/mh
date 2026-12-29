@@ -86,6 +86,7 @@ hot_parser_files = {
     "marbhttp-body/src/sse.rs",
     "marbhttp-body/src/form.rs",
     "marbhttp-body/src/ndjson.rs",
+    "marbhttp-body/src/zstd.rs",
     "marbhttp-body-secure/src/lib.rs",
     "marbhttp-body-secure/src/multipart.rs",
     "marbhttp-body-secure/src/sse.rs",
