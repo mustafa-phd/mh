@@ -437,11 +437,11 @@ fn cors_policy_randomized_seeds_and_deterministic_with_seed() {
     let ord2 = CorsPolicy::new(CorsAllowedOrigins::List(&origins)).with_seed(0x55aa_55aa_1234_5678).with_headers(&headers);
     assert_eq!(ord1._seeds(), ord2._seeds());
 
-    // const construction via CorsPolicy::new_with_seed + compile() remains deterministic and accurate.
+    // const construction via CorsPolicy::new_with_seed + compile_const() remains deterministic and accurate.
     const CONST_ORIGINS: &[&[u8]] = &[b"https://c1.example", b"https://c2.example", b"https://c3.example", b"https://c4.example", b"https://c5.example"];
     const CONST_HEADERS: &[&[u8]] = &[b"Content-Type", b"X-Const-A", b"X-Const-B"];
     const CONST_POLICY: CorsPolicy<'static> = CorsPolicy::new_with_seed(CorsAllowedOrigins::List(CONST_ORIGINS), 0x4242_4242).with_methods(CorsMethodMask::ALL_STANDARD).with_headers(CONST_HEADERS);
-    const CONST_COMPILED: CompiledCorsPolicy<'static> = CONST_POLICY.compile();
+    const CONST_COMPILED: CompiledCorsPolicy<'static> = CONST_POLICY.compile_const();
     assert_eq!(CONST_POLICY._seeds(), CorsPolicy::new_with_seed(CorsAllowedOrigins::List(CONST_ORIGINS), 0x4242_4242).with_headers(CONST_HEADERS)._seeds());
     assert!(CONST_COMPILED.evaluate_preflight(Some(b"HTTPS://C5.EXAMPLE"), Some(b"PATCH"), Some(b"x-const-a, X-CONST-B")).is_ok());
     assert_eq!(CONST_COMPILED.evaluate_preflight(Some(b"https://c5.example"), Some(b"PATCH"), Some(b"X-Const-C")), Err(CorsRejectReason::HeaderNotAllowed));
@@ -478,4 +478,143 @@ fn cors_policy_randomized_large_lists_bloom_and_probe_ci_table_accuracy() {
         assert_eq!(p1.evaluate_preflight(Some(origins_slices[0]), Some(b"POST"), Some(b"X-Svc-Hdr-999")), Err(CorsRejectReason::HeaderNotAllowed));
         assert_eq!(c1.evaluate_preflight(Some(origins_slices[0]), Some(b"POST"), Some(b"X-Svc-Hdr-999")), Err(CorsRejectReason::HeaderNotAllowed));
     }
+}
+
+#[test]
+fn cors_compiled_dynamic_hash_table_large_origins_and_headers() {
+    // Cover inline boundary (192), immediate overflow (193), and large allowlists (512, 1024).
+    let origins_owned: Vec<Vec<u8>> = (0..1024).map(|i| format!("https://tenant-{i:04}.example.com").into_bytes()).collect();
+    let origins_slices: Vec<&[u8]> = origins_owned.iter().map(Vec::as_slice).collect();
+
+    for count in [192usize, 193, 512, 1024] {
+        let policy = CorsPolicy::new(CorsAllowedOrigins::List(&origins_slices[..count])).with_methods(CorsMethodMask::ALL_STANDARD).with_credentials(true).with_max_age(600);
+        let compiled = policy.compile();
+        assert_eq!(compiled.policy(), &policy);
+        assert_eq!(compiled.clone(), compiled);
+
+        // Verify hits across first, middle, last, and mixed-case origins.
+        for idx in [0, 1, count / 3, count / 2, count - 2, count - 1] {
+            let exact = origins_slices[idx];
+            let dec_p = policy.evaluate_actual(Some(exact)).unwrap();
+            let dec_c = compiled.evaluate_actual(Some(exact)).unwrap();
+            assert_eq!(dec_p, dec_c);
+            assert!(dec_c.vary_origin && dec_c.allow_credentials);
+
+            let upper = String::from_utf8_lossy(exact).to_ascii_uppercase();
+            assert_eq!(policy.evaluate_actual(Some(upper.as_bytes())), compiled.evaluate_actual(Some(upper.as_bytes())));
+            assert!(compiled.evaluate_actual(Some(upper.as_bytes())).is_ok());
+        }
+
+        // Verify misses, opaque null origin, and invalid origin rejection.
+        for miss in [b"https://tenant-9999.example.com".as_slice(), b"https://evil.example.com", b"null"] {
+            assert_eq!(policy.evaluate_actual(Some(miss)), Err(CorsRejectReason::OriginNotAllowed));
+            assert_eq!(compiled.evaluate_actual(Some(miss)), Err(CorsRejectReason::OriginNotAllowed));
+        }
+        assert_eq!(compiled.evaluate_actual(Some(b"not-a-valid-origin")), Err(CorsRejectReason::InvalidOrigin));
+        assert_eq!(compiled.evaluate_actual(None), Err(CorsRejectReason::MissingOrigin));
+    }
+
+    // Duplicate origins above inline threshold and literal "null" in list must still preserve exact semantics.
+    let mut dup_origins: Vec<&[u8]> = Vec::with_capacity(260);
+    dup_origins.push(b"null");
+    for i in 0..200 {
+        dup_origins.push(origins_slices[i % 100]);
+    }
+    let dup_compiled = CorsPolicy::new(CorsAllowedOrigins::List(&dup_origins)).compile();
+    assert!(dup_compiled.evaluate_actual(Some(origins_slices[0])).is_ok());
+    assert!(dup_compiled.evaluate_actual(Some(origins_slices[99])).is_ok());
+    assert_eq!(dup_compiled.evaluate_actual(Some(origins_slices[100])), Err(CorsRejectReason::OriginNotAllowed));
+    assert_eq!(dup_compiled.evaluate_actual(Some(b"null")), Err(CorsRejectReason::OriginNotAllowed));
+
+    // Cover custom-header inline boundary (95), immediate overflow (96), and large allowlists (256).
+    let hdrs_owned: Vec<Vec<u8>> = (0..256).map(|i| format!("X-Custom-Header-{i:03}").into_bytes()).collect();
+    let hdrs_slices: Vec<&[u8]> = hdrs_owned.iter().map(Vec::as_slice).collect();
+
+    for count in [95usize, 96, 128, 256] {
+        let mut mixed_hdrs = Vec::with_capacity(count + 2);
+        mixed_hdrs.push(b"Content-Type".as_slice());
+        mixed_hdrs.push(b"Authorization".as_slice());
+        mixed_hdrs.extend_from_slice(&hdrs_slices[..count]);
+
+        let policy = CorsPolicy::new(CorsAllowedOrigins::List(&origins_slices[..256])).with_methods(CorsMethodMask::ALL_STANDARD).with_headers(&mixed_hdrs);
+        let compiled = policy.compile();
+
+        for idx in [0, 1, count / 2, count - 1] {
+            let lower = format!("content-type, x-custom-header-{idx:03}");
+            let upper = format!("AUTHORIZATION, X-CUSTOM-HEADER-{idx:03}");
+            assert_eq!(policy.evaluate_preflight(Some(origins_slices[255]), Some(b"PUT"), Some(lower.as_bytes())), compiled.evaluate_preflight(Some(origins_slices[255]), Some(b"PUT"), Some(lower.as_bytes())));
+            assert!(compiled.evaluate_preflight(Some(origins_slices[255]), Some(b"PUT"), Some(lower.as_bytes())).is_ok());
+            assert!(compiled.evaluate_preflight(Some(origins_slices[255]), Some(b"PUT"), Some(upper.as_bytes())).is_ok());
+        }
+
+        for bad in [b"x-custom-header-999".as_slice(), b"X-Custom-Header-256", b"X-Unknown-Header"] {
+            assert_eq!(policy.evaluate_preflight(Some(origins_slices[0]), Some(b"POST"), Some(bad)), Err(CorsRejectReason::HeaderNotAllowed));
+            assert_eq!(compiled.evaluate_preflight(Some(origins_slices[0]), Some(b"POST"), Some(bad)), Err(CorsRejectReason::HeaderNotAllowed));
+        }
+    }
+
+    // >255 total headers with <96 custom headers (forces u8 index overflow -> dynamic table).
+    let mut wide_hdrs: Vec<&[u8]> = vec![b"Content-Type"; 260];
+    wide_hdrs.push(b"X-Tail-Custom-One");
+    wide_hdrs.push(b"X-Tail-Custom-Two");
+    let wide_compiled = CorsPolicy::new(CorsAllowedOrigins::Exact(b"https://app.example.com")).with_methods(CorsMethodMask::ALL_STANDARD).with_headers(&wide_hdrs).compile();
+    assert!(wide_compiled.evaluate_preflight(Some(b"https://app.example.com"), Some(b"POST"), Some(b"content-type, x-tail-custom-one, X-TAIL-CUSTOM-TWO")).is_ok());
+    assert_eq!(wide_compiled.evaluate_preflight(Some(b"https://app.example.com"), Some(b"POST"), Some(b"X-Tail-Missing")), Err(CorsRejectReason::HeaderNotAllowed));
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn cors_compiled_large_allowlist_o1_scaling_smoke() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    let origins_owned: Vec<Vec<u8>> = (0..1024).map(|i| format!("https://tenant-{i:04}.example.com").into_bytes()).collect();
+    let origins_slices: Vec<&[u8]> = origins_owned.iter().map(Vec::as_slice).collect();
+    let iters = 20_000usize;
+
+    let measure_origin = |count: usize| -> (u128, u128) {
+        let compiled = CorsPolicy::new(CorsAllowedOrigins::List(&origins_slices[..count])).with_seed(0x1122_3344_5566_7788).compile();
+        let hit = origins_slices[count - 1];
+        let miss = b"https://missing-origin.example.com";
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let _ = black_box(compiled.evaluate_actual(Some(black_box(hit))));
+        }
+        let hit_ns = t0.elapsed().as_nanos();
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            let _ = black_box(compiled.evaluate_actual(Some(black_box(miss))));
+        }
+        let miss_ns = t1.elapsed().as_nanos();
+        (hit_ns / iters as u128, miss_ns / iters as u128)
+    };
+
+    let (h192, m192) = measure_origin(192);
+    let (h193, m193) = measure_origin(193);
+    let (h512, m512) = measure_origin(512);
+    let (h1024, m1024) = measure_origin(1024);
+    assert!(black_box((h192, m192, h193, m193, h512, m512, h1024, m1024)).0 < u128::MAX);
+
+    let hdrs_owned: Vec<Vec<u8>> = (0..256).map(|i| format!("X-Custom-Hdr-{i:03}").into_bytes()).collect();
+    let hdrs_slices: Vec<&[u8]> = hdrs_owned.iter().map(Vec::as_slice).collect();
+    let measure_hdr = |count: usize| -> (u128, u128) {
+        let compiled = CorsPolicy::new(CorsAllowedOrigins::Exact(b"https://app.example.com")).with_methods(CorsMethodMask::ALL_STANDARD).with_headers(&hdrs_slices[..count]).with_seed(0x8877_6655_4433_2211).compile();
+        let hit = hdrs_slices[count - 1];
+        let miss = b"X-Custom-Hdr-999";
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let _ = black_box(compiled.evaluate_preflight(Some(b"https://app.example.com"), Some(b"POST"), Some(black_box(hit))));
+        }
+        let hit_ns = t0.elapsed().as_nanos();
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            let _ = black_box(compiled.evaluate_preflight(Some(b"https://app.example.com"), Some(b"POST"), Some(black_box(miss))));
+        }
+        let miss_ns = t1.elapsed().as_nanos();
+        (hit_ns / iters as u128, miss_ns / iters as u128)
+    };
+    let (hh95, hm95) = measure_hdr(95);
+    let (hh96, hm96) = measure_hdr(96);
+    let (hh256, hm256) = measure_hdr(256);
+    assert!(black_box((hh95, hm95, hh96, hm96, hh256, hm256)).0 < u128::MAX);
 }
