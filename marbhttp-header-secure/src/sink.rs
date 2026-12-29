@@ -347,9 +347,9 @@ impl<S: ByteSink + ?Sized> ByteSink for DynSinkRef<'_, S> {
     }
 }
 #[inline]
-pub(crate) fn write_percent_encoded_from<E: From<SinkOverflow>>(input: &[u8], start: usize, out: &mut dyn ByteSink, is_ctl: impl Fn(u8) -> bool, is_safe: impl Fn(u8) -> bool, ctl_err: E) -> Result<(), E> {
+pub(crate) fn write_percent_encoded_from<S: ByteSink + ?Sized, E: From<SinkOverflow>>(input: &[u8], start: usize, out: &mut S, is_ctl: impl Fn(u8) -> bool, is_safe: impl Fn(u8) -> bool, ctl_err: E) -> Result<(), E> {
     let (len, mut run, mut i) = (input.len(), 0usize, start);
-    let (mut enc_buf, mut enc_len) = ([0u8; 63], 0usize);
+    let (mut enc_buf, mut enc_len) = ([0u8; 64], 0usize);
     while i < len {
         if enc_len == 0 {
             while i + 8 <= len {
@@ -372,21 +372,29 @@ pub(crate) fn write_percent_encoded_from<E: From<SinkOverflow>>(input: &[u8], st
             if i > run {
                 out.try_extend_from_slice(&input[run..i])?;
             }
+            if enc_len + 3 > enc_buf.len() {
+                out.try_extend_from_slice(&enc_buf[..enc_len])?;
+                enc_len = 0;
+            }
             enc_buf[enc_len] = b'%';
             enc_buf[enc_len + 1] = crate::_swar::HEX_UPPER_STATIC[(b >> 4) as usize];
             enc_buf[enc_len + 2] = crate::_swar::HEX_UPPER_STATIC[(b & 0x0f) as usize];
             enc_len += 3;
+            i += 1;
+            run = i;
+        } else if enc_len > 0 {
             if enc_len == enc_buf.len() {
                 out.try_extend_from_slice(&enc_buf)?;
                 enc_len = 0;
+            } else {
+                enc_buf[enc_len] = b;
+                enc_len += 1;
+                i += 1;
+                run = i;
+                continue;
             }
             i += 1;
-            run = i;
         } else {
-            if enc_len > 0 {
-                out.try_extend_from_slice(&enc_buf[..enc_len])?;
-                enc_len = 0;
-            }
             i += 1;
         }
     }

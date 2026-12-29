@@ -268,7 +268,7 @@ macro_rules! def_validated_slice_header {
 
 #[inline]
 fn validate_uri_ref_header(s: &[u8]) -> Result<(), SecureError> {
-    crate::ensure!(!s.is_empty() && crate::value_control_free(s) && !s.iter().any(|&b| b == b' ' || b == b'\t'), SecureError::MalformedHeaderValue);
+    crate::ensure!(!s.is_empty() && crate::value_uri_ref_free(s), SecureError::MalformedHeaderValue);
     Ok(())
 }
 

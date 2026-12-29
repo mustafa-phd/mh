@@ -1321,7 +1321,18 @@ pub(crate) fn scan_all_16(s: &[u8], f: impl Fn(&[u8; 16]) -> [u8; 16]) -> bool {
 }
 #[inline(always)]
 pub(crate) fn scan_clean_quoted(s: &[u8], mut i: usize) -> usize {
-    while i + 8 <= s.len() {
+    while i + 16 <= s.len() {
+        let c = chunk16(s, i);
+        let mut m = 0u16;
+        for (k, &b) in c.iter().enumerate() {
+            m |= u16::from(b.wrapping_sub(0x20) > 0x5e || b == b'"' || b == b'\\') << k;
+        }
+        if m != 0 {
+            return i + m.trailing_zeros() as usize;
+        }
+        i += 16;
+    }
+    if i + 8 <= s.len() {
         let w = read_le_u64(s, i);
         let m = swar_bad_vchar8(w) | _swar::word_has_mask(w, b'"') | _swar::word_has_mask(w, b'\\');
         if m != 0 {
@@ -1331,7 +1342,7 @@ pub(crate) fn scan_clean_quoted(s: &[u8], mut i: usize) -> usize {
     }
     while i < s.len() {
         let b = s[i];
-        if !(0x20..=0x7e).contains(&b) || b == b'"' || b == b'\\' {
+        if b.wrapping_sub(0x20) > 0x5e || b == b'"' || b == b'\\' {
             break;
         }
         i += 1;
@@ -1445,10 +1456,6 @@ pub(crate) const fn swar_bad_vchar8(w: u64) -> u64 {
     (w | w.wrapping_sub(0x2020_2020_2020_2020) | w.wrapping_add(0x0101_0101_0101_0101)) & 0x8080_8080_8080_8080
 }
 #[inline(always)]
-pub(crate) const fn swar_bad_vchar4(w: u32) -> u32 {
-    (w | w.wrapping_sub(0x2020_2020) | w.wrapping_add(0x0101_0101)) & 0x8080_8080
-}
-#[inline(always)]
 fn bad_val_byte(b: u8) -> u8 {
     0x20u8.saturating_sub(b).min(b ^ 0x09) | 1u8.saturating_sub(b ^ 0x7f)
 }
@@ -1457,6 +1464,15 @@ pub(crate) fn bad_val(c: &[u8; 16]) -> [u8; 16] {
     let mut r = [0u8; 16];
     for i in 0..16 {
         r[i] = bad_val_byte(c[i]);
+    }
+    r
+}
+#[inline(always)]
+pub(crate) fn bad_relaxed(c: &[u8; 16]) -> [u8; 16] {
+    let mut r = [0u8; 16];
+    for i in 0..16 {
+        let b = c[i];
+        r[i] = u8::from(b == 0) | u8::from(b == b'\r') | u8::from(b == b'\n');
     }
     r
 }
@@ -1662,21 +1678,21 @@ pub(crate) fn reject_if_forbidden_underscore(name: &[u8], strict_no_underscores:
 }
 #[cfg(not(target_feature = "avx2"))]
 #[inline(always)]
-fn max_sub20_16(mut a: [u8; 16], c: &[u8; 16]) -> [u8; 16] {
+fn max_sub_lo_16<const LO: u8>(mut a: [u8; 16], c: &[u8; 16]) -> [u8; 16] {
     for i in 0..16 {
-        a[i] = a[i].max(c[i].wrapping_sub(0x20));
+        a[i] = a[i].max(c[i].wrapping_sub(LO));
     }
     a
 }
 #[inline]
-pub(crate) fn is_all_vchar_sp_ge32(value: &[u8]) -> bool {
+fn is_all_ascii_range_ge32<const LO: u8, const SPAN: u8>(value: &[u8]) -> bool {
     let l = value.len();
     #[cfg(target_feature = "avx2")]
     {
         #[inline(always)]
-        fn max_sub20_32(mut a: [u8; 32], c: &[u8; 32]) -> [u8; 32] {
+        fn max_sub_lo_32<const LO: u8>(mut a: [u8; 32], c: &[u8; 32]) -> [u8; 32] {
             for i in 0..32 {
-                a[i] = a[i].max(c[i].wrapping_sub(0x20));
+                a[i] = a[i].max(c[i].wrapping_sub(LO));
             }
             a
         }
@@ -1693,7 +1709,7 @@ pub(crate) fn is_all_vchar_sp_ge32(value: &[u8]) -> bool {
         {
             let mut acc = [0u8; 32];
             for i in 0..32 {
-                acc[i] = f[i].wrapping_sub(0x20).max(t[i].wrapping_sub(0x20)).saturating_sub(0x5e);
+                acc[i] = f[i].wrapping_sub(LO).max(t[i].wrapping_sub(LO)).saturating_sub(SPAN);
             }
             return is_zero_32(acc);
         }
@@ -1701,19 +1717,19 @@ pub(crate) fn is_all_vchar_sp_ge32(value: &[u8]) -> bool {
         for ch in chunks {
             let (c0, c1) = (ch.first_chunk::<32>(), ch.last_chunk::<32>());
             if let (Some(c0), Some(c1)) = (c0, c1) {
-                a0 = max_sub20_32(a0, c0);
-                a1 = max_sub20_32(a1, c1);
+                a0 = max_sub_lo_32::<LO>(a0, c0);
+                a1 = max_sub_lo_32::<LO>(a1, c1);
             }
         }
         if let Some(r0) = rem.first_chunk::<32>() {
-            a0 = max_sub20_32(a0, r0);
+            a0 = max_sub_lo_32::<LO>(a0, r0);
         }
         if let Some(tail) = value.last_chunk::<32>() {
-            a1 = max_sub20_32(a1, tail);
+            a1 = max_sub_lo_32::<LO>(a1, tail);
         }
         let mut bad = [0u8; 32];
         for i in 0..32 {
-            bad[i] = a0[i].max(a1[i]).saturating_sub(0x5e);
+            bad[i] = a0[i].max(a1[i]).saturating_sub(SPAN);
         }
         is_zero_32(bad)
     }
@@ -1721,48 +1737,56 @@ pub(crate) fn is_all_vchar_sp_ge32(value: &[u8]) -> bool {
     {
         let (mut a0, mut a1) = ([0u8; 16], [0u8; 16]);
         if l <= 64 {
-            a0 = max_sub20_16(a0, chunk16(value, 0));
-            a1 = max_sub20_16(a1, chunk16(value, 16));
+            a0 = max_sub_lo_16::<LO>(a0, chunk16(value, 0));
+            a1 = max_sub_lo_16::<LO>(a1, chunk16(value, 16));
         } else {
             let (chunks, rem) = value.as_chunks::<64>();
             for ch in chunks {
-                a0 = max_sub20_16(a0, chunk16(ch, 0));
-                a1 = max_sub20_16(a1, chunk16(ch, 16));
-                a0 = max_sub20_16(a0, chunk16(ch, 32));
-                a1 = max_sub20_16(a1, chunk16(ch, 48));
+                a0 = max_sub_lo_16::<LO>(a0, chunk16(ch, 0));
+                a1 = max_sub_lo_16::<LO>(a1, chunk16(ch, 16));
+                a0 = max_sub_lo_16::<LO>(a0, chunk16(ch, 32));
+                a1 = max_sub_lo_16::<LO>(a1, chunk16(ch, 48));
             }
             if rem.len() > 32 {
-                a0 = max_sub20_16(a0, chunk16(rem, 0));
-                a1 = max_sub20_16(a1, chunk16(rem, 16));
+                a0 = max_sub_lo_16::<LO>(a0, chunk16(rem, 0));
+                a1 = max_sub_lo_16::<LO>(a1, chunk16(rem, 16));
             }
         }
-        a0 = max_sub20_16(a0, chunk16(value, l - 32));
-        a1 = max_sub20_16(a1, chunk16(value, l - 16));
+        a0 = max_sub_lo_16::<LO>(a0, chunk16(value, l - 32));
+        a1 = max_sub_lo_16::<LO>(a1, chunk16(value, l - 16));
         let mut bad = [0u8; 16];
         for i in 0..16 {
-            bad[i] = a0[i].max(a1[i]).saturating_sub(0x5e);
+            bad[i] = a0[i].max(a1[i]).saturating_sub(SPAN);
         }
         !is_nonzero16(bad)
     }
 }
 #[inline(always)]
-pub(crate) fn is_all_vchar_sp(value: &[u8]) -> bool {
+fn is_all_ascii_range<const LO: u8, const SPAN: u8>(value: &[u8]) -> bool {
     let l = value.len();
     if l >= 32 {
-        is_all_vchar_sp_ge32(value)
+        is_all_ascii_range_ge32::<LO, SPAN>(value)
     } else if l >= 16 {
         let (a, b, mut bad) = (chunk16(value, 0), chunk16(value, l - 16), [0u8; 16]);
         for i in 0..16 {
-            bad[i] = a[i].wrapping_sub(0x20).max(b[i].wrapping_sub(0x20)).saturating_sub(0x5e);
+            bad[i] = a[i].wrapping_sub(LO).max(b[i].wrapping_sub(LO)).saturating_sub(SPAN);
         }
         !is_nonzero16(bad)
     } else if l >= 8 {
-        (swar_bad_vchar8(read_le_u64(value, 0)) | swar_bad_vchar8(read_le_u64(value, l - 8))) == 0
+        let lo8 = (LO as u64) * 0x0101_0101_0101_0101;
+        let (w0, w1) = (read_le_u64(value, 0), read_le_u64(value, l - 8));
+        (((w0 | w0.wrapping_sub(lo8) | w0.wrapping_add(0x0101_0101_0101_0101)) | (w1 | w1.wrapping_sub(lo8) | w1.wrapping_add(0x0101_0101_0101_0101))) & 0x8080_8080_8080_8080) == 0
     } else if l >= 4 {
-        (swar_bad_vchar4(read_le_u32(value, 0)) | swar_bad_vchar4(read_le_u32(value, l - 4))) == 0
+        let lo4 = (LO as u32) * 0x0101_0101;
+        let (w0, w1) = (read_le_u32(value, 0), read_le_u32(value, l - 4));
+        (((w0 | w0.wrapping_sub(lo4) | w0.wrapping_add(0x0101_0101)) | (w1 | w1.wrapping_sub(lo4) | w1.wrapping_add(0x0101_0101))) & 0x8080_8080) == 0
     } else {
-        value.iter().fold(0u8, |a, &b| a | b.wrapping_sub(0x20).saturating_sub(0x5e)) == 0
+        value.iter().fold(0u8, |a, &b| a | b.wrapping_sub(LO).saturating_sub(SPAN)) == 0
     }
+}
+#[inline(always)]
+pub(crate) fn is_all_vchar_sp(value: &[u8]) -> bool {
+    is_all_ascii_range::<0x20, 0x5e>(value)
 }
 #[cold]
 #[inline(never)]
@@ -1773,6 +1797,79 @@ fn value_control_free_slow(value: &[u8]) -> bool {
 #[inline]
 pub fn value_control_free(value: &[u8]) -> bool {
     is_all_vchar_sp(value) || value_control_free_slow(value)
+}
+#[cold]
+#[inline(never)]
+fn value_uri_ref_free_slow(value: &[u8]) -> bool {
+    value.iter().all(|&b| b >= 0x21 && b != 0x7f)
+}
+/// True when `value` contains no control bytes, SP, HTAB, or `0x7F` (single fused SIMD/SWAR pass).
+#[inline]
+pub(crate) fn value_uri_ref_free(value: &[u8]) -> bool {
+    is_all_ascii_range::<0x21, 0x5d>(value) || value_uri_ref_free_slow(value)
+}
+#[inline]
+fn value_relaxed_free_ge32(value: &[u8]) -> bool {
+    #[cfg(target_feature = "avx2")]
+    {
+        #[inline(always)]
+        fn or_bad_relaxed_32(mut a: [u8; 32], c: &[u8; 32]) -> [u8; 32] {
+            for i in 0..32 {
+                let b = c[i];
+                a[i] |= u8::from(b == 0) | u8::from(b == b'\r') | u8::from(b == b'\n');
+            }
+            a
+        }
+        let (mut a0, mut a1, (chunks, rem)) = ([0u8; 32], [0u8; 32], value.as_chunks::<64>());
+        for ch in chunks {
+            if let (Some(c0), Some(c1)) = (ch.first_chunk::<32>(), ch.last_chunk::<32>()) {
+                a0 = or_bad_relaxed_32(a0, c0);
+                a1 = or_bad_relaxed_32(a1, c1);
+            }
+        }
+        if let Some(r0) = rem.first_chunk::<32>() {
+            a0 = or_bad_relaxed_32(a0, r0);
+        }
+        if let Some(tail) = value.last_chunk::<32>() {
+            a1 = or_bad_relaxed_32(a1, tail);
+        }
+        let mut any = 0u8;
+        for i in 0..32 {
+            any |= a0[i] | a1[i];
+        }
+        any == 0
+    }
+    #[cfg(not(target_feature = "avx2"))]
+    {
+        let (mut a0, mut a1, (chunks, rem)) = ([0u8; 16], [0u8; 16], value.as_chunks::<32>());
+        for ch in chunks {
+            a0 = or16(a0, bad_relaxed(chunk16(ch, 0)));
+            a1 = or16(a1, bad_relaxed(chunk16(ch, 16)));
+        }
+        if !rem.is_empty() {
+            a0 = or16(a0, bad_relaxed(chunk16(value, value.len() - 32)));
+            a1 = or16(a1, bad_relaxed(chunk16(value, value.len() - 16)));
+        }
+        !is_nonzero16(or16(a0, a1))
+    }
+}
+/// True when `value` contains no NUL (`0x00`), CR (`\r`), or LF (`\n`) bytes (SIMD/SWAR).
+#[inline(always)]
+pub(crate) fn value_relaxed_free(value: &[u8]) -> bool {
+    let l = value.len();
+    if l >= 32 {
+        value_relaxed_free_ge32(value)
+    } else if l >= 16 {
+        !is_nonzero16(or16(bad_relaxed(chunk16(value, 0)), bad_relaxed(chunk16(value, l - 16))))
+    } else if l >= 8 {
+        let (w0, w1) = (read_le_u64(value, 0), read_le_u64(value, l - 8));
+        (_swar::word_has_mask(w0, 0) | _swar::word_has_mask(w0, b'\r') | _swar::word_has_mask(w0, b'\n') | _swar::word_has_mask(w1, 0) | _swar::word_has_mask(w1, b'\r') | _swar::word_has_mask(w1, b'\n')) == 0
+    } else if l >= 4 {
+        let (w0, w1) = (read_le_u32(value, 0), read_le_u32(value, l - 4));
+        (_swar::word_has_mask4(w0, 0) | _swar::word_has_mask4(w0, b'\r') | _swar::word_has_mask4(w0, b'\n') | _swar::word_has_mask4(w1, 0) | _swar::word_has_mask4(w1, b'\r') | _swar::word_has_mask4(w1, b'\n')) == 0
+    } else {
+        value.iter().all(|&b| b != 0 && b != b'\r' && b != b'\n')
+    }
 }
 #[inline(always)]
 pub(crate) fn tchar_name_valid_no_us(n: &[u8]) -> Result<bool, SecureError> {

@@ -386,6 +386,17 @@ impl<const N: usize> ByteSink for SmallBytesSink<N> {
         Ok(())
     }
     #[inline(always)]
+    fn try_claim_slice(&mut self, extra: usize) -> Option<&mut [u8]> {
+        match &mut self.0 {
+            SmallBytes::Inline { buf, len } if (*len as usize).saturating_add(extra) <= N => {
+                let s = *len as usize;
+                *len = (s + extra) as u8;
+                Some(&mut buf[s..s + extra])
+            }
+            _ => None,
+        }
+    }
+    #[inline(always)]
     fn len(&self) -> usize {
         self.0.as_slice().len()
     }
@@ -446,7 +457,7 @@ impl RequestHead {
     #[inline]
     fn build_target_from_uri(method: &[u8], builder: &UriBuilder<'_>, cfg: &SecureConfig) -> Result<SmallBytes<64>, SecureError> {
         let mut sink = SmallBytesSink::<64>::new();
-        let (len, form) = builder.write_into_with_form_dyn(&mut crate::sink::DynSinkRef(&mut sink)).map_err(|_| SecureError::MalformedRequestTarget)?;
+        let (len, form) = builder.write_into_with_form(&mut sink).map_err(|_| SecureError::MalformedRequestTarget)?;
         ensure!(len <= cfg.max_target && u32::try_from(len).is_ok(), SecureError::TargetTooLarge);
         let form_ok = match form {
             crate::uri::TargetForm::Origin | crate::uri::TargetForm::Absolute => method != b"CONNECT",

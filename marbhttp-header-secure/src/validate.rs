@@ -1,10 +1,10 @@
 //! HTTP/1.x security validation, incremental framing state machine, and trusted/strict header scanners.
 
 use crate::{
-    _swar, bad_alnum, bad_alnum_mask16, bad_val, chunk16, classify_name_kind, classify_name_trusted, classify_name_untrusted, ensure, eq_ascii_4, eq_ascii_7, eq_ascii_ci_fast, has_underscore_fast, has_us_le16,
-    host_valid, is_connection_name_10, is_host_name_4, is_nonzero16, is_standard_method, masked_nonzero16, maybe_security_header_first_rt, name_has_no_us_fast, or16, parse_cl_le19, parse_content_length, read_le_u16,
-    read_le_u32, read_le_u64, reject_if_forbidden_underscore, span_bytes, tchar_name_valid, te_list_line, trim_slice, trim_slice_slow, uri, us16, value_control_free, ConnectionSignals, Header, ParseError, SecureConfig,
-    SecureError, SecureMetadata, Span, LEN_MASK, SEC_FIRST_BYTE_STATIC,
+    _swar, bad_alnum, bad_alnum_mask16, bad_relaxed, bad_val, chunk16, classify_name_kind, classify_name_trusted, classify_name_untrusted, ensure, eq_ascii_4, eq_ascii_7, eq_ascii_ci_fast, has_underscore_fast,
+    has_us_le16, host_valid, is_connection_name_10, is_host_name_4, is_nonzero16, is_standard_method, masked_nonzero16, maybe_security_header_first_rt, name_has_no_us_fast, or16, parse_cl_le19, parse_content_length,
+    read_le_u16, read_le_u32, read_le_u64, reject_if_forbidden_underscore, span_bytes, tchar_name_valid, te_list_line, trim_slice, trim_slice_slow, uri, us16, value_control_free, value_relaxed_free, ConnectionSignals,
+    Header, ParseError, SecureConfig, SecureError, SecureMetadata, Span, LEN_MASK, SEC_FIRST_BYTE_STATIC,
 };
 
 /// Typed result of a fused SIMD framing header scan.
@@ -968,7 +968,7 @@ fn try_validate_fast<const TRUSTED: bool, const RESP: bool>(
     buf: &[u8], hs: &[Header], cfg: &SecureConfig, ver: u8, method: Option<Span>, path: Option<Span>, status: Option<u16>,
 ) -> Result<SecureMetadata, Option<FastResume>> {
     let blen = buf.len();
-    if !cfg.strict_crlf || hs.is_empty() || hs.len() > cfg.max_headers || ver > 1 || blen < 16 || (!TRUSTED && RESP && cfg.allow_relaxed_header_values) || cfg.max_name < 16 || cfg.max_value < blen - 2 {
+    if !cfg.strict_crlf || hs.is_empty() || hs.len() > cfg.max_headers || ver > 1 || blen < 16 || cfg.max_name < 16 || cfg.max_value < blen - 2 {
         return Err(None);
     }
     if !RESP {
@@ -1158,7 +1158,11 @@ fn validate_headers_loop<const T: bool, const RESP: bool>(
         }
         let (vb, s) = trim_slice(&buf[vo..ve], vo);
         let ok = if RESP && cfg.allow_relaxed_header_values {
-            !vb.iter().any(|&b| matches!(b, 0 | b'\r' | b'\n'))
+            if vb.len() <= 16 && buf.len() - s >= 16 {
+                !masked_nonzero16(bad_relaxed(chunk16(buf, s)), vb.len())
+            } else {
+                value_relaxed_free(vb)
+            }
         } else if vb.len() <= 16 && buf.len() - s >= 16 {
             !masked_nonzero16(bad_val(chunk16(buf, s)), vb.len())
         } else {

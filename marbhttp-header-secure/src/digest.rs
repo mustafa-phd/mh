@@ -16,10 +16,10 @@
 use core::fmt;
 
 use crate::{
-    ensure,
-    sfv::{self, BareItem, DictIter, ListMember, SfvError},
+    _swar, base64, ensure,
+    sfv::{self, BareItem, ListMember, SfvError},
     sink::write_atomic,
-    ByteSink, SinkOverflow, TypedHeader, TypedHeaderName,
+    skip_ows, ByteSink, SinkOverflow, TypedHeader, TypedHeaderName,
 };
 
 /// Error returned when parsing or encoding RFC 9530 digest headers.
@@ -94,10 +94,25 @@ pub struct DigestPreference<'a> {
     pub weight: u8,
 }
 
+#[inline(always)]
+fn advance_past_dict_member(s: &[u8], i: usize) -> &[u8] {
+    let j = skip_ows(s, i);
+    if j >= s.len() {
+        return b"";
+    }
+    if s[j] == b',' {
+        return &s[j + 1..];
+    }
+    match _swar::scan_comma_outside_quotes(s, j) {
+        Some(comma) if comma < s.len() => &s[comma + 1..],
+        _ => b"",
+    }
+}
+
 /// Zero-copy fused iterator over validated [`DigestEntry`] items in a `Content-Digest` or `Repr-Digest` header.
 #[derive(Clone, Debug)]
 pub struct DigestIter<'a> {
-    inner: DictIter<'a>,
+    rest: &'a [u8],
 }
 
 impl<'a> Iterator for DigestIter<'a> {
@@ -105,12 +120,18 @@ impl<'a> Iterator for DigestIter<'a> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let Ok((algorithm, ListMember::Item(item))) = self.inner.next()? else {
+        let s = self.rest;
+        let i = skip_ows(s, 0);
+        if i >= s.len() {
+            self.rest = b"";
             return None;
-        };
-        let BareItem::ByteSequence(value) = item.bare else {
-            return None;
-        };
+        }
+        let eq = _swar::find_byte_from_swar(s, i, b'=')?;
+        let algorithm = &s[i..eq];
+        let vstart = eq + 2;
+        let vend = _swar::find_byte_from_swar(s, vstart, b':')?;
+        let value = &s[vstart..vend];
+        self.rest = advance_past_dict_member(s, vend + 1);
         Some(DigestEntry { algorithm, value })
     }
 }
@@ -120,7 +141,7 @@ impl core::iter::FusedIterator for DigestIter<'_> {}
 /// Zero-copy fused iterator over validated [`DigestPreference`] items in a `Want-Content-Digest` or `Want-Repr-Digest` header.
 #[derive(Clone, Debug)]
 pub struct WantDigestIter<'a> {
-    inner: DictIter<'a>,
+    rest: &'a [u8],
 }
 
 impl<'a> Iterator for WantDigestIter<'a> {
@@ -128,13 +149,18 @@ impl<'a> Iterator for WantDigestIter<'a> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let Ok((algorithm, ListMember::Item(item))) = self.inner.next()? else {
+        let s = self.rest;
+        let i = skip_ows(s, 0);
+        if i >= s.len() {
+            self.rest = b"";
             return None;
-        };
-        let BareItem::Integer(w) = item.bare else {
-            return None;
-        };
-        let weight = u8::try_from(w).ok()?;
+        }
+        let eq = _swar::find_byte_from_swar(s, i, b'=')?;
+        let algorithm = &s[i..eq];
+        let p = eq + 1;
+        let b0 = *s.get(p)?;
+        let (weight, next) = if b0 == b'1' && s.get(p + 1) == Some(&b'0') { (10u8, p + 2) } else { (b0.wrapping_sub(b'0'), p + 1) };
+        self.rest = advance_past_dict_member(s, next);
         Some(DigestPreference { algorithm, weight })
     }
 }
@@ -187,7 +213,7 @@ macro_rules! def_digest_dict_header {
             /// Returns a zero-copy fused iterator over the validated dictionary entries.
             #[inline(always)]
             pub const fn iter(&self) -> $iter<'a> {
-                $iter { inner: sfv::parse_dict(self.raw) }
+                $iter { rest: self.raw }
             }
 
             /// Looks up `algorithm`, returning the last matching value per RFC 9651 §3.2 dictionary rules.
@@ -250,12 +276,21 @@ def_digest_dict_header! {
 /// Transactionally encodes a non-empty slice of [`DigestEntry`] items as an RFC 9530 SFV dictionary into `out`.
 pub fn encode_digests<S: ByteSink + ?Sized>(entries: &[DigestEntry<'_>], out: &mut S) -> Result<usize, DigestError> {
     ensure!(!entries.is_empty(), DigestError::Empty);
+    if out.is_unbounded() {
+        let est: usize = entries.iter().map(|e| e.algorithm.len() + e.value.len() + 5).sum();
+        out.reserve(est);
+    }
     write_atomic(out, |s| {
         for (idx, entry) in entries.iter().enumerate() {
+            ensure!(sfv::is_valid_key(entry.algorithm), DigestError::Sfv(SfvError::InvalidKey));
+            ensure!(base64::is_valid_standard(entry.value, true), DigestError::Sfv(SfvError::InvalidValue));
             if idx > 0 {
                 s.try_extend_from_slice(b", ")?;
             }
-            sfv::encode_dict(&[(entry.algorithm, BareItem::ByteSequence(entry.value), &[])], s)?;
+            s.try_extend_from_slice(entry.algorithm)?;
+            s.try_extend_from_slice(b"=:")?;
+            s.try_extend_from_slice(entry.value)?;
+            s.try_push(b':')?;
         }
         Ok(())
     })
@@ -264,13 +299,23 @@ pub fn encode_digests<S: ByteSink + ?Sized>(entries: &[DigestEntry<'_>], out: &m
 /// Transactionally encodes a non-empty slice of [`DigestPreference`] items (`0..=10`) as an RFC 9530 SFV dictionary into `out`.
 pub fn encode_want_digests<S: ByteSink + ?Sized>(prefs: &[DigestPreference<'_>], out: &mut S) -> Result<usize, DigestError> {
     ensure!(!prefs.is_empty(), DigestError::Empty);
+    if out.is_unbounded() {
+        let est: usize = prefs.iter().map(|p| p.algorithm.len() + 5).sum();
+        out.reserve(est);
+    }
     write_atomic(out, |s| {
         for (idx, pref) in prefs.iter().enumerate() {
             ensure!(pref.weight <= 10, DigestError::InvalidPreference);
+            ensure!(sfv::is_valid_key(pref.algorithm), DigestError::Sfv(SfvError::InvalidKey));
             if idx > 0 {
                 s.try_extend_from_slice(b", ")?;
             }
-            sfv::encode_dict(&[(pref.algorithm, BareItem::Integer(pref.weight as i64), &[])], s)?;
+            s.try_extend_from_slice(pref.algorithm)?;
+            if pref.weight == 10 {
+                s.try_extend_from_slice(b"=10")?;
+            } else {
+                s.try_extend_from_slice(&[b'=', b'0' + pref.weight])?;
+            }
         }
         Ok(())
     })

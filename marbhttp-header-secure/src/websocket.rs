@@ -90,19 +90,34 @@ fn validate_b64_fixed<const N: usize>(input: &[u8], expected_pad: usize, invalid
     out.copy_from_slice(s);
     Ok(out)
 }
-#[inline(always)]
-fn fmt_push(f: &mut fmt::Formatter<'_>, write_to: impl FnOnce(&mut dyn FnMut(&[u8]) -> fmt::Result) -> fmt::Result) -> fmt::Result {
-    write_to(&mut |b| f.write_str(core::str::from_utf8(b).unwrap_or("")))
+trait WsWriter {
+    type Err;
+    fn push_bytes(&mut self, b: &[u8]) -> Result<(), Self::Err>;
+    fn push_byte(&mut self, b: u8) -> Result<(), Self::Err>;
 }
-type PushChunk<'a> = dyn FnMut(&[u8]) -> Result<(), SinkOverflow> + 'a;
-#[inline(never)]
-fn sink_push_dyn(out: &mut dyn ByteSink, write_to: &mut dyn FnMut(&mut PushChunk<'_>) -> Result<(), SinkOverflow>) -> Result<usize, SinkOverflow> {
-    write_atomic(out, |s| write_to(&mut |b| s.try_extend_from_slice(b)))
+impl<S: ByteSink + ?Sized> WsWriter for S {
+    type Err = SinkOverflow;
+    #[inline(always)]
+    fn push_bytes(&mut self, b: &[u8]) -> Result<(), SinkOverflow> {
+        self.try_extend_from_slice(b)
+    }
+    #[inline(always)]
+    fn push_byte(&mut self, b: u8) -> Result<(), SinkOverflow> {
+        self.try_push(b)
+    }
 }
-#[inline(always)]
-fn sink_push<S: ByteSink + ?Sized>(out: &mut S, write_to: impl FnOnce(&mut PushChunk<'_>) -> Result<(), SinkOverflow>) -> Result<usize, SinkOverflow> {
-    let mut f = Some(write_to);
-    sink_push_dyn(&mut crate::sink::DynSinkRef(out), &mut |p| f.take().map_or(Ok(()), |cb| cb(p)))
+struct FmtWsWriter<'a, 'b>(&'a mut fmt::Formatter<'b>);
+impl WsWriter for FmtWsWriter<'_, '_> {
+    type Err = fmt::Error;
+    #[inline(always)]
+    fn push_bytes(&mut self, b: &[u8]) -> fmt::Result {
+        self.0.write_str(core::str::from_utf8(b).unwrap_or(""))
+    }
+    #[inline(always)]
+    fn push_byte(&mut self, b: u8) -> fmt::Result {
+        let buf = [b];
+        self.push_bytes(&buf)
+    }
 }
 #[doc = "Single protocol entry (`protocol-name [\"/\" protocol-version]`) in an RFC 9110 §7.8 `Upgrade` header."]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -186,27 +201,31 @@ impl<'a> Upgrade<'a> {
         self.iter().any(|p| p.version.is_none() && eq_ascii_ci_fast(p.name, b"websocket"))
     }
     #[inline]
-    fn write_to<E>(&self, push: &mut dyn FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
+    fn write_to<W: WsWriter + ?Sized>(&self, w: &mut W) -> Result<(), W::Err> {
         for (idx, p) in self.iter().enumerate() {
             if idx > 0 {
-                push(b", ")?;
+                w.push_bytes(b", ")?;
             }
-            push(p.name)?;
+            w.push_bytes(p.name)?;
             if let Some(v) = p.version {
-                push(b"/")?;
-                push(v)?;
+                w.push_byte(b'/')?;
+                w.push_bytes(v)?;
             }
         }
         Ok(())
     }
     #[doc = "Transactionally encodes this `Upgrade` header value into `out` in canonical `\", \"` form."]
+    #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
-        sink_push(out, |p| self.write_to(p))
+        if out.is_unbounded() {
+            out.reserve(self.raw.len().saturating_add(8));
+        }
+        write_atomic(out, |s| self.write_to(s))
     }
 }
 impl fmt::Display for Upgrade<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt_push(f, |p| self.write_to(p))
+        self.write_to(&mut FmtWsWriter(f))
     }
 }
 
@@ -485,23 +504,27 @@ impl<'a> SecWebSocketProtocol<'a> {
         self.iter().find(|p| supported.contains(p))
     }
     #[inline]
-    fn write_to<E>(&self, push: &mut dyn FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
+    fn write_to<W: WsWriter + ?Sized>(&self, w: &mut W) -> Result<(), W::Err> {
         for (idx, tok) in self.iter().enumerate() {
             if idx > 0 {
-                push(b", ")?;
+                w.push_bytes(b", ")?;
             }
-            push(tok)?;
+            w.push_bytes(tok)?;
         }
         Ok(())
     }
     #[doc = "Transactionally encodes this `Sec-WebSocket-Protocol` value into `out` in canonical `\", \"` form."]
+    #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
-        sink_push(out, |p| self.write_to(p))
+        if out.is_unbounded() {
+            out.reserve(self.raw.len().saturating_add(8));
+        }
+        write_atomic(out, |s| self.write_to(s))
     }
 }
 impl fmt::Display for SecWebSocketProtocol<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt_push(f, |p| self.write_to(p))
+        self.write_to(&mut FmtWsWriter(f))
     }
 }
 #[doc = "Single parameter (`token [ \"=\" (token | quoted-string) ]`) of an RFC 6455 §9.1 WebSocket extension."]
@@ -659,23 +682,42 @@ impl<'a> SecWebSocketExtensions<'a> {
         self.iter().any(|e| e.name == name)
     }
     #[inline]
-    fn write_to<E>(&self, push: &mut dyn FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
-        for (idx, ext) in self.iter().enumerate() {
-            if idx > 0 {
-                push(b", ")?;
+    fn write_to<W: WsWriter + ?Sized>(&self, w: &mut W) -> Result<(), W::Err> {
+        let (s, len, mut i, mut idx) = (self.raw, self.raw.len(), 0usize, 0usize);
+        while i < len {
+            i = skip_ows_comma(s, i);
+            if i >= len {
+                break;
             }
-            push(ext.name)?;
-            for p in ext.params() {
-                push(b"; ")?;
-                push(p.name)?;
-                if let Some(v) = p.value {
-                    push(b"=")?;
-                    if p.quoted {
-                        push(b"\"")?;
-                        push(v)?;
-                        push(b"\"")?;
+            let ne = scan_ws_token_end_trusted(s, i);
+            if ne == i {
+                break;
+            }
+            if idx > 0 {
+                w.push_bytes(b", ")?;
+            }
+            w.push_bytes(&s[i..ne])?;
+            idx += 1;
+            i = skip_ows(s, ne);
+            while i < len && s[i] == b';' {
+                i = skip_ows(s, i + 1);
+                let pne = scan_ws_token_end_trusted(s, i);
+                w.push_bytes(b"; ")?;
+                w.push_bytes(&s[i..pne])?;
+                i = skip_ows(s, pne);
+                if i < len && s[i] == b'=' {
+                    i = skip_ows(s, i + 1);
+                    w.push_byte(b'=')?;
+                    if i < len && s[i] == b'"' {
+                        let Some(end) = scan_quoted_end(s, i + 1) else {
+                            return Ok(());
+                        };
+                        w.push_bytes(&s[i..=end])?;
+                        i = skip_ows(s, end + 1);
                     } else {
-                        push(v)?;
+                        let ve = scan_ws_token_end_trusted(s, i);
+                        w.push_bytes(&s[i..ve])?;
+                        i = skip_ows(s, ve);
                     }
                 }
             }
@@ -683,12 +725,16 @@ impl<'a> SecWebSocketExtensions<'a> {
         Ok(())
     }
     #[doc = "Transactionally encodes this `Sec-WebSocket-Extensions` value into `out`."]
+    #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
-        sink_push(out, |p| self.write_to(p))
+        if out.is_unbounded() {
+            out.reserve(self.raw.len().saturating_add(16));
+        }
+        write_atomic(out, |s| self.write_to(s))
     }
 }
 impl fmt::Display for SecWebSocketExtensions<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt_push(f, |p| self.write_to(p))
+        self.write_to(&mut FmtWsWriter(f))
     }
 }
