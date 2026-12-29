@@ -727,6 +727,15 @@ const fn derive_list_seed(items: &[&[u8]], salt: u64) -> u64 {
     }
     s | 1
 }
+const fn build_origin_bloom(list: &[&[u8]], seed: u64) -> u64 {
+    let mut bloom = 0u64;
+    let mut i = 0usize;
+    while i < list.len() {
+        bloom |= bloom_bits_ci(list[i], seed);
+        i += 1;
+    }
+    bloom
+}
 const fn build_origin_index(list: &[&[u8]], seed: u64) -> ([u8; CORS_ORIGIN_TAB], bool) {
     let mut tab = [0u8; CORS_ORIGIN_TAB];
     if list.len() <= 4 || list.len() > CORS_ORIGIN_MAX {
@@ -749,13 +758,10 @@ const fn build_origin_index(list: &[&[u8]], seed: u64) -> ([u8; CORS_ORIGIN_TAB]
     }
     (tab, true)
 }
-const fn build_header_index(headers: &[&[u8]], seed: u64) -> (KnownHeaderMask, u64, bool, [u8; CORS_HEADER_TAB], bool) {
+const fn build_header_meta(headers: &[&[u8]], seed: u64) -> (KnownHeaderMask, u64, bool) {
     let mut known_bits = 0u128;
     let mut custom_bloom = 0u64;
     let mut has_custom = false;
-    let mut tab = [0u8; CORS_HEADER_TAB];
-    let mut indexed = headers.len() <= u8::MAX as usize;
-    let mut custom_count = 0usize;
     let mut i = 0usize;
     while i < headers.len() {
         let a = headers[i];
@@ -764,28 +770,43 @@ const fn build_header_index(headers: &[&[u8]], seed: u64) -> (KnownHeaderMask, u
             None => {
                 has_custom = true;
                 custom_bloom |= bloom_bits_ci(a, seed);
-                if indexed {
-                    let mut slot = (crate::hash_bytes_wy::<true>(a, seed) as usize) & CORS_HEADER_MASK;
-                    while tab[slot] != 0 {
-                        if eq_ascii_ci_const(headers[(tab[slot] - 1) as usize], a) {
-                            break;
-                        }
-                        slot = (slot + 1) & CORS_HEADER_MASK;
+            }
+        }
+        i += 1;
+    }
+    (KnownHeaderMask(known_bits), custom_bloom, has_custom)
+}
+const fn build_header_index(headers: &[&[u8]], seed: u64) -> ([u8; CORS_HEADER_TAB], bool) {
+    let mut has_custom = false;
+    let mut tab = [0u8; CORS_HEADER_TAB];
+    let mut indexed = headers.len() <= u8::MAX as usize;
+    let mut custom_count = 0usize;
+    let mut i = 0usize;
+    while i < headers.len() {
+        let a = headers[i];
+        if crate::known_header::classify_known_header_const(a).is_none() {
+            has_custom = true;
+            if indexed {
+                let mut slot = (crate::hash_bytes_wy::<true>(a, seed) as usize) & CORS_HEADER_MASK;
+                while tab[slot] != 0 {
+                    if eq_ascii_ci_const(headers[(tab[slot] - 1) as usize], a) {
+                        break;
                     }
-                    if tab[slot] == 0 {
-                        if custom_count < CORS_HEADER_MAX {
-                            tab[slot] = (i + 1) as u8;
-                            custom_count += 1;
-                        } else {
-                            indexed = false;
-                        }
+                    slot = (slot + 1) & CORS_HEADER_MASK;
+                }
+                if tab[slot] == 0 {
+                    if custom_count < CORS_HEADER_MAX {
+                        tab[slot] = (i + 1) as u8;
+                        custom_count += 1;
+                    } else {
+                        indexed = false;
                     }
                 }
             }
         }
         i += 1;
     }
-    (KnownHeaderMask(known_bits), custom_bloom, has_custom, tab, indexed && has_custom)
+    (tab, indexed && has_custom)
 }
 #[doc = "Response header directives produced by [`CorsPolicy::evaluate_actual`] or [`CorsPolicy::evaluate_preflight`]."]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -956,17 +977,15 @@ pub struct CorsPolicy<'a> {
     expose_headers: &'a [&'a [u8]],
     allowed_known: KnownHeaderMask,
     allowed_custom_bloom: u64,
+    origin_bloom: u64,
     origin_seed: u64,
     header_seed: u64,
-    origin_index: [u8; CORS_ORIGIN_TAB],
-    header_index: [u8; CORS_HEADER_TAB],
-    origin_indexed: bool,
-    header_indexed: bool,
     allowed_has_custom: bool,
     allow_any_header: bool,
     allow_credentials: bool,
     max_age: Option<u64>,
 }
+const _: () = assert!(core::mem::size_of::<CorsPolicy<'_>>() <= 200);
 impl PartialEq for CorsPolicy<'_> {
     fn eq(&self, other: &Self) -> bool {
         self.allowed_origins == other.allowed_origins
@@ -992,17 +1011,36 @@ impl core::fmt::Debug for CorsPolicy<'_> {
             .finish()
     }
 }
+#[doc = "Pre-indexed CORS policy with O(1) hash tables for large origin and custom-header allow-lists."]
+#[derive(Clone)]
+pub struct CompiledCorsPolicy<'a> {
+    policy: CorsPolicy<'a>,
+    origin_index: [u8; CORS_ORIGIN_TAB],
+    header_index: [u8; CORS_HEADER_TAB],
+    origin_indexed: bool,
+    header_indexed: bool,
+}
+impl PartialEq for CompiledCorsPolicy<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.policy == other.policy
+    }
+}
+impl Eq for CompiledCorsPolicy<'_> {}
+impl core::fmt::Debug for CompiledCorsPolicy<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CompiledCorsPolicy").field("policy", &self.policy).field("origin_indexed", &self.origin_indexed).field("header_indexed", &self.header_indexed).finish()
+    }
+}
 impl<'a> CorsPolicy<'a> {
     #[doc = "Creates a restrictive CORS policy for `allowed_origins` permitting `GET`, `HEAD`, and `POST` without credentials."]
     #[inline]
     pub const fn new(allowed_origins: CorsAllowedOrigins<'a>) -> Self {
-        let (origin_seed, origin_index, origin_indexed) = match allowed_origins {
+        let (origin_seed, origin_bloom) = match allowed_origins {
             CorsAllowedOrigins::List(l) => {
                 let seed = derive_list_seed(l, 0x243f_6a88_85a3_08d3);
-                let (tab, ok) = build_origin_index(l, seed);
-                (seed, tab, ok)
+                (seed, build_origin_bloom(l, seed))
             }
-            _ => (0x243f_6a88_85a3_08d3, [0u8; CORS_ORIGIN_TAB], false),
+            _ => (0x243f_6a88_85a3_08d3, 0),
         };
         Self {
             allowed_origins,
@@ -1011,12 +1049,9 @@ impl<'a> CorsPolicy<'a> {
             expose_headers: &[],
             allowed_known: KnownHeaderMask::EMPTY,
             allowed_custom_bloom: 0,
+            origin_bloom,
             origin_seed,
             header_seed: 0x1319_8a2e_0370_7345,
-            origin_index,
-            header_index: [0u8; CORS_HEADER_TAB],
-            origin_indexed,
-            header_indexed: false,
             allowed_has_custom: false,
             allow_any_header: false,
             allow_credentials: false,
@@ -1024,16 +1059,14 @@ impl<'a> CorsPolicy<'a> {
         }
     }
     #[inline]
-    const fn apply_header_index(&mut self, headers: &'a [&'a [u8]], seed: u64) {
-        let (known, bloom, has_custom, tab, indexed) = build_header_index(headers, seed);
+    const fn apply_header_meta(&mut self, headers: &'a [&'a [u8]], seed: u64) {
+        let (known, bloom, has_custom) = build_header_meta(headers, seed);
         self.allowed_known = known;
         self.allowed_custom_bloom = bloom;
         self.allowed_has_custom = has_custom;
         self.header_seed = seed;
-        self.header_index = tab;
-        self.header_indexed = indexed;
     }
-    #[doc = "Re-seeds the internal origin and custom-header lookup tables with `seed`."]
+    #[doc = "Re-seeds the internal origin and custom-header Bloom filters and lookup hashes with `seed`."]
     #[inline]
     pub const fn with_seed(mut self, seed: u64) -> Self {
         let oseed = crate::_swar::splitmix64(seed ^ 0x243f_6a88_85a3_08d3) | 1;
@@ -1041,12 +1074,10 @@ impl<'a> CorsPolicy<'a> {
         self.origin_seed = oseed;
         self.header_seed = hseed;
         if let CorsAllowedOrigins::List(l) = self.allowed_origins {
-            let (tab, ok) = build_origin_index(l, oseed);
-            self.origin_index = tab;
-            self.origin_indexed = ok;
+            self.origin_bloom = build_origin_bloom(l, oseed);
         }
         if !self.allowed_headers.is_empty() {
-            self.apply_header_index(self.allowed_headers, hseed);
+            self.apply_header_meta(self.allowed_headers, hseed);
         }
         self
     }
@@ -1061,7 +1092,7 @@ impl<'a> CorsPolicy<'a> {
     pub const fn with_headers(mut self, headers: &'a [&'a [u8]]) -> Self {
         let seed = derive_list_seed(headers, self.header_seed);
         self.allowed_headers = headers;
-        self.apply_header_index(headers, seed);
+        self.apply_header_meta(headers, seed);
         self
     }
     #[doc = "Sets the list of response header names to expose via `Access-Control-Expose-Headers`."]
@@ -1088,6 +1119,16 @@ impl<'a> CorsPolicy<'a> {
         self.max_age = Some(seconds);
         self
     }
+    #[doc = "Compiles this policy into a [`CompiledCorsPolicy`] with O(1) origin and custom-header hash tables."]
+    #[inline]
+    pub const fn compile(&self) -> CompiledCorsPolicy<'a> {
+        let (origin_index, origin_indexed) = match self.allowed_origins {
+            CorsAllowedOrigins::List(l) => build_origin_index(l, self.origin_seed),
+            _ => ([0u8; CORS_ORIGIN_TAB], false),
+        };
+        let (header_index, header_indexed) = if self.allowed_has_custom { build_header_index(self.allowed_headers, self.header_seed) } else { ([0u8; CORS_HEADER_TAB], false) };
+        CompiledCorsPolicy { policy: *self, origin_index, header_index, origin_indexed, header_indexed }
+    }
     #[inline]
     fn probe_ci_table(tab: &[u8], list: &[&[u8]], key: &[u8], seed: u64) -> bool {
         let mask = tab.len() - 1;
@@ -1105,21 +1146,16 @@ impl<'a> CorsPolicy<'a> {
     }
     #[inline]
     fn origin_list_contains(&self, list: &[&[u8]], trimmed: &[u8]) -> bool {
-        if self.origin_indexed {
-            return Self::probe_ci_table(&self.origin_index, list, trimmed, self.origin_seed);
-        }
-        list.iter().any(|a| crate::eq_ascii_ci_fast(trimmed, a))
+        let bits = bloom_bits_ci(trimmed, self.origin_seed);
+        (self.origin_bloom & bits) == bits && list.iter().any(|a| crate::eq_ascii_ci_fast(trimmed, a))
     }
     #[inline]
     fn custom_header_allowed(&self, h: &[u8]) -> bool {
-        if self.header_indexed {
-            return Self::probe_ci_table(&self.header_index, self.allowed_headers, h, self.header_seed);
-        }
         let bits = bloom_bits_ci(h, self.header_seed);
         (self.allowed_custom_bloom & bits) == bits && self.allowed_headers.iter().any(|a| crate::eq_ascii_ci_fast(h, a))
     }
     #[inline]
-    fn resolve_origin<'b>(&self, origin: Option<&'b [u8]>) -> Result<(AccessControlAllowOrigin<'b>, bool), CorsRejectReason> {
+    fn resolve_origin_with<'b>(&self, origin: Option<&'b [u8]>, origin_contains: impl FnOnce(&[&[u8]], &[u8]) -> bool) -> Result<(AccessControlAllowOrigin<'b>, bool), CorsRejectReason> {
         let trimmed = trim_ows(origin.ok_or(CorsRejectReason::MissingOrigin)?);
         let parsed = Origin::parse_trimmed(trimmed).map_err(|_| CorsRejectReason::InvalidOrigin)?;
         match self.allowed_origins {
@@ -1132,18 +1168,17 @@ impl<'a> CorsPolicy<'a> {
                 Ok((AccessControlAllowOrigin::Origin(parsed), true))
             }
             CorsAllowedOrigins::List(l) => {
-                ensure!(matches!(parsed, Origin::Tuple { .. }) && self.origin_list_contains(l, trimmed), CorsRejectReason::OriginNotAllowed);
+                ensure!(matches!(parsed, Origin::Tuple { .. }) && origin_contains(l, trimmed), CorsRejectReason::OriginNotAllowed);
                 Ok((AccessControlAllowOrigin::Origin(parsed), true))
             }
         }
     }
-    #[doc = "Evaluates an actual (non-preflight) CORS request given its `Origin` header value."]
     #[inline]
-    pub fn evaluate_actual<'b>(&self, origin: Option<&'b [u8]>) -> Result<CorsDecision<'b>, CorsRejectReason>
+    fn evaluate_actual_with<'b>(&self, origin: Option<&'b [u8]>, origin_contains: impl FnOnce(&[&[u8]], &[u8]) -> bool) -> Result<CorsDecision<'b>, CorsRejectReason>
     where
         'a: 'b,
     {
-        let (allow_origin, vary_origin) = self.resolve_origin(origin)?;
+        let (allow_origin, vary_origin) = self.resolve_origin_with(origin, origin_contains)?;
         Ok(CorsDecision {
             allow_origin,
             allow_credentials: self.allow_credentials,
@@ -1157,13 +1192,14 @@ impl<'a> CorsPolicy<'a> {
             vary_request_headers: false,
         })
     }
-    #[doc = "Evaluates a CORS `OPTIONS` preflight request given its `Origin`, `Access-Control-Request-Method`, and optional `Access-Control-Request-Headers`."]
     #[inline]
-    pub fn evaluate_preflight<'b>(&self, origin: Option<&'b [u8]>, req_method: Option<&'b [u8]>, req_headers: Option<&'b [u8]>) -> Result<CorsDecision<'b>, CorsRejectReason>
+    fn evaluate_preflight_with<'b>(
+        &self, origin: Option<&'b [u8]>, req_method: Option<&'b [u8]>, req_headers: Option<&'b [u8]>, origin_contains: impl FnOnce(&[&[u8]], &[u8]) -> bool, mut custom_allowed: impl FnMut(&[u8]) -> bool,
+    ) -> Result<CorsDecision<'b>, CorsRejectReason>
     where
         'a: 'b,
     {
-        let (allow_origin, vary_origin) = self.resolve_origin(origin)?;
+        let (allow_origin, vary_origin) = self.resolve_origin_with(origin, origin_contains)?;
         let method = CorsMethod::parse(req_method.ok_or(CorsRejectReason::MissingRequestMethod)?).map_err(|_| CorsRejectReason::InvalidRequestMethod)?;
         ensure!(self.allowed_methods.contains(method), CorsRejectReason::MethodNotAllowed);
         let emit_any_header = self.allow_any_header && !self.allow_credentials;
@@ -1176,7 +1212,7 @@ impl<'a> CorsPolicy<'a> {
                     known.insert(kh);
                 } else {
                     ensure!(is_tchar(tok) && tok != b"*", CorsError::InvalidHeaderName);
-                    if !emit_any_header && !custom_denied && (!self.allowed_has_custom || !self.custom_header_allowed(tok)) {
+                    if !emit_any_header && !custom_denied && (!self.allowed_has_custom || !custom_allowed(tok)) {
                         custom_denied = true;
                     }
                 }
@@ -1211,5 +1247,58 @@ impl<'a> CorsPolicy<'a> {
             vary_request_method: true,
             vary_request_headers: true,
         })
+    }
+    #[doc = "Evaluates an actual (non-preflight) CORS request given its `Origin` header value."]
+    #[inline]
+    pub fn evaluate_actual<'b>(&self, origin: Option<&'b [u8]>) -> Result<CorsDecision<'b>, CorsRejectReason>
+    where
+        'a: 'b,
+    {
+        self.evaluate_actual_with(origin, |l, t| self.origin_list_contains(l, t))
+    }
+    #[doc = "Evaluates a CORS `OPTIONS` preflight request given its `Origin`, `Access-Control-Request-Method`, and optional `Access-Control-Request-Headers`."]
+    #[inline]
+    pub fn evaluate_preflight<'b>(&self, origin: Option<&'b [u8]>, req_method: Option<&'b [u8]>, req_headers: Option<&'b [u8]>) -> Result<CorsDecision<'b>, CorsRejectReason>
+    where
+        'a: 'b,
+    {
+        self.evaluate_preflight_with(origin, req_method, req_headers, |l, t| self.origin_list_contains(l, t), |h| self.custom_header_allowed(h))
+    }
+}
+impl<'a> CompiledCorsPolicy<'a> {
+    #[doc = "Returns a reference to the underlying [`CorsPolicy`]."]
+    #[inline(always)]
+    pub const fn policy(&self) -> &CorsPolicy<'a> {
+        &self.policy
+    }
+    #[inline]
+    fn origin_list_contains(&self, list: &[&[u8]], trimmed: &[u8]) -> bool {
+        if self.origin_indexed {
+            return CorsPolicy::probe_ci_table(&self.origin_index, list, trimmed, self.policy.origin_seed);
+        }
+        self.policy.origin_list_contains(list, trimmed)
+    }
+    #[inline]
+    fn custom_header_allowed(&self, h: &[u8]) -> bool {
+        if self.header_indexed {
+            return CorsPolicy::probe_ci_table(&self.header_index, self.policy.allowed_headers, h, self.policy.header_seed);
+        }
+        self.policy.custom_header_allowed(h)
+    }
+    #[doc = "Evaluates an actual (non-preflight) CORS request using the pre-compiled lookup tables."]
+    #[inline]
+    pub fn evaluate_actual<'b>(&self, origin: Option<&'b [u8]>) -> Result<CorsDecision<'b>, CorsRejectReason>
+    where
+        'a: 'b,
+    {
+        self.policy.evaluate_actual_with(origin, |l, t| self.origin_list_contains(l, t))
+    }
+    #[doc = "Evaluates a CORS `OPTIONS` preflight request using the pre-compiled lookup tables."]
+    #[inline]
+    pub fn evaluate_preflight<'b>(&self, origin: Option<&'b [u8]>, req_method: Option<&'b [u8]>, req_headers: Option<&'b [u8]>) -> Result<CorsDecision<'b>, CorsRejectReason>
+    where
+        'a: 'b,
+    {
+        self.policy.evaluate_preflight_with(origin, req_method, req_headers, |l, t| self.origin_list_contains(l, t), |h| self.custom_header_allowed(h))
     }
 }

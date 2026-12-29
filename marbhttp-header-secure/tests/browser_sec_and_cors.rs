@@ -323,3 +323,62 @@ fn uncovered_alloc_apis_and_header_map_retain_repeated_values() {
     map.retain(|name, val| if name.eq_ignore_ascii_case(b"host") { true } else { val.last().is_some_and(|&b| (b - b'0').is_multiple_of(2)) });
     assert_eq!((map.get(KnownHeader::Host), map.get_all(KnownHeader::SetCookie).count(), map.get_all(b"x-repeat").count(), map.keys_len(), map.len()), (Some(b"example.com".as_slice()), 128, 128, 3, 257));
 }
+
+#[test]
+fn cors_policy_size_cap_and_compiled_equivalence_no_std() {
+    use marbhttp_header_secure::cors::CompiledCorsPolicy;
+
+    assert!(core::mem::size_of::<CorsPolicy<'_>>() <= 200);
+
+    // Equivalence across Any, Exact, and small list (<= 4 origins)
+    let small_origins: [&[u8]; 3] = [b"https://a.example", b"https://b.example", b"https://c.example"];
+    let custom_hdrs: [&[u8]; 4] = [b"Content-Type", b"X-Trace-Id", b"X-Tenant", b"Authorization"];
+    let policies = [
+        CorsPolicy::new(CorsAllowedOrigins::Any).with_methods(CorsMethodMask::ALL_STANDARD).with_allow_any_header(true),
+        CorsPolicy::new(CorsAllowedOrigins::Exact(b"https://a.example")).with_credentials(true).with_headers(&custom_hdrs).with_max_age(600),
+        CorsPolicy::new(CorsAllowedOrigins::List(&small_origins)).with_headers(&custom_hdrs).with_seed(0xdead_beef_cafe_1234),
+    ];
+
+    let probe_origins: [Option<&[u8]>; 6] = [None, Some(b"null"), Some(b"https://a.example"), Some(b"HTTPS://B.EXAMPLE"), Some(b"https://evil.example"), Some(b"not-an-origin")];
+    let probe_methods: [Option<&[u8]>; 3] = [None, Some(b"GET"), Some(b"DELETE")];
+    let probe_hdrs: [Option<&[u8]>; 4] = [None, Some(b"content-type, x-trace-id"), Some(b"x-tenant, authorization"), Some(b"x-forbidden")];
+
+    for p in policies {
+        let compiled: CompiledCorsPolicy<'_> = p.compile();
+        assert_eq!(compiled.policy(), &p);
+        assert_eq!(compiled.clone(), compiled);
+        for &o in &probe_origins {
+            assert_eq!(p.evaluate_actual(o), compiled.evaluate_actual(o));
+            for &m in &probe_methods {
+                for &h in &probe_hdrs {
+                    assert_eq!(p.evaluate_preflight(o, m, h), compiled.evaluate_preflight(o, m, h));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn cors_policy_compiled_equivalence_large_and_oversized_lists() {
+    let origins_owned: Vec<Vec<u8>> = (0..210).map(|i| format!("https://app-{i}.example.com").into_bytes()).collect();
+    let origins_slices: Vec<&[u8]> = origins_owned.iter().map(Vec::as_slice).collect();
+    let hdrs_owned: Vec<Vec<u8>> = (0..40).map(|i| format!("X-Custom-{i}").into_bytes()).collect();
+    let mut hdrs_slices: Vec<&[u8]> = hdrs_owned.iter().map(Vec::as_slice).collect();
+    hdrs_slices.push(b"Content-Type");
+
+    // 5..=192 origins (hash-indexed in CompiledCorsPolicy) and >192 origins (Bloom fallback)
+    for count in [5usize, 64, 192, 210] {
+        let p = CorsPolicy::new(CorsAllowedOrigins::List(&origins_slices[..count])).with_methods(CorsMethodMask::ALL_STANDARD).with_headers(&hdrs_slices).with_seed(0x1234_5678_9abc_def0 ^ (count as u64));
+        let compiled = p.compile();
+        for probe in [b"https://app-0.example.com".as_slice(), b"HTTPS://APP-4.EXAMPLE.COM", b"https://app-63.example.com", b"https://app-191.example.com", b"https://app-209.example.com", b"https://app-999.example.com"]
+        {
+            assert_eq!(p.evaluate_actual(Some(probe)), compiled.evaluate_actual(Some(probe)));
+            assert_eq!(
+                p.evaluate_preflight(Some(probe), Some(b"PUT"), Some(b"content-type, x-custom-0, x-custom-39")),
+                compiled.evaluate_preflight(Some(probe), Some(b"PUT"), Some(b"content-type, x-custom-0, x-custom-39"))
+            );
+            assert_eq!(p.evaluate_preflight(Some(probe), Some(b"PUT"), Some(b"x-custom-99")), compiled.evaluate_preflight(Some(probe), Some(b"PUT"), Some(b"x-custom-99")));
+        }
+    }
+}
