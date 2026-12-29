@@ -648,3 +648,57 @@ fn simd_tier_parity_resume_64b_splits_and_pipelined() {
     let base = eval_base(eval_pipe);
     check_all_tiers(&base, "resume 64B splits and pipelined", eval_pipe);
 }
+
+#[test]
+fn simd_tier_parity_short_rest_targets_and_max_target() {
+    let valid_cases: &[(&[u8], &[u8])] = &[
+        (b"GET /api_v1/items HTTP/1.1\r\nHost: a.com\r\n\r\n", b"/api_v1/items"),
+        (b"GET /users?id=42&ok=1 HTTP/1.1\r\nHost: a.com\r\n\r\n", b"/users?id=42&ok=1"),
+        (b"GET /v1/orders/1234567 HTTP/1.1\r\nHost: a.com\r\n\r\n", b"/v1/orders/1234567"),
+        (b"GET /v1/resources/abc_def/items?page=2&lim=50 HTTP/1.1\r\nHost: a.co\r\n\r\n", b"/v1/resources/abc_def/items?page=2&lim=50"),
+        (b"POST /api/v2/user_profile_settings/update_item?x=1 HTTP/1.1\r\nHost: a.b\r\n\r\n", b"/api/v2/user_profile_settings/update_item?x=1"),
+    ];
+    let invalid_cases: &[&[u8]] = &[
+        b"GET //double/slash HTTP/1.1\r\nHost: a.com\r\n\r\n",
+        b"GET /with#fragment HTTP/1.1\r\nHost: a.com\r\n\r\n",
+        b"GET /ctl\x01bad HTTP/1.1\r\nHost: a.com\r\n\r\n",
+        b"GET /long_invalid_path_with#frag HTTP/1.1\r\nHost: a.com\r\n\r\n",
+    ];
+    let eval_short = || {
+        let mut results = Vec::new();
+        for &(raw, expected_path) in valid_cases {
+            assert!((32..=80).contains(&raw.len()), "len={}", raw.len());
+            let mut req = span::Request::default();
+            let n = span::parse_request(raw, &mut req).unwrap();
+            assert_eq!((n, req.path.as_slice(raw)), (raw.len(), expected_path));
+
+            let mut sreq = span::Request::default();
+            let SecureStatus::Complete(o) = span::parse_request_secure_default(raw, &mut sreq).unwrap() else {
+                panic!("expected complete");
+            };
+            assert_eq!((o.consumed, o.path.as_slice(raw)), (raw.len(), expected_path));
+
+            // Exact max_target boundary: plen == max_target succeeds, plen == max_target + 1 fails with TooLarge.
+            let cfg_exact = SecureConfig::new().with_max_target(expected_path.len());
+            let mut sreq_exact = span::Request::default();
+            assert!(matches!(span::parse_request_secure(raw, &mut sreq_exact, &cfg_exact), Ok(SecureStatus::Complete(co)) if co.path.as_slice(raw) == expected_path));
+            let cfg_tight = SecureConfig::new().with_max_target(expected_path.len() - 1);
+            let mut sreq_tight = span::Request::default();
+            assert_eq!(span::parse_request_secure(raw, &mut sreq_tight, &cfg_tight), Err(span::SecureError::TargetTooLarge));
+            results.push((n, o.header_count, expected_path.len()));
+        }
+        let mut inv_res = Vec::new();
+        for &raw in invalid_cases {
+            assert!((32..=80).contains(&raw.len()), "len={}", raw.len());
+            let mut req = span::Request::default();
+            let r_def = span::parse_request(raw, &mut req).map(|n| (n, req.path.len));
+            let mut sreq = span::Request::default();
+            let r_sec = span::parse_request_secure_default(raw, &mut sreq);
+            assert!(r_sec.is_err(), "expected secure error for {:?}", core::str::from_utf8(raw));
+            inv_res.push((r_def, r_sec.err()));
+        }
+        (results, inv_res)
+    };
+    let base = eval_base(eval_short);
+    check_all_tiers(&base, "short REST targets and max_target", eval_short);
+}

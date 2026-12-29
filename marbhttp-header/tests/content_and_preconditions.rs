@@ -182,6 +182,42 @@ mod content_negotiation {
         assert_eq!(al.negotiate(&[b"bl-latn"]), Some(b"bl-latn".as_slice()));
     }
     #[test]
+    fn media_params_slow_boundaries_and_duplicates() {
+        let mk_cand = |n: usize, extra: &str| {
+            let mut s = String::from("application/json");
+            for i in 0..n {
+                s.push_str(&format!("; p{i}=v{i}"));
+            }
+            s.push_str(extra);
+            s.into_bytes()
+        };
+        // 8 unique params (linear path, with duplicates before boundary)
+        let c8 = mk_cand(8, "; p0=dup; p7=dup7");
+        let acc8 = parse_accept(b"application/json; p7=v7; p0=v0; q=0.9").unwrap();
+        let acc8_dup = parse_accept(b"application/json; p0=dup; q=0.9").unwrap();
+        assert_eq!((acc8.quality(&c8), acc8_dup.quality(&c8)), (900, 0));
+
+        // 9 unique params (linear -> hash promotion boundary, with duplicates before & after)
+        let c9 = mk_cand(9, "; p0=dup0; p8=dup8");
+        let acc9 = parse_accept(b"application/json; p8=v8; p0=v0; p4=v4; q=0.8").unwrap();
+        let acc9_dup = parse_accept(b"application/json; p8=dup8; q=0.8").unwrap();
+        assert_eq!((acc9.quality(&c9), acc9_dup.quality(&c9)), (800, 0));
+
+        // 32 unique params (exact hash CAP, with duplicates of earlier keys)
+        let c32 = mk_cand(32, "; p0=dup0; p31=dup31");
+        let acc32 = parse_accept(b"application/json; p31=v31; p0=v0; p15=v15; q=0.7").unwrap();
+        let acc32_dup = parse_accept(b"application/json; p31=dup31; q=0.7").unwrap();
+        assert_eq!((acc32.quality(&c32), acc32_dup.quality(&c32)), (700, 0));
+
+        // 35 unique params (overflow beyond CAP=32, with duplicates before and after the 32-entry boundary)
+        let c35 = mk_cand(35, "; p0=dup0; p31=dup31; p32=dup32; p34=dup34");
+        let acc35_ok = parse_accept(b"application/json; p34=v34; p32=v32; p31=v31; p0=v0; q=0.6").unwrap();
+        let acc35_dup_pre = parse_accept(b"application/json; p0=dup0; q=0.6").unwrap();
+        let acc35_dup_post = parse_accept(b"application/json; p32=dup32; q=0.6").unwrap();
+        let acc35_miss = parse_accept(b"application/json; p35=v35; q=0.6").unwrap();
+        assert_eq!((acc35_ok.quality(&c35), acc35_dup_pre.quality(&c35), acc35_dup_post.quality(&c35), acc35_miss.quality(&c35)), (600, 0, 0, 0));
+    }
+    #[test]
     fn media_negotiate_large_offered_and_many_params() {
         let accept = parse_accept(b"text/plain;q=0.4, application/json;v=2;charset=utf-8;q=0.9, */*;q=0.1").unwrap();
         let offered: Vec<&[u8]> = (0..20).map(|i| if i == 18 { b"application/json; a=1; b=2; c=3; d=4; e=5; f=6; g=7; h=8; v=2; charset=utf-8".as_slice() } else { b"text/plain".as_slice() }).collect();

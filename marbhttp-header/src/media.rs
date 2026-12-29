@@ -771,7 +771,8 @@ fn match_params_slow(range_params: &[u8], cand_params: &[u8]) -> bool {
     const MASK: usize = TAB - 1;
     let mut entries = [const { MaybeUninit::<(&[u8], &[u8])>::uninit() }; CAP];
     let mut cn = 0usize;
-    for (ck, cv) in (MediaParamsIter { rest: cand_params }) {
+    let mut iter = MediaParamsIter { rest: cand_params };
+    for (ck, cv) in iter.by_ref() {
         // SAFETY: `entries[..cn]` was initialized by previous iterations.
         let cur = unsafe { crate::simd::assume_init_slice(&entries, cn) };
         if cur.iter().any(|&(ek, _)| eq_ci(ek, ck)) {
@@ -789,8 +790,20 @@ fn match_params_slow(range_params: &[u8], cand_params: &[u8]) -> bool {
         return (MediaParamsIter { rest: range_params }).all(|(k, v)| cur.iter().find(|&&(ck, _)| eq_ci(ck, k)).is_some_and(|&(_, ov)| param_val_eq(ov, v)));
     }
     let (mut tab, mut tail) = ([0u8; TAB], b"".as_slice());
-    cn = 0;
-    for (ck, cv) in (MediaParamsIter { rest: cand_params }) {
+    for (i, entry) in entries.iter().enumerate().take(cn) {
+        // SAFETY: `entries[..cn]` was initialized by the linear loop above.
+        let ek = unsafe { entry.assume_init().0 };
+        let mut s = hash_bytes_ci(ek) & MASK;
+        while tab[s] != 0 {
+            s = (s + 1) & MASK;
+        }
+        tab[s] = (i + 1) as u8;
+    }
+    loop {
+        let before = iter.rest;
+        let Some((ck, cv)) = iter.next() else {
+            break;
+        };
         let (mut s, mut exists) = (hash_bytes_ci(ck) & MASK, false);
         while tab[s] != 0 {
             // SAFETY: `tab[s] - 1 < cn` points to an initialized entry.
@@ -803,7 +816,7 @@ fn match_params_slow(range_params: &[u8], cand_params: &[u8]) -> bool {
         }
         if !exists {
             if cn == CAP {
-                tail = cand_params;
+                tail = before;
                 break;
             }
             entries[cn].write((ck, cv));
@@ -811,7 +824,7 @@ fn match_params_slow(range_params: &[u8], cand_params: &[u8]) -> bool {
             cn += 1;
         }
     }
-    // SAFETY: `entries[..cn]` was initialized by the loop above.
+    // SAFETY: `entries[..cn]` was initialized by the loops above.
     let init = unsafe { crate::simd::assume_init_slice(&entries, cn) };
     (MediaParamsIter { rest: range_params }).all(|(k, v)| {
         let mut s = hash_bytes_ci(k) & MASK;
