@@ -480,42 +480,30 @@ impl EncCache {
     }
 
     #[inline(always)]
-    fn slot_nl_vl(&self, sec: &EncSecSlot, len: usize) -> &[u64] {
+    fn slab_slice<'a, T>(&'a self, sec: &EncSecSlot, len: usize, mru: &'a [T; ENC_SEC_HDR_MAX], rest: impl FnOnce(&'a EncCacheRest) -> &'a [T]) -> &'a [T] {
         let sid = sec.slab_id as usize;
-        if sid == 0 {
-            &self.mru_nl_vl[..len]
-        } else if let Some(r) = self.arena.rest.as_deref() {
+        if sid != 0
+            && let Some(r) = self.arena.rest.as_deref()
+        {
             let base = (sid - 1) * ENC_SEC_HDR_MAX;
-            &r.nl_vl[base..base + len]
-        } else {
-            &self.mru_nl_vl[..len]
+            return &rest(r)[base..base + len];
         }
+        &mru[..len]
+    }
+
+    #[inline(always)]
+    fn slot_nl_vl(&self, sec: &EncSecSlot, len: usize) -> &[u64] {
+        self.slab_slice(sec, len, &self.mru_nl_vl, |r| &r.nl_vl)
     }
 
     #[inline(always)]
     fn slot_entries(&self, sec: &EncSecSlot, len: usize) -> &[EncHdrEntry] {
-        let sid = sec.slab_id as usize;
-        if sid == 0 {
-            &self.mru_entries[..len]
-        } else if let Some(r) = self.arena.rest.as_deref() {
-            let base = (sid - 1) * ENC_SEC_HDR_MAX;
-            &r.entries[base..base + len]
-        } else {
-            &self.mru_entries[..len]
-        }
+        self.slab_slice(sec, len, &self.mru_entries, |r| &r.entries)
     }
 
     #[inline(always)]
     fn slot_name_hashes(&self, sec: &EncSecSlot, len: usize) -> &[u64] {
-        let sid = sec.slab_id as usize;
-        if sid == 0 {
-            &self.mru_name_hashes[..len]
-        } else if let Some(r) = self.arena.rest.as_deref() {
-            let base = (sid - 1) * ENC_SEC_HDR_MAX;
-            &r.name_hashes[base..base + len]
-        } else {
-            &self.mru_name_hashes[..len]
-        }
+        self.slab_slice(sec, len, &self.mru_name_hashes, |r| &r.name_hashes)
     }
 
     #[inline(always)]
@@ -980,7 +968,6 @@ impl HpackEncoder {
             return EncHit::Miss;
         }
         let nl_vl = ec.slot_nl_vl(sec, n);
-        let entries = ec.slot_entries(sec, n);
         let buf = ec.slot_buf(sec);
         let Some(mut rest) = buf.get(..sec.wire_off as usize) else { return EncHit::Miss };
         let prefix_n = n - 1;
@@ -988,6 +975,7 @@ impl HpackEncoder {
             let (nl, vl) = (k.len(), v.len());
             if (((nl as u64) | ((vl as u64) << 16)) ^ (nv & 0xFFFF_FFFF)) != 0 {
                 let stored_nl = (nv & 0xFFFF) as usize;
+                let entries = ec.slot_entries(sec, n);
                 if nl != stored_nl || rest.len() < stored_nl || !eq_bytes_swar(&rest[..stored_nl], k) || entries[i].nwlen == 0 {
                     return EncHit::Miss;
                 }
@@ -999,6 +987,7 @@ impl HpackEncoder {
                 return EncHit::Miss;
             }
             if !eq_bytes_swar(&kv[nl..], v) {
+                let entries = ec.slot_entries(sec, n);
                 if entries[i].nwlen == 0 {
                     return EncHit::Miss;
                 }
@@ -1047,45 +1036,15 @@ impl HpackEncoder {
             return false;
         }
         let (buf, entries) = (ec.slot_buf(sec), ec.slot_entries(sec, sec.entry_len as usize));
-        if !skip_host && prefix.len() + hm.len() != entries.len() {
+        if (!skip_host && prefix.len() + hm.len() != entries.len()) || prefix.len() > entries.len() {
             return false;
         }
-        if prefix.len() > entries.len() {
-            return false;
-        }
-        for (&e, &(k, v)) in entries[..prefix.len()].iter().zip(prefix) {
-            if (e.flags & EHF_SENSITIVE) != 0 || !Self::eq_enc_entry(buf, e, k, v) {
-                return false;
-            }
-        }
-        let mut i = prefix.len();
-        if hm._all_custom_names_lowercase() {
-            for (k, v, known, sens) in hm._iter_outbound() {
-                if skip_host && known == Some(KnownHeader::Host) {
-                    continue;
-                }
-                let Some(&e) = entries.get(i) else { return false };
-                if ((e.flags & EHF_SENSITIVE) != 0) != sens || !Self::eq_enc_entry(buf, e, k, v) {
-                    return false;
-                }
-                i += 1;
-            }
-        } else {
-            for (k, v, known, sens) in hm._iter_outbound() {
-                if skip_host && known == Some(KnownHeader::Host) {
-                    continue;
-                }
-                if known.is_none() && has_ascii_upper(k) {
-                    return false;
-                }
-                let Some(&e) = entries.get(i) else { return false };
-                if ((e.flags & EHF_SENSITIVE) != 0) != sens || !Self::eq_enc_entry(buf, e, k, v) {
-                    return false;
-                }
-                i += 1;
-            }
-        }
-        i == entries.len()
+        let mut i = 0usize;
+        visit_lower_head(prefix, hm, skip_host, |k, v, sens| {
+            let Some(&e) = entries.get(i) else { return false };
+            i += 1;
+            ((e.flags & EHF_SENSITIVE) != 0) == sens && Self::eq_enc_entry(buf, e, k, v)
+        }) && i == entries.len()
     }
 
     #[inline]
@@ -1209,10 +1168,30 @@ impl HpackEncoder {
         mask
     }
 
+    #[inline(always)]
+    fn enc_entry_name_hash(k: &[u8], hflags: u8, hash_seed: u64) -> u64 {
+        if (hflags & EHF_DYN_NON_INS) == 0 || hash_seed == 0 {
+            0
+        } else if (hflags & EHF_PATH_NON_INS) != 0 {
+            static_name_hash(hash_seed, 4)
+        } else {
+            hash_bytes_wy::<false>(k, hash_seed)
+        }
+    }
+
     #[cold]
     fn finalize_enc_sec(
-        ec: &mut EncCache, (buf_off, entry_len): (usize, usize), wire: &[u8], wire_in_buf: bool, (dyn_gen, flags, meta): (u64, u8, u16), tail: (u64, u64, u16, u16, u8), (out_kind, out_meta): (u8, H2OutboundMeta),
+        ec: &mut EncCache, dynamic: &DynamicTable, (buf_off, entry_len): (usize, usize), wire: &[u8], wire_in_buf: bool, (dyn_gen, flags, meta): (u64, u8, u16), (out_kind, out_meta): (u8, H2OutboundMeta),
     ) {
+        let last = entry_len - 1;
+        let lh = ec.slot_entries(&ec.arena.mru, entry_len)[last];
+        let tail_nh = ec.slot_name_hashes(&ec.arena.mru, entry_len)[last];
+        let tail_mask = if (flags & 2) != 0 {
+            let (off, nl) = (buf_off + lh.kv_off as usize, lh.nlen as usize);
+            Self::compute_tail_dyn_val_mask(dynamic, &ec.arena.buf[off..off + nl], tail_nh, lh.flags)
+        } else {
+            0
+        };
         let wire_off = (ec.arena.buf.len() - buf_off) as u16;
         if wire_in_buf {
             ec.arena.buf.extend_from_slice(wire);
@@ -1225,7 +1204,7 @@ impl HpackEncoder {
         }
         (sec.buf_off, sec.buf_len, sec.entry_len) = (buf_off as u32, buf_len as u16, entry_len as u8);
         (sec.dyn_gen, sec.dyn_gen_mask, sec.tail_name_hash, sec.tail_dyn_val_mask, sec.wire_off, sec.wire_len, sec.meta, sec.tail_woff, sec.tail_val_start, sec.tail_hflags, sec.out_kind, sec.out_meta) =
-            (dyn_gen, if (flags & 2) != 0 { u64::MAX } else { 0 }, tail.0, tail.1, wire_off, wire.len() as u16, meta, tail.2, tail.3, tail.4, out_kind, out_meta);
+            (dyn_gen, if (flags & 2) != 0 { u64::MAX } else { 0 }, tail_nh, tail_mask, wire_off, wire.len() as u16, meta, lh.woff, lh.woff.saturating_add(lh.nwlen), lh.flags, out_kind, out_meta);
     }
 
     #[cold]
@@ -1247,27 +1226,13 @@ impl HpackEncoder {
         }
         let meta = (n as u16) | ((flags as u16) << 8);
         let (ec, wire_in_buf) = (Self::get_or_alloc_enc_cache(cache), wire.len() > ENC_WIRE_INLINE_MAX);
-        let need = kv_total + if wire_in_buf { wire.len() } else { 0 };
-        let buf_off = ec.alloc_mru_buf(need);
+        let buf_off = ec.alloc_mru_buf(kv_total + if wire_in_buf { wire.len() } else { 0 });
         let sid = ec.arena.mru.slab_id;
         for (i, &(k, v)) in headers.iter().enumerate() {
             let (woff, nwlen, hflags) = wmeta[i];
-            let nh = if (hflags & EHF_DYN_NON_INS) != 0 && hash_seed != 0 {
-                if (hflags & EHF_PATH_NON_INS) != 0 {
-                    static_name_hash(hash_seed, 4)
-                } else {
-                    hash_bytes_wy::<false>(k, hash_seed)
-                }
-            } else {
-                0
-            };
-            Self::push_sec_entry(ec, (sid, buf_off, i), k, v, (woff, nwlen, hflags), nh);
+            Self::push_sec_entry(ec, (sid, buf_off, i), k, v, (woff, nwlen, hflags), Self::enc_entry_name_hash(k, hflags, hash_seed));
         }
-        let last = n - 1;
-        let lh = ec.slot_entries(&ec.arena.mru, n)[last];
-        let tail_nh = ec.slot_name_hashes(&ec.arena.mru, n)[last];
-        let tail_mask = if (flags & 2) != 0 { Self::compute_tail_dyn_val_mask(dynamic, headers[last].0, tail_nh, lh.flags) } else { 0 };
-        Self::finalize_enc_sec(ec, (buf_off, n), wire, wire_in_buf, (dyn_gen, flags, meta), (tail_nh, tail_mask, lh.woff, lh.woff.saturating_add(lh.nwlen), lh.flags), out_info.unwrap_or((0, H2OutboundMeta::EMPTY)));
+        Self::finalize_enc_sec(ec, dynamic, (buf_off, n), wire, wire_in_buf, (dyn_gen, flags, meta), out_info.unwrap_or((0, H2OutboundMeta::EMPTY)));
     }
 
     #[cold]
@@ -1301,8 +1266,7 @@ impl HpackEncoder {
             return;
         }
         let (ec, wire_in_buf) = (Self::get_or_alloc_enc_cache(cache), wire.len() > ENC_WIRE_INLINE_MAX);
-        let need = kv_total + if wire_in_buf { wire.len() } else { 0 };
-        let buf_off = ec.alloc_mru_buf(need);
+        let buf_off = ec.alloc_mru_buf(kv_total + if wire_in_buf { wire.len() } else { 0 });
         let sid = ec.arena.mru.slab_id;
         let (mut n, mut any_sens) = (0usize, false);
         let _ = visit_lower_head(prefix, hm, skip_host, |k, v, sens| {
@@ -1311,29 +1275,11 @@ impl HpackEncoder {
             any_sens |= sens;
             let (woff, nwlen, hf) = wmeta[i];
             let hflags = hf | (u8::from(sens) * EHF_SENSITIVE);
-            let nh = if (hf & EHF_DYN_NON_INS) != 0 && hash_seed != 0 {
-                if (hf & EHF_PATH_NON_INS) != 0 {
-                    static_name_hash(hash_seed, 4)
-                } else {
-                    hash_bytes_wy::<false>(k, hash_seed)
-                }
-            } else {
-                0
-            };
-            Self::push_sec_entry(ec, (sid, buf_off, i), k, v, (woff, nwlen, hflags), nh);
+            Self::push_sec_entry(ec, (sid, buf_off, i), k, v, (woff, nwlen, hflags), Self::enc_entry_name_hash(k, hf, hash_seed));
             true
         });
         let meta = (n as u16) | ((flags as u16) << 8) | if any_sens { ENC_META_HAS_SENSITIVE } else { 0 };
-        let last = n - 1;
-        let lh = ec.slot_entries(&ec.arena.mru, n)[last];
-        let tail_nh = ec.slot_name_hashes(&ec.arena.mru, n)[last];
-        let tail_mask = if (flags & 2) != 0 {
-            let (off, nl) = (buf_off + lh.kv_off as usize, lh.nlen as usize);
-            Self::compute_tail_dyn_val_mask(dynamic, &ec.arena.buf[off..off + nl], tail_nh, lh.flags)
-        } else {
-            0
-        };
-        Self::finalize_enc_sec(ec, (buf_off, n), wire, wire_in_buf, (dyn_gen, flags, meta), (tail_nh, tail_mask, lh.woff, lh.woff.saturating_add(lh.nwlen), lh.flags), out_info);
+        Self::finalize_enc_sec(ec, dynamic, (buf_off, n), wire, wire_in_buf, (dyn_gen, flags, meta), out_info);
     }
 
     #[inline]
@@ -1406,48 +1352,10 @@ impl HpackEncoder {
         Some(OutboundCacheMatch::VariedVal { rank, idx, meta })
     }
 
-    #[inline(never)]
-    pub(crate) fn try_splice_varied_outbound(&mut self, rank: usize, idx: usize, headers: OutboundHeaders<'_>, dst: &mut [u8]) -> Option<(usize, Option<u32>, Option<u32>)> {
-        let (lk, lv, _) = outbound_header_at(headers, idx)?;
-        let flags = self.fast_flags;
-        let ec = self.enc_cache.as_deref_mut()?;
-        if rank > 0 {
-            ec.promote_to_mru(rank);
-        }
-        let sec = &ec.arena.mru;
-        let n = sec.entry_len as usize;
-        let entries = ec.slot_entries(sec, n);
-        let name_hashes = ec.slot_name_hashes(sec, n);
-        let wlen = sec.wire_len as usize;
-        let is_tail = idx + 1 == n;
-        let (woff, val_start, hflags, suf_start, nh, val_mask) = if is_tail {
-            (sec.tail_woff as usize, sec.tail_val_start as usize, sec.tail_hflags, wlen, sec.tail_name_hash, Some(sec.tail_dyn_val_mask))
-        } else {
-            let h = entries[idx];
-            (h.woff as usize, (h.woff as usize) + (h.nwlen as usize), h.flags, entries[idx + 1].woff as usize, name_hashes[idx], None)
-        };
-        let wire = ec.slot_wire(sec);
-        let mut sink = SliceSink::new(dst);
-        if flags <= 1 || (hflags & EHF_STATIC_NON_INS) != 0 {
-            sink.try_extend_from_slice(&wire[..val_start]).ok()?;
-            encode_hpack_str(lv, self.use_huffman, &mut sink).ok()?;
-            if suf_start < wlen {
-                sink.try_extend_from_slice(&wire[suf_start..wlen]).ok()?;
-            }
-            return Some((sink.len(), None, None));
-        }
-        if (hflags & EHF_DYN_NON_INS) == 0 || self.hash_seed == 0 {
-            return None;
-        }
-        let is_path = (hflags & EHF_PATH_NON_INS) != 0;
+    #[inline]
+    fn resolve_varied_dyn(&self, is_path: bool, nh: u64, val_mask: Option<u64>, (lk, lv): (&[u8], &[u8])) -> Option<(Option<usize>, Option<u32>, Option<u32>)> {
         if is_path && (lv == b"/" || eq_bytes_swar(lv, b"/index.html")) {
-            let sidx = if lv.len() == 1 { 4 } else { 5 };
-            sink.try_extend_from_slice(&wire[..woff]).ok()?;
-            emit_indexed(sidx, &mut sink).ok()?;
-            if suf_start < wlen {
-                sink.try_extend_from_slice(&wire[suf_start..wlen]).ok()?;
-            }
-            return Some((sink.len(), None, None));
+            return Some((Some(if lv.len() == 1 { 4 } else { 5 }), None, None));
         }
         let nh = if nh != 0 {
             nh
@@ -1458,30 +1366,57 @@ impl HpackEncoder {
         };
         let he64 = mix_val_hash(nh, lv);
         let fp = pack_exact_fp(he64, lk.len(), lv.len());
-        let may_hit = val_mask.is_none_or(|m| (m & (1u64 << ((he64 >> 58) as u32))) != 0);
-        if may_hit {
-            let buf = self.dynamic.arena.buffer();
-            let hit = Self::probe_dyn_index_in(&self.dynamic, &self.exact_slots.slots, buf, he64 as usize, fp, (if is_path { 4 } else { 0 }, lk, Some(lv)));
-            if let Some(didx) = hit {
-                sink.try_extend_from_slice(&wire[..woff]).ok()?;
-                emit_indexed(didx, &mut sink).ok()?;
-                if suf_start < wlen {
-                    sink.try_extend_from_slice(&wire[suf_start..wlen]).ok()?;
-                }
-                return Some((sink.len(), None, None));
-            }
+        if val_mask.is_none_or(|m| (m & (1u64 << ((he64 >> 58) as u32))) != 0)
+            && let Some(didx) = Self::probe_dyn_index_in(&self.dynamic, &self.exact_slots.slots, self.dynamic.arena.buffer(), he64 as usize, fp, (if is_path { 4 } else { 0 }, lk, Some(lv)))
+        {
+            return Some((Some(didx), None, None));
         }
         let cur_fp = if is_path { self.last_path_miss_fp } else { self.last_dyn_name_miss_fp };
         if fp != cur_fp {
-            sink.try_extend_from_slice(&wire[..val_start]).ok()?;
-            encode_hpack_str(lv, self.use_huffman, &mut sink).ok()?;
-            if suf_start < wlen {
-                sink.try_extend_from_slice(&wire[suf_start..wlen]).ok()?;
-            }
             let (dyn_fp, path_fp) = if is_path { (None, Some(fp)) } else { (Some(fp), None) };
-            return Some((sink.len(), dyn_fp, path_fp));
+            return Some((None, dyn_fp, path_fp));
         }
         None
+    }
+
+    #[inline(never)]
+    pub(crate) fn try_splice_varied_outbound(&mut self, rank: usize, idx: usize, headers: OutboundHeaders<'_>, dst: &mut [u8]) -> Option<(usize, Option<u32>, Option<u32>)> {
+        let (lk, lv, _) = outbound_header_at(headers, idx)?;
+        let flags = self.fast_flags;
+        let ec = self.enc_cache.as_deref_mut()?;
+        if rank > 0 {
+            ec.promote_to_mru(rank);
+        }
+        let sec = &ec.arena.mru;
+        let (n, wlen) = (sec.entry_len as usize, sec.wire_len as usize);
+        let (woff, val_start, hflags, suf_start, nh, val_mask) = if idx + 1 == n {
+            (sec.tail_woff as usize, sec.tail_val_start as usize, sec.tail_hflags, wlen, sec.tail_name_hash, Some(sec.tail_dyn_val_mask))
+        } else {
+            let entries = ec.slot_entries(sec, n);
+            let h = entries[idx];
+            (h.woff as usize, (h.woff as usize) + (h.nwlen as usize), h.flags, entries[idx + 1].woff as usize, ec.slot_name_hashes(sec, n)[idx], None)
+        };
+        let (indexed, dyn_fp, path_fp) = if flags <= 1 || (hflags & EHF_STATIC_NON_INS) != 0 {
+            (None, None, None)
+        } else if (hflags & EHF_DYN_NON_INS) != 0 && self.hash_seed != 0 {
+            self.resolve_varied_dyn((hflags & EHF_PATH_NON_INS) != 0, nh, val_mask, (lk, lv))?
+        } else {
+            return None;
+        };
+        let ec = self.enc_cache.as_deref()?;
+        let wire = ec.slot_wire(&ec.arena.mru);
+        let mut sink = SliceSink::new(dst);
+        if let Some(didx) = indexed {
+            sink.try_extend_from_slice(&wire[..woff]).ok()?;
+            emit_indexed(didx, &mut sink).ok()?;
+        } else {
+            sink.try_extend_from_slice(&wire[..val_start]).ok()?;
+            encode_hpack_str(lv, self.use_huffman, &mut sink).ok()?;
+        }
+        if suf_start < wlen {
+            sink.try_extend_from_slice(&wire[suf_start..wlen]).ok()?;
+        }
+        Some((sink.len(), dyn_fp, path_fp))
     }
 
     #[inline(always)]
@@ -2292,46 +2227,21 @@ impl HpackEncoder {
 
     #[inline(never)]
     fn try_emit_varied_dyn(&mut self, is_path: bool, (woff, val_start, suf_start, wlen, nh, val_mask): (usize, usize, usize, usize, u64, Option<u64>), (lk, lv): (&[u8], &[u8]), out: &mut Vec<u8>) -> bool {
-        let Self { dynamic, exact_slots, hash_seed, last_dyn_name_miss_fp, last_path_miss_fp, use_huffman, enc_cache, .. } = self;
-        let Some(ec) = enc_cache.as_deref() else { return false };
+        let Some((indexed, dyn_fp, path_fp)) = self.resolve_varied_dyn(is_path, nh, val_mask, (lk, lv)) else { return false };
+        self.commit_miss_fps(dyn_fp, path_fp);
+        let Some(ec) = self.enc_cache.as_deref() else { return false };
         let sec = &ec.arena.mru;
-        if is_path && (lv == b"/" || eq_bytes_swar(lv, b"/index.html")) {
-            let idx = if lv.len() == 1 { 4 } else { 5 };
+        if let Some(didx) = indexed {
             Self::emit_varied(ec, sec, woff, suf_start, wlen, out, |o| {
-                let _ = emit_indexed(idx, o);
+                let _ = emit_indexed(didx, o);
             });
-            return true;
-        }
-        let nh = if nh != 0 {
-            nh
-        } else if is_path {
-            static_name_hash(*hash_seed, 4)
         } else {
-            hash_bytes_wy::<false>(lk, *hash_seed)
-        };
-        let he64 = mix_val_hash(nh, lv);
-        let fp = pack_exact_fp(he64, lk.len(), lv.len());
-        let may_hit = val_mask.is_none_or(|m| (m & (1u64 << ((he64 >> 58) as u32))) != 0);
-        if may_hit {
-            let buf = dynamic.arena.buffer();
-            let hit = Self::probe_dyn_index_in(dynamic, &exact_slots.slots, buf, he64 as usize, fp, (if is_path { 4 } else { 0 }, lk, Some(lv)));
-            if let Some(didx) = hit {
-                Self::emit_varied(ec, sec, woff, suf_start, wlen, out, |o| {
-                    let _ = emit_indexed(didx, o);
-                });
-                return true;
-            }
-        }
-        let miss_fp = if is_path { last_path_miss_fp } else { last_dyn_name_miss_fp };
-        if fp != *miss_fp {
-            *miss_fp = fp;
-            let huff = *use_huffman;
+            let huff = self.use_huffman;
             Self::emit_varied(ec, sec, val_start, suf_start, wlen, out, |o| {
                 let _ = encode_hpack_str(lv, huff, o);
             });
-            return true;
         }
-        false
+        true
     }
 
     #[cold]
@@ -2371,11 +2281,11 @@ impl HpackEncoder {
         if let EncHit::VariedVal(k) = hit {
             let is_tail = k + 1 == n;
             let (lk, lv) = headers[k];
-            let entries = ec.slot_entries(sec, sec.entry_len as usize);
-            let name_hashes = ec.slot_name_hashes(sec, sec.entry_len as usize);
             let (woff, val_start, hflags, suf_start, nh, val_mask) = if is_tail {
                 (sec.tail_woff as usize, sec.tail_val_start as usize, sec.tail_hflags, wlen, sec.tail_name_hash, Some(sec.tail_dyn_val_mask))
             } else {
+                let entries = ec.slot_entries(sec, sec.entry_len as usize);
+                let name_hashes = ec.slot_name_hashes(sec, sec.entry_len as usize);
                 let h = entries[k];
                 (h.woff as usize, (h.woff as usize) + (h.nwlen as usize), h.flags, entries[k + 1].woff as usize, name_hashes[k], None)
             };
@@ -2434,7 +2344,7 @@ impl HpackEncoder {
     pub fn encode_into(&mut self, headers: &[(&[u8], &[u8])], out: &mut Vec<u8>) {
         let (flags, n) = (self.fast_flags, headers.len());
         if flags <= 2 && n.wrapping_sub(1) < ENC_SEC_HDR_MAX {
-            let Self { dyn_gen, enc_cache, use_huffman, .. } = self;
+            let Self { dyn_gen, enc_cache, use_huffman, last_dyn_name_miss_fp, .. } = self;
             if let Some(ec) = enc_cache.as_deref() {
                 let sec = &ec.arena.mru;
                 let want_meta = (n as u16) | ((flags as u16) << 8);
@@ -2445,10 +2355,25 @@ impl HpackEncoder {
                         return;
                     }
                     EncHit::VariedVal(_) | EncHit::VariedTail if !ec.has_other_tag(want_meta) => {
-                        if matches!(hit, EncHit::VariedVal(k) if k + 1 == n) && (flags <= 1 || (sec.tail_hflags & EHF_STATIC_NON_INS) != 0) {
-                            push_slot_wire_fast(ec, sec, sec.tail_val_start as usize, out);
-                            let _ = encode_hpack_str(headers[n - 1].1, *use_huffman, out);
-                            return;
+                        if matches!(hit, EncHit::VariedVal(k) if k + 1 == n) {
+                            let (lk, lv) = headers[n - 1];
+                            if flags <= 1 || (sec.tail_hflags & EHF_STATIC_NON_INS) != 0 {
+                                push_slot_wire_fast(ec, sec, sec.tail_val_start as usize, out);
+                                let _ = encode_hpack_str(lv, *use_huffman, out);
+                                return;
+                            }
+                            if (sec.tail_hflags & (EHF_DYN_NON_INS | EHF_PATH_NON_INS)) == EHF_DYN_NON_INS && sec.tail_name_hash != 0 {
+                                let he64 = mix_val_hash(sec.tail_name_hash, lv);
+                                if (sec.tail_dyn_val_mask & (1u64 << ((he64 >> 58) as u32))) == 0 {
+                                    let fp = pack_exact_fp(he64, lk.len(), lv.len());
+                                    if fp != *last_dyn_name_miss_fp {
+                                        *last_dyn_name_miss_fp = fp;
+                                        push_slot_wire_fast(ec, sec, sec.tail_val_start as usize, out);
+                                        let _ = encode_hpack_str(lv, *use_huffman, out);
+                                        return;
+                                    }
+                                }
+                            }
                         }
                         self.encode_into_varied_hit(0, headers, hit, out);
                         return;

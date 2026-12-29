@@ -259,6 +259,14 @@ pub fn owned_req(method: &str, auth: &str, path: &str, extra: impl IntoIterator<
     v
 }
 
+pub fn as_pairs(owned: &[(String, String)]) -> Vec<(&[u8], &[u8])> {
+    owned.iter().map(|(k, v)| (k.as_bytes(), v.as_bytes())).collect()
+}
+
+pub fn as_mode_pairs(owned: &[(String, String, IndexingMode)]) -> Vec<(&[u8], &[u8], IndexingMode)> {
+    owned.iter().map(|(k, v, m)| (k.as_bytes(), v.as_bytes(), *m)).collect()
+}
+
 pub fn check_sink(cap: usize, f: impl FnOnce(&mut SliceSink<'_>) -> Result<usize, H2Error>, exp: Result<usize, H2Error>) {
     let mut buf = vec![0xA5u8; cap];
     let mut sink = SliceSink::new(&mut buf);

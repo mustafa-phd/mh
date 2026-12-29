@@ -1423,11 +1423,15 @@ fn data_frame_budget_default_custom_disabled_replenish_and_bdp() {
         (ErrorCode::EnhanceYourCalm, ErrorScope::Connection, true)
     );
 
+    let open_post = |budget: Option<u32>, path: &[u8]| {
+        let mut s = H2Connection::new(H2Config::new().with_data_frame_budget(budget));
+        s.feed_frame(&req_frame(1, b"POST", path, false)).unwrap();
+        s
+    };
+
     // 1. Default ceiling: (65_535 / 2).max(25_600) = 32_767; 1-byte non-final DATA charges 63 each
     // 520 * 63 = 32_760 <= 32_767; 521st frame -> 32_823 > 32_767
-    let (mut srv_def, mut out) = (srv(), Vec::new());
-    srv_def.feed_frame(&req_frame(1, b"POST", b"/flood", false)).unwrap();
-    let one_byte = data_f(1, false, b"a");
+    let (mut srv_def, mut out, one_byte) = (open_post(None, b"/flood"), Vec::new(), data_f(1, false, b"a"));
     for _ in 0..520 {
         srv_def.feed_frame(&one_byte).unwrap();
     }
@@ -1436,8 +1440,7 @@ fn data_frame_budget_default_custom_disabled_replenish_and_bdp() {
     assert_eq!(collect_frames(&out), vec![Frame::GoAway { last_stream_id: 1, error_code: ErrorCode::EnhanceYourCalm, debug_data: b"too_many_data_frames" }]);
 
     // 2. Padded 1-byte non-final DATA still charges 64 - 1 = 63 (unpadded payload length)
-    let mut srv_pad = H2Connection::new(H2Config::new().with_data_frame_budget(Some(200)));
-    srv_pad.feed_frame(&req_frame(1, b"POST", b"/pad-flood", false)).unwrap();
+    let mut srv_pad = open_post(Some(200), b"/pad-flood");
     let padded_1b = enc_frame(&Frame::Data { stream_id: 1, end_stream: false, data: b"x", pad_len: 100 });
     for _ in 0..3 {
         srv_pad.feed_frame(&padded_1b).unwrap();
@@ -1445,13 +1448,10 @@ fn data_frame_budget_default_custom_disabled_replenish_and_bdp() {
     assert_eq!(srv_pad.feed_frame(&padded_1b), Err(H2Error::DataFrameBudgetExceeded));
 
     // 3. Final 1-byte DATA (end_stream = true) is exempt
-    let mut srv_end = H2Connection::new(H2Config::new().with_data_frame_budget(Some(10)));
-    srv_end.feed_frame(&req_frame(1, b"POST", b"/end", false)).unwrap();
-    assert!(srv_end.feed_frame(&data_f(1, true, b"x")).is_ok());
+    assert!(open_post(Some(10), b"/end").feed_frame(&data_f(1, true, b"x")).is_ok());
 
     // 4. 10,000 consecutive 1-byte non-final DATA frames succeed when calling release_capacity after each
-    let (mut srv_rel, mut wu_out) = (srv(), Vec::new());
-    srv_rel.feed_frame(&req_frame(1, b"POST", b"/stream", false)).unwrap();
+    let (mut srv_rel, mut wu_out) = (open_post(None, b"/stream"), Vec::new());
     for _ in 0..10_000 {
         srv_rel.feed_frame(&one_byte).unwrap();
         wu_out.clear();
@@ -1459,8 +1459,7 @@ fn data_frame_budget_default_custom_disabled_replenish_and_bdp() {
     }
 
     // 5. Replenishment via large DATA (>= 64 B), replenish_recv_window(0, ...), and send_window_update(0, ...)
-    let mut srv_rep = H2Connection::new(H2Config::new().with_data_frame_budget(Some(200)));
-    srv_rep.feed_frame(&req_frame(1, b"POST", b"/rep", false)).unwrap();
+    let mut srv_rep = open_post(Some(200), b"/rep");
     for _ in 0..3 {
         srv_rep.feed_frame(&one_byte).unwrap();
     }
@@ -1475,8 +1474,7 @@ fn data_frame_budget_default_custom_disabled_replenish_and_bdp() {
     srv_rep.feed_frame(&one_byte).unwrap();
 
     // 6. Disabled via Some(0)
-    let mut srv_dis = H2Connection::new(H2Config::new().with_data_frame_budget(Some(0)));
-    srv_dis.feed_frame(&req_frame(1, b"POST", b"/dis", false)).unwrap();
+    let mut srv_dis = open_post(Some(0), b"/dis");
     for _ in 0..2_000 {
         srv_dis.feed_frame(&one_byte).unwrap();
     }
@@ -1494,14 +1492,18 @@ fn data_frame_budget_default_custom_disabled_replenish_and_bdp() {
 #[test]
 fn outbound_padding_policy_normalization_flow_control_and_roundtrip() {
     assert_eq!(H2PaddingPolicy::default(), H2PaddingPolicy::Disabled);
-    assert_eq!(H2PaddingPolicy::Fixed(0).normalize(), H2PaddingPolicy::Disabled);
-    assert_eq!(H2PaddingPolicy::Fixed(17).normalize(), H2PaddingPolicy::Fixed(17));
-    assert_eq!(H2PaddingPolicy::BlockAlign(0).normalize(), H2PaddingPolicy::Disabled);
-    assert_eq!(H2PaddingPolicy::BlockAlign(1).normalize(), H2PaddingPolicy::Disabled);
-    assert_eq!(H2PaddingPolicy::BlockAlign(200).normalize(), H2PaddingPolicy::BlockAlign(128));
-    assert_eq!(H2PaddingPolicy::RandomRange { min: 0, max: 0 }.normalize(), H2PaddingPolicy::Disabled);
-    assert_eq!(H2PaddingPolicy::RandomRange { min: 10, max: 10 }.normalize(), H2PaddingPolicy::Fixed(10));
-    assert_eq!(H2PaddingPolicy::RandomRange { min: 20, max: 5 }.normalize(), H2PaddingPolicy::RandomRange { min: 5, max: 20 });
+    for (policy, expected) in [
+        (H2PaddingPolicy::Fixed(0), H2PaddingPolicy::Disabled),
+        (H2PaddingPolicy::Fixed(17), H2PaddingPolicy::Fixed(17)),
+        (H2PaddingPolicy::BlockAlign(0), H2PaddingPolicy::Disabled),
+        (H2PaddingPolicy::BlockAlign(1), H2PaddingPolicy::Disabled),
+        (H2PaddingPolicy::BlockAlign(200), H2PaddingPolicy::BlockAlign(128)),
+        (H2PaddingPolicy::RandomRange { min: 0, max: 0 }, H2PaddingPolicy::Disabled),
+        (H2PaddingPolicy::RandomRange { min: 10, max: 10 }, H2PaddingPolicy::Fixed(10)),
+        (H2PaddingPolicy::RandomRange { min: 20, max: 5 }, H2PaddingPolicy::RandomRange { min: 5, max: 20 }),
+    ] {
+        assert_eq!(policy.normalize(), expected);
+    }
 
     // Round-trip Fixed, BlockAlign, and RandomRange across HEADERS (request/1xx/response/trailers/CONTINUATION), PUSH_PROMISE, and DATA
     for policy in [H2PaddingPolicy::Fixed(13), H2PaddingPolicy::BlockAlign(32), H2PaddingPolicy::RandomRange { min: 4, max: 28 }] {

@@ -1,6 +1,6 @@
 //! Consolidated HPACK, Huffman, dynamic-table, and header validation regression tests.
 
-use super::common::{assert_sink_too_small, cli_srv, enc_dec_sc, enc_headers, get4, get5, hdr_f, owned_req, post5, rt_decode, send_req_feed, set_f, srv};
+use super::common::{as_mode_pairs, as_pairs, assert_sink_too_small, cli_srv, enc_dec_sc, enc_headers, get4, get5, hdr_f, owned_req, post5, rt_decode, send_req_feed, set_f, srv};
 use marbhttp_h2::{
     encode_int, huffman_encode_into, validate_h2_request, validate_h2_trailers, ByteSink, DynamicTable, H2Config, H2Connection, H2Error, H2Event, HeaderBlockScratch, HpackDecoder, HpackEncoder, IndexingMode,
     RequestHead, RequestMethod, ResponseHead, Setting, SettingId, SliceSink, StreamPriority,
@@ -1276,66 +1276,42 @@ fn hpack_opt1_wide_32_headers_large_blocks_ni_and_varied_replay() {
                 v
             };
 
-            // Warm exact template (total headers, >512 decoded bytes)
-            let base = build_wide("/v1/wide/base-0000", "tail-seed-0000");
-            let base_refs: Vec<(&[u8], &[u8], IndexingMode)> = base.iter().map(|(k, v, m)| (k.as_bytes(), v.as_bytes(), *m)).collect();
-            let mut base_wire = Vec::new();
-            for round in 0..4u32 {
-                base_wire.clear();
-                enc.encode_headers_with_modes(&base_refs, &mut base_wire);
-                dec.decode_into(&base_wire, &mut sc, 65_536).unwrap();
-                let head = validate_h2_request(&sc, &sec).unwrap();
-                assert_eq!((head.header_count, head.path(&sc)), (total, Some(b"/v1/wide/base-0000".as_slice())));
+            let check_ni = |sc: &HeaderBlockScratch| {
                 for i in 0..total {
-                    let expect_ni = i == 24 || i == 27 || i == 31;
-                    assert_eq!(sc.is_never_indexed(i), expect_ni, "total={total} idx={i} round={round} huff={use_huff}");
+                    assert_eq!(sc.is_never_indexed(i), i == 24 || i == 27 || i == 31, "total={total} idx={i} huff={use_huff}");
                 }
-                let sid = round * 2 + 1;
-                let (H2Event::RequestHeaders { stream_id, head: ch, end_stream: true }, _) = srv.feed_frame(&hdr_f(sid, true, true, &base_wire)).unwrap() else {
-                    panic!("expected RequestHeaders");
-                };
-                assert_eq!((stream_id, ch.header_count, ch.path(srv.header_scratch())), (sid, total, Some(b"/v1/wide/base-0000".as_slice())));
-                for i in 0..total {
-                    let expect_ni = i == 24 || i == 27 || i == 31;
-                    assert_eq!(srv.header_scratch().is_never_indexed(i), expect_ni);
-                }
-            }
-
-            // Mid-block varied :path and varied tail on >512B 17/25/32-header blocks
-            for j in 0..6u32 {
-                let p = format!("/v1/wide/item-{j:04}?page={j}&expanded=true");
-                let varied_path = build_wide(&p, "tail-seed-0000");
-                let refs: Vec<(&[u8], &[u8], IndexingMode)> = varied_path.iter().map(|(k, v, m)| (k.as_bytes(), v.as_bytes(), *m)).collect();
+            };
+            let mut verify_wide = |path: &str, tail_val: &str, sid: u32| {
+                let owned = build_wide(path, tail_val);
+                let refs = as_mode_pairs(&owned);
                 let mut w = Vec::new();
                 enc.encode_headers_with_modes(&refs, &mut w);
                 dec.decode_into(&w, &mut sc, 65_536).unwrap();
                 let head = validate_h2_request(&sc, &sec).unwrap();
-                assert_eq!((head.header_count, head.path(&sc), sc.get(total - 1)), (total, Some(p.as_bytes()), Some((b"x-tail-id".as_slice(), b"tail-seed-0000".as_slice()))));
-                for i in 0..total {
-                    assert_eq!(sc.is_never_indexed(i), i == 24 || i == 27 || i == 31);
-                }
-                let sid = 21 + j * 4;
-                let (H2Event::RequestHeaders { head: ch, .. }, _) = srv.feed_frame(&hdr_f(sid, true, true, &w)).unwrap() else { panic!() };
-                assert_eq!((ch.header_count, ch.path(srv.header_scratch())), (total, Some(p.as_bytes())));
+                assert_eq!((head.header_count, head.path(&sc), sc.get(total - 1)), (total, Some(path.as_bytes()), Some((b"x-tail-id".as_slice(), tail_val.as_bytes()))));
+                check_ni(&sc);
+                let (H2Event::RequestHeaders { stream_id, head: ch, end_stream: true }, _) = srv.feed_frame(&hdr_f(sid, true, true, &w)).unwrap() else {
+                    panic!("expected RequestHeaders");
+                };
+                assert_eq!((stream_id, ch.header_count, ch.path(srv.header_scratch()), srv.header_scratch().get(total - 1)), (sid, total, Some(path.as_bytes()), Some((b"x-tail-id".as_slice(), tail_val.as_bytes()))));
+                check_ni(srv.header_scratch());
+            };
 
-                let t = format!("tail-varied-{j:06}-abcdef");
-                let varied_tail = build_wide("/v1/wide/base-0000", &t);
-                let trefs: Vec<(&[u8], &[u8], IndexingMode)> = varied_tail.iter().map(|(k, v, m)| (k.as_bytes(), v.as_bytes(), *m)).collect();
-                w.clear();
-                enc.encode_headers_with_modes(&trefs, &mut w);
-                dec.decode_into(&w, &mut sc, 65_536).unwrap();
-                let head_t = validate_h2_request(&sc, &sec).unwrap();
-                assert_eq!((head_t.header_count, sc.get(total - 1)), (total, Some((b"x-tail-id".as_slice(), t.as_bytes()))));
-                let sid_t = 23 + j * 4;
-                let (H2Event::RequestHeaders { head: cht, .. }, _) = srv.feed_frame(&hdr_f(sid_t, true, true, &w)).unwrap() else { panic!() };
-                assert_eq!((cht.header_count, srv.header_scratch().get(total - 1)), (total, Some((b"x-tail-id".as_slice(), t.as_bytes()))));
+            // Warm exact template (total headers, >512 decoded bytes)
+            for round in 0..4u32 {
+                verify_wide("/v1/wide/base-0000", "tail-seed-0000", round * 2 + 1);
+            }
+
+            // Mid-block varied :path and varied tail on >512B 17/25/32-header blocks
+            for j in 0..6u32 {
+                verify_wide(&format!("/v1/wide/item-{j:04}?page={j}&expanded=true"), "tail-seed-0000", 21 + j * 4);
+                verify_wide("/v1/wide/base-0000", &format!("tail-varied-{j:06}-abcdef"), 23 + j * 4);
             }
 
             // Invalid varied :path must still be rejected on 17/25/32-header blocks
             let bad_path = build_wide("//invalid-double-slash", "tail-seed-0000");
-            let bad_refs: Vec<(&[u8], &[u8], IndexingMode)> = bad_path.iter().map(|(k, v, m)| (k.as_bytes(), v.as_bytes(), *m)).collect();
             let mut bad_w = Vec::new();
-            enc.encode_headers_with_modes(&bad_refs, &mut bad_w);
+            enc.encode_headers_with_modes(&as_mode_pairs(&bad_path), &mut bad_w);
             dec.decode_into(&bad_w, &mut sc, 65_536).unwrap();
             assert_eq!(validate_h2_request(&sc, &sec), Err(H2Error::HeaderSecurity(SecureError::MalformedRequestTarget)));
         }
@@ -1395,30 +1371,23 @@ fn hpack_opt2_enc_cache_header_map_outbound_varied_and_1024b_stack() {
     for hdr_count in [8usize, 16, 24] {
         let (mut cli, mut srv) = (H2Connection::new_client(cfg), H2Connection::new(cfg));
         let extra: Vec<(String, String)> = (4..hdr_count).map(|i| (format!("x-out-hdr-{i:02}"), format!("outbound-val-{i:02}-0123456789abcdef0123456789"))).collect();
-        let build_slice = |path: &str| -> Vec<(String, String)> {
-            let mut v = vec![(":method".into(), "GET".into()), (":scheme".into(), "https".into()), (":authority".into(), "out.example.com".into()), (":path".into(), path.into())];
-            v.extend(extra.iter().cloned());
-            v
-        };
+        let build_slice = |path: &str| owned_req("GET", "out.example.com", path, extra.iter().cloned());
         for round in 0..8u32 {
             let p = if round < 3 { "/v1/seed/path".to_string() } else { format!("/v1/orders/{round:04}/items?limit=50") };
             let owned = build_slice(&p);
-            let refs: Vec<(&[u8], &[u8])> = owned.iter().map(|(k, v)| (k.as_bytes(), v.as_bytes())).collect();
-            let (_, head, _) = send_req_feed(&mut cli, &mut srv, &refs, true);
+            let (_, head, _) = send_req_feed(&mut cli, &mut srv, &as_pairs(&owned), true);
             assert_eq!((head.header_count, head.path(srv.header_scratch())), (hdr_count, Some(p.as_bytes())));
         }
 
         // Invalid varied :path must be rejected without corrupting connection state
         let bad_owned = build_slice("//bad-double-slash");
-        let bad_refs: Vec<(&[u8], &[u8])> = bad_owned.iter().map(|(k, v)| (k.as_bytes(), v.as_bytes())).collect();
         let mut out = Vec::new();
-        assert_eq!(cli.send_request(&bad_refs, true, &mut out), Err(H2Error::HeaderSecurity(SecureError::MalformedRequestTarget)));
+        assert_eq!(cli.send_request(&as_pairs(&bad_owned), true, &mut out), Err(H2Error::HeaderSecurity(SecureError::MalformedRequestTarget)));
         assert!(out.is_empty());
 
         // Subsequent valid varied :path still succeeds cleanly
         let ok_owned = build_slice("/v1/orders/after-err");
-        let ok_refs: Vec<(&[u8], &[u8])> = ok_owned.iter().map(|(k, v)| (k.as_bytes(), v.as_bytes())).collect();
-        let (_, head, _) = send_req_feed(&mut cli, &mut srv, &ok_refs, true);
+        let (_, head, _) = send_req_feed(&mut cli, &mut srv, &as_pairs(&ok_owned), true);
         assert_eq!((head.header_count, head.path(srv.header_scratch())), (hdr_count, Some(b"/v1/orders/after-err".as_slice())));
 
         // send_request_head with lowercase and title-case HeaderMaps + varied :path
@@ -1501,13 +1470,9 @@ fn hpack_opt4_connection_size_and_heap_direct_cache_invariants() {
 #[test]
 fn decode_loop_slow_clears_scratch_on_error() {
     let mut enc = HpackEncoder::new(0);
-    let mut prefix_hdrs: Vec<(String, String)> = vec![(":method".into(), "GET".into()), (":scheme".into(), "https".into()), (":authority".into(), "slow-err.example".into()), (":path".into(), "/slow".into())];
-    for i in 0..18u8 {
-        prefix_hdrs.push((format!("x-h-{i:02}"), format!("val-{i:02}")));
-    }
-    let prefix_refs: Vec<(&[u8], &[u8])> = prefix_hdrs.iter().map(|(k, v)| (k.as_bytes(), v.as_bytes())).collect();
+    let prefix_hdrs = owned_req("GET", "slow-err.example", "/slow", (0..18u8).map(|i| (format!("x-h-{i:02}"), format!("val-{i:02}"))));
     let mut base_wire = Vec::new();
-    enc.encode_into(&prefix_refs, &mut base_wire);
+    enc.encode_into(&as_pairs(&prefix_hdrs), &mut base_wire);
 
     let (mut dec, mut sc) = (HpackDecoder::default(), HeaderBlockScratch::new());
     dec.decode_into(&base_wire, &mut sc, 65_536).unwrap();
@@ -1624,7 +1589,7 @@ fn hpack_flat_arena_compaction_wraparound_eviction_and_reset_hygiene() {
                 owned.push((format!("x-extra-{tpl:02}-{j}"), format!("long-arena-value-{tpl:02}-{j}-abcdefghijklmnopqrstuvwxyz0123456789")));
             }
         }
-        let refs: Vec<(&[u8], &[u8])> = owned.iter().map(|(k, v)| (k.as_bytes(), v.as_bytes())).collect();
+        let refs = as_pairs(&owned);
         for _ in 0..3 {
             rt_decode(&mut enc, &mut dec, &mut sc, &refs);
             assert_scratch_eq(&sc, &refs);
@@ -1641,11 +1606,9 @@ fn hpack_flat_arena_compaction_wraparound_eviction_and_reset_hygiene() {
         let path = format!("/v2/replay/{tpl:02}");
         let mut owned = owned_req("GET", &auth, &path, [(format!("x-r-{tpl:02}"), format!("val-{tpl:02}-0123456789abcdef"))]);
         if tpl % 2 == 0 {
-            for j in 0..5usize {
-                owned.push((format!("x-pad-{tpl:02}-{j}"), format!("pad-arena-wire-{tpl:02}-{j}-abcdefghijklmnopqrstuvwxyz")));
-            }
+            owned.extend((0..5usize).map(|j| (format!("x-pad-{tpl:02}-{j}"), format!("pad-arena-wire-{tpl:02}-{j}-abcdefghijklmnopqrstuvwxyz"))));
         }
-        let refs: Vec<(&[u8], &[u8])> = owned.iter().map(|(k, v)| (k.as_bytes(), v.as_bytes())).collect();
+        let refs = as_pairs(&owned);
         let mut wire = Vec::new();
         enc_nod.encode_into(&refs, &mut wire);
         for _ in 0..2 {
@@ -1657,13 +1620,18 @@ fn hpack_flat_arena_compaction_wraparound_eviction_and_reset_hygiene() {
         }
     }
 
+    let check_cached = |dec: &mut HpackDecoder, sc: &mut HeaderBlockScratch, validate: bool| {
+        for (wire, owned) in &cached_wires {
+            let refs = as_pairs(owned);
+            dec.decode_into(wire, sc, 65_536).unwrap();
+            assert_scratch_eq(sc, &refs);
+            if validate {
+                assert!(validate_h2_request(sc, &sec).is_ok());
+            }
+        }
+    };
     // Re-decode the most recent 8 cached templates directly after arena compaction.
-    for (wire, owned) in &cached_wires {
-        let refs: Vec<(&[u8], &[u8])> = owned.iter().map(|(k, v)| (k.as_bytes(), v.as_bytes())).collect();
-        dec.decode_into(wire, &mut sc, 65_536).unwrap();
-        assert_scratch_eq(&sc, &refs);
-        assert!(validate_h2_request(&sc, &sec).is_ok());
-    }
+    check_cached(&mut dec, &mut sc, true);
 
     // Error-path hygiene: invalid Huffman and HeaderListTooLarge must clear scratch and preserve warm flat-arena slots.
     let mut bad_huff = cached_wires[0].0.clone();
@@ -1674,11 +1642,7 @@ fn hpack_flat_arena_compaction_wraparound_eviction_and_reset_hygiene() {
     assert!(sc.is_empty());
 
     // Previously cached flat-arena slots remain valid and decodable after errors.
-    for (wire, owned) in &cached_wires {
-        let refs: Vec<(&[u8], &[u8])> = owned.iter().map(|(k, v)| (k.as_bytes(), v.as_bytes())).collect();
-        dec.decode_into(wire, &mut sc, 65_536).unwrap();
-        assert_scratch_eq(&sc, &refs);
-    }
+    check_cached(&mut dec, &mut sc, false);
 
     // Phase 3: Reset hygiene: protocol max table size change & Huffman toggle must reset arenas cleanly.
     dec.set_protocol_max_table_size(1024);
