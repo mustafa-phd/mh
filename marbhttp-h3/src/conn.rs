@@ -32,7 +32,6 @@ use crate::{
 };
 use alloc::{boxed::Box, vec::Vec};
 use marbhttp_header_secure::{
-    _swar::has_ascii_upper,
     binary_http::{as_dyn_sink, expected_response_body_len, IntSet, OutboundHeaderValidator, OutboundMode},
     is_forbidden_trailer_name, ByteSink, KnownHeader, SecureConfig, SecureError, SliceSink,
 };
@@ -2482,13 +2481,13 @@ impl H3Connection {
     pub(crate) fn try_encode_headers_cached_into_slice(
         &mut self, stream_id: u64, headers: &[(&[u8], &[u8])], (body_len, fin, track_prio, merge_prio): (usize, bool, bool, bool), dst: &mut [u8],
     ) -> Result<Option<usize>, H3Error> {
-        if !self.is_encoder_static_only() {
+        let Some(enc) = self.encoder.as_deref() else {
+            return Ok(None);
+        };
+        if !enc.is_static_only() {
             return Ok(None);
         }
         let (is_client_req, req_m, _) = self.prepare_outbound_ctx(stream_id, false, false)?;
-        let Some(enc) = self.encoder.as_deref_mut() else {
-            return Ok(None);
-        };
         if let Some((wire, checked)) = enc.try_encode_framed_static_cached_slice(headers, 0, |meta| {
             OutboundVal::check_cached_raw(meta, &self.config.header_security, self.peer_settings.max_field_section_size, req_m, headers.len(), (false, is_client_req, track_prio), (body_len, fin, true))
         })? {
@@ -2567,50 +2566,17 @@ impl H3Connection {
     #[inline(never)]
     fn encode_header_map_fast(
         &mut self, stream_id: u64, prefix: &[(&[u8], &[u8])], headers: &marbhttp_header_secure::HeaderMap, (skip_host, skip_protocol, body_len, fin): (bool, bool, usize, bool), out: &mut dyn ByteSink,
-        encoder_stream_out: Option<&mut dyn ByteSink>,
+        mut encoder_stream_out: Option<&mut dyn ByteSink>,
     ) -> OutboundHdrResult {
-        let all_lower = headers._all_custom_names_lowercase();
-        let mut stack_pairs: [(&[u8], &[u8]); crate::qpack_enc::ENC_SEC_HDR_MAX] = [(&[], &[]); crate::qpack_enc::ENC_SEC_HDR_MAX];
-        let mut lower_buf = [0u8; 256];
-        let mut lower_spans: [(u16, u16); crate::qpack_enc::ENC_SEC_HDR_MAX] = [(0, 0); crate::qpack_enc::ENC_SEC_HDR_MAX];
-        let (mut n, mut sens_mask, mut lower_len) = (prefix.len(), 0u32, 0usize);
-        stack_pairs[..n].copy_from_slice(prefix);
-        for (name, value, known, sensitive) in headers._iter_outbound() {
-            if should_skip_header_map_entry(skip_host, skip_protocol, name, known) {
-                continue;
-            }
-            if n >= crate::qpack_enc::ENC_SEC_HDR_MAX {
-                return self.encode_header_map_slow(stream_id, prefix, headers, (skip_host, skip_protocol, body_len, fin), out, encoder_stream_out);
-            }
-            if known.is_none() && !all_lower && has_ascii_upper(name) {
-                let end = lower_len.saturating_add(name.len());
-                if end > lower_buf.len() {
-                    return self.encode_header_map_slow(stream_id, prefix, headers, (skip_host, skip_protocol, body_len, fin), out, encoder_stream_out);
-                }
-                crate::qpack_enc::copy_lower_ascii_swar(&mut lower_buf[lower_len..end], name);
-                lower_spans[n] = (lower_len as u16, end as u16);
-                lower_len = end;
-                stack_pairs[n] = (&[], value);
-            } else {
-                stack_pairs[n] = (name, value);
-            }
-            if sensitive {
-                sens_mask |= 1u32 << n;
-            }
-            n += 1;
+        if let Some(res) = crate::qpack_enc::with_header_map_stack(prefix, headers, (skip_host, skip_protocol), |slice, sens_mask| {
+            self.ensure_open()?;
+            bail_if!(stream_id > MAX_VARINT || (stream_id & 0x03) != 0x00, H3Error::IdError);
+            let track_prio = self.config.role == H3Role::Server && (stream_id & 0x03) == 0;
+            self.encode_headers_fused(stream_id, slice, sens_mask, (false, body_len, fin, track_prio), out, encoder_stream_out.take())
+        }) {
+            return res;
         }
-        if lower_len != 0 {
-            for i in prefix.len()..n {
-                let (s, e) = lower_spans[i];
-                if e != 0 {
-                    stack_pairs[i].0 = &lower_buf[s as usize..e as usize];
-                }
-            }
-        }
-        self.ensure_open()?;
-        bail_if!(stream_id > MAX_VARINT || (stream_id & 0x03) != 0x00, H3Error::IdError);
-        let track_prio = self.config.role == H3Role::Server && (stream_id & 0x03) == 0;
-        self.encode_headers_fused(stream_id, &stack_pairs[..n], sens_mask, (false, body_len, fin, track_prio), out, encoder_stream_out)
+        self.encode_header_map_slow(stream_id, prefix, headers, (skip_host, skip_protocol, body_len, fin), out, encoder_stream_out)
     }
     #[inline]
     fn encode_header_map_checked(
@@ -2631,36 +2597,11 @@ impl H3Connection {
         bail_if!(stream_id > MAX_VARINT || (stream_id & 0x03) != 0x00, H3Error::IdError);
         let track_prio = self.config.role == H3Role::Server && (stream_id & 0x03) == 0;
         let (is_client_req, _, _) = self.prepare_outbound_ctx(stream_id, false, track_prio)?;
-        let all_lower = headers._all_custom_names_lowercase();
-        let mut lower_arena = Vec::<u8>::new();
-        let mut lower_patch = Vec::<(usize, usize, usize)>::new();
-        let mut modes: Vec<(&[u8], &[u8], IndexingMode)> = Vec::with_capacity(prefix.len().saturating_add(headers.len()));
+        let (mut lower_arena, mut lower_patch, mut modes) = (Vec::new(), Vec::new(), Vec::with_capacity(prefix.len().saturating_add(headers.len())));
         let checked = self.check_outbound_headers_stream(stream_id, (false, is_client_req, self.peer_settings.enable_connect_protocol, self.peer_enable_webtransport(), track_prio), |emit| {
-            for &(k, v) in prefix {
-                emit(k, v);
-                modes.push((k, v, IndexingMode::Indexed));
-            }
-            for (name, value, known, sensitive) in headers._iter_outbound() {
-                if should_skip_header_map_entry(skip_host, skip_protocol, name, known) {
-                    continue;
-                }
-                let mode = if sensitive { IndexingMode::NeverIndexed } else { IndexingMode::Indexed };
-                if known.is_none() && !all_lower && has_ascii_upper(name) {
-                    let start = lower_arena.len();
-                    lower_arena.resize(start + name.len(), 0);
-                    crate::qpack_enc::copy_lower_ascii_swar(&mut lower_arena[start..], name);
-                    emit(&lower_arena[start..start + name.len()], value);
-                    lower_patch.push((modes.len(), start, name.len()));
-                    modes.push((&[], value, mode));
-                } else {
-                    emit(name, value);
-                    modes.push((name, value, mode));
-                }
-            }
+            crate::qpack_enc::collect_header_map_modes(prefix, headers, (skip_host, skip_protocol), (&mut lower_arena, &mut lower_patch, &mut modes), emit);
         })?;
-        for (idx, start, len) in lower_patch {
-            modes[idx].0 = &lower_arena[start..start + len];
-        }
+        crate::qpack_enc::patch_lowered_modes(&lower_arena, lower_patch, &mut modes);
         self.finish_outbound_headers(stream_id, checked, (false, body_len, fin), |enc| enc.encode_framed_headers_with_modes(stream_id, &modes, out, encoder_stream_out))
     }
     #[doc = "Encodes a client request `HEADERS` frame from a [`marbhttp_header_secure::RequestHead`] into any [`ByteSink`] (client role only)."]
