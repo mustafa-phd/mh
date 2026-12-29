@@ -233,7 +233,7 @@ impl StreamEntry {
         state: StreamState::Idle,
         flags: 0,
     };
-    #[inline(always)]
+    #[inline]
     const fn from_parts(sid: u32, recv_window: u32, send_window: u32, in_body: BodyTracker, init: StreamInit) -> Self {
         let (out_body_remaining, has_out_cl) = match init.out_expected {
             Some(cl) => (cl, FLAG_HAS_OUT_CL),
@@ -591,7 +591,7 @@ impl StreamTable {
         }
         (self.inline_mask != 0).then(|| self.inline_mask.trailing_zeros())
     }
-    #[inline(always)]
+    #[inline]
     pub(crate) fn next_active(&self, slot: u32) -> Option<u32> {
         if let Some(ov) = self.overflow.as_deref()
             && !ov.active_links.is_empty()
@@ -938,7 +938,7 @@ impl StreamQueues {
             None => self.materialize_inner(table),
         }
     }
-    #[inline(always)]
+    #[inline]
     pub(crate) fn next<const Q: usize>(&self, table: &StreamTable, conn_send_window: i32) -> Option<u32> {
         if conn_send_window <= 0 {
             return None;
@@ -987,7 +987,7 @@ impl StreamQueues {
         self.unlink_slot::<QUEUE_WRITABLE>(table, slot, u);
         self.unlink_slot::<QUEUE_READY>(table, slot, u);
     }
-    #[inline(always)]
+    #[inline]
     pub(crate) fn insert_request_stream(
         &mut self, table: &mut StreamTable, sid: u32, (recv_window, send_window): (u32, u32), max_body: u64, expected: Option<u64>, (end_stream, method, priority): (bool, RequestMethod, StreamPriority),
     ) {

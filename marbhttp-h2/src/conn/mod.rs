@@ -65,7 +65,6 @@ pub enum H2PaddingPolicy {
 
 impl H2PaddingPolicy {
     /// Normalizes invalid or degenerate padding parameters into canonical form.
-    #[inline(always)]
     pub const fn normalize(self) -> Self {
         match self {
             Self::Disabled | Self::Fixed(0) | Self::BlockAlign(0 | 1) | Self::RandomRange { min: 0, max: 0 } => Self::Disabled,
@@ -511,17 +510,17 @@ impl ColdQueues {
     }
     #[inline]
     pub(crate) fn timers_mut(&mut self) -> &mut TimerState {
-        self.timers.get_or_insert_with(|| Box::new(TimerState::default()))
+        crate::get_or_alloc_boxed(&mut self.timers, TimerState::default)
     }
     #[inline]
     pub(super) fn ext_mut(&mut self) -> &mut ExtState {
         let seed = self.hash_seed;
-        self.ext.get_or_insert_with(|| Box::new(ExtState::with_seed(seed)))
+        crate::get_or_alloc_boxed(&mut self.ext, || ExtState::with_seed(seed))
     }
     #[inline]
     pub(super) fn capsules_mut(&mut self) -> &mut CapsuleState {
         let seed = self.hash_seed;
-        self.capsules.get_or_insert_with(|| Box::new(CapsuleState::with_seed(seed)))
+        crate::get_or_alloc_boxed(&mut self.capsules, || CapsuleState::with_seed(seed))
     }
     #[inline]
     pub(super) fn record_remote_ext_setting(&mut self, id: u16, value: u32) {
@@ -1137,7 +1136,7 @@ impl H2Connection {
             v => v,
         }
     }
-    #[inline(always)]
+    #[inline]
     pub(super) fn remove_stream_slot(&mut self, slot: u32) {
         let e = self.streams.get_slot(slot);
         let (sid, state) = (e.sid, e.state);
@@ -1177,7 +1176,7 @@ impl H2Connection {
     #[inline(never)]
     pub(crate) fn cold_mut(&mut self) -> &mut ColdQueues {
         let seed = self.streams.hash_seed();
-        self.cold.get_or_insert_with(|| Box::new(ColdQueues::new_with_seed(seed)))
+        crate::get_or_alloc_boxed(&mut self.cold, || ColdQueues::new_with_seed(seed))
     }
     #[inline(always)]
     pub(crate) fn timers(&self) -> Option<&TimerState> {
@@ -1199,7 +1198,7 @@ impl H2Connection {
             return;
         }
         let seed = self.streams.hash_seed();
-        self.cold_mut().local_reset_streams.get_or_insert_with(|| Box::new(LocalResetSet::new())).insert(sid, cap, seed);
+        crate::get_or_alloc_boxed(&mut self.cold_mut().local_reset_streams, LocalResetSet::new).insert(sid, cap, seed);
     }
     #[cold]
     #[inline(never)]
@@ -1400,7 +1399,7 @@ impl H2Connection {
             c.goaway_aborted_streams[start..].sort_unstable();
         }
     }
-    #[inline(always)]
+    #[inline]
     pub(super) fn insert_stream(&mut self, stream_id: u32, init: StreamInit) -> Result<(), H2Error> {
         let counted = init.state.is_counted_active();
         let e = StreamEntry::new(stream_id, self.active_initial_window_size, self.remote_initial_window_size, if init.method == RequestMethod::Connect { u64::MAX } else { self.config.max_body }, init)?;

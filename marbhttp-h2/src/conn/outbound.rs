@@ -479,11 +479,11 @@ impl H2Connection {
 
     #[cold]
     #[inline(never)]
-    fn write_varied_outbound_vec(&mut self, (stream_id, end_stream, max_f): (u32, bool, u32), (slot, idx): (usize, usize), headers: OutboundHeaders<'_>, out: &mut dyn ByteSink) -> Result<Option<usize>, H2Error> {
+    fn write_varied_outbound_vec(&mut self, (stream_id, end_stream, max_f): (u32, bool, u32), (slot, idx): (usize, usize), lv: &[u8], out: &mut dyn ByteSink) -> Result<Option<usize>, H2Error> {
         let Some((plen, dyn_fp, path_fp)) = self.outbound.as_deref_mut().and_then(|ob| {
             ob.buf.clear();
             ob.buf.extend_from_slice(&[0u8; FRAME_HEADER_LEN]);
-            ob.hpack.try_splice_varied_outbound_vec(slot, idx, headers, &mut ob.buf)
+            ob.hpack.try_splice_varied_outbound_vec(slot, idx, lv, &mut ob.buf)
         }) else {
             return Ok(None);
         };
@@ -536,9 +536,9 @@ impl H2Connection {
                             }
                         }
                     }
-                    crate::hpack::OutboundCacheMatch::VariedVal { slot, idx, meta } => {
+                    crate::hpack::OutboundCacheMatch::VariedVal { slot, idx, val, meta } => {
                         let extra = self.check_outbound_precond(precond, meta)?;
-                        if let Some((plen, dyn_fp, path_fp)) = self.outbound.as_deref_mut().and_then(|ob| ob.hpack.try_splice_varied_outbound(slot, idx, headers, &mut stack[FRAME_HEADER_LEN..]))
+                        if let Some((plen, dyn_fp, path_fp)) = self.outbound.as_deref_mut().and_then(|ob| ob.hpack.try_splice_varied_outbound(slot, idx, val, &mut stack[FRAME_HEADER_LEN..]))
                             && plen <= max_f as usize
                         {
                             let w = self.write_stack_headers_frame(stream_id, end_stream, &mut stack, plen, max_f, out)?;
@@ -548,7 +548,7 @@ impl H2Connection {
                             self.mark_ping_strikes_reset();
                             return Ok((meta, extra, w));
                         }
-                        if let Some(w) = self.write_varied_outbound_vec((stream_id, end_stream, max_f), (slot, idx), headers, out)? {
+                        if let Some(w) = self.write_varied_outbound_vec((stream_id, end_stream, max_f), (slot, idx), val, out)? {
                             return Ok((meta, extra, w));
                         }
                     }
@@ -789,7 +789,7 @@ impl H2Connection {
         Ok(written)
     }
 
-    #[inline(always)]
+    #[inline]
     fn finish_data_write(&mut self, slot: u32, flow_len: usize, body_len: usize, end_stream: bool) {
         self.mark_ping_strikes_reset();
         if flow_len > 0 {

@@ -2057,3 +2057,89 @@ fn hpack_cache_init_small_stack_thread() {
         .unwrap();
     handle.join().unwrap();
 }
+
+#[test]
+fn outbound_head_single_pass_varied_value_capture_and_skip_host() {
+    let (mut cli, mut srv) = cli_srv();
+    let make_head = |path: &[u8], mid: &[u8], tail: &[u8], extra_large: bool| {
+        let mut hm = hm_from(&[(b"Host", b"ignored.example", false), (b"X-Mid-Header", mid, false), (b"Authorization", b"Bearer secret-tok", true)]);
+        if extra_large {
+            for i in 0..28usize {
+                hm.append(format!("x-pad-{i:02}").as_bytes(), format!("pad-value-{i:02}-0123456789abcdefghijklmnopqrstuvwxyz").as_bytes()).unwrap();
+            }
+        }
+        hm.append(b"x-request-id", tail).unwrap();
+        RequestHead::new(b"GET", path).unwrap().with_headers(hm)
+    };
+    // Warm the OutboundHeaders::Head cache entry (skip_host = true, mixed-case custom name, sensitive auth)
+    let base = make_head(b"/v1/base", b"mid-0", b"req-0000", false);
+    for _ in 0..3 {
+        let (_, head, _) = send_req_head_feed(&mut cli, &mut srv, &base, b"api.example.com");
+        assert_eq!(head.path(srv.header_scratch()), Some(b"/v1/base".as_slice()));
+    }
+    // 1. Vary prefix :path, 2. Vary middle custom header, 3. Vary tail header
+    for (p, m, t) in [(b"/v1/varied-path".as_slice(), b"mid-0".as_slice(), b"req-0000".as_slice()), (b"/v1/base", b"mid-varied-99", b"req-0000"), (b"/v1/base", b"mid-0", b"req-9999")] {
+        let req = make_head(p, m, t, false);
+        let (_, head, _) = send_req_head_feed(&mut cli, &mut srv, &req, b"api.example.com");
+        let sc = srv.header_scratch();
+        assert_eq!(head.path(sc), Some(p));
+        assert_eq!(sc.iter().find(|&(k, _)| k == b"x-mid-header").map(|(_, v)| v), Some(m));
+        assert_eq!(sc.iter().find(|&(k, _)| k == b"x-request-id").map(|(_, v)| v), Some(t));
+        assert!(sc.iter().all(|(k, _)| k != b"host"));
+        assert!(sc.iter_with_never_indexed().any(|(k, _, ni)| k == b"authorization" && ni));
+    }
+    // Large >1024B OutboundHeaders::Head vec-fallback with varied tail value
+    let big_base = make_head(b"/v1/big", b"mid-0", b"big-req-0", true);
+    for _ in 0..3 {
+        let (_, head, _) = send_req_head_feed(&mut cli, &mut srv, &big_base, b"api.example.com");
+        assert_eq!(head.path(srv.header_scratch()), Some(b"/v1/big".as_slice()));
+    }
+    let big_var = make_head(b"/v1/big", b"mid-0", b"big-req-varied-vec", true);
+    let (_, head, _) = send_req_head_feed(&mut cli, &mut srv, &big_var, b"api.example.com");
+    assert_eq!(head.path(srv.header_scratch()), Some(b"/v1/big".as_slice()));
+    assert_eq!(srv.header_scratch().iter().find(|&(k, _)| k == b"x-request-id").map(|(_, v)| v), Some(b"big-req-varied-vec".as_slice()));
+}
+
+#[test]
+fn compact_hpack_cache_ceiling_and_shared_fast_req_parity() {
+    assert!(core::mem::size_of::<H2Connection>() <= 896);
+    assert!(core::mem::size_of::<HeaderBlockScratch>() <= 2048);
+
+    // Drive 72 distinct 18-header blocks (exceeding both 64 slots and 1024 aux / 48 KiB pool bounds)
+    let (mut enc, mut dec, mut sc) = enc_dec_sc(4096);
+    let sec = SecureConfig::new();
+    for tpl in 0..72usize {
+        let auth = format!("compact-{tpl:02}.example.com");
+        let path = format!("/v1/compact/{tpl:02}");
+        let owned = owned_req("POST", &auth, &path, (0..14usize).map(|j| (format!("x-c-{j:02}"), format!("v-{tpl:02}-{j:02}-0123456789abcdef"))));
+        let refs = as_pairs(&owned);
+        for _ in 0..2 {
+            rt_decode(&mut enc, &mut dec, &mut sc, &refs);
+            assert_scratch_eq(&sc, &refs);
+            let head = validate_h2_request(&sc, &sec).unwrap();
+            assert_eq!((head.authority(&sc), head.path(&sc), head.header_count), (Some(auth.as_bytes()), Some(path.as_bytes()), 18));
+        }
+    }
+
+    // Shared FastReqCache parity: content-length, priority, varied path/authority/tail, and strict limit rejections
+    let (mut enc2, mut dec2, mut sc2) = enc_dec_sc(4096);
+    let base: &[(&[u8], &[u8])] =
+        &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"fastreq.example.com"), (b":path", b"/v1/items"), (b"content-length", b"42"), (b"priority", b"u=1, i"), (b"x-trace", b"trace-0001")];
+    for _ in 0..3 {
+        rt_decode(&mut enc2, &mut dec2, &mut sc2, base);
+        let head = validate_h2_request(&sc2, &sec).unwrap();
+        assert_eq!((head.content_length, head.authority(&sc2), head.path(&sc2), head.scheme(&sc2)), (Some(42), Some(b"fastreq.example.com".as_slice()), Some(b"/v1/items".as_slice()), Some(b"https".as_slice())),);
+    }
+    // Enforce tight SecureConfig limits on cached FastReqCache (must fall back / reject cleanly)
+    let mut tight_cl = sec;
+    tight_cl.max_content_length = 10;
+    assert!(validate_h2_request(&sc2, &tight_cl).is_err());
+    let mut tight_val = sec;
+    tight_val.max_value = 5;
+    assert!(validate_h2_request(&sc2, &tight_val).is_err());
+    // Reject double-slash path even on varied-path hit
+    let bad_path: &[(&[u8], &[u8])] =
+        &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"fastreq.example.com"), (b":path", b"//evil"), (b"content-length", b"42"), (b"priority", b"u=1, i"), (b"x-trace", b"trace-0001")];
+    rt_decode(&mut enc2, &mut dec2, &mut sc2, bad_path);
+    assert!(validate_h2_request(&sc2, &sec).is_err());
+}

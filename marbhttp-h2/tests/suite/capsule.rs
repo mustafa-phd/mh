@@ -108,3 +108,18 @@ fn send_capsule_enforces_flow_control_window() {
     cli.send_capsule(sid, &Capsule::Datagram { payload: b"ok" }, true, &mut out).unwrap();
     assert_eq!(cli.stream_state(sid), StreamState::HalfClosedLocal);
 }
+
+#[test]
+fn capsule_delegates_to_shared_header_secure_type() {
+    let shared_dg: marbhttp_header_secure::capsule::Capsule<'_> = Capsule::from_raw(CAPSULE_TYPE_DATAGRAM, b"shared-dg");
+    let shared_ext: marbhttp_header_secure::capsule::Capsule<'_> = Capsule::from_raw(0x1337, b"shared-ext");
+    assert_eq!((shared_dg.capsule_type(), shared_dg.payload(), shared_dg.is_unknown()), (CAPSULE_TYPE_DATAGRAM, b"shared-dg".as_slice(), false));
+    assert_eq!((shared_ext.capsule_type(), shared_ext.payload(), shared_ext.is_unknown()), (0x1337, b"shared-ext".as_slice(), true));
+    let mut wire = Vec::new();
+    encode_capsule(&shared_dg, &mut wire).unwrap();
+    encode_capsule(&shared_ext, &mut wire).unwrap();
+    let (mut reader, mut decoded) = (CapsuleReader::new(64), Vec::new());
+    let n = reader.feed(&wire, |c| decoded.push((c.capsule_type(), c.payload().to_vec(), c.is_unknown()))).unwrap();
+    assert_eq!(n, 2);
+    assert_eq!(decoded, vec![(CAPSULE_TYPE_DATAGRAM, b"shared-dg".to_vec(), false), (0x1337, b"shared-ext".to_vec(), true)]);
+}
