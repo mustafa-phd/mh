@@ -1549,6 +1549,196 @@ fn push_priority_scheduling_interleaving_and_reprioritization() {
     assert!(reprio_order.iter().position(|&s| s == 27) < reprio_order.iter().position(|&s| s == 23), "expected reprioritized push stream 27 before 23, got {reprio_order:?}");
 }
 
+#[test]
+fn seeded_stream_registry_hashdos_and_stride_128_resilience() {
+    for seed in [0u64, 0x1111_2222_3333_4444, 0xDEAD_BEEF_CAFE_BABE] {
+        let mut srv = H3Connection::with_seed_established(H3Config::new().with_max_concurrent_streams(128), seed);
+        let mut cli = H3Connection::new_client_with_seed_established(H3Config::new(), seed ^ 0x5555);
+        // Stride-128 stream IDs all collided on ((id >> 2) & 31) == 0 before seeded slot_idx.
+        let mut wire = Vec::new();
+        for k in 0..64u64 {
+            let sid = k * 128;
+            wire.clear();
+            cli.encode_headers(sid, &req4(b"POST", b"dos.example", b"/collide"), &mut wire, None).unwrap();
+            let (ev, _) = srv.feed_request_frame(sid, &wire, false).unwrap();
+            assert!(matches!(ev, H3Event::RequestHeaders { stream_id, fin: false, .. } if stream_id == sid));
+        }
+        assert_eq!(srv.active_stream_count(), 64);
+        for k in 0..64u64 {
+            let sid = k * 128;
+            assert!(srv.has_active_stream(sid));
+            let ev = srv.feed_request_data_chunk(sid, b"ok", true).unwrap();
+            assert!(matches!(ev, H3Event::Data { stream_id, data: b"ok", fin: true } if stream_id == sid));
+        }
+        assert_eq!(srv.active_stream_count(), 0);
+    }
+    // Verify 32 consecutive streams on a default randomly-seeded connection.
+    let mut srv = H3Connection::new_established(H3Config::new().with_max_concurrent_streams(64));
+    let mut cli = H3Connection::new_client_established(H3Config::new());
+    let mut wire = Vec::new();
+    for k in 0..32u64 {
+        let sid = k * 4;
+        wire.clear();
+        cli.encode_headers(sid, &req4(b"GET", b"fast.example", b"/"), &mut wire, None).unwrap();
+        let (ev, _) = srv.feed_request_frame(sid, &wire, false).unwrap();
+        assert!(matches!(ev, H3Event::RequestHeaders { stream_id, .. } if stream_id == sid));
+    }
+    assert_eq!(srv.active_stream_count(), 32);
+    for k in 0..32u64 {
+        srv.finish_request_stream(k * 4).unwrap();
+    }
+    assert_eq!(srv.active_stream_count(), 0);
+}
+
+#[test]
+fn unified_transport_driver_state_priority_update_and_lazy_boxed_encoder() {
+    assert!(core::mem::size_of::<H3Connection>() <= 960);
+    assert!(core::mem::size_of::<H3TransportDriver>() <= 1024);
+
+    // Lazy boxed QpackEncoder: encoder() works before any encode or peer settings.
+    let fresh = H3Connection::with_seed_established(H3Config::new(), 0x1234);
+    assert_eq!(fresh.encoder().dynamic_table().capacity(), 0);
+    assert_eq!(fresh.encoder().max_blocked_streams(), 0);
+
+    // Unified priority state: mutating H3Connection priority directly automatically reprioritizes
+    // queued outbound bidi streams in H3TransportDriver without duplicate BidiStreamTable sync.
+    let mut sdrv = H3TransportDriver::new(H3Connection::with_seed_established(H3Config::new(), 0x42));
+    let mut tr = MockTransport::default();
+    sdrv.open_local_control_stream(&mut tr, 3).unwrap();
+    let cli_ctrl = mk_uni(UniStreamType::Control, &mk_settings(&[]));
+    feed_uni_ok(&mut sdrv, &mut tr, 2, &cli_ctrl, false).unwrap();
+    feed_bidi_ok(&mut sdrv, &mut tr, 0, &mk_req(b"GET", b"prio.example", b"/a"), true).unwrap();
+    feed_bidi_ok(&mut sdrv, &mut tr, 4, &mk_req(b"GET", b"prio.example", b"/b"), true).unwrap();
+
+    tr.stall_bidi = true;
+    sdrv.send_response(&mut tr, 0, &[(b":status", b"200")], Some(b"resp-0"), true).unwrap();
+    sdrv.send_response(&mut tr, 4, &[(b":status", b"200")], Some(b"resp-4"), true).unwrap();
+    assert!(sdrv.has_pending_writes());
+
+    // Direct connection_mut().set_stream_priority reprioritizes stream 4 ahead of stream 0.
+    sdrv.connection_mut().set_stream_priority(4, H3Priority::new(0, false));
+    assert_eq!(sdrv.connection().stream_priority(4), H3Priority::new(0, false));
+    tr.stall_bidi = false;
+    tr.bidi.clear();
+    sdrv.flush_pending(&mut tr).unwrap();
+    let order: Vec<u64> = tr.bidi.iter().map(|(sid, _, _)| *sid).collect();
+    assert!(order.iter().position(|&s| s == 4) < order.iter().position(|&s| s == 0), "expected stream 4 before 0, got {order:?}");
+
+    // STOP_SENDING clears inbound buffered state while keeping outbound queued response intact.
+    feed_bidi_ok(&mut sdrv, &mut tr, 8, &mk_req(b"POST", b"prio.example", b"/early"), false).unwrap();
+    tr.stall_bidi = true;
+    sdrv.send_response(&mut tr, 8, &[(b":status", b"413")], Some(b"too-large"), true).unwrap();
+    sdrv.stop_sending_bidi_stream(&mut tr, 8, H3ErrorCode::NoError).unwrap();
+    assert!(sdrv.has_pending_writes(), "STOP_SENDING must preserve outbound response queue");
+    tr.stall_bidi = false;
+    tr.bidi.clear();
+    assert!(sdrv.flush_pending(&mut tr).unwrap() > 0);
+    assert!(!sdrv.has_pending_writes());
+}
+
+#[test]
+fn encode_header_map_slow_over_32_headers_static_and_dynamic_roundtrip() {
+    use marbhttp_header_secure::RequestHead;
+
+    let long_upper = format!("X-Long-Custom-{}", "A".repeat(260));
+    let long_lower = long_upper.to_ascii_lowercase();
+    let mut head = RequestHead::new(b"GET", b"/wide-map").unwrap();
+    head.headers_mut().append_sensitive(b"Authorization", b"Bearer secret-token").unwrap();
+    head.headers_mut().append(long_upper.as_bytes(), b"long-val").unwrap();
+    for i in 0..36usize {
+        let name = format!("X-Custom-Hdr-{i:02}");
+        let val = format!("val-{i:02}");
+        head.headers_mut().append(name.as_bytes(), val.as_bytes()).unwrap();
+    }
+
+    // 1. Static-only path (zero Vec<entries>/Vec<modes> allocation).
+    let wide_sec = marbhttp_header_secure::SecureConfig::new().with_require_authority_or_host(true).with_max_name(512);
+    let mut cli_static = H3Connection::new_client_with_seed_established(H3Config::new().with_header_security(wide_sec), 0x10);
+    let mut srv_static = H3Connection::with_seed_established(H3Config::new().with_header_security(wide_sec), 0x20);
+    let mut wire = Vec::new();
+    cli_static.encode_request_head(0, &head, b"https", Some(b"wide.example"), &mut wire, None).unwrap();
+    let (ev, _) = srv_static.feed_request_frame(0, &wire, true).unwrap();
+    assert!(matches!(ev, H3Event::RequestHeaders { stream_id: 0, fin: true, .. }));
+    let decoded: Vec<(Vec<u8>, Vec<u8>)> = srv_static.header_scratch().iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
+    assert_eq!(decoded.len(), 4 + 38);
+    assert!(decoded.iter().any(|(k, v)| k == b"authorization" && v == b"Bearer secret-token"));
+    assert!(decoded.iter().any(|(k, v)| k == long_lower.as_bytes() && v == b"long-val"));
+    assert!(decoded.iter().any(|(k, v)| k == b"x-custom-hdr-35" && v == b"val-35"));
+
+    // 2. Dynamic QPACK path (peer advertises dynamic table capacity + blocked streams).
+    let mut cli_dyn = H3Connection::new_client_with_seed_established(H3Config::new().with_header_security(wide_sec).with_qpack_max_table_capacity(4096), 0x30);
+    let mut srv_dyn = H3Connection::with_seed_established(H3Config::new().with_header_security(wide_sec).with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(16), 0x40);
+    let srv_settings = mk_settings(&[setting(H3SettingId::QpackMaxTableCapacity, 4096), setting(H3SettingId::QpackBlockedStreams, 16)]);
+    cli_dyn.feed_control_frame(&srv_settings).unwrap();
+    let (mut wire_dyn, mut enc_stream) = (Vec::new(), Vec::new());
+    cli_dyn.encode_request_head(0, &head, b"https", Some(b"wide.example"), &mut wire_dyn, Some(&mut enc_stream)).unwrap();
+    if !enc_stream.is_empty() {
+        srv_dyn.feed_qpack_encoder_stream(&enc_stream).unwrap();
+    }
+    let (ev, _) = srv_dyn.feed_request_frame(0, &wire_dyn, true).unwrap();
+    assert!(matches!(ev, H3Event::RequestHeaders { stream_id: 0, fin: true, .. }));
+    let decoded_dyn: Vec<(Vec<u8>, Vec<u8>)> = srv_dyn.header_scratch().iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
+    assert_eq!(decoded_dyn, decoded);
+    // Sensitive header must never be inserted into the dynamic table.
+    let dt = cli_dyn.encoder().dynamic_table();
+    for abs in dt.dropped_count()..dt.insert_count() {
+        assert_ne!(dt.get_absolute(abs).map(|(n, _)| n), Some(b"authorization".as_slice()));
+    }
+}
+
+#[test]
+fn fused_validate_h3_response_with_priority_edge_cases() {
+    use marbhttp_h3::{validate_h3_response_with_priority, QpackDecoder, QpackEncoder, QpackScratch};
+    use marbhttp_header_secure::{SecureConfig, SecureError};
+
+    let decode_into = |hdrs: &[(&[u8], &[u8])]| -> QpackScratch {
+        let mut enc = QpackEncoder::new(0, true);
+        let mut dec = QpackDecoder::new(0, 0);
+        let mut wire = Vec::new();
+        let mut sc = QpackScratch::new();
+        enc.encode_field_section(hdrs, &mut wire, None);
+        dec.decode_field_section(&wire, &mut sc, 65_536).unwrap();
+        sc
+    };
+    let cfg = SecureConfig::new();
+
+    // Valid priority header captured in single pass.
+    let sc = decode_into(&[(b":status", b"200"), (b"priority", b"u=1, i"), (b"content-length", b"42")]);
+    let (head, prio) = validate_h3_response_with_priority(&sc, &cfg).unwrap();
+    assert_eq!((head.status, head.content_length, prio), (200, Some(42), Some(H3Priority::new(1, true))));
+
+    // Malformed priority header ignored per RFC 9218.
+    let sc = decode_into(&[(b":status", b"200"), (b"priority", b"u=99, ???")]);
+    let (head, prio) = validate_h3_response_with_priority(&sc, &cfg).unwrap();
+    assert_eq!((head.status, prio), (200, None));
+
+    // Missing priority header.
+    let sc = decode_into(&[(b":status", b"200"), (b"x-ok", b"1")]);
+    let (head, prio) = validate_h3_response_with_priority(&sc, &cfg).unwrap();
+    assert_eq!((head.status, prio), (200, None));
+
+    // Multiple priority headers: first valid value captured.
+    let sc = decode_into(&[(b":status", b"200"), (b"priority", b"u=2"), (b"priority", b"u=6, i")]);
+    let (_, prio) = validate_h3_response_with_priority(&sc, &cfg).unwrap();
+    assert_eq!(prio, Some(H3Priority::new(2, false)));
+
+    // 204 and 1xx reject content-length.
+    let sc = decode_into(&[(b":status", b"204"), (b"content-length", b"0")]);
+    assert_eq!(validate_h3_response_with_priority(&sc, &cfg), Err(H3Error::HeaderSecurity(SecureError::UnexpectedBody)));
+    let sc = decode_into(&[(b":status", b"100"), (b"content-length", b"5")]);
+    assert_eq!(validate_h3_response_with_priority(&sc, &cfg), Err(H3Error::HeaderSecurity(SecureError::UnexpectedBody)));
+
+    // Forbidden header rejected.
+    let sc = decode_into(&[(b":status", b"200"), (b"connection", b"keep-alive")]);
+    assert_eq!(validate_h3_response_with_priority(&sc, &cfg), Err(H3Error::ForbiddenHeader));
+
+    // Invalid / missing :status rejected.
+    for bad in [&[(b":status".as_slice(), b"101".as_slice())][..], &[(b":status", b"abc")], &[(b"x-no-status", b"1")]] {
+        let sc = decode_into(bad);
+        assert_eq!(validate_h3_response_with_priority(&sc, &cfg), Err(H3Error::InvalidPseudoHeader));
+    }
+}
+
 #[cfg(feature = "quinn-proto")]
 mod quinn_proto_integration {
     use super::*;
