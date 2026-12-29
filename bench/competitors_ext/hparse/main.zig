@@ -130,25 +130,58 @@ pub fn main() !void {
             std.mem.doNotOptimizeAway(parseOnce(p.buf));
         }
 
+        const expected = parseOnce(p.buf);
+        if (expected == 0) {
+            std.debug.print("PARITY FAIL [hparse] during timing init on {s}\n", .{p.name});
+            std.process.exit(1);
+        }
+
+        var eff_batch: usize = BATCH;
+        var cal_timer = try std.time.Timer.start();
+        var cal_acc: usize = 0;
+        var cb: usize = 0;
+        while (cb < BATCH) : (cb += 1) {
+            cal_acc +%= parseOnce(p.buf);
+        }
+        std.mem.doNotOptimizeAway(cal_acc);
+        const cal_dt = cal_timer.read();
+        const cal_target: u64 = ROUND_NS / 128;
+        if (cal_dt < cal_target) {
+            const denom: u64 = if (cal_dt > 0) cal_dt else 1;
+            var scale: u64 = cal_target / denom;
+            if (scale > 1024) scale = 1024;
+            if (scale > 1) eff_batch = BATCH * @as(usize, @intCast(scale));
+        }
+
         var samples: [ROUNDS]f64 = undefined;
         for (&samples) |*sample| {
             var iters: u64 = 0;
             var acc: usize = 0;
+            var elapsed_ns: u64 = 0;
             var timer = try std.time.Timer.start();
-            while (timer.read() < ROUND_NS) {
+            while (true) {
                 var b: usize = 0;
-                while (b < BATCH) : (b += 1) {
+                while (b < eff_batch) : (b += 1) {
                     acc +%= parseOnce(p.buf);
                 }
-                iters += BATCH;
+                iters += @as(u64, @intCast(eff_batch));
+                elapsed_ns = timer.read();
+                if (elapsed_ns >= ROUND_NS) break;
             }
             std.mem.doNotOptimizeAway(acc);
-            const elapsed_ns = timer.read();
+            const expected_acc = expected *% @as(usize, @truncate(iters));
+            if (acc != expected_acc) {
+                std.debug.print(
+                    "PARITY FAIL [hparse] during timing on {s} (got {d}, expected {d})\n",
+                    .{ p.name, acc, expected_acc },
+                );
+                std.process.exit(1);
+            }
             sample.* = @as(f64, @floatFromInt(elapsed_ns)) / @as(f64, @floatFromInt(iters));
         }
 
         std.mem.sort(f64, &samples, {}, std.sort.asc(f64));
-        const ns = samples[ROUNDS / 2];
+        const ns = samples[ROUNDS / 4];
         const m_req_s = 1e3 / ns;
         const gib_s = @as(f64, @floatFromInt(p.wire_bytes)) / (ns * 1e-9) / (1024.0 * 1024.0 * 1024.0);
         try out.print(
