@@ -685,19 +685,17 @@ fn encode_component_inner<const CHECK: bool>(raw: &[u8], first: usize, reject_nu
             slen += 1;
             i += 1;
             run += 1;
-            if run == 16 {
-                if raw.len() - i >= 16 {
-                    let wide = find_form_unsafe(&raw[i..]);
-                    if wide > 0 {
-                        if slen + wide <= stage.len() {
-                            stage[slen..slen + wide].copy_from_slice(&raw[i..i + wide]);
-                            slen += wide;
-                        } else {
-                            flush!();
-                            out.try_extend_from_slice(&raw[i..i + wide])?;
-                        }
-                        i += wide;
+            if run == 16 && raw.len() - i >= 16 {
+                let wide = find_form_unsafe(&raw[i..]);
+                if wide > 0 {
+                    if slen + wide <= stage.len() {
+                        stage[slen..slen + wide].copy_from_slice(&raw[i..i + wide]);
+                        slen += wide;
+                    } else {
+                        flush!();
+                        out.try_extend_from_slice(&raw[i..i + wide])?;
                     }
+                    i += wide;
                 }
                 break;
             }
