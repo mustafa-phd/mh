@@ -569,10 +569,8 @@ define_io_codec_error!(#[doc = "Error returned by [`NdjsonWriter`]."] NdjsonWrit
 #[doc = "Ergonomic streaming NDJSON / RFC 7464 JSON-seq reader over any [`std::io::Read`]."]
 #[derive(Debug)]
 pub struct NdjsonReader<R, const BUF: usize = 4096> {
-    reader: R,
+    io: crate::io::BufferedReaderCore<R, BUF>,
     decoder: NdjsonDecoder,
-    buf: crate::io::SpillBuf<BUF>,
-    eof: bool,
     done: bool,
     latched_err: Option<NE>,
 }
@@ -581,12 +579,12 @@ impl<R, const BUF: usize> NdjsonReader<R, BUF> {
     #[doc = "Wraps `reader` and `decoder` into a streaming NDJSON / JSON-seq reader."]
     #[inline(always)]
     pub const fn new(reader: R, decoder: NdjsonDecoder) -> Self {
-        Self { reader, decoder, buf: crate::io::SpillBuf::new(), eof: false, done: false, latched_err: None }
+        Self { io: crate::io::BufferedReaderCore::new(reader), decoder, done: false, latched_err: None }
     }
     #[doc = "Wraps `reader` and `decoder` seeded with leftover `prefill` bytes."]
     #[inline]
     pub fn with_prefill(reader: R, decoder: NdjsonDecoder, prefill: &[u8]) -> Self {
-        Self { reader, decoder, buf: crate::io::SpillBuf::with_prefill(prefill), eof: false, done: false, latched_err: None }
+        Self { io: crate::io::BufferedReaderCore::with_prefill(reader, prefill), decoder, done: false, latched_err: None }
     }
     #[doc = "Returns a shared reference to the underlying decoder."]
     #[inline(always)]
@@ -601,12 +599,12 @@ impl<R, const BUF: usize> NdjsonReader<R, BUF> {
     #[doc = "Returns any unconsumed bytes remaining in the internal read buffer."]
     #[inline(always)]
     pub fn remaining_buffered(&self) -> &[u8] {
-        self.buf.buffered()
+        self.io.buffered()
     }
     #[doc = "Consumes this reader and returns the underlying `R`."]
     #[inline]
     pub fn into_inner(self) -> R {
-        self.reader
+        self.io.into_inner()
     }
 }
 #[cfg(feature = "std")]
@@ -614,7 +612,7 @@ impl<R: std::io::Read, const BUF: usize> NdjsonReader<R, BUF> {
     #[inline]
     fn refill(&mut self) -> Result<bool, NdjsonReadError> {
         let cap = self.decoder.config().max_record_bytes.saturating_add(4);
-        self.buf.refill_state(&mut self.reader, &mut self.eof, cap, NdjsonReadError::Io, || NdjsonReadError::Ndjson(NE::RecordTooLarge))
+        self.io.refill(cap, NdjsonReadError::Io, || NdjsonReadError::Ndjson(NE::RecordTooLarge))
     }
     #[inline]
     fn latch(slot: &mut Option<NE>, e: NE) -> NdjsonReadError {
@@ -630,8 +628,8 @@ impl<R: std::io::Read, const BUF: usize> NdjsonReader<R, BUF> {
             return Ok(false);
         }
         loop {
-            self.buf.maybe_reset();
-            let step_res = self.decoder.step_with_sink(self.buf.buffered(), |data| {
+            self.io.maybe_reset();
+            let step_res = self.decoder.step_with_sink(self.io.buffered(), |data| {
                 out.truncate(0);
                 if out.try_extend_from_slice(data).is_err() {
                     out.truncate(0);
@@ -641,17 +639,17 @@ impl<R: std::io::Read, const BUF: usize> NdjsonReader<R, BUF> {
             });
             match step_res {
                 Ok(NS::Record { consumed, .. }) => {
-                    self.buf.advance(consumed, true);
+                    self.io.advance(consumed, true);
                     return Ok(true);
                 }
                 Ok(NS::Incomplete { consumed }) => {
-                    self.buf.advance(consumed, true);
+                    self.io.advance(consumed, true);
                     let refilled = self.refill().map_err(|err| match err {
                         NdjsonReadError::Ndjson(e) => Self::latch(&mut self.latched_err, e),
                         other => other,
                     })?;
                     if !refilled {
-                        let eof_res = self.decoder.finish_eof_with_sink(self.buf.buffered(), |rec| {
+                        let eof_res = self.decoder.finish_eof_with_sink(self.io.buffered(), |rec| {
                             out.truncate(0);
                             if out.try_extend_from_slice(rec).is_err() {
                                 out.truncate(0);
@@ -665,8 +663,8 @@ impl<R: std::io::Read, const BUF: usize> NdjsonReader<R, BUF> {
                             Err(e) => return Err(Self::latch(&mut self.latched_err, e)),
                         };
                         if tail.is_some() {
-                            let n = self.buf.buffered().len();
-                            self.buf.advance(n, true);
+                            let n = self.io.buffered().len();
+                            self.io.advance(n, true);
                             self.done = true;
                             return Ok(true);
                         }
@@ -707,16 +705,15 @@ impl<R: std::io::Read, const BUF: usize> core::iter::Iterator for NdjsonReader<R
 #[doc = "Ergonomic streaming NDJSON / RFC 7464 JSON-seq writer over any [`std::io::Write`] and [`NdjsonStreamEncoder`]."]
 #[derive(Debug)]
 pub struct NdjsonWriter<W, E = NdjsonEncoder> {
-    writer: W,
+    io: crate::io::BufferedWriterCore<W>,
     encoder: E,
-    scratch: std::vec::Vec<u8>,
 }
 #[cfg(feature = "std")]
 impl<W, E> NdjsonWriter<W, E> {
     #[doc = "Wraps `writer` and `encoder` into a streaming NDJSON / JSON-seq writer."]
     #[inline(always)]
     pub const fn new(writer: W, encoder: E) -> Self {
-        Self { writer, encoder, scratch: std::vec::Vec::new() }
+        Self { io: crate::io::BufferedWriterCore::new(writer), encoder }
     }
     #[doc = "Returns a shared reference to the underlying encoder."]
     #[inline(always)]
@@ -731,7 +728,7 @@ impl<W, E> NdjsonWriter<W, E> {
     #[doc = "Consumes this writer and returns the underlying `W`."]
     #[inline]
     pub fn into_inner(self) -> W {
-        self.writer
+        self.io.into_inner()
     }
 }
 #[cfg(feature = "std")]
@@ -739,12 +736,12 @@ impl<W: std::io::Write, E: NdjsonStreamEncoder> NdjsonWriter<W, E> {
     #[doc = "Encodes and writes one framed record to the underlying writer, returning wire bytes written."]
     #[inline]
     pub fn write_record(&mut self, record: &[u8]) -> Result<usize, NdjsonWriteError> {
-        crate::io::run_vec_flush_sink(&mut self.writer, &mut self.scratch, |s| self.encoder.write_record(record, s))
+        self.io.run_sink(|s| self.encoder.write_record(record, s))
     }
     #[doc = "Flushes the underlying writer."]
     #[inline]
     pub fn flush(&mut self) -> Result<(), NdjsonWriteError> {
-        self.writer.flush().map_err(NdjsonWriteError::Io)
+        self.io.flush()
     }
     #[doc = "Returns the number of records written so far."]
     #[inline(always)]

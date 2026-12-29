@@ -497,7 +497,7 @@ impl PrefixTree {
         Ok(Self { fast, sub, single_sym: None })
     }
 
-    #[inline(always)]
+    #[inline]
     fn decode(&self, br: &mut BitBuf) -> Result<u16, BrReadErr> {
         if let Some(sym) = self.single_sym {
             return Ok(sym);

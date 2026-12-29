@@ -102,6 +102,89 @@ pub(crate) fn run_vec_flush_sink<W: Write, E: From<io::Error> + From<CE>, CE, T>
     sink.finish()?;
     Ok(val)
 }
+#[derive(Debug)]
+pub(crate) struct BufferedReaderCore<R, const BUF: usize> {
+    pub(crate) reader: R,
+    pub(crate) buf: SpillBuf<BUF>,
+    pub(crate) eof: bool,
+}
+impl<R, const BUF: usize> BufferedReaderCore<R, BUF> {
+    #[inline(always)]
+    pub(crate) const fn new(reader: R) -> Self {
+        Self { reader, buf: SpillBuf::new(), eof: false }
+    }
+    #[inline]
+    pub(crate) fn with_prefill(reader: R, prefill: &[u8]) -> Self {
+        Self { reader, buf: SpillBuf::with_prefill(prefill), eof: false }
+    }
+    #[inline(always)]
+    pub(crate) fn buffered(&self) -> &[u8] {
+        self.buf.buffered()
+    }
+    #[inline(always)]
+    pub(crate) fn base_and_slice(&self) -> (usize, &[u8]) {
+        self.buf.base_and_slice()
+    }
+    #[inline(always)]
+    pub(crate) fn slice_range(&self, start: usize, end: usize) -> &[u8] {
+        self.buf.slice_range(start, end)
+    }
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+    #[inline(always)]
+    pub(crate) fn maybe_reset(&mut self) {
+        self.buf.maybe_reset();
+    }
+    #[inline(always)]
+    pub(crate) fn advance(&mut self, n: usize, reset_if_empty: bool) {
+        self.buf.advance(n, reset_if_empty);
+    }
+    #[inline(always)]
+    pub(crate) fn into_inner(self) -> R {
+        self.reader
+    }
+}
+impl<R: Read, const BUF: usize> BufferedReaderCore<R, BUF> {
+    #[inline]
+    pub(crate) fn refill<E>(&mut self, cap: usize, on_io: impl FnOnce(io::Error) -> E, on_exhausted: impl FnOnce() -> E) -> Result<bool, E> {
+        self.buf.refill_state(&mut self.reader, &mut self.eof, cap, on_io, on_exhausted)
+    }
+}
+#[derive(Debug)]
+pub(crate) struct BufferedWriterCore<W> {
+    pub(crate) writer: W,
+    pub(crate) scratch: std::vec::Vec<u8>,
+}
+impl<W> BufferedWriterCore<W> {
+    #[inline(always)]
+    pub(crate) const fn new(writer: W) -> Self {
+        Self { writer, scratch: std::vec::Vec::new() }
+    }
+    #[inline(always)]
+    pub(crate) const fn get_ref(&self) -> &W {
+        &self.writer
+    }
+    #[inline(always)]
+    pub(crate) const fn get_mut(&mut self) -> &mut W {
+        &mut self.writer
+    }
+    #[inline(always)]
+    pub(crate) fn into_inner(self) -> W {
+        self.writer
+    }
+}
+impl<W: Write> BufferedWriterCore<W> {
+    #[inline]
+    pub(crate) fn run_sink<E: From<io::Error> + From<CE>, CE, T>(&mut self, f: impl FnOnce(&mut VecFlushSink<'_, W>) -> Result<T, CE>) -> Result<T, E> {
+        run_vec_flush_sink(&mut self.writer, &mut self.scratch, f)
+    }
+    #[inline]
+    pub(crate) fn flush<E: From<io::Error>>(&mut self) -> Result<(), E> {
+        self.writer.flush().map_err(E::from)
+    }
+}
 pub(crate) struct VecFlushSink<'a, W> {
     inner: &'a mut W,
     buf: &'a mut std::vec::Vec<u8>,
@@ -1074,7 +1157,7 @@ impl<R: Read, const BUF: usize> Body for ReadBody<R, BUF> {
         } else if n == want && want < max_read {
             self.next_want = want.saturating_mul(4).min(max_read);
         }
-        if self.remaining == Some(0) || n >= want / 4 {
+        if self.remaining == Some(0) {
             let mut out = core::mem::take(&mut self.scratch);
             out.truncate(n);
             return Ok(Some(BodyFrame::Data(out)));

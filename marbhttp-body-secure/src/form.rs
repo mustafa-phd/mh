@@ -15,7 +15,6 @@ pub use marbhttp_body::form::{form_decode_into, form_decode_slice, FormConfig, F
 use marbhttp_body::form::{FormDecoder, FormEncoder};
 #[cfg(feature = "std")]
 pub use marbhttp_body::form::{FormReadError, FormReader, FormWriteError, FormWriter};
-use marbhttp_header_secure::ByteSink;
 
 #[doc = "Hardened `application/x-www-form-urlencoded` configuration enforcing conservative DoS caps, strict `%XX` validation, and default NUL + UTF-8 checks."]
 #[non_exhaustive]
@@ -76,11 +75,10 @@ impl SecureFormEncoder {
     pub const fn new(config: SecureFormConfig) -> Self {
         Self(FormEncoder::with_policy(config))
     }
-    crate::delegate_methods!(0 => const fields_written(&self) -> usize : "Returns the number of fields written so far."; const wire_written(&self) -> u64 : "Returns total wire bytes written so far."; mut reset(&mut self) -> () : "Resets the encoder for reuse while preserving policy.";);
-    #[doc = "Validates `(name, value)` against [`SecureFormConfig`] and encodes the pair atomically into `out`."]
+    #[doc = "Consumes this encoder and returns the underlying policy-parameterized [`FormEncoder`]."]
     #[inline(always)]
-    pub fn field<S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], out: &mut S) -> Result<usize, FormError> {
-        self.0.field(name, value, out)
+    pub const fn into_inner(self) -> FormEncoder<SecureFormConfig> {
+        self.0
     }
     #[cfg(feature = "std")]
     #[doc = "Wraps this encoder around `writer` as a streaming [`SecureFormWriter`]."]
@@ -95,9 +93,22 @@ impl Default for SecureFormEncoder {
         Self::new(SecureFormConfig::new())
     }
 }
+impl core::ops::Deref for SecureFormEncoder {
+    type Target = FormEncoder<SecureFormConfig>;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl core::ops::DerefMut for SecureFormEncoder {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
 impl FormStreamEncoder for SecureFormEncoder {
-    #[inline]
-    fn field<S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], out: &mut S) -> Result<usize, FormError> {
+    #[inline(always)]
+    fn field<S: marbhttp_body::ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], out: &mut S) -> Result<usize, FormError> {
         self.0.field(name, value, out)
     }
     #[inline(always)]
@@ -110,7 +121,7 @@ impl FormStreamEncoder for SecureFormEncoder {
     }
     #[inline(always)]
     fn reset(&mut self) {
-        self.0.reset()
+        self.0.reset();
     }
 }
 #[cfg(feature = "std")]

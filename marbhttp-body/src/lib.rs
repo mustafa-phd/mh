@@ -61,10 +61,10 @@ pub use crate::form::{FormReadError, FormReader, FormWriteError, FormWriter};
 pub use crate::io::{BodyReader, BodyStreamReader, BodyWriter, Channel, ReadBody, Sender};
 pub use crate::multipart::{
     byteranges_wire_len, decode_rfc8187_utf8, extract_multipart_boundary, parse_content_disposition, unescape_quoted_string, validate_boundary, ContentDisposition, ContentRange, FieldRule, FormPartSpec, MultipartConfig,
-    MultipartDecoder, MultipartEncoder, MultipartError, MultipartFieldRules, MultipartPolicy, MultipartRuleMatcher, MultipartRuleSession, MultipartStep, MultipartStreamEncoder,
+    MultipartDecoder, MultipartEncoder, MultipartError, MultipartFieldRules, MultipartPolicy, MultipartPolicyConfig, MultipartRuleMatcher, MultipartRuleSession, MultipartStep, MultipartStreamEncoder,
 };
 #[cfg(feature = "alloc")]
-pub use crate::multipart::{collect_multipart_bounded, collect_multipart_bounded_with_rules, CollectedPart, MultipartBody, MultipartBodyBuilder, MultipartConstraints};
+pub use crate::multipart::{collect_multipart_bounded, collect_multipart_bounded_with_rules, CollectedPart, MultipartBody, MultipartBodyBuilder, MultipartBodyError, MultipartConstraints};
 #[cfg(feature = "std")]
 pub use crate::multipart::{MultipartField, MultipartPartWriter, MultipartReadError, MultipartReader, MultipartWriteError, MultipartWriter, RandomBoundaryEncoder};
 pub use crate::ndjson::{NdjsonConfig, NdjsonDecoder, NdjsonEncoder, NdjsonError, NdjsonFormat, NdjsonStep, NdjsonStreamEncoder};
@@ -2506,6 +2506,64 @@ impl UniformChunkMatcher {
         }
         Ok(true)
     }
+    #[inline(always)]
+    fn scan_uniform_run<'a, const TRACK_MAX: bool, const CHECK_LIMIT: bool>(self, mut rem: &'a [u8], sz: usize, rem_max: &mut u64, mut on_chunk: impl FnMut(&'a [u8])) -> &'a [u8] {
+        let (p0, step) = (self.p0, self.step);
+        let (step4, step8, o1, o2, o3) = (step * 4, step * 8, step, step * 2, step * 3);
+        let sz64 = sz as u64;
+        macro_rules! emit4 {
+            ($s:expr) => {
+                on_chunk(&$s[p0..o1]);
+                on_chunk(&$s[o1 + p0..o2]);
+                on_chunk(&$s[o2 + p0..o3]);
+                on_chunk(&$s[o3 + p0..step4]);
+            };
+        }
+        while rem.len() >= step8 + 2 && (!CHECK_LIMIT || sz64 * 8 <= *rem_max) {
+            let (s0, s1) = rem[..step8].split_at(step4);
+            if !self.matches8(s0, s1) {
+                break;
+            }
+            if TRACK_MAX {
+                *rem_max -= sz64 * 8;
+            }
+            emit4!(s0);
+            emit4!(s1);
+            rem = &rem[step8..];
+        }
+        if rem.len() >= step4 + 2 && (!CHECK_LIMIT || sz64 * 4 <= *rem_max) {
+            let s0 = &rem[..step4];
+            if self.matches4(s0) {
+                if TRACK_MAX {
+                    *rem_max -= sz64 * 4;
+                }
+                emit4!(s0);
+                rem = &rem[step4..];
+            }
+        }
+        if rem.len() >= o2 + 2 && (!CHECK_LIMIT || sz64 * 2 <= *rem_max) {
+            let s0 = &rem[..o2];
+            if self.matches2(s0) {
+                if TRACK_MAX {
+                    *rem_max -= sz64 * 2;
+                }
+                on_chunk(&s0[p0..o1]);
+                on_chunk(&s0[o1 + p0..o2]);
+                rem = &rem[o2..];
+            }
+        }
+        if rem.len() >= step + 2 && (!CHECK_LIMIT || sz64 <= *rem_max) {
+            let s0 = &rem[..step];
+            if self.matches1(s0) {
+                if TRACK_MAX {
+                    *rem_max -= sz64;
+                }
+                on_chunk(&s0[p0..step]);
+                rem = &rem[step..];
+            }
+        }
+        rem
+    }
 }
 #[cold]
 #[inline(never)]
@@ -2529,64 +2587,11 @@ fn decode_chunked_driver<'a, const CHK: bool, Out, E: From<BE>>(
             }
             if let Some(m) = UniformChunkMatcher::try_new::<CHK>(rem, n_hex, sz, (buf.len() - rem.len()) as u64, mb - rem_max) {
                 rem_ext_total -= ext_used;
-                let (p0, step) = (m.p0, m.step);
-                let (step4, step8, o1, o2, o3) = (step * 4, step * 8, step, step * 2, step * 3);
-                macro_rules! emit4 {
-                    ($s:expr) => {
-                        on_data(&$s[p0..o1]);
-                        on_data(&$s[o1 + p0..o2]);
-                        on_data(&$s[o2 + p0..o3]);
-                        on_data(&$s[o3 + p0..step4]);
-                    };
-                }
                 if CHK {
                     rem_max -= sz as u64;
                 }
                 on_data(&rem[hdr..end]);
-                rem = &rem[end..];
-                while rem.len() >= step8 + 2 {
-                    let (s0, s1) = rem[..step8].split_at(step4);
-                    if !m.matches8(s0, s1) {
-                        break;
-                    }
-                    if CHK {
-                        rem_max -= (sz as u64) * 8;
-                    }
-                    emit4!(s0);
-                    emit4!(s1);
-                    rem = &rem[step8..];
-                }
-                if rem.len() >= step4 + 2 {
-                    let s0 = &rem[..step4];
-                    if m.matches4(s0) {
-                        if CHK {
-                            rem_max -= (sz as u64) * 4;
-                        }
-                        emit4!(s0);
-                        rem = &rem[step4..];
-                    }
-                }
-                if rem.len() >= o2 + 2 {
-                    let s0 = &rem[..o2];
-                    if m.matches2(s0) {
-                        if CHK {
-                            rem_max -= (sz as u64) * 2;
-                        }
-                        on_data(&s0[p0..o1]);
-                        on_data(&s0[o1 + p0..o2]);
-                        rem = &rem[o2..];
-                    }
-                }
-                if rem.len() >= step + 2 {
-                    let s0 = &rem[..step];
-                    if m.matches1(s0) {
-                        if CHK {
-                            rem_max -= sz as u64;
-                        }
-                        on_data(&s0[p0..step]);
-                        rem = &rem[step..];
-                    }
-                }
+                rem = m.scan_uniform_run::<CHK, false>(&rem[end..], sz, &mut rem_max, &mut on_data);
                 let pos = buf.len() - rem.len();
                 if UniformChunkMatcher::match_crlf_zero_end::<CHK, E>(rem, pos as u64, mb - rem_max)? {
                     return Ok(on_empty(pos + 7));
@@ -3293,9 +3298,12 @@ impl ChunkedPullCore {
             }
             (w, rem_max) = (w + szu, rem_max - sz);
             if let Some(m) = fast_u {
-                while de + m.step + 2 <= len && sz <= rem_max && m.matches1(&buf[de..]) {
+                let tail_len = m.scan_uniform_run::<true, true>(&buf[de..len], szu, &mut rem_max, |_| {}).len();
+                let run_end = len - tail_len;
+                while de < run_end {
                     buf.copy_within(de + m.p0..de + m.step, w);
-                    (w, de, rem_max) = (w + szu, de + m.step, rem_max - sz);
+                    w += szu;
+                    de += m.step;
                 }
                 if UniformChunkMatcher::match_crlf_zero_end::<CHK, P::Error>(&buf[de..], base + de as u64, mb - rem_max)? {
                     let (ts, end, tot) = (de + 5, de + 7, mb - rem_max);
@@ -3979,9 +3987,43 @@ impl<P: BodyPolicy> BodyDecoder<P> {
                     self.core.finish_done(next_read);
                     return Ok(DrainStep::Done { consumed: pos + 5 });
                 }
-                let Some((sz, hdr, _, ext_used)) = parse_chunk_hdr_fast(rem, me.min(rem_ext)) else { break };
-                let step = hdr + sz + 2;
-                if step > rem.len() || !starts_with_crlf(&rem[hdr + sz..]) || (sz as u64) > rem_max {
+                let Some((sz, hdr, n_hex, ext_used)) = parse_chunk_hdr_fast(rem, me.min(rem_ext)) else { break };
+                let (end, step) = (hdr + sz, hdr + sz + 2);
+                if step > rem.len() || (sz as u64) > rem_max {
+                    break;
+                }
+                if let Some(m) = UniformChunkMatcher::try_new::<true>(rem, n_hex, sz, self.core.read, self.core.total) {
+                    let start_rem_max = rem_max;
+                    rem_max -= sz as u64;
+                    let tail = m.scan_uniform_run::<true, true>(&rem[end..], sz, &mut rem_max, |_| {});
+                    let adv = rem.len() - end - tail.len();
+                    let wire_before_tail = (end + adv) as u64;
+                    let total_added = start_rem_max - rem_max;
+                    let next_read = self.core.read.saturating_add(wire_before_tail);
+                    let next_total = self.core.total.saturating_add(total_added);
+                    if UniformChunkMatcher::match_crlf_zero_end::<true, P::Error>(tail, next_read, next_total).map_err(|e| self.core.latch_if_needed::<P>(e))? {
+                        self.core.total = next_total;
+                        self.core.finish_done(next_read.saturating_add(7));
+                        return Ok(DrainStep::Done { consumed: pos + end + adv + 7 });
+                    }
+                    if !starts_with_crlf(tail) {
+                        pos += end + adv;
+                        self.core.read = next_read;
+                        self.core.total = next_total;
+                        self.core.remaining = 0;
+                        self.core.state = PS::DataCrlf;
+                        break;
+                    }
+                    pos += end + adv + 2;
+                    self.core.read = next_read.saturating_add(2);
+                    self.core.total = next_total;
+                    if ext_used != 0 {
+                        rem_ext -= ext_used;
+                        self.core.budget_bytes = self.core.budget_bytes.saturating_add(ext_used.min(u32::MAX as usize) as u32);
+                    }
+                    continue;
+                }
+                if !starts_with_crlf(&rem[end..]) {
                     break;
                 }
                 let next_read = self.core.read.saturating_add(step as u64);

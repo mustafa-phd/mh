@@ -27,8 +27,8 @@ pub use crate::form::collect_form_bounded;
 pub use crate::form::{FormReadError, FormWriteError, SecureFormReader, SecureFormWriter};
 pub use crate::form::{FormStreamDecoder, FormStreamEncoder, SecureFormConfig, SecureFormDecoder, SecureFormEncoder};
 #[cfg(feature = "alloc")]
-pub use crate::multipart::{collect_multipart_bounded_with_rules, MultipartBody, MultipartBodyBuilder, MultipartConstraints, SecureMultipartBodyBuilder};
-pub use crate::multipart::{ContentRange, MultipartRuleMatcher, MultipartRuleSession, MultipartStreamEncoder, SecureMultipartConfig, SecureMultipartDecoder, SecureMultipartEncoder};
+pub use crate::multipart::{collect_multipart_bounded_with_rules, MultipartBody, MultipartBodyBuilder, MultipartBodyError, MultipartConstraints, SecureMultipartBodyBuilder};
+pub use crate::multipart::{ContentRange, MultipartRuleMatcher, MultipartRuleSession, MultipartStreamEncoder, SecureMultipartConfig, SecureMultipartDecoder, SecureMultipartEncodePolicy, SecureMultipartEncoder};
 #[cfg(feature = "std")]
 pub use crate::multipart::{MultipartReadError, MultipartWriteError, RandomBoundaryEncoder, SecureMultipartField, SecureMultipartPartWriter, SecureMultipartReader, SecureMultipartWriter};
 pub use crate::sse::{SecureSseConfig, SecureSseDecoder, SecureSseEncoder, SseStreamEncoder};
@@ -62,8 +62,7 @@ use marbhttp_header_secure::{
 use {Framing as SF, RequestMethod as RM, SecureBodyConfig as SC, SecureBodyError as SE};
 type R<T> = Result<T, SE>;
 macro_rules! delegate_inner_builders { ($($fn:ident($ty:ty) : $doc:literal;)*) => { $(#[doc = $doc] #[inline(always)] pub const fn $fn(mut self, v: $ty) -> Self { (self.inner = self.inner.$fn(v), self).1 })* }; }
-macro_rules! delegate_methods { ($field:tt => $(const $cf:ident(&self) -> $cr:ty : $cd:literal;)* $(mut $mf:ident(&mut $ms:ident $(, $mp:ident: $mt:ty)*) -> $mr:ty : $md:literal;)*) => { $(#[doc = $cd] #[inline(always)] pub const fn $cf(&self) -> $cr { self.$field.$cf() })* $(#[doc = $md] #[inline] pub fn $mf(&mut $ms $(, $mp: $mt)*) -> $mr { $ms.$field.$mf($($mp),*) })* }; }
-pub(crate) use {delegate_inner_builders, delegate_methods};
+pub(crate) use delegate_inner_builders;
 marbhttp_body::define_body_error!(#[doc = "Errors returned by secure HTTP body decoders and trailer validators."] SecureBodyError { Incomplete => "incomplete HTTP body", BodyTooLarge => "body exceeds configured maximum size", MalformedChunkSize => "malformed chunk size", ChunkSizeOverflow => "chunk size overflow", MalformedChunkExtension => "malformed chunk extension", MissingChunkTerminator => "missing chunk terminator", MalformedTrailer => "malformed trailer", TrailerFramingHeader => "forbidden framing header in trailer", TrailerUnderscore => "underscore not allowed in trailer name", TrailerMalformedName => "malformed trailer header name", TrailerMalformedValue => "malformed trailer header value", TrailerNotAllowed => "trailer header not permitted by allowlist", FramingConflict => "conflicting HTTP body framing headers", MalformedContentLength => "malformed Content-Length header", OverheadTooLarge => "chunked framing overhead exceeds limit", ExpectationFailed => "unsupported HTTP Expect header (417 Expectation Failed)" });
 marbhttp_body::define_config_builders!(#[doc = "Secure-by-default body decoding limits."] SecureBodyConfig {
     max_body: u64 = 16 * 1024 * 1024 => with_max_body : "Maximum decoded body size in bytes (default: 16 MiB).",
@@ -347,8 +346,13 @@ fn next_allowlist_seed() -> u64 {
     }
 }
 #[inline(always)]
-fn hash_header_ci(name: &[u8], seed: u64) -> u32 {
-    let mixed = marbhttp_header_secure::_swar::hash_bytes_wy::<true>(name, seed);
+const fn fold_allowlist_seed(seed: u64) -> u32 {
+    (seed ^ (seed >> 32)) as u32
+}
+#[inline(always)]
+fn hash_header_ci(name: &[u8], seed: u32) -> u32 {
+    let wide = DEFAULT_ALLOWLIST_SEED ^ u64::from(seed) ^ (u64::from(seed.rotate_left(13)) << 32);
+    let mixed = marbhttp_header_secure::_swar::hash_bytes_wy::<true>(name, wide);
     (mixed ^ (mixed >> 32)) as u32
 }
 #[inline(always)]
@@ -361,13 +365,13 @@ fn allowlist_slot_and_tag(h: u32) -> (usize, u8) {
 #[derive(Clone, Copy, Debug)]
 pub struct TrailerAllowlist<'a> {
     known_mask: [u64; 2],
-    seed: u64,
-    slots: [u8; ALLOWLIST_SLOTS],
-    custom_len_mask: u32,
+    seed: u32,
+    custom_len_mask: u16,
     custom_len: u8,
+    slots: [u8; ALLOWLIST_SLOTS],
     custom: [&'a [u8]; MAX_CUSTOM_ALLOWLIST],
 }
-const _: () = assert!(core::mem::size_of::<TrailerAllowlist<'_>>() <= 312);
+const _: () = assert!(core::mem::size_of::<TrailerAllowlist<'_>>() <= 304);
 const _: () = assert!(core::mem::align_of::<TrailerAllowlist<'_>>() == core::mem::align_of::<u64>());
 impl PartialEq for TrailerAllowlist<'_> {
     #[inline]
@@ -423,11 +427,11 @@ impl<'a> TrailerAllowlist<'a> {
     #[doc = "Creates an empty allowlist initialized with an explicit hash `seed` (useful in `no_std` or deterministic environments)."]
     #[inline(always)]
     pub const fn empty_with_seed(seed: u64) -> Self {
-        Self { known_mask: [0; 2], seed, slots: ALLOWLIST_EMPTY_SLOTS, custom_len_mask: 0, custom_len: 0, custom: [b""; MAX_CUSTOM_ALLOWLIST] }
+        Self { known_mask: [0; 2], seed: fold_allowlist_seed(seed), custom_len_mask: 0, custom_len: 0, slots: ALLOWLIST_EMPTY_SLOTS, custom: [b""; MAX_CUSTOM_ALLOWLIST] }
     }
     #[inline(always)]
     const fn overflowed() -> Self {
-        Self { known_mask: [0; 2], seed: DEFAULT_ALLOWLIST_SEED, slots: ALLOWLIST_EMPTY_SLOTS, custom_len_mask: 0, custom_len: ALLOWLIST_OVERFLOW, custom: [b""; MAX_CUSTOM_ALLOWLIST] }
+        Self { known_mask: [0; 2], seed: fold_allowlist_seed(DEFAULT_ALLOWLIST_SEED), custom_len_mask: 0, custom_len: ALLOWLIST_OVERFLOW, slots: ALLOWLIST_EMPTY_SLOTS, custom: [b""; MAX_CUSTOM_ALLOWLIST] }
     }
     #[doc = "Returns `true` if construction exceeded [`MAX_CUSTOM_ALLOWLIST`] custom names (causing this allowlist to fail closed)."]
     #[inline(always)]
@@ -463,7 +467,7 @@ impl<'a> TrailerAllowlist<'a> {
                 self.custom[len] = n;
                 self.slots[slot] = want_tag | (len as u8);
                 self.custom_len = (len + 1) as u8;
-                self.custom_len_mask |= 1u32 << n.len().min(31);
+                self.custom_len_mask |= 1u16 << n.len().min(15);
                 return true;
             } else if (entry & 0xF0) == want_tag && marbhttp_header_secure::_swar::eq_ascii_ci(n, self.custom[(entry & 0x0F) as usize]) {
                 return true;
@@ -480,7 +484,7 @@ impl<'a> TrailerAllowlist<'a> {
     }
     #[cold]
     #[inline(never)]
-    fn rollback_extend(&mut self, saved_known: [u64; 2], saved_len: u8, saved_len_mask: u32) {
+    fn rollback_extend(&mut self, saved_known: [u64; 2], saved_len: u8, saved_len_mask: u16) {
         self.known_mask = saved_known;
         self.custom_len_mask = saved_len_mask;
         let (cur, prev) = (self.custom_len as usize, saved_len as usize);
@@ -574,7 +578,7 @@ impl<'a> TrailerAllowlist<'a> {
     }
     #[inline(always)]
     fn contains_custom(&self, name: &[u8]) -> bool {
-        if (self.custom_len_mask & (1u32 << name.len().min(31))) == 0 {
+        if (self.custom_len_mask & (1u16 << name.len().min(15))) == 0 {
             return false;
         }
         if self.custom_len <= 2 {
@@ -735,15 +739,17 @@ impl<'a> SecureAllowlistConfig<'a> {
     }
 }
 marbhttp_body::impl_body_policy!(SecureAllowlistConfig<'_>, SE, |s| &s.config, |s, b, p, nc| scan_trl_opt(b, p, nc, &s.config, s.allowlist), |s, b, p, eol, nc| validate_secure_trailer_with_eol(b, p, eol, nc, &s.config, s.allowlist), |s, n| match s.allowlist { Some(a) => secure_trailer_name_fast_with_allow(n, a), None => secure_trailer_name_fast_no_allow(n) }, |s, h, v| s.config.framing_keep_alive_and_expect_from_request_headers(h, v), |s, h, v, c, m| s.config.framing_and_keep_alive_from_response_headers(h, v, c, m), max_name: |s| s.config.max_trailer_name, ctl: true);
+const OUTBOUND_MAX_TRAILERS_MASK: u32 = 0x3FFF_FFFF;
+const OUTBOUND_FLAG_STRICT_US: u32 = 1 << 31;
+const OUTBOUND_FLAG_HAS_ALLOWLIST: u32 = 1 << 30;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct OutboundTrailerLimits {
-    max_trailers: u32,
+    max_trailers_flags: u32,
     max_trailer_line: u32,
     max_total_trailer_bytes: u32,
     max_trailer_name: u32,
-    strict_no_underscores: bool,
-    has_allowlist: bool,
 }
+const _: () = assert!(core::mem::size_of::<OutboundTrailerLimits>() == 16);
 impl OutboundTrailerLimits {
     #[inline(always)]
     const fn from_config(c: SC) -> Self {
@@ -754,24 +760,35 @@ impl OutboundTrailerLimits {
                 v as u32
             }
         }
-        Self {
-            max_trailers: sat(c.max_trailers),
-            max_trailer_line: sat(c.max_trailer_line),
-            max_total_trailer_bytes: sat(c.max_total_trailer_bytes),
-            max_trailer_name: sat(c.max_trailer_name),
-            strict_no_underscores: c.strict_no_underscores,
-            has_allowlist: false,
-        }
+        let mt = if c.max_trailers > OUTBOUND_MAX_TRAILERS_MASK as usize { OUTBOUND_MAX_TRAILERS_MASK } else { c.max_trailers as u32 };
+        let flags = if c.strict_no_underscores { OUTBOUND_FLAG_STRICT_US } else { 0 };
+        Self { max_trailers_flags: mt | flags, max_trailer_line: sat(c.max_trailer_line), max_total_trailer_bytes: sat(c.max_total_trailer_bytes), max_trailer_name: sat(c.max_trailer_name) }
+    }
+    #[inline(always)]
+    const fn max_trailers(self) -> usize {
+        (self.max_trailers_flags & OUTBOUND_MAX_TRAILERS_MASK) as usize
+    }
+    #[inline(always)]
+    const fn strict_no_underscores(self) -> bool {
+        (self.max_trailers_flags & OUTBOUND_FLAG_STRICT_US) != 0
+    }
+    #[inline(always)]
+    const fn has_allowlist(self) -> bool {
+        (self.max_trailers_flags & OUTBOUND_FLAG_HAS_ALLOWLIST) != 0
+    }
+    #[inline(always)]
+    const fn set_has_allowlist(&mut self) {
+        self.max_trailers_flags |= OUTBOUND_FLAG_HAS_ALLOWLIST;
     }
 }
 #[inline]
 fn check_outbound_trailer_dual(count: usize, total_bytes: usize, name: &[u8], value: &[u8], has_us: bool, lim: OutboundTrailerLimits, allow: [Option<&TrailerAllowlist<'_>>; 2]) -> Result<(), EncodeError> {
     bail_if!(name.len() > lim.max_trailer_name as usize, EncodeError::InvalidTrailerName);
     bail_if!(
-        count > lim.max_trailers as usize
+        count > lim.max_trailers()
             || total_bytes > lim.max_total_trailer_bytes as usize
             || name.len().saturating_add(value.len()).saturating_add(2) > lim.max_trailer_line as usize
-            || (has_us && (matches_obfuscated(name, OBF_TRAILER) || lim.strict_no_underscores)),
+            || (has_us && (matches_obfuscated(name, OBF_TRAILER) || lim.strict_no_underscores())),
         EncodeError::ForbiddenTrailer
     );
     if !has_us && allow.iter().flatten().any(|a| a.has_known()) {
@@ -781,10 +798,6 @@ fn check_outbound_trailer_dual(count: usize, total_bytes: usize, name: &[u8], va
         bail_if!(is_forbidden_trailer_fast(name) || allow.iter().flatten().any(|a| !a.contains_custom(name)), EncodeError::ForbiddenTrailer);
     }
     Ok(())
-}
-#[inline]
-fn slice_allowlist_contains(allow: &[&[u8]], name: &[u8]) -> bool {
-    !name.is_empty() && allow.iter().any(|&a| !a.is_empty() && marbhttp_header_secure::_swar::eq_ascii_ci(a, name))
 }
 #[inline]
 fn check_outbound_trailer(count: usize, total_bytes: usize, name: &[u8], value: &[u8], has_us: bool, lim: OutboundTrailerLimits, allowlist: Option<&TrailerAllowlist<'_>>) -> Result<(), EncodeError> {
@@ -855,7 +868,7 @@ pub struct SecureEncodePolicy {
     limits: OutboundTrailerLimits,
     allowlist: TrailerAllowlist<'static>,
 }
-const _: () = assert!(core::mem::size_of::<SecureEncodePolicy>() <= 336);
+const _: () = assert!(core::mem::size_of::<SecureEncodePolicy>() <= 320);
 impl SecureEncodePolicy {
     #[doc = "Creates a new outbound policy using `config` with no allowlist restriction."]
     #[inline(always)]
@@ -864,7 +877,7 @@ impl SecureEncodePolicy {
     }
     #[inline(always)]
     const fn allowlist_ref(&self) -> Option<&TrailerAllowlist<'static>> {
-        if self.limits.has_allowlist {
+        if self.limits.has_allowlist() {
             Some(&self.allowlist)
         } else {
             None
@@ -873,18 +886,18 @@ impl SecureEncodePolicy {
     #[inline(always)]
     fn set_try_trailer_allowlist(&mut self, allowlist: &'static [&'static [u8]]) -> Result<(), EncodeError> {
         self.allowlist = TrailerAllowlist::try_from_slice(allowlist)?;
-        self.limits.has_allowlist = true;
+        self.limits.set_has_allowlist();
         Ok(())
     }
     #[inline(always)]
     fn set_trailer_allowlist(&mut self, allowlist: &'static [&'static [u8]]) {
         self.allowlist = TrailerAllowlist::from_slice(allowlist);
-        self.limits.has_allowlist = true;
+        self.limits.set_has_allowlist();
     }
     #[inline(always)]
     const fn set_compiled_allowlist(&mut self, allowlist: TrailerAllowlist<'static>) {
         self.allowlist = allowlist;
-        self.limits.has_allowlist = true;
+        self.limits.set_has_allowlist();
     }
     #[doc = "Restricts emitted trailer names (case-insensitively) to `allowlist`, returning `Err(EncodeError::ForbiddenTrailer)` if more than [`MAX_CUSTOM_ALLOWLIST`] (16) custom names are supplied."]
     #[inline(always)]
@@ -917,17 +930,10 @@ impl_default!(SecureAllowlistEncodePolicy<'_> => Self::new(SC::new(), None); Sec
 fn validate_large_allowlist(allowlist: &[&[u8]]) -> Result<(), EncodeError> {
     TrailerAllowlist::try_from_slice(allowlist).map(|_| ())
 }
-#[cold]
-#[inline(never)]
-fn finish_with_large_allowlist<C, I>(ctx: C, chained: I, allowlist: &[&[u8]], on_large: impl FnOnce(C, I, &TrailerAllowlist<'_>) -> Result<usize, EncodeError>) -> Result<usize, EncodeError> {
-    let compiled = TrailerAllowlist::try_from_slice(allowlist)?;
-    on_large(ctx, chained, &compiled)
-}
 #[inline]
 fn finish_with_slice_allowlist<'a, C, I>(
     ctx: C, trailers: I, allowlist: &[&[u8]], on_empty: impl FnOnce(C) -> Result<usize, EncodeError>,
-    on_small: impl FnOnce(C, core::iter::Chain<core::iter::Once<(&'a [u8], &'a [u8])>, I::IntoIter>) -> Result<usize, EncodeError>,
-    on_large: impl FnOnce(C, core::iter::Chain<core::iter::Once<(&'a [u8], &'a [u8])>, I::IntoIter>, &TrailerAllowlist<'_>) -> Result<usize, EncodeError>,
+    on_compiled: impl FnOnce(C, core::iter::Chain<core::iter::Once<(&'a [u8], &'a [u8])>, I::IntoIter>, &TrailerAllowlist<'_>) -> Result<usize, EncodeError>,
 ) -> Result<usize, EncodeError>
 where
     I: IntoIterator<Item = (&'a [u8], &'a [u8])>,
@@ -939,12 +945,8 @@ where
         }
         return on_empty(ctx);
     };
-    let chained = core::iter::once(first).chain(iter);
-    if allowlist.len() <= MAX_CUSTOM_ALLOWLIST {
-        on_small(ctx, chained)
-    } else {
-        finish_with_large_allowlist(ctx, chained, allowlist, on_large)
-    }
+    let compiled = TrailerAllowlist::try_from_slice(allowlist)?;
+    on_compiled(ctx, core::iter::once(first).chain(iter), &compiled)
 }
 macro_rules! pub_fns { ($($name:ident $([$($g:tt)*])? ($($p:ident: $pt:ty),*) -> $ret:ty : $doc:literal => $body:expr;)*) => { $(#[doc = $doc] #[inline] pub fn $name $(<$($g)*>)? ($($p: $pt),*) -> $ret { $body })* }; }
 pub_fns!(
@@ -965,7 +967,6 @@ pub_fns!(
                 trailers,
                 a,
                 |out| marbhttp_body::encode::encode_chunk_end(out),
-                |out, it| marbhttp_body::encode::encode_chunk_end_with_trailers_checked(it, out, |n, tb, name, val, has_us| { check_outbound_trailer(n, tb, name, val, has_us, lim, None)?; bail_if!(!slice_allowlist_contains(a, name), EncodeError::ForbiddenTrailer); Ok(()) }),
                 |out, it, compiled| marbhttp_body::encode::encode_chunk_end_with_trailers_checked(it, out, |n, tb, name, val, has_us| check_outbound_trailer(n, tb, name, val, has_us, lim, Some(compiled))),
             ),
         }
@@ -991,11 +992,10 @@ pub trait SecureOutboundPolicy: marbhttp_body::EncodePolicy + Copy {
     fn check_with_compiled_allowlist(&self, count: usize, total_bytes: usize, name: &[u8], value: &[u8], has_us: bool, allowlist: &TrailerAllowlist<'_>) -> Result<(), EncodeError>;
 }
 impl SecureOutboundPolicy for SC {
-    #[inline(always)]
+    #[inline]
     fn check_with_slice_allowlist(&self, count: usize, total_bytes: usize, name: &[u8], value: &[u8], has_us: bool, allowlist: &[&[u8]]) -> Result<(), EncodeError> {
-        check_outbound_trailer(count, total_bytes, name, value, has_us, OutboundTrailerLimits::from_config(*self), None)?;
-        bail_if!(!slice_allowlist_contains(allowlist, name), EncodeError::ForbiddenTrailer);
-        Ok(())
+        let compiled = TrailerAllowlist::try_from_slice(allowlist)?;
+        self.check_with_compiled_allowlist(count, total_bytes, name, value, has_us, &compiled)
     }
     #[inline(always)]
     fn check_with_compiled_allowlist(&self, count: usize, total_bytes: usize, name: &[u8], value: &[u8], has_us: bool, allowlist: &TrailerAllowlist<'_>) -> Result<(), EncodeError> {
@@ -1003,11 +1003,10 @@ impl SecureOutboundPolicy for SC {
     }
 }
 impl SecureOutboundPolicy for SecureEncodePolicy {
-    #[inline(always)]
+    #[inline]
     fn check_with_slice_allowlist(&self, count: usize, total_bytes: usize, name: &[u8], value: &[u8], has_us: bool, allowlist: &[&[u8]]) -> Result<(), EncodeError> {
-        check_outbound_trailer(count, total_bytes, name, value, has_us, self.limits, self.allowlist_ref())?;
-        bail_if!(!slice_allowlist_contains(allowlist, name), EncodeError::ForbiddenTrailer);
-        Ok(())
+        let compiled = TrailerAllowlist::try_from_slice(allowlist)?;
+        self.check_with_compiled_allowlist(count, total_bytes, name, value, has_us, &compiled)
     }
     #[inline(always)]
     fn check_with_compiled_allowlist(&self, count: usize, total_bytes: usize, name: &[u8], value: &[u8], has_us: bool, allowlist: &TrailerAllowlist<'_>) -> Result<(), EncodeError> {
@@ -1050,7 +1049,6 @@ macro_rules! impl_secure_encoder { ($name:ident, $alias:ident, $inner:ident, $do
                     trailers,
                     allowlist,
                     |(enc, out)| enc.finish(out),
-                    |(enc, out), it| enc.finish_with_trailers_with_policy(it, out, |policy, n, tb, name, val, has_us| policy.check_with_slice_allowlist(n, tb, name, val, has_us, allowlist)),
                     |(enc, out), it, compiled| enc.finish_with_trailers_with_policy(it, out, |policy, n, tb, name, val, has_us| policy.check_with_compiled_allowlist(n, tb, name, val, has_us, compiled)),
                 )
             }

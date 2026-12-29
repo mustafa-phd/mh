@@ -72,7 +72,7 @@ enum SseState {
     Line,
     Errored,
 }
-#[doc = "Zero-cost decode policy trait parameterizing [`SseDecoder`] and [`SseEventDecoder`]."]
+#[doc = "Zero-cost decode policy trait parameterizing [`SseDecoder`] and `SseEventDecoder`."]
 pub trait SsePolicy: Copy {
     #[doc = "Returns the effective [`SseConfig`] limits for this policy."]
     fn config(&self) -> SseConfig;
@@ -1115,16 +1115,15 @@ define_io_codec_error!(#[doc = "Error returned by [`SseWriter`]."] SseWriteError
 #[doc = "Ergonomic streaming Server-Sent Events writer over any [`std::io::Write`] and [`SseStreamEncoder`]."]
 #[derive(Debug)]
 pub struct SseWriter<W, E = SseEncoder> {
-    writer: W,
+    io: crate::io::BufferedWriterCore<W>,
     encoder: E,
-    scratch: std::vec::Vec<u8>,
 }
 #[cfg(feature = "std")]
 impl<W, E> SseWriter<W, E> {
     #[doc = "Wraps `writer` and `encoder` into a streaming SSE writer."]
     #[inline(always)]
     pub const fn new(writer: W, encoder: E) -> Self {
-        Self { writer, encoder, scratch: std::vec::Vec::new() }
+        Self { io: crate::io::BufferedWriterCore::new(writer), encoder }
     }
     #[doc = "Returns a shared reference to the underlying SSE encoder."]
     #[inline(always)]
@@ -1139,7 +1138,7 @@ impl<W, E> SseWriter<W, E> {
     #[doc = "Consumes this writer and returns the underlying `W`."]
     #[inline]
     pub fn into_inner(self) -> W {
-        self.writer
+        self.io.into_inner()
     }
 }
 #[cfg(feature = "std")]
@@ -1147,47 +1146,47 @@ impl<W: std::io::Write, E: SseStreamEncoder> SseWriter<W, E> {
     #[doc = "Writes a `data:` payload (splitting multi-line input) to the underlying writer."]
     #[inline]
     pub fn data(&mut self, data: &[u8]) -> Result<usize, SseWriteError> {
-        crate::io::run_vec_flush_sink(&mut self.writer, &mut self.scratch, |s| self.encoder.data(data, s))
+        self.io.run_sink(|s| self.encoder.data(data, s))
     }
     #[doc = "Writes an `event: <type>\\n` line to the underlying writer."]
     #[inline]
     pub fn event(&mut self, event_type: &[u8]) -> Result<usize, SseWriteError> {
-        crate::io::run_vec_flush_sink(&mut self.writer, &mut self.scratch, |s| self.encoder.event(event_type, s))
+        self.io.run_sink(|s| self.encoder.event(event_type, s))
     }
     #[doc = "Writes an `id: <id>\\n` line to the underlying writer."]
     #[inline]
     pub fn id(&mut self, id: &[u8]) -> Result<usize, SseWriteError> {
-        crate::io::run_vec_flush_sink(&mut self.writer, &mut self.scratch, |s| self.encoder.id(id, s))
+        self.io.run_sink(|s| self.encoder.id(id, s))
     }
     #[doc = "Writes a `retry: <millis>\\n` line to the underlying writer."]
     #[inline]
     pub fn retry(&mut self, millis: u64) -> Result<usize, SseWriteError> {
-        crate::io::run_vec_flush_sink(&mut self.writer, &mut self.scratch, |s| self.encoder.retry(millis, s))
+        self.io.run_sink(|s| self.encoder.retry(millis, s))
     }
     #[doc = "Writes a `: <text>\\n` comment line to the underlying writer."]
     #[inline]
     pub fn comment(&mut self, text: &[u8]) -> Result<usize, SseWriteError> {
-        crate::io::run_vec_flush_sink(&mut self.writer, &mut self.scratch, |s| self.encoder.comment(text, s))
+        self.io.run_sink(|s| self.encoder.comment(text, s))
     }
     #[doc = "Writes a keep-alive ping comment (`:\\n`) to the underlying writer."]
     #[inline]
     pub fn keep_alive(&mut self) -> Result<usize, SseWriteError> {
-        crate::io::run_vec_flush_sink(&mut self.writer, &mut self.scratch, |s| self.encoder.keep_alive(s))
+        self.io.run_sink(|s| self.encoder.keep_alive(s))
     }
     #[doc = "Writes the blank event-dispatch line (`\\n`) to the underlying writer."]
     #[inline]
     pub fn end_event(&mut self) -> Result<usize, SseWriteError> {
-        crate::io::run_vec_flush_sink(&mut self.writer, &mut self.scratch, |s| self.encoder.end_event(s))
+        self.io.run_sink(|s| self.encoder.end_event(s))
     }
     #[doc = "Atomically encodes and writes a complete structured [`SseEvent`] to the underlying writer."]
     #[inline]
     pub fn encode_event(&mut self, ev: &SseEvent<'_>) -> Result<usize, SseWriteError> {
-        crate::io::run_vec_flush_sink(&mut self.writer, &mut self.scratch, |s| self.encoder.encode_event(ev, s))
+        self.io.run_sink(|s| self.encoder.encode_event(ev, s))
     }
     #[doc = "Flushes the underlying writer."]
     #[inline]
     pub fn flush(&mut self) -> Result<(), SseWriteError> {
-        self.writer.flush().map_err(SseWriteError::Io)
+        self.io.flush()
     }
     #[doc = "Returns total wire bytes written so far."]
     #[inline(always)]
@@ -1199,10 +1198,8 @@ impl<W: std::io::Write, E: SseStreamEncoder> SseWriter<W, E> {
 #[doc = "Ergonomic streaming Server-Sent Events reader over any [`std::io::Read`] and [`SseStreamDecoder`]."]
 #[derive(Debug)]
 pub struct SseReader<R, D = SseEventDecoder, const BUF: usize = 4096> {
-    reader: R,
+    io: crate::io::BufferedReaderCore<R, BUF>,
     decoder: D,
-    buf: crate::io::SpillBuf<BUF>,
-    eof: bool,
     done: bool,
 }
 #[cfg(feature = "std")]
@@ -1210,12 +1207,12 @@ impl<R, D, const BUF: usize> SseReader<R, D, BUF> {
     #[doc = "Wraps `reader` and `decoder` into a streaming SSE reader."]
     #[inline]
     pub const fn new(reader: R, decoder: D) -> Self {
-        Self { reader, decoder, buf: crate::io::SpillBuf::new(), eof: false, done: false }
+        Self { io: crate::io::BufferedReaderCore::new(reader), decoder, done: false }
     }
     #[doc = "Wraps `reader` and `decoder` seeded with leftover `prefill` bytes."]
     #[inline]
     pub fn with_prefill(reader: R, decoder: D, prefill: &[u8]) -> Self {
-        Self { reader, decoder, buf: crate::io::SpillBuf::with_prefill(prefill), eof: false, done: false }
+        Self { io: crate::io::BufferedReaderCore::with_prefill(reader, prefill), decoder, done: false }
     }
     #[doc = "Returns a shared reference to the underlying SSE decoder."]
     #[inline(always)]
@@ -1230,12 +1227,12 @@ impl<R, D, const BUF: usize> SseReader<R, D, BUF> {
     #[doc = "Returns any unconsumed bytes remaining in the internal read buffer."]
     #[inline(always)]
     pub fn remaining_buffered(&self) -> &[u8] {
-        self.buf.buffered()
+        self.io.buffered()
     }
     #[doc = "Consumes this reader and returns the underlying `R`."]
     #[inline]
     pub fn into_inner(self) -> R {
-        self.reader
+        self.io.into_inner()
     }
 }
 #[cfg(feature = "std")]
@@ -1256,7 +1253,7 @@ impl<R: std::io::Read, D: SseStreamDecoder, const BUF: usize> SseReader<R, D, BU
     #[inline]
     fn refill(&mut self) -> Result<bool, SseReadError> {
         let cap = self.decoder.config().max_line_bytes.saturating_add(4);
-        self.buf.refill_state(&mut self.reader, &mut self.eof, cap, SseReadError::Io, || SseReadError::Sse(SE::LineTooLong))
+        self.io.refill(cap, SseReadError::Io, || SseReadError::Sse(SE::LineTooLong))
     }
     #[doc = "Reads and returns the next complete WHATWG §9.2 [`OwnedSseEvent`], or `Ok(None)` on EOF."]
     pub fn next_event(&mut self) -> Result<Option<OwnedSseEvent>, SseReadError> {
@@ -1269,9 +1266,9 @@ impl<R: std::io::Read, D: SseStreamDecoder, const BUF: usize> SseReader<R, D, BU
             return Ok(false);
         }
         loop {
-            self.buf.maybe_reset();
-            let (dispatched, consumed) = self.decoder.step_into(self.buf.buffered(), out)?;
-            self.buf.advance(consumed, true);
+            self.io.maybe_reset();
+            let (dispatched, consumed) = self.decoder.step_into(self.io.buffered(), out)?;
+            self.io.advance(consumed, true);
             if dispatched {
                 return Ok(true);
             }
