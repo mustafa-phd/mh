@@ -1968,3 +1968,744 @@ impl StreamCodec for ZstdDecoder {
         }
     }
 }
+
+const ENC_WINDOW_SIZE: usize = MAX_BLOCK_SIZE;
+const ENC_HASH_BITS: usize = 14;
+const ENC_HASH_SIZE: usize = 1 << ENC_HASH_BITS;
+const ENC_HASH_SHIFT: u32 = 32 - (ENC_HASH_BITS as u32);
+const ENC_WINDOW_DESCRIPTOR: u8 = 7 << 3; // 1 << (10 + 7) = 128 KiB
+const ENC_NO_POS: u32 = u32::MAX;
+
+#[derive(Clone, Copy)]
+struct FseEncTable<const SYMS: usize, const SIZE: usize> {
+    states: [u8; SIZE],
+    sym_start: [u8; SYMS],
+    sym_len: [u8; SYMS],
+}
+
+const fn build_fse_enc<const SYMS: usize, const SIZE: usize>(dec: &[FseEntry; SIZE]) -> FseEncTable<SYMS, SIZE> {
+    let mut counts = [0u8; SYMS];
+    let mut i = 0usize;
+    while i < SIZE {
+        counts[dec[i].symbol as usize] += 1;
+        i += 1;
+    }
+    let mut sym_start = [0u8; SYMS];
+    let mut sym_len = [0u8; SYMS];
+    let mut off = 0u8;
+    let mut s = 0usize;
+    while s < SYMS {
+        sym_start[s] = off;
+        sym_len[s] = counts[s];
+        off = off.wrapping_add(counts[s]);
+        s += 1;
+    }
+    let mut cursor = sym_start;
+    let mut states = [0u8; SIZE];
+    let mut st = 0usize;
+    while st < SIZE {
+        let sym = dec[st].symbol as usize;
+        let idx = cursor[sym] as usize;
+        states[idx] = st as u8;
+        cursor[sym] += 1;
+        st += 1;
+    }
+    FseEncTable { states, sym_start, sym_len }
+}
+
+static PREDEF_LL_ENC: FseEncTable<36, 64> = build_fse_enc::<36, 64>(&PREDEF_LL_TABLE);
+static PREDEF_OF_ENC: FseEncTable<29, 32> = build_fse_enc::<29, 32>(&PREDEF_OF_TABLE);
+static PREDEF_ML_ENC: FseEncTable<53, 64> = build_fse_enc::<53, 64>(&PREDEF_ML_TABLE);
+
+#[inline(always)]
+fn fse_init_state<const SYMS: usize, const SIZE: usize>(enc: &FseEncTable<SYMS, SIZE>, sym: u8) -> usize {
+    usize::from(enc.states[usize::from(enc.sym_start[usize::from(sym)])])
+}
+
+#[inline(always)]
+fn fse_prev_state<const SYMS: usize, const SIZE: usize>(enc: &FseEncTable<SYMS, SIZE>, dec: &[FseEntry; SIZE], sym: u8, cur_state: usize) -> (usize, u32, u8) {
+    let start = usize::from(enc.sym_start[usize::from(sym)]);
+    let len = usize::from(enc.sym_len[usize::from(sym)]);
+    let mut i = 0usize;
+    while i < len {
+        let st = usize::from(enc.states[start + i]);
+        let e = dec[st];
+        let base = usize::from(e.baseline);
+        let span = 1usize << e.num_bits;
+        if cur_state >= base && cur_state < base + span {
+            return (st, (cur_state - base) as u32, e.num_bits);
+        }
+        i += 1;
+    }
+    (usize::from(enc.states[start]), 0, 0)
+}
+
+#[inline(always)]
+fn encode_ll(ll: usize) -> (u8, u32, u8) {
+    if ll < 16 {
+        return (ll as u8, 0, 0);
+    }
+    let mut code = 16usize;
+    while code + 1 < LL_BASE.len() && (LL_BASE[code + 1] as usize) <= ll {
+        code += 1;
+    }
+    (code as u8, (ll - LL_BASE[code] as usize) as u32, LL_BITS[code])
+}
+
+#[inline(always)]
+fn encode_ml(ml: usize) -> (u8, u32, u8) {
+    if ml <= 34 {
+        return ((ml - 3) as u8, 0, 0);
+    }
+    let mut code = 32usize;
+    while code + 1 < ML_BASE.len() && (ML_BASE[code + 1] as usize) <= ml {
+        code += 1;
+    }
+    (code as u8, (ml - ML_BASE[code] as usize) as u32, ML_BITS[code])
+}
+
+#[inline(always)]
+fn encode_of(offset_val: u32) -> (u8, u32, u8) {
+    let code = (31 - offset_val.leading_zeros()) as u8;
+    let extra = offset_val - (1u32 << code);
+    (code, extra, code)
+}
+
+#[inline(always)]
+fn zstd_hash4(buf: &[u8], pos: usize) -> usize {
+    let v = le_u32(buf, pos);
+    (v.wrapping_mul(0x9E37_79B1) >> ENC_HASH_SHIFT) as usize
+}
+
+struct FwdBitWriter<'a> {
+    out: &'a mut Vec<u8>,
+    bit_buf: u64,
+    bit_len: u8,
+}
+
+impl<'a> FwdBitWriter<'a> {
+    #[inline(always)]
+    fn new(out: &'a mut Vec<u8>) -> Self {
+        Self { out, bit_buf: 0, bit_len: 0 }
+    }
+
+    #[inline(always)]
+    fn put_bits(&mut self, val: u32, nbits: u8) {
+        if nbits == 0 {
+            return;
+        }
+        let mask = if nbits >= 32 { u64::from(u32::MAX) } else { (1u64 << nbits) - 1 };
+        self.bit_buf |= (u64::from(val) & mask) << self.bit_len;
+        self.bit_len += nbits;
+        while self.bit_len >= 8 {
+            self.out.push((self.bit_buf & 0xFF) as u8);
+            self.bit_buf >>= 8;
+            self.bit_len -= 8;
+        }
+    }
+
+    #[inline(always)]
+    fn finish_with_sentinel(mut self) {
+        self.put_bits(1, 1);
+        if self.bit_len > 0 {
+            self.out.push((self.bit_buf & 0xFF) as u8);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ZstdSeq {
+    ll: u32,
+    ml: u32,
+    offset_val: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ZstdEncState {
+    Header,
+    Streaming,
+    Finishing,
+    Done,
+    Errored(CE),
+}
+
+#[derive(Clone, Debug)]
+struct ZstdEncInner {
+    window: Vec<u8>,
+    block_start: usize,
+    out_buf: Vec<u8>,
+    out_pos: usize,
+    head: Vec<u32>,
+    prev: Vec<u32>,
+    literals: Vec<u8>,
+    seqs: Vec<ZstdSeq>,
+    comp_tmp: Vec<u8>,
+    rep_offsets: [usize; 3],
+    hasher: XxHash64,
+    total_in: u64,
+}
+
+impl ZstdEncInner {
+    fn new() -> Self {
+        Self {
+            window: Vec::new(),
+            block_start: 0,
+            out_buf: Vec::new(),
+            out_pos: 0,
+            head: Vec::new(),
+            prev: Vec::new(),
+            literals: Vec::new(),
+            seqs: Vec::new(),
+            comp_tmp: Vec::new(),
+            rep_offsets: [1, 4, 8],
+            hasher: XxHash64::new(),
+            total_in: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.window.clear();
+        self.block_start = 0;
+        self.out_buf.clear();
+        self.out_pos = 0;
+        if !self.head.is_empty() {
+            self.head.fill(ENC_NO_POS);
+        }
+        self.literals.clear();
+        self.seqs.clear();
+        self.comp_tmp.clear();
+        self.rep_offsets = [1, 4, 8];
+        self.hasher.reset();
+        self.total_in = 0;
+    }
+
+    fn ensure_hash_tables(&mut self) {
+        if self.head.is_empty() {
+            self.head.resize(ENC_HASH_SIZE, ENC_NO_POS);
+            self.prev.resize(ENC_WINDOW_SIZE, ENC_NO_POS);
+        }
+    }
+
+    fn emit_frame_header(&mut self, checksum: bool, content_size: Option<u64>) {
+        self.out_buf.extend_from_slice(&ZSTD_MAGIC.to_le_bytes());
+        let cksum_bit = if checksum { 0x04u8 } else { 0u8 };
+        match content_size {
+            None => {
+                self.out_buf.push(cksum_bit);
+                self.out_buf.push(ENC_WINDOW_DESCRIPTOR);
+            }
+            Some(sz) if sz <= 255 => {
+                self.out_buf.push(0x20 | cksum_bit);
+                self.out_buf.push(sz as u8);
+            }
+            Some(sz) if sz <= 65_791 => {
+                self.out_buf.push(0x40 | 0x20 | cksum_bit);
+                self.out_buf.extend_from_slice(&((sz - 256) as u16).to_le_bytes());
+            }
+            Some(sz) if sz <= u64::from(u32::MAX) => {
+                self.out_buf.push(0x80 | cksum_bit);
+                self.out_buf.push(ENC_WINDOW_DESCRIPTOR);
+                self.out_buf.extend_from_slice(&(sz as u32).to_le_bytes());
+            }
+            Some(sz) => {
+                self.out_buf.push(0xC0 | cksum_bit);
+                self.out_buf.push(ENC_WINDOW_DESCRIPTOR);
+                self.out_buf.extend_from_slice(&sz.to_le_bytes());
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn push_block_header(out: &mut Vec<u8>, last: bool, block_type: u32, block_size: usize) {
+        let hdr = u32::from(last) | (block_type << 1) | ((block_size as u32) << 3);
+        let b = hdr.to_le_bytes();
+        out.extend_from_slice(&[b[0], b[1], b[2]]);
+    }
+
+    #[inline]
+    fn is_all_same(data: &[u8]) -> Option<u8> {
+        let &first = data.first()?;
+        if data.iter().all(|&b| b == first) {
+            Some(first)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn push_literals_header(out: &mut Vec<u8>, lit_type: u8, len: usize) {
+        if len < 32 {
+            out.push(lit_type | ((len as u8) << 3));
+        } else if len < 4096 {
+            out.push(lit_type | 0x04 | (((len & 0x0F) as u8) << 4));
+            out.push((len >> 4) as u8);
+        } else {
+            out.push(lit_type | 0x0C | (((len & 0x0F) as u8) << 4));
+            out.push(((len >> 4) & 0xFF) as u8);
+            out.push((len >> 12) as u8);
+        }
+    }
+
+    fn try_compress_block(&mut self, max_chain: usize) -> bool {
+        let start = self.block_start;
+        let end = self.window.len();
+        let raw_len = end - start;
+        if raw_len < 16 {
+            return false;
+        }
+        self.ensure_hash_tables();
+        self.literals.clear();
+        self.seqs.clear();
+        self.comp_tmp.clear();
+        let saved_rep = self.rep_offsets;
+        let mut rep = self.rep_offsets;
+        let win = &self.window;
+        let mask = ENC_WINDOW_SIZE - 1;
+        let mut pos = start;
+        let mut anchor = start;
+
+        while pos + 4 <= end {
+            let h = zstd_hash4(win, pos);
+            let mut cand = self.head[h];
+            self.prev[pos & mask] = cand;
+            self.head[h] = pos as u32;
+
+            let mut best_len = 0usize;
+            let mut best_dist = 0usize;
+
+            // Quick repeat-offset check (rep[0])
+            let r0 = rep[0];
+            if r0 > 0 && pos >= r0 && r0 <= ENC_WINDOW_SIZE {
+                let rp = pos - r0;
+                if win[rp] == win[pos] && win[rp + 1] == win[pos + 1] && win[rp + 2] == win[pos + 2] {
+                    let mut mlen = 3usize;
+                    let max_m = (end - pos).min(131_074);
+                    while mlen < max_m && win[rp + mlen] == win[pos + mlen] {
+                        mlen += 1;
+                    }
+                    best_len = mlen;
+                    best_dist = r0;
+                }
+            }
+
+            if best_len < 32 {
+                let mut probes = 0usize;
+                let min_cand = pos.saturating_sub(ENC_WINDOW_SIZE);
+                while cand != ENC_NO_POS && probes < max_chain {
+                    let c = cand as usize;
+                    if c < min_cand || c >= pos {
+                        break;
+                    }
+                    if le_u32(win, c) == le_u32(win, pos) {
+                        let mut mlen = 4usize;
+                        let max_m = (end - pos).min(131_074);
+                        while mlen + 8 <= max_m && le_u64(win, c + mlen) == le_u64(win, pos + mlen) {
+                            mlen += 8;
+                        }
+                        while mlen < max_m && win[c + mlen] == win[pos + mlen] {
+                            mlen += 1;
+                        }
+                        if mlen > best_len {
+                            best_len = mlen;
+                            best_dist = pos - c;
+                            if best_len >= 64 {
+                                break;
+                            }
+                        }
+                    }
+                    let next = self.prev[c & mask];
+                    if next == cand {
+                        break;
+                    }
+                    cand = next;
+                    probes += 1;
+                }
+            }
+
+            if best_len >= 4 || (best_len >= 3 && best_dist == r0) {
+                let ll = pos - anchor;
+                if ll > 0 {
+                    self.literals.extend_from_slice(&win[anchor..pos]);
+                }
+                let offset_val = if ll > 0 {
+                    if best_dist == rep[0] {
+                        1u32
+                    } else if best_dist == rep[1] {
+                        rep.swap(0, 1);
+                        2u32
+                    } else if best_dist == rep[2] {
+                        rep = [best_dist, rep[0], rep[1]];
+                        3u32
+                    } else {
+                        rep = [best_dist, rep[0], rep[1]];
+                        (best_dist + 3) as u32
+                    }
+                } else if best_dist == rep[1] {
+                    rep.swap(0, 1);
+                    1u32
+                } else if best_dist == rep[2] {
+                    rep = [best_dist, rep[0], rep[1]];
+                    2u32
+                } else if rep[0] > 1 && best_dist == rep[0] - 1 {
+                    rep = [best_dist, rep[0], rep[1]];
+                    3u32
+                } else {
+                    rep = [best_dist, rep[0], rep[1]];
+                    (best_dist + 3) as u32
+                };
+                self.seqs.push(ZstdSeq { ll: ll as u32, ml: best_len as u32, offset_val });
+
+                // Insert a few intermediate positions into hash table for better chaining
+                let insert_end = (pos + best_len).min(end.saturating_sub(3));
+                let mut ip = pos + 1;
+                let max_ins = pos + 3;
+                while ip < insert_end && ip <= max_ins {
+                    let ih = zstd_hash4(win, ip);
+                    self.prev[ip & mask] = self.head[ih];
+                    self.head[ih] = ip as u32;
+                    ip += 1;
+                }
+                pos += best_len;
+                anchor = pos;
+            } else {
+                pos += 1;
+            }
+        }
+
+        if self.seqs.is_empty() {
+            self.rep_offsets = saved_rep;
+            return false;
+        }
+        if anchor < end {
+            self.literals.extend_from_slice(&win[anchor..end]);
+        }
+
+        // 1. Literals section (RLE if all identical and >= 4 bytes, else Raw)
+        if self.literals.len() >= 4
+            && let Some(b) = Self::is_all_same(&self.literals)
+        {
+            Self::push_literals_header(&mut self.comp_tmp, 1, self.literals.len());
+            self.comp_tmp.push(b);
+        } else {
+            Self::push_literals_header(&mut self.comp_tmp, 0, self.literals.len());
+            self.comp_tmp.extend_from_slice(&self.literals);
+        }
+
+        // 2. Sequences section header
+        let n_seq = self.seqs.len();
+        if n_seq < 128 {
+            self.comp_tmp.push(n_seq as u8);
+        } else if n_seq < 0x7F00 {
+            self.comp_tmp.push(((n_seq >> 8) + 128) as u8);
+            self.comp_tmp.push((n_seq & 0xFF) as u8);
+        } else {
+            let adj = n_seq - 0x7F00;
+            self.comp_tmp.push(255);
+            self.comp_tmp.push((adj & 0xFF) as u8);
+            self.comp_tmp.push((adj >> 8) as u8);
+        }
+        // Symbol_Compression_Modes: Predefined for LL (0), OF (0), ML (0).
+        self.comp_tmp.push(0x00);
+
+        // 3. Sequences bitstream (written forward in reverse sequence order for RevBitReader)
+        let mut bw = FwdBitWriter::new(&mut self.comp_tmp);
+        let last = self.seqs[n_seq - 1];
+        let (ll_c, ll_ex, ll_nb) = encode_ll(last.ll as usize);
+        let (ml_c, ml_ex, ml_nb) = encode_ml(last.ml as usize);
+        let (of_c, of_ex, of_nb) = encode_of(last.offset_val);
+        let mut ll_st = fse_init_state(&PREDEF_LL_ENC, ll_c);
+        let mut ml_st = fse_init_state(&PREDEF_ML_ENC, ml_c);
+        let mut of_st = fse_init_state(&PREDEF_OF_ENC, of_c);
+        bw.put_bits(ll_ex, ll_nb);
+        bw.put_bits(ml_ex, ml_nb);
+        bw.put_bits(of_ex, of_nb);
+
+        let mut idx = n_seq - 1;
+        while idx > 0 {
+            idx -= 1;
+            let seq = self.seqs[idx];
+            let (ll_c, ll_ex, ll_nb) = encode_ll(seq.ll as usize);
+            let (ml_c, ml_ex, ml_nb) = encode_ml(seq.ml as usize);
+            let (of_c, of_ex, of_nb) = encode_of(seq.offset_val);
+            let (next_ll, ll_bits, ll_b) = fse_prev_state(&PREDEF_LL_ENC, &PREDEF_LL_TABLE, ll_c, ll_st);
+            let (next_ml, ml_bits, ml_b) = fse_prev_state(&PREDEF_ML_ENC, &PREDEF_ML_TABLE, ml_c, ml_st);
+            let (next_of, of_bits, of_b) = fse_prev_state(&PREDEF_OF_ENC, &PREDEF_OF_TABLE, of_c, of_st);
+            (ll_st, ml_st, of_st) = (next_ll, next_ml, next_of);
+            bw.put_bits(of_bits, of_b);
+            bw.put_bits(ml_bits, ml_b);
+            bw.put_bits(ll_bits, ll_b);
+            bw.put_bits(ll_ex, ll_nb);
+            bw.put_bits(ml_ex, ml_nb);
+            bw.put_bits(of_ex, of_nb);
+        }
+        bw.put_bits(ml_st as u32, 6);
+        bw.put_bits(of_st as u32, 5);
+        bw.put_bits(ll_st as u32, 6);
+        bw.finish_with_sentinel();
+
+        if self.comp_tmp.len() >= raw_len {
+            self.rep_offsets = saved_rep;
+            return false;
+        }
+        self.rep_offsets = rep;
+        true
+    }
+
+    fn flush_block(&mut self, level: super::CompressionLevel, last: bool) {
+        let raw_len = self.window.len() - self.block_start;
+        if raw_len == 0 {
+            Self::push_block_header(&mut self.out_buf, last, 0, 0);
+            return;
+        }
+        let max_chain = match level {
+            super::CompressionLevel::None => 0,
+            super::CompressionLevel::Fast => 1,
+            super::CompressionLevel::Default => 4,
+        };
+        if max_chain > 0 {
+            if let Some(b) = Self::is_all_same(&self.window[self.block_start..])
+                && raw_len >= 4
+            {
+                Self::push_block_header(&mut self.out_buf, last, 1, raw_len);
+                self.out_buf.push(b);
+                self.slide_window();
+                return;
+            }
+            if self.try_compress_block(max_chain) {
+                Self::push_block_header(&mut self.out_buf, last, 2, self.comp_tmp.len());
+                self.out_buf.extend_from_slice(&self.comp_tmp);
+                self.slide_window();
+                return;
+            }
+        }
+        Self::push_block_header(&mut self.out_buf, last, 0, raw_len);
+        self.out_buf.extend_from_slice(&self.window[self.block_start..]);
+        self.slide_window();
+    }
+
+    fn slide_window(&mut self) {
+        if self.window.len() >= 2 * ENC_WINDOW_SIZE {
+            let drop = ENC_WINDOW_SIZE;
+            self.window.copy_within(drop.., 0);
+            self.window.truncate(self.window.len() - drop);
+            if !self.head.is_empty() {
+                let drop_u32 = drop as u32;
+                for h in &mut self.head {
+                    *h = if *h != ENC_NO_POS && *h >= drop_u32 { *h - drop_u32 } else { ENC_NO_POS };
+                }
+                for p in &mut self.prev {
+                    *p = if *p != ENC_NO_POS && *p >= drop_u32 { *p - drop_u32 } else { ENC_NO_POS };
+                }
+            }
+        }
+        self.block_start = self.window.len();
+    }
+
+    #[inline]
+    fn drain_out(&mut self, output: &mut [u8], out_pos: &mut usize) {
+        let avail = self.out_buf.len() - self.out_pos;
+        if avail == 0 || *out_pos >= output.len() {
+            return;
+        }
+        let take = avail.min(output.len() - *out_pos);
+        output[*out_pos..*out_pos + take].copy_from_slice(&self.out_buf[self.out_pos..self.out_pos + take]);
+        *out_pos += take;
+        self.out_pos += take;
+        if self.out_pos == self.out_buf.len() {
+            self.out_buf.clear();
+            self.out_pos = 0;
+        }
+    }
+}
+
+/// Pure-Rust, zero-dependency, `no_std` + `alloc` streaming RFC 8878 Zstandard encoder
+/// implementing [`StreamCodec`] with Raw, RLE, and LZ77+FSE Compressed blocks and optional XXH64 checksum.
+#[derive(Clone, Debug)]
+pub struct ZstdEncoder {
+    state: ZstdEncState,
+    level: super::CompressionLevel,
+    checksum: bool,
+    content_size: Option<u64>,
+    inner: Option<Box<ZstdEncInner>>,
+}
+
+impl Default for ZstdEncoder {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ZstdEncoder {
+    /// Creates a new streaming RFC 8878 Zstandard encoder using [`super::CompressionLevel::Default`]
+    /// with XXH64 content checksum enabled.
+    #[inline]
+    pub fn new() -> Self {
+        Self::with_level(super::CompressionLevel::Default)
+    }
+
+    /// Creates a new streaming RFC 8878 Zstandard encoder with the given [`super::CompressionLevel`]
+    /// and XXH64 content checksum enabled.
+    #[inline]
+    pub fn with_level(level: super::CompressionLevel) -> Self {
+        Self { state: ZstdEncState::Header, level, checksum: true, content_size: None, inner: None }
+    }
+
+    /// Configures whether the 32-bit RFC 8878 XXH64 content checksum trailer is emitted (default: `true`).
+    #[inline(always)]
+    pub const fn with_checksum(mut self, checksum: bool) -> Self {
+        self.checksum = checksum;
+        self
+    }
+
+    /// Configures an explicit RFC 8878 `Frame_Content_Size` header field.
+    ///
+    /// If the total number of input bytes fed before EOF does not match `content_size`,
+    /// [`StreamCodec::process`] returns [`CodecError::LengthMismatch`](super::CodecError::LengthMismatch).
+    #[inline(always)]
+    pub const fn with_content_size(mut self, content_size: u64) -> Self {
+        self.content_size = Some(content_size);
+        self
+    }
+
+    /// Returns the configured [`super::CompressionLevel`].
+    #[inline(always)]
+    pub const fn level(&self) -> super::CompressionLevel {
+        self.level
+    }
+
+    /// Returns whether the 32-bit XXH64 content checksum trailer is enabled.
+    #[inline(always)]
+    pub const fn checksum(&self) -> bool {
+        self.checksum
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_inner() -> Box<ZstdEncInner> {
+        Box::new(ZstdEncInner::new())
+    }
+
+    #[inline(always)]
+    fn ensure_inner(&mut self) -> &mut ZstdEncInner {
+        self.inner.get_or_insert_with(Self::alloc_inner)
+    }
+}
+
+impl StreamCodec for ZstdEncoder {
+    fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
+        if let ZstdEncState::Errored(e) = self.state {
+            return Err(e);
+        }
+        if matches!(self.state, ZstdEncState::Done) {
+            return super::check_done(input);
+        }
+        let level = self.level;
+        let checksum = self.checksum;
+        let content_size = self.content_size;
+        let mut state = self.state;
+        let inner = self.ensure_inner();
+        let (mut in_pos, mut out_pos) = (0usize, 0usize);
+
+        let res: Result<bool, CE> = (|| loop {
+            inner.drain_out(output, &mut out_pos);
+            if inner.out_pos < inner.out_buf.len() {
+                return Ok(false);
+            }
+            match state {
+                ZstdEncState::Header => {
+                    inner.emit_frame_header(checksum, content_size);
+                    state = ZstdEncState::Streaming;
+                }
+                ZstdEncState::Streaming => {
+                    if in_pos < input.len() {
+                        let pending = inner.window.len() - inner.block_start;
+                        let room = MAX_BLOCK_SIZE - pending;
+                        let take = room.min(input.len() - in_pos);
+                        let chunk = &input[in_pos..in_pos + take];
+                        inner.window.extend_from_slice(chunk);
+                        if checksum {
+                            inner.hasher.update(chunk);
+                        }
+                        inner.total_in = inner.total_in.saturating_add(take as u64);
+                        in_pos += take;
+                        if inner.window.len() - inner.block_start == MAX_BLOCK_SIZE && (in_pos < input.len() || !is_eof) {
+                            inner.flush_block(level, false);
+                        }
+                        continue;
+                    }
+                    if is_eof {
+                        if let Some(expected) = content_size
+                            && inner.total_in != expected
+                        {
+                            return Err(CE::LengthMismatch);
+                        }
+                        inner.flush_block(level, true);
+                        if checksum {
+                            inner.out_buf.extend_from_slice(&inner.hasher.digest_u32().to_le_bytes());
+                        }
+                        state = ZstdEncState::Finishing;
+                        continue;
+                    }
+                    return Ok(false);
+                }
+                ZstdEncState::Finishing => {
+                    state = ZstdEncState::Done;
+                    return Ok(true);
+                }
+                ZstdEncState::Done => return Ok(true),
+                ZstdEncState::Errored(e) => return Err(e),
+            }
+        })();
+
+        match res {
+            Ok(finished) => {
+                self.state = state;
+                Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished })
+            }
+            Err(e) => {
+                self.state = ZstdEncState::Errored(e);
+                Err(e)
+            }
+        }
+    }
+
+    fn sync_flush(&mut self, output: &mut [u8]) -> Result<CodecProgress, CE> {
+        if let ZstdEncState::Errored(e) = self.state {
+            return Err(e);
+        }
+        if matches!(self.state, ZstdEncState::Done) {
+            return Ok(CodecProgress { consumed: 0, produced: 0, finished: true });
+        }
+        let level = self.level;
+        let checksum = self.checksum;
+        let content_size = self.content_size;
+        let mut state = self.state;
+        let inner = self.ensure_inner();
+        let mut out_pos = 0usize;
+
+        if matches!(state, ZstdEncState::Header) {
+            inner.emit_frame_header(checksum, content_size);
+            state = ZstdEncState::Streaming;
+        }
+        if matches!(state, ZstdEncState::Streaming) && inner.window.len() > inner.block_start {
+            inner.flush_block(level, false);
+        }
+        inner.drain_out(output, &mut out_pos);
+        let finished = inner.out_pos == inner.out_buf.len();
+        self.state = state;
+        Ok(CodecProgress { consumed: 0, produced: out_pos, finished })
+    }
+
+    #[inline(always)]
+    fn is_finished(&self) -> bool {
+        matches!(self.state, ZstdEncState::Done)
+    }
+
+    fn reset(&mut self) {
+        self.state = ZstdEncState::Header;
+        if let Some(inner) = self.inner.as_deref_mut() {
+            inner.reset();
+        }
+    }
+}

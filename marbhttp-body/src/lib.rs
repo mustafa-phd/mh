@@ -38,12 +38,13 @@ pub use crate::body::{
 #[cfg(feature = "alloc")]
 pub use crate::body::{BoxBody, Collect, IntoCollectedTrailers, LocalBoxBody, SyncBoxBody};
 pub use crate::codec::{
-    adler32_update, crc32_update, BoundedDecoder, CodecError, CodecProgress, ContentEncoding, DecompressionGuard, DecompressionGuardConfig, IdentityCodec, StreamCodec, DEFAULT_MAX_ENCODING_DEPTH,
-    DEFAULT_MAX_ZSTD_WINDOW_BYTES,
+    adler32_update, crc32_update, BoundedDecoder, CodecError, CodecProgress, ContentEncoding, DecompressionGuard, DecompressionGuardConfig, IdentityCodec, StreamCodec, DEFAULT_MAX_BROTLI_WINDOW_BYTES,
+    DEFAULT_MAX_ENCODING_DEPTH, DEFAULT_MAX_ZSTD_WINDOW_BYTES,
 };
 #[cfg(feature = "alloc")]
 pub use crate::codec::{
-    parse_content_encoding, CodecBody, CompressionLevel, ContentEncodingDecoder, ContentEncodingEncoder, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, ZlibDecoder, ZlibEncoder, ZstdDecoder,
+    parse_content_encoding, BrotliDecoder, BrotliEncoder, CodecBody, CompressionLevel, ContentEncodingDecoder, ContentEncodingEncoder, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, GzipHeader,
+    GzipHeaderBuilder, ZlibDecoder, ZlibEncoder, ZstdDecoder, ZstdEncoder,
 };
 #[cfg(feature = "std")]
 pub use crate::codec::{CodecReader, CodecWriter};

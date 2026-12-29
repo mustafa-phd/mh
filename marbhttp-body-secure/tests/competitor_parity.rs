@@ -174,7 +174,7 @@ fn secure_decompression_stacked_encoding_and_bomb_rejection() {
     let stacked = compress_deflate_gzip(&plain);
     assert_eq!(body_drain::drain_body_data(cfg.body_for_encoding(Full::new(stacked.clone()), b"deflate, gzip").unwrap()).unwrap(), plain);
     assert_eq!(cfg.with_max_encoding_depth(1).body_for_encoding(Full::new(stacked), b"deflate, gzip").unwrap_err(), CodecError::EncodingDepthExceeded);
-    assert_eq!(cfg.body_for_encoding(Full::new(alloc::vec::Vec::<u8>::new()), b"br").unwrap_err(), CodecError::UnsupportedEncoding);
+    assert_eq!(cfg.body_for_encoding(Full::new(alloc::vec::Vec::<u8>::new()), b"lz4").unwrap_err(), CodecError::UnsupportedEncoding);
 
     let bomb_stacked = compress_deflate_gzip(&alloc::vec![0u8; 256 * 1024]);
     assert!(bomb_stacked.len() < 1024);
