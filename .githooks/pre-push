@@ -59,7 +59,13 @@ else
     printf '[pre-push] SKIP: marbhttp-h3 --features tokio-quiche clippy/tests (missing build tools: %s)\n' "$missing_quiche_tools"
 fi
 run_step sh -n .githooks/pre-commit .githooks/pre-push
-run_step bash -n bench/competitors_ext/common.sh bench/competitors_ext/run_all.sh bench/competitors_ext/run_h2_h3.sh bench/competitors_ext/test_llhttp_sha256.sh bench/competitors_ext/test_picohttpparser_avx2_pin.sh bench/competitors_ext/test_h2_h3_competitors.sh
+if [ -d bench/competitors_ext ]; then
+    for s in bench/competitors_ext/*.sh; do
+        if [ -f "$s" ]; then
+            run_step bash -n "$s"
+        fi
+    done
+fi
 if [ -d bench/verify ]; then
     for s in bench/verify/*.sh; do
         if [ -f "$s" ]; then
@@ -72,9 +78,17 @@ if [ -d scripts ]; then
         [ -f "$s" ] && run_step bash -n "$s"
     done
 fi
-run_step bash bench/competitors_ext/test_llhttp_sha256.sh
-run_step bash bench/competitors_ext/test_picohttpparser_avx2_pin.sh
-run_step bash bench/competitors_ext/test_h2_h3_competitors.sh
+competitor_test_count=0
+for s in bench/competitors_ext/test_*.sh; do
+    if [ -f "$s" ]; then
+        competitor_test_count=$((competitor_test_count + 1))
+        run_step bash "$s"
+    fi
+done
+if [ "$competitor_test_count" -eq 0 ]; then
+    printf '[pre-push] FAILED: no bench/competitors_ext/test_*.sh scripts found\n' >&2
+    exit 1
+fi
 run_step python3 -B -m unittest bench/competitors_ext/test_merge_report.py
 run_step rustfmt --config-path rustfmt.toml --check marbhttp-header/fuzz/fuzz_targets/*.rs
 run_step cargo check --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --target-dir "${TARGET_DIR}/fuzz" --all-targets
