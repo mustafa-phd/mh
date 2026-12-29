@@ -41,6 +41,7 @@ extern crate marbhttp_header_secure;
 pub mod conn;
 mod conn_state;
 pub mod masque;
+pub mod qlog;
 pub mod qpack;
 mod qpack_enc;
 pub mod quic;
@@ -848,6 +849,11 @@ pub mod frame {
         pub const fn is_critical(self) -> bool {
             matches!(self, Self::Control | Self::QpackEncoder | Self::QpackDecoder)
         }
+        #[doc = "Returns `true` if `raw` matches the RFC 9114 §6.2.3 GREASE unidirectional stream formula `0x1f * N + 0x21`."]
+        #[inline]
+        pub const fn is_grease(raw: u64) -> bool {
+            H3FrameType::is_grease(raw)
+        }
         #[doc = "Decodes a unidirectional stream type VarInt from `buf`."]
         #[inline]
         pub fn decode(buf: &[u8]) -> Result<(Self, usize), H3Error> {
@@ -1250,6 +1256,7 @@ pub use frame::*;
 pub use huffman::{huffman_decode, huffman_encode, huffman_encode_into, huffman_encoded_len};
 pub use marbhttp_header_secure::{is_forbidden_trailer_name, BoundedVecSink, ByteSink, ExtensiblePriority, Header, HeaderMap, RequestHead, ResponseHead, SecureConfig, SecureError, SinkOverflow, SliceSink, Span};
 pub use masque::*;
+pub use qlog::*;
 pub use qpack::*;
 pub use quic::*;
 #[cfg(feature = "tokio-quiche")]
