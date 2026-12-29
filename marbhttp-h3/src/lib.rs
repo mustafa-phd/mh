@@ -1028,57 +1028,17 @@ pub mod frame {
     pub fn encode_capsule<S: ByteSink + ?Sized>(capsule: &Capsule<'_>, out: &mut S) -> Result<usize, H3Error> {
         encode_capsule_dyn(capsule, &mut as_dyn_sink(out))
     }
-    #[doc = "Bounded streaming RFC 9297 §3.2 HTTP Capsule reader reassembling capsules across incremental `H3Event::Data` slices."]
-    #[derive(Clone, Debug)]
-    pub struct CapsuleReader {
-        inner: marbhttp_header_secure::capsule::RawCapsuleReader,
-    }
+    marbhttp_header_secure::define_capsule_reader!(
+        "Bounded streaming RFC 9297 §3.2 HTTP Capsule reader reassembling capsules across incremental `H3Event::Data` slices.",
+        "Verifies that no truncated trailing capsule bytes remain at stream end (`fin`).",
+        "Feeds an incremental stream `DATA` slice, invoking `on_capsule` for each complete generic RFC 9297 [`Capsule`] and returning the count decoded.",
+        Capsule<'_>,
+        H3Error,
+        H3Error::Incomplete,
+        map_capsule_err,
+        make_capsule
+    );
     impl CapsuleReader {
-        #[doc = "Creates a new [`CapsuleReader`] enforcing `max_capsule_len` bytes per capsule payload."]
-        #[inline]
-        pub const fn new(max_capsule_len: usize) -> Self {
-            Self { inner: marbhttp_header_secure::capsule::RawCapsuleReader::new(max_capsule_len) }
-        }
-        #[doc = "Returns the configured maximum capsule payload length in bytes."]
-        #[inline]
-        pub const fn max_capsule_len(&self) -> usize {
-            self.inner.max_capsule_len()
-        }
-        #[doc = "Returns `true` if no partial capsule header or payload bytes are currently buffered."]
-        #[inline]
-        pub const fn is_empty(&self) -> bool {
-            self.inner.is_empty()
-        }
-        #[doc = "Verifies that no truncated trailing capsule bytes remain at stream end (`fin`)."]
-        #[inline]
-        pub const fn finish(&self) -> Result<(), H3Error> {
-            if self.inner.is_empty() {
-                Ok(())
-            } else {
-                Err(H3Error::Incomplete)
-            }
-        }
-        #[doc = "Returns the number of partial capsule bytes currently buffered awaiting completion."]
-        #[inline]
-        pub fn buffered_len(&self) -> usize {
-            self.inner.buffered_len()
-        }
-        #[doc = "Resets all buffered partial capsule state."]
-        #[inline]
-        pub fn clear(&mut self) {
-            self.inner.clear();
-        }
-        #[inline]
-        pub(crate) fn set_max_capsule_len(&mut self, max_capsule_len: usize) {
-            self.inner.set_max_capsule_len(max_capsule_len);
-        }
-        #[doc = "Feeds an incremental stream `DATA` slice, invoking `on_capsule` for each complete generic RFC 9297 [`Capsule`] and returning the count decoded."]
-        pub fn feed(&mut self, chunk: &[u8], mut on_capsule: impl FnMut(Capsule<'_>)) -> Result<usize, H3Error> {
-            self.inner.feed(chunk, map_capsule_err, |ty, payload| {
-                on_capsule(make_capsule(ty, payload));
-                Ok(())
-            })
-        }
         #[doc = "Feeds an incremental WebTransport session `DATA` slice, parsing WebTransport session and flow-control capsules and rejecting HTTP/2-only WebTransport capsule IDs."]
         pub fn feed_webtransport(&mut self, chunk: &[u8], mut on_capsule: impl FnMut(Capsule<'_>)) -> Result<usize, H3Error> {
             self.inner.feed(chunk, map_capsule_err, |ty, payload| {

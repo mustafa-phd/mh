@@ -263,11 +263,225 @@ pub fn encode_string_prefixed<S: ByteSink + ?Sized>(input: &[u8], prefix_bits: u
     }
     encode_string_prefixed_dyn(input, prefix_bits, h_bit_mask, first_byte_prefix, use_huffman, &mut crate::sink::DynSinkRef(out))
 }
+#[cold]
+#[inline(never)]
+#[cfg(feature = "alloc")]
+fn encode_string_prefixed_vec_long(input: &[u8], prefix_bits: u8, h_bit_mask: u8, first_byte_prefix: u8, use_huffman: bool, out: &mut Vec<u8>) {
+    let len = input.len();
+    if use_huffman && len > 2 {
+        let max_huff = len - 1;
+        let max_int_len = prefixed_int::encoded_len(max_huff as u64, prefix_bits);
+        let start = out.len();
+        out.resize(start + max_int_len + max_huff, 0);
+        if let Some(hlen) = huffman::huffman_encode_into_slice(input, &mut out[start + max_int_len..]) {
+            let int_len = prefixed_int::encoded_len(hlen as u64, prefix_bits);
+            let _ = prefixed_int::encode_into(hlen as u64, prefix_bits, first_byte_prefix | h_bit_mask, &mut SliceSink::new(&mut out[start..start + int_len]));
+            if int_len < max_int_len {
+                out.copy_within(start + max_int_len..start + max_int_len + hlen, start + int_len);
+            }
+            out.truncate(start + int_len + hlen);
+            return;
+        }
+        out.truncate(start);
+    }
+    let int_len = prefixed_int::encoded_len(len as u64, prefix_bits);
+    out.reserve(int_len + len);
+    prefixed_int::encode(len as u64, prefix_bits, first_byte_prefix, out);
+    out.extend_from_slice(input);
+}
 #[doc = "Encodes an RFC 7541/9204 prefixed string directly into `Vec<u8>` in a single pass."]
 #[cfg(feature = "alloc")]
-#[inline(always)]
+#[inline]
 pub fn encode_string_prefixed_vec(input: &[u8], prefix_bits: u8, h_bit_mask: u8, first_byte_prefix: u8, use_huffman: bool, out: &mut Vec<u8>) {
-    let _ = encode_string_prefixed(input, prefix_bits, h_bit_mask, first_byte_prefix, use_huffman, out);
+    if prefix_bits == 0 || prefix_bits > 8 {
+        return;
+    }
+    let (max_1b, len) = (((1u16 << prefix_bits) - 1) as usize, input.len());
+    let hi_raw = first_byte_prefix & !(max_1b as u8);
+    if use_huffman && len > 2 {
+        let max_huff = len - 1;
+        if max_huff < max_1b {
+            let start = out.len();
+            out.resize(start + 1 + len, 0);
+            if let Some(hlen) = huffman::huffman_encode_into_slice(input, &mut out[start + 1..start + 1 + max_huff]) {
+                out[start] = ((first_byte_prefix | h_bit_mask) & !(max_1b as u8)) | (hlen as u8);
+                out.truncate(start + 1 + hlen);
+                return;
+            }
+            if len < max_1b {
+                out[start] = hi_raw | (len as u8);
+                out[start + 1..start + 1 + len].copy_from_slice(input);
+                return;
+            }
+            out.truncate(start);
+        } else {
+            encode_string_prefixed_vec_long(input, prefix_bits, h_bit_mask, first_byte_prefix, true, out);
+            return;
+        }
+    }
+    if len < max_1b {
+        out.reserve(1 + len);
+        out.push(hi_raw | (len as u8));
+        out.extend_from_slice(input);
+    } else {
+        encode_string_prefixed_vec_long(input, prefix_bits, h_bit_mask, first_byte_prefix, false, out);
+    }
+}
+#[doc = "Encodes a short RFC 7541/9204 prefixed string into a fixed stack slice `buf` at `*pos`, returning `false` if it does not fit."]
+#[doc(hidden)]
+#[inline(never)]
+pub fn push_str_slice(buf: &mut [u8], pos: &mut usize, input: &[u8], (mask, h_bit, pfx): (usize, u8, u8), use_huff: bool) -> bool {
+    let len = input.len();
+    let hdr_len = 1 + usize::from(len >= mask);
+    if len >= mask + 128 || *pos + hdr_len + len > buf.len() {
+        return false;
+    }
+    let p = *pos;
+    if use_huff
+        && len > 1
+        && let Some(hl) = huffman::huffman_encode_into_slice(input, &mut buf[p + hdr_len..p + hdr_len - 1 + len])
+    {
+        if hl < mask {
+            if hdr_len == 2 {
+                buf.copy_within(p + 2..p + 2 + hl, p + 1);
+            }
+            (buf[p], *pos) = (pfx | h_bit | (hl as u8), p + 1 + hl);
+        } else {
+            (buf[p], buf[p + 1], *pos) = (pfx | h_bit | (mask as u8), (hl - mask) as u8, p + 2 + hl);
+        }
+        return true;
+    }
+    if hdr_len == 1 {
+        buf[p] = pfx | (len as u8);
+    } else {
+        (buf[p], buf[p + 1]) = (pfx | (mask as u8), (len - mask) as u8);
+    }
+    buf[p + hdr_len..p + hdr_len + len].copy_from_slice(input);
+    *pos = p + hdr_len + len;
+    true
+}
+#[doc = "Stack-backed staging buffer implementing [`ByteSink`] that spills to a heap `Vec<u8>` only when exceeding `N` bytes."]
+#[doc(hidden)]
+#[cfg(feature = "alloc")]
+pub struct StageBufN<const N: usize> {
+    stack: [u8; N],
+    pos: usize,
+    spilled: Vec<u8>,
+}
+#[doc = "Default 256-byte stack-backed [`StageBufN`] staging buffer."]
+#[doc(hidden)]
+#[cfg(feature = "alloc")]
+pub type StageBuf = StageBufN<256>;
+#[cfg(feature = "alloc")]
+impl<const N: usize> StageBufN<N> {
+    #[doc = "Creates a new [`StageBuf`] with `reserve` leading bytes reserved for a later prefix."]
+    #[inline(always)]
+    pub fn new(reserve: usize) -> Self {
+        if reserve <= N {
+            Self { stack: [0u8; N], pos: reserve, spilled: Vec::new() }
+        } else {
+            Self { stack: [0u8; N], pos: 0, spilled: alloc::vec![0u8; reserve] }
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn spill(&mut self, extra: usize) {
+        self.spilled.reserve(self.pos + extra);
+        self.spilled.extend_from_slice(&self.stack[..self.pos]);
+    }
+    #[doc = "Returns `true` if the staged bytes still reside in the inline stack buffer."]
+    #[inline(always)]
+    pub fn is_inline(&self) -> bool {
+        self.spilled.is_empty()
+    }
+    #[doc = "Returns mutable access to the inline stack buffer and current write cursor if not yet spilled."]
+    #[inline(always)]
+    pub fn inline_slice_mut(&mut self) -> Option<(&mut [u8; N], usize)> {
+        self.spilled.is_empty().then_some((&mut self.stack, self.pos))
+    }
+    #[doc = "Returns the staged bytes starting at `start`."]
+    #[inline(always)]
+    pub fn payload_from(&self, start: usize) -> &[u8] {
+        if self.spilled.is_empty() {
+            &self.stack[start..self.pos]
+        } else {
+            &self.spilled[start..]
+        }
+    }
+    #[doc = "Appends a single byte to the staging buffer."]
+    #[inline(always)]
+    pub fn push_byte(&mut self, b: u8) {
+        if self.spilled.is_empty() && self.pos < N {
+            self.stack[self.pos] = b;
+            self.pos += 1;
+        } else {
+            let _ = self.try_push(b);
+        }
+    }
+    #[doc = "Appends an RFC 7541/9204 prefixed integer to the staging buffer."]
+    #[inline(always)]
+    pub fn push_prefixed_int(&mut self, val: u64, prefix_bits: u8, prefix: u8) {
+        let max1 = (1u64 << prefix_bits) - 1;
+        if val < max1 {
+            self.push_byte(prefix | (val as u8));
+        } else {
+            let _ = prefixed_int::encode_into(val, prefix_bits, prefix, self);
+        }
+    }
+    #[doc = "Appends an RFC 7541/9204 prefixed string to the staging buffer."]
+    #[inline(always)]
+    pub fn push_str_prefixed(&mut self, s: &[u8], (pb, h, p): (u8, u8, u8), use_huff: bool) {
+        let mask = ((1u16 << pb) - 1) as usize;
+        if self.spilled.is_empty() && push_str_slice(&mut self.stack, &mut self.pos, s, (mask, h, p), use_huff) {
+            return;
+        }
+        let _ = encode_string_prefixed(s, pb, h, p, use_huff, self);
+    }
+}
+#[cfg(feature = "alloc")]
+impl<const N: usize> ByteSink for StageBufN<N> {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        if self.spilled.is_empty() {
+            self.pos
+        } else {
+            self.spilled.len()
+        }
+    }
+    #[inline(never)]
+    fn try_push(&mut self, b: u8) -> Result<(), SinkOverflow> {
+        if self.spilled.is_empty() && self.pos < N {
+            self.stack[self.pos] = b;
+            self.pos += 1;
+        } else {
+            if self.spilled.is_empty() {
+                self.spill(64);
+            }
+            self.spilled.push(b);
+        }
+        Ok(())
+    }
+    #[inline(never)]
+    fn try_extend_from_slice(&mut self, s: &[u8]) -> Result<(), SinkOverflow> {
+        if self.spilled.is_empty() && self.pos + s.len() <= N {
+            self.stack[self.pos..self.pos + s.len()].copy_from_slice(s);
+            self.pos += s.len();
+        } else {
+            if self.spilled.is_empty() {
+                self.spill(s.len());
+            }
+            self.spilled.extend_from_slice(s);
+        }
+        Ok(())
+    }
+    #[inline(always)]
+    fn truncate(&mut self, len: usize) {
+        if self.spilled.is_empty() {
+            self.pos = self.pos.min(len);
+        } else {
+            self.spilled.truncate(len);
+        }
+    }
 }
 #[doc = "Splits an RFC 7541/9204 prefixed string from `buf`, returning `(payload, bytes_consumed, is_huffman)`."]
 #[doc(hidden)]
@@ -397,52 +611,102 @@ pub const fn fast_hash_pair(name: &[u8], value: &[u8]) -> u64 {
     let m = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     m ^ (m >> 32)
 }
+#[cold]
+#[inline(never)]
+fn eq_diff_swar_cold(a: &[u8], b: &[u8]) -> u64 {
+    u64::from(a != b)
+}
+#[inline(always)]
+fn xor32_into(acc: &mut [u8; 32], a: &[u8; 32], b: &[u8; 32]) {
+    for i in 0..32 {
+        acc[i] |= a[i] ^ b[i];
+    }
+}
+#[doc = "Dual-accumulator 64-byte/iteration byte-slice equality check for slices of length `> 32`."]
+#[doc(hidden)]
+#[inline(never)]
+pub fn eq_bytes_gt32(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    if a.len() <= 64 {
+        let (Some(fa), Some(fb), Some(la), Some(lb)) = (a.first_chunk::<32>(), b.first_chunk::<32>(), a.last_chunk::<32>(), b.last_chunk::<32>()) else {
+            return false;
+        };
+        return core::array::from_fn::<u8, 32, _>(|i| (fa[i] ^ fb[i]) | (la[i] ^ lb[i])) == [0u8; 32];
+    }
+    let (Some(la), Some(lb)) = (a.last_chunk::<64>(), b.last_chunk::<64>()) else {
+        return false;
+    };
+    let ((la32, _), (lb32, _)) = (la.as_chunks::<32>(), lb.as_chunks::<32>());
+    let mut acc0: [u8; 32] = core::array::from_fn(|i| la32[0][i] ^ lb32[0][i]);
+    let mut acc1: [u8; 32] = core::array::from_fn(|i| la32[1][i] ^ lb32[1][i]);
+    for (x, y) in a.as_chunks::<64>().0.iter().zip(b.as_chunks::<64>().0) {
+        let ((x32, _), (y32, _)) = (x.as_chunks::<32>(), y.as_chunks::<32>());
+        xor32_into(&mut acc0, &x32[0], &y32[0]);
+        xor32_into(&mut acc1, &x32[1], &y32[1]);
+    }
+    for i in 0..32 {
+        acc0[i] |= acc1[i];
+    }
+    acc0 == [0u8; 32]
+}
+#[doc = "SWAR-accelerated byte-slice difference accumulator for equal-length slices (returns `0` iff equal)."]
+#[doc(hidden)]
+#[inline(always)]
+pub fn eq_diff_eqlen<const LONG_INLINE: bool>(a: &[u8], b: &[u8]) -> u64 {
+    let n = a.len();
+    if n >= 8 {
+        if n <= 16 {
+            let (Some(&a0), Some(&b0), Some(&a1), Some(&b1)) = (a.first_chunk::<8>(), b.first_chunk::<8>(), a.last_chunk::<8>(), b.last_chunk::<8>()) else {
+                return 1;
+            };
+            return (u64::from_ne_bytes(a0) ^ u64::from_ne_bytes(b0)) | (u64::from_ne_bytes(a1) ^ u64::from_ne_bytes(b1));
+        }
+        if LONG_INLINE && n <= 32 {
+            let (Some(&a0), Some(&b0), Some(&a1), Some(&b1)) = (a.first_chunk::<16>(), b.first_chunk::<16>(), a.last_chunk::<16>(), b.last_chunk::<16>()) else {
+                return 1;
+            };
+            let d = (u128::from_ne_bytes(a0) ^ u128::from_ne_bytes(b0)) | (u128::from_ne_bytes(a1) ^ u128::from_ne_bytes(b1));
+            return (d as u64) | ((d >> 64) as u64);
+        }
+        return eq_diff_swar_cold(a, b);
+    }
+    if n >= 4 {
+        let (Some(&a0), Some(&b0), Some(&a1), Some(&b1)) = (a.first_chunk::<4>(), b.first_chunk::<4>(), a.last_chunk::<4>(), b.last_chunk::<4>()) else {
+            return 1;
+        };
+        return ((u32::from_ne_bytes(a0) ^ u32::from_ne_bytes(b0)) | (u32::from_ne_bytes(a1) ^ u32::from_ne_bytes(b1))) as u64;
+    }
+    if !LONG_INLINE {
+        return eq_diff_swar_cold(a, b);
+    }
+    match (a, b) {
+        ([], []) => 0,
+        (&[x0], &[y0]) => (x0 ^ y0) as u64,
+        (&[x0, x1], &[y0, y1]) => ((x0 ^ y0) | (x1 ^ y1)) as u64,
+        (&[x0, x1, x2], &[y0, y1, y2]) => ((x0 ^ y0) | (x1 ^ y1) | (x2 ^ y2)) as u64,
+        _ => 1,
+    }
+}
 #[doc = "SWAR-accelerated byte-slice equality check for equal-length slices."]
 #[doc(hidden)]
-#[inline]
+#[inline(always)]
+pub fn eq_bytes_eqlen(a: &[u8], b: &[u8]) -> bool {
+    eq_diff_eqlen::<true>(a, b) == 0
+}
+#[doc = "SWAR-accelerated byte-slice equality check."]
+#[doc(hidden)]
+#[inline(always)]
 pub fn eq_bytes_swar(a: &[u8], b: &[u8]) -> bool {
     let len = a.len();
     if len != b.len() {
         return false;
     }
-    #[inline(always)]
-    fn xor4(x: &[u8; 4], y: &[u8; 4]) -> u32 {
-        u32::from_ne_bytes(*x) ^ u32::from_ne_bytes(*y)
+    if len <= 32 {
+        return eq_diff_eqlen::<true>(a, b) == 0;
     }
-    #[inline(always)]
-    fn xor8(x: &[u8; 8], y: &[u8; 8]) -> u64 {
-        u64::from_ne_bytes(*x) ^ u64::from_ne_bytes(*y)
-    }
-    if len >= 32 {
-        let (Some(la), Some(lb)) = (a.last_chunk::<32>(), b.last_chunk::<32>()) else { return false };
-        let mut acc = [0u64; 4];
-        let ((la8, _), (lb8, _)) = (la.as_chunks::<8>(), lb.as_chunks::<8>());
-        for i in 0..4 {
-            acc[i] = xor8(&la8[i], &lb8[i]);
-        }
-        let ((ca, _), (cb, _)) = (a.as_chunks::<32>(), b.as_chunks::<32>());
-        for (x, y) in ca.iter().zip(cb) {
-            let ((x8, _), (y8, _)) = (x.as_chunks::<8>(), y.as_chunks::<8>());
-            for i in 0..4 {
-                acc[i] |= xor8(&x8[i], &y8[i]);
-            }
-        }
-        (acc[0] | acc[1] | acc[2] | acc[3]) == 0
-    } else if len >= 8 {
-        let (Some(fa), Some(fb), Some(la), Some(lb)) = (a.first_chunk::<8>(), b.first_chunk::<8>(), a.last_chunk::<8>(), b.last_chunk::<8>()) else { return false };
-        let mut d = xor8(fa, fb) | xor8(la, lb);
-        if len > 16
-            && let (Some(ma), Some(mb), Some(ra), Some(rb)) = (a[8..].first_chunk::<8>(), b[8..].first_chunk::<8>(), a[len - 16..].first_chunk::<8>(), b[len - 16..].first_chunk::<8>())
-        {
-            d |= xor8(ma, mb) | xor8(ra, rb);
-        }
-        d == 0
-    } else if len >= 4 {
-        let (Some(fa), Some(fb), Some(la), Some(lb)) = (a.first_chunk::<4>(), b.first_chunk::<4>(), a.last_chunk::<4>(), b.last_chunk::<4>()) else { return false };
-        (xor4(fa, fb) | xor4(la, lb)) == 0
-    } else {
-        len == 0 || ((a[0] ^ b[0]) | (a[len >> 1] ^ b[len >> 1]) | (a[len - 1] ^ b[len - 1])) == 0
-    }
+    eq_bytes_gt32(a, b)
 }
 #[cold]
 #[inline(never)]
@@ -640,6 +904,65 @@ pub mod capsule {
     use alloc::vec::Vec;
 
     pub_consts! { "RFC 9297 §3.5 `DATAGRAM` HTTP Capsule type identifier (`0x00`)." => CAPSULE_TYPE_DATAGRAM: u64 = 0x00; }
+    /// Generic RFC 9297 §3.2 HTTP Capsule (`DATAGRAM` or extension `Unknown`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Capsule<'a> {
+        /// RFC 9297 §3.5 `DATAGRAM` capsule (`type = 0x00`).
+        Datagram {
+            /// Raw datagram payload bytes.
+            payload: &'a [u8],
+        },
+        /// Unrecognized or protocol-extension capsule type.
+        Unknown {
+            /// Wire VarInt capsule type identifier.
+            capsule_type: u64,
+            /// Raw capsule value bytes.
+            value: &'a [u8],
+        },
+    }
+    impl<'a> Capsule<'a> {
+        /// Constructs a generic [`Capsule`] from a raw `(capsule_type, value)` pair.
+        #[inline(always)]
+        pub const fn from_raw(capsule_type: u64, value: &'a [u8]) -> Self {
+            if capsule_type == CAPSULE_TYPE_DATAGRAM {
+                Self::Datagram { payload: value }
+            } else {
+                Self::Unknown { capsule_type, value }
+            }
+        }
+        /// Returns the wire VarInt capsule type identifier.
+        #[inline(always)]
+        pub const fn capsule_type(&self) -> u64 {
+            match *self {
+                Self::Datagram { .. } => CAPSULE_TYPE_DATAGRAM,
+                Self::Unknown { capsule_type, .. } => capsule_type,
+            }
+        }
+        /// Returns the borrowed capsule payload/value slice.
+        #[inline(always)]
+        pub const fn payload(&self) -> &'a [u8] {
+            match *self {
+                Self::Datagram { payload } => payload,
+                Self::Unknown { value, .. } => value,
+            }
+        }
+        /// Returns `true` if this capsule has an unrecognized type.
+        #[inline(always)]
+        pub const fn is_unknown(&self) -> bool {
+            matches!(self, Self::Unknown { .. })
+        }
+    }
+    /// Decodes a single generic RFC 9297 §3.2 [`Capsule`] from `buf`, returning `(capsule, bytes_consumed)`.
+    #[inline]
+    pub fn decode_capsule(buf: &[u8], max_capsule_len: usize) -> Result<(Capsule<'_>, usize), CapsuleCodecError> {
+        let (ty, value, total) = decode_raw_capsule(buf, max_capsule_len)?;
+        Ok((Capsule::from_raw(ty, value), total))
+    }
+    /// Encodes a generic RFC 9297 §3.2 [`Capsule`] directly into any [`ByteSink`].
+    #[inline(always)]
+    pub fn encode_capsule<S: ByteSink + ?Sized>(capsule: &Capsule<'_>, out: &mut S) -> Result<usize, CapsuleCodecError> {
+        encode_raw_capsule_parts(capsule.capsule_type(), &[], capsule.payload(), out)
+    }
     doc_err_enum! { /// Error returned when framing or reassembling an RFC 9297 HTTP Capsule.
     #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum CapsuleCodecError { Incomplete => "Input ended before the capsule header or payload completed.", "incomplete HTTP capsule";
         TooLarge => "Capsule payload length exceeded the configured maximum or `usize::MAX`.", "HTTP capsule exceeds configured maximum length"; VarIntOverflow => "Capsule type or payload length exceeded `2^62 - 1`.", "HTTP capsule varint overflow";

@@ -166,6 +166,55 @@ macro_rules! pub_getters {
     ($($doc:literal => $vis:vis const fn $name:ident(&$this:ident $(, $arg:ident: $aty:ty)*) -> $ret:ty { $($body:tt)* };)+) => { $(#[doc = $doc] #[inline] $vis const fn $name(&$this $(, $arg: $aty)*) -> $ret { $($body)* })+ };
     ($($doc:literal => $vis:vis fn $name:ident(&mut $this:ident $(, $arg:ident: $aty:ty)*) $(-> $ret:ty)? { $($body:tt)* };)+) => { $(#[doc = $doc] #[inline] $vis fn $name(&mut $this $(, $arg: $aty)*) $(-> $ret)? { $($body)* })+ };
 }
+/// Defines a protocol-specific streaming `CapsuleReader` wrapper around [`crate::capsule::RawCapsuleReader`].
+#[doc(hidden)]
+#[macro_export]
+macro_rules! define_capsule_reader {
+    ($doc:literal, $finish_doc:literal, $feed_doc:literal, $cap:ty, $err:ty, $trunc_err:expr, $map_err:path, $make_cap:path) => {
+        #[doc = $doc]
+        #[derive(Clone, Debug)]
+        pub struct CapsuleReader {
+            inner: $crate::capsule::RawCapsuleReader,
+        }
+        impl CapsuleReader {
+            #[doc = "Creates a new [`CapsuleReader`] enforcing `max_capsule_len` bytes per capsule payload."]
+            #[inline]
+            pub const fn new(max_capsule_len: usize) -> Self {
+                Self { inner: $crate::capsule::RawCapsuleReader::new(max_capsule_len) }
+            }
+            $crate::pub_getters! {
+                #[inline] const max_capsule_len(&self) -> usize => self.inner.max_capsule_len(), "Returns the configured maximum capsule payload length in bytes.";
+                #[inline] const is_empty(&self) -> bool => self.inner.is_empty(), "Returns `true` if no partial capsule header or payload bytes are currently buffered.";
+                #[inline] buffered_len(&self) -> usize => self.inner.buffered_len(), "Returns the number of partial capsule bytes currently buffered awaiting completion.";
+            }
+            #[doc = $finish_doc]
+            #[inline]
+            pub const fn finish(&self) -> Result<(), $err> {
+                if self.inner.is_empty() {
+                    Ok(())
+                } else {
+                    Err($trunc_err)
+                }
+            }
+            #[doc = "Resets all buffered partial capsule state."]
+            #[inline]
+            pub fn clear(&mut self) {
+                self.inner.clear();
+            }
+            #[inline]
+            pub(crate) fn set_max_capsule_len(&mut self, max_capsule_len: usize) {
+                self.inner.set_max_capsule_len(max_capsule_len);
+            }
+            #[doc = $feed_doc]
+            pub fn feed(&mut self, chunk: &[u8], mut on_capsule: impl FnMut($cap)) -> Result<usize, $err> {
+                self.inner.feed(chunk, $map_err, |ty, payload| {
+                    on_capsule($make_cap(ty, payload));
+                    Ok(())
+                })
+            }
+        }
+    };
+}
 
 /// Canonical internal SWAR helpers shared across workspace crates.
 #[doc(hidden)]
@@ -293,6 +342,21 @@ pub mod _swar {
             }
         }
         rem.iter().any(u8::is_ascii_uppercase)
+    }
+    #[doc = "Copies `src` into `dst[..src.len()]`, lowercasing ASCII `A..=Z` using 8-byte SWAR with a `0x7F` lane mask to prevent carry propagation from non-ASCII bytes."]
+    #[inline(always)]
+    pub fn copy_lower_ascii_swar(dst: &mut [u8], src: &[u8]) {
+        let (dst_chunks, dst_rem) = dst[..src.len()].as_chunks_mut::<8>();
+        let (src_chunks, src_rem) = src.as_chunks::<8>();
+        for (dc, &sc) in dst_chunks.iter_mut().zip(src_chunks) {
+            let w = u64::from_ne_bytes(sc);
+            let lo = w & 0x7f7f_7f7f_7f7f_7f7f;
+            let upper = lo.wrapping_add(0x3f3f_3f3f_3f3f_3f3f) & !lo.wrapping_add(0x2525_2525_2525_2525) & !w & H8;
+            *dc = (w | (upper >> 2)).to_ne_bytes();
+        }
+        for (d, &b) in dst_rem.iter_mut().zip(src_rem) {
+            *d = b.to_ascii_lowercase();
+        }
     }
     #[doc = "Scans an RFC 9110 `tchar` token starting at `i` using the `TCHAR_LUT` lookup table, returning the index of the first non-`tchar` byte."]
     #[inline]
