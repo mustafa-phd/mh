@@ -195,6 +195,21 @@ impl DecHdrMeta {
 const EMPTY_SPAN_HEADER: SpanHeader = SpanHeader { name: ZERO_SPAN, value: ZERO_SPAN };
 const WIRE_INLINE_MAX: usize = 192;
 
+#[cold]
+#[inline(never)]
+fn wire_tail4_short(b: &[u8]) -> u32 {
+    b[b.len() - 1] as u32
+}
+
+#[inline(always)]
+fn wire_tail4(b: &[u8]) -> u32 {
+    if let Some(&c) = b.last_chunk::<4>() {
+        u32::from_ne_bytes(c)
+    } else {
+        wire_tail4_short(b)
+    }
+}
+
 #[repr(C, align(64))]
 #[derive(Clone, Debug)]
 struct BlockSlot {
@@ -211,14 +226,13 @@ struct BlockSlot {
     flags: u8,
     wire_off: u16,
     max_name_len: u16,
-    wire_last: u8,
-    meta_len: u8,
-    slab_id: u8,
-    _cl0_pad: u8,
+    wire_tail4: u32,
     buf_off: u32,
     never_indexed_mask: u32,
     buf_len: u16,
-    _cl0_pad2: [u8; 6],
+    meta_len: u8,
+    slab_id: u8,
+    _cl0_pad: [u8; 4],
     wire_inline: [u8; WIRE_INLINE_MAX],
     prov: u64,
     rk_packed: u64,
@@ -229,7 +243,7 @@ struct BlockSlot {
 const _: () = {
     assert!(core::mem::offset_of!(BlockSlot, wire_len) < 64);
     assert!(core::mem::offset_of!(BlockSlot, tail_vpos) < 64);
-    assert!(core::mem::offset_of!(BlockSlot, wire_last) < 64);
+    assert!(core::mem::offset_of!(BlockSlot, wire_tail4) < 64);
     assert!(core::mem::offset_of!(BlockSlot, wire_inline) == 64);
 };
 
@@ -251,9 +265,8 @@ impl CacheSlot for BlockSlot {
             dec_len: 0,
             wire_off: 0,
             max_name_len: 0,
-            wire_last: 0,
-            _cl0_pad: 0,
-            _cl0_pad2: [0; 6],
+            wire_tail4: 0,
+            _cl0_pad: [0; 4],
             list_size: 0,
             never_indexed_mask: 0,
             ins_mask: 0,
@@ -482,7 +495,6 @@ pub struct HpackDecoder {
     dyn_gen: u64,
     last_dec_sig: u64,
     hash_seed: u64,
-    dyn_priority_count: u16,
     cache: Option<Box<DecCache>>,
 }
 
@@ -497,16 +509,7 @@ impl HpackDecoder {
     /// Creates a new HPACK decoder with the given `SETTINGS_HEADER_TABLE_SIZE`.
     #[inline]
     pub const fn new(protocol_max_table_size: usize) -> Self {
-        Self {
-            dynamic: DynamicTable::new(protocol_max_table_size),
-            protocol_max_table_size,
-            required_table_size_update: NO_REQ_TABLE_SIZE_UPDATE,
-            dyn_gen: 0,
-            last_dec_sig: 0,
-            hash_seed: 0,
-            dyn_priority_count: 0,
-            cache: None,
-        }
+        Self { dynamic: DynamicTable::new(protocol_max_table_size), protocol_max_table_size, required_table_size_update: NO_REQ_TABLE_SIZE_UPDATE, dyn_gen: 0, last_dec_sig: 0, hash_seed: 0, cache: None }
     }
 
     /// Creates a new HPACK decoder with an explicit `no_std` CSPRNG hash seed for HashDoS resistance parity with [`marbhttp_header_secure::HeaderMap::with_seed`].
@@ -524,58 +527,19 @@ impl HpackDecoder {
 
     #[inline]
     pub(crate) fn reset_for_upgrade(&mut self, protocol_max_table_size: usize) {
-        self.dynamic.arena.clear();
-        self.dynamic.set_max_size(protocol_max_table_size);
+        if !self.dynamic.is_empty() {
+            self.dynamic.arena.clear();
+        }
+        if self.dynamic.max_size() != protocol_max_table_size {
+            self.dynamic.set_max_size(protocol_max_table_size);
+        }
         self.protocol_max_table_size = protocol_max_table_size;
         self.required_table_size_update = NO_REQ_TABLE_SIZE_UPDATE;
         self.dyn_gen = self.dyn_gen.wrapping_add(1);
         self.last_dec_sig = 0;
-        self.dyn_priority_count = 0;
         if let Some(c) = self.cache.as_deref_mut() {
             c.clear_slots(true);
         }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn account_evictions_before(dynamic: &DynamicTable, dyn_priority_count: &mut u16, limit: usize) {
-        if limit == 0 {
-            *dyn_priority_count = 0;
-            return;
-        }
-        let (mut size, mut idx) = (dynamic.size(), 0usize);
-        while size > limit && *dyn_priority_count > 0 {
-            let Some(e) = dynamic.arena.get_oldest_meta(idx) else { break };
-            if (e.meta & DYN_META_IS_PRIORITY) != 0 {
-                *dyn_priority_count -= 1;
-            }
-            size = size.saturating_sub(e.size());
-            idx += 1;
-        }
-    }
-
-    #[inline(always)]
-    fn account_evictions_for_insert(dynamic: &DynamicTable, dyn_priority_count: &mut u16, esz: usize) {
-        let max_sz = dynamic.max_size();
-        if *dyn_priority_count > 0 && dynamic.size().saturating_add(esz) > max_sz {
-            Self::account_evictions_before(dynamic, dyn_priority_count, max_sz.saturating_sub(esz));
-        }
-    }
-
-    #[inline]
-    fn insert_dyn_packed_tracked(dynamic: &mut DynamicTable, dyn_priority_count: &mut u16, pair: &[u8], nlen: usize, meta: u8) {
-        Self::account_evictions_for_insert(dynamic, dyn_priority_count, pair.len().saturating_add(HPACK_ENTRY_OVERHEAD));
-        if dynamic.arena.insert_packed(pair, nlen, meta, true).is_some() && (meta & DYN_META_IS_PRIORITY) != 0 {
-            *dyn_priority_count = dyn_priority_count.saturating_add(1);
-        }
-    }
-
-    #[inline(always)]
-    fn set_dyn_max_size_tracked(&mut self, new_max: usize) {
-        if self.dyn_priority_count > 0 && new_max < self.dynamic.size() {
-            Self::account_evictions_before(&self.dynamic, &mut self.dyn_priority_count, new_max);
-        }
-        self.dynamic.set_max_size(new_max);
     }
 
     /// Updates the protocol-negotiated `SETTINGS_HEADER_TABLE_SIZE` upper bound, enforcing RFC 7541 §4.2's mandatory size update when reduced.
@@ -583,7 +547,7 @@ impl HpackDecoder {
     pub fn set_protocol_max_table_size(&mut self, max_size: usize) {
         self.protocol_max_table_size = max_size;
         if max_size < self.dynamic.max_size() {
-            self.set_dyn_max_size_tracked(max_size);
+            self.dynamic.set_max_size(max_size);
             self.dyn_gen = self.dyn_gen.wrapping_add(1);
             self.required_table_size_update = self.required_table_size_update.min(max_size);
             if let Some(c) = self.cache.as_deref_mut() {
@@ -619,11 +583,10 @@ impl HpackDecoder {
     }
 
     #[inline]
-    fn replay_block_inserts(dynamic: &mut DynamicTable, dyn_priority_count: &mut u16, cache: &DecCache, slot: &BlockSlot) -> bool {
+    fn replay_block_inserts(dynamic: &mut DynamicTable, cache: &DecCache, slot: &BlockSlot) -> bool {
         let (max_sz, mut mask) = (dynamic.max_size(), slot.ins_mask);
         if max_sz == 0 {
             dynamic.arena.clear();
-            *dyn_priority_count = 0;
             return true;
         }
         let hl = slot.hdr_len as usize;
@@ -645,14 +608,13 @@ impl HpackDecoder {
         }
         if evicted {
             dynamic.arena.clear();
-            *dyn_priority_count = 0;
         }
         while surv != 0 {
             let i = surv.trailing_zeros() as usize;
             surv &= surv - 1;
             let (h, meta) = (headers[i], hdr_meta[i].meta);
             let (off, nl, tot) = (h.name.off as usize, h.name.len as usize, (h.name.len + h.value.len) as usize);
-            Self::insert_dyn_packed_tracked(dynamic, dyn_priority_count, &dec[off..off + tot], nl, meta);
+            dynamic.arena.insert_packed(&dec[off..off + tot], nl, meta, true);
         }
         evicted
     }
@@ -736,8 +698,7 @@ impl HpackDecoder {
         *list_size = list_size.saturating_add(total + HPACK_ENTRY_OVERHEAD);
         ensure!(*list_size <= max_list, H2Error::HeaderListTooLarge);
         scratch.block.push_packed_pair_padded(padded, off, total, nlen, meta & 0x0F);
-        if self.dyn_priority_count != 0
-            && (meta & DYN_META_IS_PRIORITY) != 0
+        if (meta & DYN_META_IS_PRIORITY) != 0
             && let Some(h) = scratch.block.headers().last()
         {
             record_priority_span(&mut scratch.priority_val, h.value);
@@ -798,7 +759,7 @@ impl HpackDecoder {
             let (new_max, n) = decode_int(&block[pos..], 5)?;
             pos += n;
             ensure!(new_max <= self.protocol_max_table_size, H2Error::InvalidDynamicTableSizeUpdate);
-            self.set_dyn_max_size_tracked(new_max);
+            self.dynamic.set_max_size(new_max);
             self.dyn_gen = self.dyn_gen.wrapping_add(1);
             if self.required_table_size_update != NO_REQ_TABLE_SIZE_UPDATE && new_max <= self.required_table_size_update {
                 self.required_table_size_update = NO_REQ_TABLE_SIZE_UPDATE;
@@ -810,7 +771,7 @@ impl HpackDecoder {
 
     #[cold]
     #[inline(never)]
-    fn insert_dyn_cold(dynamic: &mut DynamicTable, dyn_priority_count: &mut u16, dyn_gen: &mut u64, buf: &[u8], name_span: Span, val_span: Span, packed: u32) {
+    fn insert_dyn_cold(dynamic: &mut DynamicTable, dyn_gen: &mut u64, buf: &[u8], name_span: Span, val_span: Span, packed: u32) {
         let ((name_prov, vf, name_known, is_prio), mut rk, (nb, vb)) =
             (((packed & 0xFF) as u8, ((packed >> 8) & 0xFF) as u8, (packed & (1 << 16)) != 0, (packed & (1 << 17)) != 0), ((packed >> 20) & 7) as u8, (name_span.as_slice(buf), val_span.as_slice(buf)));
         let np = if name_known {
@@ -825,12 +786,9 @@ impl HpackDecoder {
         let meta = pack_lit_meta(np, rk, vc, pc, is_prio);
         if val_span.off == name_span.off + name_span.len {
             let s = name_span.off as usize;
-            Self::insert_dyn_packed_tracked(dynamic, dyn_priority_count, &buf[s..s + (name_span.len + val_span.len) as usize], name_span.len as usize, meta);
+            dynamic.arena.insert_packed(&buf[s..s + (name_span.len + val_span.len) as usize], name_span.len as usize, meta, true);
         } else {
-            Self::account_evictions_for_insert(dynamic, dyn_priority_count, nb.len().saturating_add(vb.len()).saturating_add(HPACK_ENTRY_OVERHEAD));
-            if dynamic.insert_with_meta(nb, vb, meta).is_some() && is_prio {
-                *dyn_priority_count = dyn_priority_count.saturating_add(1);
-            }
+            dynamic.insert_with_meta(nb, vb, meta);
         }
         *dyn_gen = dyn_gen.wrapping_add(1);
     }
@@ -869,9 +827,9 @@ impl HpackDecoder {
     #[cold]
     #[inline(never)]
     fn replay_block_slot(&mut self, slot_rank: usize, rkey: u64) {
-        let Self { dynamic, cache, dyn_priority_count, dyn_gen, .. } = self;
+        let Self { dynamic, cache, dyn_gen, .. } = self;
         let Some(dc) = cache.as_deref_mut() else { return };
-        let evicted = Self::replay_block_inserts(dynamic, dyn_priority_count, dc, dc.slot(slot_rank));
+        let evicted = Self::replay_block_inserts(dynamic, dc, dc.slot(slot_rank));
         *dyn_gen = dyn_gen.wrapping_add(1);
         if evicted {
             (dc.last_replace_gen, dc.last_replace_key) = (*dyn_gen, rkey);
@@ -890,7 +848,7 @@ impl HpackDecoder {
                 let vstart = slot.tail_vstart as usize;
                 if let Some(parts) = scratch.block.try_inline_parts_mut() {
                     let Some((vlen, vf)) = Self::decode_str_inline(raw_v, v_huff, HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_PCHAR, parts.buf, vstart)? else {
-                        scratch.clear();
+                        scratch.clear_cold();
                         return Ok(false);
                     };
                     let new_bpos = vstart + vlen;
@@ -901,7 +859,7 @@ impl HpackDecoder {
                         scratch.fast_req.dec_len = new_bpos as u16;
                         return Ok(true);
                     }
-                    scratch.clear();
+                    scratch.clear_cold();
                 }
             }
         }
@@ -1121,11 +1079,10 @@ impl HpackDecoder {
         let new_suf_start = vstart + vlen;
         let new_bpos = new_suf_start + suf_dec_len;
         if new_bpos > FIELD_BLOCK_INLINE_BUF {
-            let decoded = parts.buf[vstart..new_suf_start].to_vec();
-            return Self::try_decode_varied_heap_verified(cache, slot, (k, raw_v, v_huff, is_tail), Some((&decoded, vf)), max_list, scratch);
+            return Self::spill_varied_decoded_to_heap(cache, slot, (k, raw_v, v_huff, is_tail), (vstart, new_suf_start, vf), max_list, scratch);
         }
         if new_bpos + hl * HPACK_ENTRY_OVERHEAD > max_list {
-            scratch.clear();
+            scratch.clear_cold();
             return Ok(false);
         }
         if !is_tail && suf_dec_len > 0 {
@@ -1136,6 +1093,20 @@ impl HpackDecoder {
         (*parts.buf_len, *parts.hdr_len, *parts.prov_packed) = (new_bpos, hl, classified.1);
         Self::finish_varied_meta(slot, (vstart, suf_dec_start, new_bpos, is_tail, same_prefix, true), classified, val_span, delta, scratch);
         Ok(true)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn spill_varied_decoded_to_heap(
+        cache: &DecCache, slot: &BlockSlot, (k, raw_v, v_huff, is_tail): (usize, &[u8], bool, bool), (vstart, new_suf_start, vf): (usize, usize, u8), max_list: usize, scratch: &mut HeaderBlockScratch,
+    ) -> Result<bool, H2Error> {
+        let vlen = new_suf_start - vstart;
+        let mut stack = [0u8; FIELD_BLOCK_INLINE_BUF];
+        if let Some(parts) = scratch.h2c_try_inline_parts_mut() {
+            stack[..vlen].copy_from_slice(&parts.buf[vstart..new_suf_start]);
+            return Self::try_decode_varied_heap_verified(cache, slot, (k, raw_v, v_huff, is_tail), Some((&stack[..vlen], vf)), max_list, scratch);
+        }
+        Self::try_decode_varied_heap_verified(cache, slot, (k, raw_v, v_huff, is_tail), None, max_list, scratch)
     }
 
     #[inline(never)]
@@ -1180,11 +1151,11 @@ impl HpackDecoder {
         let len = block.len();
         if let Some(cache) = self.cache.as_deref_mut() {
             let used = cache.used_len();
-            let blast = block[len - 1];
+            let btail4 = wire_tail4(block);
             for rank in 1..used {
                 if (cache.tag(rank) as usize) == len {
                     let slot = cache.slot(rank);
-                    if slot.wire_last == blast && ((slot.dyn_gen ^ self.dyn_gen) & slot.dyn_gen_mask) == 0 && max_list >= (slot.list_size as usize) && eq_bytes_swar(cache.slot_wire(slot), block) {
+                    if slot.wire_tail4 == btail4 && ((slot.dyn_gen ^ self.dyn_gen) & slot.dyn_gen_mask) == 0 && max_list >= (slot.list_size as usize) && eq_bytes_swar(cache.slot_wire(slot), block) {
                         self.finish_slot_hit(rank, scratch);
                         return Ok(());
                     }
@@ -1199,7 +1170,7 @@ impl HpackDecoder {
                         continue;
                     }
                     let wire = cache.slot_wire(slot);
-                    if wire[0] != b0 && slot.wire_last != blast {
+                    if wire[0] != b0 && slot.wire_tail4 != btail4 {
                         continue;
                     }
                     let diff_pos = first_diff_pos(wire, block);
@@ -1232,7 +1203,7 @@ impl HpackDecoder {
         let len = block.len();
         let Some(cache) = self.cache.as_deref() else { return false };
         let slot = &cache.arena.mru;
-        if ((slot.dyn_gen ^ self.dyn_gen) & slot.dyn_gen_mask) != 0 || (slot.wire_len as usize) != len || slot.wire_last != block[len - 1] || max_list < (slot.list_size as usize) {
+        if ((slot.dyn_gen ^ self.dyn_gen) & slot.dyn_gen_mask) != 0 || (slot.wire_len as usize) != len || slot.wire_tail4 != wire_tail4(block) || max_list < (slot.list_size as usize) {
             return false;
         }
         if !eq_bytes_swar(cache.slot_wire(slot), block) {
@@ -1254,7 +1225,11 @@ impl HpackDecoder {
             if len.wrapping_sub(1) < WIRE_INLINE_MAX {
                 let slot = &cache.arena.mru;
                 if ((slot.dyn_gen ^ self.dyn_gen) & slot.dyn_gen_mask) == 0 {
-                    if (slot.wire_len as usize) == len && slot.wire_last == block[len - 1] && max_list >= (slot.list_size as usize) && Self::eq_wire_inline(&slot.wire_inline, block, len) {
+                    if (slot.wire_len as usize) == len
+                        && block.last_chunk::<4>().is_none_or(|&c| slot.wire_tail4 == u32::from_ne_bytes(c))
+                        && max_list >= (slot.list_size as usize)
+                        && Self::eq_wire_inline(&slot.wire_inline, block, len)
+                    {
                         if scratch.block_stamp != slot.stamp {
                             Self::copy_block_slot(cache, slot, scratch);
                         }
@@ -1329,7 +1304,7 @@ impl HpackDecoder {
             0
         };
         let s = &mut dc.arena.mru;
-        s.wire_last = block[block.len() - 1];
+        s.wire_tail4 = wire_tail4(block);
         if !wire_in_buf {
             s.wire_inline[..block.len()].copy_from_slice(block);
         }
@@ -1364,7 +1339,7 @@ impl HpackDecoder {
             }
             if let Some(parts) = scratch.block.inline_parts_mut() {
                 let (ibuf, ihdrs, mut reads_dyn, mut ins_mask, mut ni_mask, mut prio_val) = (parts.buf, parts.headers, false, 0u32, 0u32, SPAN_NONE);
-                let Self { dynamic, cache, dyn_priority_count, dyn_gen, last_dec_sig, hash_seed, .. } = self;
+                let Self { dynamic, cache, dyn_gen, last_dec_sig, hash_seed, .. } = self;
                 let res: Result<(), H2Error> = (|| {
                     while pos < block.len() && hpos < max_fast_hdrs {
                         let bx = block[pos];
@@ -1433,7 +1408,7 @@ impl HpackDecoder {
                         pos = next_pos;
                         if mode == 2 {
                             ins_mask |= 1u32 << hpos;
-                            Self::insert_dyn_packed_tracked(dynamic, dyn_priority_count, &ibuf[name_off..bpos], nlen, meta);
+                            dynamic.arena.insert_packed(&ibuf[name_off..bpos], nlen, meta, true);
                             *dyn_gen = dyn_gen.wrapping_add(1);
                         }
                         hpos += 1;
@@ -1562,7 +1537,6 @@ impl HpackDecoder {
                 did_insert = true;
                 Self::insert_dyn_cold(
                     &mut self.dynamic,
-                    &mut self.dyn_priority_count,
                     &mut self.dyn_gen,
                     scratch.block.buffer(),
                     name_span,

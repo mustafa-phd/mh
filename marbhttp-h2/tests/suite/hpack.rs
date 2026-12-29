@@ -1658,3 +1658,130 @@ fn hpack_flat_arena_compaction_wraparound_eviction_and_reset_hygiene() {
         }
     }
 }
+
+#[test]
+fn hpack_tx_name_bit_seeds_lazy_encoder_and_rolls_back_cleanly() {
+    let mut enc = HpackEncoder::new(4096);
+    let mut dec = HpackDecoder::new(4096);
+    let mut sc = HeaderBlockScratch::new();
+    let hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"tx-seed.example"), (b":path", b"/tx"), (b"x-custom-dup", b"first-value"), (b"x-custom-dup", b"second-value")];
+
+    // Overflow on a tiny slice must roll back dynamic table cleanly without panicking or corrupting state.
+    let mut tiny = [0u8; 8];
+    assert!(enc.encode_into_slice(hdrs, &mut tiny).is_none());
+    assert!(enc.dynamic_table().is_empty());
+
+    // Now encode into a sufficient slice; lazy seed must be initialized before TxPendingLog.
+    let mut buf = [0u8; 256];
+    let n = enc.encode_into_slice(hdrs, &mut buf).unwrap();
+    dec.decode_into(&buf[..n], &mut sc, 65_536).unwrap();
+    assert_scratch_eq(&sc, hdrs);
+    assert!(!enc.dynamic_table().is_empty());
+
+    // Second transactional encode reuses dynamic entries and round-trips identically.
+    let n2 = enc.encode_into_slice(hdrs, &mut buf).unwrap();
+    assert!(n2 < n);
+    dec.decode_into(&buf[..n2], &mut sc, 65_536).unwrap();
+    assert_scratch_eq(&sc, hdrs);
+}
+
+#[test]
+fn hpack_encode_into_slice_empty_dynamic_table_does_not_poison_cache() {
+    let mut enc = HpackEncoder::new(0);
+    let mut dec = HpackDecoder::new(4096);
+    let mut sc = HeaderBlockScratch::new();
+    let hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"empty-dyn.example"), (b":path", b"/cache"), (b"x-tenant", b"alpha")];
+    let mut buf = [0u8; 256];
+    for _ in 0..4 {
+        let n = enc.encode_into_slice(hdrs, &mut buf).unwrap();
+        assert!(enc.dynamic_table().is_empty());
+        dec.decode_into(&buf[..n], &mut sc, 65_536).unwrap();
+        assert_scratch_eq(&sc, hdrs);
+    }
+
+    // Enabling dynamic table afterward must transition cleanly to dynamic indexing once DTSU is emitted.
+    enc.set_max_table_size(4096);
+    assert!(enc.encode_into_slice(hdrs, &mut buf).is_none());
+    let mut wire = Vec::new();
+    enc.encode_into(hdrs, &mut wire);
+    dec.decode_into(&wire, &mut sc, 65_536).unwrap();
+    assert_scratch_eq(&sc, hdrs);
+    let n2 = enc.encode_into_slice(hdrs, &mut buf).unwrap();
+    assert!(n2 < wire.len());
+    dec.decode_into(&buf[..n2], &mut sc, 65_536).unwrap();
+    assert_scratch_eq(&sc, hdrs);
+}
+
+#[test]
+fn hpack_dynamic_priority_header_across_evictions_and_resizes() {
+    let mut enc = HpackEncoder::new(512);
+    let mut srv = H2Connection::new(H2Config::new().with_require_preface(false).with_header_table_size(512));
+    let prio_hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"prio.example"), (b":path", b"/p"), (b"priority", b"u=1, i")];
+    let expected_prio = StreamPriority { urgency: 1, incremental: true };
+
+    let mut sid = 1u32;
+    let feed_hdrs = |enc: &mut HpackEncoder, srv: &mut H2Connection, sid: &mut u32, hdrs: &[(&[u8], &[u8])]| -> StreamPriority {
+        let mut blk = Vec::new();
+        enc.encode_into(hdrs, &mut blk);
+        let mut frame = Vec::new();
+        marbhttp_h2::encode_frame(&marbhttp_h2::Frame::Headers { stream_id: *sid, end_stream: false, end_headers: true, priority: None, header_block: &blk, pad_len: 0 }, &mut frame).unwrap();
+        let (ev, _) = srv.feed_frame(&frame).unwrap();
+        assert!(matches!(ev, H2Event::RequestHeaders { .. }));
+        let p = srv.stream_priority(*sid);
+        *sid += 2;
+        p
+    };
+
+    // Insert priority into dynamic table, then hit it via dynamic index.
+    for _ in 0..3 {
+        assert_eq!(feed_hdrs(&mut enc, &mut srv, &mut sid, prio_hdrs), expected_prio);
+    }
+
+    // Evict everything via large custom headers.
+    let big_val = vec![b'x'; 200];
+    let evict_hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"prio.example"), (b":path", b"/evict"), (b"x-fill-1", &big_val), (b"x-fill-2", &big_val)];
+    assert_eq!(feed_hdrs(&mut enc, &mut srv, &mut sid, evict_hdrs), StreamPriority::DEFAULT);
+
+    // Shrink dynamic table via DTSU, re-insert priority, and re-hit via dynamic index.
+    enc.set_max_table_size(128);
+    assert_eq!(feed_hdrs(&mut enc, &mut srv, &mut sid, prio_hdrs), expected_prio);
+    assert_eq!(feed_hdrs(&mut enc, &mut srv, &mut sid, prio_hdrs), expected_prio);
+}
+
+#[test]
+fn hpack_wire_tail4_varied_blocks_and_inline_overflow_spill() {
+    let mut enc = HpackEncoder::new(0);
+    enc.set_use_huffman(false);
+    let mut dec = HpackDecoder::new(4096);
+    let mut sc = HeaderBlockScratch::new();
+
+    // Same length and identical last byte ('Z'), differing only in the 3rd-to-last byte -> exercises wire_tail4.
+    let base_hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"tail4.example"), (b":path", b"/t"), (b"x-id", b"req-AAA-Z")];
+    let alt_hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"tail4.example"), (b":path", b"/t"), (b"x-id", b"req-BBB-Z")];
+    let (mut w_base, mut w_alt) = (Vec::new(), Vec::new());
+    enc.encode_into(base_hdrs, &mut w_base);
+    enc.encode_into(alt_hdrs, &mut w_alt);
+    assert_eq!(w_base.len(), w_alt.len());
+    assert_eq!(w_base.last(), w_alt.last());
+    for _ in 0..3 {
+        dec.decode_into(&w_base, &mut sc, 65_536).unwrap();
+        assert_scratch_eq(&sc, base_hdrs);
+    }
+    dec.decode_into(&w_alt, &mut sc, 65_536).unwrap();
+    assert_scratch_eq(&sc, alt_hdrs);
+
+    // Varied middle header whose expanded value pushes total decoded bytes across the 512B inline slab boundary.
+    let pad = "p".repeat(420);
+    let small_mid: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"spill.example"), (b":path", b"/s"), (b"x-mid", b"short"), (b"x-pad", pad.as_bytes())];
+    let big_mid_val = "m".repeat(120);
+    let big_mid: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"spill.example"), (b":path", b"/s"), (b"x-mid", big_mid_val.as_bytes()), (b"x-pad", pad.as_bytes())];
+    let (mut w_small, mut w_big) = (Vec::new(), Vec::new());
+    enc.encode_into(small_mid, &mut w_small);
+    enc.encode_into(big_mid, &mut w_big);
+    for _ in 0..3 {
+        dec.decode_into(&w_small, &mut sc, 65_536).unwrap();
+        assert_scratch_eq(&sc, small_mid);
+    }
+    dec.decode_into(&w_big, &mut sc, 65_536).unwrap();
+    assert_scratch_eq(&sc, big_mid);
+}
