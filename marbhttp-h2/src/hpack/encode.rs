@@ -37,11 +37,6 @@ const ENC_META_HAS_SENSITIVE: u16 = 0x8000;
 type HpackStageBuf = StageBufN<512>;
 
 #[inline(always)]
-fn push_wire_fast(wire: &[u8], out: &mut Vec<u8>) {
-    out.extend_from_slice(wire);
-}
-
-#[inline(always)]
 fn push_slot_wire_fast(ec: &EncCache, sec: &EncSecSlot, len: usize, out: &mut Vec<u8>) {
     let wlen = sec.wire_len as usize;
     if wlen <= ENC_WIRE_INLINE_MAX {
@@ -53,8 +48,13 @@ fn push_slot_wire_fast(ec: &EncCache, sec: &EncSecSlot, len: usize, out: &mut Ve
             out.extend_from_slice(&sec.wire_inline[..len]);
         }
     } else {
-        out.extend_from_slice(&ec.slot_wire(sec)[..len]);
+        out.extend_from_slice(&ec.arena.slot_wire(sec)[..len]);
     }
+}
+
+#[inline(always)]
+const fn tail_val_bloom(he: u64) -> u64 {
+    (1u64 << ((he >> 58) as u32)) | (1u64 << (((he >> 52) & 63) as u32))
 }
 
 #[inline(always)]
@@ -365,33 +365,8 @@ impl EncCache {
     }
 
     #[inline(always)]
-    fn used_len(&self) -> usize {
-        self.arena.used_len()
-    }
-
-    #[inline(always)]
-    fn tag(&self, rank: usize) -> u16 {
-        self.arena.tag(rank)
-    }
-
-    #[inline(always)]
-    fn slot(&self, rank: usize) -> &EncSecSlot {
-        self.arena.slot(rank)
-    }
-
-    #[inline(always)]
-    fn slot_buf(&self, sec: &EncSecSlot) -> &[u8] {
-        self.arena.slot_buf(sec)
-    }
-
-    #[inline(always)]
-    fn slot_wire<'a>(&'a self, sec: &'a EncSecSlot) -> &'a [u8] {
-        self.arena.slot_wire(sec)
-    }
-
-    #[inline(always)]
     fn mru_wire(&self) -> Option<&[u8]> {
-        (self.arena.mru.meta != 0).then(|| self.slot_wire(&self.arena.mru))
+        (self.arena.mru.meta != 0).then(|| self.arena.slot_wire(&self.arena.mru))
     }
 
     #[inline(always)]
@@ -424,16 +399,6 @@ impl EncCache {
     #[inline(always)]
     fn has_other_tag(&self, want: u16) -> bool {
         self.arena.rest.as_deref().is_some_and(|r| r.ring.tags[..r.ring.used as usize].contains(&want))
-    }
-
-    #[inline(always)]
-    fn promote_to_mru(&mut self, rank: usize) {
-        self.arena.promote_to_mru(rank);
-    }
-
-    #[inline]
-    fn alloc_mru_buf(&mut self, need: usize) -> usize {
-        self.arena.alloc_mru_buf(need)
     }
 
     #[inline]
@@ -655,16 +620,6 @@ impl<'a> TxPendingLog<'a> {
     }
 
     #[inline]
-    fn find_exact(&self, name: &[u8], value: &[u8]) -> Option<usize> {
-        self.find_entry(name, Some(value))
-    }
-
-    #[inline]
-    fn find_name(&self, name: &[u8]) -> Option<usize> {
-        self.find_entry(name, None)
-    }
-
-    #[inline]
     fn push(&mut self, dynamic: &DynamicTable, p: TxPending<'a>) {
         let max_sz = dynamic.max_size();
         if max_sz == 0 {
@@ -873,17 +828,14 @@ impl HpackEncoder {
         EncHit::VariedVal(diff_idx)
     }
 
-    #[inline]
+    #[inline(always)]
     fn enc_sec_check(ec: &EncCache, sec: &EncSecSlot, headers: &[(&[u8], &[u8])], want_meta: u16, dyn_gen: u64) -> EncHit {
         if sec.meta != want_meta || ((sec.dyn_gen ^ dyn_gen) & sec.dyn_gen_mask) != 0 {
             return EncHit::Miss;
         }
         let n = headers.len();
-        if (sec.entry_len as usize) != n {
-            return EncHit::Miss;
-        }
         let nl_vl = ec.slot_nl_vl(sec, n);
-        let buf = ec.slot_buf(sec);
+        let buf = ec.arena.slot_buf(sec);
         let Some(mut rest) = buf.get(..sec.wire_off as usize) else { return EncHit::Miss };
         let prefix_n = n - 1;
         for (i, (&nv, &(k, v))) in nl_vl[..prefix_n].iter().zip(&headers[..prefix_n]).enumerate() {
@@ -893,10 +845,7 @@ impl HpackEncoder {
             }
             let Some((kv, tail)) = rest.split_at_checked(nl + vl) else { return EncHit::Miss };
             rest = tail;
-            if !eq_short_inline(&kv[..nl], k) {
-                return EncHit::Miss;
-            }
-            if !eq_short_inline(&kv[nl..], v) {
+            if !(eq_short_inline(&kv[..nl], k) & eq_short_inline(&kv[nl..], v)) {
                 return Self::enc_sec_check_prefix_mismatch(ec, sec, buf, headers, i);
             }
         }
@@ -957,7 +906,7 @@ impl HpackEncoder {
         if (((sec.meta >> 8) as u8) & 0x7F) != flags || ((sec.dyn_gen ^ dyn_gen) & sec.dyn_gen_mask) != 0 {
             return EncHit::Miss;
         }
-        let (buf, entries) = (ec.slot_buf(sec), ec.slot_entries(sec, sec.entry_len as usize));
+        let (buf, entries) = (ec.arena.slot_buf(sec), ec.slot_entries(sec, sec.entry_len as usize));
         let mut diff_idx = usize::MAX;
         match headers {
             OutboundHeaders::Pairs(h) => {
@@ -1067,7 +1016,7 @@ impl HpackEncoder {
                 && (if is_path { e.meta == 4 } else { name == tail_name })
             {
                 let he = mix_val_hash(tail_nh, val);
-                mask |= 1u64 << ((he >> 58) as u32);
+                mask |= tail_val_bloom(he);
             }
         }
         mask
@@ -1131,7 +1080,7 @@ impl HpackEncoder {
         }
         let meta = (n as u16) | ((flags as u16) << 8);
         let (ec, wire_in_buf) = (Self::get_or_alloc_enc_cache(cache), wire.len() > ENC_WIRE_INLINE_MAX);
-        let buf_off = ec.alloc_mru_buf(kv_total + if wire_in_buf { wire.len() } else { 0 });
+        let buf_off = ec.arena.alloc_mru_buf(kv_total + if wire_in_buf { wire.len() } else { 0 });
         let sid = ec.arena.mru.slab_id;
         for (i, &(k, v)) in headers.iter().enumerate() {
             let (woff, nwlen, hflags) = wmeta[i];
@@ -1171,7 +1120,7 @@ impl HpackEncoder {
             return;
         }
         let (ec, wire_in_buf) = (Self::get_or_alloc_enc_cache(cache), wire.len() > ENC_WIRE_INLINE_MAX);
-        let buf_off = ec.alloc_mru_buf(kv_total + if wire_in_buf { wire.len() } else { 0 });
+        let buf_off = ec.arena.alloc_mru_buf(kv_total + if wire_in_buf { wire.len() } else { 0 });
         let sid = ec.arena.mru.slab_id;
         let (mut n, mut any_sens) = (0usize, false);
         let _ = visit_lower_head(prefix, hm, skip_host, |k, v, sens| {
@@ -1225,10 +1174,10 @@ impl HpackEncoder {
             return None;
         }
         let ec = self.enc_cache.as_deref_mut()?;
-        let used = ec.used_len();
+        let used = ec.arena.used_len();
         let mut varied: Option<(usize, usize)> = None;
         for rank in 0..used {
-            let sec = ec.slot(rank);
+            let sec = ec.arena.slot(rank);
             if sec.out_kind != kind_tag {
                 continue;
             }
@@ -1237,7 +1186,7 @@ impl HpackEncoder {
                     if max_list.is_none_or(|lim| sec.out_meta.total_list_size <= lim) {
                         let meta = sec.out_meta;
                         if rank > 0 {
-                            ec.promote_to_mru(rank);
+                            ec.arena.promote_to_mru(rank);
                         }
                         return Some(OutboundCacheMatch::Exact(meta));
                     }
@@ -1247,7 +1196,7 @@ impl HpackEncoder {
             }
         }
         let (rank, idx) = varied?;
-        let sec = ec.slot(rank);
+        let sec = ec.arena.slot(rank);
         let entries = ec.slot_entries(sec, sec.entry_len as usize);
         let (lk, lv, sens) = outbound_header_at(headers, idx)?;
         if sens || (entries[idx].flags & EHF_SENSITIVE) != 0 {
@@ -1271,7 +1220,8 @@ impl HpackEncoder {
         };
         let he64 = mix_val_hash(nh, lv);
         let fp = pack_exact_fp(he64, lk.len(), lv.len());
-        if val_mask.is_none_or(|m| (m & (1u64 << ((he64 >> 58) as u32))) != 0)
+        let b = tail_val_bloom(he64);
+        if val_mask.is_none_or(|m| (m & b) == b)
             && let Some(didx) = Self::probe_dyn_index_in(&self.dynamic, &self.exact_slots.slots, self.dynamic.arena.buffer(), he64 as usize, fp, (if is_path { 4 } else { 0 }, lk, Some(lv)))
         {
             return Some((Some(didx), None, None));
@@ -1290,7 +1240,7 @@ impl HpackEncoder {
         let flags = self.fast_flags;
         let ec = self.enc_cache.as_deref_mut()?;
         if rank > 0 {
-            ec.promote_to_mru(rank);
+            ec.arena.promote_to_mru(rank);
         }
         let sec = &ec.arena.mru;
         let (n, wlen) = (sec.entry_len as usize, sec.wire_len as usize);
@@ -1309,7 +1259,7 @@ impl HpackEncoder {
             return None;
         };
         let ec = self.enc_cache.as_deref()?;
-        let wire = ec.slot_wire(&ec.arena.mru);
+        let wire = ec.arena.slot_wire(&ec.arena.mru);
         let mut sink = SliceSink::new(dst);
         if let Some(didx) = indexed {
             sink.try_extend_from_slice(&wire[..woff]).ok()?;
@@ -1352,7 +1302,7 @@ impl HpackEncoder {
 
     #[inline(always)]
     fn find_tx_or_dyn_name(&self, name: &[u8], hn64: Option<u64>, live_real: usize, live_pending: usize, tx: Option<&TxPendingLog<'_>>) -> usize {
-        if let Some(pidx) = tx.and_then(|t| t.find_name(name)) {
+        if let Some(pidx) = tx.and_then(|t| t.find_entry(name, None)) {
             pidx
         } else if live_real > 0 && !self.name_slots.slots.is_empty() {
             let hn = hn64.unwrap_or_else(|| hash_bytes_wy::<false>(name, self.hash_seed)) as usize;
@@ -1367,7 +1317,7 @@ impl HpackEncoder {
         &self, (name, value): (&[u8], &[u8]), static_idx: u8, hn64: Option<u64>, (live_real, live_pending): (usize, usize), tx: Option<&TxPendingLog<'_>>, out: &mut S,
     ) -> Result<(bool, Option<usize>), SinkOverflow> {
         if let Some(t) = tx
-            && let Some(pidx) = t.find_exact(name, value)
+            && let Some(pidx) = t.find_entry(name, Some(value))
         {
             emit_indexed(pidx, out)?;
             return Ok((true, None));
@@ -1762,25 +1712,16 @@ impl HpackEncoder {
 
     #[cold]
     #[inline(never)]
-    fn rehash_exact(&mut self) {
+    fn rehash_index(&mut self, exact: bool) {
         let seed = self.seed();
-        self.exact_slots.reset(self.dynamic.len());
-        let slots = &mut self.exact_slots;
-        Self::for_each_rehash_entry(&self.dynamic, false, |tag, dropped, count, name, val, meta| {
-            if name.len() <= u16::MAX as usize && val.len() <= u16::MAX as usize {
-                insert_hashed_index(slots, seed, true, (tag, dropped, count), name, val, meta);
-            }
-        });
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn rehash_names(&mut self) {
-        let seed = self.seed();
-        self.name_slots.reset(self.dynamic.len());
-        let slots = &mut self.name_slots;
-        Self::for_each_rehash_entry(&self.dynamic, true, |tag, dropped, count, name, val, meta| {
-            if meta == 0 {
+        let slots = if exact { &mut self.exact_slots } else { &mut self.name_slots };
+        slots.reset(self.dynamic.len());
+        Self::for_each_rehash_entry(&self.dynamic, !exact, |tag, dropped, count, name, val, meta| {
+            if exact {
+                if name.len() <= u16::MAX as usize && val.len() <= u16::MAX as usize {
+                    insert_hashed_index(slots, seed, true, (tag, dropped, count), name, val, meta);
+                }
+            } else if meta == 0 {
                 insert_hashed_index(slots, seed, false, (tag, dropped, count), name, val, 0);
             }
         });
@@ -1800,24 +1741,32 @@ impl HpackEncoder {
         }
     }
 
+    #[inline(always)]
+    fn match_dyn_tag(dynamic: &DynamicTable, buf: &[u8], tag: u32, query: (u8, &[u8], Option<&[u8]>)) -> Option<usize> {
+        let (entries, head, count) = dynamic.arena.entry_ring_parts();
+        let (emask, dropped, inserted) = (entries.len().wrapping_sub(1), dynamic.arena.dropped_count() as u32, dynamic.arena.insert_count() as u32);
+        let rel = tag.wrapping_sub(1).wrapping_sub(dropped) as usize;
+        if rel < count {
+            let e = entries[head.wrapping_add(rel) & emask];
+            if Self::entry_matches_query(buf, e.off as usize, e.meta, e.name_len as usize, e.val_len as usize, query) {
+                return Some(STATIC_LEN + 1 + (inserted.wrapping_sub(tag)) as usize);
+            }
+        }
+        None
+    }
+
     #[cold]
     #[inline(never)]
     fn probe_dyn_collisions(dynamic: &DynamicTable, slots: &[(u32, u32)], buf: &[u8], (mask, mut i, want_fp): (usize, usize, u32), query: (u8, &[u8], Option<&[u8]>)) -> Option<usize> {
-        let (entries, head, count) = dynamic.arena.entry_ring_parts();
-        let (emask, dropped, inserted) = (entries.len().wrapping_sub(1), dynamic.arena.dropped_count() as u32, dynamic.arena.insert_count() as u32);
         for _ in 1..HASH_MAX_PROBE {
             let (tag, fp) = slots[i];
             if tag == 0 {
                 return None;
             }
-            if fp == want_fp {
-                let rel = tag.wrapping_sub(1).wrapping_sub(dropped) as usize;
-                if rel < count {
-                    let e = entries[head.wrapping_add(rel) & emask];
-                    if Self::entry_matches_query(buf, e.off as usize, e.meta, e.name_len as usize, e.val_len as usize, query) {
-                        return Some(STATIC_LEN + 1 + (inserted.wrapping_sub(tag)) as usize);
-                    }
-                }
+            if fp == want_fp
+                && let Some(idx) = Self::match_dyn_tag(dynamic, buf, tag, query)
+            {
+                return Some(idx);
             }
             i = (i + 1) & mask;
         }
@@ -1839,16 +1788,10 @@ impl HpackEncoder {
         if s0.1 != want_fp && slots[i1].0 == 0 {
             return None;
         }
-        if s0.1 == want_fp {
-            let (entries, head, count) = dynamic.arena.entry_ring_parts();
-            let (emask, dropped, inserted) = (entries.len().wrapping_sub(1), dynamic.arena.dropped_count() as u32, dynamic.arena.insert_count() as u32);
-            let rel = s0.0.wrapping_sub(1).wrapping_sub(dropped) as usize;
-            if rel < count {
-                let e = entries[head.wrapping_add(rel) & emask];
-                if Self::entry_matches_query(buf, e.off as usize, e.meta, e.name_len as usize, e.val_len as usize, query) {
-                    return Some(STATIC_LEN + 1 + (inserted.wrapping_sub(s0.0)) as usize);
-                }
-            }
+        if s0.1 == want_fp
+            && let Some(idx) = Self::match_dyn_tag(dynamic, buf, s0.0, query)
+        {
+            return Some(idx);
         }
         if slots[i1].0 == 0 {
             return None;
@@ -1909,10 +1852,10 @@ impl HpackEncoder {
             return;
         }
         if name.len() <= u16::MAX as usize && value.len() <= u16::MAX as usize && self.exact_slots.insert(h_exact, (tag, pack_exact_fp(h_exact as u64, name.len(), value.len())), dropped, count) {
-            self.rehash_exact();
+            self.rehash_index(true);
         }
         if static_idx == 0 && self.name_slots.insert(h_name, (tag, h_name as u32), dropped, count) {
-            self.rehash_names();
+            self.rehash_index(false);
         }
     }
 
@@ -2043,12 +1986,12 @@ impl HpackEncoder {
             return None;
         }
         let ec = self.enc_cache.as_deref_mut()?;
-        let used = ec.used_len();
+        let used = ec.arena.used_len();
         let head = OutboundHeaders::Head { prefix, headers: hm, skip_host };
         for rank in 0..used {
-            if matches!(Self::enc_sec_check_outbound(ec, ec.slot(rank), head, flags, self.dyn_gen), EncHit::Exact) {
+            if matches!(Self::enc_sec_check_outbound(ec, ec.arena.slot(rank), head, flags, self.dyn_gen), EncHit::Exact) {
                 if rank > 0 {
-                    ec.promote_to_mru(rank);
+                    ec.arena.promote_to_mru(rank);
                 }
                 return ec.mru_wire();
             }
@@ -2064,7 +2007,7 @@ impl HpackEncoder {
         }
         let want_meta = (n as u16) | ((flags as u16) << 8);
         let ec = self.enc_cache.as_deref_mut()?;
-        let used = ec.used_len();
+        let used = ec.arena.used_len();
         if used == 0 {
             return None;
         }
@@ -2072,8 +2015,8 @@ impl HpackEncoder {
             return ec.mru_wire();
         }
         for rank in 1..used {
-            if ec.tag(rank) == want_meta && matches!(Self::enc_sec_check(ec, ec.slot(rank), headers, want_meta, self.dyn_gen), EncHit::Exact) {
-                ec.promote_to_mru(rank);
+            if ec.arena.tag(rank) == want_meta && matches!(Self::enc_sec_check(ec, ec.arena.slot(rank), headers, want_meta, self.dyn_gen), EncHit::Exact) {
+                ec.arena.promote_to_mru(rank);
                 return ec.mru_wire();
             }
         }
@@ -2139,7 +2082,7 @@ impl HpackEncoder {
         push_slot_wire_fast(ec, sec, pre_len, out);
         mid(out);
         if suf_start < wlen {
-            out.extend_from_slice(&ec.slot_wire(sec)[suf_start..wlen]);
+            out.extend_from_slice(&ec.arena.slot_wire(sec)[suf_start..wlen]);
         }
     }
 
@@ -2192,7 +2135,7 @@ impl HpackEncoder {
             return;
         };
         if rank > 0 {
-            ec.promote_to_mru(rank);
+            ec.arena.promote_to_mru(rank);
         }
         let sec = &ec.arena.mru;
         let wlen = sec.wire_len as usize;
@@ -2212,7 +2155,7 @@ impl HpackEncoder {
             }
             if is_tail && let Some(ec) = self.enc_cache.as_deref() {
                 let sec = &ec.arena.mru;
-                push_wire_fast(&ec.slot_wire(sec)[..woff], out);
+                out.extend_from_slice(&ec.arena.slot_wire(sec)[..woff]);
                 self.encode_tail_fallback(lk, lv, out);
                 return;
             }
@@ -2220,7 +2163,7 @@ impl HpackEncoder {
             return;
         }
         let last_woff = sec.tail_woff as usize;
-        push_wire_fast(&ec.slot_wire(sec)[..last_woff], out);
+        out.extend_from_slice(&ec.arena.slot_wire(sec)[..last_woff]);
         let (lk, lv) = headers[n - 1];
         self.encode_tail_fallback(lk, lv, out);
     }
@@ -2228,20 +2171,20 @@ impl HpackEncoder {
     #[inline(never)]
     fn encode_into_other_slots(&mut self, headers: &[(&[u8], &[u8])], want_meta: u16, mru_hit: EncHit, out: &mut Vec<u8>) {
         if let Some(ec) = self.enc_cache.as_deref_mut() {
-            let used = ec.used_len();
+            let used = ec.arena.used_len();
             let mut varied = match mru_hit {
                 EncHit::Miss | EncHit::Exact => None,
                 h => Some((0usize, h)),
             };
             for rank in 1..used {
-                if ec.tag(rank) != want_meta {
+                if ec.arena.tag(rank) != want_meta {
                     continue;
                 }
-                let sec = ec.slot(rank);
+                let sec = ec.arena.slot(rank);
                 match Self::enc_sec_check(ec, sec, headers, want_meta, self.dyn_gen) {
                     EncHit::Exact => {
                         push_slot_wire_fast(ec, sec, sec.wire_len as usize, out);
-                        ec.promote_to_mru(rank);
+                        ec.arena.promote_to_mru(rank);
                         return;
                     }
                     EncHit::Miss => {}
@@ -2283,7 +2226,8 @@ impl HpackEncoder {
                             }
                             if (sec.tail_hflags & (EHF_DYN_NON_INS | EHF_PATH_NON_INS)) == EHF_DYN_NON_INS && sec.tail_name_hash != 0 && sec.tail_dyn_val_mask != 0 {
                                 let he64 = mix_val_hash(sec.tail_name_hash, lv);
-                                if (sec.tail_dyn_val_mask & (1u64 << ((he64 >> 58) as u32))) == 0 {
+                                let b = tail_val_bloom(he64);
+                                if (sec.tail_dyn_val_mask & b) != b {
                                     let fp = pack_exact_fp(he64, lk.len(), lv.len());
                                     if fp != *last_dyn_name_miss_fp {
                                         *last_dyn_name_miss_fp = fp;
