@@ -330,6 +330,131 @@ pub(super) trait CacheSlot {
     fn clear_slot(&mut self);
 }
 
+pub(super) trait MruArenaSlot: CacheSlot {
+    fn tag(&self) -> u16;
+    fn buf_span(&self) -> (usize, usize);
+    fn set_buf_off(&mut self, off: usize);
+    fn take_buf_len(&mut self) -> usize;
+    fn wire_inline(&self) -> Option<&[u8]>;
+    fn wire_buf_span(&self) -> (usize, usize);
+}
+
+pub(super) trait MruArenaRest<S: CacheSlot, const N: usize> {
+    fn new_rest() -> Self;
+    fn ring(&self) -> &SlotRing<S, N>;
+    fn ring_mut(&mut self) -> &mut SlotRing<S, N>;
+}
+
+#[repr(C)]
+#[derive(Clone, Debug)]
+pub(super) struct MruByteArena<S: MruArenaSlot, R: MruArenaRest<S, N>, const N: usize> {
+    pub(super) mru: S,
+    pub(super) buf: Vec<u8>,
+    pub(super) live_buf: usize,
+    pub(super) rest: Option<alloc::boxed::Box<R>>,
+}
+
+impl<S: MruArenaSlot, R: MruArenaRest<S, N>, const N: usize> MruByteArena<S, R, N> {
+    #[inline]
+    pub(super) fn new() -> Self {
+        Self { mru: S::empty(), buf: Vec::new(), live_buf: 0, rest: None }
+    }
+
+    #[inline(always)]
+    pub(super) fn used_len(&self) -> usize {
+        usize::from(self.mru.tag() != 0) + self.rest.as_deref().map_or(0, |r| r.ring().used as usize)
+    }
+
+    #[inline(always)]
+    pub(super) fn tag(&self, rank: usize) -> u16 {
+        if rank == 0 {
+            self.mru.tag()
+        } else {
+            self.rest.as_deref().map_or(0, |r| r.ring().tags[rank - 1])
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn slot(&self, rank: usize) -> &S {
+        if rank == 0 {
+            &self.mru
+        } else {
+            match self.rest.as_deref() {
+                Some(r) => r.ring().slot(rank - 1),
+                None => &self.mru,
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn slot_buf(&self, slot: &S) -> &[u8] {
+        let (off, len) = slot.buf_span();
+        &self.buf[off..off + len]
+    }
+
+    #[inline(always)]
+    pub(super) fn slot_wire<'a>(&'a self, slot: &'a S) -> &'a [u8] {
+        if let Some(inline) = slot.wire_inline() {
+            inline
+        } else {
+            let (off, len) = slot.wire_buf_span();
+            &self.buf[off..off + len]
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn promote_to_mru(&mut self, rank: usize) {
+        if rank == 0 {
+            return;
+        }
+        if let Some(r) = self.rest.as_deref_mut() {
+            let rr = rank - 1;
+            let ring = r.ring_mut();
+            let idx = ring.slot_id(rr);
+            core::mem::swap(&mut self.mru, &mut ring.slots[idx]);
+            ring.tags[rr] = ring.slots[idx].tag();
+            ring.promote_to_mru(rr);
+        }
+    }
+
+    #[inline]
+    pub(super) fn alloc_mru_buf(&mut self, need: usize) -> usize {
+        let mru_tag = self.mru.tag();
+        let evicted_blen = if mru_tag != 0 {
+            let r = self.rest.get_or_insert_with(|| alloc::boxed::Box::new(R::new_rest()));
+            let ring = r.ring_mut();
+            let vid = ring.alloc_mru_id(mru_tag);
+            let old = ring.slots[vid].take_buf_len();
+            core::mem::swap(&mut self.mru, &mut ring.slots[vid]);
+            old
+        } else {
+            self.mru.take_buf_len()
+        };
+        self.live_buf = self.live_buf.saturating_sub(evicted_blen);
+        if self.live_buf == 0 {
+            self.buf.clear();
+        } else if self.buf.len() + need > self.live_buf.max(1024) * 2 || (self.buf.len() + need > self.buf.capacity() && self.buf.len() > self.live_buf) {
+            let rest_slice = match self.rest.as_deref_mut() {
+                Some(r) => &mut r.ring_mut().slots[..],
+                None => &mut [],
+            };
+            self.live_buf = compact_byte_arena(&mut self.buf, &mut self.mru, rest_slice, S::buf_span, S::set_buf_off);
+        }
+        self.buf.reserve(need);
+        self.buf.len()
+    }
+
+    #[inline]
+    pub(super) fn clear(&mut self, reset_meta: bool) {
+        self.mru.clear_slot();
+        if let Some(r) = self.rest.as_deref_mut() {
+            r.ring_mut().clear(reset_meta);
+        }
+        self.buf.clear();
+        self.live_buf = 0;
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Debug)]
 pub(super) struct SlotRing<T: CacheSlot, const N: usize> {

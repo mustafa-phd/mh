@@ -60,6 +60,7 @@ mod http1_encode;
 pub mod huffman;
 mod known_header;
 pub mod link;
+pub mod origin;
 mod priority;
 pub mod range;
 mod sink;
