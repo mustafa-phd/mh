@@ -115,6 +115,12 @@ fn masque_connect_udp_uri_template_expansion_and_errors() {
         ("/{target_host}/only", "example.com", 443),
         ("/{unknown}/{target_port}", "example.com", 443),
         ("/{target_host/{target_port}", "example.com", 443),
+        ("/{target_host}/{target_port}\r\nX-Injected: 1", "example.com", 443),
+        ("/{target_host}/{target_port}\0", "example.com", 443),
+        ("/masque udp/{target_host}/{target_port}", "example.com", 443),
+        ("/{target_host}/{target_port}#frag", "example.com", 443),
+        ("/{target_host}\\{target_port}", "example.com", 443),
+        ("/{target_host}{target_port}", "example.com", 443),
     ] {
         assert_eq!(expand_connect_udp_template(tpl, host, port), Err(H3Error::InvalidPseudoHeader));
     }
@@ -259,4 +265,182 @@ fn ip_capsule_and_iterators_implement_partial_eq_eq() {
     let (rt_b, _) = decode_capsule(&route_wire, 1024).unwrap();
     assert_eq!(decode_ip_capsule(rt_a).unwrap(), decode_ip_capsule(rt_b).unwrap());
     assert_ne!(decode_ip_capsule(rcap_a).unwrap(), decode_ip_capsule(rt_a).unwrap());
+}
+
+fn ipv4_checksum(hdr: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    let (chunks, _) = hdr.as_chunks::<2>();
+    for &c in chunks {
+        sum += u16::from_be_bytes(c) as u32;
+    }
+    sum = (sum & 0xffff) + (sum >> 16);
+    sum = (sum & 0xffff) + (sum >> 16);
+    !(sum as u16)
+}
+
+fn make_ipv4_packet(src: [u8; 4], dst: [u8; 4], proto: u8, ttl: u8, options: &[u8], payload: &[u8]) -> Vec<u8> {
+    assert_eq!(options.len() % 4, 0);
+    let ihl = 5 + options.len() / 4;
+    let total_len = 20 + options.len() + payload.len();
+    let mut pkt = vec![0u8; total_len];
+    pkt[0] = (4 << 4) | (ihl as u8);
+    pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    pkt[8] = ttl;
+    pkt[9] = proto;
+    pkt[12..16].copy_from_slice(&src);
+    pkt[16..20].copy_from_slice(&dst);
+    pkt[20..20 + options.len()].copy_from_slice(options);
+    pkt[20 + options.len()..].copy_from_slice(payload);
+    let csum = ipv4_checksum(&pkt[..20 + options.len()]);
+    pkt[10..12].copy_from_slice(&csum.to_be_bytes());
+    pkt
+}
+
+fn make_ipv6_packet(src: [u8; 16], dst: [u8; 16], next_hdr: u8, hop_limit: u8, payload: &[u8]) -> Vec<u8> {
+    let mut pkt = vec![0u8; 40 + payload.len()];
+    pkt[0] = 6 << 4;
+    pkt[4..6].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+    pkt[6] = next_hdr;
+    pkt[7] = hop_limit;
+    pkt[8..24].copy_from_slice(&src);
+    pkt[24..40].copy_from_slice(&dst);
+    pkt[40..].copy_from_slice(payload);
+    pkt
+}
+
+#[test]
+fn masque_connect_ip_template_and_request_helpers() {
+    let tpl = "/.well-known/masque/ip/{target}/{ipproto}/";
+    for (target, proto, exp_path, exp_parsed) in [
+        (None, None, "/.well-known/masque/ip/*/*/", ConnectIpTarget { target: None, ip_protocol: None }),
+        (Some("*"), Some(6), "/.well-known/masque/ip/*/6/", ConnectIpTarget { target: None, ip_protocol: Some(6) }),
+        (Some("192.0.2.1"), Some(17), "/.well-known/masque/ip/192.0.2.1/17/", ConnectIpTarget { target: Some("192.0.2.1".into()), ip_protocol: Some(17) }),
+        (Some("2001:db8::1"), Some(0), "/.well-known/masque/ip/2001%3Adb8%3A%3A1/0/", ConnectIpTarget { target: Some("2001:db8::1".into()), ip_protocol: Some(0) }),
+        (Some("[2001:db8::1]"), Some(255), "/.well-known/masque/ip/2001%3Adb8%3A%3A1/255/", ConnectIpTarget { target: Some("2001:db8::1".into()), ip_protocol: Some(255) }),
+        (Some("192.0.2.0/24"), None, "/.well-known/masque/ip/192.0.2.0%2F24/*/", ConnectIpTarget { target: Some("192.0.2.0/24".into()), ip_protocol: None }),
+        (Some("2001:db8::/32"), Some(58), "/.well-known/masque/ip/2001%3Adb8%3A%3A%2F32/58/", ConnectIpTarget { target: Some("2001:db8::/32".into()), ip_protocol: Some(58) }),
+        (Some("vpn.example.com"), Some(6), "/.well-known/masque/ip/vpn.example.com/6/", ConnectIpTarget { target: Some("vpn.example.com".into()), ip_protocol: Some(6) }),
+    ] {
+        let path = expand_connect_ip_template(tpl, target, proto).unwrap();
+        assert_eq!(path, exp_path);
+        assert_eq!(parse_connect_ip_template(tpl, &path).unwrap(), exp_parsed);
+    }
+
+    assert_eq!(expand_connect_ip_template("/vpn", None, None).unwrap(), "/vpn");
+    assert_eq!(parse_connect_ip_template("/vpn", "/vpn").unwrap(), ConnectIpTarget { target: None, ip_protocol: None });
+    assert_eq!(parse_connect_ip_template("/vpn", "/other"), Err(H3Error::InvalidPseudoHeader));
+    let rev = "/ip?p={ipproto}&t={target}";
+    let rev_path = expand_connect_ip_template(rev, Some("198.51.100.0/24"), Some(6)).unwrap();
+    assert_eq!(parse_connect_ip_template(rev, &rev_path).unwrap(), ConnectIpTarget { target: Some("198.51.100.0/24".into()), ip_protocol: Some(6) });
+    assert_eq!(parse_connect_ip_template("/ip/{target}", "/ip/192.0.2.5").unwrap(), ConnectIpTarget { target: Some("192.0.2.5".into()), ip_protocol: None });
+    assert_eq!(parse_connect_ip_template("/ip/{ipproto}", "/ip/17").unwrap(), ConnectIpTarget { target: None, ip_protocol: Some(17) });
+
+    for (bad_tpl, bad_req) in [
+        ("/ip/{target}{ipproto}", "/ip/*6"),
+        ("/ip/{target}/{ipproto}", "/ip/*/06"),
+        ("/ip/{target}/{ipproto}", "/ip/*/256"),
+        ("/ip/{target}/{ipproto}", "/ip/192.0.2.1%2F24/*"),
+        ("/ip/{target}/{ipproto}", "/ip/../*"),
+        ("/ip/{target}/{ipproto}", "/ip/%2e%2e/*"),
+        ("/ip/{target}/{ipproto}", "/ip/192.0.2.1%ZZ/*"),
+        ("/ip/{target}/{ipproto}", "/ip/192.0.2.1?x=1/*"),
+    ] {
+        assert_eq!(parse_connect_ip_template(bad_tpl, bad_req), Err(H3Error::InvalidPseudoHeader));
+    }
+
+    let (mut cli, mut srv) = setup_masque_pair();
+    let path = expand_connect_ip_template(tpl, Some("10.0.0.0/8"), Some(6)).unwrap();
+    let head = feed_req_hdrs(&mut cli, &mut srv, 0, &connect_ip_request_headers(b"vpn.example", path.as_bytes()), false);
+    assert_eq!(parse_connect_ip_request(tpl, &head, srv.header_scratch()).unwrap(), ConnectIpTarget { target: Some("10.0.0.0/8".into()), ip_protocol: Some(6) });
+
+    let no_cap = [(b":method".as_slice(), b"CONNECT".as_slice()), (b":protocol", PROTOCOL_CONNECT_IP), (b":scheme", b"https"), (b":authority", b"vpn.example"), (b":path", path.as_bytes())];
+    let head_nocap = feed_req_hdrs(&mut cli, &mut srv, 4, &no_cap, false);
+    assert_eq!(parse_connect_ip_request(tpl, &head_nocap, srv.header_scratch()), Err(H3Error::InvalidPseudoHeader));
+
+    let cap_false =
+        [(b":method".as_slice(), b"CONNECT".as_slice()), (b":protocol", PROTOCOL_CONNECT_IP), (b":scheme", b"https"), (b":authority", b"vpn.example"), (b":path", path.as_bytes()), (b"capsule-protocol", b"?0")];
+    let head_false = feed_req_hdrs(&mut cli, &mut srv, 8, &cap_false, false);
+    assert_eq!(parse_connect_ip_request(tpl, &head_false, srv.header_scratch()), Err(H3Error::InvalidPseudoHeader));
+
+    let wrong_proto = connect_udp_request_headers(b"vpn.example", path.as_bytes());
+    let head_udp = feed_req_hdrs(&mut cli, &mut srv, 12, &wrong_proto, false);
+    assert_eq!(parse_connect_ip_request(tpl, &head_udp, srv.header_scratch()), Err(H3Error::InvalidPseudoHeader));
+}
+
+#[test]
+fn masque_connect_ip_packet_validation_ttl_decrement_and_route_matching() {
+    let mut v4 = make_ipv4_packet([10, 0, 0, 1], [192, 0, 2, 10], 17, 64, &[], b"hello");
+    let info = validate_ip_packet(&v4).unwrap();
+    assert_eq!(info, IpPacketInfo { version: 4, header_len: 20, total_len: 25, src: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), dst: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), ip_protocol: 17, ttl: 64 });
+    let dec = decrement_ip_ttl(&mut v4).unwrap();
+    assert_eq!(dec.ttl, 63);
+    assert_eq!(validate_ip_packet(&v4).unwrap(), dec);
+
+    let mut v4_opt = make_ipv4_packet([10, 0, 0, 2], [192, 0, 2, 20], 6, 10, &[1, 1, 1, 1], b"opt");
+    assert_eq!(validate_ip_packet(&v4_opt).unwrap().header_len, 24);
+    assert_eq!(decrement_ip_ttl(&mut v4_opt).unwrap().ttl, 9);
+    assert_eq!(validate_ip_packet(&v4_opt).unwrap().ttl, 9);
+
+    let mut v4_wrap = make_ipv4_packet([0, 0, 0, 0], [0, 0, 0, 0], 0, 2, &[], &[]);
+    let cur = u16::from_be_bytes([v4_wrap[10], v4_wrap[11]]);
+    let want_sum = !0xfeffu16;
+    let cur_sum = !cur;
+    let id_val = if want_sum >= cur_sum { want_sum - cur_sum } else { (0xffff - cur_sum) + want_sum };
+    v4_wrap[4..6].copy_from_slice(&id_val.to_be_bytes());
+    v4_wrap[10..12].copy_from_slice(&[0, 0]);
+    let csum = ipv4_checksum(&v4_wrap[..20]);
+    v4_wrap[10..12].copy_from_slice(&csum.to_be_bytes());
+    assert_eq!(csum, 0xfeff);
+    assert_eq!(decrement_ip_ttl(&mut v4_wrap).unwrap().ttl, 1);
+    assert_eq!(u16::from_be_bytes([v4_wrap[10], v4_wrap[11]]), 0x0000);
+    assert_eq!(validate_ip_packet(&v4_wrap).unwrap().ttl, 1);
+
+    let snap = v4_wrap.clone();
+    assert_eq!(decrement_ip_ttl(&mut v4_wrap), Err(IpPacketError::TtlExpired));
+    assert_eq!(v4_wrap, snap);
+
+    let src6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+    let dst6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2);
+    let mut v6 = make_ipv6_packet(src6.octets(), dst6.octets(), 17, 2, b"v6data");
+    let info6 = validate_ip_packet(&v6).unwrap();
+    assert_eq!((info6.version, info6.header_len, info6.total_len, info6.src, info6.dst, info6.ip_protocol, info6.ttl), (6, 40, 46, IpAddr::V6(src6), IpAddr::V6(dst6), 17, 2));
+    assert_eq!(decrement_ip_ttl(&mut v6).unwrap().ttl, 1);
+    let snap6 = v6.clone();
+    assert_eq!(decrement_ip_ttl(&mut v6), Err(IpPacketError::TtlExpired));
+    assert_eq!(v6, snap6);
+
+    assert_eq!(validate_ip_packet(&[]), Err(IpPacketError::Truncated));
+    assert_eq!(validate_ip_packet(&[0x45; 19]), Err(IpPacketError::Truncated));
+    assert_eq!(validate_ip_packet(&[0x60; 39]), Err(IpPacketError::Truncated));
+    assert_eq!(validate_ip_packet(&[0x50; 20]), Err(IpPacketError::UnsupportedVersion));
+    let mut bad_ihl = make_ipv4_packet([10, 0, 0, 1], [10, 0, 0, 2], 6, 64, &[], &[]);
+    bad_ihl[0] = 0x44;
+    assert_eq!(validate_ip_packet(&bad_ihl), Err(IpPacketError::InvalidHeaderLength));
+    let mut bad_len = make_ipv4_packet([10, 0, 0, 1], [10, 0, 0, 2], 6, 64, &[], &[]);
+    bad_len.push(0);
+    assert_eq!(validate_ip_packet(&bad_len), Err(IpPacketError::LengthMismatch));
+    let mut bad_csum = make_ipv4_packet([10, 0, 0, 1], [10, 0, 0, 2], 6, 64, &[], &[]);
+    bad_csum[10] ^= 0xff;
+    assert_eq!(validate_ip_packet(&bad_csum), Err(IpPacketError::InvalidChecksum));
+    assert!(!format!("{}", IpPacketError::TtlExpired).is_empty());
+
+    let r4 = IpAddressRange { start: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), end: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 10)), ip_protocol: 0 };
+    assert!(r4.matches(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 6));
+    assert!(r4.matches(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 10)), 17));
+    assert!(!r4.matches(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 11)), 6));
+    assert!(!r4.matches(IpAddr::V6(src6), 6));
+    let r4_tcp = IpAddressRange { ip_protocol: 6, ..r4 };
+    assert!(r4_tcp.matches(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 6));
+    assert!(!r4_tcp.matches(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 17));
+
+    let a4 = AssignedAddress { request_id: 1, addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 0)), prefix_len: 24 };
+    assert!(a4.contains(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 0))));
+    assert!(a4.contains(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 255))));
+    assert!(!a4.contains(IpAddr::V4(Ipv4Addr::new(192, 0, 3, 0))));
+    assert!(!a4.contains(IpAddr::V6(src6)));
+
+    let a6 = AssignedAddress { request_id: 2, addr: IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0)), prefix_len: 32 };
+    assert!(a6.contains(IpAddr::V6(src6)));
+    assert!(!a6.contains(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb9, 0, 0, 0, 0, 0, 1))));
+    assert!(!a6.contains(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))));
 }

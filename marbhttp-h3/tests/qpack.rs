@@ -1293,7 +1293,7 @@ mod qpack_security {
             let mut b = Vec::new();
             qp2.dec.emit_insert_count_increment_into(&mut marbhttp_header_secure::BoundedVecSink::new(&mut b, cap)).map(|n| (n, b))
         };
-        assert!(emit_cap(0).is_err());
+        assert_eq!(emit_cap(0), Err(H3Error::BufferTooSmall));
         let (inc, out_buf) = emit_cap(16).unwrap();
         assert!(inc > 0 && !out_buf.is_empty());
         assert_eq!(emit_cap(16).unwrap().0, 0);
@@ -1386,7 +1386,7 @@ mod qpack_security {
                 assert_eq!(marbhttp_h3::validate_h3_request(&qp.sc, &sec_cfg).unwrap().path(&qp.sc), Some(path.as_bytes()));
             }
             qp.rt(&mk_mid(b"/bad\r\npath"), false);
-            assert!(marbhttp_h3::validate_h3_request(&qp.sc, &sec_cfg).is_err());
+            assert_eq!(marbhttp_h3::validate_h3_request(&qp.sc, &sec_cfg), Err(H3Error::HeaderSecurity(marbhttp_header_secure::SecureError::MalformedRequestTarget)));
         }
     }
 
@@ -1478,27 +1478,31 @@ mod qpack_security {
                     let idx = if total > 18 { total - 1 } else { 16 };
                     rt_owned(&mut qp, is_dyn, &mk_base(total, 16, "v-bad", Some((idx, fname, fval)), "/ok"));
                     assert_eq!(qp.sc.len(), total);
-                    assert!(validate_h3_request(&qp.sc, &sec_cfg).is_err(), "path={path_kind} total={total} idx={idx} forbidden header {fname} must be rejected");
+                    assert_eq!(validate_h3_request(&qp.sc, &sec_cfg), Err(H3Error::ForbiddenHeader), "path={path_kind} total={total} idx={idx} forbidden header {fname} must be rejected");
                 }
                 for &bad_val in &["ok\r\nevil: 1", "ok\0evil"] {
                     let idx = total - 1;
                     rt_owned(&mut qp, is_dyn, &mk_base(total, 16, "v-bad", Some((idx, "x-evil", bad_val)), "/ok"));
-                    assert!(validate_h3_request(&qp.sc, &sec_cfg).is_err(), "path={path_kind} total={total} idx={idx} CRLF/NUL value must be rejected");
+                    assert_eq!(validate_h3_request(&qp.sc, &sec_cfg), Err(H3Error::InvalidHeaderValue), "path={path_kind} total={total} idx={idx} CRLF/NUL value must be rejected");
                 }
-                for &bad_path in &["//evil", "/bad\r\n", ""] {
+                for &(bad_path, exp_err) in &[
+                    ("//evil", H3Error::HeaderSecurity(marbhttp_header_secure::SecureError::MalformedRequestTarget)),
+                    ("/bad\r\n", H3Error::HeaderSecurity(marbhttp_header_secure::SecureError::MalformedRequestTarget)),
+                    ("", H3Error::InvalidPseudoHeader),
+                ] {
                     rt_owned(&mut qp, is_dyn, &mk_base(total, 16, "v-badpath", None, bad_path));
-                    assert!(validate_h3_request(&qp.sc, &sec_cfg).is_err(), "path={path_kind} total={total} malformed :path {bad_path:?} must be rejected");
+                    assert_eq!(validate_h3_request(&qp.sc, &sec_cfg), Err(exp_err), "path={path_kind} total={total} malformed :path {bad_path:?} must be rejected");
                 }
                 let mut late_path = mk_base(total, 16, "v-late", None, "/ok");
                 late_path.remove(3);
                 late_path.push((":path".into(), "/late".into()));
                 assert_eq!(late_path.len(), total);
                 rt_owned(&mut qp, is_dyn, &late_path);
-                assert!(validate_h3_request(&qp.sc, &sec_cfg).is_err(), "path={path_kind} total={total} :path at index 16+ must be rejected");
+                assert_eq!(validate_h3_request(&qp.sc, &sec_cfg), Err(H3Error::InvalidPseudoHeader), "path={path_kind} total={total} :path at index 16+ must be rejected");
                 if path_kind == 4 {
                     let big_val = "a".repeat(512);
                     rt_owned(&mut qp, false, &mk_base(total, 16, &big_val, Some((total - 1, "connection", "close")), "/ok"));
-                    assert!(validate_h3_request(&qp.sc, &sec_cfg).is_err());
+                    assert_eq!(validate_h3_request(&qp.sc, &sec_cfg), Err(H3Error::ForbiddenHeader));
                 }
             }
         }

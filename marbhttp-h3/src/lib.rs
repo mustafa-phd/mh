@@ -45,6 +45,7 @@ pub mod qpack;
 mod qpack_enc;
 pub mod quic;
 pub mod transport;
+pub mod webtransport;
 
 #[inline]
 pub(crate) fn default_hash_seed() -> u64 {
@@ -1181,6 +1182,19 @@ pub mod validate {
         }
         inner::validate_with_priority_slow(sc, cfg)
     }
+    #[doc = "Validates a decoded HTTP/3 response field section per RFC 9114 §4.3.2 & `marbhttp-header-secure`, extracting the optional RFC 9218 §8 `Priority` header (ignoring malformed values per RFC 9218 §4/§8)."]
+    #[inline]
+    pub fn validate_h3_response_with_priority(sc: &crate::qpack::QpackScratch, cfg: &marbhttp_header_secure::SecureConfig) -> Result<(H3ResponseHead, Option<crate::H3Priority>), crate::error::H3Error> {
+        let head = validate_h3_response(sc, cfg)?;
+        let mut prio = None;
+        for (name, value) in sc.iter() {
+            if name.len() == 8 && name == b"priority" {
+                prio = crate::H3Priority::parse(value);
+                break;
+            }
+        }
+        Ok((head, prio))
+    }
     #[doc = "Validates a decoded HTTP/3 trailing header block and enforces an explicit RFC 9110 §6.5.1 `Trailer` field-name allowlist in O(N + M) expected time."]
     pub fn validate_h3_trailers_allowlist(sc: &crate::qpack::QpackScratch, cfg: &marbhttp_header_secure::SecureConfig, allowed_names: &[&[u8]]) -> Result<(), crate::error::H3Error> {
         validate_h3_trailers(sc, cfg)?;
@@ -1202,8 +1216,9 @@ pub use transport::TokioQuicheTransport;
 pub use transport::{H3TransportDriver, QuicTransport, TransportEvent};
 #[cfg(feature = "quinn-proto")]
 pub use transport::{QuinnProtoError, QuinnProtoTransport};
-pub use validate::{validate_h3_request, validate_h3_response, validate_h3_trailers, validate_h3_trailers_allowlist, Framing, H3RequestHead, H3ResponseHead, RequestMethod};
+pub use validate::{validate_h3_request, validate_h3_response, validate_h3_response_with_priority, validate_h3_trailers, validate_h3_trailers_allowlist, Framing, H3RequestHead, H3ResponseHead, RequestMethod};
 pub use varint::*;
+pub use webtransport::*;
 #[doc = "Alias for [`Framing`] for cross-crate disambiguation with `marbhttp-body::Framing`."]
 pub type H3Framing = Framing;
 #[doc = "Alias for [`Capsule`] matching `marbhttp-h2::H2Capsule`."]

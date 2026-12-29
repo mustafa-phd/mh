@@ -23,6 +23,7 @@ use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use marbhttp_header_secure::{
     _swar::write_u64_slice,
     binary_http::as_dyn_sink,
+    sfv::{self, BareItem},
     uri::{percent_decode_cow, percent_encode_cow, EncodeSet},
     ByteSink,
 };
@@ -151,6 +152,30 @@ pub struct RequestedAddressIter<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IpAddressRangeIter<'a> {
     buf: &'a [u8],
+}
+
+impl AssignedAddress {
+    #[doc = "Returns `true` if `addr` belongs to this assigned IP prefix (`1..=32` for IPv4, `1..=128` for IPv6)."]
+    #[inline]
+    pub const fn contains(&self, addr: IpAddr) -> bool {
+        let ((net, nbits), (a, abits)) = (ip_to_u128_bits(self.addr), ip_to_u128_bits(addr));
+        if nbits != abits || self.prefix_len == 0 || self.prefix_len > nbits {
+            return false;
+        }
+        let shift = nbits - self.prefix_len;
+        (a >> shift) == (net >> shift)
+    }
+}
+impl IpAddressRange {
+    #[doc = "Returns `true` if `addr` falls within `[self.start, self.end]` (same IP version) and `ip_protocol` matches `self.ip_protocol` (where `0` is a wildcard matching all IP protocols)."]
+    #[inline]
+    pub const fn matches(&self, addr: IpAddr, ip_protocol: u8) -> bool {
+        if self.ip_protocol != 0 && self.ip_protocol != ip_protocol {
+            return false;
+        }
+        let ((s, sb), (e, eb), (a, ab)) = (ip_to_u128_bits(self.start), ip_to_u128_bits(self.end), ip_to_u128_bits(addr));
+        sb == ab && eb == ab && s <= a && a <= e
+    }
 }
 
 #[inline]
@@ -380,32 +405,40 @@ fn is_dot_segment(seg: &[u8]) -> bool {
     let Some(n1) = is_dot_token(seg) else { return false };
     n1 == seg.len() || is_dot_token(&seg[n1..]).is_some_and(|n2| n1 + n2 == seg.len())
 }
-fn parse_udp_template_parts(template: &str) -> Result<ParsedConnectUdpTemplate<'_>, H3Error> {
-    bail_if!(template.is_empty(), H3Error::InvalidPseudoHeader);
+struct ParsedTwoVarTemplate<'a> {
+    lit0: &'a str,
+    lit1: &'a str,
+    lit2: &'a str,
+    var_count: u8,
+    first_is_a: bool,
+    saw_a: bool,
+    saw_b: bool,
+}
+fn parse_two_var_template<'a>(template: &'a str, var_a: &str, var_b: &str, require_both: bool) -> Result<ParsedTwoVarTemplate<'a>, H3Error> {
+    bail_if!(template.is_empty() || has_invalid_uri_chars(template), H3Error::InvalidPseudoHeader);
     let (bytes, mut i, mut var_count) = (template.as_bytes(), 0usize, 0u8);
     let (mut lit0_end, mut var1_end, mut lit1_end, mut var2_end) = (0usize, 0usize, 0usize, 0usize);
-    let (mut saw_host, mut saw_port, mut host_first) = (false, false, false);
+    let (mut saw_a, mut saw_b, mut first_is_a) = (false, false, false);
     while i < bytes.len() {
         match bytes[i] {
             b'{' => {
                 let start = i + 1;
                 let rel_end = bytes[start..].iter().position(|&b| b == b'}').ok_or(H3Error::InvalidPseudoHeader)?;
-                let is_host = match &template[start..start + rel_end] {
-                    "target_host" => {
-                        bail_if!(saw_host, H3Error::InvalidPseudoHeader);
-                        saw_host = true;
-                        true
-                    }
-                    "target_port" => {
-                        bail_if!(saw_port, H3Error::InvalidPseudoHeader);
-                        saw_port = true;
-                        false
-                    }
-                    _ => return Err(H3Error::InvalidPseudoHeader),
+                let var = &template[start..start + rel_end];
+                let is_a = if var == var_a {
+                    bail_if!(saw_a, H3Error::InvalidPseudoHeader);
+                    saw_a = true;
+                    true
+                } else if var == var_b {
+                    bail_if!(saw_b, H3Error::InvalidPseudoHeader);
+                    saw_b = true;
+                    false
+                } else {
+                    return Err(H3Error::InvalidPseudoHeader);
                 };
                 let end = start + rel_end + 1;
                 if var_count == 0 {
-                    (lit0_end, var1_end, host_first) = (i, end, is_host);
+                    (lit0_end, var1_end, first_is_a) = (i, end, is_a);
                 } else {
                     (lit1_end, var2_end) = (i, end);
                 }
@@ -416,21 +449,34 @@ fn parse_udp_template_parts(template: &str) -> Result<ParsedConnectUdpTemplate<'
             _ => i += 1,
         }
     }
-    bail_if!(!saw_host || !saw_port || var_count != 2, H3Error::InvalidPseudoHeader);
-    Ok(ParsedConnectUdpTemplate { lit0: &template[..lit0_end], lit1: &template[var1_end..lit1_end], lit2: &template[var2_end..], host_first })
+    bail_if!(require_both && (!saw_a || !saw_b || var_count != 2), H3Error::InvalidPseudoHeader);
+    let (lit0, lit1, lit2) = match var_count {
+        0 => (template, "", ""),
+        1 => (&template[..lit0_end], &template[var1_end..], ""),
+        _ => {
+            let mid = &template[var1_end..lit1_end];
+            bail_if!(mid.is_empty(), H3Error::InvalidPseudoHeader);
+            (&template[..lit0_end], mid, &template[var2_end..])
+        }
+    };
+    Ok(ParsedTwoVarTemplate { lit0, lit1, lit2, var_count, first_is_a, saw_a, saw_b })
 }
-#[doc = "Expands an RFC 9298 §3 CONNECT-UDP URI template (RFC 6570 Level 1) containing `{target_host}` and `{target_port}`.\n\nPercent-encodes `target_host` (including IPv6 `:` characters; surrounding `[...]` brackets if present are stripped before encoding). Rejects empty templates/hosts, port `0`, dot-segment path traversal (`.` / `..` or `%2e` equivalents), unclosed/stray braces, unknown or duplicate variables, or templates missing either required variable."]
+#[inline]
+fn parse_udp_template(template: &str) -> Result<ParsedTwoVarTemplate<'_>, H3Error> {
+    parse_two_var_template(template, "target_host", "target_port", true)
+}
+#[doc = "Expands an RFC 9298 §3 CONNECT-UDP URI template (RFC 6570 Level 1) containing `{target_host}` and `{target_port}`.\n\nPercent-encodes `target_host` (including IPv6 `:` characters; surrounding `[...]` brackets if present are stripped before encoding). Rejects empty templates/hosts, port `0`, invalid URI characters, adjacent variables, dot-segment path traversal (`.` / `..` or `%2e` equivalents), unclosed/stray braces, unknown or duplicate variables, or templates missing either required variable."]
 pub fn expand_connect_udp_template(template: &str, target_host: &str, target_port: u16) -> Result<String, H3Error> {
     bail_if!(target_host.is_empty() || target_port == 0, H3Error::InvalidPseudoHeader);
     let host = target_host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(target_host);
     bail_if!(host.is_empty() || host.contains('[') || host.contains(']') || is_dot_segment(host.as_bytes()), H3Error::InvalidPseudoHeader);
-    let parts = parse_udp_template_parts(template)?;
+    let parts = parse_udp_template(template)?;
     let enc_host = percent_encode_cow(host.as_bytes(), EncodeSet::Unreserved);
     let enc_host = core::str::from_utf8(&enc_host).map_err(|_| H3Error::InvalidPseudoHeader)?;
     let mut port_buf = [0u8; 5];
     let port_len = write_u64_slice(target_port as u64, &mut port_buf).unwrap_or(0);
     let port_str = core::str::from_utf8(&port_buf[..port_len]).map_err(|_| H3Error::InvalidPseudoHeader)?;
-    let (v0, v1) = if parts.host_first { (enc_host, port_str) } else { (port_str, enc_host) };
+    let (v0, v1) = if parts.first_is_a { (enc_host, port_str) } else { (port_str, enc_host) };
     let mut out = String::with_capacity(template.len() + enc_host.len() + port_str.len());
     out.push_str(parts.lit0);
     out.push_str(v0);
@@ -457,12 +503,6 @@ impl ConnectUdpTarget {
     }
 }
 
-struct ParsedConnectUdpTemplate<'a> {
-    lit0: &'a str,
-    lit1: &'a str,
-    lit2: &'a str,
-    host_first: bool,
-}
 #[inline]
 fn has_invalid_uri_chars(s: &str) -> bool {
     s.as_bytes().iter().any(|&b| b <= 0x20 || b == 0x7f || matches!(b, b'#' | b'\\'))
@@ -470,12 +510,6 @@ fn has_invalid_uri_chars(s: &str) -> bool {
 #[inline]
 fn has_dot_segments(s: &str) -> bool {
     s.split(['?', '#']).next().unwrap_or(s).as_bytes().split(|&b| b == b'/').any(is_dot_segment)
-}
-fn parse_udp_template(template: &str) -> Result<ParsedConnectUdpTemplate<'_>, H3Error> {
-    bail_if!(has_invalid_uri_chars(template), H3Error::InvalidPseudoHeader);
-    let parts = parse_udp_template_parts(template)?;
-    bail_if!(parts.lit1.is_empty(), H3Error::InvalidPseudoHeader);
-    Ok(parts)
 }
 fn parse_connect_udp_port(raw: &str) -> Result<u16, H3Error> {
     let b = raw.as_bytes();
@@ -513,7 +547,7 @@ pub fn parse_connect_udp_template(template: &str, request_target: &str) -> Resul
     bail_if!(request_target.is_empty() || has_invalid_uri_chars(request_target) || has_dot_segments(request_target), H3Error::InvalidPseudoHeader);
     let rest = request_target.strip_prefix(tpl.lit0).ok_or(H3Error::InvalidPseudoHeader)?;
     let mid = rest.strip_suffix(tpl.lit2).ok_or(H3Error::InvalidPseudoHeader)?;
-    let (raw_host, raw_port) = if tpl.host_first {
+    let (raw_host, raw_port) = if tpl.first_is_a {
         let pos = mid.rfind(tpl.lit1).ok_or(H3Error::InvalidPseudoHeader)?;
         (&mid[..pos], &mid[pos + tpl.lit1.len()..])
     } else {
@@ -551,4 +585,289 @@ pub const fn connect_ip_request_headers<'a>(authority: &'a [u8], path: &'a [u8])
 #[inline]
 pub const fn masque_response_headers() -> [(&'static [u8], &'static [u8]); 2] {
     [(b":status", b"200"), CAPSULE_PROTOCOL_HEADER]
+}
+
+/// Parsed and validated RFC 9484 §3 `CONNECT-IP` target (`target`, `ip_protocol`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ConnectIpTarget {
+    #[doc = "Percent-decoded, validated target (IPv4, unbracketed IPv6, CIDR prefix, or DNS hostname), or `None` for wildcard `*` / static templates."]
+    pub target: Option<String>,
+    #[doc = "Validated IP protocol number (`0..=255`), or `None` for wildcard `*` / templates without `{ipproto}`."]
+    pub ip_protocol: Option<u8>,
+}
+
+fn parse_strict_u8(raw: &str) -> Result<u8, H3Error> {
+    let b = raw.as_bytes();
+    bail_if!(b.is_empty() || b.len() > 3 || (b.len() > 1 && b[0] == b'0') || !b.iter().all(u8::is_ascii_digit), H3Error::InvalidPseudoHeader);
+    raw.parse::<u8>().map_err(|_| H3Error::InvalidPseudoHeader)
+}
+fn parse_connect_ip_proto(raw: &str) -> Result<Option<u8>, H3Error> {
+    if raw == "*" {
+        return Ok(None);
+    }
+    parse_strict_u8(raw).map(Some)
+}
+fn validate_connect_ip_target(raw: &str) -> Result<Option<String>, H3Error> {
+    bail_if!(raw.is_empty() || has_invalid_uri_chars(raw) || is_dot_segment(raw.as_bytes()), H3Error::InvalidPseudoHeader);
+    if raw == "*" {
+        return Ok(None);
+    }
+    if let Some((addr_part, prefix_part)) = raw.split_once('/') {
+        bail_if!(prefix_part.contains('/'), H3Error::InvalidPseudoHeader);
+        let unbracketed = addr_part.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(addr_part);
+        let ip: IpAddr =
+            if addr_part.starts_with('[') { IpAddr::V6(unbracketed.parse::<Ipv6Addr>().map_err(|_| H3Error::InvalidPseudoHeader)?) } else { unbracketed.parse::<IpAddr>().map_err(|_| H3Error::InvalidPseudoHeader)? };
+        let prefix_len = parse_strict_u8(prefix_part)?;
+        validate_ip_prefix(ip, prefix_len, true).map_err(|_| H3Error::InvalidPseudoHeader)?;
+        return Ok(Some(alloc::format!("{ip}/{prefix_len}")));
+    }
+    let norm = validate_connect_udp_host(raw)?;
+    Ok(Some(norm.to_string()))
+}
+
+#[doc = "Expands an RFC 9484 §3 CONNECT-IP URI template (RFC 6570 Level 1) supporting static paths, `{target}`, and `{ipproto}`.\n\nPercent-encodes reserved characters in `target` (such as IPv6 `:` and CIDR `/`), substitutes `*` for `None` when a variable is present, and rejects invalid URI characters, adjacent variables, dot-segment traversal, or invalid targets."]
+pub fn expand_connect_ip_template(template: &str, target: Option<&str>, ip_protocol: Option<u8>) -> Result<String, H3Error> {
+    let tpl = parse_two_var_template(template, "target", "ipproto", false)?;
+    let enc_target = if tpl.saw_a {
+        match target {
+            None | Some("*") => String::from("*"),
+            Some(raw) => {
+                let norm = validate_connect_ip_target(raw)?;
+                match norm {
+                    None => String::from("*"),
+                    Some(s) => {
+                        let enc = percent_encode_cow(s.as_bytes(), EncodeSet::Unreserved);
+                        core::str::from_utf8(&enc).map_err(|_| H3Error::InvalidPseudoHeader)?.to_string()
+                    }
+                }
+            }
+        }
+    } else {
+        String::new()
+    };
+    let mut proto_buf = [0u8; 3];
+    let proto_str = if tpl.saw_b {
+        match ip_protocol {
+            None => "*",
+            Some(p) => {
+                let len = write_u64_slice(p as u64, &mut proto_buf).unwrap_or(0);
+                core::str::from_utf8(&proto_buf[..len]).map_err(|_| H3Error::InvalidPseudoHeader)?
+            }
+        }
+    } else {
+        ""
+    };
+    let mut out = String::with_capacity(template.len() + enc_target.len() + proto_str.len());
+    match tpl.var_count {
+        0 => out.push_str(tpl.lit0),
+        1 => {
+            out.push_str(tpl.lit0);
+            out.push_str(if tpl.first_is_a { &enc_target } else { proto_str });
+            out.push_str(tpl.lit1);
+        }
+        _ => {
+            let (v0, v1) = if tpl.first_is_a { (enc_target.as_str(), proto_str) } else { (proto_str, enc_target.as_str()) };
+            out.push_str(tpl.lit0);
+            out.push_str(v0);
+            out.push_str(tpl.lit1);
+            out.push_str(v1);
+            out.push_str(tpl.lit2);
+        }
+    }
+    bail_if!(has_dot_segments(&out), H3Error::InvalidPseudoHeader);
+    Ok(out)
+}
+
+#[doc = "Server-side RFC 9484 §3 `CONNECT-IP` URI-template parser extracting and validating `ConnectIpTarget` from `request_target`."]
+pub fn parse_connect_ip_template(template: &str, request_target: &str) -> Result<ConnectIpTarget, H3Error> {
+    let tpl = parse_two_var_template(template, "target", "ipproto", false)?;
+    bail_if!(request_target.is_empty() || has_invalid_uri_chars(request_target) || has_dot_segments(request_target), H3Error::InvalidPseudoHeader);
+    let (raw_target, raw_proto) = match tpl.var_count {
+        0 => {
+            bail_if!(request_target != tpl.lit0, H3Error::InvalidPseudoHeader);
+            return Ok(ConnectIpTarget { target: None, ip_protocol: None });
+        }
+        1 => {
+            let rest = request_target.strip_prefix(tpl.lit0).ok_or(H3Error::InvalidPseudoHeader)?;
+            let val = rest.strip_suffix(tpl.lit1).ok_or(H3Error::InvalidPseudoHeader)?;
+            if tpl.first_is_a {
+                (Some(val), None)
+            } else {
+                (None, Some(val))
+            }
+        }
+        _ => {
+            let rest = request_target.strip_prefix(tpl.lit0).ok_or(H3Error::InvalidPseudoHeader)?;
+            let mid = rest.strip_suffix(tpl.lit2).ok_or(H3Error::InvalidPseudoHeader)?;
+            if tpl.first_is_a {
+                let pos = mid.rfind(tpl.lit1).ok_or(H3Error::InvalidPseudoHeader)?;
+                (Some(&mid[..pos]), Some(&mid[pos + tpl.lit1.len()..]))
+            } else {
+                let pos = mid.find(tpl.lit1).ok_or(H3Error::InvalidPseudoHeader)?;
+                (Some(&mid[pos + tpl.lit1.len()..]), Some(&mid[..pos]))
+            }
+        }
+    };
+    let target = if let Some(rt) = raw_target {
+        bail_if!(rt.is_empty() || rt.as_bytes().iter().any(|&b| matches!(b, b'/' | b'?' | b'#' | b'&' | b'=' | b'\\')), H3Error::InvalidPseudoHeader);
+        let decoded = percent_decode_cow(rt.as_bytes()).map_err(|_| H3Error::InvalidPseudoHeader)?;
+        let decoded_str = core::str::from_utf8(&decoded).map_err(|_| H3Error::InvalidPseudoHeader)?;
+        validate_connect_ip_target(decoded_str)?
+    } else {
+        None
+    };
+    let ip_protocol = if let Some(rp) = raw_proto { parse_connect_ip_proto(rp)? } else { None };
+    Ok(ConnectIpTarget { target, ip_protocol })
+}
+
+#[doc = "Server-side RFC 9484 §3 `CONNECT-IP` request parser validating Extended CONNECT pseudo-headers (`:method = CONNECT`, `:protocol = connect-ip`, `:scheme`, `:authority`, `:path`), RFC 9297 §3.4 `capsule-protocol: ?1`, and URI template matching."]
+pub fn parse_connect_ip_request(template: &str, head: &H3RequestHead, scratch: &QpackScratch) -> Result<ConnectIpTarget, H3Error> {
+    bail_if!(
+        head.method(scratch) != b"CONNECT" || head.protocol(scratch) != Some(PROTOCOL_CONNECT_IP) || head.scheme(scratch).is_none_or(<[u8]>::is_empty) || head.authority(scratch).is_none_or(<[u8]>::is_empty),
+        H3Error::InvalidPseudoHeader
+    );
+    let mut saw_capsule_true = false;
+    for (name, value) in scratch.iter() {
+        if name == b"capsule-protocol" {
+            bail_if!(saw_capsule_true, H3Error::InvalidPseudoHeader);
+            let item = sfv::parse_item(value).map_err(|_| H3Error::InvalidPseudoHeader)?;
+            bail_if!(!matches!(item.bare, BareItem::Boolean(true)), H3Error::InvalidPseudoHeader);
+            saw_capsule_true = true;
+        }
+    }
+    bail_if!(!saw_capsule_true, H3Error::InvalidPseudoHeader);
+    let path = head.path(scratch).ok_or(H3Error::InvalidPseudoHeader)?;
+    let path_str = core::str::from_utf8(path).map_err(|_| H3Error::InvalidPseudoHeader)?;
+    parse_connect_ip_template(template, path_str)
+}
+
+/// Validated metadata extracted from an encapsulated IPv4 or IPv6 packet (RFC 9484 §6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct IpPacketInfo {
+    #[doc = "IP version (`4` or `6`)."]
+    pub version: u8,
+    #[doc = "IP header length in bytes (`20..=60` for IPv4, `40` for IPv6)."]
+    pub header_len: usize,
+    #[doc = "Total packet length in bytes (matches the validated slice length)."]
+    pub total_len: usize,
+    #[doc = "Source IPv4 or IPv6 address."]
+    pub src: IpAddr,
+    #[doc = "Destination IPv4 or IPv6 address."]
+    pub dst: IpAddr,
+    #[doc = "IPv4 Protocol or IPv6 Next Header number."]
+    pub ip_protocol: u8,
+    #[doc = "IPv4 TTL or IPv6 Hop Limit (post-decrement value when returned from [`decrement_ip_ttl`])."]
+    pub ttl: u8,
+}
+
+/// Validation or forwarding error returned by [`validate_ip_packet`] and [`decrement_ip_ttl`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IpPacketError {
+    #[doc = "Packet slice was shorter than the minimum IPv4 (20 bytes) or IPv6 (40 bytes) header."]
+    Truncated,
+    #[doc = "IP version nibble was neither `4` nor `6`."]
+    UnsupportedVersion,
+    #[doc = "IPv4 IHL was `< 5` or exceeded the packet slice length."]
+    InvalidHeaderLength,
+    #[doc = "IPv4 Total Length or IPv6 `40 + Payload Length` did not equal the packet slice length."]
+    LengthMismatch,
+    #[doc = "IPv4 header 16-bit one's-complement checksum was invalid."]
+    InvalidChecksum,
+    #[doc = "IPv4 TTL or IPv6 Hop Limit was `<= 1` and cannot be forwarded."]
+    TtlExpired,
+}
+impl core::fmt::Display for IpPacketError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Truncated => "IP packet is truncated",
+            Self::UnsupportedVersion => "unsupported IP version",
+            Self::InvalidHeaderLength => "invalid IPv4 header length",
+            Self::LengthMismatch => "IP packet length mismatch",
+            Self::InvalidChecksum => "invalid IPv4 header checksum",
+            Self::TtlExpired => "IP packet TTL/Hop Limit expired",
+        })
+    }
+}
+impl core::error::Error for IpPacketError {}
+
+#[inline]
+fn verify_ipv4_checksum(header: &[u8]) -> bool {
+    let mut sum = 0u32;
+    let (chunks, _) = header.as_chunks::<2>();
+    for &c in chunks {
+        sum += u16::from_be_bytes(c) as u32;
+    }
+    sum = (sum & 0xffff) + (sum >> 16);
+    sum = (sum & 0xffff) + (sum >> 16);
+    (sum as u16) == 0xffff
+}
+
+#[doc = "Validates an encapsulated IPv4 or IPv6 packet in a single O(1), allocation-free pass per RFC 9484 §6."]
+pub fn validate_ip_packet(packet: &[u8]) -> Result<IpPacketInfo, IpPacketError> {
+    let Some(&v_ihl) = packet.first() else {
+        return Err(IpPacketError::Truncated);
+    };
+    match v_ihl >> 4 {
+        4 => {
+            if packet.len() < 20 {
+                return Err(IpPacketError::Truncated);
+            }
+            let ihl = (v_ihl & 0x0f) as usize;
+            let header_len = ihl * 4;
+            if ihl < 5 || header_len > packet.len() {
+                return Err(IpPacketError::InvalidHeaderLength);
+            }
+            let total_len = u16::from_be_bytes([packet[2], packet[3]]) as usize;
+            if total_len != packet.len() || total_len < header_len {
+                return Err(IpPacketError::LengthMismatch);
+            }
+            if !verify_ipv4_checksum(&packet[..header_len]) {
+                return Err(IpPacketError::InvalidChecksum);
+            }
+            let src = IpAddr::V4(Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]));
+            let dst = IpAddr::V4(Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]));
+            Ok(IpPacketInfo { version: 4, header_len, total_len, src, dst, ip_protocol: packet[9], ttl: packet[8] })
+        }
+        6 => {
+            if packet.len() < 40 {
+                return Err(IpPacketError::Truncated);
+            }
+            let payload_len = u16::from_be_bytes([packet[4], packet[5]]) as usize;
+            let total_len = 40 + payload_len;
+            if total_len != packet.len() {
+                return Err(IpPacketError::LengthMismatch);
+            }
+            let mut src_octets = [0u8; 16];
+            let mut dst_octets = [0u8; 16];
+            src_octets.copy_from_slice(&packet[8..24]);
+            dst_octets.copy_from_slice(&packet[24..40]);
+            Ok(IpPacketInfo { version: 6, header_len: 40, total_len, src: IpAddr::V6(Ipv6Addr::from(src_octets)), dst: IpAddr::V6(Ipv6Addr::from(dst_octets)), ip_protocol: packet[6], ttl: packet[7] })
+        }
+        _ => Err(IpPacketError::UnsupportedVersion),
+    }
+}
+
+#[doc = "Validates an encapsulated IPv4 or IPv6 packet and decrements its TTL (IPv4) or Hop Limit (IPv6) in O(1) with an incremental RFC 1624 IPv4 header checksum update.\n\nIf TTL or Hop Limit is `<= 1`, returns [`IpPacketError::TtlExpired`] without mutating `packet`."]
+pub fn decrement_ip_ttl(packet: &mut [u8]) -> Result<IpPacketInfo, IpPacketError> {
+    let mut info = validate_ip_packet(packet)?;
+    if info.ttl <= 1 {
+        return Err(IpPacketError::TtlExpired);
+    }
+    info.ttl -= 1;
+    if info.version == 4 {
+        packet[8] = info.ttl;
+        let old_csum = u16::from_be_bytes([packet[10], packet[11]]);
+        let sum = (old_csum as u32) + 0x0100;
+        let mut new_csum = ((sum & 0xffff) + (sum >> 16)) as u16;
+        if new_csum == 0xffff {
+            new_csum = 0;
+        }
+        let [hi, lo] = new_csum.to_be_bytes();
+        packet[10] = hi;
+        packet[11] = lo;
+    } else {
+        packet[7] = info.ttl;
+    }
+    Ok(info)
 }
