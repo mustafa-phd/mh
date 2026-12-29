@@ -1616,3 +1616,72 @@ fn outbound_padding_policy_normalization_flow_control_and_roundtrip() {
     c_b.send_data(s_b, b"payload", true, &mut wb).unwrap();
     assert_eq!(wa, wb);
 }
+
+#[test]
+fn outbound_request_and_response_head_prefix_parity() {
+    let (mut cli, mut srv) = cli_srv();
+    let mut wire = Vec::new();
+
+    // 1. GET with explicit authority skips Host header from HeaderMap
+    let mut hm = marbhttp_header_secure::HeaderMap::new();
+    hm.append(b"host", b"ignored.example").unwrap();
+    hm.append(b"x-trace", b"t-1").unwrap();
+    let req_explicit = marbhttp_header_secure::RequestHead::new(b"GET", b"/v1/items").unwrap().with_headers(hm);
+    let s1 = cli.send_request_head(&req_explicit, b"https", Some(b"explicit.example"), true, &mut wire).unwrap();
+    let (H2Event::RequestHeaders { stream_id, head, end_stream }, _) = srv.feed_frame(&wire).unwrap() else { panic!("expected RequestHeaders") };
+    assert_eq!((stream_id, end_stream), (s1, true));
+    let sc = srv.header_scratch();
+    assert_eq!((head.method(sc), head.scheme(sc), head.authority(sc), head.path(sc)), (b"GET".as_slice(), Some(b"https".as_slice()), Some(b"explicit.example".as_slice()), Some(b"/v1/items".as_slice())));
+    assert!(sc.iter().all(|(k, _)| k != b"host"));
+    assert_eq!(sc.iter().find(|(k, _)| *k == b"x-trace"), Some((b"x-trace".as_slice(), b"t-1".as_slice())));
+
+    // 2. POST without explicit authority promotes Host header to :authority
+    wire.clear();
+    let mut hm2 = marbhttp_header_secure::HeaderMap::new();
+    hm2.append(b"host", b"from-host.example").unwrap();
+    hm2.append(b"content-length", b"0").unwrap();
+    let req_host = marbhttp_header_secure::RequestHead::new(b"POST", b"/submit").unwrap().with_headers(hm2);
+    let s3 = cli.send_request_head(&req_host, b"http", None, true, &mut wire).unwrap();
+    let (H2Event::RequestHeaders { stream_id, head, .. }, _) = srv.feed_frame(&wire).unwrap() else { panic!("expected RequestHeaders") };
+    assert_eq!(stream_id, s3);
+    assert_eq!(
+        (head.method(srv.header_scratch()), head.scheme(srv.header_scratch()), head.authority(srv.header_scratch()), head.path(srv.header_scratch())),
+        (b"POST".as_slice(), Some(b"http".as_slice()), Some(b"from-host.example".as_slice()), Some(b"/submit".as_slice()))
+    );
+
+    // 3. CONNECT falls back to target as :authority and omits :scheme / :path
+    wire.clear();
+    let req_connect = marbhttp_header_secure::RequestHead::new(b"CONNECT", b"tunnel.example:443").unwrap();
+    let s5 = cli.send_request_head(&req_connect, b"https", None, false, &mut wire).unwrap();
+    let (H2Event::RequestHeaders { stream_id, head, .. }, _) = srv.feed_frame(&wire).unwrap() else { panic!("expected RequestHeaders") };
+    assert_eq!(stream_id, s5);
+    assert_eq!(
+        (head.method(srv.header_scratch()), head.scheme(srv.header_scratch()), head.authority(srv.header_scratch()), head.path(srv.header_scratch())),
+        (b"CONNECT".as_slice(), None, Some(b"tunnel.example:443".as_slice()), None)
+    );
+
+    // 4. ResponseHead: 103 informational + 200 final + 404 final
+    wire.clear();
+    let mut info_hm = marbhttp_header_secure::HeaderMap::new();
+    info_hm.append(b"link", b"</style.css>; rel=preload").unwrap();
+    let info_resp = marbhttp_header_secure::ResponseHead::new(103).unwrap().with_headers(info_hm);
+    srv.send_response_head(s1, &info_resp, false, &mut wire).unwrap();
+    let (H2Event::InformationalResponse { stream_id, head }, _) = cli.feed_frame(&wire).unwrap() else { panic!("expected InformationalResponse") };
+    assert_eq!((stream_id, head.status), (s1, 103));
+    assert_eq!(cli.header_scratch().iter().find(|(k, _)| *k == b"link"), Some((b"link".as_slice(), b"</style.css>; rel=preload".as_slice())));
+
+    wire.clear();
+    let mut ok_hm = marbhttp_header_secure::HeaderMap::new();
+    ok_hm.append_sensitive(b"set-cookie", b"sid=secret").unwrap();
+    let ok_resp = marbhttp_header_secure::ResponseHead::new(200).unwrap().with_headers(ok_hm);
+    srv.send_response_head(s1, &ok_resp, true, &mut wire).unwrap();
+    let (H2Event::Response { stream_id, head, end_stream }, _) = cli.feed_frame(&wire).unwrap() else { panic!("expected Response") };
+    assert_eq!((stream_id, head.status, end_stream), (s1, 200, true));
+    assert!(cli.header_scratch().iter_with_never_indexed().any(|(k, v, ni)| k == b"set-cookie" && v == b"sid=secret" && ni));
+
+    wire.clear();
+    let nf_resp = marbhttp_header_secure::ResponseHead::new(404).unwrap();
+    srv.send_response_head(s3, &nf_resp, true, &mut wire).unwrap();
+    let (H2Event::Response { stream_id, head, end_stream }, _) = cli.feed_frame(&wire).unwrap() else { panic!("expected Response") };
+    assert_eq!((stream_id, head.status, end_stream), (s3, 404, true));
+}

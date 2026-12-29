@@ -2143,3 +2143,86 @@ fn compact_hpack_cache_ceiling_and_shared_fast_req_parity() {
     rt_decode(&mut enc2, &mut dec2, &mut sc2, bad_path);
     assert!(validate_h2_request(&sc2, &sec).is_err());
 }
+
+#[test]
+fn populate_header_map_prevalidated_fast_path_and_strict_rejection() {
+    // 1. All-prevalidated HPACK block (fast bulk path) into empty and pre-populated HeaderMap
+    let (mut enc, mut dec, mut sc) = enc_dec_sc(4096);
+    let mut blk = Vec::new();
+    enc.encode_headers_with_modes(
+        &[
+            (b":method", b"GET", IndexingMode::Indexed),
+            (b":scheme", b"https", IndexingMode::Indexed),
+            (b":authority", b"map.example", IndexingMode::Indexed),
+            (b":path", b"/items", IndexingMode::Indexed),
+            (b"accept", b"application/json", IndexingMode::Indexed),
+            (b"authorization", b"Bearer secret-tok", IndexingMode::NeverIndexed),
+            (b"x-custom", b"hello-world", IndexingMode::WithoutIndexing),
+            (b"x-secret", b"top-secret", IndexingMode::NeverIndexed),
+        ],
+        &mut blk,
+    );
+    dec.decode_into(&blk, &mut sc, 65_536).unwrap();
+
+    for map in [sc.to_header_map().unwrap(), sc.to_header_map_with_seed(0x1234_5678_9ABC_DEF0).unwrap()] {
+        assert_eq!(map.len(), 4);
+        assert_eq!(map.get(b"accept"), Some(b"application/json".as_slice()));
+        assert_eq!(map.get(b"authorization"), Some(b"Bearer secret-tok".as_slice()));
+        assert_eq!(map.get(b"x-custom"), Some(b"hello-world".as_slice()));
+        assert_eq!(map.get(b"x-secret"), Some(b"top-secret".as_slice()));
+        assert!(map.is_sensitive(b"authorization") && map.is_sensitive(b"x-secret"));
+        assert!(!map.is_sensitive(b"accept") && !map.is_sensitive(b"x-custom"));
+    }
+
+    let mut existing = HeaderMap::new();
+    existing.append(b"x-pre", b"keep").unwrap();
+    sc.populate_header_map(&mut existing).unwrap();
+    assert_eq!((existing.len(), existing.get(b"x-pre"), existing.get(b"x-custom"), existing.is_sensitive(b"x-secret")), (5, Some(b"keep".as_slice()), Some(b"hello-world".as_slice()), true));
+
+    // 2. Static-only block (static_len != 0) and pseudo-only block
+    let mut sc_static = HeaderBlockScratch::new();
+    dec.decode_into(&[0x82, 0x84, 0x90], &mut sc_static, 65_536).unwrap(); // :method GET, :path /, accept-encoding: gzip, deflate
+    let m_static = sc_static.to_header_map().unwrap();
+    assert_eq!((m_static.len(), m_static.get(b"accept-encoding")), (1, Some(b"gzip, deflate".as_slice())));
+
+    let mut sc_pseudo = HeaderBlockScratch::new();
+    dec.decode_into(&[0x82, 0x84], &mut sc_pseudo, 65_536).unwrap();
+    assert!(sc_pseudo.to_header_map().unwrap().is_empty());
+
+    // 3. Mixed provenance fallback (pre-validated + push_raw underscore/uppercase/HTAB) and >64 headers
+    sc.push_raw(b"X_Mixed_Hdr", b"a\tb").unwrap();
+    let m_mixed = sc.to_header_map().unwrap();
+    assert_eq!((m_mixed.len(), m_mixed.get(b"x_mixed_hdr"), m_mixed.is_sensitive(b"x-secret")), (5, Some(b"a\tb".as_slice()), true));
+
+    let mut sc_many = HeaderBlockScratch::new();
+    let many_owned: Vec<(String, String)> = (0..70usize).map(|i| (format!("x-h-{i:02}"), format!("v-{i:02}"))).collect();
+    let many_pairs: Vec<(&[u8], &[u8])> = many_owned.iter().map(|(k, v)| (k.as_bytes(), v.as_bytes())).collect();
+    rt_decode(&mut enc, &mut dec, &mut sc_many, &many_pairs);
+    let m_many = sc_many.to_header_map().unwrap();
+    assert_eq!((m_many.len(), m_many.get(b"x-h-00"), m_many.get(b"x-h-69")), (70, Some(b"v-00".as_slice()), Some(b"v-69".as_slice())));
+
+    // 4. Strict rejection of invalid headers via push_raw and raw HPACK wire literals
+    for (bad_k, bad_v, expected) in [
+        (b"".as_slice(), b"ok".as_slice(), SecureError::MalformedHeaderName),
+        (b"bad name", b"ok", SecureError::MalformedHeaderName),
+        (b"bad\x00name", b"ok", SecureError::MalformedHeaderName),
+        (b"x-ok", b"bad\r\nval", SecureError::MalformedHeaderValue),
+        (b"x-ok", b"bad\x00val", SecureError::MalformedHeaderValue),
+    ] {
+        let mut sc_bad = HeaderBlockScratch::new();
+        sc_bad.push_raw(b"x-valid", b"1").unwrap();
+        sc_bad.push_raw(bad_k, bad_v).unwrap();
+        assert_eq!(sc_bad.to_header_map().unwrap_err(), H2Error::HeaderSecurity(expected));
+
+        // Also decode via raw HPACK literal-without-indexing wire bytes
+        let mut wire = Vec::new();
+        wire.push(0x00);
+        encode_int(bad_k.len(), 7, 0x00, &mut wire);
+        wire.extend_from_slice(bad_k);
+        encode_int(bad_v.len(), 7, 0x00, &mut wire);
+        wire.extend_from_slice(bad_v);
+        let mut sc_wire = HeaderBlockScratch::new();
+        dec.decode_into(&wire, &mut sc_wire, 65_536).unwrap();
+        assert_eq!(sc_wire.to_header_map().unwrap_err(), H2Error::HeaderSecurity(expected));
+    }
+}

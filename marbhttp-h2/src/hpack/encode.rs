@@ -13,8 +13,8 @@ use alloc::{boxed::Box, vec::Vec};
 use marbhttp_header_secure::{
     _swar::{has_ascii_upper, hash_bytes_wy},
     binary_http::{
-        as_dyn_sink, copy_lower_ascii_swar, copy_short_inline, encode_string_prefixed, encode_string_prefixed_vec, eq_bytes_swar, is_sensitive_header, is_valid_strict_header_value, is_valid_strict_pchar, IndexingMode,
-        Lru4, Lru4ArenaSlot, Lru4SectionArena, StageBufN,
+        as_dyn_sink, copy_lower_ascii_swar, copy_short_inline, encode_string_prefixed, encode_string_prefixed_vec, eq_bytes_swar, is_sensitive_header, is_valid_strict_header_value, is_valid_strict_pchar,
+        should_skip_head_entry, IndexingMode, Lru4, Lru4ArenaSlot, Lru4SectionArena, StageBufN,
     },
     impl_default, prefixed_int, ByteSink, KnownHeader, SecureConfig, SinkOverflow, SliceSink,
 };
@@ -124,7 +124,7 @@ fn hash_lower_name(k: &[u8], h: u64) -> u64 {
 }
 
 #[inline]
-fn head_sigs(prefix: &[(&[u8], &[u8])], hm: &marbhttp_header_secure::HeaderMap, skip_host: bool, flags: u8, seed: u64) -> (u64, u64, usize) {
+fn head_sigs(prefix: &[(&[u8], &[u8])], hm: &marbhttp_header_secure::HeaderMap, skip_host: bool, skip_protocol: bool, flags: u8, seed: u64) -> (u64, u64, usize) {
     let (mut n, mut h, mut sh) = (0usize, seed ^ (flags as u64), seed ^ (flags as u64));
     for &(k, v) in prefix {
         n += 1;
@@ -134,7 +134,7 @@ fn head_sigs(prefix: &[(&[u8], &[u8])], hm: &marbhttp_header_secure::HeaderMap, 
     }
     let all_lower = hm._all_custom_names_lowercase();
     for (k, v, known, sens) in hm._iter_outbound() {
-        if skip_host && known == Some(KnownHeader::Host) {
+        if should_skip_head_entry(skip_host, skip_protocol, k, known) {
             continue;
         }
         let mb = if sens { 2u64 << 62 } else { 0 };
@@ -168,7 +168,7 @@ fn modes_sigs(headers: &[(&[u8], &[u8], IndexingMode)], flags: u8, seed: u64) ->
 fn outbound_headers_sigs(headers: OutboundHeaders<'_>, flags: u8, seed: u64) -> (u64, u64, usize) {
     match headers {
         OutboundHeaders::Pairs(h) => (headers_sig(h, flags, seed), if h.len() >= 2 { headers_shape_sig(h, flags, seed) } else { 0 }, h.len()),
-        OutboundHeaders::Head { prefix, headers: hm, skip_host } => head_sigs(prefix, hm, skip_host, flags, seed),
+        OutboundHeaders::Head { prefix, headers: hm, skip_host, skip_protocol } => head_sigs(prefix, hm, skip_host, skip_protocol, flags, seed),
         OutboundHeaders::Modes(h) => modes_sigs(h, flags, seed),
     }
 }
@@ -964,8 +964,8 @@ impl HpackEncoder {
                     }
                 }
             }
-            OutboundHeaders::Head { prefix, headers: hm, skip_host } => {
-                if (!skip_host && prefix.len() + hm.len() != entries.len()) || prefix.len() > entries.len() {
+            OutboundHeaders::Head { prefix, headers: hm, skip_host, skip_protocol } => {
+                if (!skip_host && !skip_protocol && prefix.len() + hm.len() != entries.len()) || prefix.len() > entries.len() {
                     return OutboundEncHit::Miss;
                 }
                 for (i, (&e, &(k, v))) in entries[..prefix.len()].iter().zip(prefix).enumerate() {
@@ -982,7 +982,7 @@ impl HpackEncoder {
                 let mut i = prefix.len();
                 let all_lower = hm._all_custom_names_lowercase();
                 for (k, v, known, sens) in hm._iter_outbound() {
-                    if skip_host && known == Some(KnownHeader::Host) {
+                    if should_skip_head_entry(skip_host, skip_protocol, k, known) {
                         continue;
                     }
                     let Some(&e) = entries.get(i) else { return OutboundEncHit::Miss };
@@ -1207,7 +1207,7 @@ impl HpackEncoder {
     #[cold]
     #[inline(never)]
     fn store_enc_sec_head(
-        &mut self, prefix: &[(&[u8], &[u8])], hm: &marbhttp_header_secure::HeaderMap, (skip_host, hash_seed, flags, dyn_gen, sig, shape_sig): (bool, u64, u8, u64, u64, u64), wire: &[u8],
+        &mut self, prefix: &[(&[u8], &[u8])], hm: &marbhttp_header_secure::HeaderMap, (skip_host, skip_protocol, hash_seed, flags, dyn_gen, sig, shape_sig): (bool, bool, u64, u8, u64, u64, u64), wire: &[u8],
         wmeta: &[(u16, u16, u8); ENC_SEC_HDR_MAX], out_info: (u8, H2OutboundMeta),
     ) {
         let Self { enc_cache: cache, dynamic, .. } = self;
@@ -1222,7 +1222,7 @@ impl HpackEncoder {
             return;
         }
         for (k, v, known, _) in hm._iter_outbound() {
-            if skip_host && known == Some(KnownHeader::Host) {
+            if should_skip_head_entry(skip_host, skip_protocol, k, known) {
                 continue;
             }
             n_check += 1;
@@ -1244,7 +1244,7 @@ impl HpackEncoder {
         }
         let all_lower = hm._all_custom_names_lowercase();
         for (k, v, known, sens) in hm._iter_outbound() {
-            if skip_host && known == Some(KnownHeader::Host) {
+            if should_skip_head_entry(skip_host, skip_protocol, k, known) {
                 continue;
             }
             any_sens |= sens;
@@ -1287,19 +1287,21 @@ impl HpackEncoder {
     }
 
     #[inline]
-    fn maybe_cache_head(&mut self, prefix: &[(&[u8], &[u8])], hm: &marbhttp_header_secure::HeaderMap, skip_host: bool, wire: &[u8], wmeta: &[(u16, u16, u8); ENC_SEC_HDR_MAX], out_info: (u8, H2OutboundMeta)) {
+    fn maybe_cache_head(
+        &mut self, prefix: &[(&[u8], &[u8])], hm: &marbhttp_header_secure::HeaderMap, (skip_host, skip_protocol): (bool, bool), wire: &[u8], wmeta: &[(u16, u16, u8); ENC_SEC_HDR_MAX], out_info: (u8, H2OutboundMeta),
+    ) {
         let flags = self.fast_flags;
         if self.pending_min_size.is_some() || flags > 2 || wire.len() > ENC_SEC_WIRE_MAX {
             return;
         }
         let hash_seed = self.seed();
-        let (sig, shape_sig, n) = head_sigs(prefix, hm, skip_host, flags, hash_seed);
+        let (sig, shape_sig, n) = head_sigs(prefix, hm, skip_host, skip_protocol, flags, hash_seed);
         if n.wrapping_sub(1) >= ENC_SEC_HDR_MAX {
             return;
         }
         if admit_or_init_sig(&mut self.enc_cache, &mut self.last_enc_sig, sig, shape_sig, |c| crate::alloc_boxed_cold(c, EncCache::new), |ec| (&mut ec.recent_exact, &mut ec.recent_shape)) {
             let dyn_gen = if (flags & 2) != 0 { self.dyn_gen } else { 0 };
-            self.store_enc_sec_head(prefix, hm, (skip_host, hash_seed, flags, dyn_gen, sig, shape_sig), wire, wmeta, out_info);
+            self.store_enc_sec_head(prefix, hm, (skip_host, skip_protocol, hash_seed, flags, dyn_gen, sig, shape_sig), wire, wmeta, out_info);
         }
     }
 
@@ -1507,7 +1509,9 @@ impl HpackEncoder {
             match headers {
                 OutboundHeaders::Pairs(h) => Self::store_enc_sec(&mut self.enc_cache, &self.dynamic, (hash_seed, flags, dyn_gen, sig, shape_sig), h, wire, wmeta, Some((kind_tag, meta))),
                 OutboundHeaders::Modes(h) => Self::store_enc_sec_modes(&mut self.enc_cache, &self.dynamic, (hash_seed, flags, dyn_gen, sig, shape_sig), h, wire, wmeta, Some((kind_tag, meta))),
-                OutboundHeaders::Head { prefix, headers: hm, skip_host } => self.store_enc_sec_head(prefix, hm, (skip_host, hash_seed, flags, dyn_gen, sig, shape_sig), wire, wmeta, (kind_tag, meta)),
+                OutboundHeaders::Head { prefix, headers: hm, skip_host, skip_protocol } => {
+                    self.store_enc_sec_head(prefix, hm, (skip_host, skip_protocol, hash_seed, flags, dyn_gen, sig, shape_sig), wire, wmeta, (kind_tag, meta))
+                }
             }
         }
     }
@@ -1890,7 +1894,7 @@ impl HpackEncoder {
                     rec_wm(&mut wmeta, skip_prefix + j, woff, vp, hf);
                 }
             }
-            crate::outbound::OutboundHeaders::Head { prefix, headers, skip_host } => {
+            crate::outbound::OutboundHeaders::Head { prefix, headers, skip_host, skip_protocol } => {
                 if skip_prefix == usize::MAX {
                     return Ok(log);
                 }
@@ -1906,7 +1910,7 @@ impl HpackEncoder {
                 }
                 let all_custom_lower = headers._all_custom_names_lowercase();
                 for (name, value, known, sens) in headers._iter_outbound() {
-                    if skip_host && known == Some(KnownHeader::Host) {
+                    if should_skip_head_entry(skip_host, skip_protocol, name, known) {
                         continue;
                     }
                     if idx >= skip_prefix {
@@ -2205,7 +2209,7 @@ impl HpackEncoder {
                     }
                 }
             }
-            OutboundHeaders::Head { prefix, headers: hm, skip_host } => {
+            OutboundHeaders::Head { prefix, headers: hm, skip_host, skip_protocol } => {
                 let mut count = 0usize;
                 for &(n, v) in prefix {
                     let Some(wm) = self.try_encode_warm_one((buf, seed, live_real), (n, v, IndexingMode::Indexed), &mut sink, (&mut dyn_fp, &mut path_fp), &mut validate)? else {
@@ -2219,7 +2223,7 @@ impl HpackEncoder {
                 let all_lower = hm._all_custom_names_lowercase();
                 let mut lower_buf = [0u8; 256];
                 for (n, v, known, sens) in hm._iter_outbound() {
-                    if skip_host && known == Some(KnownHeader::Host) {
+                    if should_skip_head_entry(skip_host, skip_protocol, n, known) {
                         continue;
                     }
                     let mode = if sens { IndexingMode::NeverIndexed } else { IndexingMode::Indexed };
@@ -2726,7 +2730,7 @@ impl HpackEncoder {
         if self.pending_min_size.is_none()
             && self.fast_flags <= 2
             && headers.len().wrapping_sub(1) < ENC_SEC_HDR_MAX
-            && self.try_emit_cached_outbound_vec(OutboundHeaders::Head { prefix: &[], headers, skip_host: false }, out)
+            && self.try_emit_cached_outbound_vec(OutboundHeaders::Head { prefix: &[], headers, skip_host: false, skip_protocol: false }, out)
         {
             return;
         }
@@ -2758,7 +2762,7 @@ impl HpackEncoder {
             }
         }
         if flags <= 1 || (flags == 2 && self.dyn_gen == start_gen) {
-            self.maybe_cache_head(&[], headers, false, &out[start..], &wmeta, (0, H2OutboundMeta::EMPTY));
+            self.maybe_cache_head(&[], headers, (false, false), &out[start..], &wmeta, (0, H2OutboundMeta::EMPTY));
         }
     }
 
@@ -2773,7 +2777,7 @@ impl HpackEncoder {
         if self.pending_min_size.is_none()
             && self.fast_flags <= 2
             && headers.len().wrapping_sub(1) < ENC_SEC_HDR_MAX
-            && let Some(n) = self.try_emit_cached_outbound_sink(OutboundHeaders::Head { prefix: &[], headers, skip_host: false }, out)?
+            && let Some(n) = self.try_emit_cached_outbound_sink(OutboundHeaders::Head { prefix: &[], headers, skip_host: false, skip_protocol: false }, out)?
         {
             return Ok(n);
         }
@@ -2806,7 +2810,7 @@ impl HpackEncoder {
             if !log.is_no_mutation() {
                 s.commit_tx_log(&log);
             } else if staged.is_inline() && s.pending_min_size.is_none() && s.fast_flags <= 2 && headers.len().wrapping_sub(1) < ENC_SEC_HDR_MAX {
-                s.maybe_cache_head(&[], headers, false, bytes, &wmeta, (0, H2OutboundMeta::EMPTY));
+                s.maybe_cache_head(&[], headers, (false, false), bytes, &wmeta, (0, H2OutboundMeta::EMPTY));
             }
             Ok(())
         })

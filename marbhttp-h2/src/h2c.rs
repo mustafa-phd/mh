@@ -26,7 +26,10 @@ use crate::{
 use alloc::vec::Vec;
 use marbhttp_header_secure::{
     _swar, base64,
-    binary_http::{as_dyn_sink, copy_lower_ascii_swar, copy_short_inline, http1_target_to_path, is_valid_strict_pchar, next_intmap_seed, path_valid, FIELD_BLOCK_INLINE_BUF, FIELD_BLOCK_INLINE_HDRS},
+    binary_http::{
+        as_dyn_sink, copy_lower_ascii_swar, copy_short_inline, find_h1_line_crlf, http1_target_to_path, is_valid_strict_pchar, next_intmap_seed, path_valid, scan_h1_header_value_swar, FIELD_BLOCK_INLINE_BUF,
+        FIELD_BLOCK_INLINE_HDRS,
+    },
     host_valid, matches_obfuscated_header, trim_ows, validate_method, ByteSink, FramingState, Header as SpanHeader, ParseError, SecureConfig, SecureError, Span, OBF_FRAMING, TE_TOKEN_CHARS_STATIC,
 };
 
@@ -386,14 +389,14 @@ const fn eof_err(truncated: bool) -> H2Error {
 }
 #[cold]
 #[inline(never)]
-fn parse_connection_slow<'a>(value: &'a [u8], has_u: &mut bool, has_s: &mut bool, hash_seed: u64, extra: &mut Option<CaseInsensitiveNameSet<'a>>) {
+fn parse_connection_slow<'a>(value: &'a [u8], has_u: &mut bool, has_s: &mut bool, hash_seed: u64, extra: &mut Option<alloc::boxed::Box<CaseInsensitiveNameSet<'a>>>) {
     for t in value.split(|&b| b == b',').map(trim_ows).filter(|t| !t.is_empty()) {
         if t.eq_ignore_ascii_case(b"upgrade") {
             *has_u = true;
         } else if t.eq_ignore_ascii_case(b"http2-settings") {
             *has_s = true;
         } else if matches!(classify_h2c_hdr(t), H2cHdr::Keep | H2cHdr::Te) {
-            extra.get_or_insert_with(|| CaseInsensitiveNameSet::new(hash_seed)).insert(t);
+            extra.get_or_insert_with(|| alloc::boxed::Box::new(CaseInsensitiveNameSet::new(hash_seed))).insert(t);
         }
     }
 }
@@ -415,21 +418,6 @@ fn validate_h2c_path_slow(pre: &[u8], tail: &[u8], method: &[u8], cfg: &SecureCo
     tmp.extend_from_slice(tail);
     path_valid(&tmp, method, cfg).map_err(map_err)
 }
-#[inline(always)]
-fn find_line_crlf(buf: &[u8], truncated: bool) -> Result<usize, H2Error> {
-    let Some(i) = _swar::find_eol_swar(buf, 0) else {
-        return Err(eof_err(truncated));
-    };
-    if buf[i] == b'\n' {
-        Err(SecureError::BareLineEnding.into())
-    } else if i + 1 == buf.len() {
-        Err(eof_err(truncated))
-    } else if buf[i + 1] == b'\n' {
-        Ok(i)
-    } else {
-        Err(SecureError::BareLineEnding.into())
-    }
-}
 #[cold]
 #[inline(never)]
 fn malformed_h2c_name_err(buf: &[u8], pos: usize, end: usize) -> H2Error {
@@ -448,66 +436,6 @@ fn malformed_h2c_no_colon_err(buf: &[u8], pos: usize, truncated: bool) -> H2Erro
         Some(_) => SecureError::BareLineEnding.into(),
         None => eof_err(truncated),
     }
-}
-#[inline]
-fn scan_h2c_value(buf: &[u8], colon: usize, truncated: bool) -> Result<(usize, usize, usize, bool), H2Error> {
-    let mut vs = colon + 1;
-    if vs < buf.len() && buf[vs] == b' ' {
-        vs += 1;
-        if vs < buf.len() && matches!(buf[vs], b' ' | b'\t') {
-            vs = _swar::skip_ows(buf, vs + 1);
-        }
-    } else if vs < buf.len() && buf[vs] == b'\t' {
-        vs = _swar::skip_ows(buf, vs + 1);
-    }
-    let slice = &buf[vs..];
-    let mut i = 0usize;
-    let mut ctrl_free = true;
-    let eol_rel = loop {
-        while i + 8 <= slice.len() {
-            let mut ch = [0u8; 8];
-            ch.copy_from_slice(&slice[i..i + 8]);
-            let w = u64::from_le_bytes(ch);
-            let lo = w.wrapping_sub(0x2020_2020_2020_2020) & !w;
-            let x = w ^ 0x7F7F_7F7F_7F7F_7F7F;
-            let del = x.wrapping_sub(0x0101_0101_0101_0101) & !x;
-            let m = (lo | del) & 0x8080_8080_8080_8080;
-            if m != 0 {
-                i += (m.trailing_zeros() as usize) >> 3;
-                break;
-            }
-            i += 8;
-        }
-        if i >= slice.len() {
-            return Err(eof_err(truncated));
-        }
-        let b = slice[i];
-        if b == b'\r' {
-            if i + 1 == slice.len() {
-                return Err(eof_err(truncated));
-            } else if slice[i + 1] == b'\n' {
-                break i;
-            } else {
-                return Err(SecureError::BareLineEnding.into());
-            }
-        } else if b == b'\n' {
-            return Err(SecureError::BareLineEnding.into());
-        } else if b == b'\t' || (b >= 0x20 && b != 0x7F) {
-            i += 1;
-        } else {
-            ctrl_free = false;
-            break find_line_crlf(&slice[i + 1..], truncated)? + i + 1;
-        }
-    };
-    let eol = vs + eol_rel;
-    let mut ve = eol;
-    if ve > vs && matches!(buf[ve - 1], b' ' | b'\t') {
-        ve -= 1;
-        while ve > vs && matches!(buf[ve - 1], b' ' | b'\t') {
-            ve -= 1;
-        }
-    }
-    Ok((vs, ve, eol, ctrl_free))
 }
 #[inline(always)]
 fn is_upgrade_at(b: &[u8], off: usize) -> bool {
@@ -642,7 +570,7 @@ pub(crate) fn precheck_h2c_upgrade(config: &H2Config, raw: &[u8]) -> Result<H2cP
     let cfg = &config.header_security;
     let buf_len = raw.len().min(cfg.max_head).min(u32::MAX as usize);
     let (buf, truncated) = (&raw[..buf_len], raw.len() > cfg.max_head);
-    let line_end = find_line_crlf(buf, truncated)?;
+    let line_end = find_h1_line_crlf(buf)?.ok_or(eof_err(truncated))?;
     let line = &buf[..line_end];
     let (sp1, sp2, version) = if line.len() >= 14
         && &line[line.len() - 9..] == b" HTTP/1.1"
@@ -714,6 +642,11 @@ fn write_h2c_pseudos_into_slice(buf: &mut [u8], bp: &mut usize, headers: &mut [S
     H2RequestHead { method: m_sp, scheme: Some(s_sp), authority: Some(a_sp), path: Some(p_sp), protocol: None, host: None, content_length, regular_start: 4, header_count: hi }
 }
 
+#[cold]
+#[inline(never)]
+fn feed_h2c_framing_cold(framing: &mut Option<alloc::boxed::Box<FramingState>>, cfg: &SecureConfig, raw: &[u8], host_pair: Option<(Span, Span)>, version: u8, ns: Span, val_sp: Span) {
+    ensure_framing(framing, cfg, raw, host_pair, version).header_no_underscores(raw, ns, val_sp, version, true);
+}
 #[cold]
 #[inline(never)]
 fn handle_h2c_underscore_hdr(
@@ -803,7 +736,7 @@ pub(crate) fn parse_h2c_upgrade_into_scratch<'a>(raw: &'a [u8], config: &H2Confi
     let headers_start = pre.line_end as usize + 2;
     let (mut framing, mut host_pair, mut count, mut kept_bytes, mut pos) = (None::<alloc::boxed::Box<FramingState>>, None::<(Span, Span)>, 0usize, 0usize, headers_start);
     let (mut has_conn_upgrade, mut has_conn_settings, mut has_upgrade_h2c, mut http2_settings, mut priority_val, mut extra_hops) =
-        (false, false, false, None::<&'a [u8]>, None::<&'a [u8]>, None::<CaseInsensitiveNameSet<'a>>);
+        (false, false, false, None::<&'a [u8]>, None::<&'a [u8]>, None::<alloc::boxed::Box<CaseInsensitiveNameSet<'a>>>);
     let mut spilled = !scratch.begin_h2c_inline();
     let (mut bp, mut hi) = (0usize, 4usize);
     loop {
@@ -834,7 +767,7 @@ pub(crate) fn parse_h2c_upgrade_into_scratch<'a>(raw: &'a [u8], config: &H2Confi
         } else {
             false
         };
-        let (vs, ve, eol, ctrl_free) = scan_h2c_value(buf, cur, truncated)?;
+        let (vs, ve, eol, ctrl_free) = scan_h1_header_value_swar(buf, cur)?.ok_or(eof_err(truncated))?;
         let (ns, val_sp) = (Span { off: pos as u32, len: (cur - pos) as u32 }, Span { off: vs as u32, len: (ve - vs) as u32 });
         let (value, mut keep, mut is_te_trailers) = (&raw[vs..ve], true, false);
         ensure!((ns.len as usize) <= cfg.max_name && (val_sp.len as usize) <= cfg.max_value, H2Error::HeaderSecurity(SecureError::TooLarge));
@@ -845,7 +778,7 @@ pub(crate) fn parse_h2c_upgrade_into_scratch<'a>(raw: &'a [u8], config: &H2Confi
             let mut feed_framing = false;
             match hdr_kind {
                 H2cHdr::Te => {
-                    keep = value.eq_ignore_ascii_case(b"trailers");
+                    keep = value.len() == 8 && _swar::eq_ascii_8(value, 0, b"trailers");
                     is_te_trailers = keep;
                 }
                 H2cHdr::Host => {
@@ -858,7 +791,7 @@ pub(crate) fn parse_h2c_upgrade_into_scratch<'a>(raw: &'a [u8], config: &H2Confi
                 }
                 H2cHdr::Upgrade => {
                     keep = false;
-                    if value.eq_ignore_ascii_case(b"h2c") {
+                    if value.len() == 3 && (value[0] | 0x20) == b'h' && value[1] == b'2' && (value[2] | 0x20) == b'c' {
                         has_upgrade_h2c = true;
                     } else {
                         parse_upgrade_slow(value, &mut has_upgrade_h2c)?;
@@ -888,7 +821,7 @@ pub(crate) fn parse_h2c_upgrade_into_scratch<'a>(raw: &'a [u8], config: &H2Confi
                 }
             }
             if feed_framing {
-                ensure_framing(&mut framing, cfg, raw, host_pair, version).header_no_underscores(raw, ns, val_sp, version, true);
+                feed_h2c_framing_cold(&mut framing, cfg, raw, host_pair, version, ns, val_sp);
             }
         }
         if keep {
