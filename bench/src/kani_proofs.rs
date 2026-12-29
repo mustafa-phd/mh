@@ -784,15 +784,8 @@ fn check_zstd_decoder_header_and_window_bounds(s: &[u8], max_win_shift: u8) {
 }
 
 fn check_content_encoding_encoder_dispatch_bounds(s: &[u8]) {
-    use marbhttp_body::codec::{CodecError, ContentEncoding, ContentEncodingEncoder, StreamCodec as _};
+    use marbhttp_body::codec::{ContentEncoding, ContentEncodingEncoder, StreamCodec as _};
     match ContentEncoding::from_token(s) {
-        Ok(ContentEncoding::Zstd) => {
-            assert_eq!(ContentEncodingEncoder::from_token(s).err(), Some(CodecError::UnsupportedEncoding));
-            let mut zenc = ContentEncodingEncoder::new(ContentEncoding::Zstd);
-            assert_eq!(zenc.encoding(), ContentEncoding::Zstd);
-            assert_eq!(zenc.process(b"a", &mut [0u8; 8], true), Err(CodecError::UnsupportedEncoding));
-            assert_eq!(zenc.sync_flush(&mut [0u8; 8]), Err(CodecError::UnsupportedEncoding));
-        }
         Ok(enc) => {
             let mut e = ContentEncodingEncoder::from_token(s).expect("supported token builds encoder");
             assert_eq!(e.encoding(), enc);
@@ -803,7 +796,7 @@ fn check_content_encoding_encoder_dispatch_bounds(s: &[u8]) {
                 assert!(p.consumed == s.len() && p.produced == s.len() && p.finished);
             }
         }
-        Err(_) => assert!(ContentEncodingEncoder::from_token(s).is_err()),
+        Err(err) => assert_eq!(ContentEncodingEncoder::from_token(s).err(), Some(err)),
     }
 }
 
@@ -883,7 +876,7 @@ pub fn run_smoke_checks() {
         check_header_map_retain_bounds(b"ok", mask);
         check_header_map_retain_bounds(b"bad\r\n", mask);
     }
-    for s in [&b""[..], b"identity", b"gzip", b"zstd", b"zstd, gzip", b"gzip, deflate", b"gzip, deflate, gzip", b"br", b"bad\x00"] {
+    for s in [&b""[..], b"identity", b"gzip", b"zstd", b"zstd, gzip", b"gzip, deflate", b"gzip, deflate, gzip", b"br", b"lz4", b"bad\x00"] {
         check_content_encoding_decoder_bounds(s, 2);
         check_content_encoding_encoder_dispatch_bounds(s);
     }

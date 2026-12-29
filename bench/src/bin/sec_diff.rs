@@ -319,7 +319,7 @@ fn run_sec_diff_with_stride(trunc_stride: usize) -> SecDiffReport {
             fail_if(13, !rejects_decompression_bomb(&mut bdec, &gz_wire, 32), "DECOMP-GUARD-GZIP-BOMB-ACCEPTED");
         }
         {
-            use marbhttp_body::codec::{ContentEncodingDecoder, ZstdDecoder};
+            use marbhttp_body::codec::{BrotliEncoder, ContentEncodingDecoder, ZstdDecoder};
             use marbhttp_body_secure::{
                 timeout::{BodyTimeoutConfig, BodyTimeoutError, BodyTimeoutGuard},
                 SecureDecompressionConfig,
@@ -327,7 +327,21 @@ fn run_sec_diff_with_stride(trunc_stride: usize) -> SecDiffReport {
             use std::io::{Cursor, Read as _};
             use std::time::Duration;
             fail_if(13, ContentEncodingDecoder::from_header_with_max_depth(b"gzip, deflate, gzip", 2).err() != Some(CodecError::EncodingDepthExceeded), "CE-DECODER-MAX-DEPTH-BYPASSED");
-            fail_if(13, ContentEncodingDecoder::from_header_with_max_depth(b"br", 4).is_ok(), "CE-DECODER-UNSUPPORTED-ACCEPTED");
+            for unsup in [b"lz4".as_slice(), b"x-unknown".as_slice()] {
+                fail_if(13, ContentEncodingDecoder::from_header_with_max_depth(unsup, 4).err() != Some(CodecError::UnsupportedEncoding), "CE-DECODER-UNSUPPORTED-ACCEPTED");
+            }
+            let br_plain = b"sec-diff-brotli-positive-check";
+            let mut br_wire = vec![0u8; 128];
+            let br_enc = BrotliEncoder::new().process(br_plain, &mut br_wire, true);
+            fail_if(13, !br_enc.as_ref().is_ok_and(|p| p.finished && p.consumed == br_plain.len()), "CE-ENCODER-BR-FAILED");
+            if let Ok(p) = br_enc {
+                br_wire.truncate(p.produced);
+                let mut br_dec_out = [0u8; 128];
+                let br_dec_ok = ContentEncodingDecoder::from_header_with_max_depth(b"br", 4)
+                    .and_then(|mut d| d.process(&br_wire, &mut br_dec_out, true))
+                    .is_ok_and(|dp| dp.finished && dp.consumed == br_wire.len() && &br_dec_out[..dp.produced] == br_plain);
+                fail_if(13, !br_dec_ok, "CE-DECODER-BR-FAILED");
+            }
             let mut ce_bomb = ContentEncodingDecoder::from_header_guarded(b"gzip", 2, bomb_guard).expect("guarded ce");
             fail_if(13, !rejects_decompression_bomb(&mut ce_bomb, &gz_wire, 32), "CE-DECODER-GUARDED-BOMB-ACCEPTED");
             let zstd_bomb = bench::zstd_fixtures::rle_frame(b'A', 8192, false);
