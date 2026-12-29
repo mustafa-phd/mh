@@ -19,8 +19,10 @@ fn content_encoding_token_parsing_no_std() {
         (b"X-GZIP", Ok(ContentEncoding::Gzip)),
         (b"deflate", Ok(ContentEncoding::Deflate)),
         (b"DeFlAtE", Ok(ContentEncoding::Deflate)),
+        (b"zstd", Ok(ContentEncoding::Zstd)),
+        (b"ZSTD", Ok(ContentEncoding::Zstd)),
+        (b"ZsTd", Ok(ContentEncoding::Zstd)),
         (b"br", Err(CodecError::UnsupportedEncoding)),
-        (b"zstd", Err(CodecError::UnsupportedEncoding)),
         (b"", Err(CodecError::UnsupportedEncoding)),
     ] {
         assert_eq!(ContentEncoding::from_token(tok), exp);
@@ -28,6 +30,7 @@ fn content_encoding_token_parsing_no_std() {
     assert_eq!((ContentEncoding::Identity.as_str(), ContentEncoding::Identity.header_value()), ("identity", None));
     assert_eq!((ContentEncoding::Gzip.as_str(), ContentEncoding::Gzip.header_value()), ("gzip", Some("gzip")));
     assert_eq!((ContentEncoding::Deflate.as_str(), ContentEncoding::Deflate.header_value()), ("deflate", Some("deflate")));
+    assert_eq!((ContentEncoding::Zstd.as_str(), ContentEncoding::Zstd.header_value()), ("zstd", Some("zstd")));
 }
 
 #[cfg(feature = "alloc")]
@@ -277,7 +280,14 @@ fn content_encoding_encoder_and_codec_body_encode() {
     let def_enc = ContentEncodingEncoder::default();
     assert_eq!((def_enc.encoding(), def_enc.content_encoding_header()), (ContentEncoding::Identity, None));
     assert_eq!(ContentEncodingEncoder::from_token(b"br").unwrap_err(), CodecError::UnsupportedEncoding);
+    assert_eq!(ContentEncodingEncoder::from_token(b"zstd").unwrap_err(), CodecError::UnsupportedEncoding);
     assert_eq!(ContentEncodingEncoder::from_token_with_level(b"zstd", CompressionLevel::Fast).unwrap_err(), CodecError::UnsupportedEncoding);
+    let mut zstd_enc = ContentEncodingEncoder::new(ContentEncoding::Zstd);
+    assert_eq!((zstd_enc.encoding(), zstd_enc.content_encoding_header(), zstd_enc.is_finished()), (ContentEncoding::Zstd, Some("zstd"), false));
+    assert_eq!(zstd_enc.process(b"hi", &mut [0u8; 16], true), Err(CodecError::UnsupportedEncoding));
+    assert_eq!(zstd_enc.sync_flush(&mut [0u8; 16]), Err(CodecError::UnsupportedEncoding));
+    zstd_enc.reset();
+    assert!(!zstd_enc.is_finished());
 
     let plain = b"Dynamic outbound ContentEncodingEncoder payload! ".repeat(48);
     for (enc_kind, token, expected_hdr) in [(ContentEncoding::Identity, b"IDENTITY".as_slice(), None), (ContentEncoding::Gzip, b"x-gzip", Some("gzip")), (ContentEncoding::Deflate, b"DeFlAtE", Some("deflate"))] {

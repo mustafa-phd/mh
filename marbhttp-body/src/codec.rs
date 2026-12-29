@@ -27,6 +27,9 @@ define_body_error!(
 /// Default maximum number of stacked non-identity `Content-Encoding` layers allowed (`4`).
 pub const DEFAULT_MAX_ENCODING_DEPTH: usize = 4;
 
+/// Default maximum RFC 8878 Zstandard history window size in bytes (`8` MiB).
+pub const DEFAULT_MAX_ZSTD_WINDOW_BYTES: usize = 8 * 1024 * 1024;
+
 /// Supported HTTP `Content-Encoding` coding tokens (RFC 9110 §8.4).
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -37,6 +40,8 @@ pub enum ContentEncoding {
     Gzip,
     /// RFC 1950 zlib-wrapped DEFLATE compression (`deflate`, per RFC 9110 §8.4.2).
     Deflate,
+    /// RFC 8878 Zstandard compression (`zstd`).
+    Zstd,
 }
 
 impl ContentEncoding {
@@ -49,18 +54,21 @@ impl ContentEncoding {
             Ok(Self::Gzip)
         } else if token.eq_ignore_ascii_case(b"deflate") {
             Ok(Self::Deflate)
+        } else if token.eq_ignore_ascii_case(b"zstd") {
+            Ok(Self::Zstd)
         } else {
             Err(CE::UnsupportedEncoding)
         }
     }
 
-    /// Returns the canonical lowercase HTTP `Content-Encoding` token (`"identity"`, `"gzip"`, or `"deflate"`).
+    /// Returns the canonical lowercase HTTP `Content-Encoding` token (`"identity"`, `"gzip"`, `"deflate"`, or `"zstd"`).
     #[inline(always)]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Identity => "identity",
             Self::Gzip => "gzip",
             Self::Deflate => "deflate",
+            Self::Zstd => "zstd",
         }
     }
 
@@ -71,6 +79,7 @@ impl ContentEncoding {
             Self::Identity => None,
             Self::Gzip => Some("gzip"),
             Self::Deflate => Some("deflate"),
+            Self::Zstd => Some("zstd"),
         }
     }
 }
@@ -2073,15 +2082,17 @@ mod inflate {
     enum LayerCodec {
         Gzip(GzipDecoder),
         Deflate(ZlibDecoder),
+        Zstd(alloc::boxed::Box<super::ZstdDecoder>),
     }
 
     impl LayerCodec {
         #[inline]
-        fn from_encoding(enc: ContentEncoding) -> Option<Self> {
+        fn from_encoding(enc: ContentEncoding, max_zstd_window_bytes: usize) -> Option<Self> {
             match enc {
                 ContentEncoding::Identity => None,
                 ContentEncoding::Gzip => Some(Self::Gzip(GzipDecoder::new())),
                 ContentEncoding::Deflate => Some(Self::Deflate(ZlibDecoder::new())),
+                ContentEncoding::Zstd => Some(Self::Zstd(alloc::boxed::Box::new(super::ZstdDecoder::with_max_window_bytes(max_zstd_window_bytes)))),
             }
         }
 
@@ -2090,6 +2101,7 @@ mod inflate {
             match self {
                 Self::Gzip(d) => d.process(input, output, is_eof),
                 Self::Deflate(d) => d.process(input, output, is_eof),
+                Self::Zstd(d) => d.process(input, output, is_eof),
             }
         }
 
@@ -2098,6 +2110,7 @@ mod inflate {
             match self {
                 Self::Gzip(d) => d.is_finished(),
                 Self::Deflate(d) => d.is_finished(),
+                Self::Zstd(d) => d.is_finished(),
             }
         }
 
@@ -2106,6 +2119,7 @@ mod inflate {
             match self {
                 Self::Gzip(d) => d.reset(),
                 Self::Deflate(d) => d.reset(),
+                Self::Zstd(d) => d.reset(),
             }
         }
     }
@@ -2200,7 +2214,7 @@ mod inflate {
     }
 
     /// Dynamic header-driven streaming `Content-Encoding` decoder supporting `identity`, `gzip`/`x-gzip`,
-    /// `deflate`, and stacked coding chains (e.g. `deflate, gzip`) in RFC 9110 §8.4 reverse application order.
+    /// `deflate`, `zstd`, and stacked coding chains (e.g. `zstd, gzip`) in RFC 9110 §8.4 reverse application order.
     #[derive(Clone, Debug)]
     pub struct ContentEncodingDecoder {
         identity: IdentityCodec,
@@ -2221,28 +2235,35 @@ mod inflate {
         #[inline]
         pub fn from_header_with_max_depth(content_encoding: &[u8], max_depth: usize) -> Result<Self, CE> {
             let encodings = parse_content_encoding(content_encoding, max_depth)?;
-            Ok(Self::build(&encodings, None))
+            Ok(Self::build(&encodings, None, super::DEFAULT_MAX_ZSTD_WINDOW_BYTES))
         }
 
         /// Parses `content_encoding` and builds a streaming decoder enforcing `max_depth` and per-layer
         /// [`DecompressionGuardConfig`] limits across every stacked layer.
         #[inline]
         pub fn from_header_guarded(content_encoding: &[u8], max_depth: usize, guard: DecompressionGuardConfig) -> Result<Self, CE> {
+            Self::from_header_guarded_with_max_zstd_window(content_encoding, max_depth, guard, super::DEFAULT_MAX_ZSTD_WINDOW_BYTES)
+        }
+
+        /// Parses `content_encoding` and builds a streaming decoder enforcing `max_depth`, per-layer
+        /// [`DecompressionGuardConfig`] limits, and `max_zstd_window_bytes` for any `zstd` layer.
+        #[inline]
+        pub fn from_header_guarded_with_max_zstd_window(content_encoding: &[u8], max_depth: usize, guard: DecompressionGuardConfig, max_zstd_window_bytes: usize) -> Result<Self, CE> {
             let encodings = parse_content_encoding(content_encoding, max_depth)?;
-            Ok(Self::build(&encodings, Some(guard)))
+            Ok(Self::build(&encodings, Some(guard), max_zstd_window_bytes))
         }
 
         /// Builds a streaming decoder from an explicit slice of [`ContentEncoding`] values in decode order
         /// (outermost first; [`ContentEncoding::Identity`] entries are ignored).
         #[inline]
         pub fn from_encodings(encodings: &[ContentEncoding]) -> Self {
-            Self::build(encodings, None)
+            Self::build(encodings, None, super::DEFAULT_MAX_ZSTD_WINDOW_BYTES)
         }
 
-        fn build(encodings: &[ContentEncoding], guard_cfg: Option<DecompressionGuardConfig>) -> Self {
+        fn build(encodings: &[ContentEncoding], guard_cfg: Option<DecompressionGuardConfig>, max_zstd_window_bytes: usize) -> Self {
             let mut layers = Vec::with_capacity(encodings.len());
             for &enc in encodings {
-                if let Some(lc) = LayerCodec::from_encoding(enc) {
+                if let Some(lc) = LayerCodec::from_encoding(enc, max_zstd_window_bytes) {
                     layers.push(StackLayer::new(lc, guard_cfg));
                 }
             }
@@ -2375,7 +2396,13 @@ mod inflate {
 }
 
 #[cfg(feature = "alloc")]
+#[path = "zstd.rs"]
+mod zstd;
+
+#[cfg(feature = "alloc")]
 pub use inflate::{parse_content_encoding, CodecBody, ContentEncodingDecoder, DeflateDecoder, GzipDecoder, ZlibDecoder};
+#[cfg(feature = "alloc")]
+pub use zstd::ZstdDecoder;
 
 #[cfg(feature = "alloc")]
 mod deflate {
@@ -3717,10 +3744,16 @@ mod deflate {
         Identity(IdentityCodec),
         Gzip(GzipEncoder),
         Deflate(ZlibEncoder),
+        Unsupported(ContentEncoding),
     }
 
     /// Dynamic outbound streaming `Content-Encoding` encoder supporting `identity`, `gzip`, and `deflate`
     /// behind a single concrete [`StreamCodec`] type.
+    ///
+    /// Outbound `zstd` encoding is not supported: [`Self::from_token`] and [`Self::from_token_with_level`]
+    /// reject `"zstd"` with [`super::CodecError::UnsupportedEncoding`], and constructing directly with
+    /// [`ContentEncoding::Zstd`] via [`Self::new`] or [`Self::with_level`] yields an encoder whose
+    /// [`StreamCodec::process`] and [`StreamCodec::sync_flush`] return [`super::CodecError::UnsupportedEncoding`].
     #[derive(Clone, Debug)]
     pub struct ContentEncodingEncoder {
         inner: EncoderInner,
@@ -3747,6 +3780,7 @@ mod deflate {
                 ContentEncoding::Identity => EncoderInner::Identity(IdentityCodec::new()),
                 ContentEncoding::Gzip => EncoderInner::Gzip(GzipEncoder::with_level(level)),
                 ContentEncoding::Deflate => EncoderInner::Deflate(ZlibEncoder::with_level(level)),
+                ContentEncoding::Zstd => EncoderInner::Unsupported(ContentEncoding::Zstd),
             };
             Self { inner }
         }
@@ -3762,7 +3796,10 @@ mod deflate {
         /// with the given [`CompressionLevel`].
         #[inline]
         pub fn from_token_with_level(token: &[u8], level: CompressionLevel) -> Result<Self, CE> {
-            Ok(Self::with_level(ContentEncoding::from_token(token)?, level))
+            match ContentEncoding::from_token(token)? {
+                ContentEncoding::Zstd => Err(CE::UnsupportedEncoding),
+                enc => Ok(Self::with_level(enc, level)),
+            }
         }
 
         /// Returns the active [`ContentEncoding`] selected for this encoder.
@@ -3772,6 +3809,7 @@ mod deflate {
                 EncoderInner::Identity(_) => ContentEncoding::Identity,
                 EncoderInner::Gzip(_) => ContentEncoding::Gzip,
                 EncoderInner::Deflate(_) => ContentEncoding::Deflate,
+                EncoderInner::Unsupported(enc) => enc,
             }
         }
 
@@ -3789,6 +3827,7 @@ mod deflate {
                 EncoderInner::Identity(c) => c.process(input, output, is_eof),
                 EncoderInner::Gzip(c) => c.process(input, output, is_eof),
                 EncoderInner::Deflate(c) => c.process(input, output, is_eof),
+                EncoderInner::Unsupported(_) => Err(CE::UnsupportedEncoding),
             }
         }
 
@@ -3798,6 +3837,7 @@ mod deflate {
                 EncoderInner::Identity(c) => c.sync_flush(output),
                 EncoderInner::Gzip(c) => c.sync_flush(output),
                 EncoderInner::Deflate(c) => c.sync_flush(output),
+                EncoderInner::Unsupported(_) => Err(CE::UnsupportedEncoding),
             }
         }
 
@@ -3807,6 +3847,7 @@ mod deflate {
                 EncoderInner::Identity(c) => c.is_finished(),
                 EncoderInner::Gzip(c) => c.is_finished(),
                 EncoderInner::Deflate(c) => c.is_finished(),
+                EncoderInner::Unsupported(_) => false,
             }
         }
 
@@ -3816,6 +3857,7 @@ mod deflate {
                 EncoderInner::Identity(c) => c.reset(),
                 EncoderInner::Gzip(c) => c.reset(),
                 EncoderInner::Deflate(c) => c.reset(),
+                EncoderInner::Unsupported(_) => {}
             }
         }
     }
