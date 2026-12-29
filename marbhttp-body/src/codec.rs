@@ -53,6 +53,26 @@ impl ContentEncoding {
             Err(CE::UnsupportedEncoding)
         }
     }
+
+    /// Returns the canonical lowercase HTTP `Content-Encoding` token (`"identity"`, `"gzip"`, or `"deflate"`).
+    #[inline(always)]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Identity => "identity",
+            Self::Gzip => "gzip",
+            Self::Deflate => "deflate",
+        }
+    }
+
+    /// Returns the `Content-Encoding` header value to emit on HTTP responses, or `None` for [`Self::Identity`].
+    #[inline(always)]
+    pub const fn header_value(self) -> Option<&'static str> {
+        match self {
+            Self::Identity => None,
+            Self::Gzip => Some("gzip"),
+            Self::Deflate => Some("deflate"),
+        }
+    }
 }
 
 define_config_builders!(
@@ -2184,6 +2204,7 @@ mod inflate {
     #[derive(Clone, Debug)]
     pub struct ContentEncodingDecoder {
         identity: IdentityCodec,
+        identity_guard: Option<DecompressionGuard>,
         layers: Vec<StackLayer>,
         inter: Vec<InterBuf>,
         latched_err: Option<CE>,
@@ -2230,7 +2251,8 @@ mod inflate {
             for _ in 0..inter_count {
                 inter.push(InterBuf::new());
             }
-            Self { identity: IdentityCodec::new(), layers, inter, latched_err: None }
+            let identity_guard = if layers.is_empty() { guard_cfg.map(DecompressionGuard::new) } else { None };
+            Self { identity: IdentityCodec::new(), identity_guard, layers, inter, latched_err: None }
         }
 
         /// Returns the number of active non-identity decompression layers (`0` for `identity`).
@@ -2273,7 +2295,10 @@ mod inflate {
                 return Err(err);
             }
             match self.layers.len() {
-                0 => self.identity.process(input, output, is_eof),
+                0 => {
+                    let res = if let Some(ref mut g) = self.identity_guard { g.guard_step(input.len(), output, |o| self.identity.process(input, o, is_eof)) } else { self.identity.process(input, output, is_eof) };
+                    res.map_err(|e| self.latch(e))
+                }
                 1 => self.layers[0].process(input, output, is_eof).map_err(|e| self.latch(e)),
                 n => {
                     if self.all_layers_finished() {
@@ -2327,7 +2352,7 @@ mod inflate {
                 return false;
             }
             if self.layers.is_empty() {
-                self.identity.is_finished()
+                self.identity_guard.as_ref().is_none_or(|g| g.latched_error().is_none()) && self.identity.is_finished()
             } else {
                 self.all_layers_finished()
             }
@@ -2335,6 +2360,9 @@ mod inflate {
 
         fn reset(&mut self) {
             self.identity.reset();
+            if let Some(ref mut g) = self.identity_guard {
+                g.reset();
+            }
             for l in &mut self.layers {
                 l.reset();
             }
@@ -2355,7 +2383,7 @@ mod deflate {
     use alloc::vec;
     use alloc::vec::Vec;
 
-    use super::{adler32_update, crc32_update, CodecError as CE, CodecProgress, StreamCodec};
+    use super::{adler32_update, crc32_update, CodecError as CE, CodecProgress, ContentEncoding, IdentityCodec, StreamCodec};
 
     const WIN_SIZE: usize = 32768;
     const WIN_MASK: usize = WIN_SIZE - 1;
@@ -3683,16 +3711,152 @@ mod deflate {
         "Creates a new streaming RFC 1952 gzip encoder using [`CompressionLevel::Default`].",
         "Creates a new streaming RFC 1952 gzip encoder with the given [`CompressionLevel`]."
     );
+
+    #[derive(Clone, Debug)]
+    enum EncoderInner {
+        Identity(IdentityCodec),
+        Gzip(GzipEncoder),
+        Deflate(ZlibEncoder),
+    }
+
+    /// Dynamic outbound streaming `Content-Encoding` encoder supporting `identity`, `gzip`, and `deflate`
+    /// behind a single concrete [`StreamCodec`] type.
+    #[derive(Clone, Debug)]
+    pub struct ContentEncodingEncoder {
+        inner: EncoderInner,
+    }
+
+    impl Default for ContentEncodingEncoder {
+        #[inline]
+        fn default() -> Self {
+            Self::new(ContentEncoding::Identity)
+        }
+    }
+
+    impl ContentEncodingEncoder {
+        /// Creates a new outbound encoder for `encoding` using [`CompressionLevel::Default`].
+        #[inline]
+        pub fn new(encoding: ContentEncoding) -> Self {
+            Self::with_level(encoding, CompressionLevel::Default)
+        }
+
+        /// Creates a new outbound encoder for `encoding` with the given [`CompressionLevel`].
+        #[inline]
+        pub fn with_level(encoding: ContentEncoding, level: CompressionLevel) -> Self {
+            let inner = match encoding {
+                ContentEncoding::Identity => EncoderInner::Identity(IdentityCodec::new()),
+                ContentEncoding::Gzip => EncoderInner::Gzip(GzipEncoder::with_level(level)),
+                ContentEncoding::Deflate => EncoderInner::Deflate(ZlibEncoder::with_level(level)),
+            };
+            Self { inner }
+        }
+
+        /// Parses a single `Content-Encoding` / negotiated `Accept-Encoding` token and creates an encoder
+        /// using [`CompressionLevel::Default`].
+        #[inline]
+        pub fn from_token(token: &[u8]) -> Result<Self, CE> {
+            Self::from_token_with_level(token, CompressionLevel::Default)
+        }
+
+        /// Parses a single `Content-Encoding` / negotiated `Accept-Encoding` token and creates an encoder
+        /// with the given [`CompressionLevel`].
+        #[inline]
+        pub fn from_token_with_level(token: &[u8], level: CompressionLevel) -> Result<Self, CE> {
+            Ok(Self::with_level(ContentEncoding::from_token(token)?, level))
+        }
+
+        /// Returns the active [`ContentEncoding`] selected for this encoder.
+        #[inline(always)]
+        pub const fn encoding(&self) -> ContentEncoding {
+            match self.inner {
+                EncoderInner::Identity(_) => ContentEncoding::Identity,
+                EncoderInner::Gzip(_) => ContentEncoding::Gzip,
+                EncoderInner::Deflate(_) => ContentEncoding::Deflate,
+            }
+        }
+
+        /// Returns the `Content-Encoding` response header value for this encoder, or `None` for [`ContentEncoding::Identity`].
+        #[inline(always)]
+        pub const fn content_encoding_header(&self) -> Option<&'static str> {
+            self.encoding().header_value()
+        }
+    }
+
+    impl StreamCodec for ContentEncodingEncoder {
+        #[inline]
+        fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
+            match &mut self.inner {
+                EncoderInner::Identity(c) => c.process(input, output, is_eof),
+                EncoderInner::Gzip(c) => c.process(input, output, is_eof),
+                EncoderInner::Deflate(c) => c.process(input, output, is_eof),
+            }
+        }
+
+        #[inline]
+        fn sync_flush(&mut self, output: &mut [u8]) -> Result<CodecProgress, CE> {
+            match &mut self.inner {
+                EncoderInner::Identity(c) => c.sync_flush(output),
+                EncoderInner::Gzip(c) => c.sync_flush(output),
+                EncoderInner::Deflate(c) => c.sync_flush(output),
+            }
+        }
+
+        #[inline(always)]
+        fn is_finished(&self) -> bool {
+            match &self.inner {
+                EncoderInner::Identity(c) => c.is_finished(),
+                EncoderInner::Gzip(c) => c.is_finished(),
+                EncoderInner::Deflate(c) => c.is_finished(),
+            }
+        }
+
+        #[inline]
+        fn reset(&mut self) {
+            match &mut self.inner {
+                EncoderInner::Identity(c) => c.reset(),
+                EncoderInner::Gzip(c) => c.reset(),
+                EncoderInner::Deflate(c) => c.reset(),
+            }
+        }
+    }
 }
 
 #[cfg(feature = "alloc")]
-pub use deflate::{CompressionLevel, DeflateEncoder, GzipEncoder, ZlibEncoder};
+pub use deflate::{CompressionLevel, ContentEncodingEncoder, DeflateEncoder, GzipEncoder, ZlibEncoder};
+
+#[cfg(feature = "alloc")]
+impl<B: crate::body::Body> CodecBody<B, ContentEncodingEncoder> {
+    /// Wraps `inner` in a streaming compression [`CodecBody`] for `encoding` using [`CompressionLevel::Default`].
+    #[inline]
+    pub fn encode(inner: B, encoding: ContentEncoding) -> Self {
+        Self::new(inner, ContentEncodingEncoder::new(encoding))
+    }
+
+    /// Wraps `inner` in a streaming compression [`CodecBody`] for `encoding` with the given [`CompressionLevel`].
+    #[inline]
+    pub fn encode_with_level(inner: B, encoding: ContentEncoding, level: CompressionLevel) -> Self {
+        Self::new(inner, ContentEncodingEncoder::with_level(encoding, level))
+    }
+
+    /// Wraps `inner` in a streaming compression [`CodecBody`] parsed from a single `Content-Encoding` token.
+    #[inline]
+    pub fn encode_from_token(inner: B, token: &[u8]) -> Result<Self, CE> {
+        Ok(Self::new(inner, ContentEncodingEncoder::from_token(token)?))
+    }
+
+    /// Wraps `inner` in a streaming compression [`CodecBody`] parsed from a single `Content-Encoding` token
+    /// with the given [`CompressionLevel`].
+    #[inline]
+    pub fn encode_from_token_with_level(inner: B, token: &[u8], level: CompressionLevel) -> Result<Self, CE> {
+        Ok(Self::new(inner, ContentEncodingEncoder::from_token_with_level(token, level)?))
+    }
+}
 
 #[cfg(feature = "std")]
 mod std_io {
     use std::io::{self, ErrorKind, Read, Write};
 
-    use super::{CodecError, CodecProgress, ContentEncodingDecoder, StreamCodec};
+    use super::{CodecError, CodecProgress, CompressionLevel, ContentEncoding, ContentEncodingDecoder, ContentEncodingEncoder, StreamCodec};
     use crate::io::SpillBuf;
 
     const MAX_STALLED_INPUT_BYTES: usize = 64 * 1024;
@@ -3733,6 +3897,33 @@ mod std_io {
         #[inline]
         pub fn into_inner(self) -> W {
             self.writer
+        }
+    }
+
+    impl<W> CodecWriter<W, ContentEncodingEncoder> {
+        /// Wraps `writer` in a streaming compression [`CodecWriter`] for `encoding` using [`CompressionLevel::Default`].
+        #[inline]
+        pub fn from_encoding(writer: W, encoding: ContentEncoding) -> Self {
+            Self::new(writer, ContentEncodingEncoder::new(encoding))
+        }
+
+        /// Wraps `writer` in a streaming compression [`CodecWriter`] for `encoding` with the given [`CompressionLevel`].
+        #[inline]
+        pub fn from_encoding_with_level(writer: W, encoding: ContentEncoding, level: CompressionLevel) -> Self {
+            Self::new(writer, ContentEncodingEncoder::with_level(encoding, level))
+        }
+
+        /// Wraps `writer` in a streaming compression [`CodecWriter`] parsed from a single `Content-Encoding` token.
+        #[inline]
+        pub fn from_token(writer: W, token: &[u8]) -> Result<Self, CodecError> {
+            Ok(Self::new(writer, ContentEncodingEncoder::from_token(token)?))
+        }
+
+        /// Wraps `writer` in a streaming compression [`CodecWriter`] parsed from a single `Content-Encoding` token
+        /// with the given [`CompressionLevel`].
+        #[inline]
+        pub fn from_token_with_level(writer: W, token: &[u8], level: CompressionLevel) -> Result<Self, CodecError> {
+            Ok(Self::new(writer, ContentEncodingEncoder::from_token_with_level(token, level)?))
         }
     }
 
@@ -3847,6 +4038,33 @@ mod std_io {
         #[inline]
         pub fn from_content_encoding_with_max_depth(reader: R, content_encoding: &[u8], max_depth: usize) -> Result<Self, CodecError> {
             Ok(Self::new(reader, ContentEncodingDecoder::from_header_with_max_depth(content_encoding, max_depth)?))
+        }
+    }
+
+    impl<R> CodecReader<R, ContentEncodingEncoder> {
+        /// Wraps `reader` in a streaming compression [`CodecReader`] for `encoding` using [`CompressionLevel::Default`].
+        #[inline]
+        pub fn encode(reader: R, encoding: ContentEncoding) -> Self {
+            Self::new(reader, ContentEncodingEncoder::new(encoding))
+        }
+
+        /// Wraps `reader` in a streaming compression [`CodecReader`] for `encoding` with the given [`CompressionLevel`].
+        #[inline]
+        pub fn encode_with_level(reader: R, encoding: ContentEncoding, level: CompressionLevel) -> Self {
+            Self::new(reader, ContentEncodingEncoder::with_level(encoding, level))
+        }
+
+        /// Wraps `reader` in a streaming compression [`CodecReader`] parsed from a single `Content-Encoding` token.
+        #[inline]
+        pub fn encode_from_token(reader: R, token: &[u8]) -> Result<Self, CodecError> {
+            Ok(Self::new(reader, ContentEncodingEncoder::from_token(token)?))
+        }
+
+        /// Wraps `reader` in a streaming compression [`CodecReader`] parsed from a single `Content-Encoding` token
+        /// with the given [`CompressionLevel`].
+        #[inline]
+        pub fn encode_from_token_with_level(reader: R, token: &[u8], level: CompressionLevel) -> Result<Self, CodecError> {
+            Ok(Self::new(reader, ContentEncodingEncoder::from_token_with_level(token, level)?))
         }
     }
 

@@ -347,32 +347,31 @@ where
         if let Some(err) = self.guard.latched_error() {
             return Err(TimeoutBodyError::Timeout(err));
         }
-        let pre = if self.guard.config.is_disabled() {
-            None
-        } else {
-            let now = self.clock.now();
-            let total_elapsed = self.guard.check_deadlines(now)?;
-            Some((now, total_elapsed))
-        };
-        let frame = match self.inner.next_frame() {
-            Ok(f) => f,
-            Err(e) => {
-                if let Some((_, total_elapsed)) = pre {
-                    self.guard.check_throughput(total_elapsed)?;
-                }
-                return Err(TimeoutBodyError::Body(e));
+        if self.guard.config.is_disabled() {
+            let frame = self.inner.next_frame().map_err(TimeoutBodyError::Body)?;
+            if let Some(BodyFrame::Data(ref data)) = frame {
+                self.guard.bytes_received = self.guard.bytes_received.saturating_add(data.as_ref().len() as u64);
             }
-        };
-        let bytes = match frame {
-            Some(BodyFrame::Data(ref data)) => data.as_ref().len(),
-            _ => 0,
-        };
-        if let Some((now, total_elapsed)) = pre {
-            self.guard.record_bytes_at(bytes, now, total_elapsed)?;
-        } else {
-            self.guard.bytes_received = self.guard.bytes_received.saturating_add(bytes as u64);
+            return Ok(frame);
         }
-        Ok(frame)
+        let pre_now = self.clock.now();
+        self.guard.check_deadlines(pre_now)?;
+        match self.inner.next_frame() {
+            Ok(frame) => {
+                let bytes = match frame {
+                    Some(BodyFrame::Data(ref data)) => data.as_ref().len(),
+                    _ => 0,
+                };
+                let post_now = self.clock.now();
+                self.guard.record_progress(bytes, post_now)?;
+                Ok(frame)
+            }
+            Err(e) => {
+                let post_now = self.clock.now();
+                self.guard.check(post_now)?;
+                Err(TimeoutBodyError::Body(e))
+            }
+        }
     }
 
     #[inline(always)]

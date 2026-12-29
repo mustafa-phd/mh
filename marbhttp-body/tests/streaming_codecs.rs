@@ -574,6 +574,37 @@ mod std_tests {
             r.read_to_end(&mut rest).unwrap();
             assert_eq!(rest, expected_rest);
         }
+
+        // Close-delimited limit recovery must never drop the probed byte (limit > 0 and limit == 0).
+        for (limit, expected_rest) in [(4u64, b"456789".as_slice()), (0u64, b"0123456789".as_slice())] {
+            let mut r = mk_br::<_, 64>(b"0123456789".as_slice(), Framing::CloseDelimited, BodyConfig::new());
+            assert!(matches!(r.collect_bounded(limit).unwrap_err(), LimitedError::LimitExceeded(l) if l.limit == limit));
+            let mut rest = Vec::new();
+            r.read_to_end(&mut rest).unwrap();
+            assert_eq!(rest, expected_rest);
+        }
+
+        // Direct ContentEncodingDecoder::from_header_guarded must enforce output limits on identity / empty encodings.
+        for hdr in [b"identity".as_slice(), b"".as_slice(), b" , IDENTITY , ".as_slice()] {
+            let gcfg = DecompressionGuardConfig::new().with_max_output_bytes(8).with_max_expansion_ratio(0);
+            let mut dec = marbhttp_body::codec::ContentEncodingDecoder::from_header_guarded(hdr, 4, gcfg).unwrap();
+            let mut out = [0u8; 32];
+            assert_eq!(dec.process(b"0123456789", &mut out, true), Err(CodecError::DecompressedTooLarge));
+            assert!(!dec.is_finished());
+            assert_eq!(dec.process(b"ok", &mut out, true), Err(CodecError::DecompressedTooLarge));
+            dec.reset();
+            let p = dec.process(b"01234567", &mut out, true).unwrap();
+            assert_eq!((p.consumed, p.produced, p.finished, &out[..p.produced], dec.is_finished()), (8, 8, true, b"01234567".as_slice(), true));
+
+            let mut cbody = marbhttp_body::codec::CodecBody::<_, _>::new(Full::new(b"0123456789".as_slice()), marbhttp_body::codec::ContentEncodingDecoder::from_header_guarded(hdr, 4, gcfg).unwrap());
+            assert_eq!(cbody.next_frame(), Err(CodecError::DecompressedTooLarge));
+            assert_eq!(cbody.next_frame(), Err(CodecError::DecompressedTooLarge));
+
+            let mut creader = CodecReader::<_, _>::new(Cursor::new(b"0123456789".as_slice()), marbhttp_body::codec::ContentEncodingDecoder::from_header_guarded(hdr, 4, gcfg).unwrap());
+            let err = creader.read_to_end(&mut Vec::new()).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidData);
+            assert_eq!(err.get_ref().and_then(|e| e.downcast_ref::<CodecError>()), Some(&CodecError::DecompressedTooLarge));
+        }
     }
 
     #[test]

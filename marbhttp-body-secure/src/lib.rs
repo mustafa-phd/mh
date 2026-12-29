@@ -42,7 +42,8 @@ pub use crate::timeout::{StdMonotonicClock, TimeoutReader};
 pub use marbhttp_body::{
     body, chunk_encoded_len, codec, encode_chunk, encode_chunk_end, frame_chunk_vectored, frame_final_chunk_vectored, ndjson, outbound_request_framing, outbound_response_framing, Body, BodyDataIter, BodyFrame,
     BodyFrames, BodyPolicy, ByteSink, Chain, ClEncoder, DecodedChunked, DrainStep, Either, Empty, EncodeError, Framing, Full, Fuse, InPlaceDecoded, InPlaceStep, InspectErr, InspectFrame, IntoHeaderPair, IterBody,
-    LengthLimitError, Limited, LimitedError, MapErr, MapFrame, MergeTrailers, RequestMethod, ResumableTrailerEncoder, SinkOverflow, SizeHint, SliceSink, Step, Trailer, VectoredChunk, VectoredTrailer, WithTrailers,
+    LengthLimitError, Limited, LimitedError, MapErr, MapFrame, MergeTrailers, RequestMethod, ResumableTrailerEncoder, SinkOverflow, SizeHint, SliceSink, Step, Trailer, VectoredChunk, VectoredTrailer,
+    WithDeferredTrailers, WithTrailers,
 };
 #[cfg(feature = "alloc")]
 pub use marbhttp_body::{collect_body_bounded, BoundedVecSink, BoxBody, Collect, CollectedBody, IntoCollectedTrailers, LocalBoxBody, SyncBoxBody};

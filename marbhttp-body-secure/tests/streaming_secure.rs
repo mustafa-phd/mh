@@ -106,11 +106,45 @@ fn body_timeout_guard_and_timeout_body_no_std_and_clock_reads() {
     let clk2 = CountingClock::new(0);
     let active = BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_secs(5))).with_total_deadline(Some(Duration::from_secs(20))).with_min_bytes_per_sec(0);
     let mut tb = TimeoutBody::new(mk_frames(), active, &clk2);
-    assert!(matches!(tb.next_frame().unwrap(), Some(BodyFrame::Data(b"abc"))) && clk2.reads.get() == 1);
+    assert!(matches!(tb.next_frame().unwrap(), Some(BodyFrame::Data(b"abc"))) && clk2.reads.get() == 2);
     clk2.now.set(Duration::from_secs(10));
     assert_eq!(tb.next_frame(), Err(TimeoutBodyError::Timeout(BodyTimeoutError::IdleTimeout)));
-    assert_eq!(clk2.reads.get(), 2);
-    assert_eq!((tb.next_frame(), clk2.reads.get()), (Err(TimeoutBodyError::Timeout(BodyTimeoutError::IdleTimeout)), 2));
+    assert_eq!(clk2.reads.get(), 3);
+    assert_eq!((tb.next_frame(), clk2.reads.get()), (Err(TimeoutBodyError::Timeout(BodyTimeoutError::IdleTimeout)), 3));
+
+    // Blocking inner.next_frame() that exceeds idle timeout, total deadline, or throughput while blocked must be caught immediately and latched.
+    type FrameOutcome<E> = Result<Option<BodyFrame<&'static [u8], ()>>, E>;
+    struct BlockingBody<'a, E> {
+        clk: &'a CountingClock,
+        delay: Duration,
+        outcome: Option<FrameOutcome<E>>,
+    }
+    impl<E> Body for BlockingBody<'_, E> {
+        type Data = &'static [u8];
+        type Trailers = ();
+        type Error = E;
+        fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
+            self.clk.advance(self.delay);
+            self.outcome.take().unwrap_or(Ok(None))
+        }
+    }
+    let base_blk = BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_secs(5))).with_total_deadline(Some(Duration::from_secs(10))).with_min_bytes_per_sec(0);
+    // 1. Slowloris idle timeout while inner.next_frame() blocks before returning Data
+    let clk_idle = CountingClock::new(0);
+    let mut tb_idle = TimeoutBody::new(BlockingBody::<&'static str> { clk: &clk_idle, delay: Duration::from_secs(6), outcome: Some(Ok(Some(BodyFrame::Data(b"late")))) }, base_blk, &clk_idle);
+    assert_eq!(tb_idle.next_frame(), Err(TimeoutBodyError::Timeout(BodyTimeoutError::IdleTimeout)));
+    assert_eq!((tb_idle.is_end_stream(), tb_idle.next_frame()), (true, Err(TimeoutBodyError::Timeout(BodyTimeoutError::IdleTimeout))));
+    // 2. Total deadline exceeded while inner.next_frame() blocks before returning EOF (Ok(None))
+    let clk_tot = CountingClock::new(0);
+    let mut tb_tot = TimeoutBody::new(BlockingBody::<&'static str> { clk: &clk_tot, delay: Duration::from_secs(11), outcome: Some(Ok(None)) }, base_blk.with_idle_timeout(None), &clk_tot);
+    assert_eq!(tb_tot.next_frame(), Err(TimeoutBodyError::Timeout(BodyTimeoutError::TotalDeadlineExceeded)));
+    assert_eq!((tb_tot.is_end_stream(), tb_tot.next_frame()), (true, Err(TimeoutBodyError::Timeout(BodyTimeoutError::TotalDeadlineExceeded))));
+    // 3. Throughput violation while inner.next_frame() blocks before returning Err
+    let clk_tp = CountingClock::new(0);
+    let tp_cfg = BodyTimeoutConfig::new().with_idle_timeout(None).with_total_deadline(None).with_min_bytes_per_sec(1024).with_throughput_grace(Duration::from_secs(1));
+    let mut tb_tp = TimeoutBody::new(BlockingBody { clk: &clk_tp, delay: Duration::from_secs(3), outcome: Some(Err("transient")) }, tp_cfg, &clk_tp);
+    assert_eq!(tb_tp.next_frame(), Err(TimeoutBodyError::Timeout(BodyTimeoutError::ThroughputTooLow)));
+    assert_eq!(tb_tp.next_frame(), Err(TimeoutBodyError::Timeout(BodyTimeoutError::ThroughputTooLow)));
 
     let mut gd = BodyTimeoutGuard::new(disabled);
     assert!(gd.check(Duration::from_secs(100)).is_ok() && gd.record_progress(10, Duration::from_secs(200)).is_ok() && gd.bytes_received() == 10);
