@@ -671,3 +671,43 @@ fn h2c_http2_settings_single_pass_and_streaming_boundaries() {
         assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), raw_bad.as_bytes()).unwrap_err(), expected);
     }
 }
+
+#[test]
+fn h2c_shared_line_and_value_scanning_edge_cases() {
+    let base_hdrs = "Host: scan.example\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n";
+
+    // Request-line CRLF edge cases: bare LF, bare CR, trailing CR at EOF, truncated max_head
+    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), b"GET / HTTP/1.1\nHost: scan.example\r\n\r\n").unwrap_err(), H2Error::HeaderSecurity(SecureError::BareLineEnding));
+    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), b"GET / HTTP/1.1\rHost: scan.example\r\n\r\n").unwrap_err(), H2Error::HeaderSecurity(SecureError::BareLineEnding));
+    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), b"GET / HTTP/1.1\r").unwrap_err(), H2Error::Incomplete);
+    let mut tiny_sec = SecureConfig::new();
+    tiny_sec.max_head = 12;
+    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new().with_header_security(tiny_sec), b"GET /long-path HTTP/1.1\r\nHost: scan.example\r\n\r\n").unwrap_err(), H2Error::HeaderSecurity(SecureError::TooLarge));
+
+    // Header value OWS trimming, internal HTAB, and >8-byte SWAR chunks
+    let raw_ows = format!("GET /ows HTTP/1.1\r\n{base_hdrs}X-Trim: \t  alpha\tbeta-0123456789abcdef  \t \r\nX-Empty:\t  \r\n\r\n");
+    let (conn, _, consumed) = upg_ok(H2Config::new(), raw_ows.as_bytes());
+    assert_eq!(consumed, raw_ows.len());
+    assert_eq!(conn.header_scratch().iter().find(|(k, _)| *k == b"x-trim"), Some((b"x-trim".as_slice(), b"alpha\tbeta-0123456789abcdef".as_slice())));
+    assert_eq!(conn.header_scratch().iter().find(|(k, _)| *k == b"x-empty"), Some((b"x-empty".as_slice(), b"".as_slice())));
+
+    // Bare CR, bare LF, and control bytes in header values across SWAR chunk boundaries
+    for bad_tail in ["X-Bad: 0123456789\nX-Next: 1\r\n\r\n", "X-Bad: 0123456789\rX-Next: 1\r\n\r\n", "X-Bad: 01234567\x0089\n\r\n"] {
+        let raw = format!("GET /bad HTTP/1.1\r\n{base_hdrs}{bad_tail}");
+        assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), raw.as_bytes()).unwrap_err(), H2Error::HeaderSecurity(SecureError::BareLineEnding));
+    }
+    for ctrl in [0x00u8, 0x0bu8, 0x1fu8, 0x7fu8] {
+        let mut raw = format!("GET /ctrl HTTP/1.1\r\n{base_hdrs}X-Ctrl: 012345678").into_bytes();
+        raw.push(ctrl);
+        raw.extend_from_slice(b"tail\r\n\r\n");
+        assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), &raw).unwrap_err(), H2Error::HeaderSecurity(SecureError::MalformedHeaderValue));
+    }
+
+    // Incomplete header value at EOF vs truncated max_head
+    let raw_eof = format!("GET /eof HTTP/1.1\r\n{base_hdrs}X-Cut: 0123456789\r");
+    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), raw_eof.as_bytes()).unwrap_err(), H2Error::Incomplete);
+    let mut cap_sec = SecureConfig::new();
+    cap_sec.max_head = base_hdrs.len() + 30;
+    let raw_trunc = format!("GET /eof HTTP/1.1\r\n{base_hdrs}X-Cut: 0123456789abcdef0123456789\r\n\r\n");
+    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new().with_header_security(cap_sec), raw_trunc.as_bytes()).unwrap_err(), H2Error::HeaderSecurity(SecureError::TooLarge));
+}

@@ -21,7 +21,7 @@ pub(crate) struct OutboundEncoder {
 pub(crate) enum OutboundHeaders<'a> {
     Pairs(&'a [(&'a [u8], &'a [u8])]),
     Modes(&'a [(&'a [u8], &'a [u8], IndexingMode)]),
-    Head { prefix: &'a [(&'a [u8], &'a [u8])], headers: &'a HeaderMap, skip_host: bool },
+    Head { prefix: &'a [(&'a [u8], &'a [u8])], headers: &'a HeaderMap, skip_host: bool, skip_protocol: bool },
 }
 #[derive(Clone, Copy)]
 pub(crate) enum H2OutboundKind {

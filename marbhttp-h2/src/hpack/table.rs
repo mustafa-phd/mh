@@ -5,7 +5,7 @@ use crate::error::H2Error;
 use alloc::vec::Vec;
 use marbhttp_header_secure::{
     binary_http::{pack_prov, BinaryRequestHead, DynamicArena, FastReqCache, FieldBlock, FieldBlockInlineParts, ValidationProvenance, FIELD_BLOCK_INLINE_HDRS},
-    impl_default, Header as SpanHeader, SecureConfig, Span,
+    classify_known_header, impl_default, Header as SpanHeader, SecureConfig, Span,
 };
 
 #[inline]
@@ -263,13 +263,39 @@ impl HeaderBlockScratch {
     /// Populates a [`marbhttp_header_secure::HeaderMap`] with all non-pseudo regular headers in this scratch buffer, preserving HPACK Never-Indexed flags as sensitive entries.
     #[inline]
     pub fn populate_header_map(&self, map: &mut marbhttp_header_secure::HeaderMap) -> Result<(), H2Error> {
-        for (n, v, never_indexed) in self.iter_with_never_indexed() {
-            if !n.starts_with(b":") {
-                if never_indexed {
-                    map.append_sensitive(n, v)?;
-                } else {
-                    map.append(n, v)?;
-                }
+        let (hdrs, buf, prov) = (self.headers(), self.buffer(), self.validation_provenance());
+        let prevalidated = prov.valid_name & prov.valid_value;
+        let mut reg_start = 0usize;
+        while reg_start < hdrs.len() && hdrs[reg_start].name.as_slice(buf).starts_with(b":") {
+            reg_start += 1;
+        }
+        let reg = &hdrs[reg_start..];
+        if reg.is_empty() {
+            return Ok(());
+        }
+        if hdrs.len() <= 64 {
+            let reg_mask = if reg.len() == 64 { u64::MAX } else { ((1u64 << reg.len()) - 1) << reg_start };
+            if (prevalidated & reg_mask) == reg_mask {
+                map._extend_from_prevalidated_spans(buf, reg, |j| {
+                    let idx = reg_start + j;
+                    (classify_known_header(reg[j].name.as_slice(buf)), false, self.is_never_indexed(idx))
+                })?;
+                return Ok(());
+            }
+        }
+        for (i, h) in hdrs[reg_start..].iter().enumerate() {
+            let idx = reg_start + i;
+            let n = h.name.as_slice(buf);
+            if n.starts_with(b":") {
+                continue;
+            }
+            let (v, sens) = (h.value.as_slice(buf), self.is_never_indexed(idx));
+            if idx < 64 && ((prevalidated >> idx) & 1) != 0 {
+                map._push_prevalidated(n, v, classify_known_header(n), false, sens)?;
+            } else if sens {
+                map.append_sensitive(n, v)?;
+            } else {
+                map.append(n, v)?;
             }
         }
         Ok(())
@@ -343,7 +369,7 @@ impl HeaderBlockScratch {
 
     #[inline(always)]
     pub(crate) fn begin_h2c_inline(&mut self) -> bool {
-        if self.slow_dirty || self.static_len != 0 || !self.block.is_empty() || self.block.inline_parts_mut().is_none() {
+        if self.slow_dirty || self.static_len != 0 || !self.block.is_empty() {
             self.clear_cold();
         }
         let Some(parts) = self.block.inline_parts_mut() else { return false };

@@ -11,7 +11,7 @@ use crate::{
 };
 use alloc::{boxed::Box, vec::Vec};
 use marbhttp_header_secure::{
-    binary_http::{as_dyn_sink, expected_response_body_len, write_atomic},
+    binary_http::{as_dyn_sink, build_request_head_prefix, expected_response_body_len, format_status_bytes, response_head_prefix, write_atomic, RequestHeadPrefix},
     ByteSink,
 };
 
@@ -48,25 +48,8 @@ impl H2Connection {
     #[inline(never)]
     fn send_request_head_dyn(&mut self, head: &marbhttp_header_secure::RequestHead, scheme: &[u8], authority: Option<&[u8]>, end_stream: bool, out: &mut dyn ByteSink) -> Result<u32, H2Error> {
         ensure!(self.config.role == H2Role::Client, H2Error::ProtocolError);
-        let method = head.method();
-        let (mut pre, mut pn) = ([(&[][..], &[][..]); 4], 1usize);
-        pre[0] = (b":method", method);
-        if method == b"CONNECT" {
-            if let Some(a) = authority.or_else(|| head.headers().get(b"host")).or_else(|| (!head.target().is_empty()).then_some(head.target())) {
-                pre[pn] = (b":authority", a);
-                pn += 1;
-            }
-        } else {
-            pre[pn] = (b":scheme", scheme);
-            pn += 1;
-            if let Some(a) = authority.or_else(|| head.headers().get(b"host")) {
-                pre[pn] = (b":authority", a);
-                pn += 1;
-            }
-            pre[pn] = (b":path", head.target());
-            pn += 1;
-        }
-        self.send_request_inner(end_stream, out, OutboundHeaders::Head { prefix: &pre[..pn], headers: head.headers(), skip_host: authority.is_some() })
+        let pre: RequestHeadPrefix<'_> = build_request_head_prefix(head, scheme, authority, false);
+        self.send_request_inner(end_stream, out, OutboundHeaders::Head { prefix: pre.as_slice(), headers: head.headers(), skip_host: pre.skip_host, skip_protocol: pre.skip_protocol })
     }
 
     /// Encodes an RFC 8441 Extended `CONNECT` client request from explicit pseudo-headers and a [`marbhttp_header_secure::HeaderMap`] into `out`, returning the allocated odd stream ID.
@@ -82,7 +65,7 @@ impl H2Connection {
     ) -> Result<u32, H2Error> {
         ensure!(self.config.role == H2Role::Client, H2Error::ProtocolError);
         let pre = [(b":method".as_slice(), b"CONNECT".as_slice()), (b":protocol", protocol), (b":scheme", scheme), (b":authority", authority), (b":path", path)];
-        self.send_request_inner(end_stream, out, OutboundHeaders::Head { prefix: &pre, headers, skip_host: true })
+        self.send_request_inner(end_stream, out, OutboundHeaders::Head { prefix: &pre, headers, skip_host: true, skip_protocol: false })
     }
 
     /// Encodes a client request with per-header [`IndexingMode`] control into `out`.
@@ -152,9 +135,9 @@ impl H2Connection {
     fn send_response_head_dyn(&mut self, stream_id: u32, head: &marbhttp_header_secure::ResponseHead, end_stream: bool, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         ensure!(self.config.role == H2Role::Server, H2Error::ProtocolError);
         let st = head.status();
-        let sb = [b'0' + ((st / 100) as u8), b'0' + (((st / 10) % 10) as u8), b'0' + ((st % 10) as u8)];
-        let pre = [(b":status".as_slice(), sb.as_slice())];
-        let hdrs = OutboundHeaders::Head { prefix: &pre, headers: head.headers(), skip_host: false };
+        let sb = format_status_bytes(st);
+        let pre = response_head_prefix(&sb);
+        let hdrs = OutboundHeaders::Head { prefix: &pre, headers: head.headers(), skip_host: false, skip_protocol: false };
         if st < 200 {
             self.send_informational_response_inner(stream_id, out, hdrs)
         } else {
@@ -184,7 +167,7 @@ impl H2Connection {
     /// Encodes trailing `HEADERS` (`END_STREAM`) from a typed [`marbhttp_header_secure::HeaderMap`] into `out`, normalizing mixed-case header names to lowercase and preserving sensitive entries as HPACK never-indexed (`0x10`) literals while enforcing RFC 9113 trailer prohibitions.
     #[inline(always)]
     pub fn send_trailers_map(&mut self, stream_id: u32, headers: &marbhttp_header_secure::HeaderMap, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-        self.send_trailers_inner(stream_id, &mut as_dyn_sink(out), OutboundHeaders::Head { prefix: &[], headers, skip_host: false })
+        self.send_trailers_inner(stream_id, &mut as_dyn_sink(out), OutboundHeaders::Head { prefix: &[], headers, skip_host: false, skip_protocol: false })
     }
 
     /// Encodes a `PING` or `PING ACK` frame into `out`.
