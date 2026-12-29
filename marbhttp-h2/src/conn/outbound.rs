@@ -306,23 +306,17 @@ impl H2Connection {
     #[inline(never)]
     fn send_origin_dyn(&mut self, origins: &[&[u8]], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         ensure!(self.config.role == H2Role::Server, H2Error::ProtocolError);
-        let mut plen = 0usize;
-        for &o in origins {
-            ensure!(o.len() <= u16::MAX as usize, H2Error::FrameSizeError);
-            plen = plen.checked_add(2 + o.len()).ok_or(H2Error::FrameSizeError)?;
-        }
+        let plen = marbhttp_header_secure::origin::payload_len(origins).map_err(|_| H2Error::FrameSizeError)?;
         ensure!(plen <= self.remote_max_frame_size as usize, H2Error::FrameSizeError);
         out.reserve(FRAME_HEADER_LEN + plen);
         let mut hdr = [0u8; FRAME_HEADER_LEN];
         FrameHeader { length: plen as u32, frame_type: FrameType::Origin, flags: 0, stream_id: 0 }.encode(&mut hdr)?;
         write_atomic(out, |out| -> Result<(), H2Error> {
             out.try_extend_from_slice(&hdr)?;
-            for &o in origins {
-                out.try_extend_from_slice(&(o.len() as u16).to_be_bytes())?;
-                if !o.is_empty() {
-                    out.try_extend_from_slice(o)?;
-                }
-            }
+            marbhttp_header_secure::origin::encode_payload_into(origins, out).map_err(|e| match e {
+                marbhttp_header_secure::origin::OriginEncodeError::SinkOverflow => H2Error::from(marbhttp_header_secure::SinkOverflow),
+                _ => H2Error::FrameSizeError,
+            })?;
             Ok(())
         })
     }
@@ -458,6 +452,24 @@ impl H2Connection {
         }
     }
 
+    #[inline(always)]
+    fn restore_padding_rng(&mut self, saved_rng: Option<u64>) {
+        if let (Some(c), Some(r)) = (self.cold.as_deref_mut(), saved_rng) {
+            c.padding_rng_state = r;
+        }
+    }
+
+    #[inline(always)]
+    fn write_stack_headers_frame(&mut self, stream_id: u32, end_stream: bool, stack: &mut [u8], plen: usize, max_f: u32, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
+        if self.config.outbound_padding == H2PaddingPolicy::Disabled {
+            Self::write_single_headers_frame(stream_id, end_stream, &mut stack[..FRAME_HEADER_LEN + plen], out)
+        } else {
+            let saved_rng = self.cold.as_deref().map(|c| c.padding_rng_state);
+            let pad_len = self.header_pad_len(plen, 0, max_f);
+            write_header_frames(stream_id, end_stream, &stack[FRAME_HEADER_LEN..FRAME_HEADER_LEN + plen], max_f, pad_len, out).inspect_err(|_| self.restore_padding_rng(saved_rng))
+        }
+    }
+
     #[inline]
     fn validate_and_write_headers(
         &mut self, stream_id: u32, end_stream: bool, kind: H2OutboundKind, headers: OutboundHeaders<'_>, precond: OutboundPrecond, out: &mut dyn ByteSink,
@@ -465,6 +477,7 @@ impl H2Connection {
         let (max_f, max_list, sec_cfg) = (self.remote_max_frame_size, self.has_flag(F_HAS_REM_MAX_HDR_LIST).then_some(self.remote_max_header_list_size), self.config.header_security);
         let kind_tag = kind.tag();
         if !matches!(precond, OutboundPrecond::PushPromise { .. }) && matches!(headers, OutboundHeaders::Pairs(_) | OutboundHeaders::Head { .. }) && self.outbound.is_some() {
+            let mut stack = [0u8; 1024];
             if let Some(hit) = self.outbound.as_deref_mut().and_then(|ob| ob.hpack.try_find_cached_outbound(headers, kind_tag, max_list, &sec_cfg)) {
                 match hit {
                     crate::hpack::OutboundCacheMatch::Exact(meta) => {
@@ -479,15 +492,7 @@ impl H2Connection {
                             let saved_rng = self.cold.as_deref().map(|c| c.padding_rng_state);
                             let pad_len = self.header_pad_len(wlen, 0, max_f);
                             if let Some(wire) = self.outbound.as_deref().and_then(|ob| ob.hpack.mru_cached_outbound_wire()) {
-                                let w = match write_header_frames(stream_id, end_stream, wire, max_f, pad_len, out) {
-                                    Ok(w) => w,
-                                    Err(e) => {
-                                        if let (Some(c), Some(r)) = (self.cold.as_deref_mut(), saved_rng) {
-                                            c.padding_rng_state = r;
-                                        }
-                                        return Err(e);
-                                    }
-                                };
+                                let w = write_header_frames(stream_id, end_stream, wire, max_f, pad_len, out).inspect_err(|_| self.restore_padding_rng(saved_rng))?;
                                 self.mark_ping_strikes_reset();
                                 return Ok((meta, extra, w));
                             }
@@ -495,25 +500,10 @@ impl H2Connection {
                     }
                     crate::hpack::OutboundCacheMatch::VariedVal { rank, idx, meta } => {
                         let extra = self.check_outbound_precond(precond, meta)?;
-                        let mut stack = [0u8; 1024];
                         if let Some((plen, dyn_fp, path_fp)) = self.outbound.as_deref_mut().and_then(|ob| ob.hpack.try_splice_varied_outbound(rank, idx, headers, &mut stack[FRAME_HEADER_LEN..]))
                             && plen <= max_f as usize
                         {
-                            let w = if self.config.outbound_padding == H2PaddingPolicy::Disabled {
-                                Self::write_single_headers_frame(stream_id, end_stream, &mut stack[..FRAME_HEADER_LEN + plen], out)?
-                            } else {
-                                let saved_rng = self.cold.as_deref().map(|c| c.padding_rng_state);
-                                let pad_len = self.header_pad_len(plen, 0, max_f);
-                                match write_header_frames(stream_id, end_stream, &stack[FRAME_HEADER_LEN..FRAME_HEADER_LEN + plen], max_f, pad_len, out) {
-                                    Ok(w) => w,
-                                    Err(e) => {
-                                        if let (Some(c), Some(r)) = (self.cold.as_deref_mut(), saved_rng) {
-                                            c.padding_rng_state = r;
-                                        }
-                                        return Err(e);
-                                    }
-                                }
-                            };
+                            let w = self.write_stack_headers_frame(stream_id, end_stream, &mut stack, plen, max_f, out)?;
                             if let Some(ob) = self.outbound.as_deref_mut() {
                                 ob.hpack.commit_miss_fps(dyn_fp, path_fp);
                             }
@@ -525,27 +515,12 @@ impl H2Connection {
             }
             let mut val = H2OutboundValidator::new(kind, max_list, &sec_cfg);
             if let Some(ob) = self.outbound.as_ref() {
-                let mut stack = [0u8; 1024];
                 let mut wmeta = [(0u16, 0u16, 0u8); crate::hpack::ENC_SEC_HDR_MAX];
                 match ob.hpack.try_encode_warm_direct_validated(headers, &mut stack[FRAME_HEADER_LEN..], &mut wmeta, |n, v| val.push(n, v)) {
                     Ok(Ok((plen, dyn_fp, path_fp))) if plen <= max_f as usize => {
                         let meta = val.finish()?;
                         let extra = self.check_outbound_precond(precond, meta)?;
-                        let w = if self.config.outbound_padding == H2PaddingPolicy::Disabled {
-                            Self::write_single_headers_frame(stream_id, end_stream, &mut stack[..FRAME_HEADER_LEN + plen], out)?
-                        } else {
-                            let saved_rng = self.cold.as_deref().map(|c| c.padding_rng_state);
-                            let pad_len = self.header_pad_len(plen, 0, max_f);
-                            match write_header_frames(stream_id, end_stream, &stack[FRAME_HEADER_LEN..FRAME_HEADER_LEN + plen], max_f, pad_len, out) {
-                                Ok(w) => w,
-                                Err(e) => {
-                                    if let (Some(c), Some(r)) = (self.cold.as_deref_mut(), saved_rng) {
-                                        c.padding_rng_state = r;
-                                    }
-                                    return Err(e);
-                                }
-                            }
-                        };
+                        let w = self.write_stack_headers_frame(stream_id, end_stream, &mut stack, plen, max_f, out)?;
                         if let Some(ob) = self.outbound.as_deref_mut() {
                             ob.hpack.commit_miss_fps(dyn_fp, path_fp);
                             ob.hpack.maybe_cache_outbound(headers, &stack[FRAME_HEADER_LEN..FRAME_HEADER_LEN + plen], kind_tag, meta, &wmeta);
@@ -771,23 +746,21 @@ impl H2Connection {
             }
             Ok(())
         });
-        let written = match write_res {
-            Ok(w) => w,
-            Err(e) => {
-                if let (Some(c), Some(r)) = (self.cold.as_deref_mut(), saved_rng) {
-                    c.padding_rng_state = r;
-                }
-                return Err(e);
-            }
-        };
+        let written = write_res.inspect_err(|_| self.restore_padding_rng(saved_rng))?;
+        self.finish_data_write(slot, total_flow_len, total, end_stream);
+        Ok(written)
+    }
+
+    #[inline(always)]
+    fn finish_data_write(&mut self, slot: u32, flow_len: usize, body_len: usize, end_stream: bool) {
         self.mark_ping_strikes_reset();
-        if total_flow_len > 0 {
-            let flow = total_flow_len as i32;
+        if flow_len > 0 {
+            let flow = flow_len as i32;
             self.conn_send_window -= flow;
             let e = self.streams.get_slot_mut(slot);
             e.send_window -= flow;
-            if total > 0 {
-                e.advance_out_body(total);
+            if body_len > 0 {
+                e.advance_out_body(body_len);
             }
             let (u, dep, inc) = (e.priority.urgency.min(7) as usize, e.send_window <= 0, e.priority.incremental);
             if !end_stream {
@@ -802,7 +775,6 @@ impl H2Connection {
         if end_stream {
             self.close_stream_side_slot(slot, StreamState::HalfClosedRemote, StreamState::HalfClosedLocal);
         }
-        Ok(written)
     }
 
     #[inline(never)]
@@ -828,26 +800,7 @@ impl H2Connection {
             }
             Ok(())
         })?;
-        self.mark_ping_strikes_reset();
-        if total > 0 {
-            let len = total as i32;
-            self.conn_send_window -= len;
-            let e = self.streams.get_slot_mut(slot);
-            e.send_window -= len;
-            e.advance_out_body(total);
-            let (u, dep, inc) = (e.priority.urgency.min(7) as usize, e.send_window <= 0, e.priority.incremental);
-            if !end_stream {
-                let e = self.streams.get_slot(slot);
-                let (rw, rr) = (
-                    inc && (self.queues.is_lazy_u3() && self.streams.len() > 1 || e.links[QUEUE_WRITABLE].next != SLOT_NONE && e.is_linked(QUEUE_WRITABLE)),
-                    inc && e.links[QUEUE_READY].next != SLOT_NONE && e.is_linked(QUEUE_READY),
-                );
-                self.queues.on_data_sent_slot(&mut self.streams, slot, u, dep, rw, rr);
-            }
-        }
-        if end_stream {
-            self.close_stream_side_slot(slot, StreamState::HalfClosedRemote, StreamState::HalfClosedLocal);
-        }
+        self.finish_data_write(slot, total, total, end_stream);
         Ok(written)
     }
 

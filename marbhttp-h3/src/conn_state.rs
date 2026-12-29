@@ -735,107 +735,85 @@ impl InactiveLruCore {
     }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct PriorityTable(InactiveLruCore);
-impl Default for PriorityTable {
-    #[inline]
-    fn default() -> Self {
-        Self::with_seed(crate::default_hash_seed())
+pub(crate) trait PackedU16: Copy {
+    fn pack_u16(self) -> u16;
+    fn unpack_u16(raw: u16) -> Self;
+}
+
+impl PackedU16 for H3Priority {
+    #[inline(always)]
+    fn pack_u16(self) -> u16 {
+        (self.urgency as u16) | ((self.incremental as u16) << 8)
+    }
+    #[inline(always)]
+    fn unpack_u16(raw: u16) -> Self {
+        Self { urgency: (raw & 0xff) as u8, incremental: (raw >> 8) != 0 }
     }
 }
-impl PriorityTable {
-    #[inline]
-    pub(crate) const fn with_seed(seed: u64) -> Self {
-        Self(InactiveLruCore::with_seed(seed))
+
+impl PackedU16 for RequestMethod {
+    #[inline(always)]
+    fn pack_u16(self) -> u16 {
+        match self {
+            Self::Other => 0,
+            Self::Head => 1,
+            Self::Connect => 2,
+        }
     }
     #[inline(always)]
-    const fn pack(p: H3Priority) -> u16 {
-        (p.urgency as u16) | ((p.incremental as u16) << 8)
-    }
-    #[inline(always)]
-    const fn unpack(raw: u16) -> H3Priority {
-        H3Priority { urgency: (raw & 0xff) as u8, incremental: (raw >> 8) != 0 }
-    }
-    #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-    #[inline]
-    pub(crate) fn get_or(&self, id: u64, default: H3Priority) -> H3Priority {
-        self.0.get(id).map_or(default, Self::unpack)
-    }
-    #[inline]
-    pub(crate) fn mark_inactive(&mut self, id: u64) {
-        self.0.mark_inactive(id);
-    }
-    #[inline]
-    pub(crate) fn mark_active(&mut self, id: u64) {
-        self.0.mark_active(id);
-    }
-    #[inline]
-    pub(crate) fn remove(&mut self, id: u64) {
-        self.0.remove(id);
-    }
-    #[inline]
-    pub(crate) fn record(&mut self, id: u64, val: H3Priority, override_existing: bool, is_active: bool, cap: usize) {
-        self.0.record(id, Self::pack(val), override_existing, is_active, cap);
+    fn unpack_u16(raw: u16) -> Self {
+        match raw {
+            1 => Self::Head,
+            2 => Self::Connect,
+            _ => Self::Other,
+        }
     }
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct MethodTable(InactiveLruCore);
-impl Default for MethodTable {
+pub(crate) struct InactiveLruTable<T: PackedU16> {
+    core: InactiveLruCore,
+    _marker: core::marker::PhantomData<T>,
+}
+impl<T: PackedU16> Default for InactiveLruTable<T> {
     #[inline]
     fn default() -> Self {
         Self::with_seed(crate::default_hash_seed())
     }
 }
-impl MethodTable {
+impl<T: PackedU16> InactiveLruTable<T> {
     #[inline]
     pub(crate) const fn with_seed(seed: u64) -> Self {
-        Self(InactiveLruCore::with_seed(seed))
-    }
-    #[inline(always)]
-    const fn pack(m: RequestMethod) -> u16 {
-        match m {
-            RequestMethod::Other => 0,
-            RequestMethod::Head => 1,
-            RequestMethod::Connect => 2,
-        }
-    }
-    #[inline(always)]
-    const fn unpack(raw: u16) -> RequestMethod {
-        match raw {
-            1 => RequestMethod::Head,
-            2 => RequestMethod::Connect,
-            _ => RequestMethod::Other,
-        }
+        Self { core: InactiveLruCore::with_seed(seed), _marker: core::marker::PhantomData }
     }
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.core.is_empty()
     }
     #[inline]
-    pub(crate) fn get_or(&self, id: u64, default: RequestMethod) -> RequestMethod {
-        self.0.get(id).map_or(default, Self::unpack)
+    pub(crate) fn get_or(&self, id: u64, default: T) -> T {
+        self.core.get(id).map_or(default, T::unpack_u16)
     }
     #[inline]
     pub(crate) fn mark_inactive(&mut self, id: u64) {
-        self.0.mark_inactive(id);
+        self.core.mark_inactive(id);
     }
     #[inline]
     pub(crate) fn mark_active(&mut self, id: u64) {
-        self.0.mark_active(id);
+        self.core.mark_active(id);
     }
     #[inline]
     pub(crate) fn remove(&mut self, id: u64) {
-        self.0.remove(id);
+        self.core.remove(id);
     }
     #[inline]
-    pub(crate) fn record(&mut self, id: u64, val: RequestMethod, override_existing: bool, is_active: bool, cap: usize) {
-        self.0.record(id, Self::pack(val), override_existing, is_active, cap);
+    pub(crate) fn record(&mut self, id: u64, val: T, override_existing: bool, is_active: bool, cap: usize) {
+        self.core.record(id, val.pack_u16(), override_existing, is_active, cap);
     }
 }
+
+pub(crate) type PriorityTable = InactiveLruTable<H3Priority>;
+pub(crate) type MethodTable = InactiveLruTable<RequestMethod>;
 
 const FAST_STREAMS: usize = 32;
 const PROBE_LEN: usize = 4;

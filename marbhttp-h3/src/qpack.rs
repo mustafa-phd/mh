@@ -125,6 +125,15 @@ pub(crate) trait Lru4ArenaSlot: Copy {
     fn set_buf_off(&mut self, new_off: usize);
     fn set_aux_off(&mut self, new_off: usize);
 }
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ArenaSpan {
+    off: u32,
+    len: u16,
+    idx: u8,
+}
+impl ArenaSpan {
+    const EMPTY: Self = Self { off: 0, len: 0, idx: 0 };
+}
 #[derive(Clone, Debug)]
 pub(crate) struct Lru4SectionArena<S: Lru4ArenaSlot, A: Copy, const SETS: usize, const SLOTS: usize> {
     pub(crate) orders: [Lru4; SETS],
@@ -166,8 +175,8 @@ impl<S: Lru4ArenaSlot, A: Copy, const SETS: usize, const SLOTS: usize> Lru4Secti
     #[cold]
     #[inline(never)]
     pub(crate) fn compact_excluding(&mut self, victim: usize) {
-        let mut buf_spans = [(0u8, 0usize, 0usize); SLOTS];
-        let mut aux_spans = [(0u8, 0usize, 0usize); SLOTS];
+        let mut buf_spans = [ArenaSpan::EMPTY; SLOTS];
+        let mut aux_spans = [ArenaSpan::EMPTY; SLOTS];
         let mut live = 0usize;
         for (idx, s) in self.slots.iter_mut().enumerate() {
             if idx == victim || !s.is_live() {
@@ -176,17 +185,17 @@ impl<S: Lru4ArenaSlot, A: Copy, const SETS: usize, const SLOTS: usize> Lru4Secti
             }
             let (bo, bl) = s.buf_span();
             let (ao, al) = s.aux_span();
-            buf_spans[live] = (idx as u8, bo, bl);
-            aux_spans[live] = (idx as u8, ao, al);
+            buf_spans[live] = ArenaSpan { off: bo as u32, len: bl as u16, idx: idx as u8 };
+            aux_spans[live] = ArenaSpan { off: ao as u32, len: al as u16, idx: idx as u8 };
             live += 1;
         }
         compact_vec_in_place(&mut self.buf, &mut buf_spans[..live]);
         compact_vec_in_place(&mut self.aux, &mut aux_spans[..live]);
-        for &(idx, new_b0, _) in &buf_spans[..live] {
-            self.slots[idx as usize].set_buf_off(new_b0);
+        for sp in &buf_spans[..live] {
+            self.slots[sp.idx as usize].set_buf_off(sp.off as usize);
         }
-        for &(idx, new_a0, _) in &aux_spans[..live] {
-            self.slots[idx as usize].set_aux_off(new_a0);
+        for sp in &aux_spans[..live] {
+            self.slots[sp.idx as usize].set_aux_off(sp.off as usize);
         }
     }
     #[inline(always)]
@@ -1885,8 +1894,23 @@ struct DecNameSlot {
     wire: [u8; DEC_NAME_WIRE_MAX],
     dec: [u8; DEC_NAME_DEC_MAX],
 }
+trait DecSlotExtra: Copy {
+    const EMPTY: Self;
+}
+impl DecSlotExtra for () {
+    const EMPTY: Self = ();
+}
 #[derive(Clone, Copy, Debug)]
-struct DecSecSlot {
+struct DynDecExtra {
+    dyn_sig: u128,
+    ric: u64,
+}
+impl DecSlotExtra for DynDecExtra {
+    const EMPTY: Self = Self { dyn_sig: 0, ric: 0 };
+}
+type DecSecMeta = (usize, bool, bool, bool, u64, ValidationProvenance, u64, FastReqCache);
+#[derive(Clone, Copy, Debug)]
+struct DecSecSlot<E: DecSlotExtra = ()> {
     sig: u64,
     wire_off: u32,
     dec_off: u32,
@@ -1902,8 +1926,9 @@ struct DecSecSlot {
     prov_full: ValidationProvenance,
     never_indexed_mask: u64,
     req: FastReqCache,
+    extra: E,
 }
-impl DecSecSlot {
+impl<E: DecSlotExtra> DecSecSlot<E> {
     const EMPTY: Self = Self {
         sig: 0,
         wire_off: 0,
@@ -1920,16 +1945,17 @@ impl DecSecSlot {
         prov_full: QpackScratch::EMPTY_PROV,
         never_indexed_mask: 0,
         req: FastReqCache::EMPTY,
+        extra: E::EMPTY,
     };
 }
 #[cold]
 #[inline(never)]
-pub(crate) fn compact_vec_in_place<T: Copy>(buf: &mut Vec<T>, spans: &mut [(u8, usize, usize)]) {
+pub(crate) fn compact_vec_in_place<T: Copy>(buf: &mut Vec<T>, spans: &mut [ArenaSpan]) {
     let n = spans.len();
     for i in 1..n {
         let cur = spans[i];
         let mut j = i;
-        while j > 0 && spans[j - 1].1 > cur.1 {
+        while j > 0 && spans[j - 1].off > cur.off {
             spans[j] = spans[j - 1];
             j -= 1;
         }
@@ -1937,16 +1963,16 @@ pub(crate) fn compact_vec_in_place<T: Copy>(buf: &mut Vec<T>, spans: &mut [(u8, 
     }
     let mut write_pos = 0usize;
     for span in spans.iter_mut() {
-        let (off, len) = (span.1, span.2);
+        let (off, len) = (span.off as usize, span.len as usize);
         if off != write_pos {
             buf.copy_within(off..off + len, write_pos);
         }
-        span.1 = write_pos;
+        span.off = write_pos as u32;
         write_pos += len;
     }
     buf.truncate(write_pos);
 }
-impl Lru4ArenaSlot for DecSecSlot {
+impl<E: DecSlotExtra> Lru4ArenaSlot for DecSecSlot<E> {
     const EMPTY: Self = Self::EMPTY;
     #[inline(always)]
     fn is_live(&self) -> bool {
@@ -1973,6 +1999,38 @@ impl Lru4ArenaSlot for DecSecSlot {
     #[inline(always)]
     fn set_aux_off(&mut self, new_off: usize) {
         self.hdr_off = new_off as u16;
+    }
+}
+impl<E: DecSlotExtra, const SETS: usize, const SLOTS: usize> Lru4SectionArena<DecSecSlot<E>, SpanHeader, SETS, SLOTS> {
+    #[cold]
+    #[inline(never)]
+    fn write_dec_slot(&mut self, (set, victim): (usize, usize), sig: u64, extra: E, (wire, dec, hdrs): (&[u8], &[u8], &[SpanHeader]), meta: DecSecMeta) {
+        let (section_size, req_valid, has_capsule, inline_ok, prov, prov_full, never_indexed_mask, req) = meta;
+        let hdr_off = self.aux.len() as u16;
+        self.aux.extend_from_slice(hdrs);
+        let wire_off = self.buf.len() as u32;
+        self.buf.extend_from_slice(wire);
+        let dec_off = self.buf.len() as u32;
+        self.buf.extend_from_slice(dec);
+        self.slots[victim] = DecSecSlot {
+            sig,
+            wire_off,
+            dec_off,
+            hdr_off,
+            wire_len: wire.len() as u16,
+            dec_len: dec.len() as u16,
+            hdr_len: hdrs.len() as u8,
+            req_valid,
+            has_capsule,
+            inline_ok,
+            section_size: section_size.min(u32::MAX as usize) as u32,
+            prov,
+            prov_full,
+            never_indexed_mask,
+            req,
+            extra,
+        };
+        self.promote_victim(set);
     }
 }
 #[derive(Clone, Debug)]
@@ -2003,43 +2061,16 @@ impl DecSecCache {
     }
     #[cold]
     #[inline(never)]
-    fn store(
-        &mut self, sig: u64, body: &[u8], dec: &[u8], hdrs: &[SpanHeader],
-        (section_size, req_valid, has_capsule, inline_ok, prov, prov_full, never_indexed_mask, req): (usize, bool, bool, bool, u64, ValidationProvenance, u64, FastReqCache),
-    ) {
+    fn store(&mut self, sig: u64, body: &[u8], dec: &[u8], hdrs: &[SpanHeader], meta: DecSecMeta) {
         if body.len() < 8 || body.len() > DEC_SEC_WIRE_MAX || dec.len() > DEC_SEC_DEC_MAX || hdrs.is_empty() || hdrs.len() > DEC_SEC_HDR_MAX {
             return;
         }
-        let need_bytes = body.len() + dec.len();
         let set = Lru4SectionArena::<DecSecSlot, SpanHeader, DEC_SEC_SETS, SEC_CACHE_SLOTS>::set_of(sig);
         let victim = self.arena.victim_idx(set);
-        if !self.arena.ensure_space(victim, need_bytes, hdrs.len(), DEC_SEC_POOL_MAX, DEC_SEC_HDR_POOL_MAX) {
+        if !self.arena.ensure_space(victim, body.len() + dec.len(), hdrs.len(), DEC_SEC_POOL_MAX, DEC_SEC_HDR_POOL_MAX) {
             return;
         }
-        let hdr_off = self.arena.aux.len() as u16;
-        self.arena.aux.extend_from_slice(hdrs);
-        let wire_off = self.arena.buf.len() as u32;
-        self.arena.buf.extend_from_slice(body);
-        let dec_off = self.arena.buf.len() as u32;
-        self.arena.buf.extend_from_slice(dec);
-        self.arena.slots[victim] = DecSecSlot {
-            sig,
-            wire_off,
-            dec_off,
-            hdr_off,
-            wire_len: body.len() as u16,
-            dec_len: dec.len() as u16,
-            hdr_len: hdrs.len() as u8,
-            req_valid,
-            has_capsule,
-            inline_ok,
-            section_size: section_size.min(u32::MAX as usize) as u32,
-            prov,
-            prov_full,
-            never_indexed_mask,
-            req,
-        };
-        self.arena.promote_victim(set);
+        self.arena.write_dec_slot((set, victim), sig, (), (body, dec, hdrs), meta);
     }
 }
 #[cold]
@@ -2048,76 +2079,7 @@ pub(crate) fn boxed_array<T: Clone, const N: usize>(val: T) -> Box<[T; N]> {
     let boxed_slice: Box<[T]> = alloc::vec![val.clone(); N].into_boxed_slice();
     Box::<[T; N]>::try_from(boxed_slice).unwrap_or_else(|_| Box::new(core::array::from_fn(|_| val.clone())))
 }
-#[derive(Clone, Copy, Debug)]
-struct DynDecSlot {
-    dyn_sig: u128,
-    sig: u64,
-    ric: u64,
-    wire_off: u32,
-    dec_off: u32,
-    hdr_off: u16,
-    wire_len: u16,
-    dec_len: u16,
-    hdr_len: u8,
-    req_valid: bool,
-    has_capsule: bool,
-    inline_ok: bool,
-    section_size: u32,
-    prov: u64,
-    prov_full: ValidationProvenance,
-    never_indexed_mask: u64,
-    req: FastReqCache,
-}
-impl DynDecSlot {
-    const EMPTY: Self = Self {
-        dyn_sig: 0,
-        sig: 0,
-        ric: 0,
-        wire_off: 0,
-        dec_off: 0,
-        hdr_off: 0,
-        wire_len: INVALID_WIRE_LEN,
-        dec_len: 0,
-        hdr_len: 0,
-        req_valid: false,
-        has_capsule: false,
-        inline_ok: false,
-        section_size: 0,
-        prov: 0,
-        prov_full: QpackScratch::EMPTY_PROV,
-        never_indexed_mask: 0,
-        req: FastReqCache::EMPTY,
-    };
-}
-impl Lru4ArenaSlot for DynDecSlot {
-    const EMPTY: Self = Self::EMPTY;
-    #[inline(always)]
-    fn is_live(&self) -> bool {
-        self.wire_len != INVALID_WIRE_LEN
-    }
-    #[inline(always)]
-    fn invalidate(&mut self) {
-        self.wire_len = INVALID_WIRE_LEN;
-    }
-    #[inline(always)]
-    fn buf_span(&self) -> (usize, usize) {
-        (self.wire_off as usize, (self.wire_len as usize) + (self.dec_len as usize))
-    }
-    #[inline(always)]
-    fn aux_span(&self) -> (usize, usize) {
-        (self.hdr_off as usize, self.hdr_len as usize)
-    }
-    #[inline(always)]
-    fn set_buf_off(&mut self, new_off: usize) {
-        let wl = self.wire_len as u32;
-        self.wire_off = new_off as u32;
-        self.dec_off = (new_off as u32) + wl;
-    }
-    #[inline(always)]
-    fn set_aux_off(&mut self, new_off: usize) {
-        self.hdr_off = new_off as u16;
-    }
-}
+type DynDecSlot = DecSecSlot<DynDecExtra>;
 #[derive(Clone, Debug)]
 struct DynDecCache {
     arena: Lru4SectionArena<DynDecSlot, SpanHeader, DYN_DEC_SETS, DYN_DEC_SLOTS>,
@@ -2143,7 +2105,7 @@ impl DynDecCache {
                 continue;
             }
             let s = &self.arena.slots[idx];
-            if s.wire_len != INVALID_WIRE_LEN && (s.wire_len as usize) == blen && s.sig == wire_sig && s.dyn_sig == dyn_sig && max_size >= (s.section_size as usize) {
+            if s.wire_len != INVALID_WIRE_LEN && (s.wire_len as usize) == blen && s.sig == wire_sig && s.extra.dyn_sig == dyn_sig && max_size >= (s.section_size as usize) {
                 let w0 = s.wire_off as usize;
                 if eq_bytes_swar(&self.arena.buf[w0..w0 + blen], block) {
                     self.arena.promote(set, ord);
@@ -2155,10 +2117,7 @@ impl DynDecCache {
     }
     #[cold]
     #[inline(never)]
-    fn store(
-        &mut self, (wire_sig, dyn_sig, ric): (u64, u128, u64), block: &[u8], dec: &[u8], hdrs: &[SpanHeader],
-        (section_size, req_valid, has_capsule, inline_ok, prov, prov_full, never_indexed_mask, req): (usize, bool, bool, bool, u64, ValidationProvenance, u64, FastReqCache),
-    ) {
+    fn store(&mut self, (wire_sig, dyn_sig, ric): (u64, u128, u64), block: &[u8], dec: &[u8], hdrs: &[SpanHeader], meta: DecSecMeta) {
         if block.is_empty() || block.len() > DYN_DEC_WIRE_MAX || dec.len() > DYN_DEC_DEC_MAX || hdrs.is_empty() || hdrs.len() > DYN_DEC_HDR_MAX {
             return;
         }
@@ -2166,16 +2125,7 @@ impl DynDecCache {
         let set = Lru4SectionArena::<DynDecSlot, SpanHeader, DYN_DEC_SETS, DYN_DEC_SLOTS>::set_of(wire_sig);
         let victim = self.arena.victim_idx(set);
         let will_compact = self.arena.buf.len().saturating_add(need_bytes) > DYN_DEC_POOL_MAX || self.arena.aux.len().saturating_add(hdrs.len()) > DYN_DEC_HDR_POOL_MAX;
-        if !self.arena.ensure_space(victim, need_bytes, hdrs.len(), DYN_DEC_POOL_MAX, DYN_DEC_HDR_POOL_MAX) {
-            if will_compact {
-                for (i, s) in self.arena.slots.iter().enumerate() {
-                    if !s.is_live() {
-                        self.tags[i] = 0;
-                    }
-                }
-            }
-            return;
-        }
+        let ok = self.arena.ensure_space(victim, need_bytes, hdrs.len(), DYN_DEC_POOL_MAX, DYN_DEC_HDR_POOL_MAX);
         if will_compact {
             for (i, s) in self.arena.slots.iter().enumerate() {
                 if !s.is_live() {
@@ -2183,33 +2133,11 @@ impl DynDecCache {
                 }
             }
         }
-        let hdr_off = self.arena.aux.len() as u16;
-        self.arena.aux.extend_from_slice(hdrs);
-        let wire_off = self.arena.buf.len() as u32;
-        self.arena.buf.extend_from_slice(block);
-        let dec_off = self.arena.buf.len() as u32;
-        self.arena.buf.extend_from_slice(dec);
-        self.arena.slots[victim] = DynDecSlot {
-            dyn_sig,
-            sig: wire_sig,
-            ric,
-            wire_off,
-            dec_off,
-            hdr_off,
-            wire_len: block.len() as u16,
-            dec_len: dec.len() as u16,
-            hdr_len: hdrs.len() as u8,
-            req_valid,
-            has_capsule,
-            inline_ok,
-            section_size: section_size.min(u32::MAX as usize) as u32,
-            prov,
-            prov_full,
-            never_indexed_mask,
-            req,
-        };
+        if !ok {
+            return;
+        }
+        self.arena.write_dec_slot((set, victim), wire_sig, DynDecExtra { dyn_sig, ric }, (block, dec, hdrs), meta);
         self.tags[victim] = (wire_sig as u16) | 1;
-        self.arena.promote_victim(set);
     }
 }
 #[derive(Clone, Debug)]
@@ -2986,7 +2914,7 @@ impl QpackDecoder {
             scratch.sync_block_prov();
             scratch.set_fast_meta(0, 0, sec.hdr_len, sec.req_valid, sec.has_capsule);
             scratch.inline_ni_mask = sec.never_indexed_mask;
-            return Some(sec.ric);
+            return Some(sec.extra.ric);
         }
         Self::restore_general_section(
             &dyn_cache.arena.buf[d0..d0 + dl],
@@ -2995,7 +2923,7 @@ impl QpackDecoder {
             None,
             scratch,
         );
-        Some(sec.ric)
+        Some(sec.extra.ric)
     }
     #[inline(always)]
     fn copy_sec_slot_to_parts(parts: &mut FieldBlockInlineParts<'_>, fast: &mut FastCacheMeta, (dec, headers, prov, req): (&[u8], &[SpanHeader], u64, FastReqCache)) {

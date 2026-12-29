@@ -568,36 +568,27 @@ pub mod frame {
     impl core::iter::FusedIterator for H3OriginIter<'_> {}
     #[inline(never)]
     fn encode_h3_origin_dyn(origins: &[&[u8]], out: &mut dyn ByteSink) -> Result<usize, H3Error> {
-        let mut plen = 0u64;
-        for &o in origins {
-            plen = plen.checked_add(2 + u16::try_from(o.len()).map_err(|_| H3Error::FrameError)? as u64).ok_or(H3Error::FrameTooLarge)?;
-        }
+        let plen = marbhttp_header_secure::origin::payload_len(origins).map_err(|e| match e {
+            marbhttp_header_secure::origin::OriginEncodeError::OriginTooLong => H3Error::FrameError,
+            _ => H3Error::FrameTooLarge,
+        })?;
         let mut hdr = [0u8; 16];
         let mut hdr_sink = marbhttp_header_secure::SliceSink::new(&mut hdr);
-        let hlen = H3FrameHeader { frame_type: H3FrameType::Origin, length: plen }.encode(&mut hdr_sink)?;
-        let total = usize::try_from(plen).ok().and_then(|p| hlen.checked_add(p)).ok_or(H3Error::FrameTooLarge)?;
+        let hlen = H3FrameHeader { frame_type: H3FrameType::Origin, length: plen as u64 }.encode(&mut hdr_sink)?;
+        let total = hlen.checked_add(plen).ok_or(H3Error::FrameTooLarge)?;
         out.reserve(total);
         if let Some(dst) = out.try_claim_slice(total) {
             dst[..hlen].copy_from_slice(&hdr[..hlen]);
-            let mut off = hlen;
-            for &o in origins {
-                dst[off..off + 2].copy_from_slice(&(o.len() as u16).to_be_bytes());
-                off += 2;
-                if !o.is_empty() {
-                    dst[off..off + o.len()].copy_from_slice(o);
-                    off += o.len();
-                }
-            }
+            marbhttp_header_secure::origin::write_payload_into_slice(origins, &mut dst[hlen..]);
             return Ok(total);
         }
         crate::write_atomic(out, |out| {
             out.try_extend_from_slice(&hdr[..hlen])?;
-            for &o in origins {
-                out.try_extend_from_slice(&(o.len() as u16).to_be_bytes())?;
-                if !o.is_empty() {
-                    out.try_extend_from_slice(o)?;
-                }
-            }
+            marbhttp_header_secure::origin::encode_payload_into(origins, out).map_err(|e| match e {
+                marbhttp_header_secure::origin::OriginEncodeError::SinkOverflow => H3Error::from(marbhttp_header_secure::SinkOverflow),
+                marbhttp_header_secure::origin::OriginEncodeError::OriginTooLong => H3Error::FrameError,
+                marbhttp_header_secure::origin::OriginEncodeError::PayloadOverflow => H3Error::FrameTooLarge,
+            })?;
             Ok(())
         })
     }

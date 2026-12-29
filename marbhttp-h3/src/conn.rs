@@ -2587,9 +2587,7 @@ impl H3Connection {
                 if end > lower_buf.len() {
                     return self.encode_header_map_slow(stream_id, prefix, headers, (skip_host, skip_protocol, body_len, fin), out, encoder_stream_out);
                 }
-                for (dst, &b) in lower_buf[lower_len..end].iter_mut().zip(name.iter()) {
-                    *dst = b.to_ascii_lowercase();
-                }
+                crate::qpack_enc::copy_lower_ascii_swar(&mut lower_buf[lower_len..end], name);
                 lower_spans[n] = (lower_len as u16, end as u16);
                 lower_len = end;
                 stack_pairs[n] = (&[], value);
@@ -2634,34 +2632,36 @@ impl H3Connection {
         let track_prio = self.config.role == H3Role::Server && (stream_id & 0x03) == 0;
         let (is_client_req, _, _) = self.prepare_outbound_ctx(stream_id, false, track_prio)?;
         let all_lower = headers._all_custom_names_lowercase();
+        let mut lower_arena = Vec::<u8>::new();
+        let mut lower_patch = Vec::<(usize, usize, usize)>::new();
+        let mut modes: Vec<(&[u8], &[u8], IndexingMode)> = Vec::with_capacity(prefix.len().saturating_add(headers.len()));
         let checked = self.check_outbound_headers_stream(stream_id, (false, is_client_req, self.peer_settings.enable_connect_protocol, self.peer_enable_webtransport(), track_prio), |emit| {
-            let mut lower_stack = [0u8; 256];
-            let mut lower_heap = Vec::new();
             for &(k, v) in prefix {
                 emit(k, v);
+                modes.push((k, v, IndexingMode::Indexed));
             }
-            for (name, value, known, _) in headers._iter_outbound() {
+            for (name, value, known, sensitive) in headers._iter_outbound() {
                 if should_skip_header_map_entry(skip_host, skip_protocol, name, known) {
                     continue;
                 }
-                let n: &[u8] = if known.is_none() && !all_lower && has_ascii_upper(name) {
-                    if name.len() <= lower_stack.len() {
-                        for (dst, &b) in lower_stack[..name.len()].iter_mut().zip(name.iter()) {
-                            *dst = b.to_ascii_lowercase();
-                        }
-                        &lower_stack[..name.len()]
-                    } else {
-                        lower_heap.clear();
-                        lower_heap.extend(name.iter().map(u8::to_ascii_lowercase));
-                        &lower_heap
-                    }
+                let mode = if sensitive { IndexingMode::NeverIndexed } else { IndexingMode::Indexed };
+                if known.is_none() && !all_lower && has_ascii_upper(name) {
+                    let start = lower_arena.len();
+                    lower_arena.resize(start + name.len(), 0);
+                    crate::qpack_enc::copy_lower_ascii_swar(&mut lower_arena[start..], name);
+                    emit(&lower_arena[start..start + name.len()], value);
+                    lower_patch.push((modes.len(), start, name.len()));
+                    modes.push((&[], value, mode));
                 } else {
-                    name
-                };
-                emit(n, value);
+                    emit(name, value);
+                    modes.push((name, value, mode));
+                }
             }
         })?;
-        self.finish_outbound_headers(stream_id, checked, (false, body_len, fin), |enc| enc.encode_header_map_heap_cold((Some(stream_id), true), prefix, headers, (skip_host, skip_protocol), out, encoder_stream_out))
+        for (idx, start, len) in lower_patch {
+            modes[idx].0 = &lower_arena[start..start + len];
+        }
+        self.finish_outbound_headers(stream_id, checked, (false, body_len, fin), |enc| enc.encode_framed_headers_with_modes(stream_id, &modes, out, encoder_stream_out))
     }
     #[doc = "Encodes a client request `HEADERS` frame from a [`marbhttp_header_secure::RequestHead`] into any [`ByteSink`] (client role only)."]
     #[inline(always)]
