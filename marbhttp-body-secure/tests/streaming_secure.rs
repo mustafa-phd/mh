@@ -129,22 +129,17 @@ fn body_timeout_guard_and_timeout_body_no_std_and_clock_reads() {
         }
     }
     let base_blk = BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_secs(5))).with_total_deadline(Some(Duration::from_secs(10))).with_min_bytes_per_sec(0);
-    // 1. Slowloris idle timeout while inner.next_frame() blocks before returning Data
-    let clk_idle = CountingClock::new(0);
-    let mut tb_idle = TimeoutBody::new(BlockingBody::<&'static str> { clk: &clk_idle, delay: Duration::from_secs(6), outcome: Some(Ok(Some(BodyFrame::Data(b"late")))) }, base_blk, &clk_idle);
-    assert_eq!(tb_idle.next_frame(), Err(TimeoutBodyError::Timeout(BodyTimeoutError::IdleTimeout)));
-    assert_eq!((tb_idle.is_end_stream(), tb_idle.next_frame()), (true, Err(TimeoutBodyError::Timeout(BodyTimeoutError::IdleTimeout))));
-    // 2. Total deadline exceeded while inner.next_frame() blocks before returning EOF (Ok(None))
-    let clk_tot = CountingClock::new(0);
-    let mut tb_tot = TimeoutBody::new(BlockingBody::<&'static str> { clk: &clk_tot, delay: Duration::from_secs(11), outcome: Some(Ok(None)) }, base_blk.with_idle_timeout(None), &clk_tot);
-    assert_eq!(tb_tot.next_frame(), Err(TimeoutBodyError::Timeout(BodyTimeoutError::TotalDeadlineExceeded)));
-    assert_eq!((tb_tot.is_end_stream(), tb_tot.next_frame()), (true, Err(TimeoutBodyError::Timeout(BodyTimeoutError::TotalDeadlineExceeded))));
-    // 3. Throughput violation while inner.next_frame() blocks before returning Err
-    let clk_tp = CountingClock::new(0);
     let tp_cfg = BodyTimeoutConfig::new().with_idle_timeout(None).with_total_deadline(None).with_min_bytes_per_sec(1024).with_throughput_grace(Duration::from_secs(1));
-    let mut tb_tp = TimeoutBody::new(BlockingBody { clk: &clk_tp, delay: Duration::from_secs(3), outcome: Some(Err("transient")) }, tp_cfg, &clk_tp);
-    assert_eq!(tb_tp.next_frame(), Err(TimeoutBodyError::Timeout(BodyTimeoutError::ThroughputTooLow)));
-    assert_eq!(tb_tp.next_frame(), Err(TimeoutBodyError::Timeout(BodyTimeoutError::ThroughputTooLow)));
+    for (cfg, delay, outcome, expected) in [
+        (base_blk, 6, Ok(Some(BodyFrame::Data(b"late".as_slice()))), BodyTimeoutError::IdleTimeout),
+        (base_blk.with_idle_timeout(None), 11, Ok(None), BodyTimeoutError::TotalDeadlineExceeded),
+        (tp_cfg, 3, Err("transient"), BodyTimeoutError::ThroughputTooLow),
+    ] {
+        let clk = CountingClock::new(0);
+        let mut tb = TimeoutBody::new(BlockingBody { clk: &clk, delay: Duration::from_secs(delay), outcome: Some(outcome) }, cfg, &clk);
+        assert_eq!(tb.next_frame(), Err(TimeoutBodyError::Timeout(expected)));
+        assert_eq!((tb.is_end_stream(), tb.next_frame()), (true, Err(TimeoutBodyError::Timeout(expected))));
+    }
 
     let mut gd = BodyTimeoutGuard::new(disabled);
     assert!(gd.check(Duration::from_secs(100)).is_ok() && gd.record_progress(10, Duration::from_secs(200)).is_ok() && gd.bytes_received() == 10);
@@ -290,21 +285,20 @@ mod std_secure_tests {
 
         let cfg = SecureDecompressionConfig::new();
         assert_eq!(cfg.max_zstd_window_bytes, DEFAULT_MAX_ZSTD_WINDOW_BYTES);
-        let read_ok = |mut r: Box<dyn Read>| {
+        fn read_ok(mut r: impl Read) -> Vec<u8> {
             let mut out = Vec::new();
             r.read_to_end(&mut out).unwrap();
             out
-        };
-        let check_err = |mut r: Box<dyn Read>, exp: CodecError| {
-            let err = r.read_to_end(&mut Vec::new()).unwrap_err();
-            super::io_err::assert_io_err(&err, ErrorKind::InvalidData, &exp);
-        };
+        }
+        fn check_err(mut r: impl Read, exp: CodecError) {
+            super::io_err::assert_io_err(&r.read_to_end(&mut Vec::new()).unwrap_err(), ErrorKind::InvalidData, &exp);
+        }
 
         let plain = b"SecureDecompressionConfig zstd streaming payload! ".repeat(12);
         let (zstd_1k, zstd_4k) = (zstd_raw_frame(&plain, 0x00), zstd_raw_frame(&plain, 2 << 3));
 
-        assert_eq!(read_ok(Box::new(cfg.zstd_reader(Cursor::new(&zstd_1k)))), plain);
-        assert_eq!(read_ok(Box::new(cfg.reader_for_encoding(Cursor::new(&zstd_1k), b"zstd").unwrap())), plain);
+        assert_eq!(read_ok(cfg.zstd_reader(Cursor::new(&zstd_1k))), plain);
+        assert_eq!(read_ok(cfg.reader_for_encoding(Cursor::new(&zstd_1k), b"zstd").unwrap()), plain);
         assert_eq!(super::body_drain::drain_body_data(cfg.body_for_encoding(Full::new(zstd_1k.as_slice()), b"ZSTD").unwrap()).unwrap(), plain);
 
         // Stacked "zstd, gzip" via reader_for_encoding
@@ -312,13 +306,13 @@ mod std_secure_tests {
         let p = GzipEncoder::new().process(&zstd_1k, &mut stacked_wire, true).unwrap();
         assert!(p.finished);
         stacked_wire.truncate(p.produced);
-        assert_eq!(read_ok(Box::new(cfg.reader_for_encoding(Cursor::new(&stacked_wire), b"zstd, gzip").unwrap())), plain);
+        assert_eq!(read_ok(cfg.reader_for_encoding(Cursor::new(&stacked_wire), b"zstd, gzip").unwrap()), plain);
 
         // Window bound enforcement propagated to zstd_reader, decoder_for_encoding, body_for_encoding, and reader_for_encoding!
         let tight_win = SecureDecompressionConfig::new().with_max_zstd_window_bytes(2048);
         assert_eq!(tight_win.max_zstd_window_bytes, 2048);
-        check_err(Box::new(tight_win.zstd_reader(Cursor::new(&zstd_4k))), CodecError::DecompressedTooLarge);
-        check_err(Box::new(tight_win.reader_for_encoding(Cursor::new(&zstd_4k), b"zstd").unwrap()), CodecError::DecompressedTooLarge);
+        check_err(tight_win.zstd_reader(Cursor::new(&zstd_4k)), CodecError::DecompressedTooLarge);
+        check_err(tight_win.reader_for_encoding(Cursor::new(&zstd_4k), b"zstd").unwrap(), CodecError::DecompressedTooLarge);
         assert_eq!(tight_win.decoder_for_encoding(b"zstd").unwrap().process(&zstd_4k, &mut [0u8; 64], true), Err(CodecError::DecompressedTooLarge));
         assert_eq!(super::body_drain::drain_body_data(tight_win.body_for_encoding(Full::new(zstd_4k.as_slice()), b"zstd").unwrap()), Err(CodecError::DecompressedTooLarge));
 
@@ -329,6 +323,6 @@ mod std_secure_tests {
         for _ in 0..3 {
             assert_eq!(bomb_reader.read(&mut [0u8; 32]).unwrap_err().kind(), ErrorKind::InvalidData);
         }
-        check_err(Box::new(cfg.reader_for_encoding(Cursor::new(&bomb), b"zstd").unwrap()), CodecError::ExpansionRatioExceeded);
+        check_err(cfg.reader_for_encoding(Cursor::new(&bomb), b"zstd").unwrap(), CodecError::ExpansionRatioExceeded);
     }
 }

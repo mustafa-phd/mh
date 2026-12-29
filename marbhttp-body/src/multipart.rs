@@ -1754,24 +1754,9 @@ pub fn parse_content_disposition(value: &[u8]) -> Result<ContentDisposition<'_>,
     let (disposition_type, name, filename, _, filename_ext) = _parse_disposition_raw_strict(value).map_err(|_| ME::InvalidContentDisposition)?;
     Ok(ContentDisposition { disposition_type, name, filename, filename_ext })
 }
-#[inline]
-fn scan_clean_quoted(s: &[u8]) -> usize {
-    let mut i = 0;
-    while i + 8 <= s.len() {
-        let w = u64::from_ne_bytes([s[i], s[i + 1], s[i + 2], s[i + 3], s[i + 4], s[i + 5], s[i + 6], s[i + 7]]);
-        if ((w.wrapping_sub(0x2020_2020_2020_2020) & !w & 0x8080_8080_8080_8080) | word_has_mask(w, 0x7F) | word_has_mask(w, b'"') | word_has_mask(w, b'\\')) != 0 {
-            break;
-        }
-        i += 8;
-    }
-    while i < s.len() && (is_safe_q(s[i]) || s[i] >= 0x80) {
-        i += 1;
-    }
-    i
-}
 #[inline(always)]
 fn is_safe_quoted_param(s: &[u8]) -> bool {
-    scan_clean_quoted(s) == s.len()
+    scan_param_clean_swar(s) == s.len()
 }
 #[inline(always)]
 const fn is_val_ctl_free_const(s: &[u8]) -> bool {
@@ -1801,7 +1786,7 @@ const fn escaped_quoted_len(s: &[u8]) -> Option<usize> {
 fn push_escaped_quoted(s: &[u8], b: &mut BatchSink<'_>) -> Result<(), ME> {
     let mut i = 0;
     while i < s.len() {
-        let run = scan_clean_quoted(&s[i..]);
+        let run = scan_param_clean_swar(&s[i..]);
         if run > 0 {
             b.push(&s[i..i + run])?;
             i += run;

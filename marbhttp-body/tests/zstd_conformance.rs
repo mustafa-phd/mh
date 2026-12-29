@@ -16,6 +16,9 @@ fn zstd_content_encoding_and_defaults_no_std() {
 }
 
 #[cfg(feature = "alloc")]
+#[path = "common/body_drain.rs"]
+mod body_drain;
+#[cfg(feature = "alloc")]
 #[path = "common/codec_driver.rs"]
 mod codec_driver;
 
@@ -24,10 +27,24 @@ mod alloc_zstd_tests {
     use alloc::vec;
     use alloc::vec::Vec;
 
-    use marbhttp_body::body::{Body, BodyFrame, Full};
+    use marbhttp_body::body::Full;
     use marbhttp_body::codec::{parse_content_encoding, BoundedDecoder, CodecBody, CodecError, ContentEncoding, ContentEncodingDecoder, DecompressionGuardConfig, GzipEncoder, StreamCodec, ZstdDecoder};
 
+    use super::body_drain::drain_body_data;
     use super::codec_driver::{codec_all, run_codec_chunked};
+
+    fn rle_seq_block(lits: &[u8], ll_sym: u8, of_sym: u8, of_extra: u32, ml_sym: u8) -> Vec<u8> {
+        let mut blk = Vec::with_capacity(lits.len() + 10);
+        blk.push((lits.len() as u8) << 3); // Raw literals
+        blk.extend_from_slice(lits);
+        blk.extend_from_slice(&[1, 0x54, ll_sym, of_sym, ml_sym]); // 1 seq; RLE, RLE, RLE
+        let mut bw = RevBitWriter::new();
+        if of_sym > 0 {
+            bw.push_bits(of_extra, of_sym);
+        }
+        blk.extend_from_slice(&bw.finish());
+        blk
+    }
 
     const ZSTD_MAGIC: [u8; 4] = 0xFD2F_B528u32.to_le_bytes();
 
@@ -464,28 +481,11 @@ mod alloc_zstd_tests {
         // Block 4 (Compressed, RLE tables): ll=0, OF=0 (offset_val=1 -> rep[1]=1 -> 'a'), ml=3 -> rep becomes [1,4,8].
         // Block 5 (Compressed, RLE tables): ll=0, OF=1 (extra=0 -> offset_val=2 -> rep[2]=8), ml=3 -> rep becomes [8,1,4].
         // Block 6 (Compressed, RLE tables): ll=0, OF=1 (extra=1 -> offset_val=3 -> rep[0]-1=7), ml=3 -> rep becomes [7,8,1].
-        let mk_rle_seq_block = |lits: &[u8], ll_sym: u8, of_sym: u8, of_extra: u32, ml_sym: u8| -> Vec<u8> {
-            let mut blk = Vec::new();
-            blk.push((lits.len() as u8) << 3); // Raw literals
-            blk.extend_from_slice(lits);
-            blk.push(1); // 1 sequence
-            blk.push(0x54); // RLE, RLE, RLE
-            blk.push(ll_sym);
-            blk.push(of_sym);
-            blk.push(ml_sym);
-            let mut bw = RevBitWriter::new();
-            if of_sym > 0 {
-                bw.push_bits(of_extra, of_sym);
-            }
-            blk.extend_from_slice(&bw.finish());
-            blk
-        };
-
-        let b2 = mk_rle_seq_block(b"a", 1, 0, 0, 0); // ll=1, off=1, ml=3 -> "aaaa"
-        let b3 = mk_rle_seq_block(b"b", 1, 1, 0, 0); // ll=1, off=4 (copies "aaa"), ml=3 -> "baaa"
-        let b4 = mk_rle_seq_block(b"", 0, 0, 0, 0); // ll=0, off=rep[1]=1 (copies "aaa"), ml=3 -> "aaa"
-        let b5 = mk_rle_seq_block(b"", 0, 1, 0, 0); // ll=0, off=rep[2]=8 (from "0123456789aaaabaaaaaa", 8 back is 'a','b','a'), ml=3 -> "aba"
-        let b6 = mk_rle_seq_block(b"", 0, 1, 1, 0); // ll=0, off=rep[0]-1=7 (7 back is 'a','a','a'), ml=3 -> "aaa"
+        let b2 = rle_seq_block(b"a", 1, 0, 0, 0); // ll=1, off=1, ml=3 -> "aaaa"
+        let b3 = rle_seq_block(b"b", 1, 1, 0, 0); // ll=1, off=4 (copies "aaa"), ml=3 -> "baaa"
+        let b4 = rle_seq_block(b"", 0, 0, 0, 0); // ll=0, off=rep[1]=1 (copies "aaa"), ml=3 -> "aaa"
+        let b5 = rle_seq_block(b"", 0, 1, 0, 0); // ll=0, off=rep[2]=8 (from "0123456789aaaabaaaaaa", 8 back is 'a','b','a'), ml=3 -> "aba"
+        let b6 = rle_seq_block(b"", 0, 1, 1, 0); // ll=0, off=rep[0]-1=7 (7 back is 'a','a','a'), ml=3 -> "aaa"
 
         // Also test FSE-compressed sequence tables (mode = 0xAA: FSE, FSE, FSE) with -1 and 0 probs!
         // LL probs: [31, 0, 0, 0, -1] (accuracy_log = 5, table_size = 32; sym 0 has prob 31, sym 4 has prob -1 at index 31)
@@ -656,17 +656,7 @@ mod alloc_zstd_tests {
             expected.extend_from_slice(&blk);
         }
         // Compressed block: 0 literals, 1 sequence copying 16 bytes from offset 1024 (offset_val = 1027 = 1024 + 3 -> OF=10, extra=3).
-        let mut cblk = vec![
-            0x00, // Raw literals, len=0
-            1,    // 1 sequence
-            0x54, // RLE, RLE, RLE
-            0,    // LL=0
-            10,   // OF=10 (2^10 = 1024, 10 extra bits)
-            13,   // ML=13 -> ml=16
-        ];
-        let mut bw = RevBitWriter::new();
-        bw.push_bits(3, 10); // offset_val = 1024 + 3 = 1027 -> actual_offset = 1024
-        cblk.extend_from_slice(&bw.finish());
+        let cblk = rle_seq_block(b"", 0, 10, 3, 13);
         push_block_header(&mut frame, true, 2, cblk.len());
         frame.extend_from_slice(&cblk);
         let tail_start = expected.len() - 1024;
@@ -680,10 +670,7 @@ mod alloc_zstd_tests {
 
         // Now reference offset 1025 (> 1024 window_size) -> must be rejected with InvalidData.
         let mut bad = frame[..frame.len() - cblk.len() - 7].to_vec();
-        let mut bad_cblk = vec![0x00, 1, 0x54, 0, 10, 13];
-        let mut bbw = RevBitWriter::new();
-        bbw.push_bits(4, 10); // offset_val = 1028 -> actual_offset = 1025 > 1024!
-        bad_cblk.extend_from_slice(&bbw.finish());
+        let bad_cblk = rle_seq_block(b"", 0, 10, 4, 13); // offset_val = 1028 -> actual_offset = 1025 > 1024
         push_block_header(&mut bad, true, 2, bad_cblk.len());
         bad.extend_from_slice(&bad_cblk);
         bad.extend_from_slice(&[0; 4]);
@@ -692,40 +679,27 @@ mod alloc_zstd_tests {
 
     #[test]
     fn prealloc_window_rejection_dict_rejection_checksum_trailing_eof_and_latching() {
-        // 1. Oversized Window_Size (exponent 14 -> 16 MiB > default 8 MiB) rejected BEFORE allocation.
-        let mut big_win = Vec::new();
-        big_win.extend_from_slice(&ZSTD_MAGIC);
-        big_win.push(0x00); // single_segment=0
-        big_win.push(14 << 3); // 1 << (10 + 14) = 16 MiB
+        // 1. Oversized Window_Size (exponent 14 -> 16 MiB > default 8 MiB) rejected BEFORE allocation + latched until reset().
+        let big_win = [ZSTD_MAGIC.as_slice(), &[0x00, 14 << 3]].concat();
         let mut dec = ZstdDecoder::new();
         assert_eq!(dec.process(&big_win, &mut [0u8; 64], true), Err(CodecError::DecompressedTooLarge));
-        // Latched until reset()
         assert_eq!(dec.process(&frame_raw(b"ok", true, false, 0), &mut [0u8; 64], true), Err(CodecError::DecompressedTooLarge));
         dec.reset();
         assert_eq!(codec_all(dec, &frame_raw(b"ok", true, false, 0)).unwrap(), b"ok");
 
-        // 2. Oversized single-segment Frame_Content_Size (e.g. 1 GiB) rejected BEFORE allocation.
-        let mut big_fcs = Vec::new();
-        big_fcs.extend_from_slice(&ZSTD_MAGIC);
-        big_fcs.push(0x20 | (2 << 6)); // single_segment=1, fcs_flag=2 (4-byte FCS)
-        big_fcs.extend_from_slice(&(1u32 << 30).to_le_bytes());
+        // 2-4. Oversized single-segment FCS, external dict (1..=3), reserved bit, and unused bit rejected pre-alloc.
+        let big_fcs = [ZSTD_MAGIC.as_slice(), &[0x20 | (2 << 6)], &(1u32 << 30).to_le_bytes()].concat();
         assert_eq!(ZstdDecoder::with_max_window_bytes(4096).process(&big_fcs, &mut [0u8; 64], true), Err(CodecError::DecompressedTooLarge));
-
-        // 3. External dictionary (Dictionary_ID_Flag != 0) rejected with UnsupportedMethod before allocation.
-        for dict_flag in 1..=3u8 {
-            let mut dict_frame = Vec::new();
-            dict_frame.extend_from_slice(&ZSTD_MAGIC);
-            dict_frame.push(dict_flag);
-            assert_eq!(ZstdDecoder::new().process(&dict_frame, &mut [0u8; 64], true), Err(CodecError::UnsupportedMethod));
+        for (fhd, expected_err) in [
+            (1u8, CodecError::UnsupportedMethod),
+            (2, CodecError::UnsupportedMethod),
+            (3, CodecError::UnsupportedMethod),
+            (0x08, CodecError::UnsupportedMethod), // reserved bit
+            (0x10, CodecError::InvalidData),       // unused bit
+        ] {
+            let hdr = [ZSTD_MAGIC.as_slice(), &[fhd]].concat();
+            assert_eq!(ZstdDecoder::new().process(&hdr, &mut [0u8; 64], true), Err(expected_err));
         }
-
-        // 4. Reserved bit -> UnsupportedMethod; Unused bit -> InvalidData.
-        let mut res_frame = ZSTD_MAGIC.to_vec();
-        res_frame.push(0x08);
-        assert_eq!(ZstdDecoder::new().process(&res_frame, &mut [0u8; 64], true), Err(CodecError::UnsupportedMethod));
-        let mut unused_frame = ZSTD_MAGIC.to_vec();
-        unused_frame.push(0x10);
-        assert_eq!(ZstdDecoder::new().process(&unused_frame, &mut [0u8; 64], true), Err(CodecError::InvalidData));
 
         // 5. Checksum mismatch + latching.
         let mut bad_ck = frame_raw(b"checksum-test", true, true, 0);
@@ -786,24 +760,13 @@ mod alloc_zstd_tests {
         for (hdr, wire) in [(b"zstd".as_slice(), zstd_inner.as_slice()), (b"zstd, gzip", zstd_then_gzip.as_slice()), (b"gzip, zstd", gzip_then_zstd.as_slice())] {
             let dec = ContentEncodingDecoder::from_header(hdr).unwrap();
             assert_eq!(codec_all(dec, wire).unwrap(), plain);
+            assert_eq!(drain_body_data(CodecBody::from_content_encoding(Full::new(wire), hdr).unwrap()).unwrap(), plain);
 
-            // CodecBody integration
-            let mut body = CodecBody::from_content_encoding(Full::new(wire), hdr).unwrap();
-            let mut body_out = Vec::new();
-            while let Some(frame) = body.next_frame().unwrap() {
-                if let BodyFrame::Data(d) = frame {
-                    body_out.extend_from_slice(&d);
-                }
-            }
-            assert_eq!(body_out, plain);
-        }
+            #[cfg(feature = "std")]
+            {
+                use marbhttp_body::codec::CodecReader;
+                use std::io::{Cursor, Read};
 
-        #[cfg(feature = "std")]
-        {
-            use marbhttp_body::codec::CodecReader;
-            use std::io::{Cursor, Read};
-
-            for (hdr, wire) in [(b"zstd".as_slice(), zstd_inner.as_slice()), (b"zstd, gzip", zstd_then_gzip.as_slice()), (b"gzip, zstd", gzip_then_zstd.as_slice())] {
                 let mut reader = CodecReader::from_content_encoding(Cursor::new(wire), hdr).unwrap();
                 let mut out = Vec::new();
                 reader.read_to_end(&mut out).unwrap();
