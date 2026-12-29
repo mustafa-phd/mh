@@ -11,6 +11,10 @@ while [ $# -gt 0 ]; do
             shift
             ;;
         --target-dir)
+            if [ $# -lt 2 ] || [ -z "$2" ]; then
+                echo "error: --target-dir requires a non-empty directory argument" >&2
+                exit 2
+            fi
             TARGET_DIR="$2"
             shift 2
             ;;

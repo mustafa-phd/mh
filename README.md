@@ -167,7 +167,7 @@ cargo run --example h3_roundtrip -p marbhttp-h3
 #  rfc_conformance, sec_diff, difffuzz, fuzz_all, proto_harness --self-test, warning-free default + split no_std
 #  and alloc rustdoc checks, split no_std unit tests + parallel doctests, --features alloc tests, all 5 x86_64 SIMD
 #  tiers (scalar, x86-64-v2, x86-64-v3, non-BMI AVX2, AVX-512), `scripts/miri_verify.sh --check-targets`, optional Miri
-#  (`--quick`), optional tool-gated `marbhttp-h3 --features tokio-quiche` Clippy (requires `cmake`, `clang`, `perl`, and
+#  (`--quick`), optional tool-gated `marbhttp-h3 --features tokio-quiche` Clippy + tests (requires `cmake`, `clang`, `perl`, and
 #  `go`), shell syntax checks, bench/competitors_ext offline tests, and locked fuzz fmt + check + Clippy)
 git config core.hooksPath .githooks
 
@@ -220,7 +220,7 @@ RUSTFLAGS="-D warnings -C target-feature=+avx512f,+avx512bw,+avx512vl,+avx2,+bmi
 # Verify Miri target resolution, shell syntax, and offline competitor harness & report tests
 bash scripts/miri_verify.sh --check-targets
 sh -n .githooks/pre-commit .githooks/pre-push
-bash -n scripts/miri_verify.sh scripts/test_debug_fast.sh bench/verify/run_security_verify.sh bench/verify/fetch_official_corpora.sh bench/competitors_ext/common.sh bench/competitors_ext/run_all.sh bench/competitors_ext/run_h2_h3.sh bench/competitors_ext/test_llhttp_sha256.sh bench/competitors_ext/test_picohttpparser_avx2_pin.sh bench/competitors_ext/test_h2_h3_competitors.sh
+bash -n scripts/miri_verify.sh scripts/test_debug_fast.sh bench/verify/check_bytesink_bloat.sh bench/verify/run_security_verify.sh bench/verify/fetch_official_corpora.sh bench/competitors_ext/common.sh bench/competitors_ext/run_all.sh bench/competitors_ext/run_h2_h3.sh bench/competitors_ext/test_llhttp_sha256.sh bench/competitors_ext/test_picohttpparser_avx2_pin.sh bench/competitors_ext/test_h2_h3_competitors.sh
 bash bench/competitors_ext/test_llhttp_sha256.sh
 bash bench/competitors_ext/test_picohttpparser_avx2_pin.sh
 bash bench/competitors_ext/test_h2_h3_competitors.sh
@@ -233,9 +233,10 @@ cargo clippy --no-deps -p marbhttp-h3 --features std --all-targets -- -D warning
 cargo check --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --target-dir target/fuzz --all-targets
 cargo clippy --no-deps --locked --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir target/fuzz --all-targets -- -D warnings
 
-# Optional HTTP/3 transport-adapter Clippy (`quinn-proto` is pure Rust; `tokio-quiche` requires cmake, clang, perl, and go)
+# Optional HTTP/3 transport-adapter Clippy & tests (`quinn-proto` is pure Rust; `tokio-quiche` requires cmake, clang, perl, and go)
 cargo clippy --no-deps -p marbhttp-h3 --features quinn-proto --all-targets -- -D warnings
 cargo clippy --no-deps -p marbhttp-h3 --features tokio-quiche --all-targets -- -D warnings
+cargo test -p marbhttp-h3 --features tokio-quiche --lib --tests
 
 # Optional nightly sanitizers & Miri (requires nightly toolchain + miri/rust-src components)
 ASAN_OPTIONS=detect_leaks=0 RUSTFLAGS="-Zsanitizer=address -C target-cpu=native" cargo +nightly test --workspace
