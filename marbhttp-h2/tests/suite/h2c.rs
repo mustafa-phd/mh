@@ -579,6 +579,13 @@ fn h2c_connection_te_strips_te_trailers() {
     assert!(conn.header_scratch().iter().any(|(k, v)| k == b"x-keep" && v == b"yes"));
     assert_eq!(head.header_count, 5);
 
+    // Also verify when TE appears before Connection header
+    let stripped_before = b"GET /te-strip2 HTTP/1.1\r\nHost: te.example\r\nTE: trailers\r\nConnection: Upgrade, HTTP2-Settings, te\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\nX-Keep: ok\r\n\r\n";
+    let (conn_b, _, consumed_b) = upg_ok(H2Config::new(), stripped_before);
+    assert_eq!(consumed_b, stripped_before.len());
+    assert!(conn_b.header_scratch().iter().all(|(k, _)| k != b"te"));
+    assert!(conn_b.header_scratch().iter().any(|(k, v)| k == b"x-keep" && v == b"ok"));
+
     let raw_without_te = b"GET /te HTTP/1.1\r\nHost: te.example\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\nTE: trailers\r\n\r\n";
     let (conn2, _, _) = upg_ok(H2Config::new(), raw_without_te);
     assert!(conn2.header_scratch().iter().any(|(k, v)| k == b"te" && v == b"trailers"));

@@ -977,28 +977,26 @@ impl HpackDecoder {
             return Ok(false);
         }
         let max_vlen = (max_list - list_base).min(BLOCK_DEC_MAX - fixed_dec);
-        let est_vlen = if let Some((dec, _)) = pre_decoded {
-            if dec.len() > max_vlen {
+        let est_vlen = if let Some((pv, _)) = pre_decoded {
+            if pv.len() > max_vlen {
                 return Ok(false);
             }
-            dec.len()
+            pv.len()
+        } else if v_huff {
+            raw_v.len().saturating_mul(2).min(max_vlen)
         } else {
-            if !v_huff && raw_v.len() > max_vlen {
+            if raw_v.len() > max_vlen {
                 return Ok(false);
             }
-            if v_huff {
-                raw_v.len().saturating_mul(2).min(max_vlen)
-            } else {
-                raw_v.len()
-            }
+            raw_v.len()
         };
         scratch.clear();
         scratch.block.prepare_heap_with_reserved(fixed_dec + est_vlen, hl, 0);
         let (hbuf, hhdrs) = scratch.h2c_heap_parts_mut();
         hbuf.extend_from_slice(&sbuf[..vstart]);
-        let (vlen, vf) = if let Some((dec, f)) = pre_decoded {
-            hbuf.extend_from_slice(dec);
-            (dec.len(), f)
+        let (vlen, vf) = if let Some((pv, f)) = pre_decoded {
+            hbuf.extend_from_slice(pv);
+            (pv.len(), f)
         } else if v_huff && !raw_v.is_empty() {
             let start = hbuf.len();
             let room = raw_v.len().saturating_mul(2).min(max_vlen);
