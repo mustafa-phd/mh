@@ -263,13 +263,13 @@ pub mod _swar {
     #[inline(always)]
     pub const fn word_has_mask(w: u64, c: u8) -> u64 {
         let z = w ^ (c as u64 * 0x0101_0101_0101_0101);
-        z.wrapping_sub(0x0101_0101_0101_0101) & !z & H8
+        !(((z & 0x7f7f_7f7f_7f7f_7f7f).wrapping_add(0x7f7f_7f7f_7f7f_7f7f)) | z) & H8
     }
     #[doc = "Returns a 4-byte SWAR bitmask with bit 7 set in each lane of `w` equal to `c`."]
     #[inline(always)]
     pub const fn word_has_mask4(w: u32, c: u8) -> u32 {
         let z = w ^ (c as u32 * 0x0101_0101);
-        z.wrapping_sub(0x0101_0101) & !z & 0x8080_8080
+        !(((z & 0x7f7f_7f7f).wrapping_add(0x7f7f_7f7f)) | z) & 0x8080_8080
     }
     #[doc = "Returns `true` if `s` contains any ASCII uppercase letter (`A..=Z`) using 8-byte SWAR."]
     #[inline(always)]
@@ -1315,8 +1315,7 @@ impl<'a> StreamCursor<'a> {
 }
 #[inline(always)]
 const fn swar_bad_alnum4(w: u32) -> u32 {
-    let z = w ^ 0x2d2d_2d2d;
-    (w | (swar_out4(w | 0x2020_2020, b'a', b'z') & swar_out4(w, b'0', b'9') & !(z.wrapping_sub(0x0101_0101) & !z & 0x8080_8080))) & 0x8080_8080
+    (w | (swar_out4(w | 0x2020_2020, b'a', b'z') & swar_out4(w, b'0', b'9') & !_swar::word_has_mask4(w, b'-'))) & 0x8080_8080
 }
 #[inline(always)]
 pub(crate) fn bad_alnum(c: &[u8; 16]) -> [u8; 16] {
