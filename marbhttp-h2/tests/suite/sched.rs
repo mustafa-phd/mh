@@ -363,3 +363,30 @@ fn stream_table_seeded_dir_hash_strided_bursts_and_fused_scheduler() {
     close_all(&mut conn, (0..32u32).map(|i| 4097 + i * 2));
     assert!(conn.active_stream_count() == 0 && conn.has_stream_overflow());
 }
+
+#[test]
+fn priority_scheduler_incremental_flag_transitions_preserve_ordering() {
+    // 1. incremental: true -> false must keep stream at head instead of rotating it behind peers
+    let (mut conn, mut sched) = (srv(16), PriorityScheduler::new());
+    open_prio(&mut conn, &mut sched, 1, b"GET", b"/a", true, StreamPriority::new(3, true));
+    open_prio(&mut conn, &mut sched, 3, b"GET", b"/b", true, StreamPriority::new(3, true));
+    assert_eq!((sched.next_stream(&conn, true), sched.next_stream(&conn, true)), (Some(1), Some(3)));
+
+    assert!(conn.set_stream_priority(1, StreamPriority::new(3, false)));
+    assert_eq!([sched.next_stream(&conn, true), sched.next_stream(&conn, true), sched.next_stream(&conn, true)], [Some(1), Some(1), Some(1)]);
+
+    // 2. incremental: false -> true must rotate stream behind peers on requeue_if_incremental = true
+    let (mut conn2, mut sched2) = (srv(16), PriorityScheduler::new());
+    open_prio(&mut conn2, &mut sched2, 1, b"GET", b"/a", true, StreamPriority::new(3, false));
+    open_prio(&mut conn2, &mut sched2, 3, b"GET", b"/b", true, StreamPriority::new(3, false));
+    assert_eq!((sched2.next_stream(&conn2, true), sched2.next_stream(&conn2, true)), (Some(1), Some(1)));
+
+    assert!(conn2.set_stream_priority(1, StreamPriority::new(3, true)));
+    assert_eq!((sched2.next_stream(&conn2, true), sched2.next_stream(&conn2, true)), (Some(1), Some(3)));
+
+    // 3. Urgency demotion + incremental flip must pick higher-urgency peer before demoted stream
+    assert!(conn2.set_stream_priority(3, StreamPriority::new(5, true)));
+    assert!(conn2.set_stream_priority(1, StreamPriority::new(1, false)));
+    assert_eq!((sched2.next_stream(&conn2, true), sched2.next_stream(&conn2, true)), (Some(1), Some(1)));
+    assert_eq!((sched2.next_stream(&conn2, false), sched2.next_stream(&conn2, false), sched2.next_stream(&conn2, false)), (Some(1), Some(3), None));
+}

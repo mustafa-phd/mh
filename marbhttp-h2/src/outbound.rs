@@ -130,22 +130,25 @@ fn write_continuation_chunks(stream_id: u32, mut rem: &[u8], max_f: usize, out: 
 }
 
 #[inline]
-pub(crate) fn write_header_frames(stream_id: u32, end_stream: bool, block: &[u8], max_frame_size: u32, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
+pub(crate) fn write_header_frames(stream_id: u32, end_stream: bool, block: &[u8], max_frame_size: u32, pad_len: u8, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
     let max_f = max_frame_size as usize;
+    let pad_overhead = if pad_len > 0 { 1 + pad_len as usize } else { 0 };
+    let first_max = max_f.saturating_sub(pad_overhead);
     write_atomic(out, |out| {
-        let (first, rem) = block.split_at(block.len().min(max_f));
-        encode_frame(&Frame::Headers { stream_id, end_stream, end_headers: rem.is_empty(), priority: None, header_block: first, pad_len: 0 }, out)?;
+        let (first, rem) = block.split_at(block.len().min(first_max));
+        encode_frame(&Frame::Headers { stream_id, end_stream, end_headers: rem.is_empty(), priority: None, header_block: first, pad_len }, out)?;
         write_continuation_chunks(stream_id, rem, max_f, out)
     })
 }
 
 #[inline]
-pub(crate) fn write_push_promise_frames(stream_id: u32, promised_stream_id: u32, block: &[u8], max_frame_size: u32, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
+pub(crate) fn write_push_promise_frames(stream_id: u32, promised_stream_id: u32, block: &[u8], max_frame_size: u32, pad_len: u8, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
     let max_f = max_frame_size as usize;
-    let first_max = max_f.saturating_sub(4);
+    let pad_overhead = if pad_len > 0 { 1 + pad_len as usize } else { 0 };
+    let first_max = max_f.saturating_sub(4 + pad_overhead);
     write_atomic(out, |out| {
         let (first, rem) = block.split_at(block.len().min(first_max));
-        encode_frame(&Frame::PushPromise { stream_id, end_headers: rem.is_empty(), promised_stream_id, header_block: first, pad_len: 0 }, out)?;
+        encode_frame(&Frame::PushPromise { stream_id, end_headers: rem.is_empty(), promised_stream_id, header_block: first, pad_len }, out)?;
         write_continuation_chunks(stream_id, rem, max_f, out)
     })
 }

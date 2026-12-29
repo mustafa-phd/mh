@@ -650,6 +650,7 @@ impl H2Connection {
             Ok(())
         })?;
         self.commit_conn_window_release(conn_plan);
+        self.replenish_data_frame_overhead(consumed);
         if s_absorb > 0
             && let Some(w) = self.cold.as_deref_mut().and_then(|c| c.stream_recv_windows.get_mut(stream_id as u64))
         {

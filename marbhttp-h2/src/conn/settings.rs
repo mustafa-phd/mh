@@ -173,7 +173,7 @@ impl H2Connection {
         (self.active_max_frame_size, self.active_max_concurrent_streams, self.active_max_header_list_size) = (
             pending.max_frame_size.map_or(self.active_max_frame_size, |v| self.active_max_frame_size.max(v)),
             pending.max_concurrent_streams.map_or(self.active_max_concurrent_streams, |v| self.active_max_concurrent_streams.max(v)),
-            pending.max_header_list_size.map_or(self.active_max_header_list_size, |v| self.active_max_header_list_size.max(v)),
+            pending.max_header_list_size.map_or(self.active_max_header_list_size, |v| self.active_max_header_list_size.max(v.min(u32::MAX as usize) as u32)),
         );
         self.push_pending_local_settings(pending);
         Ok(written)
@@ -345,7 +345,7 @@ impl H2Connection {
             self.streams.set_retain_cap(self.config.max_concurrent_streams);
         }
         if let Some(v) = acked.max_header_list_size {
-            (self.config.max_header_list_size, self.active_max_header_list_size) = (v, v.max(self.max_pending(|p| p.max_header_list_size)));
+            (self.config.max_header_list_size, self.active_max_header_list_size) = (v, v.max(self.max_pending(|p| p.max_header_list_size)).min(u32::MAX as usize) as u32);
         }
         if let Some((_, _, iws)) = acked.initial_window_size {
             let d = (iws as i64) - (self.active_initial_window_size as i64);

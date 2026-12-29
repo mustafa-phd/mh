@@ -1497,3 +1497,113 @@ fn hpack_opt4_connection_size_and_heap_direct_cache_invariants() {
         }
     }
 }
+
+#[test]
+fn decode_loop_slow_clears_scratch_on_error() {
+    let mut enc = HpackEncoder::new(0);
+    let mut prefix_hdrs: Vec<(String, String)> = vec![(":method".into(), "GET".into()), (":scheme".into(), "https".into()), (":authority".into(), "slow-err.example".into()), (":path".into(), "/slow".into())];
+    for i in 0..18u8 {
+        prefix_hdrs.push((format!("x-h-{i:02}"), format!("val-{i:02}")));
+    }
+    let prefix_refs: Vec<(&[u8], &[u8])> = prefix_hdrs.iter().map(|(k, v)| (k.as_bytes(), v.as_bytes())).collect();
+    let mut base_wire = Vec::new();
+    enc.encode_into(&prefix_refs, &mut base_wire);
+
+    let (mut dec, mut sc) = (HpackDecoder::default(), HeaderBlockScratch::new());
+    dec.decode_into(&base_wire, &mut sc, 65_536).unwrap();
+    assert_eq!(sc.len(), 22);
+
+    // 1. InvalidTableIndex after >16 headers (inside decode_loop_slow)
+    let mut bad_idx = base_wire.clone();
+    bad_idx.push(0x80);
+    assert_eq!(dec.decode_into(&bad_idx, &mut sc, 65_536), Err(H2Error::InvalidTableIndex));
+    assert!(sc.is_empty());
+
+    // 2. InvalidHuffman after >16 headers (inside decode_loop_slow)
+    let mut bad_huff = base_wire.clone();
+    bad_huff.extend_from_slice(&[0x00, 0x03, b'x', b'-', b'z', 0x81, 0x00]);
+    assert_eq!(dec.decode_into(&bad_huff, &mut sc, 65_536), Err(H2Error::InvalidHuffman));
+    assert!(sc.is_empty());
+
+    // 3. HeaderListTooLarge after >16 headers (inside decode_loop_slow)
+    assert_eq!(dec.decode_into(&base_wire, &mut sc, 700), Err(H2Error::HeaderListTooLarge));
+    assert!(sc.is_empty());
+
+    // Subsequent valid decode succeeds cleanly
+    dec.decode_into(&base_wire, &mut sc, 65_536).unwrap();
+    assert_eq!(sc.len(), 22);
+}
+
+#[test]
+fn enc_cache_oversized_block_never_evicts_valid_entries() {
+    let (mut enc, mut dec, mut sc) = enc_dec_sc(4096);
+    let hot = get5(b"hot-keep.example", b"/v1/hot", b"x-service", b"core");
+    for _ in 0..3 {
+        rt_check(&mut enc, &mut dec, &mut sc, &hot);
+    }
+
+    // Oversized block (> ENC_SEC_KV_MAX = 256 bytes) must not evict cached entries
+    let big_val = vec![b'z'; 320];
+    let big_pairs = get5(b"hot-keep.example", b"/v1/big", b"x-big-payload", &big_val);
+    rt_check(&mut enc, &mut dec, &mut sc, &big_pairs);
+    rt_check(&mut enc, &mut dec, &mut sc, &big_pairs);
+
+    // Hot block still encodes identically and decodes cleanly
+    let w1 = rt_decode(&mut enc, &mut dec, &mut sc, &hot);
+    assert_scratch_eq(&sc, &hot);
+    let w2 = rt_decode(&mut enc, &mut dec, &mut sc, &hot);
+    assert_eq!(w1, w2);
+
+    // Same check through H2Connection::send_request_head (store_enc_sec_head)
+    let (mut cli, mut srv) = cli_srv();
+    let hot_head = RequestHead::new(b"GET", b"/v1/hot-head").unwrap().with_headers(hm_from(&[(b"x-tenant", b"acme", false)]));
+    for _ in 0..3 {
+        let (_, head, _) = send_req_head_feed(&mut cli, &mut srv, &hot_head, b"hot-head.example");
+        assert_eq!(head.path(srv.header_scratch()), Some(b"/v1/hot-head".as_slice()));
+    }
+    let big_head = RequestHead::new(b"GET", b"/v1/big-head").unwrap().with_headers(hm_from(&[(b"x-big", &big_val, false)]));
+    for _ in 0..2 {
+        let (_, head, _) = send_req_head_feed(&mut cli, &mut srv, &big_head, b"hot-head.example");
+        assert_eq!(head.path(srv.header_scratch()), Some(b"/v1/big-head".as_slice()));
+    }
+    let (_, head, _) = send_req_head_feed(&mut cli, &mut srv, &hot_head, b"hot-head.example");
+    assert_eq!(head.path(srv.header_scratch()), Some(b"/v1/hot-head".as_slice()));
+}
+
+#[test]
+fn dec_cache_slot_ring_and_single_pass_mid_diff_roundtrip() {
+    let sec = SecureConfig::new();
+    let (mut enc, mut dec, mut sc) = enc_dec_sc(4096);
+    // Warm 10 distinct templates (> 1 inline mru + 7 SlotRing = 8 total slots)
+    for round in 0..3usize {
+        for tpl in 0..10usize {
+            let auth = format!("ring-{tpl:02}.example.com");
+            let path = format!("/v1/ring-{tpl:02}/r{round}");
+            let mid = format!("mid-val-{tpl:02}-r{round}");
+            let hdrs: &[(&[u8], &[u8])] =
+                &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", auth.as_bytes()), (b":path", path.as_bytes()), (b"x-mid-var", mid.as_bytes()), (b"x-fixed-tail", b"constant-tail-value")];
+            rt_check(&mut enc, &mut dec, &mut sc, hdrs);
+            let head = validate_h2_request(&sc, &sec).unwrap();
+            assert_eq!(
+                (head.authority(&sc), head.path(&sc), sc.get(4), sc.get(5)),
+                (Some(auth.as_bytes()), Some(path.as_bytes()), Some((b"x-mid-var".as_slice(), mid.as_bytes())), Some((b"x-fixed-tail".as_slice(), b"constant-tail-value".as_slice())))
+            );
+        }
+    }
+
+    // Exercise enc_sec_check_mid and try_decode_prefix_mid_suffix with variation at index 0, middle, and tail
+    let (mut enc2, mut dec2, mut sc2) = enc_dec_sc(4096);
+    let base: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"mid-diff.example"), (b":path", b"/v1/base"), (b"x-a", b"alpha"), (b"x-b", b"beta")];
+    for _ in 0..3 {
+        rt_check(&mut enc2, &mut dec2, &mut sc2, base);
+    }
+    let variants: &[&[(&[u8], &[u8])]] = &[
+        &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"mid-diff.example"), (b":path", b"/v1/base"), (b"x-a", b"alpha"), (b"x-b", b"beta")],
+        &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"mid-diff.example"), (b":path", b"/v1/varied-mid-path"), (b"x-a", b"alpha"), (b"x-b", b"beta")],
+        &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"mid-diff.example"), (b":path", b"/v1/base"), (b"x-a", b"alpha"), (b"x-b", b"gamma-tail")],
+    ];
+    for &v in variants {
+        rt_check(&mut enc2, &mut dec2, &mut sc2, v);
+        assert!(validate_h2_request(&sc2, &sec).is_ok());
+    }
+}

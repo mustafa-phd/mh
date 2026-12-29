@@ -1,8 +1,8 @@
 //! Consolidated connection, framing, flow-control, timer, security, and API-symmetry regression tests.
 
 use super::common::{
-    assert_sink_too_small, cli, cli_srv, collect_frames, cont_f, data_f, enc_dec_sc, enc_frame, enc_headers, enc_raw_settings, ext_connect_pair, feed_capsule_collect, get4, get5, goaway_f, has_hdr, hdr_f,
-    open_ext_connect, open_stream, pf, ping_f, post4, post5, pp_f, req_f as req_frame, rst_f, rt_decode, send_req_sid as send_req_feed, send_resp_feed, send_set1, set1, set_ack_f, set_f, srv, wu_f, STATUS_200,
+    assert_sink_too_small, cli, cli_srv, collect_frames, cont_f, data_f, enc_dec_sc, enc_frame, enc_headers, enc_raw_settings, ext_connect_pair, feed_all, feed_capsule_collect, get4, get5, goaway_f, has_hdr, hdr_f,
+    iws_f, open_ext_connect, open_stream, pf, ping_f, post4, post5, pp_f, req_f as req_frame, rst_f, rt_decode, send_req_sid as send_req_feed, send_resp_feed, send_set1, set1, set_ack_f, set_f, srv, wu_f, STATUS_200,
 };
 use marbhttp_h2::*;
 use marbhttp_header_secure::{SecureConfig, SecureError};
@@ -1413,4 +1413,204 @@ fn settings_initial_window_size_filters_by_active_stream_state() {
     send_iws(&mut srv, new_iws, &mut out);
     srv.feed_frame(&set_ack_f()).unwrap();
     assert_eq!((srv.stream_recv_window(1), srv.stream_recv_window(3)), (Some(new_iws as i64), Some(hcr_win_before)));
+}
+
+#[test]
+fn data_frame_budget_default_custom_disabled_replenish_and_bdp() {
+    assert_eq!(H2Config::new().data_frame_budget, None);
+    assert_eq!(
+        (H2Error::DataFrameBudgetExceeded.error_code(), H2Error::DataFrameBudgetExceeded.scope(), !format!("{}", H2Error::DataFrameBudgetExceeded).is_empty()),
+        (ErrorCode::EnhanceYourCalm, ErrorScope::Connection, true)
+    );
+
+    // 1. Default ceiling: (65_535 / 2).max(25_600) = 32_767; 1-byte non-final DATA charges 63 each
+    // 520 * 63 = 32_760 <= 32_767; 521st frame -> 32_823 > 32_767
+    let (mut srv_def, mut out) = (srv(), Vec::new());
+    srv_def.feed_frame(&req_frame(1, b"POST", b"/flood", false)).unwrap();
+    let one_byte = data_f(1, false, b"a");
+    for _ in 0..520 {
+        srv_def.feed_frame(&one_byte).unwrap();
+    }
+    let fe = srv_def.feed_frame_into(&one_byte, &mut out).unwrap_err();
+    assert_eq!(fe.error, H2Error::DataFrameBudgetExceeded);
+    assert_eq!(collect_frames(&out), vec![Frame::GoAway { last_stream_id: 1, error_code: ErrorCode::EnhanceYourCalm, debug_data: b"too_many_data_frames" }]);
+
+    // 2. Padded 1-byte non-final DATA still charges 64 - 1 = 63 (unpadded payload length)
+    let mut srv_pad = H2Connection::new(H2Config::new().with_data_frame_budget(Some(200)));
+    srv_pad.feed_frame(&req_frame(1, b"POST", b"/pad-flood", false)).unwrap();
+    let padded_1b = enc_frame(&Frame::Data { stream_id: 1, end_stream: false, data: b"x", pad_len: 100 });
+    for _ in 0..3 {
+        srv_pad.feed_frame(&padded_1b).unwrap();
+    }
+    assert_eq!(srv_pad.feed_frame(&padded_1b), Err(H2Error::DataFrameBudgetExceeded));
+
+    // 3. Final 1-byte DATA (end_stream = true) is exempt
+    let mut srv_end = H2Connection::new(H2Config::new().with_data_frame_budget(Some(10)));
+    srv_end.feed_frame(&req_frame(1, b"POST", b"/end", false)).unwrap();
+    assert!(srv_end.feed_frame(&data_f(1, true, b"x")).is_ok());
+
+    // 4. 10,000 consecutive 1-byte non-final DATA frames succeed when calling release_capacity after each
+    let (mut srv_rel, mut wu_out) = (srv(), Vec::new());
+    srv_rel.feed_frame(&req_frame(1, b"POST", b"/stream", false)).unwrap();
+    for _ in 0..10_000 {
+        srv_rel.feed_frame(&one_byte).unwrap();
+        wu_out.clear();
+        srv_rel.release_capacity(1, 1, &mut wu_out).unwrap();
+    }
+
+    // 5. Replenishment via large DATA (>= 64 B), replenish_recv_window(0, ...), and send_window_update(0, ...)
+    let mut srv_rep = H2Connection::new(H2Config::new().with_data_frame_budget(Some(200)));
+    srv_rep.feed_frame(&req_frame(1, b"POST", b"/rep", false)).unwrap();
+    for _ in 0..3 {
+        srv_rep.feed_frame(&one_byte).unwrap();
+    }
+    srv_rep.feed_frame(&data_f(1, false, &[b'b'; 128])).unwrap();
+    for _ in 0..2 {
+        srv_rep.feed_frame(&one_byte).unwrap();
+    }
+    srv_rep.replenish_recv_window(0, 64).unwrap();
+    srv_rep.feed_frame(&one_byte).unwrap();
+    wu_out.clear();
+    srv_rep.send_window_update(0, 64, &mut wu_out).unwrap();
+    srv_rep.feed_frame(&one_byte).unwrap();
+
+    // 6. Disabled via Some(0)
+    let mut srv_dis = H2Connection::new(H2Config::new().with_data_frame_budget(Some(0)));
+    srv_dis.feed_frame(&req_frame(1, b"POST", b"/dis", false)).unwrap();
+    for _ in 0..2_000 {
+        srv_dis.feed_frame(&one_byte).unwrap();
+    }
+
+    // 7. Dynamic recomputation after set_conn_recv_window_target
+    let mut srv_dyn = srv();
+    wu_out.clear();
+    srv_dyn.set_conn_recv_window_target(256 * 1024, &mut wu_out).unwrap();
+    srv_dyn.feed_frame(&req_frame(1, b"POST", b"/dyn", false)).unwrap();
+    for _ in 0..600 {
+        srv_dyn.feed_frame(&one_byte).unwrap();
+    }
+}
+
+#[test]
+fn outbound_padding_policy_normalization_flow_control_and_roundtrip() {
+    assert_eq!(H2PaddingPolicy::default(), H2PaddingPolicy::Disabled);
+    assert_eq!(H2PaddingPolicy::Fixed(0).normalize(), H2PaddingPolicy::Disabled);
+    assert_eq!(H2PaddingPolicy::Fixed(17).normalize(), H2PaddingPolicy::Fixed(17));
+    assert_eq!(H2PaddingPolicy::BlockAlign(0).normalize(), H2PaddingPolicy::Disabled);
+    assert_eq!(H2PaddingPolicy::BlockAlign(1).normalize(), H2PaddingPolicy::Disabled);
+    assert_eq!(H2PaddingPolicy::BlockAlign(200).normalize(), H2PaddingPolicy::BlockAlign(128));
+    assert_eq!(H2PaddingPolicy::RandomRange { min: 0, max: 0 }.normalize(), H2PaddingPolicy::Disabled);
+    assert_eq!(H2PaddingPolicy::RandomRange { min: 10, max: 10 }.normalize(), H2PaddingPolicy::Fixed(10));
+    assert_eq!(H2PaddingPolicy::RandomRange { min: 20, max: 5 }.normalize(), H2PaddingPolicy::RandomRange { min: 5, max: 20 });
+
+    // Round-trip Fixed, BlockAlign, and RandomRange across HEADERS (request/1xx/response/trailers/CONTINUATION), PUSH_PROMISE, and DATA
+    for policy in [H2PaddingPolicy::Fixed(13), H2PaddingPolicy::BlockAlign(32), H2PaddingPolicy::RandomRange { min: 4, max: 28 }] {
+        let cli_cfg = H2Config::new().with_outbound_padding(policy).with_max_header_list_size(128_000);
+        let srv_cfg = H2Config::new().with_outbound_padding(policy).with_max_header_list_size(128_000).with_max_body(10);
+        let (mut cli, mut srv, mut c2s, mut s2c) = (H2Connection::new_client_with_seed(cli_cfg, 0x1234_5678), H2Connection::with_seed(srv_cfg, 0x8765_4321), Vec::new(), Vec::new());
+
+        // Request with content-length: 10 (exact max_body = 10) — padding must NOT trip content-length or max_body
+        let req = post5(b"pad.example", b"/upload", b"content-length", b"10");
+        let sid = cli.send_request(&req, false, &mut c2s).unwrap();
+        let req_frames = collect_frames(&c2s);
+        assert!(matches!(req_frames[0], Frame::Headers { pad_len, .. } if pad_len > 0 || matches!(policy, H2PaddingPolicy::BlockAlign(_))));
+        srv.feed_frame(&c2s).unwrap();
+
+        // Send 10-byte body in two padded DATA frames (6 + 4) and verify RFC 9113 §6.9.1 window accounting
+        c2s.clear();
+        cli.send_data(sid, b"012345", false, &mut c2s).unwrap();
+        cli.send_data(sid, b"6789", true, &mut c2s).unwrap();
+        let data_frames = collect_frames(&c2s);
+        let wire_fc_bytes: i64 = data_frames
+            .iter()
+            .map(|f| match *f {
+                Frame::Data { data, pad_len, .. } => (data.len() + if pad_len > 0 { 1 + pad_len as usize } else { 0 }) as i64,
+                _ => panic!("expected Data"),
+            })
+            .sum();
+        assert_eq!(cli.conn_send_window(), DEFAULT_INITIAL_WINDOW_SIZE as i64 - wire_fc_bytes);
+        assert_eq!(cli.stream_send_window(sid), Some(DEFAULT_INITIAL_WINDOW_SIZE as i64 - wire_fc_bytes));
+        let mut got_body = Vec::new();
+        feed_all(&mut srv, &c2s, |ev| {
+            if let H2Event::Data { data, .. } = ev {
+                got_body.extend_from_slice(data);
+            }
+        });
+        assert_eq!(got_body, b"0123456789");
+        assert_eq!(srv.conn_recv_window(), DEFAULT_INITIAL_WINDOW_SIZE as i64 - wire_fc_bytes);
+        assert_eq!(srv.stream_recv_window(sid), Some(DEFAULT_INITIAL_WINDOW_SIZE as i64 - wire_fc_bytes));
+
+        // 1xx, 200, DATA, and trailers with padding
+        s2c.clear();
+        srv.send_informational_response(sid, &[(b":status", b"103"), (b"link", b"</a.js>; rel=preload")], &mut s2c).unwrap();
+        srv.send_response(sid, &[(b":status", b"200"), (b"content-type", b"text/plain")], false, &mut s2c).unwrap();
+        srv.send_data(sid, b"ok", false, &mut s2c).unwrap();
+        srv.send_trailers(sid, &[(b"x-digest", b"abc")], &mut s2c).unwrap();
+        let mut saw_trailers = false;
+        feed_all(&mut cli, &s2c, |ev| {
+            if matches!(ev, H2Event::Trailers { stream_id } if stream_id == sid) {
+                saw_trailers = true;
+            }
+        });
+        assert!(saw_trailers && cli.stream_state(sid) == StreamState::Closed);
+
+        // Oversized HEADERS -> padded first HEADERS + unpadded CONTINUATION, never exceeding remote_max_frame_size
+        c2s.clear();
+        let big_v = vec![b'~'; 4_000];
+        let big_req: &[(&[u8], &[u8])] =
+            &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"pad.example"), (b":path", b"/big"), (b"x-a", &big_v), (b"x-b", &big_v), (b"x-c", &big_v), (b"x-d", &big_v), (b"x-e", &big_v)];
+        cli.send_request(big_req, true, &mut c2s).unwrap();
+        let cont_frames = collect_frames(&c2s);
+        assert!(cont_frames.len() >= 2 && matches!(cont_frames[0], Frame::Headers { end_headers: false, .. }) && matches!(cont_frames[1], Frame::Continuation { .. }));
+        let mut saw_big = false;
+        feed_all(&mut srv, &c2s, |ev| {
+            if matches!(ev, H2Event::RequestHeaders { .. }) {
+                saw_big = true;
+            }
+        });
+        assert!(saw_big);
+    }
+
+    // Empty END_STREAM DATA with Fixed padding deducts 1 + pad_len and clamps to 1-byte send window without deadlock
+    let (mut cli_w, mut srv_w, mut wire) = (H2Connection::new_client(H2Config::new().with_outbound_padding(H2PaddingPolicy::Fixed(20))), srv(), Vec::new());
+    cli_w.feed_frame(&iws_f(1)).unwrap();
+    let sid = cli_w.send_request(&post4(b"win.example", b"/tight"), false, &mut wire).unwrap();
+    srv_w.feed_frame(&wire).unwrap();
+    wire.clear();
+    // With 1-byte stream send window, send_data_partial sends 1 unpadded payload byte (no deadlock)
+    let (sent, _written) = cli_w.send_data_partial(sid, b"hello", false, &mut wire).unwrap();
+    assert_eq!((sent, cli_w.stream_send_window(sid)), (1, Some(0)));
+    srv_w.feed_frame(&wire).unwrap();
+    // Empty END_STREAM DATA with 0 send window falls back to unpadded empty frame (0 flow-control bytes)
+    wire.clear();
+    cli_w.send_data(sid, b"", true, &mut wire).unwrap();
+    assert_eq!(pf(&wire).0, Frame::Data { stream_id: sid, end_stream: true, data: b"", pad_len: 0 });
+    srv_w.feed_frame(&wire).unwrap();
+
+    // Padded PUSH_PROMISE roundtrip
+    let (mut cli_p, mut srv_p, mut pwire) =
+        (H2Connection::new_client(H2Config::new().with_enable_push(true)), H2Connection::new(H2Config::new().with_enable_push(true).with_outbound_padding(H2PaddingPolicy::Fixed(9))), Vec::new());
+    cli_p.send_local_settings(&mut pwire).unwrap();
+    srv_p.feed_frame(&pwire).unwrap();
+    pwire.clear();
+    let psid = cli_p.send_request(&get4(b"push.example", b"/"), true, &mut pwire).unwrap();
+    srv_p.feed_frame(&pwire).unwrap();
+    pwire.clear();
+    let promised = srv_p.send_push_promise(psid, &get4(b"push.example", b"/pushed.js"), &mut pwire).unwrap();
+    assert!(matches!(pf(&pwire).0, Frame::PushPromise { promised_stream_id, pad_len: 9, .. } if promised_stream_id == promised));
+    assert!(matches!(cli_p.feed_frame(&pwire).unwrap().0, H2Event::PushPromise { promised_stream_id, .. } if promised_stream_id == promised));
+
+    // Deterministic RandomRange output for identical seeds + transactional SliceSink rollback
+    let rand_cfg = H2Config::new().with_outbound_padding(H2PaddingPolicy::RandomRange { min: 1, max: 31 });
+    let (mut c_a, mut c_b, mut wa, mut wb) = (H2Connection::new_client_with_seed(rand_cfg, 0xDEAD_BEEF), H2Connection::new_client_with_seed(rand_cfg, 0xDEAD_BEEF), Vec::new(), Vec::new());
+    let s_a = c_a.send_request(&post4(b"det.example", b"/r"), false, &mut wa).unwrap();
+    let s_b = c_b.send_request(&post4(b"det.example", b"/r"), false, &mut wb).unwrap();
+    assert_eq!((s_a, wa.as_slice()), (s_b, wb.as_slice()));
+    // SliceSink overflow on c_a must roll back RNG so subsequent write still matches c_b
+    assert_sink_too_small(8, |s| c_a.send_data(s_a, b"payload", true, s));
+    wa.clear();
+    wb.clear();
+    c_a.send_data(s_a, b"payload", true, &mut wa).unwrap();
+    c_b.send_data(s_b, b"payload", true, &mut wb).unwrap();
+    assert_eq!(wa, wb);
 }

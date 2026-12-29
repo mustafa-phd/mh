@@ -337,7 +337,12 @@ impl H2Connection {
                 None => None,
             }
         } else if error.is_connection_error() && (self.local_goaway_last_stream_id == GOAWAY_NONE || self.last_remote_stream_id < self.local_goaway_last_stream_id) {
-            Some(PendingReply::GoAway(self.last_remote_stream_id, error.error_code(), if error == H2Error::PingStrikeLimitExceeded { b"too_many_pings".as_slice() } else { &[] }))
+            let debug = match error {
+                H2Error::PingStrikeLimitExceeded => b"too_many_pings".as_slice(),
+                H2Error::DataFrameBudgetExceeded => b"too_many_data_frames".as_slice(),
+                _ => &[],
+            };
+            Some(PendingReply::GoAway(self.last_remote_stream_id, error.error_code(), debug))
         } else {
             None
         };
@@ -399,9 +404,11 @@ impl H2Connection {
                 if ack {
                     self.apply_acked_local_settings()?;
                 } else {
-                    ensure!(self.control_frame_streak < self.config.max_control_frames, H2Error::ControlFrameLimitExceeded);
+                    let max_cf = self.config.max_control_frames;
+                    let c = self.cold_mut();
+                    ensure!(c.control_frame_streak < max_cf, H2Error::ControlFrameLimitExceeded);
                     self.apply_remote_settings(payload)?;
-                    self.control_frame_streak = self.control_frame_streak.saturating_add(1);
+                    self.cold_mut().control_frame_streak = self.cold_mut().control_frame_streak.saturating_add(1);
                     self.flags |= F_REM_SETTINGS_RECV;
                     self.sync_fast_ready();
                 }
@@ -543,7 +550,7 @@ impl H2Connection {
         if end_headers {
             return self.finalize_header_block(stream_id, end_stream, kind, header_block);
         }
-        ensure!(header_block.len() <= self.active_max_header_list_size, H2Error::HeaderListTooLarge);
+        ensure!(header_block.len() <= self.active_max_header_list_size as usize, H2Error::HeaderListTooLarge);
         self.cold_mut().continuation = Some(Box::new(ContinuationState { stream_id, end_stream, kind, frames_seen: 0, header_block: header_block.to_vec() }));
         self.flags &= !F_FAST_READY;
         Ok(H2Event::ContinuationPending { stream_id })
@@ -592,6 +599,17 @@ impl H2Connection {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn on_request_headers_cold(&mut self, stream_id: u32) -> StreamPriority {
+        if let Some(c) = self.cold.as_deref_mut()
+            && c.control_frame_streak > 0
+        {
+            c.control_frame_streak = c.control_frame_streak.saturating_sub(2);
+        }
+        self.resolve_request_priority(stream_id)
+    }
+
     #[inline(always)]
     fn finish_request_headers<'a>(&mut self, stream_id: u32, end_stream: bool) -> Result<H2Event<'a>, H2Error> {
         let (head, method, is_ext_connect) = if let Some(h) = self.scratch.try_fast_request(&self.config.header_security) {
@@ -606,7 +624,7 @@ impl H2Connection {
                 ensure!(cl == 0, H2Error::ContentLengthMismatch);
             }
         }
-        let prio = if self.cold.is_none() && self.scratch.priority_value().is_none() { StreamPriority::DEFAULT } else { self.resolve_request_priority(stream_id) };
+        let prio = if self.cold.is_none() && self.scratch.priority_value().is_none() { StreamPriority::DEFAULT } else { self.on_request_headers_cold(stream_id) };
         self.queues.insert_request_stream(
             &mut self.streams,
             stream_id,
@@ -618,9 +636,6 @@ impl H2Connection {
         self.remote_open_streams += 1;
         if is_ext_connect {
             self.mark_ext_connect_cold(stream_id);
-        }
-        if self.control_frame_streak > 0 {
-            self.control_frame_streak = self.control_frame_streak.saturating_sub(2);
         }
         Ok(H2Event::RequestHeaders { stream_id, head, end_stream })
     }
@@ -635,7 +650,7 @@ impl H2Connection {
             && self.remote_open_streams < self.active_max_concurrent_streams
         {
             self.advance_last_remote_stream_id(stream_id, false);
-            self.hpack.decode_for_conn(header_block, &mut self.scratch, self.active_max_header_list_size)?;
+            self.hpack.decode_for_conn(header_block, &mut self.scratch, self.active_max_header_list_size as usize)?;
             return self.finish_request_headers(stream_id, end_stream);
         }
         self.handle_headers_slow(stream_id, end_stream, end_headers, header_block)
@@ -689,7 +704,7 @@ impl H2Connection {
         let (kind, frames_seen, new_len) = (cont.kind, cont.frames_seen, cont.header_block.len().saturating_add(header_block.len()));
         let abort_err = if frames_seen > self.config.max_continuation_frames {
             Some(H2Error::ContinuationLimitExceeded)
-        } else if new_len > self.active_max_header_list_size {
+        } else if new_len > self.active_max_header_list_size as usize {
             Some(H2Error::HeaderListTooLarge)
         } else {
             self.record_control_frame().err()
@@ -749,7 +764,7 @@ impl H2Connection {
     }
 
     fn finalize_header_block<'a>(&mut self, stream_id: u32, end_stream: bool, kind: HeaderBlockKind, header_block: &[u8]) -> Result<H2Event<'a>, H2Error> {
-        if let Err(e) = self.hpack.decode_into(header_block, &mut self.scratch, self.active_max_header_list_size) {
+        if let Err(e) = self.hpack.decode_into(header_block, &mut self.scratch, self.active_max_header_list_size as usize) {
             if matches!(kind, HeaderBlockKind::Response | HeaderBlockKind::Trailers) {
                 self.remove_stream(stream_id);
             }
@@ -858,7 +873,9 @@ impl H2Connection {
                 self.close_stream_side_slot(slot, StreamState::HalfClosedLocal, StreamState::HalfClosedRemote);
             }
         }
-        self.control_frame_streak = self.control_frame_streak.saturating_sub(2);
+        if let Some(c) = self.cold.as_deref_mut() {
+            c.control_frame_streak = c.control_frame_streak.saturating_sub(2);
+        }
         Ok(H2Event::Response { stream_id, head, end_stream })
     }
 
@@ -922,6 +939,41 @@ impl H2Connection {
         self.reject_data_slot(slot, conn_win, flow_len, H2Error::StreamFlowControlError)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn record_short_data_frame(&mut self, len: usize) -> Result<(), H2Error> {
+        if len == 0 {
+            return self.record_control_frame();
+        }
+        let budget = self.effective_data_frame_budget();
+        if budget == 0 {
+            return Ok(());
+        }
+        let overhead = (super::DATA_FRAME_OVERHEAD_THRESHOLD - len) as u32;
+        let c = self.cold_mut();
+        c.data_frame_overhead = c.data_frame_overhead.saturating_add(overhead);
+        ensure!(c.data_frame_overhead <= budget, H2Error::DataFrameBudgetExceeded);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn on_data_cold(&mut self, len: usize) {
+        if let Some(c) = self.cold.as_deref_mut() {
+            if len >= super::DATA_FRAME_OVERHEAD_THRESHOLD {
+                if c.control_frame_streak > 0 {
+                    c.control_frame_streak = c.control_frame_streak.saturating_sub((len >> 6) as u32);
+                }
+                if c.data_frame_overhead > 0 {
+                    c.data_frame_overhead = c.data_frame_overhead.saturating_sub(len.min(u32::MAX as usize) as u32);
+                }
+            }
+            if let Some(t) = c.timers.as_deref_mut() {
+                t.bdp.record_bytes(len);
+            }
+        }
+    }
+
     #[inline(always)]
     fn handle_data<'a>(&mut self, stream_id: u32, end_stream: bool, data: &'a [u8], flow_len: i32, pad_bytes: u32) -> Result<H2Event<'a>, H2Error> {
         let conn_win = self.conn_recv_window;
@@ -945,13 +997,11 @@ impl H2Connection {
             if close_both {
                 self.finish_data_remove(slot);
             }
-            if data.is_empty() && !end_stream {
-                self.record_control_frame()?;
-            } else if self.control_frame_streak > 0 && data.len() >= 64 {
-                self.control_frame_streak = self.control_frame_streak.saturating_sub((data.len() >> 6) as u32);
+            if !end_stream && data.len() < super::DATA_FRAME_OVERHEAD_THRESHOLD {
+                self.record_short_data_frame(data.len())?;
             }
-            if let Some(t) = self.timers_mut_existing() {
-                t.bdp.record_bytes(data.len());
+            if self.cold.is_some() {
+                self.on_data_cold(data.len());
             }
             return Ok(H2Event::Data { stream_id, data, end_stream });
         }
