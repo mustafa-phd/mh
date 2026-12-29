@@ -425,6 +425,13 @@ impl<'a> SetCookie<'a> {
         }
     }
     #[inline(never)]
+    fn write_staged_cookie(&self, ma_slice: &[u8], total: usize, sink: &mut dyn ByteSink) -> Result<usize, CookieError> {
+        let mut buf = [0u8; 256];
+        self.write_into_slice(ma_slice, &mut buf[..total]);
+        sink.try_extend_from_slice(&buf[..total])?;
+        Ok(total)
+    }
+    #[inline(never)]
     fn write_to_dyn(&self, sink: &mut dyn ByteSink) -> Result<usize, CookieError> {
         ensure!(!self.name.is_empty(), CookieError::EmptyName);
         ensure!(tchar_name_valid(self.name), CookieError::InvalidName);
@@ -464,11 +471,8 @@ impl<'a> SetCookie<'a> {
             self.write_into_slice(ma_slice, dst);
             return Ok(total);
         }
-        if total <= 512 {
-            let mut buf = [0u8; 512];
-            self.write_into_slice(ma_slice, &mut buf[..total]);
-            sink.try_extend_from_slice(&buf[..total])?;
-            return Ok(total);
+        if total <= 256 {
+            return self.write_staged_cookie(ma_slice, total, sink);
         }
         if sink.is_unbounded() {
             sink.reserve(total);
@@ -695,8 +699,8 @@ impl<'a> Cookies<'a> {
     pub fn is_empty(&self) -> bool {
         self.parts.is_empty()
     }
-    #[doc = "Transactionally encodes all combined `Cookie` headers into `out`, joining multiple headers with `\"; \"` per RFC 9113 §8.2.3."]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CookieError> {
+    #[inline(never)]
+    fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, CookieError> {
         ensure!(!self.parts.is_empty(), CookieError::EmptyName);
         if out.is_unbounded() {
             let est: usize = self.parts.iter().map(|p| p.as_bytes().len() + 2).sum();
@@ -711,6 +715,11 @@ impl<'a> Cookies<'a> {
             }
             Ok(())
         })
+    }
+    #[doc = "Transactionally encodes all combined `Cookie` headers into `out`, joining multiple headers with `\"; \"` per RFC 9113 §8.2.3."]
+    #[inline(always)]
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CookieError> {
+        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
     }
 }
 #[cfg(feature = "alloc")]

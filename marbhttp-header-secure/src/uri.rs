@@ -2865,6 +2865,9 @@ fn write_query_component_dyn(input: &[u8], first: usize, out: &mut dyn ByteSink)
 }
 #[inline(never)]
 fn write_query_pairs_dyn(pairs: &[(&[u8], &[u8])], out: &mut dyn ByteSink) -> Result<usize, UriBuildError> {
+    if pairs.is_empty() {
+        return Ok(0);
+    }
     if out.is_unbounded() {
         let est: usize = pairs.iter().map(|(k, v)| k.len() + v.len() + 2).sum();
         out.reserve(est);
@@ -2882,10 +2885,10 @@ fn write_query_pairs_dyn(pairs: &[(&[u8], &[u8])], out: &mut dyn ByteSink) -> Re
     })
 }
 #[inline(never)]
-fn write_query_entry_dyn(need_amp: bool, key: &[u8], value: Option<&[u8]>, out: &mut dyn ByteSink) -> Result<usize, UriBuildError> {
+fn write_query_entry_dyn(sep: Option<u8>, key: &[u8], value: Option<&[u8]>, out: &mut dyn ByteSink) -> Result<usize, UriBuildError> {
     write_atomic(out, |o| {
-        if need_amp {
-            o.try_push(b'&')?;
+        if let Some(s) = sep {
+            o.try_push(s)?;
         }
         write_query_component_inner(key, o)?;
         if let Some(v) = value {
@@ -2907,62 +2910,38 @@ pub fn encode_query_component<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -
     }
 }
 #[doc = "Transactionally encodes `(key, value)` pairs as an `&`-delimited RFC 3986 query string (`k1=v1&k2=v2`) into `out`.\n\nRejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) in any key or value with [`UriBuildError::InvalidControlByte`]."]
-#[inline]
+#[inline(always)]
 pub fn encode_query_pairs<S: ByteSink + ?Sized>(pairs: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, UriBuildError> {
-    if pairs.is_empty() {
-        return Ok(0);
-    }
-    let mut total = 0usize;
-    let mut all_safe = true;
-    for (idx, &(k, v)) in pairs.iter().enumerate() {
-        if find_first_encode_unsafe(k, EncodeSet::Unreserved).is_some() || find_first_encode_unsafe(v, EncodeSet::Unreserved).is_some() {
-            all_safe = false;
-            break;
-        }
-        total += usize::from(idx > 0) + k.len() + 1 + v.len();
-    }
-    if all_safe {
-        if out.is_unbounded() {
-            out.reserve(total);
-        }
-        let start = out.len();
-        for (idx, &(k, v)) in pairs.iter().enumerate() {
-            if (idx > 0 && out.try_push(b'&').is_err()) || out.try_extend_from_slice(k).is_err() || out.try_push(b'=').is_err() || out.try_extend_from_slice(v).is_err() {
-                out.truncate(start);
-                return Err(SinkOverflow.into());
-            }
-        }
-        return Ok(total);
-    }
     write_query_pairs_dyn(pairs, &mut crate::sink::DynSinkRef(out))
 }
 #[doc = "Canonical zero-allocation streaming RFC 3986 query string encoder writing directly into any [`ByteSink`].\n\nRejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) atomically on every appended parameter. Prefer this type for streaming sink encoding; see `QueryStringBuilder` (requires `alloc`) for owned `String` construction."]
 pub struct QueryEncoder<'a, S: ByteSink + ?Sized> {
     out: &'a mut S,
     has_pair: bool,
+    first_sep: u8,
     written: usize,
 }
 impl<'a, S: ByteSink + ?Sized> QueryEncoder<'a, S> {
     #[doc = "Creates a new [`QueryEncoder`] writing into `out`."]
     #[inline]
     pub fn new(out: &'a mut S) -> Self {
-        Self { out, has_pair: false, written: 0 }
+        Self { out, has_pair: false, first_sep: 0, written: 0 }
+    }
+    #[doc(hidden)]
+    #[inline]
+    pub fn _with_leading_question_mark(out: &'a mut S) -> Self {
+        Self { out, has_pair: false, first_sep: b'?', written: 0 }
     }
     #[inline]
     fn push_entry(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<&mut Self, UriBuildError> {
-        let n = if find_first_encode_unsafe(key, EncodeSet::Unreserved).is_none() && value.is_none_or(|v| find_first_encode_unsafe(v, EncodeSet::Unreserved).is_none()) {
-            let start = self.out.len();
-            let err = (self.has_pair && self.out.try_push(b'&').is_err())
-                || self.out.try_extend_from_slice(key).is_err()
-                || value.is_some_and(|v| self.out.try_push(b'=').is_err() || self.out.try_extend_from_slice(v).is_err());
-            if err {
-                self.out.truncate(start);
-                return Err(SinkOverflow.into());
-            }
-            self.out.len() - start
+        let sep = if self.has_pair {
+            Some(b'&')
+        } else if self.first_sep != 0 {
+            Some(self.first_sep)
         } else {
-            write_query_entry_dyn(self.has_pair, key, value, &mut crate::sink::DynSinkRef(self.out))?
+            None
         };
+        let n = write_query_entry_dyn(sep, key, value, &mut crate::sink::DynSinkRef(self.out))?;
         self.has_pair = true;
         self.written += n;
         Ok(self)
@@ -3043,7 +3022,7 @@ impl QueryBuilder {
     #[inline]
     fn push_entry(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<&mut Self, UriBuildError> {
         let mut sink = AsciiStringSink(&mut self.buf);
-        write_query_entry_dyn(self.has_pair, key, value, &mut crate::sink::DynSinkRef(&mut sink))?;
+        write_query_entry_dyn(self.has_pair.then_some(b'&'), key, value, &mut crate::sink::DynSinkRef(&mut sink))?;
         self.has_pair = true;
         Ok(self)
     }

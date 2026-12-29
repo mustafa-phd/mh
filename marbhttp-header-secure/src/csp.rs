@@ -662,7 +662,7 @@ def_csp_header! {
 }
 
 #[inline]
-fn write_csp_source<S: ByteSink + ?Sized>(src: CspSource<'_>, out: &mut S) -> Result<(), CspError> {
+fn write_csp_source(src: CspSource<'_>, out: &mut dyn ByteSink) -> Result<(), CspError> {
     match src {
         CspSource::Keyword(kw) => Ok(out.try_extend_from_slice(kw.as_bytes())?),
         CspSource::Nonce(val) => {
@@ -682,6 +682,26 @@ fn write_csp_source<S: ByteSink + ?Sized>(src: CspSource<'_>, out: &mut S) -> Re
             Ok(out.try_extend_from_slice(raw)?)
         }
     }
+}
+
+#[inline(never)]
+fn write_directive_dyn(out: &mut dyn ByteSink, need_semi: bool, name: &[u8], sources: &[CspSource<'_>], extra: Option<CspSource<'_>>) -> Result<(), CspError> {
+    write_atomic(out, |s| -> Result<(), CspError> {
+        if need_semi {
+            s.try_extend_from_slice(b"; ")?;
+        }
+        s.try_extend_from_slice(name)?;
+        for &src in sources {
+            s.try_push(b' ')?;
+            write_csp_source(src, s)?;
+        }
+        if let Some(src) = extra {
+            s.try_push(b' ')?;
+            write_csp_source(src, s)?;
+        }
+        Ok(())
+    })?;
+    Ok(())
 }
 
 /// Injection-safe streaming W3C CSP Level 3 header builder writing atomically into any [`ByteSink`].
@@ -712,84 +732,49 @@ impl<'s, S: ByteSink + ?Sized> CspBuilder<'s, S> {
         self.out.len().saturating_sub(self.start_len)
     }
 
-    /// Appends a standard directive with one or more validated [`CspSource`] expressions.
     #[inline]
-    pub fn directive(&mut self, directive: CspDirective, sources: &[CspSource<'_>]) -> Result<&mut Self, CspError> {
-        self.directive_name(directive.as_bytes(), sources)
-    }
-
-    /// Appends a directive with a validated custom name and zero or more validated [`CspSource`] expressions.
-    pub fn directive_name(&mut self, name: &[u8], sources: &[CspSource<'_>]) -> Result<&mut Self, CspError> {
-        validate_directive_name(name)?;
-        let need_semi = self.has_directive_in_policy;
-        write_atomic(self.out, |s| -> Result<(), CspError> {
-            if need_semi {
-                s.try_extend_from_slice(b"; ")?;
-            }
-            s.try_extend_from_slice(name)?;
-            for &src in sources {
-                s.try_push(b' ')?;
-                write_csp_source(src, s)?;
-            }
-            Ok(())
-        })?;
+    fn write_directive(&mut self, name: &[u8], sources: &[CspSource<'_>], extra: Option<CspSource<'_>>) -> Result<&mut Self, CspError> {
+        write_directive_dyn(&mut crate::sink::DynSinkRef(self.out), self.has_directive_in_policy, name, sources, extra)?;
         self.has_directive_in_policy = true;
         self.has_policy = true;
         Ok(self)
+    }
+
+    /// Appends a standard directive with one or more validated [`CspSource`] expressions.
+    #[inline]
+    pub fn directive(&mut self, directive: CspDirective, sources: &[CspSource<'_>]) -> Result<&mut Self, CspError> {
+        self.write_directive(directive.as_bytes(), sources, None)
+    }
+
+    /// Appends a directive with a validated custom name and zero or more validated [`CspSource`] expressions.
+    #[inline]
+    pub fn directive_name(&mut self, name: &[u8], sources: &[CspSource<'_>]) -> Result<&mut Self, CspError> {
+        validate_directive_name(name)?;
+        self.write_directive(name, sources, None)
     }
 
     /// Appends a valueless standard directive (e.g. [`CspDirective::UpgradeInsecureRequests`]).
     #[inline]
     pub fn flag(&mut self, directive: CspDirective) -> Result<&mut Self, CspError> {
-        self.directive_name(directive.as_bytes(), &[])
+        self.write_directive(directive.as_bytes(), &[], None)
     }
 
     /// Appends a standard directive with `sources` followed by a validated `'nonce-<nonce>'` source.
+    #[inline]
     pub fn directive_nonce(&mut self, directive: CspDirective, sources: &[CspSource<'_>], nonce: &[u8]) -> Result<&mut Self, CspError> {
-        validate_b64_token(nonce)?;
-        let need_semi = self.has_directive_in_policy;
-        write_atomic(self.out, |s| {
-            if need_semi {
-                s.try_extend_from_slice(b"; ")?;
-            }
-            s.try_extend_from_slice(directive.as_bytes())?;
-            for &src in sources {
-                s.try_push(b' ')?;
-                write_csp_source(src, s)?;
-            }
-            s.try_push(b' ')?;
-            write_csp_source(CspSource::Nonce(nonce), s)
-        })?;
-        self.has_directive_in_policy = true;
-        self.has_policy = true;
-        Ok(self)
+        self.write_directive(directive.as_bytes(), sources, Some(CspSource::Nonce(nonce)))
     }
 
     /// Appends a standard directive with `sources` followed by a validated hash source (`'sha256-...'`, `'sha384-...'`, or `'sha512-...'`).
+    #[inline]
     pub fn directive_hash(&mut self, directive: CspDirective, sources: &[CspSource<'_>], alg: CspHashAlgorithm, digest_b64: &[u8]) -> Result<&mut Self, CspError> {
-        validate_b64_token(digest_b64)?;
-        let need_semi = self.has_directive_in_policy;
-        write_atomic(self.out, |s| {
-            if need_semi {
-                s.try_extend_from_slice(b"; ")?;
-            }
-            s.try_extend_from_slice(directive.as_bytes())?;
-            for &src in sources {
-                s.try_push(b' ')?;
-                write_csp_source(src, s)?;
-            }
-            s.try_push(b' ')?;
-            write_csp_source(CspSource::Hash(alg, digest_b64), s)
-        })?;
-        self.has_directive_in_policy = true;
-        self.has_policy = true;
-        Ok(self)
+        self.write_directive(directive.as_bytes(), sources, Some(CspSource::Hash(alg, digest_b64)))
     }
 
     /// Starts a new comma-separated policy in a multi-policy CSP header.
     pub fn next_policy(&mut self) -> Result<&mut Self, CspError> {
         ensure!(self.has_directive_in_policy, CspError::Empty);
-        write_atomic(self.out, |s| -> Result<(), CspError> { Ok(s.try_extend_from_slice(b", ")?) })?;
+        write_atomic(&mut crate::sink::DynSinkRef(self.out), |s| -> Result<(), CspError> { Ok(s.try_extend_from_slice(b", ")?) })?;
         self.has_directive_in_policy = false;
         Ok(self)
     }

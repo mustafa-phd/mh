@@ -1149,7 +1149,7 @@ pub(crate) fn host_valid_fast_sse2(buf: &[u8], hs: Span) -> bool {
     !had_tdot && (7..=15).contains(&hlen) && marbhttp_header_secure::uri::_fast_canonical_ipv4(&buf[off..off + hlen])
 }
 #[cfg(target_arch = "x86_64")]
-#[inline(always)]
+#[inline]
 unsafe fn parse_short_headers_loop<'b, const SECURE: bool, const IS_REQ: bool, const MASK_BASE: usize, H: HeaderOut<'b>>(
     buf: &'b [u8], headers: &mut [MaybeUninit<H>], mut pos: usize, val_mask: u64, name_mask: u64,
 ) -> Result<(usize, usize, u64, bool), usize> {
@@ -1232,7 +1232,7 @@ unsafe fn parse_short_headers_loop<'b, const SECURE: bool, const IS_REQ: bool, c
     }
 }
 #[cfg(target_arch = "x86_64")]
-#[inline(always)]
+#[inline]
 unsafe fn scan_request_line_short<const SECURE: bool>(buf: &[u8], mlen: usize) -> Option<(usize, u64)> {
     // SAFETY: `16 <= total <= 80`, `mlen` is `3..=7`, SSE2 baseline on x86_64, all unaligned loads are bounds-checked below.
     unsafe {
@@ -2063,7 +2063,7 @@ fn consume_eol(b: &[u8], eol: usize, cr: bool) -> Result<usize, Error> {
         Some(_) => Err(Error::Invalid),
     }
 }
-#[inline(always)]
+#[inline]
 unsafe fn parse_headers_with<const RESUME: bool, const ONE: bool, S: HeaderScanner>(
     buf: &[u8], mut pos: usize, headers: &mut [MaybeUninit<Header>], cur: &mut ParseCursor, mut cnt: usize, sec_len_mask: u64,
 ) -> Result<(usize, usize, bool, bool), Error> {
@@ -2347,7 +2347,7 @@ def_avx2_fn!(inline fn find_eol_avx2(buf: &[u8], mut p: usize, he: usize) -> usi
                 let m0 = (_mm256_movemask_epi8(h0) as u32 as u64) | ((_mm256_movemask_epi8(h1) as u32 as u64) << 32); if m0 != 0 { return p + m0.trailing_zeros() as usize; }
                 let m1 = (_mm256_movemask_epi8(h2) as u32 as u64) | ((_mm256_movemask_epi8(h3) as u32 as u64) << 32); return p + 64 + m1.trailing_zeros() as usize; } p += 128; } while p + 32 <= he { let h = eol32!(p);
             if _mm256_testz_si256(h, h) == 0 { return p + (_mm256_movemask_epi8(h) as u32).trailing_zeros() as usize; } p += 32; } find_eol_swar(buf, p, he) });
-#[inline(always)]
+#[inline]
 unsafe fn get_header_tier<B: SimdBlock>(buf: &[u8], hs: usize, he: usize, name: &[u8], (fm0, t0, lf0, lt0): (u8, u8, u8, u8)) -> Option<(Span, usize)> {
     // SAFETY: caller verified `buf.len() >= B::LANES`, `he <= buf.len()`, and CPU feature support for `B`.
     unsafe {
@@ -2753,7 +2753,7 @@ impl HeaderIndexBlock for HeaderIndexAvx2_64 {
     }
 }
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[inline(always)]
+#[inline]
 unsafe fn build_header_index_tier<B: HeaderIndexBlock>(buf: &[u8], hs: usize, he: usize, idx: &mut marbhttp_header_secure::HeaderIndex) {
     // SAFETY: caller verified CPU feature support for `B` and `he >= B::WIDTH` with `hs < he <= buf.len()`.
     unsafe {
