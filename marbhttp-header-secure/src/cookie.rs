@@ -13,7 +13,12 @@ use crate::{
     swar_bad_vchar8, tchar_name_valid, trim_ows, write_i64_sink, ByteSink, SinkOverflow, StreamCursor, CF_COOKIE, CHAR_FLAGS,
 };
 #[cfg(feature = "alloc")]
-use alloc::vec::Vec;
+use crate::{
+    arena::{find_empty_slot, KeyTable, INTMAP_EMPTY},
+    Span,
+};
+#[cfg(feature = "alloc")]
+use alloc::{vec, vec::Vec};
 
 doc_enum! { /// Error returned when parsing, validating, or encoding a `Cookie` or `Set-Cookie` header fails RFC 6265 / RFC 6265bis checks.
 #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum CookieError {
@@ -1011,5 +1016,1022 @@ impl SetCookie<'_> {
     #[inline]
     pub fn matches_path(&self, request_path: &[u8]) -> bool {
         path_matches(request_path, self.path.unwrap_or(b"/"))
+    }
+}
+
+#[cfg(feature = "alloc")]
+const COOKIE_SLOT_NONE: u32 = u32::MAX;
+#[cfg(feature = "alloc")]
+const CF_HOST_ONLY: u8 = 1 << 0;
+#[cfg(feature = "alloc")]
+const CF_SECURE: u8 = 1 << 1;
+#[cfg(feature = "alloc")]
+const CF_HTTP_ONLY: u8 = 1 << 2;
+#[cfg(feature = "alloc")]
+const CF_PERSISTENT: u8 = 1 << 3;
+#[cfg(feature = "alloc")]
+const CF_PARTITIONED: u8 = 1 << 4;
+#[cfg(feature = "alloc")]
+const CF_HAS_EXPIRES: u8 = 1 << 5;
+#[cfg(feature = "alloc")]
+const CF_ALIVE: u8 = 1 << 6;
+
+#[cfg(feature = "alloc")]
+#[inline(always)]
+const fn encode_same_site_tag(ss: Option<SameSite>) -> u8 {
+    match ss {
+        None => 0,
+        Some(SameSite::Strict) => 1,
+        Some(SameSite::Lax) => 2,
+        Some(SameSite::None) => 3,
+    }
+}
+
+#[cfg(feature = "alloc")]
+#[inline(always)]
+const fn decode_same_site_tag(tag: u8) -> Option<SameSite> {
+    match tag {
+        1 => Some(SameSite::Strict),
+        2 => Some(SameSite::Lax),
+        3 => Some(SameSite::None),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "alloc")]
+#[inline(always)]
+fn hash_domain_ci(domain: &[u8], seed: u64) -> u64 {
+    let h = _swar::hash_bytes_wy::<true>(domain, seed);
+    if h == INTMAP_EMPTY {
+        0
+    } else {
+        h
+    }
+}
+
+#[cfg(feature = "alloc")]
+#[inline]
+fn is_valid_host_bytes(host: &[u8]) -> bool {
+    !host.is_empty() && host.iter().all(|&b| (0x21..=0x7e).contains(&b) && !matches!(b, b'/' | b'?' | b'#' | b';' | b'\\' | b'"'))
+}
+
+#[cfg(feature = "alloc")]
+#[inline]
+fn has_secure_or_host_prefix(name: &[u8]) -> bool {
+    name.len() >= 7 && name[0] == b'_' && name[1] == b'_' && ((name[6] == b'-' && eq_ascii_4(name, 2, b"host")) || (name.len() >= 9 && name[8] == b'-' && eq_ascii_4(name, 2, b"secu") && eq_ascii_4(name, 4, b"cure")))
+}
+
+#[cfg(feature = "alloc")]
+enum LowerHostBuf {
+    Stack([u8; 64], u8),
+    Heap(Vec<u8>),
+}
+
+#[cfg(feature = "alloc")]
+impl LowerHostBuf {
+    #[inline]
+    fn from_ascii_lower(src: &[u8]) -> Self {
+        if src.len() <= 64 {
+            let mut buf = [0u8; 64];
+            _swar::copy_lower_ascii_swar(&mut buf, src);
+            Self::Stack(buf, src.len() as u8)
+        } else {
+            let mut v = vec![0u8; src.len()];
+            _swar::copy_lower_ascii_swar(&mut v, src);
+            Self::Heap(v)
+        }
+    }
+
+    #[inline(always)]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Stack(buf, len) => &buf[..*len as usize],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+/// Memory and capacity bounds for [`CookieJar`] against untrusted upstream servers.
+#[cfg(feature = "alloc")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CookieJarLimits {
+    /// Maximum total number of stored cookies across all domains (default: `3000`).
+    pub max_cookies: usize,
+    /// Maximum number of stored cookies per domain key (default: `50`).
+    pub max_per_domain: usize,
+    /// Maximum total live byte size of stored cookie fields (`name + value + domain + path`; default: `1 MiB`).
+    pub max_bytes: usize,
+}
+
+#[cfg(feature = "alloc")]
+impl Default for CookieJarLimits {
+    #[inline]
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl CookieJarLimits {
+    /// Default RFC 6265 §6.1-inspired limits (`3000` total cookies, `50` per domain, `1 MiB` live bytes).
+    pub const DEFAULT: Self = Self { max_cookies: 3000, max_per_domain: 50, max_bytes: 1024 * 1024 };
+
+    /// Creates a [`CookieJarLimits`] initialized to [`Self::DEFAULT`].
+    #[inline]
+    pub const fn new() -> Self {
+        Self::DEFAULT
+    }
+
+    /// Sets the maximum total number of stored cookies.
+    #[inline(always)]
+    pub const fn with_max_cookies(mut self, max_cookies: usize) -> Self {
+        self.max_cookies = max_cookies;
+        self
+    }
+
+    /// Sets the maximum number of cookies per domain key.
+    #[inline(always)]
+    pub const fn with_max_per_domain(mut self, max_per_domain: usize) -> Self {
+        self.max_per_domain = max_per_domain;
+        self
+    }
+
+    /// Sets the maximum total live byte size of stored cookies.
+    #[inline(always)]
+    pub const fn with_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+}
+
+/// Zero-copy borrowed view of a cookie stored inside a [`CookieJar`].
+#[cfg(feature = "alloc")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoredCookieRef<'a> {
+    /// Cookie name bytes.
+    pub name: &'a [u8],
+    /// Cookie value bytes.
+    pub value: &'a [u8],
+    /// Canonical lowercase domain bytes.
+    pub domain: &'a [u8],
+    /// Cookie path bytes.
+    pub path: &'a [u8],
+    /// Expiry timestamp in Unix seconds, or `None` for session cookies.
+    pub expires_at: Option<i64>,
+    /// Monotonic creation sequence number (preserved across in-place replacement per RFC 6265 §5.3).
+    pub creation_seq: u64,
+    /// Whether this cookie is host-only (sent only to the exact origin host).
+    pub host_only: bool,
+    /// Whether the `Secure` attribute is set.
+    pub secure: bool,
+    /// Whether the `HttpOnly` attribute is set.
+    pub http_only: bool,
+    /// Whether this cookie is persistent (`Max-Age` or valid `Expires` was present).
+    pub persistent: bool,
+    /// Parsed `SameSite` attribute, if present.
+    pub same_site: Option<SameSite>,
+    /// Whether the `Partitioned` (CHIPS) attribute is set.
+    pub partitioned: bool,
+}
+
+#[cfg(feature = "alloc")]
+#[derive(Clone, Copy, Debug)]
+struct CookieSlot {
+    name: Span,
+    value: Span,
+    domain: Span,
+    path: Span,
+    expires_at: i64,
+    creation_seq: u64,
+    next_in_domain: u32,
+    flags: u8,
+    same_site: u8,
+}
+
+#[cfg(feature = "alloc")]
+impl CookieSlot {
+    #[inline(always)]
+    const fn is_alive(self) -> bool {
+        (self.flags & CF_ALIVE) != 0
+    }
+
+    #[inline(always)]
+    const fn is_host_only(self) -> bool {
+        (self.flags & CF_HOST_ONLY) != 0
+    }
+
+    #[inline(always)]
+    const fn is_secure(self) -> bool {
+        (self.flags & CF_SECURE) != 0
+    }
+
+    #[inline(always)]
+    const fn is_http_only(self) -> bool {
+        (self.flags & CF_HTTP_ONLY) != 0
+    }
+
+    #[inline(always)]
+    const fn is_persistent(self) -> bool {
+        (self.flags & CF_PERSISTENT) != 0
+    }
+
+    #[inline(always)]
+    const fn is_partitioned(self) -> bool {
+        (self.flags & CF_PARTITIONED) != 0
+    }
+
+    #[inline(always)]
+    const fn is_expired_at(self, now_secs: i64) -> bool {
+        (self.flags & CF_HAS_EXPIRES) != 0 && self.expires_at <= now_secs
+    }
+
+    #[inline(always)]
+    const fn byte_len(self) -> usize {
+        self.name.len as usize + self.value.len as usize + self.domain.len as usize + self.path.len as usize
+    }
+
+    #[inline(always)]
+    fn as_ref<'a>(self, buf: &'a [u8]) -> StoredCookieRef<'a> {
+        StoredCookieRef {
+            name: self.name.as_slice(buf),
+            value: self.value.as_slice(buf),
+            domain: self.domain.as_slice(buf),
+            path: self.path.as_slice(buf),
+            expires_at: ((self.flags & CF_HAS_EXPIRES) != 0).then_some(self.expires_at),
+            creation_seq: self.creation_seq,
+            host_only: self.is_host_only(),
+            secure: self.is_secure(),
+            http_only: self.is_http_only(),
+            persistent: self.is_persistent(),
+            same_site: decode_same_site_tag(self.same_site),
+            partitioned: self.is_partitioned(),
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
+#[derive(Clone, Copy, Debug)]
+struct DomainChain {
+    head: u32,
+    count: u32,
+}
+
+#[cfg(feature = "alloc")]
+#[cold]
+#[inline(never)]
+fn grow_domain_table(table: &mut KeyTable<false>, chains: &mut Vec<DomainChain>) {
+    let mut next_chains = vec![DomainChain { head: COOKIE_SLOT_NONE, count: 0 }; (table.keys.len() * 2).max(16)];
+    table.rehash_keys(|old_i, new_i| next_chains[new_i] = chains[old_i]);
+    *chains = next_chains;
+}
+
+/// Stateful, alloc-backed RFC 6265 HTTP client cookie store indexed by domain via a keyed open-addressed table.
+///
+/// Stores cookie bytes in a single flat arena with compact [`Span`] slots and intrusive per-domain chains,
+/// providing O(1) per-label domain suffix lookups, RFC 6265 §5.3 storage/replacement/eviction, RFC 6265 §5.4
+/// longest-path + creation-order `Cookie` header serialization into any [`ByteSink`], and strict DoS bounds
+/// via [`CookieJarLimits`].
+///
+/// # `no_std` Seeding
+///
+/// Under `std`, hashing is automatically seeded from `std::collections::hash_map::RandomState`.
+/// On `no_std` targets without ASLR handling untrusted input, pass a CSPRNG seed via [`CookieJar::with_seed`]
+/// or [`CookieJar::with_seed_and_limits`].
+#[cfg(feature = "alloc")]
+#[derive(Clone, Debug)]
+pub struct CookieJar {
+    buf: Vec<u8>,
+    slots: Vec<CookieSlot>,
+    free_head: u32,
+    domain_table: KeyTable<false>,
+    domain_chains: Vec<DomainChain>,
+    len: usize,
+    live_bytes: usize,
+    dead_bytes: usize,
+    next_seq: u64,
+    limits: CookieJarLimits,
+}
+
+#[cfg(feature = "alloc")]
+impl Default for CookieJar {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl CookieJar {
+    /// Creates an empty [`CookieJar`] with [`CookieJarLimits::DEFAULT`] and a randomized per-instance hash seed.
+    #[inline]
+    pub const fn new() -> Self {
+        Self::with_limits(CookieJarLimits::DEFAULT)
+    }
+
+    /// Creates an empty [`CookieJar`] with explicit [`CookieJarLimits`] and a randomized per-instance hash seed.
+    #[inline]
+    pub const fn with_limits(limits: CookieJarLimits) -> Self {
+        Self { buf: Vec::new(), slots: Vec::new(), free_head: COOKIE_SLOT_NONE, domain_table: KeyTable::new(), domain_chains: Vec::new(), len: 0, live_bytes: 0, dead_bytes: 0, next_seq: 1, limits }
+    }
+
+    /// Creates an empty [`CookieJar`] with an explicit deterministic hash `seed` and [`CookieJarLimits::DEFAULT`].
+    #[inline]
+    pub const fn with_seed(seed: u64) -> Self {
+        Self::with_seed_and_limits(seed, CookieJarLimits::DEFAULT)
+    }
+
+    /// Creates an empty [`CookieJar`] with an explicit deterministic hash `seed` and [`CookieJarLimits`].
+    #[inline]
+    pub const fn with_seed_and_limits(seed: u64, limits: CookieJarLimits) -> Self {
+        Self { buf: Vec::new(), slots: Vec::new(), free_head: COOKIE_SLOT_NONE, domain_table: KeyTable::with_seed(seed), domain_chains: Vec::new(), len: 0, live_bytes: 0, dead_bytes: 0, next_seq: 1, limits }
+    }
+
+    /// Returns the configured [`CookieJarLimits`].
+    #[inline(always)]
+    pub const fn limits(&self) -> CookieJarLimits {
+        self.limits
+    }
+
+    /// Returns the number of currently stored cookies.
+    #[inline(always)]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` if no cookies are stored.
+    #[inline(always)]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Returns the total live byte size (`name + value + domain + path`) of stored cookies.
+    #[inline(always)]
+    pub const fn live_bytes(&self) -> usize {
+        self.live_bytes
+    }
+
+    /// Returns the number of distinct domain keys currently indexed.
+    #[inline(always)]
+    pub const fn domain_count(&self) -> usize {
+        self.domain_table.len
+    }
+
+    #[inline]
+    fn find_domain_bucket(&self, domain: &[u8]) -> Option<usize> {
+        if self.domain_table.len == 0 {
+            return None;
+        }
+        let h = hash_domain_ci(domain, self.domain_table.seed);
+        self.domain_table.find_by(h, |bucket| {
+            let head = self.domain_chains[bucket].head;
+            head != COOKIE_SLOT_NONE && crate::eq_ascii_ci_fast(self.slots[head as usize].domain.as_slice(&self.buf), domain)
+        })
+    }
+
+    #[inline]
+    fn get_or_insert_domain_bucket(&mut self, domain: &[u8]) -> usize {
+        let seed = self.domain_table.ensure_seed();
+        let h = hash_domain_ci(domain, seed);
+        let (bucket, existed) = match self.domain_table.probe_insert_by(h, |b| {
+            let head = self.domain_chains[b].head;
+            head != COOKIE_SLOT_NONE && crate::eq_ascii_ci_fast(self.slots[head as usize].domain.as_slice(&self.buf), domain)
+        }) {
+            Some(found) => found,
+            None => {
+                grow_domain_table(&mut self.domain_table, &mut self.domain_chains);
+                (find_empty_slot::<false>(&self.domain_table.keys, self.domain_table.seed, h), false)
+            }
+        };
+        if !existed {
+            self.domain_table.keys[bucket] = h;
+            self.domain_table.len += 1;
+            self.domain_chains[bucket] = DomainChain { head: COOKIE_SLOT_NONE, count: 0 };
+        }
+        bucket
+    }
+
+    #[inline]
+    fn free_slot(&mut self, idx: u32) {
+        let slot = &mut self.slots[idx as usize];
+        let bytes = slot.byte_len();
+        slot.flags = 0;
+        slot.next_in_domain = self.free_head;
+        self.free_head = idx;
+        self.len = self.len.saturating_sub(1);
+        self.live_bytes = self.live_bytes.saturating_sub(bytes);
+        self.dead_bytes = self.dead_bytes.saturating_add(bytes);
+    }
+
+    fn unlink_slot_from_bucket(&mut self, bucket: usize, target_idx: u32) -> bool {
+        let mut prev = COOKIE_SLOT_NONE;
+        let mut cur = self.domain_chains[bucket].head;
+        while cur != COOKIE_SLOT_NONE {
+            let next = self.slots[cur as usize].next_in_domain;
+            if cur == target_idx {
+                if prev == COOKIE_SLOT_NONE {
+                    self.domain_chains[bucket].head = next;
+                } else {
+                    self.slots[prev as usize].next_in_domain = next;
+                }
+                self.domain_chains[bucket].count = self.domain_chains[bucket].count.saturating_sub(1);
+                if self.domain_chains[bucket].count == 0 {
+                    let chains = &mut self.domain_chains;
+                    self.domain_table.delete_at(bucket, |dst, src| chains[dst] = chains[src]);
+                }
+                self.free_slot(target_idx);
+                return true;
+            }
+            prev = cur;
+            cur = next;
+        }
+        false
+    }
+
+    fn remove_matching(&mut self, domain: &[u8], name: &[u8], path: &[u8]) -> bool {
+        let Some(bucket) = self.find_domain_bucket(domain) else {
+            return false;
+        };
+        let mut cur = self.domain_chains[bucket].head;
+        while cur != COOKIE_SLOT_NONE {
+            let slot = self.slots[cur as usize];
+            if slot.name.as_slice(&self.buf) == name && slot.path.as_slice(&self.buf) == path {
+                let removed = self.unlink_slot_from_bucket(bucket, cur);
+                self.maybe_compact();
+                return removed;
+            }
+            cur = slot.next_in_domain;
+        }
+        false
+    }
+
+    fn purge_expired_in_bucket(&mut self, bucket: usize, now_secs: i64, exclude_slot: Option<u32>) -> usize {
+        let mut removed = 0usize;
+        let mut prev = COOKIE_SLOT_NONE;
+        let mut cur = self.domain_chains[bucket].head;
+        while cur != COOKIE_SLOT_NONE {
+            let slot = self.slots[cur as usize];
+            let next = slot.next_in_domain;
+            if Some(cur) != exclude_slot && slot.is_expired_at(now_secs) {
+                if prev == COOKIE_SLOT_NONE {
+                    self.domain_chains[bucket].head = next;
+                } else {
+                    self.slots[prev as usize].next_in_domain = next;
+                }
+                self.domain_chains[bucket].count = self.domain_chains[bucket].count.saturating_sub(1);
+                self.free_slot(cur);
+                removed += 1;
+            } else {
+                prev = cur;
+            }
+            cur = next;
+        }
+        if self.domain_chains[bucket].count == 0 {
+            let chains = &mut self.domain_chains;
+            self.domain_table.delete_at(bucket, |dst, src| chains[dst] = chains[src]);
+        }
+        removed
+    }
+
+    fn evict_oldest_in_bucket(&mut self, bucket: usize) -> bool {
+        let mut cur = self.domain_chains[bucket].head;
+        let mut oldest = COOKIE_SLOT_NONE;
+        let mut oldest_seq = u64::MAX;
+        while cur != COOKIE_SLOT_NONE {
+            let slot = self.slots[cur as usize];
+            if slot.creation_seq < oldest_seq {
+                oldest_seq = slot.creation_seq;
+                oldest = cur;
+            }
+            cur = slot.next_in_domain;
+        }
+        oldest != COOKIE_SLOT_NONE && self.unlink_slot_from_bucket(bucket, oldest)
+    }
+
+    fn evict_oldest_global(&mut self, exclude_slot: Option<u32>) -> bool {
+        let mut oldest = COOKIE_SLOT_NONE;
+        let mut oldest_seq = u64::MAX;
+        for (idx, slot) in self.slots.iter().enumerate() {
+            let u = idx as u32;
+            if slot.is_alive() && Some(u) != exclude_slot && slot.creation_seq < oldest_seq {
+                oldest_seq = slot.creation_seq;
+                oldest = u;
+            }
+        }
+        if oldest == COOKIE_SLOT_NONE {
+            return false;
+        }
+        let dom_span = self.slots[oldest as usize].domain;
+        let dom = LowerHostBuf::from_ascii_lower(dom_span.as_slice(&self.buf));
+        let Some(bucket) = self.find_domain_bucket(dom.as_slice()) else {
+            return false;
+        };
+        self.unlink_slot_from_bucket(bucket, oldest)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compact_arena(&mut self) {
+        if self.len == 0 {
+            self.buf.clear();
+            self.slots.clear();
+            self.free_head = COOKIE_SLOT_NONE;
+            self.live_bytes = 0;
+            self.dead_bytes = 0;
+            return;
+        }
+        let mut new_buf = Vec::with_capacity(self.live_bytes);
+        for slot in &mut self.slots {
+            if !slot.is_alive() {
+                continue;
+            }
+            let copy_span = |sp: Span, old: &[u8], dst: &mut Vec<u8>| -> Span {
+                let off = dst.len() as u32;
+                dst.extend_from_slice(sp.as_slice(old));
+                Span { off, len: sp.len }
+            };
+            slot.name = copy_span(slot.name, &self.buf, &mut new_buf);
+            slot.value = copy_span(slot.value, &self.buf, &mut new_buf);
+            slot.domain = copy_span(slot.domain, &self.buf, &mut new_buf);
+            slot.path = copy_span(slot.path, &self.buf, &mut new_buf);
+        }
+        self.buf = new_buf;
+        self.dead_bytes = 0;
+    }
+
+    #[inline]
+    fn maybe_compact(&mut self) {
+        if (self.len == 0 && (!self.buf.is_empty() || !self.slots.is_empty())) || (self.dead_bytes > 0 && ((self.dead_bytes >= 1024 && self.dead_bytes * 2 >= self.buf.len()) || self.buf.len() > self.limits.max_bytes)) {
+            self.compact_arena();
+        }
+    }
+
+    #[inline]
+    fn append_bytes(&mut self, bytes: &[u8]) -> Result<Span, CookieError> {
+        let off = u32::try_from(self.buf.len()).map_err(|_| CookieError::Overflow)?;
+        let len = u32::try_from(bytes.len()).map_err(|_| CookieError::Overflow)?;
+        self.buf.extend_from_slice(bytes);
+        Ok(Span { off, len })
+    }
+
+    /// Ingests a parsed [`SetCookie`] per RFC 6265 §5.3 using explicit Unix seconds `now_secs` and a
+    /// caller-supplied `is_public_suffix` predicate to block eTLD supercookies without embedding a static PSL table.
+    ///
+    /// Returns `Ok(true)` if the cookie was stored or updated, `Ok(false)` if it was ignored per RFC 6265
+    /// (domain mismatch, IP-literal domain cookie, public-suffix rejection, immediate expiry/removal, or
+    /// exceeding [`CookieJarLimits`]), or `Err(CookieError)` if syntax or RFC 6265bis security invariants failed.
+    pub fn store_set_cookie_with_psl(
+        &mut self, set_cookie: &SetCookie<'_>, request_host: &[u8], request_path: &[u8], is_secure: bool, now_secs: i64, mut is_public_suffix: impl FnMut(&[u8]) -> bool,
+    ) -> Result<bool, CookieError> {
+        ensure!(!set_cookie.name.is_empty(), CookieError::EmptyName);
+        ensure!(tchar_name_valid(set_cookie.name), CookieError::InvalidName);
+        ensure!(is_valid_cookie_value(set_cookie.value), CookieError::InvalidValue);
+        set_cookie.validate_security()?;
+        if has_secure_or_host_prefix(set_cookie.name) {
+            ensure!(is_secure, CookieError::InsecurePrefix);
+        }
+        if !is_valid_host_bytes(request_host) {
+            return Ok(false);
+        }
+
+        let norm_req_host = LowerHostBuf::from_ascii_lower(request_host);
+        let (cookie_domain, host_only) = match set_cookie.domain {
+            Some(raw_dom) => {
+                let stripped = raw_dom.strip_prefix(b".").unwrap_or(raw_dom);
+                if !is_valid_host_bytes(stripped) || stripped.starts_with(b".") || stripped.ends_with(b".") {
+                    return Ok(false);
+                }
+                if is_ip_literal(stripped) || is_ip_literal(request_host) {
+                    return Ok(false);
+                }
+                if !domain_matches(request_host, raw_dom) {
+                    return Ok(false);
+                }
+                let norm_dom = LowerHostBuf::from_ascii_lower(stripped);
+                if is_public_suffix(norm_dom.as_slice()) {
+                    if norm_dom.as_slice() == norm_req_host.as_slice() {
+                        (norm_req_host, true)
+                    } else {
+                        return Ok(false);
+                    }
+                } else {
+                    (norm_dom, false)
+                }
+            }
+            None => (norm_req_host, true),
+        };
+
+        let cookie_path = match set_cookie.path {
+            Some(p) if p.starts_with(b"/") => p,
+            _ => default_path(request_path),
+        };
+
+        let (persistent, has_expires, expires_at) = if let Some(max_age) = set_cookie.max_age {
+            if max_age <= 0 {
+                self.remove_matching(cookie_domain.as_slice(), set_cookie.name, cookie_path);
+                return Ok(false);
+            }
+            (true, true, now_secs.saturating_add(max_age))
+        } else if let Some(raw_exp) = set_cookie.expires {
+            match HttpDate::parse(raw_exp) {
+                Ok(dt) => {
+                    let exp = dt.to_unix_secs();
+                    if exp <= now_secs {
+                        self.remove_matching(cookie_domain.as_slice(), set_cookie.name, cookie_path);
+                        return Ok(false);
+                    }
+                    (true, true, exp)
+                }
+                Err(_) => (false, false, 0),
+            }
+        } else {
+            (false, false, 0)
+        };
+
+        let cookie_bytes = set_cookie.name.len().saturating_add(set_cookie.value.len()).saturating_add(cookie_domain.as_slice().len()).saturating_add(cookie_path.len());
+        if self.limits.max_cookies == 0 || self.limits.max_per_domain == 0 || cookie_bytes > self.limits.max_bytes {
+            return Ok(false);
+        }
+
+        let flags = CF_ALIVE
+            | if host_only { CF_HOST_ONLY } else { 0 }
+            | if set_cookie.secure { CF_SECURE } else { 0 }
+            | if set_cookie.http_only { CF_HTTP_ONLY } else { 0 }
+            | if persistent { CF_PERSISTENT } else { 0 }
+            | if set_cookie.partitioned { CF_PARTITIONED } else { 0 }
+            | if has_expires { CF_HAS_EXPIRES } else { 0 };
+        let same_site = encode_same_site_tag(set_cookie.same_site);
+
+        // Check for existing (name, domain, path) replacement preserving creation_seq.
+        if let Some(bucket) = self.find_domain_bucket(cookie_domain.as_slice()) {
+            let mut cur = self.domain_chains[bucket].head;
+            while cur != COOKIE_SLOT_NONE {
+                let slot = self.slots[cur as usize];
+                if slot.name.as_slice(&self.buf) == set_cookie.name && slot.path.as_slice(&self.buf) == cookie_path {
+                    let old_val_len = slot.value.len as usize;
+                    let new_val_len = set_cookie.value.len();
+                    if new_val_len > old_val_len {
+                        let growth = new_val_len - old_val_len;
+                        if self.live_bytes.saturating_add(growth) > self.limits.max_bytes {
+                            self.purge_expired_except(now_secs, Some(cur));
+                            while self.live_bytes.saturating_add(growth) > self.limits.max_bytes {
+                                if !self.evict_oldest_global(Some(cur)) {
+                                    return Ok(false);
+                                }
+                            }
+                        }
+                    }
+                    if new_val_len <= old_val_len {
+                        let start = slot.value.off as usize;
+                        self.buf[start..start + new_val_len].copy_from_slice(set_cookie.value);
+                        self.slots[cur as usize].value.len = new_val_len as u32;
+                        self.dead_bytes = self.dead_bytes.saturating_add(old_val_len - new_val_len);
+                    } else {
+                        if self.dead_bytes > 0 && self.buf.len().saturating_add(new_val_len) > self.limits.max_bytes {
+                            self.compact_arena();
+                        }
+                        let new_span = self.append_bytes(set_cookie.value)?;
+                        self.slots[cur as usize].value = new_span;
+                        self.dead_bytes = self.dead_bytes.saturating_add(old_val_len);
+                    }
+                    self.live_bytes = self.live_bytes - old_val_len + new_val_len;
+                    self.slots[cur as usize].expires_at = expires_at;
+                    self.slots[cur as usize].flags = flags;
+                    self.slots[cur as usize].same_site = same_site;
+                    self.maybe_compact();
+                    return Ok(true);
+                }
+                cur = slot.next_in_domain;
+            }
+
+            // Enforce per-domain limit before inserting a new cookie for this domain.
+            if self.domain_chains[bucket].count as usize >= self.limits.max_per_domain {
+                self.purge_expired_in_bucket(bucket, now_secs, None);
+                if let Some(b) = self.find_domain_bucket(cookie_domain.as_slice()) {
+                    while self.domain_chains[b].count as usize >= self.limits.max_per_domain {
+                        if !self.evict_oldest_in_bucket(b) {
+                            break;
+                        }
+                        if self.find_domain_bucket(cookie_domain.as_slice()).is_none() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Enforce global count and byte limits.
+        if self.len >= self.limits.max_cookies || self.live_bytes.saturating_add(cookie_bytes) > self.limits.max_bytes {
+            self.purge_expired(now_secs);
+            while self.len >= self.limits.max_cookies || self.live_bytes.saturating_add(cookie_bytes) > self.limits.max_bytes {
+                if !self.evict_oldest_global(None) {
+                    return Ok(false);
+                }
+            }
+        }
+
+        if self.dead_bytes > 0 && self.buf.len().saturating_add(cookie_bytes) > self.limits.max_bytes {
+            self.compact_arena();
+        }
+
+        let name_span = self.append_bytes(set_cookie.name)?;
+        let val_span = self.append_bytes(set_cookie.value)?;
+        let dom_span = self.append_bytes(cookie_domain.as_slice())?;
+        let path_span = self.append_bytes(cookie_path)?;
+
+        let creation_seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+
+        let bucket = self.get_or_insert_domain_bucket(cookie_domain.as_slice());
+        let old_head = self.domain_chains[bucket].head;
+        let new_slot = CookieSlot { name: name_span, value: val_span, domain: dom_span, path: path_span, expires_at, creation_seq, next_in_domain: old_head, flags, same_site };
+        let slot_idx = if self.free_head != COOKIE_SLOT_NONE {
+            let idx = self.free_head;
+            self.free_head = self.slots[idx as usize].next_in_domain;
+            self.slots[idx as usize] = new_slot;
+            idx
+        } else {
+            let idx = u32::try_from(self.slots.len()).map_err(|_| CookieError::Overflow)?;
+            self.slots.push(new_slot);
+            idx
+        };
+
+        self.domain_chains[bucket].head = slot_idx;
+        self.domain_chains[bucket].count += 1;
+        self.len += 1;
+        self.live_bytes += cookie_bytes;
+        Ok(true)
+    }
+
+    /// Ingests a parsed [`SetCookie`] per RFC 6265 §5.3 using explicit Unix seconds `now_secs`.
+    #[inline]
+    pub fn store_set_cookie(&mut self, set_cookie: &SetCookie<'_>, request_host: &[u8], request_path: &[u8], is_secure: bool, now_secs: i64) -> Result<bool, CookieError> {
+        self.store_set_cookie_with_psl(set_cookie, request_host, request_path, is_secure, now_secs, |_| false)
+    }
+
+    /// Ingests a parsed [`SetCookie`] per RFC 6265 §5.3 using an [`HttpDate`] timestamp.
+    #[inline]
+    pub fn store_set_cookie_at(&mut self, set_cookie: &SetCookie<'_>, request_host: &[u8], request_path: &[u8], is_secure: bool, now: HttpDate) -> Result<bool, CookieError> {
+        self.store_set_cookie(set_cookie, request_host, request_path, is_secure, now.to_unix_secs())
+    }
+
+    /// Parses and ingests a raw `Set-Cookie` header value per RFC 6265 §5.3 with explicit Unix seconds `now_secs`
+    /// and a caller-supplied `is_public_suffix` predicate.
+    #[inline]
+    pub fn store_raw_with_psl(&mut self, set_cookie_header: &[u8], request_host: &[u8], request_path: &[u8], is_secure: bool, now_secs: i64, is_public_suffix: impl FnMut(&[u8]) -> bool) -> Result<bool, CookieError> {
+        let sc = SetCookie::parse(set_cookie_header)?;
+        self.store_set_cookie_with_psl(&sc, request_host, request_path, is_secure, now_secs, is_public_suffix)
+    }
+
+    /// Parses and ingests a raw `Set-Cookie` header value per RFC 6265 §5.3 using explicit Unix seconds `now_secs`.
+    #[inline]
+    pub fn store_raw(&mut self, set_cookie_header: &[u8], request_host: &[u8], request_path: &[u8], is_secure: bool, now_secs: i64) -> Result<bool, CookieError> {
+        let sc = SetCookie::parse(set_cookie_header)?;
+        self.store_set_cookie(&sc, request_host, request_path, is_secure, now_secs)
+    }
+
+    /// Parses and ingests a raw `Set-Cookie` header value per RFC 6265 §5.3 using an [`HttpDate`] timestamp.
+    #[inline]
+    pub fn store_raw_at(&mut self, set_cookie_header: &[u8], request_host: &[u8], request_path: &[u8], is_secure: bool, now: HttpDate) -> Result<bool, CookieError> {
+        self.store_raw(set_cookie_header, request_host, request_path, is_secure, now.to_unix_secs())
+    }
+
+    fn collect_matching_slots(&self, request_host: &[u8], request_path: &[u8], is_secure: bool, is_http_api: bool, now_secs: i64, out: &mut Vec<u32>) {
+        if self.len == 0 || !is_valid_host_bytes(request_host) {
+            return;
+        }
+        let req_path = if request_path.is_empty() { b"/".as_slice() } else { request_path };
+        let host_is_ip = is_ip_literal(request_host);
+        let mut suffix_start = 0usize;
+        loop {
+            let suffix = &request_host[suffix_start..];
+            let exact = suffix_start == 0;
+            if let Some(bucket) = self.find_domain_bucket(suffix) {
+                let mut cur = self.domain_chains[bucket].head;
+                while cur != COOKIE_SLOT_NONE {
+                    let slot = self.slots[cur as usize];
+                    if (exact || !slot.is_host_only())
+                        && (!slot.is_secure() || is_secure)
+                        && (!slot.is_http_only() || is_http_api)
+                        && !slot.is_expired_at(now_secs)
+                        && path_matches(req_path, slot.path.as_slice(&self.buf))
+                    {
+                        out.push(cur);
+                    }
+                    cur = slot.next_in_domain;
+                }
+            }
+            if host_is_ip {
+                break;
+            }
+            let Some(dot) = _swar::find_byte_from_swar(request_host, suffix_start, b'.') else {
+                break;
+            };
+            suffix_start = dot + 1;
+            if suffix_start >= request_host.len() {
+                break;
+            }
+        }
+        out.sort_unstable_by(|&a, &b| {
+            let sa = self.slots[a as usize];
+            let sb = self.slots[b as usize];
+            sb.path.len.cmp(&sa.path.len).then_with(|| sa.creation_seq.cmp(&sb.creation_seq))
+        });
+    }
+
+    /// Returns all cookies matching `(request_host, request_path, is_secure, is_http_api)` at `now_secs`,
+    /// sorted per RFC 6265 §5.4 (descending `path.len()`, then ascending `creation_seq`).
+    pub fn matching_cookies(&self, request_host: &[u8], request_path: &[u8], is_secure: bool, is_http_api: bool, now_secs: i64) -> Vec<StoredCookieRef<'_>> {
+        let mut idxs = Vec::new();
+        self.collect_matching_slots(request_host, request_path, is_secure, is_http_api, now_secs, &mut idxs);
+        idxs.into_iter().map(|i| self.slots[i as usize].as_ref(&self.buf)).collect()
+    }
+
+    /// Returns all cookies matching the request at [`HttpDate`] `now`, sorted per RFC 6265 §5.4.
+    #[inline]
+    pub fn matching_cookies_at(&self, request_host: &[u8], request_path: &[u8], is_secure: bool, is_http_api: bool, now: HttpDate) -> Vec<StoredCookieRef<'_>> {
+        self.matching_cookies(request_host, request_path, is_secure, is_http_api, now.to_unix_secs())
+    }
+
+    #[inline(never)]
+    fn write_cookie_header_dyn(&self, request_host: &[u8], request_path: &[u8], is_secure: bool, is_http_api: bool, now_secs: i64, out: &mut dyn ByteSink) -> Result<usize, SinkOverflow> {
+        let mut idxs = Vec::new();
+        self.collect_matching_slots(request_host, request_path, is_secure, is_http_api, now_secs, &mut idxs);
+        if idxs.is_empty() {
+            return Ok(0);
+        }
+        if out.is_unbounded() {
+            let est: usize = idxs.iter().map(|&i| self.slots[i as usize].name.len as usize + self.slots[i as usize].value.len as usize + 3).sum();
+            out.reserve(est);
+        }
+        write_atomic(out, |s| {
+            for (pos, &idx) in idxs.iter().enumerate() {
+                let slot = self.slots[idx as usize];
+                if pos > 0 {
+                    s.try_extend_from_slice(b"; ")?;
+                }
+                s.try_extend_from_slice(slot.name.as_slice(&self.buf))?;
+                s.try_push(b'=')?;
+                s.try_extend_from_slice(slot.value.as_slice(&self.buf))?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Transactionally formats matching cookies into an RFC 6265 §5.4 `Cookie` header value in `out`
+    /// (sorted by descending `path.len()` then ascending `creation_seq`). Includes `HttpOnly` cookies.
+    ///
+    /// Writes `0` bytes and returns `Ok(0)` when no cookies match.
+    #[inline(always)]
+    pub fn write_cookie_header<S: ByteSink + ?Sized>(&self, request_host: &[u8], request_path: &[u8], is_secure: bool, now_secs: i64, out: &mut S) -> Result<usize, SinkOverflow> {
+        self.write_cookie_header_dyn(request_host, request_path, is_secure, true, now_secs, &mut crate::sink::DynSinkRef(out))
+    }
+
+    /// Transactionally formats matching cookies into `out`, controlling `HttpOnly` visibility via `is_http_api`
+    /// (`false` excludes `HttpOnly` cookies for non-HTTP APIs such as `document.cookie`).
+    #[inline(always)]
+    pub fn write_cookie_header_for_api<S: ByteSink + ?Sized>(&self, request_host: &[u8], request_path: &[u8], is_secure: bool, is_http_api: bool, now_secs: i64, out: &mut S) -> Result<usize, SinkOverflow> {
+        self.write_cookie_header_dyn(request_host, request_path, is_secure, is_http_api, now_secs, &mut crate::sink::DynSinkRef(out))
+    }
+
+    /// Transactionally formats matching cookies at [`HttpDate`] `now` into an RFC 6265 §5.4 `Cookie` header value in `out`.
+    #[inline(always)]
+    pub fn write_cookie_header_at<S: ByteSink + ?Sized>(&self, request_host: &[u8], request_path: &[u8], is_secure: bool, now: HttpDate, out: &mut S) -> Result<usize, SinkOverflow> {
+        self.write_cookie_header(request_host, request_path, is_secure, now.to_unix_secs(), out)
+    }
+
+    fn purge_expired_except(&mut self, now_secs: i64, exclude_slot: Option<u32>) -> usize {
+        if self.len == 0 {
+            return 0;
+        }
+        let mut removed = 0usize;
+        let mut bucket = 0usize;
+        while bucket < self.domain_table.keys.len() {
+            if self.domain_table.keys[bucket] != INTMAP_EMPTY {
+                let before_len = self.domain_table.len;
+                removed += self.purge_expired_in_bucket(bucket, now_secs, exclude_slot);
+                // If backward-shift deletion removed this bucket, re-check the same index.
+                if self.domain_table.len < before_len {
+                    continue;
+                }
+            }
+            bucket += 1;
+        }
+        if removed > 0 {
+            self.maybe_compact();
+        }
+        removed
+    }
+
+    /// Removes all cookies expired at `now_secs`, returning the number of cookies removed.
+    #[inline]
+    pub fn purge_expired(&mut self, now_secs: i64) -> usize {
+        self.purge_expired_except(now_secs, None)
+    }
+
+    /// Removes all cookies expired at [`HttpDate`] `now`, returning the number of cookies removed.
+    #[inline]
+    pub fn purge_expired_at(&mut self, now: HttpDate) -> usize {
+        self.purge_expired(now.to_unix_secs())
+    }
+
+    /// Removes all non-persistent (session) cookies, returning the number of cookies removed.
+    pub fn clear_session_cookies(&mut self) -> usize {
+        if self.len == 0 {
+            return 0;
+        }
+        let mut removed = 0usize;
+        let mut bucket = 0usize;
+        while bucket < self.domain_table.keys.len() {
+            if self.domain_table.keys[bucket] != INTMAP_EMPTY {
+                let before_len = self.domain_table.len;
+                let mut prev = COOKIE_SLOT_NONE;
+                let mut cur = self.domain_chains[bucket].head;
+                while cur != COOKIE_SLOT_NONE {
+                    let slot = self.slots[cur as usize];
+                    let next = slot.next_in_domain;
+                    if !slot.is_persistent() {
+                        if prev == COOKIE_SLOT_NONE {
+                            self.domain_chains[bucket].head = next;
+                        } else {
+                            self.slots[prev as usize].next_in_domain = next;
+                        }
+                        self.domain_chains[bucket].count = self.domain_chains[bucket].count.saturating_sub(1);
+                        self.free_slot(cur);
+                        removed += 1;
+                    } else {
+                        prev = cur;
+                    }
+                    cur = next;
+                }
+                if self.domain_chains[bucket].count == 0 {
+                    let chains = &mut self.domain_chains;
+                    self.domain_table.delete_at(bucket, |dst, src| chains[dst] = chains[src]);
+                }
+                if self.domain_table.len < before_len {
+                    continue;
+                }
+            }
+            bucket += 1;
+        }
+        if removed > 0 {
+            self.maybe_compact();
+        }
+        removed
+    }
+
+    /// Removes all cookies from this jar while retaining backing table allocations.
+    pub fn clear(&mut self) {
+        self.buf.clear();
+        self.slots.clear();
+        self.free_head = COOKIE_SLOT_NONE;
+        if self.domain_table.len > 0 {
+            self.domain_table.keys.fill(INTMAP_EMPTY);
+            self.domain_table.len = 0;
+            self.domain_chains.fill(DomainChain { head: COOKIE_SLOT_NONE, count: 0 });
+        }
+        self.len = 0;
+        self.live_bytes = 0;
+        self.dead_bytes = 0;
+    }
+
+    #[cfg(feature = "std")]
+    #[inline]
+    fn system_now_secs() -> i64 {
+        HttpDate::from_system_time(std::time::SystemTime::now()).map_or(0, HttpDate::to_unix_secs)
+    }
+
+    /// Convenience `std` wrapper around [`Self::store_set_cookie`] using `std::time::SystemTime::now()`.
+    #[cfg(feature = "std")]
+    #[inline]
+    pub fn store_set_cookie_now(&mut self, set_cookie: &SetCookie<'_>, request_host: &[u8], request_path: &[u8], is_secure: bool) -> Result<bool, CookieError> {
+        self.store_set_cookie(set_cookie, request_host, request_path, is_secure, Self::system_now_secs())
+    }
+
+    /// Convenience `std` wrapper around [`Self::store_raw`] using `std::time::SystemTime::now()`.
+    #[cfg(feature = "std")]
+    #[inline]
+    pub fn store_raw_now(&mut self, set_cookie_header: &[u8], request_host: &[u8], request_path: &[u8], is_secure: bool) -> Result<bool, CookieError> {
+        self.store_raw(set_cookie_header, request_host, request_path, is_secure, Self::system_now_secs())
+    }
+
+    /// Convenience `std` wrapper around [`Self::matching_cookies`] using `std::time::SystemTime::now()`.
+    #[cfg(feature = "std")]
+    #[inline]
+    pub fn matching_cookies_now(&self, request_host: &[u8], request_path: &[u8], is_secure: bool, is_http_api: bool) -> Vec<StoredCookieRef<'_>> {
+        self.matching_cookies(request_host, request_path, is_secure, is_http_api, Self::system_now_secs())
+    }
+
+    /// Convenience `std` wrapper around [`Self::write_cookie_header`] using `std::time::SystemTime::now()`.
+    #[cfg(feature = "std")]
+    #[inline(always)]
+    pub fn write_cookie_header_now<S: ByteSink + ?Sized>(&self, request_host: &[u8], request_path: &[u8], is_secure: bool, out: &mut S) -> Result<usize, SinkOverflow> {
+        self.write_cookie_header(request_host, request_path, is_secure, Self::system_now_secs(), out)
+    }
+
+    /// Convenience `std` wrapper around [`Self::purge_expired`] using `std::time::SystemTime::now()`.
+    #[cfg(feature = "std")]
+    #[inline]
+    pub fn purge_expired_now(&mut self) -> usize {
+        self.purge_expired(Self::system_now_secs())
     }
 }

@@ -581,6 +581,17 @@ impl ResponseHead {
     pub const fn reason(&self) -> &'static str {
         canonical_reason(self.status)
     }
+    #[doc = "Applies a [`crate::browser_sec::HardenedResponseHeaders`] preset to this response head in place."]
+    #[inline]
+    pub fn apply_hardened_headers(&mut self, preset: &crate::browser_sec::HardenedResponseHeaders<'_>) -> Result<(), SecureError> {
+        preset.apply_to_header_map(&mut self.headers)
+    }
+    #[doc = "Builder variant of [`Self::apply_hardened_headers`], applying a [`crate::browser_sec::HardenedResponseHeaders`] preset."]
+    #[inline]
+    pub fn hardened_headers(mut self, preset: &crate::browser_sec::HardenedResponseHeaders<'_>) -> Result<Self, SecureError> {
+        self.apply_hardened_headers(preset)?;
+        Ok(self)
+    }
     #[doc = "Validates against `cfg` and encodes this HTTP/1.x response head into `out` atomically."]
     #[inline]
     pub fn encode_http1<S: ByteSink + ?Sized>(&self, cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> {

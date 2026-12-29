@@ -4,7 +4,7 @@ use marbhttp_header_secure::{
         SecFetchUser, XContentTypeOptions, XFrameOptions,
     },
     cors::{AccessControlAllowOrigin, CorsAllowedOrigins, CorsMethod, CorsMethodMask, CorsPolicy, CorsRejectReason},
-    decode_combined, ExtensiblePriority, Header, HeaderIndex, KnownHeader, SliceSink, Span, TypedHeader,
+    decode_combined, ByteSink, ExtensiblePriority, Header, HeaderIndex, KnownHeader, SliceSink, Span, TypedHeader,
 };
 
 #[test]
@@ -617,4 +617,235 @@ fn cors_compiled_large_allowlist_o1_scaling_smoke() {
     let (hh96, hm96) = measure_hdr(96);
     let (hh256, hm256) = measure_hdr(256);
     assert!(black_box((hh95, hm95, hh96, hm96, hh256, hm256)).0 < u128::MAX);
+}
+
+#[test]
+fn new_browser_sec_enums_round_trip_and_invariants() {
+    use marbhttp_header_secure::browser_sec::{OriginAgentCluster, XDnsPrefetchControl, XPermittedCrossDomainPolicies};
+
+    assert_eq!(KnownHeader::COUNT, 70);
+    assert_eq!(core::mem::size_of::<HeaderIndex>(), 80);
+
+    // Origin-Agent-Cluster (case-sensitive ?1 / ?0)
+    assert_eq!(OriginAgentCluster::parse(b"?1"), Ok(OriginAgentCluster::Enabled));
+    assert_eq!(OriginAgentCluster::parse(b" ?0 "), Ok(OriginAgentCluster::Disabled));
+    assert_eq!(OriginAgentCluster::parse(b""), Err(BrowserSecError::Empty));
+    assert_eq!(OriginAgentCluster::parse(b"1"), Err(BrowserSecError::InvalidValue));
+    assert_eq!(OriginAgentCluster::parse(b"?2"), Err(BrowserSecError::InvalidValue));
+    assert_eq!(OriginAgentCluster::NAME.as_bytes(), b"origin-agent-cluster");
+
+    // X-DNS-Prefetch-Control (case-insensitive off / on)
+    assert_eq!(XDnsPrefetchControl::parse(b"off"), Ok(XDnsPrefetchControl::Off));
+    assert_eq!(XDnsPrefetchControl::parse(b"OFF"), Ok(XDnsPrefetchControl::Off));
+    assert_eq!(XDnsPrefetchControl::parse(b"On"), Ok(XDnsPrefetchControl::On));
+    assert_eq!(XDnsPrefetchControl::parse(b" \t "), Err(BrowserSecError::Empty));
+    assert_eq!(XDnsPrefetchControl::parse(b"yes"), Err(BrowserSecError::InvalidValue));
+    assert_eq!(XDnsPrefetchControl::NAME.as_bytes(), b"x-dns-prefetch-control");
+
+    // X-Permitted-Cross-Domain-Policies (case-insensitive O(1) dispatch)
+    for &(raw, exp, canonical) in &[
+        (b"none".as_slice(), XPermittedCrossDomainPolicies::None, b"none".as_slice()),
+        (b"NONE", XPermittedCrossDomainPolicies::None, b"none"),
+        (b"Master-Only", XPermittedCrossDomainPolicies::MasterOnly, b"master-only"),
+        (b"BY-CONTENT-TYPE", XPermittedCrossDomainPolicies::ByContentType, b"by-content-type"),
+        (b"By-Ftp-Filename", XPermittedCrossDomainPolicies::ByFtpFilename, b"by-ftp-filename"),
+        (b"ALL", XPermittedCrossDomainPolicies::All, b"all"),
+        (b"None-This-Response", XPermittedCrossDomainPolicies::NoneThisResponse, b"none-this-response"),
+    ] {
+        let parsed = XPermittedCrossDomainPolicies::parse(raw).unwrap();
+        assert_eq!(parsed, exp);
+        let mut buf = [0u8; 32];
+        let mut sink = SliceSink::new(&mut buf);
+        let n = parsed.encode(&mut sink).unwrap();
+        assert_eq!(&sink.as_slice()[..n], canonical);
+    }
+    assert_eq!(XPermittedCrossDomainPolicies::parse(b""), Err(BrowserSecError::Empty));
+    assert_eq!(XPermittedCrossDomainPolicies::parse(b"by-unknown-type"), Err(BrowserSecError::InvalidValue));
+    assert_eq!(XPermittedCrossDomainPolicies::parse(b"none\r\n"), Err(BrowserSecError::InvalidValue));
+    assert_eq!(XPermittedCrossDomainPolicies::NAME.as_bytes(), b"x-permitted-cross-domain-policies");
+}
+
+#[test]
+fn clear_site_data_parse_encode_and_errors() {
+    use marbhttp_header_secure::browser_sec::ClearSiteData;
+
+    let csd = ClearSiteData::parse(b"\"cache\", \"cookies\", \"storage\", \"executionContexts\", \"clientHints\"").unwrap();
+    assert!(csd.contains(ClearSiteData::CACHE | ClearSiteData::COOKIES | ClearSiteData::STORAGE | ClearSiteData::EXECUTION_CONTEXTS | ClearSiteData::CLIENT_HINTS));
+    assert!(!csd.contains(ClearSiteData::ALL));
+    assert!(!csd.is_empty());
+
+    let mut buf = [0u8; 128];
+    let mut sink = SliceSink::new(&mut buf);
+    let n = csd.encode(&mut sink).unwrap();
+    assert_eq!(&sink.as_slice()[..n], b"\"cache\", \"cookies\", \"storage\", \"executionContexts\", \"clientHints\"");
+    assert_eq!(csd.to_string(), "\"cache\", \"cookies\", \"storage\", \"executionContexts\", \"clientHints\"");
+
+    // Wildcard ALL encodes cleanly as "*" without duplicates even if combined with other flags.
+    let all = ClearSiteData::parse(b"\"*\", \"cache\"").unwrap();
+    assert!(all.contains(ClearSiteData::ALL) && all.contains(ClearSiteData::CACHE));
+    let mut all_buf = [0u8; 16];
+    let mut all_sink = SliceSink::new(&mut all_buf);
+    let n_all = all.encode(&mut all_sink).unwrap();
+    assert_eq!(&all_sink.as_slice()[..n_all], b"\"*\"");
+
+    // Empty and invalid inputs
+    assert_eq!(ClearSiteData::parse(b""), Err(BrowserSecError::Empty));
+    assert_eq!(ClearSiteData::parse(b"   "), Err(BrowserSecError::Empty));
+    assert_eq!(ClearSiteData::EMPTY.encode(&mut SliceSink::new(&mut all_buf)), Err(BrowserSecError::Empty));
+    for bad in [b"cache".as_slice(), b"*", b"\"CACHE\"", b"\"unknown\"", b"\"cache\",", b", \"cache\"", b"\"cache\" \"cookies\"", b"\"cache\"\r\n", b"\"\""] {
+        assert_eq!(ClearSiteData::parse(bad), Err(BrowserSecError::InvalidValue), "bad={bad:?}");
+    }
+
+    // Undersized buffer triggers Overflow and rolls back cleanly.
+    let mut tiny = [0u8; 8];
+    let mut tiny_sink = SliceSink::new(&mut tiny);
+    assert_eq!((ClearSiteData::CACHE | ClearSiteData::COOKIES).encode(&mut tiny_sink), Err(BrowserSecError::Overflow));
+    assert_eq!(tiny_sink.len(), 0);
+}
+
+#[test]
+fn permissions_policy_parse_builder_and_errors() {
+    use marbhttp_header_secure::browser_sec::{PermissionsAllowlist, PermissionsPolicy, PermissionsPolicyBuilder};
+    use marbhttp_header_secure::SinkOverflow;
+
+    let raw = b"geolocation=(self \"https://maps.example.com:8443\"), camera=(), fullscreen=*";
+    let pp = PermissionsPolicy::parse(raw).unwrap();
+    assert_eq!(pp.as_bytes(), raw);
+    assert_eq!(pp.iter().count(), 3);
+    assert_eq!(PermissionsPolicy::NAME.as_bytes(), b"permissions-policy");
+
+    let mut buf = [0u8; 128];
+    let mut sink = SliceSink::new(&mut buf);
+    let n = pp.encode(&mut sink).unwrap();
+    assert_eq!(&sink.as_slice()[..n], raw);
+
+    // Undersized sink returns SinkOverflow.
+    let mut small = [0u8; 8];
+    let mut small_sink = SliceSink::new(&mut small);
+    assert_eq!(pp.encode(&mut small_sink), Err(SinkOverflow));
+
+    // Reject empty, non-inner-list items (other than `*`), invalid origins, parameters, and CTLs.
+    assert_eq!(PermissionsPolicy::parse(b""), Err(BrowserSecError::Empty));
+    assert_eq!(PermissionsPolicy::parse(b"  "), Err(BrowserSecError::Empty));
+    for bad in [
+        b"geolocation=1".as_slice(),
+        b"geolocation=?1",
+        b"geolocation=self",
+        b"geolocation=\"https://example.com\"",
+        b"geolocation=(\"not-an-origin\")",
+        b"geolocation=(\"null\")",
+        b"geolocation=(\"https://example.com/path\")",
+        b"geolocation=(foo)",
+        b"geolocation=(123)",
+        b"geolocation=(self);k=1",
+        b"geolocation=(self;k=1)",
+        b"geolocation=*\r\n",
+        b"BAD_KEY=()",
+    ] {
+        assert_eq!(PermissionsPolicy::parse(bad), Err(BrowserSecError::InvalidValue), "bad={bad:?}");
+    }
+
+    // Zero-allocation no_std PermissionsPolicyBuilder round-trip.
+    let origins: [&[u8]; 1] = [b"https://maps.example.com"];
+    let built = PermissionsPolicyBuilder::<8>::new()
+        .disallow(b"camera")
+        .unwrap()
+        .allow_self(b"microphone")
+        .unwrap()
+        .allow_self_and(b"geolocation", &origins)
+        .unwrap()
+        .allow_all(b"fullscreen")
+        .unwrap()
+        .directive(b"payment", PermissionsAllowlist::Origins(&origins))
+        .unwrap();
+    assert_eq!(built.len(), 5);
+    assert!(!built.is_empty());
+
+    let mut bbuf = [0u8; 256];
+    let mut bsink = SliceSink::new(&mut bbuf);
+    let bn = built.encode(&mut bsink).unwrap();
+    let expected = b"camera=(), microphone=(self), geolocation=(self \"https://maps.example.com\"), fullscreen=*, payment=(\"https://maps.example.com\")";
+    assert_eq!(&bsink.as_slice()[..bn], expected);
+    assert_eq!(PermissionsPolicy::parse(&bsink.as_slice()[..bn]).unwrap().as_bytes(), expected);
+
+    // Builder rejects invalid origin and undersized sink.
+    let bad_origins: [&[u8]; 1] = [b"not-an-origin"];
+    let bad_builder = PermissionsPolicyBuilder::<4>::new().allow_origins(b"geolocation", &bad_origins).unwrap();
+    assert_eq!(bad_builder.encode(&mut SliceSink::new(&mut bbuf)), Err(BrowserSecError::InvalidValue));
+    let mut tiny = [0u8; 10];
+    assert_eq!(built.encode(&mut SliceSink::new(&mut tiny)), Err(BrowserSecError::Overflow));
+}
+
+#[test]
+fn hardened_response_headers_nostd_emission() {
+    use marbhttp_header_secure::browser_sec::{ClearSiteData, HardenedResponseHeaders, PermissionsPolicy};
+    use marbhttp_header_secure::SinkOverflow;
+
+    let pp = PermissionsPolicy::parse(b"camera=(), microphone=()").unwrap();
+    let preset =
+        HardenedResponseHeaders::helmet_defaults().with_coep(Some(CrossOriginEmbedderPolicy::RequireCorp)).with_permissions_policy(Some(pp)).with_clear_site_data(Some(ClearSiteData::CACHE | ClearSiteData::COOKIES));
+
+    let mut count = 0usize;
+    preset
+        .visit_headers::<()>(|_name, _val| {
+            count += 1;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(count, 11);
+
+    let mut buf = [0u8; 512];
+    let mut sink = SliceSink::new(&mut buf);
+    let n = preset.write_http1_headers(&mut sink).unwrap();
+    let wire = core::str::from_utf8(&sink.as_slice()[..n]).unwrap();
+    for expected_line in [
+        "cross-origin-opener-policy: same-origin\r\n",
+        "cross-origin-embedder-policy: require-corp\r\n",
+        "cross-origin-resource-policy: same-origin\r\n",
+        "origin-agent-cluster: ?1\r\n",
+        "referrer-policy: no-referrer\r\n",
+        "x-content-type-options: nosniff\r\n",
+        "x-frame-options: sameorigin\r\n",
+        "x-dns-prefetch-control: off\r\n",
+        "x-permitted-cross-domain-policies: none\r\n",
+        "permissions-policy: camera=(), microphone=()\r\n",
+        "clear-site-data: \"cache\", \"cookies\"\r\n",
+    ] {
+        assert!(wire.contains(expected_line), "missing {expected_line:?} in {wire:?}");
+    }
+
+    // Undersized SliceSink rolls back atomically.
+    let mut tiny = [0u8; 32];
+    let mut tiny_sink = SliceSink::new(&mut tiny);
+    assert_eq!(preset.write_http1_headers(&mut tiny_sink), Err(SinkOverflow));
+    assert_eq!(tiny_sink.len(), 0);
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn hardened_response_headers_header_map_and_response_head() {
+    use marbhttp_header_secure::browser_sec::{ClearSiteData, HardenedResponseHeaders, OriginAgentCluster, PermissionsPolicy, XDnsPrefetchControl, XPermittedCrossDomainPolicies};
+    use marbhttp_header_secure::{HeaderMap, ResponseHead};
+
+    let pp = PermissionsPolicy::parse(b"geolocation=(self)").unwrap();
+    let preset = HardenedResponseHeaders::helmet_defaults().with_permissions_policy(Some(pp)).with_clear_site_data(Some(ClearSiteData::ALL));
+
+    let mut map = HeaderMap::new();
+    preset.apply_to_header_map(&mut map).unwrap();
+    assert_eq!(map.typed_try_get::<CrossOriginOpenerPolicy>().unwrap(), Some(CrossOriginOpenerPolicy::SameOrigin));
+    assert_eq!(map.typed_try_get::<CrossOriginResourcePolicy>().unwrap(), Some(CrossOriginResourcePolicy::SameOrigin));
+    assert_eq!(map.typed_try_get::<OriginAgentCluster>().unwrap(), Some(OriginAgentCluster::Enabled));
+    assert_eq!(map.typed_try_get::<ReferrerPolicy>().unwrap(), Some(ReferrerPolicy::NoReferrer));
+    assert_eq!(map.typed_try_get::<XContentTypeOptions>().unwrap(), Some(XContentTypeOptions::NoSniff));
+    assert_eq!(map.typed_try_get::<XFrameOptions>().unwrap(), Some(XFrameOptions::SameOrigin));
+    assert_eq!(map.typed_try_get::<XDnsPrefetchControl>().unwrap(), Some(XDnsPrefetchControl::Off));
+    assert_eq!(map.typed_try_get::<XPermittedCrossDomainPolicies>().unwrap(), Some(XPermittedCrossDomainPolicies::None));
+    assert_eq!(map.typed_try_get::<PermissionsPolicy<'_>>().unwrap(), Some(pp));
+    assert_eq!(map.typed_try_get::<ClearSiteData>().unwrap(), Some(ClearSiteData::ALL));
+
+    // ResponseHead convenience builder wrapper.
+    let resp = ResponseHead::new(200).unwrap().hardened_headers(&HardenedResponseHeaders::helmet_defaults()).unwrap();
+    assert_eq!(resp.typed_try_get::<OriginAgentCluster>().unwrap(), Some(OriginAgentCluster::Enabled));
+    assert_eq!(resp.typed_try_get::<XDnsPrefetchControl>().unwrap(), Some(XDnsPrefetchControl::Off));
+    assert_eq!(resp.typed_try_get::<XPermittedCrossDomainPolicies>().unwrap(), Some(XPermittedCrossDomainPolicies::None));
 }
