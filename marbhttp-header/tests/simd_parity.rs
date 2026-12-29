@@ -516,35 +516,31 @@ fn simd_tier_parity_compat_short_error_restoration() {
     let resp_cases: &[&[u8]] = &[b"HTTP/1.1 200 OK\r\nHost: a.b\r\n\r\n", b"HTTP/1.1 200 OK\r\nA: 1\r\nB: 2\r\nC: 3\r\n\r\n", b"HTTP/1.1 200 OK\r\nA: 1\r\nBad Hdr: x\r\n\r\n", b"HTTP/1.1 200 OK\r\nA: 1\r\nB: 2"];
     let hdr_cases: &[&[u8]] = &[b"Host: a.b\r\nX-A: 1\r\n\r\n", b"A: 1\r\nB: 2\r\nC: 3\r\n\r\n", b"A: 1\r\nBad Hdr: x\r\n\r\n", b"A: 1\r\nB: 2"];
     let eval_compat = || {
+        let check_slots = |r: &marbhttp_header::Result<usize>, hs: &[marbhttp_header::Header<'_>], label: &str, raw: &[u8]| {
+            if matches!(r, Ok(marbhttp_header::Status::Partial)) {
+                assert!(hs.iter().all(|h| *h == EMPTY_HEADER), "{label} partial leaked header slot for {:?}", core::str::from_utf8(raw));
+            } else if r.is_err() {
+                for h in hs.iter() {
+                    let _ = (h.name.as_bytes(), h.value);
+                }
+            }
+        };
         let mut results = Vec::new();
         for &raw in req_cases {
             let mut hs = [EMPTY_HEADER; 2];
             let mut req = Request::new(&mut hs);
             let r = req.parse(raw);
-            if matches!(r, Ok(marbhttp_header::Status::Partial)) {
-                assert!(req.headers.iter().all(|h| *h == EMPTY_HEADER), "req partial leaked header slot for {:?}", core::str::from_utf8(raw));
-            } else if r.is_err() {
-                for h in req.headers.iter() {
-                    let _ = (h.name.as_bytes(), h.value);
-                }
-            }
+            check_slots(&r, req.headers, "req", raw);
             let mut uninit = [const { core::mem::MaybeUninit::uninit() }; 2];
             let mut req_u = Request::new(&mut []);
-            let ru = req_u.parse_with_uninit_headers(raw, &mut uninit);
-            assert_eq!(r, ru);
+            assert_eq!(r, req_u.parse_with_uninit_headers(raw, &mut uninit));
             results.push(r);
         }
         for &raw in resp_cases {
             let mut hs = [EMPTY_HEADER; 2];
             let mut resp = Response::new(&mut hs);
             let r = resp.parse(raw);
-            if matches!(r, Ok(marbhttp_header::Status::Partial)) {
-                assert!(resp.headers.iter().all(|h| *h == EMPTY_HEADER), "resp partial leaked header slot for {:?}", core::str::from_utf8(raw));
-            } else if r.is_err() {
-                for h in resp.headers.iter() {
-                    let _ = (h.name.as_bytes(), h.value);
-                }
-            }
+            check_slots(&r, resp.headers, "resp", raw);
             results.push(r);
         }
         for &raw in hdr_cases {
@@ -553,13 +549,7 @@ fn simd_tier_parity_compat_short_error_restoration() {
                 marbhttp_header::Status::Complete((n, _)) => marbhttp_header::Status::Complete(n),
                 marbhttp_header::Status::Partial => marbhttp_header::Status::Partial,
             });
-            if matches!(r, Ok(marbhttp_header::Status::Partial)) {
-                assert!(hs.iter().all(|h| *h == EMPTY_HEADER), "headers partial leaked header slot for {:?}", core::str::from_utf8(raw));
-            } else if r.is_err() {
-                for h in hs.iter() {
-                    let _ = (h.name.as_bytes(), h.value);
-                }
-            }
+            check_slots(&r, &hs, "headers", raw);
             results.push(r);
         }
         results

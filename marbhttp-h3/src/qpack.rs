@@ -15,9 +15,10 @@ pub use marbhttp_header_secure::binary_http::IndexingMode;
 use marbhttp_header_secure::{
     _swar::hash_bytes_wy,
     binary_http::{
-        copy_short_padded, decode_string_prefixed as shared_decode_string, encode_string_prefixed, fast_hash_pair, fast_hash_slice, is_forbidden_header_name, is_sensitive_header, is_valid_strict_header_name,
-        is_valid_strict_header_value, is_valid_strict_pchar, read_u64_ne, split_prefixed_string, unpack_prov16, DynamicArena, FieldBlock, FieldBlockInlineParts, IntMap, IntrusiveLink, IntrusiveList, StringCodecError,
-        ValidationProvenance, DYNAMIC_ENTRY_OVERHEAD, FIELD_BLOCK_INLINE_BUF, FIELD_BLOCK_INLINE_PAD, PROV_NEVER_INDEXED, PROV_NON_FORBIDDEN, PROV_VALID_NAME, PROV_VALID_PCHAR, PROV_VALID_VALUE,
+        copy_short_padded, decode_string_prefixed as shared_decode_string, encode_string_prefixed, eq_bytes_swar as eq_bytes_fast, fast_hash_pair, fast_hash_slice, is_forbidden_header_name, is_sensitive_header,
+        is_valid_strict_header_name, is_valid_strict_header_value, is_valid_strict_pchar, read_u64_ne, split_prefixed_string, unpack_prov16, DynamicArena, FieldBlock, FieldBlockInlineParts, IntMap, IntrusiveLink,
+        IntrusiveList, StringCodecError, ValidationProvenance, DYNAMIC_ENTRY_OVERHEAD, FIELD_BLOCK_INLINE_BUF, FIELD_BLOCK_INLINE_PAD, PROV_NEVER_INDEXED, PROV_NON_FORBIDDEN, PROV_VALID_NAME, PROV_VALID_PCHAR,
+        PROV_VALID_VALUE,
     },
     host_valid,
     huffman::{
@@ -47,92 +48,6 @@ const REF_COUNT_MASK: u32 = (1u32 << 20) - 1;
 const SAFE_META_MASK: u32 = !REF_COUNT_MASK;
 const DYN_CACHE_WIRE_MAX: usize = 512;
 const INLINE_PROV16_MAX_HDRS: usize = 16;
-#[cold]
-#[inline(never)]
-fn eq_diff_swar_cold(a: &[u8], b: &[u8]) -> u64 {
-    u64::from(a != b)
-}
-#[inline(always)]
-fn xor32_into(acc: &mut [u8; 32], a: &[u8; 32], b: &[u8; 32]) {
-    for i in 0..32 {
-        acc[i] |= a[i] ^ b[i];
-    }
-}
-#[inline(never)]
-fn eq_bytes_gt32(a: &[u8], b: &[u8]) -> bool {
-    if a.len() <= 64 {
-        let (Some(fa), Some(fb), Some(la), Some(lb)) = (a.first_chunk::<32>(), b.first_chunk::<32>(), a.last_chunk::<32>(), b.last_chunk::<32>()) else {
-            return false;
-        };
-        return core::array::from_fn::<u8, 32, _>(|i| (fa[i] ^ fb[i]) | (la[i] ^ lb[i])) == [0u8; 32];
-    }
-    let (Some(la), Some(lb)) = (a.last_chunk::<64>(), b.last_chunk::<64>()) else {
-        return false;
-    };
-    let ((la32, _), (lb32, _)) = (la.as_chunks::<32>(), lb.as_chunks::<32>());
-    let mut acc0: [u8; 32] = core::array::from_fn(|i| la32[0][i] ^ lb32[0][i]);
-    let mut acc1: [u8; 32] = core::array::from_fn(|i| la32[1][i] ^ lb32[1][i]);
-    for (x, y) in a.as_chunks::<64>().0.iter().zip(b.as_chunks::<64>().0) {
-        let ((x32, _), (y32, _)) = (x.as_chunks::<32>(), y.as_chunks::<32>());
-        xor32_into(&mut acc0, &x32[0], &y32[0]);
-        xor32_into(&mut acc1, &x32[1], &y32[1]);
-    }
-    for i in 0..32 {
-        acc0[i] |= acc1[i];
-    }
-    acc0 == [0u8; 32]
-}
-#[inline(always)]
-pub(crate) fn eq_bytes_fast(a: &[u8], b: &[u8]) -> bool {
-    let len = a.len();
-    if len != b.len() {
-        return false;
-    }
-    if len <= 32 {
-        return eq_diff_eqlen::<true>(a, b) == 0;
-    }
-    eq_bytes_gt32(a, b)
-}
-#[inline(always)]
-pub(crate) fn eq_diff_eqlen<const LONG_INLINE: bool>(a: &[u8], b: &[u8]) -> u64 {
-    let n = a.len();
-    if n >= 8 {
-        if n <= 16 {
-            let (Some(&a0), Some(&b0), Some(&a1), Some(&b1)) = (a.first_chunk::<8>(), b.first_chunk::<8>(), a.last_chunk::<8>(), b.last_chunk::<8>()) else {
-                return 1;
-            };
-            return (u64::from_ne_bytes(a0) ^ u64::from_ne_bytes(b0)) | (u64::from_ne_bytes(a1) ^ u64::from_ne_bytes(b1));
-        }
-        if LONG_INLINE && n <= 32 {
-            let (Some(&a0), Some(&b0), Some(&a1), Some(&b1)) = (a.first_chunk::<16>(), b.first_chunk::<16>(), a.last_chunk::<16>(), b.last_chunk::<16>()) else {
-                return 1;
-            };
-            let d = (u128::from_ne_bytes(a0) ^ u128::from_ne_bytes(b0)) | (u128::from_ne_bytes(a1) ^ u128::from_ne_bytes(b1));
-            return (d as u64) | ((d >> 64) as u64);
-        }
-        return eq_diff_swar_cold(a, b);
-    }
-    if n >= 4 {
-        let (Some(&a0), Some(&b0), Some(&a1), Some(&b1)) = (a.first_chunk::<4>(), b.first_chunk::<4>(), a.last_chunk::<4>(), b.last_chunk::<4>()) else {
-            return 1;
-        };
-        return ((u32::from_ne_bytes(a0) ^ u32::from_ne_bytes(b0)) | (u32::from_ne_bytes(a1) ^ u32::from_ne_bytes(b1))) as u64;
-    }
-    if !LONG_INLINE {
-        return eq_diff_swar_cold(a, b);
-    }
-    match (a, b) {
-        ([], []) => 0,
-        (&[x0], &[y0]) => (x0 ^ y0) as u64,
-        (&[x0, x1], &[y0, y1]) => ((x0 ^ y0) | (x1 ^ y1)) as u64,
-        (&[x0, x1, x2], &[y0, y1, y2]) => ((x0 ^ y0) | (x1 ^ y1) | (x2 ^ y2)) as u64,
-        _ => 1,
-    }
-}
-#[inline(always)]
-pub(crate) fn eq_bytes_eqlen(a: &[u8], b: &[u8]) -> bool {
-    eq_diff_eqlen::<true>(a, b) == 0
-}
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Lru4([u8; 4]);
 impl Lru4 {

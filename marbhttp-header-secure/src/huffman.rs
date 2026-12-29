@@ -763,20 +763,9 @@ fn decode_slice_resume_lo((bits, avail): (u64, u32), (lo, rem_bits): (u64, u32),
 }
 #[inline(always)]
 fn lookup_e1_spec(fast: &[u32; FAST_SIZE], bits: u64, e0: u32) -> u32 {
-    let l0 = e0 & 63;
-    if l0 >= 10 {
-        if l0 == 12 {
-            fast[((bits >> (FAST_SHIFT - 12)) as usize) & FAST_MASK]
-        } else if l0 == 11 {
-            fast[((bits >> (FAST_SHIFT - 11)) as usize) & FAST_MASK]
-        } else {
-            fast[((bits >> (FAST_SHIFT - 10)) as usize) & FAST_MASK]
-        }
-    } else {
-        fast[(bits.wrapping_shl(e0) >> FAST_SHIFT) as usize]
-    }
+    fast[(bits.wrapping_shl(e0) >> FAST_SHIFT) as usize]
 }
-#[inline]
+#[inline(always)]
 fn finish_slice_tail(mut bits: u64, mut avail: u32, mut out_pos: usize, mut cc: u32, dst: &mut [u8], max_out: usize) -> u64 {
     let (fast, dlen) = (&TABLES.fast, dst.len());
     let safe_end2 = dlen - 2;

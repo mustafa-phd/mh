@@ -406,3 +406,124 @@ fn traceparent_fused_swar_hex_decode() {
     assert_eq!(Traceparent::parse(b"00-0123456789abcdef0123456789abcdef-0000000000000000-01"), Err(TraceContextError::ZeroParentId));
     assert_eq!(Traceparent::parse(b"ff-0123456789abcdef0123456789abcdef-fedcba9876543210-01"), Err(TraceContextError::UnsupportedVersion));
 }
+
+#[test]
+fn swar_eq_and_copy_lower_ascii_lane_mask() {
+    use marbhttp_header_secure::_swar::copy_lower_ascii_swar;
+    use marbhttp_header_secure::binary_http::{eq_bytes_eqlen, eq_bytes_gt32, eq_bytes_swar, eq_diff_eqlen};
+
+    // Exhaustive length sweep 0..=260 for SWAR equality helpers
+    for len in 0..=260 {
+        let a: Vec<u8> = (0..len).map(|i| ((i * 37 + 13) & 0xff) as u8).collect();
+        let mut b = a.clone();
+        assert!(eq_bytes_swar(&a, &b));
+        assert!(eq_bytes_eqlen(&a, &b));
+        assert_eq!(eq_diff_eqlen::<true>(&a, &b), 0);
+        assert_eq!(eq_diff_eqlen::<false>(&a, &b), 0);
+        if len > 32 {
+            assert!(eq_bytes_gt32(&a, &b));
+        }
+        if len > 0 {
+            for pos in [0, len / 2, len - 1] {
+                b[pos] ^= 0x01;
+                assert!(!eq_bytes_swar(&a, &b));
+                assert!(!eq_bytes_eqlen(&a, &b));
+                assert_ne!(eq_diff_eqlen::<true>(&a, &b), 0);
+                assert_ne!(eq_diff_eqlen::<false>(&a, &b), 0);
+                if len > 32 {
+                    assert!(!eq_bytes_gt32(&a, &b));
+                }
+                b[pos] ^= 0x01;
+            }
+        }
+    }
+    assert!(!eq_bytes_swar(b"abc", b"abcd"));
+    assert!(!eq_bytes_gt32(&[0u8; 40], &[0u8; 41]));
+
+    // Verify 0x7F lane mask prevents carry propagation from high bytes (>= 0x80) into adjacent lanes
+    let cases: &[&[u8]] = &[
+        b"X-Custom-Header-Name-0123456789",
+        &[0xff, b'A', 0x80, b'Z', 0xfe, b'@', 0xc1, b'['],
+        &[0x80, 0x81, 0x82, 0x83, 0xff, 0xfe, 0xdf, 0xc0, b'A', b'Z', b'a', b'z', 0x99, b'M'],
+        &[0xc1, 0xc2, 0xda, 0xdb, 0xff, 0xff, 0xff, 0xff, b'X', b'Y'],
+    ];
+    for &src in cases {
+        let mut dst = vec![0u8; src.len()];
+        copy_lower_ascii_swar(&mut dst, src);
+        let expected: Vec<u8> = src.iter().map(u8::to_ascii_lowercase).collect();
+        assert_eq!(dst, expected);
+    }
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn direct_vec_huffman_stage_buf_and_generic_capsule() {
+    use marbhttp_header_secure::binary_http::{decode_string_prefixed, encode_string_prefixed, encode_string_prefixed_vec, StageBuf};
+    use marbhttp_header_secure::capsule::{decode_capsule, encode_capsule, Capsule, CAPSULE_TYPE_DATAGRAM};
+    use marbhttp_header_secure::ByteSink;
+
+    // Direct Vec<u8> prefixed string encoding parity with ByteSink path across prefix_bits & boundaries
+    let mut inputs: Vec<Vec<u8>> = vec![
+        b"".to_vec(),
+        b"a".to_vec(),
+        b"ab".to_vec(),
+        b"abc".to_vec(),
+        b"www.example.com".to_vec(),
+        b"/api/v1/items/1234567890?filter=active".to_vec(),
+        vec![0xff; 16],
+        vec![b'a'; 126],
+        vec![b'a'; 127],
+        vec![b'a'; 128],
+        vec![0xff; 126],
+        vec![0xff; 127],
+        vec![0xff; 128],
+        vec![b'e'; 300],
+        vec![0xff; 300],
+    ];
+    inputs.push((0u8..=255).collect());
+    for pb in [3u8, 5, 7, 8] {
+        let h_bit = if pb < 8 { 1u8 << pb } else { 0 };
+        for use_huff in [false, true] {
+            for inp in &inputs {
+                let (mut v1, mut v2) = (Vec::new(), Vec::new());
+                encode_string_prefixed(inp, pb, h_bit, 0x00, use_huff, &mut v1).unwrap();
+                encode_string_prefixed_vec(inp, pb, h_bit, 0x00, use_huff, &mut v2);
+                assert_eq!(v1, v2, "mismatch for pb={pb} huff={use_huff} len={}", inp.len());
+                if pb < 8 {
+                    let mut dec = Vec::new();
+                    let consumed = decode_string_prefixed(&v2, pb, h_bit, &mut dec, 1024).unwrap();
+                    assert_eq!((consumed, dec.as_slice()), (v2.len(), inp.as_slice()));
+                }
+            }
+        }
+    }
+
+    // StageBuf inline -> spill -> truncate behavior
+    let mut sb = StageBuf::new(4);
+    assert!(sb.is_inline());
+    sb.push_byte(0xAA);
+    sb.push_prefixed_int(1337, 5, 0x20);
+    sb.push_str_prefixed(b"www.example.com", (7, 0x80, 0x00), true);
+    assert!(sb.is_inline());
+    assert!(sb.inline_slice_mut().is_some());
+    let before_spill = sb.payload_from(4).to_vec();
+    sb.try_extend_from_slice(&[0x55; 300]).unwrap();
+    assert!(!sb.is_inline());
+    assert!(sb.inline_slice_mut().is_none());
+    assert_eq!(&sb.payload_from(4)[..before_spill.len()], before_spill.as_slice());
+    sb.truncate(4 + before_spill.len());
+    assert_eq!(sb.payload_from(4), before_spill.as_slice());
+
+    // Generic RFC 9297 Capsule encode/decode round-trip
+    let mut wire = Vec::new();
+    let dgram = Capsule::Datagram { payload: b"hello" };
+    let n = encode_capsule(&dgram, &mut wire).unwrap();
+    assert_eq!((dgram.capsule_type(), dgram.payload(), dgram.is_unknown()), (CAPSULE_TYPE_DATAGRAM, b"hello".as_slice(), false));
+    assert_eq!(decode_capsule(&wire, 64).unwrap(), (dgram, n));
+
+    wire.clear();
+    let unk = Capsule::Unknown { capsule_type: 0x42, value: b"ext" };
+    let n2 = encode_capsule(&unk, &mut wire).unwrap();
+    assert_eq!((unk.capsule_type(), unk.payload(), unk.is_unknown()), (0x42, b"ext".as_slice(), true));
+    assert_eq!(decode_capsule(&wire, 64).unwrap(), (unk, n2));
+}

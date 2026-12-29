@@ -2,6 +2,21 @@
 
 mod common;
 use common::with_sink;
+use marbhttp_header::span::{SecureError, SecureOutcome, SecureResponseOutcome, SecureResponseStatus, SecureStatus};
+
+fn expect_req_ok(res: Result<SecureStatus, SecureError>) -> SecureOutcome {
+    match res.unwrap() {
+        SecureStatus::Complete(o) => o,
+        SecureStatus::Partial => panic!("expected Complete"),
+    }
+}
+
+fn expect_resp_ok(res: Result<SecureResponseStatus, SecureError>) -> SecureResponseOutcome {
+    match res.unwrap() {
+        SecureResponseStatus::Complete(o) => o,
+        SecureResponseStatus::Partial => panic!("expected Complete"),
+    }
+}
 
 mod api_symmetry {
     use marbhttp_header::{
@@ -259,9 +274,7 @@ mod perf_guards {
         let mk = |h: &[u8], tail: &[u8]| [b"GET /health HTTP/1.1\r\nHost: ".as_slice(), h, tail].concat();
         let (raw, raw63, raw64, mut req) =
             (mk(host_72, b"\r\nUser-Agent: probe/1.0\r\n\r\n"), mk(&[b'a'; 63], b".example.com\r\nAccept: */*\r\n\r\n"), mk(&[b'a'; 64], b".example.com\r\nAccept: */*\r\n\r\n"), Request::default());
-        let SecureStatus::Complete(out) = parse_request_secure_default(&raw, &mut req).unwrap() else {
-            panic!("expected Complete");
-        };
+        let out = super::expect_req_ok(parse_request_secure_default(&raw, &mut req));
         assert_eq!(out.host.unwrap().as_slice(&raw), host_72.as_slice());
         assert!(matches!(parse_request_secure_default(&raw63, &mut req), Ok(SecureStatus::Complete(_))));
         assert_eq!(parse_request_secure_default(&raw64, &mut req), Err(SecureError::MalformedHost));
@@ -269,10 +282,7 @@ mod perf_guards {
     #[test]
     fn secure_fast_path_combined_headers() {
         let mut req = Request::default();
-        let mut parse_ok = |raw: &[u8]| match parse_request_secure_default(raw, &mut req).unwrap() {
-            SecureStatus::Complete(o) => o,
-            SecureStatus::Partial => panic!("expected Complete"),
-        };
+        let mut parse_ok = |raw: &[u8]| super::expect_req_ok(parse_request_secure_default(raw, &mut req));
         let o1 = parse_ok(b"POST /upload HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 1024\r\nExpect: 100-continue\r\nUser-Agent: test/1\r\n\r\n");
         assert_eq!((o1.content_length, o1.expect_100_continue, o1.is_chunked), (Some(1024), true, false));
         let raw_cu = b"GET /ws HTTP/1.1\r\nHost: ws.example.com\r\nConnection: keep-alive\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nUser-Agent: test/1\r\n\r\n";
@@ -294,22 +304,16 @@ mod perf_guards {
             (b"HEAD /v1 HTTP/1.1\r\nHost: a.com\r\nConnection: close\r\n\r\n", b"HEAD"),
         ] {
             assert!((32..=80).contains(&raw.len()) && parse_request(raw, &mut req) == Ok(raw.len()) && req.method_slice(raw) == m);
-            let SecureStatus::Complete(out) = parse_request_secure_default(raw, &mut req).unwrap() else {
-                panic!("expected Complete");
-            };
+            let out = super::expect_req_ok(parse_request_secure_default(raw, &mut req));
             assert_eq!(out.consumed, raw.len());
         }
         let short_get = b"GET /ok HTTP/1.1\r\nHost: a.com\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
         assert!((32..=80).contains(&short_get.len()));
-        let SecureStatus::Complete(out) = parse_request_secure_default(short_get, &mut req).unwrap() else {
-            panic!("expected Complete");
-        };
+        let out = super::expect_req_ok(parse_request_secure_default(short_get, &mut req));
         assert!(out.content_length == Some(0) && out.connection.has_close() && !out.should_keep_alive());
         let short_resp = b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: keep-alive\r\n\r\n";
         assert!((32..=76).contains(&short_resp.len()));
-        let SecureResponseStatus::Complete(rout) = parse_response_secure_default(short_resp, &mut resp).unwrap() else {
-            panic!("expected Complete");
-        };
+        let rout = super::expect_resp_ok(parse_response_secure_default(short_resp, &mut resp));
         assert!(rout.content_length == Some(12) && rout.connection.has_keep_alive());
         let cfg = SecureConfig::new().with_max_content_length(10);
         assert_eq!(
@@ -800,10 +804,7 @@ mod perf_cliffs {
     }
     #[test]
     fn short_non_get_methods_and_digit_headers() {
-        use marbhttp_header::{
-            span::{Request as SpanRequest, SecureStatus},
-            Request, Status, EMPTY_HEADER,
-        };
+        use marbhttp_header::{span::Request as SpanRequest, Request, Status, EMPTY_HEADER};
         let cases: &[(&[u8], &str, &str, usize)] = &[
             (b"GET /ok HTTP/1.1\r\nHost: a.co\r\nX-HTTP2-Id: 7\r\n\r\n", "GET", "/ok", 2),
             (b"POST /v1 HTTP/1.1\r\nHost: a.co\r\nX-B3-Id: 9\r\n\r\n", "POST", "/v1", 2),
@@ -817,9 +818,7 @@ mod perf_cliffs {
             assert_eq!(parse_request(raw, &mut sreq), Ok(raw.len()));
             assert_eq!((sreq.method_slice(raw), sreq.path_slice(raw), sreq.count), (method.as_bytes(), path.as_bytes(), cnt));
             let mut sec_req = SpanRequest::default();
-            let SecureStatus::Complete(out) = parse_request_secure_default(raw, &mut sec_req).unwrap() else {
-                panic!("expected complete for {method}");
-            };
+            let out = super::expect_req_ok(parse_request_secure_default(raw, &mut sec_req));
             assert_eq!((out.consumed, sec_req.method_slice(raw), sec_req.path_slice(raw), sec_req.count), (raw.len(), method.as_bytes(), path.as_bytes(), cnt));
             let mut hdrs = [EMPTY_HEADER; 16];
             let mut creq = Request::new(&mut hdrs);
@@ -829,7 +828,7 @@ mod perf_cliffs {
     }
     #[test]
     fn underscore_headers_avx2_tail_and_secure_parity() {
-        use marbhttp_header::span::{parse_request_secure, Request as SpanRequest, SecureConfig, SecureError, SecureStatus};
+        use marbhttp_header::span::{parse_request_secure, Request as SpanRequest, SecureConfig, SecureError};
         let mut raw = b"GET /api/v2/items HTTP/1.1\r\nHost: api.example.com\r\nX_Custom_1: first\r\n".to_vec();
         for i in 0..16 {
             raw.extend_from_slice(format!("X-Header-{i:02}: value-{i:02}-padding\r\n").as_bytes());
@@ -838,9 +837,7 @@ mod perf_cliffs {
         let mut req = SpanRequest::default();
         assert_eq!(parse_request_secure_default(&raw, &mut req), Err(SecureError::UnderscoreInHeaderName));
         let allow_us = SecureConfig::new().with_strict_no_underscores(false);
-        let SecureStatus::Complete(out) = parse_request_secure(&raw, &mut req, &allow_us).unwrap() else {
-            panic!("expected complete with reject_underscores=false");
-        };
+        let out = super::expect_req_ok(parse_request_secure(&raw, &mut req, &allow_us));
         assert_eq!((out.consumed, req.count), (raw.len(), 19));
         assert_eq!(req.get_header(&raw, b"X_Custom_1"), Some(b"first".as_slice()));
         assert!(out.connection.has_keep_alive());
@@ -851,15 +848,13 @@ mod perf_cliffs {
     }
     #[test]
     fn short_32_63_byte_responses_and_digit_headers() {
-        use marbhttp_header::span::{parse_response, parse_response_secure, parse_response_secure_default, Response as SpanResponse, SecureConfig, SecureError, SecureResponseStatus};
+        use marbhttp_header::span::{parse_response, parse_response_secure, parse_response_secure_default, Response as SpanResponse, SecureConfig, SecureError};
         let cases: &[&[u8]] = &[b"HTTP/1.1 200 OK\r\nX-HTTP2: 1\r\nContent-Length: 0\r\n\r\n", b"HTTP/1.1 204 No Content\r\nX-1: a\r\nX-2: b\r\n\r\n", b"HTTP/1.1 200 OK\r\nX_U: 1\r\nX-2: 2\r\n\r\n"];
         for &raw in cases {
             let mut resp = SpanResponse::default();
             assert_eq!(parse_response(raw, &mut resp), Ok(raw.len()));
             let allow_us = SecureConfig::new().with_strict_no_underscores(false);
-            let SecureResponseStatus::Complete(out) = parse_response_secure(raw, &mut resp, &allow_us).unwrap() else {
-                panic!("expected complete response");
-            };
+            let out = super::expect_resp_ok(parse_response_secure(raw, &mut resp, &allow_us));
             assert_eq!(out.consumed, raw.len());
         }
         let mut resp = SpanResponse::default();

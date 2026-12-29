@@ -4,15 +4,15 @@ use crate::{
     error::H3Error,
     frame::{H3FrameHeader, H3FrameType},
     qpack::{
-        boxed_array, drain_decoder_stream, encode_encoder_instruction_into, encode_prefixed_int_into, encode_required_insert_count, eq_bytes_eqlen, eq_diff_eqlen, seeded_hash_pair, static_lookup, IndexingMode,
-        Lru4ArenaSlot, Lru4SectionArena, QpackDecoderInstruction, QpackDynamicTable, QpackEncoderInstruction, QPACK_ENTRY_OVERHEAD, STATIC_SENSITIVE_MASK,
+        boxed_array, drain_decoder_stream, encode_encoder_instruction_into, encode_prefixed_int_into, encode_required_insert_count, seeded_hash_pair, static_lookup, IndexingMode, Lru4ArenaSlot, Lru4SectionArena,
+        QpackDecoderInstruction, QpackDynamicTable, QpackEncoderInstruction, QPACK_ENTRY_OVERHEAD, STATIC_SENSITIVE_MASK,
     },
 };
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 use marbhttp_header_secure::{
-    _swar::{has_ascii_upper, hash_bytes_wy},
-    binary_http::{as_dyn_sink, copy_short_inline, encode_string_prefixed, is_sensitive_header, IntMap},
-    huffman as shared_huff, ByteSink, HeaderMap, SliceSink,
+    _swar::{copy_lower_ascii_swar, has_ascii_upper, hash_bytes_wy},
+    binary_http::{as_dyn_sink, copy_short_inline, encode_string_prefixed, eq_bytes_eqlen, eq_diff_eqlen, is_sensitive_header, push_str_slice, IntMap, StageBuf},
+    ByteSink, HeaderMap, SliceSink,
 };
 const DEFAULT_MAX_TRACKED_SECTIONS: usize = 256;
 const MAX_TRACKED_SECTIONS_PER_STREAM: usize = 4;
@@ -59,21 +59,6 @@ const VAL_WIRE_MAX: usize = 40;
 const VAL_WIRE_ENC_MAX: usize = 42;
 const PLAN_STATIC_BIT: u64 = 1u64 << 60;
 const PLAN_VAL_MASK: u64 = (1u64 << 59) - 1;
-#[inline(always)]
-pub(crate) fn copy_lower_ascii_swar(dst: &mut [u8], src: &[u8]) {
-    const H8: u64 = 0x8080_8080_8080_8080;
-    let (dst_chunks, dst_rem) = dst[..src.len()].as_chunks_mut::<8>();
-    let (src_chunks, src_rem) = src.as_chunks::<8>();
-    for (dc, &sc) in dst_chunks.iter_mut().zip(src_chunks) {
-        let w = u64::from_ne_bytes(sc);
-        let lo = w & 0x7f7f_7f7f_7f7f_7f7f;
-        let upper = lo.wrapping_add(0x3f3f_3f3f_3f3f_3f3f) & !lo.wrapping_add(0x2525_2525_2525_2525) & !w & H8;
-        *dc = (w | (upper >> 2)).to_ne_bytes();
-    }
-    for (d, &b) in dst_rem.iter_mut().zip(src_rem) {
-        *d = b.to_ascii_lowercase();
-    }
-}
 #[inline(always)]
 fn with_lowered_header_name<R>(name: &[u8], heap: &mut Vec<u8>, f: impl FnOnce(&[u8]) -> R) -> R {
     const STACK_MAX: usize = 64;
@@ -230,101 +215,6 @@ impl<'a> HeaderSlice<'a> {
                 (n, v, mode)
             }
             Self::Modes(h) => h[i],
-        }
-    }
-}
-struct StageBuf {
-    stack: [u8; 256],
-    pos: usize,
-    spilled: Vec<u8>,
-}
-impl StageBuf {
-    #[inline(always)]
-    fn new(reserve: usize) -> Self {
-        Self { stack: [0u8; 256], pos: reserve, spilled: Vec::new() }
-    }
-    #[cold]
-    #[inline(never)]
-    fn spill(&mut self, extra: usize) {
-        self.spilled.reserve(self.pos + extra);
-        self.spilled.extend_from_slice(&self.stack[..self.pos]);
-    }
-    #[inline(always)]
-    fn payload_from(&self, start: usize) -> &[u8] {
-        if self.spilled.is_empty() {
-            &self.stack[start..self.pos]
-        } else {
-            &self.spilled[start..]
-        }
-    }
-    #[inline(always)]
-    fn push_byte(&mut self, b: u8) {
-        if self.spilled.is_empty() && self.pos < self.stack.len() {
-            self.stack[self.pos] = b;
-            self.pos += 1;
-        } else {
-            let _ = self.try_push(b);
-        }
-    }
-    #[inline(always)]
-    fn push_prefixed_int(&mut self, val: u64, prefix_bits: u8, prefix: u8) {
-        let max1 = (1u64 << prefix_bits) - 1;
-        if val < max1 {
-            self.push_byte(prefix | (val as u8));
-        } else {
-            let _ = encode_prefixed_int_into(val, prefix_bits, prefix, self);
-        }
-    }
-    #[inline(always)]
-    fn push_str_prefixed(&mut self, s: &[u8], (pb, h, p): (u8, u8, u8), use_huff: bool) {
-        let mask = (1usize << pb) - 1;
-        if self.spilled.is_empty() && push_str_slice(&mut self.stack, &mut self.pos, s, (mask, h, p), use_huff) {
-            return;
-        }
-        let _ = encode_string_prefixed(s, pb, h, p, use_huff, self);
-    }
-}
-impl ByteSink for StageBuf {
-    #[inline(always)]
-    fn len(&self) -> usize {
-        if self.spilled.is_empty() {
-            self.pos
-        } else {
-            self.spilled.len()
-        }
-    }
-    #[inline(never)]
-    fn try_push(&mut self, b: u8) -> Result<(), marbhttp_header_secure::SinkOverflow> {
-        if self.spilled.is_empty() && self.pos < self.stack.len() {
-            self.stack[self.pos] = b;
-            self.pos += 1;
-        } else {
-            if self.spilled.is_empty() {
-                self.spill(64);
-            }
-            self.spilled.push(b);
-        }
-        Ok(())
-    }
-    #[inline(never)]
-    fn try_extend_from_slice(&mut self, s: &[u8]) -> Result<(), marbhttp_header_secure::SinkOverflow> {
-        if self.spilled.is_empty() && self.pos + s.len() <= self.stack.len() {
-            self.stack[self.pos..self.pos + s.len()].copy_from_slice(s);
-            self.pos += s.len();
-        } else {
-            if self.spilled.is_empty() {
-                self.spill(s.len());
-            }
-            self.spilled.extend_from_slice(s);
-        }
-        Ok(())
-    }
-    #[inline(always)]
-    fn truncate(&mut self, len: usize) {
-        if self.spilled.is_empty() {
-            self.pos = self.pos.min(len);
-        } else {
-            self.spilled.truncate(len);
         }
     }
 }
@@ -1197,37 +1087,6 @@ fn push_str_buf(buf: &mut [u8; STAGE_BUF_LEN], pos: &mut usize, out: &mut dyn By
     encode_string_prefixed(input, prefix_bits, h_bit, pfx, use_huff, out).map_err(H3Error::from)?;
     Ok(true)
 }
-#[inline(never)]
-fn push_str_slice(buf: &mut [u8], pos: &mut usize, input: &[u8], (mask, h_bit, pfx): (usize, u8, u8), use_huff: bool) -> bool {
-    let len = input.len();
-    let hdr_len = 1 + usize::from(len >= mask);
-    if len >= mask + 128 || *pos + hdr_len + len > buf.len() {
-        return false;
-    }
-    let p = *pos;
-    if use_huff
-        && len > 1
-        && let Some(hl) = shared_huff::huffman_encode_into_slice(input, &mut buf[p + hdr_len..p + hdr_len - 1 + len])
-    {
-        if hl < mask {
-            if hdr_len == 2 {
-                buf.copy_within(p + 2..p + 2 + hl, p + 1);
-            }
-            (buf[p], *pos) = (pfx | h_bit | (hl as u8), p + 1 + hl);
-        } else {
-            (buf[p], buf[p + 1], *pos) = (pfx | h_bit | (mask as u8), (hl - mask) as u8, p + 2 + hl);
-        }
-        return true;
-    }
-    if hdr_len == 1 {
-        buf[p] = pfx | (len as u8);
-    } else {
-        (buf[p], buf[p + 1]) = (pfx | (mask as u8), (len - mask) as u8);
-    }
-    buf[p + hdr_len..p + hdr_len + len].copy_from_slice(input);
-    *pos = p + hdr_len + len;
-    true
-}
 #[inline(always)]
 fn write_headers_prefix(len: usize, buf: &mut [u8; 3]) -> usize {
     if len <= 63 {
@@ -1261,10 +1120,12 @@ fn write_framed_via_stack(push_meta: Option<(u64, usize)>, out: &mut dyn ByteSin
     }
     let mut stage = StageBuf::new(3);
     let n = encode(&mut stage)?;
-    if stage.spilled.is_empty() && n <= 16_383 {
-        let start = prepend_headers_prefix(&mut stage.stack, 3, n);
-        out.try_extend_from_slice(&stage.stack[start..stage.pos]).map_err(H3Error::from)?;
-        return Ok(stage.pos - start);
+    if n <= 16_383
+        && let Some((stack, pos)) = stage.inline_slice_mut()
+    {
+        let start = prepend_headers_prefix(stack, 3, n);
+        out.try_extend_from_slice(&stack[start..pos]).map_err(H3Error::from)?;
+        return Ok(pos - start);
     }
     crate::frame::encode_h3_frame(&crate::frame::H3Frame::Headers { encoded_field_section: stage.payload_from(3) }, out)
 }
@@ -3568,15 +3429,20 @@ impl QpackEncoder {
             }
             ps.len()
         };
-        let (pfx, payload) = (&pfx_buf[..pfx_len], body.payload_from(PREFIX_RESERVE));
-        let fs_len = pfx_len + payload.len();
-        if push_meta.is_none() && body.spilled.is_empty() && pfx_len + if framed { 3 } else { 0 } <= PREFIX_RESERVE && (!framed || fs_len <= 16_383) {
+        let pfx = &pfx_buf[..pfx_len];
+        let fs_len = pfx_len + body.payload_from(PREFIX_RESERVE).len();
+        if push_meta.is_none()
+            && pfx_len + if framed { 3 } else { 0 } <= PREFIX_RESERVE
+            && (!framed || fs_len <= 16_383)
+            && let Some((stack, pos)) = body.inline_slice_mut()
+        {
             let pstart = PREFIX_RESERVE - pfx_len;
-            body.stack[pstart..PREFIX_RESERVE].copy_from_slice(pfx);
-            let start = if framed { prepend_headers_prefix(&mut body.stack, pstart, fs_len) } else { pstart };
-            field_section_out.try_extend_from_slice(&body.stack[start..body.pos]).map_err(H3Error::from)?;
-            return Ok(body.pos - start);
+            stack[pstart..PREFIX_RESERVE].copy_from_slice(pfx);
+            let start = if framed { prepend_headers_prefix(stack, pstart, fs_len) } else { pstart };
+            field_section_out.try_extend_from_slice(&stack[start..pos]).map_err(H3Error::from)?;
+            return Ok(pos - start);
         }
+        let payload = body.payload_from(PREFIX_RESERVE);
         if let Some((push_id, max_payload)) = push_meta {
             let payload_len = crate::varint::varint_len(push_id).ok_or(H3Error::VarIntOverflow)?.saturating_add(fs_len);
             bail_if!(payload_len > max_payload, H3Error::FrameTooLarge);

@@ -10,7 +10,7 @@
 //! ```
 
 #[doc(hidden)]
-pub use crate::_swar::has_ascii_upper;
+pub use crate::_swar::{copy_lower_ascii_swar, has_ascii_upper};
 pub use crate::codec::*;
 pub use crate::huffman;
 pub use crate::priority::ExtensiblePriority;
