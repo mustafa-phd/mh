@@ -15,10 +15,6 @@ use marbhttp_header_secure::{
 pub(crate) const SLOT_NONE: u32 = u32::MAX;
 const INLINE_SLOTS: usize = 1;
 const STREAM_SEED_FALLBACK: u64 = 0x9E37_79B9_7F4A_7C15;
-const EMPTY_BODY_TRACKER: BodyTracker = match BodyTracker::new(None, u64::MAX) {
-    Ok(t) => t,
-    Err(_) => panic!("BodyTracker::new(None, u64::MAX) is infallible"),
-};
 #[inline(always)]
 pub(crate) const fn normalize_stream_seed(seed: u64) -> u64 {
     if seed == 0 {
@@ -228,7 +224,7 @@ impl StreamEntry {
         recv_window: 0,
         send_window: 0,
         pending_release: 0,
-        in_body: EMPTY_BODY_TRACKER,
+        in_body: BodyTracker::UNBOUNDED,
         out_body_remaining: 0,
         informational_count: 0,
         links: [IntrusiveLink { prev: 0, next: 0 }; 2],
@@ -261,7 +257,7 @@ impl StreamEntry {
     pub(crate) fn new_fast(sid: u32, recv_window: u32, send_window: u32, eff_max: u64, init: StreamInit) -> Self {
         let in_body = match BodyTracker::new(init.expected, eff_max) {
             Ok(t) => t,
-            Err(_) => EMPTY_BODY_TRACKER,
+            Err(_) => BodyTracker::UNBOUNDED,
         };
         Self::from_parts(sid, recv_window, send_window, in_body, init)
     }

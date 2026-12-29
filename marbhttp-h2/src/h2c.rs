@@ -25,7 +25,7 @@ use crate::{
 };
 use alloc::vec::Vec;
 use marbhttp_header_secure::{
-    _swar,
+    _swar, base64,
     binary_http::{as_dyn_sink, copy_short_inline, http1_target_to_path, is_valid_strict_pchar, next_intmap_seed, path_valid},
     host_valid, matches_obfuscated_header, trim_ows, validate_method, ByteSink, FramingState, Header as SpanHeader, ParseError, SecureConfig, SecureError, Span, OBF_FRAMING, TE_TOKEN_CHARS_STATIC,
 };
@@ -41,23 +41,6 @@ doc_enum! {
 
 const MAX_H2C_SETTINGS_BYTES: usize = 64 * 6;
 const MAX_DETECT_METHOD_LEN: usize = 32;
-const B64URL_ENC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-static B64URL_DEC: [u8; 128] = {
-    let (mut t, mut i) = ([0xFFu8; 128], 0usize);
-    while i < 26 {
-        (t[b'A' as usize + i], t[b'a' as usize + i]) = (i as u8, (i + 26) as u8);
-        if i < 10 {
-            t[b'0' as usize + i] = (i + 52) as u8;
-        }
-        i += 1;
-    }
-    (t[b'-' as usize], t[b'_' as usize]) = (62, 63);
-    t
-};
-#[inline(always)]
-fn b64_dec(b: u8) -> u8 {
-    B64URL_DEC[(b & 0x7F) as usize] | ((b as i8 >> 7) as u8)
-}
 
 #[cold]
 #[inline(never)]
@@ -107,40 +90,6 @@ pub fn detect_cleartext_protocol(buf: &[u8]) -> CleartextProtocol {
 }
 
 #[inline(always)]
-fn decode_b64url_quad(&[c0, c1, c2, c3]: &[u8; 4]) -> Result<[u8; 3], H2Error> {
-    let (a, b, c, d) = (b64_dec(c0), b64_dec(c1), b64_dec(c2), b64_dec(c3));
-    ensure!((a | b | c | d) != 0xFF, H2Error::InvalidH2cUpgrade);
-    Ok([(a << 2) | (b >> 4), (b << 4) | (c >> 2), (c << 6) | d])
-}
-#[inline(always)]
-fn decode_b64url_tail(tail: &[u8]) -> Result<([u8; 2], usize), H2Error> {
-    match tail {
-        [c0, c1] => {
-            let (a, b) = (b64_dec(*c0), b64_dec(*c1));
-            ensure!((a | b) != 0xFF && (b & 0x0F) == 0, H2Error::InvalidH2cUpgrade);
-            Ok(([(a << 2) | (b >> 4), 0], 1))
-        }
-        [c0, c1, c2] => {
-            let (a, b, c) = (b64_dec(*c0), b64_dec(*c1), b64_dec(*c2));
-            ensure!((a | b | c) != 0xFF && (c & 0x03) == 0, H2Error::InvalidH2cUpgrade);
-            Ok(([(a << 2) | (b >> 4), (b << 4) | (c >> 2)], 2))
-        }
-        _ => Ok(([0, 0], 0)),
-    }
-}
-#[inline(always)]
-fn decode_base64url_chunks(input: &[u8], mut emit: impl FnMut(&[u8]) -> Result<(), H2Error>) -> Result<(), H2Error> {
-    let (chunks, tail) = input.as_chunks::<4>();
-    for ch in chunks {
-        emit(&decode_b64url_quad(ch)?)?;
-    }
-    let (tb, tn) = decode_b64url_tail(tail)?;
-    if tn != 0 {
-        emit(&tb[..tn])?;
-    }
-    Ok(())
-}
-#[inline(always)]
 fn b64url_decoded_len(n: usize) -> Result<usize, H2Error> {
     let r = n & 3;
     ensure!(r != 1, H2Error::InvalidH2cUpgrade);
@@ -154,28 +103,26 @@ pub fn decode_base64url_no_pad_into<S: ByteSink + ?Sized>(input: &[u8], out: &mu
 #[inline(never)]
 fn decode_base64url_no_pad_into_dyn(input: &[u8], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
     let (dl, start) = (b64url_decoded_len(input.len())?, out.len());
-    let res = if let Some(dst) = out.try_claim_slice(dl) {
-        let mut w = 0usize;
-        decode_base64url_chunks(input, |b| {
-            dst[w..w + b.len()].copy_from_slice(b);
-            w += b.len();
-            Ok(())
-        })
-    } else {
-        decode_base64url_chunks(input, |b| Ok(out.try_extend_from_slice(b)?))
-    };
-    res.inspect_err(|_| out.truncate(start))?;
+    if let Some(dst) = out.try_claim_slice(dl) {
+        return base64::decode_url_nopad_into(input, dst).ok_or(H2Error::InvalidH2cUpgrade).inspect_err(|_| out.truncate(start));
+    }
+    let mut rem = input;
+    let mut tmp = [0u8; 48];
+    while !rem.is_empty() {
+        let take = if rem.len() > 64 { 64 } else { rem.len() };
+        let Some(n) = base64::decode_url_nopad_into(&rem[..take], &mut tmp) else {
+            out.truncate(start);
+            return Err(H2Error::InvalidH2cUpgrade);
+        };
+        out.try_extend_from_slice(&tmp[..n]).inspect_err(|_| out.truncate(start))?;
+        rem = &rem[take..];
+    }
     Ok(dl)
 }
 #[doc = "Decodes unpadded base64url bytes (RFC 4648 §5) into `out`, returning the number of bytes written."]
 #[inline]
 pub fn decode_base64url_no_pad(input: &[u8], out: &mut Vec<u8>) -> Result<usize, H2Error> {
     decode_base64url_no_pad_into(input, out)
-}
-#[inline(always)]
-const fn encode_b64url_triple(b0: u8, b1: u8, b2: u8) -> [u8; 4] {
-    let n = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
-    [B64URL_ENC[((n >> 18) & 63) as usize], B64URL_ENC[((n >> 12) & 63) as usize], B64URL_ENC[((n >> 6) & 63) as usize], B64URL_ENC[(n & 63) as usize]]
 }
 #[inline(always)]
 const fn b64url_encoded_len(n: usize) -> usize {
@@ -186,19 +133,6 @@ const fn b64url_encoded_len(n: usize) -> usize {
             _ => 3,
         }
 }
-#[inline(always)]
-fn encode_base64url_chunks(input: &[u8], mut emit: impl FnMut(&[u8]) -> Result<(), H2Error>) -> Result<(), H2Error> {
-    let (chunks, tail) = input.as_chunks::<3>();
-    for &[b0, b1, b2] in chunks {
-        emit(&encode_b64url_triple(b0, b1, b2))?;
-    }
-    match *tail {
-        [b0] => emit(&[B64URL_ENC[(b0 >> 2) as usize], B64URL_ENC[((b0 & 3) << 4) as usize]])?,
-        [b0, b1] => emit(&encode_b64url_triple(b0, b1, 0)[..3])?,
-        _ => {}
-    }
-    Ok(())
-}
 #[doc = "Encodes `input` as unpadded base64url bytes (RFC 4648 §5) into any [`ByteSink`], returning the number of bytes written and rolling back `out` on error."]
 #[inline(always)]
 pub fn encode_base64url_no_pad_into<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Result<usize, H2Error> {
@@ -208,15 +142,17 @@ pub fn encode_base64url_no_pad_into<S: ByteSink + ?Sized>(input: &[u8], out: &mu
 fn encode_base64url_no_pad_into_dyn(input: &[u8], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
     let (el, start) = (b64url_encoded_len(input.len()), out.len());
     if let Some(dst) = out.try_claim_slice(el) {
-        let mut w = 0usize;
-        let _ = encode_base64url_chunks(input, |b| {
-            dst[w..w + b.len()].copy_from_slice(b);
-            w += b.len();
-            Ok(())
-        });
+        let _ = base64::encode_url_nopad_into(input, dst);
         return Ok(el);
     }
-    encode_base64url_chunks(input, |b| Ok(out.try_extend_from_slice(b)?)).inspect_err(|_| out.truncate(start))?;
+    let mut rem = input;
+    let mut tmp = [0u8; 64];
+    while !rem.is_empty() {
+        let take = if rem.len() > 48 { 48 } else { rem.len() };
+        let n = base64::encode_url_nopad_into(&rem[..take], &mut tmp).unwrap_or(0);
+        out.try_extend_from_slice(&tmp[..n]).inspect_err(|_| out.truncate(start))?;
+        rem = &rem[take..];
+    }
     Ok(el)
 }
 #[doc = "Encodes `input` as unpadded base64url bytes (RFC 4648 §5) into `out`, returning the number of bytes written."]
@@ -225,12 +161,10 @@ pub fn encode_base64url_no_pad(input: &[u8], out: &mut Vec<u8>) -> usize {
     encode_base64url_no_pad_into_dyn(input, &mut as_dyn_sink(out)).unwrap_or(0)
 }
 #[inline(always)]
-const fn encode_b64url_setting(s: Setting) -> [u8; 8] {
+fn setting_to_raw6(s: Setting) -> [u8; 6] {
     let id = s.id.as_u16().to_be_bytes();
     let val = s.value.to_be_bytes();
-    let q0 = encode_b64url_triple(id[0], id[1], val[0]);
-    let q1 = encode_b64url_triple(val[1], val[2], val[3]);
-    [q0[0], q0[1], q0[2], q0[3], q1[0], q1[1], q1[2], q1[3]]
+    [id[0], id[1], val[0], val[1], val[2], val[3]]
 }
 #[doc = "Validates and encodes `settings` as an unpadded base64url `HTTP2-Settings` header value (RFC 7540 §3.2.1 / RFC 9113 §3.2.1) into any [`ByteSink`], returning bytes written and rolling back `out` on error."]
 #[inline(always)]
@@ -244,9 +178,17 @@ fn encode_http2_settings_dyn(settings: &[Setting], out: &mut dyn ByteSink) -> Re
         s.validate()?;
     }
     let (el, start) = (settings.len() * 8, out.len());
+    if let Some(dst) = out.try_claim_slice(el) {
+        for (i, &s) in settings.iter().enumerate() {
+            let _ = base64::encode_url_nopad_into(&setting_to_raw6(s), &mut dst[i * 8..i * 8 + 8]);
+        }
+        return Ok(el);
+    }
     out.reserve(el);
+    let mut enc = [0u8; 8];
     for &s in settings {
-        out.try_extend_from_slice(&encode_b64url_setting(s)).inspect_err(|_| out.truncate(start))?;
+        let _ = base64::encode_url_nopad_into(&setting_to_raw6(s), &mut enc);
+        out.try_extend_from_slice(&enc).inspect_err(|_| out.truncate(start))?;
     }
     Ok(el)
 }
@@ -262,19 +204,14 @@ fn encode_config_http2_settings_dyn(config: &H2Config, out: &mut dyn ByteSink) -
     let n = collect_local_settings(&norm, &mut settings);
     encode_http2_settings_dyn(&settings[..n], out)
 }
-#[inline(always)]
-fn decode_b64url_setting8(&[c0, c1, c2, c3, c4, c5, c6, c7]: &[u8; 8]) -> Result<[u8; 6], H2Error> {
-    let (a0, a1, a2, a3, a4, a5, a6, a7) = (b64_dec(c0), b64_dec(c1), b64_dec(c2), b64_dec(c3), b64_dec(c4), b64_dec(c5), b64_dec(c6), b64_dec(c7));
-    ensure!((a0 | a1 | a2 | a3 | a4 | a5 | a6 | a7) != 0xFF, H2Error::InvalidH2cUpgrade);
-    Ok([(a0 << 2) | (a1 >> 4), (a1 << 4) | (a2 >> 2), (a2 << 6) | a3, (a4 << 2) | (a5 >> 4), (a5 << 4) | (a6 >> 2), (a6 << 6) | a7])
-}
 #[inline]
 fn for_each_http2_setting(input: &[u8], max_frame_size: u32, max_bytes: usize, mut on_setting: impl FnMut(Setting, [u8; 6]) -> Result<(), H2Error>) -> Result<(), H2Error> {
     let dl = b64url_decoded_len(input.len())?;
     ensure!(dl <= max_bytes, H2Error::ControlFrameLimitExceeded);
     ensure!(dl <= max_frame_size as usize && dl.is_multiple_of(6), H2Error::FrameSizeError);
+    let mut b = [0u8; 6];
     for chunk in input.as_chunks::<8>().0 {
-        let b = decode_b64url_setting8(chunk)?;
+        ensure!(base64::decode_url_nopad_into(chunk, &mut b) == Some(6), H2Error::InvalidH2cUpgrade);
         let s = Setting::from_bytes(&b);
         s.validate()?;
         on_setting(s, b)?;
@@ -552,24 +489,16 @@ fn scan_h2c_value(buf: &[u8], colon: usize, truncated: bool) -> Result<(usize, u
     Ok((vs, ve, eol, ctrl_free))
 }
 #[inline(always)]
+fn is_upgrade_at(b: &[u8], off: usize) -> bool {
+    _swar::eq_ascii_4(b, off, b"upgr") && _swar::eq_ascii_4(b, off + 3, b"rade")
+}
+#[inline(always)]
+fn is_http2_settings_at(b: &[u8], off: usize) -> bool {
+    b[off + 4] == b'2' && b[off + 5] == b'-' && _swar::eq_ascii_4(b, off, b"http") && _swar::eq_ascii_8(b, off + 6, b"settings")
+}
+#[inline(always)]
 fn is_conn_upgrade_settings(v: &[u8]) -> bool {
-    v.len() == 23
-        && ((v[7] == b','
-            && v[8] == b' '
-            && v[13] == b'2'
-            && v[14] == b'-'
-            && _swar::eq_ascii_4(v, 0, b"upgr")
-            && _swar::eq_ascii_4(v, 3, b"rade")
-            && _swar::eq_ascii_4(v, 9, b"http")
-            && _swar::eq_ascii_8(v, 15, b"settings"))
-            || (v[4] == b'2'
-                && v[5] == b'-'
-                && v[14] == b','
-                && v[15] == b' '
-                && _swar::eq_ascii_4(v, 0, b"http")
-                && _swar::eq_ascii_8(v, 6, b"settings")
-                && _swar::eq_ascii_4(v, 16, b"upgr")
-                && _swar::eq_ascii_4(v, 19, b"rade")))
+    v.len() == 23 && ((v[7] == b',' && v[8] == b' ' && is_upgrade_at(v, 0) && is_http2_settings_at(v, 9)) || (v[14] == b',' && v[15] == b' ' && is_http2_settings_at(v, 0) && is_upgrade_at(v, 16)))
 }
 #[derive(Clone, Copy)]
 enum H2cHdr {
@@ -588,10 +517,10 @@ fn classify_h2c_hdr(n: &[u8]) -> H2cHdr {
     match n.len() {
         2 if is_te_2(n) => H2cHdr::Te,
         4 if _swar::eq_ascii_4(n, 0, b"host") => H2cHdr::Host,
-        7 if _swar::eq_ascii_4(n, 0, b"upgr") && _swar::eq_ascii_4(n, 3, b"rade") => H2cHdr::Upgrade,
+        7 if is_upgrade_at(n, 0) => H2cHdr::Upgrade,
         10 if _swar::is_connection_10(n, 0) => H2cHdr::Conn,
         10 if _swar::is_keep_alive_10(n, 0) => H2cHdr::Drop,
-        14 if n[4] == b'2' && n[5] == b'-' && _swar::eq_ascii_4(n, 0, b"http") && _swar::eq_ascii_8(n, 6, b"settings") => H2cHdr::Settings,
+        14 if is_http2_settings_at(n, 0) => H2cHdr::Settings,
         14 if _swar::is_content_length_14(n) => H2cHdr::ContentLength,
         16 if n[5] == b'-' && _swar::eq_ascii_4(n, 0, b"prox") && (n[4] | 0x20) == b'y' && _swar::is_connection_10(n, 6) => H2cHdr::Drop,
         17 if _swar::is_transfer_encoding_17(n) => H2cHdr::TransferEncoding,
@@ -610,7 +539,7 @@ fn ensure_framing<'a>(f: &'a mut Option<alloc::boxed::Box<FramingState>>, cfg: &
     })
 }
 #[inline(always)]
-fn copy_lower_ascii(dst: &mut [u8], src: &[u8]) {
+pub(crate) fn copy_lower_ascii(dst: &mut [u8], src: &[u8]) {
     let ((chunks, rem), mut i) = (src.as_chunks::<8>(), 0usize);
     for ch in chunks {
         let w = u64::from_le_bytes(*ch);
