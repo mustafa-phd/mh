@@ -601,3 +601,61 @@ fn form_short_run_and_clean_scan_plus_ndjson_reader_sink_overflow_retry() {
         assert!(!reader.next_record_into_sink(&mut SliceSink::new(&mut big)).unwrap());
     }
 }
+
+#[test]
+fn form_encode_safe_run_tail_after_unsafe_byte_regression() {
+    // Regression test for encode_component_inner exiting the safe-run loop at run == 16 when
+    // raw.len() - i < 16, causing the next safe byte to be percent-encoded.
+    let sample = b"a b0123456789abcdef0123456";
+    let encoded_sample = enc_form(&[(b"k", sample)]);
+    let expected_sample = b"k=a+b0123456789abcdef0123456";
+    assert_eq!(encoded_sample, expected_sample);
+    assert_eq!(FormEncoder::encoded_len(sample), encoded_sample.len() - 2);
+    assert_eq!(decode_all_chunked(&encoded_sample, encoded_sample.len(), FormConfig::new()).unwrap(), vec![(b"k".to_vec(), sample.to_vec())]);
+
+    // Sweep safe tail lengths 16..=35 after an unsafe byte, both at end-of-input and followed by another unsafe byte.
+    let alphabet = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    for safe_len in 16..=35 {
+        let mut raw_end = Vec::with_capacity(2 + safe_len);
+        raw_end.extend_from_slice(b"a ");
+        raw_end.extend_from_slice(&alphabet[..safe_len]);
+
+        let mut exp_end = Vec::with_capacity(4 + safe_len);
+        exp_end.extend_from_slice(b"k=a+");
+        exp_end.extend_from_slice(&alphabet[..safe_len]);
+
+        let out_end = enc_form(&[(b"k", &raw_end)]);
+        assert_eq!(out_end, exp_end, "safe_len={safe_len} end-of-input");
+        assert_eq!(FormEncoder::encoded_len(&raw_end), out_end.len() - 2, "encoded_len mismatch safe_len={safe_len}");
+        assert_eq!(decode_all_chunked(&out_end, out_end.len(), FormConfig::new()).unwrap(), vec![(b"k".to_vec(), raw_end.clone())]);
+
+        let mut raw_mid = raw_end;
+        raw_mid.push(b'!');
+        let mut exp_mid = exp_end;
+        exp_mid.extend_from_slice(b"%21");
+
+        let out_mid = enc_form(&[(b"k", &raw_mid)]);
+        assert_eq!(out_mid, exp_mid, "safe_len={safe_len} followed by unsafe");
+        assert_eq!(FormEncoder::encoded_len(&raw_mid), out_mid.len() - 2, "encoded_len mismatch mid safe_len={safe_len}");
+        assert_eq!(decode_all_chunked(&out_mid, out_mid.len(), FormConfig::new()).unwrap(), vec![(b"k".to_vec(), raw_mid)]);
+    }
+
+    // Exact difffuzz failing inputs from PR #631 regression.
+    let difffuzz_cases: &[(&[u8], &[u8])] = &[
+        (
+            &[48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102, 48, 49, 50, 35, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 130, 98, 99, 100, 101, 102],
+            b"0123456789abcdef012%23456789abcdef0123456789a%82bcdef",
+        ),
+        (
+            &[48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102, 48, 49, 50, 51, 52, 53, 54, 55, 56, 190, 97, 98, 99, 100, 101, 102, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102],
+            b"0123456789abcdef012345678%BEabcdef0123456789abcdef",
+        ),
+        (&[48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 227, 100, 101, 102, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102, 48], b"0123456789ab%E3def0123456789abcdef0"),
+    ];
+    for &(input, expected_val) in difffuzz_cases {
+        let out = enc_form(&[(b"k", input)]);
+        assert_eq!(&out[2..], expected_val);
+        assert_eq!(FormEncoder::encoded_len(input), out.len() - 2);
+        assert_eq!(decode_all_chunked(&out, out.len(), FormConfig::new()).unwrap(), vec![(b"k".to_vec(), input.to_vec())]);
+    }
+}
