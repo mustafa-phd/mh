@@ -15,7 +15,6 @@ pub use marbhttp_body::sse::{SseConfig, SseError, SseEvent, SseStep, SseStreamEn
 use marbhttp_body::sse::{SseDecoder, SseEncoder};
 #[cfg(feature = "std")]
 pub use marbhttp_body::sse::{SseReadError, SseReader, SseWriteError, SseWriter};
-use marbhttp_header_secure::ByteSink;
 
 #[doc = "Hardened Server-Sent Events (`text/event-stream`) configuration enforcing conservative DoS caps."]
 #[non_exhaustive]
@@ -69,6 +68,12 @@ impl SecureSseEncodePolicy {
         Self { config, event_fields: 0, event_bytes: 0, comment_bytes: 0 }
     }
 }
+impl Default for SecureSseEncodePolicy {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::new(SecureSseConfig::new())
+    }
+}
 impl marbhttp_body::sse::SseEncodePolicy for SecureSseEncodePolicy {
     #[inline(always)]
     fn limits(&self) -> Option<SseConfig> {
@@ -93,46 +98,10 @@ impl SecureSseEncoder {
     pub const fn new(config: SecureSseConfig) -> Self {
         Self(SseEncoder::with_policy(SecureSseEncodePolicy::new(config)))
     }
-    crate::delegate_methods!(0 => const wire_written(&self) -> u64 : "Returns total wire bytes written so far."; mut reset(&mut self) -> () : "Resets the encoder for reuse while preserving policy.";);
-    #[doc = "Writes a `data:` payload, splitting multi-line input and enforcing line, event, and stream limits."]
+    #[doc = "Consumes this encoder and returns the underlying policy-parameterized [`SseEncoder`]."]
     #[inline(always)]
-    pub fn data<S: ByteSink + ?Sized>(&mut self, data: &[u8], out: &mut S) -> Result<usize, SseError> {
-        self.0.data(data, out)
-    }
-    #[doc = "Writes an `event: <type>\\n` line after validating limits and rejecting CR/LF/NUL."]
-    #[inline(always)]
-    pub fn event<S: ByteSink + ?Sized>(&mut self, event_type: &[u8], out: &mut S) -> Result<usize, SseError> {
-        self.0.event(event_type, out)
-    }
-    #[doc = "Writes an `id: <id>\\n` line after validating limits and rejecting CR/LF/NUL."]
-    #[inline(always)]
-    pub fn id<S: ByteSink + ?Sized>(&mut self, id: &[u8], out: &mut S) -> Result<usize, SseError> {
-        self.0.id(id, out)
-    }
-    #[doc = "Writes a `retry: <millis>\\n` line after validating limits."]
-    #[inline(always)]
-    pub fn retry<S: ByteSink + ?Sized>(&mut self, millis: u64, out: &mut S) -> Result<usize, SseError> {
-        self.0.retry(millis, out)
-    }
-    #[doc = "Writes a `: <text>\\n` comment line after validating limits and rejecting CR/LF/NUL."]
-    #[inline(always)]
-    pub fn comment<S: ByteSink + ?Sized>(&mut self, text: &[u8], out: &mut S) -> Result<usize, SseError> {
-        self.0.comment(text, out)
-    }
-    #[doc = "Writes a keep-alive ping comment (`:\\n`) enforcing line and stream limits."]
-    #[inline(always)]
-    pub fn keep_alive<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SseError> {
-        self.0.keep_alive(out)
-    }
-    #[doc = "Writes the blank event-dispatch line (`\\n`) and resets per-event counters."]
-    #[inline(always)]
-    pub fn end_event<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SseError> {
-        self.0.end_event(out)
-    }
-    #[doc = "Atomically encodes a complete structured [`SseEvent`] enforcing all [`SecureSseConfig`] line, field, event, comment, and stream limits."]
-    #[inline(always)]
-    pub fn encode_event<S: ByteSink + ?Sized>(&mut self, ev: &SseEvent<'_>, out: &mut S) -> Result<usize, SseError> {
-        self.0.encode_event(ev, out)
+    pub const fn into_inner(self) -> SseEncoder<SecureSseEncodePolicy> {
+        self.0
     }
     #[cfg(feature = "std")]
     #[doc = "Wraps this encoder around `writer` as a streaming [`SecureSseWriter`]."]
@@ -147,46 +116,59 @@ impl Default for SecureSseEncoder {
         Self::new(SecureSseConfig::new())
     }
 }
+impl core::ops::Deref for SecureSseEncoder {
+    type Target = SseEncoder<SecureSseEncodePolicy>;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl core::ops::DerefMut for SecureSseEncoder {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
 impl SseStreamEncoder for SecureSseEncoder {
-    #[inline]
-    fn data<S: ByteSink + ?Sized>(&mut self, data: &[u8], out: &mut S) -> Result<usize, SseError> {
-        self.0.data(data, out)
+    #[inline(always)]
+    fn data<S: marbhttp_body::ByteSink + ?Sized>(&mut self, payload: &[u8], out: &mut S) -> Result<usize, SseError> {
+        self.0.data(payload, out)
     }
-    #[inline]
-    fn event<S: ByteSink + ?Sized>(&mut self, event_type: &[u8], out: &mut S) -> Result<usize, SseError> {
-        self.0.event(event_type, out)
+    #[inline(always)]
+    fn event<S: marbhttp_body::ByteSink + ?Sized>(&mut self, name: &[u8], out: &mut S) -> Result<usize, SseError> {
+        self.0.event(name, out)
     }
-    #[inline]
-    fn id<S: ByteSink + ?Sized>(&mut self, id: &[u8], out: &mut S) -> Result<usize, SseError> {
+    #[inline(always)]
+    fn id<S: marbhttp_body::ByteSink + ?Sized>(&mut self, id: &[u8], out: &mut S) -> Result<usize, SseError> {
         self.0.id(id, out)
     }
-    #[inline]
-    fn retry<S: ByteSink + ?Sized>(&mut self, millis: u64, out: &mut S) -> Result<usize, SseError> {
-        self.0.retry(millis, out)
+    #[inline(always)]
+    fn retry<S: marbhttp_body::ByteSink + ?Sized>(&mut self, ms: u64, out: &mut S) -> Result<usize, SseError> {
+        self.0.retry(ms, out)
     }
-    #[inline]
-    fn comment<S: ByteSink + ?Sized>(&mut self, text: &[u8], out: &mut S) -> Result<usize, SseError> {
+    #[inline(always)]
+    fn comment<S: marbhttp_body::ByteSink + ?Sized>(&mut self, text: &[u8], out: &mut S) -> Result<usize, SseError> {
         self.0.comment(text, out)
     }
-    #[inline]
-    fn keep_alive<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SseError> {
+    #[inline(always)]
+    fn keep_alive<S: marbhttp_body::ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SseError> {
         self.0.keep_alive(out)
     }
-    #[inline]
-    fn end_event<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SseError> {
+    #[inline(always)]
+    fn end_event<S: marbhttp_body::ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SseError> {
         self.0.end_event(out)
     }
-    #[inline]
-    fn encode_event<S: ByteSink + ?Sized>(&mut self, ev: &SseEvent<'_>, out: &mut S) -> Result<usize, SseError> {
-        self.0.encode_event(ev, out)
+    #[inline(always)]
+    fn encode_event<S: marbhttp_body::ByteSink + ?Sized>(&mut self, event: &SseEvent<'_>, out: &mut S) -> Result<usize, SseError> {
+        self.0.encode_event(event, out)
     }
     #[inline(always)]
     fn wire_written(&self) -> u64 {
         self.0.wire_written()
     }
-    #[inline]
+    #[inline(always)]
     fn reset(&mut self) {
-        self.0.reset()
+        self.0.reset();
     }
 }
 #[cfg(feature = "std")]

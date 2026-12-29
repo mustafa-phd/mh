@@ -926,8 +926,8 @@ fn secure_trailer_single_pass_underscore_and_malformed_precedence() {
 
 #[test]
 fn seeded_trailer_allowlist_semantic_eq_hash_and_compact_default_encoders() {
-    assert!(core::mem::size_of::<TrailerAllowlist<'_>>() <= 312);
-    assert!(core::mem::size_of::<SecureEncodePolicy>() <= 336);
+    assert!(core::mem::size_of::<TrailerAllowlist<'_>>() <= 304);
+    assert!(core::mem::size_of::<SecureEncodePolicy>() <= 320);
     assert!(core::mem::size_of::<SecureChunkedEncoder>() <= 96);
     assert!(core::mem::size_of::<SecureBodyEncoder>() <= 96);
 

@@ -956,16 +956,15 @@ define_io_codec_error!(#[doc = "Error returned by [`FormWriter`]."] FormWriteErr
 #[doc = "Ergonomic streaming `application/x-www-form-urlencoded` writer over any [`std::io::Write`] and [`FormStreamEncoder`]."]
 #[derive(Debug)]
 pub struct FormWriter<W, E = FormEncoder> {
-    writer: W,
+    io: crate::io::BufferedWriterCore<W>,
     encoder: E,
-    scratch: std::vec::Vec<u8>,
 }
 #[cfg(feature = "std")]
 impl<W, E> FormWriter<W, E> {
     #[doc = "Wraps `writer` and `encoder` into a streaming form writer."]
     #[inline(always)]
     pub const fn new(writer: W, encoder: E) -> Self {
-        Self { writer, encoder, scratch: std::vec::Vec::new() }
+        Self { io: crate::io::BufferedWriterCore::new(writer), encoder }
     }
     #[doc = "Returns a shared reference to the underlying form encoder."]
     #[inline(always)]
@@ -980,7 +979,7 @@ impl<W, E> FormWriter<W, E> {
     #[doc = "Consumes this writer and returns the underlying `W`."]
     #[inline]
     pub fn into_inner(self) -> W {
-        self.writer
+        self.io.into_inner()
     }
 }
 #[cfg(feature = "std")]
@@ -988,12 +987,12 @@ impl<W: std::io::Write, E: FormStreamEncoder> FormWriter<W, E> {
     #[doc = "Encodes and writes one `(name, value)` pair to the underlying writer, returning wire bytes written."]
     #[inline]
     pub fn field(&mut self, name: &[u8], value: &[u8]) -> Result<usize, FormWriteError> {
-        crate::io::run_vec_flush_sink(&mut self.writer, &mut self.scratch, |s| self.encoder.field(name, value, s))
+        self.io.run_sink(|s| self.encoder.field(name, value, s))
     }
     #[doc = "Encodes and writes an iterator of `(name, value)` pairs, returning total wire bytes written."]
     #[inline]
     pub fn fields<'a>(&mut self, iter: impl IntoIterator<Item = (&'a [u8], &'a [u8])>) -> Result<usize, FormWriteError> {
-        crate::io::run_vec_flush_sink(&mut self.writer, &mut self.scratch, |s| {
+        self.io.run_sink(|s| {
             let mut total = 0usize;
             for (n, v) in iter {
                 total = total.saturating_add(self.encoder.field(n, v, s)?);
@@ -1004,7 +1003,7 @@ impl<W: std::io::Write, E: FormStreamEncoder> FormWriter<W, E> {
     #[doc = "Flushes the underlying writer."]
     #[inline]
     pub fn flush(&mut self) -> Result<(), FormWriteError> {
-        self.writer.flush().map_err(FormWriteError::Io)
+        self.io.flush()
     }
     #[doc = "Returns the number of fields written so far."]
     #[inline(always)]
@@ -1021,10 +1020,8 @@ impl<W: std::io::Write, E: FormStreamEncoder> FormWriter<W, E> {
 #[doc = "Ergonomic streaming `application/x-www-form-urlencoded` reader over any [`std::io::Read`] and [`FormStreamDecoder`]."]
 #[derive(Debug)]
 pub struct FormReader<R, D = FormDecoder, const BUF: usize = 4096> {
-    reader: R,
+    io: crate::io::BufferedReaderCore<R, BUF>,
     decoder: D,
-    buf: crate::io::SpillBuf<BUF>,
-    eof: bool,
     finishing: bool,
     done: bool,
 }
@@ -1033,12 +1030,12 @@ impl<R, D, const BUF: usize> FormReader<R, D, BUF> {
     #[doc = "Wraps `reader` and `decoder` into a streaming form reader."]
     #[inline]
     pub const fn new(reader: R, decoder: D) -> Self {
-        Self { reader, decoder, buf: crate::io::SpillBuf::new(), eof: false, finishing: false, done: false }
+        Self { io: crate::io::BufferedReaderCore::new(reader), decoder, finishing: false, done: false }
     }
     #[doc = "Wraps `reader` and `decoder` seeded with leftover `prefill` bytes."]
     #[inline]
     pub fn with_prefill(reader: R, decoder: D, prefill: &[u8]) -> Self {
-        Self { reader, decoder, buf: crate::io::SpillBuf::with_prefill(prefill), eof: false, finishing: false, done: false }
+        Self { io: crate::io::BufferedReaderCore::with_prefill(reader, prefill), decoder, finishing: false, done: false }
     }
     #[doc = "Returns a shared reference to the underlying form decoder."]
     #[inline(always)]
@@ -1053,19 +1050,19 @@ impl<R, D, const BUF: usize> FormReader<R, D, BUF> {
     #[doc = "Returns any unconsumed bytes remaining in the internal read buffer."]
     #[inline(always)]
     pub fn remaining_buffered(&self) -> &[u8] {
-        self.buf.buffered()
+        self.io.buffered()
     }
     #[doc = "Consumes this reader and returns the underlying `R`."]
     #[inline]
     pub fn into_inner(self) -> R {
-        self.reader
+        self.io.into_inner()
     }
 }
 #[cfg(feature = "std")]
 impl<R: std::io::Read, D: FormStreamDecoder, const BUF: usize> FormReader<R, D, BUF> {
     #[inline]
     fn refill(&mut self) -> Result<bool, FormReadError> {
-        self.buf.refill_state(&mut self.reader, &mut self.eof, BUF.max(64), FormReadError::Io, || FormReadError::Form(FE::TotalBytesTooLarge))
+        self.io.refill(BUF.max(64), FormReadError::Io, || FormReadError::Form(FE::TotalBytesTooLarge))
     }
     #[doc = "Reads and decodes the next `(name, value)` form field, or `Ok(None)` at EOF."]
     pub fn next_field(&mut self) -> Result<Option<FormFieldPair>, FormReadError> {
@@ -1086,12 +1083,12 @@ impl<R: std::io::Read, D: FormStreamDecoder, const BUF: usize> FormReader<R, D, 
                 }
                 continue;
             }
-            self.buf.maybe_reset();
-            if self.buf.buffered().is_empty() && !self.refill()? {
+            self.io.maybe_reset();
+            if self.io.buffered().is_empty() && !self.refill()? {
                 self.finishing = true;
                 continue;
             }
-            let (consumed, field_end, end, incomplete) = match self.decoder.step(self.buf.buffered())? {
+            let (consumed, field_end, end, incomplete) = match self.decoder.step(self.io.buffered())? {
                 FS::Name { data, consumed } => {
                     name.extend_from_slice(data);
                     (consumed, false, false, false)
@@ -1104,13 +1101,13 @@ impl<R: std::io::Read, D: FormStreamDecoder, const BUF: usize> FormReader<R, D, 
                 FS::End { consumed } => (consumed, false, true, false),
                 FS::Incomplete { consumed } => (consumed, false, false, true),
             };
-            self.buf.advance(consumed, true);
+            self.io.advance(consumed, true);
             if field_end {
                 return Ok(Some((name, value)));
             } else if end {
                 self.done = true;
                 return Ok(None);
-            } else if incomplete && self.buf.buffered().is_empty() && !self.refill()? {
+            } else if incomplete && self.io.buffered().is_empty() && !self.refill()? {
                 self.finishing = true;
             }
         }

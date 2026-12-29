@@ -532,7 +532,7 @@ pub fn adler32_update(adler: u32, data: &[u8]) -> u32 {
 }
 
 #[cfg(feature = "alloc")]
-const LEN_BASE: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+static LEN_BASE: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
 #[cfg(feature = "alloc")]
 static LEN_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
 #[cfg(feature = "alloc")]
@@ -2401,7 +2401,7 @@ mod inflate {
                     self.codec_done = true;
                 }
                 if p.produced > 0 {
-                    let data = if self.codec_done || p.produced >= out_cap / 4 {
+                    let data = if self.codec_done {
                         let mut buf = core::mem::take(&mut self.scratch);
                         buf.truncate(p.produced);
                         buf
@@ -3336,7 +3336,7 @@ mod deflate {
         max_insert: usize,
     }
 
-    #[inline(always)]
+    #[inline]
     fn find_best_match<const HASH4: bool, const DIRECT: bool>(buf: &[u8], pos: usize, avail: usize, win_base: u32, head: &mut [u32], prev: &mut [u32], p: Lz77Params) -> (usize, usize) {
         let min_need = if HASH4 { 4 } else { MIN_MATCH };
         if avail < min_need {
@@ -4555,7 +4555,6 @@ mod std_io {
     use std::io::{self, ErrorKind, Read, Write};
 
     use super::{CodecError, CodecProgress, CompressionLevel, ContentEncoding, ContentEncodingDecoder, ContentEncodingEncoder, StreamCodec};
-    use crate::io::SpillBuf;
 
     const MAX_STALLED_INPUT_BYTES: usize = 64 * 1024;
 
@@ -4689,10 +4688,8 @@ mod std_io {
     /// Streaming [`std::io::Read`] adapter applying any [`StreamCodec`] (such as `BoundedDecoder<GzipDecoder>`) to an underlying reader.
     #[derive(Debug)]
     pub struct CodecReader<R, C, const BUF: usize = 8192> {
-        reader: R,
+        io: crate::io::BufferedReaderCore<R, BUF>,
         codec: C,
-        buf: SpillBuf<BUF>,
-        eof: bool,
         trailing_checked: bool,
         latched_err: Option<CodecError>,
     }
@@ -4701,7 +4698,7 @@ mod std_io {
         /// Wraps `reader` and `codec` into a streaming [`std::io::Read`] adapter (lazily allocates its read buffer on first read).
         #[inline(always)]
         pub const fn new(reader: R, codec: C) -> Self {
-            Self { reader, codec, buf: SpillBuf::new(), eof: false, trailing_checked: false, latched_err: None }
+            Self { io: crate::io::BufferedReaderCore::new(reader), codec, trailing_checked: false, latched_err: None }
         }
 
         /// Returns a shared reference to the underlying codec.
@@ -4719,7 +4716,7 @@ mod std_io {
         /// Consumes this reader and returns the underlying `R`.
         #[inline]
         pub fn into_inner(self) -> R {
-            self.reader
+            self.io.into_inner()
         }
     }
 
@@ -4788,9 +4785,7 @@ mod std_io {
         fn refill(&mut self) -> io::Result<bool> {
             let cap = BUF.max(64).max(MAX_STALLED_INPUT_BYTES);
             let mut stalled = false;
-            let res = self.buf.refill_state(
-                &mut self.reader,
-                &mut self.eof,
+            let res = self.io.refill(
                 cap,
                 |e| e,
                 || {
@@ -4817,35 +4812,35 @@ mod std_io {
             if self.trailing_checked {
                 return Ok(());
             }
-            if !self.buf.is_empty() {
+            if !self.io.is_empty() {
                 return Err(self.latch_codec_err(CodecError::InvalidData));
             }
-            if !self.eof {
+            if !self.io.eof {
                 let mut probe = [0u8; 1];
-                if crate::io::read_no_intr(&mut self.reader, &mut probe)? > 0 {
+                if crate::io::read_no_intr(&mut self.io.reader, &mut probe)? > 0 {
                     return Err(self.latch_codec_err(CodecError::InvalidData));
                 }
-                self.eof = true;
+                self.io.eof = true;
             }
             self.trailing_checked = true;
             Ok(())
         }
         fn step_read(&mut self, out: &mut [u8]) -> io::Result<(usize, bool)> {
             loop {
-                self.buf.maybe_reset();
-                if self.buf.is_empty() && !self.eof {
+                self.io.maybe_reset();
+                if self.io.is_empty() && !self.io.eof {
                     let _ = self.refill()?;
                 }
-                let p = match self.codec.process(self.buf.buffered(), out, self.eof) {
+                let p = match self.codec.process(self.io.buffered(), out, self.io.eof) {
                     Ok(p) => p,
                     Err(e) => return Err(self.latch_codec_err(e)),
                 };
-                self.buf.advance(p.consumed, true);
+                self.io.advance(p.consumed, true);
                 if p.produced > 0 || p.finished {
                     return Ok((p.produced, p.finished));
                 }
                 if p.consumed == 0 {
-                    if self.eof {
+                    if self.io.eof {
                         return Err(self.latch_codec_err(CodecError::UnexpectedEof));
                     }
                     let _ = self.refill()?;
@@ -4882,26 +4877,16 @@ mod std_io {
             if self.prepare_read()? {
                 return Ok(0);
             }
-            const CHUNK: usize = 16384;
+            let mut tmp = [0u8; 8192];
             let start = out.len();
-            let mut valid = start;
             loop {
-                if out.len() == valid {
-                    out.resize(valid.saturating_add(CHUNK), 0);
+                let (produced, finished) = self.step_read(&mut tmp)?;
+                if produced > 0 {
+                    out.extend_from_slice(&tmp[..produced]);
                 }
-                match self.step_read(&mut out[valid..]) {
-                    Ok((produced, finished)) => {
-                        valid += produced;
-                        if finished {
-                            out.truncate(valid);
-                            self.check_trailing_eof()?;
-                            return Ok(valid - start);
-                        }
-                    }
-                    Err(e) => {
-                        out.truncate(valid);
-                        return Err(e);
-                    }
+                if finished {
+                    self.check_trailing_eof()?;
+                    return Ok(out.len() - start);
                 }
             }
         }

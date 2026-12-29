@@ -1483,3 +1483,82 @@ fn multipart_utf8_filename_batching_and_swar_unescape() {
     assert_eq!(marbhttp_body::multipart::unescape_quoted_string(b"0123456789abcdef\"bad", &mut dst), Err(MultipartError::InvalidContentDisposition));
     assert_eq!(marbhttp_body::multipart::unescape_quoted_string(b"0123456789abcdef\\", &mut dst), Err(MultipartError::InvalidContentDisposition));
 }
+
+#[cfg(feature = "alloc")]
+#[test]
+fn multipart_byterange_stream_enforces_exact_range_length() {
+    use marbhttp_body::{Body, BodyFrame, IterBody, MultipartBodyBuilder, MultipartBodyError};
+
+    // Exact match succeeds (range 0..=4 expects 5 bytes).
+    let exact = IterBody::new([Ok::<_, core::convert::Infallible>(BodyFrame::<Vec<u8>, ()>::Data(b"ab".to_vec())), Ok(BodyFrame::Data(b"cde".to_vec()))].into_iter());
+    let mut body = MultipartBodyBuilder::<core::convert::Infallible>::byteranges(b"br-exact").unwrap().byterange_stream(b"text/plain", 0, 4, 10, exact).unwrap().build().unwrap();
+    let mut out = Vec::new();
+    while let Some(frame) = body.next_frame().unwrap() {
+        if let BodyFrame::Data(d) = frame {
+            out.extend_from_slice(&d);
+        }
+    }
+    let parts = mp_collect(b"br-exact", MultipartConfig::new(), &out, 64).unwrap();
+    assert_eq!((parts.len(), parts[0].body.as_slice()), (1, b"abcde".as_slice()));
+
+    // Short stream (underflow: 3 bytes yielded for 5-byte range) fails at stream EOF with InvalidRange.
+    let short = IterBody::new([Ok::<_, core::convert::Infallible>(BodyFrame::<Vec<u8>, ()>::Data(b"abc".to_vec()))].into_iter());
+    let mut short_body = MultipartBodyBuilder::<core::convert::Infallible>::byteranges(b"br-short").unwrap().byterange_stream(b"text/plain", 0, 4, 10, short).unwrap().build().unwrap();
+    let mut saw_err = None;
+    loop {
+        match short_body.next_frame() {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(e) => {
+                saw_err = Some(e);
+                break;
+            }
+        }
+    }
+    assert_eq!(saw_err, Some(MultipartBodyError::Multipart(MultipartError::InvalidRange)));
+
+    // Long stream (overflow: 3 + 3 = 6 bytes for 5-byte range) fails immediately on the overflowing chunk.
+    let long = IterBody::new([Ok::<_, core::convert::Infallible>(BodyFrame::<Vec<u8>, ()>::Data(b"abc".to_vec())), Ok(BodyFrame::Data(b"def".to_vec()))].into_iter());
+    let mut long_body = MultipartBodyBuilder::<core::convert::Infallible>::byteranges(b"br-long").unwrap().byterange_stream(b"text/plain", 0, 4, 10, long).unwrap().build().unwrap();
+    let mut saw_overflow = None;
+    loop {
+        match long_body.next_frame() {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(e) => {
+                saw_overflow = Some(e);
+                break;
+            }
+        }
+    }
+    assert_eq!(saw_overflow, Some(MultipartBodyError::Multipart(MultipartError::InvalidRange)));
+}
+
+#[test]
+fn multipart_field_rules_seeded_o1_table_and_semantic_eq() {
+    let rules = [
+        FieldRule::new(b"alpha").with_max_body(10),
+        FieldRule::new(b"beta").with_max_body(20),
+        FieldRule::new(b"alpha").with_max_body(99), // duplicate: first-match (10) must win
+        FieldRule::new(b"gamma").with_max_body(30),
+        FieldRule::new(b"esc\"field").with_max_body(4),
+    ];
+    let r1 = MultipartFieldRules::new_with_seed(&rules, 0x1111_2222).with_allowlist_only(true);
+    let r2 = MultipartFieldRules::allowlist(&rules).with_seed(0x9999_AAAA);
+    assert_eq!(r1, r2);
+    assert_hash_eq(r1);
+
+    let wire = enc_ts(b"o1-bnd", |enc, w| {
+        enc.start_form_part(b"alpha", None, None, [], w).unwrap();
+        enc.write_body(b"01234567890", w).unwrap(); // 11 bytes > first-match limit 10
+    });
+    assert_eq!(drive_multipart_with_rules(b"o1-bnd", &wire, MultipartConfig::new(), &r1), Err(MultipartError::PartBodyTooLarge));
+    assert_eq!(drive_multipart_with_rules(b"o1-bnd", &wire, MultipartConfig::new(), &r2), Err(MultipartError::PartBodyTooLarge));
+
+    let wire_esc = enc_ts(b"o1-esc", |enc, w| {
+        enc.start_form_part_escaped(b"esc\"field", None, None, [], w).unwrap();
+        enc.write_body(b"1234", w).unwrap();
+    });
+    let parts = drive_multipart_with_rules(b"o1-esc", &wire_esc, MultipartConfig::new(), &r2).unwrap();
+    assert_eq!((parts.len(), parts[0].1.as_slice()), (1, b"1234".as_slice()));
+}

@@ -570,4 +570,23 @@ fn secure_multipart_body_builder_enforces_part_and_total_body_budgets() {
     let wire = body_drain::drain_body_data(body).unwrap();
     let parts = sec_dec(b"b", cfg).collect_bounded(&wire, 64).unwrap();
     assert_eq!((parts.len(), parts[0].body.as_slice(), parts[1].body.as_slice()), (2, b"12".as_slice(), b"abcd".as_slice()));
+
+    // Unknown-size streaming part exceeding max_part_body during next_frame() fails immediately with PartBodyTooLarge.
+    let iter_part_over = IterBody::new([Ok::<_, core::convert::Infallible>(BodyFrame::<Vec<u8>, ()>::Data(b"abc".to_vec())), Ok(BodyFrame::Data(b"de".to_vec()))].into_iter());
+    let mut part_over_body = mk_form().stream_part(b"s", None, None, iter_part_over).unwrap().build().unwrap();
+    assert_eq!(body_drain::drain_body_data(&mut part_over_body), Err(marbhttp_body_secure::MultipartBodyError::Multipart(MultipartError::PartBodyTooLarge)));
+
+    // Unknown-size streaming part exceeding max_total_body across multiple parts fails during next_frame() with TotalBodyTooLarge.
+    let iter_tot_over = IterBody::new([Ok::<_, core::convert::Infallible>(BodyFrame::<Vec<u8>, ()>::Data(b"ab".to_vec())), Ok(BodyFrame::Data(b"cd".to_vec()))].into_iter());
+    let mut tot_over_body = mk_form().field(b"a", b"123").unwrap().stream_part(b"s", None, None, iter_tot_over).unwrap().build().unwrap();
+    assert_eq!(body_drain::drain_body_data(&mut tot_over_body), Err(marbhttp_body_secure::MultipartBodyError::Multipart(MultipartError::TotalBodyTooLarge)));
+
+    // SecureMultipartBodyBuilder byterange_stream rejects both short and overflowing streams with InvalidRange.
+    let br_short = IterBody::new([Ok::<_, core::convert::Infallible>(BodyFrame::<Vec<u8>, ()>::Data(b"ab".to_vec()))].into_iter());
+    let mut br_short_body = mk_br().byterange_stream(b"text/plain", 0, 2, 10, br_short).unwrap().build().unwrap();
+    assert_eq!(body_drain::drain_body_data(&mut br_short_body), Err(marbhttp_body_secure::MultipartBodyError::Multipart(MultipartError::InvalidRange)));
+
+    let br_long = IterBody::new([Ok::<_, core::convert::Infallible>(BodyFrame::<Vec<u8>, ()>::Data(b"ab".to_vec())), Ok(BodyFrame::Data(b"cd".to_vec()))].into_iter());
+    let mut br_long_body = mk_br().byterange_stream(b"text/plain", 0, 2, 10, br_long).unwrap().build().unwrap();
+    assert_eq!(body_drain::drain_body_data(&mut br_long_body), Err(marbhttp_body_secure::MultipartBodyError::Multipart(MultipartError::InvalidRange)));
 }
