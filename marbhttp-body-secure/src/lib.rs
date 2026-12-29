@@ -1028,7 +1028,7 @@ impl SecureNdjsonConfig {
         marbhttp_body::ndjson::NdjsonWriter::new(writer, self.encoder())
     }
 }
-#[doc = "Hardened streaming decompression-bomb guard configuration with conservative output, expansion-ratio, and encoding-stack depth caps."]
+#[doc = "Hardened streaming decompression-bomb guard configuration with conservative output, expansion-ratio, zstd window, and encoding-stack depth caps."]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SecureDecompressionConfig {
@@ -1036,14 +1036,17 @@ pub struct SecureDecompressionConfig {
     pub inner: marbhttp_body::codec::DecompressionGuardConfig,
     #[doc = "Maximum number of stacked non-identity `Content-Encoding` layers allowed (default: `4`)."]
     pub max_encoding_depth: usize,
+    #[doc = "Maximum RFC 8878 Zstandard history window size in bytes allowed per `zstd` layer (default: `8` MiB)."]
+    pub max_zstd_window_bytes: usize,
 }
 impl SecureDecompressionConfig {
-    #[doc = "Creates a hardened decompression config (`8` MiB max output, `50x` max expansion ratio, `8` KiB grace bytes, max encoding stack depth `4`)."]
+    #[doc = "Creates a hardened decompression config (`8` MiB max output, `50x` max expansion ratio, `8` KiB grace bytes, max encoding stack depth `4`, `8` MiB max zstd window)."]
     #[inline(always)]
     pub const fn new() -> Self {
         Self {
             inner: marbhttp_body::codec::DecompressionGuardConfig::new().with_max_output_bytes(8 * 1024 * 1024).with_max_expansion_ratio(50).with_ratio_grace_bytes(8 * 1024),
             max_encoding_depth: marbhttp_body::codec::DEFAULT_MAX_ENCODING_DEPTH,
+            max_zstd_window_bytes: marbhttp_body::codec::DEFAULT_MAX_ZSTD_WINDOW_BYTES,
         }
     }
     #[doc = "Replaces the underlying [`marbhttp_body::codec::DecompressionGuardConfig`] limits."]
@@ -1056,6 +1059,11 @@ impl SecureDecompressionConfig {
     pub const fn with_max_encoding_depth(mut self, max_encoding_depth: usize) -> Self {
         (self.max_encoding_depth = max_encoding_depth, self).1
     }
+    #[doc = "Sets the maximum RFC 8878 Zstandard history window size in bytes allowed per `zstd` layer."]
+    #[inline(always)]
+    pub const fn with_max_zstd_window_bytes(mut self, max_zstd_window_bytes: usize) -> Self {
+        (self.max_zstd_window_bytes = max_zstd_window_bytes, self).1
+    }
     delegate_inner_builders!(
         with_max_output_bytes(u64) : "Sets the maximum total decompressed output bytes allowed before aborting.";
         with_max_expansion_ratio(u32) : "Sets the maximum allowed expansion ratio (`output / input`) once past the grace window.";
@@ -1067,10 +1075,10 @@ impl SecureDecompressionConfig {
         marbhttp_body::codec::BoundedDecoder::new(codec, self.inner)
     }
     #[cfg(feature = "alloc")]
-    #[doc = "Parses `content_encoding` and builds a decompression-bomb-guarded [`marbhttp_body::codec::ContentEncodingDecoder`] enforcing `self.max_encoding_depth` and `self.inner` across both individual layers and the full stacked chain."]
+    #[doc = "Parses `content_encoding` and builds a decompression-bomb-guarded [`marbhttp_body::codec::ContentEncodingDecoder`] enforcing `self.max_encoding_depth`, `self.max_zstd_window_bytes`, and `self.inner` across both individual layers and the full stacked chain."]
     #[inline]
     pub fn decoder_for_encoding(self, content_encoding: &[u8]) -> Result<marbhttp_body::codec::BoundedDecoder<marbhttp_body::codec::ContentEncodingDecoder>, marbhttp_body::codec::CodecError> {
-        let dec = marbhttp_body::codec::ContentEncodingDecoder::from_header_guarded(content_encoding, self.max_encoding_depth, self.inner)?;
+        let dec = marbhttp_body::codec::ContentEncodingDecoder::from_header_guarded_with_max_zstd_window(content_encoding, self.max_encoding_depth, self.inner, self.max_zstd_window_bytes)?;
         Ok(self.wrap(dec))
     }
     #[cfg(feature = "alloc")]
@@ -1106,5 +1114,11 @@ impl SecureDecompressionConfig {
     #[inline]
     pub fn deflate_reader<R>(self, reader: R) -> marbhttp_body::codec::CodecReader<R, marbhttp_body::codec::BoundedDecoder<marbhttp_body::codec::DeflateDecoder>> {
         marbhttp_body::codec::CodecReader::new(reader, self.wrap(marbhttp_body::codec::DeflateDecoder::new()))
+    }
+    #[cfg(feature = "std")]
+    #[doc = "Wraps `reader` in a decompression-bomb-guarded RFC 8878 Zstandard [`marbhttp_body::codec::CodecReader`] enforcing `self.max_zstd_window_bytes` and `self.inner`."]
+    #[inline]
+    pub fn zstd_reader<R>(self, reader: R) -> marbhttp_body::codec::CodecReader<R, marbhttp_body::codec::BoundedDecoder<marbhttp_body::codec::ZstdDecoder>> {
+        marbhttp_body::codec::CodecReader::new(reader, self.wrap(marbhttp_body::codec::ZstdDecoder::with_max_window_bytes(self.max_zstd_window_bytes)))
     }
 }
