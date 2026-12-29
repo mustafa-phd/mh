@@ -1958,4 +1958,488 @@ mod qpack_security {
             assert_eq!(got, expected, "cap={cap} overflow 36 headers");
         }
     }
+
+    #[test]
+    fn p1_47c71cdb_blocked_streams_unblocked_dynamic_decode_uses_caches_and_preserves_fifo() {
+        let cfg = H3Config::new().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(16);
+        let mut client = H3Connection::new_client_with_seed_established(cfg, 0xA1);
+        let mut server = H3Connection::with_seed_established(cfg, 0xB2);
+        let mut settings_wire = Vec::new();
+        let settings_entries = [H3Setting { id: H3SettingId::QpackMaxTableCapacity, value: 4096 }, H3Setting { id: H3SettingId::QpackBlockedStreams, value: 16 }];
+        encode_h3_settings(&settings_entries, &mut settings_wire).unwrap();
+        client.feed_control_frame(&settings_wire).unwrap();
+        server.feed_control_frame(&settings_wire).unwrap();
+
+        let base_hdrs: [(&[u8], &[u8]); 6] =
+            [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/v1/orders"), (b"user-agent", b"marbhttp-test/1.0"), (b"x-tenant", b"acme-corp-prod")];
+        let (mut wire, mut enc_stream) = (Vec::new(), Vec::new());
+        client.encode_headers(0, &base_hdrs, &mut wire, Some(&mut enc_stream)).unwrap();
+        assert!(!enc_stream.is_empty());
+        server.feed_qpack_encoder_stream(&enc_stream).unwrap();
+        assert!(server.qpack().dynamic_table().insert_count() > 0);
+        let (ev, n) = server.feed_request_frame(0, &wire, true).unwrap();
+        assert_eq!(n, wire.len());
+        assert!(matches!(ev, H3Event::RequestHeaders { stream_id: 0, fin: true, .. }));
+        assert_eq!(server.header_scratch().len(), base_hdrs.len());
+        let ack = server.take_decoder_stream_bytes();
+        if !ack.is_empty() {
+            client.feed_qpack_decoder_stream(&ack).unwrap();
+        }
+
+        // Repeated unblocked dynamic decode on streams 4, 8, 12 (hits dyn_dec_cache / fast_hit).
+        for sid in [4u64, 8, 12] {
+            wire.clear();
+            enc_stream.clear();
+            client.encode_headers(sid, &base_hdrs, &mut wire, Some(&mut enc_stream)).unwrap();
+            assert!(enc_stream.is_empty());
+            let (ev, n) = server.feed_request_frame(sid, &wire, true).unwrap();
+            assert_eq!(n, wire.len());
+            assert!(matches!(ev, H3Event::RequestHeaders { stream_id, fin: true, .. } if stream_id == sid));
+            hdrs_eq(server.header_scratch(), &base_hdrs);
+            let ack = server.take_decoder_stream_bytes();
+            if !ack.is_empty() {
+                client.feed_qpack_decoder_stream(&ack).unwrap();
+            }
+        }
+
+        // Varied unblocked dynamic decode (hits dyn_dec_tpl).
+        for i in 0..8u64 {
+            let sid = 16 + i * 4;
+            let rid = format!("req-id-{i:04}");
+            let varied = [base_hdrs[0], base_hdrs[1], base_hdrs[2], base_hdrs[3], base_hdrs[4], base_hdrs[5], (b"x-request-id", rid.as_bytes())];
+            wire.clear();
+            enc_stream.clear();
+            client.encode_headers(sid, &varied, &mut wire, Some(&mut enc_stream)).unwrap();
+            if !enc_stream.is_empty() {
+                server.feed_qpack_encoder_stream(&enc_stream).unwrap();
+            }
+            let (ev, _) = server.feed_request_frame(sid, &wire, true).unwrap();
+            assert!(matches!(ev, H3Event::RequestHeaders { stream_id, fin: true, .. } if stream_id == sid));
+            hdrs_eq(server.header_scratch(), &varied);
+            let ack = server.take_decoder_stream_bytes();
+            if !ack.is_empty() {
+                client.feed_qpack_decoder_stream(&ack).unwrap();
+            }
+        }
+
+        // Genuinely blocked stream (HEADERS arrives before encoder stream) + FIFO trailers on same blocked stream.
+        let blocked_hdrs =
+            [(b":method".as_slice(), b"POST".as_slice()), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/v1/blocked-fifo"), (b"x-brand-new-blocked-hdr", b"brand-new-blocked-val-12345")];
+        wire.clear();
+        enc_stream.clear();
+        client.encode_headers(100, &blocked_hdrs, &mut wire, Some(&mut enc_stream)).unwrap();
+        assert!(!enc_stream.is_empty());
+        let (ev, _) = server.feed_request_frame(100, &wire, false).unwrap();
+        assert!(matches!(ev, H3Event::HeadersBlocked { stream_id: 100 }));
+        let mut trl_wire = Vec::new();
+        client.encode_trailers(100, &[(b"x-checksum", b"deadbeef")], &mut trl_wire, None).unwrap();
+        let (ev_trl, _) = server.feed_request_frame(100, &trl_wire, true).unwrap();
+        assert!(matches!(ev_trl, H3Event::HeadersBlocked { stream_id: 100 }));
+        server.feed_qpack_encoder_stream(&enc_stream).unwrap();
+        let ev1 = server.poll_unblocked().expect("request headers unblocked first").unwrap();
+        assert!(matches!(ev1, H3Event::RequestHeaders { stream_id: 100, fin: false, .. }));
+        hdrs_eq(server.header_scratch(), &blocked_hdrs);
+        let ev2 = server.poll_unblocked().expect("trailers unblocked second in FIFO order").unwrap();
+        assert!(matches!(ev2, H3Event::Trailers { stream_id: 100, .. }));
+        hdrs_eq(server.header_scratch(), &[(b"x-checksum", b"deadbeef")]);
+        assert!(server.poll_unblocked().is_none());
+    }
+
+    #[test]
+    fn p1_79ad66ed_h3_connection_encode_headers_varied_templates_static_and_dynamic() {
+        for cap in [0usize, 4096usize] {
+            let cfg = H3Config::new().with_qpack_max_table_capacity(cap).with_qpack_blocked_streams(if cap > 0 { 16 } else { 0 });
+            let mut client = H3Connection::new_client_with_seed_established(cfg, 0xC1);
+            let mut server = H3Connection::with_seed_established(cfg, 0xD2);
+            if cap > 0 {
+                let mut settings_wire = Vec::new();
+                encode_h3_settings(&[H3Setting { id: H3SettingId::QpackMaxTableCapacity, value: cap as u64 }, H3Setting { id: H3SettingId::QpackBlockedStreams, value: 16 }], &mut settings_wire).unwrap();
+                client.feed_control_frame(&settings_wire).unwrap();
+                server.feed_control_frame(&settings_wire).unwrap();
+            }
+
+            let mut wire = Vec::new();
+            let mut enc_stream = Vec::new();
+
+            // 1. Varying :path on client requests (including "/" and multi-segment paths).
+            let paths = ["/", "/v1/items/1", "/v1/items/2", "/v1/items/3", "/v1/items/4", "/"];
+            for (idx, p) in paths.iter().enumerate() {
+                let sid = (idx as u64) * 4;
+                let hdrs = [
+                    (b":method".as_slice(), b"GET".as_slice()),
+                    (b":scheme", b"https"),
+                    (b":authority", b"shop.example.com"),
+                    (b":path", p.as_bytes()),
+                    (b"accept", b"application/json"),
+                    (b"x-client-region", b"us-west-2"),
+                ];
+                wire.clear();
+                enc_stream.clear();
+                let enc_arg = if cap > 0 { Some(&mut enc_stream) } else { None };
+                client.encode_headers(sid, &hdrs, &mut wire, enc_arg).unwrap();
+                if !enc_stream.is_empty() {
+                    server.feed_qpack_encoder_stream(&enc_stream).unwrap();
+                }
+                let (ev, _) = server.feed_request_frame(sid, &wire, true).unwrap();
+                assert!(matches!(ev, H3Event::RequestHeaders { stream_id, fin: true, .. } if stream_id == sid));
+                hdrs_eq(server.header_scratch(), &hdrs);
+                let ack = server.take_decoder_stream_bytes();
+                if !ack.is_empty() {
+                    client.feed_qpack_decoder_stream(&ack).unwrap();
+                }
+            }
+
+            // Invalid varying :path values must be rejected even with a warm :path template!
+            for bad_path in [b"".as_slice(), b"//evil", b"relative/path", b"/bad\r\ninject"] {
+                wire.clear();
+                let bad_hdrs =
+                    [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"shop.example.com"), (b":path", bad_path), (b"accept", b"application/json"), (b"x-client-region", b"us-west-2")];
+                assert!(client.encode_headers(40, &bad_hdrs, &mut wire, None).is_err(), "cap={cap} bad_path={bad_path:?} must fail");
+            }
+
+            // OPTIONS * must still succeed via fallback without breaking the :path template.
+            wire.clear();
+            let opt_hdrs = [(b":method".as_slice(), b"OPTIONS".as_slice()), (b":scheme", b"https"), (b":authority", b"shop.example.com"), (b":path", b"*")];
+            client.encode_headers(44, &opt_hdrs, &mut wire, None).unwrap();
+            let (ev, _) = server.feed_request_frame(44, &wire, true).unwrap();
+            assert!(matches!(ev, H3Event::RequestHeaders { stream_id: 44, .. }));
+
+            // 2. Varying x-request-id on requests + invalid CRLF/OWS rejection.
+            for i in 0..6u64 {
+                let sid = 48 + i * 4;
+                let rid = format!("trace-abcdef-{i:04}");
+                let hdrs = [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"shop.example.com"), (b":path", b"/v1/search"), (b"x-request-id", rid.as_bytes())];
+                wire.clear();
+                enc_stream.clear();
+                let enc_arg = if cap > 0 { Some(&mut enc_stream) } else { None };
+                client.encode_headers(sid, &hdrs, &mut wire, enc_arg).unwrap();
+                if !enc_stream.is_empty() {
+                    server.feed_qpack_encoder_stream(&enc_stream).unwrap();
+                }
+                let (ev, _) = server.feed_request_frame(sid, &wire, true).unwrap();
+                assert!(matches!(ev, H3Event::RequestHeaders { stream_id, .. } if stream_id == sid));
+                hdrs_eq(server.header_scratch(), &hdrs);
+                let ack = server.take_decoder_stream_bytes();
+                if !ack.is_empty() {
+                    client.feed_qpack_decoder_stream(&ack).unwrap();
+                }
+            }
+            for bad_val in [b" leading-space".as_slice(), b"bad\r\nval", b"bad\x00val"] {
+                wire.clear();
+                let bad_hdrs = [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"shop.example.com"), (b":path", b"/v1/search"), (b"x-request-id", bad_val)];
+                assert!(client.encode_headers(80, &bad_hdrs, &mut wire, None).is_err(), "cap={cap} bad x-request-id={bad_val:?} must fail");
+            }
+
+            // 3. Varying etag on server responses.
+            for i in 0..6u64 {
+                let sid = 48 + i * 4;
+                let etag = format!("\"v1-{i:08x}\"");
+                let resp = [(b":status".as_slice(), b"200".as_slice()), (b"content-type", b"application/json"), (b"cache-control", b"public, max-age=60"), (b"etag", etag.as_bytes())];
+                wire.clear();
+                enc_stream.clear();
+                let enc_arg = if cap > 0 { Some(&mut enc_stream) } else { None };
+                server.encode_headers(sid, &resp, &mut wire, enc_arg).unwrap();
+                if !enc_stream.is_empty() {
+                    client.feed_qpack_encoder_stream(&enc_stream).unwrap();
+                }
+                let (ev, _) = client.feed_response_frame(sid, &wire, true).unwrap();
+                assert!(matches!(ev, H3Event::Response { stream_id, .. } if stream_id == sid));
+                hdrs_eq(client.header_scratch(), &resp);
+                let ack = client.take_decoder_stream_bytes();
+                if !ack.is_empty() {
+                    server.feed_qpack_decoder_stream(&ack).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn p1_2ff7b61a_selective_dyn_cache_invalidation_non_evicting_and_evicting() {
+        // 1. Non-evicting inserts in a 4096B table preserve existing cached sections and templates.
+        let mut qp = qp_seed(4096, true, 16, 0xE1);
+        let route_a = [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"svc-a.example.com"), (b":path", b"/v1/alpha"), (b"x-service", b"alpha-backend")];
+        let route_b_1 =
+            [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"svc-b.example.com"), (b":path", b"/v1/beta"), (b"x-service", b"beta-backend"), (b"x-request-id", b"rid-0001")];
+        let route_c = [(b":method".as_slice(), b"POST".as_slice()), (b":scheme", b"https"), (b":authority", b"svc-c.example.com"), (b":path", b"/v1/gamma"), (b"x-gamma-extra", b"brand-new-non-evicting-entry")];
+
+        // Warm Route A (DynSecCache) and Route B (DynSecTemplate, warming past initial name-volatility threshold).
+        qp.rt(&route_a, true);
+        qp.rt(&route_a, true);
+        for i in 0..4u32 {
+            let rid = format!("rid-{i:04}");
+            let rb = [route_b_1[0], route_b_1[1], route_b_1[2], route_b_1[3], route_b_1[4], (b"x-request-id", rid.as_bytes())];
+            qp.rt(&rb, true);
+        }
+        let dropped_before = qp.enc.dynamic_table().dropped_count();
+        let ic_before = qp.enc.dynamic_table().insert_count();
+
+        // Insert Route C (causes dynamic table insert, 0 evictions).
+        qp.rt(&route_c, true);
+        assert!(qp.enc.dynamic_table().insert_count() > ic_before);
+        assert_eq!(qp.enc.dynamic_table().dropped_count(), dropped_before);
+
+        // Re-encode Route A and Route B (new rid) — both must decode cleanly with zero new encoder stream inserts.
+        let mut wire = Vec::new();
+        let mut enc_stream = Vec::new();
+        qp.enc.encode_field_section_for_stream(10, &route_a, &mut wire, Some(&mut enc_stream));
+        assert!(enc_stream.is_empty(), "Route A should hit preserved DynSecCache without re-inserting");
+        let ric = qp.dec.decode_field_section(&wire, &mut qp.sc, 65_536).unwrap();
+        hdrs_eq(&qp.sc, &route_a);
+        if ric > 0 {
+            let mut ack = Vec::new();
+            encode_decoder_instruction_into(QpackDecoderInstruction::SectionAck(10), &mut ack).unwrap();
+            qp.enc.feed_decoder_stream(&ack).unwrap();
+        }
+
+        let route_b_3 = [route_b_1[0], route_b_1[1], route_b_1[2], route_b_1[3], route_b_1[4], (b"x-request-id", b"rid-0003")];
+        wire.clear();
+        enc_stream.clear();
+        qp.enc.encode_field_section_for_stream(14, &route_b_3, &mut wire, Some(&mut enc_stream));
+        assert!(enc_stream.is_empty(), "Route B should hit preserved DynSecTemplate without re-inserting");
+        let ric = qp.dec.decode_field_section(&wire, &mut qp.sc, 65_536).unwrap();
+        hdrs_eq(&qp.sc, &route_b_3);
+        if ric > 0 {
+            let mut ack = Vec::new();
+            encode_decoder_instruction_into(QpackDecoderInstruction::SectionAck(14), &mut ack).unwrap();
+            qp.enc.feed_decoder_stream(&ack).unwrap();
+        }
+
+        // 2. Evicting inserts in a tight 256B table must invalidate evicted slots and still decode cleanly.
+        let mut qp_small = qp_seed(256, true, 16, 0xE2);
+        qp_small.rt(&route_a, true);
+        qp_small.rt(&route_a, true);
+        for i in 0..8usize {
+            let name = format!("x-evict-{i:02}");
+            let val = format!("eviction-payload-padding-{i:02}-abcdefghijkl");
+            let evict_hdrs = [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"evict.example.com"), (b":path", b"/evict"), (name.as_bytes(), val.as_bytes())];
+            qp_small.rt(&evict_hdrs, true);
+        }
+        assert!(qp_small.enc.dynamic_table().dropped_count() > 0, "small table must have evicted old entries");
+        // Route A's evicted cache entry must be invalidated so re-encoding Route A decodes cleanly.
+        qp_small.rt(&route_a, true);
+        hdrs_eq(&qp_small.sc, &route_a);
+    }
+
+    #[test]
+    fn p1_2ff7b61a_sensitive_headers_cached_and_multi_slot_templates_preserve_never_indexed() {
+        // Verify that sensitive headers (authorization, cookie, x-api-key) are:
+        // 1. NEVER inserted into the dynamic table,
+        // 2. ALWAYS encoded with RFC 9204 N=1 (Never-Indexed) on both cache misses, DynSecCache hits, and multi-slot template hits,
+        // 3. Correctly round-tripped across 4 alternating routes in both static and dynamic modes.
+        let assert_never_indexed_on_wire = |section: &[u8], expected_sensitive_count: usize| {
+            // Skip QPACK prefix (RIC + DeltaBase) — both fit in 1 byte each for small tables.
+            assert!(section.len() >= 2);
+            let mut pos = 2usize;
+            let mut never_count = 0usize;
+            while pos < section.len() {
+                let b = section[pos];
+                if (b & 0x80) != 0 {
+                    // Indexed Field Line (static or dynamic): 6-bit prefix integer.
+                    let mut v = (b & 0x3f) as u64;
+                    pos += 1;
+                    if v == 0x3f {
+                        while pos < section.len() {
+                            let c = section[pos];
+                            pos += 1;
+                            v = v.saturating_add((c & 0x7f) as u64);
+                            if (c & 0x80) == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    let _ = v;
+                } else if (b & 0xc0) == 0x40 {
+                    // Literal Field Line With Name Reference: N bit is 0x20.
+                    if (b & 0x20) != 0 {
+                        never_count += 1;
+                    }
+                    let mut v = (b & 0x0f) as u64;
+                    pos += 1;
+                    if v == 0x0f {
+                        while pos < section.len() {
+                            let c = section[pos];
+                            pos += 1;
+                            v = v.saturating_add((c & 0x7f) as u64);
+                            if (c & 0x80) == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    // Value string: 7-bit prefix length.
+                    let vb = section[pos];
+                    let mut vlen = (vb & 0x7f) as usize;
+                    pos += 1;
+                    if vlen == 0x7f {
+                        let mut shift = 0u32;
+                        while pos < section.len() {
+                            let c = section[pos];
+                            pos += 1;
+                            vlen += ((c & 0x7f) as usize) << shift;
+                            shift += 7;
+                            if (c & 0x80) == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    pos += vlen;
+                } else if (b & 0xe0) == 0x20 {
+                    // Literal Field Line With Literal Name: N bit is 0x10.
+                    if (b & 0x10) != 0 {
+                        never_count += 1;
+                    }
+                    // Name string: 3-bit prefix length.
+                    let mut nlen = (b & 0x07) as usize;
+                    pos += 1;
+                    if nlen == 0x07 {
+                        let mut shift = 0u32;
+                        while pos < section.len() {
+                            let c = section[pos];
+                            pos += 1;
+                            nlen += ((c & 0x7f) as usize) << shift;
+                            shift += 7;
+                            if (c & 0x80) == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    pos += nlen;
+                    // Value string: 7-bit prefix length.
+                    let vb = section[pos];
+                    let mut vlen = (vb & 0x7f) as usize;
+                    pos += 1;
+                    if vlen == 0x7f {
+                        let mut shift = 0u32;
+                        while pos < section.len() {
+                            let c = section[pos];
+                            pos += 1;
+                            vlen += ((c & 0x7f) as usize) << shift;
+                            shift += 7;
+                            if (c & 0x80) == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    pos += vlen;
+                } else {
+                    // Post-base indexed (0x10) or post-base literal name ref (0x00, N=0x08).
+                    if (b & 0xf0) == 0x10 {
+                        let mut v = (b & 0x0f) as u64;
+                        pos += 1;
+                        if v == 0x0f {
+                            while pos < section.len() {
+                                let c = section[pos];
+                                pos += 1;
+                                v = v.saturating_add((c & 0x7f) as u64);
+                                if (c & 0x80) == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        if (b & 0x08) != 0 {
+                            never_count += 1;
+                        }
+                        let mut v = (b & 0x07) as u64;
+                        pos += 1;
+                        if v == 0x07 {
+                            while pos < section.len() {
+                                let c = section[pos];
+                                pos += 1;
+                                v = v.saturating_add((c & 0x7f) as u64);
+                                if (c & 0x80) == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                        let vb = section[pos];
+                        let mut vlen = (vb & 0x7f) as usize;
+                        pos += 1;
+                        if vlen == 0x7f {
+                            let mut shift = 0u32;
+                            while pos < section.len() {
+                                let c = section[pos];
+                                pos += 1;
+                                vlen += ((c & 0x7f) as usize) << shift;
+                                shift += 7;
+                                if (c & 0x80) == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                        pos += vlen;
+                    }
+                }
+            }
+            assert_eq!(pos, section.len());
+            assert_eq!(never_count, expected_sensitive_count, "expected {expected_sensitive_count} N=1 representations on wire");
+        };
+
+        for cap in [0usize, 4096usize] {
+            let mut qp = qp_seed(cap, true, 16, 0xF1);
+            // 4 distinct routes with sensitive headers, alternating to exercise 4-slot template sets + DynSecCache.
+            let routes: [(&[u8], &[u8], &[u8]); 4] = [
+                (b"auth-a.example.com", b"authorization", b"Bearer tok-a-"),
+                (b"auth-b.example.com", b"cookie", b"sid=cookie-b-"),
+                (b"auth-c.example.com", b"x-api-key", b"sk-live-key-c-"),
+                (b"auth-d.example.com", b"authorization", b"Bearer tok-d-"),
+            ];
+            let (mut wire, mut enc_stream) = (Vec::new(), Vec::new());
+            for round in 0..4usize {
+                for (ri, &(auth, sens_name, sens_pfx)) in routes.iter().enumerate() {
+                    let path = format!("/v1/r{ri}/item/{round}");
+                    let secret = [sens_pfx, format!("{round:02}").as_bytes()].concat();
+                    let hdrs = [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", auth), (b":path", path.as_bytes()), (b"x-region", b"eu-central-1"), (sens_name, secret.as_slice())];
+                    wire.clear();
+                    enc_stream.clear();
+                    let sid = ((round * 4 + ri) as u64) * 4;
+                    let enc_arg = if cap > 0 { Some(&mut enc_stream) } else { None };
+                    qp.enc.encode_field_section_for_stream(sid, &hdrs, &mut wire, enc_arg);
+                    assert_never_indexed_on_wire(&wire, 1);
+                    if !enc_stream.is_empty() {
+                        qp.dec.feed_encoder_stream(&enc_stream).unwrap();
+                    }
+                    let ric = qp.dec.decode_field_section(&wire, &mut qp.sc, 65_536).unwrap();
+                    hdrs_eq(&qp.sc, &hdrs);
+                    if ric > 0 {
+                        let mut ack = Vec::new();
+                        encode_decoder_instruction_into(QpackDecoderInstruction::SectionAck(sid), &mut ack).unwrap();
+                        qp.enc.feed_decoder_stream(&ack).unwrap();
+                    }
+                }
+            }
+            // Repeated exact sensitive request (exercises DynSecCache admission & hit with N=1).
+            let exact_sens = [
+                (b":method".as_slice(), b"GET".as_slice()),
+                (b":scheme", b"https"),
+                (b":authority", b"auth-a.example.com"),
+                (b":path", b"/v1/exact"),
+                (b"authorization", b"Bearer fixed-token-999"),
+                (b"cookie", b"session=xyz789"),
+            ];
+            for rep in 0..4u64 {
+                wire.clear();
+                enc_stream.clear();
+                let sid = 200 + rep * 4;
+                let enc_arg = if cap > 0 { Some(&mut enc_stream) } else { None };
+                qp.enc.encode_field_section_for_stream(sid, &exact_sens, &mut wire, enc_arg);
+                assert_never_indexed_on_wire(&wire, 2);
+                if !enc_stream.is_empty() {
+                    qp.dec.feed_encoder_stream(&enc_stream).unwrap();
+                }
+                let ric = qp.dec.decode_field_section(&wire, &mut qp.sc, 65_536).unwrap();
+                hdrs_eq(&qp.sc, &exact_sens);
+                if ric > 0 {
+                    let mut ack = Vec::new();
+                    encode_decoder_instruction_into(QpackDecoderInstruction::SectionAck(sid), &mut ack).unwrap();
+                    qp.enc.feed_decoder_stream(&ack).unwrap();
+                }
+            }
+            // Sensitive headers must NEVER appear in the dynamic table.
+            let dt = qp.enc.dynamic_table();
+            for abs in dt.dropped_count()..dt.insert_count() {
+                let (n, _) = dt.get_absolute(abs).unwrap();
+                assert!(!matches!(n, b"authorization" | b"cookie" | b"x-api-key"), "sensitive header {:?} leaked into dynamic table", core::str::from_utf8(n));
+            }
+        }
+    }
 }
