@@ -14,6 +14,7 @@
 #[cfg(feature = "alloc")]
 extern crate alloc;
 use core::{fmt, mem::MaybeUninit, result, str};
+pub mod cache;
 pub mod lazy;
 pub mod media;
 mod simd;
