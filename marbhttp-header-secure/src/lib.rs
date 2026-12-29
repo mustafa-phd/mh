@@ -284,21 +284,9 @@ pub mod _swar {
         }
         rem.iter().any(u8::is_ascii_uppercase)
     }
-    #[doc = "Scans an RFC 9110 `tchar` token starting at `i` using 8-byte SWAR, returning the index of the first non-`tchar` byte."]
-    #[inline(always)]
+    #[doc = "Scans an RFC 9110 `tchar` token starting at `i` using the `TCHAR_LUT` lookup table, returning the index of the first non-`tchar` byte."]
+    #[inline]
     pub fn scan_token_end(input: &[u8], mut i: usize) -> usize {
-        while let Some(&c) = input.get(i..).and_then(<[u8]>::first_chunk::<8>) {
-            let bad = swar_bad_alnum8(u64::from_le_bytes(c));
-            if bad != 0 {
-                i += (bad.trailing_zeros() >> 3) as usize;
-                if !super::is_tchar_byte(input[i]) {
-                    return i;
-                }
-                i += 1;
-                continue;
-            }
-            i += 8;
-        }
         while i < input.len() && super::is_tchar_byte(input[i]) {
             i += 1;
         }
@@ -1518,7 +1506,7 @@ pub(crate) fn trim_slice(mut sl: &[u8], mut off: usize) -> (&[u8], usize) {
         return (sl, off);
     }
     let (a, b) = (sl[0], sl[sl.len() - 1]);
-    if (a == b' ') | (a == b'\t') | (b == b' ') | (b == b'\t') {
+    if (a <= b' ' && (a == b' ' || a == b'\t')) || (b <= b' ' && (b == b' ' || b == b'\t')) {
         return trim_slice_slow(sl, off);
     }
     (sl, off)

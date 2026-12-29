@@ -150,18 +150,38 @@ pub(crate) fn validate_token_list<E: Copy>(input: &[u8], err: E) -> result::Resu
     Ok((b, count, saw_star))
 }
 #[inline]
-fn is_canonical_token_list(raw: &[u8]) -> bool {
+pub(crate) fn is_canonical_delimited<const SEP: u8, const REJECT_QUOTE: bool>(raw: &[u8]) -> bool {
     let (len, mut i) = (raw.len(), 0usize);
-    while i < len {
-        let b = raw[i];
-        if b == b',' {
-            if i == 0 || i + 2 >= len || raw[i + 1] != b' ' || matches!(raw[i + 2], b' ' | b'\t' | b',') {
+    while i + 8 <= len {
+        let w = simd::read_le_u64(raw, i);
+        let mut m = marbhttp_header_secure::_swar::word_has_mask(w, SEP) | marbhttp_header_secure::_swar::word_has_mask(w, b' ') | marbhttp_header_secure::_swar::word_has_mask(w, b'\t');
+        if REJECT_QUOTE {
+            m |= marbhttp_header_secure::_swar::word_has_mask(w, b'"');
+        }
+        if m == 0 {
+            i += 8;
+            continue;
+        }
+        i += (m.trailing_zeros() >> 3) as usize;
+        if raw[i] == SEP {
+            if i == 0 || i + 2 >= len || raw[i + 1] != b' ' || matches!(raw[i + 2], b' ' | b'\t') || raw[i + 2] == SEP || (REJECT_QUOTE && raw[i + 2] == b'"') {
                 return false;
             }
             i += 2;
             continue;
         }
-        if matches!(b, b' ' | b'\t') {
+        return false;
+    }
+    while i < len {
+        let b = raw[i];
+        if b == SEP {
+            if i == 0 || i + 2 >= len || raw[i + 1] != b' ' || matches!(raw[i + 2], b' ' | b'\t') || raw[i + 2] == SEP || (REJECT_QUOTE && raw[i + 2] == b'"') {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if matches!(b, b' ' | b'\t') || (REJECT_QUOTE && b == b'"') {
             return false;
         }
         i += 1;
@@ -169,15 +189,7 @@ fn is_canonical_token_list(raw: &[u8]) -> bool {
     true
 }
 #[inline]
-pub(crate) fn format_raw_token_list_uninit(raw: &[u8], dst: &mut [MaybeUninit<u8>]) -> Option<usize> {
-    if is_canonical_token_list(raw) {
-        let out = dst.get_mut(..raw.len())?;
-        // SAFETY: `raw` and `MaybeUninit<u8>` have identical layout; writing initialized bytes into `out`.
-        unsafe {
-            core::ptr::copy_nonoverlapping(raw.as_ptr(), out.as_mut_ptr().cast::<u8>(), raw.len());
-        }
-        return Some(raw.len());
-    }
+fn format_raw_token_list_noncanon_uninit(raw: &[u8], dst: &mut [MaybeUninit<u8>]) -> Option<usize> {
     let mut pos = 0usize;
     for tok in TokenListIter::new(raw) {
         if pos > 0 {
@@ -195,11 +207,32 @@ pub(crate) fn format_raw_token_list_uninit(raw: &[u8], dst: &mut [MaybeUninit<u8
     }
     Some(pos)
 }
+#[inline]
+pub(crate) fn format_raw_token_list_uninit(raw: &[u8], dst: &mut [MaybeUninit<u8>]) -> Option<usize> {
+    if is_canonical_delimited::<b',', false>(raw) {
+        let out = dst.get_mut(..raw.len())?;
+        // SAFETY: `raw` and `MaybeUninit<u8>` have identical layout; writing initialized bytes into `out`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(raw.as_ptr(), out.as_mut_ptr().cast::<u8>(), raw.len());
+        }
+        return Some(raw.len());
+    }
+    format_raw_token_list_noncanon_uninit(raw, dst)
+}
 #[inline(never)]
 fn encode_raw_token_list_dyn(raw: &[u8], out: &mut dyn ByteSink) -> result::Result<usize, SinkOverflow> {
-    if is_canonical_token_list(raw) {
+    if is_canonical_delimited::<b',', false>(raw) {
         out.try_extend_from_slice(raw)?;
         return Ok(raw.len());
+    }
+    if raw.len() <= 256 {
+        let mut buf = [const { MaybeUninit::<u8>::uninit() }; 256];
+        if let Some(n) = format_raw_token_list_noncanon_uninit(raw, &mut buf) {
+            // SAFETY: `format_raw_token_list_noncanon_uninit` initialized `buf[..n]`.
+            let staged = unsafe { simd::assume_init_slice(&buf, n) };
+            out.try_extend_from_slice(staged)?;
+            return Ok(n);
+        }
     }
     let (start, mut first) = (out.len(), true);
     for tok in TokenListIter::new(raw) {
@@ -244,7 +277,7 @@ macro_rules! def_token_list_iter {
 pub(crate) use def_token_list_iter;
 #[inline]
 pub(crate) fn display_raw_token_list(raw: &[u8], f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    if is_canonical_token_list(raw) {
+    if is_canonical_delimited::<b',', false>(raw) {
         // SAFETY: `raw` was validated as ASCII tokens and `", "` separators.
         let s = unsafe { simd::ascii_str_unchecked(raw) };
         return f.write_str(s);
@@ -1390,29 +1423,78 @@ pub mod cond {
         #[doc = "`stale-if-error=<delta-seconds>` directive (RFC 5861)."]
         pub stale_if_error: Option<u32>,
     }
+    static CC_FLAG_NAMES: [&[u8]; 10] = [b"public", b"private", b"no-cache", b"no-store", b"no-transform", b"only-if-cached", b"must-revalidate", b"proxy-revalidate", b"immutable", b"must-understand"];
     macro_rules! cc_flag_fns { ($($doc:literal, $fn:ident / $with:ident => $bit:ident = $val:expr),* $(,)?) => { $(const $bit: u16 = $val;)* impl CacheControl {
                 #[doc = "Parses an RFC 9111 §5.2 `Cache-Control` header value."] #[inline] pub fn parse(input: &[u8]) -> Result<Self, CondError> { parse_cache_control(input) }
                 $(#[doc = $doc] #[inline(always)] pub const fn $fn(self) -> bool { (self.flags & $bit) != 0 }
                 #[doc = "Consuming builder setter for the corresponding `Cache-Control` flag directive."] #[inline(always)] pub const fn $with(mut self, value: bool) -> Self { if value { self.flags |= $bit; } else { self.flags &= !$bit; } self })*
                 #[doc = "Merges directives from another `Cache-Control` header (flags OR'd, later delta-seconds override if present)."] #[inline] pub fn merge(&mut self, other: Self) { self.flags |= other.flags; (self.max_age, self.s_maxage, self.min_fresh, self.stale_while_revalidate, self.stale_if_error) = (other.max_age.or(self.max_age), other.s_maxage.or(self.s_maxage), other.min_fresh.or(self.min_fresh), other.stale_while_revalidate.or(self.stale_while_revalidate), other.stale_if_error.or(self.stale_if_error)); self.max_stale = if other.has_max_stale() { other.max_stale } else { other.max_stale.or(self.max_stale) }; }
-                #[inline] fn write_directives<E>(&self, mut push: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> { let mut first = true;
-                    macro_rules! emit_sep { () => { if !first { push(b", ")?; } first = false; }; }
-                    if self.flags != 0 {
-                        for (bit, name) in [(CC_PUBLIC, b"public".as_slice()), (CC_PRIVATE, b"private"), (CC_NO_CACHE, b"no-cache"), (CC_NO_STORE, b"no-store"), (CC_NO_TRANSFORM, b"no-transform"), (CC_ONLY_IF_CACHED, b"only-if-cached"), (CC_MUST_REVALIDATE, b"must-revalidate"), (CC_PROXY_REVALIDATE, b"proxy-revalidate"), (CC_IMMUTABLE, b"immutable"), (CC_MUST_UNDERSTAND, b"must-understand")] {
-                            if (self.flags & bit) != 0 { emit_sep!(); push(name)?; } } } let mut tmp = [0u8; 20];
-                    if let Some(v) = self.max_stale { emit_sep!(); push(b"max-stale=")?; if let Some(n) = crate::range::write_u64_dec(v as u64, &mut tmp) { push(&tmp[..n])?; } } else if self.has_max_stale() { emit_sep!(); push(b"max-stale")?; }
+                #[inline]
+                fn format_into_uninit(&self, dst: &mut [core::mem::MaybeUninit<u8>]) -> Option<usize> {
+                    let mut pos = 0usize;
+                    let push = |dst: &mut [core::mem::MaybeUninit<u8>], pos: &mut usize, src: &[u8]| -> Option<()> {
+                        let out = dst.get_mut(*pos..*pos + src.len())?;
+                        // SAFETY: `src` and `MaybeUninit<u8>` have identical layout; writing initialized bytes into `out`.
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(src.as_ptr(), out.as_mut_ptr().cast::<u8>(), src.len());
+                        }
+                        *pos += src.len();
+                        Some(())
+                    };
+                    let mut rem = self.flags & 0x03FF;
+                    while rem != 0 {
+                        let idx = rem.trailing_zeros() as usize;
+                        rem &= rem - 1;
+                        if pos > 0 {
+                            push(dst, &mut pos, b", ")?;
+                        }
+                        push(dst, &mut pos, CC_FLAG_NAMES[idx])?;
+                    }
+                    let mut tmp = [0u8; 10];
+                    if let Some(v) = self.max_stale {
+                        if pos > 0 {
+                            push(dst, &mut pos, b", ")?;
+                        }
+                        push(dst, &mut pos, b"max-stale=")?;
+                        if let Some(n) = crate::range::write_u64_dec(v as u64, &mut tmp) {
+                            push(dst, &mut pos, &tmp[..n])?;
+                        }
+                    } else if self.has_max_stale() {
+                        if pos > 0 {
+                            push(dst, &mut pos, b", ")?;
+                        }
+                        push(dst, &mut pos, b"max-stale")?;
+                    }
                     for (val, pfx) in [(self.max_age, b"max-age=".as_slice()), (self.s_maxage, b"s-maxage="), (self.min_fresh, b"min-fresh="), (self.stale_while_revalidate, b"stale-while-revalidate="), (self.stale_if_error, b"stale-if-error=")] {
-                        if let Some(v) = val { emit_sep!(); push(pfx)?; if let Some(n) = crate::range::write_u64_dec(v as u64, &mut tmp) { push(&tmp[..n])?; } } } Ok(()) }
-                #[inline(never)] fn encode_dyn(&self, out: &mut dyn crate::ByteSink) -> Result<usize, crate::SinkOverflow> { let s = out.len(); if self.write_directives(|x| out.try_extend_from_slice(x)).is_err() { out.truncate(s); return Err(crate::SinkOverflow); } Ok(out.len() - s) }
+                        if let Some(v) = val {
+                            if pos > 0 {
+                                push(dst, &mut pos, b", ")?;
+                            }
+                            push(dst, &mut pos, pfx)?;
+                            if let Some(n) = crate::range::write_u64_dec(v as u64, &mut tmp) {
+                                push(dst, &mut pos, &tmp[..n])?;
+                            }
+                        }
+                    }
+                    Some(pos)
+                }
+                #[inline(never)] fn encode_dyn(&self, out: &mut dyn crate::ByteSink) -> Result<usize, crate::SinkOverflow> {
+                    let mut buf = [const { core::mem::MaybeUninit::<u8>::uninit() }; 320];
+                    let n = self.format_into_uninit(&mut buf).ok_or(crate::SinkOverflow)?;
+                    // SAFETY: `format_into_uninit` initialized `buf[..n]`.
+                    let staged = unsafe { crate::simd::assume_init_slice(&buf, n) };
+                    out.try_extend_from_slice(staged)?;
+                    Ok(n)
+                }
                 #[doc = "Encodes these `Cache-Control` directives into `out` without allocation."] #[inline(always)] pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> { self.encode_dyn(&mut crate::as_dyn_sink(out)) }
-                #[doc = "Formats these `Cache-Control` directives into `dst` without allocation, returning `None` if `dst` is too small."] #[inline] pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> { self.encode(&mut crate::SliceSink::new(dst)).ok() }
+                #[doc = "Formats these `Cache-Control` directives into `dst` without allocation, returning `None` if `dst` is too small."] #[inline] pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> { self.format_into_uninit(crate::simd::slice_as_uninit_mut(dst)) }
                 #[doc = "Calculates RFC 9111 §4.2.1 freshness lifetime in seconds (`s-maxage` for shared caches > `max-age` > `Expires - Date`)."] #[inline] pub fn freshness_lifetime(&self, is_shared: bool, date: Option<HttpDate>, expires: Option<HttpDate>) -> Option<u64> {
                     if is_shared && let Some(s) = self.s_maxage { Some(s as u64) } else if let Some(m) = self.max_age { Some(m as u64) } else if let (Some(d), Some(e)) = (date, expires) { Some(e.to_unix_secs().saturating_sub(d.to_unix_secs()).max(0) as u64) } else { None } }
                 #[doc = "Calculates remaining fresh TTL in seconds (`freshness_lifetime.saturating_sub(current_age)`)."] #[inline] pub fn remaining_ttl(&self, is_shared: bool, date: Option<HttpDate>, expires: Option<HttpDate>, current_age: u32) -> Option<u64> { self.freshness_lifetime(is_shared, date, expires).map(|lt| lt.saturating_sub(current_age as u64)) }
             } }; }
-    cc_flag_fns!( "Returns `true` if `no-cache` was present.", no_cache / with_no_cache => CC_NO_CACHE = 1 << 0, "Returns `true` if `no-store` was present.", no_store / with_no_store => CC_NO_STORE = 1 << 1,
-        "Returns `true` if `no-transform` was present.", no_transform / with_no_transform => CC_NO_TRANSFORM = 1 << 2, "Returns `true` if `only-if-cached` was present.", only_if_cached / with_only_if_cached => CC_ONLY_IF_CACHED = 1 << 3,
-        "Returns `true` if `public` was present.", public / with_public => CC_PUBLIC = 1 << 4, "Returns `true` if `private` was present.", private / with_private => CC_PRIVATE = 1 << 5,
+    cc_flag_fns!( "Returns `true` if `public` was present.", public / with_public => CC_PUBLIC = 1 << 0, "Returns `true` if `private` was present.", private / with_private => CC_PRIVATE = 1 << 1,
+        "Returns `true` if `no-cache` was present.", no_cache / with_no_cache => CC_NO_CACHE = 1 << 2, "Returns `true` if `no-store` was present.", no_store / with_no_store => CC_NO_STORE = 1 << 3,
+        "Returns `true` if `no-transform` was present.", no_transform / with_no_transform => CC_NO_TRANSFORM = 1 << 4, "Returns `true` if `only-if-cached` was present.", only_if_cached / with_only_if_cached => CC_ONLY_IF_CACHED = 1 << 5,
         "Returns `true` if `must-revalidate` was present.", must_revalidate / with_must_revalidate => CC_MUST_REVALIDATE = 1 << 6, "Returns `true` if `proxy-revalidate` was present.", proxy_revalidate / with_proxy_revalidate => CC_PROXY_REVALIDATE = 1 << 7,
         "Returns `true` if `immutable` was present.", immutable / with_immutable => CC_IMMUTABLE = 1 << 8, "Returns `true` if `must-understand` was present.", must_understand / with_must_understand => CC_MUST_UNDERSTAND = 1 << 9,
         "Returns `true` if `max-stale` (with or without a delta-seconds value) was present.", has_max_stale / with_has_max_stale => CC_MAX_STALE = 1 << 10, );
@@ -1426,8 +1508,12 @@ pub mod cond {
     }
     impl fmt::Display for CacheControl {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            // SAFETY: `write_directives` emits only static ASCII directive tokens, `", "`, and ASCII decimal digits.
-            self.write_directives(|s| f.write_str(unsafe { crate::simd::ascii_str_unchecked(s) }))
+            let mut buf = [const { core::mem::MaybeUninit::<u8>::uninit() }; 320];
+            let n = self.format_into_uninit(&mut buf).ok_or(fmt::Error)?;
+            // SAFETY: `format_into_uninit` initialized `buf[..n]` with static ASCII directive tokens, `", "`, and ASCII decimal digits.
+            let staged = unsafe { crate::simd::assume_init_slice(&buf, n) };
+            // SAFETY: all bytes in `staged` are ASCII.
+            f.write_str(unsafe { crate::simd::ascii_str_unchecked(staged) })
         }
     }
     #[cold]
@@ -1772,6 +1858,31 @@ pub mod uri {
         };
         Ok(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(pq) })
     }
+    #[cfg(target_arch = "x86_64")]
+    #[cold]
+    #[inline(never)]
+    fn parse_target_non_origin_fast(ps: &[u8], off: u32, br: bool) -> Result<ParsedTarget, SecureError> {
+        if let Some((ss, host_len, port, kind, p)) = marbhttp_header_secure::uri::_parse_abs_prefix_fast(ps) {
+            let a_start = ss + 3;
+            let pq = if p == ps.len() {
+                None
+            } else {
+                let pq_slice = &ps[p..];
+                let q = crate::simd::scan_pq_origin(pq_slice, br);
+                if q == u32::MAX {
+                    return Err(SecureError::MalformedRequestTarget);
+                }
+                Some(marbhttp_header_secure::uri::_make_pq(off + p as u32, pq_slice.len(), (q != u32::MAX - 1).then_some(q as usize)))
+            };
+            return Ok(ParsedTarget {
+                form: TargetForm::Absolute,
+                scheme: Some(Span { off, len: ss as u32 }),
+                authority: Some(Authority { host: Span { off: off + a_start as u32, len: host_len as u32 }, port, kind }),
+                path_and_query: pq,
+            });
+        }
+        marbhttp_header_secure::uri::_parse_target_non_origin(ps, off, br)
+    }
     #[doc = "Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` with configurable browser-target leniency."]
     #[inline(always)]
     pub fn parse_target_with_browser(buf: &[u8], span: Span, allow_browser_target: bool) -> Result<ParsedTarget, SecureError> {
@@ -1784,7 +1895,7 @@ pub mod uri {
             if ps[0] == b'/' {
                 return parse_origin_fast(ps, span.off, allow_browser_target);
             }
-            marbhttp_header_secure::uri::_parse_target_non_origin(ps, span.off, allow_browser_target)
+            parse_target_non_origin_fast(ps, span.off, allow_browser_target)
         }
         #[cfg(not(target_arch = "x86_64"))]
         {

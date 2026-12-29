@@ -47,7 +47,13 @@ define_known_headers! {
 
 const INDEX_EMPTY: u8 = 0xFF;
 const INDEX_OVERFLOW: u8 = 0xFE;
-const PHF_EMPTY: u16 = 0xFFFF;
+#[derive(Clone, Copy)]
+struct PhfSlot {
+    off: u16,
+    len: u8,
+    hdr: Option<KnownHeader>,
+}
+const PHF_EMPTY: PhfSlot = PhfSlot { off: 0, len: 0, hdr: None };
 const PHF_MUL: u32 = 0x9e37_9679;
 #[doc = "Stack-allocated, `Copy`, allocation-free O(1) index for standard [`KnownHeader`] values."]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,7 +81,7 @@ const fn phf_slot(len: usize, b0: u8, bm2: u8, bm1: u8) -> usize {
     (((len as u32) | (((b0 | 0x20) as u32) << 8) | (((bm2 | 0x20) as u32) << 16) | (((bm1 | 0x20) as u32) << 24)).wrapping_mul(PHF_MUL) >> 24) as usize
 }
 struct KnownTable {
-    phf: [u16; 256],
+    phf: [PhfSlot; 256],
     offsets: [u16; KnownHeader::COUNT],
     buf: [u8; KNOWN_PACKED_LEN],
 }
@@ -86,8 +92,8 @@ const fn build_known_table() -> KnownTable {
         let len = b.len();
         assert!(len >= 2 && len <= 32);
         let slot = phf_slot(len, b[0], b[len - 2], b[len - 1]);
-        assert!(phf[slot] == PHF_EMPTY);
-        phf[slot] = (id as u16) | ((len as u16) << 8);
+        assert!(phf[slot].len == 0);
+        phf[slot] = PhfSlot { off: off as u16, len: len as u8, hdr: Some(KnownHeader::ALL[id]) };
         offsets[id] = off as u16;
         let mut j = 0;
         while j < len {
@@ -100,7 +106,6 @@ const fn build_known_table() -> KnownTable {
 }
 const KNOWN_TABLE: &KnownTable = &build_known_table();
 static KNOWN_TABLE_STATIC: KnownTable = build_known_table();
-static KNOWN_ALL: [KnownHeader; KnownHeader::COUNT] = KnownHeader::ALL;
 #[inline(always)]
 fn eq_known_lower8(a: &[u8], b: &[u8], off: usize) -> bool {
     let (Some(&ac), Some(&bc)) = (a.get(off..).and_then(<[u8]>::first_chunk::<8>), b.get(off..).and_then(<[u8]>::first_chunk::<8>)) else { return false };
@@ -137,13 +142,17 @@ pub fn classify_known_header(name: &[u8]) -> Option<KnownHeader> {
         return None;
     }
     let tail2 = u16::from_le_bytes([name[len - 2], name[len - 1]]) | 0x2020;
-    let entry = KNOWN_TABLE_STATIC.phf[(((len as u32) | (((name[0] | 0x20) as u32) << 8) | ((tail2 as u32) << 16)).wrapping_mul(PHF_MUL) >> 24) as usize];
-    if (entry >> 8) as usize != len {
+    let slot = KNOWN_TABLE_STATIC.phf[(((len as u32) | (((name[0] | 0x20) as u32) << 8) | ((tail2 as u32) << 16)).wrapping_mul(PHF_MUL) >> 24) as usize];
+    if slot.len as usize != len {
         return None;
     }
-    let id = (entry & 0xFF) as usize;
-    let off = KNOWN_TABLE_STATIC.offsets[id] as usize;
-    eq_known_lower_row(name, &KNOWN_TABLE_STATIC.buf[off..off + len], len).then_some(KNOWN_ALL[id])
+    let off = slot.off as usize;
+    let row = KNOWN_TABLE_STATIC.buf.get(off..off + len)?;
+    if eq_known_lower_row(name, row, len) {
+        slot.hdr
+    } else {
+        None
+    }
 }
 #[inline]
 pub(crate) const fn classify_known_header_const(name: &[u8]) -> Option<KnownHeader> {
@@ -152,12 +161,11 @@ pub(crate) const fn classify_known_header_const(name: &[u8]) -> Option<KnownHead
         return None;
     }
     let tail2 = u16::from_le_bytes([name[len - 2], name[len - 1]]) | 0x2020;
-    let entry = KNOWN_TABLE.phf[(((len as u32) | (((name[0] | 0x20) as u32) << 8) | ((tail2 as u32) << 16)).wrapping_mul(PHF_MUL) >> 24) as usize];
-    if (entry >> 8) as usize != len {
+    let slot = KNOWN_TABLE.phf[(((len as u32) | (((name[0] | 0x20) as u32) << 8) | ((tail2 as u32) << 16)).wrapping_mul(PHF_MUL) >> 24) as usize];
+    if slot.len as usize != len {
         return None;
     }
-    let id = (entry & 0xFF) as usize;
-    let off = KNOWN_TABLE.offsets[id] as usize;
+    let off = slot.off as usize;
     let mut i = 0usize;
     while i < len {
         let row_b = KNOWN_TABLE.buf[off + i];
@@ -167,7 +175,7 @@ pub(crate) const fn classify_known_header_const(name: &[u8]) -> Option<KnownHead
         }
         i += 1;
     }
-    Some(KnownHeader::ALL[id])
+    slot.hdr
 }
 pub(crate) const HOP_BY_HOP_KNOWN_MASK: u64 = {
     let headers = [KnownHeader::Connection, KnownHeader::ProxyAuthenticate, KnownHeader::ProxyAuthorization, KnownHeader::Trailer, KnownHeader::TransferEncoding, KnownHeader::Upgrade, KnownHeader::Te];
