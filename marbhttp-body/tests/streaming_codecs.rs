@@ -974,3 +974,76 @@ fn deflate_gzip_zlib_oneshot_reuse_mixed_sizes_and_empty_non_eof() {
         z_enc.reset();
     }
 }
+
+#[cfg(feature = "alloc")]
+#[test]
+fn deflate_deep_huffman_oneshot_64k_streaming_none_and_checksum_boundaries() {
+    use marbhttp_body::codec::{CompressionLevel, DeflateDecoder, DeflateEncoder};
+
+    // 1. Skewed 64 KiB payload producing deep (12..15-bit) dynamic Huffman codes -> exercises 2-level subtable lookup.
+    let mut rng = 0x5EED_CAFE_BABE_1234u64;
+    let mut skewed = alloc::vec::Vec::with_capacity(65_536);
+    for i in 0..65_536usize {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let r = (rng >> 48) as u16;
+        if r < 120 {
+            skewed.push((r as u8).wrapping_mul(2).wrapping_add((i & 1) as u8));
+        } else {
+            skewed.push(b"etaoinshrdlu\n "[((rng >> 56) as usize) % 14]);
+        }
+    }
+    let skewed_wire = codec_all(DeflateEncoder::with_level(CompressionLevel::Default), &skewed).unwrap();
+    assert_eq!(codec_all(DeflateDecoder::new(), &skewed_wire).unwrap(), skewed);
+    let mut stream_dec = DeflateDecoder::new();
+    assert_eq!(run_codec_chunked(&mut stream_dec, &skewed_wire, 19, 128).unwrap(), skewed);
+
+    // 2. Exact 65_536-byte oneshot encoding (hits oneshot fast path with MAX_STORED_BLOCK clamping).
+    let exact_64k: alloc::vec::Vec<u8> = (0..65_536usize).map(|i| ((i.wrapping_mul(31) ^ (i >> 4)) & 0x7F) as u8).collect();
+    for level in [CompressionLevel::None, CompressionLevel::Fast, CompressionLevel::Default] {
+        let wire = codec_all(DeflateEncoder::with_level(level), &exact_64k).unwrap();
+        assert_eq!(codec_all(DeflateDecoder::new(), &wire).unwrap(), exact_64k);
+    }
+
+    // 3. Streaming 4 KiB chunks with CompressionLevel::None (direct output writes) and incompressible payload (persisted misses).
+    let mut rand_64k = alloc::vec::Vec::with_capacity(65_536);
+    for _ in 0..65_536usize {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        rand_64k.push((rng >> 56) as u8);
+    }
+    let mut none_enc = DeflateEncoder::with_level(CompressionLevel::None);
+    let none_wire = run_codec_chunked(&mut none_enc, &rand_64k, 4096, 8192).unwrap();
+    assert_eq!(codec_all(DeflateDecoder::new(), &none_wire).unwrap(), rand_64k);
+
+    let mut rand_enc = DeflateEncoder::with_level(CompressionLevel::Default);
+    let rand_wire = run_codec_chunked(&mut rand_enc, &rand_64k, 4096, 8192).unwrap();
+    assert_eq!(codec_all(DeflateDecoder::new(), &rand_wire).unwrap(), rand_64k);
+
+    // 4. CRC-32 and Adler-32 reference & chunked-boundary verification across 5552 / 2048 / 16 / 8 boundaries.
+    let ref_adler32 = |data: &[u8]| -> u32 {
+        let (mut s1, mut s2) = (1u32, 0u32);
+        for &b in data {
+            s1 = (s1 + u32::from(b)) % 65521;
+            s2 = (s2 + s1) % 65521;
+        }
+        (s2 << 16) | s1
+    };
+    let ref_crc32 = |data: &[u8]| -> u32 {
+        let mut c = !0u32;
+        for &b in data {
+            c ^= u32::from(b);
+            for _ in 0..8 {
+                c = if (c & 1) != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+            }
+        }
+        !c
+    };
+    for &len in &[0usize, 1, 7, 8, 15, 16, 17, 31, 32, 2047, 2048, 2049, 5551, 5552, 5553, 11_104, 16_384, 65_536] {
+        let slice = &rand_64k[..len];
+        assert_eq!(adler32_update(1, slice), ref_adler32(slice));
+        assert_eq!(crc32_update(0, slice), ref_crc32(slice));
+        // Incremental split check
+        let mid = len / 2;
+        assert_eq!(adler32_update(adler32_update(1, &slice[..mid]), &slice[mid..]), ref_adler32(slice));
+        assert_eq!(crc32_update(crc32_update(0, &slice[..mid]), &slice[mid..]), ref_crc32(slice));
+    }
+}

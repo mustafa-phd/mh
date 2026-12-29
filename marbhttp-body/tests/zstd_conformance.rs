@@ -472,8 +472,8 @@ mod alloc_zstd_tests {
 
         let mut frame = Vec::new();
         frame.extend_from_slice(&ZSTD_MAGIC);
-        frame.push(0x24);
-        frame.push(expected.len() as u8);
+        frame.push(0x04); // single_segment=0, checksum=1, fcs_flag=0
+        frame.push(0x00); // window = 1 KiB (max_block_size = 1024 >= block1.len())
         push_block_header(&mut frame, false, 2, block1.len());
         frame.extend_from_slice(&block1);
         push_block_header(&mut frame, false, 2, block2.len());
@@ -674,8 +674,8 @@ mod alloc_zstd_tests {
         let expected = b"ABCDABCDEFCDE!";
         let mut frame = Vec::new();
         frame.extend_from_slice(&ZSTD_MAGIC);
-        frame.push(0x24); // single_segment=1, checksum=1, fcs_flag=0
-        frame.push(expected.len() as u8);
+        frame.push(0x04); // single_segment=0, checksum=1, fcs_flag=0
+        frame.push(0x00); // window = 1 KiB (max_block_size = 1024 >= blk.len())
         push_block_header(&mut frame, true, 2, blk.len());
         frame.extend_from_slice(&blk);
         frame.extend_from_slice(&xxh64_u32(expected).to_le_bytes());
@@ -880,6 +880,60 @@ mod alloc_zstd_tests {
                 reader.read_to_end(&mut out).unwrap();
                 assert_eq!(out, plain);
             }
+        }
+    }
+
+    #[test]
+    fn compact_struct_size_max_block_size_enforcement_and_4stream_reuse() {
+        // ZstdDecoder must keep a compact stack footprint (cold/large state lazily boxed).
+        assert!(core::mem::size_of::<ZstdDecoder>() <= 64);
+
+        // Compressed block with block_size > frame max_block_size must be rejected with InvalidData.
+        let mut oversized_blk = ZSTD_MAGIC.to_vec();
+        oversized_blk.push(0x20); // single_segment=1, 1-byte FCS
+        oversized_blk.push(10); // FCS = 10 -> max_block_size = 10
+        let fake_comp = [0u8; 12]; // block_size = 12 > 10
+        push_block_header(&mut oversized_blk, true, 2, fake_comp.len());
+        oversized_blk.extend_from_slice(&fake_comp);
+        assert_eq!(codec_all(ZstdDecoder::new(), &oversized_blk), Err(CodecError::InvalidData));
+
+        // 4-stream Huffman edge lengths (6, 7, 9, 13, 15, 32) + reuse across reset().
+        let mut reusable = ZstdDecoder::new();
+        for &n in &[6usize, 7, 9, 13, 15, 32] {
+            let plain: Vec<u8> = (0..n).map(|i| (i & 3) as u8).collect();
+            let q = n.div_ceil(4);
+            let mut streams = Vec::new();
+            for s in 0..4 {
+                let start = (s * q).min(n);
+                let end = if s == 3 { n } else { ((s + 1) * q).min(n) };
+                let mut bw = RevBitWriter::new();
+                for &b in &plain[start..end] {
+                    bw.push_bits(u32::from(b), 2);
+                }
+                streams.push(bw.finish());
+            }
+            let mut huff = vec![130u8, 0x22, 0x20]; // 4-sym 2-bit direct weights
+            huff.extend_from_slice(&(streams[0].len() as u16).to_le_bytes());
+            huff.extend_from_slice(&(streams[1].len() as u16).to_le_bytes());
+            huff.extend_from_slice(&(streams[2].len() as u16).to_le_bytes());
+            for st in &streams {
+                huff.extend_from_slice(st);
+            }
+            let lit_hdr = 2u32 | (1u32 << 2) | ((n as u32) << 4) | ((huff.len() as u32) << 14);
+            let mut cblk = Vec::new();
+            cblk.extend_from_slice(&lit_hdr.to_le_bytes()[..3]);
+            cblk.extend_from_slice(&huff);
+            cblk.push(0); // 0 sequences
+
+            let mut frame = ZSTD_MAGIC.to_vec();
+            frame.push(0x04); // window descriptor + checksum
+            frame.push(0x00); // window = 1024
+            push_block_header(&mut frame, true, 2, cblk.len());
+            frame.extend_from_slice(&cblk);
+            frame.extend_from_slice(&xxh64_u32(&plain).to_le_bytes());
+
+            reusable.reset();
+            assert_eq!(run_codec_chunked(&mut reusable, &frame, 7, 5).unwrap(), plain);
         }
     }
 }

@@ -369,3 +369,52 @@ fn codec_writer_and_reader_dynamic_content_encoding() {
     assert_eq!(CodecWriter::<Vec<u8>, ContentEncodingEncoder>::from_token(Vec::new(), b"br").unwrap_err(), CodecError::UnsupportedEncoding);
     assert_eq!(CodecReader::<Cursor<&[u8]>, ContentEncodingEncoder>::encode_from_token(Cursor::new(b"".as_slice()), b"br").unwrap_err(), CodecError::UnsupportedEncoding);
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn content_encoding_decoder_single_and_stacked_read_to_end_and_reset() {
+    let plain = b"HTTP/1.1 200 OK\r\nContent-Encoding parity payload 0123456789abcdef\r\n".repeat(1024);
+    let gz = {
+        let mut w = CodecWriter::from_encoding(Vec::new(), ContentEncoding::Gzip);
+        w.write_all(&plain).unwrap();
+        w.finish().unwrap()
+    };
+    let zl = {
+        let mut w = CodecWriter::from_encoding(Vec::new(), ContentEncoding::Deflate);
+        w.write_all(&plain).unwrap();
+        w.finish().unwrap()
+    };
+    let gz_then_zl = {
+        let mut w = CodecWriter::from_encoding(Vec::new(), ContentEncoding::Deflate);
+        w.write_all(&gz).unwrap();
+        w.finish().unwrap()
+    };
+
+    for (hdr, wire) in [(b"identity".as_slice(), plain.as_slice()), (b"gzip", gz.as_slice()), (b"deflate", zl.as_slice()), (b"gzip, deflate", gz_then_zl.as_slice())] {
+        // Verify CodecReader::read_to_end with pre-existing buffer content.
+        let mut out = b"PREFIX:".to_vec();
+        let mut reader = CodecReader::from_content_encoding(Cursor::new(wire), hdr).unwrap();
+        let n = reader.read_to_end(&mut out).unwrap();
+        assert_eq!(n, plain.len());
+        assert_eq!(&out[..7], b"PREFIX:");
+        assert_eq!(&out[7..], plain.as_slice());
+
+        // Verify ContentEncodingDecoder::reset() works cleanly for both Single/Identity and Stack modes.
+        let mut dec = marbhttp_body::codec::ContentEncodingDecoder::from_header(hdr).unwrap();
+        let mut scratch = vec![0u8; 8192];
+        for _ in 0..2 {
+            dec.reset();
+            let mut decoded = Vec::new();
+            let mut pos = 0usize;
+            loop {
+                let p = dec.process(&wire[pos..], &mut scratch, true).unwrap();
+                pos += p.consumed;
+                decoded.extend_from_slice(&scratch[..p.produced]);
+                if p.finished {
+                    break;
+                }
+            }
+            assert_eq!(decoded, plain);
+        }
+    }
+}
