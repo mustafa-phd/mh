@@ -1,7 +1,7 @@
 //! RFC 7541 HPACK encoder with O(1) seeded dynamic-table indexing, prefix/tail block caching, and single-pass Huffman compression.
 
 use super::{
-    admit_or_init_sig, find_static, mix_val_hash, next_seed64, pack_exact_fp, static_name_at, static_name_hash,
+    admit_or_init_sig, eq_short_inline, find_static, mix_val_hash, next_seed64, pack_exact_fp, static_name_at, static_name_hash,
     table::{probe_find, DynIndex, DynamicTable},
     CacheSlot, MruArenaRest, MruArenaSlot, MruByteArena, SlotRing, CACHE_RECENT_SIGS, CACHE_SLOTS, DEFAULT_HEADER_TABLE_SIZE, HASH_MAX_PROBE, HPACK_ENTRY_OVERHEAD, STATIC_LEN,
 };
@@ -389,7 +389,7 @@ const ENC_REST_SLOTS: usize = CACHE_SLOTS - 1;
 #[derive(Clone, Debug)]
 struct EncCacheRest {
     ring: SlotRing<EncSecSlot, ENC_REST_SLOTS>,
-    nl_vl: [u64; ENC_REST_SLOTS * ENC_SEC_HDR_MAX],
+    nl_vl: [u32; ENC_REST_SLOTS * ENC_SEC_HDR_MAX],
     entries: [EncHdrEntry; ENC_REST_SLOTS * ENC_SEC_HDR_MAX],
     name_hashes: [u64; ENC_REST_SLOTS * ENC_SEC_HDR_MAX],
 }
@@ -429,7 +429,7 @@ struct EncCache {
     recent_shape_pos: u8,
     recent_exact: [u32; CACHE_RECENT_SIGS],
     recent_shape: [u32; CACHE_RECENT_SIGS],
-    mru_nl_vl: [u64; ENC_SEC_HDR_MAX],
+    mru_nl_vl: [u32; ENC_SEC_HDR_MAX],
     mru_entries: [EncHdrEntry; ENC_SEC_HDR_MAX],
     mru_name_hashes: [u64; ENC_SEC_HDR_MAX],
 }
@@ -492,7 +492,7 @@ impl EncCache {
     }
 
     #[inline(always)]
-    fn slot_nl_vl(&self, sec: &EncSecSlot, len: usize) -> &[u64] {
+    fn slot_nl_vl(&self, sec: &EncSecSlot, len: usize) -> &[u32] {
         self.slab_slice(sec, len, &self.mru_nl_vl, |r| &r.nl_vl)
     }
 
@@ -973,32 +973,23 @@ impl HpackEncoder {
         let prefix_n = n - 1;
         for (i, (&nv, &(k, v))) in nl_vl[..prefix_n].iter().zip(&headers[..prefix_n]).enumerate() {
             let (nl, vl) = (k.len(), v.len());
-            if (((nl as u64) | ((vl as u64) << 16)) ^ (nv & 0xFFFF_FFFF)) != 0 {
-                let stored_nl = (nv & 0xFFFF) as usize;
-                let entries = ec.slot_entries(sec, n);
-                if nl != stored_nl || rest.len() < stored_nl || !eq_bytes_swar(&rest[..stored_nl], k) || entries[i].nwlen == 0 {
-                    return EncHit::Miss;
-                }
-                return Self::enc_sec_check_mid(buf, entries, headers, i);
+            if ((nl as u32) | ((vl as u32) << 16)) != nv {
+                return Self::enc_sec_check_len_mismatch(ec, sec, buf, rest, headers, i, (nv & 0xFFFF) as usize);
             }
             let Some((kv, tail)) = rest.split_at_checked(nl + vl) else { return EncHit::Miss };
             rest = tail;
-            if !eq_bytes_swar(&kv[..nl], k) {
+            if !eq_short_inline(&kv[..nl], k) {
                 return EncHit::Miss;
             }
-            if !eq_bytes_swar(&kv[nl..], v) {
-                let entries = ec.slot_entries(sec, n);
-                if entries[i].nwlen == 0 {
-                    return EncHit::Miss;
-                }
-                return Self::enc_sec_check_mid(buf, entries, headers, i);
+            if !eq_short_inline(&kv[nl..], v) {
+                return Self::enc_sec_check_val_mismatch(ec, sec, buf, headers, i);
             }
         }
         let ((lk, lv), lnv) = (headers[prefix_n], nl_vl[prefix_n]);
-        let (nl, vl) = ((lnv & 0xFFFF) as usize, ((lnv >> 16) & 0xFFFF) as usize);
-        if nl + vl == rest.len() && lk.len() == nl && eq_bytes_swar(&rest[..nl], lk) {
+        let (nl, vl) = ((lnv & 0xFFFF) as usize, (lnv >> 16) as usize);
+        if nl + vl == rest.len() && lk.len() == nl && eq_short_inline(&rest[..nl], lk) {
             let val = &rest[nl..];
-            if lv.len() == vl && (vl == 0 || lv[vl - 1] == val[vl - 1]) && eq_bytes_swar(val, lv) {
+            if lv.len() == vl && (vl == 0 || lv[vl - 1] == val[vl - 1]) && eq_short_inline(val, lv) {
                 return EncHit::Exact;
             }
             if sec.tail_val_start > sec.tail_woff {
@@ -1012,22 +1003,43 @@ impl HpackEncoder {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn enc_sec_check_len_mismatch(ec: &EncCache, sec: &EncSecSlot, buf: &[u8], rest: &[u8], headers: &[(&[u8], &[u8])], i: usize, stored_nl: usize) -> EncHit {
+        let entries = ec.slot_entries(sec, headers.len());
+        let k = headers[i].0;
+        if k.len() != stored_nl || rest.len() < stored_nl || !eq_short_inline(&rest[..stored_nl], k) || entries[i].nwlen == 0 {
+            return EncHit::Miss;
+        }
+        Self::enc_sec_check_mid(buf, entries, headers, i)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn enc_sec_check_val_mismatch(ec: &EncCache, sec: &EncSecSlot, buf: &[u8], headers: &[(&[u8], &[u8])], i: usize) -> EncHit {
+        let entries = ec.slot_entries(sec, headers.len());
+        if entries[i].nwlen == 0 {
+            return EncHit::Miss;
+        }
+        Self::enc_sec_check_mid(buf, entries, headers, i)
+    }
+
     #[inline(always)]
     fn eq_enc_entry(buf: &[u8], e: EncHdrEntry, k: &[u8], v: &[u8]) -> bool {
         let (off, nl, vl) = (e.kv_off as usize, e.nlen as usize, e.vlen as usize);
-        k.len() == nl && v.len() == vl && eq_bytes_swar(&buf[off..off + nl], k) && eq_bytes_swar(&buf[off + nl..off + nl + vl], v)
+        k.len() == nl && v.len() == vl && eq_short_inline(&buf[off..off + nl], k) && eq_short_inline(&buf[off + nl..off + nl + vl], v)
     }
 
     #[inline(always)]
     fn eq_enc_name(buf: &[u8], e: EncHdrEntry, k: &[u8]) -> bool {
         let (off, nl) = (e.kv_off as usize, e.nlen as usize);
-        k.len() == nl && eq_bytes_swar(&buf[off..off + nl], k)
+        k.len() == nl && eq_short_inline(&buf[off..off + nl], k)
     }
 
     #[inline(always)]
     fn eq_enc_val(buf: &[u8], e: EncHdrEntry, v: &[u8]) -> bool {
         let (off, nl, vl) = (e.kv_off as usize, e.nlen as usize, e.vlen as usize);
-        v.len() == vl && eq_bytes_swar(&buf[off + nl..off + nl + vl], v)
+        v.len() == vl && eq_short_inline(&buf[off + nl..off + nl + vl], v)
     }
 
     #[inline]
@@ -1135,7 +1147,7 @@ impl HpackEncoder {
         let kv_off = (ec.arena.buf.len() - buf_off) as u16;
         ec.arena.buf.extend_from_slice(k);
         ec.arena.buf.extend_from_slice(v);
-        let nv = (k.len() as u64) | ((v.len() as u64) << 16) | ((kv_off as u64) << 32);
+        let nv = (k.len() as u32) | ((v.len() as u32) << 16);
         let ent = EncHdrEntry { kv_off, nlen: k.len() as u16, vlen: v.len() as u16, woff, nwlen, flags: hflags, _pad: 0 };
         if sid == 0 {
             ec.mru_nl_vl[idx] = nv;

@@ -513,3 +513,59 @@ fn h2c_client_upgrade_with_method_supports_head_and_rejects_connect() {
         assert_eq!((consumed, cli.stream_state(1)), (s2c.len(), StreamState::Closed));
     }
 }
+
+#[test]
+fn swar_copy_lower_ascii_no_cross_lane_carry_all_alignments() {
+    let high_bytes = [0x80u8, 0xC1, 0xDB, 0xFF];
+    let adj_bytes = *b"@AZ[";
+    for hi in high_bytes {
+        for adj in adj_bytes {
+            for align in 0..8usize {
+                for total_len in (align + 2).max(8)..=24 {
+                    let mut src = vec![b'x'; total_len];
+                    src[align] = hi;
+                    src[align + 1] = adj;
+                    let expected: Vec<u8> = src.iter().map(u8::to_ascii_lowercase).collect();
+                    let mut dst = vec![0u8; total_len];
+                    marbhttp_h2::h2c::_copy_lower_ascii(&mut dst, &src);
+                    assert_eq!(dst, expected, "SWAR carry bug for hi={hi:#04x}, adj={adj:#04x}, align={align}, len={total_len}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn swar_h2c_and_hpack_lowercasing_and_obs_text_all_alignments() {
+    let high_bytes = [0x80u8, 0xC1, 0xDB, 0xFF];
+    let adj_bytes = *b"@AZ[";
+    for align in 0..8usize {
+        // Test h2c upgrade header name lowercasing across all 8 alignments
+        let name = format!("X-{}AZ-HDR", "Q".repeat(align));
+        let expected_name = name.to_ascii_lowercase();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"GET /swar HTTP/1.1\r\nHost: swar.example\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n");
+        raw.extend_from_slice(name.as_bytes());
+        raw.extend_from_slice(b": ");
+        let mut val = vec![b'v'; align + 16];
+        val[align] = high_bytes[align % high_bytes.len()];
+        val[align + 1] = adj_bytes[align % adj_bytes.len()];
+        raw.extend_from_slice(&val);
+        raw.extend_from_slice(b"\r\n\r\n");
+        let (conn, _head, consumed) = upg_ok(H2Config::new(), &raw);
+        assert_eq!(consumed, raw.len());
+        let found = conn.header_scratch().iter().find(|(k, _)| *k == expected_name.as_bytes());
+        assert_eq!(found, Some((expected_name.as_bytes(), val.as_slice())));
+
+        // Test HPACK HeaderMap uppercase name lowercasing across all 8 alignments
+        let (mut cli, mut srv) = crate::common::cli_srv();
+        let mut hm = marbhttp_header_secure::HeaderMap::new();
+        hm.append(name.as_bytes(), &val).unwrap();
+        let req = marbhttp_header_secure::RequestHead::new(b"GET", b"/swar-hpack").unwrap().with_headers(hm);
+        let mut wire = Vec::new();
+        cli.send_request_head(&req, b"https", Some(b"swar.example"), true, &mut wire).unwrap();
+        srv.feed_frame(&wire).unwrap();
+        let found_hpack = srv.header_scratch().iter().find(|(k, _)| *k == expected_name.as_bytes());
+        assert_eq!(found_hpack, Some((expected_name.as_bytes(), val.as_slice())));
+    }
+}

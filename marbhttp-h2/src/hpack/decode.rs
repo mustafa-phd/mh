@@ -1,7 +1,7 @@
 //! RFC 7541 HPACK decoder with HPACK-bomb defense, prefix/tail block caching, and inline-first scratch decoding.
 
 use super::{
-    admit_or_init_sig, decode_int, decode_int_fast, next_seed64, split_hpack_str_at, static_entry_meta, static_span_header,
+    admit_or_init_sig, decode_int, decode_int_fast, eq_block_inline, next_seed64, split_hpack_str_at, static_entry_meta, static_span_header,
     table::{compute_fast_req, DynamicTable, FastReqCache, HeaderBlockScratch, EMPTY_FAST_REQ},
     CacheSlot, MruArenaRest, MruArenaSlot, MruByteArena, SlotRing, BLOCK_HDR_MAX, CACHE_RECENT_SIGS, CACHE_SLOTS, DEFAULT_HEADER_TABLE_SIZE, DYN_META_IS_PRIORITY, HPACK_ENTRY_OVERHEAD, NO_REQ_TABLE_SIZE_UPDATE, RK_AUTH,
     RK_CL, RK_METHOD, RK_OTHER, RK_PATH, RK_REG, RK_SCHEME, SPAN_NONE, STATIC_FAST_CAP, STATIC_LEN, STATIC_META_U32, STATIC_PACKED_BUF, ZERO_SPAN,
@@ -212,24 +212,25 @@ struct BlockSlot {
     wire_off: u16,
     max_name_len: u16,
     wire_last: u8,
-    _cl0_pad: [u8; 3],
-    wire_inline: [u8; WIRE_INLINE_MAX],
+    meta_len: u8,
+    slab_id: u8,
+    _cl0_pad: u8,
+    buf_off: u32,
     never_indexed_mask: u32,
+    buf_len: u16,
+    _cl0_pad2: [u8; 6],
+    wire_inline: [u8; WIRE_INLINE_MAX],
     prov: u64,
     rk_packed: u64,
     priority_val: Span,
     fast_req: FastReqCache,
-    buf_off: u32,
-    buf_len: u16,
-    meta_len: u8,
-    slab_id: u8,
 }
 
 const _: () = {
     assert!(core::mem::offset_of!(BlockSlot, wire_len) < 64);
     assert!(core::mem::offset_of!(BlockSlot, tail_vpos) < 64);
     assert!(core::mem::offset_of!(BlockSlot, wire_last) < 64);
-    assert!(core::mem::offset_of!(BlockSlot, wire_inline) + 16 <= 64);
+    assert!(core::mem::offset_of!(BlockSlot, wire_inline) == 64);
 };
 
 impl BlockSlot {
@@ -251,7 +252,8 @@ impl CacheSlot for BlockSlot {
             wire_off: 0,
             max_name_len: 0,
             wire_last: 0,
-            _cl0_pad: [0; 3],
+            _cl0_pad: 0,
+            _cl0_pad2: [0; 6],
             list_size: 0,
             never_indexed_mask: 0,
             ins_mask: 0,
@@ -1242,11 +1244,7 @@ impl HpackDecoder {
 
     #[inline(always)]
     fn eq_wire_inline(wire_inline: &[u8; WIRE_INLINE_MAX], block: &[u8], len: usize) -> bool {
-        if (8..=16).contains(&len) {
-            ((read_u64_ne(wire_inline) ^ read_u64_ne(block)) | (read_u64_ne(&wire_inline[len - 8..]) ^ read_u64_ne(&block[len - 8..]))) == 0
-        } else {
-            eq_bytes_swar(&wire_inline[..len], &block[..len])
-        }
+        eq_block_inline(&wire_inline[..len], &block[..len])
     }
 
     #[inline(always)]
