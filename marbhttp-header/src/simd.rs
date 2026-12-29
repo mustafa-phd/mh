@@ -3122,6 +3122,22 @@ fn extract_value_span(buf: &[u8], v0: usize, he: usize) -> (Span, usize) {
     if allow_sse2_fast() {
         let (tot, vs) = (buf.len(), v0 + usize::from(v0 < he && buf[v0] == b' '));
         if tot >= 16 && vs < he && buf[vs] > b' ' {
+            #[cfg(all(target_feature = "avx2", not(feature = "simd-tier-override")))]
+            if tot >= 32 {
+                // SAFETY: AVX2 is enabled at compile time and `tot >= 32`.
+                let m = unsafe {
+                    let (at, cr, lf) = (vs.min(tot - 32), _mm256_set1_epi8(13), _mm256_set1_epi8(10));
+                    let d = _mm256_loadu_si256(buf.as_ptr().add(at).cast());
+                    (_mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(d, cr), _mm256_cmpeq_epi8(d, lf))) as u32) >> (vs - at)
+                };
+                if m != 0 {
+                    let le = (vs + m.trailing_zeros() as usize).min(he);
+                    if le > vs && buf[le - 1] > b' ' {
+                        return (Span { off: vs as u32, len: (le - vs) as u32 }, le);
+                    }
+                }
+                return extract_value_span_slow(buf, v0, he);
+            }
             // SAFETY: SSE2 is baseline on x86_64 and `tot >= 16`.
             let m = unsafe {
                 let (at, cr, lf) = (vs.min(tot - 16), _mm_set1_epi8(13), _mm_set1_epi8(10));
@@ -3307,7 +3323,7 @@ pub(crate) fn first_line_match_fast(buf: &[u8], hs: usize, he: usize, name: &[u8
     }
     Some(extract_value_span(buf, hs + nlen + 1, he))
 }
-#[inline(always)]
+#[inline(never)]
 pub(crate) fn get_header_fast(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Option<(Span, usize)> {
     if !name.is_empty() {
         #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")), not(feature = "simd-tier-override")))]

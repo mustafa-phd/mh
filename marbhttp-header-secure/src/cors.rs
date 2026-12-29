@@ -736,6 +736,17 @@ const fn build_origin_bloom(list: &[&[u8]], seed: u64) -> u64 {
     }
     bloom
 }
+const fn insert_ci_slot<const TAB: usize>(tab: &mut [u8; TAB], list: &[&[u8]], idx: usize, seed: u64, mask: usize) -> Option<usize> {
+    let a = list[idx];
+    let mut slot = (crate::hash_bytes_wy::<true>(a, seed) as usize) & mask;
+    while tab[slot] != 0 {
+        if eq_ascii_ci_const(list[(tab[slot] - 1) as usize], a) {
+            return None;
+        }
+        slot = (slot + 1) & mask;
+    }
+    Some(slot)
+}
 const fn build_origin_index(list: &[&[u8]], seed: u64) -> ([u8; CORS_ORIGIN_TAB], bool) {
     let mut tab = [0u8; CORS_ORIGIN_TAB];
     if list.len() <= 4 || list.len() > CORS_ORIGIN_MAX {
@@ -743,15 +754,7 @@ const fn build_origin_index(list: &[&[u8]], seed: u64) -> ([u8; CORS_ORIGIN_TAB]
     }
     let mut i = 0usize;
     while i < list.len() {
-        let a = list[i];
-        let mut slot = (crate::hash_bytes_wy::<true>(a, seed) as usize) & CORS_ORIGIN_MASK;
-        while tab[slot] != 0 {
-            if eq_ascii_ci_const(list[(tab[slot] - 1) as usize], a) {
-                break;
-            }
-            slot = (slot + 1) & CORS_ORIGIN_MASK;
-        }
-        if tab[slot] == 0 {
+        if let Some(slot) = insert_ci_slot(&mut tab, list, i, seed, CORS_ORIGIN_MASK) {
             tab[slot] = (i + 1) as u8;
         }
         i += 1;
@@ -759,10 +762,7 @@ const fn build_origin_index(list: &[&[u8]], seed: u64) -> ([u8; CORS_ORIGIN_TAB]
     (tab, true)
 }
 const fn build_header_meta(headers: &[&[u8]], seed: u64) -> (KnownHeaderMask, u64, bool) {
-    let mut known_bits = 0u128;
-    let mut custom_bloom = 0u64;
-    let mut has_custom = false;
-    let mut i = 0usize;
+    let (mut known_bits, mut custom_bloom, mut has_custom, mut i) = (0u128, 0u64, false, 0usize);
     while i < headers.len() {
         let a = headers[i];
         match crate::known_header::classify_known_header_const(a) {
@@ -777,30 +777,16 @@ const fn build_header_meta(headers: &[&[u8]], seed: u64) -> (KnownHeaderMask, u6
     (KnownHeaderMask(known_bits), custom_bloom, has_custom)
 }
 const fn build_header_index(headers: &[&[u8]], seed: u64) -> ([u8; CORS_HEADER_TAB], bool) {
-    let mut has_custom = false;
-    let mut tab = [0u8; CORS_HEADER_TAB];
-    let mut indexed = headers.len() <= u8::MAX as usize;
-    let mut custom_count = 0usize;
-    let mut i = 0usize;
+    let (mut has_custom, mut tab, mut indexed, mut custom_count, mut i) = (false, [0u8; CORS_HEADER_TAB], headers.len() <= u8::MAX as usize, 0usize, 0usize);
     while i < headers.len() {
-        let a = headers[i];
-        if crate::known_header::classify_known_header_const(a).is_none() {
+        if crate::known_header::classify_known_header_const(headers[i]).is_none() {
             has_custom = true;
-            if indexed {
-                let mut slot = (crate::hash_bytes_wy::<true>(a, seed) as usize) & CORS_HEADER_MASK;
-                while tab[slot] != 0 {
-                    if eq_ascii_ci_const(headers[(tab[slot] - 1) as usize], a) {
-                        break;
-                    }
-                    slot = (slot + 1) & CORS_HEADER_MASK;
-                }
-                if tab[slot] == 0 {
-                    if custom_count < CORS_HEADER_MAX {
-                        tab[slot] = (i + 1) as u8;
-                        custom_count += 1;
-                    } else {
-                        indexed = false;
-                    }
+            if indexed && let Some(slot) = insert_ci_slot(&mut tab, headers, i, seed, CORS_HEADER_MASK) {
+                if custom_count < CORS_HEADER_MAX {
+                    tab[slot] = (i + 1) as u8;
+                    custom_count += 1;
+                } else {
+                    indexed = false;
                 }
             }
         }
