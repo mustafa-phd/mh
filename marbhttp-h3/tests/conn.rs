@@ -3519,53 +3519,36 @@ mod api_parity {
 
     #[test]
     fn send_headers_and_trailers_into_sinks_with_transactional_rollback() {
-        let cfg = H3Config::new().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(16);
-        let (mut c, mut s) = exchange_ctrl(cfg);
+        let (mut c, mut s) = exchange_ctrl(H3Config::new().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(16));
         let hdrs = req5(b"POST", b"sink.example", b"/upload", b"x-sink-custom", b"value-for-dynamic-table-insert");
-
-        // 1. Overflow on field-section sink rolls back both sinks and leaves encoder state untouched.
         let ic_before = c.encoder().dynamic_table().insert_count();
-        let (mut small_out, mut enc_buf) = ([0u8; 4], [0u8; 256]);
-        let (mut out_sink, mut enc_sink) = (SliceSink::new(&mut small_out), SliceSink::new(&mut enc_buf));
-        out_sink.push_byte(0xAA).unwrap();
-        enc_sink.push_byte(0xBB).unwrap();
-        assert_eq!(c.send_headers_into_sinks(0, &hdrs, &mut out_sink, Some(&mut enc_sink)), Err(H3Error::BufferTooSmall));
-        assert_eq!((out_sink.as_slice(), enc_sink.as_slice(), c.encoder().dynamic_table().insert_count()), (&[0xAA][..], &[0xBB][..], ic_before));
-
-        // 2. Overflow on encoder-stream sink rolls back both sinks and leaves encoder state untouched.
-        let (mut big_out, mut tiny_enc) = ([0u8; 256], [0u8; 4]);
-        let (mut out_sink, mut enc_sink) = (SliceSink::new(&mut big_out), SliceSink::new(&mut tiny_enc));
-        out_sink.push_byte(0xCC).unwrap();
-        enc_sink.push_byte(0xDD).unwrap();
-        assert_eq!(c.send_headers_into_sinks(0, &hdrs, &mut out_sink, Some(&mut enc_sink)), Err(H3Error::BufferTooSmall));
-        assert_eq!((out_sink.as_slice(), enc_sink.as_slice(), c.encoder().dynamic_table().insert_count()), (&[0xCC][..], &[0xDD][..], ic_before));
-
-        // 3. Full roundtrip with SliceSink for both out and encoder_stream_out.
+        for (out_cap, enc_cap, b1, b2) in [(4usize, 256usize, 0xAAu8, 0xBBu8), (256, 4, 0xCC, 0xDD)] {
+            let (mut ob, mut eb) = (vec![0u8; out_cap], vec![0u8; enc_cap]);
+            let (mut os, mut es) = (SliceSink::new(&mut ob), SliceSink::new(&mut eb));
+            os.push_byte(b1).unwrap();
+            es.push_byte(b2).unwrap();
+            assert_eq!(c.send_headers_into_sinks(0, &hdrs, &mut os, Some(&mut es)), Err(H3Error::BufferTooSmall));
+            assert_eq!((os.as_slice(), es.as_slice(), c.encoder().dynamic_table().insert_count()), (&[b1][..], &[b2][..], ic_before));
+        }
         let (mut out_buf, mut enc_buf) = ([0u8; 256], [0u8; 256]);
-        let (mut out_sink, mut enc_sink) = (SliceSink::new(&mut out_buf), SliceSink::new(&mut enc_buf));
-        let n = c.send_headers_into_sinks(0, &hdrs, &mut out_sink, Some(&mut enc_sink)).unwrap();
-        assert_eq!(n, out_sink.as_slice().len());
-        if !enc_sink.as_slice().is_empty() {
-            s.feed_qpack_encoder_stream(enc_sink.as_slice()).unwrap();
+        let (mut os, mut es) = (SliceSink::new(&mut out_buf), SliceSink::new(&mut enc_buf));
+        assert_eq!(c.send_headers_into_sinks(0, &hdrs, &mut os, Some(&mut es)).unwrap(), os.as_slice().len());
+        if !es.as_slice().is_empty() {
+            s.feed_qpack_encoder_stream(es.as_slice()).unwrap();
         }
-        assert!(matches!(s.feed_request_frame(0, out_sink.as_slice(), false).unwrap().0, H3Event::RequestHeaders { stream_id: 0, .. }));
-
-        // 4. Trailers via send_trailers_into_sinks with overflow rollback + success roundtrip.
-        let trl: &[(&[u8], &[u8])] = &[(b"x-checksum", b"sha256-abcdef0123456789")];
-        let ic_trl = c.encoder().dynamic_table().insert_count();
-        let (mut tiny_out, mut enc_buf2) = ([0u8; 2], [0u8; 128]);
-        let (mut out_sink, mut enc_sink) = (SliceSink::new(&mut tiny_out), SliceSink::new(&mut enc_buf2));
-        assert_eq!(c.send_trailers_into_sinks(0, trl, &mut out_sink, Some(&mut enc_sink)), Err(H3Error::BufferTooSmall));
-        assert_eq!((out_sink.as_slice().len(), enc_sink.as_slice().len(), c.encoder().dynamic_table().insert_count()), (0, 0, ic_trl));
-
+        assert!(matches!(s.feed_request_frame(0, os.as_slice(), false).unwrap().0, H3Event::RequestHeaders { stream_id: 0, .. }));
+        let (trl, ic_trl) = (&[(b"x-checksum".as_slice(), b"sha256-abcdef0123456789".as_slice())][..], c.encoder().dynamic_table().insert_count());
+        let (mut tiny, mut eb2) = ([0u8; 2], [0u8; 128]);
+        let (mut os, mut es) = (SliceSink::new(&mut tiny), SliceSink::new(&mut eb2));
+        assert_eq!(c.send_trailers_into_sinks(0, trl, &mut os, Some(&mut es)), Err(H3Error::BufferTooSmall));
+        assert_eq!((os.as_slice().len(), es.as_slice().len(), c.encoder().dynamic_table().insert_count()), (0, 0, ic_trl));
         let (mut trl_out, mut trl_enc) = ([0u8; 128], [0u8; 128]);
-        let (mut out_sink, mut enc_sink) = (SliceSink::new(&mut trl_out), SliceSink::new(&mut trl_enc));
-        let tn = c.send_trailers_into_sinks(0, trl, &mut out_sink, Some(&mut enc_sink)).unwrap();
-        assert_eq!(tn, out_sink.as_slice().len());
-        if !enc_sink.as_slice().is_empty() {
-            s.feed_qpack_encoder_stream(enc_sink.as_slice()).unwrap();
+        let (mut os, mut es) = (SliceSink::new(&mut trl_out), SliceSink::new(&mut trl_enc));
+        assert_eq!(c.send_trailers_into_sinks(0, trl, &mut os, Some(&mut es)).unwrap(), os.as_slice().len());
+        if !es.as_slice().is_empty() {
+            s.feed_qpack_encoder_stream(es.as_slice()).unwrap();
         }
-        assert!(matches!(s.feed_request_frame(0, out_sink.as_slice(), true).unwrap().0, H3Event::Trailers { stream_id: 0 }));
+        assert!(matches!(s.feed_request_frame(0, os.as_slice(), true).unwrap().0, H3Event::Trailers { stream_id: 0 }));
         assert!(s.header_scratch().iter().any(|(k, v)| k == b"x-checksum" && v == b"sha256-abcdef0123456789"));
     }
 
@@ -3595,37 +3578,20 @@ mod api_parity {
     #[test]
     fn response_priority_header_parsed_on_client_and_push_responses_without_fin_leak() {
         let mut sc = QpackScratch::new();
-        sc.push(b":status", b"200");
-        sc.push(b"priority", b"u=1, i");
-        let (head, prio) = marbhttp_h3::validate_h3_response_with_priority(&sc, &SecureConfig::new()).unwrap();
-        assert_eq!((head.status, prio), (200, Some(H3Priority { urgency: 1, incremental: true })));
-
-        // Malformed Priority header must be ignored per RFC 9218 §4/§8.
-        sc.clear();
-        sc.push(b":status", b"200");
-        sc.push(b"priority", b"u=99, ???invalid");
-        let (head_bad, prio_bad) = marbhttp_h3::validate_h3_response_with_priority(&sc, &SecureConfig::new()).unwrap();
-        assert_eq!((head_bad.status, prio_bad), (200, None));
-
-        // Client response with Priority header records override when fin == false and does not leak when fin == true.
-        let (mut cli, mut srv) = exchange_ctrl(H3Config::new());
-        let mut wire = Vec::new();
-        srv.encode_headers(0, &[(b":status", b"200"), (b"priority", b"u=1, i")], &mut wire, None).unwrap();
-        assert!(matches!(cli.feed_response_frame(0, &wire, false).unwrap().0, H3Event::Response { stream_id: 0, fin: false, .. }));
-        assert_eq!(cli.stream_priority(0), H3Priority { urgency: 1, incremental: true });
-
-        wire.clear();
-        srv.encode_headers(4, &[(b":status", b"200"), (b"priority", b"u=0, i")], &mut wire, None).unwrap();
-        assert!(matches!(cli.feed_response_frame(4, &wire, true).unwrap().0, H3Event::Response { stream_id: 4, fin: true, .. }));
-        assert_eq!(cli.stream_priority(4), H3Priority::DEFAULT);
-
-        // Malformed Priority on response does not reject response and leaves default priority.
-        wire.clear();
-        srv.encode_headers(8, &[(b":status", b"200"), (b"priority", b"u=invalid")], &mut wire, None).unwrap();
-        assert!(matches!(cli.feed_response_frame(8, &wire, false).unwrap().0, H3Event::Response { stream_id: 8, fin: false, .. }));
-        assert_eq!(cli.stream_priority(8), H3Priority::DEFAULT);
-
-        // Push response with Priority header updates push_priority when !fin and does not leak when fin == true.
+        for (val, exp) in [(b"u=1, i".as_slice(), Some(H3Priority { urgency: 1, incremental: true })), (b"u=99, ???invalid", None)] {
+            sc.clear();
+            sc.push(b":status", b"200");
+            sc.push(b"priority", val);
+            let (head, prio) = marbhttp_h3::validate_h3_response_with_priority(&sc, &SecureConfig::new()).unwrap();
+            assert_eq!((head.status, prio), (200, exp));
+        }
+        let ((mut cli, mut srv), mut wire) = (exchange_ctrl(H3Config::new()), Vec::new());
+        for (sid, val, fin, exp) in [(0u64, b"u=1, i".as_slice(), false, H3Priority { urgency: 1, incremental: true }), (4, b"u=0, i", true, H3Priority::DEFAULT), (8, b"u=invalid", false, H3Priority::DEFAULT)] {
+            wire.clear();
+            srv.encode_headers(sid, &[(b":status", b"200"), (b"priority", val)], &mut wire, None).unwrap();
+            assert!(matches!(cli.feed_response_frame(sid, &wire, fin).unwrap().0, H3Event::Response { stream_id, fin: f, .. } if stream_id == sid && f == fin));
+            assert_eq!(cli.stream_priority(sid), exp);
+        }
         let mut mp = Vec::new();
         cli.encode_max_push_id(8, &mut mp).unwrap();
         srv.feed_control_frame(&mp).unwrap();
@@ -3638,8 +3604,7 @@ mod api_parity {
             wire.clear();
             srv.encode_push_headers(uni_sid, &[(b":status", b"200"), (b"priority", b"u=2, i")], &mut wire, None).unwrap();
             assert!(matches!(cli.feed_push_frame(uni_sid, &wire, fin).unwrap().0, H3Event::PushHeaders { push_id: pid, .. } if pid == push_id));
-            let expected = if fin { H3Priority::DEFAULT } else { H3Priority { urgency: 2, incremental: true } };
-            assert_eq!(cli.push_priority(push_id), expected);
+            assert_eq!(cli.push_priority(push_id), if fin { H3Priority::DEFAULT } else { H3Priority { urgency: 2, incremental: true } });
         }
     }
 

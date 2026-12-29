@@ -1637,103 +1637,68 @@ fn unified_transport_driver_state_priority_update_and_lazy_boxed_encoder() {
 #[test]
 fn encode_header_map_slow_over_32_headers_static_and_dynamic_roundtrip() {
     use marbhttp_header_secure::RequestHead;
-
     let long_upper = format!("X-Long-Custom-{}", "A".repeat(260));
     let long_lower = long_upper.to_ascii_lowercase();
     let mut head = RequestHead::new(b"GET", b"/wide-map").unwrap();
     head.headers_mut().append_sensitive(b"Authorization", b"Bearer secret-token").unwrap();
     head.headers_mut().append(long_upper.as_bytes(), b"long-val").unwrap();
     for i in 0..36usize {
-        let name = format!("X-Custom-Hdr-{i:02}");
-        let val = format!("val-{i:02}");
-        head.headers_mut().append(name.as_bytes(), val.as_bytes()).unwrap();
+        head.headers_mut().append(format!("X-Custom-Hdr-{i:02}").as_bytes(), format!("val-{i:02}").as_bytes()).unwrap();
     }
-
-    // 1. Static-only path (zero Vec<entries>/Vec<modes> allocation).
     let wide_sec = marbhttp_header_secure::SecureConfig::new().with_require_authority_or_host(true).with_max_name(512);
-    let mut cli_static = H3Connection::new_client_with_seed_established(H3Config::new().with_header_security(wide_sec), 0x10);
-    let mut srv_static = H3Connection::with_seed_established(H3Config::new().with_header_security(wide_sec), 0x20);
-    let mut wire = Vec::new();
-    cli_static.encode_request_head(0, &head, b"https", Some(b"wide.example"), &mut wire, None).unwrap();
-    let (ev, _) = srv_static.feed_request_frame(0, &wire, true).unwrap();
-    assert!(matches!(ev, H3Event::RequestHeaders { stream_id: 0, fin: true, .. }));
-    let decoded: Vec<(Vec<u8>, Vec<u8>)> = srv_static.header_scratch().iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
+    let (mut cli_s, mut srv_s, mut wire) =
+        (H3Connection::new_client_with_seed_established(H3Config::new().with_header_security(wide_sec), 0x10), H3Connection::with_seed_established(H3Config::new().with_header_security(wide_sec), 0x20), Vec::new());
+    cli_s.encode_request_head(0, &head, b"https", Some(b"wide.example"), &mut wire, None).unwrap();
+    assert!(matches!(srv_s.feed_request_frame(0, &wire, true).unwrap().0, H3Event::RequestHeaders { stream_id: 0, fin: true, .. }));
+    let decoded: Vec<(Vec<u8>, Vec<u8>)> = srv_s.header_scratch().iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
     assert_eq!(decoded.len(), 4 + 38);
-    assert!(decoded.iter().any(|(k, v)| k == b"authorization" && v == b"Bearer secret-token"));
-    assert!(decoded.iter().any(|(k, v)| k == long_lower.as_bytes() && v == b"long-val"));
-    assert!(decoded.iter().any(|(k, v)| k == b"x-custom-hdr-35" && v == b"val-35"));
-
-    // 2. Dynamic QPACK path (peer advertises dynamic table capacity + blocked streams).
-    let mut cli_dyn = H3Connection::new_client_with_seed_established(H3Config::new().with_header_security(wide_sec).with_qpack_max_table_capacity(4096), 0x30);
-    let mut srv_dyn = H3Connection::with_seed_established(H3Config::new().with_header_security(wide_sec).with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(16), 0x40);
-    let srv_settings = mk_settings(&[setting(H3SettingId::QpackMaxTableCapacity, 4096), setting(H3SettingId::QpackBlockedStreams, 16)]);
-    cli_dyn.feed_control_frame(&srv_settings).unwrap();
-    let (mut wire_dyn, mut enc_stream) = (Vec::new(), Vec::new());
-    cli_dyn.encode_request_head(0, &head, b"https", Some(b"wide.example"), &mut wire_dyn, Some(&mut enc_stream)).unwrap();
-    if !enc_stream.is_empty() {
-        srv_dyn.feed_qpack_encoder_stream(&enc_stream).unwrap();
+    for (k, v) in [(b"authorization".as_slice(), b"Bearer secret-token".as_slice()), (long_lower.as_bytes(), b"long-val"), (b"x-custom-hdr-35", b"val-35")] {
+        assert!(decoded.iter().any(|(dk, dv)| dk == k && dv == v));
     }
-    let (ev, _) = srv_dyn.feed_request_frame(0, &wire_dyn, true).unwrap();
-    assert!(matches!(ev, H3Event::RequestHeaders { stream_id: 0, fin: true, .. }));
-    let decoded_dyn: Vec<(Vec<u8>, Vec<u8>)> = srv_dyn.header_scratch().iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
-    assert_eq!(decoded_dyn, decoded);
-    // Sensitive header must never be inserted into the dynamic table.
-    let dt = cli_dyn.encoder().dynamic_table();
-    for abs in dt.dropped_count()..dt.insert_count() {
-        assert_ne!(dt.get_absolute(abs).map(|(n, _)| n), Some(b"authorization".as_slice()));
+    let (mut cli_d, mut srv_d) = (
+        H3Connection::new_client_with_seed_established(H3Config::new().with_header_security(wide_sec).with_qpack_max_table_capacity(4096), 0x30),
+        H3Connection::with_seed_established(H3Config::new().with_header_security(wide_sec).with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(16), 0x40),
+    );
+    cli_d.feed_control_frame(&mk_settings(&[setting(H3SettingId::QpackMaxTableCapacity, 4096), setting(H3SettingId::QpackBlockedStreams, 16)])).unwrap();
+    let (mut wire_d, mut enc_s) = (Vec::new(), Vec::new());
+    cli_d.encode_request_head(0, &head, b"https", Some(b"wide.example"), &mut wire_d, Some(&mut enc_s)).unwrap();
+    if !enc_s.is_empty() {
+        srv_d.feed_qpack_encoder_stream(&enc_s).unwrap();
     }
+    assert!(matches!(srv_d.feed_request_frame(0, &wire_d, true).unwrap().0, H3Event::RequestHeaders { stream_id: 0, fin: true, .. }));
+    assert_eq!(srv_d.header_scratch().iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect::<Vec<_>>(), decoded);
+    let dt = cli_d.encoder().dynamic_table();
+    assert!((dt.dropped_count()..dt.insert_count()).all(|abs| dt.get_absolute(abs).map(|(n, _)| n) != Some(b"authorization".as_slice())));
 }
 
 #[test]
 fn fused_validate_h3_response_with_priority_edge_cases() {
     use marbhttp_h3::{validate_h3_response_with_priority, QpackDecoder, QpackEncoder, QpackScratch};
     use marbhttp_header_secure::{SecureConfig, SecureError};
-
-    let decode_into = |hdrs: &[(&[u8], &[u8])]| -> QpackScratch {
-        let mut enc = QpackEncoder::new(0, true);
-        let mut dec = QpackDecoder::new(0, 0);
-        let mut wire = Vec::new();
-        let mut sc = QpackScratch::new();
+    let (cfg, decode_into) = (SecureConfig::new(), |hdrs: &[(&[u8], &[u8])]| {
+        let (mut enc, mut dec, mut wire, mut sc) = (QpackEncoder::new(0, true), QpackDecoder::new(0, 0), Vec::new(), QpackScratch::new());
         enc.encode_field_section(hdrs, &mut wire, None);
         dec.decode_field_section(&wire, &mut sc, 65_536).unwrap();
         sc
-    };
-    let cfg = SecureConfig::new();
-
-    // Valid priority header captured in single pass.
-    let sc = decode_into(&[(b":status", b"200"), (b"priority", b"u=1, i"), (b"content-length", b"42")]);
-    let (head, prio) = validate_h3_response_with_priority(&sc, &cfg).unwrap();
-    assert_eq!((head.status, head.content_length, prio), (200, Some(42), Some(H3Priority::new(1, true))));
-
-    // Malformed priority header ignored per RFC 9218.
-    let sc = decode_into(&[(b":status", b"200"), (b"priority", b"u=99, ???")]);
-    let (head, prio) = validate_h3_response_with_priority(&sc, &cfg).unwrap();
-    assert_eq!((head.status, prio), (200, None));
-
-    // Missing priority header.
-    let sc = decode_into(&[(b":status", b"200"), (b"x-ok", b"1")]);
-    let (head, prio) = validate_h3_response_with_priority(&sc, &cfg).unwrap();
-    assert_eq!((head.status, prio), (200, None));
-
-    // Multiple priority headers: first valid value captured.
-    let sc = decode_into(&[(b":status", b"200"), (b"priority", b"u=2"), (b"priority", b"u=6, i")]);
-    let (_, prio) = validate_h3_response_with_priority(&sc, &cfg).unwrap();
-    assert_eq!(prio, Some(H3Priority::new(2, false)));
-
-    // 204 and 1xx reject content-length.
-    let sc = decode_into(&[(b":status", b"204"), (b"content-length", b"0")]);
-    assert_eq!(validate_h3_response_with_priority(&sc, &cfg), Err(H3Error::HeaderSecurity(SecureError::UnexpectedBody)));
-    let sc = decode_into(&[(b":status", b"100"), (b"content-length", b"5")]);
-    assert_eq!(validate_h3_response_with_priority(&sc, &cfg), Err(H3Error::HeaderSecurity(SecureError::UnexpectedBody)));
-
-    // Forbidden header rejected.
-    let sc = decode_into(&[(b":status", b"200"), (b"connection", b"keep-alive")]);
-    assert_eq!(validate_h3_response_with_priority(&sc, &cfg), Err(H3Error::ForbiddenHeader));
-
-    // Invalid / missing :status rejected.
-    for bad in [&[(b":status".as_slice(), b"101".as_slice())][..], &[(b":status", b"abc")], &[(b"x-no-status", b"1")]] {
-        let sc = decode_into(bad);
-        assert_eq!(validate_h3_response_with_priority(&sc, &cfg), Err(H3Error::InvalidPseudoHeader));
+    });
+    for (hdrs, exp_cl, exp_prio) in [
+        (&[(b":status".as_slice(), b"200".as_slice()), (b"priority", b"u=1, i"), (b"content-length", b"42")][..], Some(42), Some(H3Priority::new(1, true))),
+        (&[(b":status", b"200"), (b"priority", b"u=99, ???")], None, None),
+        (&[(b":status", b"200"), (b"x-ok", b"1")], None, None),
+        (&[(b":status", b"200"), (b"priority", b"u=2"), (b"priority", b"u=6, i")], None, Some(H3Priority::new(2, false))),
+    ] {
+        let (head, prio) = validate_h3_response_with_priority(&decode_into(hdrs), &cfg).unwrap();
+        assert_eq!((head.status, head.content_length, prio), (200, exp_cl, exp_prio));
+    }
+    for (hdrs, exp_err) in [
+        (&[(b":status".as_slice(), b"204".as_slice()), (b"content-length", b"0")][..], H3Error::HeaderSecurity(SecureError::UnexpectedBody)),
+        (&[(b":status", b"100"), (b"content-length", b"5")], H3Error::HeaderSecurity(SecureError::UnexpectedBody)),
+        (&[(b":status", b"200"), (b"connection", b"keep-alive")], H3Error::ForbiddenHeader),
+        (&[(b":status", b"101")], H3Error::InvalidPseudoHeader),
+        (&[(b":status", b"abc")], H3Error::InvalidPseudoHeader),
+        (&[(b"x-no-status", b"1")], H3Error::InvalidPseudoHeader),
+    ] {
+        assert_eq!(validate_h3_response_with_priority(&decode_into(hdrs), &cfg), Err(exp_err));
     }
 }
 
@@ -2066,6 +2031,10 @@ mod quinn_proto_integration {
         fn poll_c(&mut self, cdrv: &mut H3TransportDriver, f: impl FnMut(H3Event<'_>, &H3Connection)) {
             QuinnProtoTransport::new(&mut self.c_conn, self.now).poll_events(cdrv, f).unwrap();
         }
+        fn assert_closed(drv: &H3TransportDriver, code: u64, is_app: bool) {
+            let lc = drv.connection().lifecycle();
+            assert_eq!((lc.is_closed(), lc.close_error_code(), lc.close_is_application()), (true, Some(code), Some(is_app)));
+        }
     }
 
     #[test]
@@ -2073,21 +2042,16 @@ mod quinn_proto_integration {
         let (mut p, mut cdrv, mut sdrv) = QuinnPair::established(H3Config::new().with_enable_h3_datagram(true));
         let sc = p.s_conn.as_ref().expect("server accepted connection");
         assert!(!p.c_conn.is_closed() && !sc.is_closed() && !p.c_conn.is_handshaking() && !sc.is_handshaking());
-
-        for (is_cli, check_dg) in [(true, true), (false, false)] {
+        for is_cli in [true, false] {
             let (conn, drv) = if is_cli { (&mut p.c_conn, &mut cdrv) } else { (p.s_conn.as_mut().unwrap(), &mut sdrv) };
             let mut tr = QuinnProtoTransport::new(conn, p.now);
             let ctrl = tr.open_stream(Dir::Uni).unwrap();
             drv.open_local_control_stream(&mut tr, ctrl).unwrap();
-            if check_dg {
-                assert!(tr.max_datagram_size().is_some());
-            }
+            assert!(!is_cli || tr.max_datagram_size().is_some());
         }
         p.pump();
         p.poll_s(&mut sdrv, |_, _| {});
         p.poll_c(&mut cdrv, |_, _| {});
-
-        // Client sends HTTP/3 POST + body on bidi stream 0 and an HTTP/3 DATAGRAM.
         let req_sid = {
             let mut ctr = QuinnProtoTransport::new(&mut p.c_conn, p.now);
             let sid = ctr.open_stream(Dir::Bi).unwrap();
@@ -2096,17 +2060,12 @@ mod quinn_proto_integration {
             sid
         };
         p.pump();
-
         let (mut got_path, mut got_body, mut got_dg) = (Vec::new(), Vec::new(), Vec::new());
         {
             let mut str_tr = QuinnProtoTransport::new(p.s_conn.as_mut().unwrap(), p.now);
             str_tr
                 .poll_events(&mut sdrv, |ev, conn| match ev {
-                    H3Event::RequestHeaders { head, .. } => {
-                        if let Some(path) = head.path(conn.header_scratch()) {
-                            got_path = path.to_vec();
-                        }
-                    }
+                    H3Event::RequestHeaders { head, .. } => got_path = head.path(conn.header_scratch()).unwrap_or(&[]).to_vec(),
                     H3Event::Data { data, .. } => got_body.extend_from_slice(data),
                     H3Event::Datagram { stream_id, payload } if stream_id == req_sid => got_dg.extend_from_slice(payload),
                     _ => {}
@@ -2116,7 +2075,6 @@ mod quinn_proto_integration {
             sdrv.send_response(&mut str_tr, req_sid, &[(b":status", b"200")], Some(b"ok-from-quinn"), true).unwrap();
         }
         p.pump();
-
         let (mut got_status, mut got_resp_body) = (0u16, Vec::new());
         {
             let mut ctr = QuinnProtoTransport::with_seed(&mut p.c_conn, p.now, 0x1234_5678_9abc_def0);
@@ -2128,18 +2086,14 @@ mod quinn_proto_integration {
             .unwrap();
             assert_eq!((got_status, got_resp_body.as_slice()), (200, b"ok-from-quinn".as_slice()));
             assert!(ctr.is_stream_error(&QuinnProtoError::Stopped(0)) && ctr.is_stream_error(&QuinnProtoError::ClosedStream) && !ctr.is_stream_error(&QuinnProtoError::InvalidVarInt));
-            assert_eq!(QuinnProtoError::ClosedStream, QuinnProtoError::ClosedStream);
-            assert!(!format!("{}", QuinnProtoError::ClosedStream).is_empty());
+            assert!(QuinnProtoError::ClosedStream == QuinnProtoError::ClosedStream && !format!("{}", QuinnProtoError::ClosedStream).is_empty());
             p.now += Duration::from_millis(5);
             ctr.set_now(p.now);
             ctr.close_connection(H3ErrorCode::NoError, b"done").unwrap();
         }
         p.pump();
         p.poll_s(&mut sdrv, |_, _| {});
-        assert_eq!(
-            (sdrv.connection().lifecycle().is_closed(), sdrv.connection().lifecycle().close_error_code(), sdrv.connection().lifecycle().close_is_application()),
-            (true, Some(H3ErrorCode::NoError.as_u64()), Some(true))
-        );
+        QuinnPair::assert_closed(&sdrv, H3ErrorCode::NoError.as_u64(), true);
     }
 
     #[test]
@@ -2148,8 +2102,7 @@ mod quinn_proto_integration {
             let crypto = NoopCrypto { alpn: bad_alpn, ..NoopCrypto::default() };
             let mut p = QuinnPair::new(crypto.clone(), crypto);
             p.pump();
-            let mut sdrv = H3TransportDriver::new(H3Connection::new(H3Config::new()));
-            let mut cdrv = H3TransportDriver::new(H3Connection::new_client(H3Config::new()));
+            let (mut sdrv, mut cdrv) = (H3TransportDriver::new(H3Connection::new(H3Config::new())), H3TransportDriver::new(H3Connection::new_client(H3Config::new())));
             assert_eq!(QuinnProtoTransport::new(p.s_conn.as_mut().expect("server accepted"), p.now).sync_lifecycle(&mut sdrv), Err(H3Error::InvalidAlpn));
             assert_eq!(QuinnProtoTransport::new(&mut p.c_conn, p.now).sync_lifecycle(&mut cdrv), Err(H3Error::InvalidAlpn));
         }
@@ -2157,25 +2110,17 @@ mod quinn_proto_integration {
 
     #[test]
     fn quinn_proto_propagates_peer_application_and_transport_close_codes() {
-        // 1. Peer application close code propagation (H3_EXCESSIVE_LOAD).
         let (mut p, _, mut sdrv) = QuinnPair::established(H3Config::new());
         QuinnProtoTransport::new(&mut p.c_conn, p.now).close_connection(H3ErrorCode::ExcessiveLoad, b"busy").unwrap();
         p.pump();
         p.poll_s(&mut sdrv, |_, _| {});
-        assert_eq!(
-            (sdrv.connection().lifecycle().is_closed(), sdrv.connection().lifecycle().close_error_code(), sdrv.connection().lifecycle().close_is_application()),
-            (true, Some(H3ErrorCode::ExcessiveLoad.as_u64()), Some(true))
-        );
+        QuinnPair::assert_closed(&sdrv, H3ErrorCode::ExcessiveLoad.as_u64(), true);
 
-        // 2. Peer transport close code propagation (PROTOCOL_VIOLATION during handshake).
         let mut p2 = QuinnPair::new(NoopCrypto::default(), NoopCrypto { fail_server_hs_transport: true, ..NoopCrypto::default() });
         p2.pump();
         let mut cdrv2 = H3TransportDriver::new(H3Connection::new_client(H3Config::new()));
         p2.poll_c(&mut cdrv2, |_, _| {});
-        assert_eq!(
-            (cdrv2.connection().lifecycle().is_closed(), cdrv2.connection().lifecycle().close_error_code(), cdrv2.connection().lifecycle().close_is_application()),
-            (true, Some(u64::from(TransportErrorCode::PROTOCOL_VIOLATION)), Some(false))
-        );
+        QuinnPair::assert_closed(&cdrv2, u64::from(TransportErrorCode::PROTOCOL_VIOLATION), false);
     }
 
     #[test]
