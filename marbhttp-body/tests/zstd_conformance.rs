@@ -33,61 +33,79 @@ mod alloc_zstd_tests {
 
     // Reference XXH64 (seed = 0) for constructing RFC 8878 checksummed test frames.
     fn xxh64_u32(data: &[u8]) -> u32 {
-        const P1: u64 = 0x9E37_79B1_85EB_CA87;
-        const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
-        const P3: u64 = 0x1656_67B1_9E37_79F9;
-        const P4: u64 = 0x85EB_CA77_C2B2_AE63;
-        const P5: u64 = 0x27D4_EB2F_1656_67C5;
-        let round = |acc: u64, x: u64| acc.wrapping_add(x.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
-        let merge = |acc: u64, v: u64| (acc ^ round(0, v)).wrapping_mul(P1).wrapping_add(P4);
-
-        let mut h = if data.len() >= 32 {
-            let (mut v1, mut v2, mut v3, mut v4) = (P1.wrapping_add(P2), P2, 0u64, 0u64.wrapping_sub(P1));
-            let mut p = 0;
-            while p + 32 <= data.len() {
-                v1 = round(v1, u64::from_le_bytes(data[p..p + 8].try_into().unwrap()));
-                v2 = round(v2, u64::from_le_bytes(data[p + 8..p + 16].try_into().unwrap()));
-                v3 = round(v3, u64::from_le_bytes(data[p + 16..p + 24].try_into().unwrap()));
-                v4 = round(v4, u64::from_le_bytes(data[p + 24..p + 32].try_into().unwrap()));
-                p += 32;
+        const P: [u64; 5] = [0x9E37_79B1_85EB_CA87, 0xC2B2_AE3D_27D4_EB4F, 0x1656_67B1_9E37_79F9, 0x85EB_CA77_C2B2_AE63, 0x27D4_EB2F_1656_67C5];
+        let round = |acc: u64, x: u64| acc.wrapping_add(x.wrapping_mul(P[1])).rotate_left(31).wrapping_mul(P[0]);
+        let merge = |acc: u64, v: u64| (acc ^ round(0, v)).wrapping_mul(P[0]).wrapping_add(P[3]);
+        let (stripes, mut rem) = data.as_chunks::<32>();
+        let mut h = if !stripes.is_empty() {
+            let mut v = [P[0].wrapping_add(P[1]), P[1], 0u64, 0u64.wrapping_sub(P[0])];
+            for s in stripes {
+                for (lane, ch) in v.iter_mut().zip(s.as_chunks::<8>().0) {
+                    *lane = round(*lane, u64::from_le_bytes(*ch));
+                }
             }
-            let mut acc = v1.rotate_left(1).wrapping_add(v2.rotate_left(7)).wrapping_add(v3.rotate_left(12)).wrapping_add(v4.rotate_left(18));
-            acc = merge(acc, v1);
-            acc = merge(acc, v2);
-            acc = merge(acc, v3);
-            merge(acc, v4)
+            let acc = v[0].rotate_left(1).wrapping_add(v[1].rotate_left(7)).wrapping_add(v[2].rotate_left(12)).wrapping_add(v[3].rotate_left(18));
+            v.into_iter().fold(acc, merge)
         } else {
-            P5
+            P[4]
         };
         h = h.wrapping_add(data.len() as u64);
-        let mut p = (data.len() / 32) * 32;
-        while p + 8 <= data.len() {
-            h ^= round(0, u64::from_le_bytes(data[p..p + 8].try_into().unwrap()));
-            h = h.rotate_left(27).wrapping_mul(P1).wrapping_add(P4);
-            p += 8;
+        while let Some((ch, rest)) = rem.split_first_chunk::<8>() {
+            h = (h ^ round(0, u64::from_le_bytes(*ch))).rotate_left(27).wrapping_mul(P[0]).wrapping_add(P[3]);
+            rem = rest;
         }
-        if p + 4 <= data.len() {
-            h ^= u64::from(u32::from_le_bytes(data[p..p + 4].try_into().unwrap())).wrapping_mul(P1);
-            h = h.rotate_left(23).wrapping_mul(P2).wrapping_add(P3);
-            p += 4;
+        if let Some((ch, rest)) = rem.split_first_chunk::<4>() {
+            h = (h ^ u64::from(u32::from_le_bytes(*ch)).wrapping_mul(P[0])).rotate_left(23).wrapping_mul(P[1]).wrapping_add(P[2]);
+            rem = rest;
         }
-        while p < data.len() {
-            h ^= u64::from(data[p]).wrapping_mul(P5);
-            h = h.rotate_left(11).wrapping_mul(P1);
-            p += 1;
+        for &b in rem {
+            h = (h ^ u64::from(b).wrapping_mul(P[4])).rotate_left(11).wrapping_mul(P[0]);
         }
-        h ^= h >> 33;
-        h = h.wrapping_mul(P2);
-        h ^= h >> 29;
-        h = h.wrapping_mul(P3);
-        h ^= h >> 32;
-        h as u32
+        h = ((h ^ (h >> 33)).wrapping_mul(P[1]) ^ ((h ^ (h >> 33)).wrapping_mul(P[1]) >> 29)).wrapping_mul(P[2]);
+        (h ^ (h >> 32)) as u32
     }
 
     fn push_block_header(dst: &mut Vec<u8>, last: bool, block_type: u8, size: usize) {
-        let v = (u32::from(last)) | (u32::from(block_type) << 1) | ((size as u32) << 3);
-        let b = v.to_le_bytes();
-        dst.extend_from_slice(&b[..3]);
+        let v = u32::from(last) | (u32::from(block_type) << 1) | ((size as u32) << 3);
+        dst.extend_from_slice(&v.to_le_bytes()[..3]);
+    }
+
+    fn wrap_blocks(fhd: u8, hdr_extra: &[u8], blocks: &[(u8, &[u8])], checksum_of: Option<&[u8]>) -> Vec<u8> {
+        let mut frame = ZSTD_MAGIC.to_vec();
+        frame.push(fhd);
+        frame.extend_from_slice(hdr_extra);
+        for (i, &(btype, data)) in blocks.iter().enumerate() {
+            push_block_header(&mut frame, i + 1 == blocks.len(), btype, data.len());
+            frame.extend_from_slice(data);
+        }
+        if let Some(plain) = checksum_of {
+            frame.extend_from_slice(&xxh64_u32(plain).to_le_bytes());
+        }
+        frame
+    }
+
+    fn assert_decodes_both(frame: &[u8], expected: &[u8]) {
+        assert_eq!(codec_all(ZstdDecoder::new(), frame).unwrap(), expected);
+        assert_eq!(run_codec_chunked(&mut ZstdDecoder::new(), frame, 1, 1).unwrap(), expected);
+    }
+
+    fn pack_4streams(streams: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for s in &streams[..3] {
+            out.extend_from_slice(&(s.len() as u16).to_le_bytes());
+        }
+        for s in streams {
+            out.extend_from_slice(s);
+        }
+        out
+    }
+
+    fn lit_comp_block(lit_type: u32, size_fmt: u32, regen: usize, payload: &[u8]) -> Vec<u8> {
+        let lhdr: u32 = lit_type | (size_fmt << 2) | ((regen as u32) << 4) | ((payload.len() as u32) << 14);
+        let mut blk = lhdr.to_le_bytes()[..3].to_vec();
+        blk.extend_from_slice(payload);
+        blk.push(0); // 0 sequences
+        blk
     }
 
     fn frame_raw(payload: &[u8], single_segment: bool, checksum: bool, wd: u8) -> Vec<u8> {
@@ -347,21 +365,8 @@ mod alloc_zstd_tests {
         let block3 = vec![(2 << 3) | 1, b'!', 0];
 
         let expected = b"ABCDABCDABCDXXXXXXXXXXXX!!";
-        let mut frame = Vec::new();
-        frame.extend_from_slice(&ZSTD_MAGIC);
-        frame.push(0x24); // single_segment=1, checksum=1, fcs_flag=0 (1-byte fcs)
-        frame.push(expected.len() as u8);
-        push_block_header(&mut frame, false, 2, block1.len());
-        frame.extend_from_slice(&block1);
-        push_block_header(&mut frame, false, 2, block2.len());
-        frame.extend_from_slice(&block2);
-        push_block_header(&mut frame, true, 2, block3.len());
-        frame.extend_from_slice(&block3);
-        frame.extend_from_slice(&xxh64_u32(expected).to_le_bytes());
-
-        assert_eq!(codec_all(ZstdDecoder::new(), &frame).unwrap(), expected);
-        let mut dec = ZstdDecoder::new();
-        assert_eq!(run_codec_chunked(&mut dec, &frame, 1, 1).unwrap(), expected);
+        let frame = wrap_blocks(0x24, &[expected.len() as u8], &[(2, &block1), (2, &block2), (2, &block3)], Some(expected));
+        assert_decodes_both(&frame, expected);
     }
 
     #[test]
@@ -382,37 +387,21 @@ mod alloc_zstd_tests {
             hbw.push_bits(u32::from(b == b'B'), 1);
         }
         let hstream = hbw.finish();
-        let comp_len = direct_tree.len() + hstream.len();
-        let mut block1 = Vec::new();
-        // Compressed literals (2), size_format=0 (1 stream, 3-byte header): regen=8, comp=comp_len
-        let lhdr: u32 = 2 | (8 << 4) | ((comp_len as u32) << 14);
-        block1.extend_from_slice(&lhdr.to_le_bytes()[..3]);
-        block1.extend_from_slice(&direct_tree);
-        block1.extend_from_slice(&hstream);
-        block1.push(0); // 0 sequences
+        let block1 = lit_comp_block(2, 0, 8, &[direct_tree.as_slice(), &hstream].concat());
 
         // Block 2: Treeless literals (3), 4-stream (size_format=1, 3-byte header), 16 bytes "AAAABBBBAAAABBBB"
         let lit2 = b"AAAABBBBAAAABBBB";
-        let mut s_streams = Vec::new();
-        for ch in lit2.chunks(4) {
-            let mut bw = RevBitWriter::new();
-            for &b in ch {
-                bw.push_bits(u32::from(b == b'B'), 1);
-            }
-            s_streams.push(bw.finish());
-        }
-        let mut payload2 = Vec::new();
-        for s in &s_streams[..3] {
-            payload2.extend_from_slice(&(s.len() as u16).to_le_bytes());
-        }
-        for s in &s_streams {
-            payload2.extend_from_slice(s);
-        }
-        let mut block2 = Vec::new();
-        let lhdr2: u32 = 3 | (1 << 2) | ((lit2.len() as u32) << 4) | ((payload2.len() as u32) << 14);
-        block2.extend_from_slice(&lhdr2.to_le_bytes()[..3]);
-        block2.extend_from_slice(&payload2);
-        block2.push(0); // 0 sequences
+        let s_streams: Vec<Vec<u8>> = lit2
+            .chunks(4)
+            .map(|ch| {
+                let mut bw = RevBitWriter::new();
+                for &b in ch {
+                    bw.push_bits(u32::from(b == b'B'), 1);
+                }
+                bw.finish()
+            })
+            .collect();
+        let block2 = lit_comp_block(3, 1, lit2.len(), &pack_4streams(&s_streams));
 
         // Block 3: Compressed literals with FSE-compressed Huffman weights!
         // Symbols 0 and 1 both have weight 1 -> num_weights = 1 (weight[0] = 1, weight[1] reconstructed = 1).
@@ -457,34 +446,10 @@ mod alloc_zstd_tests {
             }
         }
         let hstream3 = hbw3.finish();
-        let comp3 = fse_tree.len() + hstream3.len();
-        let mut block3 = Vec::new();
-        let lhdr3: u32 = 2 | ((lit3.len() as u32) << 4) | ((comp3 as u32) << 14);
-        block3.extend_from_slice(&lhdr3.to_le_bytes()[..3]);
-        block3.extend_from_slice(&fse_tree);
-        block3.extend_from_slice(&hstream3);
-        block3.push(0);
-
-        let mut expected = Vec::new();
-        expected.extend_from_slice(b"ABBAABBA");
-        expected.extend_from_slice(lit2);
-        expected.extend_from_slice(lit3);
-
-        let mut frame = Vec::new();
-        frame.extend_from_slice(&ZSTD_MAGIC);
-        frame.push(0x04); // single_segment=0, checksum=1, fcs_flag=0
-        frame.push(0x00); // window = 1 KiB (max_block_size = 1024 >= block1.len())
-        push_block_header(&mut frame, false, 2, block1.len());
-        frame.extend_from_slice(&block1);
-        push_block_header(&mut frame, false, 2, block2.len());
-        frame.extend_from_slice(&block2);
-        push_block_header(&mut frame, true, 2, block3.len());
-        frame.extend_from_slice(&block3);
-        frame.extend_from_slice(&xxh64_u32(&expected).to_le_bytes());
-
-        assert_eq!(codec_all(ZstdDecoder::new(), &frame).unwrap(), expected);
-        let mut dec = ZstdDecoder::new();
-        assert_eq!(run_codec_chunked(&mut dec, &frame, 1, 1).unwrap(), expected);
+        let block3 = lit_comp_block(2, 0, lit3.len(), &[fse_tree.as_slice(), &hstream3].concat());
+        let expected = [b"ABBAABBA".as_slice(), lit2, lit3].concat();
+        let frame = wrap_blocks(0x04, &[0x00], &[(2, &block1), (2, &block2), (2, &block3)], Some(&expected));
+        assert_decodes_both(&frame, &expected);
     }
 
     #[test]
@@ -562,22 +527,8 @@ mod alloc_zstd_tests {
         let m7 = expected[start7..start7 + 4].to_vec();
         expected.extend_from_slice(&m7); // b7 match
 
-        let mut frame = Vec::new();
-        frame.extend_from_slice(&ZSTD_MAGIC);
-        frame.push(0x24);
-        frame.push(expected.len() as u8);
-        push_block_header(&mut frame, false, 0, 10);
-        frame.extend_from_slice(b"0123456789");
-        for blk in [&b2, &b3, &b4, &b5, &b6] {
-            push_block_header(&mut frame, false, 2, blk.len());
-            frame.extend_from_slice(blk);
-        }
-        push_block_header(&mut frame, true, 2, b7.len());
-        frame.extend_from_slice(&b7);
-        frame.extend_from_slice(&xxh64_u32(&expected).to_le_bytes());
-
-        assert_eq!(codec_all(ZstdDecoder::new(), &frame).unwrap(), expected);
-        assert_eq!(run_codec_chunked(&mut ZstdDecoder::new(), &frame, 1, 1).unwrap(), expected);
+        let frame = wrap_blocks(0x24, &[expected.len() as u8], &[(0, b"0123456789"), (2, &b2), (2, &b3), (2, &b4), (2, &b5), (2, &b6), (2, &b7)], Some(&expected));
+        assert_decodes_both(&frame, &expected);
     }
 
     #[test]
@@ -672,38 +623,16 @@ mod alloc_zstd_tests {
         blk.extend_from_slice(&bw.finish());
 
         let expected = b"ABCDABCDEFCDE!";
-        let mut frame = Vec::new();
-        frame.extend_from_slice(&ZSTD_MAGIC);
-        frame.push(0x04); // single_segment=0, checksum=1, fcs_flag=0
-        frame.push(0x00); // window = 1 KiB (max_block_size = 1024 >= blk.len())
-        push_block_header(&mut frame, true, 2, blk.len());
-        frame.extend_from_slice(&blk);
-        frame.extend_from_slice(&xxh64_u32(expected).to_le_bytes());
-
-        assert_eq!(codec_all(ZstdDecoder::new(), &frame).unwrap(), expected);
-        assert_eq!(run_codec_chunked(&mut ZstdDecoder::new(), &frame, 1, 1).unwrap(), expected);
+        let frame = wrap_blocks(0x04, &[0x00], &[(2, &blk)], Some(expected));
+        assert_decodes_both(&frame, expected);
 
         // Treeless literals without prior Huffman table -> InvalidData
-        let mut treeless_first = ZSTD_MAGIC.to_vec();
-        treeless_first.push(0x20);
-        treeless_first.push(4);
-        let lhdr: u32 = 3 | (4 << 4) | (1 << 14);
-        let mut tb = lhdr.to_le_bytes()[..3].to_vec();
-        tb.push(0x01);
-        tb.push(0);
-        push_block_header(&mut treeless_first, true, 2, tb.len());
-        treeless_first.extend_from_slice(&tb);
-        assert_eq!(codec_all(ZstdDecoder::new(), &treeless_first), Err(CodecError::InvalidData));
+        let tb = lit_comp_block(3, 0, 4, &[0x01]);
+        assert_eq!(codec_all(ZstdDecoder::new(), &wrap_blocks(0x20, &[4], &[(2, &tb)], None)), Err(CodecError::InvalidData));
 
         // Repeat sequence table without prior FSE table -> InvalidData
         for mode in [0xC0u8, 0x30, 0x0C] {
-            let mut rep_first = ZSTD_MAGIC.to_vec();
-            rep_first.push(0x20);
-            rep_first.push(4);
-            let rb = vec![0x00, 1, mode, 0x01];
-            push_block_header(&mut rep_first, true, 2, rb.len());
-            rep_first.extend_from_slice(&rb);
-            assert_eq!(codec_all(ZstdDecoder::new(), &rep_first), Err(CodecError::InvalidData));
+            assert_eq!(codec_all(ZstdDecoder::new(), &wrap_blocks(0x20, &[4], &[(2, &[0x00, 1, mode, 0x01])], None)), Err(CodecError::InvalidData));
         }
     }
 
@@ -889,12 +818,7 @@ mod alloc_zstd_tests {
         assert!(core::mem::size_of::<ZstdDecoder>() <= 64);
 
         // Compressed block with block_size > frame max_block_size must be rejected with InvalidData.
-        let mut oversized_blk = ZSTD_MAGIC.to_vec();
-        oversized_blk.push(0x20); // single_segment=1, 1-byte FCS
-        oversized_blk.push(10); // FCS = 10 -> max_block_size = 10
-        let fake_comp = [0u8; 12]; // block_size = 12 > 10
-        push_block_header(&mut oversized_blk, true, 2, fake_comp.len());
-        oversized_blk.extend_from_slice(&fake_comp);
+        let oversized_blk = wrap_blocks(0x20, &[10], &[(2, &[0u8; 12])], None);
         assert_eq!(codec_all(ZstdDecoder::new(), &oversized_blk), Err(CodecError::InvalidData));
 
         // 4-stream Huffman edge lengths (6, 7, 9, 13, 15, 32) + reuse across reset().
@@ -902,36 +826,19 @@ mod alloc_zstd_tests {
         for &n in &[6usize, 7, 9, 13, 15, 32] {
             let plain: Vec<u8> = (0..n).map(|i| (i & 3) as u8).collect();
             let q = n.div_ceil(4);
-            let mut streams = Vec::new();
-            for s in 0..4 {
-                let start = (s * q).min(n);
-                let end = if s == 3 { n } else { ((s + 1) * q).min(n) };
-                let mut bw = RevBitWriter::new();
-                for &b in &plain[start..end] {
-                    bw.push_bits(u32::from(b), 2);
-                }
-                streams.push(bw.finish());
-            }
-            let mut huff = vec![130u8, 0x22, 0x20]; // 4-sym 2-bit direct weights
-            huff.extend_from_slice(&(streams[0].len() as u16).to_le_bytes());
-            huff.extend_from_slice(&(streams[1].len() as u16).to_le_bytes());
-            huff.extend_from_slice(&(streams[2].len() as u16).to_le_bytes());
-            for st in &streams {
-                huff.extend_from_slice(st);
-            }
-            let lit_hdr = 2u32 | (1u32 << 2) | ((n as u32) << 4) | ((huff.len() as u32) << 14);
-            let mut cblk = Vec::new();
-            cblk.extend_from_slice(&lit_hdr.to_le_bytes()[..3]);
-            cblk.extend_from_slice(&huff);
-            cblk.push(0); // 0 sequences
-
-            let mut frame = ZSTD_MAGIC.to_vec();
-            frame.push(0x04); // window descriptor + checksum
-            frame.push(0x00); // window = 1024
-            push_block_header(&mut frame, true, 2, cblk.len());
-            frame.extend_from_slice(&cblk);
-            frame.extend_from_slice(&xxh64_u32(&plain).to_le_bytes());
-
+            let streams: Vec<Vec<u8>> = (0..4)
+                .map(|s| {
+                    let (start, end) = ((s * q).min(n), if s == 3 { n } else { ((s + 1) * q).min(n) });
+                    let mut bw = RevBitWriter::new();
+                    for &b in &plain[start..end] {
+                        bw.push_bits(u32::from(b), 2);
+                    }
+                    bw.finish()
+                })
+                .collect();
+            let huff = [&[130u8, 0x22, 0x20][..], &pack_4streams(&streams)].concat();
+            let cblk = lit_comp_block(2, 1, n, &huff);
+            let frame = wrap_blocks(0x04, &[0x00], &[(2, &cblk)], Some(&plain));
             reusable.reset();
             assert_eq!(run_codec_chunked(&mut reusable, &frame, 7, 5).unwrap(), plain);
         }

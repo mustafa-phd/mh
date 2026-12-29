@@ -92,18 +92,17 @@ fn parse_frame_header_bytes(fhd: u8, bytes: &[u8], max_window_bytes: usize) -> R
 #[derive(Clone, Debug)]
 struct XxHash64 {
     total_len: u64,
-    v1: u64,
-    v2: u64,
-    v3: u64,
-    v4: u64,
+    v: [u64; 4],
     mem: [u8; 32],
     mem_len: usize,
 }
 
 impl XxHash64 {
+    const INIT_V: [u64; 4] = [PRIME64_1.wrapping_add(PRIME64_2), PRIME64_2, 0, 0u64.wrapping_sub(PRIME64_1)];
+
     #[inline(always)]
     const fn new() -> Self {
-        Self { total_len: 0, v1: PRIME64_1.wrapping_add(PRIME64_2), v2: PRIME64_2, v3: 0, v4: 0u64.wrapping_sub(PRIME64_1), mem: [0u8; 32], mem_len: 0 }
+        Self { total_len: 0, v: Self::INIT_V, mem: [0u8; 32], mem_len: 0 }
     }
 
     #[inline(always)]
@@ -112,11 +111,33 @@ impl XxHash64 {
     }
 
     #[inline(always)]
-    fn consume_stripe(&mut self, stripe: &[u8; 32]) {
-        self.v1 = xxh64_round(self.v1, le_u64(stripe, 0));
-        self.v2 = xxh64_round(self.v2, le_u64(stripe, 8));
-        self.v3 = xxh64_round(self.v3, le_u64(stripe, 16));
-        self.v4 = xxh64_round(self.v4, le_u64(stripe, 24));
+    fn stripe_round(v: &mut [u64; 4], s: &[u8; 32]) {
+        v[0] = xxh64_round(v[0], le_u64(s, 0));
+        v[1] = xxh64_round(v[1], le_u64(s, 8));
+        v[2] = xxh64_round(v[2], le_u64(s, 16));
+        v[3] = xxh64_round(v[3], le_u64(s, 24));
+    }
+
+    #[inline(always)]
+    fn fold_stripes(v: &mut [u64; 4], stripes: &[[u8; 32]]) {
+        let (pairs, single) = stripes.as_chunks::<2>();
+        for [s0, s1] in pairs {
+            Self::stripe_round(v, s0);
+            Self::stripe_round(v, s1);
+        }
+        for s in single {
+            Self::stripe_round(v, s);
+        }
+    }
+
+    #[inline(always)]
+    fn fold_repeated(v: &mut [u64; 4], byte: u8, n_stripes: usize) {
+        let k_mul = u64::from_ne_bytes([byte; 8]).wrapping_mul(PRIME64_2);
+        for _ in 0..n_stripes {
+            for lane in v.iter_mut() {
+                *lane = lane.wrapping_add(k_mul).rotate_left(31).wrapping_mul(PRIME64_1);
+            }
+        }
     }
 
     #[inline(always)]
@@ -129,7 +150,7 @@ impl XxHash64 {
         }
         write(&mut self.mem[self.mem_len..32]);
         let stripe = self.mem;
-        self.consume_stripe(&stripe);
+        Self::stripe_round(&mut self.v, &stripe);
         self.mem_len = 0;
         Some(need)
     }
@@ -147,14 +168,9 @@ impl XxHash64 {
         }
         let (stripes, rem) = data.as_chunks::<32>();
         if !stripes.is_empty() {
-            let (mut v1, mut v2, mut v3, mut v4) = (self.v1, self.v2, self.v3, self.v4);
-            for stripe in stripes {
-                v1 = xxh64_round(v1, le_u64(stripe, 0));
-                v2 = xxh64_round(v2, le_u64(stripe, 8));
-                v3 = xxh64_round(v3, le_u64(stripe, 16));
-                v4 = xxh64_round(v4, le_u64(stripe, 24));
-            }
-            (self.v1, self.v2, self.v3, self.v4) = (v1, v2, v3, v4);
+            let mut v = self.v;
+            Self::fold_stripes(&mut v, stripes);
+            self.v = v;
         }
         if !rem.is_empty() {
             self.mem[..rem.len()].copy_from_slice(rem);
@@ -175,15 +191,9 @@ impl XxHash64 {
         }
         let n_stripes = count >> 5;
         if n_stripes > 0 {
-            let k_mul = u64::from_ne_bytes([byte; 8]).wrapping_mul(PRIME64_2);
-            let (mut v1, mut v2, mut v3, mut v4) = (self.v1, self.v2, self.v3, self.v4);
-            for _ in 0..n_stripes {
-                v1 = v1.wrapping_add(k_mul).rotate_left(31).wrapping_mul(PRIME64_1);
-                v2 = v2.wrapping_add(k_mul).rotate_left(31).wrapping_mul(PRIME64_1);
-                v3 = v3.wrapping_add(k_mul).rotate_left(31).wrapping_mul(PRIME64_1);
-                v4 = v4.wrapping_add(k_mul).rotate_left(31).wrapping_mul(PRIME64_1);
-            }
-            (self.v1, self.v2, self.v3, self.v4) = (v1, v2, v3, v4);
+            let mut v = self.v;
+            Self::fold_repeated(&mut v, byte, n_stripes);
+            self.v = v;
         }
         let rem = count & 31;
         if rem > 0 {
@@ -192,19 +202,18 @@ impl XxHash64 {
         }
     }
 
-    fn digest_u32(&self) -> u32 {
-        let mut h = if self.total_len >= 32 {
-            let mut acc = self.v1.rotate_left(1).wrapping_add(self.v2.rotate_left(7)).wrapping_add(self.v3.rotate_left(12)).wrapping_add(self.v4.rotate_left(18));
-            acc = xxh64_merge_round(acc, self.v1);
-            acc = xxh64_merge_round(acc, self.v2);
-            acc = xxh64_merge_round(acc, self.v3);
-            xxh64_merge_round(acc, self.v4)
-        } else {
-            PRIME64_5
-        };
-        h = h.wrapping_add(self.total_len);
+    #[inline(always)]
+    fn finalize_acc(v: [u64; 4]) -> u64 {
+        let mut acc = v[0].rotate_left(1).wrapping_add(v[1].rotate_left(7)).wrapping_add(v[2].rotate_left(12)).wrapping_add(v[3].rotate_left(18));
+        for lane in v {
+            acc = xxh64_merge_round(acc, lane);
+        }
+        acc
+    }
+
+    #[inline(always)]
+    fn finalize_tail(mut h: u64, rem: &[u8]) -> u32 {
         let mut p = 0usize;
-        let rem = &self.mem[..self.mem_len];
         while p + 8 <= rem.len() {
             h ^= xxh64_round(0, le_u64(rem, p));
             h = h.rotate_left(27).wrapping_mul(PRIME64_1).wrapping_add(PRIME64_4);
@@ -226,6 +235,38 @@ impl XxHash64 {
         h = h.wrapping_mul(PRIME64_3);
         h ^= h >> 32;
         h as u32
+    }
+
+    #[inline]
+    fn oneshot_u32(data: &[u8]) -> u32 {
+        let (stripes, rem) = data.as_chunks::<32>();
+        let h = if !stripes.is_empty() {
+            let mut v = Self::INIT_V;
+            Self::fold_stripes(&mut v, stripes);
+            Self::finalize_acc(v)
+        } else {
+            PRIME64_5
+        };
+        Self::finalize_tail(h.wrapping_add(data.len() as u64), rem)
+    }
+
+    #[inline]
+    fn oneshot_repeated_u32(byte: u8, count: usize) -> u32 {
+        let n_stripes = count >> 5;
+        let h = if n_stripes > 0 {
+            let mut v = Self::INIT_V;
+            Self::fold_repeated(&mut v, byte, n_stripes);
+            Self::finalize_acc(v)
+        } else {
+            PRIME64_5
+        };
+        let tail = [byte; 31];
+        Self::finalize_tail(h.wrapping_add(count as u64), &tail[..count & 31])
+    }
+
+    fn digest_u32(&self) -> u32 {
+        let h = if self.total_len >= 32 { Self::finalize_acc(self.v) } else { PRIME64_5 };
+        Self::finalize_tail(h.wrapping_add(self.total_len), &self.mem[..self.mem_len])
     }
 }
 
@@ -868,12 +909,16 @@ impl HuffTable {
             if !ready {
                 break;
             }
-            for k in 0..4 {
-                for j in 0..4 {
-                    let e = entries[(readers[j].bits >> shift) as usize];
-                    readers[j].consume_fast(e.num_bits);
-                    outs[j][i + k] = e.symbol;
+            for j in 0..4 {
+                let (mut b, mut nb) = (readers[j].bits, readers[j].bits_in_buf);
+                let dst = &mut outs[j][i..i + 4];
+                for slot in dst.iter_mut() {
+                    let e = entries[(b >> shift) as usize];
+                    b <<= e.num_bits;
+                    nb -= e.num_bits;
+                    *slot = e.symbol;
                 }
+                (readers[j].bits, readers[j].bits_in_buf) = (b, nb);
             }
             i += 4;
         }
@@ -1220,21 +1265,7 @@ impl ZstdInner {
     fn copy_match_direct(ring: &RingWindow, start_out: usize, op: usize, offset: usize, take: usize, output: &mut [u8]) {
         let op_rel = op - start_out;
         if offset <= op_rel {
-            let src = op - offset;
-            if offset == 1 {
-                let b = output[src];
-                output[op..op + take].fill(b);
-            } else if offset >= take {
-                output.copy_within(src..src + take, op);
-            } else {
-                output.copy_within(src..op, op);
-                let mut copied = offset;
-                while copied < take {
-                    let step = copied.min(take - copied);
-                    output.copy_within(op..op + step, op + copied);
-                    copied += step;
-                }
-            }
+            super::DeflateDecoder::copy_match_in_output(output, op, offset, take);
         } else {
             let from_ring = offset - op_rel;
             let ring_take = take.min(from_ring);
@@ -1540,22 +1571,18 @@ impl ZstdDecoder {
         if total_in != input.len() {
             return None;
         }
-        let mut h = XxHash64::new();
         if block_type == 0 {
             let src = &input[pos..pos + block_size];
             output[..block_size].copy_from_slice(src);
-            if has_checksum {
-                h.update(src);
+            if has_checksum && le_u32(input, pos + payload_in) != XxHash64::oneshot_u32(src) {
+                return Some(Err(CE::ChecksumMismatch));
             }
         } else {
             let byte = input[pos];
             output[..block_size].fill(byte);
-            if has_checksum {
-                h.update_repeated(byte, block_size);
+            if has_checksum && le_u32(input, pos + payload_in) != XxHash64::oneshot_repeated_u32(byte, block_size) {
+                return Some(Err(CE::ChecksumMismatch));
             }
-        }
-        if has_checksum && le_u32(input, pos + payload_in) != h.digest_u32() {
-            return Some(Err(CE::ChecksumMismatch));
         }
         self.state = if is_eof { ZstdState::Done } else { ZstdState::BetweenFrames };
         Some(Ok(CodecProgress { consumed: total_in, produced: block_size, finished: is_eof }))
@@ -1568,12 +1595,7 @@ impl StreamCodec for ZstdDecoder {
             return Err(e);
         }
         if matches!(self.state, ZstdState::Done) {
-            return if input.is_empty() {
-                Ok(CodecProgress { consumed: 0, produced: 0, finished: true })
-            } else {
-                self.state = ZstdState::Errored(CE::AlreadyFinished);
-                Err(CE::AlreadyFinished)
-            };
+            return super::check_done(input).inspect_err(|&e| self.state = ZstdState::Errored(e));
         }
 
         if matches!(self.state, ZstdState::FrameMagic)
@@ -1778,20 +1800,7 @@ impl StreamCodec for ZstdDecoder {
 
         self.state = state;
         self.skip_rem = skip_rem;
-        match res {
-            Ok(true) => Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: true }),
-            Ok(false) => {
-                if is_eof && in_pos == input.len() && out_pos == 0 && !output.is_empty() {
-                    self.state = ZstdState::Errored(CE::UnexpectedEof);
-                    return Err(CE::UnexpectedEof);
-                }
-                Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: false })
-            }
-            Err(e) => {
-                self.state = ZstdState::Errored(e);
-                Err(e)
-            }
-        }
+        super::inflate::finish_step(res, is_eof, in_pos, input.len(), out_pos, output.len(), |e| self.state = ZstdState::Errored(e))
     }
 
     #[inline(always)]
