@@ -780,9 +780,8 @@ pub fn encode_basic<S: ByteSink + ?Sized>(user_id: &[u8], password: &[u8], out: 
     }
     encode_basic_sink(user_id, password, &mut crate::sink::DynSinkRef(out))
 }
-#[doc = "Transactionally encodes a `Bearer` `Authorization` header value (`Bearer <token>`)."]
-#[inline]
-pub fn encode_bearer<S: ByteSink + ?Sized>(token: &[u8], out: &mut S) -> Result<usize, AuthError> {
+#[inline(never)]
+fn encode_bearer_dyn(token: &[u8], out: &mut dyn ByteSink) -> Result<usize, AuthError> {
     if !is_valid_token68(token) {
         return Err(ctl_or(token, AuthError::InvalidToken68));
     }
@@ -798,6 +797,11 @@ pub fn encode_bearer<S: ByteSink + ?Sized>(token: &[u8], out: &mut S) -> Result<
         s.try_extend_from_slice(token)?;
         Ok(())
     })
+}
+#[doc = "Transactionally encodes a `Bearer` `Authorization` header value (`Bearer <token>`)."]
+#[inline(always)]
+pub fn encode_bearer<S: ByteSink + ?Sized>(token: &[u8], out: &mut S) -> Result<usize, AuthError> {
+    encode_bearer_dyn(token, &mut crate::sink::DynSinkRef(out))
 }
 #[inline]
 fn write_challenge(scheme: AuthScheme<'_>, out: &mut dyn ByteSink, body: impl FnOnce(&mut dyn ByteSink) -> Result<(), AuthError>) -> Result<usize, AuthError> {

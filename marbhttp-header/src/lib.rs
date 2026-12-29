@@ -1814,7 +1814,7 @@ pub mod uri {
     };
     #[cfg(feature = "alloc")]
     pub use marbhttp_header_secure::uri::{form_decode_cow, normalize_path_cow, percent_decode_cow, percent_encode_cow, resolve_reference_vec};
-    use marbhttp_header_secure::{as_dyn_sink, ByteSink, SinkOverflow, SliceSink};
+    use marbhttp_header_secure::{ByteSink, SinkOverflow, SliceSink};
     crate::def_err_enum!(#[doc = "Errors returned by [`percent_decode`] and [`normalize_path`]."] pub enum PathNormError { Empty => "empty URI path", InvalidPath => "invalid URI path", InvalidPercentEncoding => "invalid percent-encoding", EmbeddedNul => "embedded NUL byte in URI path", BufferTooSmall => "output buffer too small for normalized path", PathTraversal => "URI path traversal above root", PathTooDeep => "URI path exceeds maximum normalization depth" });
     impl From<UriNormalizeError> for PathNormError {
         #[inline]
@@ -1898,22 +1898,6 @@ pub mod uri {
         }
     }
 
-    #[inline(never)]
-    fn append_query_entry_dyn(out: &mut dyn ByteSink, sep: Option<u8>, key: &[u8], value: Option<&[u8]>) -> Result<(), QueryBuildError> {
-        marbhttp_header_secure::write_atomic(out, |o| {
-            if let Some(s) = sep {
-                o.try_push(s)?;
-            }
-            marbhttp_header_secure::uri::encode_query_component(key, o)?;
-            if let Some(v) = value {
-                o.try_push(b'=')?;
-                marbhttp_header_secure::uri::encode_query_component(v, o)?;
-            }
-            Ok(())
-        })
-        .map(|_| ())
-    }
-
     /// Zero-allocation, injection-safe structured URI query string builder.
     ///
     /// Percent-encodes every key and value using [`EncodeSet::Unreserved`] so `&`, `=`, `+`, `#`,
@@ -1924,10 +1908,8 @@ pub mod uri {
     /// streaming sink encoder for RFC 3986 query strings; [`QueryBuilder`] adds optional leading
     /// `?` support and [`QueryBuildError`] ergonomics.
     pub struct QueryBuilder<'a, S: ByteSink + ?Sized> {
-        out: &'a mut S,
-        start: usize,
+        enc: marbhttp_header_secure::uri::QueryEncoder<'a, S>,
         count: usize,
-        leading_question_mark: bool,
     }
 
     impl<S: ByteSink + ?Sized> fmt::Debug for QueryBuilder<'_, S> {
@@ -1940,29 +1922,13 @@ pub mod uri {
         /// Creates a new [`QueryBuilder`] writing bare `k=v&k2=v2` query pairs into `out`.
         #[inline(always)]
         pub fn new(out: &'a mut S) -> Self {
-            let start = out.len();
-            Self { out, start, count: 0, leading_question_mark: false }
+            Self { enc: marbhttp_header_secure::uri::QueryEncoder::new(out), count: 0 }
         }
 
         /// Creates a new [`QueryBuilder`] that prefixes the first emitted entry with `?`.
         #[inline(always)]
         pub fn with_leading_question_mark(out: &'a mut S) -> Self {
-            let start = out.len();
-            Self { out, start, count: 0, leading_question_mark: true }
-        }
-
-        #[inline(always)]
-        fn append_entry(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<&mut Self, QueryBuildError> {
-            let sep = if self.count > 0 {
-                Some(b'&')
-            } else if self.leading_question_mark {
-                Some(b'?')
-            } else {
-                None
-            };
-            append_query_entry_dyn(&mut as_dyn_sink(self.out), sep, key, value)?;
-            self.count += 1;
-            Ok(self)
+            Self { enc: marbhttp_header_secure::uri::QueryEncoder::_with_leading_question_mark(out), count: 0 }
         }
 
         /// Appends a percent-encoded `key=value` pair, rejecting CR/LF/NUL/CTL bytes.
@@ -1970,7 +1936,9 @@ pub mod uri {
         /// On error, `out` is rolled back atomically to its length prior to this call.
         #[inline(always)]
         pub fn append_pair(&mut self, key: &[u8], value: &[u8]) -> Result<&mut Self, QueryBuildError> {
-            self.append_entry(key, Some(value))
+            self.enc.pair(key, value)?;
+            self.count += 1;
+            Ok(self)
         }
 
         /// Appends a percent-encoded bare `key` flag (without `=value`), rejecting CR/LF/NUL/CTL bytes.
@@ -1978,13 +1946,15 @@ pub mod uri {
         /// On error, `out` is rolled back atomically to its length prior to this call.
         #[inline(always)]
         pub fn append_flag(&mut self, key: &[u8]) -> Result<&mut Self, QueryBuildError> {
-            self.append_entry(key, None)
+            self.enc.flag(key)?;
+            self.count += 1;
+            Ok(self)
         }
 
         /// Returns the number of bytes written by this builder so far.
         #[inline(always)]
         pub fn len(&self) -> usize {
-            self.out.len() - self.start
+            self.enc.bytes_written()
         }
 
         /// Returns `true` if no query entries have been appended yet.
@@ -1996,7 +1966,7 @@ pub mod uri {
         /// Finishes building and returns the total number of bytes written to the sink.
         #[inline(always)]
         pub fn finish(self) -> usize {
-            self.out.len() - self.start
+            self.enc.bytes_written()
         }
     }
 

@@ -147,7 +147,7 @@ impl From<huffman::HuffmanError> for StringCodecError {
 impl_error_display!(StringCodecError { Incomplete => "incomplete prefixed string", IntegerOverflow => "prefixed string integer overflow", TooLarge => "prefixed string exceeds maximum length", InvalidHuffman => "invalid Huffman string encoding" });
 #[inline(never)]
 fn try_huff_stack_mid(input: &[u8], prefix_bits: u8, max_1b: usize, prefix_h: u8, out: &mut dyn ByteSink) -> Result<bool, SinkOverflow> {
-    let mut buf = [0u8; 528];
+    let mut buf = [0u8; 256];
     try_huff_buf(input, &mut buf, prefix_bits, max_1b, prefix_h, out)
 }
 #[cold]
@@ -159,7 +159,7 @@ fn encode_string_prefixed_long_huff(input: &[u8], prefix_bits: u8, h_bit_mask: u
         return Err(SinkOverflow);
     }
     let start = out.len();
-    if out.is_unbounded() && input.len() <= 504 {
+    if out.is_unbounded() && input.len() <= 240 {
         return try_huff_stack_mid(input, prefix_bits, ((1u16 << prefix_bits) - 1) as usize, first_byte_prefix | h_bit_mask, out);
     }
     if let Some(dst) = max_int_len.checked_add(max_huff).and_then(|n| out.try_claim_slice(n)) {
@@ -399,7 +399,7 @@ pub const fn fast_hash_pair(name: &[u8], value: &[u8]) -> u64 {
 }
 #[doc = "SWAR-accelerated byte-slice equality check for equal-length slices."]
 #[doc(hidden)]
-#[inline(always)]
+#[inline]
 pub fn eq_bytes_swar(a: &[u8], b: &[u8]) -> bool {
     let len = a.len();
     if len != b.len() {

@@ -142,7 +142,7 @@ impl<'a> AltSvcEntry<'a> {
     }
 
     #[inline]
-    fn write_into<S: ByteSink + ?Sized>(&self, s: &mut S) -> Result<(), AltSvcError> {
+    fn write_into(&self, s: &mut dyn ByteSink) -> Result<(), AltSvcError> {
         ensure!(is_tchar(self.protocol_id), AltSvcError::InvalidProtocol);
         if let Some(h) = self.host {
             ensure!(!h.is_empty() && crate::host_valid(h), AltSvcError::InvalidAuthority);
@@ -165,10 +165,15 @@ impl<'a> AltSvcEntry<'a> {
         Ok(())
     }
 
-    /// Transactionally encodes this single `Alt-Svc` entry into `out`.
-    #[inline]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, AltSvcError> {
+    #[inline(never)]
+    fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, AltSvcError> {
         write_atomic(out, |s| self.write_into(s))
+    }
+
+    /// Transactionally encodes this single `Alt-Svc` entry into `out`.
+    #[inline(always)]
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, AltSvcError> {
+        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
     }
 }
 
@@ -279,8 +284,8 @@ impl<'a> TypedHeader<'a> for AltSvc<'a> {
     }
 }
 
-/// Transactionally encodes a non-empty slice of [`AltSvcEntry`] items into `out`.
-pub fn encode_entries<S: ByteSink + ?Sized>(entries: &[AltSvcEntry<'_>], out: &mut S) -> Result<usize, AltSvcError> {
+#[inline(never)]
+fn encode_entries_dyn(entries: &[AltSvcEntry<'_>], out: &mut dyn ByteSink) -> Result<usize, AltSvcError> {
     ensure!(!entries.is_empty(), AltSvcError::Empty);
     write_atomic(out, |s| {
         for (idx, entry) in entries.iter().enumerate() {
@@ -291,4 +296,10 @@ pub fn encode_entries<S: ByteSink + ?Sized>(entries: &[AltSvcEntry<'_>], out: &m
         }
         Ok(())
     })
+}
+
+/// Transactionally encodes a non-empty slice of [`AltSvcEntry`] items into `out`.
+#[inline(always)]
+pub fn encode_entries<S: ByteSink + ?Sized>(entries: &[AltSvcEntry<'_>], out: &mut S) -> Result<usize, AltSvcError> {
+    encode_entries_dyn(entries, &mut crate::sink::DynSinkRef(out))
 }

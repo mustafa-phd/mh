@@ -1276,8 +1276,8 @@ pub(crate) fn write_raw_quoted<S: ByteSink + ?Sized, E: Copy + From<SinkOverflow
     walk_quoted_chunks::<false, _>(val, bad, ctl_err, syn_err, |seg| Ok(out.try_extend_from_slice(seg)?))?;
     Ok(out.try_push(b'"')?)
 }
-#[inline(always)]
-pub(crate) fn write_quoted_escaped<S: ByteSink + ?Sized, E: From<SinkOverflow>>(val: &[u8], bad: impl Fn(u8) -> bool, err: E, out: &mut S) -> Result<(), E> {
+#[inline]
+pub(crate) fn write_quoted_escaped<E: From<SinkOverflow>>(val: &[u8], bad: impl Fn(u8) -> bool, err: E, out: &mut dyn ByteSink) -> Result<(), E> {
     out.try_push(b'"')?;
     let mut i = 0usize;
     while i < val.len() {

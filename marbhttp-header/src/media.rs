@@ -378,52 +378,17 @@ impl<'a> MediaType<'a> {
     #[inline]
     fn format_noncanon_uninit(&self, dst: &mut [MaybeUninit<u8>]) -> Option<usize> {
         let mut pos = 0usize;
-        let push = |dst: &mut [MaybeUninit<u8>], pos: &mut usize, src: &[u8]| -> Option<()> {
-            let out = dst.get_mut(*pos..*pos + src.len())?;
+        self.write_params_to(false, |src| -> Result<(), ()> {
+            let out = dst.get_mut(pos..pos + src.len()).ok_or(())?;
             // SAFETY: `src` and `MaybeUninit<u8>` have identical layout; writing initialized bytes into `out`.
             unsafe {
                 core::ptr::copy_nonoverlapping(src.as_ptr(), out.as_mut_ptr().cast::<u8>(), src.len());
             }
-            *pos += src.len();
-            Some(())
-        };
-        push(dst, &mut pos, self.ty)?;
-        push(dst, &mut pos, b"/")?;
-        push(dst, &mut pos, self.subtype)?;
-        let mut rest = self.params;
-        loop {
-            let i = skip_ows_sep(rest, 0, b';');
-            if i >= rest.len() {
-                break;
-            }
-            let Some(ne) = find_byte_from_swar(rest, i, b'=') else {
-                break;
-            };
-            let vs = ne + 1;
-            if vs >= rest.len() {
-                break;
-            }
-            push(dst, &mut pos, b"; ")?;
-            push(dst, &mut pos, &rest[i..ne])?;
-            push(dst, &mut pos, b"=")?;
-            if rest[vs] == b'"' {
-                let end = scan_trusted_quoted_end(rest, vs + 1);
-                let v = &rest[vs + 1..end];
-                if !v.is_empty() && crate::simd::scan_token_end(v, 0) == v.len() {
-                    push(dst, &mut pos, v)?;
-                } else {
-                    push(dst, &mut pos, b"\"")?;
-                    push(dst, &mut pos, v)?;
-                    push(dst, &mut pos, b"\"")?;
-                }
-                rest = &rest[(end + 1).min(rest.len())..];
-            } else {
-                let end = skip_trusted_token(rest, vs);
-                push(dst, &mut pos, &rest[vs..end])?;
-                rest = &rest[end..];
-            }
-        }
-        Some(pos)
+            pos += src.len();
+            Ok(())
+        })
+        .ok()
+        .map(|()| pos)
     }
     #[inline(never)]
     fn encode_dyn(&self, out: &mut dyn crate::ByteSink) -> Result<usize, crate::SinkOverflow> {
