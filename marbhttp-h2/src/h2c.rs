@@ -543,7 +543,8 @@ pub(crate) fn copy_lower_ascii(dst: &mut [u8], src: &[u8]) {
     let ((chunks, rem), mut i) = (src.as_chunks::<8>(), 0usize);
     for ch in chunks {
         let w = u64::from_le_bytes(*ch);
-        let u = (w.wrapping_add(0x3F3F_3F3F_3F3F_3F3F) & !w.wrapping_add(0x2525_2525_2525_2525) & !w) & 0x8080_8080_8080_8080;
+        let lo = w & 0x7F7F_7F7F_7F7F_7F7F;
+        let u = (lo.wrapping_add(0x3F3F_3F3F_3F3F_3F3F) & !lo.wrapping_add(0x2525_2525_2525_2525) & !w) & 0x8080_8080_8080_8080;
         dst[i..i + 8].copy_from_slice(&(w | (u >> 2)).to_le_bytes());
         i += 8;
     }
@@ -551,6 +552,11 @@ pub(crate) fn copy_lower_ascii(dst: &mut [u8], src: &[u8]) {
         dst[i] = b.to_ascii_lowercase();
         i += 1;
     }
+}
+/// Internal test hook exposing `copy_lower_ascii` for SWAR carry regression tests.
+#[doc(hidden)]
+pub fn _copy_lower_ascii(dst: &mut [u8], src: &[u8]) {
+    copy_lower_ascii(dst, src);
 }
 #[inline]
 fn resolve_slow_path<'a>(raw_target: &'a [u8], method: &[u8], cfg: &SecureConfig) -> Result<(&'a [u8], &'a [u8]), H2Error> {
