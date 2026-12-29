@@ -5,25 +5,25 @@ mod content_negotiation {
     #[test]
     fn qvalue_exact_fixed_point_and_rejections() {
         for &(raw, exp) in &[
-            (b"0".as_slice(), 0u16),
-            (b"0.", 0),
-            (b"0.0", 0),
-            (b"0.00", 0),
-            (b"0.000", 0),
-            (b"0.001", 1),
-            (b"0.05", 50),
-            (b"0.5", 500),
-            (b"0.800", 800),
-            (b"0.95", 950),
-            (b"0.999", 999),
-            (b"1", 1000),
-            (b"1.", 1000),
-            (b"1.0", 1000),
-            (b"1.00", 1000),
-            (b"1.000", 1000),
-            (b" 0.75 ", 750),
+            ("0", 0u16),
+            ("0.", 0),
+            ("0.0", 0),
+            ("0.00", 0),
+            ("0.000", 0),
+            ("0.001", 1),
+            ("0.05", 50),
+            ("0.5", 500),
+            ("0.800", 800),
+            ("0.95", 950),
+            ("0.999", 999),
+            ("1", 1000),
+            ("1.", 1000),
+            ("1.0", 1000),
+            ("1.00", 1000),
+            ("1.000", 1000),
+            (" 0.75 ", 750),
         ] {
-            assert_eq!(parse_qvalue(raw), Some(exp), "raw={:?}", core::str::from_utf8(raw));
+            assert_eq!(parse_qvalue(raw.as_bytes()), Some(exp), "raw={raw:?}");
         }
         for bad in [b"".as_slice(), b" ", b"2", b"1.001", b"1.1", b"1.0000", b"0.0000", b"0.1234", b".5", b"-0.5", b"+0.5", b"0.5a", b"abc"] {
             assert_eq!(parse_qvalue(bad), None, "expected None for {:?}", core::str::from_utf8(bad));
@@ -88,19 +88,14 @@ mod content_negotiation {
         assert_eq!(ranges[0].params().collect::<Vec<_>>(), vec![(b"profile".as_slice(), b"a,b;c".as_slice())]);
         assert!(ranges[0].specificity() > ranges[1].specificity());
         assert_eq!(quoted.negotiate(&[b"text/html; profile=\"a,b;c\"", b"application/json"]), Some(b"text/html; profile=\"a,b;c\"".as_slice()));
-        for &(bad, err) in &[
-            (b"text".as_slice(), MediaError::InvalidAccept),
-            (b"*/json", MediaError::InvalidAccept),
-            (b"text/", MediaError::InvalidAccept),
-            (b"/html", MediaError::InvalidAccept),
-            (b"text/html;q=1.5", MediaError::InvalidWeight),
-            (b"text/html;q=0.1234", MediaError::InvalidWeight),
-            (b"text/html;q=0.5;q=0.8", MediaError::InvalidWeight),
-            (b"text/html; bad", MediaError::InvalidParameter),
-            (b"text/html extra", MediaError::InvalidAccept),
-            (b"text/html;", MediaError::InvalidParameter),
+        for (err, cases) in [
+            (MediaError::InvalidAccept, "text|*/json|text/|/html|text/html extra"),
+            (MediaError::InvalidWeight, "text/html;q=1.5|text/html;q=0.1234|text/html;q=0.5;q=0.8"),
+            (MediaError::InvalidParameter, "text/html; bad|text/html;"),
         ] {
-            assert_eq!(parse_accept(bad), Err(err), "expected error for {:?}", core::str::from_utf8(bad));
+            for bad in cases.split('|') {
+                assert_eq!(parse_accept(bad.as_bytes()), Err(err), "expected error for {bad:?}");
+            }
         }
         assert_eq!((parse_accept(b"*/json"), parse_accept(b"text/html;q=1.5")), (Err(MediaError::InvalidAccept), Err(MediaError::InvalidWeight)));
     }
@@ -130,21 +125,10 @@ mod content_negotiation {
             assert_eq!(parse_accept_language(hdr).unwrap().negotiate(off), exp);
         }
         assert_eq!(parse_accept_language(b" , ").unwrap().iter().count(), 0);
-        for &(bad, err) in &[
-            (b"123".as_slice(), MediaError::InvalidAcceptLanguage),
-            (b"en-", MediaError::InvalidAcceptLanguage),
-            (b"-en", MediaError::InvalidAcceptLanguage),
-            (b"en--US", MediaError::InvalidAcceptLanguage),
-            (b"abcdefghi", MediaError::InvalidAcceptLanguage),
-            (b"en-123456789", MediaError::InvalidAcceptLanguage),
-            (b"en_US", MediaError::InvalidAcceptLanguage),
-            (b"*-US", MediaError::InvalidAcceptLanguage),
-            (b"en;q=1.5", MediaError::InvalidWeight),
-            (b"en;q=0.1234", MediaError::InvalidWeight),
-            (b"en;level=1", MediaError::InvalidWeight),
-            (b"en fr", MediaError::InvalidAcceptLanguage),
-        ] {
-            assert_eq!(parse_accept_language(bad), Err(err), "expected error for {:?}", core::str::from_utf8(bad));
+        for (err, cases) in [(MediaError::InvalidAcceptLanguage, "123|en-|-en|en--US|abcdefghi|en-123456789|en_US|*-US|en fr"), (MediaError::InvalidWeight, "en;q=1.5|en;q=0.1234|en;level=1")] {
+            for bad in cases.split('|') {
+                assert_eq!(parse_accept_language(bad.as_bytes()), Err(err), "expected error for {bad:?}");
+            }
         }
         assert_eq!((parse_accept_language(b"en_US"), parse_accept_language(b"en;q=1.5")), (Err(MediaError::InvalidAcceptLanguage), Err(MediaError::InvalidWeight)));
     }
@@ -409,17 +393,17 @@ mod precondition_caching {
     #[test]
     fn age_parser_overflow_clamping_and_formatter() {
         for &(raw, exp) in &[
-            (b"0".as_slice(), Ok(0)),
-            (b" 12345 ", Ok(12345)),
-            (b"4294967295", Ok(u32::MAX)),
-            (b"4294967296", Ok(u32::MAX)),
-            (b"99999999999999999999999999", Ok(u32::MAX)),
-            (b"", Err(CondError::InvalidAge)),
-            (b"-1", Err(CondError::InvalidAge)),
-            (b"+5", Err(CondError::InvalidAge)),
-            (b"12s", Err(CondError::InvalidAge)),
+            ("0", Ok(0)),
+            (" 12345 ", Ok(12345)),
+            ("4294967295", Ok(u32::MAX)),
+            ("4294967296", Ok(u32::MAX)),
+            ("99999999999999999999999999", Ok(u32::MAX)),
+            ("", Err(CondError::InvalidAge)),
+            ("-1", Err(CondError::InvalidAge)),
+            ("+5", Err(CondError::InvalidAge)),
+            ("12s", Err(CondError::InvalidAge)),
         ] {
-            assert_eq!(parse_age(raw), exp);
+            assert_eq!(parse_age(raw.as_bytes()), exp);
         }
         let (mut buf, mut tiny) = ([0u8; 16], [0u8; 2]);
         for v in [0u32, 7, 42, 999, 123_456_789, u32::MAX] {

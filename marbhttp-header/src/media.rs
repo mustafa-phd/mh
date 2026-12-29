@@ -899,6 +899,21 @@ impl CandBuckets {
         unsafe { self.next[i].assume_init() }
     }
     #[inline(always)]
+    fn for_each_cand(&self, slot: usize, scores: &mut [(u16, u16)], mut f: impl FnMut(usize, &mut (u16, u16))) {
+        if self.indexed {
+            let mut cur = self.head_at(slot);
+            while cur != 0xFF {
+                let i = cur as usize;
+                cur = self.next_at(i);
+                f(i, &mut scores[i]);
+            }
+        } else {
+            for (i, sc) in scores.iter_mut().enumerate() {
+                f(i, sc);
+            }
+        }
+    }
+    #[inline(always)]
     fn build_media(cands: &[MediaCand<'_>]) -> Self {
         Self::build_n(cands.len(), |i| hash_media_ci(cands[i].ty, cands[i].subtype))
     }
@@ -1038,27 +1053,35 @@ impl<'a> OfferedLanguages<'a> {
         self.len == 0
     }
 }
+#[inline(always)]
+fn negotiate_single_chunk<'b, const CAP: usize, P: Copy, R: Copy, I: Iterator<Item = R>>(
+    offered: &[&'b [u8]], ranges_iter: I, parse: &mut impl FnMut(&'b [u8]) -> Option<P>, build_idx: &mut impl FnMut(&[P]) -> CandBuckets, score_range: &mut impl FnMut(&R, &[P], &CandBuckets, &mut [(u16, u16)]),
+) -> Option<&'b [u8]> {
+    let (mut parsed, mut orig, mut scores, mut best, mut bsc) =
+        ([const { MaybeUninit::<P>::uninit() }; CAP], [const { MaybeUninit::<u8>::uninit() }; CAP], [const { MaybeUninit::<(u16, u16)>::uninit() }; CAP], None, (0u16, 0u16));
+    let n = parse_chunk::<CAP, P>(offered, parse, &mut parsed, &mut orig, &mut scores);
+    if n == 0 {
+        return None;
+    }
+    // SAFETY: `parse_chunk` initialized the first `n <= CAP` elements of `parsed`, `orig`, and `scores`.
+    let (ps, os, ss) = unsafe { (crate::simd::assume_init_slice(&parsed, n), crate::simd::assume_init_slice(&orig, n), crate::simd::assume_init_slice_mut(&mut scores, n)) };
+    let idx = build_idx(ps);
+    for item in ranges_iter {
+        score_range(&item, ps, &idx, ss);
+    }
+    pick_best(offered, os, ss, &mut best, &mut bsc);
+    best
+}
 #[cold]
 #[inline(never)]
 fn negotiate_core_large<'b, P: Copy, R: Copy, I: Iterator<Item = R> + Clone>(
     offered: &[&'b [u8]], mut ranges_iter: I, mut parse: impl FnMut(&'b [u8]) -> Option<P>, mut build_idx: impl FnMut(&[P]) -> CandBuckets, mut score_range: impl FnMut(&R, &[P], &CandBuckets, &mut [(u16, u16)]),
 ) -> Option<&'b [u8]> {
+    if offered.len() <= 32 {
+        return negotiate_single_chunk::<32, P, R, I>(offered, ranges_iter, &mut parse, &mut build_idx, &mut score_range);
+    }
     let (mut parsed, mut orig, mut scores, mut best, mut bsc) =
         ([const { MaybeUninit::<P>::uninit() }; 32], [const { MaybeUninit::<u8>::uninit() }; 32], [const { MaybeUninit::<(u16, u16)>::uninit() }; 32], None, (0u16, 0u16));
-    if offered.len() <= 32 {
-        let n = parse_chunk::<32, P>(offered, &mut parse, &mut parsed, &mut orig, &mut scores);
-        if n == 0 {
-            return None;
-        }
-        // SAFETY: `parse_chunk` initialized the first `n <= 32` elements of `parsed`, `orig`, and `scores`.
-        let (ps, os, ss) = unsafe { (crate::simd::assume_init_slice(&parsed, n), crate::simd::assume_init_slice(&orig, n), crate::simd::assume_init_slice_mut(&mut scores, n)) };
-        let idx = build_idx(ps);
-        for item in ranges_iter {
-            score_range(&item, ps, &idx, ss);
-        }
-        pick_best(offered, os, ss, &mut best, &mut bsc);
-        return best;
-    }
     let (mut cached, mut cached_len) = ([const { MaybeUninit::<R>::uninit() }; 16], 0usize);
     while cached_len < cached.len() {
         if let Some(r) = ranges_iter.next() {
@@ -1096,25 +1119,12 @@ fn negotiate_core<'b, P: Copy, R: Copy, I: Iterator<Item = R> + Clone>(
     offered: &[&'b [u8]], ranges_iter: I, mut parse: impl FnMut(&'b [u8]) -> Option<P>, mut build_idx: impl FnMut(&[P]) -> CandBuckets, mut score_range: impl FnMut(&R, &[P], &CandBuckets, &mut [(u16, u16)]),
 ) -> Option<&'b [u8]> {
     if offered.is_empty() {
-        return None;
+        None
+    } else if offered.len() > 8 {
+        negotiate_core_large(offered, ranges_iter, parse, build_idx, score_range)
+    } else {
+        negotiate_single_chunk::<8, P, R, I>(offered, ranges_iter, &mut parse, &mut build_idx, &mut score_range)
     }
-    if offered.len() > 8 {
-        return negotiate_core_large(offered, ranges_iter, parse, build_idx, score_range);
-    }
-    let (mut parsed, mut orig, mut scores, mut best, mut bsc) =
-        ([const { MaybeUninit::<P>::uninit() }; 8], [const { MaybeUninit::<u8>::uninit() }; 8], [const { MaybeUninit::<(u16, u16)>::uninit() }; 8], None, (0u16, 0u16));
-    let n = parse_chunk::<8, P>(offered, &mut parse, &mut parsed, &mut orig, &mut scores);
-    if n == 0 {
-        return None;
-    }
-    // SAFETY: `parse_chunk` initialized the first `n <= 8` elements of `parsed`, `orig`, and `scores`.
-    let (ps, os, ss) = unsafe { (crate::simd::assume_init_slice(&parsed, n), crate::simd::assume_init_slice(&orig, n), crate::simd::assume_init_slice_mut(&mut scores, n)) };
-    let idx = build_idx(ps);
-    for item in ranges_iter {
-        score_range(&item, ps, &idx, ss);
-    }
-    pick_best(offered, os, ss, &mut best, &mut bsc);
-    best
 }
 #[inline]
 fn score_media_core<'a, const HAS_PARAMS: bool>(mr: &MediaRange<'_>, buckets: &CandBuckets, scores: &mut [(u16, u16)], rsp: u16, rq: u16, new_q: u16, get: impl Fn(usize) -> (&'a [u8], &'a [u8], &'a [u8])) {
@@ -1139,26 +1149,14 @@ fn score_media_core<'a, const HAS_PARAMS: bool>(mr: &MediaRange<'_>, buckets: &C
         }
         _ => {
             let (tl, sl, s0) = (mr.ty.len(), mr.subtype.len(), mr.subtype[0] | 0x20);
-            let check = |i: usize, sc: &mut (u16, u16)| {
+            buckets.for_each_cand(hash_media_ci(mr.ty, mr.subtype), scores, |i, sc| {
                 if !is_dominated(*sc, rsp, rq) {
                     let (ty, sub, params) = get(i);
                     if sub.len() == sl && ty.len() == tl && (sub[0] | 0x20) == s0 && eq_ci(mr.subtype, sub) && eq_ci(mr.ty, ty) && (!HAS_PARAMS || mr.matches_params(params)) {
                         *sc = (rsp, new_q);
                     }
                 }
-            };
-            if buckets.indexed {
-                let mut cur = buckets.head_at(hash_media_ci(mr.ty, mr.subtype) & 63);
-                while cur != 0xFF {
-                    let i = cur as usize;
-                    cur = buckets.next_at(i);
-                    check(i, &mut scores[i]);
-                }
-            } else {
-                for (i, sc) in scores.iter_mut().enumerate() {
-                    check(i, sc);
-                }
-            }
+            });
         }
     }
 }
@@ -1194,26 +1192,14 @@ fn score_lang_core<'a>(lr: &LanguageRange<'_>, buckets: &CandBuckets, scores: &m
         }
     } else {
         let (rlen, r0, rsp) = (lr.tag.len(), lr.tag[0] | 0x20, lr.tag.len().min(u16::MAX as usize - 1) as u16 + 1);
-        let check = |i: usize, sc: &mut (u16, u16)| {
+        buckets.for_each_cand(hash_lang_primary_ci(lr.tag), scores, |i, sc| {
             if !is_dominated(*sc, rsp, rq) {
                 let t = get(i);
                 if t.len() >= rlen && (t[0] | 0x20) == r0 && (t.len() == rlen || t[rlen] == b'-') && eq_ci(&t[..rlen], lr.tag) {
                     *sc = (rsp, new_q);
                 }
             }
-        };
-        if buckets.indexed {
-            let mut cur = buckets.head_at(hash_lang_primary_ci(lr.tag));
-            while cur != 0xFF {
-                let i = cur as usize;
-                cur = buckets.next_at(i);
-                check(i, &mut scores[i]);
-            }
-        } else {
-            for (i, sc) in scores.iter_mut().enumerate() {
-                check(i, sc);
-            }
-        }
+        });
     }
 }
 #[inline(always)]
