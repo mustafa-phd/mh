@@ -2836,8 +2836,10 @@ mod validate_and_auth_perf {
             let mut fr = FramingState::new(&cfg);
             fr.headers_no_underscores(&buf, &hs, ver);
             assert_eq!((m_pre, m_pre), (validate_request_headers_strict(&buf, &hs, &cfg, Some(ps), ver, Some(ms)).unwrap(), fr.finish(&buf, Some(ms), Some(ps), ver, None).unwrap()));
-            if let Some((hp, cl_val, 0, fl)) = FramingState::_scan_fused_fast::<false>(&buf, &hs, ver, 0, &cfg) {
-                assert_eq!(((fl & 4 != 0).then_some(cl_val), fl & 8 != 0, (fl & 16 != 0).then_some(Span { off: hp as u32, len: (hp >> 32) as u32 })), (m_pre.content_length, m_pre.is_chunked, m_pre.host));
+            if let Some(scan) = FramingState::_scan_fused_fast::<false>(&buf, &hs, ver, 0, &cfg)
+                && !scan.has_rem()
+            {
+                assert_eq!((scan.content_length(), scan.is_chunked(), scan.host_span()), (m_pre.content_length, m_pre.is_chunked, m_pre.host));
             }
         }
         let (rbuf, _, _, rhs) = build_req_with_headers(b"HTTP/1.1", b"200", 1, &[(b"Content-Length", b"128"), (b"Connection", b"keep-alive")]);
@@ -2845,12 +2847,18 @@ mod validate_and_auth_perf {
             (
                 validate_preparsed_response_headers(&rbuf, &rhs, &cfg, 1, Some(200)).unwrap().content_length,
                 validate_preparsed_response_headers(&rbuf, &rhs, &cfg, 1, Some(204)),
-                FramingState::_scan_fused_fast::<true>(&rbuf, &rhs, 1, 204, &cfg)
+                FramingState::_scan_fused_fast::<true>(&rbuf, &rhs, 1, 204, &cfg),
+                FramingState::_scan_fused_masked::<true>(&rbuf, &rhs, 0b11, 1, 204, &cfg)
             ),
-            (Some(128), Err(SecureError::UnexpectedBody), None)
+            (Some(128), Err(SecureError::UnexpectedBody), None, None)
         );
-        let (_, cl_200, _, fl_200) = FramingState::_scan_fused_fast::<true>(&rbuf, &rhs, 1, 200, &cfg).unwrap();
-        assert_eq!((fl_200 & 4 != 0, cl_200), (true, 128));
+        let scan_200 = FramingState::_scan_fused_fast::<true>(&rbuf, &rhs, 1, 200, &cfg).unwrap();
+        assert_eq!((scan_200.has_cl(), scan_200.content_length(), scan_200.connection_signals().has_keep_alive()), (true, Some(128), true));
+        assert_eq!(FramingState::_scan_fused_masked::<true>(&rbuf, &rhs, 0b11, 1, 200, &cfg), Some(scan_200));
+        let (cl20_buf, _, _, cl20_hs) = build_req_with_headers(b"POST", b"/", 1, &[(b"Host", b"a.com"), (b"Content-Length", b"10000000000000000000")]);
+        let cfg_u64 = SecureConfig::new().with_max_content_length(u64::MAX);
+        assert_eq!(FramingState::_scan_fused_masked::<false>(&cl20_buf, &cl20_hs, 0b11, 1, 0, &cfg_u64), None);
+        assert_eq!(validate_preparsed_request_headers(&cl20_buf, &cl20_hs, &cfg_u64, None, 1, None).unwrap().content_length, Some(10_000_000_000_000_000_000));
         let ((dup_h, ms, ps, hs), (cl_te, ms2, ps2, hs2)) = (
             build_req_with_headers(b"GET", b"/", 1, &[(b"Host", b"a.com"), (b"Host", b"b.com")]),
             build_req_with_headers(b"POST", b"/", 1, &[(b"Host", b"a.com"), (b"Content-Length", b"5"), (b"Transfer-Encoding", b"chunked")]),
@@ -2859,10 +2867,12 @@ mod validate_and_auth_perf {
             (
                 validate_preparsed_request_headers(&dup_h, &hs, &cfg, Some(ps), 1, Some(ms)),
                 FramingState::_scan_fused_fast::<false>(&dup_h, &hs, 1, 0, &cfg),
+                FramingState::_scan_fused_masked::<false>(&dup_h, &hs, 0b11, 1, 0, &cfg),
                 validate_preparsed_request_headers(&cl_te, &hs2, &cfg, Some(ps2), 1, Some(ms2)),
-                FramingState::_scan_fused_fast::<false>(&cl_te, &hs2, 1, 0, &cfg)
+                FramingState::_scan_fused_fast::<false>(&cl_te, &hs2, 1, 0, &cfg),
+                FramingState::_scan_fused_masked::<false>(&cl_te, &hs2, 0b111, 1, 0, &cfg)
             ),
-            (Err(SecureError::DuplicateHost), None, Err(SecureError::ContentLengthAndTransferEncoding), None)
+            (Err(SecureError::DuplicateHost), None, None, Err(SecureError::ContentLengthAndTransferEncoding), None, None)
         );
     }
     #[test]
