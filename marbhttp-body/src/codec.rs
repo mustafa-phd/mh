@@ -30,6 +30,9 @@ pub const DEFAULT_MAX_ENCODING_DEPTH: usize = 4;
 /// Default maximum RFC 8878 Zstandard history window size in bytes (`8` MiB).
 pub const DEFAULT_MAX_ZSTD_WINDOW_BYTES: usize = 8 * 1024 * 1024;
 
+/// Default maximum RFC 7932 Brotli history window size in bytes (`16` MiB).
+pub const DEFAULT_MAX_BROTLI_WINDOW_BYTES: usize = 16 * 1024 * 1024;
+
 /// Supported HTTP `Content-Encoding` coding tokens (RFC 9110 §8.4).
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -42,6 +45,8 @@ pub enum ContentEncoding {
     Deflate,
     /// RFC 8878 Zstandard compression (`zstd`).
     Zstd,
+    /// RFC 7932 Brotli compression (`br`).
+    Br,
 }
 
 impl ContentEncoding {
@@ -56,12 +61,14 @@ impl ContentEncoding {
             Ok(Self::Deflate)
         } else if token.eq_ignore_ascii_case(b"zstd") {
             Ok(Self::Zstd)
+        } else if token.eq_ignore_ascii_case(b"br") {
+            Ok(Self::Br)
         } else {
             Err(CE::UnsupportedEncoding)
         }
     }
 
-    /// Returns the canonical lowercase HTTP `Content-Encoding` token (`"identity"`, `"gzip"`, `"deflate"`, or `"zstd"`).
+    /// Returns the canonical lowercase HTTP `Content-Encoding` token (`"identity"`, `"gzip"`, `"deflate"`, `"zstd"`, or `"br"`).
     #[inline(always)]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -69,6 +76,7 @@ impl ContentEncoding {
             Self::Gzip => "gzip",
             Self::Deflate => "deflate",
             Self::Zstd => "zstd",
+            Self::Br => "br",
         }
     }
 
@@ -80,6 +88,7 @@ impl ContentEncoding {
             Self::Gzip => Some("gzip"),
             Self::Deflate => Some("deflate"),
             Self::Zstd => Some("zstd"),
+            Self::Br => Some("br"),
         }
     }
 }
@@ -555,6 +564,219 @@ static FIXED_DIST_LUT: [u8; 32] = {
     t
 };
 
+/// RFC 1952 gzip header metadata fields (`MTIME`, `XFL`, `OS`, `FEXTRA`, `FNAME`, `FCOMMENT`, `FHCRC`).
+#[cfg(feature = "alloc")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GzipHeader {
+    /// Modification time in Unix seconds since 1970-01-01 00:00:00 UTC (`0` if unavailable).
+    pub mtime: u32,
+    /// Operating system identifier (`255` = unknown per RFC 1952 §2.3.1).
+    pub os: u8,
+    /// Optional `FEXTRA` payload bytes (maximum `u16::MAX` bytes per RFC 1952).
+    pub extra: Option<alloc::vec::Vec<u8>>,
+    /// Optional original filename (`FNAME`, excluding the terminating NUL byte; must not contain NUL).
+    pub filename: Option<alloc::vec::Vec<u8>>,
+    /// Optional file comment (`FCOMMENT`, excluding the terminating NUL byte; must not contain NUL).
+    pub comment: Option<alloc::vec::Vec<u8>>,
+    /// Extra compression flags (`XFL`: `0` = default, `2` = maximum compression, `4` = fastest).
+    pub xfl: u8,
+    /// Whether the RFC 1952 `FHCRC` 16-bit header CRC checksum is present / should be emitted.
+    pub fhcrc: bool,
+}
+
+#[cfg(feature = "alloc")]
+impl Default for GzipHeader {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl GzipHeader {
+    /// Creates a default RFC 1952 gzip header (`mtime = 0`, `os = 255`, `xfl = 0`, no optional fields).
+    #[inline]
+    pub const fn new() -> Self {
+        Self { mtime: 0, os: 255, extra: None, filename: None, comment: None, xfl: 0, fhcrc: false }
+    }
+
+    /// Creates a new [`GzipHeaderBuilder`] initialized with default RFC 1952 values.
+    #[inline]
+    pub const fn builder() -> GzipHeaderBuilder {
+        GzipHeaderBuilder::new()
+    }
+
+    /// Sets the `MTIME` Unix timestamp field.
+    #[inline]
+    pub const fn with_mtime(mut self, mtime: u32) -> Self {
+        self.mtime = mtime;
+        self
+    }
+
+    /// Sets the `OS` identifier byte.
+    #[inline]
+    pub const fn with_os(mut self, os: u8) -> Self {
+        self.os = os;
+        self
+    }
+
+    /// Sets the optional `FEXTRA` payload bytes.
+    #[inline]
+    pub fn with_extra(mut self, extra: alloc::vec::Vec<u8>) -> Self {
+        self.extra = Some(extra);
+        self
+    }
+
+    /// Sets the optional `FNAME` filename bytes (without trailing NUL).
+    #[inline]
+    pub fn with_filename(mut self, filename: alloc::vec::Vec<u8>) -> Self {
+        self.filename = Some(filename);
+        self
+    }
+
+    /// Sets the optional `FCOMMENT` comment bytes (without trailing NUL).
+    #[inline]
+    pub fn with_comment(mut self, comment: alloc::vec::Vec<u8>) -> Self {
+        self.comment = Some(comment);
+        self
+    }
+
+    /// Sets the `XFL` extra flags byte.
+    #[inline]
+    pub const fn with_xfl(mut self, xfl: u8) -> Self {
+        self.xfl = xfl;
+        self
+    }
+
+    /// Configures whether the 16-bit `FHCRC` header checksum is emitted.
+    #[inline]
+    pub const fn with_fhcrc(mut self, fhcrc: bool) -> Self {
+        self.fhcrc = fhcrc;
+        self
+    }
+
+    fn encode_bytes(&self) -> Result<alloc::vec::Vec<u8>, CE> {
+        let mut flg = 0u8;
+        let mut cap = 10usize;
+        if let Some(ref extra) = self.extra {
+            if extra.len() > usize::from(u16::MAX) {
+                return Err(CE::InvalidData);
+            }
+            flg |= 0x04;
+            cap = cap.saturating_add(2 + extra.len());
+        }
+        if let Some(ref fname) = self.filename {
+            if fname.contains(&0) {
+                return Err(CE::InvalidData);
+            }
+            flg |= 0x08;
+            cap = cap.saturating_add(fname.len() + 1);
+        }
+        if let Some(ref fcomment) = self.comment {
+            if fcomment.contains(&0) {
+                return Err(CE::InvalidData);
+            }
+            flg |= 0x10;
+            cap = cap.saturating_add(fcomment.len() + 1);
+        }
+        if self.fhcrc {
+            flg |= 0x02;
+            cap = cap.saturating_add(2);
+        }
+        let mut out = alloc::vec::Vec::with_capacity(cap);
+        let mt = self.mtime.to_le_bytes();
+        out.extend_from_slice(&[0x1F, 0x8B, 8, flg, mt[0], mt[1], mt[2], mt[3], self.xfl, self.os]);
+        if let Some(ref extra) = self.extra {
+            out.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+            out.extend_from_slice(extra);
+        }
+        if let Some(ref fname) = self.filename {
+            out.extend_from_slice(fname);
+            out.push(0);
+        }
+        if let Some(ref fcomment) = self.comment {
+            out.extend_from_slice(fcomment);
+            out.push(0);
+        }
+        if self.fhcrc {
+            let crc16 = (crc32_update(0, &out) & 0xFFFF) as u16;
+            out.extend_from_slice(&crc16.to_le_bytes());
+        }
+        Ok(out)
+    }
+}
+
+/// Builder for constructing RFC 1952 [`GzipHeader`] metadata.
+#[cfg(feature = "alloc")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GzipHeaderBuilder {
+    header: GzipHeader,
+}
+
+#[cfg(feature = "alloc")]
+impl GzipHeaderBuilder {
+    /// Creates a new builder with default RFC 1952 values.
+    #[inline]
+    pub const fn new() -> Self {
+        Self { header: GzipHeader::new() }
+    }
+
+    /// Sets the `MTIME` Unix timestamp field.
+    #[inline]
+    pub const fn mtime(mut self, mtime: u32) -> Self {
+        self.header.mtime = mtime;
+        self
+    }
+
+    /// Sets the `OS` identifier byte.
+    #[inline]
+    pub const fn os(mut self, os: u8) -> Self {
+        self.header.os = os;
+        self
+    }
+
+    /// Sets the optional `FEXTRA` payload bytes.
+    #[inline]
+    pub fn extra(mut self, extra: impl Into<alloc::vec::Vec<u8>>) -> Self {
+        self.header.extra = Some(extra.into());
+        self
+    }
+
+    /// Sets the optional `FNAME` filename bytes (without trailing NUL).
+    #[inline]
+    pub fn filename(mut self, filename: impl Into<alloc::vec::Vec<u8>>) -> Self {
+        self.header.filename = Some(filename.into());
+        self
+    }
+
+    /// Sets the optional `FCOMMENT` comment bytes (without trailing NUL).
+    #[inline]
+    pub fn comment(mut self, comment: impl Into<alloc::vec::Vec<u8>>) -> Self {
+        self.header.comment = Some(comment.into());
+        self
+    }
+
+    /// Sets the `XFL` extra flags byte.
+    #[inline]
+    pub const fn xfl(mut self, xfl: u8) -> Self {
+        self.header.xfl = xfl;
+        self
+    }
+
+    /// Configures whether the 16-bit `FHCRC` header checksum is emitted.
+    #[inline]
+    pub const fn fhcrc(mut self, fhcrc: bool) -> Self {
+        self.header.fhcrc = fhcrc;
+        self
+    }
+
+    /// Finalizes and returns the constructed [`GzipHeader`].
+    #[inline]
+    pub fn build(self) -> GzipHeader {
+        self.header
+    }
+}
+
 #[cfg(feature = "alloc")]
 mod inflate {
     use alloc::boxed::Box;
@@ -562,7 +784,7 @@ mod inflate {
     use marbhttp_header_secure::bail_if;
 
     use super::{
-        adler32_update, bit_rev_u16, check_done, crc32_update, CodecError as CE, CodecProgress, ContentEncoding, DecompressionGuard, DecompressionGuardConfig, IdentityCodec, StreamCodec, CL_ORDER,
+        adler32_update, bit_rev_u16, check_done, crc32_update, CodecError as CE, CodecProgress, ContentEncoding, DecompressionGuard, DecompressionGuardConfig, GzipHeader, IdentityCodec, StreamCodec, CL_ORDER,
         DEFAULT_MAX_ENCODING_DEPTH, DIST_BASE, DIST_EXTRA, FIXED_DIST_LUT, LEN_BASE, LEN_EXTRA,
     };
     use crate::body::{Body, BodyFrame};
@@ -1695,6 +1917,8 @@ mod inflate {
         hdr_crc: u32,
         crc: u32,
         isize_mod: u32,
+        header: GzipHeader,
+        header_ready: bool,
     }
 
     impl Default for GzipDecoder {
@@ -1720,6 +1944,8 @@ mod inflate {
                 hdr_crc: 0,
                 crc: 0,
                 isize_mod: 0,
+                header: GzipHeader::new(),
+                header_ready: false,
             }
         }
 
@@ -1728,6 +1954,16 @@ mod inflate {
         pub const fn with_max_header_bytes(mut self, max_header_bytes: usize) -> Self {
             self.max_header_bytes = if max_header_bytes > u32::MAX as usize { u32::MAX } else { max_header_bytes as u32 };
             self
+        }
+
+        /// Returns the parsed RFC 1952 [`GzipHeader`] metadata for the current member once its header has been fully validated.
+        #[inline(always)]
+        pub const fn header(&self) -> Option<&GzipHeader> {
+            if self.header_ready {
+                Some(&self.header)
+            } else {
+                None
+            }
         }
 
         #[inline(always)]
@@ -1783,17 +2019,27 @@ mod inflate {
                     if !ready {
                         return Ok(false);
                     }
-                    (self.skip_rem, self.buf_len, self.state) = (u16::from_le_bytes([self.buf[0], self.buf[1]]), 0, GzipState::ExtraData);
+                    let xlen = u16::from_le_bytes([self.buf[0], self.buf[1]]);
+                    bail_if!(self.header_bytes.saturating_add(u32::from(xlen)) > self.max_header_bytes, CE::InvalidData);
+                    self.header.extra = Some(Vec::with_capacity(usize::from(xlen)));
+                    (self.skip_rem, self.buf_len, self.state) = (xlen, 0, GzipState::ExtraData);
                 }
                 GzipState::ExtraData => {
                     let take = usize::from(self.skip_rem).min(input.len() - *in_pos);
-                    self.account_hdr(&input[*in_pos..*in_pos + take])?;
+                    let chunk = &input[*in_pos..*in_pos + take];
+                    self.account_hdr(chunk)?;
+                    if let Some(ref mut extra) = self.header.extra {
+                        extra.extend_from_slice(chunk);
+                    }
                     *in_pos += take;
                     self.skip_rem -= take as u16;
                     if self.skip_rem > 0 {
                         return Ok(false);
                     }
                     self.state = self.next_hdr_state(GzipState::ExtraData);
+                    if self.state == GzipState::Body {
+                        self.header_ready = true;
+                    }
                 }
                 GzipState::Fname | GzipState::Fcomment => {
                     let cur = self.state;
@@ -1801,13 +2047,22 @@ mod inflate {
                     let avail = input.len() - *in_pos;
                     let scan_len = avail.min(rem_budget);
                     if let Some(nul) = crate::find_byte_simd(&input[*in_pos..*in_pos + scan_len], 0) {
+                        let data_slice = &input[*in_pos..*in_pos + nul];
                         self.account_hdr(&input[*in_pos..*in_pos + nul + 1])?;
+                        let slot = if cur == GzipState::Fname { &mut self.header.filename } else { &mut self.header.comment };
+                        slot.get_or_insert_with(Vec::new).extend_from_slice(data_slice);
                         *in_pos += nul + 1;
                         self.state = self.next_hdr_state(cur);
+                        if self.state == GzipState::Body {
+                            self.header_ready = true;
+                        }
                     } else if avail > rem_budget {
                         return Err(CE::InvalidData);
                     } else {
-                        self.account_hdr(&input[*in_pos..])?;
+                        let rest = &input[*in_pos..];
+                        self.account_hdr(rest)?;
+                        let slot = if cur == GzipState::Fname { &mut self.header.filename } else { &mut self.header.comment };
+                        slot.get_or_insert_with(Vec::new).extend_from_slice(rest);
                         *in_pos = input.len();
                         return Ok(false);
                     }
@@ -1820,6 +2075,7 @@ mod inflate {
                         return Ok(false);
                     }
                     bail_if!(u16::from_le_bytes([self.buf[0], self.buf[1]]) != (self.hdr_crc & 0xFFFF) as u16, CE::ChecksumMismatch);
+                    self.header_ready = true;
                     (self.buf_len, self.state) = (0, GzipState::Body);
                 }
                 _ => {}
@@ -1848,8 +2104,18 @@ mod inflate {
                         bail_if!(self.buf[0] != 0x1F || self.buf[1] != 0x8B, CE::InvalidData);
                         bail_if!(self.buf[2] != 8 || (self.buf[3] & 0xE0) != 0, CE::UnsupportedMethod);
                         (self.flg, self.buf_len) = (self.buf[3], 0);
-                        self.hdr_crc = if (self.flg & 0x02) != 0 { crc32_update(0, &self.buf) } else { 0 };
+                        self.header.mtime = u32::from_le_bytes([self.buf[4], self.buf[5], self.buf[6], self.buf[7]]);
+                        self.header.xfl = self.buf[8];
+                        self.header.os = self.buf[9];
+                        self.header.fhcrc = (self.flg & 0x02) != 0;
+                        self.header.extra = None;
+                        self.header.filename = None;
+                        self.header.comment = None;
+                        self.hdr_crc = if self.header.fhcrc { crc32_update(0, &self.buf) } else { 0 };
                         self.state = self.next_hdr_state(GzipState::Header);
+                        if self.state == GzipState::Body {
+                            self.header_ready = true;
+                        }
                     }
                     GzipState::ExtraLen | GzipState::ExtraData | GzipState::Fname | GzipState::Fcomment | GzipState::Fhcrc => {
                         if !self.process_optional_header(input, &mut in_pos)? {
@@ -1879,6 +2145,7 @@ mod inflate {
                             bail_if!(input[in_pos] != 0x1F, CE::InvalidData);
                             self.deflate.reset();
                             (self.buf_len, self.flg, self.skip_rem, self.hdr_crc, self.crc, self.isize_mod) = (0, 0, 0, 0, 0, 0);
+                            self.header_ready = false;
                             self.state = GzipState::Header;
                         } else if is_eof {
                             self.state = GzipState::Done;
@@ -1903,6 +2170,8 @@ mod inflate {
             self.state = GzipState::Header;
             self.deflate.reset();
             (self.buf_len, self.flg, self.skip_rem, self.header_bytes, self.hdr_crc, self.crc, self.isize_mod) = (0, 0, 0, 0, 0, 0, 0);
+            self.header = GzipHeader::new();
+            self.header_ready = false;
         }
     }
 
@@ -2205,16 +2474,18 @@ mod inflate {
         Gzip(GzipDecoder),
         Deflate(ZlibDecoder),
         Zstd(super::ZstdDecoder),
+        Br(super::BrotliDecoder),
     }
 
     impl LayerCodec {
         #[inline]
-        fn from_encoding(enc: ContentEncoding, max_zstd_window_bytes: usize) -> Option<Self> {
+        fn from_encoding(enc: ContentEncoding, max_zstd_window_bytes: usize, max_brotli_window_bytes: usize) -> Option<Self> {
             match enc {
                 ContentEncoding::Identity => None,
                 ContentEncoding::Gzip => Some(Self::Gzip(GzipDecoder::new())),
                 ContentEncoding::Deflate => Some(Self::Deflate(ZlibDecoder::new())),
                 ContentEncoding::Zstd => Some(Self::Zstd(super::ZstdDecoder::with_max_window_bytes(max_zstd_window_bytes))),
+                ContentEncoding::Br => Some(Self::Br(super::BrotliDecoder::with_max_window_bytes(max_brotli_window_bytes))),
             }
         }
 
@@ -2225,6 +2496,7 @@ mod inflate {
                 Self::Gzip(d) => d.process(input, output, is_eof),
                 Self::Deflate(d) => d.process(input, output, is_eof),
                 Self::Zstd(d) => d.process(input, output, is_eof),
+                Self::Br(d) => d.process(input, output, is_eof),
             }
         }
 
@@ -2235,6 +2507,7 @@ mod inflate {
                 Self::Gzip(d) => d.is_finished(),
                 Self::Deflate(d) => d.is_finished(),
                 Self::Zstd(d) => d.is_finished(),
+                Self::Br(d) => d.is_finished(),
             }
         }
 
@@ -2245,6 +2518,7 @@ mod inflate {
                 Self::Gzip(d) => d.reset(),
                 Self::Deflate(d) => d.reset(),
                 Self::Zstd(d) => d.reset(),
+                Self::Br(d) => d.reset(),
             }
         }
     }
@@ -2411,7 +2685,7 @@ mod inflate {
     }
 
     /// Dynamic header-driven streaming `Content-Encoding` decoder supporting `identity`, `gzip`/`x-gzip`,
-    /// `deflate`, `zstd`, and stacked coding chains (e.g. `zstd, gzip`) in RFC 9110 §8.4 reverse application order.
+    /// `deflate`, `zstd`, `br`, and stacked coding chains (e.g. `br, gzip`) in RFC 9110 §8.4 reverse application order.
     #[derive(Clone, Debug)]
     pub struct ContentEncodingDecoder {
         mode: DecoderMode,
@@ -2428,7 +2702,7 @@ mod inflate {
         /// Parses `content_encoding` and builds a streaming decoder enforcing `max_depth`.
         #[inline]
         pub fn from_header_with_max_depth(content_encoding: &[u8], max_depth: usize) -> Result<Self, CE> {
-            Self::from_header_inner(content_encoding, max_depth, None, super::DEFAULT_MAX_ZSTD_WINDOW_BYTES, false)
+            Self::from_header_inner(content_encoding, max_depth, None, super::DEFAULT_MAX_ZSTD_WINDOW_BYTES, super::DEFAULT_MAX_BROTLI_WINDOW_BYTES, false)
         }
 
         /// Parses `content_encoding` and builds a streaming decoder enforcing `max_depth` and per-layer
@@ -2442,16 +2716,24 @@ mod inflate {
         /// [`DecompressionGuardConfig`] limits, and `max_zstd_window_bytes` for any `zstd` layer.
         #[inline]
         pub fn from_header_guarded_with_max_zstd_window(content_encoding: &[u8], max_depth: usize, guard: DecompressionGuardConfig, max_zstd_window_bytes: usize) -> Result<Self, CE> {
-            Self::from_header_inner(content_encoding, max_depth, Some(guard), max_zstd_window_bytes, false)
+            Self::from_header_inner(content_encoding, max_depth, Some(guard), max_zstd_window_bytes, super::DEFAULT_MAX_BROTLI_WINDOW_BYTES, false)
         }
 
         #[doc(hidden)]
         #[inline]
         pub fn from_header_outer_guarded_with_max_zstd_window(content_encoding: &[u8], max_depth: usize, guard: DecompressionGuardConfig, max_zstd_window_bytes: usize) -> Result<Self, CE> {
-            Self::from_header_inner(content_encoding, max_depth, Some(guard), max_zstd_window_bytes, true)
+            Self::from_header_inner(content_encoding, max_depth, Some(guard), max_zstd_window_bytes, super::DEFAULT_MAX_BROTLI_WINDOW_BYTES, true)
         }
 
-        fn from_header_inner(content_encoding: &[u8], max_depth: usize, guard_cfg: Option<DecompressionGuardConfig>, max_zstd_window_bytes: usize, outer_guarded: bool) -> Result<Self, CE> {
+        #[doc(hidden)]
+        #[inline]
+        pub fn from_header_outer_guarded_with_windows(content_encoding: &[u8], max_depth: usize, guard: DecompressionGuardConfig, max_zstd_window_bytes: usize, max_brotli_window_bytes: usize) -> Result<Self, CE> {
+            Self::from_header_inner(content_encoding, max_depth, Some(guard), max_zstd_window_bytes, max_brotli_window_bytes, true)
+        }
+
+        fn from_header_inner(
+            content_encoding: &[u8], max_depth: usize, guard_cfg: Option<DecompressionGuardConfig>, max_zstd_window_bytes: usize, max_brotli_window_bytes: usize, outer_guarded: bool,
+        ) -> Result<Self, CE> {
             if max_depth <= 4 {
                 let mut inline = [ContentEncoding::Identity; 4];
                 let mut count = 0usize;
@@ -2460,31 +2742,31 @@ mod inflate {
                     count += 1;
                 })?;
                 inline[..count].reverse();
-                return Ok(Self::build(&inline[..count], guard_cfg, max_zstd_window_bytes, outer_guarded));
+                return Ok(Self::build(&inline[..count], guard_cfg, max_zstd_window_bytes, max_brotli_window_bytes, outer_guarded));
             }
             let encodings = parse_content_encoding(content_encoding, max_depth)?;
-            Ok(Self::build(&encodings, guard_cfg, max_zstd_window_bytes, outer_guarded))
+            Ok(Self::build(&encodings, guard_cfg, max_zstd_window_bytes, max_brotli_window_bytes, outer_guarded))
         }
 
         /// Builds a streaming decoder from an explicit slice of [`ContentEncoding`] values in decode order
         /// (outermost first; [`ContentEncoding::Identity`] entries are ignored).
         #[inline]
         pub fn from_encodings(encodings: &[ContentEncoding]) -> Self {
-            Self::build(encodings, None, super::DEFAULT_MAX_ZSTD_WINDOW_BYTES, false)
+            Self::build(encodings, None, super::DEFAULT_MAX_ZSTD_WINDOW_BYTES, super::DEFAULT_MAX_BROTLI_WINDOW_BYTES, false)
         }
 
-        fn build(encodings: &[ContentEncoding], guard_cfg: Option<DecompressionGuardConfig>, max_zstd_window_bytes: usize, outer_guarded: bool) -> Self {
+        fn build(encodings: &[ContentEncoding], guard_cfg: Option<DecompressionGuardConfig>, max_zstd_window_bytes: usize, max_brotli_window_bytes: usize, outer_guarded: bool) -> Self {
             let non_id = encodings.iter().filter(|&&e| e != ContentEncoding::Identity).count();
             let mode = match non_id {
                 0 | 1 => {
                     let layer_guard = if outer_guarded { None } else { guard_cfg };
-                    let lc = encodings.iter().find_map(|&enc| LayerCodec::from_encoding(enc, max_zstd_window_bytes)).unwrap_or_else(|| LayerCodec::Identity(IdentityCodec::new()));
+                    let lc = encodings.iter().find_map(|&enc| LayerCodec::from_encoding(enc, max_zstd_window_bytes, max_brotli_window_bytes)).unwrap_or_else(|| LayerCodec::Identity(IdentityCodec::new()));
                     DecoderMode::Single(StackLayer::new(lc, layer_guard))
                 }
                 _ => {
                     let mut layers = Vec::with_capacity(non_id);
                     for &enc in encodings {
-                        if let Some(lc) = LayerCodec::from_encoding(enc, max_zstd_window_bytes) {
+                        if let Some(lc) = LayerCodec::from_encoding(enc, max_zstd_window_bytes, max_brotli_window_bytes) {
                             let layer_guard = if outer_guarded && layers.len() + 1 == non_id { None } else { guard_cfg };
                             layers.push(StackLayer::new(lc, layer_guard));
                         }
@@ -2618,15 +2900,20 @@ mod inflate {
 }
 
 #[cfg(feature = "alloc")]
+#[path = "brotli.rs"]
+mod brotli;
+#[cfg(feature = "alloc")]
 #[path = "zstd.rs"]
 mod zstd;
 
+#[cfg(feature = "alloc")]
+pub use brotli::{BrotliDecoder, BrotliEncoder};
 #[cfg(feature = "std")]
 pub(crate) use inflate::SpillBuf;
 #[cfg(feature = "alloc")]
 pub use inflate::{parse_content_encoding, CodecBody, ContentEncodingDecoder, DeflateDecoder, GzipDecoder, ZlibDecoder};
 #[cfg(feature = "alloc")]
-pub use zstd::ZstdDecoder;
+pub use zstd::{ZstdDecoder, ZstdEncoder};
 
 #[cfg(feature = "alloc")]
 mod deflate {
@@ -3980,31 +4267,146 @@ mod deflate {
         "Creates a new streaming RFC 1950 zlib encoder with the given [`CompressionLevel`]."
     );
 
-    impl_wrapper_encoder!(
-        GzipEncoder,
-        GzipTrailer,
-        GzipTrailer { crc: 0, isize_mod: 0 },
-        |lvl: CompressionLevel| [0x1Fu8, 0x8B, 8, 0, 0, 0, 0, 0, lvl.gzip_xfl(), 255],
-        "Pure-Rust, zero-dependency streaming RFC 1952 gzip encoder implementing [`StreamCodec`].",
-        "Creates a new streaming RFC 1952 gzip encoder using [`CompressionLevel::Default`].",
-        "Creates a new streaming RFC 1952 gzip encoder with the given [`CompressionLevel`]."
-    );
+    /// Pure-Rust, zero-dependency streaming RFC 1952 gzip encoder implementing [`StreamCodec`]
+    /// with optional RFC 1952 header metadata ([`super::GzipHeader`]).
+    #[derive(Clone, Debug)]
+    pub struct GzipEncoder {
+        core: WrapperEncCore,
+        trailer: GzipTrailer,
+        custom_hdr: Option<Vec<u8>>,
+        custom_hdr_pos: usize,
+        invalid_hdr: bool,
+    }
+
+    impl Default for GzipEncoder {
+        #[inline]
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl GzipEncoder {
+        /// Creates a new streaming RFC 1952 gzip encoder using [`CompressionLevel::Default`].
+        #[inline]
+        pub fn new() -> Self {
+            Self::with_level(CompressionLevel::Default)
+        }
+
+        /// Creates a new streaming RFC 1952 gzip encoder with the given [`CompressionLevel`].
+        #[inline]
+        pub fn with_level(level: CompressionLevel) -> Self {
+            Self { core: WrapperEncCore::with_level(level), trailer: GzipTrailer { crc: 0, isize_mod: 0 }, custom_hdr: None, custom_hdr_pos: 0, invalid_hdr: false }
+        }
+
+        /// Creates a new streaming RFC 1952 gzip encoder with custom [`super::GzipHeader`] metadata,
+        /// returning [`CodecError::InvalidData`](super::CodecError::InvalidData) if `extra` exceeds 65535 bytes
+        /// or `filename`/`comment` contains an embedded NUL byte.
+        #[inline]
+        pub fn try_with_header(level: CompressionLevel, header: &super::GzipHeader) -> Result<Self, CE> {
+            let encoded = header.encode_bytes()?;
+            Ok(Self { core: WrapperEncCore::with_level(level), trailer: GzipTrailer { crc: 0, isize_mod: 0 }, custom_hdr: Some(encoded), custom_hdr_pos: 0, invalid_hdr: false })
+        }
+
+        /// Creates a new streaming RFC 1952 gzip encoder with custom [`super::GzipHeader`] metadata.
+        ///
+        /// If `header` violates RFC 1952 constraints (`extra.len() > 65535` or embedded NUL in `filename`/`comment`),
+        /// subsequent [`StreamCodec::process`] and [`StreamCodec::sync_flush`] calls return [`super::CodecError::InvalidData`].
+        #[inline]
+        pub fn with_header(level: CompressionLevel, header: super::GzipHeader) -> Self {
+            match Self::try_with_header(level, &header) {
+                Ok(enc) => enc,
+                Err(_) => Self { core: WrapperEncCore::with_level(level), trailer: GzipTrailer { crc: 0, isize_mod: 0 }, custom_hdr: None, custom_hdr_pos: 0, invalid_hdr: true },
+            }
+        }
+
+        /// Returns the configured [`CompressionLevel`].
+        #[inline(always)]
+        pub const fn level(&self) -> CompressionLevel {
+            self.core.deflate.level()
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn emit_custom_header(&mut self, output: &mut [u8]) -> (usize, bool) {
+            let Some(ref hdr) = self.custom_hdr else {
+                return (0, true);
+            };
+            let rem = hdr.len() - self.custom_hdr_pos;
+            let take = rem.min(output.len());
+            output[..take].copy_from_slice(&hdr[self.custom_hdr_pos..self.custom_hdr_pos + take]);
+            self.custom_hdr_pos += take;
+            if self.custom_hdr_pos == hdr.len() {
+                self.core.buf_pos = 0;
+                self.core.state = WrapperEncState::Body;
+                (take, true)
+            } else {
+                (take, false)
+            }
+        }
+    }
+
+    impl StreamCodec for GzipEncoder {
+        fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
+            if self.invalid_hdr {
+                return Err(CE::InvalidData);
+            }
+            if self.custom_hdr.is_none() {
+                let hdr = [0x1Fu8, 0x8B, 8, 0, 0, 0, 0, 0, self.core.deflate.level().gzip_xfl(), 255];
+                return self.core.process(&hdr, input, output, is_eof, &mut self.trailer);
+            }
+            if self.core.state == WrapperEncState::Header {
+                let (written, done) = self.emit_custom_header(output);
+                if !done {
+                    return Ok(CodecProgress { consumed: 0, produced: written, finished: false });
+                }
+                let p = self.core.process(&[], input, &mut output[written..], is_eof, &mut self.trailer)?;
+                return Ok(CodecProgress { consumed: p.consumed, produced: written + p.produced, finished: p.finished });
+            }
+            self.core.process(&[], input, output, is_eof, &mut self.trailer)
+        }
+
+        fn sync_flush(&mut self, output: &mut [u8]) -> Result<CodecProgress, CE> {
+            if self.invalid_hdr {
+                return Err(CE::InvalidData);
+            }
+            if self.custom_hdr.is_none() {
+                let hdr = [0x1Fu8, 0x8B, 8, 0, 0, 0, 0, 0, self.core.deflate.level().gzip_xfl(), 255];
+                return self.core.sync_flush(&hdr, output);
+            }
+            if self.core.state == WrapperEncState::Header {
+                let (written, done) = self.emit_custom_header(output);
+                if !done {
+                    return Ok(CodecProgress { consumed: 0, produced: written, finished: false });
+                }
+                let p = self.core.sync_flush(&[], &mut output[written..])?;
+                return Ok(CodecProgress { consumed: 0, produced: written + p.produced, finished: p.finished });
+            }
+            self.core.sync_flush(&[], output)
+        }
+
+        #[inline(always)]
+        fn is_finished(&self) -> bool {
+            !self.invalid_hdr && self.core.is_finished()
+        }
+
+        fn reset(&mut self) {
+            self.core.reset();
+            self.trailer = GzipTrailer { crc: 0, isize_mod: 0 };
+            self.custom_hdr_pos = 0;
+        }
+    }
 
     #[derive(Clone, Debug)]
     enum EncoderInner {
         Identity(IdentityCodec),
         Gzip(GzipEncoder),
         Deflate(ZlibEncoder),
-        Unsupported(ContentEncoding),
+        Zstd(super::ZstdEncoder),
+        Br(super::BrotliEncoder),
     }
 
-    /// Dynamic outbound streaming `Content-Encoding` encoder supporting `identity`, `gzip`, and `deflate`
-    /// behind a single concrete [`StreamCodec`] type.
-    ///
-    /// Outbound `zstd` encoding is not supported: [`Self::from_token`] and [`Self::from_token_with_level`]
-    /// reject `"zstd"` with [`super::CodecError::UnsupportedEncoding`], and constructing directly with
-    /// [`ContentEncoding::Zstd`] via [`Self::new`] or [`Self::with_level`] yields an encoder whose
-    /// [`StreamCodec::process`] and [`StreamCodec::sync_flush`] return [`super::CodecError::UnsupportedEncoding`].
+    /// Dynamic outbound streaming `Content-Encoding` encoder supporting `identity`, `gzip`, `deflate`,
+    /// `zstd`, and `br` behind a single concrete [`StreamCodec`] type.
     #[derive(Clone, Debug)]
     pub struct ContentEncodingEncoder {
         inner: EncoderInner,
@@ -4031,7 +4433,8 @@ mod deflate {
                 ContentEncoding::Identity => EncoderInner::Identity(IdentityCodec::new()),
                 ContentEncoding::Gzip => EncoderInner::Gzip(GzipEncoder::with_level(level)),
                 ContentEncoding::Deflate => EncoderInner::Deflate(ZlibEncoder::with_level(level)),
-                ContentEncoding::Zstd => EncoderInner::Unsupported(ContentEncoding::Zstd),
+                ContentEncoding::Zstd => EncoderInner::Zstd(super::ZstdEncoder::with_level(level)),
+                ContentEncoding::Br => EncoderInner::Br(super::BrotliEncoder::with_level(level)),
             };
             Self { inner }
         }
@@ -4047,10 +4450,7 @@ mod deflate {
         /// with the given [`CompressionLevel`].
         #[inline]
         pub fn from_token_with_level(token: &[u8], level: CompressionLevel) -> Result<Self, CE> {
-            match ContentEncoding::from_token(token)? {
-                ContentEncoding::Zstd => Err(CE::UnsupportedEncoding),
-                enc => Ok(Self::with_level(enc, level)),
-            }
+            Ok(Self::with_level(ContentEncoding::from_token(token)?, level))
         }
 
         /// Returns the active [`ContentEncoding`] selected for this encoder.
@@ -4060,7 +4460,8 @@ mod deflate {
                 EncoderInner::Identity(_) => ContentEncoding::Identity,
                 EncoderInner::Gzip(_) => ContentEncoding::Gzip,
                 EncoderInner::Deflate(_) => ContentEncoding::Deflate,
-                EncoderInner::Unsupported(enc) => enc,
+                EncoderInner::Zstd(_) => ContentEncoding::Zstd,
+                EncoderInner::Br(_) => ContentEncoding::Br,
             }
         }
 
@@ -4078,7 +4479,8 @@ mod deflate {
                 EncoderInner::Identity(c) => c.process(input, output, is_eof),
                 EncoderInner::Gzip(c) => c.process(input, output, is_eof),
                 EncoderInner::Deflate(c) => c.process(input, output, is_eof),
-                EncoderInner::Unsupported(_) => Err(CE::UnsupportedEncoding),
+                EncoderInner::Zstd(c) => c.process(input, output, is_eof),
+                EncoderInner::Br(c) => c.process(input, output, is_eof),
             }
         }
 
@@ -4088,7 +4490,8 @@ mod deflate {
                 EncoderInner::Identity(c) => c.sync_flush(output),
                 EncoderInner::Gzip(c) => c.sync_flush(output),
                 EncoderInner::Deflate(c) => c.sync_flush(output),
-                EncoderInner::Unsupported(_) => Err(CE::UnsupportedEncoding),
+                EncoderInner::Zstd(c) => c.sync_flush(output),
+                EncoderInner::Br(c) => c.sync_flush(output),
             }
         }
 
@@ -4098,7 +4501,8 @@ mod deflate {
                 EncoderInner::Identity(c) => c.is_finished(),
                 EncoderInner::Gzip(c) => c.is_finished(),
                 EncoderInner::Deflate(c) => c.is_finished(),
-                EncoderInner::Unsupported(_) => false,
+                EncoderInner::Zstd(c) => c.is_finished(),
+                EncoderInner::Br(c) => c.is_finished(),
             }
         }
 
@@ -4108,7 +4512,8 @@ mod deflate {
                 EncoderInner::Identity(c) => c.reset(),
                 EncoderInner::Gzip(c) => c.reset(),
                 EncoderInner::Deflate(c) => c.reset(),
-                EncoderInner::Unsupported(_) => {}
+                EncoderInner::Zstd(c) => c.reset(),
+                EncoderInner::Br(c) => c.reset(),
             }
         }
     }

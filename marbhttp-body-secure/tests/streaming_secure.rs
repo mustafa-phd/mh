@@ -386,4 +386,65 @@ mod std_secure_tests {
         }
         check_err(cfg.reader_for_encoding(Cursor::new(&bomb), b"zstd").unwrap(), CodecError::ExpansionRatioExceeded);
     }
+
+    #[test]
+    fn secure_decompression_brotli_window_bounds_reader_body_and_bombs() {
+        use marbhttp_body_secure::codec::{BrotliEncoder, CodecError, CompressionLevel, GzipEncoder, StreamCodec, DEFAULT_MAX_BROTLI_WINDOW_BYTES};
+
+        fn read_ok(mut r: impl Read) -> Vec<u8> {
+            let mut out = Vec::new();
+            r.read_to_end(&mut out).unwrap();
+            out
+        }
+        fn check_err(mut r: impl Read, exp: CodecError) {
+            super::io_err::assert_io_err(&r.read_to_end(&mut Vec::new()).unwrap_err(), ErrorKind::InvalidData, &exp);
+        }
+        fn encode_all(mut enc: impl StreamCodec, data: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut pos = 0usize;
+            loop {
+                let p = enc.process(&data[pos..], &mut tmp, true).unwrap();
+                pos += p.consumed;
+                out.extend_from_slice(&tmp[..p.produced]);
+                if p.finished {
+                    return out;
+                }
+            }
+        }
+
+        let cfg = SecureDecompressionConfig::new();
+        assert_eq!(cfg.max_brotli_window_bytes, DEFAULT_MAX_BROTLI_WINDOW_BYTES);
+
+        let plain = b"SecureDecompressionConfig brotli streaming payload! ".repeat(24);
+        let br_wire = encode_all(BrotliEncoder::with_level(CompressionLevel::Default), &plain);
+        assert!(br_wire.len() < plain.len());
+
+        assert_eq!(read_ok(cfg.br_reader(Cursor::new(&br_wire))), plain);
+        assert_eq!(read_ok(cfg.reader_for_encoding(Cursor::new(&br_wire), b"br").unwrap()), plain);
+        assert_eq!(super::body_drain::drain_body_data(cfg.body_for_encoding(Full::new(br_wire.as_slice()), b"BR").unwrap()).unwrap(), plain);
+
+        // Stacked "br, gzip" via reader_for_encoding
+        let stacked_wire = encode_all(GzipEncoder::new(), &br_wire);
+        assert_eq!(read_ok(cfg.reader_for_encoding(Cursor::new(&stacked_wire), b"br, gzip").unwrap()), plain);
+
+        // Window bound enforcement propagated to br_reader, decoder_for_encoding, body_for_encoding, and reader_for_encoding!
+        // BrotliEncoder emits WBITS=16 (64 KiB window); capping at 32 KiB must reject before allocating.
+        let tight_win = SecureDecompressionConfig::new().with_max_brotli_window_bytes(32 * 1024);
+        assert_eq!(tight_win.max_brotli_window_bytes, 32 * 1024);
+        check_err(tight_win.br_reader(Cursor::new(&br_wire)), CodecError::DecompressedTooLarge);
+        check_err(tight_win.reader_for_encoding(Cursor::new(&br_wire), b"br").unwrap(), CodecError::DecompressedTooLarge);
+        assert_eq!(tight_win.decoder_for_encoding(b"br").unwrap().process(&br_wire, &mut [0u8; 64], true), Err(CodecError::DecompressedTooLarge));
+        assert_eq!(super::body_drain::drain_body_data(tight_win.body_for_encoding(Full::new(br_wire.as_slice()), b"br").unwrap()), Err(CodecError::DecompressedTooLarge));
+
+        // Decompression bomb via br_reader and reader_for_encoding("br")
+        let bomb_wire = encode_all(BrotliEncoder::with_level(CompressionLevel::Default), &vec![0u8; 512 * 1024]);
+        assert!(bomb_wire.len() < 4096);
+        let ratio_cfg = SecureDecompressionConfig::new().with_max_output_bytes(2 * 1024 * 1024).with_max_expansion_ratio(20).with_ratio_grace_bytes(4096);
+        check_err(ratio_cfg.br_reader(Cursor::new(&bomb_wire)), CodecError::ExpansionRatioExceeded);
+        check_err(ratio_cfg.reader_for_encoding(Cursor::new(&bomb_wire), b"br").unwrap(), CodecError::ExpansionRatioExceeded);
+        let cap_cfg = SecureDecompressionConfig::new().with_max_output_bytes(16 * 1024).with_max_expansion_ratio(0);
+        check_err(cap_cfg.br_reader(Cursor::new(&bomb_wire)), CodecError::DecompressedTooLarge);
+        assert_eq!(super::body_drain::drain_body_data(cap_cfg.body_for_encoding(Full::new(bomb_wire.as_slice()), b"br").unwrap()), Err(CodecError::DecompressedTooLarge));
+    }
 }
