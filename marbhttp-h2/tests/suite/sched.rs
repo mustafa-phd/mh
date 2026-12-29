@@ -390,3 +390,60 @@ fn priority_scheduler_incremental_flag_transitions_preserve_ordering() {
     assert_eq!((sched2.next_stream(&conn2, true), sched2.next_stream(&conn2, true)), (Some(1), Some(1)));
     assert_eq!((sched2.next_stream(&conn2, false), sched2.next_stream(&conn2, false), sched2.next_stream(&conn2, false)), (Some(1), Some(3), None));
 }
+
+#[test]
+fn stream_table_default_randomized_seed_and_zero_seed_collision_resistance() {
+    // Adversarial power-of-two strides that collapse to a single bucket under unseeded `sid % cap`.
+    for (conn_idx, mut conn) in [
+        H2Connection::new(H2Config::new().with_max_concurrent_streams(512)),
+        H2Connection::with_seed(H2Config::new().with_max_concurrent_streams(512), 0),
+        H2Connection::with_seed(H2Config::new().with_max_concurrent_streams(512), 0xCAFE_BABE_DEAD_BEEF),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut sids = Vec::with_capacity(192);
+        let mut next_base = 1u32;
+        for stride in [256u32, 512, 1024] {
+            for i in 0..64u32 {
+                let sid = next_base + i * stride;
+                open_stream(&mut conn, sid, b"GET", b"/stride-dos", true);
+                sids.push(sid);
+            }
+            next_base = sids.last().copied().unwrap_or(1) + 2;
+        }
+        assert!(conn.has_stream_overflow(), "conn {conn_idx} should spill to seeded overflow");
+        assert_eq!((conn.active_stream_count(), conn.active_streams().len()), (192, 192));
+        for &sid in &sids {
+            assert_eq!(conn.stream_state(sid), StreamState::HalfClosedRemote);
+        }
+
+        // Close every other stream to exercise overflow removal & swap-remove compaction, then verify survivors.
+        let mut survivors = Vec::with_capacity(96);
+        for (idx, &sid) in sids.iter().enumerate() {
+            if idx % 2 == 0 {
+                conn.close_local(sid);
+                assert_eq!(conn.stream_state(sid), StreamState::Closed);
+            } else {
+                survivors.push(sid);
+            }
+        }
+        assert_eq!(conn.active_stream_count(), 96);
+        let mut active: Vec<u32> = conn.active_streams().map(|(id, _)| id).collect();
+        active.sort_unstable();
+        assert_eq!(active, survivors);
+
+        // Open a fresh adversarial stride wave after compaction.
+        let wave2_base = sids.last().copied().unwrap_or(1) + 256;
+        let wave2: Vec<u32> = (0..64u32).map(|i| wave2_base + i * 512).collect();
+        for &sid in &wave2 {
+            open_stream(&mut conn, sid, b"GET", b"/stride-wave2", true);
+        }
+        assert_eq!(conn.active_stream_count(), 160);
+        for &sid in survivors.iter().chain(wave2.iter()) {
+            assert_eq!(conn.stream_state(sid), StreamState::HalfClosedRemote);
+        }
+        close_all(&mut conn, survivors.into_iter().chain(wave2));
+        assert_eq!((conn.active_stream_count(), conn.active_streams().count()), (0, 0));
+    }
+}
