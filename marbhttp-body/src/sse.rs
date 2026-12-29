@@ -72,7 +72,8 @@ enum SseState {
     Line,
     Errored,
 }
-#[doc = "Zero-cost decode policy trait parameterizing [`SseDecoder`] and `SseEventDecoder`."]
+#[cfg_attr(feature = "alloc", doc = "Zero-cost decode policy trait parameterizing [`SseDecoder`] and [`SseEventDecoder`].")]
+#[cfg_attr(not(feature = "alloc"), doc = "Zero-cost decode policy trait parameterizing [`SseDecoder`] and `SseEventDecoder`.")]
 pub trait SsePolicy: Copy {
     #[doc = "Returns the effective [`SseConfig`] limits for this policy."]
     fn config(&self) -> SseConfig;

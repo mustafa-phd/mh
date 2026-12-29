@@ -2081,7 +2081,8 @@ fn copy_at(dst: &mut [u8], p: &mut usize, s: &[u8]) {
 macro_rules! cadd { ($a:expr $(, $b:expr)*) => {{ let mut v: u64 = $a; $(let Some(n) = v.checked_add($b) else { return None }; v = n;)* v }}; }
 const ENC_FLG_FINISHED: u8 = 1;
 const ENC_FLG_NEEDS_QUOTES: u8 = 2;
-#[doc = "Compile-time encoding policy for [`MultipartEncoder`] and `MultipartBodyBuilder`."]
+#[cfg_attr(feature = "alloc", doc = "Compile-time encoding policy for [`MultipartEncoder`] and [`MultipartBodyBuilder`].")]
+#[cfg_attr(not(feature = "alloc"), doc = "Compile-time encoding policy for [`MultipartEncoder`] and `MultipartBodyBuilder`.")]
 pub trait MultipartEncodePolicy: Copy {
     #[doc = "Whether synthetic part headers (`Content-Disposition`, `Content-Type`, `Content-Range`) are charged to [`Self::check_header`]."]
     const CHARGE_SYNTHETIC_HEADERS: bool = false;
@@ -2115,7 +2116,8 @@ pub trait MultipartEncodePolicy: Copy {
     #[inline(always)]
     fn reset(&mut self) {}
 }
-#[doc = "Configuration-driven policy factory enabling policy-parameterized [`MultipartEncoder`] and `MultipartBodyBuilder` constructors."]
+#[cfg_attr(feature = "alloc", doc = "Configuration-driven policy factory enabling policy-parameterized [`MultipartEncoder`] and [`MultipartBodyBuilder`] constructors.")]
+#[cfg_attr(not(feature = "alloc"), doc = "Configuration-driven policy factory enabling policy-parameterized [`MultipartEncoder`] and `MultipartBodyBuilder` constructors.")]
 pub trait MultipartPolicyConfig: MultipartEncodePolicy {
     #[doc = "Configuration type accepted by policy-parameterized constructors."]
     type Config: Copy;
