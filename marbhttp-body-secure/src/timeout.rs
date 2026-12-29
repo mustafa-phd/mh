@@ -348,6 +348,45 @@ impl BodyTimeoutGuard {
             return Ok(val);
         }
         let pre_now = clock.now();
+        // Steady-state hot path: a single monotonic clock sample before `op()` rejects already-expired
+        // streams without invoking `op()`, and updates progress/throughput on non-empty reads without a
+        // redundant second clock query. Because `last_progress_ns` is anchored to `pre_now`, any stall
+        // inside `op()` remains fully accounted for on the next read or EOF/error check.
+        if self.started_ns < SLOW_NS
+            && let Some(now_ns) = duration_to_fast_ns(pre_now)
+        {
+            if now_ns > self.min_deadline_ns {
+                self.fail_deadline_fast(now_ns).map_err(&map_timeout)?;
+            }
+            return match op() {
+                Ok(val) => {
+                    let bytes = bytes_of(&val);
+                    if bytes > 0 {
+                        self.bytes_received = self.bytes_received.saturating_add(bytes as u64);
+                        self.last_progress_ns = now_ns;
+                        if self.idle_timeout_ns != u64::MAX {
+                            let idle_dl = now_ns.saturating_add(self.idle_timeout_ns);
+                            self.idle_deadline_ns = idle_dl;
+                            self.min_deadline_ns = self.total_deadline_ns.min(idle_dl);
+                        }
+                        if now_ns > self.grace_end_ns {
+                            let elapsed_ns = now_ns.saturating_sub(self.started_ns);
+                            if u128::from(self.bytes_received) * 1_000_000_000 < u128::from(self.config.min_bytes_per_sec) * u128::from(elapsed_ns) {
+                                self.fail(BodyTimeoutError::ThroughputTooLow).map_err(&map_timeout)?;
+                            }
+                        }
+                        Ok(val)
+                    } else {
+                        self.record_progress_unchecked(0, clock.now()).map_err(&map_timeout)?;
+                        Ok(val)
+                    }
+                }
+                Err(e) => {
+                    self.record_progress_unchecked(0, clock.now()).map_err(&map_timeout)?;
+                    Err(e)
+                }
+            };
+        }
         self.check_deadlines(pre_now).map_err(&map_timeout)?;
         match op() {
             Ok(val) => {

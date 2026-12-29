@@ -143,6 +143,67 @@ fn body_timeout_guard_and_timeout_body_no_std_and_clock_reads() {
 
     let mut gd = BodyTimeoutGuard::new(disabled);
     assert!(gd.check(Duration::from_secs(100)).is_ok() && gd.record_progress(10, Duration::from_secs(200)).is_ok() && gd.bytes_received() == 10);
+
+    // Steady-state hot path must query clock only ONCE per non-empty read (2 reads on first call to anchor + check blocking first read,
+    // 1 read per subsequent non-empty frame, 2 reads on EOF, 0 reads once latched).
+    let hot_clk = CountingClock::new(0);
+    let hot_cfg = BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_secs(5))).with_total_deadline(Some(Duration::from_secs(20))).with_min_bytes_per_sec(5).with_throughput_grace(Duration::from_secs(2));
+    let frames =
+        IterBody::new([Ok::<BodyFrame<&[u8], ()>, core::convert::Infallible>(BodyFrame::Data(b"chunk-1")), Ok(BodyFrame::Data(b"chunk-2")), Ok(BodyFrame::Data(b"chunk-3")), Ok(BodyFrame::Data(b"chunk-4"))].into_iter());
+    let mut hot_tb = TimeoutBody::new(frames, hot_cfg, &hot_clk);
+    assert!(matches!(hot_tb.next_frame().unwrap(), Some(BodyFrame::Data(b"chunk-1"))));
+    assert_eq!(hot_clk.reads.get(), 2, "first read anchors start + checks post-read");
+    hot_clk.advance(Duration::from_secs(1));
+    assert!(matches!(hot_tb.next_frame().unwrap(), Some(BodyFrame::Data(b"chunk-2"))));
+    assert_eq!(hot_clk.reads.get(), 3, "steady-state read #2 must query clock once");
+    hot_clk.advance(Duration::from_secs(1));
+    assert!(matches!(hot_tb.next_frame().unwrap(), Some(BodyFrame::Data(b"chunk-3"))));
+    assert_eq!(hot_clk.reads.get(), 4, "steady-state read #3 must query clock once");
+    hot_clk.advance(Duration::from_secs(1));
+    assert!(matches!(hot_tb.next_frame().unwrap(), Some(BodyFrame::Data(b"chunk-4"))));
+    assert_eq!(hot_clk.reads.get(), 5, "steady-state read #4 must query clock once");
+    assert_eq!(hot_tb.next_frame().unwrap(), None);
+    assert_eq!(hot_clk.reads.get(), 7, "EOF read checks clock before and after");
+
+    // Exact nanosecond boundary semantics for idle timeout, total deadline, and throughput grace/rate.
+    let exact_cfg = BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_secs(5))).with_total_deadline(Some(Duration::from_secs(10))).with_min_bytes_per_sec(100).with_throughput_grace(Duration::from_secs(2));
+    let mut eg = BodyTimeoutGuard::new(exact_cfg);
+    assert_eq!(eg.record_progress(200, Duration::from_secs(0)), Ok(()));
+    // Exactly at grace boundary (2s) and exact idle boundary (5s) still pass when rate >= 100 B/s.
+    assert_eq!(eg.record_progress(300, Duration::from_secs(5)), Ok(()));
+    // Exactly at idle + total boundary (10s) with 1000 bytes (100 B/s) passes.
+    assert_eq!(eg.record_progress(500, Duration::from_secs(10)), Ok(()));
+    // 1 ns past total deadline fails immediately with TotalDeadlineExceeded.
+    assert_eq!(eg.record_progress(500, Duration::new(10, 1)), Err(BodyTimeoutError::TotalDeadlineExceeded));
+
+    let mut ig = BodyTimeoutGuard::new(exact_cfg);
+    assert_eq!(ig.record_progress(600, Duration::from_secs(0)), Ok(()));
+    // 1 ns past idle timeout fails immediately with IdleTimeout.
+    assert_eq!(ig.record_progress(600, Duration::new(5, 1)), Err(BodyTimeoutError::IdleTimeout));
+
+    // Mid-stream stall inside op() on call #2 is still accounted for on call #3 because last_progress_ns anchors to pre_now.
+    struct MidStallBody<'a> {
+        clk: &'a CountingClock,
+        step: usize,
+    }
+    impl Body for MidStallBody<'_> {
+        type Data = &'static [u8];
+        type Trailers = ();
+        type Error = core::convert::Infallible;
+        fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
+            self.step += 1;
+            if self.step == 2 {
+                self.clk.advance(Duration::from_secs(6));
+            }
+            Ok(if self.step <= 3 { Some(BodyFrame::Data(b"ok")) } else { None })
+        }
+    }
+    let stall_clk = CountingClock::new(0);
+    let stall_cfg = BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_secs(5))).with_total_deadline(Some(Duration::from_secs(30))).with_min_bytes_per_sec(0);
+    let mut stall_tb = TimeoutBody::new(MidStallBody { clk: &stall_clk, step: 0 }, stall_cfg, &stall_clk);
+    assert!(matches!(stall_tb.next_frame().unwrap(), Some(BodyFrame::Data(b"ok"))));
+    assert!(matches!(stall_tb.next_frame().unwrap(), Some(BodyFrame::Data(b"ok"))));
+    assert_eq!(stall_tb.next_frame(), Err(TimeoutBodyError::Timeout(BodyTimeoutError::IdleTimeout)));
 }
 
 #[cfg(feature = "alloc")]

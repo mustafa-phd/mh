@@ -2640,12 +2640,13 @@ mod deflate {
     const WIN_MASK: usize = WIN_SIZE - 1;
     const MAX_MATCH: usize = 258;
     const MIN_MATCH: usize = 3;
-    const SLIDE_TRIGGER: usize = 65535 - MAX_MATCH;
-    const HASH_BITS: usize = 12;
+    const SLIDE_TRIGGER: usize = 2 * WIN_SIZE;
+    const WIN_BUF_LEN: usize = 2 * WIN_SIZE + MAX_MATCH;
+    const HASH_BITS: usize = 15;
     const HASH_SIZE: usize = 1 << HASH_BITS;
     const HASH_MASK: usize = HASH_SIZE - 1;
     const TOK_CAP: usize = 16384;
-    const TABLES_LEN: usize = HASH_SIZE + WIN_SIZE + TOK_CAP;
+    const HEAD_PREV_LEN: usize = HASH_SIZE + WIN_SIZE;
     const MAX_STORED_BLOCK: usize = 65535;
 
     use super::{bit_rev_u16, CL_ORDER, DIST_BASE, DIST_EXTRA, FIXED_DIST_LUT, LEN_BASE, LEN_EXTRA};
@@ -2701,6 +2702,12 @@ mod deflate {
     fn hash3_bits(win: &[u8], idx: usize, shift: u32, mask: usize) -> usize {
         let v = (u32::from(win[idx]) << 16) | (u32::from(win[idx + 1]) << 8) | u32::from(win[idx + 2]);
         ((v.wrapping_mul(0x1E35_A7BD)) >> shift) as usize & mask
+    }
+
+    #[inline(always)]
+    fn hash4_bits(win: &[u8], idx: usize, shift: u32, mask: usize) -> usize {
+        let v = u32::from_le_bytes([win[idx], win[idx + 1], win[idx + 2], win[idx + 3]]);
+        ((v.wrapping_mul(0x9E37_79B1)) >> shift) as usize & mask
     }
 
     struct BitWriter<'a> {
@@ -2952,8 +2959,8 @@ mod deflate {
         const fn max_chain(self) -> usize {
             match self {
                 Self::None => 0,
-                Self::Fast => 4,
-                Self::Default => 12,
+                Self::Fast => 1,
+                Self::Default => 4,
             }
         }
 
@@ -2962,7 +2969,7 @@ mod deflate {
             match self {
                 Self::None => 0,
                 Self::Fast => 32,
-                Self::Default => 64,
+                Self::Default => 32,
             }
         }
 
@@ -2970,8 +2977,8 @@ mod deflate {
         const fn max_insert(self) -> usize {
             match self {
                 Self::None => 0,
-                Self::Fast => 16,
-                Self::Default => 32,
+                Self::Fast => 1,
+                Self::Default => 3,
             }
         }
 
@@ -3043,31 +3050,42 @@ mod deflate {
     }
 
     #[inline(always)]
-    fn find_best_match(buf: &[u8], pos: usize, avail: usize, head: &mut [u16], prev: &mut [u16], p: Lz77Params) -> (usize, usize) {
-        if avail < MIN_MATCH {
+    fn find_best_match<const HASH4: bool, const DIRECT: bool>(buf: &[u8], pos: usize, avail: usize, win_base: u32, head: &mut [u32], prev: &mut [u32], p: Lz77Params) -> (usize, usize) {
+        let min_need = if HASH4 { 4 } else { MIN_MATCH };
+        if avail < min_need {
             return (0, 0);
         }
-        let h = hash3_bits(buf, pos, p.hash_shift, p.hash_mask);
-        let mut cand = usize::from(head[h]);
-        prev[pos & p.prev_mask] = head[h];
-        head[h] = (pos + 1) as u16;
+        let h = if HASH4 { hash4_bits(buf, pos, p.hash_shift, p.hash_mask) } else { hash3_bits(buf, pos, p.hash_shift, p.hash_mask) };
+        let abs_pos = win_base + (pos as u32);
+        let mut cand = head[h];
+        if !DIRECT {
+            prev[(abs_pos as usize) & p.prev_mask] = cand;
+        }
+        head[h] = abs_pos + 1;
 
         let max_len = avail.min(MAX_MATCH);
         let cur_s = &buf[pos..pos + max_len];
-        let min_pos = pos.saturating_sub(WIN_SIZE);
+        let min_abs = abs_pos.saturating_sub(WIN_SIZE as u32).max(win_base);
         let mut steps = p.max_chain;
+        let cur_u32 = if HASH4 { u32::from_le_bytes([cur_s[0], cur_s[1], cur_s[2], cur_s[3]]) } else { 0 };
         let (b0, b1, b2) = (cur_s[0], cur_s[1], cur_s[2]);
         let (mut best_len, mut best_dist) = (0usize, 0usize);
 
         while cand > 0 && steps > 0 {
-            let cpos = cand - 1;
-            if cpos < min_pos || cpos >= pos {
+            let c_abs = cand - 1;
+            if c_abs < min_abs || c_abs >= abs_pos {
                 break;
             }
+            let cpos = (c_abs - win_base) as usize;
             let cand_s = &buf[cpos..cpos + max_len];
-            if (best_len < MIN_MATCH || cand_s[best_len] == cur_s[best_len]) && cand_s[0] == b0 && cand_s[1] == b1 && cand_s[2] == b2 {
-                let mut mlen = 3usize;
-                for (ca, cb) in cand_s[3..].as_chunks::<8>().0.iter().zip(cur_s[3..].as_chunks::<8>().0) {
+            let prefix_ok = if HASH4 {
+                (best_len < 4 || cand_s[best_len] == cur_s[best_len]) && u32::from_le_bytes([cand_s[0], cand_s[1], cand_s[2], cand_s[3]]) == cur_u32
+            } else {
+                (best_len < MIN_MATCH || cand_s[best_len] == cur_s[best_len]) && cand_s[0] == b0 && cand_s[1] == b1 && cand_s[2] == b2
+            };
+            if prefix_ok {
+                let mut mlen = min_need;
+                for (ca, cb) in cand_s[min_need..].as_chunks::<8>().0.iter().zip(cur_s[min_need..].as_chunks::<8>().0) {
                     let diff = u64::from_le_bytes(*ca) ^ u64::from_le_bytes(*cb);
                     if diff != 0 {
                         mlen += (diff.trailing_zeros() >> 3) as usize;
@@ -3088,21 +3106,31 @@ mod deflate {
                     }
                 }
             }
-            cand = usize::from(prev[cpos & p.prev_mask]);
+            if DIRECT {
+                break;
+            }
             steps -= 1;
+            if steps == 0 {
+                break;
+            }
+            cand = prev[(c_abs as usize) & p.prev_mask];
         }
         (best_len, best_dist)
     }
 
     #[inline(always)]
-    fn insert_match_hashes(buf: &[u8], pos: usize, best_len: usize, end: usize, head: &mut [u16], prev: &mut [u16], p: Lz77Params) {
-        let limit = (pos + best_len).min(end.saturating_sub(2));
-        let cap = if best_len <= p.max_insert { limit } else { (pos + 4).min(limit) };
+    fn insert_match_hashes<const HASH4: bool, const DIRECT: bool>(buf: &[u8], pos: usize, best_len: usize, end: usize, win_base: u32, (head, prev): (&mut [u32], &mut [u32]), p: Lz77Params) {
+        let tail_guard = if HASH4 { 3 } else { 2 };
+        let limit = (pos + best_len).min(end.saturating_sub(tail_guard));
+        let cap = (pos + 1 + p.max_insert).min(limit);
         let mut cur = pos + 1;
         while cur < cap {
-            let h = hash3_bits(buf, cur, p.hash_shift, p.hash_mask);
-            prev[cur & p.prev_mask] = head[h];
-            head[h] = (cur + 1) as u16;
+            let h = if HASH4 { hash4_bits(buf, cur, p.hash_shift, p.hash_mask) } else { hash3_bits(buf, cur, p.hash_shift, p.hash_mask) };
+            let abs_cur = win_base + (cur as u32);
+            if !DIRECT {
+                prev[(abs_cur as usize) & p.prev_mask] = head[h];
+            }
+            head[h] = abs_cur + 1;
             cur += 1;
         }
     }
@@ -3121,21 +3149,21 @@ mod deflate {
     }
 
     #[inline]
-    fn lz77_scan_block(
-        buf: &[u8], (mut pos, end, min_lookahead, raw_limit): (usize, usize, usize, usize), (head, prev): (&mut [u16], &mut [u16]), (tokens, mut tok_len): (&mut [u16], usize), freqs: &mut BlockFreqsBuf,
+    fn lz77_scan_block<const HASH4: bool, const DIRECT: bool>(
+        buf: &[u8], (mut pos, end, min_lookahead, raw_limit, win_base): (usize, usize, usize, usize, u32), (head, prev): (&mut [u32], &mut [u32]), (tokens, mut tok_len): (&mut [u16], usize), freqs: &mut BlockFreqsBuf,
         params: Lz77Params, misses: &mut usize,
     ) -> (usize, usize) {
         let tok_cap = tokens.len();
         while end - pos >= min_lookahead && tok_len + 2 <= tok_cap && pos < raw_limit {
             let avail = end - pos;
-            let (best_len, best_dist) = find_best_match(buf, pos, avail, head, prev, params);
+            let (best_len, best_dist) = find_best_match::<HASH4, DIRECT>(buf, pos, avail, win_base, head, prev, params);
             if best_len >= MIN_MATCH {
                 *misses = 0;
                 tokens[tok_len] = 256 + (best_len - MIN_MATCH) as u16;
                 tokens[tok_len + 1] = (best_dist - 1) as u16;
                 tok_len += 2;
                 freqs.record_match(best_len, best_dist);
-                insert_match_hashes(buf, pos, best_len, end, head, prev, params);
+                insert_match_hashes::<HASH4, DIRECT>(buf, pos, best_len, end, win_base, (head, prev), params);
                 pos += best_len;
             } else {
                 *misses += 1;
@@ -3157,8 +3185,10 @@ mod deflate {
     pub struct DeflateEncoder {
         level: CompressionLevel,
         win: Vec<u8>,
-        tables: Vec<u16>,
+        head_prev: Vec<u32>,
+        tokens: Vec<u16>,
         freqs: Option<Box<BlockFreqsBuf>>,
+        win_base: u32,
         pos: usize,
         end: usize,
         block_raw_start: usize,
@@ -3194,8 +3224,10 @@ mod deflate {
             Self {
                 level,
                 win: Vec::new(),
-                tables: Vec::new(),
+                head_prev: Vec::new(),
+                tokens: Vec::new(),
                 freqs: None,
+                win_base: 0,
                 pos: 0,
                 end: 0,
                 block_raw_start: 0,
@@ -3222,15 +3254,19 @@ mod deflate {
         fn ensure_lz77_tables(&mut self, est_out: usize) {
             let init = self.win.is_empty();
             if init {
-                self.win = vec![0u8; 2 * WIN_SIZE];
+                self.win = vec![0u8; WIN_BUF_LEN];
                 self.freqs = Some(Box::new(BlockFreqsBuf::new()));
                 self.out_buf.reserve(est_out.clamp(256, 8192));
             }
+            if self.tokens.len() < TOK_CAP {
+                self.tokens.resize(TOK_CAP, 0);
+            }
             if init || self.hash_dirty {
-                if self.tables.len() < TABLES_LEN {
-                    self.tables.resize(TABLES_LEN, 0);
+                if self.head_prev.len() < HEAD_PREV_LEN {
+                    self.head_prev.resize(HEAD_PREV_LEN, 0);
                 }
-                self.tables[..HASH_SIZE].fill(0);
+                self.head_prev[..HASH_SIZE].fill(0);
+                self.win_base = 0;
                 self.hash_dirty = false;
             }
         }
@@ -3283,8 +3319,13 @@ mod deflate {
             self.pos -= WIN_SIZE;
             self.end -= WIN_SIZE;
             self.block_raw_start = self.block_raw_start.saturating_sub(WIN_SIZE);
-            for slot in &mut self.tables[..HASH_SIZE + WIN_SIZE] {
-                *slot = slot.saturating_sub(WIN_SIZE as u16);
+            if let Some(next_base) = self.win_base.checked_add(WIN_SIZE as u32)
+                && next_base <= u32::MAX - (WIN_BUF_LEN as u32 + 16)
+            {
+                self.win_base = next_base;
+            } else {
+                self.win_base = 0;
+                self.head_prev[..HASH_SIZE].fill(0);
             }
         }
 
@@ -3429,7 +3470,7 @@ mod deflate {
         fn flush_block(&mut self, is_final: bool) {
             let freqs = self.freqs.get_or_insert_with(|| Box::new(BlockFreqsBuf::new()));
             freqs.lit[256] = 1;
-            let tokens = &self.tables[HASH_SIZE + WIN_SIZE..HASH_SIZE + WIN_SIZE + self.tok_len];
+            let tokens = &self.tokens[..self.tok_len];
             let raw = &self.win[self.block_raw_start..self.pos];
             Self::write_block(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, tokens, raw, freqs, is_final);
             freqs.reset();
@@ -3446,13 +3487,17 @@ mod deflate {
                 8
             } else if end <= 4096 {
                 10
-            } else if end <= 8192 {
-                11
+            } else if end <= 16384 {
+                12
+            } else if end <= 65536 {
+                14
             } else {
                 HASH_BITS as u32
             };
             let hash_size = 1usize << hash_bits;
-            let prev_len = end.min(WIN_SIZE);
+            let is_fast = self.level == CompressionLevel::Fast;
+            let use_hash4 = is_fast || end > 8192;
+            let prev_len = if is_fast { 0 } else { end.min(WIN_SIZE) };
             let params = Lz77Params {
                 hash_shift: 32 - hash_bits,
                 hash_mask: hash_size - 1,
@@ -3461,15 +3506,18 @@ mod deflate {
                 nice_match: self.level.nice_match(),
                 max_insert: self.level.max_insert(),
             };
-            let tok_cap = end.min(TOK_CAP) + 2;
-            let needed = hash_size + prev_len + tok_cap;
-            if self.tables.len() < needed {
-                self.tables.resize(needed, 0);
+            let hp_needed = hash_size + prev_len;
+            if self.head_prev.len() < hp_needed {
+                self.head_prev.resize(hp_needed, 0);
             }
-            self.tables[..hash_size].fill(0);
+            self.head_prev[..hash_size].fill(0);
             self.hash_dirty = true;
-            let (head, rest) = self.tables[..needed].split_at_mut(hash_size);
-            let (prev, tokens) = rest.split_at_mut(prev_len);
+            let tok_cap = end.min(TOK_CAP) + 2;
+            if self.tokens.len() < tok_cap {
+                self.tokens.resize(tok_cap, 0);
+            }
+            let (head, prev) = self.head_prev[..hp_needed].split_at_mut(hash_size);
+            let tokens = &mut self.tokens[..tok_cap];
             let freqs = self.freqs.get_or_insert_with(|| Box::new(BlockFreqsBuf::new()));
             let (mut pos, mut misses) = (0usize, 0usize);
 
@@ -3478,7 +3526,13 @@ mod deflate {
                 let raw_limit = (block_start + MAX_STORED_BLOCK).min(end);
                 freqs.reset();
                 let tok_len;
-                (pos, tok_len) = lz77_scan_block(input, (pos, end, 1, raw_limit), (head, prev), (tokens, 0), freqs, params, &mut misses);
+                (pos, tok_len) = if is_fast {
+                    lz77_scan_block::<true, true>(input, (pos, end, 1, raw_limit, 0), (head, prev), (tokens, 0), freqs, params, &mut misses)
+                } else if use_hash4 {
+                    lz77_scan_block::<true, false>(input, (pos, end, 1, raw_limit, 0), (head, prev), (tokens, 0), freqs, params, &mut misses)
+                } else {
+                    lz77_scan_block::<false, false>(input, (pos, end, 1, raw_limit, 0), (head, prev), (tokens, 0), freqs, params, &mut misses)
+                };
                 freqs.lit[256] = 1;
                 let is_final = pos == end;
                 Self::write_block(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, &tokens[..tok_len], &input[block_start..pos], freqs, is_final);
@@ -3514,10 +3568,14 @@ mod deflate {
                 }
 
                 let freqs = self.freqs.get_or_insert_with(|| Box::new(BlockFreqsBuf::new()));
-                let (head, rest) = self.tables.split_at_mut(HASH_SIZE);
-                let (prev, tokens) = rest.split_at_mut(WIN_SIZE);
+                let (head, prev) = self.head_prev[..HEAD_PREV_LEN].split_at_mut(HASH_SIZE);
+                let tokens = &mut self.tokens[..TOK_CAP];
                 let raw_limit = (self.block_raw_start + MAX_STORED_BLOCK - MAX_MATCH).min(SLIDE_TRIGGER);
-                (self.pos, self.tok_len) = lz77_scan_block(&self.win, (self.pos, self.end, min_lookahead, raw_limit), (head, prev), (tokens, self.tok_len), freqs, params, &mut self.misses);
+                (self.pos, self.tok_len) = if self.level == CompressionLevel::Fast {
+                    lz77_scan_block::<true, true>(&self.win, (self.pos, self.end, min_lookahead, raw_limit, self.win_base), (head, prev), (tokens, self.tok_len), freqs, params, &mut self.misses)
+                } else {
+                    lz77_scan_block::<true, false>(&self.win, (self.pos, self.end, min_lookahead, raw_limit, self.win_base), (head, prev), (tokens, self.tok_len), freqs, params, &mut self.misses)
+                };
                 if self.tok_len > 0 {
                     let final_now = is_eof && self.pos == self.end;
                     if final_now || self.tok_len + 2 > TOK_CAP || self.pos - self.block_raw_start >= MAX_STORED_BLOCK - MAX_MATCH || self.pos >= SLIDE_TRIGGER {
@@ -3618,7 +3676,7 @@ mod deflate {
                 return Ok(self.finish_drain(output, out_pos, input.len()));
             }
 
-            if self.end == 0 && self.pos == 0 && is_eof && input.len() <= 65_536 {
+            if self.end == 0 && self.pos == 0 && is_eof && input.len() <= (u32::MAX as usize) - 1024 && (input.len() <= 65_536 || output.len() >= input.len() / 2) {
                 self.encode_oneshot(input);
                 return Ok(self.finish_drain(output, out_pos, input.len()));
             }
@@ -3681,7 +3739,7 @@ mod deflate {
         fn reset(&mut self) {
             if self.level == CompressionLevel::None {
                 self.win.clear();
-            } else if !self.tables.is_empty() {
+            } else if !self.head_prev.is_empty() {
                 self.hash_dirty = true;
             }
             if self.tok_len > 0
@@ -3690,6 +3748,7 @@ mod deflate {
                 f.reset();
             }
             self.out_buf.clear();
+            self.win_base = 0;
             self.misses = 0;
             (self.pos, self.end, self.block_raw_start, self.tok_len, self.out_pos, self.bit_buf, self.bit_len, self.finished_encoding, self.sync_flushing, self.done) = (0, 0, 0, 0, 0, 0, 0, false, false, false);
         }
