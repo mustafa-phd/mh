@@ -14,6 +14,7 @@ use marbhttp_header_secure::{
 
 pub(crate) const SLOT_NONE: u32 = u32::MAX;
 const INLINE_SLOTS: usize = 1;
+const FULL_INLINE_MASK: u16 = (1u16 << INLINE_SLOTS) - 1;
 const STREAM_SEED_FALLBACK: u64 = 0x9E37_79B9_7F4A_7C15;
 #[inline(always)]
 pub(crate) const fn normalize_stream_seed(seed: u64) -> u64 {
@@ -430,10 +431,13 @@ impl StreamOverflow {
     }
     #[cold]
     #[inline(never)]
-    fn materialize_active(&mut self, inline_sid: u32) {
+    fn materialize_active(&mut self, inline_mask: u16) {
         self.active_links.resize(INLINE_SLOTS + self.entries.len(), IntrusiveLink::EMPTY);
-        if inline_sid != 0 {
-            self.link_active(0);
+        let mut m = inline_mask;
+        while m != 0 {
+            let s = m.trailing_zeros();
+            m &= m - 1;
+            self.link_active(s);
         }
         for i in 0..self.entries.len() {
             if self.entries[i].sid != 0 {
@@ -521,20 +525,29 @@ impl StreamOverflow {
 
 #[derive(Clone, Debug)]
 pub(crate) struct StreamTable {
-    inline: StreamEntry,
+    inline: [StreamEntry; INLINE_SLOTS],
+    inline_sids: [u32; INLINE_SLOTS],
     overflow: Option<Box<StreamOverflow>>,
     count: u32,
     retain_cap: u32,
     hash_seed: u64,
+    inline_mask: u16,
 }
 impl StreamTable {
     #[inline]
-    pub(crate) fn new() -> Self {
-        Self::with_hash_seed(next_intmap_seed())
+    pub(crate) const fn new() -> Self {
+        Self { inline: [StreamEntry::EMPTY; INLINE_SLOTS], inline_sids: [0; INLINE_SLOTS], overflow: None, count: 0, retain_cap: 16, hash_seed: 0, inline_mask: 0 }
     }
     #[inline(always)]
     pub(crate) const fn with_hash_seed(seed: u64) -> Self {
-        Self { inline: StreamEntry::EMPTY, overflow: None, count: 0, retain_cap: 16, hash_seed: normalize_stream_seed(seed) }
+        Self { inline: [StreamEntry::EMPTY; INLINE_SLOTS], inline_sids: [0; INLINE_SLOTS], overflow: None, count: 0, retain_cap: 16, hash_seed: normalize_stream_seed(seed), inline_mask: 0 }
+    }
+    #[inline(always)]
+    fn seed_or_init(&mut self) -> u64 {
+        if self.hash_seed == 0 {
+            self.hash_seed = normalize_stream_seed(next_intmap_seed());
+        }
+        self.hash_seed
     }
     #[inline(always)]
     pub(crate) fn set_retain_cap(&mut self, cap: u32) {
@@ -556,27 +569,49 @@ impl StreamTable {
         self.count == 0
     }
     #[inline(always)]
+    fn find_inline_slot(&self, sid: u32) -> Option<u32> {
+        if self.inline_sids[0] == sid {
+            return Some(0);
+        }
+        if INLINE_SLOTS > 1 && self.inline_mask > 1 {
+            for (i, &slot_sid) in self.inline_sids.iter().enumerate().skip(1) {
+                if slot_sid == sid {
+                    return Some(i as u32);
+                }
+            }
+        }
+        None
+    }
+    #[inline(always)]
     pub(crate) fn active_head(&self) -> Option<u32> {
         if let Some(ov) = self.overflow.as_deref() {
             if !ov.active_links.is_empty() {
                 return ov.active.head();
             }
-            if self.inline.sid != 0 {
-                return Some(0);
+            if self.inline_mask != 0 {
+                return Some(self.inline_mask.trailing_zeros());
             }
             return (!ov.entries.is_empty()).then_some(INLINE_SLOTS as u32);
         }
-        (self.inline.sid != 0).then_some(0)
+        (self.inline_mask != 0).then(|| self.inline_mask.trailing_zeros())
     }
     #[inline(always)]
     pub(crate) fn next_active(&self, slot: u32) -> Option<u32> {
-        let ov = self.overflow.as_deref()?;
-        if !ov.active_links.is_empty() {
-            u32::from_link(ov.active_links[slot as usize].next)
-        } else {
-            let next = slot + 1;
-            ((next as usize) < INLINE_SLOTS + ov.entries.len()).then_some(next)
+        if let Some(ov) = self.overflow.as_deref()
+            && !ov.active_links.is_empty()
+        {
+            return u32::from_link(ov.active_links[slot as usize].next);
         }
+        if (slot as usize) < INLINE_SLOTS {
+            let rest = self.inline_mask & !((2u16 << slot) - 1);
+            if rest != 0 {
+                return Some(rest.trailing_zeros());
+            }
+            return self.overflow.as_deref().and_then(|ov| (!ov.entries.is_empty()).then_some(INLINE_SLOTS as u32));
+        }
+        let ov = self.overflow.as_deref()?;
+        let next = slot + 1;
+        ((next as usize) < INLINE_SLOTS + ov.entries.len()).then_some(next)
     }
     #[inline(always)]
     fn sorted_entry_idx(ov: &StreamOverflow, sid: u32) -> Option<usize> {
@@ -592,8 +627,8 @@ impl StreamTable {
     }
     #[inline(always)]
     pub(crate) fn slot_of_nonzero(&self, sid: u32) -> Option<u32> {
-        if self.inline.sid == sid {
-            return Some(0);
+        if let Some(s) = self.find_inline_slot(sid) {
+            return Some(s);
         }
         let ov = self.overflow.as_deref()?;
         if ov.last_sid == sid {
@@ -610,18 +645,18 @@ impl StreamTable {
     }
     #[inline(always)]
     pub(crate) fn get_slot(&self, slot: u32) -> &StreamEntry {
-        if slot == 0 {
-            &self.inline
+        if (slot as usize) < INLINE_SLOTS {
+            &self.inline[slot as usize]
         } else {
-            self.overflow.as_deref().map_or(&self.inline, |ov| &ov.entries[(slot as usize) - INLINE_SLOTS])
+            self.overflow.as_deref().map_or(&self.inline[0], |ov| &ov.entries[(slot as usize) - INLINE_SLOTS])
         }
     }
     #[inline(always)]
     pub(crate) fn get_slot_mut(&mut self, slot: u32) -> &mut StreamEntry {
-        if slot == 0 {
-            &mut self.inline
+        if (slot as usize) < INLINE_SLOTS {
+            &mut self.inline[slot as usize]
         } else {
-            self.overflow.as_deref_mut().map_or(&mut self.inline, |ov| &mut ov.entries[(slot as usize) - INLINE_SLOTS])
+            self.overflow.as_deref_mut().map_or(&mut self.inline[0], |ov| &mut ov.entries[(slot as usize) - INLINE_SLOTS])
         }
     }
     #[inline(always)]
@@ -630,10 +665,11 @@ impl StreamTable {
     }
     #[inline(always)]
     pub(crate) fn get_mut_with_slot_nonzero(&mut self, sid: u32) -> Option<(u32, &mut StreamEntry)> {
-        if self.inline.sid == sid {
-            return Some((0, &mut self.inline));
+        if let Some(s) = self.find_inline_slot(sid) {
+            return Some((s, &mut self.inline[s as usize]));
         }
-        let hash_seed = self.hash_seed;
+        self.overflow.as_ref()?;
+        let hash_seed = self.seed_or_init();
         let count = self.count as usize;
         let ov = self.overflow.as_deref_mut()?;
         if ov.last_sid == sid {
@@ -662,23 +698,29 @@ impl StreamTable {
     }
     #[inline(always)]
     pub(crate) fn insert_first(&mut self, entry: StreamEntry) {
-        self.inline = entry;
+        self.inline_sids[0] = entry.sid;
+        self.inline[0] = entry;
+        self.inline_mask = 1;
         self.count = 1;
     }
     #[inline(always)]
     pub(crate) fn insert_slot(&mut self, sid: u32, entry: StreamEntry) -> u32 {
-        if self.inline.sid == 0 {
-            self.inline = entry;
+        if let Some(s) = self.find_inline_slot(sid) {
+            self.inline[s as usize] = entry;
+            return s;
+        }
+        if self.inline_mask != FULL_INLINE_MASK {
+            let s = (!self.inline_mask).trailing_zeros() as usize;
+            self.inline[s] = entry;
+            self.inline_sids[s] = sid;
+            self.inline_mask |= 1u16 << s;
             self.count += 1;
             if let Some(ov) = self.overflow.as_deref_mut()
                 && !ov.active_links.is_empty()
             {
-                ov.link_active(0);
+                ov.link_active(s as u32);
             }
-            return 0;
-        } else if self.inline.sid == sid {
-            self.inline = entry;
-            return 0;
+            return s as u32;
         }
         if let Some(ov) = self.overflow.as_deref_mut()
             && ov.free_head == SLOT_NONE
@@ -699,7 +741,7 @@ impl StreamTable {
     }
     #[inline(never)]
     fn insert_overflow(&mut self, sid: u32, entry: StreamEntry) -> u32 {
-        let hash_seed = self.hash_seed;
+        let hash_seed = self.seed_or_init();
         let ov = self.overflow.get_or_insert_with(|| Box::new(StreamOverflow::new(hash_seed)));
         let slot = if ov.free_head != SLOT_NONE {
             ov.sorted = false;
@@ -746,11 +788,14 @@ impl StreamTable {
     }
     #[inline(always)]
     pub(crate) fn remove_slot(&mut self, slot: u32) {
-        if slot == 0 {
-            self.inline.sid = 0;
+        if (slot as usize) < INLINE_SLOTS {
+            let s = slot as usize;
+            self.inline[s].sid = 0;
+            self.inline_sids[s] = 0;
+            self.inline_mask &= !(1u16 << s);
             self.count -= 1;
             if self.overflow.is_some() {
-                self.remove_slot0_overflow();
+                self.remove_inline_overflow(slot);
             }
         } else {
             self.remove_overflow(slot);
@@ -758,13 +803,13 @@ impl StreamTable {
     }
     #[cold]
     #[inline(never)]
-    fn remove_slot0_overflow(&mut self) {
+    fn remove_inline_overflow(&mut self, slot: u32) {
         if self.count == 0 {
             self.on_empty_overflow();
         } else if let Some(ov) = self.overflow.as_deref_mut()
             && !ov.active_links.is_empty()
         {
-            ov.unlink_active(0);
+            ov.unlink_active(slot);
         }
     }
     #[inline(never)]
@@ -774,20 +819,22 @@ impl StreamTable {
             self.on_empty_overflow();
             return;
         }
+        let hash_seed = self.seed_or_init();
+        let inline_mask = self.inline_mask;
         let Some(ov) = self.overflow.as_deref_mut() else { return };
         ov.sorted = false;
         if ov.last_slot == slot {
             ov.last_sid = 0;
         }
         if ov.active_links.is_empty() {
-            ov.materialize_active(self.inline.sid);
+            ov.materialize_active(inline_mask);
         }
         ov.unlink_active(slot);
         let idx = (slot as usize) - INLINE_SLOTS;
         let old_sid = ov.entries[idx].sid;
         (ov.entries[idx].sid, ov.entries[idx].links[0].next, ov.free_head) = (0, ov.free_head, slot);
         if ov.dir.is_empty() {
-            ov.rebuild_dir((self.count as usize) * 4, self.hash_seed);
+            ov.rebuild_dir((self.count as usize) * 4, hash_seed);
             return;
         }
         let di = ov.dir_index(old_sid);
@@ -800,7 +847,8 @@ impl StreamTable {
     }
     #[inline(always)]
     pub(crate) fn reset_for_upgrade(&mut self, retain_cap: u32) {
-        self.inline.sid = 0;
+        self.inline_sids = [0; INLINE_SLOTS];
+        self.inline_mask = 0;
         self.count = 0;
         self.retain_cap = retain_cap.clamp(16, 4096);
         if self.overflow.is_some() {
@@ -913,8 +961,8 @@ impl StreamQueues {
     }
     #[inline(always)]
     fn slot_link_mut<const Q: usize>(t: &mut StreamTable, s: u32) -> Option<&mut IntrusiveLink<u32>> {
-        if s == 0 {
-            Some(&mut t.inline.links[Q])
+        if (s as usize) < INLINE_SLOTS {
+            Some(&mut t.inline[s as usize].links[Q])
         } else {
             t.overflow.as_deref_mut().and_then(|ov| ov.entries.get_mut((s as usize) - INLINE_SLOTS)).map(|e| &mut e.links[Q])
         }
