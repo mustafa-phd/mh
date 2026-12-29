@@ -1011,4 +1011,21 @@ fn deflate_deep_huffman_oneshot_64k_streaming_none_and_checksum_boundaries() {
         assert_eq!((adler32_update(1, slice), adler32_update(adler32_update(1, &slice[..mid]), &slice[mid..])), (ref_adler32(slice), ref_adler32(slice)));
         assert_eq!((crc32_update(0, slice), crc32_update(crc32_update(0, &slice[..mid]), &slice[mid..])), (ref_crc32(0, slice), ref_crc32(0, slice)));
     }
+
+    // 5. Large (>64 KiB) compressible payload through uncapped oneshot and multi-slide streaming encoders.
+    let mut large_text = alloc::vec::Vec::with_capacity(160 * 1024);
+    for i in 0..2560usize {
+        let tag = [b'0' + ((i / 100) % 10) as u8, b'0' + ((i / 10) % 10) as u8, b'0' + (i % 10) as u8];
+        large_text.extend_from_slice(b"{\"service\":\"marbhttp\",\"status\":200,\"path\":\"/api/v1/item/");
+        large_text.extend_from_slice(&tag);
+        large_text.extend_from_slice(b"\"}\n");
+    }
+    for level in [CompressionLevel::Fast, CompressionLevel::Default] {
+        let mut enc = DeflateEncoder::with_level(level);
+        let oneshot = codec_all(DeflateEncoder::with_level(level), &large_text).unwrap();
+        let streamed = run_codec_chunked(&mut enc, &large_text, 16_384, 8_192).unwrap();
+        assert!(oneshot.len() < large_text.len() / 5 && streamed.len() < large_text.len() / 5);
+        assert_eq!(codec_all(DeflateDecoder::new(), &oneshot).unwrap(), large_text);
+        assert_eq!(codec_all(DeflateDecoder::new(), &streamed).unwrap(), large_text);
+    }
 }

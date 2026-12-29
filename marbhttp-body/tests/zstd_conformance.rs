@@ -805,5 +805,33 @@ mod alloc_zstd_tests {
             reusable.reset();
             assert_eq!(run_codec_chunked(&mut reusable, &frame, 7, 5).unwrap(), plain);
         }
+
+        // Multi-block 4-stream Huffman (Compressed + Treeless) verified both contiguously (zero-copy direct output)
+        // and chunked (partial input/output suspension + literals_buf reuse without per-block zero-fill).
+        let blk_plain: Vec<u8> = (0..1024usize).map(|i| ((i * 7 + (i >> 3)) & 3) as u8).collect();
+        let q = blk_plain.len().div_ceil(4);
+        let streams: Vec<Vec<u8>> = (0..4)
+            .map(|s| {
+                let mut bw = RevBitWriter::new();
+                for &b in &blk_plain[s * q..(s + 1) * q] {
+                    bw.push_bits(u32::from(b), 2);
+                }
+                bw.finish()
+            })
+            .collect();
+        let packed = pack_4streams(&streams);
+        let huff1 = [&[130u8, 0x22, 0x20][..], &packed].concat();
+        let lhdr1: u32 = 2 | (2 << 2) | ((blk_plain.len() as u32) << 4) | ((huff1.len() as u32) << 18);
+        let mut cblk1 = lhdr1.to_le_bytes().to_vec();
+        cblk1.extend_from_slice(&huff1);
+        cblk1.push(0);
+        let lhdr2: u32 = 3 | (2 << 2) | ((blk_plain.len() as u32) << 4) | ((packed.len() as u32) << 18);
+        let mut cblk2 = lhdr2.to_le_bytes().to_vec();
+        cblk2.extend_from_slice(&packed);
+        cblk2.push(0);
+        let expected = [blk_plain.as_slice(), blk_plain.as_slice()].concat();
+        let multi_frame = wrap_blocks(0x04, &[0x00], &[(2, &cblk1), (2, &cblk2)], Some(&expected));
+        assert_eq!(codec_all(ZstdDecoder::new(), &multi_frame).unwrap(), expected);
+        assert_eq!(run_codec_chunked(&mut ZstdDecoder::new(), &multi_frame, 19, 97).unwrap(), expected);
     }
 }

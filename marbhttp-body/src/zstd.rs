@@ -834,8 +834,9 @@ impl HuffTable {
         let table_size = 1usize << max_bits;
         bail_if!(acc != table_size, CE::InvalidData);
 
-        if self.entries.len() < table_size {
-            self.entries.resize(table_size, EMPTY_HUFF_ENTRY);
+        let full_table_len = 1usize << MAX_HUFF_BITS;
+        if self.entries.len() < full_table_len {
+            self.entries.resize(full_table_len, EMPTY_HUFF_ENTRY);
         }
         let entries = &mut self.entries[..table_size];
         for (sym, &w) in weights[..num_symbols].iter().enumerate() {
@@ -885,48 +886,127 @@ impl HuffTable {
     }
 
     fn decode_4streams_into(&self, streams: [&[u8]; 4], out: &mut [u8], q: usize) -> Result<(), CE> {
+        let Some(table) = self.entries.first_chunk::<{ 1 << MAX_HUFF_BITS }>() else {
+            return Err(CE::InvalidData);
+        };
+        let max_bits = self.max_bits;
+        bail_if!(max_bits == 0 || max_bits > MAX_HUFF_BITS, CE::InvalidData);
+        let shift = (64 - max_bits).max(64 - MAX_HUFF_BITS);
+        let table_mask = (1usize << MAX_HUFF_BITS) - 1;
+
         let (o1, rest) = out.split_at_mut(q);
         let (o2, rest) = rest.split_at_mut(q);
         let (o3, o4) = rest.split_at_mut(q);
         let rem = o4.len();
-        let outs = [o1, o2, o3, o4];
-        let mut readers = [RevBitReader::init(streams[0])?, RevBitReader::init(streams[1])?, RevBitReader::init(streams[2])?, RevBitReader::init(streams[3])?];
 
-        let max_bits = self.max_bits;
-        let shift = 64 - max_bits;
-        let entries = &self.entries[..1usize << max_bits];
-        let min_bits_4 = 4 * max_bits;
+        #[inline(always)]
+        fn init_fast_stream(data: &[u8]) -> Result<(&[u8], u8), CE> {
+            let Some(&last) = data.last() else {
+                return Err(CE::InvalidData);
+            };
+            bail_if!(last == 0, CE::InvalidData);
+            let c = (last.leading_zeros() as u8) + 1;
+            if c == 8 {
+                Ok((&data[..data.len() - 1], 0))
+            } else {
+                Ok((data, c))
+            }
+        }
+
+        let (mut s0, mut c0) = init_fast_stream(streams[0])?;
+        let (mut s1, mut c1) = init_fast_stream(streams[1])?;
+        let (mut s2, mut c2) = init_fast_stream(streams[2])?;
+        let (mut s3, mut c3) = init_fast_stream(streams[3])?;
+
+        // 4 symbols * 11 max bits = 44 <= 57 guaranteed valid bits per 64-bit reload.
+        let n4 = rem & !3;
+        let (ch0, _) = o1[..n4].as_chunks_mut::<4>();
+        let (ch1, _) = o2[..n4].as_chunks_mut::<4>();
+        let (ch2, _) = o3[..n4].as_chunks_mut::<4>();
+        let (ch3, _) = o4[..n4].as_chunks_mut::<4>();
 
         let mut i = 0usize;
-        while i + 4 <= rem {
-            let mut ready = true;
-            for j in 0..4 {
-                if readers[j].bits_in_buf < min_bits_4 {
-                    readers[j].refill(streams[j]);
-                }
-                ready &= readers[j].bits_in_buf >= min_bits_4;
-            }
-            if !ready {
+        for (((d0, d1), d2), d3) in ch0.iter_mut().zip(ch1).zip(ch2).zip(ch3) {
+            let (Some(w0), Some(w1), Some(w2), Some(w3)) = (s0.last_chunk::<8>(), s1.last_chunk::<8>(), s2.last_chunk::<8>(), s3.last_chunk::<8>()) else {
                 break;
+            };
+            let mut b0 = u64::from_le_bytes(*w0) << (c0 & 7);
+            let mut b1 = u64::from_le_bytes(*w1) << (c1 & 7);
+            let mut b2 = u64::from_le_bytes(*w2) << (c2 & 7);
+            let mut b3 = u64::from_le_bytes(*w3) << (c3 & 7);
+            let (mut n0, mut n1, mut n2, mut n3) = (c0 & 7, c1 & 7, c2 & 7, c3 & 7);
+
+            macro_rules! step {
+                ($idx:expr, shift) => {{
+                    let e0 = table[((b0 >> shift) as usize) & table_mask];
+                    let e1 = table[((b1 >> shift) as usize) & table_mask];
+                    let e2 = table[((b2 >> shift) as usize) & table_mask];
+                    let e3 = table[((b3 >> shift) as usize) & table_mask];
+                    d0[$idx] = e0.symbol;
+                    d1[$idx] = e1.symbol;
+                    d2[$idx] = e2.symbol;
+                    d3[$idx] = e3.symbol;
+                    b0 <<= e0.num_bits;
+                    b1 <<= e1.num_bits;
+                    b2 <<= e2.num_bits;
+                    b3 <<= e3.num_bits;
+                    n0 = n0.wrapping_add(e0.num_bits);
+                    n1 = n1.wrapping_add(e1.num_bits);
+                    n2 = n2.wrapping_add(e2.num_bits);
+                    n3 = n3.wrapping_add(e3.num_bits);
+                }};
+                ($idx:expr, last) => {{
+                    let e0 = table[((b0 >> shift) as usize) & table_mask];
+                    let e1 = table[((b1 >> shift) as usize) & table_mask];
+                    let e2 = table[((b2 >> shift) as usize) & table_mask];
+                    let e3 = table[((b3 >> shift) as usize) & table_mask];
+                    d0[$idx] = e0.symbol;
+                    d1[$idx] = e1.symbol;
+                    d2[$idx] = e2.symbol;
+                    d3[$idx] = e3.symbol;
+                    n0 = n0.wrapping_add(e0.num_bits);
+                    n1 = n1.wrapping_add(e1.num_bits);
+                    n2 = n2.wrapping_add(e2.num_bits);
+                    n3 = n3.wrapping_add(e3.num_bits);
+                }};
             }
-            for j in 0..4 {
-                let (mut b, mut nb) = (readers[j].bits, readers[j].bits_in_buf);
-                let dst = &mut outs[j][i..i + 4];
-                for slot in dst.iter_mut() {
-                    let e = entries[(b >> shift) as usize];
-                    b <<= e.num_bits;
-                    nb -= e.num_bits;
-                    *slot = e.symbol;
-                }
-                (readers[j].bits, readers[j].bits_in_buf) = (b, nb);
-            }
+
+            step!(0, shift);
+            step!(1, shift);
+            step!(2, shift);
+            step!(3, last);
+
+            // n <= 7 + 4*11 = 51 < 64, so (n >> 3) <= 6 < 8 <= s.len() (zero bounds checks).
+            s0 = &s0[..s0.len() - (usize::from(n0 >> 3) & 7)];
+            s1 = &s1[..s1.len() - (usize::from(n1 >> 3) & 7)];
+            s2 = &s2[..s2.len() - (usize::from(n2 >> 3) & 7)];
+            s3 = &s3[..s3.len() - (usize::from(n3 >> 3) & 7)];
+            c0 = n0 & 7;
+            c1 = n1 & 7;
+            c2 = n2 & 7;
+            c3 = n3 & 7;
             i += 4;
         }
 
+        #[inline(always)]
+        fn to_rev_reader(rem_data: &[u8], bit_off: u8) -> RevBitReader {
+            let mut r = if bit_off == 0 || rem_data.is_empty() {
+                RevBitReader { bits: 0, bits_in_buf: 0, byte_pos: rem_data.len() }
+            } else {
+                let last = rem_data[rem_data.len() - 1];
+                RevBitReader { bits: u64::from(last) << (56 + bit_off), bits_in_buf: 8 - bit_off, byte_pos: rem_data.len() - 1 }
+            };
+            r.refill(rem_data);
+            r
+        }
+
+        let mut readers = [to_rev_reader(s0, c0), to_rev_reader(s1, c1), to_rev_reader(s2, c2), to_rev_reader(s3, c3)];
+        let rem_streams = [s0, s1, s2, s3];
+        let outs = [o1, o2, o3, o4];
         for j in 0..4 {
             for slot in &mut outs[j][i..] {
-                readers[j].refill(streams[j]);
-                let e = entries[readers[j].peek_padded(max_bits)];
+                readers[j].refill(rem_streams[j]);
+                let e = table[readers[j].peek_padded(max_bits) & table_mask];
                 readers[j].consume(e.num_bits)?;
                 *slot = e.symbol;
             }
@@ -972,7 +1052,7 @@ struct SeqExecState {
 
 #[derive(Clone, Copy, Debug)]
 enum LiteralSource {
-    Decoded,
+    Decoded { len: usize },
     Raw { start: usize, len: usize },
     Rle { byte: u8, len: usize },
 }
@@ -1017,7 +1097,7 @@ impl ZstdInner {
             hasher: XxHash64::new(),
             block_buf: Vec::new(),
             literals_buf: Vec::new(),
-            lit_source: LiteralSource::Decoded,
+            lit_source: LiteralSource::Decoded { len: 0 },
             huff_table: HuffTable::new(),
             ll_bank: FseBank::new(),
             of_bank: FseBank::new(),
@@ -1044,8 +1124,7 @@ impl ZstdInner {
         self.ring.reset_frame(0);
         self.hasher.reset();
         self.block_buf.clear();
-        self.literals_buf.clear();
-        self.lit_source = LiteralSource::Decoded;
+        self.lit_source = LiteralSource::Decoded { len: 0 };
         self.huff_table.invalidate();
         self.ll_bank.clear_slot();
         self.of_bank.clear_slot();
@@ -1056,8 +1135,7 @@ impl ZstdInner {
     #[inline(always)]
     fn lit_len(&self) -> usize {
         match self.lit_source {
-            LiteralSource::Decoded => self.literals_buf.len(),
-            LiteralSource::Raw { len, .. } | LiteralSource::Rle { len, .. } => len,
+            LiteralSource::Decoded { len } | LiteralSource::Raw { len, .. } | LiteralSource::Rle { len, .. } => len,
         }
     }
 
@@ -1115,14 +1193,34 @@ impl ZstdInner {
         Ok(())
     }
 
-    fn decode_literals_section(&mut self) -> Result<usize, CE> {
-        let data = &self.block_buf;
+    #[inline]
+    fn decode_huff_literals_into(&mut self, huff_payload: &[u8], four_streams: bool, dst: &mut [u8]) -> Result<(), CE> {
+        let regen_size = dst.len();
+        if !four_streams {
+            self.huff_table.decode_stream_into(huff_payload, dst)
+        } else {
+            bail_if!(huff_payload.len() < 6 || regen_size < 6, CE::InvalidData);
+            let s = [0, 2, 4].map(|o| usize::from(u16::from_le_bytes([huff_payload[o], huff_payload[o + 1]])));
+            let sum123 = s[0].checked_add(s[1]).and_then(|x| x.checked_add(s[2])).ok_or(CE::InvalidData)?;
+            bail_if!(sum123 > huff_payload.len() - 6, CE::InvalidData);
+            let (st1, rest) = huff_payload[6..].split_at(s[0]);
+            let (st2, rest) = rest.split_at(s[1]);
+            let (st3, st4) = rest.split_at(s[2]);
+            let q = regen_size.div_ceil(4);
+            bail_if!(regen_size < 3 * q, CE::InvalidData);
+            self.huff_table.decode_4streams_into([st1, st2, st3, st4], dst, q)
+        }
+    }
+
+    /// Decodes the literals section from `data`. When `direct_out` is `Some(out)` and the block has
+    /// zero sequences with compressed/treeless literals that fit directly in `out`, decodes straight
+    /// into `out` and returns `Ok((consumed, Some(regen_size)))` to avoid copying through `literals_buf`.
+    fn decode_literals_section_from(&mut self, data: &[u8], direct_out: Option<&mut [u8]>) -> Result<(usize, Option<usize>), CE> {
         bail_if!(data.is_empty(), CE::InvalidData);
         let lh0 = data[0];
         let lit_type = lh0 & 0x03;
         let size_format = (lh0 >> 2) & 0x03;
-        self.lit_source = LiteralSource::Decoded;
-        self.literals_buf.clear();
+        self.lit_source = LiteralSource::Decoded { len: 0 };
 
         if lit_type == 0 || lit_type == 1 {
             let (regen_size, hdr_size) = match size_format {
@@ -1140,11 +1238,11 @@ impl ZstdInner {
             if lit_type == 0 {
                 bail_if!(hdr_size + regen_size > data.len(), CE::InvalidData);
                 self.lit_source = LiteralSource::Raw { start: hdr_size, len: regen_size };
-                return Ok(hdr_size + regen_size);
+                return Ok((hdr_size + regen_size, None));
             }
             bail_if!(hdr_size + 1 > data.len(), CE::InvalidData);
             self.lit_source = LiteralSource::Rle { byte: data[hdr_size], len: regen_size };
-            return Ok(hdr_size + 1);
+            return Ok((hdr_size + 1, None));
         }
 
         // Compressed (2) or Treeless (3) literals
@@ -1176,30 +1274,36 @@ impl ZstdInner {
             payload
         };
 
-        self.literals_buf.resize(regen_size, 0);
-        if !four_streams {
-            self.huff_table.decode_stream_into(huff_payload, &mut self.literals_buf)?;
-        } else {
-            bail_if!(huff_payload.len() < 6 || regen_size < 6, CE::InvalidData);
-            let s = [0, 2, 4].map(|o| usize::from(u16::from_le_bytes([huff_payload[o], huff_payload[o + 1]])));
-            let sum123 = s[0].checked_add(s[1]).and_then(|x| x.checked_add(s[2])).ok_or(CE::InvalidData)?;
-            bail_if!(sum123 > huff_payload.len() - 6, CE::InvalidData);
-            let (st1, rest) = huff_payload[6..].split_at(s[0]);
-            let (st2, rest) = rest.split_at(s[1]);
-            let (st3, st4) = rest.split_at(s[2]);
-            let q = regen_size.div_ceil(4);
-            bail_if!(regen_size < 3 * q, CE::InvalidData);
-            self.huff_table.decode_4streams_into([st1, st2, st3, st4], &mut self.literals_buf, q)?;
+        let seq_pos = hdr_size + comp_size;
+        if let Some(out) = direct_out
+            && seq_pos + 1 == data.len()
+            && data[seq_pos] == 0
+            && regen_size <= out.len()
+        {
+            self.decode_huff_literals_into(huff_payload, four_streams, &mut out[..regen_size])?;
+            return Ok((seq_pos, Some(regen_size)));
         }
-        Ok(hdr_size + comp_size)
+
+        if self.literals_buf.len() < regen_size {
+            self.literals_buf.resize(regen_size, 0);
+        }
+        let mut lit_buf = core::mem::take(&mut self.literals_buf);
+        let res = self.decode_huff_literals_into(huff_payload, four_streams, &mut lit_buf[..regen_size]);
+        self.literals_buf = lit_buf;
+        res?;
+        self.lit_source = LiteralSource::Decoded { len: regen_size };
+        Ok((seq_pos, None))
     }
 
-    fn prepare_compressed_block(&mut self) -> Result<(), CE> {
-        let mut pos = self.decode_literals_section()?;
-        let data_len = self.block_buf.len();
+    fn prepare_compressed_block_from(&mut self, data: &[u8], direct_out: Option<&mut [u8]>) -> Result<Option<usize>, CE> {
+        let (mut pos, direct_written) = self.decode_literals_section_from(data, direct_out)?;
+        if let Some(written) = direct_written {
+            return Ok(Some(written));
+        }
+        let data_len = data.len();
         bail_if!(pos >= data_len, CE::InvalidData);
 
-        let b0 = self.block_buf[pos];
+        let b0 = data[pos];
         pos += 1;
         let num_seq = if b0 == 0 {
             0usize
@@ -1207,12 +1311,12 @@ impl ZstdInner {
             usize::from(b0)
         } else if b0 < 255 {
             bail_if!(pos >= data_len, CE::InvalidData);
-            let n = ((usize::from(b0) - 128) << 8) + usize::from(self.block_buf[pos]);
+            let n = ((usize::from(b0) - 128) << 8) + usize::from(data[pos]);
             pos += 1;
             n
         } else {
             bail_if!(pos + 2 > data_len, CE::InvalidData);
-            let n = usize::from(self.block_buf[pos]) + (usize::from(self.block_buf[pos + 1]) << 8) + 0x7F00;
+            let n = usize::from(data[pos]) + (usize::from(data[pos + 1]) << 8) + 0x7F00;
             pos += 2;
             n
         };
@@ -1232,22 +1336,22 @@ impl ZstdInner {
                 pending_match_offset: 0,
                 block_produced: 0,
             });
-            return Ok(());
+            return Ok(None);
         }
 
         bail_if!(pos >= data_len, CE::InvalidData);
-        let modes = self.block_buf[pos];
+        let modes = data[pos];
         pos += 1;
         bail_if!((modes & 0x03) != 0, CE::InvalidData);
         let ll_mode = (modes >> 6) & 0x03;
         let of_mode = (modes >> 4) & 0x03;
         let ml_mode = (modes >> 2) & 0x03;
 
-        self.ll_bank.configure_mode(ll_mode, &self.block_buf, &mut pos, (&PREDEF_LL_TABLE, 6), (LL_BASE.len() - 1, MAX_LL_LOG))?;
-        self.of_bank.configure_mode(of_mode, &self.block_buf, &mut pos, (&PREDEF_OF_TABLE, 5), (31, MAX_OF_LOG))?;
-        self.ml_bank.configure_mode(ml_mode, &self.block_buf, &mut pos, (&PREDEF_ML_TABLE, 6), (ML_BASE.len() - 1, MAX_ML_LOG))?;
+        self.ll_bank.configure_mode(ll_mode, data, &mut pos, (&PREDEF_LL_TABLE, 6), (LL_BASE.len() - 1, MAX_LL_LOG))?;
+        self.of_bank.configure_mode(of_mode, data, &mut pos, (&PREDEF_OF_TABLE, 5), (31, MAX_OF_LOG))?;
+        self.ml_bank.configure_mode(ml_mode, data, &mut pos, (&PREDEF_ML_TABLE, 6), (ML_BASE.len() - 1, MAX_ML_LOG))?;
 
-        let seq_data = &self.block_buf[pos..];
+        let seq_data = &data[pos..];
         let mut reader = RevBitReader::init(seq_data)?;
         let (_, ll_log) = self.ll_bank.table()?;
         let (_, of_log) = self.of_bank.table()?;
@@ -1258,7 +1362,14 @@ impl ZstdInner {
 
         self.seq_exec =
             Some(SeqExecState { seq_data_start: pos, seq_remaining: num_seq, reader, ll_state, of_state, ml_state, lit_pos: 0, pending_lit_rem: 0, pending_match_rem: 0, pending_match_offset: 0, block_produced: 0 });
-        Ok(())
+        Ok(None)
+    }
+
+    fn prepare_compressed_block(&mut self, direct_out: Option<&mut [u8]>) -> Result<Option<usize>, CE> {
+        let block_buf = core::mem::take(&mut self.block_buf);
+        let res = self.prepare_compressed_block_from(&block_buf, direct_out);
+        self.block_buf = block_buf;
+        res
     }
 
     #[inline]
@@ -1283,13 +1394,13 @@ impl ZstdInner {
     #[inline(always)]
     fn copy_literals(source: LiteralSource, block_buf: &[u8], literals_buf: &[u8], lit_pos: usize, dst: &mut [u8]) {
         match source {
-            LiteralSource::Decoded => dst.copy_from_slice(&literals_buf[lit_pos..lit_pos + dst.len()]),
+            LiteralSource::Decoded { .. } => dst.copy_from_slice(&literals_buf[lit_pos..lit_pos + dst.len()]),
             LiteralSource::Raw { start, .. } => dst.copy_from_slice(&block_buf[start + lit_pos..start + lit_pos + dst.len()]),
             LiteralSource::Rle { byte, .. } => dst.fill(byte),
         }
     }
 
-    fn step_compressed_exec(&mut self, output: &mut [u8], out_pos: &mut usize) -> Result<bool, CE> {
+    fn step_compressed_exec_from(&mut self, block_buf: &[u8], output: &mut [u8], out_pos: &mut usize) -> Result<bool, CE> {
         let mut exec = self.seq_exec.take().ok_or(CE::InvalidData)?;
         let start_out = *out_pos;
         let out_len = output.len();
@@ -1309,8 +1420,7 @@ impl ZstdInner {
             } else {
                 (&[][..], &[][..], &[][..])
             };
-            let seq_data = &self.block_buf[exec.seq_data_start..];
-            let block_buf = &self.block_buf[..];
+            let seq_data = &block_buf[exec.seq_data_start..];
             let literals = &self.literals_buf[..];
 
             loop {
@@ -1468,6 +1578,26 @@ impl ZstdInner {
             }
             Err(e) => Err(e),
         }
+    }
+
+    fn step_compressed_exec(&mut self, output: &mut [u8], out_pos: &mut usize) -> Result<bool, CE> {
+        let block_buf = core::mem::take(&mut self.block_buf);
+        let res = self.step_compressed_exec_from(&block_buf, output, out_pos);
+        self.block_buf = block_buf;
+        res
+    }
+
+    #[inline]
+    fn finish_direct_literals(&mut self, output: &[u8], out_pos: &mut usize, written: usize) -> Result<(), CE> {
+        let produced = &output[*out_pos..*out_pos + written];
+        *out_pos += written;
+        if !produced.is_empty() {
+            if !self.last_block {
+                self.ring.push_slice(produced);
+            }
+            self.record_output(produced)?;
+        }
+        Ok(())
     }
 }
 
@@ -1757,13 +1887,35 @@ impl StreamCodec for ZstdDecoder {
                     if avail_in == 0 {
                         return Ok(false);
                     }
+                    // Contiguous fast path: decode directly from `input` without copying into `block_buf`.
+                    if inner.block_buf.is_empty() && avail_in >= inner.block_rem {
+                        let block_size = inner.block_rem;
+                        let block_data = &input[in_pos..in_pos + block_size];
+                        in_pos += block_size;
+                        inner.block_rem = 0;
+                        if let Some(written) = inner.prepare_compressed_block_from(block_data, Some(&mut output[out_pos..]))? {
+                            inner.finish_direct_literals(output, &mut out_pos, written)?;
+                            Self::finish_block(&mut state, inner)?;
+                        } else if inner.step_compressed_exec_from(block_data, output, &mut out_pos)? {
+                            Self::finish_block(&mut state, inner)?;
+                        } else {
+                            inner.block_buf.extend_from_slice(block_data);
+                            state = ZstdState::CompressedBlockExec;
+                            return Ok(false);
+                        }
+                        continue;
+                    }
                     let take = inner.block_rem.min(avail_in);
                     inner.block_buf.extend_from_slice(&input[in_pos..in_pos + take]);
                     in_pos += take;
                     inner.block_rem -= take;
                     if inner.block_rem == 0 {
-                        inner.prepare_compressed_block()?;
-                        state = ZstdState::CompressedBlockExec;
+                        if let Some(written) = inner.prepare_compressed_block(Some(&mut output[out_pos..]))? {
+                            inner.finish_direct_literals(output, &mut out_pos, written)?;
+                            Self::finish_block(&mut state, inner)?;
+                        } else {
+                            state = ZstdState::CompressedBlockExec;
+                        }
                     }
                 }
                 ZstdState::CompressedBlockExec => {
