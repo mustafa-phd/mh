@@ -533,3 +533,71 @@ fn std_sse_and_form_readers_and_read_error_sources() {
     assert_eq!((marbhttp_body::form::form_decode_into(b"hello+world%20%ZZ", &mut sink, true), sink.0.as_slice()), (Err(FormError::InvalidPercentEncoding), b"prefix:".as_slice()));
     assert_eq!((marbhttp_body::form::form_decode_into(b"hello+world%21", &mut sink, true), sink.0.as_slice()), (Ok(12), b"prefix:hello world!".as_slice()));
 }
+
+#[test]
+fn form_short_run_and_clean_scan_plus_ndjson_reader_sink_overflow_retry() {
+    use marbhttp_body::form::{FormConfig, FormDecoder, FormEncoder, FormError, FormStep};
+
+    // FormEncoder alternating short safe runs and frequent escapes.
+    let mut enc = FormEncoder::new();
+    let mut enc_buf = [0u8; 256];
+    let mut enc_sink = SliceSink::new(&mut enc_buf);
+    enc.field(b"a b/c+d=e&f", b"0123456789abcdef0123456789abcdef!x/y z", &mut enc_sink).unwrap();
+    assert_eq!(enc_sink.as_slice(), b"a+b%2Fc%2Bd%3De%26f=0123456789abcdef0123456789abcdef%21x%2Fy+z");
+
+    // FormDecoder clean-run SIMD scan with non-ASCII bytes at various offsets (0..20) under require_utf8 true/false.
+    for offset in [0usize, 7, 15, 16, 17] {
+        let mut raw = [b'a'; 36];
+        raw[3] = b'=';
+        raw[4 + offset] = 0xFF;
+        let mut strict = FormDecoder::new(FormConfig::new().with_require_utf8(true));
+        let mut pos = 0usize;
+        let mut saw_err = false;
+        while pos < raw.len() {
+            match strict.step(&raw[pos..]) {
+                Ok(FormStep::Name { consumed, .. } | FormStep::Value { consumed, .. } | FormStep::FieldEnd { consumed }) => pos += consumed,
+                Err(FormError::InvalidUtf8) => {
+                    saw_err = true;
+                    break;
+                }
+                other => panic!("unexpected strict result at offset {offset}: {other:?}"),
+            }
+        }
+        assert!(saw_err, "expected InvalidUtf8 at offset {offset}");
+
+        let mut lax = FormDecoder::new(FormConfig::new().with_require_utf8(false));
+        let mut lpos = 0usize;
+        while lpos < raw.len() {
+            match lax.step(&raw[lpos..]).unwrap() {
+                FormStep::Name { consumed, .. } | FormStep::Value { consumed, .. } | FormStep::FieldEnd { consumed } => lpos += consumed,
+                FormStep::Incomplete { .. } | FormStep::End { .. } => break,
+            }
+        }
+        let _ = lax.finish().unwrap();
+    }
+
+    // NdjsonReader SinkOverflow retry on both normal newline-terminated record and EOF trailing record.
+    #[cfg(feature = "std")]
+    {
+        use marbhttp_body::ndjson::{NdjsonConfig, NdjsonDecoder, NdjsonError, NdjsonReadError, NdjsonReader};
+        use std::io::Cursor;
+
+        let wire = b"{\"first\":\"0123456789\"}\n{\"last\":\"abcdefghij\"}";
+        let mut reader = NdjsonReader::<_, 16>::new(Cursor::new(wire.as_slice()), NdjsonDecoder::new(NdjsonConfig::new().with_allow_trailing_without_lf(true)));
+
+        let mut tiny = [0u8; 8];
+        assert!(matches!(reader.next_record_into_sink(&mut SliceSink::new(&mut tiny)), Err(NdjsonReadError::Ndjson(NdjsonError::SinkOverflow))));
+
+        let mut big = [0u8; 64];
+        let mut s1 = SliceSink::new(&mut big);
+        assert!(reader.next_record_into_sink(&mut s1).unwrap());
+        assert_eq!(s1.as_slice(), b"{\"first\":\"0123456789\"}");
+
+        // Trigger SinkOverflow on the trailing EOF record as well, then retry with a larger sink.
+        assert!(matches!(reader.next_record_into_sink(&mut SliceSink::new(&mut tiny)), Err(NdjsonReadError::Ndjson(NdjsonError::SinkOverflow))));
+        let mut s2 = SliceSink::new(&mut big);
+        assert!(reader.next_record_into_sink(&mut s2).unwrap());
+        assert_eq!(s2.as_slice(), b"{\"last\":\"abcdefghij\"}");
+        assert!(!reader.next_record_into_sink(&mut SliceSink::new(&mut big)).unwrap());
+    }
+}

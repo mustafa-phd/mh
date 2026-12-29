@@ -960,3 +960,50 @@ fn seeded_trailer_allowlist_semantic_eq_hash_and_compact_default_encoders() {
     let mut sink = SliceSink::new(&mut buf);
     assert_eq!((ce.finish_with_trailers([(b"X-Digest".as_slice(), b"ok".as_slice())], &mut sink), sink.as_slice()), (Ok(19), b"0\r\nX-Digest: ok\r\n\r\n".as_slice()));
 }
+
+#[test]
+fn trailer_allowlist_custom_known_mixed_and_swar_lookup() {
+    let sc = SecureBodyConfig::new();
+
+    // Custom-only (1, 2, 8, and full 16 entries) skips known-header classification.
+    let c2 = TrailerAllowlist::from_slice(&[b"X-Checksum-Sha256", b"X-Trace-Id"]);
+    assert!(c2.contains(b"x-checksum-sha256") && c2.contains(b"X-TRACE-ID"));
+    assert!(!c2.contains(b"x-checksum-sha255") && !c2.contains(b"ETag") && !c2.contains(b"X-Trace-Id2"));
+    assert_eq!(validate_trailers_with_allowlist(b"X-Checksum-Sha256: abc\r\nX-Trace-Id: 42\r\n", &sc, &c2), Ok(()));
+    assert_eq!(validate_trailers_with_allowlist(b"ETag: \"v1\"\r\n", &sc, &c2), Err(E::TrailerNotAllowed));
+
+    let names16: [&[u8]; 16] = [
+        b"X-Custom-Header-00",
+        b"X-Custom-Header-01",
+        b"X-Custom-Header-02",
+        b"X-Custom-Header-03",
+        b"X-Custom-Header-04",
+        b"X-Custom-Header-05",
+        b"X-Custom-Header-06",
+        b"X-Custom-Header-07",
+        b"X-Custom-Header-08",
+        b"X-Custom-Header-09",
+        b"X-Custom-Header-10",
+        b"X-Custom-Header-11",
+        b"X-Custom-Header-12",
+        b"X-Custom-Header-13",
+        b"X-Custom-Header-14",
+        b"X-Custom-Header-15",
+    ];
+    let c16 = TrailerAllowlist::try_from_slice(&names16).unwrap();
+    for n in names16 {
+        assert!(c16.contains(n));
+    }
+    assert!(c16.contains(b"x-custom-header-15") && !c16.contains(b"x-custom-header-16"));
+
+    // Known-only allowlist.
+    let known = TrailerAllowlist::from_slice(&[b"ETag", b"Server-Timing"]);
+    assert!(known.contains(b"etag") && known.contains(b"SERVER-TIMING") && !known.contains(b"X-Custom"));
+    assert_eq!(validate_trailers_with_allowlist(b"ETag: \"1\"\r\nServer-Timing: db;dur=1\r\n", &sc, &known), Ok(()));
+    assert_eq!(validate_trailers_with_allowlist(b"X-Custom: 1\r\n", &sc, &known), Err(E::TrailerNotAllowed));
+
+    // Mixed known + custom allowlist.
+    let mixed = TrailerAllowlist::from_slice(&[b"ETag", b"X-Digest-Sha256"]);
+    assert_eq!(validate_trailers_with_allowlist(b"etag: \"1\"\r\nx-digest-sha256: abcd\r\n", &sc, &mixed), Ok(()));
+    assert_eq!(validate_trailers_with_allowlist(b"Server-Timing: db;dur=1\r\n", &sc, &mixed), Err(E::TrailerNotAllowed));
+}

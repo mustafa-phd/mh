@@ -15,7 +15,7 @@
 use marbhttp_header_secure::_swar::{hash_bytes_wy, next_intmap_seed, splitmix64};
 pub use marbhttp_header_secure::ContentRange;
 use marbhttp_header_secure::{
-    _swar::{is_ctl_byte, scan_quoted_checked, skip_ows, u64_dec_len, walk_quoted_pairs, word_has_mask, write_u64_slice, HEX_LOWER, HEX_UPPER},
+    _swar::{is_ctl_byte, scan_quoted_checked, skip_ows, u64_dec_len, word_has_mask, write_u64_slice, HEX_LOWER, HEX_UPPER},
     bail_if,
     binary_http::write_atomic,
     content_disposition::_parse_disposition_raw_strict,
@@ -654,19 +654,64 @@ impl CdCache {
         Some(ContentDisposition { disposition_type: self.disp.get(base)?, name: self.name.get(base), filename: self.filename.get(base), filename_ext: self.filename_ext.get(base) })
     }
 }
+#[inline(always)]
+fn scan_param_clean_swar(s: &[u8]) -> usize {
+    let mut i = 0usize;
+    let (chunks, _) = s.as_chunks::<8>();
+    for c in chunks {
+        let w = u64::from_le_bytes(*c);
+        let ctl_lo = w.wrapping_sub(0x2020_2020_2020_2020) & !w & 0x8080_8080_8080_8080;
+        let m = ctl_lo | word_has_mask(w, 0x7F) | word_has_mask(w, b'\\') | word_has_mask(w, b'"');
+        if m != 0 {
+            return i + (m.trailing_zeros() >> 3) as usize;
+        }
+        i += 8;
+    }
+    while i < s.len() {
+        let b = s[i];
+        if is_strict_ctl(b) || b == b'\\' || b == b'"' {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
 #[inline]
-fn walk_param_strict(raw: &[u8], mut f: impl FnMut(u8) -> Result<(), ME>) -> Result<(), ME> {
-    walk_quoted_pairs(raw, is_strict_ctl, ME::InvalidContentDisposition, ME::InvalidContentDisposition, |c| {
-        bail_if!(is_strict_ctl(c), ME::InvalidContentDisposition);
-        f(c)
-    })
+fn walk_param_chunks<'a, const STRICT_CTL: bool>(raw: &'a [u8], mut on_slice: impl FnMut(&'a [u8]) -> Result<(), ME>) -> Result<(), ME> {
+    let mut i = 0usize;
+    while i < raw.len() {
+        let adv = scan_param_clean_swar(&raw[i..]);
+        if adv > 0 {
+            on_slice(&raw[i..i + adv])?;
+            i += adv;
+            if i == raw.len() {
+                break;
+            }
+        }
+        if raw[i] == b'\\' {
+            let &c = raw.get(i + 1).ok_or(ME::InvalidContentDisposition)?;
+            bail_if!(if STRICT_CTL { is_strict_ctl(c) } else { is_ctl_byte(c) }, ME::InvalidContentDisposition);
+            on_slice(&raw[i + 1..i + 2])?;
+            i += 2;
+        } else if !STRICT_CTL && raw[i] == b'\t' {
+            on_slice(&raw[i..i + 1])?;
+            i += 1;
+        } else {
+            return Err(ME::InvalidContentDisposition);
+        }
+    }
+    Ok(())
+}
+#[inline]
+fn walk_param_strict_chunks<'a>(raw: &'a [u8], on_slice: impl FnMut(&'a [u8]) -> Result<(), ME>) -> Result<(), ME> {
+    walk_param_chunks::<true>(raw, on_slice)
 }
 #[cfg(feature = "alloc")]
 #[inline]
 fn unescape_param_vec(raw: &[u8]) -> Result<alloc::vec::Vec<u8>, ME> {
     let mut out = alloc::vec::Vec::with_capacity(raw.len());
-    walk_param_strict(raw, |c| {
-        out.push(c);
+    walk_param_strict_chunks(raw, |seg| {
+        out.extend_from_slice(seg);
         Ok(())
     })?;
     Ok(out)
@@ -674,10 +719,10 @@ fn unescape_param_vec(raw: &[u8]) -> Result<alloc::vec::Vec<u8>, ME> {
 #[inline]
 fn unescaped_name_eq(raw: &[u8], target: &[u8]) -> Result<bool, ME> {
     let (mut idx, mut matched) = (0usize, true);
-    walk_param_strict(raw, |c| {
+    walk_param_strict_chunks(raw, |seg| {
         if matched {
-            if idx < target.len() && target[idx] == c {
-                idx += 1;
+            if target.get(idx..idx + seg.len()) == Some(seg) {
+                idx += seg.len();
             } else {
                 matched = false;
             }
@@ -1517,10 +1562,10 @@ impl<P: MultipartPolicy> MultipartDecoder<P> {
 fn match_escaped_field<M: MultipartRuleMatcher + ?Sized>(rules: &M, raw_name: &[u8], bs: usize) -> Result<Option<Option<u64>>, ME> {
     let (mut stack, mut len, mut overflowed) = ([0u8; 256], bs.min(256), bs > 256);
     stack[..len].copy_from_slice(&raw_name[..len]);
-    walk_param_strict(&raw_name[bs..], |c| {
-        if !overflowed && len < stack.len() {
-            stack[len] = c;
-            len += 1;
+    walk_param_strict_chunks(&raw_name[bs..], |seg| {
+        if !overflowed && seg.len() <= stack.len() - len {
+            stack[len..len + seg.len()].copy_from_slice(seg);
+            len += seg.len();
         } else {
             overflowed = true;
         }
@@ -1610,11 +1655,10 @@ pub fn decode_rfc8187_utf8<'b>(ext_value: &[u8], buf: &'b mut [u8]) -> Result<&'
 #[inline]
 fn unescape_into<'b, const STRICT_CTL: bool>(raw: &[u8], buf: &'b mut [u8]) -> Result<&'b [u8], ME> {
     let mut w = 0usize;
-    walk_quoted_pairs(raw, if STRICT_CTL { is_strict_ctl } else { is_ctl_byte }, ME::InvalidContentDisposition, ME::InvalidContentDisposition, |c| {
-        bail_if!(STRICT_CTL && is_strict_ctl(c), ME::InvalidContentDisposition);
-        bail_if!(w >= buf.len(), ME::SinkOverflow);
-        buf[w] = c;
-        w += 1;
+    walk_param_chunks::<STRICT_CTL>(raw, |seg| {
+        bail_if!(seg.len() > buf.len() - w, ME::SinkOverflow);
+        buf[w..w + seg.len()].copy_from_slice(seg);
+        w += seg.len();
         Ok(())
     })?;
     Ok(&buf[..w])
@@ -1814,11 +1858,31 @@ impl<'a> BatchSink<'a> {
     fn total_len(&self) -> usize {
         self.out.len() + self.pos
     }
+    #[inline(always)]
+    fn reserve(&mut self, additional: usize) {
+        self.out.reserve(additional);
+    }
     #[inline]
     fn flush(&mut self) -> Result<(), ME> {
         if self.pos > 0 {
             self.out.try_extend_from_slice(&self.buf[..self.pos])?;
             self.pos = 0;
+        }
+        Ok(())
+    }
+    #[inline(always)]
+    fn push_byte(&mut self, byte: u8) -> Result<(), ME> {
+        if self.pos < self.buf.len() {
+            self.buf[self.pos] = byte;
+            self.pos += 1;
+            return Ok(());
+        }
+        self.flush()?;
+        if !self.buf.is_empty() {
+            self.buf[0] = byte;
+            self.pos = 1;
+        } else {
+            self.out.try_push(byte)?;
         }
         Ok(())
     }
@@ -1859,28 +1923,28 @@ fn write_segments_dyn(out: &mut dyn ByteSink, segs: &[&[u8]]) -> Result<usize, M
     for s in segs {
         total = total.saturating_add(s.len());
     }
-    if !out.claim_is_zero_fill() {
-        if let Some(dst) = out.try_claim_slice(total) {
-            let mut p = 0;
-            for s in segs {
-                if !s.is_empty() {
-                    dst[p..p + s.len()].copy_from_slice(s);
-                    p += s.len();
-                }
+    if !out.claim_is_zero_fill()
+        && let Some(dst) = out.try_claim_slice(total)
+    {
+        let mut p = 0;
+        for s in segs {
+            if !s.is_empty() {
+                dst[p..p + s.len()].copy_from_slice(s);
+                p += s.len();
             }
-            return Ok(total);
         }
-        if total <= 256 {
-            let (mut tmp, mut p) = ([0u8; 256], 0);
-            for s in segs {
-                if !s.is_empty() {
-                    tmp[p..p + s.len()].copy_from_slice(s);
-                    p += s.len();
-                }
+        return Ok(total);
+    }
+    if total <= 256 {
+        let (mut tmp, mut p) = ([0u8; 256], 0);
+        for s in segs {
+            if !s.is_empty() {
+                tmp[p..p + s.len()].copy_from_slice(s);
+                p += s.len();
             }
-            out.try_extend_from_slice(&tmp[..total])?;
-            return Ok(total);
         }
+        out.try_extend_from_slice(&tmp[..total])?;
+        return Ok(total);
     }
     write_atomic(out, |out| -> Result<(), ME> {
         out.reserve(total);
@@ -2154,14 +2218,10 @@ impl<P: MultipartEncodePolicy> MultipartEncoder<P> {
             b.push(b"\r\n")
         };
         let n = write_atomic(out, |out| -> Result<(), ME> {
-            if out.claim_is_zero_fill() {
-                run(&mut BatchSink::new(out, &mut []))
-            } else {
-                let mut scratch = [0u8; 256];
-                let mut b = BatchSink::new(out, &mut scratch);
-                run(&mut b)?;
-                b.flush()
-            }
+            let mut scratch = [0u8; 256];
+            let mut b = BatchSink::new(out, &mut scratch);
+            run(&mut b)?;
+            b.flush()
         })?;
         self.commit_part_base(n)
     }
@@ -2248,6 +2308,7 @@ impl<P: MultipartEncodePolicy> MultipartEncoder<P> {
         if pref == fb.len() {
             return b.put(&[b"; filename=\"", fb, b"\"; filename*=UTF-8''", fb]);
         }
+        b.reserve(64usize.saturating_add(fb.len().saturating_mul(4)));
         b.put(&[b"; filename=\"", &fb[..pref]])?;
         let mut i = pref;
         while i < fb.len() {
@@ -2260,7 +2321,7 @@ impl<P: MultipartEncodePolicy> MultipartEncoder<P> {
             }
             let Some(&c) = fb.get(i) else { break };
             bail_if!(is_strict_ctl(c), ME::InvalidField);
-            b.push(b"_")?;
+            b.push_byte(b'_')?;
             i += 1;
         }
         b.put(&[b"\"; filename*=UTF-8''", &fb[..pref]])?;
