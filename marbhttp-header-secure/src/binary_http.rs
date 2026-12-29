@@ -250,7 +250,7 @@ fn scan_name_colon_simd(s: &[u8], pos: usize, strict_crlf: bool, truncated_large
     }
     scan_name_colon_tail(s, pos, i, strict_crlf, truncated_large)
 }
-#[inline(always)]
+#[inline]
 fn scan_val_eol_simd(s: &[u8], mut i: usize, strict_crlf: bool, truncated_large: bool) -> Result<(usize, usize, bool, bool), SecureError> {
     let mut val_bad = false;
     loop {
@@ -740,18 +740,32 @@ fn validate_request_reg_slow(headers: &[Header], buf: &[u8], prov: ValidationPro
     })?;
     Ok(st)
 }
+#[inline]
+fn merge_response_priority(prio: &mut Option<crate::ExtensiblePriority>, v: &[u8]) {
+    if let Some(cur) = prio.as_mut() {
+        let _ = cur.merge(v);
+    } else if let Some(p) = crate::ExtensiblePriority::parse(v) {
+        *prio = Some(p);
+    }
+}
 #[cold]
 #[inline(never)]
-fn validate_response_reg_slow(rest: &[Header], buf: &[u8], prov: ValidationProvenance, static_masks: bool, cfg: &SecureConfig) -> Result<Option<u64>, BinaryHttpError> {
-    let mut content_length = None;
+fn validate_response_reg_slow(
+    rest: &[Header], buf: &[u8], prov: ValidationProvenance, static_masks: bool, extract_priority: bool, cfg: &SecureConfig,
+) -> Result<(Option<u64>, Option<crate::ExtensiblePriority>), BinaryHttpError> {
+    let (mut content_length, mut priority) = (None, None);
     walk_reg_slow(rest, buf, prov, static_masks, 1, cfg, |name, value, _, is_sv, is_nf| {
         if name.len() == 14 && name == b"content-length" {
             parse_cl_checked(value, &mut content_length, cfg)
         } else {
-            validate_regular_val(name, value, is_sv, is_nf, cfg)
+            validate_regular_val(name, value, is_sv, is_nf, cfg)?;
+            if extract_priority && name.len() == 8 && name == b"priority" {
+                merge_response_priority(&mut priority, value);
+            }
+            Ok(())
         }
     })?;
-    Ok(content_length)
+    Ok((content_length, priority))
 }
 #[cold]
 #[inline(never)]
@@ -927,7 +941,9 @@ fn validate_response_status_slow(h0: Header, buf: &[u8], cfg: &SecureConfig) -> 
     Err(BinaryHttpError::InvalidPseudoHeader)
 }
 #[inline(never)]
-fn validate_response_core(headers: &[Header], buf: &[u8], prov: ValidationProvenance, static_masks: bool, cfg: &SecureConfig) -> Result<BinaryResponseHead, BinaryHttpError> {
+fn validate_response_core(
+    headers: &[Header], buf: &[u8], prov: ValidationProvenance, static_masks: bool, extract_priority: bool, cfg: &SecureConfig,
+) -> Result<(BinaryResponseHead, Option<crate::ExtensiblePriority>), BinaryHttpError> {
     bail_if!(headers.len() > cfg.max_headers, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
     let Some((&h0, rest)) = headers.split_first() else { return Err(BinaryHttpError::InvalidPseudoHeader) };
     let (n0, v0) = (span_bytes(buf, h0.name)?, span_bytes(buf, h0.value)?);
@@ -940,16 +956,36 @@ fn validate_response_core(headers: &[Header], buf: &[u8], prov: ValidationProven
         validate_response_status_slow(h0, buf, cfg)?;
         return Err(BinaryHttpError::InvalidPseudoHeader);
     };
-    let mut cl = None;
-    let fast_ok = static_masks && all_prov_clean(prov, 1, rest.len()) && walk_clean_fast(rest, buf, cfg, 1 << 14, |n, v, _| if n == b"content-length" { parse_cl_checked(v, &mut cl, cfg) } else { Ok(()) })?;
-    let content_length = if fast_ok { cl } else { validate_response_reg_slow(rest, buf, prov, static_masks, cfg)? };
+    let (mut cl, mut prio) = (None, None);
+    let len_mask = if extract_priority { (1 << 14) | (1 << 8) } else { 1 << 14 };
+    let fast_ok = static_masks
+        && all_prov_clean(prov, 1, rest.len())
+        && walk_clean_fast(rest, buf, cfg, len_mask, |n, v, _| {
+            if n == b"content-length" {
+                parse_cl_checked(v, &mut cl, cfg)
+            } else if extract_priority && n == b"priority" {
+                merge_response_priority(&mut prio, v);
+                Ok(())
+            } else {
+                Ok(())
+            }
+        })?;
+    let (content_length, priority) = if fast_ok { (cl, prio) } else { validate_response_reg_slow(rest, buf, prov, static_masks, extract_priority, cfg)? };
     bail_if!((code < 200 || code == 204) && content_length.is_some(), BinaryHttpError::HeaderSecurity(SecureError::UnexpectedBody));
-    Ok(BinaryResponseHead { status: code, content_length, regular_start: 1, header_count: headers.len() })
+    Ok((BinaryResponseHead { status: code, content_length, regular_start: 1, header_count: headers.len() }, priority))
+}
+/// Validates a decoded HTTP/2 or HTTP/3 response header block and extracts an optional RFC 9218 [`ExtensiblePriority`](crate::ExtensiblePriority) in one pass.
+#[doc(hidden)]
+#[inline(always)]
+pub fn validate_response_ex<const STATIC_MASKS: bool, const EXTRACT_PRIORITY: bool>(
+    headers: &[Header], buf: &[u8], provenance: impl Into<ValidationProvenance>, cfg: &SecureConfig,
+) -> Result<(BinaryResponseHead, Option<crate::ExtensiblePriority>), BinaryHttpError> {
+    validate_response_core(headers, buf, provenance.into(), STATIC_MASKS, EXTRACT_PRIORITY, cfg)
 }
 /// Validates a decoded HTTP/2 or HTTP/3 response header block.
 #[inline(always)]
 pub fn validate_response<const STATIC_MASKS: bool>(headers: &[Header], buf: &[u8], provenance: impl Into<ValidationProvenance>, cfg: &SecureConfig) -> Result<BinaryResponseHead, BinaryHttpError> {
-    validate_response_core(headers, buf, provenance.into(), STATIC_MASKS, cfg)
+    validate_response_ex::<STATIC_MASKS, false>(headers, buf, provenance, cfg).map(|(head, _)| head)
 }
 #[inline(never)]
 fn validate_trailers_core(headers: &[Header], buf: &[u8], prov: ValidationProvenance, static_masks: bool, cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
@@ -975,7 +1011,51 @@ pub fn validate_trailers<const STATIC_MASKS: bool>(headers: &[Header], buf: &[u8
     validate_trailers_core(headers, buf, provenance.into(), STATIC_MASKS, cfg)
 }
 const TRAILER_ALLOW_STACK_CAP: usize = 32;
-#[inline(always)]
+#[inline]
+fn build_trailer_allow_table_u16(allowed: &[&[u8]], seed: u64, tab: &mut [u16]) {
+    let mask = tab.len() - 1;
+    for (i, &name) in allowed.iter().enumerate() {
+        let mut slot = (_swar::hash_bytes_wy::<true>(name, seed) as usize) & mask;
+        while tab[slot] != 0 {
+            if eq_ascii_ci_fast(allowed[(tab[slot] - 1) as usize], name) {
+                break;
+            }
+            slot = (slot + 1) & mask;
+        }
+        if tab[slot] == 0 {
+            tab[slot] = (i + 1) as u16;
+        }
+    }
+}
+#[inline]
+fn trailer_allow_table_contains_u16(allowed: &[&[u8]], seed: u64, tab: &[u16], name: &[u8]) -> bool {
+    let mask = tab.len() - 1;
+    let mut slot = (_swar::hash_bytes_wy::<true>(name, seed) as usize) & mask;
+    loop {
+        let entry = tab[slot];
+        if entry == 0 {
+            return false;
+        }
+        if eq_ascii_ci_fast(allowed[(entry - 1) as usize], name) {
+            return true;
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+#[inline]
+fn check_trailer_allow_table_u16<'a>(first: &'a [u8], allowed: &[&[u8]], seed: u64, tab: &[u16], tail: &[&[u8]], next_name: &mut dyn FnMut() -> Result<Option<&'a [u8]>, BinaryHttpError>) -> Result<(), BinaryHttpError> {
+    let mut cur = first;
+    loop {
+        let hit = trailer_allow_table_contains_u16(allowed, seed, tab, cur) || (!tail.is_empty() && tail.iter().any(|&a| eq_ascii_ci_fast(cur, a)));
+        bail_if!(!hit, BinaryHttpError::ForbiddenHeader);
+        let Some(next) = next_name()? else {
+            return Ok(());
+        };
+        cur = next;
+    }
+}
+#[cfg(feature = "alloc")]
+#[inline]
 fn build_trailer_allow_table(allowed: &[&[u8]], seed: u64, tab: &mut [usize]) {
     let mask = tab.len() - 1;
     for (i, &name) in allowed.iter().enumerate() {
@@ -991,7 +1071,8 @@ fn build_trailer_allow_table(allowed: &[&[u8]], seed: u64, tab: &mut [usize]) {
         }
     }
 }
-#[inline(always)]
+#[cfg(feature = "alloc")]
+#[inline]
 fn trailer_allow_table_contains(allowed: &[&[u8]], seed: u64, tab: &[usize], name: &[u8]) -> bool {
     let mask = tab.len() - 1;
     let mut slot = (_swar::hash_bytes_wy::<true>(name, seed) as usize) & mask;
@@ -1006,6 +1087,7 @@ fn trailer_allow_table_contains(allowed: &[&[u8]], seed: u64, tab: &[usize], nam
         slot = (slot + 1) & mask;
     }
 }
+#[cfg(feature = "alloc")]
 #[inline]
 fn check_trailer_allow_table<'a>(first: &'a [u8], allowed: &[&[u8]], seed: u64, tab: &[usize], next_name: &mut dyn FnMut() -> Result<Option<&'a [u8]>, BinaryHttpError>) -> Result<(), BinaryHttpError> {
     bail_if!(!trailer_allow_table_contains(allowed, seed, tab, first), BinaryHttpError::ForbiddenHeader);
@@ -1027,11 +1109,17 @@ fn validate_trailer_allowlist_large<'a>(first: &'a [u8], allowed: &[&[u8]], next
     }
     #[cfg(not(feature = "alloc"))]
     {
-        bail_if!(!allowed.iter().any(|&a| eq_ascii_ci_fast(first, a)), BinaryHttpError::ForbiddenHeader);
-        while let Some(name) = next_name()? {
-            bail_if!(!allowed.iter().any(|&a| eq_ascii_ci_fast(name, a)), BinaryHttpError::ForbiddenHeader);
+        let seed = _swar::next_intmap_seed();
+        if allowed.len() <= 128 {
+            let mut tab = [0u16; 256];
+            build_trailer_allow_table_u16(allowed, seed, &mut tab);
+            check_trailer_allow_table_u16(first, allowed, seed, &tab, &[], next_name)
+        } else {
+            let (head, tail) = allowed.split_at(256.min(allowed.len()));
+            let mut tab = [0u16; 512];
+            build_trailer_allow_table_u16(head, seed, &mut tab);
+            check_trailer_allow_table_u16(first, head, seed, &tab, tail, next_name)
         }
-        Ok(())
     }
 }
 fn validate_trailer_allowlist_core<'a>(allowed: &[&[u8]], next_name: &mut dyn FnMut() -> Result<Option<&'a [u8]>, BinaryHttpError>) -> Result<(), BinaryHttpError> {
@@ -1052,10 +1140,10 @@ fn validate_trailer_allowlist_core<'a>(allowed: &[&[u8]], next_name: &mut dyn Fn
         }
     }
     if allowed.len() <= 16 {
-        let seed = _swar::splitmix64((allowed.as_ptr() as usize as u64) ^ (allowed.len() as u64)) | 1;
-        let mut tab = [0usize; TRAILER_ALLOW_STACK_CAP];
-        build_trailer_allow_table(allowed, seed, &mut tab);
-        return check_trailer_allow_table(first, allowed, seed, &tab, next_name);
+        let seed = _swar::next_intmap_seed();
+        let mut tab = [0u16; TRAILER_ALLOW_STACK_CAP];
+        build_trailer_allow_table_u16(allowed, seed, &mut tab);
+        return check_trailer_allow_table_u16(first, allowed, seed, &tab, &[], next_name);
     }
     validate_trailer_allowlist_large(first, allowed, next_name)
 }
@@ -1937,4 +2025,170 @@ impl Default for FastReqAcc {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Returns `true` if a `HeaderMap` entry should be skipped when encoding outbound H2/H3 headers
+/// because `:authority` (replacing `Host`) or `:protocol` was already emitted in the pseudo-header prefix.
+#[doc(hidden)]
+#[inline(always)]
+pub fn should_skip_head_entry(skip_host: bool, skip_protocol: bool, name: &[u8], known: Option<crate::KnownHeader>) -> bool {
+    (skip_host && known == Some(crate::KnownHeader::Host)) || (skip_protocol && known.is_none() && name.eq_ignore_ascii_case(b":protocol"))
+}
+
+/// Formats a 3-digit HTTP status code into a stack-allocated ASCII byte array for `:status` pseudo-headers.
+#[doc(hidden)]
+#[inline(always)]
+pub const fn format_status_bytes(status: u16) -> [u8; 3] {
+    [b'0' + ((status / 100) as u8), b'0' + (((status / 10) % 10) as u8), b'0' + ((status % 10) as u8)]
+}
+
+/// Builds the 1-entry `:status` pseudo-header prefix slice from pre-formatted `status_bytes`.
+#[doc(hidden)]
+#[inline(always)]
+pub const fn response_head_prefix(status_bytes: &[u8; 3]) -> [(&'static [u8], &[u8]); 1] {
+    [(b":status".as_slice(), status_bytes.as_slice())]
+}
+
+/// Stack-allocated zero-copy pseudo-header prefix built from a [`crate::RequestHead`] for HTTP/2 or HTTP/3 encoding.
+#[cfg(feature = "alloc")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequestHeadPrefix<'a> {
+    /// Fixed-capacity array of `(name, value)` pseudo-header pairs.
+    pub prefix: [(&'a [u8], &'a [u8]); 5],
+    /// Number of populated entries in `prefix`.
+    pub len: usize,
+    /// Whether `Host` entries in the `HeaderMap` should be skipped because an explicit authority was supplied.
+    pub skip_host: bool,
+    /// Whether `:protocol` entries in the `HeaderMap` should be skipped because `:protocol` was promoted to the prefix.
+    pub skip_protocol: bool,
+}
+#[cfg(feature = "alloc")]
+impl<'a> RequestHeadPrefix<'a> {
+    /// Returns the populated pseudo-header slice `&self.prefix[..self.len]`.
+    #[inline(always)]
+    pub fn as_slice(&self) -> &[(&'a [u8], &'a [u8])] {
+        &self.prefix[..self.len]
+    }
+}
+
+/// Builds a zero-copy stack-allocated pseudo-header prefix for a [`crate::RequestHead`] for HTTP/2 or HTTP/3 encoding.
+#[cfg(feature = "alloc")]
+#[doc(hidden)]
+#[inline]
+pub fn build_request_head_prefix<'a>(head: &'a crate::RequestHead, scheme: &'a [u8], authority: Option<&'a [u8]>, allow_protocol: bool) -> RequestHeadPrefix<'a> {
+    let method = head.method();
+    let is_connect = method == b"CONNECT";
+    let protocol = if allow_protocol && is_connect { head.headers().get(b":protocol") } else { None };
+    let mut prefix = [(&[][..], &[][..]); 5];
+    let mut plen = 1usize;
+    prefix[0] = (b":method", method);
+    if is_connect && protocol.is_none() {
+        if let Some(a) = authority.or_else(|| head.headers().get(crate::KnownHeader::Host)).or_else(|| (!head.target().is_empty()).then_some(head.target())) {
+            prefix[plen] = (b":authority", a);
+            plen += 1;
+        }
+    } else {
+        prefix[plen] = (b":scheme", scheme);
+        plen += 1;
+        if let Some(a) = authority.or_else(|| head.headers().get(crate::KnownHeader::Host)) {
+            prefix[plen] = (b":authority", a);
+            plen += 1;
+        }
+        prefix[plen] = (b":path", head.target());
+        plen += 1;
+        if let Some(proto) = protocol {
+            prefix[plen] = (b":protocol", proto);
+            plen += 1;
+        }
+    }
+    RequestHeadPrefix { prefix, len: plen, skip_host: authority.is_some(), skip_protocol: protocol.is_some() }
+}
+
+/// Finds the first strict `\r\n` line ending in `buf` using SWAR scanning, rejecting bare `\r` or `\n`.
+///
+/// Returns `Ok(Some(eol))` when `\r\n` is found, `Ok(None)` when more bytes are needed, or `Err(SecureError::BareLineEnding)` on bare `\r`/`\n`.
+#[doc(hidden)]
+#[inline]
+pub fn find_h1_line_crlf(buf: &[u8]) -> Result<Option<usize>, SecureError> {
+    let Some(i) = _swar::find_eol_swar(buf, 0) else {
+        return Ok(None);
+    };
+    if buf[i] == b'\n' {
+        Err(SecureError::BareLineEnding)
+    } else if i + 1 == buf.len() {
+        Ok(None)
+    } else if buf[i + 1] == b'\n' {
+        Ok(Some(i))
+    } else {
+        Err(SecureError::BareLineEnding)
+    }
+}
+
+/// Scans an HTTP/1.1 header value starting after `colon` to the next strict `\r\n` using safe 8-byte SWAR.
+///
+/// Returns `Ok(Some((val_start, val_end, eol, ctrl_free)))` where `buf[val_start..val_end]` is the OWS-trimmed value,
+/// `eol` is the offset of `\r`, and `ctrl_free` indicates no disallowed control bytes were encountered;
+/// returns `Ok(None)` on EOF or `Err(SecureError::BareLineEnding)` on bare `\r`/`\n`.
+#[doc(hidden)]
+#[inline]
+pub fn scan_h1_header_value_swar(buf: &[u8], colon: usize) -> Result<Option<(usize, usize, usize, bool)>, SecureError> {
+    let mut vs = colon + 1;
+    if vs < buf.len() && buf[vs] == b' ' {
+        vs += 1;
+        if vs < buf.len() && matches!(buf[vs], b' ' | b'\t') {
+            vs = _swar::skip_ows(buf, vs + 1);
+        }
+    } else if vs < buf.len() && buf[vs] == b'\t' {
+        vs = _swar::skip_ows(buf, vs + 1);
+    }
+    let slice = &buf[vs..];
+    let mut i = 0usize;
+    let mut ctrl_free = true;
+    let eol_rel = loop {
+        while i + 8 <= slice.len() {
+            let w = read_le_u64(slice, i);
+            let lo = w.wrapping_sub(0x2020_2020_2020_2020) & !w;
+            let x = w ^ 0x7F7F_7F7F_7F7F_7F7F;
+            let del = x.wrapping_sub(0x0101_0101_0101_0101) & !x;
+            let m = (lo | del) & 0x8080_8080_8080_8080;
+            if m != 0 {
+                i += (m.trailing_zeros() as usize) >> 3;
+                break;
+            }
+            i += 8;
+        }
+        if i >= slice.len() {
+            return Ok(None);
+        }
+        let b = slice[i];
+        if b == b'\r' {
+            if i + 1 == slice.len() {
+                return Ok(None);
+            } else if slice[i + 1] == b'\n' {
+                break i;
+            } else {
+                return Err(SecureError::BareLineEnding);
+            }
+        } else if b == b'\n' {
+            return Err(SecureError::BareLineEnding);
+        } else if b == b'\t' || (b >= 0x20 && b != 0x7F) {
+            i += 1;
+        } else {
+            ctrl_free = false;
+            let Some(rest_eol) = find_h1_line_crlf(&slice[i + 1..])? else {
+                return Ok(None);
+            };
+            break rest_eol + i + 1;
+        }
+    };
+    let eol = vs + eol_rel;
+    let mut ve = eol;
+    if ve > vs && matches!(buf[ve - 1], b' ' | b'\t') {
+        ve -= 1;
+        while ve > vs && matches!(buf[ve - 1], b' ' | b'\t') {
+            ve -= 1;
+        }
+    }
+    Ok(Some((vs, ve, eol, ctrl_free)))
 }

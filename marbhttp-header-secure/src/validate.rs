@@ -659,7 +659,7 @@ impl FramingState {
         Ok(())
     }
     /// Finalizes framing rules and returns `SecureMetadata`.
-    #[inline(always)]
+    #[inline]
     pub fn finish(&self, buf: &[u8], method: Option<Span>, path: Option<Span>, ver: u8, status: Option<u16>) -> Result<SecureMetadata, SecureError> {
         use SecureError::*;
         let (f, has) = (self.flags, |b| (self.flags & b) != 0);
@@ -860,58 +860,49 @@ struct FastResume {
 enum FastScan {
     Done(u32, u64, u64),
     Bail(FastResume),
-    FullFallback,
 }
 #[inline]
 fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs: &[Header], no0: usize, max_name: usize, max_cl: u64, ver: u8) -> FastScan {
     let (blen, lim16, lim2) = (buf.len(), buf.len() - 16, (buf.len() - 2) as u64);
-    let (mut flags, mut host_p, mut cl_value, mut crlf_diff, mut prev_end, mut name_acc) = (0u32, 0u64, 0u64, 0u32, no0, [0u8; 16]);
+    let (mut flags, mut host_p, mut cl_value, mut prev_end) = (0u32, 0u64, 0u64, no0);
     let sec_first_bits = if RESP { &SEC_FIRST_BITS_RESP } else { &SEC_FIRST_BITS_REQ };
-    let bail = |idx: usize, flags: u32, host_p: u64, cl_value: u64, crlf_diff: u32, name_acc: [u8; 16]| {
-        if crlf_diff == 0 && !is_nonzero16(name_acc) {
-            FastScan::Bail(FastResume { start_idx: idx, flags, host_p, cl_value })
-        } else {
-            FastScan::FullFallback
-        }
-    };
     for (idx, h) in hs.iter().enumerate() {
         let (no, nl) = (h.name.off as usize, h.name.len as usize);
         let ve_u64 = h.value.off as u64 + h.value.len as u64;
         if ve_u64 > lim2 {
-            return bail(idx, flags, host_p, cl_value, crlf_diff, name_acc);
+            return FastScan::Bail(FastResume { start_idx: idx, flags, host_p, cl_value });
         }
         let ve = ve_u64 as usize;
+        let mut line_bad = (read_le_u16(buf, ve) ^ u16::from_le_bytes(*b"\r\n")) as u32;
         if !TRUSTED {
             let (vo, vl) = (h.value.off as usize, h.value.len as usize);
-            crlf_diff |= u32::from((no < prev_end) | ((vo as u64) < (no as u64 + nl as u64)));
+            line_bad |= u32::from((no < prev_end) | ((vo as u64) < (no as u64 + nl as u64)));
             prev_end = ve + 2;
             if vl > 0 {
                 if !crate::is_all_vchar_sp(&buf[vo..ve]) {
-                    return bail(idx, flags, host_p, cl_value, crlf_diff, name_acc);
+                    return FastScan::Bail(FastResume { start_idx: idx, flags, host_p, cl_value });
                 }
-                crlf_diff |= u32::from((buf[vo] == b' ') | (buf[ve - 1] == b' '));
+                line_bad |= u32::from((buf[vo] == b' ') | (buf[ve - 1] == b' '));
             }
         }
-        crlf_diff |= (read_le_u16(buf, ve) ^ u16::from_le_bytes(*b"\r\n")) as u32;
+        if line_bad != 0 {
+            return FastScan::Bail(FastResume { start_idx: idx, flags, host_p, cl_value });
+        }
         if nl.wrapping_sub(1) < 16 {
             if no > lim16 {
-                return bail(idx, flags, host_p, cl_value, crlf_diff, name_acc);
+                return FastScan::Bail(FastResume { start_idx: idx, flags, host_p, cl_value });
             }
             let c = chunk16(buf, no);
-            if TRUSTED {
-                let (u, m) = (us16(c), &LEN_MASK[nl]);
-                for i in 0..16 {
-                    name_acc[i] |= u[i] & m[i];
-                }
-            } else {
-                name_acc = or16(name_acc, bad_alnum_mask16(c, &LEN_MASK[nl]));
+            let name_bad = if TRUSTED { has_us_le16(c, nl) } else { is_nonzero16(bad_alnum_mask16(c, &LEN_MASK[nl])) };
+            if name_bad {
+                return FastScan::Bail(FastResume { start_idx: idx, flags, host_p, cl_value });
             }
             if ((sec_first_bits[nl] >> (c[0] & 31)) & 1) != 0 {
                 let (vo, vl) = (h.value.off as usize, h.value.len as usize);
                 if !RESP && nl == 4 {
                     if is_host_name_4(c, 0) {
                         if (flags & FS_HOST) != 0 {
-                            return bail(idx, flags, host_p, cl_value, crlf_diff, name_acc);
+                            return FastScan::Bail(FastResume { start_idx: idx, flags, host_p, cl_value });
                         }
                         (flags, host_p) = (flags | FS_HOST, (vo as u64) | ((vl as u64) << 32));
                     }
@@ -919,13 +910,13 @@ fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs
                     if is_connection_name_10(c, 0) {
                         let b = match_conn_fast(&buf[vo..ve]);
                         if b == 0 {
-                            return bail(idx, flags, host_p, cl_value, crlf_diff, name_acc);
+                            return FastScan::Bail(FastResume { start_idx: idx, flags, host_p, cl_value });
                         }
                         flags |= b;
                     }
                 } else {
                     let Some((nf, cv)) = scan_fast_sec_other::<RESP>(buf, (no, nl, vo, ve), c[0], max_cl, flags) else {
-                        return bail(idx, flags, host_p, cl_value, crlf_diff, name_acc);
+                        return FastScan::Bail(FastResume { start_idx: idx, flags, host_p, cl_value });
                     };
                     if (nf & FS_CL) != (flags & FS_CL) {
                         cl_value = cv;
@@ -935,33 +926,28 @@ fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs
             }
         } else {
             if nl == 0 || nl > max_name || (no as u64 + nl as u64) > blen as u64 {
-                return bail(idx, flags, host_p, cl_value, crlf_diff, name_acc);
+                return FastScan::Bail(FastResume { start_idx: idx, flags, host_p, cl_value });
             }
             if nl <= 32 {
                 if nl == 17 && (buf[no] | 0x20) == b't' && _swar::is_transfer_encoding_17(&buf[no..no + 17]) {
                     let vo = h.value.off as usize;
                     if (flags & (FS_TE | FS_CL)) != 0 || ver != 1 || !eq_ascii_7(&buf[vo..ve], b"chun", b"nked") {
-                        return bail(idx, flags, host_p, cl_value, crlf_diff, name_acc);
+                        return FastScan::Bail(FastResume { start_idx: idx, flags, host_p, cl_value });
                     }
                     flags |= FS_TE | FS_CHUNK;
                 } else {
                     let (c0, c1) = (chunk16(buf, no), chunk16(buf, no + nl - 16));
-                    if TRUSTED {
-                        name_acc = or16(name_acc, or16(us16(c0), us16(c1)));
-                    } else {
-                        name_acc = or16(name_acc, or16(bad_alnum(c0), bad_alnum(c1)));
+                    let name_bad = if TRUSTED { is_nonzero16(or16(us16(c0), us16(c1))) } else { is_nonzero16(or16(bad_alnum(c0), bad_alnum(c1))) };
+                    if name_bad {
+                        return FastScan::Bail(FastResume { start_idx: idx, flags, host_p, cl_value });
                     }
                 }
-            } else {
-                crlf_diff |= scan_long_name_bad::<TRUSTED>(&buf[no..no + nl]);
+            } else if scan_long_name_bad::<TRUSTED>(&buf[no..no + nl]) != 0 {
+                return FastScan::Bail(FastResume { start_idx: idx, flags, host_p, cl_value });
             }
         }
     }
-    if crlf_diff == 0 && !is_nonzero16(name_acc) {
-        FastScan::Done(flags, host_p, cl_value)
-    } else {
-        FastScan::FullFallback
-    }
+    FastScan::Done(flags, host_p, cl_value)
 }
 #[inline]
 fn try_validate_fast<const TRUSTED: bool, const RESP: bool>(
@@ -999,7 +985,6 @@ fn try_validate_fast<const TRUSTED: bool, const RESP: bool>(
     let (flags, host_p, cl_value) = match scan_fast_headers_inner::<TRUSTED, RESP>(buf, hs, no0, cfg.max_name, cfg.max_content_length, ver) {
         FastScan::Done(f, hp, cv) => (f, hp, cv),
         FastScan::Bail(r) => return Err(Some(r)),
-        FastScan::FullFallback => return Err(None),
     };
     let (last, has_cl, is_chunked) = (hs[hs.len() - 1].value, (flags & FS_CL) != 0, (flags & FS_CHUNK) != 0);
     let last_ve = last.off as usize + last.len as usize;
