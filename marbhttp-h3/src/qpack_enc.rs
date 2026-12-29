@@ -5,7 +5,7 @@ use crate::{
     frame::{H3FrameHeader, H3FrameType},
     qpack::{
         boxed_array, compact_vec_in_place, drain_decoder_stream, encode_encoder_instruction_into, encode_prefixed_int_into, encode_required_insert_count, eq_bytes_eqlen, eq_diff_eqlen, eq_diff_name, seeded_hash_pair,
-        seeded_hash_slice, static_lookup, IndexingMode, Lru4, QpackDecoderInstruction, QpackDynamicTable, QpackEncoderInstruction, QPACK_ENTRY_OVERHEAD, STATIC_SENSITIVE_MASK,
+        seeded_hash_slice, static_lookup, IndexingMode, Lru4, Lru4ArenaSlot, Lru4SectionArena, QpackDecoderInstruction, QpackDynamicTable, QpackEncoderInstruction, QPACK_ENTRY_OVERHEAD, STATIC_SENSITIVE_MASK,
     },
 };
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
@@ -45,7 +45,7 @@ const SEC_KV_HDR_MAX: usize = 12;
 pub(crate) const ENC_SEC_HDR_MAX: usize = 32;
 const ENC_SEC_WIRE_MAX: usize = 2048;
 const ENC_SEC_KV_MAX: usize = 4096;
-const ENC_SEC_POOL_MAX: usize = 32_768;
+const ENC_SEC_POOL_MAX: usize = 6_144;
 const ENC_SEC_META_MAX: usize = 1024;
 const ENC_TPL_WIRE_MAX: usize = 256;
 const SEC_KV_USABLE: usize = 512;
@@ -53,7 +53,7 @@ const SEC_KV_BYTES: usize = SEC_KV_USABLE;
 const STAGE_BUF_LEN: usize = 512;
 const STAGE_FLUSH_LIM: usize = 448;
 const PREFIX_RESERVE: usize = 24;
-const VAL_WIRE_SETS: usize = 64;
+const VAL_WIRE_SETS: usize = 16;
 const VAL_WIRE_WAYS: usize = 4;
 const VAL_WIRE_MAX: usize = 40;
 const VAL_WIRE_ENC_MAX: usize = 42;
@@ -404,31 +404,58 @@ fn pooled_kv_matches(buf: &[u8], kv_meta: &[u32], (kv_off, wire_off, meta_off): 
     }
     true
 }
+impl Lru4ArenaSlot for EncSecSlot {
+    const EMPTY: Self = Self::EMPTY;
+    #[inline(always)]
+    fn is_live(&self) -> bool {
+        self.valid
+    }
+    #[inline(always)]
+    fn invalidate(&mut self) {
+        self.valid = false;
+    }
+    #[inline(always)]
+    fn buf_span(&self) -> (usize, usize) {
+        let total_bytes = (self.wire_off as usize).saturating_sub(self.kv_off as usize) + (self.hdr_pfx_len as usize) + (self.wire_len as usize);
+        (self.kv_off as usize, total_bytes)
+    }
+    #[inline(always)]
+    fn aux_span(&self) -> (usize, usize) {
+        (self.meta_off as usize, self.hdr_len as usize)
+    }
+    #[inline(always)]
+    fn set_buf_off(&mut self, new_off: usize) {
+        let kv_len = self.wire_off.saturating_sub(self.kv_off);
+        self.kv_off = new_off as u32;
+        self.wire_off = (new_off as u32) + kv_len;
+    }
+    #[inline(always)]
+    fn set_aux_off(&mut self, new_off: usize) {
+        self.meta_off = new_off as u16;
+    }
+}
 #[derive(Clone, Debug)]
 struct EncSecCache {
-    orders: [Lru4; ENC_SEC_SETS],
     last_slot: u8,
-    slots: Box<[EncSecSlot; ENC_SEC_SLOTS]>,
-    kv_meta: Vec<u32>,
-    buf: Vec<u8>,
+    arena: Lru4SectionArena<EncSecSlot, u32, ENC_SEC_SETS, ENC_SEC_SLOTS>,
 }
 impl EncSecCache {
     #[cold]
     #[inline(never)]
     fn empty() -> Self {
-        Self { orders: [Lru4::INIT; ENC_SEC_SETS], last_slot: 0, slots: boxed_array(EncSecSlot::EMPTY), kv_meta: Vec::new(), buf: Vec::new() }
+        Self { last_slot: 0, arena: Lru4SectionArena::new() }
     }
     #[inline(always)]
     const fn set_of(sig: u64) -> usize {
-        ((sig >> 4) as usize) & (ENC_SEC_SETS - 1)
+        Lru4SectionArena::<EncSecSlot, u32, ENC_SEC_SETS, ENC_SEC_SLOTS>::set_of(sig)
     }
     #[inline(always)]
     fn kv_matches(&self, slot: &EncSecSlot, headers: &[(&[u8], &[u8])]) -> bool {
-        pooled_kv_matches(&self.buf, &self.kv_meta, (slot.kv_off as usize, slot.wire_off as usize, slot.meta_off as usize), headers)
+        pooled_kv_matches(&self.arena.buf, &self.arena.aux, (slot.kv_off as usize, slot.wire_off as usize, slot.meta_off as usize), headers)
     }
     #[inline(never)]
     fn lookup_mru_raw(&self, headers: &[(&[u8], &[u8])], sens_mask: u32, use_huff: bool) -> Option<&[u8]> {
-        let sec = &self.slots[(self.last_slot as usize) & (ENC_SEC_SLOTS - 1)];
+        let sec = &self.arena.slots[(self.last_slot as usize) & (ENC_SEC_SLOTS - 1)];
         if sec.valid && sec.sens_mask == sens_mask && (sec.hdr_len as usize) == headers.len() && sec.use_huff == use_huff && self.kv_matches(sec, headers) {
             Some(self.wire_raw(sec))
         } else {
@@ -438,40 +465,12 @@ impl EncSecCache {
     #[inline(always)]
     fn wire_framed(&self, slot: &EncSecSlot) -> &[u8] {
         let (o, total) = (slot.wire_off as usize, (slot.hdr_pfx_len as usize) + (slot.wire_len as usize));
-        &self.buf[o..o + total]
+        &self.arena.buf[o..o + total]
     }
     #[inline(always)]
     fn wire_raw(&self, slot: &EncSecSlot) -> &[u8] {
         let (o, wl) = ((slot.wire_off as usize) + (slot.hdr_pfx_len as usize), slot.wire_len as usize);
-        &self.buf[o..o + wl]
-    }
-    #[cold]
-    #[inline(never)]
-    fn compact_excluding(&mut self, victim: usize) {
-        let mut buf_spans = [(0u8, 0usize, 0usize); ENC_SEC_SLOTS];
-        let mut meta_spans = [(0u8, 0usize, 0usize); ENC_SEC_SLOTS];
-        let mut live = 0usize;
-        for (idx, s) in self.slots.iter_mut().enumerate() {
-            if idx == victim || !s.valid {
-                s.valid = false;
-                continue;
-            }
-            let total_bytes = (s.wire_off as usize).saturating_sub(s.kv_off as usize) + (s.hdr_pfx_len as usize) + (s.wire_len as usize);
-            buf_spans[live] = (idx as u8, s.kv_off as usize, total_bytes);
-            meta_spans[live] = (idx as u8, s.meta_off as usize, s.hdr_len as usize);
-            live += 1;
-        }
-        compact_vec_in_place(&mut self.buf, &mut buf_spans[..live]);
-        compact_vec_in_place(&mut self.kv_meta, &mut meta_spans[..live]);
-        for &(idx, new_kv0, _) in &buf_spans[..live] {
-            let s = &mut self.slots[idx as usize];
-            let kv_len = s.wire_off.saturating_sub(s.kv_off);
-            s.kv_off = new_kv0 as u32;
-            s.wire_off = (new_kv0 as u32) + kv_len;
-        }
-        for &(idx, new_m0, _) in &meta_spans[..live] {
-            self.slots[idx as usize].meta_off = new_m0 as u16;
-        }
+        &self.arena.buf[o..o + wl]
     }
     #[cold]
     #[inline(never)]
@@ -493,26 +492,23 @@ impl EncSecCache {
         let hs = write_headers_prefix(wire.len(), &mut hdr);
         let need_bytes = kv_len + hs + wire.len();
         let set = Self::set_of(sig);
-        let victim = set * ENC_SEC_WAYS + self.orders[set].victim();
-        if self.buf.len().saturating_add(need_bytes) > ENC_SEC_POOL_MAX || self.kv_meta.len().saturating_add(headers.len()) > ENC_SEC_META_MAX {
-            self.compact_excluding(victim);
-            if self.buf.len().saturating_add(need_bytes) > ENC_SEC_POOL_MAX || self.kv_meta.len().saturating_add(headers.len()) > ENC_SEC_META_MAX {
-                return;
-            }
+        let victim = self.arena.victim_idx(set);
+        if !self.arena.ensure_space(victim, need_bytes, headers.len(), ENC_SEC_POOL_MAX, ENC_SEC_META_MAX) {
+            return;
         }
-        let (meta_off, kv_off) = (self.kv_meta.len() as u16, self.buf.len() as u32);
+        let (meta_off, kv_off) = (self.arena.aux.len() as u16, self.arena.buf.len() as u32);
         let mut rel = 0usize;
         for &(n, v) in headers {
-            self.kv_meta.push(((rel as u32) << 20) | ((n.len() as u32) << 12) | (v.len() as u32));
-            self.buf.extend_from_slice(n);
-            self.buf.extend_from_slice(v);
+            self.arena.aux.push(((rel as u32) << 20) | ((n.len() as u32) << 12) | (v.len() as u32));
+            self.arena.buf.extend_from_slice(n);
+            self.arena.buf.extend_from_slice(v);
             rel += n.len() + v.len();
         }
-        let wire_off = self.buf.len() as u32;
-        self.buf.extend_from_slice(&hdr[..hs]);
-        self.buf.extend_from_slice(wire);
-        self.slots[victim] = EncSecSlot { sig, sens_mask, kv_off, wire_off, meta_off, wire_len: wire.len() as u16, hdr_len: headers.len() as u8, hdr_pfx_len: hs as u8, use_huff, valid: true, out_meta };
-        self.orders[set].promote_victim();
+        let wire_off = self.arena.buf.len() as u32;
+        self.arena.buf.extend_from_slice(&hdr[..hs]);
+        self.arena.buf.extend_from_slice(wire);
+        self.arena.slots[victim] = EncSecSlot { sig, sens_mask, kv_off, wire_off, meta_off, wire_len: wire.len() as u16, hdr_len: headers.len() as u8, hdr_pfx_len: hs as u8, use_huff, valid: true, out_meta };
+        self.arena.promote_victim(set);
         self.last_slot = victim as u8;
     }
 }
@@ -574,7 +570,7 @@ impl ValWireCache {
     }
     #[inline(always)]
     fn set_idx_hashed(val_hash: u64, use_huff: bool) -> usize {
-        ((val_hash ^ (u64::from(use_huff) << 63)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize
+        ((val_hash ^ (u64::from(use_huff) << 63)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize
     }
     #[cold]
     #[inline(never)]
@@ -2820,15 +2816,14 @@ impl QpackEncoder {
         if cacheable && let Some(cache) = self.lit_cache.as_deref_mut() {
             let secs = &mut cache.sections;
             let set = EncSecCache::set_of(sig);
-            let base = set * ENC_SEC_WAYS;
             for ord in 0..ENC_SEC_WAYS {
-                let idx = base + secs.orders[set].slot(ord);
-                let sec = secs.slots[idx];
+                let idx = secs.arena.slot_idx(set, ord);
+                let sec = secs.arena.slots[idx];
                 if Self::enc_sec_matches(secs, &sec, sig, headers, sens_mask, use_huff) {
                     let wire = secs.wire_raw(&sec);
                     let wl = wire.len();
                     field_section_out.try_extend_from_slice(wire).map_err(H3Error::from)?;
-                    secs.orders[set].promote(ord);
+                    secs.arena.promote(set, ord);
                     secs.last_slot = idx as u8;
                     cache.last_was_tpl = false;
                     return Ok(wl);
@@ -3089,7 +3084,7 @@ impl QpackEncoder {
             && let Some(cache) = self.lit_cache.as_deref()
         {
             let secs = &cache.sections;
-            let sec = &secs.slots[(secs.last_slot as usize) & (ENC_SEC_SLOTS - 1)];
+            let sec = &secs.arena.slots[(secs.last_slot as usize) & (ENC_SEC_SLOTS - 1)];
             if sec.valid
                 && sec.out_meta.valid
                 && sec.sens_mask == sens_mask
@@ -3201,16 +3196,15 @@ impl QpackEncoder {
         if cacheable && let Some(cache) = self.lit_cache.as_deref_mut() {
             let secs = &mut cache.sections;
             let set = EncSecCache::set_of(sig);
-            let base = set * ENC_SEC_WAYS;
             for ord in 0..ENC_SEC_WAYS {
-                let idx = base + secs.orders[set].slot(ord);
-                let sec = secs.slots[idx];
+                let idx = secs.arena.slot_idx(set, ord);
+                let sec = secs.arena.slots[idx];
                 if sec.valid && sec.out_meta.valid && sec.sig == sig && sec.sens_mask == sens_mask && (sec.hdr_len as usize) == headers.len() && sec.use_huff == use_huff && secs.kv_matches(&sec, headers) {
                     if let Some(res) = validator.check_cached(sec.out_meta)? {
                         let wire = secs.wire_framed(&sec);
                         let (out_start, total) = (out.len(), wire.len());
                         out.try_extend_from_slice(wire).map_err(H3Error::from)?;
-                        secs.orders[set].promote(ord);
+                        secs.arena.promote(set, ord);
                         secs.last_slot = idx as u8;
                         self.maybe_announce_zero_cap(out, out_start, encoder_stream_out)?;
                         return Ok(Some((total, res)));

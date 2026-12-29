@@ -29,13 +29,13 @@ XFXy4npjKsRRiFelcurHfJRg9IcEVMUzA7EPP0gJX/SumsRPX9VjFAW1
 -----END PRIVATE KEY-----
 ";
 
-struct TempPemGuard {
-    cert: PathBuf,
-    key: PathBuf,
+pub struct TempPemGuard {
+    pub cert: PathBuf,
+    pub key: PathBuf,
 }
 
 impl TempPemGuard {
-    fn new() -> Self {
+    pub fn new() -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir();
         let pid = std::process::id();
@@ -76,12 +76,18 @@ pub fn make_client_config(enable_early_data: bool) -> quiche::Config {
     make_client_config_with_alpn(&[b"h3"], enable_early_data)
 }
 
-pub fn make_server_config_with_alpn(alpn: &[&[u8]], enable_early_data: bool) -> quiche::Config {
+pub fn make_server_config_with_alpn_and_pem_paths(alpn: &[&[u8]], enable_early_data: bool) -> (quiche::Config, [PathBuf; 2]) {
     let pem = TempPemGuard::new();
+    let paths = [pem.cert.clone(), pem.key.clone()];
     let mut cfg = make_client_config_with_alpn(alpn, enable_early_data);
     cfg.load_cert_chain_from_pem_file(&pem.cert.to_string_lossy()).unwrap();
     cfg.load_priv_key_from_pem_file(&pem.key.to_string_lossy()).unwrap();
-    cfg
+    drop(pem);
+    (cfg, paths)
+}
+
+pub fn make_server_config_with_alpn(alpn: &[&[u8]], enable_early_data: bool) -> quiche::Config {
+    make_server_config_with_alpn_and_pem_paths(alpn, enable_early_data).0
 }
 
 pub fn make_server_config(enable_early_data: bool) -> quiche::Config {
@@ -109,10 +115,14 @@ impl QuicheLoopback {
         Self { client, server, client_addr, server_addr }
     }
 
-    pub fn new(enable_early_data: bool) -> Self {
+    pub fn new_with_pem_paths(enable_early_data: bool) -> (Self, [PathBuf; 2]) {
         let mut ccfg = make_client_config(enable_early_data);
-        let mut scfg = make_server_config(enable_early_data);
-        Self::with_configs(&mut ccfg, &mut scfg, None)
+        let (mut scfg, paths) = make_server_config_with_alpn_and_pem_paths(&[b"h3"], enable_early_data);
+        (Self::with_configs(&mut ccfg, &mut scfg, None), paths)
+    }
+
+    pub fn new(enable_early_data: bool) -> Self {
+        Self::new_with_pem_paths(enable_early_data).0
     }
 
     /// Pumps packets in one direction from `src` to `dst`, returning the number of packets delivered.
