@@ -181,7 +181,7 @@ impl<'b> HeaderOut<'b> for crate::Header<'b> {
         }
     }
 }
-#[inline(always)]
+#[inline]
 fn parse_compat_in_place<'b, const RESTORE_ON_ERR: bool, R>(
     buf: &'b [u8], dst: &mut [MaybeUninit<crate::Header<'b>>], parse: impl FnOnce(&mut [MaybeUninit<Header>]) -> Result<(R, usize), Error>,
 ) -> Result<(R, usize), Error> {
@@ -556,7 +556,7 @@ macro_rules! packed_headers_avx2_eager {
                     macro_rules! no_us {
                         ($ac:expr) => {
                             let _ = $ac;
-                            unreachable!()
+                            break 'hdrs Err(Error::Invalid)
                         };
                     }
                     packed_headers_avx2_eager!(@body_inner 'hdrs, $w, $mty, false, $track_crlf, false, buf, pos, hstart, hcur, hend, no_us);
@@ -571,7 +571,7 @@ macro_rules! packed_headers_avx2_eager {
                     macro_rules! no_us {
                         ($ac:expr) => {
                             let _ = $ac;
-                            unreachable!()
+                            break 'hdrs Err(Error::Invalid)
                         };
                     }
                     packed_headers_avx2_eager!(@body_inner 'hdrs, $w, $mty, false, false, false, buf, pos, hstart, hcur, hend, no_us);
@@ -807,7 +807,7 @@ def_sse42_fn!(x64 fn path_scan_fused_ssse3(buf: &[u8], mut pos: usize, path_ok: 
             if s != 0 { let o = (s.trailing_zeros() as usize) & 15; if c[o] != b' ' { return Ok(PathScan::Invalid); }
             if *path_ok && o > 0 { *path_ok = (bad_pchar_mask(d) & ((1u32 << o) - 1)) == 0; } return Ok(PathScan::Space(pos + o)); }
             if *path_ok { *path_ok = bad_pchar_mask(d) == 0; } pos += 16; } Err(pos) });
-#[inline(always)]
+#[inline]
 fn path_scan_inner<const FUSED: bool>(buf: &[u8], mut pos: usize, path_ok: &mut bool) -> PathScan {
     let total = buf.len();
     #[cfg(target_arch = "x86_64")]
@@ -3308,11 +3308,6 @@ pub(crate) fn first_line_match_fast(buf: &[u8], hs: usize, he: usize, name: &[u8
     Some(extract_value_span(buf, hs + nlen + 1, he))
 }
 #[inline(always)]
-pub(crate) fn has_head_terminator(b: &[u8]) -> bool {
-    let len = b.len();
-    len >= 14 && (read_le_u32(b, len - 4) == u32::from_le_bytes(*b"\r\n\r\n") || read_le_u16(b, len - 2) == u16::from_le_bytes(*b"\n\n"))
-}
-#[inline(always)]
 pub(crate) fn get_header_fast(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Option<(Span, usize)> {
     if !name.is_empty() {
         #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")), not(feature = "simd-tier-override")))]
@@ -3385,192 +3380,3 @@ pub(crate) fn get_header_slow(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> 
 }
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 static PCHAR_LO_T: [u8; 16] = [46, 63, 62, 62, 63, 62, 63, 63, 63, 63, 63, 23, 21, 23, 53, 31];
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-fn step_origin_special(s: &[u8], i: usize, br: bool) -> usize {
-    match marbhttp_header_secure::_swar::CHAR_FLAGS[s[i] as usize] & 3 {
-        1 => 1,
-        2 if br => 1,
-        3 if s.get(i + 1..i + 3).is_some_and(|x| (crate::hex_nibble(x[0]) | crate::hex_nibble(x[1])) != 0xFF) => 3,
-        _ => 0,
-    }
-}
-def_sse42_fn!(x64 fn parse_origin_slow_ssse3(s: &[u8], mut i: usize, mut qp: Option<usize>, br: bool) -> Result<(usize, Option<usize>), ()> {
-        let (len, lo_t, hi_t, m0f, z, vq) = (s.len(), _mm_loadu_si128(PCHAR_LO_T.as_ptr().cast()), _mm_loadu_si128(TCHAR_B.as_ptr().cast()), _mm_set1_epi8(0x0f), _mm_setzero_si128(), _mm_set1_epi8(b'?' as i8));
-        let bad_m = |d| _mm_movemask_epi8(_mm_cmpeq_epi8(nibble_and_128!(lo_t, hi_t, m0f, d), z)) as u32; while len - i >= 16 { let d = load16_sse2(s, i); let bm = bad_m(d);
-            if bm == 0 { if qp.is_none() { let qm = _mm_movemask_epi8(_mm_cmpeq_epi8(d, vq)) as u32; if qm != 0 { qp = Some(i + qm.trailing_zeros() as usize); } } i += 16; continue; }
-            let adv = bm.trailing_zeros() as usize; if qp.is_none() && adv > 0 { let qm = (_mm_movemask_epi8(_mm_cmpeq_epi8(d, vq)) as u32) & ((1u32 << adv) - 1); if qm != 0 { qp = Some(i + qm.trailing_zeros() as usize); } }
-            i += adv; let st = step_origin_special(s, i, br); if st == 0 { return Err(()); } i += st; } Ok((i, qp)) });
-#[cfg(target_arch = "x86_64")]
-#[cold]
-#[inline(never)]
-fn parse_origin_slow(s: &[u8], mut i: usize, mut qp: Option<usize>, br: bool) -> u32 {
-    let len = s.len();
-    if len - i >= 16 {
-        dispatch_sse42!(match parse_origin_slow_ssse3(s, i, qp, br) {
-            Ok((ni, nqp)) => {
-                (i, qp) = (ni, nqp);
-            }
-            Err(()) => return u32::MAX,
-        });
-    }
-    while i < len {
-        let st = step_origin_special(s, i, br);
-        if st == 0 {
-            return u32::MAX;
-        }
-        if qp.is_none() && s[i] == b'?' {
-            qp = Some(i);
-        }
-        i += st;
-    }
-    qp.map_or(u32::MAX - 1, |q| q as u32)
-}
-def_sse42_fn!(x64 fn scan_pq_origin_ssse3(s: &[u8], br: bool) -> u32 {
-        let (len, vq, lo_t, hi_t, m0f, z) = (s.len(), _mm_set1_epi8(b'?' as i8), _mm_loadu_si128(PCHAR_LO_T.as_ptr().cast()), _mm_loadu_si128(TCHAR_B.as_ptr().cast()), _mm_set1_epi8(0x0f), _mm_setzero_si128());
-        let ok = |d| nibble_and_128!(lo_t, hi_t, m0f, d);
-        if len <= 32 {
-            let (d0, d1) = (load16_sse2(s, 0), load16_sse2(s, len - 16));
-            let (b0, b1) = (_mm_cmpeq_epi8(ok(d0), z), _mm_cmpeq_epi8(ok(d1), z));
-            let qm = (_mm_movemask_epi8(_mm_cmpeq_epi8(d0, vq)) as u32) | ((_mm_movemask_epi8(_mm_cmpeq_epi8(d1, vq)) as u32) << (len - 16));
-            if _mm_movemask_epi8(_mm_or_si128(b0, b1)) != 0 {
-                let bm = (_mm_movemask_epi8(b0) as u32) | ((_mm_movemask_epi8(b1) as u32) << (len - 16));
-                let adv = bm.trailing_zeros() as usize;
-                let qp = if adv > 0 { let qpre = qm & ((1u32 << adv) - 1); (qpre != 0).then(|| qpre.trailing_zeros() as usize) } else { None };
-                return parse_origin_slow(s, adv, qp, br);
-            }
-            return if qm != 0 { qm.trailing_zeros() } else { u32::MAX - 1 };
-        }
-        let (mut i, mut qp) = (0usize, None);
-        loop { let off = i.min(len - 16); let d = load16_sse2(s, off); let bm = _mm_movemask_epi8(_mm_cmpeq_epi8(ok(d), z)) as u32;
-        if bm != 0 { let adv = bm.trailing_zeros() as usize; if qp.is_none() && adv > 0 { let qm = (_mm_movemask_epi8(_mm_cmpeq_epi8(d, vq)) as u32) & ((1u32 << adv) - 1); if qm != 0 { qp = Some(off + qm.trailing_zeros() as usize); } } return parse_origin_slow(s, off + adv, qp, br); }
-        if qp.is_none() { let q = _mm_movemask_epi8(_mm_cmpeq_epi8(d, vq)) as u32; if q != 0 { qp = Some(off + q.trailing_zeros() as usize); } }
-        if off + 16 == len { return qp.map_or(u32::MAX - 1, |q| q as u32); } i += 16; } });
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-pub(crate) fn scan_pq_origin(s: &[u8], br: bool) -> u32 {
-    let len = s.len();
-    if allow_sse2_fast() && len >= 16 {
-        #[cfg(all(not(feature = "simd-tier-override"), target_feature = "sse4.2"))]
-        // SAFETY: SSE4.2/SSSE3 is enabled at compile time and `len >= 16`.
-        return unsafe { scan_pq_origin_ssse3(s, br) };
-        #[cfg(any(feature = "simd-tier-override", not(target_feature = "sse4.2")))]
-        {
-            #[cfg(feature = "simd-tier-override")]
-            if len <= 32 {
-                dispatch_sse42!(return scan_pq_origin_ssse3(s, br));
-            }
-            #[inline(always)]
-            unsafe fn bad_pchar_sse2(d: __m128i) -> __m128i {
-                // SAFETY: SSE2 is baseline on x86_64.
-                unsafe {
-                    let (a, m) = (
-                        _mm_cmpgt_epi8(_mm_add_epi8(_mm_or_si128(d, _mm_set1_epi8(0x20)), _mm_set1_epi8(31)), _mm_set1_epi8(-103)),
-                        _mm_or_si128(_mm_cmpgt_epi8(_mm_add_epi8(d, _mm_set1_epi8(90)), _mm_set1_epi8(-103)), _mm_cmpeq_epi8(_mm_or_si128(d, _mm_set1_epi8(2)), _mm_set1_epi8(b'>' as i8))),
-                    );
-                    _mm_andnot_si128(_mm_cmpeq_epi8(d, _mm_set1_epi8(b'_' as i8)), _mm_and_si128(a, m))
-                }
-            }
-            if len <= 64 {
-                // SAFETY: SSE2 is baseline on x86_64; `load16_sse2` loads are within `s` (`len >= 16`).
-                unsafe {
-                    let vq = _mm_set1_epi8(b'?' as i8);
-                    if len <= 32 {
-                        let (d0, d1) = (load16_sse2(s, 0), load16_sse2(s, len - 16));
-                        let (b0, b1) = (bad_pchar_sse2(d0), bad_pchar_sse2(d1));
-                        let qm = (_mm_movemask_epi8(_mm_cmpeq_epi8(d0, vq)) as u32) | ((_mm_movemask_epi8(_mm_cmpeq_epi8(d1, vq)) as u32) << (len - 16));
-                        if _mm_movemask_epi8(_mm_or_si128(b0, b1)) != 0 {
-                            let bm = (_mm_movemask_epi8(b0) as u32) | ((_mm_movemask_epi8(b1) as u32) << (len - 16));
-                            let adv = bm.trailing_zeros() as usize;
-                            let qp = if adv > 0 {
-                                let qpre = qm & ((1u32 << adv) - 1);
-                                (qpre != 0).then(|| qpre.trailing_zeros() as usize)
-                            } else {
-                                None
-                            };
-                            return parse_origin_slow(s, adv, qp, br);
-                        }
-                        return if qm != 0 { qm.trailing_zeros() } else { u32::MAX - 1 };
-                    }
-                    let (d0, d1, d2, d3) = (load16_sse2(s, 0), load16_sse2(s, 16), load16_sse2(s, len - 32), load16_sse2(s, len - 16));
-                    let (b0, b1, b2, b3) = (bad_pchar_sse2(d0), bad_pchar_sse2(d1), bad_pchar_sse2(d2), bad_pchar_sse2(d3));
-                    let qm = (_mm_movemask_epi8(_mm_cmpeq_epi8(d0, vq)) as u32 as u64)
-                        | ((_mm_movemask_epi8(_mm_cmpeq_epi8(d1, vq)) as u32 as u64) << 16)
-                        | ((_mm_movemask_epi8(_mm_cmpeq_epi8(d2, vq)) as u32 as u64) << (len - 32))
-                        | ((_mm_movemask_epi8(_mm_cmpeq_epi8(d3, vq)) as u32 as u64) << (len - 16));
-                    if _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(b0, b1), _mm_or_si128(b2, b3))) != 0 {
-                        let bm = (_mm_movemask_epi8(b0) as u32 as u64)
-                            | ((_mm_movemask_epi8(b1) as u32 as u64) << 16)
-                            | ((_mm_movemask_epi8(b2) as u32 as u64) << (len - 32))
-                            | ((_mm_movemask_epi8(b3) as u32 as u64) << (len - 16));
-                        let adv = bm.trailing_zeros() as usize;
-                        let qp = if adv > 0 {
-                            let qpre = qm & ((1u64 << adv) - 1);
-                            (qpre != 0).then(|| qpre.trailing_zeros() as usize)
-                        } else {
-                            None
-                        };
-                        return parse_origin_slow(s, adv, qp, br);
-                    }
-                    return if qm != 0 { qm.trailing_zeros() } else { u32::MAX - 1 };
-                }
-            }
-            dispatch_sse42!(return scan_pq_origin_ssse3(s, br));
-            // SAFETY: SSE2 is baseline on x86_64; `load16_sse2` loads are within `s` (`len >= 16`).
-            unsafe {
-                let (vq, mut i, mut qp) = (_mm_set1_epi8(b'?' as i8), 0usize, None);
-                loop {
-                    let off = i.min(len - 16);
-                    let d = load16_sse2(s, off);
-                    let bm = _mm_movemask_epi8(bad_pchar_sse2(d)) as u32;
-                    if bm != 0 {
-                        let adv = bm.trailing_zeros() as usize;
-                        if qp.is_none() && adv > 0 {
-                            let qm = (_mm_movemask_epi8(_mm_cmpeq_epi8(d, vq)) as u32) & ((1u32 << adv) - 1);
-                            if qm != 0 {
-                                qp = Some(off + qm.trailing_zeros() as usize);
-                            }
-                        }
-                        return parse_origin_slow(s, off + adv, qp, br);
-                    }
-                    if qp.is_none() {
-                        let q = _mm_movemask_epi8(_mm_cmpeq_epi8(d, vq)) as u32;
-                        if q != 0 {
-                            qp = Some(off + q.trailing_zeros() as usize);
-                        }
-                    }
-                    if off + 16 == len {
-                        return qp.map_or(u32::MAX - 1, |q| q as u32);
-                    }
-                    i += 16;
-                }
-            }
-        }
-    } else if (8..=16).contains(&len) {
-        let (w0, w1) = (read_le_u64(s, 0), read_le_u64(s, len - 8));
-        let (b0, b1) = (marbhttp_header_secure::uri::_swar_bad_pchar8(w0), marbhttp_header_secure::uri::_swar_bad_pchar8(w1));
-        let q0 = word_has_mask(w0, b'?');
-        let qp_all = if q0 != 0 {
-            Some((q0.trailing_zeros() >> 3) as usize)
-        } else {
-            let q1 = word_has_mask(w1, b'?');
-            (q1 != 0).then(|| len - 8 + ((q1.trailing_zeros() >> 3) as usize))
-        };
-        if (b0 | b1) != 0 {
-            let adv = if b0 != 0 { (b0.trailing_zeros() >> 3) as usize } else { len - 8 + ((b1.trailing_zeros() >> 3) as usize) };
-            let qp = qp_all.filter(|&q| q < adv);
-            return parse_origin_slow(s, adv, qp, br);
-        }
-        return qp_all.map_or(u32::MAX - 1, |q| q as u32);
-    }
-    let mut qp = None;
-    for (i, &b) in s.iter().enumerate() {
-        if (marbhttp_header_secure::_swar::CHAR_FLAGS[b as usize] & 3) != 1 {
-            return parse_origin_slow(s, i, qp, br);
-        }
-        if b == b'?' && qp.is_none() {
-            qp = Some(i);
-        }
-    }
-    qp.map_or(u32::MAX - 1, |q| q as u32)
-}

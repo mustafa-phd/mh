@@ -20,6 +20,7 @@ mod simd;
 pub mod span;
 use marbhttp_header_secure::_swar::{eq_ascii_4, eq_ascii_8};
 pub(crate) use marbhttp_header_secure::as_dyn_sink;
+pub(crate) use marbhttp_header_secure::is_tchar_byte;
 pub use marbhttp_header_secure::{
     auth, browser_sec, canonical_reason, classify_known_header, cookie, cors, decode_combined, encode_http1_request_head, encode_http1_request_head_version, encode_http1_response_head,
     encode_http1_response_head_version, forwarded, host_valid, is_forbidden_trailer_name, link, parse_content_length, parse_hsts, sfv, te_chunked, value_control_free, websocket, ByteSink, CombinableTypedHeader,
@@ -31,7 +32,6 @@ pub use marbhttp_header_secure::{
     encode_http1_request_head_map, encode_http1_request_head_map_version, encode_http1_response_head_map, encode_http1_response_head_map_version, sanitize_hop_by_hop, BoundedVecSink, Entry, Extensions, HeaderKey,
     HeaderMap, HeaderMapAllValues, HeaderMapDrain, HeaderMapFlagsIter, HeaderMapIndexingIter, HeaderMapIter, HeaderMapKeys, HeaderMapStrValues, HeaderMapValues, OccupiedEntry, RequestHead, ResponseHead, VacantEntry,
 };
-pub(crate) use marbhttp_header_secure::{hex_nibble, is_tchar_byte};
 use span::diagnostic::{scalar_headers, scalar_req_line, scalar_resp_line, DiagOutcome, HeaderSink};
 pub use span::{is_connection_option, is_hop_by_hop_header, is_protected_forwarding_header};
 
@@ -754,7 +754,7 @@ pub mod range {
         rest: &'a [u8],
         done: bool,
     }
-    #[inline(always)]
+    #[inline]
     fn parse_one_spec_fast(b: &[u8], mut i: usize) -> Option<(ByteRangeSpec, usize)> {
         let len = b.len();
         if i >= len {
@@ -1671,20 +1671,15 @@ pub mod cond {
 /// ```
 pub mod content_disposition {
     pub use marbhttp_header_secure::content_disposition::*;
-    use marbhttp_header_secure::{as_dyn_sink, ByteSink, SliceSink};
-
-    #[inline(never)]
-    fn encode_rfc8187_utf8_dyn(value: &str, language: Option<&str>, out: &mut dyn ByteSink) -> Result<usize, DispositionError> {
-        encode_utf8_ext_value(language.map(str::as_bytes), value, out)
-    }
+    use marbhttp_header_secure::{ByteSink, SliceSink};
 
     /// Encodes a UTF-8 value as an RFC 8187 `ext-value` (`UTF-8'<lang>'<percent-encoded>`) into `out`.
     ///
     /// Rejects CR, LF, NUL, and all ASCII control characters (`< 0x20` or `0x7F`) with
     /// [`DispositionError::ControlChar`], and rolls back `out` atomically on error.
-    #[inline(always)]
+    #[inline]
     pub fn encode_rfc8187_utf8<S: ByteSink + ?Sized>(value: &str, language: Option<&str>, out: &mut S) -> Result<usize, DispositionError> {
-        encode_rfc8187_utf8_dyn(value, language, &mut as_dyn_sink(out))
+        encode_utf8_ext_value(language.map(str::as_bytes), value, out)
     }
 
     /// Structured, injection-safe RFC 6266 / RFC 8187 `Content-Disposition` header builder.
@@ -1693,9 +1688,7 @@ pub mod content_disposition {
     /// `name` and `filename`, and RFC 8187 percent-encodes `filename*` (`UTF-8''...`).
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct ContentDispositionBuilder<'a> {
-        kind: DispositionType<'a>,
-        name: Option<&'a [u8]>,
-        filename: Option<&'a [u8]>,
+        cd: ContentDisposition<'a>,
         filename_utf8: Option<&'a str>,
         language: Option<&'a str>,
     }
@@ -1728,20 +1721,20 @@ pub mod content_disposition {
         /// Starts a builder with an explicit [`DispositionType`].
         #[inline(always)]
         pub const fn new(kind: DispositionType<'a>) -> Self {
-            Self { kind, name: None, filename: None, filename_utf8: None, language: None }
+            Self { cd: ContentDisposition::new(kind), filename_utf8: None, language: None }
         }
 
         /// Sets the quoted `name` parameter (commonly used with `form-data`).
         #[inline(always)]
         pub const fn name(mut self, name: &'a [u8]) -> Self {
-            self.name = Some(name);
+            self.cd = self.cd.with_name(name);
             self
         }
 
         /// Sets the ASCII fallback `filename` quoted-string parameter.
         #[inline(always)]
         pub const fn filename(mut self, filename: &'a [u8]) -> Self {
-            self.filename = Some(filename);
+            self.cd = self.cd.with_filename(filename);
             self
         }
 
@@ -1761,32 +1754,14 @@ pub mod content_disposition {
             self
         }
 
-        #[inline(always)]
-        const fn as_disposition(&self) -> ContentDisposition<'a> {
-            let mut cd = ContentDisposition::new(self.kind);
-            if let Some(name) = self.name {
-                cd = cd.with_name(name);
-            }
-            if let Some(filename) = self.filename {
-                cd = cd.with_filename(filename);
-            }
-            cd
-        }
-
-        #[inline(never)]
-        fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, DispositionError> {
-            let cd = self.as_disposition();
-            if let Some(fname_utf8) = self.filename_utf8 {
-                cd.encode_with_filename_utf8(self.language.map(str::as_bytes), fname_utf8, out)
-            } else {
-                cd.encode(out)
-            }
-        }
-
         /// Encodes this `Content-Disposition` header value into `out` atomically without allocation.
-        #[inline(always)]
+        #[inline]
         pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, DispositionError> {
-            self.encode_dyn(&mut as_dyn_sink(out))
+            if let Some(fname_utf8) = self.filename_utf8 {
+                self.cd.encode_with_filename_utf8(self.language.map(str::as_bytes), fname_utf8, out)
+            } else {
+                self.cd.encode(out)
+            }
         }
 
         /// Formats this `Content-Disposition` header value into `dst` without allocation.
@@ -1799,11 +1774,10 @@ pub mod content_disposition {
         #[cfg(feature = "alloc")]
         #[inline]
         pub fn encode_to_string(&self) -> Result<alloc::string::String, DispositionError> {
-            let cd = self.as_disposition();
             if let Some(fname_utf8) = self.filename_utf8 {
-                cd.encode_with_filename_utf8_to_string(self.language.map(str::as_bytes), fname_utf8)
+                self.cd.encode_with_filename_utf8_to_string(self.language.map(str::as_bytes), fname_utf8)
             } else {
-                cd.encode_to_string()
+                self.cd.encode_to_string()
             }
         }
     }
@@ -1834,84 +1808,13 @@ pub mod content_disposition {
 pub mod uri {
     use core::fmt;
     pub use marbhttp_header_secure::uri::{
-        form_decode, form_decode_slice, normalize_path as normalize_path_to_sink, normalize_path_slice, parse_authority, parse_authority_bytes, parse_path_and_query, percent_decode as percent_decode_to_sink,
-        percent_decode_slice, percent_encode, percent_encode_slice, percent_encoded_len, resolve_parsed_reference, resolve_reference, resolve_reference_into, resolve_reference_slice, Authority, Decoded, EncodeSet,
-        HostKind, ParsedTarget, PathAndQuery, QueryIter, TargetForm, UriBuildError, UriBuilder, UriNormalizeError, UriResolveError,
+        form_decode, form_decode_slice, normalize_path as normalize_path_to_sink, normalize_path_slice, parse_authority, parse_authority_bytes, parse_path_and_query, parse_target, parse_target_bytes,
+        parse_target_with_browser, percent_decode as percent_decode_to_sink, percent_decode_slice, percent_encode, percent_encode_slice, percent_encoded_len, resolve_parsed_reference, resolve_reference,
+        resolve_reference_into, resolve_reference_slice, Authority, Decoded, EncodeSet, HostKind, ParsedTarget, PathAndQuery, QueryIter, TargetForm, UriBuildError, UriBuilder, UriNormalizeError, UriResolveError,
     };
     #[cfg(feature = "alloc")]
     pub use marbhttp_header_secure::uri::{form_decode_cow, normalize_path_cow, percent_decode_cow, percent_encode_cow, resolve_reference_vec};
-    use marbhttp_header_secure::{as_dyn_sink, ByteSink, SecureError, SinkOverflow, SliceSink, Span};
-
-    #[cfg(target_arch = "x86_64")]
-    #[inline(always)]
-    fn parse_origin_fast(ps: &[u8], off: u32, br: bool) -> Result<ParsedTarget, SecureError> {
-        let pq = if ps.len() == 1 {
-            PathAndQuery { path: Span { off, len: 1 }, query: None }
-        } else if ps[1] == b'/' {
-            return Err(SecureError::MalformedRequestTarget);
-        } else {
-            let q = crate::simd::scan_pq_origin(ps, br);
-            if q == u32::MAX {
-                return Err(SecureError::MalformedRequestTarget);
-            }
-            marbhttp_header_secure::uri::_make_pq(off, ps.len(), (q != u32::MAX - 1).then_some(q as usize))
-        };
-        Ok(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(pq) })
-    }
-    #[cfg(target_arch = "x86_64")]
-    #[cold]
-    #[inline(never)]
-    fn parse_target_non_origin_fast(ps: &[u8], off: u32, br: bool) -> Result<ParsedTarget, SecureError> {
-        if let Some((ss, host_len, port, kind, p)) = marbhttp_header_secure::uri::_parse_abs_prefix_fast(ps) {
-            let a_start = ss + 3;
-            let pq = if p == ps.len() {
-                None
-            } else {
-                let pq_slice = &ps[p..];
-                let q = crate::simd::scan_pq_origin(pq_slice, br);
-                if q == u32::MAX {
-                    return Err(SecureError::MalformedRequestTarget);
-                }
-                Some(marbhttp_header_secure::uri::_make_pq(off + p as u32, pq_slice.len(), (q != u32::MAX - 1).then_some(q as usize)))
-            };
-            return Ok(ParsedTarget {
-                form: TargetForm::Absolute,
-                scheme: Some(Span { off, len: ss as u32 }),
-                authority: Some(Authority { host: Span { off: off + a_start as u32, len: host_len as u32 }, port, kind }),
-                path_and_query: pq,
-            });
-        }
-        marbhttp_header_secure::uri::_parse_target_non_origin(ps, off, br)
-    }
-    #[doc = "Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` with configurable browser-target leniency."]
-    #[inline(always)]
-    pub fn parse_target_with_browser(buf: &[u8], span: Span, allow_browser_target: bool) -> Result<ParsedTarget, SecureError> {
-        #[cfg(target_arch = "x86_64")]
-        {
-            let ps = span.get(buf).ok_or(SecureError::Parse(marbhttp_header_secure::ParseError::Invalid))?;
-            if ps.is_empty() {
-                return Err(SecureError::MalformedRequestTarget);
-            }
-            if ps[0] == b'/' {
-                return parse_origin_fast(ps, span.off, allow_browser_target);
-            }
-            parse_target_non_origin_fast(ps, span.off, allow_browser_target)
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            marbhttp_header_secure::uri::parse_target_with_browser(buf, span, allow_browser_target)
-        }
-    }
-    #[doc = "Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` using strict RFC 3986 character rules."]
-    #[inline]
-    pub fn parse_target(buf: &[u8], span: Span) -> Result<ParsedTarget, SecureError> {
-        parse_target_with_browser(buf, span, false)
-    }
-    #[doc = "Convenience wrapper around [`parse_target`] for a standalone byte slice (`off = 0`)."]
-    #[inline(always)]
-    pub fn parse_target_bytes(bytes: &[u8]) -> Result<ParsedTarget, SecureError> {
-        parse_target(bytes, Span { off: 0, len: u32::try_from(bytes.len()).map_err(|_| SecureError::MalformedRequestTarget)? })
-    }
+    use marbhttp_header_secure::{as_dyn_sink, ByteSink, SinkOverflow, SliceSink};
     crate::def_err_enum!(#[doc = "Errors returned by [`percent_decode`] and [`normalize_path`]."] pub enum PathNormError { Empty => "empty URI path", InvalidPath => "invalid URI path", InvalidPercentEncoding => "invalid percent-encoding", EmbeddedNul => "embedded NUL byte in URI path", BufferTooSmall => "output buffer too small for normalized path", PathTraversal => "URI path traversal above root", PathTooDeep => "URI path exceeds maximum normalization depth" });
     impl From<UriNormalizeError> for PathNormError {
         #[inline]
@@ -2097,15 +2000,10 @@ pub mod uri {
         }
     }
 
-    #[inline(never)]
-    fn encode_query_pairs_dyn(pairs: &[(&[u8], &[u8])], out: &mut dyn ByteSink) -> Result<usize, QueryBuildError> {
-        Ok(marbhttp_header_secure::uri::encode_query_pairs(pairs, out)?)
-    }
-
     /// Encodes a slice of `(key, value)` query pairs atomically into `out` without allocation.
-    #[inline(always)]
+    #[inline]
     pub fn encode_query_pairs<S: ByteSink + ?Sized>(pairs: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, QueryBuildError> {
-        encode_query_pairs_dyn(pairs, &mut as_dyn_sink(out))
+        Ok(marbhttp_header_secure::uri::encode_query_pairs(pairs, out)?)
     }
 
     /// Encodes a slice of `(key, value)` query pairs into `dst` and returns the ASCII `&str`.
