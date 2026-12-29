@@ -1081,23 +1081,6 @@ pub mod cond {
         pub fn weak_eq(&self, other: &Self) -> bool {
             self.tag == other.tag
         }
-        #[inline]
-        fn format_into_uninit(&self, dst: &mut [core::mem::MaybeUninit<u8>]) -> Option<usize> {
-            if crate::simd::find_etag_stop(self.tag, 0).is_some() {
-                return None;
-            }
-            let pfx: &[u8] = if self.weak { b"W/\"" } else { b"\"" };
-            let total = self.tag.len().checked_add(pfx.len() + 1)?;
-            let out = dst.get_mut(..total)?;
-            // SAFETY: `out.len() == total`; `pfx`, `self.tag`, and `b'"'` initialize `out[..total]`.
-            unsafe {
-                let p = out.as_mut_ptr().cast::<u8>();
-                core::ptr::copy_nonoverlapping(pfx.as_ptr(), p, pfx.len());
-                core::ptr::copy_nonoverlapping(self.tag.as_ptr(), p.add(pfx.len()), self.tag.len());
-                *p.add(total - 1) = b'"';
-            }
-            Some(total)
-        }
         #[inline(never)]
         fn encode_dyn(&self, out: &mut dyn crate::ByteSink) -> Result<usize, crate::SinkOverflow> {
             if crate::simd::find_etag_stop(self.tag, 0).is_some() {
@@ -1131,7 +1114,7 @@ pub mod cond {
         #[doc = "Encodes this `ETag` (`\"tag\"` or `W/\"tag\"`) into `dst` without allocation, returning `None` if `dst` is too small or `self.tag` contains invalid `etagc` bytes."]
         #[inline]
         pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> {
-            self.format_into_uninit(crate::simd::slice_as_uninit_mut(dst))
+            self.encode(&mut crate::SliceSink::new(dst)).ok()
         }
     }
     crate::impl_typed_header!(EntityTag<'a>, CondError, ETag);
@@ -1441,36 +1424,25 @@ pub mod cond {
                         *pos += src.len();
                         Some(())
                     };
+                    let push_sep = |dst: &mut [core::mem::MaybeUninit<u8>], pos: &mut usize, src: &[u8]| -> Option<()> {
+                        if *pos > 0 {
+                            push(dst, pos, b", ")?;
+                        }
+                        push(dst, pos, src)
+                    };
                     let mut rem = self.flags & 0x03FF;
                     while rem != 0 {
                         let idx = rem.trailing_zeros() as usize;
                         rem &= rem - 1;
-                        if pos > 0 {
-                            push(dst, &mut pos, b", ")?;
-                        }
-                        push(dst, &mut pos, CC_FLAG_NAMES[idx])?;
+                        push_sep(dst, &mut pos, CC_FLAG_NAMES[idx])?;
+                    }
+                    if self.max_stale.is_none() && self.has_max_stale() {
+                        push_sep(dst, &mut pos, b"max-stale")?;
                     }
                     let mut tmp = [0u8; 10];
-                    if let Some(v) = self.max_stale {
-                        if pos > 0 {
-                            push(dst, &mut pos, b", ")?;
-                        }
-                        push(dst, &mut pos, b"max-stale=")?;
-                        if let Some(n) = crate::range::write_u64_dec(v as u64, &mut tmp) {
-                            push(dst, &mut pos, &tmp[..n])?;
-                        }
-                    } else if self.has_max_stale() {
-                        if pos > 0 {
-                            push(dst, &mut pos, b", ")?;
-                        }
-                        push(dst, &mut pos, b"max-stale")?;
-                    }
-                    for (val, pfx) in [(self.max_age, b"max-age=".as_slice()), (self.s_maxage, b"s-maxage="), (self.min_fresh, b"min-fresh="), (self.stale_while_revalidate, b"stale-while-revalidate="), (self.stale_if_error, b"stale-if-error=")] {
+                    for (val, pfx) in [(self.max_stale, b"max-stale=".as_slice()), (self.max_age, b"max-age="), (self.s_maxage, b"s-maxage="), (self.min_fresh, b"min-fresh="), (self.stale_while_revalidate, b"stale-while-revalidate="), (self.stale_if_error, b"stale-if-error=")] {
                         if let Some(v) = val {
-                            if pos > 0 {
-                                push(dst, &mut pos, b", ")?;
-                            }
-                            push(dst, &mut pos, pfx)?;
+                            push_sep(dst, &mut pos, pfx)?;
                             if let Some(n) = crate::range::write_u64_dec(v as u64, &mut tmp) {
                                 push(dst, &mut pos, &tmp[..n])?;
                             }
