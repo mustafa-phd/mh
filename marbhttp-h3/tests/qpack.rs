@@ -1699,28 +1699,20 @@ mod qpack_security {
         let rt_sink = |qp: &mut QpackPair, f: &mut dyn FnMut(&mut QpackEncoder, &mut SliceSink<'_>, &mut SliceSink<'_>) -> Result<usize, H3Error>| {
             let (mut fs_b, mut es_b) = ([0u8; 256], [0u8; 256]);
             let (mut fss, mut ess) = (SliceSink::new(&mut fs_b), SliceSink::new(&mut es_b));
-            let n = f(&mut qp.enc, &mut fss, &mut ess).unwrap();
-            assert_eq!(n, fss.as_slice().len());
+            assert_eq!(f(&mut qp.enc, &mut fss, &mut ess).unwrap(), fss.as_slice().len());
             if !ess.as_slice().is_empty() {
                 qp.dec.feed_encoder_stream(ess.as_slice()).unwrap();
             }
             qp.dec.decode_field_section(fss.as_slice(), &mut qp.sc, 4096).unwrap();
         };
-
-        // 1. encode_field_section_into_sinks with SliceSink + overflow rollback on both sinks.
-        let hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":path", b"/sinks"), (b"x-dyn-a", b"alpha-1234567890")];
-        let ic0 = qp.enc.dynamic_table().insert_count();
-        let (mut tiny_fs, mut ok_es) = ([0u8; 2], [0u8; 128]);
-        assert_eq!(qp.enc.encode_field_section_into_sinks(hdrs, &mut SliceSink::new(&mut tiny_fs), Some(&mut SliceSink::new(&mut ok_es))), Err(H3Error::BufferTooSmall));
-        assert_eq!(qp.enc.dynamic_table().insert_count(), ic0);
-        let (mut ok_fs, mut tiny_es) = ([0u8; 128], [0u8; 2]);
-        assert_eq!(qp.enc.encode_field_section_into_sinks(hdrs, &mut SliceSink::new(&mut ok_fs), Some(&mut SliceSink::new(&mut tiny_es))), Err(H3Error::BufferTooSmall));
-        assert_eq!(qp.enc.dynamic_table().insert_count(), ic0);
-
+        let (hdrs, ic0) = (&[(b":method".as_slice(), b"GET".as_slice()), (b":path", b"/sinks"), (b"x-dyn-a", b"alpha-1234567890")][..], qp.enc.dynamic_table().insert_count());
+        for (fs_cap, es_cap) in [(2usize, 128usize), (128, 2)] {
+            let (mut fb, mut eb) = (vec![0u8; fs_cap], vec![0u8; es_cap]);
+            assert_eq!(qp.enc.encode_field_section_into_sinks(hdrs, &mut SliceSink::new(&mut fb), Some(&mut SliceSink::new(&mut eb))), Err(H3Error::BufferTooSmall));
+            assert_eq!(qp.enc.dynamic_table().insert_count(), ic0);
+        }
         rt_sink(&mut qp, &mut |e, f, es| e.encode_field_section_into_sinks(hdrs, f, Some(es)));
         assert!(qp.sc.iter().any(|(k, v)| k == b"x-dyn-a" && v == b"alpha-1234567890"));
-
-        // 2. encode_field_section_for_stream_into_sinks, *_with_modes_into_sinks, *_for_stream_with_modes_into_sinks.
         let modes: &[(&[u8], &[u8], IndexingMode)] = &[(b":status", b"200", IndexingMode::Indexed), (b"x-secret", b"never-idx", IndexingMode::NeverIndexed)];
         rt_sink(&mut qp, &mut |e, f, es| e.encode_field_section_for_stream_into_sinks(4, hdrs, f, Some(es)));
         for sid in [None, Some(12u64)] {
@@ -1730,28 +1722,20 @@ mod qpack_security {
             });
             assert!(qp.sc.iter_with_flags().find(|(k, _, _)| *k == b"x-secret").unwrap().2);
         }
-
-        // 3. encode_header_map and encode_header_map_into_sinks (including uppercase + >64B name + sensitive + OutputOverflow rollback).
-        let mut hmap = HeaderMap::new();
-        let long_upper = b"X-".iter().chain(&[b'B'; 70]).copied().collect::<Vec<u8>>();
+        let (mut hmap, long_upper) = (HeaderMap::new(), b"X-".iter().chain(&[b'B'; 70]).copied().collect::<Vec<u8>>());
         let long_lower = long_upper.to_ascii_lowercase();
         hmap.append(b"X-Mixed-Case", b"hello-map").unwrap();
         hmap.append(long_upper.as_slice(), b"long-map-val").unwrap();
         hmap.append_sensitive(b"X-Map-Secret", b"shhh").unwrap();
-
         let mut vec_fs = Vec::new();
         qp.enc.encode_header_map(&hmap, &mut vec_fs, Some(&mut qp.es));
         qp.sync_es();
         qp.dec.decode_field_section(&vec_fs, &mut qp.sc, 4096).unwrap();
-        assert!(qp.sc.iter().any(|(k, v)| k == b"x-mixed-case" && v == b"hello-map"));
-        assert!(qp.sc.iter().any(|(k, v)| k == long_lower.as_slice() && v == b"long-map-val"));
+        assert!(qp.sc.iter().any(|(k, v)| k == b"x-mixed-case" && v == b"hello-map") && qp.sc.iter().any(|(k, v)| k == long_lower.as_slice() && v == b"long-map-val"));
         assert!(qp.sc.iter_with_flags().find(|(k, _, _)| *k == b"x-map-secret").unwrap().2);
-
-        let ic_map = qp.enc.dynamic_table().insert_count();
-        let (mut tiny_fs, mut es_b) = ([0u8; 4], [0u8; 256]);
+        let (ic_map, mut tiny_fs, mut es_b) = (qp.enc.dynamic_table().insert_count(), [0u8; 4], [0u8; 256]);
         assert_eq!(qp.enc.encode_header_map_into_sinks(&hmap, &mut SliceSink::new(&mut tiny_fs), Some(&mut SliceSink::new(&mut es_b))), Err(H3Error::BufferTooSmall));
         assert_eq!(qp.enc.dynamic_table().insert_count(), ic_map);
-
         rt_sink(&mut qp, &mut |e, f, es| e.encode_header_map_into_sinks(&hmap, f, Some(es)));
         assert!(qp.sc.iter().any(|(k, v)| k == b"x-mixed-case" && v == b"hello-map"));
     }

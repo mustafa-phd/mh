@@ -2483,7 +2483,13 @@ impl H3Connection {
         if !enc.is_static_only() {
             return Ok(None);
         }
-        let (is_client_req, req_m, _) = self.prepare_outbound_ctx(stream_id, false, false)?;
+        let fast_srv = (self.fast_flags & (FAST_CFG_SERVER | FAST_HAS_EXT)) == FAST_CFG_SERVER && !self.streams.has_slow_methods();
+        let (is_client_req, req_m) = if fast_srv {
+            (false, RequestMethod::Other)
+        } else {
+            let (c, m, _) = self.prepare_outbound_ctx(stream_id, false, false)?;
+            (c, m)
+        };
         let Some((wire, meta)) = enc.try_encode_framed_static_cached_slice(headers, 0) else {
             return Ok(None);
         };
@@ -2499,7 +2505,9 @@ impl H3Connection {
             return Ok(None);
         }
         marbhttp_header_secure::binary_http::copy_short_inline(&mut dst[..wlen], wire);
-        self.apply_outbound_post_state(stream_id, checked, false, fin);
+        if !(fast_srv && checked.is_2xx) {
+            self.apply_outbound_post_state(stream_id, checked, false, fin);
+        }
         Ok(Some(wlen))
     }
     #[inline(always)]
@@ -2946,36 +2954,50 @@ impl H3Connection {
         Ok((ev, consumed))
     }
     #[inline(always)]
-    pub(crate) fn feed_request_frame_with<'a, F: FnOnce(H3Event<'a>, &Self)>(&mut self, stream_id: u64, buf: &'a [u8], fin: bool, on_event: F) -> Result<(bool, usize), H3Error> {
-        let level = if self.lifecycle.is_one_rtt_open() {
-            bail_if!((stream_id & 0xc000_0000_0000_0003) != 0, H3Error::IdError);
-            if let Some(&c3) = buf.first_chunk::<3>()
-                && c3[0] <= 1
-                && c3[1] < 0x80
+    pub(crate) fn try_feed_request_headers_data_fin<'a, F: FnMut(H3Event<'a>, &Self)>(&mut self, stream_id: u64, data: &'a [u8], on_event: &mut F) -> bool {
+        if self.lifecycle.is_one_rtt_open()
+            && (stream_id & 0xc000_0000_0000_0003) == 0
+            && (self.fast_flags & (FAST_CFG_SERVER | FAST_HAS_GOAWAY | FAST_HAS_EXT | FAST_HAS_STREAK)) == FAST_CFG_SERVER
+            && self.streams.is_idle()
+            && self.config.max_concurrent_streams > 0
+            && let Some(&c1) = data.first_chunk::<3>()
+            && c1[0] == 1
+            && c1[1] < 0x80
+        {
+            let (hlen1, plen1) = if c1[1] < 0x40 { (2usize, c1[1] as usize) } else { (3usize, (((c1[1] & 0x3f) as usize) << 8) | (c1[2] as usize)) };
+            let end1 = hlen1 + plen1;
+            let max_p = self.config.max_frame_payload_size;
+            if plen1 <= max_p
+                && end1 + 2 <= data.len()
+                && let rest = &data[end1..]
+                && rest[0] == 0
+                && rest[1] < 0x80
             {
-                let (hlen, plen) = if c3[1] < 0x40 { (2usize, c3[1] as usize) } else { (3usize, (((c3[1] & 0x3f) as usize) << 8) | (c3[2] as usize)) };
-                if plen <= self.config.max_frame_payload_size {
-                    let consumed = hlen + plen;
-                    if buf.len() < consumed {
-                        return Err(H3Error::Incomplete);
-                    }
-                    let (payload, is_last) = (&buf[hlen..consumed], fin && consumed == buf.len());
-                    if c3[0] == 0 {
-                        self.handle_request_data(stream_id, payload, is_last)?;
-                        on_event(H3Event::Data { stream_id, data: payload, fin: is_last }, self);
-                        return Ok((false, consumed));
-                    }
-                    let ev = self.handle_request_headers(stream_id, payload, is_last, EncryptionLevel::OneRtt)?;
-                    let blocked = matches!(ev, H3Event::HeadersBlocked { .. });
-                    on_event(ev, self);
-                    return Ok((blocked, consumed));
+                let (hlen2, plen2) = if rest[1] < 0x40 {
+                    (2usize, rest[1] as usize)
+                } else if rest.len() >= 3 {
+                    (3usize, (((rest[1] & 0x3f) as usize) << 8) | (rest[2] as usize))
+                } else {
+                    return false;
+                };
+                if plen2 <= max_p
+                    && hlen2 + plen2 == rest.len()
+                    && (plen2 as u64) <= self.config.max_body
+                    && let Some(h) = self.scratch.try_cached_static_request(&data[hlen1..end1], &self.config.header_security)
+                    && h.content_length.is_none_or(|cl| cl <= self.config.max_body && cl == plen2 as u64)
+                {
+                    self.max_received_stream_id_plus1 = self.max_received_stream_id_plus1.max(stream_id + 1);
+                    on_event(H3Event::RequestHeaders { stream_id, head: H3RequestHead::from(h), fin: false, level: EncryptionLevel::OneRtt }, self);
+                    on_event(H3Event::Data { stream_id, data: &rest[hlen2..], fin: true }, self);
+                    return true;
                 }
             }
-            EncryptionLevel::OneRtt
-        } else {
-            self.check_bidi_stream_slow(stream_id)?
-        };
-        let (ev, consumed) = self.feed_request_frame_slow(stream_id, buf, fin, level)?;
+        }
+        false
+    }
+    #[inline(always)]
+    pub(crate) fn feed_request_frame_with<'a, F: FnOnce(H3Event<'a>, &Self)>(&mut self, stream_id: u64, buf: &'a [u8], fin: bool, on_event: F) -> Result<(bool, usize), H3Error> {
+        let (ev, consumed) = self.feed_request_frame(stream_id, buf, fin)?;
         let blocked = matches!(ev, H3Event::HeadersBlocked { .. });
         on_event(ev, self);
         Ok((blocked, consumed))

@@ -1451,6 +1451,10 @@ impl StreamRegistry {
         }
         self.slow.as_deref()?.blocked_meta.get(id).map(|b| b.q.closed_or_has_trailers(|m| m.fin))
     }
+    #[inline(always)]
+    pub(crate) const fn has_slow_methods(&self) -> bool {
+        (self.slow_flags & SLOW_METHODS) != 0
+    }
     #[inline]
     pub(crate) fn request_method(&self, id: u64) -> RequestMethod {
         if (self.slow_flags & SLOW_METHODS) == 0 {

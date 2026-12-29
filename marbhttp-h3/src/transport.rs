@@ -2238,6 +2238,9 @@ impl H3TransportDriver {
     }
     #[inline(always)]
     fn drain_bidi_frames_fast<F: FnMut(H3Event<'_>, &H3Connection)>(&mut self, sid: u64, data: &[u8], fin: bool, on_event: &mut F) -> Result<(), H3Error> {
+        if fin && self.conn.try_feed_request_headers_data_fin(sid, data, on_event) {
+            return Ok(());
+        }
         let mut pos = 0usize;
         while pos < data.len() {
             match self.conn.feed_request_frame_with(sid, &data[pos..], fin, |ev, c| on_event(ev, c)) {
@@ -2874,13 +2877,29 @@ impl H3TransportDriver {
         if body_len > 96 || body_len > self.conn.config().max_frame_payload_size {
             return None;
         }
-        let (st, _) = match self.begin_out_stream::<false>(sid) {
-            Ok(v) => v,
-            Err(e) => return Some(Err(e)),
+        let avail = if self.ext.is_none() && self.conn.transport_bidi().is_none() {
+            if !self.conn.lifecycle().is_one_rtt_open()
+                && let Err(e) = self.conn.ensure_app_data()
+            {
+                return Some(Err(e));
+            }
+            if (sid & 0xc000_0000_0000_0003) != 0 {
+                return Some(Err(H3Error::IdError));
+            }
+            if (sid >> 2) < self.finished_contiguous || self.conn.metadata_cap() == 0 {
+                return None;
+            }
+            self.max_total_stream_buf()
+        } else {
+            let (st, _) = match self.begin_out_stream::<false>(sid) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            if st.phase() != 0 || self.conn.metadata_cap() == 0 {
+                return None;
+            }
+            self.max_total_stream_buf().saturating_sub(self.buffered_stream_bytes())
         };
-        if st.phase() != 0 || self.conn.metadata_cap() == 0 {
-            return None;
-        }
         let data_wire_len = if body_len == 0 {
             0
         } else if body_len < 64 {
@@ -2888,7 +2907,6 @@ impl H3TransportDriver {
         } else {
             3 + body_len
         };
-        let avail = self.max_total_stream_buf().saturating_sub(self.buffered_stream_bytes());
         if data_wire_len > avail || data_wire_len >= 128 {
             return None;
         }
@@ -3739,29 +3757,19 @@ impl<'a> QuinnProtoTransport<'a> {
         self.conn.is_handshaking() && self.conn.has_0rtt() && driver.connection().lifecycle().zero_rtt_policy() == crate::quic::ZeroRttPolicy::Disabled
     }
     fn extract_alpn(hs: &dyn core::any::Any) -> Option<&[u8]> {
-        if let Some(v) = hs.downcast_ref::<Vec<u8>>() {
-            Some(v.as_slice())
-        } else if let Some(v) = hs.downcast_ref::<Option<Vec<u8>>>() {
-            Some(v.as_deref().unwrap_or(&[]))
-        } else if let Some(v) = hs.downcast_ref::<&'static [u8]>() {
-            Some(v)
-        } else if let Some(v) = hs.downcast_ref::<Option<&'static [u8]>>() {
-            Some(v.unwrap_or(&[]))
-        } else if let Some(v) = hs.downcast_ref::<alloc::string::String>() {
-            Some(v.as_bytes())
-        } else if let Some(v) = hs.downcast_ref::<Option<alloc::string::String>>() {
-            Some(v.as_deref().map_or(&[], str::as_bytes))
-        } else if let Some(v) = hs.downcast_ref::<&'static str>() {
-            Some(v.as_bytes())
-        } else if let Some(v) = hs.downcast_ref::<Option<&'static str>>() {
-            Some(v.map_or(&[], str::as_bytes))
-        } else if let Some(v) = hs.downcast_ref::<bytes::Bytes>() {
-            Some(v.as_ref())
-        } else if let Some(v) = hs.downcast_ref::<Option<bytes::Bytes>>() {
-            Some(v.as_deref().unwrap_or(&[]))
-        } else {
-            None
+        fn dc<'a, T: 'static>(hs: &'a dyn core::any::Any, f: impl FnOnce(&'a T) -> &'a [u8]) -> Option<&'a [u8]> {
+            hs.downcast_ref::<T>().map(f)
         }
+        dc::<Vec<u8>>(hs, Vec::as_slice)
+            .or_else(|| dc::<Option<Vec<u8>>>(hs, |v| v.as_deref().unwrap_or(&[])))
+            .or_else(|| dc::<&'static [u8]>(hs, |v| *v))
+            .or_else(|| dc::<Option<&'static [u8]>>(hs, |v| v.unwrap_or(&[])))
+            .or_else(|| dc::<alloc::string::String>(hs, alloc::string::String::as_bytes))
+            .or_else(|| dc::<Option<alloc::string::String>>(hs, |v| v.as_deref().map_or(&[], str::as_bytes)))
+            .or_else(|| dc::<&'static str>(hs, |v| v.as_bytes()))
+            .or_else(|| dc::<Option<&'static str>>(hs, |v| v.map_or(&[], str::as_bytes)))
+            .or_else(|| dc::<bytes::Bytes>(hs, AsRef::as_ref))
+            .or_else(|| dc::<Option<bytes::Bytes>>(hs, |v| v.as_deref().unwrap_or(&[])))
     }
     fn close_frame_from_error(reason: &quinn_proto::ConnectionError) -> ConnectionCloseFrame<'_> {
         match reason {

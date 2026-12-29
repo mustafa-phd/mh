@@ -565,12 +565,35 @@ impl FastCacheMeta {
         b
     }
     #[inline(always)]
+    fn eq_wire_eqlen(a: &[u8], b: &[u8]) -> bool {
+        let len = a.len();
+        if len <= 32 {
+            return eq_bytes_fast(a, b);
+        }
+        let (ac, _) = a.as_chunks::<32>();
+        let (bc, _) = b.as_chunks::<32>();
+        let (mut acc0, mut acc1, mut acc2, mut acc3) = (0u64, 0u64, 0u64, 0u64);
+        for (x, y) in ac.iter().zip(bc.iter()) {
+            acc0 |= read_u64_ne(x) ^ read_u64_ne(y);
+            acc1 |= read_u64_ne(&x[8..]) ^ read_u64_ne(&y[8..]);
+            acc2 |= read_u64_ne(&x[16..]) ^ read_u64_ne(&y[16..]);
+            acc3 |= read_u64_ne(&x[24..]) ^ read_u64_ne(&y[24..]);
+        }
+        let ta = &a[len - 32..len];
+        let tb = &b[len - 32..len];
+        acc0 |= read_u64_ne(ta) ^ read_u64_ne(tb);
+        acc1 |= read_u64_ne(&ta[8..]) ^ read_u64_ne(&tb[8..]);
+        acc2 |= read_u64_ne(&ta[16..]) ^ read_u64_ne(&tb[16..]);
+        acc3 |= read_u64_ne(&ta[24..]) ^ read_u64_ne(&tb[24..]);
+        (acc0 | acc1 | acc2 | acc3) == 0
+    }
+    #[inline(always)]
     fn last_wire_eq(&self, block: &[u8]) -> bool {
         let len = block.len();
         if len <= LAST_WIRE_INLINE {
-            eq_bytes_fast(&self.last_wire_inline[..len], block)
+            Self::eq_wire_eqlen(&self.last_wire_inline[..len], block)
         } else {
-            self.last_wire_overflow.as_deref().is_some_and(|w| w.len() >= len && eq_bytes_fast(&w[..len], block))
+            self.last_wire_overflow.as_deref().is_some_and(|w| w.len() >= len && Self::eq_wire_eqlen(&w[..len], block))
         }
     }
     #[inline(always)]

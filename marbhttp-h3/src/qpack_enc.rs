@@ -1069,6 +1069,18 @@ struct EncoderDynState {
     tpl_buf: [u8; 128],
 }
 impl EncoderDynState {
+    #[inline(always)]
+    fn check_admit(&mut self, pair_hash: u64) -> bool {
+        let sig = ((pair_hash as u32) ^ ((pair_hash >> 32) as u32)) | 1;
+        let (ring, pos) = &mut **self.dyn_admit.get_or_insert_with(|| Box::new(([0u32; 16], 0)));
+        if ring.contains(&sig) {
+            true
+        } else {
+            ring[(*pos as usize) & 15] = sig;
+            *pos = pos.wrapping_add(1);
+            false
+        }
+    }
     #[cold]
     #[inline(never)]
     fn alloc_boxed() -> Box<Self> {
@@ -1219,15 +1231,7 @@ impl QpackEncoder {
     }
     #[inline(always)]
     fn check_dyn_admit(&mut self, pair_hash: u64) -> bool {
-        let sig = ((pair_hash as u32) ^ ((pair_hash >> 32) as u32)) | 1;
-        let (ring, pos) = &mut **self.dyn_state_mut().dyn_admit.get_or_insert_with(|| Box::new(([0u32; 16], 0)));
-        if ring.contains(&sig) {
-            true
-        } else {
-            ring[(*pos as usize) & 15] = sig;
-            *pos = pos.wrapping_add(1);
-            false
-        }
+        self.dyn_state_mut().check_admit(pair_hash)
     }
     #[cold]
     #[inline(never)]
@@ -1751,12 +1755,16 @@ impl QpackEncoder {
         if self.dynamic.is_empty() || headers.len() < 2 || headers.len() > SEC_KV_HDR_MAX + 1 || self.needs_capacity_announcement() || (stream_id.is_some() && self.total_unacked_sections >= self.max_tracked_sections) {
             return None;
         }
-        let (st_len, st_max_ric) = stream_id.map_or((0, 0), |sid| self.stream_ref_info(sid));
+        let (st_len, st_max_ric) = if self.total_unacked_sections == 0 {
+            (0, 0)
+        } else {
+            self.materialize_inline_lazy();
+            stream_id.map_or((0, 0), |sid| self.stream_ref_info(sid))
+        };
         if st_len >= MAX_TRACKED_SECTIONS_PER_STREAM {
             return None;
         }
         let (max_abs, drain_before) = (self.max_ref_abs(st_max_ric), self.dyn_drain_before(has_enc_stream));
-        self.materialize_inline_lazy();
         let ds = self.dyn_sec.as_deref_mut()?;
         let tpl = ds.tpl.as_deref()?;
         if !(tpl.valid
@@ -2484,15 +2492,7 @@ impl QpackEncoder {
             true
         } else {
             let ph = pair_hash.unwrap_or_else(|| seeded_hash_pair(dynamic.hash_seed(), name, value));
-            let sig = ((ph as u32) ^ ((ph >> 32) as u32)) | 1;
-            let (ring, pos) = &mut **d.dyn_admit.get_or_insert_with(|| Box::new(([0u32; 16], 0)));
-            if ring.contains(&sig) {
-                true
-            } else {
-                ring[(*pos as usize) & 15] = sig;
-                *pos = pos.wrapping_add(1);
-                false
-            }
+            d.check_admit(ph)
         };
         if admitted {
             if d.inline_sid != u64::MAX && !d.inline_refs_committed {
