@@ -27,7 +27,7 @@ use crate::{
     qpack::{encode_decoder_instruction_into, IndexingMode, QpackDecodeStatus, QpackDecoder, QpackDecoderInstruction, QpackEncoder, QpackScratch, DEFAULT_QPACK_TABLE_CAPACITY},
     qpack_enc::{OutboundMeta, OutboundStep, OutboundValidator},
     quic::{EncryptionLevel, QuicLifecycle, ZeroRttPolicy},
-    validate::{map_bin_err, validate_h3_request, validate_h3_request_with_priority, validate_h3_response, validate_h3_trailers, H3RequestHead, H3ResponseHead, RequestMethod},
+    validate::{map_bin_err, validate_h3_request, validate_h3_request_with_priority, validate_h3_trailers, H3RequestHead, H3ResponseHead, RequestMethod},
     varint::{decode_varint, encode_varint_vec, MAX_CLIENT_BIDI_STREAM_ID, MAX_VARINT},
 };
 use alloc::{boxed::Box, vec::Vec};
@@ -488,7 +488,7 @@ pub(crate) fn push_decoder_inst_bounded(inst: QpackDecoderInstruction, out: &mut
 type OutboundHdrResult = Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error>;
 
 #[inline(always)]
-fn should_skip_header_map_entry(skip_host: bool, skip_protocol: bool, name: &[u8], known: Option<KnownHeader>) -> bool {
+pub(crate) fn should_skip_header_map_entry(skip_host: bool, skip_protocol: bool, name: &[u8], known: Option<KnownHeader>) -> bool {
     (skip_host && known == Some(KnownHeader::Host)) || (skip_protocol && known.is_none() && name.eq_ignore_ascii_case(b":protocol"))
 }
 
@@ -1574,7 +1574,7 @@ impl H3Connection {
     }
     #[inline]
     fn is_wt_protocol(proto: &[u8]) -> bool {
-        proto == b"webtransport" || proto == b"webtransport-h3"
+        proto == crate::webtransport::PROTOCOL_WEBTRANSPORT || proto == b"webtransport-h3"
     }
     #[inline]
     fn is_capsule_protocol(proto: &[u8], has_capsule_hdr: bool) -> bool {
@@ -2088,8 +2088,10 @@ impl H3Connection {
     fn finalize_push_headers<'a>(&mut self, stream_id: u64, push_id: u64, ric: u64, is_last: bool, is_trailers: bool) -> Result<H3Event<'a>, H3Error> {
         let Some(&st) = self.ext.as_deref().and_then(|e| e.push_streams.get(stream_id)) else { return Err(H3Error::IdError) };
         let mut next_st = st;
+        let mut resp_prio = None;
         let ev = if !is_trailers && (!st.headers_received() || st.awaiting_final_response()) {
-            let head = validate_h3_response(self.header_scratch(), &self.config.header_security)?;
+            let (head, prio) = crate::validate::validate_h3_response_with_priority(self.header_scratch(), &self.config.header_security)?;
+            resp_prio = prio;
             if (100..200).contains(&head.status) {
                 bail_if!(is_last, H3Error::FrameUnexpected);
                 self.note_control_frame()?;
@@ -2115,8 +2117,13 @@ impl H3Connection {
         self.emit_section_ack_cold(stream_id, ric)?;
         if is_last {
             self.remove_push_stream(stream_id, push_id);
-        } else if let Some(p) = self.ext_mut().push_streams.get_mut(stream_id) {
-            p.req = next_st.req;
+        } else {
+            if let Some(p) = self.ext_mut().push_streams.get_mut(stream_id) {
+                p.req = next_st.req;
+            }
+            if let Some(prio) = resp_prio {
+                self.set_push_priority(push_id, prio);
+            }
         }
         Ok(ev)
     }
@@ -2575,23 +2582,41 @@ impl H3Connection {
         bail_if!(stream_id > MAX_VARINT || (stream_id & 0x03) != 0x00, H3Error::IdError);
         let track_prio = self.config.role == H3Role::Server && (stream_id & 0x03) == 0;
         let (is_client_req, _, _) = self.prepare_outbound_ctx(stream_id, false, track_prio)?;
-        let checked = self.check_outbound_headers_stream(stream_id, (false, is_client_req, self.peer_settings.enable_connect_protocol, self.peer_enable_webtransport(), track_prio), |emit| {
-            let mut lower_heap = Vec::new();
-            for &(k, v) in prefix {
-                emit(k, v);
+        let all_lower = headers._all_custom_names_lowercase();
+        let total_cap = prefix.len().saturating_add(headers.len());
+        type MapEntry<'a> = (Option<(usize, usize)>, &'a [u8], &'a [u8], crate::qpack::IndexingMode);
+        let mut lower_arena = Vec::<u8>::new();
+        let mut entries: Vec<MapEntry<'_>> = Vec::with_capacity(total_cap);
+        for &(k, v) in prefix {
+            entries.push((None, k, v, crate::qpack::IndexingMode::Indexed));
+        }
+        for (name, value, known, sensitive) in headers._iter_outbound() {
+            if should_skip_header_map_entry(skip_host, skip_protocol, name, known) {
+                continue;
             }
-            for (name, value, known, _) in headers._iter_outbound() {
-                if should_skip_header_map_entry(skip_host, skip_protocol, name, known) {
-                    continue;
-                }
-                if known.is_none() && has_ascii_upper(name) {
-                    crate::qpack_enc::with_lowered_header_name(name, &mut lower_heap, |lower| emit(lower, value));
-                } else {
-                    emit(name, value);
-                }
+            let mode = if sensitive { crate::qpack::IndexingMode::NeverIndexed } else { crate::qpack::IndexingMode::Indexed };
+            if known.is_none() && !all_lower && has_ascii_upper(name) {
+                let start = lower_arena.len();
+                lower_arena.extend(name.iter().map(u8::to_ascii_lowercase));
+                entries.push((Some((start, name.len())), &[], value, mode));
+            } else {
+                entries.push((None, name, value, mode));
+            }
+        }
+        let mut modes: Vec<(&[u8], &[u8], crate::qpack::IndexingMode)> = Vec::with_capacity(entries.len());
+        for &(lspan, name, value, mode) in &entries {
+            let n = match lspan {
+                Some((off, len)) => &lower_arena[off..off + len],
+                None => name,
+            };
+            modes.push((n, value, mode));
+        }
+        let checked = self.check_outbound_headers_stream(stream_id, (false, is_client_req, self.peer_settings.enable_connect_protocol, self.peer_enable_webtransport(), track_prio), |emit| {
+            for &(n, v, _) in &modes {
+                emit(n, v);
             }
         })?;
-        self.finish_outbound_headers(stream_id, checked, (false, body_len, fin), |enc| enc.encode_framed_header_map(stream_id, prefix, headers, (skip_host, skip_protocol), out, encoder_stream_out))
+        self.finish_outbound_headers(stream_id, checked, (false, body_len, fin), |enc| enc.encode_framed_headers_with_modes(stream_id, &modes, out, encoder_stream_out))
     }
     #[doc = "Encodes a client request `HEADERS` frame from a [`marbhttp_header_secure::RequestHead`] into any [`ByteSink`] (client role only)."]
     #[inline(always)]
@@ -3104,7 +3129,7 @@ impl H3Connection {
     #[cold]
     #[inline(never)]
     fn finalize_client_response_inner<'a>(&mut self, stream_id: u64, ric: u64, fin: bool) -> Result<H3Event<'a>, H3Error> {
-        let head = validate_h3_response(self.header_scratch(), &self.config.header_security)?;
+        let (head, resp_prio) = crate::validate::validate_h3_response_with_priority(self.header_scratch(), &self.config.header_security)?;
         if (100..200).contains(&head.status) {
             bail_if!(fin, H3Error::FrameUnexpected);
             self.note_control_frame()?;
@@ -3125,6 +3150,10 @@ impl H3Connection {
                 }
             } else if let Some(st) = new_st {
                 self.streams.insert(stream_id, st);
+            }
+            if let Some(prio) = resp_prio {
+                let cap = self.metadata_cap();
+                self.streams.record_priority(stream_id, prio, true, cap, self.qpack.is_stream_blocked(stream_id));
             }
             return Ok(H3Event::InformationalResponse { stream_id, head });
         }
@@ -3168,6 +3197,10 @@ impl H3Connection {
                 *e = st_body;
             } else {
                 self.streams.insert(stream_id, st_body);
+            }
+            if let Some(prio) = resp_prio {
+                let cap = self.metadata_cap();
+                self.streams.record_priority(stream_id, prio, true, cap, self.qpack.is_stream_blocked(stream_id));
             }
         }
         Ok(H3Event::Response { stream_id, head, fin })

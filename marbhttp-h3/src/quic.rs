@@ -478,6 +478,8 @@ pub struct QuicLifecycle {
     path_challenges_pending: u32,
     migrations_completed: u32,
     closed: bool,
+    close_kind: u8,
+    close_code: u64,
 }
 impl Default for QuicLifecycle {
     #[inline]
@@ -503,6 +505,8 @@ impl QuicLifecycle {
             path_challenges_pending: 0,
             migrations_completed: 0,
             closed: false,
+            close_kind: 0,
+            close_code: 0,
         }
     }
     #[doc = "Creates a [`QuicLifecycle`] already confirmed at [`EncryptionLevel::OneRtt`]."]
@@ -560,6 +564,24 @@ impl QuicLifecycle {
     #[inline]
     pub const fn is_closed(&self) -> bool {
         self.closed
+    }
+    #[doc = "Returns the error code from the received `CONNECTION_CLOSE` frame, if any."]
+    #[inline]
+    pub const fn close_error_code(&self) -> Option<u64> {
+        if self.close_kind == 0 {
+            None
+        } else {
+            Some(self.close_code)
+        }
+    }
+    #[doc = "Returns `Some(true)` for an application `CONNECTION_CLOSE`, `Some(false)` for a transport `CONNECTION_CLOSE`, or `None` if no close frame was recorded."]
+    #[inline]
+    pub const fn close_is_application(&self) -> Option<bool> {
+        match self.close_kind {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
     }
     #[doc = "Returns the effective [`EncryptionLevel`] for incoming application stream data."]
     #[inline]
@@ -645,7 +667,15 @@ impl QuicLifecycle {
     }
     #[doc = "Marks the connection closed after receiving a `CONNECTION_CLOSE` frame."]
     #[inline]
-    pub fn on_connection_close(&mut self, _frame: &ConnectionCloseFrame<'_>) {
+    pub fn on_connection_close(&mut self, frame: &ConnectionCloseFrame<'_>) {
+        let (kind, code) = match *frame {
+            ConnectionCloseFrame::Transport { error_code, .. } => (1u8, error_code),
+            ConnectionCloseFrame::Application { error_code, .. } => (2u8, error_code),
+        };
+        if !self.closed || self.close_kind == 0 {
+            self.close_kind = kind;
+            self.close_code = code;
+        }
         self.closed = true;
     }
     #[doc = "Marks the connection closed after detecting a verified Stateless Reset."]

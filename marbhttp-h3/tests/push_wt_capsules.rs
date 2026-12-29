@@ -1462,8 +1462,8 @@ mod security_dos_and_uni_isolation {
         assert!(p.st.stopped.contains(&(8, wt_rej)) && p.st.resets.contains(&(8, wt_rej)), "remaining bidi stream 8 must receive RESET_STREAM + STOP_SENDING(WT_BUFFERED_STREAM_REJECTED)");
 
         // Late non-FIN data on rejected streams 10 and 8 does not re-buffer or leak bytes.
-        let _ = feed_uni_ok(&mut p.s, &mut p.st, 10, b"late-uni", false);
-        let _ = feed_bidi_ok(&mut p.s, &mut p.st, 8, b"late-bidi", false);
+        feed_uni_ok(&mut p.s, &mut p.st, 10, b"late-uni", false).unwrap();
+        feed_bidi_ok(&mut p.s, &mut p.st, 8, b"late-bidi", false).unwrap();
         assert_eq!(p.s.buffered_webtransport_stream_count(), 0);
 
         // Subsequent early streams for a new session 4 are admitted up to wt_max_buffered_streams.
@@ -1512,5 +1512,79 @@ mod security_dos_and_uni_isolation {
             .unwrap();
         assert_eq!((count, p.s.buffered_webtransport_stream_count(), p.s.buffered_webtransport_stream_count_for_session(0), p.s.buffered_stream_bytes()), (1, 0, 0, 0));
         assert_eq!(promoted, vec![(100_006, 0, b"after-resets".to_vec(), true)]);
+    }
+
+    #[test]
+    fn webtransport_subprotocol_negotiation_and_extended_connect_builders() {
+        use marbhttp_h3::{
+            decode_wt_protocol, encode_wt_available_protocols, encode_wt_protocol, negotiate_wt_protocol, parse_wt_available_protocols, webtransport_request_headers, webtransport_request_headers_with_protocols,
+            webtransport_response_headers, webtransport_response_headers_with_protocol, SliceSink, PROTOCOL_WEBTRANSPORT, WT_AVAILABLE_PROTOCOLS_HEADER, WT_PROTOCOL_HEADER,
+        };
+
+        assert_eq!((PROTOCOL_WEBTRANSPORT, WT_AVAILABLE_PROTOCOLS_HEADER, WT_PROTOCOL_HEADER), (b"webtransport".as_slice(), b"wt-available-protocols".as_slice(), b"wt-protocol".as_slice()));
+
+        let mut offered = Vec::new();
+        let offered_in: &[&[u8]] = &[b"proto/v2", br#"escaped"quote\slash"#, b"proto/v1"];
+        encode_wt_available_protocols(offered_in, &mut offered).unwrap();
+        assert_eq!(parse_wt_available_protocols(&offered).unwrap(), vec![b"proto/v2".to_vec(), br#"escaped"quote\slash"#.to_vec(), b"proto/v1".to_vec()]);
+
+        assert_eq!(negotiate_wt_protocol(&offered, &[b"proto/v1", b"proto/v2"]).unwrap(), Some(b"proto/v2".as_slice()));
+        assert_eq!(negotiate_wt_protocol(&offered, &[br#"escaped"quote\slash"#]).unwrap(), Some(br#"escaped"quote\slash"#.as_slice()));
+        assert_eq!(negotiate_wt_protocol(&offered, &[b"other"]).unwrap(), None);
+        assert_eq!(negotiate_wt_protocol(br#""a";foo=1, "b";bar=?1"#, &[b"b"]).unwrap(), Some(b"b".as_slice()));
+
+        let mut selected = Vec::new();
+        encode_wt_protocol(br#"escaped"quote\slash"#, &mut selected).unwrap();
+        assert_eq!(decode_wt_protocol(&selected).unwrap(), br#"escaped"quote\slash"#);
+        assert_eq!(decode_wt_protocol(br#""proto/v2";v=2"#).unwrap(), b"proto/v2");
+
+        assert_eq!(encode_wt_available_protocols(&[], &mut Vec::new()), Err(H3Error::InvalidHeaderValue));
+        assert_eq!(encode_wt_available_protocols(&[b"bad\x01"], &mut Vec::new()), Err(H3Error::InvalidHeaderValue));
+        assert_eq!(encode_wt_protocol(b"bad\r\n", &mut Vec::new()), Err(H3Error::InvalidHeaderValue));
+        for bad in [b"".as_slice(), b"token", b"(\"a\" \"b\")", b"123", br#""unterminated"#, br#""a", 42"#] {
+            assert_eq!(parse_wt_available_protocols(bad), Err(H3Error::InvalidHeaderValue));
+            assert_eq!(negotiate_wt_protocol(bad, &[b"a"]), Err(H3Error::InvalidHeaderValue));
+        }
+        for bad in [b"".as_slice(), b"token", b"123", br#""unterminated"#] {
+            assert_eq!(decode_wt_protocol(bad), Err(H3Error::InvalidHeaderValue));
+        }
+        let mut tiny = [0u8; 4];
+        assert_eq!(encode_wt_available_protocols(&[b"long-protocol"], &mut SliceSink::new(&mut tiny)), Err(H3Error::BufferTooSmall));
+        assert_eq!(encode_wt_protocol(b"long-protocol", &mut SliceSink::new(&mut tiny)), Err(H3Error::BufferTooSmall));
+
+        let cfg = wt_cfg(4).with_wt_enabled(true).with_wt_max_sessions(4);
+        let (mut cli, mut srv) = (cli_cfg(cfg), srv_cfg(cfg));
+        let (mut c_ctrl, mut s_ctrl) = (Vec::new(), Vec::new());
+        cli.encode_local_control_stream(&mut c_ctrl).unwrap();
+        srv.encode_local_control_stream(&mut s_ctrl).unwrap();
+        srv.feed_control_frame(&c_ctrl[1..]).unwrap();
+        cli.feed_control_frame(&s_ctrl[1..]).unwrap();
+
+        let mut req_wire = Vec::new();
+        let req_hdrs = webtransport_request_headers_with_protocols(b"wt.example", b"/chat", &offered);
+        cli.encode_headers(0, &req_hdrs, &mut req_wire, None).unwrap();
+        let (H3Event::RequestHeaders { stream_id: 0, head, .. }, _) = srv.feed_request_frame(0, &req_wire, false).unwrap() else {
+            panic!("expected RequestHeaders");
+        };
+        assert_eq!(head.protocol(srv.header_scratch()), Some(PROTOCOL_WEBTRANSPORT));
+        let offered_hdr = srv.header_scratch().iter().find(|(k, _)| *k == WT_AVAILABLE_PROTOCOLS_HEADER).unwrap().1;
+        let chosen = negotiate_wt_protocol(offered_hdr, &[b"proto/v1", b"proto/v2"]).unwrap().unwrap();
+        assert_eq!(chosen, b"proto/v2");
+
+        let mut resp_proto = Vec::new();
+        encode_wt_protocol(chosen, &mut resp_proto).unwrap();
+        let mut resp_wire = Vec::new();
+        let resp_hdrs = webtransport_response_headers_with_protocol(&resp_proto);
+        srv.encode_headers(0, &resp_hdrs, &mut resp_wire, None).unwrap();
+        let (H3Event::Response { stream_id: 0, head, .. }, _) = cli.feed_response_frame(0, &resp_wire, false).unwrap() else {
+            panic!("expected Response");
+        };
+        assert_eq!(head.status, 200);
+        let sel_hdr = cli.header_scratch().iter().find(|(k, _)| *k == WT_PROTOCOL_HEADER).unwrap().1;
+        assert_eq!(decode_wt_protocol(sel_hdr).unwrap(), b"proto/v2");
+        assert!(cli.is_webtransport_session(0) && srv.is_webtransport_session(0));
+
+        assert_eq!(webtransport_request_headers(b"wt.example", b"/plain").len(), 5);
+        assert_eq!(webtransport_response_headers(), [(b":status".as_slice(), b"200".as_slice())]);
     }
 }

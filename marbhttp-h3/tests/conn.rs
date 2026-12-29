@@ -2496,7 +2496,7 @@ mod protocol_guards {
         .unwrap();
         assert!(got_data);
         tr.stall_bidi = false;
-        let _ = drv.flush_pending(&mut tr);
+        assert_eq!(drv.flush_pending(&mut tr).unwrap(), 0);
         assert!(uni_bytes(&tr.uni, 11).len() >= 2);
     }
 
@@ -3277,9 +3277,12 @@ mod api_parity {
     #[test]
     fn opt_in_extension_frames_control_request_push_and_reserved_rejection() {
         let (ext_ty, payload, mut srv, mut cli) = (0x1337u64, b"custom-ext-payload".as_slice(), srv(), cli());
-        for forbidden in [0x00u64, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0c, 0x0d, 0x0f_0700, 0x0f_0701, MAX_VARINT + 1] {
-            assert!(srv.register_extension_frame_type(forbidden).is_err() && cli.encode_extension_frame(forbidden, payload, &mut Vec::new()).is_err());
+        for forbidden in [0x00u64, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0c, 0x0d, 0x0f_0700, 0x0f_0701] {
+            assert_eq!(srv.register_extension_frame_type(forbidden), Err(H3Error::FrameUnexpected));
+            assert_eq!(cli.encode_extension_frame(forbidden, payload, &mut Vec::new()), Err(H3Error::FrameUnexpected));
         }
+        assert_eq!(srv.register_extension_frame_type(MAX_VARINT + 1), Err(H3Error::VarIntOverflow));
+        assert_eq!(cli.encode_extension_frame(MAX_VARINT + 1, payload, &mut Vec::new()), Err(H3Error::VarIntOverflow));
         let mut ext_wire = Vec::new();
         assert_eq!(cli.encode_extension_frame(ext_ty, payload, &mut ext_wire).unwrap(), ext_wire.len());
         srv.feed_control_frame(&mk_settings(&[])).unwrap();
@@ -3430,7 +3433,7 @@ mod api_parity {
         let mut resp_bad = ResponseHead::new(200).unwrap();
         resp_bad.headers_mut().insert(b"connection", b"keep-alive").unwrap();
         wire.clear();
-        assert!(s.encode_response_head(16, &resp_bad, &mut wire, None).is_err());
+        assert_eq!(s.encode_response_head(16, &resp_bad, &mut wire, None), Err(H3Error::ForbiddenHeader));
     }
 
     #[test]
@@ -3586,5 +3589,92 @@ mod api_parity {
         assert!(c.header_scratch().iter().any(|(k, v)| k == long_lower.as_slice() && v == b"long-val"));
         let (_, _, sens) = c.header_scratch().iter_with_flags().find(|(k, _, _)| *k == b"x-secret-slow-token").unwrap();
         assert!(sens, "sensitive header in slow streaming path must remain NeverIndexed");
+    }
+
+    #[test]
+    fn response_priority_header_parsed_on_client_and_push_responses_without_fin_leak() {
+        let mut sc = QpackScratch::new();
+        sc.push(b":status", b"200");
+        sc.push(b"priority", b"u=1, i");
+        let (head, prio) = marbhttp_h3::validate_h3_response_with_priority(&sc, &SecureConfig::new()).unwrap();
+        assert_eq!((head.status, prio), (200, Some(H3Priority { urgency: 1, incremental: true })));
+
+        // Malformed Priority header must be ignored per RFC 9218 §4/§8.
+        sc.clear();
+        sc.push(b":status", b"200");
+        sc.push(b"priority", b"u=99, ???invalid");
+        let (head_bad, prio_bad) = marbhttp_h3::validate_h3_response_with_priority(&sc, &SecureConfig::new()).unwrap();
+        assert_eq!((head_bad.status, prio_bad), (200, None));
+
+        // Client response with Priority header records override when fin == false and does not leak when fin == true.
+        let (mut cli, mut srv) = exchange_ctrl(H3Config::new());
+        let mut wire = Vec::new();
+        srv.encode_headers(0, &[(b":status", b"200"), (b"priority", b"u=1, i")], &mut wire, None).unwrap();
+        assert!(matches!(cli.feed_response_frame(0, &wire, false).unwrap().0, H3Event::Response { stream_id: 0, fin: false, .. }));
+        assert_eq!(cli.stream_priority(0), H3Priority { urgency: 1, incremental: true });
+
+        wire.clear();
+        srv.encode_headers(4, &[(b":status", b"200"), (b"priority", b"u=0, i")], &mut wire, None).unwrap();
+        assert!(matches!(cli.feed_response_frame(4, &wire, true).unwrap().0, H3Event::Response { stream_id: 4, fin: true, .. }));
+        assert_eq!(cli.stream_priority(4), H3Priority::DEFAULT);
+
+        // Malformed Priority on response does not reject response and leaves default priority.
+        wire.clear();
+        srv.encode_headers(8, &[(b":status", b"200"), (b"priority", b"u=invalid")], &mut wire, None).unwrap();
+        assert!(matches!(cli.feed_response_frame(8, &wire, false).unwrap().0, H3Event::Response { stream_id: 8, fin: false, .. }));
+        assert_eq!(cli.stream_priority(8), H3Priority::DEFAULT);
+
+        // Push response with Priority header updates push_priority when !fin and does not leak when fin == true.
+        let mut mp = Vec::new();
+        cli.encode_max_push_id(8, &mut mp).unwrap();
+        srv.feed_control_frame(&mp).unwrap();
+        for (push_id, uni_sid, fin) in [(0u64, 3u64, false), (1u64, 7u64, true)] {
+            wire.clear();
+            srv.encode_push_promise(0, push_id, &req4(b"GET", b"p.example", b"/p"), &mut wire, None).unwrap();
+            cli.feed_request_frame(0, &wire, false).unwrap();
+            cli.open_uni_stream(uni_sid, &[0x01]).unwrap();
+            cli.bind_push_stream(uni_sid, &[push_id as u8]).unwrap();
+            wire.clear();
+            srv.encode_push_headers(uni_sid, &[(b":status", b"200"), (b"priority", b"u=2, i")], &mut wire, None).unwrap();
+            assert!(matches!(cli.feed_push_frame(uni_sid, &wire, fin).unwrap().0, H3Event::PushHeaders { push_id: pid, .. } if pid == push_id));
+            let expected = if fin { H3Priority::DEFAULT } else { H3Priority { urgency: 2, incremental: true } };
+            assert_eq!(cli.push_priority(push_id), expected);
+        }
+    }
+
+    #[test]
+    fn large_header_map_single_pass_mixed_case_protocol_skip_and_rollback() {
+        let cfg = H3Config::new().with_enable_connect_protocol(true).with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(8);
+        let (mut cli, mut srv) = exchange_ctrl(cfg);
+
+        // >32 headers with uppercase custom names and Host skipped when explicit authority is provided.
+        let mut req = RequestHead::new(b"GET", b"/large").unwrap();
+        req.headers_mut().append(b"Host", b"ignored.example").unwrap();
+        for i in 0..34 {
+            req.headers_mut().append(format!("X-Large-Header-{i:02}").as_bytes(), format!("v{i:02}").as_bytes()).unwrap();
+        }
+        let (mut wire, mut enc) = (Vec::new(), Vec::new());
+        cli.encode_request_head(0, &req, b"https", Some(b"proxy.example"), &mut wire, Some(&mut enc)).unwrap();
+        if !enc.is_empty() {
+            srv.feed_qpack_encoder_stream(&enc).unwrap();
+        }
+        let H3Event::RequestHeaders { head, .. } = srv.feed_request_frame(0, &wire, false).unwrap().0 else {
+            panic!("expected RequestHeaders");
+        };
+        assert_eq!(head.authority(srv.header_scratch()), Some(b"proxy.example".as_slice()));
+        assert!(!srv.header_scratch().iter().any(|(k, _)| k == b"host"));
+        assert!(srv.header_scratch().iter().any(|(k, v)| k == b"x-large-header-33" && v == b"v33"));
+
+        // Mid-stream validation error on >32 header map rolls back cleanly without mutating QPACK or wire output.
+        let mut bad_resp = ResponseHead::new(200).unwrap();
+        for i in 0..34 {
+            bad_resp.headers_mut().append(format!("X-Valid-{i:02}").as_bytes(), b"ok").unwrap();
+        }
+        bad_resp.headers_mut().append(b"Connection", b"keep-alive").unwrap();
+        let before_inserts = srv.encoder().dynamic_table().insert_count();
+        wire.clear();
+        enc.clear();
+        assert_eq!(srv.encode_response_head(0, &bad_resp, &mut wire, Some(&mut enc)), Err(H3Error::ForbiddenHeader));
+        assert!(wire.is_empty() && enc.is_empty() && srv.encoder().dynamic_table().insert_count() == before_inserts);
     }
 }

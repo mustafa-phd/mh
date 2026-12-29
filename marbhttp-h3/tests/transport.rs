@@ -1249,13 +1249,6 @@ fn unified_bidi_table_reprioritizes_without_ext_and_cleans_up() {
 #[test]
 fn tokio_quiche_poll_readable_isolates_single_stream_error_and_keeps_connection_alive() {
     use marbhttp_h3::TokioQuicheTransport;
-    let mut h = LoopbackH3::new(H3Config::new(), false);
-    h.pair.client.stream_send(0, &mk_data(b"before-headers"), true).unwrap();
-    h.c.send_request(&mut TokioQuicheTransport::new(&mut h.pair.client), 4, &req4(b"GET", b"healthy.loopback", b"/ok"), None, true).unwrap();
-    let mut got_stream4 = false;
-    let _ = h.x_poll_s(|ev, _| got_stream4 |= matches!(ev, H3Event::RequestHeaders { stream_id: 4, .. }));
-    let _ = got_stream4;
-
     let mut h2 = LoopbackH3::new(H3Config::new(), false);
     {
         let mut ctr = TokioQuicheTransport::new(&mut h2.pair.client);
@@ -1433,6 +1426,92 @@ fn send_push_promise_on_finished_stream_preserves_qpack_encoder_state() {
     assert_eq!(got_push_id, Some(1));
 }
 
+#[test]
+fn send_push_promise_stream_stopped_cancels_dynamic_qpack_section() {
+    let cfg = H3Config::new().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(4);
+    let (mut sdrv, mut str_tr) = drv_tr(srv_cfg(cfg));
+    sdrv.set_local_qpack_encoder_stream(7);
+    let (mut cli_ctrl, mut cli_conn) = (Vec::new(), cli_cfg(cfg));
+    cli_conn.encode_local_control_stream(&mut cli_ctrl).unwrap();
+    cli_conn.encode_max_push_id(4, &mut cli_ctrl).unwrap();
+    feed_uni_ok(&mut sdrv, &mut str_tr, 2, &cli_ctrl, false).unwrap();
+
+    str_tr.fail_bidi_stream_id = Some(8);
+    let promised = req5(b"GET", b"push-cancel.example", b"/asset.js", b"x-push-cancel", b"dynamic-entry-value");
+    assert_eq!(sdrv.send_push_promise(&mut str_tr, 8, 0, &promised), Err(H3Error::StreamStopped));
+    assert_eq!(sdrv.connection().encoder().unacked_section_count(), 0);
+    sdrv.flush_pending(&mut str_tr).unwrap();
+    assert!(!sdrv.has_pending_writes());
+}
+
+#[test]
+fn push_priority_scheduling_interleaving_and_reprioritization() {
+    let (mut sdrv, mut tr) = drv_tr(srv());
+    let (mut cli_ctrl, mut cli_conn) = (Vec::new(), cli());
+    cli_conn.encode_local_control_stream(&mut cli_ctrl).unwrap();
+    cli_conn.encode_max_push_id(8, &mut cli_ctrl).unwrap();
+    feed_uni_ok(&mut sdrv, &mut tr, 2, &cli_ctrl, false).unwrap();
+
+    let promised = req4(b"GET", b"push-prio.example", b"/p");
+    for pid in 0..6u64 {
+        sdrv.send_push_promise(&mut tr, 0, pid, &promised).unwrap();
+    }
+
+    // 1. Urgent push flushes before low-urgency push.
+    sdrv.set_push_priority(0, H3Priority::new(6, false));
+    sdrv.set_push_priority(1, H3Priority::new(1, false));
+    tr.stall_uni = true;
+    sdrv.open_push_stream(&mut tr, 7, 0).unwrap();
+    sdrv.open_push_stream(&mut tr, 11, 1).unwrap();
+    sdrv.send_push_response(&mut tr, 7, &[(b":status", b"200")], Some(b"low-prio-body"), true).unwrap();
+    sdrv.send_push_response(&mut tr, 11, &[(b":status", b"200")], Some(b"high-prio-body"), true).unwrap();
+    tr.stall_uni = false;
+    tr.uni.clear();
+    sdrv.flush_pending(&mut tr).unwrap();
+    let order: Vec<u64> = tr.uni.iter().map(|(sid, _)| *sid).collect();
+    assert!(order.iter().position(|&s| s == 11) < order.iter().position(|&s| s == 7), "expected urgent push stream 11 before 7, got {order:?}");
+
+    // 2. Incremental pushes at equal urgency interleave chunks.
+    sdrv.set_push_priority(2, H3Priority::new(2, true));
+    sdrv.set_push_priority(3, H3Priority::new(2, true));
+    tr.stall_uni = true;
+    sdrv.open_push_stream(&mut tr, 15, 2).unwrap();
+    sdrv.open_push_stream(&mut tr, 19, 3).unwrap();
+    sdrv.send_push_response(&mut tr, 15, &[(b":status", b"200")], Some(&[b'a'; 32]), true).unwrap();
+    sdrv.send_push_response(&mut tr, 19, &[(b":status", b"200")], Some(&[b'b'; 32]), true).unwrap();
+    tr.stall_uni = false;
+    tr.uni.clear();
+    tr.max_chunk = Some(8);
+    while sdrv.has_pending_writes() {
+        sdrv.flush_pending(&mut tr).unwrap();
+    }
+    let inc_ids: Vec<u64> = tr.uni.iter().map(|(sid, _)| *sid).collect();
+    let first_19 = inc_ids.iter().position(|&s| s == 19).unwrap();
+    let last_15 = inc_ids.iter().rposition(|&s| s == 15).unwrap();
+    assert!(first_19 < last_15, "expected incremental push streams 15 and 19 to interleave, got {inc_ids:?}");
+
+    // 3. Mid-flight PRIORITY_UPDATE (is_push: true) reprioritizes queued push stream.
+    tr.max_chunk = None;
+    sdrv.set_push_priority(4, H3Priority::new(5, false));
+    sdrv.set_push_priority(5, H3Priority::new(6, false));
+    tr.stall_uni = true;
+    sdrv.open_push_stream(&mut tr, 23, 4).unwrap();
+    sdrv.open_push_stream(&mut tr, 27, 5).unwrap();
+    sdrv.send_push_response(&mut tr, 23, &[(b":status", b"200")], Some(b"push-4"), true).unwrap();
+    sdrv.send_push_response(&mut tr, 27, &[(b":status", b"200")], Some(b"push-5"), true).unwrap();
+
+    let mut prio_wire = Vec::new();
+    cli_conn.encode_priority_update(true, 5, b"u=0", &mut prio_wire).unwrap();
+    feed_uni_ok(&mut sdrv, &mut tr, 2, &prio_wire, false).unwrap();
+    assert_eq!(sdrv.connection().push_priority(5), H3Priority::new(0, false));
+
+    tr.stall_uni = false;
+    tr.uni.clear();
+    sdrv.flush_pending(&mut tr).unwrap();
+    let reprio_order: Vec<u64> = tr.uni.iter().map(|(sid, _)| *sid).collect();
+    assert!(reprio_order.iter().position(|&s| s == 27) < reprio_order.iter().position(|&s| s == 23), "expected reprioritized push stream 27 before 23, got {reprio_order:?}");
+}
+
 #[cfg(feature = "quinn-proto")]
 mod quinn_proto_integration {
     use super::*;
@@ -1447,7 +1526,17 @@ mod quinn_proto_integration {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    struct NoopCrypto;
+    #[derive(Clone)]
+    struct NoopCrypto {
+        alpn: Option<Vec<u8>>,
+        enable_0rtt: bool,
+        fail_server_hs_transport: bool,
+    }
+    impl Default for NoopCrypto {
+        fn default() -> Self {
+            Self { alpn: Some(b"h3".to_vec()), enable_0rtt: false, fail_server_hs_transport: false }
+        }
+    }
     impl HeaderKey for NoopCrypto {
         fn decrypt(&self, _: usize, _: &mut [u8]) {}
         fn encrypt(&self, _: usize, _: &mut [u8]) {}
@@ -1473,7 +1562,7 @@ mod quinn_proto_integration {
         }
     }
     fn noop_keys() -> Keys {
-        Keys { header: KeyPair { local: Box::new(NoopCrypto), remote: Box::new(NoopCrypto) }, packet: KeyPair { local: Box::new(NoopCrypto), remote: Box::new(NoopCrypto) } }
+        Keys { header: KeyPair { local: Box::new(NoopCrypto::default()), remote: Box::new(NoopCrypto::default()) }, packet: KeyPair { local: Box::new(NoopCrypto::default()), remote: Box::new(NoopCrypto::default()) } }
     }
     impl HmacKey for NoopCrypto {
         fn sign(&self, _: &[u8], out: &mut [u8]) {
@@ -1500,7 +1589,7 @@ mod quinn_proto_integration {
     }
     impl HandshakeTokenKey for NoopCrypto {
         fn aead_from_hkdf(&self, _: &[u8]) -> Box<dyn AeadKey> {
-            Box::new(NoopCrypto)
+            Box::new(NoopCrypto::default())
         }
     }
     struct NoopSession {
@@ -1508,18 +1597,35 @@ mod quinn_proto_integration {
         local_params: Vec<u8>,
         rx_buf: Vec<u8>,
         peer_params: Option<TransportParameters>,
+        early_params: Option<TransportParameters>,
         phase: u8,
         got_peer_hs: bool,
         done: bool,
+        alpn: Option<Vec<u8>>,
+        enable_0rtt: bool,
+        fail_server_hs_transport: bool,
     }
     impl NoopSession {
-        fn new(side: Side, params: &TransportParameters) -> Self {
+        fn new(side: Side, params: &TransportParameters, cfg: &NoopCrypto) -> Self {
             let mut raw = Vec::new();
             params.write(&mut raw);
             let mut local_params = Vec::with_capacity(2 + raw.len());
             local_params.extend_from_slice(&(raw.len() as u16).to_be_bytes());
             local_params.extend_from_slice(&raw);
-            Self { side, local_params, rx_buf: Vec::new(), peer_params: None, phase: 0, got_peer_hs: false, done: false }
+            let early_params = (cfg.enable_0rtt && side == Side::Client).then_some(*params);
+            Self {
+                side,
+                local_params,
+                rx_buf: Vec::new(),
+                peer_params: None,
+                early_params,
+                phase: 0,
+                got_peer_hs: false,
+                done: false,
+                alpn: cfg.alpn.clone(),
+                enable_0rtt: cfg.enable_0rtt,
+                fail_server_hs_transport: cfg.fail_server_hs_transport,
+            }
         }
     }
     impl Session for NoopSession {
@@ -1527,16 +1633,16 @@ mod quinn_proto_integration {
             noop_keys()
         }
         fn handshake_data(&self) -> Option<Box<dyn Any>> {
-            self.peer_params.as_ref().map(|_| Box::new(()) as Box<dyn Any>)
+            self.peer_params.as_ref().map(|_| Box::new(self.alpn.clone()) as Box<dyn Any>)
         }
         fn peer_identity(&self) -> Option<Box<dyn Any>> {
             None
         }
         fn early_crypto(&self) -> Option<(Box<dyn HeaderKey>, Box<dyn PacketKey>)> {
-            None
+            self.enable_0rtt.then(|| (Box::new(NoopCrypto::default()) as Box<dyn HeaderKey>, Box::new(NoopCrypto::default()) as Box<dyn PacketKey>))
         }
         fn early_data_accepted(&self) -> Option<bool> {
-            None
+            self.enable_0rtt.then_some(true)
         }
         fn is_handshaking(&self) -> bool {
             !self.done
@@ -1547,6 +1653,9 @@ mod quinn_proto_integration {
             if self.peer_params.is_none() && self.rx_buf.len() >= 2 {
                 let len = u16::from_be_bytes([self.rx_buf[0], self.rx_buf[1]]) as usize;
                 if self.rx_buf.len() >= 2 + len {
+                    if self.side == Side::Server && self.fail_server_hs_transport {
+                        return Err(TransportError { code: TransportErrorCode::PROTOCOL_VIOLATION, frame: None, reason: "injected transport error".into() });
+                    }
                     let mut slice = &self.rx_buf[2..2 + len];
                     let tp = TransportParameters::read(self.side, &mut slice).map_err(|_| TransportError { code: TransportErrorCode::TRANSPORT_PARAMETER_ERROR, frame: None, reason: "bad params".into() })?;
                     self.rx_buf.drain(..2 + len);
@@ -1562,7 +1671,7 @@ mod quinn_proto_integration {
             Ok(newly_ready)
         }
         fn transport_parameters(&self) -> Result<Option<TransportParameters>, TransportError> {
-            Ok(self.peer_params)
+            Ok(self.peer_params.or(self.early_params))
         }
         fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<Keys> {
             match (self.side, self.phase) {
@@ -1594,7 +1703,7 @@ mod quinn_proto_integration {
             }
         }
         fn next_1rtt_keys(&mut self) -> Option<KeyPair<Box<dyn PacketKey>>> {
-            Some(KeyPair { local: Box::new(NoopCrypto), remote: Box::new(NoopCrypto) })
+            Some(KeyPair { local: Box::new(NoopCrypto::default()), remote: Box::new(NoopCrypto::default()) })
         }
         fn is_valid_retry(&self, _: &ConnectionId, _: &[u8], _: &[u8]) -> bool {
             true
@@ -1606,7 +1715,7 @@ mod quinn_proto_integration {
     }
     impl crypto::ClientConfig for NoopCrypto {
         fn start_session(self: Arc<Self>, _: u32, _: &str, params: &TransportParameters) -> Result<Box<dyn Session>, quinn_proto::ConnectError> {
-            Ok(Box::new(NoopSession::new(Side::Client, params)))
+            Ok(Box::new(NoopSession::new(Side::Client, params, &self)))
         }
     }
     impl crypto::ServerConfig for NoopCrypto {
@@ -1617,7 +1726,7 @@ mod quinn_proto_integration {
             [0; 16]
         }
         fn start_session(self: Arc<Self>, _: u32, params: &TransportParameters) -> Box<dyn Session> {
-            Box::new(NoopSession::new(Side::Server, params))
+            Box::new(NoopSession::new(Side::Server, params, &self))
         }
     }
 
@@ -1635,11 +1744,22 @@ mod quinn_proto_integration {
     }
 
     fn pump_quinn_pair(now: &mut Instant, c_ep: &mut Endpoint, c_conn: &mut Connection, s_ep: &mut Endpoint, s_conn: &mut Option<Connection>, c_addr: SocketAddr, s_addr: SocketAddr) {
-        let mut buf = Vec::with_capacity(2048);
+        let (mut buf, mut resp_buf) = (Vec::with_capacity(2048), Vec::with_capacity(2048));
         for _ in 0..16 {
             *now += Duration::from_millis(1);
+            let mut accept_resps = Vec::new();
             let mut moved = pump_dir(*now, c_conn, c_addr, s_ep, &mut buf, |ep, ev| match ev {
-                quinn_proto::DatagramEvent::NewConnection(inc) => *s_conn = Some(ep.accept(inc, *now, &mut Vec::new(), None).unwrap().1),
+                quinn_proto::DatagramEvent::NewConnection(inc) => {
+                    resp_buf.clear();
+                    match ep.accept(inc, *now, &mut resp_buf, None) {
+                        Ok((_, conn)) => *s_conn = Some(conn),
+                        Err(ae) => {
+                            if let Some(t) = ae.response {
+                                accept_resps.push((t.ecn, BytesMut::from(&resp_buf[..t.size])));
+                            }
+                        }
+                    }
+                }
                 quinn_proto::DatagramEvent::ConnectionEvent(_, ce) => {
                     if let Some(sc) = s_conn.as_mut() {
                         sc.handle_event(ce);
@@ -1647,6 +1767,12 @@ mod quinn_proto_integration {
                 }
                 quinn_proto::DatagramEvent::Response(_) => {}
             });
+            for (ecn, pkt) in accept_resps {
+                moved = true;
+                if let Some(quinn_proto::DatagramEvent::ConnectionEvent(_, ce)) = c_ep.handle(*now, s_addr, None, ecn, pkt, &mut Vec::new()) {
+                    c_conn.handle_event(ce);
+                }
+            }
             if let Some(sc) = s_conn.as_mut() {
                 moved |= pump_dir(*now, sc, s_addr, c_ep, &mut buf, |_, ev| {
                     if let quinn_proto::DatagramEvent::ConnectionEvent(_, ce) = ev {
@@ -1666,11 +1792,13 @@ mod quinn_proto_integration {
         let mut transport_cfg = TransportConfig::default();
         transport_cfg.datagram_receive_buffer_size(Some(65_536)).datagram_send_buffer_size(65_536);
         let transport_cfg = Arc::new(transport_cfg);
-        let (mut c_cfg, mut s_cfg) = (ClientConfig::new(Arc::new(NoopCrypto)), ServerConfig::new(Arc::new(NoopCrypto), Arc::new(NoopCrypto)));
+        let (mut c_cfg, mut s_cfg) = (ClientConfig::new(Arc::new(NoopCrypto::default())), ServerConfig::new(Arc::new(NoopCrypto::default()), Arc::new(NoopCrypto::default())));
         c_cfg.transport_config(transport_cfg.clone());
         s_cfg.transport_config(transport_cfg);
-        let (mut c_ep, mut s_ep) =
-            (Endpoint::new(Arc::new(EndpointConfig::new(Arc::new(NoopCrypto))), None, false, None), Endpoint::new(Arc::new(EndpointConfig::new(Arc::new(NoopCrypto))), Some(Arc::new(s_cfg)), false, None));
+        let (mut c_ep, mut s_ep) = (
+            Endpoint::new(Arc::new(EndpointConfig::new(Arc::new(NoopCrypto::default()))), None, false, None),
+            Endpoint::new(Arc::new(EndpointConfig::new(Arc::new(NoopCrypto::default()))), Some(Arc::new(s_cfg)), false, None),
+        );
         let ((_, mut c_conn), mut s_conn) = (c_ep.connect(now, c_cfg, s_addr, "localhost").unwrap(), None);
         pump_quinn_pair(&mut now, &mut c_ep, &mut c_conn, &mut s_ep, &mut s_conn, c_addr, s_addr);
         let mut s_conn = s_conn.expect("server accepted connection");
@@ -1734,12 +1862,169 @@ mod quinn_proto_integration {
             .unwrap();
             assert_eq!((got_status, got_resp_body.as_slice()), (200, b"ok-from-quinn".as_slice()));
             assert!(ctr.is_stream_error(&QuinnProtoError::Stopped(0)) && ctr.is_stream_error(&QuinnProtoError::ClosedStream) && !ctr.is_stream_error(&QuinnProtoError::InvalidVarInt));
-            assert!(matches!(QuinnProtoError::ClosedStream, QuinnProtoError::ClosedStream | _));
+            assert_eq!(QuinnProtoError::ClosedStream, QuinnProtoError::ClosedStream);
             assert!(!format!("{}", QuinnProtoError::ClosedStream).is_empty());
+            now += Duration::from_millis(5);
+            ctr.set_now(now);
             ctr.close_connection(H3ErrorCode::NoError, b"done").unwrap();
         }
         pump(&mut now, &mut c_conn, &mut s_opt);
-        let _ = QuinnProtoTransport::new(s_opt.as_mut().unwrap(), now).poll_events(&mut sdrv, |_, _| {});
+        QuinnProtoTransport::new(s_opt.as_mut().unwrap(), now).poll_events(&mut sdrv, |_, _| {}).unwrap();
         assert!(sdrv.connection().lifecycle().is_closed());
+        assert_eq!(sdrv.connection().lifecycle().close_error_code(), Some(H3ErrorCode::NoError.as_u64()));
+        assert_eq!(sdrv.connection().lifecycle().close_is_application(), Some(true));
+    }
+
+    fn setup_quinn_pair(c_crypto: NoopCrypto, s_crypto: NoopCrypto) -> (Instant, Endpoint, Connection, Endpoint, Option<Connection>, SocketAddr, SocketAddr) {
+        let (now, c_addr, s_addr) = (Instant::now(), SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41001), SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41002));
+        let mut transport_cfg = TransportConfig::default();
+        transport_cfg.datagram_receive_buffer_size(Some(65_536)).datagram_send_buffer_size(65_536);
+        let transport_cfg = Arc::new(transport_cfg);
+        let (mut c_cfg, mut s_cfg) = (ClientConfig::new(Arc::new(c_crypto)), ServerConfig::new(Arc::new(s_crypto), Arc::new(NoopCrypto::default())));
+        c_cfg.transport_config(transport_cfg.clone());
+        s_cfg.transport_config(transport_cfg);
+        let (mut c_ep, s_ep) = (
+            Endpoint::new(Arc::new(EndpointConfig::new(Arc::new(NoopCrypto::default()))), None, false, None),
+            Endpoint::new(Arc::new(EndpointConfig::new(Arc::new(NoopCrypto::default()))), Some(Arc::new(s_cfg)), false, None),
+        );
+        let (_, c_conn) = c_ep.connect(now, c_cfg, s_addr, "localhost").unwrap();
+        (now, c_ep, c_conn, s_ep, None, c_addr, s_addr)
+    }
+
+    #[test]
+    fn quinn_proto_alpn_validation_rejects_non_h3_and_missing_alpn() {
+        for bad_alpn in [Some(b"h2".to_vec()), None] {
+            let crypto = NoopCrypto { alpn: bad_alpn, ..NoopCrypto::default() };
+            let (mut now, mut c_ep, mut c_conn, mut s_ep, mut s_conn, c_addr, s_addr) = setup_quinn_pair(crypto.clone(), crypto);
+            pump_quinn_pair(&mut now, &mut c_ep, &mut c_conn, &mut s_ep, &mut s_conn, c_addr, s_addr);
+            let mut s_conn = s_conn.expect("server accepted");
+            let mut sdrv = H3TransportDriver::new(H3Connection::new(H3Config::new()));
+            let mut cdrv = H3TransportDriver::new(H3Connection::new_client(H3Config::new()));
+            assert_eq!(QuinnProtoTransport::new(&mut s_conn, now).sync_lifecycle(&mut sdrv), Err(H3Error::InvalidAlpn));
+            assert_eq!(QuinnProtoTransport::new(&mut c_conn, now).sync_lifecycle(&mut cdrv), Err(H3Error::InvalidAlpn));
+        }
+    }
+
+    #[test]
+    fn quinn_proto_propagates_peer_application_and_transport_close_codes() {
+        // 1. Peer application close code propagation (H3_EXCESSIVE_LOAD).
+        let (mut now, mut c_ep, mut c_conn, mut s_ep, mut s_conn, c_addr, s_addr) = setup_quinn_pair(NoopCrypto::default(), NoopCrypto::default());
+        pump_quinn_pair(&mut now, &mut c_ep, &mut c_conn, &mut s_ep, &mut s_conn, c_addr, s_addr);
+        let mut sdrv = H3TransportDriver::new(H3Connection::new(H3Config::new()));
+        let mut cdrv = H3TransportDriver::new(H3Connection::new_client(H3Config::new()));
+        QuinnProtoTransport::new(s_conn.as_mut().unwrap(), now).sync_lifecycle(&mut sdrv).unwrap();
+        QuinnProtoTransport::new(&mut c_conn, now).sync_lifecycle(&mut cdrv).unwrap();
+
+        QuinnProtoTransport::new(&mut c_conn, now).close_connection(H3ErrorCode::ExcessiveLoad, b"busy").unwrap();
+        pump_quinn_pair(&mut now, &mut c_ep, &mut c_conn, &mut s_ep, &mut s_conn, c_addr, s_addr);
+        QuinnProtoTransport::new(s_conn.as_mut().unwrap(), now).poll_events(&mut sdrv, |_, _| {}).unwrap();
+        assert!(sdrv.connection().lifecycle().is_closed());
+        assert_eq!(sdrv.connection().lifecycle().close_error_code(), Some(H3ErrorCode::ExcessiveLoad.as_u64()));
+        assert_eq!(sdrv.connection().lifecycle().close_is_application(), Some(true));
+
+        // 2. Peer transport close code propagation (PROTOCOL_VIOLATION during handshake).
+        let s_fail = NoopCrypto { fail_server_hs_transport: true, ..NoopCrypto::default() };
+        let (mut now, mut c_ep, mut c_conn, mut s_ep, mut s_conn, c_addr, s_addr) = setup_quinn_pair(NoopCrypto::default(), s_fail);
+        pump_quinn_pair(&mut now, &mut c_ep, &mut c_conn, &mut s_ep, &mut s_conn, c_addr, s_addr);
+        let mut cdrv2 = H3TransportDriver::new(H3Connection::new_client(H3Config::new()));
+        QuinnProtoTransport::new(&mut c_conn, now).poll_events(&mut cdrv2, |_, _| {}).unwrap();
+        assert!(cdrv2.connection().lifecycle().is_closed());
+        assert_eq!(cdrv2.connection().lifecycle().close_error_code(), Some(u64::from(TransportErrorCode::PROTOCOL_VIOLATION)));
+        assert_eq!(cdrv2.connection().lifecycle().close_is_application(), Some(false));
+    }
+
+    #[test]
+    fn quinn_proto_drain_stream_readable_and_zero_rtt_disabled_guards() {
+        // 1. Direct drain_stream_readable test.
+        let (mut now, mut c_ep, mut c_conn, mut s_ep, mut s_conn, c_addr, s_addr) = setup_quinn_pair(NoopCrypto::default(), NoopCrypto::default());
+        pump_quinn_pair(&mut now, &mut c_ep, &mut c_conn, &mut s_ep, &mut s_conn, c_addr, s_addr);
+        let mut sdrv = H3TransportDriver::new(H3Connection::new(H3Config::new()));
+        let mut cdrv = H3TransportDriver::new(H3Connection::new_client(H3Config::new()));
+        QuinnProtoTransport::new(s_conn.as_mut().unwrap(), now).sync_lifecycle(&mut sdrv).unwrap();
+        QuinnProtoTransport::new(&mut c_conn, now).sync_lifecycle(&mut cdrv).unwrap();
+        let req_sid = {
+            let mut ctr = QuinnProtoTransport::new(&mut c_conn, now);
+            let sid = ctr.open_stream(Dir::Bi).unwrap();
+            cdrv.send_request(&mut ctr, sid, &req4(b"GET", b"drain.example", b"/direct"), None, true).unwrap();
+            sid
+        };
+        pump_quinn_pair(&mut now, &mut c_ep, &mut c_conn, &mut s_ep, &mut s_conn, c_addr, s_addr);
+        let mut got_direct = false;
+        let sc = s_conn.as_mut().unwrap();
+        while let Some(ev) = sc.poll() {
+            if let quinn_proto::Event::Stream(quinn_proto::StreamEvent::Opened { dir: Dir::Bi }) = ev {
+                while let Some(id) = sc.streams().accept(Dir::Bi) {
+                    assert_eq!(u64::from(id), req_sid);
+                }
+            }
+        }
+        QuinnProtoTransport::new(sc, now)
+            .drain_stream_readable(&mut sdrv, req_sid, &mut |ev, conn| {
+                if let H3Event::RequestHeaders { head, .. } = ev {
+                    got_direct = head.path(conn.header_scratch()) == Some(b"/direct".as_slice());
+                }
+            })
+            .unwrap();
+        assert!(got_direct);
+
+        // 2. ZeroRttPolicy::Disabled isolates 0-RTT bidi stream and drops 0-RTT datagram.
+        let z_crypto = NoopCrypto { enable_0rtt: true, ..NoopCrypto::default() };
+        let (mut now, mut c_ep, mut c_conn, mut s_ep, mut s_conn, c_addr, s_addr) = setup_quinn_pair(z_crypto.clone(), z_crypto);
+        assert!(c_conn.has_0rtt(), "client must support 0-RTT");
+        let early_sid = c_conn.streams().open(Dir::Bi).expect("0-RTT bidi stream");
+        let req_wire = mk_hdrs(&req4(b"GET", b"0rtt.example", b"/early"));
+        c_conn.send_stream(early_sid).write(&req_wire).unwrap();
+        c_conn.send_stream(early_sid).finish().unwrap();
+        let mut dg_wire = Vec::new();
+        encode_h3_datagram(u64::from(early_sid), b"early-dg", &mut dg_wire).unwrap();
+        c_conn.datagrams().send(bytes::Bytes::from(dg_wire), true).unwrap();
+
+        // Deliver ONLY the client's first flight (Initial + 0-RTT) to server so server is still handshaking with has_0rtt().
+        let mut buf = Vec::with_capacity(2048);
+        pump_dir(now, &mut c_conn, c_addr, &mut s_ep, &mut buf, |ep, ev| match ev {
+            quinn_proto::DatagramEvent::NewConnection(inc) => s_conn = Some(ep.accept(inc, now, &mut Vec::new(), None).unwrap().1),
+            quinn_proto::DatagramEvent::ConnectionEvent(_, ce) => {
+                if let Some(sc) = s_conn.as_mut() {
+                    sc.handle_event(ce);
+                }
+            }
+            quinn_proto::DatagramEvent::Response(_) => {}
+        });
+        let sc = s_conn.as_mut().expect("server accepted 0-RTT flight");
+        assert!(sc.is_handshaking() && sc.has_0rtt(), "server must be in 0-RTT handshaking state");
+
+        let mut sdrv_z = H3TransportDriver::new(H3Connection::new(H3Config::new().with_enable_h3_datagram(true).with_zero_rtt_policy(ZeroRttPolicy::Disabled)));
+        let mut saw_early_req = false;
+        let mut saw_early_dg = false;
+        QuinnProtoTransport::new(sc, now)
+            .poll_events(&mut sdrv_z, |ev, _| match ev {
+                H3Event::RequestHeaders { .. } => saw_early_req = true,
+                H3Event::Datagram { .. } => saw_early_dg = true,
+                _ => {}
+            })
+            .unwrap();
+        assert!(!saw_early_req && !saw_early_dg, "0-RTT request and datagram must be rejected/dropped when ZeroRttPolicy::Disabled");
+        assert!(!sc.is_closed(), "0-RTT rejection must keep connection alive for 1-RTT");
+
+        // Complete 1-RTT handshake and verify connection remains usable.
+        pump_quinn_pair(&mut now, &mut c_ep, &mut c_conn, &mut s_ep, &mut s_conn, c_addr, s_addr);
+        let mut cdrv_z = H3TransportDriver::new(H3Connection::new_client(H3Config::new().with_enable_h3_datagram(true)));
+        QuinnProtoTransport::new(&mut c_conn, now).poll_events(&mut cdrv_z, |_, _| {}).unwrap();
+        let live_sid = {
+            let mut ctr = QuinnProtoTransport::new(&mut c_conn, now);
+            let sid = ctr.open_stream(Dir::Bi).unwrap();
+            cdrv_z.send_request(&mut ctr, sid, &req4(b"GET", b"1rtt.example", b"/alive"), None, true).unwrap();
+            sid
+        };
+        pump_quinn_pair(&mut now, &mut c_ep, &mut c_conn, &mut s_ep, &mut s_conn, c_addr, s_addr);
+        let mut saw_1rtt_req = false;
+        QuinnProtoTransport::new(s_conn.as_mut().unwrap(), now)
+            .poll_events(&mut sdrv_z, |ev, _| {
+                if let H3Event::RequestHeaders { stream_id, .. } = ev {
+                    saw_1rtt_req |= stream_id == live_sid;
+                }
+            })
+            .unwrap();
+        assert!(saw_1rtt_req, "1-RTT request must succeed after 0-RTT stream isolation");
     }
 }
