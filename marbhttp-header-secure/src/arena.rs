@@ -938,8 +938,9 @@ impl<const MIX: bool> KeyTable<MIX> {
     fn probe_insert(&self, key: u64) -> Option<(usize, bool)> {
         self.probe_insert_by(key, |_| true)
     }
-    #[inline(always)]
-    pub(crate) fn rehash_keys(&mut self, mut on_move: impl FnMut(usize, usize)) {
+    #[cold]
+    #[inline(never)]
+    fn rehash_keys_dyn(&mut self, on_move: &mut dyn FnMut(usize, usize)) {
         let seed = self.ensure_seed();
         let mut next_keys = vec![INTMAP_EMPTY; (self.keys.len() * 2).max(16)];
         for (old_i, &k) in self.keys.iter().enumerate() {
@@ -952,7 +953,11 @@ impl<const MIX: bool> KeyTable<MIX> {
         self.keys = next_keys;
     }
     #[inline(always)]
-    pub(crate) fn delete_at(&mut self, i: usize, mut on_shift: impl FnMut(usize, usize)) {
+    pub(crate) fn rehash_keys(&mut self, mut on_move: impl FnMut(usize, usize)) {
+        self.rehash_keys_dyn(&mut on_move);
+    }
+    #[inline(never)]
+    fn delete_at_dyn(&mut self, i: usize, on_shift: &mut dyn FnMut(usize, usize)) {
         let (mask, mut hole, mut cur) = (self.keys.len() - 1, i, (i + 1) & (self.keys.len() - 1));
         (self.keys[i], self.len) = (INTMAP_EMPTY, self.len - 1);
         while self.keys[cur] != INTMAP_EMPTY {
@@ -965,6 +970,10 @@ impl<const MIX: bool> KeyTable<MIX> {
             }
             cur = (cur + 1) & mask;
         }
+    }
+    #[inline(always)]
+    pub(crate) fn delete_at(&mut self, i: usize, mut on_shift: impl FnMut(usize, usize)) {
+        self.delete_at_dyn(i, &mut on_shift);
     }
 }
 macro_rules! impl_key_table_meta {
@@ -1930,5 +1939,299 @@ impl<K: Copy + Eq + Into<u64>> SlabPriorityScheduler<K> {
         self.pending_recheck = IntrusiveList::EMPTY;
         self.active_len = 0;
         self.blocked_len = 0;
+    }
+}
+
+/// Reusable byte queue backed by a `Vec<u8>` with a moving read head and lazy compaction.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct CursorBuf {
+    buf: Vec<u8>,
+    head: usize,
+}
+impl CursorBuf {
+    /// Creates an empty [`CursorBuf`].
+    #[inline(always)]
+    pub const fn new() -> Self {
+        Self { buf: Vec::new(), head: 0 }
+    }
+    /// Returns the number of unread bytes.
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.buf.len() - self.head
+    }
+    /// Returns `true` if no unread bytes remain.
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.head >= self.buf.len()
+    }
+    /// Returns the unread byte slice.
+    #[inline(always)]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.buf[self.head..]
+    }
+    /// Clears all buffered bytes while retaining capacity.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.buf.clear();
+        self.head = 0;
+    }
+    /// Shifts unread bytes to the front of the backing buffer.
+    #[inline]
+    pub fn compact(&mut self) {
+        if self.head > 0 {
+            let rem = self.buf.len() - self.head;
+            self.buf.copy_within(self.head.., 0);
+            self.buf.truncate(rem);
+            self.head = 0;
+        }
+    }
+    /// Compacts the buffer if appending `extra` bytes would exceed `max_buf`.
+    #[inline]
+    pub fn compact_for(&mut self, extra: usize, max_buf: usize) {
+        if self.head > 0 && self.buf.len().saturating_add(extra) > max_buf {
+            self.compact();
+        }
+    }
+    /// Appends `data` unconditionally.
+    #[inline]
+    pub fn extend_from_slice(&mut self, data: &[u8]) {
+        self.buf.extend_from_slice(data);
+    }
+    /// Appends `data` if unread length plus `data.len()` stays within `max_buf`; returns `false` on overflow.
+    #[inline]
+    pub fn try_append(&mut self, data: &[u8], max_buf: usize) -> bool {
+        if self.len().saturating_add(data.len()) > max_buf {
+            return false;
+        }
+        self.compact_for(data.len(), max_buf);
+        self.buf.extend_from_slice(data);
+        true
+    }
+    /// Returns mutable access to the underlying `Vec<u8>`.
+    #[inline]
+    pub fn vec_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.buf
+    }
+    /// Takes all unread bytes as a `Vec<u8>`, resetting the buffer to empty.
+    #[inline]
+    pub fn take_vec(&mut self) -> Vec<u8> {
+        let head = self.head;
+        self.head = 0;
+        if head == 0 {
+            core::mem::take(&mut self.buf)
+        } else {
+            let out = self.buf[head..].to_vec();
+            self.buf.clear();
+            out
+        }
+    }
+    /// Advances the read cursor by `n` bytes, compacting when half-empty past 4 KiB.
+    #[inline]
+    pub fn consume(&mut self, n: usize) {
+        let rem = self.len();
+        if n >= rem {
+            self.clear();
+        } else if n > 0 {
+            self.head += n;
+            if self.head >= 4096 && self.head.saturating_mul(2) >= self.buf.len() {
+                self.compact();
+            }
+        }
+    }
+}
+
+/// Compact 4-way LRU ordering state.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct Lru4([u8; 4]);
+impl Lru4 {
+    /// Initial 4-way order `[0, 1, 2, 3]`.
+    pub const INIT: Self = Self([0, 1, 2, 3]);
+    /// Returns the way index at LRU rank `ord`.
+    #[inline(always)]
+    pub const fn slot(self, ord: usize) -> usize {
+        (self.0[ord] & 3) as usize
+    }
+    /// Returns the least-recently-used way index.
+    #[inline(always)]
+    pub const fn victim(self) -> usize {
+        (self.0[3] & 3) as usize
+    }
+    /// Promotes the entry at rank `ord` to most-recently-used.
+    #[inline(always)]
+    pub fn promote(&mut self, ord: usize) {
+        if ord > 0 {
+            self.0[..=ord].rotate_right(1);
+        }
+    }
+    /// Promotes the victim entry (rank 3) to most-recently-used.
+    #[inline(always)]
+    pub fn promote_victim(&mut self) {
+        self.0.rotate_right(1);
+    }
+}
+
+/// Slot descriptor for [`Lru4SectionArena`].
+#[doc(hidden)]
+pub trait Lru4ArenaSlot: Copy {
+    /// Empty/invalid slot value.
+    const EMPTY: Self;
+    /// Returns `true` if this slot holds a live entry.
+    fn is_live(&self) -> bool;
+    /// Marks this slot invalid.
+    fn invalidate(&mut self);
+    /// Returns `(offset, length)` in the byte arena.
+    fn buf_span(&self) -> (usize, usize);
+    /// Returns `(offset, length)` in the auxiliary arena.
+    fn aux_span(&self) -> (usize, usize);
+    /// Updates the byte arena offset after compaction.
+    fn set_buf_off(&mut self, new_off: usize);
+    /// Updates the auxiliary arena offset after compaction.
+    fn set_aux_off(&mut self, new_off: usize);
+}
+
+/// Offset/length span descriptor used during in-place arena compaction.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct ArenaSpan {
+    /// Start offset in the compacted `Vec`.
+    pub off: u32,
+    /// Element count in the compacted `Vec`.
+    pub len: u16,
+    /// Owning slot index.
+    pub idx: u8,
+}
+impl ArenaSpan {
+    /// Zeroed span sentinel.
+    pub const EMPTY: Self = Self { off: 0, len: 0, idx: 0 };
+}
+
+/// Compacts live `spans` inside `buf` in place in ascending offset order.
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+pub fn compact_vec_in_place<T: Copy>(buf: &mut Vec<T>, spans: &mut [ArenaSpan]) {
+    let n = spans.len();
+    for i in 1..n {
+        let cur = spans[i];
+        let mut j = i;
+        while j > 0 && spans[j - 1].off > cur.off {
+            spans[j] = spans[j - 1];
+            j -= 1;
+        }
+        spans[j] = cur;
+    }
+    let mut write_pos = 0usize;
+    for span in spans.iter_mut() {
+        let (off, len) = (span.off as usize, span.len as usize);
+        if off != write_pos {
+            buf.copy_within(off..off + len, write_pos);
+        }
+        span.off = write_pos as u32;
+        write_pos += len;
+    }
+    buf.truncate(write_pos);
+}
+
+/// 4-way set-associative section cache backed by compacting byte and auxiliary arenas.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct Lru4SectionArena<S: Lru4ArenaSlot, A: Copy, const SETS: usize, const SLOTS: usize> {
+    /// Per-set 4-way LRU orderings.
+    pub orders: [Lru4; SETS],
+    /// Heap-allocated slot table of length `SLOTS`.
+    pub slots: Box<[S; SLOTS]>,
+    /// Auxiliary metadata pool.
+    pub aux: Vec<A>,
+    /// Byte payload pool.
+    pub buf: Vec<u8>,
+}
+impl<S: Lru4ArenaSlot, A: Copy, const SETS: usize, const SLOTS: usize> Lru4SectionArena<S, A, SETS, SLOTS> {
+    /// Allocates an empty arena with `SLOTS` invalid slots.
+    #[cold]
+    #[inline(never)]
+    pub fn new() -> Self {
+        const {
+            assert!(SETS > 0 && SETS.is_power_of_two());
+            assert!(SLOTS == SETS * 4);
+            assert!(SLOTS <= u8::MAX as usize);
+        }
+        #[cold]
+        #[inline(never)]
+        fn fallback<S: Lru4ArenaSlot, const SLOTS: usize>() -> Box<[S; SLOTS]> {
+            Box::new([S::EMPTY; SLOTS])
+        }
+        let slots = alloc::vec![S::EMPTY; SLOTS].into_boxed_slice().try_into().unwrap_or_else(|_| fallback());
+        Self { orders: [Lru4::INIT; SETS], slots, aux: Vec::new(), buf: Vec::new() }
+    }
+    /// Computes the set index from a 64-bit signature.
+    #[inline(always)]
+    pub const fn set_of(sig: u64) -> usize {
+        ((sig >> 4) as usize) & (SETS - 1)
+    }
+    /// Returns the flat slot index for `(set, ord)`.
+    #[inline(always)]
+    pub fn slot_idx(&self, set: usize, ord: usize) -> usize {
+        set * 4 + self.orders[set].slot(ord)
+    }
+    /// Returns the victim slot index for `set`.
+    #[inline(always)]
+    pub fn victim_idx(&self, set: usize) -> usize {
+        set * 4 + self.orders[set].victim()
+    }
+    /// Promotes `ord` in `set` to MRU.
+    #[inline(always)]
+    pub fn promote(&mut self, set: usize, ord: usize) {
+        self.orders[set].promote(ord);
+    }
+    /// Promotes the victim way in `set` to MRU.
+    #[inline(always)]
+    pub fn promote_victim(&mut self, set: usize) {
+        self.orders[set].promote_victim();
+    }
+    /// Compacts `buf` and `aux` in place, excluding `victim`.
+    #[cold]
+    #[inline(never)]
+    pub fn compact_excluding(&mut self, victim: usize) {
+        let mut buf_spans = [ArenaSpan::EMPTY; SLOTS];
+        let mut aux_spans = [ArenaSpan::EMPTY; SLOTS];
+        let mut live = 0usize;
+        for (idx, s) in self.slots.iter_mut().enumerate() {
+            if idx == victim || !s.is_live() {
+                s.invalidate();
+                continue;
+            }
+            let (bo, bl) = s.buf_span();
+            let (ao, al) = s.aux_span();
+            buf_spans[live] = ArenaSpan { off: bo as u32, len: bl as u16, idx: idx as u8 };
+            aux_spans[live] = ArenaSpan { off: ao as u32, len: al as u16, idx: idx as u8 };
+            live += 1;
+        }
+        compact_vec_in_place(&mut self.buf, &mut buf_spans[..live]);
+        compact_vec_in_place(&mut self.aux, &mut aux_spans[..live]);
+        for sp in &buf_spans[..live] {
+            self.slots[sp.idx as usize].set_buf_off(sp.off as usize);
+        }
+        for sp in &aux_spans[..live] {
+            self.slots[sp.idx as usize].set_aux_off(sp.off as usize);
+        }
+    }
+    /// Ensures `need_bytes` and `need_aux` fit within `max_bytes`/`max_aux`, compacting if needed.
+    #[inline(always)]
+    pub fn ensure_space(&mut self, victim: usize, need_bytes: usize, need_aux: usize, max_bytes: usize, max_aux: usize) -> bool {
+        if self.buf.len().saturating_add(need_bytes) > max_bytes || self.aux.len().saturating_add(need_aux) > max_aux {
+            self.compact_excluding(victim);
+            if self.buf.len().saturating_add(need_bytes) > max_bytes || self.aux.len().saturating_add(need_aux) > max_aux {
+                return false;
+            }
+        }
+        true
+    }
+}
+impl<S: Lru4ArenaSlot, A: Copy, const SETS: usize, const SLOTS: usize> Default for Lru4SectionArena<S, A, SETS, SLOTS> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
     }
 }

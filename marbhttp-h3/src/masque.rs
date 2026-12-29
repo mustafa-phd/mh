@@ -415,15 +415,26 @@ struct ParsedTwoVarTemplate<'a> {
     saw_b: bool,
 }
 fn parse_two_var_template<'a>(template: &'a str, var_a: &str, var_b: &str, require_both: bool) -> Result<ParsedTwoVarTemplate<'a>, H3Error> {
-    bail_if!(template.is_empty() || has_invalid_uri_chars(template), H3Error::InvalidPseudoHeader);
+    bail_if!(template.is_empty(), H3Error::InvalidPseudoHeader);
     let (bytes, mut i, mut var_count) = (template.as_bytes(), 0usize, 0u8);
     let (mut lit0_end, mut var1_end, mut lit1_end, mut var2_end) = (0usize, 0usize, 0usize, 0usize);
     let (mut saw_a, mut saw_b, mut first_is_a) = (false, false, false);
     while i < bytes.len() {
-        match bytes[i] {
+        let b = bytes[i];
+        bail_if!(is_invalid_uri_byte(b), H3Error::InvalidPseudoHeader);
+        match b {
             b'{' => {
                 let start = i + 1;
-                let rel_end = bytes[start..].iter().position(|&b| b == b'}').ok_or(H3Error::InvalidPseudoHeader)?;
+                let mut rel_end = 0usize;
+                while start + rel_end < bytes.len() {
+                    let vb = bytes[start + rel_end];
+                    if vb == b'}' {
+                        break;
+                    }
+                    bail_if!(is_invalid_uri_byte(vb), H3Error::InvalidPseudoHeader);
+                    rel_end += 1;
+                }
+                bail_if!(start + rel_end >= bytes.len(), H3Error::InvalidPseudoHeader);
                 let var = &template[start..start + rel_end];
                 let is_a = if var == var_a {
                     bail_if!(saw_a, H3Error::InvalidPseudoHeader);
@@ -547,9 +558,13 @@ impl ConnectUdpTarget {
     }
 }
 
+#[inline(always)]
+const fn is_invalid_uri_byte(b: u8) -> bool {
+    b <= 0x20 || b == 0x7f || matches!(b, b'#' | b'\\')
+}
 #[inline]
 fn has_invalid_uri_chars(s: &str) -> bool {
-    s.as_bytes().iter().any(|&b| b <= 0x20 || b == 0x7f || matches!(b, b'#' | b'\\'))
+    s.as_bytes().iter().any(|&b| is_invalid_uri_byte(b))
 }
 #[inline]
 fn has_dot_segments(s: &str) -> bool {
@@ -637,7 +652,7 @@ fn parse_connect_ip_proto(raw: &str) -> Result<Option<u8>, H3Error> {
     }
     parse_strict_u8(raw).map(Some)
 }
-fn validate_connect_ip_target(raw: &str) -> Result<Option<String>, H3Error> {
+fn validate_connect_ip_target(raw: &str) -> Result<Option<alloc::borrow::Cow<'_, str>>, H3Error> {
     bail_if!(raw.is_empty() || has_invalid_uri_chars(raw) || is_dot_segment(raw.as_bytes()), H3Error::InvalidPseudoHeader);
     if raw == "*" {
         return Ok(None);
@@ -649,31 +664,30 @@ fn validate_connect_ip_target(raw: &str) -> Result<Option<String>, H3Error> {
             if addr_part.starts_with('[') { IpAddr::V6(unbracketed.parse::<Ipv6Addr>().map_err(|_| H3Error::InvalidPseudoHeader)?) } else { unbracketed.parse::<IpAddr>().map_err(|_| H3Error::InvalidPseudoHeader)? };
         let prefix_len = parse_strict_u8(prefix_part)?;
         validate_ip_prefix(ip, prefix_len, true).map_err(|_| H3Error::InvalidPseudoHeader)?;
-        return Ok(Some(alloc::format!("{ip}/{prefix_len}")));
+        return Ok(Some(alloc::borrow::Cow::Owned(alloc::format!("{ip}/{prefix_len}"))));
     }
-    let norm = validate_connect_udp_host(raw)?;
-    Ok(Some(norm.to_string()))
+    Ok(Some(alloc::borrow::Cow::Borrowed(validate_connect_udp_host(raw)?)))
 }
 
 #[doc = "Expands an RFC 9484 §3 CONNECT-IP URI template (RFC 6570 Level 1) supporting static paths, `{target}`, and `{ipproto}`.\n\nPercent-encodes reserved characters in `target` (such as IPv6 `:` and CIDR `/`), substitutes `*` for `None` when a variable is present, and rejects invalid URI characters, adjacent variables, dot-segment traversal, or invalid targets."]
 pub fn expand_connect_ip_template(template: &str, target: Option<&str>, ip_protocol: Option<u8>) -> Result<String, H3Error> {
     let tpl = parse_two_var_template(template, "target", "ipproto", false)?;
-    let enc_target = if tpl.saw_a {
+    let norm_storage;
+    let enc_bytes;
+    let enc_target: &str = if tpl.saw_a {
         match target {
-            None | Some("*") => String::from("*"),
-            Some(raw) => {
-                let norm = validate_connect_ip_target(raw)?;
-                match norm {
-                    None => String::from("*"),
-                    Some(s) => {
-                        let enc = percent_encode_cow(s.as_bytes(), EncodeSet::Unreserved);
-                        core::str::from_utf8(&enc).map_err(|_| H3Error::InvalidPseudoHeader)?.to_string()
-                    }
+            None | Some("*") => "*",
+            Some(raw) => match validate_connect_ip_target(raw)? {
+                None => "*",
+                Some(s) => {
+                    norm_storage = s;
+                    enc_bytes = percent_encode_cow(norm_storage.as_bytes(), EncodeSet::Unreserved);
+                    core::str::from_utf8(&enc_bytes).map_err(|_| H3Error::InvalidPseudoHeader)?
                 }
-            }
+            },
         }
     } else {
-        String::new()
+        ""
     };
     let mut proto_buf = [0u8; 3];
     let proto_str = if tpl.saw_b {
@@ -687,7 +701,7 @@ pub fn expand_connect_ip_template(template: &str, target: Option<&str>, ip_proto
     } else {
         ""
     };
-    tpl.expand(&enc_target, proto_str)
+    tpl.expand(enc_target, proto_str)
 }
 
 #[doc = "Server-side RFC 9484 §3 `CONNECT-IP` URI-template parser extracting and validating `ConnectIpTarget` from `request_target`."]
@@ -697,7 +711,7 @@ pub fn parse_connect_ip_template(template: &str, request_target: &str) -> Result
     let target = if let Some(rt) = raw_target {
         let decoded = decode_template_var(rt)?;
         let decoded_str = core::str::from_utf8(&decoded).map_err(|_| H3Error::InvalidPseudoHeader)?;
-        validate_connect_ip_target(decoded_str)?
+        validate_connect_ip_target(decoded_str)?.map(alloc::borrow::Cow::into_owned)
     } else {
         None
     };

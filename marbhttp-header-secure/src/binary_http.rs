@@ -1707,3 +1707,285 @@ pub fn write_http1_response<S: ByteSink + ?Sized>(status: u16, regular: &[Header
     let head = http1_status_prefix(status);
     write_http1_block((&[head.as_slice(), b"\r\n"], head.len() + 2), regular, buf, (status < 200 || status == 204, None), (usize::MAX, None), None, &mut crate::sink::DynSinkRef(out)).map(|_| ())
 }
+
+/// Regular-header flag bit in static table metadata.
+#[doc(hidden)]
+pub const SM_REG: u8 = 1 << 7;
+/// Strict `pchar` value flag bit in static table metadata.
+#[doc(hidden)]
+pub const SM_PCHAR: u8 = 1 << 6;
+/// Header kind mask in static table metadata.
+#[doc(hidden)]
+pub const SM_KIND_MASK: u8 = 0x07;
+/// Regular header kind.
+#[doc(hidden)]
+pub const SM_KIND_REG: u8 = 0;
+/// `:method` pseudo-header kind.
+#[doc(hidden)]
+pub const SM_KIND_METHOD: u8 = 1;
+/// `:scheme` pseudo-header kind.
+#[doc(hidden)]
+pub const SM_KIND_SCHEME: u8 = 2;
+/// `:authority` pseudo-header kind.
+#[doc(hidden)]
+pub const SM_KIND_AUTHORITY: u8 = 3;
+/// `:path` pseudo-header kind.
+#[doc(hidden)]
+pub const SM_KIND_PATH: u8 = 4;
+/// `content-length` regular header kind.
+#[doc(hidden)]
+pub const SM_KIND_CL: u8 = 5;
+/// Other pseudo-header or ineligible regular header kind.
+#[doc(hidden)]
+pub const SM_KIND_OTHER_PSEUDO: u8 = 6;
+
+/// Validation provenance sink for static-table header pushes.
+#[doc(hidden)]
+pub trait StaticProv {
+    /// Marks header `hdr_i` as a valid non-forbidden regular header with valid value.
+    fn set_reg(&mut self, hdr_i: usize);
+    /// Marks header `hdr_i` as having a valid value.
+    fn set_val(&mut self, hdr_i: usize);
+    /// Marks header `hdr_i` as having a strict `pchar` value.
+    fn set_pchar(&mut self, hdr_i: usize);
+}
+impl StaticProv for u64 {
+    #[inline(always)]
+    fn set_reg(&mut self, i: usize) {
+        if i < 16 {
+            *self |= 0x0000_0001_0001_0001u64 << i;
+        }
+    }
+    #[inline(always)]
+    fn set_val(&mut self, i: usize) {
+        if i < 16 {
+            *self |= 1u64 << (16 + i);
+        }
+    }
+    #[inline(always)]
+    fn set_pchar(&mut self, i: usize) {
+        if i < 16 {
+            *self |= 1u64 << (48 + i);
+        }
+    }
+}
+
+/// Pre-validated binary HTTP request-head cache for fused HPACK/QPACK decoding.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct FastReqCache {
+    /// `:method` value span.
+    pub method: Span,
+    /// `:scheme` value span.
+    pub scheme: Span,
+    /// `:authority` value span.
+    pub authority: Span,
+    /// `:path` value span.
+    pub path: Span,
+    /// Parsed `content-length` value.
+    pub cl_val: u64,
+    /// Maximum header name length.
+    pub max_name_len: u16,
+    /// Maximum header value length upper bound.
+    pub max_val_bound: u16,
+    /// Index of first regular header.
+    pub regular_start: u8,
+    /// Whether `content-length` is present.
+    pub has_cl: bool,
+    /// Whether `:method` is `HEAD`.
+    pub is_head: bool,
+}
+impl FastReqCache {
+    /// Returns an empty [`FastReqCache`] with the given initial `max_val_bound`.
+    #[inline(always)]
+    pub const fn empty_with_val_bound(max_val_bound: u16) -> Self {
+        let z = Span { off: 0, len: 0 };
+        Self { method: z, scheme: z, authority: z, path: z, cl_val: 0, max_name_len: 0, max_val_bound, regular_start: 0, has_cl: false, is_head: false }
+    }
+    /// Converts this cached request into a [`BinaryRequestHead`] if within `cfg` limits.
+    #[inline(always)]
+    pub fn to_head(self, hdr_len: usize, cfg: &SecureConfig) -> Option<BinaryRequestHead> {
+        if (hdr_len > cfg.max_headers)
+            | ((self.max_name_len as usize) > cfg.max_name)
+            | ((self.max_val_bound as usize) > cfg.max_value)
+            | ((self.path.len as usize) > cfg.max_target)
+            | (self.cl_val > cfg.max_content_length)
+        {
+            return None;
+        }
+        Some(BinaryRequestHead {
+            method: self.method,
+            scheme: Some(self.scheme),
+            authority: Some(self.authority),
+            path: Some(self.path),
+            protocol: None,
+            host: None,
+            priority: None,
+            content_length: self.has_cl.then_some(self.cl_val),
+            regular_start: self.regular_start as usize,
+            header_count: hdr_len,
+        })
+    }
+}
+
+/// Incremental request-head validator state accumulated during fused HPACK/QPACK decoding.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct FastReqAcc {
+    /// Packed state bitmask (`bits 0..4`: seen pseudos, `bit 4`: has CL, `bit 5`: CL parsed, `bit 6`: still valid, `bits 8..16`: regular_start).
+    pub state: u32,
+    /// Running maximum header name length.
+    pub max_nl: u32,
+    /// Running maximum header value length.
+    pub max_vl: u32,
+    /// Whether `:method` is `HEAD`.
+    pub is_head: bool,
+    /// Span of the `content-length` header value.
+    pub cl_span: Span,
+}
+impl FastReqAcc {
+    /// Creates a fresh [`FastReqAcc`] ready to accumulate request headers.
+    #[inline(always)]
+    pub const fn new() -> Self {
+        Self { state: 0xff40, max_nl: 0, max_vl: 0, is_head: false, cl_span: Span { off: 0, len: 0 } }
+    }
+    /// Fast-path initializer when the first two headers are static `:method` and `:scheme`.
+    #[inline(always)]
+    pub fn init_method_scheme(&mut self, req: &mut FastReqCache, s0: Header, s1: Header, is_head: bool) {
+        (req.method, req.scheme, self.state, self.max_nl, self.max_vl, self.is_head) = (s0.value, s1.value, 0xff43, 7, s0.value.len.max(s1.value.len), is_head);
+    }
+    /// Records a static-table entry at `hdr_i`, updating `req` and `prov`.
+    #[inline]
+    pub fn push_static<P: StaticProv>(&mut self, req: &mut FastReqCache, hdr_i: usize, is_head_idx: bool, sp: Header, sf: u8, prov: &mut P) {
+        (self.max_nl, self.max_vl) = (self.max_nl.max(sp.name.len), self.max_vl.max(sp.value.len));
+        if (sf & SM_REG) != 0 {
+            prov.set_reg(hdr_i);
+            if (self.state & 0xff00) == 0xff00 {
+                self.state = (self.state & !0xff00) | (((hdr_i.min(254)) as u32) << 8);
+            }
+            if (sf & SM_KIND_MASK) == SM_KIND_CL {
+                if (self.state & (1 << 4)) != 0 {
+                    self.state &= !(1 << 6);
+                } else {
+                    self.state |= 1 << 4;
+                    self.cl_span = sp.value;
+                }
+            }
+        } else {
+            prov.set_val(hdr_i);
+            if (self.state & 0xff00) == 0xff00 {
+                match sf & SM_KIND_MASK {
+                    SM_KIND_METHOD if (self.state & 1) == 0 => {
+                        self.state |= 1;
+                        req.method = sp.value;
+                        self.is_head = is_head_idx;
+                    }
+                    SM_KIND_SCHEME if (self.state & 2) == 0 => {
+                        self.state |= 2;
+                        req.scheme = sp.value;
+                    }
+                    SM_KIND_PATH if (self.state & 8) == 0 => {
+                        self.state |= 8;
+                        req.path = sp.value;
+                        prov.set_pchar(hdr_i);
+                    }
+                    _ => {
+                        self.state &= !(1 << 6);
+                        if (sf & SM_PCHAR) != 0 {
+                            prov.set_pchar(hdr_i);
+                        }
+                    }
+                }
+            } else {
+                self.state &= !(1 << 6);
+                if (sf & SM_PCHAR) != 0 {
+                    prov.set_pchar(hdr_i);
+                }
+            }
+        }
+    }
+    /// Records a literal or dynamic field at `hdr_i`.
+    #[inline]
+    pub fn push_field<const ALLOW_DYN_PSEUDO: bool>(&mut self, req: &mut FastReqCache, hdr_i: usize, kind: u8, nlen: u32, vspan: Span, (val_ok, host_ok, path_ok, is_head): (bool, bool, bool, bool)) {
+        (self.max_nl, self.max_vl) = (self.max_nl.max(nlen), self.max_vl.max(vspan.len));
+        if kind == SM_KIND_REG {
+            if (self.state & 0xff00) == 0xff00 {
+                self.state = (self.state & !0xff00) | (((hdr_i.min(254)) as u32) << 8);
+            }
+            if !val_ok {
+                self.state &= !(1 << 6);
+            }
+        } else if kind == SM_KIND_AUTHORITY {
+            if (self.state & 0xff04) == 0xff00 && host_ok {
+                self.state |= 4;
+                req.authority = vspan;
+            } else {
+                self.state &= !(1 << 6);
+            }
+        } else if kind == SM_KIND_PATH {
+            if (self.state & 0xff08) == 0xff00 && path_ok {
+                self.state |= 8;
+                req.path = vspan;
+            } else {
+                self.state &= !(1 << 6);
+            }
+        } else if ALLOW_DYN_PSEUDO && kind == SM_KIND_METHOD {
+            if (self.state & 0xff01) == 0xff00 {
+                self.state |= 1;
+                req.method = vspan;
+                self.is_head = is_head;
+            } else {
+                self.state &= !(1 << 6);
+            }
+        } else if ALLOW_DYN_PSEUDO && kind == SM_KIND_SCHEME {
+            if (self.state & 0xff02) == 0xff00 {
+                self.state |= 2;
+                req.scheme = vspan;
+            } else {
+                self.state &= !(1 << 6);
+            }
+        } else if kind == SM_KIND_CL {
+            if (self.state & 0xff00) == 0xff00 {
+                self.state = (self.state & !0xff00) | (((hdr_i.min(254)) as u32) << 8);
+            }
+            if (self.state & (1 << 4)) != 0 {
+                self.state &= !(1 << 6);
+            } else {
+                self.state |= 1 << 4;
+                self.cl_span = vspan;
+            }
+        } else {
+            self.state &= !(1 << 6);
+        }
+    }
+    /// Finalizes `req` after all `hdr_len` headers have been pushed, returning `true` if fast-request valid.
+    #[inline]
+    pub fn finish(self, req: &mut FastReqCache, buf: &[u8], hdr_len: usize) -> bool {
+        let mut valid = (self.state & 0x4f) == 0x4f && hdr_len <= 254;
+        if valid {
+            let has_cl = (self.state & (1 << 4)) != 0;
+            let cl_val = if has_cl {
+                if (self.state & (1 << 5)) != 0 {
+                    req.cl_val
+                } else if let Some(v) = parse_content_length(self.cl_span.as_slice(buf)) {
+                    v
+                } else {
+                    valid = false;
+                    0
+                }
+            } else {
+                0
+            };
+            let rs = (self.state >> 8) as u8;
+            (req.cl_val, req.max_name_len, req.max_val_bound, req.regular_start, req.has_cl, req.is_head) =
+                (cl_val, self.max_nl.min(u16::MAX as u32) as u16, self.max_vl.min(u16::MAX as u32) as u16, if rs == 0xff { hdr_len as u8 } else { rs }, has_cl, self.is_head);
+        }
+        valid
+    }
+}
+impl Default for FastReqAcc {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::new()
+    }
+}
