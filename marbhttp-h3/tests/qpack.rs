@@ -2442,4 +2442,141 @@ mod qpack_security {
             }
         }
     }
+
+    #[test]
+    fn qpack_dynamic_table_const_new_lazy_nonzero_seed_and_collision_resistance() {
+        const EMPTY_DT: QpackDynamicTable = QpackDynamicTable::new(16_384);
+        assert_eq!(EMPTY_DT.find(b"x-missing", b"0"), None);
+
+        let mut dt_a = QpackDynamicTable::new(16_384);
+        let mut dt_b = QpackDynamicTable::new(16_384);
+        let mut dt_zero_seed = QpackDynamicTable::with_seed(16_384, 0);
+
+        for i in 0..96u32 {
+            let name = format!("x-hdr-{i:03}");
+            let val = format!("val-{i:03}");
+            let a = dt_a.insert(name.as_bytes(), val.as_bytes()).unwrap();
+            let b = dt_b.insert(name.as_bytes(), val.as_bytes()).unwrap();
+            let z = dt_zero_seed.insert(name.as_bytes(), val.as_bytes()).unwrap();
+            assert_eq!((a, b, z), (i as u64, i as u64, i as u64));
+        }
+        // Every inserted entry must be found in O(1) across const-new and with_seed(0) tables.
+        for i in 0..96u32 {
+            let name = format!("x-hdr-{i:03}");
+            let val = format!("val-{i:03}");
+            assert_eq!(dt_a.find(name.as_bytes(), val.as_bytes()), Some((i as u64, true)));
+            assert_eq!(dt_b.find(name.as_bytes(), val.as_bytes()), Some((i as u64, true)));
+            assert_eq!(dt_zero_seed.find(name.as_bytes(), val.as_bytes()), Some((i as u64, true)));
+            assert_eq!(dt_a.find(name.as_bytes(), b"other-val"), Some((i as u64, false)));
+        }
+        assert_eq!(dt_a.find(b"x-nonexistent", b"none"), None);
+    }
+
+    #[test]
+    fn qpack_large_header_block_over_32_with_sensitive_headers_no_truncation() {
+        use marbhttp_h3::{H3Config, H3Connection, H3Event, H3Role};
+        use marbhttp_header_secure::{RequestHead, ResponseHead};
+
+        for dyn_cap in [0usize, 8192usize] {
+            let mut client = H3Connection::with_role_established(H3Config::new().with_qpack_max_table_capacity(dyn_cap), H3Role::Client);
+            let mut server = H3Connection::with_role_established(H3Config::new().with_qpack_max_table_capacity(dyn_cap), H3Role::Server);
+            if dyn_cap > 0 {
+                let mut settings = Vec::new();
+                marbhttp_h3::UniStreamType::Control.encode(&mut settings).unwrap();
+                marbhttp_h3::encode_h3_settings(
+                    &[marbhttp_h3::H3Setting { id: marbhttp_h3::H3SettingId::QpackMaxTableCapacity, value: dyn_cap as u64 }, marbhttp_h3::H3Setting { id: marbhttp_h3::H3SettingId::QpackBlockedStreams, value: 16 }],
+                    &mut settings,
+                )
+                .unwrap();
+                let (_, n) = client.open_uni_stream(3, &settings).unwrap();
+                client.feed_control_frame(&settings[n..]).unwrap();
+                let (_, n2) = server.open_uni_stream(2, &settings).unwrap();
+                server.feed_control_frame(&settings[n2..]).unwrap();
+            }
+
+            // Build >32 headers including sensitive headers (both early and after index 32) and mixed-case custom names.
+            let mut req_head = RequestHead::new(b"GET", b"/large-sensitive").unwrap();
+            let req_map = req_head.headers_mut();
+            req_map.append_sensitive(b"authorization", b"Bearer secret-token-0").unwrap();
+            req_map.append_sensitive(b"X-Custom-Secret", b"top-secret-1").unwrap();
+            for i in 0..40u32 {
+                let name = if i % 5 == 0 { format!("X-Mixed-{i:02}") } else { format!("x-extra-{i:02}") };
+                let val = format!("value-{i:02}");
+                if i == 35 {
+                    req_map.append_sensitive(name.as_bytes(), val.as_bytes()).unwrap();
+                } else {
+                    req_map.append(name.as_bytes(), val.as_bytes()).unwrap();
+                }
+            }
+            let (mut req_wire, mut req_enc) = (Vec::new(), Vec::new());
+            client.encode_request_head(0, &req_head, b"https", Some(b"api.example.com"), &mut req_wire, if dyn_cap > 0 { Some(&mut req_enc) } else { None }).unwrap();
+            if !req_enc.is_empty() {
+                server.feed_qpack_encoder_stream(&req_enc).unwrap();
+            }
+            let (ev, _) = server.feed_request_frame(0, &req_wire, true).unwrap();
+            assert!(matches!(ev, H3Event::RequestHeaders { .. }));
+            let decoded_map = server.header_scratch().to_header_map().unwrap();
+            assert_eq!(decoded_map.len(), 42, "all 42 regular headers must survive without 32-header truncation (dyn_cap={dyn_cap})");
+            assert_eq!(decoded_map.get(b"authorization"), Some(b"Bearer secret-token-0".as_slice()));
+            assert_eq!(decoded_map.get(b"x-custom-secret"), Some(b"top-secret-1".as_slice()));
+            assert_eq!(decoded_map.get(b"x-mixed-35"), Some(b"value-35".as_slice()));
+            assert_eq!(decoded_map.get(b"x-extra-39"), Some(b"value-39".as_slice()));
+            let mut sensitive_names: Vec<Vec<u8>> = server.header_scratch().iter_with_flags().filter(|&(_, _, ni)| ni).map(|(n, _, _)| n.to_vec()).collect();
+            sensitive_names.sort();
+            assert_eq!(sensitive_names, vec![b"authorization".to_vec(), b"x-custom-secret".to_vec(), b"x-mixed-35".to_vec()]);
+
+            // Also verify >32 response headers via ResponseHead.
+            let mut resp_head = ResponseHead::new(200).unwrap();
+            let resp_map = resp_head.headers_mut();
+            resp_map.append_sensitive(b"set-cookie", b"sid=abc123").unwrap();
+            for i in 0..38u32 {
+                resp_map.append(format!("x-resp-{i:02}").as_bytes(), format!("rv-{i:02}").as_bytes()).unwrap();
+            }
+            let (mut resp_wire, mut resp_enc) = (Vec::new(), Vec::new());
+            server.encode_response_head(0, &resp_head, &mut resp_wire, if dyn_cap > 0 { Some(&mut resp_enc) } else { None }).unwrap();
+            if !resp_enc.is_empty() {
+                client.feed_qpack_encoder_stream(&resp_enc).unwrap();
+            }
+            let (rev, _) = client.feed_request_frame(0, &resp_wire, true).unwrap();
+            assert!(matches!(rev, H3Event::Response { .. }));
+            let decoded_resp = client.header_scratch().to_header_map().unwrap();
+            assert_eq!(decoded_resp.len(), 39);
+            assert_eq!(decoded_resp.get(b"set-cookie"), Some(b"sid=abc123".as_slice()));
+            assert_eq!(decoded_resp.get(b"x-resp-37"), Some(b"rv-37".as_slice()));
+        }
+    }
+
+    #[test]
+    fn qpack_populate_header_map_prevalidated_fast_path_and_invalid_rejection() {
+        let mut enc = QpackEncoder::new(0, true);
+        let mut dec = QpackDecoder::new(0, 0);
+        let mut wire = Vec::new();
+        enc.encode_field_section_with_modes(
+            &[
+                (b":method", b"POST", IndexingMode::Indexed),
+                (b":scheme", b"https", IndexingMode::Indexed),
+                (b":authority", b"example.com", IndexingMode::Indexed),
+                (b":path", b"/items", IndexingMode::Indexed),
+                (b"content-type", b"application/json", IndexingMode::Indexed),
+                (b"x-secret", b"shh", IndexingMode::NeverIndexed),
+                (b"x-custom", b"ok", IndexingMode::WithoutIndexing),
+            ],
+            &mut wire,
+            None,
+        );
+        let mut sc = QpackScratch::new();
+        dec.decode_field_section(&wire, &mut sc, 65_536).unwrap();
+        let map = sc.to_header_map().unwrap();
+        assert_eq!(map.len(), 3);
+        assert_eq!(map.get(b"content-type"), Some(b"application/json".as_slice()));
+        assert_eq!(map.get(b"x-secret"), Some(b"shh".as_slice()));
+        assert_eq!(map.get(b"x-custom"), Some(b"ok".as_slice()));
+        assert!(map.is_sensitive(b"x-secret"));
+        assert!(!map.is_sensitive(b"x-custom"));
+
+        // Manually pushed invalid header (control byte in value) must still be rejected.
+        let mut bad_sc = QpackScratch::new();
+        bad_sc.push(b"x-bad", b"line1\r\nline2");
+        assert!(bad_sc.to_header_map().is_err());
+    }
 }

@@ -572,19 +572,37 @@ fn has_dot_segments(s: &str) -> bool {
 }
 fn parse_connect_udp_port(raw: &str) -> Result<u16, H3Error> {
     let b = raw.as_bytes();
-    bail_if!(b.is_empty() || b.len() > 5 || b[0] == b'0' || !b.iter().all(u8::is_ascii_digit), H3Error::InvalidPseudoHeader);
-    let port = raw.parse::<u16>().map_err(|_| H3Error::InvalidPseudoHeader)?;
-    bail_if!(port == 0, H3Error::InvalidPseudoHeader);
-    Ok(port)
+    bail_if!(b.first() == Some(&b'0'), H3Error::InvalidPseudoHeader);
+    match marbhttp_header_secure::uri::_parse_port_tail(b, 0, false) {
+        Some((Some(port), end)) if port != 0 && end == b.len() => Ok(port),
+        _ => Err(H3Error::InvalidPseudoHeader),
+    }
 }
 fn validate_connect_udp_host(host: &str) -> Result<&str, H3Error> {
+    use marbhttp_header_secure::uri::{_fast_canonical_ipv4, parse_authority_bytes, HostKind};
     let b = host.as_bytes();
     bail_if!(b.is_empty() || b.len() > 255, H3Error::InvalidPseudoHeader);
-    if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        bail_if!(inner.parse::<Ipv6Addr>().is_err(), H3Error::InvalidPseudoHeader);
-        return Ok(inner);
+    if _fast_canonical_ipv4(b) {
+        return Ok(host);
     }
-    if host.parse::<Ipv4Addr>().is_ok() || host.parse::<Ipv6Addr>().is_ok() {
+    if b[0] == b'[' {
+        let auth = parse_authority_bytes(b).map_err(|_| H3Error::InvalidPseudoHeader)?;
+        bail_if!(auth.kind() != HostKind::Ipv6 || auth.port().is_some(), H3Error::InvalidPseudoHeader);
+        return core::str::from_utf8(auth.host_unbracketed(b)).map_err(|_| H3Error::InvalidPseudoHeader);
+    }
+    if b.contains(&b':') {
+        bail_if!(b.len() > 45, H3Error::InvalidPseudoHeader);
+        let mut bracketed = [0u8; 47];
+        bracketed[0] = b'[';
+        bracketed[1..1 + b.len()].copy_from_slice(b);
+        bracketed[1 + b.len()] = b']';
+        let auth = parse_authority_bytes(&bracketed[..b.len() + 2]).map_err(|_| H3Error::InvalidPseudoHeader)?;
+        bail_if!(auth.kind() != HostKind::Ipv6 || auth.port().is_some(), H3Error::InvalidPseudoHeader);
+        return Ok(host);
+    }
+    let auth = parse_authority_bytes(b).map_err(|_| H3Error::InvalidPseudoHeader)?;
+    bail_if!(auth.port().is_some(), H3Error::InvalidPseudoHeader);
+    if auth.kind() == HostKind::Ipv4 {
         return Ok(host);
     }
     bail_if!(b[0] == b'.' || is_dot_segment(b), H3Error::InvalidPseudoHeader);

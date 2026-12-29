@@ -45,7 +45,7 @@ const SEC_KV_HDR_MAX: usize = 12;
 pub(crate) const ENC_SEC_HDR_MAX: usize = 32;
 const ENC_SEC_WIRE_MAX: usize = 2048;
 const ENC_SEC_KV_MAX: usize = 4096;
-const ENC_SEC_POOL_MAX: usize = 6_144;
+const ENC_SEC_POOL_MAX: usize = 32_768;
 const ENC_SEC_META_MAX: usize = 1024;
 const ENC_TPL_WIRE_MAX: usize = 256;
 const TPL_SLOTS: usize = 4;
@@ -62,7 +62,7 @@ const STAGE_BUF_LEN: usize = 512;
 const STAGE_FLUSH_LIM: usize = 448;
 const PREFIX_RESERVE: usize = 24;
 const VAL_WIRE_SETS: usize = 64;
-const VAL_WIRE_WAYS: usize = 4;
+const VAL_WIRE_WAYS: usize = 3;
 const VAL_WIRE_MAX: usize = 40;
 const VAL_WIRE_ENC_MAX: usize = 42;
 const PLAN_STATIC_BIT: u64 = 1u64 << 60;
@@ -81,34 +81,25 @@ fn with_lowered_header_name<R>(name: &[u8], heap: &mut Vec<u8>, f: impl FnOnce(&
         f(heap)
     }
 }
-pub(crate) type LoweredModesBuf<'a, 'b> = (&'b mut Vec<u8>, &'b mut Vec<(usize, usize, usize)>, &'b mut Vec<(&'a [u8], &'a [u8], IndexingMode)>);
-pub(crate) fn collect_header_map_modes<'a>(
-    prefix: &[(&'a [u8], &'a [u8])], headers: &'a HeaderMap, (skip_host, skip_protocol): (bool, bool), (lower_arena, lower_patch, modes): LoweredModesBuf<'a, '_>, mut emit: impl FnMut(&[u8], &'a [u8]),
-) {
+pub(crate) fn for_each_header_map_entry<'a>(prefix: &[(&'a [u8], &'a [u8])], headers: &'a HeaderMap, (skip_host, skip_protocol): (bool, bool), mut emit: impl FnMut(&[u8], &'a [u8], IndexingMode)) {
     let all_lower = headers._all_custom_names_lowercase();
+    let mut lower_heap = Vec::new();
     for &(k, v) in prefix {
-        emit(k, v);
-        modes.push((k, v, IndexingMode::Indexed));
+        emit(k, v, IndexingMode::Indexed);
     }
     for (name, value, known, sensitive) in headers._iter_outbound() {
-        if crate::conn::should_skip_header_map_entry(skip_host, skip_protocol, name, known) {
+        if marbhttp_header_secure::binary_http::should_skip_head_entry(skip_host, skip_protocol, name, known) {
             continue;
         }
         let mode = if sensitive { IndexingMode::NeverIndexed } else { IndexingMode::Indexed };
         if known.is_none() && !all_lower && has_ascii_upper(name) {
-            let start = lower_arena.len();
-            lower_arena.resize(start + name.len(), 0);
-            copy_lower_ascii_swar(&mut lower_arena[start..], name);
-            emit(&lower_arena[start..start + name.len()], value);
-            lower_patch.push((modes.len(), start, name.len()));
-            modes.push((&[], value, mode));
+            with_lowered_header_name(name, &mut lower_heap, |lower| emit(lower, value, mode));
         } else {
-            emit(name, value);
-            modes.push((name, value, mode));
+            emit(name, value, mode);
         }
     }
 }
-#[inline(always)]
+#[inline]
 pub(crate) fn with_header_map_stack<R>(prefix: &[(&[u8], &[u8])], headers: &HeaderMap, (skip_host, skip_protocol): (bool, bool), on_packed: impl FnOnce(&[(&[u8], &[u8])], u32) -> R) -> Option<R> {
     if prefix.len() > ENC_SEC_HDR_MAX {
         return None;
@@ -120,7 +111,7 @@ pub(crate) fn with_header_map_stack<R>(prefix: &[(&[u8], &[u8])], headers: &Head
     let (mut n, mut lower_len, mut sens_mask) = (prefix.len(), 0usize, 0u32);
     stack_pairs[..n].copy_from_slice(prefix);
     for (name, value, known, sensitive) in headers._iter_outbound() {
-        if crate::conn::should_skip_header_map_entry(skip_host, skip_protocol, name, known) {
+        if marbhttp_header_secure::binary_http::should_skip_head_entry(skip_host, skip_protocol, name, known) {
             continue;
         }
         if n >= ENC_SEC_HDR_MAX {
@@ -152,12 +143,6 @@ pub(crate) fn with_header_map_stack<R>(prefix: &[(&[u8], &[u8])], headers: &Head
         }
     }
     Some(on_packed(&stack_pairs[..n], sens_mask))
-}
-#[inline]
-pub(crate) fn patch_lowered_modes<'a>(lower_arena: &'a [u8], lower_patch: Vec<(usize, usize, usize)>, modes: &mut [(&'a [u8], &'a [u8], IndexingMode)]) {
-    for (idx, start, len) in lower_patch {
-        modes[idx].0 = &lower_arena[start..start + len];
-    }
 }
 #[inline(always)]
 fn effective_indexing_mode(name: &[u8], req: IndexingMode) -> IndexingMode {
@@ -232,6 +217,7 @@ enum DynMut<'a> {
     None,
     Dup(u64),
     Insert(&'a [u8], &'a [u8], u64, u64),
+    InsertLowered(usize, usize, &'a [u8], u64, u64),
 }
 impl SectionRef {
     #[inline(always)]
@@ -707,17 +693,24 @@ impl EncTemplate {
         Self { base: TplBase::new(), use_huff: false, pfx_wire_len: 0, sfx_wire_len: 0, last_var_hash: 0, wire: alloc::vec![0u8; ENC_TPL_WIRE_MAX].into_boxed_slice() }
     }
 }
+trait TemplateSlot: core::ops::Deref<Target = TplBase> {
+    fn new_slot() -> Self;
+}
+impl TemplateSlot for EncTemplate {
+    fn new_slot() -> Self {
+        Self::new()
+    }
+}
 #[derive(Clone, Debug)]
-struct EncTemplateSet {
+struct TemplateSet<T> {
     last: u8,
     lru: [u8; TPL_SLOTS],
-    slots: [EncTemplate; TPL_SLOTS],
+    slots: [T; TPL_SLOTS],
 }
-impl EncTemplateSet {
-    #[cold]
-    #[inline(never)]
+impl<T: TemplateSlot> TemplateSet<T> {
+    #[inline(always)]
     fn alloc_boxed() -> Box<Self> {
-        Box::new(Self { last: 0, lru: [0, 1, 2, 3], slots: core::array::from_fn(|_| EncTemplate::new()) })
+        crate::alloc_boxed_cold(|| Self { last: 0, lru: [0, 1, 2, 3], slots: core::array::from_fn(|_| T::new_slot()) })
     }
     #[inline(always)]
     fn promote(&mut self, slot: usize) {
@@ -742,14 +735,13 @@ impl ValWireSlot {
 type ValWireTable = Box<[ValWireSlot]>;
 struct ValWireCache;
 impl ValWireCache {
-    #[cold]
-    #[inline(never)]
+    #[inline(always)]
     fn alloc_boxed() -> ValWireTable {
-        alloc::vec![ValWireSlot::EMPTY; VAL_WIRE_SETS * VAL_WIRE_WAYS].into_boxed_slice()
+        crate::alloc_boxed_slice_cold(ValWireSlot::EMPTY, VAL_WIRE_SETS * VAL_WIRE_WAYS)
     }
     #[inline(always)]
     fn set_idx_hashed(val_hash: u64, use_huff: bool) -> usize {
-        ((val_hash ^ (u64::from(use_huff) << 63)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize
+        ((val_hash ^ (u64::from(use_huff) << 63)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - VAL_WIRE_SETS.trailing_zeros())) as usize
     }
     #[cold]
     #[inline(never)]
@@ -850,25 +842,9 @@ impl DynSecTemplate {
         }
     }
 }
-#[derive(Clone, Debug)]
-struct DynTemplateSet {
-    last: u8,
-    lru: [u8; TPL_SLOTS],
-    slots: [DynSecTemplate; TPL_SLOTS],
-}
-impl DynTemplateSet {
-    #[cold]
-    #[inline(never)]
-    fn alloc_boxed() -> Box<Self> {
-        Box::new(Self { last: 0, lru: [0, 1, 2, 3], slots: core::array::from_fn(|_| DynSecTemplate::new()) })
-    }
-    #[inline(always)]
-    fn promote(&mut self, slot: usize) {
-        tpl_promote(&mut self.last, &mut self.lru, slot);
-    }
-    #[inline(always)]
-    fn victim(&self) -> usize {
-        self.slots.iter().position(|s| !s.valid).unwrap_or(self.lru[TPL_SLOTS - 1] as usize)
+impl TemplateSlot for DynSecTemplate {
+    fn new_slot() -> Self {
+        Self::new()
     }
 }
 #[derive(Clone, Debug)]
@@ -877,7 +853,7 @@ struct DynSecCache {
     drain_before: u64,
     last_slot: u8,
     last_was_tpl: bool,
-    tpl: Option<Box<DynTemplateSet>>,
+    tpl: Option<Box<TemplateSet<DynSecTemplate>>>,
 }
 #[derive(Clone, Debug)]
 struct EncodeLitCache {
@@ -889,7 +865,7 @@ struct EncodeLitCache {
     long_slots: Option<Box<[LongLitSlot]>>,
     name_slots: Option<Box<[LitNameSlot]>>,
     stage: Box<[u8]>,
-    tpl: Option<Box<EncTemplateSet>>,
+    tpl: Option<Box<TemplateSet<EncTemplate>>>,
     seed: u64,
 }
 impl SecKv {
@@ -901,10 +877,9 @@ impl SecKv {
 }
 impl EncodeLitCache {
     const EMPTY_NAME: LitNameSlot = LitNameSlot { tag: 0, wire_len: 0, name_len: 0, name: [0; LIT_NAME_MAX], wire: [0; LIT_NAME_WIRE_MAX] };
-    #[cold]
-    #[inline(never)]
+    #[inline(always)]
     fn alloc_boxed(seed: u64) -> Box<Self> {
-        Box::new(Self {
+        crate::alloc_boxed_cold(|| Self {
             seed,
             last_was_tpl: false,
             tpl_staged_slot: u8::MAX,
@@ -919,14 +894,13 @@ impl EncodeLitCache {
     }
     #[inline(always)]
     fn name_slots_mut(&mut self) -> &mut [LitNameSlot] {
-        self.name_slots.get_or_insert_with(|| alloc::vec![Self::EMPTY_NAME; LIT_NAME_SLOTS].into_boxed_slice())
+        self.name_slots.get_or_insert_with(|| crate::alloc_boxed_slice_cold(Self::EMPTY_NAME, LIT_NAME_SLOTS))
     }
 }
 impl DynSecCache {
-    #[cold]
-    #[inline(never)]
+    #[inline(always)]
     fn alloc_boxed() -> Box<Self> {
-        Box::new(Self { arena: Lru4SectionArena::new(), drain_before: 0, last_slot: 0, last_was_tpl: false, tpl: None })
+        crate::alloc_boxed_cold(|| Self { arena: Lru4SectionArena::new(), drain_before: 0, last_slot: 0, last_was_tpl: false, tpl: None })
     }
     #[inline(never)]
     fn lookup_mru(&self, headers: &[(&[u8], &[u8])], sens_mask: u32, has_enc_stream: bool, framed: bool) -> Option<(usize, &[u8], u64, u8)> {
@@ -1229,10 +1203,9 @@ impl EncoderDynState {
             false
         }
     }
-    #[cold]
-    #[inline(never)]
+    #[inline(always)]
     fn alloc_boxed() -> Box<Self> {
-        Box::new(Self {
+        crate::alloc_boxed_cold(|| Self {
             inline_sid: u64::MAX,
             inline_ric: 0,
             inline_refs: [0; INLINE_SECTION_REFS],
@@ -2242,7 +2215,7 @@ impl QpackEncoder {
         let vname_hash = if vnwl != 0 { hash_bytes_wy::<false>(vname, seed).rotate_left(17) ^ seed.wrapping_mul(0x94d0_49bb_1331_11eb) } else { 0 };
         let use_huff = self.use_huffman;
         let ds = self.dyn_sec.get_or_insert_with(DynSecCache::alloc_boxed);
-        let tset = ds.tpl.get_or_insert_with(DynTemplateSet::alloc_boxed);
+        let tset = ds.tpl.get_or_insert_with(TemplateSet::<DynSecTemplate>::alloc_boxed);
         let mut slot_idx = None;
         for (ti, existing) in tset.slots.iter().enumerate() {
             if existing.valid
@@ -2550,6 +2523,16 @@ impl QpackEncoder {
         self.encode_modes_dispatch(true, Some(stream_id), headers, out, encoder_stream_out)
     }
     #[inline(never)]
+    pub(crate) fn encode_framed_headers_with_sens_mask(
+        &mut self, stream_id: u64, headers: &[(&[u8], &[u8])], sens_mask: u32, out: &mut dyn ByteSink, encoder_stream_out: Option<&mut dyn ByteSink>,
+    ) -> Result<usize, H3Error> {
+        if self.is_static_only() {
+            write_framed_via_stack(None, out, |sink| self.encode_static_only(HeaderSlice::PairsSens(headers, sens_mask), sink))
+        } else {
+            self.encode_inner((Some(stream_id), true, None), HeaderSlice::PairsSens(headers, sens_mask), out, encoder_stream_out, None)
+        }
+    }
+    #[inline(never)]
     fn encode_header_map_unified(
         &mut self, (stream_id, framed): (Option<u64>, bool), prefix: &[(&[u8], &[u8])], headers: &HeaderMap, (skip_host, skip_protocol): (bool, bool), field_section_out: &mut dyn ByteSink,
         mut encoder_stream_out: Option<&mut dyn ByteSink>,
@@ -2590,7 +2573,7 @@ impl QpackEncoder {
                 pos = Self::encode_static_uncached(&mut buf, pos, sink, (k, v, IndexingMode::Indexed), use_huff)?;
             }
             for (name, value, known, sensitive) in headers._iter_outbound() {
-                if crate::conn::should_skip_header_map_entry(skip_host, skip_protocol, name, known) {
+                if marbhttp_header_secure::binary_http::should_skip_head_entry(skip_host, skip_protocol, name, known) {
                     continue;
                 }
                 let raw_mode = if sensitive { IndexingMode::NeverIndexed } else { IndexingMode::Indexed };
@@ -2620,10 +2603,138 @@ impl QpackEncoder {
         if self.is_static_only() {
             return self.encode_header_map_static_stream(framed, prefix, headers, (skip_host, skip_protocol), field_section_out);
         }
-        let (mut lower_arena, mut lower_patch, mut modes) = (Vec::new(), Vec::new(), Vec::with_capacity(prefix.len().saturating_add(headers.len())));
-        collect_header_map_modes(prefix, headers, (skip_host, skip_protocol), (&mut lower_arena, &mut lower_patch, &mut modes), |_, _| {});
-        patch_lowered_modes(&lower_arena, lower_patch, &mut modes);
-        self.encode_modes_dispatch(framed, stream_id, &modes, field_section_out, encoder_stream_out)
+        let (st_len, st_max_ric) = stream_id.map_or((0, 0), |sid| self.stream_ref_info(sid));
+        let tracking_full = stream_id.is_some() && (self.total_unacked_sections >= self.max_tracked_sections || st_len >= MAX_TRACKED_SECTIONS_PER_STREAM);
+        let (can_insert, need_cap, max_ref_abs) = (!tracking_full && encoder_stream_out.is_some() && self.dynamic.capacity() > 0, self.needs_capacity_announcement(), self.max_ref_abs(st_max_ric));
+        let static_only_path = tracking_full || (!can_insert && (self.dynamic.insert_count() == 0 || max_ref_abs <= self.dynamic.dropped_count()));
+        if static_only_path {
+            let fs_start = field_section_out.len();
+            let w = self.encode_header_map_static_stream(framed, prefix, headers, (skip_host, skip_protocol), field_section_out)?;
+            if need_cap
+                && let Some(enc_out) = encoder_stream_out
+                && let Err(e) = self.ensure_capacity_announced(enc_out)
+            {
+                field_section_out.truncate(fs_start);
+                return Err(e);
+            }
+            return Ok(w);
+        }
+        if can_insert {
+            self.flush_inline_refs();
+        }
+        let (base, use_huff) = (self.dynamic.insert_count(), self.use_huffman);
+        let (mut sim_size, mut sim_dropped, mut sim_ic) = (self.dynamic.size(), self.dynamic.dropped_count(), base);
+        let (mut body, mut enc_stage, mut stack_muts, mut stack_muts_len, mut heap_muts) = (StageBuf::new(PREFIX_RESERVE), StageBuf::new(0), [DynMut::None; 8], 0usize, Vec::<DynMut<'_>>::new());
+        let mut lower_mut_arena = Vec::<u8>::new();
+        let mut sec_refs: Option<SectionRef> = None;
+        let (mut ric, mut min_ref) = (0u64, u64::MAX);
+        for_each_header_map_entry(prefix, headers, (skip_host, skip_protocol), |name, value, raw_mode| {
+            let (mode, static_hit) = (effective_indexing_mode(name, raw_mode), static_lookup(name, value));
+            if mode == IndexingMode::Indexed {
+                if let Some((s, true)) = static_hit {
+                    body.push_prefixed_int(s as u64, 6, 0xc0);
+                    return;
+                }
+                let pair_hash = seeded_hash_pair(self.dynamic.hash_seed(), name, value);
+                if let Some(mut abs) = self.dynamic.find_exact_fast_hashed(pair_hash, name, value, max_ref_abs).filter(|&a| a >= sim_dropped) {
+                    if can_insert && self.dynamic.is_draining(abs) && sim_ic < max_ref_abs {
+                        let esz = name.len().saturating_add(value.len()).saturating_add(QPACK_ENTRY_OVERHEAD);
+                        if esz * 2 <= self.dynamic.capacity() && self.dynamic.sim_evict(esz, &mut sim_size, &mut sim_dropped, min_ref.min(abs)) {
+                            let (na, rel_idx) = (sim_ic, sim_ic - abs - 1);
+                            sim_ic += 1;
+                            enc_stage.push_prefixed_int(rel_idx, 5, 0x00);
+                            if stack_muts_len < 8 {
+                                stack_muts[stack_muts_len] = DynMut::Dup(rel_idx);
+                                stack_muts_len += 1;
+                            } else {
+                                heap_muts.push(DynMut::Dup(rel_idx));
+                            }
+                            abs = na;
+                        }
+                    }
+                    (ric, min_ref) = (ric.max(abs + 1), min_ref.min(abs));
+                    if stream_id.is_some() {
+                        sec_refs.get_or_insert_with(|| SectionRef::new(0)).push(abs);
+                    }
+                    if abs < base {
+                        body.push_prefixed_int(base - abs - 1, 6, 0x80);
+                    } else {
+                        body.push_prefixed_int(abs - base, 4, 0x10);
+                    }
+                    return;
+                }
+                if can_insert {
+                    let (entry_size, mut try_size, mut try_drop) = (name.len().saturating_add(value.len()).saturating_add(QPACK_ENTRY_OVERHEAD), sim_size, sim_dropped);
+                    if self.dynamic.sim_evict(entry_size, &mut try_size, &mut try_drop, min_ref) {
+                        let name_hash = hash_bytes_wy::<false>(name, self.dynamic.hash_seed());
+                        let dyn_name = self.dynamic.find_name_fast_hashed(name_hash, name, u64::MAX);
+                        let dyn_rel = if static_hit.is_none() { dyn_name.filter(|&na| na >= try_drop).and_then(|na| sim_ic.checked_sub(na + 1)) } else { None };
+                        (sim_size, sim_dropped) = (try_size, try_drop);
+                        let abs = sim_ic;
+                        sim_ic += 1;
+                        if let Some((s, _)) = static_hit {
+                            enc_stage.push_prefixed_int(s as u64, 6, 0xc0);
+                            enc_stage.push_str_prefixed(value, (7, 0x80, 0x00), use_huff);
+                        } else if let Some(rel) = dyn_rel {
+                            enc_stage.push_prefixed_int(rel, 6, 0x80);
+                            enc_stage.push_str_prefixed(value, (7, 0x80, 0x00), use_huff);
+                        } else {
+                            enc_stage.push_str_prefixed(name, (5, 0x20, 0x40), use_huff);
+                            enc_stage.push_str_prefixed(value, (7, 0x80, 0x00), use_huff);
+                        }
+                        let off = lower_mut_arena.len();
+                        lower_mut_arena.extend_from_slice(name);
+                        let m = DynMut::InsertLowered(off, name.len(), value, pair_hash, name_hash);
+                        if stack_muts_len < 8 {
+                            stack_muts[stack_muts_len] = m;
+                            stack_muts_len += 1;
+                        } else {
+                            heap_muts.push(m);
+                        }
+                        if abs < max_ref_abs {
+                            (ric, min_ref) = (ric.max(abs + 1), min_ref.min(abs));
+                            if stream_id.is_some() {
+                                sec_refs.get_or_insert_with(|| SectionRef::new(0)).push(abs);
+                            }
+                            body.push_prefixed_int(abs - base, 4, 0x10);
+                            return;
+                        }
+                    }
+                }
+            }
+            let never = mode == IndexingMode::NeverIndexed;
+            if let Some((s, _)) = static_hit {
+                body.push_prefixed_int(s as u64, 4, if never { 0x70 } else { 0x50 });
+            } else if let Some(abs) = self.dynamic.find_name_fast(name, max_ref_abs).filter(|&a| a >= sim_dropped) {
+                (ric, min_ref) = (ric.max(abs + 1), min_ref.min(abs));
+                if stream_id.is_some() {
+                    sec_refs.get_or_insert_with(|| SectionRef::new(0)).push(abs);
+                }
+                body.push_prefixed_int(base - abs - 1, 4, if never { 0x60 } else { 0x40 });
+            } else {
+                let seed = self.dynamic.hash_seed();
+                let cache = self.lit_cache.get_or_insert_with(|| EncodeLitCache::alloc_boxed(seed));
+                let cseed = cache.seed;
+                if let Some(w) = lookup_or_encode_lit_name(cseed, cache.name_slots_mut(), name, never, use_huff) {
+                    let _ = body.try_extend_from_slice(w);
+                } else {
+                    let _ = encode_string_prefixed(name, 3, 0x08, if never { 0x30 } else { 0x20 }, use_huff, &mut body);
+                }
+            }
+            body.push_str_prefixed(value, (7, 0x80, 0x00), use_huff);
+        });
+        let fs_start = field_section_out.len();
+        let written = self.finish_encode_inner_frame(&mut body, (ric, base), (framed, None), field_section_out)?;
+        if let Err(e) = self.commit_encode_inner_muts(need_cap, encoder_stream_out, &enc_stage, &stack_muts[..stack_muts_len], heap_muts, &lower_mut_arena) {
+            field_section_out.truncate(fs_start);
+            return Err(e);
+        }
+        if let Some(sid) = stream_id.filter(|_| ric > 0) {
+            let mut sec = sec_refs.unwrap_or_else(|| SectionRef::new(ric));
+            sec.ric = ric;
+            self.commit_pending(Some(PendingSectionRefs { stream_id: sid, ric, sec }));
+        }
+        Ok(written)
     }
     #[inline(always)]
     fn max_ref_abs(&self, existing_max_ric: u64) -> u64 {
@@ -3019,7 +3130,7 @@ impl QpackEncoder {
         Ok(written)
     }
     #[inline(always)]
-    fn find_static_tpl(tset: &mut EncTemplateSet, headers: &[(&[u8], &[u8])], sens_mask: u32, use_huff: bool, require_meta: bool) -> Option<usize> {
+    fn find_static_tpl(tset: &mut TemplateSet<EncTemplate>, headers: &[(&[u8], &[u8])], sens_mask: u32, use_huff: bool, require_meta: bool) -> Option<usize> {
         let last_i = (tset.last as usize) & (TPL_SLOTS - 1);
         for step in 0..TPL_SLOTS {
             let ti = if step == 0 { last_i } else { (last_i + step) & (TPL_SLOTS - 1) };
@@ -3291,7 +3402,7 @@ impl QpackEncoder {
         }
         hdr_offs[hdrs.len()] = pos as u16;
         let seed = cache.seed;
-        let tset = cache.tpl.get_or_insert_with(EncTemplateSet::alloc_boxed);
+        let tset = cache.tpl.get_or_insert_with(TemplateSet::<EncTemplate>::alloc_boxed);
         let mut diff_slot = None;
         for (ti, tpl) in tset.slots.iter().enumerate() {
             if tpl.valid && tpl.use_huff == use_huff && tpl.sens_mask == sens_mask && (tpl.pfx_hdr_len as usize) + (tpl.sfx_hdr_len as usize) + 1 == hdrs.len() {
@@ -3932,7 +4043,7 @@ impl QpackEncoder {
         }
         let fs_start = field_section_out.len();
         let written = self.finish_encode_inner_frame(&mut body, (ric, base), (framed, push_meta), field_section_out)?;
-        if let Err(e) = self.commit_encode_inner_muts(need_cap, encoder_stream_out, &enc_stage, &stack_muts[..stack_muts_len], heap_muts) {
+        if let Err(e) = self.commit_encode_inner_muts(need_cap, encoder_stream_out, &enc_stage, &stack_muts[..stack_muts_len], heap_muts, &[]) {
             field_section_out.truncate(fs_start);
             return Err(e);
         }
@@ -3998,7 +4109,9 @@ impl QpackEncoder {
     }
     #[cold]
     #[inline(never)]
-    fn commit_encode_inner_muts(&mut self, need_cap: bool, encoder_stream_out: Option<&mut (dyn ByteSink + '_)>, enc_stage: &StageBuf, stack_muts: &[DynMut<'_>], heap_muts: Vec<DynMut<'_>>) -> Result<(), H3Error> {
+    fn commit_encode_inner_muts(
+        &mut self, need_cap: bool, encoder_stream_out: Option<&mut (dyn ByteSink + '_)>, enc_stage: &StageBuf, stack_muts: &[DynMut<'_>], heap_muts: Vec<DynMut<'_>>, lower_arena: &[u8],
+    ) -> Result<(), H3Error> {
         let emit_cap = need_cap && (!stack_muts.is_empty() || self.dynamic.capacity() < self.announced_capacity);
         if let Some(enc_out) = encoder_stream_out
             && (emit_cap || !stack_muts.is_empty())
@@ -4027,6 +4140,9 @@ impl QpackEncoder {
                         }
                         DynMut::Insert(n, v, ph, nh) => {
                             let _ = self.dynamic.insert_unvalidated_hashed_pair(n, v, ph, nh);
+                        }
+                        DynMut::InsertLowered(off, len, v, ph, nh) => {
+                            let _ = self.dynamic.insert_unvalidated_hashed_pair(&lower_arena[off..off + len], v, ph, nh);
                         }
                     }
                 }
