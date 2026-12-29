@@ -891,14 +891,6 @@ impl<W: Write, P: EncodePolicy> BodyWriter<W, P> {
         let Some(first) = iter.next() else {
             return self.finish();
         };
-        if iter.size_hint().0 > 4 || first.0.len().saturating_add(first.1.len()) > 200 {
-            let mut buf = std::vec::Vec::new();
-            self.encoder.finish_with_trailers(core::iter::once(first).chain(iter), &mut buf).map_err(|e| to_io_err(ErrorKind::InvalidInput, e))?;
-            if !buf.is_empty() {
-                self.inner.write_all(&buf)?;
-            }
-            return Ok(self.inner);
-        }
         let mut sink = StackSpillSink::<256>::new();
         self.encoder.finish_with_trailers(core::iter::once(first).chain(iter), &mut sink).map_err(|e| to_io_err(ErrorKind::InvalidInput, e))?;
         if !sink.as_slice().is_empty() {

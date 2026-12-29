@@ -1347,6 +1347,47 @@ fn wave41a_multipart_constraints_hash_reexports_rfc8187_tab_and_utf8_filenames()
     }
 }
 
+fn drive_rule_step(wire: &[u8], step_sz: usize, stop_at_part_end: bool, mut f: impl FnMut(&[u8]) -> Result<MultipartStep<'_>, MultipartError>) -> Result<(usize, Vec<Vec<u8>>), MultipartError> {
+    let (mut pos, mut avail, mut bodies, mut cur_body) = (0usize, step_sz.min(wire.len()), Vec::new(), Vec::new());
+    while pos < wire.len() {
+        match f(&wire[pos..avail])? {
+            MultipartStep::PartStart { consumed } => {
+                pos += consumed;
+                cur_body.clear();
+            }
+            MultipartStep::Header { consumed, .. } | MultipartStep::HeadersEnd { consumed } => pos += consumed,
+            MultipartStep::Body { data, consumed } => {
+                cur_body.extend_from_slice(data);
+                pos += consumed;
+            }
+            MultipartStep::PartEnd { consumed } => {
+                pos += consumed;
+                bodies.push(core::mem::take(&mut cur_body));
+                if stop_at_part_end {
+                    break;
+                }
+            }
+            MultipartStep::Done { consumed } => {
+                pos += consumed;
+                if pos >= wire.len() {
+                    break;
+                }
+                if pos == avail {
+                    avail = (avail + step_sz).min(wire.len());
+                }
+            }
+            MultipartStep::Incomplete { consumed } => {
+                pos += consumed;
+                if avail == wire.len() && consumed == 0 {
+                    break;
+                }
+                avail = (avail + step_sz).min(wire.len());
+            }
+        }
+    }
+    Ok((pos, bodies))
+}
+
 #[test]
 fn multipart_rule_session_and_swapped_slice_soundness() {
     assert!(core::mem::size_of::<MultipartDecoder>() <= 272);
@@ -1371,42 +1412,7 @@ fn multipart_rule_session_and_swapped_slice_soundness() {
         let mut dec = mp_dec(b"sess-bnd", MultipartConfig::new());
         let mut sess = dec.rule_session(&rules);
         assert_eq!(sess.boundary(), b"sess-bnd");
-        let (mut pos, mut avail, mut bodies, mut cur_body) = (0usize, step_sz.min(wire.len()), Vec::new(), Vec::new());
-        loop {
-            match sess.step(&wire[pos..avail]).unwrap() {
-                MultipartStep::PartStart { consumed } => {
-                    pos += consumed;
-                    cur_body.clear();
-                }
-                MultipartStep::Header { consumed, .. } | MultipartStep::HeadersEnd { consumed } => {
-                    pos += consumed;
-                }
-                MultipartStep::Body { data, consumed } => {
-                    cur_body.extend_from_slice(data);
-                    pos += consumed;
-                }
-                MultipartStep::PartEnd { consumed } => {
-                    pos += consumed;
-                    bodies.push(core::mem::take(&mut cur_body));
-                }
-                MultipartStep::Done { consumed } => {
-                    pos += consumed;
-                    if pos >= wire.len() {
-                        break;
-                    }
-                    if pos == avail {
-                        avail = (avail + step_sz).min(wire.len());
-                    }
-                }
-                MultipartStep::Incomplete { consumed } => {
-                    pos += consumed;
-                    if avail == wire.len() && consumed == 0 {
-                        break;
-                    }
-                    avail = (avail + step_sz).min(wire.len());
-                }
-            }
-        }
+        let (_, bodies) = drive_rule_step(&wire, step_sz, false, |s| sess.step(s)).unwrap();
         sess.finish_eof().unwrap();
         assert!(sess.is_done() && sess.part_count() == 3 && sess.total_body_bytes() == 17);
         assert_eq!(bodies, vec![b"hello".to_vec(), b"12345678".to_vec(), b"tail".to_vec()]);
@@ -1421,123 +1427,31 @@ fn multipart_rule_session_and_swapped_slice_soundness() {
     ] {
         let mut dec = mp_dec(b"sess-bnd", MultipartConfig::new());
         let mut sess = dec.rule_session(&rules);
-        let mut pos = 0usize;
-        let mut err = None;
-        while pos < bad_wire.len() {
-            match sess.step(&bad_wire[pos..]) {
-                Ok(
-                    MultipartStep::PartStart { consumed } | MultipartStep::Header { consumed, .. } | MultipartStep::HeadersEnd { consumed } | MultipartStep::Body { consumed, .. } | MultipartStep::PartEnd { consumed },
-                ) => {
-                    pos += consumed;
-                }
-                Ok(MultipartStep::Done { .. } | MultipartStep::Incomplete { .. }) => break,
-                Err(e) => {
-                    err = Some(e);
-                    break;
-                }
-            }
-        }
-        assert_eq!(err, Some(expected));
+        assert_eq!(drive_rule_step(bad_wire, bad_wire.len(), false, |s| sess.step(s)), Err(expected));
     }
 
     // Soundness of step_with_rules when caller mutates/swaps two >8-rule slices at the exact same stack address.
-    let mut stack_rules = [
-        FieldRule::new(b"a0"),
-        FieldRule::new(b"a1"),
-        FieldRule::new(b"a2"),
-        FieldRule::new(b"a3"),
-        FieldRule::new(b"a4"),
-        FieldRule::new(b"a5"),
-        FieldRule::new(b"a6"),
-        FieldRule::new(b"a7"),
-        FieldRule::new(b"a8"),
-        FieldRule::new(b"only_first"),
-    ];
+    let mut stack_rules = [b"a0".as_slice(), b"a1", b"a2", b"a3", b"a4", b"a5", b"a6", b"a7", b"a8", b"only_first"].map(FieldRule::new);
     let swap_wire = b"--sw\r\nContent-Disposition: form-data; name=\"only_first\"\r\nContent-Type: text/plain\r\n\r\nok\r\n--sw\r\nContent-Disposition: form-data; name=\"only_first\"\r\n\r\nok\r\n--sw--\r\n";
     let mut dec = mp_dec(b"sw", MultipartConfig::new());
-    let mut pos = 0usize;
-    // Decode first part with `only_first` allowed.
-    loop {
-        let r = MultipartFieldRules::allowlist(&stack_rules);
-        match dec.step_with_rules(&swap_wire[pos..], &r).unwrap() {
-            MultipartStep::PartEnd { consumed } => {
-                pos += consumed;
-                break;
-            }
-            MultipartStep::PartStart { consumed } | MultipartStep::Header { consumed, .. } | MultipartStep::HeadersEnd { consumed } | MultipartStep::Body { consumed, .. } => {
-                pos += consumed;
-            }
-            other => panic!("unexpected step: {other:?}"),
-        }
-    }
-    // Mutate the last rule in place at the exact same stack address!
+    let (pos, _) = drive_rule_step(swap_wire, swap_wire.len(), true, |s| dec.step_with_rules(s, &MultipartFieldRules::allowlist(&stack_rules))).unwrap();
     stack_rules[9] = FieldRule::new(b"only_second");
-    let mut err = None;
-    while pos < swap_wire.len() {
-        let r = MultipartFieldRules::allowlist(&stack_rules);
-        match dec.step_with_rules(&swap_wire[pos..], &r) {
-            Ok(MultipartStep::PartStart { consumed } | MultipartStep::Header { consumed, .. } | MultipartStep::HeadersEnd { consumed } | MultipartStep::Body { consumed, .. } | MultipartStep::PartEnd { consumed }) => {
-                pos += consumed;
-            }
-            Ok(MultipartStep::Done { .. } | MultipartStep::Incomplete { .. }) => break,
-            Err(e) => {
-                err = Some(e);
-                break;
-            }
-        }
-    }
-    assert_eq!(err, Some(MultipartError::FieldNotAllowed));
+    assert_eq!(drive_rule_step(&swap_wire[pos..], swap_wire.len(), false, |s| dec.step_with_rules(s, &MultipartFieldRules::allowlist(&stack_rules))), Err(MultipartError::FieldNotAllowed));
 
     #[cfg(feature = "alloc")]
     {
         let mut dec2 = mp_dec(b"sess-bnd", MultipartConfig::new());
         let collected = dec2.collect_bounded_with_rules(&wire, 1024, &rules).unwrap();
-        assert_eq!(collected.len(), 3);
-        assert_eq!(collected[0].name_str(), Some("field_0"));
-        assert_eq!(collected[1].name_str(), Some("esc\"name"));
-        assert_eq!(collected[2].name_str(), Some("field_19"));
+        assert_eq!((collected.len(), collected[0].name_str(), collected[1].name_str(), collected[2].name_str()), (3, Some("field_0"), Some("esc\"name"), Some("field_19")));
     }
 
     // Soundness of miss-path invalidation when caller mutates a >8-rule slice in place to ADD a new rule at the exact same stack address.
-    let mut add_rules = [
-        FieldRule::new(b"r0"),
-        FieldRule::new(b"r1"),
-        FieldRule::new(b"r2"),
-        FieldRule::new(b"r3"),
-        FieldRule::new(b"r4"),
-        FieldRule::new(b"r5"),
-        FieldRule::new(b"r6"),
-        FieldRule::new(b"r7"),
-        FieldRule::new(b"r8"),
-        FieldRule::new(b"r9"),
-    ];
+    let mut add_rules = [b"r0".as_slice(), b"r1", b"r2", b"r3", b"r4", b"r5", b"r6", b"r7", b"r8", b"r9"].map(FieldRule::new);
     let add_wire = b"--ad\r\nContent-Disposition: form-data; name=\"r0\"\r\n\r\na\r\n--ad\r\nContent-Disposition: form-data; name=\"added_rule\"\r\n\r\nb\r\n--ad--\r\n";
     let mut dec_add = mp_dec(b"ad", MultipartConfig::new());
-    let mut pos_add = 0usize;
-    loop {
-        let r = MultipartFieldRules::allowlist(&add_rules);
-        match dec_add.step_with_rules(&add_wire[pos_add..], &r).unwrap() {
-            MultipartStep::PartEnd { consumed } => {
-                pos_add += consumed;
-                break;
-            }
-            MultipartStep::PartStart { consumed } | MultipartStep::Header { consumed, .. } | MultipartStep::HeadersEnd { consumed } | MultipartStep::Body { consumed, .. } => {
-                pos_add += consumed;
-            }
-            other => panic!("unexpected step: {other:?}"),
-        }
-    }
+    let (pos_add, _) = drive_rule_step(add_wire, add_wire.len(), true, |s| dec_add.step_with_rules(s, &MultipartFieldRules::allowlist(&add_rules))).unwrap();
     add_rules[9] = FieldRule::new(b"added_rule").with_max_body(1);
-    while pos_add < add_wire.len() {
-        let r = MultipartFieldRules::allowlist(&add_rules);
-        match dec_add.step_with_rules(&add_wire[pos_add..], &r).unwrap() {
-            MultipartStep::Done { .. } => break,
-            MultipartStep::PartStart { consumed } | MultipartStep::Header { consumed, .. } | MultipartStep::HeadersEnd { consumed } | MultipartStep::Body { consumed, .. } | MultipartStep::PartEnd { consumed } => {
-                pos_add += consumed;
-            }
-            other => panic!("unexpected step: {other:?}"),
-        }
-    }
+    drive_rule_step(&add_wire[pos_add..], add_wire.len(), false, |s| dec_add.step_with_rules(s, &MultipartFieldRules::allowlist(&add_rules))).unwrap();
     assert!(dec_add.is_done());
 }
 

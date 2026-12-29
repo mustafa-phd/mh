@@ -4,8 +4,25 @@ mod hash_util;
 #[path = "common/io_err.rs"]
 mod io_err;
 use hash_util::assert_hash_eq;
-use marbhttp_body::{Body, BodyFrame, Empty, Full, LengthLimitError, Limited, LimitedError, MapFrame, SizeHint, WithDeferredTrailers};
+use marbhttp_body::{Body, BodyFrame, Empty, Full, LengthLimitError, Limited, LimitedError, MapFrame, MergeTrailers, SizeHint, WithDeferredTrailers};
 type TrailerSlice<'a> = &'a [(&'a [u8], &'a [u8])];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TrlTag(u8);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PairTrl(u8, u8);
+impl MergeTrailers for TrlTag {
+    type Output = PairTrl;
+    fn merge_trailers(self, extra: Self) -> PairTrl {
+        PairTrl(self.0, extra.0)
+    }
+    fn from_extra(extra: Self) -> PairTrl {
+        PairTrl(0, extra.0)
+    }
+    fn into_output(self) -> Option<PairTrl> {
+        Some(PairTrl(self.0, 0))
+    }
+}
 
 struct ErrBody<D, E>(fn() -> E, core::marker::PhantomData<D>);
 impl<D, E> ErrBody<D, E> {
@@ -151,7 +168,7 @@ fn limited_latches_and_combinators_map_err_either_no_std() {
 
 #[test]
 fn no_std_combinators_with_trailers_iter_chain_fuse_inspect_dyn_and_accessors() {
-    use marbhttp_body::{BodyDataIter, BodyFrames, Chain, Fuse, InspectErr, InspectFrame, IterBody, MapErr, MergeTrailers, WithTrailers};
+    use marbhttp_body::{BodyDataIter, BodyFrames, Chain, Fuse, InspectErr, InspectFrame, IterBody, MapErr, WithTrailers};
 
     let trl_slice: TrailerSlice<'_> = &[(b"X-Sig", b"v1")];
     let mut wt: WithTrailers<Full<&'static [u8]>, TrailerSlice<'_>> = Full::new(b"hello".as_slice()).with_trailers(trl_slice);
@@ -164,22 +181,6 @@ fn no_std_combinators_with_trailers_iter_chain_fuse_inspect_dyn_and_accessors() 
     let mut wt_empty = Empty::<&'static [u8], ()>::new().with_trailers(trl_slice);
     assert!(!wt_empty.is_end_stream() && wt_empty.next_frame() == Ok(Some(BodyFrame::Trailers(trl_slice))) && wt_empty.is_end_stream() && wt_empty.next_frame() == Ok(None));
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    struct TrlTag(u8);
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    struct PairTrl(u8, u8);
-    impl MergeTrailers for TrlTag {
-        type Output = PairTrl;
-        fn merge_trailers(self, extra: Self) -> PairTrl {
-            PairTrl(self.0, extra.0)
-        }
-        fn from_extra(extra: Self) -> PairTrl {
-            PairTrl(0, extra.0)
-        }
-        fn into_output(self) -> Option<PairTrl> {
-            Some(PairTrl(self.0, 0))
-        }
-    }
     let mut merged = IterBody::new([Ok::<_, ()>(BodyFrame::Data(b"a".as_slice())), Ok(BodyFrame::Trailers(TrlTag(1)))].into_iter()).with_trailers(TrlTag(2));
     assert_eq!((merged.next_frame(), merged.next_frame(), merged.next_frame()), (Ok(Some(BodyFrame::Data(b"a".as_slice()))), Ok(Some(BodyFrame::Trailers(PairTrl(1, 2)))), Ok(None)));
 
@@ -614,7 +615,7 @@ fn std_read_body_stream_reader_channel_and_accessors() {
 
 #[test]
 fn with_deferred_trailers_streaming_no_std() {
-    use marbhttp_body::{IterBody, MergeTrailers};
+    use marbhttp_body::IterBody;
 
     // 1. Streaming single-pass digest over multiple data frames, emitted at EOF.
     let inner = Full::new(b"hello ".as_slice()).chain(Full::new(b"world".as_slice()));
@@ -656,33 +657,17 @@ fn with_deferred_trailers_streaming_no_std() {
     assert!(skipped.is_end_stream());
 
     // 4. Inner trailers are merged with deferred trailers via MergeTrailers without waiting for EOF.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    struct Tag(u8);
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    struct Pair(u8, u8);
-    impl MergeTrailers for Tag {
-        type Output = Pair;
-        fn merge_trailers(self, extra: Self) -> Pair {
-            Pair(self.0, extra.0)
-        }
-        fn from_extra(extra: Self) -> Pair {
-            Pair(0, extra.0)
-        }
-        fn into_output(self) -> Option<Pair> {
-            Some(Pair(self.0, 0))
-        }
-    }
-    let src = [Ok::<_, ()>(BodyFrame::Data(b"ab".as_slice())), Ok(BodyFrame::Trailers(Tag(7)))];
-    let mut merged = IterBody::new(src.into_iter()).with_deferred_trailers(0u8, |acc, d| *acc += d.len() as u8, |n| Some(Tag(n)));
+    let src = [Ok::<_, ()>(BodyFrame::Data(b"ab".as_slice())), Ok(BodyFrame::Trailers(TrlTag(7)))];
+    let mut merged = IterBody::new(src.into_iter()).with_deferred_trailers(0u8, |acc, d| *acc += d.len() as u8, |n| Some(TrlTag(n)));
     assert_eq!(merged.next_frame(), Ok(Some(BodyFrame::Data(b"ab".as_slice()))));
-    assert_eq!(merged.next_frame(), Ok(Some(BodyFrame::Trailers(Pair(7, 2)))));
+    assert_eq!(merged.next_frame(), Ok(Some(BodyFrame::Trailers(PairTrl(7, 2)))));
     assert_eq!(merged.next_frame(), Ok(None));
 
     // When finish returns None but inner yielded trailers, inner trailers pass through via into_output.
-    let src2 = [Ok::<_, ()>(BodyFrame::Data(b"ab".as_slice())), Ok(BodyFrame::Trailers(Tag(9)))];
-    let mut inner_only = IterBody::new(src2.into_iter()).with_deferred_trailers(0u8, |acc, d| *acc += d.len() as u8, |_| None::<Tag>);
+    let src2 = [Ok::<_, ()>(BodyFrame::Data(b"ab".as_slice())), Ok(BodyFrame::Trailers(TrlTag(9)))];
+    let mut inner_only = IterBody::new(src2.into_iter()).with_deferred_trailers(0u8, |acc, d| *acc += d.len() as u8, |_| None::<TrlTag>);
     assert_eq!(inner_only.next_frame(), Ok(Some(BodyFrame::Data(b"ab".as_slice()))));
-    assert_eq!(inner_only.next_frame(), Ok(Some(BodyFrame::Trailers(Pair(9, 0)))));
+    assert_eq!(inner_only.next_frame(), Ok(Some(BodyFrame::Trailers(PairTrl(9, 0)))));
     assert_eq!(inner_only.next_frame(), Ok(None));
 
     // 5. Inner error suppresses deferred trailers permanently.

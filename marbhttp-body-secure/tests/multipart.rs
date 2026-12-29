@@ -1,3 +1,9 @@
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
+#[cfg(feature = "alloc")]
+#[path = "../../marbhttp-body/tests/common/body_drain.rs"]
+mod body_drain;
 #[path = "../../marbhttp-body/tests/common/hash.rs"]
 mod hash_util;
 mod mp_common;
@@ -437,17 +443,10 @@ fn secure_multipart_body_builder_single_pass_validation_and_rollback() {
     use marbhttp_body_secure::multipart::SecureMultipartBodyBuilder;
     use marbhttp_body_secure::{Body, BodyFrame, Full, WithDeferredTrailers};
 
-    fn drain(mut b: impl Body<Data = Vec<u8>, Error = core::convert::Infallible>) -> Vec<u8> {
-        let mut out = Vec::new();
-        while let Some(frame) = b.next_frame().unwrap() {
-            if let BodyFrame::Data(d) = frame {
-                out.extend_from_slice(&d);
-            }
-        }
-        out
-    }
-
     let cfg = SecureMultipartConfig::new();
+    let mk_form = |c| SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"b", c).unwrap();
+    let mk_br = |c| SecureMultipartBodyBuilder::<core::convert::Infallible>::byteranges_with_config(b"b", c).unwrap();
+
     // Valid form-data + UTF-8 filename + extra headers round-trip.
     let body = SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"sec-bb", cfg)
         .unwrap()
@@ -457,34 +456,23 @@ fn secure_multipart_body_builder_single_pass_validation_and_rollback() {
         .unwrap()
         .build()
         .unwrap();
-    let wire = drain(body);
+    let wire = body_drain::drain_body_data(body).unwrap();
     let parts = sec_dec(b"sec-bb", cfg).collect_bounded(&wire, 256).unwrap();
     assert_eq!((parts.len(), parts[0].name_str(), parts[0].body.as_slice(), parts[1].filename_str(), parts[1].body.as_slice()), (2, Some("a"), b"one".as_slice(), Some("café.txt"), b"two".as_slice()));
 
-    // Error precedence and atomic rollback on synthesized header line limit, header count, total header bytes, and forbidden headers.
-    let tight_line = cfg.with_max_part_header_line(24);
-    assert_eq!(SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"b", tight_line).unwrap().field(b"a", b"1").err(), Some(MultipartError::HeaderLineTooLong));
-    assert_eq!(SecureMultipartBodyBuilder::<core::convert::Infallible>::byteranges_with_config(b"b", tight_line).unwrap().byterange_bytes(b"text/plain", 0, 1, 10, b"ab").err(), Some(MultipartError::HeaderLineTooLong));
-
-    let tight_count = cfg.with_max_part_headers(1);
-    assert_eq!(SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"b", tight_count).unwrap().file(b"f", b"a.txt", Some(b"text/plain"), b"x").err(), Some(MultipartError::TooManyHeaders));
-    assert_eq!(
-        SecureMultipartBodyBuilder::<core::convert::Infallible>::byteranges_with_config(b"b", tight_count).unwrap().byterange_stream(b"text/plain", 0, 1, 10, Full::new(b"ab")).err(),
-        Some(MultipartError::TooManyHeaders)
-    );
-
-    // Invalid range precedes budget checks on byteranges.
-    assert_eq!(SecureMultipartBodyBuilder::<core::convert::Infallible>::byteranges_with_config(b"b", tight_line).unwrap().byterange_bytes(b"text/plain", 5, 2, 10, b"").err(), Some(MultipartError::InvalidRange));
-
-    // Forbidden header / duplicate synthesized header rejection.
-    assert_eq!(
-        SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"b", cfg).unwrap().field_with_headers(b"a", b"1", [(b"X_Bad".as_slice(), b"1".as_slice())]).err(),
-        Some(MultipartError::ForbiddenHeader)
-    );
-    assert_eq!(
-        SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"b", cfg).unwrap().field_with_headers(b"a", b"1", [(b"Content-Disposition".as_slice(), b"form-data; name=\"a\"".as_slice())]).err(),
-        Some(MultipartError::InvalidField)
-    );
+    // Error precedence and atomic rollback on synthesized header line limit, header count, invalid range, and forbidden headers.
+    let (tight_line, tight_count) = (cfg.with_max_part_header_line(24), cfg.with_max_part_headers(1));
+    for (res, exp) in [
+        (mk_form(tight_line).field(b"a", b"1"), MultipartError::HeaderLineTooLong),
+        (mk_br(tight_line).byterange_bytes(b"text/plain", 0, 1, 10, b"ab"), MultipartError::HeaderLineTooLong),
+        (mk_form(tight_count).file(b"f", b"a.txt", Some(b"text/plain"), b"x"), MultipartError::TooManyHeaders),
+        (mk_br(tight_count).byterange_stream(b"text/plain", 0, 1, 10, Full::new(b"ab")), MultipartError::TooManyHeaders),
+        (mk_br(tight_line).byterange_bytes(b"text/plain", 5, 2, 10, b""), MultipartError::InvalidRange),
+        (mk_form(cfg).field_with_headers(b"a", b"1", [(b"X_Bad".as_slice(), b"1".as_slice())]), MultipartError::ForbiddenHeader),
+        (mk_form(cfg).field_with_headers(b"a", b"1", [(b"Content-Disposition".as_slice(), b"form-data; name=\"a\"".as_slice())]), MultipartError::InvalidField),
+    ] {
+        assert_eq!(res.err(), Some(exp));
+    }
 
     // Byterange bytes & stream round-trip.
     let br_body = SecureMultipartBodyBuilder::<core::convert::Infallible>::byteranges_with_config(b"sec-br", cfg)
@@ -495,15 +483,13 @@ fn secure_multipart_body_builder_single_pass_validation_and_rollback() {
         .unwrap()
         .build()
         .unwrap();
-    let br_wire = drain(br_body);
+    let br_wire = body_drain::drain_body_data(br_body).unwrap();
     let br_parts = sec_dec(b"sec-br", cfg).collect_bounded(&br_wire, 256).unwrap();
     assert_eq!((br_parts.len(), br_parts[0].body.as_slice(), br_parts[1].body.as_slice()), (2, b"abc".as_slice(), b"fg".as_slice()));
 
     // Verify `WithDeferredTrailers` is re-exported at the crate root of `marbhttp-body-secure`.
     let mut wrapped: WithDeferredTrailers<_, _, _, _> = Full::new(b"hello".as_slice()).with_deferred_trailers(0usize, |acc, d| *acc += d.len(), Some);
-    assert_eq!(wrapped.next_frame().unwrap(), Some(BodyFrame::Data(b"hello".as_slice())));
-    assert_eq!(wrapped.next_frame().unwrap(), Some(BodyFrame::Trailers(5usize)));
-    assert_eq!(wrapped.next_frame().unwrap(), None);
+    assert_eq!((wrapped.next_frame().unwrap(), wrapped.next_frame().unwrap(), wrapped.next_frame().unwrap()), (Some(BodyFrame::Data(b"hello".as_slice())), Some(BodyFrame::Trailers(5usize)), None));
 }
 
 #[test]
@@ -516,50 +502,42 @@ fn secure_multipart_encoder_enforces_write_body_boundary_and_all_7_budgets() {
     assert_eq!(bad_enc.write_body(b"payload", &mut sink), Err(MultipartError::InvalidBoundary));
     assert!(sink.as_slice().is_empty());
 
-    // 2. max_parts
+    // 2. max_parts (plus atomicity + reset)
     let (mut e, mut b) = (SecureMultipartEncoder::new(b"b", base.with_max_parts(1)).unwrap(), [0u8; 512]);
     let mut s = SliceSink::new(&mut b);
     e.start_form_part(b"p1", None, None, [], &mut s).unwrap();
     e.write_body(b"ok", &mut s).unwrap();
     let before = s.as_slice().len();
-    assert_eq!(e.start_form_part(b"p2", None, None, [], &mut s), Err(MultipartError::TooManyParts));
-    assert_eq!(s.as_slice().len(), before);
+    assert_eq!((e.start_form_part(b"p2", None, None, [], &mut s), s.as_slice().len()), (Err(MultipartError::TooManyParts), before));
     e.reset();
     e.start_form_part(b"p1", None, None, [], &mut s).unwrap();
 
-    // 3. max_part_headers
-    let (mut e, mut b) = (SecureMultipartEncoder::new(b"b", base.with_max_part_headers(1)).unwrap(), [0u8; 512]);
-    assert_eq!(e.start_form_part(b"f", Some(b"a.txt"), Some(b"text/plain"), [], &mut SliceSink::new(&mut b)), Err(MultipartError::TooManyHeaders));
-
-    // 4. max_part_header_line
-    let (mut e, mut b) = (SecureMultipartEncoder::new(b"b", base.with_max_part_header_line(20)).unwrap(), [0u8; 512]);
-    assert_eq!(e.start_form_part(b"a", None, None, [], &mut SliceSink::new(&mut b)), Err(MultipartError::HeaderLineTooLong));
-
-    // 5. max_header_bytes_per_part
-    let (mut e, mut b) = (SecureMultipartEncoder::new(b"b", base.with_max_header_bytes_per_part(40)).unwrap(), [0u8; 512]);
-    assert_eq!(e.start_form_part(b"a", None, Some(b"text/plain"), [], &mut SliceSink::new(&mut b)), Err(MultipartError::HeaderBytesTooLarge));
+    // 3-5. max_part_headers, max_part_header_line, max_header_bytes_per_part
+    for (cfg, name, fname, ct, exp) in [
+        (base.with_max_part_headers(1), b"f".as_slice(), Some(b"a.txt".as_slice()), Some(b"text/plain".as_slice()), MultipartError::TooManyHeaders),
+        (base.with_max_part_header_line(20), b"a", None, None, MultipartError::HeaderLineTooLong),
+        (base.with_max_header_bytes_per_part(40), b"a", None, Some(b"text/plain"), MultipartError::HeaderBytesTooLarge),
+    ] {
+        let mut e = SecureMultipartEncoder::new(b"b", cfg).unwrap();
+        assert_eq!(e.start_form_part(name, fname, ct, [], &mut SliceSink::new(&mut b)), Err(exp));
+    }
 
     // 6. max_total_header_bytes
-    let (mut e, mut b) = (SecureMultipartEncoder::new(b"b", base.with_max_total_header_bytes(60)).unwrap(), [0u8; 512]);
-    let mut s = SliceSink::new(&mut b);
+    let (mut e, mut s) = (SecureMultipartEncoder::new(b"b", base.with_max_total_header_bytes(60)).unwrap(), SliceSink::new(&mut b));
     e.start_form_part(b"a", None, None, [], &mut s).unwrap();
     let before = s.as_slice().len();
-    assert_eq!(e.start_form_part(b"b", None, None, [], &mut s), Err(MultipartError::HeaderBytesTooLarge));
-    assert_eq!(s.as_slice().len(), before);
+    assert_eq!((e.start_form_part(b"b", None, None, [], &mut s), s.as_slice().len()), (Err(MultipartError::HeaderBytesTooLarge), before));
 
-    // 7. max_part_body & max_total_body (plus atomicity + reset)
-    let (mut e, mut b) = (SecureMultipartEncoder::new(b"b", base.with_max_part_body(4).with_max_total_body(6)).unwrap(), [0u8; 512]);
-    let mut s = SliceSink::new(&mut b);
+    // 7. max_part_body & max_total_body (plus atomicity)
+    let (mut e, mut s) = (SecureMultipartEncoder::new(b"b", base.with_max_part_body(4).with_max_total_body(6)).unwrap(), SliceSink::new(&mut b));
     e.start_form_part(b"p1", None, None, [], &mut s).unwrap();
     e.write_body(b"123", &mut s).unwrap();
     let before = s.as_slice().len();
-    assert_eq!(e.write_body(b"45", &mut s), Err(MultipartError::PartBodyTooLarge));
-    assert_eq!(s.as_slice().len(), before);
+    assert_eq!((e.write_body(b"45", &mut s), s.as_slice().len()), (Err(MultipartError::PartBodyTooLarge), before));
     e.write_body(b"4", &mut s).unwrap();
     e.start_form_part(b"p2", None, None, [], &mut s).unwrap();
     let before2 = s.as_slice().len();
-    assert_eq!(e.write_body(b"567", &mut s), Err(MultipartError::TotalBodyTooLarge));
-    assert_eq!(s.as_slice().len(), before2);
+    assert_eq!((e.write_body(b"567", &mut s), s.as_slice().len()), (Err(MultipartError::TotalBodyTooLarge), before2));
     e.write_body(b"56", &mut s).unwrap();
     e.finish(&mut s).unwrap();
 }
@@ -568,36 +546,28 @@ fn secure_multipart_encoder_enforces_write_body_boundary_and_all_7_budgets() {
 #[test]
 fn secure_multipart_body_builder_enforces_part_and_total_body_budgets() {
     use marbhttp_body_secure::multipart::SecureMultipartBodyBuilder;
-    use marbhttp_body_secure::{Body, BodyFrame, Full, IterBody};
+    use marbhttp_body_secure::{BodyFrame, Full, IterBody};
 
     let cfg = SecureMultipartConfig::new().with_max_part_body(4).with_max_total_body(6);
+    let mk_form = || SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"b", cfg).unwrap();
+    let mk_br = || SecureMultipartBodyBuilder::<core::convert::Infallible>::byteranges_with_config(b"b", cfg).unwrap();
 
-    // In-memory field/file/byterange_bytes part and total body budgets.
-    assert_eq!(SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"b", cfg).unwrap().field(b"a", b"12345").err(), Some(MultipartError::PartBodyTooLarge));
-    assert_eq!(SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"b", cfg).unwrap().file(b"f", b"a.txt", None, b"12345").err(), Some(MultipartError::PartBodyTooLarge));
-    assert_eq!(SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"b", cfg).unwrap().field(b"a", b"1234").unwrap().field(b"b", b"567").err(), Some(MultipartError::TotalBodyTooLarge));
-    assert_eq!(SecureMultipartBodyBuilder::<core::convert::Infallible>::byteranges_with_config(b"b", cfg).unwrap().byterange_bytes(b"text/plain", 0, 4, 10, b"12345").err(), Some(MultipartError::PartBodyTooLarge));
-
-    // Streaming known-size part budgets (rejected eagerly at registration).
-    assert_eq!(SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"b", cfg).unwrap().stream_part(b"s", None, None, Full::new(b"12345")).err(), Some(MultipartError::PartBodyTooLarge));
-    assert_eq!(
-        SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"b", cfg).unwrap().field(b"a", b"1234").unwrap().stream_part(b"s", None, None, Full::new(b"567")).err(),
-        Some(MultipartError::TotalBodyTooLarge)
-    );
-    assert_eq!(
-        SecureMultipartBodyBuilder::<core::convert::Infallible>::byteranges_with_config(b"b", cfg).unwrap().byterange_stream(b"text/plain", 0, 4, 10, Full::new(b"12345")).err(),
-        Some(MultipartError::PartBodyTooLarge)
-    );
+    for (res, exp) in [
+        (mk_form().field(b"a", b"12345"), MultipartError::PartBodyTooLarge),
+        (mk_form().file(b"f", b"a.txt", None, b"12345"), MultipartError::PartBodyTooLarge),
+        (mk_form().field(b"a", b"1234").unwrap().field(b"b", b"567"), MultipartError::TotalBodyTooLarge),
+        (mk_br().byterange_bytes(b"text/plain", 0, 4, 10, b"12345"), MultipartError::PartBodyTooLarge),
+        (mk_form().stream_part(b"s", None, None, Full::new(b"12345")), MultipartError::PartBodyTooLarge),
+        (mk_form().field(b"a", b"1234").unwrap().stream_part(b"s", None, None, Full::new(b"567")), MultipartError::TotalBodyTooLarge),
+        (mk_br().byterange_stream(b"text/plain", 0, 4, 10, Full::new(b"12345")), MultipartError::PartBodyTooLarge),
+    ] {
+        assert_eq!(res.err(), Some(exp));
+    }
 
     // Unknown-size streaming part (no size_hint upper) is accepted up to exact total budget.
     let iter_ok = IterBody::new([Ok::<_, core::convert::Infallible>(BodyFrame::<Vec<u8>, ()>::Data(b"ab".to_vec())), Ok(BodyFrame::Data(b"cd".to_vec()))].into_iter());
-    let mut body = SecureMultipartBodyBuilder::<core::convert::Infallible>::with_config(b"b", cfg).unwrap().field(b"a", b"12").unwrap().stream_part(b"s", None, None, iter_ok).unwrap().build().unwrap();
-    let mut wire = Vec::new();
-    while let Some(frame) = body.next_frame().unwrap() {
-        if let BodyFrame::Data(d) = frame {
-            wire.extend_from_slice(&d);
-        }
-    }
+    let body = mk_form().field(b"a", b"12").unwrap().stream_part(b"s", None, None, iter_ok).unwrap().build().unwrap();
+    let wire = body_drain::drain_body_data(body).unwrap();
     let parts = sec_dec(b"b", cfg).collect_bounded(&wire, 64).unwrap();
     assert_eq!((parts.len(), parts[0].body.as_slice(), parts[1].body.as_slice()), (2, b"12".as_slice(), b"abcd".as_slice()));
 }

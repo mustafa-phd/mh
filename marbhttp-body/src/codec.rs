@@ -483,33 +483,34 @@ pub fn crc32_update(crc: u32, data: &[u8]) -> u32 {
     !c
 }
 
-static ADLER_W256: [u16; 256] = {
-    let mut w = [0u16; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        w[i] = (256 - i) as u16;
-        i += 1;
-    }
-    w
-};
+static ADLER_W32: [u32; 32] = [32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
 
-/// Updates a running RFC 1950 Adler-32 checksum (pass `1` initially) using auto-vectorized 256-byte weighted dot-product blocks.
+/// Updates a running RFC 1950 Adler-32 checksum (pass `1` initially) using auto-vectorized 32-byte column-sum blocks.
 #[inline]
 pub fn adler32_update(adler: u32, data: &[u8]) -> u32 {
     const MOD: u32 = 65521;
     let (mut s1, mut s2) = (adler & 0xFFFF, (adler >> 16) & 0xFFFF);
-    // 21 * 256 = 5376 <= 5552 (NMAX): s1 and s2 never overflow u32 before modulo.
-    for chunk in data.chunks(5376) {
-        let (sub_chunks, tail) = chunk.as_chunks::<256>();
-        for sub in sub_chunks {
-            let (mut sum_b, mut sum_w) = (0u32, 0u32);
-            for (&b, &w) in sub.iter().zip(&ADLER_W256) {
-                let bu = u32::from(b);
-                sum_b += bu;
-                sum_w += bu * u32::from(w);
+    // 128 * 32 = 4096 <= 5552 (NMAX): col_sum[j] <= 128 * 255 = 32640 (fits u16) and s1/s2 never overflow u32.
+    for chunk in data.chunks(4096) {
+        let (sub_chunks, tail) = chunk.as_chunks::<32>();
+        if !sub_chunks.is_empty() {
+            let mut col_sum = [0u16; 32];
+            let mut s2_blocks = 0u32;
+            for sub in sub_chunks {
+                s2_blocks = s2_blocks.wrapping_add(s1);
+                let mut sum_b = 0u16;
+                for (cs, &b) in col_sum.iter_mut().zip(sub) {
+                    let bu = u16::from(b);
+                    *cs += bu;
+                    sum_b += bu;
+                }
+                s1 = s1.wrapping_add(u32::from(sum_b));
             }
-            s2 = s2.wrapping_add(s1 << 8).wrapping_add(sum_w);
-            s1 = s1.wrapping_add(sum_b);
+            let mut sum_w = 0u32;
+            for (&cs, &w) in col_sum.iter().zip(&ADLER_W32) {
+                sum_w = sum_w.wrapping_add(u32::from(cs) * w);
+            }
+            s2 = s2.wrapping_add(s2_blocks << 5).wrapping_add(sum_w);
         }
         for &b in tail {
             s1 += u32::from(b);
@@ -2921,9 +2922,7 @@ mod deflate {
     fn weighted_bits(freqs: &[u32], lens: &[u8]) -> u64 {
         let mut total = 0u64;
         for (&f, &l) in freqs.iter().zip(lens) {
-            if f > 0 {
-                total += u64::from(f) * u64::from(l);
-            }
+            total += u64::from(f) * u64::from(l);
         }
         total
     }
@@ -3054,9 +3053,10 @@ mod deflate {
         head[h] = (pos + 1) as u16;
 
         let max_len = avail.min(MAX_MATCH);
+        let cur_s = &buf[pos..pos + max_len];
         let min_pos = pos.saturating_sub(WIN_SIZE);
         let mut steps = p.max_chain;
-        let (b0, b1, b2) = (buf[pos], buf[pos + 1], buf[pos + 2]);
+        let (b0, b1, b2) = (cur_s[0], cur_s[1], cur_s[2]);
         let (mut best_len, mut best_dist) = (0usize, 0usize);
 
         while cand > 0 && steps > 0 {
@@ -3064,10 +3064,10 @@ mod deflate {
             if cpos < min_pos || cpos >= pos {
                 break;
             }
-            if (best_len < MIN_MATCH || buf[cpos + best_len] == buf[pos + best_len]) && buf[cpos] == b0 && buf[cpos + 1] == b1 && buf[cpos + 2] == b2 {
+            let cand_s = &buf[cpos..cpos + max_len];
+            if (best_len < MIN_MATCH || cand_s[best_len] == cur_s[best_len]) && cand_s[0] == b0 && cand_s[1] == b1 && cand_s[2] == b2 {
                 let mut mlen = 3usize;
-                let (sa, sb) = (&buf[cpos + 3..cpos + max_len], &buf[pos + 3..pos + max_len]);
-                for (ca, cb) in sa.as_chunks::<8>().0.iter().zip(sb.as_chunks::<8>().0) {
+                for (ca, cb) in cand_s[3..].as_chunks::<8>().0.iter().zip(cur_s[3..].as_chunks::<8>().0) {
                     let diff = u64::from_le_bytes(*ca) ^ u64::from_le_bytes(*cb);
                     if diff != 0 {
                         mlen += (diff.trailing_zeros() >> 3) as usize;
@@ -3076,7 +3076,7 @@ mod deflate {
                     mlen += 8;
                 }
                 if mlen + 8 > max_len {
-                    while mlen < max_len && buf[cpos + mlen] == buf[pos + mlen] {
+                    while mlen < max_len && cand_s[mlen] == cur_s[mlen] {
                         mlen += 1;
                     }
                 }

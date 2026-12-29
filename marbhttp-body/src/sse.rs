@@ -669,23 +669,23 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
             self.data_inner_dyn::<false>(data, None, &mut f, &mut b, sink)
         }
     }
+    #[inline(always)]
+    fn write_checked_field<S: ByteSink + ?Sized>(&mut self, prefix: &'static [u8], value: &[u8], out: &mut S) -> Result<usize, SE> {
+        let line_len = prefix.len().saturating_add(value.len());
+        self.check_field_budget(line_len)?;
+        let n = self.write_single_dyn(prefix, value, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))?;
+        self.commit_field_budget(line_len);
+        Ok(n)
+    }
     #[doc = "Writes an `event: <type>\\n` line, rejecting CR, LF, and NUL injection."]
     #[inline(always)]
     pub fn event<S: ByteSink + ?Sized>(&mut self, event_type: &[u8], out: &mut S) -> Result<usize, SE> {
-        let line_len = 7usize.saturating_add(event_type.len());
-        self.check_field_budget(line_len)?;
-        let n = self.write_single_dyn(b"event: ", event_type, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))?;
-        self.commit_field_budget(line_len);
-        Ok(n)
+        self.write_checked_field(b"event: ", event_type, out)
     }
     #[doc = "Writes an `id: <id>\\n` line, rejecting CR, LF, and NUL injection."]
     #[inline(always)]
     pub fn id<S: ByteSink + ?Sized>(&mut self, id: &[u8], out: &mut S) -> Result<usize, SE> {
-        let line_len = 4usize.saturating_add(id.len());
-        self.check_field_budget(line_len)?;
-        let n = self.write_single_dyn(b"id: ", id, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))?;
-        self.commit_field_budget(line_len);
-        Ok(n)
+        self.write_checked_field(b"id: ", id, out)
     }
     #[inline(never)]
     fn retry_with_len_dyn(&mut self, millis: u64, n: usize, out: &mut dyn ByteSink) -> Result<usize, SE> {
@@ -713,29 +713,23 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
     #[doc = "Writes a `: <text>\\n` comment line, rejecting CR, LF, and NUL injection."]
     #[inline]
     pub fn comment<S: ByteSink + ?Sized>(&mut self, text: &[u8], out: &mut S) -> Result<usize, SE> {
+        if text.is_empty() {
+            return self.keep_alive(out);
+        }
         if let Some(c) = self.policy.limits() {
-            let line_len = if text.is_empty() { 1 } else { 2usize.saturating_add(text.len()) };
-            let comment_len = if text.is_empty() { 0 } else { 1usize.saturating_add(text.len()) };
+            let line_len = 2usize.saturating_add(text.len());
+            let comment_len = 1usize.saturating_add(text.len());
             let next_c = self.policy.counters_mut().map_or(comment_len, |(_, _, cb)| cb.saturating_add(comment_len));
             bail_if!(line_len > c.max_line_bytes, SE::LineTooLong);
             bail_if!(next_c > c.max_comment_bytes, SE::CommentTooLarge);
             self.check_stream_limit((line_len + 1) as u64)?;
-            let n = if text.is_empty() {
-                out.try_extend_from_slice(b":\n")?;
-                self.record(2)
-            } else {
-                self.write_single_dyn(b": ", text, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))?
-            };
+            let n = self.write_single_dyn(b": ", text, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))?;
             if let Some((_, _, cb)) = self.policy.counters_mut() {
                 *cb = next_c;
             }
             return Ok(n);
         }
-        if text.is_empty() {
-            self.keep_alive(out)
-        } else {
-            self.write_single_dyn(b": ", text, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
-        }
+        self.write_single_dyn(b": ", text, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
     }
     #[doc = "Writes a keep-alive ping comment (`:\\n`)."]
     #[inline]
