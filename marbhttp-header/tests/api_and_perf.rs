@@ -198,33 +198,40 @@ mod api_symmetry {
     }
     #[test]
     fn public_error_enums_implement_hash() {
+        use marbhttp_header as mh;
+        use marbhttp_header_secure as ms;
         fn assert_hash<T: core::hash::Hash>() {}
         assert_hash::<(
-            marbhttp_header::Error,
-            marbhttp_header::InvalidChunkSize,
-            marbhttp_header::range::RangeError,
-            marbhttp_header::cond::CondError,
-            marbhttp_header::uri::PathNormError,
-            marbhttp_header::span::Error,
-            marbhttp_header::span::diagnostic::SyntaxErrorKind,
-            marbhttp_header::span::diagnostic::SyntaxDiagnostic,
-            marbhttp_header::media::MediaError,
+            mh::Error,
+            mh::InvalidChunkSize,
+            mh::range::RangeError,
+            mh::cond::CondError,
+            mh::uri::PathNormError,
+            mh::span::Error,
+            mh::span::diagnostic::SyntaxErrorKind,
+            mh::span::diagnostic::SyntaxDiagnostic,
+            mh::media::MediaError,
         )>();
         assert_hash::<(
-            marbhttp_header_secure::SecureError,
-            marbhttp_header_secure::ParseError,
-            marbhttp_header_secure::SinkOverflow,
-            marbhttp_header_secure::auth::AuthError,
-            marbhttp_header_secure::binary_http::BinaryHttpError,
-            marbhttp_header_secure::binary_http::BodyTrackerError,
-            marbhttp_header_secure::binary_http::prefixed_int::PrefixedIntError,
-            marbhttp_header_secure::binary_http::StringCodecError,
-            marbhttp_header_secure::content_disposition::DispositionError,
-            marbhttp_header_secure::cookie::CookieError,
-            marbhttp_header_secure::cors::CorsError,
-            marbhttp_header_secure::forwarded::ForwardedError,
+            ms::SecureError,
+            ms::ParseError,
+            ms::SinkOverflow,
+            ms::auth::AuthError,
+            ms::binary_http::BinaryHttpError,
+            ms::binary_http::BodyTrackerError,
+            ms::binary_http::prefixed_int::PrefixedIntError,
+            ms::binary_http::StringCodecError,
         )>();
-        assert_hash::<(marbhttp_header_secure::Http1EncodeError, marbhttp_header_secure::huffman::HuffmanError, marbhttp_header_secure::sfv::SfvError, marbhttp_header_secure::uri::UriNormalizeError)>();
+        assert_hash::<(
+            ms::content_disposition::DispositionError,
+            ms::cookie::CookieError,
+            ms::cors::CorsError,
+            ms::forwarded::ForwardedError,
+            ms::Http1EncodeError,
+            ms::huffman::HuffmanError,
+            ms::sfv::SfvError,
+            ms::uri::UriNormalizeError,
+        )>();
     }
 }
 mod perf_guards {
@@ -534,29 +541,15 @@ mod perf_cliffs {
     use marbhttp_header::uri::{normalize_path, parse_target_bytes, HostKind, PathNormError, TargetForm};
     #[test]
     fn byte_ranges_bitwise_and_length_parity() {
-        for inp in [
-            b"bytes=0-0".as_slice(),
-            b"bytes=0-9",
-            b"bytes=-5",
-            b"bytes=5-",
-            b"bytes=0-1234",
-            b"bytes=0-12345678",
-            b"bytes=1-99999999",
-            b"bytes=12345-12345678",
-            b"bytes=0-1, 2-3",
-            b"bytes=0-1,2-3,4-5",
-            b"bytes=0-10, 20-30, 40-50, 60-70, 80-90, 100-110",
-            b"bytes=0-99,100-199,200-299,300-399,400-499,500-599,600-699,700-799,800-899",
-            b"bytes=0-10, 20-30, 40-50, 60-70, 80-90, 100-110, 120-130, -500, 999-",
-            b"bytes=0-12345678, 12345679-23456789, 30000000-40000000, -12345678, 50000000-",
-            b"bytes=10-5",
-            b"bytes=0-10, 20-15",
-            b"bytes=-",
-            b"bytes=0-1,",
-            b"bytes=0-1,  2-3",
-            b"bytes=abc-def",
-            b"bytes=",
-        ] {
+        for inp in concat!(
+            "bytes=0-0|bytes=0-9|bytes=-5|bytes=5-|bytes=0-1234|bytes=0-12345678|bytes=1-99999999|bytes=12345-12345678|bytes=0-1, 2-3|bytes=0-1,2-3,4-5|",
+            "bytes=0-10, 20-30, 40-50, 60-70, 80-90, 100-110|bytes=0-99,100-199,200-299,300-399,400-499,500-599,600-699,700-799,800-899|",
+            "bytes=0-10, 20-30, 40-50, 60-70, 80-90, 100-110, 120-130, -500, 999-|bytes=0-12345678, 12345679-23456789, 30000000-40000000, -12345678, 50000000-|",
+            "bytes=10-5|bytes=0-10, 20-15|bytes=-|bytes=0-1,|bytes=0-1,  2-3|bytes=abc-def|bytes="
+        )
+        .split('|')
+        {
+            let inp = inp.as_bytes();
             let (stream, mut out) = (parse_range_header(inp).and_then(|it| it.collect::<Result<Vec<_>, _>>()), [ByteRangeSpec::From(0); 16]);
             let fast = parse_byte_ranges_into(inp, &mut out).map(|n| out[..n].to_vec());
             assert_eq!(fast.is_ok(), stream.is_ok(), "ok mismatch for {:?}", core::str::from_utf8(inp));
@@ -569,19 +562,9 @@ mod perf_cliffs {
     #[test]
     fn normalize_path_dotdot_prefix_and_guards() {
         let prefix = "/".to_string() + &"segment/".repeat(16);
-        for path in [
-            format!("{prefix}a/../b"),
-            format!("{prefix}a/b/../../c"),
-            format!("{prefix}./a//b/../c/"),
-            format!("{prefix}a/.."),
-            format!("{prefix}a/%2e%2e/z"),
-            "/a/b/..".into(),
-            "/a/b/../..".into(),
-            "/a/..".into(),
-            "/a/../../b".into(),
-            "/..".into(),
-            "/a/b/c/../../../..".into(),
-        ] {
+        let prefixed = ["a/../b", "a/b/../../c", "./a//b/../c/", "a/..", "a/%2e%2e/z"].into_iter().map(|s| format!("{prefix}{s}"));
+        let bare = ["/a/b/..", "/a/b/../..", "/a/..", "/a/../../b", "/..", "/a/b/c/../../../.."].into_iter().map(String::from);
+        for path in prefixed.chain(bare) {
             let (mut out1, mut out2) = ([0u8; 512], [0u8; 512]);
             let (r1, r2) = (normalize_path(path.as_bytes(), &mut out1).map(|p| p.as_bytes().to_vec()), marbhttp_header_secure::uri::normalize_path_slice(path.as_bytes(), &mut out2).map(|p| p.to_vec()));
             assert_eq!(r1.is_ok(), r2.is_ok(), "mismatch on {path}");
@@ -867,19 +850,9 @@ mod perf_cliffs {
         let mut cfg_any = SecureConfig::default();
         cfg_any.allow_any_method = true;
         let cfg_strict = SecureConfig::default();
-        let cases: &[&[u8]] = &[
-            b"A / HTTP/1.1\r\nHost: example.com\r\n\r\n",
-            b"A /a HTTP/1.1\r\nHost: example.com\r\n\r\n",
-            b"AB / HTTP/1.1\r\nHost: example.com\r\n\r\n",
-            b"AB /x?k=1 HTTP/1.1\r\nHost: example.com\r\n\r\n",
-            b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n",
-            b"POST /x HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n",
-            b"PURGE /cache HTTP/1.1\r\nHost: example.com\r\n\r\n",
-            b" / HTTP/1.1\r\nHost: example.com\r\n\r\n",
-            b"   / HTTP/1.1\r\nHost: example.com\r\n\r\n",
-        ];
         let mut req = RequestN::<16>::default();
-        for &raw in cases {
+        for raw in "A / HTTP/1.1\r\nHost: example.com\r\n\r\n|A /a HTTP/1.1\r\nHost: example.com\r\n\r\n|AB / HTTP/1.1\r\nHost: example.com\r\n\r\n|AB /x?k=1 HTTP/1.1\r\nHost: example.com\r\n\r\n|GET / HTTP/1.1\r\nHost: example.com\r\n\r\n|POST /x HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n|PURGE /cache HTTP/1.1\r\nHost: example.com\r\n\r\n| / HTTP/1.1\r\nHost: example.com\r\n\r\n|   / HTTP/1.1\r\nHost: example.com\r\n\r\n".split('|') {
+            let raw = raw.as_bytes();
             let (r_sec, r_hdr) = (verify_http1_request_head(raw, &cfg_any), parse_request_secure(raw, &mut req, &cfg_any));
             assert_eq!(r_sec.is_ok(), r_hdr.is_ok(), "parity mismatch (allow_any_method=true) on {:?}", core::str::from_utf8(raw));
             if let (Ok(os), Ok(SecureStatus::Complete(oh))) = (r_sec, r_hdr) {
@@ -887,10 +860,10 @@ mod perf_cliffs {
             }
             assert_eq!(verify_http1_request_head(raw, &cfg_strict).is_ok(), parse_request_secure(raw, &mut req, &cfg_strict).is_ok(), "parity mismatch (allow_any_method=false) on {:?}", core::str::from_utf8(raw));
         }
-        let o1 = verify_http1_request_head(b"A / HTTP/1.1\r\nHost: example.com\r\n\r\n", &cfg_any).unwrap();
-        assert_eq!((o1.method.as_slice(b"A / HTTP/1.1\r\nHost: example.com\r\n\r\n"), o1.path.as_slice(b"A / HTTP/1.1\r\nHost: example.com\r\n\r\n")), (b"A".as_slice(), b"/".as_slice()));
-        let o2 = verify_http1_request_head(b"AB / HTTP/1.1\r\nHost: example.com\r\n\r\n", &cfg_any).unwrap();
-        assert_eq!((o2.method.as_slice(b"AB / HTTP/1.1\r\nHost: example.com\r\n\r\n"), o2.path.as_slice(b"AB / HTTP/1.1\r\nHost: example.com\r\n\r\n")), (b"AB".as_slice(), b"/".as_slice()));
+        for (raw, m) in [(b"A / HTTP/1.1\r\nHost: example.com\r\n\r\n".as_slice(), b"A".as_slice()), (b"AB / HTTP/1.1\r\nHost: example.com\r\n\r\n", b"AB")] {
+            let o = verify_http1_request_head(raw, &cfg_any).unwrap();
+            assert_eq!((o.method.as_slice(raw), o.path.as_slice(raw)), (m, b"/".as_slice()));
+        }
     }
     #[test]
     fn range_5_to_8_digit_fast_path() {
@@ -1088,27 +1061,8 @@ mod perf_cliffs {
             assert_eq!(PathNormError::from(src), dst);
         }
         // Delegation parity with marbhttp-header-secure
-        for name in [
-            b"connection".as_slice(),
-            b"Keep-Alive",
-            b"Proxy-Authenticate",
-            b"Proxy-Authorization",
-            b"Proxy-Connection",
-            b"TE",
-            b"Trailer",
-            b"Transfer-Encoding",
-            b"Upgrade",
-            b"Forwarded",
-            b"X-Forwarded-For",
-            b"X-Forwarded-Host",
-            b"X-Forwarded-Proto",
-            b"X-Real-IP",
-            b"True-Client-IP",
-            b"CF-Connecting-IP",
-            b"Content-Type",
-            b"Host",
-            b"X-Custom",
-        ] {
+        for name in "connection|Keep-Alive|Proxy-Authenticate|Proxy-Authorization|Proxy-Connection|TE|Trailer|Transfer-Encoding|Upgrade|Forwarded|X-Forwarded-For|X-Forwarded-Host|X-Forwarded-Proto|X-Real-IP|True-Client-IP|CF-Connecting-IP|Content-Type|Host|X-Custom".split('|') {
+            let name = name.as_bytes();
             assert_eq!(marbhttp_header::is_hop_by_hop_header(name), marbhttp_header_secure::is_hop_by_hop_header(name), "hop-by-hop mismatch for {name:?}");
             assert_eq!(marbhttp_header::is_protected_forwarding_header(name), marbhttp_header_secure::is_protected_forwarding_header(name), "protected-forwarding mismatch for {name:?}");
         }
@@ -1136,20 +1090,15 @@ mod wave_46a_header_tests {
         );
 
         // Direct encoding / Display parity for MediaType, EntityTag, CacheControl, ContentEncoding
-        let check_fmt = |encode: fn(&mut SliceSink<'_>) -> usize, disp: String, expected: &str| {
+        fn check_fmt<T: core::fmt::Display>(v: T, enc: impl FnOnce(&T, &mut SliceSink<'_>) -> usize, expected: &str) {
             let mut buf = [0u8; 128];
-            let n = encode(&mut SliceSink::new(&mut buf));
-            assert_eq!(&buf[..n], expected.as_bytes());
-            assert_eq!(disp, expected);
-        };
-        check_fmt(|s| MediaType::APPLICATION_JSON.encode(s).unwrap(), MediaType::APPLICATION_JSON.to_string(), "application/json");
-        check_fmt(|s| EntityTag::parse(br#"W/"v42-etag""#).unwrap().encode(s).unwrap(), EntityTag::parse(br#"W/"v42-etag""#).unwrap().to_string(), r#"W/"v42-etag""#);
-        check_fmt(
-            |s| CacheControl::parse(b"public, max-age=300, stale-while-revalidate=60").unwrap().encode(s).unwrap(),
-            CacheControl::parse(b"public, max-age=300, stale-while-revalidate=60").unwrap().to_string(),
-            "public, max-age=300, stale-while-revalidate=60",
-        );
-        check_fmt(|s| ContentEncoding::parse(b"gzip, br").unwrap().encode(s).unwrap(), ContentEncoding::parse(b"gzip, br").unwrap().to_string(), "gzip, br");
+            let n = enc(&v, &mut SliceSink::new(&mut buf));
+            assert_eq!((&buf[..n], v.to_string().as_str()), (expected.as_bytes(), expected));
+        }
+        check_fmt(MediaType::APPLICATION_JSON, |v, s| v.encode(s).unwrap(), "application/json");
+        check_fmt(EntityTag::parse(br#"W/"v42-etag""#).unwrap(), |v, s| v.encode(s).unwrap(), r#"W/"v42-etag""#);
+        check_fmt(CacheControl::parse(b"public, max-age=300, stale-while-revalidate=60").unwrap(), |v, s| v.encode(s).unwrap(), "public, max-age=300, stale-while-revalidate=60");
+        check_fmt(ContentEncoding::parse(b"gzip, br").unwrap(), |v, s| v.encode(s).unwrap(), "gzip, br");
     }
 
     #[test]
@@ -1181,16 +1130,9 @@ mod wave_46a_header_tests {
         assert_eq!(super::with_sink::<64, _>(|s| marbhttp_header::range::IfRange::EntityTag(b"\"v1\"").encode(s)), (Ok(4), b"\"v1\"".to_vec()));
 
         // Percent-encoded origin URIs across 8..=64B (both with '?' before and after '%20')
-        for raw in [
-            b"/a%20b?x=1".as_slice(),
-            b"/hello?q=a%20b",
-            b"/0123456789abcdef/path%2Fseg?k=v",
-            b"/0123456789abcdef?k=val%20encoded",
-            b"/0123456789abcdef/0123456789abcdef/seg%201?q=2",
-            b"/0123456789abcdef/0123456789abcdef?q=val%2012345",
-        ] {
-            let t = parse_target_bytes(raw).expect("valid percent-encoded origin URI");
-            assert!(t.path_and_query.unwrap().query.is_some());
+        for raw in "/a%20b?x=1|/hello?q=a%20b|/0123456789abcdef/path%2Fseg?k=v|/0123456789abcdef?k=val%20encoded|/0123456789abcdef/0123456789abcdef/seg%201?q=2|/0123456789abcdef/0123456789abcdef?q=val%2012345".split('|')
+        {
+            assert!(parse_target_bytes(raw.as_bytes()).expect("valid percent-encoded origin URI").path_and_query.unwrap().query.is_some());
         }
 
         // ByteRangeIter fast path parity with parse_byte_ranges_into

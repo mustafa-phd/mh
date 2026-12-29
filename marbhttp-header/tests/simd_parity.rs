@@ -103,17 +103,18 @@ fn build_response_corpus() -> Vec<Vec<u8>> {
 type LazyIndexTriple = (Option<span::Span>, Option<span::Span>, Option<span::Span>);
 
 #[derive(Debug, PartialEq, Eq)]
-struct ReqSnapshot {
+struct CommonSnapshot<S> {
     compat: Result<CompatStatus<usize>, marbhttp_header::Error>,
     compat_hdrs: Vec<(Vec<u8>, Vec<u8>)>,
     span_fast: Result<usize, span::Error>,
     span_count: usize,
-    sec: Result<SecureStatus, span::SecureError>,
-    sec_resume_full: Result<SecureStatus, span::SecureError>,
-    sec_resume_split: Result<SecureStatus, span::SecureError>,
-    lazy_host: Result<(usize, Option<span::Span>), span::Error>,
-    lazy_index: Result<LazyIndexTriple, span::Error>,
+    sec: Result<S, span::SecureError>,
+    sec_resume_full: Result<S, span::SecureError>,
+    sec_resume_split: Result<S, span::SecureError>,
 }
+
+type ReqSnapshot = (CommonSnapshot<SecureStatus>, Result<(usize, Option<span::Span>), span::Error>, Result<LazyIndexTriple, span::Error>);
+type RespSnapshot = CommonSnapshot<SecureResponseStatus>;
 
 fn resume_split<T, E>(raw: &[u8], is_partial: fn(&T) -> bool, mut step: impl FnMut(&[u8]) -> Result<T, E>) -> Result<T, E> {
     match step(&raw[..raw.len() / 2]) {
@@ -127,29 +128,23 @@ fn eval_req(raw: &[u8], cfg: &SecureConfig) -> ReqSnapshot {
     let mut compat_req = Request::new(&mut compat_buf);
     let compat = compat_req.parse(raw);
     let compat_hdrs = if compat.is_ok() { compat_req.headers.iter().map(|h| (h.name.as_bytes().to_vec(), h.value.to_vec())).collect() } else { Vec::new() };
-    let (mut r1, mut r2, mut r3, mut r4) = (RequestN::<80>::default(), RequestN::<80>::default(), RequestN::<80>::default(), RequestN::<80>::default());
+    let (mut r1, mut r2, mut r3, mut r4, mut cur4) = (RequestN::<80>::default(), RequestN::<80>::default(), RequestN::<80>::default(), RequestN::<80>::default(), ParseCursor::new());
     let span_fast = span::parse_request(raw, &mut r1);
-    let sec = span::parse_request_secure(raw, &mut r2, cfg);
-    let sec_resume_full = span::parse_request_secure_resume(raw, &mut r3, &mut ParseCursor::new(), cfg);
-    let mut cur4 = ParseCursor::new();
-    let sec_resume_split = resume_split(raw, |s| matches!(s, SecureStatus::Partial), |b| span::parse_request_secure_resume(b, &mut r4, &mut cur4, cfg));
+    let common = CommonSnapshot {
+        compat,
+        compat_hdrs,
+        span_fast,
+        span_count: r1.count,
+        sec: span::parse_request_secure(raw, &mut r2, cfg),
+        sec_resume_full: span::parse_request_secure_resume(raw, &mut r3, &mut ParseCursor::new(), cfg),
+        sec_resume_split: resume_split(raw, |s| matches!(s, SecureStatus::Partial), |b| span::parse_request_secure_resume(b, &mut r4, &mut cur4, cfg)),
+    };
     let lazy_host = lazy::parse_head(raw).map(|(h, n)| (n, lazy::get_header(raw, &h, b"host")));
     let lazy_index = lazy::parse_head(raw).map(|(h, _)| {
         let (idx, hdrs) = (lazy::build_header_index(raw, &h), r1.headers_slice());
         (idx.get_span(KnownHeader::Host, raw, hdrs), idx.get_span(KnownHeader::ContentLength, raw, hdrs), idx.get_span(KnownHeader::ContentType, raw, hdrs))
     });
-    ReqSnapshot { compat, compat_hdrs, span_fast, span_count: r1.count, sec, sec_resume_full, sec_resume_split, lazy_host, lazy_index }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct RespSnapshot {
-    compat: Result<CompatStatus<usize>, marbhttp_header::Error>,
-    compat_hdrs: Vec<(Vec<u8>, Vec<u8>)>,
-    span_fast: Result<usize, span::Error>,
-    span_count: usize,
-    sec: Result<SecureResponseStatus, span::SecureError>,
-    sec_resume_full: Result<SecureResponseStatus, span::SecureError>,
-    sec_resume_split: Result<SecureResponseStatus, span::SecureError>,
+    (common, lazy_host, lazy_index)
 }
 
 fn eval_resp(raw: &[u8], cfg: &SecureConfig) -> RespSnapshot {
@@ -157,29 +152,28 @@ fn eval_resp(raw: &[u8], cfg: &SecureConfig) -> RespSnapshot {
     let mut compat_resp = Response::new(&mut compat_buf);
     let compat = compat_resp.parse(raw);
     let compat_hdrs = if compat.is_ok() { compat_resp.headers.iter().map(|h| (h.name.as_bytes().to_vec(), h.value.to_vec())).collect() } else { Vec::new() };
-    let (mut r1, mut r2, mut r3, mut r4) = (ResponseN::<80>::default(), ResponseN::<80>::default(), ResponseN::<80>::default(), ResponseN::<80>::default());
+    let (mut r1, mut r2, mut r3, mut r4, mut cur4) = (ResponseN::<80>::default(), ResponseN::<80>::default(), ResponseN::<80>::default(), ResponseN::<80>::default(), ParseCursor::new());
     let span_fast = span::parse_response(raw, &mut r1);
-    let sec = span::parse_response_secure(raw, &mut r2, cfg);
-    let sec_resume_full = span::parse_response_secure_resume(raw, &mut r3, &mut ParseCursor::new(), cfg);
-    let mut cur4 = ParseCursor::new();
-    let sec_resume_split = resume_split(raw, |s| matches!(s, SecureResponseStatus::Partial), |b| span::parse_response_secure_resume(b, &mut r4, &mut cur4, cfg));
-    RespSnapshot { compat, compat_hdrs, span_fast, span_count: r1.count, sec, sec_resume_full, sec_resume_split }
+    CommonSnapshot {
+        compat,
+        compat_hdrs,
+        span_fast,
+        span_count: r1.count,
+        sec: span::parse_response_secure(raw, &mut r2, cfg),
+        sec_resume_full: span::parse_response_secure_resume(raw, &mut r3, &mut ParseCursor::new(), cfg),
+        sec_resume_split: resume_split(raw, |s| matches!(s, SecureResponseStatus::Partial), |b| span::parse_response_secure_resume(b, &mut r4, &mut cur4, cfg)),
+    }
 }
 
 #[test]
 fn simd_tier_differential_parity_all_apis() {
-    let reqs = build_request_corpus();
-    let resps = build_response_corpus();
-    let cfg = SecureConfig::default().with_max_headers(80);
-
+    let (reqs, resps, cfg) = (build_request_corpus(), build_response_corpus(), SecureConfig::default().with_max_headers(80));
     let (base_reqs, base_resps): (Vec<ReqSnapshot>, Vec<RespSnapshot>) = eval_base(|| (reqs.iter().map(|r| eval_req(r, &cfg)).collect(), resps.iter().map(|r| eval_resp(r, &cfg)).collect()));
-    for (i, r) in base_reqs.iter().enumerate() {
-        assert_eq!(r.sec, r.sec_resume_full, "req sec vs resume_full mismatch at idx={i}");
-        assert_eq!(r.sec, r.sec_resume_split, "req sec vs resume_split mismatch at idx={i}");
+    for (i, (r, _, _)) in base_reqs.iter().enumerate() {
+        assert_eq!((&r.sec, &r.sec), (&r.sec_resume_full, &r.sec_resume_split), "req sec resume mismatch at idx={i}");
     }
     for (i, r) in base_resps.iter().enumerate() {
-        assert_eq!(r.sec, r.sec_resume_full, "resp sec vs resume_full mismatch at idx={i}");
-        assert_eq!(r.sec, r.sec_resume_split, "resp sec vs resume_split mismatch at idx={i}");
+        assert_eq!((&r.sec, &r.sec), (&r.sec_resume_full, &r.sec_resume_split), "resp sec resume mismatch at idx={i}");
     }
     check_all_tiers(&(base_reqs, base_resps), "req/resp", || (reqs.iter().map(|r| eval_req(r, &cfg)).collect(), resps.iter().map(|r| eval_resp(r, &cfg)).collect()));
 }
@@ -202,23 +196,9 @@ fn simd_tier_parity_uri_and_range_boundaries() {
         }
     }
 
-    let ranges: &[&[u8]] = &[
-        b"bytes=0-499",
-        b"bytes=0-12345678901",
-        b"bytes=0-123456789012",
-        b"bytes=0-12345678901234567",
-        b"bytes=0-12345678901234567890123",
-        b"bytes=0-123456789012345678901234",
-        b"bytes=0-9, 10-19, 20-29, 30-39, 40-49",
-        b"bytes=-500",
-        b"bytes=100-",
-        b"bytes=99999999999999999999-100",
-    ];
-
+    let ranges = "bytes=0-499|bytes=0-12345678901|bytes=0-123456789012|bytes=0-12345678901234567|bytes=0-12345678901234567890123|bytes=0-123456789012345678901234|bytes=0-9, 10-19, 20-29, 30-39, 40-49|bytes=-500|bytes=100-|bytes=99999999999999999999-100";
     let eval_ur = || {
-        let ts: Vec<_> = targets.iter().map(|t| uri::parse_target_bytes(t)).collect();
-        let rs: Vec<_> = ranges.iter().map(|r| range::parse_range_header(r).and_then(|it| it.collect::<Result<Vec<_>, _>>())).collect();
-        (ts, rs)
+        (targets.iter().map(|t| uri::parse_target_bytes(t)).collect::<Vec<_>>(), ranges.split('|').map(|r| range::parse_range_header(r.as_bytes()).and_then(|it| it.collect::<Result<Vec<_>, _>>())).collect::<Vec<_>>())
     };
     let base = eval_base(eval_ur);
     check_all_tiers(&base, "uri/range", eval_ur);
@@ -274,15 +254,7 @@ Connection: keep-alive\r\n\r\n";
     let percent_uris: &[&[u8]] =
         &[b"/a%20b?x=1", b"/hello?q=a%20b", b"/0123456789abcdef/path%2Fseg?k=v", b"/0123456789abcdef?k=val%20encoded&y=2", b"/0123456789abcdef0123456789abcdef%20tail?z=1", b"/bad%ZZescape", b"/bad%2"];
 
-    let range_inputs: &[&[u8]] = &[
-        b"bytes=0-499",
-        b"bytes=0-0, 1-1, 2-2, 3-3, 4-4, 5-5",
-        b"bytes=0-99, 200-299, 400-499, 600-699, 800-899",
-        b"bytes=100000000000000000-200000000000000000, -512, 999-",
-        b"bytes=500-100",
-        b"bytes=0-1, bad",
-        b"items=0-10",
-    ];
+    let range_inputs = "bytes=0-499|bytes=0-0, 1-1, 2-2, 3-3, 4-4, 5-5|bytes=0-99, 200-299, 400-499, 600-699, 800-899|bytes=100000000000000000-200000000000000000, -512, 999-|bytes=500-100|bytes=0-1, bad|items=0-10";
 
     let eval_suite = || {
         // 1. Standalone header-block parsing (short 16..=64B fast path + long) + full request parsing
@@ -302,10 +274,10 @@ Connection: keep-alive\r\n\r\n";
 
         // 2. Byte-range parsing via both parse_byte_ranges_into (x86 AVX2/SSE2 fast path) and iterator
         let range_into: Vec<_> = range_inputs
-            .iter()
+            .split('|')
             .map(|r| {
                 let mut out = [range::ByteRangeSpec::From(0); 8];
-                range::parse_byte_ranges_into(r, &mut out).map(|n| out[..n].to_vec())
+                range::parse_byte_ranges_into(r.as_bytes(), &mut out).map(|n| out[..n].to_vec())
             })
             .collect();
 
@@ -527,12 +499,10 @@ fn simd_tier_parity_compat_short_error_restoration() {
         };
         let mut results = Vec::new();
         for &raw in req_cases {
-            let mut hs = [EMPTY_HEADER; 2];
+            let (mut hs, mut uninit, mut req_u) = ([EMPTY_HEADER; 2], [const { core::mem::MaybeUninit::uninit() }; 2], Request::new(&mut []));
             let mut req = Request::new(&mut hs);
             let r = req.parse(raw);
             check_slots(&r, req.headers, "req", raw);
-            let mut uninit = [const { core::mem::MaybeUninit::uninit() }; 2];
-            let mut req_u = Request::new(&mut []);
             assert_eq!(r, req_u.parse_with_uninit_headers(raw, &mut uninit));
             results.push(r);
         }
@@ -566,41 +536,29 @@ fn simd_tier_parity_lazy_batch_iter_and_folded_tiers() {
     }
     multi.extend_from_slice(b"\r\n");
 
-    let fold_small_no = b"GET / HTTP/1.1\r\nA: 1\r\n\r\n";
-    let fold_small_yes = b"GET / HTTP/1.1\r\nA: 1\r\n 2\r\n\r\n";
-    let fold_mid_no = b"GET / HTTP/1.1\r\nHost: ex.com\r\nA: 1234\r\n\r\n";
-    let fold_mid_yes = b"GET / HTTP/1.1\r\nHost: ex.com\r\n\tcont\r\n\r\n";
-    let fold_big_yes = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Long-Header: 0123456789abcdef\r\n folded\r\n\r\n";
+    let fold_cases: &[&[u8]] = &[
+        b"GET / HTTP/1.1\r\nA: 1\r\n\r\n",
+        b"GET / HTTP/1.1\r\nA: 1\r\n 2\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: ex.com\r\nA: 1234\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: ex.com\r\n\tcont\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Long-Header: 0123456789abcdef\r\n folded\r\n\r\n",
+    ];
 
     let eval_lazy = || {
         let (head, _) = lazy::parse_head(&multi).unwrap();
         let iter = lazy::get_all(&multi, &head, b"x-item");
         let cloned = iter.clone();
-        let mut by_next = Vec::new();
         let mut it = iter;
-        for sp in it.by_ref() {
-            by_next.push(sp.as_slice(&multi).to_vec());
-        }
-        assert_eq!(it.next(), None);
+        let by_next: Vec<Vec<u8>> = it.by_ref().map(|sp| sp.as_slice(&multi).to_vec()).collect();
         let by_fold = cloned.fold(Vec::new(), |mut acc, sp| {
             acc.push(sp.as_slice(&multi).to_vec());
             acc
         });
-        assert_eq!(by_next, by_fold);
-        assert_eq!(by_next.len(), 12);
-
+        assert_eq!((it.next(), by_next.len(), &by_next), (None, 12, &by_fold));
         for bad in [b"a:b".as_slice(), b"a\rb", b"a\nb"] {
-            assert_eq!(lazy::get_header(&multi, &head, bad), None);
-            assert_eq!(lazy::get_all(&multi, &head, bad).count(), 0);
+            assert_eq!((lazy::get_header(&multi, &head, bad), lazy::get_all(&multi, &head, bad).count()), (None, 0));
         }
-
-        let folds = [fold_small_no.as_slice(), fold_small_yes, fold_mid_no, fold_mid_yes, fold_big_yes]
-            .into_iter()
-            .map(|raw| {
-                let (h, _) = lazy::parse_head(raw).unwrap();
-                lazy::has_folded_line(raw, &h)
-            })
-            .collect::<Vec<_>>();
+        let folds = fold_cases.iter().map(|&raw| lazy::has_folded_line(raw, &lazy::parse_head(raw).unwrap().0)).collect::<Vec<_>>();
         (by_next, folds)
     };
     let base = eval_base(eval_lazy);

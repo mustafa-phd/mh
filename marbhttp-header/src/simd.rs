@@ -2445,6 +2445,15 @@ cfg_tier!(avx2 macro_rules! blank_search_avx2_body { ($buf:expr, $hs:expr, $tot:
         if _mm256_testz_si256(hit, hit) == 0 { break; }
         bp += 256;
     }
+    if bp + 128 <= $tot {
+        let m0 = _mm256_min_epu8(_mm256_min_epu8(pair_score!(bp), pair_score!(bp + 32)), _mm256_min_epu8(pair_score!(bp + 64), pair_score!(bp + 96)));
+        let hit = _mm256_subs_epu8(v23, m0);
+        if _mm256_testz_si256(hit, hit) != 0 { bp += 128; }
+    }
+    if bp + 64 <= $tot {
+        let hit = _mm256_subs_epu8(v23, _mm256_min_epu8(pair_score!(bp), pair_score!(bp + 32)));
+        if _mm256_testz_si256(hit, hit) != 0 { bp += 64; }
+    }
     'bs: { avx2_scan_128!(ptr, bp, $tot, |o| avx2_blank_hit32!(ptr, lf, v14, o), |base, m| { let mut m = m; while m != 0 { let at = base + m.trailing_zeros() as usize; avx2_blank_check!(ptr, $tot, at, |e, c| { found = Some((e, c)); break 'bs; }); m &= m - 1; } }, |sb| if *ptr.add(sb - 1) == b'\n' { avx2_blank_check!(ptr, $tot, sb, |e, c| { found = Some((e, c)); break 'bs; }); }); }
     found
 }}; });
@@ -3128,24 +3137,37 @@ fn extract_value_span(buf: &[u8], v0: usize, he: usize) -> (Span, usize) {
         let tot = buf.len();
         if tot >= 16 && he <= tot && v0 < he {
             let ptr = buf.as_ptr();
-            // SAFETY: `v0 < he <= tot` so `v0` and `vs` (when `< he`) are in-bounds.
-            let vs = v0 + usize::from(unsafe { *ptr.add(v0) } == b' ');
-            if vs < he && unsafe { *ptr.add(vs) } > b' ' {
-                let m = {
-                    #[cfg(all(target_feature = "avx2", not(feature = "simd-tier-override")))]
-                    if tot >= 32 {
-                        // SAFETY: AVX2 is enabled at compile time, `tot >= 32`, and `vs < he <= tot`.
-                        unsafe {
-                            let (at, cr, lf) = (vs.min(tot - 32), _mm256_set1_epi8(13), _mm256_set1_epi8(10));
-                            let d = _mm256_loadu_si256(ptr.add(at).cast());
-                            (_mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(d, cr), _mm256_cmpeq_epi8(d, lf))) as u32) >> (vs - at)
-                        }
+            #[cfg(all(target_feature = "avx2", not(feature = "simd-tier-override")))]
+            if tot >= 32 {
+                // SAFETY: AVX2 is enabled at compile time, `tot >= 32`, and `v0 < he <= tot`.
+                unsafe {
+                    let (cr, lf) = (_mm256_set1_epi8(13), _mm256_set1_epi8(10));
+                    let m = if v0 + 32 <= tot {
+                        let d = _mm256_loadu_si256(ptr.add(v0).cast());
+                        _mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(d, cr), _mm256_cmpeq_epi8(d, lf))) as u32
                     } else {
-                        0
+                        let at = tot - 32;
+                        let d = _mm256_loadu_si256(ptr.add(at).cast());
+                        (_mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(d, cr), _mm256_cmpeq_epi8(d, lf))) as u32) >> (v0 - at)
+                    };
+                    let vs_off = usize::from(*ptr.add(v0) == b' ');
+                    if m != 0 {
+                        let rel_le = m.trailing_zeros() as usize;
+                        let vs = v0 + vs_off;
+                        let le = v0 + rel_le;
+                        if rel_le > vs_off && le <= he && *ptr.add(vs) > b' ' && *ptr.add(le - 1) > b' ' {
+                            return (Span { off: vs as u32, len: (rel_le - vs_off) as u32 }, le);
+                        }
                     }
-                    #[cfg(not(all(target_feature = "avx2", not(feature = "simd-tier-override"))))]
+                }
+            }
+            #[cfg(not(all(target_feature = "avx2", not(feature = "simd-tier-override"))))]
+            {
+                // SAFETY: `v0 < he <= tot` so `v0` and `vs` (when `< he`) are in-bounds.
+                let vs = v0 + usize::from(unsafe { *ptr.add(v0) } == b' ');
+                if vs < he && unsafe { *ptr.add(vs) } > b' ' {
                     // SAFETY: SSE2 is baseline on x86_64 and `tot >= 16`.
-                    unsafe {
+                    let m = unsafe {
                         let (at, cr, lf) = (vs.min(tot - 16), _mm_set1_epi8(13), _mm_set1_epi8(10));
                         let d = load16_sse2(buf, at);
                         let m0 = (_mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(d, cr), _mm_cmpeq_epi8(d, lf))) as u32) >> (vs - at);
@@ -3157,13 +3179,13 @@ fn extract_value_span(buf: &[u8], v0: usize, he: usize) -> (Span, usize) {
                         } else {
                             0
                         }
-                    }
-                };
-                if m != 0 {
-                    let le = (vs + m.trailing_zeros() as usize).min(he);
-                    // SAFETY: `vs < le <= he <= tot`.
-                    if le > vs && unsafe { *ptr.add(le - 1) } > b' ' {
-                        return (Span { off: vs as u32, len: (le - vs) as u32 }, le);
+                    };
+                    if m != 0 {
+                        let le = (vs + m.trailing_zeros() as usize).min(he);
+                        // SAFETY: `vs < le <= he <= tot`.
+                        if le > vs && unsafe { *ptr.add(le - 1) } > b' ' {
+                            return (Span { off: vs as u32, len: (le - vs) as u32 }, le);
+                        }
                     }
                 }
             }
@@ -3330,10 +3352,22 @@ pub(crate) fn first_line_match_fast(buf: &[u8], hs: usize, he: usize, name: &[u8
     if he > buf.len() || hs + nlen >= he {
         return None;
     }
+    let ptr = buf.as_ptr();
     // SAFETY: `hs + nlen < he <= buf.len()`.
-    let (colon, slice) = unsafe { (*buf.as_ptr().add(hs + nlen), core::slice::from_raw_parts(buf.as_ptr().add(hs), nlen)) };
-    if colon != b':' || !name_eq_ci_unchecked(slice, name) {
-        return None;
+    unsafe {
+        if *ptr.add(hs + nlen) != b':' {
+            return None;
+        }
+        let matched = if nlen == 4 && name[0].is_ascii_alphabetic() && name[1].is_ascii_alphabetic() && name[2].is_ascii_alphabetic() && name[3].is_ascii_alphabetic() {
+            let a = core::ptr::read_unaligned(ptr.add(hs) as *const u32);
+            let b = core::ptr::read_unaligned(name.as_ptr() as *const u32);
+            ((a ^ b) & !0x2020_2020) == 0
+        } else {
+            name_eq_ci_unchecked(core::slice::from_raw_parts(ptr.add(hs), nlen), name)
+        };
+        if !matched {
+            return None;
+        }
     }
     Some(extract_value_span(buf, hs + nlen + 1, he))
 }

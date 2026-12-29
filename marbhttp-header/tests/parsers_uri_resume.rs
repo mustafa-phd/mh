@@ -86,20 +86,10 @@ fn accept_encoding_bitmask_weights_and_rejections() {
     let mut merged = parse_accept_encoding(b"gzip, br").unwrap();
     merged.merge(parse_accept_encoding(b"zstd, gzip;q=0").unwrap());
     assert!(!merged.gzip() && merged.is_rejected(AcceptEncoding::GZIP) && merged.br() && merged.zstd());
-    for &(bad, err) in &[
-        (b"gzip;q=2".as_slice(), MediaError::InvalidWeight),
-        (b"gzip;q=1.001", MediaError::InvalidWeight),
-        (b"gzip;q=1.0000", MediaError::InvalidWeight),
-        (b"gzip;q=0.0000", MediaError::InvalidWeight),
-        (b"gzip;q=", MediaError::InvalidWeight),
-        (b"gzip;q=abc", MediaError::InvalidWeight),
-        (b"gzip;level=5", MediaError::InvalidWeight),
-        (b"gzip;q = 0.5", MediaError::InvalidWeight),
-        (b"gzip br", MediaError::InvalidAcceptEncoding),
-        (b";q=0.5", MediaError::InvalidAcceptEncoding),
-        (b"gzip/br", MediaError::InvalidAcceptEncoding),
-    ] {
-        assert_eq!(parse_accept_encoding(bad), Err(err), "expected error for {:?}", core::str::from_utf8(bad));
+    for (err, cases) in [(MediaError::InvalidWeight, "gzip;q=2|gzip;q=1.001|gzip;q=1.0000|gzip;q=0.0000|gzip;q=|gzip;q=abc|gzip;level=5|gzip;q = 0.5"), (MediaError::InvalidAcceptEncoding, "gzip br|;q=0.5|gzip/br")] {
+        for bad in cases.split('|') {
+            assert_eq!(parse_accept_encoding(bad.as_bytes()), Err(err), "expected error for {bad:?}");
+        }
     }
     assert_eq!((parse_accept_encoding(b"gzip;q=1.5"), parse_accept_encoding(b"gzip br")), (Err(MediaError::InvalidWeight), Err(MediaError::InvalidAcceptEncoding)));
 }
@@ -126,24 +116,16 @@ fn content_type_media_type_and_params_iter() {
     assert_eq!(mp.param_unescaped(b"CHARSET", &mut unesc[..0]), Some(b"utf-8".as_slice()));
     assert_eq!(unescape_quoted_param(br#"a\"b"#, &mut unesc[..2]), None);
     assert_eq!(unescape_quoted_param(br#"a\"#, &mut unesc), None);
-    for &(bad, err) in &[
-        (b"".as_slice(), MediaError::InvalidMediaType),
-        (b"text", MediaError::InvalidMediaType),
-        (b"text/", MediaError::InvalidMediaType),
-        (b"/html", MediaError::InvalidMediaType),
-        (b"text / html", MediaError::InvalidMediaType),
-        (b"text/html; charset=", MediaError::InvalidParameter),
-        (b"text/html; charset = utf-8", MediaError::InvalidParameter),
-        (b"text/html; charset=\"unterminated", MediaError::InvalidParameter),
-        (b"text/html; charset=\"bad\x00nul\"", MediaError::InvalidParameter),
-        (b"text/html; charset=\"bad\x7fdel\"", MediaError::InvalidParameter),
-        (b"text/html; charset=\"bad\\\x00\"", MediaError::InvalidParameter),
-        (b"text/html; charset=\"trailing\\", MediaError::InvalidParameter),
-        (b"text/html; a=1 b=2", MediaError::InvalidParameter),
-        (b"text/html extra", MediaError::InvalidMediaType),
-        (b"text/html; =val", MediaError::InvalidParameter),
+    for (err, cases) in [
+        (MediaError::InvalidMediaType, "|text|text/|/html|text / html|text/html extra"),
+        (
+            MediaError::InvalidParameter,
+            "text/html; charset=|text/html; charset = utf-8|text/html; charset=\"unterminated|text/html; charset=\"bad\x00nul\"|text/html; charset=\"bad\x7fdel\"|text/html; charset=\"bad\\\x00\"|text/html; charset=\"trailing\\|text/html; a=1 b=2|text/html; =val",
+        ),
     ] {
-        assert_eq!(parse_media_type(bad), Err(err), "expected error for {:?}", bad);
+        for bad in cases.split('|') {
+            assert_eq!(parse_media_type(bad.as_bytes()), Err(err), "expected error for {bad:?}");
+        }
     }
     assert_eq!((parse_media_type(b"text"), parse_media_type(b"text/html; charset=\"unterminated")), (Err(MediaError::InvalidMediaType), Err(MediaError::InvalidParameter)));
 }
@@ -162,27 +144,27 @@ fn uri_path_normalization_and_percent_decoding() {
         assert!(!is_clean_path(dirty) && !normalize_path(dirty, &mut out).unwrap().is_borrowed());
     }
     for &(inp, exp) in &[
-        (b"//a///b".as_slice(), b"/a/b".as_slice()),
-        (b"///", b"/"),
-        (b"/a///", b"/a/"),
-        (b"/a/./b", b"/a/b"),
-        (b"/a/b/.", b"/a/b/"),
-        (b"/a/b/..", b"/a/"),
-        (b"/a/..", b"/"),
-        (b"/.", b"/"),
-        (b"/a/b/c/../../d", b"/a/d"),
-        (b"/a%20b/c%2Dd", b"/a b/c-d"),
-        (b"/a/%2e%2e/b", b"/b"),
-        (b"/a/%2E/b", b"/a/b"),
-        (b"/a%2fb", b"/a/b"),
-        (b"/a%2Fb%2f..%2Fc", b"/a/c"),
-        (b"/a/..hidden/./file", b"/a/..hidden/file"),
-        (b"/a/b//c/../", b"/a/b/"),
-        (b"/0123456789abcdef/0123456789abcdef/seg/../end", b"/0123456789abcdef/0123456789abcdef/end"),
-        (b"/0123456789abcdef/0123456789abcdef/foo%20bar", b"/0123456789abcdef/0123456789abcdef/foo bar"),
+        ("//a///b", "/a/b"),
+        ("///", "/"),
+        ("/a///", "/a/"),
+        ("/a/./b", "/a/b"),
+        ("/a/b/.", "/a/b/"),
+        ("/a/b/..", "/a/"),
+        ("/a/..", "/"),
+        ("/.", "/"),
+        ("/a/b/c/../../d", "/a/d"),
+        ("/a%20b/c%2Dd", "/a b/c-d"),
+        ("/a/%2e%2e/b", "/b"),
+        ("/a/%2E/b", "/a/b"),
+        ("/a%2fb", "/a/b"),
+        ("/a%2Fb%2f..%2Fc", "/a/c"),
+        ("/a/..hidden/./file", "/a/..hidden/file"),
+        ("/a/b//c/../", "/a/b/"),
+        ("/0123456789abcdef/0123456789abcdef/seg/../end", "/0123456789abcdef/0123456789abcdef/end"),
+        ("/0123456789abcdef/0123456789abcdef/foo%20bar", "/0123456789abcdef/0123456789abcdef/foo bar"),
     ] {
-        let norm = normalize_path(inp, &mut out).unwrap();
-        assert!(!norm.is_borrowed() && norm.as_bytes() == exp, "input={:?}", core::str::from_utf8(inp));
+        let norm = normalize_path(inp.as_bytes(), &mut out).unwrap();
+        assert!(!norm.is_borrowed() && norm.as_bytes() == exp.as_bytes(), "input={inp:?}");
     }
     assert_eq!(normalize_path(b"/a/..", &mut out[..2]).unwrap().as_bytes(), b"/");
     assert_eq!(normalize_path(b"/aaaaaaaaaa/..", &mut out[..2]), Err(PathNormError::BufferTooSmall));
@@ -444,31 +426,27 @@ fn uri_host_dns_label_and_length_parity() {
     let sub_l64_com = [b"sub.".as_slice(), l64.as_slice(), b".com"].concat();
     let mut trail_dot_16 = vec![b'a'; 15];
     trail_dot_16.push(b'.');
-    let cases: Vec<Vec<u8>> = vec![
-        make_uri(&l63, b"/ok"),
-        make_uri(&l64, b"/bad"),
-        make_uri(&l64_com, b"/bad"),
-        make_uri(&sub_l64_com, b":443/bad"),
-        make_uri(&l63_dot_l63, b":8443/ok?x=1"),
-        make_uri(&h253, b""),
-        make_uri(&h253, b"/tail"),
-        make_uri(&h253, b":443/tail"),
-        make_uri(&h254, b""),
-        make_uri(&h254, b"/tail"),
-        make_uri(&h255, b""),
-        make_uri(&h255, b"/tail"),
-        make_uri(&h256, b""),
-        make_uri(&h256, b"/tail"),
-        make_uri(&trail_dot_16, b":80/a"),
-        make_uri(b"aaaaaaaaaaaaaaaa..com", b"/a"),
-        make_uri(b"[2001:db8::1]", b":8443/v6?q=1"),
-        b"/origin/path?a=1&b=2".to_vec(),
-        b"//double-slash".to_vec(),
-        b"*".to_vec(),
-        b"example.com:443".to_vec(),
+    let host_cases: &[(&[u8], &[u8])] = &[
+        (&l63, b"/ok"),
+        (&l64, b"/bad"),
+        (&l64_com, b"/bad"),
+        (&sub_l64_com, b":443/bad"),
+        (&l63_dot_l63, b":8443/ok?x=1"),
+        (&h253, b""),
+        (&h253, b"/tail"),
+        (&h253, b":443/tail"),
+        (&h254, b""),
+        (&h254, b"/tail"),
+        (&h255, b""),
+        (&h255, b"/tail"),
+        (&h256, b""),
+        (&h256, b"/tail"),
+        (&trail_dot_16, b":80/a"),
+        (b"aaaaaaaaaaaaaaaa..com", b"/a"),
+        (b"[2001:db8::1]", b":8443/v6?q=1"),
     ];
-    for raw in &cases {
-        assert_eq!(parse_target_bytes(raw), marbhttp_header_secure::uri::parse_target_bytes(raw), "URI parity mismatch on {:?}", core::str::from_utf8(raw));
+    for raw in host_cases.iter().map(|&(h, t)| make_uri(h, t)).chain([b"/origin/path?a=1&b=2".as_slice(), b"//double-slash", b"*", b"example.com:443"].into_iter().map(Vec::from)) {
+        assert_eq!(parse_target_bytes(&raw), marbhttp_header_secure::uri::parse_target_bytes(&raw), "URI parity mismatch on {:?}", core::str::from_utf8(&raw));
     }
     assert_eq!(parse_target_bytes(&make_uri(&l64_com, b"/bad")), Err(SecureError::MalformedRequestTarget));
     assert_eq!(parse_target_bytes(&make_uri(&h256, b"/tail")), Err(SecureError::MalformedRequestTarget));
