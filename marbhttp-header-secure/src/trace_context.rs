@@ -55,13 +55,10 @@ const fn swar_bad_lhex8(w: u64) -> u64 {
 }
 
 #[inline(always)]
-const fn decode_lhex8(w: u64) -> Option<[u8; 4]> {
-    if swar_bad_lhex8(w) != 0 {
-        return None;
-    }
+const fn decode_lhex8_unchecked(w: u64) -> [u8; 4] {
     let n = (w & 0x0f0f_0f0f_0f0f_0f0f) + (((w & 0x4040_4040_4040_4040) >> 6) * 9);
     let b = n.to_le_bytes();
-    Some([(b[0] << 4) | b[1], (b[2] << 4) | b[3], (b[4] << 4) | b[5], (b[6] << 4) | b[7]])
+    [(b[0] << 4) | b[1], (b[2] << 4) | b[3], (b[4] << 4) | b[5], (b[6] << 4) | b[7]]
 }
 
 #[inline(always)]
@@ -99,14 +96,13 @@ impl Traceparent {
             ensure!(s[55] == b'-', TraceContextError::InvalidLength);
         }
 
-        // Fused single-pass SWAR lowercase-hex validation and nibble decoding.
-        let t0 = decode_lhex8(read_le_u64(s, 3)).ok_or(TraceContextError::InvalidHex)?;
-        let t1 = decode_lhex8(read_le_u64(s, 11)).ok_or(TraceContextError::InvalidHex)?;
-        let t2 = decode_lhex8(read_le_u64(s, 19)).ok_or(TraceContextError::InvalidHex)?;
-        let t3 = decode_lhex8(read_le_u64(s, 27)).ok_or(TraceContextError::InvalidHex)?;
-        let p0 = decode_lhex8(read_le_u64(s, 36)).ok_or(TraceContextError::InvalidHex)?;
-        let p1 = decode_lhex8(read_le_u64(s, 44)).ok_or(TraceContextError::InvalidHex)?;
+        // Branchless combined SWAR lowercase-hex validation across all 6 words, then unchecked nibble decoding.
+        let (w0, w1, w2, w3, w4, w5) = (read_le_u64(s, 3), read_le_u64(s, 11), read_le_u64(s, 19), read_le_u64(s, 27), read_le_u64(s, 36), read_le_u64(s, 44));
+        let bad = swar_bad_lhex8(w0) | swar_bad_lhex8(w1) | swar_bad_lhex8(w2) | swar_bad_lhex8(w3) | swar_bad_lhex8(w4) | swar_bad_lhex8(w5);
+        ensure!(bad == 0, TraceContextError::InvalidHex);
         let trace_flags = lower_hex_byte(s[53], s[54]).ok_or(TraceContextError::InvalidHex)?;
+        let (t0, t1, t2, t3) = (decode_lhex8_unchecked(w0), decode_lhex8_unchecked(w1), decode_lhex8_unchecked(w2), decode_lhex8_unchecked(w3));
+        let (p0, p1) = (decode_lhex8_unchecked(w4), decode_lhex8_unchecked(w5));
 
         let trace_id = [t0[0], t0[1], t0[2], t0[3], t1[0], t1[1], t1[2], t1[3], t2[0], t2[1], t2[2], t2[3], t3[0], t3[1], t3[2], t3[3]];
         ensure!(u128::from_ne_bytes(trace_id) != 0, TraceContextError::ZeroTraceId);
@@ -190,40 +186,30 @@ impl<'a> TypedHeader<'a> for Traceparent {
     }
 }
 
-#[inline(always)]
-const fn is_tracestate_key_tail(b: u8) -> bool {
-    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'*' | b'/')
-}
-
-#[inline]
-fn validate_tracestate_key(key: &[u8]) -> Result<(), TraceContextError> {
-    ensure!(!key.is_empty() && key.len() <= 256, TraceContextError::InvalidKey);
-    if let Some(at) = key.iter().position(|&b| b == b'@') {
-        let tenant = &key[..at];
-        let system = &key[at + 1..];
-        ensure!(!tenant.is_empty() && tenant.len() <= 241, TraceContextError::InvalidKey);
-        ensure!(!system.is_empty() && system.len() <= 14, TraceContextError::InvalidKey);
-        ensure!(tenant[0].is_ascii_lowercase() || tenant[0].is_ascii_digit(), TraceContextError::InvalidKey);
-        ensure!(system[0].is_ascii_lowercase(), TraceContextError::InvalidKey);
-        ensure!(tenant[1..].iter().all(|&b| is_tracestate_key_tail(b)), TraceContextError::InvalidKey);
-        ensure!(system[1..].iter().all(|&b| is_tracestate_key_tail(b)), TraceContextError::InvalidKey);
-        Ok(())
-    } else {
-        ensure!(key[0].is_ascii_lowercase(), TraceContextError::InvalidKey);
-        ensure!(key[1..].iter().all(|&b| is_tracestate_key_tail(b)), TraceContextError::InvalidKey);
-        Ok(())
+static TRACESTATE_KEY_TAIL: [u8; 256] = {
+    let (mut t, mut i) = ([0u8; 256], 0usize);
+    while i < 256 {
+        let b = i as u8;
+        if b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'*' | b'/') {
+            t[i] = 1;
+        }
+        i += 1;
     }
-}
+    t
+};
 
-#[inline]
-fn validate_tracestate_value(val: &[u8]) -> Result<(), TraceContextError> {
-    ensure!(!val.is_empty() && val.len() <= 256, TraceContextError::InvalidValue);
-    let last = val[val.len() - 1];
-    ensure!((0x21..=0x7e).contains(&last) && last != b',' && last != b'=', TraceContextError::InvalidValue);
-    for &b in &val[..val.len() - 1] {
-        ensure!((0x20..=0x7e).contains(&b) && b != b',' && b != b'=', TraceContextError::InvalidValue);
+#[cold]
+#[inline(never)]
+fn classify_key_scan_err(input: &[u8], i: usize) -> TraceContextError {
+    for &b in &input[i..] {
+        if b == b',' {
+            return TraceContextError::InvalidValue;
+        }
+        if b == b'=' {
+            return TraceContextError::InvalidKey;
+        }
     }
-    Ok(())
+    TraceContextError::InvalidValue
 }
 
 /// Zero-copy, allocation-free W3C Trace Context `tracestate` list (at most 32 vendor members).
@@ -259,30 +245,87 @@ impl<'a> Tracestate<'a> {
     }
 
     fn append_header_inner(&mut self, input: &'a [u8]) -> Result<(), TraceContextError> {
-        let mut rest = input;
-        loop {
-            let (seg, tail) = match rest.iter().position(|&b| b == b',') {
-                Some(idx) => (&rest[..idx], Some(&rest[idx + 1..])),
-                None => (rest, None),
-            };
-            let trimmed = trim_ows(seg);
-            if !trimmed.is_empty() {
-                let eq = trimmed.iter().position(|&b| b == b'=').ok_or(TraceContextError::InvalidValue)?;
-                let key = &trimmed[..eq];
-                let val = &trimmed[eq + 1..];
-                validate_tracestate_key(key)?;
-                validate_tracestate_value(val)?;
-                for &(existing_k, _) in self.as_slice() {
-                    ensure!(existing_k != key, TraceContextError::DuplicateKey);
-                }
-                let n = self.len as usize;
-                ensure!(n < MAX_TRACESTATE_MEMBERS, TraceContextError::TooManyMembers);
-                self.entries[n] = (key, val);
-                self.len = (n + 1) as u8;
+        let (len, mut i) = (input.len(), 0usize);
+        while i < len {
+            while i < len && matches!(input[i], b' ' | b'\t' | b',') {
+                i += 1;
             }
-            match tail {
-                Some(t) => rest = t,
-                None => break,
+            if i >= len {
+                break;
+            }
+            let (key_start, mut at_pos) = (i, usize::MAX);
+            while i < len {
+                let b = input[i];
+                if TRACESTATE_KEY_TAIL[b as usize] != 0 {
+                    i += 1;
+                    continue;
+                }
+                if b == b'=' {
+                    break;
+                }
+                if b == b'@' && at_pos == usize::MAX {
+                    at_pos = i;
+                    i += 1;
+                    continue;
+                }
+                return Err(classify_key_scan_err(input, i));
+            }
+            ensure!(i < len, TraceContextError::InvalidValue);
+            let key = &input[key_start..i];
+            if at_pos != usize::MAX {
+                let (t_len, s_start) = (at_pos - key_start, at_pos + 1);
+                let s_len = i - s_start;
+                ensure!((1..=241).contains(&t_len) && (1..=14).contains(&s_len), TraceContextError::InvalidKey);
+                let t0 = input[key_start];
+                ensure!(t0.is_ascii_lowercase() || t0.is_ascii_digit(), TraceContextError::InvalidKey);
+                ensure!(input[s_start].is_ascii_lowercase(), TraceContextError::InvalidKey);
+            } else {
+                let k_len = i - key_start;
+                ensure!((1..=256).contains(&k_len), TraceContextError::InvalidKey);
+                ensure!(input[key_start].is_ascii_lowercase(), TraceContextError::InvalidKey);
+            }
+            i += 1;
+            let val_start = i;
+            while i + 8 <= len {
+                let w = read_le_u64(input, i);
+                let m = crate::swar_bad_vchar8(w) | crate::_swar::word_has_mask(w, b',') | crate::_swar::word_has_mask(w, b'=');
+                if m != 0 {
+                    i += (m.trailing_zeros() >> 3) as usize;
+                    break;
+                }
+                i += 8;
+            }
+            while i < len {
+                let b = input[i];
+                if b.wrapping_sub(0x20) > 0x5e || b == b',' || b == b'=' {
+                    break;
+                }
+                i += 1;
+            }
+            let mut val_end = i;
+            if i < len && input[i] == b'\t' {
+                while i < len && matches!(input[i], b' ' | b'\t') {
+                    i += 1;
+                }
+                ensure!(i == len || input[i] == b',', TraceContextError::InvalidValue);
+            } else if i < len {
+                ensure!(input[i] == b',', TraceContextError::InvalidValue);
+            }
+            while val_end > val_start && input[val_end - 1] == b' ' {
+                val_end -= 1;
+            }
+            let val_len = val_end - val_start;
+            ensure!((1..=256).contains(&val_len), TraceContextError::InvalidValue);
+            let val = &input[val_start..val_end];
+            for &(existing_k, _) in self.as_slice() {
+                ensure!(existing_k != key, TraceContextError::DuplicateKey);
+            }
+            let n = self.len as usize;
+            ensure!(n < MAX_TRACESTATE_MEMBERS, TraceContextError::TooManyMembers);
+            self.entries[n] = (key, val);
+            self.len = (n + 1) as u8;
+            if i < len {
+                i += 1;
             }
         }
         Ok(())

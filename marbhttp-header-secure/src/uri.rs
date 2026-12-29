@@ -1805,7 +1805,7 @@ pub const fn percent_encoded_len(input: &[u8], set: EncodeSet) -> usize {
 }
 #[cold]
 #[inline(never)]
-fn percent_encode_slow(input: &[u8], set: EncodeSet, first: usize, out: &mut dyn ByteSink) -> Result<usize, SinkOverflow> {
+fn percent_encode_slow<S: ByteSink + ?Sized>(input: &[u8], set: EncodeSet, first: usize, out: &mut S) -> Result<usize, SinkOverflow> {
     if out.is_unbounded() {
         out.reserve(input.len().saturating_add(16));
     }
@@ -1816,7 +1816,7 @@ fn percent_encode_slow(input: &[u8], set: EncodeSet, first: usize, out: &mut dyn
 pub fn percent_encode<'a, S: ByteSink + ?Sized>(input: &'a [u8], set: EncodeSet, out: &mut S) -> Result<Decoded<'a>, SinkOverflow> {
     match find_first_encode_unsafe(input, set) {
         None => Ok(Decoded::Borrowed(input)),
-        Some(i) => Ok(Decoded::Written(percent_encode_slow(input, set, i, &mut crate::sink::DynSinkRef(out))?)),
+        Some(i) => Ok(Decoded::Written(percent_encode_slow(input, set, i, out)?)),
     }
 }
 #[doc = "Percent-encodes `input` into a caller-supplied stack slice `buf`, returning `input` zero-copy when all bytes are safe."]
@@ -2235,13 +2235,10 @@ fn path_no_query_valid(path: &[u8]) -> bool {
     pchar_fast_no_query(path, 0, len) || pchar_scalar_scan::<true>(path, false, None, 0) == Some(None)
 }
 #[inline]
-fn write_host_validated(host: &[u8], out: &mut dyn ByteSink) -> Result<(), UriBuildError> {
+fn validate_host_parts(host: &[u8]) -> Result<(&[u8], bool), UriBuildError> {
     bail_if!(host.is_empty(), UriBuildError::InvalidHost);
     if host[0] != b'[' && crate::_swar::find_byte_swar(host, b':').is_some() && is_bare_ipv6(host) {
-        out.try_push(b'[')?;
-        out.try_extend_from_slice(host)?;
-        out.try_push(b']')?;
-        return Ok(());
+        return Ok((host, true));
     }
     let Some((hl, port, _)) = parse_host_parts(host) else {
         return Err(classify_build_err(host, UriBuildError::InvalidHost));
@@ -2249,8 +2246,7 @@ fn write_host_validated(host: &[u8], out: &mut dyn ByteSink) -> Result<(), UriBu
     if hl != host.len() || port.is_some() {
         return Err(classify_build_err(host, UriBuildError::InvalidHost));
     }
-    out.try_extend_from_slice(host)?;
-    Ok(())
+    Ok((host, false))
 }
 #[inline]
 fn validate_build_path(path: &[u8]) -> Result<(), UriBuildError> {
@@ -2260,15 +2256,100 @@ fn validate_build_path(path: &[u8]) -> Result<(), UriBuildError> {
     Ok(())
 }
 #[inline]
-fn write_opt_build_query(query: Option<&[u8]>, out: &mut dyn ByteSink) -> Result<(), UriBuildError> {
-    if let Some(q) = query {
-        if !pchar_valid(q, false) {
-            return Err(classify_build_err(q, UriBuildError::InvalidQuery));
-        }
-        out.try_push(b'?')?;
-        out.try_extend_from_slice(q)?;
+fn validate_build_query(query: &[u8]) -> Result<(), UriBuildError> {
+    if !pchar_valid(query, false) {
+        return Err(classify_build_err(query, UriBuildError::InvalidQuery));
     }
     Ok(())
+}
+struct ValidatedUri<'a> {
+    form: TargetForm,
+    scheme: Option<&'a [u8]>,
+    host: Option<&'a [u8]>,
+    bracket_ipv6: bool,
+    port: Option<u16>,
+    path: Option<&'a [u8]>,
+    query: Option<&'a [u8]>,
+    total_len: usize,
+}
+impl ValidatedUri<'_> {
+    #[inline]
+    fn write_to_slice(&self, dst: &mut [u8]) {
+        if matches!(self.form, TargetForm::Asterisk) {
+            dst[0] = b'*';
+            return;
+        }
+        let mut pos = 0usize;
+        if let Some(s) = self.scheme {
+            dst[pos..pos + s.len()].copy_from_slice(s);
+            pos += s.len();
+            dst[pos..pos + 3].copy_from_slice(b"://");
+            pos += 3;
+        }
+        if let Some(h) = self.host {
+            if self.bracket_ipv6 {
+                dst[pos] = b'[';
+                pos += 1;
+                dst[pos..pos + h.len()].copy_from_slice(h);
+                pos += h.len();
+                dst[pos] = b']';
+                pos += 1;
+            } else {
+                dst[pos..pos + h.len()].copy_from_slice(h);
+                pos += h.len();
+            }
+        }
+        if let Some(p) = self.port {
+            dst[pos] = b':';
+            pos += 1;
+            if let Some(n) = crate::_swar::write_u64_slice(p as u64, &mut dst[pos..]) {
+                pos += n;
+            }
+        }
+        if let Some(p) = self.path {
+            dst[pos..pos + p.len()].copy_from_slice(p);
+            pos += p.len();
+        }
+        if let Some(q) = self.query {
+            dst[pos] = b'?';
+            pos += 1;
+            dst[pos..pos + q.len()].copy_from_slice(q);
+        }
+    }
+    #[inline(never)]
+    fn write_long_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, UriBuildError> {
+        if out.is_unbounded() {
+            out.reserve(self.total_len);
+        }
+        write_atomic(out, |s| {
+            if matches!(self.form, TargetForm::Asterisk) {
+                s.try_push(b'*')?;
+                return Ok(());
+            }
+            if let Some(sc) = self.scheme {
+                s.try_extend_from_slice(sc)?;
+                s.try_extend_from_slice(b"://")?;
+            }
+            if let Some(h) = self.host {
+                if self.bracket_ipv6 {
+                    s.try_push(b'[')?;
+                    s.try_extend_from_slice(h)?;
+                    s.try_push(b']')?;
+                } else {
+                    s.try_extend_from_slice(h)?;
+                }
+            }
+            write_opt_port(self.port, s)?;
+            if let Some(p) = self.path {
+                s.try_extend_from_slice(p)?;
+            }
+            if let Some(q) = self.query {
+                s.try_push(b'?')?;
+                s.try_extend_from_slice(q)?;
+            }
+            Ok(())
+        })
+    }
 }
 #[doc = "Borrowed, zero-allocation builder for validated RFC 9112 §3.2 HTTP request-targets.\n\nSupports origin-form, absolute-form, authority-form, and asterisk-form targets, automatically brackets bare IPv6 host literals, and emits bytes transactionally into any [`ByteSink`]."]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2357,8 +2438,8 @@ impl<'a> UriBuilder<'a> {
         self
     }
     #[inline]
-    fn write_authority_parts(&self, require_port: bool, out: &mut dyn ByteSink) -> Result<(), UriBuildError> {
-        let port = if let Some(auth) = self.authority_raw {
+    fn validate_authority(&self, require_port: bool) -> Result<(&'a [u8], bool, Option<u16>), UriBuildError> {
+        if let Some(auth) = self.authority_raw {
             let Some((hl, parsed_port, _)) = parse_host_parts(auth) else {
                 return Err(classify_build_err(auth, UriBuildError::InvalidAuthority));
             };
@@ -2366,108 +2447,102 @@ impl<'a> UriBuilder<'a> {
             if require_port {
                 ensure!(p.is_some(), UriBuildError::InvalidPort);
             }
-            out.try_extend_from_slice(&auth[..hl])?;
-            p
+            Ok((&auth[..hl], false, p))
         } else if let Some(host) = self.host {
             if require_port {
                 ensure!(self.port.is_some(), UriBuildError::InvalidPort);
             }
-            write_host_validated(host, out)?;
-            self.port
+            let (h, bracket) = validate_host_parts(host)?;
+            Ok((h, bracket, self.port))
         } else {
-            return Err(UriBuildError::MissingComponent);
-        };
-        write_opt_port(port, out)?;
-        Ok(())
+            Err(UriBuildError::MissingComponent)
+        }
     }
-    #[inline(always)]
-    fn estimated_len(&self) -> usize {
-        if self.asterisk {
-            return 1;
+    #[inline]
+    fn validate(&self) -> Result<ValidatedUri<'a>, UriBuildError> {
+        let no_other = self.scheme.is_none() && self.host.is_none() && self.authority_raw.is_none() && self.port.is_none() && self.query.is_none();
+        if self.asterisk || (self.path == Some(b"*") && no_other) {
+            ensure!(no_other, UriBuildError::InvalidPath);
+            return Ok(ValidatedUri { form: TargetForm::Asterisk, scheme: None, host: None, bracket_ipv6: false, port: None, path: None, query: None, total_len: 1 });
         }
-        let mut n = 0usize;
-        if let Some(s) = self.scheme {
-            n += s.len() + 3;
+        if let Some(scheme) = self.scheme {
+            if !scheme_valid(scheme) {
+                return Err(classify_build_err(scheme, UriBuildError::InvalidScheme));
+            }
+            let (host, bracket_ipv6, port) = self.validate_authority(false)?;
+            let path = match self.path {
+                Some(p) if !p.is_empty() => {
+                    ensure!(p[0] == b'/', UriBuildError::InvalidPath);
+                    validate_build_path(p)?;
+                    Some(p)
+                }
+                _ => None,
+            };
+            if let Some(q) = self.query {
+                validate_build_query(q)?;
+            }
+            let mut total_len = scheme.len() + 3 + host.len() + if bracket_ipv6 { 2 } else { 0 };
+            if let Some(p) = port {
+                total_len += 1 + crate::_swar::u64_dec_len(p as u64) as usize;
+            }
+            if let Some(p) = path {
+                total_len += p.len();
+            }
+            if let Some(q) = self.query {
+                total_len += 1 + q.len();
+            }
+            return Ok(ValidatedUri { form: TargetForm::Absolute, scheme: Some(scheme), host: Some(host), bracket_ipv6, port, path, query: self.query, total_len });
         }
-        if let Some(a) = self.authority_raw {
-            n += a.len();
-        } else if let Some(h) = self.host {
-            n += h.len() + 2;
+        if self.host.is_some() || self.authority_raw.is_some() {
+            ensure!(self.path.is_none() && self.query.is_none(), UriBuildError::MissingComponent);
+            let (host, bracket_ipv6, port) = self.validate_authority(true)?;
+            let mut total_len = host.len() + if bracket_ipv6 { 2 } else { 0 };
+            if let Some(p) = port {
+                total_len += 1 + crate::_swar::u64_dec_len(p as u64) as usize;
+            }
+            return Ok(ValidatedUri { form: TargetForm::Authority, scheme: None, host: Some(host), bracket_ipv6, port, path: None, query: None, total_len });
         }
-        if self.port.is_some() {
-            n += 6;
-        }
-        if let Some(p) = self.path {
-            n += p.len();
-        }
+        ensure!(self.port.is_none(), UriBuildError::MissingComponent);
+        let path = self.path.ok_or(UriBuildError::MissingComponent)?;
+        ensure!(!path.is_empty() && path[0] == b'/' && path.get(1) != Some(&b'/'), UriBuildError::InvalidPath);
+        validate_build_path(path)?;
         if let Some(q) = self.query {
-            n += q.len() + 1;
+            validate_build_query(q)?;
         }
-        n
+        let total_len = path.len() + self.query.map_or(0, |q| 1 + q.len());
+        Ok(ValidatedUri { form: TargetForm::Origin, scheme: None, host: None, bracket_ipv6: false, port: None, path: Some(path), query: self.query, total_len })
     }
-    #[inline(never)]
-    pub(crate) fn write_into_with_form_dyn(&self, out: &mut dyn ByteSink) -> Result<(usize, TargetForm), UriBuildError> {
-        if out.is_unbounded() {
-            out.reserve(self.estimated_len());
+    #[inline]
+    pub(crate) fn write_into_with_form<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<(usize, TargetForm), UriBuildError> {
+        let v = self.validate()?;
+        if !out.claim_is_zero_fill()
+            && let Some(dst) = out.try_claim_slice(v.total_len)
+        {
+            v.write_to_slice(dst);
+            return Ok((v.total_len, v.form));
         }
-        let mut form = TargetForm::Origin;
-        let n = write_atomic(out, |s| {
-            let no_other = self.scheme.is_none() && self.host.is_none() && self.authority_raw.is_none() && self.port.is_none() && self.query.is_none();
-            if self.asterisk || (self.path == Some(b"*") && no_other) {
-                ensure!(no_other, UriBuildError::InvalidPath);
-                s.try_push(b'*')?;
-                form = TargetForm::Asterisk;
-                return Ok(());
-            }
-            if let Some(scheme) = self.scheme {
-                if !scheme_valid(scheme) {
-                    return Err(classify_build_err(scheme, UriBuildError::InvalidScheme));
-                }
-                s.try_extend_from_slice(scheme)?;
-                s.try_extend_from_slice(b"://")?;
-                self.write_authority_parts(false, s)?;
-                if let Some(path) = self.path
-                    && !path.is_empty()
-                {
-                    ensure!(path[0] == b'/', UriBuildError::InvalidPath);
-                    validate_build_path(path)?;
-                    s.try_extend_from_slice(path)?;
-                }
-                form = TargetForm::Absolute;
-                return write_opt_build_query(self.query, s);
-            }
-            if self.host.is_some() || self.authority_raw.is_some() {
-                ensure!(self.path.is_none() && self.query.is_none(), UriBuildError::MissingComponent);
-                form = TargetForm::Authority;
-                return self.write_authority_parts(true, s);
-            }
-            ensure!(self.port.is_none(), UriBuildError::MissingComponent);
-            let path = self.path.ok_or(UriBuildError::MissingComponent)?;
-            ensure!(!path.is_empty() && path[0] == b'/' && path.get(1) != Some(&b'/'), UriBuildError::InvalidPath);
-            validate_build_path(path)?;
-            s.try_extend_from_slice(path)?;
-            write_opt_build_query(self.query, s)
-        })?;
-        Ok((n, form))
+        v.write_long_dyn(&mut crate::sink::DynSinkRef(out)).map(|n| (n, v.form))
     }
     #[doc = "Validates all components and transactionally writes the formatted URI into `out`."]
-    #[inline(always)]
+    #[inline]
     pub fn write_into<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, UriBuildError> {
-        self.write_into_with_form_dyn(&mut crate::sink::DynSinkRef(out)).map(|(n, _)| n)
+        self.write_into_with_form(out).map(|(n, _)| n)
     }
     #[doc = "Validates and formats this URI into a caller-supplied stack slice `dst`."]
     #[inline]
     pub fn write_slice<'b>(&self, dst: &'b mut [u8]) -> Result<&'b [u8], UriBuildError> {
-        let mut sink = SliceSink::new(dst);
-        self.write_into(&mut sink)?;
-        Ok(sink.into_written())
+        let v = self.validate()?;
+        let out = dst.get_mut(..v.total_len).ok_or(UriBuildError::BufferTooSmall)?;
+        v.write_to_slice(out);
+        Ok(&dst[..v.total_len])
     }
     #[doc = "Validates and formats this URI into a newly allocated `Vec<u8>`."]
     #[cfg(feature = "alloc")]
     #[inline]
     pub fn build_vec(&self) -> Result<Vec<u8>, UriBuildError> {
-        let mut out = Vec::with_capacity(self.estimated_len());
-        self.write_into(&mut out)?;
+        let v = self.validate()?;
+        let mut out = Vec::with_capacity(v.total_len);
+        v.write_long_dyn(&mut out)?;
         Ok(out)
     }
 }
@@ -2927,53 +3002,47 @@ pub fn resolve_reference_vec(base: &[u8], reference: &[u8]) -> Result<Vec<u8>, U
 const fn is_query_ctl(b: u8) -> bool {
     b < 0x20 || b == 0x7F
 }
-fn write_query_component_inner(input: &[u8], out: &mut dyn ByteSink) -> Result<(), UriBuildError> {
-    match find_first_encode_unsafe(input, EncodeSet::Unreserved) {
-        None => {
-            out.try_extend_from_slice(input)?;
-            Ok(())
-        }
-        Some(first) => crate::sink::write_percent_encoded_from(input, first, out, is_query_ctl, |b| is_encode_safe(b, EncodeSet::Unreserved), UriBuildError::InvalidControlByte),
-    }
-}
-#[inline(never)]
-fn write_query_component_dyn(input: &[u8], first: usize, out: &mut dyn ByteSink) -> Result<usize, UriBuildError> {
-    if out.is_unbounded() {
-        out.reserve(input.len().saturating_add(16));
-    }
-    write_atomic(out, |o| crate::sink::write_percent_encoded_from(input, first, o, is_query_ctl, |b| is_encode_safe(b, EncodeSet::Unreserved), UriBuildError::InvalidControlByte))
-}
-#[inline(never)]
-fn write_query_pairs_dyn(pairs: &[(&[u8], &[u8])], out: &mut dyn ByteSink) -> Result<usize, UriBuildError> {
-    if pairs.is_empty() {
-        return Ok(0);
-    }
-    if out.is_unbounded() {
-        let est: usize = pairs.iter().map(|(k, v)| k.len() + v.len() + 2).sum();
-        out.reserve(est);
-    }
-    write_atomic(out, |o| {
-        for (idx, &(k, v)) in pairs.iter().enumerate() {
-            if idx > 0 {
-                o.try_push(b'&')?;
+#[inline]
+fn write_query_entry<S: ByteSink + ?Sized>(sep: Option<u8>, key: &[u8], value: Option<&[u8]>, out: &mut S) -> Result<usize, UriBuildError> {
+    let k_bad = find_first_encode_unsafe(key, EncodeSet::Unreserved);
+    let v_bad = match value {
+        Some(v) => find_first_encode_unsafe(v, EncodeSet::Unreserved),
+        None => None,
+    };
+    if k_bad.is_none() && v_bad.is_none() {
+        let total = usize::from(sep.is_some()) + key.len() + value.map_or(0, |v| 1 + v.len());
+        if total <= 128 {
+            let (mut buf, mut pos) = ([0u8; 128], 0usize);
+            if let Some(s) = sep {
+                buf[pos] = s;
+                pos += 1;
             }
-            write_query_component_inner(k, o)?;
-            o.try_push(b'=')?;
-            write_query_component_inner(v, o)?;
+            buf[pos..pos + key.len()].copy_from_slice(key);
+            pos += key.len();
+            if let Some(v) = value {
+                buf[pos] = b'=';
+                pos += 1;
+                buf[pos..pos + v.len()].copy_from_slice(v);
+                pos += v.len();
+            }
+            out.try_extend_from_slice(&buf[..pos])?;
+            return Ok(pos);
         }
-        Ok(())
-    })
-}
-#[inline(never)]
-fn write_query_entry_dyn(sep: Option<u8>, key: &[u8], value: Option<&[u8]>, out: &mut dyn ByteSink) -> Result<usize, UriBuildError> {
+    }
     write_atomic(out, |o| {
         if let Some(s) = sep {
             o.try_push(s)?;
         }
-        write_query_component_inner(key, o)?;
+        match k_bad {
+            None => o.try_extend_from_slice(key)?,
+            Some(first) => crate::sink::write_percent_encoded_from(key, first, o, is_query_ctl, |b| is_encode_safe(b, EncodeSet::Unreserved), UriBuildError::InvalidControlByte)?,
+        }
         if let Some(v) = value {
             o.try_push(b'=')?;
-            write_query_component_inner(v, o)?;
+            match v_bad {
+                None => o.try_extend_from_slice(v)?,
+                Some(first) => crate::sink::write_percent_encoded_from(v, first, o, is_query_ctl, |b| is_encode_safe(b, EncodeSet::Unreserved), UriBuildError::InvalidControlByte)?,
+            }
         }
         Ok(())
     })
@@ -2986,13 +3055,69 @@ pub fn encode_query_component<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -
             out.try_extend_from_slice(input)?;
             Ok(input.len())
         }
-        Some(first) => write_query_component_dyn(input, first, &mut crate::sink::DynSinkRef(out)),
+        Some(first) => {
+            if out.is_unbounded() {
+                out.reserve(input.len().saturating_add(16));
+            }
+            write_atomic(out, |o| crate::sink::write_percent_encoded_from(input, first, o, is_query_ctl, |b| is_encode_safe(b, EncodeSet::Unreserved), UriBuildError::InvalidControlByte))
+        }
     }
 }
 #[doc = "Transactionally encodes `(key, value)` pairs as an `&`-delimited RFC 3986 query string (`k1=v1&k2=v2`) into `out`.\n\nRejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) in any key or value with [`UriBuildError::InvalidControlByte`]."]
-#[inline(always)]
+#[inline]
 pub fn encode_query_pairs<S: ByteSink + ?Sized>(pairs: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, UriBuildError> {
-    write_query_pairs_dyn(pairs, &mut crate::sink::DynSinkRef(out))
+    if pairs.is_empty() {
+        return Ok(0);
+    }
+    if out.is_unbounded() {
+        let est: usize = pairs.iter().map(|(k, v)| k.len() + v.len() + 2).sum();
+        out.reserve(est);
+    }
+    write_atomic(out, |o| {
+        let (mut buf, mut pos) = ([0u8; 128], 0usize);
+        for (idx, &(k, v)) in pairs.iter().enumerate() {
+            let k_bad = find_first_encode_unsafe(k, EncodeSet::Unreserved);
+            let v_bad = find_first_encode_unsafe(v, EncodeSet::Unreserved);
+            let pair_len = usize::from(idx > 0) + k.len() + 1 + v.len();
+            if k_bad.is_none() && v_bad.is_none() && pair_len <= buf.len() {
+                if pos + pair_len > buf.len() {
+                    o.try_extend_from_slice(&buf[..pos])?;
+                    pos = 0;
+                }
+                if idx > 0 {
+                    buf[pos] = b'&';
+                    pos += 1;
+                }
+                buf[pos..pos + k.len()].copy_from_slice(k);
+                pos += k.len();
+                buf[pos] = b'=';
+                pos += 1;
+                buf[pos..pos + v.len()].copy_from_slice(v);
+                pos += v.len();
+            } else {
+                if pos > 0 {
+                    o.try_extend_from_slice(&buf[..pos])?;
+                    pos = 0;
+                }
+                if idx > 0 {
+                    o.try_push(b'&')?;
+                }
+                match k_bad {
+                    None => o.try_extend_from_slice(k)?,
+                    Some(first) => crate::sink::write_percent_encoded_from(k, first, o, is_query_ctl, |b| is_encode_safe(b, EncodeSet::Unreserved), UriBuildError::InvalidControlByte)?,
+                }
+                o.try_push(b'=')?;
+                match v_bad {
+                    None => o.try_extend_from_slice(v)?,
+                    Some(first) => crate::sink::write_percent_encoded_from(v, first, o, is_query_ctl, |b| is_encode_safe(b, EncodeSet::Unreserved), UriBuildError::InvalidControlByte)?,
+                }
+            }
+        }
+        if pos > 0 {
+            o.try_extend_from_slice(&buf[..pos])?;
+        }
+        Ok(())
+    })
 }
 #[doc = "Canonical zero-allocation streaming RFC 3986 query string encoder writing directly into any [`ByteSink`].\n\nRejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) atomically on every appended parameter. Prefer this type for streaming sink encoding; see `QueryStringBuilder` (requires `alloc`) for owned `String` construction."]
 pub struct QueryEncoder<'a, S: ByteSink + ?Sized> {
@@ -3021,7 +3146,7 @@ impl<'a, S: ByteSink + ?Sized> QueryEncoder<'a, S> {
         } else {
             None
         };
-        let n = write_query_entry_dyn(sep, key, value, &mut crate::sink::DynSinkRef(self.out))?;
+        let n = write_query_entry(sep, key, value, self.out)?;
         self.has_pair = true;
         self.written += n;
         Ok(self)
@@ -3102,7 +3227,7 @@ impl QueryBuilder {
     #[inline]
     fn push_entry(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<&mut Self, UriBuildError> {
         let mut sink = AsciiStringSink(&mut self.buf);
-        write_query_entry_dyn(self.has_pair.then_some(b'&'), key, value, &mut crate::sink::DynSinkRef(&mut sink))?;
+        write_query_entry(self.has_pair.then_some(b'&'), key, value, &mut sink)?;
         self.has_pair = true;
         Ok(self)
     }

@@ -170,65 +170,105 @@ fn parse_ext_value_impl<'a, const REJECT_TAB: bool, const STOP_DELIM: bool>(raw:
 pub fn _parse_ext_value(raw: &[u8]) -> Result<ExtValue<'_>, DispositionError> {
     parse_ext_value_impl::<false, false>(raw, &mut 0).map(|(_, ev)| ev)
 }
+#[inline(always)]
+fn scan_clean_ext_ascii(val: &[u8], mut i: usize) -> usize {
+    while i + 16 <= val.len() {
+        let c = crate::chunk16(val, i);
+        let mut m = 0u16;
+        for (k, &b) in c.iter().enumerate() {
+            m |= u16::from(b.wrapping_sub(0x20) > 0x5e || b == b'%') << k;
+        }
+        if m != 0 {
+            return i + m.trailing_zeros() as usize;
+        }
+        i += 16;
+    }
+    if i + 8 <= val.len() {
+        let w = read_le_u64(val, i);
+        let m = swar_bad_vchar8(w) | _swar::word_has_mask(w, b'%');
+        if m != 0 {
+            return i + (m.trailing_zeros() >> 3) as usize;
+        }
+        i += 8;
+    }
+    while i < val.len() {
+        let b = val[i];
+        if b.wrapping_sub(0x20) > 0x5e || b == b'%' {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
 impl<'a> ExtValue<'a> {
     #[inline(never)]
-    fn decode_with_dyn<const VALIDATE_UTF8: bool, const REJECT_TAB: bool>(&self, out: &mut dyn ByteSink) -> Result<usize, DispositionError> {
+    fn decode_with_dyn<const VALIDATE_UTF8: bool, const REJECT_TAB: bool>(&self, clean_prefix: usize, out: &mut dyn ByteSink) -> Result<usize, DispositionError> {
         let (is_utf8, bad_ctl) = (VALIDATE_UTF8 && self.charset.eq_ignore_ascii_case(b"utf-8"), if REJECT_TAB { is_encode_ctl } else { is_ctl_byte });
         if out.is_unbounded() {
             out.reserve(self.value.len());
         }
         write_atomic(out, |o| {
-            let (val, mut i, mut utf8) = (self.value, 0usize, crate::Utf8ByteStepper::new());
-            while i < val.len() {
-                if !is_utf8 || utf8.is_complete() {
-                    let start = i;
-                    while i + 8 <= val.len() {
-                        let w = read_le_u64(val, i);
-                        let m = swar_bad_vchar8(w) | _swar::word_has_mask(w, b'%');
-                        if m != 0 {
-                            i += (m.trailing_zeros() >> 3) as usize;
-                            break;
-                        }
-                        i += 8;
-                    }
-                    while i < val.len() && (0x20..=0x7e).contains(&val[i]) && val[i] != b'%' {
-                        i += 1;
-                    }
-                    if i > start {
-                        o.try_extend_from_slice(&val[start..i])?;
-                    }
-                    if i == val.len() {
-                        break;
-                    }
+            let (val, mut i, mut utf8) = (self.value, clean_prefix, crate::Utf8ByteStepper::new());
+            let (mut dec_buf, mut dec_len) = ([0u8; 64], 0usize);
+            if clean_prefix > 0 {
+                if clean_prefix <= dec_buf.len() {
+                    dec_buf[..clean_prefix].copy_from_slice(&val[..clean_prefix]);
+                    dec_len = clean_prefix;
+                } else {
+                    o.try_extend_from_slice(&val[..clean_prefix])?;
                 }
-                let b = if val[i] == b'%' {
+            }
+            while i < val.len() {
+                let raw_b = val[i];
+                let b = if raw_b != b'%' {
+                    i += 1;
+                    if raw_b.wrapping_sub(0x20) <= 0x5e && (!is_utf8 || utf8.is_complete()) {
+                        if dec_len == dec_buf.len() {
+                            o.try_extend_from_slice(&dec_buf)?;
+                            dec_len = 0;
+                        }
+                        dec_buf[dec_len] = raw_b;
+                        dec_len += 1;
+                        continue;
+                    }
+                    raw_b
+                } else {
                     ensure!(i + 2 < val.len(), DispositionError::InvalidPercentEncoding);
                     let (hi, lo) = (HEX_LUT_STATIC[val[i + 1] as usize], HEX_LUT_STATIC[val[i + 2] as usize]);
                     ensure!(hi != 0xFF && lo != 0xFF, DispositionError::InvalidPercentEncoding);
                     i += 3;
                     (hi << 4) | lo
-                } else {
-                    let c = val[i];
-                    i += 1;
-                    c
                 };
                 bail_if!(bad_ctl(b), DispositionError::ControlChar);
                 if is_utf8 {
                     ensure!(utf8.push(b), DispositionError::InvalidUtf8);
                 }
-                o.try_push(b)?;
+                if dec_len == dec_buf.len() {
+                    o.try_extend_from_slice(&dec_buf)?;
+                    dec_len = 0;
+                }
+                dec_buf[dec_len] = b;
+                dec_len += 1;
             }
             if is_utf8 {
                 ensure!(utf8.is_complete(), DispositionError::InvalidUtf8);
+            }
+            if dec_len > 0 {
+                o.try_extend_from_slice(&dec_buf[..dec_len])?;
             }
             Ok(())
         })
     }
     #[doc = "Internal parameterized RFC 8187 percent-decoder supporting optional inline UTF-8 validation and strict HTAB rejection."]
     #[doc(hidden)]
-    #[inline(always)]
+    #[inline]
     pub fn _decode_with<const VALIDATE_UTF8: bool, const REJECT_TAB: bool, S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, DispositionError> {
-        self.decode_with_dyn::<VALIDATE_UTF8, REJECT_TAB>(&mut crate::sink::DynSinkRef(out))
+        let clean_prefix = scan_clean_ext_ascii(self.value, 0);
+        if clean_prefix == self.value.len() {
+            out.try_extend_from_slice(self.value)?;
+            return Ok(self.value.len());
+        }
+        self.decode_with_dyn::<VALIDATE_UTF8, REJECT_TAB>(clean_prefix, &mut crate::sink::DynSinkRef(out))
     }
     #[doc = "Percent-decodes this RFC 8187 value into `out`, validating UTF-8 when `charset` is `UTF-8`."]
     #[inline]
@@ -483,7 +523,7 @@ impl<'a> ContentDisposition<'a> {
         String::from_utf8(buf).map_err(|_| DispositionError::InvalidUtf8)
     }
 }
-fn write_ext_value_inner(charset: &[u8], language: Option<&[u8]>, raw_value: &[u8], out: &mut dyn ByteSink) -> Result<(), DispositionError> {
+fn write_ext_value_inner<S: ByteSink + ?Sized>(charset: &[u8], language: Option<&[u8]>, raw_value: &[u8], out: &mut S) -> Result<(), DispositionError> {
     let lang = language.unwrap_or(b"");
     validate_ext_header(charset, lang)?;
     let prefix_len = charset.len() + lang.len() + 2;
@@ -502,17 +542,13 @@ fn write_ext_value_inner(charset: &[u8], language: Option<&[u8]>, raw_value: &[u
     }
     crate::sink::write_percent_encoded_from(raw_value, 0, out, is_encode_ctl, is_attr_char, DispositionError::ControlChar)
 }
-#[inline(never)]
-fn encode_ext_value_dyn(charset: &[u8], language: Option<&[u8]>, raw_value: &[u8], out: &mut dyn ByteSink) -> Result<usize, DispositionError> {
+#[doc = "Transactionally encodes an RFC 8187 extended parameter value (`charset'language'value-chars`) into `out`, rejecting CR/LF/NUL/CTL bytes (`< 0x20` or `0x7F`)."]
+#[inline]
+pub fn encode_ext_value<S: ByteSink + ?Sized>(charset: &[u8], language: Option<&[u8]>, raw_value: &[u8], out: &mut S) -> Result<usize, DispositionError> {
     if out.is_unbounded() {
         out.reserve(charset.len() + language.map_or(0, <[u8]>::len) + raw_value.len() + 16);
     }
     write_atomic(out, |o| write_ext_value_inner(charset, language, raw_value, o))
-}
-#[doc = "Transactionally encodes an RFC 8187 extended parameter value (`charset'language'value-chars`) into `out`, rejecting CR/LF/NUL/CTL bytes (`< 0x20` or `0x7F`)."]
-#[inline(always)]
-pub fn encode_ext_value<S: ByteSink + ?Sized>(charset: &[u8], language: Option<&[u8]>, raw_value: &[u8], out: &mut S) -> Result<usize, DispositionError> {
-    encode_ext_value_dyn(charset, language, raw_value, &mut crate::sink::DynSinkRef(out))
 }
 #[doc = "Transactionally encodes a UTF-8 string as an RFC 8187 `UTF-8'<lang>'<percent-encoded>` value into `out`, rejecting CR/LF/NUL/CTL bytes."]
 #[inline]

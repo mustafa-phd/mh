@@ -19,7 +19,7 @@
 
 use core::fmt;
 
-use crate::{base64, doc_err_enum, ensure, eq_ascii_ci_fast, sink::write_atomic, trim_ows, ByteSink, SinkOverflow, TypedHeader, TypedHeaderName};
+use crate::{_swar, base64, chunk16, doc_err_enum, ensure, eq_ascii_ci_fast, read_le_u64, sink::write_atomic, swar_bad_alnum8, swar_bad_vchar8, trim_ows, ByteSink, SinkOverflow, TypedHeader, TypedHeaderName};
 
 doc_err_enum! {
     /// Error returned when parsing or building a W3C CSP Level 3 header value.
@@ -313,7 +313,7 @@ fn split_next_byte<'a>(rest: &mut &'a [u8], delim: u8) -> Option<&'a [u8]> {
     if rest.is_empty() {
         return None;
     }
-    let (seg, tail) = match rest.iter().position(|&b| b == delim) {
+    let (seg, tail) = match _swar::find_byte_swar(rest, delim) {
         Some(idx) => (&rest[..idx], &rest[idx + 1..]),
         None => (*rest, b"".as_slice()),
     };
@@ -321,14 +321,36 @@ fn split_next_byte<'a>(rest: &mut &'a [u8], delim: u8) -> Option<&'a [u8]> {
     Some(seg)
 }
 
+#[cold]
+#[inline(never)]
+fn b64_err_or_ctl(tail: &[u8]) -> CspError {
+    for &b in tail {
+        if !is_csp_allowed_wire_byte(b) {
+            return CspError::InvalidControlByte;
+        }
+    }
+    CspError::InvalidSource
+}
+
 #[inline]
 fn validate_directive_name(name: &[u8]) -> Result<(), CspError> {
     ensure!(!name.is_empty(), CspError::InvalidDirectiveName);
-    for &b in name {
+    let mut i = 0usize;
+    while i + 8 <= name.len() {
+        let m = swar_bad_alnum8(read_le_u64(name, i));
+        if m != 0 {
+            i += (m.trailing_zeros() >> 3) as usize;
+            break;
+        }
+        i += 8;
+    }
+    while i < name.len() {
+        let b = name[i];
         if !is_csp_allowed_wire_byte(b) {
             return Err(CspError::InvalidControlByte);
         }
         ensure!(is_csp_name_byte(b), CspError::InvalidDirectiveName);
+        i += 1;
     }
     Ok(())
 }
@@ -336,28 +358,64 @@ fn validate_directive_name(name: &[u8]) -> Result<(), CspError> {
 #[inline]
 fn validate_raw_source(src: &[u8]) -> Result<(), CspError> {
     ensure!(!src.is_empty(), CspError::InvalidSource);
-    for &b in src {
+    let mut i = 0usize;
+    while i + 8 <= src.len() {
+        let w = read_le_u64(src, i);
+        let m = swar_bad_vchar8(w) | _swar::word_has_mask(w, b' ') | _swar::word_has_mask(w, b';') | _swar::word_has_mask(w, b',');
+        if m != 0 {
+            i += (m.trailing_zeros() >> 3) as usize;
+            break;
+        }
+        i += 8;
+    }
+    while i < src.len() {
+        let b = src[i];
         if !is_csp_allowed_wire_byte(b) {
             return Err(CspError::InvalidControlByte);
         }
         ensure!(b > 0x20 && b != b';' && b != b',', CspError::InvalidSource);
+        i += 1;
     }
     Ok(())
 }
 
 #[inline]
 fn validate_b64_token(val: &[u8]) -> Result<(), CspError> {
-    ensure!(!val.is_empty(), CspError::InvalidSource);
-    for &b in val {
-        if !is_csp_allowed_wire_byte(b) {
-            return Err(CspError::InvalidControlByte);
+    let len = val.len();
+    ensure!(len > 0, CspError::InvalidSource);
+    let pad = if val[len - 1] == b'=' { 1 + usize::from(len >= 2 && val[len - 2] == b'=') } else { 0 };
+    let body_len = len - pad;
+    if body_len == 0 {
+        return Err(b64_err_or_ctl(val));
+    }
+    let body = &val[..body_len];
+    if body_len >= 16 && base64::is_valid_standard_body(body) {
+        if pad > 0 && (!len.is_multiple_of(4) || !base64::trailing_bits_ok(val, pad)) {
+            return Err(CspError::InvalidSource);
+        }
+        return Ok(());
+    }
+    let mut has_url = false;
+    for (idx, &b) in body.iter().enumerate() {
+        if b.is_ascii_alphanumeric() || b == b'+' || b == b'/' {
+            continue;
+        }
+        if b == b'-' || b == b'_' {
+            has_url = true;
+            continue;
+        }
+        return Err(b64_err_or_ctl(&val[idx..]));
+    }
+    if pad > 0 {
+        ensure!(len.is_multiple_of(4), CspError::InvalidSource);
+        if !has_url {
+            ensure!(base64::trailing_bits_ok(val, pad), CspError::InvalidSource);
         }
     }
-    ensure!(base64::is_valid_csp_token(val), CspError::InvalidSource);
     Ok(())
 }
 
-/// Validates a W3C CSP Level 3 serialized policy list in a single pass.
+/// Validates a W3C CSP Level 3 serialized policy list in a single SIMD/SWAR-accelerated pass.
 fn validate_csp_wire(input: &[u8]) -> Result<(), CspError> {
     ensure!(!input.is_empty(), CspError::Empty);
     let mut i = 0usize;
@@ -376,6 +434,14 @@ fn validate_csp_wire(input: &[u8]) -> Result<(), CspError> {
                 continue;
             }
             let name_start = i;
+            while i + 8 <= len {
+                let m = swar_bad_alnum8(read_le_u64(input, i));
+                if m != 0 {
+                    i += (m.trailing_zeros() >> 3) as usize;
+                    break;
+                }
+                i += 8;
+            }
             while i < len {
                 let b = input[i];
                 if b == b';' || b == b',' || is_csp_ws(b) {
@@ -389,15 +455,46 @@ fn validate_csp_wire(input: &[u8]) -> Result<(), CspError> {
             }
             ensure!(i > name_start, CspError::InvalidDirectiveName);
             policy_directives += 1;
-            while i < len {
-                let b = input[i];
-                if b == b';' || b == b',' {
+            loop {
+                while i + 16 <= len {
+                    let c = chunk16(input, i);
+                    let mut m = 0u16;
+                    for (k, &b) in c.iter().enumerate() {
+                        m |= u16::from(b.wrapping_sub(0x20) > 0x5e || b == b';' || b == b',') << k;
+                    }
+                    if m != 0 {
+                        i += m.trailing_zeros() as usize;
+                        break;
+                    }
+                    i += 16;
+                }
+                while i + 8 <= len {
+                    let w = read_le_u64(input, i);
+                    let m = swar_bad_vchar8(w) | _swar::word_has_mask(w, b';') | _swar::word_has_mask(w, b',');
+                    if m != 0 {
+                        i += (m.trailing_zeros() >> 3) as usize;
+                        break;
+                    }
+                    i += 8;
+                }
+                while i < len {
+                    let b = input[i];
+                    if b == b';' || b == b',' {
+                        break;
+                    }
+                    if b.wrapping_sub(0x20) > 0x5e && b != b'\t' {
+                        return Err(CspError::InvalidControlByte);
+                    }
+                    i += 1;
+                }
+                if i >= len || input[i] == b';' || input[i] == b',' {
                     break;
                 }
-                if !is_csp_allowed_wire_byte(b) {
+                if input[i] == b'\t' {
+                    i += 1;
+                } else {
                     return Err(CspError::InvalidControlByte);
                 }
-                i += 1;
             }
             if i < len && input[i] == b';' {
                 i += 1;
@@ -504,13 +601,50 @@ impl<'a> CspPolicy<'a> {
     /// Looks up a standard directive using W3C CSP Level 3 first-directive-wins semantics.
     #[inline]
     pub fn get(&self, directive: CspDirective) -> Option<CspDirectiveEntry<'a>> {
-        self.directives().find(|d| d.kind == Some(directive))
+        let target = directive.as_bytes();
+        let mut rest = self.raw;
+        while let Some(seg) = split_next_byte(&mut rest, b';') {
+            let mut s = 0usize;
+            while s < seg.len() && is_csp_ws(seg[s]) {
+                s += 1;
+            }
+            if s >= seg.len() {
+                continue;
+            }
+            let mut e = s;
+            while e < seg.len() && !is_csp_ws(seg[e]) {
+                e += 1;
+            }
+            let name = &seg[s..e];
+            if name.len() == target.len() && eq_ascii_ci_fast(name, target) {
+                return Some(CspDirectiveEntry { name, kind: Some(directive), value: trim_ows(&seg[e..]) });
+            }
+        }
+        None
     }
 
     /// Looks up a directive by ASCII case-insensitive name using W3C CSP Level 3 first-directive-wins semantics.
     #[inline]
-    pub fn get_name(&self, name: &[u8]) -> Option<CspDirectiveEntry<'a>> {
-        self.directives().find(|d| eq_ascii_ci_fast(d.name, name))
+    pub fn get_name(&self, target: &[u8]) -> Option<CspDirectiveEntry<'a>> {
+        let mut rest = self.raw;
+        while let Some(seg) = split_next_byte(&mut rest, b';') {
+            let mut s = 0usize;
+            while s < seg.len() && is_csp_ws(seg[s]) {
+                s += 1;
+            }
+            if s >= seg.len() {
+                continue;
+            }
+            let mut e = s;
+            while e < seg.len() && !is_csp_ws(seg[e]) {
+                e += 1;
+            }
+            let name = &seg[s..e];
+            if name.len() == target.len() && eq_ascii_ci_fast(name, target) {
+                return Some(CspDirectiveEntry { name, kind: CspDirective::from_bytes(name), value: trim_ows(&seg[e..]) });
+            }
+        }
+        None
     }
 }
 
@@ -562,7 +696,7 @@ macro_rules! def_csp_header {
             /// Returns the first serialized policy in this header value.
             #[inline]
             pub fn first_policy(&self) -> CspPolicy<'a> {
-                let end = self.raw.iter().position(|&b| b == b',').unwrap_or(self.raw.len());
+                let end = _swar::find_byte_swar(self.raw, b',').unwrap_or(self.raw.len());
                 CspPolicy { raw: trim_ows(&self.raw[..end]) }
             }
 
@@ -620,24 +754,80 @@ def_csp_header! {
 }
 
 #[inline]
-fn write_csp_source(src: CspSource<'_>, out: &mut dyn ByteSink) -> Result<(), CspError> {
-    let (prefix, val) = match src {
-        CspSource::Keyword(kw) => return Ok(out.try_extend_from_slice(kw.as_bytes())?),
+fn validate_csp_source(src: CspSource<'_>) -> Result<usize, CspError> {
+    match src {
+        CspSource::Keyword(kw) => Ok(kw.as_bytes().len()),
         CspSource::Raw(raw) => {
             validate_raw_source(raw)?;
-            return Ok(out.try_extend_from_slice(raw)?);
+            Ok(raw.len())
         }
-        CspSource::Nonce(val) => (b"'nonce-".as_slice(), val),
-        CspSource::Hash(alg, val) => (alg.prefix_bytes(), val),
-    };
-    validate_b64_token(val)?;
-    out.try_extend_from_slice(prefix)?;
-    out.try_extend_from_slice(val)?;
-    Ok(out.try_push(b'\'')?)
+        CspSource::Nonce(val) => {
+            validate_b64_token(val)?;
+            Ok(7 + val.len() + 1)
+        }
+        CspSource::Hash(alg, val) => {
+            validate_b64_token(val)?;
+            Ok(alg.prefix_bytes().len() + val.len() + 1)
+        }
+    }
 }
 
+#[inline]
+fn write_csp_source_to_slice(src: CspSource<'_>, dst: &mut [u8], pos: &mut usize) {
+    match src {
+        CspSource::Keyword(kw) => {
+            let b = kw.as_bytes();
+            dst[*pos..*pos + b.len()].copy_from_slice(b);
+            *pos += b.len();
+        }
+        CspSource::Raw(raw) => {
+            dst[*pos..*pos + raw.len()].copy_from_slice(raw);
+            *pos += raw.len();
+        }
+        CspSource::Nonce(val) => {
+            dst[*pos..*pos + 7].copy_from_slice(b"'nonce-");
+            *pos += 7;
+            dst[*pos..*pos + val.len()].copy_from_slice(val);
+            *pos += val.len();
+            dst[*pos] = b'\'';
+            *pos += 1;
+        }
+        CspSource::Hash(alg, val) => {
+            let p = alg.prefix_bytes();
+            dst[*pos..*pos + p.len()].copy_from_slice(p);
+            *pos += p.len();
+            dst[*pos..*pos + val.len()].copy_from_slice(val);
+            *pos += val.len();
+            dst[*pos] = b'\'';
+            *pos += 1;
+        }
+    }
+}
+
+#[inline]
+fn write_csp_source_validated(src: CspSource<'_>, out: &mut dyn ByteSink) -> Result<(), CspError> {
+    match src {
+        CspSource::Keyword(kw) => Ok(out.try_extend_from_slice(kw.as_bytes())?),
+        CspSource::Raw(raw) => Ok(out.try_extend_from_slice(raw)?),
+        CspSource::Nonce(val) => {
+            out.try_extend_from_slice(b"'nonce-")?;
+            out.try_extend_from_slice(val)?;
+            Ok(out.try_push(b'\'')?)
+        }
+        CspSource::Hash(alg, val) => {
+            out.try_extend_from_slice(alg.prefix_bytes())?;
+            out.try_extend_from_slice(val)?;
+            Ok(out.try_push(b'\'')?)
+        }
+    }
+}
+
+#[cold]
 #[inline(never)]
-fn write_directive_dyn(out: &mut dyn ByteSink, need_semi: bool, name: &[u8], sources: &[CspSource<'_>], extra: Option<CspSource<'_>>) -> Result<(), CspError> {
+fn write_directive_long_dyn(out: &mut dyn ByteSink, total_len: usize, need_semi: bool, name: &[u8], sources: &[CspSource<'_>], extra: Option<CspSource<'_>>) -> Result<(), CspError> {
+    if out.is_unbounded() {
+        out.reserve(total_len);
+    }
     write_atomic(out, |s| -> Result<(), CspError> {
         if need_semi {
             s.try_extend_from_slice(b"; ")?;
@@ -645,11 +835,11 @@ fn write_directive_dyn(out: &mut dyn ByteSink, need_semi: bool, name: &[u8], sou
         s.try_extend_from_slice(name)?;
         for &src in sources {
             s.try_push(b' ')?;
-            write_csp_source(src, s)?;
+            write_csp_source_validated(src, s)?;
         }
         if let Some(src) = extra {
             s.try_push(b' ')?;
-            write_csp_source(src, s)?;
+            write_csp_source_validated(src, s)?;
         }
         Ok(())
     })?;
@@ -686,7 +876,37 @@ impl<'s, S: ByteSink + ?Sized> CspBuilder<'s, S> {
 
     #[inline]
     fn write_directive(&mut self, name: &[u8], sources: &[CspSource<'_>], extra: Option<CspSource<'_>>) -> Result<&mut Self, CspError> {
-        write_directive_dyn(&mut crate::sink::DynSinkRef(self.out), self.has_directive_in_policy, name, sources, extra)?;
+        let need_semi = self.has_directive_in_policy;
+        let mut total_len = if need_semi { 2 } else { 0 } + name.len();
+        for &src in sources {
+            total_len += 1 + validate_csp_source(src)?;
+        }
+        if let Some(src) = extra {
+            total_len += 1 + validate_csp_source(src)?;
+        }
+        if total_len <= 256 {
+            let (mut buf, mut pos) = ([0u8; 256], 0usize);
+            if need_semi {
+                buf[0] = b';';
+                buf[1] = b' ';
+                pos = 2;
+            }
+            buf[pos..pos + name.len()].copy_from_slice(name);
+            pos += name.len();
+            for &src in sources {
+                buf[pos] = b' ';
+                pos += 1;
+                write_csp_source_to_slice(src, &mut buf, &mut pos);
+            }
+            if let Some(src) = extra {
+                buf[pos] = b' ';
+                pos += 1;
+                write_csp_source_to_slice(src, &mut buf, &mut pos);
+            }
+            self.out.try_extend_from_slice(&buf[..pos])?;
+        } else {
+            write_directive_long_dyn(&mut crate::sink::DynSinkRef(self.out), total_len, need_semi, name, sources, extra)?;
+        }
         self.has_directive_in_policy = true;
         self.has_policy = true;
         Ok(self)
@@ -724,9 +944,10 @@ impl<'s, S: ByteSink + ?Sized> CspBuilder<'s, S> {
     }
 
     /// Starts a new comma-separated policy in a multi-policy CSP header.
+    #[inline]
     pub fn next_policy(&mut self) -> Result<&mut Self, CspError> {
         ensure!(self.has_directive_in_policy, CspError::Empty);
-        write_atomic(&mut crate::sink::DynSinkRef(self.out), |s| -> Result<(), CspError> { Ok(s.try_extend_from_slice(b", ")?) })?;
+        self.out.try_extend_from_slice(b", ")?;
         self.has_directive_in_policy = false;
         Ok(self)
     }

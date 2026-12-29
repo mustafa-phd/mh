@@ -197,7 +197,7 @@ pub mod sfv {
         (b0.is_ascii_alphabetic() || b0 == b'*').then(|| scan_token_tail(s, start + 1))
     }
     #[inline(always)]
-    fn is_valid_key(k: &[u8]) -> bool {
+    pub(crate) fn is_valid_key(k: &[u8]) -> bool {
         scan_key_end(k, 0) == Some(k.len())
     }
     #[inline]
