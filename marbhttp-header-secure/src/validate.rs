@@ -7,6 +7,84 @@ use crate::{
     SecureConfig, SecureError, SecureMetadata, Span, LEN_MASK, SEC_FIRST_BYTE_STATIC,
 };
 
+/// Typed result of a fused SIMD framing header scan.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FusedScan {
+    host_p: u64,
+    cl_val: u64,
+    rem: u64,
+    flags: u8,
+}
+impl FusedScan {
+    const FL_KEEP_ALIVE: u8 = 1 << 0;
+    const FL_CLOSE: u8 = 1 << 1;
+    const FL_CONN_MASK: u8 = Self::FL_KEEP_ALIVE | Self::FL_CLOSE;
+    const FL_CL: u8 = 1 << 2;
+    const FL_TE_CHUNKED: u8 = 1 << 3;
+    const FL_CL_TE_MASK: u8 = Self::FL_CL | Self::FL_TE_CHUNKED;
+    const FL_HOST: u8 = 1 << 4;
+    const FL_NON_HOST_MASK: u8 = Self::FL_CONN_MASK | Self::FL_CL_TE_MASK;
+
+    /// Returns an empty fused scan result with no flags or remainder mask set.
+    #[inline(always)]
+    pub const fn empty() -> Self {
+        Self { host_p: 0, cl_val: 0, rem: 0, flags: 0 }
+    }
+    /// Returns `true` if a `Content-Length` header was recorded.
+    #[inline(always)]
+    pub const fn has_cl(self) -> bool {
+        (self.flags & Self::FL_CL) != 0
+    }
+    /// Returns the parsed `Content-Length` value, if present.
+    #[inline(always)]
+    pub const fn content_length(self) -> Option<u64> {
+        if self.has_cl() {
+            Some(self.cl_val)
+        } else {
+            None
+        }
+    }
+    /// Returns `true` if `Transfer-Encoding: chunked` was recorded.
+    #[inline(always)]
+    pub const fn is_chunked(self) -> bool {
+        (self.flags & Self::FL_TE_CHUNKED) != 0
+    }
+    /// Returns `true` if a `Host` header was recorded.
+    #[inline(always)]
+    pub const fn has_host(self) -> bool {
+        (self.flags & Self::FL_HOST) != 0
+    }
+    /// Returns the recorded `Host` header value span, if present.
+    #[inline(always)]
+    pub const fn host_span(self) -> Option<Span> {
+        if self.has_host() {
+            Some(Span { off: self.host_p as u32, len: (self.host_p >> 32) as u32 })
+        } else {
+            None
+        }
+    }
+    /// Returns the recorded `Connection` keep-alive/close signals.
+    #[inline(always)]
+    pub const fn connection_signals(self) -> ConnectionSignals {
+        ConnectionSignals::_from_bits(self.flags & Self::FL_CONN_MASK)
+    }
+    /// Returns the bitmask of header indices that still require full `FramingState` validation.
+    #[inline(always)]
+    pub const fn rem_mask(self) -> u64 {
+        self.rem
+    }
+    /// Returns `true` if any headers remain for full `FramingState` validation.
+    #[inline(always)]
+    pub const fn has_rem(self) -> bool {
+        self.rem != 0
+    }
+    /// Returns `true` if no remainder headers and no non-`Host` framing/connection flags were recorded.
+    #[inline(always)]
+    pub const fn is_simple(self) -> bool {
+        self.rem == 0 && (self.flags & Self::FL_NON_HOST_MASK) == 0
+    }
+}
 /// Incremental framing validator shared by post-parse validators and fused SIMD parsers.
 #[doc(hidden)]
 #[derive(Clone, Debug)]
@@ -338,18 +416,24 @@ impl FramingState {
         }
         Ok((cl.then_some(self.cl_value), has(FS_CHUNK)))
     }
+    #[doc = "Returns an empty fused scan result for messages with no security-relevant headers."]
+    #[doc(hidden)]
+    #[inline(always)]
+    pub const fn _empty_fused() -> FusedScan {
+        FusedScan::empty()
+    }
     #[doc = "Seeds already-scanned fused framing flags and Content-Length before feeding remaining security headers."]
     #[doc(hidden)]
     #[inline(always)]
-    pub fn _seed_fused(&mut self, cl_val: u64, fl: u8, host_span: Option<Span>) {
-        if (fl & 4) != 0 {
+    pub fn _seed_fused(&mut self, scan: FusedScan, host_span: Option<Span>) {
+        if let Some(cl_val) = scan.content_length() {
             self.flags |= FS_CL;
             self.cl_value = cl_val;
         }
-        if (fl & 8) != 0 {
+        if scan.is_chunked() {
             self.flags |= FS_TE | FS_CHUNK;
         }
-        self.flags |= ((fl & 3) as u32) << 13;
+        self.flags |= u32::from(scan.flags & FusedScan::FL_CONN_MASK) << 13;
         if let Some(hs) = host_span {
             self.flags |= FS_HOST;
             self.host_span = hs;
@@ -357,7 +441,7 @@ impl FramingState {
     }
     #[cold]
     #[inline(never)]
-    fn scan_fused_other<const IS_RESP: bool>(pre: &[u8], hdr: Header, idx: usize, (mut rem, fl): (u64, u8)) -> Option<(u64, u8)> {
+    fn scan_fused_other<const IS_RESP: bool>(pre: &[u8], hdr: Header, idx: usize, mut rem: u64) -> Option<u64> {
         let (no, nl_u) = (hdr.name.off as usize, hdr.name.len as usize);
         let ns = pre.get(no..no + nl_u)?;
         if IS_RESP {
@@ -367,69 +451,68 @@ impl FramingState {
         } else {
             rem |= 1u64 << idx;
         }
-        Some((rem, fl))
+        Some(rem)
     }
     #[inline]
-    fn scan_fused_sec_hdr<const IS_RESP: bool>(
-        pre: &[u8], hdr: Header, idx: usize, (ver, code, max_cl, allow_te): (u8, u16, u64, bool), (mut host_p, mut cl_val, mut rem, mut fl): (u64, u64, u64, u8),
-    ) -> Option<(u64, u64, u64, u8)> {
+    fn scan_fused_sec_hdr<const IS_RESP: bool>(pre: &[u8], hdr: Header, idx: usize, (ver, code, max_cl, allow_te): (u8, u16, u64, bool), mut scan: FusedScan) -> Option<FusedScan> {
         let (no, nl) = (hdr.name.off as usize, hdr.name.len as usize);
         let b0 = *pre.get(no)?;
         let hash_bits = if IS_RESP { SEC_HASH_MASK_RESP } else { SEC_HASH_MASK_REQ };
         if ((hash_bits >> (nl + ((b0 & 31) as usize))) & 1) != 0 {
             if !IS_RESP && nl == 4 {
                 if pre.len() >= no + 4 && is_host_name_4(pre, no) {
-                    if (fl & 16) != 0 {
+                    if scan.has_host() {
                         return None;
                     }
-                    (fl, host_p) = (fl | 16, (hdr.value.off as u64) | ((hdr.value.len as u64) << 32));
+                    scan.flags |= FusedScan::FL_HOST;
+                    scan.host_p = (hdr.value.off as u64) | ((hdr.value.len as u64) << 32);
                 }
             } else if nl == 10 {
                 if pre.len() >= no + 10 && is_connection_name_10(pre, no) {
                     let cb = (match_conn_fast(hdr.value.get(pre)?) >> 13) as u8;
-                    if (cb & 3) != 0 {
-                        fl |= cb;
+                    if (cb & FusedScan::FL_CONN_MASK) != 0 {
+                        scan.flags |= cb;
                     } else {
-                        rem |= 1u64 << idx;
+                        scan.rem |= 1u64 << idx;
                     }
                 }
             } else if nl == 14 && (b0 | 0x20) == b'c' {
                 let ns = pre.get(no..no + 14)?;
                 if _swar::is_content_length_14(ns) {
-                    if (fl & 4) != 0 || (IS_RESP && (code < 200 || code == 204)) {
+                    if scan.has_cl() || (IS_RESP && (code < 200 || code == 204)) {
                         return None;
                     }
-                    (fl, cl_val) = (fl | 4, parse_cl_fast(hdr.value.get(pre)?, max_cl)?);
+                    scan.cl_val = parse_cl_fast(hdr.value.get(pre)?, max_cl)?;
+                    scan.flags |= FusedScan::FL_CL;
                 }
             } else if nl == 17 {
                 let ns = pre.get(no..no + 17)?;
                 if _swar::is_transfer_encoding_17(ns) {
-                    if (fl & 8) != 0 || ver != 1 || (IS_RESP && (code < 200 || code == 204 || code == 304)) {
+                    if scan.is_chunked() || ver != 1 || (IS_RESP && (code < 200 || code == 204 || code == 304)) {
                         return None;
                     }
                     if eq_ascii_7(hdr.value.get(pre)?, b"chun", b"nked") {
-                        fl |= 8;
+                        scan.flags |= FusedScan::FL_TE_CHUNKED;
                     } else if allow_te {
-                        rem |= 1u64 << idx;
+                        scan.rem |= 1u64 << idx;
                     } else {
                         return None;
                     }
                 }
             } else {
-                (rem, fl) = Self::scan_fused_other::<IS_RESP>(pre, hdr, idx, (rem, fl))?;
+                scan.rem = Self::scan_fused_other::<IS_RESP>(pre, hdr, idx, scan.rem)?;
             }
         }
-        Some((host_p, cl_val, rem, fl))
+        Some(scan)
     }
     #[doc = "Fast masked header framing scan using a precomputed `sec_mask` from the SIMD fused pass (works identically in `std` and `no_std`)."]
     #[doc(hidden)]
-    #[cold]
-    #[inline(never)]
-    pub fn _scan_fused_masked<const IS_RESP: bool>(pre: &[u8], init: &[Header], mut sec_mask: u64, ver: u8, code: u16, g: &SecureConfig) -> Option<(u64, u64, u64, u8)> {
+    #[inline]
+    pub fn _scan_fused_masked<const IS_RESP: bool>(pre: &[u8], init: &[Header], mut sec_mask: u64, ver: u8, code: u16, g: &SecureConfig) -> Option<FusedScan> {
         if init.len() > 64 {
             return None;
         }
-        let (mut host_p, mut cl_val, mut rem, mut fl) = (0u64, 0u64, 0u64, 0u8);
+        let mut scan = FusedScan::empty();
         let cfg = (ver, code, g.max_content_length, g.allow_te_list);
         while sec_mask != 0 {
             let idx = sec_mask.trailing_zeros() as usize;
@@ -437,14 +520,15 @@ impl FramingState {
             if idx >= init.len() {
                 return None;
             }
-            (host_p, cl_val, rem, fl) = Self::scan_fused_sec_hdr::<IS_RESP>(pre, init[idx], idx, cfg, (host_p, cl_val, rem, fl))?;
+            scan = Self::scan_fused_sec_hdr::<IS_RESP>(pre, init[idx], idx, cfg, scan)?;
         }
-        ((fl & 12) != 12).then_some((host_p, cl_val, rem, fl))
+        ((scan.flags & FusedScan::FL_CL_TE_MASK) != FusedScan::FL_CL_TE_MASK).then_some(scan)
     }
     #[doc = "Fast fused header framing scan for SIMD-validated underscore-free headers (works identically in `std` and `no_std`)."]
     #[doc(hidden)]
-    #[inline]
-    pub fn _scan_fused_fast<const IS_RESP: bool>(pre: &[u8], init: &[Header], ver: u8, code: u16, g: &SecureConfig) -> Option<(u64, u64, u64, u8)> {
+    #[cold]
+    #[inline(never)]
+    pub fn _scan_fused_fast<const IS_RESP: bool>(pre: &[u8], init: &[Header], ver: u8, code: u16, g: &SecureConfig) -> Option<FusedScan> {
         if init.len() > 64 {
             return None;
         }
@@ -456,20 +540,20 @@ impl FramingState {
             return None;
         }
         let len_bits = if IS_RESP { SEC_LEN_MASK_RESP } else { SEC_LEN_MASK_REQ };
-        let (mut host_p, mut cl_val, mut rem, mut fl) = (0u64, 0u64, 0u64, 0u8);
+        let mut scan = FusedScan::empty();
         let cfg = (ver, code, g.max_content_length, g.allow_te_list);
         let check_max_n = pre.len() > max_n;
         for (idx, &hdr) in init.iter().enumerate() {
             let nl = hdr.name.len as usize;
             if nl <= 17 {
                 if ((len_bits >> nl) & 1) != 0 {
-                    (host_p, cl_val, rem, fl) = Self::scan_fused_sec_hdr::<IS_RESP>(pre, hdr, idx, cfg, (host_p, cl_val, rem, fl))?;
+                    scan = Self::scan_fused_sec_hdr::<IS_RESP>(pre, hdr, idx, cfg, scan)?;
                 }
             } else if check_max_n && nl > max_n {
                 return None;
             }
         }
-        ((fl & 12) != 12).then_some((host_p, cl_val, rem, fl))
+        ((scan.flags & FusedScan::FL_CL_TE_MASK) != FusedScan::FL_CL_TE_MASK).then_some(scan)
     }
     #[cold]
     #[inline(never)]

@@ -1398,11 +1398,11 @@ fn origin_target_fast_fallback(pre: &[u8], off: usize, len: usize) -> bool {
 #[cold]
 #[inline(never)]
 fn finish_secure_masked<const IS_RESP: bool>(
-    b: &[u8], pre: &[u8], init: &[Header], mut sec_mask: u64, host_span: Option<Span>, (cl_val, fl, ver_crlf, code): (u64, u8, u8, u16), g: &SecureConfig,
+    b: &[u8], pre: &[u8], init: &[Header], mut sec_mask: u64, seed: impl FnOnce(&mut FramingState), (ver_crlf, code): (u8, u16), g: &SecureConfig,
 ) -> Result<SecureMetadata, SecureError> {
     let ver = ver_crlf & 0x7f;
     let mut f = if IS_RESP { FramingState::new_response(g) } else { FramingState::new(g) };
-    f._seed_fused(cl_val, fl, host_span);
+    seed(&mut f);
     f.record_crlf((ver_crlf & 0x80) != 0);
     while sec_mask != 0 {
         let i = sec_mask.trailing_zeros() as usize;
@@ -1410,116 +1410,6 @@ fn finish_secure_masked<const IS_RESP: bool>(
         f.header_no_underscores(pre, init[i].name, init[i].value, ver, true);
     }
     f.finish(b, None, None, ver, IS_RESP.then_some(code))
-}
-#[cold]
-#[inline(never)]
-fn scan_fused_fast_cold<const IS_RESP: bool>(pre_n: &[u8], init: &[Header], ver: u8, code: u16, g: &SecureConfig) -> Option<(u64, u64, u64, u8)> {
-    FramingState::_scan_fused_fast::<IS_RESP>(pre_n, init, ver, code, g)
-}
-#[inline(always)]
-fn parse_cl_digits_fast(v: &[u8], max_cl: u64) -> Option<u64> {
-    if v.is_empty() || v.len() > 20 {
-        return None;
-    }
-    let mut acc = 0u64;
-    for &b in v {
-        let d = b.wrapping_sub(b'0');
-        if d > 9 {
-            return None;
-        }
-        acc = acc.checked_mul(10)?.checked_add(d as u64)?;
-    }
-    (acc <= max_cl).then_some(acc)
-}
-#[cold]
-#[inline(never)]
-fn classify_rare_sec_header_cold<const IS_RESP: bool>(pre_n: &[u8], h: Header, idx: usize, ver: u8, code: u16, fl: &mut u8, rem_mask: &mut u64) -> bool {
-    let (off, nl) = (h.name.off as usize, h.name.len as usize);
-    if nl == 17 {
-        if let Some(ns) = pre_n.get(off..off + 17)
-            && marbhttp_header_secure::_swar::is_transfer_encoding_17(ns)
-        {
-            if (*fl & 12) != 0 {
-                return false;
-            }
-            let (vo, vl) = (h.value.off as usize, h.value.len as usize);
-            if ver == 1 && !(IS_RESP && (code < 200 || code == 204 || code == 304)) && vl == 7 && marbhttp_header_secure::_swar::is_chunked_7(pre_n, vo) {
-                *fl |= 8;
-            } else {
-                *rem_mask |= 1u64 << idx;
-            }
-        }
-    } else if let Some(&b0) = pre_n.get(off) {
-        let lc = b0 | 0x20;
-        if (nl == 6 && !IS_RESP && lc == b'e') || (nl == 7 && lc == b'u') {
-            *rem_mask |= 1u64 << idx;
-        }
-    }
-    true
-}
-#[cold]
-#[inline(never)]
-fn finish_rem_mask_cold<const IS_RESP: bool>(pre_n: &[u8], init: &[Header], rem_mask: u64, (ver, code): (u8, u16), g: &SecureConfig, (host_p, cl_val, fl): (u64, u64, u8)) -> Option<(u64, u64, u64, u8)> {
-    let (_, cl2, rem, fl2) = FramingState::_scan_fused_masked::<IS_RESP>(pre_n, init, rem_mask, ver, code, g)?;
-    let fl_all = fl | fl2;
-    ((fl_all & 12) != 12).then_some((host_p, if (fl & 4) != 0 { cl_val } else { cl2 }, rem, fl_all))
-}
-#[inline]
-fn scan_fused_masked_hot<const IS_RESP: bool>(pre_n: &[u8], init: &[Header], mut sec_mask: u64, ver: u8, code: u16, g: &SecureConfig) -> Option<(u64, u64, u64, u8)> {
-    let (mut host_p, mut cl_val, mut rem_mask, mut fl) = (0u64, 0u64, 0u64, 0u8);
-    while sec_mask != 0 {
-        let idx = sec_mask.trailing_zeros() as usize;
-        sec_mask &= sec_mask - 1;
-        let h = *init.get(idx)?;
-        let (off, nl) = (h.name.off as usize, h.name.len as usize);
-        if !IS_RESP && nl == 4 {
-            if let Some(w4) = crate::simd::get_le_u32(pre_n, off)
-                && marbhttp_header_secure::_swar::is_host_w4(w4 | 0x2020_2020)
-            {
-                if (fl & 16) != 0 {
-                    return None;
-                }
-                fl |= 16;
-                host_p = (h.value.off as u64) | ((h.value.len as u64) << 32);
-            }
-            continue;
-        }
-        if nl == 10 {
-            if marbhttp_header_secure::_swar::is_connection_10(pre_n, off) {
-                let (vo, vl) = (h.value.off as usize, h.value.len as usize);
-                if vl == 10 && marbhttp_header_secure::_swar::is_keep_alive_10(pre_n, vo) {
-                    fl |= 1;
-                } else if vl == 5 && marbhttp_header_secure::_swar::is_close_5(pre_n, vo) {
-                    fl |= 2;
-                } else {
-                    rem_mask |= 1u64 << idx;
-                }
-            }
-            continue;
-        }
-        if nl == 14 {
-            if let Some(ns) = pre_n.get(off..off + 14) {
-                if marbhttp_header_secure::_swar::is_content_length_14(ns) {
-                    if (fl & 12) != 0 || (IS_RESP && (code < 200 || code == 204)) {
-                        return None;
-                    }
-                    cl_val = parse_cl_digits_fast(h.value.get(pre_n)?, g.max_content_length)?;
-                    fl |= 4;
-                } else if !IS_RESP && (ns[0] | 0x20) == b'h' {
-                    rem_mask |= 1u64 << idx;
-                }
-            }
-            continue;
-        }
-        if !classify_rare_sec_header_cold::<IS_RESP>(pre_n, h, idx, ver, code, &mut fl, &mut rem_mask) {
-            return None;
-        }
-    }
-    if rem_mask == 0 {
-        Some((host_p, cl_val, 0, fl))
-    } else {
-        finish_rem_mask_cold::<IS_RESP>(pre_n, init, rem_mask, (ver, code), g, (host_p, cl_val, fl))
-    }
 }
 #[inline]
 fn try_secure_req_fast(b: &[u8], pre: &[u8], h: &RequestHead, init: &[Header], (packed, sec_mask): (u64, u64), mh: usize, g: &SecureConfig) -> Option<Result<SecureStatus, SecureError>> {
@@ -1531,29 +1421,28 @@ fn try_secure_req_fast(b: &[u8], pre: &[u8], h: &RequestHead, init: &[Header], (
         return None;
     }
     let pre_n = pre.get(..n)?;
-    let (host_p, cl_val, rem, fl) = if (packed & crate::simd::FUSED_SEC_MASK_BIT) != 0 && pre_n.len() <= g.max_value && g.max_name >= 63 {
+    let scan = if (packed & crate::simd::FUSED_SEC_MASK_BIT) != 0 && pre_n.len() <= g.max_value && g.max_name >= 63 {
         if sec_mask == 0 {
-            (0, 0, 0, 0)
+            FramingState::_empty_fused()
         } else {
-            scan_fused_masked_hot::<false>(pre_n, init, sec_mask, h.version, 0, g)?
+            FramingState::_scan_fused_masked::<false>(pre_n, init, sec_mask, h.version, 0, g)?
         }
     } else {
-        scan_fused_fast_cold::<false>(pre_n, init, h.version, 0, g)?
+        FramingState::_scan_fused_fast::<false>(pre_n, init, h.version, 0, g)?
     };
-    let (simple, has_host) = (rem == 0 && (fl & 15) == 0, (fl & 16) != 0);
-    if h.version == 1 && !has_host {
+    let (simple, host) = (scan.is_simple(), scan.host_span());
+    if h.version == 1 && host.is_none() {
         return simple.then_some(Err(SecureError::MissingHost));
     }
-    let host = has_host.then_some(Span { off: host_p as u32, len: (host_p >> 32) as u32 });
     if let Some(hs) = host
         && !crate::simd::host_valid_fast(pre, hs)
     {
         return simple.then_some(Err(SecureError::MalformedHost));
     }
-    let m = if rem == 0 {
-        SecureMetadata::_new(((fl & 4) != 0).then_some(cl_val), (fl & 8) != 0, host, None, false, ConnectionSignals::_from_bits(fl & 3))
+    let m = if !scan.has_rem() {
+        SecureMetadata::_new(scan.content_length(), scan.is_chunked(), host, None, false, scan.connection_signals())
     } else {
-        match finish_secure_masked::<false>(b, pre, init, rem, host, (cl_val, fl, (h.version & 0x7f) | (u8::from(meta.strict_crlf) << 7), 0), g) {
+        match finish_secure_masked::<false>(b, pre, init, scan.rem_mask(), |f| f._seed_fused(scan, host), ((h.version & 0x7f) | (u8::from(meta.strict_crlf) << 7), 0), g) {
             Ok(m) => m,
             Err(e) => return Some(Err(e)),
         }
@@ -1567,19 +1456,19 @@ fn try_secure_resp_fast(b: &[u8], pre: &[u8], h: &ResponseHead, init: &[Header],
         return None;
     }
     let pre_n = pre.get(..n)?;
-    let (_, cl_val, rem, fl) = if (packed & crate::simd::FUSED_SEC_MASK_BIT) != 0 && pre_n.len() <= g.max_value && g.max_name >= 63 {
+    let scan = if (packed & crate::simd::FUSED_SEC_MASK_BIT) != 0 && pre_n.len() <= g.max_value && g.max_name >= 63 {
         if sec_mask == 0 {
-            (0, 0, 0, 0)
+            FramingState::_empty_fused()
         } else {
-            scan_fused_masked_hot::<true>(pre_n, init, sec_mask, h.version, h.code, g)?
+            FramingState::_scan_fused_masked::<true>(pre_n, init, sec_mask, h.version, h.code, g)?
         }
     } else {
-        scan_fused_fast_cold::<true>(pre_n, init, h.version, h.code, g)?
+        FramingState::_scan_fused_fast::<true>(pre_n, init, h.version, h.code, g)?
     };
-    let m = if rem == 0 {
-        SecureMetadata::_new(((fl & 4) != 0).then_some(cl_val), (fl & 8) != 0, None, None, false, ConnectionSignals::_from_bits(fl & 3))
+    let m = if !scan.has_rem() {
+        SecureMetadata::_new(scan.content_length(), scan.is_chunked(), None, None, false, scan.connection_signals())
     } else {
-        match finish_secure_masked::<true>(b, pre, init, rem, None, (cl_val, fl, (h.version & 0x7f) | (u8::from(meta.strict_crlf) << 7), h.code), g) {
+        match finish_secure_masked::<true>(b, pre, init, scan.rem_mask(), |f| f._seed_fused(scan, None), ((h.version & 0x7f) | (u8::from(meta.strict_crlf) << 7), h.code), g) {
             Ok(m) => m,
             Err(e) => return Some(Err(e)),
         }
