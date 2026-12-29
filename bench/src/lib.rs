@@ -3326,8 +3326,8 @@ pub mod diff_oracle {
         {
             use marbhttp_body::body::{Body as _, Full};
             use marbhttp_body::codec::{
-                parse_content_encoding, CodecBody, CodecError, ContentEncoding, ContentEncodingDecoder, ContentEncodingEncoder, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, StreamCodec, ZlibDecoder,
-                ZlibEncoder, ZstdDecoder,
+                parse_content_encoding, BrotliDecoder, CodecBody, CodecError, ContentEncoding, ContentEncodingDecoder, ContentEncodingEncoder, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, StreamCodec,
+                ZlibDecoder, ZlibEncoder, ZstdDecoder,
             };
             use marbhttp_body::multipart::MultipartBodyBuilder;
             use marbhttp_body_secure::multipart::{SecureMultipartBodyBuilder, SecureMultipartConfig, SecureMultipartDecoder};
@@ -3361,11 +3361,20 @@ pub mod diff_oracle {
             let cee_def = dbg_ctx("ContentEncodingEncoder deflate", ContentEncodingEncoder::from_token(b"deflate"))?;
             ceq("cee deflate header", &cee_def.content_encoding_header(), &Some("deflate"))?;
             chk_codec_rt("ce-enc-deflate", sample, cee_def, ZlibDecoder::new())?;
-            ceq("ContentEncodingEncoder zstd token rejected", &ContentEncodingEncoder::from_token(b"zstd").err(), &Some(CodecError::UnsupportedEncoding))?;
-            let mut cee_zstd = ContentEncodingEncoder::new(ContentEncoding::Zstd);
-            let mut ztmp = [0u8; 16];
-            ceq("ContentEncodingEncoder zstd process rejected", &cee_zstd.process(sample, &mut ztmp, true), &Err(CodecError::UnsupportedEncoding))?;
-            ceq("ContentEncodingEncoder zstd flush rejected", &cee_zstd.sync_flush(&mut ztmp), &Err(CodecError::UnsupportedEncoding))?;
+            let cee_zstd = dbg_ctx("ContentEncodingEncoder zstd", ContentEncodingEncoder::from_token(b"zstd"))?;
+            ceq("cee zstd header", &cee_zstd.content_encoding_header(), &Some("zstd"))?;
+            chk_codec_rt("ce-enc-zstd", sample, cee_zstd, ZstdDecoder::new())?;
+            let cee_zstd_empty = dbg_ctx("ContentEncodingEncoder zstd empty", ContentEncodingEncoder::from_token(b"zstd"))?;
+            chk_codec_rt("ce-enc-zstd-empty", b"", cee_zstd_empty, ZstdDecoder::new())?;
+            let cee_br = dbg_ctx("ContentEncodingEncoder br", ContentEncodingEncoder::from_token(b"br"))?;
+            ceq("cee br header", &cee_br.content_encoding_header(), &Some("br"))?;
+            chk_codec_rt("ce-enc-br", sample, cee_br, BrotliDecoder::new())?;
+            let cee_br_empty = dbg_ctx("ContentEncodingEncoder br empty", ContentEncodingEncoder::from_token(b"br"))?;
+            chk_codec_rt("ce-enc-br-empty", b"", cee_br_empty, BrotliDecoder::new())?;
+            for unsup in [b"lz4".as_slice(), b"x-unknown".as_slice()] {
+                ceq("ContentEncodingEncoder unsupported rejected", &ContentEncodingEncoder::from_token(unsup).err(), &Some(CodecError::UnsupportedEncoding))?;
+                ceq("ContentEncodingDecoder unsupported rejected", &ContentEncodingDecoder::from_header_with_max_depth(unsup, 4).err(), &Some(CodecError::UnsupportedEncoding))?;
+            }
             let ce_gz = dbg_ctx("ce gz hdr", ContentEncodingDecoder::from_header_with_max_depth(b"gzip", 4))?;
             let ce_gz_out = dbg_ctx("ce gz dec", CodecBody::<_, _, 512>::new(Full::new(gz_wire.as_slice()), ce_gz).collect().collect())?.body;
             cbytes("ContentEncodingDecoder gzip", &ce_gz_out, sample)?;
