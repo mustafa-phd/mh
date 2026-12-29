@@ -44,6 +44,46 @@ doc_enum! {
 }
 impl_default!(H2Role => Self::Server);
 
+/// Declarative RFC 9113 §10.7 outbound padding policy for `DATA`, `HEADERS`, and `PUSH_PROMISE` frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum H2PaddingPolicy {
+    /// Disable outbound frame padding (default; uses the unpadded fast path).
+    #[default]
+    Disabled,
+    /// Append a fixed number of zero padding bytes (`0` behaves as [`Self::Disabled`]).
+    Fixed(u8),
+    /// Align padded frame wire payload length to a multiple of the given block size (`2..=128`; `0` or `1` behaves as [`Self::Disabled`], values above `128` clamp to `128`).
+    BlockAlign(u8),
+    /// Append a deterministic seeded pseudo-random number of zero padding bytes in `min..=max` (if `min > max`, bounds are swapped).
+    RandomRange {
+        /// Inclusive minimum padding length in bytes.
+        min: u8,
+        /// Inclusive maximum padding length in bytes.
+        max: u8,
+    },
+}
+
+impl H2PaddingPolicy {
+    /// Normalizes invalid or degenerate padding parameters into canonical form.
+    #[inline(always)]
+    pub const fn normalize(self) -> Self {
+        match self {
+            Self::Disabled | Self::Fixed(0) | Self::BlockAlign(0 | 1) | Self::RandomRange { min: 0, max: 0 } => Self::Disabled,
+            Self::Fixed(n) => Self::Fixed(n),
+            Self::BlockAlign(a) => Self::BlockAlign(if a > 128 { 128 } else { a }),
+            Self::RandomRange { min, max } => {
+                if min == max {
+                    Self::Fixed(min)
+                } else if min < max {
+                    Self::RandomRange { min, max }
+                } else {
+                    Self::RandomRange { min: max, max: min }
+                }
+            }
+        }
+    }
+}
+
 macro_rules! define_h2_config {
     ($($field:ident: $ty:ty = $default:expr, $setter:ident($arg:ident) = $val:expr, $doc:literal;)*) => {
         /// Security-hardened configuration for an [`H2Connection`].
@@ -76,6 +116,8 @@ define_h2_config! {
     max_rst_stream_per_conn: u32 = 100, with_max_rst_stream_per_conn(v) = v, "Max `RST_STREAM` frames or stream errors per connection burst (CVE-2023-44487 / CVE-2025-8671 guard).";
     rst_stream_window_us: u64 = 10_000_000, with_rst_stream_window_us(v) = v, "Token-bucket refill window in microseconds for `max_rst_stream_per_conn` (`0` disables time-based refill).";
     max_control_frames: u32 = 1_000, with_max_control_frames(v) = v, "Max consecutive control, error, or empty `DATA` frames without progress.";
+    data_frame_budget: Option<u32> = None, with_data_frame_budget(v) = v, "Connection-level small `DATA` framing overhead budget in bytes (`None` defaults to `(initial_connection_window_size / 2).max(25_600)`; `Some(0)` disables).";
+    outbound_padding: H2PaddingPolicy = H2PaddingPolicy::Disabled, with_outbound_padding(v) = v.normalize(), "Declarative RFC 9113 §10.7 outbound padding policy for `DATA`, `HEADERS`, and `PUSH_PROMISE` frames.";
     max_informational_responses: u32 = 8, with_max_informational_responses(v) = v, "Max `1xx` informational responses per stream.";
     initial_window_size: u32 = DEFAULT_INITIAL_WINDOW_SIZE, with_initial_window_size(v) = if v > MAX_WINDOW_SIZE { MAX_WINDOW_SIZE } else { v }, "Initial stream flow-control window size (`0..=2^31 - 1`).";
     initial_connection_window_size: u32 = DEFAULT_INITIAL_WINDOW_SIZE, with_initial_connection_window_size(v) = match v { ..DEFAULT_INITIAL_WINDOW_SIZE => DEFAULT_INITIAL_WINDOW_SIZE, MAX_WINDOW_SIZE.. => MAX_WINDOW_SIZE, v => v }, "Initial connection receive flow-control window size (`65_535..=2^31 - 1`).";
@@ -175,6 +217,8 @@ const MAX_REMOTE_EXTENSION_SETTINGS: usize = 32;
 pub(crate) const MAX_SETTINGS_PARAMS: usize = 64;
 pub(super) const IDLE_MIN_PING_INTERVAL_US: u64 = 7_200_000_000;
 pub(super) const DEFAULT_PRE_ACK_MAX_CONCURRENT_STREAMS: u32 = 100;
+pub(crate) const DATA_FRAME_OVERHEAD_THRESHOLD: usize = 64;
+const DEFAULT_MIN_DATA_FRAME_BUDGET: u32 = 25_600;
 const RST_DECAY_CLEAN_STREAMS: u8 = 8;
 pub(super) const FLAG_METHOD_MASK: u16 = 3 << 3;
 pub(super) const F_FAST_READY: u16 = 1 << 0;
@@ -283,6 +327,9 @@ pub(crate) struct ColdQueues {
     pub(super) reserved_local_streams: u32,
     pub(crate) clean_stream_completions: u8,
     hash_seed: u64,
+    pub(super) padding_rng_state: u64,
+    pub(crate) data_frame_overhead: u32,
+    pub(super) control_frame_streak: u32,
     pub(super) continuation: Option<Box<ContinuationState>>,
     pub(crate) timers: Option<Box<TimerState>>,
     pub(super) ext: Option<Box<ExtState>>,
@@ -496,7 +543,6 @@ pub struct H2Connection {
     pub(crate) cold: Option<Box<ColdQueues>>,
     pub(crate) last_remote_stream_id: u32,
     pub(super) last_local_stream_id: u32,
-    pub(super) next_local_stream_id: u32,
     pub(super) local_open_streams: u32,
     pub(super) remote_open_streams: u32,
     pub(crate) conn_recv_window: i32,
@@ -508,14 +554,13 @@ pub struct H2Connection {
     pub(super) remote_max_header_list_size: u32,
     pub(super) active_max_frame_size: u32,
     pub(super) active_max_concurrent_streams: u32,
-    pub(super) active_max_header_list_size: usize,
+    pub(super) active_max_header_list_size: u32,
     pub(crate) active_initial_window_size: u32,
     pub(super) remote_header_table_size: u32,
     pub(super) remote_max_concurrent_streams: u32,
     pub(crate) local_goaway_last_stream_id: u32,
     pub(super) remote_goaway_last_stream_id: u32,
     pub(crate) rst_stream_count: u32,
-    pub(super) control_frame_streak: u32,
     pub(super) last_stream_error: Option<StreamErrorContext>,
 }
 const _: () = assert!(core::mem::size_of::<H2Connection>() <= 896);
@@ -566,18 +611,107 @@ impl H2Connection {
         self.cold.as_deref().map_or(0, |c| c.pending_conn_release)
     }
     #[inline(always)]
+    pub(super) const fn next_local_stream_id(&self) -> u32 {
+        if self.last_local_stream_id == 0 {
+            if matches!(self.config.role, H2Role::Client) {
+                1
+            } else {
+                2
+            }
+        } else {
+            self.last_local_stream_id.saturating_add(2)
+        }
+    }
+    #[inline(always)]
     pub(super) fn has_continuation(&self) -> bool {
         self.cold.as_deref().is_some_and(|c| c.continuation.is_some())
     }
+    #[inline(always)]
+    pub(crate) const fn effective_data_frame_budget(&self) -> u32 {
+        match self.config.data_frame_budget {
+            Some(v) => v,
+            None => {
+                let half = self.config.initial_connection_window_size / 2;
+                if half > DEFAULT_MIN_DATA_FRAME_BUDGET {
+                    half
+                } else {
+                    DEFAULT_MIN_DATA_FRAME_BUDGET
+                }
+            }
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn replenish_data_frame_overhead(&mut self, bytes: u32) {
+        if bytes > 0
+            && let Some(c) = self.cold.as_deref_mut()
+            && c.data_frame_overhead > 0
+        {
+            let credit = bytes.max(DATA_FRAME_OVERHEAD_THRESHOLD as u32);
+            c.data_frame_overhead = c.data_frame_overhead.saturating_sub(credit);
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn next_padding_rand(&mut self) -> u64 {
+        let seed = self.streams.hash_seed();
+        let c = self.cold_mut();
+        if c.padding_rng_state == 0 {
+            let init = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            c.padding_rng_state = if init == 0 { 0xA076_1D64_78BD_642F } else { init };
+        }
+        c.padding_rng_state = c.padding_rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = c.padding_rng_state;
+        if z == 0 {
+            c.padding_rng_state = 1;
+            z = 1;
+        }
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    #[inline]
+    pub(super) fn select_pad_len(&mut self, payload_len: usize, max_pad_budget: usize) -> u8 {
+        if max_pad_budget < 2 {
+            return 0;
+        }
+        let max_pad = (max_pad_budget - 1).min(u8::MAX as usize) as u8;
+        match self.config.outbound_padding {
+            H2PaddingPolicy::Disabled => 0,
+            H2PaddingPolicy::Fixed(n) => n.min(max_pad),
+            H2PaddingPolicy::BlockAlign(align) => {
+                let a = align as usize;
+                if a <= 1 || payload_len.is_multiple_of(a) {
+                    0
+                } else {
+                    let want = (a - ((payload_len + 1) % a)) as u8;
+                    want.min(max_pad)
+                }
+            }
+            H2PaddingPolicy::RandomRange { min, max } => {
+                let span = (max - min) as u64 + 1;
+                let raw = min + (self.next_padding_rand() % span) as u8;
+                raw.min(max_pad)
+            }
+        }
+    }
     #[inline]
     pub(crate) fn normalize_config_in_place(config: &mut H2Config) -> (usize, u16) {
-        (config.max_frame_size, config.initial_window_size, config.initial_connection_window_size, config.window_update_threshold, config.bdp_max_window_size, config.header_security.allow_extended_connect) = (
+        (
+            config.max_frame_size,
+            config.initial_window_size,
+            config.initial_connection_window_size,
+            config.window_update_threshold,
+            config.bdp_max_window_size,
+            config.header_security.allow_extended_connect,
+            config.outbound_padding,
+        ) = (
             config.max_frame_size.clamp(MIN_MAX_FRAME_SIZE, MAX_MAX_FRAME_SIZE),
             config.initial_window_size.min(MAX_WINDOW_SIZE),
             config.initial_connection_window_size.clamp(DEFAULT_INITIAL_WINDOW_SIZE, MAX_WINDOW_SIZE),
             config.window_update_threshold.min(MAX_WINDOW_SIZE),
             config.bdp_max_window_size.min(MAX_WINDOW_SIZE),
             config.enable_connect_protocol,
+            config.outbound_padding.normalize(),
         );
         let enc_cap = config.encoder_header_table_size.unwrap_or(config.header_table_size);
         let flags = (u16::from(!config.require_preface) * F_FAST_READY)
@@ -602,7 +736,6 @@ impl H2Connection {
         self.cold = None;
         self.last_remote_stream_id = 0;
         self.last_local_stream_id = 0;
-        self.next_local_stream_id = if self.config.role == H2Role::Client { 1 } else { 2 };
         self.local_open_streams = 0;
         self.remote_open_streams = 0;
         self.conn_recv_window = self.config.initial_connection_window_size as i32;
@@ -614,14 +747,13 @@ impl H2Connection {
         self.remote_max_header_list_size = 0;
         self.active_max_frame_size = self.config.max_frame_size;
         self.active_max_concurrent_streams = self.config.max_concurrent_streams;
-        self.active_max_header_list_size = self.config.max_header_list_size;
+        self.active_max_header_list_size = self.config.max_header_list_size.min(u32::MAX as usize) as u32;
         self.active_initial_window_size = self.config.initial_window_size;
         self.remote_header_table_size = DEFAULT_HEADER_TABLE_SIZE.min(enc_cap) as u32;
         self.remote_max_concurrent_streams = 0;
         self.local_goaway_last_stream_id = GOAWAY_NONE;
         self.remote_goaway_last_stream_id = GOAWAY_NONE;
         self.rst_stream_count = 0;
-        self.control_frame_streak = 0;
         self.last_stream_error = None;
         self.flags = flags;
     }
@@ -640,7 +772,6 @@ impl H2Connection {
             cold: None,
             last_remote_stream_id: 0,
             last_local_stream_id: 0,
-            next_local_stream_id: if config.role == H2Role::Client { 1 } else { 2 },
             local_open_streams: 0,
             remote_open_streams: 0,
             conn_recv_window: config.initial_connection_window_size as i32,
@@ -652,14 +783,13 @@ impl H2Connection {
             remote_max_header_list_size: 0,
             active_max_frame_size: config.max_frame_size,
             active_max_concurrent_streams: config.max_concurrent_streams,
-            active_max_header_list_size: config.max_header_list_size,
+            active_max_header_list_size: config.max_header_list_size.min(u32::MAX as usize) as u32,
             active_initial_window_size: config.initial_window_size,
             remote_header_table_size: DEFAULT_HEADER_TABLE_SIZE.min(enc_cap) as u32,
             remote_max_concurrent_streams: 0,
             local_goaway_last_stream_id: GOAWAY_NONE,
             remote_goaway_last_stream_id: GOAWAY_NONE,
             rst_stream_count: 0,
-            control_frame_streak: 0,
             last_stream_error: None,
             flags,
             config,
@@ -932,8 +1062,10 @@ impl H2Connection {
     }
     #[inline(always)]
     pub(super) fn record_control_frame(&mut self) -> Result<(), H2Error> {
-        self.control_frame_streak = self.control_frame_streak.saturating_add(1);
-        ensure!(self.control_frame_streak <= self.config.max_control_frames, H2Error::ControlFrameLimitExceeded);
+        let max_cf = self.config.max_control_frames;
+        let c = self.cold_mut();
+        c.control_frame_streak = c.control_frame_streak.saturating_add(1);
+        ensure!(c.control_frame_streak <= max_cf, H2Error::ControlFrameLimitExceeded);
         Ok(())
     }
 
@@ -1193,7 +1325,6 @@ impl H2Connection {
             Ok(())
         })?;
         conn.last_local_stream_id = 1;
-        conn.next_local_stream_id = 3;
         conn.insert_stream(1, StreamInit { state: StreamState::HalfClosedLocal, expected: None, out_expected: None, headers_received: false, local_headers_sent: true, method, priority: StreamPriority::DEFAULT })?;
         Ok((conn, written))
     }

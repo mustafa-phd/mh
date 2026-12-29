@@ -120,6 +120,7 @@ pub mod error {
         H2cUpgradeDisabled => ProtocolError, Connection, "h2c HTTP/1.1 upgrade is disabled", "`h2c` HTTP/1.1 upgrade is disabled by [`crate::H2Config::allow_h2c_upgrade`]."; InvalidH2cUpgrade => ProtocolError, Connection, "invalid h2c HTTP/1.1 upgrade request", "Invalid HTTP/1.1 `Upgrade: h2c` request or `HTTP2-Settings` header."; SettingsTimeout => SettingsTimeout, Connection, "HTTP/2 SETTINGS ACK timeout", "Peer failed to acknowledge local `SETTINGS` within configured timeout.";
         KeepAliveTimeout => NoError, Connection, "HTTP/2 keep-alive PING ACK timeout", "Peer failed to acknowledge keep-alive `PING` within configured timeout.";
         PingStrikeLimitExceeded => EnhanceYourCalm, Connection, "HTTP/2 peer PING strike limit exceeded", "Peer exceeded configured server `PING` strike limit.";
+        DataFrameBudgetExceeded => EnhanceYourCalm, Connection, "HTTP/2 small DATA frame overhead budget exceeded", "Peer exceeded configured connection-level small `DATA` frame overhead budget.";
         ConnectionAgeGraceExpired => NoError, Connection, "HTTP/2 max connection age grace period expired", "Active streams did not drain before `max_connection_age_grace_us` expired.";
         CapsuleError => ProtocolError, Stream, "HTTP/2 capsule protocol error", "Malformed or unexpected RFC 9297 HTTP Capsule on an Extended CONNECT stream.";
     }
@@ -208,7 +209,7 @@ pub mod validate {
         marbhttp_header_secure::binary_http::validate_trailers_allowlist(sc.headers(), sc.buffer(), allowed_names).map_err(map_err)
     }
 }
-pub use conn::{ActiveStreams, FeedError, FeedOutcome, H2Config, H2Connection, H2Event, H2Role, PriorityScheduler, RemoteExtensionSettings, StreamState};
+pub use conn::{ActiveStreams, FeedError, FeedOutcome, H2Config, H2Connection, H2Event, H2PaddingPolicy, H2Role, PriorityScheduler, RemoteExtensionSettings, StreamState};
 pub use error::{ErrorCode, ErrorScope, H2Error, StreamErrorContext};
 pub use frame::{
     decode_capsule, encode_capsule, encode_frame, encode_settings, parse_frame, verify_preface, write_client_preface, Capsule, CapsuleReader, Frame, FrameFlags, FrameHeader, FrameType, OriginIter, PrioritySpec, Setting,

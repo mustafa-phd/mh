@@ -3,8 +3,8 @@
 use super::{
     admit_or_init_sig, decode_int, decode_int_fast, next_seed64, seeded_hash_slice, split_hpack_str_at, static_entry_meta, static_span_header,
     table::{compute_fast_req, DynamicTable, FastReqCache, HeaderBlockScratch, EMPTY_FAST_REQ},
-    CacheSlot, SlotCache, BLOCK_HDR_MAX, CACHE_RECENT_SIGS, DEFAULT_HEADER_TABLE_SIZE, DYN_META_IS_PRIORITY, HPACK_ENTRY_OVERHEAD, NO_REQ_TABLE_SIZE_UPDATE, RK_AUTH, RK_CL, RK_METHOD, RK_OTHER, RK_PATH, RK_REG,
-    RK_SCHEME, SPAN_NONE, STATIC_FAST_CAP, STATIC_LEN, STATIC_META_U32, STATIC_PACKED_BUF,
+    CacheSlot, SlotRing, BLOCK_HDR_MAX, CACHE_RECENT_SIGS, CACHE_SLOTS, DEFAULT_HEADER_TABLE_SIZE, DYN_META_IS_PRIORITY, HPACK_ENTRY_OVERHEAD, NO_REQ_TABLE_SIZE_UPDATE, RK_AUTH, RK_CL, RK_METHOD, RK_OTHER, RK_PATH,
+    RK_REG, RK_SCHEME, SPAN_NONE, STATIC_FAST_CAP, STATIC_LEN, STATIC_META_U32, STATIC_PACKED_BUF,
 };
 use crate::{error::H2Error, sched::next_seed32};
 use alloc::{boxed::Box, vec::Vec};
@@ -288,7 +288,7 @@ impl CacheSlot for BlockSlot {
 #[derive(Clone, Debug)]
 struct DecCache {
     mru: BlockSlot,
-    rest: Option<Box<SlotCache<BlockSlot>>>,
+    rest: Option<Box<SlotRing<BlockSlot, { CACHE_SLOTS - 1 }>>>,
     seed: u32,
     used: u8,
     recent_exact_pos: u8,
@@ -366,8 +366,8 @@ impl DecCache {
 
     #[cold]
     #[inline(never)]
-    fn alloc_rest(rest: &mut Option<Box<SlotCache<BlockSlot>>>) -> &mut SlotCache<BlockSlot> {
-        rest.insert(Box::new(SlotCache::new()))
+    fn alloc_rest(rest: &mut Option<Box<SlotRing<BlockSlot, { CACHE_SLOTS - 1 }>>>) -> &mut SlotRing<BlockSlot, { CACHE_SLOTS - 1 }> {
+        rest.insert(Box::new(SlotRing::new()))
     }
 
     #[inline]
@@ -379,7 +379,7 @@ impl DecCache {
             };
             let dst = r.alloc_mru(self.mru_tag);
             core::mem::swap(&mut self.mru, dst);
-            self.used = (1 + r.used as usize).min(super::CACHE_SLOTS) as u8;
+            self.used = 1 + r.used;
         } else {
             self.used = 1;
         }
@@ -1046,12 +1046,11 @@ impl HpackDecoder {
     }
 
     #[inline(never)]
-    fn try_decode_prefix_mid_suffix(slot: &BlockSlot, block: &[u8], max_list: usize, scratch: &mut HeaderBlockScratch) -> Result<bool, H2Error> {
+    fn try_decode_prefix_mid_suffix(slot: &BlockSlot, block: &[u8], diff_pos: usize, max_list: usize, scratch: &mut HeaderBlockScratch) -> Result<bool, H2Error> {
         if slot.hdr_meta.len() < slot.hdr_len as usize {
             return Ok(false);
         }
         let (hl, blen) = (slot.hdr_len as usize, block.len());
-        let diff_pos = first_diff_pos(slot.wire(), block);
         let mut k = 0usize;
         while k + 1 < hl && (slot.hdr_meta[k + 1].wire_off as usize) <= diff_pos {
             k += 1;
@@ -1108,14 +1107,15 @@ impl HpackDecoder {
                     if wire[0] != b0 && slot.wire_last != blast {
                         continue;
                     }
+                    let diff_pos = first_diff_pos(wire, block);
                     let tv = slot.tail_vpos as usize;
-                    let res = if tv > 0 && len > tv && eq_bytes_swar(&wire[..tv], &block[..tv]) {
+                    let res = if tv > 0 && len > tv && diff_pos >= tv {
                         if rank == 0 && len <= WIRE_INLINE_MAX && tv <= WIRE_INLINE_MAX {
                             continue;
                         }
                         Self::try_decode_tail_fast(slot, block, tv, max_list, scratch)
                     } else {
-                        Self::try_decode_prefix_mid_suffix(slot, block, max_list, scratch)
+                        Self::try_decode_prefix_mid_suffix(slot, block, diff_pos, max_list, scratch)
                     };
                     match res {
                         Ok(true) => {
@@ -1395,6 +1395,14 @@ impl HpackDecoder {
 
     #[inline(never)]
     fn decode_loop_slow(
+        &mut self, block: &[u8], bounds: (usize, usize, usize), flags: (bool, bool, bool), acc: (FastMetaAcc, usize), meta: (&mut [u16; BLOCK_HDR_MAX], &mut [u16; BLOCK_HDR_MAX], &mut [u8; BLOCK_HDR_MAX]),
+        scratch: &mut HeaderBlockScratch,
+    ) -> Result<(), H2Error> {
+        self.decode_loop_slow_inner(block, bounds, flags, acc, meta, scratch).map_err(|e| Self::clear_err(scratch, e))
+    }
+
+    #[inline(always)]
+    fn decode_loop_slow_inner(
         &mut self, block: &[u8], (mut pos, mut list_size, max_list): (usize, usize, usize), (can_cache, mut reads_dyn, mut did_insert): (bool, bool, bool), (mut fm, mut prev_pos): (FastMetaAcc, usize),
         (hdr_wire_off, hdr_name_wlen, hdr_meta): (&mut [u16; BLOCK_HDR_MAX], &mut [u16; BLOCK_HDR_MAX], &mut [u8; BLOCK_HDR_MAX]), scratch: &mut HeaderBlockScratch,
     ) -> Result<(), H2Error> {

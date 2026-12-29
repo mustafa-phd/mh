@@ -7,7 +7,7 @@ use crate::{
 };
 use alloc::{boxed::Box, vec::Vec};
 use marbhttp_header_secure::{
-    binary_http::{next_intmap_seed, BodyTracker, IntMap, IntrusiveKey, IntrusiveLink, IntrusiveList, PendingRecheckAction, RequestMethod, SlabPriorityScheduler, StreamSelectAction, UrgencyBuckets},
+    binary_http::{next_intmap_seed, BodyTracker, IntMap, IntrusiveKey, IntrusiveLink, IntrusiveList, PendingRecheckAction, RequestMethod, SlabPriorityScheduler, UrgencyBuckets},
     impl_default,
 };
 
@@ -119,35 +119,29 @@ impl PriorityScheduler {
             self.sync_unblocked(conn);
         }
         loop {
-            let (mut picked, mut blocked_any) = (None, false);
-            let res = self.inner.pop_or_rotate_next(requeue_if_incremental, |sid, _| match conn.stream_sched_info(sid) {
+            let sid = self.inner.peek_next()?;
+            match conn.stream_sched_info(sid) {
                 Some((StreamState::Open | StreamState::HalfClosedRemote, prio, send_win)) => {
                     if send_win <= 0 {
-                        blocked_any = true;
-                        StreamSelectAction::Block
-                    } else {
-                        picked = Some(prio);
-                        StreamSelectAction::Select
+                        let _ = self.inner.mark_blocked(sid);
+                        self.last_window_epoch = epoch;
+                        continue;
                     }
+                    let _ = self.inner.reprioritize(sid, prio);
+                    if self.inner.peek_next() != Some(sid) {
+                        continue;
+                    }
+                    if requeue_if_incremental {
+                        let _ = self.inner.next_stream();
+                    } else {
+                        let _ = self.inner.remove(sid);
+                    }
+                    return Some(sid);
                 }
-                _ => StreamSelectAction::Remove,
-            });
-            if blocked_any {
-                self.last_window_epoch = epoch;
-            }
-            let ((sid, stored), prio) = (res?, picked?);
-            let nu = prio.urgency.min(7);
-            if stored.urgency != nu {
-                self.inner.push(sid, prio);
-                continue;
-            }
-            if requeue_if_incremental && stored.incremental != prio.incremental {
-                self.inner.push(sid, prio);
-                if prio.incremental {
-                    let _ = self.inner.next_stream();
+                _ => {
+                    let _ = self.inner.remove(sid);
                 }
             }
-            return Some(sid);
         }
     }
 }

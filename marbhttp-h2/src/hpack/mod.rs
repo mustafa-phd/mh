@@ -266,7 +266,16 @@ pub(super) const fn static_span_header(m: u32) -> SpanHeader {
 pub(super) const BLOCK_HDR_MAX: usize = 32;
 pub(super) const CACHE_SLOTS: usize = 8;
 pub(super) const CACHE_RECENT_SIGS: usize = 16;
-const INIT_ORDER: [u8; CACHE_SLOTS] = [0, 1, 2, 3, 4, 5, 6, 7];
+
+const fn init_order<const N: usize>() -> [u8; N] {
+    let mut order = [0u8; N];
+    let mut i = 0usize;
+    while i < N {
+        order[i] = i as u8;
+        i += 1;
+    }
+    order
+}
 
 #[inline(always)]
 const fn fold_sig32(s: u64) -> u32 {
@@ -326,25 +335,21 @@ pub(super) trait CacheSlot {
 
 #[repr(C)]
 #[derive(Clone, Debug)]
-pub(super) struct SlotCache<T: CacheSlot> {
+pub(super) struct SlotRing<T: CacheSlot, const N: usize> {
     slots: alloc::boxed::Box<[T]>,
     pub(super) used: u8,
-    pub(super) recent_exact_pos: u8,
-    pub(super) recent_shape_pos: u8,
-    order: [u8; CACHE_SLOTS],
-    pub(super) tags: [u16; CACHE_SLOTS],
-    pub(super) recent_exact: [u32; CACHE_RECENT_SIGS],
-    pub(super) recent_shape: [u32; CACHE_RECENT_SIGS],
+    order: [u8; N],
+    pub(super) tags: [u16; N],
 }
 
-impl<T: CacheSlot> SlotCache<T> {
+impl<T: CacheSlot, const N: usize> SlotRing<T, N> {
     #[inline]
     pub(super) fn new() -> Self {
-        let mut slots = Vec::with_capacity(CACHE_SLOTS);
-        for _ in 0..CACHE_SLOTS {
+        let mut slots = Vec::with_capacity(N);
+        for _ in 0..N {
             slots.push(T::empty());
         }
-        Self { slots: slots.into_boxed_slice(), used: 0, recent_exact_pos: 0, recent_shape_pos: 0, order: INIT_ORDER, tags: [0; CACHE_SLOTS], recent_exact: [0; CACHE_RECENT_SIGS], recent_shape: [0; CACHE_RECENT_SIGS] }
+        Self { slots: slots.into_boxed_slice(), used: 0, order: init_order(), tags: [0; N] }
     }
 
     #[inline(always)]
@@ -354,12 +359,14 @@ impl<T: CacheSlot> SlotCache<T> {
 
     #[inline(always)]
     pub(super) fn slot(&self, rank: usize) -> &T {
-        &self.slots[self.order[rank & (CACHE_SLOTS - 1)] as usize]
+        let idx = if rank < N { rank } else { 0 };
+        &self.slots[self.order[idx] as usize]
     }
 
     #[inline(always)]
     pub(super) fn slot_mut(&mut self, rank: usize) -> &mut T {
-        &mut self.slots[self.order[rank & (CACHE_SLOTS - 1)] as usize]
+        let idx = if rank < N { rank } else { 0 };
+        &mut self.slots[self.order[idx] as usize]
     }
 
     #[inline(always)]
@@ -370,7 +377,7 @@ impl<T: CacheSlot> SlotCache<T> {
         }
         let mut hit = false;
         let mut i = 1usize;
-        while i < CACHE_SLOTS {
+        while i < N {
             hit |= (i < used) & (self.tags[i] == want);
             i += 1;
         }
@@ -388,7 +395,7 @@ impl<T: CacheSlot> SlotCache<T> {
     #[inline]
     pub(super) fn alloc_mru(&mut self, tag: u16) -> &mut T {
         let used = self.used as usize;
-        if used < CACHE_SLOTS {
+        if used < N {
             if used > 0 {
                 self.order[..=used].rotate_right(1);
                 self.tags[..=used].rotate_right(1);
@@ -404,14 +411,13 @@ impl<T: CacheSlot> SlotCache<T> {
 
     #[inline]
     pub(super) fn clear(&mut self, reset_meta: bool) {
-        self.tags = [0; CACHE_SLOTS];
+        self.tags = [0; N];
         for s in &mut *self.slots {
             s.clear_slot();
         }
         if reset_meta {
-            (self.used, self.recent_exact_pos, self.recent_shape_pos, self.order) = (0, 0, 0, INIT_ORDER);
-            self.recent_exact = [0; CACHE_RECENT_SIGS];
-            self.recent_shape = [0; CACHE_RECENT_SIGS];
+            self.used = 0;
+            self.order = init_order();
         }
     }
 }
