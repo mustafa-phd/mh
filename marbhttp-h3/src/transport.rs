@@ -269,10 +269,6 @@ impl OutStreamQueue {
         self.sched.reprioritize(sid, prio);
     }
     #[inline]
-    fn take_unlinked(&mut self, sid: u64) -> Option<PendingOutEntry> {
-        self.take_entry(sid)
-    }
-    #[inline]
     fn map_tx_err<T: QuicTransport>(transport: &T, e: T::Error) -> H3Error {
         if transport.is_stream_error(&e) {
             H3Error::StreamStopped
@@ -320,11 +316,6 @@ impl OutStreamQueue {
             }
         }
         Ok(total)
-    }
-    fn flush_with<const IS_UNI: bool, T: QuicTransport, C>(
-        &mut self, transport: &mut T, ctx: &mut C, get_prio: impl FnMut(&C, u64) -> Option<H3Priority>, on_fin: impl FnMut(&mut C, u64), on_drop: impl FnMut(&mut C, u64),
-    ) -> Result<usize, H3Error> {
-        flush_prio_queue::<IS_UNI, T, _, _>(self, transport, ctx, get_prio, on_fin, on_drop)
     }
 }
 impl PrioOutQueue for OutStreamQueue {
@@ -1362,7 +1353,7 @@ impl H3TransportDriver {
         }
         let prio = if IS_UNI { self.ext.as_deref().and_then(|e| e.out_push_state.get(sid)).map_or(H3Priority::new(0, false), |pst| self.conn.push_priority(pst.push_id)) } else { self.conn.stream_priority(sid) };
         let existing = if IS_UNI {
-            self.ext.as_deref_mut().and_then(|e| e.out_uni.take_unlinked(sid)).map(|e| (e.buf, e.fin))
+            self.ext.as_deref_mut().and_then(|e| e.out_uni.take_entry(sid)).map(|e| (e.buf, e.fin))
         } else {
             self.conn.transport_bidi_opt_mut().and_then(|tb| tb.take_out_queue_entry(sid)).map(|e| (e.buf, e.fin))
         };
@@ -1562,7 +1553,8 @@ impl H3TransportDriver {
     fn flush_ext_uni_out_cold<T: QuicTransport>(&mut self, transport: &mut T) -> Result<usize, H3Error> {
         let seed = self.hash_seed;
         let mut q = core::mem::replace(&mut self.ext_mut().out_uni, OutStreamQueue::with_seed(seed));
-        let res = q.flush_with::<true, T, _>(
+        let res = flush_prio_queue::<true, T, _, _>(
+            &mut q,
             transport,
             self,
             |drv, sid| {

@@ -4,13 +4,13 @@ use crate::{
     error::H3Error,
     frame::{H3FrameHeader, H3FrameType},
     qpack::{
-        boxed_array, drain_decoder_stream, encode_encoder_instruction_into, encode_prefixed_int_into, encode_required_insert_count, eq_bytes_eqlen, eq_diff_eqlen, eq_diff_name, seeded_hash_pair, seeded_hash_slice,
-        static_lookup, IndexingMode, Lru4ArenaSlot, Lru4SectionArena, QpackDecoderInstruction, QpackDynamicTable, QpackEncoderInstruction, QPACK_ENTRY_OVERHEAD, STATIC_SENSITIVE_MASK,
+        boxed_array, drain_decoder_stream, encode_encoder_instruction_into, encode_prefixed_int_into, encode_required_insert_count, eq_bytes_eqlen, eq_diff_eqlen, seeded_hash_pair, static_lookup, IndexingMode,
+        Lru4ArenaSlot, Lru4SectionArena, QpackDecoderInstruction, QpackDynamicTable, QpackEncoderInstruction, QPACK_ENTRY_OVERHEAD, STATIC_SENSITIVE_MASK,
     },
 };
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 use marbhttp_header_secure::{
-    _swar::has_ascii_upper,
+    _swar::{has_ascii_upper, hash_bytes_wy},
     binary_http::{as_dyn_sink, copy_short_inline, encode_string_prefixed, is_sensitive_header, IntMap},
     huffman as shared_huff, ByteSink, HeaderMap, SliceSink,
 };
@@ -59,6 +59,34 @@ const VAL_WIRE_MAX: usize = 40;
 const VAL_WIRE_ENC_MAX: usize = 42;
 const PLAN_STATIC_BIT: u64 = 1u64 << 60;
 const PLAN_VAL_MASK: u64 = (1u64 << 59) - 1;
+#[inline(always)]
+fn copy_lower_ascii_swar(dst: &mut [u8], src: &[u8]) {
+    const H8: u64 = 0x8080_8080_8080_8080;
+    let (dst_chunks, dst_rem) = dst[..src.len()].as_chunks_mut::<8>();
+    let (src_chunks, src_rem) = src.as_chunks::<8>();
+    for (dc, &sc) in dst_chunks.iter_mut().zip(src_chunks) {
+        let w = u64::from_ne_bytes(sc);
+        let lo = w & 0x7f7f_7f7f_7f7f_7f7f;
+        let upper = lo.wrapping_add(0x3f3f_3f3f_3f3f_3f3f) & !lo.wrapping_add(0x2525_2525_2525_2525) & !w & H8;
+        *dc = (w | (upper >> 2)).to_ne_bytes();
+    }
+    for (d, &b) in dst_rem.iter_mut().zip(src_rem) {
+        *d = b.to_ascii_lowercase();
+    }
+}
+#[inline(always)]
+fn with_lowered_header_name<R>(name: &[u8], heap: &mut Vec<u8>, f: impl FnOnce(&[u8]) -> R) -> R {
+    const STACK_MAX: usize = 64;
+    if name.len() <= STACK_MAX {
+        let mut stack = [0u8; STACK_MAX];
+        copy_lower_ascii_swar(&mut stack[..name.len()], name);
+        f(&stack[..name.len()])
+    } else {
+        heap.resize(name.len(), 0);
+        copy_lower_ascii_swar(heap, name);
+        f(heap)
+    }
+}
 #[inline(always)]
 fn effective_indexing_mode(name: &[u8], req: IndexingMode) -> IndexingMode {
     if is_sensitive_header(name) {
@@ -398,7 +426,7 @@ fn pooled_kv_matches(buf: &[u8], kv_meta: &[u32], (kv_off, wire_off, meta_off): 
             return false;
         };
         let (sn, sv) = pair.split_at(nlu);
-        if (eq_diff_name(sn, hdr.0) | eq_diff_eqlen(sv, hdr.1)) != 0 {
+        if (eq_diff_eqlen::<false>(sn, hdr.0) | eq_diff_eqlen::<true>(sv, hdr.1)) != 0 {
             return false;
         }
     }
@@ -894,7 +922,7 @@ fn kv_diff_one(kv: &SecKv, meta: (u16, u8, u8), (name, value): (&[u8], &[u8])) -
         return 1;
     };
     let (sn, sv) = pair.split_at(nlu);
-    eq_diff_name(sn, name) | eq_diff_eqlen(sv, value)
+    eq_diff_eqlen::<false>(sn, name) | eq_diff_eqlen::<true>(sv, value)
 }
 #[inline(always)]
 fn kv_matches_at(kv: &SecKv, start_idx: usize, headers: &[(&[u8], &[u8])]) -> bool {
@@ -921,7 +949,7 @@ fn long_lit_idx(seed: u64, tag_len: u32, name: &[u8], value: &[u8]) -> usize {
 }
 #[inline(always)]
 fn lit_name_idx(seed: u64, name: &[u8]) -> usize {
-    (seeded_hash_slice(seed, name) >> 61) as usize
+    (hash_bytes_wy::<false>(name, seed) >> 61) as usize
 }
 #[inline(always)]
 fn lit_name_tag(nl: usize, never: bool, use_huff: bool) -> u16 {
@@ -1978,7 +2006,7 @@ impl QpackEncoder {
             Self::cache_var_name_wire(vname, self.use_huffman, &mut vname_buf, &mut vname_wire)
         };
         let seed = self.dynamic.hash_seed();
-        let vname_hash = if vnwl != 0 { seeded_hash_slice(seed, vname).rotate_left(17) ^ seed.wrapping_mul(0x94d0_49bb_1331_11eb) } else { 0 };
+        let vname_hash = if vnwl != 0 { hash_bytes_wy::<false>(vname, seed).rotate_left(17) ^ seed.wrapping_mul(0x94d0_49bb_1331_11eb) } else { 0 };
         let (sig, use_huff) = (self.dynamic.sig(), self.use_huffman);
         let ds = self.dyn_sec.get_or_insert_with(DynSecCache::alloc_boxed);
         let tpl = ds.tpl.get_or_insert_with(DynSecTemplate::alloc_boxed);
@@ -2062,7 +2090,7 @@ impl QpackEncoder {
         let vn_hit = tpl.var_name_wire_len != 0 && tpl.var_use_huff == self.use_huffman && (tpl.var_name_len as usize) == name.len() && eq_bytes_eqlen(&tpl.var_name[..name.len()], name);
         let seed = self.dynamic.hash_seed();
         let (mode, pair_hash, mut matched_slot, mut extra_ref) = if vn_hit {
-            (IndexingMode::Indexed, seeded_hash_slice(tpl.var_name_hash, value), false, None)
+            (IndexingMode::Indexed, hash_bytes_wy::<false>(value, tpl.var_name_hash), false, None)
         } else {
             (effective_indexing_mode(name, IndexingMode::Indexed), seeded_hash_pair(seed, name, value), false, None)
         };
@@ -2382,10 +2410,8 @@ impl QpackEncoder {
                         break;
                     }
                     let start = lower_len;
-                    for &b in name {
-                        lower_buf[lower_len] = b.to_ascii_lowercase();
-                        lower_len += 1;
-                    }
+                    copy_lower_ascii_swar(&mut lower_buf[start..start + name.len()], name);
+                    lower_len += name.len();
                     lower_spans[n] = (start as u16, name.len() as u16);
                     stack_pairs[n] = (&[], value);
                 } else {
@@ -2432,7 +2458,6 @@ impl QpackEncoder {
             let start = sink.len();
             let mut buf = [0u8; STAGE_BUF_LEN];
             let mut pos = 2usize;
-            let mut lower_stack = [0u8; 256];
             let mut lower_heap = Vec::new();
             for &(k, v) in prefix {
                 pos = Self::encode_static_uncached(&mut buf, pos, sink, (k, v, IndexingMode::Indexed), use_huff)?;
@@ -2442,21 +2467,11 @@ impl QpackEncoder {
                     continue;
                 }
                 let raw_mode = if sensitive { IndexingMode::NeverIndexed } else { IndexingMode::Indexed };
-                let n: &[u8] = if known.is_none() && !all_lower && has_ascii_upper(name) {
-                    if name.len() <= lower_stack.len() {
-                        for (dst, &b) in lower_stack[..name.len()].iter_mut().zip(name.iter()) {
-                            *dst = b.to_ascii_lowercase();
-                        }
-                        &lower_stack[..name.len()]
-                    } else {
-                        lower_heap.clear();
-                        lower_heap.extend(name.iter().map(u8::to_ascii_lowercase));
-                        &lower_heap
-                    }
+                pos = if known.is_none() && !all_lower && has_ascii_upper(name) {
+                    with_lowered_header_name(name, &mut lower_heap, |n| Self::encode_static_uncached(&mut buf, pos, sink, (n, value, raw_mode), use_huff))?
                 } else {
-                    name
+                    Self::encode_static_uncached(&mut buf, pos, sink, (name, value, raw_mode), use_huff)?
                 };
-                pos = Self::encode_static_uncached(&mut buf, pos, sink, (n, value, raw_mode), use_huff)?;
             }
             if pos > 0 {
                 sink.try_extend_from_slice(&buf[..pos])?;
@@ -2483,7 +2498,9 @@ impl QpackEncoder {
         if !all_lower {
             for (name, _, known, _) in headers._iter_outbound() {
                 if !crate::conn::should_skip_header_map_entry(skip_host, skip_protocol, name, known) && known.is_none() && has_ascii_upper(name) {
-                    lower_arena.extend(name.iter().map(u8::to_ascii_lowercase));
+                    let start = lower_arena.len();
+                    lower_arena.resize(start + name.len(), 0);
+                    copy_lower_ascii_swar(&mut lower_arena[start..], name);
                 }
             }
         }
@@ -2765,7 +2782,7 @@ impl QpackEncoder {
     }
     #[inline(always)]
     fn maybe_promote_tpl(cache: &mut EncodeLitCache, headers: &[(&[u8], &[u8])], value: &[u8], use_huff: bool, written: usize) {
-        Self::maybe_promote_tpl_hashed(cache, headers, seeded_hash_slice(cache.seed, value), use_huff, written);
+        Self::maybe_promote_tpl_hashed(cache, headers, hash_bytes_wy::<false>(value, cache.seed), use_huff, written);
     }
     #[inline]
     fn try_encode_static_tpl_slow(
@@ -2844,7 +2861,7 @@ impl QpackEncoder {
         if vn_hit && pwl + vnwl + 2 + value.len() + swl <= STAGE_FLUSH_LIM {
             copy_short_inline(&mut cache.stage[pwl..pwl + vnwl], &tpl.var_name_wire[..vnwl]);
             let mut pos = pwl + vnwl;
-            let vh = seeded_hash_slice(cache.seed, value);
+            let vh = hash_bytes_wy::<false>(value, cache.seed);
             if ValWireCache::push_val_hashed(&mut self.dyn_state.get_or_insert_with(EncoderDynState::alloc_boxed).val_cache, vh, &mut cache.stage[..STAGE_FLUSH_LIM], &mut pos, value, use_huff)
                 && pos + swl <= STAGE_BUF_LEN
             {
@@ -3082,7 +3099,7 @@ impl QpackEncoder {
             let swl = pos - sstart;
             if pwl + swl <= ENC_TPL_WIRE_MAX && store_kv_split(&mut tpl.kv, &hdrs[..var_idx], &hdrs[var_idx + 1..]) {
                 let (vname, vval) = hdrs[var_idx];
-                let vh = seeded_hash_slice(seed, vval) | 1;
+                let vh = hash_bytes_wy::<false>(vval, seed) | 1;
                 let (vnl, vnwl) = Self::cache_var_name_wire(vname, use_huff, &mut tpl.var_name, &mut tpl.var_name_wire);
                 (tpl.valid, tpl.use_huff, tpl.pfx_hdr_len, tpl.sfx_hdr_len, tpl.pfx_wire_len, tpl.sfx_wire_len, tpl.var_name_len, tpl.var_name_wire_len, tpl.last_var_hash) =
                     (true, use_huff, var_idx as u8, (hdrs.len() - 1 - var_idx) as u8, pwl as u16, swl as u16, vnl, vnwl, vh);
@@ -3514,7 +3531,7 @@ impl QpackEncoder {
                     let (entry_size, mut try_size, mut try_drop) = (name.len().saturating_add(value.len()).saturating_add(QPACK_ENTRY_OVERHEAD), sim_size, sim_dropped);
                     if self.dynamic.sim_evict(entry_size, &mut try_size, &mut try_drop, min_ref) {
                         let (name_hash, need_admit) =
-                            (seeded_hash_slice(self.dynamic.hash_seed(), name), !pp_slice.is_empty() && (try_drop > sim_dropped || try_size.saturating_mul(4) >= self.dynamic.capacity().saturating_mul(3)));
+                            (hash_bytes_wy::<false>(name, self.dynamic.hash_seed()), !pp_slice.is_empty() && (try_drop > sim_dropped || try_size.saturating_mul(4) >= self.dynamic.capacity().saturating_mul(3)));
                         let dyn_name = self.dynamic.find_name_fast_hashed(name_hash, name, u64::MAX);
                         if !need_admit || self.check_dyn_admit(pair_hash) {
                             let dyn_rel = if static_hit.is_none() { dyn_name.filter(|&na| na >= try_drop).and_then(|na| sim_ic.checked_sub(na + 1)) } else { None };
