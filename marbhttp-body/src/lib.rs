@@ -2854,7 +2854,7 @@ impl ChunkedPullCore {
         let res = self.pull_trailers_tx::<STREAM, P, F>(policy, buf, ts, on_trailer);
         self.latch_result::<P, _>(res)
     }
-    #[inline(always)]
+    #[inline]
     fn pull_trailers_tx<'a, const STREAM: bool, P: BodyPolicy, F: FnMut(Trailer<'a>)>(&mut self, policy: &P, buf: &'a [u8], ts: usize, mut on_trailer: F) -> Result<Step<'a>, P::Error> {
         let (lim, max_total) = (trailer_overhead_limit(self.read.saturating_add(buf.len() as u64), self.total, self.read), policy.total_budgets().1);
         let mut rem_bytes = max_total.saturating_sub(self.budget_bytes as usize);
@@ -2929,7 +2929,7 @@ impl ChunkedPullCore {
         let res = self.in_place_step_tx::<true, P, _>(b, policy, &mut on_trailer as &mut dyn FnMut(Trailer<'_>));
         self.latch_result::<P, _>(res)
     }
-    #[inline(always)]
+    #[inline]
     fn in_place_step_tx<const STREAM: bool, P: BodyPolicy, F: FnMut(Trailer<'_>)>(&mut self, b: &mut [u8], policy: &P, on_trailer: F) -> Result<InPlaceStep, P::Error> {
         let rw = match self.state {
             PS::Errored => return Err(self.latched_error::<P>()),
@@ -3187,7 +3187,7 @@ impl ChunkedPullCore {
         self.total = nt;
         Some((data, step))
     }
-    #[inline(always)]
+    #[inline]
     fn in_place_size_loop<const CHK: bool, const ONESHOT: bool, P: BodyPolicy>(&mut self, buf: &mut [u8], (sr, sw): (usize, usize), policy: &P) -> Result<InPlaceLoopOut, P::Error> {
         let ((mb, me, st), (max_ext_total, _)) = (policy.limits(), policy.total_budgets());
         let (len, base, mut read, mut w, mut rem_max, mut rem_ext_total) = (

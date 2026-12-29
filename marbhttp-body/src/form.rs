@@ -30,14 +30,6 @@ const FORM_SAFE_MASK: [u64; 2] = {
     }
     m
 };
-static FORM_SAFE_LUT: [bool; 256] = {
-    let (mut t, mut i) = ([false; 256], 0usize);
-    while i < 128 {
-        t[i] = (FORM_SAFE_MASK[i >> 6] & (1u64 << (i & 63))) != 0;
-        i += 1;
-    }
-    t
-};
 #[inline(always)]
 const fn is_form_safe(b: u8) -> bool {
     b < 128 && (FORM_SAFE_MASK[(b >> 6) as usize] & (1u64 << (b & 63))) != 0
@@ -71,7 +63,7 @@ impl From<SinkOverflow> for FE {
         Self::SinkOverflow
     }
 }
-#[inline(always)]
+#[inline]
 fn scan_form_unquoted_run<const IS_NAME: bool, const TRACK_ASCII: bool>(s: &[u8]) -> (usize, bool) {
     let (mut i, mut hi_acc) = (0usize, 0u64);
     let (c16, _) = s.as_chunks::<16>();
@@ -677,7 +669,7 @@ fn encode_component_inner<const CHECK: bool>(raw: &[u8], first: usize, reject_nu
         }
         i += 1;
         let mut run = 0usize;
-        while i < raw.len() && FORM_SAFE_LUT[raw[i] as usize] {
+        while i < raw.len() && is_form_safe(raw[i]) {
             if slen == stage.len() {
                 flush!();
             }

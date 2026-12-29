@@ -72,7 +72,7 @@ fn swar_hit_pos<const TRACK_ASCII: bool>(base: usize, w: u64, m: u64, hi_acc: u6
     (Some(base + rel), non_ascii)
 }
 
-#[inline(always)]
+#[inline]
 fn scan_delim_fused<const CHECK_CR: bool, const CHECK_RS: bool, const TRACK_ASCII: bool>(bytes: &[u8]) -> (Option<usize>, bool) {
     let (mut i, mut hi_acc) = (0usize, 0u64);
     let (c32, r32) = bytes.as_chunks::<32>();
