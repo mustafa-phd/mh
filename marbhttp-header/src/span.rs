@@ -308,13 +308,6 @@ pub fn parse_headers_uninit<'h>(b: &[u8], o: &'h mut [MaybeUninit<Header>]) -> R
 }
 #[doc = "Incrementally parses a standalone HTTP/1.x header block across fragmented reads without rescanning completed headers."]
 pub fn parse_headers_resume(b: &[u8], o: &mut [Header], c: &mut ParseCursor) -> Result<(usize, usize), Error> {
-    if c.is_fresh() {
-        match dispatch_parse_headers(capped_head(b), slice_as_uninit_mut(o)) {
-            Ok(v) => return Ok(v),
-            Err(Error::Incomplete) if b.len() <= crate::simd::MAX_TOTAL => {}
-            Err(e) => return Err(cap_inc(e, b.len() > crate::simd::MAX_TOTAL)),
-        }
-    }
     match crate::simd::dispatch_parse_headers_resume(capped_head(b), c.offset as usize, o, c, c.count as usize, 0) {
         Err(Error::Incomplete) if b.len() <= crate::simd::MAX_TOTAL => Err(Error::Incomplete),
         r => {
@@ -836,7 +829,7 @@ pub fn parse_headers_uninit_with_config<'h>(b: &[u8], o: &'h mut [MaybeUninit<He
 pub fn parse_headers_resume_with_config(b: &[u8], o: &mut [Header], c: &mut ParseCursor, g: &SpanConfig) -> Result<(usize, usize), Error> {
     parse_headers_cfg_raw(b, slice_as_uninit_mut(o), Some(c), g)
 }
-#[inline(always)]
+#[inline]
 fn finish_resume_headers<const FUSED: bool, const IS_RESP: bool>(b: &[u8], p: usize, hs: &mut [Header], c: &mut ParseCursor, cnt: usize, oc: &mut usize, init_flags: Option<u8>) -> Result<usize, Error> {
     if let Some(fl) = init_flags {
         *oc = 0;
@@ -1453,83 +1446,127 @@ fn origin_target_fast_fallback(pre: &[u8], off: usize, len: usize) -> bool {
 }
 #[cold]
 #[inline(never)]
-fn finish_secure_masked<const IS_RESP: bool>(
-    b: &[u8], pre: &[u8], init: &[Header], mut sec_mask: u64, seed: impl FnOnce(&mut FramingState), (ver_crlf, code): (u8, u16), g: &SecureConfig,
+fn finish_secure_masked_rem<const IS_RESP: bool>(
+    b: &[u8], pre: &[u8], init: &[Header], mut rem_mask: u64, seed: impl FnOnce(&mut FramingState), (ver_crlf, code): (u8, u16), g: &SecureConfig,
 ) -> Result<SecureMetadata, SecureError> {
     let ver = ver_crlf & 0x7f;
     let mut f = if IS_RESP { FramingState::new_response(g) } else { FramingState::new(g) };
     seed(&mut f);
     f.record_crlf((ver_crlf & 0x80) != 0);
-    while sec_mask != 0 {
-        let i = sec_mask.trailing_zeros() as usize;
-        sec_mask &= sec_mask - 1;
+    while rem_mask != 0 {
+        let i = rem_mask.trailing_zeros() as usize;
+        rem_mask &= rem_mask - 1;
         f.header_no_underscores(pre, init[i].name, init[i].value, ver, true);
     }
     f.finish(b, None, None, ver, IS_RESP.then_some(code))
 }
-#[inline]
-fn try_secure_req_fast(b: &[u8], pre: &[u8], h: &RequestHead, init: &[Header], (packed, sec_mask): (u64, u64), mh: usize, g: &SecureConfig) -> Option<Result<SecureStatus, SecureError>> {
+#[cold]
+#[inline(never)]
+fn finish_secure_slow_core<const IS_RESP: bool>(pre: &[u8], init: &[Header], (packed, mut sec_mask): (u64, u64), ver: u8, g: &SecureConfig) -> (FramingState, usize, HeadMeta, bool) {
     let (n, us_idx, path_ok, meta) = crate::simd::unpack_fused(packed);
-    if us_idx != init.len() || n > mh || h.count > g.max_headers || (g.strict_crlf && !meta.strict_crlf) || !meta.is_known_method() || meta.is_connect() || (h.path.len as usize) > g.max_target || init.len() > 64 {
-        return None;
-    }
-    if !path_ok && !origin_target_fast_fallback(pre, h.path.off as usize, h.path.len as usize) {
-        return None;
-    }
-    let pre_n = pre.get(..n)?;
-    let scan = if (packed & crate::simd::FUSED_SEC_MASK_BIT) != 0 && pre_n.len() <= g.max_value && g.max_name >= 63 {
-        if sec_mask == 0 {
-            FramingState::_empty_fused()
-        } else {
-            FramingState::_scan_fused_masked::<false>(pre_n, init, sec_mask, h.version, 0, g)?
-        }
-    } else {
-        FramingState::_scan_fused_fast::<false>(pre_n, init, h.version, 0, g)?
-    };
-    let (simple, host) = (scan.is_simple(), scan.host_span());
-    if h.version == 1 && host.is_none() {
-        return simple.then_some(Err(SecureError::MissingHost));
-    }
-    if let Some(hs) = host
-        && !crate::simd::host_valid_fast(pre, hs)
+    let mut f = if IS_RESP { FramingState::new_response(g) } else { FramingState::new(g) };
+    f.record_crlf(meta.strict_crlf);
+    if (packed & crate::simd::FUSED_SEC_MASK_BIT) != 0 && ((pre.len() <= g.max_name && pre.len() <= g.max_value) || init.iter().all(|hdr| (hdr.name.len as usize) <= g.max_name && (hdr.value.len as usize) <= g.max_value))
     {
-        return simple.then_some(Err(SecureError::MalformedHost));
-    }
-    let m = if !scan.has_rem() {
-        SecureMetadata::_new(scan.content_length(), scan.is_chunked(), host, None, false, scan.connection_signals())
-    } else {
-        match finish_secure_masked::<false>(b, pre, init, scan.rem_mask(), |f| f._seed_fused(scan, host), ((h.version & 0x7f) | (u8::from(meta.strict_crlf) << 7), 0), g) {
-            Ok(m) => m,
-            Err(e) => return Some(Err(e)),
+        while sec_mask != 0 {
+            let i = sec_mask.trailing_zeros() as usize;
+            sec_mask &= sec_mask - 1;
+            f.header_no_underscores(pre, init[i].name, init[i].value, ver, true);
         }
-    };
-    Some(Ok(SecureStatus::Complete(SecureOutcome::_from_meta(n, h.method, h.path, h.version, h.count, m))))
+    } else {
+        feed_fused_headers(pre, init, us_idx, ver, meta.strict_crlf, &mut f);
+    }
+    (f, n, meta, path_ok)
 }
-#[inline]
-fn try_secure_resp_fast(b: &[u8], pre: &[u8], h: &ResponseHead, init: &[Header], (packed, sec_mask): (u64, u64), mh: usize, g: &SecureConfig) -> Option<Result<SecureResponseStatus, SecureError>> {
-    let (n, us_idx, _, meta) = crate::simd::unpack_fused(packed);
-    if us_idx != init.len() || n > mh || h.count > g.max_headers || (g.strict_crlf && !meta.strict_crlf) || h.code.wrapping_sub(100) >= 500 || init.len() > 64 {
-        return None;
-    }
-    let pre_n = pre.get(..n)?;
-    let scan = if (packed & crate::simd::FUSED_SEC_MASK_BIT) != 0 && pre_n.len() <= g.max_value && g.max_name >= 63 {
-        if sec_mask == 0 {
-            FramingState::_empty_fused()
+#[cold]
+#[inline(never)]
+fn finish_secure_req_slow(b: &[u8], pre: &[u8], h: &RequestHead, init: &[Header], (packed, sec_mask): (u64, u64), mh: usize, g: &SecureConfig) -> Result<SecureStatus, SecureError> {
+    let (f, n, meta, path_ok) = finish_secure_slow_core::<false>(pre, init, (packed, sec_mask), h.version, g);
+    secure_complete(b, h, n, g, mh, &f, (meta, path_ok))
+}
+#[cold]
+#[inline(never)]
+fn finish_secure_resp_slow(b: &[u8], pre: &[u8], h: &ResponseHead, init: &[Header], (packed, sec_mask): (u64, u64), mh: usize, g: &SecureConfig) -> Result<SecureResponseStatus, SecureError> {
+    let (f, n, meta, path_ok) = finish_secure_slow_core::<true>(pre, init, (packed, sec_mask), h.version, g);
+    secure_complete_response(b, h, n, g, mh, &f, (meta, path_ok))
+}
+#[inline(always)]
+fn finish_secure_req(b: &[u8], pre: &[u8], h: &RequestHead, init: &[Header], (packed, sec_mask): (u64, u64), mh: usize, g: &SecureConfig) -> Result<SecureStatus, SecureError> {
+    let (n, us_idx, path_ok, meta) = crate::simd::unpack_fused(packed);
+    if us_idx == init.len()
+        && n <= mh
+        && h.count <= g.max_headers
+        && !(g.strict_crlf && !meta.strict_crlf)
+        && meta.is_known_method()
+        && !meta.is_connect()
+        && (h.path.len as usize) <= g.max_target
+        && init.len() <= 64
+        && (path_ok || origin_target_fast_fallback(pre, h.path.off as usize, h.path.len as usize))
+        && let Some(pre_n) = pre.get(..n)
+    {
+        let scan = if (packed & crate::simd::FUSED_SEC_MASK_BIT) != 0 && pre_n.len() <= g.max_value && g.max_name >= 63 {
+            if sec_mask == 0 {
+                Some(FramingState::_empty_fused())
+            } else {
+                FramingState::_scan_fused_masked::<false>(pre_n, init, sec_mask, h.version, 0, g)
+            }
         } else {
-            FramingState::_scan_fused_masked::<true>(pre_n, init, sec_mask, h.version, h.code, g)?
+            FramingState::_scan_fused_fast::<false>(pre_n, init, h.version, 0, g)
+        };
+        if let Some(scan) = scan {
+            let (simple, host) = (scan.is_simple(), scan.host_span());
+            if h.version == 1 && host.is_none() {
+                if simple {
+                    return Err(SecureError::MissingHost);
+                }
+            } else if let Some(hs) = host
+                && !crate::simd::host_valid_fast(pre, hs)
+            {
+                if simple {
+                    return Err(SecureError::MalformedHost);
+                }
+            } else {
+                let m = if !scan.has_rem() {
+                    SecureMetadata::_new(scan.content_length(), scan.is_chunked(), host, None, false, scan.connection_signals())
+                } else {
+                    finish_secure_masked_rem::<false>(b, pre, init, scan.rem_mask(), |f| f._seed_fused(scan, host), ((h.version & 0x7f) | (u8::from(meta.strict_crlf) << 7), 0), g)?
+                };
+                return Ok(SecureStatus::Complete(SecureOutcome::_from_meta(n, h.method, h.path, h.version, h.count, m)));
+            }
         }
-    } else {
-        FramingState::_scan_fused_fast::<true>(pre_n, init, h.version, h.code, g)?
-    };
-    let m = if !scan.has_rem() {
-        SecureMetadata::_new(scan.content_length(), scan.is_chunked(), None, None, false, scan.connection_signals())
-    } else {
-        match finish_secure_masked::<true>(b, pre, init, scan.rem_mask(), |f| f._seed_fused(scan, None), ((h.version & 0x7f) | (u8::from(meta.strict_crlf) << 7), h.code), g) {
-            Ok(m) => m,
-            Err(e) => return Some(Err(e)),
+    }
+    finish_secure_req_slow(b, pre, h, init, (packed, sec_mask), mh, g)
+}
+#[inline(always)]
+fn finish_secure_resp(b: &[u8], pre: &[u8], h: &ResponseHead, init: &[Header], (packed, sec_mask): (u64, u64), mh: usize, g: &SecureConfig) -> Result<SecureResponseStatus, SecureError> {
+    let (n, us_idx, _, meta) = crate::simd::unpack_fused(packed);
+    if us_idx == init.len()
+        && n <= mh
+        && h.count <= g.max_headers
+        && !(g.strict_crlf && !meta.strict_crlf)
+        && h.code.wrapping_sub(100) < 500
+        && init.len() <= 64
+        && let Some(pre_n) = pre.get(..n)
+    {
+        let scan = if (packed & crate::simd::FUSED_SEC_MASK_BIT) != 0 && pre_n.len() <= g.max_value && g.max_name >= 63 {
+            if sec_mask == 0 {
+                Some(FramingState::_empty_fused())
+            } else {
+                FramingState::_scan_fused_masked::<true>(pre_n, init, sec_mask, h.version, h.code, g)
+            }
+        } else {
+            FramingState::_scan_fused_fast::<true>(pre_n, init, h.version, h.code, g)
+        };
+        if let Some(scan) = scan {
+            let m = if !scan.has_rem() {
+                SecureMetadata::_new(scan.content_length(), scan.is_chunked(), None, None, false, scan.connection_signals())
+            } else {
+                finish_secure_masked_rem::<true>(b, pre, init, scan.rem_mask(), |f| f._seed_fused(scan, None), ((h.version & 0x7f) | (u8::from(meta.strict_crlf) << 7), h.code), g)?
+            };
+            return Ok(SecureResponseStatus::Complete(SecureResponseOutcome::_from_meta(n, h.version, h.code, h.reason, h.count, m)));
         }
-    };
-    Some(Ok(SecureResponseStatus::Complete(SecureResponseOutcome::_from_meta(n, h.version, h.code, h.reason, h.count, m))))
+    }
+    finish_secure_resp_slow(b, pre, h, init, (packed, sec_mask), mh, g)
 }
 #[cold]
 #[inline(never)]
@@ -1588,93 +1625,169 @@ fn clear_tail_if(h: &mut [Header], from: usize, to: usize) {
         clear_headers_tail(&mut h[from..to]);
     }
 }
-macro_rules! define_msg_pipeline { (@short_fast , $b:ident, $o:ident) => {
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+fn continue_short_sec_req(
+    b: &[u8], head: &mut RequestHead, hs_u: &mut [MaybeUninit<Header>], (pos, cnt, mlen, plen, ver): (usize, usize, u32, u32, u8), is_complete: bool, g: &SecureConfig,
+) -> (Result<SecureStatus, SecureError>, usize) {
+    let mh = g.max_head.min(crate::simd::MAX_TOTAL);
+    let (end, total_cnt, tail_crlf) = if is_complete {
+        (pos, cnt, true)
+    } else {
+        match crate::simd::swar_parse_headers_into_const(b, pos, &mut hs_u[cnt..]) {
+            Ok((e, more, crlf, _, _, _)) => (e, cnt + more, crlf),
+            Err(e) => return (map_secure_err(e, b.len(), mh, SecureStatus::Partial), cnt),
+        }
+    };
+    *head = RequestHead { method: Span { off: 0, len: mlen }, path: Span { off: mlen + 1, len: plen }, version: ver, count: total_cnt };
+    let packed = crate::simd::pack_fused(end, cnt, true, HeadMeta::new(HeadMeta::METHOD_GET, tail_crlf, 0));
+    // SAFETY: short-fast + continuation initialized `total_cnt <= hs_u.len()` headers.
+    let init = unsafe { crate::simd::assume_init_slice(hs_u, total_cnt) };
+    (finish_secure_req(b, b, head, init, (packed, 0), mh, g), total_cnt)
+}
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+fn continue_short_sec_resp(
+    b: &[u8], head: &mut ResponseHead, hs_u: &mut [MaybeUninit<Header>], (pos, cnt, code, reason, ver): (usize, usize, u16, Span, u8), is_complete: bool, g: &SecureConfig,
+) -> (Result<SecureResponseStatus, SecureError>, usize) {
+    let mh = g.max_head.min(crate::simd::MAX_TOTAL);
+    let (end, total_cnt, tail_crlf) = if is_complete {
+        (pos, cnt, true)
+    } else {
+        match crate::simd::swar_parse_headers_into_const(b, pos, &mut hs_u[cnt..]) {
+            Ok((e, more, crlf, _, _, _)) => (e, cnt + more, crlf),
+            Err(e) => return (map_secure_err(e, b.len(), mh, SecureResponseStatus::Partial), cnt),
+        }
+    };
+    *head = ResponseHead { version: ver, code, reason, count: total_cnt };
+    let packed = crate::simd::pack_fused(end, cnt, false, HeadMeta::new(HeadMeta::METHOD_UNKNOWN, tail_crlf, 0));
+    // SAFETY: short-fast + continuation initialized `total_cnt <= hs_u.len()` headers.
+    let init = unsafe { crate::simd::assume_init_slice(hs_u, total_cnt) };
+    (finish_secure_resp(b, b, head, init, (packed, 0), mh, g), total_cnt)
+}
+macro_rules! define_msg_pipeline { (@short_fast , $b:ident, $o:ident, $rc:ident) => {
             #[cfg(target_arch = "x86_64")] if (16..=80).contains(&$b.len()) { let (prev, (r, _)) = ($o.count.min($o.headers.len()), crate::simd::parse_request_short_fast::<false>($b, slice_as_uninit_mut(&mut $o.headers)));
                 if (r & crate::simd::SHORT_OK_BIT) != 0 { let (cnt, mlen) = (((r >> 24) & 0xff) as usize, ((r >> 17) & 7) as u32); ($o.method, $o.path, $o.version, $o.count) = (Span { off: 0, len: mlen }, Span { off: mlen + 1, len: ((r >> 8) & 0xff) as u32 }, ((r >> 16) & 1) as u8, cnt); clear_tail_if(&mut $o.headers, cnt, prev); return Ok((r & 0xff) as usize); }
-                clear_tail_if(&mut $o.headers, prev, r as usize); } }; (@short_fast $len:ident, $b:ident, $o:ident) => { #[cfg(target_arch = "x86_64")] if (16..=76).contains(&$b.len()) {
+                if (r & crate::simd::SHORT_PARTIAL_BIT) != 0 { let (pos, cnt, mlen) = ((r & 0xff) as usize, ((r >> 24) & 0xff) as usize, ((r >> 17) & 7) as u32);
+                    match crate::simd::dispatch_parse_headers_from(capped_head($b), pos, slice_as_uninit_mut(&mut $o.headers[cnt..])) {
+                        Ok((end, more)) => { let total = cnt + more; ($o.method, $o.path, $o.version, $o.count) = (Span { off: 0, len: mlen }, Span { off: mlen + 1, len: ((r >> 8) & 0xff) as u32 }, ((r >> 16) & 1) as u8, total); clear_tail_if(&mut $o.headers, total, prev); return Ok(end); }
+                        Err(e) => { $o.count = cnt.max(prev); $rc($o); return Err(cap_inc(e, $b.len() > crate::simd::MAX_TOTAL)); }
+                    } } } }; (@short_fast $len:ident, $b:ident, $o:ident, $rc:ident) => { #[cfg(target_arch = "x86_64")] if (16..=76).contains(&$b.len()) {
                 let (prev, r) = ($o.count.min($o.headers.len()), crate::simd::parse_response_short_fast::<false>($b, slice_as_uninit_mut(&mut $o.headers)));
                 if (r & crate::simd::SHORT_OK_BIT) != 0 { let cnt = ((r >> 8) & 0xff) as usize; ($o.version, $o.code, $o.reason, $o.count) = (((r >> 26) & 1) as u8, ((r >> 16) & 0x3ff) as u16, Span { off: ((r >> 27) & 0x7f) as u32, len: ((r >> 34) & 0x7f) as u32 }, cnt); clear_tail_if(&mut $o.headers, cnt, prev); return Ok((r & 0xff) as usize); }
-                clear_tail_if(&mut $o.headers, prev, r as usize); } }; (@short_fast_sec_core , $b:ident, $hs:expr, $g:ident, |$cnt:ident, $st:ident, $m:ident, $p:ident, $ver:ident| $on_ok:expr, |$w:ident| $on_fail:expr) => {
+                if (r & crate::simd::SHORT_PARTIAL_BIT) != 0 { let (pos, cnt) = ((r & 0xff) as usize, ((r >> 8) & 0xff) as usize);
+                    match crate::simd::dispatch_parse_headers_from(capped_head($b), pos, slice_as_uninit_mut(&mut $o.headers[cnt..])) {
+                        Ok((end, more)) => { let total = cnt + more; ($o.version, $o.code, $o.reason, $o.count) = (((r >> 26) & 1) as u8, ((r >> 16) & 0x3ff) as u16, Span { off: ((r >> 27) & 0x7f) as u32, len: ((r >> 34) & 0x7f) as u32 }, total); clear_tail_if(&mut $o.headers, total, prev); return Ok(end); }
+                        Err(e) => { $o.count = cnt.max(prev); $rc($o); return Err(cap_inc(e, $b.len() > crate::simd::MAX_TOTAL)); }
+                    } } } };
+        (@short_fast_resume , $b:ident, $o:ident, $c:ident) => {
+            #[cfg(target_arch = "x86_64")] if (16..=80).contains(&$b.len()) { let (prev, (r, _)) = ($o.count.min($o.headers.len()), crate::simd::parse_request_short_fast::<false>($b, slice_as_uninit_mut(&mut $o.headers)));
+                if (r & crate::simd::SHORT_OK_BIT) != 0 { let (cnt, mlen) = (((r >> 24) & 0xff) as usize, ((r >> 17) & 7) as u32); ($o.method, $o.path, $o.version, $o.count) = (Span { off: 0, len: mlen }, Span { off: mlen + 1, len: ((r >> 8) & 0xff) as u32 }, ((r >> 16) & 1) as u8, cnt); clear_tail_if(&mut $o.headers, cnt, prev); return Ok((r & 0xff) as usize); }
+                if (r & crate::simd::SHORT_PARTIAL_BIT) != 0 { let (pos, cnt, mlen) = ((r & 0xff) as usize, ((r >> 24) & 0xff) as usize, ((r >> 17) & 7) as u32);
+                    ($o.method, $o.path, $o.version, $o.count) = (Span { off: 0, len: mlen }, Span { off: mlen + 1, len: ((r >> 8) & 0xff) as u32 }, ((r >> 16) & 1) as u8, cnt);
+                    clear_tail_if(&mut $o.headers, cnt, prev);
+                    *$c = ParseCursor { offset: pos as u32, count: cnt as u32, scan: 0, aux: 0, sec_mask: 0, phase: 0, flags: 0 }; } } };
+        (@short_fast_resume $len:ident, $b:ident, $o:ident, $c:ident) => {
+            #[cfg(target_arch = "x86_64")] if (16..=76).contains(&$b.len()) { let (prev, r) = ($o.count.min($o.headers.len()), crate::simd::parse_response_short_fast::<false>($b, slice_as_uninit_mut(&mut $o.headers)));
+                if (r & crate::simd::SHORT_OK_BIT) != 0 { let cnt = ((r >> 8) & 0xff) as usize; ($o.version, $o.code, $o.reason, $o.count) = (((r >> 26) & 1) as u8, ((r >> 16) & 0x3ff) as u16, Span { off: ((r >> 27) & 0x7f) as u32, len: ((r >> 34) & 0x7f) as u32 }, cnt); clear_tail_if(&mut $o.headers, cnt, prev); return Ok((r & 0xff) as usize); }
+                if (r & crate::simd::SHORT_PARTIAL_BIT) != 0 { let (pos, cnt) = ((r & 0xff) as usize, ((r >> 8) & 0xff) as usize);
+                    ($o.version, $o.code, $o.reason, $o.count) = (((r >> 26) & 1) as u8, ((r >> 16) & 0x3ff) as u16, Span { off: ((r >> 27) & 0x7f) as u32, len: ((r >> 34) & 0x7f) as u32 }, cnt);
+                    clear_tail_if(&mut $o.headers, cnt, prev);
+                    *$c = ParseCursor { offset: pos as u32, count: cnt as u32, scan: 0, aux: 0, sec_mask: 0, phase: 0, flags: 0 }; } } };
+        (@short_fast_sec_core , $b:ident, $hs:expr, $g:ident, |$cnt:ident, $st:ident, $m:ident, $p:ident, $ver:ident| $on_ok:expr, |$res:ident, $hd:ident, $w:ident| $on_cont:expr) => {
             #[cfg(target_arch = "x86_64")] if (16..=80).contains(&$b.len()) && $b.len() <= $g.max_head && $g.max_name >= $b.len() && $g.max_value >= $b.len() {
-                let hs_u = $hs; let (r, hp) = crate::simd::parse_request_short_fast::<true>($b, hs_u); if (r & crate::simd::SHORT_OK_BIT) != 0 {
+                let hs_u = $hs; let (r, hp) = crate::simd::parse_request_short_fast::<true>($b, hs_u);
+                if (r & crate::simd::SHORT_OK_BIT) != 0 {
                     let (pos, plen, $ver, mlen, $cnt, hok, has_sec, host) = ((r & 0xff) as usize, ((r >> 8) & 0xff) as u32, ((r >> 16) & 1) as u8, ((r >> 17) & 7) as u32, ((r >> 24) & 0xff) as usize, ((r >> 32) & 1) != 0, ((r >> 33) & 1) != 0, (hp != 0).then(|| Span { off: hp as u32, len: (hp >> 32) as u32 }));
                     if (plen as usize) <= $g.max_target && $cnt <= $g.max_headers && ($ver == 0 || hp != 0) && (hok || host.is_none_or(|hs_sp| host_valid_short_slow($b, hs_sp))) { let ($m, $p) = (Span { off: 0, len: mlen }, Span { off: mlen + 1, len: plen });
                         let meta = if !has_sec { Some(SecureMetadata::_new(None, false, host, None, false, ConnectionSignals::default())) } else {
                             // SAFETY: `parse_request_short_fast` initialized `$cnt <= hs_u.len()` headers.
                             marbhttp_header_secure::_swar::finish_short_secure_headers($b, unsafe { crate::simd::assume_init_slice(hs_u, $cnt) }, host, None, $g) };
-                        if let Some(meta) = meta { let $st = SecureStatus::Complete(SecureOutcome::_from_meta(pos, $m, $p, $ver, $cnt, meta)); $on_ok } } let $w = $cnt; $on_fail } else { let $w = r as usize; $on_fail } }
-        }; (@short_fast_sec_core $len:ident, $b:ident, $hs:expr, $g:ident, |$cnt:ident, $st:ident, $code:ident, $reason:ident, $ver:ident| $on_ok:expr, |$w:ident| $on_fail:expr) => {
+                        if let Some(meta) = meta { let $st = SecureStatus::Complete(SecureOutcome::_from_meta(pos, $m, $p, $ver, $cnt, meta)); $on_ok } }
+                    let mut $hd = RequestHead::default(); let ($res, $w) = continue_short_sec_req($b, &mut $hd, hs_u, (pos, $cnt, mlen, plen, $ver), true, $g); $on_cont
+                } else if (r & crate::simd::SHORT_PARTIAL_BIT) != 0 {
+                    let (pos, plen, ver, mlen, cnt) = ((r & 0xff) as usize, ((r >> 8) & 0xff) as u32, ((r >> 16) & 1) as u8, ((r >> 17) & 7) as u32, ((r >> 24) & 0xff) as usize);
+                    let mut $hd = RequestHead::default(); let ($res, $w) = continue_short_sec_req($b, &mut $hd, hs_u, (pos, cnt, mlen, plen, ver), false, $g); $on_cont
+                } }
+        }; (@short_fast_sec_core $len:ident, $b:ident, $hs:expr, $g:ident, |$cnt:ident, $st:ident, $code:ident, $reason:ident, $ver:ident| $on_ok:expr, |$res:ident, $hd:ident, $w:ident| $on_cont:expr) => {
             #[cfg(target_arch = "x86_64")] if (16..=76).contains(&$b.len()) && !$g.has_response_leniency() && $b.len() <= $g.max_head && $g.max_name >= $b.len() && $g.max_value >= $b.len() {
-                let hs_u = $hs; let r = crate::simd::parse_response_short_fast::<true>($b, hs_u); if (r & crate::simd::SHORT_OK_BIT) != 0 {
+                let hs_u = $hs; let r = crate::simd::parse_response_short_fast::<true>($b, hs_u);
+                if (r & crate::simd::SHORT_OK_BIT) != 0 {
                     let (pos, $cnt, $code, $ver, $reason, has_sec) = ((r & 0xff) as usize, ((r >> 8) & 0xff) as usize, ((r >> 16) & 0x3ff) as u16, ((r >> 26) & 1) as u8, Span { off: ((r >> 27) & 0x7f) as u32, len: ((r >> 34) & 0x7f) as u32 }, ((r >> 41) & 1) != 0);
                     if $cnt <= $g.max_headers { let meta = if !has_sec { Some(SecureMetadata::_new(None, false, None, None, false, ConnectionSignals::default())) } else {
                             // SAFETY: `parse_response_short_fast` initialized `$cnt <= hs_u.len()` headers.
                             marbhttp_header_secure::_swar::finish_short_secure_headers($b, unsafe { crate::simd::assume_init_slice(hs_u, $cnt) }, None, Some($code), $g) };
-                        if let Some(meta) = meta { let $st = SecureResponseStatus::Complete(SecureResponseOutcome::_from_meta(pos, $ver, $code, $reason, $cnt, meta)); $on_ok } } let $w = $cnt; $on_fail } else { let $w = r as usize; $on_fail } }
+                        if let Some(meta) = meta { let $st = SecureResponseStatus::Complete(SecureResponseOutcome::_from_meta(pos, $ver, $code, $reason, $cnt, meta)); $on_ok } }
+                    let mut $hd = ResponseHead::default(); let ($res, $w) = continue_short_sec_resp($b, &mut $hd, hs_u, (pos, $cnt, $code, $reason, $ver), true, $g); $on_cont
+                } else if (r & crate::simd::SHORT_PARTIAL_BIT) != 0 {
+                    let (pos, cnt, code, ver, reason) = ((r & 0xff) as usize, ((r >> 8) & 0xff) as usize, ((r >> 16) & 0x3ff) as u16, ((r >> 26) & 1) as u8, Span { off: ((r >> 27) & 0x7f) as u32, len: ((r >> 34) & 0x7f) as u32 });
+                    let mut $hd = ResponseHead::default(); let ($res, $w) = continue_short_sec_resp($b, &mut $hd, hs_u, (pos, cnt, code, reason, ver), false, $g); $on_cont
+                } }
         }; (@apply_short_fields , $dst:expr, $a:ident, $b:ident, $v:ident, $c:ident) => { ($dst.method, $dst.path, $dst.version, $dst.count) = ($a, $b, $v, $c); };
-        (@apply_short_fields $len:ident, $dst:expr, $a:ident, $b:ident, $v:ident, $c:ident) => { ($dst.code, $dst.reason, $dst.version, $dst.count) = ($a, $b, $v, $c); }; (@short_fast_secure_inline $($len:ident)?, $b:ident, $o:ident, $g:ident, $H:ty) => {
+        (@apply_short_fields $len:ident, $dst:expr, $a:ident, $b:ident, $v:ident, $c:ident) => { ($dst.code, $dst.reason, $dst.version, $dst.count) = ($a, $b, $v, $c); }; (@short_fast_secure_inline $($len:ident)?, $b:ident, $o:ident, $g:ident, $H:ty, $St:ident, $rc:ident) => {
             #[cfg(target_arch = "x86_64")] { let prev = $o.count.min($o.headers.len()); define_msg_pipeline!(@short_fast_sec_core $($len)?, $b, slice_as_uninit_mut(&mut $o.headers), $g,
-                    |cnt, st, a, bp, ver| { define_msg_pipeline!(@apply_short_fields $($len)?, $o, a, bp, ver, cnt); clear_tail_if(&mut $o.headers, cnt, prev); return Ok(st); }, |w| { clear_tail_if(&mut $o.headers, prev, w); }); }
-        }; (@short_fast_secure_raw $($len:ident)?, $b:ident, $h:ident, $hs:ident, $g:ident) => { define_msg_pipeline!(@short_fast_sec_core $($len)?, $b, &mut *$hs, $g,
-                |cnt, st, a, bp, ver| { define_msg_pipeline!(@apply_short_fields $($len)?, $h, a, bp, ver, cnt); return Ok(st); }, |_w| {}); }; (@short_fast_secure_uninit $($len:ident)?, $b:ident, $h:ident, $hs:ident, $g:ident) => {
+                    |cnt, st, a, bp, ver| { define_msg_pipeline!(@apply_short_fields $($len)?, $o, a, bp, ver, cnt); clear_tail_if(&mut $o.headers, cnt, prev); return Ok(st); },
+                    |res, hd, w| { if matches!(res, Ok($St::Complete(_))) { $o.apply_head_clear(hd); clear_tail_if(&mut $o.headers, hd.count, prev); } else { $o.count = w.max(prev); $rc($o); } return res; }); }
+        }; (@short_fast_secure_raw $($len:ident)?, $b:ident, $h:ident, $hs:ident, $g:ident, $St:ident, $rh:ident) => { define_msg_pipeline!(@short_fast_sec_core $($len)?, $b, &mut *$hs, $g,
+                |cnt, st, a, bp, ver| { define_msg_pipeline!(@apply_short_fields $($len)?, $h, a, bp, ver, cnt); return Ok(st); },
+                |res, hd, _w| { if matches!(res, Ok($St::Complete(_))) { *$h = hd; } else { $rh($h); } return res; }); }; (@short_fast_secure_uninit $($len:ident)?, $b:ident, $h:ident, $hs:ident, $g:ident, $St:ident, $rh:ident) => {
             define_msg_pipeline!(@short_fast_sec_core $($len)?, $b, &mut *$hs, $g, |cnt, st, a, bp, ver| { define_msg_pipeline!(@apply_short_fields $($len)?, $h, a, bp, ver, cnt);
                     // SAFETY: short-fast initialized `cnt <= $hs.len()` elements of `$hs`.
-                    return Ok((st, unsafe { crate::simd::assume_init_slice($hs, cnt) })); }, |_w| {}); }; (@dispatch_inline , $d:path) => { crate::simd::dispatch_parse_simd };
+                    return Ok((st, unsafe { crate::simd::assume_init_slice($hs, cnt) })); },
+                |res, hd, _w| { return match res {
+                    // SAFETY: continuation initialized `hd.count <= $hs.len()` elements of `$hs`.
+                    Ok($St::Complete(o)) => { *$h = hd; Ok(($St::Complete(o), unsafe { crate::simd::assume_init_slice($hs, hd.count) })) }
+                    Ok($St::Partial) => { $rh($h); Ok(($St::Partial, &[])) }
+                    Err(e) => { $rh($h); Err(e) }
+                }; }); }; (@dispatch_inline , $d:path) => { crate::simd::dispatch_parse_simd };
         (@dispatch_inline $len:ident, $d:path) => { crate::simd::dispatch_parse_response_simd };
-        (@secure_req_fast , $b:ident, $pre:ident, $h:ident, $init:ident, $packed:ident, $sec_mask:ident, $mh:ident, $g:ident) => { if let Some(res) = try_secure_req_fast($b, $pre, $h, $init, ($packed, $sec_mask), $mh, $g) { return res; } };
-        (@secure_req_fast $len:ident, $b:ident, $pre:ident, $h:ident, $init:ident, $packed:ident, $sec_mask:ident, $mh:ident, $g:ident) => { if let Some(res) = try_secure_resp_fast($b, $pre, $h, $init, ($packed, $sec_mask), $mh, $g) { return res; } };
-        (@fresh_eager_min ,) => { 80usize }; (@fresh_eager_min $len:ident,) => { 76usize }; ($H:ty, $C:ident, $St:ident, $rh:ident, $rc:ident, $d:path, $df:path, $scr:ident, $cfgin:ident, $fnew:path, $comp:ident,
+        (@finish_secure_fused , $b:ident, $pre:ident, $h:ident, $init:ident, $packed:ident, $sec_mask:ident, $mh:ident, $g:ident) => { finish_secure_req($b, $pre, $h, $init, ($packed, $sec_mask), $mh, $g) };
+        (@finish_secure_fused $len:ident, $b:ident, $pre:ident, $h:ident, $init:ident, $packed:ident, $sec_mask:ident, $mh:ident, $g:ident) => { finish_secure_resp($b, $pre, $h, $init, ($packed, $sec_mask), $mh, $g) };
+        ($H:ty, $C:ident, $St:ident, $rh:ident, $rc:ident, $d:path, $df:path, $scr:ident, $cfgin:ident,
          $parse:ident, $wh:ident, $wu:ident, $res:ident, $rwh:ident, $cf:ident, $cfwh:ident, $cfwu:ident, $cr:ident, $crwh:ident,
-         $sraw_slow:ident, $sraw_impl:ident, $sraw:ident, $sraw_def:ident, $sec:ident, $swh:ident, $swu:ident, $sdef:ident, $sres:ident, $srwh:ident, $srwh_in:ident, $sdres:ident $(, $len:ident)?) => {
-            #[doc = "Parses an HTTP/1.x message head into inline storage `o`."] #[inline(always)] pub fn $parse<const N: usize>(b: &[u8], o: &mut $C<N>) -> Result<usize, Error> { define_msg_pipeline!(@short_fast $($len)?, b, o); let mut h = <$H>::default(); let r = define_msg_pipeline!(@dispatch_inline $($len)?, $d)(capped_head(b), &mut h, slice_as_uninit_mut(&mut o.headers)).map_err(|e| { $rh(&mut h); cap_inc(e, b.len() > crate::simd::MAX_TOTAL) }); o.apply_head_clear(h); r }
+         $sraw_impl:ident, $sraw:ident, $sraw_def:ident, $sec:ident, $swh:ident, $swu:ident, $sdef:ident, $sres:ident, $srwh:ident, $srwh_in:ident, $sdres:ident $(, $len:ident)?) => {
+            #[doc = "Parses an HTTP/1.x message head into inline storage `o`."] #[inline(always)] pub fn $parse<const N: usize>(b: &[u8], o: &mut $C<N>) -> Result<usize, Error> { define_msg_pipeline!(@short_fast $($len)?, b, o, $rc); let mut h = <$H>::default(); let r = define_msg_pipeline!(@dispatch_inline $($len)?, $d)(capped_head(b), &mut h, slice_as_uninit_mut(&mut o.headers)).map_err(|e| { $rh(&mut h); cap_inc(e, b.len() > crate::simd::MAX_TOTAL) }); o.apply_head_clear(h); r }
             #[doc = "Parses an HTTP/1.x message head into `h` and caller-provided header slice `hs`."] #[inline] pub fn $wh(b: &[u8], h: &mut $H, hs: &mut [Header]) -> Result<usize, Error> { parse_capped(b, h, |x, o| $d(x, o, slice_as_uninit_mut(hs)), $rh) }
             #[doc = "Parses an HTTP/1.x message head into `h` and uninitialized header storage `hs`."] #[inline] pub fn $wu<'h>(b: &[u8], h: &mut $H, hs: &'h mut [MaybeUninit<Header>]) -> Result<(usize, &'h [Header]), Error> { parse_uninit_headers(hs, |x| parse_capped(b, h, |bx, o| $d(bx, o, x), $rh).map(|n| (n, h.count))) }
             #[doc = "Incrementally parses an HTTP/1.x message head into `h` and `hs` across fragmented reads without rescanning completed lines."] pub fn $rwh(b: &[u8], h: &mut $H, hs: &mut [Header], c: &mut ParseCursor) -> Result<usize, Error> {
-                if c.is_fresh() && b.len() > define_msg_pipeline!(@fresh_eager_min $($len)?,) {
-                    match define_msg_pipeline!(@dispatch_inline $($len)?, $d)(capped_head(b), h, slice_as_uninit_mut(hs)) { Ok(n) => return Ok(n), Err(Error::Incomplete) if b.len() <= crate::simd::MAX_TOTAL => {} Err(e) => { $rh(h); return Err(cap_inc(e, b.len() > crate::simd::MAX_TOTAL)); } } }
                 run_capped_resume(b, h, c, $rh, |x, o, k| $scr::<false>(x, o, hs, k)).map(|(n, _, _)| n) }
             #[doc = "Incrementally parses an HTTP/1.x message head into inline storage `o` without rescanning completed lines."] pub fn $res<const N: usize>(b: &[u8], o: &mut $C<N>, c: &mut ParseCursor) -> Result<usize, Error> {
-                if c.is_fresh() { define_msg_pipeline!(@short_fast $($len)?, b, o); if b.len() > define_msg_pipeline!(@fresh_eager_min $($len)?,) { let mut h = <$H>::default();
-                        match define_msg_pipeline!(@dispatch_inline $($len)?, $d)(capped_head(b), &mut h, slice_as_uninit_mut(&mut o.headers)) { Ok(n) => { o.apply_head_clear(h); return Ok(n); } Err(Error::Incomplete) if b.len() <= crate::simd::MAX_TOTAL => {} Err(e) => { $rc(o); return Err(cap_inc(e, b.len() > crate::simd::MAX_TOTAL)); } } } }
+                if c.is_fresh() { define_msg_pipeline!(@short_fast_resume $($len)?, b, o, c); }
                 let mut h = o.head(); let r = run_capped_resume(b, &mut h, c, $rh, |x, ho, k| $scr::<false>(x, ho, &mut o.headers, k)).map(|(n, _, _)| n); if matches!(r, Ok(_) | Err(Error::Incomplete)) { o.apply_head_clear(h); } else { $rc(o); } r }
             #[doc = "Parses an HTTP/1.x message head into inline storage `o` with `SpanConfig` leniency."] #[inline] pub fn $cf<const N: usize>(b: &[u8], o: &mut $C<N>, g: &SpanConfig) -> Result<usize, Error> { let mut h = <$H>::default(); let r = $cfgin(b, &mut h, slice_as_uninit_mut(&mut o.headers), None, g); if r.is_err() { $rc(o); } else { o.apply_head_clear(h); } r }
             #[doc = "Parses an HTTP/1.x message head into `h` and `hs` with `SpanConfig` leniency."] #[inline] pub fn $cfwh(b: &[u8], h: &mut $H, hs: &mut [Header], g: &SpanConfig) -> Result<usize, Error> { $cfgin(b, h, slice_as_uninit_mut(hs), None, g) }
             #[doc = "Parses an HTTP/1.x message head into `h` and uninitialized `hs` with `SpanConfig` leniency."] #[inline] pub fn $cfwu<'h>(b: &[u8], h: &mut $H, hs: &'h mut [MaybeUninit<Header>], g: &SpanConfig) -> Result<(usize, &'h [Header]), Error> { parse_uninit_headers(hs, |x| $cfgin(b, h, x, None, g).map(|n| (n, h.count))) }
             #[doc = "Incrementally parses an HTTP/1.x message head into `h` and `hs` with `SpanConfig` leniency."] pub fn $crwh(b: &[u8], h: &mut $H, hs: &mut [Header], c: &mut ParseCursor, g: &SpanConfig) -> Result<usize, Error> { $cfgin(b, h, slice_as_uninit_mut(hs), Some(c), g) }
             #[doc = "Incrementally parses an HTTP/1.x message head into inline storage `o` with `SpanConfig` leniency."] pub fn $cr<const N: usize>(b: &[u8], o: &mut $C<N>, c: &mut ParseCursor, g: &SpanConfig) -> Result<usize, Error> { let mut h = o.head(); let r = $cfgin(b, &mut h, slice_as_uninit_mut(&mut o.headers), Some(c), g); if matches!(r, Err(Error::Invalid | Error::TooManyHeaders)) { $rc(o); } else { o.apply_head_clear(h); } r }
-            #[cold] #[inline(never)] fn $sraw_slow(b: &[u8], pre: &[u8], h: &$H, init: &[Header], (packed, mut sec_mask): (u64, u64), mh: usize, g: &SecureConfig) -> Result<$St, SecureError> {
-                let (n, us_idx, path_ok, meta) = crate::simd::unpack_fused(packed); let mut f = $fnew(g); f.record_crlf(meta.strict_crlf);
-                if (packed & crate::simd::FUSED_SEC_MASK_BIT) != 0 && ((pre.len() <= g.max_name && pre.len() <= g.max_value) || init.iter().all(|hdr| (hdr.name.len as usize) <= g.max_name && (hdr.value.len as usize) <= g.max_value)) {
-                    while sec_mask != 0 { let i = sec_mask.trailing_zeros() as usize; sec_mask &= sec_mask - 1; f.header_no_underscores(pre, init[i].name, init[i].value, h.version, true); }
-                } else { feed_fused_headers(pre, init, us_idx, h.version, meta.strict_crlf, &mut f); } $comp(b, h, n, g, mh, &f, (meta, path_ok)) }
             #[inline(always)] fn $sraw_impl(b: &[u8], h: &mut $H, hs: &mut [MaybeUninit<Header>], g: &SecureConfig) -> Result<$St, SecureError> {
                 let (pre, mh, lead, lead_crlf) = prepare_secure_prefix(b, g)?; $( if g.has_response_leniency() { return $len(b, pre, h, hs, None, g, mh); } )? if lead >= pre.len() { return map_secure_err(Error::Incomplete, b.len(), mh, $St::Partial); }
                 let (mut packed, sec_mask) = $df(&pre[lead..], h, hs); if (packed & crate::simd::FUSED_ERR_BIT) == 0 { if lead > 0 { apply_lead_shift(h, hs, h.count, &mut packed, lead, lead_crlf); }
                     // SAFETY: `$df` initialized the first `h.count <= hs.len()` elements of `hs`.
-                    let init = unsafe { crate::simd::assume_init_slice(hs, h.count) }; define_msg_pipeline!(@secure_req_fast $($len)?, b, pre, h, init, packed, sec_mask, mh, g); $sraw_slow(b, pre, h, init, (packed, sec_mask), mh, g)
+                    let init = unsafe { crate::simd::assume_init_slice(hs, h.count) }; define_msg_pipeline!(@finish_secure_fused $($len)?, b, pre, h, init, packed, sec_mask, mh, g)
                 } else { map_secure_err(crate::simd::unpack_fused_err(packed), b.len(), mh, $St::Partial) } }
             #[inline(never)] fn $sraw(b: &[u8], h: &mut $H, hs: &mut [MaybeUninit<Header>], g: &SecureConfig) -> Result<$St, SecureError> { $sraw_impl(b, h, hs, g) }
             #[inline(never)] fn $sraw_def<const N: usize>(b: &[u8], o: &mut $C<N>) -> Result<$St, SecureError> { let g = &const { SecureConfig::new().with_max_headers(N) }; let mut h = <$H>::default(); let r = $sraw_impl(b, &mut h, slice_as_uninit_mut(&mut o.headers), g); if r.is_err() { $rc(o); } else { o.apply_head_clear(h); } r }
-            #[doc = "Parses and security-validates an HTTP/1.x message head into inline storage `o`."] #[inline] pub fn $sec<const N: usize>(b: &[u8], o: &mut $C<N>, g: &SecureConfig) -> Result<$St, SecureError> { define_msg_pipeline!(@short_fast_secure_inline $($len)?, b, o, g, $H); let mut h = <$H>::default(); let r = $sraw(b, &mut h, slice_as_uninit_mut(&mut o.headers), g); if r.is_err() { $rc(o); } else { o.apply_head_clear(h); } r }
-            #[doc = "Parses and security-validates an HTTP/1.x message head into `h` and `hs`."] #[inline(never)] pub fn $swh(b: &[u8], h: &mut $H, hs: &mut [Header], g: &SecureConfig) -> Result<$St, SecureError> { let u = slice_as_uninit_mut(hs); define_msg_pipeline!(@short_fast_secure_raw $($len)?, b, h, u, g); let r = $sraw(b, h, u, g); if !matches!(r, Ok($St::Complete(_))) { $rh(h); } r }
+            #[doc = "Parses and security-validates an HTTP/1.x message head into inline storage `o`."] #[inline] pub fn $sec<const N: usize>(b: &[u8], o: &mut $C<N>, g: &SecureConfig) -> Result<$St, SecureError> { define_msg_pipeline!(@short_fast_secure_inline $($len)?, b, o, g, $H, $St, $rc); let mut h = <$H>::default(); let r = $sraw(b, &mut h, slice_as_uninit_mut(&mut o.headers), g); if r.is_err() { $rc(o); } else { o.apply_head_clear(h); } r }
+            #[doc = "Parses and security-validates an HTTP/1.x message head into `h` and `hs`."] #[inline(never)] pub fn $swh(b: &[u8], h: &mut $H, hs: &mut [Header], g: &SecureConfig) -> Result<$St, SecureError> { let u = slice_as_uninit_mut(hs); define_msg_pipeline!(@short_fast_secure_raw $($len)?, b, h, u, g, $St, $rh); let r = $sraw(b, h, u, g); if !matches!(r, Ok($St::Complete(_))) { $rh(h); } r }
             #[doc = "Parses and security-validates an HTTP/1.x message head into `h` and uninitialized `hs`."] #[inline] pub fn $swu<'h>(b: &[u8], h: &mut $H, hs: &'h mut [MaybeUninit<Header>], g: &SecureConfig) -> Result<($St, &'h [Header]), SecureError> {
-                define_msg_pipeline!(@short_fast_secure_uninit $($len)?, b, h, hs, g);
+                define_msg_pipeline!(@short_fast_secure_uninit $($len)?, b, h, hs, g, $St, $rh);
                 // SAFETY: `$sraw` initialized the first `h.count <= hs.len()` elements of `hs`.
                 match $sraw(b, h, hs, g) { Ok($St::Complete(o)) => Ok(($St::Complete(o), unsafe { crate::simd::assume_init_slice(hs, h.count) })), Ok($St::Partial) => { $rh(h); Ok(($St::Partial, &[])) } Err(e) => { $rh(h); Err(e) } } }
-            #[doc = "Parses and security-validates an HTTP/1.x message head using default `SecureConfig` settings."] #[inline] pub fn $sdef<const N: usize>(b: &[u8], o: &mut $C<N>) -> Result<$St, SecureError> { let g = &const { SecureConfig::new().with_max_headers(N) }; define_msg_pipeline!(@short_fast_secure_inline $($len)?, b, o, g, $H); $sraw_def(b, o) }
+            #[doc = "Parses and security-validates an HTTP/1.x message head using default `SecureConfig` settings."] #[inline] pub fn $sdef<const N: usize>(b: &[u8], o: &mut $C<N>) -> Result<$St, SecureError> { let g = &const { SecureConfig::new().with_max_headers(N) }; define_msg_pipeline!(@short_fast_secure_inline $($len)?, b, o, g, $H, $St, $rc); $sraw_def(b, o) }
             #[inline(never)] fn $srwh_in(b: &[u8], h: &mut $H, hs: &mut [Header], c: &mut ParseCursor, g: &SecureConfig) -> Result<$St, SecureError> {
-                if c.is_fresh() $( && !g.has_response_leniency() && { let _ = $len as fn(&[u8], &[u8], &mut ResponseHead, &mut [MaybeUninit<Header>], Option<&mut ParseCursor>, &SecureConfig, usize) -> Result<SecureResponseStatus, SecureError>; true } )? {
-                    match $swh(b, h, hs, g) { Ok($St::Complete(out)) => return Ok($St::Complete(out)), Ok($St::Partial) => {} Err(e) => { $rh(h); *c = ParseCursor::default(); return Err(e); } } } let res = (|| {
+                let res = (|| {
                     let (pre, mh) = if c.offset == 0 { let (p, m, _, _) = prepare_secure_prefix(b, g)?; (p, m) } else { let m = g.max_head.min(crate::simd::MAX_TOTAL); (&b[..if b.len() > m { (m + 1).min(crate::simd::MAX_TOTAL) } else { b.len() }], m) }; $( if g.has_response_leniency() { return $len(b, pre, h, slice_as_uninit_mut(hs), Some(c), g, mh); } )?
                     match run_capped_resume(pre, h, c, $rh, |x, o, k| $scr::<true>(x, o, hs, k)) { Ok((n, flags, sec_mask)) => { let (crlf, init) = ((flags & CUR_NON_CRLF) == 0, &hs[..h.count]);
                             let (us_idx, sec_ok, km) = (if (flags & CUR_US) == 0 { init.len() } else { 0 }, (flags & (CUR_US | CUR_LONG_NAME)) == 0 && init.len() <= 64, if (flags & (CUR_KNOWN_METHOD | CUR_PATH_OK)) == (CUR_KNOWN_METHOD | CUR_PATH_OK) { HeadMeta::METHOD_GET } else { HeadMeta::METHOD_UNKNOWN });
                             let packed = crate::simd::pack_fused(n, us_idx, (flags & CUR_PATH_OK) != 0, HeadMeta::new(km, crlf, 0)) | if sec_ok { crate::simd::FUSED_SEC_MASK_BIT } else { 0 };
-                            define_msg_pipeline!(@secure_req_fast $($len)?, b, pre, h, init, packed, sec_mask, mh, g); $sraw_slow(b, pre, h, init, (packed, sec_mask), mh, g) }
+                            define_msg_pipeline!(@finish_secure_fused $($len)?, b, pre, h, init, packed, sec_mask, mh, g) }
                         Err(e) => map_secure_err(e, b.len(), mh, $St::Partial), } })(); if res.is_err() { $rh(h); *c = ParseCursor::default(); } res }
             #[doc = "Incrementally parses and security-validates an HTTP/1.x message head into `h` and `hs` without rescanning completed lines."] pub fn $srwh(b: &[u8], h: &mut $H, hs: &mut [Header], c: &mut ParseCursor, g: &SecureConfig) -> Result<$St, SecureError> { $srwh_in(b, h, hs, c, g) }
             #[doc = "Incrementally parses and security-validates an HTTP/1.x message head into inline storage `o` without rescanning completed lines."] pub fn $sres<const N: usize>(b: &[u8], o: &mut $C<N>, c: &mut ParseCursor, g: &SecureConfig) -> Result<$St, SecureError> { let mut h = o.head(); let r = $srwh_in(b, &mut h, &mut o.headers, c, g); if r.is_err() { $rc(o); } else { o.apply_head_clear(h); } r }
             #[doc = "Incrementally parses and security-validates an HTTP/1.x message head using default `SecureConfig`."] pub fn $sdres<const N: usize>(b: &[u8], o: &mut $C<N>, c: &mut ParseCursor) -> Result<$St, SecureError> { $sres(b, o, c, &const { SecureConfig::new().with_max_headers(N) }) }
         }; }
-define_msg_pipeline! { RequestHead, RequestN, SecureStatus, reset_request_head, reset_request, dispatch_parse, crate::simd::dispatch_parse_fused, scalar_parse_request_resume, parse_req_cfg_inner, FramingState::new, secure_complete, parse_request, parse_request_with_headers, parse_request_with_uninit_headers, parse_request_resume, parse_request_resume_with_headers, parse_request_with_config, parse_request_with_headers_config, parse_request_with_uninit_headers_config, parse_request_resume_with_config, parse_request_resume_with_headers_config, secure_req_slow, secure_req_raw_impl, secure_req_raw, secure_req_raw_def, parse_request_secure, parse_request_secure_with_headers, parse_request_secure_with_uninit_headers, parse_request_secure_default, parse_request_secure_resume, parse_request_secure_resume_with_headers, secure_req_resume_inner, parse_request_secure_default_resume }
-define_msg_pipeline! { ResponseHead, ResponseN, SecureResponseStatus, reset_response_head, reset_response, dispatch_parse_response, crate::simd::dispatch_parse_response_fused, scalar_parse_response_resume, parse_resp_cfg_inner, FramingState::new_response, secure_complete_response, parse_response, parse_response_with_headers, parse_response_with_uninit_headers, parse_response_resume, parse_response_resume_with_headers, parse_response_with_config, parse_response_with_headers_config, parse_response_with_uninit_headers_config, parse_response_resume_with_config, parse_response_resume_with_headers_config, secure_resp_slow, secure_resp_raw_impl, secure_resp_raw, secure_resp_raw_def, parse_response_secure, parse_response_secure_with_headers, parse_response_secure_with_uninit_headers, parse_response_secure_default, parse_response_secure_resume, parse_response_secure_resume_with_headers, secure_resp_resume_inner, parse_response_secure_default_resume, try_lenient_resp }
+define_msg_pipeline! { RequestHead, RequestN, SecureStatus, reset_request_head, reset_request, dispatch_parse, crate::simd::dispatch_parse_fused, scalar_parse_request_resume, parse_req_cfg_inner, parse_request, parse_request_with_headers, parse_request_with_uninit_headers, parse_request_resume, parse_request_resume_with_headers, parse_request_with_config, parse_request_with_headers_config, parse_request_with_uninit_headers_config, parse_request_resume_with_config, parse_request_resume_with_headers_config, secure_req_raw_impl, secure_req_raw, secure_req_raw_def, parse_request_secure, parse_request_secure_with_headers, parse_request_secure_with_uninit_headers, parse_request_secure_default, parse_request_secure_resume, parse_request_secure_resume_with_headers, secure_req_resume_inner, parse_request_secure_default_resume }
+define_msg_pipeline! { ResponseHead, ResponseN, SecureResponseStatus, reset_response_head, reset_response, dispatch_parse_response, crate::simd::dispatch_parse_response_fused, scalar_parse_response_resume, parse_resp_cfg_inner, parse_response, parse_response_with_headers, parse_response_with_uninit_headers, parse_response_resume, parse_response_resume_with_headers, parse_response_with_config, parse_response_with_headers_config, parse_response_with_uninit_headers_config, parse_response_resume_with_config, parse_response_resume_with_headers_config, secure_resp_raw_impl, secure_resp_raw, secure_resp_raw_def, parse_response_secure, parse_response_secure_with_headers, parse_response_secure_with_uninit_headers, parse_response_secure_default, parse_response_secure_resume, parse_response_secure_resume_with_headers, secure_resp_resume_inner, parse_response_secure_default_resume, try_lenient_resp }
 pub use marbhttp_header_secure::{validate_preparsed_response_headers, validate_response_headers};

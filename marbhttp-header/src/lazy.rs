@@ -10,7 +10,7 @@
 //! ```
 use crate::ensure;
 use crate::span::{Error, Header, Span};
-use marbhttp_header_secure::{classify_known_header, HeaderIndex, IndexedHeaderValuesIter, KnownHeader};
+use marbhttp_header_secure::{HeaderIndex, IndexedHeaderValuesIter, KnownHeader};
 
 #[doc = "Parsed request line and byte bounds of the raw header block for lazy lookup."]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -161,14 +161,14 @@ pub fn index_headers_into<'h>(buf: &[u8], head: &LazyHead, out: &'h mut [Header]
     if hs == he {
         return Ok(&[]);
     }
-    let cnt = crate::simd::parse_header_block_into(buf, hs, he, out)?;
-    let active = &out[..cnt];
-    for (slot, h) in active.iter().enumerate() {
-        if let Some(kh) = classify_known_header(h.name.as_slice(buf)) {
-            index.record_slot(kh, slot);
+    let cnt = match crate::simd::parse_header_block_into(buf, hs, he, out, index) {
+        Ok(cnt) => cnt,
+        Err(e) => {
+            *index = HeaderIndex::empty();
+            return Err(e);
         }
-    }
-    Ok(active)
+    };
+    Ok(&out[..cnt])
 }
 #[doc = "Scans and RFC 9110/9112-validates a [`LazyHead`] header block once into `out`, returning `(HeaderIndex, active_headers)` for O(1) standard header access."]
 #[inline]

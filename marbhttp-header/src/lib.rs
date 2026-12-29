@@ -73,6 +73,23 @@ macro_rules! impl_typed_header { ($ty:ty, $err:ty, $kh:ident, |$v:ident| $dec:ex
         ($ty:ty, $err:ty, $kh:ident, copy) => { crate::impl_typed_header!($ty, $err, $kh, |v| Self::parse(v), |self, out| Self::encode(*self, out)); };
         ($ty:ty, $err:ty, $kh:ident) => { crate::impl_typed_header!($ty, $err, $kh, |v| Self::parse(v), |self, out| Self::encode(self, out)); }; }
 pub(crate) use impl_typed_header;
+macro_rules! impl_dyn_encode {
+    ($doc:literal, by_ref) => {
+        #[doc = $doc]
+        #[inline(always)]
+        pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> core::result::Result<usize, crate::SinkOverflow> {
+            self.encode_dyn(&mut crate::as_dyn_sink(out))
+        }
+    };
+    ($doc:literal, by_val) => {
+        #[doc = $doc]
+        #[inline(always)]
+        pub fn encode<S: crate::ByteSink + ?Sized>(self, out: &mut S) -> core::result::Result<usize, crate::SinkOverflow> {
+            self.encode_dyn(&mut crate::as_dyn_sink(out))
+        }
+    };
+}
+pub(crate) use impl_dyn_encode;
 #[inline(always)]
 pub(crate) fn skip_ows(b: &[u8], i: usize) -> usize {
     marbhttp_header_secure::_swar::skip_ows(b, i)
@@ -665,11 +682,7 @@ pub mod range {
             out.try_extend_from_slice(b)?;
             Ok(b.len())
         }
-        #[doc = "Encodes this `If-Range` value into `out` without allocation."]
-        #[inline(always)]
-        pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
-            self.encode_dyn(&mut crate::as_dyn_sink(out))
-        }
+        crate::impl_dyn_encode!("Encodes this `If-Range` value into `out` without allocation.", by_ref);
     }
     crate::impl_typed_header!(IfRange<'a>, RangeError, IfRange);
     pub(crate) use marbhttp_header_secure::_swar::{write_u64_slice as write_u64_dec, write_u64_uninit as write_u64_dec_uninit};
@@ -815,7 +828,7 @@ pub mod range {
     }
     impl Iterator for ByteRangeIter<'_> {
         type Item = Result<ByteRangeSpec, RangeError>;
-        #[inline(always)]
+        #[inline]
         fn next(&mut self) -> Option<Self::Item> {
             if self.done {
                 return None;
@@ -861,7 +874,7 @@ pub mod range {
             }
         }
     }
-    #[inline(always)]
+    #[inline]
     fn parse_byte_ranges_short(b: &[u8], out: &mut [ByteRangeSpec]) -> Option<usize> {
         let (len, mut i, mut cnt) = (b.len(), 6usize, 0usize);
         if i >= len || out.is_empty() {
@@ -888,7 +901,7 @@ pub mod range {
         }
     }
     #[doc = "Parses a `Range` header value into `out`, returning the number of specs written."]
-    #[inline(always)]
+    #[inline]
     pub fn parse_byte_ranges_into(input: &[u8], out: &mut [ByteRangeSpec]) -> Result<usize, RangeError> {
         if input.len() >= 8 && ((crate::simd::read_le_u64(input, 0) & 0x0000_FFFF_FFFF_FFFF) | 0x0000_0020_2020_2020) == u64::from_le_bytes(*b"bytes=\0\0") {
             #[cfg(target_arch = "x86_64")]
@@ -931,7 +944,7 @@ pub mod range {
         }
         Ok(n)
     }
-    #[inline(always)]
+    #[inline]
     fn coalesce_sorted(s: &mut [ResolvedByteRange], max_overlaps: Option<usize>) -> Result<usize, RangeError> {
         if s.len() <= 1 {
             return Ok(s.len());
@@ -1015,11 +1028,7 @@ pub mod cond {
                 Self::Date(d) => d.encode(out),
             }
         }
-        #[doc = "Encodes this `Retry-After` value into `out` without allocation."]
-        #[inline(always)]
-        pub fn encode<S: crate::ByteSink + ?Sized>(self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
-            self.encode_dyn(&mut crate::as_dyn_sink(out))
-        }
+        crate::impl_dyn_encode!("Encodes this `Retry-After` value into `out` without allocation.", by_val);
         #[doc = "Formats this `Retry-After` value into `buf` without allocation, returning `None` if `buf` is too small or an inner [`HttpDate`] is invalid."]
         #[inline]
         pub fn format_into(self, buf: &mut [u8]) -> Option<&str> {
@@ -1107,11 +1116,7 @@ pub mod cond {
             }
             Ok(total)
         }
-        #[doc = "Encodes this `ETag` (`\"tag\"` or `W/\"tag\"`) into `out` without allocation, returning `Err(SinkOverflow)` if `out` overflows or `self.tag` contains invalid `etagc` bytes."]
-        #[inline(always)]
-        pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
-            self.encode_dyn(&mut crate::as_dyn_sink(out))
-        }
+        crate::impl_dyn_encode!("Encodes this `ETag` (`\"tag\"` or `W/\"tag\"`) into `out` without allocation, returning `Err(SinkOverflow)` if `out` overflows or `self.tag` contains invalid `etagc` bytes.", by_ref);
         #[doc = "Encodes this `ETag` (`\"tag\"` or `W/\"tag\"`) into `dst` without allocation, returning `None` if `dst` is too small or `self.tag` contains invalid `etagc` bytes."]
         #[inline]
         pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> {
@@ -1342,11 +1347,7 @@ pub mod cond {
                 Self::Fields(b) => crate::encode_raw_token_list(b, out),
             }
         }
-        #[doc = "Encodes this `Vary` header value into `out` without allocation."]
-        #[inline(always)]
-        pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
-            self.encode_dyn(&mut crate::as_dyn_sink(out))
-        }
+        crate::impl_dyn_encode!("Encodes this `Vary` header value into `out` without allocation.", by_ref);
         #[doc = "Formats this `Vary` header value into `dst` without allocation, returning `None` if `dst` is too small."]
         #[inline]
         pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> {
@@ -1459,7 +1460,7 @@ pub mod cond {
                     out.try_extend_from_slice(staged)?;
                     Ok(n)
                 }
-                #[doc = "Encodes these `Cache-Control` directives into `out` without allocation."] #[inline(always)] pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> { self.encode_dyn(&mut crate::as_dyn_sink(out)) }
+                crate::impl_dyn_encode!("Encodes these `Cache-Control` directives into `out` without allocation.", by_ref);
                 #[doc = "Formats these `Cache-Control` directives into `dst` without allocation, returning `None` if `dst` is too small."] #[inline] pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> { self.format_into_uninit(crate::simd::slice_as_uninit_mut(dst)) }
                 #[doc = "Calculates RFC 9111 §4.2.1 freshness lifetime in seconds (`s-maxage` for shared caches > `max-age` > `Expires - Date`)."] #[inline] pub fn freshness_lifetime(&self, is_shared: bool, date: Option<HttpDate>, expires: Option<HttpDate>) -> Option<u64> {
                     if is_shared && let Some(s) = self.s_maxage { Some(s as u64) } else if let Some(m) = self.max_age { Some(m as u64) } else if let (Some(d), Some(e)) = (date, expires) { Some(e.to_unix_secs().saturating_sub(d.to_unix_secs()).max(0) as u64) } else { None } }
@@ -1497,7 +1498,7 @@ pub mod cond {
             (d <= 9).then_some(v.saturating_mul(10).saturating_add(d as u32))
         })
     }
-    #[inline(always)]
+    #[inline]
     fn parse_delta_seconds(b: &[u8]) -> Option<u32> {
         if b.is_empty() {
             None
@@ -1521,7 +1522,7 @@ pub mod cond {
         let end = crate::simd::scan_quoted_string_end(input, i).ok_or(CondError::InvalidCacheControl)?;
         Ok((&input[i..end], end + 1))
     }
-    #[inline(always)]
+    #[inline]
     fn scan_cc_val(input: &[u8], mut i: usize) -> Result<(Option<u32>, bool, usize), CondError> {
         let len = input.len();
         ensure!(i < len, CondError::InvalidCacheControl);
@@ -1666,24 +1667,24 @@ pub mod content_disposition {
         language: Option<&'a str>,
     }
 
+    macro_rules! def_cd_ctors {
+        ($($doc:literal, $fn:ident => $var:ident),* $(,)?) => {
+            $(
+                #[doc = $doc]
+                #[inline(always)]
+                pub const fn $fn() -> Self {
+                    Self::new(DispositionType::$var)
+                }
+            )*
+        };
+    }
+
     impl<'a> ContentDispositionBuilder<'a> {
-        /// Starts a builder with `inline` disposition.
-        #[inline(always)]
-        pub const fn inline() -> Self {
-            Self::new(DispositionType::Inline)
-        }
-
-        /// Starts a builder with `attachment` disposition.
-        #[inline(always)]
-        pub const fn attachment() -> Self {
-            Self::new(DispositionType::Attachment)
-        }
-
-        /// Starts a builder with `form-data` disposition (RFC 7578).
-        #[inline(always)]
-        pub const fn form_data() -> Self {
-            Self::new(DispositionType::FormData)
-        }
+        def_cd_ctors!(
+            "Starts a builder with `inline` disposition.", inline => Inline,
+            "Starts a builder with `attachment` disposition.", attachment => Attachment,
+            "Starts a builder with `form-data` disposition (RFC 7578).", form_data => FormData,
+        );
 
         /// Starts a builder with a custom RFC 9110 disposition type token.
         #[inline(always)]
