@@ -382,3 +382,107 @@ fn cors_policy_compiled_equivalence_large_and_oversized_lists() {
         }
     }
 }
+
+#[test]
+fn cors_policy_randomized_seeds_and_deterministic_with_seed() {
+    use marbhttp_header_secure::cors::CompiledCorsPolicy;
+
+    let origins: [&[u8]; 6] = [b"https://alpha.example.com", b"https://beta.example.com", b"https://gamma.example.com", b"https://delta.example.com", b"https://epsilon.example.com", b"https://zeta.example.com"];
+    let headers: [&[u8]; 5] = [b"Content-Type", b"X-Tenant-Id", b"X-Request-Id", b"X-Trace-Token", b"X-Custom-Auth"];
+
+    // Two independently constructed runtime policies must receive distinct randomized seeds.
+    let p1 = CorsPolicy::new(CorsAllowedOrigins::List(&origins)).with_methods(CorsMethodMask::ALL_STANDARD).with_headers(&headers);
+    let p2 = CorsPolicy::new(CorsAllowedOrigins::List(&origins)).with_methods(CorsMethodMask::ALL_STANDARD).with_headers(&headers);
+    let (o1, h1) = p1._seeds();
+    let (o2, h2) = p2._seeds();
+    assert_ne!(o1, o2);
+    assert_ne!(h1, h2);
+    assert_ne!(o1, h1);
+    assert_ne!(o2, h2);
+    assert_eq!((o1 & 1, h1 & 1, o2 & 1, h2 & 1), (1, 1, 1, 1));
+    assert_eq!(p1, p2);
+
+    // Exact / Any policies also randomize header_seed for subsequent with_headers().
+    let e1 = CorsPolicy::new(CorsAllowedOrigins::Exact(b"https://alpha.example.com")).with_headers(&headers);
+    let e2 = CorsPolicy::new(CorsAllowedOrigins::Exact(b"https://alpha.example.com")).with_headers(&headers);
+    assert_ne!(e1._seeds().1, e2._seeds().1);
+
+    let a1 = CorsPolicy::new(CorsAllowedOrigins::Any).with_headers(&headers);
+    let a2 = CorsPolicy::new(CorsAllowedOrigins::Any).with_headers(&headers);
+    assert_ne!(a1._seeds().1, a2._seeds().1);
+
+    // CompiledCorsPolicy preserves the distinct randomized seeds and exact lookup behavior.
+    let c1 = p1.compile();
+    let c2 = p2.compile();
+    assert_ne!(c1.policy()._seeds(), c2.policy()._seeds());
+    assert_eq!(c1, c2);
+
+    for (pol, comp) in [(&p1, &c1), (&p2, &c2)] {
+        for &ok in &origins {
+            assert!(pol.evaluate_actual(Some(ok)).is_ok());
+            assert_eq!(pol.evaluate_actual(Some(ok)), comp.evaluate_actual(Some(ok)));
+            assert!(pol.evaluate_preflight(Some(ok), Some(b"PUT"), Some(b"content-type, x-tenant-id, X-CUSTOM-AUTH")).is_ok());
+            assert_eq!(
+                pol.evaluate_preflight(Some(ok), Some(b"PUT"), Some(b"content-type, x-tenant-id, X-CUSTOM-AUTH")),
+                comp.evaluate_preflight(Some(ok), Some(b"PUT"), Some(b"content-type, x-tenant-id, X-CUSTOM-AUTH"))
+            );
+        }
+        assert_eq!(pol.evaluate_actual(Some(b"https://omega.example.com")), Err(CorsRejectReason::OriginNotAllowed));
+        assert_eq!(comp.evaluate_actual(Some(b"https://omega.example.com")), Err(CorsRejectReason::OriginNotAllowed));
+        assert_eq!(pol.evaluate_preflight(Some(b"https://alpha.example.com"), Some(b"PUT"), Some(b"X-Unknown-Hdr")), Err(CorsRejectReason::HeaderNotAllowed));
+        assert_eq!(comp.evaluate_preflight(Some(b"https://alpha.example.com"), Some(b"PUT"), Some(b"X-Unknown-Hdr")), Err(CorsRejectReason::HeaderNotAllowed));
+    }
+
+    // Explicit .with_seed(...) remains 100% deterministic (regardless of order with .with_headers).
+    let d1 = CorsPolicy::new(CorsAllowedOrigins::List(&origins)).with_headers(&headers).with_seed(0x0123_4567_89ab_cdef);
+    let d2 = CorsPolicy::new(CorsAllowedOrigins::List(&origins)).with_headers(&headers).with_seed(0x0123_4567_89ab_cdef);
+    let d3 = CorsPolicy::new(CorsAllowedOrigins::List(&origins)).with_headers(&headers).with_seed(0xfedc_ba98_7654_3210);
+    assert_eq!(d1._seeds(), d2._seeds());
+    assert_ne!(d1._seeds(), d3._seeds());
+
+    let ord1 = CorsPolicy::new(CorsAllowedOrigins::List(&origins)).with_seed(0x55aa_55aa_1234_5678).with_headers(&headers);
+    let ord2 = CorsPolicy::new(CorsAllowedOrigins::List(&origins)).with_seed(0x55aa_55aa_1234_5678).with_headers(&headers);
+    assert_eq!(ord1._seeds(), ord2._seeds());
+
+    // const construction via CorsPolicy::new_with_seed + compile() remains deterministic and accurate.
+    const CONST_ORIGINS: &[&[u8]] = &[b"https://c1.example", b"https://c2.example", b"https://c3.example", b"https://c4.example", b"https://c5.example"];
+    const CONST_HEADERS: &[&[u8]] = &[b"Content-Type", b"X-Const-A", b"X-Const-B"];
+    const CONST_POLICY: CorsPolicy<'static> = CorsPolicy::new_with_seed(CorsAllowedOrigins::List(CONST_ORIGINS), 0x4242_4242).with_methods(CorsMethodMask::ALL_STANDARD).with_headers(CONST_HEADERS);
+    const CONST_COMPILED: CompiledCorsPolicy<'static> = CONST_POLICY.compile();
+    assert_eq!(CONST_POLICY._seeds(), CorsPolicy::new_with_seed(CorsAllowedOrigins::List(CONST_ORIGINS), 0x4242_4242).with_headers(CONST_HEADERS)._seeds());
+    assert!(CONST_COMPILED.evaluate_preflight(Some(b"HTTPS://C5.EXAMPLE"), Some(b"PATCH"), Some(b"x-const-a, X-CONST-B")).is_ok());
+    assert_eq!(CONST_COMPILED.evaluate_preflight(Some(b"https://c5.example"), Some(b"PATCH"), Some(b"X-Const-C")), Err(CorsRejectReason::HeaderNotAllowed));
+}
+
+#[test]
+fn cors_policy_randomized_large_lists_bloom_and_probe_ci_table_accuracy() {
+    let origins_owned: Vec<Vec<u8>> = (0..210).map(|i| format!("https://svc-{i:03}.example.com").into_bytes()).collect();
+    let origins_slices: Vec<&[u8]> = origins_owned.iter().map(Vec::as_slice).collect();
+    let hdrs_owned: Vec<Vec<u8>> = (0..104).map(|i| format!("X-Svc-Hdr-{i:03}").into_bytes()).collect();
+    let hdrs_slices: Vec<&[u8]> = hdrs_owned.iter().map(Vec::as_slice).collect();
+
+    // Test hash-indexed (64, 192) and Bloom-fallback (210 origins, 104 custom headers) without .with_seed().
+    for (o_count, h_count) in [(64usize, 48usize), (192, 96), (210, 104)] {
+        let p1 = CorsPolicy::new(CorsAllowedOrigins::List(&origins_slices[..o_count])).with_methods(CorsMethodMask::ALL_STANDARD).with_headers(&hdrs_slices[..h_count]);
+        let p2 = CorsPolicy::new(CorsAllowedOrigins::List(&origins_slices[..o_count])).with_methods(CorsMethodMask::ALL_STANDARD).with_headers(&hdrs_slices[..h_count]);
+        assert_ne!(p1._seeds().0, p2._seeds().0);
+        assert_ne!(p1._seeds().1, p2._seeds().1);
+
+        let c1 = p1.compile();
+        let c2 = p2.compile();
+        for idx in [0, 1, o_count / 2, o_count - 1] {
+            let ok_origin = origins_slices[idx];
+            assert_eq!(p1.evaluate_actual(Some(ok_origin)), c1.evaluate_actual(Some(ok_origin)));
+            assert_eq!(p2.evaluate_actual(Some(ok_origin)), c2.evaluate_actual(Some(ok_origin)));
+            assert!(c1.evaluate_actual(Some(ok_origin)).is_ok());
+        }
+        assert_eq!(p1.evaluate_actual(Some(b"https://svc-999.example.com")), Err(CorsRejectReason::OriginNotAllowed));
+        assert_eq!(c1.evaluate_actual(Some(b"https://svc-999.example.com")), Err(CorsRejectReason::OriginNotAllowed));
+
+        let ok_hdr_pair = format!("x-svc-hdr-000, X-SVC-HDR-{:03}", h_count - 1);
+        assert!(p1.evaluate_preflight(Some(origins_slices[0]), Some(b"POST"), Some(ok_hdr_pair.as_bytes())).is_ok());
+        assert_eq!(p1.evaluate_preflight(Some(origins_slices[0]), Some(b"POST"), Some(ok_hdr_pair.as_bytes())), c1.evaluate_preflight(Some(origins_slices[0]), Some(b"POST"), Some(ok_hdr_pair.as_bytes())));
+        assert_eq!(p1.evaluate_preflight(Some(origins_slices[0]), Some(b"POST"), Some(b"X-Svc-Hdr-999")), Err(CorsRejectReason::HeaderNotAllowed));
+        assert_eq!(c1.evaluate_preflight(Some(origins_slices[0]), Some(b"POST"), Some(b"X-Svc-Hdr-999")), Err(CorsRejectReason::HeaderNotAllowed));
+    }
+}

@@ -1032,15 +1032,22 @@ impl core::fmt::Debug for CompiledCorsPolicy<'_> {
     }
 }
 impl<'a> CorsPolicy<'a> {
-    #[doc = "Creates a restrictive CORS policy for `allowed_origins` permitting `GET`, `HEAD`, and `POST` without credentials."]
+    #[doc = "Creates a restrictive CORS policy for `allowed_origins` permitting `GET`, `HEAD`, and `POST` without credentials.\n\nInternal origin and custom-header Bloom/hash seeds are automatically randomized per instance (using `std::collections::hash_map::RandomState` when `std` is enabled). For deterministic seeding or `const` construction, use [`Self::new_with_seed`] or [`Self::with_seed`]."]
     #[inline]
-    pub const fn new(allowed_origins: CorsAllowedOrigins<'a>) -> Self {
+    pub fn new(allowed_origins: CorsAllowedOrigins<'a>) -> Self {
+        Self::new_with_seed(allowed_origins, crate::_swar::next_intmap_seed())
+    }
+    #[doc = "Creates a restrictive CORS policy for `allowed_origins` seeded deterministically with `seed` (usable in `const` contexts)."]
+    #[inline]
+    pub const fn new_with_seed(allowed_origins: CorsAllowedOrigins<'a>, seed: u64) -> Self {
+        let oseed_base = crate::_swar::splitmix64(seed ^ 0x243f_6a88_85a3_08d3) | 1;
+        let hseed_base = crate::_swar::splitmix64(seed ^ 0x1319_8a2e_0370_7345) | 1;
         let (origin_seed, origin_bloom) = match allowed_origins {
             CorsAllowedOrigins::List(l) => {
-                let seed = derive_list_seed(l, 0x243f_6a88_85a3_08d3);
-                (seed, build_origin_bloom(l, seed))
+                let oseed = derive_list_seed(l, oseed_base);
+                (oseed, build_origin_bloom(l, oseed))
             }
-            _ => (0x243f_6a88_85a3_08d3, 0),
+            _ => (oseed_base, 0),
         };
         Self {
             allowed_origins,
@@ -1051,12 +1058,18 @@ impl<'a> CorsPolicy<'a> {
             allowed_custom_bloom: 0,
             origin_bloom,
             origin_seed,
-            header_seed: 0x1319_8a2e_0370_7345,
+            header_seed: hseed_base,
             allowed_has_custom: false,
             allow_any_header: false,
             allow_credentials: false,
             max_age: None,
         }
+    }
+    #[doc = "Returns the internal `(origin_seed, header_seed)` pair for diagnostics and testing."]
+    #[doc(hidden)]
+    #[inline(always)]
+    pub const fn _seeds(&self) -> (u64, u64) {
+        (self.origin_seed, self.header_seed)
     }
     #[inline]
     const fn apply_header_meta(&mut self, headers: &'a [&'a [u8]], seed: u64) {
