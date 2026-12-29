@@ -25,6 +25,22 @@ mod suite {
     use marbhttp_h3::*;
     use marbhttp_header_secure::{SecureConfig, SecureError};
 
+    fn flush_all(d: &mut H3TransportDriver, t: &mut MockTransport) {
+        while d.has_pending_writes() {
+            d.flush_pending(t).unwrap();
+        }
+    }
+    fn enc_dinst(inst: QpackDecoderInstruction) -> Vec<u8> {
+        let mut o = Vec::new();
+        encode_decoder_instruction(inst, &mut o);
+        o
+    }
+    fn enc_einsts(insts: &[QpackEncoderInstruction]) -> Vec<u8> {
+        let mut o = Vec::new();
+        insts.iter().for_each(|i| encode_encoder_instruction(i, false, &mut o));
+        o
+    }
+
     macro_rules! rt_wire {
         ($item:expr, $enc:expr, $dec:expr) => {{
             let mut w = Vec::new();
@@ -70,11 +86,6 @@ mod suite {
         e.encode_field_section(hdrs, &mut fs, Some(&mut es));
         (es, fs)
     }
-    fn enc_einsts(insts: &[QpackEncoderInstruction]) -> Vec<u8> {
-        let mut o = Vec::new();
-        insts.iter().for_each(|i| encode_encoder_instruction(i, false, &mut o));
-        o
-    }
     fn e_cap(c: u64) -> QpackEncoderInstruction {
         QpackEncoderInstruction::SetDynamicTableCapacity(c)
     }
@@ -83,16 +94,6 @@ mod suite {
     }
     fn e_ref(is_static: bool, name_index: u64, v: &[u8]) -> QpackEncoderInstruction {
         QpackEncoderInstruction::InsertWithNameRef { is_static, name_index, value: v.to_vec() }
-    }
-    fn enc_dinst(inst: QpackDecoderInstruction) -> Vec<u8> {
-        let mut o = Vec::new();
-        encode_decoder_instruction(inst, &mut o);
-        o
-    }
-    fn flush_all(d: &mut H3TransportDriver, t: &mut MockTransport) {
-        while d.has_pending_writes() {
-            d.flush_pending(t).unwrap();
-        }
     }
     fn huf_rt(sample: &[u8], limit: usize) {
         let (mut e, mut d) = (Vec::new(), Vec::new());

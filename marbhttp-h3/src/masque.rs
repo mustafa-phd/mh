@@ -461,6 +461,58 @@ fn parse_two_var_template<'a>(template: &'a str, var_a: &str, var_b: &str, requi
     };
     Ok(ParsedTwoVarTemplate { lit0, lit1, lit2, var_count, first_is_a, saw_a, saw_b })
 }
+impl<'a> ParsedTwoVarTemplate<'a> {
+    fn expand(&self, val_a: &str, val_b: &str) -> Result<String, H3Error> {
+        let mut out = String::with_capacity(self.lit0.len() + self.lit1.len() + self.lit2.len() + val_a.len() + val_b.len());
+        out.push_str(self.lit0);
+        if self.var_count >= 1 {
+            let (v0, v1) = if self.first_is_a { (val_a, val_b) } else { (val_b, val_a) };
+            out.push_str(v0);
+            out.push_str(self.lit1);
+            if self.var_count == 2 {
+                out.push_str(v1);
+                out.push_str(self.lit2);
+            }
+        }
+        bail_if!(has_dot_segments(&out), H3Error::InvalidPseudoHeader);
+        Ok(out)
+    }
+    fn extract<'b>(&self, request_target: &'b str) -> Result<(Option<&'b str>, Option<&'b str>), H3Error> {
+        bail_if!(request_target.is_empty() || has_invalid_uri_chars(request_target) || has_dot_segments(request_target), H3Error::InvalidPseudoHeader);
+        match self.var_count {
+            0 => {
+                bail_if!(request_target != self.lit0, H3Error::InvalidPseudoHeader);
+                Ok((None, None))
+            }
+            1 => {
+                let val = request_target.strip_prefix(self.lit0).and_then(|r| r.strip_suffix(self.lit1)).ok_or(H3Error::InvalidPseudoHeader)?;
+                Ok(if self.first_is_a { (Some(val), None) } else { (None, Some(val)) })
+            }
+            _ => {
+                let mid = request_target.strip_prefix(self.lit0).and_then(|r| r.strip_suffix(self.lit2)).ok_or(H3Error::InvalidPseudoHeader)?;
+                if self.first_is_a {
+                    let pos = mid.rfind(self.lit1).ok_or(H3Error::InvalidPseudoHeader)?;
+                    Ok((Some(&mid[..pos]), Some(&mid[pos + self.lit1.len()..])))
+                } else {
+                    let pos = mid.find(self.lit1).ok_or(H3Error::InvalidPseudoHeader)?;
+                    Ok((Some(&mid[pos + self.lit1.len()..]), Some(&mid[..pos])))
+                }
+            }
+        }
+    }
+}
+fn decode_template_var(raw: &str) -> Result<alloc::borrow::Cow<'_, [u8]>, H3Error> {
+    bail_if!(raw.is_empty() || raw.as_bytes().iter().any(|&b| matches!(b, b'/' | b'?' | b'#' | b'&' | b'=' | b'\\')), H3Error::InvalidPseudoHeader);
+    percent_decode_cow(raw.as_bytes()).map_err(|_| H3Error::InvalidPseudoHeader)
+}
+fn validate_connect_path<'a>(head: &H3RequestHead, scratch: &'a QpackScratch, proto: &[u8]) -> Result<&'a str, H3Error> {
+    bail_if!(
+        head.method(scratch) != b"CONNECT" || head.protocol(scratch) != Some(proto) || head.scheme(scratch).is_none_or(<[u8]>::is_empty) || head.authority(scratch).is_none_or(<[u8]>::is_empty),
+        H3Error::InvalidPseudoHeader
+    );
+    let path = head.path(scratch).ok_or(H3Error::InvalidPseudoHeader)?;
+    core::str::from_utf8(path).map_err(|_| H3Error::InvalidPseudoHeader)
+}
 #[inline]
 fn parse_udp_template(template: &str) -> Result<ParsedTwoVarTemplate<'_>, H3Error> {
     parse_two_var_template(template, "target_host", "target_port", true)
@@ -476,15 +528,7 @@ pub fn expand_connect_udp_template(template: &str, target_host: &str, target_por
     let mut port_buf = [0u8; 5];
     let port_len = write_u64_slice(target_port as u64, &mut port_buf).unwrap_or(0);
     let port_str = core::str::from_utf8(&port_buf[..port_len]).map_err(|_| H3Error::InvalidPseudoHeader)?;
-    let (v0, v1) = if parts.first_is_a { (enc_host, port_str) } else { (port_str, enc_host) };
-    let mut out = String::with_capacity(template.len() + enc_host.len() + port_str.len());
-    out.push_str(parts.lit0);
-    out.push_str(v0);
-    out.push_str(parts.lit1);
-    out.push_str(v1);
-    out.push_str(parts.lit2);
-    bail_if!(has_dot_segments(&out), H3Error::InvalidPseudoHeader);
-    Ok(out)
+    parts.expand(enc_host, port_str)
 }
 
 /// Parsed and validated RFC 9298 §3 `CONNECT-UDP` target (`target_host`, `target_port`).
@@ -544,32 +588,18 @@ fn validate_connect_udp_host(host: &str) -> Result<&str, H3Error> {
 #[doc = "Server-side RFC 9298 §3 `CONNECT-UDP` URI-template parser extracting and validating `(target_host, target_port)` from `request_target`.\n\nMatches `template` literals strictly, percent-decodes `target_host`, normalizes bracketed IPv6 literals to canonical unbracketed form, and rejects path traversal (`.` / `..` / `%2e`), path/query smuggling delimiters, duplicate or missing template variables, invalid ports (`0`, `> 65535`, leading zeros, non-digits), invalid percent-encoding, and non-IPv4/IPv6/DNS hosts (including `host:port` smuggling)."]
 pub fn parse_connect_udp_template(template: &str, request_target: &str) -> Result<ConnectUdpTarget, H3Error> {
     let tpl = parse_udp_template(template)?;
-    bail_if!(request_target.is_empty() || has_invalid_uri_chars(request_target) || has_dot_segments(request_target), H3Error::InvalidPseudoHeader);
-    let rest = request_target.strip_prefix(tpl.lit0).ok_or(H3Error::InvalidPseudoHeader)?;
-    let mid = rest.strip_suffix(tpl.lit2).ok_or(H3Error::InvalidPseudoHeader)?;
-    let (raw_host, raw_port) = if tpl.first_is_a {
-        let pos = mid.rfind(tpl.lit1).ok_or(H3Error::InvalidPseudoHeader)?;
-        (&mid[..pos], &mid[pos + tpl.lit1.len()..])
-    } else {
-        let pos = mid.find(tpl.lit1).ok_or(H3Error::InvalidPseudoHeader)?;
-        (&mid[pos + tpl.lit1.len()..], &mid[..pos])
+    let (Some(raw_host), Some(raw_port)) = tpl.extract(request_target)? else {
+        return Err(H3Error::InvalidPseudoHeader);
     };
-    bail_if!(raw_host.is_empty() || raw_host.as_bytes().iter().any(|&b| matches!(b, b'/' | b'?' | b'#' | b'&' | b'=' | b'\\')), H3Error::InvalidPseudoHeader);
     let port = parse_connect_udp_port(raw_port)?;
-    let decoded = percent_decode_cow(raw_host.as_bytes()).map_err(|_| H3Error::InvalidPseudoHeader)?;
+    let decoded = decode_template_var(raw_host)?;
     let host_str = core::str::from_utf8(&decoded).map_err(|_| H3Error::InvalidPseudoHeader)?;
     let norm_host = validate_connect_udp_host(host_str)?;
     Ok(ConnectUdpTarget { host: norm_host.to_string(), port })
 }
 #[doc = "Server-side RFC 9298 §3 `CONNECT-UDP` request parser validating Extended CONNECT pseudo-headers (`:method = CONNECT`, `:protocol = connect-udp`, `:scheme`, `:authority`, `:path`) and parsing `(target_host, target_port)` against `template`."]
 pub fn parse_connect_udp_request(template: &str, head: &H3RequestHead, scratch: &QpackScratch) -> Result<ConnectUdpTarget, H3Error> {
-    bail_if!(
-        head.method(scratch) != b"CONNECT" || head.protocol(scratch) != Some(PROTOCOL_CONNECT_UDP) || head.scheme(scratch).is_none_or(<[u8]>::is_empty) || head.authority(scratch).is_none_or(<[u8]>::is_empty),
-        H3Error::InvalidPseudoHeader
-    );
-    let path = head.path(scratch).ok_or(H3Error::InvalidPseudoHeader)?;
-    let path_str = core::str::from_utf8(path).map_err(|_| H3Error::InvalidPseudoHeader)?;
-    parse_connect_udp_template(template, path_str)
+    parse_connect_udp_template(template, validate_connect_path(head, scratch, PROTOCOL_CONNECT_UDP)?)
 }
 #[doc = "Builds RFC 9298 Extended CONNECT request headers for `connect-udp` with `capsule-protocol: ?1`."]
 #[inline]
@@ -657,75 +687,27 @@ pub fn expand_connect_ip_template(template: &str, target: Option<&str>, ip_proto
     } else {
         ""
     };
-    let mut out = String::with_capacity(template.len() + enc_target.len() + proto_str.len());
-    match tpl.var_count {
-        0 => out.push_str(tpl.lit0),
-        1 => {
-            out.push_str(tpl.lit0);
-            out.push_str(if tpl.first_is_a { &enc_target } else { proto_str });
-            out.push_str(tpl.lit1);
-        }
-        _ => {
-            let (v0, v1) = if tpl.first_is_a { (enc_target.as_str(), proto_str) } else { (proto_str, enc_target.as_str()) };
-            out.push_str(tpl.lit0);
-            out.push_str(v0);
-            out.push_str(tpl.lit1);
-            out.push_str(v1);
-            out.push_str(tpl.lit2);
-        }
-    }
-    bail_if!(has_dot_segments(&out), H3Error::InvalidPseudoHeader);
-    Ok(out)
+    tpl.expand(&enc_target, proto_str)
 }
 
 #[doc = "Server-side RFC 9484 §3 `CONNECT-IP` URI-template parser extracting and validating `ConnectIpTarget` from `request_target`."]
 pub fn parse_connect_ip_template(template: &str, request_target: &str) -> Result<ConnectIpTarget, H3Error> {
     let tpl = parse_two_var_template(template, "target", "ipproto", false)?;
-    bail_if!(request_target.is_empty() || has_invalid_uri_chars(request_target) || has_dot_segments(request_target), H3Error::InvalidPseudoHeader);
-    let (raw_target, raw_proto) = match tpl.var_count {
-        0 => {
-            bail_if!(request_target != tpl.lit0, H3Error::InvalidPseudoHeader);
-            return Ok(ConnectIpTarget { target: None, ip_protocol: None });
-        }
-        1 => {
-            let rest = request_target.strip_prefix(tpl.lit0).ok_or(H3Error::InvalidPseudoHeader)?;
-            let val = rest.strip_suffix(tpl.lit1).ok_or(H3Error::InvalidPseudoHeader)?;
-            if tpl.first_is_a {
-                (Some(val), None)
-            } else {
-                (None, Some(val))
-            }
-        }
-        _ => {
-            let rest = request_target.strip_prefix(tpl.lit0).ok_or(H3Error::InvalidPseudoHeader)?;
-            let mid = rest.strip_suffix(tpl.lit2).ok_or(H3Error::InvalidPseudoHeader)?;
-            if tpl.first_is_a {
-                let pos = mid.rfind(tpl.lit1).ok_or(H3Error::InvalidPseudoHeader)?;
-                (Some(&mid[..pos]), Some(&mid[pos + tpl.lit1.len()..]))
-            } else {
-                let pos = mid.find(tpl.lit1).ok_or(H3Error::InvalidPseudoHeader)?;
-                (Some(&mid[pos + tpl.lit1.len()..]), Some(&mid[..pos]))
-            }
-        }
-    };
+    let (raw_target, raw_proto) = tpl.extract(request_target)?;
     let target = if let Some(rt) = raw_target {
-        bail_if!(rt.is_empty() || rt.as_bytes().iter().any(|&b| matches!(b, b'/' | b'?' | b'#' | b'&' | b'=' | b'\\')), H3Error::InvalidPseudoHeader);
-        let decoded = percent_decode_cow(rt.as_bytes()).map_err(|_| H3Error::InvalidPseudoHeader)?;
+        let decoded = decode_template_var(rt)?;
         let decoded_str = core::str::from_utf8(&decoded).map_err(|_| H3Error::InvalidPseudoHeader)?;
         validate_connect_ip_target(decoded_str)?
     } else {
         None
     };
-    let ip_protocol = if let Some(rp) = raw_proto { parse_connect_ip_proto(rp)? } else { None };
+    let ip_protocol = raw_proto.map(parse_connect_ip_proto).transpose()?.flatten();
     Ok(ConnectIpTarget { target, ip_protocol })
 }
 
 #[doc = "Server-side RFC 9484 §3 `CONNECT-IP` request parser validating Extended CONNECT pseudo-headers (`:method = CONNECT`, `:protocol = connect-ip`, `:scheme`, `:authority`, `:path`), RFC 9297 §3.4 `capsule-protocol: ?1`, and URI template matching."]
 pub fn parse_connect_ip_request(template: &str, head: &H3RequestHead, scratch: &QpackScratch) -> Result<ConnectIpTarget, H3Error> {
-    bail_if!(
-        head.method(scratch) != b"CONNECT" || head.protocol(scratch) != Some(PROTOCOL_CONNECT_IP) || head.scheme(scratch).is_none_or(<[u8]>::is_empty) || head.authority(scratch).is_none_or(<[u8]>::is_empty),
-        H3Error::InvalidPseudoHeader
-    );
+    let path_str = validate_connect_path(head, scratch, PROTOCOL_CONNECT_IP)?;
     let mut saw_capsule_true = false;
     for (name, value) in scratch.iter() {
         if name == b"capsule-protocol" {
@@ -736,8 +718,6 @@ pub fn parse_connect_ip_request(template: &str, head: &H3RequestHead, scratch: &
         }
     }
     bail_if!(!saw_capsule_true, H3Error::InvalidPseudoHeader);
-    let path = head.path(scratch).ok_or(H3Error::InvalidPseudoHeader)?;
-    let path_str = core::str::from_utf8(path).map_err(|_| H3Error::InvalidPseudoHeader)?;
     parse_connect_ip_template(template, path_str)
 }
 
@@ -805,44 +785,28 @@ fn verify_ipv4_checksum(header: &[u8]) -> bool {
 
 #[doc = "Validates an encapsulated IPv4 or IPv6 packet in a single O(1), allocation-free pass per RFC 9484 §6."]
 pub fn validate_ip_packet(packet: &[u8]) -> Result<IpPacketInfo, IpPacketError> {
-    let Some(&v_ihl) = packet.first() else {
-        return Err(IpPacketError::Truncated);
-    };
+    let &v_ihl = packet.first().ok_or(IpPacketError::Truncated)?;
     match v_ihl >> 4 {
         4 => {
-            if packet.len() < 20 {
-                return Err(IpPacketError::Truncated);
-            }
+            bail_if!(packet.len() < 20, IpPacketError::Truncated);
             let ihl = (v_ihl & 0x0f) as usize;
             let header_len = ihl * 4;
-            if ihl < 5 || header_len > packet.len() {
-                return Err(IpPacketError::InvalidHeaderLength);
-            }
+            bail_if!(ihl < 5 || header_len > packet.len(), IpPacketError::InvalidHeaderLength);
             let total_len = u16::from_be_bytes([packet[2], packet[3]]) as usize;
-            if total_len != packet.len() || total_len < header_len {
-                return Err(IpPacketError::LengthMismatch);
-            }
-            if !verify_ipv4_checksum(&packet[..header_len]) {
-                return Err(IpPacketError::InvalidChecksum);
-            }
+            bail_if!(total_len != packet.len() || total_len < header_len, IpPacketError::LengthMismatch);
+            bail_if!(!verify_ipv4_checksum(&packet[..header_len]), IpPacketError::InvalidChecksum);
             let src = IpAddr::V4(Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]));
             let dst = IpAddr::V4(Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]));
             Ok(IpPacketInfo { version: 4, header_len, total_len, src, dst, ip_protocol: packet[9], ttl: packet[8] })
         }
         6 => {
-            if packet.len() < 40 {
+            bail_if!(packet.len() < 40, IpPacketError::Truncated);
+            let total_len = 40 + u16::from_be_bytes([packet[4], packet[5]]) as usize;
+            bail_if!(total_len != packet.len(), IpPacketError::LengthMismatch);
+            let (Some(src), Some(dst)) = (packet[8..24].first_chunk::<16>(), packet[24..40].first_chunk::<16>()) else {
                 return Err(IpPacketError::Truncated);
-            }
-            let payload_len = u16::from_be_bytes([packet[4], packet[5]]) as usize;
-            let total_len = 40 + payload_len;
-            if total_len != packet.len() {
-                return Err(IpPacketError::LengthMismatch);
-            }
-            let mut src_octets = [0u8; 16];
-            let mut dst_octets = [0u8; 16];
-            src_octets.copy_from_slice(&packet[8..24]);
-            dst_octets.copy_from_slice(&packet[24..40]);
-            Ok(IpPacketInfo { version: 6, header_len: 40, total_len, src: IpAddr::V6(Ipv6Addr::from(src_octets)), dst: IpAddr::V6(Ipv6Addr::from(dst_octets)), ip_protocol: packet[6], ttl: packet[7] })
+            };
+            Ok(IpPacketInfo { version: 6, header_len: 40, total_len, src: IpAddr::V6(Ipv6Addr::from(*src)), dst: IpAddr::V6(Ipv6Addr::from(*dst)), ip_protocol: packet[6], ttl: packet[7] })
         }
         _ => Err(IpPacketError::UnsupportedVersion),
     }
@@ -851,21 +815,16 @@ pub fn validate_ip_packet(packet: &[u8]) -> Result<IpPacketInfo, IpPacketError> 
 #[doc = "Validates an encapsulated IPv4 or IPv6 packet and decrements its TTL (IPv4) or Hop Limit (IPv6) in O(1) with an incremental RFC 1624 IPv4 header checksum update.\n\nIf TTL or Hop Limit is `<= 1`, returns [`IpPacketError::TtlExpired`] without mutating `packet`."]
 pub fn decrement_ip_ttl(packet: &mut [u8]) -> Result<IpPacketInfo, IpPacketError> {
     let mut info = validate_ip_packet(packet)?;
-    if info.ttl <= 1 {
-        return Err(IpPacketError::TtlExpired);
-    }
+    bail_if!(info.ttl <= 1, IpPacketError::TtlExpired);
     info.ttl -= 1;
     if info.version == 4 {
         packet[8] = info.ttl;
-        let old_csum = u16::from_be_bytes([packet[10], packet[11]]);
-        let sum = (old_csum as u32) + 0x0100;
+        let sum = (u16::from_be_bytes([packet[10], packet[11]]) as u32) + 0x0100;
         let mut new_csum = ((sum & 0xffff) + (sum >> 16)) as u16;
         if new_csum == 0xffff {
             new_csum = 0;
         }
-        let [hi, lo] = new_csum.to_be_bytes();
-        packet[10] = hi;
-        packet[11] = lo;
+        packet[10..12].copy_from_slice(&new_csum.to_be_bytes());
     } else {
         packet[7] = info.ttl;
     }

@@ -1053,6 +1053,14 @@ impl TransportBidiState {
         true
     }
     #[inline(always)]
+    pub(crate) fn advance_finished_below(&mut self, below: &mut u64) {
+        if let Some(f) = self.finished.as_deref_mut() {
+            while *below < u64::MAX && f.remove(*below) {
+                *below += 1;
+            }
+        }
+    }
+    #[inline(always)]
     pub(crate) fn record_finished_clean_out(&mut self, sid: u64, cap: usize) {
         if cap > 0 && (sid & 0x03) == 0x00 {
             self.finished_mut().insert_monotonic(sid >> 2, cap);
@@ -1139,16 +1147,20 @@ impl TransportBidiState {
         self.sched.get_or_insert_with(|| Box::new(H3PriorityScheduler::with_seed(seed))).push(sid, prio);
     }
     #[inline]
-    pub(crate) fn take_out_queue_entry(&mut self, sid: u64) -> Option<PendingOutEntry> {
-        if self.out_queue_count == 0 {
-            return None;
-        }
-        let q = self.streams.get_mut(sid)?.out_queue.take()?;
+    fn detach_out_queue(&mut self, sid: u64, q: &PendingOutEntry) {
         self.out_queue_count = self.out_queue_count.saturating_sub(1);
         self.out_bytes = self.out_bytes.saturating_sub(q.buf.len());
         if let Some(s) = self.sched.as_deref_mut() {
             s.remove(sid);
         }
+    }
+    #[inline]
+    pub(crate) fn take_out_queue_entry(&mut self, sid: u64) -> Option<PendingOutEntry> {
+        if self.out_queue_count == 0 {
+            return None;
+        }
+        let q = self.streams.get_mut(sid)?.out_queue.take()?;
+        self.detach_out_queue(sid, &q);
         self.prune_if_empty(sid);
         Some(q)
     }
@@ -1160,11 +1172,7 @@ impl TransportBidiState {
                 self.unlink_out_state_entry(o.link);
             }
             if let Some(q) = out_queue {
-                self.out_queue_count = self.out_queue_count.saturating_sub(1);
-                self.out_bytes = self.out_bytes.saturating_sub(q.buf.len());
-                if let Some(s) = self.sched.as_deref_mut() {
-                    s.remove(sid);
-                }
+                self.detach_out_queue(sid, &q);
             }
             if empty {
                 self.streams.remove(sid);
@@ -1188,11 +1196,7 @@ impl TransportBidiState {
                 self.in_bytes = self.in_bytes.saturating_sub(inc.buf.len());
             }
             if let Some(q) = e.out_queue {
-                self.out_queue_count = self.out_queue_count.saturating_sub(1);
-                self.out_bytes = self.out_bytes.saturating_sub(q.buf.len());
-                if let Some(s) = self.sched.as_deref_mut() {
-                    s.remove(sid);
-                }
+                self.detach_out_queue(sid, &q);
             }
         }
         if (sid & 0x03) == 0x00 {
