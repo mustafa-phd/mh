@@ -25,14 +25,14 @@ use crate::{
         H3Priority, H3Setting, H3SettingId, H3SettingsIter, UniStreamType,
     },
     qpack::{encode_decoder_instruction_into, IndexingMode, QpackDecodeStatus, QpackDecoder, QpackDecoderInstruction, QpackEncoder, QpackScratch, DEFAULT_QPACK_TABLE_CAPACITY},
-    qpack_enc::{OutboundMeta, OutboundStep, OutboundValidator},
+    qpack_enc::{OutboundMeta, OutboundStep, OutboundValidator, TPL_VAR_PATH, TPL_VAR_REG},
     quic::{EncryptionLevel, QuicLifecycle, ZeroRttPolicy},
     validate::{map_bin_err, validate_h3_request, validate_h3_request_with_priority, validate_h3_trailers, H3RequestHead, H3ResponseHead, RequestMethod},
     varint::{decode_varint, encode_varint_vec, MAX_CLIENT_BIDI_STREAM_ID, MAX_VARINT},
 };
 use alloc::{boxed::Box, vec::Vec};
 use marbhttp_header_secure::{
-    binary_http::{as_dyn_sink, expected_response_body_len, IntSet, OutboundHeaderValidator, OutboundMode},
+    binary_http::{as_dyn_sink, expected_response_body_len, is_valid_strict_header_value, is_valid_strict_pchar, IntSet, OutboundHeaderValidator, OutboundMode},
     is_forbidden_trailer_name, ByteSink, KnownHeader, SecureConfig, SecureError, SliceSink,
 };
 /// Endpoint role of an [`H3Connection`] (RFC 9114 §3).
@@ -484,7 +484,8 @@ pub(crate) fn push_decoder_inst_bounded(inst: QpackDecoderInstruction, out: &mut
     true
 }
 
-type OutboundHdrResult = Result<(usize, Option<u64>, bool, Option<H3Priority>), H3Error>;
+type OutboundHdrOk = (usize, Option<u64>, bool, Option<H3Priority>);
+type OutboundHdrResult = Result<OutboundHdrOk, H3Error>;
 
 #[inline(always)]
 pub(crate) fn should_skip_header_map_entry(skip_host: bool, skip_protocol: bool, name: &[u8], known: Option<KnownHeader>) -> bool {
@@ -2510,6 +2511,29 @@ impl H3Connection {
         }
         Ok(Some(wlen))
     }
+    #[inline(never)]
+    fn try_encode_static_tpl_fused(
+        &mut self, stream_id: u64, headers: &[(&[u8], &[u8])], sens_mask: u32, (is_trailers, is_client_req, track_prio, req_m): (bool, bool, bool, RequestMethod), (body_len, fin): (usize, bool), out: &mut dyn ByteSink,
+    ) -> Result<Option<OutboundHdrOk>, H3Error> {
+        let Some(enc) = self.encoder.as_deref_mut() else {
+            return Ok(None);
+        };
+        if let Some((written, checked)) = enc.try_encode_framed_static_tpl(headers, sens_mask, out, |vk, vn, vv, fts, fmv, meta| {
+            OutboundVal::check_tpl_cached_raw(
+                (vk, vn, vv, fts, fmv, meta),
+                &self.config.header_security,
+                self.peer_settings.max_field_section_size,
+                req_m,
+                headers.len(),
+                (is_trailers, is_client_req, track_prio),
+                (body_len, fin, true),
+            )
+        })? {
+            self.apply_outbound_post_state(stream_id, checked, is_trailers, fin);
+            return Ok(Some((written, checked.expected_body, checked.is_info, checked.merged_prio)));
+        }
+        Ok(None)
+    }
     #[inline(always)]
     fn encode_headers_fused(
         &mut self, stream_id: u64, headers: &[(&[u8], &[u8])], sens_mask: u32, (is_trailers, body_len, fin, track_prio): (bool, usize, bool, bool), out: &mut dyn ByteSink,
@@ -2520,7 +2544,8 @@ impl H3Connection {
         let enc = self.encoder.get_or_insert_with(|| Self::alloc_encoder_box(cfg, peer, seed, cap));
         let is_static = enc.is_static_only();
         if is_static {
-            if let Some((wire, meta)) = enc.try_encode_framed_static_cached_slice(headers, sens_mask)
+            if !enc.last_was_static_tpl()
+                && let Some((wire, meta)) = enc.try_encode_framed_static_cached_slice(headers, sens_mask)
                 && let Some(checked) =
                     OutboundVal::check_cached_raw(meta, &self.config.header_security, self.peer_settings.max_field_section_size, req_m, headers.len(), (is_trailers, is_client_req, track_prio), (body_len, fin, true))?
             {
@@ -2529,14 +2554,31 @@ impl H3Connection {
                 self.apply_outbound_post_state(stream_id, checked, is_trailers, fin);
                 return Ok((written, checked.expected_body, checked.is_info, checked.merged_prio));
             }
-        } else if sens_mask == 0
-            && let Some((written, checked)) = enc.try_encode_framed_dyn_cached(stream_id, headers, encoder_stream_out.is_some(), out, |meta| {
-                OutboundVal::check_cached_raw(meta, &self.config.header_security, self.peer_settings.max_field_section_size, req_m, headers.len(), (is_trailers, is_client_req, track_prio), (body_len, fin, true))
-            })?
-        {
+            if let Some(res) = self.try_encode_static_tpl_fused(stream_id, headers, sens_mask, (is_trailers, is_client_req, track_prio, req_m), (body_len, fin), out)? {
+                return Ok(res);
+            }
+        } else if let Some((written, checked)) = enc.try_encode_framed_dyn_cached(
+            (stream_id, sens_mask, encoder_stream_out.is_some()),
+            headers,
+            out,
+            |meta| OutboundVal::check_cached_raw(meta, &self.config.header_security, self.peer_settings.max_field_section_size, req_m, headers.len(), (is_trailers, is_client_req, track_prio), (body_len, fin, true)),
+            |vk, vn, vv, fts, fmv, meta| {
+                OutboundVal::check_tpl_cached_raw(
+                    (vk, vn, vv, fts, fmv, meta),
+                    &self.config.header_security,
+                    self.peer_settings.max_field_section_size,
+                    req_m,
+                    headers.len(),
+                    (is_trailers, is_client_req, track_prio),
+                    (body_len, fin, true),
+                )
+            },
+        )? {
             self.apply_outbound_post_state(stream_id, checked, is_trailers, fin);
             return Ok((written, checked.expected_body, checked.is_info, checked.merged_prio));
         }
+        let (cfg, peer, seed, cap) = (&self.config, self.peer_settings, self.streams.hash_seed(), self.metadata_cap());
+        let enc = self.encoder.get_or_insert_with(|| Self::alloc_encoder_box(cfg, peer, seed, cap));
         let mut val = Self::make_outbound_val(&self.config.header_security, self.peer_settings.max_field_section_size, req_m, base_prio, headers.len(), (is_trailers, is_client_req, track_prio), (body_len, fin, true));
         let encoded = if is_static {
             enc.encode_framed_static_fused_miss(headers, sens_mask, out, encoder_stream_out.as_deref_mut(), &mut val)?
@@ -3254,8 +3296,10 @@ impl H3Connection {
     }
     #[inline]
     fn decode_section_or_block(&mut self, stream_id: u64, encoded_field_section: &[u8], stream_blocked: bool) -> Result<QpackDecodeStatus, H3Error> {
-        if self.config.qpack_blocked_streams == 0 || (!stream_blocked && encoded_field_section.first() == Some(&0)) {
+        if self.config.qpack_blocked_streams == 0 {
             self.qpack.decode_field_section(encoded_field_section, &mut self.scratch, self.config.max_field_section_size).map(QpackDecodeStatus::Decoded)
+        } else if !stream_blocked {
+            self.qpack.decode_field_section_or_block(stream_id, encoded_field_section, &mut self.scratch, self.config.max_field_section_size)
         } else {
             self.decode_headers_or_block_cold(stream_id, encoded_field_section)
         }
@@ -3549,6 +3593,30 @@ impl<'a> OutboundVal<'a, '_> {
             return Ok(None);
         }
         Self::finish_response_raw(req_m, (check_body, body_len, fin), m.status, m.has_cl.then_some(m.cl), None).map(Some)
+    }
+    #[inline(always)]
+    fn check_tpl_cached_raw(
+        (var_kind, var_name, var_val, fixed_total_size, fixed_max_val, mut m): (u8, &[u8], &[u8], u64, u16, OutboundMeta), cfg: &SecureConfig, peer_max: Option<u64>, req_m: RequestMethod, hdr_len: usize,
+        ctx: (bool, bool, bool), body: (usize, bool, bool),
+    ) -> Result<Option<OutboundChecked<'a>>, H3Error> {
+        if var_val.len() > cfg.max_value || var_val.len() > (u16::MAX as usize) {
+            return Ok(None);
+        }
+        if var_kind == TPL_VAR_PATH {
+            if var_val.is_empty() || var_val.len() > cfg.max_target || var_val[0] != b'/' || (var_val.len() > 1 && (var_val[1] == b'/' || !is_valid_strict_pchar(&var_val[1..]))) {
+                return Ok(None);
+            }
+            m.path_len = var_val.len() as u16;
+        } else if var_kind == TPL_VAR_REG {
+            if !is_valid_strict_header_value(var_val) {
+                return Ok(None);
+            }
+        } else {
+            return Ok(None);
+        }
+        m.total_size = fixed_total_size.saturating_add(var_name.len() as u64).saturating_add(var_val.len() as u64).saturating_add(32);
+        m.max_val = fixed_max_val.max(var_val.len() as u16);
+        Self::check_cached_raw(m, cfg, peer_max, req_m, hdr_len, ctx, body)
     }
 }
 impl<'a> OutboundValidator<'a> for OutboundVal<'a, '_> {

@@ -1366,13 +1366,17 @@ impl QpackDynamicTable {
         !self.sim_evict(entry_size, &mut s, &mut d, min_abs)
     }
     #[inline]
-    pub(crate) fn plan_warm_headers(&self, headers: &[(&[u8], &[u8])], plans: &mut [u64], max_abs: u64, drain_before: u64, sens_mask: u128) -> (usize, u64, u64) {
+    pub(crate) fn plan_warm_headers(&self, headers: &[(&[u8], &[u8])], plans: &mut [u64], max_abs: u64, drain_before: u64, sens_mask: u128, hdr_sens_mask: u32) -> (usize, u64, u64) {
         let Some(indices) = self.indices.as_ref() else {
             return (0, 0, u64::MAX);
         };
         let (dropped, (entries, buf, head, _)) = (self.dropped_count(), self.arena.ring_parts());
         let (mask, mut matched, mut ric, mut min_ref) = (entries.len().wrapping_sub(1), 0usize, 0u64, u64::MAX);
-        for (slot, &(name, value)) in plans[..headers.len()].iter_mut().zip(headers) {
+        for (idx_i, (slot, &(name, value))) in plans[..headers.len()].iter_mut().zip(headers).enumerate() {
+            if hdr_sens_mask != 0 && idx_i < 32 && ((hdr_sens_mask >> idx_i) & 1) != 0 {
+                *slot = 0;
+                continue;
+            }
             let is_pseudo = name.first() == Some(&b':');
             if is_pseudo && let Some((s, true)) = static_lookup(name, value) {
                 (*slot, matched) = ((1u64 << 60) | (s as u64), matched + 1);
@@ -2364,33 +2368,46 @@ impl QpackDecoder {
         }
         Ok(QpackDecodeStatus::Blocked { required_insert_count: eff_ric })
     }
+    #[inline(never)]
+    fn decode_field_section_or_block_slow(&mut self, stream_id: u64, block: &[u8], scratch: &mut QpackScratch, max_field_section_size: usize) -> Result<QpackDecodeStatus, H3Error> {
+        let prev_q = if self.blocked_stream_count != 0 { self.cold.as_deref().and_then(|c| c.blocked_by_stream.get(stream_id)).map(|st| &st.sections) } else { None };
+        let (prev_ric, per_stream) = (prev_q.and_then(|q| q.back().map(|b| b.wait_ric)), prev_q.map_or(0, VecDeque::len));
+        if prev_ric.is_none() {
+            if self.blocked_stream_count != 0
+                && let Some(ric) = self.try_decode_field_section_fast_hit(block, scratch, max_field_section_size)?
+            {
+                return Ok(QpackDecodeStatus::Decoded(ric));
+            }
+            if (block[0] | block[1]) == 0 {
+                return self.decode_static_body_inline(&block[2..], scratch, max_field_section_size).map(QpackDecodeStatus::Decoded);
+            }
+            let has_dyn_pfx = scratch.fast.as_deref().is_some_and(|f| f.pfx.valid && f.pfx.is_dyn);
+            if !has_dyn_pfx && let Some(ric) = self.try_dyn_dec_cache(block, scratch, max_field_section_size) {
+                return Ok(QpackDecodeStatus::Decoded(ric));
+            }
+            let (ric, base, body_off) = self.decode_section_prefix_unchecked(block)?;
+            if ric > self.dynamic.insert_count() {
+                return self.buffer_blocked_section(stream_id, &block[body_off..], block.len(), (ric, ric, base), 0, max_field_section_size);
+            }
+            if ric == 0 && base == 0 {
+                return self.decode_static_body_inline(&block[body_off..], scratch, max_field_section_size).map(QpackDecodeStatus::Decoded);
+            }
+            return self.decode_dyn_with_prefix(block, (ric, base, body_off), has_dyn_pfx, scratch, max_field_section_size).map(QpackDecodeStatus::Decoded);
+        }
+        let (ric, base, body_off) = self.decode_section_prefix_unchecked(block)?;
+        let eff_ric = ric.max(prev_ric.unwrap_or(0));
+        self.buffer_blocked_section(stream_id, &block[body_off..], block.len(), (ric, eff_ric, base), per_stream, max_field_section_size)
+    }
     #[doc = "Decodes a QPACK field section for `stream_id`, buffering it if blocked and enforcing blocked-stream caps in O(1)."]
     #[inline]
     pub fn decode_field_section_or_block(&mut self, stream_id: u64, block: &[u8], scratch: &mut QpackScratch, max_field_section_size: usize) -> Result<QpackDecodeStatus, H3Error> {
         bail_if!(block.len() < 2, H3Error::QpackDecompressionFailed);
-        let prev_q = if self.blocked_stream_count != 0 { self.cold.as_deref().and_then(|c| c.blocked_by_stream.get(stream_id)).map(|st| &st.sections) } else { None };
-        let (prev_ric, per_stream) = (prev_q.and_then(|q| q.back().map(|b| b.wait_ric)), prev_q.map_or(0, VecDeque::len));
-        if (block[0] | block[1]) == 0 && prev_ric.is_none() {
-            return self.decode_field_section(block, scratch, max_field_section_size).map(QpackDecodeStatus::Decoded);
+        if self.blocked_stream_count == 0
+            && let Some(ric) = self.try_decode_field_section_fast_hit(block, scratch, max_field_section_size)?
+        {
+            return Ok(QpackDecodeStatus::Decoded(ric));
         }
-        let (ric, base, body_off) = self.decode_section_prefix_unchecked(block)?;
-        let eff_ric = ric.max(prev_ric.unwrap_or(0));
-        if eff_ric > self.dynamic.insert_count() || prev_ric.is_some() {
-            return self.buffer_blocked_section(stream_id, &block[body_off..], block.len(), (ric, eff_ric, base), per_stream, max_field_section_size);
-        }
-        if ric == 0 && base == 0 {
-            let body = &block[body_off..];
-            if body.is_empty() {
-                scratch.clear();
-                Ok(QpackDecodeStatus::Decoded(0))
-            } else if max_field_section_size < FAST_STATIC_MIN_BUDGET {
-                self.decode_static_literal_slow(body, scratch, max_field_section_size).map(QpackDecodeStatus::Decoded)
-            } else {
-                self.decode_static_literal_miss(body, scratch, max_field_section_size).map(QpackDecodeStatus::Decoded)
-            }
-        } else {
-            self.decode_body_with_prefix_inner(ric, base, &block[body_off..], None, scratch, max_field_section_size).map(QpackDecodeStatus::Decoded)
-        }
+        self.decode_field_section_or_block_slow(stream_id, block, scratch, max_field_section_size)
     }
     #[cold]
     #[inline(never)]
@@ -2634,17 +2651,8 @@ impl QpackDecoder {
             self.decode_static_literal_miss(body, scratch, max_field_section_size)
         }
     }
-    #[inline(never)]
-    fn decode_field_section_slow(&mut self, block: &[u8], scratch: &mut QpackScratch, max_field_section_size: usize) -> Result<u64, H3Error> {
-        bail_if!(block.len() < 2, H3Error::QpackDecompressionFailed);
-        if (block[0] | block[1]) == 0 {
-            return self.decode_static_body_inline(&block[2..], scratch, max_field_section_size);
-        }
-        let has_dyn_pfx = scratch.fast.as_deref().is_some_and(|f| f.pfx.valid && f.pfx.is_dyn);
-        if !has_dyn_pfx && let Some(ric) = self.try_dyn_dec_cache(block, scratch, max_field_section_size) {
-            return Ok(ric);
-        }
-        let (ric, base, pos) = self.decode_section_prefix(block)?;
+    #[inline]
+    fn decode_dyn_with_prefix(&mut self, block: &[u8], (ric, base, pos): (u64, u64, usize), has_dyn_pfx: bool, scratch: &mut QpackScratch, max_field_section_size: usize) -> Result<u64, H3Error> {
         let tail = &block[pos..];
         let sig = self.dynamic.sig();
         if has_dyn_pfx
@@ -2659,6 +2667,19 @@ impl QpackDecoder {
             return Ok(ric);
         }
         self.decode_body_with_prefix_inner(ric, base, tail, (block.len() <= DYN_CACHE_WIRE_MAX).then_some(block), scratch, max_field_section_size)
+    }
+    #[inline(never)]
+    fn decode_field_section_slow(&mut self, block: &[u8], scratch: &mut QpackScratch, max_field_section_size: usize) -> Result<u64, H3Error> {
+        bail_if!(block.len() < 2, H3Error::QpackDecompressionFailed);
+        if (block[0] | block[1]) == 0 {
+            return self.decode_static_body_inline(&block[2..], scratch, max_field_section_size);
+        }
+        let has_dyn_pfx = scratch.fast.as_deref().is_some_and(|f| f.pfx.valid && f.pfx.is_dyn);
+        if !has_dyn_pfx && let Some(ric) = self.try_dyn_dec_cache(block, scratch, max_field_section_size) {
+            return Ok(ric);
+        }
+        let (ric, base, pos) = self.decode_section_prefix(block)?;
+        self.decode_dyn_with_prefix(block, (ric, base, pos), has_dyn_pfx, scratch, max_field_section_size)
     }
     #[cold]
     #[inline(never)]
@@ -2685,7 +2706,7 @@ impl QpackDecoder {
         Ok((res, final_sz, req_out, req_valid))
     }
     #[inline(always)]
-    pub(crate) fn decode_field_section_inline(&mut self, block: &[u8], scratch: &mut QpackScratch, max_field_section_size: usize) -> Result<u64, H3Error> {
+    fn try_decode_field_section_fast_hit(&mut self, block: &[u8], scratch: &mut QpackScratch, max_field_section_size: usize) -> Result<Option<u64>, H3Error> {
         let swl = scratch.fast_static_wire_len as usize;
         if swl != 0
             && swl == block.len()
@@ -2693,7 +2714,7 @@ impl QpackDecoder {
             && max_field_section_size >= fast.last_section_size
             && fast.last_wire_eq(block)
         {
-            return Ok(0);
+            return Ok(Some(0));
         }
         if block.len() == 8
             && scratch.static_len == 6
@@ -2701,7 +2722,7 @@ impl QpackDecoder {
             && scratch.static_block8 == u64::from_ne_bytes(b8)
             && max_field_section_size >= 8 * MAX_STATIC_FAST_ENTRY_SIZE
         {
-            return Ok(0);
+            return Ok(Some(0));
         }
         let dwl = scratch.fast_dyn_wire_len as usize;
         if dwl != 0
@@ -2711,7 +2732,7 @@ impl QpackDecoder {
             && max_field_section_size >= fast.last_section_size
             && fast.last_wire_eq(block)
         {
-            return Ok(fast.last_dyn_ric);
+            return Ok(Some(fast.last_dyn_ric));
         }
         if max_field_section_size >= FAST_STATIC_MIN_BUDGET
             && let Some(fast) = scratch.fast.as_deref()
@@ -2729,8 +2750,15 @@ impl QpackDecoder {
         {
             let (sig, base, ric) = (fast.pfx.dyn_sig, fast.pfx.dyn_base, fast.pfx.dyn_ric);
             if let Some(res) = self.decode_template_hit::<true>(&block[2..], (block.len() <= DYN_CACHE_WIRE_MAX).then_some(block), (sig, base, ric), scratch, max_field_section_size)? {
-                return Ok(res);
+                return Ok(Some(res));
             }
+        }
+        Ok(None)
+    }
+    #[inline(always)]
+    pub(crate) fn decode_field_section_inline(&mut self, block: &[u8], scratch: &mut QpackScratch, max_field_section_size: usize) -> Result<u64, H3Error> {
+        if let Some(ric) = self.try_decode_field_section_fast_hit(block, scratch, max_field_section_size)? {
+            return Ok(ric);
         }
         self.decode_field_section_slow(block, scratch, max_field_section_size)
     }
