@@ -426,9 +426,13 @@ mod perf_guards {
 
     #[test]
     fn wave24d_single_buffer_static_table_lazy_decoder_table_and_single_pass_capsule_reader() {
-        let base = QPACK_STATIC_TABLE[0].0.as_ptr() as usize;
+        const FIRST_NAME: &[u8] = QPACK_STATIC_TABLE[0].0;
+        assert_eq!(FIRST_NAME, b":authority");
+        let base = marbhttp_h3::qpack::static_entry(0).unwrap().0.as_ptr() as usize;
         let mut max_end = base;
-        for &(n, v) in &QPACK_STATIC_TABLE {
+        for (i, &expected) in QPACK_STATIC_TABLE.iter().enumerate() {
+            let (n, v) = marbhttp_h3::qpack::static_entry(i as u64).unwrap();
+            assert_eq!((n, v), expected);
             for s in [n, v] {
                 if !s.is_empty() {
                     let p = s.as_ptr() as usize;
@@ -437,7 +441,7 @@ mod perf_guards {
                 }
             }
         }
-        assert!(max_end - base <= 2048, "QPACK_STATIC_TABLE must slice a single packed .rodata buffer (span={})", max_end - base);
+        assert!(max_end - base <= 2048, "static_entry must slice a single packed .rodata buffer (span={})", max_end - base);
         let mut tbl = QpackDynamicTable::new(4096);
         assert_eq!(tbl.find(b"x-lazy", b"v1"), None);
         assert_eq!(tbl.insert(b"x-lazy", b"v1").unwrap(), 0);
@@ -1958,6 +1962,53 @@ mod qpack_security {
                     assert!(validate_h3_request(&qp.sc, &sec_cfg).is_err(), "use_dyn={use_dyn} pass={pass} bad=({bk}, {bv}) must be rejected");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn qpack_header_map_swar_ascii_lowercasing_stack_and_heap_paths() {
+        let test_names: Vec<String> = [1usize, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 72, 80]
+            .into_iter()
+            .map(|len| {
+                let pattern = b"X-AZ09-aZ_!#$%&'*+-.^`|~";
+                (0..len).map(|i| pattern[i % pattern.len()] as char).collect::<String>()
+            })
+            .collect();
+        for cap in [0usize, 4096usize] {
+            // 1. Unified stack path (small count, lengths <= 80) + static-stream/heap-cold (>32 headers with >64B names).
+            for name in &test_names {
+                let mut hm = marbhttp_header_secure::HeaderMap::new();
+                hm.insert(name.as_bytes(), b"v1").unwrap();
+                let (mut enc, mut dec, mut sc) = (QpackEncoder::with_seed(cap, true, 0x11), QpackDecoder::with_seed(cap, 4, 0x11), QpackScratch::new());
+                let (mut fs, mut es) = (Vec::new(), Vec::new());
+                enc.encode_header_map(&hm, &mut fs, if cap > 0 { Some(&mut es) } else { None });
+                if !es.is_empty() {
+                    dec.feed_encoder_stream(&es).unwrap();
+                }
+                dec.decode_field_section(&fs, &mut sc, 16384).unwrap();
+                let got: Vec<(&[u8], &[u8])> = sc.iter().collect();
+                assert_eq!(got, vec![(name.to_ascii_lowercase().as_bytes(), b"v1".as_slice())], "cap={cap} len={}", name.len());
+            }
+            // 2. Overflow >32 headers to force encode_header_map_static_stream (cap == 0) and encode_header_map_heap_cold (cap > 0),
+            //    mixing <=64B stack fast-path names and >64B heap fallback names.
+            let mut hm = marbhttp_header_secure::HeaderMap::new();
+            let mut expected: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+            for i in 0..36usize {
+                let base = &test_names[i % test_names.len()];
+                let name = format!("{base}-{i:02}");
+                let val = format!("val-{i:02}");
+                hm.insert(name.as_bytes(), val.as_bytes()).unwrap();
+                expected.push((name.to_ascii_lowercase().into_bytes(), val.into_bytes()));
+            }
+            let (mut enc, mut dec, mut sc) = (QpackEncoder::with_seed(cap, true, 0x22), QpackDecoder::with_seed(cap, 4, 0x22), QpackScratch::new());
+            let (mut fs, mut es) = (Vec::new(), Vec::new());
+            enc.encode_header_map(&hm, &mut fs, if cap > 0 { Some(&mut es) } else { None });
+            if !es.is_empty() {
+                dec.feed_encoder_stream(&es).unwrap();
+            }
+            dec.decode_field_section(&fs, &mut sc, 65536).unwrap();
+            let got: Vec<(Vec<u8>, Vec<u8>)> = sc.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
+            assert_eq!(got, expected, "cap={cap} overflow 36 headers");
         }
     }
 }
