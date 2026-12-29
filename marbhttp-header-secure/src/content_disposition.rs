@@ -256,7 +256,7 @@ type ParsedDispositionInner<'a> = (&'a [u8], Option<&'a [u8]>, bool, Option<&'a 
 #[doc = "Raw parsed `Content-Disposition` fields: `(kind, name, filename, filename_quoted, filename_ext)`."]
 #[doc(hidden)]
 pub type RawDisposition<'a> = (&'a [u8], Option<&'a [u8]>, Option<&'a [u8]>, bool, Option<&'a [u8]>);
-#[inline(always)]
+#[inline]
 fn parse_disposition_inner<const REJECT_TAB: bool>(raw: &[u8]) -> Result<ParsedDispositionInner<'_>, DispositionError> {
     let mut i = skip_ows(raw, 0);
     ensure!(i < raw.len(), DispositionError::Empty);

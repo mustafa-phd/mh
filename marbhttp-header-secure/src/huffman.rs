@@ -752,7 +752,7 @@ fn lookup_e1_spec(fast: &[u32; FAST_SIZE], bits: u64, e0: u32) -> u32 {
         fast[(bits.wrapping_shl(e0) >> FAST_SHIFT) as usize]
     }
 }
-#[inline(always)]
+#[inline]
 fn finish_slice_tail(mut bits: u64, mut avail: u32, mut out_pos: usize, mut cc: u32, dst: &mut [u8], max_out: usize) -> u64 {
     let (fast, dlen) = (&TABLES.fast, dst.len());
     let safe_end2 = dlen - 2;

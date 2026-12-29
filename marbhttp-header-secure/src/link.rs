@@ -16,7 +16,7 @@ use crate::{
     _swar::{find_byte_from_swar, scan_quoted_end, word_has_mask},
     doc_enum, ensure, eq_ascii_ci_fast, impl_error_display, is_tchar, read_le_u64, scan_quoted_checked, scan_tchar_end,
     sink::write_atomic,
-    skip_ows, trim_ows, ByteSink, SinkOverflow,
+    skip_ows, skip_ows_comma as skip_ows_commas, trim_ows, ByteSink, SinkOverflow,
 };
 
 doc_enum! { /// Error returned when parsing or encoding an RFC 8288 `Link` header value.
@@ -150,10 +150,6 @@ fn is_valid_target(t: &[u8]) -> bool {
         i += 1;
     }
     true
-}
-#[inline(always)]
-fn skip_ows_commas(b: &[u8], i: usize) -> usize {
-    crate::skip_ows_sep(b, i, b',')
 }
 #[inline(always)]
 fn scan_link_token_end_trusted(b: &[u8], mut i: usize) -> usize {

@@ -177,16 +177,20 @@ fn write_http1_head_extend<'a, I: IntoIterator<Item = (&'a [u8], &'a [u8])>, S: 
     write_atomic(out, |o| {
         let mut dyn_o = crate::sink::DynSinkRef(o);
         let mut st = H1Stage::new(&mut dyn_o);
-        for s in start_line {
-            st.push(s)?;
-        }
+        st.push_slices(start_line)?;
         for (n, v) in headers {
             st.push_hdr(n, v, n.len() + v.len() + 4)?;
         }
-        st.push(b"\r\n")?;
-        st.flush()
+        st.finish(b"\r\n")
     })?;
     Ok(())
+}
+#[inline(always)]
+pub(crate) const fn hdr_wire_step(name_len: usize, val_len: usize) -> Option<usize> {
+    match name_len.checked_add(val_len) {
+        Some(n) => n.checked_add(4),
+        None => None,
+    }
 }
 #[inline(always)]
 pub(crate) fn write_hdr_to(dst: &mut [u8], p: &mut usize, n: &[u8], v: &[u8]) {
@@ -264,6 +268,18 @@ impl<'a> H1Stage<'a> {
         self.out.try_extend_from_slice(b"\r\n")
     }
     #[inline(always)]
+    pub(crate) fn push_slices(&mut self, slices: &[&[u8]]) -> Result<(), SinkOverflow> {
+        for s in slices {
+            self.push(s)?;
+        }
+        Ok(())
+    }
+    #[inline(always)]
+    pub(crate) fn finish(&mut self, tail: &[u8]) -> Result<(), SinkOverflow> {
+        self.push(tail)?;
+        self.flush()
+    }
+    #[inline(always)]
     pub(crate) fn push_hdr(&mut self, n: &[u8], v: &[u8], step: usize) -> Result<(), SinkOverflow> {
         if self.pos + step <= 512 {
             write_hdr_to(&mut self.buf, &mut self.pos, n, v);
@@ -288,7 +304,7 @@ fn finish_req_checks(method: &[u8], target: &[u8], host_val: Option<&[u8]>, vers
     }
     Ok(())
 }
-#[inline(always)]
+#[inline]
 fn encode_http1_stream<'a, const PREVALIDATED: bool, I: IntoIterator<Item = (&'a [u8], &'a [u8])>, S: ByteSink + ?Sized>(
     (start_line, base, known_total): (&[&[u8]], usize, Option<usize>), headers: I, cfg: &SecureConfig, (is_req, version, may_have_us): (bool, u8, bool), out: &mut S,
     finish: impl FnOnce(&FramingState, Option<&'a [u8]>) -> Result<(), Http1EncodeError>,
@@ -327,25 +343,22 @@ fn encode_http1_stream<'a, const PREVALIDATED: bool, I: IntoIterator<Item = (&'a
         let mut host_val = None;
         let mut dyn_o = crate::sink::DynSinkRef(o);
         let mut st = H1Stage::new(&mut dyn_o);
-        for s in start_line {
-            st.push(s)?;
-        }
+        st.push_slices(start_line)?;
         for (n, v) in headers {
-            let step = n.len().checked_add(v.len()).and_then(|s| s.checked_add(4)).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
+            let step = hdr_wire_step(n.len(), v.len()).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
             total = total.checked_add(step).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
             ensure!(total <= cfg.max_head, Http1EncodeError::Security(SecureError::TooLarge));
             validate_one_header::<PREVALIDATED>(n, v, &mut fr, cfg, (is_req, version, may_have_us), &mut host_val)?;
             st.push_hdr(n, v, step)?;
         }
-        st.push(b"\r\n")?;
-        st.flush()?;
+        st.finish(b"\r\n")?;
         finish(&fr, host_val)
     })
 }
 #[cfg(feature = "alloc")]
 type MapSecFast<'a> = (Option<u64>, bool, Option<&'a [u8]>);
 #[cfg(feature = "alloc")]
-#[inline(always)]
+#[inline]
 fn validate_map_sec_fast<'a>(headers: &'a crate::HeaderMap, cfg: &SecureConfig, is_req: bool, version: u8, status: Option<u16>) -> Option<MapSecFast<'a>> {
     if headers.may_have_underscore() || headers.max_name_len() > cfg.max_name || headers.max_val_len() > cfg.max_value {
         return None;
@@ -441,7 +454,7 @@ fn prepare_resp_head(version: u8, status: u16, hdr_count: usize, cfg: &SecureCon
 fn sum_headers_total(base: usize, headers: &[(&[u8], &[u8])], max_head: usize) -> Result<usize, Http1EncodeError> {
     let mut total = base;
     for &(n, v) in headers {
-        let step = n.len().checked_add(v.len()).and_then(|s| s.checked_add(4)).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
+        let step = hdr_wire_step(n.len(), v.len()).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
         total = total.checked_add(step).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
         ensure!(total <= max_head, Http1EncodeError::Security(SecureError::TooLarge));
     }

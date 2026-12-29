@@ -855,7 +855,7 @@ fn bytesink_headmeta_and_framing_pair_api() {
 #[cfg(feature = "alloc")]
 #[test]
 fn shared_binary_http_codec_fieldblock_arena_and_index() {
-    use binary_http::{decode_string_prefixed, encode_string_prefixed, fast_hash_pair, fast_hash_slice, DynamicArena, FieldBlock, IndexingMode, StringCodecError, TwoWayIndex};
+    use binary_http::{decode_string_prefixed, encode_string_prefixed, fast_hash_pair, fast_hash_slice, DynamicArena, FieldBlock, IndexingMode, StringCodecError};
     assert!(IndexingMode::default() == IndexingMode::Indexed && !format!("{}", StringCodecError::Incomplete).is_empty() && !format!("{}", StringCodecError::InvalidHuffman).is_empty());
     let long_s = b"https://example.com/api/v1/items/list?filter=active&sort=desc&cursor=0123456789abcdef".repeat(3);
     for input in [b"".as_slice(), b"a", b"www.example.com", long_s.as_slice()] {
@@ -906,15 +906,7 @@ fn shared_binary_http_codec_fieldblock_arena_and_index() {
     let a3 = arena.insert_from_self(0, Some(&[b'y'; 60]), 0).unwrap();
     assert_eq!((a3, arena.len(), arena.get_absolute(a3)), (3, 1, Some((b"x-a".as_slice(), [b'y'; 60].as_slice()))));
     assert!(arena.insert(b"big", &[b'q'; 100], 0, true).is_none() && arena.is_empty());
-    let (mut idx, h) = (TwoWayIndex::new(64), fast_hash_pair(b"host", b"example.com") as usize);
-    assert!(idx.is_empty() && fast_hash_slice(b"host") != 0);
-    idx.insert(h, 1);
-    idx.insert(h, 2);
-    assert_eq!(idx.get(h), [2, 1]);
-    idx.insert(h, 3);
-    assert_eq!(idx.get(h), [3, 2]);
-    idx.clear();
-    assert_eq!(idx.get(h), [0, 0]);
+    assert!(fast_hash_pair(b"host", b"example.com") != 0 && fast_hash_slice(b"host") != 0);
 }
 #[test]
 fn static_mask_validation_and_101_keep_alive() {

@@ -779,7 +779,7 @@ fn pick_q(q0: u64, q1: impl FnOnce() -> u64, off1: usize, shift: u32) -> Option<
         (m != 0).then(|| off1 + ((m.trailing_zeros() >> shift) as usize))
     }
 }
-#[inline(always)]
+#[inline]
 fn scan_pq_fast(buf: &[u8], off: usize, len: usize, base_off: u32) -> Option<PathAndQuery> {
     let q = if len >= 16 {
         if len <= 32 {
@@ -1474,7 +1474,7 @@ fn scan_path_chunk16<const NORM: bool, const COUNT_SL: bool>(path: &[u8], off: u
     }
     Ok(((dirty != usize::MAX).then_some(dirty), (sm >> 15) != 0))
 }
-#[inline(always)]
+#[inline]
 fn scan_path_swar<const NORM: bool, const COUNT_SL: bool>(path: &[u8], mut prev_sl: bool) -> Result<(Option<usize>, usize), UriNormalizeError> {
     let (len, mut slashes) = (path.len(), 0usize);
     if len >= 16 {
@@ -1773,7 +1773,7 @@ fn form_dirty_at_chunk(c: &[u8; 16], off: usize) -> Result<usize, UriNormalizeEr
     bail_if!(c[rel] == 0, UriNormalizeError::EmbeddedNul);
     Ok(off + rel)
 }
-#[inline(always)]
+#[inline]
 fn scan_form_dirty_swar(input: &[u8]) -> Result<Option<usize>, UriNormalizeError> {
     let len = input.len();
     if len >= 16 {
@@ -1936,7 +1936,7 @@ fn finish_segment_body(path: &[u8], i: &mut usize, trailing_slash: &mut bool, cu
         }
     }
 }
-#[inline(always)]
+#[inline]
 fn normalize_main_loop<const CAP: usize>(
     path: &[u8], seg_starts: &mut [u32; CAP], (depth, start): (&mut usize, usize), i: &mut usize, trailing_slash: &mut bool, mut cur: Option<u8>, o: &mut dyn ByteSink,
 ) -> Result<Option<([u8; 3], u8)>, UriNormalizeError> {

@@ -66,10 +66,11 @@ fn hash_type_id(tid: TypeId, seed: u64) -> u64 {
     }
 }
 const SMALL_CAP: usize = 4;
+type ExtSlot = Option<(TypeId, Box<dyn AnyClone>)>;
 
 enum ExtensionsInner {
-    Small { entries: [Option<(TypeId, Box<dyn AnyClone>)>; SMALL_CAP], len: u8, seed: u64 },
-    Map { table: KeyTable<false>, entries: Vec<Option<(TypeId, Box<dyn AnyClone>)>> },
+    Small { entries: [ExtSlot; SMALL_CAP], len: u8, seed: u64 },
+    Map { table: KeyTable<false>, entries: Vec<ExtSlot> },
 }
 impl Clone for ExtensionsInner {
     fn clone(&self) -> Self {
@@ -97,22 +98,14 @@ impl ExtensionsInner {
     }
     #[cold]
     #[inline(never)]
-    fn promote_to_map(&mut self) {
-        let (mut taken, seed) = match self {
-            Self::Small { entries, len, seed } => {
-                let s = *seed;
-                *len = 0;
-                (core::mem::take(entries), s)
-            }
-            Self::Map { .. } => return,
-        };
+    fn build_promoted_map(taken: &mut [ExtSlot; SMALL_CAP], seed: u64) -> (KeyTable<false>, Vec<ExtSlot>) {
         let mut table = if seed != 0 { KeyTable::<false>::with_seed(seed) } else { KeyTable::<false>::new() };
         let cap = 16usize;
         let actual_seed = table.ensure_seed();
         table.keys.resize(cap, INTMAP_EMPTY);
-        let mut map_entries: Vec<Option<(TypeId, Box<dyn AnyClone>)>> = Vec::with_capacity(cap);
+        let mut map_entries: Vec<ExtSlot> = Vec::with_capacity(cap);
         map_entries.resize_with(cap, || None);
-        for item in &mut taken {
+        for item in taken.iter_mut() {
             if let Some((tid, val)) = item.take() {
                 let h = hash_type_id(tid, actual_seed);
                 let slot = find_empty_slot::<false>(&table.keys, actual_seed, h);
@@ -121,7 +114,19 @@ impl ExtensionsInner {
                 map_entries[slot] = Some((tid, val));
             }
         }
-        *self = Self::Map { table, entries: map_entries };
+        (table, map_entries)
+    }
+    #[inline]
+    fn map_insert(table: &mut KeyTable<false>, entries: &mut Vec<ExtSlot>, tid: TypeId, val: Box<dyn AnyClone>) -> Option<Box<dyn AnyClone>> {
+        let (h, slot, existed) = Self::map_probe_or_grow(table, entries, tid);
+        if existed {
+            entries[slot].replace((tid, val)).map(|(_, prev)| prev)
+        } else {
+            table.keys[slot] = h;
+            table.len += 1;
+            entries[slot] = Some((tid, val));
+            None
+        }
     }
     #[cold]
     #[inline(never)]
@@ -180,67 +185,76 @@ impl ExtensionsInner {
     }
     #[inline]
     fn insert_boxed(&mut self, tid: TypeId, val: Box<dyn AnyClone>) -> Option<Box<dyn AnyClone>> {
-        if let Self::Small { entries, len, .. } = self {
-            let n = *len as usize;
-            for slot in &mut entries[..n] {
-                if let Some((id, existing)) = slot
-                    && *id == tid
-                {
-                    return Some(core::mem::replace(existing, val));
+        match self {
+            Self::Small { entries, len, seed } => {
+                let n = *len as usize;
+                for slot in &mut entries[..n] {
+                    if let Some((id, existing)) = slot
+                        && *id == tid
+                    {
+                        return Some(core::mem::replace(existing, val));
+                    }
+                }
+                if n < SMALL_CAP {
+                    entries[n] = Some((tid, val));
+                    *len = (n + 1) as u8;
+                    return None;
+                }
+                let s = *seed;
+                *len = 0;
+                let mut taken = core::mem::take(entries);
+                let (mut table, mut map_entries) = Self::build_promoted_map(&mut taken, s);
+                let prev = Self::map_insert(&mut table, &mut map_entries, tid, val);
+                *self = Self::Map { table, entries: map_entries };
+                prev
+            }
+            Self::Map { table, entries } => Self::map_insert(table, entries, tid, val),
+        }
+    }
+    #[inline]
+    fn get_or_insert_slot(&mut self, tid: TypeId, make: impl FnOnce() -> Box<dyn AnyClone>) -> &mut dyn Any {
+        if let Self::Small { entries, len, seed } = self {
+            let n = (*len as usize).min(SMALL_CAP);
+            if n >= SMALL_CAP && !entries[..n].iter().any(|slot| slot.as_ref().is_some_and(|(id, _)| *id == tid)) {
+                let s = *seed;
+                *len = 0;
+                let mut taken = core::mem::take(entries);
+                let (table, map_entries) = Self::build_promoted_map(&mut taken, s);
+                *self = Self::Map { table, entries: map_entries };
+            }
+        }
+        match self {
+            Self::Small { entries, len, .. } => {
+                let n = (*len as usize).min(SMALL_CAP);
+                if let Some(idx) = entries[..n].iter().position(|slot| slot.as_ref().is_some_and(|(id, _)| *id == tid)) {
+                    let (_, val) = entries[idx].get_or_insert_with(|| (tid, make()));
+                    val.as_mut().as_any_mut()
+                } else {
+                    let val = make();
+                    let slot_idx = n.min(SMALL_CAP - 1);
+                    let (_, val) = entries[slot_idx].insert((tid, val));
+                    *len = (slot_idx + 1) as u8;
+                    val.as_mut().as_any_mut()
                 }
             }
-            if n < SMALL_CAP {
-                entries[n] = Some((tid, val));
-                *len = (n + 1) as u8;
-                return None;
+            Self::Map { table, entries } => {
+                let (h, slot, existed) = Self::map_probe_or_grow(table, entries, tid);
+                if existed {
+                    let (_, val) = entries[slot].get_or_insert_with(|| (tid, make()));
+                    val.as_mut().as_any_mut()
+                } else {
+                    let val = make();
+                    let (_, val) = entries[slot].insert((tid, val));
+                    table.keys[slot] = h;
+                    table.len += 1;
+                    val.as_mut().as_any_mut()
+                }
             }
-            self.promote_to_map();
-        }
-        let Self::Map { table, entries } = self else { unreachable!() };
-        let (h, slot, existed) = Self::map_probe_or_grow(table, entries, tid);
-        if existed {
-            entries[slot].replace((tid, val)).map(|(_, prev)| prev)
-        } else {
-            table.keys[slot] = h;
-            table.len += 1;
-            entries[slot] = Some((tid, val));
-            None
         }
     }
     #[inline]
     fn get_or_insert_with<T: Clone + Send + Sync + 'static, F: FnOnce() -> T>(&mut self, tid: TypeId, f: F) -> &mut T {
-        let mut f = Some(f);
-        let small_idx = if let Self::Small { entries, len, .. } = self {
-            let n = *len as usize;
-            if let Some(idx) = entries[..n].iter().position(|slot| slot.as_ref().is_some_and(|(id, _)| *id == tid)) {
-                Some(idx)
-            } else if n < SMALL_CAP {
-                let val: Box<dyn AnyClone> = Box::new(f.take().expect("unused closure")());
-                entries[n] = Some((tid, val));
-                *len = (n + 1) as u8;
-                Some(n)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if let Some(idx) = small_idx {
-            let Self::Small { entries, .. } = self else { unreachable!() };
-            return entries[idx].as_mut().expect("matched or inserted slot").1.as_mut().as_any_mut().downcast_mut::<T>().expect("Extensions slot matched TypeId::of::<T>()");
-        }
-        if matches!(self, Self::Small { .. }) {
-            self.promote_to_map();
-        }
-        let Self::Map { table, entries } = self else { unreachable!() };
-        let (h, slot, existed) = Self::map_probe_or_grow(table, entries, tid);
-        if !existed {
-            let val: Box<dyn AnyClone> = Box::new(f.take().expect("unused closure")());
-            table.keys[slot] = h;
-            table.len += 1;
-            entries[slot] = Some((tid, val));
-        }
-        entries[slot].as_mut().expect("matched or inserted slot").1.as_mut().as_any_mut().downcast_mut::<T>().expect("Extensions slot matched TypeId::of::<T>()")
+        self.get_or_insert_slot(tid, || Box::new(f())).downcast_mut::<T>().expect("Extensions slot matched TypeId::of::<T>()")
     }
     #[inline]
     fn remove_boxed(&mut self, tid: TypeId) -> Option<Box<dyn AnyClone>> {

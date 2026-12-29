@@ -17,7 +17,7 @@
 //! assert_eq!(ts.get(b"rojo"), Some(b"00f067aa0ba902b7".as_slice()));
 //! ```
 
-use crate::{doc_err_enum, ensure, read_le_u64, sink::write_atomic, swar_out8, trim_ows, ByteSink, CombinableTypedHeader, SinkOverflow, TypedHeader, TypedHeaderName};
+use crate::{_swar::HEX_LOWER, doc_err_enum, ensure, lower_hex_byte, read_le_u64, sink::write_atomic, swar_out8, trim_ows, ByteSink, CombinableTypedHeader, SinkOverflow, TypedHeader, TypedHeaderName};
 
 /// Maximum number of list members permitted in a W3C `tracestate` header (32).
 pub const MAX_TRACESTATE_MEMBERS: usize = 32;
@@ -55,30 +55,19 @@ const fn swar_bad_lhex8(w: u64) -> u64 {
 }
 
 #[inline(always)]
-const fn lhex_nibble(b: u8) -> Option<u8> {
-    if b >= b'0' && b <= b'9' {
-        Some(b - b'0')
-    } else if b >= b'a' && b <= b'f' {
-        Some(b - b'a' + 10)
-    } else {
-        None
+const fn decode_lhex8(w: u64) -> Option<[u8; 4]> {
+    if swar_bad_lhex8(w) != 0 {
+        return None;
     }
+    let n = (w & 0x0f0f_0f0f_0f0f_0f0f) + (((w & 0x4040_4040_4040_4040) >> 6) * 9);
+    let b = n.to_le_bytes();
+    Some([(b[0] << 4) | b[1], (b[2] << 4) | b[3], (b[4] << 4) | b[5], (b[6] << 4) | b[7]])
 }
-
-#[inline(always)]
-const fn lhex_byte(hi: u8, lo: u8) -> Option<u8> {
-    match (lhex_nibble(hi), lhex_nibble(lo)) {
-        (Some(h), Some(l)) => Some((h << 4) | l),
-        _ => None,
-    }
-}
-
-const LHEX: &[u8; 16] = b"0123456789abcdef";
 
 #[inline(always)]
 const fn write_hex_byte(dst: &mut [u8; 55], off: usize, v: u8) {
-    dst[off] = LHEX[(v >> 4) as usize];
-    dst[off + 1] = LHEX[(v & 0x0f) as usize];
+    dst[off] = HEX_LOWER[(v >> 4) as usize];
+    dst[off + 1] = HEX_LOWER[(v & 0x0f) as usize];
 }
 
 /// Parsed W3C Trace Context `traceparent` header (`version-trace_id-parent_id-trace_flags`).
@@ -102,7 +91,7 @@ impl Traceparent {
         ensure!(s.len() >= 55, TraceContextError::InvalidLength);
         ensure!(s[2] == b'-' && s[35] == b'-' && s[52] == b'-', TraceContextError::InvalidDelimiter);
 
-        let version = lhex_byte(s[0], s[1]).ok_or(TraceContextError::InvalidHex)?;
+        let version = lower_hex_byte(s[0], s[1]).ok_or(TraceContextError::InvalidHex)?;
         ensure!(version != 0xff, TraceContextError::UnsupportedVersion);
         if version == 0x00 {
             ensure!(s.len() == 55, TraceContextError::InvalidLength);
@@ -110,38 +99,20 @@ impl Traceparent {
             ensure!(s[55] == b'-', TraceContextError::InvalidLength);
         }
 
-        // SWAR lowercase-hex validation over the 32-byte trace-id and 16-byte parent-id.
-        let bad = swar_bad_lhex8(read_le_u64(s, 3))
-            | swar_bad_lhex8(read_le_u64(s, 11))
-            | swar_bad_lhex8(read_le_u64(s, 19))
-            | swar_bad_lhex8(read_le_u64(s, 27))
-            | swar_bad_lhex8(read_le_u64(s, 36))
-            | swar_bad_lhex8(read_le_u64(s, 44));
-        ensure!(bad == 0, TraceContextError::InvalidHex);
+        // Fused single-pass SWAR lowercase-hex validation and nibble decoding.
+        let t0 = decode_lhex8(read_le_u64(s, 3)).ok_or(TraceContextError::InvalidHex)?;
+        let t1 = decode_lhex8(read_le_u64(s, 11)).ok_or(TraceContextError::InvalidHex)?;
+        let t2 = decode_lhex8(read_le_u64(s, 19)).ok_or(TraceContextError::InvalidHex)?;
+        let t3 = decode_lhex8(read_le_u64(s, 27)).ok_or(TraceContextError::InvalidHex)?;
+        let p0 = decode_lhex8(read_le_u64(s, 36)).ok_or(TraceContextError::InvalidHex)?;
+        let p1 = decode_lhex8(read_le_u64(s, 44)).ok_or(TraceContextError::InvalidHex)?;
+        let trace_flags = lower_hex_byte(s[53], s[54]).ok_or(TraceContextError::InvalidHex)?;
 
-        let trace_flags = lhex_byte(s[53], s[54]).ok_or(TraceContextError::InvalidHex)?;
+        let trace_id = [t0[0], t0[1], t0[2], t0[3], t1[0], t1[1], t1[2], t1[3], t2[0], t2[1], t2[2], t2[3], t3[0], t3[1], t3[2], t3[3]];
+        ensure!(u128::from_ne_bytes(trace_id) != 0, TraceContextError::ZeroTraceId);
 
-        let mut trace_id = [0u8; 16];
-        let mut trace_or = 0u8;
-        let mut i = 0usize;
-        while i < 16 {
-            let b = lhex_byte(s[3 + i * 2], s[4 + i * 2]).ok_or(TraceContextError::InvalidHex)?;
-            trace_id[i] = b;
-            trace_or |= b;
-            i += 1;
-        }
-        ensure!(trace_or != 0, TraceContextError::ZeroTraceId);
-
-        let mut parent_id = [0u8; 8];
-        let mut parent_or = 0u8;
-        let mut j = 0usize;
-        while j < 8 {
-            let b = lhex_byte(s[36 + j * 2], s[37 + j * 2]).ok_or(TraceContextError::InvalidHex)?;
-            parent_id[j] = b;
-            parent_or |= b;
-            j += 1;
-        }
-        ensure!(parent_or != 0, TraceContextError::ZeroParentId);
+        let parent_id = [p0[0], p0[1], p0[2], p0[3], p1[0], p1[1], p1[2], p1[3]];
+        ensure!(u64::from_ne_bytes(parent_id) != 0, TraceContextError::ZeroParentId);
 
         Ok(Self { version, trace_id, parent_id, trace_flags })
     }

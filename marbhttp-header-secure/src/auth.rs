@@ -18,9 +18,9 @@
 use core::fmt;
 
 use crate::{
-    bad_alnum_mask16, bail_if, byte_mask_16, chunk16, doc_enum, ensure, eq_ascii_4, find_byte_from, impl_error_display, is_ctl_byte, is_nonzero16, is_tchar, read_le_u16, scan_all_16, scan_quoted_checked,
-    sink::write_atomic, skip_ows, trim_ows, unescape_quoted_to_sink, value_control_free, write_quoted_escaped, write_raw_quoted, ByteSink, SinkOverflow, CF_AUTH_OWS, CF_AUTH_OWS_COMMA, CF_AUTH_T68, CF_AUTH_TCHAR,
-    CHAR_FLAGS, LEN_MASK,
+    bad_alnum_mask16, bail_if, base64, byte_mask_16, chunk16, doc_enum, ensure, eq_ascii_4, find_byte_from, impl_error_display, is_ctl_byte, is_nonzero16, is_tchar, read_le_u16, scan_all_16, scan_quoted_checked,
+    sink::write_atomic, skip_ows, skip_ows_comma, trim_ows, unescape_quoted_to_sink, value_control_free, write_quoted_escaped, write_raw_quoted, ByteSink, SinkOverflow, CF_AUTH_OWS, CF_AUTH_OWS_COMMA, CF_AUTH_T68,
+    CF_AUTH_TCHAR, CHAR_FLAGS, LEN_MASK,
 };
 
 doc_enum! { /// Error returned when parsing, decoding, or encoding RFC 9110 authentication headers.
@@ -195,10 +195,6 @@ fn scan_token(s: &[u8], mut i: usize) -> usize {
     i
 }
 #[inline(always)]
-fn skip_ows_comma(s: &[u8], i: usize) -> usize {
-    crate::skip_ows_sep(s, i, b',')
-}
-#[inline(always)]
 fn skip_ows_opt(s: &[u8], i: usize) -> usize {
     if i < s.len() && (CHAR_FLAGS[s[i] as usize] & CF_AUTH_OWS) != 0 {
         skip_ows(s, i + 1)
@@ -258,7 +254,7 @@ fn scan_param_name_eq(s: &[u8], i: usize) -> Result<usize, AuthError> {
     ensure!(s.get(eq) == Some(&b'='), AuthError::InvalidParam);
     Ok(eq)
 }
-#[inline(always)]
+#[inline]
 fn scan_auth_param<const VALIDATE: bool>(s: &[u8], i: usize) -> Result<(AuthParam<'_>, usize), AuthError> {
     let len = s.len();
     let (name, eq) = if VALIDATE {
@@ -511,89 +507,12 @@ pub fn parse_authorization(input: &[u8]) -> Result<Credentials<'_>, AuthError> {
     parse_authorization_other(s)
 }
 #[inline(always)]
-pub(crate) fn ct_b64_val(b: u8) -> (u8, u8) {
-    let (m_up, m_lo, m_dg, m_pl, m_sl) = (
-        0u8.wrapping_sub(u8::from(b.wrapping_sub(b'A') <= 25)),
-        0u8.wrapping_sub(u8::from(b.wrapping_sub(b'a') <= 25)),
-        0u8.wrapping_sub(u8::from(b.wrapping_sub(b'0') <= 9)),
-        0u8.wrapping_sub(u8::from(b == b'+')),
-        0u8.wrapping_sub(u8::from(b == b'/')),
-    );
-    ((m_up & b.wrapping_sub(b'A')) | (m_lo & b.wrapping_sub(b'a' - 26)) | (m_dg & b.wrapping_add(4)) | (m_pl & 62) | (m_sl & 63), !(m_up | m_lo | m_dg | m_pl | m_sl))
-}
-#[inline(always)]
-pub(crate) fn b64_pad_len(b: &[u8]) -> Option<usize> {
-    let len = b.len();
-    if len == 0 || !len.is_multiple_of(4) {
-        return None;
-    }
-    let pad = usize::from(b[len - 1] == b'=') + usize::from(b[len - 2] == b'=');
-    (!(pad == 1 && b[len - 2] == b'=')).then_some(pad)
-}
-#[inline(always)]
-pub(crate) fn b64_trailing_bits_ok(b: &[u8], pad: usize) -> bool {
-    let len = b.len();
-    if pad == 2 {
-        (ct_b64_val(b[len - 3]).0 & 0x0F) == 0
-    } else if pad == 1 {
-        (ct_b64_val(b[len - 2]).0 & 0x03) == 0
-    } else {
-        true
-    }
-}
-#[inline(always)]
-pub(crate) fn ct_b64_enc(v: u8) -> u8 {
-    let x = v & 0x3F;
-    x.wrapping_add(65)
-        .wrapping_add(0u8.wrapping_sub(u8::from(x >= 26)) & 6)
-        .wrapping_sub(0u8.wrapping_sub(u8::from(x >= 52)) & 75)
-        .wrapping_sub(0u8.wrapping_sub(u8::from(x >= 62)) & 15)
-        .wrapping_add(0u8.wrapping_sub(u8::from(x == 63)) & 3)
-}
-#[inline(always)]
 fn ct_track_basic(b: u8, pos: usize, ctl: &mut u8, colon_idx: &mut usize, found_colon: &mut usize) {
     *ctl |= u8::from(b < 0x20 || b == 0x7F);
     let is_col = 0usize.wrapping_sub(usize::from(b == b':'));
     let take = is_col & !*found_colon;
     *colon_idx = (*colon_idx & !take) | (pos & take);
     *found_colon |= is_col;
-}
-#[inline(always)]
-fn decode_b64_quad_pure([v0, v1, v2, v3]: [u8; 4], out: &mut [u8]) {
-    (out[0], out[1], out[2]) = ((v0 << 2) | (v1 >> 4), (v1 << 4) | (v2 >> 2), (v2 << 6) | v3);
-}
-#[inline(always)]
-fn decode_b64_16_pure(inp: &[u8; 16], out: &mut [u8; 12], err_acc: &mut [u8; 16]) {
-    let mut v = [0u8; 16];
-    for i in 0..16 {
-        let (val, e) = ct_b64_val(inp[i]);
-        v[i] = val;
-        err_acc[i] |= e;
-    }
-    for q in 0..4 {
-        decode_b64_quad_pure([v[q * 4], v[q * 4 + 1], v[q * 4 + 2], v[q * 4 + 3]], &mut out[q * 3..q * 3 + 3]);
-    }
-}
-#[inline(always)]
-fn pack_b64_3(b0: u8, b1: u8, b2: u8) -> [u8; 4] {
-    [b0 >> 2, ((b0 & 3) << 4) | (b1 >> 4), ((b1 & 0xF) << 2) | (b2 >> 6), b2 & 0x3F]
-}
-#[inline(always)]
-fn encode_b64_12(inp: &[u8; 12], out: &mut [u8; 16]) {
-    let mut idx = [0u8; 16];
-    for q in 0..4 {
-        idx[q * 4..q * 4 + 4].copy_from_slice(&pack_b64_3(inp[q * 3], inp[q * 3 + 1], inp[q * 3 + 2]));
-    }
-    for i in 0..16 {
-        out[i] = ct_b64_enc(idx[i]);
-    }
-}
-#[inline(always)]
-fn encode_b64_3(inp: &[u8; 3], out: &mut [u8; 4]) {
-    let idx = pack_b64_3(inp[0], inp[1], inp[2]);
-    for i in 0..4 {
-        out[i] = ct_b64_enc(idx[i]);
-    }
 }
 #[inline(always)]
 fn has_basic_ctl(s: &[u8]) -> bool {
@@ -610,33 +529,10 @@ fn has_basic_ctl(s: &[u8]) -> bool {
 }
 /// Constant-time RFC 7617 `Basic` base64 decoder writing into caller buffer `out` and splitting on the first `:`.
 pub fn decode_basic_into<'a>(encoded: &[u8], out: &'a mut [u8]) -> Result<BasicCredentials<'a>, AuthError> {
-    let pad = b64_pad_len(encoded).ok_or(AuthError::InvalidBase64)?;
-    let len = encoded.len();
-    let (out_len, full_quads) = ((len / 4) * 3 - pad, len / 4 - usize::from(pad > 0));
-    ensure!(out.len() >= out_len, AuthError::BufferTooSmall);
-    let ((in16, in_rem), (out12, out_rem), mut err_acc, mut bad, mut pos) = (encoded[..full_quads * 4].as_chunks::<16>(), out[..full_quads * 3].as_chunks_mut::<12>(), [0u8; 16], 0u8, 0usize);
-    for (ic, oc) in in16.iter().zip(out12.iter_mut()) {
-        decode_b64_16_pure(ic, oc, &mut err_acc);
-        pos += 12;
-    }
-    bad |= u8::from(u128::from_ne_bytes(err_acc) != 0);
-    for (ic, oc) in in_rem.as_chunks::<4>().0.iter().zip(out_rem.as_chunks_mut::<3>().0.iter_mut()).take(3) {
-        let ((v0, e0), (v1, e1), (v2, e2), (v3, e3)) = (ct_b64_val(ic[0]), ct_b64_val(ic[1]), ct_b64_val(ic[2]), ct_b64_val(ic[3]));
-        bad |= e0 | e1 | e2 | e3;
-        decode_b64_quad_pure([v0, v1, v2, v3], oc);
-        pos += 3;
-    }
-    if pad > 0 {
-        let tail = &encoded[full_quads * 4..];
-        let ((v0, e0), (v1, e1)) = (ct_b64_val(tail[0]), ct_b64_val(tail[1]));
-        (bad, out[pos]) = (bad | e0 | e1, (v0 << 2) | (v1 >> 4));
-        if pad == 2 {
-            bad |= v1 & 0x0F;
-        } else {
-            let (v2, e2) = ct_b64_val(tail[2]);
-            (bad, out[pos + 1]) = (bad | e2 | (v2 & 0x03), (v1 << 4) | (v2 >> 2));
-        }
-    }
+    let pad = base64::pad_len(encoded).ok_or(AuthError::InvalidBase64)?;
+    let expected_len = (encoded.len() / 4) * 3 - pad;
+    ensure!(out.len() >= expected_len, AuthError::BufferTooSmall);
+    let (out_len, bad) = base64::decode_standard_ct(encoded, out).ok_or(AuthError::InvalidBase64)?;
     let (mut ctl_acc, mut colon_idx, mut found_colon, mut off) = ([0u8; 16], 0usize, 0usize, 0usize);
     let (chunks16, rem16) = out[..out_len].as_chunks::<16>();
     for c in chunks16 {
@@ -797,28 +693,6 @@ pub const fn parse_challenges(input: &[u8]) -> ChallengeIter<'_> {
     ChallengeIter { rest: input, started: false, done: false }
 }
 #[inline(never)]
-fn encode_slice_b64<'a>(src: &'a [u8], mut dst: &mut [u8]) -> (&'a [u8], usize) {
-    let ((in12, rem12), (out16, _), mut written) = (src.as_chunks::<12>(), dst.as_chunks_mut::<16>(), 0usize);
-    for (ic, oc) in in12.iter().zip(out16.iter_mut()) {
-        encode_b64_12(ic, oc);
-        written += 16;
-    }
-    dst = &mut dst[written..];
-    let ((in3, rem3), (out4, _)) = (rem12.as_chunks::<3>(), dst.as_chunks_mut::<4>());
-    for (ic, oc) in in3.iter().zip(out4.iter_mut()).take(3) {
-        encode_b64_3(ic, oc);
-        written += 4;
-    }
-    (rem3, written)
-}
-#[inline(always)]
-fn encode_b64_tail(rem: &[u8], dst: &mut [u8]) {
-    if !rem.is_empty() {
-        let (b0, b1) = (rem[0], if rem.len() > 1 { rem[1] } else { 0 });
-        (dst[0], dst[1], dst[2], dst[3]) = (ct_b64_enc(b0 >> 2), ct_b64_enc(((b0 & 3) << 4) | (b1 >> 4)), if rem.len() > 1 { ct_b64_enc((b1 & 0xF) << 2) } else { b'=' }, b'=');
-    }
-}
-#[inline(never)]
 fn encode_basic_into(user_id: &[u8], password: &[u8], dst: &mut [u8]) {
     let total = user_id.len() + 1 + password.len();
     if total <= 60 {
@@ -826,12 +700,11 @@ fn encode_basic_into(user_id: &[u8], password: &[u8], dst: &mut [u8]) {
         raw[..user_id.len()].copy_from_slice(user_id);
         raw[user_id.len()] = b':';
         raw[user_id.len() + 1..total].copy_from_slice(password);
-        let (rem, wi) = encode_slice_b64(&raw[..total], dst);
-        encode_b64_tail(rem, &mut dst[wi..]);
+        base64::encode_standard(&raw[..total], dst);
         raw[..total].fill(0);
         return;
     }
-    let ((u_rem, mut wi), mut bridge) = (encode_slice_b64(user_id, dst), [0u8; 3]);
+    let ((u_rem, mut wi), mut bridge) = (base64::encode_slice(user_id, dst), [0u8; 3]);
     let mut blen = u_rem.len();
     bridge[..blen].copy_from_slice(u_rem);
     bridge[blen] = b':';
@@ -842,12 +715,11 @@ fn encode_basic_into(user_id: &[u8], password: &[u8], dst: &mut [u8]) {
     if blen == 3
         && let Some(out4) = dst[wi..].first_chunk_mut::<4>()
     {
-        encode_b64_3(&bridge, out4);
+        base64::encode_3(&bridge, out4);
         wi += 4;
-        let (p_rem, pw) = encode_slice_b64(&password[take..], &mut dst[wi..]);
-        encode_b64_tail(p_rem, &mut dst[wi + pw..]);
+        base64::encode_standard(&password[take..], &mut dst[wi..]);
     } else {
-        encode_b64_tail(&bridge[..blen], &mut dst[wi..]);
+        base64::encode_tail(&bridge[..blen], &mut dst[wi..]);
     }
 }
 #[cold]
@@ -870,16 +742,15 @@ fn encode_basic_sink(user_id: &[u8], password: &[u8], out: &mut dyn ByteSink) ->
                 fill += n;
                 src = &src[n..];
                 if fill == 48 {
-                    encode_slice_b64(&in_buf, &mut out_buf);
+                    base64::encode_slice(&in_buf, &mut out_buf);
                     s.try_extend_from_slice(&out_buf)?;
                     fill = 0;
                 }
             }
         }
         if fill > 0 {
-            let (rem, wi) = encode_slice_b64(&in_buf[..fill], &mut out_buf);
-            encode_b64_tail(rem, &mut out_buf[wi..]);
-            s.try_extend_from_slice(&out_buf[..wi + if rem.is_empty() { 0 } else { 4 }])?;
+            let n = base64::encode_standard(&in_buf[..fill], &mut out_buf);
+            s.try_extend_from_slice(&out_buf[..n])?;
         }
         in_buf.fill(0);
         Ok(())

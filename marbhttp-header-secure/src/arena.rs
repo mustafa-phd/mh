@@ -1,4 +1,4 @@
-//! Alloc-backed HPACK/QPACK scratch (`FieldBlock`), dynamic table arena (`DynamicArena`, `TwoWayIndex`), and DoS-resistant `IntMap`/`IntSet`/`BoundedIdSet`.
+//! Alloc-backed HPACK/QPACK scratch (`FieldBlock`), dynamic table arena (`DynamicArena`), and DoS-resistant `IntMap`/`IntSet`/`BoundedIdSet`.
 
 use alloc::{boxed::Box, collections::VecDeque, vec, vec::Vec};
 
@@ -858,47 +858,6 @@ impl<M: Copy + Default> DynamicArena<M> {
             }
         };
         Some(self.push_entry(u32::try_from(new_off).ok()?, name_len, val_len, entry_size, meta))
-    }
-}
-/// Shared 2-way set-associative O(1) hash index for HPACK and QPACK dynamic tables.
-#[derive(Clone, Debug)]
-pub struct TwoWayIndex {
-    buckets: Vec<[u64; 2]>,
-    bucket_count: usize,
-}
-impl TwoWayIndex {
-    #[doc = "Creates an empty, lazily allocated [`TwoWayIndex`] with `bucket_count` (must be a power of 2)."]
-    #[inline]
-    pub const fn new(bucket_count: usize) -> Self {
-        Self { buckets: Vec::new(), bucket_count }
-    }
-    #[doc = "Returns `true` if no entries have been indexed yet."]
-    #[inline(always)]
-    pub fn is_empty(&self) -> bool {
-        self.buckets.is_empty()
-    }
-    #[doc = "Clears all indexed tags while retaining allocation."]
-    #[inline]
-    pub fn clear(&mut self) {
-        self.buckets.fill([0, 0]);
-    }
-    #[doc = "Inserts `tag` (non-zero, e.g. `abs_idx + 1`) into the 2-way bucket selected by `hash`."]
-    #[inline(always)]
-    pub fn insert(&mut self, hash: usize, tag: u64) {
-        if self.buckets.is_empty() {
-            self.buckets.resize(self.bucket_count, [0, 0]);
-        }
-        let b = hash & (self.bucket_count - 1);
-        self.buckets[b] = [tag, self.buckets[b][0]];
-    }
-    #[doc = "Returns the 2 candidate tags `[newest, older]` for `hash` (or `[0, 0]` if empty)."]
-    #[inline(always)]
-    pub fn get(&self, hash: usize) -> [u64; 2] {
-        if self.buckets.is_empty() {
-            [0, 0]
-        } else {
-            self.buckets[hash & (self.bucket_count - 1)]
-        }
     }
 }
 #[inline(always)]

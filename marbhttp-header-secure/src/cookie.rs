@@ -731,8 +731,37 @@ impl<'b, 'a> Iterator for CookiesIter<'b, 'a> {
 }
 #[cfg(feature = "alloc")]
 impl core::iter::FusedIterator for CookiesIter<'_, '_> {}
-const DAYS_4: [[u8; 4]; 7] = [*b"Sun,", *b"Mon,", *b"Tue,", *b"Wed,", *b"Thu,", *b"Fri,", *b"Sat,"];
-const MONTHS_4: [[u8; 4]; 12] = [*b"Jan ", *b"Feb ", *b"Mar ", *b"Apr ", *b"May ", *b"Jun ", *b"Jul ", *b"Aug ", *b"Sep ", *b"Oct ", *b"Nov ", *b"Dec "];
+static DAYS_4: [[u8; 4]; 7] = [*b"Sun,", *b"Mon,", *b"Tue,", *b"Wed,", *b"Thu,", *b"Fri,", *b"Sat,"];
+static MONTHS_4: [[u8; 4]; 12] = [*b"Jan ", *b"Feb ", *b"Mar ", *b"Apr ", *b"May ", *b"Jun ", *b"Jul ", *b"Aug ", *b"Sep ", *b"Oct ", *b"Nov ", *b"Dec "];
+#[inline(always)]
+const fn day4_const(dow: usize) -> [u8; 4] {
+    match dow {
+        0 => *b"Sun,",
+        1 => *b"Mon,",
+        2 => *b"Tue,",
+        3 => *b"Wed,",
+        4 => *b"Thu,",
+        5 => *b"Fri,",
+        _ => *b"Sat,",
+    }
+}
+#[inline(always)]
+const fn month4_const(month: u8) -> [u8; 4] {
+    match month {
+        1 => *b"Jan ",
+        2 => *b"Feb ",
+        3 => *b"Mar ",
+        4 => *b"Apr ",
+        5 => *b"May ",
+        6 => *b"Jun ",
+        7 => *b"Jul ",
+        8 => *b"Aug ",
+        9 => *b"Sep ",
+        10 => *b"Oct ",
+        11 => *b"Nov ",
+        _ => *b"Dec ",
+    }
+}
 #[inline(always)]
 const fn is_day3(b: &[u8]) -> bool {
     matches!(&[b[0], b[1], b[2]], b"Sun" | b"Mon" | b"Tue" | b"Wed" | b"Thu" | b"Fri" | b"Sat")
@@ -926,6 +955,23 @@ impl HttpDate {
             let i = (v as usize) * 2;
             [_swar::DEC_PAIRS[i], _swar::DEC_PAIRS[i + 1]]
         }
+        let day4 = day4_const(((civil_era_doe(self.year, self.month, self.day).1 + 3) % 7) as usize);
+        let mon4 = month4_const(self.month);
+        let (d, y_hi, y_lo, h, m, s) = (d2(self.day), d2((self.year / 100) as u8), d2((self.year % 100) as u8), d2(self.hour), d2(self.minute), d2(self.second));
+        Some([
+            day4[0], day4[1], day4[2], day4[3], b' ', d[0], d[1], b' ', mon4[0], mon4[1], mon4[2], mon4[3], y_hi[0], y_hi[1], y_lo[0], y_lo[1], b' ', h[0], h[1], b':', m[0], m[1], b':', s[0], s[1], b' ', b'G', b'M',
+            b'T',
+        ])
+    }
+    #[inline]
+    fn to_imf_fixdate_rt(self) -> Option<[u8; 29]> {
+        if !self.is_valid() {
+            return None;
+        }
+        let d2 = |v: u8| {
+            let i = (v as usize) * 2;
+            [crate::DEC_PAIRS_STATIC[i], crate::DEC_PAIRS_STATIC[i + 1]]
+        };
         let day4 = DAYS_4[((civil_era_doe(self.year, self.month, self.day).1 + 3) % 7) as usize];
         let mon4 = MONTHS_4[(self.month - 1) as usize];
         let (d, y_hi, y_lo, h, m, s) = (d2(self.day), d2((self.year / 100) as u8), d2((self.year % 100) as u8), d2(self.hour), d2(self.minute), d2(self.second));
@@ -937,14 +983,14 @@ impl HttpDate {
     #[doc = "Encodes this date as a canonical 29-byte RFC 9110 `IMF-fixdate` into `out`."]
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(self, out: &mut S) -> Result<usize, SinkOverflow> {
-        let arr = self.to_imf_fixdate().ok_or(SinkOverflow)?;
+        let arr = self.to_imf_fixdate_rt().ok_or(SinkOverflow)?;
         out.try_extend_from_slice(&arr)?;
         Ok(29)
     }
     #[doc = "Formats this date as a canonical 29-byte RFC 9110 `IMF-fixdate` into `buf`, returning `None` if `buf.len() < 29` or any field is invalid."]
     #[inline]
     pub fn format_into(self, buf: &mut [u8]) -> Option<&str> {
-        let arr = self.to_imf_fixdate()?;
+        let arr = self.to_imf_fixdate_rt()?;
         let out = buf.get_mut(..29)?;
         out.copy_from_slice(&arr);
         core::str::from_utf8(out).ok()

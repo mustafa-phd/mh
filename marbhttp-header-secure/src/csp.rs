@@ -19,12 +19,7 @@
 
 use core::fmt;
 
-use crate::{
-    auth::{b64_pad_len, b64_trailing_bits_ok},
-    doc_err_enum, ensure, eq_ascii_ci_fast,
-    sink::write_atomic,
-    ByteSink, SinkOverflow, TypedHeader, TypedHeaderName,
-};
+use crate::{base64, doc_err_enum, ensure, eq_ascii_ci_fast, sink::write_atomic, ByteSink, SinkOverflow, TypedHeader, TypedHeaderName};
 
 doc_err_enum! {
     /// Error returned when parsing or building a W3C CSP Level 3 header value.
@@ -378,11 +373,6 @@ fn validate_raw_source(src: &[u8]) -> Result<(), CspError> {
 }
 
 #[inline]
-fn is_csp_b64_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_')
-}
-
-#[inline]
 fn validate_b64_token(val: &[u8]) -> Result<(), CspError> {
     ensure!(!val.is_empty(), CspError::InvalidSource);
     for &b in val {
@@ -390,16 +380,7 @@ fn validate_b64_token(val: &[u8]) -> Result<(), CspError> {
             return Err(CspError::InvalidControlByte);
         }
     }
-    let pad = val.iter().rev().take_while(|&&b| b == b'=').count();
-    ensure!(pad <= 2, CspError::InvalidSource);
-    let body = &val[..val.len() - pad];
-    ensure!(!body.is_empty() && body.iter().all(|&b| is_csp_b64_char(b)), CspError::InvalidSource);
-    if pad > 0 {
-        ensure!(val.len().is_multiple_of(4), CspError::InvalidSource);
-        if !body.iter().any(|&b| b == b'-' || b == b'_') {
-            ensure!(b64_pad_len(val) == Some(pad) && b64_trailing_bits_ok(val, pad), CspError::InvalidSource);
-        }
-    }
+    ensure!(base64::is_valid_csp_token(val), CspError::InvalidSource);
     Ok(())
 }
 

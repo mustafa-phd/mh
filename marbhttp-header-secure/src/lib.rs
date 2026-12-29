@@ -37,6 +37,8 @@ pub mod altsvc;
 mod arena;
 pub mod auth;
 #[doc(hidden)]
+pub mod base64;
+#[doc(hidden)]
 pub mod binary_http;
 pub mod browser_sec;
 mod codec;
@@ -982,6 +984,25 @@ pub fn is_tchar_byte(b: u8) -> bool {
 pub fn hex_nibble(b: u8) -> u8 {
     HEX_LUT_STATIC[b as usize]
 }
+#[inline(always)]
+pub(crate) const fn lower_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    }
+}
+#[inline(always)]
+pub(crate) const fn lower_hex_byte(hi: u8, lo: u8) -> Option<u8> {
+    match (lower_hex_nibble(hi), lower_hex_nibble(lo)) {
+        (Some(h), Some(l)) => Some((h << 4) | l),
+        _ => None,
+    }
+}
+#[inline(always)]
+pub(crate) fn skip_ows_comma(s: &[u8], i: usize) -> usize {
+    skip_ows_sep(s, i, b',')
+}
 pub(crate) const CF_PCHAR_MASK: u16 = 0x0003;
 pub(crate) const CF_AUTH_TCHAR: u16 = 1 << 2;
 pub(crate) const CF_URI_UNRES: u16 = 1 << 3;
@@ -1568,7 +1589,7 @@ fn max_sub20_16(mut a: [u8; 16], c: &[u8; 16]) -> [u8; 16] {
     }
     a
 }
-#[inline(always)]
+#[inline]
 pub(crate) fn is_all_vchar_sp_ge32(value: &[u8]) -> bool {
     let l = value.len();
     #[cfg(target_feature = "avx2")]
