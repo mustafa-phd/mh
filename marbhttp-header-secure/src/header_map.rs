@@ -912,46 +912,65 @@ impl HeaderMap {
         }
     }
     #[inline]
-    fn unlink_from_chain(entries: &mut [Slot], chain: &mut (u32, u32), cur: u32, next_same: u32) -> bool {
-        if chain.0 == cur {
-            if next_same == SLOT_NONE {
-                *chain = (SLOT_NONE, SLOT_NONE);
-                return true;
-            }
-            chain.0 = next_same;
-            entries[next_same as usize].set_head(true);
-            return false;
-        }
-        let mut p = chain.0;
-        while p != SLOT_NONE {
-            let np = entries[p as usize].next_same();
-            if np == cur {
-                entries[p as usize].set_next_same(next_same);
-                if chain.1 == cur {
-                    chain.1 = p;
+    fn prune_chain(entries: &mut [Slot], free_head: &mut u32, order_head: u32, chain: &mut (u32, u32)) -> bool {
+        let (mut new_head, mut new_tail, mut cur) = (SLOT_NONE, SLOT_NONE, chain.0);
+        while cur != SLOT_NONE {
+            let next = entries[cur as usize].next_same();
+            if entries[cur as usize].order != IntrusiveLink::EMPTY || cur == order_head {
+                if new_head == SLOT_NONE {
+                    new_head = cur;
+                    entries[cur as usize].set_head(true);
+                } else {
+                    entries[cur as usize].set_head(false);
+                    entries[new_tail as usize].set_next_same(cur);
                 }
-                break;
+                new_tail = cur;
+            } else {
+                entries[cur as usize].next_same = *free_head;
+                *free_head = cur;
             }
-            p = np;
+            cur = next;
         }
-        false
+        if new_tail != SLOT_NONE {
+            entries[new_tail as usize].set_next_same(SLOT_NONE);
+            *chain = (new_head, new_tail);
+            false
+        } else {
+            *chain = (SLOT_NONE, SLOT_NONE);
+            true
+        }
     }
     #[inline]
-    fn unlink_single_from_tables(&mut self, cur: u32, e: Slot) {
-        let (next_same, ki) = (e.next_same(), e.known_id() as usize);
-        if ki < KnownHeader::COUNT {
-            let became_empty = self.known.as_mut().is_some_and(|known| Self::unlink_from_chain(&mut self.entries, &mut known[ki], cur, next_same));
-            if became_empty {
-                self.known_clear(ki);
-                if ki < 7 {
-                    self.sec_mask &= !(1u8 << ki);
+    fn rebuild_chains_after_retain(&mut self) {
+        let order_head = self.order.head().unwrap_or(ORDER_NONE);
+        if let Some(known) = self.known.as_deref_mut() {
+            for word_idx in 0..2 {
+                let mut bits = self.known_mask[word_idx];
+                while bits != 0 {
+                    let tz = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let ki = (word_idx << 6) | tz;
+                    if Self::prune_chain(&mut self.entries, &mut self.free_head, order_head, &mut known[ki]) {
+                        self.known_mask[word_idx] &= !(1u64 << tz);
+                        if ki < 7 {
+                            self.sec_mask &= !(1u8 << ki);
+                        }
+                    }
                 }
             }
-        } else if let Some(slot) = self.find_custom_slot(e.name.as_slice(&self.buf))
-            && Self::unlink_from_chain(&mut self.entries, &mut self.custom_chains[slot], cur, next_same)
-        {
-            let chains = &mut self.custom_chains;
-            self.custom_table.delete_at(slot, |dst, src| chains[dst] = chains[src]);
+        }
+        let mut i = 0;
+        while i < self.custom_table.keys.len() && self.custom_table.len > 0 {
+            if self.custom_table.keys[i] == INTMAP_EMPTY {
+                i += 1;
+                continue;
+            }
+            if Self::prune_chain(&mut self.entries, &mut self.free_head, order_head, &mut self.custom_chains[i]) {
+                let chains = &mut self.custom_chains;
+                self.custom_table.delete_at(i, |dst, src| chains[dst] = chains[src]);
+            } else {
+                i += 1;
+            }
         }
     }
     #[doc = "Retains only entries for which `f(name, value)` returns `true`, preserving insertion order."]
@@ -966,9 +985,11 @@ impl HeaderMap {
                     return;
                 }
                 if self.map.len == 0 {
-                    self.map.reset_empty(false);
+                    self.map.reset_empty(true);
                 } else if self.map.should_compact() {
                     self.map.compact();
+                } else {
+                    self.map.rebuild_chains_after_retain();
                 }
             }
         }
@@ -981,8 +1002,11 @@ impl HeaderMap {
             let e = guard.map.entries[cur as usize];
             let next_order = e.order.next;
             if !f(e.name.as_slice(&guard.map.buf), e.value.as_slice(&guard.map.buf)) {
-                guard.map.unlink_single_from_tables(cur, e);
-                guard.map.free_slot(cur, e);
+                guard.map.order.unlink_links(e.order, &mut guard.map.entries, Self::order_link);
+                guard.map.entries[cur as usize].order = IntrusiveLink::EMPTY;
+                guard.map.wire_bytes -= e.name.len as usize + e.value.len as usize + 4;
+                guard.map.len -= 1;
+                guard.map.contiguous = false;
                 guard.any_removed = true;
             }
             cur = next_order;
