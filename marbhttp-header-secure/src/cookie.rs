@@ -385,6 +385,45 @@ impl<'a> SetCookie<'a> {
         ensure!(!self.partitioned || self.secure, CookieError::PartitionedWithoutSecure);
         Ok(())
     }
+    #[inline(always)]
+    fn write_into_slice(&self, ma_slice: &[u8], dst: &mut [u8]) {
+        let mut s = crate::SliceSink::new(dst);
+        let _ = s.try_extend_from_slice(self.name);
+        let _ = s.try_push(b'=');
+        let _ = s.try_extend_from_slice(self.value);
+        if let Some(v) = self.expires {
+            let _ = s.try_extend_from_slice(b"; Expires=");
+            let _ = s.try_extend_from_slice(v);
+        }
+        if !ma_slice.is_empty() {
+            let _ = s.try_extend_from_slice(b"; Max-Age=");
+            let _ = s.try_extend_from_slice(ma_slice);
+        }
+        if let Some(v) = self.domain {
+            let _ = s.try_extend_from_slice(b"; Domain=");
+            let _ = s.try_extend_from_slice(v);
+        }
+        if let Some(v) = self.path {
+            let _ = s.try_extend_from_slice(b"; Path=");
+            let _ = s.try_extend_from_slice(v);
+        }
+        if self.secure {
+            let _ = s.try_extend_from_slice(b"; Secure");
+        }
+        if self.http_only {
+            let _ = s.try_extend_from_slice(b"; HttpOnly");
+        }
+        if let Some(ss) = self.same_site {
+            let _ = s.try_extend_from_slice(match ss {
+                SameSite::Strict => b"; SameSite=Strict",
+                SameSite::Lax => b"; SameSite=Lax",
+                SameSite::None => b"; SameSite=None",
+            });
+        }
+        if self.partitioned {
+            let _ = s.try_extend_from_slice(b"; Partitioned");
+        }
+    }
     #[inline(never)]
     fn write_to_dyn(&self, sink: &mut dyn ByteSink) -> Result<usize, CookieError> {
         ensure!(!self.name.is_empty(), CookieError::EmptyName);
@@ -394,20 +433,45 @@ impl<'a> SetCookie<'a> {
             ensure!(is_valid_av_no_semi(v), CookieError::InvalidAttribute);
         }
         self.validate_security()?;
+        let mut ma_buf = [0u8; 20];
+        let ma_len = if let Some(ma) = self.max_age {
+            let mut ms = crate::SliceSink::new(&mut ma_buf);
+            let _ = write_i64_sink(ma, &mut ms);
+            ms.len()
+        } else {
+            0
+        };
+        let ma_slice = &ma_buf[..ma_len];
+        let ss_slice = self.same_site.map(|ss| match ss {
+            SameSite::Strict => b"; SameSite=Strict".as_slice(),
+            SameSite::Lax => b"; SameSite=Lax",
+            SameSite::None => b"; SameSite=None",
+        });
+        let total = self.name.len()
+            + 1
+            + self.value.len()
+            + self.expires.map_or(0, |v| 10 + v.len())
+            + if ma_len > 0 { 10 + ma_len } else { 0 }
+            + self.domain.map_or(0, |v| 9 + v.len())
+            + self.path.map_or(0, |v| 7 + v.len())
+            + if self.secure { 8 } else { 0 }
+            + if self.http_only { 10 } else { 0 }
+            + ss_slice.map_or(0, <[u8]>::len)
+            + if self.partitioned { 13 } else { 0 };
+        if !sink.claim_is_zero_fill()
+            && let Some(dst) = sink.try_claim_slice(total)
+        {
+            self.write_into_slice(ma_slice, dst);
+            return Ok(total);
+        }
+        if total <= 512 {
+            let mut buf = [0u8; 512];
+            self.write_into_slice(ma_slice, &mut buf[..total]);
+            sink.try_extend_from_slice(&buf[..total])?;
+            return Ok(total);
+        }
         if sink.is_unbounded() {
-            sink.reserve(
-                self.name.len()
-                    + 1
-                    + self.value.len()
-                    + self.expires.map_or(0, |v| 10 + v.len())
-                    + if self.max_age.is_some() { 22 } else { 0 }
-                    + self.domain.map_or(0, |v| 9 + v.len())
-                    + self.path.map_or(0, |v| 7 + v.len())
-                    + if self.secure { 8 } else { 0 }
-                    + if self.http_only { 10 } else { 0 }
-                    + if self.same_site.is_some() { 17 } else { 0 }
-                    + if self.partitioned { 13 } else { 0 },
-            );
+            sink.reserve(total);
         }
         write_atomic(sink, |s| {
             s.try_extend_from_slice(self.name)?;
@@ -417,9 +481,9 @@ impl<'a> SetCookie<'a> {
                 s.try_extend_from_slice(b"; Expires=")?;
                 s.try_extend_from_slice(v)?;
             }
-            if let Some(ma) = self.max_age {
+            if !ma_slice.is_empty() {
                 s.try_extend_from_slice(b"; Max-Age=")?;
-                write_i64_sink(ma, s)?;
+                s.try_extend_from_slice(ma_slice)?;
             }
             if let Some(v) = self.domain {
                 s.try_extend_from_slice(b"; Domain=")?;

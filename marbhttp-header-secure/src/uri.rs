@@ -370,7 +370,8 @@ fn parse_ipv6_slow(v: &[u8], start: usize) -> Option<usize> {
 fn parse_bracketed_ipv6_end(v: &[u8], start: usize) -> Option<usize> {
     (start + 3 < v.len()).then(|| scan_ipv6_fast(v, start + 1).or_else(|| parse_ipv6_slow(v, start))).flatten()
 }
-#[inline]
+#[cold]
+#[inline(never)]
 fn parse_ipv6_authority(v: &[u8]) -> Option<(usize, Option<u16>, HostKind)> {
     let after = parse_bracketed_ipv6_end(v, 0)? + 1;
     let port = if after == v.len() {
@@ -387,7 +388,8 @@ fn parse_ipv6_authority(v: &[u8]) -> Option<(usize, Option<u16>, HostKind)> {
 fn host_fast_long(s: &[u8]) -> bool {
     let (sl, mut i, mut ph, mut ls, mut pe) = (s.len(), 0usize, 0u16, 0usize, 0usize);
     loop {
-        let (c, dots) = (chunk16(s, i), byte_mask_16(chunk16(s, i), b'.'));
+        let c = chunk16(s, i);
+        let dots = byte_mask_16(c, b'.');
         if u128::from_ne_bytes(bad_host(c)) != 0 || ((dots & (dots >> 1)) | (ph & (dots & 1))) != 0 {
             return false;
         }
@@ -471,20 +473,36 @@ fn host_fast_ok(v: &[u8]) -> bool {
 #[doc(hidden)]
 #[inline]
 pub fn _split_digit_end_port(value: &[u8]) -> Option<(&[u8], Option<u16>)> {
-    let (mut i, b) = (value.len() - 1, value.len().saturating_sub(6));
-    let (mut p, mut mul) = ((value[i] - b'0') as u32, 10u32);
+    let len = value.len();
+    if len >= 6 && value[len - 5] == b':' {
+        let d = read_le_u32(value, len - 4).wrapping_sub(0x3030_3030);
+        if ((d | d.wrapping_add(0x0606_0606)) & 0xF0F0_F0F0) == 0 {
+            let p = ((d & 0xff) * 1000 + ((d >> 8) & 0xff) * 100 + ((d >> 16) & 0xff) * 10 + (d >> 24)) as u16;
+            return Some((&value[..len - 5], Some(p)));
+        }
+    }
+    let mut i = len - 1;
+    let b = len.saturating_sub(6);
     while i > b {
         i -= 1;
         let c = value[i];
         if c == b':' {
-            return (i != 0 && p <= 65_535).then_some((&value[..i], Some(p as u16)));
+            if i == 0 {
+                return None;
+            }
+            let tail = &value[i + 1..];
+            let p = match tail.len() {
+                1 => (tail[0] - b'0') as u32,
+                2 => (tail[0] - b'0') as u32 * 10 + (tail[1] - b'0') as u32,
+                3 => (tail[0] - b'0') as u32 * 100 + (tail[1] - b'0') as u32 * 10 + (tail[2] - b'0') as u32,
+                4 => (tail[0] - b'0') as u32 * 1000 + (tail[1] - b'0') as u32 * 100 + (tail[2] - b'0') as u32 * 10 + (tail[3] - b'0') as u32,
+                _ => (tail[0] - b'0') as u32 * 10_000 + (tail[1] - b'0') as u32 * 1000 + (tail[2] - b'0') as u32 * 100 + (tail[3] - b'0') as u32 * 10 + (tail[4] - b'0') as u32,
+            };
+            return (p <= 65_535).then_some((&value[..i], Some(p as u16)));
         }
-        let d = c.wrapping_sub(b'0');
-        if d > 9 {
+        if c.wrapping_sub(b'0') > 9 {
             break;
         }
-        p += (d as u32) * mul;
-        mul *= 10;
     }
     Some((value, None))
 }
@@ -569,7 +587,7 @@ fn split_host_fast(value: &[u8]) -> Result<(&[u8], Option<u16>, bool), bool> {
     }
     Ok((value, None, false))
 }
-#[inline(never)]
+#[inline]
 fn parse_host_parts(value: &[u8]) -> Option<(usize, Option<u16>, HostKind)> {
     match split_host_fast(value) {
         Ok((h, p, true)) => Some((h.len(), p, HostKind::Ipv4)),
@@ -622,7 +640,8 @@ fn pchar_scalar_scan<const FIND_Q: bool>(pq: &[u8], br: bool, mut q: Option<usiz
 #[inline(never)]
 fn pchar_hybrid_scan<const FIND_Q: bool>(pq: &[u8], mut i: usize, br: bool, mut q: Option<usize>) -> Option<Option<usize>> {
     while pq.len() - i >= 16 {
-        let (c, bm) = (chunk16(pq, i), nonzero_mask_16(bad_pchar(chunk16(pq, i))));
+        let c = chunk16(pq, i);
+        let bm = nonzero_mask_16(bad_pchar(c));
         if bm == 0 {
             if FIND_Q && q.is_none() {
                 let qm = byte_mask_16(c, b'?');
@@ -1074,9 +1093,18 @@ fn parse_abs_host_fast(ps: &[u8], a_start: usize) -> Option<(usize, Option<u16>,
     };
     Some((host_len, port, kind, a_end))
 }
-#[doc = "Internal fast path for non-origin HTTP request targets (absolute-form, authority-form, asterisk-form)."]
+#[doc = "Internal fast path for parsing `http://` or `https://` scheme and authority prefix of an absolute-form target."]
 #[doc(hidden)]
 #[inline(always)]
+pub fn _parse_abs_prefix_fast(ps: &[u8]) -> Option<(usize, usize, Option<u16>, HostKind, usize)> {
+    let ss = fast_http_scheme_len(ps)?;
+    let (host_len, port, kind, p) = parse_abs_host_fast(ps, ss + 3)?;
+    Some((ss, host_len, port, kind, p))
+}
+#[doc = "Internal fast path for non-origin HTTP request targets (absolute-form, authority-form, asterisk-form)."]
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
 pub fn _parse_target_non_origin(ps: &[u8], base_off: u32, br: bool) -> Result<ParsedTarget, SecureError> {
     let len = ps.len();
     if let Some(ss) = fast_http_scheme_len(ps) {
