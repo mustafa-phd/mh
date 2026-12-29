@@ -774,30 +774,13 @@ fn check_outbound_trailer_dual(count: usize, total_bytes: usize, name: &[u8], va
             || (has_us && (matches_obfuscated(name, OBF_TRAILER) || lim.strict_no_underscores)),
         EncodeError::ForbiddenTrailer
     );
-    match allow {
-        [None, None] => {
-            bail_if!(is_forbidden_trailer_fast(name), EncodeError::ForbiddenTrailer);
-            Ok(())
-        }
-        [Some(a), None] | [None, Some(a)] => {
-            if has_us || !a.has_known() {
-                bail_if!(is_forbidden_trailer_fast(name) || !a.contains_custom(name), EncodeError::ForbiddenTrailer);
-            } else {
-                let known = classify_known_header(name);
-                bail_if!(is_forbidden_classified(name, known) || !a.contains_classified(name, known), EncodeError::ForbiddenTrailer);
-            }
-            Ok(())
-        }
-        [Some(a1), Some(a2)] => {
-            if has_us || (!a1.has_known() && !a2.has_known()) {
-                bail_if!(is_forbidden_trailer_fast(name) || !a1.contains_custom(name) || !a2.contains_custom(name), EncodeError::ForbiddenTrailer);
-            } else {
-                let known = classify_known_header(name);
-                bail_if!(is_forbidden_classified(name, known) || !a1.contains_classified(name, known) || !a2.contains_classified(name, known), EncodeError::ForbiddenTrailer);
-            }
-            Ok(())
-        }
+    if !has_us && allow.iter().flatten().any(|a| a.has_known()) {
+        let known = classify_known_header(name);
+        bail_if!(is_forbidden_classified(name, known) || allow.iter().flatten().any(|a| !a.contains_classified(name, known)), EncodeError::ForbiddenTrailer);
+    } else {
+        bail_if!(is_forbidden_trailer_fast(name) || allow.iter().flatten().any(|a| !a.contains_custom(name)), EncodeError::ForbiddenTrailer);
     }
+    Ok(())
 }
 #[inline]
 fn slice_allowlist_contains(allow: &[&[u8]], name: &[u8]) -> bool {

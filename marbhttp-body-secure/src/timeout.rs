@@ -337,6 +337,31 @@ impl BodyTimeoutGuard {
         self.record_progress_slow(bytes, now)
     }
 
+    #[inline(always)]
+    fn run_guarded<T, E, C: BodyClock>(&mut self, clock: &C, op: impl FnOnce() -> Result<T, E>, bytes_of: impl FnOnce(&T) -> usize, map_timeout: impl Fn(BodyTimeoutError) -> E) -> Result<T, E> {
+        if let Some(err) = self.latched {
+            return Err(map_timeout(err));
+        }
+        if self.config.is_disabled() {
+            let val = op()?;
+            self.bytes_received = self.bytes_received.saturating_add(bytes_of(&val) as u64);
+            return Ok(val);
+        }
+        let pre_now = clock.now();
+        self.check_deadlines(pre_now).map_err(&map_timeout)?;
+        match op() {
+            Ok(val) => {
+                let bytes = bytes_of(&val);
+                self.record_progress_unchecked(bytes, clock.now()).map_err(&map_timeout)?;
+                Ok(val)
+            }
+            Err(e) => {
+                self.record_progress_unchecked(0, clock.now()).map_err(&map_timeout)?;
+                Err(e)
+            }
+        }
+    }
+
     /// Checks total deadline, idle timeout, and minimum throughput at monotonic timestamp `now` without recording new bytes.
     #[inline(always)]
     pub fn check(&mut self, now: Duration) -> Result<(), BodyTimeoutError> {
@@ -462,34 +487,15 @@ where
 
     #[inline]
     fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
-        if let Some(err) = self.guard.latched_error() {
-            return Err(TimeoutBodyError::Timeout(err));
-        }
-        if self.guard.config.is_disabled() {
-            let frame = self.inner.next_frame().map_err(TimeoutBodyError::Body)?;
-            if let Some(BodyFrame::Data(ref data)) = frame {
-                self.guard.bytes_received = self.guard.bytes_received.saturating_add(data.as_ref().len() as u64);
-            }
-            return Ok(frame);
-        }
-        let pre_now = self.clock.now();
-        self.guard.check_deadlines(pre_now)?;
-        match self.inner.next_frame() {
-            Ok(frame) => {
-                let bytes = match frame {
-                    Some(BodyFrame::Data(ref data)) => data.as_ref().len(),
-                    _ => 0,
-                };
-                let post_now = self.clock.now();
-                self.guard.record_progress_unchecked(bytes, post_now)?;
-                Ok(frame)
-            }
-            Err(e) => {
-                let post_now = self.clock.now();
-                self.guard.record_progress_unchecked(0, post_now)?;
-                Err(TimeoutBodyError::Body(e))
-            }
-        }
+        self.guard.run_guarded(
+            &self.clock,
+            || self.inner.next_frame().map_err(TimeoutBodyError::Body),
+            |frame| match frame {
+                Some(BodyFrame::Data(data)) => data.as_ref().len(),
+                _ => 0,
+            },
+            TimeoutBodyError::Timeout,
+        )
     }
 
     #[inline(always)]
@@ -575,28 +581,7 @@ fn timeout_to_io(err: BodyTimeoutError) -> std::io::Error {
 impl<R: std::io::Read, C: BodyClock> std::io::Read for TimeoutReader<R, C> {
     #[inline]
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if let Some(err) = self.guard.latched_error() {
-            return Err(timeout_to_io(err));
-        }
-        if self.guard.config.is_disabled() {
-            let n = self.inner.read(buf)?;
-            self.guard.bytes_received = self.guard.bytes_received.saturating_add(n as u64);
-            return Ok(n);
-        }
-        let pre_now = self.clock.now();
-        self.guard.check_deadlines(pre_now).map_err(timeout_to_io)?;
-        match self.inner.read(buf) {
-            Ok(n) => {
-                let post_now = self.clock.now();
-                self.guard.record_progress_unchecked(n, post_now).map_err(timeout_to_io)?;
-                Ok(n)
-            }
-            Err(e) => {
-                let post_now = self.clock.now();
-                self.guard.record_progress_unchecked(0, post_now).map_err(timeout_to_io)?;
-                Err(e)
-            }
-        }
+        self.guard.run_guarded(&self.clock, || self.inner.read(buf), |&n| n, timeout_to_io)
     }
 }
 
