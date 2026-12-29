@@ -112,6 +112,8 @@ define_h2_config! {
     max_header_list_size: usize = 65_536, with_max_header_list_size(v) = v, "Max decoded header list size in RFC 9113 §6.5.2 bytes.";
     max_concurrent_streams: u32 = 100, with_max_concurrent_streams(v) = v, "Max concurrent active remote streams.";
     max_local_concurrent_streams: u32 = 1_024, with_max_local_concurrent_streams(v) = v, "Local O(1) upper bound on concurrent active locally-initiated outbound streams.";
+    max_local_reset_streams: usize = DEFAULT_MAX_LOCAL_RESET_STREAMS, with_max_local_reset_streams(v) = v, "Max locally reset stream IDs retained in the RFC 9113 §5.1 grace window before FIFO eviction (default `1_024`).";
+    max_settings_entries: usize = DEFAULT_MAX_SETTINGS_ENTRIES, with_max_settings_entries(v) = if v > MAX_SETTINGS_ENTRIES_LIMIT { MAX_SETTINGS_ENTRIES_LIMIT } else { v }, "Max parameters accepted or emitted per `SETTINGS` frame or `h2c` `HTTP2-Settings` header (`0..=4_096`, default `64`).";
     max_continuation_frames: u32 = 8, with_max_continuation_frames(v) = v, "Max `CONTINUATION` frames per header block.";
     max_rst_stream_per_conn: u32 = 100, with_max_rst_stream_per_conn(v) = v, "Max `RST_STREAM` frames or stream errors per connection burst (CVE-2023-44487 / CVE-2025-8671 guard).";
     rst_stream_window_us: u64 = 10_000_000, with_rst_stream_window_us(v) = v, "Token-bucket refill window in microseconds for `max_rst_stream_per_conn` (`0` disables time-based refill).";
@@ -211,10 +213,15 @@ doc_struct! {
 
 pub(super) const MAX_PENDING_PRIORITIES: usize = 64;
 pub(crate) const MAX_PENDING_LOCAL_SETTINGS: usize = 64;
-pub(super) const MAX_LOCAL_RESET_STREAMS: usize = 64;
+pub(super) const DEFAULT_MAX_LOCAL_RESET_STREAMS: usize = 1_024;
+const LOCAL_RESET_INLINE_CAP: usize = 64;
+const LOCAL_RESET_SLOT_CAP: usize = 128;
+const MAX_PEER_RESET_STREAMS: usize = 64;
 const MAX_PENDING_EOF_CAPSULES: usize = 64;
 const MAX_REMOTE_EXTENSION_SETTINGS: usize = 32;
-pub(crate) const MAX_SETTINGS_PARAMS: usize = 64;
+pub(crate) const DEFAULT_MAX_SETTINGS_ENTRIES: usize = 64;
+pub(crate) const MAX_SETTINGS_ENTRIES_LIMIT: usize = 4_096;
+pub(crate) const MAX_LOCAL_SETTINGS_COUNT: usize = 8;
 pub(super) const IDLE_MIN_PING_INTERVAL_US: u64 = 7_200_000_000;
 pub(super) const DEFAULT_PRE_ACK_MAX_CONCURRENT_STREAMS: u32 = 100;
 pub(crate) const DATA_FRAME_OVERHEAD_THRESHOLD: usize = 64;
@@ -307,12 +314,171 @@ impl CapsuleState {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct LocalResetSet {
+    ring: [u32; LOCAL_RESET_INLINE_CAP],
+    slots: [u32; LOCAL_RESET_SLOT_CAP],
+    head: u8,
+    len: u8,
+    overflow: Option<BoundedIdSet>,
+}
+impl LocalResetSet {
+    #[inline]
+    const fn new() -> Self {
+        Self { ring: [0; LOCAL_RESET_INLINE_CAP], slots: [0; LOCAL_RESET_SLOT_CAP], head: 0, len: 0, overflow: None }
+    }
+    #[inline(always)]
+    const fn hash_slot(sid: u32, seed: u64) -> usize {
+        let h = (sid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ seed;
+        ((h ^ (h >> 32)) as usize) & (LOCAL_RESET_SLOT_CAP - 1)
+    }
+    #[inline]
+    fn len(&self) -> usize {
+        match &self.overflow {
+            Some(set) => set.len(),
+            None => self.len as usize,
+        }
+    }
+    #[inline]
+    fn contains(&self, sid: u32, seed: u64) -> bool {
+        if sid == 0 {
+            return false;
+        }
+        if let Some(set) = &self.overflow {
+            return set.contains(sid as u64);
+        }
+        if self.len == 0 {
+            return false;
+        }
+        let mut i = Self::hash_slot(sid, seed);
+        loop {
+            let v = self.slots[i];
+            if v == sid {
+                return true;
+            }
+            if v == 0 {
+                return false;
+            }
+            i = (i + 1) & (LOCAL_RESET_SLOT_CAP - 1);
+        }
+    }
+    #[inline]
+    fn insert_slot(&mut self, sid: u32, seed: u64) {
+        let mut i = Self::hash_slot(sid, seed);
+        while self.slots[i] != 0 {
+            i = (i + 1) & (LOCAL_RESET_SLOT_CAP - 1);
+        }
+        self.slots[i] = sid;
+    }
+    #[inline]
+    fn remove_slot(&mut self, sid: u32, seed: u64) {
+        const MASK: usize = LOCAL_RESET_SLOT_CAP - 1;
+        let mut i = Self::hash_slot(sid, seed);
+        loop {
+            let v = self.slots[i];
+            if v == 0 {
+                return;
+            }
+            if v == sid {
+                break;
+            }
+            i = (i + 1) & MASK;
+        }
+        let mut hole = i;
+        loop {
+            i = (i + 1) & MASK;
+            let v = self.slots[i];
+            if v == 0 {
+                self.slots[hole] = 0;
+                return;
+            }
+            let ideal = Self::hash_slot(v, seed);
+            if (hole.wrapping_sub(ideal) & MASK) < (i.wrapping_sub(ideal) & MASK) {
+                self.slots[hole] = v;
+                hole = i;
+            }
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn promote_and_insert(&mut self, sid: u32, cap: usize, seed: u64) {
+        let mut set = if seed != 0 { BoundedIdSet::with_seed(seed) } else { BoundedIdSet::new() };
+        let head = self.head as usize;
+        for off in 0..self.len as usize {
+            let old = self.ring[(head + off) & (LOCAL_RESET_INLINE_CAP - 1)];
+            set.insert(old as u64, cap);
+        }
+        set.insert(sid as u64, cap);
+        self.overflow = Some(set);
+    }
+    #[inline]
+    fn insert(&mut self, sid: u32, cap: usize, seed: u64) {
+        if sid == 0 || cap == 0 {
+            return;
+        }
+        if let Some(set) = &mut self.overflow {
+            set.insert(sid as u64, cap);
+            return;
+        }
+        if self.contains(sid, seed) {
+            return;
+        }
+        let cur = self.len as usize;
+        if cur < cap && cur < LOCAL_RESET_INLINE_CAP {
+            let pos = ((self.head as usize) + cur) & (LOCAL_RESET_INLINE_CAP - 1);
+            self.ring[pos] = sid;
+            self.len += 1;
+            self.insert_slot(sid, seed);
+        } else if cur >= cap {
+            let head = self.head as usize;
+            let old = self.ring[head];
+            self.remove_slot(old, seed);
+            let tail = (head + cur) & (LOCAL_RESET_INLINE_CAP - 1);
+            self.ring[tail] = sid;
+            self.head = ((head + 1) & (LOCAL_RESET_INLINE_CAP - 1)) as u8;
+            self.insert_slot(sid, seed);
+        } else {
+            self.promote_and_insert(sid, cap, seed);
+        }
+    }
+    #[inline]
+    fn prune(&mut self, max_stream_id: u32, seed: u64) {
+        if let Some(set) = &mut self.overflow {
+            set.retain(|id| id > max_stream_id as u64);
+            return;
+        }
+        if self.len == 0 {
+            return;
+        }
+        let (head, cur) = (self.head as usize, self.len as usize);
+        let mut kept = [0u32; LOCAL_RESET_INLINE_CAP];
+        let mut n = 0usize;
+        for off in 0..cur {
+            let sid = self.ring[(head + off) & (LOCAL_RESET_INLINE_CAP - 1)];
+            if sid > max_stream_id {
+                kept[n] = sid;
+                n += 1;
+            }
+        }
+        if n == cur {
+            return;
+        }
+        self.slots.fill(0);
+        self.ring[..n].copy_from_slice(&kept[..n]);
+        self.head = 0;
+        self.len = n as u8;
+        for &sid in &kept[..n] {
+            self.insert_slot(sid, seed);
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ColdQueues {
     pub(super) pending_priorities: IntMap<StreamPriority>,
     pub(crate) stream_recv_windows: IntMap<StreamRecvWindow>,
     pub(crate) pending_local_settings: VecDeque<PendingLocalSettings>,
-    pub(super) local_reset_streams: BoundedIdSet,
+    pub(super) local_reset_streams: Option<Box<LocalResetSet>>,
     pub(super) peer_reset_streams: BoundedIdSet,
     pub(super) goaway_aborted_streams: Vec<u32>,
     pub(super) outbound_pending_min: Option<u32>,
@@ -341,14 +507,7 @@ impl ColdQueues {
         if seed == 0 {
             return Self::default();
         }
-        Self {
-            pending_priorities: IntMap::with_seed(seed),
-            stream_recv_windows: IntMap::with_seed(seed),
-            local_reset_streams: BoundedIdSet::with_seed(seed),
-            peer_reset_streams: BoundedIdSet::with_seed(seed),
-            hash_seed: seed,
-            ..Self::default()
-        }
+        Self { pending_priorities: IntMap::with_seed(seed), stream_recv_windows: IntMap::with_seed(seed), local_reset_streams: None, peer_reset_streams: BoundedIdSet::with_seed(seed), hash_seed: seed, ..Self::default() }
     }
     #[inline]
     pub(crate) fn timers_mut(&mut self) -> &mut TimerState {
@@ -561,7 +720,7 @@ pub struct H2Connection {
     pub(crate) local_goaway_last_stream_id: u32,
     pub(super) remote_goaway_last_stream_id: u32,
     pub(crate) rst_stream_count: u32,
-    pub(super) last_stream_error: Option<StreamErrorContext>,
+    pub(super) last_stream_error: Option<(u32, H2Error)>,
 }
 const _: () = assert!(core::mem::size_of::<H2Connection>() <= 896);
 impl_default!(H2Connection => Self::new(H2Config::new()));
@@ -698,6 +857,7 @@ impl H2Connection {
     pub(crate) fn normalize_config_in_place(config: &mut H2Config) -> (usize, u16) {
         (
             config.max_frame_size,
+            config.max_settings_entries,
             config.initial_window_size,
             config.initial_connection_window_size,
             config.window_update_threshold,
@@ -706,6 +866,7 @@ impl H2Connection {
             config.outbound_padding,
         ) = (
             config.max_frame_size.clamp(MIN_MAX_FRAME_SIZE, MAX_MAX_FRAME_SIZE),
+            config.max_settings_entries.min(MAX_SETTINGS_ENTRIES_LIMIT),
             config.initial_window_size.min(MAX_WINDOW_SIZE),
             config.initial_connection_window_size.clamp(DEFAULT_INITIAL_WINDOW_SIZE, MAX_WINDOW_SIZE),
             config.window_update_threshold.min(MAX_WINDOW_SIZE),
@@ -837,7 +998,7 @@ impl H2Connection {
     /// Consumes and returns the most recent stream-level [`StreamErrorContext`], if any.
     #[inline]
     pub fn take_last_stream_error(&mut self) -> Option<StreamErrorContext> {
-        self.last_stream_error.take()
+        self.last_stream_error.take().map(|(stream_id, error)| StreamErrorContext { stream_id, error_code: error.error_code(), error })
     }
     /// Updates the RFC 9218 [`StreamPriority`] of an active stream, returning `true` if active.
     #[inline]
@@ -1033,16 +1194,35 @@ impl H2Connection {
     #[cold]
     #[inline(never)]
     pub(super) fn record_local_reset(&mut self, sid: u32) {
-        self.cold_mut().local_reset_streams.insert(sid as u64, MAX_LOCAL_RESET_STREAMS);
+        let cap = self.config.max_local_reset_streams;
+        if sid == 0 || cap == 0 {
+            return;
+        }
+        let seed = self.streams.hash_seed();
+        self.cold_mut().local_reset_streams.get_or_insert_with(|| Box::new(LocalResetSet::new())).insert(sid, cap, seed);
     }
     #[cold]
     #[inline(never)]
     pub(super) fn record_peer_reset(&mut self, sid: u32) {
-        self.cold_mut().peer_reset_streams.insert(sid as u64, MAX_LOCAL_RESET_STREAMS);
+        self.cold_mut().peer_reset_streams.insert(sid as u64, MAX_PEER_RESET_STREAMS);
     }
     #[inline]
     pub(super) fn is_locally_reset(&self, sid: u32) -> bool {
-        self.cold.as_deref().is_some_and(|c| c.local_reset_streams.contains(sid as u64))
+        let seed = self.streams.hash_seed();
+        self.cold.as_deref().and_then(|c| c.local_reset_streams.as_deref()).is_some_and(|s| s.contains(sid, seed))
+    }
+    /// Returns the number of locally reset stream IDs currently retained in the grace window.
+    #[inline]
+    pub fn local_reset_stream_count(&self) -> usize {
+        self.cold.as_deref().and_then(|c| c.local_reset_streams.as_deref()).map_or(0, LocalResetSet::len)
+    }
+    /// Prunes locally reset stream IDs `<= max_stream_id` from the grace window (e.g. after a peer `PING ACK` or `GOAWAY` confirms no earlier frames remain in flight).
+    #[inline]
+    pub fn prune_local_reset_streams(&mut self, max_stream_id: u32) {
+        let seed = self.streams.hash_seed();
+        if let Some(s) = self.cold.as_deref_mut().and_then(|c| c.local_reset_streams.as_deref_mut()) {
+            s.prune(max_stream_id, seed);
+        }
     }
     #[inline]
     pub(super) fn closed_stream_error(&self, sid: u32) -> Option<H2Error> {
@@ -1083,7 +1263,7 @@ impl H2Connection {
         #[inline] const last_data_flow_len(&self) -> u32 => self.last_data_flow_len, "Returns the total flow-controlled byte length (including padding) of the most recent `DATA` frame.";
         #[inline] const last_consumed_frame_len(&self) -> usize => self.last_consumed_frame_len as usize, "Returns the wire byte length of the frame processed by the most recent [`Self::feed_frame`] call.";
         #[inline] const rst_stream_count(&self) -> u32 => self.rst_stream_count, "Returns the total number of `RST_STREAM` frames and peer-induced stream errors observed.";
-        #[inline] const last_stream_error(&self) -> Option<StreamErrorContext> => self.last_stream_error, "Returns the [`StreamErrorContext`] of the most recent stream-level error, if any.";
+        #[inline] const last_stream_error(&self) -> Option<StreamErrorContext> => match self.last_stream_error { Some((stream_id, error)) => Some(StreamErrorContext { stream_id, error_code: error.error_code(), error }), None => None }, "Returns the [`StreamErrorContext`] of the most recent stream-level error, if any.";
         #[inline] pending_settings_acks(&self) -> u32 => self.cold.as_ref().map_or(0, |c| c.pending_local_settings.len() as u32), "Returns the number of unacknowledged local `SETTINGS` frames in flight.";
         #[inline] const local_enable_push(&self) -> bool => self.config.enable_push, "Returns whether RFC 9113 §8.4 HTTP/2 Server Push is enabled locally.";
         #[inline] const local_enable_connect_protocol(&self) -> bool => self.config.enable_connect_protocol, "Returns whether RFC 8441 `SETTINGS_ENABLE_CONNECT_PROTOCOL` is enabled locally.";
@@ -1127,7 +1307,7 @@ impl H2Connection {
     #[cold]
     #[inline(never)]
     pub(super) fn record_stream_error(&mut self, stream_id: u32, err: H2Error) -> H2Error {
-        self.last_stream_error = Some(StreamErrorContext { stream_id, error_code: err.error_code(), error: err });
+        self.last_stream_error = Some((stream_id, err));
         if stream_id != 0 && !matches!(err, H2Error::StreamClosed | H2Error::RefusedStream | H2Error::MaxConcurrentStreamsExceeded) {
             self.record_peer_reset(stream_id);
         }
@@ -1269,7 +1449,7 @@ impl H2Connection {
     fn finish_h2c_upgrade_prechecked(&mut self, raw: &[u8], pre: H2cPreLine) -> Result<(H2RequestHead, usize), H2Error> {
         let eff_enc_hts = self.config.encoder_header_table_size.unwrap_or(self.config.header_table_size);
         let parsed = parse_h2c_upgrade_into_scratch(raw, &self.config, self.hpack.hash_seed(), &mut self.scratch, pre)?;
-        let st = decode_h2c_settings_state(parsed.settings_raw, self.active_max_frame_size, eff_enc_hts, |id, val| self.record_remote_ext_setting_cold(id, val))?;
+        let st = decode_h2c_settings_state(parsed.settings_raw, self.active_max_frame_size, self.config.max_settings_entries, eff_enc_hts, |id, val| self.record_remote_ext_setting_cold(id, val))?;
         self.last_remote_stream_id = 1;
         let iws = st.iws;
         self.commit_remote_settings(st);

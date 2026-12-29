@@ -17,7 +17,7 @@
 //! ```
 
 use crate::{
-    conn::{collect_local_settings, H2Config, H2Connection, H2Role, RemoteSettingsState, MAX_SETTINGS_PARAMS},
+    conn::{collect_local_settings, H2Config, H2Connection, H2Role, RemoteSettingsState, MAX_LOCAL_SETTINGS_COUNT},
     error::H2Error,
     frame::{Setting, SettingId, StreamPriority, CLIENT_PREFACE, MAX_MAX_FRAME_SIZE},
     hpack::{HeaderBlockScratch, HPACK_ENTRY_OVERHEAD},
@@ -200,8 +200,9 @@ pub fn encode_config_http2_settings<S: ByteSink + ?Sized>(config: &H2Config, out
 #[inline(never)]
 fn encode_config_http2_settings_dyn(config: &H2Config, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
     let (norm, _, _) = H2Connection::normalize_config(config.with_role(H2Role::Client));
-    let mut settings = [Setting { id: SettingId::HeaderTableSize, value: 0 }; MAX_SETTINGS_PARAMS];
+    let mut settings = [Setting { id: SettingId::HeaderTableSize, value: 0 }; MAX_LOCAL_SETTINGS_COUNT];
     let n = collect_local_settings(&norm, &mut settings);
+    ensure!(n <= norm.max_settings_entries, H2Error::ControlFrameLimitExceeded);
     encode_http2_settings_dyn(&settings[..n], out)
 }
 #[inline(always)]
@@ -260,9 +261,9 @@ pub fn decode_http2_settings(input: &[u8], max_frame_size: u32, out: &mut Vec<u8
     decode_http2_settings_into(input, max_frame_size, out).map(|_| ())
 }
 #[inline(always)]
-pub(crate) fn decode_h2c_settings_state(input: &[u8], max_frame_size: u32, eff_enc_hts: usize, mut on_ext: impl FnMut(u16, u32)) -> Result<RemoteSettingsState, H2Error> {
+pub(crate) fn decode_h2c_settings_state(input: &[u8], max_frame_size: u32, max_settings_entries: usize, eff_enc_hts: usize, mut on_ext: impl FnMut(u16, u32)) -> Result<RemoteSettingsState, H2Error> {
     let mut st = RemoteSettingsState::default_initial();
-    for_each_http2_setting(input, max_frame_size, MAX_H2C_SETTINGS_BYTES, |s, _| {
+    for_each_http2_setting(input, max_frame_size, max_settings_entries.saturating_mul(6), |s, _| {
         if let SettingId::Unknown(id) = s.id {
             on_ext(id, s.value);
             Ok(())
