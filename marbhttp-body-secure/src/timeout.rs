@@ -105,6 +105,23 @@ impl BodyTimeoutConfig {
 
 const UNINIT_SUBSEC: u32 = u32::MAX;
 
+#[inline(always)]
+const fn sub_ts(now_s: u64, now_ns: u32, start_s: u64, start_ns: u32) -> (u64, u32) {
+    if now_s < start_s || (now_s == start_s && now_ns <= start_ns) {
+        (0, 0)
+    } else if now_ns >= start_ns {
+        (now_s - start_s, now_ns - start_ns)
+    } else {
+        (now_s - start_s - 1, now_ns + 1_000_000_000 - start_ns)
+    }
+}
+
+#[inline(always)]
+const fn exceeds_duration(elapsed_s: u64, elapsed_ns: u32, limit: Duration) -> bool {
+    let ls = limit.as_secs();
+    elapsed_s > ls || (elapsed_s == ls && elapsed_ns > limit.subsec_nanos())
+}
+
 /// Stateful, zero-allocation guard enforcing [`BodyTimeoutConfig`] against slow-body and trickle-read attacks.
 ///
 /// Once a timeout or throughput violation triggers, the error is latched so subsequent calls immediately return
@@ -118,6 +135,7 @@ pub struct BodyTimeoutGuard {
     started_subsec_ns: u32,
     last_progress_subsec_ns: u32,
     latched: Option<BodyTimeoutError>,
+    need_pre_check: bool,
 }
 
 const _: () = assert!(core::mem::size_of::<BodyTimeoutGuard>() <= 96);
@@ -126,7 +144,7 @@ impl BodyTimeoutGuard {
     /// Creates a new timeout guard enforcing `config`.
     #[inline(always)]
     pub const fn new(config: BodyTimeoutConfig) -> Self {
-        Self { config, started_secs: 0, last_progress_secs: 0, bytes_received: 0, started_subsec_ns: UNINIT_SUBSEC, last_progress_subsec_ns: UNINIT_SUBSEC, latched: None }
+        Self { config, started_secs: 0, last_progress_secs: 0, bytes_received: 0, started_subsec_ns: UNINIT_SUBSEC, last_progress_subsec_ns: UNINIT_SUBSEC, latched: None, need_pre_check: true }
     }
 
     /// Returns a copy of the guard's [`BodyTimeoutConfig`].
@@ -162,9 +180,10 @@ impl BodyTimeoutGuard {
 
     #[cold]
     #[inline(never)]
-    fn check_throughput_u128(&mut self, total_elapsed: Duration) -> Result<(), BodyTimeoutError> {
+    fn check_throughput_u128(&mut self, elapsed_s: u64, elapsed_ns: u32) -> Result<(), BodyTimeoutError> {
         let received_ns = u128::from(self.bytes_received).saturating_mul(1_000_000_000);
-        let required_ns = u128::from(self.config.min_bytes_per_sec).saturating_mul(total_elapsed.as_nanos());
+        let elapsed_total_ns = u128::from(elapsed_s) * 1_000_000_000 + u128::from(elapsed_ns);
+        let required_ns = u128::from(self.config.min_bytes_per_sec).saturating_mul(elapsed_total_ns);
         if received_ns < required_ns {
             return self.fail(BodyTimeoutError::ThroughputTooLow);
         }
@@ -172,30 +191,28 @@ impl BodyTimeoutGuard {
     }
 
     #[inline(always)]
-    fn init_at(&mut self, now: Duration) {
-        let (secs, nanos) = (now.as_secs(), now.subsec_nanos());
-        self.started_secs = secs;
-        self.started_subsec_ns = nanos;
-        self.last_progress_secs = secs;
-        self.last_progress_subsec_ns = nanos;
+    fn init_at(&mut self, now_s: u64, now_ns: u32) {
+        self.started_secs = now_s;
+        self.started_subsec_ns = now_ns;
+        self.last_progress_secs = now_s;
+        self.last_progress_subsec_ns = now_ns;
     }
 
     #[inline]
-    fn check_deadlines(&mut self, now: Duration) -> Result<Duration, BodyTimeoutError> {
+    fn check_deadlines(&mut self, now_s: u64, now_ns: u32) -> Result<(u64, u32), BodyTimeoutError> {
         if self.started_subsec_ns == UNINIT_SUBSEC {
-            self.init_at(now);
-            return Ok(Duration::ZERO);
+            self.init_at(now_s, now_ns);
+            return Ok((0, 0));
         }
-        let started = Duration::new(self.started_secs, self.started_subsec_ns);
-        let total_elapsed = now.saturating_sub(started);
+        let total_elapsed = sub_ts(now_s, now_ns, self.started_secs, self.started_subsec_ns);
         if let Some(limit) = self.config.total_deadline
-            && total_elapsed > limit
+            && exceeds_duration(total_elapsed.0, total_elapsed.1, limit)
         {
             self.fail(BodyTimeoutError::TotalDeadlineExceeded)?;
         }
         if let Some(limit) = self.config.idle_timeout {
-            let last = Duration::new(self.last_progress_secs, self.last_progress_subsec_ns);
-            if now.saturating_sub(last) > limit {
+            let idle_elapsed = sub_ts(now_s, now_ns, self.last_progress_secs, self.last_progress_subsec_ns);
+            if exceeds_duration(idle_elapsed.0, idle_elapsed.1, limit) {
                 self.fail(BodyTimeoutError::IdleTimeout)?;
             }
         }
@@ -204,21 +221,28 @@ impl BodyTimeoutGuard {
 
     #[inline]
     fn record_progress_unchecked(&mut self, bytes: usize, now: Duration) -> Result<(), BodyTimeoutError> {
+        let (now_s, now_ns) = (now.as_secs(), now.subsec_nanos());
         if self.started_subsec_ns == UNINIT_SUBSEC {
-            self.init_at(now);
+            self.init_at(now_s, now_ns);
             if bytes > 0 {
                 self.bytes_received = self.bytes_received.saturating_add(bytes as u64);
+                self.need_pre_check = false;
+            } else {
+                self.need_pre_check = true;
             }
             return Ok(());
         }
-        let total_elapsed = self.check_deadlines(now)?;
+        let total_elapsed = self.check_deadlines(now_s, now_ns)?;
         if bytes > 0 {
             self.bytes_received = self.bytes_received.saturating_add(bytes as u64);
-            self.last_progress_secs = now.as_secs();
-            self.last_progress_subsec_ns = now.subsec_nanos();
+            self.last_progress_secs = now_s;
+            self.last_progress_subsec_ns = now_ns;
+            self.need_pre_check = false;
+        } else {
+            self.need_pre_check = true;
         }
-        if self.config.min_bytes_per_sec > 0 && total_elapsed > self.config.throughput_grace {
-            return self.check_throughput_u128(total_elapsed);
+        if self.config.min_bytes_per_sec > 0 && exceeds_duration(total_elapsed.0, total_elapsed.1, self.config.throughput_grace) {
+            return self.check_throughput_u128(total_elapsed.0, total_elapsed.1);
         }
         Ok(())
     }
@@ -233,8 +257,10 @@ impl BodyTimeoutGuard {
             self.bytes_received = self.bytes_received.saturating_add(bytes_of(&val) as u64);
             return Ok(val);
         }
-        let pre_now = clock.now();
-        self.check_deadlines(pre_now).map_err(&map_timeout)?;
+        if self.need_pre_check {
+            let pre_now = clock.now();
+            self.check_deadlines(pre_now.as_secs(), pre_now.subsec_nanos()).map_err(&map_timeout)?;
+        }
         match op() {
             Ok(val) => {
                 let bytes = bytes_of(&val);

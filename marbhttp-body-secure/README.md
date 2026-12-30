@@ -7,13 +7,15 @@ features: `default = ["std"]`, `alloc`, `std`; alloc-free core when both
 `std` and `alloc` features are off; `alloc` enables `BoxBody`, `LocalBoxBody`,
 `SyncBoxBody`, `Collect`, `CollectedBody`, `collect_secure_body_bounded`,
 `collect_multipart_bounded_with_rules`, `MultipartConstraints`, `MultipartBodyBuilder`,
-`MultipartBody`, `BoundedVecSink`, `SecureSseEventDecoder`, and `collect_form_bounded`;
+`MultipartBody`, `BoundedVecSink`, `SecureSseEventDecoder`, `collect_form_bounded`,
+and `SecureDecompressionConfig::decoder_for_encoding`/`body_for_encoding`;
 `std` enables `SecureBodyReader`, `SecureBodyWriter`, `CompactSecureBodyWriter`,
 `BodyStreamReader`, `ReadBody`, `Channel`, `Sender`, `StdMonotonicClock`,
-`SecureMultipartReader`, `SecureMultipartField`, `SecureMultipartWriter`,
-`RandomBoundaryEncoder`, `SecureFormReader`, `SecureFormWriter`, `SecureSseReader`,
-`SecureSseWriter`, `SecureNdjsonWriter`, and `SecureDecompressionConfig::gzip_reader`/
-`zlib_reader`/`deflate_reader`).
+`TimeoutReader`, `SecureMultipartReader`, `SecureMultipartField`,
+`SecureMultipartWriter`, `RandomBoundaryEncoder`, `SecureFormReader`,
+`SecureFormWriter`, `SecureSseReader`, `SecureSseWriter`, `SecureNdjsonWriter`,
+and `SecureDecompressionConfig::reader_for_encoding`/`gzip_reader`/`zlib_reader`/
+`deflate_reader`/`zstd_reader`/`br_reader`).
 
 ## Quickstart
 
@@ -152,9 +154,14 @@ models).
   - `SecureNdjsonConfig`, `SecureNdjsonEncoder`, and `std` `SecureNdjsonWriter`
     with conservative record/count/stream caps, strict UTF-8, and trailing-LF
     enforcement for NDJSON and RFC 7464 JSON-seq.
-  - `SecureDecompressionConfig` (`wrap`, and `std` `gzip_reader`, `zlib_reader`,
-    `deflate_reader`) enforcing conservative output and expansion-ratio caps
-    around streaming compression codecs.
+  - `SecureDecompressionConfig` (`with_max_output_bytes`, `with_max_expansion_ratio`,
+    `with_ratio_grace_bytes`, `with_max_encoding_depth`, `with_max_zstd_window_bytes`,
+    `with_max_brotli_window_bytes`, `with_limits`, `wrap`, `alloc`
+    `decoder_for_encoding` / `body_for_encoding`, and `std` `reader_for_encoding` /
+    `gzip_reader` / `zlib_reader` / `deflate_reader` / `zstd_reader` / `br_reader`)
+    enforcing conservative output (`8` MiB), expansion-ratio (`50x` after `8` KiB
+    grace), encoding-stack depth (`4`), RFC 8878 Zstandard window (`8` MiB), and
+    RFC 7932 Brotli window (`16` MiB) caps around streaming compression codecs.
 - **Secure outbound encoders, `std::io` adapters, & bounded `alloc` collection**:
   - Compact encoders (recommended for default/hot-path usage, `<= 96B` chunked / `<= 104B` body / `<= 192B` resumable trailers): construct directly from `SecureBodyConfig` (`chunked_encoder`, `body_encoder`, `for_response`, `for_request`, `resumable_trailers`, and `std` `body_writer`) or with a borrowed O(1) `TrailerAllowlist` via `SecureAllowlistEncodePolicy` (`CompactSecureChunkedEncoder`, `CompactSecureBodyEncoder`, `CompactSecureBodyWriter` with `write_body`).
   - Owned-allowlist compatibility encoders: `SecureBodyEncoder` (`BodyEncoder`), `SecureChunkedEncoder` (`ChunkedEncoder`), `SecureEncodePolicy`, and `std`-gated `SecureBodyWriter` (`BodyWriter<W, SecureEncodePolicy>`, supporting `write_body`).
@@ -162,8 +169,8 @@ models).
   - `std`-gated `SecureBodyReader` (`BodyReader<R, SecureBodyConfig, BUF>`), plus `BodyReader` / `BodyWriter` re-exports.
   - `alloc`-gated `CollectedBody`, `collect_secure_body_bounded`, `BoundedVecSink`, and `SecureSseEventDecoder`.
 - **Slow-body / trickle-read timeout guards** (`timeout` module, re-exported at crate root):
-  - `no_std`, zero-allocation `BodyClock`, `BodyTimeoutConfig` (idle timeout, total deadline, minimum throughput with grace period), `BodyTimeoutError`, `BodyTimeoutGuard`, `TimeoutBody`, `TimeoutBodyError`, and `SecureTimeoutConfig` (`SecureBodyConfig::with_timeout`).
-  - `std`-gated `StdMonotonicClock` (`TimeoutBody::with_std_clock`, `SecureTimeoutConfig::wrap_body_std`).
+  - `no_std`, zero-allocation `BodyClock`, `BodyTimeoutConfig` (defaults: `15s` idle timeout, `60s` total deadline, `1024 B/s` minimum throughput after `5s` grace period; plus `BodyTimeoutConfig::disabled()`), `BodyTimeoutError` (`IdleTimeout`, `TotalDeadlineExceeded`, `ThroughputTooLow`), `BodyTimeoutGuard` (`check`, `record_progress`, `bytes_received`, `latched_error`, `reset`), `TimeoutBody`, `TimeoutBodyError`, and `SecureTimeoutConfig` (`SecureBodyConfig::with_timeout`, `guard`, `wrap_body`).
+  - `std`-gated `StdMonotonicClock` (`TimeoutBody::with_std_clock`, `SecureTimeoutConfig::wrap_body_std`) and `TimeoutReader` (`TimeoutReader::new`, `TimeoutReader::with_clock`, `SecureTimeoutConfig::wrap_reader`, `SecureTimeoutConfig::wrap_reader_with_clock`).
 
 ## Defaults (`SecureBodyConfig`)
 
@@ -197,5 +204,6 @@ secure encoders, lazy trailer error at End only, lazy finish truncated,
 multipart (`SecureMultipartReader`/`SecureMultipartWriter`/`MultipartBodyBuilder`),
 form (`SecureFormReader`/`SecureFormWriter`), SSE (`SecureSseReader`/`SecureSseWriter`),
 hardened NDJSON (`SecureNdjsonConfig`/`SecureNdjsonEncoder`/`SecureNdjsonWriter`),
-decompression-bomb guards (`SecureDecompressionConfig`), and slow-body timeout
-guards (`BodyTimeoutGuard`/`TimeoutBody`/`SecureTimeoutConfig`).
+decompression-bomb guards (`SecureDecompressionConfig` including gzip/zlib/deflate/zstd/br
+window and depth bounds), and slow-body timeout guards (`BodyTimeoutGuard`/
+`TimeoutBody`/`TimeoutReader`/`SecureTimeoutConfig`).

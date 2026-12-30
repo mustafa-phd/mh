@@ -8,8 +8,11 @@ and `Body` trait combinators are allocation-free; `alloc` enables `BoxBody`,
 `LocalBoxBody`, `SyncBoxBody`, `Collect`, `CollectedBody`, `collect_body_bounded`,
 `collect_multipart_bounded_with_rules`, `MultipartConstraints`, `MultipartBodyBuilder`,
 `MultipartBody`, `BoundedVecSink`, streaming compression codecs (`DeflateDecoder`,
-`ZlibDecoder`, `GzipDecoder`, `DeflateEncoder`, `ZlibEncoder`, `GzipEncoder`,
-`CompressionLevel`, `CodecBody`), and streaming event/form decoders; `std` enables
+`ZlibDecoder`, `GzipDecoder`, `ZstdDecoder`, `BrotliDecoder`, `DeflateEncoder`,
+`ZlibEncoder`, `GzipEncoder`, `ZstdEncoder`, `BrotliEncoder`, `GzipHeader`,
+`GzipHeaderBuilder`, `ContentEncoding`, `ContentEncodingDecoder`,
+`ContentEncodingEncoder`, `CompressionLevel`, `CodecBody`), and streaming
+event/form decoders; `std` enables
 `BodyReader`, `BodyWriter`, `BodyStreamReader`, `ReadBody`, `Channel`, `Sender`,
 `CodecReader`, `CodecWriter`, `MultipartReader`, `MultipartWriter`,
 `RandomBoundaryEncoder`, `FormReader`, `FormWriter`, `SseReader`, `SseWriter`,
@@ -156,13 +159,30 @@ yields).
     `byteranges_wire_len`.
 - **Streaming compression & decompression codecs** (`codec` module):
   - `no_std` `StreamCodec`, `CodecProgress`, `CodecError`, `IdentityCodec`,
-    `DecompressionGuard` / `DecompressionGuardConfig` / `BoundedDecoder`,
-    `crc32_update`, and `adler32_update`.
-  - `alloc`-gated zero-dependency RFC 1951/1950/1952 streaming decoders
-    (`DeflateDecoder`, `ZlibDecoder`, `GzipDecoder`), streaming encoders
-    (`DeflateEncoder`, `ZlibEncoder`, `GzipEncoder`, `CompressionLevel`),
-    and streaming `Body` adapter (`CodecBody`).
-  - `std`-gated `CodecReader` (`std::io::Read`) and `CodecWriter` (`std::io::Write`).
+    `ContentEncoding`, `DecompressionGuard` / `DecompressionGuardConfig` /
+    `BoundedDecoder`, `DEFAULT_MAX_ENCODING_DEPTH` (`4`),
+    `DEFAULT_MAX_ZSTD_WINDOW_BYTES` (`8` MiB), `DEFAULT_MAX_BROTLI_WINDOW_BYTES`
+    (`16` MiB), `crc32_update`, and `adler32_update`.
+  - `alloc`-gated zero-dependency streaming decoders & encoders:
+    - RFC 1951 / 1950 / 1952: `DeflateDecoder`, `ZlibDecoder`, `GzipDecoder`,
+      `DeflateEncoder`, `ZlibEncoder`, `GzipEncoder`, and `CompressionLevel`.
+    - RFC 1952 gzip header metadata: `GzipHeader` & `GzipHeaderBuilder`
+      (`mtime`, `os`, `extra`, `filename`, `comment`, `xfl`, `fhcrc`),
+      `GzipDecoder::header()` / `with_max_header_bytes`, and
+      `GzipEncoder::with_header` / `try_with_header`.
+    - RFC 8878 Zstandard: `ZstdDecoder` (`with_max_window_bytes`, default
+      `8` MiB) and `ZstdEncoder` (`with_level`, `with_checksum`,
+      `with_content_size`).
+    - RFC 7932 Brotli: `BrotliDecoder` (`with_max_window_bytes`, default
+      `16` MiB) and `BrotliEncoder` (`with_level`).
+    - Stacked `Content-Encoding` dispatch: `parse_content_encoding`,
+      `ContentEncodingDecoder` (enforcing `DEFAULT_MAX_ENCODING_DEPTH`),
+      `ContentEncodingEncoder`, and streaming `Body` adapter `CodecBody`
+      (`from_content_encoding`, `from_content_encoding_with_max_depth`,
+      `encode`, `encode_with_level`).
+  - `std`-gated `CodecReader` (`std::io::Read`, with `encode` /
+    `encode_with_level`) and `CodecWriter` (`std::io::Write`, with
+    `from_encoding` / `from_encoding_with_level`).
 - **Streaming `form` (`application/x-www-form-urlencoded`) codec** (`form` module, re-exported at crate root):
   - Zero-allocation `no_std` WHATWG URL §5 pull decoder (`FormDecoder`, `FormConfig`,
     `FormStep`, `FormError`, `FormStreamDecoder`), slice iterator (`FormIter`), stateless decoders
@@ -207,8 +227,9 @@ untrusted bodies.
 ## Tests
 
 Integration suites live in `tests/body_trait.rs`, `tests/chunked.rs`,
-`tests/competitor_parity.rs`, `tests/multipart.rs`, `tests/sse_form.rs`, and
-`tests/streaming_codecs.rs`, covering: `Body` trait
+`tests/competitor_parity.rs`, `tests/gzip_zstd_brotli.rs`, `tests/multipart.rs`,
+`tests/sse_form.rs`, `tests/streaming_codecs.rs`, and `tests/zstd_conformance.rs`,
+covering: `Body` trait
 combinators (`Empty`, `Full`, `Limited`, `MapFrame`, `MapErr`, `Either`,
 `BoxBody`, `Collect`, `BodyWriter::write_body`), CL exact/short/over-limit,
 CL pull slices, chunked simple/extensions/trailers, in-place chunked decoding,
@@ -219,5 +240,7 @@ split data across buffers, framing from request and response spans, chunk-size
 parity with strict `parse_chunk_size`, multipart (`MultipartReader`/`MultipartWriter`/
 `MultipartBodyBuilder`), form (`FormReader`/`FormWriter`), SSE (`SseReader`/`SseWriter`),
 NDJSON/JSON-seq (`NdjsonReader`/`NdjsonWriter`), and streaming compression codecs
-(`DeflateDecoder`/`ZlibDecoder`/`GzipDecoder`, `DeflateEncoder`/`ZlibEncoder`/`GzipEncoder`,
+(`DeflateDecoder`/`ZlibDecoder`/`GzipDecoder`/`ZstdDecoder`/`BrotliDecoder`,
+`DeflateEncoder`/`ZlibEncoder`/`GzipEncoder`/`ZstdEncoder`/`BrotliEncoder`,
+`GzipHeader`/`GzipHeaderBuilder`, `ContentEncodingDecoder`/`ContentEncodingEncoder`,
 `CodecBody`, `CodecReader`, `CodecWriter`, and `DecompressionGuard`).
