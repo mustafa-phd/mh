@@ -1028,3 +1028,84 @@ fn deflate_deep_huffman_oneshot_64k_streaming_none_and_checksum_boundaries() {
         assert_eq!(codec_all(DeflateDecoder::new(), &streamed).unwrap(), large_text);
     }
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn vec_flush_sink_atomic_rollback_and_failed_flush_no_stale_bytes() {
+    use std::io::{self, Cursor, Write};
+
+    use marbhttp_body::form::{FormConfig, FormEncoder, FormError, FormWriteError, FormWriter};
+    use marbhttp_body::multipart::{MultipartConfig, MultipartDecoder, MultipartError, MultipartReader, MultipartWriteError, MultipartWriter};
+    use marbhttp_body::sse::{SseConfig, SseEncodePolicy, SseEncoder, SseError, SseEvent, SseWriteError, SseWriter};
+
+    #[derive(Clone, Copy)]
+    struct LimitSsePolicy(SseConfig);
+    impl SseEncodePolicy for LimitSsePolicy {
+        fn limits(&self) -> Option<SseConfig> {
+            Some(self.0)
+        }
+    }
+
+    // 1. FormWriter::field crossing >4096 bytes before hitting TotalBytesTooLarge must roll back completely with 0 bytes written.
+    let form_cfg = FormConfig::new().with_max_name_bytes(8192).with_max_value_bytes(8192).with_max_total_bytes(5000);
+    let mut fw = FormWriter::new(Vec::new(), FormEncoder::with_policy(form_cfg));
+    let big_name = vec![b'a'; 4200];
+    let big_val = vec![b'&'; 400]; // raw len 4600 <= 5000, encoded len 4200 + 1 + 1200 = 5401 > 5000
+    assert!(matches!(fw.field(&big_name, &big_val), Err(FormWriteError::Form(FormError::TotalBytesTooLarge))));
+    assert!(fw.into_inner().is_empty());
+
+    // Subsequent valid write on the same FormWriter after rollback must emit only the valid field.
+    let mut fw = FormWriter::new(Vec::new(), FormEncoder::with_policy(form_cfg));
+    assert!(matches!(fw.field(&big_name, &big_val), Err(FormWriteError::Form(FormError::TotalBytesTooLarge))));
+    fw.field(b"ok", b"1").unwrap();
+    assert_eq!(fw.into_inner(), b"ok=1");
+
+    // 2. SseWriter::encode_event crossing >4096 bytes before exceeding max_event_bytes must roll back with 0 bytes written.
+    let mut sw = SseWriter::new(Vec::new(), SseEncoder::with_policy(LimitSsePolicy(SseConfig::new().with_max_event_bytes(5000))));
+    let mut multi_line = Vec::new();
+    for _ in 0..80 {
+        multi_line.extend_from_slice(&[b'x'; 70]);
+        multi_line.push(b'\n');
+    }
+    let bad_ev = SseEvent { event: Some(b"big"), data: &multi_line, id: None, retry: None, comment: None };
+    assert!(matches!(sw.encode_event(&bad_ev), Err(SseWriteError::Sse(SseError::EventTooLarge))));
+    let ok_ev = SseEvent { event: Some(b"ok"), data: b"hi", id: None, retry: None, comment: None };
+    sw.encode_event(&ok_ev).unwrap();
+    assert_eq!(sw.into_inner(), b"event: ok\ndata: hi\n\n");
+
+    // 3. MultipartWriter::start_part crossing >4096 bytes in header 1 before failing on invalid header 2 must write 0 bytes.
+    let mut mw = MultipartWriter::new(Vec::new(), b"rb-bnd").unwrap();
+    let long_hdr = vec![b'h'; 4500];
+    let headers: [(&[u8], &[u8]); 2] = [(b"X-Long", &long_hdr), (b"Bad\r\nHeader", b"val")];
+    assert!(matches!(mw.start_part(headers), Err(MultipartWriteError::Multipart(MultipartError::InvalidField))));
+    mw.write_form_field(b"clean", b"yes").unwrap();
+    let wire = mw.finish().unwrap();
+    let parts = MultipartReader::<_, _, 256>::new(Cursor::new(&wire), MultipartDecoder::new(b"rb-bnd", MultipartConfig::new()).unwrap()).collect_all(1024).unwrap();
+    assert_eq!(parts.len(), 1);
+    assert_eq!((parts[0].name_str(), parts[0].body_str().unwrap()), (Some("clean"), "yes"));
+
+    // 4. Failed flush (io::Error) must clear staged buffer and never resurrect stale bytes on subsequent writes.
+    struct FailOnceWriter {
+        failed: bool,
+        out: Vec<u8>,
+    }
+    impl Write for FailOnceWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if !self.failed {
+                self.failed = true;
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "simulated flush failure"));
+            }
+            self.out.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut sw = SseWriter::new(FailOnceWriter { failed: false, out: Vec::new() }, SseEncoder::new());
+    let stale_payload = vec![b'Z'; 5000];
+    let io_err = sw.comment(&stale_payload).unwrap_err();
+    assert!(matches!(io_err, SseWriteError::Io(ref e) if e.kind() == io::ErrorKind::BrokenPipe));
+    sw.comment(b"fresh").unwrap();
+    assert_eq!(sw.into_inner().out, b": fresh\n");
+}
