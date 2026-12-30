@@ -584,3 +584,38 @@ fn rfc9213_cdn_cache_control_overrides_and_reexport() {
         assert!(!reval.modified && reval.policy.is_storable() && reval.policy.freshness_lifetime() == 900);
     }
 }
+
+#[test]
+fn malformed_request_cache_control_fails_closed() {
+    let resp = resp200(&[(b"Date", DATE_T0), (b"Cache-Control", b"public, max-age=120, stale-if-error=60")]);
+    for bad_cc in [b"=bad".as_slice(), b"no-store, max-age=\"unterminated", b"no-store, =bad"] {
+        let bad_hdrs = [(b"Cache-Control".as_slice(), bad_cc)];
+        let bad_req = get(b"/item", &bad_hdrs);
+        let meta = CachePolicyMeta::evaluate(&bad_req, &resp, CacheOptions::shared(), T0, T0);
+        assert!(!meta.is_storable(), "meta must fail closed on malformed request Cache-Control {bad_cc:?}");
+        #[cfg(feature = "alloc")]
+        {
+            let policy_from_bad = marbhttp_header::cache::CachePolicy::new(&bad_req, &resp, T0);
+            assert!(!policy_from_bad.is_storable());
+
+            // Valid stored policy must not be served without revalidation or on error when incoming request has malformed Cache-Control
+            let good_req = get(b"/item", &[]);
+            let stored = marbhttp_header::cache::CachePolicy::new(&good_req, &resp, T0);
+            assert!(stored.is_storable());
+            assert!(!stored.satisfies_without_revalidation(&bad_req, T0 + 10));
+            assert!(!stored.satisfies_on_error(&bad_req, T0 + 130));
+            // 304 revalidation with malformed request Cache-Control also fails closed
+            let reval = stored.revalidated_policy(&bad_req, &resp304(&[(b"Date", DATE_PLUS_10M), (b"Cache-Control", b"public, max-age=300")]), T0 + 600);
+            assert!(!reval.policy.is_storable());
+
+            // Also verify vary_count == 1 and vary_count > 1 paths in match_request_inner
+            let vary1_resp = resp200(&[(b"Date", DATE_T0), (b"Cache-Control", b"public, max-age=120"), (b"Vary", b"Accept-Encoding")]);
+            let stored_v1 = marbhttp_header::cache::CachePolicy::new(&get(b"/item", &[(b"Accept-Encoding", b"gzip")]), &vary1_resp, T0);
+            assert!(!stored_v1.satisfies_without_revalidation(&get(b"/item", &[(b"Accept-Encoding", b"gzip"), (b"Cache-Control", bad_cc)]), T0 + 10));
+
+            let vary2_resp = resp200(&[(b"Date", DATE_T0), (b"Cache-Control", b"public, max-age=120"), (b"Vary", b"Accept-Encoding, Accept-Language")]);
+            let stored_v2 = marbhttp_header::cache::CachePolicy::new(&get(b"/item", &[(b"Accept-Encoding", b"gzip"), (b"Accept-Language", b"en")]), &vary2_resp, T0);
+            assert!(!stored_v2.satisfies_without_revalidation(&get(b"/item", &[(b"Accept-Encoding", b"gzip"), (b"Accept-Language", b"en"), (b"Cache-Control", bad_cc)]), T0 + 10));
+        }
+    }
+}

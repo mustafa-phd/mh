@@ -205,6 +205,51 @@ mod content_negotiation {
         assert_eq!(lang.negotiate(&langs), Some(b"en-GB".as_slice()));
     }
     #[test]
+    fn media_negotiate_param_tiers_and_parse_once_across_128_offered() {
+        // Test tier boundaries: 4 (inline), 5 (stack-64), 64 (stack-64 full), 65 (heap/batched), 130 (multi-batch/rehash).
+        for nparams in [4usize, 5, 64, 65, 130] {
+            let mut hdr = String::from("application/json");
+            for i in 0..nparams {
+                hdr.push_str(&format!("; p{i}=v{i}"));
+            }
+            // Add a consistent duplicate key to verify dedup across all tiers
+            hdr.push_str("; P0=v0; q=0.9, */*; q=0.1");
+            let acc = parse_accept(hdr.as_bytes()).unwrap();
+
+            // Build 128 offered media types: 127 mismatches (missing last param or wrong value) + 1 match (reversed order + extra param)
+            let mut owned: Vec<Vec<u8>> = Vec::with_capacity(128);
+            for c in 0..128usize {
+                let mut s = String::from("application/json");
+                if c == 117 {
+                    for i in (0..nparams).rev() {
+                        s.push_str(&format!("; P{i}=v{i}"));
+                    }
+                    s.push_str("; extra=ok");
+                } else {
+                    for i in (0..nparams).rev() {
+                        let val = if i == nparams - 1 { format!("wrong{c}") } else { format!("v{i}") };
+                        s.push_str(&format!("; p{i}={val}"));
+                    }
+                }
+                owned.push(s.into_bytes());
+            }
+            let offered: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+            assert_eq!(acc.negotiate(&offered), Some(offered[117]), "nparams={nparams}");
+            assert_eq!(acc.quality(offered[117]), 900, "nparams={nparams}");
+            assert_eq!(acc.quality(offered[0]), 100, "nparams={nparams}");
+
+            // Conflicting duplicate key in Accept range must never match any candidate
+            let mut conflict_hdr = String::from("application/json");
+            for i in 0..nparams {
+                conflict_hdr.push_str(&format!("; p{i}=v{i}"));
+            }
+            conflict_hdr.push_str("; p0=CONFLICT; q=0.9");
+            let conflict_acc = parse_accept(conflict_hdr.as_bytes()).unwrap();
+            assert_eq!(conflict_acc.negotiate(&offered), None, "conflict nparams={nparams}");
+            assert_eq!(conflict_acc.quality(offered[117]), 0, "conflict nparams={nparams}");
+        }
+    }
+    #[test]
     fn accept_and_language_negotiate_over_32_candidates_and_exact_params() {
         let acc = parse_accept(b"text/plain;q=0.2, application/json;v=1;q=0.85, text/html;q=0.7").unwrap();
         let offered: Vec<&[u8]> = (0..40).map(|i| if i == 37 { b"application/json;v=1".as_slice() } else { b"text/plain".as_slice() }).collect();

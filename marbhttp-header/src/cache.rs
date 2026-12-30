@@ -800,6 +800,7 @@ pub fn vary_matches(vary_headers: &[&[u8]], stored_req_headers: &[(&[u8], &[u8])
 struct ScannedRequest<'a> {
     cc: CacheControl,
     saw_cc: bool,
+    invalid_cc: bool,
     pragma_no_cache: bool,
     has_authorization: bool,
     host: Option<&'a [u8]>,
@@ -822,9 +823,10 @@ impl<'a> ScannedRequest<'a> {
             }
             13 => match name[0] | 0x20 {
                 b'c' if parse_cc && crate::simd::eq_ci(name, b"cache-control") => {
-                    if let Ok(parsed) = parse_cache_control(val) {
-                        self.saw_cc = true;
-                        self.cc.merge(parsed);
+                    self.saw_cc = true;
+                    match parse_cache_control(val) {
+                        Ok(parsed) => self.cc.merge(parsed),
+                        Err(_) => self.invalid_cc = true,
                     }
                 }
                 b'a' if !self.has_authorization && crate::simd::eq_ci(name, b"authorization") => {
@@ -1077,7 +1079,7 @@ impl CachePolicyMeta {
     pub fn evaluate(req: &CacheRequest<'_>, resp: &CacheResponse<'_>, options: CacheOptions, request_time: u64, response_time: u64) -> Self {
         let (sreq, sresp) = (scan_request_headers(req.headers), scan_response_headers(resp.headers));
         let (eff_cc, invalid_cc, _) = sresp.effective_cc(options.shared);
-        let storable = !invalid_cc && evaluate_storable(req.method, resp.status, sreq.cc, sreq.has_authorization, eff_cc, sresp.has(SRESP_SAW_EXPIRES), &options);
+        let storable = !sreq.invalid_cc && !invalid_cc && evaluate_storable(req.method, resp.status, sreq.cc, sreq.has_authorization, eff_cc, sresp.has(SRESP_SAW_EXPIRES), &options);
         Self::from_scanned(resp.status, &sreq, &sresp, storable, eval_vary_any(&sresp, resp.headers), options, (request_time, response_time))
     }
 
@@ -1648,7 +1650,7 @@ impl CachePolicy {
     pub fn with_options(req: &CacheRequest<'_>, resp: &CacheResponse<'_>, options: CacheOptions, request_time: u64, response_time: u64) -> Self {
         let (sreq, sresp) = (scan_request_headers(req.headers), scan_response_headers(resp.headers));
         let (eff_cc, invalid_cc, _) = sresp.effective_cc(options.shared);
-        let storable = !invalid_cc && evaluate_storable(req.method, resp.status, sreq.cc, sreq.has_authorization, eff_cc, sresp.has(SRESP_SAW_EXPIRES), &options);
+        let storable = !sreq.invalid_cc && !invalid_cc && evaluate_storable(req.method, resp.status, sreq.cc, sreq.has_authorization, eff_cc, sresp.has(SRESP_SAW_EXPIRES), &options);
         if !storable {
             let meta = CachePolicyMeta::from_scanned(resp.status, &sreq, &sresp, false, eval_vary_any(&sresp, resp.headers), options, (request_time, response_time));
             return Self::non_storable(meta);
@@ -1743,7 +1745,7 @@ impl CachePolicy {
         if vary_count == 0 {
             for &(name, val) in req.headers {
                 sreq.feed(name, val, parse_cc);
-                if reject_no_cache && sreq.cc.no_cache() {
+                if sreq.invalid_cc || (reject_no_cache && sreq.cc.no_cache()) {
                     return None;
                 }
             }
@@ -1756,7 +1758,7 @@ impl CachePolicy {
             let (mut first_i, mut multi) = (usize::MAX, false);
             for (hdr_i, &(name, val)) in req.headers.iter().enumerate() {
                 sreq.feed(name, val, parse_cc);
-                if reject_no_cache && sreq.cc.no_cache() {
+                if sreq.invalid_cc || (reject_no_cache && sreq.cc.no_cache()) {
                     return None;
                 }
                 if crate::simd::eq_ci(name, vname) {
@@ -1796,7 +1798,7 @@ impl CachePolicy {
             };
             for (hdr_i, &(name, val)) in req.headers.iter().enumerate() {
                 sreq.feed(name, val, parse_cc);
-                if reject_no_cache && sreq.cc.no_cache() {
+                if sreq.invalid_cc || (reject_no_cache && sreq.cc.no_cache()) {
                     return None;
                 }
                 if name.is_empty() || (len_mask & (1u64 << name.len().min(63))) == 0 || (first_mask & (1u32 << (name[0] & 31))) == 0 {
@@ -1961,7 +1963,7 @@ impl CachePolicy {
         let (merged_date, merged_last_modified) = (sresp.date.or(self.meta.date), sresp.last_modified.or(self.meta.last_modified));
         let req_has_auth = self.meta.has_flag(META_REQ_HAD_AUTH) || sreq.has_authorization;
         let stored_method = self.method.get(&self.buf);
-        let storable = !invalid_cc && evaluate_storable(stored_method, self.meta.status, sreq.cc, req_has_auth, merged_cc, merged_saw_expires, &self.meta.options);
+        let storable = !sreq.invalid_cc && !invalid_cc && evaluate_storable(stored_method, self.meta.status, sreq.cc, req_has_auth, merged_cc, merged_saw_expires, &self.meta.options);
         let initial_age = compute_initial_age(sresp.date, sresp.age, request_time, response_time);
         let freshness_lifetime =
             calculate_freshness_lifetime(merged_cc, self.meta.status, merged_date, expires_from_parts(merged_expires, merged_expires_invalid), merged_last_modified, response_time, &self.meta.options);
