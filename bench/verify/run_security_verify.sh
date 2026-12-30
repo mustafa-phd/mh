@@ -212,6 +212,10 @@ printf '  [run] cargo test --release -p bench\n'
 cargo test --release -p bench
 record_result "Core" "cargo test --release -p bench" "PASS" "all bench release unit/parity tests passed"
 
+printf '  [run] bash bench/verify/check_bytesink_bloat.sh (ByteSink monomorphization bloat gate)\n'
+bash bench/verify/check_bytesink_bloat.sh
+record_result "Core" "check_bytesink_bloat.sh" "PASS" "ByteSink .text bloat ratio within threshold"
+
 printf '  [run] pure no_std tests (HTTP/1.x split from marbhttp-h2/marbhttp-h3 so alloc does not unify)\n'
 cargo test --no-default-features --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 cargo test --no-default-features --lib --tests -p marbhttp-h2 -p marbhttp-h3
