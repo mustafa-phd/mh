@@ -124,75 +124,45 @@ mod alloc_zstd_tests {
     }
 
     fn frame_raw(payload: &[u8], single_segment: bool, checksum: bool, wd: u8) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(&ZSTD_MAGIC);
         let mut fhd = if checksum { 0x04 } else { 0 };
-        if single_segment {
+        let hdr_extra = if single_segment {
             fhd |= 0x20;
             if payload.len() <= 255 {
-                out.push(fhd);
-                out.push(payload.len() as u8);
+                vec![payload.len() as u8]
             } else if payload.len() <= 65535 + 256 {
                 fhd |= 1 << 6;
-                out.push(fhd);
-                out.extend_from_slice(&((payload.len() - 256) as u16).to_le_bytes());
+                ((payload.len() - 256) as u16).to_le_bytes().to_vec()
             } else {
                 fhd |= 2 << 6;
-                out.push(fhd);
-                out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                (payload.len() as u32).to_le_bytes().to_vec()
             }
         } else {
-            out.push(fhd);
-            out.push(wd);
-        }
-        if payload.is_empty() {
-            push_block_header(&mut out, true, 0, 0);
-        } else {
-            let chunks: Vec<&[u8]> = payload.chunks(1024).collect();
-            for (i, ch) in chunks.iter().enumerate() {
-                push_block_header(&mut out, i + 1 == chunks.len(), 0, ch.len());
-                out.extend_from_slice(ch);
-            }
-        }
-        if checksum {
-            out.extend_from_slice(&xxh64_u32(payload).to_le_bytes());
-        }
-        out
+            vec![wd]
+        };
+        let blocks: Vec<(u8, &[u8])> = if payload.is_empty() { vec![(0, b"")] } else { payload.chunks(1024).map(|ch| (0, ch)).collect() };
+        wrap_blocks(fhd, &hdr_extra, &blocks, checksum.then_some(payload))
     }
 
     fn frame_rle(byte: u8, count: usize, checksum: bool) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(&ZSTD_MAGIC);
-        let fhd = (if checksum { 0x04 } else { 0 }) | (2 << 6);
-        out.push(fhd);
-        out.push(0x38); // window = 128 KiB (exponent 7 -> 2^17)
-        out.extend_from_slice(&(count as u32).to_le_bytes());
+        let mut out = [ZSTD_MAGIC.as_slice(), &[(if checksum { 0x04 } else { 0 }) | (2 << 6), 0x38], &(count as u32).to_le_bytes()].concat();
         let mut rem = count;
-        if rem == 0 {
-            push_block_header(&mut out, true, 1, 0);
+        loop {
+            let take = rem.min(128 * 1024);
+            rem -= take;
+            push_block_header(&mut out, rem == 0, 1, take);
             out.push(byte);
-        } else {
-            while rem > 0 {
-                let take = rem.min(128 * 1024);
-                rem -= take;
-                push_block_header(&mut out, rem == 0, 1, take);
-                out.push(byte);
+            if rem == 0 {
+                break;
             }
         }
         if checksum {
-            let full = vec![byte; count];
-            out.extend_from_slice(&xxh64_u32(&full).to_le_bytes());
+            out.extend_from_slice(&xxh64_u32(&vec![byte; count]).to_le_bytes());
         }
         out
     }
 
     fn skippable_frame(magic_low: u8, payload: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        let magic = 0x184D_2A50u32 | u32::from(magic_low & 0x0F);
-        out.extend_from_slice(&magic.to_le_bytes());
-        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        out.extend_from_slice(payload);
-        out
+        [&(0x184D_2A50u32 | u32::from(magic_low & 0x0F)).to_le_bytes()[..], &(payload.len() as u32).to_le_bytes(), payload].concat()
     }
 
     /// Helper to pack bits into an RFC 8878 reverse bitstream (bits pushed in the exact order the
@@ -342,42 +312,16 @@ mod alloc_zstd_tests {
 
     #[test]
     fn compressed_block_rle_tables_repeat_offsets_and_repeat_tables() {
-        // Block 1: Raw literals "ABCD", 1 sequence with RLE tables:
-        // LL=4 (all 4 literals), OF=2 (offset_val = 4 + 3 = 7 -> actual_offset = 4, rep=[4,1,4]), ML=5 (ml = 8 -> "ABCDABCD")
-        // Output of Block 1: "ABCDABCDABCD" (12 bytes), rep=[4, 1, 4].
-        // Block 2: RLE literals "X" * 3, 2 sequences using Repeat tables (modes = 0xFC: LL=3, OF=3, ML=3)?
-        // Wait: RLE tables have fixed symbols; let's use Predefined tables in Block 2 to test repeat offsets 1, 2, 3!
-        let mut block1 = Vec::new();
-        // Raw literals: size_format=0 (1-byte header), len=4 => (4 << 3) | 0 = 0x20
-        block1.push(0x20);
-        block1.extend_from_slice(b"ABCD");
-        // Sequences: num_seq = 1
-        block1.push(1);
-        // Modes: LL=RLE(1), OF=RLE(1), ML=RLE(1), reserved=0 => (1<<6)|(1<<4)|(1<<2) = 0x54
-        block1.push(0x54);
-        block1.push(4); // LL symbol 4 -> ll=4, 0 extra bits
-        block1.push(2); // OF symbol 2 -> 2 extra bits, offset_val = 4 + extra
-        block1.push(5); // ML symbol 5 -> ml=8, 0 extra bits
-        let mut bw1 = RevBitWriter::new();
-        // RLE tables have accuracy_log=0 (no init bits). Extra bits: OF=3 (2 bits -> 4+3=7 -> actual_offset=4), ML=0 bits, LL=0 bits.
-        bw1.push_bits(3, 2);
-        block1.extend_from_slice(&bw1.finish());
+        // Block 1: Raw literals "ABCD", 1 sequence with RLE tables: LL=4, OF=2 (extra=3 -> offset=4), ML=5 (ml=8) -> "ABCDABCDABCD".
+        let block1 = rle_seq_block(b"ABCD", 4, 2, 3, 5);
 
-        // Block 2: RLE literals ('X' repeated 4 times -> header (4<<3)|1 = 0x21, byte b'X'),
-        // Reuse ALL 3 RLE tables from Block 1 via Repeat mode (0xFC)!
-        // Sequence: ll=4 ("XXXX"), actual_offset=4 (from OF=2, extra=3 -> offset_val=7 -> actual_offset=4), ml=8 -> "XXXXXXXX".
-        // Output of Block 2: "XXXXXXXXXXXX" (12 bytes).
-        let mut block2 = vec![
-            0x21, // RLE literals, len=4
-            b'X', 1,    // num_seq = 1
-            0xFC, // LL=Repeat(3), OF=Repeat(3), ML=Repeat(3)
-        ];
+        // Block 2: RLE literals ('X' * 4), reuse ALL 3 RLE tables from Block 1 via Repeat mode (0xFC) -> "XXXXXXXXXXXX".
         let mut bw2 = RevBitWriter::new();
         bw2.push_bits(3, 2); // OF extra = 3 -> actual_offset = 4
-        block2.extend_from_slice(&bw2.finish());
+        let block2 = [&[0x21, b'X', 1, 0xFC][..], &bw2.finish()].concat();
 
         // Block 3: Compressed block with num_seq = 0 (literals-only) + RLE literals of '!' * 2.
-        let block3 = vec![(2 << 3) | 1, b'!', 0];
+        let block3 = [(2 << 3) | 1, b'!', 0];
 
         let expected = b"ABCDABCDABCDXXXXXXXXXXXX!!";
         let frame = wrap_blocks(0x24, &[expected.len() as u8], &[(2, &block1), (2, &block2), (2, &block3)], Some(expected));
@@ -629,42 +573,20 @@ mod alloc_zstd_tests {
 
     #[test]
     fn circular_ring_window_wraparound_and_backref_bounds() {
-        // Window_Size = 1024 (wd = 0x00). Emit 3072 bytes via Raw blocks + a Compressed block
-        // referencing 1024 bytes back (exact ring wrap boundary!).
-        let mut frame = Vec::new();
-        frame.extend_from_slice(&ZSTD_MAGIC);
-        frame.push(0x04); // single_segment=0, checksum=1, fcs_flag=0
-        frame.push(0x00); // window_size = 1024
-
-        let mut expected = Vec::new();
-        for chunk_id in 0..3u8 {
-            let mut blk = vec![0u8; 1024];
-            for (i, b) in blk.iter_mut().enumerate() {
-                *b = chunk_id.wrapping_mul(37).wrapping_add((i & 0xFF) as u8);
-            }
-            push_block_header(&mut frame, false, 0, blk.len());
-            frame.extend_from_slice(&blk);
-            expected.extend_from_slice(&blk);
-        }
-        // Compressed block: 0 literals, 1 sequence copying 16 bytes from offset 1024 (offset_val = 1027 = 1024 + 3 -> OF=10, extra=3).
-        let cblk = rle_seq_block(b"", 0, 10, 3, 13);
-        push_block_header(&mut frame, true, 2, cblk.len());
-        frame.extend_from_slice(&cblk);
+        // Window_Size = 1024 (wd = 0x00). Emit 3072 bytes via Raw blocks + a Compressed block referencing 1024 bytes back.
+        let raw_blks: Vec<Vec<u8>> = (0..3u8).map(|id| (0..1024usize).map(|i| id.wrapping_mul(37).wrapping_add((i & 0xFF) as u8)).collect()).collect();
+        let mut expected: Vec<u8> = raw_blks.iter().flat_map(|b| b.iter().copied()).collect();
         let tail_start = expected.len() - 1024;
-        let copied = expected[tail_start..tail_start + 16].to_vec();
-        expected.extend_from_slice(&copied);
-        frame.extend_from_slice(&xxh64_u32(&expected).to_le_bytes());
+        expected.extend_from_within(tail_start..tail_start + 16);
 
+        let cblk = rle_seq_block(b"", 0, 10, 3, 13); // offset_val = 1027 -> actual_offset = 1024
+        let frame = wrap_blocks(0x04, &[0x00], &[(0, &raw_blks[0]), (0, &raw_blks[1]), (0, &raw_blks[2]), (2, &cblk)], Some(&expected));
         let dec = ZstdDecoder::with_max_window_bytes(1024);
-        assert_eq!(dec.max_window_bytes(), 1024);
-        assert_eq!(codec_all(dec, &frame).unwrap(), expected);
+        assert_eq!((dec.max_window_bytes(), codec_all(dec, &frame).unwrap()), (1024, expected));
 
-        // Now reference offset 1025 (> 1024 window_size) -> must be rejected with InvalidData.
-        let mut bad = frame[..frame.len() - cblk.len() - 7].to_vec();
-        let bad_cblk = rle_seq_block(b"", 0, 10, 4, 13); // offset_val = 1028 -> actual_offset = 1025 > 1024
-        push_block_header(&mut bad, true, 2, bad_cblk.len());
-        bad.extend_from_slice(&bad_cblk);
-        bad.extend_from_slice(&[0; 4]);
+        // Reference offset 1025 (> 1024 window_size) -> must be rejected with InvalidData.
+        let bad_cblk = rle_seq_block(b"", 0, 10, 4, 13);
+        let bad = wrap_blocks(0x04, &[0x00], &[(0, &raw_blks[0]), (0, &raw_blks[1]), (0, &raw_blks[2]), (2, &bad_cblk)], Some(b""));
         assert_eq!(codec_all(ZstdDecoder::with_max_window_bytes(1024), &bad), Err(CodecError::InvalidData));
     }
 

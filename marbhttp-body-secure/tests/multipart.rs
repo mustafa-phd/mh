@@ -410,21 +410,19 @@ fn secure_multipart_rule_session_and_many_rules_enforcement() {
     let mut sess: MultipartRuleSession<'_, '_, SecureMultipartConfig> = dec.rule_session(&rules);
     let mut pos = 0usize;
     while pos < wire.len() {
-        match sess.step(&wire[pos..]).unwrap() {
-            MultipartStep::Done { consumed } => {
-                pos += consumed;
-                if consumed == 0 || pos >= wire.len() {
-                    break;
-                }
-            }
-            MultipartStep::PartStart { consumed }
+        let step = sess.step(&wire[pos..]).unwrap();
+        let consumed = match step {
+            MultipartStep::Done { consumed }
+            | MultipartStep::PartStart { consumed }
             | MultipartStep::Header { consumed, .. }
             | MultipartStep::HeadersEnd { consumed }
             | MultipartStep::Body { consumed, .. }
             | MultipartStep::PartEnd { consumed }
-            | MultipartStep::Incomplete { consumed } => {
-                pos += consumed;
-            }
+            | MultipartStep::Incomplete { consumed } => consumed,
+        };
+        pos += consumed;
+        if matches!(step, MultipartStep::Done { .. }) && (consumed == 0 || pos >= wire.len()) {
+            break;
         }
     }
     sess.finish_eof().unwrap();
@@ -567,29 +565,21 @@ fn secure_multipart_body_builder_enforces_part_and_total_body_budgets() {
         assert_eq!(res.err(), Some(exp));
     }
 
+    let mk_iter = |chunks: &[&[u8]]| IterBody::new(chunks.iter().map(|c| Ok::<_, core::convert::Infallible>(BodyFrame::<Vec<u8>, ()>::Data(c.to_vec()))).collect::<Vec<_>>().into_iter());
+
     // Unknown-size streaming part (no size_hint upper) is accepted up to exact total budget.
-    let iter_ok = IterBody::new([Ok::<_, core::convert::Infallible>(BodyFrame::<Vec<u8>, ()>::Data(b"ab".to_vec())), Ok(BodyFrame::Data(b"cd".to_vec()))].into_iter());
-    let body = mk_form().field(b"a", b"12").unwrap().stream_part(b"s", None, None, iter_ok).unwrap().build().unwrap();
+    let body = mk_form().field(b"a", b"12").unwrap().stream_part(b"s", None, None, mk_iter(&[b"ab", b"cd"])).unwrap().build().unwrap();
     let wire = body_drain::drain_body_data(body).unwrap();
     let parts = sec_dec(b"b", cfg).collect_bounded(&wire, 64).unwrap();
     assert_eq!((parts.len(), parts[0].body.as_slice(), parts[1].body.as_slice()), (2, b"12".as_slice(), b"abcd".as_slice()));
 
-    // Unknown-size streaming part exceeding max_part_body during next_frame() fails immediately with PartBodyTooLarge.
-    let iter_part_over = IterBody::new([Ok::<_, core::convert::Infallible>(BodyFrame::<Vec<u8>, ()>::Data(b"abc".to_vec())), Ok(BodyFrame::Data(b"de".to_vec()))].into_iter());
-    let mut part_over_body = mk_form().stream_part(b"s", None, None, iter_part_over).unwrap().build().unwrap();
-    assert_eq!(body_drain::drain_body_data(&mut part_over_body), Err(marbhttp_body_secure::MultipartBodyError::Multipart(MultipartError::PartBodyTooLarge)));
-
-    // Unknown-size streaming part exceeding max_total_body across multiple parts fails during next_frame() with TotalBodyTooLarge.
-    let iter_tot_over = IterBody::new([Ok::<_, core::convert::Infallible>(BodyFrame::<Vec<u8>, ()>::Data(b"ab".to_vec())), Ok(BodyFrame::Data(b"cd".to_vec()))].into_iter());
-    let mut tot_over_body = mk_form().field(b"a", b"123").unwrap().stream_part(b"s", None, None, iter_tot_over).unwrap().build().unwrap();
-    assert_eq!(body_drain::drain_body_data(&mut tot_over_body), Err(marbhttp_body_secure::MultipartBodyError::Multipart(MultipartError::TotalBodyTooLarge)));
-
-    // SecureMultipartBodyBuilder byterange_stream rejects both short and overflowing streams with InvalidRange.
-    let br_short = IterBody::new([Ok::<_, core::convert::Infallible>(BodyFrame::<Vec<u8>, ()>::Data(b"ab".to_vec()))].into_iter());
-    let mut br_short_body = mk_br().byterange_stream(b"text/plain", 0, 2, 10, br_short).unwrap().build().unwrap();
-    assert_eq!(body_drain::drain_body_data(&mut br_short_body), Err(marbhttp_body_secure::MultipartBodyError::Multipart(MultipartError::InvalidRange)));
-
-    let br_long = IterBody::new([Ok::<_, core::convert::Infallible>(BodyFrame::<Vec<u8>, ()>::Data(b"ab".to_vec())), Ok(BodyFrame::Data(b"cd".to_vec()))].into_iter());
-    let mut br_long_body = mk_br().byterange_stream(b"text/plain", 0, 2, 10, br_long).unwrap().build().unwrap();
-    assert_eq!(body_drain::drain_body_data(&mut br_long_body), Err(marbhttp_body_secure::MultipartBodyError::Multipart(MultipartError::InvalidRange)));
+    // Unknown-size streaming parts exceeding budgets or invalid byterange streams fail during next_frame().
+    for (mut b, exp) in [
+        (mk_form().stream_part(b"s", None, None, mk_iter(&[b"abc", b"de"])).unwrap().build().unwrap(), MultipartError::PartBodyTooLarge),
+        (mk_form().field(b"a", b"123").unwrap().stream_part(b"s", None, None, mk_iter(&[b"ab", b"cd"])).unwrap().build().unwrap(), MultipartError::TotalBodyTooLarge),
+        (mk_br().byterange_stream(b"text/plain", 0, 2, 10, mk_iter(&[b"ab"])).unwrap().build().unwrap(), MultipartError::InvalidRange),
+        (mk_br().byterange_stream(b"text/plain", 0, 2, 10, mk_iter(&[b"ab", b"cd"])).unwrap().build().unwrap(), MultipartError::InvalidRange),
+    ] {
+        assert_eq!(body_drain::drain_body_data(&mut b), Err(marbhttp_body_secure::MultipartBodyError::Multipart(exp)));
+    }
 }

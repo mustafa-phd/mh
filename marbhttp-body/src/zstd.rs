@@ -2243,31 +2243,26 @@ impl ZstdEncInner {
                 if ll > 0 {
                     self.literals.extend_from_slice(&win[anchor..pos]);
                 }
-                let offset_val = if ll > 0 {
-                    if best_dist == rep[0] {
-                        1u32
-                    } else if best_dist == rep[1] {
-                        rep.swap(0, 1);
-                        2u32
-                    } else if best_dist == rep[2] {
-                        rep = [best_dist, rep[0], rep[1]];
-                        3u32
-                    } else {
-                        rep = [best_dist, rep[0], rep[1]];
-                        (best_dist + 3) as u32
-                    }
+                let offset_val = if ll > 0 && best_dist == rep[0] {
+                    1u32
                 } else if best_dist == rep[1] {
                     rep.swap(0, 1);
-                    1u32
+                    if ll > 0 {
+                        2
+                    } else {
+                        1
+                    }
                 } else if best_dist == rep[2] {
                     rep = [best_dist, rep[0], rep[1]];
-                    2u32
-                } else if rep[0] > 1 && best_dist == rep[0] - 1 {
-                    rep = [best_dist, rep[0], rep[1]];
-                    3u32
+                    if ll > 0 {
+                        3
+                    } else {
+                        2
+                    }
                 } else {
+                    let val = if ll == 0 && rep[0] > 1 && best_dist == rep[0] - 1 { 3 } else { (best_dist + 3) as u32 };
                     rep = [best_dist, rep[0], rep[1]];
-                    (best_dist + 3) as u32
+                    val
                 };
                 self.seqs.push(ZstdSeq { ll: ll as u32, ml: best_len as u32, offset_val });
 
@@ -2367,24 +2362,19 @@ impl ZstdEncInner {
             return;
         }
         let max_chain = level.max_chain();
-        if max_chain > 0 {
-            if let Some(b) = Self::is_all_same(&self.window[self.block_start..])
-                && raw_len >= 4
-            {
-                Self::push_block_header(&mut self.out_buf, last, 1, raw_len);
-                self.out_buf.push(b);
-                self.hc.slide_window(&mut self.window, &mut self.block_start, &mut self.win_base);
-                return;
-            }
-            if self.try_compress_block(max_chain) {
-                Self::push_block_header(&mut self.out_buf, last, 2, self.comp_tmp.len());
-                self.out_buf.extend_from_slice(&self.comp_tmp);
-                self.hc.slide_window(&mut self.window, &mut self.block_start, &mut self.win_base);
-                return;
-            }
+        if max_chain > 0
+            && raw_len >= 4
+            && let Some(b) = Self::is_all_same(&self.window[self.block_start..])
+        {
+            Self::push_block_header(&mut self.out_buf, last, 1, raw_len);
+            self.out_buf.push(b);
+        } else if max_chain > 0 && self.try_compress_block(max_chain) {
+            Self::push_block_header(&mut self.out_buf, last, 2, self.comp_tmp.len());
+            self.out_buf.extend_from_slice(&self.comp_tmp);
+        } else {
+            Self::push_block_header(&mut self.out_buf, last, 0, raw_len);
+            self.out_buf.extend_from_slice(&self.window[self.block_start..]);
         }
-        Self::push_block_header(&mut self.out_buf, last, 0, raw_len);
-        self.out_buf.extend_from_slice(&self.window[self.block_start..]);
         self.hc.slide_window(&mut self.window, &mut self.block_start, &mut self.win_base);
     }
 

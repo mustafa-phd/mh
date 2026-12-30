@@ -77,37 +77,25 @@ fn scan_delim_fused<const CHECK_CR: bool, const CHECK_RS: bool, const TRACK_ASCI
     let (mut i, mut hi_acc) = (0usize, 0u64);
     let (c32, r32) = bytes.as_chunks::<32>();
     for ch in c32 {
-        let w0 = u64::from_le_bytes([ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7]]);
-        let w1 = u64::from_le_bytes([ch[8], ch[9], ch[10], ch[11], ch[12], ch[13], ch[14], ch[15]]);
-        let w2 = u64::from_le_bytes([ch[16], ch[17], ch[18], ch[19], ch[20], ch[21], ch[22], ch[23]]);
-        let w3 = u64::from_le_bytes([ch[24], ch[25], ch[26], ch[27], ch[28], ch[29], ch[30], ch[31]]);
-        let m0 = word_delim_mask::<CHECK_CR, CHECK_RS>(w0);
-        let m1 = word_delim_mask::<CHECK_CR, CHECK_RS>(w1);
-        let m2 = word_delim_mask::<CHECK_CR, CHECK_RS>(w2);
-        let m3 = word_delim_mask::<CHECK_CR, CHECK_RS>(w3);
-        if (m0 | m1 | m2 | m3) != 0 {
-            if m0 != 0 {
-                return swar_hit_pos::<TRACK_ASCII>(i, w0, m0, hi_acc);
+        let words = [
+            u64::from_le_bytes([ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7]]),
+            u64::from_le_bytes([ch[8], ch[9], ch[10], ch[11], ch[12], ch[13], ch[14], ch[15]]),
+            u64::from_le_bytes([ch[16], ch[17], ch[18], ch[19], ch[20], ch[21], ch[22], ch[23]]),
+            u64::from_le_bytes([ch[24], ch[25], ch[26], ch[27], ch[28], ch[29], ch[30], ch[31]]),
+        ];
+        let masks = words.map(word_delim_mask::<CHECK_CR, CHECK_RS>);
+        if (masks[0] | masks[1] | masks[2] | masks[3]) != 0 {
+            for k in 0..4 {
+                if masks[k] != 0 {
+                    return swar_hit_pos::<TRACK_ASCII>(i + k * 8, words[k], masks[k], hi_acc);
+                }
+                if TRACK_ASCII {
+                    hi_acc |= words[k];
+                }
             }
-            if TRACK_ASCII {
-                hi_acc |= w0;
-            }
-            if m1 != 0 {
-                return swar_hit_pos::<TRACK_ASCII>(i + 8, w1, m1, hi_acc);
-            }
-            if TRACK_ASCII {
-                hi_acc |= w1;
-            }
-            if m2 != 0 {
-                return swar_hit_pos::<TRACK_ASCII>(i + 16, w2, m2, hi_acc);
-            }
-            if TRACK_ASCII {
-                hi_acc |= w2;
-            }
-            return swar_hit_pos::<TRACK_ASCII>(i + 24, w3, m3, hi_acc);
         }
         if TRACK_ASCII {
-            hi_acc |= w0 | w1 | w2 | w3;
+            hi_acc |= words[0] | words[1] | words[2] | words[3];
         }
         i += 32;
     }
@@ -590,6 +578,15 @@ impl<R: std::io::Read, const BUF: usize> NdjsonReader<R, BUF> {
         *slot = Some(e);
         NdjsonReadError::Ndjson(e)
     }
+    #[inline]
+    fn copy_into_sink(out: &mut dyn ByteSink, data: &[u8]) -> Result<(), SinkOverflow> {
+        out.truncate(0);
+        if out.try_extend_from_slice(data).is_err() {
+            out.truncate(0);
+            return Err(SinkOverflow);
+        }
+        Ok(())
+    }
     #[inline(never)]
     fn next_record_into_sink_dyn(&mut self, out: &mut dyn ByteSink) -> Result<bool, NdjsonReadError> {
         if let Some(e) = self.latched_err {
@@ -600,15 +597,7 @@ impl<R: std::io::Read, const BUF: usize> NdjsonReader<R, BUF> {
         }
         loop {
             self.io.maybe_reset();
-            let step_res = self.decoder.step_with_sink(self.io.buffered(), |data| {
-                out.truncate(0);
-                if out.try_extend_from_slice(data).is_err() {
-                    out.truncate(0);
-                    return Err(SinkOverflow);
-                }
-                Ok(())
-            });
-            match step_res {
+            match self.decoder.step_with_sink(self.io.buffered(), |data| Self::copy_into_sink(out, data)) {
                 Ok(NS::Record { consumed, .. }) => {
                     self.io.advance(consumed, true);
                     return Ok(true);
@@ -620,15 +609,7 @@ impl<R: std::io::Read, const BUF: usize> NdjsonReader<R, BUF> {
                         other => other,
                     })?;
                     if !refilled {
-                        let eof_res = self.decoder.finish_eof_with_sink(self.io.buffered(), |rec| {
-                            out.truncate(0);
-                            if out.try_extend_from_slice(rec).is_err() {
-                                out.truncate(0);
-                                return Err(SinkOverflow);
-                            }
-                            Ok(())
-                        });
-                        let tail = match eof_res {
+                        let tail = match self.decoder.finish_eof_with_sink(self.io.buffered(), |rec| Self::copy_into_sink(out, rec)) {
                             Ok(t) => t,
                             Err(NE::SinkOverflow) => return Err(NdjsonReadError::Ndjson(NE::SinkOverflow)),
                             Err(e) => return Err(Self::latch(&mut self.latched_err, e)),

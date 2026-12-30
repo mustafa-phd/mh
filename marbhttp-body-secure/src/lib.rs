@@ -374,6 +374,15 @@ fn hash_header_ci(name: &[u8], seed: u32) -> u32 {
     (mixed ^ (mixed >> 32)) as u32
 }
 #[inline(always)]
+const fn next_allowlist_slot(slot: usize) -> usize {
+    let next = slot + 1;
+    if next == ALLOWLIST_SLOTS {
+        0
+    } else {
+        next
+    }
+}
+#[inline(always)]
 fn allowlist_slot_and_tag(h: u32) -> (usize, u8) {
     let slot = ((u64::from(h) * (ALLOWLIST_SLOTS as u64)) >> 32) as usize;
     let tag = ((h >> 24) as u8) & 0x0F;
@@ -400,15 +409,7 @@ impl PartialEq for TrailerAllowlist<'_> {
         if self.known_mask != other.known_mask || self.custom_len != other.custom_len || self.custom_len_mask != other.custom_len_mask {
             return false;
         }
-        let n = self.custom_len as usize;
-        let mut i = 0;
-        while i < n {
-            if !other.contains_custom(self.custom[i]) {
-                return false;
-            }
-            i += 1;
-        }
-        true
+        self.custom[..self.custom_len as usize].iter().all(|&c| other.contains_custom(c))
     }
 }
 impl Eq for TrailerAllowlist<'_> {}
@@ -424,13 +425,10 @@ impl core::hash::Hash for TrailerAllowlist<'_> {
         self.custom_len.hash(state);
         self.custom_len_mask.hash(state);
         let (mut xor, mut sum) = (0u64, 0u64);
-        let n = self.custom_len as usize;
-        let mut i = 0;
-        while i < n {
-            let h = marbhttp_header_secure::_swar::hash_bytes_wy::<true>(self.custom[i], DEFAULT_ALLOWLIST_SEED);
+        for &c in &self.custom[..self.custom_len as usize] {
+            let h = marbhttp_header_secure::_swar::hash_bytes_wy::<true>(c, DEFAULT_ALLOWLIST_SEED);
             xor ^= h;
             sum = sum.wrapping_add(h);
-            i += 1;
         }
         state.write_u64(xor);
         state.write_u64(sum);
@@ -475,14 +473,15 @@ impl<'a> TrailerAllowlist<'a> {
     const fn has_known(&self) -> bool {
         (self.known_mask[0] | self.known_mask[1]) != 0
     }
+    #[inline(always)]
+    fn contains_custom_inline(&self, name: &[u8], len: usize) -> bool {
+        self.custom[..len].iter().any(|&c| marbhttp_header_secure::_swar::eq_ascii_ci(name, c))
+    }
     #[inline]
     fn insert_slot(&mut self, idx: usize) {
         let (mut slot, want_tag) = allowlist_slot_and_tag(hash_header_ci(self.custom[idx], self.seed));
         while self.slots[slot] != ALLOWLIST_EMPTY_SLOT {
-            slot += 1;
-            if slot == ALLOWLIST_SLOTS {
-                slot = 0;
-            }
+            slot = next_allowlist_slot(slot);
         }
         self.slots[slot] = want_tag | (idx as u8);
     }
@@ -505,14 +504,8 @@ impl<'a> TrailerAllowlist<'a> {
         let len = self.custom_len as usize;
         let len_bit = 1u16 << n.len().min(15);
         if len <= ALLOWLIST_INLINE_MAX {
-            if (self.custom_len_mask & len_bit) != 0 {
-                let mut i = 0;
-                while i < len {
-                    if marbhttp_header_secure::_swar::eq_ascii_ci(n, self.custom[i]) {
-                        return true;
-                    }
-                    i += 1;
-                }
+            if (self.custom_len_mask & len_bit) != 0 && self.contains_custom_inline(n, len) {
+                return true;
             }
             if len < ALLOWLIST_INLINE_MAX {
                 self.custom[len] = n;
@@ -537,10 +530,7 @@ impl<'a> TrailerAllowlist<'a> {
             } else if (entry & 0xF0) == want_tag && marbhttp_header_secure::_swar::eq_ascii_ci(n, self.custom[(entry & 0x0F) as usize]) {
                 return true;
             }
-            slot += 1;
-            if slot == ALLOWLIST_SLOTS {
-                slot = 0;
-            }
+            slot = next_allowlist_slot(slot);
         }
     }
     #[inline]
@@ -650,14 +640,7 @@ impl<'a> TrailerAllowlist<'a> {
         }
         let len = self.custom_len as usize;
         if len <= ALLOWLIST_INLINE_MAX {
-            let mut i = 0;
-            while i < len {
-                if marbhttp_header_secure::_swar::eq_ascii_ci(name, self.custom[i]) {
-                    return true;
-                }
-                i += 1;
-            }
-            return false;
+            return self.contains_custom_inline(name, len);
         }
         let (mut slot, want_tag) = allowlist_slot_and_tag(hash_header_ci(name, self.seed));
         loop {
@@ -667,10 +650,7 @@ impl<'a> TrailerAllowlist<'a> {
             } else if (entry & 0xF0) == want_tag && marbhttp_header_secure::_swar::eq_ascii_ci(name, self.custom[(entry & 0x0F) as usize]) {
                 return true;
             }
-            slot += 1;
-            if slot == ALLOWLIST_SLOTS {
-                slot = 0;
-            }
+            slot = next_allowlist_slot(slot);
         }
     }
     #[inline(always)]
