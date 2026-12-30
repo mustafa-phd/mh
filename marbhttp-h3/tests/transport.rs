@@ -2271,6 +2271,18 @@ mod quinn_proto_integration {
         assert!(s1_stopped_seen, "server must observe StreamStopped on s1");
         assert!(s2_fin && s2_bytes == big_body.len(), "healthy stream s2 must complete despite s1 stop");
     }
+
+    #[test]
+    fn p1_0f139efa_quinn_proto_set_stream_priority_maps_urgency() {
+        let (mut pair, mut cdrv, _sdrv) = QuinnPair::established(H3Config::new());
+        let mut ctr = pair.c_tr();
+        let sid = ctr.open_stream(Dir::Bi).unwrap();
+        let id = quinn_proto::StreamId::from(quinn_proto::VarInt::try_from(sid).unwrap());
+        cdrv.set_stream_priority_with_transport(&mut ctr, sid, H3Priority { urgency: 0, incremental: true });
+        assert_eq!(ctr.connection_mut().send_stream(id).priority().unwrap(), 7);
+        cdrv.set_stream_priority_with_transport(&mut ctr, sid, H3Priority { urgency: 7, incremental: false });
+        assert_eq!(ctr.connection_mut().send_stream(id).priority().unwrap(), 0);
+    }
 }
 
 #[test]
@@ -2384,4 +2396,238 @@ fn wave91e_p2_driver_unwind_safety_restores_buffers_on_callback_panic() {
     })
     .unwrap();
     assert!(saw_goaway && p.s.connection().peer_goaway_id() == Some(0));
+}
+
+#[test]
+fn p1_04844f0a_6b47c0c1_event_driven_stalled_streams_no_requeue_storm_or_leak() {
+    struct SelectiveWritableTransport {
+        writable: std::collections::HashSet<u64>,
+        attempts: std::collections::HashMap<u64, usize>,
+    }
+    impl QuicTransport for SelectiveWritableTransport {
+        type Error = ();
+        fn send_uni_stream(&mut self, _: u64, data: &[u8]) -> Result<usize, ()> {
+            Ok(data.len())
+        }
+        fn send_bidi_stream(&mut self, sid: u64, data: &[u8], _fin: bool) -> Result<usize, ()> {
+            *self.attempts.entry(sid).or_insert(0) += 1;
+            if self.writable.contains(&sid) {
+                Ok(data.len())
+            } else {
+                Ok(0)
+            }
+        }
+        fn close_connection(&mut self, _: H3ErrorCode, _: &[u8]) -> Result<(), ()> {
+            Ok(())
+        }
+    }
+
+    let mut drv = H3TransportDriver::new(H3Connection::new_established(H3Config::new().with_max_concurrent_streams(256)));
+    let mut tr = SelectiveWritableTransport { writable: std::collections::HashSet::new(), attempts: std::collections::HashMap::new() };
+    // Mark driver as event-driven by calling on_stream_writable once.
+    drv.on_stream_writable(0);
+    // Queue 64 stalled streams (all blocked on QUIC flow control -> return Ok(0)).
+    for i in 0..64u64 {
+        let sid = i * 4;
+        drv.send_response(&mut tr, sid, &[(b":status", b"200")], Some(b"hello"), true).unwrap();
+    }
+    // One initial flush moves all 64 queued streams to stalled; subsequent flush_pending calls with NO newly writable stream must NOT rescan/requeue them!
+    assert_eq!(drv.flush_pending(&mut tr).unwrap(), 0);
+    tr.attempts.clear();
+    for _ in 0..10 {
+        assert_eq!(drv.flush_pending(&mut tr).unwrap(), 0);
+    }
+    assert!(tr.attempts.is_empty(), "event-driven flush_pending must not rescan stalled streams: {:?}", tr.attempts);
+
+    // Repeated stall -> writable -> re-stall -> reset cycles must not leak or duplicate entries.
+    for cycle in 0..128u64 {
+        let sid = 1000 + cycle * 4;
+        drv.send_response(&mut tr, sid, &[(b":status", b"200")], Some(b"payload"), true).unwrap();
+        drv.on_stream_writable(sid);
+        assert_eq!(drv.flush_pending(&mut tr).unwrap(), 0);
+        drv.process_event(&mut tr, TransportEvent::BidiStreamStopSending { stream_id: sid, error_code: H3ErrorCode::NoError }, |_, _| {}).unwrap();
+    }
+    // Wake one original stalled stream and verify ONLY that stream is written.
+    tr.attempts.clear();
+    tr.writable.insert(16);
+    drv.on_stream_writable(16);
+    assert!(drv.flush_pending(&mut tr).unwrap() > 0);
+    assert_eq!(tr.attempts.len(), 1);
+    assert_eq!(tr.attempts.get(&16).copied(), Some(1));
+}
+
+#[test]
+fn p1_0f139efa_priority_propagates_to_quic_transport() {
+    struct PriorityRecordingTransport {
+        priorities: Vec<(u64, H3Priority)>,
+        bidi: Vec<(u64, Vec<u8>, bool)>,
+        uni: Vec<(u64, Vec<u8>, bool)>,
+    }
+    impl QuicTransport for PriorityRecordingTransport {
+        type Error = ();
+        fn send_uni_stream(&mut self, sid: u64, data: &[u8]) -> Result<usize, ()> {
+            self.uni.push((sid, data.to_vec(), false));
+            Ok(data.len())
+        }
+        fn send_uni_stream_fin(&mut self, sid: u64, data: &[u8], fin: bool) -> Result<usize, ()> {
+            self.uni.push((sid, data.to_vec(), fin));
+            Ok(data.len())
+        }
+        fn send_bidi_stream(&mut self, sid: u64, data: &[u8], fin: bool) -> Result<usize, ()> {
+            self.bidi.push((sid, data.to_vec(), fin));
+            Ok(data.len())
+        }
+        fn close_connection(&mut self, _: H3ErrorCode, _: &[u8]) -> Result<(), ()> {
+            Ok(())
+        }
+        fn set_stream_priority(&mut self, stream_id: u64, priority: H3Priority) -> Result<(), ()> {
+            self.priorities.push((stream_id, priority));
+            Ok(())
+        }
+    }
+
+    let mut srv = H3TransportDriver::new(H3Connection::new_established(H3Config::new()));
+    let mut tr = PriorityRecordingTransport { priorities: Vec::new(), bidi: Vec::new(), uni: Vec::new() };
+    let hi = H3Priority { urgency: 1, incremental: true };
+    let lo = H3Priority { urgency: 6, incremental: false };
+
+    // 1. Explicit set_stream_priority_with_transport propagates immediately.
+    srv.set_stream_priority_with_transport(&mut tr, 4, hi);
+    assert_eq!(tr.priorities.last(), Some(&(4, hi)));
+
+    // 2. Inbound RequestHeaders with RFC 9218 Priority header propagates to transport.
+    tr.priorities.clear();
+    let mut cli_c = H3Connection::new_established(H3Config::new().with_role(H3Role::Client));
+    let mut req_wire = Vec::new();
+    let req_hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/"), (b"priority", b"u=1, i")];
+    cli_c.send_headers(0, req_hdrs, &mut req_wire, None).unwrap();
+    srv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 0, data: &req_wire, fin: true }, |_, _| {}).unwrap();
+    assert_eq!(tr.priorities.last(), Some(&(0, hi)));
+
+    // 3. Inbound PRIORITY_UPDATE frame on control stream propagates to transport.
+    tr.priorities.clear();
+    let mut ctrl = vec![0x00, 0x04, 0x00]; // Control stream type + empty SETTINGS frame
+    cli_c.encode_priority_update(false, 0, b"u=6", &mut ctrl).unwrap();
+    srv.process_event(&mut tr, TransportEvent::UniStreamData { stream_id: 2, data: &ctrl, fin: false }, |_, _| {}).unwrap();
+    assert_eq!(tr.priorities.last(), Some(&(0, lo)));
+
+    // 4. Outbound send_response_with_priority propagates override priority.
+    tr.priorities.clear();
+    srv.send_response_with_priority(&mut tr, 0, &[(b":status", b"200")], Some(b"ok"), true, hi).unwrap();
+    assert_eq!(tr.priorities.last(), Some(&(0, hi)));
+
+    // 5. Push priority propagates on open_push_stream and set_push_priority_with_transport.
+    tr.priorities.clear();
+    let mut max_push = Vec::new();
+    cli_c.encode_max_push_id(4, &mut max_push).unwrap();
+    srv.process_event(&mut tr, TransportEvent::UniStreamData { stream_id: 2, data: &max_push, fin: false }, |_, _| {}).unwrap();
+    srv.set_push_priority(0, hi);
+    srv.open_push_stream(&mut tr, 7, 0).unwrap();
+    assert_eq!(tr.priorities.last(), Some(&(7, hi)));
+    srv.set_push_priority_with_transport(&mut tr, 0, lo);
+    assert_eq!(tr.priorities.last(), Some(&(7, lo)));
+}
+
+#[test]
+fn p1_27ccb203_streaming_large_data_frames_exceeding_max_frame_payload_size() {
+    // Configure small max_frame_payload_size (128) and larger max_body (4096).
+    let cfg = H3Config::new().with_max_frame_payload_size(128).with_max_body(4096);
+    let mut p = DriverPair::new(cfg);
+
+    // 1. Bidi stream: single DATA frame of 1024 bytes (> 128 max_frame_payload_size) delivered in 64-byte chunks succeeds!
+    let mut cli_c = H3Connection::new_established(H3Config::new().with_role(H3Role::Client));
+    let mut wire = Vec::new();
+    let post1: &[(&[u8], &[u8])] = &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/stream")];
+    cli_c.send_headers(0, post1, &mut wire, None).unwrap();
+    H3FrameHeader { frame_type: H3FrameType::Data, length: 1024 }.encode(&mut wire).unwrap();
+    let body = vec![0x5au8; 1024];
+    wire.extend_from_slice(&body);
+    let mut received = Vec::new();
+    let mut saw_fin = false;
+    for (idx, chunk) in wire.chunks(64).enumerate() {
+        let fin = (idx + 1) * 64 >= wire.len();
+        p.s.process_event(&mut p.st, TransportEvent::BidiStreamData { stream_id: 0, data: chunk, fin }, |ev, _| {
+            if let H3Event::Data { data, fin: dfin, .. } = ev {
+                received.extend_from_slice(data);
+                saw_fin |= dfin;
+            }
+        })
+        .unwrap();
+    }
+    assert_eq!(received.len(), 1024);
+    assert!(saw_fin && received == body);
+
+    // 2. Bidi stream: single DATA frame of 1024 bytes delivered all at once (fast path -> fallback) also succeeds!
+    let mut wire2 = Vec::new();
+    let post2: &[(&[u8], &[u8])] = &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/stream2")];
+    cli_c.send_headers(4, post2, &mut wire2, None).unwrap();
+    H3FrameHeader { frame_type: H3FrameType::Data, length: 1024 }.encode(&mut wire2).unwrap();
+    wire2.extend_from_slice(&body);
+    received.clear();
+    saw_fin = false;
+    p.s.process_event(&mut p.st, TransportEvent::BidiStreamData { stream_id: 4, data: &wire2, fin: true }, |ev, _| {
+        if let H3Event::Data { data, fin: dfin, .. } = ev {
+            received.extend_from_slice(data);
+            saw_fin |= dfin;
+        }
+    })
+    .unwrap();
+    assert_eq!(received.len(), 1024);
+    assert!(saw_fin);
+
+    // 3. Strict max_body (4096) is still enforced on large streaming DATA frames.
+    let mut big = Vec::new();
+    let post3: &[(&[u8], &[u8])] = &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/too-big")];
+    cli_c.send_headers(8, post3, &mut big, None).unwrap();
+    H3FrameHeader { frame_type: H3FrameType::Data, length: 5000 }.encode(&mut big).unwrap();
+    big.resize(big.len() + 5000, 0x33);
+    let err = p.s.process_event(&mut p.st, TransportEvent::BidiStreamData { stream_id: 8, data: &big, fin: true }, |_, _| {});
+    assert_eq!(err, Err(H3Error::BodyTooLarge));
+
+    // 4. Non-DATA frames (HEADERS) exceeding max_frame_payload_size (128) still fail with FrameTooLarge.
+    let mut big_hdr = Vec::new();
+    H3FrameHeader { frame_type: H3FrameType::Headers, length: 200 }.encode(&mut big_hdr).unwrap();
+    big_hdr.resize(big_hdr.len() + 200, 0x00);
+    let err_hdr = p.s.process_event(&mut p.st, TransportEvent::BidiStreamData { stream_id: 12, data: &big_hdr, fin: true }, |_, _| {});
+    assert_eq!(err_hdr, Err(H3Error::FrameTooLarge));
+
+    // 5. Push stream: single DATA frame > max_frame_payload_size (128) streams cleanly on client!
+    let mut cli_drv = H3TransportDriver::new(H3Connection::new_established(cfg.with_role(H3Role::Client)));
+    let mut cli_tr = MockTransport::default();
+    cli_drv.open_local_control_stream(&mut cli_tr, 2).unwrap();
+    cli_drv.send_max_push_id(&mut cli_tr, 4).unwrap();
+    let get_root: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/")];
+    cli_drv.send_request(&mut cli_tr, 0, get_root, None, true).unwrap();
+    let mut srv_c = H3Connection::new_established(H3Config::new());
+    let mut srv_ctrl = vec![0x04, 0x00];
+    cli_c.encode_max_push_id(4, &mut srv_ctrl).unwrap();
+    let (_, n_set) = srv_c.feed_control_frame(&srv_ctrl).unwrap();
+    let _ = srv_c.feed_control_frame(&srv_ctrl[n_set..]).unwrap();
+    let mut pp = Vec::new();
+    let pp_hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/pushed")];
+    srv_c.encode_push_promise(0, 0, pp_hdrs, &mut pp, None).unwrap();
+    cli_drv.process_event(&mut cli_tr, TransportEvent::BidiStreamData { stream_id: 0, data: &pp, fin: false }, |_, _| {}).unwrap();
+    let mut push_wire = Vec::new();
+    srv_c.encode_push_stream_header(0, &mut push_wire).unwrap();
+    let mut push_hdr_blk = Vec::new();
+    QpackEncoder::new(0, true).encode_field_section(&[(b":status", b"200")], &mut push_hdr_blk, None);
+    encode_h3_frame(&H3Frame::Headers { encoded_field_section: &push_hdr_blk }, &mut push_wire).unwrap();
+    H3FrameHeader { frame_type: H3FrameType::Data, length: 512 }.encode(&mut push_wire).unwrap();
+    let push_body = vec![0x77u8; 512];
+    push_wire.extend_from_slice(&push_body);
+    let mut push_recv = Vec::new();
+    let mut push_fin = false;
+    for (idx, chunk) in push_wire.chunks(64).enumerate() {
+        let fin = (idx + 1) * 64 >= push_wire.len();
+        cli_drv
+            .process_event(&mut cli_tr, TransportEvent::UniStreamData { stream_id: 7, data: chunk, fin }, |ev, _| {
+                if let H3Event::PushData { data, fin: dfin, .. } = ev {
+                    push_recv.extend_from_slice(data);
+                    push_fin |= dfin;
+                }
+            })
+            .unwrap();
+    }
+    assert_eq!(push_recv, push_body);
+    assert!(push_fin);
 }

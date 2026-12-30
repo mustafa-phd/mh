@@ -396,3 +396,58 @@ fn send_trailers_map_normalizes_preserves_sensitive_and_rejects_forbidden() {
     assert!(!enc_stream.windows(b"top-secret-token".len()).any(|w| w == b"top-secret-token"));
     let _ = encode_h3_frame(&H3Frame::Data { payload: b"" }, &mut Vec::new()).unwrap();
 }
+
+#[test]
+fn p2_b8cc8c86_qlog_json_seq_header_events_escaping_and_collector() {
+    use marbhttp_h3::{qlog_json_seq_header, write_qlog_json_seq_header};
+
+    // 1. Header record with RFC 8259 JSON escaping (quotes, backslashes, newline, control char).
+    let hdr = qlog_json_seq_header("h3 \"trace\" \\ line1\n\x01", "server");
+    assert!(hdr.starts_with('\x1e') && hdr.ends_with('\n'));
+    assert!(hdr.contains("\"qlog_format\":\"JSON-SEQ\""));
+    assert!(hdr.contains("\"qlog_version\":\"0.4\""));
+    assert!(hdr.contains("\"title\":\"h3 \\\"trace\\\" \\\\ line1\\n\\u0001\""));
+    assert!(hdr.contains("\"type\":\"server\""));
+    assert!(hdr.contains("urn:ietf:params:qlog:events:http3-16"));
+    let mut hdr2 = String::new();
+    write_qlog_json_seq_header("h3 \"trace\" \\ line1\n\x01", "server", &mut hdr2).unwrap();
+    assert_eq!(hdr, hdr2);
+
+    // 2. All 6 H3QlogEvent variants serialize to valid JSON-SEQ records.
+    let events = [
+        H3QlogEvent::ParametersSet { owner: H3QlogOwner::Local, max_field_section_size: Some(16_384), qpack_max_table_capacity: 4096, qpack_blocked_streams: 16, enable_connect_protocol: true, h3_datagram: false },
+        H3QlogEvent::StreamTypeSet { owner: H3QlogOwner::Remote, stream_id: 2, stream_type: 0 },
+        H3QlogEvent::FrameCreated { stream_id: 0, frame_type: 1, length: 42 },
+        H3QlogEvent::FrameParsed { stream_id: 0, frame_type: 0, length: 128 },
+        H3QlogEvent::QpackStreamStateUpdated { owner: H3QlogOwner::Local, is_encoder: true, bytes: 19, insert_count: 3, known_received_count: 2 },
+        H3QlogEvent::Error { code: H3ErrorCode::FrameUnexpected, stream_id: Some(4) },
+        H3QlogEvent::Error { code: H3ErrorCode::GeneralProtocolError, stream_id: None },
+    ];
+    let expected_names = ["http3:parameters_set", "http3:stream_type_set", "http3:frame_created", "http3:frame_parsed", "qpack:state_updated", "http3:error", "http3:error"];
+    for (idx, (ev, name)) in events.iter().zip(expected_names).enumerate() {
+        assert_eq!(ev.event_name(), name);
+        let rec = ev.to_json_seq(idx as u64 * 10);
+        assert!(rec.starts_with('\x1e') && rec.ends_with("}}\n"), "bad JSON-SEQ framing: {rec}");
+        assert!(rec.contains(&format!("\"time\":{},\"name\":\"{name}\",\"data\":{{", idx * 10)));
+    }
+    assert!(events[5].to_json_seq(50).contains("\"stream_id\":4"));
+    assert!(!events[6].to_json_seq(60).contains("\"stream_id\""));
+
+    // 3. H3QlogJsonSeqCollector end-to-end with H3Connection (std feature).
+    #[cfg(feature = "std")]
+    {
+        let collector = Arc::new(marbhttp_h3::H3QlogJsonSeqCollector::new("conn-test", "server"));
+        let mut conn = marbhttp_h3::H3Connection::new_established(H3Config::new());
+        conn.set_qlog_observer(Some(collector.clone()));
+        let _ = conn.open_uni_stream(2, &[0x00]).unwrap();
+        assert!(collector.event_count() >= 1);
+        let snap = collector.snapshot();
+        let records: Vec<&str> = snap.split('\x1e').filter(|s| !s.is_empty()).collect();
+        assert_eq!(records.len(), 1 + collector.event_count());
+        assert!(records[0].contains("\"qlog_format\":\"JSON-SEQ\""));
+        assert!(records[1].contains("\"name\":\"http3:stream_type_set\""));
+        let drained = collector.take();
+        assert_eq!(drained, snap);
+        assert!(collector.snapshot().is_empty());
+    }
+}

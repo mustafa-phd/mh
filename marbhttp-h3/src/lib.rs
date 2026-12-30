@@ -33,7 +33,7 @@
 #![deny(missing_docs)]
 
 extern crate alloc;
-#[cfg(feature = "quinn-proto")]
+#[cfg(feature = "std")]
 extern crate std;
 #[macro_use]
 extern crate marbhttp_header_secure;
