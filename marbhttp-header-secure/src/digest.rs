@@ -287,8 +287,8 @@ def_digest_dict_header! {
     pub struct WantReprDigest (b"want-repr-digest", validate_want_digest_dict, WantDigestIter, u8, weight);
 }
 
-/// Transactionally encodes a non-empty slice of [`DigestEntry`] items as an RFC 9530 SFV dictionary into `out`.
-pub fn encode_digests<S: ByteSink + ?Sized>(entries: &[DigestEntry<'_>], out: &mut S) -> Result<usize, DigestError> {
+#[inline(never)]
+fn encode_digests_dyn(entries: &[DigestEntry<'_>], out: &mut dyn ByteSink) -> Result<usize, DigestError> {
     ensure!(!entries.is_empty(), DigestError::Empty);
     if out.is_unbounded() {
         let est: usize = entries.iter().map(|e| e.algorithm.len() + e.value.len() + 5).sum();
@@ -310,8 +310,14 @@ pub fn encode_digests<S: ByteSink + ?Sized>(entries: &[DigestEntry<'_>], out: &m
     })
 }
 
-/// Transactionally encodes a non-empty slice of [`DigestPreference`] items (`0..=10`) as an RFC 9530 SFV dictionary into `out`.
-pub fn encode_want_digests<S: ByteSink + ?Sized>(prefs: &[DigestPreference<'_>], out: &mut S) -> Result<usize, DigestError> {
+/// Transactionally encodes a non-empty slice of [`DigestEntry`] items as an RFC 9530 SFV dictionary into `out`.
+#[inline(always)]
+pub fn encode_digests<S: ByteSink + ?Sized>(entries: &[DigestEntry<'_>], out: &mut S) -> Result<usize, DigestError> {
+    encode_digests_dyn(entries, &mut crate::sink::DynSinkRef(out))
+}
+
+#[inline(never)]
+fn encode_want_digests_dyn(prefs: &[DigestPreference<'_>], out: &mut dyn ByteSink) -> Result<usize, DigestError> {
     ensure!(!prefs.is_empty(), DigestError::Empty);
     if out.is_unbounded() {
         let est: usize = prefs.iter().map(|p| p.algorithm.len() + 5).sum();
@@ -333,4 +339,10 @@ pub fn encode_want_digests<S: ByteSink + ?Sized>(prefs: &[DigestPreference<'_>],
         }
         Ok(())
     })
+}
+
+/// Transactionally encodes a non-empty slice of [`DigestPreference`] items (`0..=10`) as an RFC 9530 SFV dictionary into `out`.
+#[inline(always)]
+pub fn encode_want_digests<S: ByteSink + ?Sized>(prefs: &[DigestPreference<'_>], out: &mut S) -> Result<usize, DigestError> {
+    encode_want_digests_dyn(prefs, &mut crate::sink::DynSinkRef(out))
 }

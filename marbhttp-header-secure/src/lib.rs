@@ -1097,6 +1097,7 @@ pub(crate) const CF_AUTH_OWS: u16 = CF_CC_OWS;
 pub(crate) const CF_AUTH_OWS_COMMA: u16 = 1 << 4;
 pub(crate) const CF_AUTH_T68: u16 = 1 << 5;
 pub(crate) const CF_COOKIE: u16 = 1 << 6;
+pub(crate) const CF_TRACESTATE_KEY_TAIL: u16 = 1 << 7;
 pub(crate) const CF_SFV_KEY: u16 = 1 << 9;
 pub(crate) const CF_SFV_TOKEN: u16 = 1 << 10;
 pub(crate) const CF_SFV_B64: u16 = 1 << 11;
@@ -1134,6 +1135,9 @@ pub(crate) const CHAR_FLAGS_CONST: [u16; 256] = {
         }
         if matches!(b, 0x21 | 0x23..=0x2B | 0x2D..=0x3A | 0x3C..=0x5B | 0x5D..=0x7E) {
             f |= CF_COOKIE;
+        }
+        if b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'*' | b'/') {
+            f |= CF_TRACESTATE_KEY_TAIL;
         }
         if b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b'*') {
             f |= CF_SFV_KEY;

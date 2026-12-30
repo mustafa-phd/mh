@@ -187,18 +187,6 @@ impl<'a> TypedHeader<'a> for Traceparent {
     }
 }
 
-static TRACESTATE_KEY_TAIL: [u8; 256] = {
-    let (mut t, mut i) = ([0u8; 256], 0usize);
-    while i < 256 {
-        let b = i as u8;
-        if b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'*' | b'/') {
-            t[i] = 1;
-        }
-        i += 1;
-    }
-    t
-};
-
 #[cold]
 #[inline(never)]
 fn classify_key_scan_err(input: &[u8], i: usize) -> TraceContextError {
@@ -258,7 +246,7 @@ impl<'a> Tracestate<'a> {
             let (key_start, mut at_pos) = (i, usize::MAX);
             while i < len {
                 let b = input[i];
-                if TRACESTATE_KEY_TAIL[b as usize] != 0 {
+                if (crate::CHAR_FLAGS[b as usize] & crate::CF_TRACESTATE_KEY_TAIL) != 0 {
                     i += 1;
                     continue;
                 }

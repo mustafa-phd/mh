@@ -1193,55 +1193,41 @@ fn push_exact(buf: &mut Vec<u8>, bytes: &[u8]) -> ByteRange {
 
 #[cfg(feature = "alloc")]
 #[inline]
-fn normalized_single_info(val: &[u8]) -> (&[u8], usize, bool) {
-    let trimmed = trim_ows(val);
-    let mut len = 0usize;
+fn push_normalized_single_bounded(buf: &mut Vec<u8>, trimmed: &[u8], max_total: usize) -> Option<ByteRange> {
+    let off = buf.len();
+    let mut run_start = 0usize;
     let mut i = 0usize;
-    let mut already_norm = true;
     while i < trimmed.len() {
         let b = trimmed[i];
-        i += 1;
         if is_ows(b) {
-            if b == b'\t' {
-                already_norm = false;
+            if i > run_start {
+                let run_len = i - run_start;
+                if buf.len().checked_add(run_len)? > max_total {
+                    return None;
+                }
+                buf.extend_from_slice(&trimmed[run_start..i]);
             }
-            let start = i;
+            if buf.len() >= max_total {
+                return None;
+            }
+            buf.push(b' ');
+            i += 1;
             while i < trimmed.len() && is_ows(trimmed[i]) {
                 i += 1;
             }
-            if i > start {
-                already_norm = false;
-            }
-            len += 1;
+            run_start = i;
         } else {
-            len += 1;
-        }
-    }
-    (trimmed, len, already_norm)
-}
-
-#[cfg(feature = "alloc")]
-#[inline]
-fn push_normalized_single(buf: &mut Vec<u8>, trimmed: &[u8], already_norm: bool) -> ByteRange {
-    let off = buf.len();
-    if already_norm {
-        buf.extend_from_slice(trimmed);
-    } else {
-        let mut i = 0usize;
-        while i < trimmed.len() {
-            let b = trimmed[i];
             i += 1;
-            if is_ows(b) {
-                while i < trimmed.len() && is_ows(trimmed[i]) {
-                    i += 1;
-                }
-                buf.push(b' ');
-            } else {
-                buf.push(b);
-            }
         }
     }
-    ByteRange { off: off as u32, len: (buf.len() - off) as u32 }
+    if run_start < trimmed.len() {
+        let run_len = trimmed.len() - run_start;
+        if buf.len().checked_add(run_len)? > max_total {
+            return None;
+        }
+        buf.extend_from_slice(&trimmed[run_start..]);
+    }
+    Some(ByteRange { off: off as u32, len: (buf.len() - off) as u32 })
 }
 
 #[cfg(feature = "alloc")]
@@ -1270,91 +1256,34 @@ fn pack_policy_arena(meta: CachePolicyMeta, method_bytes: &[u8], uri_bytes: &[u8
     let cap = meta.options.max_stored_bytes;
     let max_total = if cap < u32::MAX as usize { cap } else { (u32::MAX - 1) as usize };
 
-    let mut total = method_bytes.len().checked_add(uri_bytes.len())?;
+    let mut base_total = method_bytes.len().checked_add(uri_bytes.len())?;
     if let Some(h) = host_bytes {
-        total = total.checked_add(h.len())?;
+        base_total = base_total.checked_add(h.len())?;
     }
     if let Some(e) = etag_bytes {
-        total = total.checked_add(e.len())?;
+        base_total = base_total.checked_add(e.len())?;
     }
-    if total > max_total {
+    if base_total > max_total {
         return None;
     }
 
-    match vary_src {
-        VarySource::None => {
-            let mut buf = Vec::with_capacity(total);
-            let method = push_exact(&mut buf, method_bytes);
-            let uri = push_exact(&mut buf, uri_bytes);
-            let host = match host_bytes {
-                Some(h) => push_exact(&mut buf, h),
-                None => RANGE_NONE,
-            };
-            let etag = match etag_bytes {
-                Some(e) => push_exact(&mut buf, e),
-                None => RANGE_NONE,
-            };
-            Some(CachePolicy { meta, buf, method, uri, host, etag, vary: Vec::new() })
-        }
+    let mut first_idx = [u32::MAX; MAX_VARY_FIELDS];
+    let mut multi_mask = 0u16;
+    let cap_hint = match vary_src {
+        VarySource::None => base_total,
         VarySource::FromHeaders { fields, req_headers } => {
-            let mut first_idx = [u32::MAX; MAX_VARY_FIELDS];
-            let multi_mask = index_vary_headers(fields, req_headers, &mut first_idx);
-            let mut norm_flags = 0u16;
-
+            multi_mask = index_vary_headers(fields, req_headers, &mut first_idx);
+            let mut est = base_total;
             for (k, &field) in fields.iter().enumerate() {
-                total = total.checked_add(field.len())?;
-                if first_idx[k] != u32::MAX {
-                    let bit = 1u16 << k;
-                    let val_len = if (multi_mask & bit) == 0 {
-                        let (_, len, already_norm) = normalized_single_info(req_headers[first_idx[k] as usize].1);
-                        if already_norm {
-                            norm_flags |= bit;
-                        }
-                        len
-                    } else {
-                        let (iter, _) = NormalizedHeaderByteIter::new(field, &req_headers[first_idx[k] as usize..]);
-                        iter.count()
-                    };
-                    total = total.checked_add(val_len)?;
-                }
-                if total > max_total {
-                    return None;
+                est = est.saturating_add(field.len());
+                if first_idx[k] != u32::MAX && (multi_mask & (1u16 << k)) == 0 {
+                    est = est.saturating_add(trim_ows(req_headers[first_idx[k] as usize].1).len());
                 }
             }
-
-            let mut buf = Vec::with_capacity(total);
-            let method = push_exact(&mut buf, method_bytes);
-            let uri = push_exact(&mut buf, uri_bytes);
-            let host = match host_bytes {
-                Some(h) => push_exact(&mut buf, h),
-                None => RANGE_NONE,
-            };
-            let etag = match etag_bytes {
-                Some(e) => push_exact(&mut buf, e),
-                None => RANGE_NONE,
-            };
-            let mut vary = Vec::with_capacity(fields.len());
-            for (k, &field) in fields.iter().enumerate() {
-                let name = push_exact(&mut buf, field);
-                let value = if first_idx[k] == u32::MAX {
-                    RANGE_NONE
-                } else {
-                    let bit = 1u16 << k;
-                    if (multi_mask & bit) == 0 {
-                        let trimmed = trim_ows(req_headers[first_idx[k] as usize].1);
-                        push_normalized_single(&mut buf, trimmed, (norm_flags & bit) != 0)
-                    } else {
-                        let off = buf.len();
-                        let (iter, _) = NormalizedHeaderByteIter::new(field, &req_headers[first_idx[k] as usize..]);
-                        buf.extend(iter);
-                        ByteRange { off: off as u32, len: (buf.len() - off) as u32 }
-                    }
-                };
-                vary.push(VaryEntry { name, value });
-            }
-            Some(CachePolicy { meta, buf, method, uri, host, etag, vary })
+            est.min(max_total)
         }
-        VarySource::CopyExisting { entries, old_buf } => {
+        VarySource::CopyExisting { entries, .. } => {
+            let mut total = base_total;
             for entry in entries {
                 total = total.checked_add(entry.name.len as usize)?;
                 if entry.is_present() {
@@ -1364,26 +1293,62 @@ fn pack_policy_arena(meta: CachePolicyMeta, method_bytes: &[u8], uri_bytes: &[u8
                     return None;
                 }
             }
-            let mut buf = Vec::with_capacity(total);
-            let method = push_exact(&mut buf, method_bytes);
-            let uri = push_exact(&mut buf, uri_bytes);
-            let host = match host_bytes {
-                Some(h) => push_exact(&mut buf, h),
-                None => RANGE_NONE,
-            };
-            let etag = match etag_bytes {
-                Some(e) => push_exact(&mut buf, e),
-                None => RANGE_NONE,
-            };
+            total
+        }
+    };
+
+    let mut buf = Vec::with_capacity(cap_hint);
+    let method = push_exact(&mut buf, method_bytes);
+    let uri = push_exact(&mut buf, uri_bytes);
+    let host = match host_bytes {
+        Some(h) => push_exact(&mut buf, h),
+        None => RANGE_NONE,
+    };
+    let etag = match etag_bytes {
+        Some(e) => push_exact(&mut buf, e),
+        None => RANGE_NONE,
+    };
+
+    let vary = match vary_src {
+        VarySource::None => Vec::new(),
+        VarySource::FromHeaders { fields, req_headers } => {
+            let mut vary = Vec::with_capacity(fields.len());
+            for (k, &field) in fields.iter().enumerate() {
+                if buf.len().checked_add(field.len())? > max_total {
+                    return None;
+                }
+                let name = push_exact(&mut buf, field);
+                let value = if first_idx[k] == u32::MAX {
+                    RANGE_NONE
+                } else if (multi_mask & (1u16 << k)) == 0 {
+                    let trimmed = trim_ows(req_headers[first_idx[k] as usize].1);
+                    push_normalized_single_bounded(&mut buf, trimmed, max_total)?
+                } else {
+                    let off = buf.len();
+                    let (iter, _) = NormalizedHeaderByteIter::new(field, &req_headers[first_idx[k] as usize..]);
+                    for b in iter {
+                        if buf.len() >= max_total {
+                            return None;
+                        }
+                        buf.push(b);
+                    }
+                    ByteRange { off: off as u32, len: (buf.len() - off) as u32 }
+                };
+                vary.push(VaryEntry { name, value });
+            }
+            vary
+        }
+        VarySource::CopyExisting { entries, old_buf } => {
             let mut vary = Vec::with_capacity(entries.len());
             for entry in entries {
                 let name = push_exact(&mut buf, entry.name.get(old_buf));
                 let value = if entry.is_present() { push_exact(&mut buf, entry.value.get(old_buf)) } else { RANGE_NONE };
                 vary.push(VaryEntry { name, value });
             }
-            Some(CachePolicy { meta, buf, method, uri, host, etag, vary })
+            vary
         }
-    }
+    };
+    Some(CachePolicy { meta, buf, method, uri, host, etag, vary })
 }
 
 /// Owned RFC 9111 HTTP Cache Policy decision engine (requires `alloc` or `std`).
