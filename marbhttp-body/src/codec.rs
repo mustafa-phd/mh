@@ -445,9 +445,10 @@ fn crc32_step4(c: u32, ch: [u8; 4]) -> u32 {
 
 #[inline(always)]
 fn crc32_step8(c: u32, ch: [u8; 8]) -> u32 {
-    let lo = c ^ u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+    let w = u64::from_le_bytes(ch) ^ u64::from(c);
+    let (lo, hi) = (w as u32, (w >> 32) as u32);
     (CRC32_TABLES[7][(lo & 0xFF) as usize] ^ CRC32_TABLES[6][((lo >> 8) & 0xFF) as usize] ^ CRC32_TABLES[5][((lo >> 16) & 0xFF) as usize] ^ CRC32_TABLES[4][(lo >> 24) as usize])
-        ^ (CRC32_TABLES[3][ch[4] as usize] ^ CRC32_TABLES[2][ch[5] as usize] ^ CRC32_TABLES[1][ch[6] as usize] ^ CRC32_TABLES[0][ch[7] as usize])
+        ^ (CRC32_TABLES[3][(hi & 0xFF) as usize] ^ CRC32_TABLES[2][((hi >> 8) & 0xFF) as usize] ^ CRC32_TABLES[1][((hi >> 16) & 0xFF) as usize] ^ CRC32_TABLES[0][(hi >> 24) as usize])
 }
 
 /// Updates a running ISO 3309 / RFC 1952 IEEE CRC-32 checksum (pass `0` initially) using 4-way parallel slice-by-8 lookup with O(1) GF(2) folding.
@@ -1456,10 +1457,10 @@ mod inflate {
         }
 
         #[inline(always)]
-        fn fill_fast(&mut self, table_size: usize, sym: usize, l: usize, rev: u16) {
+        fn fill_fast(fast: &mut [u16], sym: usize, l: usize, rev: u16) {
             let (entry, step, mut p) = (((l as u16) << 9) | (sym as u16), 1usize << l, rev as usize);
-            while p < table_size {
-                self.fast[p] = entry;
+            while p < fast.len() {
+                fast[p] = entry;
                 p += step;
             }
         }
@@ -1468,6 +1469,7 @@ mod inflate {
         fn build_with_long(&mut self, lengths: &[u8], next_code: &mut [u16; 16], table_size: usize) -> Result<(), CE> {
             let mut long_syms = [(0u16, 0u8, 0u16); MAX_SYMS];
             let mut n_long = 0usize;
+            let fast = &mut self.fast[..table_size];
             for (sym, &len) in lengths.iter().enumerate() {
                 if len == 0 {
                     continue;
@@ -1476,7 +1478,7 @@ mod inflate {
                 let rev = bit_rev_u16(next_code[l], len);
                 next_code[l] += 1;
                 if l <= FAST_BITS {
-                    self.fill_fast(table_size, sym, l, rev);
+                    Self::fill_fast(fast, sym, l, rev);
                 } else {
                     long_syms[n_long] = (sym as u16, len, rev);
                     n_long += 1;
@@ -1500,9 +1502,10 @@ mod inflate {
                 }
                 let f = self.fast[p];
                 let (base, sub_size, entry, step) = ((f & 0x7FF) as usize, 1usize << ((f >> 11) & 0x0F), ((len as u16) << 9) | sym, 1usize << (usize::from(len) - FAST_BITS));
+                let sub = &mut self.sub[base..base + sub_size];
                 let mut idx = (rev as usize) >> FAST_BITS;
-                while idx < sub_size {
-                    self.sub[base + idx] = entry;
+                while idx < sub.len() {
+                    sub[idx] = entry;
                     idx += step;
                 }
             }
@@ -1513,12 +1516,30 @@ mod inflate {
             let (mut counts, mut max_bits) = ([0u16; 16], 0u8);
             let mut active = [0u16; MAX_SYMS];
             let mut n_active = 0usize;
-            for (sym, &l) in lengths.iter().enumerate() {
+            bail_if!(lengths.len() > MAX_SYMS, CE::InvalidData);
+            let (chunks, rem) = lengths.as_chunks::<8>();
+            for (ci, ch) in chunks.iter().enumerate() {
+                if u64::from_ne_bytes(*ch) == 0 {
+                    continue;
+                }
+                let base = ci * 8;
+                for (j, &l) in ch.iter().enumerate() {
+                    if l > 0 {
+                        bail_if!(l > 15, CE::InvalidData);
+                        counts[l as usize] += 1;
+                        max_bits = max_bits.max(l);
+                        active[n_active] = (u16::from(l) << 12) | ((base + j) as u16);
+                        n_active += 1;
+                    }
+                }
+            }
+            let rem_base = chunks.len() * 8;
+            for (j, &l) in rem.iter().enumerate() {
                 if l > 0 {
-                    bail_if!(l > 15 || n_active >= MAX_SYMS, CE::InvalidData);
+                    bail_if!(l > 15, CE::InvalidData);
                     counts[l as usize] += 1;
                     max_bits = max_bits.max(l);
-                    active[n_active] = (u16::from(l) << 12) | (sym as u16);
+                    active[n_active] = (u16::from(l) << 12) | ((rem_base + j) as u16);
                     n_active += 1;
                 }
             }
@@ -1548,12 +1569,13 @@ mod inflate {
             if usize::from(max_bits) > FAST_BITS {
                 return self.build_with_long(lengths, &mut next_code, table_size);
             }
+            let fast = &mut self.fast[..table_size];
             for &packed in &active[..n_active] {
                 let (len, sym) = ((packed >> 12) as u8, (packed & 0x0FFF) as usize);
                 let l = len as usize;
                 let rev = bit_rev_u16(next_code[l], len);
                 next_code[l] += 1;
-                self.fill_fast(table_size, sym, l, rev);
+                Self::fill_fast(fast, sym, l, rev);
             }
             Ok(())
         }
@@ -1770,11 +1792,13 @@ mod inflate {
                 let b = output[src];
                 output[start..start + take].fill(b);
             } else {
-                output.copy_within(src..start, start);
+                let (prev, cur) = output.split_at_mut(start);
+                cur[..dist].copy_from_slice(&prev[src..start]);
                 let mut copied = dist;
                 while copied < take {
                     let step = copied.min(take - copied);
-                    output.copy_within(start..start + step, start + copied);
+                    let (done, rest) = cur.split_at_mut(copied);
+                    rest[..step].copy_from_slice(&done[..step]);
                     copied += step;
                 }
             }
@@ -4706,77 +4730,61 @@ mod deflate {
         }
     }
 
-    macro_rules! impl_wrapper_encoder {
-        ($name:ident, $trailer_ty:ty, $init_trailer:expr, $hdr_expr:expr, $doc:literal, $new_doc:literal, $lvl_doc:literal) => {
-            #[doc = $doc]
-            #[derive(Clone, Debug)]
-            pub struct $name {
-                core: WrapperEncCore,
-                trailer: $trailer_ty,
-            }
-
-            impl Default for $name {
-                #[inline]
-                fn default() -> Self {
-                    Self::new()
-                }
-            }
-
-            impl $name {
-                #[doc = $new_doc]
-                #[inline]
-                pub fn new() -> Self {
-                    Self::with_level(CompressionLevel::Default)
-                }
-
-                #[doc = $lvl_doc]
-                #[inline]
-                pub fn with_level(level: CompressionLevel) -> Self {
-                    Self { core: WrapperEncCore::with_level(level), trailer: $init_trailer }
-                }
-
-                /// Returns the configured [`CompressionLevel`].
-                #[inline(always)]
-                pub const fn level(&self) -> CompressionLevel {
-                    self.core.deflate.level()
-                }
-            }
-
-            impl StreamCodec for $name {
-                fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
-                    let level = self.core.deflate.level();
-                    let hdr = ($hdr_expr)(level);
-                    self.core.process(&hdr, input, output, is_eof, &mut self.trailer)
-                }
-
-                fn sync_flush(&mut self, output: &mut [u8]) -> Result<CodecProgress, CE> {
-                    let level = self.core.deflate.level();
-                    let hdr = ($hdr_expr)(level);
-                    self.core.sync_flush(&hdr, output)
-                }
-
-                #[inline(always)]
-                fn is_finished(&self) -> bool {
-                    self.core.is_finished()
-                }
-
-                fn reset(&mut self) {
-                    self.core.reset();
-                    self.trailer = $init_trailer;
-                }
-            }
-        };
+    /// Pure-Rust, zero-dependency streaming RFC 1950 zlib encoder implementing [`StreamCodec`].
+    #[derive(Clone, Debug)]
+    pub struct ZlibEncoder {
+        core: WrapperEncCore,
+        trailer: ZlibTrailer,
     }
 
-    impl_wrapper_encoder!(
-        ZlibEncoder,
-        ZlibTrailer,
-        ZlibTrailer(1),
-        |lvl: CompressionLevel| [0x78u8, lvl.zlib_flg()],
-        "Pure-Rust, zero-dependency streaming RFC 1950 zlib encoder implementing [`StreamCodec`].",
-        "Creates a new streaming RFC 1950 zlib encoder using [`CompressionLevel::Default`].",
-        "Creates a new streaming RFC 1950 zlib encoder with the given [`CompressionLevel`]."
-    );
+    impl Default for ZlibEncoder {
+        #[inline]
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl ZlibEncoder {
+        /// Creates a new streaming RFC 1950 zlib encoder using [`CompressionLevel::Default`].
+        #[inline]
+        pub fn new() -> Self {
+            Self::with_level(CompressionLevel::Default)
+        }
+
+        /// Creates a new streaming RFC 1950 zlib encoder with the given [`CompressionLevel`].
+        #[inline]
+        pub fn with_level(level: CompressionLevel) -> Self {
+            Self { core: WrapperEncCore::with_level(level), trailer: ZlibTrailer(1) }
+        }
+
+        /// Returns the configured [`CompressionLevel`].
+        #[inline(always)]
+        pub const fn level(&self) -> CompressionLevel {
+            self.core.deflate.level()
+        }
+    }
+
+    impl StreamCodec for ZlibEncoder {
+        fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
+            let hdr = [0x78u8, self.core.deflate.level().zlib_flg()];
+            self.core.process(&hdr, input, output, is_eof, &mut self.trailer)
+        }
+
+        fn sync_flush(&mut self, output: &mut [u8]) -> Result<CodecProgress, CE> {
+            let hdr = [0x78u8, self.core.deflate.level().zlib_flg()];
+            self.core.sync_flush(&hdr, output)
+        }
+
+        #[inline(always)]
+        fn is_finished(&self) -> bool {
+            self.core.is_finished()
+        }
+
+        fn reset(&mut self) {
+            self.core.reset();
+            self.trailer = ZlibTrailer(1);
+        }
+    }
 
     /// Pure-Rust, zero-dependency streaming RFC 1952 gzip encoder implementing [`StreamCodec`]
     /// with optional RFC 1952 header metadata ([`super::GzipHeader`]).

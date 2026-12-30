@@ -7,12 +7,10 @@ use marbhttp_body::codec::{ContentEncoding, DEFAULT_MAX_ZSTD_WINDOW_BYTES};
 
 #[test]
 fn zstd_content_encoding_and_defaults_no_std() {
-    assert_eq!(DEFAULT_MAX_ZSTD_WINDOW_BYTES, 8 * 1024 * 1024);
-    assert_eq!(ContentEncoding::from_token(b"zstd"), Ok(ContentEncoding::Zstd));
-    assert_eq!(ContentEncoding::from_token(b"ZSTD"), Ok(ContentEncoding::Zstd));
-    assert_eq!(ContentEncoding::from_token(b"ZsTd"), Ok(ContentEncoding::Zstd));
-    assert_eq!(ContentEncoding::Zstd.as_str(), "zstd");
-    assert_eq!(ContentEncoding::Zstd.header_value(), Some("zstd"));
+    assert_eq!((DEFAULT_MAX_ZSTD_WINDOW_BYTES, ContentEncoding::Zstd.as_str(), ContentEncoding::Zstd.header_value()), (8 * 1024 * 1024, "zstd", Some("zstd")));
+    for tok in [b"zstd", b"ZSTD", b"ZsTd"] {
+        assert_eq!(ContentEncoding::from_token(tok), Ok(ContentEncoding::Zstd));
+    }
 }
 
 #[cfg(feature = "alloc")]
@@ -511,21 +509,14 @@ mod alloc_zstd_tests {
         bw7.push_bits(0, 1);
         b7.extend_from_slice(&bw7.finish());
 
-        // Compute expected output step by step:
-        let mut expected = b"0123456789".to_vec();
-        expected.extend_from_slice(b"aaaa"); // b2
-        expected.extend_from_slice(b"baaa"); // b3
-        expected.extend_from_slice(b"aaa"); // b4
-        let start5 = expected.len() - 8;
-        let m5 = expected[start5..start5 + 3].to_vec();
-        expected.extend_from_slice(&m5); // b5
-        let start6 = expected.len() - 7;
-        let m6 = expected[start6..start6 + 3].to_vec();
-        expected.extend_from_slice(&m6); // b6
-        expected.extend_from_slice(b"WXYZ"); // b7 lits
-        let start7 = expected.len() - 8;
-        let m7 = expected[start7..start7 + 4].to_vec();
-        expected.extend_from_slice(&m7); // b7 match
+        let mut expected = b"0123456789aaaabaaaaaa".to_vec();
+        for (back, len) in [(8usize, 3usize), (7, 3)] {
+            let s = expected.len() - back;
+            expected.extend_from_within(s..s + len);
+        }
+        expected.extend_from_slice(b"WXYZ");
+        let s7 = expected.len() - 8;
+        expected.extend_from_within(s7..s7 + 4);
 
         let frame = wrap_blocks(0x24, &[expected.len() as u8], &[(0, b"0123456789"), (2, &b2), (2, &b3), (2, &b4), (2, &b5), (2, &b6), (2, &b7)], Some(&expected));
         assert_decodes_both(&frame, &expected);
@@ -679,56 +670,38 @@ mod alloc_zstd_tests {
 
     #[test]
     fn prealloc_window_rejection_dict_rejection_checksum_trailing_eof_and_latching() {
-        // 1. Oversized Window_Size (exponent 14 -> 16 MiB > default 8 MiB) rejected BEFORE allocation + latched until reset().
+        // 1. Oversized Window_Size (16 MiB > 8 MiB) rejected pre-alloc + latched until reset().
         let big_win = [ZSTD_MAGIC.as_slice(), &[0x00, 14 << 3]].concat();
         let mut dec = ZstdDecoder::new();
-        assert_eq!(dec.process(&big_win, &mut [0u8; 64], true), Err(CodecError::DecompressedTooLarge));
-        assert_eq!(dec.process(&frame_raw(b"ok", true, false, 0), &mut [0u8; 64], true), Err(CodecError::DecompressedTooLarge));
+        assert_eq!((dec.process(&big_win, &mut [0u8; 64], true), dec.process(&frame_raw(b"ok", true, false, 0), &mut [0u8; 64], true)), (Err(CodecError::DecompressedTooLarge), Err(CodecError::DecompressedTooLarge)));
         dec.reset();
         assert_eq!(codec_all(dec, &frame_raw(b"ok", true, false, 0)).unwrap(), b"ok");
 
         // 2-4. Oversized single-segment FCS, external dict (1..=3), reserved bit, and unused bit rejected pre-alloc.
         let big_fcs = [ZSTD_MAGIC.as_slice(), &[0x20 | (2 << 6)], &(1u32 << 30).to_le_bytes()].concat();
         assert_eq!(ZstdDecoder::with_max_window_bytes(4096).process(&big_fcs, &mut [0u8; 64], true), Err(CodecError::DecompressedTooLarge));
-        for (fhd, expected_err) in [
-            (1u8, CodecError::UnsupportedMethod),
-            (2, CodecError::UnsupportedMethod),
-            (3, CodecError::UnsupportedMethod),
-            (0x08, CodecError::UnsupportedMethod), // reserved bit
-            (0x10, CodecError::InvalidData),       // unused bit
-        ] {
-            let hdr = [ZSTD_MAGIC.as_slice(), &[fhd]].concat();
-            assert_eq!(ZstdDecoder::new().process(&hdr, &mut [0u8; 64], true), Err(expected_err));
+        for (fhd, expected_err) in [(1u8, CodecError::UnsupportedMethod), (2, CodecError::UnsupportedMethod), (3, CodecError::UnsupportedMethod), (0x08, CodecError::UnsupportedMethod), (0x10, CodecError::InvalidData)] {
+            assert_eq!(ZstdDecoder::new().process(&[ZSTD_MAGIC.as_slice(), &[fhd]].concat(), &mut [0u8; 64], true), Err(expected_err));
         }
 
         // 5. Checksum mismatch + latching.
         let mut bad_ck = frame_raw(b"checksum-test", true, true, 0);
         *bad_ck.last_mut().unwrap() ^= 0x01;
         let mut dec_ck = ZstdDecoder::new();
-        assert_eq!(run_codec_chunked(&mut dec_ck, &bad_ck, 5, 5), Err(CodecError::ChecksumMismatch));
-        assert_eq!(dec_ck.process(b"", &mut [0u8; 8], true), Err(CodecError::ChecksumMismatch));
+        assert_eq!((run_codec_chunked(&mut dec_ck, &bad_ck, 5, 5), dec_ck.process(b"", &mut [0u8; 8], true)), (Err(CodecError::ChecksumMismatch), Err(CodecError::ChecksumMismatch)));
         dec_ck.reset();
         assert_eq!(codec_all(dec_ck, &frame_raw(b"ok", true, true, 0)).unwrap(), b"ok");
 
-        // 6. Trailing garbage (1 byte and 4 bytes) rejected with InvalidData; truncated skippable magic byte rejected with UnexpectedEof.
+        // 6-8. Trailing garbage, truncated skippable magic, every byte truncation, and FCS mismatch.
         let valid = frame_raw(b"clean", true, true, 0);
-        for garbage in [b"!".as_slice(), b"GARB".as_slice()] {
-            let mut with_garbage = valid.clone();
-            with_garbage.extend_from_slice(garbage);
-            assert_eq!(codec_all(ZstdDecoder::new(), &with_garbage), Err(CodecError::InvalidData));
+        for (tail, err) in [(b"!".as_slice(), CodecError::InvalidData), (b"GARB", CodecError::InvalidData), (&[0x58], CodecError::UnexpectedEof)] {
+            assert_eq!(codec_all(ZstdDecoder::new(), &[valid.as_slice(), tail].concat()), Err(err));
         }
-        let mut trunc_skip = valid.clone();
-        trunc_skip.push(0x58); // first byte of skippable magic 0x184D2A58
-        assert_eq!(codec_all(ZstdDecoder::new(), &trunc_skip), Err(CodecError::UnexpectedEof));
-
-        // 7. Truncation at every byte boundary returns UnexpectedEof.
         for cut in 0..valid.len() {
             assert_eq!(codec_all(ZstdDecoder::new(), &valid[..cut]), Err(CodecError::UnexpectedEof));
         }
-
-        // 8. Frame_Content_Size mismatch -> InvalidData.
         let mut bad_fcs = frame_raw(b"hello", true, false, 0);
-        bad_fcs[5] = 6; // declare 6 bytes instead of 5
+        bad_fcs[5] = 6;
         assert_eq!(codec_all(ZstdDecoder::new(), &bad_fcs), Err(CodecError::InvalidData));
     }
 

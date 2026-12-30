@@ -475,23 +475,22 @@ impl<'a> TrailerAllowlist<'a> {
     const fn has_known(&self) -> bool {
         (self.known_mask[0] | self.known_mask[1]) != 0
     }
+    #[inline]
+    fn insert_slot(&mut self, idx: usize) {
+        let (mut slot, want_tag) = allowlist_slot_and_tag(hash_header_ci(self.custom[idx], self.seed));
+        while self.slots[slot] != ALLOWLIST_EMPTY_SLOT {
+            slot = (slot + 1) & (ALLOWLIST_SLOTS - 1);
+        }
+        self.slots[slot] = want_tag | (idx as u8);
+    }
     #[cold]
     #[inline(never)]
     fn promote_to_hash_table(&mut self, auto_seed: bool) {
         if auto_seed {
             self.seed = fold_allowlist_seed(next_allowlist_seed());
         }
-        let mut j = 0;
-        while j < ALLOWLIST_INLINE_MAX {
-            let (mut slot, want_tag) = allowlist_slot_and_tag(hash_header_ci(self.custom[j], self.seed));
-            while self.slots[slot] != ALLOWLIST_EMPTY_SLOT {
-                slot += 1;
-                if slot == ALLOWLIST_SLOTS {
-                    slot = 0;
-                }
-            }
-            self.slots[slot] = want_tag | (j as u8);
-            j += 1;
+        for j in 0..ALLOWLIST_INLINE_MAX {
+            self.insert_slot(j);
         }
     }
     #[inline]
@@ -552,26 +551,13 @@ impl<'a> TrailerAllowlist<'a> {
         self.custom_len_mask = saved_len_mask;
         let (cur, prev) = (self.custom_len as usize, saved_len as usize);
         if cur > prev {
-            let mut i = prev;
-            while i < cur {
-                self.custom[i] = b"";
-                i += 1;
-            }
+            self.custom[prev..cur].fill(b"");
             self.custom_len = saved_len;
             if cur > ALLOWLIST_INLINE_MAX {
                 self.slots.fill(ALLOWLIST_EMPTY_SLOT);
                 if prev > ALLOWLIST_INLINE_MAX {
-                    let mut j = 0;
-                    while j < prev {
-                        let (mut slot, want_tag) = allowlist_slot_and_tag(hash_header_ci(self.custom[j], self.seed));
-                        while self.slots[slot] != ALLOWLIST_EMPTY_SLOT {
-                            slot += 1;
-                            if slot == ALLOWLIST_SLOTS {
-                                slot = 0;
-                            }
-                        }
-                        self.slots[slot] = want_tag | (j as u8);
-                        j += 1;
+                    for j in 0..prev {
+                        self.insert_slot(j);
                     }
                 }
             }
@@ -1082,35 +1068,25 @@ marbhttp_body::define_decode_wrappers!(SC, SE, decode_secure_cl, decode_secure_c
 #[doc = "Trait unifying compact [`SecureBodyConfig`] and allowlist-carrying [`SecureEncodePolicy`] outbound encoder policies."]
 pub trait SecureOutboundPolicy: marbhttp_body::EncodePolicy + Copy {
     #[doc = "Checks an outbound trailer against this policy and an additional runtime slice allowlist."]
-    fn check_with_slice_allowlist(&self, count: usize, total_bytes: usize, name: &[u8], value: &[u8], has_us: bool, allowlist: &[&[u8]]) -> Result<(), EncodeError>;
-    #[doc = "Checks an outbound trailer against this policy and an additional compiled [`TrailerAllowlist`]."]
-    fn check_with_compiled_allowlist(&self, count: usize, total_bytes: usize, name: &[u8], value: &[u8], has_us: bool, allowlist: &TrailerAllowlist<'_>) -> Result<(), EncodeError>;
-}
-impl SecureOutboundPolicy for SC {
     #[inline]
     fn check_with_slice_allowlist(&self, count: usize, total_bytes: usize, name: &[u8], value: &[u8], has_us: bool, allowlist: &[&[u8]]) -> Result<(), EncodeError> {
         if allowlist.len() <= ALLOWLIST_INLINE_MAX {
-            check_outbound_trailer(count, total_bytes, name, value, has_us, OutboundTrailerLimits::from_config(*self), None)?;
+            self.check_trailer(count, total_bytes, name, value, has_us)?;
             return check_small_slice_allowlist(name, allowlist);
         }
         let compiled = TrailerAllowlist::try_from_slice(allowlist)?;
         self.check_with_compiled_allowlist(count, total_bytes, name, value, has_us, &compiled)
     }
+    #[doc = "Checks an outbound trailer against this policy and an additional compiled [`TrailerAllowlist`]."]
+    fn check_with_compiled_allowlist(&self, count: usize, total_bytes: usize, name: &[u8], value: &[u8], has_us: bool, allowlist: &TrailerAllowlist<'_>) -> Result<(), EncodeError>;
+}
+impl SecureOutboundPolicy for SC {
     #[inline(always)]
     fn check_with_compiled_allowlist(&self, count: usize, total_bytes: usize, name: &[u8], value: &[u8], has_us: bool, allowlist: &TrailerAllowlist<'_>) -> Result<(), EncodeError> {
         check_outbound_trailer_dual(count, total_bytes, name, value, has_us, OutboundTrailerLimits::from_config(*self), [Some(allowlist), None])
     }
 }
 impl SecureOutboundPolicy for SecureEncodePolicy {
-    #[inline]
-    fn check_with_slice_allowlist(&self, count: usize, total_bytes: usize, name: &[u8], value: &[u8], has_us: bool, allowlist: &[&[u8]]) -> Result<(), EncodeError> {
-        if allowlist.len() <= ALLOWLIST_INLINE_MAX {
-            check_outbound_trailer(count, total_bytes, name, value, has_us, self.limits, self.allowlist_ref())?;
-            return check_small_slice_allowlist(name, allowlist);
-        }
-        let compiled = TrailerAllowlist::try_from_slice(allowlist)?;
-        self.check_with_compiled_allowlist(count, total_bytes, name, value, has_us, &compiled)
-    }
     #[inline(always)]
     fn check_with_compiled_allowlist(&self, count: usize, total_bytes: usize, name: &[u8], value: &[u8], has_us: bool, allowlist: &TrailerAllowlist<'_>) -> Result<(), EncodeError> {
         check_outbound_trailer_dual(count, total_bytes, name, value, has_us, self.limits, [Some(allowlist), self.allowlist_ref()])
