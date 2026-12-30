@@ -328,20 +328,14 @@ impl HeaderBlockScratch {
     }
 
     #[inline(always)]
-    pub(crate) fn begin_h2c_inline(&mut self) -> bool {
-        if self.slow_dirty || self.static_key != 0 {
+    pub(crate) fn begin_h2c_inline(&mut self) -> Option<FieldBlockInlineParts<'_>> {
+        if self.slow_dirty || self.static_key != 0 || self.block.inline_parts_mut().is_none() {
             self.clear_cold();
         }
-        let Some(parts) = self.block.inline_parts_mut() else {
-            self.clear_cold();
-            let Some(parts) = self.block.inline_parts_mut() else { return false };
-            (*parts.buf_len, *parts.hdr_len, *parts.prov_packed) = (0, 0, 0);
-            (self.block_stamp, self.priority_val, self.never_indexed_mask, self.fast_req_valid) = (0, SPAN_NONE, 0, false);
-            return true;
-        };
+        let parts = self.block.inline_parts_mut()?;
         (*parts.buf_len, *parts.hdr_len, *parts.prov_packed) = (0, 0, 0);
         (self.block_stamp, self.priority_val, self.never_indexed_mask, self.fast_req_valid) = (0, SPAN_NONE, 0, false);
-        true
+        Some(parts)
     }
 
     #[inline(always)]

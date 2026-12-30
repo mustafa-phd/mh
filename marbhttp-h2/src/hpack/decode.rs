@@ -1,7 +1,7 @@
 //! RFC 7541 HPACK decoder with HPACK-bomb defense, prefix/tail block caching, and inline-first scratch decoding.
 
 use super::{
-    admit_or_init_sig, decode_int, decode_int_fast, eq_block_inline, next_seed64, split_hpack_str_at, static_entry_meta, static_span_header,
+    admit_or_init_sig, decode_int, decode_int_fast, eq_same_len_block, next_seed64, split_hpack_str_at, static_entry_meta, static_span_header,
     table::{DynamicTable, HeaderBlockScratch, EMPTY_FAST_REQ},
     BLOCK_HDR_MAX, CACHE_RECENT_LEN, CACHE_WAYS, DEC_CACHE_SETS, DEC_CACHE_SLOTS, DEFAULT_HEADER_TABLE_SIZE, DYN_META_IS_PRIORITY, HPACK_ENTRY_OVERHEAD, NO_REQ_TABLE_SIZE_UPDATE, RK_AUTH, RK_CL, RK_METHOD, RK_OTHER,
     RK_PATH, RK_REG, RK_SCHEME, SPAN_NONE, STATIC_FAST_CAP, STATIC_LEN, STATIC_META_U32, STATIC_PACKED_BUF,
@@ -357,8 +357,7 @@ struct MruHdr {
 }
 
 impl MruHdr {
-    const EMPTY: Self =
-        Self { stamp: 0, dyn_gen: 0, dyn_gen_mask: 0, ins_replay_mask: 0, list_size: 0, inline_wire_len: u16::MAX, tail_vpos: 0, tail_vstart: 0, max_val_bound: 0, slot_idx: 0, hdr_len: 0, flags: 0, _pad: 0 };
+    const EMPTY: Self = Self { stamp: 0, dyn_gen: 0, dyn_gen_mask: 0, ins_replay_mask: 0, list_size: 0, inline_wire_len: 0, tail_vpos: 0, tail_vstart: 0, max_val_bound: 0, slot_idx: 0, hdr_len: 0, flags: 0, _pad: 0 };
 }
 
 #[derive(Clone, Debug)]
@@ -407,7 +406,7 @@ impl DecCache {
             dyn_gen_mask: slot.dyn_gen_mask,
             ins_replay_mask: 0u64.wrapping_sub(u64::from(slot.ins_mask != 0)),
             list_size: slot.list_size,
-            inline_wire_len: if wl.wrapping_sub(1) < WIRE_INLINE_MAX { slot.wire_len } else { u16::MAX },
+            inline_wire_len: if wl.wrapping_sub(1) < WIRE_INLINE_MAX { slot.wire_len } else { 0 },
             tail_vpos: if wl <= WIRE_INLINE_MAX { slot.tail_vpos } else { 0 },
             tail_vstart: slot.tail_vstart,
             max_val_bound: slot.fast_req.max_val_bound,
@@ -1201,23 +1200,20 @@ impl HpackDecoder {
 
     #[inline(always)]
     fn eq_wire_inline(wire_inline: &[u8; WIRE_INLINE_MAX], block: &[u8], len: usize) -> bool {
-        eq_block_inline(&wire_inline[..len], &block[..len])
+        eq_same_len_block(&wire_inline[..len], &block[..len])
     }
 
     #[cold]
     #[inline(never)]
-    fn copy_mru_cold(&self, scratch: &mut HeaderBlockScratch) {
-        let Some(cache) = self.cache.as_deref() else { return };
-        let mru_idx = (cache.mru.slot_idx as usize) & (DEC_CACHE_SLOTS - 1);
-        Self::copy_block_slot(cache, &cache.arena.slots[mru_idx], scratch);
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn replay_mru_cold(&mut self) {
+    fn finish_mru_cold(&mut self, scratch: &mut HeaderBlockScratch, need_copy: bool, need_replay: bool) {
         let Some(cache) = self.cache.as_deref() else { return };
         let (mru_idx, stamp) = ((cache.mru.slot_idx as usize) & (DEC_CACHE_SLOTS - 1), cache.mru.stamp);
-        self.replay_block_slot(mru_idx, stamp);
+        if need_copy {
+            Self::copy_block_slot(cache, &cache.arena.slots[mru_idx], scratch);
+        }
+        if need_replay {
+            self.replay_block_slot(mru_idx, stamp);
+        }
     }
 
     #[inline(never)]
@@ -1260,11 +1256,10 @@ impl HpackDecoder {
                 let m = &cache.mru;
                 if ((m.dyn_gen ^ self.dyn_gen) & m.dyn_gen_mask) == 0 {
                     if (m.inline_wire_len as usize) == len && max_list >= (m.list_size as usize) && Self::eq_wire_inline(&cache.mru_wire, block, len) {
-                        if scratch.block_stamp != m.stamp {
-                            self.copy_mru_cold(scratch);
-                        }
-                        if (((cache.last_replace_gen ^ self.dyn_gen) | (cache.last_replace_key ^ m.stamp)) & m.ins_replay_mask) != 0 {
-                            self.replay_mru_cold();
+                        let need_copy = scratch.block_stamp ^ m.stamp;
+                        let need_replay = ((cache.last_replace_gen ^ self.dyn_gen) | (cache.last_replace_key ^ m.stamp)) & m.ins_replay_mask;
+                        if (need_copy | need_replay) != 0 {
+                            self.finish_mru_cold(scratch, need_copy != 0, need_replay != 0);
                         }
                         return Ok(());
                     }

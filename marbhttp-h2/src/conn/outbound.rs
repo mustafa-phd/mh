@@ -489,6 +489,16 @@ impl H2Connection {
         self.mark_ping_strikes_reset();
     }
 
+    #[inline(always)]
+    fn write_buf_headers_frame(&mut self, stream_id: u32, end_stream: bool, plen: usize, pad_len: u8, max_f: u32, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
+        let ob = self.ensure_outbound();
+        if pad_len == 0 && plen <= max_f as usize {
+            Self::write_single_headers_frame(stream_id, end_stream, &mut ob.buf, out)
+        } else {
+            write_header_frames(stream_id, end_stream, &ob.buf[FRAME_HEADER_LEN..], max_f, pad_len, out)
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn write_varied_outbound_vec(&mut self, (stream_id, end_stream, max_f): (u32, bool, u32), (slot, idx): (usize, usize), lv: &[u8], out: &mut dyn ByteSink) -> Result<Option<usize>, H2Error> {
@@ -501,12 +511,7 @@ impl H2Connection {
         };
         let saved_rng = self.cold.as_deref().map(|c| c.padding_rng_state);
         let pad_len = self.header_pad_len(plen, 0, max_f);
-        let w = if pad_len == 0 && plen <= max_f as usize {
-            Self::write_single_headers_frame(stream_id, end_stream, &mut self.ensure_outbound().buf, out)
-        } else {
-            write_header_frames(stream_id, end_stream, &self.ensure_outbound().buf[FRAME_HEADER_LEN..], max_f, pad_len, out)
-        }
-        .inspect_err(|_| self.restore_padding_rng(saved_rng))?;
+        let w = self.write_buf_headers_frame(stream_id, end_stream, plen, pad_len, max_f, out).inspect_err(|_| self.restore_padding_rng(saved_rng))?;
         self.finish_miss_fps_write(dyn_fp, path_fp);
         Ok(Some(w))
     }
@@ -602,17 +607,14 @@ impl H2Connection {
                 match hit {
                     crate::hpack::OutboundCacheMatch::Exact(meta) => {
                         let extra = self.check_outbound_precond(precond, meta)?;
-                        if self.config.outbound_padding == H2PaddingPolicy::Disabled {
+                        if let Some(wlen) = self.outbound.as_deref().and_then(|ob| ob.hpack.mru_cached_outbound_wire()).map(<[u8]>::len) {
+                            let (saved_rng, pad_len) = (self.cold.as_deref().map(|c| c.padding_rng_state), self.header_pad_len(wlen, 0, max_f));
                             if let Some(wire) = self.outbound.as_deref().and_then(|ob| ob.hpack.mru_cached_outbound_wire()) {
-                                let w = Self::write_cached_headers_frame(stream_id, end_stream, wire, max_f, out)?;
-                                self.mark_ping_strikes_reset();
-                                return Ok((meta, extra, w));
-                            }
-                        } else if let Some(wlen) = self.outbound.as_deref().and_then(|ob| ob.hpack.mru_cached_outbound_wire()).map(<[u8]>::len) {
-                            let saved_rng = self.cold.as_deref().map(|c| c.padding_rng_state);
-                            let pad_len = self.header_pad_len(wlen, 0, max_f);
-                            if let Some(wire) = self.outbound.as_deref().and_then(|ob| ob.hpack.mru_cached_outbound_wire()) {
-                                let w = write_header_frames(stream_id, end_stream, wire, max_f, pad_len, out).inspect_err(|_| self.restore_padding_rng(saved_rng))?;
+                                let w = if pad_len == 0 {
+                                    Self::write_cached_headers_frame(stream_id, end_stream, wire, max_f, out)?
+                                } else {
+                                    write_header_frames(stream_id, end_stream, wire, max_f, pad_len, out).inspect_err(|_| self.restore_padding_rng(saved_rng))?
+                                };
                                 self.mark_ping_strikes_reset();
                                 return Ok((meta, extra, w));
                             }
@@ -650,14 +652,12 @@ impl H2Connection {
             let plen = self.outbound.as_deref().map_or(0, |o| o.buf.len() - FRAME_HEADER_LEN);
             let fixed_prefix = if matches!(precond, OutboundPrecond::PushPromise { .. }) { 4 } else { 0 };
             let pad_len = self.header_pad_len(plen, fixed_prefix, max_f);
-            let ob = self.ensure_outbound();
             let w = if let OutboundPrecond::PushPromise { assoc_sid, promised_sid } = precond {
-                write_push_promise_frames(assoc_sid, promised_sid, &ob.buf[FRAME_HEADER_LEN..], max_f, pad_len, out)?
-            } else if pad_len == 0 && plen <= max_f as usize {
-                Self::write_single_headers_frame(stream_id, end_stream, &mut ob.buf, out)?
+                write_push_promise_frames(assoc_sid, promised_sid, &self.ensure_outbound().buf[FRAME_HEADER_LEN..], max_f, pad_len, out)?
             } else {
-                write_header_frames(stream_id, end_stream, &ob.buf[FRAME_HEADER_LEN..], max_f, pad_len, out)?
+                self.write_buf_headers_frame(stream_id, end_stream, plen, pad_len, max_f, out)?
             };
+            let ob = self.ensure_outbound();
             ob.hpack.commit_tx_log(&log);
             ob.hpack.commit_pending_size_updates();
             if !had_size_updates && !matches!(precond, OutboundPrecond::PushPromise { .. }) && log.is_no_mutation() {
@@ -782,23 +782,20 @@ impl H2Connection {
                 let pad_len = self.select_pad_len(chunk_len, frame_surplus.min(win_surplus));
                 let pad_overhead = if pad_len > 0 { 1 + pad_len as usize } else { 0 };
                 let wire_len = chunk_len + pad_overhead;
-                let mut flags = if end_stream && is_last { FrameFlags::END_STREAM } else { 0 };
-                if pad_len > 0 {
-                    flags |= FrameFlags::PADDED;
-                }
+                let flags = if end_stream && is_last { FrameFlags::END_STREAM } else { 0 } | if pad_len > 0 { FrameFlags::PADDED } else { 0 };
                 FrameHeader { length: wire_len as u32, frame_type: FrameType::Data, flags, stream_id }.encode(&mut hdr)?;
-                out.try_extend_from_slice(&hdr)?;
                 if pad_len > 0 {
+                    out.try_extend_from_slice(&hdr)?;
                     out.try_push(pad_len)?;
-                }
-                if take0 > 0 {
-                    out.try_extend_from_slice(&r0[..take0])?;
-                }
-                if take1 > 0 {
-                    out.try_extend_from_slice(&r1[..take1])?;
-                }
-                if pad_len > 0 {
+                    if take0 > 0 {
+                        out.try_extend_from_slice(&r0[..take0])?;
+                    }
+                    if take1 > 0 {
+                        out.try_extend_from_slice(&r1[..take1])?;
+                    }
                     out.try_extend_zeros(pad_len as usize)?;
+                } else {
+                    write_frame_parts(&hdr, &r0[..take0], &r1[..take1], 0, out)?;
                 }
                 total_flow_len += wire_len;
                 rem_payload -= chunk_len;
