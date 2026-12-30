@@ -544,12 +544,29 @@ fn record_vary_hit(first_idx: &mut [u32; MAX_VARY_FIELDS], multi_mask: &mut u16,
     }
 }
 
+/// Computes O(1) length and first-byte bitmasks over Vary field names for fast header rejection.
+#[inline(always)]
+fn vary_masks(fields: &[&[u8]]) -> (u64, u32) {
+    let (mut len_mask, mut first_mask) = (0u64, 0u32);
+    for &field in fields {
+        if !field.is_empty() {
+            len_mask |= 1u64 << field.len().min(63);
+            first_mask |= 1u32 << (field[0] & 31);
+        }
+    }
+    (len_mask, first_mask)
+}
+
 /// Indexes `headers` in a single pass against `fields`, recording the first matching header index
 /// (`u32::MAX` if absent) and a bitmask of fields with multiple matches.
 #[inline]
 fn index_vary_headers(fields: &[&[u8]], headers: &[(&[u8], &[u8])], first_idx: &mut [u32; MAX_VARY_FIELDS]) -> u16 {
+    let (len_mask, first_mask) = vary_masks(fields);
     let mut multi_mask = 0u16;
     for (hdr_i, &(name, _)) in headers.iter().enumerate() {
+        if name.is_empty() || (len_mask & (1u64 << name.len().min(63))) == 0 || (first_mask & (1u32 << (name[0] & 31))) == 0 {
+            continue;
+        }
         for (k, &field) in fields.iter().enumerate() {
             if crate::simd::eq_ci(name, field) {
                 record_vary_hit(first_idx, &mut multi_mask, k, hdr_i);
@@ -626,28 +643,32 @@ struct ScannedRequest<'a> {
 }
 
 impl<'a> ScannedRequest<'a> {
-    #[inline]
+    #[inline(always)]
     fn feed(&mut self, name: &[u8], val: &'a [u8], parse_cc: bool) {
-        let Some(kh) = classify_known_header(name) else {
-            return;
-        };
-        match kh {
-            KnownHeader::CacheControl if parse_cc => {
-                if let Ok(parsed) = parse_cache_control(val) {
-                    self.saw_cc = true;
-                    self.cc.merge(parsed);
-                }
-            }
-            KnownHeader::Pragma if parse_cc && !self.saw_cc && !self.pragma_no_cache && TokenListIter::new(val).any(|tok| crate::simd::eq_ci(tok, b"no-cache")) => {
-                self.pragma_no_cache = true;
-            }
-            KnownHeader::Authorization => self.has_authorization = true,
-            KnownHeader::Host if self.host.is_none() => {
+        match name.len() {
+            4 if self.host.is_none() && (name[0] | 0x20) == b'h' && crate::simd::eq_ci(name, b"host") => {
                 let h = trim_ows(val);
                 if !h.is_empty() {
                     self.host = Some(h);
                 }
             }
+            6 if parse_cc && !self.saw_cc && !self.pragma_no_cache && (name[0] | 0x20) == b'p' && crate::simd::eq_ci(name, b"pragma") => {
+                if TokenListIter::new(val).any(|tok| crate::simd::eq_ci(tok, b"no-cache")) {
+                    self.pragma_no_cache = true;
+                }
+            }
+            13 => match name[0] | 0x20 {
+                b'c' if parse_cc && crate::simd::eq_ci(name, b"cache-control") => {
+                    if let Ok(parsed) = parse_cache_control(val) {
+                        self.saw_cc = true;
+                        self.cc.merge(parsed);
+                    }
+                }
+                b'a' if !self.has_authorization && crate::simd::eq_ci(name, b"authorization") => {
+                    self.has_authorization = true;
+                }
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -1107,6 +1128,40 @@ impl VaryEntry {
 }
 
 #[cfg(feature = "alloc")]
+const VARY_ENTRY_BYTES: usize = 16;
+
+#[cfg(feature = "alloc")]
+#[inline(always)]
+fn write_vary_entry(buf: &mut [u8], k: usize, entry: VaryEntry) {
+    let off = k * VARY_ENTRY_BYTES;
+    buf[off..off + 4].copy_from_slice(&entry.name.off.to_ne_bytes());
+    buf[off + 4..off + 8].copy_from_slice(&entry.name.len.to_ne_bytes());
+    buf[off + 8..off + 12].copy_from_slice(&entry.value.off.to_ne_bytes());
+    buf[off + 12..off + 16].copy_from_slice(&entry.value.len.to_ne_bytes());
+}
+
+#[cfg(feature = "alloc")]
+#[inline(always)]
+fn read_vary_entry(buf: &[u8], k: usize) -> VaryEntry {
+    let off = k * VARY_ENTRY_BYTES;
+    let u = |i: usize| u32::from_ne_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]);
+    VaryEntry { name: ByteRange { off: u(off), len: u(off + 4) }, value: ByteRange { off: u(off + 8), len: u(off + 12) } }
+}
+
+#[cfg(feature = "alloc")]
+#[inline(always)]
+fn method_matches(stored: &[u8], inc: &[u8]) -> bool {
+    if stored.len() == inc.len() {
+        return match stored.len() {
+            3 => stored[0] == inc[0] && stored[1] == inc[1] && stored[2] == inc[2],
+            4 => u32::from_ne_bytes([stored[0], stored[1], stored[2], stored[3]]) == u32::from_ne_bytes([inc[0], inc[1], inc[2], inc[3]]),
+            _ => stored == inc,
+        };
+    }
+    stored.len() == 3 && inc.len() == 4 && stored[0] == b'G' && stored[1] == b'E' && stored[2] == b'T' && u32::from_ne_bytes([inc[0], inc[1], inc[2], inc[3]]) == u32::from_ne_bytes(*b"HEAD")
+}
+
+#[cfg(feature = "alloc")]
 #[inline]
 fn push_exact(buf: &mut Vec<u8>, bytes: &[u8]) -> ByteRange {
     let off = buf.len() as u32;
@@ -1116,24 +1171,23 @@ fn push_exact(buf: &mut Vec<u8>, bytes: &[u8]) -> ByteRange {
 
 #[cfg(feature = "alloc")]
 #[inline]
-fn push_normalized_single_bounded(buf: &mut Vec<u8>, trimmed: &[u8], max_total: usize) -> Option<ByteRange> {
+fn push_normalized_single_bounded(buf: &mut Vec<u8>, trimmed: &[u8], max_buf_len: usize) -> Option<ByteRange> {
     let off = buf.len();
-    let push = |buf: &mut Vec<u8>, src: &[u8]| -> Option<()> {
-        if buf.len().checked_add(src.len())? > max_total {
-            return None;
-        }
-        buf.extend_from_slice(src);
-        Some(())
-    };
+    let len = trimmed.len();
     let (mut run_start, mut i) = (0usize, 0usize);
-    while i < trimmed.len() {
-        if is_ows(trimmed[i]) {
-            if i > run_start {
-                push(buf, &trimmed[run_start..i])?;
+    while i < len {
+        let b = trimmed[i];
+        if b == b'\t' || (b == b' ' && i + 1 < len && is_ows(trimmed[i + 1])) {
+            let chunk = &trimmed[run_start..i];
+            if buf.len().checked_add(chunk.len())?.checked_add(1)? > max_buf_len {
+                return None;
             }
-            push(buf, b" ")?;
+            if !chunk.is_empty() {
+                buf.extend_from_slice(chunk);
+            }
+            buf.push(b' ');
             i += 1;
-            while i < trimmed.len() && is_ows(trimmed[i]) {
+            while i < len && is_ows(trimmed[i]) {
                 i += 1;
             }
             run_start = i;
@@ -1141,8 +1195,12 @@ fn push_normalized_single_bounded(buf: &mut Vec<u8>, trimmed: &[u8], max_total: 
             i += 1;
         }
     }
-    if run_start < trimmed.len() {
-        push(buf, &trimmed[run_start..])?;
+    if run_start < len {
+        let tail = &trimmed[run_start..];
+        if buf.len().checked_add(tail.len())? > max_buf_len {
+            return None;
+        }
+        buf.extend_from_slice(tail);
     }
     Some(ByteRange { off: off as u32, len: (buf.len() - off) as u32 })
 }
@@ -1157,13 +1215,21 @@ fn validated_etag_weak_eq(a: &[u8], b: &[u8]) -> bool {
 enum VarySource<'a> {
     None,
     FromHeaders { fields: &'a [&'a [u8]], req_headers: &'a [(&'a [u8], &'a [u8])] },
-    CopyExisting { entries: &'a [VaryEntry], old_buf: &'a [u8] },
+    CopyExisting { count: usize, old_buf: &'a [u8] },
 }
 
 #[cfg(feature = "alloc")]
 fn pack_policy_arena(meta: CachePolicyMeta, method_bytes: &[u8], uri_bytes: &[u8], host_bytes: Option<&[u8]>, etag_bytes: Option<&[u8]>, vary_src: VarySource<'_>) -> Option<CachePolicy> {
     let cap = meta.options.max_stored_bytes;
-    let max_total = if cap < u32::MAX as usize { cap } else { (u32::MAX - 1) as usize };
+    let vary_count = match vary_src {
+        VarySource::None => 0,
+        VarySource::FromHeaders { fields, .. } => fields.len(),
+        VarySource::CopyExisting { count, .. } => count,
+    };
+    let vary_meta_bytes = vary_count * VARY_ENTRY_BYTES;
+    let max_u32_str = (u32::MAX - 1) as usize - vary_meta_bytes;
+    let max_total = cap.min(max_u32_str);
+    let max_buf_len = vary_meta_bytes + max_total;
 
     let mut base_total = method_bytes.len().checked_add(uri_bytes.len())?;
     if let Some(h) = host_bytes {
@@ -1177,6 +1243,7 @@ fn pack_policy_arena(meta: CachePolicyMeta, method_bytes: &[u8], uri_bytes: &[u8
     }
 
     let mut first_idx = [u32::MAX; MAX_VARY_FIELDS];
+    let mut trimmed_vals: [&[u8]; MAX_VARY_FIELDS] = [b""; MAX_VARY_FIELDS];
     let mut multi_mask = 0u16;
     let cap_hint = match vary_src {
         VarySource::None => base_total,
@@ -1186,14 +1253,17 @@ fn pack_policy_arena(meta: CachePolicyMeta, method_bytes: &[u8], uri_bytes: &[u8
             for (k, &field) in fields.iter().enumerate() {
                 est = est.saturating_add(field.len());
                 if first_idx[k] != u32::MAX && (multi_mask & (1u16 << k)) == 0 {
-                    est = est.saturating_add(trim_ows(req_headers[first_idx[k] as usize].1).len());
+                    let trimmed = trim_ows(req_headers[first_idx[k] as usize].1);
+                    trimmed_vals[k] = trimmed;
+                    est = est.saturating_add(trimmed.len());
                 }
             }
             est.min(max_total)
         }
-        VarySource::CopyExisting { entries, .. } => {
+        VarySource::CopyExisting { count, old_buf } => {
             let mut total = base_total;
-            for entry in entries {
+            for k in 0..count {
+                let entry = read_vary_entry(old_buf, k);
                 total = total.checked_add(entry.name.len as usize)?;
                 if entry.is_present() {
                     total = total.checked_add(entry.value.len as usize)?;
@@ -1206,52 +1276,61 @@ fn pack_policy_arena(meta: CachePolicyMeta, method_bytes: &[u8], uri_bytes: &[u8
         }
     };
 
-    let mut buf = Vec::with_capacity(cap_hint);
+    let mut buf = Vec::with_capacity(vary_meta_bytes.saturating_add(cap_hint));
+    if vary_meta_bytes > 0 {
+        buf.resize(vary_meta_bytes, 0);
+    }
     let method = push_exact(&mut buf, method_bytes);
     let uri = push_exact(&mut buf, uri_bytes);
     let host = host_bytes.map_or(RANGE_NONE, |h| push_exact(&mut buf, h));
     let etag = etag_bytes.map_or(RANGE_NONE, |e| push_exact(&mut buf, e));
 
-    let vary = match vary_src {
-        VarySource::None => Vec::new(),
+    let (mut vary_len_mask, mut vary_first_mask) = (0u64, 0u32);
+    match vary_src {
+        VarySource::None => {}
         VarySource::FromHeaders { fields, req_headers } => {
-            let mut vary = Vec::with_capacity(fields.len());
             for (k, &field) in fields.iter().enumerate() {
-                if buf.len().checked_add(field.len())? > max_total {
+                if buf.len().checked_add(field.len())? > max_buf_len {
                     return None;
+                }
+                if !field.is_empty() {
+                    vary_len_mask |= 1u64 << field.len().min(63);
+                    vary_first_mask |= 1u32 << (field[0] & 31);
                 }
                 let name = push_exact(&mut buf, field);
                 let value = if first_idx[k] == u32::MAX {
                     RANGE_NONE
                 } else if (multi_mask & (1u16 << k)) == 0 {
-                    let trimmed = trim_ows(req_headers[first_idx[k] as usize].1);
-                    push_normalized_single_bounded(&mut buf, trimmed, max_total)?
+                    push_normalized_single_bounded(&mut buf, trimmed_vals[k], max_buf_len)?
                 } else {
                     let off = buf.len();
                     let (iter, _) = NormalizedHeaderByteIter::new(field, &req_headers[first_idx[k] as usize..]);
                     for b in iter {
-                        if buf.len() >= max_total {
+                        if buf.len() >= max_buf_len {
                             return None;
                         }
                         buf.push(b);
                     }
                     ByteRange { off: off as u32, len: (buf.len() - off) as u32 }
                 };
-                vary.push(VaryEntry { name, value });
+                write_vary_entry(&mut buf, k, VaryEntry { name, value });
             }
-            vary
         }
-        VarySource::CopyExisting { entries, old_buf } => {
-            let mut vary = Vec::with_capacity(entries.len());
-            for entry in entries {
-                let name = push_exact(&mut buf, entry.name.get(old_buf));
+        VarySource::CopyExisting { count, old_buf } => {
+            for k in 0..count {
+                let entry = read_vary_entry(old_buf, k);
+                let name_bytes = entry.name.get(old_buf);
+                if !name_bytes.is_empty() {
+                    vary_len_mask |= 1u64 << name_bytes.len().min(63);
+                    vary_first_mask |= 1u32 << (name_bytes[0] & 31);
+                }
+                let name = push_exact(&mut buf, name_bytes);
                 let value = if entry.is_present() { push_exact(&mut buf, entry.value.get(old_buf)) } else { RANGE_NONE };
-                vary.push(VaryEntry { name, value });
+                write_vary_entry(&mut buf, k, VaryEntry { name, value });
             }
-            vary
         }
-    };
-    Some(CachePolicy { meta, buf, method, uri, host, etag, vary })
+    }
+    Some(CachePolicy { meta, buf, vary_len_mask, vary_first_mask, method, uri, host, etag, vary_count: vary_count as u8 })
 }
 
 /// Owned RFC 9111 HTTP Cache Policy decision engine (requires `alloc` or `std`).
@@ -1286,11 +1365,13 @@ fn pack_policy_arena(meta: CachePolicyMeta, method_bytes: &[u8], uri_bytes: &[u8
 pub struct CachePolicy {
     meta: CachePolicyMeta,
     buf: Vec<u8>,
-    vary: Vec<VaryEntry>,
+    vary_len_mask: u64,
+    vary_first_mask: u32,
     method: ByteRange,
     uri: ByteRange,
     host: ByteRange,
     etag: ByteRange,
+    vary_count: u8,
 }
 
 #[cfg(feature = "alloc")]
@@ -1383,7 +1464,7 @@ impl CachePolicy {
     #[inline]
     fn non_storable(mut meta: CachePolicyMeta) -> Self {
         meta.set_storable(false);
-        Self { meta, buf: Vec::new(), vary: Vec::new(), method: ByteRange::default(), uri: ByteRange::default(), host: RANGE_NONE, etag: RANGE_NONE }
+        Self { meta, buf: Vec::new(), vary_len_mask: 0, vary_first_mask: 0, method: ByteRange::default(), uri: ByteRange::default(), host: RANGE_NONE, etag: RANGE_NONE, vary_count: 0 }
     }
 
     /// Returns the underlying allocation-free [`CachePolicyMeta`].
@@ -1417,19 +1498,23 @@ impl CachePolicy {
     }
 
     #[inline]
-    fn match_request_inner(&self, req: &CacheRequest<'_>, parse_cc: bool) -> Option<CacheControl> {
+    fn match_request_inner(&self, req: &CacheRequest<'_>, parse_cc: bool, reject_no_cache: bool) -> Option<CacheControl> {
         if !self.meta.is_storable() || self.meta.vary_any() {
             return None;
         }
         let stored_method = self.method.get(&self.buf);
-        if (stored_method != req.method && !(stored_method == b"GET" && req.method == b"HEAD")) || self.uri.get(&self.buf) != req.uri {
+        if !method_matches(stored_method, req.method) || self.uri.get(&self.buf) != req.uri {
             return None;
         }
 
         let mut sreq = ScannedRequest::default();
-        if self.vary.is_empty() {
+        let vary_count = self.vary_count as usize;
+        if vary_count == 0 {
             for &(name, val) in req.headers {
                 sreq.feed(name, val, parse_cc);
+                if reject_no_cache && sreq.cc.no_cache() {
+                    return None;
+                }
             }
             if !self.host_matches(sreq.host) {
                 return None;
@@ -1437,9 +1522,17 @@ impl CachePolicy {
         } else {
             let mut first_idx = [u32::MAX; MAX_VARY_FIELDS];
             let mut multi_mask = 0u16;
+            let (len_mask, first_mask) = (self.vary_len_mask, self.vary_first_mask);
             for (hdr_i, &(name, val)) in req.headers.iter().enumerate() {
                 sreq.feed(name, val, parse_cc);
-                for (k, entry) in self.vary.iter().enumerate() {
+                if reject_no_cache && sreq.cc.no_cache() {
+                    return None;
+                }
+                if name.is_empty() || (len_mask & (1u64 << name.len().min(63))) == 0 || (first_mask & (1u32 << (name[0] & 31))) == 0 {
+                    continue;
+                }
+                for k in 0..vary_count {
+                    let entry = read_vary_entry(&self.buf, k);
                     if crate::simd::eq_ci(name, entry.name.get(&self.buf)) {
                         record_vary_hit(&mut first_idx, &mut multi_mask, k, hdr_i);
                         break;
@@ -1449,7 +1542,8 @@ impl CachePolicy {
             if !self.host_matches(sreq.host) {
                 return None;
             }
-            for (k, entry) in self.vary.iter().enumerate() {
+            for k in 0..vary_count {
+                let entry = read_vary_entry(&self.buf, k);
                 let present = first_idx[k] != u32::MAX;
                 if present != entry.is_present() {
                     return None;
@@ -1493,19 +1587,25 @@ impl CachePolicy {
     /// - Selecting header names are compared ASCII case-insensitively and values are OWS-normalized
     ///   and comma-combined across repeated lines without allocation.
     pub fn matches_request(&self, req: &CacheRequest<'_>) -> bool {
-        self.match_request_inner(req, false).is_some()
+        self.match_request_inner(req, false, false).is_some()
     }
 
     /// Returns `true` if the stored response can satisfy `req` at `now` without revalidation
     /// (RFC 9111 §4).
     pub fn satisfies_without_revalidation(&self, req: &CacheRequest<'_>, now: u64) -> bool {
-        !self.meta.response_cc.no_cache() && self.match_request_inner(req, true).is_some_and(|cc| self.meta.satisfies_freshness(cc, now))
+        if !self.meta.is_storable() || self.meta.vary_any() || self.meta.response_cc.no_cache() {
+            return false;
+        }
+        if self.meta.forbids_stale() && self.meta.age(now) >= self.meta.freshness_lifetime {
+            return false;
+        }
+        self.match_request_inner(req, true, true).is_some_and(|cc| self.meta.satisfies_freshness(cc, now))
     }
 
     /// Returns `true` if the stored response matches `req` and may be served stale on origin
     /// error per RFC 5861 `stale-if-error` (honoring both response and request directives).
     pub fn satisfies_on_error(&self, req: &CacheRequest<'_>, now: u64) -> bool {
-        !self.meta.response_cc.no_cache() && self.match_request_inner(req, true).is_some_and(|cc| self.meta.stale_if_error_with_request(cc, now))
+        !self.meta.response_cc.no_cache() && self.match_request_inner(req, true, false).is_some_and(|cc| self.meta.stale_if_error_with_request(cc, now))
     }
 
     /// Returns `true` if the stored response carries at least one validator (`ETag`,
@@ -1610,14 +1710,24 @@ impl CachePolicy {
         let etag_unchanged = sresp.etag.is_none_or(|new| old_etag == Some(new));
         if !sresp.has(SRESP_SAW_VARY) && etag_unchanged {
             return RevalidationResult {
-                policy: Self { meta: make_meta(true, self.meta.vary_any()), buf: self.buf.clone(), vary: self.vary.clone(), method: self.method, uri: self.uri, host: self.host, etag: self.etag },
+                policy: Self {
+                    meta: make_meta(true, self.meta.vary_any()),
+                    buf: self.buf.clone(),
+                    vary_len_mask: self.vary_len_mask,
+                    vary_first_mask: self.vary_first_mask,
+                    method: self.method,
+                    uri: self.uri,
+                    host: self.host,
+                    etag: self.etag,
+                    vary_count: self.vary_count,
+                },
                 modified: false,
             };
         }
         let (stored_uri, stored_host, merged_etag) = (self.uri.get(&self.buf), self.host.is_some().then(|| self.host.get(&self.buf)), sresp.etag.or(old_etag));
         let policy = if !sresp.has(SRESP_SAW_VARY) {
             let va = self.meta.vary_any();
-            let vary_src = if va || self.vary.is_empty() { VarySource::None } else { VarySource::CopyExisting { entries: &self.vary, old_buf: &self.buf } };
+            let vary_src = if va || self.vary_count == 0 { VarySource::None } else { VarySource::CopyExisting { count: self.vary_count as usize, old_buf: &self.buf } };
             Self::pack_or_non_storable(make_meta(true, va), stored_method, stored_uri, stored_host, merged_etag, vary_src)
         } else {
             Self::pack_with_response_vary(make_meta(true, false), (stored_method, stored_uri, stored_host, merged_etag), &sresp, req.headers, resp.headers)

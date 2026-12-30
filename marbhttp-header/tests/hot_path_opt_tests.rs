@@ -4,7 +4,7 @@ use marbhttp_header::{
     cond::{parse_etag, CacheControl, Vary},
     media::{parse_accept, parse_accept_encoding, parse_accept_language, parse_content_encoding, parse_media_type, Accept, AcceptEncoding, AcceptLanguage, OfferedLanguages, OfferedMedia},
     uri::{parse_authority_bytes, parse_target_bytes, HostKind, TargetForm},
-    ByteSink, SinkOverflow, TypedHeader,
+    ByteSink, SinkOverflow,
 };
 use marbhttp_header_secure::{
     classify_known_header,
@@ -175,4 +175,142 @@ fn uri_port_split_abs_target_and_etag_trim() {
     for miss in [b"".as_slice(), b"x", b"X-Custom-Unknown-Header-Name-12345"] {
         assert_eq!(classify_known_header(miss), None);
     }
+}
+
+#[test]
+fn native_avx2_request_parser_edge_cases_and_fallback_parity() {
+    use marbhttp_header::span::{parse_request, Error, Request, RequestN};
+
+    // 1. Tiny 1-header fast path (Host + \r\n\r\n early exit)
+    let tiny = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    let mut req = Request::default();
+    assert_eq!(parse_request(tiny, &mut req), Ok(tiny.len()));
+    assert_eq!((req.method_slice(tiny), req.path_slice(tiny), req.version, req.count), (b"GET".as_slice(), b"/".as_slice(), 1, 1));
+    assert_eq!((req.headers[0].name.as_slice(tiny), req.headers[0].value.as_slice(tiny)), (b"Host".as_slice(), b"example.com".as_slice()));
+
+    // 2. Small 2-3 header path (<= 96B remainder) + stale header tail clearing when cnt < prev
+    let small = b"GET /api/v1 HTTP/1.1\r\nHost: api.example.com\r\nAccept: */*\r\n\r\n";
+    assert_eq!(parse_request(small, &mut req), Ok(small.len()));
+    assert_eq!(req.count, 2);
+    assert_eq!(parse_request(tiny, &mut req), Ok(tiny.len()));
+    assert_eq!(req.count, 1);
+    assert_eq!(req.headers[1].name.len, 0);
+
+    // 3. Long path with 16-31B header names (stays on native_long) + >128B value + >32B name fallback
+    let mut long_req = b"GET /products/catalog/items/987654321?sort=price&dir=asc HTTP/1.1\r\nHost: shop.example.com\r\nUpgrade-Insecure-Requests: 1\r\nSec-Ch-Ua-Platform: \"Linux\"\r\nX-Long-Val: ".to_vec();
+    long_req.extend_from_slice(&[b'v'; 180]);
+    long_req.extend_from_slice(b"\r\nX-Very-Long-Header-Name-Over-Thirty-Two-Bytes: ok\r\n\r\n");
+    assert_eq!(parse_request(&long_req, &mut req), Ok(long_req.len()));
+    assert_eq!(req.count, 5);
+    assert_eq!(req.headers[1].name.as_slice(&long_req), b"Upgrade-Insecure-Requests");
+    assert_eq!(req.headers[3].value.as_slice(&long_req).len(), 180);
+    assert_eq!(req.headers[4].name.as_slice(&long_req), b"X-Very-Long-Header-Name-Over-Thirty-Two-Bytes");
+
+    // 4. N=0 and N=1 capacity limits + non-GET + HTTP/1.0 + trailing spaces + malformed inputs
+    let mut req0 = RequestN::<0>::default();
+    assert_eq!(parse_request(tiny, &mut req0), Err(Error::TooManyHeaders));
+    let mut req1 = RequestN::<1>::default();
+    assert_eq!(parse_request(tiny, &mut req1), Ok(tiny.len()));
+    assert_eq!(parse_request(small, &mut req1), Err(Error::TooManyHeaders));
+
+    let post = b"POST /submit HTTP/1.0\r\nHost: example.com  \r\nContent-Length: 0\r\n\r\n";
+    assert_eq!(parse_request(post, &mut req), Ok(post.len()));
+    assert_eq!((req.method_slice(post), req.version, req.headers[0].value.as_slice(post)), (b"POST".as_slice(), 0, b"example.com".as_slice()));
+
+    for bad in [b"GET  / HTTP/1.1\r\nHost: a\r\n\r\n".as_slice(), b"GET / HTTP/2.0\r\nHost: a\r\n\r\n", b"GET / HTTP/1.1\r\nHost: a\r\nBadName\r\n\r\n", b"GET / HTTP/1.1\r\n: val\r\n\r\n"] {
+        assert_eq!(parse_request(bad, &mut req), Err(Error::Invalid));
+    }
+    assert_eq!(parse_request(b"GET / HTTP/1.1\r\nHost: a\r\n", &mut req), Err(Error::Incomplete));
+}
+
+#[test]
+fn secure_fast_paths_and_resumable_short_and_long_parity() {
+    use marbhttp_header::span::{
+        parse_request_resume, parse_request_secure_default, parse_request_secure_default_resume, parse_response_secure_default, ParseCursor, Request, Response, SecureError, SecureResponseStatus, SecureStatus,
+    };
+
+    // Host at non-zero index + Connection: keep-alive / close in both orders
+    let req_host_second = b"GET /items HTTP/1.1\r\nUser-Agent: marb-test/1.0\r\nHost: api.example.com\r\nConnection: keep-alive\r\nAccept: application/json\r\n\r\n";
+    let mut r = Request::default();
+    let SecureStatus::Complete(out) = parse_request_secure_default(req_host_second, &mut r).unwrap() else {
+        panic!("expected Complete");
+    };
+    assert_eq!((out.consumed, out.header_count, out.connection.has_keep_alive(), out.connection.has_close()), (req_host_second.len(), 4, true, false));
+    assert_eq!(out.host.unwrap().as_slice(req_host_second), b"api.example.com");
+
+    let req_conn_first = b"GET /items HTTP/1.1\r\nConnection: close\r\nHost: api.example.com\r\nAccept: */*\r\nX-Extra: 12345678901234567890\r\n\r\n";
+    let SecureStatus::Complete(out2) = parse_request_secure_default(req_conn_first, &mut r).unwrap() else {
+        panic!("expected Complete");
+    };
+    assert_eq!((out2.connection.has_close(), out2.host.unwrap().as_slice(req_conn_first)), (true, b"api.example.com".as_slice()));
+
+    // finish_secure_resp fast paths: sec_mask == 0 and single Content-Length
+    let mut resp = Response::default();
+    let resp_no_framing = b"HTTP/1.1 200 OK\r\nServer: marb\r\nX-Trace-Id: abcdef0123456789abcdef0123456789\r\nX-Region: us-east-1\r\n\r\n";
+    let SecureResponseStatus::Complete(ro0) = parse_response_secure_default(resp_no_framing, &mut resp).unwrap() else {
+        panic!("expected Complete");
+    };
+    assert_eq!((ro0.consumed, ro0.content_length), (resp_no_framing.len(), None));
+
+    let resp_cl = b"HTTP/1.1 200 OK\r\nServer: marb\r\nContent-Length: 4096\r\nX-Trace-Id: abcdef0123456789abcdef0123456789\r\n\r\n";
+    let SecureResponseStatus::Complete(ro1) = parse_response_secure_default(resp_cl, &mut resp).unwrap() else {
+        panic!("expected Complete");
+    };
+    assert_eq!((ro1.consumed, ro1.content_length), (resp_cl.len(), Some(4096)));
+
+    let resp_bad_cl = b"HTTP/1.1 200 OK\r\nServer: marb\r\nContent-Length: 40x6\r\nX-Trace-Id: abcdef0123456789abcdef0123456789\r\n\r\n";
+    assert_eq!(parse_response_secure_default(resp_bad_cl, &mut resp), Err(SecureError::MalformedContentLength));
+
+    // Resumable short partial chunk preserves cursor progress; fresh >80B eager path works both complete & partial
+    let short_req = b"GET /ok HTTP/1.1\r\nHost: ex.com\r\nAccept: */*\r\n\r\n";
+    let mut cur = ParseCursor::default();
+    let mut r_res = Request::default();
+    assert!(matches!(parse_request_secure_default_resume(&short_req[..32], &mut r_res, &mut cur), Ok(SecureStatus::Partial)));
+    assert!(cur.offset() >= 18);
+    let SecureStatus::Complete(ro_res) = parse_request_secure_default_resume(short_req, &mut r_res, &mut cur).unwrap() else {
+        panic!("expected Complete after short resume");
+    };
+    assert_eq!((ro_res.consumed, ro_res.header_count), (short_req.len(), 2));
+
+    let mut cur_long = ParseCursor::default();
+    assert_eq!(parse_request_resume(req_host_second, &mut r_res, &mut cur_long), Ok(req_host_second.len()));
+    let mut cur_long_sec = ParseCursor::default();
+    assert!(matches!(parse_request_secure_default_resume(&req_host_second[..90], &mut r_res, &mut cur_long_sec), Ok(SecureStatus::Partial)));
+    assert!(cur_long_sec.offset() > 0);
+    let SecureStatus::Complete(ro_l) = parse_request_secure_default_resume(req_host_second, &mut r_res, &mut cur_long_sec).unwrap() else {
+        panic!("expected Complete after >80B resume");
+    };
+    assert_eq!(ro_l.consumed, req_host_second.len());
+}
+
+#[test]
+fn uri_extended_simd_range_partial_and_cache_fast_paths() {
+    use marbhttp_header::cache::{CachePolicy, CacheRequest, CacheResponse};
+    use marbhttp_header::range::{parse_byte_ranges_into, ByteRangeSpec};
+
+    // Extended URI SIMD: >64B origin-form, absolute http/https, IPv6
+    let long_origin = b"/api/v2/organizations/acme-corp/projects/marbhttp/deployments/2026/01/status?include=metrics&verbose=true";
+    let t_long = parse_target_bytes(long_origin).unwrap();
+    assert_eq!((t_long.form, t_long.path_and_query.unwrap().query.is_some()), (TargetForm::Origin, true));
+    let t_ipv6 = parse_target_bytes(b"http://[2001:db8::1]:8080/v1/health/check/extended/endpoint/path?ok=1").unwrap();
+    assert_eq!((t_ipv6.form, t_ipv6.authority.unwrap().kind, t_ipv6.authority.unwrap().port), (TargetForm::Absolute, HostKind::Ipv6, Some(8080)));
+
+    // Range partial work preservation across >4-digit, open, and suffix ranges
+    let mut specs = [ByteRangeSpec::Suffix(0); 8];
+    let n = parse_byte_ranges_into(b"bytes=0-99, 10000-20000, 30000-, -500", &mut specs).unwrap();
+    assert_eq!(&specs[..n], &[ByteRangeSpec::FromTo(0, 99), ByteRangeSpec::FromTo(10000, 20000), ByteRangeSpec::From(30000), ByteRangeSpec::Suffix(500)]);
+
+    // CachePolicy early exits, GET/HEAD inline method match, and O(1) Vary bitset prefilter
+    let t0 = 1_700_000_000u64;
+    let req = CacheRequest::new(b"GET", b"/v1/feed", &[(b"Host", b"cdn.example.com"), (b"User-Agent", b"bench/1.0"), (b"Accept", b"application/json"), (b"Accept-Encoding", b"gzip, br"), (b"X-Request-Id", b"req-12345")]);
+    let resp = CacheResponse::new(200, &[(b"Date", b"Tue, 14 Nov 2023 22:13:20 GMT"), (b"Cache-Control", b"public, max-age=60, must-revalidate"), (b"Vary", b"Accept-Encoding")]);
+    let policy = CachePolicy::new(&req, &resp, t0);
+    assert!(policy.satisfies_without_revalidation(&req, t0 + 30));
+    let head_req = CacheRequest::new(b"HEAD", b"/v1/feed", req.headers);
+    assert!(policy.satisfies_without_revalidation(&head_req, t0 + 30));
+    // Stale + must-revalidate early exit
+    assert!(!policy.satisfies_without_revalidation(&req, t0 + 120));
+    // Request no-cache early exit
+    let nc_req = CacheRequest::new(b"GET", b"/v1/feed", &[(b"Host", b"cdn.example.com"), (b"Cache-Control", b"no-cache"), (b"Accept-Encoding", b"gzip, br")]);
+    assert!(!policy.satisfies_without_revalidation(&nc_req, t0 + 10));
 }
