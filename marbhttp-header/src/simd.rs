@@ -604,7 +604,7 @@ macro_rules! packed_headers_body { ($isa:ident, $w:tt, $fused:expr, $is_resp:exp
             let (total, ptr, tchar_a_ptr) = (buf.len(), buf.as_ptr(), if $fused { TCHAR_A_NO_US.as_ptr() } else { TCHAR_A.as_ptr() });
             // SAFETY: target ISA is enabled on this function; `total >= $w`; static tables are 16 bytes; `headers` is valid.
             unsafe { simd_block_scanner!(@init $isa, sc, tchar_a_ptr, block_end, bad_name_mask, bad_val_mask, mask_state);
-                packed_headers_loop!('hdrs, $fused, $is_resp, buf, pos, headers, total, ptr, (mask_state & 4) != 0, mask_state &= !4, { simd_block_scanner!(@allow_us $isa, sc); mask_state &= !1; }, is_cr => { mask_state &= !((!is_cr as u8) << 2); },
+                packed_headers_loop!('hdrs, $fused, $is_resp, buf, pos, headers, total, ptr, (mask_state & 4) != 0, mask_state &= !4, { simd_block_scanner!(@allow_us $isa, sc); block_end = 0; }, is_cr => { mask_state &= !((!is_cr as u8) << 2); },
                     |hc, he| { let mut sp = pos; simd_block_scanner!(@scan_name $isa, $w, sc, ptr, total, sp, block_end, bad_name_mask, bad_val_mask, mask_state, return Err(if hc >= he { Error::TooManyHeaders } else { Error::Incomplete })) },
                     |sp_init| { let mut sp = sp_init; if sp >= total { return Err(Error::Incomplete); } simd_block_scanner!(@scan_value $isa, $w, sc, ptr, total, sp, block_end, bad_val_mask, mask_state, return Err(Error::Incomplete), |_at| return Err(Error::Incomplete)) })
             } }}; }
