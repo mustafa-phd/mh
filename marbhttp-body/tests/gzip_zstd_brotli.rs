@@ -536,4 +536,356 @@ mod alloc_tests {
             assert_eq!(bout, payload, "brotli roundtrip mismatch at level={level:?}");
         }
     }
+
+    #[test]
+    fn brotli_final_metadata_block_islast_and_trailing_garbage() {
+        struct BitW {
+            buf: Vec<u8>,
+            acc: u64,
+            bits: u8,
+        }
+        impl BitW {
+            fn new() -> Self {
+                Self { buf: Vec::new(), acc: 0, bits: 0 }
+            }
+            fn put(&mut self, val: u64, n: u8) {
+                self.acc |= (val & ((1u64 << n) - 1)) << self.bits;
+                self.bits += n;
+                while self.bits >= 8 {
+                    self.buf.push((self.acc & 0xFF) as u8);
+                    self.acc >>= 8;
+                    self.bits -= 8;
+                }
+            }
+            fn align_zero(&mut self) {
+                if self.bits > 0 {
+                    self.buf.push((self.acc & 0xFF) as u8);
+                    self.acc = 0;
+                    self.bits = 0;
+                }
+            }
+            fn push_bytes(&mut self, bytes: &[u8]) {
+                self.align_zero();
+                self.buf.extend_from_slice(bytes);
+            }
+            fn finish(mut self) -> Vec<u8> {
+                self.align_zero();
+                self.buf
+            }
+        }
+
+        let build_stream = |payload: &[u8], meta: &[u8]| -> Vec<u8> {
+            let mut bw = BitW::new();
+            bw.put(0, 1); // WBITS = 16
+            if !payload.is_empty() {
+                bw.put(0, 1); // ISLAST = 0
+                bw.put(0, 2); // MNIBBLES = 4
+                bw.put((payload.len() - 1) as u64, 16);
+                bw.put(1, 1); // ISUNCOMPRESSED = 1
+                bw.push_bytes(payload);
+            }
+            // Final metadata block: ISLAST = 1, ISLASTEMPTY = 0, MNIBBLES = 3 (metadata), reserved = 0.
+            bw.put(1, 1);
+            bw.put(0, 1);
+            bw.put(3, 2);
+            bw.put(0, 1);
+            if meta.is_empty() {
+                bw.put(0, 2); // MSKIPBYTES = 0
+            } else {
+                bw.put(1, 2); // MSKIPBYTES = 1
+                bw.put((meta.len() - 1) as u64, 8);
+                bw.push_bytes(meta);
+            }
+            bw.finish()
+        };
+
+        for (payload, meta) in [(&b""[..], &b""[..]), (&b""[..], &b"X"[..]), (&b"hello world"[..], &b""[..]), (&b"hello world"[..], &b"meta5"[..])] {
+            let wire = build_stream(payload, meta);
+            let mut dec = BrotliDecoder::new();
+            assert_eq!(codec_driver::run_codec_chunked(&mut dec, &wire, wire.len().max(1), 64).unwrap(), payload);
+            assert!(dec.is_finished());
+
+            dec.reset();
+            assert_eq!(codec_driver::run_codec_chunked(&mut dec, &wire, 1, 1).unwrap(), payload);
+            assert!(dec.is_finished());
+
+            // Trailing garbage byte after final metadata block must fail with InvalidData.
+            let mut with_trailing = wire.clone();
+            with_trailing.push(0xAB);
+            dec.reset();
+            assert_eq!(codec_driver::run_codec_chunked(&mut dec, &with_trailing, with_trailing.len(), 64), Err(CodecError::InvalidData));
+        }
+    }
+
+    #[test]
+    fn brotli_sync_flush_at_exact_64k_and_multi_block_decodable_before_eof() {
+        let block1 = b"{\"k\":\"compressible-brotli-sync-flush-test-64k\"}\n".repeat(1366)[..65_536].to_vec();
+        assert_eq!(block1.len(), 65_536);
+        let block2 = b"second-chunk-after-sync-flush-with-matches!".repeat(1600);
+
+        let mut enc = BrotliEncoder::new();
+        let mut wire = Vec::new();
+        let mut tmp = [0u8; 4096];
+
+        // Feed exact 64 KiB without EOF (triggers internal block flush leaving partial bits).
+        let mut in_off = 0usize;
+        while in_off < block1.len() {
+            let p = enc.process(&block1[in_off..], &mut tmp, false).unwrap();
+            in_off += p.consumed;
+            wire.extend_from_slice(&tmp[..p.produced]);
+            assert!(!p.finished);
+        }
+        loop {
+            let p = enc.sync_flush(&mut tmp).unwrap();
+            wire.extend_from_slice(&tmp[..p.produced]);
+            if p.finished {
+                break;
+            }
+        }
+
+        // Decode everything emitted so far WITHOUT EOF: all 65_536 bytes must appear.
+        let mut dec = BrotliDecoder::new();
+        let mut decoded = Vec::new();
+        let mut dec_in = 0usize;
+        loop {
+            let p = dec.process(&wire[dec_in..], &mut tmp, false).unwrap();
+            dec_in += p.consumed;
+            decoded.extend_from_slice(&tmp[..p.produced]);
+            if dec_in == wire.len() && p.produced == 0 {
+                break;
+            }
+        }
+        assert_eq!(decoded.len(), block1.len(), "expected full 64 KiB decodable after sync_flush before EOF");
+        assert_eq!(decoded, block1);
+        assert!(!dec.is_finished());
+
+        // Feed second multi-block chunk, sync_flush again, verify decodable before EOF, then finish.
+        let wire_start = wire.len();
+        in_off = 0;
+        while in_off < block2.len() {
+            let p = enc.process(&block2[in_off..], &mut tmp, false).unwrap();
+            in_off += p.consumed;
+            wire.extend_from_slice(&tmp[..p.produced]);
+        }
+        loop {
+            let p = enc.sync_flush(&mut tmp).unwrap();
+            wire.extend_from_slice(&tmp[..p.produced]);
+            if p.finished {
+                break;
+            }
+        }
+        dec_in = wire_start;
+        loop {
+            let p = dec.process(&wire[dec_in..], &mut tmp, false).unwrap();
+            dec_in += p.consumed;
+            decoded.extend_from_slice(&tmp[..p.produced]);
+            if dec_in == wire.len() && p.produced == 0 {
+                break;
+            }
+        }
+        let mut expected = block1.clone();
+        expected.extend_from_slice(&block2);
+        assert_eq!(decoded, expected);
+
+        let eof_start = wire.len();
+        loop {
+            let p = enc.process(&[], &mut tmp, true).unwrap();
+            wire.extend_from_slice(&tmp[..p.produced]);
+            if p.finished {
+                break;
+            }
+        }
+        dec_in = eof_start;
+        loop {
+            let p = dec.process(&wire[dec_in..], &mut tmp, true).unwrap();
+            dec_in += p.consumed;
+            decoded.extend_from_slice(&tmp[..p.produced]);
+            if p.finished {
+                break;
+            }
+        }
+        assert!(dec.is_finished());
+        assert_eq!(decoded, expected);
+    }
+
+    #[test]
+    fn codec_post_completion_error_latching_consistency() {
+        use marbhttp_body::codec::{DeflateDecoder, DeflateEncoder, ZlibDecoder, ZlibEncoder};
+
+        let payload = b"post-completion consistency test payload! ".repeat(16);
+
+        fn assert_done_does_not_latch<C: StreamCodec>(codec: &mut C) {
+            assert!(codec.is_finished());
+            let mut out = [0u8; 64];
+            assert_eq!(codec.process(b"extra", &mut out, false), Err(CodecError::AlreadyFinished));
+            let p = codec.process(&[], &mut out, true).expect("empty follow-up after AlreadyFinished must still succeed");
+            assert!(p.finished);
+            assert_eq!(p.consumed, 0);
+            assert_eq!(p.produced, 0);
+            assert!(codec.is_finished());
+        }
+
+        let mut br_enc = BrotliEncoder::new();
+        let br_wire = codec_driver::run_codec_chunked(&mut br_enc, &payload, 64, 64).unwrap();
+        assert_done_does_not_latch(&mut br_enc);
+        let mut br_dec = BrotliDecoder::new();
+        assert_eq!(codec_driver::run_codec_chunked(&mut br_dec, &br_wire, 64, 64).unwrap(), payload);
+        assert_done_does_not_latch(&mut br_dec);
+
+        let mut zs_enc = ZstdEncoder::new();
+        let zs_wire = codec_driver::run_codec_chunked(&mut zs_enc, &payload, 64, 64).unwrap();
+        assert_done_does_not_latch(&mut zs_enc);
+        let mut zs_dec = ZstdDecoder::new();
+        assert_eq!(codec_driver::run_codec_chunked(&mut zs_dec, &zs_wire, 64, 64).unwrap(), payload);
+        assert_done_does_not_latch(&mut zs_dec);
+
+        let mut gz_enc = GzipEncoder::new();
+        let gz_wire = codec_driver::run_codec_chunked(&mut gz_enc, &payload, 64, 64).unwrap();
+        assert_done_does_not_latch(&mut gz_enc);
+        let mut gz_dec = GzipDecoder::new();
+        assert_eq!(codec_driver::run_codec_chunked(&mut gz_dec, &gz_wire, 64, 64).unwrap(), payload);
+        assert_done_does_not_latch(&mut gz_dec);
+
+        let mut df_enc = DeflateEncoder::new();
+        let df_wire = codec_driver::run_codec_chunked(&mut df_enc, &payload, 64, 64).unwrap();
+        assert_done_does_not_latch(&mut df_enc);
+        let mut df_dec = DeflateDecoder::new();
+        assert_eq!(codec_driver::run_codec_chunked(&mut df_dec, &df_wire, 64, 64).unwrap(), payload);
+        assert_done_does_not_latch(&mut df_dec);
+
+        let mut zl_enc = ZlibEncoder::new();
+        let zl_wire = codec_driver::run_codec_chunked(&mut zl_enc, &payload, 64, 64).unwrap();
+        assert_done_does_not_latch(&mut zl_enc);
+        let mut zl_dec = ZlibDecoder::new();
+        assert_eq!(codec_driver::run_codec_chunked(&mut zl_dec, &zl_wire, 64, 64).unwrap(), payload);
+        assert_done_does_not_latch(&mut zl_dec);
+
+        let mut ce_enc = ContentEncodingEncoder::from_token(b"gzip").unwrap();
+        let ce_wire = codec_driver::run_codec_chunked(&mut ce_enc, &payload, 64, 64).unwrap();
+        assert_done_does_not_latch(&mut ce_enc);
+        let mut ce_dec = ContentEncodingDecoder::from_header(b"gzip").unwrap();
+        assert_eq!(codec_driver::run_codec_chunked(&mut ce_dec, &ce_wire, 64, 64).unwrap(), payload);
+        assert_done_does_not_latch(&mut ce_dec);
+    }
+
+    #[test]
+    fn large_random_and_compressible_roundtrips_and_compact_sizes() {
+        use marbhttp_body::codec::{DeflateDecoder, DeflateEncoder};
+
+        assert!(core::mem::size_of::<ContentEncodingDecoder>() <= 128);
+        assert!(core::mem::size_of::<ContentEncodingEncoder>() <= 64);
+        assert!(core::mem::size_of::<GzipDecoder>() <= 160);
+        assert!(core::mem::size_of::<ZstdDecoder>() <= 64);
+        assert!(core::mem::size_of::<BrotliDecoder>() <= 64);
+
+        // 300 KiB pseudorandom incompressible payload (spans multiple 64 KiB Brotli and 128 KiB Zstd blocks).
+        let mut random_payload = Vec::with_capacity(300 * 1024);
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..(300 * 1024) {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            random_payload.push((s >> 33) as u8);
+        }
+
+        // 300 KiB structured compressible payload.
+        let unit = b"{\"id\":12345,\"status\":\"ok\",\"path\":\"/api/v1/items\",\"tags\":[\"alpha\",\"beta\",\"gamma\"]}\n";
+        let mut comp_payload = Vec::with_capacity(300 * 1024);
+        while comp_payload.len() < 300 * 1024 {
+            comp_payload.extend_from_slice(unit);
+        }
+        comp_payload.truncate(300 * 1024);
+
+        for level in [CompressionLevel::None, CompressionLevel::Fast, CompressionLevel::Default] {
+            for (name, data, expect_shrink) in [("random", &random_payload, false), ("compressible", &comp_payload, level != CompressionLevel::None)] {
+                let mut df_enc = DeflateEncoder::with_level(level);
+                let df_wire = codec_driver::run_codec_chunked(&mut df_enc, data, 16_384, 16_384).unwrap();
+                let mut df_dec = DeflateDecoder::new();
+                assert_eq!(codec_driver::run_codec_chunked(&mut df_dec, &df_wire, 16_384, 16_384).unwrap(), *data, "deflate {name} {level:?}");
+                if expect_shrink {
+                    assert!(df_wire.len() < data.len() / 2);
+                }
+
+                let mut zs_enc = ZstdEncoder::with_level(level);
+                let zs_wire = codec_driver::run_codec_chunked(&mut zs_enc, data, 16_384, 16_384).unwrap();
+                let mut zs_dec = ZstdDecoder::new();
+                assert_eq!(codec_driver::run_codec_chunked(&mut zs_dec, &zs_wire, 16_384, 16_384).unwrap(), *data, "zstd {name} {level:?}");
+                if expect_shrink {
+                    assert!(zs_wire.len() < data.len() / 2);
+                } else {
+                    assert!(zs_wire.len() <= data.len() + 64, "zstd random payload should fall back to raw blocks");
+                }
+
+                let mut br_enc = BrotliEncoder::with_level(level);
+                let br_wire = codec_driver::run_codec_chunked(&mut br_enc, data, 16_384, 16_384).unwrap();
+                let mut br_dec = BrotliDecoder::new();
+                assert_eq!(codec_driver::run_codec_chunked(&mut br_dec, &br_wire, 16_384, 16_384).unwrap(), *data, "brotli {name} {level:?}");
+                if expect_shrink {
+                    assert!(br_wire.len() < data.len() / 2);
+                } else {
+                    assert!(br_wire.len() <= data.len() + 64, "brotli random payload should fall back to uncompressed blocks");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+mod std_codec_io_tests {
+    use marbhttp_body::codec::{BrotliDecoder, BrotliEncoder, CodecError, CodecReader, CodecWriter, ContentEncodingDecoder, GzipDecoder, GzipEncoder, ZstdDecoder, ZstdEncoder};
+    use std::io::{self, Read, Write};
+
+    fn assert_io_err(err: io::Error, expected_kind: io::ErrorKind, expected_codec: CodecError) {
+        assert_eq!(err.kind(), expected_kind, "unexpected io::ErrorKind for {err}");
+        let inner = err.get_ref().and_then(|e| e.downcast_ref::<CodecError>()).copied();
+        assert_eq!(inner, Some(expected_codec), "unexpected inner CodecError for {err}");
+    }
+
+    #[test]
+    fn codec_reader_writer_typed_io_errors_across_codecs() {
+        // Invalid Brotli data
+        let mut br_reader = CodecReader::<_, _, 1024>::new(io::Cursor::new(&b"\xFF\xFF\xFF\xFF"[..]), BrotliDecoder::new());
+        let mut out = Vec::new();
+        assert_io_err(br_reader.read_to_end(&mut out).unwrap_err(), io::ErrorKind::InvalidData, CodecError::InvalidData);
+
+        // Truncated Brotli stream
+        let mut br_buf = Vec::new();
+        {
+            let mut w = CodecWriter::<_, _, 1024>::new(&mut br_buf, BrotliEncoder::new());
+            w.write_all(b"hello brotli typed io error test!").unwrap();
+            w.finish().unwrap();
+        }
+        let mut br_trunc = CodecReader::<_, _, 1024>::new(io::Cursor::new(&br_buf[..br_buf.len() - 1]), BrotliDecoder::new());
+        out.clear();
+        assert_io_err(br_trunc.read_to_end(&mut out).unwrap_err(), io::ErrorKind::UnexpectedEof, CodecError::UnexpectedEof);
+
+        // Zstd checksum mismatch
+        let mut zs_buf = Vec::new();
+        {
+            let mut w = CodecWriter::<_, _, 1024>::new(&mut zs_buf, ZstdEncoder::new());
+            w.write_all(b"hello zstd typed io error test!").unwrap();
+            w.finish().unwrap();
+        }
+        let last = zs_buf.len() - 1;
+        zs_buf[last] ^= 0x01;
+        let mut zs_bad = CodecReader::<_, _, 1024>::new(io::Cursor::new(&zs_buf[..]), ZstdDecoder::new());
+        out.clear();
+        assert_io_err(zs_bad.read_to_end(&mut out).unwrap_err(), io::ErrorKind::InvalidData, CodecError::ChecksumMismatch);
+
+        // Gzip checksum mismatch via ContentEncodingDecoder
+        let mut gz_buf = Vec::new();
+        {
+            let mut w = CodecWriter::<_, _, 1024>::new(&mut gz_buf, GzipEncoder::new());
+            w.write_all(b"hello gzip typed io error test!").unwrap();
+            w.finish().unwrap();
+        }
+        let gz_crc_idx = gz_buf.len() - 8;
+        gz_buf[gz_crc_idx] ^= 0x01;
+        let mut ce_bad = CodecReader::<_, _, 1024>::new(io::Cursor::new(&gz_buf[..]), ContentEncodingDecoder::from_header(b"gzip").unwrap());
+        out.clear();
+        assert_io_err(ce_bad.read_to_end(&mut out).unwrap_err(), io::ErrorKind::InvalidData, CodecError::ChecksumMismatch);
+
+        // Direct Gzip invalid magic
+        let mut gz_bad = CodecReader::<_, _, 1024>::new(io::Cursor::new(&b"not-gzip-at-all!"[..]), GzipDecoder::new());
+        out.clear();
+        assert_io_err(gz_bad.read_to_end(&mut out).unwrap_err(), io::ErrorKind::InvalidData, CodecError::InvalidData);
+    }
 }

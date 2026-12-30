@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 
 use marbhttp_header_secure::bail_if;
 
-use super::{drain_vec_out, fill_fixed, hash4, le_u32, le_u64, match_len_u64, slide_lz77_window, CodecError as CE, CodecProgress, LsbBitWriter, RingWindow, StreamCodec, DEFAULT_MAX_ZSTD_WINDOW_BYTES};
+use super::{drain_vec_out, fill_fixed, hash4, le_u32, le_u64, match_len_u64, CodecError as CE, CodecProgress, LsbBitWriter, RingWindow, StreamCodec, DEFAULT_MAX_ZSTD_WINDOW_BYTES};
 
 const ZSTD_MAGIC: u32 = 0xFD2F_B528;
 const SKIPPABLE_MAGIC_MASK: u32 = 0xFFFF_FFF0;
@@ -1251,15 +1251,6 @@ impl ZstdInner {
         }
     }
 
-    #[inline(always)]
-    fn copy_literals(source: LiteralSource, block_buf: &[u8], literals_buf: &[u8], lit_pos: usize, dst: &mut [u8]) {
-        match source {
-            LiteralSource::Decoded { .. } => dst.copy_from_slice(&literals_buf[lit_pos..lit_pos + dst.len()]),
-            LiteralSource::Raw { start, .. } => dst.copy_from_slice(&block_buf[start + lit_pos..start + lit_pos + dst.len()]),
-            LiteralSource::Rle { byte, .. } => dst.fill(byte),
-        }
-    }
-
     fn step_compressed_exec_from(&mut self, block_buf: &[u8], output: &mut [u8], out_pos: &mut usize) -> Result<bool, CE> {
         let mut exec = self.seq_exec.take().ok_or(CE::InvalidData)?;
         let start_out = *out_pos;
@@ -1276,149 +1267,204 @@ impl ZstdInner {
                 let (ll_t, _) = self.ll_bank.table()?;
                 let (of_t, _) = self.of_bank.table()?;
                 let (ml_t, _) = self.ml_bank.table()?;
+                bail_if!(ll_t.is_empty() || of_t.is_empty() || ml_t.is_empty() || !ll_t.len().is_power_of_two() || !of_t.len().is_power_of_two() || !ml_t.len().is_power_of_two(), CE::InvalidData);
+                bail_if!(exec.ll_state >= ll_t.len() || exec.of_state >= of_t.len() || exec.ml_state >= ml_t.len(), CE::InvalidData);
                 (ll_t, of_t, ml_t)
             } else {
                 (&[][..], &[][..], &[][..])
             };
+            let ll_mask = ll_entries.len().wrapping_sub(1);
+            let of_mask = of_entries.len().wrapping_sub(1);
+            let ml_mask = ml_entries.len().wrapping_sub(1);
             let seq_data = &block_buf[exec.seq_data_start..];
-            let literals = &self.literals_buf[..];
+            let (lit_slice, lit_rle_byte) = match lit_source {
+                LiteralSource::Decoded { len } => (Some(&self.literals_buf[..len]), 0u8),
+                LiteralSource::Raw { start, len } => (Some(&block_buf[start..start + len]), 0u8),
+                LiteralSource::Rle { byte, .. } => (None, byte),
+            };
 
-            loop {
-                if exec.pending_lit_rem > 0 {
-                    let avail_out = out_len - op;
-                    if avail_out == 0 {
-                        return Ok(false);
-                    }
-                    let take = exec.pending_lit_rem.min(avail_out);
-                    Self::copy_literals(lit_source, block_buf, literals, exec.lit_pos, &mut output[op..op + take]);
-                    exec.lit_pos += take;
-                    exec.pending_lit_rem -= take;
-                    exec.block_produced += take;
-                    op += take;
-                    continue;
-                }
-                if exec.pending_match_rem > 0 {
-                    let avail_out = out_len - op;
-                    if avail_out == 0 {
-                        return Ok(false);
-                    }
-                    let take = exec.pending_match_rem.min(avail_out);
-                    Self::copy_match_direct(&self.ring, start_out, op, exec.pending_match_offset, take, output);
-                    exec.pending_match_rem -= take;
-                    exec.block_produced += take;
-                    op += take;
-                    continue;
-                }
-                if exec.seq_remaining > 0 {
-                    let ll_entry = *ll_entries.get(exec.ll_state).ok_or(CE::InvalidData)?;
-                    let of_entry = *of_entries.get(exec.of_state).ok_or(CE::InvalidData)?;
-                    let ml_entry = *ml_entries.get(exec.ml_state).ok_or(CE::InvalidData)?;
+            let mut reader = exec.reader;
+            let mut ll_state = exec.ll_state;
+            let mut of_state = exec.of_state;
+            let mut ml_state = exec.ml_state;
+            let mut seq_remaining = exec.seq_remaining;
+            let mut lit_pos = exec.lit_pos;
+            let mut block_produced = exec.block_produced;
+            let mut rep = self.rep_offsets;
 
-                    let ll_code = usize::from(ll_entry.symbol);
-                    let of_code = of_entry.symbol;
-                    let ml_code = usize::from(ml_entry.symbol);
-                    bail_if!(ll_code >= LL_BASE.len() || of_code > 31 || ml_code >= ML_BASE.len(), CE::InvalidData);
-
-                    // RFC 8878 §3.1.1.3.2.1: extra bits order is Offset, Match_Length, Literals_Length.
-                    // Max extra bits = 31 + 16 + 16 = 63, so refill before reading OF and before ML+LL.
-                    exec.reader.refill(seq_data);
-                    let of_extra = u64::from(exec.reader.read_bits(seq_data, of_code)?);
-                    let offset_val = (1u64 << of_code) + of_extra;
-
-                    let ml_nbits = ML_BITS[ml_code];
-                    let ll_nbits = LL_BITS[ll_code];
-                    if exec.reader.bits_in_buf < ml_nbits + ll_nbits {
-                        exec.reader.refill(seq_data);
-                        bail_if!(exec.reader.bits_in_buf < ml_nbits + ll_nbits, CE::InvalidData);
-                    }
-                    let ml_extra = exec.reader.read_bits_unchecked_avail(ml_nbits);
-                    let ml = (ML_BASE[ml_code] + ml_extra) as usize;
-                    let ll_extra = exec.reader.read_bits_unchecked_avail(ll_nbits);
-                    let ll = (LL_BASE[ll_code] + ll_extra) as usize;
-
-                    exec.seq_remaining -= 1;
-                    if exec.seq_remaining > 0 {
-                        // State update order: LL, ML, OF (max 9 + 9 + 8 = 26 bits).
-                        let state_bits = ll_entry.num_bits + ml_entry.num_bits + of_entry.num_bits;
-                        if exec.reader.bits_in_buf < state_bits {
-                            exec.reader.refill(seq_data);
-                            bail_if!(exec.reader.bits_in_buf < state_bits, CE::InvalidData);
+            let loop_res = (|| -> Result<bool, CE> {
+                loop {
+                    if exec.pending_lit_rem > 0 {
+                        let avail_out = out_len - op;
+                        if avail_out == 0 {
+                            return Ok(false);
                         }
-                        exec.ll_state = usize::from(ll_entry.baseline) + exec.reader.read_bits_unchecked_avail(ll_entry.num_bits) as usize;
-                        exec.ml_state = usize::from(ml_entry.baseline) + exec.reader.read_bits_unchecked_avail(ml_entry.num_bits) as usize;
-                        exec.of_state = usize::from(of_entry.baseline) + exec.reader.read_bits_unchecked_avail(of_entry.num_bits) as usize;
-                    } else {
-                        bail_if!(exec.reader.bits_remaining() != 0, CE::InvalidData);
-                    }
-
-                    let actual_offset = if offset_val > 3 {
-                        let off = usize::try_from(offset_val - 3).map_err(|_| CE::InvalidData)?;
-                        self.rep_offsets = [off, self.rep_offsets[0], self.rep_offsets[1]];
-                        off
-                    } else {
-                        match offset_val as usize - usize::from(ll != 0) {
-                            0 => self.rep_offsets[0],
-                            1 => {
-                                self.rep_offsets.swap(0, 1);
-                                self.rep_offsets[0]
-                            }
-                            2 => {
-                                let off = self.rep_offsets[2];
-                                self.rep_offsets = [off, self.rep_offsets[0], self.rep_offsets[1]];
-                                off
-                            }
-                            _ => {
-                                bail_if!(self.rep_offsets[0] <= 1, CE::InvalidData);
-                                let off = self.rep_offsets[0] - 1;
-                                self.rep_offsets = [off, self.rep_offsets[0], self.rep_offsets[1]];
-                                off
-                            }
+                        let take = exec.pending_lit_rem.min(avail_out);
+                        if let Some(src) = lit_slice {
+                            output[op..op + take].copy_from_slice(&src[lit_pos..lit_pos + take]);
+                        } else {
+                            output[op..op + take].fill(lit_rle_byte);
                         }
-                    };
-
-                    bail_if!(ll > lit_len - exec.lit_pos, CE::InvalidData);
-                    let seq_total = ll.checked_add(ml).ok_or(CE::InvalidData)?;
-                    let next_block_produced = exec.block_produced.checked_add(seq_total).ok_or(CE::InvalidData)?;
-                    bail_if!(next_block_produced > max_block_size, CE::InvalidData);
-                    let hist_after_lit = ring_total_base.saturating_add((op - start_out + ll) as u64).min(frame_window_size);
-                    bail_if!(actual_offset == 0 || (actual_offset as u64) > hist_after_lit, CE::InvalidData);
-
-                    // Fast path: full sequence fits in output buffer
-                    if seq_total <= out_len - op {
-                        if ll > 0 {
-                            Self::copy_literals(lit_source, block_buf, literals, exec.lit_pos, &mut output[op..op + ll]);
-                            exec.lit_pos += ll;
-                            op += ll;
-                        }
-                        if ml > 0 {
-                            Self::copy_match_direct(&self.ring, start_out, op, actual_offset, ml, output);
-                            op += ml;
-                        }
-                        exec.block_produced = next_block_produced;
+                        lit_pos += take;
+                        exec.pending_lit_rem -= take;
+                        block_produced += take;
+                        op += take;
                         continue;
                     }
-
-                    exec.pending_lit_rem = ll;
-                    exec.pending_match_rem = ml;
-                    exec.pending_match_offset = actual_offset;
-                    continue;
-                }
-                if exec.lit_pos < lit_len {
-                    let rem = lit_len - exec.lit_pos;
-                    let next_block_produced = exec.block_produced.checked_add(rem).ok_or(CE::InvalidData)?;
-                    bail_if!(next_block_produced > max_block_size, CE::InvalidData);
-                    if rem <= out_len - op {
-                        Self::copy_literals(lit_source, block_buf, literals, exec.lit_pos, &mut output[op..op + rem]);
-                        exec.lit_pos = lit_len;
-                        exec.block_produced = next_block_produced;
-                        op += rem;
-                        return Ok(true);
+                    if exec.pending_match_rem > 0 {
+                        let avail_out = out_len - op;
+                        if avail_out == 0 {
+                            return Ok(false);
+                        }
+                        let take = exec.pending_match_rem.min(avail_out);
+                        Self::copy_match_direct(&self.ring, start_out, op, exec.pending_match_offset, take, output);
+                        exec.pending_match_rem -= take;
+                        block_produced += take;
+                        op += take;
+                        continue;
                     }
-                    exec.pending_lit_rem = rem;
-                    continue;
+                    if seq_remaining > 0 {
+                        let ll_entry = ll_entries[ll_state & ll_mask];
+                        let of_entry = of_entries[of_state & of_mask];
+                        let ml_entry = ml_entries[ml_state & ml_mask];
+
+                        let ll_code = usize::from(ll_entry.symbol);
+                        let of_code = of_entry.symbol;
+                        let ml_code = usize::from(ml_entry.symbol);
+                        bail_if!(ll_code >= LL_BASE.len() || of_code > 31 || ml_code >= ML_BASE.len(), CE::InvalidData);
+
+                        let ml_nbits = ML_BITS[ml_code];
+                        let ll_nbits = LL_BITS[ll_code];
+                        let extra_bits = of_code + ml_nbits + ll_nbits;
+                        let state_bits = if seq_remaining > 1 { ll_entry.num_bits + ml_entry.num_bits + of_entry.num_bits } else { 0 };
+
+                        // Batch refill once for both extra bits and state bits when possible.
+                        if reader.bits_in_buf < extra_bits.saturating_add(state_bits) {
+                            reader.refill(seq_data);
+                        }
+
+                        // RFC 8878 §3.1.1.3.2.1: extra bits order is Offset, Match_Length, Literals_Length.
+                        let (of_extra, ml_extra, ll_extra) = if reader.bits_in_buf >= extra_bits {
+                            let of_e = u64::from(reader.read_bits_unchecked_avail(of_code));
+                            let ml_e = reader.read_bits_unchecked_avail(ml_nbits);
+                            let ll_e = reader.read_bits_unchecked_avail(ll_nbits);
+                            (of_e, ml_e, ll_e)
+                        } else {
+                            let of_e = u64::from(reader.read_bits(seq_data, of_code)?);
+                            let ml_ll = ml_nbits + ll_nbits;
+                            if reader.bits_in_buf < ml_ll {
+                                reader.refill(seq_data);
+                                bail_if!(reader.bits_in_buf < ml_ll, CE::InvalidData);
+                            }
+                            let ml_e = reader.read_bits_unchecked_avail(ml_nbits);
+                            let ll_e = reader.read_bits_unchecked_avail(ll_nbits);
+                            (of_e, ml_e, ll_e)
+                        };
+                        let offset_val = (1u64 << of_code) + of_extra;
+                        let ml = (ML_BASE[ml_code] + ml_extra) as usize;
+                        let ll = (LL_BASE[ll_code] + ll_extra) as usize;
+
+                        seq_remaining -= 1;
+                        if seq_remaining > 0 {
+                            // State update order: LL, ML, OF (max 9 + 9 + 8 = 26 bits).
+                            if reader.bits_in_buf < state_bits {
+                                reader.refill(seq_data);
+                                bail_if!(reader.bits_in_buf < state_bits, CE::InvalidData);
+                            }
+                            ll_state = usize::from(ll_entry.baseline) + reader.read_bits_unchecked_avail(ll_entry.num_bits) as usize;
+                            ml_state = usize::from(ml_entry.baseline) + reader.read_bits_unchecked_avail(ml_entry.num_bits) as usize;
+                            of_state = usize::from(of_entry.baseline) + reader.read_bits_unchecked_avail(of_entry.num_bits) as usize;
+                        } else {
+                            bail_if!(reader.bits_remaining() != 0, CE::InvalidData);
+                        }
+
+                        let actual_offset = if offset_val > 3 {
+                            let off = usize::try_from(offset_val - 3).map_err(|_| CE::InvalidData)?;
+                            rep = [off, rep[0], rep[1]];
+                            off
+                        } else {
+                            match offset_val as usize - usize::from(ll != 0) {
+                                0 => rep[0],
+                                1 => {
+                                    rep.swap(0, 1);
+                                    rep[0]
+                                }
+                                2 => {
+                                    let off = rep[2];
+                                    rep = [off, rep[0], rep[1]];
+                                    off
+                                }
+                                _ => {
+                                    bail_if!(rep[0] <= 1, CE::InvalidData);
+                                    let off = rep[0] - 1;
+                                    rep = [off, rep[0], rep[1]];
+                                    off
+                                }
+                            }
+                        };
+
+                        bail_if!(ll > lit_len - lit_pos, CE::InvalidData);
+                        let seq_total = ll.checked_add(ml).ok_or(CE::InvalidData)?;
+                        let next_block_produced = block_produced.checked_add(seq_total).ok_or(CE::InvalidData)?;
+                        bail_if!(next_block_produced > max_block_size, CE::InvalidData);
+                        let hist_after_lit = ring_total_base.saturating_add((op - start_out + ll) as u64).min(frame_window_size);
+                        bail_if!(actual_offset == 0 || (actual_offset as u64) > hist_after_lit, CE::InvalidData);
+
+                        // Fast path: full sequence fits in output buffer
+                        if seq_total <= out_len - op {
+                            if ll > 0 {
+                                if let Some(src) = lit_slice {
+                                    output[op..op + ll].copy_from_slice(&src[lit_pos..lit_pos + ll]);
+                                } else {
+                                    output[op..op + ll].fill(lit_rle_byte);
+                                }
+                                lit_pos += ll;
+                                op += ll;
+                            }
+                            if ml > 0 {
+                                Self::copy_match_direct(&self.ring, start_out, op, actual_offset, ml, output);
+                                op += ml;
+                            }
+                            block_produced = next_block_produced;
+                            continue;
+                        }
+
+                        exec.pending_lit_rem = ll;
+                        exec.pending_match_rem = ml;
+                        exec.pending_match_offset = actual_offset;
+                        continue;
+                    }
+                    if lit_pos < lit_len {
+                        let rem = lit_len - lit_pos;
+                        let next_block_produced = block_produced.checked_add(rem).ok_or(CE::InvalidData)?;
+                        bail_if!(next_block_produced > max_block_size, CE::InvalidData);
+                        if rem <= out_len - op {
+                            if let Some(src) = lit_slice {
+                                output[op..op + rem].copy_from_slice(&src[lit_pos..lit_pos + rem]);
+                            } else {
+                                output[op..op + rem].fill(lit_rle_byte);
+                            }
+                            lit_pos = lit_len;
+                            block_produced = next_block_produced;
+                            op += rem;
+                            return Ok(true);
+                        }
+                        exec.pending_lit_rem = rem;
+                        continue;
+                    }
+                    return Ok(true);
                 }
-                return Ok(true);
-            }
+            })();
+
+            exec.reader = reader;
+            exec.ll_state = ll_state;
+            exec.of_state = of_state;
+            exec.ml_state = ml_state;
+            exec.seq_remaining = seq_remaining;
+            exec.lit_pos = lit_pos;
+            exec.block_produced = block_produced;
+            self.rep_offsets = rep;
+            loop_res
         })();
 
         *out_pos = op;
@@ -1585,7 +1631,7 @@ impl StreamCodec for ZstdDecoder {
             return Err(e);
         }
         if matches!(self.state, ZstdState::Done) {
-            return super::check_done(input).inspect_err(|&e| self.state = ZstdState::Errored(e));
+            return super::check_done(input);
         }
 
         if matches!(self.state, ZstdState::FrameMagic)
@@ -1834,7 +1880,7 @@ const ENC_HASH_BITS: usize = 14;
 const ENC_HASH_SIZE: usize = 1 << ENC_HASH_BITS;
 const ENC_HASH_SHIFT: u32 = 32 - (ENC_HASH_BITS as u32);
 const ENC_WINDOW_DESCRIPTOR: u8 = 7 << 3; // 1 << (10 + 7) = 128 KiB
-const ENC_NO_POS: u32 = u32::MAX;
+const ENC_NO_POS: u32 = 0;
 
 #[derive(Clone, Copy)]
 struct FseSymEnc {
@@ -2016,10 +2062,11 @@ enum ZstdEncState {
 struct ZstdEncInner {
     window: Vec<u8>,
     block_start: usize,
+    win_base: u32,
     out_buf: Vec<u8>,
     out_pos: usize,
     head: Vec<u32>,
-    prev: Vec<u32>,
+    prev: Vec<u16>,
     literals: Vec<u8>,
     seqs: Vec<ZstdSeq>,
     comp_tmp: Vec<u8>,
@@ -2033,6 +2080,7 @@ impl ZstdEncInner {
         Self {
             window: Vec::new(),
             block_start: 0,
+            win_base: 1,
             out_buf: Vec::new(),
             out_pos: 0,
             head: Vec::new(),
@@ -2049,6 +2097,7 @@ impl ZstdEncInner {
     fn reset(&mut self) {
         self.window.clear();
         self.block_start = 0;
+        self.win_base = 1;
         self.out_buf.clear();
         self.out_pos = 0;
         if !self.head.is_empty() {
@@ -2062,10 +2111,12 @@ impl ZstdEncInner {
         self.total_in = 0;
     }
 
-    fn ensure_hash_tables(&mut self) {
+    fn ensure_hash_tables(&mut self, use_prev: bool) {
         if self.head.is_empty() {
             self.head.resize(ENC_HASH_SIZE, ENC_NO_POS);
-            self.prev.resize(ENC_WINDOW_SIZE, ENC_NO_POS);
+        }
+        if use_prev && self.prev.is_empty() {
+            self.prev.resize(ENC_WINDOW_SIZE, 0);
         }
     }
 
@@ -2136,22 +2187,30 @@ impl ZstdEncInner {
         if raw_len < 16 {
             return false;
         }
-        self.ensure_hash_tables();
+        let use_prev = max_chain > 1;
+        self.ensure_hash_tables(use_prev);
         self.literals.clear();
         self.seqs.clear();
         self.comp_tmp.clear();
         let saved_rep = self.rep_offsets;
         let mut rep = self.rep_offsets;
         let win = &self.window;
+        let win_base = self.win_base;
         let mask = ENC_WINDOW_SIZE - 1;
         let mut pos = start;
         let mut anchor = start;
+        let mut misses = 0usize;
+        let mut matched_bytes = 0usize;
 
         while pos + 4 <= end {
+            let gpos = win_base + (pos as u32);
             let h = zstd_hash4(win, pos);
             let mut cand = self.head[h];
-            self.prev[pos & mask] = cand;
-            self.head[h] = pos as u32;
+            self.head[h] = gpos;
+            if use_prev {
+                let delta = if cand >= win_base && cand < gpos && gpos - cand <= u32::from(u16::MAX) { (gpos - cand) as u16 } else { 0 };
+                self.prev[pos & mask] = delta;
+            }
 
             let mut best_len = 0usize;
             let mut best_dist = 0usize;
@@ -2169,12 +2228,9 @@ impl ZstdEncInner {
 
             if best_len < 32 {
                 let mut probes = 0usize;
-                let min_cand = pos.saturating_sub(ENC_WINDOW_SIZE);
-                while cand != ENC_NO_POS && probes < max_chain {
-                    let c = cand as usize;
-                    if c < min_cand || c >= pos {
-                        break;
-                    }
+                let min_cand = gpos.saturating_sub(ENC_WINDOW_SIZE as u32).max(win_base);
+                while cand >= min_cand && cand < gpos && probes < max_chain {
+                    let c = (cand - win_base) as usize;
                     if le_u32(win, c) == le_u32(win, pos) {
                         let max_m = (end - pos).min(131_074);
                         let mlen = match_len_u64(win, c, pos, 4, max_m);
@@ -2186,16 +2242,21 @@ impl ZstdEncInner {
                             }
                         }
                     }
-                    let next = self.prev[c & mask];
-                    if next == cand {
+                    probes += 1;
+                    if !use_prev || probes >= max_chain {
                         break;
                     }
-                    cand = next;
-                    probes += 1;
+                    let d = self.prev[c & mask];
+                    if d == 0 {
+                        break;
+                    }
+                    cand = cand.saturating_sub(u32::from(d));
                 }
             }
 
             if best_len >= 4 || (best_len >= 3 && best_dist == r0) {
+                misses = 0;
+                matched_bytes += best_len;
                 let ll = pos - anchor;
                 if ll > 0 {
                     self.literals.extend_from_slice(&win[anchor..pos]);
@@ -2233,19 +2294,25 @@ impl ZstdEncInner {
                 let mut ip = pos + 1;
                 let max_ins = pos + 3;
                 while ip < insert_end && ip <= max_ins {
+                    let igpos = win_base + (ip as u32);
                     let ih = zstd_hash4(win, ip);
-                    self.prev[ip & mask] = self.head[ih];
-                    self.head[ih] = ip as u32;
+                    let prev_h = self.head[ih];
+                    self.head[ih] = igpos;
+                    if use_prev {
+                        let delta = if prev_h >= win_base && prev_h < igpos && igpos - prev_h <= u32::from(u16::MAX) { (igpos - prev_h) as u16 } else { 0 };
+                        self.prev[ip & mask] = delta;
+                    }
                     ip += 1;
                 }
                 pos += best_len;
                 anchor = pos;
             } else {
-                pos += 1;
+                misses += 1;
+                pos += 1 + (misses >> 5).min(31);
             }
         }
 
-        if self.seqs.is_empty() {
+        if self.seqs.is_empty() || matched_bytes <= self.seqs.len() * 2 + 8 {
             self.rep_offsets = saved_rep;
             return false;
         }
@@ -2357,7 +2424,26 @@ impl ZstdEncInner {
     }
 
     fn slide_window(&mut self) {
-        slide_lz77_window(&mut self.window, &mut self.block_start, &mut self.head, &mut self.prev, ENC_WINDOW_SIZE, ENC_NO_POS);
+        let len = self.window.len();
+        if len > ENC_WINDOW_SIZE {
+            let drop_len = len - ENC_WINDOW_SIZE;
+            self.window.copy_within(drop_len..len, 0);
+            self.window.truncate(ENC_WINDOW_SIZE);
+            self.block_start = self.window.len();
+            match self.win_base.checked_add(drop_len as u32) {
+                Some(nb) if nb < u32::MAX - (ENC_WINDOW_SIZE as u32 * 2) => {
+                    self.win_base = nb;
+                }
+                _ => {
+                    self.win_base = 1;
+                    if !self.head.is_empty() {
+                        self.head.fill(ENC_NO_POS);
+                    }
+                }
+            }
+        } else {
+            self.block_start = len;
+        }
     }
 
     #[inline]
