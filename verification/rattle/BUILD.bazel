@@ -15,6 +15,8 @@ filegroup(
         "//http2_contracts:http2_contracts",
         "//http3_quic_contracts:http3_quic_contracts",
         "//multipart_contracts:multipart_contracts",
+        "//simd_header_contracts:simd_header_contracts",
+        "//uri_range_contracts:uri_range_contracts",
     ],
     visibility = ["//visibility:public"],
 )

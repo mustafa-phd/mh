@@ -1,0 +1,153 @@
+// Stage 2 Rattle specification & contract module for RFC 3986 URI authority/host/port/SSRF,
+// RFC 3986 §5.2.4 dot-segment path normalization, and RFC 9110 §14.1.2 byte-range parsing
+// & coalescing (`marbhttp-header-secure/src/{uri,range}.rs`, `marbhttp-header/src/lib.rs`,
+// Task `6c6cccde`).
+//
+// Zero proof shortcuts; every function declares complete `requires` and `ensures` contracts.
+
+#![targets("x86_64-linux")]
+
+/// Validates RFC 3986 URI port digit count (`1..=5`) and `0..=65535` range without `u16` overflow.
+#[total]
+pub fn validate_uri_port(digits: usize, value: u64) -> Option<u16>
+    ensures { digits ≡ 0 → result ≡ None }
+    ensures { digits > 5 → result ≡ None }
+    ensures { value > 65535 → result ≡ None }
+    ensures { 1 ≤ digits → digits ≤ 5 → value ≤ 65535 → result ≡ Some value }
+{
+    if digits == 0 || digits > 5 || value > 65535 {
+        None
+    } else {
+        Some(value as u16)
+    }
+}
+
+/// Validates strict IPv6 literal bracket closure (`[...]` with optional `:port` tail)
+/// matching `marbhttp-header-secure/src/uri.rs::parse_ipv6_authority`.
+#[total]
+pub fn validate_ipv6_authority_bounds(
+    open_pos: usize,
+    close_pos: usize,
+    has_colon_after: bool,
+    total_len: usize,
+) -> bool
+    ensures { open_pos ≢ 0 → result ≡ false }
+    ensures { close_pos < 2 → result ≡ false }
+    ensures { close_pos ≥ total_len → result ≡ false }
+    ensures { close_pos + 1 < total_len → has_colon_after ≡ false → result ≡ false }
+{
+    if open_pos != 0 || close_pos < 2 || close_pos >= total_len {
+        false
+    } else {
+        let after = close_pos + 1;
+        after == total_len || has_colon_after
+    }
+}
+
+/// Enforces SSRF / authority anti-confusion invariants: rejects `'@'` (userinfo)
+/// in `Host` / authority-form targets and enforces `1 <= host_len <= 255` and `total_len <= 261`.
+#[total]
+pub fn validate_authority_no_userinfo(has_at: bool, host_len: usize, total_len: usize) -> bool
+    ensures { has_at ≡ true → result ≡ false }
+    ensures { host_len ≡ 0 → result ≡ false }
+    ensures { host_len > 255 → result ≡ false }
+    ensures { total_len > 261 → result ≡ false }
+    ensures { host_len > total_len → result ≡ false }
+{
+    !has_at && host_len >= 1 && host_len <= 255 && total_len <= 261 && host_len <= total_len
+}
+
+/// RFC 3986 §5.2.4 parent traversal `..`: clamps stack depth at root (`0`) so
+/// `..` segments can never underflow or escape the root directory.
+#[total]
+pub fn dot_segment_pop_depth(depth: usize) -> usize
+    ensures { depth ≡ 0 → result ≡ 0 }
+    ensures { 0 < depth → result ≡ depth - 1 }
+    ensures { result ≤ depth }
+{
+    if depth == 0 {
+        0
+    } else {
+        depth - 1
+    }
+}
+
+/// Enforces RFC 3986 §5.2.4 path normalization output length bound (`out_len <= input_len`).
+#[total]
+pub fn dot_segment_output_bound(out_len: usize, emit_len: usize, input_len: usize) -> Option<usize>
+    requires { out_len ≤ input_len }
+    ensures { emit_len > input_len - out_len → result ≡ None }
+    ensures { emit_len ≤ input_len - out_len → result ≡ Some (out_len + emit_len) }
+{
+    if emit_len > input_len - out_len {
+        None
+    } else {
+        Some(out_len + emit_len)
+    }
+}
+
+/// Resolves an RFC 9110 §14.1.2 `FromTo(start, end)` range end against `entity_len`,
+/// clamping `end` to `entity_len - 1` and guaranteeing `start <= result < entity_len`.
+#[total]
+pub fn resolve_from_to_end(start: u64, end: u64, entity_len: u64) -> Option<u64>
+    requires { start ≤ end }
+    ensures { entity_len ≡ 0 → result ≡ None }
+    ensures { start ≥ entity_len → result ≡ None }
+    ensures { 0 < entity_len → start < entity_len → end < entity_len → result ≡ Some end }
+    ensures { 0 < entity_len → start < entity_len → entity_len ≤ end → result ≡ Some (entity_len - 1) }
+{
+    if entity_len == 0 || start >= entity_len {
+        None
+    } else if end < entity_len {
+        Some(end)
+    } else {
+        Some(entity_len - 1)
+    }
+}
+
+/// Resolves an RFC 9110 §14.1.2 suffix byte range (`-suffix_len`) against `entity_len`,
+/// clamping `suffix_len >= entity_len` to start offset `0` and rejecting empty suffix/entity.
+#[total]
+pub fn resolve_suffix_range_start(suffix_len: u64, entity_len: u64) -> Option<u64>
+    ensures { entity_len ≡ 0 → result ≡ None }
+    ensures { suffix_len ≡ 0 → result ≡ None }
+    ensures { 0 < entity_len → 0 < suffix_len → suffix_len < entity_len → result ≡ Some (entity_len - suffix_len) }
+    ensures { 0 < entity_len → entity_len ≤ suffix_len → result ≡ Some 0 }
+{
+    if entity_len == 0 || suffix_len == 0 {
+        None
+    } else if suffix_len < entity_len {
+        Some(entity_len - suffix_len)
+    } else {
+        Some(0)
+    }
+}
+
+/// Enforces the overlap cap during RFC 9110 byte-range coalescing (`resolve_byte_ranges_coalesced`).
+#[total]
+pub fn check_range_coalesce_overlap(overlaps: usize, max_overlaps: usize) -> Option<usize>
+    requires { overlaps ≤ max_overlaps }
+    ensures { overlaps ≡ max_overlaps → result ≡ None }
+    ensures { overlaps < max_overlaps → result ≡ Some (overlaps + 1) }
+{
+    if overlaps == max_overlaps {
+        None
+    } else {
+        Some(overlaps + 1)
+    }
+}
+
+/// Advances the SIMD/scalar byte-range parser cursor with strict monotonicity (`pos < next <= len`).
+#[total]
+pub fn advance_range_cursor(pos: usize, step: usize, len: usize) -> Option<usize>
+    requires { pos ≤ len }
+    ensures { step ≡ 0 → result ≡ None }
+    ensures { step > len - pos → result ≡ None }
+    ensures { 0 < step → step ≤ len - pos → result ≡ Some (pos + step) }
+{
+    if step == 0 || step > len - pos {
+        None
+    } else {
+        Some(pos + step)
+    }
+}
