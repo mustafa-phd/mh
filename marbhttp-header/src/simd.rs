@@ -1525,6 +1525,283 @@ pub(crate) fn dispatch_parse_simd(buf: &[u8], out: &mut RequestHead, headers: &m
     let (hs, he) = hdr_ptrs(headers);
     unpack_parse_res(dispatch_parse_simd_raw(buf, out, hs, he))
 }
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2", not(feature = "simd-tier-override")))]
+#[cold]
+#[inline(never)]
+fn parse_request_native_fallback<const N: usize>(b: &[u8], o: &mut crate::span::RequestN<N>) -> Result<usize, Error> {
+    let (prev, mut h) = (o.count.min(N), RequestHead::default());
+    let cap = if b.len() > MAX_TOTAL { &b[..MAX_TOTAL] } else { b };
+    let r = dispatch_parse_simd(cap, &mut h, slice_as_uninit_mut(&mut o.headers)).map_err(|e| {
+        crate::span::reset_request_head(&mut h);
+        if e == Error::Incomplete && b.len() > MAX_TOTAL {
+            Error::Invalid
+        } else {
+            e
+        }
+    });
+    (o.count, o.method, o.path, o.version) = (h.count, h.method, h.path, h.version);
+    if h.count < prev {
+        crate::span::clear_headers_tail(&mut o.headers[h.count..prev]);
+    }
+    r
+}
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2", not(feature = "simd-tier-override")))]
+#[inline(always)]
+fn finish_native_req<const N: usize>(o: &mut crate::span::RequestN<N>, pe: usize, ver: u8, prev: usize, cnt: usize) {
+    (o.method, o.path, o.version, o.count) = (Span { off: 0, len: 3 }, Span { off: 4, len: (pe - 4) as u32 }, ver, cnt);
+    if cnt < prev {
+        crate::span::clear_headers_tail(&mut o.headers[cnt..prev]);
+    }
+}
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2", not(feature = "simd-tier-override")))]
+#[inline(always)]
+unsafe fn ctl_mask_32(p: *const u8, v1: __m256i, v33: __m256i) -> u32 {
+    // SAFETY: Caller guarantees 32 readable bytes at `p` and AVX2.
+    unsafe { _mm256_movemask_epi8(_mm256_cmpgt_epi8(v33, _mm256_add_epi8(_mm256_loadu_si256(p.cast()), v1))) as u32 }
+}
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2", not(feature = "simd-tier-override")))]
+#[inline(always)]
+unsafe fn ctl_mask_64(p: *const u8, v1: __m256i, v33: __m256i) -> u64 {
+    // SAFETY: Caller guarantees 64 readable bytes at `p` and AVX2.
+    unsafe { (ctl_mask_32(p, v1, v33) as u64) | ((ctl_mask_32(p.add(32), v1, v33) as u64) << 32) }
+}
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2", not(feature = "simd-tier-override")))]
+#[inline(always)]
+unsafe fn parse_hdr_tail(ptr: *const u8, total: usize, line_start: usize, at: usize, tc: (__m128i, __m128i, __m128i, __m128i)) -> Option<Header> {
+    // SAFETY: Caller guarantees `total >= 16`, `line_start < at < total`, and AVX2+BMI1.
+    unsafe {
+        let (ta, tb, m0f, z) = tc;
+        let shift = (line_start + 16).saturating_sub(total);
+        let d16 = _mm_loadu_si128(ptr.add(line_start - shift).cast());
+        let nm16 = (_mm_movemask_epi8(_mm_cmpeq_epi8(nibble_and_128!(ta, tb, m0f, d16), z)) as u32) >> shift;
+        let nlen = nm16.trailing_zeros() as usize;
+        let (cp, vs) = (line_start + nlen, line_start + nlen + 2);
+        if nlen.wrapping_sub(1) >= 15 || vs >= at || core::ptr::read_unaligned(ptr.add(cp) as *const u16).to_le() != u16::from_le_bytes(*b": ") || ((*ptr.add(vs) == b' ') | (*ptr.add(at - 1) == b' ')) {
+            return None;
+        }
+        Some(Header { name: Span { off: line_start as u32, len: nlen as u32 }, value: Span { off: vs as u32, len: (at - vs) as u32 } })
+    }
+}
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2", not(feature = "simd-tier-override")))]
+#[inline(never)]
+unsafe fn parse_request_native_long<const N: usize>(b: &[u8], o: &mut crate::span::RequestN<N>, pe: usize, ver: u8) -> Result<usize, Error> {
+    // SAFETY: AVX2+BMI1+BMI2 verified at compile time; `32 <= b.len() <= MAX_TOTAL`; `pe + 11 < b.len()`.
+    unsafe {
+        let (total, ptr, hs, prev) = (b.len(), b.as_ptr(), pe + 11, o.count.min(N));
+        let hstart = o.headers.as_mut_ptr();
+        let (mut hcur, hend) = (hstart, hstart.add(N));
+        let (v1, v33) = (_mm256_set1_epi8(1), _mm256_set1_epi8(33));
+        let (ta, tb, m0f, z) = (_mm_loadu_si128(TCHAR_A.as_ptr().cast()), _mm_loadu_si128(TCHAR_B.as_ptr().cast()), _mm_set1_epi8(15), _mm_setzero_si128());
+        let (mut line_start, mut chunk_base, mut skip_bit0) = (hs, hs, 0u64);
+        // 20B tail margin guarantees `at + 1 < total`, `line_start + 16 <= total`, and `cp + 4 <= total`.
+        let safe_end = total.saturating_sub(20);
+        'main: loop {
+            while chunk_base + 64 <= safe_end {
+                let mut vm = ctl_mask_64(ptr.add(chunk_base), v1, v33) & !skip_bit0;
+                skip_bit0 = 0;
+                if vm == 0 {
+                    chunk_base += 64;
+                    while chunk_base + 128 <= safe_end {
+                        let p0 = _mm256_add_epi8(_mm256_loadu_si256(ptr.add(chunk_base).cast()), v1);
+                        let p1 = _mm256_add_epi8(_mm256_loadu_si256(ptr.add(chunk_base + 32).cast()), v1);
+                        let p2 = _mm256_add_epi8(_mm256_loadu_si256(ptr.add(chunk_base + 64).cast()), v1);
+                        let p3 = _mm256_add_epi8(_mm256_loadu_si256(ptr.add(chunk_base + 96).cast()), v1);
+                        let any = _mm256_cmpgt_epi8(v33, _mm256_min_epi8(_mm256_min_epi8(p0, p1), _mm256_min_epi8(p2, p3)));
+                        if _mm256_testz_si256(any, any) == 0 {
+                            vm = (_mm256_movemask_epi8(_mm256_cmpgt_epi8(v33, p0)) as u32 as u64) | ((_mm256_movemask_epi8(_mm256_cmpgt_epi8(v33, p1)) as u32 as u64) << 32);
+                            if vm == 0 {
+                                chunk_base += 64;
+                                vm = (_mm256_movemask_epi8(_mm256_cmpgt_epi8(v33, p2)) as u32 as u64) | ((_mm256_movemask_epi8(_mm256_cmpgt_epi8(v33, p3)) as u32 as u64) << 32);
+                            }
+                            break;
+                        }
+                        chunk_base += 128;
+                    }
+                    if vm == 0 {
+                        continue;
+                    }
+                }
+                while vm != 0 {
+                    let bit = vm.trailing_zeros() as usize;
+                    let at = chunk_base + bit;
+                    if core::ptr::read_unaligned(ptr.add(at) as *const u16).to_le() != u16::from_le_bytes(*b"\r\n") {
+                        break 'main;
+                    }
+                    vm &= vm.wrapping_sub(1);
+                    vm &= vm.wrapping_sub(1);
+                    if at == line_start {
+                        finish_native_req(o, pe, ver, prev, hcur.offset_from(hstart) as usize);
+                        return Ok(at + 2);
+                    }
+                    if hcur == hend {
+                        break 'main;
+                    }
+                    let d16 = _mm_loadu_si128(ptr.add(line_start).cast());
+                    let nlen = (_mm_movemask_epi8(_mm_cmpeq_epi8(nibble_and_128!(ta, tb, m0f, d16), z)) as u32).trailing_zeros() as usize;
+                    if nlen.wrapping_sub(1) >= 15 {
+                        break 'main;
+                    }
+                    let cp = line_start + nlen;
+                    let w = core::ptr::read_unaligned(ptr.add(cp) as *const u32).to_le();
+                    if ((w & 0xffff) != u16::from_le_bytes(*b": ") as u32) | (((w >> 16) as u8) == b' ') | (*ptr.add(at - 1) == b' ') {
+                        break 'main;
+                    }
+                    let vs = cp + 2;
+                    hcur.write(Header { name: Span { off: line_start as u32, len: nlen as u32 }, value: Span { off: vs as u32, len: (at - vs) as u32 } });
+                    hcur = hcur.add(1);
+                    line_start = at + 2;
+                    if bit == 63 {
+                        skip_bit0 = 1;
+                    }
+                }
+                chunk_base += 64;
+            }
+            if chunk_base >= total {
+                break 'main;
+            }
+            let rem = total - chunk_base;
+            let (mut vm, is_last) = if rem >= 64 {
+                (ctl_mask_64(ptr.add(chunk_base), v1, v33) & !skip_bit0, false)
+            } else if rem <= 32 {
+                (((ctl_mask_32(ptr.add(total - 32), v1, v33) >> (32 - rem)) as u64) & !skip_bit0, true)
+            } else {
+                (((ctl_mask_32(ptr.add(chunk_base), v1, v33) as u64) | ((ctl_mask_32(ptr.add(total - 32), v1, v33) as u64) << (rem - 32))) & !skip_bit0, true)
+            };
+            skip_bit0 = 0;
+            while vm != 0 {
+                let bit = vm.trailing_zeros() as usize;
+                let at = chunk_base + bit;
+                if at + 1 >= total || core::ptr::read_unaligned(ptr.add(at) as *const u16).to_le() != u16::from_le_bytes(*b"\r\n") {
+                    break 'main;
+                }
+                vm &= vm.wrapping_sub(1);
+                vm &= vm.wrapping_sub(1);
+                if at == line_start {
+                    finish_native_req(o, pe, ver, prev, hcur.offset_from(hstart) as usize);
+                    return Ok(at + 2);
+                }
+                let Some(hdr) = (if hcur == hend { None } else { parse_hdr_tail(ptr, total, line_start, at, (ta, tb, m0f, z)) }) else { break 'main };
+                hcur.write(hdr);
+                hcur = hcur.add(1);
+                line_start = at + 2;
+                if bit == 63 {
+                    skip_bit0 = 1;
+                }
+            }
+            if is_last {
+                break 'main;
+            }
+            chunk_base += 64;
+        }
+        let w = hcur.offset_from(hstart) as usize;
+        if w > prev {
+            o.count = w;
+        }
+        parse_request_native_fallback(b, o)
+    }
+}
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2", not(feature = "simd-tier-override")))]
+#[inline(always)]
+pub(crate) fn parse_request_native_avx2<const N: usize>(b: &[u8], o: &mut crate::span::RequestN<N>) -> Result<usize, Error> {
+    let total = b.len();
+    if !(32..=MAX_TOTAL).contains(&total) {
+        return parse_request_native_fallback(b, o);
+    }
+    let ptr = b.as_ptr();
+    // SAFETY: AVX2+BMI1+BMI2 verified at compile time; `32 <= total <= MAX_TOTAL`; all loads bounds-checked.
+    unsafe {
+        if core::ptr::read_unaligned(ptr as *const u32).to_le() != u32::from_le_bytes(*b"GET ") {
+            return parse_request_native_fallback(b, o);
+        }
+        let pstop = path_stop_mask(core::ptr::read_unaligned(ptr.add(4) as *const u64).to_le());
+        let pe = if pstop != 0 {
+            let pe = 4 + ((pstop.trailing_zeros() as usize) >> 3);
+            if pe == 4 || *ptr.add(pe) != b' ' {
+                return parse_request_native_fallback(b, o);
+            }
+            pe
+        } else {
+            let (v_off, v_lim, mut q) = (_mm256_set1_epi8(0x5f), _mm256_set1_epi8(-35i8), 12usize);
+            loop {
+                if q + 32 > total {
+                    return parse_request_native_fallback(b, o);
+                }
+                let s = _mm256_movemask_epi8(_mm256_cmpgt_epi8(_mm256_add_epi8(_mm256_loadu_si256(ptr.add(q).cast()), v_off), v_lim)) as u32;
+                if s != 0 {
+                    let at = q + s.trailing_zeros() as usize;
+                    if *ptr.add(at) != b' ' {
+                        return parse_request_native_fallback(b, o);
+                    }
+                    break at;
+                }
+                q += 32;
+            }
+        };
+        if pe + 11 >= total {
+            return parse_request_native_fallback(b, o);
+        }
+        let (w8, w4) = (core::ptr::read_unaligned(ptr.add(pe) as *const u64).to_le(), core::ptr::read_unaligned(ptr.add(pe + 7) as *const u32).to_le());
+        if ((w8 ^ u64::from_le_bytes(*b" HTTP/1.")) | (((w4 ^ u32::from_le_bytes(*b".0\r\n")) & !(1u32 << 8)) as u64)) != 0 {
+            return parse_request_native_fallback(b, o);
+        }
+        let (ver, hs, rem) = (((w4 >> 8) & 1) as u8, pe + 11, total - (pe + 11));
+        if rem <= 96 && N >= 1 {
+            let (v1, v33) = (_mm256_set1_epi8(1), _mm256_set1_epi8(33));
+            let v0 = if rem <= 32 { ctl_mask_32(ptr.add(total - 32), v1, v33) >> (32 - rem) } else { ctl_mask_32(ptr.add(hs), v1, v33) };
+            if v0 != 0 {
+                let (b0, eol0) = (v0.trailing_zeros() as usize, hs + v0.trailing_zeros() as usize);
+                if b0 >= 6 && eol0 + 4 <= total {
+                    let hw = core::ptr::read_unaligned(ptr.add(hs) as *const u64).to_le();
+                    if (hw & 0x0000_ffff_ffff_ffff) == u64::from_le_bytes(*b"Host: \0\0") && (hs + 6 >= eol0 || ((((hw >> 48) as u8) != b' ') & (*ptr.add(eol0 - 1) != b' '))) {
+                        let host_hdr = Header { name: Span { off: hs as u32, len: 4 }, value: Span { off: (hs + 6) as u32, len: (eol0 - (hs + 6)) as u32 } };
+                        if core::ptr::read_unaligned(ptr.add(eol0) as *const u32).to_le() == u32::from_le_bytes(*b"\r\n\r\n") {
+                            let prev = o.count.min(N);
+                            o.headers.as_mut_ptr().write(host_hdr);
+                            finish_native_req(o, pe, ver, prev, 1);
+                            return Ok(eol0 + 4);
+                        }
+                        let (ls1, rem1) = (eol0 + 2, total - (eol0 + 2));
+                        if rem1 <= 64 && core::ptr::read_unaligned(ptr.add(eol0) as *const u16).to_le() == u16::from_le_bytes(*b"\r\n") {
+                            let mut vm: u64 = if rem1 <= 32 {
+                                (ctl_mask_32(ptr.add(total - 32), v1, v33) >> (32 - rem1)) as u64
+                            } else if rem <= 64 {
+                                ((v0 as u64) >> (b0 + 2)) | ((ctl_mask_32(ptr.add(total - 32), v1, v33) as u64) << (rem1 - 32))
+                            } else {
+                                (ctl_mask_32(ptr.add(ls1), v1, v33) as u64) | ((ctl_mask_32(ptr.add(total - 32), v1, v33) as u64) << (rem1 - 32))
+                            };
+                            let (ta, tb, m0f, z) = (_mm_loadu_si128(TCHAR_A.as_ptr().cast()), _mm_loadu_si128(TCHAR_B.as_ptr().cast()), _mm_set1_epi8(15), _mm_setzero_si128());
+                            let (prev, hstart) = (o.count.min(N), o.headers.as_mut_ptr());
+                            hstart.write(host_hdr);
+                            let (mut hcur, hend, mut line_start) = (hstart.add(1), hstart.add(N), ls1);
+                            while vm != 0 {
+                                let at = ls1 + vm.trailing_zeros() as usize;
+                                if at + 1 >= total || core::ptr::read_unaligned(ptr.add(at) as *const u16).to_le() != u16::from_le_bytes(*b"\r\n") {
+                                    break;
+                                }
+                                vm &= vm.wrapping_sub(1);
+                                vm &= vm.wrapping_sub(1);
+                                if at == line_start {
+                                    finish_native_req(o, pe, ver, prev, hcur.offset_from(hstart) as usize);
+                                    return Ok(at + 2);
+                                }
+                                let Some(hdr) = (if hcur == hend { None } else { parse_hdr_tail(ptr, total, line_start, at, (ta, tb, m0f, z)) }) else { break };
+                                hcur.write(hdr);
+                                hcur = hcur.add(1);
+                                line_start = at + 2;
+                            }
+                            let w = hcur.offset_from(hstart) as usize;
+                            if w > prev {
+                                o.count = w;
+                            }
+                            return parse_request_native_fallback(b, o);
+                        }
+                    }
+                }
+            }
+        }
+        parse_request_native_long(b, o, pe, ver)
+    }
+}
 #[inline(always)]
 pub(crate) fn dispatch_parse(buf: &[u8], out: &mut RequestHead, headers: &mut [MaybeUninit<Header>]) -> Result<usize, Error> {
     #[cfg(target_arch = "x86_64")]

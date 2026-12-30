@@ -61,7 +61,7 @@ macro_rules! def_msg_types { ($H:ident, $C:ident, $Alias:ident, $reset:ident, $r
             fn $reset<const N: usize>(out: &mut $C<N>) { out.apply_head_clear($H::default()); } }; }
 #[cold]
 #[inline(never)]
-fn clear_headers_tail(s: &mut [Header]) {
+pub(crate) fn clear_headers_tail(s: &mut [Header]) {
     s.fill(Header::default());
 }
 def_msg_types!(RequestHead, RequestN, Request, reset_request, reset_request_head, ("Span of the HTTP request method.", method: Span = Span::default(), "Span of the HTTP request target/path.", path: Span = Span::default(), "HTTP/1.x minor version (`0` or `1`).", version: u8 = 0), (method_slice: method, path_slice: path));
@@ -1774,10 +1774,31 @@ macro_rules! define_msg_pipeline { (@short_fast , $b:ident, $o:ident, $rc:ident)
         (@dispatch_inline $len:ident, $d:path) => { crate::simd::dispatch_parse_response_simd };
         (@finish_secure_fused , $b:ident, $pre:ident, $h:ident, $init:ident, $packed:ident, $sec_mask:ident, $mh:ident, $g:ident) => { finish_secure_req($b, $pre, $h, $init, ($packed, $sec_mask), $mh, $g) };
         (@finish_secure_fused $len:ident, $b:ident, $pre:ident, $h:ident, $init:ident, $packed:ident, $sec_mask:ident, $mh:ident, $g:ident) => { finish_secure_resp($b, $pre, $h, $init, ($packed, $sec_mask), $mh, $g) };
+        (@parse_body , $b:ident, $o:ident, $H:ty, $rh:ident, $rc:ident, $d:path) => {{
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2", not(feature = "simd-tier-override")))]
+            {
+                crate::simd::parse_request_native_avx2($b, $o)
+            }
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2", not(feature = "simd-tier-override"))))]
+            {
+                define_msg_pipeline!(@short_fast , $b, $o, $rc);
+                let mut h = <$H>::default();
+                let r = define_msg_pipeline!(@dispatch_inline , $d)(capped_head($b), &mut h, slice_as_uninit_mut(&mut $o.headers)).map_err(|e| { $rh(&mut h); cap_inc(e, $b.len() > crate::simd::MAX_TOTAL) });
+                $o.apply_head_clear(h);
+                r
+            }
+        }};
+        (@parse_body $len:ident, $b:ident, $o:ident, $H:ty, $rh:ident, $rc:ident, $d:path) => {{
+            define_msg_pipeline!(@short_fast $len, $b, $o, $rc);
+            let mut h = <$H>::default();
+            let r = define_msg_pipeline!(@dispatch_inline $len, $d)(capped_head($b), &mut h, slice_as_uninit_mut(&mut $o.headers)).map_err(|e| { $rh(&mut h); cap_inc(e, $b.len() > crate::simd::MAX_TOTAL) });
+            $o.apply_head_clear(h);
+            r
+        }};
         ($H:ty, $C:ident, $St:ident, $rh:ident, $rc:ident, $d:path, $df:path, $scr:ident, $cfgin:ident,
          $parse:ident, $wh:ident, $wu:ident, $res:ident, $rwh:ident, $cf:ident, $cfwh:ident, $cfwu:ident, $cr:ident, $crwh:ident,
          $sraw_impl:ident, $sraw:ident, $sraw_def:ident, $sec:ident, $swh:ident, $swu:ident, $sdef:ident, $sres:ident, $srwh:ident, $srwh_in:ident, $sdres:ident $(, $len:ident)?) => {
-            #[doc = "Parses an HTTP/1.x message head into inline storage `o`."] #[inline(always)] pub fn $parse<const N: usize>(b: &[u8], o: &mut $C<N>) -> Result<usize, Error> { define_msg_pipeline!(@short_fast $($len)?, b, o, $rc); let mut h = <$H>::default(); let r = define_msg_pipeline!(@dispatch_inline $($len)?, $d)(capped_head(b), &mut h, slice_as_uninit_mut(&mut o.headers)).map_err(|e| { $rh(&mut h); cap_inc(e, b.len() > crate::simd::MAX_TOTAL) }); o.apply_head_clear(h); r }
+            #[doc = "Parses an HTTP/1.x message head into inline storage `o`."] #[inline(always)] pub fn $parse<const N: usize>(b: &[u8], o: &mut $C<N>) -> Result<usize, Error> { define_msg_pipeline!(@parse_body $($len)?, b, o, $H, $rh, $rc, $d) }
             #[doc = "Parses an HTTP/1.x message head into `h` and caller-provided header slice `hs`."] #[inline] pub fn $wh(b: &[u8], h: &mut $H, hs: &mut [Header]) -> Result<usize, Error> { parse_capped(b, h, |x, o| $d(x, o, slice_as_uninit_mut(hs)), $rh) }
             #[doc = "Parses an HTTP/1.x message head into `h` and uninitialized header storage `hs`."] #[inline] pub fn $wu<'h>(b: &[u8], h: &mut $H, hs: &'h mut [MaybeUninit<Header>]) -> Result<(usize, &'h [Header]), Error> { parse_uninit_headers(hs, |x| parse_capped(b, h, |bx, o| $d(bx, o, x), $rh).map(|n| (n, h.count))) }
             #[doc = "Incrementally parses an HTTP/1.x message head into `h` and `hs` across fragmented reads without rescanning completed lines."] pub fn $rwh(b: &[u8], h: &mut $H, hs: &mut [Header], c: &mut ParseCursor) -> Result<usize, Error> {
