@@ -2040,6 +2040,18 @@ mod quinn_proto_integration {
         fn poll_c(&mut self, cdrv: &mut H3TransportDriver, f: impl FnMut(H3Event<'_>, &H3Connection)) {
             QuinnProtoTransport::new(&mut self.c_conn, self.now).poll_events(cdrv, f).unwrap();
         }
+        fn pump_client_flight(&mut self) {
+            let mut buf = Vec::with_capacity(2048);
+            pump_dir(self.now, &mut self.c_conn, self.c_addr, &mut self.s_ep, &mut buf, |ep, ev| match ev {
+                quinn_proto::DatagramEvent::NewConnection(inc) => self.s_conn = Some(ep.accept(inc, self.now, &mut Vec::new(), None).unwrap().1),
+                quinn_proto::DatagramEvent::ConnectionEvent(_, ce) => {
+                    if let Some(sc) = self.s_conn.as_mut() {
+                        sc.handle_event(ce);
+                    }
+                }
+                quinn_proto::DatagramEvent::Response(_) => {}
+            });
+        }
         fn assert_closed(drv: &H3TransportDriver, code: u64, is_app: bool) {
             let lc = drv.connection().lifecycle();
             assert_eq!((lc.is_closed(), lc.close_error_code(), lc.close_is_application()), (true, Some(code), Some(is_app)));
@@ -2169,16 +2181,7 @@ mod quinn_proto_integration {
         pz.c_conn.datagrams().send(bytes::Bytes::from(dg_wire), true).unwrap();
 
         // Deliver ONLY the client's first flight (Initial + 0-RTT) to server so server is still handshaking with has_0rtt().
-        let mut buf = Vec::with_capacity(2048);
-        pump_dir(pz.now, &mut pz.c_conn, pz.c_addr, &mut pz.s_ep, &mut buf, |ep, ev| match ev {
-            quinn_proto::DatagramEvent::NewConnection(inc) => pz.s_conn = Some(ep.accept(inc, pz.now, &mut Vec::new(), None).unwrap().1),
-            quinn_proto::DatagramEvent::ConnectionEvent(_, ce) => {
-                if let Some(sc) = pz.s_conn.as_mut() {
-                    sc.handle_event(ce);
-                }
-            }
-            quinn_proto::DatagramEvent::Response(_) => {}
-        });
+        pz.pump_client_flight();
         let sc = pz.s_conn.as_mut().expect("server accepted 0-RTT flight");
         assert!(sc.is_handshaking() && sc.has_0rtt(), "server must be in 0-RTT handshaking state");
 
@@ -2246,16 +2249,7 @@ mod quinn_proto_integration {
         H3Connection::new_client_established(H3Config::new()).encode_local_control_stream(&mut ctrl_wire).unwrap();
         pz.c_conn.send_stream(ctrl_sid).write(&ctrl_wire).unwrap();
 
-        let mut buf = Vec::with_capacity(2048);
-        pump_dir(pz.now, &mut pz.c_conn, pz.c_addr, &mut pz.s_ep, &mut buf, |ep, ev| match ev {
-            quinn_proto::DatagramEvent::NewConnection(inc) => pz.s_conn = Some(ep.accept(inc, pz.now, &mut Vec::new(), None).unwrap().1),
-            quinn_proto::DatagramEvent::ConnectionEvent(_, ce) => {
-                if let Some(sc) = pz.s_conn.as_mut() {
-                    sc.handle_event(ce);
-                }
-            }
-            quinn_proto::DatagramEvent::Response(_) => {}
-        });
+        pz.pump_client_flight();
         assert!(pz.s_conn.as_ref().unwrap().is_handshaking() && pz.s_conn.as_ref().unwrap().has_0rtt());
 
         let mut sdrv_z = H3TransportDriver::new(H3Connection::new(H3Config::new().with_zero_rtt_policy(ZeroRttPolicy::Disabled)));

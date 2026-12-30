@@ -2666,9 +2666,7 @@ impl H3TransportDriver {
             let mut sink = BoundedVecSink::new(&mut self.tx_wire_buf, avail);
             self.conn.encode_extension_frame(frame_type, payload, &mut sink).map_err(|e| if e == H3Error::BufferTooSmall { H3Error::FrameTooLarge } else { e })?;
         }
-        let wire = core::mem::take(&mut self.tx_wire_buf);
-        let res = self.send_parts_tracked::<T, false>(transport, stream_id, &wire, &[], fin, false);
-        self.tx_wire_buf = wire;
+        let res = self.with_tx_wire(|this, wire| this.send_parts_tracked::<T, false>(transport, stream_id, wire, &[], fin, false));
         let (sent, send_err) = Self::split_tracked_send(res)?;
         self.conn.note_extension_frame_sent(stream_id, frame_type, payload.len());
         if fin {
@@ -2727,6 +2725,13 @@ impl H3TransportDriver {
             }
         })
     }
+    #[inline(always)]
+    fn with_tx_wire<R>(&mut self, f: impl FnOnce(&mut Self, &[u8]) -> R) -> R {
+        let wire = core::mem::take(&mut self.tx_wire_buf);
+        let res = f(self, &wire);
+        self.tx_wire_buf = wire;
+        res
+    }
     #[doc = "Encodes and sends a server `PUSH_PROMISE` frame on request `stream_id` (server role only)."]
     pub fn send_push_promise<T: QuicTransport>(&mut self, transport: &mut T, stream_id: u64, push_id: u64, headers: &[(&[u8], &[u8])]) -> Result<usize, H3Error> {
         self.conn.ensure_app_data()?;
@@ -2736,9 +2741,7 @@ impl H3TransportDriver {
         self.check_bidi_out_admit(stream_id, self.bidi_out_empty())?;
         let avail = self.max_total_stream_buf().saturating_sub(self.buffered_stream_bytes());
         self.encode_with_qpack_stream(transport, avail, |c, s, e| c.encode_push_promise(stream_id, push_id, headers, s, e))?;
-        let wire = core::mem::take(&mut self.tx_wire_buf);
-        let res = self.send_parts_inner::<T, false>(transport, stream_id, (&wire, &[]), false, false, true).map_err(|(e, _)| e);
-        self.tx_wire_buf = wire;
+        let res = self.with_tx_wire(|this, wire| this.send_parts_inner::<T, false>(transport, stream_id, (wire, &[]), false, false, true).map_err(|(e, _)| e));
         let sent = match res {
             Ok(n) => n,
             Err(e) => {
@@ -2832,10 +2835,7 @@ impl H3TransportDriver {
             bail_if!(Self::data_frames_wire_len(payload.len(), max_payload).map_err(|e| (e, false))? > self.max_total_stream_buf().saturating_sub(self.buffered_stream_bytes()), (H3Error::FrameTooLarge, false));
             self.tx_wire_buf.clear();
             self.conn.encode_data(payload, &mut self.tx_wire_buf).map_err(|e| (e, false))?;
-            let wire = core::mem::take(&mut self.tx_wire_buf);
-            let res = self.send_parts_tracked::<T, IS_PUSH>(transport, sid, &wire, &[], fin, true);
-            self.tx_wire_buf = wire;
-            res
+            self.with_tx_wire(|this, wire| this.send_parts_tracked::<T, IS_PUSH>(transport, sid, wire, &[], fin, true))
         } else if payload.len() <= SMALL_COALESCE_LIMIT {
             let mut stack_buf = [0u8; SMALL_COALESCE_LIMIT + 16];
             let mut sink = marbhttp_header_secure::SliceSink::new(&mut stack_buf);
@@ -3015,30 +3015,23 @@ impl H3TransportDriver {
                 Some(Ok(total))
             }
             Ok(0) => {
-                let wire = core::mem::take(&mut self.tx_wire_buf);
-                let res = self.queue_clean_bidi_remainder(sid, &wire[..total], &[], true);
-                self.tx_wire_buf = wire;
-                if let Err(e) = res {
+                if let Err(e) = self.with_tx_wire(|this, wire| this.queue_clean_bidi_remainder(sid, &wire[..total], &[], true)) {
                     return Some(Err(e));
                 }
                 self.record_finished_bidi_out(sid, cap);
                 Some(Ok(0))
             }
             Ok(n) => {
-                let wire = core::mem::take(&mut self.tx_wire_buf);
-                let (sent, send_err) = match self.send_parts_clean_bidi(transport, sid, (&wire[n..total], &[]), true, false, avail - n) {
+                let (sent, send_err) = self.with_tx_wire(|this, wire| match this.send_parts_clean_bidi(transport, sid, (&wire[n..total], &[]), true, false, avail - n) {
                     Ok(m) => (n + m, None),
                     Err((e, _)) => (n, Some(e)),
-                };
-                self.tx_wire_buf = wire;
+                });
                 self.record_finished_bidi_out(sid, cap);
                 Some(send_err.map_or(Ok(sent), Err))
             }
             Err(e) => {
-                let wire = core::mem::take(&mut self.tx_wire_buf);
                 let err = OutStreamQueue::map_tx_err(transport, e);
-                let (e, committed) = self.handle_clean_bidi_tx_err(transport, sid, err, 0, true, (&wire[..total], &[], true));
-                self.tx_wire_buf = wire;
+                let (e, committed) = self.with_tx_wire(|this, wire| this.handle_clean_bidi_tx_err(transport, sid, err, 0, true, (&wire[..total], &[], true)));
                 if committed {
                     self.record_finished_bidi_out(sid, cap);
                 }
@@ -3071,13 +3064,13 @@ impl H3TransportDriver {
         if let Some(p) = new_prio {
             self.set_stream_priority(sid, p);
         }
-        let wire = core::mem::take(&mut self.tx_wire_buf);
-        let res = if clean_bidi && st.phase() == 0 {
-            self.send_parts_clean_bidi(transport, sid, (&wire, tail), fin, true, avail)
-        } else {
-            self.send_parts_inner::<T, IS_PUSH>(transport, sid, (&wire, tail), fin, false, !IS_PUSH && st.phase() == 0)
-        };
-        self.tx_wire_buf = wire;
+        let res = self.with_tx_wire(|this, wire| {
+            if clean_bidi && st.phase() == 0 {
+                this.send_parts_clean_bidi(transport, sid, (wire, tail), fin, true, avail)
+            } else {
+                this.send_parts_inner::<T, IS_PUSH>(transport, sid, (wire, tail), fin, false, !IS_PUSH && st.phase() == 0)
+            }
+        });
         let (sent, send_err) = match res {
             Ok(n) => (n, None),
             Err((e, true)) => {

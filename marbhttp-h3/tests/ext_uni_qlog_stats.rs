@@ -11,6 +11,49 @@ use marbhttp_h3::{
 use mock_transport::MockTransport;
 use std::sync::{Arc, Mutex};
 
+fn srv() -> H3Connection {
+    H3Connection::new_established(H3Config::new())
+}
+fn srv_cfg(c: H3Config) -> H3Connection {
+    H3Connection::new_established(c)
+}
+fn cli() -> H3Connection {
+    H3Connection::new_client_established(H3Config::new())
+}
+fn cli_cfg(c: H3Config) -> H3Connection {
+    H3Connection::new_client_established(c)
+}
+fn drv_tr(c: H3Connection) -> (H3TransportDriver, MockTransport) {
+    (H3TransportDriver::new(c), MockTransport::default())
+}
+fn req4<'a>(m: &'a [u8], a: &'a [u8], p: &'a [u8]) -> [(&'a [u8], &'a [u8]); 4] {
+    [(b":method", m), (b":scheme", b"https"), (b":authority", a), (b":path", p)]
+}
+fn mk_req(m: &[u8], a: &[u8], p: &[u8]) -> Vec<u8> {
+    let (mut e, mut fs, mut o) = (QpackEncoder::new(0, true), Vec::new(), Vec::new());
+    e.encode_field_section(&req4(m, a, p), &mut fs, None);
+    encode_h3_frame(&H3Frame::Headers { encoded_field_section: &fs }, &mut o).unwrap();
+    o
+}
+fn bidi_stream(s: &[(u64, Vec<u8>, bool)], id: u64) -> (Vec<u8>, bool) {
+    s.iter().filter(|(sid, _, _)| *sid == id).fold((Vec::new(), false), |(mut o, f), (_, b, fin)| {
+        o.extend_from_slice(b);
+        (o, f || *fin)
+    })
+}
+fn uni_fin_bytes(uni_fin: &[(u64, Vec<u8>, bool)], id: u64) -> (Vec<u8>, bool) {
+    bidi_stream(uni_fin, id)
+}
+fn feed_uni<F: FnMut(H3Event<'_>, &H3Connection)>(d: &mut H3TransportDriver, t: &mut MockTransport, stream_id: u64, data: &[u8], fin: bool, cb: F) -> Result<(), H3Error> {
+    d.process_event(t, TransportEvent::UniStreamData { stream_id, data, fin }, cb)
+}
+fn feed_uni_ok(d: &mut H3TransportDriver, t: &mut MockTransport, stream_id: u64, data: &[u8], fin: bool) -> Result<(), H3Error> {
+    feed_uni(d, t, stream_id, data, fin, |_, _| {})
+}
+fn feed_bidi_ok(d: &mut H3TransportDriver, t: &mut MockTransport, stream_id: u64, data: &[u8], fin: bool) -> Result<(), H3Error> {
+    d.process_event(t, TransportEvent::BidiStreamData { stream_id, data, fin }, |_, _| {})
+}
+
 #[derive(Default)]
 struct RecordingQlog {
     events: Mutex<Vec<H3QlogEvent>>,
@@ -20,7 +63,6 @@ impl RecordingQlog {
     fn snapshot(&self) -> Vec<H3QlogEvent> {
         self.events.lock().unwrap().clone()
     }
-
     fn clear(&self) {
         self.events.lock().unwrap().clear();
     }
@@ -34,7 +76,7 @@ impl H3QlogObserver for RecordingQlog {
 
 #[test]
 fn extension_uni_stream_registration_validation_and_conn_delivery() {
-    let mut conn = H3Connection::new_established(H3Config::new());
+    let mut conn = srv();
 
     // Standard HTTP/3 uni types, WebTransport (0x54), GREASE (0x1f * N + 0x21), and > MAX_VARINT must be rejected.
     for reserved in [0x00, 0x01, 0x02, 0x03, 0x54, 0x21, 0x40, 0x5f, 0x1f * 100 + 0x21] {
@@ -42,10 +84,8 @@ fn extension_uni_stream_registration_validation_and_conn_delivery() {
         assert!(!conn.is_extension_uni_stream_type_registered(reserved));
     }
     assert_eq!(conn.register_extension_uni_stream_type(MAX_VARINT + 1), Err(H3Error::VarIntOverflow));
-    assert!(UniStreamType::is_grease(0x21));
-    assert!(UniStreamType::is_grease(0x1f * 42 + 0x21));
-    assert!(!UniStreamType::is_grease(0x20));
-    assert!(!UniStreamType::is_grease(0x42));
+    assert!(UniStreamType::is_grease(0x21) && UniStreamType::is_grease(0x1f * 42 + 0x21));
+    assert!(!UniStreamType::is_grease(0x20) && !UniStreamType::is_grease(0x42));
 
     // Register a custom stream type (0x42), verify idempotency and unregister.
     const CUSTOM_TYPE: u64 = 0x42;
@@ -54,20 +94,15 @@ fn extension_uni_stream_registration_validation_and_conn_delivery() {
     assert!(conn.is_extension_uni_stream_type_registered(CUSTOM_TYPE));
 
     let mut hdr = Vec::new();
-    let hlen = conn.encode_extension_uni_stream_header(CUSTOM_TYPE, &mut hdr).unwrap();
-    assert_eq!(hlen, hdr.len());
-
-    let (ty, consumed) = conn.open_uni_stream(6, &hdr).unwrap();
-    assert_eq!(ty, UniStreamType::Unknown(CUSTOM_TYPE));
-    assert_eq!(consumed, hdr.len());
+    assert_eq!(conn.encode_extension_uni_stream_header(CUSTOM_TYPE, &mut hdr).unwrap(), hdr.len());
+    assert_eq!(conn.open_uni_stream(6, &hdr).unwrap(), (UniStreamType::Unknown(CUSTOM_TYPE), hdr.len()));
     assert_eq!(conn.extension_uni_stream_type(6), Some(CUSTOM_TYPE));
     conn.encode_goaway(0, &mut Vec::new()).unwrap();
     assert!(!conn.is_drained());
 
     let ev1 = conn.feed_extension_uni_stream(6, b"chunk-1", false).unwrap();
     assert_eq!(ev1, H3Event::ExtensionUniStreamData { stream_id: 6, stream_type: CUSTOM_TYPE, data: b"chunk-1", fin: false });
-    assert_eq!(ev1.stream_id(), Some(6));
-    assert!(!ev1.is_fin());
+    assert_eq!((ev1.stream_id(), ev1.is_fin()), (Some(6), false));
 
     let ev2 = conn.feed_extension_uni_stream(6, b"chunk-2", true).unwrap();
     assert_eq!(ev2, H3Event::ExtensionUniStreamData { stream_id: 6, stream_type: CUSTOM_TYPE, data: b"chunk-2", fin: true });
@@ -83,55 +118,35 @@ fn extension_uni_stream_registration_validation_and_conn_delivery() {
 #[test]
 fn driver_extension_uni_streams_inbound_outbound_grease_and_unknown_stop_sending() {
     const CUSTOM_TYPE: u64 = 0x1234;
-    let mut srv = H3TransportDriver::new(H3Connection::new_established(H3Config::new()));
-    let mut cli = H3TransportDriver::new(H3Connection::new_client_established(H3Config::new()));
-    let mut srv_tr = MockTransport::default();
-    let mut cli_tr = MockTransport::default();
+    let ((mut srv_d, mut srv_tr), (mut cli_d, mut cli_tr)) = (drv_tr(srv()), drv_tr(cli()));
 
-    srv.register_extension_uni_stream_type(CUSTOM_TYPE).unwrap();
-    assert!(srv.is_extension_uni_stream_type_registered(CUSTOM_TYPE));
+    srv_d.register_extension_uni_stream_type(CUSTOM_TYPE).unwrap();
+    assert!(srv_d.is_extension_uni_stream_type_registered(CUSTOM_TYPE));
 
-    // Client opens outbound custom uni stream (client uni IDs have low bits 0b10: 2, 6, 10).
-    // Reject wrong direction bit (server uni ID 3).
-    assert_eq!(cli.open_extension_uni_stream(&mut cli_tr, 3, CUSTOM_TYPE), Err(H3Error::IdError));
-    // Reject reserved/GREASE types on outbound open.
-    assert_eq!(cli.open_extension_uni_stream(&mut cli_tr, 6, 0x00), Err(H3Error::StreamCreationError));
-    assert_eq!(cli.open_extension_uni_stream(&mut cli_tr, 6, 0x21), Err(H3Error::StreamCreationError));
+    // Reject wrong direction bit (server uni ID 3) and reserved/GREASE types on outbound open.
+    assert_eq!(cli_d.open_extension_uni_stream(&mut cli_tr, 3, CUSTOM_TYPE), Err(H3Error::IdError));
+    assert_eq!(cli_d.open_extension_uni_stream(&mut cli_tr, 6, 0x00), Err(H3Error::StreamCreationError));
+    assert_eq!(cli_d.open_extension_uni_stream(&mut cli_tr, 6, 0x21), Err(H3Error::StreamCreationError));
 
     // Test backpressure on outbound custom uni stream.
     cli_tr.budget = Some(1);
-    let sent_hdr = cli.open_extension_uni_stream(&mut cli_tr, 6, CUSTOM_TYPE).unwrap();
-    assert_eq!(sent_hdr, 1);
-    // Duplicate open on same stream ID must fail.
-    assert_eq!(cli.open_extension_uni_stream(&mut cli_tr, 6, CUSTOM_TYPE), Err(H3Error::IdError));
-    assert_eq!(cli.send_extension_uni_data(&mut cli_tr, 6, b"hello-ext", false).unwrap(), 0);
-    assert_eq!(cli.finish_extension_uni_stream(&mut cli_tr, 6).unwrap(), 0);
-    assert!(cli.has_pending_writes());
+    assert_eq!(cli_d.open_extension_uni_stream(&mut cli_tr, 6, CUSTOM_TYPE).unwrap(), 1);
+    assert_eq!(cli_d.open_extension_uni_stream(&mut cli_tr, 6, CUSTOM_TYPE), Err(H3Error::IdError));
+    assert_eq!(cli_d.send_extension_uni_data(&mut cli_tr, 6, b"hello-ext", false).unwrap(), 0);
+    assert_eq!(cli_d.finish_extension_uni_stream(&mut cli_tr, 6).unwrap(), 0);
+    assert!(cli_d.has_pending_writes());
 
     cli_tr.budget = None;
-    let flushed = cli.flush_pending(&mut cli_tr).unwrap();
-    assert!(flushed > 0);
-    assert!(!cli.has_pending_writes());
+    assert!(cli_d.flush_pending(&mut cli_tr).unwrap() > 0);
+    assert!(!cli_d.has_pending_writes());
 
-    // Reassemble client wire bytes for stream 6 and deliver them 1 byte at a time to server
-    // to exercise split varint stream-type header parsing + chunked payload + FIN.
-    let mut wire = Vec::new();
-    let mut saw_fin = false;
-    for (sid, bytes, fin) in &cli_tr.uni_fin {
-        if *sid == 6 {
-            wire.extend_from_slice(bytes);
-            saw_fin |= *fin;
-        }
-    }
-    assert!(saw_fin);
-    assert!(wire.len() > 2);
+    // Reassemble client wire bytes for stream 6 and deliver them 1 byte at a time to server.
+    let (wire, saw_fin) = uni_fin_bytes(&cli_tr.uni_fin, 6);
+    assert!(saw_fin && wire.len() > 2);
 
-    let mut opened = Vec::new();
-    let mut received = Vec::new();
-    let mut got_fin = false;
+    let (mut opened, mut received, mut got_fin) = (Vec::new(), Vec::new(), false);
     for (idx, chunk) in wire.chunks(1).enumerate() {
-        let is_fin = idx + 1 == wire.len();
-        srv.process_event(&mut srv_tr, TransportEvent::UniStreamData { stream_id: 6, data: chunk, fin: is_fin }, |ev, _| match ev {
+        feed_uni(&mut srv_d, &mut srv_tr, 6, chunk, idx + 1 == wire.len(), |ev, _| match ev {
             H3Event::ExtensionUniStreamOpen { stream_id, stream_type } => opened.push((stream_id, stream_type)),
             H3Event::ExtensionUniStreamData { stream_id, stream_type, data, fin } => {
                 assert_eq!((stream_id, stream_type), (6, CUSTOM_TYPE));
@@ -142,167 +157,120 @@ fn driver_extension_uni_streams_inbound_outbound_grease_and_unknown_stop_sending
         })
         .unwrap();
     }
-    assert_eq!(opened, vec![(6, CUSTOM_TYPE)]);
-    assert_eq!(received, b"hello-ext");
-    assert!(got_fin);
-    assert!(srv_tr.stopped.is_empty());
-    assert!(srv_tr.closed.is_empty());
+    assert_eq!((opened, received.as_slice(), got_fin, srv_tr.stopped.is_empty(), srv_tr.closed.is_empty()), (vec![(6, CUSTOM_TYPE)], b"hello-ext".as_slice(), true, true, true));
 
     // GREASE unidirectional stream type (0x1f * 7 + 0x21 = 0xf8): silently ignored, NO STOP_SENDING.
     let mut grease_wire = Vec::new();
     encode_varint_vec(0x1f * 7 + 0x21, &mut grease_wire).unwrap();
     grease_wire.extend_from_slice(b"grease-payload");
-    srv.process_event(&mut srv_tr, TransportEvent::UniStreamData { stream_id: 10, data: &grease_wire, fin: true }, |ev, _| panic!("GREASE stream must not emit event: {ev:?}")).unwrap();
-    assert!(srv_tr.stopped.is_empty());
-    assert!(srv_tr.closed.is_empty());
+    feed_uni(&mut srv_d, &mut srv_tr, 10, &grease_wire, true, |ev, _| panic!("GREASE stream must not emit event: {ev:?}")).unwrap();
+    assert!(srv_tr.stopped.is_empty() && srv_tr.closed.is_empty());
 
-    // Unrecognized non-GREASE unidirectional stream type (0x9999): emit STOP_SENDING(StreamCreationError)
-    // WITHOUT closing the connection.
+    // Unrecognized non-GREASE unidirectional stream type (0x9999): STOP_SENDING(StreamCreationError), no close.
     let mut unknown_wire = Vec::new();
     encode_varint_vec(0x9999, &mut unknown_wire).unwrap();
     unknown_wire.extend_from_slice(b"unknown-payload");
-    srv.process_event(&mut srv_tr, TransportEvent::UniStreamData { stream_id: 14, data: &unknown_wire, fin: false }, |ev, _| panic!("unrecognized uni stream must not emit event: {ev:?}")).unwrap();
+    feed_uni(&mut srv_d, &mut srv_tr, 14, &unknown_wire, false, |ev, _| panic!("unrecognized uni stream must not emit event: {ev:?}")).unwrap();
     assert_eq!(srv_tr.stopped, vec![(14, H3ErrorCode::StreamCreationError)]);
-    assert!(srv_tr.closed.is_empty());
-    assert!(!srv.connection().is_closed());
+    assert!(srv_tr.closed.is_empty() && !srv_d.connection().is_closed());
 
     // Subsequent chunks on already-stopped unknown stream 14 are silently discarded.
-    srv.process_event(&mut srv_tr, TransportEvent::UniStreamData { stream_id: 14, data: b"trailing", fin: true }, |ev, _| panic!("trailing bytes must be ignored: {ev:?}")).unwrap();
+    feed_uni(&mut srv_d, &mut srv_tr, 14, b"trailing", true, |ev, _| panic!("trailing bytes must be ignored: {ev:?}")).unwrap();
     assert_eq!(srv_tr.stopped.len(), 1);
     assert!(srv_tr.closed.is_empty());
 }
 
 #[test]
 fn connection_stats_and_qlog_observer_end_to_end() {
-    let cli_qlog = Arc::new(RecordingQlog::default());
-    let srv_qlog = Arc::new(RecordingQlog::default());
-
-    let mut cli_cfg = H3Config::new();
-    cli_cfg.qpack_max_table_capacity = 4096;
-    let mut srv_cfg = H3Config::new();
-    srv_cfg.qpack_max_table_capacity = 4096;
-
-    let mut cli = H3TransportDriver::new(H3Connection::new_client_established(cli_cfg));
-    let mut srv = H3TransportDriver::new(H3Connection::new_established(srv_cfg));
-    cli.set_qlog_observer(Some(cli_qlog.clone()));
-    srv.set_qlog_observer(Some(srv_qlog.clone()));
-    assert!(cli.has_qlog_observer());
-    assert!(srv.has_qlog_observer());
-
-    let mut cli_tr = MockTransport::default();
-    let mut srv_tr = MockTransport::default();
+    let (cli_qlog, srv_qlog) = (Arc::new(RecordingQlog::default()), Arc::new(RecordingQlog::default()));
+    let cfg = H3Config::new().with_qpack_max_table_capacity(4096);
+    let ((mut cli_d, mut cli_tr), (mut srv_d, mut srv_tr)) = (drv_tr(cli_cfg(cfg)), drv_tr(srv_cfg(cfg)));
+    cli_d.set_qlog_observer(Some(cli_qlog.clone()));
+    srv_d.set_qlog_observer(Some(srv_qlog.clone()));
+    assert!(cli_d.has_qlog_observer() && srv_d.has_qlog_observer());
 
     // Open local Control streams on both sides and exchange SETTINGS.
-    cli.open_local_control_stream(&mut cli_tr, 2).unwrap();
-    srv.open_local_control_stream(&mut srv_tr, 3).unwrap();
-    cli.set_local_qpack_encoder_stream(6);
-    cli.set_local_qpack_decoder_stream(10);
-    srv.set_local_qpack_encoder_stream(7);
-    srv.set_local_qpack_decoder_stream(11);
+    cli_d.open_local_control_stream(&mut cli_tr, 2).unwrap();
+    srv_d.open_local_control_stream(&mut srv_tr, 3).unwrap();
+    cli_d.set_local_qpack_encoder_stream(6);
+    cli_d.set_local_qpack_decoder_stream(10);
+    srv_d.set_local_qpack_encoder_stream(7);
+    srv_d.set_local_qpack_decoder_stream(11);
 
-    let cli_ctrl = cli_tr.uni_fin.iter().find(|(id, _, _)| *id == 2).unwrap().1.clone();
-    let srv_ctrl = srv_tr.uni_fin.iter().find(|(id, _, _)| *id == 3).unwrap().1.clone();
+    let (cli_ctrl, _) = uni_fin_bytes(&cli_tr.uni_fin, 2);
+    let (srv_ctrl, _) = uni_fin_bytes(&srv_tr.uni_fin, 3);
     let (cli_settings_hdr, _) = H3FrameHeader::decode(&cli_ctrl[1..]).unwrap();
     let (srv_settings_hdr, _) = H3FrameHeader::decode(&srv_ctrl[1..]).unwrap();
     assert!(cli_settings_hdr.length > 0 && srv_settings_hdr.length > 0);
-    srv.process_event(&mut srv_tr, TransportEvent::UniStreamData { stream_id: 2, data: &cli_ctrl, fin: false }, |_, _| {}).unwrap();
-    cli.process_event(&mut cli_tr, TransportEvent::UniStreamData { stream_id: 3, data: &srv_ctrl, fin: false }, |_, _| {}).unwrap();
+    feed_uni_ok(&mut srv_d, &mut srv_tr, 2, &cli_ctrl, false).unwrap();
+    feed_uni_ok(&mut cli_d, &mut cli_tr, 3, &srv_ctrl, false).unwrap();
 
     // Register & open a custom extension uni stream + send an extension frame on control stream.
     const EXT_UNI: u64 = 0x55;
     const EXT_FRAME: u64 = 0x2f00;
-    srv.register_extension_uni_stream_type(EXT_UNI).unwrap();
-    srv.connection_mut().register_extension_frame_type(EXT_FRAME).unwrap();
+    srv_d.register_extension_uni_stream_type(EXT_UNI).unwrap();
+    srv_d.connection_mut().register_extension_frame_type(EXT_FRAME).unwrap();
 
     cli_tr.uni_fin.clear();
-    cli.open_extension_uni_stream(&mut cli_tr, 14, EXT_UNI).unwrap();
-    cli.send_extension_uni_data(&mut cli_tr, 14, b"ext", true).unwrap();
-    let ext_uni_wire: Vec<u8> = cli_tr.uni_fin.iter().filter(|(id, _, _)| *id == 14).flat_map(|(_, b, _)| b.iter().copied()).collect();
-    srv.process_event(&mut srv_tr, TransportEvent::UniStreamData { stream_id: 14, data: &ext_uni_wire, fin: true }, |_, _| {}).unwrap();
+    cli_d.open_extension_uni_stream(&mut cli_tr, 14, EXT_UNI).unwrap();
+    cli_d.send_extension_uni_data(&mut cli_tr, 14, b"ext", true).unwrap();
+    feed_uni_ok(&mut srv_d, &mut srv_tr, 14, &uni_fin_bytes(&cli_tr.uni_fin, 14).0, true).unwrap();
 
     cli_tr.uni_fin.clear();
-    cli.send_control_extension_frame(&mut cli_tr, EXT_FRAME, b"ext-payload").unwrap();
-    let ext_frame_wire: Vec<u8> = cli_tr.uni_fin.iter().filter(|(id, _, _)| *id == 2).flat_map(|(_, b, _)| b.iter().copied()).collect();
-    srv.process_event(&mut srv_tr, TransportEvent::UniStreamData { stream_id: 2, data: &ext_frame_wire, fin: false }, |_, _| {}).unwrap();
+    cli_d.send_control_extension_frame(&mut cli_tr, EXT_FRAME, b"ext-payload").unwrap();
+    feed_uni_ok(&mut srv_d, &mut srv_tr, 2, &uni_fin_bytes(&cli_tr.uni_fin, 2).0, false).unwrap();
 
     // Send a request with dynamic QPACK header + body from client to server, and response back.
     cli_tr.uni_fin.clear();
     cli_tr.bidi.clear();
     let req_hdrs = [(b":method".as_slice(), b"POST".as_slice()), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/telemetry"), (b"x-custom-trace", b"qlog-dynamic-entry")];
-    cli.send_request(&mut cli_tr, 0, &req_hdrs, Some(b"request-body"), true).unwrap();
+    cli_d.send_request(&mut cli_tr, 0, &req_hdrs, Some(b"request-body"), true).unwrap();
 
-    // Deliver QPACK encoder stream bytes (if any) then request stream 0 to server.
-    let enc_wire: Vec<u8> = cli_tr.uni_fin.iter().filter(|(id, _, _)| *id == 6).flat_map(|(_, b, _)| b.iter().copied()).collect();
+    let (enc_wire, _) = uni_fin_bytes(&cli_tr.uni_fin, 6);
     if !enc_wire.is_empty() {
-        srv.process_event(&mut srv_tr, TransportEvent::UniStreamData { stream_id: 6, data: &enc_wire, fin: false }, |_, _| {}).unwrap();
+        feed_uni_ok(&mut srv_d, &mut srv_tr, 6, &enc_wire, false).unwrap();
     }
-    let req_wire: Vec<u8> = cli_tr.bidi.iter().filter(|(id, _, _)| *id == 0).flat_map(|(_, b, _)| b.iter().copied()).collect();
-    srv.process_event(&mut srv_tr, TransportEvent::BidiStreamData { stream_id: 0, data: &req_wire, fin: true }, |_, _| {}).unwrap();
+    feed_bidi_ok(&mut srv_d, &mut srv_tr, 0, &bidi_stream(&cli_tr.bidi, 0).0, true).unwrap();
 
-    // Deliver QPACK decoder stream acks (if any) from server back to client.
-    let dec_wire: Vec<u8> = srv_tr.uni_fin.iter().filter(|(id, _, _)| *id == 11).flat_map(|(_, b, _)| b.iter().copied()).collect();
+    let (dec_wire, _) = uni_fin_bytes(&srv_tr.uni_fin, 11);
     if !dec_wire.is_empty() {
-        cli.process_event(&mut cli_tr, TransportEvent::UniStreamData { stream_id: 11, data: &dec_wire, fin: false }, |_, _| {}).unwrap();
+        feed_uni_ok(&mut cli_d, &mut cli_tr, 11, &dec_wire, false).unwrap();
     }
 
     // Server sends 200 OK + response body.
     srv_tr.bidi.clear();
-    let resp_hdrs = [(b":status".as_slice(), b"200".as_slice()), (b"content-type", b"text/plain")];
-    srv.send_response(&mut srv_tr, 0, &resp_hdrs, Some(b"ok-resp"), true).unwrap();
-    let resp_wire: Vec<u8> = srv_tr.bidi.iter().filter(|(id, _, _)| *id == 0).flat_map(|(_, b, _)| b.iter().copied()).collect();
-    cli.process_event(&mut cli_tr, TransportEvent::BidiStreamData { stream_id: 0, data: &resp_wire, fin: true }, |_, _| {}).unwrap();
+    srv_d.send_response(&mut srv_tr, 0, &[(b":status", b"200"), (b"content-type", b"text/plain")], Some(b"ok-resp"), true).unwrap();
+    feed_bidi_ok(&mut cli_d, &mut cli_tr, 0, &bidi_stream(&srv_tr.bidi, 0).0, true).unwrap();
 
-    // Trigger a protocol error on server (duplicate SETTINGS on control stream) to verify Error counter + qlog Error event.
-    let dup_settings = [0x04u8, 0x00];
-    let err = srv.process_event(&mut srv_tr, TransportEvent::UniStreamData { stream_id: 2, data: &dup_settings, fin: false }, |_, _| {});
-    assert_eq!(err, Err(H3Error::FrameUnexpected));
+    // Trigger a protocol error on server (duplicate SETTINGS on control stream).
+    assert_eq!(feed_uni_ok(&mut srv_d, &mut srv_tr, 2, &[0x04u8, 0x00], false), Err(H3Error::FrameUnexpected));
 
     // Verify stats snapshots on both client and server.
-    let cs = cli.stats();
-    let ss = srv.stats();
-    assert!(cs.frames_sent >= 4, "client frames_sent={}", cs.frames_sent);
-    assert!(cs.frames_recv >= 3, "client frames_recv={}", cs.frames_recv);
-    assert!(cs.headers_bytes_sent > 0);
-    assert!(cs.headers_bytes_recv > 0);
-    assert_eq!(cs.data_bytes_sent, b"request-body".len() as u64);
-    assert_eq!(cs.data_bytes_recv, b"ok-resp".len() as u64);
-    assert_eq!(cs.extension_frames_sent, 1);
-    assert_eq!(cs.extension_uni_streams_opened, 1);
+    let (cs, ss) = (cli_d.stats(), srv_d.stats());
+    assert!(cs.frames_sent >= 4 && cs.frames_recv >= 3 && cs.headers_bytes_sent > 0 && cs.headers_bytes_recv > 0);
+    assert_eq!((cs.data_bytes_sent, cs.data_bytes_recv, cs.extension_frames_sent, cs.extension_uni_streams_opened), (b"request-body".len() as u64, b"ok-resp".len() as u64, 1, 1));
+    assert!(ss.frames_sent >= 3 && ss.frames_recv >= 4 && ss.headers_bytes_sent > 0 && ss.headers_bytes_recv > 0 && ss.errors >= 1);
+    assert_eq!(
+        (ss.data_bytes_recv, ss.data_bytes_sent, ss.active_streams, ss.streams_opened, ss.streams_closed, ss.extension_frames_recv, ss.extension_uni_streams_opened),
+        (b"request-body".len() as u64, b"ok-resp".len() as u64, 0, 1, 1, 1, 1)
+    );
+    assert!(!enc_wire.is_empty() && cs.qpack_encoder_bytes_sent > 0 && ss.qpack_encoder_bytes_recv > 0);
+    assert!(!dec_wire.is_empty() && ss.qpack_decoder_bytes_sent > 0 && cs.qpack_decoder_bytes_recv > 0);
 
-    assert!(ss.frames_sent >= 3, "server frames_sent={}", ss.frames_sent);
-    assert!(ss.frames_recv >= 4, "server frames_recv={}", ss.frames_recv);
-    assert!(ss.headers_bytes_sent > 0);
-    assert!(ss.headers_bytes_recv > 0);
-    assert_eq!(ss.data_bytes_recv, b"request-body".len() as u64);
-    assert_eq!(ss.data_bytes_sent, b"ok-resp".len() as u64);
-    assert_eq!(ss.active_streams, 0);
-    assert_eq!(ss.streams_opened, 1);
-    assert_eq!(ss.streams_closed, 1);
-    assert_eq!(ss.extension_frames_recv, 1);
-    assert_eq!(ss.extension_uni_streams_opened, 1);
-    assert!(ss.errors >= 1);
-    assert!(!enc_wire.is_empty(), "dynamic QPACK header must emit encoder stream instructions");
-    assert!(cs.qpack_encoder_bytes_sent > 0);
-    assert!(ss.qpack_encoder_bytes_recv > 0);
-    assert!(!dec_wire.is_empty(), "server must emit QPACK decoder stream acks");
-    assert!(ss.qpack_decoder_bytes_sent > 0);
-    assert!(cs.qpack_decoder_bytes_recv > 0);
-
-    // Verify qlog events on server and client cover all expected IETF http3-16 categories,
-    // including accurate non-zero local SETTINGS FrameCreated length and QpackStreamStateUpdated.
-    let sev = srv_qlog.snapshot();
-    let cev = cli_qlog.snapshot();
+    // Verify qlog events on server and client cover all expected IETF http3-16 categories.
+    let (sev, cev) = (srv_qlog.snapshot(), cli_qlog.snapshot());
     assert!(sev.iter().any(|e| matches!(e, H3QlogEvent::ParametersSet { owner: H3QlogOwner::Local, .. })));
     assert!(sev.iter().any(|e| matches!(e, H3QlogEvent::ParametersSet { owner: H3QlogOwner::Remote, .. })));
     assert!(sev.iter().any(|e| matches!(e, H3QlogEvent::StreamTypeSet { owner: H3QlogOwner::Local, stream_type: 0x00, .. })));
     assert!(sev.iter().any(|e| matches!(e, H3QlogEvent::StreamTypeSet { owner: H3QlogOwner::Remote, stream_type: EXT_UNI, .. })));
     assert!(sev.iter().any(|e| matches!(e, H3QlogEvent::FrameCreated { stream_id: 3, frame_type: 0x04, length } if *length == srv_settings_hdr.length)));
     assert!(cev.iter().any(|e| matches!(e, H3QlogEvent::FrameCreated { stream_id: 2, frame_type: 0x04, length } if *length == cli_settings_hdr.length)));
-    assert!(sev.iter().any(|e| matches!(e, H3QlogEvent::FrameParsed { frame_type: 0x01, .. })));
-    assert!(sev.iter().any(|e| matches!(e, H3QlogEvent::FrameParsed { frame_type: 0x00, .. })));
-    assert!(sev.iter().any(|e| matches!(e, H3QlogEvent::FrameParsed { frame_type: EXT_FRAME, .. })));
-    assert!(sev.iter().any(|e| matches!(e, H3QlogEvent::FrameCreated { frame_type: 0x01, .. })));
-    assert!(sev.iter().any(|e| matches!(e, H3QlogEvent::FrameCreated { frame_type: 0x00, .. })));
+    for ft in [0x01, 0x00, EXT_FRAME] {
+        assert!(sev.iter().any(|e| matches!(e, H3QlogEvent::FrameParsed { frame_type, .. } if *frame_type == ft)));
+    }
+    for ft in [0x01, 0x00] {
+        assert!(sev.iter().any(|e| matches!(e, H3QlogEvent::FrameCreated { frame_type, .. } if *frame_type == ft)));
+    }
     assert!(sev.iter().any(|e| matches!(e, H3QlogEvent::Error { code: H3ErrorCode::FrameUnexpected, .. })));
     assert!(cev.iter().any(|e| matches!(e, H3QlogEvent::QpackStreamStateUpdated { owner: H3QlogOwner::Local, is_encoder: true, bytes, insert_count, .. } if *bytes > 0 && *insert_count > 0)));
     assert!(sev.iter().any(|e| matches!(e, H3QlogEvent::QpackStreamStateUpdated { owner: H3QlogOwner::Remote, is_encoder: true, bytes, insert_count, .. } if *bytes > 0 && *insert_count > 0)));
@@ -312,10 +280,10 @@ fn connection_stats_and_qlog_observer_end_to_end() {
     assert!(cev.iter().any(|e| matches!(e, H3QlogEvent::FrameCreated { frame_type: EXT_FRAME, .. })));
 
     // Detaching qlog observer must stop all further event emission.
-    cli.set_qlog_observer(None);
-    assert!(!cli.has_qlog_observer());
+    cli_d.set_qlog_observer(None);
+    assert!(!cli_d.has_qlog_observer());
     cli_qlog.clear();
-    cli.send_goaway(&mut cli_tr, 0).unwrap();
+    cli_d.send_goaway(&mut cli_tr, 0).unwrap();
     assert!(cli_qlog.snapshot().is_empty());
 }
 
@@ -325,53 +293,42 @@ fn extension_uni_stream_max_uni_streams_no_leak_no_bypass_and_zero_limit() {
     let qlog = Arc::new(RecordingQlog::default());
     let mut cfg = H3Config::new();
     cfg.max_uni_streams = 2;
-    let mut drv = H3TransportDriver::new(H3Connection::new_established(cfg));
+    let (mut drv, mut tr) = drv_tr(srv_cfg(cfg));
     drv.set_qlog_observer(Some(qlog.clone()));
     drv.register_extension_uni_stream_type(EXT_TYPE).unwrap();
-    let mut tr = MockTransport::default();
 
-    let mut ext_hdr = Vec::new();
+    let (mut ext_hdr, mut unk_hdr) = (Vec::new(), Vec::new());
     encode_varint_vec(EXT_TYPE, &mut ext_hdr).unwrap();
-    let mut unk_hdr = Vec::new();
     encode_varint_vec(0x9999, &mut unk_hdr).unwrap();
 
     // Open 1 unknown uni stream (sid=2) + 1 extension uni stream (sid=6): fills max_uni_streams=2.
-    drv.process_event(&mut tr, TransportEvent::UniStreamData { stream_id: 2, data: &unk_hdr, fin: false }, |_, _| {}).unwrap();
-    drv.process_event(&mut tr, TransportEvent::UniStreamData { stream_id: 6, data: &ext_hdr, fin: false }, |_, _| {}).unwrap();
-    assert_eq!(drv.tracked_uni_stream_count(), 2);
-    assert_eq!(drv.stats().extension_uni_streams_opened, 1);
+    feed_uni_ok(&mut drv, &mut tr, 2, &unk_hdr, false).unwrap();
+    feed_uni_ok(&mut drv, &mut tr, 6, &ext_hdr, false).unwrap();
+    assert_eq!((drv.tracked_uni_stream_count(), drv.stats().extension_uni_streams_opened), (2, 1));
 
     // A 3rd stream (extension sid=10) must be rejected BEFORE mutating H3Connection state (no 2x bypass, no leak).
     qlog.clear();
-    let err = drv.process_event(&mut tr, TransportEvent::UniStreamData { stream_id: 10, data: &ext_hdr, fin: false }, |ev, _| panic!("rejected stream must not emit event: {ev:?}"));
-    assert_eq!(err, Err(H3Error::MaxConcurrentStreamsExceeded));
-    assert_eq!(drv.connection().extension_uni_stream_type(10), None);
-    assert_eq!(drv.stats().extension_uni_streams_opened, 1);
-    assert_eq!(drv.tracked_uni_stream_count(), 2);
+    assert_eq!(feed_uni(&mut drv, &mut tr, 10, &ext_hdr, false, |ev, _| panic!("rejected stream must not emit event: {ev:?}")), Err(H3Error::MaxConcurrentStreamsExceeded));
+    assert_eq!((drv.connection().extension_uni_stream_type(10), drv.stats().extension_uni_streams_opened, drv.tracked_uni_stream_count()), (None, 1, 2));
     assert!(!qlog.snapshot().iter().any(|e| matches!(e, H3QlogEvent::StreamTypeSet { stream_id: 10, .. })));
 
     // Subsequent payload on rejected stream 10 must NOT be delivered as ExtensionUniStreamData.
-    let err2 = drv.process_event(&mut tr, TransportEvent::UniStreamData { stream_id: 10, data: b"leaked", fin: false }, |ev, _| panic!("leaked stream data delivered: {ev:?}"));
-    assert_eq!(err2, Err(H3Error::MaxConcurrentStreamsExceeded));
+    assert_eq!(feed_uni(&mut drv, &mut tr, 10, b"leaked", false, |ev, _| panic!("leaked stream data delivered: {ev:?}")), Err(H3Error::MaxConcurrentStreamsExceeded));
 
-    // max_uni_streams == 0 must reject even the very first inbound extension uni stream (including fin=true)
-    // and the very first outbound extension/push/WT uni stream when self.ext is None.
+    // max_uni_streams == 0 must reject even the very first inbound/outbound extension/push uni stream.
     let mut cfg0 = H3Config::new();
     cfg0.max_uni_streams = 0;
-    let mut drv0 = H3TransportDriver::new(H3Connection::new_established(cfg0));
+    let (mut drv0, mut tr0) = drv_tr(srv_cfg(cfg0));
     drv0.register_extension_uni_stream_type(EXT_TYPE).unwrap();
-    let mut tr0 = MockTransport::default();
-    assert_eq!(drv0.process_event(&mut tr0, TransportEvent::UniStreamData { stream_id: 2, data: &ext_hdr, fin: true }, |_, _| {}), Err(H3Error::MaxConcurrentStreamsExceeded));
-    assert_eq!(drv0.connection().extension_uni_stream_type(2), None);
-    assert_eq!(drv0.stats().extension_uni_streams_opened, 0);
+    assert_eq!(feed_uni_ok(&mut drv0, &mut tr0, 2, &ext_hdr, true), Err(H3Error::MaxConcurrentStreamsExceeded));
+    assert_eq!((drv0.connection().extension_uni_stream_type(2), drv0.stats().extension_uni_streams_opened), (None, 0));
     assert_eq!(drv0.open_extension_uni_stream(&mut tr0, 3, EXT_TYPE), Err(H3Error::MaxConcurrentStreamsExceeded));
     assert_eq!(drv0.open_push_stream(&mut tr0, 7, 0), Err(H3Error::MaxConcurrentStreamsExceeded));
 }
 
 #[test]
 fn outbound_uni_stream_rejects_local_critical_stream_overwrite() {
-    let mut drv = H3TransportDriver::new(H3Connection::new_established(H3Config::new().with_enable_connect_protocol(true).with_enable_webtransport(true)));
-    let mut tr = MockTransport::default();
+    let (mut drv, mut tr) = drv_tr(srv_cfg(H3Config::new().with_enable_connect_protocol(true).with_enable_webtransport(true)));
     drv.open_local_control_stream(&mut tr, 3).unwrap();
     drv.set_local_qpack_encoder_stream(7);
     drv.set_local_qpack_decoder_stream(11);
@@ -410,55 +367,48 @@ fn stats_64bit_counters_accumulate_past_4gib_without_wraparound() {
     cfg.max_body = u64::MAX;
 
     // 1. Inbound data_bytes_recv > 4 GiB via zero-copy DATA frame parsing.
-    let mut srv = H3Connection::new_established(cfg);
-    let (mut qenc, mut fs, mut req_wire) = (QpackEncoder::new(0, true), Vec::new(), Vec::new());
-    qenc.encode_field_section(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"big.example"), (b":path", b"/upload")], &mut fs, None);
-    encode_h3_frame(&H3Frame::Headers { encoded_field_section: &fs }, &mut req_wire).unwrap();
-    let _ = srv.feed_request_frame(0, &req_wire, false).unwrap();
+    let mut srv_c = srv_cfg(cfg);
+    srv_c.feed_request_frame(0, &mk_req(b"POST", b"big.example", b"/upload"), false).unwrap();
 
     let mut data_frame = Vec::with_capacity(5 + CHUNK_LEN);
-    data_frame.push(0x00); // DATA frame type
+    data_frame.push(0x00);
     encode_varint_vec(CHUNK_LEN as u64, &mut data_frame).unwrap();
     data_frame.resize(data_frame.len() + CHUNK_LEN, 0xab);
 
     for i in 0..ITERS {
         let is_fin = i + 1 == ITERS;
-        let (ev, consumed) = srv.feed_request_frame(0, &data_frame, is_fin).unwrap();
+        let (ev, consumed) = srv_c.feed_request_frame(0, &data_frame, is_fin).unwrap();
         assert_eq!(consumed, data_frame.len());
         assert!(matches!(ev, H3Event::Data { data, fin, .. } if data.len() == CHUNK_LEN && fin == is_fin));
     }
-    let ss = srv.stats();
-    assert_eq!(ss.data_bytes_recv, expected_bytes);
-    assert_eq!(ss.frames_recv, 1 + ITERS);
+    let ss = srv_c.stats();
+    assert_eq!((ss.data_bytes_recv, ss.frames_recv), (expected_bytes, 1 + ITERS));
 
     // 2. Outbound data_bytes_sent > 4 GiB via H3TransportDriver::send_data.
-    let mut cli = H3TransportDriver::new(H3Connection::new_client_established(cfg));
-    let mut tr = NoopTransport;
-    cli.send_request(&mut tr, 0, &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"big.example"), (b":path", b"/upload")], None, false).unwrap();
+    let (mut cli_d, mut tr) = (marbhttp_h3::H3TransportDriver::new(cli_cfg(cfg)), NoopTransport);
+    cli_d.send_request(&mut tr, 0, &req4(b"POST", b"big.example", b"/upload"), None, false).unwrap();
     let payload = &data_frame[data_frame.len() - CHUNK_LEN..];
     for i in 0..ITERS {
-        let is_fin = i + 1 == ITERS;
-        cli.send_data(&mut tr, 0, payload, is_fin).unwrap();
+        cli_d.send_data(&mut tr, 0, payload, i + 1 == ITERS).unwrap();
     }
-    let cs = cli.stats();
-    assert_eq!(cs.data_bytes_sent, expected_bytes);
-    assert_eq!(cs.frames_sent, 1 + ITERS);
+    let cs = cli_d.stats();
+    assert_eq!((cs.data_bytes_sent, cs.frames_sent), (expected_bytes, 1 + ITERS));
 }
 
 #[test]
 fn send_trailers_map_normalizes_preserves_sensitive_and_rejects_forbidden() {
-    let mut cli = H3Connection::new_client_established(H3Config::new().with_qpack_max_table_capacity(4096));
-    let mut srv = H3Connection::new_established(H3Config::new().with_qpack_max_table_capacity(4096));
+    let cfg = H3Config::new().with_qpack_max_table_capacity(4096);
+    let (mut cli_c, mut srv_c) = (cli_cfg(cfg), srv_cfg(cfg));
 
     // Send initial POST request on stream 0.
     let mut req_wire = Vec::new();
-    cli.send_headers(0, &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"api.example"), (b":path", b"/trailers")], &mut req_wire, None).unwrap();
-    let _ = srv.feed_request_frame(0, &req_wire, false).unwrap();
+    cli_c.send_headers(0, &req4(b"POST", b"api.example", b"/trailers"), &mut req_wire, None).unwrap();
+    srv_c.feed_request_frame(0, &req_wire, false).unwrap();
 
     // Forbidden trailer names in HeaderMap must be rejected.
     let mut bad = HeaderMap::new();
     bad.insert(b"Content-Length", b"10").unwrap();
-    assert_eq!(cli.send_trailers_map(0, &bad, &mut Vec::new(), None), Err(H3Error::ForbiddenHeader));
+    assert_eq!(cli_c.send_trailers_map(0, &bad, &mut Vec::new(), None), Err(H3Error::ForbiddenHeader));
 
     // Valid mixed-case + sensitive trailer HeaderMap must normalize names and preserve sensitive (never-indexed).
     let mut trailers = HeaderMap::new();
@@ -468,27 +418,21 @@ fn send_trailers_map_normalizes_preserves_sensitive_and_rejects_forbidden() {
     // Transactional rollback on too-small SliceSink.
     let mut tiny = [0u8; 4];
     let mut sink = SliceSink::new(&mut tiny);
-    assert_eq!(cli.send_trailers_map_into_sinks::<_, Vec<u8>>(0, &trailers, &mut sink, None), Err(H3Error::BufferTooSmall));
+    assert_eq!(cli_c.send_trailers_map_into_sinks::<_, Vec<u8>>(0, &trailers, &mut sink, None), Err(H3Error::BufferTooSmall));
     assert!(sink.as_slice().is_empty());
 
-    let mut trailer_wire = Vec::new();
-    let mut enc_stream = Vec::new();
-    let written = cli.send_trailers_map(0, &trailers, &mut trailer_wire, Some(&mut enc_stream)).unwrap();
-    assert_eq!(written, trailer_wire.len());
+    let (mut trailer_wire, mut enc_stream) = (Vec::new(), Vec::new());
+    assert_eq!(cli_c.send_trailers_map(0, &trailers, &mut trailer_wire, Some(&mut enc_stream)).unwrap(), trailer_wire.len());
     if !enc_stream.is_empty() {
-        srv.feed_qpack_encoder_stream(&enc_stream).unwrap();
+        srv_c.feed_qpack_encoder_stream(&enc_stream).unwrap();
     }
 
-    let (ev, consumed) = srv.feed_request_frame(0, &trailer_wire, true).unwrap();
+    let (ev, consumed) = srv_c.feed_request_frame(0, &trailer_wire, true).unwrap();
     assert_eq!(consumed, trailer_wire.len());
     assert!(matches!(ev, H3Event::Trailers { stream_id: 0, .. }));
-    let decoded_map = srv.header_scratch().to_header_map().unwrap();
-    assert_eq!(decoded_map.len(), 2);
-    assert_eq!(decoded_map.get(b"x-checksum"), Some(b"sha256=deadbeef".as_slice()));
-    assert_eq!(decoded_map.get(b"x-trailer-secret"), Some(b"top-secret-token".as_slice()));
-    assert!(decoded_map.is_sensitive(b"x-trailer-secret"));
-    assert!(!decoded_map.is_sensitive(b"x-checksum"));
-    // Sensitive trailer must never be inserted into the QPACK encoder stream.
+    let decoded_map = srv_c.header_scratch().to_header_map().unwrap();
+    assert_eq!((decoded_map.len(), decoded_map.get(b"x-checksum"), decoded_map.get(b"x-trailer-secret")), (2, Some(b"sha256=deadbeef".as_slice()), Some(b"top-secret-token".as_slice())));
+    assert!(decoded_map.is_sensitive(b"x-trailer-secret") && !decoded_map.is_sensitive(b"x-checksum"));
     assert!(!enc_stream.windows(b"top-secret-token".len()).any(|w| w == b"top-secret-token"));
     let _ = encode_h3_frame(&H3Frame::Data { payload: b"" }, &mut Vec::new()).unwrap();
 }
