@@ -283,6 +283,7 @@ fn secure_fast_paths_and_resumable_short_and_long_parity() {
     assert_eq!(ro_l.consumed, req_host_second.len());
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn uri_extended_simd_range_partial_and_cache_fast_paths() {
     use marbhttp_header::cache::{CachePolicy, CacheRequest, CacheResponse};

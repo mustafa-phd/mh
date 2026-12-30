@@ -19,6 +19,7 @@ fn resp200<'a>(hdrs: &'a [(&'a [u8], &'a [u8])]) -> CacheResponse<'a> {
     CacheResponse::new(200, hdrs)
 }
 
+#[cfg(feature = "alloc")]
 fn resp304<'a>(hdrs: &'a [(&'a [u8], &'a [u8])]) -> CacheResponse<'a> {
     CacheResponse::new(304, hdrs)
 }

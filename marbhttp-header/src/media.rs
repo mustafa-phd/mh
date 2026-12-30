@@ -806,7 +806,7 @@ fn fill_params_batch<'a>(iter: &mut MediaParamsIter<'a>, entries: &mut [(&'a [u8
 }
 #[cold]
 #[inline(never)]
-fn match_params_slow(range_params: &[u8], cand_params: &[u8]) -> bool {
+fn match_params_hash(range_params: &[u8], cand_params: &[u8]) -> bool {
     let seed = marbhttp_header_secure::_swar::splitmix64(marbhttp_header_secure::_swar::next_intmap_seed() ^ (range_params.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (cand_params.len() as u64).rotate_left(19));
     let mut rest = range_params;
     loop {
@@ -830,6 +830,53 @@ fn match_params_slow(range_params: &[u8], cand_params: &[u8]) -> bool {
         }
         rest = next_rest;
     }
+}
+#[inline(never)]
+fn match_params_slow(range_params: &[u8], cand_params: &[u8]) -> bool {
+    let mut small = [(b"".as_slice(), b"".as_slice()); 4];
+    let mut rn = 0usize;
+    for (k, v) in (MediaParamsIter { rest: range_params }) {
+        let mut found = false;
+        for &(ek, ev) in &small[..rn] {
+            if eq_ci(ek, k) {
+                if !param_val_eq(ev, v) {
+                    return false;
+                }
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            if rn == 4 {
+                return match_params_hash(range_params, cand_params);
+            }
+            small[rn] = (k, v);
+            rn += 1;
+        }
+    }
+    if rn == 0 {
+        return true;
+    }
+    let (mut matched_mask, mut unmatched) = (0u8, rn);
+    for (ck, cv) in (MediaParamsIter { rest: cand_params }) {
+        for (idx, &(ek, ev)) in small[..rn].iter().enumerate() {
+            if eq_ci(ek, ck) {
+                let bit = 1u8 << idx;
+                if (matched_mask & bit) == 0 {
+                    if !param_val_eq(cv, ev) {
+                        return false;
+                    }
+                    matched_mask |= bit;
+                    unmatched -= 1;
+                    if unmatched == 0 {
+                        return true;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    unmatched == 0
 }
 impl<'a> MediaRange<'a> {
     #[doc = "Returns a zero-copy iterator over media-range parameters preceding `;q=`."]
@@ -1168,7 +1215,7 @@ fn negotiate_chunk_into<'b, 'r, const CAP: usize, O: NegotiateOps<'b, 'r>, I: It
         return;
     }
     let (ps, os, ss) = (&parsed[..n], &orig[..n], &mut scores[..n]);
-    let idx = CandBuckets::build_n(ps.len(), |i, seed| O::hash_cand(&ps[i], seed));
+    let idx = if ps.len() <= 8 { CandBuckets::empty() } else { CandBuckets::build_n(ps.len(), |i, seed| O::hash_cand(&ps[i], seed)) };
     for item in ranges_iter {
         O::score_range(&item, ps, &idx, ss);
     }
@@ -1759,8 +1806,8 @@ fn validate_token_field(s: &[u8], invalid_err: MediaTypeBuildError) -> Result<()
     }
 }
 
-#[inline(never)]
-fn write_media_head_dyn(ty: &[u8], subtype: &[u8], out: &mut dyn crate::ByteSink) -> Result<(), MediaTypeBuildError> {
+#[inline]
+fn write_media_head<S: crate::ByteSink + ?Sized>(ty: &[u8], subtype: &[u8], out: &mut S) -> Result<(), MediaTypeBuildError> {
     validate_token_field(ty, MediaTypeBuildError::InvalidType)?;
     validate_token_field(subtype, MediaTypeBuildError::InvalidSubtype)?;
     marbhttp_header_secure::write_atomic(out, |o| {
@@ -1772,8 +1819,8 @@ fn write_media_head_dyn(ty: &[u8], subtype: &[u8], out: &mut dyn crate::ByteSink
     .map(|_| ())
 }
 
-#[inline(never)]
-fn write_media_param_dyn(name: &[u8], value: &[u8], out: &mut dyn crate::ByteSink) -> Result<(), MediaTypeBuildError> {
+#[inline]
+fn write_media_param<S: crate::ByteSink + ?Sized>(name: &[u8], value: &[u8], out: &mut S) -> Result<(), MediaTypeBuildError> {
     validate_token_field(name, MediaTypeBuildError::InvalidParamName)?;
     marbhttp_header_secure::write_atomic(out, |o| {
         o.try_extend_from_slice(b"; ")?;
@@ -1833,7 +1880,7 @@ impl<'a, S: crate::ByteSink + ?Sized> MediaTypeBuilder<'a, S> {
     #[inline(always)]
     pub fn new(ty: &[u8], subtype: &[u8], out: &'a mut S) -> Result<Self, MediaTypeBuildError> {
         let start = out.len();
-        write_media_head_dyn(ty, subtype, &mut crate::as_dyn_sink(out))?;
+        write_media_head(ty, subtype, out)?;
         Ok(Self { out, start })
     }
 
@@ -1842,7 +1889,7 @@ impl<'a, S: crate::ByteSink + ?Sized> MediaTypeBuilder<'a, S> {
     /// On error, `out` is rolled back atomically to its length prior to this call.
     #[inline(always)]
     pub fn param(&mut self, name: &[u8], value: &[u8]) -> Result<&mut Self, MediaTypeBuildError> {
-        write_media_param_dyn(name, value, &mut crate::as_dyn_sink(self.out))?;
+        write_media_param(name, value, self.out)?;
         Ok(self)
     }
 
@@ -1877,21 +1924,16 @@ impl<'a, S: crate::ByteSink + ?Sized> MediaTypeBuilder<'a, S> {
     }
 }
 
-#[inline(never)]
-fn encode_media_type_dyn(ty: &[u8], subtype: &[u8], params: &[(&[u8], &[u8])], out: &mut dyn crate::ByteSink) -> Result<usize, MediaTypeBuildError> {
+/// Encodes a validated RFC 9110 `Content-Type` header (`ty/subtype` + `params`) atomically into `out`.
+#[inline]
+pub fn encode_media_type<S: crate::ByteSink + ?Sized>(ty: &[u8], subtype: &[u8], params: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, MediaTypeBuildError> {
     marbhttp_header_secure::write_atomic(out, |o| {
-        write_media_head_dyn(ty, subtype, o)?;
+        write_media_head(ty, subtype, o)?;
         for &(k, v) in params {
-            write_media_param_dyn(k, v, o)?;
+            write_media_param(k, v, o)?;
         }
         Ok(())
     })
-}
-
-/// Encodes a validated RFC 9110 `Content-Type` header (`ty/subtype` + `params`) atomically into `out`.
-#[inline(always)]
-pub fn encode_media_type<S: crate::ByteSink + ?Sized>(ty: &[u8], subtype: &[u8], params: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, MediaTypeBuildError> {
-    encode_media_type_dyn(ty, subtype, params, &mut crate::as_dyn_sink(out))
 }
 
 /// Formats a validated RFC 9110 `Content-Type` header (`ty/subtype` + `params`) into `dst` without allocation.
@@ -1904,7 +1946,11 @@ pub fn format_media_type_into(ty: &[u8], subtype: &[u8], params: &[(&[u8], &[u8]
 #[cfg(feature = "alloc")]
 #[inline]
 pub fn encode_media_type_string(ty: &[u8], subtype: &[u8], params: &[(&[u8], &[u8])]) -> Result<alloc::string::String, MediaTypeBuildError> {
-    let mut buf = alloc::vec::Vec::new();
+    let mut cap = ty.len().saturating_add(1).saturating_add(subtype.len());
+    for &(k, v) in params {
+        cap = cap.saturating_add(k.len()).saturating_add(v.len()).saturating_add(4);
+    }
+    let mut buf = alloc::vec::Vec::with_capacity(cap);
     encode_media_type(ty, subtype, params, &mut buf)?;
     // Parameter values may contain obs-text (`0x80..=0xFF`); validate UTF-8 if non-ASCII bytes are present.
     alloc::string::String::from_utf8(buf).map_err(|_| MediaTypeBuildError::InvalidUtf8)
