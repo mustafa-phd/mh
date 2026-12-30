@@ -189,7 +189,7 @@ fn encode_string_prefixed_long_huff(input: &[u8], prefix_bits: u8, h_bit_mask: u
 #[inline(always)]
 fn try_huff_buf(input: &[u8], buf: &mut [u8], prefix_bits: u8, max_1b: usize, prefix_h: u8, out: &mut dyn ByteSink) -> Result<bool, SinkOverflow> {
     const HDR_PAD: usize = 8;
-    let Some(hlen) = huffman::huffman_encode_into_slice_padded(input, &mut buf[HDR_PAD..], input.len() - 1) else { return Ok(false) };
+    let Some(hlen) = huffman::huffman_encode_into_slice(input, &mut buf[HDR_PAD..HDR_PAD + input.len() - 1]) else { return Ok(false) };
     let start = if hlen < max_1b {
         buf[HDR_PAD - 1] = prefix_h | (hlen as u8);
         HDR_PAD - 1

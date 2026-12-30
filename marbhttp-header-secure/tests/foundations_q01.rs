@@ -4,7 +4,7 @@ use marbhttp_header_secure::{
         find_h1_line_crlf, format_status_bytes, response_head_prefix, scan_h1_header_value_swar, should_skip_head_entry, validate_response, validate_response_ex, validate_trailer_allowlist, BinaryHttpError,
         ValidationProvenance,
     },
-    cors::{CompiledCorsPolicy, CorsAllowedOrigins, CorsMethodMask, CorsPolicy},
+    cors::{CompiledCorsPolicy, CorsAllowedOrigins, CorsMethodMask, CorsPolicy, CorsRejectReason},
     sfv,
     uri::{normalize_path, resolve_reference, Decoded, UriNormalizeError, UriResolveError},
     validate_preparsed_request_headers, validate_request_headers_strict, ExtensiblePriority, Header, HeaderIndex, KnownHeader, SecureConfig, SecureError, SliceSink, Span,
@@ -53,9 +53,9 @@ fn compiled_cors_policy_inline_and_none_modes() {
     const POLICY: CorsPolicy<'static> = CorsPolicy::new_with_seed(CorsAllowedOrigins::List(&ORIGINS), 42).with_methods(CorsMethodMask::ALL_STANDARD).with_headers(&HEADERS);
     const COMPILED: CompiledCorsPolicy<'static> = POLICY.compile_const();
     assert!(COMPILED.evaluate_actual(Some(b"https://b.example")).is_ok());
-    assert!(COMPILED.evaluate_actual(Some(b"https://evil.example")).is_err());
+    assert_eq!(COMPILED.evaluate_actual(Some(b"https://evil.example")), Err(CorsRejectReason::OriginNotAllowed));
     assert!(COMPILED.evaluate_preflight(Some(b"https://a.example"), Some(b"POST"), Some(b"X-Custom-Two")).is_ok());
-    assert!(COMPILED.evaluate_preflight(Some(b"https://a.example"), Some(b"POST"), Some(b"X-Denied")).is_err());
+    assert_eq!(COMPILED.evaluate_preflight(Some(b"https://a.example"), Some(b"POST"), Some(b"X-Denied")), Err(CorsRejectReason::HeaderNotAllowed));
 
     let any_compiled = CorsPolicy::new(CorsAllowedOrigins::Any).compile();
     assert!(any_compiled.evaluate_actual(Some(b"https://anything.example")).is_ok());
@@ -72,9 +72,9 @@ fn compiled_cors_policy_dynamic_alloc_mode() {
     let compiled = policy.compile();
     assert!(compiled.evaluate_actual(Some(b"https://o0.example")).is_ok());
     assert!(compiled.evaluate_actual(Some(b"https://o219.example")).is_ok());
-    assert!(compiled.evaluate_actual(Some(b"https://o220.example")).is_err());
+    assert_eq!(compiled.evaluate_actual(Some(b"https://o220.example")), Err(CorsRejectReason::OriginNotAllowed));
     assert!(compiled.evaluate_preflight(Some(b"https://o150.example"), Some(b"POST"), Some(b"X-Hdr-109")).is_ok());
-    assert!(compiled.evaluate_preflight(Some(b"https://o150.example"), Some(b"POST"), Some(b"X-Hdr-110")).is_err());
+    assert_eq!(compiled.evaluate_preflight(Some(b"https://o150.example"), Some(b"POST"), Some(b"X-Hdr-110")), Err(CorsRejectReason::HeaderNotAllowed));
 }
 
 #[test]

@@ -618,10 +618,10 @@ impl<'a> ForwardedElement<'a> {
     pub fn parse(raw: &'a [u8]) -> Result<Self, ForwardedError> {
         parse_forwarded_step(raw, false).map(|(el, _)| el)
     }
-    #[inline(never)]
-    fn encode_into(&self, s: &mut dyn ByteSink) -> Result<(), ForwardedError> {
+    #[inline]
+    fn encode_into<S: ByteSink + ?Sized>(&self, s: &mut S) -> Result<(), ForwardedError> {
         let mut wrote = false;
-        let mut sep = |s: &mut dyn ByteSink| -> Result<(), ForwardedError> {
+        let mut sep = |s: &mut S| -> Result<(), ForwardedError> {
             if wrote {
                 s.try_push(b';')?;
             }
@@ -671,35 +671,33 @@ impl<'a> ForwardedElement<'a> {
         Ok(())
     }
     #[doc = "Transactionally formats this [`ForwardedElement`] into `out`, automatically quoting IPv6/port/host values without double-escaping parsed extensions."]
-    #[inline(always)]
+    #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, ForwardedError> {
         if out.is_unbounded() {
             out.reserve(32 + self.host.map_or(0, <[u8]>::len) + self.proto.map_or(0, <[u8]>::len) + self.extension_count as usize * 16);
         }
-        write_atomic(&mut crate::sink::DynSinkRef(out), |s| self.encode_into(s))
+        write_atomic(out, |s| self.encode_into(s))
     }
 }
-fn encode_raw_quoted(val: &[u8], out: &mut dyn ByteSink) -> Result<(), ForwardedError> {
+#[inline]
+fn encode_raw_quoted<S: ByteSink + ?Sized>(val: &[u8], out: &mut S) -> Result<(), ForwardedError> {
     write_raw_quoted(val, is_bad_ascii_qbyte, ForwardedError::InvalidSyntax, ForwardedError::InvalidSyntax, out)
 }
-#[inline(never)]
-fn unescape_quoted_dyn(raw: &[u8], out: &mut dyn ByteSink) -> Result<usize, ForwardedError> {
+#[doc = "Unescapes a parsed RFC 7239 quoted-string extension value (`quoted-pair`) into `out` without heap allocation."]
+#[inline]
+pub fn unescape_quoted<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S) -> Result<usize, ForwardedError> {
     unescape_quoted_to_sink(raw, is_bad_ascii_qbyte, ForwardedError::InvalidSyntax, ForwardedError::InvalidSyntax, out)
 }
-#[doc = "Unescapes a parsed RFC 7239 quoted-string extension value (`quoted-pair`) into `out` without heap allocation."]
-#[inline(always)]
-pub fn unescape_quoted<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S) -> Result<usize, ForwardedError> {
-    unescape_quoted_dyn(raw, &mut crate::sink::DynSinkRef(out))
-}
-fn encode_param_val(val: &[u8], out: &mut dyn ByteSink) -> Result<(), ForwardedError> {
+#[inline]
+fn encode_param_val<S: ByteSink + ?Sized>(val: &[u8], out: &mut S) -> Result<(), ForwardedError> {
     if is_tchar(val) {
         Ok(out.try_extend_from_slice(val)?)
     } else {
         write_quoted_escaped(val, is_bad_ascii_qbyte, ForwardedError::InvalidSyntax, out)
     }
 }
-#[inline(never)]
-fn encode_node(node: Node<'_>, out: &mut dyn ByteSink) -> Result<(), ForwardedError> {
+#[inline]
+fn encode_node<S: ByteSink + ?Sized>(node: Node<'_>, out: &mut S) -> Result<(), ForwardedError> {
     let needs_quote = matches!(node.id, NodeId::Ipv6(_)) || node.port.is_some();
     if needs_quote {
         out.try_push(b'"')?;
@@ -736,9 +734,9 @@ fn encode_node(node: Node<'_>, out: &mut dyn ByteSink) -> Result<(), ForwardedEr
     }
     Ok(())
 }
-#[inline(never)]
-fn append_with_existing<'a>(
-    existing: Option<&'a [u8]>, out: &mut dyn ByteSink, step: &mut dyn FnMut(&'a [u8]) -> Result<Option<&'a [u8]>, ForwardedError>, write_new: &mut dyn FnMut(&mut dyn ByteSink) -> Result<(), ForwardedError>,
+#[inline]
+fn append_with_existing<'a, S: ByteSink + ?Sized>(
+    existing: Option<&'a [u8]>, out: &mut S, mut step: impl FnMut(&'a [u8]) -> Result<Option<&'a [u8]>, ForwardedError>, write_new: impl FnOnce(&mut S) -> Result<(), ForwardedError>,
 ) -> Result<usize, ForwardedError> {
     let valid_existing = if let Some(trimmed) = existing.map(trim_ows).filter(|e| !e.is_empty()) {
         let mut rem = trimmed;
@@ -774,9 +772,9 @@ pub const fn parse_forwarded(input: &[u8]) -> ForwardedIter<'_> {
     ForwardedIter(StreamCursor::new(input))
 }
 #[doc = "Transactionally formats or appends a [`ForwardedElement`] hop onto an optional existing `Forwarded` value."]
-#[inline(always)]
+#[inline]
 pub fn append_forwarded<S: ByteSink + ?Sized>(existing: Option<&[u8]>, hop: &ForwardedElement<'_>, out: &mut S) -> Result<usize, ForwardedError> {
-    append_with_existing(existing, &mut crate::sink::DynSinkRef(out), &mut |r| parse_forwarded_step(r, true).map(|(_, nx)| nx), &mut |s| hop.encode_into(s))
+    append_with_existing(existing, out, |r| parse_forwarded_step(r, true).map(|(_, nx)| nx), |s| hop.encode_into(s))
 }
 #[inline(always)]
 fn rsplit_byte_swar(s: &[u8], delim: u8) -> (&[u8], Option<&[u8]>) {
@@ -1145,20 +1143,20 @@ where
     Ok(last_untrusted)
 }
 #[doc = "Transactionally formats or appends a validated IP hop onto an optional existing `X-Forwarded-For` value."]
-#[inline(always)]
+#[inline]
 pub fn append_x_forwarded_for<S: ByteSink + ?Sized>(existing: Option<&[u8]>, ip: &[u8], out: &mut S) -> Result<usize, ForwardedError> {
     let ip = trim_ows(ip);
     ensure!(is_valid_xff_ip(ip), ForwardedError::InvalidNode);
     append_with_existing(
         existing,
-        &mut crate::sink::DynSinkRef(out),
-        &mut |r| {
+        out,
+        |r| {
             ensure!(!r.is_empty(), ForwardedError::Empty);
             let (seg, nx) = split_byte_swar(r, b',');
             ensure!(is_valid_xff_ip(trim_ows(seg)), ForwardedError::InvalidNode);
             Ok(nx)
         },
-        &mut |s| Ok(s.try_extend_from_slice(ip)?),
+        |s| Ok(s.try_extend_from_slice(ip)?),
     )
 }
 #[doc = "Parses and validates an `X-Forwarded-Proto` scheme (RFC 3986 scheme syntax)."]
@@ -1293,8 +1291,8 @@ impl<'a> ViaHop<'a> {
     pub fn parse(raw: &'a [u8]) -> Result<Self, ForwardedError> {
         parse_via_step(raw, false).map(|(hop, _)| hop)
     }
-    #[inline(never)]
-    fn encode_into(&self, s: &mut dyn ByteSink) -> Result<(), ForwardedError> {
+    #[inline]
+    fn encode_into<S: ByteSink + ?Sized>(&self, s: &mut S) -> Result<(), ForwardedError> {
         if let Some(pn) = self.protocol_name {
             ensure!(is_tchar(pn), ForwardedError::InvalidVia);
             s.try_extend_from_slice(pn)?;
@@ -1313,12 +1311,12 @@ impl<'a> ViaHop<'a> {
         Ok(())
     }
     #[doc = "Transactionally encodes this [`ViaHop`] into `out`."]
-    #[inline(always)]
+    #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, ForwardedError> {
         if out.is_unbounded() {
             out.reserve(self.protocol_name.map_or(0, |p| p.len() + 1) + self.protocol_version.len() + 1 + self.received_by.len() + self.comment.map_or(0, |c| c.len() + 1));
         }
-        write_atomic(&mut crate::sink::DynSinkRef(out), |s| self.encode_into(s))
+        write_atomic(out, |s| self.encode_into(s))
     }
 }
 impl<'a> Iterator for ViaIter<'a> {
@@ -1335,7 +1333,7 @@ pub const fn parse_via(input: &[u8]) -> ViaIter<'_> {
     ViaIter(StreamCursor::new(input))
 }
 #[doc = "Transactionally formats or appends a [`ViaHop`] onto an optional existing `Via` value."]
-#[inline(always)]
+#[inline]
 pub fn append_via<S: ByteSink + ?Sized>(existing: Option<&[u8]>, hop: &ViaHop<'_>, out: &mut S) -> Result<usize, ForwardedError> {
-    append_with_existing(existing, &mut crate::sink::DynSinkRef(out), &mut |r| parse_via_step(r, true).map(|(_, nx)| nx), &mut |s| hop.encode_into(s))
+    append_with_existing(existing, out, |r| parse_via_step(r, true).map(|(_, nx)| nx), |s| hop.encode_into(s))
 }

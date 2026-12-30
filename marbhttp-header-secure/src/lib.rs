@@ -1437,7 +1437,7 @@ pub(crate) fn write_raw_quoted<S: ByteSink + ?Sized, E: Copy + From<SinkOverflow
     Ok(out.try_push(b'"')?)
 }
 #[inline]
-pub(crate) fn write_quoted_escaped<E: From<SinkOverflow>>(val: &[u8], bad: impl Fn(u8) -> bool, err: E, out: &mut dyn ByteSink) -> Result<(), E> {
+pub(crate) fn write_quoted_escaped<S: ByteSink + ?Sized, E: From<SinkOverflow>>(val: &[u8], bad: impl Fn(u8) -> bool, err: E, out: &mut S) -> Result<(), E> {
     out.try_push(b'"')?;
     let mut i = 0usize;
     while i < val.len() {
@@ -1560,15 +1560,6 @@ pub(crate) fn us16(c: &[u8; 16]) -> [u8; 16] {
     let mut r = [0u8; 16];
     for i in 0..16 {
         r[i] = if c[i] == b'_' { 0xff } else { 0 };
-    }
-    r
-}
-#[inline(always)]
-pub(crate) fn us16_mask16(c: &[u8; 16], mask: &[u8; 16]) -> [u8; 16] {
-    let u = us16(c);
-    let mut r = [0u8; 16];
-    for i in 0..16 {
-        r[i] = u[i] & mask[i];
     }
     r
 }

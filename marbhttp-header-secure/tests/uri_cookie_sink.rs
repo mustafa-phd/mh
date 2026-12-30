@@ -1462,6 +1462,7 @@ mod uri_rfc_guards {
         }
     }
 
+    #[cfg(feature = "alloc")]
     #[test]
     fn stage_buf_atomic_rollback_after_spill() {
         use marbhttp_header_secure::binary_http::StageBufN;

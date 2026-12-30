@@ -176,6 +176,8 @@ impl<'a> Iterator for WantDigestIter<'a> {
 
 impl core::iter::FusedIterator for WantDigestIter<'_> {}
 
+#[cold]
+#[inline(never)]
 fn validate_dict_with(input: &[u8], check: fn(BareItem<'_>) -> bool, err: DigestError) -> Result<(), DigestError> {
     let mut count = 0usize;
     for member in sfv::parse_dict(input) {
@@ -189,11 +191,118 @@ fn validate_dict_with(input: &[u8], check: fn(BareItem<'_>) -> bool, err: Digest
     Ok(())
 }
 
+#[inline(always)]
+fn scan_sfv_key_eq(input: &[u8], mut i: usize) -> Option<usize> {
+    let &first = input.get(i)?;
+    if !(first.is_ascii_lowercase() || first == b'*') {
+        return None;
+    }
+    i += 1;
+    while i < input.len() {
+        let b = input[i];
+        if b == b'=' {
+            return Some(i);
+        }
+        if !(b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b'*')) {
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+fn validate_digest_dict_fast(input: &[u8]) -> bool {
+    let len = input.len();
+    let mut i = 0usize;
+    while i < len && input[i] == b' ' {
+        i += 1;
+    }
+    if i >= len {
+        return false;
+    }
+    loop {
+        let Some(eq) = scan_sfv_key_eq(input, i) else {
+            return false;
+        };
+        if input.get(eq + 1) != Some(&b':') {
+            return false;
+        }
+        let vstart = eq + 2;
+        let Some(vend) = _swar::find_byte_from_swar(input, vstart, b':') else {
+            return false;
+        };
+        if !base64::is_valid_standard(&input[vstart..vend], true) {
+            return false;
+        }
+        i = vend + 1;
+        if i == len {
+            return true;
+        }
+        if input[i] != b',' {
+            return false;
+        }
+        i = skip_ows(input, i + 1);
+        if i >= len {
+            return false;
+        }
+    }
+}
+
+#[inline]
+fn validate_want_digest_dict_fast(input: &[u8]) -> bool {
+    let len = input.len();
+    let mut i = 0usize;
+    while i < len && input[i] == b' ' {
+        i += 1;
+    }
+    if i >= len {
+        return false;
+    }
+    loop {
+        let Some(eq) = scan_sfv_key_eq(input, i) else {
+            return false;
+        };
+        let p = eq + 1;
+        let Some(&d0) = input.get(p) else {
+            return false;
+        };
+        if !d0.is_ascii_digit() {
+            return false;
+        }
+        i = p + 1;
+        if i < len && input[i].is_ascii_digit() {
+            if d0 != b'1' || input[i] != b'0' {
+                return false;
+            }
+            i += 1;
+        }
+        if i == len {
+            return true;
+        }
+        if input[i] != b',' {
+            return false;
+        }
+        i = skip_ows(input, i + 1);
+        if i >= len {
+            return false;
+        }
+    }
+}
+
+#[inline]
 fn validate_digest_dict(input: &[u8]) -> Result<(), DigestError> {
+    if validate_digest_dict_fast(input) {
+        return Ok(());
+    }
     validate_dict_with(input, |b| matches!(b, BareItem::ByteSequence(_)), DigestError::InvalidDigestValue)
 }
 
+#[inline]
 fn validate_want_digest_dict(input: &[u8]) -> Result<(), DigestError> {
+    if validate_want_digest_dict_fast(input) {
+        return Ok(());
+    }
     validate_dict_with(input, |b| matches!(b, BareItem::Integer(w) if (0..=10).contains(&w)), DigestError::InvalidPreference)
 }
 
@@ -282,8 +391,9 @@ def_digest_dict_header! {
     pub struct WantReprDigest (b"want-repr-digest", validate_want_digest_dict, WantDigestIter, u8, weight);
 }
 
-#[inline(never)]
-fn encode_digests_dyn(entries: &[DigestEntry<'_>], out: &mut dyn ByteSink) -> Result<usize, DigestError> {
+/// Transactionally encodes a non-empty slice of [`DigestEntry`] items as an RFC 9530 SFV dictionary into `out`.
+#[inline]
+pub fn encode_digests<S: ByteSink + ?Sized>(entries: &[DigestEntry<'_>], out: &mut S) -> Result<usize, DigestError> {
     ensure!(!entries.is_empty(), DigestError::Empty);
     if out.is_unbounded() {
         let est: usize = entries.iter().map(|e| e.algorithm.len() + e.value.len() + 5).sum();
@@ -305,14 +415,9 @@ fn encode_digests_dyn(entries: &[DigestEntry<'_>], out: &mut dyn ByteSink) -> Re
     })
 }
 
-/// Transactionally encodes a non-empty slice of [`DigestEntry`] items as an RFC 9530 SFV dictionary into `out`.
-#[inline(always)]
-pub fn encode_digests<S: ByteSink + ?Sized>(entries: &[DigestEntry<'_>], out: &mut S) -> Result<usize, DigestError> {
-    encode_digests_dyn(entries, &mut crate::sink::DynSinkRef(out))
-}
-
-#[inline(never)]
-fn encode_want_digests_dyn(prefs: &[DigestPreference<'_>], out: &mut dyn ByteSink) -> Result<usize, DigestError> {
+/// Transactionally encodes a non-empty slice of [`DigestPreference`] items (`0..=10`) as an RFC 9530 SFV dictionary into `out`.
+#[inline]
+pub fn encode_want_digests<S: ByteSink + ?Sized>(prefs: &[DigestPreference<'_>], out: &mut S) -> Result<usize, DigestError> {
     ensure!(!prefs.is_empty(), DigestError::Empty);
     if out.is_unbounded() {
         let est: usize = prefs.iter().map(|p| p.algorithm.len() + 5).sum();
@@ -334,10 +439,4 @@ fn encode_want_digests_dyn(prefs: &[DigestPreference<'_>], out: &mut dyn ByteSin
         }
         Ok(())
     })
-}
-
-/// Transactionally encodes a non-empty slice of [`DigestPreference`] items (`0..=10`) as an RFC 9530 SFV dictionary into `out`.
-#[inline(always)]
-pub fn encode_want_digests<S: ByteSink + ?Sized>(prefs: &[DigestPreference<'_>], out: &mut S) -> Result<usize, DigestError> {
-    encode_want_digests_dyn(prefs, &mut crate::sink::DynSinkRef(out))
 }

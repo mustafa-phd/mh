@@ -62,34 +62,6 @@ macro_rules! encode_bits_bf64_quads {
         }
     }};
 }
-macro_rules! encode_bits_bf64_padded {
-    ($input:expr, ($b8:ident, $adv:ident) => $emit8:expr, $tb:ident => $emit_tail:expr) => {{
-        let (mut acc, mut acc_bits) = (0u64, 0u32);
-        macro_rules! push_le56 {
-            ($code:expr, $bits:expr) => {{
-                let (code, bits) = ($code, $bits);
-                let total = acc_bits + bits;
-                let word = acc | (code << (64 - total));
-                let ($b8, $adv) = (word.to_be_bytes(), (total >> 3) as usize);
-                $emit8;
-                (acc, acc_bits) = (word << (total & !7), total & 7);
-            }};
-        }
-        macro_rules! fallback_le56 {
-            ($e0:expr, $l0:expr, $e1:expr, $l1:expr, $e2:expr, $l2:expr, $e3:expr, $l3:expr, $_c01:expr, $_l01:expr, $_c23:expr, $_l23:expr) => {{
-                push_le56!($e0 >> 8, $l0);
-                push_le56!($e1 >> 8, $l1);
-                push_le56!($e2 >> 8, $l2);
-                push_le56!($e3 >> 8, $l3);
-            }};
-        }
-        encode_bits_bf64_quads!($input, 56, push_le56, fallback_le56);
-        if acc_bits > 0 {
-            let $tb = ((acc >> 56) as u8) | (0xffu8 >> acc_bits);
-            $emit_tail
-        }
-    }};
-}
 macro_rules! encode_bits_bf64_exact {
     ($input:expr, $b8:ident => $emit8:expr, ($tb:ident, $tail:ident) => $emit_tail:expr) => {{
         let (mut acc, mut acc_bits) = (0u64, 0u32);
@@ -229,11 +201,10 @@ pub fn huffman_encoded_len(input: &[u8]) -> usize {
 #[inline(always)]
 pub fn huffman_encode_into_slice_padded(input: &[u8], dst: &mut [u8], max_out: usize) -> Option<usize> {
     let limit = max_out.checked_add(8)?;
-    let mut rem_dst = dst.get_mut(..limit)?;
-    encode_bits_bf64_padded!(input,
-            (b8, adv) => { *rem_dst.first_chunk_mut::<8>()? = b8; rem_dst = &mut rem_dst[adv..]; },
-            tb => { if rem_dst.len() < 9 { return None; } rem_dst[0] = tb; rem_dst = &mut rem_dst[1..]; });
-    (rem_dst.len() >= 8).then_some(limit - rem_dst.len())
+    if dst.len() < limit {
+        return None;
+    }
+    huffman_encode_into_slice(input, &mut dst[..max_out])
 }
 #[doc = "Encodes `input` into `dst` if the result fits in `dst.len()`, returning bytes written or `None`."]
 #[inline(always)]
@@ -248,10 +219,24 @@ pub fn huffman_encode_into_slice(input: &[u8], mut dst: &mut [u8]) -> Option<usi
 #[inline]
 pub fn huffman_encode_into<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Result<(), SinkOverflow> {
     out.reserve(input.len());
-    let (mut tmp, mut pos) = ([0u8; 72], 0usize);
-    encode_bits_bf64_padded!(input,
-            (b8, adv) => { tmp[pos..pos + 8].copy_from_slice(&b8); pos += adv; if pos >= 64 { out.try_extend_from_slice(&tmp[..pos])?; pos = 0; } },
-            tb => { tmp[pos] = tb; pos += 1; });
+    let (mut tmp, mut pos) = ([0u8; 64], 0usize);
+    encode_bits_bf64_exact!(input,
+    b8 => {
+        tmp[pos..pos + 8].copy_from_slice(&b8);
+        pos += 8;
+        if pos == 64 {
+            out.try_extend_from_slice(&tmp)?;
+            pos = 0;
+        }
+    },
+    (tb, tail) => {
+        if pos + tail > 64 {
+            out.try_extend_from_slice(&tmp[..pos])?;
+            pos = 0;
+        }
+        tmp[pos..pos + tail].copy_from_slice(&tb[..tail]);
+        pos += tail;
+    });
     if pos > 0 {
         out.try_extend_from_slice(&tmp[..pos])?;
     }
@@ -266,14 +251,14 @@ pub fn huffman_encode(input: &[u8], out: &mut Vec<u8>) {
 #[inline(always)]
 fn encode_shorter_stack<const N: usize, S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Option<usize> {
     let mut tmp = [0u8; N];
-    let hlen = huffman_encode_into_slice_padded(input, &mut tmp, input.len() - 1)?;
+    let hlen = huffman_encode_into_slice(input, &mut tmp[..input.len() - 1])?;
     out.try_extend_from_slice(&tmp[..hlen]).ok()?;
     Some(hlen)
 }
 #[cold]
 #[inline(never)]
 fn encode_shorter_mid_dyn(input: &[u8], out: &mut dyn ByteSink) -> Option<usize> {
-    encode_shorter_stack::<520, dyn ByteSink>(input, out)
+    encode_shorter_stack::<512, dyn ByteSink>(input, out)
 }
 #[cold]
 #[inline(never)]
@@ -305,7 +290,7 @@ pub fn huffman_encode_shorter<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -
     if limit <= 1 {
         return None;
     } else if limit <= 128 {
-        return encode_shorter_stack::<136, S>(input, out);
+        return encode_shorter_stack::<128, S>(input, out);
     }
     if limit <= 512 {
         return encode_shorter_mid_dyn(input, &mut crate::sink::DynSinkRef(out));
