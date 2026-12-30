@@ -2942,8 +2942,7 @@ impl H3Connection {
         if let Some((written, checked)) = enc.try_encode_framed_static_tpl(headers, sens_mask, out, |vk, vn, vv, fts, fmv, meta| {
             Self::check_tpl_cached_outbound(hdr_sec, max_fs, req_m, headers.len(), (is_trailers, is_client_req, track_prio), (body_len, fin), (vk, vn, vv, fts, fmv, meta))
         })? {
-            self.apply_outbound_post_state(stream_id, checked, is_trailers, fin);
-            return Ok(Some((written, checked.expected_body, checked.is_info, checked.merged_prio)));
+            return Ok(Some(self.complete_outbound_headers(stream_id, written, checked, is_trailers, fin)));
         }
         Ok(None)
     }
@@ -2967,7 +2966,6 @@ impl H3Connection {
                 return Ok(self.complete_outbound_headers(stream_id, written, checked, is_trailers, fin));
             }
             if let Some(res) = self.try_encode_static_tpl_fused(stream_id, headers, sens_mask, (is_trailers, is_client_req, track_prio, req_m), (body_len, fin), out)? {
-                self.record_outbound_hdr_stats(stream_id, res.0);
                 return Ok(res);
             }
         } else if let Some((written, checked)) = enc.try_encode_framed_dyn_cached(
@@ -2979,13 +2977,15 @@ impl H3Connection {
         )? {
             return Ok(self.complete_outbound_headers(stream_id, written, checked, is_trailers, fin));
         }
-        let (cfg, peer, seed, cap) = (&self.config, self.peer_settings, self.streams.hash_seed(), self.metadata_cap());
-        let enc = self.encoder.get_or_insert_with(|| Self::alloc_encoder_box(cfg, peer, seed, cap));
         let mut val = Self::make_outbound_val(&self.config.header_security, self.peer_settings.max_field_section_size, req_m, base_prio, headers.len(), flags, (body_len, fin, true));
-        let encoded = if is_static {
-            enc.encode_framed_static_fused_miss(headers, sens_mask, out, encoder_stream_out.as_deref_mut(), &mut val)?
+        let encoded = if let Some(enc) = self.encoder.as_deref_mut() {
+            if is_static {
+                enc.encode_framed_static_fused_miss(headers, sens_mask, out, encoder_stream_out.as_deref_mut(), &mut val)?
+            } else {
+                enc.encode_framed_dyn_fused((stream_id, sens_mask, None), headers, out, encoder_stream_out.as_deref_mut(), &mut val, |_| Ok(()))?
+            }
         } else {
-            enc.encode_framed_dyn_fused((stream_id, sens_mask, None), headers, out, encoder_stream_out.as_deref_mut(), &mut val, |_| Ok(()))?
+            None
         };
         if let Some((written, checked)) = encoded {
             return Ok(self.complete_outbound_headers(stream_id, written, checked, is_trailers, fin));
@@ -3134,6 +3134,10 @@ impl H3Connection {
         self.ensure_app_data()?;
         self.check_peer_stream_id(stream_id, true)?;
         let (stream_type, consumed) = UniStreamType::decode(buf)?;
+        self.open_uni_stream_decoded(stream_id, stream_type)?;
+        Ok((stream_type, consumed))
+    }
+    pub(crate) fn open_uni_stream_decoded(&mut self, stream_id: u64, stream_type: UniStreamType) -> Result<(), H3Error> {
         if stream_type == UniStreamType::Push && self.config.role == H3Role::Server {
             self.record_error(H3Error::StreamCreationError, Some(stream_id));
             return Err(H3Error::StreamCreationError);
@@ -3171,7 +3175,7 @@ impl H3Connection {
             ext.cold_stats.extension_uni_streams_opened += 1;
         }
         self.emit_qlog(H3QlogEvent::StreamTypeSet { owner: H3QlogOwner::Remote, stream_id, stream_type: stream_type.as_u64() });
-        Ok((stream_type, consumed))
+        Ok(())
     }
     #[inline]
     fn note_control_frame(&mut self) -> Result<(), H3Error> {

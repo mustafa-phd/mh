@@ -2331,4 +2331,149 @@ mod qpack_security {
         bad_sc.push(b"x-bad", b"line1\r\nline2");
         assert!(bad_sc.to_header_map().is_err());
     }
+
+    #[test]
+    fn wave91e_p0_qpack_decode_error_does_not_poison_scratch_cache() {
+        let (mut enc, mut dec, mut sc) = (QpackEncoder::new(0, true), QpackDecoder::new(0, 0), QpackScratch::new());
+        let good_hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/orders/12345"), (b"x-trace", b"good-trace-value")];
+        let mut good_wire = Vec::new();
+        enc.encode_field_section(good_hdrs, &mut good_wire, None);
+        // Warm the scratch fast/template cache with two identical decodes.
+        dec.decode_field_section(&good_wire, &mut sc, 65_536).unwrap();
+        dec.decode_field_section(&good_wire, &mut sc, 65_536).unwrap();
+        assert_eq!(sc.len(), good_hdrs.len());
+
+        // Craft a malformed wire sharing the same prefix as good_wire but ending in an invalid Huffman EOS / truncated string.
+        let mut bad_wire = good_wire[..good_wire.len() - 3].to_vec();
+        bad_wire.extend_from_slice(&[0xff, 0xff]);
+        assert!(dec.decode_field_section(&bad_wire, &mut sc, 65_536).is_err());
+
+        // Re-decoding the original good_wire MUST NOT return corrupted data from the failed decode!
+        dec.decode_field_section(&good_wire, &mut sc, 65_536).unwrap();
+        assert_eq!(sc.len(), good_hdrs.len());
+        for (i, &(k, v)) in good_hdrs.iter().enumerate() {
+            assert_eq!(sc.get(i), Some((k, v)));
+        }
+
+        // Also verify decode_field_section_or_block with a dynamic table does not poison scratch on error.
+        let (mut denc, mut ddec, mut dsc) = (QpackEncoder::new(4096, true), QpackDecoder::new(4096, 16), QpackScratch::new());
+        let (mut dyn_wire, mut enc_stream) = (Vec::new(), Vec::new());
+        denc.encode_field_section_for_stream(0, good_hdrs, &mut dyn_wire, Some(&mut enc_stream));
+        ddec.feed_encoder_stream(&enc_stream).unwrap();
+        assert!(matches!(ddec.decode_field_section_or_block(0, &dyn_wire, &mut dsc, 65_536).unwrap(), QpackDecodeStatus::Decoded(_)));
+        assert!(matches!(ddec.decode_field_section_or_block(4, &dyn_wire, &mut dsc, 65_536).unwrap(), QpackDecodeStatus::Decoded(_)));
+        // Oversized field section triggers error mid-decode on dynamic path.
+        assert!(ddec.decode_field_section_or_block(8, &dyn_wire, &mut dsc, 16).is_err());
+        // Subsequent decode of good dyn_wire must still yield exact headers.
+        assert!(matches!(ddec.decode_field_section_or_block(12, &dyn_wire, &mut dsc, 65_536).unwrap(), QpackDecodeStatus::Decoded(_)));
+        assert_eq!(dsc.len(), good_hdrs.len());
+        for (i, &(k, v)) in good_hdrs.iter().enumerate() {
+            assert_eq!(dsc.get(i), Some((k, v)));
+        }
+    }
+
+    #[test]
+    fn wave91e_p0_qpack_encoder_header_map_overflow_rolls_back_partial_writes() {
+        let mut enc = QpackEncoder::new(0, true);
+        let mut map = marbhttp_header_secure::HeaderMap::new();
+        for i in 0..40 {
+            let name = format!("x-h-{i:02}");
+            let val = format!("value-{i:02}-payload-padding-0123456789");
+            map.append(name.as_bytes(), val.as_bytes()).unwrap();
+        }
+        let mut raw = [0xaau8; 640];
+        let mut sink = marbhttp_h3::SliceSink::new(&mut raw);
+        // Pre-populate 16 sentinel bytes in sink.
+        marbhttp_header_secure::ByteSink::try_extend_from_slice(&mut sink, &[0x55u8; 16]).unwrap();
+        assert_eq!(marbhttp_header_secure::ByteSink::len(&sink), 16);
+        let res = enc.encode_header_map_into_sinks(&map, &mut sink, None::<&mut Vec<u8>>);
+        assert!(res.is_err());
+        // Partial writes must be rolled back to the pre-call length of 16!
+        assert_eq!(marbhttp_header_secure::ByteSink::len(&sink), 16);
+        assert_eq!(&raw[..16], &[0x55u8; 16]);
+    }
+
+    #[test]
+    fn wave91e_p1_dynamic_table_o1_lookup_survives_heavy_eviction() {
+        // Direct QpackDynamicTable test: 240 inserts into 512B table evict every bucket many times;
+        // live entries remain findable in O(1) and evicted entries return None.
+        let mut tbl = QpackDynamicTable::with_seed(512, 0x99);
+        for i in 0..240u32 {
+            let val = format!("val-{i:04}");
+            tbl.insert(b"x-item", val.as_bytes()).unwrap();
+        }
+        assert!(tbl.dropped_count() > 200);
+        assert_eq!(tbl.find(b"x-item", b"val-0239"), Some((tbl.insert_count() - 1, true)));
+        assert!(tbl.find(b"x-item", b"val-0000").is_none_or(|(_, exact)| !exact));
+
+        // End-to-end encoder/decoder roundtrip under heavy eviction + 2-hit admission.
+        let (mut enc, mut dec, mut sc) = (QpackEncoder::new(512, true), QpackDecoder::new(512, 16), QpackScratch::new());
+        let (mut fs, mut es) = (Vec::new(), Vec::new());
+        for i in 0..240u32 {
+            let val = format!("val-{i:04}");
+            let hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b"x-item", val.as_bytes())];
+            fs.clear();
+            es.clear();
+            enc.encode_field_section(hdrs, &mut fs, Some(&mut es));
+            dec.feed_encoder_stream(&es).unwrap();
+            dec.decode_field_section(&fs, &mut sc, 65_536).unwrap();
+            assert_eq!(sc.get(1), Some((b"x-item".as_slice(), val.as_bytes())));
+        }
+        // Second occurrence admits into dynamic table; third occurrence hits without re-insertion.
+        for hit_check in [false, true] {
+            fs.clear();
+            es.clear();
+            enc.encode_field_section(&[(b":method", b"GET"), (b"x-item", b"val-0239")], &mut fs, Some(&mut es));
+            if hit_check {
+                assert!(es.is_empty(), "live dynamic entry should be found without re-insertion");
+            }
+            dec.feed_encoder_stream(&es).unwrap();
+            dec.decode_field_section(&fs, &mut sc, 65_536).unwrap();
+            assert_eq!(sc.get(1), Some((b"x-item".as_slice(), b"val-0239".as_slice())));
+        }
+    }
+
+    #[test]
+    fn wave91e_p1_krc_advance_btreemap_large_gap_unblocks_only_eligible() {
+        let mut enc = QpackEncoder::with_seed(16_384, false, 0x1234);
+        enc.set_max_blocked_streams(4);
+        let (mut fs, mut es) = (Vec::new(), Vec::new());
+        // Create 4 blocked streams with large RIC gaps (> 64) by inserting many entries between streams.
+        let mut target_rics = Vec::new();
+        for batch in 0..4u64 {
+            let sid = batch * 4;
+            let mut hdrs_owned = Vec::new();
+            for j in 0..25u64 {
+                hdrs_owned.push((format!("x-b{batch}-{j:02}").into_bytes(), format!("v{batch}-{j:02}").into_bytes()));
+            }
+            let refs: Vec<(&[u8], &[u8])> = hdrs_owned.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
+            fs.clear();
+            es.clear();
+            enc.encode_field_section_for_stream(sid, &refs, &mut fs, Some(&mut es));
+            target_rics.push(enc.dynamic_table().insert_count());
+        }
+        // At cap (4 blocked streams), a 5th stream cannot reference unacknowledged entries (encoded RIC == 0).
+        fs.clear();
+        es.clear();
+        enc.encode_field_section_for_stream(16, &[(b"x-b3-00", b"v3-00")], &mut fs, Some(&mut es));
+        assert_eq!(fs[0], 0, "5th stream must not block when max_blocked_streams=4 is full");
+
+        // Advance KRC past batch 0 and batch 1 in one jump (delta > 64) using InsertCountIncrement.
+        let mut dec_stream = Vec::new();
+        encode_decoder_instruction(QpackDecoderInstruction::InsertCountIncrement(target_rics[1]), &mut dec_stream);
+        enc.feed_decoder_stream(&dec_stream).unwrap();
+        assert_eq!(enc.known_received_count(), target_rics[1]);
+
+        // Now 2 blocked slots are free, so a new stream CAN reference entries > KRC (encoded RIC != 0).
+        fs.clear();
+        es.clear();
+        enc.encode_field_section_for_stream(20, &[(b"x-b3-00", b"v3-00")], &mut fs, Some(&mut es));
+        assert_ne!(fs[0], 0, "unblocking batches 0..=1 via BTreeMap KRC advance must free blocked-stream slots");
+
+        // Advance KRC past remaining batches.
+        dec_stream.clear();
+        encode_decoder_instruction(QpackDecoderInstruction::InsertCountIncrement(target_rics[3] - target_rics[1]), &mut dec_stream);
+        enc.feed_decoder_stream(&dec_stream).unwrap();
+        assert_eq!(enc.known_received_count(), target_rics[3]);
+    }
 }

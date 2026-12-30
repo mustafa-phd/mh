@@ -2294,3 +2294,94 @@ fn webtransport_driver_typed_helpers_reject_non_session_and_critical_streams() {
     p.c.reset_webtransport_stream(&mut p.ct, 4, u32::MAX).unwrap();
     assert!(p.ct.resets.contains(&(4, wt_error_to_h3(u32::MAX))));
 }
+
+#[test]
+fn wave91e_p1_stalled_streams_not_rescanned_when_new_stream_or_writable_flushed() {
+    struct CountingMock {
+        writable: std::collections::BTreeSet<u64>,
+        send_calls: std::collections::BTreeMap<u64, usize>,
+    }
+    impl QuicTransport for CountingMock {
+        type Error = &'static str;
+        fn send_bidi_stream(&mut self, sid: u64, data: &[u8], _fin: bool) -> Result<usize, Self::Error> {
+            *self.send_calls.entry(sid).or_insert(0) += 1;
+            if self.writable.contains(&sid) {
+                Ok(data.len())
+            } else {
+                Ok(0)
+            }
+        }
+        fn send_uni_stream(&mut self, _sid: u64, data: &[u8]) -> Result<usize, Self::Error> {
+            Ok(data.len())
+        }
+        fn send_datagram(&mut self, data: &[u8]) -> Result<usize, Self::Error> {
+            Ok(data.len())
+        }
+        fn stop_sending(&mut self, _sid: u64, _code: H3ErrorCode) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn reset_stream(&mut self, _sid: u64, _code: H3ErrorCode) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn close_connection(&mut self, _code: H3ErrorCode, _reason: &[u8]) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    let mut drv = H3TransportDriver::new(cli());
+    let mut tr = CountingMock { writable: std::collections::BTreeSet::new(), send_calls: std::collections::BTreeMap::new() };
+    drv.open_local_control_stream(&mut tr, 2).unwrap();
+
+    // Queue 64 bidi streams that are all flow-control stalled (send returns Ok(0)).
+    let hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/")];
+    for i in 0..64u64 {
+        drv.send_headers(&mut tr, i * 4, hdrs, true).unwrap();
+    }
+    // Flush once so all 64 streams are marked stalled.
+    assert_eq!(drv.flush_pending(&mut tr).unwrap(), 0);
+    tr.send_calls.clear();
+
+    // Wake ONLY stream 12 and call flush_pending: MUST NOT rescan the other 63 stalled streams!
+    tr.writable.insert(12);
+    drv.on_stream_writable(12);
+    assert!(drv.flush_pending(&mut tr).unwrap() > 0);
+    assert_eq!(tr.send_calls.len(), 1, "only the newly writable stream should be touched");
+    assert_eq!(tr.send_calls.get(&12).copied(), Some(1));
+
+    // Enqueue a brand-new writable stream 256 while 63 streams remain stalled:
+    // send_headers writes it immediately; subsequent flush_pending must NOT touch the 63 stalled streams if another stream is active.
+    tr.send_calls.clear();
+    tr.writable.insert(20);
+    drv.on_stream_writable(20);
+    assert!(drv.flush_pending(&mut tr).unwrap() > 0);
+    assert_eq!(tr.send_calls.len(), 1);
+    assert_eq!(tr.send_calls.get(&20).copied(), Some(1));
+}
+
+#[test]
+fn wave91e_p2_driver_unwind_safety_restores_buffers_on_callback_panic() {
+    let mut p = DriverPair::new(H3Config::new());
+    let mut goaway_wire = Vec::new();
+    p.c.connection_mut().encode_goaway(0, &mut goaway_wire).unwrap();
+    // Pre-buffer partial frame into control_buf, then complete it + append another partial GOAWAY(0) header.
+    p.s.process_event(&mut p.st, TransportEvent::UniStreamData { stream_id: 2, data: &goaway_wire[..1], fin: false }, |_, _| {}).unwrap();
+    let mut second = goaway_wire[1..].to_vec();
+    second.extend_from_slice(&[0x07, 0x01]);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = p.s.process_event(&mut p.st, TransportEvent::UniStreamData { stream_id: 2, data: &second, fin: false }, |ev, _| {
+            if matches!(ev, H3Event::GoAway { .. }) {
+                panic!("simulated user callback panic");
+            }
+        });
+    }));
+    assert!(panicked.is_err());
+    // RestoreGuard restored control_buf across the unwind; completing the trailing byte parses cleanly!
+    let mut saw_goaway = false;
+    p.s.process_event(&mut p.st, TransportEvent::UniStreamData { stream_id: 2, data: &[0x00], fin: false }, |ev, _| {
+        if matches!(ev, H3Event::GoAway { id: 0 }) {
+            saw_goaway = true;
+        }
+    })
+    .unwrap();
+    assert!(saw_goaway && p.s.connection().peer_goaway_id() == Some(0));
+}

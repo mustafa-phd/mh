@@ -798,6 +798,7 @@ pub(crate) struct PendingOutEntry {
     pub(crate) buf: CursorBuf,
     pub(crate) fin: bool,
     pub(crate) err_retries: u8,
+    pub(crate) stalled: bool,
 }
 #[derive(Clone, Debug, Default)]
 struct BidiStreamEntry {
@@ -1118,8 +1119,8 @@ impl TransportBidiState {
         }
     }
     #[inline]
-    pub(crate) fn clear_stalled(&mut self) {
-        self.stalled_buf.clear();
+    pub(crate) fn has_active_out(&self) -> bool {
+        self.sched.as_deref().is_some_and(|s| s.active_len() > 0)
     }
     #[inline]
     pub(crate) fn next_scheduled(&mut self) -> Option<(u64, H3Priority)> {
@@ -1138,13 +1139,34 @@ impl TransportBidiState {
         if let Some(s) = self.sched.as_deref_mut() {
             s.on_stream_blocked(sid);
         }
-        self.stalled_buf.push(sid);
+        if let Some(e) = self.streams.get_mut(sid).and_then(|e| e.out_queue.as_mut())
+            && !e.stalled
+        {
+            e.stalled = true;
+            self.stalled_buf.push(sid);
+        }
+    }
+    #[inline]
+    pub(crate) fn mark_writable(&mut self, sid: u64) {
+        if let Some(e) = self.streams.get_mut(sid).and_then(|e| e.out_queue.as_mut())
+            && e.stalled
+        {
+            e.stalled = false;
+            if let Some(s) = self.sched.as_deref_mut() {
+                s.on_stream_writable(sid);
+            }
+        }
     }
     #[inline]
     pub(crate) fn requeue_all_stalled(&mut self) {
         if let Some(s) = self.sched.as_deref_mut() {
             for &sid in &self.stalled_buf {
-                s.on_stream_writable(sid);
+                if let Some(e) = self.streams.get_mut(sid).and_then(|e| e.out_queue.as_mut())
+                    && e.stalled
+                {
+                    e.stalled = false;
+                    s.on_stream_writable(sid);
+                }
             }
         }
         self.stalled_buf.clear();
@@ -1548,11 +1570,19 @@ impl StreamRegistry {
     }
     #[inline(always)]
     fn try_insert_new_inline<F: FnOnce() -> Result<RequestStreamState, H3Error>>(&mut self, id: u64, max_concurrent: usize, make_state: F) -> Option<Result<(), H3Error>> {
-        if self.slow_flags == 0 {
+        if (self.slow_flags & !SLOW_DISPLACED) == 0 {
             if let Some(fast) = self.fast.as_deref_mut() {
                 let base = Self::slot_idx_mul(id, fast.slot_mul, self.hash_seed);
                 let bit = 1u64 << base;
                 if (self.active_mask & bit) == 0 {
+                    if (self.slow_flags & SLOW_DISPLACED) != 0 && (self.active_mask & 0x0eu64.rotate_left(base as u32)) != 0 {
+                        for d in 1..PROBE_LEN {
+                            let i = (base + d) & (FAST_STREAMS - 1);
+                            if (self.active_mask & (1u64 << i)) != 0 && fast.slots[i].0 == id {
+                                return None;
+                            }
+                        }
+                    }
                     if max_concurrent < FAST_STREAMS && (self.active_count as usize) >= max_concurrent {
                         return None;
                     }
@@ -1580,7 +1610,7 @@ impl StreamRegistry {
     }
     #[inline(always)]
     pub(crate) fn try_insert_new_prechecked(&mut self, id: u64, max_concurrent: usize, expected_body: Option<u64>, max_body: u64) -> Option<()> {
-        if self.slow_flags == 0 {
+        if (self.slow_flags & !SLOW_DISPLACED) == 0 {
             if self.active_count == 0 && self.fast.is_none() {
                 self.single_id = id;
                 self.single_state = RequestStreamState::from_prechecked(expected_body, max_body);
@@ -1591,6 +1621,17 @@ impl StreamRegistry {
                 let base = Self::slot_idx_mul(id, fast.slot_mul, self.hash_seed);
                 let bit = 1u64 << base;
                 if (self.active_mask & bit) == 0 && (max_concurrent >= FAST_STREAMS || (self.active_count as usize) < max_concurrent) {
+                    if (self.slow_flags & SLOW_DISPLACED) != 0 && (self.active_mask & 0x0eu64.rotate_left(base as u32)) != 0 {
+                        for d in 1..PROBE_LEN {
+                            let i = (base + d) & (FAST_STREAMS - 1);
+                            if (self.active_mask & (1u64 << i)) != 0 && fast.slots[i].0 == id {
+                                return match self.try_insert_new_slow(id, max_concurrent, expected_body, max_body) {
+                                    Some(Ok(())) => Some(()),
+                                    _ => None,
+                                };
+                            }
+                        }
+                    }
                     fast.slots[base] = (id, RequestStreamState::from_prechecked(expected_body, max_body));
                     self.active_mask |= bit;
                     self.active_count += 1;
