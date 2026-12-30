@@ -1775,69 +1775,8 @@ pub mod uri {
             if let Some(pq) = crate::simd::scan_uri_pq_fast(ps, span.off) {
                 return Ok(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(pq) });
             }
-        } else if len >= 10 && (crate::simd::read_le_u32(ps, 0) | 0x2020_2020) == u32::from_le_bytes(*b"http") {
-            let scheme_len = if ps[4] == b':' && ps[5] == b'/' && ps[6] == b'/' {
-                4usize
-            } else if (ps[4] | 0x20) == b's' && ps[5] == b':' && ps[6] == b'/' && ps[7] == b'/' {
-                5usize
-            } else {
-                0usize
-            };
-            if scheme_len != 0 {
-                let auth_start = scheme_len + 3;
-                let mut auth_end = auth_start;
-                let mut simple_reg = true;
-                let mut prev_dot = true;
-                let mut has_alpha = false;
-                let mut label_len = 0usize;
-                while auth_end < len {
-                    let c = ps[auth_end];
-                    if c == b'/' || c == b'?' || c == b'#' {
-                        break;
-                    }
-                    if c == b'.' {
-                        if prev_dot || ps[auth_end - 1] == b'-' {
-                            simple_reg = false;
-                        }
-                        prev_dot = true;
-                        has_alpha = false;
-                        label_len = 0;
-                    } else if (c | 0x20).wrapping_sub(b'a') <= 25 {
-                        has_alpha = true;
-                        prev_dot = false;
-                        label_len += 1;
-                        if label_len > 63 {
-                            simple_reg = false;
-                        }
-                    } else if c.wrapping_sub(b'0') <= 9 || (c == b'-' && !prev_dot) {
-                        prev_dot = false;
-                        label_len += 1;
-                        if label_len > 63 {
-                            simple_reg = false;
-                        }
-                    } else {
-                        simple_reg = false;
-                    }
-                    auth_end += 1;
-                }
-                let auth_len = auth_end - auth_start;
-                if auth_len > 0 && auth_end < len && ps[auth_end] == b'/' {
-                    let pq_slice = &ps[auth_end..];
-                    let pq =
-                        if pq_slice.len() == 1 { Some(PathAndQuery { path: Span { off: span.off + auth_end as u32, len: 1 }, query: None }) } else { crate::simd::scan_uri_pq_fast(pq_slice, span.off + auth_end as u32) };
-                    if let Some(pq) = pq {
-                        let auth_span = Span { off: span.off + auth_start as u32, len: auth_len as u32 };
-                        let auth = if simple_reg && has_alpha && !prev_dot && auth_len <= 253 && ps[auth_end - 1] != b'-' {
-                            Some(Authority { host: auth_span, port: None, kind: HostKind::RegName })
-                        } else {
-                            marbhttp_header_secure::uri::parse_authority(buf, auth_span).ok()
-                        };
-                        if let Some(auth) = auth {
-                            return Ok(ParsedTarget { form: TargetForm::Absolute, scheme: Some(Span { off: span.off, len: scheme_len as u32 }), authority: Some(auth), path_and_query: Some(pq) });
-                        }
-                    }
-                }
-            }
+        } else if let Some(parsed) = crate::simd::scan_abs_http_uri_fast(ps, span.off) {
+            return Ok(parsed);
         }
         parse_target_slow(buf, span, allow_browser_target)
     }
