@@ -72,6 +72,17 @@ const fn clamp_varint_usize(v: usize) -> usize {
     }
 }
 
+/// RFC 9114 §5.2 processing disposition of a client request stream relative to the peer's last `GOAWAY` frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GoAwayStreamDisposition {
+    /// No `GOAWAY` frame has been received from the peer (or peer `GOAWAY` does not apply to client request streams).
+    Active,
+    /// A `GOAWAY` frame was received with `peer_goaway_id > stream_id`; the peer may have already processed this stream.
+    MayHaveBeenProcessed,
+    /// A `GOAWAY` frame was received with `peer_goaway_id <= stream_id`; per RFC 9114 §5.2 the peer guarantees this stream was not processed and is safe to retry.
+    GuaranteedUnprocessed,
+}
+
 define_builder_struct! {
     "Security-hardened configuration for an [`H3Connection`].", "Creates a fail-closed HTTP/3 configuration with RFC 9114/9204 defaults and DoS guards (`header_security` defaults to `require_authority_or_host = true` per RFC 9114 §4.3.1, matching `marbhttp-h2`'s `H2Config::strict()` whereas `H2Config::new()` leaves it `false`).",
     #[derive(Hash)] pub struct H3Config {
@@ -886,6 +897,28 @@ impl H3Connection {
     #[inline]
     pub const fn local_goaway_id(&self) -> Option<u64> {
         id_opt(self.local_goaway_id)
+    }
+    #[doc = "Returns `true` if a `GOAWAY` frame has been received from the peer (graceful shutdown / draining in progress)."]
+    #[inline]
+    pub const fn is_peer_draining(&self) -> bool {
+        self.peer_goaway_id != NO_ID
+    }
+    #[doc = "Classifies a client-initiated request stream's RFC 9114 §5.2 processing disposition relative to the peer's last `GOAWAY` frame in O(1).\n\nReturns [`GoAwayStreamDisposition::Active`] when no `GOAWAY` has been received, when this endpoint is a server (where peer `GOAWAY` carries a push ID rather than a request stream ID), or when `stream_id` is not a valid client-initiated bidirectional stream ID."]
+    #[inline]
+    pub const fn stream_goaway_disposition(&self, stream_id: u64) -> GoAwayStreamDisposition {
+        if !matches!(self.config.role, H3Role::Client) || self.peer_goaway_id == NO_ID || (stream_id & 0x03) != 0 || stream_id > MAX_VARINT {
+            return GoAwayStreamDisposition::Active;
+        }
+        if stream_id >= self.peer_goaway_id {
+            GoAwayStreamDisposition::GuaranteedUnprocessed
+        } else {
+            GoAwayStreamDisposition::MayHaveBeenProcessed
+        }
+    }
+    #[doc = "Returns `true` if RFC 9114 §5.2 guarantees that the peer has not processed `stream_id` (i.e. [`Self::stream_goaway_disposition`] is [`GoAwayStreamDisposition::GuaranteedUnprocessed`])."]
+    #[inline]
+    pub const fn is_stream_unprocessed_by_peer(&self, stream_id: u64) -> bool {
+        matches!(self.stream_goaway_disposition(stream_id), GoAwayStreamDisposition::GuaranteedUnprocessed)
     }
     #[doc = "Returns `true` if the underlying QUIC connection is closed."]
     #[inline]

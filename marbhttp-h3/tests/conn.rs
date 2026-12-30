@@ -3635,4 +3635,72 @@ mod api_parity {
         assert_eq!(srv.encode_response_head(0, &bad_resp, &mut wire, Some(&mut enc)), Err(H3Error::ForbiddenHeader));
         assert!(wire.is_empty() && enc.is_empty() && srv.encoder().dynamic_table().insert_count() == before_inserts);
     }
+
+    #[test]
+    fn goaway_stream_disposition_and_error_retryability_helpers() {
+        // 1. const fn retryability and version-fallback helpers on H3ErrorCode and H3Error.
+        const {
+            assert!(H3ErrorCode::RequestRejected.is_retryable_request_error());
+            assert!(H3ErrorCode::VersionFallback.requires_version_fallback());
+            assert!(H3Error::RequestRejected.is_retryable_request_error());
+            assert!(H3Error::ZeroRttReplayRejected.is_retryable_request_error());
+            assert!(!H3Error::FrameError.is_retryable_request_error());
+            assert!(!H3Error::RequestRejected.requires_version_fallback());
+        }
+        assert!(!H3ErrorCode::NoError.is_retryable_request_error());
+        assert!(!H3ErrorCode::RequestCancelled.is_retryable_request_error());
+        assert!(!H3ErrorCode::InternalError.requires_version_fallback());
+
+        // 2. Client GOAWAY disposition: before GOAWAY -> Active, not draining.
+        let (mut cli, mut srv) = exchange_ctrl(H3Config::new());
+        assert!(!cli.is_peer_draining());
+        assert_eq!(cli.stream_goaway_disposition(0), GoAwayStreamDisposition::Active);
+        assert!(!cli.is_stream_unprocessed_by_peer(0));
+
+        // 3. Phase-1 GOAWAY (MAX_CLIENT_BIDI_STREAM_ID): draining, existing streams MayHaveBeenProcessed.
+        let mut ga1 = Vec::new();
+        srv.encode_graceful_goaway_initial(&mut ga1).unwrap();
+        cli.feed_control_frame(&ga1).unwrap();
+        assert!(cli.is_peer_draining());
+        assert_eq!(cli.stream_goaway_disposition(0), GoAwayStreamDisposition::MayHaveBeenProcessed);
+        assert_eq!(cli.stream_goaway_disposition(4), GoAwayStreamDisposition::MayHaveBeenProcessed);
+        assert!(!cli.is_stream_unprocessed_by_peer(4));
+        assert_eq!(cli.stream_goaway_disposition(MAX_CLIENT_BIDI_STREAM_ID), GoAwayStreamDisposition::GuaranteedUnprocessed);
+        assert!(cli.is_stream_unprocessed_by_peer(MAX_CLIENT_BIDI_STREAM_ID));
+
+        // 4. Phase-2 GOAWAY (id = 8): stream < 8 MayHaveBeenProcessed, stream == 8 and > 8 GuaranteedUnprocessed.
+        let mut ga2 = Vec::new();
+        srv.encode_goaway(8, &mut ga2).unwrap();
+        cli.feed_control_frame(&ga2).unwrap();
+        assert_eq!(cli.stream_goaway_disposition(0), GoAwayStreamDisposition::MayHaveBeenProcessed);
+        assert_eq!(cli.stream_goaway_disposition(4), GoAwayStreamDisposition::MayHaveBeenProcessed);
+        assert_eq!(cli.stream_goaway_disposition(8), GoAwayStreamDisposition::GuaranteedUnprocessed);
+        assert_eq!(cli.stream_goaway_disposition(12), GoAwayStreamDisposition::GuaranteedUnprocessed);
+        assert!(!cli.is_stream_unprocessed_by_peer(4));
+        assert!(cli.is_stream_unprocessed_by_peer(8));
+        assert!(cli.is_stream_unprocessed_by_peer(12));
+
+        // 5. Monotonically smaller GOAWAY (id = 4) immediately reclassifies stream 4.
+        let mut ga3 = Vec::new();
+        srv.encode_goaway(4, &mut ga3).unwrap();
+        cli.feed_control_frame(&ga3).unwrap();
+        assert_eq!(cli.stream_goaway_disposition(0), GoAwayStreamDisposition::MayHaveBeenProcessed);
+        assert_eq!(cli.stream_goaway_disposition(4), GoAwayStreamDisposition::GuaranteedUnprocessed);
+        assert!(cli.is_stream_unprocessed_by_peer(4));
+
+        // 6. Non-client-bidi stream IDs (server bidi 1, client uni 2, server uni 3, > MAX_VARINT) return Active.
+        for non_req in [1u64, 2, 3, 5, 6, 7, MAX_VARINT + 1] {
+            assert_eq!(cli.stream_goaway_disposition(non_req), GoAwayStreamDisposition::Active);
+            assert!(!cli.is_stream_unprocessed_by_peer(non_req));
+        }
+
+        // 7. Server role receiving client GOAWAY (push ID) never misclassifies push ID as request stream ID.
+        let mut cli_ga = Vec::new();
+        cli.encode_goaway(0, &mut cli_ga).unwrap();
+        srv.feed_control_frame(&cli_ga).unwrap();
+        assert!(srv.is_peer_draining());
+        assert_eq!(srv.stream_goaway_disposition(0), GoAwayStreamDisposition::Active);
+        assert_eq!(srv.stream_goaway_disposition(4), GoAwayStreamDisposition::Active);
+        assert!(!srv.is_stream_unprocessed_by_peer(0));
+    }
 }

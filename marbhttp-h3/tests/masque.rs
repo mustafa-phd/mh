@@ -1,3 +1,5 @@
+extern crate alloc;
+
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use marbhttp_h3::masque::*;
 use marbhttp_h3::*;
@@ -552,4 +554,143 @@ fn masque_direct_icmpv4_and_icmpv6_builders_and_errors() {
     assert_eq!((info.icmp_type, info.icmp_code), (3, 1));
     assert_eq!(build_icmpv6_time_exceeded(proxy_v6, &inv4, &mut Vec::new()), Err(IpPacketError::UnsupportedVersion));
     assert_icmp_buf_too_small::<32>(|s| build_icmpv6_time_exceeded(proxy_v6, &inv6, s));
+}
+
+#[test]
+fn masque_proxy_status_codec_and_error_mapping() {
+    use alloc::borrow::Cow;
+
+    // 1. All 31 RFC 9209 §2.3 ProxyErrorType variants roundtrip through token and status mappings.
+    let all_errors = [
+        (ProxyErrorType::DnsTimeout, "dns_timeout", 504u16, b"504".as_slice()),
+        (ProxyErrorType::DnsError, "dns_error", 502, b"502"),
+        (ProxyErrorType::DestinationNotFound, "destination_not_found", 500, b"500"),
+        (ProxyErrorType::DestinationUnavailable, "destination_unavailable", 503, b"503"),
+        (ProxyErrorType::DestinationIpProhibited, "destination_ip_prohibited", 403, b"403"),
+        (ProxyErrorType::DestinationIpUnroutable, "destination_ip_unroutable", 502, b"502"),
+        (ProxyErrorType::ConnectionRefused, "connection_refused", 502, b"502"),
+        (ProxyErrorType::ConnectionTerminated, "connection_terminated", 502, b"502"),
+        (ProxyErrorType::ConnectionTimeout, "connection_timeout", 504, b"504"),
+        (ProxyErrorType::ConnectionReadTimeout, "connection_read_timeout", 504, b"504"),
+        (ProxyErrorType::ConnectionWriteTimeout, "connection_write_timeout", 504, b"504"),
+        (ProxyErrorType::ConnectionLimitReached, "connection_limit_reached", 503, b"503"),
+        (ProxyErrorType::TlsProtocolError, "tls_protocol_error", 502, b"502"),
+        (ProxyErrorType::TlsCertificateError, "tls_certificate_error", 502, b"502"),
+        (ProxyErrorType::HttpRequestDenied, "http_request_denied", 403, b"403"),
+        (ProxyErrorType::HttpRequestError, "http_request_error", 400, b"400"),
+        (ProxyErrorType::HttpResponseIncomplete, "http_response_incomplete", 502, b"502"),
+        (ProxyErrorType::HttpResponseHeaderSectionSize, "http_response_header_section_size", 502, b"502"),
+        (ProxyErrorType::HttpResponseHeaderSize, "http_response_header_size", 502, b"502"),
+        (ProxyErrorType::HttpResponseBodySize, "http_response_body_size", 502, b"502"),
+        (ProxyErrorType::HttpResponseTrailerSectionSize, "http_response_trailer_section_size", 502, b"502"),
+        (ProxyErrorType::HttpResponseTrailerSize, "http_response_trailer_size", 502, b"502"),
+        (ProxyErrorType::HttpResponseTransferCoding, "http_response_transfer_coding", 502, b"502"),
+        (ProxyErrorType::HttpResponseContentCoding, "http_response_content_coding", 502, b"502"),
+        (ProxyErrorType::HttpResponseTimeout, "http_response_timeout", 504, b"504"),
+        (ProxyErrorType::HttpUpgradeFailed, "http_upgrade_failed", 502, b"502"),
+        (ProxyErrorType::HttpProtocolError, "http_protocol_error", 502, b"502"),
+        (ProxyErrorType::ProxyInternalResponse, "proxy_internal_response", 500, b"500"),
+        (ProxyErrorType::ProxyInternalError, "proxy_internal_error", 500, b"500"),
+        (ProxyErrorType::ProxyConfigurationError, "proxy_configuration_error", 500, b"500"),
+        (ProxyErrorType::ProxyLoopDetected, "proxy_loop_detected", 502, b"502"),
+    ];
+    for (variant, token, status, status_bytes) in all_errors {
+        assert_eq!(variant.as_str(), token);
+        assert_eq!(variant.as_bytes(), token.as_bytes());
+        assert_eq!(alloc::format!("{variant}"), token);
+        assert_eq!(ProxyErrorType::from_token(token.as_bytes()), Some(variant));
+        assert_eq!(variant.recommended_status_code(), status);
+        assert_eq!(variant.recommended_status_bytes(), status_bytes);
+    }
+    assert_eq!(ProxyErrorType::from_token(b"unknown_custom_error"), None);
+
+    // 2. Single-hop DNS error with rcode and details, plus masque_error_response_headers.
+    let dns_entry = ProxyStatusEntry::new("masque-edge-1").with_error(ProxyErrorType::DnsError).with_rcode("NXDOMAIN").with_details("no A/AAAA record for target");
+    assert_eq!(dns_entry.proxy, ProxyId::Token(Cow::Borrowed("masque-edge-1")));
+    let mut encoded = Vec::new();
+    let (st_bytes, n) = encode_masque_error_response(&dns_entry, &mut encoded).unwrap();
+    assert_eq!((st_bytes, n), (b"502".as_slice(), encoded.len()));
+    assert_eq!(encoded, br#"masque-edge-1;error=dns_error;details="no A/AAAA record for target";rcode="NXDOMAIN""#);
+    let hdrs = masque_error_response_headers(ProxyErrorType::DnsError, &encoded);
+    assert_eq!(hdrs, [(b":status".as_slice(), b"502".as_slice()), (PROXY_STATUS_HEADER, encoded.as_slice())]);
+    assert_eq!(parse_proxy_status(&encoded).unwrap(), alloc::vec![dns_entry.clone()]);
+
+    // 3. Multi-hop list with both Token and String proxy IDs, escaped quotes/backslashes, next-hop, next-protocol, received-status.
+    let hop1 = ProxyStatusEntry::with_string(r#"Edge "Proxy" \1"#)
+        .with_error(ProxyErrorType::ConnectionRefused)
+        .with_next_hop("198.51.100.42:443")
+        .with_next_protocol(b"h3".as_slice())
+        .with_received_status(502)
+        .with_details(r#"dial "tcp" failed\refused"#);
+    let hop2 = ProxyStatusEntry::with_token("origin-gw").with_error(ProxyErrorType::ConnectionTimeout).with_next_hop("backend.internal");
+    let mut multi = Vec::new();
+    encode_proxy_status(&[hop1.clone(), hop2.clone()], &mut multi).unwrap();
+    let parsed = parse_proxy_status(&multi).unwrap();
+    assert_eq!(parsed, alloc::vec![hop1, hop2]);
+
+    // 4. Unknown extension parameters and unknown error tokens are tolerated during parsing.
+    let ext_raw = br#"cdn-pop;error=custom_ext_err;next-hop=upstream.example;next-protocol=:aHR0cC8xLjE=:;received-status=503;custom-flag;custom-int=42;details="ok""#;
+    let ext_parsed = parse_proxy_status(ext_raw).unwrap();
+    assert_eq!(ext_parsed.len(), 1);
+    assert_eq!(ext_parsed[0].proxy.as_str(), "cdn-pop");
+    assert_eq!(ext_parsed[0].error, None);
+    assert_eq!(ext_parsed[0].next_hop.as_deref(), Some("upstream.example"));
+    assert_eq!(ext_parsed[0].next_protocol.as_deref(), Some(b"http/1.1".as_slice()));
+    assert_eq!(ext_parsed[0].received_status, Some(503));
+    assert_eq!(ext_parsed[0].details.as_deref(), Some("ok"));
+
+    // 5. Reject malformed SFV, empty lists, inner lists, non-Token/non-String items, and wrong parameter types.
+    for bad in [
+        b"".as_slice(),
+        b"   ",
+        b"(a b)",
+        b"123",
+        b"?1",
+        b"proxy;error=\"dns_error\"",
+        b"proxy;next-hop=123",
+        b"proxy;next-protocol=\"h3\"",
+        b"proxy;received-status=\"502\"",
+        b"proxy;received-status=99",
+        b"proxy;received-status=1000",
+        b"proxy;details=token",
+        b"proxy;rcode=token",
+        br#"proxy;details="unterminated"#,
+    ] {
+        assert_eq!(parse_proxy_status(bad), Err(H3Error::InvalidHeaderValue), "expected InvalidHeaderValue for {bad:?}");
+    }
+    assert_eq!(encode_proxy_status(&[], &mut Vec::new()), Err(H3Error::InvalidHeaderValue));
+    assert_eq!(encode_proxy_status_entry(&ProxyStatusEntry::new("p").with_received_status(99), &mut Vec::new()), Err(H3Error::InvalidHeaderValue));
+
+    // 6. Transactional write_atomic behavior on small SliceSink.
+    let mut small = [0u8; 8];
+    let mut sink = SliceSink::new(&mut small);
+    assert_eq!(encode_proxy_status_entry(&dns_entry, &mut sink), Err(H3Error::BufferTooSmall));
+    assert!(sink.as_slice().is_empty());
+
+    // 7. End-to-end MASQUE error response over H3Connection for key error types.
+    let (mut cli, mut srv) = setup_masque_pair();
+    let req_hdrs = connect_udp_request_headers(b"proxy.example", b"/.well-known/masque/udp/192.0.2.1/443/");
+    let _ = feed_req_hdrs(&mut cli, &mut srv, 0, &req_hdrs, false);
+    for (idx, (err_ty, expected_status)) in
+        [(ProxyErrorType::DnsError, 502u16), (ProxyErrorType::ConnectionRefused, 502), (ProxyErrorType::ConnectionTimeout, 504), (ProxyErrorType::HttpRequestDenied, 403), (ProxyErrorType::ProxyInternalError, 500)]
+            .into_iter()
+            .enumerate()
+    {
+        let sid = (idx as u64) * 4;
+        if sid > 0 {
+            let _ = feed_req_hdrs(&mut cli, &mut srv, sid, &req_hdrs, false);
+        }
+        let mut ps = Vec::new();
+        let entry = ProxyStatusEntry::new("masque-gw").with_error(err_ty);
+        encode_proxy_status_entry(&entry, &mut ps).unwrap();
+        let resp_hdrs = masque_error_response_headers(err_ty, &ps);
+        let mut resp_wire = Vec::new();
+        srv.encode_headers(sid, &resp_hdrs, &mut resp_wire, None).unwrap();
+        let (H3Event::Response { head, .. }, _) = cli.feed_response_frame(sid, &resp_wire, true).unwrap() else {
+            panic!("expected Response");
+        };
+        assert_eq!(head.status, expected_status);
+        let got_ps = cli.header_scratch().iter().find(|(k, _)| *k == PROXY_STATUS_HEADER).unwrap().1;
+        assert_eq!(parse_proxy_status(got_ps).unwrap(), alloc::vec![entry]);
+    }
 }

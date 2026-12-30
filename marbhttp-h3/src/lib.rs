@@ -96,6 +96,18 @@ pub mod error {
             MessageError = 0x010e => "H3_MESSAGE_ERROR", "`0x010e`: Malformed HTTP message."; ConnectError = 0x010f => "H3_CONNECT_ERROR", "`0x010f`: CONNECT tunnel error."; VersionFallback = 0x0110 => "H3_VERSION_FALLBACK", "`0x0110`: Retry over HTTP/1.1."; QpackDecompressionFailed = 0x0200 => "QPACK_DECOMPRESSION_FAILED", "`0x0200`: QPACK decompression failed."; QpackEncoderStreamError = 0x0201 => "QPACK_ENCODER_STREAM_ERROR", "`0x0201`: QPACK encoder stream error."; QpackDecoderStreamError = 0x0202 => "QPACK_DECODER_STREAM_ERROR", "`0x0202`: QPACK decoder stream error.";
         }
     }
+    impl H3ErrorCode {
+        #[doc = "Returns `true` if RFC 9114 §8.1 guarantees the request was not processed and is safe to retry (i.e. [`Self::RequestRejected`])."]
+        #[inline]
+        pub const fn is_retryable_request_error(self) -> bool {
+            matches!(self, Self::RequestRejected)
+        }
+        #[doc = "Returns `true` if RFC 9114 §8.1 indicates the request cannot be handled over HTTP/3 and should fall back to HTTP/1.1 (i.e. [`Self::VersionFallback`])."]
+        #[inline]
+        pub const fn requires_version_fallback(self) -> bool {
+            matches!(self, Self::VersionFallback)
+        }
+    }
     define_u64_enum! {
         /// RFC 9000 §20.1 QUIC transport error codes.
         pub enum QuicTransportErrorCode {
@@ -143,6 +155,8 @@ pub mod error {
             impl H3Error {
                 #[doc = "Maps this error to the corresponding RFC 9114 / RFC 9204 [`H3ErrorCode`]."] #[inline] pub const fn h3_error_code(&self) -> H3ErrorCode { match *self { $(Self::$var => H3ErrorCode::$code,)* Self::HeaderSecurity(_) => H3ErrorCode::MessageError } } #[doc = "Alias for [`Self::h3_error_code`] matching `marbhttp-h2`'s `H2Error::error_code`."] #[inline] pub const fn error_code(&self) -> H3ErrorCode { self.h3_error_code() }
                 #[doc = "Returns the RFC 9114 / RFC 9204 [`H3ErrorScope`] (`Connection`, `Stream`, or `Local`) for this error."] #[inline] pub const fn scope(&self) -> H3ErrorScope { match *self { $(Self::$var => H3ErrorScope::$scope,)* Self::HeaderSecurity(_) => H3ErrorScope::Stream } } #[doc = "Returns `true` if this error requires closing the entire HTTP/3 connection."] #[inline] pub const fn is_connection_error(&self) -> bool { matches!(self.scope(), H3ErrorScope::Connection) } #[doc = "Returns `true` if this error is scoped to a single HTTP/3 stream."] #[inline] pub const fn is_stream_error(&self) -> bool { matches!(self.scope(), H3ErrorScope::Stream) } #[doc = "Returns `true` if this error is a local/transient operational error."] #[inline] pub const fn is_local_error(&self) -> bool { matches!(self.scope(), H3ErrorScope::Local) }
+                #[doc = "Returns `true` if RFC 9114 §8.1 guarantees the request was not processed and is safe to retry (e.g. [`Self::RequestRejected`] or [`Self::ZeroRttReplayRejected`])."] #[inline] pub const fn is_retryable_request_error(&self) -> bool { self.h3_error_code().is_retryable_request_error() }
+                #[doc = "Returns `true` if RFC 9114 §8.1 indicates the request should fall back to HTTP/1.1."] #[inline] pub const fn requires_version_fallback(&self) -> bool { self.h3_error_code().requires_version_fallback() }
             }
             impl fmt::Display for H3Error { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { match self { $(Self::$var => f.write_str($msg),)* Self::HeaderSecurity(e) => write!(f, "HTTP/3 header security error: {e}") } } }
             impl core::error::Error for H3Error { fn source(&self) -> Option<&(dyn core::error::Error + 'static)> { match self { Self::HeaderSecurity(e) => Some(e), _ => None } } }
@@ -1208,7 +1222,7 @@ pub mod validate {
     }
 }
 
-pub use conn::{H3Config, H3Connection, H3Event, H3Role, PeerSettings};
+pub use conn::{GoAwayStreamDisposition, H3Config, H3Connection, H3Event, H3Role, PeerSettings};
 pub use conn_state::{H3PriorityScheduler, WtFlowControlState};
 pub use error::{h3_error_to_wt, wt_error_to_h3, H3Error, H3ErrorCode, H3ErrorScope, QuicTransportErrorCode, WT_ERROR_FIRST, WT_ERROR_LAST};
 pub use frame::*;

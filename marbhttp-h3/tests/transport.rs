@@ -2272,3 +2272,25 @@ mod quinn_proto_integration {
         assert!(s2_fin && s2_bytes == big_body.len(), "healthy stream s2 must complete despite s1 stop");
     }
 }
+
+#[test]
+fn webtransport_driver_typed_helpers_reject_non_session_and_critical_streams() {
+    let mut p = DriverPair::new(wt_cfg(4));
+    // Calling drain/close on a non-WebTransport stream fails with FrameUnexpected.
+    assert_eq!(p.s.drain_webtransport_session(&mut p.st, 0), Err(H3Error::FrameUnexpected));
+    assert_eq!(p.s.close_webtransport_session_with_error(&mut p.st, 0, 1, b"err"), Err(H3Error::FrameUnexpected));
+
+    // Critical uni stream (control stream 2 on client, 3 on server) cannot be stopped via stop_sending_webtransport_stream.
+    assert_eq!(p.s.stop_sending_webtransport_stream(&mut p.st, 2, 0), Err(H3Error::ClosedCriticalStream));
+    assert_eq!(p.c.reset_webtransport_stream(&mut p.ct, 2, 0), Err(H3Error::ClosedCriticalStream));
+
+    // Open session and verify GREASE-skipping u32 codes roundtrip via h3_error_to_wt.
+    p.open_wt(0, b"wt.example", b"/typed-err");
+    p.c.open_webtransport_bidi_stream(&mut p.ct, 4, 0).unwrap();
+    for code in [0u32, 0x1d, 0x1e, 0x1f, u32::MAX] {
+        let mapped = wt_error_to_h3(code);
+        assert_eq!(h3_error_to_wt(mapped), Some(code));
+    }
+    p.c.reset_webtransport_stream(&mut p.ct, 4, u32::MAX).unwrap();
+    assert!(p.ct.resets.contains(&(4, wt_error_to_h3(u32::MAX))));
+}

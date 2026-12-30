@@ -1570,4 +1570,164 @@ mod security_dos_and_uni_isolation {
         assert!(cli.is_webtransport_session(0) && srv.is_webtransport_session(0));
         assert_eq!((webtransport_request_headers(b"wt.example", b"/plain").len(), webtransport_response_headers()), (5, [(b":status".as_slice(), b"200".as_slice())]));
     }
+
+    #[test]
+    fn webtransport_request_validation_and_origin_policy() {
+        // 1. Direct check_same_origin cases (case-insensitive scheme/host, default port normalization, IPv6, null/cross-origin rejection).
+        assert!(check_same_origin(b"https://wt.example", b"https", b"wt.example"));
+        assert!(check_same_origin(b"HTTPS://WT.EXAMPLE:443", b"https", b"wt.example"));
+        assert!(check_same_origin(b"https://wt.example", b"https", b"wt.example:443"));
+        assert!(check_same_origin(b"http://wt.example:80", b"http", b"wt.example"));
+        assert!(check_same_origin(b"https://[::1]:8443", b"https", b"[::1]:8443"));
+        assert!(!check_same_origin(b"https://evil.example", b"https", b"wt.example"));
+        assert!(!check_same_origin(b"https://wt.example:8443", b"https", b"wt.example"));
+        assert!(!check_same_origin(b"http://wt.example", b"https", b"wt.example"));
+        assert!(!check_same_origin(b"null", b"https", b"wt.example"));
+        assert!(!check_same_origin(b"not-an-origin", b"https", b"wt.example"));
+
+        let cfg = wt_cfg(4).with_wt_enabled(true).with_wt_max_sessions(4);
+        let (mut cli, mut srv, mut cc, mut sc) = (cli_cfg(cfg), srv_cfg(cfg), Vec::new(), Vec::new());
+        cli.encode_local_control_stream(&mut cc).unwrap();
+        srv.encode_local_control_stream(&mut sc).unwrap();
+        srv.feed_control_frame(&cc[1..]).unwrap();
+        cli.feed_control_frame(&sc[1..]).unwrap();
+
+        let mut offered = Vec::new();
+        encode_wt_available_protocols(&[b"chat-v2", b"chat-v1"], &mut offered).unwrap();
+
+        // 2. Valid same-origin WebTransport request with subprotocol negotiation.
+        let mut wire = Vec::new();
+        cli.encode_headers(
+            0,
+            &[
+                (b":method", b"CONNECT"),
+                (b":protocol", PROTOCOL_WEBTRANSPORT),
+                (b":scheme", b"https"),
+                (b":authority", b"wt.example:443"),
+                (b":path", b"/session"),
+                (ORIGIN_HEADER, b"https://wt.example"),
+                (WT_AVAILABLE_PROTOCOLS_HEADER, &offered),
+            ],
+            &mut wire,
+            None,
+        )
+        .unwrap();
+        let (H3Event::RequestHeaders { head, .. }, _) = srv.feed_request_frame(0, &wire, false).unwrap() else { panic!("expected RequestHeaders") };
+        let parsed = parse_webtransport_request(&head, srv.header_scratch(), OriginPolicy::default(), &[b"chat-v1", b"chat-v2"]).unwrap();
+        assert_eq!(parsed.scheme, b"https");
+        assert_eq!(parsed.authority, b"wt.example:443");
+        assert_eq!(parsed.path, b"/session");
+        assert_eq!(parsed.origin, Some(b"https://wt.example".as_slice()));
+        assert_eq!(parsed.negotiated_protocol, Some(b"chat-v2".as_slice()));
+
+        // 3. Cross-origin request rejected under SameOrigin, accepted under AllowList and Custom and AllowAny.
+        wire.clear();
+        cli.encode_headers(
+            4,
+            &[(b":method", b"CONNECT"), (b":protocol", PROTOCOL_WEBTRANSPORT), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/session"), (ORIGIN_HEADER, b"https://app.partner.example")],
+            &mut wire,
+            None,
+        )
+        .unwrap();
+        let (H3Event::RequestHeaders { head, .. }, _) = srv.feed_request_frame(4, &wire, false).unwrap() else { panic!("expected RequestHeaders") };
+        assert_eq!(parse_webtransport_request(&head, srv.header_scratch(), OriginPolicy::SameOrigin, &[]), Err(H3Error::RequestRejected));
+        assert_eq!(parse_webtransport_request(&head, srv.header_scratch(), OriginPolicy::AllowList(&[b"https://other.example"]), &[]), Err(H3Error::RequestRejected));
+        let ok_allow = parse_webtransport_request(&head, srv.header_scratch(), OriginPolicy::AllowList(&[b"https://app.partner.example:443"]), &[]).unwrap();
+        assert_eq!(ok_allow.origin, Some(b"https://app.partner.example".as_slice()));
+        let pred = |o: Option<&[u8]>| o == Some(b"https://app.partner.example".as_slice());
+        assert!(parse_webtransport_request(&head, srv.header_scratch(), OriginPolicy::Custom(&pred), &[]).is_ok());
+        assert!(parse_webtransport_request(&head, srv.header_scratch(), OriginPolicy::AllowAny, &[]).is_ok());
+
+        // 4. Non-browser request without Origin accepted under SameOrigin, rejected under AllowList.
+        wire.clear();
+        cli.encode_headers(8, &webtransport_request_headers(b"wt.example", b"/native"), &mut wire, None).unwrap();
+        let (H3Event::RequestHeaders { head, .. }, _) = srv.feed_request_frame(8, &wire, false).unwrap() else { panic!("expected RequestHeaders") };
+        assert!(parse_webtransport_request(&head, srv.header_scratch(), OriginPolicy::SameOrigin, &[]).is_ok());
+        assert_eq!(parse_webtransport_request(&head, srv.header_scratch(), OriginPolicy::AllowList(&[b"https://wt.example"]), &[]), Err(H3Error::RequestRejected));
+
+        // 5. Reject non-CONNECT method, wrong :protocol, duplicate Origin, malformed Origin, and malformed WT-Available-Protocols.
+        wire.clear();
+        cli.encode_headers(12, &req4(b"GET", b"wt.example", b"/"), &mut wire, None).unwrap();
+        let (H3Event::RequestHeaders { head, .. }, _) = srv.feed_request_frame(12, &wire, true).unwrap() else { panic!("expected RequestHeaders") };
+        assert_eq!(parse_webtransport_request(&head, srv.header_scratch(), OriginPolicy::AllowAny, &[]), Err(H3Error::InvalidPseudoHeader));
+
+        wire.clear();
+        cli.encode_headers(16, &[(b":method", b"CONNECT"), (b":protocol", b"connect-udp"), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/udp")], &mut wire, None).unwrap();
+        let (H3Event::RequestHeaders { head, .. }, _) = srv.feed_request_frame(16, &wire, false).unwrap() else { panic!("expected RequestHeaders") };
+        assert_eq!(parse_webtransport_request(&head, srv.header_scratch(), OriginPolicy::AllowAny, &[]), Err(H3Error::InvalidPseudoHeader));
+
+        wire.clear();
+        cli.encode_headers(
+            20,
+            &[
+                (b":method", b"CONNECT"),
+                (b":protocol", PROTOCOL_WEBTRANSPORT),
+                (b":scheme", b"https"),
+                (b":authority", b"wt.example"),
+                (b":path", b"/dup"),
+                (ORIGIN_HEADER, b"https://wt.example"),
+                (ORIGIN_HEADER, b"https://wt.example"),
+            ],
+            &mut wire,
+            None,
+        )
+        .unwrap();
+        let (H3Event::RequestHeaders { head, .. }, _) = srv.feed_request_frame(20, &wire, false).unwrap() else { panic!("expected RequestHeaders") };
+        assert_eq!(parse_webtransport_request(&head, srv.header_scratch(), OriginPolicy::SameOrigin, &[]), Err(H3Error::InvalidHeaderValue));
+    }
+
+    #[test]
+    fn webtransport_typed_driver_helpers() {
+        let mut p = DriverPair::wt(4);
+        crate::attach_wt_children(&mut p, 0);
+
+        // 1. reset_webtransport_stream and stop_sending_webtransport_stream map u32 via wt_error_to_h3 (including GREASE-skipping boundary 0x1e).
+        let code_reset = 0x1eu32;
+        let code_stop = 0x1234_5678u32;
+        p.c.reset_webtransport_stream(&mut p.ct, 6, code_reset).unwrap();
+        assert!(p.ct.resets.contains(&(6, wt_error_to_h3(code_reset))));
+        p.s.stop_sending_webtransport_stream(&mut p.st, 4, code_stop).unwrap();
+        assert!(p.st.stopped.contains(&(4, wt_error_to_h3(code_stop))));
+        // Also supports peer-initiated uni WebTransport stream stop_sending.
+        p.c.stop_sending_webtransport_stream(&mut p.ct, 7, 42).unwrap();
+        assert!(p.ct.stopped.contains(&(7, wt_error_to_h3(42))));
+
+        // 2. drain_webtransport_session sends DRAIN_WEBTRANSPORT_SESSION capsule and marks session draining.
+        let mut p2 = DriverPair::wt(4);
+        crate::attach_wt_children(&mut p2, 0);
+        p2.s.drain_webtransport_session(&mut p2.st, 0).unwrap();
+        assert!(p2.s.connection().is_webtransport_session_draining(0));
+        let mut cap_reader = CapsuleReader::new(4096);
+        let mut caps = Vec::new();
+        let (drain_wire, drain_fin) = bidi_stream(&p2.st.bidi, 0);
+        assert!(!drain_fin);
+        feed_bidi(&mut p2.c, &mut p2.ct, 0, &drain_wire, drain_fin, |ev, _| {
+            if let H3Event::Data { data, .. } = ev {
+                crate::feed_wt_capsules(&mut cap_reader, data, &mut caps);
+            }
+        })
+        .unwrap();
+        assert_eq!(caps, vec![(CAPSULE_TYPE_DRAIN_WEBTRANSPORT_SESSION, 0, Vec::new())]);
+        assert!(p2.c.connection().is_webtransport_session_draining(0));
+
+        // 3. close_webtransport_session_with_error sends CLOSE_WEBTRANSPORT_SESSION with fin=true and aborts children.
+        p2.st.bidi.clear();
+        caps.clear();
+        p2.s.close_webtransport_session_with_error(&mut p2.st, 0, 77, b"app shutdown").unwrap();
+        assert!(!p2.s.connection().is_webtransport_session(0));
+        crate::assert_wt_children_aborted(&p2.st, H3ErrorCode::Unknown(WT_SESSION_GONE), true);
+        let (close_wire, close_fin) = bidi_stream(&p2.st.bidi, 0);
+        assert!(close_fin);
+        let mut saw_fin = false;
+        feed_bidi(&mut p2.c, &mut p2.ct, 0, &close_wire, close_fin, |ev, _| {
+            if let H3Event::Data { data, fin, .. } = ev {
+                crate::feed_wt_capsules(&mut cap_reader, data, &mut caps);
+                saw_fin |= fin;
+            }
+        })
+        .unwrap();
+        assert!(saw_fin);
+        assert_eq!(caps, vec![(CAPSULE_TYPE_CLOSE_WEBTRANSPORT_SESSION, 77, b"app shutdown".to_vec())]);
+        assert!(!p2.c.connection().is_webtransport_session(0));
+    }
 }
