@@ -268,6 +268,33 @@ pub(crate) fn encode_raw_token_list<S: ByteSink + ?Sized>(raw: &[u8], out: &mut 
 }
 #[inline(never)]
 pub(crate) fn encode_mapped_tokens_dyn<T>(items: &[T], as_bytes: fn(&T) -> &[u8], out: &mut dyn ByteSink) -> result::Result<usize, SinkOverflow> {
+    let mut buf = [const { MaybeUninit::<u8>::uninit() }; 256];
+    let mut pos = 0usize;
+    let mut fits = true;
+    for (idx, item) in items.iter().enumerate() {
+        let s = as_bytes(item);
+        let need = s.len() + if idx > 0 { 2 } else { 0 };
+        if pos + need > buf.len() {
+            fits = false;
+            break;
+        }
+        if idx > 0 {
+            buf[pos].write(b',');
+            buf[pos + 1].write(b' ');
+            pos += 2;
+        }
+        // SAFETY: `pos + s.len() <= buf.len()` was checked above.
+        unsafe {
+            core::ptr::copy_nonoverlapping(s.as_ptr(), buf.as_mut_ptr().add(pos).cast::<u8>(), s.len());
+        }
+        pos += s.len();
+    }
+    if fits {
+        // SAFETY: `buf[..pos]` was initialized by the loop above.
+        let staged = unsafe { simd::assume_init_slice(&buf, pos) };
+        out.try_extend_from_slice(staged)?;
+        return Ok(pos);
+    }
     let start = out.len();
     for (idx, item) in items.iter().enumerate() {
         if (idx > 0 && out.try_extend_from_slice(b", ").is_err()) || out.try_extend_from_slice(as_bytes(item)).is_err() {
@@ -570,11 +597,16 @@ def_strict_msg!( "Parsed HTTP/1.x request referencing slices of the input buffer
         (r.method, r.path, r.version) = (Some(unsafe { simd::span_str_unchecked(b, h.method) }), Some(unsafe { simd::span_str_unchecked(b, h.path) }), Some(h.version)); },
     |r, b, c| scalar_req_line(b, c.allow_multiple_spaces_in_request_line_delimiters, true).map(|(ms, ps, v, p)| { (r.method, r.path, r.version) = (Some(simd::ascii_or_empty(ms.as_slice(b))), Some(str::from_utf8(ps.as_slice(b)).unwrap_or("")), Some(v)); p })
 );
+#[cold]
+#[inline(never)]
+fn reason_non_ascii_fallback(sl: &[u8]) -> &str {
+    simd::ascii_or_empty(sl)
+}
 def_strict_msg!( "Parsed HTTP/1.x response referencing slices of the input buffer.", Response, span::ResponseHead, dispatch_resp_compat, true,
         ("HTTP/1.x minor version (`0` or `1`).", version: u8, "Three-digit HTTP status code (e.g. `200`).", code: u16, "ASCII reason phrase (empty if non-ASCII).", reason: &'buf str), |r, b, c, h, ascii| { let mut sl = h.reason.as_slice(b);
             if c.allow_multiple_spaces_in_response_status_delimiters { while let Some(rest) = sl.strip_prefix(b" ") { sl = rest; } }
             // SAFETY: `ascii` is `true` only when SIMD scanning proved every byte of `h.reason` is in `0x20..=0x7e`; stripping leading ASCII spaces preserves ASCII validity.
-            let reason = if ascii { unsafe { simd::ascii_str_unchecked(sl) } } else { simd::ascii_or_empty(sl) }; (r.version, r.code, r.reason) = (Some(h.version), Some(h.code), Some(reason)); },
+            let reason = if ascii { unsafe { simd::ascii_str_unchecked(sl) } } else { reason_non_ascii_fallback(sl) }; (r.version, r.code, r.reason) = (Some(h.version), Some(h.code), Some(reason)); },
         |r, b, c| scalar_resp_line(b, c.allow_multiple_spaces_in_response_status_delimiters, false, false).map(|(v, co, rs, p)| { (r.version, r.code, r.reason) = (Some(v), Some(co), Some(simd::ascii_or_empty(rs.as_slice(b)))); p }) );
 #[doc = "A single parsed HTTP header name and raw value slice."]
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -1106,6 +1138,20 @@ pub mod cond {
                 dst[total - 1] = b'"';
                 return Ok(total);
             }
+            if total <= 256 {
+                let mut buf = [const { core::mem::MaybeUninit::<u8>::uninit() }; 256];
+                // SAFETY: `total <= 256` and all slices are non-overlapping within `buf[..total]`.
+                unsafe {
+                    let bp = buf.as_mut_ptr().cast::<u8>();
+                    core::ptr::copy_nonoverlapping(pfx.as_ptr(), bp, pfx.len());
+                    core::ptr::copy_nonoverlapping(self.tag.as_ptr(), bp.add(pfx.len()), self.tag.len());
+                    *bp.add(total - 1) = b'"';
+                }
+                // SAFETY: `buf[..total]` was fully initialized above.
+                let staged = unsafe { crate::simd::assume_init_slice(&buf, total) };
+                out.try_extend_from_slice(staged)?;
+                return Ok(total);
+            }
             if out.is_unbounded() {
                 out.reserve(total);
             }
@@ -1344,7 +1390,7 @@ pub mod cond {
                     out.try_push(b'*')?;
                     Ok(1)
                 }
-                Self::Fields(b) => crate::encode_raw_token_list(b, out),
+                Self::Fields(b) => crate::encode_raw_token_list_dyn(b, out),
             }
         }
         crate::impl_dyn_encode!("Encodes this `Vary` header value into `out` without allocation.", by_ref);
@@ -1419,9 +1465,8 @@ pub mod cond {
                     let mut pos = 0usize;
                     let push = |dst: &mut [core::mem::MaybeUninit<u8>], pos: &mut usize, src: &[u8]| -> Option<()> {
                         let out = dst.get_mut(*pos..*pos + src.len())?;
-                        // SAFETY: `src` and `MaybeUninit<u8>` have identical layout; writing initialized bytes into `out`.
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(src.as_ptr(), out.as_mut_ptr().cast::<u8>(), src.len());
+                        for (d, &s) in out.iter_mut().zip(src.iter()) {
+                            d.write(s);
                         }
                         *pos += src.len();
                         Some(())
@@ -1782,13 +1827,76 @@ pub mod content_disposition {
 pub mod uri {
     use core::fmt;
     pub use marbhttp_header_secure::uri::{
-        form_decode, form_decode_slice, normalize_path as normalize_path_to_sink, normalize_path_slice, parse_authority, parse_authority_bytes, parse_path_and_query, parse_target, parse_target_bytes,
-        parse_target_with_browser, percent_decode as percent_decode_to_sink, percent_decode_slice, percent_encode, percent_encode_slice, percent_encoded_len, resolve_parsed_reference, resolve_reference,
-        resolve_reference_into, resolve_reference_slice, Authority, Decoded, EncodeSet, HostKind, ParsedTarget, PathAndQuery, QueryIter, TargetForm, UriBuildError, UriBuilder, UriNormalizeError, UriResolveError,
+        form_decode, form_decode_slice, normalize_path as normalize_path_to_sink, normalize_path_slice, parse_authority, parse_authority_bytes, parse_path_and_query, percent_decode as percent_decode_to_sink,
+        percent_decode_slice, percent_encode, percent_encode_slice, percent_encoded_len, resolve_parsed_reference, resolve_reference, resolve_reference_into, resolve_reference_slice, Authority, Decoded, EncodeSet,
+        HostKind, ParsedTarget, PathAndQuery, QueryIter, TargetForm, UriBuildError, UriBuilder, UriNormalizeError, UriResolveError,
     };
     #[cfg(feature = "alloc")]
     pub use marbhttp_header_secure::uri::{form_decode_cow, normalize_path_cow, percent_decode_cow, percent_encode_cow, resolve_reference_vec};
-    use marbhttp_header_secure::{ByteSink, SinkOverflow, SliceSink};
+    use marbhttp_header_secure::{ByteSink, SecureError, SinkOverflow, SliceSink, Span};
+    #[cold]
+    #[inline(never)]
+    fn parse_target_origin_slow(buf: &[u8], span: Span, allow_browser_target: bool) -> Result<ParsedTarget, SecureError> {
+        marbhttp_header_secure::uri::parse_target_with_browser(buf, span, allow_browser_target)
+    }
+    #[inline(never)]
+    fn parse_target_non_origin_fast(ps: &[u8], base_off: u32, allow_browser_target: bool) -> Result<ParsedTarget, SecureError> {
+        if let Some((ss, host_len, port, kind, p)) = marbhttp_header_secure::uri::_parse_abs_prefix_fast(ps) {
+            let pq = if p == ps.len() {
+                None
+            } else if let Some(pq) = crate::simd::scan_uri_pq_fast(&ps[p..], base_off + p as u32) {
+                Some(pq)
+            } else {
+                return marbhttp_header_secure::uri::_parse_target_non_origin(ps, base_off, allow_browser_target);
+            };
+            return Ok(ParsedTarget {
+                form: TargetForm::Absolute,
+                scheme: Some(Span { off: base_off, len: ss as u32 }),
+                authority: Some(Authority { host: Span { off: base_off + (ss + 3) as u32, len: host_len as u32 }, port, kind }),
+                path_and_query: pq,
+            });
+        }
+        marbhttp_header_secure::uri::_parse_target_non_origin(ps, base_off, allow_browser_target)
+    }
+    #[inline(always)]
+    fn parse_target_fast(buf: &[u8], span: Span, ps: &[u8], allow_browser_target: bool) -> Result<ParsedTarget, SecureError> {
+        let len = ps.len();
+        if len == 0 {
+            return Err(SecureError::MalformedRequestTarget);
+        }
+        if ps[0] == b'/' {
+            if len == 1 {
+                return Ok(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(PathAndQuery { path: Span { off: span.off, len: 1 }, query: None }) });
+            }
+            if ps[1] == b'/' {
+                return Err(SecureError::MalformedRequestTarget);
+            }
+            if let Some(pq) = crate::simd::scan_uri_pq_fast(ps, span.off) {
+                return Ok(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(pq) });
+            }
+            return parse_target_origin_slow(buf, span, allow_browser_target);
+        }
+        parse_target_non_origin_fast(ps, span.off, allow_browser_target)
+    }
+    #[doc = "Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` with configurable browser-target leniency."]
+    #[inline(always)]
+    pub fn parse_target_with_browser(buf: &[u8], span: Span, allow_browser_target: bool) -> Result<ParsedTarget, SecureError> {
+        let start = span.off as usize;
+        let end = start.checked_add(span.len as usize).ok_or(SecureError::Parse(marbhttp_header_secure::ParseError::Invalid))?;
+        let ps = buf.get(start..end).ok_or(SecureError::Parse(marbhttp_header_secure::ParseError::Invalid))?;
+        parse_target_fast(buf, span, ps, allow_browser_target)
+    }
+    #[doc = "Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` using strict RFC 3986 character rules."]
+    #[inline(always)]
+    pub fn parse_target(buf: &[u8], span: Span) -> Result<ParsedTarget, SecureError> {
+        parse_target_with_browser(buf, span, false)
+    }
+    #[doc = "Convenience wrapper around [`parse_target`] for a standalone byte slice (`off = 0`)."]
+    #[inline(always)]
+    pub fn parse_target_bytes(bytes: &[u8]) -> Result<ParsedTarget, SecureError> {
+        let len = u32::try_from(bytes.len()).map_err(|_| SecureError::Parse(marbhttp_header_secure::ParseError::Invalid))?;
+        parse_target_fast(bytes, Span { off: 0, len }, bytes, false)
+    }
     crate::def_err_enum!(#[doc = "Errors returned by [`percent_decode`] and [`normalize_path`]."] pub enum PathNormError { Empty => "empty URI path", InvalidPath => "invalid URI path", InvalidPercentEncoding => "invalid percent-encoding", EmbeddedNul => "embedded NUL byte in URI path", BufferTooSmall => "output buffer too small for normalized path", PathTraversal => "URI path traversal above root", PathTooDeep => "URI path exceeds maximum normalization depth" });
     impl From<UriNormalizeError> for PathNormError {
         #[inline]
