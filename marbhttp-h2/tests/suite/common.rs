@@ -112,6 +112,36 @@ pub fn has_hdr(sc: &HeaderBlockScratch, k: &[u8], v: &[u8]) -> bool {
     sc.iter().any(|(a, b)| a == k && b == v)
 }
 
+pub fn hdr_val<'a>(sc: &'a HeaderBlockScratch, k: &[u8]) -> Option<&'a [u8]> {
+    sc.iter().find(|&(a, _)| a == k).map(|(_, b)| b)
+}
+
+pub fn has_no_hdr(sc: &HeaderBlockScratch, k: &[u8]) -> bool {
+    sc.iter().all(|(a, _)| a != k)
+}
+
+pub fn assert_scratch_eq(sc: &HeaderBlockScratch, expected: &[(&[u8], &[u8])]) {
+    assert_eq!(sc.iter().collect::<Vec<_>>(), expected);
+}
+
+pub fn dec_into(dec: &mut HpackDecoder, wire: &[u8], sc: &mut HeaderBlockScratch) {
+    dec.decode_into(wire, sc, 65_536).unwrap();
+}
+
+pub fn enc_lit_hdr(prefix: u8, name: &[u8], val: &[u8], out: &mut Vec<u8>) {
+    out.push(prefix);
+    encode_int(name.len(), 7, 0x00, out);
+    out.extend_from_slice(name);
+    encode_int(val.len(), 7, 0x00, out);
+    out.extend_from_slice(val);
+}
+
+pub fn feed_n(conn: &mut H2Connection, wire: &[u8], n: usize) {
+    for _ in 0..n {
+        conn.feed_frame(wire).unwrap();
+    }
+}
+
 pub fn iws_f(value: u32) -> Vec<u8> {
     set1(SettingId::InitialWindowSize, value)
 }
@@ -185,8 +215,16 @@ pub fn upg_ok(cfg: H2Config, raw: &[u8]) -> (H2Connection, H2RequestHead, usize)
     H2Connection::from_h2c_upgrade(cfg, raw).unwrap()
 }
 
+pub fn upg_ok_def(raw: &[u8]) -> (H2Connection, H2RequestHead, usize) {
+    upg_ok(H2Config::new(), raw)
+}
+
 pub fn upg_err(cfg: H2Config, raw: &[u8]) -> H2Error {
     H2Connection::from_h2c_upgrade(cfg, raw).unwrap_err()
+}
+
+pub fn upg_err_def(raw: &[u8]) -> H2Error {
+    upg_err(H2Config::new(), raw)
 }
 
 pub fn b64url_no_pad(input: &[u8]) -> Vec<u8> {

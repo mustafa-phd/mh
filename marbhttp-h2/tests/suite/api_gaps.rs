@@ -1,5 +1,6 @@
 use super::common::{
-    assert_sink_too_small, cli, cont_f, enc_headers, feed_capsule_collect, feed_req, get4, hm_from, pf, pp_f, prio_upd_f, req_head, resp_head, send_req_head_feed, send_req_sid, send_resp_feed, srv, upg_req, STATUS_200,
+    assert_sink_too_small, cli, cont_f, enc_headers, feed_capsule_collect, feed_req, get4, has_hdr, has_no_hdr, hm_from, pf, pp_f, prio_upd_f, req_head, resp_head, send_req_head_feed, send_req_sid, send_resp_feed, srv,
+    upg_req, STATUS_200,
 };
 use marbhttp_h2::{
     decode_base64url_no_pad_into, decode_capsule, decode_http2_settings_into, decode_int, encode_capsule, encode_int, encode_int_into, parse_frame, verify_preface, ByteSink, ErrorCode, ErrorScope, FeedError, Frame,
@@ -94,8 +95,8 @@ fn h2_capsule_aliases_seeded_scheduler_and_head_helpers() {
     let req_len = req_sink.len();
     let (stream_id, head, end_stream) = feed_req(&mut srv, &req_buf[..req_len]);
     assert_eq!((stream_id, end_stream, head.authority(srv.header_scratch())), (sid, true, Some(b"api.example.com".as_slice())));
-    let got_hdrs: Vec<_> = srv.header_scratch().iter().collect();
-    assert!(got_hdrs.contains(&(b"x-trace-id".as_slice(), b"abc-123".as_slice())) && got_hdrs.contains(&(b"accept".as_slice(), b"application/json".as_slice())) && !got_hdrs.iter().any(|(k, _)| *k == b"host"));
+    let sc = srv.header_scratch();
+    assert!(has_hdr(sc, b"x-trace-id", b"abc-123") && has_hdr(sc, b"accept", b"application/json") && has_no_hdr(sc, b"host"));
 
     let mut resp_sink = SliceSink::new(&mut resp_buf);
     let n1 = srv.send_response_head(sid, &resp_head(103, &[(b"Link", b"</app.js>; rel=preload", false)]), false, &mut resp_sink).unwrap();
@@ -105,7 +106,7 @@ fn h2_capsule_aliases_seeded_scheduler_and_head_helpers() {
     let (H2Event::InformationalResponse { head: ih, .. }, c1) = cli.feed_frame(&resp_buf[..resp_len]).unwrap() else { panic!("expected InformationalResponse") };
     let (H2Event::Response { head: rh, end_stream, .. }, c2) = cli.feed_frame(&resp_buf[c1..resp_len]).unwrap() else { panic!("expected Response") };
     assert_eq!((ih.status, rh.status, end_stream, c1 + c2), (103, 200, true, resp_len));
-    assert!(cli.header_scratch().iter().any(|(k, v)| k == b"content-type" && v == b"text/plain"));
+    assert!(has_hdr(cli.header_scratch(), b"content-type", b"text/plain"));
 }
 
 #[test]
@@ -170,7 +171,7 @@ fn typed_standard_connect_via_send_request_head() {
         (sid1, head.method(srv.header_scratch()), head.authority(srv.header_scratch()), head.scheme(srv.header_scratch()), head.path(srv.header_scratch())),
         (1, b"CONNECT".as_slice(), Some(b"proxy.example:443".as_slice()), None, None)
     );
-    assert!(!srv.header_scratch().iter().any(|(k, _)| k == b"host") && srv.header_scratch().iter().any(|(k, v)| k == b"x-proxy-tag" && v == b"tag-1"));
+    assert!(has_no_hdr(srv.header_scratch(), b"host") && has_hdr(srv.header_scratch(), b"x-proxy-tag", b"tag-1"));
 
     for (exp_sid, req, exp_auth) in [
         (3u32, req_head(b"CONNECT", b"target-ignored.example:443", &[(b"Host", b"host-auth.example:8443", false)]), b"host-auth.example:8443".as_slice()),
@@ -365,10 +366,7 @@ fn typed_header_map_trailers_sensitive_wire_encoding_and_validation() {
     assert!(n == wire.len() && header_block.contains(&0x10));
     assert_eq!(cli.feed_frame(&wire).unwrap().0, H2Event::Trailers { stream_id: sid });
     let sc = cli.header_scratch();
-    let got: Vec<_> = sc.iter().collect();
-    for pair in [(b"x-digest-algo".as_slice(), b"sha256".as_slice()), (b"x-auth-signature", b"sig-secret-999"), (b"grpc-status", b"0")] {
-        assert!(got.contains(&pair));
-    }
+    assert!(has_hdr(sc, b"x-digest-algo", b"sha256") && has_hdr(sc, b"x-auth-signature", b"sig-secret-999") && has_hdr(sc, b"grpc-status", b"0"));
     assert!(sc.is_never_indexed(sc.iter().position(|(k, _)| k == b"x-auth-signature").unwrap()));
     assert!(!sc.is_never_indexed(sc.iter().position(|(k, _)| k == b"x-digest-algo").unwrap()));
     let dyn_tbl = cli.hpack().dynamic_table();

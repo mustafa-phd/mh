@@ -1,9 +1,9 @@
 //! Consolidated connection, framing, flow-control, timer, security, and API-symmetry regression tests.
 
 use super::common::{
-    assert_sink_too_small, cli, cli_srv, collect_frames, cont_f, data_f, enc_dec_sc, enc_frame, enc_headers, enc_raw_settings, ext_connect_pair, feed_all, feed_capsule_collect, feed_err_out, get4, get5, goaway_f,
-    has_hdr, hdr_f, iws_f, open_ext_connect, open_stream, pf, ping_f, post4, post5, pp_f, req_f as req_frame, req_head, resp_head, rst_f, rt_decode, send_info_head_feed, send_req_head_feed, send_req_sid,
-    send_req_sid as send_req_feed, send_resp_feed, send_resp_head_feed, send_set1, set1, set_ack_f, set_f, srv, wu_f, STATUS_200,
+    assert_scratch_eq, assert_sink_too_small, cli, cli_srv, collect_frames, cont_f, data_f, dec_into, enc_dec_sc, enc_frame, enc_headers, enc_raw_settings, ext_connect_pair, feed_all, feed_capsule_collect, feed_err_out,
+    feed_n, feed_req, get4, get5, goaway_f, has_hdr, has_no_hdr, hdr_f, hdr_val, iws_f, open_ext_connect, open_stream, pf, ping_f, post4, post5, pp_f, req_f as req_frame, req_head, resp_head, rst_f, rt_decode,
+    send_info_head_feed, send_req_head_feed, send_req_sid as send_req_feed, send_resp_feed, send_resp_head_feed, send_set1, set1, set_ack_f, set_f, srv, wu_f, STATUS_200,
 };
 use marbhttp_h2::*;
 use marbhttp_header_secure::{SecureConfig, SecureError};
@@ -933,8 +933,8 @@ fn hpack_encoder_into_sink_and_transactional_rollback() {
     enc_sink.encode_header_with_mode_into_sink(b"x-mode", b"val", IndexingMode::WithoutIndexing, &mut slice_sink).unwrap();
     enc_sink.encode_never_indexed_into_sink(b"authorization", b"Bearer secret", &mut slice_sink).unwrap();
     let (mut dec, mut scratch) = (HpackDecoder::new(4096), HeaderBlockScratch::new());
-    dec.decode_into(slice_sink.as_slice(), &mut scratch, 65536).unwrap();
-    assert_eq!(scratch.iter().collect::<Vec<_>>(), vec![(b"x-mode".as_slice(), b"val".as_slice()), (b"authorization".as_slice(), b"Bearer secret".as_slice())]);
+    dec_into(&mut dec, slice_sink.as_slice(), &mut scratch);
+    assert_scratch_eq(&scratch, &[(b"x-mode", b"val"), (b"authorization", b"Bearer secret")]);
 
     let mut tx_enc = HpackEncoder::new(4096);
     tx_enc.set_max_table_size(2048);
@@ -949,8 +949,8 @@ fn hpack_encoder_into_sink_and_transactional_rollback() {
     tx_enc.encode_headers_with_modes_into_sink(&tx_hdrs, &mut full).unwrap();
     assert_eq!(tx_enc.dynamic_table().len(), 2);
     let (mut dec2, mut scratch2) = (HpackDecoder::new(4096), HeaderBlockScratch::new());
-    dec2.decode_into(full.as_slice(), &mut scratch2, 65536).unwrap();
-    assert_eq!(scratch2.iter().collect::<Vec<_>>(), vec![(b"x-tx-1".as_slice(), b"value-one".as_slice()), (b"x-tx-2".as_slice(), b"value-two".as_slice())]);
+    dec_into(&mut dec2, full.as_slice(), &mut scratch2);
+    assert_scratch_eq(&scratch2, &[(b"x-tx-1", b"value-one"), (b"x-tx-2", b"value-two")]);
 }
 
 #[test]
@@ -1006,12 +1006,12 @@ fn zero_alloc_transactional_outbound_rollback_and_prefix_miss_parity() {
     let bad_req: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"tx.example.com"), (b":path", b"/warm"), (b"x-ok", b"1"), (b"connection", b"keep-alive")];
     assert_eq!((cli.send_request(bad_req, true, &mut wire), wire.is_empty()), (Err(H2Error::ForbiddenHeader), true));
     assert_eq!(send_req_feed(&mut cli, &mut srv, &req2, true), 3);
-    assert_eq!(srv.header_scratch().iter().collect::<Vec<_>>(), req2);
+    assert_scratch_eq(srv.header_scratch(), &req2);
     let mut exact = [0u8; 64];
     let mut sink = SliceSink::new(&mut exact);
     assert_eq!(cli.send_request(&req2, true, &mut sink).unwrap(), 5);
-    assert!(matches!(srv.feed_frame(sink.as_slice()).unwrap().0, H2Event::RequestHeaders { stream_id: 5, end_stream: true, .. }));
-    assert_eq!(srv.header_scratch().iter().collect::<Vec<_>>(), req2);
+    assert_eq!(feed_req(&mut srv, sink.as_slice()).0, 5);
+    assert_scratch_eq(srv.header_scratch(), &req2);
 }
 
 #[test]
@@ -1191,7 +1191,7 @@ fn outbound_options_asterisk_accepted_under_strict_config() {
     cli.feed_frame(&s2c).unwrap();
 
     let sid = cli.send_request(&[(b":method", b"OPTIONS"), (b":scheme", b"https"), (b":path", b"*")], true, &mut wire).unwrap();
-    let (H2Event::RequestHeaders { stream_id, head, end_stream }, _) = srv.feed_frame(&wire).unwrap() else { panic!("expected RequestHeaders") };
+    let (stream_id, head, end_stream) = feed_req(&mut srv, &wire);
     assert_eq!((stream_id, end_stream, head.method(srv.header_scratch()), head.path(srv.header_scratch())), (sid, true, b"OPTIONS".as_slice(), Some(b"*".as_slice())));
 
     wire.clear();
@@ -1412,22 +1412,16 @@ fn data_frame_budget_default_custom_disabled_replenish_and_bdp() {
         s
     };
 
-    // 1. Default ceiling: (65_535 / 2).max(25_600) = 32_767; 1-byte non-final DATA charges 63 each
-    // 520 * 63 = 32_760 <= 32_767; 521st frame -> 32_823 > 32_767
+    // 1. Default ceiling: (65_535 / 2).max(25_600) = 32_767; 1-byte non-final DATA charges 63 each (520 * 63 <= 32_767; 521st -> exceeded)
     let (mut srv_def, mut out, one_byte) = (open_post(None, b"/flood"), Vec::new(), data_f(1, false, b"a"));
-    for _ in 0..520 {
-        srv_def.feed_frame(&one_byte).unwrap();
-    }
+    feed_n(&mut srv_def, &one_byte, 520);
     let fe = srv_def.feed_frame_into(&one_byte, &mut out).unwrap_err();
-    assert_eq!(fe.error, H2Error::DataFrameBudgetExceeded);
-    assert_eq!(collect_frames(&out), vec![Frame::GoAway { last_stream_id: 1, error_code: ErrorCode::EnhanceYourCalm, debug_data: b"too_many_data_frames" }]);
+    assert_eq!((fe.error, collect_frames(&out)), (H2Error::DataFrameBudgetExceeded, vec![Frame::GoAway { last_stream_id: 1, error_code: ErrorCode::EnhanceYourCalm, debug_data: b"too_many_data_frames" }]));
 
     // 2. Padded 1-byte non-final DATA still charges 64 - 1 = 63 (unpadded payload length)
     let mut srv_pad = open_post(Some(200), b"/pad-flood");
     let padded_1b = enc_frame(&Frame::Data { stream_id: 1, end_stream: false, data: b"x", pad_len: 100 });
-    for _ in 0..3 {
-        srv_pad.feed_frame(&padded_1b).unwrap();
-    }
+    feed_n(&mut srv_pad, &padded_1b, 3);
     assert_eq!(srv_pad.feed_frame(&padded_1b), Err(H2Error::DataFrameBudgetExceeded));
 
     // 3. Final 1-byte DATA (end_stream = true) is exempt
@@ -1443,13 +1437,9 @@ fn data_frame_budget_default_custom_disabled_replenish_and_bdp() {
 
     // 5. Replenishment via large DATA (>= 64 B), replenish_recv_window(0, ...), and send_window_update(0, ...)
     let mut srv_rep = open_post(Some(200), b"/rep");
-    for _ in 0..3 {
-        srv_rep.feed_frame(&one_byte).unwrap();
-    }
+    feed_n(&mut srv_rep, &one_byte, 3);
     srv_rep.feed_frame(&data_f(1, false, &[b'b'; 128])).unwrap();
-    for _ in 0..2 {
-        srv_rep.feed_frame(&one_byte).unwrap();
-    }
+    feed_n(&mut srv_rep, &one_byte, 2);
     srv_rep.replenish_recv_window(0, 64).unwrap();
     srv_rep.feed_frame(&one_byte).unwrap();
     wu_out.clear();
@@ -1457,19 +1447,14 @@ fn data_frame_budget_default_custom_disabled_replenish_and_bdp() {
     srv_rep.feed_frame(&one_byte).unwrap();
 
     // 6. Disabled via Some(0)
-    let mut srv_dis = open_post(Some(0), b"/dis");
-    for _ in 0..2_000 {
-        srv_dis.feed_frame(&one_byte).unwrap();
-    }
+    feed_n(&mut open_post(Some(0), b"/dis"), &one_byte, 2_000);
 
     // 7. Dynamic recomputation after set_conn_recv_window_target
     let mut srv_dyn = srv();
     wu_out.clear();
     srv_dyn.set_conn_recv_window_target(256 * 1024, &mut wu_out).unwrap();
     srv_dyn.feed_frame(&req_frame(1, b"POST", b"/dyn", false)).unwrap();
-    for _ in 0..600 {
-        srv_dyn.feed_frame(&one_byte).unwrap();
-    }
+    feed_n(&mut srv_dyn, &one_byte, 600);
 }
 
 #[test]
@@ -1606,7 +1591,7 @@ fn outbound_request_and_response_head_prefix_parity() {
     let (s1, h1, _) = send_req_head_feed(&mut cli, &mut srv, &req_head(b"GET", b"/v1/items", &[(b"host", b"ignored.example", false), (b"x-trace", b"t-1", false)]), b"https", Some(b"explicit.example"), true);
     let sc = srv.header_scratch();
     assert_eq!((h1.method(sc), h1.scheme(sc), h1.authority(sc), h1.path(sc)), (b"GET".as_slice(), Some(b"https".as_slice()), Some(b"explicit.example".as_slice()), Some(b"/v1/items".as_slice())));
-    assert!(sc.iter().all(|(k, _)| k != b"host") && sc.iter().find(|(k, _)| *k == b"x-trace") == Some((b"x-trace".as_slice(), b"t-1".as_slice())));
+    assert!(has_no_hdr(sc, b"host") && hdr_val(sc, b"x-trace") == Some(b"t-1".as_slice()));
 
     let (s3, h3, _) = send_req_head_feed(&mut cli, &mut srv, &req_head(b"POST", b"/submit", &[(b"host", b"from-host.example", false), (b"content-length", b"0", false)]), b"http", None, true);
     let sc = srv.header_scratch();
@@ -1617,7 +1602,7 @@ fn outbound_request_and_response_head_prefix_parity() {
     assert_eq!((h5.method(sc), h5.scheme(sc), h5.authority(sc), h5.path(sc)), (b"CONNECT".as_slice(), None, Some(b"tunnel.example:443".as_slice()), None));
 
     let (isid, ih) = send_info_head_feed(&mut srv, &mut cli, s1, &resp_head(103, &[(b"link", b"</style.css>; rel=preload", false)]));
-    assert_eq!((isid, ih.status, cli.header_scratch().iter().find(|(k, _)| *k == b"link")), (s1, 103, Some((b"link".as_slice(), b"</style.css>; rel=preload".as_slice()))));
+    assert_eq!((isid, ih.status, hdr_val(cli.header_scratch(), b"link")), (s1, 103, Some(b"</style.css>; rel=preload".as_slice())));
 
     let (rsid, rh, es) = send_resp_head_feed(&mut srv, &mut cli, s1, &resp_head(200, &[(b"set-cookie", b"sid=secret", true)]), true);
     assert_eq!((rsid, rh.status, es), (s1, 200, true));
@@ -1630,7 +1615,7 @@ fn outbound_request_and_response_head_prefix_parity() {
 #[test]
 fn send_response_head_rejects_1xx_with_end_stream() {
     let (mut cli, mut srv, mut wire) = (cli(), srv(), Vec::new());
-    let sid = send_req_sid(&mut cli, &mut srv, &get4(b"info.example", b"/"), true);
+    let sid = send_req_feed(&mut cli, &mut srv, &get4(b"info.example", b"/"), true);
     for status in [100u16, 102, 103] {
         assert_eq!((srv.send_response_head(sid, &resp_head(status, &[]), true, &mut wire), wire.is_empty(), srv.stream_state(sid)), (Err(H2Error::ProtocolError), true, StreamState::HalfClosedRemote));
     }
@@ -1665,7 +1650,7 @@ fn fatal_settings_and_goaway_errors_do_not_emit_duplicate_goaway() {
     assert_eq!(collect_frames(&out), vec![Frame::GoAway { last_stream_id: 0, error_code: ErrorCode::ProtocolError, debug_data: &[] }]);
 
     let (mut c_gs, mut s_gs) = cli_srv();
-    let sid = send_req_sid(&mut c_gs, &mut s_gs, &get4(b"gs.example", b"/"), true);
+    let sid = send_req_feed(&mut c_gs, &mut s_gs, &get4(b"gs.example", b"/"), true);
     s_gs.begin_graceful_shutdown(*b"gs000001", &mut Vec::new()).unwrap();
     assert_eq!(s_gs.local_goaway_last_stream_id(), Some(0x7FFF_FFFF));
     check_single_goaway(&mut s_gs, &bad_settings, sid);

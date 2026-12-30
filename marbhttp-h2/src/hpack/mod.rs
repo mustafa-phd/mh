@@ -145,6 +145,21 @@ fn eq_chunks<const N: usize>(a: &[u8], b: &[u8]) -> bool {
 }
 
 #[inline(always)]
+fn eq_64_chunks(a: &[u8], b: &[u8]) -> bool {
+    let (Some(fa), Some(fb), Some(la), Some(lb)) = (a.first_chunk::<64>(), b.first_chunk::<64>(), a.last_chunk::<64>(), b.last_chunk::<64>()) else {
+        return false;
+    };
+    let mut diff = 0u64;
+    for (ca, cb) in fa.as_chunks::<8>().0.iter().zip(fb.as_chunks::<8>().0) {
+        diff |= u64::from_ne_bytes(*ca) ^ u64::from_ne_bytes(*cb);
+    }
+    for (ca, cb) in la.as_chunks::<8>().0.iter().zip(lb.as_chunks::<8>().0) {
+        diff |= u64::from_ne_bytes(*ca) ^ u64::from_ne_bytes(*cb);
+    }
+    diff == 0
+}
+
+#[inline(always)]
 fn eq_tiny_inline(a: &[u8], b: &[u8], n: usize) -> bool {
     if n >= 8 {
         let (Some(fa), Some(fb), Some(la), Some(lb)) = (a.first_chunk::<8>(), b.first_chunk::<8>(), a.last_chunk::<8>(), b.last_chunk::<8>()) else {
@@ -162,32 +177,26 @@ fn eq_tiny_inline(a: &[u8], b: &[u8], n: usize) -> bool {
 }
 
 #[inline(always)]
-pub(super) fn eq_block_inline(a: &[u8], b: &[u8]) -> bool {
+pub(super) fn eq_same_len_block(a: &[u8], b: &[u8]) -> bool {
     let n = a.len();
-    if b.len() != n {
-        return false;
-    }
     if n >= 64 {
         if n <= 128 {
-            eq_chunks::<64>(a, b)
+            eq_64_chunks(a, b)
         } else {
             a == b
         }
-    } else if n >= 32 {
-        eq_chunks::<32>(a, b)
-    } else if n >= 16 {
+    } else if n < 16 {
+        eq_tiny_inline(a, b, n)
+    } else if n < 32 {
         eq_chunks::<16>(a, b)
     } else {
-        eq_tiny_inline(a, b, n)
+        eq_chunks::<32>(a, b)
     }
 }
 
 #[inline(always)]
-pub(super) fn eq_short_inline(a: &[u8], b: &[u8]) -> bool {
+pub(super) fn eq_same_len_short(a: &[u8], b: &[u8]) -> bool {
     let n = a.len();
-    if b.len() != n {
-        return false;
-    }
     if n <= 16 {
         eq_tiny_inline(a, b, n)
     } else if n <= 32 {

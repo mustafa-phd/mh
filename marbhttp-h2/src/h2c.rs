@@ -772,9 +772,9 @@ pub(crate) fn parse_h2c_upgrade_into_scratch<'a>(raw: &'a [u8], config: &H2Confi
     let (mut framing, mut host_pair, mut count, mut kept_bytes, mut pos) = (None::<alloc::boxed::Box<FramingState>>, None::<(Span, Span)>, 0usize, 0usize, headers_start);
     let (mut has_conn_upgrade, mut has_conn_settings, mut has_upgrade_h2c, mut http2_settings, mut priority_val, mut extra_hops) =
         (false, false, false, None::<&'a [u8]>, None::<&'a [u8]>, None::<alloc::boxed::Box<CaseInsensitiveNameSet<'a>>>);
-    let mut spilled = !scratch.begin_h2c_inline();
+    let mut inline_parts = scratch.begin_h2c_inline();
+    let mut spilled = inline_parts.is_none();
     let (mut bp, mut hi) = (0usize, 4usize);
-    let mut inline_parts = if !spilled { scratch.h2c_try_inline_parts_mut() } else { None };
     loop {
         if pos >= buf.len() {
             return Err(eof_err(truncated));

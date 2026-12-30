@@ -1,7 +1,8 @@
 //! Integration tests for opt-in RFC 9113 §8.4 HTTP/2 Server Push (`ENABLE_PUSH`, `send_push_promise`, and `H2Event::PushPromise`).
 
 use super::common::{
-    assert_sink_too_small, cli, data_f, enc_headers, exchange_iws, exchange_settings, feed_all, get4, get5, hdr_f, owned_req, pf, ping_f, post4, pp_f, prio_upd_f, send_req_sid, send_resp_feed, srv, wu_f, STATUS_200,
+    as_pairs, assert_sink_too_small, cli, data_f, enc_headers, exchange_iws, exchange_settings, feed_all, get4, get5, hdr_f, owned_req, pf, ping_f, post4, pp_f, prio_upd_f, send_req_sid, send_resp_feed, srv, wu_f,
+    STATUS_200,
 };
 use marbhttp_h2::{encode_frame, ErrorCode, Frame, H2Config, H2Connection, H2Error, H2Event, HpackEncoder, IndexingMode, Setting, SettingId, SliceSink, StreamPriority, StreamState};
 
@@ -26,7 +27,7 @@ fn send_wu_feed(from: &mut H2Connection, to: &mut H2Connection, sid: u32, inc: u
 
 fn send_big_push(srv: &mut H2Connection, sid: u32, authority: &str, path: &str, out: &mut Vec<u8>) -> (u32, usize) {
     let h = owned_req("GET", authority, path, (0..40).map(|i| (format!("x-push-pad-{i:02}"), "v".repeat(500))));
-    let refs: Vec<(&[u8], &[u8])> = h.iter().map(|(k, v)| (k.as_bytes(), v.as_bytes())).collect();
+    let refs = as_pairs(&h);
     (srv.send_push_promise(sid, &refs, out).unwrap(), refs.len())
 }
 
