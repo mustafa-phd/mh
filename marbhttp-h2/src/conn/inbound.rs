@@ -336,7 +336,7 @@ impl H2Connection {
                 None if release => Some(PendingReply::ConnWindowUpdate),
                 None => None,
             }
-        } else if error.is_connection_error() && (self.local_goaway_last_stream_id == GOAWAY_NONE || self.last_remote_stream_id < self.local_goaway_last_stream_id) {
+        } else if error.is_connection_error() && self.local_goaway_last_stream_id().is_none_or(|prev| self.last_remote_stream_id < prev) {
             let debug = match error {
                 H2Error::PingStrikeLimitExceeded => b"too_many_pings".as_slice(),
                 H2Error::DataFrameBudgetExceeded => b"too_many_data_frames".as_slice(),

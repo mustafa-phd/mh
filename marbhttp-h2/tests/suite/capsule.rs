@@ -59,7 +59,7 @@ fn capsule_rst_stream_clears_pending_eof_state_immediately() {
     srv.feed_capsule_data(sid, &d1, false, |_, _| {}).unwrap();
     assert!(srv.capsule_buffered_bytes() > 0);
 
-    let _ = send_recv_data(&mut cli, &mut srv, sid, &cap_bytes[4..], true);
+    assert_eq!(send_recv_data(&mut cli, &mut srv, sid, &cap_bytes[4..], true), &cap_bytes[4..]);
     srv.feed_frame(&rst_f(sid)).unwrap();
     assert_eq!((srv.capsule_buffered_bytes(), srv.feed_capsule_data(sid, b"", true, |_, _| {})), (0, Err(H2Error::CapsuleError)));
 }

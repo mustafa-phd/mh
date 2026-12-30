@@ -836,9 +836,9 @@ fn error_scope_graceful_goaway_and_monotonicity() {
     }
     assert!(s.is_drained());
     let mut c = H2Connection::new_client(H2Config::new().with_max_control_frames(3));
-    assert!(c.feed_frame(&goaway_f(5)).is_ok());
+    assert_eq!(c.feed_frame(&goaway_f(5)).unwrap().0, H2Event::GoAway { last_stream_id: 5, error_code: ErrorCode::NoError, debug_data: b"" });
     assert_eq!(c.feed_frame(&goaway_f(7)), Err(H2Error::ProtocolError));
-    assert!(c.feed_frame(&goaway_f(3)).is_ok());
+    assert_eq!(c.feed_frame(&goaway_f(3)).unwrap().0, H2Event::GoAway { last_stream_id: 3, error_code: ErrorCode::NoError, debug_data: b"" });
     assert_eq!(c.feed_frame(&goaway_f(1)), Err(H2Error::ControlFrameLimitExceeded));
 }
 #[test]
