@@ -765,8 +765,7 @@ fn parse_resp_cfg_inner(b: &[u8], head: &mut ResponseHead, hs: &mut [MaybeUninit
         (cfg, true),
         |h, n| h.count = n,
         |x, h| {
-            // SAFETY: `ASSUME_AVX2 = false` requires no special CPU features.
-            let (v, co, mut r, p) = match unsafe { parse_response_line_meta::<false>(x, 0) } {
+            let (v, co, mut r, p) = match parse_response_line_meta_scalar(x, 0) {
                 Ok((v, co, r, p, _, _)) => (v, co, r, p),
                 Err(Error::Invalid) if cfg.allow_multiple_spaces_in_response_status_delimiters || cfg.allow_relaxed_header_values => {
                     diagnostic::scalar_resp_line(x, cfg.allow_multiple_spaces_in_response_status_delimiters, cfg.allow_relaxed_header_values, true).map_err(diagnostic::DiagOutcome::into_err)?
@@ -1341,7 +1340,7 @@ fn parse_response_line_meta_slow(buf: &[u8], pos: usize) -> Result<(u8, u16, Spa
     Ok((v, c, r, nx, HeadMeta::new(HeadMeta::METHOD_UNKNOWN, lc & cr, 0), asc))
 }
 #[inline(always)]
-pub(crate) unsafe fn parse_response_line_meta<const ASSUME_AVX2: bool>(buf: &[u8], pos: usize) -> Result<(u8, u16, Span, usize, HeadMeta, bool), Error> {
+fn parse_response_line_meta_with(buf: &[u8], pos: usize, scan_reason: impl FnOnce(&[u8], usize) -> Option<(Span, usize, bool)>) -> Result<(u8, u16, Span, usize, HeadMeta, bool), Error> {
     if is_200_ok_17(buf, pos) {
         return Ok((1, 200, Span { off: (pos + 13) as u32, len: 2 }, pos + 17, HeadMeta::new(HeadMeta::METHOD_UNKNOWN, true, 0), true));
     }
@@ -1351,8 +1350,7 @@ pub(crate) unsafe fn parse_response_line_meta<const ASSUME_AVX2: bool>(buf: &[u8
             return match parse_status_prefix_w16(pos, lo, hi)? {
                 ResponseLinePrefix::Done(v, c, r, nx, cr) => Ok((v, c, r, nx, HeadMeta::new(HeadMeta::METHOD_UNKNOWN, cr, 0), true)),
                 ResponseLinePrefix::Reason(v, c, rs) => {
-                    // SAFETY: caller guarantees AVX2+BMI1+BMI2 when `ASSUME_AVX2` is true.
-                    let (r, nx, cr, asc) = if let Some((r, nx, cr)) = unsafe { crate::simd::scan_reason_fast_tier::<ASSUME_AVX2>(buf, rs) } {
+                    let (r, nx, cr, asc) = if let Some((r, nx, cr)) = scan_reason(buf, rs) {
                         (r, nx, cr, true)
                     } else {
                         let (r, nx, cr) = scan_reason_line(buf, rs, rs, None)?;
@@ -1364,6 +1362,17 @@ pub(crate) unsafe fn parse_response_line_meta<const ASSUME_AVX2: bool>(buf: &[u8
         }
     }
     parse_response_line_meta_slow(buf, pos)
+}
+#[inline(always)]
+pub(crate) fn parse_response_line_meta_scalar(buf: &[u8], pos: usize) -> Result<(u8, u16, Span, usize, HeadMeta, bool), Error> {
+    parse_response_line_meta_with(buf, pos, crate::simd::scan_reason_fast_baseline)
+}
+#[inline(always)]
+pub(crate) unsafe fn parse_response_line_meta<const ASSUME_AVX2: bool>(buf: &[u8], pos: usize) -> Result<(u8, u16, Span, usize, HeadMeta, bool), Error> {
+    parse_response_line_meta_with(buf, pos, |b, rs| {
+        // SAFETY: caller guarantees AVX2+BMI1+BMI2 when `ASSUME_AVX2` is true.
+        unsafe { crate::simd::scan_reason_fast_tier::<ASSUME_AVX2>(b, rs) }
+    })
 }
 #[inline(always)]
 fn prepare_secure_prefix<'a>(b: &'a [u8], cfg: &SecureConfig) -> Result<(&'a [u8], usize, usize, bool), SecureError> {

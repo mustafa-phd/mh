@@ -73,8 +73,7 @@ pub(crate) unsafe fn span_str_unchecked(b: &[u8], s: Span) -> &str {
 #[inline(always)]
 pub(crate) fn ascii_or_empty(sl: &[u8]) -> &str {
     if sl.is_ascii() {
-        // SAFETY: `sl.is_ascii()` guarantees valid UTF-8.
-        unsafe { core::str::from_utf8_unchecked(sl) }
+        core::str::from_utf8(sl).unwrap_or("")
     } else {
         ""
     }
@@ -211,12 +210,8 @@ fn parse_compat_in_place<'b, const RESTORE_ON_ERR: bool, R>(
         Err(e) => {
             if RESTORE_ON_ERR {
                 let dirty = len.min(buf.len() / 3);
-                // SAFETY: restoring valid `EMPTY_HEADER` into any prefix slots that `parse` may have overwritten with `Header` bytes.
-                unsafe {
-                    let out_ptr = base_ptr.cast::<crate::Header<'b>>();
-                    for i in 0..dirty {
-                        out_ptr.add(i).write(crate::EMPTY_HEADER);
-                    }
+                for slot in &mut dst[..dirty] {
+                    slot.write(crate::EMPTY_HEADER);
                 }
             }
             Err(e)
@@ -908,6 +903,18 @@ fn scan_reason_fast_sse2(buf: &[u8], rs: usize) -> Option<(Span, usize, bool)> {
     None
 }
 #[inline(always)]
+pub(crate) fn scan_reason_fast_baseline(buf: &[u8], rs: usize) -> Option<(Span, usize, bool)> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        scan_reason_fast_sse2(buf, rs)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (buf, rs);
+        None
+    }
+}
+#[inline(always)]
 pub(crate) unsafe fn scan_reason_fast_tier<const ASSUME_AVX2: bool>(buf: &[u8], rs: usize) -> Option<(Span, usize, bool)> {
     #[cfg(target_arch = "x86_64")]
     {
@@ -1108,8 +1115,7 @@ fn port_valid_fast(p: &[u8]) -> bool {
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn host_short_check(b: &[u8], off: usize, len: usize, bh: u32, dm: u32) -> bool {
-    // SAFETY: caller guarantees `off + len <= b.len()` and `len >= 1`; when `dm >> (len - 1) == 0`, `32 - dm.leading_zeros() < len`.
-    bh == 0 && ((dm & 1) | (dm & (dm >> 1)) | (dm >> (len - 1))) == 0 && unsafe { !(*b.as_ptr().add(off + if dm == 0 { 0 } else { 32 - dm.leading_zeros() as usize })).is_ascii_digit() }
+    bh == 0 && ((dm & 1) | (dm & (dm >> 1)) | (dm >> (len - 1))) == 0 && b.get(off + if dm == 0 { 0 } else { 32 - dm.leading_zeros() as usize }).is_some_and(|&c| !c.is_ascii_digit())
 }
 #[cold]
 #[inline(never)]
@@ -1810,8 +1816,7 @@ fn fallback_parse_response_fused(buf: &[u8], out: &mut ResponseHead, headers: &m
             }
         };
     }
-    // SAFETY: `ASSUME_AVX2 = false` requires no special CPU features.
-    let (ver, code, r, pos, meta, _) = match unsafe { crate::span::parse_response_line_meta::<false>(buf, 0) } {
+    let (ver, code, r, pos, meta, _) = match crate::span::parse_response_line_meta_scalar(buf, 0) {
         Ok(v) => v,
         Err(e) => {
             crate::span::reset_response_head(out);
@@ -3833,9 +3838,9 @@ fn extract_value_span(buf: &[u8], v0: usize, he: usize) -> (Span, usize) {
     if allow_sse2_fast() {
         let tot = buf.len();
         if tot >= 16 && he <= tot && v0 < he {
-            let ptr = buf.as_ptr();
             #[cfg(all(target_feature = "avx2", not(feature = "simd-tier-override")))]
             if tot >= 32 {
+                let ptr = buf.as_ptr();
                 // SAFETY: AVX2 is enabled at compile time, `tot >= 32`, and `v0 < he <= tot`.
                 unsafe {
                     let (cr, lf) = (_mm256_set1_epi8(13), _mm256_set1_epi8(10));
@@ -3855,15 +3860,9 @@ fn extract_value_span(buf: &[u8], v0: usize, he: usize) -> (Span, usize) {
             }
             #[cfg(not(all(target_feature = "avx2", not(feature = "simd-tier-override"))))]
             {
-                // SAFETY: `v0 < he <= tot` guarantees `ptr.add(v0)` is within `buf`.
-                let b0 = unsafe { *ptr.add(v0) };
+                let b0 = buf[v0];
                 let vs = v0 + usize::from(b0 == b' ');
-                let vs_non_ws = if vs < he {
-                    // SAFETY: `vs < he <= tot` guarantees `ptr.add(vs)` is within `buf`.
-                    unsafe { *ptr.add(vs) > b' ' }
-                } else {
-                    false
-                };
+                let vs_non_ws = vs < he && buf[vs] > b' ';
                 if vs_non_ws {
                     // SAFETY: SSE2 is baseline on x86_64 and `tot >= 16`.
                     let m = unsafe {
@@ -3881,12 +3880,8 @@ fn extract_value_span(buf: &[u8], v0: usize, he: usize) -> (Span, usize) {
                     };
                     if m != 0 {
                         let le = (vs + m.trailing_zeros() as usize).min(he);
-                        if le > vs {
-                            // SAFETY: `vs < le <= he <= tot` guarantees `ptr.add(le - 1)` is within `buf`.
-                            let last = unsafe { *ptr.add(le - 1) };
-                            if last > b' ' {
-                                return (Span { off: vs as u32, len: (le - vs) as u32 }, le);
-                            }
+                        if le > vs && buf[le - 1] > b' ' {
+                            return (Span { off: vs as u32, len: (le - vs) as u32 }, le);
                         }
                     }
                 }

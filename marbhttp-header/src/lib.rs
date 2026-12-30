@@ -295,9 +295,7 @@ pub(crate) use def_token_list_iter;
 #[inline]
 pub(crate) fn display_raw_token_list(raw: &[u8], f: &mut fmt::Formatter<'_>) -> fmt::Result {
     if is_canonical_delimited::<b',', false>(raw) {
-        // SAFETY: `raw` was validated as ASCII tokens and `", "` separators.
-        let s = unsafe { simd::ascii_str_unchecked(raw) };
-        return f.write_str(s);
+        return f.write_str(core::str::from_utf8(raw).map_err(|_| fmt::Error)?);
     }
     display_token_list(TokenListIter::new(raw), f)
 }
@@ -307,8 +305,7 @@ pub(crate) fn display_token_list(iter: TokenListIter<'_>, f: &mut fmt::Formatter
         if idx > 0 {
             f.write_str(", ")?;
         }
-        // SAFETY: `TokenListIter` yields only slices scanned by `scan_token_end`, whose bytes are all 7-bit ASCII `TOKEN_MAP` bytes.
-        f.write_str(unsafe { simd::ascii_str_unchecked(tok) })?;
+        f.write_str(core::str::from_utf8(tok).map_err(|_| fmt::Error)?)?;
     }
     Ok(())
 }
@@ -547,7 +544,7 @@ macro_rules! def_strict_msg {
                         let mut $fh = <$Head>::default(); match $disp::<RESTORE_ON_ERR>($fb, &mut $fh, out) { Ok((pos, $fa)) => { let $fs = self; $fast; return Ok(Status::Complete((pos, $fh.count))); }
                             Err(span::Error::Incomplete) => { $(self.$f = None;)* return Ok(Status::Partial); } Err(_) => {} } } self.parse_core_slow($fb, $fc, out) }
                 #[inline(always)] fn parse_cfg(&mut self, buf: &'b [u8], cfg: &span::SpanConfig) -> Result<usize> { let o = core::mem::take(&mut self.headers); match self.parse_core::<true>(buf, cfg, simd::slice_as_uninit_mut(o)) {
-                        // SAFETY: `parse_core` guarantees `c <= o.len()`.
+                        // SAFETY: `parse_core` guarantees `c <= o.len()` (modeled by `HeaderScalar.antt::prefix_init_in_bounds`).
                         Ok(Status::Complete((pos, c))) => { self.headers = unsafe { o.get_unchecked_mut(..c) }; Ok(Status::Complete(pos)) } r => { self.headers = o; r.map(|_| Status::Partial) } } }
                 #[inline] fn parse_uninit_cfg(&mut self, buf: &'b [u8], cfg: &span::SpanConfig, h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> { match self.parse_core::<false>(buf, cfg, h)? {
                         // SAFETY: `c <= h.len()` elements were initialized by `parse_core`.
@@ -689,7 +686,7 @@ pub mod range {
         crate::impl_dyn_encode!("Encodes this `If-Range` value into `out` without allocation.", by_ref);
     }
     crate::impl_typed_header!(IfRange<'a>, RangeError, IfRange);
-    pub(crate) use marbhttp_header_secure::_swar::{write_u64_slice as write_u64_dec, write_u64_uninit as write_u64_dec_uninit};
+    pub(crate) use marbhttp_header_secure::_swar::write_u64_slice as write_u64_dec;
     #[inline(never)]
     fn write_u64_dec_sink_dyn(v: u64, out: &mut dyn crate::ByteSink) -> Result<usize, crate::SinkOverflow> {
         let b = out.len();
@@ -1038,20 +1035,14 @@ pub mod cond {
         pub fn format_into(self, buf: &mut [u8]) -> Option<&str> {
             let mut sink = crate::SliceSink::new(buf);
             self.encode(&mut sink).ok()?;
-            // SAFETY: `encode` writes only ASCII digits or canonical IMF-fixdate bytes.
-            Some(unsafe { crate::simd::ascii_str_unchecked(sink.into_written()) })
+            core::str::from_utf8(sink.into_written()).ok()
         }
     }
     crate::impl_typed_header!(RetryAfter, CondError, RetryAfter, copy);
     impl fmt::Display for RetryAfter {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             match *self {
-                Self::DelaySeconds(s) => {
-                    let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); 20];
-                    let n = crate::range::write_u64_dec_uninit(s, &mut buf).ok_or(fmt::Error)?;
-                    // SAFETY: `write_u64_dec_uninit` initialized `buf[..n]` with ASCII digits `'0'..='9'`.
-                    f.write_str(unsafe { crate::simd::ascii_str_unchecked(crate::simd::assume_init_slice(&buf, n)) })
-                }
+                Self::DelaySeconds(s) => fmt::Display::fmt(&s, f),
                 Self::Date(d) => d.fmt(f),
             }
         }
@@ -1490,8 +1481,7 @@ pub mod cond {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             let mut buf = [0u8; 320];
             let n = self.format_into(&mut buf).ok_or(fmt::Error)?;
-            // SAFETY: `format_into` writes only static ASCII directive tokens, `", "`, and ASCII decimal digits.
-            f.write_str(unsafe { crate::simd::ascii_str_unchecked(&buf[..n]) })
+            f.write_str(core::str::from_utf8(&buf[..n]).map_err(|_| fmt::Error)?)
         }
     }
     #[cold]
@@ -2001,8 +1991,7 @@ pub mod uri {
     #[inline]
     pub fn encode_query_pairs_slice<'a>(pairs: &[(&[u8], &[u8])], dst: &'a mut [u8]) -> Result<&'a str, QueryBuildError> {
         let n = encode_query_pairs(pairs, &mut SliceSink::new(dst))?;
-        // SAFETY: `percent_encode` with `EncodeSet::Unreserved`, `'='`, and `'&'` emits strictly 7-bit ASCII.
-        Ok(unsafe { crate::simd::ascii_str_unchecked(&dst[..n]) })
+        Ok(core::str::from_utf8(&dst[..n]).unwrap_or(""))
     }
 
     /// Encodes a slice of `(key, value)` query pairs into a newly allocated `String`.
@@ -2011,7 +2000,6 @@ pub mod uri {
     pub fn encode_query_pairs_string(pairs: &[(&[u8], &[u8])]) -> Result<alloc::string::String, QueryBuildError> {
         let mut buf = alloc::vec::Vec::new();
         encode_query_pairs(pairs, &mut buf)?;
-        // SAFETY: `encode_query_pairs` emits strictly 7-bit ASCII bytes.
-        Ok(unsafe { alloc::string::String::from_utf8_unchecked(buf) })
+        Ok(alloc::string::String::from_utf8(buf).unwrap_or_default())
     }
 }
