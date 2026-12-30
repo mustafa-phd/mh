@@ -369,19 +369,18 @@ pub mod _swar {
     #[doc = "Finds the first occurrence of `needle` in `s` using 8-byte SWAR scanning."]
     #[inline(always)]
     pub fn find_byte_swar(s: &[u8], needle: u8) -> Option<usize> {
-        let mut i = 0usize;
-        while i + 8 <= s.len() {
-            let m = word_has_mask(read_le_u64(s, i), needle);
+        let (chunks, tail) = s.as_chunks::<8>();
+        for (ci, &chunk) in chunks.iter().enumerate() {
+            let m = word_has_mask(u64::from_le_bytes(chunk), needle);
             if m != 0 {
-                return Some(i + (m.trailing_zeros() >> 3) as usize);
+                return Some((ci << 3) + (m.trailing_zeros() >> 3) as usize);
             }
-            i += 8;
         }
-        while i < s.len() {
-            if s[i] == needle {
-                return Some(i);
+        let base = chunks.len() << 3;
+        for (ti, &b) in tail.iter().enumerate() {
+            if b == needle {
+                return Some(base + ti);
             }
-            i += 1;
         }
         None
     }
@@ -397,20 +396,21 @@ pub mod _swar {
     }
     #[doc = "Finds the first `'\\r'` or `'\\n'` byte in `s` at or after `start` using 8-byte SWAR scanning."]
     #[inline(always)]
-    pub fn find_eol_swar(s: &[u8], mut i: usize) -> Option<usize> {
-        while i + 8 <= s.len() {
-            let w = read_le_u64(s, i);
+    pub fn find_eol_swar(s: &[u8], start: usize) -> Option<usize> {
+        let rem = s.get(start..)?;
+        let (chunks, tail) = rem.as_chunks::<8>();
+        for (ci, &chunk) in chunks.iter().enumerate() {
+            let w = u64::from_le_bytes(chunk);
             let m = word_has_mask(w, b'\r') | word_has_mask(w, b'\n');
             if m != 0 {
-                return Some(i + (m.trailing_zeros() >> 3) as usize);
+                return Some(start + (ci << 3) + (m.trailing_zeros() >> 3) as usize);
             }
-            i += 8;
         }
-        while i < s.len() {
-            if s[i] == b'\r' || s[i] == b'\n' {
-                return Some(i);
+        let base = start + (chunks.len() << 3);
+        for (ti, &b) in tail.iter().enumerate() {
+            if b == b'\r' || b == b'\n' {
+                return Some(base + ti);
             }
-            i += 1;
         }
         None
     }
