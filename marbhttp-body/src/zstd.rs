@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 
 use marbhttp_header_secure::bail_if;
 
-use super::{CodecError as CE, CodecProgress, StreamCodec, DEFAULT_MAX_ZSTD_WINDOW_BYTES};
+use super::{drain_vec_out, fill_fixed, hash4, le_u32, le_u64, match_len_u64, slide_lz77_window, CodecError as CE, CodecProgress, LsbBitWriter, RingWindow, StreamCodec, DEFAULT_MAX_ZSTD_WINDOW_BYTES};
 
 const ZSTD_MAGIC: u32 = 0xFD2F_B528;
 const SKIPPABLE_MAGIC_MASK: u32 = 0xFFFF_FFF0;
@@ -42,16 +42,6 @@ const fn xxh64_round(acc: u64, input: u64) -> u64 {
 #[inline(always)]
 const fn xxh64_merge_round(acc: u64, val: u64) -> u64 {
     (acc ^ xxh64_round(0, val)).wrapping_mul(PRIME64_1).wrapping_add(PRIME64_4)
-}
-
-#[inline(always)]
-const fn le_u32(b: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
-}
-
-#[inline(always)]
-const fn le_u64(b: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3], b[off + 4], b[off + 5], b[off + 6], b[off + 7]])
 }
 
 #[inline]
@@ -267,128 +257,6 @@ impl XxHash64 {
     fn digest_u32(&self) -> u32 {
         let h = if self.total_len >= 32 { Self::finalize_acc(self.v) } else { PRIME64_5 };
         Self::finalize_tail(h.wrapping_add(self.total_len), &self.mem[..self.mem_len])
-    }
-}
-
-/// Bounded circular history window that grows lazily up to `cap`.
-#[derive(Clone, Debug)]
-struct RingWindow {
-    buf: Vec<u8>,
-    cap: usize,
-    head: usize,
-    total_written: u64,
-}
-
-impl RingWindow {
-    #[inline]
-    const fn new() -> Self {
-        Self { buf: Vec::new(), cap: 0, head: 0, total_written: 0 }
-    }
-
-    #[inline]
-    fn reset_frame(&mut self, cap: usize) {
-        self.buf.clear();
-        self.cap = cap;
-        self.head = 0;
-        self.total_written = 0;
-    }
-
-    fn push_inner(&mut self, len: usize, src: RingSrc<'_>) {
-        if len == 0 {
-            return;
-        }
-        self.total_written = self.total_written.saturating_add(len as u64);
-        let cap = self.cap;
-        if cap == 0 {
-            return;
-        }
-        if len >= cap {
-            let start = len - cap;
-            if self.buf.len() < cap {
-                self.buf.clear();
-                src.extend_into(&mut self.buf, start, cap);
-            } else {
-                src.write_into(&mut self.buf[..cap], start);
-            }
-            self.head = 0;
-            return;
-        }
-        if self.buf.len() < cap {
-            let room = cap - self.buf.len();
-            if len <= room {
-                src.extend_into(&mut self.buf, 0, len);
-                self.head = if self.buf.len() == cap { 0 } else { self.buf.len() };
-                return;
-            }
-            src.extend_into(&mut self.buf, 0, room);
-            let rest = len - room;
-            src.write_into(&mut self.buf[..rest], room);
-            self.head = rest;
-            return;
-        }
-        let first = (cap - self.head).min(len);
-        src.write_into(&mut self.buf[self.head..self.head + first], 0);
-        let rem = len - first;
-        if rem > 0 {
-            src.write_into(&mut self.buf[..rem], first);
-            self.head = rem;
-        } else {
-            self.head += first;
-            if self.head == cap {
-                self.head = 0;
-            }
-        }
-    }
-
-    #[inline]
-    fn push_slice(&mut self, data: &[u8]) {
-        self.push_inner(data.len(), RingSrc::Slice(data));
-    }
-
-    #[inline]
-    fn push_repeated(&mut self, byte: u8, count: usize) {
-        self.push_inner(count, RingSrc::Repeat(byte));
-    }
-
-    /// Copies `dst.len()` bytes starting `offset` bytes back in the history window into `dst`
-    /// without mutating the ring (`dst.len() <= offset` required).
-    #[inline]
-    fn copy_from_history(&self, offset: usize, dst: &mut [u8]) {
-        let len = dst.len();
-        if len == 0 {
-            return;
-        }
-        let buf_len = self.buf.len();
-        let src_idx = if self.head >= offset { self.head - offset } else { buf_len + self.head - offset };
-        let first = (buf_len - src_idx).min(len);
-        dst[..first].copy_from_slice(&self.buf[src_idx..src_idx + first]);
-        if first < len {
-            dst[first..].copy_from_slice(&self.buf[..len - first]);
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum RingSrc<'a> {
-    Slice(&'a [u8]),
-    Repeat(u8),
-}
-
-impl RingSrc<'_> {
-    #[inline(always)]
-    fn extend_into(self, buf: &mut Vec<u8>, off: usize, count: usize) {
-        match self {
-            Self::Slice(data) => buf.extend_from_slice(&data[off..off + count]),
-            Self::Repeat(byte) => buf.resize(buf.len() + count, byte),
-        }
-    }
-
-    #[inline(always)]
-    fn write_into(self, dst: &mut [u8], off: usize) {
-        match self {
-            Self::Slice(data) => dst.copy_from_slice(&data[off..off + dst.len()]),
-            Self::Repeat(byte) => dst.fill(byte),
-        }
     }
 }
 
@@ -1121,7 +989,7 @@ impl ZstdInner {
         }
         (self.hdr_len, self.hdr_need, self.fhd, self.has_checksum, self.fcs, self.frame_window_size, self.max_block_size, self.frame_produced, self.last_block, self.block_rem, self.rle_byte) =
             (0, 0, 0, false, None, 0, MAX_BLOCK_SIZE, 0, false, 0, 0);
-        self.ring.reset_frame(0);
+        self.ring.reset(0);
         self.hasher.reset();
         self.block_buf.clear();
         self.lit_source = LiteralSource::Decoded { len: 0 };
@@ -1141,15 +1009,7 @@ impl ZstdInner {
 
     #[inline(always)]
     fn fill_hdr(&mut self, need: usize, input: &[u8], in_pos: &mut usize) -> bool {
-        let have = usize::from(self.hdr_len);
-        if have >= need {
-            return true;
-        }
-        let take = (need - have).min(input.len() - *in_pos);
-        self.hdr_buf[have..have + take].copy_from_slice(&input[*in_pos..*in_pos + take]);
-        *in_pos += take;
-        self.hdr_len = (have + take) as u8;
-        usize::from(self.hdr_len) == need
+        fill_fixed(&mut self.hdr_buf, &mut self.hdr_len, need, input, in_pos)
     }
 
     #[inline(always)]
@@ -1977,30 +1837,50 @@ const ENC_WINDOW_DESCRIPTOR: u8 = 7 << 3; // 1 << (10 + 7) = 128 KiB
 const ENC_NO_POS: u32 = u32::MAX;
 
 #[derive(Clone, Copy)]
-struct FseEncTable<const SYMS: usize, const SIZE: usize> {
-    states: [u8; SIZE],
-    sym_start: [u8; SYMS],
-    sym_len: [u8; SYMS],
+struct FseSymEnc {
+    base_offset: u8,
+    p: u8,
+    split: u8,
+    nb_lo: u8,
+    nb_hi: u8,
 }
 
-const fn build_fse_enc<const SYMS: usize, const SIZE: usize>(dec: &[FseEntry; SIZE]) -> FseEncTable<SYMS, SIZE> {
+const EMPTY_FSE_SYM_ENC: FseSymEnc = FseSymEnc { base_offset: 0, p: 0, split: 0, nb_lo: 0, nb_hi: 0 };
+
+#[derive(Clone, Copy)]
+struct FseEncTable<const SYMS: usize, const SIZE: usize> {
+    states: [u8; SIZE],
+    syms: [FseSymEnc; SYMS],
+}
+
+const fn build_fse_enc<const SYMS: usize, const SIZE: usize>(accuracy_log: u8, dec: &[FseEntry; SIZE]) -> FseEncTable<SYMS, SIZE> {
     let mut counts = [0u8; SYMS];
     let mut i = 0usize;
     while i < SIZE {
         counts[dec[i].symbol as usize] += 1;
         i += 1;
     }
-    let mut sym_start = [0u8; SYMS];
-    let mut sym_len = [0u8; SYMS];
+    let mut syms = [EMPTY_FSE_SYM_ENC; SYMS];
+    let mut cursor = [0u8; SYMS];
     let mut off = 0u8;
     let mut s = 0usize;
     while s < SYMS {
-        sym_start[s] = off;
-        sym_len[s] = counts[s];
+        let p = counts[s] as usize;
+        cursor[s] = off;
+        if p > 0 {
+            let hb = (usize::BITS - 1 - p.leading_zeros()) as u8;
+            let nb_hi = accuracy_log - hb;
+            let (nb_lo, split) = if p == (1usize << hb) {
+                (nb_hi, 0u8)
+            } else {
+                let lo = nb_hi - 1;
+                (lo, (((2 * p) - (1usize << (hb + 1))) << lo) as u8)
+            };
+            syms[s] = FseSymEnc { base_offset: off, p: p as u8, split, nb_lo, nb_hi };
+        }
         off = off.wrapping_add(counts[s]);
         s += 1;
     }
-    let mut cursor = sym_start;
     let mut states = [0u8; SIZE];
     let mut st = 0usize;
     while st < SIZE {
@@ -2010,57 +1890,97 @@ const fn build_fse_enc<const SYMS: usize, const SIZE: usize>(dec: &[FseEntry; SI
         cursor[sym] += 1;
         st += 1;
     }
-    FseEncTable { states, sym_start, sym_len }
+    // Compile-time proof that O(1) FSE encoding is bit-exact with `dec` for every (sym, cur_state).
+    let mut vs = 0usize;
+    while vs < SYMS {
+        let meta = syms[vs];
+        if meta.p > 0 {
+            let mut cs = 0usize;
+            while cs < SIZE {
+                let nb = if cs < (meta.split as usize) { meta.nb_lo } else { meta.nb_hi };
+                let bits = cs & ((1usize << nb) - 1);
+                let next_st = (cs + SIZE) >> nb;
+                let prev = states[(meta.base_offset as usize) + (next_st - (meta.p as usize))] as usize;
+                let e = dec[prev];
+                assert!(e.symbol as usize == vs);
+                assert!(e.num_bits == nb);
+                assert!((e.baseline as usize) + bits == cs);
+                cs += 1;
+            }
+        }
+        vs += 1;
+    }
+    FseEncTable { states, syms }
 }
 
-static PREDEF_LL_ENC: FseEncTable<36, 64> = build_fse_enc::<36, 64>(&PREDEF_LL_TABLE);
-static PREDEF_OF_ENC: FseEncTable<29, 32> = build_fse_enc::<29, 32>(&PREDEF_OF_TABLE);
-static PREDEF_ML_ENC: FseEncTable<53, 64> = build_fse_enc::<53, 64>(&PREDEF_ML_TABLE);
+static PREDEF_LL_ENC: FseEncTable<36, 64> = build_fse_enc::<36, 64>(6, &PREDEF_LL_TABLE);
+static PREDEF_OF_ENC: FseEncTable<29, 32> = build_fse_enc::<29, 32>(5, &PREDEF_OF_TABLE);
+static PREDEF_ML_ENC: FseEncTable<53, 64> = build_fse_enc::<53, 64>(6, &PREDEF_ML_TABLE);
 
 #[inline(always)]
 fn fse_init_state<const SYMS: usize, const SIZE: usize>(enc: &FseEncTable<SYMS, SIZE>, sym: u8) -> usize {
-    usize::from(enc.states[usize::from(enc.sym_start[usize::from(sym)])])
+    usize::from(enc.states[usize::from(enc.syms[usize::from(sym)].base_offset)])
 }
 
 #[inline(always)]
-fn fse_prev_state<const SYMS: usize, const SIZE: usize>(enc: &FseEncTable<SYMS, SIZE>, dec: &[FseEntry; SIZE], sym: u8, cur_state: usize) -> (usize, u32, u8) {
-    let start = usize::from(enc.sym_start[usize::from(sym)]);
-    let len = usize::from(enc.sym_len[usize::from(sym)]);
-    let mut i = 0usize;
-    while i < len {
-        let st = usize::from(enc.states[start + i]);
-        let e = dec[st];
-        let base = usize::from(e.baseline);
-        let span = 1usize << e.num_bits;
-        if cur_state >= base && cur_state < base + span {
-            return (st, (cur_state - base) as u32, e.num_bits);
-        }
-        i += 1;
-    }
-    (usize::from(enc.states[start]), 0, 0)
+fn fse_prev_state<const SYMS: usize, const SIZE: usize>(enc: &FseEncTable<SYMS, SIZE>, sym: u8, cur_state: usize) -> (usize, u32, u8) {
+    let meta = enc.syms[usize::from(sym)];
+    let nb = if cur_state < usize::from(meta.split) { meta.nb_lo } else { meta.nb_hi };
+    let bits = (cur_state as u32) & ((1u32 << nb) - 1);
+    let next_st = (cur_state + SIZE) >> nb;
+    let prev = usize::from(enc.states[usize::from(meta.base_offset) + (next_st - usize::from(meta.p))]);
+    (prev, bits, nb)
 }
+
+static LL_SMALL_CODE: [u8; 64] = {
+    let mut lut = [0u8; 64];
+    let mut v = 0usize;
+    while v < 64 {
+        let mut c = 0usize;
+        while c + 1 < 36 && (LL_BASE[c + 1] as usize) <= v {
+            c += 1;
+        }
+        lut[v] = c as u8;
+        v += 1;
+    }
+    lut
+};
+
+static ML_SMALL_CODE: [u8; 128] = {
+    let mut lut = [0u8; 128];
+    let mut v = 0usize;
+    while v < 128 {
+        let ml = v + 3;
+        let mut c = 0usize;
+        while c + 1 < 53 && (ML_BASE[c + 1] as usize) <= ml {
+            c += 1;
+        }
+        lut[v] = c as u8;
+        v += 1;
+    }
+    lut
+};
 
 #[inline(always)]
 fn encode_ll(ll: usize) -> (u8, u32, u8) {
-    if ll < 16 {
-        return (ll as u8, 0, 0);
-    }
-    let mut code = 16usize;
-    while code + 1 < LL_BASE.len() && (LL_BASE[code + 1] as usize) <= ll {
-        code += 1;
-    }
+    let code = if ll < 64 {
+        usize::from(LL_SMALL_CODE[ll])
+    } else {
+        let log2 = (usize::BITS - 1 - ll.leading_zeros()) as usize;
+        (19 + log2).min(35)
+    };
     (code as u8, (ll - LL_BASE[code] as usize) as u32, LL_BITS[code])
 }
 
 #[inline(always)]
 fn encode_ml(ml: usize) -> (u8, u32, u8) {
-    if ml <= 34 {
-        return ((ml - 3) as u8, 0, 0);
-    }
-    let mut code = 32usize;
-    while code + 1 < ML_BASE.len() && (ML_BASE[code + 1] as usize) <= ml {
-        code += 1;
-    }
+    let adj = ml - 3;
+    let code = if adj < 128 {
+        usize::from(ML_SMALL_CODE[adj])
+    } else {
+        let log2 = (usize::BITS - 1 - adj.leading_zeros()) as usize;
+        (36 + log2).min(52)
+    };
     (code as u8, (ml - ML_BASE[code] as usize) as u32, ML_BITS[code])
 }
 
@@ -2073,44 +1993,7 @@ fn encode_of(offset_val: u32) -> (u8, u32, u8) {
 
 #[inline(always)]
 fn zstd_hash4(buf: &[u8], pos: usize) -> usize {
-    let v = le_u32(buf, pos);
-    (v.wrapping_mul(0x9E37_79B1) >> ENC_HASH_SHIFT) as usize
-}
-
-struct FwdBitWriter<'a> {
-    out: &'a mut Vec<u8>,
-    bit_buf: u64,
-    bit_len: u8,
-}
-
-impl<'a> FwdBitWriter<'a> {
-    #[inline(always)]
-    fn new(out: &'a mut Vec<u8>) -> Self {
-        Self { out, bit_buf: 0, bit_len: 0 }
-    }
-
-    #[inline(always)]
-    fn put_bits(&mut self, val: u32, nbits: u8) {
-        if nbits == 0 {
-            return;
-        }
-        let mask = if nbits >= 32 { u64::from(u32::MAX) } else { (1u64 << nbits) - 1 };
-        self.bit_buf |= (u64::from(val) & mask) << self.bit_len;
-        self.bit_len += nbits;
-        while self.bit_len >= 8 {
-            self.out.push((self.bit_buf & 0xFF) as u8);
-            self.bit_buf >>= 8;
-            self.bit_len -= 8;
-        }
-    }
-
-    #[inline(always)]
-    fn finish_with_sentinel(mut self) {
-        self.put_bits(1, 1);
-        if self.bit_len > 0 {
-            self.out.push((self.bit_buf & 0xFF) as u8);
-        }
-    }
+    hash4(buf, pos, ENC_HASH_SHIFT)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2278,12 +2161,8 @@ impl ZstdEncInner {
             if r0 > 0 && pos >= r0 && r0 <= ENC_WINDOW_SIZE {
                 let rp = pos - r0;
                 if win[rp] == win[pos] && win[rp + 1] == win[pos + 1] && win[rp + 2] == win[pos + 2] {
-                    let mut mlen = 3usize;
                     let max_m = (end - pos).min(131_074);
-                    while mlen < max_m && win[rp + mlen] == win[pos + mlen] {
-                        mlen += 1;
-                    }
-                    best_len = mlen;
+                    best_len = match_len_u64(win, rp, pos, 3, max_m);
                     best_dist = r0;
                 }
             }
@@ -2297,14 +2176,8 @@ impl ZstdEncInner {
                         break;
                     }
                     if le_u32(win, c) == le_u32(win, pos) {
-                        let mut mlen = 4usize;
                         let max_m = (end - pos).min(131_074);
-                        while mlen + 8 <= max_m && le_u64(win, c + mlen) == le_u64(win, pos + mlen) {
-                            mlen += 8;
-                        }
-                        while mlen < max_m && win[c + mlen] == win[pos + mlen] {
-                            mlen += 1;
-                        }
+                        let mlen = match_len_u64(win, c, pos, 4, max_m);
                         if mlen > best_len {
                             best_len = mlen;
                             best_dist = pos - c;
@@ -2408,7 +2281,7 @@ impl ZstdEncInner {
         self.comp_tmp.push(0x00);
 
         // 3. Sequences bitstream (written forward in reverse sequence order for RevBitReader)
-        let mut bw = FwdBitWriter::new(&mut self.comp_tmp);
+        let mut bw = LsbBitWriter::new(&mut self.comp_tmp);
         let last = self.seqs[n_seq - 1];
         let (ll_c, ll_ex, ll_nb) = encode_ll(last.ll as usize);
         let (ml_c, ml_ex, ml_nb) = encode_ml(last.ml as usize);
@@ -2427,9 +2300,9 @@ impl ZstdEncInner {
             let (ll_c, ll_ex, ll_nb) = encode_ll(seq.ll as usize);
             let (ml_c, ml_ex, ml_nb) = encode_ml(seq.ml as usize);
             let (of_c, of_ex, of_nb) = encode_of(seq.offset_val);
-            let (next_ll, ll_bits, ll_b) = fse_prev_state(&PREDEF_LL_ENC, &PREDEF_LL_TABLE, ll_c, ll_st);
-            let (next_ml, ml_bits, ml_b) = fse_prev_state(&PREDEF_ML_ENC, &PREDEF_ML_TABLE, ml_c, ml_st);
-            let (next_of, of_bits, of_b) = fse_prev_state(&PREDEF_OF_ENC, &PREDEF_OF_TABLE, of_c, of_st);
+            let (next_ll, ll_bits, ll_b) = fse_prev_state(&PREDEF_LL_ENC, ll_c, ll_st);
+            let (next_ml, ml_bits, ml_b) = fse_prev_state(&PREDEF_ML_ENC, ml_c, ml_st);
+            let (next_of, of_bits, of_b) = fse_prev_state(&PREDEF_OF_ENC, of_c, of_st);
             (ll_st, ml_st, of_st) = (next_ll, next_ml, next_of);
             bw.put_bits(of_bits, of_b);
             bw.put_bits(ml_bits, ml_b);
@@ -2484,37 +2357,12 @@ impl ZstdEncInner {
     }
 
     fn slide_window(&mut self) {
-        if self.window.len() >= 2 * ENC_WINDOW_SIZE {
-            let drop = ENC_WINDOW_SIZE;
-            self.window.copy_within(drop.., 0);
-            self.window.truncate(self.window.len() - drop);
-            if !self.head.is_empty() {
-                let drop_u32 = drop as u32;
-                for h in &mut self.head {
-                    *h = if *h != ENC_NO_POS && *h >= drop_u32 { *h - drop_u32 } else { ENC_NO_POS };
-                }
-                for p in &mut self.prev {
-                    *p = if *p != ENC_NO_POS && *p >= drop_u32 { *p - drop_u32 } else { ENC_NO_POS };
-                }
-            }
-        }
-        self.block_start = self.window.len();
+        slide_lz77_window(&mut self.window, &mut self.block_start, &mut self.head, &mut self.prev, ENC_WINDOW_SIZE, ENC_NO_POS);
     }
 
     #[inline]
     fn drain_out(&mut self, output: &mut [u8], out_pos: &mut usize) {
-        let avail = self.out_buf.len() - self.out_pos;
-        if avail == 0 || *out_pos >= output.len() {
-            return;
-        }
-        let take = avail.min(output.len() - *out_pos);
-        output[*out_pos..*out_pos + take].copy_from_slice(&self.out_buf[self.out_pos..self.out_pos + take]);
-        *out_pos += take;
-        self.out_pos += take;
-        if self.out_pos == self.out_buf.len() {
-            self.out_buf.clear();
-            self.out_pos = 0;
-        }
+        drain_vec_out(&mut self.out_buf, &mut self.out_pos, output, out_pos);
     }
 }
 

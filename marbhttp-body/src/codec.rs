@@ -778,14 +778,468 @@ impl GzipHeaderBuilder {
 }
 
 #[cfg(feature = "alloc")]
+#[inline(always)]
+const fn le_u32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+#[cfg(feature = "alloc")]
+#[inline(always)]
+const fn le_u64(b: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3], b[off + 4], b[off + 5], b[off + 6], b[off + 7]])
+}
+
+#[cfg(feature = "alloc")]
+#[inline(always)]
+fn hash4(buf: &[u8], pos: usize, shift: u32) -> usize {
+    (le_u32(buf, pos).wrapping_mul(0x9E37_79B1) >> shift) as usize
+}
+
+#[cfg(feature = "alloc")]
+#[inline(always)]
+fn match_len_u64(buf: &[u8], a: usize, b: usize, initial: usize, max_len: usize) -> usize {
+    let mut mlen = initial;
+    let sa = &buf[a..a + max_len];
+    let sb = &buf[b..b + max_len];
+    for (ca, cb) in sa[initial..].as_chunks::<8>().0.iter().zip(sb[initial..].as_chunks::<8>().0) {
+        let diff = u64::from_le_bytes(*ca) ^ u64::from_le_bytes(*cb);
+        if diff != 0 {
+            return mlen + (diff.trailing_zeros() >> 3) as usize;
+        }
+        mlen += 8;
+    }
+    while mlen < max_len && sa[mlen] == sb[mlen] {
+        mlen += 1;
+    }
+    mlen
+}
+
+#[cfg(feature = "alloc")]
+#[inline(always)]
+fn fill_fixed(buf: &mut [u8], buf_len: &mut u8, target: usize, input: &[u8], in_pos: &mut usize) -> bool {
+    let len = *buf_len as usize;
+    if len >= target {
+        return true;
+    }
+    let take = (target - len).min(input.len() - *in_pos);
+    buf[len..len + take].copy_from_slice(&input[*in_pos..*in_pos + take]);
+    (*buf_len, *in_pos) = ((len + take) as u8, *in_pos + take);
+    (*buf_len as usize) >= target
+}
+
+#[cfg(feature = "alloc")]
+#[inline]
+fn drain_vec_out(out_buf: &mut alloc::vec::Vec<u8>, out_pos: &mut usize, output: &mut [u8], dst_pos: &mut usize) {
+    let avail = out_buf.len() - *out_pos;
+    if avail == 0 || *dst_pos >= output.len() {
+        return;
+    }
+    let take = avail.min(output.len() - *dst_pos);
+    output[*dst_pos..*dst_pos + take].copy_from_slice(&out_buf[*out_pos..*out_pos + take]);
+    *dst_pos += take;
+    *out_pos += take;
+    if *out_pos == out_buf.len() {
+        out_buf.clear();
+        *out_pos = 0;
+    }
+}
+
+#[cfg(feature = "alloc")]
+fn slide_lz77_window(window: &mut alloc::vec::Vec<u8>, block_start: &mut usize, head: &mut [u32], prev: &mut [u32], drop_len: usize, no_pos: u32) {
+    if window.len() >= 2 * drop_len {
+        window.copy_within(drop_len.., 0);
+        window.truncate(window.len() - drop_len);
+        if !head.is_empty() {
+            let drop_u32 = drop_len as u32;
+            for h in head {
+                *h = if *h != no_pos && *h >= drop_u32 { *h - drop_u32 } else { no_pos };
+            }
+            for p in prev {
+                *p = if *p != no_pos && *p >= drop_u32 { *p - drop_u32 } else { no_pos };
+            }
+        }
+    }
+    *block_start = window.len();
+}
+
+/// Shared LSB-first bit-writer used by DEFLATE, Zstandard, and Brotli encoders.
+#[cfg(feature = "alloc")]
+struct LsbBitWriter<'a> {
+    out: &'a mut alloc::vec::Vec<u8>,
+    bit_buf: u64,
+    bit_len: u8,
+}
+
+#[cfg(feature = "alloc")]
+impl<'a> LsbBitWriter<'a> {
+    #[inline(always)]
+    fn new(out: &'a mut alloc::vec::Vec<u8>) -> Self {
+        Self { out, bit_buf: 0, bit_len: 0 }
+    }
+
+    #[inline(always)]
+    fn from_parts(out: &'a mut alloc::vec::Vec<u8>, bit_buf: u64, bit_len: u8) -> Self {
+        Self { out, bit_buf, bit_len }
+    }
+
+    /// Appends pre-masked `nbits` bits and flushes 32 bits at a time (DEFLATE hot path).
+    #[inline(always)]
+    fn put_bits_fast(&mut self, bits: u32, nbits: u8) {
+        self.bit_buf |= u64::from(bits) << self.bit_len;
+        self.bit_len += nbits;
+        if self.bit_len >= 32 {
+            self.out.extend_from_slice(&(self.bit_buf as u32).to_le_bytes());
+            self.bit_buf >>= 32;
+            self.bit_len -= 32;
+        }
+    }
+
+    /// Appends `nbits` low bits of `val` (masking any higher bits) and flushes complete bytes.
+    #[inline(always)]
+    fn put_bits(&mut self, val: u32, nbits: u8) {
+        if nbits == 0 {
+            return;
+        }
+        let mask = if nbits >= 32 { u64::from(u32::MAX) } else { (1u64 << nbits) - 1 };
+        self.bit_buf |= (u64::from(val) & mask) << self.bit_len;
+        self.bit_len += nbits;
+        while self.bit_len >= 8 {
+            self.out.push((self.bit_buf & 0xFF) as u8);
+            self.bit_buf >>= 8;
+            self.bit_len -= 8;
+        }
+    }
+
+    /// Pads any remaining partial byte with zero bits and flushes it.
+    #[inline(always)]
+    fn align_zero(&mut self) {
+        while self.bit_len >= 8 {
+            self.out.push((self.bit_buf & 0xFF) as u8);
+            self.bit_buf >>= 8;
+            self.bit_len -= 8;
+        }
+        if self.bit_len > 0 {
+            self.out.push((self.bit_buf & 0xFF) as u8);
+            self.bit_buf = 0;
+            self.bit_len = 0;
+        }
+    }
+
+    /// Writes a single `1` sentinel bit and flushes the final partial byte (RFC 8878 reverse streams).
+    #[inline(always)]
+    fn finish_with_sentinel(mut self) {
+        self.put_bits(1, 1);
+        if self.bit_len > 0 {
+            self.out.push((self.bit_buf & 0xFF) as u8);
+        }
+    }
+
+    #[inline(always)]
+    fn into_parts(self) -> (u64, u8) {
+        (self.bit_buf, self.bit_len)
+    }
+}
+
+/// Bounded circular history window shared by Zstandard and Brotli decoders.
+#[cfg(feature = "alloc")]
+#[derive(Clone, Debug)]
+struct RingWindow {
+    buf: alloc::vec::Vec<u8>,
+    cap: usize,
+    head: usize,
+    total_written: u64,
+}
+
+#[cfg(feature = "alloc")]
+#[derive(Clone, Copy)]
+enum RingSrc<'a> {
+    Slice(&'a [u8]),
+    Repeat(u8),
+}
+
+#[cfg(feature = "alloc")]
+impl RingSrc<'_> {
+    #[inline(always)]
+    fn extend_into(self, buf: &mut alloc::vec::Vec<u8>, off: usize, count: usize) {
+        match self {
+            Self::Slice(data) => buf.extend_from_slice(&data[off..off + count]),
+            Self::Repeat(byte) => buf.resize(buf.len() + count, byte),
+        }
+    }
+
+    #[inline(always)]
+    fn write_into(self, dst: &mut [u8], off: usize) {
+        match self {
+            Self::Slice(data) => dst.copy_from_slice(&data[off..off + dst.len()]),
+            Self::Repeat(byte) => dst.fill(byte),
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl RingWindow {
+    #[inline]
+    const fn new() -> Self {
+        Self { buf: alloc::vec::Vec::new(), cap: 0, head: 0, total_written: 0 }
+    }
+
+    #[inline]
+    fn reset(&mut self, cap: usize) {
+        self.buf.clear();
+        self.cap = cap;
+        self.head = 0;
+        self.total_written = 0;
+    }
+
+    #[inline(always)]
+    fn push_byte(&mut self, b: u8) {
+        self.total_written = self.total_written.saturating_add(1);
+        let cap = self.cap;
+        if cap == 0 {
+            return;
+        }
+        if self.buf.len() < cap {
+            self.buf.push(b);
+            self.head = if self.buf.len() == cap { 0 } else { self.buf.len() };
+        } else {
+            self.buf[self.head] = b;
+            self.head += 1;
+            if self.head == cap {
+                self.head = 0;
+            }
+        }
+    }
+
+    fn push_inner(&mut self, len: usize, src: RingSrc<'_>) {
+        if len == 0 {
+            return;
+        }
+        self.total_written = self.total_written.saturating_add(len as u64);
+        let cap = self.cap;
+        if cap == 0 {
+            return;
+        }
+        if len >= cap {
+            let start = len - cap;
+            if self.buf.len() < cap {
+                self.buf.clear();
+                src.extend_into(&mut self.buf, start, cap);
+            } else {
+                src.write_into(&mut self.buf[..cap], start);
+            }
+            self.head = 0;
+            return;
+        }
+        if self.buf.len() < cap {
+            let room = cap - self.buf.len();
+            if len <= room {
+                src.extend_into(&mut self.buf, 0, len);
+                self.head = if self.buf.len() == cap { 0 } else { self.buf.len() };
+                return;
+            }
+            src.extend_into(&mut self.buf, 0, room);
+            let rest = len - room;
+            src.write_into(&mut self.buf[..rest], room);
+            self.head = rest;
+            return;
+        }
+        let first = (cap - self.head).min(len);
+        src.write_into(&mut self.buf[self.head..self.head + first], 0);
+        let rem = len - first;
+        if rem > 0 {
+            src.write_into(&mut self.buf[..rem], first);
+            self.head = rem;
+        } else {
+            self.head += first;
+            if self.head == cap {
+                self.head = 0;
+            }
+        }
+    }
+
+    #[inline]
+    fn push_slice(&mut self, data: &[u8]) {
+        self.push_inner(data.len(), RingSrc::Slice(data));
+    }
+
+    #[inline]
+    fn push_repeated(&mut self, byte: u8, count: usize) {
+        self.push_inner(count, RingSrc::Repeat(byte));
+    }
+
+    #[inline(always)]
+    fn byte_at_distance(&self, dist: usize) -> u8 {
+        let len = self.buf.len();
+        let idx = if self.head >= dist { self.head - dist } else { len + self.head - dist };
+        self.buf[idx]
+    }
+
+    /// Copies `dst.len()` bytes starting `offset` bytes back in the history window into `dst`
+    /// without mutating the ring (`dst.len() <= offset` required).
+    #[inline]
+    fn copy_from_history(&self, offset: usize, dst: &mut [u8]) {
+        let len = dst.len();
+        if len == 0 {
+            return;
+        }
+        let buf_len = self.buf.len();
+        let src_idx = if self.head >= offset { self.head - offset } else { buf_len + self.head - offset };
+        let first = (buf_len - src_idx).min(len);
+        dst[..first].copy_from_slice(&self.buf[src_idx..src_idx + first]);
+        if first < len {
+            dst[first..].copy_from_slice(&self.buf[..len - first]);
+        }
+    }
+}
+
+/// Stack-allocated Moffat-Katajainen length-limited Huffman code-length builder (`N <= 1024`, `max_bits <= 15`).
+#[cfg(feature = "alloc")]
+#[inline(never)]
+fn build_huff_lengths<const N: usize>(freqs: &[u32], max_bits: u8, lens: &mut [u8]) {
+    let limit = freqs.len().min(lens.len()).min(N);
+    lens[..limit].fill(0);
+    let mut a = [0u32; N];
+    let mut n = 0usize;
+    for (s, &f) in freqs[..limit].iter().enumerate() {
+        if f > 0 {
+            a[n] = (f.min((1 << 22) - 1) << 10) | (s as u32);
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        lens[(a[0] & 0x3FF) as usize] = 1;
+        return;
+    }
+    a[..n].sort_unstable();
+    let mut sym_ids = [0u16; N];
+    for i in 0..n {
+        sym_ids[i] = (a[i] & 0x3FF) as u16;
+        a[i] >>= 10;
+    }
+    // Phase 1: build internal nodes and parent pointers in a[0..n-1].
+    let (mut leaf, mut root) = (0usize, 0usize);
+    for next in 0..(n - 1) {
+        let mut pop = || {
+            if leaf >= n || (root < next && a[root] < a[leaf]) {
+                let v = a[root];
+                a[root] = next as u32;
+                root += 1;
+                v
+            } else {
+                let v = a[leaf];
+                leaf += 1;
+                v
+            }
+        };
+        a[next] = pop().saturating_add(pop());
+    }
+    // Phase 2: convert internal-node parent pointers into node depths.
+    a[n - 2] = 0;
+    for i in (0..(n - 2)).rev() {
+        a[i] = a[a[i] as usize] + 1;
+    }
+    // Phase 3: tally leaf depths directly into bl_count and clamp to max_bits.
+    let mut bl_count = [0u16; 16];
+    let mb = usize::from(max_bits);
+    let mut kraft = 0u32;
+    let target = 1u32 << mb;
+    let (mut avail, mut depth, mut cur_root, mut leaves_left) = (1usize, 0usize, (n - 2) as isize, n);
+    while leaves_left > 0 {
+        let mut used = 0usize;
+        while cur_root >= 0 && a[cur_root as usize] as usize == depth {
+            used += 1;
+            cur_root -= 1;
+        }
+        let leaf_cnt = avail - used;
+        if leaf_cnt > 0 {
+            let cd = depth.min(mb);
+            bl_count[cd] += leaf_cnt as u16;
+            kraft += (leaf_cnt as u32) << (mb - cd);
+            leaves_left -= leaf_cnt;
+        }
+        avail = used * 2;
+        depth += 1;
+    }
+    while kraft > target {
+        let mut d = mb - 1;
+        while d > 0 && bl_count[d] == 0 {
+            d -= 1;
+        }
+        if d == 0 {
+            break;
+        }
+        bl_count[d] -= 1;
+        bl_count[d + 1] += 1;
+        kraft -= 1u32 << (mb - d - 1);
+    }
+    while kraft < target {
+        let mut moved = false;
+        let mut d = 2usize;
+        while d <= mb {
+            let gain = 1u32 << (mb - d);
+            if bl_count[d] > 0 && kraft + gain <= target {
+                bl_count[d] -= 1;
+                bl_count[d - 1] += 1;
+                kraft += gain;
+                moved = true;
+                break;
+            }
+            d += 1;
+        }
+        if !moved {
+            break;
+        }
+    }
+    let mut sym_idx = n;
+    for (d, &cnt) in bl_count.iter().enumerate().take(mb + 1).skip(1) {
+        for _ in 0..cnt {
+            if sym_idx == 0 {
+                break;
+            }
+            sym_idx -= 1;
+            lens[sym_ids[sym_idx] as usize] = d as u8;
+        }
+    }
+}
+
+/// Builds LSB-first bit-reversed canonical Huffman codes from symbol bit-lengths (`lens <= 15`).
+#[cfg(feature = "alloc")]
+fn build_canonical_codes(lens: &[u8], codes: &mut [u16]) {
+    let mut bl_count = [0u16; 16];
+    for &l in lens {
+        if l > 0 {
+            bl_count[usize::from(l)] += 1;
+        }
+    }
+    let mut next_code = [0u16; 16];
+    let mut code = 0u16;
+    for b in 1..=15 {
+        code = code.wrapping_add(bl_count[b - 1]) << 1;
+        next_code[b] = code;
+    }
+    for (i, &l) in lens.iter().enumerate() {
+        if l > 0 {
+            let c = next_code[usize::from(l)];
+            next_code[usize::from(l)] += 1;
+            codes[i] = bit_rev_u16(c, l);
+        } else {
+            codes[i] = 0;
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
 mod inflate {
     use alloc::boxed::Box;
     use alloc::vec::Vec;
     use marbhttp_header_secure::bail_if;
 
     use super::{
-        adler32_update, bit_rev_u16, check_done, crc32_update, CodecError as CE, CodecProgress, ContentEncoding, DecompressionGuard, DecompressionGuardConfig, GzipHeader, IdentityCodec, StreamCodec, CL_ORDER,
-        DEFAULT_MAX_ENCODING_DEPTH, DIST_BASE, DIST_EXTRA, FIXED_DIST_LUT, LEN_BASE, LEN_EXTRA,
+        adler32_update, bit_rev_u16, check_done, crc32_update, fill_fixed, CodecError as CE, CodecProgress, ContentEncoding, DecompressionGuard, DecompressionGuardConfig, GzipHeader, IdentityCodec, StreamCodec,
+        CL_ORDER, DEFAULT_MAX_ENCODING_DEPTH, DIST_BASE, DIST_EXTRA, FIXED_DIST_LUT, LEN_BASE, LEN_EXTRA,
     };
     use crate::body::{Body, BodyFrame};
     use crate::SizeHint;
@@ -802,15 +1256,6 @@ mod inflate {
     const SUB_FLAG: u16 = 0x8000;
     const DEFAULT_MAX_GZIP_HEADER_BYTES: u32 = 64 * 1024;
     const MAX_PENDING_IN_STALL: usize = 64 * 1024;
-
-    #[inline(always)]
-    fn fill_fixed(buf: &mut [u8], buf_len: &mut u8, target: usize, input: &[u8], in_pos: &mut usize) -> bool {
-        let len = *buf_len as usize;
-        let take = (target - len).min(input.len() - *in_pos);
-        buf[len..len + take].copy_from_slice(&input[*in_pos..*in_pos + take]);
-        (*buf_len, *in_pos) = ((len + take) as u8, *in_pos + take);
-        (*buf_len as usize) >= target
-    }
 
     #[inline(always)]
     pub(super) fn finish_step(res: Result<bool, CE>, is_eof: bool, in_pos: usize, in_len: usize, out_pos: usize, out_len: usize, latch: impl FnOnce(CE)) -> Result<CodecProgress, CE> {
@@ -2921,7 +3366,10 @@ mod deflate {
     use alloc::vec;
     use alloc::vec::Vec;
 
-    use super::{adler32_update, check_done, crc32_update, CodecError as CE, CodecProgress, ContentEncoding, IdentityCodec, StreamCodec};
+    use super::{
+        adler32_update, bit_rev_u16, build_canonical_codes, build_huff_lengths, check_done, crc32_update, hash4, le_u32, match_len_u64, CodecError as CE, CodecProgress, ContentEncoding, IdentityCodec, LsbBitWriter,
+        StreamCodec, CL_ORDER, DIST_BASE, DIST_EXTRA, FIXED_DIST_LUT, LEN_BASE, LEN_EXTRA,
+    };
 
     const WIN_SIZE: usize = 32768;
     const WIN_MASK: usize = WIN_SIZE - 1;
@@ -2935,8 +3383,6 @@ mod deflate {
     const TOK_CAP: usize = 16384;
     const HEAD_PREV_LEN: usize = HASH_SIZE + WIN_SIZE;
     const MAX_STORED_BLOCK: usize = 65535;
-
-    use super::{bit_rev_u16, CL_ORDER, DIST_BASE, DIST_EXTRA, FIXED_DIST_LUT, LEN_BASE, LEN_EXTRA};
 
     static FIXED_LITLEN: ([u16; 286], [u8; 286]) = {
         let mut codes = [0u16; 286];
@@ -2993,172 +3439,14 @@ mod deflate {
 
     #[inline(always)]
     fn hash4_bits(win: &[u8], idx: usize, shift: u32, mask: usize) -> usize {
-        let v = u32::from_le_bytes([win[idx], win[idx + 1], win[idx + 2], win[idx + 3]]);
-        ((v.wrapping_mul(0x9E37_79B1)) >> shift) as usize & mask
-    }
-
-    struct BitWriter<'a> {
-        out: &'a mut Vec<u8>,
-        bit_buf: u64,
-        bit_len: u8,
-    }
-
-    impl<'a> BitWriter<'a> {
-        #[inline(always)]
-        fn new(out: &'a mut Vec<u8>, bit_buf: u64, bit_len: u8) -> Self {
-            Self { out, bit_buf, bit_len }
-        }
-
-        #[inline(always)]
-        fn put_bits(&mut self, bits: u32, nbits: u8) {
-            self.bit_buf |= u64::from(bits) << self.bit_len;
-            self.bit_len += nbits;
-            if self.bit_len >= 32 {
-                self.out.extend_from_slice(&(self.bit_buf as u32).to_le_bytes());
-                self.bit_buf >>= 32;
-                self.bit_len -= 32;
-            }
-        }
-
-        #[inline(always)]
-        fn finish(self) -> (u64, u8) {
-            (self.bit_buf, self.bit_len)
-        }
+        hash4(win, idx, shift) & mask
     }
 
     #[inline(always)]
     fn put_bits(out: &mut Vec<u8>, bit_buf: &mut u64, bit_len: &mut u8, bits: u32, nbits: u8) {
-        *bit_buf |= u64::from(bits) << *bit_len;
-        *bit_len += nbits;
-        if *bit_len >= 32 {
-            out.extend_from_slice(&(*bit_buf as u32).to_le_bytes());
-            *bit_buf >>= 32;
-            *bit_len -= 32;
-        }
-    }
-
-    #[inline(never)]
-    fn build_huff_lengths<const N: usize>(freqs: &[u32], max_bits: u8, lens: &mut [u8]) {
-        lens.fill(0);
-        let mut a = [0u32; N];
-        let mut n = 0usize;
-        for (s, &f) in freqs.iter().enumerate() {
-            if f > 0 {
-                a[n] = (f.min((1 << 23) - 1) << 9) | (s as u32);
-                n += 1;
-            }
-        }
-        if n == 0 {
-            return;
-        }
-        if n == 1 {
-            lens[(a[0] & 0x1FF) as usize] = 1;
-            return;
-        }
-        a[..n].sort_unstable();
-        let mut sym_ids = [0u16; N];
-        for i in 0..n {
-            sym_ids[i] = (a[i] & 0x1FF) as u16;
-            a[i] >>= 9;
-        }
-        // Moffat-Katajainen in-place Huffman tree construction:
-        // Phase 1: build internal nodes and parent pointers in a[0..n-1].
-        let (mut leaf, mut root) = (0usize, 0usize);
-        for next in 0..(n - 1) {
-            let mut pop = || {
-                if leaf >= n || (root < next && a[root] < a[leaf]) {
-                    let v = a[root];
-                    a[root] = next as u32;
-                    root += 1;
-                    v
-                } else {
-                    let v = a[leaf];
-                    leaf += 1;
-                    v
-                }
-            };
-            a[next] = pop().saturating_add(pop());
-        }
-        // Phase 2: convert internal-node parent pointers into node depths.
-        a[n - 2] = 0;
-        for i in (0..(n - 2)).rev() {
-            a[i] = a[a[i] as usize] + 1;
-        }
-        // Phase 3: tally leaf depths directly into bl_count and clamp to max_bits.
-        let mut bl_count = [0u16; 16];
-        let mb = usize::from(max_bits);
-        let mut kraft = 0u32;
-        let target = 1u32 << mb;
-        let (mut avail, mut depth, mut cur_root, mut leaves_left) = (1usize, 0usize, (n - 2) as isize, n);
-        while leaves_left > 0 {
-            let mut used = 0usize;
-            while cur_root >= 0 && a[cur_root as usize] as usize == depth {
-                used += 1;
-                cur_root -= 1;
-            }
-            let leaf_cnt = avail - used;
-            if leaf_cnt > 0 {
-                let cd = depth.min(mb);
-                bl_count[cd] += leaf_cnt as u16;
-                kraft += (leaf_cnt as u32) << (mb - cd);
-                leaves_left -= leaf_cnt;
-            }
-            avail = used * 2;
-            depth += 1;
-        }
-        while kraft > target {
-            let mut d = mb - 1;
-            while d > 0 && bl_count[d] == 0 {
-                d -= 1;
-            }
-            bl_count[d] -= 1;
-            bl_count[d + 1] += 1;
-            kraft -= 1u32 << (mb - d - 1);
-        }
-        while kraft < target {
-            let mut d = 2usize;
-            while d <= mb {
-                let gain = 1u32 << (mb - d);
-                if bl_count[d] > 0 && kraft + gain <= target {
-                    bl_count[d] -= 1;
-                    bl_count[d - 1] += 1;
-                    kraft += gain;
-                    break;
-                }
-                d += 1;
-            }
-        }
-        let mut sym_idx = n;
-        for (d, &cnt) in bl_count.iter().enumerate().take(mb + 1).skip(1) {
-            for _ in 0..cnt {
-                sym_idx -= 1;
-                lens[sym_ids[sym_idx] as usize] = d as u8;
-            }
-        }
-    }
-
-    fn build_canonical_codes(lens: &[u8], codes: &mut [u16]) {
-        let mut bl_count = [0u16; 16];
-        for &l in lens {
-            if l > 0 {
-                bl_count[usize::from(l)] += 1;
-            }
-        }
-        let mut next_code = [0u16; 16];
-        let mut code = 0u16;
-        for b in 1..=15 {
-            code = (code + bl_count[b - 1]) << 1;
-            next_code[b] = code;
-        }
-        for (i, &l) in lens.iter().enumerate() {
-            if l > 0 {
-                let c = next_code[usize::from(l)];
-                next_code[usize::from(l)] += 1;
-                codes[i] = bit_rev_u16(c, l);
-            } else {
-                codes[i] = 0;
-            }
-        }
+        let mut bw = LsbBitWriter::from_parts(out, *bit_buf, *bit_len);
+        bw.put_bits_fast(bits, nbits);
+        (*bit_buf, *bit_len) = bw.into_parts();
     }
 
     fn rle_encode_lengths(lens: &[u8], out: &mut [(u8, u8); 320]) -> usize {
@@ -3354,7 +3642,7 @@ mod deflate {
         let cur_s = &buf[pos..pos + max_len];
         let min_abs = abs_pos.saturating_sub(WIN_SIZE as u32).max(win_base);
         let mut steps = p.max_chain;
-        let cur_u32 = if HASH4 { u32::from_le_bytes([cur_s[0], cur_s[1], cur_s[2], cur_s[3]]) } else { 0 };
+        let cur_u32 = if HASH4 { le_u32(cur_s, 0) } else { 0 };
         let (b0, b1, b2) = (cur_s[0], cur_s[1], cur_s[2]);
         let (mut best_len, mut best_dist) = (0usize, 0usize);
 
@@ -3366,25 +3654,12 @@ mod deflate {
             let cpos = (c_abs - win_base) as usize;
             let cand_s = &buf[cpos..cpos + max_len];
             let prefix_ok = if HASH4 {
-                (best_len < 4 || cand_s[best_len] == cur_s[best_len]) && u32::from_le_bytes([cand_s[0], cand_s[1], cand_s[2], cand_s[3]]) == cur_u32
+                (best_len < 4 || cand_s[best_len] == cur_s[best_len]) && le_u32(cand_s, 0) == cur_u32
             } else {
                 (best_len < MIN_MATCH || cand_s[best_len] == cur_s[best_len]) && cand_s[0] == b0 && cand_s[1] == b1 && cand_s[2] == b2
             };
             if prefix_ok {
-                let mut mlen = min_need;
-                for (ca, cb) in cand_s[min_need..].as_chunks::<8>().0.iter().zip(cur_s[min_need..].as_chunks::<8>().0) {
-                    let diff = u64::from_le_bytes(*ca) ^ u64::from_le_bytes(*cb);
-                    if diff != 0 {
-                        mlen += (diff.trailing_zeros() >> 3) as usize;
-                        break;
-                    }
-                    mlen += 8;
-                }
-                if mlen + 8 > max_len {
-                    while mlen < max_len && cand_s[mlen] == cur_s[mlen] {
-                        mlen += 1;
-                    }
-                }
+                let mlen = match_len_u64(buf, cpos, pos, min_need, max_len);
                 if mlen > best_len {
                     best_len = mlen;
                     best_dist = pos - cpos;
@@ -3424,15 +3699,9 @@ mod deflate {
 
     #[inline(always)]
     fn flush_bit_buf(out: &mut Vec<u8>, bit_buf: &mut u64, bit_len: &mut u8) {
-        while *bit_len >= 8 {
-            out.push(*bit_buf as u8);
-            *bit_buf >>= 8;
-            *bit_len -= 8;
-        }
-        if *bit_len > 0 {
-            out.push(*bit_buf as u8);
-            (*bit_buf, *bit_len) = (0, 0);
-        }
+        let mut bw = LsbBitWriter::from_parts(out, *bit_buf, *bit_len);
+        bw.align_zero();
+        (*bit_buf, *bit_len) = bw.into_parts();
     }
 
     #[inline]
@@ -3616,13 +3885,13 @@ mod deflate {
             }
         }
 
-        fn emit_tokens(bw: &mut BitWriter<'_>, tokens: &[u16], (lit_codes, lit_lens): (&[u16; 286], &[u8; 286]), dist_table: Option<(&[u16; 30], &[u8; 30])>) {
+        fn emit_tokens(bw: &mut LsbBitWriter<'_>, tokens: &[u16], (lit_codes, lit_lens): (&[u16; 286], &[u8; 286]), dist_table: Option<(&[u16; 30], &[u8; 30])>) {
             let mut i = 0usize;
             while i < tokens.len() {
                 let t = tokens[i];
                 if t < 256 {
                     let s = usize::from(t);
-                    bw.put_bits(u32::from(lit_codes[s]), lit_lens[s]);
+                    bw.put_bits_fast(u32::from(lit_codes[s]), lit_lens[s]);
                     i += 1;
                 } else {
                     let len = usize::from(t - 256) + MIN_MATCH;
@@ -3633,7 +3902,7 @@ mod deflate {
                     let llen = lit_lens[lsym];
                     let lextra = LEN_EXTRA[lidx];
                     let lbits = u32::from(lit_codes[lsym]) | (((len - usize::from(LEN_BASE[lidx])) as u32) << llen);
-                    bw.put_bits(lbits, llen + lextra);
+                    bw.put_bits_fast(lbits, llen + lextra);
                     let didx = dist_code_index(dist);
                     let (dcode, dlen) = match dist_table {
                         Some((dist_codes, dist_lens)) => (u32::from(dist_codes[didx]), dist_lens[didx]),
@@ -3641,10 +3910,10 @@ mod deflate {
                     };
                     let dextra = DIST_EXTRA[didx];
                     let dbits = dcode | (((dist - usize::from(DIST_BASE[didx])) as u32) << dlen);
-                    bw.put_bits(dbits, dlen + dextra);
+                    bw.put_bits_fast(dbits, dlen + dextra);
                 }
             }
-            bw.put_bits(u32::from(lit_codes[256]), lit_lens[256]);
+            bw.put_bits_fast(u32::from(lit_codes[256]), lit_lens[256]);
         }
 
         #[inline(never)]
@@ -3700,24 +3969,24 @@ mod deflate {
             build_canonical_codes(&lit_lens[..hlit], &mut lit_codes[..hlit]);
             build_canonical_codes(&dist_lens[..hdist], &mut dist_codes[..hdist]);
             build_canonical_codes(&cl_lens, &mut cl_codes);
-            let mut bw = BitWriter::new(out_buf, *bit_buf, *bit_len);
-            bw.put_bits(u32::from(is_final) | 0b100, 3);
-            bw.put_bits((hlit - 257) as u32, 5);
-            bw.put_bits((hdist - 1) as u32, 5);
-            bw.put_bits((hclen - 4) as u32, 4);
+            let mut bw = LsbBitWriter::from_parts(out_buf, *bit_buf, *bit_len);
+            bw.put_bits_fast(u32::from(is_final) | 0b100, 3);
+            bw.put_bits_fast((hlit - 257) as u32, 5);
+            bw.put_bits_fast((hdist - 1) as u32, 5);
+            bw.put_bits_fast((hclen - 4) as u32, 4);
             for &ord in &CL_ORDER[..hclen] {
-                bw.put_bits(u32::from(cl_lens[usize::from(ord)]), 3);
+                bw.put_bits_fast(u32::from(cl_lens[usize::from(ord)]), 3);
             }
             for &(sym, extra) in &rle[..rle_len] {
                 let s = usize::from(sym);
-                bw.put_bits(u32::from(cl_codes[s]), cl_lens[s]);
+                bw.put_bits_fast(u32::from(cl_codes[s]), cl_lens[s]);
                 let eb = cl_extra_bits(sym);
                 if eb > 0 {
-                    bw.put_bits(u32::from(extra), eb);
+                    bw.put_bits_fast(u32::from(extra), eb);
                 }
             }
             Self::emit_tokens(&mut bw, tokens, (&lit_codes, &lit_lens), Some((&dist_codes, &dist_lens)));
-            (*bit_buf, *bit_len) = bw.finish();
+            (*bit_buf, *bit_len) = bw.into_parts();
             true
         }
 
@@ -3747,10 +4016,10 @@ mod deflate {
                 flush_bit_buf(out_buf, bit_buf, bit_len);
                 push_stored_payload(out_buf, raw);
             } else {
-                let mut bw = BitWriter::new(out_buf, *bit_buf, *bit_len);
-                bw.put_bits(fin_bit | 0b010, 3);
+                let mut bw = LsbBitWriter::from_parts(out_buf, *bit_buf, *bit_len);
+                bw.put_bits_fast(fin_bit | 0b010, 3);
                 Self::emit_tokens(&mut bw, tokens, (&FIXED_LITLEN.0, &FIXED_LITLEN.1), None);
-                (*bit_buf, *bit_len) = bw.finish();
+                (*bit_buf, *bit_len) = bw.into_parts();
             }
         }
 

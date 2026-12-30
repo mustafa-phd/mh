@@ -320,7 +320,6 @@ pub const MAX_CUSTOM_ALLOWLIST: usize = 16;
 const ALLOWLIST_OVERFLOW: u8 = u8::MAX;
 const ALLOWLIST_SLOTS: usize = 24;
 const ALLOWLIST_EMPTY_SLOT: u8 = 0;
-const ALLOWLIST_EMPTY_SLOTS: [u8; ALLOWLIST_SLOTS] = [ALLOWLIST_EMPTY_SLOT; ALLOWLIST_SLOTS];
 const _: () = assert!(KnownHeader::COUNT <= 128);
 #[inline(always)]
 const fn known_has(mask: [u64; 2], idx: usize) -> bool {
@@ -427,11 +426,18 @@ impl<'a> TrailerAllowlist<'a> {
     #[doc = "Creates an empty allowlist initialized with an explicit hash `seed` (useful in `no_std` or deterministic environments)."]
     #[inline(always)]
     pub const fn empty_with_seed(seed: u64) -> Self {
-        Self { known_mask: [0; 2], seed: fold_allowlist_seed(seed), custom_len_mask: 0, custom_len: 0, slots: ALLOWLIST_EMPTY_SLOTS, custom: [b""; MAX_CUSTOM_ALLOWLIST] }
+        Self { known_mask: [0; 2], seed: fold_allowlist_seed(seed), custom_len_mask: 0, custom_len: 0, slots: [ALLOWLIST_EMPTY_SLOT; ALLOWLIST_SLOTS], custom: [b""; MAX_CUSTOM_ALLOWLIST] }
     }
     #[inline(always)]
     const fn overflowed() -> Self {
-        Self { known_mask: [0; 2], seed: fold_allowlist_seed(DEFAULT_ALLOWLIST_SEED), custom_len_mask: 0, custom_len: ALLOWLIST_OVERFLOW, slots: ALLOWLIST_EMPTY_SLOTS, custom: [b""; MAX_CUSTOM_ALLOWLIST] }
+        Self {
+            known_mask: [0; 2],
+            seed: fold_allowlist_seed(DEFAULT_ALLOWLIST_SEED),
+            custom_len_mask: 0,
+            custom_len: ALLOWLIST_OVERFLOW,
+            slots: [ALLOWLIST_EMPTY_SLOT; ALLOWLIST_SLOTS],
+            custom: [b""; MAX_CUSTOM_ALLOWLIST],
+        }
     }
     #[doc = "Returns `true` if construction exceeded [`MAX_CUSTOM_ALLOWLIST`] custom names (causing this allowlist to fail closed)."]
     #[inline(always)]
@@ -495,7 +501,7 @@ impl<'a> TrailerAllowlist<'a> {
                 i += 1;
             }
             self.custom_len = saved_len;
-            self.slots = ALLOWLIST_EMPTY_SLOTS;
+            self.slots.fill(ALLOWLIST_EMPTY_SLOT);
             let mut j = 0;
             while j < prev {
                 let (mut slot, want_tag) = allowlist_slot_and_tag(hash_header_ci(self.custom[j], self.seed));

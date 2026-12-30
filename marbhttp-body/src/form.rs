@@ -10,21 +10,25 @@
 //! assert_eq!(dec.step(sink.as_slice()), Ok(FormStep::Name { data: b"q", consumed: 1 }));
 //! ```
 
-use marbhttp_header_secure::{
-    _swar::{word_has_mask, HEX_UPPER},
-    bail_if,
-    binary_http::write_atomic,
-    doc_struct_enum, ByteSink, SinkOverflow, SliceSink, HEX_LUT,
+use marbhttp_header_secure::{_swar::word_has_mask, bail_if, binary_http::write_atomic, doc_struct_enum, ByteSink, SinkOverflow, SliceSink, HEX_LUT};
+
+use crate::{find_byte_simd, find_simd_32_16, find_simd_swar, HEX_UPPER_STATIC};
+
+const FORM_SAFE_LO: u64 = {
+    let (mut m, mut i) = (0u64, 0u8);
+    while i < 64 {
+        if i.is_ascii_alphanumeric() || matches!(i, b'*' | b'-' | b'.' | b'_') {
+            m |= 1u64 << i;
+        }
+        i += 1;
+    }
+    m
 };
-
-use crate::{find_byte_simd, find_simd_32_16, find_simd_swar};
-
-const FORM_SAFE_MASK: [u64; 2] = {
-    let (mut m, mut i) = ([0u64; 2], 0usize);
+const FORM_SAFE_HI: u64 = {
+    let (mut m, mut i) = (0u64, 64u8);
     while i < 128 {
-        let b = i as u8;
-        if b.is_ascii_alphanumeric() || matches!(b, b'*' | b'-' | b'.' | b'_') {
-            m[i >> 6] |= 1u64 << (i & 63);
+        if i.is_ascii_alphanumeric() || matches!(i, b'*' | b'-' | b'.' | b'_') {
+            m |= 1u64 << (i - 64);
         }
         i += 1;
     }
@@ -32,7 +36,8 @@ const FORM_SAFE_MASK: [u64; 2] = {
 };
 #[inline(always)]
 const fn is_form_safe(b: u8) -> bool {
-    b < 128 && (FORM_SAFE_MASK[(b >> 6) as usize] & (1u64 << (b & 63))) != 0
+    let word = if b < 64 { FORM_SAFE_LO } else { FORM_SAFE_HI };
+    b < 128 && (word & (1u64 << (b & 63))) != 0
 }
 #[inline(always)]
 const fn is_form_unquoted(b: u8, is_name: bool) -> bool {
@@ -663,8 +668,8 @@ fn encode_component_inner<const CHECK: bool>(raw: &[u8], first: usize, reject_nu
             slen += 1;
         } else {
             stage[slen] = b'%';
-            stage[slen + 1] = HEX_UPPER[(b >> 4) as usize];
-            stage[slen + 2] = HEX_UPPER[(b & 0xF) as usize];
+            stage[slen + 1] = HEX_UPPER_STATIC[(b >> 4) as usize];
+            stage[slen + 2] = HEX_UPPER_STATIC[(b & 0xF) as usize];
             slen += 3;
         }
         i += 1;

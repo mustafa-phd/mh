@@ -309,4 +309,231 @@ mod alloc_tests {
         let ce_dec = ContentEncodingDecoder::from_header(b"br").unwrap();
         assert_eq!(codec_driver::codec_all(ce_dec, &br_wire).unwrap(), plain);
     }
+
+    struct TestBitWriter {
+        out: Vec<u8>,
+        acc: u64,
+        bits: u32,
+    }
+    impl TestBitWriter {
+        fn new() -> Self {
+            Self { out: Vec::new(), acc: 0, bits: 0 }
+        }
+        fn put(&mut self, val: u64, n: u32) {
+            if n == 0 {
+                return;
+            }
+            self.acc |= (val & ((1u64 << n) - 1)) << self.bits;
+            self.bits += n;
+            while self.bits >= 8 {
+                self.out.push(self.acc as u8);
+                self.acc >>= 8;
+                self.bits -= 8;
+            }
+        }
+        fn put_varlen_u8(&mut self, v: usize) {
+            // Decodes to v + 1 in Brotli (so pass num_types - 1).
+            if v == 0 {
+                self.put(0, 1);
+            } else {
+                self.put(1, 1);
+                let nbits = usize::BITS - v.leading_zeros() - 1;
+                self.put(nbits as u64, 3);
+                self.put((v - (1usize << nbits)) as u64, nbits);
+            }
+        }
+        fn finish(mut self) -> Vec<u8> {
+            if self.bits > 0 {
+                self.out.push(self.acc as u8);
+            }
+            self.out
+        }
+    }
+
+    fn build_large_brotli_header_stream(num_lit_bt: usize, use_rlemax: bool, use_imtf: bool) -> Vec<u8> {
+        let mut bw = TestBitWriter::new();
+        // WBITS = 16 -> single 0 bit.
+        bw.put(0, 1);
+        // ISLAST = 1, ISLASTEMPTY = 0.
+        bw.put(1, 1);
+        bw.put(0, 1);
+        // MNIBBLES = 0 (4 nibbles = 16 bits), MLEN - 1 = 0 => MLEN = 1.
+        bw.put(0, 2);
+        bw.put(0, 16);
+        // NBLTYPESL = num_lit_bt.
+        bw.put_varlen_u8(num_lit_bt - 1);
+        if num_lit_bt > 1 {
+            // Literal block type prefix code: simple 1-symbol (sym 0).
+            let bt_bits = usize::BITS - (num_lit_bt + 1).leading_zeros();
+            bw.put(1, 2); // HSkip = 1 (simple)
+            bw.put(0, 2); // NSYM - 1 = 0
+            bw.put(0, bt_bits);
+            // Literal block count prefix code: simple 1-symbol (sym 0 => count 1 + 2 extra bits).
+            bw.put(1, 2);
+            bw.put(0, 2);
+            bw.put(0, 5); // 26 symbols => 5 bits
+            bw.put(0, 2); // BLEN_EXTRA[0] = 2 extra bits => initial block count = 1
+        }
+        // NBLTYPESI = 1, NBLTYPESD = 1.
+        bw.put(0, 1);
+        bw.put(0, 1);
+        // NPOSTFIX = 0, NDIRECT = 0.
+        bw.put(0, 2);
+        bw.put(0, 4);
+        // Literal context modes: 2 bits per literal block type (LSB6 = 0).
+        for _ in 0..num_lit_bt {
+            bw.put(0, 2);
+        }
+        // NTREESL = 256.
+        let ntreesl = 256usize;
+        bw.put_varlen_u8(ntreesl - 1);
+        // Literal context map: 64 * num_lit_bt entries.
+        let map_len = 64 * num_lit_bt;
+        if use_rlemax {
+            // RLEMAX = 1 => 1 bit (1) + 4 bits (0).
+            bw.put(1, 1);
+            bw.put(0, 4);
+            // Alphabet size = 256 + 1 = 257. Simple 2-symbol prefix code: syms 0 (len 1) and 1 (len 1).
+            // Symbol 0 is literal tree 0 (0 extra bits), symbol 1 is RLE run of 2..3 zeros (1 extra bit).
+            bw.put(1, 2); // simple
+            bw.put(1, 2); // 2 symbols
+            bw.put(0, 9); // sym0 = 0 (257 symbols => 9 bits)
+            bw.put(1, 9); // sym1 = 1
+            let mut written = 0usize;
+            while written < map_len {
+                if written + 3 <= map_len {
+                    // sym 1 (bit 1) + extra bit 1 => 3 zeros.
+                    bw.put(1, 1);
+                    bw.put(1, 1);
+                    written += 3;
+                } else {
+                    // sym 0 (bit 0) => value 0.
+                    bw.put(0, 1);
+                    written += 1;
+                }
+            }
+        } else {
+            // RLEMAX = 0.
+            bw.put(0, 1);
+            // Complex prefix code with flat 8-bit lengths for all 256 symbols (256 * 2^-8 = 1).
+            // HSkip = 0 (2 bits).
+            bw.put(0, 2);
+            // Code-length-of-code-lengths in CL_ORDER: [1,2,3,4,0,5,17,6,16,7,8,9,10,11,12,13,14,15].
+            // We want cl_len[8] = 1, cl_len[16] = 1 (2 symbols of length 1 => sum 32/32).
+            // Indices in CL_ORDER: 8 is at index 10, 16 is at index 8.
+            // CL length code: 0 => "00", 1 => "0111".
+            for idx in 0..=10 {
+                if idx == 8 || idx == 10 {
+                    bw.put(0b0111, 4); // cl_len = 1
+                } else {
+                    bw.put(0b00, 2); // cl_len = 0
+                }
+            }
+            // Now emit 256 symbols of length 8:
+            // Canonical codes for cl_len[8]=1, cl_len[16]=1: sym 8 => bit 0, sym 16 => bit 1.
+            for _ in 0..256 {
+                bw.put(0, 1); // sym 8 => length 8
+            }
+            // Now emit map_len entries, each 8 bits (symbol 0 => tree 0).
+            for i in 0..map_len {
+                // Keep entry 0 = 0 (so context 0 uses tree 0), vary others across 0..255.
+                let sym = if i == 0 { 0u64 } else { (i & 0xFF) as u64 };
+                bw.put(sym, 8);
+            }
+        }
+        // IMTF bit.
+        bw.put(u64::from(use_imtf), 1);
+        // NTREESD = 1 (0 bits for distance context map).
+        bw.put(0, 1);
+        // 256 literal prefix trees: each simple 1-symbol tree emitting b'A'.
+        for _ in 0..ntreesl {
+            bw.put(1, 2); // simple
+            bw.put(0, 2); // 1 symbol
+            bw.put(u64::from(b'A'), 8);
+        }
+        // 1 IAC prefix tree: simple 1-symbol tree with sym = 8 (insert=1, copy=2; MLEN=1 stops after insert).
+        bw.put(1, 2);
+        bw.put(0, 2);
+        bw.put(8, 10); // 704 symbols => 10 bits
+                       // 1 Distance prefix tree: simple 1-symbol tree with sym = 0 (16 symbols => 4 bits).
+        bw.put(1, 2);
+        bw.put(0, 2);
+        bw.put(0, 4);
+        // Meta-block body: 0 bits needed because all 3 trees are 1-symbol!
+        bw.finish()
+    }
+
+    #[test]
+    fn brotli_dripped_large_compressed_meta_block_header_linear_time() {
+        // ~16.5 KiB compressed meta-block header (250 literal block types * 64 contexts * 8 bits + 256 literal trees).
+        let wire_16k = build_large_brotli_header_stream(250, false, false);
+        assert!(wire_16k.len() >= 16_000 && wire_16k.len() <= 20_000, "unexpected header size: {}", wire_16k.len());
+
+        let t0 = std::time::Instant::now();
+        let mut dec = BrotliDecoder::new();
+        let out_1b = codec_driver::run_codec_chunked(&mut dec, &wire_16k, 1, 1).unwrap();
+        let elapsed_1b = t0.elapsed();
+        assert_eq!(out_1b, b"A");
+        assert!(dec.is_finished());
+        // With O(1) incremental parsing, 1-byte-at-a-time decode of ~16.5 KiB takes a few milliseconds even in debug mode
+        // (quadratic rollback would re-parse ~135 MB and take many seconds).
+        assert!(elapsed_1b < std::time::Duration::from_secs(2), "dripped 16 KiB Brotli header took too long: {elapsed_1b:?}");
+
+        // Small-chunk (13-byte) drip also decodes identically.
+        dec.reset();
+        let out_13b = codec_driver::run_codec_chunked(&mut dec, &wire_16k, 13, 7).unwrap();
+        assert_eq!(out_13b, b"A");
+        assert!(dec.is_finished());
+
+        // Incremental RLEMAX + IMTF context map dripped 1 byte at a time.
+        let wire_rle_imtf = build_large_brotli_header_stream(64, true, true);
+        dec.reset();
+        let out_rle = codec_driver::run_codec_chunked(&mut dec, &wire_rle_imtf, 1, 1).unwrap();
+        assert_eq!(out_rle, b"A");
+        assert!(dec.is_finished());
+
+        // Truncated compressed meta-block header returns UnexpectedEof.
+        dec.reset();
+        assert_eq!(codec_driver::run_codec_chunked(&mut dec, &wire_16k[..wire_16k.len() / 2], 17, 16), Err(CodecError::UnexpectedEof));
+    }
+
+    #[test]
+    fn zstd_and_brotli_encoder_o1_table_buckets_and_levels() {
+        // Construct a payload exercising every literal-length, match-length, insert-length, and copy-length bucket:
+        // small (<64), medium (64..512), large (512..4096), and very large (>22594).
+        let mut payload = Vec::with_capacity(96 * 1024);
+        let mut lcg = 0x1234_5678_9abc_def0u64;
+        let mut push_rand = |buf: &mut Vec<u8>, n: usize| {
+            for _ in 0..n {
+                lcg = lcg.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                buf.push((lcg >> 33) as u8);
+            }
+        };
+        for &lit_len in &[1usize, 17, 63, 64, 65, 129, 130, 300, 1500, 5000] {
+            push_rand(&mut payload, lit_len);
+            // Followed by a repeated match of varied length.
+            let match_len = lit_len * 2 + 3;
+            let pat = b"ABCDEFGHIJKLMNOP";
+            for i in 0..match_len {
+                payload.push(pat[i % pat.len()]);
+            }
+        }
+        // Very long copy (> 22594 bytes) to exercise top insert/copy/match buckets.
+        payload.extend(core::iter::repeat_n(b'Z', 26_000));
+        push_rand(&mut payload, 256);
+
+        for level in [CompressionLevel::None, CompressionLevel::Fast, CompressionLevel::Default] {
+            let mut zenc = ZstdEncoder::with_level(level);
+            let zwire = codec_driver::run_codec_chunked(&mut zenc, &payload, 4093, 2039).unwrap();
+            let mut zdec = ZstdDecoder::new();
+            let zout = codec_driver::run_codec_chunked(&mut zdec, &zwire, 1021, 1031).unwrap();
+            assert_eq!(zout, payload, "zstd roundtrip mismatch at level={level:?}");
+
+            let mut benc = BrotliEncoder::with_level(level);
+            let bwire = codec_driver::run_codec_chunked(&mut benc, &payload, 4093, 2039).unwrap();
+            let mut bdec = BrotliDecoder::new();
+            let bout = codec_driver::run_codec_chunked(&mut bdec, &bwire, 1021, 1031).unwrap();
+            assert_eq!(bout, payload, "brotli roundtrip mismatch at level={level:?}");
+        }
+    }
 }
