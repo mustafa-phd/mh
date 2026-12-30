@@ -1053,9 +1053,19 @@ impl<P: SsePolicy> SseEventDecoder<P> {
     }
     #[doc = "Advances decoding on `buf`, suppressing keep-alive/comment-only blank lines and returning the next complete [`OwnedSseEvent`] or [`SseEventStep::Incomplete`]."]
     pub fn step(&mut self, buf: &[u8]) -> Result<SseEventStep, SE> {
-        let mut event = OwnedSseEvent::default();
-        let (dispatched, consumed) = self.step_into(buf, &mut event)?;
-        Ok(if dispatched { SseEventStep::Event { event, consumed } } else { SseEventStep::Incomplete { consumed } })
+        let (dispatched, consumed) = self.step_until_dispatch(buf)?;
+        if !dispatched {
+            return Ok(SseEventStep::Incomplete { consumed });
+        }
+        let event = OwnedSseEvent {
+            event: if self.event_type.is_empty() { b"message".to_vec() } else { self.event_type.clone() },
+            data: self.data.clone(),
+            last_event_id: self.last_event_id.clone(),
+            retry: self.event_retry.take(),
+        };
+        self.event_type.clear();
+        self.data.clear();
+        Ok(SseEventStep::Event { event, consumed })
     }
 }
 #[cfg(feature = "alloc")]

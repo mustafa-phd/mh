@@ -1292,6 +1292,27 @@ impl RingWindow {
             dst[first..].copy_from_slice(&self.buf[..len - first]);
         }
     }
+
+    /// Copies a `take`-byte LZ match at `offset` bytes back into `output[op..op + take]`,
+    /// reading from `output[start_out..op]` when possible and falling back to ring history.
+    #[inline]
+    fn copy_match_direct(&self, start_out: usize, op: usize, offset: usize, take: usize, output: &mut [u8]) {
+        let op_rel = op - start_out;
+        if offset <= op_rel {
+            DeflateDecoder::copy_match_in_output(output, op, offset, take);
+        } else {
+            let from_ring = offset - op_rel;
+            let ring_take = take.min(from_ring);
+            self.copy_from_history(from_ring, &mut output[op..op + ring_take]);
+            let mut copied = ring_take;
+            while copied < take {
+                let src_pos = start_out + (copied - from_ring);
+                let step = offset.min(take - copied);
+                output.copy_within(src_pos..src_pos + step, op + copied);
+                copied += step;
+            }
+        }
+    }
 }
 
 /// Scratch-backed Moffat-Katajainen length-limited Huffman code-length builder (`N <= 1024`, `max_bits <= 15`).
@@ -4351,28 +4372,26 @@ mod deflate {
         #[inline(never)]
         fn try_write_dynamic_block(out_buf: &mut Vec<u8>, bit_buf: &mut u64, bit_len: &mut u8, tokens: &[u16], freqs: &BlockFreqsBuf, min_other_bits: u64, is_final: bool) -> bool {
             let (lit_freq, dist_freq) = (&freqs.lit, &freqs.dist);
-            let mut lit_lens = [0u8; 286];
-            let mut dist_lens = [0u8; 30];
-            build_huff_lengths::<286>(lit_freq, 15, &mut lit_lens);
-            if lit_lens[256] == 1 && lit_freq.iter().filter(|&&f| f > 0).count() == 1 {
-                lit_lens[0] = 1;
-            }
-            if freqs.match_count > 0 {
-                build_huff_lengths::<30>(dist_freq, 15, &mut dist_lens);
+            let mut lens = [0u8; 316];
+            build_huff_lengths::<286>(lit_freq, 15, &mut lens[..286]);
+            if lens[256] == 1 && lit_freq.iter().filter(|&&f| f > 0).count() == 1 {
+                lens[0] = 1;
             }
             let mut hlit = 286usize;
-            while hlit > 257 && lit_lens[hlit - 1] == 0 {
+            while hlit > 257 && lens[hlit - 1] == 0 {
                 hlit -= 1;
+            }
+            let mut dist_lens = [0u8; 30];
+            if freqs.match_count > 0 {
+                build_huff_lengths::<30>(dist_freq, 15, &mut dist_lens);
             }
             let mut hdist = 30usize;
             while hdist > 1 && dist_lens[hdist - 1] == 0 {
                 hdist -= 1;
             }
-            let mut combined = [0u8; 316];
-            combined[..hlit].copy_from_slice(&lit_lens[..hlit]);
-            combined[hlit..hlit + hdist].copy_from_slice(&dist_lens[..hdist]);
+            lens[hlit..hlit + hdist].copy_from_slice(&dist_lens[..hdist]);
             let mut rle = [(0u8, 0u8); 320];
-            let rle_len = rle_encode_lengths(&combined[..hlit + hdist], &mut rle);
+            let rle_len = rle_encode_lengths(&lens[..hlit + hdist], &mut rle);
             let mut cl_freq = [0u32; 19];
             for &(sym, _) in &rle[..rle_len] {
                 cl_freq[usize::from(sym)] += 1;
@@ -4389,7 +4408,7 @@ mod deflate {
             while hclen > 4 && cl_lens[usize::from(CL_ORDER[hclen - 1])] == 0 {
                 hclen -= 1;
             }
-            let mut dyn_bits = 3u64 + 14 + (hclen as u64) * 3 + freqs.extra_bits + weighted_bits(&lit_freq[..hlit], &lit_lens[..hlit]) + weighted_bits(&dist_freq[..hdist], &dist_lens[..hdist]);
+            let mut dyn_bits = 3u64 + 14 + (hclen as u64) * 3 + freqs.extra_bits + weighted_bits(&lit_freq[..hlit], &lens[..hlit]) + weighted_bits(&dist_freq[..hdist], &dist_lens[..hdist]);
             for &(sym, _) in &rle[..rle_len] {
                 dyn_bits += u64::from(cl_lens[usize::from(sym)]) + u64::from(cl_extra_bits(sym));
             }
@@ -4400,7 +4419,7 @@ mod deflate {
             let mut lit_codes = [0u16; 286];
             let mut dist_codes = [0u16; 30];
             let mut cl_codes = [0u16; 19];
-            build_canonical_codes(&lit_lens[..hlit], &mut lit_codes[..hlit]);
+            build_canonical_codes(&lens[..hlit], &mut lit_codes[..hlit]);
             build_canonical_codes(&dist_lens[..hdist], &mut dist_codes[..hdist]);
             build_canonical_codes(&cl_lens, &mut cl_codes);
             let mut bw = LsbBitWriter::from_parts(out_buf, *bit_buf, *bit_len);
@@ -4419,7 +4438,8 @@ mod deflate {
                     bw.put_bits_fast(u32::from(extra), eb);
                 }
             }
-            Self::emit_tokens(&mut bw, tokens, (&lit_codes, &lit_lens), Some((&dist_codes, &dist_lens)));
+            let lit_lens_arr: &[u8; 286] = (&lens[..286]).try_into().unwrap_or(&FIXED_LITLEN.1);
+            Self::emit_tokens(&mut bw, tokens, (&lit_codes, lit_lens_arr), Some((&dist_codes, &dist_lens)));
             (*bit_buf, *bit_len) = bw.into_parts();
             true
         }
@@ -4522,9 +4542,15 @@ mod deflate {
                 } else {
                     lz77_scan_block::<false, false>(input, (pos, end, 1, raw_limit, 0), (head, prev), (tokens, 0), freqs, params, &mut misses)
                 };
-                freqs.lit[256] = 1;
                 let is_final = pos == end;
-                Self::write_block(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, &tokens[..tok_len], &input[block_start..pos], freqs, is_final);
+                if is_fast && freqs.match_count == 0 && (pos - block_start) >= 128 && (pos - block_start) <= MAX_STORED_BLOCK {
+                    put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, u32::from(is_final), 3);
+                    flush_bit_buf(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len);
+                    push_stored_payload(&mut self.out_buf, &input[block_start..pos]);
+                } else {
+                    freqs.lit[256] = 1;
+                    Self::write_block(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, &tokens[..tok_len], &input[block_start..pos], freqs, is_final);
+                }
                 if is_final {
                     flush_bit_buf(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len);
                     self.finished_encoding = true;

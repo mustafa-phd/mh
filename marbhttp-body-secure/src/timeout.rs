@@ -145,7 +145,6 @@ pub struct BodyTimeoutGuard {
     started_subsec_ns: u32,
     last_progress_subsec_ns: u32,
     latched: Option<BodyTimeoutError>,
-    need_pre_check: bool,
 }
 
 const _: () = assert!(core::mem::size_of::<BodyTimeoutGuard>() <= 96);
@@ -154,7 +153,7 @@ impl BodyTimeoutGuard {
     /// Creates a new timeout guard enforcing `config`.
     #[inline(always)]
     pub const fn new(config: BodyTimeoutConfig) -> Self {
-        Self { config, started_secs: 0, last_progress_secs: 0, bytes_received: 0, started_subsec_ns: UNINIT_SUBSEC, last_progress_subsec_ns: UNINIT_SUBSEC, latched: None, need_pre_check: true }
+        Self { config, started_secs: 0, last_progress_secs: 0, bytes_received: 0, started_subsec_ns: UNINIT_SUBSEC, last_progress_subsec_ns: UNINIT_SUBSEC, latched: None }
     }
 
     /// Returns a copy of the guard's [`BodyTimeoutConfig`].
@@ -237,9 +236,6 @@ impl BodyTimeoutGuard {
             self.bytes_received = self.bytes_received.saturating_add(bytes as u64);
             self.last_progress_secs = now_s;
             self.last_progress_subsec_ns = now_ns;
-            self.need_pre_check = false;
-        } else {
-            self.need_pre_check = true;
         }
         if self.config.min_bytes_per_sec > 0 && exceeds_duration(total_elapsed.0, total_elapsed.1, self.config.throughput_grace) {
             return self.check_throughput_u128(total_elapsed.0, total_elapsed.1);
@@ -257,10 +253,8 @@ impl BodyTimeoutGuard {
             self.bytes_received = self.bytes_received.saturating_add(bytes_of(&val) as u64);
             return Ok(val);
         }
-        if self.need_pre_check {
-            let pre_now = clock.now();
-            self.check_deadlines(pre_now.as_secs(), pre_now.subsec_nanos()).map_err(&map_timeout)?;
-        }
+        let pre_now = clock.now();
+        self.check_deadlines(pre_now.as_secs(), pre_now.subsec_nanos()).map_err(&map_timeout)?;
         let res = op();
         let bytes = res.as_ref().map_or(0, bytes_of);
         self.record_progress_unchecked(bytes, clock.now()).map_err(&map_timeout)?;

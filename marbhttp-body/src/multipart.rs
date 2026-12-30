@@ -930,9 +930,36 @@ impl RuleIndex {
         Some(rules[idx].max_body)
     }
 }
+struct StoredSliceRules<'a> {
+    rules: &'a [FieldRule<'a>],
+    allowlist_only: bool,
+}
+impl MultipartRuleMatcher for StoredSliceRules<'_> {
+    #[inline(always)]
+    fn allowlist_only(&self) -> bool {
+        self.allowlist_only
+    }
+    #[inline]
+    fn match_field(&self, name: &[u8]) -> Option<Option<u64>> {
+        self.rules.iter().find(|r| r.name == name).map(|r| r.max_body)
+    }
+    #[inline]
+    fn match_escaped_long(&self, raw_name: &[u8], min_len: usize) -> Option<Option<u64>> {
+        #[cfg(feature = "alloc")]
+        {
+            let unescaped = unescape_param_vec(raw_name).ok()?;
+            (unescaped.len() > min_len).then(|| self.match_field(&unescaped)).flatten()
+        }
+        #[cfg(not(feature = "alloc"))]
+        {
+            self.rules.iter().find(|r| r.name.len() > min_len && r.name.len() <= raw_name.len() && unescaped_name_eq(raw_name, r.name).unwrap_or(false)).map(|r| r.max_body)
+        }
+    }
+}
 #[cfg(feature = "alloc")]
 struct IndexedFieldRules<'a, 'b> {
-    rules: &'a MultipartFieldRules<'a>,
+    rules: &'a [FieldRule<'a>],
+    allowlist_only: bool,
     index: &'b RuleIndex,
     stale: Option<&'b core::cell::Cell<bool>>,
 }
@@ -940,14 +967,14 @@ struct IndexedFieldRules<'a, 'b> {
 impl IndexedFieldRules<'_, '_> {
     #[inline]
     fn lookup_verified(&self, name: &[u8]) -> Option<Option<u64>> {
-        if let Some(hit) = self.index.lookup(self.rules.rules, name) {
+        if let Some(hit) = self.index.lookup(self.rules, name) {
             return Some(hit);
         }
         if let Some(stale) = self.stale
-            && !self.index.matches_slice(self.rules.rules)
+            && !self.index.matches_slice(self.rules)
         {
             stale.set(true);
-            return self.rules.match_field(name);
+            return self.rules.iter().find(|r| r.name == name).map(|r| r.max_body);
         }
         None
     }
@@ -956,7 +983,7 @@ impl IndexedFieldRules<'_, '_> {
 impl MultipartRuleMatcher for IndexedFieldRules<'_, '_> {
     #[inline(always)]
     fn allowlist_only(&self) -> bool {
-        self.rules.allowlist_only
+        self.allowlist_only
     }
     #[inline]
     fn match_field(&self, name: &[u8]) -> Option<Option<u64>> {
@@ -1005,7 +1032,7 @@ impl<P: MultipartPolicy> MultipartRuleSession<'_, '_, P> {
         }
         #[cfg(feature = "alloc")]
         if let Some(ref idx) = self.index {
-            let matcher = IndexedFieldRules { rules: self.rules, index: idx, stale: None };
+            let matcher = IndexedFieldRules { rules: self.rules.rules, allowlist_only: self.rules.allowlist_only, index: idx, stale: None };
             return self.decoder.step_inner(buf, Some(&matcher)).map_err(|e| self.decoder.latch(e));
         }
         self.decoder.step_inner(buf, Some(self.rules)).map_err(|e| self.decoder.latch(e))
@@ -1134,12 +1161,8 @@ impl<P: MultipartPolicy> MultipartDecoder<P> {
         }
     }
     #[inline(always)]
-    const fn stored_field_rules(&self) -> Option<MultipartFieldRules<'static>> {
-        if (self.flags & MP_FLG_HAS_RULES) != 0 {
-            Some(MultipartFieldRules::new(self.field_rules).with_allowlist_only((self.needle_len & NEEDLE_FLG_ALLOWLIST) != 0))
-        } else {
-            None
-        }
+    const fn stored_slice_rules(&self) -> StoredSliceRules<'static> {
+        StoredSliceRules { rules: self.field_rules, allowlist_only: (self.needle_len & NEEDLE_FLG_ALLOWLIST) != 0 }
     }
     #[inline(always)]
     const fn needle_len(&self) -> usize {
@@ -1228,10 +1251,13 @@ impl<P: MultipartPolicy> MultipartDecoder<P> {
     }
     #[doc = "Advances decoding on `buf`, returning the next [`MultipartStep`] and bytes consumed."]
     pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<MS<'a>, ME> {
-        if self.state == DecState::Headers
-            && let Some(rules) = self.stored_field_rules()
-        {
-            return self.step_with_rules_inner(buf, &rules, true);
+        if self.state == DecState::Headers && (self.flags & MP_FLG_HAS_RULES) != 0 {
+            let rules = self.stored_slice_rules();
+            #[cfg(feature = "alloc")]
+            if rules.rules.len() > RULE_INDEX_THRESHOLD && (self.flags & MP_FLG_SEEN_CD) == 0 && is_content_disposition_line(buf) {
+                return self.step_indexed_rules(buf, rules.rules, rules.allowlist_only, true);
+            }
+            return self.step_inner(buf, Some(&rules)).map_err(|e| self.latch(e));
         }
         self.step_inner::<MultipartFieldRules<'_>>(buf, None).map_err(|e| self.latch(e))
     }
@@ -1256,31 +1282,31 @@ impl<P: MultipartPolicy> MultipartDecoder<P> {
     }
     #[doc = "Advances decoding on `buf` while enforcing runtime-scoped `rules` (per-field size limits and optional field allowlist)."]
     pub fn step_with_rules<'a>(&mut self, buf: &'a [u8], rules: &MultipartFieldRules<'_>) -> Result<MS<'a>, ME> {
-        self.step_with_rules_inner(buf, rules, false)
-    }
-    #[inline]
-    fn step_with_rules_inner<'a>(&mut self, buf: &'a [u8], rules: &MultipartFieldRules<'_>, is_static_stored: bool) -> Result<MS<'a>, ME> {
         if self.state != DecState::Headers {
             return self.step_inner::<MultipartFieldRules<'_>>(buf, None).map_err(|e| self.latch(e));
         }
         #[cfg(feature = "alloc")]
         if rules.rules.len() > RULE_INDEX_THRESHOLD && (self.flags & MP_FLG_SEEN_CD) == 0 && is_content_disposition_line(buf) {
-            let idx_box = match self.rule_index.take() {
-                Some(idx) if idx.matches_ptr_len(rules.rules, is_static_stored) => idx,
-                _ => alloc::boxed::Box::new(RuleIndex::build(rules.rules, is_static_stored)),
-            };
-            let stale = core::cell::Cell::new(false);
-            let res = {
-                let matcher = IndexedFieldRules { rules, index: &idx_box, stale: (!is_static_stored).then_some(&stale) };
-                self.step_inner(buf, Some(&matcher))
-            };
-            if !stale.get() {
-                self.rule_index = Some(idx_box);
-            }
-            return res.map_err(|e| self.latch(e));
+            return self.step_indexed_rules(buf, rules.rules, rules.allowlist_only, false);
         }
-        let _ = is_static_stored;
         self.step_inner(buf, Some(rules)).map_err(|e| self.latch(e))
+    }
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn step_indexed_rules<'a>(&mut self, buf: &'a [u8], rules: &[FieldRule<'_>], allowlist_only: bool, is_static_stored: bool) -> Result<MS<'a>, ME> {
+        let idx_box = match self.rule_index.take() {
+            Some(idx) if idx.matches_ptr_len(rules, is_static_stored) => idx,
+            _ => alloc::boxed::Box::new(RuleIndex::build(rules, is_static_stored)),
+        };
+        let stale = core::cell::Cell::new(false);
+        let res = {
+            let matcher = IndexedFieldRules { rules, allowlist_only, index: &idx_box, stale: (!is_static_stored).then_some(&stale) };
+            self.step_inner(buf, Some(&matcher))
+        };
+        if !stale.get() {
+            self.rule_index = Some(idx_box);
+        }
+        res.map_err(|e| self.latch(e))
     }
     #[cfg(feature = "alloc")]
     #[doc = "Advances decoding on `buf` while enforcing owned O(1) runtime `constraints`."]
@@ -1771,8 +1797,7 @@ fn parse_multipart_ct_boundary(content_type: &[u8]) -> Result<(&[u8], bool), ME>
 }
 #[doc = "Extracts and strictly validates the `boundary` parameter from a `Content-Type: multipart/...` header (zero-copy)."]
 pub fn extract_multipart_boundary(content_type: &[u8], max_len: usize) -> Result<&[u8], ME> {
-    let (raw, quoted) = parse_multipart_ct_boundary(content_type)?;
-    bail_if!(quoted && find_byte_simd(raw, b'\\').is_some(), ME::InvalidBoundary);
+    let (raw, _quoted) = parse_multipart_ct_boundary(content_type)?;
     validate_boundary(raw, max_len)?;
     Ok(raw)
 }
@@ -1911,19 +1936,19 @@ const fn escaped_quoted_len(s: &[u8]) -> Option<usize> {
     Some(n)
 }
 #[inline]
-fn push_escaped_quoted(s: &[u8], b: &mut BatchSink<'_>) -> Result<(), ME> {
-    let mut i = 0;
+fn push_escaped_quoted_from(s: &[u8], mut i: usize, b: &mut BatchSink<'_>) -> Result<(), ME> {
+    if i > 0 {
+        b.push(&s[..i])?;
+    }
     while i < s.len() {
+        let c = s[i];
+        bail_if!(is_strict_ctl(c), ME::InvalidField);
+        b.push(&[b'\\', c])?;
+        i += 1;
         let run = scan_param_clean_swar(&s[i..]);
         if run > 0 {
             b.push(&s[i..i + run])?;
             i += run;
-        }
-        if i < s.len() {
-            let c = s[i];
-            bail_if!(is_strict_ctl(c), ME::InvalidField);
-            b.push(&[b'\\', c])?;
-            i += 1;
         }
     }
     Ok(())
@@ -2520,9 +2545,13 @@ impl<P: MultipartEncodePolicy> MultipartEncoder<P> {
         let mut extra = extra_headers.into_iter();
         let first_extra = extra.next();
         let mut sink = marbhttp_header_secure::binary_http::as_dyn_sink(out);
+        let fb_pref = filename_utf8.map(|s| {
+            let fb = s.as_bytes();
+            (fb, Self::attr_char_prefix(fb))
+        });
         if first_extra.is_none() {
-            if let Some(fb) = filename_utf8.map(str::as_bytes) {
-                if Self::attr_char_prefix(fb) == fb.len() {
+            if let Some((fb, pref)) = fb_pref {
+                if pref == fb.len() {
                     bail_if!(!is_safe_quoted_param(name), ME::InvalidField);
                     bail_if!(content_type.is_some_and(|ct| ct.is_empty() || !value_control_free(ct)), ME::InvalidField);
                     return self.emit_form_part_fast_dyn(name, Some(fb), true, content_type, &mut sink);
@@ -2534,8 +2563,8 @@ impl<P: MultipartEncodePolicy> MultipartEncoder<P> {
         self.emit_form_part_dyn(content_type, first_extra.into_iter().chain(extra), &mut sink, |b| {
             bail_if!(!is_safe_quoted_param(name), ME::InvalidField);
             b.put(&[name, b"\""])?;
-            if let Some(fb) = filename_utf8.map(str::as_bytes) {
-                Self::write_utf8_filename_params(fb, Self::attr_char_prefix(fb), b)?;
+            if let Some((fb, pref)) = fb_pref {
+                Self::write_utf8_filename_params(fb, pref, b)?;
             }
             Ok(())
         })
@@ -2614,16 +2643,18 @@ impl<P: MultipartEncodePolicy> MultipartEncoder<P> {
         let mut extra = extra_headers.into_iter();
         let first_extra = extra.next();
         let mut sink = marbhttp_header_secure::binary_http::as_dyn_sink(out);
-        if first_extra.is_none() && is_safe_quoted_param(name) && filename.is_none_or(is_safe_quoted_param) {
+        let name_clean = scan_param_clean_swar(name);
+        let fn_clean = filename.map(scan_param_clean_swar);
+        if first_extra.is_none() && name_clean == name.len() && filename.zip(fn_clean).is_none_or(|(f, c)| c == f.len()) {
             bail_if!(content_type.is_some_and(|ct| ct.is_empty() || !value_control_free(ct)), ME::InvalidField);
             return self.emit_form_part_fast_dyn(name, filename, false, content_type, &mut sink);
         }
         self.emit_form_part_dyn(content_type, first_extra.into_iter().chain(extra), &mut sink, |b| {
-            push_escaped_quoted(name, b)?;
+            push_escaped_quoted_from(name, name_clean, b)?;
             b.push(b"\"")?;
-            if let Some(f) = filename {
+            if let Some((f, c)) = filename.zip(fn_clean) {
                 b.push(b"; filename=\"")?;
-                push_escaped_quoted(f, b)?;
+                push_escaped_quoted_from(f, c, b)?;
                 b.push(b"\"")?;
             }
             Ok(())

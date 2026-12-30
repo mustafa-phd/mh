@@ -1453,25 +1453,6 @@ impl ZstdInner {
         res
     }
 
-    #[inline]
-    fn copy_match_direct(ring: &RingWindow, start_out: usize, op: usize, offset: usize, take: usize, output: &mut [u8]) {
-        let op_rel = op - start_out;
-        if offset <= op_rel {
-            super::DeflateDecoder::copy_match_in_output(output, op, offset, take);
-        } else {
-            let from_ring = offset - op_rel;
-            let ring_take = take.min(from_ring);
-            ring.copy_from_history(from_ring, &mut output[op..op + ring_take]);
-            let mut copied = ring_take;
-            while copied < take {
-                let src_pos = start_out + (copied - from_ring);
-                let step = offset.min(take - copied);
-                output.copy_within(src_pos..src_pos + step, op + copied);
-                copied += step;
-            }
-        }
-    }
-
     fn step_compressed_exec_from(&mut self, block_buf: &[u8], output: &mut [u8], out_pos: &mut usize) -> Result<bool, CE> {
         let mut exec = self.seq_exec.take().ok_or(CE::InvalidData)?;
         let start_out = *out_pos;
@@ -1538,7 +1519,7 @@ impl ZstdInner {
                             return Ok(false);
                         }
                         let take = exec.pending_match_rem.min(avail_out);
-                        Self::copy_match_direct(&self.ring, start_out, op, exec.pending_match_offset, take, output);
+                        self.ring.copy_match_direct(start_out, op, exec.pending_match_offset, take, output);
                         exec.pending_match_rem -= take;
                         block_produced += take;
                         op += take;
@@ -1549,10 +1530,9 @@ impl ZstdInner {
                         let of_entry = of_entries[of_state & of_mask];
                         let ml_entry = ml_entries[ml_state & ml_mask];
 
-                        let ll_code = usize::from(ll_entry.symbol);
-                        let of_code = of_entry.symbol;
-                        let ml_code = usize::from(ml_entry.symbol);
-                        bail_if!(ll_code >= LL_BASE.len() || of_code > 31 || ml_code >= ML_BASE.len(), CE::InvalidData);
+                        let ll_code = usize::from(ll_entry.symbol).min(LL_BASE.len() - 1);
+                        let of_code = of_entry.symbol & 31;
+                        let ml_code = usize::from(ml_entry.symbol).min(ML_BASE.len() - 1);
 
                         let ml_nbits = ML_BITS[ml_code];
                         let ll_nbits = LL_BITS[ll_code];
@@ -1643,7 +1623,7 @@ impl ZstdInner {
                                 op += ll;
                             }
                             if ml > 0 {
-                                Self::copy_match_direct(&self.ring, start_out, op, actual_offset, ml, output);
+                                self.ring.copy_match_direct(start_out, op, actual_offset, ml, output);
                                 op += ml;
                             }
                             block_produced = next_block_produced;
@@ -2817,6 +2797,72 @@ impl ZstdEncoder {
     pub const fn checksum(&self) -> bool {
         self.checksum
     }
+    #[inline]
+    fn try_encode_oneshot(&mut self, input: &[u8], output: &mut [u8]) -> Option<Result<CodecProgress, CE>> {
+        if let Some(expected) = self.content_size
+            && input.len() as u64 != expected
+        {
+            return Some(Err(CE::LengthMismatch));
+        }
+        if input.len() > MAX_BLOCK_SIZE {
+            return None;
+        }
+        let is_rle = !input.is_empty() && input.iter().all(|&b| b == input[0]);
+        let is_raw = input.is_empty() || self.level == super::CompressionLevel::None || input.len() < 16;
+        if !is_rle && !is_raw {
+            return None;
+        }
+        let fcs_val = self.content_size.unwrap_or(input.len() as u64);
+        let (fcs_flag, fcs_len): (u8, usize) = if fcs_val <= 255 {
+            (0, 1)
+        } else if fcs_val <= 65_791 {
+            (1, 2)
+        } else {
+            (2, 4)
+        };
+        let payload_len = if is_rle { 1 } else { input.len() };
+        let checksum_len = usize::from(self.checksum) * 4;
+        let total_out = 5 + fcs_len + 3 + payload_len + checksum_len;
+        if output.len() < total_out {
+            return None;
+        }
+        output[..4].copy_from_slice(&ZSTD_MAGIC.to_le_bytes());
+        output[4] = (fcs_flag << 6) | 0x20 | (u8::from(self.checksum) << 2);
+        let mut p = 5usize;
+        match fcs_len {
+            1 => {
+                output[p] = fcs_val as u8;
+                p += 1;
+            }
+            2 => {
+                output[p..p + 2].copy_from_slice(&((fcs_val - 256) as u16).to_le_bytes());
+                p += 2;
+            }
+            _ => {
+                output[p..p + 4].copy_from_slice(&(fcs_val as u32).to_le_bytes());
+                p += 4;
+            }
+        }
+        let block_type = u32::from(is_rle);
+        let bh = 1u32 | (block_type << 1) | ((input.len() as u32) << 3);
+        output[p..p + 3].copy_from_slice(&bh.to_le_bytes()[..3]);
+        p += 3;
+        if is_rle {
+            output[p] = input[0];
+            p += 1;
+        } else {
+            output[p..p + input.len()].copy_from_slice(input);
+            p += input.len();
+        }
+        if self.checksum {
+            let mut h = XxHash64::new();
+            h.update(input);
+            output[p..p + 4].copy_from_slice(&h.digest_u32().to_le_bytes());
+            p += 4;
+        }
+        self.state = ZstdEncState::Done;
+        Some(Ok(CodecProgress { consumed: input.len(), produced: p, finished: true }))
+    }
 }
 
 impl StreamCodec for ZstdEncoder {
@@ -2826,6 +2872,16 @@ impl StreamCodec for ZstdEncoder {
         }
         if matches!(self.state, ZstdEncState::Done) {
             return super::check_done(input);
+        }
+        if matches!(self.state, ZstdEncState::Header)
+            && is_eof
+            && self.inner.as_deref().is_none_or(|i| i.dict.is_none())
+            && let Some(res) = self.try_encode_oneshot(input, output)
+        {
+            if let Err(e) = res {
+                self.state = ZstdEncState::Errored(e);
+            }
+            return res;
         }
         let level = self.level;
         let checksum = self.checksum;

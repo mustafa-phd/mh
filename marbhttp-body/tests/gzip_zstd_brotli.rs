@@ -626,6 +626,59 @@ mod alloc_tests {
             }
         }
     }
+
+    #[test]
+    fn zstd_brotli_oneshot_fast_paths_and_deflate_incompressible_stored_fallback() {
+        // Zstd oneshot fast paths: empty, small raw, RLE, checksum on/off, content_size mismatch, small output fallback.
+        for checksum in [false, true] {
+            for payload in [b"".as_slice(), b"hi", b"short-15-bytes!", &[b'Z'; 4096]] {
+                let mut enc = ZstdEncoder::new().with_checksum(checksum);
+                let mut wire = vec![0u8; payload.len() + 64];
+                let p = enc.process(payload, &mut wire, true).unwrap();
+                assert!(p.finished && enc.is_finished() && p.consumed == payload.len());
+                let mut dec = ZstdDecoder::new();
+                let mut plain = vec![0u8; payload.len() + 16];
+                let dp = dec.process(&wire[..p.produced], &mut plain, true).unwrap();
+                assert!(dp.finished && &plain[..dp.produced] == payload);
+            }
+        }
+        let mut enc_bad = ZstdEncoder::new().with_content_size(10);
+        let mut out = [0u8; 64];
+        assert_eq!(enc_bad.process(b"short", &mut out, true), Err(CodecError::LengthMismatch));
+
+        // Brotli oneshot fast paths: empty, small <= 32B, CompressionLevel::None.
+        for (level, payload) in
+            [(CompressionLevel::Default, b"".as_slice()), (CompressionLevel::Default, b"small-brotli-oneshot-payload!"), (CompressionLevel::None, b"uncompressed-brotli-oneshot-payload-longer-than-32-bytes!!")]
+        {
+            let mut enc = BrotliEncoder::with_level(level);
+            let mut wire = vec![0u8; payload.len() + 64];
+            let p = enc.process(payload, &mut wire, true).unwrap();
+            assert!(p.finished && enc.is_finished() && p.consumed == payload.len());
+            let mut dec = BrotliDecoder::new();
+            let mut plain = vec![0u8; payload.len() + 16];
+            let dp = dec.process(&wire[..p.produced], &mut plain, true).unwrap();
+            assert!(dp.finished && &plain[..dp.produced] == payload);
+        }
+
+        // Deflate fast stored-block fallback on incompressible pseudo-random 2 KiB payload.
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+        let incompressible: Vec<u8> = (0..2048)
+            .map(|_| {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                (rng >> 24) as u8
+            })
+            .collect();
+        let mut def_enc = marbhttp_body::codec::DeflateEncoder::with_level(CompressionLevel::Fast);
+        let mut wire = vec![0u8; incompressible.len() + 64];
+        let ep = def_enc.process(&incompressible, &mut wire, true).unwrap();
+        assert!(ep.finished && ep.produced <= incompressible.len() + 5);
+        let mut def_dec = marbhttp_body::codec::DeflateDecoder::new();
+        let mut plain = vec![0u8; incompressible.len() + 16];
+        let dp = def_dec.process(&wire[..ep.produced], &mut plain, true).unwrap();
+        assert!(dp.finished && &plain[..dp.produced] == incompressible.as_slice());
+    }
 }
 
 #[cfg(feature = "std")]

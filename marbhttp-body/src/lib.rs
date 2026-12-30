@@ -548,23 +548,60 @@ pub mod encode {
         let est = 9usize.saturating_add(first.0.len()).saturating_add(first.1.len()).saturating_add(lo.min(1024).saturating_mul(32)).min(64 * 1024);
         write_atomic(out, |out| {
             out.reserve(est);
-            out.try_extend_from_slice(b"0\r\n")?;
+            let mut stage = [0u8; 512];
+            stage[..3].copy_from_slice(b"0\r\n");
+            let mut staged = 3usize;
             let mut total_bytes = 0usize;
             for (i, (name, value)) in core::iter::once(first).chain(rest).enumerate() {
                 let line_len = validate_outbound_trailer(i + 1, &mut total_bytes, name, value, &mut *check)?;
-                if let Some(dst) = out.try_claim_slice(line_len) {
+                if line_len <= stage.len() - staged {
                     let nl = name.len();
+                    let dst = &mut stage[staged..staged + line_len];
                     dst[..nl].copy_from_slice(name);
+                    dst[nl] = b':';
+                    dst[nl + 1] = b' ';
                     dst[nl + 2..nl + 2 + value.len()].copy_from_slice(value);
-                    (dst[nl], dst[nl + 1], dst[line_len - 2], dst[line_len - 1]) = (b':', b' ', b'\r', b'\n');
+                    dst[line_len - 2] = b'\r';
+                    dst[line_len - 1] = b'\n';
+                    staged += line_len;
                 } else {
-                    out.reserve(line_len.saturating_add(2));
-                    for s in [name, b": ".as_slice(), value, b"\r\n".as_slice()] {
-                        out.try_extend_from_slice(s)?;
+                    if staged > 0 {
+                        out.try_extend_from_slice(&stage[..staged])?;
+                        staged = 0;
+                    }
+                    if line_len <= stage.len() {
+                        let nl = name.len();
+                        let dst = &mut stage[..line_len];
+                        dst[..nl].copy_from_slice(name);
+                        dst[nl] = b':';
+                        dst[nl + 1] = b' ';
+                        dst[nl + 2..nl + 2 + value.len()].copy_from_slice(value);
+                        dst[line_len - 2] = b'\r';
+                        dst[line_len - 1] = b'\n';
+                        staged = line_len;
+                    } else if let Some(dst) = out.try_claim_slice(line_len) {
+                        let nl = name.len();
+                        dst[..nl].copy_from_slice(name);
+                        dst[nl + 2..nl + 2 + value.len()].copy_from_slice(value);
+                        (dst[nl], dst[nl + 1], dst[line_len - 2], dst[line_len - 1]) = (b':', b' ', b'\r', b'\n');
+                    } else {
+                        out.reserve(line_len.saturating_add(2));
+                        for s in [name, b": ".as_slice(), value, b"\r\n".as_slice()] {
+                            out.try_extend_from_slice(s)?;
+                        }
                     }
                 }
             }
-            out.try_extend_from_slice(b"\r\n")?;
+            if staged + 2 <= stage.len() {
+                stage[staged] = b'\r';
+                stage[staged + 1] = b'\n';
+                out.try_extend_from_slice(&stage[..staged + 2])?;
+            } else {
+                if staged > 0 {
+                    out.try_extend_from_slice(&stage[..staged])?;
+                }
+                out.try_extend_from_slice(b"\r\n")?;
+            }
             Ok(())
         })
     }
@@ -1834,13 +1871,12 @@ pub fn scan_trailer_line_fast<const CHECK_CTL: bool>(rem: &[u8], max_line: usize
             lim.len() - 32 + m1.trailing_zeros() as usize
         };
         let col = if CHECK_CTL {
-            let c0_lo = c0.first_chunk::<16>()?;
-            let c = mask16(c0_lo, |b| !is_common_hdr_byte(b)).trailing_zeros() as usize;
-            if c > 0 && c <= 16 && c0[c] == b':' {
+            let (chunks16, _) = c0.as_chunks::<16>();
+            let c = mask16(&chunks16[0], |b| !is_common_hdr_byte(b)).trailing_zeros() as usize;
+            if c > 0 && c0[c] == b':' {
                 c
             } else if c == 16 {
-                let c0_hi = c0[16..].first_chunk::<16>()?;
-                let c2 = 16 + mask16(c0_hi, |b| !is_common_hdr_byte(b)).trailing_zeros() as usize;
+                let c2 = 16 + mask16(&chunks16[1], |b| !is_common_hdr_byte(b)).trailing_zeros() as usize;
                 if c2 < 32 && c0[c2] == b':' {
                     c2
                 } else {
