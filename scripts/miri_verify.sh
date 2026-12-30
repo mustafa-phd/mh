@@ -261,7 +261,8 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
         secure_decompression_allowlist_and_gzip_header_cap_alloc
     run_miri "marbhttp-body-secure/digest_verify_quick" --no-default-features -p marbhttp-body-secure --test digest_verify -- \
         constant_time_eq_and_verifier_no_std \
-        verify_digest_body_streaming_pass_and_tamper_no_std
+        verify_digest_body_streaming_pass_tamper_and_accessors_no_std \
+        verify_digest_body_inner_error_latches_stream_aborted_no_std
     run_miri "marbhttp-body-secure/chunked_quick" --no-default-features -p marbhttp-body-secure --test chunked -- rfc9110_trailer_header_parsing_and_inbound_chunked_allowlisting
     run_miri "marbhttp-body-secure/competitor_parity_quick" --no-default-features --features alloc -p marbhttp-body-secure --test competitor_parity -- \
         secure_multipart_body_builder_send_and_policy_enforcement \
