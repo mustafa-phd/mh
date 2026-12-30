@@ -1,5 +1,26 @@
 //! HTTP/3 connection statistics snapshot ([`H3ConnectionStats`]) and opt-in
 //! structured IETF `http3-16` qlog observer hooks ([`H3QlogEvent`], [`H3QlogObserver`]).
+//!
+//! ```
+//! extern crate alloc;
+//! use alloc::sync::Arc;
+//! use core::sync::atomic::{AtomicUsize, Ordering};
+//! use marbhttp_h3::{H3Config, H3Connection, H3QlogEvent, H3QlogObserver};
+//!
+//! struct CountingQlog(AtomicUsize);
+//! impl H3QlogObserver for CountingQlog {
+//!     fn on_event(&self, _event: H3QlogEvent) {
+//!         self.0.fetch_add(1, Ordering::Relaxed);
+//!     }
+//! }
+//!
+//! let mut conn = H3Connection::new_established(H3Config::new());
+//! let observer = Arc::new(CountingQlog(AtomicUsize::new(0)));
+//! conn.set_qlog_observer(Some(observer.clone()));
+//! let _ = conn.open_uni_stream(2, &[0x00]).unwrap();
+//! assert!(observer.0.load(Ordering::Relaxed) >= 1);
+//! assert_eq!(conn.stats().active_streams, 0);
+//! ```
 
 use crate::error::H3ErrorCode;
 use alloc::sync::Arc;
@@ -154,6 +175,7 @@ pub(crate) struct HotStats {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ColdStats {
+    pub(crate) hot_hi: [u32; 8],
     pub(crate) qpack_encoder_bytes_sent: u64,
     pub(crate) qpack_encoder_bytes_recv: u64,
     pub(crate) qpack_decoder_bytes_sent: u64,

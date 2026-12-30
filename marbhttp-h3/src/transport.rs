@@ -865,7 +865,7 @@ impl H3TransportDriver {
     #[doc = "Returns the number of currently tracked non-critical/pending unidirectional streams."]
     #[inline]
     pub fn tracked_uni_stream_count(&self) -> usize {
-        self.ext.as_deref().map_or(0, |e| e.unknown_uni_streams.len() + e.pending_uni.len() + e.push_bufs.len())
+        self.conn.ext_uni_stream_count() + self.ext.as_deref().map_or(0, |e| e.unknown_uni_streams.len() + e.pending_uni.len() + e.push_bufs.len())
     }
     #[doc = "Returns `true` if any outbound control, QPACK, bidirectional, push, or WebTransport stream bytes are queued awaiting QUIC flow control."]
     #[inline]
@@ -1816,12 +1816,25 @@ impl H3TransportDriver {
                 return Ok(());
             }
             let (hdr, prev_len, total) = accum_prefix(pending.unwrap_or(([0u8; 8], 0)), data);
+            self.conn.check_peer_uni_stream_id(sid)?;
+            match UniStreamType::decode(&hdr[..total]) {
+                Ok((ty, _)) => {
+                    if !ty.is_critical() && (!fin || matches!(ty, UniStreamType::Push | UniStreamType::WebTransport) || matches!(ty, UniStreamType::Unknown(raw) if self.conn.is_extension_uni_stream_type_registered(raw)))
+                    {
+                        self.check_uni_limit(transport, sid, pending.is_none())?;
+                    }
+                }
+                Err(H3Error::Incomplete) if !fin => {
+                    self.check_uni_limit(transport, sid, pending.is_none())?;
+                    self.ext_mut().set_pending_uni(sid, PendingUniKind::Type, hdr, total as u8);
+                    return Ok(());
+                }
+                Err(H3Error::Incomplete) => return Err(H3Error::FrameError),
+                Err(e) => return Err(e),
+            }
             match self.conn.open_uni_stream(sid, &hdr[..total]) {
                 Ok((ty, consumed)) => {
                     if !ty.is_critical() {
-                        if !fin || matches!(ty, UniStreamType::Push | UniStreamType::WebTransport) {
-                            self.check_uni_limit(transport, sid, pending.is_none())?;
-                        }
                         match ty {
                             UniStreamType::Push => {
                                 self.ext_mut().set_pending_uni(sid, PendingUniKind::PushId, [0u8; 8], 0);
@@ -1848,12 +1861,6 @@ impl H3TransportDriver {
                     }
                     (ty, consumed.saturating_sub(prev_len))
                 }
-                Err(H3Error::Incomplete) if !fin => {
-                    self.check_uni_limit(transport, sid, pending.is_none())?;
-                    self.ext_mut().set_pending_uni(sid, PendingUniKind::Type, hdr, total as u8);
-                    return Ok(());
-                }
-                Err(H3Error::Incomplete) => return Err(H3Error::FrameError),
                 Err(e) => {
                     if e == H3Error::StreamCreationError {
                         let _ = transport.stop_sending(sid, H3ErrorCode::StreamCreationError);
@@ -2573,9 +2580,10 @@ impl H3TransportDriver {
         bail_if!(sid > MAX_VARINT, H3Error::IdError);
         self.tx_wire_buf.clear();
         self.conn.encode_local_control_stream(&mut self.tx_wire_buf)?;
+        let settings_payload_len = self.tx_wire_buf.get(1..).and_then(|b| crate::frame::H3FrameHeader::decode(b).ok()).map_or(0, |(h, _)| h.length);
         self.local_control_stream_id = sid;
         self.conn.note_local_uni_stream_opened(sid, 0x00, false);
-        self.conn.note_local_settings_sent(sid);
+        self.conn.note_local_settings_sent(sid, settings_payload_len);
         let max_buf = self.max_frame_buf().min(self.max_total_stream_buf());
         self.send_or_queue_control(transport, sid, max_buf)
     }
@@ -2738,10 +2746,14 @@ impl H3TransportDriver {
     }
     #[inline]
     fn check_ext_uni_open(&self, sid: u64) -> Result<(), H3Error> {
-        if let Some(e) = self.ext.as_deref() {
+        bail_if!(self.is_local_critical_uni(sid), H3Error::IdError);
+        let active = if let Some(e) = self.ext.as_deref() {
             bail_if!(e.out_push_state.contains_key(sid) || e.out_wt_uni.contains_key(sid) || e.out_ext_uni.contains_key(sid), H3Error::IdError);
-            bail_if!(e.out_push_state.len() + e.out_wt_uni.len() + e.out_ext_uni.len() >= self.conn.config().max_uni_streams, H3Error::MaxConcurrentStreamsExceeded);
-        }
+            e.out_push_state.len() + e.out_wt_uni.len() + e.out_ext_uni.len()
+        } else {
+            0
+        };
+        bail_if!(active >= self.conn.config().max_uni_streams, H3Error::MaxConcurrentStreamsExceeded);
         Ok(())
     }
     #[inline]
@@ -3857,7 +3869,8 @@ impl<'a> QuinnProtoTransport<'a> {
         fn dc<'a, T: 'static>(hs: &'a dyn core::any::Any, f: impl FnOnce(&'a T) -> &'a [u8]) -> Option<&'a [u8]> {
             hs.downcast_ref::<T>().map(f)
         }
-        dc::<Vec<u8>>(hs, Vec::as_slice)
+        dc::<quinn_proto::crypto::rustls::HandshakeData>(hs, |d| d.protocol.as_deref().unwrap_or(&[]))
+            .or_else(|| dc::<Vec<u8>>(hs, Vec::as_slice))
             .or_else(|| dc::<Option<Vec<u8>>>(hs, |v| v.as_deref().unwrap_or(&[])))
             .or_else(|| dc::<&'static [u8]>(hs, |v| *v))
             .or_else(|| dc::<Option<&'static [u8]>>(hs, |v| v.unwrap_or(&[])))
@@ -3955,17 +3968,27 @@ impl<'a> QuinnProtoTransport<'a> {
         }
         Ok(())
     }
+    fn drain_accepted_uni_streams<F: FnMut(H3Event<'_>, &H3Connection)>(&mut self, driver: &mut H3TransportDriver, on_event: &mut F) -> Result<(), H3Error> {
+        if !self.is_disabled_zero_rtt(driver) && !(self.conn.is_closed() || self.conn.is_drained()) {
+            while let Some(id) = self.conn.streams().accept(quinn_proto::Dir::Uni) {
+                self.drain_stream_readable(driver, u64::from(id), on_event)?;
+            }
+        }
+        Ok(())
+    }
     #[doc = "Drains all pending `quinn_proto::Event` notifications, readable streams, datagrams, and `STOP_SENDING` signals into `driver`."]
     pub fn poll_events<F: FnMut(H3Event<'_>, &H3Connection)>(&mut self, driver: &mut H3TransportDriver, mut on_event: F) -> Result<(), H3Error> {
         if !(self.conn.is_closed() || self.conn.is_drained()) {
             self.sync_lifecycle(driver)?;
         }
         self.poll_stopped(driver, &mut on_event)?;
+        self.drain_accepted_uni_streams(driver, &mut on_event)?;
         while let Some(ev) = self.conn.poll() {
             match ev {
                 quinn_proto::Event::HandshakeDataReady | quinn_proto::Event::Connected => {
                     if !(self.conn.is_closed() || self.conn.is_drained()) {
                         self.sync_lifecycle(driver)?;
+                        self.drain_accepted_uni_streams(driver, &mut on_event)?;
                     }
                 }
                 quinn_proto::Event::ConnectionLost { reason } => {
@@ -3981,15 +4004,22 @@ impl<'a> QuinnProtoTransport<'a> {
                     }
                 }
                 quinn_proto::Event::Stream(quinn_proto::StreamEvent::Opened { dir }) => {
-                    while let Some(id) = self.conn.streams().accept(dir) {
-                        self.drain_stream_readable(driver, u64::from(id), &mut on_event)?;
+                    if !(dir == quinn_proto::Dir::Uni && self.is_disabled_zero_rtt(driver)) {
+                        while let Some(id) = self.conn.streams().accept(dir) {
+                            self.drain_stream_readable(driver, u64::from(id), &mut on_event)?;
+                        }
                     }
                 }
                 quinn_proto::Event::Stream(quinn_proto::StreamEvent::Readable { id }) => {
                     self.drain_stream_readable(driver, u64::from(id), &mut on_event)?;
                 }
                 quinn_proto::Event::Stream(quinn_proto::StreamEvent::Writable { .. }) => {
-                    let _ = driver.flush_pending(self)?;
+                    match driver.flush_pending(self) {
+                        Ok(_) => {}
+                        Err(e) if !e.is_connection_error() => {}
+                        Err(e) => return Err(e),
+                    }
+                    self.poll_stopped(driver, &mut on_event)?;
                 }
                 quinn_proto::Event::Stream(quinn_proto::StreamEvent::Stopped { id, error_code }) => {
                     dispatch_adapter_event(self, driver, stream_stopped_event(u64::from(id), error_code.into_inner()), &mut on_event)?;

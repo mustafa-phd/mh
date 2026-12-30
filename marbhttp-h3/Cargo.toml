@@ -5,7 +5,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/mustafa-phd/mh"
 documentation = "https://docs.rs/marbhttp-h3"
 readme = "README.md"
-description = "marbhttp-h3: HTTP/3 (RFC 9114) framing, QPACK (RFC 9204), and QUIC header/lifecycle state-machine crate with zero external runtime dependencies, no_std support, and optional tokio-quiche / quinn-proto adapters."
+description = "marbhttp-h3: HTTP/3 (RFC 9114) framing, QPACK (RFC 9204), MASQUE CONNECT-UDP/CONNECT-IP + RFC 9484 ICMP, custom extension uni-streams, stats/qlog, and QUIC lifecycle state-machine crate with zero external runtime dependencies, no_std/alloc support, and optional tokio-quiche / quinn-proto adapters."
 keywords = ["http3", "quic", "qpack", "no_std", "security"]
 categories = ["network-programming", "no-std", "parser-implementations", "web-programming"]
 edition = "2024"
@@ -31,6 +31,7 @@ tokio-quiche = [
 quinn-proto = [
     "std",
     "dep:quinn-proto",
+    "quinn-proto/rustls-ring",
     "dep:bytes",
 ]
 

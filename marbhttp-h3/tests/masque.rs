@@ -585,3 +585,79 @@ fn masque_connect_ip_icmp_tunneled_validation_blocks_spoofing() {
         assert!(!format!("{e}").is_empty());
     }
 }
+
+#[test]
+fn masque_direct_icmpv4_and_icmpv6_builders_and_errors() {
+    use marbhttp_h3::masque::{
+        build_icmpv4_dest_unreachable, build_icmpv4_error, build_icmpv4_fragmentation_needed, build_icmpv4_time_exceeded, build_icmpv6_dest_unreachable, build_icmpv6_error, build_icmpv6_packet_too_big,
+        build_icmpv6_time_exceeded, parse_icmp_error_packet, Icmpv4Error, Icmpv6Error, IpPacketError,
+    };
+    use marbhttp_h3::SliceSink;
+
+    let proxy_v4 = Ipv4Addr::new(192, 0, 2, 1);
+    let cli_v4 = [192, 0, 2, 10];
+    let dst_v4 = [198, 51, 100, 20];
+    let inv4 = make_ipv4_packet(cli_v4, dst_v4, 17, 1, &[], b"udp-v4");
+
+    let proxy_v6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+    let cli_v6 = Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 10).octets();
+    let dst_v6 = Ipv6Addr::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 20).octets();
+    let inv6 = make_ipv6_packet(cli_v6, dst_v6, 17, 1, b"udp-v6");
+
+    // Direct ICMPv4 builders + generic build_icmpv4_error.
+    let mut out = Vec::new();
+    let n = build_icmpv4_time_exceeded(proxy_v4, &inv4, &mut out).unwrap();
+    assert_eq!(n, out.len());
+    let info = parse_icmp_error_packet(&out).unwrap();
+    assert_eq!((info.version, info.icmp_type, info.icmp_code), (4, 11, 0));
+
+    out.clear();
+    build_icmpv4_fragmentation_needed(proxy_v4, &inv4, 1280, &mut out).unwrap();
+    let info = parse_icmp_error_packet(&out).unwrap();
+    assert_eq!((info.icmp_type, info.icmp_code, u16::from_be_bytes([info.rest_of_header[2], info.rest_of_header[3]])), (3, 4, 1280));
+
+    out.clear();
+    build_icmpv4_dest_unreachable(proxy_v4, &inv4, 13, &mut out).unwrap();
+    let info = parse_icmp_error_packet(&out).unwrap();
+    assert_eq!((info.icmp_type, info.icmp_code), (3, 13));
+
+    out.clear();
+    build_icmpv4_error(proxy_v4, &inv4, Icmpv4Error::TimeExceeded { code: 1 }, &mut out).unwrap();
+    let info = parse_icmp_error_packet(&out).unwrap();
+    assert_eq!((info.icmp_type, info.icmp_code), (11, 1));
+
+    // Version mismatch & SliceSink BufferTooSmall rollback for ICMPv4.
+    assert_eq!(build_icmpv4_time_exceeded(proxy_v4, &inv6, &mut Vec::new()), Err(IpPacketError::UnsupportedVersion));
+    let mut tiny = [0u8; 16];
+    let mut sink = SliceSink::new(&mut tiny);
+    assert_eq!(build_icmpv4_time_exceeded(proxy_v4, &inv4, &mut sink), Err(IpPacketError::BufferTooSmall));
+    assert!(sink.as_slice().is_empty());
+
+    // Direct ICMPv6 builders + generic build_icmpv6_error.
+    out.clear();
+    build_icmpv6_time_exceeded(proxy_v6, &inv6, &mut out).unwrap();
+    let info = parse_icmp_error_packet(&out).unwrap();
+    assert_eq!((info.version, info.icmp_type, info.icmp_code), (6, 3, 0));
+
+    out.clear();
+    build_icmpv6_packet_too_big(proxy_v6, &inv6, 1350, &mut out).unwrap();
+    let info = parse_icmp_error_packet(&out).unwrap();
+    assert_eq!((info.icmp_type, info.icmp_code, u32::from_be_bytes(info.rest_of_header)), (2, 0, 1350));
+
+    out.clear();
+    build_icmpv6_dest_unreachable(proxy_v6, &inv6, 4, &mut out).unwrap();
+    let info = parse_icmp_error_packet(&out).unwrap();
+    assert_eq!((info.icmp_type, info.icmp_code), (1, 4));
+
+    out.clear();
+    build_icmpv6_error(proxy_v6, &inv6, Icmpv6Error::TimeExceeded { code: 1 }, &mut out).unwrap();
+    let info = parse_icmp_error_packet(&out).unwrap();
+    assert_eq!((info.icmp_type, info.icmp_code), (3, 1));
+
+    // Version mismatch & SliceSink BufferTooSmall rollback for ICMPv6.
+    assert_eq!(build_icmpv6_time_exceeded(proxy_v6, &inv4, &mut Vec::new()), Err(IpPacketError::UnsupportedVersion));
+    let mut tiny6 = [0u8; 32];
+    let mut sink6 = SliceSink::new(&mut tiny6);
+    assert_eq!(build_icmpv6_time_exceeded(proxy_v6, &inv6, &mut sink6), Err(IpPacketError::BufferTooSmall));
+    assert!(sink6.as_slice().is_empty());
+}
