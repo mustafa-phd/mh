@@ -288,6 +288,16 @@ pub(super) const fn is_builtin_frame_type(frame_type: u8) -> bool {
 }
 
 #[inline]
+pub(super) fn is_valid_h2_field_value(value: &[u8]) -> bool {
+    if let (Some(&f), Some(&l)) = (value.first(), value.last())
+        && (matches!(f, b' ' | b'\t') || matches!(l, b' ' | b'\t'))
+    {
+        return false;
+    }
+    !value.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f)
+}
+
+#[inline]
 fn int_map_with_seed<V>(seed: u64) -> IntMap<V> {
     if seed != 0 {
         IntMap::with_seed(seed)
@@ -373,6 +383,7 @@ impl CapsuleState {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ColdQueues {
     pub(super) pending_priorities: IntMap<StreamPriority>,
+    pub(super) pending_priority_min_sid: u32,
     pub(crate) stream_recv_windows: IntMap<StreamRecvWindow>,
     pub(crate) pending_local_settings: VecDeque<PendingLocalSettings>,
     pub(super) local_reset_streams: BoundedIdSet,
@@ -384,6 +395,8 @@ pub(crate) struct ColdQueues {
     pub(super) pending_replies: VecDeque<PendingReply>,
     pub(super) pending_conn_window_update: bool,
     pub(super) queued_goaway_last_stream_id: u32,
+    pub(super) local_goaway_fatal: bool,
+    pub(super) queued_goaway_fatal: bool,
     window_epoch: u64,
     pub(crate) active_conn_recv_window: u32,
     pub(crate) pending_conn_release: u32,
@@ -810,7 +823,9 @@ impl H2Connection {
     fn reset_for_upgrade(&mut self, config: &H2Config, clear_scratch: bool) {
         self.config = *config;
         let (enc_cap, flags) = Self::normalize_config_in_place(&mut self.config);
-        self.hpack.reset_for_upgrade(self.config.header_table_size);
+        if self.hpack.dynamic_table().max_size() != self.config.header_table_size || !self.hpack.dynamic_table().is_empty() {
+            self.hpack.reset_for_upgrade(self.config.header_table_size);
+        }
         if clear_scratch {
             self.scratch.clear();
         }
@@ -993,8 +1008,25 @@ impl H2Connection {
         (self.is_peer_initiated(sid) && sid <= self.last_remote_stream_id) || (self.is_local_initiated(sid) && sid <= self.last_local_stream_id)
     }
     #[inline(always)]
-    pub(super) const fn is_goaway_refused(&self, sid: u32) -> bool {
-        self.is_peer_initiated(sid) && self.local_goaway_last_stream_id != GOAWAY_NONE && sid >= self.local_goaway_last_stream_id
+    pub(crate) fn effective_local_goaway_encoded(&self) -> u32 {
+        let a = self.local_goaway_last_stream_id;
+        let b = self.cold.as_deref().map_or(GOAWAY_NONE, |c| c.queued_goaway_last_stream_id);
+        if a == GOAWAY_NONE {
+            b
+        } else if b == GOAWAY_NONE {
+            a
+        } else {
+            a.min(b)
+        }
+    }
+    #[inline(always)]
+    pub(super) fn has_fatal_local_goaway(&self) -> bool {
+        self.cold.as_deref().is_some_and(|c| c.local_goaway_fatal || c.queued_goaway_fatal)
+    }
+    #[inline(always)]
+    pub(super) fn is_goaway_refused(&self, sid: u32) -> bool {
+        let ga = self.effective_local_goaway_encoded();
+        self.is_peer_initiated(sid) && ga != GOAWAY_NONE && sid >= ga
     }
     #[inline(always)]
     pub(super) fn is_known_stream(&self, sid: u32) -> bool {
@@ -1311,8 +1343,12 @@ impl H2Connection {
     #[inline(always)]
     pub(super) fn advance_last_remote_stream_id(&mut self, sid: u32, inclusive: bool) {
         self.last_remote_stream_id = sid;
-        if self.cold.is_some() {
-            self.prune_pending_priorities(if inclusive { sid } else { sid.saturating_sub(1) });
+        let max_sid = if inclusive { sid } else { sid.saturating_sub(1) };
+        if let Some(c) = self.cold.as_deref()
+            && c.pending_priority_min_sid != 0
+            && c.pending_priority_min_sid <= max_sid
+        {
+            self.prune_pending_priorities(max_sid);
         }
     }
     #[cold]
@@ -1320,18 +1356,25 @@ impl H2Connection {
     fn prune_pending_priorities(&mut self, max_sid: u32) {
         let Some(c) = self.cold.as_deref_mut() else { return };
         if c.pending_priorities.is_empty() {
+            c.pending_priority_min_sid = 0;
             return;
         }
-        let (mut stale, mut n) = ([0u32; MAX_PENDING_PRIORITIES], 0usize);
+        let (mut stale, mut n, mut next_min) = ([0u32; MAX_PENDING_PRIORITIES], 0usize, 0u32);
         c.pending_priorities.for_each_mut(|k, _| {
-            if k <= max_sid as u64 && n < stale.len() {
-                stale[n] = k as u32;
-                n += 1;
+            let sid = k as u32;
+            if sid <= max_sid {
+                if n < stale.len() {
+                    stale[n] = sid;
+                    n += 1;
+                }
+            } else if next_min == 0 || sid < next_min {
+                next_min = sid;
             }
         });
         for &sid in &stale[..n] {
             c.pending_priorities.remove(sid as u64);
         }
+        c.pending_priority_min_sid = next_min;
     }
     #[cold]
     #[inline(never)]
@@ -1497,5 +1540,35 @@ impl H2Connection {
     #[inline(always)]
     pub fn from_client_h2c_upgrade_with_method_and_seed(config: H2Config, method: RequestMethod, seed: u64, out: &mut (impl ByteSink + ?Sized)) -> Result<(Self, usize), H2Error> {
         Self::from_client_h2c_upgrade_inner(config, method, Some(seed), &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
+    }
+    #[inline(never)]
+    fn reset_client_h2c_upgrade_into(&mut self, config: H2Config, method: RequestMethod, raw_response: Option<&[u8]>, out: &mut dyn ByteSink) -> Result<(usize, usize), H2Error> {
+        ensure!(config.allow_h2c_upgrade, H2Error::H2cUpgradeDisabled);
+        ensure!(method != RequestMethod::Connect, H2Error::InvalidH2cUpgrade);
+        ensure!(config.max_local_concurrent_streams > 0, H2Error::MaxConcurrentStreamsExceeded);
+        let consumed = match raw_response {
+            Some(raw) => crate::h2c::validate_h2c_upgrade_response(raw, &config.header_security)?,
+            None => 0,
+        };
+        let cli_cfg = config.with_role(H2Role::Client);
+        self.reset_for_upgrade(&cli_cfg, true);
+        let written = marbhttp_header_secure::binary_http::write_atomic(out, |out| -> Result<(), H2Error> {
+            self.write_client_preface(out)?;
+            self.send_local_settings(out)?;
+            Ok(())
+        })?;
+        self.last_local_stream_id = 1;
+        self.insert_stream(1, StreamInit { state: StreamState::HalfClosedLocal, expected: None, out_expected: None, headers_received: false, local_headers_sent: true, method, priority: StreamPriority::DEFAULT })?;
+        Ok((consumed, written))
+    }
+    /// Completes a client-side cleartext HTTP/1.1 `Upgrade: h2c` handshake into an existing pooled [`H2Connection`], reusing its retained capacity without heap allocation.
+    #[inline(always)]
+    pub fn from_client_h2c_upgrade_into(&mut self, config: H2Config, method: RequestMethod, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+        self.reset_client_h2c_upgrade_into(config, method, None, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out)).map(|(_, w)| w)
+    }
+    /// Validates a raw HTTP/1.1 `101 Switching Protocols` server response (`Connection: Upgrade`, `Upgrade: h2c`, rejecting `Connection: close`) and completes the client-side cleartext `h2c` upgrade into an existing pooled [`H2Connection`], returning `(response_bytes_consumed, preface_and_settings_bytes_written)`.
+    #[inline(always)]
+    pub fn from_client_h2c_upgrade_response_into(&mut self, config: H2Config, method: RequestMethod, raw_response: &[u8], out: &mut (impl ByteSink + ?Sized)) -> Result<(usize, usize), H2Error> {
+        self.reset_client_h2c_upgrade_into(config, method, Some(raw_response), &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
     }
 }

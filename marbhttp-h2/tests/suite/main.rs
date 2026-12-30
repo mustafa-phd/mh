@@ -4,6 +4,7 @@ mod common;
 mod conn;
 mod extensions;
 mod h2c;
+mod hardening_and_rfc;
 mod hpack;
 mod lifecycle;
 mod parity;

@@ -305,6 +305,21 @@ impl HeaderBlockScratch {
         Ok(Some(w))
     }
 
+    /// Returns `true` if two or more `cookie` headers are present in this scratch buffer.
+    #[inline]
+    pub(crate) fn has_multiple_cookies(&self) -> bool {
+        let mut count = 0usize;
+        for (name, _) in self.iter() {
+            if name == b"cookie" {
+                count += 1;
+                if count >= 2 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Recombines multiple RFC 9113 §8.2.3 `cookie` field lines in-place into a single `"; "`-delimited `cookie` header at the first `cookie` position, returning `true` if recombination occurred.
     #[cold]
     #[inline(never)]
@@ -343,7 +358,7 @@ impl HeaderBlockScratch {
             if name == b"cookie" {
                 if !emitted_cookie {
                     emitted_cookie = true;
-                    let _ = new_block.push_prefixed(b"cookie", &[], &combined);
+                    new_block.push_with_flags(b"cookie", &combined, false, false, cookie_ni);
                     if cookie_ni && out_idx < BLOCK_HDR_MAX {
                         new_ni_mask |= 1u64 << out_idx;
                     }
@@ -351,12 +366,15 @@ impl HeaderBlockScratch {
                 }
                 continue;
             }
-            let sh = new_block.push_prefixed(name, &[], val);
-            if self.is_never_indexed(i) && out_idx < BLOCK_HDR_MAX {
+            let ni = self.is_never_indexed(i);
+            let ns = new_block.append_bytes(name);
+            let vs = new_block.append_bytes(val);
+            new_block.push_span_header(SpanHeader { name: ns, value: vs }, false, false, ni);
+            if ni && out_idx < BLOCK_HDR_MAX {
                 new_ni_mask |= 1u64 << out_idx;
             }
             if name == b"priority" && new_prio.off == u32::MAX {
-                new_prio = sh.value;
+                new_prio = vs;
             }
             out_idx += 1;
         }

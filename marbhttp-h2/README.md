@@ -28,7 +28,7 @@ with `marbhttp-header-secure`.
     `send_response`, `send_data`, `send_data_partial`, `send_trailers`,
     `send_trailers_map` / `encode_trailers_map`, `send_local_settings`,
     `send_settings_ack`, `send_window_update`, `send_ping`, `send_rst_stream`,
-    `send_goaway`, `send_priority_update`, `send_altsvc`, `send_origin`) generic
+    `send_goaway`, `send_priority_update`, `send_push_priority_update`, `send_altsvc`, `send_origin`) generic
     over `ByteSink` (re-exported alongside `SliceSink` for fixed-buffer encoding),
     with automatic `CONTINUATION` splitting when header blocks exceed
     `max_frame_size`, declarative RFC 9113 §10.7 outbound padding
@@ -43,8 +43,9 @@ with `marbhttp-header-secure`.
     (`local_enable_push`, `peer_enable_push`, `is_pushed_stream`).
   - **Extensions (`ALTSVC` RFC 7838, `ORIGIN` RFC 8336, Extensible Priorities RFC 9218, Custom Frames/Settings, & RFC 9297 Capsules)**:
     `Frame::{AltSvc, Origin, PriorityUpdate}`, `H2Event::{AltSvc, Origin, ExtensionFrame, Capsule}`,
-    `send_altsvc`, `send_origin`, `send_priority_update`, `send_extension_frame`,
-    `register_extension_frame_type`, `unregister_extension_frame_type`, `RemoteExtensionSettings`, `StreamPriority`,
+    `send_altsvc`, `send_origin`, `send_priority_update`, `send_push_priority_update`, `send_extension_frame`,
+    `register_extension_frame_type`, `unregister_extension_frame_type`, `RemoteExtensionSettings`, `StreamPriority`
+    (including outbound request `Priority` parsing and RFC 9218 response `Priority` merging),
     RFC 9297 HTTP Capsules (`Capsule`/`H2Capsule`, `CapsuleReader`/`H2CapsuleReader`,
     `decode_capsule`, `encode_capsule`, `send_capsule`), and
     the RFC 9218 `PriorityScheduler` (`H2PriorityScheduler`, `PriorityScheduler::with_seed`,
@@ -58,8 +59,8 @@ with `marbhttp-header-secure`.
     connection rotation (`max_connection_age_us`, `max_connection_age_jitter_pct`,
     `max_connection_age_grace_us`, `max_connection_idle_us`, `H2Error::ConnectionAgeGraceExpired`),
     keep-alive probes (`keep_alive_interval_us`, `keep_alive_timeout_us`), and
-    PING-RTT BDP auto-tuning (`send_bdp_ping`, `on_bdp_ping_ack`).
-  - **Connection & error inspection**: `ActiveStreams`, `FeedOutcome`, `FeedError`,
+    RTT-gated PING-RTT BDP auto-tuning (`send_bdp_ping`, `on_bdp_ping_ack`, `last_rtt_us`, `smoothed_rtt_us`).
+  - **Connection & error inspection**: `ActiveStreams`, `H2ConnectionStats` (`stats()`), `FeedOutcome`, `FeedError`,
     `StreamErrorContext`, and `BoundedVecSink` (re-exported alongside `ByteSink`
     and `SliceSink`).
   - **Two-phase graceful `GOAWAY` (RFC 9113 §6.8)**: `begin_graceful_shutdown`
@@ -88,8 +89,10 @@ with `marbhttp-header-secure`.
   `encode_config_http2_settings` / `decode_http2_settings` /
   `decode_http2_settings_into`,
   and hardened HTTP/1.1 `Upgrade: h2c` handling (`H2Connection::from_h2c_upgrade`,
-  `H2Connection::from_h2c_upgrade_with_seed`, `H2Connection::from_client_h2c_upgrade`,
-  `H2Connection::from_client_h2c_upgrade_with_seed`) that rejects body-bearing upgrades
+  `H2Connection::from_h2c_upgrade_into`, `H2Connection::from_h2c_upgrade_with_seed`,
+  `H2Connection::from_client_h2c_upgrade`, `H2Connection::from_client_h2c_upgrade_into`,
+  `H2Connection::from_client_h2c_upgrade_response_into`,
+  `H2Connection::from_client_h2c_upgrade_with_seed`, `validate_h2c_upgrade_response`) that rejects body-bearing upgrades
   (CWE-444) and safely translates absolute-form targets without promoting query
   strings into `:path`.
 
@@ -158,8 +161,8 @@ assert_eq!((info.status, resp.status, end_stream), (103, 200, false));
 
 Integration suites live in `tests/suite/api_gaps.rs`, `tests/suite/capsule.rs`,
 `tests/suite/conn.rs`, `tests/suite/extensions.rs`, `tests/suite/h2c.rs`,
-`tests/suite/hpack.rs`, `tests/suite/lifecycle.rs`, `tests/suite/sched.rs`,
-`tests/suite/server_push.rs`, and `tests/suite/main.rs` (run
+`tests/suite/hardening_and_rfc.rs`, `tests/suite/hpack.rs`, `tests/suite/lifecycle.rs`,
+`tests/suite/parity.rs`, `tests/suite/sched.rs`, `tests/suite/server_push.rs`, and `tests/suite/main.rs` (run
 `cargo test -p marbhttp-h2`,
 `cargo test --no-default-features --features alloc -p marbhttp-h2`, and
 `cargo test --no-default-features -p marbhttp-h2`).
