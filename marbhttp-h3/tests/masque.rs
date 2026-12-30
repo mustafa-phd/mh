@@ -254,17 +254,6 @@ fn ip_capsule_and_iterators_implement_partial_eq_eq() {
     assert!(dec(&req_wire) == dec(&req_wire) && dec(&route_wire) == dec(&route_wire) && dec(&req_wire) != dec(&route_wire));
 }
 
-fn ipv4_checksum(hdr: &[u8]) -> u16 {
-    let mut sum = 0u32;
-    let (chunks, _) = hdr.as_chunks::<2>();
-    for &c in chunks {
-        sum += u16::from_be_bytes(c) as u32;
-    }
-    sum = (sum & 0xffff) + (sum >> 16);
-    sum = (sum & 0xffff) + (sum >> 16);
-    !(sum as u16)
-}
-
 fn make_ipv4_packet(src: [u8; 4], dst: [u8; 4], proto: u8, ttl: u8, options: &[u8], payload: &[u8]) -> Vec<u8> {
     assert_eq!(options.len() % 4, 0);
     let ihl = 5 + options.len() / 4;
@@ -404,59 +393,45 @@ fn masque_connect_ip_packet_validation_ttl_decrement_and_route_matching() {
     assert!(a6.contains(IpAddr::V6(src6)) && !a6.contains(V6(0x2001, 0xdb9, 0, 0, 0, 0, 0, 1)) && !a6.contains(V4(192, 0, 2, 1)));
 }
 
+fn build_parse_icmp(build: impl FnOnce(&mut Vec<u8>) -> Result<usize, IpPacketError>) -> (Vec<u8>, IcmpErrorInfo) {
+    let mut out = Vec::new();
+    let len = build(&mut out).unwrap();
+    assert_eq!(len, out.len());
+    let info = parse_icmp_error_packet(&out).unwrap();
+    (out, info)
+}
+
+fn assert_icmp_buf_too_small<const N: usize>(build: impl FnOnce(&mut SliceSink<'_>) -> Result<usize, IpPacketError>) {
+    let mut tiny = [0u8; N];
+    let mut sink = SliceSink::new(&mut tiny);
+    assert_eq!(build(&mut sink), Err(IpPacketError::BufferTooSmall));
+    assert!(sink.as_slice().is_empty());
+}
+
 #[test]
 fn masque_connect_ip_icmpv4_and_icmpv6_builders_checksums_and_truncation() {
-    let proxy_v4 = Ipv4Addr::new(192, 0, 2, 254);
-    let client_v4 = [10, 0, 0, 5];
-    let remote_v4 = [198, 51, 100, 42];
+    let (proxy_v4, client_v4, remote_v4) = (Ipv4Addr::new(192, 0, 2, 254), [10, 0, 0, 5], [198, 51, 100, 42]);
     // Odd-length payload to exercise RFC 1071 odd-byte checksum folding.
     let invoking_v4 = make_ipv4_packet(client_v4, remote_v4, 17, 1, &[], b"odd-payload!");
 
-    let mut out = Vec::new();
-    let te_len = build_icmpv4_time_exceeded(proxy_v4, &invoking_v4, &mut out).unwrap();
-    assert_eq!(te_len, out.len());
-    let info = parse_icmp_error_packet(&out).unwrap();
-    assert_eq!(info.outer.version, 4);
-    assert_eq!(info.outer.src, IpAddr::V4(proxy_v4));
-    assert_eq!(info.outer.dst, IpAddr::V4(Ipv4Addr::from(client_v4)));
-    assert_eq!(info.outer.ip_protocol, IP_PROTOCOL_ICMPV4);
-    assert_eq!(info.icmp_type, ICMPV4_TYPE_TIME_EXCEEDED);
-    assert_eq!(info.icmp_code, 0);
-    assert_eq!(info.rest_of_header, [0, 0, 0, 0]);
-    assert_eq!(info.invoking.src, IpAddr::V4(Ipv4Addr::from(client_v4)));
-    assert_eq!(info.invoking.dst, IpAddr::V4(Ipv4Addr::from(remote_v4)));
-    assert_eq!(info.invoking.ip_protocol, 17);
+    let (_, info) = build_parse_icmp(|o| build_icmpv4_time_exceeded(proxy_v4, &invoking_v4, o));
+    assert_eq!(
+        (info.outer.version, info.outer.src, info.outer.dst, info.outer.ip_protocol, info.icmp_type, info.icmp_code, info.rest_of_header),
+        (4, IpAddr::V4(proxy_v4), IpAddr::V4(Ipv4Addr::from(client_v4)), IP_PROTOCOL_ICMPV4, ICMPV4_TYPE_TIME_EXCEEDED, 0, [0, 0, 0, 0])
+    );
+    assert_eq!((info.invoking.src, info.invoking.dst, info.invoking.ip_protocol), (IpAddr::V4(Ipv4Addr::from(client_v4)), IpAddr::V4(Ipv4Addr::from(remote_v4)), 17));
 
-    // Fragmentation Needed with Next-Hop MTU.
-    out.clear();
-    let fn_len = build_icmpv4_fragmentation_needed(proxy_v4, &invoking_v4, 1280, &mut out).unwrap();
-    assert_eq!(fn_len, out.len());
-    let fn_info = parse_icmp_error_packet(&out).unwrap();
-    assert_eq!(fn_info.icmp_type, ICMPV4_TYPE_DEST_UNREACHABLE);
-    assert_eq!(fn_info.icmp_code, ICMPV4_CODE_FRAGMENTATION_NEEDED);
-    assert_eq!(u16::from_be_bytes([fn_info.rest_of_header[2], fn_info.rest_of_header[3]]), 1280);
+    let (_, fn_info) = build_parse_icmp(|o| build_icmpv4_fragmentation_needed(proxy_v4, &invoking_v4, 1280, o));
+    assert_eq!((fn_info.icmp_type, fn_info.icmp_code, u16::from_be_bytes([fn_info.rest_of_header[2], fn_info.rest_of_header[3]])), (ICMPV4_TYPE_DEST_UNREACHABLE, ICMPV4_CODE_FRAGMENTATION_NEEDED, 1280));
 
-    // Destination Unreachable (e.g., code 1 = Host Unreachable).
-    out.clear();
-    let du_len = build_icmpv4_dest_unreachable(proxy_v4, &invoking_v4, 1, &mut out).unwrap();
-    assert_eq!(du_len, out.len());
-    let du_info = parse_icmp_error_packet(&out).unwrap();
-    assert_eq!(du_info.icmp_type, ICMPV4_TYPE_DEST_UNREACHABLE);
-    assert_eq!(du_info.icmp_code, 1);
-    assert_eq!(du_info.rest_of_header, [0, 0, 0, 0]);
+    let (_, du_info) = build_parse_icmp(|o| build_icmpv4_dest_unreachable(proxy_v4, &invoking_v4, 1, o));
+    assert_eq!((du_info.icmp_type, du_info.icmp_code, du_info.rest_of_header), (ICMPV4_TYPE_DEST_UNREACHABLE, 1, [0, 0, 0, 0]));
 
     // Oversized invoking IPv4 packet must truncate cleanly to ICMPV4_MAX_PACKET_LEN (576 B).
     let big_v4 = make_ipv4_packet(client_v4, remote_v4, 6, 1, &[], &[0xabu8; 1000]);
-    out.clear();
-    let big_len = build_icmpv4_time_exceeded(proxy_v4, &big_v4, &mut out).unwrap();
-    assert_eq!(big_len, ICMPV4_MAX_PACKET_LEN);
-    assert_eq!(parse_icmp_error_packet(&out).unwrap().invoking.dst, IpAddr::V4(Ipv4Addr::from(remote_v4)));
-
-    // BufferTooSmall error when fixed output sink is insufficient.
-    let mut tiny_buf = [0u8; 20];
-    let mut tiny = SliceSink::new(&mut tiny_buf);
-    assert_eq!(build_icmpv4_time_exceeded(proxy_v4, &invoking_v4, &mut tiny), Err(IpPacketError::BufferTooSmall));
-    assert_eq!(tiny.as_slice().len(), 0);
+    let (big_out, big_info) = build_parse_icmp(|o| build_icmpv4_time_exceeded(proxy_v4, &big_v4, o));
+    assert_eq!((big_out.len(), big_info.invoking.dst), (ICMPV4_MAX_PACKET_LEN, IpAddr::V4(Ipv4Addr::from(remote_v4))));
+    assert_icmp_buf_too_small::<20>(|s| build_icmpv4_time_exceeded(proxy_v4, &invoking_v4, s));
 
     // ICMPv6 builders: Time Exceeded, Packet Too Big, Destination Unreachable, and 1280-byte truncation.
     let proxy_v6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0xff);
@@ -464,61 +439,36 @@ fn masque_connect_ip_icmpv4_and_icmpv6_builders_checksums_and_truncation() {
     let remote_v6 = Ipv6Addr::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 9).octets();
     let invoking_v6 = make_ipv6_packet(client_v6, remote_v6, 17, 1, b"v6-odd-data");
 
-    let mut out6 = Vec::new();
-    let ptb_len = build_icmpv6_packet_too_big(proxy_v6, &invoking_v6, 1280, &mut out6).unwrap();
-    assert_eq!(ptb_len, out6.len());
-    let ptb_info = parse_icmp_error_packet(&out6).unwrap();
-    assert_eq!(ptb_info.outer.version, 6);
-    assert_eq!(ptb_info.outer.src, IpAddr::V6(proxy_v6));
-    assert_eq!(ptb_info.outer.dst, IpAddr::V6(Ipv6Addr::from(client_v6)));
-    assert_eq!(ptb_info.outer.ip_protocol, IP_PROTOCOL_ICMPV6);
-    assert_eq!(ptb_info.icmp_type, ICMPV6_TYPE_PACKET_TOO_BIG);
-    assert_eq!(ptb_info.icmp_code, 0);
-    assert_eq!(u32::from_be_bytes(ptb_info.rest_of_header), 1280);
-    assert_eq!(ptb_info.invoking.src, IpAddr::V6(Ipv6Addr::from(client_v6)));
-    assert_eq!(ptb_info.invoking.dst, IpAddr::V6(Ipv6Addr::from(remote_v6)));
+    let (_, ptb) = build_parse_icmp(|o| build_icmpv6_packet_too_big(proxy_v6, &invoking_v6, 1280, o));
+    assert_eq!(
+        (ptb.outer.version, ptb.outer.src, ptb.outer.dst, ptb.outer.ip_protocol, ptb.icmp_type, ptb.icmp_code, u32::from_be_bytes(ptb.rest_of_header)),
+        (6, IpAddr::V6(proxy_v6), IpAddr::V6(Ipv6Addr::from(client_v6)), IP_PROTOCOL_ICMPV6, ICMPV6_TYPE_PACKET_TOO_BIG, 0, 1280)
+    );
+    assert_eq!((ptb.invoking.src, ptb.invoking.dst), (IpAddr::V6(Ipv6Addr::from(client_v6)), IpAddr::V6(Ipv6Addr::from(remote_v6))));
 
-    out6.clear();
-    let te6_len = build_icmpv6_time_exceeded(proxy_v6, &invoking_v6, &mut out6).unwrap();
-    assert_eq!(te6_len, out6.len());
-    assert_eq!(parse_icmp_error_packet(&out6).unwrap().icmp_type, ICMPV6_TYPE_TIME_EXCEEDED);
-
-    out6.clear();
-    let du6_len = build_icmpv6_dest_unreachable(proxy_v6, &invoking_v6, 1, &mut out6).unwrap();
-    assert_eq!(du6_len, out6.len());
-    let du6_info = parse_icmp_error_packet(&out6).unwrap();
-    assert_eq!((du6_info.icmp_type, du6_info.icmp_code), (ICMPV6_TYPE_DEST_UNREACHABLE, 1));
+    assert_eq!(build_parse_icmp(|o| build_icmpv6_time_exceeded(proxy_v6, &invoking_v6, o)).1.icmp_type, ICMPV6_TYPE_TIME_EXCEEDED);
+    let (_, du6) = build_parse_icmp(|o| build_icmpv6_dest_unreachable(proxy_v6, &invoking_v6, 1, o));
+    assert_eq!((du6.icmp_type, du6.icmp_code), (ICMPV6_TYPE_DEST_UNREACHABLE, 1));
 
     let big_v6 = make_ipv6_packet(client_v6, remote_v6, 6, 1, &[0xcdu8; 1500]);
-    out6.clear();
-    let big6_len = build_icmpv6_packet_too_big(proxy_v6, &big_v6, 1280, &mut out6).unwrap();
-    assert_eq!(big6_len, ICMPV6_MAX_PACKET_LEN);
-    assert_eq!(u32::from_be_bytes(parse_icmp_error_packet(&out6).unwrap().rest_of_header), 1280);
+    let (big6_out, big6_info) = build_parse_icmp(|o| build_icmpv6_packet_too_big(proxy_v6, &big_v6, 1280, o));
+    assert_eq!((big6_out.len(), u32::from_be_bytes(big6_info.rest_of_header)), (ICMPV6_MAX_PACKET_LEN, 1280));
 
     // Version mismatch on invoking packet must be rejected.
-    out.clear();
-    out6.clear();
-    assert_eq!(build_icmpv4_time_exceeded(proxy_v4, &invoking_v6, &mut out), Err(IpPacketError::UnsupportedVersion));
-    assert_eq!(build_icmpv6_time_exceeded(proxy_v6, &invoking_v4, &mut out6), Err(IpPacketError::UnsupportedVersion));
+    assert_eq!(build_icmpv4_time_exceeded(proxy_v4, &invoking_v6, &mut Vec::new()), Err(IpPacketError::UnsupportedVersion));
+    assert_eq!(build_icmpv6_time_exceeded(proxy_v6, &invoking_v4, &mut Vec::new()), Err(IpPacketError::UnsupportedVersion));
 }
 
 #[test]
 fn masque_connect_ip_icmp_tunneled_validation_blocks_spoofing() {
-    let proxy_v4 = Ipv4Addr::new(192, 0, 2, 254);
-    let client_a_v4 = [10, 0, 0, 10];
-    let client_b_v4 = [10, 0, 0, 20];
-    let allowed_dst_v4 = [198, 51, 100, 5];
-    let forbidden_dst_v4 = [203, 0, 113, 9];
-
+    let (proxy_v4, client_a_v4, client_b_v4, allowed_dst_v4, forbidden_dst_v4) = (Ipv4Addr::new(192, 0, 2, 254), [10, 0, 0, 10], [10, 0, 0, 20], [198, 51, 100, 5], [203, 0, 113, 9]);
     let assigned_a = [AssignedAddress { request_id: 1, addr: IpAddr::V4(Ipv4Addr::from(client_a_v4)), prefix_len: 32 }];
     let routes_a = [IpAddressRange { start: V4(198, 51, 100, 0), end: V4(198, 51, 100, 255), ip_protocol: 17 }];
 
     // Valid ICMPv4 error for client A's assigned IP and allowed UDP route.
     let invoking_ok = make_ipv4_packet(client_a_v4, allowed_dst_v4, 17, 1, &[], b"udp-datagram");
-    let mut pkt = Vec::new();
-    build_icmpv4_time_exceeded(proxy_v4, &invoking_ok, &mut pkt).unwrap();
-    let validated = validate_tunneled_icmp_error(&pkt, &assigned_a, &routes_a).unwrap();
-    assert_eq!(validated.invoking.src, IpAddr::V4(Ipv4Addr::from(client_a_v4)));
+    let (pkt, _) = build_parse_icmp(|o| build_icmpv4_time_exceeded(proxy_v4, &invoking_ok, o));
+    assert_eq!(validate_tunneled_icmp_error(&pkt, &assigned_a, &routes_a).unwrap().invoking.src, IpAddr::V4(Ipv4Addr::from(client_a_v4)));
 
     // Corrupted ICMP checksum must be rejected.
     let mut bad_csum = pkt.clone();
@@ -535,22 +485,11 @@ fn masque_connect_ip_icmp_tunneled_validation_blocks_spoofing() {
     let spoofed_pkt = make_ipv4_packet(proxy_v4.octets(), client_a_v4, IP_PROTOCOL_ICMPV4, 64, &[], &spoof_icmp);
     assert_eq!(validate_tunneled_icmp_error(&spoofed_pkt, &assigned_a, &routes_a), Err(IpPacketError::SpoofedInvokingPacket));
 
-    // Unassigned client IP (outer dst == invoking src == client B, which is NOT assigned to client A).
-    pkt.clear();
-    build_icmpv4_time_exceeded(proxy_v4, &invoking_b, &mut pkt).unwrap();
-    assert_eq!(validate_tunneled_icmp_error(&pkt, &assigned_a, &routes_a), Err(IpPacketError::SpoofedInvokingPacket));
-
-    // Unauthorized destination route (invoking dst outside routes_a).
-    let invoking_bad_dst = make_ipv4_packet(client_a_v4, forbidden_dst_v4, 17, 1, &[], b"unrouted");
-    pkt.clear();
-    build_icmpv4_time_exceeded(proxy_v4, &invoking_bad_dst, &mut pkt).unwrap();
-    assert_eq!(validate_tunneled_icmp_error(&pkt, &assigned_a, &routes_a), Err(IpPacketError::SpoofedInvokingPacket));
-
-    // Unauthorized protocol (TCP = 6 when route only authorizes UDP = 17).
-    let invoking_bad_proto = make_ipv4_packet(client_a_v4, allowed_dst_v4, 6, 1, &[], b"tcp-seg!");
-    pkt.clear();
-    build_icmpv4_time_exceeded(proxy_v4, &invoking_bad_proto, &mut pkt).unwrap();
-    assert_eq!(validate_tunneled_icmp_error(&pkt, &assigned_a, &routes_a), Err(IpPacketError::SpoofedInvokingPacket));
+    // Unassigned client IP, unauthorized destination route, and unauthorized protocol (TCP when route is UDP).
+    for inv in [invoking_b, make_ipv4_packet(client_a_v4, forbidden_dst_v4, 17, 1, &[], b"unrouted"), make_ipv4_packet(client_a_v4, allowed_dst_v4, 6, 1, &[], b"tcp-seg!")] {
+        let (p, _) = build_parse_icmp(|o| build_icmpv4_time_exceeded(proxy_v4, &inv, o));
+        assert_eq!(validate_tunneled_icmp_error(&p, &assigned_a, &routes_a), Err(IpPacketError::SpoofedInvokingPacket));
+    }
 
     // Non-error ICMP (Echo Request type 8) must fail with NotIcmpError.
     let mut echo = vec![8u8, 0, 0, 0, 0, 1, 0, 1];
@@ -568,8 +507,7 @@ fn masque_connect_ip_icmp_tunneled_validation_blocks_spoofing() {
     let routes_v6 = [IpAddressRange { start: V6(0x2001, 0xdb8, 2, 0, 0, 0, 0, 0), end: V6(0x2001, 0xdb8, 2, 0, 0, 0, 0, 0xffff), ip_protocol: 0 }];
 
     let inv6_ok = make_ipv6_packet(client_a_v6, remote_v6, 17, 1, b"hello-v6");
-    let mut pkt6 = Vec::new();
-    build_icmpv6_packet_too_big(proxy_v6, &inv6_ok, 1280, &mut pkt6).unwrap();
+    let (pkt6, _) = build_parse_icmp(|o| build_icmpv6_packet_too_big(proxy_v6, &inv6_ok, 1280, o));
     assert_eq!(u32::from_be_bytes(validate_tunneled_icmp_error(&pkt6, &assigned_v6, &routes_v6).unwrap().rest_of_header), 1280);
 
     let mut bad6 = pkt6.clone();
@@ -577,9 +515,8 @@ fn masque_connect_ip_icmp_tunneled_validation_blocks_spoofing() {
     assert_eq!(parse_icmp_error_packet(&bad6), Err(IpPacketError::InvalidIcmpChecksum));
 
     let inv6_b = make_ipv6_packet(client_b_v6, remote_v6, 17, 1, b"spoof-v6");
-    pkt6.clear();
-    build_icmpv6_packet_too_big(proxy_v6, &inv6_b, 1280, &mut pkt6).unwrap();
-    assert_eq!(validate_tunneled_icmp_error(&pkt6, &assigned_v6, &routes_v6), Err(IpPacketError::SpoofedInvokingPacket));
+    let (pkt6_b, _) = build_parse_icmp(|o| build_icmpv6_packet_too_big(proxy_v6, &inv6_b, 1280, o));
+    assert_eq!(validate_tunneled_icmp_error(&pkt6_b, &assigned_v6, &routes_v6), Err(IpPacketError::SpoofedInvokingPacket));
 
     for e in [IpPacketError::BufferTooSmall, IpPacketError::NotIcmpError, IpPacketError::InvalidIcmpChecksum, IpPacketError::InvalidInvokingPacket, IpPacketError::SpoofedInvokingPacket] {
         assert!(!format!("{e}").is_empty());
@@ -588,76 +525,31 @@ fn masque_connect_ip_icmp_tunneled_validation_blocks_spoofing() {
 
 #[test]
 fn masque_direct_icmpv4_and_icmpv6_builders_and_errors() {
-    use marbhttp_h3::masque::{
-        build_icmpv4_dest_unreachable, build_icmpv4_error, build_icmpv4_fragmentation_needed, build_icmpv4_time_exceeded, build_icmpv6_dest_unreachable, build_icmpv6_error, build_icmpv6_packet_too_big,
-        build_icmpv6_time_exceeded, parse_icmp_error_packet, Icmpv4Error, Icmpv6Error, IpPacketError,
-    };
-    use marbhttp_h3::SliceSink;
+    use marbhttp_h3::masque::{build_icmpv4_error, build_icmpv6_error, Icmpv4Error, Icmpv6Error};
 
-    let proxy_v4 = Ipv4Addr::new(192, 0, 2, 1);
-    let cli_v4 = [192, 0, 2, 10];
-    let dst_v4 = [198, 51, 100, 20];
-    let inv4 = make_ipv4_packet(cli_v4, dst_v4, 17, 1, &[], b"udp-v4");
-
+    let (proxy_v4, inv4) = (Ipv4Addr::new(192, 0, 2, 1), make_ipv4_packet([192, 0, 2, 10], [198, 51, 100, 20], 17, 1, &[], b"udp-v4"));
     let proxy_v6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
-    let cli_v6 = Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 10).octets();
-    let dst_v6 = Ipv6Addr::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 20).octets();
-    let inv6 = make_ipv6_packet(cli_v6, dst_v6, 17, 1, b"udp-v6");
+    let inv6 = make_ipv6_packet(Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 10).octets(), Ipv6Addr::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 20).octets(), 17, 1, b"udp-v6");
 
-    // Direct ICMPv4 builders + generic build_icmpv4_error.
-    let mut out = Vec::new();
-    let n = build_icmpv4_time_exceeded(proxy_v4, &inv4, &mut out).unwrap();
-    assert_eq!(n, out.len());
-    let info = parse_icmp_error_packet(&out).unwrap();
+    let (_, info) = build_parse_icmp(|o| build_icmpv4_time_exceeded(proxy_v4, &inv4, o));
     assert_eq!((info.version, info.icmp_type, info.icmp_code), (4, 11, 0));
-
-    out.clear();
-    build_icmpv4_fragmentation_needed(proxy_v4, &inv4, 1280, &mut out).unwrap();
-    let info = parse_icmp_error_packet(&out).unwrap();
+    let (_, info) = build_parse_icmp(|o| build_icmpv4_fragmentation_needed(proxy_v4, &inv4, 1280, o));
     assert_eq!((info.icmp_type, info.icmp_code, u16::from_be_bytes([info.rest_of_header[2], info.rest_of_header[3]])), (3, 4, 1280));
-
-    out.clear();
-    build_icmpv4_dest_unreachable(proxy_v4, &inv4, 13, &mut out).unwrap();
-    let info = parse_icmp_error_packet(&out).unwrap();
+    let (_, info) = build_parse_icmp(|o| build_icmpv4_dest_unreachable(proxy_v4, &inv4, 13, o));
     assert_eq!((info.icmp_type, info.icmp_code), (3, 13));
-
-    out.clear();
-    build_icmpv4_error(proxy_v4, &inv4, Icmpv4Error::TimeExceeded { code: 1 }, &mut out).unwrap();
-    let info = parse_icmp_error_packet(&out).unwrap();
+    let (_, info) = build_parse_icmp(|o| build_icmpv4_error(proxy_v4, &inv4, Icmpv4Error::TimeExceeded { code: 1 }, o));
     assert_eq!((info.icmp_type, info.icmp_code), (11, 1));
-
-    // Version mismatch & SliceSink BufferTooSmall rollback for ICMPv4.
     assert_eq!(build_icmpv4_time_exceeded(proxy_v4, &inv6, &mut Vec::new()), Err(IpPacketError::UnsupportedVersion));
-    let mut tiny = [0u8; 16];
-    let mut sink = SliceSink::new(&mut tiny);
-    assert_eq!(build_icmpv4_time_exceeded(proxy_v4, &inv4, &mut sink), Err(IpPacketError::BufferTooSmall));
-    assert!(sink.as_slice().is_empty());
+    assert_icmp_buf_too_small::<16>(|s| build_icmpv4_time_exceeded(proxy_v4, &inv4, s));
 
-    // Direct ICMPv6 builders + generic build_icmpv6_error.
-    out.clear();
-    build_icmpv6_time_exceeded(proxy_v6, &inv6, &mut out).unwrap();
-    let info = parse_icmp_error_packet(&out).unwrap();
+    let (_, info) = build_parse_icmp(|o| build_icmpv6_time_exceeded(proxy_v6, &inv6, o));
     assert_eq!((info.version, info.icmp_type, info.icmp_code), (6, 3, 0));
-
-    out.clear();
-    build_icmpv6_packet_too_big(proxy_v6, &inv6, 1350, &mut out).unwrap();
-    let info = parse_icmp_error_packet(&out).unwrap();
+    let (_, info) = build_parse_icmp(|o| build_icmpv6_packet_too_big(proxy_v6, &inv6, 1350, o));
     assert_eq!((info.icmp_type, info.icmp_code, u32::from_be_bytes(info.rest_of_header)), (2, 0, 1350));
-
-    out.clear();
-    build_icmpv6_dest_unreachable(proxy_v6, &inv6, 4, &mut out).unwrap();
-    let info = parse_icmp_error_packet(&out).unwrap();
+    let (_, info) = build_parse_icmp(|o| build_icmpv6_dest_unreachable(proxy_v6, &inv6, 4, o));
     assert_eq!((info.icmp_type, info.icmp_code), (1, 4));
-
-    out.clear();
-    build_icmpv6_error(proxy_v6, &inv6, Icmpv6Error::TimeExceeded { code: 1 }, &mut out).unwrap();
-    let info = parse_icmp_error_packet(&out).unwrap();
+    let (_, info) = build_parse_icmp(|o| build_icmpv6_error(proxy_v6, &inv6, Icmpv6Error::TimeExceeded { code: 1 }, o));
     assert_eq!((info.icmp_type, info.icmp_code), (3, 1));
-
-    // Version mismatch & SliceSink BufferTooSmall rollback for ICMPv6.
     assert_eq!(build_icmpv6_time_exceeded(proxy_v6, &inv4, &mut Vec::new()), Err(IpPacketError::UnsupportedVersion));
-    let mut tiny6 = [0u8; 32];
-    let mut sink6 = SliceSink::new(&mut tiny6);
-    assert_eq!(build_icmpv6_time_exceeded(proxy_v6, &inv6, &mut sink6), Err(IpPacketError::BufferTooSmall));
-    assert!(sink6.as_slice().is_empty());
+    assert_icmp_buf_too_small::<32>(|s| build_icmpv6_time_exceeded(proxy_v6, &inv6, s));
 }

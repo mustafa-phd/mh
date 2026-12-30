@@ -2056,6 +2056,18 @@ mod quinn_proto_integration {
             let lc = drv.connection().lifecycle();
             assert_eq!((lc.is_closed(), lc.close_error_code(), lc.close_is_application()), (true, Some(code), Some(is_app)));
         }
+        fn assert_bad_alpn(use_rustls_handshake_data: bool) {
+            for bad_alpn in [Some(b"h2".to_vec()), None] {
+                let crypto = NoopCrypto { alpn: bad_alpn, use_rustls_handshake_data, ..NoopCrypto::default() };
+                let mut p = Self::new(crypto.clone(), crypto);
+                p.pump();
+                let (mut sdrv, mut cdrv) = (H3TransportDriver::new(H3Connection::new(H3Config::new())), H3TransportDriver::new(H3Connection::new_client(H3Config::new())));
+                assert_eq!(QuinnProtoTransport::new(p.s_conn.as_mut().expect("server accepted"), p.now).sync_lifecycle(&mut sdrv), Err(H3Error::InvalidAlpn));
+                if !use_rustls_handshake_data {
+                    assert_eq!(QuinnProtoTransport::new(&mut p.c_conn, p.now).sync_lifecycle(&mut cdrv), Err(H3Error::InvalidAlpn));
+                }
+            }
+        }
     }
 
     #[test]
@@ -2119,14 +2131,7 @@ mod quinn_proto_integration {
 
     #[test]
     fn quinn_proto_alpn_validation_rejects_non_h3_and_missing_alpn() {
-        for bad_alpn in [Some(b"h2".to_vec()), None] {
-            let crypto = NoopCrypto { alpn: bad_alpn, ..NoopCrypto::default() };
-            let mut p = QuinnPair::new(crypto.clone(), crypto);
-            p.pump();
-            let (mut sdrv, mut cdrv) = (H3TransportDriver::new(H3Connection::new(H3Config::new())), H3TransportDriver::new(H3Connection::new_client(H3Config::new())));
-            assert_eq!(QuinnProtoTransport::new(p.s_conn.as_mut().expect("server accepted"), p.now).sync_lifecycle(&mut sdrv), Err(H3Error::InvalidAlpn));
-            assert_eq!(QuinnProtoTransport::new(&mut p.c_conn, p.now).sync_lifecycle(&mut cdrv), Err(H3Error::InvalidAlpn));
-        }
+        QuinnPair::assert_bad_alpn(false);
     }
 
     #[test]
@@ -2221,13 +2226,7 @@ mod quinn_proto_integration {
         QuinnProtoTransport::new(&mut p_ok.c_conn, p_ok.now).sync_lifecycle(&mut c_ok).unwrap();
         assert!(s_ok.connection().lifecycle().alpn_h3_negotiated() && c_ok.connection().lifecycle().alpn_h3_negotiated());
 
-        for bad_alpn in [Some(b"h2".to_vec()), None] {
-            let bad_crypto = NoopCrypto { alpn: bad_alpn, use_rustls_handshake_data: true, ..NoopCrypto::default() };
-            let mut p_bad = QuinnPair::new(bad_crypto.clone(), bad_crypto);
-            p_bad.pump();
-            let mut s_bad = H3TransportDriver::new(H3Connection::new(H3Config::new()));
-            assert_eq!(QuinnProtoTransport::new(p_bad.s_conn.as_mut().unwrap(), p_bad.now).sync_lifecycle(&mut s_bad), Err(H3Error::InvalidAlpn));
-        }
+        QuinnPair::assert_bad_alpn(true);
 
         // 2. QuinnProtoError::SendDatagram coverage (real TooLarge + Display + !is_stream_error).
         {
