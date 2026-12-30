@@ -22,7 +22,7 @@ use crate::{
     error::{ErrorCode, H2Error, StreamErrorContext},
     frame::{Capsule, CapsuleReader, FrameType, PrioritySpec, StreamPriority, DEFAULT_INITIAL_WINDOW_SIZE, MAX_MAX_FRAME_SIZE, MAX_WINDOW_SIZE, MIN_MAX_FRAME_SIZE},
     h2c::{decode_h2c_settings_state, parse_h2c_upgrade_into_scratch, precheck_h2c_upgrade, H2cPreLine},
-    hpack::{HeaderBlockScratch, HpackDecoder, DEFAULT_HEADER_TABLE_SIZE},
+    hpack::{HeaderBlockScratch, HpackDecoder, HpackEncoder, DEFAULT_HEADER_TABLE_SIZE},
     lifecycle::{PendingLocalSettings, PendingReply, StreamRecvWindow, TimerState},
     outbound::OutboundEncoder,
     sched::{next_seed32, StreamEntry, StreamInit, StreamQueues, StreamTable, QUEUE_READY, QUEUE_WRITABLE},
@@ -126,11 +126,13 @@ define_h2_config! {
     max_concurrent_streams: u32 = 100, with_max_concurrent_streams(v) = v, "Max concurrent active remote streams.";
     max_local_concurrent_streams: u32 = 1_024, with_max_local_concurrent_streams(v) = v, "Local O(1) upper bound on concurrent active locally-initiated outbound streams.";
     max_local_reset_streams: usize = DEFAULT_MAX_LOCAL_RESET_STREAMS, with_max_local_reset_streams(v) = v, "Max locally reset stream IDs retained in the RFC 9113 §5.1 grace window before FIFO eviction (default `1_024`).";
+    max_peer_reset_streams: usize = DEFAULT_MAX_PEER_RESET_STREAMS, with_max_peer_reset_streams(v) = v, "Max peer-reset stream IDs retained before FIFO eviction (default `64`).";
     max_settings_entries: usize = DEFAULT_MAX_SETTINGS_ENTRIES, with_max_settings_entries(v) = if v > MAX_SETTINGS_ENTRIES_LIMIT { MAX_SETTINGS_ENTRIES_LIMIT } else { v }, "Max parameters accepted or emitted per `SETTINGS` frame or `h2c` `HTTP2-Settings` header (`0..=4_096`, default `64`).";
     max_continuation_frames: u32 = 8, with_max_continuation_frames(v) = v, "Max `CONTINUATION` frames per header block.";
     max_rst_stream_per_conn: u32 = 100, with_max_rst_stream_per_conn(v) = v, "Max `RST_STREAM` frames or stream errors per connection burst (CVE-2023-44487 / CVE-2025-8671 guard).";
     rst_stream_window_us: u64 = 10_000_000, with_rst_stream_window_us(v) = v, "Token-bucket refill window in microseconds for `max_rst_stream_per_conn` (`0` disables time-based refill).";
     max_control_frames: u32 = 1_000, with_max_control_frames(v) = v, "Max consecutive control, error, or empty `DATA` frames without progress.";
+    max_outbound_control_frames: usize = DEFAULT_MAX_OUTBOUND_CONTROL_FRAMES, with_max_outbound_control_frames(v) = v, "Max deferred automatic outbound control replies queued under write backpressure before returning [`H2Error::OutboundControlFrameLimitExceeded`] (default `1_000`).";
     data_frame_budget: Option<u32> = None, with_data_frame_budget(v) = v, "Connection-level small `DATA` framing overhead budget in bytes (`None` defaults to `(initial_connection_window_size / 2).max(25_600)`; `Some(0)` disables).";
     outbound_padding: H2PaddingPolicy = H2PaddingPolicy::Disabled, with_outbound_padding(v) = v.normalize(), "Declarative RFC 9113 §10.7 outbound padding policy for `DATA`, `HEADERS`, and `PUSH_PROMISE` frames.";
     max_informational_responses: u32 = 8, with_max_informational_responses(v) = v, "Max `1xx` informational responses per stream.";
@@ -139,6 +141,7 @@ define_h2_config! {
     window_update_threshold: u32 = 0, with_window_update_threshold(v) = if v > MAX_WINDOW_SIZE { MAX_WINDOW_SIZE } else { v }, "Min accumulated released bytes before `release_capacity` emits a coalesced `WINDOW_UPDATE`.";
     header_table_size: usize = DEFAULT_HEADER_TABLE_SIZE, with_header_table_size(v) = v, "HPACK `SETTINGS_HEADER_TABLE_SIZE` upper bound.";
     encoder_header_table_size: Option<usize> = None, with_encoder_header_table_size(v) = v, "Optional separate HPACK encoder dynamic table cap (`None` defaults to `header_table_size`).";
+    use_huffman: bool = true, with_use_huffman(v) = v, "Whether outbound HPACK header encoding uses RFC 7541 Appendix B Huffman compression (default `true`).";
     header_security: SecureConfig = SecureConfig::new(), with_header_security(v) = v, "`marbhttp-header-secure` policy applied to decoded HTTP/2 headers.";
     max_body: u64 = 16 * 1024 * 1024, with_max_body(v) = v, "Max allowed request or response body size in bytes across `DATA` frames (exempting established `2xx` `CONNECT` tunnels).";
     allow_h2c_upgrade: bool = true, with_allow_h2c_upgrade(v) = v, "Whether HTTP/1.1 `Upgrade: h2c` cleartext upgrades are permitted.";
@@ -224,10 +227,29 @@ doc_struct! {
     pub struct FeedError { error: H2Error => "Triggering [`H2Error`]."; consumed: usize => "Input wire bytes consumed from `buf`."; written: usize => "Automatic reply bytes written into `out`."; }
 }
 
+doc_struct! {
+    /// Point-in-time O(1) observability snapshot of an [`H2Connection`]'s stream counts, DoS guard counters, and HPACK dynamic table sizes.
+    #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+    pub struct H2ConnectionStats {
+        active_streams: usize => "Total currently active (non-closed) streams.";
+        local_open_streams: u32 => "Currently open locally-initiated streams.";
+        remote_open_streams: u32 => "Currently open peer-initiated streams.";
+        reserved_local_streams: u32 => "Currently reserved local streams (outbound `PUSH_PROMISE`).";
+        reserved_remote_streams: u32 => "Currently reserved remote streams (inbound `PUSH_PROMISE`).";
+        rst_stream_count: u32 => "Current `RST_STREAM` and peer-induced stream error counter.";
+        control_frame_streak: u32 => "Current consecutive control, error, or empty `DATA` frame streak.";
+        data_frame_overhead: u32 => "Current accumulated small `DATA` frame overhead in bytes.";
+        pending_settings_acks: u32 => "Number of unacknowledged local `SETTINGS` frames in flight.";
+        hpack_decoder_table_size: usize => "Current HPACK decoder dynamic table size in bytes.";
+        hpack_encoder_table_size: usize => "Current HPACK encoder dynamic table size in bytes (`0` if encoder not yet initialized).";
+    }
+}
+
 pub(super) const MAX_PENDING_PRIORITIES: usize = 64;
 pub(crate) const MAX_PENDING_LOCAL_SETTINGS: usize = 64;
 pub(super) const DEFAULT_MAX_LOCAL_RESET_STREAMS: usize = 1_024;
-const MAX_PEER_RESET_STREAMS: usize = 64;
+pub(super) const DEFAULT_MAX_PEER_RESET_STREAMS: usize = 64;
+pub(super) const DEFAULT_MAX_OUTBOUND_CONTROL_FRAMES: usize = 1_000;
 const MAX_PENDING_EOF_CAPSULES: usize = 64;
 const MAX_REMOTE_EXTENSION_SETTINGS: usize = 32;
 pub(crate) const DEFAULT_MAX_SETTINGS_ENTRIES: usize = 64;
@@ -355,7 +377,8 @@ pub(crate) struct ColdQueues {
     pub(super) outbound_pending_min: Option<u32>,
     pub(super) outbound_pending_final: Option<u32>,
     unblocked_log: VecDeque<(u64, u32)>,
-    pub(super) pending_reply: Option<PendingReply>,
+    pub(super) pending_replies: VecDeque<PendingReply>,
+    pub(super) pending_conn_window_update: bool,
     window_epoch: u64,
     pub(crate) active_conn_recv_window: u32,
     pub(crate) pending_conn_release: u32,
@@ -1087,7 +1110,11 @@ impl H2Connection {
     #[cold]
     #[inline(never)]
     pub(super) fn record_peer_reset(&mut self, sid: u32) {
-        self.cold_mut().peer_reset_streams.insert(sid as u64, MAX_PEER_RESET_STREAMS);
+        let cap = self.config.max_peer_reset_streams;
+        if sid == 0 || cap == 0 {
+            return;
+        }
+        self.cold_mut().peer_reset_streams.insert(sid as u64, cap);
     }
     #[inline]
     pub(super) fn is_locally_reset(&self, sid: u32) -> bool {
@@ -1153,6 +1180,7 @@ impl H2Connection {
         #[inline] const last_local_stream_id(&self) -> u32 => self.last_local_stream_id, "Returns the highest locally-initiated stream ID sent so far.";
         #[inline] const header_scratch(&self) -> &HeaderBlockScratch => &self.scratch, "Returns the reusable [`HeaderBlockScratch`] containing the most recently decoded header block.";
         #[inline] const hpack(&self) -> &HpackDecoder => &self.hpack, "Returns a shared reference to the internal [`HpackDecoder`] (matching `marbhttp-h3::H3Connection::qpack`).";
+        #[inline] hpack_encoder(&self) -> Option<&HpackEncoder> => self.outbound.as_deref().map(|o| &o.hpack), "Returns a shared reference to the internal outbound [`HpackEncoder`], if lazily initialized.";
         #[inline] const active_stream_count(&self) -> usize => self.streams.len(), "Returns the number of currently active (non-closed) streams.";
         #[inline] has_active_stream(&self, stream_id: u32) -> bool => self.streams.get(stream_id).is_some(), "Returns `true` if `stream_id` is currently tracked as an active stream (matching `marbhttp-h3::H3Connection::has_active_stream`).";
         #[inline] is_pushed_stream(&self, stream_id: u32) -> bool => self.streams.get(stream_id).is_some_and(StreamEntry::is_pushed), "Returns `true` if `stream_id` is an active server-pushed stream.";
@@ -1169,6 +1197,28 @@ impl H2Connection {
         #[inline] remote_extension_settings(&self) -> RemoteExtensionSettings<'_> => match self.cold.as_deref().and_then(|c| c.ext.as_deref()) { Some(e) => RemoteExtensionSettings { ids: e.remote_ext_setting_ids.iter(), map: Some(&e.remote_ext_settings) }, None => RemoteExtensionSettings { ids: [].iter(), map: None } }, "Returns a zero-allocation iterator over stored peer extension `(id, value)` `SETTINGS` parameters.";
         #[inline] is_extended_connect_stream(&self, stream_id: u32) -> bool => self.streams.get(stream_id).is_some_and(StreamEntry::is_ext_connect), "Returns `true` if `stream_id` is an active RFC 8441 Extended CONNECT stream.";
         #[inline] capsule_buffered_bytes(&self) -> usize => self.cold.as_deref().and_then(|c| c.capsules.as_deref()).map_or(0, |cap| cap.capsule_buffered_bytes), "Returns total partial RFC 9297 capsule bytes currently buffered across all Extended CONNECT streams.";
+    }
+
+    /// Returns an O(1) point-in-time [`H2ConnectionStats`] snapshot without mutating or forcing lazy allocation of internal queues or the outbound HPACK encoder.
+    #[inline]
+    pub fn stats(&self) -> H2ConnectionStats {
+        let (reserved_local_streams, reserved_remote_streams, control_frame_streak, data_frame_overhead, pending_settings_acks) = match self.cold.as_deref() {
+            Some(c) => (c.reserved_local_streams, c.reserved_remote_streams, c.control_frame_streak, c.data_frame_overhead, c.pending_local_settings.len() as u32),
+            None => (0, 0, 0, 0, 0),
+        };
+        H2ConnectionStats {
+            active_streams: self.streams.len(),
+            local_open_streams: self.local_open_streams,
+            remote_open_streams: self.remote_open_streams,
+            reserved_local_streams,
+            reserved_remote_streams,
+            rst_stream_count: self.rst_stream_count,
+            control_frame_streak,
+            data_frame_overhead,
+            pending_settings_acks,
+            hpack_decoder_table_size: self.hpack.dynamic_table().size(),
+            hpack_encoder_table_size: self.outbound.as_deref().map_or(0, |o| o.hpack.dynamic_table().size()),
+        }
     }
     h2_getter_aliases! {
         self;

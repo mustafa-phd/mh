@@ -760,6 +760,7 @@ impl_default!(HpackEncoder => Self::new(DEFAULT_HEADER_TABLE_SIZE));
 impl HpackEncoder {
     pub_getters! {
         #[inline] dynamic_table(&self) -> &DynamicTable => &self.dynamic, "Returns a reference to the encoder's dynamic table.";
+        #[inline] const use_huffman(&self) -> bool => self.use_huffman, "Returns whether automatic Huffman encoding is enabled for string literals.";
     }
 
     /// Creates a new HPACK encoder with the given dynamic table size and Huffman compression enabled.
