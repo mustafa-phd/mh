@@ -11,6 +11,24 @@
 //! assert_eq!(ParserConfig::default().parse_request(&mut req, raw), Ok(Status::Complete(raw.len())));
 //! assert_eq!((req.method, req.path, req.headers[0].name), (Some("GET"), Some("/items"), "Host"));
 //! ```
+//!
+//! Typed headers and security/protocol codecs re-exported from `marbhttp-header-secure` work in `#![no_std]`:
+//!
+//! ```
+//! use marbhttp_header::{
+//!     altsvc::AltSvc, csp::ContentSecurityPolicy, digest::ContentDigest, trace_context::Traceparent,
+//!     ContentLength, Host, Method, StatusCode, TypedHeader,
+//! };
+//!
+//! assert_eq!(Method::from_bytes(b"GET"), Some(Method::Get));
+//! assert_eq!(StatusCode::from_u16(200).and_then(StatusCode::canonical_reason), Some("OK"));
+//! assert_eq!(ContentLength::decode(b"42").unwrap().0, 42);
+//! assert_eq!(Host::decode(b"api.example.com:8443").unwrap().as_bytes(), b"api.example.com:8443");
+//! assert_eq!(AltSvc::parse(b"h3=\":443\"; ma=3600").unwrap().iter().count(), 1);
+//! assert!(ContentSecurityPolicy::parse(b"default-src 'self'").is_ok());
+//! assert_eq!(ContentDigest::parse(b"sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:").unwrap().iter().count(), 1);
+//! assert_eq!(Traceparent::parse(b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").unwrap().trace_flags, 1);
+//! ```
 #[cfg(feature = "alloc")]
 extern crate alloc;
 use core::{fmt, mem::MaybeUninit, result, str};
@@ -23,15 +41,17 @@ use marbhttp_header_secure::_swar::{eq_ascii_4, eq_ascii_8};
 pub(crate) use marbhttp_header_secure::as_dyn_sink;
 pub(crate) use marbhttp_header_secure::is_tchar_byte;
 pub use marbhttp_header_secure::{
-    auth, browser_sec, canonical_reason, classify_known_header, cookie, cors, decode_combined, encode_http1_request_head, encode_http1_request_head_version, encode_http1_response_head,
-    encode_http1_response_head_version, forwarded, host_valid, is_forbidden_trailer_name, link, parse_content_length, parse_hsts, sfv, te_chunked, value_control_free, websocket, ByteSink, CombinableTypedHeader,
-    ExtensiblePriority, HeaderIndex, HstsError, Http1EncodeError, IndexedHeaderValuesIter, IndexingMode, KnownHeader, RequestMethod, ResponseFraming, SinkOverflow, SliceSink, StrictTransportSecurity, TypedHeader,
-    TypedHeaderName, TypedInsertError,
+    altsvc, auth, browser_sec, canonical_reason, classify_known_header, cookie, cors, csp, decode_combined, digest, encode_http1_request_head, encode_http1_request_head_version, encode_http1_response_head,
+    encode_http1_response_head_version, forwarded, host_valid, is_forbidden_trailer_name, link, parse_content_length, parse_hsts, sfv, te_chunked, trace_context, value_control_free, websocket, AcceptRanges,
+    AccessControlAllowCredentials, AccessControlExposeHeaders, AccessControlMaxAge, ByteSink, CombinableTypedHeader, Connection, ContentLength, Expires, ExtensiblePriority, HeaderIndex, Host, HstsError,
+    Http1EncodeError, IfModifiedSince, IfUnmodifiedSince, IndexedHeaderValuesIter, IndexingMode, KnownHeader, LastModified, Location, MaxForwards, ProxyAuthorization, Referer, RequestMethod, ResponseFraming, Server,
+    SinkOverflow, SliceSink, StrictTransportSecurity, TransferEncoding, TypedHeader, TypedHeaderName, TypedInsertError, UserAgent,
 };
 #[cfg(feature = "alloc")]
 pub use marbhttp_header_secure::{
     encode_http1_request_head_map, encode_http1_request_head_map_version, encode_http1_response_head_map, encode_http1_response_head_map_version, sanitize_hop_by_hop, BoundedVecSink, Entry, Extensions, HeaderKey,
-    HeaderMap, HeaderMapAllValues, HeaderMapDrain, HeaderMapFlagsIter, HeaderMapIndexingIter, HeaderMapIter, HeaderMapKeys, HeaderMapStrValues, HeaderMapValues, OccupiedEntry, RequestHead, ResponseHead, VacantEntry,
+    HeaderMap, HeaderMapAllValues, HeaderMapDrain, HeaderMapFlagsIter, HeaderMapIndexingIter, HeaderMapIntoIter, HeaderMapIter, HeaderMapKeys, HeaderMapStrValues, HeaderMapValues, OccupiedEntry, RequestHead,
+    ResponseHead, VacantEntry,
 };
 use span::diagnostic::{scalar_headers, scalar_req_line, scalar_resp_line, DiagOutcome, HeaderSink};
 pub use span::{is_connection_option, is_hop_by_hop_header, is_protected_forwarding_header};
@@ -1840,23 +1860,8 @@ pub mod uri {
         marbhttp_header_secure::uri::parse_target_with_browser(buf, span, allow_browser_target)
     }
     #[inline(never)]
-    fn parse_target_non_origin_fast(ps: &[u8], base_off: u32, allow_browser_target: bool) -> Result<ParsedTarget, SecureError> {
-        if let Some((ss, host_len, port, kind, p)) = marbhttp_header_secure::uri::_parse_abs_prefix_fast(ps) {
-            let pq = if p == ps.len() {
-                None
-            } else if let Some(pq) = crate::simd::scan_uri_pq_fast(&ps[p..], base_off + p as u32) {
-                Some(pq)
-            } else {
-                return marbhttp_header_secure::uri::_parse_target_non_origin(ps, base_off, allow_browser_target);
-            };
-            return Ok(ParsedTarget {
-                form: TargetForm::Absolute,
-                scheme: Some(Span { off: base_off, len: ss as u32 }),
-                authority: Some(Authority { host: Span { off: base_off + (ss + 3) as u32, len: host_len as u32 }, port, kind }),
-                path_and_query: pq,
-            });
-        }
-        marbhttp_header_secure::uri::_parse_target_non_origin(ps, base_off, allow_browser_target)
+    fn parse_target_non_origin_fast(buf: &[u8], span: Span, allow_browser_target: bool) -> Result<ParsedTarget, SecureError> {
+        marbhttp_header_secure::uri::parse_target_with_browser(buf, span, allow_browser_target)
     }
     #[inline(always)]
     fn parse_target_fast(buf: &[u8], span: Span, ps: &[u8], allow_browser_target: bool) -> Result<ParsedTarget, SecureError> {
@@ -1876,7 +1881,7 @@ pub mod uri {
             }
             return parse_target_origin_slow(buf, span, allow_browser_target);
         }
-        parse_target_non_origin_fast(ps, span.off, allow_browser_target)
+        parse_target_non_origin_fast(buf, span, allow_browser_target)
     }
     #[doc = "Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` with configurable browser-target leniency."]
     #[inline(always)]

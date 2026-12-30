@@ -66,6 +66,18 @@ pub const DEFAULT_HEURISTIC_PERCENT: u8 = 10;
 pub const DEFAULT_HEURISTIC_MAX_AGE: u64 = 86_400;
 
 /// Configuration options for RFC 9111 cache policy evaluation.
+///
+/// ```
+/// use marbhttp_header::cache::CacheOptions;
+///
+/// let opts = CacheOptions::private()
+///     .with_heuristic_percent(15)
+///     .with_heuristic_max_age(3600)
+///     .with_max_stored_bytes(8 * 1024);
+/// assert!(!opts.shared);
+/// assert_eq!((opts.heuristic_percent, opts.heuristic_max_age, opts.max_stored_bytes), (15, 3600, 8192));
+/// ```
+#[non_exhaustive]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CacheOptions {
     /// Whether this cache is a shared cache (`true`, e.g. CDN/proxy) or private cache (`false`, e.g. browser).
@@ -644,8 +656,8 @@ fn scan_request_headers<'a>(headers: &'a [(&'a [u8], &'a [u8])]) -> ScannedReque
         };
         match kh {
             KnownHeader::CacheControl => {
-                out.saw_cc = true;
                 if let Ok(parsed) = parse_cache_control(val) {
+                    out.saw_cc = true;
                     out.cc.merge(parsed);
                 }
             }
@@ -757,14 +769,15 @@ fn scan_response_headers<'a>(headers: &'a [(&'a [u8], &'a [u8])]) -> ScannedResp
             }
             KnownHeader::Expires => {
                 out.flags |= SRESP_SAW_EXPIRES;
-                match parse_http_date(val) {
-                    Ok(d) => {
-                        out.expires = Some(d);
-                        out.flags &= !SRESP_EXPIRES_INVALID;
-                    }
-                    Err(_) => {
-                        out.expires = None;
-                        out.flags |= SRESP_EXPIRES_INVALID;
+                if !out.expires_invalid() {
+                    match parse_http_date(val) {
+                        Ok(d) => {
+                            out.expires = Some(d);
+                        }
+                        Err(_) => {
+                            out.expires = None;
+                            out.flags |= SRESP_EXPIRES_INVALID;
+                        }
                     }
                 }
             }
@@ -880,6 +893,8 @@ pub struct CachePolicyMeta {
     status: u16,
     flags: u8,
 }
+
+const _: () = assert!(core::mem::size_of::<CachePolicyMeta>() <= 160);
 
 impl CachePolicyMeta {
     /// Evaluates RFC 9111 cache policy metadata from a request/response pair in a single pass
@@ -1410,6 +1425,9 @@ pub struct CachePolicy {
     etag: ByteRange,
 }
 
+#[cfg(feature = "alloc")]
+const _: () = assert!(core::mem::size_of::<CachePolicy>() <= 256);
+
 /// Result of merging a revalidation response (e.g. `304 Not Modified` or `200 OK`) into a
 /// stored [`CachePolicy`].
 #[cfg(feature = "alloc")]
@@ -1642,8 +1660,8 @@ impl CachePolicy {
                         }
                     }
                     KnownHeader::CacheControl if parse_cc => {
-                        saw_cc = true;
                         if let Ok(parsed) = parse_cache_control(val) {
+                            saw_cc = true;
                             req_cc.merge(parsed);
                         }
                     }
@@ -1669,8 +1687,8 @@ impl CachePolicy {
                             }
                         }
                         KnownHeader::CacheControl if parse_cc => {
-                            saw_cc = true;
                             if let Ok(parsed) = parse_cache_control(val) {
+                                saw_cc = true;
                                 req_cc.merge(parsed);
                             }
                         }
@@ -1801,13 +1819,40 @@ impl CachePolicy {
     /// into an updated [`CachePolicy`] per RFC 9111 §4.3.4.
     ///
     /// - On `304 Not Modified` with matching validators, refreshes timestamps, resets `Age` (or
-    ///   adopts the `304`'s `Age`), updates any `Cache-Control`, `Expires`, `Date`, `ETag`,
-    ///   `Last-Modified`, and `Vary` headers provided in the `304`, and returns `modified = false`.
+    ///   adopts the `304`'s `Age`), preserves the stored `Date` when the `304` omits `Date`
+    ///   (RFC 9111 §3.2), updates any `Cache-Control`, `Expires`, `Date`, `ETag`, `Last-Modified`,
+    ///   and `Vary` headers provided in the `304`, and returns `modified = false`.
+    /// - On a non-storable cached policy, `304 Not Modified` never resurrects the entry.
     /// - On `200 OK` (or any non-`304` status, or a `304` whose `ETag` does not weak-match the
     ///   stored `ETag`), builds a fresh policy and returns `modified = true`.
+    ///
+    /// ```
+    /// use marbhttp_header::cache::{CachePolicy, CacheRequest, CacheResponse};
+    ///
+    /// let req = CacheRequest::new(b"GET", b"/doc", &[]);
+    /// let t0 = 1_445_412_480;
+    /// let resp = CacheResponse::new(
+    ///     200,
+    ///     &[
+    ///         (b"Date", b"Wed, 21 Oct 2015 07:28:00 GMT"),
+    ///         (b"ETag", b"\"v1\""),
+    ///         (b"Cache-Control", b"public, max-age=60"),
+    ///     ],
+    /// );
+    /// let policy = CachePolicy::new(&req, &resp, t0);
+    /// let resp_304 = CacheResponse::new(304, &[(b"Cache-Control", b"public, max-age=300")]);
+    /// let reval = policy.revalidated_policy_at(&req, &resp_304, t0 + 118, t0 + 120);
+    /// assert!(!reval.modified);
+    /// assert!(reval.policy.is_storable());
+    /// assert_eq!(reval.policy.date(), policy.date());
+    /// assert_eq!(reval.policy.freshness_lifetime(), 300);
+    /// ```
     pub fn revalidated_policy_at(&self, req: &CacheRequest<'_>, resp: &CacheResponse<'_>, request_time: u64, response_time: u64) -> RevalidationResult {
         if resp.status != 304 {
             return RevalidationResult { policy: Self::with_options(req, resp, self.meta.options, request_time, response_time), modified: true };
+        }
+        if !self.meta.is_storable() {
+            return RevalidationResult { policy: Self::non_storable(self.meta), modified: false };
         }
 
         let sreq = scan_request_headers(req.headers);
@@ -1823,6 +1868,7 @@ impl CachePolicy {
         let merged_cc = if sresp.saw_cc() { sresp.cc } else { self.meta.response_cc };
         let (merged_expires, merged_saw_expires, merged_expires_invalid) =
             if sresp.saw_expires() { (sresp.expires, true, sresp.expires_invalid()) } else { (self.meta.expires, self.meta.saw_expires(), self.meta.expires_invalid()) };
+        let merged_date = sresp.date.or(self.meta.date);
         let merged_last_modified = sresp.last_modified.or(self.meta.last_modified);
         let req_has_auth = self.meta.req_had_authorization() || sreq.has_authorization;
         let stored_method = self.method.get(&self.buf);
@@ -1837,7 +1883,7 @@ impl CachePolicy {
             ExpiresHeader::Absent
         };
         let initial_age = compute_initial_age(sresp.date, sresp.age, request_time, response_time);
-        let freshness_lifetime = calculate_freshness_lifetime(merged_cc, self.meta.status, sresp.date, expires_hdr, merged_last_modified, response_time, &self.meta.options);
+        let freshness_lifetime = calculate_freshness_lifetime(merged_cc, self.meta.status, merged_date, expires_hdr, merged_last_modified, response_time, &self.meta.options);
 
         if !storable {
             let merged_vary_any = if sresp.saw_vary() { eval_vary_any(&sresp, resp.headers) } else { self.meta.vary_any() };
@@ -1847,7 +1893,7 @@ impl CachePolicy {
                 response_time,
                 initial_age,
                 freshness_lifetime,
-                date: sresp.date,
+                date: merged_date,
                 last_modified: merged_last_modified,
                 expires: merged_expires,
                 response_cc: merged_cc,
@@ -1871,7 +1917,7 @@ impl CachePolicy {
                 response_time,
                 initial_age,
                 freshness_lifetime,
-                date: sresp.date,
+                date: merged_date,
                 last_modified: merged_last_modified,
                 expires: merged_expires,
                 response_cc: merged_cc,
@@ -1893,7 +1939,7 @@ impl CachePolicy {
                 response_time,
                 initial_age,
                 freshness_lifetime,
-                date: sresp.date,
+                date: merged_date,
                 last_modified: merged_last_modified,
                 expires: merged_expires,
                 response_cc: merged_cc,
@@ -1919,7 +1965,7 @@ impl CachePolicy {
                 response_time,
                 initial_age,
                 freshness_lifetime,
-                date: sresp.date,
+                date: merged_date,
                 last_modified: merged_last_modified,
                 expires: merged_expires,
                 response_cc: merged_cc,
@@ -1947,7 +1993,7 @@ impl CachePolicy {
                 response_time,
                 initial_age,
                 freshness_lifetime,
-                date: sresp.date,
+                date: merged_date,
                 last_modified: merged_last_modified,
                 expires: merged_expires,
                 response_cc: merged_cc,

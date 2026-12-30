@@ -6,16 +6,37 @@ use marbhttp_header::span::{
 
 #[cfg(feature = "simd-tier-override")]
 fn with_all_tiers<T: PartialEq + core::fmt::Debug>(label: &str, f: impl Fn() -> T) {
-    use std::sync::Mutex;
+    use std::sync::{Mutex, MutexGuard};
+
     static LOCK: Mutex<()> = Mutex::new(());
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let prev = marbhttp_header::__set_simd_tier_cap(0);
-    let base = f();
+
+    struct TierGuard {
+        prev: u8,
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl TierGuard {
+        fn new(cap: u8) -> Self {
+            let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = marbhttp_header::__set_simd_tier_cap(cap);
+            Self { prev, _lock: lock }
+        }
+    }
+
+    impl Drop for TierGuard {
+        fn drop(&mut self) {
+            marbhttp_header::__set_simd_tier_cap(self.prev);
+        }
+    }
+
+    let base = {
+        let _guard = TierGuard::new(0);
+        f()
+    };
     for cap in [1u8, 3u8, 7u8] {
-        marbhttp_header::__set_simd_tier_cap(cap);
+        let _guard = TierGuard::new(cap);
         assert_eq!(f(), base, "{label}: SIMD tier cap={cap} diverged from scalar baseline");
     }
-    marbhttp_header::__set_simd_tier_cap(prev);
 }
 
 #[cfg(not(feature = "simd-tier-override"))]
@@ -162,7 +183,7 @@ fn bare_lf_headers_strict_rejected_and_lenient_accepted_including_with_underscor
     let bare_cr = b"GET /cr HTTP/1.1\r\nHost: api.example.com\rAccept: */*\r\n\r\n";
     let mut req = Request::default();
     assert_eq!(parse_request(bare_cr, &mut req), Err(Error::Invalid));
-    assert!(parse_request_secure(bare_cr, &mut req, &both_cfg).is_err());
+    assert_eq!(parse_request_secure(bare_cr, &mut req, &both_cfg), Err(SecureError::Parse(marbhttp_header::span::ParseError::Invalid)));
 }
 
 #[test]
@@ -212,7 +233,7 @@ fn relaxed_header_values_accepted_with_config_and_rejected_strict() {
 
         let mut resp_s = Response::default();
         assert_eq!(parse_response(resp_raw, &mut resp_s), Err(Error::Invalid));
-        assert!(parse_response_secure_default(resp_raw, &mut resp_s).is_err());
+        assert_eq!(parse_response_secure_default(resp_raw, &mut resp_s), Err(SecureError::Parse(marbhttp_header::span::ParseError::Invalid)));
 
         let mut resp_r = Response::default();
         let rres = parse_response_with_config(resp_raw, &mut resp_r, &relaxed_cfg);
@@ -290,7 +311,7 @@ fn span_config_non_relaxed_leniencies_interleaved_and_resumed() {
     let resp_both_cfg = SecureConfig::new().with_strict_crlf(false).with_strict_no_underscores(false);
     let mut resp_n = ResponseN::<16>::default();
     assert!(matches!(parse_response_secure(resp_us_lf, &mut resp_n, &resp_both_cfg), Ok(SecureResponseStatus::Complete(o)) if o.consumed == resp_us_lf.len()));
-    assert!(parse_response_secure_default(resp_us_lf, &mut resp_n).is_err());
+    assert!(matches!(parse_response_secure_default(resp_us_lf, &mut resp_n), Err(SecureError::BareLineEnding | SecureError::UnderscoreInHeaderName)));
 }
 
 #[test]
@@ -349,7 +370,7 @@ fn underscore_headers_across_simd_block_boundaries() {
         assert_eq!(req.get_header(&req_multi, &multi_us), Some(b"multi-ok".as_slice()));
 
         let mut resp_strict = Response::default();
-        assert!(parse_response_secure_default(&resp_multi, &mut resp_strict).is_err());
+        assert!(matches!(parse_response_secure_default(&resp_multi, &mut resp_strict), Err(SecureError::BareLineEnding | SecureError::UnderscoreInHeaderName)));
 
         let mut resp = Response::default();
         let sres = parse_response_secure(&resp_multi, &mut resp, &both_cfg);

@@ -1,6 +1,6 @@
 //! Allocation-count regression tests for `marbhttp_header::cache::CachePolicy`.
 
-#[cfg(feature = "std")]
+#[cfg(feature = "alloc")]
 mod alloc_checks {
     use core::alloc::{GlobalAlloc, Layout};
     use core::sync::atomic::{AtomicUsize, Ordering};
@@ -11,18 +11,22 @@ mod alloc_checks {
 
     static ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
 
+    // SAFETY: `CountingAlloc` delegates every allocation operation directly to `std::alloc::System`.
     unsafe impl GlobalAlloc for CountingAlloc {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: caller upholds `GlobalAlloc::alloc` invariants; delegating to `System`.
             unsafe { System.alloc(layout) }
         }
 
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // SAFETY: caller upholds `GlobalAlloc::dealloc` invariants; delegating to `System`.
             unsafe { System.dealloc(ptr, layout) }
         }
 
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
             ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: caller upholds `GlobalAlloc::realloc` invariants; delegating to `System`.
             unsafe { System.realloc(ptr, layout, new_size) }
         }
     }
@@ -100,5 +104,11 @@ mod alloc_checks {
         assert!(!res_304_v.modified);
         assert!(res_304_v.policy.is_storable());
         assert_eq!(allocs_304_v, 2, "304 refresh with unchanged Vary should clone buf + vary in 2 allocations");
+
+        // 7. 304 revalidation on a non-storable policy -> 0 heap allocations and stays non-storable
+        let (res_304_from_ns, allocs_304_from_ns) = count_allocs(|| p_ns.revalidated_policy(&req, &resp_304_ok, T0 + 600));
+        assert!(!res_304_from_ns.modified);
+        assert!(!res_304_from_ns.policy.is_storable());
+        assert_eq!(allocs_304_from_ns, 0, "304 revalidation on non-storable policy must not allocate");
     }
 }
