@@ -1,6 +1,6 @@
 //! HPACK dynamic table, reusable scratch buffer, fast-request metadata cache, and shared open-addressed hash probing.
 
-use super::{BLOCK_HDR_MAX, HASH_INIT_CAP, HASH_MAX_PROBE, SPAN_NONE, STATIC_ARENA_LEN, STATIC_FAST_CAP, STATIC_META_U32, STATIC_PACKED_BUF};
+use super::{BLOCK_HDR_MAX, HASH_INIT_CAP, HASH_MAX_PROBE, SPAN_NONE, STATIC_ARENA_LEN, STATIC_META_U32, STATIC_PACKED_BUF};
 use crate::error::H2Error;
 use alloc::vec::Vec;
 use marbhttp_header_secure::{
@@ -151,8 +151,7 @@ impl DynamicTable {
 pub struct HeaderBlockScratch {
     pub(super) block: FieldBlock,
     pub(super) block_stamp: u64,
-    pub(super) static_indices: [u8; STATIC_FAST_CAP],
-    pub(super) static_len: u8,
+    pub(super) static_key: u64,
     pub(super) priority_val: Span,
     pub(super) fast_req: FastReqCache,
     pub(super) never_indexed_mask: u64,
@@ -164,7 +163,7 @@ impl_default!(HeaderBlockScratch => Self::new());
 
 impl HeaderBlockScratch {
     pub_getters! {
-        #[inline(always)] buffer(&self) -> &[u8] => if self.static_len != 0 { &STATIC_PACKED_BUF[..STATIC_ARENA_LEN] } else { self.block.buffer() }, "Returns the raw byte arena containing all decoded header names and values.";
+        #[inline(always)] buffer(&self) -> &[u8] => if self.static_key != 0 { &STATIC_PACKED_BUF[..STATIC_ARENA_LEN] } else { self.block.buffer() }, "Returns the raw byte arena containing all decoded header names and values.";
         #[inline(always)] headers(&self) -> &[SpanHeader] => self.block.headers(), "Returns the decoded header name/value spans indexing into [`Self::buffer`].";
         #[inline(always)] len(&self) -> usize => self.block.len(), "Returns the number of decoded headers.";
         #[inline(always)] is_empty(&self) -> bool => self.block.is_empty(), "Returns `true` when no headers are stored.";
@@ -173,17 +172,7 @@ impl HeaderBlockScratch {
     /// Creates an empty scratch buffer backed purely by inline storage.
     #[inline]
     pub const fn new() -> Self {
-        Self {
-            block: FieldBlock::new(),
-            block_stamp: 0,
-            static_indices: [0; STATIC_FAST_CAP],
-            static_len: 0,
-            priority_val: SPAN_NONE,
-            fast_req: EMPTY_FAST_REQ,
-            never_indexed_mask: 0,
-            fast_req_valid: false,
-            slow_dirty: false,
-        }
+        Self { block: FieldBlock::new(), block_stamp: 0, static_key: 0, priority_val: SPAN_NONE, fast_req: EMPTY_FAST_REQ, never_indexed_mask: 0, fast_req_valid: false, slow_dirty: false }
     }
 
     #[inline(always)]
@@ -194,7 +183,7 @@ impl HeaderBlockScratch {
     /// Clears decoded headers while preserving allocated capacity.
     #[inline(always)]
     pub fn clear(&mut self) {
-        (self.block_stamp, self.static_len, self.priority_val, self.never_indexed_mask, self.slow_dirty) = (0, 0, SPAN_NONE, 0, false);
+        (self.block_stamp, self.static_key, self.priority_val, self.never_indexed_mask, self.slow_dirty) = (0, 0, SPAN_NONE, 0, false);
         self.reset_fast_meta();
         self.block.clear();
     }
@@ -202,15 +191,17 @@ impl HeaderBlockScratch {
     #[cold]
     #[inline(never)]
     fn materialize_static(&mut self) {
-        let n = self.static_len as usize;
+        let key = self.static_key;
+        let n = (key >> 56) as usize;
         if n == 0 {
             return;
         }
-        (self.block_stamp, self.static_len, self.never_indexed_mask, self.slow_dirty) = (0, 0, 0, false);
+        (self.block_stamp, self.static_key, self.never_indexed_mask, self.slow_dirty) = (0, 0, 0, false);
         self.reset_fast_meta();
         self.block.clear();
-        for i in 0..n {
-            let m = STATIC_META_U32[(self.static_indices[i] & 0x7F) as usize];
+        let raw = key.to_le_bytes();
+        for &b in &raw[..n] {
+            let m = STATIC_META_U32[(b & 0x7F) as usize];
             self.block.push_packed_pair_padded(STATIC_PACKED_BUF, (m & 0xFFF) as usize, ((m >> 18) & 0x3F) as usize, ((m >> 12) & 0x3F) as usize, ((m >> 24) as u8) & 0x0F);
         }
     }
@@ -239,7 +230,7 @@ impl HeaderBlockScratch {
     /// Returns `true` if the decoded header at `idx` was encoded as HPACK Never Indexed (`0001xxxx`).
     #[inline]
     pub fn is_never_indexed(&self, idx: usize) -> bool {
-        self.static_len == 0 && ((idx < BLOCK_HDR_MAX && ((self.never_indexed_mask >> idx) & 1) != 0) || self.block.is_never_indexed(idx))
+        self.static_key == 0 && ((idx < BLOCK_HDR_MAX && ((self.never_indexed_mask >> idx) & 1) != 0) || self.block.is_never_indexed(idx))
     }
 
     /// Appends a `(name, value)` pair directly into the scratch buffer.
@@ -250,12 +241,14 @@ impl HeaderBlockScratch {
 
     #[inline(always)]
     pub(crate) fn validation_provenance(&self) -> ValidationProvenance {
-        if self.static_len == 0 {
+        if self.static_key == 0 {
             return self.block.validation_provenance();
         }
+        let n = (self.static_key >> 56) as usize;
+        let raw = self.static_key.to_le_bytes();
         let mut p = 0u64;
-        for (i, &raw) in self.static_indices[..self.static_len as usize].iter().enumerate() {
-            p |= pack_prov((STATIC_META_U32[(raw & 63) as usize] >> 24) as u8) << i;
+        for (i, &b) in raw[..n].iter().enumerate() {
+            p |= pack_prov((STATIC_META_U32[(b & 63) as usize] >> 24) as u8) << i;
         }
         ValidationProvenance { valid_name: p & 0xFFFF, valid_value: (p >> 16) & 0xFFFF, non_forbidden: (p >> 32) & 0xFFFF, valid_pchar: p >> 48 }
     }
@@ -305,7 +298,7 @@ impl HeaderBlockScratch {
 
     #[inline(always)]
     fn prep_push_raw(&mut self, add_len: usize) -> Result<(), H2Error> {
-        if self.static_len != 0 {
+        if self.static_key != 0 {
             self.materialize_static();
         }
         self.block_stamp = 0;
@@ -336,13 +329,18 @@ impl HeaderBlockScratch {
 
     #[inline(always)]
     pub(crate) fn begin_h2c_inline(&mut self) -> bool {
-        if self.slow_dirty || self.static_len != 0 || !self.block.is_empty() {
+        if self.slow_dirty || self.static_key != 0 {
             self.clear_cold();
         }
-        let Some(parts) = self.block.inline_parts_mut() else { return false };
-        *parts.buf_len = 0;
-        *parts.hdr_len = 0;
-        *parts.prov_packed = 0;
+        let Some(parts) = self.block.inline_parts_mut() else {
+            self.clear_cold();
+            let Some(parts) = self.block.inline_parts_mut() else { return false };
+            (*parts.buf_len, *parts.hdr_len, *parts.prov_packed) = (0, 0, 0);
+            (self.block_stamp, self.priority_val, self.never_indexed_mask, self.fast_req_valid) = (0, SPAN_NONE, 0, false);
+            return true;
+        };
+        (*parts.buf_len, *parts.hdr_len, *parts.prov_packed) = (0, 0, 0);
+        (self.block_stamp, self.priority_val, self.never_indexed_mask, self.fast_req_valid) = (0, SPAN_NONE, 0, false);
         true
     }
 
@@ -354,6 +352,7 @@ impl HeaderBlockScratch {
     #[cold]
     #[inline(never)]
     pub(crate) fn promote_h2c_to_heap(&mut self, buf_len: usize, hdr_len: usize, extra_buf: usize, extra_hdrs: usize) {
+        self.slow_dirty = true;
         self.block.promote_inline_to_heap(buf_len, hdr_len, extra_buf, extra_hdrs);
     }
 

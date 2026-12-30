@@ -56,11 +56,21 @@ impl H2Connection {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn finish_frame_err(&mut self, sid: u32, e: H2Error) -> H2Error {
+        if e.is_stream_error() && self.last_stream_error.is_none() {
+            self.record_stream_error(sid, e)
+        } else {
+            e
+        }
+    }
+
     #[inline(always)]
     fn finish_frame<'a>(&mut self, sid: u32, consumed: usize, res: Result<H2Event<'a>, H2Error>) -> Result<(H2Event<'a>, usize), H2Error> {
         match res {
             Ok(ev) => Ok((ev, consumed)),
-            Err(e) => Err(if e.is_stream_error() && self.last_stream_error.is_none() { self.record_stream_error(sid, e) } else { e }),
+            Err(e) => Err(self.finish_frame_err(sid, e)),
         }
     }
 
@@ -986,19 +996,22 @@ impl H2Connection {
                 entry.pending_release = entry.pending_release.saturating_add(pad_bytes);
             }
             let body_res = entry.push_body(data.len()).and_then(|()| if end_stream { entry.finish_body() } else { Ok(()) });
-            let close_both = end_stream && entry.state == StreamState::HalfClosedLocal;
             if let Err(e) = body_res {
                 return Err(self.reject_data_slot(slot, conn_win, flow_len, e));
             }
-            if end_stream && !close_both {
-                entry.state = StreamState::HalfClosedRemote;
-            }
-            self.consume_conn_recv_window(conn_win, flow_len, pad_bytes);
-            if close_both {
-                self.finish_data_remove(slot);
-            }
-            if !end_stream && data.len() < super::DATA_FRAME_OVERHEAD_THRESHOLD {
-                self.record_short_data_frame(data.len())?;
+            if end_stream {
+                if entry.state == StreamState::HalfClosedLocal {
+                    self.consume_conn_recv_window(conn_win, flow_len, pad_bytes);
+                    self.finish_data_remove(slot);
+                } else {
+                    entry.state = StreamState::HalfClosedRemote;
+                    self.consume_conn_recv_window(conn_win, flow_len, pad_bytes);
+                }
+            } else {
+                self.consume_conn_recv_window(conn_win, flow_len, pad_bytes);
+                if data.len() < super::DATA_FRAME_OVERHEAD_THRESHOLD {
+                    self.record_short_data_frame(data.len())?;
+                }
             }
             if self.cold.is_some() {
                 self.on_data_cold(data.len());

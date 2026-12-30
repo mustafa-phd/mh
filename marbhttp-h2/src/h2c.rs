@@ -42,7 +42,6 @@ doc_enum! {
     pub enum CleartextProtocol { H2cPriorKnowledge => "Complete 24-byte HTTP/2 client connection preface (`h2c` prior knowledge)."; Http1 => "Leading bytes represent an HTTP/1.x request."; Incomplete => "Input is too short to distinguish `h2c` prior knowledge from HTTP/1.x."; Invalid => "Input is neither a valid HTTP/2 preface nor a valid HTTP/1.x request start."; }
 }
 
-const MAX_H2C_SETTINGS_BYTES: usize = 64 * 6;
 const MAX_DETECT_METHOD_LEN: usize = 32;
 
 #[cold]
@@ -208,40 +207,6 @@ fn encode_config_http2_settings_dyn(config: &H2Config, out: &mut dyn ByteSink) -
     ensure!(n <= norm.max_settings_entries, H2Error::ControlFrameLimitExceeded);
     encode_http2_settings_dyn(&settings[..n], out)
 }
-#[inline(always)]
-fn decode_settings_buf(input: &[u8], buf: &mut [u8], on_setting: &mut impl FnMut(Setting, [u8; 6]) -> Result<(), H2Error>) -> Result<(), H2Error> {
-    ensure!(base64::decode_url_nopad_into(input, buf) == Some(buf.len()), H2Error::InvalidH2cUpgrade);
-    for &b in buf.as_chunks::<6>().0 {
-        let s = Setting::from_bytes(&b);
-        s.validate()?;
-        on_setting(s, b)?;
-    }
-    Ok(())
-}
-#[cold]
-#[inline(never)]
-fn for_each_http2_setting_slow(input: &[u8], dl: usize, mut on_setting: impl FnMut(Setting, [u8; 6]) -> Result<(), H2Error>) -> Result<(), H2Error> {
-    if dl <= MAX_H2C_SETTINGS_BYTES {
-        let mut stack = [0u8; MAX_H2C_SETTINGS_BYTES];
-        return decode_settings_buf(input, &mut stack[..dl], &mut on_setting);
-    }
-    let mut b = [0u8; 6];
-    for chunk in input.as_chunks::<8>().0 {
-        decode_settings_buf(chunk, &mut b, &mut on_setting)?;
-    }
-    Ok(())
-}
-#[inline]
-fn for_each_http2_setting(input: &[u8], max_frame_size: u32, max_bytes: usize, mut on_setting: impl FnMut(Setting, [u8; 6]) -> Result<(), H2Error>) -> Result<(), H2Error> {
-    let dl = b64url_decoded_len(input.len())?;
-    ensure!(dl <= max_bytes, H2Error::ControlFrameLimitExceeded);
-    ensure!(dl <= max_frame_size as usize && dl.is_multiple_of(6), H2Error::FrameSizeError);
-    if dl <= 18 {
-        let mut stack = [0u8; 18];
-        return decode_settings_buf(input, &mut stack[..dl], &mut on_setting);
-    }
-    for_each_http2_setting_slow(input, dl, on_setting)
-}
 #[doc = "Decodes and validates an `HTTP2-Settings` header value (RFC 7540 §3.2.1) into any [`ByteSink`], returning bytes written and rolling back `out` on error."]
 #[inline(always)]
 pub fn decode_http2_settings_into<S: ByteSink + ?Sized>(input: &[u8], max_frame_size: u32, out: &mut S) -> Result<usize, H2Error> {
@@ -249,13 +214,15 @@ pub fn decode_http2_settings_into<S: ByteSink + ?Sized>(input: &[u8], max_frame_
 }
 #[inline(never)]
 fn decode_http2_settings_into_dyn(input: &[u8], max_frame_size: u32, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
+    let dl = b64url_decoded_len(input.len())?;
+    ensure!(dl <= max_frame_size as usize && dl.is_multiple_of(6), H2Error::FrameSizeError);
     let start = out.len();
-    for_each_http2_setting(input, max_frame_size, usize::MAX, |_, b| {
-        out.try_extend_from_slice(&b)?;
-        Ok(())
-    })
-    .inspect_err(|_| out.truncate(start))?;
-    Ok(out.len() - start)
+    for c in input.as_chunks::<8>().0 {
+        let raw = decode_b64url_setting8(c).inspect_err(|_| out.truncate(start))?;
+        Setting::from_bytes(&raw).validate().inspect_err(|_| out.truncate(start))?;
+        out.try_extend_from_slice(&raw).inspect_err(|_| out.truncate(start))?;
+    }
+    Ok(dl)
 }
 #[doc = "Decodes and validates an `HTTP2-Settings` header value (RFC 7540 §3.2.1) into any [`ByteSink`], clearing `out` first."]
 #[inline]
@@ -263,18 +230,82 @@ pub fn decode_http2_settings<S: ByteSink + ?Sized>(input: &[u8], max_frame_size:
     out.truncate(0);
     decode_http2_settings_into_dyn(input, max_frame_size, &mut as_dyn_sink(out)).map(|_| ())
 }
+const B64URL_DEC: [u8; 256] = {
+    let mut t = [0xFFu8; 256];
+    let mut i = 0u8;
+    while i < 26 {
+        t[(b'A' + i) as usize] = i;
+        t[(b'a' + i) as usize] = i + 26;
+        i += 1;
+    }
+    let mut d = 0u8;
+    while d < 10 {
+        t[(b'0' + d) as usize] = d + 52;
+        d += 1;
+    }
+    t[b'-' as usize] = 62;
+    t[b'_' as usize] = 63;
+    t
+};
+
+#[inline(always)]
+fn decode_b64url_setting8(c: &[u8; 8]) -> Result<[u8; 6], H2Error> {
+    let (a0, a1, a2, a3) = (B64URL_DEC[c[0] as usize], B64URL_DEC[c[1] as usize], B64URL_DEC[c[2] as usize], B64URL_DEC[c[3] as usize]);
+    let (b0, b1, b2, b3) = (B64URL_DEC[c[4] as usize], B64URL_DEC[c[5] as usize], B64URL_DEC[c[6] as usize], B64URL_DEC[c[7] as usize]);
+    ensure!(((a0 | a1 | a2 | a3 | b0 | b1 | b2 | b3) & 0xC0) == 0, H2Error::InvalidH2cUpgrade);
+    Ok([(a0 << 2) | (a1 >> 4), (a1 << 4) | (a2 >> 2), (a2 << 6) | a3, (b0 << 2) | (b1 >> 4), (b1 << 4) | (b2 >> 2), (b2 << 6) | b3])
+}
+
 #[inline]
 pub(crate) fn decode_h2c_settings_state(input: &[u8], max_frame_size: u32, max_settings_entries: usize, eff_enc_hts: usize, mut on_ext: impl FnMut(u16, u32)) -> Result<RemoteSettingsState, H2Error> {
+    let dl = b64url_decoded_len(input.len())?;
+    ensure!(dl <= max_settings_entries.saturating_mul(6), H2Error::ControlFrameLimitExceeded);
+    ensure!(dl <= max_frame_size as usize && dl.is_multiple_of(6), H2Error::FrameSizeError);
     let mut st = RemoteSettingsState::default_initial();
-    for_each_http2_setting(input, max_frame_size, max_settings_entries.saturating_mul(6), |s, _| {
+    for c in input.as_chunks::<8>().0 {
+        let raw = decode_b64url_setting8(c)?;
+        let s = Setting::from_bytes(&raw);
+        s.validate()?;
         if let SettingId::Unknown(id) = s.id {
             on_ext(id, s.value);
-            Ok(())
         } else {
-            st.apply_setting(s, eff_enc_hts, false)
+            st.apply_setting(s, eff_enc_hts, false)?;
         }
-    })?;
+    }
     Ok(st)
+}
+
+const TCHAR_LOWER: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        if matches!(
+            b,
+            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'
+        ) {
+            t[i] = if b.is_ascii_uppercase() { b | 0x20 } else { b };
+        }
+        i += 1;
+    }
+    t
+};
+
+#[inline(always)]
+fn validate_and_lower_token_name(dst: &mut [u8], name: &[u8]) -> Option<bool> {
+    if name.is_empty() {
+        return None;
+    }
+    let mut has_us = false;
+    for (d, &b) in dst.iter_mut().zip(name) {
+        let lo = TCHAR_LOWER[b as usize];
+        if lo == 0 {
+            return None;
+        }
+        has_us |= lo == b'_';
+        *d = lo;
+    }
+    Some(has_us)
 }
 
 #[inline(always)]
@@ -739,6 +770,7 @@ pub(crate) fn parse_h2c_upgrade_into_scratch<'a>(raw: &'a [u8], config: &H2Confi
         (false, false, false, None::<&'a [u8]>, None::<&'a [u8]>, None::<alloc::boxed::Box<CaseInsensitiveNameSet<'a>>>);
     let mut spilled = !scratch.begin_h2c_inline();
     let (mut bp, mut hi) = (0usize, 4usize);
+    let mut inline_parts = if !spilled { scratch.h2c_try_inline_parts_mut() } else { None };
     loop {
         if pos >= buf.len() {
             return Err(eof_err(truncated));
@@ -759,11 +791,22 @@ pub(crate) fn parse_h2c_upgrade_into_scratch<'a>(raw: &'a [u8], config: &H2Confi
         };
         let name = &raw[pos..cur];
         let hdr_kind = classify_h2c_hdr(name);
+        let mut name_prelowered = false;
         let has_us = if matches!(hdr_kind, H2cHdr::Keep) {
-            let Some(us) = _swar::validate_token_name(name) else {
-                return Err(malformed_h2c_name_err(buf, pos, cur));
-            };
-            us
+            if let Some(parts) = inline_parts.as_mut()
+                && bp + name.len() <= FIELD_BLOCK_INLINE_BUF
+            {
+                let Some(us) = validate_and_lower_token_name(&mut parts.buf[bp..bp + name.len()], name) else {
+                    return Err(malformed_h2c_name_err(buf, pos, cur));
+                };
+                name_prelowered = true;
+                us
+            } else {
+                let Some(us) = _swar::validate_token_name(name) else {
+                    return Err(malformed_h2c_name_err(buf, pos, cur));
+                };
+                us
+            }
         } else {
             false
         };
@@ -829,20 +872,22 @@ pub(crate) fn parse_h2c_upgrade_into_scratch<'a>(raw: &'a [u8], config: &H2Confi
             kept_bytes = kept_bytes.saturating_add(nl + vl);
             let total = nl.checked_add(vl).ok_or(H2Error::HeaderListTooLarge)?;
             let end = bp.checked_add(total).filter(|&e| e <= u32::MAX as usize).ok_or(H2Error::HeaderListTooLarge)?;
-            if !spilled
+            if let Some(parts) = inline_parts.as_mut()
                 && end <= FIELD_BLOCK_INLINE_BUF
                 && hi < FIELD_BLOCK_INLINE_HDRS
-                && let Some(parts) = scratch.h2c_try_inline_parts_mut()
             {
                 if is_te_trailers {
                     parts.buf[bp..end].copy_from_slice(b"tetrailers");
                 } else {
-                    copy_lower_ascii_swar(&mut parts.buf[bp..bp + nl], name);
+                    if !name_prelowered {
+                        copy_lower_ascii_swar(&mut parts.buf[bp..bp + nl], name);
+                    }
                     copy_short_inline(&mut parts.buf[bp + nl..end], value);
                 }
                 parts.headers[hi] = SpanHeader { name: Span { off: bp as u32, len: nl as u32 }, value: Span { off: (bp + nl) as u32, len: vl as u32 } };
                 (bp, hi) = (end, hi + 1);
             } else {
+                inline_parts = None;
                 append_h2c_header_heap(scratch, &mut spilled, (&mut bp, &mut hi), name, value, is_te_trailers, (nl, vl, total));
             }
         }
@@ -864,25 +909,27 @@ pub(crate) fn parse_h2c_upgrade_into_scratch<'a>(raw: &'a [u8], config: &H2Confi
     let (path_pre, path_tail) = if fast_origin { (b"".as_slice(), raw_target) } else { resolve_slow_path(raw_target, method, cfg)? };
     let pseudo_bytes = method.len() + 4 + host.len() + path_pre.len() + path_tail.len() + 29;
     let mut prio = if extra_hops.is_none() { priority_val.map(parse_h2c_priority_cold) } else { None };
-    if let Some(eh) = extra_hops.as_ref() {
-        if !spilled && let Some(parts) = scratch.h2c_try_inline_parts_mut() {
+    let head = if let Some(parts) = inline_parts {
+        if let Some(eh) = extra_hops.as_ref() {
             (hi, kept_bytes) = compact_extra_hops(parts.buf, parts.headers, hi, eh, &mut prio);
+        }
+        check_h2c_header_limits(hi, pseudo_bytes, kept_bytes, cfg.max_headers, config.max_header_list_size)?;
+        let end = bp.checked_add(pseudo_bytes).filter(|&e| e <= u32::MAX as usize).ok_or(H2Error::HeaderListTooLarge)?;
+        if end <= FIELD_BLOCK_INLINE_BUF {
+            let head = write_h2c_pseudos_into_slice(parts.buf, &mut bp, parts.headers, (method, host, path_pre, path_tail), content_length, hi);
+            (*parts.buf_len, *parts.hdr_len) = (bp, hi);
+            head
         } else {
+            finish_h2c_pseudos_heap(scratch, spilled, (bp, hi, pseudo_bytes), (method, host, path_pre, path_tail), content_length)
+        }
+    } else {
+        if let Some(eh) = extra_hops.as_ref() {
             let (hbuf, hhdrs) = scratch.h2c_heap_parts_mut();
             (hi, kept_bytes) = compact_extra_hops(hbuf, hhdrs, hi, eh, &mut prio);
             hhdrs.truncate(hi);
         }
-    }
-    check_h2c_header_limits(hi, pseudo_bytes, kept_bytes, cfg.max_headers, config.max_header_list_size)?;
-    let end = bp.checked_add(pseudo_bytes).filter(|&e| e <= u32::MAX as usize).ok_or(H2Error::HeaderListTooLarge)?;
-    let head = if !spilled
-        && end <= FIELD_BLOCK_INLINE_BUF
-        && let Some(parts) = scratch.h2c_try_inline_parts_mut()
-    {
-        let head = write_h2c_pseudos_into_slice(parts.buf, &mut bp, parts.headers, (method, host, path_pre, path_tail), content_length, hi);
-        (*parts.buf_len, *parts.hdr_len) = (bp, hi);
-        head
-    } else {
+        check_h2c_header_limits(hi, pseudo_bytes, kept_bytes, cfg.max_headers, config.max_header_list_size)?;
+        let _ = bp.checked_add(pseudo_bytes).filter(|&e| e <= u32::MAX as usize).ok_or(H2Error::HeaderListTooLarge)?;
         finish_h2c_pseudos_heap(scratch, spilled, (bp, hi, pseudo_bytes), (method, host, path_pre, path_tail), content_length)
     };
     Ok(H2cParsedMeta { head, priority: prio.unwrap_or(StreamPriority::DEFAULT), settings_raw, is_head: method == b"HEAD", consumed: pos })

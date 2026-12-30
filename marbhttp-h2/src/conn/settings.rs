@@ -73,7 +73,7 @@ impl RemoteSettingsState {
             hts_shrunk: false,
         }
     }
-    #[inline]
+    #[inline(always)]
     pub(crate) fn apply_setting(&mut self, s: Setting, eff_enc_hts: usize, check_enable_push_client: bool) -> Result<(), H2Error> {
         match s.id {
             SettingId::HeaderTableSize => {

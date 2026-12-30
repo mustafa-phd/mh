@@ -1,8 +1,9 @@
 //! Consolidated connection, framing, flow-control, timer, security, and API-symmetry regression tests.
 
 use super::common::{
-    assert_sink_too_small, cli, cli_srv, collect_frames, cont_f, data_f, enc_dec_sc, enc_frame, enc_headers, enc_raw_settings, ext_connect_pair, feed_all, feed_capsule_collect, get4, get5, goaway_f, has_hdr, hdr_f,
-    iws_f, open_ext_connect, open_stream, pf, ping_f, post4, post5, pp_f, req_f as req_frame, rst_f, rt_decode, send_req_sid as send_req_feed, send_resp_feed, send_set1, set1, set_ack_f, set_f, srv, wu_f, STATUS_200,
+    assert_sink_too_small, cli, cli_srv, collect_frames, cont_f, data_f, enc_dec_sc, enc_frame, enc_headers, enc_raw_settings, ext_connect_pair, feed_all, feed_capsule_collect, feed_err_out, get4, get5, goaway_f,
+    has_hdr, hdr_f, iws_f, open_ext_connect, open_stream, pf, ping_f, post4, post5, pp_f, req_f as req_frame, req_head, resp_head, rst_f, rt_decode, send_info_head_feed, send_req_head_feed, send_req_sid,
+    send_req_sid as send_req_feed, send_resp_feed, send_resp_head_feed, send_set1, set1, set_ack_f, set_f, srv, wu_f, STATUS_200,
 };
 use marbhttp_h2::*;
 use marbhttp_header_secure::{SecureConfig, SecureError};
@@ -1620,157 +1621,70 @@ fn outbound_padding_policy_normalization_flow_control_and_roundtrip() {
 #[test]
 fn outbound_request_and_response_head_prefix_parity() {
     let (mut cli, mut srv) = cli_srv();
-    let mut wire = Vec::new();
-
-    // 1. GET with explicit authority skips Host header from HeaderMap
-    let mut hm = marbhttp_header_secure::HeaderMap::new();
-    hm.append(b"host", b"ignored.example").unwrap();
-    hm.append(b"x-trace", b"t-1").unwrap();
-    let req_explicit = marbhttp_header_secure::RequestHead::new(b"GET", b"/v1/items").unwrap().with_headers(hm);
-    let s1 = cli.send_request_head(&req_explicit, b"https", Some(b"explicit.example"), true, &mut wire).unwrap();
-    let (H2Event::RequestHeaders { stream_id, head, end_stream }, _) = srv.feed_frame(&wire).unwrap() else { panic!("expected RequestHeaders") };
-    assert_eq!((stream_id, end_stream), (s1, true));
+    let (s1, h1, _) = send_req_head_feed(&mut cli, &mut srv, &req_head(b"GET", b"/v1/items", &[(b"host", b"ignored.example", false), (b"x-trace", b"t-1", false)]), b"https", Some(b"explicit.example"), true);
     let sc = srv.header_scratch();
-    assert_eq!((head.method(sc), head.scheme(sc), head.authority(sc), head.path(sc)), (b"GET".as_slice(), Some(b"https".as_slice()), Some(b"explicit.example".as_slice()), Some(b"/v1/items".as_slice())));
-    assert!(sc.iter().all(|(k, _)| k != b"host"));
-    assert_eq!(sc.iter().find(|(k, _)| *k == b"x-trace"), Some((b"x-trace".as_slice(), b"t-1".as_slice())));
+    assert_eq!((h1.method(sc), h1.scheme(sc), h1.authority(sc), h1.path(sc)), (b"GET".as_slice(), Some(b"https".as_slice()), Some(b"explicit.example".as_slice()), Some(b"/v1/items".as_slice())));
+    assert!(sc.iter().all(|(k, _)| k != b"host") && sc.iter().find(|(k, _)| *k == b"x-trace") == Some((b"x-trace".as_slice(), b"t-1".as_slice())));
 
-    // 2. POST without explicit authority promotes Host header to :authority
-    wire.clear();
-    let mut hm2 = marbhttp_header_secure::HeaderMap::new();
-    hm2.append(b"host", b"from-host.example").unwrap();
-    hm2.append(b"content-length", b"0").unwrap();
-    let req_host = marbhttp_header_secure::RequestHead::new(b"POST", b"/submit").unwrap().with_headers(hm2);
-    let s3 = cli.send_request_head(&req_host, b"http", None, true, &mut wire).unwrap();
-    let (H2Event::RequestHeaders { stream_id, head, .. }, _) = srv.feed_frame(&wire).unwrap() else { panic!("expected RequestHeaders") };
-    assert_eq!(stream_id, s3);
-    assert_eq!(
-        (head.method(srv.header_scratch()), head.scheme(srv.header_scratch()), head.authority(srv.header_scratch()), head.path(srv.header_scratch())),
-        (b"POST".as_slice(), Some(b"http".as_slice()), Some(b"from-host.example".as_slice()), Some(b"/submit".as_slice()))
-    );
+    let (s3, h3, _) = send_req_head_feed(&mut cli, &mut srv, &req_head(b"POST", b"/submit", &[(b"host", b"from-host.example", false), (b"content-length", b"0", false)]), b"http", None, true);
+    let sc = srv.header_scratch();
+    assert_eq!((h3.method(sc), h3.scheme(sc), h3.authority(sc), h3.path(sc)), (b"POST".as_slice(), Some(b"http".as_slice()), Some(b"from-host.example".as_slice()), Some(b"/submit".as_slice())));
 
-    // 3. CONNECT falls back to target as :authority and omits :scheme / :path
-    wire.clear();
-    let req_connect = marbhttp_header_secure::RequestHead::new(b"CONNECT", b"tunnel.example:443").unwrap();
-    let s5 = cli.send_request_head(&req_connect, b"https", None, false, &mut wire).unwrap();
-    let (H2Event::RequestHeaders { stream_id, head, .. }, _) = srv.feed_frame(&wire).unwrap() else { panic!("expected RequestHeaders") };
-    assert_eq!(stream_id, s5);
-    assert_eq!(
-        (head.method(srv.header_scratch()), head.scheme(srv.header_scratch()), head.authority(srv.header_scratch()), head.path(srv.header_scratch())),
-        (b"CONNECT".as_slice(), None, Some(b"tunnel.example:443".as_slice()), None)
-    );
+    let (_, h5, _) = send_req_head_feed(&mut cli, &mut srv, &req_head(b"CONNECT", b"tunnel.example:443", &[]), b"https", None, false);
+    let sc = srv.header_scratch();
+    assert_eq!((h5.method(sc), h5.scheme(sc), h5.authority(sc), h5.path(sc)), (b"CONNECT".as_slice(), None, Some(b"tunnel.example:443".as_slice()), None));
 
-    // 4. ResponseHead: 103 informational + 200 final + 404 final
-    wire.clear();
-    let mut info_hm = marbhttp_header_secure::HeaderMap::new();
-    info_hm.append(b"link", b"</style.css>; rel=preload").unwrap();
-    let info_resp = marbhttp_header_secure::ResponseHead::new(103).unwrap().with_headers(info_hm);
-    srv.send_response_head(s1, &info_resp, false, &mut wire).unwrap();
-    let (H2Event::InformationalResponse { stream_id, head }, _) = cli.feed_frame(&wire).unwrap() else { panic!("expected InformationalResponse") };
-    assert_eq!((stream_id, head.status), (s1, 103));
-    assert_eq!(cli.header_scratch().iter().find(|(k, _)| *k == b"link"), Some((b"link".as_slice(), b"</style.css>; rel=preload".as_slice())));
+    let (isid, ih) = send_info_head_feed(&mut srv, &mut cli, s1, &resp_head(103, &[(b"link", b"</style.css>; rel=preload", false)]));
+    assert_eq!((isid, ih.status, cli.header_scratch().iter().find(|(k, _)| *k == b"link")), (s1, 103, Some((b"link".as_slice(), b"</style.css>; rel=preload".as_slice()))));
 
-    wire.clear();
-    let mut ok_hm = marbhttp_header_secure::HeaderMap::new();
-    ok_hm.append_sensitive(b"set-cookie", b"sid=secret").unwrap();
-    let ok_resp = marbhttp_header_secure::ResponseHead::new(200).unwrap().with_headers(ok_hm);
-    srv.send_response_head(s1, &ok_resp, true, &mut wire).unwrap();
-    let (H2Event::Response { stream_id, head, end_stream }, _) = cli.feed_frame(&wire).unwrap() else { panic!("expected Response") };
-    assert_eq!((stream_id, head.status, end_stream), (s1, 200, true));
+    let (rsid, rh, es) = send_resp_head_feed(&mut srv, &mut cli, s1, &resp_head(200, &[(b"set-cookie", b"sid=secret", true)]), true);
+    assert_eq!((rsid, rh.status, es), (s1, 200, true));
     assert!(cli.header_scratch().iter_with_never_indexed().any(|(k, v, ni)| k == b"set-cookie" && v == b"sid=secret" && ni));
 
-    wire.clear();
-    let nf_resp = marbhttp_header_secure::ResponseHead::new(404).unwrap();
-    srv.send_response_head(s3, &nf_resp, true, &mut wire).unwrap();
-    let (H2Event::Response { stream_id, head, end_stream }, _) = cli.feed_frame(&wire).unwrap() else { panic!("expected Response") };
-    assert_eq!((stream_id, head.status, end_stream), (s3, 404, true));
+    let (nf_sid, nf_h, nf_es) = send_resp_head_feed(&mut srv, &mut cli, s3, &resp_head(404, &[]), true);
+    assert_eq!((nf_sid, nf_h.status, nf_es), (s3, 404, true));
 }
 
 #[test]
 fn send_response_head_rejects_1xx_with_end_stream() {
-    let (mut cli, mut srv) = (cli(), srv());
-    let mut wire = Vec::new();
-    let sid = cli.send_request(&get4(b"info.example", b"/"), true, &mut wire).unwrap();
-    assert!(matches!(srv.feed_frame(&wire).unwrap().0, H2Event::RequestHeaders { stream_id, end_stream: true, .. } if stream_id == sid));
-
+    let (mut cli, mut srv, mut wire) = (cli(), srv(), Vec::new());
+    let sid = send_req_sid(&mut cli, &mut srv, &get4(b"info.example", b"/"), true);
     for status in [100u16, 102, 103] {
-        wire.clear();
-        let info = marbhttp_header_secure::ResponseHead::new(status).unwrap();
-        assert_eq!(srv.send_response_head(sid, &info, true, &mut wire), Err(H2Error::ProtocolError));
-        assert!(wire.is_empty());
-        assert_eq!(srv.stream_state(sid), StreamState::HalfClosedRemote);
+        assert_eq!((srv.send_response_head(sid, &resp_head(status, &[]), true, &mut wire), wire.is_empty(), srv.stream_state(sid)), (Err(H2Error::ProtocolError), true, StreamState::HalfClosedRemote));
     }
-
-    // Valid 103 with end_stream == false followed by 200 with end_stream == true still succeeds.
-    wire.clear();
-    let hints = marbhttp_header_secure::ResponseHead::new(103).unwrap();
-    assert!(srv.send_response_head(sid, &hints, false, &mut wire).unwrap() > 0);
-    let (H2Event::InformationalResponse { stream_id, head }, _) = cli.feed_frame(&wire).unwrap() else { panic!("expected InformationalResponse") };
-    assert_eq!((stream_id, head.status), (sid, 103));
-
-    wire.clear();
-    let ok = marbhttp_header_secure::ResponseHead::new(200).unwrap();
-    assert!(srv.send_response_head(sid, &ok, true, &mut wire).unwrap() > 0);
-    let (H2Event::Response { stream_id, head, end_stream }, _) = cli.feed_frame(&wire).unwrap() else { panic!("expected Response") };
-    assert_eq!((stream_id, head.status, end_stream), (sid, 200, true));
+    assert_eq!(send_info_head_feed(&mut srv, &mut cli, sid, &resp_head(103, &[])).1.status, 103);
+    let (rsid, rh, es) = send_resp_head_feed(&mut srv, &mut cli, sid, &resp_head(200, &[]), true);
+    assert_eq!((rsid, rh.status, es), (sid, 200, true));
 }
 
 #[test]
 fn fatal_settings_and_goaway_errors_do_not_emit_duplicate_goaway() {
-    // 1. Repeated fatal inbound SETTINGS errors must emit only one GOAWAY.
-    let bad_settings = enc_raw_settings(&[(0x05, 1000)]); // MAX_FRAME_SIZE = 1000 (< 16384)
-    let mut s = srv();
-    let mut out = Vec::new();
-    let fe1 = s.feed_frame_into(&bad_settings, &mut out).unwrap_err();
-    assert_eq!((fe1.error, fe1.written, s.local_goaway_last_stream_id()), (H2Error::ProtocolError, 17, Some(0)));
-    assert_eq!(collect_frames(&out), vec![Frame::GoAway { last_stream_id: 0, error_code: ErrorCode::ProtocolError, debug_data: &[] }]);
+    let bad_settings = enc_raw_settings(&[(0x05, 1000)]);
+    let check_single_goaway = |conn: &mut H2Connection, wire: &[u8], exp_sid: u32| {
+        let (fe1, out1) = feed_err_out(conn, wire);
+        assert_eq!((fe1.error, fe1.written, conn.local_goaway_last_stream_id()), (H2Error::ProtocolError, 17, Some(exp_sid)));
+        assert_eq!(collect_frames(&out1), vec![Frame::GoAway { last_stream_id: exp_sid, error_code: ErrorCode::ProtocolError, debug_data: &[] }]);
+        let (fe2, out2) = feed_err_out(conn, wire);
+        assert_eq!((fe2.error, fe2.written, out2.is_empty()), (H2Error::ProtocolError, 0, true));
+    };
 
-    out.clear();
-    let fe2 = s.feed_frame_into(&bad_settings, &mut out).unwrap_err();
-    assert_eq!((fe2.error, fe2.written, out.is_empty()), (H2Error::ProtocolError, 0, true));
+    check_single_goaway(&mut srv(), &bad_settings, 0);
 
-    // 2. Repeated fatal inbound GOAWAY errors (increasing last_stream_id) must emit only one GOAWAY.
-    let mut c = cli();
-    let mut out = Vec::new();
-    let ga5 = goaway_f(5);
-    let o0 = c.feed_frame_into(&ga5, &mut out).unwrap();
+    let (mut c, ga5) = (cli(), goaway_f(5));
+    let o0 = c.feed_frame_into(&ga5, &mut Vec::new()).unwrap();
     assert_eq!((o0.event, o0.written, c.remote_goaway_last_stream_id()), (H2Event::GoAway { last_stream_id: 5, error_code: ErrorCode::NoError, debug_data: &[] }, 0, Some(5)));
+    check_single_goaway(&mut c, &goaway_f(7), 0);
 
-    let fe1 = c.feed_frame_into(&goaway_f(7), &mut out).unwrap_err();
-    assert_eq!((fe1.error, fe1.written, c.local_goaway_last_stream_id()), (H2Error::ProtocolError, 17, Some(0)));
-    assert_eq!(collect_frames(&out), vec![Frame::GoAway { last_stream_id: 0, error_code: ErrorCode::ProtocolError, debug_data: &[] }]);
-
-    out.clear();
-    let fe2 = c.feed_frame_into(&goaway_f(7), &mut out).unwrap_err();
-    assert_eq!((fe2.error, fe2.written, out.is_empty()), (H2Error::ProtocolError, 0, true));
-
-    // 3. BufferTooSmall retry on fatal SETTINGS error flushes the queued GOAWAY once without emitting a duplicate.
     let mut s_retry = srv();
-    let mut tiny_buf = [0u8; 10];
-    let mut tiny = marbhttp_header_secure::SliceSink::new(&mut tiny_buf);
-    let fe_tiny = s_retry.feed_frame_into(&bad_settings, &mut tiny).unwrap_err();
+    let fe_tiny = s_retry.feed_frame_into(&bad_settings, &mut marbhttp_header_secure::SliceSink::new(&mut [0u8; 10])).unwrap_err();
     assert_eq!((fe_tiny.error, fe_tiny.written, s_retry.local_goaway_last_stream_id()), (H2Error::ProtocolError, 0, None));
-
-    let mut out = Vec::new();
-    let fe_retry = s_retry.feed_frame_into(&bad_settings, &mut out).unwrap_err();
+    let (fe_retry, out) = feed_err_out(&mut s_retry, &bad_settings);
     assert_eq!((fe_retry.error, fe_retry.written, s_retry.local_goaway_last_stream_id()), (H2Error::ProtocolError, 17, Some(0)));
     assert_eq!(collect_frames(&out), vec![Frame::GoAway { last_stream_id: 0, error_code: ErrorCode::ProtocolError, debug_data: &[] }]);
 
-    // 4. Phase-1 graceful shutdown GOAWAY(2^31 - 1) allows lowering to last_remote_stream_id once, then suppresses duplicates.
-    let (mut c_gs, mut s_gs) = (cli(), srv());
-    let mut req_wire = Vec::new();
-    let sid = c_gs.send_request(&get4(b"gs.example", b"/"), true, &mut req_wire).unwrap();
-    assert!(matches!(s_gs.feed_frame(&req_wire).unwrap().0, H2Event::RequestHeaders { stream_id, .. } if stream_id == sid));
-    let mut gs_out = Vec::new();
-    s_gs.begin_graceful_shutdown(*b"gs000001", &mut gs_out).unwrap();
+    let (mut c_gs, mut s_gs) = cli_srv();
+    let sid = send_req_sid(&mut c_gs, &mut s_gs, &get4(b"gs.example", b"/"), true);
+    s_gs.begin_graceful_shutdown(*b"gs000001", &mut Vec::new()).unwrap();
     assert_eq!(s_gs.local_goaway_last_stream_id(), Some(0x7FFF_FFFF));
-
-    gs_out.clear();
-    let fe_drop = s_gs.feed_frame_into(&bad_settings, &mut gs_out).unwrap_err();
-    assert_eq!((fe_drop.error, fe_drop.written, s_gs.local_goaway_last_stream_id()), (H2Error::ProtocolError, 17, Some(sid)));
-    assert_eq!(collect_frames(&gs_out), vec![Frame::GoAway { last_stream_id: sid, error_code: ErrorCode::ProtocolError, debug_data: &[] }]);
-
-    gs_out.clear();
-    let fe_dup = s_gs.feed_frame_into(&bad_settings, &mut gs_out).unwrap_err();
-    assert_eq!((fe_dup.error, fe_dup.written, gs_out.is_empty()), (H2Error::ProtocolError, 0, true));
+    check_single_goaway(&mut s_gs, &bad_settings, sid);
 }

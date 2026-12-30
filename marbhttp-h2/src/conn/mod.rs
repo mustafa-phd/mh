@@ -917,16 +917,22 @@ impl H2Connection {
         let (enc_cap, flags) = Self::normalize_config_in_place(&mut config);
         (config, enc_cap, flags)
     }
-    #[inline(never)]
-    fn reset_for_upgrade(&mut self, config: &H2Config) {
+    #[inline(always)]
+    fn reset_for_upgrade(&mut self, config: &H2Config, clear_scratch: bool) {
         self.config = *config;
         let (enc_cap, flags) = Self::normalize_config_in_place(&mut self.config);
         self.hpack.reset_for_upgrade(self.config.header_table_size);
-        self.scratch.clear();
-        self.outbound = None;
+        if clear_scratch {
+            self.scratch.clear();
+        }
+        if self.outbound.is_some() {
+            self.outbound = None;
+        }
         self.streams.reset_for_upgrade(self.config.max_concurrent_streams);
         self.queues.reset();
-        self.cold = None;
+        if self.cold.is_some() {
+            self.cold = None;
+        }
         self.last_remote_stream_id = 0;
         self.last_local_stream_id = 0;
         self.local_open_streams = 0;
@@ -1505,11 +1511,11 @@ impl H2Connection {
         let pre = match precheck_h2c_upgrade(&config, raw) {
             Ok(p) => p,
             Err(e) => {
-                self.reset_for_upgrade(&config);
+                self.reset_for_upgrade(&config, true);
                 return Err(e);
             }
         };
-        self.reset_for_upgrade(&config);
+        self.reset_for_upgrade(&config, false);
         self.finish_h2c_upgrade_prechecked(raw, pre).inspect_err(|_| {
             self.scratch.clear();
             self.cold = None;

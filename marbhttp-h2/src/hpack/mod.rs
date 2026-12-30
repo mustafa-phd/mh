@@ -325,6 +325,8 @@ pub(super) const BLOCK_HDR_MAX: usize = 64;
 pub(super) const CACHE_SETS: usize = 16;
 pub(super) const CACHE_WAYS: usize = 4;
 pub(super) const CACHE_SLOTS: usize = CACHE_SETS * CACHE_WAYS;
+pub(super) const DEC_CACHE_SETS: usize = 4;
+pub(super) const DEC_CACHE_SLOTS: usize = DEC_CACHE_SETS * CACHE_WAYS;
 pub(super) const CACHE_RECENT_LEN: usize = 128;
 
 #[inline(always)]

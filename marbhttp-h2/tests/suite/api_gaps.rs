@@ -1,8 +1,10 @@
-use super::common::{assert_sink_too_small, cli, cont_f, enc_headers, get4, pf, pp_f, prio_upd_f, srv, upg_req};
+use super::common::{
+    assert_sink_too_small, cli, cont_f, enc_headers, feed_capsule_collect, feed_req, get4, hm_from, pf, pp_f, prio_upd_f, req_head, resp_head, send_req_head_feed, send_req_sid, send_resp_feed, srv, upg_req, STATUS_200,
+};
 use marbhttp_h2::{
     decode_base64url_no_pad_into, decode_capsule, decode_http2_settings_into, decode_int, encode_capsule, encode_int, encode_int_into, parse_frame, verify_preface, ByteSink, ErrorCode, ErrorScope, FeedError, Frame,
-    FrameHeader, FrameType, H2Capsule, H2CapsuleReader, H2Config, H2Connection, H2Error, H2Event, H2Framing, H2PriorityScheduler, H2Role, PriorityScheduler, RequestHead, ResponseHead, SecureError, Setting, SettingId,
-    SinkOverflow, SliceSink, StreamPriority, CLIENT_PREFACE, MIN_MAX_FRAME_SIZE,
+    FrameHeader, FrameType, H2Capsule, H2CapsuleReader, H2Config, H2Connection, H2Error, H2Event, H2Framing, H2PriorityScheduler, H2Role, PriorityScheduler, RequestHead, SecureError, Setting, SettingId, SinkOverflow,
+    SliceSink, StreamPriority, CLIENT_PREFACE, MIN_MAX_FRAME_SIZE,
 };
 use std::error::Error;
 
@@ -85,27 +87,19 @@ fn h2_capsule_aliases_seeded_scheduler_and_head_helpers() {
 
     let mut cli = H2Connection::new_client_with_seed(H2Config::new().with_require_preface(false), 0x1122_3344_5566_7788);
     let mut srv = H2Connection::with_seed(H2Config::new().with_require_preface(false), 0x8877_6655_4433_2211);
-    let mut req_head = RequestHead::new(b"GET", b"/v1/ping").unwrap();
-    for (k, v) in [(b"Host".as_slice(), b"ignored.example".as_slice()), (b"X-Trace-Id", b"abc-123"), (b"accept", b"application/json")] {
-        req_head.headers_mut().insert(k, v).unwrap();
-    }
-    let mut req_buf = [0u8; 512];
+    let req_head_v = req_head(b"GET", b"/v1/ping", &[(b"Host", b"ignored.example", false), (b"X-Trace-Id", b"abc-123", false), (b"accept", b"application/json", false)]);
+    let (mut req_buf, mut resp_buf) = ([0u8; 512], [0u8; 512]);
     let mut req_sink = SliceSink::new(&mut req_buf);
-    let sid = cli.send_request_head(&req_head, b"https", Some(b"api.example.com"), true, &mut req_sink).unwrap();
+    let sid = cli.send_request_head(&req_head_v, b"https", Some(b"api.example.com"), true, &mut req_sink).unwrap();
     let req_len = req_sink.len();
-    let (H2Event::RequestHeaders { stream_id, head, end_stream }, n) = srv.feed_frame(&req_buf[..req_len]).unwrap() else { panic!("expected RequestHeaders") };
-    assert_eq!((stream_id, end_stream, n, head.authority(srv.header_scratch())), (sid, true, req_len, Some(b"api.example.com".as_slice())));
+    let (stream_id, head, end_stream) = feed_req(&mut srv, &req_buf[..req_len]);
+    assert_eq!((stream_id, end_stream, head.authority(srv.header_scratch())), (sid, true, Some(b"api.example.com".as_slice())));
     let got_hdrs: Vec<_> = srv.header_scratch().iter().collect();
     assert!(got_hdrs.contains(&(b"x-trace-id".as_slice(), b"abc-123".as_slice())) && got_hdrs.contains(&(b"accept".as_slice(), b"application/json".as_slice())) && !got_hdrs.iter().any(|(k, _)| *k == b"host"));
 
-    let mut info_head = ResponseHead::new(103).unwrap();
-    info_head.headers_mut().insert(b"Link", b"</app.js>; rel=preload").unwrap();
-    let mut resp_head = ResponseHead::new(200).unwrap();
-    resp_head.headers_mut().insert(b"Content-Type", b"text/plain").unwrap();
-    let mut resp_buf = [0u8; 512];
     let mut resp_sink = SliceSink::new(&mut resp_buf);
-    let n1 = srv.send_response_head(sid, &info_head, false, &mut resp_sink).unwrap();
-    let n2 = srv.send_response_head(sid, &resp_head, true, &mut resp_sink).unwrap();
+    let n1 = srv.send_response_head(sid, &resp_head(103, &[(b"Link", b"</app.js>; rel=preload", false)]), false, &mut resp_sink).unwrap();
+    let n2 = srv.send_response_head(sid, &resp_head(200, &[(b"Content-Type", b"text/plain", false)]), true, &mut resp_sink).unwrap();
     let resp_len = resp_sink.len();
     assert_eq!(n1 + n2, resp_len);
     let (H2Event::InformationalResponse { head: ih, .. }, c1) = cli.feed_frame(&resp_buf[..resp_len]).unwrap() else { panic!("expected InformationalResponse") };
@@ -170,100 +164,73 @@ fn api_symmetry_bytesink_and_seeded_constructors() {
 #[test]
 fn typed_standard_connect_via_send_request_head() {
     let (mut cli, mut srv, mut wire) = (cli(), srv(), Vec::new());
-
-    // 1. Explicit authority takes precedence over Host; :scheme and :path omitted; Host skipped
-    let mut req1 = RequestHead::new(b"CONNECT", b"ignored.example:443").unwrap();
-    req1.headers_mut().insert(b"Host", b"host-ignored.example:443").unwrap();
-    req1.headers_mut().insert(b"X-Proxy-Tag", b"tag-1").unwrap();
-    let sid1 = cli.send_request_head(&req1, b"https", Some(b"proxy.example:443"), false, &mut wire).unwrap();
-    let H2Event::RequestHeaders { stream_id, head, end_stream: false } = srv.feed_frame(&wire).unwrap().0 else { panic!("expected RequestHeaders") };
+    let req1 = req_head(b"CONNECT", b"ignored.example:443", &[(b"Host", b"host-ignored.example:443", false), (b"X-Proxy-Tag", b"tag-1", false)]);
+    let (sid1, head, _) = send_req_head_feed(&mut cli, &mut srv, &req1, b"https", Some(b"proxy.example:443"), false);
     assert_eq!(
-        (stream_id, head.method(srv.header_scratch()), head.authority(srv.header_scratch()), head.scheme(srv.header_scratch()), head.path(srv.header_scratch())),
-        (sid1, b"CONNECT".as_slice(), Some(b"proxy.example:443".as_slice()), None, None)
+        (sid1, head.method(srv.header_scratch()), head.authority(srv.header_scratch()), head.scheme(srv.header_scratch()), head.path(srv.header_scratch())),
+        (1, b"CONNECT".as_slice(), Some(b"proxy.example:443".as_slice()), None, None)
     );
     assert!(!srv.header_scratch().iter().any(|(k, _)| k == b"host") && srv.header_scratch().iter().any(|(k, v)| k == b"x-proxy-tag" && v == b"tag-1"));
 
-    // 2. Fallback to Host header when authority is None
-    wire.clear();
-    let mut req2 = RequestHead::new(b"CONNECT", b"target-ignored.example:443").unwrap();
-    req2.headers_mut().insert(b"Host", b"host-auth.example:8443").unwrap();
-    let sid2 = cli.send_request_head(&req2, b"https", None, false, &mut wire).unwrap();
-    let H2Event::RequestHeaders { head: h2, .. } = srv.feed_frame(&wire).unwrap().0 else { panic!("expected RequestHeaders") };
-    assert_eq!((sid2, h2.authority(srv.header_scratch()), h2.scheme(srv.header_scratch()), h2.path(srv.header_scratch())), (3, Some(b"host-auth.example:8443".as_slice()), None, None));
+    for (exp_sid, req, exp_auth) in [
+        (3u32, req_head(b"CONNECT", b"target-ignored.example:443", &[(b"Host", b"host-auth.example:8443", false)]), b"host-auth.example:8443".as_slice()),
+        (5, req_head(b"CONNECT", b"target-auth.example:443", &[]), b"target-auth.example:443"),
+    ] {
+        let (sid, h, _) = send_req_head_feed(&mut cli, &mut srv, &req, b"https", None, false);
+        assert_eq!((sid, h.authority(srv.header_scratch()), h.scheme(srv.header_scratch()), h.path(srv.header_scratch())), (exp_sid, Some(exp_auth), None, None));
+    }
 
-    // 3. Fallback to head.target() when both authority and Host are absent
-    wire.clear();
-    let req3 = RequestHead::new(b"CONNECT", b"target-auth.example:443").unwrap();
-    let sid3 = cli.send_request_head(&req3, b"https", None, false, &mut wire).unwrap();
-    let H2Event::RequestHeaders { head: h3, .. } = srv.feed_frame(&wire).unwrap().0 else { panic!("expected RequestHeaders") };
-    assert_eq!((sid3, h3.authority(srv.header_scratch()), h3.scheme(srv.header_scratch()), h3.path(srv.header_scratch())), (5, Some(b"target-auth.example:443".as_slice()), None, None));
-
-    // 4. Rejections: missing port, content-length on CONNECT, and server-role call
-    wire.clear();
     let bad_port = RequestHead::new(b"CONNECT", b"ok.example:443").unwrap();
+    let bad_cl = req_head(b"CONNECT", b"cl.example:443", &[(b"content-length", b"0", false)]);
     assert_eq!((cli.send_request_head(&bad_port, b"https", Some(b"no-port.example"), false, &mut wire), wire.is_empty()), (Err(H2Error::HeaderSecurity(SecureError::MalformedHost)), true));
-
-    let mut bad_cl = RequestHead::new(b"CONNECT", b"cl.example:443").unwrap();
-    bad_cl.headers_mut().insert(b"content-length", b"0").unwrap();
     assert_eq!((cli.send_request_head(&bad_cl, b"https", None, false, &mut wire), wire.is_empty()), (Err(H2Error::HeaderSecurity(SecureError::UnexpectedBody)), true));
-
-    assert_eq!((srv.send_request_head(&req3, b"https", None, false, &mut wire), wire.is_empty()), (Err(H2Error::ProtocolError), true));
+    assert_eq!((srv.send_request_head(&bad_port, b"https", None, false, &mut wire), wire.is_empty()), (Err(H2Error::ProtocolError), true));
 }
 
 #[test]
 fn typed_extended_connect_head_and_capsule_roundtrip() {
-    use marbhttp_h2::{Capsule, HeaderMap, CAPSULE_TYPE_DATAGRAM};
+    use marbhttp_h2::{Capsule, CAPSULE_TYPE_DATAGRAM};
 
     let (mut cli_no_ext, mut wire) = (cli(), Vec::new());
-    let mut hdrs = HeaderMap::new();
-    hdrs.append_sensitive(b"Authorization", b"Bearer masque-secret").unwrap();
-    hdrs.insert(b"Capsule-Protocol", b"?1").unwrap();
-
-    // Transactional rejection before peer advertises SETTINGS_ENABLE_CONNECT_PROTOCOL=1
+    let hdrs = hm_from(&[(b"Authorization", b"Bearer masque-secret", true), (b"Capsule-Protocol", b"?1", false)]);
+    let path = b"/.well-known/masque/udp/192.0.2.1/443/";
     assert_eq!(
-        (cli_no_ext.send_extended_connect_head(b"connect-udp", (b"https", b"masque.example", b"/.well-known/masque/udp/192.0.2.1/443/"), &hdrs, false, &mut wire), wire.is_empty(), cli_no_ext.active_stream_count()),
+        (cli_no_ext.send_extended_connect_head(b"connect-udp", (b"https", b"masque.example", path), &hdrs, false, &mut wire), wire.is_empty(), cli_no_ext.active_stream_count()),
         (Err(H2Error::ProtocolError), true, 0)
     );
 
-    // Enable RFC 8441 on server and advertise settings to client
     let (mut srv, mut cli) = (H2Connection::new(H2Config::new().with_enable_connect_protocol(true)), cli());
     srv.send_local_settings(&mut wire).unwrap();
     cli.feed_frame(&wire).unwrap();
     wire.clear();
-
-    // Server role rejected
     assert_eq!((srv.send_extended_connect_head(b"connect-udp", (b"https", b"masque.example", b"/wt"), &hdrs, false, &mut wire), wire.is_empty()), (Err(H2Error::ProtocolError), true));
-
-    // SliceSink overflow rollback
-    assert_sink_too_small(8, |s| cli.send_extended_connect_head(b"connect-udp", (b"https", b"masque.example", b"/.well-known/masque/udp/192.0.2.1/443/"), &hdrs, false, s).map(|_| 0));
+    assert_sink_too_small(8, |s| cli.send_extended_connect_head(b"connect-udp", (b"https", b"masque.example", path), &hdrs, false, s).map(|_| 0));
     assert_eq!(cli.active_stream_count(), 0);
 
-    // Full extended CONNECT + NeverIndexed preservation + Capsule roundtrip
-    let sid = cli.send_extended_connect_head(b"connect-udp", (b"https", b"masque.example", b"/.well-known/masque/udp/192.0.2.1/443/"), &hdrs, false, &mut wire).unwrap();
-    assert_eq!((sid, cli.is_extended_connect_stream(sid)), (1, true));
-    let H2Event::RequestHeaders { stream_id, head, end_stream: false } = srv.feed_frame(&wire).unwrap().0 else { panic!("expected RequestHeaders") };
+    let sid = cli.send_extended_connect_head(b"connect-udp", (b"https", b"masque.example", path), &hdrs, false, &mut wire).unwrap();
+    let (stream_id, head, end_stream) = feed_req(&mut srv, &wire);
     assert_eq!(
-        (stream_id, srv.is_extended_connect_stream(sid), head.method(srv.header_scratch()), head.protocol(srv.header_scratch()), head.scheme(srv.header_scratch()), head.authority(srv.header_scratch())),
-        (sid, true, b"CONNECT".as_slice(), Some(b"connect-udp".as_slice()), Some(b"https".as_slice()), Some(b"masque.example".as_slice()))
+        (
+            sid,
+            stream_id,
+            end_stream,
+            cli.is_extended_connect_stream(sid),
+            srv.is_extended_connect_stream(sid),
+            head.method(srv.header_scratch()),
+            head.protocol(srv.header_scratch()),
+            head.scheme(srv.header_scratch()),
+            head.authority(srv.header_scratch())
+        ),
+        (1, 1, false, true, true, b"CONNECT".as_slice(), Some(b"connect-udp".as_slice()), Some(b"https".as_slice()), Some(b"masque.example".as_slice()))
     );
     let auth_idx = srv.header_scratch().iter().position(|(k, v)| k == b"authorization" && v == b"Bearer masque-secret").expect("authorization header");
     assert!(srv.header_scratch().is_never_indexed(auth_idx));
 
-    wire.clear();
-    srv.send_response(sid, &[(b":status", b"200")], false, &mut wire).unwrap();
-    cli.feed_frame(&wire).unwrap();
-
+    send_resp_feed(&mut srv, &mut cli, sid, STATUS_200, false);
     wire.clear();
     cli.send_capsule(sid, &Capsule::Datagram { payload: b"ext-connect-dgram" }, false, &mut wire).unwrap();
     let H2Event::Data { stream_id: 1, data, end_stream: false } = srv.feed_frame(&wire).unwrap().0 else { panic!("expected Data") };
-    let mut caps = Vec::new();
-    srv.feed_capsule_data(sid, data, false, |ev, _| {
-        if let H2Event::Capsule { capsule, .. } = ev {
-            caps.push((capsule.capsule_type(), capsule.payload().to_vec()));
-        }
-    })
-    .unwrap();
-    assert_eq!(caps, vec![(CAPSULE_TYPE_DATAGRAM, b"ext-connect-dgram".to_vec())]);
+    assert_eq!(feed_capsule_collect(&mut srv, sid, data, false), vec![(sid, CAPSULE_TYPE_DATAGRAM, b"ext-connect-dgram".to_vec())]);
 }
 
 #[test]
@@ -390,54 +357,34 @@ fn typed_header_map_trailers_sensitive_wire_encoding_and_validation() {
     use marbhttp_h2::{Header, HeaderMap, Span, StreamState};
 
     let (mut cli, mut srv, mut wire) = (cli(), srv(), Vec::new());
-    let sid = cli.send_request(&get4(b"trailers.example", b"/upload"), false, &mut wire).unwrap();
-    srv.feed_frame(&wire).unwrap();
-    wire.clear();
-    srv.send_response(sid, &[(b":status", b"200")], false, &mut wire).unwrap();
-    cli.feed_frame(&wire).unwrap();
-    wire.clear();
+    let sid = send_req_sid(&mut cli, &mut srv, &get4(b"trailers.example", b"/upload"), false);
+    send_resp_feed(&mut srv, &mut cli, sid, STATUS_200, false);
 
-    // 1. Reject pseudo-headers and RFC 9113 / RFC 9110 forbidden headers atomically.
-    let pseudo_hdr = Header { name: Span { off: 0, len: 7 }, value: Span { off: 7, len: 3 } };
-    assert_eq!(HeaderMap::from_headers(b":status200", &[pseudo_hdr]), Err(SecureError::MalformedHeaderName));
+    assert_eq!(HeaderMap::from_headers(b":status200", &[Header { name: Span { off: 0, len: 7 }, value: Span { off: 7, len: 3 } }]), Err(SecureError::MalformedHeaderName));
     for forbidden in [b"Host".as_slice(), b"Content-Length", b"Transfer-Encoding", b"Connection", b"TE"] {
-        let mut bad = HeaderMap::new();
-        bad.insert(forbidden, b"1").unwrap();
-        assert_eq!((srv.send_trailers_map(sid, &bad, &mut wire), wire.is_empty(), srv.stream_state(sid)), (Err(H2Error::ForbiddenHeader), true, StreamState::Open));
+        assert_eq!((srv.send_trailers_map(sid, &hm_from(&[(forbidden, b"1", false)]), &mut wire), wire.is_empty(), srv.stream_state(sid)), (Err(H2Error::ForbiddenHeader), true, StreamState::Open));
     }
 
-    // 2. SliceSink overflow leaves wire & stream state intact.
-    let mut trailers = HeaderMap::new();
-    trailers.insert(b"X-Digest-Algo", b"sha256").unwrap();
-    trailers.insert_sensitive(b"X-Auth-Signature", b"sig-secret-999").unwrap();
-    trailers.insert(b"grpc-status", b"0").unwrap();
+    let trailers = hm_from(&[(b"X-Digest-Algo", b"sha256", false), (b"X-Auth-Signature", b"sig-secret-999", true), (b"grpc-status", b"0", false)]);
     assert_sink_too_small(8, |s| srv.send_trailers_map(sid, &trailers, s));
     assert_eq!(srv.stream_state(sid), StreamState::Open);
 
-    // 3. Emit typed trailers via send_trailers_map: verify lowercase normalization and 0x10 never-indexed wire encoding.
     let n = srv.send_trailers_map(sid, &trailers, &mut wire).unwrap();
-    assert_eq!(n, wire.len());
     let (Frame::Headers { stream_id: 1, end_stream: true, end_headers: true, header_block, .. }, _) = pf(&wire) else { panic!("expected trailing HEADERS frame") };
-    // Sensitive entry "x-auth-signature" is encoded as Literal Header Field Never Indexed (0x10..=0x1f).
-    assert!(header_block.contains(&0x10), "expected 0x10 never-indexed literal prefix in HPACK trailer block");
-
+    assert!(n == wire.len() && header_block.contains(&0x10));
     assert_eq!(cli.feed_frame(&wire).unwrap().0, H2Event::Trailers { stream_id: sid });
-    let got: Vec<_> = cli.header_scratch().iter().collect();
-    assert!(got.contains(&(b"x-digest-algo".as_slice(), b"sha256".as_slice())));
-    assert!(got.contains(&(b"x-auth-signature".as_slice(), b"sig-secret-999".as_slice())));
-    assert!(got.contains(&(b"grpc-status".as_slice(), b"0".as_slice())));
-    let sig_idx = cli.header_scratch().iter().position(|(k, _)| k == b"x-auth-signature").unwrap();
-    let algo_idx = cli.header_scratch().iter().position(|(k, _)| k == b"x-digest-algo").unwrap();
-    assert!(cli.header_scratch().is_never_indexed(sig_idx));
-    assert!(!cli.header_scratch().is_never_indexed(algo_idx));
-    // Sensitive trailer must never enter the peer HPACK dynamic table.
+    let sc = cli.header_scratch();
+    let got: Vec<_> = sc.iter().collect();
+    for pair in [(b"x-digest-algo".as_slice(), b"sha256".as_slice()), (b"x-auth-signature", b"sig-secret-999"), (b"grpc-status", b"0")] {
+        assert!(got.contains(&pair));
+    }
+    assert!(sc.is_never_indexed(sc.iter().position(|(k, _)| k == b"x-auth-signature").unwrap()));
+    assert!(!sc.is_never_indexed(sc.iter().position(|(k, _)| k == b"x-digest-algo").unwrap()));
     let dyn_tbl = cli.hpack().dynamic_table();
     assert!((0..dyn_tbl.len()).all(|i| dyn_tbl.get(i).is_none_or(|(_, v)| v != b"sig-secret-999")));
 
-    // 4. Client closes its half with empty HeaderMap via encode_trailers_map alias.
     wire.clear();
-    let empty = HeaderMap::new();
-    cli.encode_trailers_map(sid, &empty, &mut wire).unwrap();
+    cli.encode_trailers_map(sid, &HeaderMap::new(), &mut wire).unwrap();
     assert_eq!(srv.feed_frame(&wire).unwrap().0, H2Event::Trailers { stream_id: sid });
     assert_eq!((cli.stream_state(sid), srv.stream_state(sid)), (StreamState::Closed, StreamState::Closed));
 }
