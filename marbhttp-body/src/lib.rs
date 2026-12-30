@@ -2076,17 +2076,18 @@ pub fn scan_trailer_line(buf: &[u8], pos: usize, strict_crlf: bool, max_line: us
 }
 #[inline(always)]
 fn scan_simple_ext_end(s: &[u8], start: usize, lim: usize) -> Option<usize> {
+    let slice = &s[..lim];
     let mut p = start;
-    while p < lim && TE_TOKEN_CHARS_STATIC[s[p] as usize] {
+    while p < slice.len() && TE_TOKEN_CHARS_STATIC[slice[p] as usize] {
         p += 1;
     }
     if p == start {
         return None;
     }
-    if p < lim && s[p] == b'=' {
+    if p < slice.len() && slice[p] == b'=' {
         p += 1;
         let vs = p;
-        while p < lim && TE_TOKEN_CHARS_STATIC[s[p] as usize] {
+        while p < slice.len() && TE_TOKEN_CHARS_STATIC[slice[p] as usize] {
             p += 1;
         }
         if p == vs {
@@ -2501,22 +2502,41 @@ impl UniformChunkMatcher {
         if !(9..=0x10010).contains(&step) || p0 > 8 || p0 + sz != step {
             return rem;
         }
-        let (step2, step4) = (step * 2, step * 4);
+        let (step2, step4, step8) = (step * 2, step * 4, step * 8);
         let sz64 = sz as u64;
-        while rem.len() >= step4 + 2 && (!CHECK_LIMIT || sz64 * 4 <= *rem_max) {
-            let (s0, rest) = rem.split_at(step4);
-            let a = Self::split4(s0, step);
-            if (Self::xor4_chunks(a, ch) & cmask) != 0 {
+        while rem.len() >= step8 + 2 && (!CHECK_LIMIT || sz64 * 8 <= *rem_max) {
+            let (s0, rest) = rem.split_at(step8);
+            let (lo, hi) = s0.split_at(step4);
+            let (a, b) = (Self::split4(lo, step), Self::split4(hi, step));
+            if ((Self::xor4_chunks(a, ch) | Self::xor4_chunks(b, ch)) & cmask) != 0 {
                 break;
             }
             if TRACK_MAX {
-                *rem_max -= sz64 * 4;
+                *rem_max -= sz64 * 8;
             }
             on_chunk(&a.0[p0..]);
             on_chunk(&a.1[p0..]);
             on_chunk(&a.2[p0..]);
             on_chunk(&a.3[p0..]);
+            on_chunk(&b.0[p0..]);
+            on_chunk(&b.1[p0..]);
+            on_chunk(&b.2[p0..]);
+            on_chunk(&b.3[p0..]);
             rem = rest;
+        }
+        if rem.len() >= step4 + 2 && (!CHECK_LIMIT || sz64 * 4 <= *rem_max) {
+            let (s0, rest) = rem.split_at(step4);
+            let a = Self::split4(s0, step);
+            if (Self::xor4_chunks(a, ch) & cmask) == 0 {
+                if TRACK_MAX {
+                    *rem_max -= sz64 * 4;
+                }
+                on_chunk(&a.0[p0..]);
+                on_chunk(&a.1[p0..]);
+                on_chunk(&a.2[p0..]);
+                on_chunk(&a.3[p0..]);
+                rem = rest;
+            }
         }
         if rem.len() >= step2 + 2 && (!CHECK_LIMIT || sz64 * 2 <= *rem_max) {
             let (s0, rest) = rem.split_at(step2);

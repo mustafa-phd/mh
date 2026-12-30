@@ -2030,32 +2030,28 @@ impl<'a> BatchSink<'a> {
         Ok(())
     }
 }
+#[inline(always)]
+fn copy_segments(dst: &mut [u8], segs: &[&[u8]]) {
+    let mut p = 0;
+    for s in segs {
+        if !s.is_empty() {
+            dst[p..p + s.len()].copy_from_slice(s);
+            p += s.len();
+        }
+    }
+}
 #[inline(never)]
 fn write_segments_dyn(out: &mut dyn ByteSink, segs: &[&[u8]]) -> Result<usize, ME> {
-    let mut total = 0usize;
-    for s in segs {
-        total = total.saturating_add(s.len());
-    }
+    let total = segs.iter().fold(0usize, |acc, s| acc.saturating_add(s.len()));
     if !out.claim_is_zero_fill()
         && let Some(dst) = out.try_claim_slice(total)
     {
-        let mut p = 0;
-        for s in segs {
-            if !s.is_empty() {
-                dst[p..p + s.len()].copy_from_slice(s);
-                p += s.len();
-            }
-        }
+        copy_segments(dst, segs);
         return Ok(total);
     }
     if total <= 256 {
-        let (mut tmp, mut p) = ([0u8; 256], 0);
-        for s in segs {
-            if !s.is_empty() {
-                tmp[p..p + s.len()].copy_from_slice(s);
-                p += s.len();
-            }
-        }
+        let mut tmp = [0u8; 256];
+        copy_segments(&mut tmp, segs);
         out.try_extend_from_slice(&tmp[..total])?;
         return Ok(total);
     }
@@ -4150,6 +4146,11 @@ mod body_builder {
                 self.remaining_upper = Some(u.saturating_sub(n));
             }
         }
+        #[inline(always)]
+        fn fail(&mut self, err: MultipartBodyError<E>) -> MultipartBodyError<E> {
+            self.done = true;
+            err
+        }
     }
 
     impl<E, P: super::MultipartEncodePolicy> Body for MultipartBody<E, P> {
@@ -4178,16 +4179,13 @@ mod body_builder {
                         Ok(Some(chunk)) => {
                             let len = chunk.len() as u64;
                             let Some(next_yielded) = stream.yielded.checked_add(len) else {
-                                self.done = true;
-                                return Err(MultipartBodyError::Multipart(ME::PartBodyTooLarge));
+                                return Err(self.fail(MultipartBodyError::Multipart(ME::PartBodyTooLarge)));
                             };
                             if stream.expected_exact.is_some_and(|exp| next_yielded > exp) {
-                                self.done = true;
-                                return Err(MultipartBodyError::Multipart(ME::InvalidRange));
+                                return Err(self.fail(MultipartBodyError::Multipart(ME::InvalidRange)));
                             }
                             if let Err(e) = self.encoder.policy.check_and_commit_stream_chunk(stream.yielded, stream.reserved, len) {
-                                self.done = true;
-                                return Err(MultipartBodyError::Multipart(e));
+                                return Err(self.fail(MultipartBodyError::Multipart(e)));
                             }
                             stream.yielded = next_yielded;
                             self.consume_hint(chunk.len());
@@ -4195,15 +4193,11 @@ mod body_builder {
                         }
                         Ok(None) => {
                             if stream.expected_exact.is_some_and(|exp| stream.yielded != exp) {
-                                self.done = true;
-                                return Err(MultipartBodyError::Multipart(ME::InvalidRange));
+                                return Err(self.fail(MultipartBodyError::Multipart(ME::InvalidRange)));
                             }
                             self.items.pop_front();
                         }
-                        Err(e) => {
-                            self.done = true;
-                            return Err(MultipartBodyError::Stream(e));
-                        }
+                        Err(e) => return Err(self.fail(MultipartBodyError::Stream(e))),
                     },
                     None => {
                         self.done = true;

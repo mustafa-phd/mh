@@ -261,17 +261,10 @@ impl BodyTimeoutGuard {
             let pre_now = clock.now();
             self.check_deadlines(pre_now.as_secs(), pre_now.subsec_nanos()).map_err(&map_timeout)?;
         }
-        match op() {
-            Ok(val) => {
-                let bytes = bytes_of(&val);
-                self.record_progress_unchecked(bytes, clock.now()).map_err(&map_timeout)?;
-                Ok(val)
-            }
-            Err(e) => {
-                self.record_progress_unchecked(0, clock.now()).map_err(&map_timeout)?;
-                Err(e)
-            }
-        }
+        let res = op();
+        let bytes = res.as_ref().map_or(0, bytes_of);
+        self.record_progress_unchecked(bytes, clock.now()).map_err(&map_timeout)?;
+        res
     }
 
     /// Checks total deadline, idle timeout, and minimum throughput at monotonic timestamp `now` without recording new bytes.

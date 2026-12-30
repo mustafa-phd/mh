@@ -144,34 +144,24 @@ fn body_timeout_guard_packed_ns_and_extreme_durations() {
     use core::time::Duration;
     use marbhttp_body_secure::{BodyTimeoutConfig, BodyTimeoutError, BodyTimeoutGuard};
 
+    fn assert_timeout_boundaries(cfg: BodyTimeoutConfig, base: Duration, progress_bytes: usize) {
+        let mut g = BodyTimeoutGuard::new(cfg);
+        assert_eq!((g.check(base), g.check(base + Duration::from_secs(3))), (Ok(()), Ok(())));
+        let mut g_idle = BodyTimeoutGuard::new(cfg);
+        assert_eq!(g_idle.check(base), Ok(()));
+        assert_eq!(g_idle.check(base + Duration::from_secs(3) + Duration::from_nanos(1)), Err(BodyTimeoutError::IdleTimeout));
+        for sec in [3, 6, 9] {
+            g.record_progress(progress_bytes, base + Duration::from_secs(sec)).unwrap();
+        }
+        assert_eq!(g.check(base + Duration::from_secs(10)), Ok(()));
+        assert_eq!(g.check(base + Duration::from_secs(10) + Duration::from_nanos(1)), Err(BodyTimeoutError::TotalDeadlineExceeded));
+    }
+
     // Exact boundary: elapsed == limit is allowed, limit + 1ns is rejected; total takes priority over idle.
     let cfg = BodyTimeoutConfig::new().with_total_deadline(Some(Duration::from_secs(10))).with_idle_timeout(Some(Duration::from_secs(3))).with_min_bytes_per_sec(100).with_throughput_grace(Duration::from_secs(4));
-    let mut g = BodyTimeoutGuard::new(cfg);
-    assert_eq!(g.check(Duration::from_secs(5)), Ok(()));
-    assert_eq!(g.check(Duration::from_secs(8)), Ok(()));
-    let mut g_idle = BodyTimeoutGuard::new(cfg);
-    assert_eq!(g_idle.check(Duration::from_secs(5)), Ok(()));
-    assert_eq!(g_idle.check(Duration::from_secs(8) + Duration::from_nanos(1)), Err(BodyTimeoutError::IdleTimeout));
-    g.record_progress(1000, Duration::from_secs(8)).unwrap();
-    assert_eq!(g.check(Duration::from_secs(11)), Ok(()));
-    g.record_progress(1000, Duration::from_secs(11)).unwrap();
-    g.record_progress(1000, Duration::from_secs(14)).unwrap();
-    assert_eq!(g.check(Duration::from_secs(15)), Ok(()));
-    assert_eq!(g.check(Duration::from_secs(15) + Duration::from_nanos(1)), Err(BodyTimeoutError::TotalDeadlineExceeded));
-
+    assert_timeout_boundaries(cfg, Duration::from_secs(5), 1000);
     // Extreme timestamps exceeding u64::MAX nanoseconds (> ~584 years) fall back to exact Duration arithmetic.
-    let huge_base = Duration::from_secs(u64::MAX - 100);
-    let mut huge_g = BodyTimeoutGuard::new(cfg);
-    assert_eq!(huge_g.check(huge_base), Ok(()));
-    assert_eq!(huge_g.check(huge_base + Duration::from_secs(3)), Ok(()));
-    let mut huge_idle = BodyTimeoutGuard::new(cfg);
-    assert_eq!(huge_idle.check(huge_base), Ok(()));
-    assert_eq!(huge_idle.check(huge_base + Duration::from_secs(3) + Duration::from_nanos(1)), Err(BodyTimeoutError::IdleTimeout));
-    huge_g.record_progress(500, huge_base + Duration::from_secs(3)).unwrap();
-    huge_g.record_progress(500, huge_base + Duration::from_secs(6)).unwrap();
-    huge_g.record_progress(500, huge_base + Duration::from_secs(9)).unwrap();
-    assert_eq!(huge_g.check(huge_base + Duration::from_secs(10)), Ok(()));
-    assert_eq!(huge_g.check(huge_base + Duration::from_secs(10) + Duration::from_nanos(1)), Err(BodyTimeoutError::TotalDeadlineExceeded));
+    assert_timeout_boundaries(cfg, Duration::from_secs(u64::MAX - 100), 500);
 
     // Transition from packed-ns start into huge now_ns triggers slow path cleanly.
     let mut trans = BodyTimeoutGuard::new(cfg);

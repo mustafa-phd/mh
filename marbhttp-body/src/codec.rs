@@ -445,10 +445,10 @@ fn crc32_step4(c: u32, ch: [u8; 4]) -> u32 {
 
 #[inline(always)]
 fn crc32_step8(c: u32, ch: [u8; 8]) -> u32 {
-    let w = u64::from_le_bytes(ch) ^ u64::from(c);
-    let (lo, hi) = (w as u32, (w >> 32) as u32);
-    (CRC32_TABLES[7][(lo & 0xFF) as usize] ^ CRC32_TABLES[6][((lo >> 8) & 0xFF) as usize] ^ CRC32_TABLES[5][((lo >> 16) & 0xFF) as usize] ^ CRC32_TABLES[4][(lo >> 24) as usize])
-        ^ (CRC32_TABLES[3][(hi & 0xFF) as usize] ^ CRC32_TABLES[2][((hi >> 8) & 0xFF) as usize] ^ CRC32_TABLES[1][((hi >> 16) & 0xFF) as usize] ^ CRC32_TABLES[0][(hi >> 24) as usize])
+    let lo = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) ^ c;
+    let hi = u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]);
+    ((CRC32_TABLES[7][(lo & 0xFF) as usize] ^ CRC32_TABLES[6][((lo >> 8) & 0xFF) as usize]) ^ (CRC32_TABLES[5][((lo >> 16) & 0xFF) as usize] ^ CRC32_TABLES[4][(lo >> 24) as usize]))
+        ^ ((CRC32_TABLES[3][(hi & 0xFF) as usize] ^ CRC32_TABLES[2][((hi >> 8) & 0xFF) as usize]) ^ (CRC32_TABLES[1][((hi >> 16) & 0xFF) as usize] ^ CRC32_TABLES[0][(hi >> 24) as usize]))
 }
 
 /// Updates a running ISO 3309 / RFC 1952 IEEE CRC-32 checksum (pass `0` initially) using 4-way parallel slice-by-8 lookup with O(1) GF(2) folding.
@@ -539,12 +539,26 @@ static DIST_EXTRA: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7
 static CL_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
 
 #[cfg(feature = "alloc")]
+static REV8: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        t[i] = (i as u8).reverse_bits();
+        i += 1;
+    }
+    t
+};
+
+#[cfg(feature = "alloc")]
 #[inline(always)]
 const fn bit_rev_u16(v: u16, bits: u8) -> u16 {
     if bits == 0 {
         0
+    } else if bits <= 8 {
+        (REV8[(v & 0xFF) as usize] as u16) >> (8 - bits)
     } else {
-        v.reverse_bits() >> (16 - bits)
+        let rev16 = ((REV8[(v & 0xFF) as usize] as u16) << 8) | (REV8[(v >> 8) as usize] as u16);
+        rev16 >> (16 - bits)
     }
 }
 
@@ -1346,9 +1360,9 @@ mod inflate {
 
     const WIN_SIZE: usize = 32768;
     const WIN_MASK: usize = WIN_SIZE - 1;
-    const LIT_FAST_BITS: usize = 11;
+    const LIT_FAST_BITS: usize = 9;
     const LIT_FAST_SIZE: usize = 1 << LIT_FAST_BITS;
-    const DIST_FAST_BITS: usize = 9;
+    const DIST_FAST_BITS: usize = 7;
     const DIST_FAST_SIZE: usize = 1 << DIST_FAST_BITS;
     const FIXED_LIT_BITS: usize = 9;
     const FIXED_LIT_SIZE: usize = 1 << FIXED_LIT_BITS;
@@ -1428,13 +1442,13 @@ mod inflate {
         fn sub_entry(&self, entry: u16, bits: u64) -> u16 {
             let sub_bits = ((entry >> 11) & 0x0F) as u8;
             let sub_off = (entry & 0x7FF) as usize;
-            self.sub[sub_off + (((bits >> FAST_BITS) & ((1u64 << sub_bits) - 1)) as usize)]
+            self.sub[(sub_off + (((bits >> FAST_BITS) & ((1u64 << sub_bits) - 1)) as usize)) & (SUB_CAP - 1)]
         }
 
         #[inline(always)]
         fn decode(&self, bits: u64, nbits: u8) -> Result<Option<(u16, u8)>, CE> {
             bail_if!(self.max_bits == 0, CE::InvalidData);
-            let mut entry = self.fast[(bits & self.fast_mask) as usize];
+            let mut entry = self.fast[((bits & self.fast_mask) as usize) & (FAST_SIZE - 1)];
             if entry == 0 {
                 return if nbits == 0 { Ok(None) } else { Err(CE::InvalidData) };
             }
@@ -1447,13 +1461,18 @@ mod inflate {
         }
 
         #[inline(always)]
-        fn decode_fast(&self, bits: u64) -> Result<(u16, u8), CE> {
-            let mut entry = self.fast[(bits & self.fast_mask) as usize];
+        fn decode_fast_with_mask(&self, bits: u64, mask: u64) -> Result<(u16, u8), CE> {
+            let mut entry = self.fast[((bits & mask) as usize) & (FAST_SIZE - 1)];
             if (entry & SUB_FLAG) != 0 {
                 entry = self.sub_entry(entry, bits);
             }
             bail_if!(entry == 0, CE::InvalidData);
             Ok((entry & 0x1FF, (entry >> 9) as u8))
+        }
+
+        #[inline(always)]
+        fn decode_fast(&self, bits: u64) -> Result<(u16, u8), CE> {
+            self.decode_fast_with_mask(bits, self.fast_mask)
         }
 
         #[inline(always)]
@@ -1512,11 +1531,8 @@ mod inflate {
             Ok(())
         }
 
-        fn build(&mut self, lengths: &[u8], allow_single: bool) -> Result<(), CE> {
-            let (mut counts, mut max_bits) = ([0u16; 16], 0u8);
-            let mut active = [0u16; MAX_SYMS];
-            let mut n_active = 0usize;
-            bail_if!(lengths.len() > MAX_SYMS, CE::InvalidData);
+        #[inline(always)]
+        fn for_each_nonzero_len(lengths: &[u8], mut f: impl FnMut(usize, u8) -> Result<(), CE>) -> Result<(), CE> {
             let (chunks, rem) = lengths.as_chunks::<8>();
             for (ci, ch) in chunks.iter().enumerate() {
                 if u64::from_ne_bytes(*ch) == 0 {
@@ -1525,24 +1541,28 @@ mod inflate {
                 let base = ci * 8;
                 for (j, &l) in ch.iter().enumerate() {
                     if l > 0 {
-                        bail_if!(l > 15, CE::InvalidData);
-                        counts[l as usize] += 1;
-                        max_bits = max_bits.max(l);
-                        active[n_active] = (u16::from(l) << 12) | ((base + j) as u16);
-                        n_active += 1;
+                        f(base + j, l)?;
                     }
                 }
             }
             let rem_base = chunks.len() * 8;
             for (j, &l) in rem.iter().enumerate() {
                 if l > 0 {
-                    bail_if!(l > 15, CE::InvalidData);
-                    counts[l as usize] += 1;
-                    max_bits = max_bits.max(l);
-                    active[n_active] = (u16::from(l) << 12) | ((rem_base + j) as u16);
-                    n_active += 1;
+                    f(rem_base + j, l)?;
                 }
             }
+            Ok(())
+        }
+
+        fn build(&mut self, lengths: &[u8], allow_single: bool) -> Result<(), CE> {
+            let (mut counts, mut max_bits) = ([0u16; 16], 0u8);
+            bail_if!(lengths.len() > MAX_SYMS, CE::InvalidData);
+            Self::for_each_nonzero_len(lengths, |_, l| {
+                bail_if!(l > 15, CE::InvalidData);
+                counts[l as usize] += 1;
+                max_bits = max_bits.max(l);
+                Ok(())
+            })?;
             self.max_bits = max_bits;
             if max_bits == 0 {
                 bail_if!(!allow_single, CE::InvalidData);
@@ -1570,14 +1590,13 @@ mod inflate {
                 return self.build_with_long(lengths, &mut next_code, table_size);
             }
             let fast = &mut self.fast[..table_size];
-            for &packed in &active[..n_active] {
-                let (len, sym) = ((packed >> 12) as u8, (packed & 0x0FFF) as usize);
+            Self::for_each_nonzero_len(lengths, |sym, len| {
                 let l = len as usize;
                 let rev = bit_rev_u16(next_code[l], len);
                 next_code[l] += 1;
                 Self::fill_fast(fast, sym, l, rev);
-            }
-            Ok(())
+                Ok(())
+            })
         }
     }
 
@@ -1878,6 +1897,7 @@ mod inflate {
                     let in_fast_end = in_len.saturating_sub(8);
                     let out_fast_end = out_len - 258;
                     let dt = if FIXED { None } else { Some(self.dyn_tables.as_deref().ok_or(CE::InvalidData)?) };
+                    let (lit_mask, dist_mask) = dt.map_or((0u64, 0u64), |t| (t.lit.fast_mask & (LIT_FAST_SIZE as u64 - 1), t.dist.fast_mask & (DIST_FAST_SIZE as u64 - 1)));
 
                     // Hot guaranteed-avail path: refill_fast64 guarantees nbits >= 56 >= 48 (15+5+15+13 max per match).
                     if in_len >= 8 {
@@ -1889,7 +1909,7 @@ mod inflate {
                                 let entry = FIXED_LIT_FAST[(bits & FIXED_LIT_MASK) as usize];
                                 (entry & 0x1FF, (entry >> 9) as u8)
                             } else if let Some(t) = dt {
-                                t.lit.decode_fast(bits)?
+                                t.lit.decode_fast_with_mask(bits, lit_mask)?
                             } else {
                                 return Err(CE::InvalidData);
                             };
@@ -1906,7 +1926,7 @@ mod inflate {
                                     let e2 = if FIXED {
                                         FIXED_LIT_FAST[(bits & FIXED_LIT_MASK) as usize]
                                     } else if let Some(t) = dt {
-                                        t.lit.fast[(bits & t.lit.fast_mask) as usize]
+                                        t.lit.fast[((bits & lit_mask) as usize) & (LIT_FAST_SIZE - 1)]
                                     } else {
                                         0
                                     };
@@ -1934,7 +1954,7 @@ mod inflate {
                                 let (dsym, dbu) = if FIXED {
                                     (u16::from(FIXED_DIST_LUT[(bits & 31) as usize]), 5u8)
                                 } else if let Some(t) = dt {
-                                    t.dist.decode_fast(bits)?
+                                    t.dist.decode_fast_with_mask(bits, dist_mask)?
                                 } else {
                                     return Err(CE::InvalidData);
                                 };
@@ -2224,12 +2244,12 @@ mod inflate {
             }
             let total = usize::from(self.hlit) + usize::from(self.hdist);
             let mut cur = usize::from(self.cl_idx);
-            let cl_mask = dt.cl.fast_mask;
+            let cl_mask = dt.cl.fast_mask & 127;
             while cur < total {
                 if nbits < 15 {
                     refill_local!();
                 }
-                let entry = dt.cl.fast[(bits & cl_mask) as usize];
+                let entry = dt.cl.fast[((bits & cl_mask) as usize) & 127];
                 if entry == 0 {
                     if nbits == 0 {
                         (self.cl_idx, self.bits, self.nbits, *in_pos) = (cur as u16, bits, nbits, ip);
@@ -2652,6 +2672,21 @@ mod inflate {
                 GzipState::Body
             }
         }
+        #[inline]
+        fn advance_hdr_state(&mut self, after: GzipState) {
+            self.state = self.next_hdr_state(after);
+            if self.state == GzipState::Body {
+                self.header_ready = true;
+            }
+        }
+        #[inline]
+        fn reset_member(&mut self) {
+            self.deflate.reset();
+            (self.buf_len, self.flg, self.skip_rem, self.hdr_crc, self.crc, self.isize_mod) = (0, 0, 0, 0, 0, 0);
+            self.header_ready = false;
+            self.header_is_default = false;
+            self.state = GzipState::Header;
+        }
         #[inline(always)]
         fn account_hdr(&mut self, bytes: &[u8]) -> Result<(), CE> {
             self.charge_header(bytes.len())?;
@@ -2689,10 +2724,7 @@ mod inflate {
                     if self.skip_rem > 0 {
                         return Ok(false);
                     }
-                    self.state = self.next_hdr_state(GzipState::ExtraData);
-                    if self.state == GzipState::Body {
-                        self.header_ready = true;
-                    }
+                    self.advance_hdr_state(GzipState::ExtraData);
                 }
                 GzipState::Fname | GzipState::Fcomment => {
                     let cur = self.state;
@@ -2713,10 +2745,7 @@ mod inflate {
                     if found.is_none() {
                         return Ok(false);
                     }
-                    self.state = self.next_hdr_state(cur);
-                    if self.state == GzipState::Body {
-                        self.header_ready = true;
-                    }
+                    self.advance_hdr_state(cur);
                 }
                 GzipState::Fhcrc => {
                     let before = *in_pos;
@@ -2776,10 +2805,7 @@ mod inflate {
                             hdr.comment = None;
                             self.header_is_default = false;
                             self.hdr_crc = if fhcrc { crc32_update(0, &self.buf) } else { 0 };
-                            self.state = self.next_hdr_state(GzipState::Header);
-                            if self.state == GzipState::Body {
-                                self.header_ready = true;
-                            }
+                            self.advance_hdr_state(GzipState::Header);
                         }
                     }
                     GzipState::ExtraLen | GzipState::ExtraData | GzipState::Fname | GzipState::Fcomment | GzipState::Fhcrc => {
@@ -2808,11 +2834,7 @@ mod inflate {
                     GzipState::MemberEnd => {
                         if in_pos < input.len() {
                             bail_if!(input[in_pos] != 0x1F, CE::InvalidData);
-                            self.deflate.reset();
-                            (self.buf_len, self.flg, self.skip_rem, self.hdr_crc, self.crc, self.isize_mod) = (0, 0, 0, 0, 0, 0);
-                            self.header_ready = false;
-                            self.header_is_default = false;
-                            self.state = GzipState::Header;
+                            self.reset_member();
                         } else if is_eof {
                             self.state = GzipState::Done;
                             return Ok(true);
@@ -2833,11 +2855,8 @@ mod inflate {
         }
 
         fn reset(&mut self) {
-            self.state = GzipState::Header;
-            self.deflate.reset();
-            (self.buf_len, self.flg, self.skip_rem, self.header_bytes, self.hdr_crc, self.crc, self.isize_mod) = (0, 0, 0, 0, 0, 0, 0);
-            self.header_ready = false;
-            self.header_is_default = false;
+            self.header_bytes = 0;
+            self.reset_member();
         }
     }
 
@@ -3593,8 +3612,8 @@ mod deflate {
     use alloc::vec::Vec;
 
     use super::{
-        adler32_update, bit_rev_u16, build_canonical_codes, build_huff_lengths, check_done, crc32_update, hash4, le_u32, match_len_u64, CodecError as CE, CodecProgress, ContentEncoding, IdentityCodec, LsbBitWriter,
-        StreamCodec, CL_ORDER, DIST_BASE, DIST_EXTRA, FIXED_DIST_LUT, LEN_BASE, LEN_EXTRA,
+        adler32_update, bit_rev_u16, build_canonical_codes, build_huff_lengths, check_done, crc32_update, drain_vec_out, hash4, le_u32, match_len_u64, CodecError as CE, CodecProgress, ContentEncoding, IdentityCodec,
+        LsbBitWriter, StreamCodec, CL_ORDER, DIST_BASE, DIST_EXTRA, FIXED_DIST_LUT, LEN_BASE, LEN_EXTRA,
     };
 
     const WIN_SIZE: usize = 32768;
@@ -4103,17 +4122,8 @@ mod deflate {
 
         #[inline]
         fn drain_out(&mut self, output: &mut [u8]) -> usize {
-            let avail = self.out_buf.len() - self.out_pos;
-            if avail == 0 || output.is_empty() {
-                return 0;
-            }
-            let n = avail.min(output.len());
-            output[..n].copy_from_slice(&self.out_buf[self.out_pos..self.out_pos + n]);
-            self.out_pos += n;
-            if self.out_pos == self.out_buf.len() {
-                self.out_buf.clear();
-                self.out_pos = 0;
-            }
+            let mut n = 0usize;
+            drain_vec_out(&mut self.out_buf, &mut self.out_pos, output, &mut n);
             n
         }
 
@@ -4301,16 +4311,12 @@ mod deflate {
 
         fn encode_oneshot(&mut self, input: &[u8]) {
             let end = input.len();
-            let hash_bits: u32 = if end <= 512 {
-                8
-            } else if end <= 4096 {
-                10
-            } else if end <= 16384 {
-                12
-            } else if end <= 65536 {
-                14
-            } else {
-                HASH_BITS as u32
+            let hash_bits: u32 = match end {
+                ..=512 => 8,
+                513..=4096 => 10,
+                4097..=16384 => 12,
+                16385..=65536 => 14,
+                _ => HASH_BITS as u32,
             };
             let hash_size = 1usize << hash_bits;
             let is_fast = self.level == CompressionLevel::Fast;

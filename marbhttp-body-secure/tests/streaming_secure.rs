@@ -10,6 +10,9 @@ mod body_drain;
 #[path = "common/clock.rs"]
 mod clock;
 #[cfg(feature = "std")]
+#[path = "../../marbhttp-body/tests/common/codec_driver.rs"]
+mod codec_driver;
+#[cfg(feature = "std")]
 #[path = "../../marbhttp-body/tests/common/gzip_fixtures.rs"]
 mod gzip_fixtures;
 #[cfg(feature = "std")]
@@ -17,6 +20,10 @@ mod gzip_fixtures;
 mod io_err;
 use clock::CountingClock;
 use core::time::Duration;
+
+fn timeout_cfg(idle_s: Option<u64>, total_s: Option<u64>, min_bps: u64) -> BodyTimeoutConfig {
+    BodyTimeoutConfig::new().with_idle_timeout(idle_s.map(Duration::from_secs)).with_total_deadline(total_s.map(Duration::from_secs)).with_min_bytes_per_sec(min_bps)
+}
 
 use marbhttp_body_secure::sse::SecureSseEncoder;
 use marbhttp_body_secure::timeout::{BodyTimeoutConfig, BodyTimeoutError, BodyTimeoutGuard, SecureTimeoutConfig, TimeoutBody, TimeoutBodyError};
@@ -69,7 +76,7 @@ fn secure_ndjson_config_defaults_and_utf8_enforcement() {
 
 #[test]
 fn body_timeout_guard_and_timeout_body_no_std_and_clock_reads() {
-    let cfg = BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_secs(5))).with_total_deadline(Some(Duration::from_secs(20))).with_min_bytes_per_sec(100).with_throughput_grace(Duration::from_secs(2));
+    let cfg = timeout_cfg(Some(5), Some(20), 100).with_throughput_grace(Duration::from_secs(2));
     let mut g = BodyTimeoutGuard::new(cfg);
     assert_eq!((g.record_progress(600, Duration::from_secs(0)), g.record_progress(0, Duration::from_secs(5))), (Ok(()), Ok(())));
     assert_eq!(
@@ -87,7 +94,7 @@ fn body_timeout_guard_and_timeout_body_no_std_and_clock_reads() {
     assert_eq!((tg.record_progress(10, Duration::from_secs(0)), tg.record_progress(10, Duration::from_secs(2)), tg.record_progress(10, Duration::from_secs(3))), (Ok(()), Ok(()), Err(BodyTimeoutError::ThroughputTooLow)));
 
     let clock = CountingClock::new(100);
-    let tcfg = SecureBodyConfig::new().with_timeout(BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_secs(3))).with_total_deadline(Some(Duration::from_secs(10))).with_min_bytes_per_sec(0));
+    let tcfg = SecureBodyConfig::new().with_timeout(timeout_cfg(Some(3), Some(10), 0));
     assert_eq!(tcfg, SecureTimeoutConfig::new(SecureBodyConfig::new(), tcfg.timeout));
     let inner = IterBody::new([Ok::<BodyFrame<&[u8], ()>, &'static str>(BodyFrame::Data(b"hello")), Ok(BodyFrame::Data(b"world"))].into_iter());
     let mut body = tcfg.wrap_body(inner, &clock);
@@ -96,7 +103,7 @@ fn body_timeout_guard_and_timeout_body_no_std_and_clock_reads() {
     assert_eq!((body.next_frame(), body.is_end_stream()), (Err(TimeoutBodyError::Timeout(BodyTimeoutError::IdleTimeout)), true));
 
     let mk_frames = || IterBody::new([Ok::<BodyFrame<&[u8], ()>, core::convert::Infallible>(BodyFrame::Data(b"abc")), Ok(BodyFrame::Data(b"def"))].into_iter());
-    let disabled = BodyTimeoutConfig::new().with_idle_timeout(None).with_total_deadline(None).with_min_bytes_per_sec(0);
+    let disabled = timeout_cfg(None, None, 0);
     let clk = CountingClock::new(1);
     let mut tb_disabled = TimeoutBody::new(mk_frames(), disabled, &clk);
     assert!(matches!(tb_disabled.next_frame().unwrap(), Some(BodyFrame::Data(b"abc"))));
@@ -104,39 +111,32 @@ fn body_timeout_guard_and_timeout_body_no_std_and_clock_reads() {
     assert_eq!((tb_disabled.next_frame().unwrap(), clk.reads.get(), tb_disabled.guard().bytes_received()), (None, 0, 6));
 
     let clk2 = CountingClock::new(0);
-    let active = BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_secs(5))).with_total_deadline(Some(Duration::from_secs(20))).with_min_bytes_per_sec(0);
-    let mut tb = TimeoutBody::new(mk_frames(), active, &clk2);
+    let mut tb = TimeoutBody::new(mk_frames(), timeout_cfg(Some(5), Some(20), 0), &clk2);
     assert!(matches!(tb.next_frame().unwrap(), Some(BodyFrame::Data(b"abc"))) && clk2.reads.get() == 2);
     clk2.now.set(Duration::from_secs(10));
-    assert_eq!(tb.next_frame(), Err(TimeoutBodyError::Timeout(BodyTimeoutError::IdleTimeout)));
-    assert_eq!(clk2.reads.get(), 3);
+    assert_eq!((tb.next_frame(), clk2.reads.get()), (Err(TimeoutBodyError::Timeout(BodyTimeoutError::IdleTimeout)), 3));
     assert_eq!((tb.next_frame(), clk2.reads.get()), (Err(TimeoutBodyError::Timeout(BodyTimeoutError::IdleTimeout)), 3));
 
     // Blocking inner.next_frame() that exceeds idle timeout, total deadline, or throughput while blocked must be caught immediately and latched.
     type FrameOutcome<E> = Result<Option<BodyFrame<&'static [u8], ()>>, E>;
-    struct BlockingBody<'a, E> {
-        clk: &'a CountingClock,
-        delay: Duration,
-        outcome: Option<FrameOutcome<E>>,
-    }
+    struct BlockingBody<'a, E>(&'a CountingClock, Duration, Option<FrameOutcome<E>>);
     impl<E> Body for BlockingBody<'_, E> {
         type Data = &'static [u8];
         type Trailers = ();
         type Error = E;
         fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
-            self.clk.advance(self.delay);
-            self.outcome.take().unwrap_or(Ok(None))
+            self.0.advance(self.1);
+            self.2.take().unwrap_or(Ok(None))
         }
     }
-    let base_blk = BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_secs(5))).with_total_deadline(Some(Duration::from_secs(10))).with_min_bytes_per_sec(0);
-    let tp_cfg = BodyTimeoutConfig::new().with_idle_timeout(None).with_total_deadline(None).with_min_bytes_per_sec(1024).with_throughput_grace(Duration::from_secs(1));
+    let tp_cfg = timeout_cfg(None, None, 1024).with_throughput_grace(Duration::from_secs(1));
     for (cfg, delay, outcome, expected) in [
-        (base_blk, 6, Ok(Some(BodyFrame::Data(b"late".as_slice()))), BodyTimeoutError::IdleTimeout),
-        (base_blk.with_idle_timeout(None), 11, Ok(None), BodyTimeoutError::TotalDeadlineExceeded),
+        (timeout_cfg(Some(5), Some(10), 0), 6, Ok(Some(BodyFrame::Data(b"late".as_slice()))), BodyTimeoutError::IdleTimeout),
+        (timeout_cfg(None, Some(10), 0), 11, Ok(None), BodyTimeoutError::TotalDeadlineExceeded),
         (tp_cfg, 3, Err("transient"), BodyTimeoutError::ThroughputTooLow),
     ] {
         let clk = CountingClock::new(0);
-        let mut tb = TimeoutBody::new(BlockingBody { clk: &clk, delay: Duration::from_secs(delay), outcome: Some(outcome) }, cfg, &clk);
+        let mut tb = TimeoutBody::new(BlockingBody(&clk, Duration::from_secs(delay), Some(outcome)), cfg, &clk);
         assert_eq!(tb.next_frame(), Err(TimeoutBodyError::Timeout(expected)));
         assert_eq!((tb.is_end_stream(), tb.next_frame()), (true, Err(TimeoutBodyError::Timeout(expected))));
     }
@@ -148,7 +148,7 @@ fn body_timeout_guard_and_timeout_body_no_std_and_clock_reads() {
     // pre-op idle gaps and stalls inside `op()`, including on the final chunk), while the initial
     // call and calls after errors/0-byte reads also check pre-op deadlines.
     let hot_clk = CountingClock::new(0);
-    let hot_cfg = BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_secs(5))).with_total_deadline(Some(Duration::from_secs(20))).with_min_bytes_per_sec(5).with_throughput_grace(Duration::from_secs(2));
+    let hot_cfg = timeout_cfg(Some(5), Some(20), 5).with_throughput_grace(Duration::from_secs(2));
     let frames =
         IterBody::new([Ok::<BodyFrame<&[u8], ()>, core::convert::Infallible>(BodyFrame::Data(b"chunk-1")), Ok(BodyFrame::Data(b"chunk-2")), Ok(BodyFrame::Data(b"chunk-3")), Ok(BodyFrame::Data(b"chunk-4"))].into_iter());
     let mut hot_tb = TimeoutBody::new(frames, hot_cfg, &hot_clk);
@@ -160,33 +160,31 @@ fn body_timeout_guard_and_timeout_body_no_std_and_clock_reads() {
     assert_eq!((hot_tb.next_frame().unwrap(), hot_clk.reads.get()), (None, 6));
 
     // Final-chunk and mid-stream stall regressions: a stall during step 2 must be rejected immediately and latched.
-    struct StallOnStep2Body<'a> {
-        clk: &'a CountingClock,
-        step: u8,
-        delay: Duration,
-        chunks: &'static [&'static [u8]],
-    }
+    struct StallOnStep2Body<'a>(&'a CountingClock, u8, Duration, &'static [&'static [u8]]);
     impl Body for StallOnStep2Body<'_> {
         type Data = &'static [u8];
         type Trailers = ();
         type Error = core::convert::Infallible;
         fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
-            let idx = usize::from(self.step);
-            self.step += 1;
+            let idx = usize::from(self.1);
+            self.1 += 1;
             if idx == 1 {
-                self.clk.advance(self.delay);
+                self.0.advance(self.2);
             }
-            Ok(self.chunks.get(idx).copied().map(BodyFrame::Data))
+            Ok(self.3.get(idx).copied().map(BodyFrame::Data))
         }
     }
-    for (cfg, delay, expected) in [
-        (BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_secs(5))).with_total_deadline(Some(Duration::from_secs(20))).with_min_bytes_per_sec(0), 6, BodyTimeoutError::IdleTimeout),
-        (BodyTimeoutConfig::new().with_idle_timeout(None).with_total_deadline(Some(Duration::from_secs(10))).with_min_bytes_per_sec(0), 11, BodyTimeoutError::TotalDeadlineExceeded),
-        (BodyTimeoutConfig::new().with_idle_timeout(None).with_total_deadline(None).with_min_bytes_per_sec(1024).with_throughput_grace(Duration::from_secs(1)), 3, BodyTimeoutError::ThroughputTooLow),
+    const SLOW_CHUNKS: &[&[u8]] = &[b"first", b"final-slow-chunk"];
+    const OK_CHUNKS: &[&[u8]] = &[b"ok", b"ok", b"ok"];
+    for (cfg, delay, chunks, expected) in [
+        (timeout_cfg(Some(5), Some(20), 0), 6, SLOW_CHUNKS, BodyTimeoutError::IdleTimeout),
+        (timeout_cfg(None, Some(10), 0), 11, SLOW_CHUNKS, BodyTimeoutError::TotalDeadlineExceeded),
+        (tp_cfg, 3, SLOW_CHUNKS, BodyTimeoutError::ThroughputTooLow),
+        (timeout_cfg(Some(5), Some(30), 0), 6, OK_CHUNKS, BodyTimeoutError::IdleTimeout),
     ] {
         let clk = CountingClock::new(0);
-        let mut tb = TimeoutBody::new(StallOnStep2Body { clk: &clk, step: 0, delay: Duration::from_secs(delay), chunks: &[b"first", b"final-slow-chunk"] }, cfg, &clk);
-        assert!(matches!(tb.next_frame().unwrap(), Some(BodyFrame::Data(b"first"))));
+        let mut tb = TimeoutBody::new(StallOnStep2Body(&clk, 0, Duration::from_secs(delay), chunks), cfg, &clk);
+        assert!(matches!(tb.next_frame().unwrap(), Some(BodyFrame::Data(d)) if d == chunks[0]));
         assert_eq!(tb.next_frame(), Err(TimeoutBodyError::Timeout(expected)));
         let latched_reads = clk.reads.get();
         assert_eq!((tb.next_frame(), clk.reads.get()), (Err(TimeoutBodyError::Timeout(expected)), latched_reads));
@@ -194,7 +192,7 @@ fn body_timeout_guard_and_timeout_body_no_std_and_clock_reads() {
     assert!(core::mem::size_of::<BodyTimeoutGuard>() <= 96);
 
     // Exact nanosecond boundary semantics for idle timeout, total deadline, and throughput grace/rate.
-    let exact_cfg = BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_secs(5))).with_total_deadline(Some(Duration::from_secs(10))).with_min_bytes_per_sec(100).with_throughput_grace(Duration::from_secs(2));
+    let exact_cfg = timeout_cfg(Some(5), Some(10), 100).with_throughput_grace(Duration::from_secs(2));
     let mut eg = BodyTimeoutGuard::new(exact_cfg);
     assert_eq!(
         (eg.record_progress(200, Duration::from_secs(0)), eg.record_progress(300, Duration::from_secs(5)), eg.record_progress(500, Duration::from_secs(10)), eg.record_progress(500, Duration::new(10, 1))),
@@ -202,12 +200,6 @@ fn body_timeout_guard_and_timeout_body_no_std_and_clock_reads() {
     );
     let mut ig = BodyTimeoutGuard::new(exact_cfg);
     assert_eq!((ig.record_progress(600, Duration::from_secs(0)), ig.record_progress(600, Duration::new(5, 1))), (Ok(()), Err(BodyTimeoutError::IdleTimeout)));
-
-    let stall_clk = CountingClock::new(0);
-    let stall_cfg = BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_secs(5))).with_total_deadline(Some(Duration::from_secs(30))).with_min_bytes_per_sec(0);
-    let mut stall_tb = TimeoutBody::new(StallOnStep2Body { clk: &stall_clk, step: 0, delay: Duration::from_secs(6), chunks: &[b"ok", b"ok", b"ok"] }, stall_cfg, &stall_clk);
-    assert!(matches!(stall_tb.next_frame().unwrap(), Some(BodyFrame::Data(b"ok"))));
-    assert_eq!((stall_tb.next_frame(), stall_tb.next_frame()), (Err(TimeoutBodyError::Timeout(BodyTimeoutError::IdleTimeout)), Err(TimeoutBodyError::Timeout(BodyTimeoutError::IdleTimeout))));
 }
 
 #[cfg(feature = "alloc")]
@@ -250,9 +242,7 @@ mod std_secure_tests {
         assert_eq!((r.next_record().unwrap(), r.next_record().unwrap()), (Some(b"{\"a\":1}".to_vec()), None));
 
         let dcfg = SecureDecompressionConfig::new();
-        let mut out = Vec::new();
-        dcfg.gzip_reader(Cursor::new(G1)).read_to_end(&mut out).unwrap();
-        assert_eq!(out, b"Hello, marbhttp streaming codec! ".repeat(20));
+        assert_eq!(read_ok(dcfg.gzip_reader(Cursor::new(G1))), b"Hello, marbhttp streaming codec! ".repeat(20));
         assert_eq!(dcfg.gzip_reader(Cursor::new(BOMB)).read_to_end(&mut Vec::new()).unwrap_err().kind(), ErrorKind::InvalidData);
 
         let ncfg = SecureNdjsonConfig::new().with_max_record_bytes(8).with_max_records(2).with_max_stream_bytes(14).with_require_utf8(true).with_allow_trailing_without_lf(false).with_skip_empty_lines(true);
@@ -266,8 +256,7 @@ mod std_secure_tests {
 
         let dcfg2 = SecureDecompressionConfig::new().with_max_output_bytes(128).with_max_expansion_ratio(20).with_ratio_grace_bytes(64);
         assert_eq!((dcfg2.inner.max_output_bytes, dcfg2.inner.max_expansion_ratio, dcfg2.inner.ratio_grace_bytes), (128, 20, 64));
-        let err = dcfg2.gzip_reader(Cursor::new(G1)).read_to_end(&mut Vec::new()).unwrap_err();
-        super::io_err::assert_io_err(&err, ErrorKind::InvalidData, &marbhttp_body_secure::codec::CodecError::DecompressedTooLarge);
+        check_codec_err(dcfg2.gzip_reader(Cursor::new(G1)), marbhttp_body_secure::codec::CodecError::DecompressedTooLarge);
 
         let short_cfg = SecureMultipartConfig::new().with_max_boundary_len(32);
         assert_eq!(
@@ -329,18 +318,6 @@ mod std_secure_tests {
         super::io_err::assert_io_err(&r.read_to_end(&mut Vec::new()).unwrap_err(), ErrorKind::InvalidData, &exp);
     }
 
-    fn encode_all(mut enc: impl marbhttp_body_secure::codec::StreamCodec, data: &[u8]) -> Vec<u8> {
-        let (mut out, mut tmp, mut pos) = (Vec::new(), [0u8; 4096], 0usize);
-        loop {
-            let p = enc.process(&data[pos..], &mut tmp, true).unwrap();
-            pos += p.consumed;
-            out.extend_from_slice(&tmp[..p.produced]);
-            if p.finished {
-                return out;
-            }
-        }
-    }
-
     #[test]
     fn secure_decompression_zstd_and_brotli_window_bounds_reader_body_and_bombs() {
         use marbhttp_body_secure::codec::{BrotliEncoder, CodecError, CompressionLevel, GzipEncoder, StreamCodec, DEFAULT_MAX_BROTLI_WINDOW_BYTES, DEFAULT_MAX_ZSTD_WINDOW_BYTES};
@@ -364,7 +341,7 @@ mod std_secure_tests {
 
         let plain = b"SecureDecompressionConfig streaming payload! ".repeat(20);
         let (zstd_1k, zstd_4k) = (zstd_raw_frame(&plain, 0x00), zstd_raw_frame(&plain, 2 << 3));
-        let br_wire = encode_all(BrotliEncoder::with_level(CompressionLevel::Default), &plain);
+        let br_wire = super::codec_driver::codec_all(BrotliEncoder::with_level(CompressionLevel::Default), &plain).unwrap();
         assert!(br_wire.len() < plain.len());
 
         assert_eq!(read_ok(cfg.zstd_reader(Cursor::new(&zstd_1k))), plain);
@@ -372,7 +349,7 @@ mod std_secure_tests {
         for (tok, tok_upper, stacked_hdr, wire) in [(b"zstd".as_slice(), b"ZSTD".as_slice(), b"zstd, gzip".as_slice(), zstd_1k.as_slice()), (b"br", b"BR", b"br, gzip", br_wire.as_slice())] {
             assert_eq!(read_ok(cfg.reader_for_encoding(Cursor::new(wire), tok).unwrap()), plain);
             assert_eq!(super::body_drain::drain_body_data(cfg.body_for_encoding(Full::new(wire), tok_upper).unwrap()).unwrap(), plain);
-            let stacked = encode_all(GzipEncoder::new(), wire);
+            let stacked = super::codec_driver::codec_all(GzipEncoder::new(), wire).unwrap();
             assert_eq!(read_ok(cfg.reader_for_encoding(Cursor::new(&stacked), stacked_hdr).unwrap()), plain);
         }
 
@@ -395,7 +372,7 @@ mod std_secure_tests {
         }
         check_codec_err(cfg.reader_for_encoding(Cursor::new(&z_bomb), b"zstd").unwrap(), CodecError::ExpansionRatioExceeded);
 
-        let b_bomb = encode_all(BrotliEncoder::with_level(CompressionLevel::Default), &vec![0u8; 512 * 1024]);
+        let b_bomb = super::codec_driver::codec_all(BrotliEncoder::with_level(CompressionLevel::Default), &vec![0u8; 512 * 1024]).unwrap();
         assert!(b_bomb.len() < 4096);
         let ratio_cfg = cfg.with_max_output_bytes(2 * 1024 * 1024).with_max_expansion_ratio(20).with_ratio_grace_bytes(4096);
         check_codec_err(ratio_cfg.br_reader(Cursor::new(&b_bomb)), CodecError::ExpansionRatioExceeded);
