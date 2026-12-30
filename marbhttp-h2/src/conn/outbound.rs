@@ -512,6 +512,92 @@ impl H2Connection {
         Ok(Some(w))
     }
 
+    #[inline(never)]
+    fn write_varied_outbound_headers(
+        &mut self, (stream_id, end_stream, max_f): (u32, bool, u32), (slot, idx): (usize, usize), val: &[u8], meta: H2OutboundMeta, precond: OutboundPrecond, out: &mut dyn ByteSink,
+    ) -> Result<Option<(H2OutboundMeta, Option<u64>, usize)>, H2Error> {
+        let extra = self.check_outbound_precond(precond, meta)?;
+        let mut stack = [0u8; 1024];
+        if let Some((plen, dyn_fp, path_fp)) = self.outbound.as_deref_mut().and_then(|ob| ob.hpack.try_splice_varied_outbound(slot, idx, val, &mut stack[FRAME_HEADER_LEN..]))
+            && plen <= max_f as usize
+        {
+            let w = self.write_stack_headers_frame(stream_id, end_stream, &mut stack, plen, max_f, out)?;
+            if let Some(ob) = self.outbound.as_deref_mut() {
+                ob.hpack.commit_miss_fps(dyn_fp, path_fp);
+            }
+            self.mark_ping_strikes_reset();
+            return Ok(Some((meta, extra, w)));
+        }
+        if let Some(w) = self.write_varied_outbound_vec((stream_id, end_stream, max_f), (slot, idx), val, out)? {
+            return Ok(Some((meta, extra, w)));
+        }
+        Ok(None)
+    }
+
+    #[inline(never)]
+    fn write_warm_direct_headers(
+        &mut self, (stream_id, end_stream, max_f, kind_tag): (u32, bool, u32, u8), (kind, max_list, sec_cfg): (H2OutboundKind, Option<u32>, &marbhttp_header_secure::SecureConfig), headers: OutboundHeaders<'_>,
+        precond: OutboundPrecond, out: &mut dyn ByteSink,
+    ) -> Result<(H2OutboundMeta, Option<u64>, usize), H2Error> {
+        let mut stack = [0u8; 1024];
+        let mut val = H2OutboundValidator::new(kind, max_list, sec_cfg);
+        let mut wmeta = [(0u16, 0u16, 0u8); crate::hpack::ENC_SEC_HDR_MAX];
+        if let Some(ob) = self.outbound.as_ref() {
+            match ob.hpack.try_encode_warm_direct_validated(headers, &mut stack[FRAME_HEADER_LEN..], &mut wmeta, |n, v| val.push(n, v)) {
+                Ok(Ok((plen, dyn_fp, path_fp))) if plen <= max_f as usize => {
+                    let meta = val.finish()?;
+                    let extra = self.check_outbound_precond(precond, meta)?;
+                    let w = self.write_stack_headers_frame(stream_id, end_stream, &mut stack, plen, max_f, out)?;
+                    if let Some(ob) = self.outbound.as_deref_mut() {
+                        ob.hpack.commit_miss_fps(dyn_fp, path_fp);
+                        ob.hpack.maybe_cache_outbound(headers, &stack[FRAME_HEADER_LEN..FRAME_HEADER_LEN + plen], kind_tag, meta, &wmeta);
+                    }
+                    self.mark_ping_strikes_reset();
+                    return Ok((meta, extra, w));
+                }
+                Ok(Ok((plen, _, _))) => {
+                    let hdr_count = match headers {
+                        OutboundHeaders::Pairs(h) => h.len(),
+                        OutboundHeaders::Modes(h) => h.len(),
+                        OutboundHeaders::Head { .. } => usize::MAX,
+                    };
+                    if hdr_count > 0
+                        && let Some(ob) = self.outbound.as_deref_mut()
+                    {
+                        ob.buf.clear();
+                        ob.buf.extend_from_slice(&stack[..FRAME_HEADER_LEN + plen]);
+                    } else {
+                        val = H2OutboundValidator::new(kind, max_list, sec_cfg);
+                    }
+                    return self.validate_and_write_headers_slow((stream_id, end_stream, kind_tag, hdr_count), headers, precond, &mut val, &mut wmeta, out);
+                }
+                Ok(Err((p, pbytes))) => {
+                    if p > 0
+                        && let Some(ob) = self.outbound.as_deref_mut()
+                    {
+                        ob.buf.clear();
+                        ob.buf.extend_from_slice(&[0u8; FRAME_HEADER_LEN]);
+                        ob.buf.extend_from_slice(&stack[FRAME_HEADER_LEN..FRAME_HEADER_LEN + pbytes]);
+                    }
+                    return self.validate_and_write_headers_slow((stream_id, end_stream, kind_tag, p), headers, precond, &mut val, &mut wmeta, out);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.validate_and_write_headers_slow((stream_id, end_stream, kind_tag, 0), headers, precond, &mut val, &mut wmeta, out)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn validate_and_write_headers_cold(
+        &mut self, (stream_id, end_stream, kind_tag): (u32, bool, u8), (kind, max_list, sec_cfg): (H2OutboundKind, Option<u32>, &marbhttp_header_secure::SecureConfig), headers: OutboundHeaders<'_>,
+        precond: OutboundPrecond, out: &mut dyn ByteSink,
+    ) -> Result<(H2OutboundMeta, Option<u64>, usize), H2Error> {
+        let mut val = H2OutboundValidator::new(kind, max_list, sec_cfg);
+        let mut wmeta = [(0u16, 0u16, 0u8); crate::hpack::ENC_SEC_HDR_MAX];
+        self.validate_and_write_headers_slow((stream_id, end_stream, kind_tag, 0), headers, precond, &mut val, &mut wmeta, out)
+    }
+
     #[inline]
     fn validate_and_write_headers(
         &mut self, stream_id: u32, end_stream: bool, kind: H2OutboundKind, headers: OutboundHeaders<'_>, precond: OutboundPrecond, out: &mut dyn ByteSink,
@@ -519,7 +605,6 @@ impl H2Connection {
         let (max_f, max_list, sec_cfg) = (self.remote_max_frame_size, self.has_flag(F_HAS_REM_MAX_HDR_LIST).then_some(self.remote_max_header_list_size), self.config.header_security);
         let kind_tag = kind.tag();
         if !matches!(precond, OutboundPrecond::PushPromise { .. }) && self.outbound.is_some() {
-            let mut stack = [0u8; 1024];
             if let Some(hit) = self.outbound.as_deref_mut().and_then(|ob| ob.hpack.try_find_cached_outbound(headers, kind_tag, max_list, &sec_cfg)) {
                 match hit {
                     crate::hpack::OutboundCacheMatch::Exact(meta) => {
@@ -541,71 +626,15 @@ impl H2Connection {
                         }
                     }
                     crate::hpack::OutboundCacheMatch::VariedVal { slot, idx, val, meta } => {
-                        let extra = self.check_outbound_precond(precond, meta)?;
-                        if let Some((plen, dyn_fp, path_fp)) = self.outbound.as_deref_mut().and_then(|ob| ob.hpack.try_splice_varied_outbound(slot, idx, val, &mut stack[FRAME_HEADER_LEN..]))
-                            && plen <= max_f as usize
-                        {
-                            let w = self.write_stack_headers_frame(stream_id, end_stream, &mut stack, plen, max_f, out)?;
-                            if let Some(ob) = self.outbound.as_deref_mut() {
-                                ob.hpack.commit_miss_fps(dyn_fp, path_fp);
-                            }
-                            self.mark_ping_strikes_reset();
-                            return Ok((meta, extra, w));
-                        }
-                        if let Some(w) = self.write_varied_outbound_vec((stream_id, end_stream, max_f), (slot, idx), val, out)? {
-                            return Ok((meta, extra, w));
+                        if let Some(res) = self.write_varied_outbound_headers((stream_id, end_stream, max_f), (slot, idx), val, meta, precond, out)? {
+                            return Ok(res);
                         }
                     }
                 }
             }
-            let mut val = H2OutboundValidator::new(kind, max_list, &sec_cfg);
-            if let Some(ob) = self.outbound.as_ref() {
-                let mut wmeta = [(0u16, 0u16, 0u8); crate::hpack::ENC_SEC_HDR_MAX];
-                match ob.hpack.try_encode_warm_direct_validated(headers, &mut stack[FRAME_HEADER_LEN..], &mut wmeta, |n, v| val.push(n, v)) {
-                    Ok(Ok((plen, dyn_fp, path_fp))) if plen <= max_f as usize => {
-                        let meta = val.finish()?;
-                        let extra = self.check_outbound_precond(precond, meta)?;
-                        let w = self.write_stack_headers_frame(stream_id, end_stream, &mut stack, plen, max_f, out)?;
-                        if let Some(ob) = self.outbound.as_deref_mut() {
-                            ob.hpack.commit_miss_fps(dyn_fp, path_fp);
-                            ob.hpack.maybe_cache_outbound(headers, &stack[FRAME_HEADER_LEN..FRAME_HEADER_LEN + plen], kind_tag, meta, &wmeta);
-                        }
-                        self.mark_ping_strikes_reset();
-                        return Ok((meta, extra, w));
-                    }
-                    Ok(Ok((plen, _, _))) => {
-                        let hdr_count = match headers {
-                            OutboundHeaders::Pairs(h) => h.len(),
-                            OutboundHeaders::Modes(h) => h.len(),
-                            OutboundHeaders::Head { .. } => usize::MAX,
-                        };
-                        if hdr_count > 0
-                            && let Some(ob) = self.outbound.as_deref_mut()
-                        {
-                            ob.buf.clear();
-                            ob.buf.extend_from_slice(&stack[..FRAME_HEADER_LEN + plen]);
-                        } else {
-                            val = H2OutboundValidator::new(kind, max_list, &sec_cfg);
-                        }
-                        return self.validate_and_write_headers_slow((stream_id, end_stream, kind_tag, hdr_count), headers, precond, &mut val, &mut wmeta, out);
-                    }
-                    Ok(Err((p, pbytes))) => {
-                        if p > 0
-                            && let Some(ob) = self.outbound.as_deref_mut()
-                        {
-                            ob.buf.clear();
-                            ob.buf.extend_from_slice(&[0u8; FRAME_HEADER_LEN]);
-                            ob.buf.extend_from_slice(&stack[FRAME_HEADER_LEN..FRAME_HEADER_LEN + pbytes]);
-                        }
-                        return self.validate_and_write_headers_slow((stream_id, end_stream, kind_tag, p), headers, precond, &mut val, &mut wmeta, out);
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
+            return self.write_warm_direct_headers((stream_id, end_stream, max_f, kind_tag), (kind, max_list, &sec_cfg), headers, precond, out);
         }
-        let mut val = H2OutboundValidator::new(kind, max_list, &sec_cfg);
-        let mut wmeta = [(0u16, 0u16, 0u8); crate::hpack::ENC_SEC_HDR_MAX];
-        self.validate_and_write_headers_slow((stream_id, end_stream, kind_tag, 0), headers, precond, &mut val, &mut wmeta, out)
+        self.validate_and_write_headers_cold((stream_id, end_stream, kind_tag), (kind, max_list, &sec_cfg), headers, precond, out)
     }
 
     #[inline(never)]

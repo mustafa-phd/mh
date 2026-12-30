@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     error::H2Error,
-    frame::{encode_frame, encode_settings_unchecked, encode_settings_with_dyn, Frame, Setting, SettingId, DEFAULT_INITIAL_WINDOW_SIZE, MAX_WINDOW_SIZE, MIN_MAX_FRAME_SIZE},
+    frame::{encode_frame, encode_settings_pair_unchecked, encode_settings_unchecked, encode_settings_with_dyn, Frame, Setting, SettingId, DEFAULT_INITIAL_WINDOW_SIZE, MAX_WINDOW_SIZE, MIN_MAX_FRAME_SIZE},
     hpack::DEFAULT_HEADER_TABLE_SIZE,
     lifecycle::PendingLocalSettings,
 };
@@ -206,17 +206,7 @@ impl H2Connection {
         ensure!(total <= max_entries, H2Error::ControlFrameLimitExceeded);
         ensure!(total.checked_mul(6).is_some_and(|l| l <= self.remote_max_frame_size as usize), H2Error::FrameSizeError);
         let written = write_atomic(out, |out| -> Result<(), H2Error> {
-            if total <= DEFAULT_MAX_SETTINGS_ENTRIES {
-                let mut settings = [Setting { id: SettingId::HeaderTableSize, value: 0 }; DEFAULT_MAX_SETTINGS_ENTRIES];
-                settings[..n].copy_from_slice(&local[..n]);
-                settings[n..total].copy_from_slice(extensions);
-                encode_settings_unchecked(&settings[..total], out)?;
-            } else {
-                let mut settings = Vec::with_capacity(total);
-                settings.extend_from_slice(&local[..n]);
-                settings.extend_from_slice(extensions);
-                encode_settings_unchecked(&settings, out)?;
-            }
+            encode_settings_pair_unchecked(&local[..n], extensions, out)?;
             let d = self.config.initial_connection_window_size - DEFAULT_INITIAL_WINDOW_SIZE;
             if !self.has_flag(F_CONN_WIN_ANNOUNCED) && d > 0 {
                 encode_frame(&Frame::WindowUpdate { stream_id: 0, increment: d }, out)?;

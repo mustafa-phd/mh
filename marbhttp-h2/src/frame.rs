@@ -648,8 +648,8 @@ pub fn encode_frame(frame: &Frame<'_>, out: &mut (impl ByteSink + ?Sized)) -> Re
     encode_frame_dyn(frame, &mut as_dyn_sink(out))
 }
 #[inline(never)]
-pub(crate) fn encode_settings_with_dyn(settings: &[Setting], out: &mut dyn ByteSink, on_setting: &mut dyn FnMut(Setting) -> Result<(), H2Error>) -> Result<usize, H2Error> {
-    let payload_len = settings.len().checked_mul(6).ok_or(H2Error::FrameSizeError)?;
+pub(crate) fn encode_settings_parts_with_dyn(first: &[Setting], second: &[Setting], out: &mut dyn ByteSink, on_setting: &mut dyn FnMut(Setting) -> Result<(), H2Error>) -> Result<usize, H2Error> {
+    let payload_len = first.len().checked_add(second.len()).and_then(|n| n.checked_mul(6)).ok_or(H2Error::FrameSizeError)?;
     ensure!(payload_len <= MAX_MAX_FRAME_SIZE as usize, H2Error::FrameSizeError);
     let total = FRAME_HEADER_LEN + payload_len;
     out.reserve(total);
@@ -659,7 +659,7 @@ pub(crate) fn encode_settings_with_dyn(settings: &[Setting], out: &mut dyn ByteS
         if let Some(dst) = out.try_claim_slice(total) {
             dst[..FRAME_HEADER_LEN].copy_from_slice(&hdr);
             let mut off = FRAME_HEADER_LEN;
-            for &s in settings {
+            for &s in first.iter().chain(second) {
                 on_setting(s)?;
                 dst[off..off + 2].copy_from_slice(&s.id.as_u16().to_be_bytes());
                 dst[off + 2..off + 6].copy_from_slice(&s.value.to_be_bytes());
@@ -668,7 +668,7 @@ pub(crate) fn encode_settings_with_dyn(settings: &[Setting], out: &mut dyn ByteS
             return Ok(());
         }
         out.try_extend_from_slice(&hdr)?;
-        for &s in settings {
+        for &s in first.iter().chain(second) {
             on_setting(s)?;
             let (id, v) = (s.id.as_u16().to_be_bytes(), s.value.to_be_bytes());
             out.try_extend_from_slice(&[id[0], id[1], v[0], v[1], v[2], v[3]])?;
@@ -677,8 +677,16 @@ pub(crate) fn encode_settings_with_dyn(settings: &[Setting], out: &mut dyn ByteS
     })
 }
 #[inline(always)]
+pub(crate) fn encode_settings_with_dyn(settings: &[Setting], out: &mut dyn ByteSink, on_setting: &mut dyn FnMut(Setting) -> Result<(), H2Error>) -> Result<usize, H2Error> {
+    encode_settings_parts_with_dyn(settings, &[], out, on_setting)
+}
+#[inline(always)]
+pub(crate) fn encode_settings_pair_unchecked(first: &[Setting], second: &[Setting], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
+    encode_settings_parts_with_dyn(first, second, out, &mut |_| Ok(()))
+}
+#[inline(always)]
 pub(crate) fn encode_settings_unchecked(settings: &[Setting], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
-    encode_settings_with_dyn(settings, out, &mut |_| Ok(()))
+    encode_settings_pair_unchecked(settings, &[], out)
 }
 #[inline(never)]
 fn encode_settings_dyn(settings: &[Setting], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
