@@ -1655,3 +1655,37 @@ fn fatal_settings_and_goaway_errors_do_not_emit_duplicate_goaway() {
     assert_eq!(s_gs.local_goaway_last_stream_id(), Some(0x7FFF_FFFF));
     check_single_goaway(&mut s_gs, &bad_settings, sid);
 }
+
+#[test]
+fn wave91d_priority_update_field_cap_and_self_dependency_scopes() {
+    let mut s = srv();
+    let oversized = vec![b'a'; 2048];
+    let frame = crate::prio_upd_f(false, 1, &oversized);
+    let (ev, _) = s.feed_frame(&frame).unwrap();
+    assert!(matches!(ev, H2Event::PriorityUpdate { push: false, prioritized_element_id: 1, priority_field_value } if priority_field_value.len() == 2048));
+    assert_eq!(s.stream_priority(1), StreamPriority::DEFAULT);
+    s.feed_frame(&crate::prio_upd_f(false, 1, b"u=1, i")).unwrap();
+    assert_eq!(s.stream_priority(1), StreamPriority::new(1, true));
+
+    // HEADERS self-dependency is connection-scoped (emits GOAWAY(PROTOCOL_ERROR)).
+    let mut hdr_self = Vec::new();
+    let blk = enc_headers(&get4(b"self.example", b"/"), 0);
+    FrameHeader { length: (5 + blk.len()) as u32, frame_type: FrameType::Headers, flags: 0x24, stream_id: 3 }.encode_into(&mut hdr_self).unwrap();
+    hdr_self.extend_from_slice(&3u32.to_be_bytes());
+    hdr_self.push(15);
+    hdr_self.extend_from_slice(&blk);
+    let (fe_hdr, out_hdr) = feed_err_out(&mut srv(), &hdr_self);
+    assert_eq!(fe_hdr.error, H2Error::ProtocolError);
+    assert_eq!(collect_frames(&out_hdr), vec![Frame::GoAway { last_stream_id: 0, error_code: ErrorCode::ProtocolError, debug_data: &[] }]);
+
+    // PRIORITY self-dependency on an active stream is stream-scoped (emits RST_STREAM(PROTOCOL_ERROR)).
+    let (mut c_p, mut s_p) = cli_srv();
+    let sid = send_req_feed(&mut c_p, &mut s_p, &get4(b"self.example", b"/"), false);
+    let mut prio_self = Vec::new();
+    FrameHeader { length: 5, frame_type: FrameType::Priority, flags: 0, stream_id: sid }.encode_into(&mut prio_self).unwrap();
+    prio_self.extend_from_slice(&sid.to_be_bytes());
+    prio_self.push(15);
+    let (fe_prio, out_prio) = feed_err_out(&mut s_p, &prio_self);
+    assert_eq!(fe_prio.error, H2Error::StreamProtocolError);
+    assert_eq!(collect_frames(&out_prio), vec![Frame::RstStream { stream_id: sid, error_code: ErrorCode::ProtocolError }]);
+}

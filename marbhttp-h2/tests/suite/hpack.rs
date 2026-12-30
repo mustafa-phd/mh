@@ -2072,3 +2072,60 @@ fn hpack_mru_oversized_block_does_not_corrupt_tail_fast_path() {
         (sid, true, Some(b"tenant-a.example.com".as_slice()), Some(b"/tenant-a/item".as_slice()), Some(b"val-c-99".as_slice()))
     );
 }
+
+#[test]
+fn wave91d_sensitive_headers_never_cached_and_tail_provenance_and_dyn_bloom() {
+    // 1. Sensitive / NeverIndexed headers must NEVER be admitted into EncCache or dynamic table.
+    let (mut enc, mut dec, mut sc) = (HpackEncoder::new(4096), HpackDecoder::new(4096), HeaderBlockScratch::new());
+    for secret in [b"Bearer secret-token-alpha".as_slice(), b"Bearer secret-token-beta", b"Bearer secret-token-alpha"] {
+        let req = get5(b"auth.example.com", b"/private", b"authorization", secret);
+        let mut wire = Vec::new();
+        enc.encode_into(&req, &mut wire);
+        dec.decode_into(&wire, &mut sc, 8192).unwrap();
+        let idx = sc.iter().position(|(k, _)| k == b"authorization").expect("authorization header");
+        assert!(sc.is_never_indexed(idx), "authorization must remain never-indexed on wire");
+        assert_eq!(sc.get(idx), Some((b"authorization".as_slice(), secret)));
+        assert!((0..enc.dynamic_table().len()).all(|i| enc.dynamic_table().get(i).unwrap().0 != b"authorization"), "authorization must never enter dynamic table");
+    }
+    let mut hm = marbhttp_header_secure::HeaderMap::new();
+    hm.insert_sensitive(b"x-api-secret", b"top-secret-1").unwrap();
+    hm.insert(b"x-public", b"visible").unwrap();
+    for _ in 0..4 {
+        let mut wire = Vec::new();
+        enc.encode_header_map(&hm, &mut wire);
+        dec.decode_into(&wire, &mut sc, 8192).unwrap();
+        let idx = sc.iter().position(|(k, _)| k == b"x-api-secret").expect("x-api-secret");
+        assert!(sc.is_never_indexed(idx));
+        assert!((0..enc.dynamic_table().len()).all(|i| enc.dynamic_table().get(i).unwrap().0 != b"x-api-secret"));
+    }
+
+    // 2. HPACK tail decoder provenance bit must be restored after an invalid varied tail value.
+    let (mut enc_t, mut dec_t, mut sc_t, sec) = (HpackEncoder::new(0), HpackDecoder::new(0), HeaderBlockScratch::new(), SecureConfig::new());
+    let (mut w_ok1, mut w_bad, mut w_ok2) = (Vec::new(), Vec::new(), Vec::new());
+    let ok1 = get5(b"prov.example.com", b"/items", b"x-req-id", b"valid-0001");
+    let bad = get5(b"prov.example.com", b"/items", b"x-req-id", b"bad\x00value!");
+    let ok2 = get5(b"prov.example.com", b"/items", b"x-req-id", b"valid-0002");
+    enc_t.encode_into(&ok1, &mut w_ok1);
+    enc_t.encode_into(&bad, &mut w_bad);
+    enc_t.encode_into(&ok2, &mut w_ok2);
+    for _ in 0..3 {
+        dec_t.decode_into(&w_ok1, &mut sc_t, 8192).unwrap();
+    }
+    assert!(validate_h2_request(&sc_t, &sec).is_ok());
+    dec_t.decode_into(&w_bad, &mut sc_t, 8192).unwrap();
+    assert!(validate_h2_request(&sc_t, &sec).is_err());
+    dec_t.decode_into(&w_ok2, &mut sc_t, 8192).unwrap();
+    let head = validate_h2_request(&sc_t, &sec).expect("valid tail after invalid tail must restore PROV_VALID_VALUE");
+    assert_eq!((head.path(&sc_t), hdr_val(&sc_t, b"x-req-id")), (Some(b"/items".as_slice()), Some(b"valid-0002".as_slice())));
+
+    // 3. O(1) dynamic-table bloom admission handles varied tail hits & misses accurately.
+    let (mut enc_b, mut dec_b, mut sc_b) = (HpackEncoder::new(4096), HpackDecoder::new(4096), HeaderBlockScratch::new());
+    for i in 0..40usize {
+        let val = format!("val-{i:04}");
+        let req = get5(b"bloom.example.com", b"/api", b"x-custom-tail", val.as_bytes());
+        let mut wire = Vec::new();
+        enc_b.encode_into(&req, &mut wire);
+        dec_b.decode_into(&wire, &mut sc_b, 8192).unwrap();
+        assert_eq!(hdr_val(&sc_b, b"x-custom-tail"), Some(val.as_bytes()));
+    }
+}

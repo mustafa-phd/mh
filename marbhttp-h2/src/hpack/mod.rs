@@ -141,14 +141,9 @@ fn eq_chunks<const N: usize>(a: &[u8], b: &[u8]) -> bool {
     let (Some(fa), Some(fb), Some(la), Some(lb)) = (a.first_chunk::<N>(), b.first_chunk::<N>(), a.last_chunk::<N>(), b.last_chunk::<N>()) else {
         return false;
     };
-    (fa == fb) & (la == lb)
-}
-
-#[inline(always)]
-fn eq_64_chunks(a: &[u8], b: &[u8]) -> bool {
-    let (Some(fa), Some(fb), Some(la), Some(lb)) = (a.first_chunk::<64>(), b.first_chunk::<64>(), a.last_chunk::<64>(), b.last_chunk::<64>()) else {
-        return false;
-    };
+    if N <= 16 {
+        return (fa == fb) & (la == lb);
+    }
     let mut diff = 0u64;
     for (ca, cb) in fa.as_chunks::<8>().0.iter().zip(fb.as_chunks::<8>().0) {
         diff |= u64::from_ne_bytes(*ca) ^ u64::from_ne_bytes(*cb);
@@ -181,7 +176,7 @@ pub(super) fn eq_same_len_block(a: &[u8], b: &[u8]) -> bool {
     let n = a.len();
     if n >= 64 {
         if n <= 128 {
-            eq_64_chunks(a, b)
+            eq_chunks::<64>(a, b)
         } else {
             a == b
         }
