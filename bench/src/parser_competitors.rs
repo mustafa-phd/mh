@@ -341,10 +341,6 @@ fn parse_chumsky_with<'a, P: Parser<'a, &'a [u8], ParsedRequest<'a>, extra::Err<
     p.parse(input).into_output()
 }
 #[inline]
-pub fn bench_chumsky_with<'a, P: Parser<'a, &'a [u8], usize, extra::Err<EmptyErr>>>(p: &P, input: &'a [u8]) -> usize {
-    parse_chumsky_usize_with(p, input)
-}
-#[inline]
 pub fn parse_chumsky_usize_with<'a, P: Parser<'a, &'a [u8], usize, extra::Err<EmptyErr>>>(p: &P, input: &'a [u8]) -> usize {
     p.parse(input).into_output().unwrap_or(0)
 }
@@ -391,7 +387,7 @@ mod tests {
             let consumed = marbhttp_header::span::parse_request(buf, &mut r).unwrap_or_else(|e| panic!("marbhttp failed on {label}: {e:?}"));
             let (exp, score) = (ParsedRequest { method: r.method_slice(buf), target: r.path_slice(buf), version: r.version, header_count: r.count, consumed }, consumed + r.count);
             assert_eq!((parse_nom(buf), parse_winnow(buf), parse_pest(buf), parse_chumsky_with(&cp_req, buf)), (Some(exp), Some(exp), Some(exp), Some(exp)), "{label}");
-            assert_eq!((bench_nom(buf), bench_winnow(buf), bench_pest(buf), bench_chumsky_with(&cp, buf)), (score, score, score, score), "{label}");
+            assert_eq!((bench_nom(buf), bench_winnow(buf), bench_pest(buf), parse_chumsky_usize_with(&cp, buf)), (score, score, score, score), "{label}");
         }
     }
     #[test]

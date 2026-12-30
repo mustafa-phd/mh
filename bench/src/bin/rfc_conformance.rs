@@ -1,9 +1,9 @@
 use bench::items;
 
 items! {
-    use bench::{die_arg, diff_oracle::{HttpMessageOracle, RequestOracle, ResponseOracle}, loopback::{h1_exchange, h2_connect_and_handshake, h2c_client_roundtrip, read_h2_frame, serve_h2_conn, spawn_h1_loopback, spawn_h2_loopback, H1_LOOPBACK_CASES}, parse_flags, parse_json_value, take_flag_val, DiffReport, JVal};
-    use marbhttp_body::{decode_chunked_with_trailers, sse::{SseConfig, SseDecoder, SseStep}, BodyConfig};
-    use marbhttp_body_secure::{decode_secure_chunked_with_trailers, sse::{SecureSseConfig, SecureSseDecoder}, SecureBodyConfig};
+    use bench::{die_arg, diff_oracle::{drive_sse, trim_ows, HttpMessageOracle, RequestOracle, ResponseOracle}, loopback::{h1_exchange, h2_connect_and_handshake, h2c_client_roundtrip, read_h2_frame, serve_h2_conn, spawn_h1_loopback, spawn_h2_loopback, H1_LOOPBACK_CASES}, parse_flags, parse_json_value, take_flag_val, DiffReport, JVal};
+    use marbhttp_body::{decode_chunked_with_trailers, BodyConfig};
+    use marbhttp_body_secure::{decode_secure_chunked_with_trailers, SecureBodyConfig};
     use marbhttp_h2::{encode_frame, huffman_decode, huffman_encode, parse_frame, validate_h2_request, validate_h2_response, validate_h2_trailers, ErrorCode, Frame, FrameHeader, FrameType, H2Config, H2Connection, H2Event, HeaderBlockScratch, HpackDecoder, HpackEncoder, StreamPriority, CLIENT_PREFACE, MIN_MAX_FRAME_SIZE};
     use marbhttp_h3::{decode_capsule, decode_varint, decode_varint_minimal, encode_capsule, encode_encoder_instruction, encode_h3_frame, encode_varint, parse_h3_frame, validate_h3_request, validate_h3_response, validate_h3_trailers, Capsule, H3Config, H3Connection, H3Error, H3Frame, H3Priority, QpackDecodeStatus, QpackDecoder, QpackEncoder, QpackEncoderInstruction, QpackScratch};
     use marbhttp_header::{cond::{if_match, if_none_match, parse_cache_control, parse_etag, parse_http_date}, lazy, media::{parse_accept_encoding, parse_media_type, AcceptEncoding}, range::{parse_byte_ranges_into, parse_content_range, parse_if_range, resolve_byte_ranges, ByteRangeSpec, ContentRange, IfRange, ResolvedByteRange}, span::{self, Request as SpanReq, Response as SpanResp, SecureConfig, SecureResponseStatus, SecureStatus}, uri::{parse_authority_bytes, parse_target_bytes, parse_target_with_browser, TargetForm}};
@@ -469,9 +469,7 @@ items! {
                 if name.eq_ignore_ascii_case(b"content-length") { has_cl = true; }
                 if name.eq_ignore_ascii_case(b"transfer-encoding") {
                     te_count += 1;
-                    let mut val = &line[colon + 1..];
-                    while let Some((&b, rest)) = val.split_first() { if matches!(b, b' ' | b'\t') { val = rest; } else { break; } }
-                    while let Some((&b, rest)) = val.split_last() { if matches!(b, b' ' | b'\t') { val = rest; } else { break; } }
+                    let val = trim_ows(&line[colon + 1..]);
                     if te_count > 1 || !val.eq_ignore_ascii_case(b"chunked") { return true; }
                 }
             }
@@ -581,18 +579,11 @@ items! {
     }
     type SseEventLog = Vec<(u8, Vec<u8>)>;
     fn decode_sse_parity(raw: &[u8], one_by_one: bool) -> Result<SseEventLog, &'static str> {
-        let (mut dec, mut sec, mut evs, mut buf) = (SseDecoder::new(SseConfig::default()), SecureSseDecoder::new(SecureSseConfig::default()), Vec::new(), Vec::new());
-        for chunk in raw.chunks(if one_by_one { 1 } else { raw.len().max(1) }) {
-            buf.extend_from_slice(chunk);
-            loop {
-                let (s1, s2) = (dec.step(&buf).map_err(|_| "fast err")?, sec.step(&buf).map_err(|_| "sec err")?);
-                if s1 != s2 { return Err("step mismatch"); }
-                let (c, done) = match s1 { SseStep::Data { data, consumed } => { evs.push((1, data.to_vec())); (consumed, false) } SseStep::EventType { event, consumed } => { evs.push((2, event.to_vec())); (consumed, false) } SseStep::Id { id, consumed } => { evs.push((3, id.to_vec())); (consumed, false) } SseStep::Retry { millis, consumed } => { evs.push((4, millis.to_string().into_bytes())); (consumed, false) } SseStep::Comment { comment, consumed } => { evs.push((5, comment.to_vec())); (consumed, false) } SseStep::Dispatch { consumed } => { evs.push((6, Vec::new())); (consumed, false) } SseStep::Incomplete { consumed } => (consumed, true) };
-                if c > 0 { buf.drain(..c); }
-                if done { break; }
-            }
-        }
-        dec.finish_eof().map_err(|_| "fast eof")?; sec.finish_eof().map_err(|_| "sec eof")?; Ok(evs)
+        let cap = if one_by_one { 1 } else { raw.len().max(1) };
+        let fast = drive_sse(raw, cap, false).map_err(|_| "fast err")?;
+        let sec = drive_sse(raw, cap, true).map_err(|_| "sec err")?;
+        if fast != sec { return Err("step mismatch"); }
+        Ok(fast)
     }
     fn extract_wpt_sse_streams(src: &str) -> Vec<Vec<u8>> {
         let (mut out, mut ws, has_writer) = (Vec::new(), Vec::new(), src.contains("response.writer.write("));
@@ -609,8 +600,8 @@ items! {
         if streams.is_empty() { return 0; }
         r.check_all(s, &[
             ("wpt_eventsource_stream_parity", streams.iter().all(|st| decode_sse_parity(st, false).is_ok_and(|a| decode_sse_parity(st, true).is_ok_and(|b| a == b))), "WPT SSE fast/secure/1-byte parity failed"),
-            ("wpt_eventsource_id_reset_semantics", decode_sse_parity(b"id: 1\ndata: 1\n\nid\ndata:2\n\n", false).is_ok_and(|ev| ev == [(3, b"1".to_vec()), (1, b"1".to_vec()), (6, vec![]), (3, vec![]), (1, b"2".to_vec()), (6, vec![])]), "WPT last-event-id2 semantics failed"),
-            ("wpt_eventsource_message2_semantics", decode_sse_parity(b"data:msg\ndata: msg\n\n:\nfalsefield:msg\n\nfalsefield:msg\nData:data\n\ndata\n\ndata:end\n\n", false).is_ok_and(|ev| ev == [(1, b"msg".to_vec()), (1, b"msg".to_vec()), (6, vec![]), (5, vec![]), (6, vec![]), (6, vec![]), (1, vec![]), (6, vec![]), (1, b"end".to_vec()), (6, vec![])]), "WPT message2 semantics failed"),
+            ("wpt_eventsource_id_reset_semantics", decode_sse_parity(b"id: 1\ndata: 1\n\nid\ndata:2\n\n", false).is_ok_and(|ev| ev == [(2, b"1".to_vec()), (0, b"1".to_vec()), (5, vec![]), (2, vec![]), (0, b"2".to_vec()), (5, vec![])]), "WPT last-event-id2 semantics failed"),
+            ("wpt_eventsource_message2_semantics", decode_sse_parity(b"data:msg\ndata: msg\n\n:\nfalsefield:msg\n\nfalsefield:msg\nData:data\n\ndata\n\ndata:end\n\n", false).is_ok_and(|ev| ev == [(0, b"msg".to_vec()), (0, b"msg".to_vec()), (5, vec![]), (4, vec![]), (5, vec![]), (5, vec![]), (0, vec![]), (5, vec![]), (0, b"end".to_vec()), (5, vec![])]), "WPT message2 semantics failed"),
         ]);
         println!("  [corpora] wpt-eventsource: streams={}", streams.len()); streams.len()
     }
