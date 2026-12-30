@@ -814,3 +814,160 @@ fn link_and_auth_single_pass_streaming_visitors() {
         }
     }
 }
+
+#[test]
+fn cors_private_network_access_preflight_policy_and_compiled() {
+    use marbhttp_header_secure::cors::{CorsAllowedOrigins, CorsMethodMask, CorsPolicy, CorsRejectReason};
+
+    let mut methods = CorsMethodMask::EMPTY;
+    methods.insert(CorsMethod::Get);
+    methods.insert(CorsMethod::Post);
+    let origins: &[&[u8]] = &[b"https://app.example.com", b"https://admin.example.com"];
+    let denied_policy = CorsPolicy::new(CorsAllowedOrigins::List(origins)).with_methods(methods);
+    let allowed_policy = denied_policy.with_allow_private_network(true);
+    let compiled_denied = denied_policy.compile();
+    let compiled_allowed = allowed_policy.compile();
+
+    // Default policy rejects PNA preflight with PrivateNetworkNotAllowed, and rejects malformed values with InvalidRequestPrivateNetwork.
+    assert_eq!(denied_policy.evaluate_preflight_with_pna(Some(b"https://app.example.com"), Some(b"GET"), None, Some(b"true")), Err(CorsRejectReason::PrivateNetworkNotAllowed));
+    assert_eq!(compiled_denied.evaluate_preflight_with_pna(Some(b"https://app.example.com"), Some(b"GET"), None, Some(b"true")), Err(CorsRejectReason::PrivateNetworkNotAllowed));
+    for bad in [b"".as_slice(), b"false", b"TRUE", b"True", b"1", b"true, true"] {
+        assert_eq!(allowed_policy.evaluate_preflight_with_pna(Some(b"https://app.example.com"), Some(b"GET"), None, Some(bad)), Err(CorsRejectReason::InvalidRequestPrivateNetwork));
+        assert_eq!(denied_policy.evaluate_preflight_with_pna(Some(b"https://app.example.com"), Some(b"GET"), None, Some(bad)), Err(CorsRejectReason::InvalidRequestPrivateNetwork));
+    }
+
+    // Opt-in policy allows PNA preflight (including trimmed OWS) and sets allow_private_network + vary_request_private_network.
+    let d1 = allowed_policy.evaluate_preflight_with_pna(Some(b"https://app.example.com"), Some(b"POST"), None, Some(b" \ttrue ")).unwrap();
+    let d2 = compiled_allowed.evaluate_preflight_with_pna(Some(b"https://app.example.com"), Some(b"POST"), None, Some(b"true")).unwrap();
+    assert_eq!(d1, d2);
+    assert!(d1.allow_private_network && d1.vary_request_private_network && d1.vary_origin && d1.vary_request_method && d1.vary_request_headers);
+
+    // Absent PNA request header: allow_private_network is false, vary_request_private_network reflects policy opt-in.
+    let no_pna_allowed = allowed_policy.evaluate_preflight_with_pna(Some(b"https://app.example.com"), Some(b"GET"), None, None).unwrap();
+    assert!(!no_pna_allowed.allow_private_network && no_pna_allowed.vary_request_private_network);
+    let no_pna_denied = denied_policy.evaluate_preflight_with_pna(Some(b"https://app.example.com"), Some(b"GET"), None, None).unwrap();
+    assert!(!no_pna_denied.allow_private_network && !no_pna_denied.vary_request_private_network);
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn cors_pna_header_emission_and_canonical_vary_merging() {
+    use marbhttp_header_secure::{
+        cors::{CorsAllowedOrigins, CorsMethodMask, CorsPolicy},
+        HeaderMap,
+    };
+
+    let mut methods = CorsMethodMask::EMPTY;
+    methods.insert(CorsMethod::Get);
+    let policy = CorsPolicy::new(CorsAllowedOrigins::Exact(b"https://app.example.com")).with_methods(methods).with_allow_private_network(true);
+
+    // 1. Fresh HeaderMap emits Access-Control-Allow-Private-Network: true and full canonical Vary.
+    let dec = policy.evaluate_preflight_with_pna(Some(b"https://app.example.com"), Some(b"GET"), None, Some(b"true")).unwrap();
+    let mut headers = HeaderMap::new();
+    dec.apply_to_headers(&mut headers).unwrap();
+    assert_eq!(headers.get(b"access-control-allow-private-network"), Some(b"true".as_slice()));
+    assert_eq!(headers.get(KnownHeader::Vary), Some(b"Origin, Access-Control-Request-Method, Access-Control-Request-Headers, Access-Control-Request-Private-Network".as_slice()));
+    assert_eq!(headers.get_all(KnownHeader::Vary).count(), 1);
+
+    // 2. Existing Vary headers (multiple lines, mixed casing, duplicates) merge into a single deduplicated Vary header.
+    let mut h_merge = HeaderMap::new();
+    h_merge.append(KnownHeader::Vary, b"Accept-Encoding, origin").unwrap();
+    h_merge.append(KnownHeader::Vary, b"ACCEPT-ENCODING, access-control-request-method").unwrap();
+    dec.apply_to_headers(&mut h_merge).unwrap();
+    assert_eq!(h_merge.get_all(KnownHeader::Vary).count(), 1);
+    assert_eq!(h_merge.get(KnownHeader::Vary), Some(b"Accept-Encoding, origin, access-control-request-method, Access-Control-Request-Headers, Access-Control-Request-Private-Network".as_slice()));
+
+    // 3. Existing Vary: * is preserved untouched (RFC 9110 §12.5.5 dominance).
+    let mut h_star = HeaderMap::new();
+    h_star.insert(KnownHeader::Vary, b"*").unwrap();
+    dec.apply_to_headers(&mut h_star).unwrap();
+    assert_eq!(h_star.get_all(KnownHeader::Vary).count(), 1);
+    assert_eq!(h_star.get(KnownHeader::Vary), Some(b"*".as_slice()));
+
+    // 4. Existing multi-token / multi-line Vary containing `*` collapses to canonical `Vary: *`.
+    let mut h_star_multi = HeaderMap::new();
+    h_star_multi.append(KnownHeader::Vary, b"Accept-Encoding").unwrap();
+    h_star_multi.append(KnownHeader::Vary, b"Origin, *").unwrap();
+    dec.apply_to_headers(&mut h_star_multi).unwrap();
+    assert_eq!(h_star_multi.get_all(KnownHeader::Vary).count(), 1);
+    assert_eq!(h_star_multi.get(KnownHeader::Vary), Some(b"*".as_slice()));
+}
+
+#[test]
+fn forwarded_cidr_primitives_and_multi_header_resolution() {
+    use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use marbhttp_header_secure::{
+        forwarded::{parse_ip_addr, resolve_forwarded_client_by, resolve_forwarded_client_cidrs, resolve_x_forwarded_for_client_by, resolve_x_forwarded_for_client_cidrs},
+        IpCidr, Ipv4Cidr, Ipv6Cidr,
+    };
+
+    // CIDR parsing, host-bit masking, and boundary prefixes (/0, /32, /128).
+    let v4 = Ipv4Cidr::parse(b"10.1.2.3/8").unwrap();
+    assert_eq!((v4.network(), v4.prefix_len()), (Ipv4Addr::new(10, 0, 0, 0), 8));
+    assert!(v4.contains(Ipv4Addr::new(10, 255, 255, 254)) && !v4.contains(Ipv4Addr::new(11, 0, 0, 1)));
+    let v4_all = Ipv4Cidr::parse(b"0.0.0.0/0").unwrap();
+    assert!(v4_all.contains(Ipv4Addr::new(203, 0, 113, 1)));
+    let v4_host = Ipv4Cidr::parse(b"192.0.2.5/32").unwrap();
+    assert!(v4_host.contains(Ipv4Addr::new(192, 0, 2, 5)) && !v4_host.contains(Ipv4Addr::new(192, 0, 2, 6)));
+
+    let v6 = Ipv6Cidr::parse(b"2001:db8:cafe::1/32").unwrap();
+    assert_eq!((v6.network(), v6.prefix_len()), (Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0), 32));
+    assert!(v6.contains(Ipv6Addr::new(0x2001, 0x0db8, 0xffff, 0, 0, 0, 0, 1)) && !v6.contains(Ipv6Addr::new(0x2001, 0x0db9, 0, 0, 0, 0, 0, 1)));
+    let v6_all = Ipv6Cidr::parse(b"::/0").unwrap();
+    assert!(v6_all.contains(Ipv6Addr::LOCALHOST));
+    let v6_mapped = Ipv6Cidr::parse(b"::ffff:192.0.2.0/120").unwrap();
+    assert!(IpCidr::V6(v6_mapped).contains_bytes(b"[::ffff:192.0.2.42]"));
+    assert!(!IpCidr::V6(v6_mapped).contains_bytes(b"::ffff:192.0.3.1"));
+
+    for bad in [b"10.0.0.0/33".as_slice(), b"10.0.0.0/08", b"10.0.0.0", b"10.0.0.0/", b"2001:db8::/129", b"::1/-1", b"bad/8"] {
+        assert_eq!(IpCidr::parse(bad), Err(ForwardedError::InvalidCidr), "bad={bad:?}");
+    }
+    assert_eq!(IpCidr::parse(b"   "), Err(ForwardedError::Empty));
+    assert_eq!(parse_ip_addr(b"[2001:db8::1]"), Some(IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1))));
+
+    // Multi-header X-Forwarded-For right-to-left resolution with trusted CIDRs blocks spoofed leftmost IP.
+    let trusted = [IpCidr::parse(b"10.0.0.0/8").unwrap(), IpCidr::parse(b"172.16.0.0/12").unwrap(), IpCidr::parse(b"2001:db8:ff00::/40").unwrap()];
+    let xff_headers = [b"198.51.100.99, 203.0.113.42".as_slice(), b"10.1.2.3, [2001:db8:ff01::7]", b"172.20.0.5"];
+    assert_eq!(resolve_x_forwarded_for_client_cidrs(xff_headers, &trusted), Ok(Some(b"203.0.113.42".as_slice())));
+
+    // All hops trusted -> Ok(None); malformed hop -> Err(InvalidNode); empty iterator -> Err(Empty).
+    assert_eq!(resolve_x_forwarded_for_client_cidrs([b"10.0.0.1".as_slice(), b"172.16.0.2"], &trusted), Ok(None));
+    assert_eq!(resolve_x_forwarded_for_client_cidrs([b"not-an-ip, 203.0.113.1".as_slice(), b"10.0.0.1"], &trusted), Err(ForwardedError::InvalidNode));
+    assert_eq!(resolve_x_forwarded_for_client_cidrs(core::iter::empty::<&[u8]>(), &trusted), Err(ForwardedError::Empty));
+
+    // Custom predicate resolver for XFF.
+    assert_eq!(resolve_x_forwarded_for_client_by([b"203.0.113.1, 192.0.2.10".as_slice(), b"192.0.2.11"], |ip| ip.starts_with(b"192.0.2.")), Ok(Some(b"203.0.113.1".as_slice())));
+
+    // Multi-header RFC 7239 Forwarded right-to-left resolution with CIDRs & predicates.
+    let fwd_headers = [br#"for=198.51.100.1;proto=https, for="[2001:db8:cafe::9]:4711";host=app.example"#.as_slice(), br#"proto=https;host=edge.example, for=10.2.3.4;by=_lb1"#, br#"for="[2001:db8:ff00::1]:443""#];
+    assert_eq!(resolve_forwarded_client_cidrs(fwd_headers, &trusted), Ok(Some(NodeId::Ipv6(b"2001:db8:cafe::9"))));
+    assert_eq!(resolve_forwarded_client_cidrs([br#"for=10.0.0.1"#.as_slice(), br#"for="[2001:db8:ff00::2]""#], &trusted), Ok(None));
+    assert_eq!(resolve_forwarded_client_cidrs([br#"for=203.0.113.5, for=_obf_proxy, for=10.0.0.1"#.as_slice()], &trusted), Ok(Some(NodeId::Obfuscated(b"_obf_proxy"))));
+    assert_eq!(resolve_forwarded_client_cidrs([br#"for=203.0.113.5, for=unknown, for=10.0.0.1"#.as_slice()], &trusted), Ok(Some(NodeId::Unknown)));
+    assert_eq!(
+        resolve_forwarded_client_by([br#"for=203.0.113.5, for=_obf_proxy, for=10.0.0.1"#.as_slice()], |n| matches!(n, NodeId::Obfuscated(b"_obf_proxy")) || n.to_ip_addr().is_some_and(|a| trusted[0].contains(a))),
+        Ok(Some(NodeId::Ipv4(b"203.0.113.5")))
+    );
+    assert_eq!(resolve_forwarded_client_cidrs([b"for=bad-node".as_slice(), b"for=10.0.0.1"], &trusted), Err(ForwardedError::InvalidNode));
+    assert_eq!(resolve_forwarded_client_cidrs([b"for=\"unclosed".as_slice()], &trusted), Err(ForwardedError::InvalidSyntax));
+    assert_eq!(resolve_forwarded_client_cidrs(core::iter::empty::<&[u8]>(), &trusted), Err(ForwardedError::Empty));
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn forwarded_multi_header_resolution_from_header_map_get_all() {
+    use marbhttp_header_secure::{
+        forwarded::{resolve_forwarded_client_cidrs, resolve_x_forwarded_for_client_cidrs},
+        HeaderMap, IpCidr,
+    };
+
+    let trusted = [IpCidr::parse(b"10.0.0.0/8").unwrap()];
+    let mut map = HeaderMap::new();
+    map.append(KnownHeader::XForwardedFor, b"198.51.100.7, 203.0.113.8").unwrap();
+    map.append(KnownHeader::XForwardedFor, b"10.0.0.1").unwrap();
+    assert_eq!(resolve_x_forwarded_for_client_cidrs(map.get_all(KnownHeader::XForwardedFor), &trusted), Ok(Some(b"203.0.113.8".as_slice())));
+
+    map.append(KnownHeader::Forwarded, br#"for=198.51.100.7, for="203.0.113.9:1234""#).unwrap();
+    map.append(KnownHeader::Forwarded, b"for=10.0.0.2;proto=https").unwrap();
+    assert_eq!(resolve_forwarded_client_cidrs(map.get_all(KnownHeader::Forwarded), &trusted), Ok(Some(NodeId::Ipv4(b"203.0.113.9"))));
+}

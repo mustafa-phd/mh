@@ -253,3 +253,99 @@ fn cookie_jar_leading_dot_host_rejection_o1_eviction_and_api_coverage() {
     }
     assert_eq!((fifo.matching_cookies(b"d0.test", b"/", true, true, NOW).len(), fifo.matching_cookies(b"d1.test", b"/", true, true, NOW).len(), fifo.matching_cookies(b"d2.test", b"/", true, true, NOW).len()), (0, 1, 1));
 }
+
+#[test]
+fn cookie_jar_rfc6265bis_samesite_request_context_filtering() {
+    use marbhttp_header_secure::cookie::CookieRequestContext;
+
+    let mut jar = CookieJar::with_seed(0x5a3e_517e);
+    for raw in [
+        b"strict=1; Path=/; Secure; SameSite=Strict".as_slice(),
+        b"lax=2; Path=/; Secure; SameSite=Lax",
+        b"def=3; Path=/; Secure",
+        b"none_sec=4; Path=/; Secure; SameSite=None",
+        b"http_only=5; Path=/; Secure; HttpOnly; SameSite=None",
+    ] {
+        assert!(jar.store_raw_in_context(raw, b"api.example.com", b"/", true, NOW, CookieRequestContext::SAME_SITE).unwrap());
+    }
+
+    let hdr_ctx = |ctx: CookieRequestContext<'_>| -> Vec<u8> {
+        let mut buf = [0u8; 256];
+        let mut sink = SliceSink::new(&mut buf);
+        let n = jar.write_cookie_header_in_context(b"api.example.com", b"/v1", true, NOW, ctx, &mut sink).unwrap();
+        sink.as_slice()[..n].to_vec()
+    };
+
+    // Same-site HTTP request gets all 5 cookies in creation order.
+    assert_eq!(hdr_ctx(CookieRequestContext::SAME_SITE), b"strict=1; lax=2; def=3; none_sec=4; http_only=5");
+    // Same-site non-HTTP API omits HttpOnly.
+    assert_eq!(hdr_ctx(CookieRequestContext::SAME_SITE.with_http_api(false)), b"strict=1; lax=2; def=3; none_sec=4");
+    // Cross-site top-level safe navigation includes Lax, default-Lax, and None; Secure, but excludes Strict.
+    assert_eq!(hdr_ctx(CookieRequestContext::CROSS_SITE_TOP_LEVEL_NAVIGATION), b"lax=2; def=3; none_sec=4; http_only=5");
+    // Cross-site subresource emits ONLY SameSite=None; Secure cookies.
+    assert_eq!(hdr_ctx(CookieRequestContext::CROSS_SITE_SUBRESOURCE), b"none_sec=4; http_only=5");
+    // Cross-site subresource over insecure HTTP omits even SameSite=None; Secure.
+    let mut empty_buf = [0u8; 64];
+    let mut empty_sink = SliceSink::new(&mut empty_buf);
+    assert_eq!(jar.write_cookie_header_in_context(b"api.example.com", b"/v1", false, NOW, CookieRequestContext::CROSS_SITE_SUBRESOURCE, &mut empty_sink), Ok(0));
+}
+
+#[test]
+fn cookie_jar_chips_partition_key_isolation_and_lifecycle() {
+    use marbhttp_header_secure::cookie::CookieRequestContext;
+
+    let mut jar = CookieJar::with_seed(0xc41b_5001);
+    let ctx_site_a = CookieRequestContext::CROSS_SITE_SUBRESOURCE.with_partition_key(b"https://Site-A.Example");
+    let ctx_site_b = CookieRequestContext::CROSS_SITE_SUBRESOURCE.with_partition_key(b"https://site-b.example");
+    let ctx_no_pk = CookieRequestContext::CROSS_SITE_SUBRESOURCE;
+
+    // Partitioned without Secure is rejected with PartitionedWithoutSecure.
+    assert_eq!(jar.store_raw_in_context(b"p=bad; Path=/; Partitioned", b"embed.cdn.test", b"/", true, NOW, ctx_site_a), Err(CookieError::PartitionedWithoutSecure));
+    // Partitioned without a caller-provided partition key is ignored (Ok(false)).
+    assert_eq!(jar.store_raw_in_context(b"p=no_pk; Path=/; Secure; SameSite=None; Partitioned", b"embed.cdn.test", b"/", true, NOW, ctx_no_pk), Ok(false));
+    assert!(jar.is_empty());
+
+    // Store identical (domain, name, path) under site A, site B, and unpartitioned: all 3 coexist!
+    assert_eq!(jar.store_raw_in_context(b"sid=from_a; Path=/; Secure; SameSite=None; Partitioned", b"embed.cdn.test", b"/", true, NOW, ctx_site_a), Ok(true));
+    assert_eq!(jar.store_raw_in_context(b"sid=from_b; Path=/; Secure; SameSite=None; Partitioned", b"embed.cdn.test", b"/", true, NOW, ctx_site_b), Ok(true));
+    assert_eq!(jar.store_raw_in_context(b"sid=unpart; Path=/; Secure; SameSite=None", b"embed.cdn.test", b"/", true, NOW, ctx_site_a), Ok(true));
+    assert_eq!(jar.len(), 3);
+
+    // Matching under site A (case-insensitive partition key) returns site A's partitioned cookie + unpartitioned cookie, never site B's.
+    let m_a = jar.matching_cookies_in_context(b"embed.cdn.test", b"/", true, NOW, CookieRequestContext::CROSS_SITE_SUBRESOURCE.with_partition_key(b"https://site-a.example"));
+    assert_eq!(m_a.len(), 2);
+    assert_eq!((m_a[0].value, m_a[0].partitioned, m_a[0].partition_key), (b"from_a".as_slice(), true, Some(b"https://site-a.example".as_slice())));
+    assert_eq!((m_a[1].value, m_a[1].partitioned, m_a[1].partition_key), (b"unpart".as_slice(), false, None));
+
+    // Matching under site B returns site B's partitioned cookie + unpartitioned cookie.
+    let m_b = jar.matching_cookies_in_context(b"embed.cdn.test", b"/", true, NOW, ctx_site_b);
+    assert_eq!(m_b.len(), 2);
+    assert_eq!((m_b[0].value, m_b[0].partition_key), (b"from_b".as_slice(), Some(b"https://site-b.example".as_slice())));
+    assert_eq!((m_b[1].value, m_b[1].partition_key), (b"unpart".as_slice(), None));
+
+    // Matching under an unknown site C returns only the unpartitioned cookie.
+    let m_c = jar.matching_cookies_in_context(b"embed.cdn.test", b"/", true, NOW, CookieRequestContext::CROSS_SITE_SUBRESOURCE.with_partition_key(b"https://site-c.example"));
+    assert_eq!((m_c.len(), m_c[0].value, m_c[0].partition_key), (1, b"unpart".as_slice(), None));
+
+    // Legacy non-context matching does NOT leak CHIPS-partitioned cookies.
+    let legacy = jar.matching_cookies(b"embed.cdn.test", b"/", true, true, NOW);
+    assert_eq!((legacy.len(), legacy[0].value), (1, b"unpart".as_slice()));
+
+    // In-place replacement within site A preserves site B and unpartitioned cookies.
+    assert_eq!(jar.store_raw_in_context(b"sid=from_a_v2; Path=/; Secure; SameSite=None; Partitioned", b"embed.cdn.test", b"/", true, NOW + 5, ctx_site_a), Ok(true));
+    assert_eq!(jar.len(), 3);
+    assert_eq!(jar.matching_cookies_in_context(b"embed.cdn.test", b"/", true, NOW + 5, ctx_site_a)[0].value, b"from_a_v2");
+    assert_eq!(jar.matching_cookies_in_context(b"embed.cdn.test", b"/", true, NOW + 5, ctx_site_b)[0].value, b"from_b");
+
+    // Expiration removal (Max-Age=0) in site A removes ONLY site A's partitioned cookie.
+    assert_eq!(jar.store_raw_in_context(b"sid=gone; Max-Age=0; Path=/; Secure; SameSite=None; Partitioned", b"embed.cdn.test", b"/", true, NOW + 10, ctx_site_a), Ok(false));
+    assert_eq!(jar.len(), 2);
+    let after_a = jar.matching_cookies_in_context(b"embed.cdn.test", b"/", true, NOW + 10, ctx_site_a);
+    assert_eq!((after_a.len(), after_a[0].value), (1, b"unpart".as_slice()));
+    let after_b = jar.matching_cookies_in_context(b"embed.cdn.test", b"/", true, NOW + 10, ctx_site_b);
+    assert_eq!((after_b.len(), after_b[0].value), (2, b"from_b".as_slice()));
+
+    // Context + PSL rejection still blocks public-suffix supercookies.
+    let is_psl = |d: &[u8]| d == b"co.uk";
+    assert_eq!(jar.store_raw_in_context_with_psl(b"sup=1; Domain=co.uk; Path=/; Secure; SameSite=None; Partitioned", (b"app.co.uk", b"/", true), NOW + 10, ctx_site_a, is_psl), Ok(false));
+}

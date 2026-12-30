@@ -74,6 +74,7 @@ pub use binary_http::RequestMethod;
 pub use codec::{capsule, prefixed_int, varint, IndexingMode};
 #[cfg(feature = "alloc")]
 pub use extensions::Extensions;
+pub use forwarded::{IpCidr, Ipv4Cidr, Ipv6Cidr};
 #[cfg(feature = "alloc")]
 pub use head::{sanitize_hop_by_hop, RequestHead, ResponseHead};
 #[cfg(feature = "alloc")]

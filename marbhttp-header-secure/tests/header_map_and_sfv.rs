@@ -1749,7 +1749,7 @@ mod wave_46a_parity {
         ] {
             assert_eq!(h_actual.get(kh), Some(exp));
         }
-        assert_eq!(h_actual.get_all(KnownHeader::Vary).collect::<Vec<_>>(), vec![b"Accept-Encoding".as_slice(), b"Origin"]);
+        assert_eq!(h_actual.get_all(KnownHeader::Vary).collect::<Vec<_>>(), vec![b"Accept-Encoding, Origin".as_slice()]);
 
         // Preflight with >8 custom headers (exercises Bloom + hash table path)
         let dec_pre = policy.evaluate_preflight(origin, Some(b"POST"), Some(b"x-custom-01, X-Custom-12, x-custom-07")).unwrap();
@@ -1790,6 +1790,8 @@ mod wave_46a_parity {
             expose_headers: &[],
             vary_request_method: true,
             vary_request_headers: true,
+            allow_private_network: false,
+            vary_request_private_network: false,
         };
         let mut h_tx = HeaderMap::new();
         h_tx.insert(KnownHeader::Host, b"keep.example").unwrap();
