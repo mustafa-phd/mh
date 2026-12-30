@@ -2801,7 +2801,7 @@ impl H3Connection {
         self.emit_qlog_frame(true, stream_id, 0x01, res.0 as u64);
         Ok(res)
     }
-    #[inline(always)]
+    #[inline]
     pub(crate) fn try_encode_headers_cached_into_slice(
         &mut self, stream_id: u64, headers: &[(&[u8], &[u8])], (body_len, fin, track_prio, merge_prio): (usize, bool, bool, bool), dst: &mut [u8],
     ) -> Result<Option<usize>, H3Error> {

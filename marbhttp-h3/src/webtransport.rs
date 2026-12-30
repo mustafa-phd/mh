@@ -80,9 +80,8 @@ pub fn encode_wt_protocol<S: ByteSink + ?Sized>(protocol: &[u8], out: &mut S) ->
     encode_wt_protocol_dyn(protocol, &mut as_dyn_sink(out))
 }
 
-#[doc = "Parses a `WT-Available-Protocols` RFC 9651 Structured Field List of Strings, unescaping `\\\"` and `\\\\` and ignoring unknown item parameters.\n\nRejects empty lists, inner lists, non-string items, and malformed SFV syntax with [`H3Error::InvalidHeaderValue`]."]
-pub fn parse_wt_available_protocols(header_value: &[u8]) -> Result<Vec<Vec<u8>>, H3Error> {
-    let mut protocols = Vec::new();
+fn for_each_wt_protocol_raw(header_value: &[u8], mut f: impl FnMut(&[u8]) -> Result<(), H3Error>) -> Result<(), H3Error> {
+    let mut saw_any = false;
     for member in sfv::parse_list(header_value) {
         let member = member.map_err(map_sfv_err)?;
         let ListMember::Item(item) = member else {
@@ -91,11 +90,22 @@ pub fn parse_wt_available_protocols(header_value: &[u8]) -> Result<Vec<Vec<u8>>,
         let BareItem::String(raw) = item.bare else {
             return Err(H3Error::InvalidHeaderValue);
         };
+        saw_any = true;
+        f(raw)?;
+    }
+    bail_if!(!saw_any, H3Error::InvalidHeaderValue);
+    Ok(())
+}
+
+#[doc = "Parses a `WT-Available-Protocols` RFC 9651 Structured Field List of Strings, unescaping `\\\"` and `\\\\` and ignoring unknown item parameters.\n\nRejects empty lists, inner lists, non-string items, and malformed SFV syntax with [`H3Error::InvalidHeaderValue`]."]
+pub fn parse_wt_available_protocols(header_value: &[u8]) -> Result<Vec<Vec<u8>>, H3Error> {
+    let mut protocols = Vec::new();
+    for_each_wt_protocol_raw(header_value, |raw| {
         let mut unescaped = Vec::with_capacity(raw.len());
         sfv::unescape_string(raw, &mut unescaped).map_err(map_sfv_err)?;
         protocols.push(unescaped);
-    }
-    bail_if!(protocols.is_empty(), H3Error::InvalidHeaderValue);
+        Ok(())
+    })?;
     Ok(protocols)
 }
 
@@ -112,27 +122,23 @@ pub fn decode_wt_protocol(header_value: &[u8]) -> Result<Vec<u8>, H3Error> {
 
 #[doc = "Selects the first client-offered subprotocol in `offered_header` (`WT-Available-Protocols`) that appears in `supported`, preserving client preference order.\n\nValidates all members in `offered_header`, ignores unknown SFV item parameters, and returns `Ok(None)` when no offered subprotocol matches `supported`."]
 pub fn negotiate_wt_protocol<'a>(offered_header: &[u8], supported: &[&'a [u8]]) -> Result<Option<&'a [u8]>, H3Error> {
-    let mut saw_any = false;
     let mut selected: Option<&'a [u8]> = None;
     let mut scratch = Vec::new();
-    for member in sfv::parse_list(offered_header) {
-        let member = member.map_err(map_sfv_err)?;
-        let ListMember::Item(item) = member else {
-            return Err(H3Error::InvalidHeaderValue);
+    for_each_wt_protocol_raw(offered_header, |raw| {
+        let candidate: &[u8] = if raw.contains(&b'\\') {
+            scratch.clear();
+            sfv::unescape_string(raw, &mut scratch).map_err(map_sfv_err)?;
+            scratch.as_slice()
+        } else {
+            raw
         };
-        let BareItem::String(raw) = item.bare else {
-            return Err(H3Error::InvalidHeaderValue);
-        };
-        saw_any = true;
-        scratch.clear();
-        sfv::unescape_string(raw, &mut scratch).map_err(map_sfv_err)?;
         if selected.is_none()
-            && let Some(&matched) = supported.iter().find(|&&cand| cand == scratch.as_slice())
+            && let Some(&matched) = supported.iter().find(|&&cand| cand == candidate)
         {
             selected = Some(matched);
         }
-    }
-    bail_if!(!saw_any, H3Error::InvalidHeaderValue);
+        Ok(())
+    })?;
     Ok(selected)
 }
 
