@@ -302,27 +302,33 @@ fn configurable_max_settings_entries_inbound_outbound_and_h2c() {
         upg_req("GET", "/cfg", "settings.example", core::str::from_utf8(&b64).unwrap(), "")
     };
 
+    let check_cap = |cap: usize, ext_ok: usize| {
+        let cfg = H2Config::new().with_max_settings_entries(cap);
+        let mut s_in = H2Connection::new(cfg);
+        assert_eq!(s_in.feed_frame(&enc_raw_settings(&mk_raw(cap))).unwrap().0, H2Event::Settings { ack: false });
+        assert_eq!(s_in.remote_extension_settings().len(), cap.min(32));
+        assert_eq!(s_in.feed_frame(&enc_raw_settings(&mk_raw(cap + 1))), Err(H2Error::ControlFrameLimitExceeded));
+
+        let (mut out, mut s_out) = (Vec::new(), H2Connection::new(cfg));
+        assert_eq!((s_out.send_settings(&mk_exts(cap + 1), &mut out), out.is_empty()), (Err(H2Error::ControlFrameLimitExceeded), true));
+        assert!(s_out.send_settings(&mk_exts(cap), &mut out).is_ok());
+        out.clear();
+        // Server local settings emit 5 base parameters, so ext_ok extensions = cap total (allowed), ext_ok + 1 (rejected).
+        assert_eq!((s_out.send_local_settings_with_extensions(&mk_exts(ext_ok + 1), &mut out), out.is_empty()), (Err(H2Error::ControlFrameLimitExceeded), true));
+        assert!(s_out.send_local_settings_with_extensions(&mk_exts(ext_ok), &mut out).is_ok());
+        let first_local = out.clone();
+        out.clear();
+        // Subsequent call after initial local settings sent checks extensions.len() directly against cap.
+        assert_eq!((s_out.send_local_settings_with_extensions(&mk_exts(cap + 1), &mut out), out.is_empty()), (Err(H2Error::ControlFrameLimitExceeded), true));
+        assert!(s_out.send_local_settings_with_extensions(&mk_exts(cap), &mut out).is_ok());
+
+        let (h2c_conn, _, _) = H2Connection::from_h2c_upgrade(cfg, &mk_h2c(cap)).unwrap();
+        assert_eq!(H2Connection::from_h2c_upgrade(cfg, &mk_h2c(cap + 1)).unwrap_err(), H2Error::ControlFrameLimitExceeded);
+        (first_local, h2c_conn)
+    };
+
     // 1. Tightened cap = 32 across inbound, outbound (send_settings + send_local_settings_with_extensions), and h2c.
-    let cfg32 = H2Config::new().with_max_settings_entries(32);
-    let mut s32 = H2Connection::new(cfg32);
-    assert_eq!(s32.feed_frame(&enc_raw_settings(&mk_raw(32))).unwrap().0, H2Event::Settings { ack: false });
-    assert_eq!(s32.feed_frame(&enc_raw_settings(&mk_raw(33))), Err(H2Error::ControlFrameLimitExceeded));
-
-    let mut out = Vec::new();
-    let mut s32_out = H2Connection::new(cfg32);
-    assert_eq!((s32_out.send_settings(&mk_exts(33), &mut out), out.is_empty()), (Err(H2Error::ControlFrameLimitExceeded), true));
-    assert!(s32_out.send_settings(&mk_exts(32), &mut out).is_ok());
-    out.clear();
-    // Server local settings emit 5 base parameters, so 27 extensions = 32 total (allowed), 28 = 33 (rejected).
-    assert_eq!((s32_out.send_local_settings_with_extensions(&mk_exts(28), &mut out), out.is_empty()), (Err(H2Error::ControlFrameLimitExceeded), true));
-    assert!(s32_out.send_local_settings_with_extensions(&mk_exts(27), &mut out).is_ok());
-    out.clear();
-    // Subsequent call after initial local settings sent checks extensions.len() directly against 32.
-    assert_eq!((s32_out.send_local_settings_with_extensions(&mk_exts(33), &mut out), out.is_empty()), (Err(H2Error::ControlFrameLimitExceeded), true));
-    assert!(s32_out.send_local_settings_with_extensions(&mk_exts(32), &mut out).is_ok());
-
-    assert!(H2Connection::from_h2c_upgrade(cfg32, &mk_h2c(32)).is_ok());
-    assert_eq!(H2Connection::from_h2c_upgrade(cfg32, &mk_h2c(33)).unwrap_err(), H2Error::ControlFrameLimitExceeded);
+    check_cap(32, 27);
 
     // 2. Raised cap = 128 across inbound (including >64 ext spill & rollback), outbound, and h2c.
     let cfg128 = H2Config::new().with_max_settings_entries(128);
@@ -331,25 +337,10 @@ fn configurable_max_settings_entries_inbound_outbound_and_h2c() {
     bad_pairs.push((SettingId::MaxFrameSize.as_u16(), 100));
     assert_eq!((s128_bad.feed_frame(&enc_raw_settings(&bad_pairs)), s128_bad.remote_extension_settings().len()), (Err(H2Error::ProtocolError), 0));
 
-    let mut s128 = H2Connection::new(cfg128);
-    assert_eq!(s128.feed_frame(&enc_raw_settings(&mk_raw(128))).unwrap().0, H2Event::Settings { ack: false });
-    assert_eq!(s128.remote_extension_settings().len(), 32);
-    assert_eq!(s128.feed_frame(&enc_raw_settings(&mk_raw(129))), Err(H2Error::ControlFrameLimitExceeded));
-
-    out.clear();
-    let mut s128_out = H2Connection::new(cfg128);
-    assert_eq!((s128_out.send_settings(&mk_exts(129), &mut out), out.is_empty()), (Err(H2Error::ControlFrameLimitExceeded), true));
-    assert!(s128_out.send_settings(&mk_exts(128), &mut out).is_ok());
-    out.clear();
-    assert_eq!((s128_out.send_local_settings_with_extensions(&mk_exts(124), &mut out), out.is_empty()), (Err(H2Error::ControlFrameLimitExceeded), true));
-    assert!(s128_out.send_local_settings_with_extensions(&mk_exts(123), &mut out).is_ok());
+    let (local128, h2c_conn) = check_cap(128, 123);
     let mut c128 = H2Connection::new_client(cfg128);
-    assert_eq!(c128.feed_frame(&out).unwrap().0, H2Event::Settings { ack: false });
-    assert_eq!(c128.remote_extension_setting(0x7000), Some(0));
-
-    let (h2c_conn, _, _) = H2Connection::from_h2c_upgrade(cfg128, &mk_h2c(128)).unwrap();
-    assert_eq!(h2c_conn.remote_extension_setting(0x7000), Some(0));
-    assert_eq!(H2Connection::from_h2c_upgrade(cfg128, &mk_h2c(129)).unwrap_err(), H2Error::ControlFrameLimitExceeded);
+    assert_eq!(c128.feed_frame(&local128).unwrap().0, H2Event::Settings { ack: false });
+    assert_eq!((c128.remote_extension_setting(0x7000), h2c_conn.remote_extension_setting(0x7000)), (Some(0), Some(0)));
 }
 
 #[test]
@@ -393,38 +384,36 @@ fn typed_header_map_trailers_sensitive_wire_encoding_and_validation() {
 fn bytesink_generalized_h2c_and_huffman_decoders() {
     use marbhttp_h2::{decode_base64url_no_pad, decode_http2_settings, huffman_decode, huffman_encode};
 
+    let run_sink = |cap: usize, init: &[u8], f: &dyn Fn(&mut SliceSink<'_>) -> Result<(), H2Error>, exp: Result<&[u8], H2Error>| {
+        let mut buf = vec![0u8; cap];
+        let mut sink = SliceSink::new(&mut buf);
+        sink.try_extend_from_slice(init).unwrap();
+        match exp {
+            Ok(want) => {
+                f(&mut sink).unwrap();
+                assert_eq!(sink.as_slice(), want);
+            }
+            Err(e) => assert_eq!(f(&mut sink), Err(e)),
+        }
+    };
+
     // 1. decode_base64url_no_pad accepts SliceSink and rolls back on overflow.
-    let mut b64_buf = [0u8; 8];
-    let mut b64_sink = SliceSink::new(&mut b64_buf);
-    b64_sink.try_push(0x55).unwrap();
-    let n = decode_base64url_no_pad(b"aGVsbG8", &mut b64_sink).unwrap();
-    assert_eq!((n, b64_sink.as_slice()), (5, b"\x55hello".as_slice()));
+    run_sink(8, b"\x55", &|s| decode_base64url_no_pad(b"aGVsbG8", s).map(|n| assert_eq!(n, 5)), Ok(b"\x55hello"));
     assert_sink_too_small(4, |s| decode_base64url_no_pad(b"aGVsbG8", s));
 
     // 2. decode_http2_settings clears SliceSink before writing and reports BufferTooSmall on overflow.
-    let mut set_buf = [0u8; 8];
-    let mut set_sink = SliceSink::new(&mut set_buf);
-    set_sink.try_extend_from_slice(b"old").unwrap();
-    decode_http2_settings(b"AAMAAABk", MIN_MAX_FRAME_SIZE, &mut set_sink).unwrap();
-    assert_eq!(set_sink.as_slice(), &[0, 3, 0, 0, 0, 100]);
+    run_sink(8, b"old", &|s| decode_http2_settings(b"AAMAAABk", MIN_MAX_FRAME_SIZE, s), Ok(&[0, 3, 0, 0, 0, 100]));
     let mut tiny_set = [0u8; 4];
     let mut tiny_sink = SliceSink::new(&mut tiny_set);
     tiny_sink.try_extend_from_slice(b"xx").unwrap();
-    assert_eq!(decode_http2_settings(b"AAMAAABk", MIN_MAX_FRAME_SIZE, &mut tiny_sink), Err(H2Error::BufferTooSmall));
-    assert!(tiny_sink.as_slice().is_empty());
+    assert_eq!((decode_http2_settings(b"AAMAAABk", MIN_MAX_FRAME_SIZE, &mut tiny_sink), tiny_sink.as_slice().is_empty()), (Err(H2Error::BufferTooSmall), true));
 
     // 3. huffman_decode accepts SliceSink, appends decoded bytes, and enforces capacity/max_out_len.
     let mut enc = Vec::new();
     huffman_encode(b"www.example.com", &mut enc);
-    let mut huf_buf = [0u8; 24];
-    let mut huf_sink = SliceSink::new(&mut huf_buf);
-    huf_sink.try_extend_from_slice(b"p:").unwrap();
-    huffman_decode(&enc, &mut huf_sink, 32).unwrap();
-    assert_eq!(huf_sink.as_slice(), b"p:www.example.com");
-
+    run_sink(24, b"p:", &|s| huffman_decode(&enc, s, 32), Ok(b"p:www.example.com"));
     let mut small_huf = [0u8; 8];
     let mut small_sink = SliceSink::new(&mut small_huf);
     small_sink.try_extend_from_slice(b"ok").unwrap();
-    assert_eq!(huffman_decode(&enc, &mut small_sink, 64), Err(H2Error::HeaderListTooLarge));
-    assert_eq!(small_sink.as_slice(), b"ok");
+    assert_eq!((huffman_decode(&enc, &mut small_sink, 64), small_sink.as_slice()), (Err(H2Error::HeaderListTooLarge), b"ok".as_slice()));
 }

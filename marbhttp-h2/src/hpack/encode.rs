@@ -66,12 +66,22 @@ fn tx_name_bit(seed: u64, name: &[u8]) -> u64 {
     1u64 << ((hash_bytes_wy::<false>(name, seed) >> 58) as u32)
 }
 
+#[inline(always)]
+fn mix_kv_sig(h: u64, k: &[u8], v: &[u8], mb: u64) -> u64 {
+    let h = hash_bytes_wy::<false>(k, h ^ ((k.len() as u64) << 32) ^ (v.len() as u64) ^ mb);
+    hash_bytes_wy::<false>(v, h)
+}
+
+#[inline(always)]
+fn mix_name_sig(sh: u64, k: &[u8], mb: u64) -> u64 {
+    hash_bytes_wy::<false>(k, sh ^ ((k.len() as u64) << 24) ^ mb)
+}
+
 #[inline]
 fn headers_sig(headers: &[(&[u8], &[u8])], flags: u8, seed: u64) -> u64 {
     let mut h = seed ^ (((headers.len() as u64) << 8) | (flags as u64));
     for &(k, v) in headers {
-        h = hash_bytes_wy::<false>(k, h ^ ((k.len() as u64) << 32) ^ (v.len() as u64));
-        h = hash_bytes_wy::<false>(v, h);
+        h = mix_kv_sig(h, k, v, 0);
     }
     h | 1
 }
@@ -80,7 +90,7 @@ fn headers_sig(headers: &[(&[u8], &[u8])], flags: u8, seed: u64) -> u64 {
 fn headers_shape_sig(headers: &[(&[u8], &[u8])], flags: u8, seed: u64) -> u64 {
     let mut h = seed ^ (((headers.len() as u64) << 16) | (flags as u64));
     for &(k, _) in headers {
-        h = hash_bytes_wy::<false>(k, h ^ ((k.len() as u64) << 24));
+        h = mix_name_sig(h, k, 0);
     }
     h | 1
 }
@@ -115,9 +125,8 @@ fn head_sigs(prefix: &[(&[u8], &[u8])], hm: &marbhttp_header_secure::HeaderMap, 
     let (mut n, mut h, mut sh) = (0usize, seed ^ (flags as u64), seed ^ (flags as u64));
     for &(k, v) in prefix {
         n += 1;
-        h = hash_bytes_wy::<false>(k, h ^ ((k.len() as u64) << 32) ^ (v.len() as u64));
-        h = hash_bytes_wy::<false>(v, h);
-        sh = hash_bytes_wy::<false>(k, sh ^ ((k.len() as u64) << 24));
+        h = mix_kv_sig(h, k, v, 0);
+        sh = mix_name_sig(sh, k, 0);
     }
     let all_lower = hm._all_custom_names_lowercase();
     for (k, v, known, sens) in hm._iter_outbound() {
@@ -127,13 +136,12 @@ fn head_sigs(prefix: &[(&[u8], &[u8])], hm: &marbhttp_header_secure::HeaderMap, 
         let mb = if sens { 2u64 << 62 } else { 0 };
         n += 1;
         if all_lower || known.is_some() {
-            h = hash_bytes_wy::<false>(k, h ^ ((k.len() as u64) << 32) ^ (v.len() as u64) ^ mb);
-            sh = hash_bytes_wy::<false>(k, sh ^ ((k.len() as u64) << 24) ^ mb);
+            h = mix_kv_sig(h, k, v, mb);
+            sh = mix_name_sig(sh, k, mb);
         } else {
-            h = hash_lower_name(k, h ^ ((k.len() as u64) << 32) ^ (v.len() as u64) ^ mb);
+            h = hash_bytes_wy::<false>(v, hash_lower_name(k, h ^ ((k.len() as u64) << 32) ^ (v.len() as u64) ^ mb));
             sh = hash_lower_name(k, sh ^ ((k.len() as u64) << 24) ^ mb);
         }
-        h = hash_bytes_wy::<false>(v, h);
     }
     ((h ^ ((n as u64) << 8)) | 1, if n >= 2 { (sh ^ ((n as u64) << 16)) | 1 } else { 0 }, n)
 }
@@ -144,9 +152,8 @@ fn modes_sigs(headers: &[(&[u8], &[u8], IndexingMode)], flags: u8, seed: u64) ->
     let (mut h, mut sh) = (seed ^ (((n as u64) << 8) | (flags as u64)), seed ^ (((n as u64) << 16) | (flags as u64)));
     for &(k, v, m) in headers {
         let mb = (mode_to_u8(m) as u64) << 62;
-        h = hash_bytes_wy::<false>(k, h ^ ((k.len() as u64) << 32) ^ (v.len() as u64) ^ mb);
-        h = hash_bytes_wy::<false>(v, h);
-        sh = hash_bytes_wy::<false>(k, sh ^ ((k.len() as u64) << 24) ^ mb);
+        h = mix_kv_sig(h, k, v, mb);
+        sh = mix_name_sig(sh, k, mb);
     }
     (h | 1, if n >= 2 { sh | 1 } else { 0 }, n)
 }
@@ -934,6 +941,18 @@ impl HpackEncoder {
         v.len() == vl && eq_short_inline(&buf[off + nl..off + nl + vl], v)
     }
 
+    #[inline(always)]
+    fn check_outbound_val<'a>(buf: &[u8], e: EncHdrEntry, i: usize, v: &'a [u8], diff_idx: &mut usize, diff_val: &mut &'a [u8]) -> bool {
+        if Self::eq_enc_val(buf, e, v) {
+            return true;
+        }
+        if *diff_idx != usize::MAX {
+            return false;
+        }
+        (*diff_idx, *diff_val) = (i, v);
+        true
+    }
+
     #[inline]
     fn enc_sec_check_outbound<'a>(ec: &EncCache, sec: &EncSecSlot, headers: OutboundHeaders<'a>, flags: u8, dyn_gen: u64) -> OutboundEncHit<'a> {
         if sec.meta == 0 || (((sec.meta >> 8) as u8) & 0x7F) != flags || ((sec.dyn_gen ^ dyn_gen) & sec.dyn_gen_mask) != 0 {
@@ -947,14 +966,8 @@ impl HpackEncoder {
                     return OutboundEncHit::Miss;
                 }
                 for (i, (&e, &(k, v))) in entries.iter().zip(h).enumerate() {
-                    if !Self::eq_enc_name(buf, e, k) {
+                    if !Self::eq_enc_name(buf, e, k) || !Self::check_outbound_val(buf, e, i, v, &mut diff_idx, &mut diff_val) {
                         return OutboundEncHit::Miss;
-                    }
-                    if !Self::eq_enc_val(buf, e, v) {
-                        if diff_idx != usize::MAX {
-                            return OutboundEncHit::Miss;
-                        }
-                        (diff_idx, diff_val) = (i, v);
                     }
                 }
             }
@@ -963,14 +976,8 @@ impl HpackEncoder {
                     return OutboundEncHit::Miss;
                 }
                 for (i, (&e, &(k, v, m))) in entries.iter().zip(h).enumerate() {
-                    if e.mode != mode_to_u8(m) || !Self::eq_enc_name(buf, e, k) {
+                    if e.mode != mode_to_u8(m) || !Self::eq_enc_name(buf, e, k) || !Self::check_outbound_val(buf, e, i, v, &mut diff_idx, &mut diff_val) {
                         return OutboundEncHit::Miss;
-                    }
-                    if !Self::eq_enc_val(buf, e, v) {
-                        if diff_idx != usize::MAX {
-                            return OutboundEncHit::Miss;
-                        }
-                        (diff_idx, diff_val) = (i, v);
                     }
                 }
             }
@@ -979,14 +986,8 @@ impl HpackEncoder {
                     return OutboundEncHit::Miss;
                 }
                 for (i, (&e, &(k, v))) in entries[..prefix.len()].iter().zip(prefix).enumerate() {
-                    if e.mode != 0 || !Self::eq_enc_name(buf, e, k) {
+                    if e.mode != 0 || !Self::eq_enc_name(buf, e, k) || !Self::check_outbound_val(buf, e, i, v, &mut diff_idx, &mut diff_val) {
                         return OutboundEncHit::Miss;
-                    }
-                    if !Self::eq_enc_val(buf, e, v) {
-                        if diff_idx != usize::MAX {
-                            return OutboundEncHit::Miss;
-                        }
-                        (diff_idx, diff_val) = (i, v);
                     }
                 }
                 let mut i = prefix.len();
@@ -998,14 +999,8 @@ impl HpackEncoder {
                     let Some(&e) = entries.get(i) else { return OutboundEncHit::Miss };
                     let want_mode = if sens { 2u8 } else { 0u8 };
                     let name_eq = if all_lower || known.is_some() { Self::eq_enc_name(buf, e, k) } else { Self::eq_enc_name_lower(buf, e, k) };
-                    if e.mode != want_mode || !name_eq {
+                    if e.mode != want_mode || !name_eq || !Self::check_outbound_val(buf, e, i, v, &mut diff_idx, &mut diff_val) {
                         return OutboundEncHit::Miss;
-                    }
-                    if !Self::eq_enc_val(buf, e, v) {
-                        if diff_idx != usize::MAX {
-                            return OutboundEncHit::Miss;
-                        }
-                        (diff_idx, diff_val) = (i, v);
                     }
                     i += 1;
                 }
@@ -1256,44 +1251,34 @@ impl HpackEncoder {
     }
 
     #[inline]
-    fn maybe_cache_slice(&mut self, headers: EncSlice<'_>, flags: u8, wire: &[u8], wmeta: &[(u16, u16, u8); ENC_SEC_HDR_MAX]) {
-        let len = match headers {
-            EncSlice::Pairs(h) => h.len(),
-            EncSlice::Modes(h) => h.len(),
-        };
-        if len.wrapping_sub(1) < ENC_SEC_HDR_MAX && wire.len() <= ENC_SEC_WIRE_MAX {
-            let hash_seed = self.seed();
-            let (sig, shape_sig) = match headers {
-                EncSlice::Pairs(h) => (headers_sig(h, flags, hash_seed), if h.len() >= 2 { headers_shape_sig(h, flags, hash_seed) } else { 0 }),
-                EncSlice::Modes(h) => {
-                    let (s, sh, _) = modes_sigs(h, flags, hash_seed);
-                    (s, sh)
-                }
-            };
-            if admit_or_init_sig(&mut self.enc_cache, &mut self.last_enc_sig, sig, shape_sig, |c| crate::alloc_boxed_cold(c, EncCache::new), |ec| (&mut ec.recent_exact, &mut ec.recent_shape)) {
-                let dyn_gen = if (flags & 2) != 0 { self.dyn_gen } else { 0 };
-                Self::store_enc_sec_slice(&mut self.enc_cache, &self.dynamic, (hash_seed, flags, dyn_gen, sig, shape_sig), headers, wire, wmeta, None);
-            }
-        }
-    }
-
-    #[inline]
-    fn maybe_cache_head(
-        &mut self, prefix: &[(&[u8], &[u8])], hm: &marbhttp_header_secure::HeaderMap, (skip_host, skip_protocol): (bool, bool), wire: &[u8], wmeta: &[(u16, u16, u8); ENC_SEC_HDR_MAX], out_info: (u8, H2OutboundMeta),
-    ) {
-        let flags = self.fast_flags;
-        if self.pending_min_size.is_some() || flags > 2 || wire.len() > ENC_SEC_WIRE_MAX {
+    fn maybe_cache_entries(&mut self, headers: OutboundHeaders<'_>, flags: u8, wire: &[u8], wmeta: &[(u16, u16, u8); ENC_SEC_HDR_MAX], out_info: Option<(u8, H2OutboundMeta)>) {
+        if wire.len() > ENC_SEC_WIRE_MAX {
             return;
         }
         let hash_seed = self.seed();
-        let (sig, shape_sig, n) = head_sigs(prefix, hm, skip_host, skip_protocol, flags, hash_seed);
+        let (sig, shape_sig, n) = outbound_headers_sigs(headers, flags, hash_seed);
         if n.wrapping_sub(1) >= ENC_SEC_HDR_MAX {
             return;
         }
         if admit_or_init_sig(&mut self.enc_cache, &mut self.last_enc_sig, sig, shape_sig, |c| crate::alloc_boxed_cold(c, EncCache::new), |ec| (&mut ec.recent_exact, &mut ec.recent_shape)) {
             let dyn_gen = if (flags & 2) != 0 { self.dyn_gen } else { 0 };
-            self.store_enc_sec_head(prefix, hm, (skip_host, skip_protocol, hash_seed, flags, dyn_gen, sig, shape_sig), wire, wmeta, out_info);
+            match headers {
+                OutboundHeaders::Pairs(h) => Self::store_enc_sec_slice(&mut self.enc_cache, &self.dynamic, (hash_seed, flags, dyn_gen, sig, shape_sig), EncSlice::Pairs(h), wire, wmeta, out_info),
+                OutboundHeaders::Modes(h) => Self::store_enc_sec_slice(&mut self.enc_cache, &self.dynamic, (hash_seed, flags, dyn_gen, sig, shape_sig), EncSlice::Modes(h), wire, wmeta, out_info),
+                OutboundHeaders::Head { prefix, headers: hm, skip_host, skip_protocol } => {
+                    self.store_enc_sec_head(prefix, hm, (skip_host, skip_protocol, hash_seed, flags, dyn_gen, sig, shape_sig), wire, wmeta, out_info.unwrap_or((0, H2OutboundMeta::EMPTY)))
+                }
+            }
         }
+    }
+
+    #[inline]
+    fn maybe_cache_slice(&mut self, headers: EncSlice<'_>, flags: u8, wire: &[u8], wmeta: &[(u16, u16, u8); ENC_SEC_HDR_MAX]) {
+        let oh = match headers {
+            EncSlice::Pairs(h) => OutboundHeaders::Pairs(h),
+            EncSlice::Modes(h) => OutboundHeaders::Modes(h),
+        };
+        self.maybe_cache_entries(oh, flags, wire, wmeta, None);
     }
 
     #[inline]
@@ -1472,24 +1457,10 @@ impl HpackEncoder {
     #[inline]
     pub(crate) fn maybe_cache_outbound(&mut self, headers: OutboundHeaders<'_>, wire: &[u8], kind_tag: u8, meta: H2OutboundMeta, wmeta: &[(u16, u16, u8); ENC_SEC_HDR_MAX]) {
         let flags = self.fast_flags;
-        if self.pending_min_size.is_some() || flags > 2 || kind_tag == 0 || wire.len() > ENC_SEC_WIRE_MAX {
+        if self.pending_min_size.is_some() || flags > 2 || kind_tag == 0 {
             return;
         }
-        let hash_seed = self.seed();
-        let (sig, shape_sig, n) = outbound_headers_sigs(headers, flags, hash_seed);
-        if n.wrapping_sub(1) >= ENC_SEC_HDR_MAX {
-            return;
-        }
-        if admit_or_init_sig(&mut self.enc_cache, &mut self.last_enc_sig, sig, shape_sig, |c| crate::alloc_boxed_cold(c, EncCache::new), |ec| (&mut ec.recent_exact, &mut ec.recent_shape)) {
-            let dyn_gen = if (flags & 2) != 0 { self.dyn_gen } else { 0 };
-            match headers {
-                OutboundHeaders::Pairs(h) => Self::store_enc_sec_slice(&mut self.enc_cache, &self.dynamic, (hash_seed, flags, dyn_gen, sig, shape_sig), EncSlice::Pairs(h), wire, wmeta, Some((kind_tag, meta))),
-                OutboundHeaders::Modes(h) => Self::store_enc_sec_slice(&mut self.enc_cache, &self.dynamic, (hash_seed, flags, dyn_gen, sig, shape_sig), EncSlice::Modes(h), wire, wmeta, Some((kind_tag, meta))),
-                OutboundHeaders::Head { prefix, headers: hm, skip_host, skip_protocol } => {
-                    self.store_enc_sec_head(prefix, hm, (skip_host, skip_protocol, hash_seed, flags, dyn_gen, sig, shape_sig), wire, wmeta, (kind_tag, meta))
-                }
-            }
-        }
+        self.maybe_cache_entries(headers, flags, wire, wmeta, Some((kind_tag, meta)));
     }
 
     #[inline(always)]
@@ -2310,9 +2281,14 @@ impl HpackEncoder {
     }
 
     #[inline]
-    fn emit_varied(ec: &EncCache, sec: &EncSecSlot, pre_len: usize, suf_start: usize, wlen: usize, out: &mut Vec<u8>, mid: impl FnOnce(&mut Vec<u8>)) {
-        push_slot_wire_fast(ec, sec, pre_len, out);
-        mid(out);
+    fn emit_varied_lit_or_idx(ec: &EncCache, sec: &EncSecSlot, (woff, val_start, suf_start, wlen): (usize, usize, usize, usize), indexed: Option<usize>, lv: &[u8], use_huffman: bool, out: &mut Vec<u8>) {
+        if let Some(didx) = indexed {
+            push_slot_wire_fast(ec, sec, woff, out);
+            let _ = emit_indexed(didx, out);
+        } else {
+            push_slot_wire_fast(ec, sec, val_start, out);
+            encode_string_prefixed_vec(lv, 7, 0x80, 0x00, use_huffman, out);
+        }
         if suf_start < wlen {
             out.extend_from_slice(&ec.slot_wire(sec)[suf_start..wlen]);
         }
@@ -2323,32 +2299,16 @@ impl HpackEncoder {
         let Some((indexed, dyn_fp, path_fp)) = self.resolve_varied_dyn(is_path, nh, val_mask, (lk, lv)) else { return false };
         self.commit_miss_fps(dyn_fp, path_fp);
         let Some(ec) = self.enc_cache.as_deref() else { return false };
-        let sec = ec.mru();
-        if let Some(didx) = indexed {
-            Self::emit_varied(ec, sec, woff, suf_start, wlen, out, |o| {
-                let _ = emit_indexed(didx, o);
-            });
-        } else {
-            let huff = self.use_huffman;
-            Self::emit_varied(ec, sec, val_start, suf_start, wlen, out, |o| {
-                encode_string_prefixed_vec(lv, 7, 0x80, 0x00, huff, o);
-            });
-        }
+        Self::emit_varied_lit_or_idx(ec, ec.mru(), (woff, val_start, suf_start, wlen), indexed, lv, self.use_huffman, out);
         true
     }
 
     #[cold]
     #[inline(never)]
     fn emit_varied_lit_mid(&self, val_start: usize, suf_start: usize, wlen: usize, lv: &[u8], out: &mut Vec<u8>) -> bool {
-        if let Some(ec) = self.enc_cache.as_deref() {
-            let huff = self.use_huffman;
-            let sec = ec.mru();
-            Self::emit_varied(ec, sec, val_start, suf_start, wlen, out, |o| {
-                encode_string_prefixed_vec(lv, 7, 0x80, 0x00, huff, o);
-            });
-            return true;
-        }
-        false
+        let Some(ec) = self.enc_cache.as_deref() else { return false };
+        Self::emit_varied_lit_or_idx(ec, ec.mru(), (0, val_start, suf_start, wlen), None, lv, self.use_huffman, out);
+        true
     }
 
     #[inline(always)]
@@ -2677,7 +2637,8 @@ impl HpackEncoder {
             if !log.is_no_mutation() {
                 s.commit_tx_log(&log);
             } else if staged.is_inline() && s.pending_min_size.is_none() && s.fast_flags <= 2 && headers.len().wrapping_sub(1) < ENC_SEC_HDR_MAX {
-                s.maybe_cache_head(&[], headers, (false, false), bytes, &wmeta, (0, H2OutboundMeta::EMPTY));
+                let flags = s.fast_flags;
+                s.maybe_cache_entries(OutboundHeaders::Head { prefix: &[], headers, skip_host: false, skip_protocol: false }, flags, bytes, &wmeta, None);
             }
             Ok(())
         })
