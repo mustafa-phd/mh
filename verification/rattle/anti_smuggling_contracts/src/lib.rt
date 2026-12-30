@@ -7,6 +7,8 @@
 
 #![targets("x86_64-linux")]
 
+ghost { from native.List use get_elem? as item_at };
+
 /// Rejects any HTTP/1.x message carrying both `Content-Length` and `Transfer-Encoding`
 /// (RFC 9112 §6.3), matching `FramingState::finish_framing`.
 #[total]
@@ -23,6 +25,7 @@ pub fn validate_te_final_chunked(is_http11: bool, has_te: bool, te_chunked: bool
     ensures { is_http11 ≡ false → has_te ≡ true → result ≡ false }
     ensures { has_te ≡ true → te_chunked ≡ false → result ≡ false }
     ensures { has_te ≡ false → result ≡ true }
+    ensures { is_http11 ≡ true → has_te ≡ true → te_chunked ≡ true → result ≡ true }
 {
     if !has_te {
         true
@@ -35,10 +38,13 @@ pub fn validate_te_final_chunked(is_http11: bool, has_te: bool, te_chunked: bool
 /// `1xx` and `204` reject both CL and TE; `304` rejects TE and allows CL as metadata.
 #[total]
 pub fn validate_response_status_body(status: u16, has_cl: bool, has_te: bool) -> bool
-    requires { 100 ≤ status × status ≤ 599 }
+    requires { 100 ≤ status }
+    requires { status ≤ 599 }
     ensures { ((status < 200) ⊎ (status ≡ 204)) → ((has_cl ≡ true) ⊎ (has_te ≡ true)) → result ≡ false }
+    ensures { ((status < 200) ⊎ (status ≡ 204)) → has_cl ≡ false → has_te ≡ false → result ≡ true }
     ensures { status ≡ 304 → has_te ≡ true → result ≡ false }
     ensures { status ≡ 304 → has_te ≡ false → result ≡ true }
+    ensures { 200 ≤ status → status ≢ 204 → status ≢ 304 → result ≡ true }
 {
     if status < 200 || status == 204 {
         !(has_cl || has_te)
@@ -64,12 +70,14 @@ pub fn validate_request_host_count(is_http11: bool, host_count: u8) -> bool
 }
 
 /// Validates a `Transfer-Encoding` comma-separated token count summary matching
-/// `marbhttp-header-secure/src/lib.rs::_internal::te_list_line`.
+/// `marbhttp-header-secure/src/lib.rs::te_list_line`.
 #[total]
 pub fn validate_te_list_summary(all_valid_tokens: bool, chunked_count: u8, last_is_chunked: bool) -> bool
     ensures { all_valid_tokens ≡ false → result ≡ false }
     ensures { chunked_count > 1 → result ≡ false }
     ensures { chunked_count ≡ 1 → last_is_chunked ≡ false → result ≡ false }
+    ensures { all_valid_tokens ≡ true → chunked_count ≡ 0 → result ≡ true }
+    ensures { all_valid_tokens ≡ true → chunked_count ≡ 1 → last_is_chunked ≡ true → result ≡ true }
 {
     if !all_valid_tokens {
         false
@@ -97,7 +105,40 @@ pub fn should_keep_alive(
     ensures { is_connect_2xx ≡ true → result ≡ false }
     ensures { is_close_delimited ≡ true → result ≡ false }
     ensures { is_http11 ≡ false → conn_keep_alive ≡ false → result ≡ false }
+    ensures {
+        is_101 ≡ false → is_connect_2xx ≡ false → conn_close ≡ false → is_close_delimited ≡ false
+        → is_http11 ≡ true → result ≡ true
+    }
+    ensures {
+        is_101 ≡ false → is_connect_2xx ≡ false → conn_close ≡ false → is_close_delimited ≡ false
+        → is_http11 ≡ false → conn_keep_alive ≡ true → result ≡ true
+    }
 {
     let persists = if is_http11 { !conn_close } else { !conn_close && conn_keep_alive };
     !is_101 && !is_connect_2xx && persists && !is_close_delimited
+}
+
+/// Scans a raw header-value slice for bare CR (`0x0d`), bare LF (`0x0a`), or NUL (`0x00`),
+/// rejecting any control injection byte matching `marbhttp-header-secure/src/validate.rs`.
+#[total]
+pub fn scan_header_value_no_crlf_nul(buf: &[u8]) -> Option<usize>
+    ensures found {
+        (idx : ℕ) → result ≡ Some idx
+        → (idx < length buf.now)
+          × ((item_at buf.now idx ≡ Some 0) ⊎ ((item_at buf.now idx ≡ Some 10) ⊎ (item_at buf.now idx ≡ Some 13)))
+    }
+    ensures clean {
+        result ≡ None → (j : ℕ) → j < length buf.now
+        → (item_at buf.now j ≢ Some 0) × (item_at buf.now j ≢ Some 10) × (item_at buf.now j ≢ Some 13)
+    }
+{
+    let mut i = 0;
+    while i < buf.len() {
+        let b = buf[i];
+        if b == 0 || b == 10 || b == 13 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }

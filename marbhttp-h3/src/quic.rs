@@ -495,10 +495,19 @@ fn encode_connection_close_dyn(frame: &ConnectionCloseFrame<'_>, out: &mut dyn B
 pub fn encode_connection_close<S: ByteSink + ?Sized>(frame: &ConnectionCloseFrame<'_>, out: &mut S) -> Result<usize, H3Error> {
     encode_connection_close_dyn(frame, &mut as_dyn_sink(out))
 }
+#[doc = "RFC 8470 §5.1 `Early-Data: 1` HTTP header indicating a request was received in 0-RTT early data."]
+pub const EARLY_DATA_HEADER: (&[u8], &[u8]) = (b"early-data", b"1");
+#[doc = "RFC 8470 §5.2 HTTP `425 Too Early` status code."]
+pub const STATUS_TOO_EARLY: u16 = 425;
 #[doc = "Returns `true` if `method` is an RFC 9110 §9.2.1 safe HTTP method permitted on `0-RTT`."]
 #[inline]
 pub fn is_safe_zero_rtt_method(method: &[u8]) -> bool {
     matches!(method, b"GET" | b"HEAD" | b"OPTIONS" | b"TRACE")
+}
+#[doc = "Returns `true` if `headers` contains an RFC 8470 §5.1 `Early-Data: 1` header field."]
+#[inline]
+pub fn has_early_data_header<'a>(headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>) -> bool {
+    headers.into_iter().any(|(n, v)| n.eq_ignore_ascii_case(EARLY_DATA_HEADER.0) && v.trim_ascii() == EARLY_DATA_HEADER.1)
 }
 #[doc = "RFC 9000 / RFC 9001 QUIC encryption-level and anti-amplification lifecycle state machine."]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -684,6 +693,18 @@ impl QuicLifecycle {
     #[inline]
     pub fn check_method_allowed(&self, method: &[u8]) -> Result<(), H3Error> {
         self.check_method_allowed_at_level(self.app_data_level().unwrap_or(self.level), method)
+    }
+    #[doc = "Returns `true` if a request received at `level` (or carrying RFC 8470 `Early-Data: 1` when `has_early_data` is `true`) should be rejected with HTTP `425 Too Early` under the active [`ZeroRttPolicy`]."]
+    #[inline]
+    pub fn should_reject_too_early(&self, level: EncryptionLevel, method: &[u8], has_early_data: bool) -> bool {
+        if level != EncryptionLevel::ZeroRtt && !has_early_data {
+            return false;
+        }
+        match self.zero_rtt_policy {
+            ZeroRttPolicy::AllowAll => false,
+            ZeroRttPolicy::Disabled => true,
+            ZeroRttPolicy::RejectNonIdempotent => !is_safe_zero_rtt_method(method),
+        }
     }
     #[doc = "Records `len` bytes received from an unvalidated peer to credit the 3x anti-amplification budget."]
     #[inline]

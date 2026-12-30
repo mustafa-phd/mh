@@ -1,0 +1,207 @@
+-- CookieJar (RFC 6265bis), Binary HTTP (RFC 9292), and DynamicArena / FieldBlock Invariants
+--
+-- Stage 1 formal model only (does not by itself claim Rust or Rattle code parity;
+-- Stage 2 must compile and verify the corresponding .rt implementations).
+--
+-- Rust module mapping:
+--   - marbhttp-header-secure/src/cookie.rs:
+--       * CookieJar (Secure, __Secure- / __Host- prefix rules, SameSite, domain/total caps)
+--   - marbhttp-header-secure/src/binary_http.rs:
+--       * Binary HTTP RFC 9292 framing indicators (0/1 known-length, 2/3 indeterminate-length),
+--         QUIC varint section lengths, zero-padding validation, informational 1xx handling
+--   - marbhttp-header-secure/src/arena.rs:
+--       * FieldBlock / InlineSlab inline-to-heap spill invariants & provenance masks
+--       * DynamicArena ring-buffer capacity and compaction invariants
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+
+infix 4 ◌≡◌
+abbrev pub ◌≡◌ {ℓ} : {A : Type ℓ} → A → A → Type ℓ
+◌≡◌ {A = A} a b = (i : 𝕀) → A [ i = 0 ↦ a | i = 1 ↦ b ]
+
+abbrev pub refl {ℓ} : {A : Type ℓ} {a : A} → a ≡ a
+refl {a = a} = λ _. a
+
+pub data Bool : Type 0 where
+  false true : Bool
+
+abbrev pub not : Bool → Bool
+not true = false
+not false = true
+
+infixl 35 ◌&&◌
+abbrev pub ◌&&◌ : Bool → Bool → Bool
+true && b = b
+false && b = false
+
+infixl 30 ◌||◌
+abbrev pub ◌||◌ : Bool → Bool → Bool
+true || b = true
+false || b = b
+
+abbrev pub cond {ℓ} : {A : Type ℓ} → Bool → A → A → A
+cond true x y = x
+cond false x y = y
+
+-- ---------------------------------------------------------------------------
+-- 1. CookieJar Security & Capacity Invariants (`marbhttp-header-secure/src/cookie.rs`)
+-- ---------------------------------------------------------------------------
+
+pub data SameSite : Type 0 where
+  ssStrict : SameSite
+  ssLax : SameSite
+  ssNone : SameSite
+
+pub data CookiePrefix : Type 0 where
+  pfxNone : CookiePrefix
+  pfxSecure : CookiePrefix   -- `__Secure-`
+  pfxHost : CookiePrefix     -- `__Host-`
+
+-- Models RFC 6265bis §4.1.3.1 & §4.1.3.2 cookie prefix admission rules:
+--   - `__Secure-` requires `is_secure_origin && attr_secure`.
+--   - `__Host-` requires `is_secure_origin && attr_secure && no_domain_attr && path_is_root`.
+abbrev pub cookie_prefix_valid :
+    CookiePrefix → Bool → Bool → Bool → Bool → Bool
+cookie_prefix_valid pfxNone _ _ _ _ = true
+cookie_prefix_valid pfxSecure is_https attr_secure _ _ = is_https && attr_secure
+cookie_prefix_valid pfxHost is_https attr_secure no_domain path_root =
+  is_https && attr_secure && no_domain && path_root
+
+-- Models CookieJar outbound send filter:
+--   - `attr_secure` cookies are never sent over insecure (`is_https = false`) connections.
+--   - `SameSite::Strict` is never sent on cross-site requests.
+--   - `SameSite::Lax` is sent on cross-site requests only for safe top-level navigations.
+--   - `SameSite::None` requires `attr_secure` to be sent cross-site.
+abbrev pub cookie_may_send :
+    Bool → Bool → Bool → Bool → SameSite → Bool
+cookie_may_send attr_secure is_https is_same_site is_safe_top_nav ss =
+  (not attr_secure || is_https) &&
+  elim ss [
+    ssStrict ↦ is_same_site
+  | ssLax ↦ is_same_site || is_safe_top_nav
+  | ssNone ↦ is_same_site || attr_secure
+  ]
+
+-- Theorem 1 (`marbhttp-header-secure/src/cookie.rs::CookieJar`):
+-- A `Secure` cookie is never sent over an insecure (`http://`) transport.
+pub secure_cookie_never_sent_over_http :
+    (same_site safe_nav : Bool) (ss : SameSite)
+    → cookie_may_send true false same_site safe_nav ss ≡ false
+secure_cookie_never_sent_over_http same_site safe_nav ss = refl
+
+-- Theorem 2 (`marbhttp-header-secure/src/cookie.rs::CookieJar`):
+-- A `__Host-` cookie is rejected if `Secure` is absent, if a `Domain` attribute is set,
+-- or if `Path` is not `"/"`.
+pub host_prefix_requires_all_guards :
+    (is_https attr_secure no_domain path_root : Bool)
+    → (cookie_prefix_valid pfxHost false attr_secure no_domain path_root ≡ false)
+      × (cookie_prefix_valid pfxHost true false no_domain path_root ≡ false)
+      × (cookie_prefix_valid pfxHost true true false path_root ≡ false)
+      × (cookie_prefix_valid pfxHost true true true false ≡ false)
+host_prefix_requires_all_guards is_https attr_secure no_domain path_root =
+  (refl, refl, refl, refl)
+
+-- Theorem 3 (`marbhttp-header-secure/src/cookie.rs::CookieJar`):
+-- `SameSite=Strict` cookies are never sent on cross-site requests (`is_same_site = false`).
+pub samesite_strict_blocks_cross_site :
+    (attr_secure is_https safe_nav : Bool)
+    → cookie_may_send attr_secure is_https false safe_nav ssStrict ≡ false
+samesite_strict_blocks_cross_site true true safe_nav = refl
+samesite_strict_blocks_cross_site true false safe_nav = refl
+samesite_strict_blocks_cross_site false true safe_nav = refl
+samesite_strict_blocks_cross_site false false safe_nav = refl
+
+-- Theorem 4 (`marbhttp-header-secure/src/cookie.rs::CookieJar` capacity cap):
+-- Enforcing per-domain cap `domain_count <= max_per_domain` and global jar cap
+-- `total_count <= max_total` (evicting one entry when at cap) preserves both bounds.
+pub cookie_jar_capacity_preserved :
+    (cur cap : ℕ)
+    → 0 < cap
+    → cur ≤ cap
+    → (cur < cap → suc cur ≤ cap) × (cur ≡ cap → cur ≤ cap)
+cookie_jar_capacity_preserved cur cap hpos hle = (λ hlt. omega, λ heq. omega)
+
+-- ---------------------------------------------------------------------------
+-- 2. Binary HTTP (RFC 9292) Framing & Padding Invariants
+-- ---------------------------------------------------------------------------
+
+-- RFC 9292 §3.1 Framing Indicators:
+--   0 = Known-Length Request
+--   1 = Known-Length Response
+--   2 = Indeterminate-Length Request
+--   3 = Indeterminate-Length Response
+--   >= 4 = Invalid / unsupported framing indicator
+pub data BhttpKind : Type 0 where
+  bhKnownReq : BhttpKind
+  bhKnownResp : BhttpKind
+  bhIndetReq : BhttpKind
+  bhIndetResp : BhttpKind
+  bhInvalid : BhttpKind
+
+abbrev pub decode_bhttp_indicator : ℕ → BhttpKind
+decode_bhttp_indicator zero = bhKnownReq
+decode_bhttp_indicator (suc zero) = bhKnownResp
+decode_bhttp_indicator (suc (suc zero)) = bhIndetReq
+decode_bhttp_indicator (suc (suc (suc zero))) = bhIndetResp
+decode_bhttp_indicator (suc (suc (suc (suc _)))) = bhInvalid
+
+-- Theorem 5 (`marbhttp-header-secure/src/binary_http.rs`):
+-- Any Binary HTTP framing indicator `>= 4` is unconditionally rejected as `bhInvalid`.
+pub bhttp_indicator_ge_4_invalid :
+    (k : ℕ) → decode_bhttp_indicator (4 + k) ≡ bhInvalid
+bhttp_indicator_ge_4_invalid k =
+  let e : 4 + k ≡ suc (suc (suc (suc k))) = omega in
+  rw e refl
+
+-- Theorem 6 (`marbhttp-header-secure/src/binary_http.rs` section slice bounds):
+-- Reading a Known-Length section of length `sec_len` at offset `pos` when `pos + sec_len <= total`
+-- keeps the slice `[pos, pos + sec_len)` in bounds and advances the cursor monotonically.
+pub bhttp_section_bounds_safe :
+    (pos sec_len total : ℕ)
+    → pos ≤ total
+    → sec_len ≤ total - pos
+    → (pos + sec_len ≤ total) × (pos ≤ pos + sec_len)
+bhttp_section_bounds_safe pos sec_len total hpos hsec = (omega, omega)
+
+-- Theorem 7 (`marbhttp-header-secure/src/binary_http.rs` informational 1xx status):
+-- RFC 9292 §3.6 informational responses have `100 <= status <= 199`; final responses have
+-- `200 <= status <= 599`. These ranges are strictly disjoint.
+pub bhttp_info_vs_final_status_disjoint :
+    (status : ℕ)
+    → 100 ≤ status → status ≤ 199
+    → (200 ≤ status → ⊥)
+bhttp_info_vs_final_status_disjoint status hlo hhi hfin = absurd omega
+
+-- ---------------------------------------------------------------------------
+-- 3. `FieldBlock` / `InlineSlab` & `DynamicArena` Invariants (`arena.rs`)
+-- ---------------------------------------------------------------------------
+
+-- Models `FieldBlock` inline-to-heap spill transition in `marbhttp-header-secure/src/arena.rs`:
+-- Inline buffer holds up to `inline_cap` bytes; appending `extra` bytes either stays inline
+-- (`len + extra <= inline_cap`) or spills to heap with capacity `>= len + extra`.
+pub record FieldBlockState : Type 0 where
+  is_spilled : Bool
+  buf_len : ℕ
+  buf_cap : ℕ
+  hdr_count : ℕ
+  hdr_cap : ℕ
+  buf_bounded : buf_len ≤ buf_cap
+  hdr_bounded : hdr_count ≤ hdr_cap
+
+-- Theorem 8 (`marbhttp-header-secure/src/arena.rs::FieldBlock::append_bytes`):
+-- Appending `extra` bytes when `buf_len + extra <= buf_cap` preserves `buf_len' <= buf_cap`
+-- and yields a valid span `[buf_len, buf_len + extra)` within the backing buffer.
+pub field_block_append_in_bounds :
+    (st : FieldBlockState) (extra : ℕ)
+    → extra ≤ st.buf_cap - st.buf_len
+    → (st.buf_len + extra ≤ st.buf_cap) × (st.buf_len ≤ st.buf_len + extra)
+field_block_append_in_bounds st extra hex = (omega st.buf_bounded, omega)
+
+-- Theorem 9 (`marbhttp-header-secure/src/arena.rs::FieldBlock::push_span_header`):
+-- Pushing a header when `hdr_count < hdr_cap` preserves `suc hdr_count <= hdr_cap` and
+-- ensures `index = hdr_count` is strictly within the allocated header array.
+pub field_block_push_header_in_bounds :
+    (st : FieldBlockState)
+    → st.hdr_count < st.hdr_cap
+    → (st.hdr_count < st.hdr_cap) × (suc st.hdr_count ≤ st.hdr_cap)
+field_block_push_header_in_bounds st h = (h, omega)

@@ -75,17 +75,12 @@ fn detect_cleartext_slow(buf: &[u8]) -> CleartextProtocol {
 #[inline(always)]
 pub fn detect_cleartext_protocol(buf: &[u8]) -> CleartextProtocol {
     if let Some(head) = buf.first_chunk::<24>() {
-        let mut w4 = [0u8; 4];
-        w4.copy_from_slice(&head[..4]);
-        let w = u32::from_ne_bytes(w4);
+        let w = u32::from_ne_bytes([head[0], head[1], head[2], head[3]]);
+        if w == u32::from_ne_bytes(*b"PRI ") {
+            return if head == CLIENT_PREFACE { CleartextProtocol::H2cPriorKnowledge } else { CleartextProtocol::Invalid };
+        }
         if w == u32::from_ne_bytes(*b"GET ") || w == u32::from_ne_bytes(*b"PUT ") {
             return CleartextProtocol::Http1;
-        }
-        if head == CLIENT_PREFACE {
-            return CleartextProtocol::H2cPriorKnowledge;
-        }
-        if w == u32::from_ne_bytes(*b"PRI ") {
-            return CleartextProtocol::Invalid;
         }
     }
     detect_cleartext_slow(buf)
@@ -222,7 +217,7 @@ pub(crate) fn decode_h2c_settings_state(input: &[u8], max_frame_size: u32, max_s
     Ok(st)
 }
 
-const TCHAR_LOWER: [u8; 256] = {
+static TCHAR_LOWER: [u8; 256] = {
     let mut t = [0u8; 256];
     let mut i = 0usize;
     while i < 256 {
@@ -238,7 +233,7 @@ const TCHAR_LOWER: [u8; 256] = {
     t
 };
 
-#[inline(always)]
+#[inline]
 fn validate_and_lower_token_name(dst: &mut [u8], name: &[u8]) -> Option<bool> {
     if name.is_empty() {
         return None;
@@ -377,6 +372,7 @@ const fn eof_err(truncated: bool) -> H2Error {
 fn parse_connection_slow<'a>(value: &'a [u8], has_u: &mut bool, has_s: &mut bool, hash_seed: u64, extra: &mut Option<alloc::boxed::Box<CaseInsensitiveNameSet<'a>>>) -> Result<(), H2Error> {
     for t in value.split(|&b| b == b',').map(trim_ows).filter(|t| !t.is_empty()) {
         ensure!(_swar::validate_token_name(t).is_some(), H2Error::InvalidH2cUpgrade);
+        ensure!(!t.eq_ignore_ascii_case(b"close"), H2Error::InvalidH2cUpgrade);
         if t.eq_ignore_ascii_case(b"upgrade") {
             *has_u = true;
         } else if t.eq_ignore_ascii_case(b"http2-settings") {
@@ -576,6 +572,7 @@ pub(crate) fn precheck_h2c_upgrade(config: &H2Config, raw: &[u8]) -> Result<H2cP
         (s1, s2, v)
     };
     let (method, raw_target) = (&raw[..sp1], &raw[sp1 + 1..sp2]);
+    ensure!(sp1 <= cfg.max_value, H2Error::HeaderSecurity(SecureError::TooLarge));
     if !matches!(method, b"GET" | b"POST" | b"HEAD" | b"PUT") {
         ensure!(method != b"PRI", H2Error::InvalidH2cUpgrade);
         validate_method(buf, Span { off: 0, len: sp1 as u32 }, cfg)?;
@@ -890,4 +887,66 @@ pub(crate) fn parse_h2c_upgrade_into_scratch<'a>(raw: &'a [u8], config: &H2Confi
         finish_h2c_pseudos_heap(scratch, spilled, (bp, hi, pseudo_bytes), (method, host, path_pre, path_tail), content_length)
     };
     Ok(H2cParsedMeta { head, priority: prio.unwrap_or(StreamPriority::DEFAULT), settings_raw, is_head: method == b"HEAD", consumed: pos })
+}
+
+/// Validates a raw HTTP/1.1 `101 Switching Protocols` server response for a client-side `Upgrade: h2c` handshake (RFC 7540 §3.2 / RFC 9110 §15.2.2), returning the number of bytes consumed through `\r\n\r\n`.
+#[inline(never)]
+pub fn validate_h2c_upgrade_response(raw: &[u8], cfg: &SecureConfig) -> Result<usize, H2Error> {
+    let buf_len = raw.len().min(cfg.max_head).min(u32::MAX as usize);
+    let (buf, truncated) = (&raw[..buf_len], raw.len() > cfg.max_head);
+    let line_end = find_h1_line_crlf(buf)?.ok_or(eof_err(truncated))?;
+    let line = &buf[..line_end];
+    ensure!(line.len() >= 12 && &line[..12] == b"HTTP/1.1 101" && (line.len() == 12 || line[12] == b' '), H2Error::InvalidH2cUpgrade);
+    if line.len() > 13 {
+        ensure!(line[13..].iter().all(|&b| b == b'\t' || (b >= 0x20 && b != 0x7f)), H2Error::HeaderSecurity(SecureError::MalformedHeaderValue));
+    }
+    let (mut pos, mut count, mut has_conn_upgrade, mut has_upgrade_h2c) = (line_end + 2, 0usize, false, false);
+    loop {
+        if pos >= buf.len() {
+            return Err(eof_err(truncated));
+        }
+        if buf[pos] == b'\r' {
+            if pos + 1 >= buf.len() {
+                return Err(eof_err(truncated));
+            }
+            ensure!(buf[pos + 1] == b'\n', H2Error::HeaderSecurity(SecureError::BareLineEnding));
+            pos += 2;
+            break;
+        }
+        ensure!(buf[pos] != b'\n', H2Error::HeaderSecurity(SecureError::BareLineEnding));
+        count += 1;
+        ensure!(count <= cfg.max_headers, H2Error::HeaderSecurity(SecureError::TooLarge));
+        let Some(cur) = _swar::find_colon_swar(buf, pos) else {
+            return Err(malformed_h2c_no_colon_err(buf, pos, truncated));
+        };
+        let name = &buf[pos..cur];
+        ensure!(_swar::validate_token_name(name).is_some(), malformed_h2c_name_err(buf, pos, cur));
+        let (vs, ve, eol, ctrl_free) = scan_h1_header_value_swar(buf, cur)?.ok_or(eof_err(truncated))?;
+        let value = &buf[vs..ve];
+        ensure!(name.len() <= cfg.max_name && value.len() <= cfg.max_value, H2Error::HeaderSecurity(SecureError::TooLarge));
+        ensure!(ctrl_free, H2Error::HeaderSecurity(SecureError::MalformedHeaderValue));
+        match classify_h2c_hdr(name) {
+            H2cHdr::Upgrade => {
+                if value == b"h2c" {
+                    has_upgrade_h2c = true;
+                } else {
+                    parse_upgrade_slow(value, &mut has_upgrade_h2c)?;
+                }
+            }
+            H2cHdr::Conn => {
+                for t in value.split(|&b| b == b',').map(trim_ows).filter(|t| !t.is_empty()) {
+                    ensure!(_swar::validate_token_name(t).is_some(), H2Error::InvalidH2cUpgrade);
+                    ensure!(!t.eq_ignore_ascii_case(b"close"), H2Error::InvalidH2cUpgrade);
+                    if t.eq_ignore_ascii_case(b"upgrade") {
+                        has_conn_upgrade = true;
+                    }
+                }
+            }
+            H2cHdr::ContentLength | H2cHdr::TransferEncoding => return Err(H2Error::InvalidH2cUpgrade),
+            _ => {}
+        }
+        pos = eol + 2;
+    }
+    ensure!(has_conn_upgrade && has_upgrade_h2c, H2Error::InvalidH2cUpgrade);
+    Ok(pos)
 }

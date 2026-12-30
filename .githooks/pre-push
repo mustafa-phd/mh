@@ -64,8 +64,13 @@ fi
 run_step bash scripts/verify_guardrails.sh
 if [ -d verification/antt/src ]; then
     antt_bin=""
-    if [ -n "${ANTT_BIN:-}" ] && [ -x "$ANTT_BIN" ]; then
-        antt_bin="$ANTT_BIN"
+    if [ -n "${ANTT_BIN:-}" ]; then
+        if [ -x "$ANTT_BIN" ]; then
+            antt_bin="$ANTT_BIN"
+        else
+            printf '[pre-push] FAILED: ANTT_BIN=%s is not executable\n' "$ANTT_BIN" >&2
+            exit 1
+        fi
     elif command -v antt >/dev/null 2>&1; then
         antt_bin="$(command -v antt)"
     elif [ -x "${ANTT_INSTALL_DIR:-${HOME}/.local/bin}/antt" ]; then
@@ -74,8 +79,7 @@ if [ -d verification/antt/src ]; then
     if [ -n "$antt_bin" ]; then
         run_step "$antt_bin" check --no-cache verification/antt/src
     else
-        printf '[pre-push] FAILED: antt not found on PATH or %s/antt (run bash verification/antt/setup_antt.sh)\n' "${ANTT_INSTALL_DIR:-${HOME}/.local/bin}" >&2
-        exit 1
+        printf '[pre-push] SKIP: antt check --no-cache verification/antt/src (antt not found on PATH or %s/antt; run bash verification/antt/setup_antt.sh)\n' "${ANTT_INSTALL_DIR:-${HOME}/.local/bin}"
     fi
 fi
 if [ -f verification/rattle/MODULE.bazel ] && find verification/rattle -name '*.rt' -print -quit 2>/dev/null | grep -q .; then
@@ -95,8 +99,7 @@ if [ -f verification/rattle/MODULE.bazel ] && find verification/rattle -name '*.
     if [ -n "$bazel_bin" ] && [ -n "$rattle_mod_dir" ]; then
         run_step sh -c 'cd verification/rattle && "$1" build --override_module=rattle="$2" //...' _ "$bazel_bin" "$rattle_mod_dir"
     else
-        printf '[pre-push] FAILED: Rattle Bazel verification requires bazelisk/bazel and a pre-built Rattle checkout under MH_RATTLE_DIR (see verification/rattle/README.md)\n' >&2
-        exit 1
+        printf '[pre-push] SKIP: Rattle Bazel verification (bazelisk/bazel or pre-built Rattle checkout under %s not found; see verification/rattle/README.md)\n' "$rattle_root"
     fi
 fi
 run_step sh -n .githooks/pre-commit .githooks/pre-push

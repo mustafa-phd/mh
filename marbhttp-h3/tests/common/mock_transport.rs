@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use marbhttp_h3::{H3ErrorCode, QuicTransport};
+use marbhttp_h3::{H3ErrorCode, H3Priority, QuicTransport};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MockErr {
@@ -17,6 +17,7 @@ pub struct MockTransport {
     pub resets: Vec<(u64, H3ErrorCode)>,
     pub stopped: Vec<(u64, H3ErrorCode)>,
     pub closed: Vec<H3ErrorCode>,
+    pub priorities: Vec<(u64, H3Priority)>,
     pub fail_uni: bool,
     pub fail_bidi: bool,
     pub stall_uni: bool,
@@ -186,6 +187,10 @@ impl QuicTransport for MockTransport {
     }
     fn stop_sending(&mut self, id: u64, code: H3ErrorCode) -> Result<(), MockErr> {
         self.stopped.push((id, code));
+        Ok(())
+    }
+    fn set_stream_priority(&mut self, id: u64, priority: H3Priority) -> Result<(), MockErr> {
+        self.priorities.push((id, priority));
         Ok(())
     }
 }

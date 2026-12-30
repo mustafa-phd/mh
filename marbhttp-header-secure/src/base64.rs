@@ -203,6 +203,16 @@ pub fn is_valid_standard_fixed(s: &[u8], expected_len: usize, expected_pad: usiz
 }
 
 #[inline(always)]
+fn bad_csp_b64_only_16(c: &[u8; 16]) -> [u8; 16] {
+    let mut bad = [0u8; 16];
+    for i in 0..16 {
+        let b = c[i];
+        bad[i] = (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'0').saturating_sub(9)).min(b ^ b'+').min(b ^ b'/').min(b ^ b'-').min(b ^ b'_');
+    }
+    bad
+}
+
+#[inline(always)]
 fn bad_csp_b64_16(c: &[u8; 16]) -> ([u8; 16], [u8; 16]) {
     let (mut bad, mut url) = ([0u8; 16], [0u8; 16]);
     for i in 0..16 {
@@ -238,7 +248,14 @@ pub fn is_valid_csp_token(val: &[u8]) -> bool {
     if body.is_empty() || (pad > 0 && !len.is_multiple_of(4)) {
         return false;
     }
-    let has_url = if body.len() >= 16 {
+    let need_url = pad > 0 && !trailing_bits_ok(val, pad);
+    if !need_url {
+        if body.len() >= 16 {
+            return if body.len() <= 32 { !is_nonzero16(or16(bad_csp_b64_only_16(chunk16(body, 0)), bad_csp_b64_only_16(chunk16(body, body.len() - 16)))) } else { scan_all_16(body, bad_csp_b64_only_16) };
+        }
+        return body.iter().all(|&b| (CHAR_FLAGS[b as usize] & CF_SFV_B64) != 0 || b == b'-' || b == b'_');
+    }
+    if body.len() >= 16 {
         if body.len() <= 32 {
             let (b0, u0) = bad_csp_b64_16(chunk16(body, 0));
             let (b1, u1) = bad_csp_b64_16(chunk16(body, body.len() - 16));
@@ -272,11 +289,10 @@ pub fn is_valid_csp_token(val: &[u8]) -> bool {
             }
         }
         url
-    };
-    pad == 0 || has_url || trailing_bits_ok(val, pad)
+    }
 }
 
-static B64URL_ENC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+static B64URL_ENC: [u8; 64] = *b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 static B64URL_DEC: [u8; 128] = {
     let (mut t, mut i) = ([0xFFu8; 128], 0usize);
     while i < 26 {

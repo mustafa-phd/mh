@@ -1,4 +1,9 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
-pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists, with_powers
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some
+from native.Bits use bit_laws, digit_laws
+from native.List use elements, lengths
+
+pub ruleset default_tactic = (auto, with_elements, with_lists, with_powers, bit_laws, digit_laws, elements, lengths, at_bound, has_some)

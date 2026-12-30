@@ -7,12 +7,15 @@
 -- Rust module mapping:
 --   - marbhttp-h2/src/conn/mod.rs:
 --       * StreamState, add_window_i32, BoundedIdSet (local/peer reset grace window)
+--       * effective_max_send_frame_size, effective_local_goaway_last_stream_id, record_local_goaway (Waves 92-94)
 --   - marbhttp-h2/src/lifecycle.rs:
 --       * validate_window_inc, clamp_stream_window_target, compute_bdp_target
 --   - marbhttp-h2/src/conn/inbound.rs & outbound.rs:
---       * RFC 9113 §5.1 stream state transitions & CVE-2023-44487 rapid-reset flood guard
+--       * RFC 9113 §5.1 stream state transitions, PendingReply queued GOAWAY/RST, & CVE-2023-44487 rapid-reset flood guard
 --   - marbhttp-h2/src/sched.rs:
---       * StreamQueues intrusive linked-list membership & length conservation
+--       * StreamQueues intrusive linked-list membership, StreamTable::reclaim_head_prefix (Wave 92)
+--   - marbhttp-h2/src/hpack/decode.rs & encode.rs:
+--       * HpackStreamState streaming CONTINUATION decoder & outbound/inbound template caches (see Http2H3Wave92StateMachines.antt)
 --   - marbhttp-h2/src/h2c.rs:
 --       * detect_cleartext_protocol, decode_http2_settings_into, precheck_h2c_upgrade
 

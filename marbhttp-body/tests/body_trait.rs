@@ -701,3 +701,67 @@ fn with_deferred_trailers_alloc_merges_and_streams() {
     let mut e = Empty::<&[u8]>::new().with_deferred_trailers((), |_, _| {}, |()| None::<Vec<(Vec<u8>, Vec<u8>)>>);
     assert_eq!(e.next_frame().unwrap(), None);
 }
+
+#[test]
+fn range_body_no_std_slicing_and_size_hint() {
+    use marbhttp_body::{IterBody, RangeBody};
+
+    let chunks = [Ok::<_, ()>(BodyFrame::<&[u8], ()>::Data(b"0123")), Ok(BodyFrame::Data(b"4567")), Ok(BodyFrame::Data(b"89ab"))];
+    let mut r = RangeBody::new(IterBody::new(chunks.into_iter()), 2, 6);
+    assert_eq!(r.offset_remaining(), 2);
+    assert_eq!(r.remaining(), 6);
+    let f1 = r.next_frame().unwrap().unwrap();
+    assert_eq!(f1.data_ref().unwrap().as_slice(), b"23");
+    assert_eq!((r.offset_remaining(), r.remaining()), (0, 4));
+    let f2 = r.next_frame().unwrap().unwrap();
+    assert_eq!(f2.data_ref().unwrap().as_slice(), b"4567");
+    assert!(r.is_end_stream());
+    assert_eq!(r.size_hint(), SizeHint::with_exact(0));
+    assert_eq!(r.next_frame().unwrap(), None);
+
+    // Exact SizeHint on Full body + from_inclusive
+    let mut inc = RangeBody::from_inclusive(Full::new(b"abcdefghij".as_slice()), 3, 7).unwrap();
+    assert_eq!(inc.size_hint(), SizeHint::with_exact(5));
+    let chunk = inc.next_frame().unwrap().unwrap();
+    assert_eq!(chunk.data_ref().unwrap().as_slice(), b"defgh");
+    assert_eq!(inc.next_frame().unwrap(), None);
+    assert!(RangeBody::from_inclusive(Full::new(b"abc".as_slice()), 5, 3).is_none());
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn replay_body_bounded_retention_and_overflow_passthrough() {
+    extern crate alloc;
+    use alloc::vec::Vec;
+    use marbhttp_body::{IterBody, ReplayBody};
+
+    // Within cap: streams transparently and allows clone/into replay
+    let chunks = [Ok::<_, ()>(BodyFrame::<&[u8], ()>::Data(b"hello ")), Ok(BodyFrame::Data(b"world"))];
+    let mut rep = ReplayBody::new(IterBody::new(chunks.into_iter()), 16);
+    let mut seen = Vec::new();
+    while let Some(frame) = rep.next_frame().unwrap() {
+        if let BodyFrame::Data(d) = frame {
+            seen.extend_from_slice(d);
+        }
+    }
+    assert_eq!(seen, b"hello world");
+    assert!(rep.is_replayable() && !rep.has_overflowed());
+    assert_eq!(rep.buffered(), b"hello world");
+    let mut cloned = rep.try_clone_replay().unwrap();
+    assert_eq!(cloned.next_frame().unwrap().unwrap().data_ref().unwrap().as_slice(), b"hello world");
+    let mut moved = rep.try_into_replay().unwrap();
+    assert_eq!(moved.next_frame().unwrap().unwrap().data_ref().unwrap().as_slice(), b"hello world");
+
+    // Exceeding cap: clears buffer and continues streaming transparently without error
+    let big = [Ok::<_, ()>(BodyFrame::<&[u8], ()>::Data(b"01234567")), Ok(BodyFrame::Data(b"89abcdef"))];
+    let mut ov = ReplayBody::new(IterBody::new(big.into_iter()), 10);
+    let mut seen2 = Vec::new();
+    while let Some(frame) = ov.next_frame().unwrap() {
+        if let BodyFrame::Data(d) = frame {
+            seen2.extend_from_slice(d);
+        }
+    }
+    assert_eq!(seen2, b"0123456789abcdef");
+    assert!(ov.has_overflowed() && !ov.is_replayable() && ov.buffered().is_empty());
+    assert!(ov.try_clone_replay().is_none() && ov.try_into_replay().is_none());
+}

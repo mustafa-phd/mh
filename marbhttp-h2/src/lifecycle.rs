@@ -34,6 +34,10 @@ pub(crate) struct BdpState {
     pub(crate) ping_in_flight: bool,
     pub(crate) bytes_since_ping: u64,
     pub(crate) last_rtt_us: Option<u64>,
+    pub(crate) srtt_us: Option<u64>,
+    pub(crate) peak_bw_bps: u64,
+    pub(crate) next_probe_us: u64,
+    pub(crate) stable_rounds: u8,
 }
 impl BdpState {
     #[inline]
@@ -53,6 +57,24 @@ impl BdpState {
     #[inline]
     pub(crate) const fn is_in_flight(&self) -> bool {
         self.ping_in_flight
+    }
+    #[inline]
+    pub(crate) fn record_rtt(&mut self, now: Option<u64>, sent: Option<u64>) -> Option<u64> {
+        let rtt = now?.saturating_sub(sent?).max(1);
+        self.last_rtt_us = Some(rtt);
+        self.srtt_us = Some(match self.srtt_us {
+            Some(prev) => (prev.saturating_mul(7).saturating_add(rtt) / 8).max(1),
+            None => rtt,
+        });
+        Some(rtt)
+    }
+    #[inline]
+    pub(crate) fn schedule_next_probe(&mut self, now: Option<u64>, grew: bool) {
+        self.stable_rounds = if grew { 0 } else { self.stable_rounds.saturating_add(1).min(4) };
+        if let Some(now) = now {
+            let base = self.srtt_us.unwrap_or(10_000).max(1_000);
+            self.next_probe_us = now.saturating_add(base.saturating_mul(1u64 << self.stable_rounds));
+        }
     }
 }
 
@@ -168,8 +190,9 @@ impl H2Connection {
         Ok(w)
     }
     pub_getters! {
-        #[inline] is_drained(&self) -> bool => self.local_goaway_last_stream_id != GOAWAY_NONE && (self.local_goaway_last_stream_id - 1) < STREAM_ID_MASK && self.active_stream_count() == 0, "Returns `true` when a final `GOAWAY` has been sent and all active streams have drained.";
+        #[inline] is_drained(&self) -> bool => { let ga = self.effective_local_goaway_encoded(); ga != GOAWAY_NONE && (ga - 1) < STREAM_ID_MASK && self.active_stream_count() == 0 }, "Returns `true` when a final `GOAWAY` has been sent and all active streams have drained.";
         #[inline] last_rtt_us(&self) -> Option<u64> => self.timers().and_then(|t| t.bdp.last_rtt_us), "Returns the most recent PING-RTT sample in microseconds recorded by [`Self::on_bdp_ping_ack`].";
+        #[inline] smoothed_rtt_us(&self) -> Option<u64> => self.timers().and_then(|t| t.bdp.srtt_us), "Returns the EWMA smoothed PING-RTT in microseconds (α = 1/8) recorded by [`Self::on_bdp_ping_ack`].";
         #[inline] stream_recv_window_target(&self, stream_id: u32) -> Option<u32> => { self.streams.get(stream_id)?; Some(self.cold.as_deref().and_then(|c| c.stream_recv_windows.get(stream_id as u64).map(|w| w.target)).unwrap_or(self.active_initial_window_size)) }, "Returns the active receive-window target for `stream_id` (per-stream override if set, otherwise active `SETTINGS_INITIAL_WINDOW_SIZE`), or `None` if not active.";
     }
     #[inline(always)]
@@ -179,7 +202,7 @@ impl H2Connection {
     #[doc = "Returns the earliest active sans-IO timer deadline in microseconds (`SETTINGS ACK`, graceful-shutdown fallback, keep-alive `PING`, or connection rotation), if any."]
     #[inline]
     pub fn next_timeout_us(&self) -> Option<u64> {
-        let (t, no_ga) = (self.timers()?, self.local_goaway_last_stream_id == GOAWAY_NONE);
+        let (t, no_ga) = (self.timers()?, self.effective_local_goaway_encoded() == GOAWAY_NONE);
         [
             t.settings_deadline_us,
             t.graceful_shutdown_deadline_us,
@@ -199,7 +222,7 @@ impl H2Connection {
         let now = self.note_now_us(now_us);
         let (interval, set_idle, idle_us) = (
             self.config.keep_alive_interval_us,
-            self.config.role == H2Role::Server && self.config.max_connection_idle_us > 0 && self.active_stream_count() == 0 && self.local_goaway_last_stream_id == GOAWAY_NONE,
+            self.config.role == H2Role::Server && self.config.max_connection_idle_us > 0 && self.active_stream_count() == 0 && self.effective_local_goaway_encoded() == GOAWAY_NONE,
             self.config.max_connection_idle_us,
         );
         if interval > 0 || set_idle {
@@ -238,7 +261,7 @@ impl H2Connection {
         } else {
             ensure!(self.timers().and_then(|t| t.max_age_grace_deadline_us).is_none_or(|dl| now < dl), H2Error::ConnectionAgeGraceExpired);
         }
-        let no_ga = self.local_goaway_last_stream_id == GOAWAY_NONE;
+        let no_ga = self.effective_local_goaway_encoded() == GOAWAY_NONE;
         let do_shutdown = self.timers().and_then(|t| t.graceful_shutdown_deadline_us).is_some_and(|dl| now >= dl);
         let do_max_age = !do_shutdown && no_ga && self.timers().and_then(|t| t.max_age_deadline_us).is_some_and(|dl| now >= dl);
         let do_idle = !do_shutdown && !do_max_age && no_ga && self.active_stream_count() == 0 && self.timers().and_then(|t| t.idle_deadline_us).is_some_and(|dl| now >= dl);
@@ -302,7 +325,7 @@ impl H2Connection {
     #[inline(never)]
     pub(crate) fn on_streams_empty_cold(&mut self) {
         let (is_drained, set_idle, idle_us) =
-            (self.is_drained(), self.config.role == H2Role::Server && self.config.max_connection_idle_us > 0 && self.local_goaway_last_stream_id == GOAWAY_NONE, self.config.max_connection_idle_us);
+            (self.is_drained(), self.config.role == H2Role::Server && self.config.max_connection_idle_us > 0 && self.effective_local_goaway_encoded() == GOAWAY_NONE, self.config.max_connection_idle_us);
         if let Some(t) = self.timers_mut_existing() {
             if is_drained {
                 t.max_age_grace_deadline_us = None;
@@ -321,7 +344,7 @@ impl H2Connection {
             self.config.max_connection_age_us,
             self.config.max_connection_age_jitter_pct.min(50),
             self.active_stream_count(),
-            self.local_goaway_last_stream_id == GOAWAY_NONE,
+            self.effective_local_goaway_encoded() == GOAWAY_NONE,
             self.streams.hash_seed(),
         );
         let c = self.cold_mut();
@@ -533,10 +556,14 @@ impl H2Connection {
         let now = now_us.map(|ts| self.note_now_us(ts));
         let Some((ping_sent_us, bytes)) = self.timers().and_then(|t| t.bdp.match_ack(opaque_data)) else { return Ok(None) };
         let cap = max_window.clamp(DEFAULT_INITIAL_WINDOW_SIZE, MAX_WINDOW_SIZE);
-        let mut conn_target = compute_bdp_target(bytes, self.config.initial_connection_window_size, cap);
-        let stream_iws = self
-            .config
-            .bdp_auto_tune_stream_window
+        let prev_peak_bw = self.timers().map_or(0, |t| t.bdp.peak_bw_bps);
+        let sample_bw = match (now, ping_sent_us) {
+            (Some(n), Some(s)) => Some(bytes.saturating_mul(1_000_000) / n.saturating_sub(s).max(1)),
+            _ => None,
+        };
+        let bw_allows_growth = sample_bw.is_none_or(|bw| prev_peak_bw == 0 || bw >= prev_peak_bw.saturating_mul(3) / 4);
+        let mut conn_target = bw_allows_growth.then(|| compute_bdp_target(bytes, self.config.initial_connection_window_size, cap)).flatten();
+        let stream_iws = (bw_allows_growth && self.config.bdp_auto_tune_stream_window)
             .then(|| {
                 let b = self.effective_stream_initial_window_size();
                 let safe = clamp_stream_window_target(compute_bdp_target(bytes, b, cap)?, b, self.active_initial_window_size, &self.streams);
@@ -574,9 +601,11 @@ impl H2Connection {
         }
         if let Some(t) = self.timers_mut_existing() {
             t.bdp.ping_in_flight = false;
-            if let (Some(now), Some(sent)) = (now, ping_sent_us) {
-                t.bdp.last_rtt_us = Some(now.saturating_sub(sent).max(1));
+            t.bdp.record_rtt(now, ping_sent_us);
+            if let Some(bw) = sample_bw {
+                t.bdp.peak_bw_bps = t.bdp.peak_bw_bps.max(bw);
             }
+            t.bdp.schedule_next_probe(now, conn_plan.is_some() || stream_iws.is_some());
         }
         Ok(conn_plan.map(|(c, _)| c).or(stream_iws))
     }

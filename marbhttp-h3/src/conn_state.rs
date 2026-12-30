@@ -806,6 +806,77 @@ impl BidiStreamEntry {
         self.out_state.is_none() && self.in_state.is_none() && self.out_queue.is_none()
     }
 }
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StalledList(Vec<u64>);
+impl StalledList {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self(Vec::new())
+    }
+    #[cfg(any(feature = "tokio-quiche", feature = "quinn-proto"))]
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+    #[inline]
+    pub(crate) fn remove_at<M>(&mut self, pos: u32, map: &mut M, get: fn(&mut M, u64) -> Option<&mut PendingOutEntry>) {
+        let idx = pos as usize;
+        if idx < self.0.len() {
+            self.0.swap_remove(idx);
+            if let Some(&moved_sid) = self.0.get(idx)
+                && let Some(e) = get(map, moved_sid)
+            {
+                e.stalled_pos = pos;
+            }
+        }
+    }
+    #[inline]
+    pub(crate) fn mark_stalled(&mut self, sid: u64, sched: Option<&mut H3PriorityScheduler>, entry: Option<&mut PendingOutEntry>) {
+        if let Some(s) = sched {
+            s.on_stream_blocked(sid);
+        }
+        if let Some(e) = entry
+            && e.stalled_pos == NOT_STALLED
+            && let Ok(pos) = u32::try_from(self.0.len())
+            && pos < NOT_STALLED
+        {
+            e.stalled_pos = pos;
+            self.0.push(sid);
+        }
+    }
+    #[inline]
+    pub(crate) fn mark_writable<M>(&mut self, sid: u64, sched: Option<&mut H3PriorityScheduler>, map: &mut M, get: fn(&mut M, u64) -> Option<&mut PendingOutEntry>) {
+        let pos = if let Some(e) = get(map, sid)
+            && e.stalled_pos != NOT_STALLED
+        {
+            let p = e.stalled_pos;
+            e.stalled_pos = NOT_STALLED;
+            Some(p)
+        } else {
+            None
+        };
+        if let Some(p) = pos {
+            self.remove_at(p, map, get);
+            if let Some(s) = sched {
+                s.on_stream_writable(sid);
+            }
+        }
+    }
+    #[inline]
+    pub(crate) fn requeue_all<M>(&mut self, sched: Option<&mut H3PriorityScheduler>, map: &mut M, get: fn(&mut M, u64) -> Option<&mut PendingOutEntry>) {
+        if let Some(s) = sched {
+            for &sid in &self.0 {
+                if let Some(e) = get(map, sid)
+                    && e.stalled_pos != NOT_STALLED
+                {
+                    e.stalled_pos = NOT_STALLED;
+                    s.on_stream_writable(sid);
+                }
+            }
+        }
+        self.0.clear();
+    }
+}
 #[derive(Clone, Debug)]
 pub(crate) struct TransportBidiState {
     streams: IntMap<BidiStreamEntry>,
@@ -819,7 +890,7 @@ pub(crate) struct TransportBidiState {
     out_queue_count: usize,
     out_bytes: usize,
     sched: Option<Box<H3PriorityScheduler>>,
-    stalled_buf: Vec<u64>,
+    stalled_buf: StalledList,
 }
 impl TransportBidiState {
     #[cold]
@@ -837,7 +908,7 @@ impl TransportBidiState {
             out_queue_count: 0,
             out_bytes: 0,
             sched: None,
-            stalled_buf: Vec::new(),
+            stalled_buf: StalledList::new(),
         })
     }
     #[cold]
@@ -1040,16 +1111,12 @@ impl TransportBidiState {
         self.streams.get_mut(sid).and_then(|e| e.in_state.as_mut())
     }
     #[inline]
+    fn get_out_entry(streams: &mut IntMap<BidiStreamEntry>, sid: u64) -> Option<&mut PendingOutEntry> {
+        streams.get_mut(sid).and_then(|e| e.out_queue.as_mut())
+    }
+    #[inline]
     fn remove_stalled_at(&mut self, pos: u32) {
-        let idx = pos as usize;
-        if idx < self.stalled_buf.len() {
-            self.stalled_buf.swap_remove(idx);
-            if let Some(&moved_sid) = self.stalled_buf.get(idx)
-                && let Some(e) = self.streams.get_mut(moved_sid).and_then(|e| e.out_queue.as_mut())
-            {
-                e.stalled_pos = pos;
-            }
-        }
+        self.stalled_buf.remove_at(pos, &mut self.streams, Self::get_out_entry);
     }
     #[inline]
     pub(crate) fn insert_and_enqueue_out(&mut self, sid: u64, entry: PendingOutEntry, prio: H3Priority) {
@@ -1148,49 +1215,15 @@ impl TransportBidiState {
     }
     #[inline]
     pub(crate) fn mark_stalled(&mut self, sid: u64) {
-        if let Some(s) = self.sched.as_deref_mut() {
-            s.on_stream_blocked(sid);
-        }
-        if let Some(e) = self.streams.get_mut(sid).and_then(|e| e.out_queue.as_mut())
-            && e.stalled_pos == NOT_STALLED
-            && let Ok(pos) = u32::try_from(self.stalled_buf.len())
-            && pos < NOT_STALLED
-        {
-            e.stalled_pos = pos;
-            self.stalled_buf.push(sid);
-        }
+        self.stalled_buf.mark_stalled(sid, self.sched.as_deref_mut(), self.streams.get_mut(sid).and_then(|e| e.out_queue.as_mut()));
     }
     #[inline]
     pub(crate) fn mark_writable(&mut self, sid: u64) {
-        let pos = if let Some(e) = self.streams.get_mut(sid).and_then(|e| e.out_queue.as_mut())
-            && e.stalled_pos != NOT_STALLED
-        {
-            let p = e.stalled_pos;
-            e.stalled_pos = NOT_STALLED;
-            Some(p)
-        } else {
-            None
-        };
-        if let Some(p) = pos {
-            self.remove_stalled_at(p);
-            if let Some(s) = self.sched.as_deref_mut() {
-                s.on_stream_writable(sid);
-            }
-        }
+        self.stalled_buf.mark_writable(sid, self.sched.as_deref_mut(), &mut self.streams, Self::get_out_entry);
     }
     #[inline]
     pub(crate) fn requeue_all_stalled(&mut self) {
-        if let Some(s) = self.sched.as_deref_mut() {
-            for &sid in &self.stalled_buf {
-                if let Some(e) = self.streams.get_mut(sid).and_then(|e| e.out_queue.as_mut())
-                    && e.stalled_pos != NOT_STALLED
-                {
-                    e.stalled_pos = NOT_STALLED;
-                    s.on_stream_writable(sid);
-                }
-            }
-        }
-        self.stalled_buf.clear();
+        self.stalled_buf.requeue_all(self.sched.as_deref_mut(), &mut self.streams, Self::get_out_entry);
     }
     #[cfg(any(feature = "tokio-quiche", feature = "quinn-proto"))]
     pub(crate) fn clear(&mut self) {
@@ -1338,7 +1371,7 @@ impl StreamRegistry {
     #[inline(always)]
     const fn slot_idx_mul(id: u64, mul: u64, seed: u64) -> usize {
         let x = id >> 2;
-        (((x ^ (x >> 6) ^ (x >> 12)).wrapping_mul(mul) ^ seed) as usize) & (FAST_STREAMS - 1)
+        (((x ^ seed).wrapping_mul(mul)) >> (64 - 6)) as usize
     }
     #[inline(always)]
     fn find_slot(&self, id: u64) -> Option<usize> {
@@ -1593,9 +1626,12 @@ impl StreamRegistry {
     fn try_insert_new_inline<F: FnOnce() -> Result<RequestStreamState, H3Error>>(&mut self, id: u64, max_concurrent: usize, make_state: F) -> Option<Result<(), H3Error>> {
         if (self.slow_flags & !SLOW_DISPLACED) == 0 {
             if let Some(fast) = self.fast.as_deref_mut() {
+                if max_concurrent < FAST_STREAMS && (self.active_count as usize) >= max_concurrent {
+                    return None;
+                }
                 let base = Self::slot_idx_mul(id, fast.slot_mul, self.hash_seed);
                 let bit = 1u64 << base;
-                if (self.active_mask & bit) == 0 {
+                let target = if (self.active_mask & bit) == 0 {
                     if (self.slow_flags & SLOW_DISPLACED) != 0 && (self.active_mask & 0x0eu64.rotate_left(base as u32)) != 0 {
                         for d in 1..PROBE_LEN {
                             let i = (base + d) & (FAST_STREAMS - 1);
@@ -1604,18 +1640,39 @@ impl StreamRegistry {
                             }
                         }
                     }
-                    if max_concurrent < FAST_STREAMS && (self.active_count as usize) >= max_concurrent {
+                    base
+                } else {
+                    if fast.slots[base].0 == id {
                         return None;
                     }
-                    let state = match make_state() {
-                        Ok(s) => s,
-                        Err(e) => return Some(Err(e)),
-                    };
-                    fast.slots[base] = (id, state);
-                    self.active_mask |= bit;
-                    self.active_count += 1;
-                    return Some(Ok(()));
+                    let mut free = usize::MAX;
+                    for d in 1..PROBE_LEN {
+                        let i = (base + d) & (FAST_STREAMS - 1);
+                        if (self.active_mask & (1u64 << i)) == 0 {
+                            if free == usize::MAX {
+                                free = i;
+                            }
+                        } else if fast.slots[i].0 == id {
+                            return None;
+                        }
+                    }
+                    if free == usize::MAX {
+                        return None;
+                    }
+                    free
+                };
+                let state = match make_state() {
+                    Ok(s) => s,
+                    Err(e) => return Some(Err(e)),
+                };
+                fast.slots[target] = (id, state);
+                self.active_mask |= 1u64 << target;
+                self.active_count += 1;
+                if target != base {
+                    self.displaced_count += 1;
+                    self.slow_flags |= SLOW_DISPLACED;
                 }
+                return Some(Ok(()));
             } else if self.active_count == 0 {
                 let state = match make_state() {
                     Ok(s) => s,
@@ -1638,24 +1695,46 @@ impl StreamRegistry {
                 self.active_count = 1;
                 return Some(());
             }
-            if let Some(fast) = self.fast.as_deref_mut() {
+            if let Some(fast) = self.fast.as_deref_mut()
+                && (max_concurrent >= FAST_STREAMS || (self.active_count as usize) < max_concurrent)
+            {
                 let base = Self::slot_idx_mul(id, fast.slot_mul, self.hash_seed);
                 let bit = 1u64 << base;
-                if (self.active_mask & bit) == 0 && (max_concurrent >= FAST_STREAMS || (self.active_count as usize) < max_concurrent) {
+                let target = if (self.active_mask & bit) == 0 {
                     if (self.slow_flags & SLOW_DISPLACED) != 0 && (self.active_mask & 0x0eu64.rotate_left(base as u32)) != 0 {
                         for d in 1..PROBE_LEN {
                             let i = (base + d) & (FAST_STREAMS - 1);
                             if (self.active_mask & (1u64 << i)) != 0 && fast.slots[i].0 == id {
-                                return match self.try_insert_new_slow(id, max_concurrent, expected_body, max_body) {
-                                    Some(Ok(())) => Some(()),
-                                    _ => None,
-                                };
+                                return None;
                             }
                         }
                     }
-                    fast.slots[base] = (id, RequestStreamState::from_prechecked(expected_body, max_body));
-                    self.active_mask |= bit;
+                    base
+                } else {
+                    if fast.slots[base].0 == id {
+                        return None;
+                    }
+                    let mut free = usize::MAX;
+                    for d in 1..PROBE_LEN {
+                        let i = (base + d) & (FAST_STREAMS - 1);
+                        if (self.active_mask & (1u64 << i)) == 0 {
+                            if free == usize::MAX {
+                                free = i;
+                            }
+                        } else if fast.slots[i].0 == id {
+                            return None;
+                        }
+                    }
+                    free
+                };
+                if target != usize::MAX {
+                    fast.slots[target] = (id, RequestStreamState::from_prechecked(expected_body, max_body));
+                    self.active_mask |= 1u64 << target;
                     self.active_count += 1;
+                    if target != base {
+                        self.displaced_count += 1;
+                        self.slow_flags |= SLOW_DISPLACED;
+                    }
                     return Some(());
                 }
             }

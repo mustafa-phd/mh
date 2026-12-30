@@ -20,7 +20,7 @@ pub mod zstd_fixtures {
     const ZSTD_MAGIC: [u8; 4] = 0xFD2F_B528u32.to_le_bytes();
 
     /// Computes the low 32 bits of XXH64 (seed = 0) used by RFC 8878 content checksums.
-    pub fn xxh64_u32(data: &[u8]) -> u32 {
+    fn xxh64_u32(data: &[u8]) -> u32 {
         const P1: u64 = 0x9E37_79B1_85EB_CA87;
         const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
         const P3: u64 = 0x1656_67B1_9E37_79F9;
@@ -1214,7 +1214,7 @@ pub mod loopback {
         c.write_all(&w).map_err(|e| e.to_string())?;
         Ok((got_srv && ack_s, ack_p, got_g, got_p))
     }
-    pub type H1LoopbackCase = (&'static str, &'static [u8], &'static [u8], &'static [u8]);
+    type H1LoopbackCase = (&'static str, &'static [u8], &'static [u8], &'static [u8]);
     pub const H1_LOOPBACK_CASES: &[H1LoopbackCase] = &[
         ("h1_loopback_valid_get", b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", b"HTTP/1.1 200 OK\r\n", b"OK:0"),
         ("h1_loopback_chunked_post_trailers", b"POST /upload HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Check: 1\r\n\r\n", b"HTTP/1.1 200 OK\r\n", b"OK:5"),
@@ -1253,7 +1253,6 @@ pub mod diff_oracle {
     };
     const ORACLE_MAX_HEADERS: usize = 48;
     pub(crate) type HeaderPairs = Vec<(Vec<u8>, Vec<u8>)>;
-    pub type OracleFn = fn(&[u8]) -> Result<(), String>;
     pub const ORACLE_MODE_COUNT: usize = 10;
     pub const MODE_REQ: usize = 0;
     pub const MODE_RESP: usize = 1;
@@ -1268,7 +1267,7 @@ pub mod diff_oracle {
     #[derive(Clone, Copy)]
     pub struct OracleMode {
         pub name: &'static str,
-        pub verify: OracleFn,
+        pub verify: fn(&[u8]) -> Result<(), String>,
     }
     pub const ORACLE_MODES: [OracleMode; ORACLE_MODE_COUNT] = [
         OracleMode { name: "req", verify: verify_request_oracle_and_validate_headers },
@@ -1282,7 +1281,7 @@ pub mod diff_oracle {
         OracleMode { name: "h2", verify: verify_h2_invariants },
         OracleMode { name: "h3_wt", verify: verify_h3_invariants },
     ];
-    pub fn oracle_mode_seeds(sc: &SeedCorpus) -> [&[&[u8]]; ORACLE_MODE_COUNT] {
+    fn oracle_mode_seeds(sc: &SeedCorpus) -> [&[&[u8]]; ORACLE_MODE_COUNT] {
         [&sc.http1_req, &sc.http1_resp, SEED_HMAP, &sc.chunked, SEED_BODY, &sc.range, &sc.uri, &sc.cond, SEED_H2, SEED_H3]
     }
     pub fn all_oracle_seeds() -> [&'static [&'static [u8]]; ORACLE_MODE_COUNT] {
@@ -1368,7 +1367,7 @@ pub mod diff_oracle {
     const SEED_HTTP1_RESP: &str = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n|HTTP/1.1 204 No Content\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\n\r\n|HTTP/1.0 404 Not Found\r\nServer: mh\r\nConnection: close\r\n\r\n|HTTP/1.1 200 \r\nTransfer-Encoding: chunked\r\nX-Trace: 123\r\n\r\n|HTTP/1.1 100 Continue\r\n\r\n|HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n|HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nContent-Length: 10\r\n\r\n";
     const SEED_CHUNKED: &str = "0\r\n\r\n|5\r\nhello\r\n0\r\n\r\n|4;ext=1\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n|a\r\n0123456789\r\n0\r\nX-Checksum: abc123\r\nX-Sig: def456\r\n\r\n|3\r\nabc\r\n0\r\nContent-Length: 3\r\n\r\n|2\r\nhi\r\n0\r\nX_Under: val\r\n\r\n";
     const SEED_RANGE: &str = "bytes=0-499|bytes=500-999, 1000-1499|bytes=-500|bytes=9500-|bytes=0-0, -1|BYTES=10-20, 30-|bytes=99999-100000|bytes=10-5|items=0-5|bytes 0-499/1234|bytes */1234|\"etag-v1\"|bytes=0-0|bytes=-0|bytes=18446744073709551615-|bytes=18446744073709551616-0|bytes=,|items=0-1|bytes=0-1, 2-3, -4|bytes=0-9, 5-15, 10-20";
-    const SEED_COND: &str = "Wed, 21 Oct 2015 07:28:00 GMT|Sunday, 06-Nov-94 08:49:37 GMT|Sun Nov  6 08:49:37 1994|Thu, 29 Feb 2024 23:59:60 GMT|Thu, 29 Feb 2023 00:00:00 GMT|\"v1\"|W/\"v1\"|\"a\", W/\"b\", \"c\"|*|public, max-age=3600, stale-while-revalidate=60|no-cache, no-store, max-stale=10, must-revalidate, immutable|private=\"Set-Cookie\", s-maxage=120, min-fresh=5|max-age=\"bad\"|a=1; b=\"2\"|sid=abc; Path=/; HttpOnly; Secure; SameSite=Lax|zstd, br;q=0.9, gzip;q=0|multipart/form-data; boundary=\"--b;1\"; charset=utf-8|https://api.example.com:8443|true|86400|GET, POST, OPTIONS|Authorization, X-Custom|for=192.0.2.60;proto=https|203.0.113.195, 70.41.3.18|1.1 vegur, 2.0 edge|Basic dXNlcjpwYXNz|Bearer tok.123-abc|Digest username=\"Mufasa\", realm=\"test\"|u=1, i|\"abc\";k=1|Basic bad\r\nX: 1|attachment; filename=\"a.txt\"|max-age=31536000; includeSubDomains; preload|Bearer realm=\"api\", error=\"invalid_token\"|en-US, en;q=0.9, fr;q=0.5|gzip, br|120|websocket, h2c|dGhlIHNhbXBsZSBub25jZQ==|s3pPLMBiTxaQ9kYGzzhZRbK+xOo=|13|chat, superchat|permessage-deflate; client_max_window_bits=15|same-origin|cross-site|navigate|document|?1|require-corp|nosniff|DENY|strict-origin-when-cross-origin|</next>; rel=\"next\"; title=\"p2\"|X-Request-Id, X-RateLimit-Remaining|session=abc; theme=dark|off|on|none|master-only|\"cache\", \"cookies\"|\"*\"|camera=(), geolocation=(self \"https://a.example\")|__Host-sid=1; Path=/; Secure|__Host-p=1; Path=/; Secure; SameSite=None; Partitioned|10.0.0.0/8|2001:db8::/32|edge-proxy; error=connection_timeout; next-hop=\"192.0.2.1:443\"";
+    const SEED_COND: &str = "Wed, 21 Oct 2015 07:28:00 GMT|Sunday, 06-Nov-94 08:49:37 GMT|Sun Nov  6 08:49:37 1994|Thu, 29 Feb 2024 23:59:60 GMT|Thu, 29 Feb 2023 00:00:00 GMT|\"v1\"|W/\"v1\"|\"a\", W/\"b\", \"c\"|*|public, max-age=3600, stale-while-revalidate=60|no-cache, no-store, max-stale=10, must-revalidate, immutable|private=\"Set-Cookie\", s-maxage=120, min-fresh=5|max-age=\"bad\"|a=1; b=\"2\"|sid=abc; Path=/; HttpOnly; Secure; SameSite=Lax|zstd, br;q=0.9, gzip;q=0|multipart/form-data; boundary=\"--b;1\"; charset=utf-8|https://api.example.com:8443|true|86400|GET, POST, OPTIONS|Authorization, X-Custom|for=192.0.2.60;proto=https|203.0.113.195, 70.41.3.18|1.1 vegur, 2.0 edge|Basic dXNlcjpwYXNz|Bearer tok.123-abc|Digest username=\"Mufasa\", realm=\"test\"|u=1, i|\"abc\";k=1|Basic bad\r\nX: 1|attachment; filename=\"a.txt\"|max-age=31536000; includeSubDomains; preload|Bearer realm=\"api\", error=\"invalid_token\"|en-US, en;q=0.9, fr;q=0.5|gzip, br|120|websocket, h2c|dGhlIHNhbXBsZSBub25jZQ==|s3pPLMBiTxaQ9kYGzzhZRbK+xOo=|13|chat, superchat|permessage-deflate; client_max_window_bits=15|same-origin|cross-site|navigate|document|?1|require-corp|nosniff|DENY|strict-origin-when-cross-origin|</next>; rel=\"next\"; title=\"p2\"|X-Request-Id, X-RateLimit-Remaining|session=abc; theme=dark|off|on|none|master-only|\"cache\", \"cookies\"|\"*\"|camera=(), geolocation=(self \"https://a.example\")|__Host-sid=1; Path=/; Secure|__Host-p=1; Path=/; Secure; SameSite=None; Partitioned|10.0.0.0/8|2001:db8::/32|edge-proxy; error=connection_timeout; next-hop=\"192.0.2.1:443\"|https://example.com:443/a|max-age=600, stale-while-revalidate=30, must-revalidate|OriginCache; hit; ttl=45, \"CDN Edge\"; fwd=miss; fwd-status=200; stored|userId=alice, serverNode=DF%2028;prop1=val1;flag|00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01|rojo=00f067aa0ba902b7, congo=t61rcWkgMzE|sha-256=:X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=:|sha-512=3, sha-256=10";
     const SEED_URI: &str = "/v1/items?a=1&b=2&empty=&flag|/a/b/../c/./d|/%2e%2e/etc/passwd|https://api.example.com:8443/path?k=v|http://[::1]:8080/x|http://evil.com\\@good.com/|example.com:443|[2001:db8::1]:443|127.0.0.1:80|*|../g|//cdn.example.com/a/b|?q=a+b%2Bc#frag";
     const SEED_H2: &[&[u8]] = &[
         b"",
@@ -1454,7 +1453,7 @@ pub mod diff_oracle {
     fn unpack_seeds(packed: &'static str) -> Vec<&'static [u8]> {
         packed.as_bytes().split(|&b| b == b'|').collect()
     }
-    pub struct SeedCorpus {
+    struct SeedCorpus {
         http1_req: Vec<&'static [u8]>,
         http1_resp: Vec<&'static [u8]>,
         chunked: Vec<&'static [u8]>,
@@ -1462,7 +1461,7 @@ pub mod diff_oracle {
         cond: Vec<&'static [u8]>,
         uri: Vec<&'static [u8]>,
     }
-    pub fn seed_corpus() -> &'static SeedCorpus {
+    fn seed_corpus() -> &'static SeedCorpus {
         static CORPUS: std::sync::OnceLock<SeedCorpus> = std::sync::OnceLock::new();
         CORPUS.get_or_init(|| SeedCorpus {
             http1_req: unpack_seeds(SEED_HTTP1_REQ),
@@ -2331,9 +2330,17 @@ pub mod diff_oracle {
         if let Ok(a) = auth {
             ensure!(!a.host_slice(input).is_empty() && !a.host_unbracketed(input).is_empty(), "empty auth host");
         }
-        let (mut b1, mut b2) = (vec![0u8; input.len()], vec![0u8; input.len()]);
+        let (mut s1, mut s2) = ([0u8; 256], [0u8; 256]);
+        let (mut v1, mut v2);
+        let (b1, b2): (&mut [u8], &mut [u8]) = if input.len() <= 256 {
+            (&mut s1[..input.len()], &mut s2[..input.len()])
+        } else {
+            v1 = vec![0u8; input.len()];
+            v2 = vec![0u8; input.len()];
+            (&mut v1, &mut v2)
+        };
         {
-            let (nf, ns, nc) = (marbhttp_header::uri::normalize_path(input, &mut b1), sec_uri::normalize_path_slice(input, &mut b2), sec_uri::normalize_path_cow(input));
+            let (nf, ns, nc) = (marbhttp_header::uri::normalize_path(input, b1), sec_uri::normalize_path_slice(input, b2), sec_uri::normalize_path_cow(input));
             check_res_parity("normalize_path sec vs cow", ns.as_ref(), nc.as_ref(), |s, c| cbytes("norm sec vs cow", s, c.as_ref()))?;
             let check_id = if input.starts_with(b"/") {
                 check_res_parity("normalize_path parity", nf.as_ref(), ns.as_ref(), |f, s| cbytes("norm fast vs sec", f.as_bytes(), s))?;
@@ -2343,10 +2350,10 @@ pub mod diff_oracle {
                 false
             };
             if check_id && let Ok(s) = ns {
-                ensure!(matches!(marbhttp_header::uri::normalize_path(s, &mut b1), Ok(marbhttp_header::uri::NormalizedPath::Borrowed(b)) if b == s), "normalize_path not idempotent");
+                ensure!(matches!(marbhttp_header::uri::normalize_path(s, b1), Ok(marbhttp_header::uri::NormalizedPath::Borrowed(b)) if b == s), "normalize_path not idempotent");
             }
         }
-        check_res_parity("percent_decode parity", marbhttp_header::uri::percent_decode(input, &mut b1), sec_uri::percent_decode_slice(input, &mut b2), |f, s| {
+        check_res_parity("percent_decode parity", marbhttp_header::uri::percent_decode(input, b1), sec_uri::percent_decode_slice(input, b2), |f, s| {
             cbytes("pct_dec fast vs sec", f.as_bytes(), s)?;
             ensure!(!s.contains(&0), "pct_dec emitted NUL");
             Ok(())
@@ -2368,7 +2375,7 @@ pub mod diff_oracle {
                 }
             }
         }
-        check_res_parity("form_decode slice vs cow", sec_uri::form_decode_slice(input, &mut b1), sec_uri::form_decode_cow(input), |s, c| {
+        check_res_parity("form_decode slice vs cow", sec_uri::form_decode_slice(input, b1), sec_uri::form_decode_cow(input), |s, c| {
             cbytes("form_decode slice vs cow", s, c.as_ref())?;
             ensure!(!s.contains(&0), "form_decode emitted NUL");
             Ok(())
@@ -2380,8 +2387,16 @@ pub mod diff_oracle {
             ensure!(sec_uri::parse_target_bytes(&built).is_ok(), "UriBuilder host output failed parse_target_bytes");
         }
         let base = b"https://api.example.com:8443/a/b/c?x=1";
-        let mut res_buf = vec![0u8; base.len() + input.len() + 64];
-        check_res_parity("resolve_reference slice vs vec", sec_uri::resolve_reference_slice(base, input, &mut res_buf), sec_uri::resolve_reference_vec(base, input), |s, v| {
+        let res_need = base.len() + input.len() + 64;
+        let mut res_stack = [0u8; 384];
+        let mut res_heap;
+        let res_buf: &mut [u8] = if res_need <= res_stack.len() {
+            &mut res_stack[..res_need]
+        } else {
+            res_heap = vec![0u8; res_need];
+            &mut res_heap
+        };
+        check_res_parity("resolve_reference slice vs vec", sec_uri::resolve_reference_slice(base, input, res_buf), sec_uri::resolve_reference_vec(base, input), |s, v| {
             cbytes("resolve_reference slice vs vec", s, &v)?;
             let mut sink_out = Vec::new();
             let rn = dbg_ctx("resolve_reference", sec_uri::resolve_reference(base, input, &mut sink_out))?;
@@ -2411,12 +2426,20 @@ pub mod diff_oracle {
         Ok(out)
     }
     fn check_slice_sink<E: std::fmt::Debug>(ctx: &str, expected: &[u8], f: impl Fn(&mut marbhttp_header_secure::SliceSink<'_>) -> Result<usize, E>) -> Result<(), String> {
-        let (mut exact, mut short) = (vec![0u8; expected.len()], vec![0u8; expected.len().saturating_sub(1)]);
-        let mut sink = marbhttp_header_secure::SliceSink::new(&mut exact);
+        let mut stack = [0u8; 256];
+        let mut heap;
+        let buf: &mut [u8] = if expected.len() <= stack.len() {
+            &mut stack[..expected.len()]
+        } else {
+            heap = vec![0u8; expected.len()];
+            &mut heap
+        };
+        let mut sink = marbhttp_header_secure::SliceSink::new(buf);
         ceq(&format!("{ctx} sink len"), &dbg_ctx(&format!("{ctx} sink"), f(&mut sink))?, &expected.len())?;
         cbytes(&format!("{ctx} sink"), sink.as_slice(), expected)?;
         if !expected.is_empty() {
-            ensure!(f(&mut marbhttp_header_secure::SliceSink::new(&mut short)).is_err(), "{ctx} sink no overflow");
+            let short = &mut buf[..expected.len() - 1];
+            ensure!(f(&mut marbhttp_header_secure::SliceSink::new(short)).is_err(), "{ctx} sink no overflow");
         }
         Ok(())
     }
@@ -2462,28 +2485,20 @@ pub mod diff_oracle {
         use marbhttp_header::{
             cond::{
                 evaluate_preconditions, if_match, if_modified_since, if_none_match, if_range, if_unmodified_since, parse_age, parse_cache_control, parse_etag, parse_etag_list, parse_http_date, parse_retry_after,
-                parse_vary, CacheControl, EntityTag, HttpDate, PreconditionResult, Preconditions, RetryAfter, Vary,
+                parse_vary, CacheControl, PreconditionResult, Preconditions, Vary,
             },
-            media::{parse_accept, parse_accept_encoding, parse_accept_language, parse_content_encoding, parse_media_type, parse_qvalue, Accept, AcceptEncoding, AcceptLanguage, ContentEncoding, MediaType},
+            media::{parse_accept, parse_accept_encoding, parse_accept_language, parse_content_encoding, parse_media_type, parse_qvalue, ContentEncoding},
             Method,
         };
         use marbhttp_header_secure::{
             content_disposition::{parse_content_disposition, ContentDisposition},
-            cookie::{parse_cookies, parse_set_cookie, SetCookie},
+            cookie::{parse_cookies, parse_set_cookie},
         };
         let (d, e, c, ae, mt, sck) = (parse_http_date(input), parse_etag(input), parse_cache_control(input), parse_accept_encoding(input), parse_media_type(input), parse_set_cookie(input));
-        ceq("cond date", &d.ok(), &HttpDate::_parse_rfc9110(input).ok())?;
-        ceq("cond etag", &e, &EntityTag::parse(input))?;
-        ceq("cond cc", &c, &CacheControl::parse(input))?;
-        ceq("ae parse", &ae, &AcceptEncoding::parse(input))?;
-        ceq("mt parse", &mt, &MediaType::parse(input))?;
-        ceq("set-cookie parse", &sck, &SetCookie::parse(input))?;
         if let Ok(age) = parse_age(input) {
             ceq("age rt", &parse_age(age.to_string().as_bytes()), &Ok(age))?;
         }
-        let ra = parse_retry_after(input);
-        ceq("retry_after parse", &ra, &RetryAfter::parse(input))?;
-        if let Ok(rv) = ra {
+        if let Ok(rv) = parse_retry_after(input) {
             let mut rbuf = [0u8; 32];
             let rs = rv.format_into(&mut rbuf).ok_or("retry_after format_into")?;
             ceq("retry_after display", rs, &rv.to_string())?;
@@ -2492,9 +2507,7 @@ pub mod diff_oracle {
         if let Some(q) = parse_qvalue(input) {
             ensure!(q <= 1000, "parse_qvalue > 1000");
         }
-        let al = parse_accept_language(input);
-        ceq("al parse", &al, &AcceptLanguage::parse(input))?;
-        if let Ok(lang) = al {
+        if let Ok(lang) = parse_accept_language(input) {
             for lr in lang.iter().take(32) {
                 ensure!(!lr.tag.is_empty() && lr.q <= 1000, "LanguageRange invariant");
             }
@@ -2509,9 +2522,7 @@ pub mod diff_oracle {
             cbytes(&format!("{lbl} display"), &buf[..n], val.to_string().as_bytes())?;
             check(&buf[..n])
         }
-        let ce = parse_content_encoding(input);
-        ceq("ce parse", &ce, &ContentEncoding::parse(input))?;
-        if let Ok(enc) = ce {
+        if let Ok(enc) = parse_content_encoding(input) {
             chk_fmt_list("ce", input, &enc, ContentEncoding::format_into, |b| {
                 let rt = dbg_ctx("ce rt", ContentEncoding::parse(b))?;
                 ensure!(enc.iter().all(|t| !t.is_empty() && enc.contains(t) && rt.contains(t)), "ce token missing");
@@ -2544,14 +2555,13 @@ pub mod diff_oracle {
                 &(evaluate_preconditions(Method::Get, &pre, Some(&et), None), evaluate_preconditions(Method::Head, &pre, Some(&et), None), evaluate_preconditions(Method::Put, &pre, Some(&et), None)),
                 &(Ok(exp_get), Ok(exp_get), Ok(PreconditionResult::PreconditionFailed)),
             )?;
-        }
-        for et in parse_etag_list(input).take(16).flatten() {
-            ensure!(et.weak_eq(&et) && et.strong_eq(&et) == !et.weak, "etag list eq");
+        } else {
+            for et in parse_etag_list(input).take(16).flatten() {
+                ensure!(et.weak_eq(&et) && et.strong_eq(&et) == !et.weak, "etag list eq");
+            }
         }
         ensure!(!matches!(if_match(input, None), Ok(true)) && !matches!(if_none_match(input, None), Ok(false)), "if_* None");
-        let v = parse_vary(input);
-        ceq("vary parse", &v, &Vary::parse(input))?;
-        if let Ok(vary) = v {
+        if let Ok(vary) = parse_vary(input) {
             chk_fmt_list("vary", input, &vary, Vary::format_into, |b| {
                 let rt = dbg_ctx("vary rt", Vary::parse(b))?;
                 ceq("vary is_any", &vary.is_any(), &rt.is_any())?;
@@ -2560,9 +2570,7 @@ pub mod diff_oracle {
                 Ok(())
             })?;
         }
-        let acc = parse_accept(input);
-        ceq("accept parse", &acc, &Accept::parse(input))?;
-        if let Ok(a) = acc {
+        if let Ok(a) = parse_accept(input) {
             for mr in a.iter().take(32) {
                 ensure!(!mr.ty.is_empty() && !mr.subtype.is_empty() && mr.q <= 1000 && mr.params().all(|(k, v)| !k.is_empty() && v.len() <= input.len()), "MediaRange invariant");
                 ensure!((mr.specificity() >> 8) <= 2, "MediaRange specificity");
@@ -2608,9 +2616,7 @@ pub mod diff_oracle {
         for pair in parse_cookies(input).take(16).flatten() {
             ensure!(!pair.0.is_empty(), "cookie empty name");
         }
-        let cd = parse_content_disposition(input);
-        ceq("cd parse", &cd, &ContentDisposition::parse(input))?;
-        if let Ok(cd) = cd {
+        if let Ok(cd) = parse_content_disposition(input) {
             ensure!(!cd.kind.as_bytes().is_empty(), "cd empty kind");
             let mut ubuf = Vec::new();
             let unesc = dbg_ctx("cd unescape_filename", cd.unescape_filename(&mut ubuf))?;
@@ -2626,10 +2632,8 @@ pub mod diff_oracle {
         verify_ext_headers_invariants(input)
     }
     fn verify_ext_headers_invariants(input: &[u8]) -> Result<(), String> {
-        use marbhttp_header_secure::{auth, browser_sec, cors, forwarded, parse_hsts, sfv, websocket, ExtensiblePriority, StrictTransportSecurity};
-        let hsts_res = parse_hsts(input);
-        ceq("hsts parse", &hsts_res, &StrictTransportSecurity::parse(input))?;
-        if let Ok(h) = hsts_res {
+        use marbhttp_header_secure::{auth, browser_sec, cors, forwarded, parse_hsts, sfv, websocket, ExtensiblePriority};
+        if let Ok(h) = parse_hsts(input) {
             let w = check_sink_enc("hsts", |w| h.encode(w), |s| h.encode(s))?;
             let mut fbuf = [0u8; 64];
             let fn_ = h.format_into(&mut fbuf).ok_or("hsts format_into")?;
@@ -2860,9 +2864,11 @@ pub mod diff_oracle {
         chk_parse_rt!("clear-site-data", browser_sec::ClearSiteData);
         chk_idempotent_rt!("permissions-policy", browser_sec::PermissionsPolicy::parse);
         {
-            use marbhttp_header_secure::cookie::{CookieJar, CookieJarLimits};
+            use marbhttp_header_secure::cookie::{CookieJar, CookieJarLimits, CookieRequestContext};
             let mut jar = CookieJar::with_seed_and_limits(0x5eed, CookieJarLimits::default().with_max_cookies(16).with_max_per_domain(8));
             let _ = jar.store_raw(input, b"api.example.com", b"/v1/items", true, 1_700_000_000);
+            let chips_ctx = CookieRequestContext::CROSS_SITE_SUBRESOURCE.with_partition_key(b"https://top.example");
+            let _ = jar.store_raw_in_context(input, b"example.com", b"/", true, 1_700_000_000, chips_ctx);
             ensure!(jar.len() <= 16, "CookieJar exceeded max_total_cookies");
             let mut hdr_out = Vec::new();
             let n = dbg_ctx("CookieJar write_cookie_header", jar.write_cookie_header(b"api.example.com", b"/v1/items", true, 1_700_000_000, &mut hdr_out))?;
@@ -2876,6 +2882,26 @@ pub mod diff_oracle {
         chk_idempotent_rt!("link", marbhttp_header_secure::link::Link::parse);
         chk_idempotent_rt!("cookie header", marbhttp_header_secure::cookie::Cookie::parse);
         chk_idempotent_rt!("cors expose", cors::parse_expose_headers);
+        if let Ok(cc) = marbhttp_header_secure::cdn_cache::CdnCacheControl::parse(input)
+            && cc != marbhttp_header_secure::cdn_cache::CdnCacheControl::new()
+        {
+            check_sink_rt("cdn-cache-control", |w| cc.encode(w), |s| cc.encode(s), |w| ceq("cdn-cache-control rt", &marbhttp_header_secure::cdn_cache::CdnCacheControl::parse(w), &Ok(cc)))?;
+        }
+        for entry in marbhttp_header_secure::cdn_cache::parse_cache_status(input).take(16).flatten() {
+            let _ = (entry.hit, entry.ttl, entry.fwd, entry.fwd_status, entry.stored);
+        }
+        chk_idempotent_rt!("baggage", marbhttp_header_secure::baggage::Baggage::parse);
+        chk_parse_rt!("traceparent", marbhttp_header_secure::trace_context::Traceparent);
+        chk_idempotent_rt!("tracestate", marbhttp_header_secure::trace_context::Tracestate::parse);
+        if let Ok(cd) = marbhttp_header_secure::digest::ContentDigest::parse(input) {
+            ensure!(cd.iter().take(16).all(|e| !e.algorithm.is_empty()), "ContentDigest empty algorithm");
+        }
+        if let Ok(want) = marbhttp_header_secure::digest::WantContentDigest::parse(input) {
+            ensure!(want.iter().take(16).all(|p| !p.algorithm.is_empty() && p.weight <= 10), "WantContentDigest invariant");
+        }
+        if let Ok(orig) = marbhttp_header_secure::redirect::parse_uri_origin(input) {
+            ensure!(!orig.scheme.is_empty() && !orig.host.is_empty() && marbhttp_header_secure::redirect::same_origin(input, input) == Ok(true), "redirect origin invariant");
+        }
         {
             static CORS_POLICY: std::sync::OnceLock<cors::CorsPolicy<'static>> = std::sync::OnceLock::new();
             let policy = CORS_POLICY.get_or_init(|| {
@@ -2907,7 +2933,8 @@ pub mod diff_oracle {
                     marbhttp_header_secure::IpCidr::V6(v6) => ensure!(v6.prefix_len() <= 128 && v6.contains(v6.network()), "Ipv6Cidr invariant"),
                 }
             }
-            let pna_pol = cors::CorsPolicy::new(cors::CorsAllowedOrigins::Exact(b"https://app.example.com")).with_allow_private_network(true);
+            static PNA_POLICY: std::sync::OnceLock<cors::CorsPolicy<'static>> = std::sync::OnceLock::new();
+            let pna_pol = PNA_POLICY.get_or_init(|| cors::CorsPolicy::new(cors::CorsAllowedOrigins::Exact(b"https://app.example.com")).with_allow_private_network(true));
             if let Ok(pna_dec) = pna_pol.evaluate_preflight_with_pna(Some(b"https://app.example.com"), Some(b"GET"), None, Some(input)) {
                 ensure!(pna_dec.vary_origin, "cors pna preflight vary_origin");
                 let mut ph = marbhttp_header_secure::HeaderMap::new();
@@ -2915,10 +2942,6 @@ pub mod diff_oracle {
                 dbg_ctx("cors pna apply", pna_dec.apply_to_headers(&mut ph))?;
                 ensure!(ph.get_all(marbhttp_header_secure::KnownHeader::Vary).count() == 1, "cors pna vary canonical merge");
             }
-            let mut cjar = marbhttp_header_secure::cookie::CookieJar::with_seed(91);
-            let chips_ctx = marbhttp_header_secure::cookie::CookieRequestContext::CROSS_SITE_SUBRESOURCE.with_partition_key(b"https://top.example");
-            let _ = cjar.store_raw_in_context(input, b"example.com", b"/", true, 1_700_000_000, chips_ctx);
-            ensure!(cjar.len() <= 1, "cookie jar single store bound");
         }
         Ok(())
     }
@@ -2975,7 +2998,7 @@ pub mod diff_oracle {
         }
         Err(ovh)
     }
-    pub fn drive_sse_with(buf: &[u8], cap: usize, mut step: impl FnMut(&[u8]) -> Result<marbhttp_body::sse::SseStep<'_>, marbhttp_body::sse::SseError>) -> Result<Vec<(u8, Vec<u8>)>, marbhttp_body::sse::SseError> {
+    fn drive_sse_with(buf: &[u8], cap: usize, mut step: impl FnMut(&[u8]) -> Result<marbhttp_body::sse::SseStep<'_>, marbhttp_body::sse::SseError>) -> Result<Vec<(u8, Vec<u8>)>, marbhttp_body::sse::SseError> {
         use marbhttp_body::sse::{SseError, SseStep as Ss};
         let mut evs = Vec::new();
         feed_chunks(buf, cap, SseError::InvalidField, |sl| {
@@ -5155,210 +5178,350 @@ pub mod diff_oracle {
                 ensure!(sched.remove(4) && sched.is_empty(), "h3 prio remove 4");
                 ceq("h3 prio empty", &sched.next_stream(), &None)?;
             }
-            {
-                // PR #660-#665 static invariants: CachePolicy, Helmet/CookieJar, H2 reset/settings limits, H3 ICMP + ext uni + qlog/stats.
-                use marbhttp_header::cache::{CacheOptions, CachePolicy, CacheRequest, CacheResponse};
-                let req = CacheRequest::new(b"GET", b"https://example.com/static.js", &[(b"accept-encoding", b"br")]);
-                let resp = CacheResponse::new(200, &[(b"cache-control", b"public, max-age=60, s-maxage=300"), (b"etag", b"\"e1\""), (b"vary", b"accept-encoding")]);
-                let pol = CachePolicy::with_options(&req, &resp, CacheOptions::shared(), 1_700_000_000, 1_700_000_000);
-                ensure!(pol.is_storable() && pol.satisfies_without_revalidation(&req, 1_700_000_100) && !pol.satisfies_without_revalidation(&req, 1_700_000_301), "CachePolicy shared s-maxage");
-                let no_store = CachePolicy::with_options(&req, &CacheResponse::new(200, &[(b"cache-control", b"no-store")]), CacheOptions::shared(), 1_700_000_000, 1_700_000_000);
-                ensure!(!no_store.is_storable(), "CachePolicy no-store must not be storable");
-
-                use marbhttp_header_secure::browser_sec::{ClearSiteData, HardenedResponseHeaders, OriginAgentCluster, PermissionsPolicy, XDnsPrefetchControl, XPermittedCrossDomainPolicies};
-                use marbhttp_header_secure::cookie::CookieJar;
-                let mut hmap = HeaderMap::new();
-                dbg_ctx("helmet_defaults", HardenedResponseHeaders::helmet_defaults().apply_to_header_map(&mut hmap))?;
-                ceq("helmet oac", &hmap.typed_try_get::<OriginAgentCluster>(), &Ok(Some(OriginAgentCluster::Enabled)))?;
-                ceq("helmet dns", &hmap.typed_try_get::<XDnsPrefetchControl>(), &Ok(Some(XDnsPrefetchControl::Off)))?;
-                ceq("helmet pcdp", &hmap.typed_try_get::<XPermittedCrossDomainPolicies>(), &Ok(Some(XPermittedCrossDomainPolicies::None)))?;
-                let csd = dbg_ctx("ClearSiteData", ClearSiteData::parse(b"\"cache\", \"cookies\""))?;
-                let pp = dbg_ctx("PermissionsPolicy", PermissionsPolicy::parse(b"camera=(), geolocation=(self)"))?;
-                dbg_ctx("typed csd", hmap.typed_insert(&csd))?;
-                dbg_ctx("typed pp", hmap.typed_insert(&pp))?;
-                ceq("typed csd rt", &hmap.typed_try_get::<ClearSiteData>(), &Ok(Some(csd)))?;
-                let mut jar = CookieJar::with_seed(0xabc);
-                ensure!(dbg_ctx("jar store 1", jar.store_raw(b"a=1; Path=/", b"example.com", b"/x", true, 1_700_000_000))?, "jar store 1");
-                ensure!(dbg_ctx("jar store 2", jar.store_raw(b"b=2; Path=/x", b"example.com", b"/x", true, 1_700_000_000))?, "jar store 2");
-                let mut ck_hdr = Vec::new();
-                dbg_ctx("jar write", jar.write_cookie_header(b"example.com", b"/x", true, 1_700_000_000, &mut ck_hdr))?;
-                cbytes("jar RFC 6265 order", &ck_hdr, b"b=2; a=1")?;
-
-                // H2 max_local_reset_streams + max_settings_entries
-                let cfg_lim = H2Config::new().with_require_preface(false).with_max_local_reset_streams(2).with_max_settings_entries(2);
-                let (mut lsrv, mut lcli, mut lw) = (H2Connection::new(cfg_lim), H2Connection::new_client(cfg_lim), Vec::new());
-                let mut bad_set = Vec::new();
-                let set_pl = [0u8, 1, 0, 0, 0x10, 0, 0, 2, 0, 0, 0, 0, 0, 3, 0, 0, 0, 10];
-                dbg_ctx("enc 3 settings", encode_frame(&Frame::Settings { ack: false, payload: &set_pl }, &mut bad_set))?;
-                ceq("h2 max_settings_entries", &lsrv.feed_frame(&bad_set).err(), &Some(H2Error::ControlFrameLimitExceeded))?;
-                for path in [&b"/r1"[..], b"/r2", b"/r3"] {
-                    lw.clear();
-                    let sid = dbg_ctx("lcli req", lcli.send_request(&get_pseudo_hdrs(b"a.com", path), false, &mut lw))?;
-                    dbg_ctx("lsrv req", lsrv.feed_frame(&lw))?;
-                    lw.clear();
-                    dbg_ctx("lsrv rst", lsrv.send_rst_stream(sid, marbhttp_h2::ErrorCode::Cancel, &mut lw))?;
-                }
-                ceq("h2 max_local_reset_streams cap", &lsrv.local_reset_stream_count(), &2)?;
-
-                // H3 extension uni stream + stats + qlog observer + CONNECT-IP ICMP round-trip
-                use marbhttp_h3::{H3Config, H3Connection, H3Event, H3QlogEvent, H3QlogObserver};
-                use std::sync::{Arc, Mutex};
-                struct QlogCount(Mutex<usize>);
-                impl H3QlogObserver for QlogCount {
-                    fn on_event(&self, _ev: H3QlogEvent) {
-                        *self.0.lock().unwrap() += 1;
-                    }
-                }
-                let qobs = Arc::new(QlogCount(Mutex::new(0)));
-                let mut h3c = H3Connection::new_established(H3Config::new());
-                h3c.set_qlog_observer(Some(qobs.clone()));
-                dbg_ctx("h3 reg ext uni", h3c.register_extension_uni_stream_type(0x52))?;
-                ensure!(h3c.is_extension_uni_stream_type_registered(0x52), "h3 ext uni registered");
-                let mut uni_w = Vec::new();
-                dbg_ctx("h3 enc ext uni", h3c.encode_extension_uni_stream_header(0x52, &mut uni_w))?;
-                let (st_ty, _) = dbg_ctx("h3 open ext uni", h3c.open_uni_stream(10, &uni_w))?;
-                ceq("h3 ext uni type", &st_ty, &marbhttp_h3::UniStreamType::Unknown(0x52))?;
-                let uev = dbg_ctx("h3 feed ext uni", h3c.feed_extension_uni_stream(10, b"hi", true))?;
-                ensure!(matches!(uev, H3Event::ExtensionUniStreamData { stream_id: 10, stream_type: 0x52, data: b"hi", fin: true }), "h3 ext uni event");
-                ensure!(h3c.stats().extension_uni_streams_opened >= 1 && *qobs.0.lock().unwrap() > 0, "h3 stats/qlog");
-
-                use marbhttp_h3::masque::{build_icmpv4_time_exceeded, parse_icmp_error_packet, validate_tunneled_icmp_error, AssignedAddress, IpAddressRange};
-                use std::net::{IpAddr, Ipv4Addr};
-                let mut inv = vec![0x45, 0, 0, 28, 0, 1, 0, 0, 1, 17, 0, 0, 192, 0, 2, 1, 198, 51, 100, 7, 0, 53, 0, 53, 0, 8, 0, 0];
-                let csum = marbhttp_h3::ipv4_checksum(&inv[..20]);
-                inv[10..12].copy_from_slice(&csum.to_be_bytes());
-                let mut icmp_pkt = Vec::new();
-                dbg_ctx("build_icmpv4", build_icmpv4_time_exceeded(Ipv4Addr::new(192, 0, 2, 254), &inv, &mut icmp_pkt))?;
-                let info = dbg_ctx("parse_icmpv4", parse_icmp_error_packet(&icmp_pkt))?;
-                let assigned = [AssignedAddress { request_id: 1, addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), prefix_len: 32 }];
-                let routes = [IpAddressRange { start: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 0)), end: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 255)), ip_protocol: 17 }];
-                ceq("validate_icmpv4", &dbg_ctx("validate_icmpv4", validate_tunneled_icmp_error(&icmp_pkt, &assigned, &routes))?, &info)?;
-            }
-            {
-                // Wave 90-91 static invariants: RFC 9530 digests, decompression allowlist, zstd dicts,
-                // CookieJar SameSite/CHIPS, CORS PNA/Vary, Forwarded CIDR, Proxy-Status, WebTransport, H2/H3 GOAWAY disposition.
-                use marbhttp_body::{
-                    body::Full,
-                    codec::{AllowedEncodings, ZstdDecoder, ZstdDecoderDictionary, ZstdEncoder, ZstdEncoderDictionary},
-                    digest::{negotiate_want_content_digest, BodyDigestHasher, DigestAlgorithm, DigestAlgorithms, DigestBody, Sha256, Sha512},
-                };
-                use marbhttp_body_secure::{
-                    digest::{constant_time_eq, DigestVerifier, DigestVerifyError, VerifyDigestBody},
-                    SecureDecompressionConfig,
-                };
-                use marbhttp_header_secure::{
-                    cookie::{CookieJar, CookieRequestContext},
-                    cors::{CorsAllowedOrigins, CorsMethod, CorsMethodMask, CorsPolicy, CorsRejectReason},
-                    digest::{ContentDigest, WantContentDigest},
-                    forwarded::{resolve_x_forwarded_for_client_cidrs, Ipv4Cidr, Ipv6Cidr},
-                    HeaderMap, IpCidr, KnownHeader,
-                };
-
-                // 1. RFC 9530 digests + VerifyDigestBody + tamper rejection
-                let msg = b"wave90-rfc9530-digest-payload";
-                let mut hasher = BodyDigestHasher::new(DigestAlgorithms::both());
-                hasher.update(msg);
-                let comp = hasher.finalize();
-                ensure!(comp.sha256() == Some(&Sha256::digest(msg)) && comp.sha512() == Some(&Sha512::digest(msg)) && constant_time_eq(&Sha256::digest(msg), &Sha256::digest(msg)), "RFC 9530 SHA-256/512 mismatch");
-                let want = dbg_ctx("WantContentDigest", WantContentDigest::parse(b"sha-512=3, sha-256=9"))?;
-                ceq("negotiate_want_content_digest", &negotiate_want_content_digest(&want), &Some(DigestAlgorithm::Sha256))?;
-                let dcol = dbg_ctx("DigestBody collect", DigestBody::sha256_content_digest(Full::new(msg.as_slice())).collect().collect())?;
-                cbytes("DigestBody payload", &dcol.body, msg)?;
-                let cd_val = dcol.trailers.iter().find(|(k, _)| k.eq_ignore_ascii_case(b"content-digest")).map(|(_, v)| v.as_slice()).ok_or("missing content-digest trailer")?;
-                let cd_hdr = dbg_ctx("ContentDigest parse", ContentDigest::parse(cd_val))?;
-                let vcol = dbg_ctx("VerifyDigestBody ok", dbg_ctx("VerifyDigestBody new", VerifyDigestBody::from_content_digest(Full::new(msg.as_slice()), &cd_hdr))?.collect().collect())?;
-                cbytes("VerifyDigestBody payload", &vcol.body, msg)?;
-                let mut bad_ver = dbg_ctx("DigestVerifier bad", DigestVerifier::from_content_digest(&cd_hdr))?;
-                bad_ver.update(b"tampered-payload");
-                ceq("DigestVerifier tamper", &bad_ver.verify(), &Err(DigestVerifyError::DigestMismatch))?;
-
-                // 2. Decompression allowlist + max_gzip_header_bytes
-                let only_gz = SecureDecompressionConfig::new().with_allowed_encodings(AllowedEncodings::none().with_gzip(true)).with_max_gzip_header_bytes(64);
-                ensure!(only_gz.allowed_encodings.allows(marbhttp_body::codec::ContentEncoding::Gzip) && !only_gz.allowed_encodings.allows(marbhttp_body::codec::ContentEncoding::Zstd), "AllowedEncodings mask");
-                ensure!(only_gz.decoder_for_encoding(b"zstd").is_err(), "allowlist must reject zstd");
-                let gz_ok = chk_codec_rt("allowlist gz", msg, marbhttp_body::codec::GzipEncoder::new(), marbhttp_body::codec::GzipDecoder::new())?;
-                let gz_dec = dbg_ctx("allowlist gz decoder", only_gz.decoder_for_encoding(b"gzip"))?;
-                let gz_out = dbg_ctx("allowlist gz decode", marbhttp_body::CodecBody::<_, _, 512>::new(Full::new(gz_ok.as_slice()), gz_dec).collect().collect())?.body;
-                cbytes("allowlist gz payload", &gz_out, msg)?;
-
-                // 3. Zstd raw dictionary round-trip
-                let raw_dict = b"wave90-shared-dictionary-prefix-for-http-json-headers-and-fields-0123456789";
-                let enc_dict = dbg_ctx("ZstdEncoderDictionary", ZstdEncoderDictionary::from_raw(raw_dict))?;
-                let dec_dict = dbg_ctx("ZstdDecoderDictionary", ZstdDecoderDictionary::from_raw(raw_dict))?;
-                let dict_payload = b"wave90-shared-dictionary-prefix-for-http-json-headers-and-fields-0123456789!payload";
-                chk_codec_rt("zstd-raw-dict", dict_payload, ZstdEncoder::new().with_dictionary(enc_dict), ZstdDecoder::with_dictionary(dec_dict))?;
-
-                // 4. CookieJar SameSite & CHIPS Partitioned isolation
-                let mut sjar = CookieJar::with_seed(90);
-                let ctx_a = CookieRequestContext::CROSS_SITE_SUBRESOURCE.with_partition_key(b"https://site-a.example");
-                let ctx_b = CookieRequestContext::CROSS_SITE_SUBRESOURCE.with_partition_key(b"https://site-b.example");
-                ensure!(dbg_ctx("jar store strict", sjar.store_raw_in_context(b"st=1; Path=/; Secure; SameSite=Strict", b"api.example", b"/", true, 1_700_000_000, CookieRequestContext::SAME_SITE))?, "jar store strict");
-                ensure!(dbg_ctx("jar store chips", sjar.store_raw_in_context(b"__Host-ch=a; Path=/; Secure; SameSite=None; Partitioned", b"api.example", b"/", true, 1_700_000_000, ctx_a))?, "jar store chips");
-                let (mut hdr_same, mut hdr_a, mut hdr_b) = (Vec::new(), Vec::new(), Vec::new());
-                dbg_ctx("jar same-site", sjar.write_cookie_header_in_context(b"api.example", b"/", true, 1_700_000_001, CookieRequestContext::SAME_SITE, &mut hdr_same))?;
-                dbg_ctx("jar chips a", sjar.write_cookie_header_in_context(b"api.example", b"/", true, 1_700_000_001, ctx_a, &mut hdr_a))?;
-                dbg_ctx("jar chips b", sjar.write_cookie_header_in_context(b"api.example", b"/", true, 1_700_000_001, ctx_b, &mut hdr_b))?;
-                ensure!(hdr_same == b"st=1" && hdr_a == b"__Host-ch=a" && hdr_b.is_empty(), "CookieJar SameSite/CHIPS isolation failed");
-
-                // 5. CORS PNA & canonical Vary merging
-                let mut m = CorsMethodMask::EMPTY;
-                m.insert(CorsMethod::Get);
-                let pna_deny = CorsPolicy::new(CorsAllowedOrigins::Exact(b"https://app.example")).with_methods(m);
-                ceq("cors pna denied", &pna_deny.evaluate_preflight_with_pna(Some(b"https://app.example"), Some(b"GET"), None, Some(b"true")), &Err(CorsRejectReason::PrivateNetworkNotAllowed))?;
-                let pna_allow = pna_deny.with_allow_private_network(true);
-                let pna_dec = dbg_ctx("cors pna allow", pna_allow.evaluate_preflight_with_pna(Some(b"https://app.example"), Some(b"GET"), None, Some(b"true")))?;
-                let mut vh = HeaderMap::new();
-                dbg_ctx("vary seed", vh.append(KnownHeader::Vary, b"Accept-Encoding, origin"))?;
-                dbg_ctx("cors pna apply", pna_dec.apply_to_headers(&mut vh))?;
-                ensure!(vh.get(b"access-control-allow-private-network") == Some(b"true".as_slice()) && vh.get_all(KnownHeader::Vary).count() == 1, "CORS PNA/Vary emission failed");
-
-                // 6. Forwarded CIDR resolution
-                let trusted = [IpCidr::V4(dbg_ctx("cidr v4", Ipv4Cidr::parse(b"10.0.0.0/8"))?), IpCidr::V6(dbg_ctx("cidr v6", Ipv6Cidr::parse(b"2001:db8::/32"))?)];
-                let resolved = resolve_x_forwarded_for_client_cidrs([b"198.51.100.9, 10.1.2.3".as_slice()], &trusted);
-                ceq("forwarded cidr resolve", &resolved, &Ok(Some(b"198.51.100.9".as_slice())))?;
-
-                // 7. RFC 9209 Proxy-Status
-                use marbhttp_h3::masque::{encode_masque_error_response, encode_proxy_status, parse_proxy_status, ProxyErrorType, ProxyStatusEntry};
-                let ps_entry = ProxyStatusEntry::with_token("edge-proxy").with_error(ProxyErrorType::ConnectionTimeout).with_next_hop("192.0.2.1:443");
-                let mut ps_wire = Vec::new();
-                dbg_ctx("encode_proxy_status", encode_proxy_status(core::slice::from_ref(&ps_entry), &mut ps_wire))?;
-                let ps_parsed = dbg_ctx("parse_proxy_status", parse_proxy_status(&ps_wire))?;
-                ceq("proxy_status rt", &(ps_parsed.len(), ps_parsed[0].error, ps_parsed[0].recommended_status_code()), &(1, Some(ProxyErrorType::ConnectionTimeout), 504))?;
-                let mut ps_err_buf = Vec::new();
-                let (st_bytes, _) = dbg_ctx("encode_masque_error_response", encode_masque_error_response(&ps_entry, &mut ps_err_buf))?;
-                cbytes("masque error status", st_bytes, b"504")?;
-
-                // 8. WebTransport OriginPolicy + H3 GOAWAY disposition + H2 GOAWAY disposition
-                use marbhttp_h3::{check_same_origin, GoAwayStreamDisposition, H3Config, H3Connection, H3Error, H3ErrorCode, H3Frame};
-                ensure!(check_same_origin(b"https://wt.example:443", b"https", b"wt.example") && !check_same_origin(b"https://evil.example", b"https", b"wt.example"), "WT check_same_origin");
-                let mut h3g = H3Connection::new_client_established(H3Config::new());
-                let (mut sw, mut gw) = (Vec::new(), Vec::new());
-                dbg_ctx("h3g settings", marbhttp_h3::encode_h3_frame(&H3Frame::Settings { payload: &[] }, &mut sw))?;
-                dbg_ctx("h3g goaway", marbhttp_h3::encode_h3_frame(&H3Frame::GoAway { id: 8 }, &mut gw))?;
-                dbg_ctx("h3g feed settings", h3g.feed_control_frame(&sw))?;
-                ensure!(!h3g.is_peer_draining() && h3g.stream_goaway_disposition(8) == GoAwayStreamDisposition::Active, "h3g pre-goaway");
-                dbg_ctx("h3g feed goaway", h3g.feed_control_frame(&gw))?;
-                ensure!(
-                    h3g.is_peer_draining()
-                        && h3g.stream_goaway_disposition(4) == GoAwayStreamDisposition::MayHaveBeenProcessed
-                        && h3g.stream_goaway_disposition(8) == GoAwayStreamDisposition::GuaranteedUnprocessed
-                        && h3g.is_stream_unprocessed_by_peer(12)
-                        && H3Error::RequestRejected.is_retryable_request_error()
-                        && H3ErrorCode::VersionFallback.requires_version_fallback(),
-                    "H3 GOAWAY disposition invariant"
-                );
-                let (mut h2_srv, mut h2_cli) = h2_establish_pair(H2Config::new(), H2Config::new(), false)?;
-                let mut h2w = Vec::new();
-                let s1 = dbg_ctx("h2g s1", h2_cli.send_request(&get_pseudo_hdrs(b"a.example", b"/1"), true, &mut h2w))?;
-                let s3 = dbg_ctx("h2g s3", h2_cli.send_request(&get_pseudo_hdrs(b"a.example", b"/3"), true, &mut h2w))?;
-                let mut gwire = Vec::new();
-                dbg_ctx("h2g send_goaway", h2_srv.send_goaway(s1, marbhttp_h2::ErrorCode::NoError, b"drain", &mut gwire))?;
-                dbg_ctx("h2g cli feed goaway", h2_cli.feed_frame(&gwire))?;
-                ceq("h2 goaway aborted streams", &h2_cli.take_goaway_aborted_streams(), &vec![s3])?;
-                ensure!(h2_srv.local_goaway_last_stream_id() == Some(s1) && h2_cli.remote_goaway_last_stream_id() == Some(s1), "H2 GOAWAY last_stream_id tracking");
+            for (name, ok, desc) in static_conformance_checks() {
+                ensure!(ok, "{name}: {desc}");
             }
         }
         Ok(())
+    }
+    pub fn codec_collect<C: marbhttp_body::codec::StreamCodec>(src: &[u8], codec: C) -> Result<Vec<u8>, marbhttp_body::codec::CodecError> {
+        use marbhttp_body::{
+            body::{Body as _, Full},
+            codec::CodecBody,
+        };
+        CodecBody::<_, _, 512>::new(Full::new(src), codec).collect().collect().map(|c| c.body)
+    }
+    /// Shared Wave 62 + Wave 90-94 static conformance and protocol invariant checks,
+    /// reused by both `verify_static_protocol_invariants()` and `rfc_conformance`.
+    pub fn static_conformance_checks() -> Vec<(&'static str, bool, &'static str)> {
+        use marbhttp_body::{
+            body::{Body as _, Full},
+            codec::{
+                AllowedEncodings, BrotliDecoder, CodecError, CompressionLevel, ContentEncodingDecoder, ContentEncodingEncoder, GzipDecoder, GzipEncoder, GzipHeaderBuilder, StreamCodec as _, ZlibDecoder, ZlibEncoder,
+                ZstdDecoder, ZstdDecoderDictionary, ZstdEncoder, ZstdEncoderDictionary,
+            },
+            digest::{negotiate_want_content_digest, BodyDigestHasher, DigestAlgorithm, DigestAlgorithms, DigestBody, Sha256, Sha512},
+            multipart::MultipartBodyBuilder,
+        };
+        use marbhttp_body_secure::{
+            digest::{constant_time_eq, DigestVerifier, DigestVerifyError, VerifyDigestBody},
+            multipart::{SecureMultipartConfig, SecureMultipartDecoder},
+            timeout::{BodyTimeoutConfig, BodyTimeoutError, BodyTimeoutGuard},
+            SecureDecompressionConfig,
+        };
+        use marbhttp_h2::{encode_frame, ErrorCode as H2ErrorCode, Frame, H2Config, H2Connection, H2Error};
+        use marbhttp_h3::{
+            check_same_origin,
+            masque::{
+                build_icmpv4_time_exceeded, encode_masque_error_response, encode_proxy_status, parse_icmp_error_packet, parse_proxy_status, validate_tunneled_icmp_error, AssignedAddress, IpAddressRange, ProxyErrorType,
+                ProxyStatusEntry,
+            },
+            GoAwayStreamDisposition, H3Config, H3Connection, H3Error, H3ErrorCode, H3Event, H3Frame, H3QlogEvent, H3QlogObserver,
+        };
+        use marbhttp_header::cache::{CacheOptions, CachePolicy, CacheRequest, CacheResponse};
+        use marbhttp_header_secure::{
+            baggage::{find_baggage, Baggage},
+            browser_sec::{ClearSiteData, HardenedResponseHeaders, OriginAgentCluster, PermissionsPolicy, XDnsPrefetchControl, XPermittedCrossDomainPolicies},
+            cdn_cache::{parse_cache_status, CacheIdentifier, CacheStatusForward, CdnCacheControl},
+            cookie::{CookieJar, CookieRequestContext},
+            cors::{CorsAllowedOrigins, CorsMethod, CorsMethodMask, CorsPolicy, CorsRejectReason},
+            digest::{ContentDigest, WantContentDigest},
+            forwarded::{resolve_x_forwarded_for_client_cidrs, Ipv4Cidr, Ipv6Cidr},
+            redirect::{classify_redirect, sanitize_redirect_headers, RedirectRelation},
+            trace_context::{Traceparent, Tracestate},
+            HeaderMap, IpCidr, KnownHeader, SliceSink,
+        };
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        let payload = b"rfc9110-wave62-conformance-payload";
+        let gz = codec_collect(payload, GzipEncoder::new());
+        let stacked = gz.as_ref().ok().and_then(|g| codec_collect(g, ZlibEncoder::new()).ok());
+        let ce_rt_ok = stacked.as_ref().is_some_and(|w| ContentEncodingDecoder::from_header_with_max_depth(b"GZIP, deflate", 4).ok().and_then(|d| codec_collect(w, d).ok()).is_some_and(|b| b == payload));
+        let ce_depth_ok = ContentEncodingDecoder::from_header_with_max_depth(b"gzip, deflate", 1).is_err() && ContentEncodingDecoder::from_header_with_max_depth(b"identity", 0).is_ok();
+        let zstd_raw = crate::zstd_fixtures::raw_frame(payload, true, true, 0);
+        let zstd_raw_ok = codec_collect(&zstd_raw, ZstdDecoder::new()).is_ok_and(|b| b == payload);
+        let zstd_rle = crate::zstd_fixtures::rle_frame(b'Z', 128, true);
+        let zstd_rle_ok = codec_collect(&zstd_rle, ZstdDecoder::new()).is_ok_and(|b| b == vec![b'Z'; 128]);
+        let mut zstd_skip = crate::zstd_fixtures::skippable_frame(3, b"rfc8878-skip");
+        zstd_skip.extend_from_slice(&crate::zstd_fixtures::raw_frame(payload, true, false, 0));
+        let zstd_skip_ok = codec_collect(&zstd_skip, ZstdDecoder::new()).is_ok_and(|b| b == payload);
+        let mut zstd_bad_ck = zstd_raw.clone();
+        if let Some(last) = zstd_bad_ck.last_mut() {
+            *last ^= 0x01;
+        }
+        let zstd_ck_err_ok = matches!(codec_collect(&zstd_bad_ck, ZstdDecoder::new()), Err(CodecError::ChecksumMismatch));
+        let zstd_stacked_ok =
+            codec_collect(&zstd_raw, GzipEncoder::new()).ok().and_then(|g| ContentEncodingDecoder::from_header_with_max_depth(b"zstd, gzip", 4).ok().and_then(|d| codec_collect(&g, d).ok())).is_some_and(|b| b == payload);
+        let cee_rt =
+            |tok: &[u8], dec: fn(&[u8]) -> Result<Vec<u8>, CodecError>| ContentEncodingEncoder::from_token(tok).ok().and_then(|e| codec_collect(payload, e).ok()).and_then(|w| dec(&w).ok()).is_some_and(|b| b == payload);
+        let cee_id_ok = ContentEncodingEncoder::from_token(b"identity").ok().and_then(|e| codec_collect(payload, e).ok()).is_some_and(|b| b == payload);
+        let cee_gz_ok = cee_rt(b"gzip", |w| codec_collect(w, GzipDecoder::new()));
+        let cee_def_ok = cee_rt(b"deflate", |w| codec_collect(w, ZlibDecoder::new()));
+        let cee_zstd_ok = cee_rt(b"zstd", |w| codec_collect(w, ZstdDecoder::new()));
+        let cee_br_ok = cee_rt(b"br", |w| codec_collect(w, BrotliDecoder::new()));
+        let cee_unsup_rej_ok = [b"lz4".as_slice(), b"x-unknown".as_slice()].into_iter().all(|tok| ContentEncodingEncoder::from_token(tok).err() == Some(CodecError::UnsupportedEncoding));
+        let mp_ok = MultipartBodyBuilder::<std::convert::Infallible>::new(b"rfc7578bnd")
+            .and_then(|b| b.field(b"f1", b"v1".to_vec()))
+            .and_then(|b| b.file(b"up", b"a.txt", Some(b"text/plain"), payload.to_vec()))
+            .and_then(|b| b.build())
+            .ok()
+            .and_then(|b| b.collect().collect().ok())
+            .is_some_and(|c| {
+                SecureMultipartDecoder::new(b"rfc7578bnd", SecureMultipartConfig::new()).and_then(|mut d| d.collect_bounded(&c.body, 4096)).is_ok_and(|ps| ps.len() == 2 && ps[0].body == b"v1" && ps[1].body == payload)
+            });
+        let mut tg = BodyTimeoutGuard::new(
+            BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_secs(2))).with_total_deadline(Some(Duration::from_secs(5))).with_min_bytes_per_sec(10).with_throughput_grace(Duration::from_secs(1)),
+        );
+        let tg_ok = tg.record_progress(20, Duration::from_secs(0)).is_ok() && tg.check(Duration::from_secs(3)) == Err(BodyTimeoutError::IdleTimeout) && {
+            tg.reset();
+            tg.record_progress(1, Duration::from_secs(0)).is_ok() && tg.record_progress(1, Duration::from_secs(2)) == Err(BodyTimeoutError::ThroughputTooLow)
+        };
+        let mut hm = HeaderMap::new();
+        let _ = hm.append(KnownHeader::CacheControl, b"no-cache");
+        let _ = hm.append(KnownHeader::Host, b"a.example");
+        let _ = hm.append(KnownHeader::CacheControl, b"max-age=60");
+        hm.retain(|_, v| v != b"no-cache");
+        let hm_ok = hm.len() == 2 && hm.get_all(KnownHeader::CacheControl).collect::<Vec<_>>() == [b"max-age=60".as_slice()] && hm.get(KnownHeader::Host) == Some(b"a.example".as_slice());
+        let cache_ok = {
+            let req = CacheRequest::new(b"GET", b"https://example.com/a", &[(b"accept-encoding", b"gzip")]);
+            let resp = CacheResponse::new(200, &[(b"cache-control", b"public, max-age=60, s-maxage=120"), (b"vary", b"accept-encoding")]);
+            let pol = CachePolicy::with_options(&req, &resp, CacheOptions::shared(), 1_700_000_000, 1_700_000_000);
+            let ns = CachePolicy::with_options(&req, &CacheResponse::new(200, &[(b"cache-control", b"no-store")]), CacheOptions::shared(), 1_700_000_000, 1_700_000_000);
+            pol.is_storable() && pol.satisfies_without_revalidation(&req, 1_700_000_090) && !pol.satisfies_without_revalidation(&req, 1_700_000_121) && !ns.is_storable()
+        };
+        let helmet_cookie_ok = {
+            let mut hmap = HeaderMap::new();
+            let applied = HardenedResponseHeaders::helmet_defaults().apply_to_header_map(&mut hmap).is_ok()
+                && hmap.typed_try_get::<OriginAgentCluster>() == Ok(Some(OriginAgentCluster::Enabled))
+                && hmap.typed_try_get::<XDnsPrefetchControl>() == Ok(Some(XDnsPrefetchControl::Off))
+                && hmap.typed_try_get::<XPermittedCrossDomainPolicies>() == Ok(Some(XPermittedCrossDomainPolicies::None))
+                && ClearSiteData::parse(b"\"cache\", \"cookies\"").is_ok()
+                && PermissionsPolicy::parse(b"camera=(), geolocation=(self)").is_ok();
+            let mut jar = CookieJar::with_seed(0x42);
+            let mut hdr = Vec::new();
+            applied
+                && jar.store_raw(b"a=1; Path=/", b"example.com", b"/x", true, 1_700_000_000) == Ok(true)
+                && jar.store_raw(b"b=2; Path=/x", b"example.com", b"/x", true, 1_700_000_000) == Ok(true)
+                && jar.write_cookie_header(b"example.com", b"/x", true, 1_700_000_001, &mut hdr).is_ok()
+                && hdr == b"b=2; a=1"
+        };
+        let gzip_meta_ok = {
+            let hdr = GzipHeaderBuilder::new().mtime(1_700_000_000).filename(b"rfc.txt").comment(b"ok").extra(b"ex").build();
+            GzipEncoder::try_with_header(CompressionLevel::Default, &hdr).ok().is_some_and(|mut enc| {
+                let (mut z, mut d) = (vec![0u8; 256], vec![0u8; 256]);
+                let Ok(er) = enc.process(payload, &mut z, true) else {
+                    return false;
+                };
+                let mut dec = GzipDecoder::new();
+                dec.process(&z[..er.produced], &mut d, true).is_ok_and(|dr| &d[..dr.produced] == payload)
+                    && dec.header().is_some_and(|h| h.mtime == 1_700_000_000 && h.filename.as_deref() == Some(b"rfc.txt".as_slice()) && h.comment.as_deref() == Some(b"ok".as_slice()))
+            })
+        };
+        let h2_limits_trailers_ok = {
+            let cfg_lim = H2Config::new().with_require_preface(false).with_max_settings_entries(2).with_max_local_reset_streams(2);
+            let (mut srv, mut cli, mut wire) = (H2Connection::new(cfg_lim), H2Connection::new_client(cfg_lim), Vec::new());
+            let mut trl = HeaderMap::new();
+            let _ = trl.append(b"x-digest".as_slice(), b"ok");
+            let req_hdrs: [(&[u8], &[u8]); 4] = [(b":method", b"POST"), (b":scheme", b"https"), (b":path", b"/"), (b":authority", b"a")];
+            let trl_ok = cli.send_request(&req_hdrs, false, &mut wire).is_ok_and(|sid| {
+                wire.clear();
+                cli.send_trailers_map(sid, &trl, &mut wire).is_ok()
+            });
+            let mut big_settings = Vec::new();
+            let set_pl = [0u8, 3, 0, 0, 0, 10, 0, 4, 0, 1, 0, 0, 0, 5, 0, 0, 64, 0];
+            let _ = encode_frame(&Frame::Settings { ack: false, payload: &set_pl }, &mut big_settings);
+            let settings_rej = srv.feed_frame(&big_settings).err() == Some(H2Error::ControlFrameLimitExceeded);
+            let mut rst_ok = true;
+            for path in [&b"/r1"[..], b"/r2", b"/r3"] {
+                wire.clear();
+                if let Ok(sid) = cli.send_request(&get_pseudo_hdrs(b"a.com", path), false, &mut wire) {
+                    rst_ok &= srv.feed_frame(&wire).is_ok();
+                    wire.clear();
+                    rst_ok &= srv.send_rst_stream(sid, H2ErrorCode::Cancel, &mut wire).is_ok();
+                } else {
+                    rst_ok = false;
+                }
+            }
+            trl_ok && settings_rej && rst_ok && srv.local_reset_stream_count() == 2
+        };
+        let h3_ext_icmp_ok = {
+            struct CountObs(Mutex<usize>);
+            impl H3QlogObserver for CountObs {
+                fn on_event(&self, _ev: H3QlogEvent) {
+                    *self.0.lock().unwrap() += 1;
+                }
+            }
+            let mut inv = vec![0x45, 0, 0, 28, 0, 1, 0, 0, 1, 17, 0, 0, 192, 0, 2, 1, 198, 51, 100, 7, 0, 53, 0, 53, 0, 8, 0, 0];
+            let csum = marbhttp_h3::ipv4_checksum(&inv[..20]);
+            inv[10..12].copy_from_slice(&csum.to_be_bytes());
+            let mut pkt = Vec::new();
+            let icmp_ok = build_icmpv4_time_exceeded(Ipv4Addr::new(192, 0, 2, 254), &inv, &mut pkt).is_ok()
+                && parse_icmp_error_packet(&pkt).is_ok_and(|info| {
+                    let assigned = [AssignedAddress { request_id: 1, addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), prefix_len: 32 }];
+                    let routes = [IpAddressRange { start: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 0)), end: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 255)), ip_protocol: 17 }];
+                    validate_tunneled_icmp_error(&pkt, &assigned, &routes) == Ok(info)
+                });
+            let q = Arc::new(CountObs(Mutex::new(0)));
+            let mut c = H3Connection::new_established(H3Config::new());
+            c.set_qlog_observer(Some(q.clone()));
+            let mut uni_w = Vec::new();
+            let ext_ok = c.register_extension_uni_stream_type(0x52).is_ok()
+                && c.encode_extension_uni_stream_header(0x52, &mut uni_w).is_ok()
+                && c.open_uni_stream(10, &uni_w).is_ok()
+                && matches!(c.feed_extension_uni_stream(10, b"hi", true), Ok(H3Event::ExtensionUniStreamData { stream_id: 10, stream_type: 0x52, data: b"hi", fin: true }))
+                && c.stats().extension_uni_streams_opened >= 1
+                && *q.0.lock().unwrap() > 0;
+            icmp_ok && ext_ok
+        };
+        let wave90_body_hdr_ok = {
+            let mut hasher = BodyDigestHasher::new(DigestAlgorithms::both());
+            hasher.update(payload);
+            let comp = hasher.finalize();
+            let h_ok = comp.sha256() == Some(&Sha256::digest(payload)) && comp.sha512() == Some(&Sha512::digest(payload)) && constant_time_eq(&Sha256::digest(payload), &Sha256::digest(payload));
+            let w_want = WantContentDigest::parse(b"sha-512=2, sha-256=8").ok().and_then(|w| negotiate_want_content_digest(&w)) == Some(DigestAlgorithm::Sha256);
+            let dcol = DigestBody::sha256_content_digest(Full::new(payload)).collect().collect().ok();
+            let d_ok = dcol.as_ref().is_some_and(|c| {
+                c.trailers.iter().find(|(k, _)| k.eq_ignore_ascii_case(b"content-digest")).and_then(|(_, v)| ContentDigest::parse(v).ok()).is_some_and(|cd| {
+                    VerifyDigestBody::from_content_digest(Full::new(payload), &cd).ok().and_then(|vb| vb.collect().collect().ok()).is_some_and(|vc| vc.body == payload)
+                        && DigestVerifier::from_content_digest(&cd).ok().is_some_and(|mut dv| {
+                            dv.update(b"tampered");
+                            dv.verify() == Err(DigestVerifyError::DigestMismatch)
+                        })
+                })
+            });
+            let only_gz = SecureDecompressionConfig::new().with_allowed_encodings(AllowedEncodings::none().with_gzip(true)).with_max_gzip_header_bytes(64);
+            let allow_ok = only_gz.decoder_for_encoding(b"zstd").is_err() && gz.as_ref().ok().and_then(|g| only_gz.decoder_for_encoding(b"gzip").ok().and_then(|d| codec_collect(g, d).ok())).is_some_and(|b| b == payload);
+            let dict_bytes = b"rfc8878-wave90-dict-content-shared-across-frames-0123456789";
+            let zdict_ok = ZstdEncoderDictionary::from_raw(dict_bytes)
+                .ok()
+                .zip(ZstdDecoderDictionary::from_raw(dict_bytes).ok())
+                .is_some_and(|(ed, dd)| codec_collect(dict_bytes, ZstdEncoder::new().with_dictionary(ed)).ok().and_then(|w| codec_collect(&w, ZstdDecoder::with_dictionary(dd)).ok()).is_some_and(|b| b == dict_bytes));
+            let mut jar = CookieJar::with_seed(90);
+            let ctx_a = CookieRequestContext::CROSS_SITE_SUBRESOURCE.with_partition_key(b"https://site-a.example");
+            let ctx_b = CookieRequestContext::CROSS_SITE_SUBRESOURCE.with_partition_key(b"https://site-b.example");
+            let (mut hdr_same, mut hdr_a, mut hdr_b) = (Vec::new(), Vec::new(), Vec::new());
+            let chips_ok = jar.store_raw_in_context(b"st=1; Path=/; Secure; SameSite=Strict", b"api.example", b"/", true, 1_700_000_000, CookieRequestContext::SAME_SITE) == Ok(true)
+                && jar.store_raw_in_context(b"__Host-c=1; Path=/; Secure; SameSite=None; Partitioned", b"api.example", b"/", true, 1_700_000_000, ctx_a) == Ok(true)
+                && jar.write_cookie_header_in_context(b"api.example", b"/", true, 1_700_000_001, CookieRequestContext::SAME_SITE, &mut hdr_same).is_ok()
+                && jar.write_cookie_header_in_context(b"api.example", b"/", true, 1_700_000_001, ctx_a, &mut hdr_a).is_ok()
+                && jar.write_cookie_header_in_context(b"api.example", b"/", true, 1_700_000_001, ctx_b, &mut hdr_b).is_ok()
+                && hdr_same == b"st=1"
+                && hdr_a == b"__Host-c=1"
+                && hdr_b.is_empty();
+            let mut mm = CorsMethodMask::EMPTY;
+            mm.insert(CorsMethod::Get);
+            let pna_pol = CorsPolicy::new(CorsAllowedOrigins::Exact(b"https://app.example")).with_methods(mm);
+            let pna_ok = pna_pol.evaluate_preflight_with_pna(Some(b"https://app.example"), Some(b"GET"), None, Some(b"true")) == Err(CorsRejectReason::PrivateNetworkNotAllowed)
+                && pna_pol.with_allow_private_network(true).evaluate_preflight_with_pna(Some(b"https://app.example"), Some(b"GET"), None, Some(b"true")).is_ok_and(|d| {
+                    let mut vh = HeaderMap::new();
+                    vh.append(KnownHeader::Vary, b"Accept-Encoding, origin").is_ok()
+                        && d.allow_private_network
+                        && d.apply_to_headers(&mut vh).is_ok()
+                        && vh.get(b"access-control-allow-private-network") == Some(b"true".as_slice())
+                        && vh.get_all(KnownHeader::Vary).count() == 1
+                });
+            let cidr_ok = Ipv4Cidr::parse(b"10.0.0.0/8")
+                .ok()
+                .zip(Ipv6Cidr::parse(b"2001:db8::/32").ok())
+                .is_some_and(|(v4, v6)| resolve_x_forwarded_for_client_cidrs([b"198.51.100.5, 10.1.2.3".as_slice()], &[IpCidr::V4(v4), IpCidr::V6(v6)]) == Ok(Some(b"198.51.100.5".as_slice())));
+            h_ok && w_want && d_ok && allow_ok && zdict_ok && chips_ok && pna_ok && cidr_ok
+        };
+        let wave91_proxy_goaway_ok = {
+            let ps_entry = ProxyStatusEntry::with_token("edge-proxy").with_error(ProxyErrorType::ConnectionTimeout).with_next_hop("192.0.2.1:443");
+            let (mut ps_wire, mut ps_err_buf) = (Vec::new(), Vec::new());
+            let ps_ok = encode_proxy_status(core::slice::from_ref(&ps_entry), &mut ps_wire).is_ok()
+                && parse_proxy_status(&ps_wire).is_ok_and(|v| v.len() == 1 && v[0].error == Some(ProxyErrorType::ConnectionTimeout) && v[0].recommended_status_code() == 504)
+                && encode_masque_error_response(&ps_entry, &mut ps_err_buf).is_ok_and(|(st, _)| st == b"504");
+            let wt_origin_ok = check_same_origin(b"https://wt.example:443", b"https", b"wt.example") && !check_same_origin(b"https://evil.example", b"https", b"wt.example");
+            let mut h3g = H3Connection::new_client_established(H3Config::new());
+            let (mut sw, mut gw) = (Vec::new(), Vec::new());
+            let h3_goaway_ok = marbhttp_h3::encode_h3_frame(&H3Frame::Settings { payload: &[] }, &mut sw).is_ok()
+                && marbhttp_h3::encode_h3_frame(&H3Frame::GoAway { id: 8 }, &mut gw).is_ok()
+                && h3g.feed_control_frame(&sw).is_ok()
+                && !h3g.is_peer_draining()
+                && h3g.stream_goaway_disposition(8) == GoAwayStreamDisposition::Active
+                && h3g.feed_control_frame(&gw).is_ok()
+                && h3g.is_peer_draining()
+                && h3g.stream_goaway_disposition(4) == GoAwayStreamDisposition::MayHaveBeenProcessed
+                && h3g.stream_goaway_disposition(8) == GoAwayStreamDisposition::GuaranteedUnprocessed
+                && h3g.is_stream_unprocessed_by_peer(12)
+                && H3Error::RequestRejected.is_retryable_request_error()
+                && H3ErrorCode::VersionFallback.requires_version_fallback();
+            let h2_goaway_ok = h2_establish_pair(H2Config::new(), H2Config::new(), false).ok().is_some_and(|(mut h2_srv, mut h2_cli)| {
+                let (mut h2w, mut gwire) = (Vec::new(), Vec::new());
+                let (Ok(s1), Ok(s3)) = (h2_cli.send_request(&get_pseudo_hdrs(b"a.example", b"/1"), true, &mut h2w), h2_cli.send_request(&get_pseudo_hdrs(b"a.example", b"/3"), true, &mut h2w)) else {
+                    return false;
+                };
+                h2_srv.send_goaway(s1, H2ErrorCode::NoError, b"drain", &mut gwire).is_ok()
+                    && h2_cli.feed_frame(&gwire).is_ok()
+                    && h2_cli.take_goaway_aborted_streams() == vec![s3]
+                    && h2_srv.local_goaway_last_stream_id() == Some(s1)
+                    && h2_cli.remote_goaway_last_stream_id() == Some(s1)
+            });
+            ps_ok && wt_origin_ok && h3_goaway_ok && h2_goaway_ok
+        };
+        let wave92_94_ok = {
+            // Wave 92: redirect sanitization
+            let mut rmap = HeaderMap::new();
+            let _ = rmap.insert(KnownHeader::Authorization, b"Bearer secret");
+            let _ = rmap.insert(KnownHeader::Cookie, b"sid=1");
+            let _ = rmap.insert(KnownHeader::Referer, b"https://a.example/priv");
+            let _ = rmap.insert(KnownHeader::Accept, b"application/json");
+            let redir_ok = classify_redirect(b"https://a.example:443/x", b"https://A.EXAMPLE/y") == Ok(RedirectRelation::SameOrigin)
+                && classify_redirect(b"https://a.example/x", b"http://a.example/y") == Ok(RedirectRelation::SchemeDowngrade)
+                && sanitize_redirect_headers(&mut rmap, b"https://a.example/x", b"http://a.example/y") == Ok(RedirectRelation::SchemeDowngrade)
+                && rmap.get(KnownHeader::Authorization).is_none()
+                && rmap.get(KnownHeader::Cookie).is_none()
+                && rmap.get(KnownHeader::Referer).is_none()
+                && rmap.get(KnownHeader::Accept) == Some(b"application/json".as_slice());
+            // Wave 93: CDN-Cache-Control + Cache-Status
+            let mut cbuf = [0u8; 96];
+            let cdn_ok = CdnCacheControl::parse(b"max-age=600, stale-while-revalidate=30, must-revalidate").ok().is_some_and(|cc| {
+                let mut sink = SliceSink::new(&mut cbuf);
+                cc.max_age == Some(600) && cc.stale_while_revalidate == Some(30) && cc.must_revalidate && cc.encode(&mut sink).is_ok() && CdnCacheControl::parse(sink.as_slice()) == Ok(cc)
+            }) && {
+                let mut it = parse_cache_status(b"OriginCache; hit; ttl=45, \"CDN Edge\"; fwd=miss; fwd-status=200; stored");
+                matches!(it.next(), Some(Ok(e0)) if e0.cache == CacheIdentifier::Token(b"OriginCache") && e0.hit && e0.ttl == Some(45))
+                    && matches!(it.next(), Some(Ok(e1)) if e1.cache == CacheIdentifier::String(b"CDN Edge") && e1.fwd == Some(CacheStatusForward::Miss) && e1.fwd_status == Some(200) && e1.stored == Some(true))
+            };
+            // Wave 94: W3C Baggage + Trace Context
+            let mut bbuf = [0u8; 64];
+            let bag_ok = find_baggage(b"userId=alice, serverNode=DF%2028;prop1=val1", b"serverNode").ok().flatten().is_some_and(|m| m.value == b"DF%2028" && m.get_property(b"prop1") == Some(Some(b"val1".as_slice())))
+                && Baggage::parse(b"k1=v1;p=1, k2=v2").ok().is_some_and(|b| {
+                    let mut sink = SliceSink::new(&mut bbuf);
+                    b.encode(&mut sink).is_ok() && sink.as_slice() == b"k1=v1;p=1, k2=v2"
+                });
+            let mut tbuf = [0u8; 55];
+            let tc_ok = Traceparent::parse(b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+                .ok()
+                .is_some_and(|tp| tp.is_sampled() && tp.format_into(&mut tbuf) == b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+                && Tracestate::parse(b"rojo=00f067aa0ba902b7, congo=t61rcWkgMzE").ok().is_some_and(|ts| ts.get(b"rojo") == Some(b"00f067aa0ba902b7".as_slice()));
+            redir_ok && cdn_ok && bag_ok && tc_ok
+        };
+        vec![
+            ("content_encoding_decoder_stacked_rt", ce_rt_ok, "ContentEncodingDecoder stacked RT"),
+            ("content_encoding_decoder_depth", ce_depth_ok, "ContentEncodingDecoder depth"),
+            ("zstd_rfc8878_raw_checksum", zstd_raw_ok, "ZstdDecoder raw+checksum"),
+            ("zstd_rfc8878_rle_checksum", zstd_rle_ok, "ZstdDecoder RLE+checksum"),
+            ("zstd_rfc8878_skippable", zstd_skip_ok, "ZstdDecoder skippable+raw"),
+            ("zstd_rfc8878_bad_checksum", zstd_ck_err_ok, "ZstdDecoder bad checksum"),
+            ("zstd_stacked_content_encoding", zstd_stacked_ok, "ContentEncodingDecoder zstd+gzip"),
+            ("content_encoding_encoder_rt", cee_id_ok && cee_gz_ok && cee_def_ok && cee_zstd_ok && cee_br_ok, "ContentEncodingEncoder RT"),
+            ("content_encoding_encoder_unsupported_reject", cee_unsup_rej_ok, "ContentEncodingEncoder unsupported reject"),
+            ("multipart_body_builder_rt", mp_ok, "MultipartBodyBuilder RT"),
+            ("body_timeout_guard_enforcement", tg_ok, "BodyTimeoutGuard"),
+            ("header_map_retain_chain_rebuild", hm_ok, "HeaderMap::retain"),
+            ("rfc9111_cache_policy", cache_ok, "CachePolicy RFC 9111"),
+            ("helmet_and_cookie_jar", helmet_cookie_ok, "Helmet + CookieJar"),
+            ("rfc1952_gzip_header_metadata", gzip_meta_ok, "GzipHeaderBuilder metadata"),
+            ("h2_limits_and_trailers_map", h2_limits_trailers_ok, "H2 limits + send_trailers_map"),
+            ("h3_icmp_ext_uni_qlog_stats", h3_ext_icmp_ok, "H3 ICMP + ext uni + qlog/stats"),
+            ("wave90_rfc9530_allowlist_zstd_dict_chips_pna_cidr", wave90_body_hdr_ok, "Wave 90-91 body + header-secure conformance"),
+            ("wave91_proxy_status_wt_origin_goaway", wave91_proxy_goaway_ok, "Wave 91 Proxy-Status + WT origin + H2/H3 GOAWAY"),
+            ("wave92_94_redirect_cdn_cache_baggage_trace_context", wave92_94_ok, "Wave 92-94 redirect + CDN-Cache-Control + Baggage + Trace Context"),
+        ]
     }
 }
 

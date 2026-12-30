@@ -1787,11 +1787,12 @@ mod quinn_proto_integration {
         }
         fn handshake_data(&self) -> Option<Box<dyn Any>> {
             self.peer_params.as_ref().map(|_| {
+                #[cfg(feature = "quinn-proto-ring")]
                 if self.use_rustls_handshake_data {
-                    Box::new(quinn_proto::crypto::rustls::HandshakeData { protocol: self.alpn.clone(), server_name: None }) as Box<dyn Any>
-                } else {
-                    Box::new(self.alpn.clone()) as Box<dyn Any>
+                    return Box::new(quinn_proto::crypto::rustls::HandshakeData { protocol: self.alpn.clone(), server_name: None }) as Box<dyn Any>;
                 }
+                let _ = self.use_rustls_handshake_data;
+                Box::new(self.alpn.clone()) as Box<dyn Any>
             })
         }
         fn peer_identity(&self) -> Option<Box<dyn Any>> {
@@ -2235,6 +2236,12 @@ mod quinn_proto_integration {
         assert_eq!(ctr.connection_mut().send_stream(id).priority().unwrap(), 7);
         cdrv.set_stream_priority_with_transport(&mut ctr, sid, H3Priority { urgency: 7, incremental: false });
         assert_eq!(ctr.connection_mut().send_stream(id).priority().unwrap(), 0);
+
+        let dbg = format!("{ctr:?}");
+        assert!(dbg.contains("QuinnProtoTransport") && dbg.contains("is_closed"));
+        let large_payload = vec![0x42u8; 700];
+        let sent = ctr.send_datagram_parts(&[0x00, 0x00], &large_payload).unwrap();
+        assert_eq!(sent, 702);
     }
 }
 
@@ -2583,4 +2590,182 @@ fn p1_27ccb203_streaming_large_data_frames_exceeding_max_frame_payload_size() {
     }
     assert_eq!(push_recv, push_body);
     assert!(push_fin);
+}
+
+#[test]
+fn p1_split_data_header_and_non_minimal_varint_data_stream_without_frame_too_large() {
+    let cfg = H3Config::new().with_max_frame_payload_size(128).with_max_body(4096);
+    let mut srv = H3TransportDriver::new(H3Connection::new_established(cfg));
+    let mut tr = MockTransport::default();
+    let mut cli_c = H3Connection::new_client_established(H3Config::new());
+
+    // 1. Split DATA frame header across chunks: 1 byte [0x00], then varint length (1024) + 1024B payload.
+    let mut req_hdr = Vec::new();
+    cli_c.send_headers(0, &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/split")], &mut req_hdr, None).unwrap();
+    srv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 0, data: &req_hdr, fin: false }, |_, _| {}).unwrap();
+    let mut data_wire = Vec::new();
+    H3FrameHeader { frame_type: H3FrameType::Data, length: 1024 }.encode(&mut data_wire).unwrap();
+    let payload = vec![0xab; 1024];
+    data_wire.extend_from_slice(&payload);
+    let mut got = Vec::new();
+    let mut got_fin = false;
+    srv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 0, data: &data_wire[..1], fin: false }, |_, _| {}).unwrap();
+    srv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 0, data: &data_wire[1..], fin: true }, |ev, _| {
+        if let H3Event::Data { data, fin, .. } = ev {
+            got.extend_from_slice(data);
+            got_fin |= fin;
+        }
+    })
+    .unwrap();
+    assert_eq!(got, payload);
+    assert!(got_fin);
+
+    // 2. Non-minimal 2-byte varint DATA frame type (0x40, 0x00) with 1024B payload (> max_frame_payload_size=128).
+    let mut wire2 = Vec::new();
+    cli_c.send_headers(4, &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/nonmin")], &mut wire2, None).unwrap();
+    wire2.extend_from_slice(&[0x40, 0x00, 0x44, 0x00]); // 2-byte varint type=0, 2-byte varint len=1024
+    wire2.extend_from_slice(&payload);
+    let mut got2 = Vec::new();
+    let mut got2_fin = false;
+    srv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 4, data: &wire2, fin: true }, |ev, _| {
+        if let H3Event::Data { data, fin, .. } = ev {
+            got2.extend_from_slice(data);
+            got2_fin |= fin;
+        }
+    })
+    .unwrap();
+    assert_eq!(got2, payload);
+    assert!(got2_fin);
+}
+
+#[test]
+fn p1_qpack_unblocked_priority_sync_and_stalled_high_prio_not_starved() {
+    // 1. QPACK-unblocked request stream syncs non-default priority to QuicTransport.
+    let cfg = H3Config::new().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(8);
+    let mut sdrv = H3TransportDriver::new(H3Connection::new_established(cfg));
+    let mut cconn = H3Connection::new_client_established(cfg);
+    let mut str_tr = MockTransport::default();
+    let mut ctrl = Vec::new();
+    sdrv.connection().encode_local_control_stream(&mut ctrl).unwrap();
+    let (_, n0) = cconn.open_uni_stream(3, &ctrl).unwrap();
+    cconn.feed_control_frame(&ctrl[n0..]).unwrap();
+
+    let (mut req_wire, mut enc_stream) = (Vec::new(), Vec::new());
+    let req_hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"prio.example"), (b":path", b"/urgent"), (b"priority", b"u=1, i"), (b"x-custom-dyn", b"force-dyn-insert")];
+    cconn.send_headers(0, req_hdrs, &mut req_wire, Some(&mut enc_stream)).unwrap();
+    assert!(!enc_stream.is_empty());
+
+    // Deliver request BEFORE QPACK encoder stream -> blocked!
+    sdrv.process_event(&mut str_tr, TransportEvent::BidiStreamData { stream_id: 0, data: &req_wire, fin: true }, |_, _| {}).unwrap();
+    assert!(!str_tr.priorities.iter().any(|&(sid, _)| sid == 0));
+
+    // Now deliver QPACK encoder stream -> unblocks stream 0 and syncs priority (u=1, i=true).
+    let mut uni_enc = vec![0x02];
+    uni_enc.extend_from_slice(&enc_stream);
+    sdrv.process_event(&mut str_tr, TransportEvent::UniStreamData { stream_id: 6, data: &uni_enc, fin: false }, |_, _| {}).unwrap();
+    assert!(str_tr.priorities.contains(&(0, H3Priority { urgency: 1, incremental: true })), "unblocked stream must sync priority to transport");
+
+    // 2. Stalled high-priority stream is retried in flush_pending once capacity opens instead of starving.
+    let mut drv = H3TransportDriver::new(H3Connection::new_established(H3Config::new()));
+    let mut tr = MockTransport { stall_bidi: true, ..Default::default() }; // stall both streams initially
+    drv.set_stream_priority(0, H3Priority { urgency: 0, incremental: false });
+    drv.set_stream_priority(4, H3Priority { urgency: 6, incremental: false });
+    let resp: &[(&[u8], &[u8])] = &[(b":status", b"200")];
+    let body = vec![b'x'; 64];
+    drv.send_response(&mut tr, 0, resp, Some(&body), true).unwrap();
+    drv.send_response(&mut tr, 4, resp, Some(&body), true).unwrap();
+    // Flush once while blocked -> marks stream 0 stalled.
+    assert_eq!(drv.flush_pending(&mut tr).unwrap(), 0);
+    // Open capacity and call flush_pending (without on_stream_writable): stream 0 (u=0) must flush BEFORE stream 4 (u=6)!
+    tr.stall_bidi = false;
+    tr.max_chunk = Some(16);
+    tr.bidi.clear();
+    let flushed = drv.flush_pending(&mut tr).unwrap();
+    assert!(flushed > 0);
+    assert_eq!(tr.bidi[0].0, 0, "high-priority stalled stream 0 must be retried ahead of low-priority stream 4");
+}
+
+#[test]
+fn p1_stop_sending_on_local_uni_stream_rejected() {
+    let mut drv = H3TransportDriver::new(H3Connection::new_established(H3Config::new()));
+    let mut tr = MockTransport::default();
+    // Server local uni streams have (sid & 0x03) == 0x03 (e.g. 3, 7, 11).
+    assert_eq!(drv.stop_sending_uni_stream(&mut tr, 11, H3ErrorCode::NoError), Err(H3Error::IdError));
+    assert!(tr.stopped.is_empty());
+    // Peer (client-initiated) uni stream 10 is valid for STOP_SENDING.
+    drv.stop_sending_uni_stream(&mut tr, 10, H3ErrorCode::NoError).unwrap();
+    assert_eq!(tr.stopped, vec![(10, H3ErrorCode::NoError)]);
+}
+
+#[test]
+fn p2_rfc8470_early_data_and_425_too_early_flow() {
+    assert_eq!(EARLY_DATA_HEADER, (b"early-data".as_slice(), b"1".as_slice()));
+    assert_eq!(STATUS_TOO_EARLY, 425);
+    assert!(has_early_data_header([(b"Early-Data".as_slice(), b" 1 ".as_slice())]));
+    assert!(!has_early_data_header([(b"early-data".as_slice(), b"0".as_slice())]));
+
+    let mut srv = H3TransportDriver::new(H3Connection::new_established(H3Config::new().with_zero_rtt_policy(ZeroRttPolicy::RejectNonIdempotent)));
+    let mut tr = MockTransport::default();
+    let mut cli_c = H3Connection::new_client_established(H3Config::new());
+
+    // 1-RTT POST carrying Early-Data: 1 (e.g. forwarded by reverse proxy per RFC 8470 §5.1).
+    let mut req_wire = Vec::new();
+    cli_c.send_headers(0, &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"api.example"), (b":path", b"/pay"), EARLY_DATA_HEADER], &mut req_wire, None).unwrap();
+    let mut should_reject = false;
+    let mut is_early = false;
+    srv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 0, data: &req_wire, fin: true }, |ev, c| {
+        if let H3Event::RequestHeaders { head, level, .. } = ev {
+            is_early = c.is_early_data_request(level);
+            should_reject = c.should_reject_too_early(level, &head);
+        }
+    })
+    .unwrap();
+    assert!(is_early && should_reject);
+
+    // Driver sends 425 Too Early response with fin=true.
+    srv.send_too_early_response(&mut tr, 0).unwrap();
+    let (sid, resp_bytes, fin) = tr.bidi.pop().unwrap();
+    assert_eq!((sid, fin), (0, true));
+    let (H3Event::Response { head, .. }, _) = cli_c.feed_response_frame(0, &resp_bytes, true).unwrap() else {
+        panic!("expected 425 Response");
+    };
+    assert_eq!(head.status, STATUS_TOO_EARLY);
+
+    // Direct H3Connection::encode_too_early_response also encodes 425.
+    let mut direct = Vec::new();
+    srv.connection_mut().encode_too_early_response(4, &mut direct).unwrap();
+    let (H3Event::Response { head: h2, .. }, _) = cli_c.feed_response_frame(4, &direct, true).unwrap() else {
+        panic!("expected 425 Response");
+    };
+    assert_eq!(h2.status, 425);
+}
+
+#[test]
+fn p2_cached_response_fast_path_streaming_and_large_body() {
+    let mut drv = H3TransportDriver::new(H3Connection::new_established(H3Config::new()));
+    let mut tr = MockTransport::default();
+    drv.set_local_qpack_encoder_stream(7);
+    let resp: &[(&[u8], &[u8])] = &[(b":status", b"200"), (b"content-type", b"application/octet-stream")];
+
+    // Warm static encoder section cache on stream 0.
+    drv.send_response(&mut tr, 0, resp, Some(b"ok"), true).unwrap();
+
+    // Streaming response (fin = false) followed by send_data on stream 4.
+    drv.send_response(&mut tr, 4, resp, Some(b"chunk1"), false).unwrap();
+    drv.send_data(&mut tr, 4, b"chunk2", true).unwrap();
+
+    // Large body (4096B > old 96B limit) on stream 8 hits cached heap fast path cleanly.
+    let big = vec![0x5au8; 4096];
+    drv.send_response(&mut tr, 8, resp, Some(&big), true).unwrap();
+
+    let mut cli_c = H3Connection::new_client_established(H3Config::new());
+    let s8_wire: Vec<u8> = tr.bidi.iter().filter(|(id, _, _)| *id == 8).flat_map(|(_, b, _)| b.iter().copied()).collect();
+    let (H3Event::Response { head, .. }, n0) = cli_c.feed_response_frame(8, &s8_wire, true).unwrap() else {
+        panic!("expected Response");
+    };
+    assert_eq!(head.status, 200);
+    let (H3Event::Data { data, fin, .. }, _) = cli_c.feed_response_frame(8, &s8_wire[n0..], true).unwrap() else {
+        panic!("expected Data");
+    };
+    assert_eq!((data, fin), (big.as_slice(), true));
 }

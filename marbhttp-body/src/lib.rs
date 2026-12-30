@@ -33,20 +33,20 @@ use marbhttp_header_secure::{
 };
 
 pub use crate::body::{
-    Body, BodyDataIter, BodyFrame, BodyFrames, Chain, Either, Empty, Full, Fuse, InspectErr, InspectFrame, IterBody, LengthLimitError, Limited, LimitedError, MapErr, MapFrame, MergeTrailers, WithDeferredTrailers,
-    WithTrailers,
+    Body, BodyDataIter, BodyFrame, BodyFrames, Chain, Either, Empty, Full, Fuse, InspectErr, InspectFrame, IterBody, LengthLimitError, Limited, LimitedError, MapErr, MapFrame, MergeTrailers, RangeBody, RangeChunk,
+    WithDeferredTrailers, WithTrailers,
 };
 #[cfg(feature = "alloc")]
-pub use crate::body::{BoxBody, Collect, IntoCollectedTrailers, LocalBoxBody, SyncBoxBody};
+pub use crate::body::{BoxBody, Collect, IntoCollectedTrailers, LocalBoxBody, ReplayBody, SyncBoxBody};
 pub use crate::codec::{
-    adler32_update, crc32_update, AllowedEncodings, BoundedDecoder, CodecError, CodecProgress, ContentEncoding, DecompressionGuard, DecompressionGuardConfig, IdentityCodec, StreamCodec, DEFAULT_MAX_BROTLI_WINDOW_BYTES,
-    DEFAULT_MAX_ENCODING_DEPTH, DEFAULT_MAX_GZIP_HEADER_BYTES, DEFAULT_MAX_ZSTD_WINDOW_BYTES,
+    adler32_update, crc32_update, parse_dcb_header, parse_dcz_header, AllowedEncodings, BoundedDecoder, CodecError, CodecProgress, ContentEncoding, DecompressionGuard, DecompressionGuardConfig, IdentityCodec,
+    StreamCodec, DCB_MAGIC, DCZ_MAGIC, DEFAULT_MAX_BROTLI_WINDOW_BYTES, DEFAULT_MAX_ENCODING_DEPTH, DEFAULT_MAX_GZIP_HEADER_BYTES, DEFAULT_MAX_ZSTD_WINDOW_BYTES,
 };
 #[cfg(feature = "alloc")]
 pub use crate::codec::{
-    parse_content_encoding, parse_dcb_header, parse_dcz_header, BrotliDecoder, BrotliEncoder, BrotliSharedDictionary, CodecBody, CompressionLevel, ContentEncodingDecoder, ContentEncodingEncoder, DcbDecoder, DcbEncoder,
-    DczDecoder, DczEncoder, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, GzipHeader, GzipHeaderBuilder, ZlibDecoder, ZlibEncoder, ZstdDecoder, ZstdDecoderDictionary, ZstdEncoder, ZstdEncoderDictionary,
-    DCB_MAGIC, DCZ_MAGIC, DEFAULT_MAX_BROTLI_DICT_BYTES, DEFAULT_MAX_ZSTD_DICT_BYTES,
+    parse_content_encoding, BrotliDecoder, BrotliEncoder, BrotliSharedDictionary, CodecBody, CompressionLevel, ContentEncodingDecoder, ContentEncodingEncoder, DcbDecoder, DcbEncoder, DczDecoder, DczEncoder,
+    DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, GzipHeader, GzipHeaderBuilder, ZlibDecoder, ZlibEncoder, ZstdDecoder, ZstdDecoderDictionary, ZstdEncoder, ZstdEncoderDictionary,
+    DEFAULT_MAX_BROTLI_DICT_BYTES, DEFAULT_MAX_ZSTD_DICT_BYTES,
 };
 #[cfg(feature = "std")]
 pub use crate::codec::{CodecReader, CodecWriter};
@@ -83,7 +83,7 @@ pub use crate::ndjson::{NdjsonConfig, NdjsonDecoder, NdjsonEncoder, NdjsonError,
 #[cfg(feature = "std")]
 pub use crate::ndjson::{NdjsonReadError, NdjsonReader, NdjsonWriteError, NdjsonWriter};
 #[cfg(feature = "alloc")]
-pub use crate::sse::SseStreamDecoder;
+pub use crate::sse::{BodySse, BodySseError, SseBody, SseBodyItem, SseStreamDecoder};
 pub use crate::sse::{SseConfig, SseDecoder, SseEncoder, SseError, SseStep, SseStreamEncoder};
 #[cfg(feature = "std")]
 pub use crate::sse::{SseReadError, SseReader, SseWriteError, SseWriter};
@@ -509,8 +509,20 @@ pub mod encode {
             Framing::NoBody
         })
     }
+    #[cold]
     #[inline(never)]
-    fn encode_chunk_dyn(data: &[u8], out: &mut dyn ByteSink) -> Result<usize, EE> {
+    fn encode_chunk_fallback(hs: &[u8], data: &[u8], total: usize, out: &mut dyn ByteSink) -> Result<usize, EE> {
+        write_atomic(out, |out| {
+            out.reserve(total);
+            out.try_extend_from_slice(hs)?;
+            out.try_extend_from_slice(data)?;
+            out.try_extend_from_slice(b"\r\n")?;
+            Ok(())
+        })
+    }
+    #[doc = "Writes a single HTTP/1.1 chunk (`<hex-len>\\r\\n<data>\\r\\n`) into `out` (`Ok(0)` when empty)."]
+    #[inline]
+    pub fn encode_chunk<S: ByteSink + ?Sized>(data: &[u8], out: &mut S) -> Result<usize, EE> {
         let len = data.len();
         if len == 0 {
             return Ok(0);
@@ -518,24 +530,22 @@ pub mod encode {
         let (hdr, pos) = format_chunk_header(len);
         let hs = &hdr[pos as usize..];
         let total = hs.len().checked_add(len).and_then(|n| n.checked_add(2)).ok_or(EE::SinkOverflow)?;
-        if let Some(dst) = out.try_claim_slice(total) {
+        if out.is_unbounded() {
+            out.reserve(total);
+            out.try_extend_from_slice(hs)?;
+            out.try_extend_from_slice(data)?;
+            out.try_extend_from_slice(b"\r\n")?;
+            return Ok(total);
+        }
+        if !out.claim_is_zero_fill()
+            && let Some(dst) = out.try_claim_slice(total)
+        {
             dst[..hs.len()].copy_from_slice(hs);
             dst[hs.len()..hs.len() + len].copy_from_slice(data);
             (dst[total - 2], dst[total - 1]) = (b'\r', b'\n');
             return Ok(total);
         }
-        write_atomic(out, |out| {
-            out.reserve(total);
-            for s in [hs, data, b"\r\n"] {
-                out.try_extend_from_slice(s)?;
-            }
-            Ok(())
-        })
-    }
-    #[doc = "Writes a single HTTP/1.1 chunk (`<hex-len>\\r\\n<data>\\r\\n`) into `out` (`Ok(0)` when empty)."]
-    #[inline(always)]
-    pub fn encode_chunk<S: ByteSink + ?Sized>(data: &[u8], out: &mut S) -> Result<usize, EE> {
-        encode_chunk_dyn(data, &mut as_dyn_sink(out))
+        encode_chunk_fallback(hs, data, total, &mut as_dyn_sink(out))
     }
     #[doc = "Writes the terminating empty chunk (`0\\r\\n\\r\\n`) with no trailers into `out`."]
     #[inline]
@@ -545,19 +555,25 @@ pub mod encode {
     }
     #[inline]
     fn write_trailer_line_to<S: ByteSink + ?Sized>(out: &mut S, name: &[u8], value: &[u8], line_len: usize) -> Result<(), EE> {
-        if let Some(dst) = out.try_claim_slice(line_len) {
+        if !out.claim_is_zero_fill()
+            && let Some(dst) = out.try_claim_slice(line_len)
+        {
             let nl = name.len();
             dst[..nl].copy_from_slice(name);
             dst[nl] = b':';
             dst[nl + 1] = b' ';
-            dst[nl + 2..nl + 2 + value.len()].copy_from_slice(value);
+            if !value.is_empty() {
+                dst[nl + 2..nl + 2 + value.len()].copy_from_slice(value);
+            }
             dst[line_len - 2] = b'\r';
             dst[line_len - 1] = b'\n';
             return Ok(());
         }
         out.try_extend_from_slice(name)?;
         out.try_extend_from_slice(b": ")?;
-        out.try_extend_from_slice(value)?;
+        if !value.is_empty() {
+            out.try_extend_from_slice(value)?;
+        }
         out.try_extend_from_slice(b"\r\n")?;
         Ok(())
     }
@@ -3450,7 +3466,7 @@ impl FramingAccum {
                 }
                 bail_if!(version == 0 || (self.flags & FA_CHUNK) != 0, BE::FramingConflict);
                 self.flags |= FA_TE;
-                if marbhttp_header_secure::_swar::te_list_line(vb).ok_or(BE::FramingConflict)? {
+                if vb.eq_ignore_ascii_case(b"chunked") || marbhttp_header_secure::_swar::te_list_line(vb).ok_or(BE::FramingConflict)? {
                     self.flags |= FA_CHUNK;
                 }
                 Ok(())

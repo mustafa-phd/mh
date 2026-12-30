@@ -2583,4 +2583,72 @@ mod qpack_security {
         }
         assert_eq!(enc.unacked_section_count(), 0);
     }
+
+    #[test]
+    fn p1_static_indexed_0xd0_0xf0_bitmask_regression() {
+        let (mut enc, mut dec, mut sc) = (QpackEncoder::with_seed(0, true, 0x55), QpackDecoder::with_seed(0, 0, 0x55), QpackScratch::new());
+        // Warm template cache with a varied :path followed by static indexed headers in 0xd0..=0xdf (idx 16..=31)
+        // and 0xf0..=0xff (idx 48..=62).
+        for i in 0..4u32 {
+            let path = format!("/api/v2/resource/{i}");
+            let hdrs: &[(&[u8], &[u8])] = &[
+                (b":method", b"GET"),   // static idx 17 -> 0xd1
+                (b":scheme", b"https"), // static idx 23 -> 0xd7
+                (b":authority", b"api.example.com"),
+                (b":path", path.as_bytes()),                // varied literal
+                (b"accept", b"*/*"),                        // static idx 29 -> 0xdd
+                (b"accept-encoding", b"gzip, deflate, br"), // static idx 31 -> 0xdf
+                (b"content-type", b"text/plain"),           // static idx 53 -> 0xf5
+                (b"range", b"bytes=0-"),                    // static idx 55 -> 0xf7
+                (b"vary", b"accept-encoding"),              // static idx 59 -> 0xfb
+                (b"x-content-type-options", b"nosniff"),    // static idx 61 -> 0xfd
+                (b"x-xss-protection", b"1; mode=block"),    // static idx 62 -> 0xfe
+            ];
+            let mut wire = Vec::new();
+            enc.encode_field_section(hdrs, &mut wire, None);
+            dec.decode_field_section(&wire, &mut sc, 65_536).unwrap();
+            assert_eq!(sc.len(), hdrs.len());
+            for (idx, &(k, v)) in hdrs.iter().enumerate() {
+                assert_eq!(sc.get(idx), Some((k, v)), "round {i} header {idx} mismatch");
+            }
+        }
+    }
+
+    #[test]
+    fn p2_browser_20_header_request_static_and_dynamic_roundtrip() {
+        for cap in [0usize, 4096usize] {
+            let mut qp = qp_seed(cap, true, 16, 0x77);
+            for i in 0..5u32 {
+                let path = format!("/dashboard/page/{i}?tab=overview");
+                let req_id = format!("req-browser-{i:04}");
+                let hdrs: &[(&[u8], &[u8])] = &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"app.example.com"),
+                    (b":path", path.as_bytes()),
+                    (b"accept", b"*/*"),
+                    (b"accept-encoding", b"gzip, deflate, br"),
+                    (b"accept-language", b"en-US,en;q=0.9"),
+                    (b"cache-control", b"no-cache"),
+                    (b"dnt", b"1"),
+                    (b"origin", b"https://app.example.com"),
+                    (b"pragma", b"no-cache"),
+                    (b"priority", b"u=1, i"),
+                    (b"referer", b"https://app.example.com/"),
+                    (b"sec-ch-ua", b"\"Chromium\";v=\"130\""),
+                    (b"sec-ch-ua-mobile", b"?0"),
+                    (b"sec-fetch-dest", b"document"),
+                    (b"sec-fetch-mode", b"navigate"),
+                    (b"sec-fetch-site", b"same-origin"),
+                    (b"upgrade-insecure-requests", b"1"),
+                    (b"x-request-id", req_id.as_bytes()),
+                ];
+                let (_, _) = qp_stream_rt(&mut qp, (i as u64) * 4, hdrs, cap > 0);
+                assert_eq!(qp.sc.len(), 20);
+                for (j, &(k, v)) in hdrs.iter().enumerate() {
+                    assert_eq!(qp.sc.get(j), Some((k, v)), "cap={cap} round={i} hdr={j}");
+                }
+            }
+        }
+    }
 }

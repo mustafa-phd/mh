@@ -4,10 +4,12 @@ Body decoder and encoder for `marbhttp-header`. Zero external runtime
 dependencies (depends only on `marbhttp-header-secure`), MSRV 1.89,
 `#![forbid(unsafe_code)]`, and `#![no_std]` compatible (Cargo features:
 `default = ["std"]`, `alloc`, `std`; the core `no_std` decoders, encoders,
-and `Body` trait combinators are allocation-free; `alloc` enables `BoxBody`,
-`LocalBoxBody`, `SyncBoxBody`, `Collect`, `CollectedBody`, `collect_body_bounded`,
+and `Body` trait combinators (including `RangeBody` / `RangeChunk` for RFC 9110
+`206 Partial Content` and `parse_dcb_header` / `parse_dcz_header` for RFC 9842)
+are allocation-free; `alloc` enables `BoxBody`,
+`LocalBoxBody`, `SyncBoxBody`, `ReplayBody`, `Collect`, `CollectedBody`, `collect_body_bounded`,
 `collect_multipart_bounded_with_rules`, `MultipartConstraints`, `MultipartBodyBuilder`,
-`MultipartBody`, `BoundedVecSink`, streaming compression codecs (`DeflateDecoder`,
+`MultipartBody`, `BodySse`, `SseBody`, `SseBodyItem`, `BoundedVecSink`, streaming compression codecs (`DeflateDecoder`,
 `ZlibDecoder`, `GzipDecoder`, `ZstdDecoder`, `BrotliDecoder`, `DeflateEncoder`,
 `ZlibEncoder`, `GzipEncoder`, `ZstdEncoder`, `BrotliEncoder`, `GzipHeader`,
 `GzipHeaderBuilder`, `ContentEncoding`, `ContentEncodingDecoder`,

@@ -225,7 +225,7 @@ pub use frame::{
 };
 pub use h2c::{
     decode_base64url_no_pad, decode_base64url_no_pad_into, decode_http2_settings, decode_http2_settings_into, detect_cleartext_protocol, encode_base64url_no_pad, encode_base64url_no_pad_into,
-    encode_config_http2_settings, encode_http2_settings, CleartextProtocol, H2C_UPGRADE_RESPONSE,
+    encode_config_http2_settings, encode_http2_settings, validate_h2c_upgrade_response, CleartextProtocol, H2C_UPGRADE_RESPONSE,
 };
 pub use hpack::{decode_int, encode_int, encode_int_into, DynamicTable, HeaderBlockScratch, HpackDecoder, HpackEncoder, IndexingMode, DEFAULT_HEADER_TABLE_SIZE, HPACK_ENTRY_OVERHEAD, STATIC_TABLE};
 pub use huffman::{huffman_decode, huffman_encode, huffman_encode_into, huffman_encoded_len};

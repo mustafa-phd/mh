@@ -12,7 +12,7 @@
 --       * check_eol_slow / check_leading_empty_lines (strict CRLF & obs-fold rejection)
 --       * is_forbidden_trailer_name / matches_obfuscated_header
 --   - marbhttp-header-secure/src/lib.rs:
---       * _internal::te_list_line (comma-separated TE token list validation)
+--       * te_list_line (comma-separated TE token list validation)
 --       * parse_content_length / host_valid / reject_if_forbidden_underscore
 --   - marbhttp-header-secure/src/types.rs:
 --       * no_body_status / response_framing_impl / keep_alive_resp_impl
@@ -214,8 +214,8 @@ run_events st (cons ev rest) = run_events (step_event st ev) rest
 -- 2. Transfer-Encoding Token List Validator (te_list_line)
 -- ---------------------------------------------------------------------------
 
--- Models marbhttp-header-secure/src/lib.rs::_internal::te_list_line:
--- Tracks (seen_chunked, last_is_chunked, valid) across comma-separated tokens.
+-- Models marbhttp-header-secure/src/lib.rs::te_list_line:
+-- Tracks (chunked_count, last_chunked, valid) across comma-separated tokens.
 pub record TeListAcc : Type 0 where
   chunked_count : ℕ
   last_chunked : Bool
@@ -290,7 +290,7 @@ finish_framing st is_connect status_1xx_or_204 status_304 is_head_resp is_connec
           ]))
   ]
 
--- Models marbhttp-header-secure/src/types.rs::keep_alive_impl
+-- Models marbhttp-header-secure/src/types.rs::keep_alive_resp_impl
 abbrev pub conn_persists : HttpVer → Bool → Bool → Bool
 conn_persists http11 conn_close _ = not conn_close
 conn_persists http10 conn_close conn_ka = not conn_close && conn_ka
@@ -545,7 +545,7 @@ pub connection_framing_header_rejected :
     → (step_event st (evConnection ctFramingHeader)).first_err ≡ some errConnFramingHeader
 connection_framing_header_rejected st herr = rw herr refl
 
--- Theorem 18 (types.rs::keep_alive_impl):
+-- Theorem 18 (types.rs::keep_alive_resp_impl):
 -- `Connection: close` always disables keep-alive on both HTTP/1.0 and HTTP/1.1.
 pub conn_close_disables_keep_alive :
     (v : HttpVer) (ka is101 c2 : Bool) (fm : FramingMode)
@@ -557,7 +557,7 @@ conn_close_disables_keep_alive http10 ka true c2 fm = refl
 conn_close_disables_keep_alive http10 ka false true fm = refl
 conn_close_disables_keep_alive http10 ka false false fm = refl
 
--- Theorem 19 (types.rs::keep_alive_impl):
+-- Theorem 19 (types.rs::keep_alive_resp_impl):
 -- HTTP/1.0 without `Connection: keep-alive` defaults to non-persistent.
 pub http10_default_closes :
     (cc is101 c2 : Bool) (fm : FramingMode)

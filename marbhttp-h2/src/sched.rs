@@ -1168,7 +1168,7 @@ impl StreamQueues {
     }
     #[cold]
     #[inline(never)]
-    pub(crate) fn apply_send_window_delta(&mut self, table: &mut StreamTable, delta: i64) {
+    pub(crate) fn apply_send_window_delta(&mut self, table: &mut StreamTable, delta: i64, mut on_unblocked: impl FnMut(u32)) {
         let (mut cur, mut any_blocked) = (table.active_head(), false);
         while let Some(slot) = cur {
             cur = table.next_active(slot);
@@ -1177,8 +1177,12 @@ impl StreamQueues {
                 continue;
             }
             let was = e.is_writable();
+            let sid = e.sid;
             e.send_window = ((e.send_window as i64) + delta) as i32;
             let now = e.is_writable();
+            if delta > 0 && !was && now {
+                on_unblocked(sid);
+            }
             if self.inner.is_none() {
                 any_blocked |= !now;
             } else if was != now {

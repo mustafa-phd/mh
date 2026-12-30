@@ -326,6 +326,41 @@ pub(super) const fn static_span_header(m: u32) -> SpanHeader {
     SpanHeader { name: Span { off: o, len: nl }, value: Span { off: o + nl, len: t - nl } }
 }
 
+macro_rules! impl_lru4_arena_slot {
+    ($ty:ty, is_live: |$s_live:ident| $live:expr, invalidate: |$s_inv:ident| $inv:expr, aux_len: $aux_len:ident) => {
+        impl marbhttp_header_secure::binary_http::Lru4ArenaSlot for $ty {
+            const EMPTY: Self = Self::EMPTY;
+            #[inline(always)]
+            fn is_live(&self) -> bool {
+                let $s_live = self;
+                $live
+            }
+            #[inline(always)]
+            fn invalidate(&mut self) {
+                let $s_inv = self;
+                $inv
+            }
+            #[inline(always)]
+            fn buf_span(&self) -> (usize, usize) {
+                (self.buf_off as usize, self.buf_len as usize)
+            }
+            #[inline(always)]
+            fn aux_span(&self) -> (usize, usize) {
+                (self.aux_off as usize, self.$aux_len as usize)
+            }
+            #[inline(always)]
+            fn set_buf_off(&mut self, new_off: usize) {
+                self.buf_off = new_off as u32;
+            }
+            #[inline(always)]
+            fn set_aux_off(&mut self, new_off: usize) {
+                self.aux_off = new_off as u16;
+            }
+        }
+    };
+}
+pub(super) use impl_lru4_arena_slot;
+
 pub(super) const BLOCK_HDR_MAX: usize = 64;
 pub(super) const CACHE_SETS: usize = 16;
 pub(super) const CACHE_WAYS: usize = 4;

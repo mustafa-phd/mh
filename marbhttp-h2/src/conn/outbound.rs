@@ -11,7 +11,8 @@ use crate::{
 };
 use alloc::{boxed::Box, vec::Vec};
 use marbhttp_header_secure::{
-    binary_http::{as_dyn_sink, build_request_head_prefix, expected_response_body_len, format_status_bytes, response_head_prefix, write_atomic, RequestHeadPrefix},
+    _swar::has_ascii_upper,
+    binary_http::{as_dyn_sink, build_request_head_prefix, expected_response_body_len, format_status_bytes, response_head_prefix, should_skip_head_entry, write_atomic, RequestHeadPrefix},
     ByteSink,
 };
 
@@ -285,19 +286,29 @@ impl H2Connection {
         ensure!(8usize.saturating_add(debug_data.len()) <= self.effective_max_send_frame_size() as usize, H2Error::FrameSizeError);
         let w = encode_frame(&Frame::GoAway { last_stream_id, error_code, debug_data }, out)?;
         self.record_local_goaway(last_stream_id);
+        if error_code != ErrorCode::NoError {
+            self.cold_mut().local_goaway_fatal = true;
+        }
         Ok(w)
     }
 
-    /// Encodes an RFC 9218 `PRIORITY_UPDATE` frame (`0x10`) into `out` (client role only).
+    /// Encodes an RFC 9218 `PRIORITY_UPDATE` frame (`0x10`) for a request stream into `out` (client role only).
     #[inline(always)]
     pub fn send_priority_update(&mut self, prioritized_element_id: u32, priority_field_value: &[u8], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-        self.send_priority_update_dyn(prioritized_element_id, priority_field_value, &mut as_dyn_sink(out))
+        self.send_priority_update_dyn(false, prioritized_element_id, priority_field_value, &mut as_dyn_sink(out))
     }
+
+    /// Encodes an RFC 9218 `PRIORITY_UPDATE` frame (`0x11`) for a pushed stream into `out` (client role only).
+    #[inline(always)]
+    pub fn send_push_priority_update(&mut self, push_id: u32, priority_field_value: &[u8], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+        self.send_priority_update_dyn(true, push_id, priority_field_value, &mut as_dyn_sink(out))
+    }
+
     #[inline(never)]
-    fn send_priority_update_dyn(&mut self, prioritized_element_id: u32, priority_field_value: &[u8], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
+    fn send_priority_update_dyn(&mut self, push: bool, prioritized_element_id: u32, priority_field_value: &[u8], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         ensure!(self.config.role == H2Role::Client, H2Error::ProtocolError);
         ensure!(4usize.saturating_add(priority_field_value.len()) <= self.effective_max_send_frame_size() as usize, H2Error::FrameSizeError);
-        encode_frame(&Frame::PriorityUpdate { push: false, prioritized_element_id, priority_field_value }, out)
+        encode_frame(&Frame::PriorityUpdate { push, prioritized_element_id, priority_field_value }, out)
     }
 
     /// Encodes an RFC 7838 `ALTSVC` frame (`0x0a`) into `out` (server role only).
@@ -599,42 +610,33 @@ impl H2Connection {
         &part[s..e]
     }
 
+    #[inline]
+    fn for_each_cookie_crumb<'a>(value: &'a [u8], mut f: impl FnMut(&'a [u8])) {
+        let mut emitted = false;
+        for part in value.split(|&b| b == b';') {
+            let crumb = Self::trim_cookie_crumb(part);
+            if !crumb.is_empty() {
+                emitted = true;
+                f(crumb);
+            }
+        }
+        if !emitted {
+            f(b"");
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn validate_and_write_headers_crumbled<'a>(
         &mut self, stream_id: u32, end_stream: bool, kind: H2OutboundKind, headers: OutboundHeaders<'a>, precond: OutboundPrecond, out: &mut dyn ByteSink,
     ) -> Result<(H2OutboundMeta, Option<u64>, usize), H2Error> {
-        let push_crumbled = |name: &'a [u8], value: &'a [u8], mode: IndexingMode, dst: &mut Vec<(&'a [u8], &'a [u8], IndexingMode)>| {
-            if name == b"cookie" && value.contains(&b';') {
-                let before = dst.len();
-                for part in value.split(|&b| b == b';') {
-                    let crumb = Self::trim_cookie_crumb(part);
-                    if !crumb.is_empty() {
-                        dst.push((name, crumb, mode));
-                    }
-                }
-                if dst.len() == before {
-                    dst.push((name, b"", mode));
-                }
-            } else {
-                dst.push((name, value, mode));
-            }
-        };
         match headers {
             OutboundHeaders::Pairs(pairs) if pairs.iter().any(|&(n, v)| n == b"cookie" && v.contains(&b';')) => {
                 let mut crumbled = Vec::with_capacity(pairs.len() + 4);
                 for &(n, v) in pairs {
                     if n == b"cookie" && v.contains(&b';') {
-                        let before = crumbled.len();
-                        for part in v.split(|&b| b == b';') {
-                            let crumb = Self::trim_cookie_crumb(part);
-                            if !crumb.is_empty() {
-                                crumbled.push((n, crumb));
-                            }
-                        }
-                        if crumbled.len() == before {
-                            crumbled.push((n, b"".as_slice()));
-                        }
+                        ensure!(super::is_valid_h2_field_value(v), H2Error::InvalidHeaderValue);
+                        Self::for_each_cookie_crumb(v, |crumb| crumbled.push((n, crumb)));
                     } else {
                         crumbled.push((n, v));
                     }
@@ -644,40 +646,55 @@ impl H2Connection {
             OutboundHeaders::Modes(modes) if modes.iter().any(|&(n, v, _)| n == b"cookie" && v.contains(&b';')) => {
                 let mut crumbled = Vec::with_capacity(modes.len() + 4);
                 for &(n, v, m) in modes {
-                    push_crumbled(n, v, m, &mut crumbled);
+                    if n == b"cookie" && v.contains(&b';') {
+                        ensure!(super::is_valid_h2_field_value(v), H2Error::InvalidHeaderValue);
+                        Self::for_each_cookie_crumb(v, |crumb| crumbled.push((n, crumb, m)));
+                    } else {
+                        crumbled.push((n, v, m));
+                    }
                 }
                 return self.validate_and_write_headers_inner(stream_id, end_stream, kind, OutboundHeaders::Modes(&crumbled), precond, out);
             }
             OutboundHeaders::Head { prefix, headers: hm, skip_host, skip_protocol } if hm._iter_outbound().any(|(k, v, _, _)| k.eq_ignore_ascii_case(b"cookie") && v.contains(&b';')) => {
-                let mut crumbled = marbhttp_header_secure::HeaderMap::new();
-                for (k, v, _, sens) in hm._iter_outbound() {
+                enum CrumbName<'a> {
+                    Borrowed(&'a [u8]),
+                    Lowered(usize, usize),
+                }
+                let all_lower = hm._all_custom_names_lowercase();
+                let mut lower_buf = Vec::<u8>::new();
+                let mut items = Vec::<(CrumbName<'a>, &'a [u8], IndexingMode)>::with_capacity(prefix.len() + hm.len() + 4);
+                for &(k, v) in prefix {
+                    items.push((CrumbName::Borrowed(k), v, IndexingMode::Indexed));
+                }
+                for (k, v, known, sens) in hm._iter_outbound() {
+                    if should_skip_head_entry(skip_host, skip_protocol, k, known) {
+                        continue;
+                    }
+                    let mode = if sens { IndexingMode::NeverIndexed } else { IndexingMode::Indexed };
                     if k.eq_ignore_ascii_case(b"cookie") && v.contains(&b';') {
-                        let mut emitted = false;
-                        for part in v.split(|&b| b == b';') {
-                            let crumb = Self::trim_cookie_crumb(part);
-                            if !crumb.is_empty() {
-                                emitted = true;
-                                if sens {
-                                    crumbled.append_sensitive(k, crumb)?;
-                                } else {
-                                    crumbled.append(k, crumb)?;
-                                }
-                            }
-                        }
-                        if !emitted {
-                            if sens {
-                                crumbled.append_sensitive(k, b"")?;
-                            } else {
-                                crumbled.append(k, b"")?;
-                            }
-                        }
-                    } else if sens {
-                        crumbled.append_sensitive(k, v)?;
+                        ensure!(super::is_valid_h2_field_value(v), H2Error::InvalidHeaderValue);
+                        Self::for_each_cookie_crumb(v, |crumb| items.push((CrumbName::Borrowed(b"cookie"), crumb, mode)));
                     } else {
-                        crumbled.append(k, v)?;
+                        let name = if known.is_some() || all_lower || !has_ascii_upper(k) {
+                            CrumbName::Borrowed(k)
+                        } else {
+                            let off = lower_buf.len();
+                            lower_buf.resize(off + k.len(), 0);
+                            crate::copy_lower_ascii_outlined(&mut lower_buf[off..off + k.len()], k);
+                            CrumbName::Lowered(off, k.len())
+                        };
+                        items.push((name, v, mode));
                     }
                 }
-                return self.validate_and_write_headers_inner(stream_id, end_stream, kind, OutboundHeaders::Head { prefix, headers: &crumbled, skip_host, skip_protocol }, precond, out);
+                let mut crumbled = Vec::with_capacity(items.len());
+                for (n, v, m) in items {
+                    let name = match n {
+                        CrumbName::Borrowed(s) => s,
+                        CrumbName::Lowered(off, len) => &lower_buf[off..off + len],
+                    };
+                    crumbled.push((name, v, m));
+                }
+                return self.validate_and_write_headers_inner(stream_id, end_stream, kind, OutboundHeaders::Modes(&crumbled), precond, out);
             }
             _ => {}
         }
@@ -777,8 +794,36 @@ impl H2Connection {
         res
     }
 
+    fn extract_outbound_priority(headers: &OutboundHeaders<'_>, mut prio: StreamPriority) -> Option<StreamPriority> {
+        let mut found = false;
+        let mut visit = |k: &[u8], v: &[u8]| {
+            if k.len() == 8 && k.eq_ignore_ascii_case(b"priority") && prio.merge(v).is_some() {
+                found = true;
+            }
+        };
+        match *headers {
+            OutboundHeaders::Pairs(h) => {
+                for &(k, v) in h {
+                    visit(k, v);
+                }
+            }
+            OutboundHeaders::Modes(h) => {
+                for &(k, v, _) in h {
+                    visit(k, v);
+                }
+            }
+            OutboundHeaders::Head { headers: hm, .. } => {
+                for (k, v, _, _) in hm._iter_outbound() {
+                    visit(k, v);
+                }
+            }
+        }
+        found.then_some(prio)
+    }
+
     fn send_request_inner(&mut self, end_stream: bool, out: &mut dyn ByteSink, headers: OutboundHeaders<'_>) -> Result<u32, H2Error> {
         let sid = self.next_local_stream_id();
+        let priority = Self::extract_outbound_priority(&headers, StreamPriority::DEFAULT).unwrap_or_default();
         let (meta, _, _) =
             self.validate_and_write_headers(sid, end_stream, H2OutboundKind::Request { allow_connect_proto: self.remote_enable_connect_protocol() }, headers, OutboundPrecond::Request { sid, end_stream }, out)?;
         self.last_local_stream_id = sid;
@@ -791,7 +836,7 @@ impl H2Connection {
                 headers_received: false,
                 local_headers_sent: true,
                 method: meta.method,
-                priority: StreamPriority::default(),
+                priority,
             },
         )?;
         if meta.is_ext_connect
@@ -804,12 +849,10 @@ impl H2Connection {
 
     fn send_push_promise_inner(&mut self, assoc_sid: u32, out: &mut dyn ByteSink, headers: OutboundHeaders<'_>) -> Result<u32, H2Error> {
         let pid = self.next_local_stream_id();
+        let priority = Self::extract_outbound_priority(&headers, StreamPriority::DEFAULT).unwrap_or_default();
         let (meta, _, _) = self.validate_and_write_headers(assoc_sid, false, H2OutboundKind::PushPromise, headers, OutboundPrecond::PushPromise { assoc_sid, promised_sid: pid }, out)?;
         self.last_local_stream_id = pid;
-        self.insert_stream(
-            pid,
-            StreamInit { state: StreamState::ReservedLocal, expected: None, out_expected: None, headers_received: false, local_headers_sent: false, method: meta.method, priority: StreamPriority::default() },
-        )?;
+        self.insert_stream(pid, StreamInit { state: StreamState::ReservedLocal, expected: None, out_expected: None, headers_received: false, local_headers_sent: false, method: meta.method, priority })?;
         let base_remote_iws = self.remote_initial_window_size as i32;
         if let Some(e) = self.streams.get_mut(pid) {
             e.set_pushed(true);
@@ -822,6 +865,7 @@ impl H2Connection {
     fn send_response_inner(&mut self, stream_id: u32, end_stream: bool, out: &mut dyn ByteSink, headers: OutboundHeaders<'_>) -> Result<usize, H2Error> {
         let slot_res = self.writable_stream_slot(stream_id, false).map(|s| (s, self.streams.get_slot(s).request_method()));
         let is_c = matches!(slot_res, Ok((_, RequestMethod::Connect)));
+        let merged_prio = (!end_stream).then(|| slot_res.ok().and_then(|(s, _)| Self::extract_outbound_priority(&headers, self.streams.get_slot(s).priority))).flatten();
         let (meta, expected, w) =
             self.validate_and_write_headers(stream_id, end_stream, H2OutboundKind::Response { informational: false, is_connect: is_c }, headers, OutboundPrecond::FinalResponse { slot_res, end_stream }, out)?;
         let (slot, _) = slot_res?;
@@ -841,6 +885,9 @@ impl H2Connection {
             }
         } else if end_stream {
             self.close_stream_side_slot(slot, StreamState::HalfClosedRemote, StreamState::HalfClosedLocal);
+        }
+        if let Some(prio) = merged_prio {
+            self.set_stream_priority(stream_id, prio);
         }
         Ok(w)
     }

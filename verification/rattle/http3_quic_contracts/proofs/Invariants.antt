@@ -1,0 +1,16 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.http3_quic_contracts.crate.given use validate_goaway_sequence-given
+from RattleGenerated.Prelude use Some, length, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?
+
+abbrev pub validate_goaway_sequence {𝓁} : validate_goaway_sequence-given {𝓁, _}
+validate_goaway_sequence = record {
+  loop-i = λ now.
+    (1 ≤ now.i)
+    × (now.i ≤ length now.ids.now)
+    × ((j : ℕ) → j + 1 < now.i →
+        (a b : ℕ) → get_elem? now.ids.now j ≡ Some a → get_elem? now.ids.now (j + 1) ≡ Some b → b ≤ a);
+  loop-i-measure = λ now. length now.ids - now.i;
+}

@@ -738,3 +738,15 @@ fn masque_proxy_status_codec_and_error_mapping() {
         assert_eq!(parse_proxy_status(got_ps).unwrap(), alloc::vec![entry]);
     }
 }
+
+#[test]
+fn p1_proxy_status_next_protocol_accepts_token_and_byte_sequence() {
+    let tok_entries = parse_proxy_status(b"edge-gw; next-protocol=h2, origin-gw; next-protocol=http/1.1").unwrap();
+    assert_eq!(tok_entries.len(), 2);
+    assert_eq!(tok_entries[0].next_protocol.as_deref(), Some(b"h2".as_slice()));
+    assert_eq!(tok_entries[1].next_protocol.as_deref(), Some(b"http/1.1".as_slice()));
+
+    let bs_entries = parse_proxy_status(b"edge-gw; next-protocol=:aDM=:").unwrap();
+    assert_eq!(bs_entries.len(), 1);
+    assert_eq!(bs_entries[0].next_protocol.as_deref(), Some(b"h3".as_slice()));
+}

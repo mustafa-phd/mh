@@ -419,7 +419,7 @@ where
 
     #[inline(always)]
     fn is_end_stream(&self) -> bool {
-        self.guard.latched_error().is_some() || self.inner.is_end_stream()
+        self.guard.latched_error().is_none() && self.inner.is_end_stream()
     }
 
     #[inline(always)]

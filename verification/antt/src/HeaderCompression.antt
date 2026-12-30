@@ -14,11 +14,13 @@
 --   - marbhttp-header-secure/src/arena.rs:
 --       * DynamicArena (32-byte RFC entry overhead, power-of-two ring wrap-around,
 --         grow_entries, compact, try_evict_to, prepare_insert, insert_from_self)
+--       * FieldBlock / InlineSlab (Wave 92 unified header block storage & provenance)
 --   - marbhttp-h2/src/hpack/table.rs & decode.rs:
---       * DynamicTable capacity/eviction and newest-first indexing
---   - marbhttp-h3/src/qpack.rs:
+--       * DynamicTable capacity/eviction, newest-first indexing, & HpackStreamState
+--   - marbhttp-h3/src/qpack.rs & qpack_enc.rs:
 --       * QpackDynamicTable ref-counted eviction (set_capacity, sim_evict)
 --       * decode_required_insert_count modular wrap-around safety
+--       * DynIndexPair dynamic growth & InlineStreamSlot lazy ref tracking (Wave 93)
 --
 -- Open Stage 2 .rt binding items:
 --   - [ ] Bind prefixed_int::decode and verify_huffman_padding to verification/rattle/header_compression_contracts/

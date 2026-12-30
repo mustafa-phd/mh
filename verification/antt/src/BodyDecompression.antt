@@ -14,8 +14,10 @@
 --       * DEFAULT_MAX_ENCODING_DEPTH / stacked Content-Encoding decoding
 --   - marbhttp-body/src/zstd.rs & brotli.rs:
 --       * Shared RingWindow back-reference bounds & guarded decompression
+--   - marbhttp-body/src/io.rs:
+--       * VecFlushSink transactional rollback on failed flush (Wave 92)
 --   - marbhttp-body-secure/src/lib.rs:
---       * Hardened decompression limits & stacked encoding caps
+--       * Hardened decompression limits, empty Content-Encoding identity policy (Wave 94), & stacked encoding caps
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
 
@@ -240,3 +242,33 @@ pub stacked_guard_bounds_final_output :
     → final_out ≤ max_out
     → (mid_out ≤ max_out) × (final_out ≤ max_out)
 stacked_guard_bounds_final_output mid_out final_out max_out hm hf = (hm, hf)
+
+-- ---------------------------------------------------------------------------
+-- 4. Wave 92-94 Policy & Transactional Sink Invariants
+-- ---------------------------------------------------------------------------
+
+-- Models marbhttp-body/src/codec.rs empty Content-Encoding identity policy (Wave 94):
+-- An empty/whitespace-only Content-Encoding header resolves to a single `ccIdentity` coding
+-- when identity is permitted, and rejects when identity is disallowed.
+pub data IdentityVerdict : Type 0 where
+  idAccept : ContentCoding → IdentityVerdict
+  idReject : IdentityVerdict
+
+abbrev pub resolve_empty_content_encoding : Bool → IdentityVerdict
+resolve_empty_content_encoding true = idAccept ccIdentity
+resolve_empty_content_encoding false = idReject
+
+-- Theorem 12 (marbhttp-body/src/codec.rs empty Content-Encoding identity policy):
+-- Empty Content-Encoding maps to `ccIdentity` iff identity is allowed, never a compressed codec.
+pub empty_content_encoding_policy :
+    (resolve_empty_content_encoding true ≡ idAccept ccIdentity)
+    × (resolve_empty_content_encoding false ≡ idReject)
+empty_content_encoding_policy = (refl, refl)
+
+-- Theorem 13 (marbhttp-body/src/io.rs::VecFlushSink transactional rollback):
+-- When staging `staged` bytes onto a committed buffer of length `committed` fails to flush,
+-- truncating back to `committed` restores the exact pre-transaction length `(committed + staged) - staged == committed`.
+pub vec_flush_sink_rollback_exact :
+    (committed staged : ℕ)
+    → (committed ≤ committed + staged) × ((committed + staged) - staged ≡ committed)
+vec_flush_sink_rollback_exact committed staged = (omega, omega)

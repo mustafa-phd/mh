@@ -718,3 +718,85 @@ mod std_codec_io_tests {
         assert_reader_err(b"not-gzip-at-all!", GzipDecoder::new(), io::ErrorKind::InvalidData, CodecError::InvalidData);
     }
 }
+
+#[test]
+fn no_std_rfc9842_header_parsers_work_without_alloc() {
+    use marbhttp_body::{parse_dcb_header, parse_dcz_header, DCB_MAGIC, DCZ_MAGIC};
+
+    let mut dcb = [0u8; 40];
+    dcb[..4].copy_from_slice(&DCB_MAGIC);
+    dcb[4..36].fill(0xAB);
+    assert_eq!(parse_dcb_header(&dcb), Some([0xAB; 32]));
+    assert_eq!(parse_dcb_header(&dcb[..35]), None);
+
+    let mut dcz = [0u8; 44];
+    dcz[..8].copy_from_slice(&DCZ_MAGIC);
+    dcz[8..40].fill(0xCD);
+    assert_eq!(parse_dcz_header(&dcz), Some([0xCD; 32]));
+    assert_eq!(parse_dcz_header(&dcz[..39]), None);
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn brotli_small_wbits_large_shared_dict_and_deflate_reset_and_codec_body_flush_regressions() {
+    extern crate alloc;
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use marbhttp_body::{Body, BodyFrame, BrotliDecoder, BrotliSharedDictionary, CodecBody, CodecError, DeflateDecoder, DeflateEncoder, Full, GzipDecoder, GzipEncoder, StreamCodec};
+
+    // 1. Small WBITS (10 -> window_size = 1008) with a 4096-byte shared dictionary must never panic/OOB on invalid back-distances
+    let dict_bytes = vec![b'D'; 4096];
+    let dict = BrotliSharedDictionary::new(&dict_bytes).unwrap();
+    // Craft a minimal Brotli stream with WBITS=10 (bits 0100001 -> 0x21) followed by corrupted compressed block bytes
+    let crafted = [0x21u8, 0x00, 0x04, 0x00, 0xFF, 0xFF, 0xFF, 0xFF];
+    let mut br_dec = BrotliDecoder::new().with_dictionary(dict);
+    let mut out = [0u8; 256];
+    let res = br_dec.process(&crafted, &mut out, true);
+    assert!(matches!(res, Err(CodecError::InvalidData | CodecError::UnexpectedEof)));
+
+    // 2. DeflateEncoder::reset after encode_oneshot must clear stale frequency tables
+    let mut def_enc = DeflateEncoder::new();
+    let payload1 = b"first oneshot payload with repeated repeated repeated tokens!".repeat(4);
+    let mut wire1 = vec![0u8; 1024];
+    let p1 = def_enc.process(&payload1, &mut wire1, true).unwrap();
+    assert!(p1.finished);
+
+    def_enc.reset();
+    // Streaming multi-chunk encode after reset (forces flush_block path using self.freqs)
+    let payload2 = b"second streaming payload after reset!";
+    let mut wire2 = Vec::new();
+    let mut tmp = [0u8; 64];
+    let mut pos = 0;
+    while pos < payload2.len() {
+        let end = (pos + 7).min(payload2.len());
+        let p = def_enc.process(&payload2[pos..end], &mut tmp, false).unwrap();
+        wire2.extend_from_slice(&tmp[..p.produced]);
+        pos += p.consumed;
+    }
+    loop {
+        let p = def_enc.process(&[], &mut tmp, true).unwrap();
+        wire2.extend_from_slice(&tmp[..p.produced]);
+        if p.finished {
+            break;
+        }
+    }
+    let mut def_dec = DeflateDecoder::new();
+    let mut decoded2 = vec![0u8; 128];
+    let dp = def_dec.process(&wire2, &mut decoded2, true).unwrap();
+    assert!(dp.finished);
+    assert_eq!(&decoded2[..dp.produced], payload2);
+
+    // 3. CodecBody with small scratch buffer handles sync_flush cleanly without premature EOF
+    let mut cb = CodecBody::<_, _, 64>::new(Full::new(b"hello sync flush body!".as_slice()), GzipEncoder::new()).with_sync_flush(true);
+    let mut gz_wire = Vec::new();
+    while let Some(frame) = cb.next_frame().unwrap() {
+        if let BodyFrame::Data(d) = frame {
+            gz_wire.extend_from_slice(&d);
+        }
+    }
+    let mut gz_dec = GzipDecoder::new();
+    let mut plain = vec![0u8; 128];
+    let gp = gz_dec.process(&gz_wire, &mut plain, true).unwrap();
+    assert!(gp.finished);
+    assert_eq!(&plain[..gp.produced], b"hello sync flush body!");
+}

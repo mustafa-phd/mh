@@ -242,7 +242,25 @@ fn mutate_in_place(rng: &mut Rng, v: &mut Vec<u8>, kind: u8) {
     const CT: &[&[u8]] = &[b"\r\n", b"\r", b"\n", b";ext=1", b"0\r\n\r\n", b" ", b"\t", b"X-Tr: v\r\n"];
     const RT: &[&[u8]] = &[b"bytes=", b",", b"-", b"0", b"99999", b" ", b"\t", b"18446744073709551615"];
     const BT: &[&[u8]] = &[b"\x00", b"\x20", b"\x3f\xe1\x1f", b"\x40\x40", b"\x80", b"\x82", b"\xc0\x00", b"\xff\xff"];
-    const KDT: &[&[u8]] = &[b" GMT", b"W/", b"\"", b", ", b"max-age=60", b"for=", b"Basic ", b"Bearer ", b"u=1, i", b"https://", b"; Partitioned", b"/24", b"; error=dns_timeout", b"sha-256=:"];
+    const KDT: &[&[u8]] = &[
+        b" GMT",
+        b"W/",
+        b"\"",
+        b", ",
+        b"max-age=60",
+        b"for=",
+        b"Basic ",
+        b"Bearer ",
+        b"u=1, i",
+        b"https://",
+        b"; Partitioned",
+        b"/24",
+        b"; error=dns_timeout",
+        b"sha-256=:",
+        b"; hit; ttl=45",
+        b"userId=alice;p=1",
+        b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+    ];
     const UT: &[&[u8]] = &[b"/", b"\\", b"@", b":", b"?", b"%", b"[::1]", b".."];
     const CODES: &[&[u8]] = &[b"100", b"200", b"204", b"304", b"400", b"404", b"503"];
     const METHODS: &[&[u8]] = &[b"GET", b"POST", b"FOO", b"DELETE", b"HEAD", b"XYZ"];

@@ -23,7 +23,7 @@ use alloc::vec::Vec;
 use marbhttp_header_secure::{
     base64,
     digest::{DigestError, WantContentDigest, WantReprDigest},
-    ByteSink, SliceSink,
+    ByteSink,
 };
 
 #[cfg(feature = "alloc")]
@@ -33,7 +33,7 @@ use crate::SizeHint;
 
 const SHA256_INIT: [u32; 8] = [0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19];
 
-const SHA256_K: [u32; 64] = [
+static SHA256_K: [u32; 64] = [
     0x428a_2f98,
     0x7137_4491,
     0xb5c0_fbcf,
@@ -102,7 +102,7 @@ const SHA256_K: [u32; 64] = [
 
 const SHA512_INIT: [u64; 8] = [0x6a09_e667_f3bc_c908, 0xbb67_ae85_84ca_a73b, 0x3c6e_f372_fe94_f82b, 0xa54f_f53a_5f1d_36f1, 0x510e_527f_ade6_82d1, 0x9b05_688c_2b3e_6c1f, 0x1f83_d9ab_fb41_bd6b, 0x5be0_cd19_137e_2179];
 
-const SHA512_K: [u64; 80] = [
+static SHA512_K: [u64; 80] = [
     0x428a_2f98_d728_ae22,
     0x7137_4491_23ef_65cd,
     0xb5c0_fbcf_ec4d_3b2f,
@@ -703,6 +703,36 @@ pub fn negotiate_want_repr_digests(want: &WantReprDigest<'_>) -> DigestAlgorithm
     negotiate_all_from_weights(p256, p512)
 }
 
+static B64_STD_ENC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+#[inline(always)]
+fn encode_b64_fast_standard(src: &[u8], dst: &mut [u8]) {
+    let (chunks, rem) = src.as_chunks::<3>();
+    let mut wi = 0usize;
+    for &[b0, b1, b2] in chunks {
+        dst[wi] = B64_STD_ENC[(b0 >> 2) as usize];
+        dst[wi + 1] = B64_STD_ENC[(((b0 & 3) << 4) | (b1 >> 4)) as usize];
+        dst[wi + 2] = B64_STD_ENC[(((b1 & 0xF) << 2) | (b2 >> 6)) as usize];
+        dst[wi + 3] = B64_STD_ENC[(b2 & 0x3F) as usize];
+        wi += 4;
+    }
+    match rem {
+        [b0] => {
+            dst[wi] = B64_STD_ENC[(b0 >> 2) as usize];
+            dst[wi + 1] = B64_STD_ENC[((b0 & 3) << 4) as usize];
+            dst[wi + 2] = b'=';
+            dst[wi + 3] = b'=';
+        }
+        [b0, b1] => {
+            dst[wi] = B64_STD_ENC[(b0 >> 2) as usize];
+            dst[wi + 1] = B64_STD_ENC[(((b0 & 3) << 4) | (b1 >> 4)) as usize];
+            dst[wi + 2] = B64_STD_ENC[((b1 & 0xF) << 2) as usize];
+            dst[wi + 3] = b'=';
+        }
+        _ => {}
+    }
+}
+
 /// Constant-time encodes a raw 32-byte SHA-256 digest into 44 padded standard Base64 bytes.
 #[inline]
 pub fn encode_sha256_base64(digest: &[u8; 32]) -> [u8; 44] {
@@ -722,7 +752,7 @@ pub fn encode_sha512_base64(digest: &[u8; 64]) -> [u8; 88] {
 #[inline(always)]
 fn write_sha256_sfv_into(digest: &[u8; 32], dst: &mut [u8]) -> usize {
     dst[..9].copy_from_slice(b"sha-256=:");
-    let _ = base64::encode_standard(digest, &mut dst[9..53]);
+    encode_b64_fast_standard(digest, &mut dst[9..53]);
     dst[53] = b':';
     54
 }
@@ -730,7 +760,7 @@ fn write_sha256_sfv_into(digest: &[u8; 32], dst: &mut [u8]) -> usize {
 #[inline(always)]
 fn write_sha512_sfv_into(digest: &[u8; 64], dst: &mut [u8]) -> usize {
     dst[..9].copy_from_slice(b"sha-512=:");
-    let _ = base64::encode_standard(digest, &mut dst[9..97]);
+    encode_b64_fast_standard(digest, &mut dst[9..97]);
     dst[97] = b':';
     98
 }
@@ -738,6 +768,11 @@ fn write_sha512_sfv_into(digest: &[u8; 64], dst: &mut [u8]) -> usize {
 /// Formats a single SHA-256 digest as an RFC 9530 SFV dictionary (`sha-256=:...:`) into `out`.
 #[inline]
 pub fn encode_digest_sha256<S: ByteSink + ?Sized>(digest: &[u8; 32], out: &mut S) -> Result<usize, DigestError> {
+    if !out.claim_is_zero_fill()
+        && let Some(dst) = out.try_claim_slice(54)
+    {
+        return Ok(write_sha256_sfv_into(digest, dst));
+    }
     let mut buf = [0u8; 54];
     write_sha256_sfv_into(digest, &mut buf);
     out.try_extend_from_slice(&buf)?;
@@ -747,6 +782,11 @@ pub fn encode_digest_sha256<S: ByteSink + ?Sized>(digest: &[u8; 32], out: &mut S
 /// Formats a single SHA-512 digest as an RFC 9530 SFV dictionary (`sha-512=:...:`) into `out`.
 #[inline]
 pub fn encode_digest_sha512<S: ByteSink + ?Sized>(digest: &[u8; 64], out: &mut S) -> Result<usize, DigestError> {
+    if !out.claim_is_zero_fill()
+        && let Some(dst) = out.try_claim_slice(98)
+    {
+        return Ok(write_sha512_sfv_into(digest, dst));
+    }
     let mut buf = [0u8; 98];
     write_sha512_sfv_into(digest, &mut buf);
     out.try_extend_from_slice(&buf)?;
@@ -782,39 +822,89 @@ impl ComputedDigests {
         self.sha256.is_none() && self.sha512.is_none()
     }
 
-    /// Encodes all computed digests as an RFC 9530 SFV dictionary into `out`.
-    pub fn encode_sfv<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, DigestError> {
-        let mut buf = [0u8; Self::MAX_SFV_LEN];
+    #[inline(always)]
+    const fn sfv_len(&self) -> usize {
+        match (self.sha256.is_some(), self.sha512.is_some()) {
+            (true, false) => 54,
+            (false, true) => 98,
+            (true, true) => Self::MAX_SFV_LEN,
+            (false, false) => 0,
+        }
+    }
+
+    #[inline(always)]
+    fn write_sfv_into(&self, dst: &mut [u8]) -> usize {
         let mut pos = 0usize;
         if let Some(ref d256) = self.sha256 {
-            pos += write_sha256_sfv_into(d256, &mut buf[pos..]);
+            pos += write_sha256_sfv_into(d256, &mut dst[pos..]);
         }
         if let Some(ref d512) = self.sha512 {
             if pos > 0 {
-                buf[pos] = b',';
-                buf[pos + 1] = b' ';
+                dst[pos] = b',';
+                dst[pos + 1] = b' ';
                 pos += 2;
             }
-            pos += write_sha512_sfv_into(d512, &mut buf[pos..]);
+            pos += write_sha512_sfv_into(d512, &mut dst[pos..]);
         }
-        if pos == 0 {
+        pos
+    }
+
+    /// Encodes all computed digests as an RFC 9530 SFV dictionary into `out`.
+    #[inline]
+    pub fn encode_sfv<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, DigestError> {
+        let needed = self.sfv_len();
+        if needed == 0 {
             return Err(DigestError::Empty);
         }
-        out.try_extend_from_slice(&buf[..pos])?;
-        Ok(pos)
+        if !out.claim_is_zero_fill()
+            && let Some(dst) = out.try_claim_slice(needed)
+        {
+            return Ok(self.write_sfv_into(dst));
+        }
+        match (&self.sha256, &self.sha512) {
+            (Some(d256), None) => {
+                let mut buf = [0u8; 54];
+                write_sha256_sfv_into(d256, &mut buf);
+                out.try_extend_from_slice(&buf)?;
+                Ok(54)
+            }
+            (None, Some(d512)) => {
+                let mut buf = [0u8; 98];
+                write_sha512_sfv_into(d512, &mut buf);
+                out.try_extend_from_slice(&buf)?;
+                Ok(98)
+            }
+            (Some(_), Some(_)) => {
+                let mut buf = [0u8; Self::MAX_SFV_LEN];
+                self.write_sfv_into(&mut buf);
+                out.try_extend_from_slice(&buf)?;
+                Ok(Self::MAX_SFV_LEN)
+            }
+            (None, None) => Err(DigestError::Empty),
+        }
     }
 
     /// Formats all computed digests as an RFC 9530 SFV dictionary into `buf`, returning bytes written.
     #[inline]
     pub fn format_sfv(&self, buf: &mut [u8]) -> Result<usize, DigestError> {
-        let mut sink = SliceSink::new(buf);
-        self.encode_sfv(&mut sink)
+        let needed = self.sfv_len();
+        if needed == 0 {
+            return Err(DigestError::Empty);
+        }
+        if buf.len() < needed {
+            return Err(DigestError::Overflow);
+        }
+        Ok(self.write_sfv_into(&mut buf[..needed]))
     }
 
     /// Formats all computed digests as an owned RFC 9530 SFV dictionary byte vector.
     #[cfg(feature = "alloc")]
     pub fn to_sfv_vec(&self) -> Result<Vec<u8>, DigestError> {
-        let mut out = Vec::with_capacity(Self::MAX_SFV_LEN);
+        let needed = self.sfv_len();
+        if needed == 0 {
+            return Err(DigestError::Empty);
+        }
+        let mut out = Vec::with_capacity(needed);
         self.encode_sfv(&mut out)?;
         Ok(out)
     }
