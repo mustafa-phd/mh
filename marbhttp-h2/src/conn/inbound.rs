@@ -2,7 +2,7 @@
 
 use super::{
     add_window_i32, sink_has_capacity, ContinuationState, FeedError, FeedOutcome, H2Connection, H2Event, H2Role, HeaderBlockKind, StreamState, FLAG_METHOD_MASK, F_FAST_READY, F_LOC_PUSH_DISABLED, F_PREFACE_RECV,
-    F_REM_SETTINGS_RECV, F_SERVER, GOAWAY_NONE, IDLE_MIN_PING_INTERVAL_US, MAX_PENDING_PRIORITIES,
+    F_RECOMBINE_COOKIES, F_REM_SETTINGS_RECV, F_SERVER, GOAWAY_NONE, IDLE_MIN_PING_INTERVAL_US, MAX_PENDING_PRIORITIES,
 };
 use crate::{
     error::{ErrorCode, H2Error},
@@ -614,8 +614,23 @@ impl H2Connection {
         if end_headers {
             return self.finalize_header_block(stream_id, end_stream, kind, header_block);
         }
-        ensure!(header_block.len() <= self.active_max_header_list_size as usize, H2Error::HeaderListTooLarge);
-        self.cold_mut().continuation = Some(Box::new(ContinuationState { stream_id, end_stream, kind, frames_seen: 0, header_block: header_block.to_vec() }));
+        let max_list = self.active_max_header_list_size as usize;
+        if header_block.len() > max_list {
+            if matches!(kind, HeaderBlockKind::Response | HeaderBlockKind::Trailers) {
+                self.remove_stream(stream_id);
+            }
+            return Err(H2Error::HeaderListTooLarge);
+        }
+        self.scratch.clear();
+        let mut hpack = crate::hpack::HpackStreamState::default();
+        hpack.total_wire_bytes = header_block.len();
+        if let Err(e) = self.hpack.decode_stream_fragment(&mut hpack, header_block, &mut self.scratch, max_list) {
+            if matches!(kind, HeaderBlockKind::Response | HeaderBlockKind::Trailers) {
+                self.remove_stream(stream_id);
+            }
+            return Err(e);
+        }
+        self.cold_mut().continuation = Some(Box::new(ContinuationState { stream_id, end_stream, kind, frames_seen: 0, hpack }));
         self.flags &= !F_FAST_READY;
         Ok(H2Event::ContinuationPending { stream_id })
     }
@@ -706,7 +721,7 @@ impl H2Connection {
 
     #[inline(always)]
     fn handle_headers<'a>(&mut self, stream_id: u32, end_stream: bool, end_headers: bool, header_block: &[u8]) -> Result<H2Event<'a>, H2Error> {
-        if self.has_flag(F_SERVER)
+        if (self.flags & (F_SERVER | F_RECOMBINE_COOKIES)) == F_SERVER
             && end_headers
             && (stream_id & 1) == 1
             && stream_id > self.last_remote_stream_id
@@ -765,10 +780,11 @@ impl H2Connection {
         let cont = self.cold.as_deref_mut().and_then(|c| c.continuation.as_mut()).ok_or(H2Error::UnexpectedContinuation)?;
         ensure!(cont.stream_id == stream_id, H2Error::ContinuationRequired);
         cont.frames_seen += 1;
-        let (kind, frames_seen, new_len) = (cont.kind, cont.frames_seen, cont.header_block.len().saturating_add(header_block.len()));
+        let max_list = self.active_max_header_list_size as usize;
+        let (kind, frames_seen, new_len) = (cont.kind, cont.frames_seen, cont.hpack.total_wire_bytes.saturating_add(header_block.len()));
         let abort_err = if frames_seen > self.config.max_continuation_frames {
             Some(H2Error::ContinuationLimitExceeded)
-        } else if new_len > self.active_max_header_list_size as usize {
+        } else if new_len > max_list {
             Some(H2Error::HeaderListTooLarge)
         } else {
             self.record_control_frame().err()
@@ -777,21 +793,30 @@ impl H2Connection {
             if let Some(c) = self.cold.as_deref_mut() {
                 c.continuation = None;
             }
+            self.scratch.clear();
             self.sync_fast_ready();
             if matches!(kind, HeaderBlockKind::Response | HeaderBlockKind::Trailers) {
                 self.remove_stream(stream_id);
             }
             return Err(err);
         }
-        let c = self.cold.as_deref_mut().ok_or(H2Error::UnexpectedContinuation)?;
-        let cont = c.continuation.as_mut().ok_or(H2Error::UnexpectedContinuation)?;
-        cont.header_block.extend_from_slice(header_block);
+        let mut cont = self.cold.as_deref_mut().and_then(|c| c.continuation.take()).ok_or(H2Error::UnexpectedContinuation)?;
+        cont.hpack.total_wire_bytes = new_len;
+        let dec_res =
+            self.hpack.decode_stream_fragment(&mut cont.hpack, header_block, &mut self.scratch, max_list).and_then(|()| if end_headers { self.hpack.finish_stream(&mut cont.hpack, &mut self.scratch) } else { Ok(()) });
+        if let Err(err) = dec_res {
+            self.sync_fast_ready();
+            if matches!(cont.kind, HeaderBlockKind::Response | HeaderBlockKind::Trailers) {
+                self.remove_stream(stream_id);
+            }
+            return Err(err);
+        }
         if !end_headers {
+            self.cold_mut().continuation = Some(cont);
             return Ok(H2Event::ContinuationPending { stream_id });
         }
-        let cont = c.continuation.take().ok_or(H2Error::UnexpectedContinuation)?;
         self.sync_fast_ready();
-        self.finalize_header_block(cont.stream_id, cont.end_stream, cont.kind, &cont.header_block)
+        self.finalize_decoded_header_block(cont.stream_id, cont.end_stream, cont.kind)
     }
 
     #[cold]
@@ -833,6 +858,13 @@ impl H2Connection {
                 self.remove_stream(stream_id);
             }
             return Err(e);
+        }
+        self.finalize_decoded_header_block(stream_id, end_stream, kind)
+    }
+
+    fn finalize_decoded_header_block<'a>(&mut self, stream_id: u32, end_stream: bool, kind: HeaderBlockKind) -> Result<H2Event<'a>, H2Error> {
+        if self.config.recombine_cookies {
+            self.scratch.recombine_cookies();
         }
         match kind {
             HeaderBlockKind::Ignored => {

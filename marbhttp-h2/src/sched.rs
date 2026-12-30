@@ -407,6 +407,20 @@ impl StreamOverflow {
     }
     #[cold]
     #[inline(never)]
+    fn reclaim_head_prefix(&mut self) {
+        let n = self.head_idx;
+        if n > 0 {
+            for i in 0..n {
+                self.entries[i].sid = 0;
+                self.entries[i].links[0].next = self.free_head;
+                self.free_head = (INLINE_SLOTS + i) as u32;
+            }
+            self.head_idx = 0;
+            self.first_sid = 0;
+        }
+    }
+    #[cold]
+    #[inline(never)]
     fn materialize_active(&mut self, inline_mask: u16) {
         self.fast_append = false;
         self.active_links.resize(INLINE_SLOTS + self.entries.len(), IntrusiveLink::EMPTY);
@@ -739,6 +753,18 @@ impl StreamTable {
         let hash_seed = self.seed_or_init();
         let inline_mask = self.inline_mask;
         let ov = self.overflow.get_or_insert_with(|| Box::new(StreamOverflow::new(hash_seed)));
+        if ov.free_head == SLOT_NONE && ov.entries.len() == ov.entries.capacity() && ov.head_idx > 0 {
+            ov.reclaim_head_prefix();
+            ov.sorted = false;
+            ov.contiguous = false;
+            ov.fast_append = false;
+            if ov.active_links.is_empty() {
+                ov.materialize_active(inline_mask);
+            }
+            if !ov.dir.is_allocated() {
+                ov.rebuild_dir(((self.count as usize) + 1) * 4, hash_seed);
+            }
+        }
         let slot = if ov.free_head != SLOT_NONE {
             ov.sorted = false;
             ov.contiguous = false;
@@ -832,7 +858,7 @@ impl StreamTable {
     #[inline(never)]
     fn remove_overflow(&mut self, slot: u32) {
         self.count -= 1;
-        if self.count == 0 {
+        if self.count == self.inline_mask.count_ones() {
             self.on_empty_overflow();
             return;
         }
@@ -843,21 +869,6 @@ impl StreamTable {
         }
         let idx = (slot as usize) - INLINE_SLOTS;
         if ov.active_links.is_empty() && !ov.dir.is_allocated() {
-            if ov.contiguous {
-                ov.entries[idx].sid = 0;
-                if idx == ov.head_idx {
-                    while ov.head_idx < ov.entries.len() && ov.entries[ov.head_idx].sid == 0 {
-                        ov.head_idx += 1;
-                    }
-                    ov.first_sid = if ov.head_idx < ov.entries.len() { ov.entries[ov.head_idx].sid } else { 0 };
-                } else if idx + 1 == ov.entries.len() {
-                    while ov.entries.len() > ov.head_idx && ov.entries[ov.entries.len() - 1].sid == 0 {
-                        ov.entries.pop();
-                    }
-                    ov.max_sid = if ov.head_idx < ov.entries.len() { ov.entries[ov.entries.len() - 1].sid } else { 0 };
-                }
-                return;
-            }
             if idx == ov.head_idx {
                 ov.entries[idx].sid = 0;
                 ov.head_idx += 1;
@@ -875,6 +886,7 @@ impl StreamTable {
         ov.sorted = false;
         ov.contiguous = false;
         ov.fast_append = false;
+        ov.reclaim_head_prefix();
         if ov.active_links.is_empty() {
             ov.materialize_active(inline_mask);
         }

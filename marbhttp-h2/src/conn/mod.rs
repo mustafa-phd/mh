@@ -22,7 +22,7 @@ use crate::{
     error::{ErrorCode, H2Error, StreamErrorContext},
     frame::{Capsule, CapsuleReader, FrameType, PrioritySpec, StreamPriority, DEFAULT_INITIAL_WINDOW_SIZE, MAX_MAX_FRAME_SIZE, MAX_WINDOW_SIZE, MIN_MAX_FRAME_SIZE},
     h2c::{decode_h2c_settings_state, parse_h2c_upgrade_into_scratch, precheck_h2c_upgrade, H2cPreLine},
-    hpack::{HeaderBlockScratch, HpackDecoder, HpackEncoder, DEFAULT_HEADER_TABLE_SIZE},
+    hpack::{HeaderBlockScratch, HpackDecoder, HpackEncoder, HpackStreamState, DEFAULT_HEADER_TABLE_SIZE},
     lifecycle::{PendingLocalSettings, PendingReply, StreamRecvWindow, TimerState},
     outbound::OutboundEncoder,
     sched::{next_seed32, StreamEntry, StreamInit, StreamQueues, StreamTable, QUEUE_READY, QUEUE_WRITABLE},
@@ -122,6 +122,7 @@ macro_rules! define_h2_config {
 
 define_h2_config! {
     max_frame_size: u32 = MIN_MAX_FRAME_SIZE, with_max_frame_size(v) = match v { ..MIN_MAX_FRAME_SIZE => MIN_MAX_FRAME_SIZE, MAX_MAX_FRAME_SIZE.. => MAX_MAX_FRAME_SIZE, v => v }, "Max accepted frame payload size (`16_384..=16_777_215`).";
+    max_send_frame_size: u32 = 0, with_max_send_frame_size(v) = match v { 0 => 0, 1..64 => 64, MAX_MAX_FRAME_SIZE.. => MAX_MAX_FRAME_SIZE, v => v }, "Optional local cap on outbound frame payload size in bytes (`64..=16_777_215`; `0` disables and uses peer `SETTINGS_MAX_FRAME_SIZE`).";
     max_header_list_size: usize = 65_536, with_max_header_list_size(v) = v, "Max decoded header list size in RFC 9113 §6.5.2 bytes.";
     max_concurrent_streams: u32 = 100, with_max_concurrent_streams(v) = v, "Max concurrent active remote streams.";
     max_local_concurrent_streams: u32 = 1_024, with_max_local_concurrent_streams(v) = v, "Local O(1) upper bound on concurrent active locally-initiated outbound streams.";
@@ -142,6 +143,8 @@ define_h2_config! {
     header_table_size: usize = DEFAULT_HEADER_TABLE_SIZE, with_header_table_size(v) = v, "HPACK `SETTINGS_HEADER_TABLE_SIZE` upper bound.";
     encoder_header_table_size: Option<usize> = None, with_encoder_header_table_size(v) = v, "Optional separate HPACK encoder dynamic table cap (`None` defaults to `header_table_size`).";
     use_huffman: bool = true, with_use_huffman(v) = v, "Whether outbound HPACK header encoding uses RFC 7541 Appendix B Huffman compression (default `true`).";
+    crumble_cookies: bool = false, with_crumble_cookies(v) = v, "Whether outbound HTTP/2 header encoding automatically splits `cookie` values on `';'` into separate RFC 9113 §8.2.3 `cookie` field lines (default `false`).";
+    recombine_cookies: bool = false, with_recombine_cookies(v) = v, "Whether inbound HTTP/2 header decoding automatically recombines multiple RFC 9113 §8.2.3 `cookie` field lines with `\"; \"` in [`H2Connection::header_scratch`] (default `false`).";
     header_security: SecureConfig = SecureConfig::new(), with_header_security(v) = v, "`marbhttp-header-secure` policy applied to decoded HTTP/2 headers.";
     max_body: u64 = 16 * 1024 * 1024, with_max_body(v) = v, "Max allowed request or response body size in bytes across `DATA` frames (exempting established `2xx` `CONNECT` tunnels).";
     allow_h2c_upgrade: bool = true, with_allow_h2c_upgrade(v) = v, "Whether HTTP/1.1 `Upgrade: h2c` cleartext upgrades are permitted.";
@@ -276,6 +279,7 @@ pub(super) const F_REM_NO_PRIO_VAL: u16 = 1 << 11;
 pub(super) const F_REM_PUSH_DISABLED: u16 = 1 << 12;
 pub(super) const F_HAS_REM_MAX_HDR_LIST: u16 = 1 << 13;
 pub(super) const F_HAS_REM_MAX_CONCURRENT: u16 = 1 << 14;
+pub(super) const F_RECOMBINE_COOKIES: u16 = 1 << 15;
 pub(crate) const GOAWAY_NONE: u32 = 0;
 
 #[inline(always)]
@@ -460,7 +464,7 @@ pub(super) struct ContinuationState {
     pub(super) end_stream: bool,
     pub(super) kind: HeaderBlockKind,
     pub(super) frames_seen: u32,
-    pub(super) header_block: Vec<u8>,
+    pub(super) hpack: HpackStreamState,
 }
 
 /// Zero-allocation iterator over active `(stream_id, StreamState)` entries in an [`H2Connection`].
@@ -686,6 +690,16 @@ impl H2Connection {
     pub(super) fn has_continuation(&self) -> bool {
         self.cold.as_deref().is_some_and(|c| c.continuation.is_some())
     }
+    /// Returns the effective maximum outbound frame payload size in bytes (`min(remote_max_frame_size, config.max_send_frame_size)` when non-zero).
+    #[inline(always)]
+    pub const fn effective_max_send_frame_size(&self) -> u32 {
+        let cap = self.config.max_send_frame_size;
+        if cap != 0 && cap < self.remote_max_frame_size {
+            cap
+        } else {
+            self.remote_max_frame_size
+        }
+    }
     #[inline(always)]
     pub(crate) const fn effective_data_frame_budget(&self) -> u32 {
         match self.config.data_frame_budget {
@@ -758,6 +772,7 @@ impl H2Connection {
     pub(crate) fn normalize_config_in_place(config: &mut H2Config) -> (usize, u16) {
         (
             config.max_frame_size,
+            config.max_send_frame_size,
             config.max_settings_entries,
             config.initial_window_size,
             config.initial_connection_window_size,
@@ -767,6 +782,7 @@ impl H2Connection {
             config.outbound_padding,
         ) = (
             config.max_frame_size.clamp(MIN_MAX_FRAME_SIZE, MAX_MAX_FRAME_SIZE),
+            if config.max_send_frame_size == 0 { 0 } else { config.max_send_frame_size.clamp(64, MAX_MAX_FRAME_SIZE) },
             config.max_settings_entries.min(MAX_SETTINGS_ENTRIES_LIMIT),
             config.initial_window_size.min(MAX_WINDOW_SIZE),
             config.initial_connection_window_size.clamp(DEFAULT_INITIAL_WINDOW_SIZE, MAX_WINDOW_SIZE),
@@ -778,7 +794,8 @@ impl H2Connection {
         let enc_cap = config.encoder_header_table_size.unwrap_or(config.header_table_size);
         let flags = (u16::from(!config.require_preface) * F_FAST_READY)
             | (u16::from(config.initial_connection_window_size == DEFAULT_INITIAL_WINDOW_SIZE) * F_CONN_WIN_ANNOUNCED)
-            | (u16::from(config.role == H2Role::Server) * F_SERVER);
+            | (u16::from(config.role == H2Role::Server) * F_SERVER)
+            | (u16::from(config.recombine_cookies) * F_RECOMBINE_COOKIES);
         (enc_cap, flags)
     }
     #[inline]

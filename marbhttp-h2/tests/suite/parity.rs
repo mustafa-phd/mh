@@ -331,3 +331,196 @@ fn send_data_vectored_partial_window_truncation_and_padding_rollback() {
     let (Frame::Data { data, end_stream, pad_len, .. }, _) = pf(&bvs_buf) else { panic!("expected padded DATA") };
     assert_eq!((data, end_stream, pad_len), (b"abcd".as_slice(), true, 4));
 }
+
+#[test]
+fn streaming_continuation_decoding_arbitrary_splits_and_early_guards() {
+    // 1. Arbitrary 1-byte and multi-byte splits across HEADERS + CONTINUATION (mid-int, mid-string, mid-Huffman, empty CONTINUATION).
+    let mut enc = HpackEncoder::new(4096);
+    enc.set_max_table_size(2048);
+    let mut wire_block = Vec::new();
+    enc.encode_headers_with_modes(
+        &[
+            (b":method", b"GET", IndexingMode::Indexed),
+            (b":scheme", b"https", IndexingMode::Indexed),
+            (b":authority", b"stream-cont.example", IndexingMode::Indexed),
+            (b":path", b"/streaming/continuation/boundary/test?k=value", IndexingMode::Indexed),
+            (b"authorization", b"Bearer secret-token-12345", IndexingMode::NeverIndexed),
+            (b"x-custom-alpha", b"alpha-value-with-huffman-compression", IndexingMode::Indexed),
+            (b"x-custom-beta", b"beta-value-1234567890", IndexingMode::WithoutIndexing),
+        ],
+        &mut wire_block,
+    );
+    assert!(wire_block.len() > 20);
+
+    let mut srv = H2Connection::new(H2Config::new().with_max_continuation_frames(256).with_max_control_frames(1_000));
+    // Split every single byte across HEADERS + N CONTINUATION frames, plus an empty CONTINUATION in the middle.
+    let mut frags: Vec<&[u8]> = wire_block.chunks(1).collect();
+    frags.insert(frags.len() / 2, b"");
+    let first = frags[0];
+    let first_f = hdr_f(1, true, false, first);
+    let (ev0, _) = srv.feed_frame(&first_f).unwrap();
+    assert_eq!(ev0, H2Event::ContinuationPending { stream_id: 1 });
+    for (i, frag) in frags[1..].iter().enumerate() {
+        let is_last = i + 1 == frags.len() - 1;
+        let mut cf = Vec::new();
+        encode_frame(&Frame::Continuation { stream_id: 1, end_headers: is_last, header_block: frag }, &mut cf).unwrap();
+        let (ev, _) = srv.feed_frame(&cf).unwrap();
+        if is_last {
+            assert!(matches!(ev, H2Event::RequestHeaders { stream_id: 1, end_stream: true, .. }));
+        } else {
+            assert_eq!(ev, H2Event::ContinuationPending { stream_id: 1 });
+        }
+    }
+    let decoded: Vec<(&[u8], &[u8], bool)> = srv.header_scratch().iter_with_never_indexed().collect();
+    assert_eq!(decoded.len(), 7);
+    assert_eq!(decoded[3], (b":path".as_slice(), b"/streaming/continuation/boundary/test?k=value".as_slice(), false));
+    assert_eq!(decoded[4], (b"authorization".as_slice(), b"Bearer secret-token-12345".as_slice(), true));
+    assert_eq!(decoded[6], (b"x-custom-beta".as_slice(), b"beta-value-1234567890".as_slice(), false));
+
+    // 2. Early HPACK bomb rejection on the very first HEADERS fragment before END_HEADERS arrives.
+    let mut bomb_srv = H2Connection::new(H2Config::new().with_max_header_list_size(256));
+    let mut bomb_enc = HpackEncoder::new(4096);
+    let mut bomb_frag = Vec::new();
+    let big_val = vec![b'a'; 128];
+    bomb_enc.encode_into(&[(b"x-a", &big_val), (b"x-b", &big_val)], &mut bomb_frag);
+    assert!(bomb_frag.len() <= 256); // Wire size fits, but decoded size (2*(3+128+32) = 326 > 256) exceeds limit immediately.
+    assert_eq!(bomb_srv.feed_frame(&hdr_f(1, true, false, &bomb_frag)), Err(H2Error::HeaderListTooLarge));
+
+    // 3. Truncated HPACK representation at END_HEADERS returns CompressionError.
+    let mut trunc_srv = H2Connection::new(H2Config::new());
+    let trunc_h = hdr_f(1, true, false, &wire_block[..wire_block.len() - 3]);
+    let (ev, _) = trunc_srv.feed_frame(&trunc_h).unwrap();
+    assert_eq!(ev, H2Event::ContinuationPending { stream_id: 1 });
+    let mut end_cf = Vec::new();
+    encode_frame(&Frame::Continuation { stream_id: 1, end_headers: true, header_block: &wire_block[wire_block.len() - 3..wire_block.len() - 1] }, &mut end_cf).unwrap();
+    assert_eq!(trunc_srv.feed_frame(&end_cf), Err(H2Error::CompressionError));
+
+    // 4. Interleaved non-CONTINUATION frame during streaming CONTINUATION returns ContinuationRequired.
+    let mut ord_srv = H2Connection::new(H2Config::new());
+    ord_srv.feed_frame(&hdr_f(1, true, false, &wire_block[..4])).unwrap();
+    assert_eq!(ord_srv.feed_frame(&ping_f(false, *b"12345678")), Err(H2Error::ContinuationRequired));
+}
+
+#[test]
+fn max_send_frame_size_caps_and_splits_all_outbound_frames() {
+    // Clamping checks.
+    assert_eq!(H2Config::new().with_max_send_frame_size(0).max_send_frame_size, 0);
+    assert_eq!(H2Config::new().with_max_send_frame_size(10).max_send_frame_size, 64);
+    assert_eq!(H2Config::new().with_max_send_frame_size(20_000_000).max_send_frame_size, MAX_MAX_FRAME_SIZE);
+
+    let mut cli = H2Connection::new_client(H2Config::new().with_max_send_frame_size(128));
+    let mut srv = H2Connection::new(H2Config::new().with_max_continuation_frames(32));
+    assert_eq!(cli.effective_max_send_frame_size(), 128);
+    // Peer advertises 32 KiB, but local cap of 128 must still win.
+    cli.feed_frame(&set1(SettingId::MaxFrameSize, 32_768)).unwrap();
+    assert_eq!(cli.effective_max_send_frame_size(), 128);
+
+    // 1. Oversized HEADERS automatically splits into HEADERS + CONTINUATION frames <= 128B each.
+    let long_val = vec![b'v'; 300];
+    let mut req_wire = Vec::new();
+    let sid = cli.send_request(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"cap.test"), (b":path", b"/split"), (b"x-long", &long_val)], false, &mut req_wire).unwrap();
+    let req_frames = collect_frames(&req_wire);
+    assert!(req_frames.len() >= 2);
+    for f in &req_frames {
+        match f {
+            Frame::Headers { header_block, .. } | Frame::Continuation { header_block, .. } => assert!(header_block.len() <= 128),
+            other => panic!("unexpected frame: {other:?}"),
+        }
+    }
+    let mut got_req = false;
+    feed_all(&mut srv, &req_wire, |ev| {
+        if matches!(ev, H2Event::RequestHeaders { stream_id, .. } if stream_id == sid) {
+            got_req = true;
+        }
+    });
+    assert!(got_req);
+
+    // 2. DATA and vectored DATA split into frames <= 128B each and reassemble identically.
+    let payload: Vec<u8> = (0..500u32).map(|i| (i % 251) as u8).collect();
+    let mut data_wire = Vec::new();
+    cli.send_data(sid, &payload[..250], false, &mut data_wire).unwrap();
+    cli.send_data_vectored(sid, &[&payload[250..375], &payload[375..]], true, &mut data_wire).unwrap();
+    let data_frames = collect_frames(&data_wire);
+    assert!(data_frames.len() >= 4);
+    let mut reassembled = Vec::new();
+    for f in &data_frames {
+        match f {
+            Frame::Data { data, .. } => assert!(data.len() <= 128),
+            other => panic!("unexpected frame: {other:?}"),
+        }
+    }
+    feed_all(&mut srv, &data_wire, |ev| {
+        if let H2Event::Data { data, .. } = ev {
+            reassembled.extend_from_slice(data);
+        }
+    });
+    assert_eq!(reassembled, payload);
+
+    // 3. Non-splittable control/extension frames enforce the 128B cap.
+    let mut out = Vec::new();
+    assert_eq!(cli.send_goaway(0, ErrorCode::NoError, &[b'd'; 121], &mut out), Err(H2Error::FrameSizeError));
+    assert_eq!(cli.send_extension_frame(0xF0, 0, 0, &[0u8; 129], &mut out), Err(H2Error::FrameSizeError));
+    assert!(cli.send_extension_frame(0xF0, 0, 0, &[0u8; 128], &mut out).is_ok());
+}
+
+#[test]
+fn rfc9113_cookie_crumbling_and_recombination_e2e_and_helpers() {
+    // 1. Client with crumble_cookies splits `cookie` on `;` (trimming SP/HTAB, skipping empty crumbs) on the wire.
+    let mut cli = H2Connection::new_client(H2Config::new().with_crumble_cookies(true));
+    let mut srv_raw = H2Connection::new(H2Config::new());
+    let mut srv_comb = H2Connection::new(H2Config::new().with_recombine_cookies(true));
+
+    let mut wire = Vec::new();
+    cli.send_request_with_modes(
+        &[
+            (b":method", b"GET", IndexingMode::Indexed),
+            (b":scheme", b"https", IndexingMode::Indexed),
+            (b":authority", b"cookie.test", IndexingMode::Indexed),
+            (b":path", b"/items", IndexingMode::Indexed),
+            (b"cookie", b"a=1; b=2; \tc=3\t; ; d=4", IndexingMode::NeverIndexed),
+            (b"x-after", b"ok", IndexingMode::Indexed),
+        ],
+        true,
+        &mut wire,
+    )
+    .unwrap();
+
+    // Server without recombine_cookies sees 4 crumbled `cookie` headers, all NeverIndexed.
+    srv_raw.feed_frame(&wire).unwrap();
+    let raw_cookies: Vec<(&[u8], bool)> = srv_raw.header_scratch().iter_with_never_indexed().filter(|(n, _, _)| *n == b"cookie").map(|(_, v, ni)| (v, ni)).collect();
+    assert_eq!(raw_cookies, vec![(b"a=1".as_slice(), true), (b"b=2".as_slice(), true), (b"c=3".as_slice(), true), (b"d=4".as_slice(), true)]);
+
+    // Explicit write_recombined_cookie helper joins with "; ".
+    let mut joined = Vec::new();
+    assert_eq!(srv_raw.header_scratch().write_recombined_cookie(&mut joined), Ok(Some(18)));
+    assert_eq!(joined, b"a=1; b=2; c=3; d=4");
+
+    // Server with recombine_cookies automatically recombines into a single `cookie` header preserving position & NeverIndexed.
+    srv_comb.feed_frame(&wire).unwrap();
+    let comb_hdrs: Vec<(&[u8], &[u8], bool)> = srv_comb.header_scratch().iter_with_never_indexed().collect();
+    assert_eq!(
+        comb_hdrs,
+        vec![
+            (b":method".as_slice(), b"GET".as_slice(), false),
+            (b":scheme", b"https", false),
+            (b":authority", b"cookie.test", false),
+            (b":path", b"/items", false),
+            (b"cookie", b"a=1; b=2; c=3; d=4", true),
+            (b"x-after", b"ok", false),
+        ]
+    );
+
+    // 2. RequestHead / HeaderMap path also crumbles sensitive `Cookie` and recombines cleanly.
+    let mut hm = HeaderMap::new();
+    hm.append_sensitive(b"Cookie", b"sid=xyz; theme=dark").unwrap();
+    hm.append(b"X-Trace", b"42").unwrap();
+    let head = RequestHead::new(b"GET", b"/hm").unwrap().with_headers(hm);
+    wire.clear();
+    cli.send_request_head(&head, b"https", Some(b"cookie.test"), true, &mut wire).unwrap();
+    srv_raw.feed_frame(&wire).unwrap();
+    let raw_hm_cookies: Vec<&[u8]> = srv_raw.header_scratch().iter().filter(|(n, _)| *n == b"cookie").map(|(_, v)| v).collect();
+    assert_eq!(raw_hm_cookies, vec![b"sid=xyz".as_slice(), b"theme=dark".as_slice()]);
+    srv_comb.feed_frame(&wire).unwrap();
+    let comb_hm_cookies: Vec<(&[u8], bool)> = srv_comb.header_scratch().iter_with_never_indexed().filter(|(n, _, _)| *n == b"cookie").map(|(_, v, ni)| (v, ni)).collect();
+    assert_eq!(comb_hm_cookies, vec![(b"sid=xyz; theme=dark".as_slice(), true)]);
+}
