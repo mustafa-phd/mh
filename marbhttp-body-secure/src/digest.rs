@@ -55,6 +55,8 @@ pub enum DigestVerifyError {
     InvalidDigestLength,
     /// Computed body digest did not match the expected RFC 9530 header value.
     DigestMismatch,
+    /// Underlying body stream errored before RFC 9530 digest verification could complete at EOF.
+    StreamAborted,
 }
 
 impl fmt::Display for DigestVerifyError {
@@ -64,6 +66,7 @@ impl fmt::Display for DigestVerifyError {
             Self::InvalidBase64 => "RFC 9530 digest header contains invalid Base64",
             Self::InvalidDigestLength => "RFC 9530 digest value length does not match algorithm",
             Self::DigestMismatch => "computed body digest does not match RFC 9530 digest header",
+            Self::StreamAborted => "underlying body stream aborted before RFC 9530 digest verification completed",
         })
     }
 }
@@ -366,6 +369,8 @@ where
             }
             Err(e) => {
                 self.verifier = None;
+                self.done = true;
+                self.latched_err = Some(DigestVerifyError::StreamAborted);
                 Err(VerifyDigestBodyError::Inner(e))
             }
         }

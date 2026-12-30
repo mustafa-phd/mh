@@ -3,6 +3,9 @@
 
 #[cfg(feature = "alloc")]
 extern crate alloc;
+#[cfg(feature = "std")]
+#[path = "common/fail_writer.rs"]
+mod fail_writer;
 
 use marbhttp_body::codec::{adler32_update, crc32_update, BoundedDecoder, CodecError, DecompressionGuard, DecompressionGuardConfig, IdentityCodec, StreamCodec};
 use marbhttp_body::multipart::{extract_multipart_boundary, ContentDisposition, FieldRule, MultipartConfig, MultipartDecoder, MultipartError, MultipartFieldRules, MultipartStep};
@@ -303,8 +306,9 @@ mod alloc_tests {
 
         let mut big_out = [0u8; 1024];
         let (mut gz_eof, mut def_eof) = (GzipDecoder::new(), DeflateDecoder::new());
-        let _ = gz_eof.process(&G1[..G1.len() - 3], &mut big_out, true).unwrap();
-        let _ = def_eof.process(&[0x01, 0x05, 0x00, 0xFA, 0xFF, b'h'], &mut big_out, true).unwrap();
+        let p_gz = gz_eof.process(&G1[..G1.len() - 3], &mut big_out, true).unwrap();
+        let p_def = def_eof.process(&[0x01, 0x05, 0x00, 0xFA, 0xFF, b'h'], &mut big_out, true).unwrap();
+        assert!(!p_gz.finished && !p_def.finished);
         assert_eq!(
             (
                 gz_eof.process(b"", &mut big_out, true),
@@ -522,6 +526,29 @@ mod alloc_tests {
         let unsized_mp = mk_mb(rbnd).stream_part(b"s", None, None, iter_body).unwrap().build().unwrap();
         assert!(unsized_mp.size_hint().upper().is_none() && Collect::new(unsized_mp).collect().unwrap().body.windows(6).any(|w| w == b"abcdef"));
     }
+
+    #[test]
+    fn content_encoding_decoder_guarded_identity_limits_alloc() {
+        use marbhttp_body::body::{Body, Full};
+        use marbhttp_body::codec::{CodecBody, ContentEncodingDecoder};
+
+        // Direct ContentEncodingDecoder::from_header_guarded must enforce output limits on identity / empty encodings.
+        for hdr in [b"identity".as_slice(), b"".as_slice(), b" , IDENTITY , ".as_slice()] {
+            let gcfg = DecompressionGuardConfig::new().with_max_output_bytes(8).with_max_expansion_ratio(0);
+            let mut dec = ContentEncodingDecoder::from_header_guarded(hdr, 4, gcfg).unwrap();
+            let mut out = [0u8; 32];
+            assert_eq!(dec.process(b"0123456789", &mut out, true), Err(CodecError::DecompressedTooLarge));
+            assert!(!dec.is_finished());
+            assert_eq!(dec.process(b"ok", &mut out, true), Err(CodecError::DecompressedTooLarge));
+            dec.reset();
+            let p = dec.process(b"01234567", &mut out, true).unwrap();
+            assert_eq!((p.consumed, p.produced, p.finished, &out[..p.produced], dec.is_finished()), (8, 8, true, b"01234567".as_slice(), true));
+
+            let mut cbody = CodecBody::<_, _>::new(Full::new(b"0123456789".as_slice()), ContentEncodingDecoder::from_header_guarded(hdr, 4, gcfg).unwrap());
+            assert_eq!(cbody.next_frame(), Err(CodecError::DecompressedTooLarge));
+            assert_eq!(cbody.next_frame(), Err(CodecError::DecompressedTooLarge));
+        }
+    }
 }
 
 #[cfg(feature = "std")]
@@ -537,7 +564,7 @@ mod std_tests {
     use marbhttp_body::form::{FormConfig, FormDecoder, FormEncoder, FormReader, FormWriter};
     use marbhttp_body::ndjson::{NdjsonConfig, NdjsonDecoder, NdjsonEncoder, NdjsonFormat, NdjsonReader, NdjsonWriter};
     use marbhttp_body::sse::{SseConfig, SseEncoder, SseEvent, SseEventDecoder, SseReader};
-    use marbhttp_body::{BodyConfig, BodyDecoder, BodyReader, BodyStreamReader, Framing, LimitedError, ReadBody};
+    use marbhttp_body::{BodyConfig, BodyDecoder, BodyError, BodyReader, BodyStreamReader, Framing, LimitedError, ReadBody};
 
     fn read_to_err(mut r: impl Read) -> std::io::Error {
         let mut buf = [0u8; 16];
@@ -566,7 +593,7 @@ mod std_tests {
             inner.read_to_end(&mut tail).unwrap();
             assert_eq!(tail, b"NEXT_REQUEST");
         }
-        assert_eq!(mk_br::<_, 8192>(vec![b'x'; 70_000], Framing::ContentLength(100_000), BodyConfig::new()).read_to_end(&mut Vec::new()).unwrap_err().kind(), ErrorKind::InvalidData);
+        assert_io_err(&mk_br::<_, 8192>(vec![b'x'; 70_000], Framing::ContentLength(100_000), BodyConfig::new()).read_to_end(&mut Vec::new()).unwrap_err(), ErrorKind::InvalidData, &BodyError::Incomplete);
 
         let mut cwire = [b"400\r\n".as_slice(), &[b'x'; 1024], b"\r\n"].concat().repeat(20);
         cwire.extend_from_slice(b"0\r\nX-Check: ok\r\n\r\nPIPELINED");
@@ -579,7 +606,7 @@ mod std_tests {
         let mut ok_cd = mk_br::<_, 4096>(&payload, Framing::CloseDelimited, BodyConfig::new().with_max_body(10_000));
         let mut cd_out = Vec::new();
         assert_eq!((ok_cd.read_to_end(&mut cd_out).unwrap(), cd_out.as_slice()), (10_000, payload.as_slice()));
-        assert!(mk_br::<_, 4096>(&payload, Framing::CloseDelimited, BodyConfig::new().with_max_body(9_999)).read_to_end(&mut Vec::new()).is_err());
+        assert_io_err(&mk_br::<_, 4096>(&payload, Framing::CloseDelimited, BodyConfig::new().with_max_body(9_999)).read_to_end(&mut Vec::new()).unwrap_err(), ErrorKind::InvalidData, &BodyError::BodyTooLarge);
 
         for (wire, expected_rest) in [(b"a\r\n0123456789\r\n0\r\n\r\n".as_slice(), b"0123456789".as_slice()), (b"4\r\n0123\r\n6\r\n456789\r\n0\r\n\r\n", b"456789")] {
             let mut r = mk_br::<_, 64>(wire, Framing::Chunked, BodyConfig::new());
@@ -598,26 +625,12 @@ mod std_tests {
             assert_eq!(rest, expected_rest);
         }
 
-        // Direct ContentEncodingDecoder::from_header_guarded must enforce output limits on identity / empty encodings.
+        // CodecReader with guarded ContentEncodingDecoder must enforce output limits on identity / empty encodings.
         for hdr in [b"identity".as_slice(), b"".as_slice(), b" , IDENTITY , ".as_slice()] {
             let gcfg = DecompressionGuardConfig::new().with_max_output_bytes(8).with_max_expansion_ratio(0);
-            let mut dec = marbhttp_body::codec::ContentEncodingDecoder::from_header_guarded(hdr, 4, gcfg).unwrap();
-            let mut out = [0u8; 32];
-            assert_eq!(dec.process(b"0123456789", &mut out, true), Err(CodecError::DecompressedTooLarge));
-            assert!(!dec.is_finished());
-            assert_eq!(dec.process(b"ok", &mut out, true), Err(CodecError::DecompressedTooLarge));
-            dec.reset();
-            let p = dec.process(b"01234567", &mut out, true).unwrap();
-            assert_eq!((p.consumed, p.produced, p.finished, &out[..p.produced], dec.is_finished()), (8, 8, true, b"01234567".as_slice(), true));
-
-            let mut cbody = marbhttp_body::codec::CodecBody::<_, _>::new(Full::new(b"0123456789".as_slice()), marbhttp_body::codec::ContentEncodingDecoder::from_header_guarded(hdr, 4, gcfg).unwrap());
-            assert_eq!(cbody.next_frame(), Err(CodecError::DecompressedTooLarge));
-            assert_eq!(cbody.next_frame(), Err(CodecError::DecompressedTooLarge));
-
             let mut creader = CodecReader::<_, _>::new(Cursor::new(b"0123456789".as_slice()), marbhttp_body::codec::ContentEncodingDecoder::from_header_guarded(hdr, 4, gcfg).unwrap());
             let err = creader.read_to_end(&mut Vec::new()).unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::InvalidData);
-            assert_eq!(err.get_ref().and_then(|e| e.downcast_ref::<CodecError>()), Some(&CodecError::DecompressedTooLarge));
+            assert_io_err(&err, ErrorKind::InvalidData, &CodecError::DecompressedTooLarge);
         }
     }
 
@@ -746,27 +759,23 @@ mod std_tests {
 
         // Trailing bytes rejected in read() and read_to_end() across gzip, zlib, deflate
         let payload = b"codec reader trailing bytes check";
-        fn check_trailing<D: StreamCodec>(wire: &[u8], dec: impl Fn() -> D, check_src: bool) {
+        fn check_trailing<D: StreamCodec>(wire: &[u8], dec: impl Fn() -> D) {
             let e1 = CodecReader::<_, _, 4096>::new(Cursor::new(wire), dec()).read_to_end(&mut Vec::new()).unwrap_err();
             let e2 = read_to_err(CodecReader::<_, _, 4096>::new(Cursor::new(wire), dec()));
             for e in [&e1, &e2] {
-                if check_src {
-                    assert_io_err(e, ErrorKind::InvalidData, &CodecError::InvalidData);
-                } else {
-                    assert_eq!(e.kind(), ErrorKind::InvalidData);
-                }
+                assert_io_err(e, ErrorKind::InvalidData, &CodecError::InvalidData);
             }
         }
         let gz = [codec_all(GzipEncoder::new(), payload).unwrap().as_slice(), b"EXTRA"].concat();
-        check_trailing(&gz, GzipDecoder::new, true);
+        check_trailing(&gz, GzipDecoder::new);
         let z = [codec_all(ZlibEncoder::new(), payload).unwrap().as_slice(), &[0xAA]].concat();
-        check_trailing(&z, ZlibDecoder::new, false);
+        check_trailing(&z, ZlibDecoder::new);
         let (mut rz_big, mut big_buf) = (CodecReader::<_, _, 4096>::new(Cursor::new(z), ZlibDecoder::new()), [0u8; 128]);
         let n = rz_big.read(&mut big_buf).unwrap();
         assert_eq!(&big_buf[..n], payload);
-        assert_eq!(rz_big.read(&mut big_buf).unwrap_err().kind(), ErrorKind::InvalidData);
+        assert_io_err(&rz_big.read(&mut big_buf).unwrap_err(), ErrorKind::InvalidData, &CodecError::InvalidData);
         let d = [codec_all(DeflateEncoder::new(), payload).unwrap().as_slice(), &[0xBB]].concat();
-        assert_eq!(CodecReader::<_, _, 4096>::new(Cursor::new(d), DeflateDecoder::new()).read_to_end(&mut Vec::new()).unwrap_err().kind(), ErrorKind::InvalidData);
+        assert_io_err(&CodecReader::<_, _, 4096>::new(Cursor::new(d), DeflateDecoder::new()).read_to_end(&mut Vec::new()).unwrap_err(), ErrorKind::InvalidData, &CodecError::InvalidData);
     }
 
     #[test]
@@ -1032,7 +1041,7 @@ fn deflate_deep_huffman_oneshot_64k_streaming_none_and_checksum_boundaries() {
 #[cfg(feature = "std")]
 #[test]
 fn vec_flush_sink_atomic_rollback_and_failed_flush_no_stale_bytes() {
-    use std::io::{self, Cursor, Write};
+    use std::io::{self, Cursor};
 
     use marbhttp_body::form::{FormConfig, FormEncoder, FormError, FormWriteError, FormWriter};
     use marbhttp_body::multipart::{MultipartConfig, MultipartDecoder, MultipartError, MultipartReader, MultipartWriteError, MultipartWriter};
@@ -1085,24 +1094,7 @@ fn vec_flush_sink_atomic_rollback_and_failed_flush_no_stale_bytes() {
     assert_eq!((parts[0].name_str(), parts[0].body_str().unwrap()), (Some("clean"), "yes"));
 
     // 4. Failed flush (io::Error) must clear staged buffer and never resurrect stale bytes on subsequent writes.
-    struct FailOnceWriter {
-        failed: bool,
-        out: Vec<u8>,
-    }
-    impl Write for FailOnceWriter {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            if !self.failed {
-                self.failed = true;
-                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "simulated flush failure"));
-            }
-            self.out.extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut sw = SseWriter::new(FailOnceWriter { failed: false, out: Vec::new() }, SseEncoder::new());
+    let mut sw = SseWriter::new(fail_writer::FailOnceWriter::new(io::ErrorKind::BrokenPipe, "simulated flush failure"), SseEncoder::new());
     let stale_payload = vec![b'Z'; 5000];
     let io_err = sw.comment(&stale_payload).unwrap_err();
     assert!(matches!(io_err, SseWriteError::Io(ref e) if e.kind() == io::ErrorKind::BrokenPipe));

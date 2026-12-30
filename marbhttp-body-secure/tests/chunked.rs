@@ -2,9 +2,14 @@
 mod common;
 #[path = "../../marbhttp-body/tests/common/hash.rs"]
 mod hash_util;
+#[cfg(feature = "std")]
+#[path = "../../marbhttp-body/tests/common/io_err.rs"]
+mod io_err;
 
 use common::*;
 use hash_util::assert_hash_eq;
+#[cfg(feature = "std")]
+use io_err::assert_io_err;
 use marbhttp_body_secure::*;
 use marbhttp_header_secure::{classify_known_header, is_forbidden_trailer_name, SecureMetadata as SM, SecureOutcome as SO, SecureResponseOutcome as SRO, Span};
 #[cfg(feature = "std")]
@@ -473,7 +478,7 @@ fn secure_expect_417_and_keep_alive_reset_latching() {
 fn secure_body_writer_and_reader_roundtrip_and_forbidden_trailer_guard() {
     let mut w_bad = SecureBodyEncoder::new(F::Chunked).into_writer(Vec::new());
     w_bad.write_all(b"hello").unwrap();
-    assert_eq!(w_bad.finish_with_trailers([(b"Host".as_slice(), b"evil.com".as_slice())]).unwrap_err().kind(), ErrorKind::InvalidInput);
+    assert_io_err(&w_bad.finish_with_trailers([(b"Host".as_slice(), b"evil.com".as_slice())]).unwrap_err(), ErrorKind::InvalidInput, &EE::ForbiddenTrailer);
     let mut w_ok = SecureBodyEncoder::new(F::Chunked).into_writer(Vec::new());
     w_ok.write_all(b"secure ").unwrap();
     w_ok.write_all(b"stream").unwrap();
@@ -845,7 +850,7 @@ fn secure_body_reader_trailers_spill_prefill_and_drain() {
     reader.into_inner().0.read_to_end(&mut rem).unwrap();
     assert_eq!(rem, b"NEXT");
     let mut rb = SecureBodyReader::<_>::new(Cursor::new(b"2\r\nhi\r\n0\r\nContent-Length: 5\r\n\r\n".as_slice()), dec());
-    assert_eq!(rb.read_to_end(&mut Vec::new()).unwrap_err().kind(), ErrorKind::InvalidData);
+    assert_io_err(&rb.read_to_end(&mut Vec::new()).unwrap_err(), ErrorKind::InvalidData, &E::TrailerFramingHeader);
     let mut rd = SecureBodyReader::<_>::with_prefill(Cursor::new(b"0\r\n\r\nNEXT2".as_slice()), dec(), b"4\r\ndata\r\n");
     assert!(rd.drain(64).unwrap() && rd.decoder().can_keep_alive() && rd.buffered() == b"NEXT2");
 }

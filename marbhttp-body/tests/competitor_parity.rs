@@ -244,8 +244,10 @@ fn verify_codec_writer_flush<E: StreamCodec, D: StreamCodec>(enc: E, mut dec: D)
         let (out, fin) = decode_incremental(&mut dec, &chunk, false);
         assert!(!fin && out == line);
     }
-    let _ = w.finish().unwrap();
-    let (out3, fin3) = decode_incremental(&mut dec, &core::mem::take(&mut *shared.0.lock().unwrap()), true);
+    let finished = w.finish().unwrap();
+    let tail = core::mem::take(&mut *finished.0.lock().unwrap());
+    assert!(!tail.is_empty());
+    let (out3, fin3) = decode_incremental(&mut dec, &tail, true);
     assert!(fin3 && out3.is_empty());
 }
 
@@ -393,9 +395,35 @@ fn content_encoding_decoder_single_and_stacked_read_to_end_and_reset() {
         let mut reader = CodecReader::from_content_encoding(Cursor::new(wire), hdr).unwrap();
         let n = reader.read_to_end(&mut out).unwrap();
         assert_eq!((n, &out[..7], &out[7..]), (plain.len(), b"PREFIX:".as_slice(), plain.as_slice()));
+    }
+}
 
+#[cfg(feature = "alloc")]
+#[test]
+fn content_encoding_decoder_reset_single_and_stacked_alloc() {
+    use alloc::vec::Vec;
+    use marbhttp_body::codec::{ContentEncodingDecoder, GzipEncoder, StreamCodec, ZlibEncoder};
+
+    fn encode_all(mut codec: impl StreamCodec, input: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let (mut pos, mut scratch) = (0usize, [0u8; 8192]);
+        loop {
+            let p = codec.process(&input[pos..], &mut scratch, true).unwrap();
+            pos += p.consumed;
+            out.extend_from_slice(&scratch[..p.produced]);
+            if p.finished {
+                return out;
+            }
+        }
+    }
+    let plain = b"HTTP/1.1 200 OK\r\nContent-Encoding parity payload 0123456789abcdef\r\n".repeat(1024);
+    let gz = encode_all(GzipEncoder::new(), &plain);
+    let zl = encode_all(ZlibEncoder::new(), &plain);
+    let gz_then_zl = encode_all(ZlibEncoder::new(), &gz);
+
+    for (hdr, wire) in [(b"identity".as_slice(), plain.as_slice()), (b"gzip", gz.as_slice()), (b"deflate", zl.as_slice()), (b"gzip, deflate", gz_then_zl.as_slice())] {
         // Verify ContentEncodingDecoder::reset() works cleanly for both Single/Identity and Stack modes.
-        let mut dec = marbhttp_body::codec::ContentEncodingDecoder::from_header(hdr).unwrap();
+        let mut dec = ContentEncodingDecoder::from_header(hdr).unwrap();
         for _ in 0..2 {
             dec.reset();
             let mut decoded = Vec::new();

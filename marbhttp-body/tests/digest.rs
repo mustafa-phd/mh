@@ -1,9 +1,9 @@
 use marbhttp_body::digest::{
     encode_digest_sha256, encode_digest_sha512, negotiate_want_content_digest, negotiate_want_content_digests, negotiate_want_repr_digest, negotiate_want_repr_digests, BodyDigestHasher, ComputedDigests, DigestAlgorithm,
-    DigestAlgorithms, Sha256, Sha512,
+    DigestAlgorithms, DigestHeaderKind, Sha256, Sha512,
 };
 use marbhttp_body::SliceSink;
-use marbhttp_header_secure::digest::{ContentDigest, ReprDigest, WantContentDigest, WantReprDigest};
+use marbhttp_header_secure::digest::{ContentDigest, DigestError, ReprDigest, WantContentDigest, WantReprDigest};
 
 fn hex_encode<const N: usize>(bytes: &[u8; N]) -> [u8; 128] {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -139,6 +139,55 @@ fn rfc9530_sfv_formatting_and_want_negotiation_no_std() {
     let w3 = WantContentDigest::parse(b"md5=5, sha=3, sha-256=0").unwrap();
     assert_eq!(negotiate_want_content_digest(&w3), None);
     assert!(negotiate_want_content_digests(&w3).is_empty());
+
+    // Tie-breaking: equal non-zero weights prefer sha-256
+    let w_tie_cd = WantContentDigest::parse(b"sha-512=5, sha-256=5").unwrap();
+    assert_eq!(negotiate_want_content_digest(&w_tie_cd), Some(DigestAlgorithm::Sha256));
+    assert_eq!(negotiate_want_content_digests(&w_tie_cd), DigestAlgorithms::both());
+    let w_tie_rd = WantReprDigest::parse(b"sha-256=8, sha-512=8").unwrap();
+    assert_eq!(negotiate_want_repr_digest(&w_tie_rd), Some(DigestAlgorithm::Sha256));
+    assert_eq!(negotiate_want_repr_digests(&w_tie_rd), DigestAlgorithms::both());
+
+    // DigestAlgorithm metadata methods
+    assert_eq!(DigestAlgorithm::Sha256.as_sfv_key(), b"sha-256");
+    assert_eq!(DigestAlgorithm::Sha256.as_str(), "sha-256");
+    assert_eq!(DigestAlgorithm::Sha256.digest_len(), 32);
+    assert_eq!(DigestAlgorithm::Sha256.base64_len(), 44);
+    assert_eq!(DigestAlgorithm::Sha512.as_sfv_key(), b"sha-512");
+    assert_eq!(DigestAlgorithm::Sha512.as_str(), "sha-512");
+    assert_eq!(DigestAlgorithm::Sha512.digest_len(), 64);
+    assert_eq!(DigestAlgorithm::Sha512.base64_len(), 88);
+    assert_eq!(DigestAlgorithm::from_sfv_key(b"sha-256"), Some(DigestAlgorithm::Sha256));
+    assert_eq!(DigestAlgorithm::from_sfv_key(b"sha-512"), Some(DigestAlgorithm::Sha512));
+    assert_eq!(DigestAlgorithm::from_sfv_key(b"md5"), None);
+
+    // DigestHeaderKind names
+    assert_eq!(DigestHeaderKind::ContentDigest.header_name(), b"Content-Digest");
+    assert_eq!(DigestHeaderKind::ContentDigest.lowercase_name(), b"content-digest");
+    assert_eq!(DigestHeaderKind::ReprDigest.header_name(), b"Repr-Digest");
+    assert_eq!(DigestHeaderKind::ReprDigest.lowercase_name(), b"repr-digest");
+
+    // DigestAlgorithms default and from_algorithm
+    assert_eq!(DigestAlgorithms::default(), DigestAlgorithms::sha256());
+    assert_eq!(DigestAlgorithms::from_algorithm(DigestAlgorithm::Sha256), DigestAlgorithms::sha256());
+    assert_eq!(DigestAlgorithms::from_algorithm(DigestAlgorithm::Sha512), DigestAlgorithms::sha512());
+    assert!(DigestAlgorithms::none().is_empty());
+    assert!(!DigestAlgorithms::default().is_empty());
+
+    // BodyDigestHasher::{algorithms, reset} & ComputedDigests::is_empty
+    let mut hr = BodyDigestHasher::new(DigestAlgorithms::both());
+    assert_eq!(hr.algorithms(), DigestAlgorithms::both());
+    hr.update(b"discard-me");
+    hr.reset();
+    hr.update(payload);
+    let recomputed = hr.finalize();
+    assert!(!recomputed.is_empty());
+    assert_eq!(recomputed, computed);
+
+    let empty_computed = BodyDigestHasher::new(DigestAlgorithms::none()).finalize();
+    assert!(empty_computed.is_empty());
+    let mut empty_buf = [0u8; 32];
+    assert_eq!(empty_computed.format_sfv(&mut empty_buf), Err(DigestError::Empty));
 }
 
 #[cfg(feature = "alloc")]
@@ -205,6 +254,38 @@ fn digest_body_single_pass_and_codec_body_composition() {
     };
     assert_eq!(rd_val, expected_rd);
     assert_ne!(cd_val, rd_val);
+
+    // ComputedDigests::to_sfv_string
+    let mut h_str = BodyDigestHasher::sha256();
+    h_str.update(b"abc");
+    assert_eq!(h_str.finalize().to_sfv_string().unwrap(), "sha-256=:ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=:");
+    assert_eq!(BodyDigestHasher::new(DigestAlgorithms::none()).finalize().to_sfv_string(), Err(DigestError::Empty));
+
+    // DigestBody SHA-512 content/repr paths, none() path, and accessors
+    let mut sha512_cd = DigestBody::sha512_content_digest(Full::new(b"abc".as_slice()));
+    assert_eq!(sha512_cd.size_hint(), marbhttp_body::SizeHint::with_exact(3));
+    assert_eq!(sha512_cd.inner().size_hint(), marbhttp_body::SizeHint::with_exact(3));
+    assert_eq!(sha512_cd.inner_mut().size_hint(), marbhttp_body::SizeHint::with_exact(3));
+    assert_eq!(sha512_cd.next_frame().unwrap(), Some(BodyFrame::Data(b"abc".as_slice())));
+    let Some(BodyFrame::Trailers(t512_cd)) = sha512_cd.next_frame().unwrap() else { panic!("expected sha-512 Content-Digest trailer") };
+    assert_eq!(t512_cd.len(), 1);
+    assert_eq!(t512_cd[0].0, b"Content-Digest");
+    assert!(ContentDigest::parse(&t512_cd[0].1).unwrap().get(b"sha-512").is_some());
+    assert_eq!(sha512_cd.next_frame().unwrap(), None);
+    assert!(sha512_cd.into_inner().is_end_stream());
+
+    let mut sha512_rd = DigestBody::sha512_repr_digest(Full::new(b"abc".as_slice()));
+    assert_eq!(sha512_rd.next_frame().unwrap(), Some(BodyFrame::Data(b"abc".as_slice())));
+    let Some(BodyFrame::Trailers(t512_rd)) = sha512_rd.next_frame().unwrap() else { panic!("expected sha-512 Repr-Digest trailer") };
+    assert_eq!(t512_rd.len(), 1);
+    assert_eq!(t512_rd[0].0, b"Repr-Digest");
+    assert!(ReprDigest::parse(&t512_rd[0].1).unwrap().get(b"sha-512").is_some());
+    assert_eq!(sha512_rd.next_frame().unwrap(), None);
+
+    let mut none_body = DigestBody::content_digest(Full::new(b"abc".as_slice()), DigestAlgorithms::none());
+    assert_eq!(none_body.next_frame().unwrap(), Some(BodyFrame::Data(b"abc".as_slice())));
+    assert_eq!(none_body.next_frame().unwrap(), None);
+    assert!(none_body.is_end_stream());
 }
 
 #[cfg(feature = "std")]
@@ -237,4 +318,30 @@ fn digest_reader_and_writer_std_io() {
     let (written, wr_digests) = writer.finalize();
     assert_eq!(written, payload);
     assert_eq!(wr_digests, rd_digests);
+
+    // DigestReader and DigestWriter convenience constructors & accessors
+    let mut r256 = DigestReader::sha256(&b"abc"[..]);
+    assert_eq!(r256.hasher().algorithms(), DigestAlgorithms::sha256());
+    assert_eq!(*r256.inner(), b"abc".as_slice());
+    assert_eq!(r256.inner_mut().len(), 3);
+    let inner_r = r256.into_inner();
+    assert_eq!(inner_r, b"abc");
+
+    let mut r512 = DigestReader::sha512(&b"abc"[..]);
+    let mut out512 = Vec::new();
+    r512.read_to_end(&mut out512).unwrap();
+    assert_eq!(r512.finalize().1.sha512(), Some(&Sha512::digest(b"abc")));
+
+    let mut w256 = DigestWriter::sha256(Vec::new());
+    assert_eq!(w256.hasher().algorithms(), DigestAlgorithms::sha256());
+    w256.write_all(b"abc").unwrap();
+    assert_eq!(w256.inner().as_slice(), b"abc");
+    w256.inner_mut().push(b'!');
+    assert_eq!(w256.into_inner(), b"abc!");
+
+    let mut w512 = DigestWriter::sha512(Vec::new());
+    w512.write_all(b"abc").unwrap();
+    let (w_inner, w_dig) = w512.finalize();
+    assert_eq!(w_inner, b"abc");
+    assert_eq!(w_dig.sha512(), Some(&Sha512::digest(b"abc")));
 }

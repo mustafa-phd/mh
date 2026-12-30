@@ -3363,6 +3363,7 @@ mod inflate {
                 }
             }
         }
+        bail_if!(count == 0 && !allowed.allows(ContentEncoding::Identity), CE::UnsupportedEncoding);
         Ok(())
     }
 

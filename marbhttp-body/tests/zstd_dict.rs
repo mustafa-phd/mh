@@ -2,30 +2,16 @@
 
 extern crate alloc;
 
-use alloc::vec;
+#[path = "common/codec_driver.rs"]
+mod codec_driver;
+
 use alloc::vec::Vec;
 
+use codec_driver::{codec_all, run_codec_chunked};
 use marbhttp_body::codec::{CodecError, CompressionLevel, StreamCodec, ZstdDecoder, ZstdDecoderDictionary, ZstdEncoder, ZstdEncoderDictionary, DEFAULT_MAX_ZSTD_DICT_BYTES};
 
 const ZSTD_MAGIC: u32 = 0xFD2F_B528;
 const ZSTD_DICT_MAGIC: u32 = 0xEC30_A437;
-
-fn run_codec_chunked<C: StreamCodec>(codec: &mut C, input: &[u8], in_step: usize, out_step: usize) -> Result<Vec<u8>, CodecError> {
-    let mut out = Vec::new();
-    let mut in_pos = 0usize;
-    let mut scratch = vec![0u8; out_step.max(1)];
-    loop {
-        let end = (in_pos + in_step).min(input.len());
-        let is_eof = end == input.len();
-        let p = codec.process(&input[in_pos..end], &mut scratch, is_eof)?;
-        in_pos += p.consumed;
-        out.extend_from_slice(&scratch[..p.produced]);
-        if p.finished {
-            assert!(codec.is_finished());
-            return Ok(out);
-        }
-    }
-}
 
 /// Builds a valid minimal RFC 8878 §5 formatted dictionary:
 /// - Magic `0xEC30A437`
@@ -230,10 +216,9 @@ fn zstd_dictionary_bounds_and_validation_errors() {
     // Dictionary content exceeding decoder max_window_bytes rejected on decode
     let dict = ZstdDecoderDictionary::from_raw(&[b'x'; 256]).unwrap();
     let enc_dict = ZstdEncoderDictionary::from_raw(&[b'x'; 256]).unwrap();
-    let mut enc = ZstdEncoder::new().with_dictionary(enc_dict).with_content_size(8);
-    let wire = run_codec_chunked(&mut enc, b"xxxxxxxx", 64, 64).unwrap();
-    let mut dec = ZstdDecoder::with_dictionary_and_max_window(dict, 128);
-    assert_eq!(run_codec_chunked(&mut dec, &wire, 64, 64), Err(CodecError::DecompressedTooLarge));
+    let wire = codec_all(ZstdEncoder::new().with_dictionary(enc_dict).with_content_size(8), b"xxxxxxxx").unwrap();
+    let dec = ZstdDecoder::with_dictionary_and_max_window(dict, 128);
+    assert_eq!(codec_all(dec, &wire), Err(CodecError::DecompressedTooLarge));
 
     // Malformed formatted dictionaries
     assert_eq!(ZstdDecoderDictionary::from_formatted(b"not-magic").unwrap_err(), CodecError::InvalidData);
@@ -241,4 +226,57 @@ fn zstd_dictionary_bounds_and_validation_errors() {
     assert_eq!(ZstdDecoderDictionary::from_formatted(&build_formatted_dict(1, [0, 1, 2], b"abcdef")).unwrap_err(), CodecError::InvalidData);
     assert_eq!(ZstdDecoderDictionary::from_formatted(&build_formatted_dict(1, [1, 2, 99], b"abcdef")).unwrap_err(), CodecError::InvalidData);
     assert_eq!(ZstdDecoderDictionary::from_formatted(&build_formatted_dict(1, [1, 1, 1], b"")).unwrap_err(), CodecError::InvalidData);
+}
+
+#[test]
+fn zstd_dictionary_edge_cases_raw_mismatch_zero_did_empty_and_large_prefix() {
+    // 1. Frame with non-zero dict_id decoded against a raw dictionary (dict_id == None) -> InvalidData
+    let content = b"raw-vs-formatted-dict-id-mismatch-history-bytes";
+    let fmt_bytes = build_formatted_dict(0x42, [1, 4, 8], content);
+    let enc_fmt = ZstdEncoderDictionary::from_formatted(&fmt_bytes).unwrap();
+    let dec_fmt = ZstdDecoderDictionary::from_formatted(&fmt_bytes).unwrap();
+    assert_eq!(dec_fmt.content(), content);
+    assert_eq!(enc_fmt.prefix(), content);
+
+    let wire_with_did = codec_all(ZstdEncoder::new().with_dictionary(enc_fmt), b"raw-vs-formatted-dict-id-mismatch-payload").unwrap();
+    let raw_dec_dict = ZstdDecoderDictionary::from_raw(content).unwrap();
+    assert_eq!(raw_dec_dict.content(), content);
+    assert_eq!(codec_all(ZstdDecoder::with_dictionary(raw_dec_dict), &wire_with_did), Err(CodecError::InvalidData));
+
+    // 2. DID_Flag != 0 with dict_id == 0: rejected without dictionary (UnsupportedMethod), accepted with any dictionary (dict_id == 0 -> None)
+    for (did_flag, did_bytes) in [(1u8, &[0u8][..]), (2u8, &[0u8, 0][..]), (3u8, &[0u8, 0, 0, 0][..])] {
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&ZSTD_MAGIC.to_le_bytes());
+        // Single_Segment = 1 (0x20), FCS_Flag = 0 (1-byte FCS), DID_Flag = did_flag
+        frame.push(0x20 | did_flag);
+        frame.extend_from_slice(did_bytes);
+        frame.push(2); // FCS = 2
+        let bh: u32 = 1 | (2u32 << 3); // last_block = 1, Raw block (type 0), size = 2
+        frame.extend_from_slice(&bh.to_le_bytes()[..3]);
+        frame.extend_from_slice(b"ok");
+        assert_eq!(codec_all(ZstdDecoder::new(), &frame), Err(CodecError::UnsupportedMethod));
+        assert_eq!(codec_all(ZstdDecoder::with_dictionary(dec_fmt.clone()), &frame).unwrap(), b"ok");
+    }
+
+    // 3. Empty raw dictionaries
+    let empty_enc = ZstdEncoderDictionary::from_raw(b"").unwrap();
+    let empty_dec = ZstdDecoderDictionary::from_raw(b"").unwrap();
+    assert_eq!((empty_enc.dict_id(), empty_enc.prefix().len()), (None, 0));
+    assert_eq!((empty_dec.dict_id(), empty_dec.content().len(), empty_dec.is_formatted()), (None, 0, false));
+    let wire_empty = codec_all(ZstdEncoder::new().with_dictionary(empty_enc), b"empty-raw-dict-payload").unwrap();
+    assert_eq!(codec_all(ZstdDecoder::with_dictionary(empty_dec), &wire_empty).unwrap(), b"empty-raw-dict-payload");
+
+    // 4. Formatted dictionary exceeding ENC_WINDOW_SIZE (128 KiB): prefix() retains trailing 128 KiB
+    const ENC_WINDOW_SIZE: usize = 128 * 1024;
+    let big_content: Vec<u8> = (0..ENC_WINDOW_SIZE + 512).map(|i| b'a' + (i % 26) as u8).collect();
+    let big_fmt = build_formatted_dict(0x9999, [1, 4, 8], &big_content);
+    let big_enc = ZstdEncoderDictionary::from_formatted(&big_fmt).unwrap();
+    let big_dec = ZstdDecoderDictionary::from_formatted(&big_fmt).unwrap();
+    assert_eq!(big_dec.content().len(), ENC_WINDOW_SIZE + 512);
+    assert_eq!(big_enc.prefix().len(), ENC_WINDOW_SIZE);
+    assert_eq!(big_enc.prefix(), &big_content[512..]);
+
+    let tail_payload = &big_content[big_content.len() - 64..];
+    let big_wire = codec_all(ZstdEncoder::new().with_dictionary(big_enc), tail_payload).unwrap();
+    assert_eq!(codec_all(ZstdDecoder::with_dictionary(big_dec), &big_wire).unwrap(), tail_payload);
 }

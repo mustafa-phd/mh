@@ -1,8 +1,14 @@
+#[cfg(feature = "std")]
+#[path = "common/counting_writer.rs"]
+mod counting_writer;
 #[path = "common/hash.rs"]
 mod hash_util;
 #[cfg(feature = "std")]
 #[path = "common/io_err.rs"]
 mod io_err;
+#[cfg(feature = "std")]
+#[path = "common/scripted_reader.rs"]
+mod scripted_reader;
 use hash_util::assert_hash_eq;
 use marbhttp_body::{Body, BodyFrame, Empty, Full, LengthLimitError, Limited, LimitedError, MapFrame, MergeTrailers, SizeHint, WithDeferredTrailers};
 type TrailerSlice<'a> = &'a [(&'a [u8], &'a [u8])];
@@ -464,21 +470,9 @@ fn body_reader_and_writer_hot_paths_and_direct_read_sync() {
     let mut dst = Vec::new();
     assert_eq!((r3.read_to_end(&mut dst).unwrap(), dst), (5000, payload));
 
-    #[derive(Default)]
-    struct CountingWriter {
-        buf: Vec<u8>,
-        writes: usize,
-    }
-    impl Write for CountingWriter {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.writes += 1;
-            self.buf.extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
+    use counting_writer::CountingWriter;
+    use scripted_reader::ScriptedReader;
+
     let mut cw = BodyWriter::new(CountingWriter::default(), BodyEncoder::new(Framing::Chunked));
     cw.write_all(b"hello").unwrap();
     assert_eq!(cw.get_ref().writes, 1);
@@ -492,27 +486,16 @@ fn body_reader_and_writer_hot_paths_and_direct_read_sync() {
     assert_eq!((cw3.get_ref().writes, cw3.finish().unwrap().buf.as_slice()), (1, b"exact".as_slice()));
 
     // Direct-read error & EOF decoder sync.
-    struct ScriptedReader(std::collections::VecDeque<io::Result<Vec<u8>>>);
-    impl Read for ScriptedReader {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let Some(step) = self.0.pop_front() else { return Ok(0) };
-            let chunk = step?;
-            let n = chunk.len().min(buf.len());
-            buf[..n].copy_from_slice(&chunk[..n]);
-            if n < chunk.len() {
-                self.0.push_front(Ok(chunk[n..].to_vec()));
-            }
-            Ok(n)
-        }
-    }
-    let mk_scr = |steps: Vec<io::Result<Vec<u8>>>| BodyReader::<_, _, 64>::new(ScriptedReader(steps.into()), BodyDecoder::new(Framing::ContentLength(10), BodyConfig::new()).unwrap());
+    let mk_scr = |steps: Vec<io::Result<Vec<u8>>>| BodyReader::<_, _, 64>::new(ScriptedReader::new(steps), BodyDecoder::new(Framing::ContentLength(10), BodyConfig::new()).unwrap());
     let mut r_wb = mk_scr(vec![Ok(b"0123".to_vec()), Err(io::Error::new(ErrorKind::WouldBlock, "wait")), Ok(b"456789GET /next HTTP/1.1\r\n".to_vec())]);
     assert!(matches!(r_wb.collect_bounded(64).unwrap_err(), LimitedError::Inner(ref e) if e.kind() == ErrorKind::WouldBlock));
     assert_eq!((r_wb.decoder().remaining(), r_wb.decoder().total_decoded(), r_wb.decoder().wire_read()), (Some(6), 4, 4));
     let rest = r_wb.collect_bounded(64).unwrap();
     assert_eq!((rest.body.as_slice(), r_wb.decoder().remaining(), r_wb.decoder().total_decoded(), r_wb.decoder().wire_read()), (b"456789".as_slice(), Some(0), 10, 10));
     let mut pipelined = r_wb.remaining_wire().to_vec();
-    r_wb.into_inner().0.read_to_end(&mut pipelined).unwrap();
+    let mut inner_r = r_wb.into_inner().0;
+    assert!(inner_r.calls >= 3);
+    inner_r.read_to_end(&mut pipelined).unwrap();
     assert_eq!(pipelined, b"GET /next HTTP/1.1\r\n");
 
     let mut r_rst = mk_scr(vec![Ok(b"abcd".to_vec()), Err(io::Error::new(ErrorKind::ConnectionReset, "reset"))]);
