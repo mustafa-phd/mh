@@ -292,3 +292,72 @@ fn span_config_non_relaxed_leniencies_interleaved_and_resumed() {
     assert!(matches!(parse_response_secure(resp_us_lf, &mut resp_n, &resp_both_cfg), Ok(SecureResponseStatus::Complete(o)) if o.consumed == resp_us_lf.len()));
     assert!(parse_response_secure_default(resp_us_lf, &mut resp_n).is_err());
 }
+
+#[test]
+fn underscore_headers_across_simd_block_boundaries() {
+    let lenient_cfg = SecureConfig::new().with_strict_no_underscores(false);
+    let both_cfg = SecureConfig::new().with_strict_crlf(false).with_strict_no_underscores(false);
+
+    // Sweep prefix lengths around 16B (SSE4.2), 32B (AVX2-32), and 64B (AVX2-64 / AVX-512)
+    // block boundaries, with suffix lengths that place ':' both in the same SIMD block as '_'
+    // and in subsequent blocks, plus multiple underscores in a single long header name.
+    for prefix_len in [0usize, 1, 14, 15, 16, 17, 30, 31, 32, 33, 62, 63, 64, 65, 70, 79] {
+        for suffix_len in [0usize, 1, 3, 7, 16] {
+            let mut name = Vec::with_capacity(prefix_len + 1 + suffix_len);
+            name.resize(prefix_len, b'a');
+            name.push(b'_');
+            name.resize(prefix_len + 1 + suffix_len, b'b');
+
+            let req_raw = build_padded_req(&[(b"Host", b"api.example.com", b"\r\n"), (&name, b"boundary-val", b"\r\n"), (b"Connection", b"keep-alive", b"\r\n")], b"\r\n");
+            with_all_tiers(&format!("us_boundary_req_p{prefix_len}_s{suffix_len}"), || {
+                let mut req_plain = Request::default();
+                assert_eq!(parse_request(&req_raw, &mut req_plain), Ok(req_raw.len()));
+
+                let mut req_strict = Request::default();
+                let strict_res = parse_request_secure_default(&req_raw, &mut req_strict);
+                assert_eq!(strict_res, Err(SecureError::UnderscoreInHeaderName));
+
+                let mut req_len = Request::default();
+                let len_res = parse_request_secure(&req_raw, &mut req_len, &lenient_cfg);
+                let Ok(SecureStatus::Complete(out)) = len_res else {
+                    panic!("lenient request parse failed for p={prefix_len} s={suffix_len}: {len_res:?}");
+                };
+                assert_eq!(out.consumed, req_raw.len());
+                assert_eq!(req_len.count, req_plain.count);
+                for i in 0..req_len.count {
+                    assert_eq!(req_len.header_slice(&req_raw, i), req_plain.header_slice(&req_raw, i));
+                }
+                (req_plain.count, strict_res, len_res)
+            });
+        }
+    }
+
+    // Multiple underscores in one long header name + bare LF on both request and response paths
+    let multi_us: Vec<u8> = [b"X-".as_slice(), &[b'a'; 20], b"_", &[b'b'; 45], b"_End"].concat();
+    let req_multi = build_padded_req(&[(b"Host", b"api.example.com", b"\n"), (&multi_us, b"multi-ok", b"\r\n"), (b"Accept", b"*/*", b"\r\n")], b"\r\n");
+    let mut resp_multi = b"HTTP/1.1 200 OK\r\nContent-Length: 0\n".to_vec();
+    resp_multi.extend_from_slice(&multi_us);
+    resp_multi.extend_from_slice(b": resp-multi-ok\r\nServer: marb\r\n\r\n");
+
+    with_all_tiers("us_boundary_multi_req_and_resp", || {
+        let mut req = Request::default();
+        let rres = parse_request_secure(&req_multi, &mut req, &both_cfg);
+        let Ok(SecureStatus::Complete(ro)) = rres else {
+            panic!("lenient multi-underscore request failed: {rres:?}");
+        };
+        assert_eq!(ro.consumed, req_multi.len());
+        assert_eq!(req.get_header(&req_multi, &multi_us), Some(b"multi-ok".as_slice()));
+
+        let mut resp_strict = Response::default();
+        assert!(parse_response_secure_default(&resp_multi, &mut resp_strict).is_err());
+
+        let mut resp = Response::default();
+        let sres = parse_response_secure(&resp_multi, &mut resp, &both_cfg);
+        let Ok(SecureResponseStatus::Complete(so)) = sres else {
+            panic!("lenient multi-underscore response failed: {sres:?}");
+        };
+        assert_eq!(so.consumed, resp_multi.len());
+        assert_eq!(resp.get_header(&resp_multi, &multi_us), Some(b"resp-multi-ok".as_slice()));
+        (rres, sres)
+    });
+}
