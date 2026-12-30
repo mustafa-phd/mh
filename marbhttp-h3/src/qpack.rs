@@ -948,38 +948,10 @@ impl QpackScratch {
         self.sync_block_prov();
     }
     #[doc = "Populates a [`marbhttp_header_secure::HeaderMap`] with all non-pseudo regular headers in this scratch buffer, preserving QPACK Never-Indexed (`N = 1`) flags as sensitive entries."]
+    #[inline]
     pub fn populate_header_map(&self, map: &mut marbhttp_header_secure::HeaderMap) -> Result<(), H3Error> {
-        let (headers, buf) = (self.headers(), self.buffer());
-        if headers.is_empty() {
-            return Ok(());
-        }
         let prov = self.validation_provenance();
-        let valid_both = prov.valid_name & prov.valid_value;
-        let reg_start = headers.iter().position(|h| h.name.as_slice(buf).first() != Some(&b':')).unwrap_or(headers.len());
-        if reg_start < headers.len() && headers.len() <= 64 {
-            let reg_mask = ((1u128 << headers.len()) - 1) as u64 & !(((1u128 << reg_start) - 1) as u64);
-            if (valid_both & reg_mask) == reg_mask {
-                map._extend_from_prevalidated_spans(buf, &headers[reg_start..], |j| {
-                    let idx = reg_start + j;
-                    (marbhttp_header_secure::classify_known_header(headers[idx].name.as_slice(buf)), false, self.is_never_indexed(idx))
-                })?;
-                return Ok(());
-            }
-        }
-        for (i, h) in headers.iter().enumerate() {
-            let (name, value) = (h.name.as_slice(buf), h.value.as_slice(buf));
-            if name.first() == Some(&b':') {
-                continue;
-            }
-            let never_indexed = self.is_never_indexed(i);
-            if i < 64 && ((valid_both >> i) & 1) != 0 {
-                map._push_prevalidated(name, value, marbhttp_header_secure::classify_known_header(name), false, never_indexed)?;
-            } else if never_indexed {
-                map.append_sensitive(name, value)?;
-            } else {
-                map.append(name, value)?;
-            }
-        }
+        map._populate_from_decoded_spans(self.buffer(), self.headers(), prov.valid_name & prov.valid_value, |idx| self.is_never_indexed(idx))?;
         Ok(())
     }
     #[doc = "Converts all non-pseudo regular headers in this scratch buffer into a new [`marbhttp_header_secure::HeaderMap`]."]
