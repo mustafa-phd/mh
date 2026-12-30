@@ -277,3 +277,64 @@ pub fn check_sink(cap: usize, f: impl FnOnce(&mut SliceSink<'_>) -> Result<usize
 pub fn assert_sink_too_small(cap: usize, f: impl FnOnce(&mut SliceSink<'_>) -> Result<usize, H2Error>) {
     check_sink(cap, f, Err(H2Error::BufferTooSmall));
 }
+
+pub fn hm_from(entries: &[(&[u8], &[u8], bool)]) -> HeaderMap {
+    let mut hm = HeaderMap::new();
+    for &(k, v, sens) in entries {
+        if sens {
+            hm.append_sensitive(k, v).unwrap()
+        } else {
+            hm.append(k, v).unwrap()
+        }
+    }
+    hm
+}
+
+pub fn req_head(method: &[u8], target: &[u8], hdrs: &[(&[u8], &[u8], bool)]) -> RequestHead {
+    RequestHead::new(method, target).unwrap().with_headers(hm_from(hdrs))
+}
+
+pub fn resp_head(status: u16, hdrs: &[(&[u8], &[u8], bool)]) -> ResponseHead {
+    ResponseHead::new(status).unwrap().with_headers(hm_from(hdrs))
+}
+
+pub fn feed_req(srv: &mut H2Connection, wire: &[u8]) -> (u32, H2RequestHead, bool) {
+    let (H2Event::RequestHeaders { stream_id, head, end_stream }, _) = srv.feed_frame(wire).unwrap() else { panic!("expected RequestHeaders") };
+    (stream_id, head, end_stream)
+}
+
+pub fn feed_resp(cli: &mut H2Connection, wire: &[u8]) -> (u32, H2ResponseHead, bool) {
+    let (H2Event::Response { stream_id, head, end_stream }, _) = cli.feed_frame(wire).unwrap() else { panic!("expected Response") };
+    (stream_id, head, end_stream)
+}
+
+pub fn feed_info(cli: &mut H2Connection, wire: &[u8]) -> (u32, H2ResponseHead) {
+    let (H2Event::InformationalResponse { stream_id, head }, _) = cli.feed_frame(wire).unwrap() else { panic!("expected InformationalResponse") };
+    (stream_id, head)
+}
+
+pub fn send_req_head_feed(cli: &mut H2Connection, srv: &mut H2Connection, head: &RequestHead, scheme: &[u8], auth: Option<&[u8]>, end: bool) -> (u32, H2RequestHead, usize) {
+    let mut wire = Vec::new();
+    let sid = cli.send_request_head(head, scheme, auth, end, &mut wire).unwrap();
+    let (stream_id, rh, es) = feed_req(srv, &wire);
+    assert_eq!((stream_id, es), (sid, end));
+    (sid, rh, wire.len())
+}
+
+pub fn send_resp_head_feed(srv: &mut H2Connection, cli: &mut H2Connection, sid: u32, head: &ResponseHead, end: bool) -> (u32, H2ResponseHead, bool) {
+    let mut wire = Vec::new();
+    assert!(srv.send_response_head(sid, head, end, &mut wire).unwrap() > 0);
+    feed_resp(cli, &wire)
+}
+
+pub fn send_info_head_feed(srv: &mut H2Connection, cli: &mut H2Connection, sid: u32, head: &ResponseHead) -> (u32, H2ResponseHead) {
+    let mut wire = Vec::new();
+    assert!(srv.send_response_head(sid, head, false, &mut wire).unwrap() > 0);
+    feed_info(cli, &wire)
+}
+
+pub fn feed_err_out(conn: &mut H2Connection, wire: &[u8]) -> (FeedError, Vec<u8>) {
+    let mut out = Vec::new();
+    let fe = conn.feed_frame_into(wire, &mut out).unwrap_err();
+    (fe, out)
+}

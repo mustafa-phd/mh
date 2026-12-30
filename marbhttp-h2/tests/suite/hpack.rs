@@ -1,23 +1,11 @@
 //! Consolidated HPACK, Huffman, dynamic-table, and header validation regression tests.
 
-use super::common::{as_mode_pairs, as_pairs, assert_sink_too_small, cli_srv, enc_dec_sc, enc_headers, get4, get5, hdr_f, owned_req, post5, rt_decode, send_req_feed, set_f, srv};
+use super::common::{as_mode_pairs, as_pairs, assert_sink_too_small, cli_srv, enc_dec_sc, enc_headers, feed_req, get4, get5, hdr_f, hm_from, owned_req, post5, req_head, rt_decode, send_req_feed, set_f, srv};
 use marbhttp_h2::{
     encode_int, huffman_encode_into, validate_h2_request, validate_h2_trailers, ByteSink, DynamicTable, H2Config, H2Connection, H2Error, H2Event, HeaderBlockScratch, HpackDecoder, HpackEncoder, IndexingMode,
     RequestHead, RequestMethod, ResponseHead, Setting, SettingId, SliceSink, StreamPriority,
 };
 use marbhttp_header_secure::{HeaderMap, SecureConfig, SecureError, SinkOverflow};
-
-fn hm_from(entries: &[(&[u8], &[u8], bool)]) -> HeaderMap {
-    let mut hm = HeaderMap::new();
-    for &(k, v, sens) in entries {
-        if sens {
-            hm.append_sensitive(k, v).unwrap()
-        } else {
-            hm.append(k, v).unwrap()
-        }
-    }
-    hm
-}
 
 fn assert_ni(sc: &HeaderBlockScratch, key: &[u8], val: Option<&[u8]>, want_ni: bool) {
     let idx = sc.iter().position(|(k, _)| k == key).unwrap();
@@ -39,11 +27,7 @@ fn rt_valid_req(enc: &mut HpackEncoder, dec: &mut HpackDecoder, sc: &mut HeaderB
 }
 
 fn send_req_head_feed(cli: &mut H2Connection, srv: &mut H2Connection, head: &RequestHead, auth: &[u8]) -> (u32, marbhttp_h2::H2RequestHead, usize) {
-    let mut wire = Vec::new();
-    let sid = cli.send_request_head(head, b"https", Some(auth), true, &mut wire).unwrap();
-    let (H2Event::RequestHeaders { stream_id, head: rh, end_stream: true }, _) = srv.feed_frame(&wire).unwrap() else { panic!("expected RequestHeaders") };
-    assert_eq!(stream_id, sid);
-    (sid, rh, wire.len())
+    super::common::send_req_head_feed(cli, srv, head, b"https", Some(auth), true)
 }
 
 fn check_large_hpack_roundtrip(n: u16, rounds: usize) {
@@ -1887,157 +1871,119 @@ fn hpack_17_to_64_headers_inline_and_cache_fast_paths() {
 
 #[test]
 fn hpack_varied_sensitive_mixed_case_headermap_and_modes() {
-    // 1. encode_header_map + encode_header_map_into_sink with varying sensitive & mixed-case headers.
     let (mut enc, mut dec, mut sc) = enc_dec_sc(4096);
     let make_hm = |tok: &[u8], trace: &[u8]| hm_from(&[(b"accept", b"application/json", false), (b"X-Trace-Id", trace, false), (b"authorization", tok, true), (b"X-Custom-Secret", tok, true)]);
-    let base = make_hm(b"Bearer tok-0", b"trace-0");
-    // Admit into cache.
-    for _ in 0..3 {
+    let rt_hm = |enc: &mut HpackEncoder, dec: &mut HpackDecoder, sc: &mut HeaderBlockScratch, hm: &HeaderMap, use_sink: bool| {
         let mut wire = Vec::new();
-        enc.encode_header_map(&base, &mut wire);
-        dec.decode_into(&wire, &mut sc, 65_536).unwrap();
+        if use_sink {
+            let mut buf = [0u8; 512];
+            let n = enc.encode_header_map_into_sink(hm, &mut SliceSink::new(&mut buf)).unwrap();
+            dec.decode_into(&buf[..n], sc, 65_536).unwrap();
+        } else {
+            enc.encode_header_map(hm, &mut wire);
+            dec.decode_into(&wire, sc, 65_536).unwrap();
+        }
+    };
+    let base = make_hm(b"Bearer tok-0", b"trace-0");
+    for _ in 0..3 {
+        rt_hm(&mut enc, &mut dec, &mut sc, &base, false);
         assert_ni(&sc, b"authorization", Some(b"Bearer tok-0"), true);
         assert_ni(&sc, b"x-custom-secret", Some(b"Bearer tok-0"), true);
         assert_ni(&sc, b"x-trace-id", Some(b"trace-0"), false);
     }
     let dyn_before = dec.dynamic_table().len();
-    // Vary sensitive header value via encode_header_map AND encode_header_map_into_sink.
     for i in 1..=5 {
         let tok = format!("Bearer secret-token-{i:04}");
         let hm = make_hm(tok.as_bytes(), b"trace-0");
-        let mut wire = Vec::new();
-        enc.encode_header_map(&hm, &mut wire);
-        dec.decode_into(&wire, &mut sc, 65_536).unwrap();
-        assert_ni(&sc, b"authorization", Some(tok.as_bytes()), true);
-        assert_ni(&sc, b"x-custom-secret", Some(tok.as_bytes()), true);
-        assert_eq!(dec.dynamic_table().len(), dyn_before, "sensitive varied header must never be indexed");
-
-        let mut sink_buf = [0u8; 512];
-        let mut sink = SliceSink::new(&mut sink_buf);
-        let n = enc.encode_header_map_into_sink(&hm, &mut sink).unwrap();
-        dec.decode_into(&sink_buf[..n], &mut sc, 65_536).unwrap();
-        assert_ni(&sc, b"authorization", Some(tok.as_bytes()), true);
-        assert_ni(&sc, b"x-custom-secret", Some(tok.as_bytes()), true);
-        assert_eq!(dec.dynamic_table().len(), dyn_before);
+        for use_sink in [false, true] {
+            rt_hm(&mut enc, &mut dec, &mut sc, &hm, use_sink);
+            assert_ni(&sc, b"authorization", Some(tok.as_bytes()), true);
+            assert_ni(&sc, b"x-custom-secret", Some(tok.as_bytes()), true);
+            assert_eq!(dec.dynamic_table().len(), dyn_before);
+        }
     }
-    // Vary mixed-case non-sensitive header value.
     for i in 1..=4 {
         let tr = format!("trace-varied-{i}");
-        let hm = make_hm(b"Bearer tok-0", tr.as_bytes());
-        let mut wire = Vec::new();
-        enc.encode_header_map(&hm, &mut wire);
-        dec.decode_into(&wire, &mut sc, 65_536).unwrap();
+        rt_hm(&mut enc, &mut dec, &mut sc, &make_hm(b"Bearer tok-0", tr.as_bytes()), false);
         assert_ni(&sc, b"x-trace-id", Some(tr.as_bytes()), false);
         assert_ni(&sc, b"authorization", Some(b"Bearer tok-0"), true);
     }
 
-    // 2. encode_headers_with_modes + encode_headers_with_modes_into_sink with varying NeverIndexed/WithoutIndexing.
     let (mut enc, mut dec, mut sc) = enc_dec_sc(4096);
-    let base_modes: &[(&[u8], &[u8], IndexingMode)] = &[
-        (b":method", b"GET", IndexingMode::Indexed),
-        (b":scheme", b"https", IndexingMode::Indexed),
-        (b":authority", b"modes.example", IndexingMode::Indexed),
-        (b":path", b"/m", IndexingMode::Indexed),
-        (b"x-api-key", b"key-0", IndexingMode::NeverIndexed),
-        (b"x-nonce", b"nonce-0", IndexingMode::WithoutIndexing),
-    ];
-    for _ in 0..3 {
-        assert!(!rt_modes(&mut enc, &mut dec, &mut sc, base_modes).is_empty());
-    }
-    let dyn_before = dec.dynamic_table().len();
-    for i in 1..=4 {
-        let k = format!("key-varied-{i}");
-        let varied: &[(&[u8], &[u8], IndexingMode)] = &[
+    fn mk_modes(k: &[u8]) -> [(&[u8], &[u8], IndexingMode); 6] {
+        [
             (b":method", b"GET", IndexingMode::Indexed),
             (b":scheme", b"https", IndexingMode::Indexed),
             (b":authority", b"modes.example", IndexingMode::Indexed),
             (b":path", b"/m", IndexingMode::Indexed),
-            (b"x-api-key", k.as_bytes(), IndexingMode::NeverIndexed),
+            (b"x-api-key", k, IndexingMode::NeverIndexed),
             (b"x-nonce", b"nonce-0", IndexingMode::WithoutIndexing),
-        ];
-        assert!(!rt_modes(&mut enc, &mut dec, &mut sc, varied).is_empty());
+        ]
+    }
+    for _ in 0..3 {
+        assert!(!rt_modes(&mut enc, &mut dec, &mut sc, &mk_modes(b"key-0")).is_empty());
+    }
+    let dyn_before = dec.dynamic_table().len();
+    for i in 1..=4 {
+        let k = format!("key-varied-{i}");
+        let varied = mk_modes(k.as_bytes());
+        assert!(!rt_modes(&mut enc, &mut dec, &mut sc, &varied).is_empty());
         assert_ni(&sc, b"x-api-key", Some(k.as_bytes()), true);
         assert_ni(&sc, b"x-nonce", Some(b"nonce-0"), false);
         assert_eq!(dec.dynamic_table().len(), dyn_before);
-
         let mut sink_buf = [0u8; 512];
-        let mut sink = SliceSink::new(&mut sink_buf);
-        let n = enc.encode_headers_with_modes_into_sink(varied, &mut sink).unwrap();
+        let n = enc.encode_headers_with_modes_into_sink(&varied, &mut SliceSink::new(&mut sink_buf)).unwrap();
         dec.decode_into(&sink_buf[..n], &mut sc, 65_536).unwrap();
         assert_ni(&sc, b"x-api-key", Some(k.as_bytes()), true);
         assert_eq!(dec.dynamic_table().len(), dyn_before);
     }
 
-    // 3. Outbound H2Connection: send_request_head & send_request_with_modes with varying sensitive & mixed-case headers.
     let (mut cli, mut srv) = cli_srv();
-    let make_req = |tok: &[u8]| {
-        let mut req = RequestHead::new(b"GET", b"/secure").unwrap();
-        req.headers_mut().append(b"X-Client-Ver", b"2.0").unwrap();
-        req.headers_mut().append_sensitive(b"authorization", tok).unwrap();
-        req
-    };
+    let make_req = |tok: &[u8]| req_head(b"GET", b"/secure", &[(b"X-Client-Ver", b"2.0", false), (b"authorization", tok, true)]);
     for _ in 0..3 {
-        let (_, rh, _) = send_req_head_feed(&mut cli, &mut srv, &make_req(b"Bearer init"), b"sec.example");
-        assert_eq!(rh.header_count, 6);
+        assert_eq!(send_req_head_feed(&mut cli, &mut srv, &make_req(b"Bearer init"), b"sec.example").1.header_count, 6);
     }
     for i in 1..=4 {
         let tok = format!("Bearer conn-secret-{i}");
-        let (_, rh, _) = send_req_head_feed(&mut cli, &mut srv, &make_req(tok.as_bytes()), b"sec.example");
-        assert_eq!(rh.header_count, 6);
+        assert_eq!(send_req_head_feed(&mut cli, &mut srv, &make_req(tok.as_bytes()), b"sec.example").1.header_count, 6);
     }
-    // Modes on H2Connection with varying NeverIndexed header + uppercase rejection invariant.
     for i in 0..5 {
         let key = format!("mode-secret-{i}");
-        let hdrs: &[(&[u8], &[u8], IndexingMode)] = &[
-            (b":method", b"GET", IndexingMode::Indexed),
+        let hdrs = [
+            (b":method".as_slice(), b"GET".as_slice(), IndexingMode::Indexed),
             (b":scheme", b"https", IndexingMode::Indexed),
             (b":authority", b"sec.example", IndexingMode::Indexed),
             (b":path", b"/modes", IndexingMode::Indexed),
             (b"x-secret", key.as_bytes(), IndexingMode::NeverIndexed),
         ];
         let mut wire = Vec::new();
-        let sid = cli.send_request_with_modes(hdrs, true, &mut wire).unwrap();
-        let (H2Event::RequestHeaders { stream_id, head, end_stream: true }, _) = srv.feed_frame(&wire).unwrap() else { panic!("expected RequestHeaders") };
-        assert_eq!((stream_id, head.header_count), (sid, 5));
+        let sid = cli.send_request_with_modes(&hdrs, true, &mut wire).unwrap();
+        let (stream_id, head, end_stream) = feed_req(&mut srv, &wire);
+        assert_eq!((stream_id, head.header_count, end_stream), (sid, 5, true));
     }
-    // Security invariant: uppercase header names in Pairs and Modes must still be rejected by H2Connection.
     let mut bad_wire = Vec::new();
-    let bad_modes: &[(&[u8], &[u8], IndexingMode)] = &[
-        (b":method", b"GET", IndexingMode::Indexed),
+    let bad_modes = [
+        (b":method".as_slice(), b"GET".as_slice(), IndexingMode::Indexed),
         (b":scheme", b"https", IndexingMode::Indexed),
         (b":authority", b"sec.example", IndexingMode::Indexed),
         (b":path", b"/bad", IndexingMode::Indexed),
         (b"X-Upper-Bad", b"v", IndexingMode::NeverIndexed),
     ];
-    assert_eq!(cli.send_request_with_modes(bad_modes, true, &mut bad_wire), Err(H2Error::InvalidHeaderName));
-    assert!(bad_wire.is_empty());
+    assert_eq!((cli.send_request_with_modes(&bad_modes, true, &mut bad_wire), bad_wire.is_empty()), (Err(H2Error::InvalidHeaderName), true));
 }
 
 #[test]
 fn hpack_large_varied_outbound_block_vec_fallback() {
     let (mut cli, mut srv) = cli_srv();
-    let mut owned: Vec<(Vec<u8>, Vec<u8>)> =
-        vec![(b":method".to_vec(), b"POST".to_vec()), (b":scheme".to_vec(), b"https".to_vec()), (b":authority".to_vec(), b"large.example.com".to_vec()), (b":path".to_vec(), b"/v1/large".to_vec())];
-    // 40 headers totaling >1200 bytes on wire (exceeding the 1024B stack buffer in validate_and_write_headers).
-    for i in 4..40 {
-        owned.push((format!("x-large-hdr-{i:02}").into_bytes(), format!("payload-value-{i:02}-0123456789abcdef0123456789").into_bytes()));
-    }
-    let pairs: Vec<(&[u8], &[u8])> = owned.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
+    let owned = owned_req("POST", "large.example.com", "/v1/large", (4..40).map(|i| (format!("x-large-hdr-{i:02}"), format!("payload-value-{i:02}-0123456789abcdef0123456789"))));
+    let pairs = as_pairs(&owned);
     for _ in 0..3 {
-        let mut wire = Vec::new();
-        let sid = cli.send_request(&pairs, true, &mut wire).unwrap();
-        let (H2Event::RequestHeaders { stream_id, head, end_stream: true }, _) = srv.feed_frame(&wire).unwrap() else { panic!("expected RequestHeaders") };
-        assert_eq!((stream_id, head.header_count), (sid, 40));
+        assert_eq!(send_req_feed(&mut cli, &mut srv, &pairs, true).1.header_count, 40);
     }
-    // Vary the tail header value -> exercises try_splice_varied_outbound_vec fallback!
     for i in 1..=3 {
         let mut varied = owned.clone();
-        varied[39].1 = format!("varied-large-tail-{i:04}-abcdefghijklmnopqrstuvwxyz").into_bytes();
-        let vpairs: Vec<(&[u8], &[u8])> = varied.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
-        let mut wire = Vec::new();
-        let sid = cli.send_request(&vpairs, true, &mut wire).unwrap();
-        let (H2Event::RequestHeaders { stream_id, head, end_stream: true }, _) = srv.feed_frame(&wire).unwrap() else { panic!("expected RequestHeaders") };
-        assert_eq!((stream_id, head.header_count), (sid, 40));
+        varied[39].1 = format!("varied-large-tail-{i:04}-abcdefghijklmnopqrstuvwxyz");
+        assert_eq!(send_req_feed(&mut cli, &mut srv, &as_pairs(&varied), true).1.header_count, 40);
     }
 }
 
@@ -2230,59 +2176,45 @@ fn populate_header_map_prevalidated_fast_path_and_strict_rejection() {
 
 #[test]
 fn hpack_mru_oversized_block_does_not_corrupt_tail_fast_path() {
-    let mut enc = HpackEncoder::new(0);
+    let (mut enc, mut dec, mut sc, sec) = (HpackEncoder::new(0), HpackDecoder::new(4096), HeaderBlockScratch::new(), SecureConfig::new());
     enc.set_use_huffman(false);
-    let mut dec = HpackDecoder::new(4096);
-    let mut sc = HeaderBlockScratch::new();
-    let sec = SecureConfig::new();
-
     let big_val = vec![b'b'; 220];
-    let req_a: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"tenant-a.example.com"), (b":path", b"/tenant-a/item"), (b"x-tail-hdr", b"val-a-01")];
-    let req_b: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"tenant-b.example.com"), (b":path", b"/tenant-b/item"), (b"x-tail-hdr", big_val.as_slice())];
-    let req_c: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"tenant-a.example.com"), (b":path", b"/tenant-a/item"), (b"x-tail-hdr", b"val-c-99")];
-    let req_d: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"tenant-b.example.com"), (b":path", b"/tenant-b/item"), (b"x-tail-hdr", b"short-b1")];
-
-    let (mut wire_a, mut wire_b, mut wire_c, mut wire_d) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    enc.encode_into(req_a, &mut wire_a);
-    enc.encode_into(req_b, &mut wire_b);
-    enc.encode_into(req_c, &mut wire_c);
-    enc.encode_into(req_d, &mut wire_d);
+    let (req_a, req_b, req_c, req_d) = (
+        get5(b"tenant-a.example.com", b"/tenant-a/item", b"x-tail-hdr", b"val-a-01"),
+        get5(b"tenant-b.example.com", b"/tenant-b/item", b"x-tail-hdr", &big_val),
+        get5(b"tenant-a.example.com", b"/tenant-a/item", b"x-tail-hdr", b"val-c-99"),
+        get5(b"tenant-b.example.com", b"/tenant-b/item", b"x-tail-hdr", b"short-b1"),
+    );
+    let [wire_a, wire_b, wire_c, wire_d] = [&req_a, &req_b, &req_c, &req_d].map(|r| {
+        let mut w = Vec::new();
+        enc.encode_into(r, &mut w);
+        w
+    });
     assert!(wire_a.len() <= 192 && wire_b.len() > 192 && wire_c.len() <= 192 && wire_d.len() <= 192);
 
-    // 1. Admit small request A into DecCache MRU (populates mru_wire).
-    for _ in 0..3 {
-        dec.decode_into(&wire_a, &mut sc, 65_536).unwrap();
-        assert_scratch_eq(&sc, req_a);
+    for (w, r, reps) in [(&wire_a, &req_a, 3), (&wire_b, &req_b, 3), (&wire_c, &req_c, 1)] {
+        for _ in 0..reps {
+            dec.decode_into(w, &mut sc, 65_536).unwrap();
+            assert_scratch_eq(&sc, r);
+        }
     }
-    // 2. Admit oversized request B (>192B wire, tail_vpos <= 192) into DecCache MRU.
-    for _ in 0..3 {
-        dec.decode_into(&wire_b, &mut sc, 65_536).unwrap();
-        assert_scratch_eq(&sc, req_b);
-    }
-    // 3. Decode small request C sharing A's prefix/tail_vpos: must NOT inherit B's :authority/:path.
-    dec.decode_into(&wire_c, &mut sc, 65_536).unwrap();
-    assert_scratch_eq(&sc, req_c);
     let head_c = validate_h2_request(&sc, &sec).unwrap();
     assert_eq!((head_c.authority(&sc), head_c.path(&sc)), (Some(b"tenant-a.example.com".as_slice()), Some(b"/tenant-a/item".as_slice())));
 
-    // 4. Re-promote oversized B to MRU, then decode small request D legitimately sharing B's prefix.
-    dec.decode_into(&wire_b, &mut sc, 65_536).unwrap();
-    assert_scratch_eq(&sc, req_b);
-    dec.decode_into(&wire_d, &mut sc, 65_536).unwrap();
-    assert_scratch_eq(&sc, req_d);
+    for (w, r) in [(&wire_b, &req_b), (&wire_d, &req_d)] {
+        dec.decode_into(w, &mut sc, 65_536).unwrap();
+        assert_scratch_eq(&sc, r);
+    }
     let head_d = validate_h2_request(&sc, &sec).unwrap();
     assert_eq!((head_d.authority(&sc), head_d.path(&sc)), (Some(b"tenant-b.example.com".as_slice()), Some(b"/tenant-b/item".as_slice())));
 
-    // 5. Full H2Connection end-to-end verification across the exact same transition.
-    let mut srv = H2Connection::new(H2Config::new());
+    let mut srv = srv();
     let mut sid = 1u32;
     for wire in [&wire_a, &wire_a, &wire_a, &wire_b, &wire_b, &wire_b] {
-        let (H2Event::RequestHeaders { stream_id, .. }, _) = srv.feed_frame(&hdr_f(sid, true, true, wire)).unwrap() else { panic!("expected RequestHeaders") };
-        assert_eq!(stream_id, sid);
+        assert_eq!(feed_req(&mut srv, &hdr_f(sid, true, true, wire)).0, sid);
         sid += 2;
     }
-    let (H2Event::RequestHeaders { stream_id, head, end_stream: true }, _) = srv.feed_frame(&hdr_f(sid, true, true, &wire_c)).unwrap() else { panic!("expected RequestHeaders") };
-    assert_eq!(stream_id, sid);
-    assert_eq!((head.authority(srv.header_scratch()), head.path(srv.header_scratch())), (Some(b"tenant-a.example.com".as_slice()), Some(b"/tenant-a/item".as_slice())));
+    let (stream_id, head, end_stream) = feed_req(&mut srv, &hdr_f(sid, true, true, &wire_c));
+    assert_eq!((stream_id, end_stream, head.authority(srv.header_scratch()), head.path(srv.header_scratch())), (sid, true, Some(b"tenant-a.example.com".as_slice()), Some(b"/tenant-a/item".as_slice())));
     assert_eq!(srv.header_scratch().iter().find(|&(k, _)| k == b"x-tail-hdr").map(|(_, v)| v), Some(b"val-c-99".as_slice()));
 }
