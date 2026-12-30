@@ -1006,4 +1006,23 @@ fn trailer_allowlist_custom_known_mixed_and_swar_lookup() {
     let mixed = TrailerAllowlist::from_slice(&[b"ETag", b"X-Digest-Sha256"]);
     assert_eq!(validate_trailers_with_allowlist(b"etag: \"1\"\r\nx-digest-sha256: abcd\r\n", &sc, &mixed), Ok(()));
     assert_eq!(validate_trailers_with_allowlist(b"Server-Timing: db;dur=1\r\n", &sc, &mixed), Err(E::TrailerNotAllowed));
+
+    // Inline (<=4) deduplication, 4->5 promotion, and atomic rollback across the promotion boundary.
+    let inline4 = TrailerAllowlist::try_from_slice(&[b"X-A", b"x-a", b"X-B", b"X-C", b"X-D", b"x-d"]).unwrap();
+    for h in [b"x-a".as_slice(), b"X-B", b"x-c", b"X-D"] {
+        assert!(inline4.contains(h));
+    }
+    assert!(!inline4.contains(b"X-E"));
+
+    let mut promoted = inline4;
+    assert_eq!(promoted.extend_from_trailer_header(b"X-E, X-F, Content-Length"), Err(E::TrailerFramingHeader));
+    assert_eq!(promoted, inline4);
+    assert!(!promoted.contains(b"X-E") && !promoted.contains(b"X-F"));
+
+    promoted.extend_from_trailer_header(b"X-E, X-F").unwrap();
+    for h in [b"X-A".as_slice(), b"X-B", b"X-C", b"X-D", b"X-E", b"X-F"] {
+        assert!(promoted.contains(h));
+    }
+    assert_eq!(promoted.extend_from_trailer_header(b"X-G, Bad Header"), Err(E::TrailerMalformedName));
+    assert!(!promoted.contains(b"X-G") && promoted.contains(b"X-F"));
 }

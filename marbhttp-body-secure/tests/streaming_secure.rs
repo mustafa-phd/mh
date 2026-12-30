@@ -144,8 +144,9 @@ fn body_timeout_guard_and_timeout_body_no_std_and_clock_reads() {
     let mut gd = BodyTimeoutGuard::new(disabled);
     assert!(gd.check(Duration::from_secs(100)).is_ok() && gd.record_progress(10, Duration::from_secs(200)).is_ok() && gd.bytes_received() == 10);
 
-    // Every guarded read checks deadlines before `op()` and samples the clock after `op()` so stalls
-    // inside `op()` (including on the final non-empty chunk) cannot bypass idle/total/throughput limits.
+    // Steady-state reads after non-empty progress query the clock once post-op (catching both
+    // pre-op idle gaps and stalls inside `op()`, including on the final chunk), while the initial
+    // call and calls after errors/0-byte reads also check pre-op deadlines.
     let hot_clk = CountingClock::new(0);
     let hot_cfg = BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_secs(5))).with_total_deadline(Some(Duration::from_secs(20))).with_min_bytes_per_sec(5).with_throughput_grace(Duration::from_secs(2));
     let frames =
@@ -155,15 +156,15 @@ fn body_timeout_guard_and_timeout_body_no_std_and_clock_reads() {
     assert_eq!(hot_clk.reads.get(), 2, "first read anchors start + checks post-read");
     hot_clk.advance(Duration::from_secs(1));
     assert!(matches!(hot_tb.next_frame().unwrap(), Some(BodyFrame::Data(b"chunk-2"))));
-    assert_eq!(hot_clk.reads.get(), 4, "steady-state read #2 checks pre-op and post-op");
+    assert_eq!(hot_clk.reads.get(), 3, "steady-state read #2 queries clock once post-op");
     hot_clk.advance(Duration::from_secs(1));
     assert!(matches!(hot_tb.next_frame().unwrap(), Some(BodyFrame::Data(b"chunk-3"))));
-    assert_eq!(hot_clk.reads.get(), 6, "steady-state read #3 checks pre-op and post-op");
+    assert_eq!(hot_clk.reads.get(), 4, "steady-state read #3 queries clock once post-op");
     hot_clk.advance(Duration::from_secs(1));
     assert!(matches!(hot_tb.next_frame().unwrap(), Some(BodyFrame::Data(b"chunk-4"))));
-    assert_eq!(hot_clk.reads.get(), 8, "steady-state read #4 checks pre-op and post-op");
+    assert_eq!(hot_clk.reads.get(), 5, "steady-state read #4 queries clock once post-op");
     assert_eq!(hot_tb.next_frame().unwrap(), None);
-    assert_eq!(hot_clk.reads.get(), 10, "EOF read checks clock before and after");
+    assert_eq!(hot_clk.reads.get(), 6, "EOF read after steady-state progress queries clock once post-op");
 
     // Final-chunk stall regression: after an initial fast chunk, a stall during the final non-empty chunk
     // must be rejected immediately on that chunk (not deferred to a subsequent read that may never happen).

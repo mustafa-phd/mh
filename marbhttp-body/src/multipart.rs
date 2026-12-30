@@ -2175,14 +2175,17 @@ impl<P> core::fmt::Debug for MultipartEncoder<P> {
 fn random_boundary_bytes() -> [u8; 30] {
     use core::hash::{BuildHasher, Hasher};
     use std::collections::hash_map::RandomState;
-    let (mut raw, mut out, mut i) = ([0u8; 32], [0u8; 30], 0usize);
-    while i < 4 {
-        let mut h = RandomState::new().build_hasher();
+    let state = RandomState::new();
+    let (mut out, mut i) = ([0u8; 30], 0usize);
+    while i < 3 {
+        let mut h = state.build_hasher();
         h.write_u8(i as u8);
-        raw[i * 8..(i + 1) * 8].copy_from_slice(&h.finish().to_le_bytes());
+        out[i * 8..(i + 1) * 8].copy_from_slice(&h.finish().to_le_bytes());
         i += 1;
     }
-    out.copy_from_slice(&raw[..30]);
+    let mut h = state.build_hasher();
+    h.write_u8(3);
+    out[24..30].copy_from_slice(&h.finish().to_le_bytes()[..6]);
     out
 }
 impl MultipartEncoder<()> {
