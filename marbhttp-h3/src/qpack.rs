@@ -16,10 +16,10 @@ use marbhttp_header_secure::{
     _swar::hash_bytes_wy,
     binary_http::{
         copy_short_padded, decode_string_prefixed as shared_decode_string, encode_string_prefixed, eq_bytes_swar as eq_bytes_fast, fast_hash_pair, fast_hash_slice, is_forbidden_header_name, is_sensitive_header,
-        is_valid_strict_header_name, is_valid_strict_header_value, is_valid_strict_pchar, read_u64_ne, split_prefixed_string, unpack_prov16, DynamicArena, FastReqAcc, FastReqCache, FieldBlock, FieldBlockInlineParts,
-        IntMap, IntrusiveLink, IntrusiveList, Lru4ArenaSlot, Lru4SectionArena, StringCodecError, ValidationProvenance, DYNAMIC_ENTRY_OVERHEAD, FIELD_BLOCK_INLINE_BUF, FIELD_BLOCK_INLINE_PAD, PROV_NEVER_INDEXED,
-        PROV_NON_FORBIDDEN, PROV_VALID_NAME, PROV_VALID_PCHAR, PROV_VALID_VALUE, SM_KIND_AUTHORITY, SM_KIND_CL, SM_KIND_MASK, SM_KIND_METHOD, SM_KIND_OTHER_PSEUDO, SM_KIND_PATH, SM_KIND_REG, SM_KIND_SCHEME, SM_PCHAR,
-        SM_REG,
+        is_valid_strict_header_name, is_valid_strict_header_value, is_valid_strict_pchar, pack_prov, read_u64_ne, split_prefixed_string, unpack_prov16, DynamicArena, FastReqAcc, FastReqCache, FieldBlock,
+        FieldBlockInlineParts, IntMap, IntrusiveLink, IntrusiveList, Lru4ArenaSlot, Lru4SectionArena, StringCodecError, ValidationProvenance, DYNAMIC_ENTRY_OVERHEAD, FIELD_BLOCK_INLINE_BUF, FIELD_BLOCK_INLINE_PAD,
+        PROV_NEVER_INDEXED, PROV_NON_FORBIDDEN, PROV_VALID_NAME, PROV_VALID_PCHAR, PROV_VALID_VALUE, SM_KIND_AUTHORITY, SM_KIND_CL, SM_KIND_MASK, SM_KIND_METHOD, SM_KIND_OTHER_PSEUDO, SM_KIND_PATH, SM_KIND_REG,
+        SM_KIND_SCHEME, SM_PCHAR, SM_REG,
     },
     host_valid,
     huffman::{
@@ -76,7 +76,7 @@ const STATIC_BLOB_LEN: usize = {
     }
     t
 };
-static STATIC_BLOB: [u8; STATIC_BLOB_LEN + FIELD_BLOCK_INLINE_PAD] = {
+const fn build_static_blob() -> [u8; STATIC_BLOB_LEN + FIELD_BLOCK_INLINE_PAD] {
     let (mut blob, mut off, mut i) = ([0u8; STATIC_BLOB_LEN + FIELD_BLOCK_INLINE_PAD], 0usize, 0usize);
     while i < STATIC_RAW.len() {
         let (n, v) = STATIC_RAW[i];
@@ -95,7 +95,8 @@ static STATIC_BLOB: [u8; STATIC_BLOB_LEN + FIELD_BLOCK_INLINE_PAD] = {
         i += 1;
     }
     blob
-};
+}
+static STATIC_BLOB: [u8; STATIC_BLOB_LEN + FIELD_BLOCK_INLINE_PAD] = build_static_blob();
 const QPACK_STATIC_LEN: usize = STATIC_RAW.len();
 pub(crate) const STATIC_SENSITIVE_MASK: u128 = {
     let (mut m, mut i) = (0u128, 0usize);
@@ -108,7 +109,18 @@ pub(crate) const STATIC_SENSITIVE_MASK: u128 = {
     m
 };
 #[doc = "Complete 99-entry RFC 9204 Appendix A static table (`0..=98`)."]
-pub const QPACK_STATIC_TABLE: [(&[u8], &[u8]); 99] = STATIC_RAW;
+pub const QPACK_STATIC_TABLE: [(&[u8], &[u8]); 99] = {
+    const PACKED: &[u8] = &build_static_blob();
+    let (mut t, mut off, mut i) = ([(&[] as &[u8], &[] as &[u8]); 99], 0usize, 0usize);
+    while i < 99 {
+        let (n, v) = STATIC_RAW[i];
+        let (nl, vl) = (n.len(), v.len());
+        t[i] = (PACKED.split_at(off).1.split_at(nl).0, PACKED.split_at(off + nl).1.split_at(vl).0);
+        off += nl + vl;
+        i += 1;
+    }
+    t
+};
 const MAX_STATIC_FAST_ENTRY_SIZE: usize = {
     let (mut m, mut i) = (0usize, 0usize);
     while i < 63 {
@@ -1993,10 +2005,6 @@ fn dec_name_idx(seed: u64, wire: &[u8]) -> usize {
     (hash_bytes_wy::<false>(wire, seed) >> 61) as usize
 }
 #[inline(always)]
-const fn expand_prov4(flags: u8) -> u64 {
-    (((flags & 0x0f) as u64).wrapping_mul(0x0000_2000_4000_8001)) & 0x0001_0001_0001_0001
-}
-#[inline(always)]
 fn merge_prov16(prov: &mut u64, bits: u64, hdr_i: usize) {
     if hdr_i < INLINE_PROV16_MAX_HDRS {
         *prov |= bits << hdr_i;
@@ -2556,7 +2564,7 @@ impl QpackDecoder {
         let secs = self.field_cache.as_deref_mut()?.sections.as_deref_mut()?;
         let (sig, wire_sig) = (self.dynamic.sig() | 1, hash_bytes_wy::<false>(block, self.dynamic.hash_seed()) | 1);
         let idx = secs.probe(wire_sig, sig, block, max_field_section_size)?;
-        let sec = secs.arena.slots[idx];
+        let sec = &secs.arena.slots[idx];
         let (d0, dl, h0, hl) = (sec.dec_off as usize, sec.dec_len as usize, sec.hdr_off as usize, sec.hdr_len as usize);
         if sec.inline_ok
             && let Some((fast, mut parts)) = scratch.fast_and_block_inline()
@@ -2892,7 +2900,7 @@ impl QpackDecoder {
     ) {
         parts.headers[*hdr_i] = hdr;
         *buf_len += dlen;
-        merge_prov16(prov, expand_prov4(pflags), *hdr_i);
+        merge_prov16(prov, pack_prov(pflags), *hdr_i);
         if (fl & HF_CAPSULE) != 0 {
             *has_cap = true;
         }
@@ -3190,7 +3198,7 @@ impl QpackDecoder {
     #[cold]
     #[inline(never)]
     fn restore_dec_sec_general(sec_cache: &DecSecCache, idx: usize, body: &[u8], scratch: &mut QpackScratch) {
-        let slot = sec_cache.arena.slots[idx];
+        let slot = &sec_cache.arena.slots[idx];
         let (d0, dl) = (slot.dec_off as usize, slot.dec_len as usize);
         let (h0, hl) = (slot.hdr_off as usize, slot.hdr_len as usize);
         Self::restore_general_section(
@@ -3239,7 +3247,7 @@ impl QpackDecoder {
             && let Some(secs) = c.sections.as_deref_mut()
             && let Some(idx) = secs.probe(body_sig, 0, body, max_size)
         {
-            let slot = secs.arena.slots[idx];
+            let slot = &secs.arena.slots[idx];
             if slot.inline_ok
                 && let Some((fast, mut parts)) = scratch.fast_and_block_inline()
             {
@@ -3328,7 +3336,7 @@ impl QpackDecoder {
         copy_short_padded(parts.buf, *buf_len, dyn_padded, off, total);
         let vspan = Span { off: (*buf_len + nl) as u32, len: vl as u32 };
         parts.headers[*hdr_i] = SpanHeader { name: Span { off: *buf_len as u32, len: nl as u32 }, value: vspan };
-        merge_prov16(prov, expand_prov4((meta >> 28) as u8), *hdr_i);
+        merge_prov16(prov, pack_prov((meta >> 28) as u8), *hdr_i);
         if (meta & DYN_CAPSULE_TRUE_BIT) != 0 {
             *has_cap = true;
         }
