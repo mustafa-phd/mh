@@ -395,6 +395,10 @@ impl<const N: usize> StackSpillSink<N> {
 }
 impl<const N: usize> ByteSink for StackSpillSink<N> {
     #[inline(always)]
+    fn is_unbounded(&self) -> bool {
+        true
+    }
+    #[inline(always)]
     fn len(&self) -> usize {
         match &self.spill {
             Some(v) => v.len(),

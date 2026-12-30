@@ -266,3 +266,32 @@ fn secure_decompression_reader_for_encoding_and_stacked_bomb() {
     let err = strict.reader_for_encoding(Cursor::new(bomb), b"deflate, gzip").unwrap().read_to_end(&mut Vec::new()).unwrap_err();
     assert_io_err(&err, ErrorKind::InvalidData, &CodecError::ExpansionRatioExceeded);
 }
+
+#[cfg(feature = "alloc")]
+#[test]
+fn secure_body_multipart_streaming_and_policy_enforcement() {
+    use marbhttp_body_secure::multipart::{BodyMultipartError, SecureBodyMultipart};
+
+    let body = SecureMultipartBodyBuilder::<core::convert::Infallible>::new(b"sec-bm")
+        .unwrap()
+        .field(b"user", b"alice")
+        .unwrap()
+        .file(b"doc", b"notes.txt", Some(b"text/plain"), b"secure body multipart")
+        .unwrap()
+        .build()
+        .unwrap();
+
+    let mut mp = SecureBodyMultipart::<_, 128>::from_boundary(body, b"sec-bm", SecureMultipartConfig::new()).unwrap();
+    let mut f1 = mp.next_field().unwrap().unwrap();
+    assert_eq!(f1.name_str(), Some("user"));
+    assert_eq!(f1.text().unwrap(), "alice");
+    let mut f2 = mp.next_field().unwrap().unwrap();
+    assert_eq!((f2.name_str(), f2.filename_str()), (Some("doc"), Some("notes.txt")));
+    assert_eq!(f2.text().unwrap(), "secure body multipart");
+    assert!(mp.next_field().unwrap().is_none());
+
+    // Underscore header must be rejected by SecureMultipartConfig.
+    let bad_wire = b"--sec-bm\r\nContent-Disposition: form-data; name=\"a\"\r\nX_Bad: 1\r\n\r\nval\r\n--sec-bm--\r\n";
+    let mut bad_mp = SecureBodyMultipart::<_, 128>::from_boundary(Full::new(bad_wire.as_slice()), b"sec-bm", SecureMultipartConfig::new()).unwrap();
+    assert_eq!(bad_mp.next_field().unwrap_err(), BodyMultipartError::Multipart(MultipartError::ForbiddenHeader));
+}

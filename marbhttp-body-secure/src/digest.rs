@@ -21,10 +21,27 @@
 use core::fmt;
 
 use marbhttp_body::body::{Body, BodyFrame, NextFrame};
-use marbhttp_body::digest::{DigestAlgorithm, DigestAlgorithms, Sha256, Sha512};
+use marbhttp_body::digest::{BodyDigestHasher, DigestAlgorithm, DigestAlgorithms};
 use marbhttp_body::SizeHint;
-use marbhttp_header_secure::base64;
 use marbhttp_header_secure::digest::{ContentDigest, DigestEntry, ReprDigest};
+
+const B64_DEC_LUT: [u8; 256] = {
+    let mut t = [0xFFu8; 256];
+    let mut i = 0u8;
+    while i < 26 {
+        t[(b'A' + i) as usize] = i;
+        t[(b'a' + i) as usize] = i + 26;
+        i += 1;
+    }
+    let mut d = 0u8;
+    while d < 10 {
+        t[(b'0' + d) as usize] = d + 52;
+        d += 1;
+    }
+    t[b'+' as usize] = 62;
+    t[b'/' as usize] = 63;
+    t
+};
 
 /// Errors returned when parsing expected RFC 9530 digests or verifying a streamed body.
 #[non_exhaustive]
@@ -67,15 +84,78 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn decode_fixed_digest<const N: usize>(b64: &[u8]) -> Result<[u8; N], DigestVerifyError> {
-    let mut out = [0u8; N];
-    let Some((decoded_len, bad)) = base64::decode_standard_ct(b64, &mut out) else {
-        return Err(if base64::pad_len(b64).is_none() { DigestVerifyError::InvalidBase64 } else { DigestVerifyError::InvalidDigestLength });
-    };
-    if bad != 0 {
+    if b64.is_empty() {
+        return Err(DigestVerifyError::InvalidDigestLength);
+    }
+    if (b64.len() & 3) != 0 {
         return Err(DigestVerifyError::InvalidBase64);
     }
+    let len = b64.len();
+    let pad = if b64[len - 1] == b'=' { 1 + usize::from(b64[len - 2] == b'=') } else { 0 };
+    let decoded_len = (len >> 2) * 3 - pad;
     if decoded_len != N {
+        // Still validate characters before reporting InvalidDigestLength vs InvalidBase64?
+        // Note: existing decode_standard_ct returned None when decoded_len > N, then checked pad_len(b64).is_none()
+        // which only checks length % 4 == 0 and valid trailing '=' count, reporting InvalidDigestLength.
+        // For decoded_len < N, it validated chars first and returned InvalidBase64 on bad char, else InvalidDigestLength.
+        if decoded_len > N {
+            return Err(DigestVerifyError::InvalidDigestLength);
+        }
+        let body = &b64[..len - pad];
+        let mut bad = 0u8;
+        for &c in body {
+            bad |= B64_DEC_LUT[usize::from(c)] >> 7;
+        }
+        if bad != 0 {
+            return Err(DigestVerifyError::InvalidBase64);
+        }
+        if pad == 1 && (B64_DEC_LUT[usize::from(b64[len - 2])] & 0x03) != 0 {
+            return Err(DigestVerifyError::InvalidBase64);
+        }
+        if pad == 2 && (B64_DEC_LUT[usize::from(b64[len - 3])] & 0x0F) != 0 {
+            return Err(DigestVerifyError::InvalidBase64);
+        }
         return Err(DigestVerifyError::InvalidDigestLength);
+    }
+
+    let mut out = [0u8; N];
+    let full_quads = (len >> 2) - usize::from(pad > 0);
+    let mut bad = 0u8;
+    let mut si = 0usize;
+    let mut di = 0usize;
+    for _ in 0..full_quads {
+        let v0 = B64_DEC_LUT[usize::from(b64[si])];
+        let v1 = B64_DEC_LUT[usize::from(b64[si + 1])];
+        let v2 = B64_DEC_LUT[usize::from(b64[si + 2])];
+        let v3 = B64_DEC_LUT[usize::from(b64[si + 3])];
+        bad |= (v0 | v1 | v2 | v3) >> 7;
+        out[di] = (v0 << 2) | (v1 >> 4);
+        out[di + 1] = (v1 << 4) | (v2 >> 2);
+        out[di + 2] = (v2 << 6) | v3;
+        si += 4;
+        di += 3;
+    }
+    if pad == 1 {
+        let v0 = B64_DEC_LUT[usize::from(b64[si])];
+        let v1 = B64_DEC_LUT[usize::from(b64[si + 1])];
+        let v2 = B64_DEC_LUT[usize::from(b64[si + 2])];
+        bad |= (v0 | v1 | v2) >> 7;
+        if (v2 & 0x03) != 0 {
+            return Err(DigestVerifyError::InvalidBase64);
+        }
+        out[di] = (v0 << 2) | (v1 >> 4);
+        out[di + 1] = (v1 << 4) | (v2 >> 2);
+    } else if pad == 2 {
+        let v0 = B64_DEC_LUT[usize::from(b64[si])];
+        let v1 = B64_DEC_LUT[usize::from(b64[si + 1])];
+        bad |= (v0 | v1) >> 7;
+        if (v1 & 0x0F) != 0 {
+            return Err(DigestVerifyError::InvalidBase64);
+        }
+        out[di] = (v0 << 2) | (v1 >> 4);
+    }
+    if bad != 0 {
+        return Err(DigestVerifyError::InvalidBase64);
     }
     Ok(out)
 }
@@ -85,8 +165,7 @@ fn decode_fixed_digest<const N: usize>(b64: &[u8]) -> Result<[u8; N], DigestVeri
 pub struct DigestVerifier {
     expected_sha256: Option<[u8; 32]>,
     expected_sha512: Option<[u8; 64]>,
-    sha256: Sha256,
-    sha512: Sha512,
+    hasher: BodyDigestHasher,
 }
 
 impl DigestVerifier {
@@ -125,46 +204,40 @@ impl DigestVerifier {
             Some(v) => Some(decode_fixed_digest::<64>(v)?),
             None => None,
         };
-        if expected_sha256.is_none() && expected_sha512.is_none() {
+        let algs = DigestAlgorithms::none().with_sha256(expected_sha256.is_some()).with_sha512(expected_sha512.is_some());
+        if algs.is_empty() {
             return Err(DigestVerifyError::NoSupportedAlgorithm);
         }
-        Ok(Self { expected_sha256, expected_sha512, sha256: Sha256::new(), sha512: Sha512::new() })
+        Ok(Self { expected_sha256, expected_sha512, hasher: BodyDigestHasher::new(algs) })
     }
 
     /// Returns the set of algorithms being verified.
     #[inline(always)]
     pub const fn algorithms(&self) -> DigestAlgorithms {
-        DigestAlgorithms::none().with_sha256(self.expected_sha256.is_some()).with_sha512(self.expected_sha512.is_some())
+        self.hasher.algorithms()
     }
 
     /// Feeds streamed payload bytes into every active verifier hasher.
     #[inline]
     pub fn update(&mut self, data: &[u8]) {
-        if self.expected_sha256.is_some() {
-            self.sha256.update(data);
-        }
-        if self.expected_sha512.is_some() {
-            self.sha512.update(data);
-        }
+        self.hasher.update(data);
     }
 
     /// Resets the internal streaming hashers while preserving the expected digest values.
     #[inline]
     pub fn reset(&mut self) {
-        self.sha256.reset();
-        self.sha512.reset();
+        self.hasher.reset();
     }
 
     /// Finalizes all active hashers and compares computed digests against expected values in constant time.
     pub fn verify(self) -> Result<(), DigestVerifyError> {
+        let computed = self.hasher.finalize();
         let mut ok = true;
-        if let Some(expected) = self.expected_sha256 {
-            let actual = self.sha256.finalize();
-            ok &= constant_time_eq(&actual, &expected);
+        if let (Some(expected), Some(actual)) = (self.expected_sha256, computed.sha256()) {
+            ok &= constant_time_eq(actual, &expected);
         }
-        if let Some(expected) = self.expected_sha512 {
-            let actual = self.sha512.finalize();
-            ok &= constant_time_eq(&actual, &expected);
+        if let (Some(expected), Some(actual)) = (self.expected_sha512, computed.sha512()) {
+            ok &= constant_time_eq(actual, &expected);
         }
         if ok {
             Ok(())

@@ -15,7 +15,7 @@ pub use marbhttp_body::multipart::{
     MAX_BOUNDARY_LEN,
 };
 #[cfg(feature = "alloc")]
-pub use marbhttp_body::multipart::{collect_multipart_bounded, collect_multipart_bounded_with_rules, CollectedPart, MultipartBodyError, MultipartConstraints};
+pub use marbhttp_body::multipart::{collect_multipart_bounded, collect_multipart_bounded_with_rules, BodyMultipart, BodyMultipartError, BodyMultipartField, CollectedPart, MultipartBodyError, MultipartConstraints};
 use marbhttp_body::multipart::{MultipartDecoder, MultipartEncoder};
 #[cfg(feature = "std")]
 pub use marbhttp_body::multipart::{MultipartField, MultipartPartWriter, MultipartReadError, MultipartReader, MultipartWriteError, MultipartWriter, RandomBoundaryEncoder};
@@ -359,3 +359,9 @@ pub type SecureMultipartBodyBuilder<E = core::convert::Infallible> = marbhttp_bo
 #[cfg(feature = "alloc")]
 #[doc = "Alias for [`SecureMultipartBodyBuilder`], ensuring `marbhttp_body_secure::MultipartBodyBuilder` always enforces [`SecureMultipartConfig`] policy rules."]
 pub type MultipartBodyBuilder<E = core::convert::Infallible> = SecureMultipartBodyBuilder<E>;
+#[cfg(feature = "alloc")]
+#[doc = "Pull-based `no_std + alloc` streaming multipart field reader over any [`marbhttp_body::Body`] backed by [`SecureMultipartDecoder`]."]
+pub type SecureBodyMultipart<B, const BUF: usize = 8192> = BodyMultipart<B, SecureMultipartDecoder, BUF>;
+#[cfg(feature = "alloc")]
+#[doc = "Streaming handle to one multipart part yielded by [`SecureBodyMultipart::next_field`]."]
+pub type SecureBodyMultipartField<'a, B, const BUF: usize = 8192> = BodyMultipartField<'a, B, SecureMultipartDecoder, BUF>;

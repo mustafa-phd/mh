@@ -412,3 +412,228 @@ fn content_encoding_decoder_single_and_stacked_read_to_end_and_reset() {
         }
     }
 }
+
+#[cfg(feature = "alloc")]
+#[test]
+fn body_multipart_streaming_early_drop_constraints_and_errors() {
+    use marbhttp_body::{BodyFrame, BodyMultipart, BodyMultipartError, IterBody, MultipartBodyBuilder, MultipartConfig, MultipartConstraints, MultipartError};
+
+    let body = MultipartBodyBuilder::<core::convert::Infallible>::new(b"bm-bnd")
+        .unwrap()
+        .field(b"skip_me", b"this payload will be dropped unread across chunks")
+        .unwrap()
+        .file(b"upload", b"hello.txt", Some(b"text/plain"), b"hello streaming world")
+        .unwrap()
+        .field(b"bad_utf8", [0xff, 0xfe, 0xfd])
+        .unwrap()
+        .build()
+        .unwrap();
+    let wire = body_drain::drain_body_data(body).unwrap();
+
+    // 1. 1-byte chunked Body: early drop auto-drain + text/bytes_bounded + InvalidUtf8.
+    let one_byte_body = IterBody::new(wire.iter().copied().map(|b| Ok::<_, core::convert::Infallible>(BodyFrame::<_, ()>::Data(alloc::vec![b]))));
+    let mut mp = BodyMultipart::<_, _, 64>::from_content_type(one_byte_body, b"multipart/form-data; boundary=bm-bnd", MultipartConfig::new()).unwrap();
+
+    {
+        let f1 = mp.next_field().unwrap().unwrap();
+        assert_eq!(f1.name_str(), Some("skip_me"));
+        assert!(!f1.is_finished());
+        // Drop f1 without reading its body; next_field() must auto-drain it.
+    }
+    {
+        let mut f2 = mp.next_field().unwrap().unwrap();
+        assert_eq!((f2.name_str(), f2.filename_str(), f2.content_type_str()), (Some("upload"), Some("hello.txt"), Some("text/plain")));
+        assert_eq!(f2.text().unwrap(), "hello streaming world");
+        assert!(f2.is_finished());
+    }
+    {
+        let mut f3 = mp.next_field().unwrap().unwrap();
+        assert_eq!(f3.name_str(), Some("bad_utf8"));
+        assert!(matches!(f3.text(), Err(BodyMultipartError::InvalidUtf8(_))));
+    }
+    assert!(mp.next_field().unwrap().is_none());
+    assert!(mp.is_done());
+
+    // 2. collect_all + MultipartConstraints.
+    let mut mp2 = BodyMultipart::<_, _, 256>::from_boundary(Full::new(wire.clone()), b"bm-bnd", MultipartConfig::new()).unwrap();
+    let parts = mp2.collect_all(1024).unwrap();
+    assert_eq!(parts.len(), 3);
+    assert_eq!(parts[1].body_str().unwrap(), "hello streaming world");
+
+    let constraints = MultipartConstraints::new().with_allowlist_only(true).allow_field(b"upload");
+    let mut mp3 = BodyMultipart::<_, _, 256>::from_boundary(Full::new(wire), b"bm-bnd", MultipartConfig::new()).unwrap().with_constraints(constraints);
+    assert!(mp3.constraints().is_some());
+    assert_eq!(mp3.next_field().unwrap_err(), BodyMultipartError::Multipart(MultipartError::FieldNotAllowed));
+
+    // 3. Body error propagation.
+    let err_body = IterBody::new([Err::<BodyFrame<alloc::vec::Vec<u8>, ()>, &'static str>("boom")].into_iter());
+    let mut mp_err = BodyMultipart::<_, _, 64>::from_boundary(err_body, b"bm-bnd", MultipartConfig::new()).unwrap();
+    assert_eq!(mp_err.next_field().unwrap_err(), BodyMultipartError::Body("boom"));
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn codec_body_sync_flush_all_encoders() {
+    use core::cell::Cell;
+    use marbhttp_body::codec::{BrotliDecoder, BrotliEncoder, CodecBody, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, StreamCodec, ZlibDecoder, ZlibEncoder, ZstdDecoder, ZstdEncoder};
+    use marbhttp_body::{Body, BodyFrame};
+
+    struct ControlledBody<'a> {
+        chunks: alloc::vec::Vec<&'static [u8]>,
+        idx: usize,
+        allow_eof: &'a Cell<bool>,
+    }
+    impl Body for ControlledBody<'_> {
+        type Data = &'static [u8];
+        type Trailers = ();
+        type Error = core::convert::Infallible;
+        fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
+            if self.idx < self.chunks.len() {
+                let c = self.chunks[self.idx];
+                self.idx += 1;
+                Ok(Some(BodyFrame::Data(c)))
+            } else if self.allow_eof.get() {
+                Ok(None)
+            } else {
+                panic!("sync_flush CodecBody pulled past current chunk before flushing");
+            }
+        }
+    }
+
+    fn verify_sync_flush<E: StreamCodec, D: StreamCodec>(enc: E, mut dec: D) {
+        let chunks = [b"data: event-1\n\n".as_slice(), b"data: event-2-payload\n\n".as_slice(), b"data: event-3-final\n\n".as_slice()];
+        let allow_eof = Cell::new(false);
+        let body = ControlledBody { chunks: chunks.to_vec(), idx: 0, allow_eof: &allow_eof };
+        let mut cb = CodecBody::<_, _, 4096>::new(body, enc).with_sync_flush(true);
+        assert!(cb.sync_flush());
+
+        let mut dec_scratch = [0u8; 4096];
+        for &expected in &chunks {
+            let frame = cb.next_frame().unwrap().expect("expected flushed frame before EOF");
+            let wire = match frame {
+                BodyFrame::Data(d) => d,
+                BodyFrame::Trailers(_) => panic!("unexpected trailers"),
+            };
+            assert!(!wire.is_empty(), "sync_flush must emit compressed bytes immediately");
+            let mut decoded = alloc::vec::Vec::new();
+            let mut pos = 0;
+            while pos < wire.len() {
+                let p = dec.process(&wire[pos..], &mut dec_scratch, false).unwrap();
+                pos += p.consumed;
+                decoded.extend_from_slice(&dec_scratch[..p.produced]);
+                if p.consumed == 0 && p.produced == 0 {
+                    break;
+                }
+            }
+            assert_eq!(decoded, expected, "decoder must recover full chunk immediately upon sync_flush");
+        }
+        // Now allow EOF and drain trailer/finish bytes.
+        allow_eof.set(true);
+        let mut tail = alloc::vec::Vec::new();
+        while let Some(BodyFrame::Data(d)) = cb.next_frame().unwrap() {
+            tail.extend_from_slice(&d);
+        }
+        let mut pos = 0;
+        loop {
+            let p = dec.process(&tail[pos..], &mut dec_scratch, true).unwrap();
+            pos += p.consumed;
+            if p.finished {
+                break;
+            }
+            assert!(p.consumed > 0 || p.produced > 0);
+        }
+    }
+
+    verify_sync_flush(GzipEncoder::new(), GzipDecoder::new());
+    verify_sync_flush(DeflateEncoder::new(), DeflateDecoder::new());
+    verify_sync_flush(ZlibEncoder::new(), ZlibDecoder::new());
+    verify_sync_flush(ZstdEncoder::new(), ZstdDecoder::new());
+    verify_sync_flush(BrotliEncoder::new(), BrotliDecoder::new());
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn brotli_shared_dictionary_and_rfc9842_dcb_dcz() {
+    use marbhttp_body::codec::{
+        parse_dcb_header, parse_dcz_header, BrotliDecoder, BrotliEncoder, BrotliSharedDictionary, CodecError, CompressionLevel, DcbDecoder, DcbEncoder, DczDecoder, DczEncoder, StreamCodec, DCB_MAGIC, DCZ_MAGIC,
+    };
+
+    fn run_ref<C: StreamCodec>(codec: &mut C, input: &[u8]) -> Result<alloc::vec::Vec<u8>, CodecError> {
+        let mut out = alloc::vec::Vec::new();
+        let mut scratch = [0u8; 4096];
+        let mut pos = 0;
+        loop {
+            let p = codec.process(&input[pos..], &mut scratch, true)?;
+            pos += p.consumed;
+            out.extend_from_slice(&scratch[..p.produced]);
+            if p.finished {
+                return Ok(out);
+            }
+            assert!(p.consumed > 0 || p.produced > 0);
+        }
+    }
+
+    let dict_bytes = br#"{"service":"marbhttp","region":"us-west-2","headers":{"content-type":"application/json","cache-control":"public, max-age=3600"},"status":"healthy","version":"2026.12"}"#.repeat(8);
+    let payload = br#"{"service":"marbhttp","region":"us-west-2","headers":{"content-type":"application/json","cache-control":"public, max-age=3600"},"status":"healthy","version":"2026.12","request_id":42}"#;
+
+    // 1. Raw BrotliSharedDictionary encode/decode + compression ratio improvement + reset reuse.
+    let br_dict = BrotliSharedDictionary::new(&dict_bytes).unwrap();
+    assert_eq!(br_dict.as_bytes(), dict_bytes.as_slice());
+    let plain_br = codec_driver::codec_all(BrotliEncoder::with_level(CompressionLevel::Default), payload).unwrap();
+    let mut br_enc = BrotliEncoder::with_level(CompressionLevel::Default).with_dictionary(br_dict.clone());
+    assert!(br_enc.dictionary().is_some());
+    let dict_br = run_ref(&mut br_enc, payload).unwrap();
+    assert!(dict_br.len() < plain_br.len(), "shared dictionary should shrink brotli output ({} vs {})", dict_br.len(), plain_br.len());
+
+    let mut br_dec = BrotliDecoder::new().with_dictionary(br_dict.clone());
+    assert!(br_dec.dictionary().is_some());
+    for _ in 0..2 {
+        br_dec.reset();
+        // 1-byte streaming decode.
+        let mut out = alloc::vec::Vec::new();
+        let mut scratch = [0u8; 32];
+        for (i, &b) in dict_br.iter().enumerate() {
+            let is_eof = i + 1 == dict_br.len();
+            let mut slice = core::slice::from_ref(&b);
+            loop {
+                let p = br_dec.process(slice, &mut scratch, is_eof).unwrap();
+                slice = &slice[p.consumed..];
+                out.extend_from_slice(&scratch[..p.produced]);
+                if p.finished || (slice.is_empty() && !is_eof) || (p.consumed == 0 && p.produced == 0) {
+                    break;
+                }
+            }
+        }
+        assert_eq!(out, payload);
+    }
+
+    // 2. RFC 9842 dcb (Dictionary-Compressed Brotli).
+    let mut dcb_enc = DcbEncoder::new(br_dict.clone());
+    let dcb_wire = run_ref(&mut dcb_enc, payload).unwrap();
+    assert_eq!(&dcb_wire[..4], &DCB_MAGIC);
+    let dcb_hash = parse_dcb_header(&dcb_wire).unwrap();
+    assert_eq!(dcb_hash, br_dict.sha256());
+
+    let mut dcb_dec = DcbDecoder::new(br_dict.clone());
+    assert_eq!(run_ref(&mut dcb_dec, &dcb_wire).unwrap(), payload);
+    dcb_dec.reset();
+    assert_eq!(run_ref(&mut dcb_dec, &dcb_wire).unwrap(), payload);
+
+    // Wrong dictionary hash must be rejected.
+    let wrong_dict = BrotliSharedDictionary::new(b"different dictionary contents").unwrap();
+    assert_eq!(codec_driver::codec_all(DcbDecoder::new(wrong_dict), &dcb_wire).unwrap_err(), CodecError::InvalidData);
+
+    // 3. RFC 9842 dcz (Dictionary-Compressed Zstandard).
+    let mut dcz_enc = DczEncoder::new(&dict_bytes).unwrap();
+    let dcz_wire = run_ref(&mut dcz_enc, payload).unwrap();
+    assert_eq!(&dcz_wire[..8], &DCZ_MAGIC);
+    let dcz_hash = parse_dcz_header(&dcz_wire).unwrap();
+    assert_eq!(dcz_hash, dcz_enc.dict_sha256());
+
+    let mut dcz_dec = DczDecoder::new(&dict_bytes).unwrap();
+    assert_eq!(run_ref(&mut dcz_dec, &dcz_wire).unwrap(), payload);
+    dcz_dec.reset();
+    assert_eq!(run_ref(&mut dcz_dec, &dcz_wire).unwrap(), payload);
+
+    assert_eq!(codec_driver::codec_all(DczDecoder::new(b"wrong zstd dict").unwrap(), &dcz_wire).unwrap_err(), CodecError::InvalidData);
+}

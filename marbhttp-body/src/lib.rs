@@ -44,8 +44,9 @@ pub use crate::codec::{
 };
 #[cfg(feature = "alloc")]
 pub use crate::codec::{
-    parse_content_encoding, BrotliDecoder, BrotliEncoder, CodecBody, CompressionLevel, ContentEncodingDecoder, ContentEncodingEncoder, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, GzipHeader,
-    GzipHeaderBuilder, ZlibDecoder, ZlibEncoder, ZstdDecoder, ZstdDecoderDictionary, ZstdEncoder, ZstdEncoderDictionary, DEFAULT_MAX_ZSTD_DICT_BYTES,
+    parse_content_encoding, parse_dcb_header, parse_dcz_header, BrotliDecoder, BrotliEncoder, BrotliSharedDictionary, CodecBody, CompressionLevel, ContentEncodingDecoder, ContentEncodingEncoder, DcbDecoder, DcbEncoder,
+    DczDecoder, DczEncoder, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, GzipHeader, GzipHeaderBuilder, ZlibDecoder, ZlibEncoder, ZstdDecoder, ZstdDecoderDictionary, ZstdEncoder, ZstdEncoderDictionary,
+    DCB_MAGIC, DCZ_MAGIC, DEFAULT_MAX_BROTLI_DICT_BYTES, DEFAULT_MAX_ZSTD_DICT_BYTES,
 };
 #[cfg(feature = "std")]
 pub use crate::codec::{CodecReader, CodecWriter};
@@ -73,7 +74,9 @@ pub use crate::multipart::{
     MultipartDecoder, MultipartEncoder, MultipartError, MultipartFieldRules, MultipartPolicy, MultipartPolicyConfig, MultipartRuleMatcher, MultipartRuleSession, MultipartStep, MultipartStreamEncoder,
 };
 #[cfg(feature = "alloc")]
-pub use crate::multipart::{collect_multipart_bounded, collect_multipart_bounded_with_rules, CollectedPart, MultipartBody, MultipartBodyBuilder, MultipartBodyError, MultipartConstraints};
+pub use crate::multipart::{
+    collect_multipart_bounded, collect_multipart_bounded_with_rules, BodyMultipart, BodyMultipartError, BodyMultipartField, CollectedPart, MultipartBody, MultipartBodyBuilder, MultipartBodyError, MultipartConstraints,
+};
 #[cfg(feature = "std")]
 pub use crate::multipart::{MultipartField, MultipartPartWriter, MultipartReadError, MultipartReader, MultipartWriteError, MultipartWriter, RandomBoundaryEncoder};
 pub use crate::ndjson::{NdjsonConfig, NdjsonDecoder, NdjsonEncoder, NdjsonError, NdjsonFormat, NdjsonStep, NdjsonStreamEncoder};
@@ -540,69 +543,23 @@ pub mod encode {
         out.try_extend_from_slice(b"0\r\n\r\n")?;
         Ok(5)
     }
-    type TrailerCheck<'a> = dyn FnMut(usize, usize, &[u8], &[u8], bool) -> Result<(), EE> + 'a;
-    #[inline(never)]
-    fn encode_chunk_end_with_trailers_dyn<'a>(first: (&'a [u8], &'a [u8]), rest: &mut dyn Iterator<Item = (&'a [u8], &'a [u8])>, out: &mut dyn ByteSink, check: &mut TrailerCheck<'_>) -> Result<usize, EE> {
-        let (lo, _) = rest.size_hint();
-        let est = 9usize.saturating_add(first.0.len()).saturating_add(first.1.len()).saturating_add(lo.min(1024).saturating_mul(32)).min(64 * 1024);
-        write_atomic(out, |out| {
-            out.reserve(est);
-            let mut stage = [0u8; 512];
-            stage[..3].copy_from_slice(b"0\r\n");
-            let mut staged = 3usize;
-            let mut total_bytes = 0usize;
-            for (i, (name, value)) in core::iter::once(first).chain(rest).enumerate() {
-                let line_len = validate_outbound_trailer(i + 1, &mut total_bytes, name, value, &mut *check)?;
-                if line_len <= stage.len() - staged {
-                    let nl = name.len();
-                    let dst = &mut stage[staged..staged + line_len];
-                    dst[..nl].copy_from_slice(name);
-                    dst[nl] = b':';
-                    dst[nl + 1] = b' ';
-                    dst[nl + 2..nl + 2 + value.len()].copy_from_slice(value);
-                    dst[line_len - 2] = b'\r';
-                    dst[line_len - 1] = b'\n';
-                    staged += line_len;
-                } else {
-                    if staged > 0 {
-                        out.try_extend_from_slice(&stage[..staged])?;
-                        staged = 0;
-                    }
-                    if line_len <= stage.len() {
-                        let nl = name.len();
-                        let dst = &mut stage[..line_len];
-                        dst[..nl].copy_from_slice(name);
-                        dst[nl] = b':';
-                        dst[nl + 1] = b' ';
-                        dst[nl + 2..nl + 2 + value.len()].copy_from_slice(value);
-                        dst[line_len - 2] = b'\r';
-                        dst[line_len - 1] = b'\n';
-                        staged = line_len;
-                    } else if let Some(dst) = out.try_claim_slice(line_len) {
-                        let nl = name.len();
-                        dst[..nl].copy_from_slice(name);
-                        dst[nl + 2..nl + 2 + value.len()].copy_from_slice(value);
-                        (dst[nl], dst[nl + 1], dst[line_len - 2], dst[line_len - 1]) = (b':', b' ', b'\r', b'\n');
-                    } else {
-                        out.reserve(line_len.saturating_add(2));
-                        for s in [name, b": ".as_slice(), value, b"\r\n".as_slice()] {
-                            out.try_extend_from_slice(s)?;
-                        }
-                    }
-                }
-            }
-            if staged + 2 <= stage.len() {
-                stage[staged] = b'\r';
-                stage[staged + 1] = b'\n';
-                out.try_extend_from_slice(&stage[..staged + 2])?;
-            } else {
-                if staged > 0 {
-                    out.try_extend_from_slice(&stage[..staged])?;
-                }
-                out.try_extend_from_slice(b"\r\n")?;
-            }
-            Ok(())
-        })
+    #[inline]
+    fn write_trailer_line_to<S: ByteSink + ?Sized>(out: &mut S, name: &[u8], value: &[u8], line_len: usize) -> Result<(), EE> {
+        if let Some(dst) = out.try_claim_slice(line_len) {
+            let nl = name.len();
+            dst[..nl].copy_from_slice(name);
+            dst[nl] = b':';
+            dst[nl + 1] = b' ';
+            dst[nl + 2..nl + 2 + value.len()].copy_from_slice(value);
+            dst[line_len - 2] = b'\r';
+            dst[line_len - 1] = b'\n';
+            return Ok(());
+        }
+        out.try_extend_from_slice(name)?;
+        out.try_extend_from_slice(b": ")?;
+        out.try_extend_from_slice(value)?;
+        out.try_extend_from_slice(b"\r\n")?;
+        Ok(())
     }
     #[doc(hidden)]
     #[inline]
@@ -611,7 +568,29 @@ pub mod encode {
     ) -> Result<usize, EE> {
         let mut iter = trailers.into_iter();
         let Some(first) = iter.next() else { return encode_chunk_end(out) };
-        encode_chunk_end_with_trailers_dyn(first, &mut iter, &mut as_dyn_sink(out), &mut check)
+        let (lo, _) = iter.size_hint();
+        let est = 9usize.saturating_add(first.0.len()).saturating_add(first.1.len()).saturating_add(lo.min(1024).saturating_mul(32)).min(64 * 1024);
+        let start = out.len();
+        out.reserve(est);
+        let res = (|| -> Result<(), EE> {
+            out.try_extend_from_slice(b"0\r\n")?;
+            let mut total_bytes = 0usize;
+            let line_len = validate_outbound_trailer(1, &mut total_bytes, first.0, first.1, &mut check)?;
+            write_trailer_line_to(out, first.0, first.1, line_len)?;
+            for (idx, (name, value)) in iter.enumerate() {
+                let line_len = validate_outbound_trailer(idx + 2, &mut total_bytes, name, value, &mut check)?;
+                write_trailer_line_to(out, name, value, line_len)?;
+            }
+            out.try_extend_from_slice(b"\r\n")?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => Ok(out.len() - start),
+            Err(e) => {
+                out.truncate(start);
+                Err(e)
+            }
+        }
     }
     #[doc = "Writes the terminating chunk (`0\\r\\n`), validated RFC 9110 trailer lines, and final `\\r\\n` into `out`."]
     #[inline]
@@ -670,10 +649,31 @@ pub mod encode {
         #[doc = "Writes as many remaining bytes as fit into `dst`, advancing the cursor, and returns bytes written."]
         #[inline]
         pub fn write_to(&mut self, dst: &mut [u8]) -> usize {
-            self.write_partial(&mut SliceSink::new(dst))
+            let mut written = 0usize;
+            for p in &mut self.parts {
+                if p.is_empty() {
+                    continue;
+                }
+                let avail = dst.len() - written;
+                if avail == 0 {
+                    break;
+                }
+                let n = p.len().min(avail);
+                dst[written..written + n].copy_from_slice(&p[..n]);
+                written += n;
+                *p = &p[n..];
+                if n < avail {
+                    continue;
+                }
+                if !p.is_empty() {
+                    break;
+                }
+            }
+            written
         }
-        #[inline(never)]
-        fn write_partial_dyn(&mut self, out: &mut dyn ByteSink) -> usize {
+        #[doc = "Writes as many remaining bytes as fit into `out` without failing on small sinks, advancing the cursor."]
+        #[inline]
+        pub fn write_partial<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> usize {
             let mut written = 0usize;
             for p in &mut self.parts {
                 if p.is_empty() {
@@ -683,18 +683,19 @@ pub mod encode {
                     continue;
                 }
                 let mut pushed = 0usize;
-                while pushed < p.len() && out.try_push(p[pushed]).is_ok() {
-                    pushed += 1;
+                if p.len() > 1 {
+                    let mut step = 1usize << (usize::BITS - 1 - (p.len() - 1).leading_zeros());
+                    while step > 0 {
+                        if pushed + step < p.len() && out.try_extend_from_slice(&p[pushed..pushed + step]).is_ok() {
+                            pushed += step;
+                        }
+                        step >>= 1;
+                    }
                 }
                 *p = &p[pushed..];
                 return written + pushed;
             }
             written
-        }
-        #[doc = "Writes as many remaining bytes as fit into `out` without failing on small sinks, advancing the cursor."]
-        #[inline(always)]
-        pub fn write_partial<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> usize {
-            self.write_partial_dyn(&mut as_dyn_sink(out))
         }
     }
     const RT_FINISHED: u8 = 1;
@@ -775,11 +776,12 @@ pub mod encode {
             }
             Ok(Some(f))
         }
-        #[inline(never)]
-        fn step_dyn(&mut self, out: &mut dyn ByteSink) -> Result<usize, EE> {
+        #[doc = "Streams validated trailer bytes incrementally into `out` without failing on small sinks."]
+        #[inline]
+        pub fn step<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, EE> {
             let mut total = 0usize;
             while self.load_next()? {
-                let n = self.current.write_partial_dyn(out);
+                let n = self.current.write_partial(out);
                 (total, self.wire_written) = (total + n, self.wire_written.saturating_add(n as u64));
                 if !self.current.is_empty() {
                     return Ok(total);
@@ -789,11 +791,6 @@ pub mod encode {
                 }
             }
             Ok(total)
-        }
-        #[doc = "Streams validated trailer bytes incrementally into `out` without failing on small sinks."]
-        #[inline(always)]
-        pub fn step<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, EE> {
-            self.step_dyn(&mut as_dyn_sink(out))
         }
         #[doc = "Streams validated trailer bytes incrementally into `dst`, returning bytes written."]
         #[inline]
@@ -1554,7 +1551,7 @@ pub trait BodyPolicy: Copy {
     }
 }
 #[inline(always)]
-fn mask32(c: &[u8; 32], f: impl Fn(u8) -> bool) -> u32 {
+pub(crate) fn mask32(c: &[u8; 32], f: impl Fn(u8) -> bool) -> u32 {
     let mut flags = [0u8; 32];
     let mut i = 0;
     while i < 32 {
@@ -4013,6 +4010,30 @@ impl<P: BodyPolicy> BodyDecoder<P> {
             } else {
                 DrainStep::Incomplete { consumed: take }
             });
+        }
+        if self.core.state == PS::Data && pos < limit {
+            let take = self.core.remaining.min((limit - pos) as u64) as usize;
+            let next_read = self.core.read.saturating_add(take as u64);
+            let next_total = self.core.total.saturating_add(take as u64);
+            if overhead_exceeded(next_read, next_total) {
+                return Err(self.core.latch_if_needed::<P>(P::Error::from(BE::OverheadTooLarge)));
+            }
+            pos += take;
+            self.core.remaining -= take as u64;
+            self.core.read = next_read;
+            self.core.total = next_total;
+            if self.core.remaining == 0 {
+                self.core.state = PS::DataCrlf;
+            }
+        }
+        if self.core.state == PS::DataCrlf && limit - pos >= 2 && starts_with_crlf(&buf[pos..limit]) {
+            let next_read = self.core.read.saturating_add(2);
+            if overhead_exceeded(next_read, self.core.total) {
+                return Err(self.core.latch_if_needed::<P>(P::Error::from(BE::OverheadTooLarge)));
+            }
+            pos += 2;
+            self.core.read = next_read;
+            self.core.state = PS::Size;
         }
         if self.core.state == PS::Size {
             let (mb, me, _) = self.config.limits();

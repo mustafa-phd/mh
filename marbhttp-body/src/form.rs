@@ -70,19 +70,30 @@ impl From<SinkOverflow> for FE {
 }
 #[inline]
 fn scan_form_unquoted_run<const IS_NAME: bool, const TRACK_ASCII: bool>(s: &[u8]) -> (usize, bool) {
-    let (mut i, mut non_ascii) = (0usize, false);
+    const HI128: u128 = 0x8080_8080_8080_8080_8080_8080_8080_8080;
+    let (mut i, mut hi_acc) = (0usize, 0u128);
     let (c16, _) = s.as_chunks::<16>();
     for c in c16 {
         let m = crate::mask16(c, |b| (b == 0) | (b == b'&') | (b == b'+') | (b == b'%') | (IS_NAME && b == b'='));
         if m != 0 {
             let j = m.trailing_zeros() as usize;
-            if TRACK_ASCII && !non_ascii {
-                non_ascii = c[..j].iter().any(|&b| b >= 0x80);
-            }
+            let non_ascii = if TRACK_ASCII {
+                if (hi_acc & HI128) != 0 {
+                    true
+                } else {
+                    let mut t = 0u8;
+                    for &b in &c[..j] {
+                        t |= b;
+                    }
+                    (t & 0x80) != 0
+                }
+            } else {
+                false
+            };
             return (i + j, non_ascii);
         }
-        if TRACK_ASCII && !non_ascii {
-            non_ascii = crate::mask16(c, |b| b >= 0x80) != 0;
+        if TRACK_ASCII {
+            hi_acc |= u128::from_le_bytes(*c);
         }
         i += 16;
     }
@@ -97,7 +108,7 @@ fn scan_form_unquoted_run<const IS_NAME: bool, const TRACK_ASCII: bool>(s: &[u8]
         }
         i += 1;
     }
-    (i, TRACK_ASCII && (non_ascii || (hi_tail & 0x80) != 0))
+    (i, TRACK_ASCII && (((hi_acc & HI128) != 0) || (hi_tail & 0x80) != 0))
 }
 #[inline(always)]
 fn find_form_esc(s: &[u8]) -> usize {
@@ -600,7 +611,7 @@ fn find_form_unsafe(s: &[u8]) -> usize {
     i
 }
 #[inline]
-fn encode_component_inner<const CHECK: bool>(raw: &[u8], first: usize, reject_nul: bool, require_utf8: bool, other_for_nul: &[u8], out: &mut dyn ByteSink) -> Result<(), FE> {
+fn encode_component_inner<const CHECK: bool, S: ByteSink + ?Sized>(raw: &[u8], first: usize, reject_nul: bool, require_utf8: bool, other_for_nul: &[u8], out: &mut S) -> Result<(), FE> {
     if first == raw.len() {
         return out.try_extend_from_slice(raw).map_err(FE::from);
     }
@@ -758,8 +769,8 @@ impl<P: FormEncodePolicy> FormEncoder<P> {
         }
         FE::SinkOverflow
     }
-    #[inline(never)]
-    fn field_inner_dyn<const CHECK: bool>(&mut self, name: &[u8], value: &[u8], cfg: Option<&FormConfig>, out: &mut dyn ByteSink) -> Result<usize, FE> {
+    #[inline]
+    fn field_inner<const CHECK: bool, S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], cfg: Option<&FormConfig>, out: &mut S) -> Result<usize, FE> {
         let (need_amp, base) = (self.fields_written > 0, usize::from(self.fields_written > 0) + 1);
         let rem_budget = if CHECK && let Some(cfg) = cfg {
             bail_if!(self.fields_written >= cfg.max_fields, FE::TooManyFields);
@@ -773,6 +784,17 @@ impl<P: FormEncodePolicy> FormEncoder<P> {
         if nf == name.len() && vf == value.len() {
             let total = base.checked_add(name.len()).and_then(|n| n.checked_add(value.len())).ok_or(FE::SinkOverflow)?;
             bail_if!(CHECK && (total as u64) > rem_budget, FE::TotalBytesTooLarge);
+            if out.is_unbounded() {
+                out.reserve(total);
+                if need_amp {
+                    out.try_push(b'&')?;
+                }
+                out.try_extend_from_slice(name)?;
+                out.try_push(b'=')?;
+                out.try_extend_from_slice(value)?;
+                (self.fields_written, self.wire_written) = (self.fields_written + 1, self.wire_written.saturating_add(total as u64));
+                return Ok(total);
+            }
             if !out.claim_is_zero_fill()
                 && let Some(dst) = out.try_claim_slice(total)
             {
@@ -804,9 +826,9 @@ impl<P: FormEncodePolicy> FormEncoder<P> {
             if need_amp {
                 out.try_push(b'&')?;
             }
-            encode_component_inner::<CHECK>(name, nf, reject_nul, require_utf8, value, out)?;
+            encode_component_inner::<CHECK, _>(name, nf, reject_nul, require_utf8, value, out)?;
             out.try_push(b'=')?;
-            encode_component_inner::<CHECK>(value, vf, reject_nul, require_utf8, b"", out)?;
+            encode_component_inner::<CHECK, _>(value, vf, reject_nul, require_utf8, b"", out)?;
             bail_if!(CHECK && ((out.len() - start) as u64) > rem_budget, FE::TotalBytesTooLarge);
             Ok(())
         })
@@ -824,12 +846,11 @@ impl<P: FormEncodePolicy> FormEncoder<P> {
         Ok(n)
     }
     #[doc = "Encodes one `(name, value)` pair atomically into `out` per WHATWG URL Standard §5.2, enforcing any configured policy and returning wire bytes written."]
-    #[inline(always)]
+    #[inline]
     pub fn field<S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], out: &mut S) -> Result<usize, FE> {
-        let sink = &mut marbhttp_header_secure::binary_http::as_dyn_sink(out);
         match self.policy.limits() {
-            Some(cfg) => self.field_inner_dyn::<true>(name, value, Some(&cfg), sink),
-            None => self.field_inner_dyn::<false>(name, value, None, sink),
+            Some(cfg) => self.field_inner::<true, _>(name, value, Some(&cfg), out),
+            None => self.field_inner::<false, _>(name, value, None, out),
         }
     }
 }

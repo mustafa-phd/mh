@@ -22,7 +22,7 @@ use alloc::vec::Vec;
 
 use marbhttp_header_secure::{
     base64,
-    digest::{encode_digests, DigestEntry, DigestError, WantContentDigest, WantReprDigest},
+    digest::{DigestError, WantContentDigest, WantReprDigest},
     ByteSink, SliceSink,
 };
 
@@ -185,6 +185,46 @@ const SHA512_K: [u64; 80] = [
     0x6c44_198c_4a47_5817,
 ];
 
+#[inline]
+fn update_blocks<const B: usize>(block: &mut [u8; B], block_len: &mut usize, mut data: &[u8], mut compress: impl FnMut(&[u8; B])) {
+    if *block_len > 0 {
+        let need = B - *block_len;
+        if data.len() < need {
+            block[*block_len..*block_len + data.len()].copy_from_slice(data);
+            *block_len += data.len();
+            return;
+        }
+        block[*block_len..B].copy_from_slice(&data[..need]);
+        compress(block);
+        *block_len = 0;
+        data = &data[need..];
+    }
+
+    let (chunks, rem) = data.as_chunks::<B>();
+    for chunk in chunks {
+        compress(chunk);
+    }
+    if !rem.is_empty() {
+        block[..rem.len()].copy_from_slice(rem);
+        *block_len = rem.len();
+    }
+}
+
+#[inline]
+fn finalize_blocks<const B: usize, const PAD_LIMIT: usize>(block: &mut [u8; B], block_len: &mut usize, len_be: &[u8], mut compress: impl FnMut(&[u8; B])) {
+    block[*block_len] = 0x80;
+    *block_len += 1;
+
+    if *block_len > PAD_LIMIT {
+        block[*block_len..B].fill(0);
+        compress(block);
+        *block_len = 0;
+    }
+    block[*block_len..PAD_LIMIT].fill(0);
+    block[PAD_LIMIT..B].copy_from_slice(len_be);
+    compress(block);
+}
+
 /// Pure-safe, `no_std` FIPS 180-4 SHA-256 streaming hasher.
 #[derive(Clone, Debug)]
 pub struct Sha256 {
@@ -242,22 +282,28 @@ impl Sha256 {
         }
 
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K[i]).wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
+        macro_rules! round256 {
+            ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $idx:expr) => {{
+                let s1 = $e.rotate_right(6) ^ $e.rotate_right(11) ^ $e.rotate_right(25);
+                let ch = ($e & $f) ^ ((!$e) & $g);
+                let t1 = $h.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K[$idx]).wrapping_add(w[$idx]);
+                let s0 = $a.rotate_right(2) ^ $a.rotate_right(13) ^ $a.rotate_right(22);
+                let maj = ($a & $b) ^ ($a & $c) ^ ($b & $c);
+                $d = $d.wrapping_add(t1);
+                $h = t1.wrapping_add(s0).wrapping_add(maj);
+            }};
+        }
+        let mut i = 0usize;
+        while i < 64 {
+            round256!(a, b, c, d, e, f, g, h, i);
+            round256!(h, a, b, c, d, e, f, g, i + 1);
+            round256!(g, h, a, b, c, d, e, f, i + 2);
+            round256!(f, g, h, a, b, c, d, e, i + 3);
+            round256!(e, f, g, h, a, b, c, d, i + 4);
+            round256!(d, e, f, g, h, a, b, c, i + 5);
+            round256!(c, d, e, f, g, h, a, b, i + 6);
+            round256!(b, c, d, e, f, g, h, a, i + 7);
+            i += 8;
         }
 
         state[0] = state[0].wrapping_add(a);
@@ -271,33 +317,13 @@ impl Sha256 {
     }
 
     /// Feeds `data` into the SHA-256 hasher.
-    pub fn update(&mut self, mut data: &[u8]) {
+    pub fn update(&mut self, data: &[u8]) {
         if data.is_empty() {
             return;
         }
         self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
-
-        if self.block_len > 0 {
-            let need = 64 - self.block_len;
-            if data.len() < need {
-                self.block[self.block_len..self.block_len + data.len()].copy_from_slice(data);
-                self.block_len += data.len();
-                return;
-            }
-            self.block[self.block_len..64].copy_from_slice(&data[..need]);
-            Self::compress(&mut self.state, &self.block);
-            self.block_len = 0;
-            data = &data[need..];
-        }
-
-        let (chunks, rem) = data.as_chunks::<64>();
-        for chunk in chunks {
-            Self::compress(&mut self.state, chunk);
-        }
-        if !rem.is_empty() {
-            self.block[..rem.len()].copy_from_slice(rem);
-            self.block_len = rem.len();
-        }
+        let state = &mut self.state;
+        update_blocks::<64>(&mut self.block, &mut self.block_len, data, |blk| Self::compress(state, blk));
     }
 
     /// Finalizes the SHA-256 computation and returns the 32-byte digest.
@@ -308,18 +334,9 @@ impl Sha256 {
 
     /// Finalizes the SHA-256 computation, returns the 32-byte digest, and resets the hasher for reuse.
     pub fn finalize_reset(&mut self) -> [u8; 32] {
-        let total_bits = self.total_bytes.wrapping_mul(8);
-        self.block[self.block_len] = 0x80;
-        self.block_len += 1;
-
-        if self.block_len > 56 {
-            self.block[self.block_len..64].fill(0);
-            Self::compress(&mut self.state, &self.block);
-            self.block_len = 0;
-        }
-        self.block[self.block_len..56].fill(0);
-        self.block[56..64].copy_from_slice(&total_bits.to_be_bytes());
-        Self::compress(&mut self.state, &self.block);
+        let len_be = self.total_bytes.wrapping_mul(8).to_be_bytes();
+        let state = &mut self.state;
+        finalize_blocks::<64, 56>(&mut self.block, &mut self.block_len, &len_be, |blk| Self::compress(state, blk));
 
         let mut out = [0u8; 32];
         for (dst, &word) in out.as_chunks_mut::<4>().0.iter_mut().zip(&self.state) {
@@ -387,22 +404,28 @@ impl Sha512 {
         }
 
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-        for i in 0..80 {
-            let s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA512_K[i]).wrapping_add(w[i]);
-            let s0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
+        macro_rules! round512 {
+            ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $idx:expr) => {{
+                let s1 = $e.rotate_right(14) ^ $e.rotate_right(18) ^ $e.rotate_right(41);
+                let ch = ($e & $f) ^ ((!$e) & $g);
+                let t1 = $h.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA512_K[$idx]).wrapping_add(w[$idx]);
+                let s0 = $a.rotate_right(28) ^ $a.rotate_right(34) ^ $a.rotate_right(39);
+                let maj = ($a & $b) ^ ($a & $c) ^ ($b & $c);
+                $d = $d.wrapping_add(t1);
+                $h = t1.wrapping_add(s0).wrapping_add(maj);
+            }};
+        }
+        let mut i = 0usize;
+        while i < 80 {
+            round512!(a, b, c, d, e, f, g, h, i);
+            round512!(h, a, b, c, d, e, f, g, i + 1);
+            round512!(g, h, a, b, c, d, e, f, i + 2);
+            round512!(f, g, h, a, b, c, d, e, i + 3);
+            round512!(e, f, g, h, a, b, c, d, i + 4);
+            round512!(d, e, f, g, h, a, b, c, i + 5);
+            round512!(c, d, e, f, g, h, a, b, i + 6);
+            round512!(b, c, d, e, f, g, h, a, i + 7);
+            i += 8;
         }
 
         state[0] = state[0].wrapping_add(a);
@@ -416,33 +439,13 @@ impl Sha512 {
     }
 
     /// Feeds `data` into the SHA-512 hasher.
-    pub fn update(&mut self, mut data: &[u8]) {
+    pub fn update(&mut self, data: &[u8]) {
         if data.is_empty() {
             return;
         }
         self.total_bytes = self.total_bytes.wrapping_add(data.len() as u128);
-
-        if self.block_len > 0 {
-            let need = 128 - self.block_len;
-            if data.len() < need {
-                self.block[self.block_len..self.block_len + data.len()].copy_from_slice(data);
-                self.block_len += data.len();
-                return;
-            }
-            self.block[self.block_len..128].copy_from_slice(&data[..need]);
-            Self::compress(&mut self.state, &self.block);
-            self.block_len = 0;
-            data = &data[need..];
-        }
-
-        let (chunks, rem) = data.as_chunks::<128>();
-        for chunk in chunks {
-            Self::compress(&mut self.state, chunk);
-        }
-        if !rem.is_empty() {
-            self.block[..rem.len()].copy_from_slice(rem);
-            self.block_len = rem.len();
-        }
+        let state = &mut self.state;
+        update_blocks::<128>(&mut self.block, &mut self.block_len, data, |blk| Self::compress(state, blk));
     }
 
     /// Finalizes the SHA-512 computation and returns the 64-byte digest.
@@ -453,18 +456,9 @@ impl Sha512 {
 
     /// Finalizes the SHA-512 computation, returns the 64-byte digest, and resets the hasher for reuse.
     pub fn finalize_reset(&mut self) -> [u8; 64] {
-        let total_bits = self.total_bytes.wrapping_mul(8);
-        self.block[self.block_len] = 0x80;
-        self.block_len += 1;
-
-        if self.block_len > 112 {
-            self.block[self.block_len..128].fill(0);
-            Self::compress(&mut self.state, &self.block);
-            self.block_len = 0;
-        }
-        self.block[self.block_len..112].fill(0);
-        self.block[112..128].copy_from_slice(&total_bits.to_be_bytes());
-        Self::compress(&mut self.state, &self.block);
+        let len_be = self.total_bytes.wrapping_mul(8).to_be_bytes();
+        let state = &mut self.state;
+        finalize_blocks::<128, 112>(&mut self.block, &mut self.block_len, &len_be, |blk| Self::compress(state, blk));
 
         let mut out = [0u8; 64];
         for (dst, &word) in out.as_chunks_mut::<8>().0.iter_mut().zip(&self.state) {
@@ -648,9 +642,21 @@ impl DigestHeaderKind {
     }
 }
 
-fn negotiate_from_weights(w256: Option<u8>, w512: Option<u8>) -> Option<DigestAlgorithm> {
-    let p256 = w256.unwrap_or(0);
-    let p512 = w512.unwrap_or(0);
+#[inline]
+fn scan_want_weights<'a>(iter: impl Iterator<Item = marbhttp_header_secure::digest::DigestPreference<'a>>) -> (u8, u8) {
+    let (mut p256, mut p512) = (0u8, 0u8);
+    for pref in iter {
+        if pref.algorithm == b"sha-256" {
+            p256 = pref.weight;
+        } else if pref.algorithm == b"sha-512" {
+            p512 = pref.weight;
+        }
+    }
+    (p256, p512)
+}
+
+#[inline(always)]
+fn negotiate_from_weights(p256: u8, p512: u8) -> Option<DigestAlgorithm> {
     if p256 == 0 && p512 == 0 {
         None
     } else if p512 > p256 {
@@ -660,8 +666,9 @@ fn negotiate_from_weights(w256: Option<u8>, w512: Option<u8>) -> Option<DigestAl
     }
 }
 
-fn negotiate_all_from_weights(w256: Option<u8>, w512: Option<u8>) -> DigestAlgorithms {
-    DigestAlgorithms::none().with_sha256(w256.unwrap_or(0) > 0).with_sha512(w512.unwrap_or(0) > 0)
+#[inline(always)]
+fn negotiate_all_from_weights(p256: u8, p512: u8) -> DigestAlgorithms {
+    DigestAlgorithms::none().with_sha256(p256 > 0).with_sha512(p512 > 0)
 }
 
 /// Selects the highest-preference supported algorithm (`sha-256` or `sha-512`) from a parsed `Want-Content-Digest` header.
@@ -669,7 +676,8 @@ fn negotiate_all_from_weights(w256: Option<u8>, w512: Option<u8>) -> DigestAlgor
 /// Entries with preference weight `0` are excluded per RFC 9530 §4; ties prefer `sha-256`.
 #[inline]
 pub fn negotiate_want_content_digest(want: &WantContentDigest<'_>) -> Option<DigestAlgorithm> {
-    negotiate_from_weights(want.get(b"sha-256"), want.get(b"sha-512"))
+    let (p256, p512) = scan_want_weights(want.iter());
+    negotiate_from_weights(p256, p512)
 }
 
 /// Selects the highest-preference supported algorithm (`sha-256` or `sha-512`) from a parsed `Want-Repr-Digest` header.
@@ -677,19 +685,22 @@ pub fn negotiate_want_content_digest(want: &WantContentDigest<'_>) -> Option<Dig
 /// Entries with preference weight `0` are excluded per RFC 9530 §4; ties prefer `sha-256`.
 #[inline]
 pub fn negotiate_want_repr_digest(want: &WantReprDigest<'_>) -> Option<DigestAlgorithm> {
-    negotiate_from_weights(want.get(b"sha-256"), want.get(b"sha-512"))
+    let (p256, p512) = scan_want_weights(want.iter());
+    negotiate_from_weights(p256, p512)
 }
 
 /// Returns all supported algorithms (`sha-256` and/or `sha-512`) requested with non-zero weight in `Want-Content-Digest`.
 #[inline]
 pub fn negotiate_want_content_digests(want: &WantContentDigest<'_>) -> DigestAlgorithms {
-    negotiate_all_from_weights(want.get(b"sha-256"), want.get(b"sha-512"))
+    let (p256, p512) = scan_want_weights(want.iter());
+    negotiate_all_from_weights(p256, p512)
 }
 
 /// Returns all supported algorithms (`sha-256` and/or `sha-512`) requested with non-zero weight in `Want-Repr-Digest`.
 #[inline]
 pub fn negotiate_want_repr_digests(want: &WantReprDigest<'_>) -> DigestAlgorithms {
-    negotiate_all_from_weights(want.get(b"sha-256"), want.get(b"sha-512"))
+    let (p256, p512) = scan_want_weights(want.iter());
+    negotiate_all_from_weights(p256, p512)
 }
 
 /// Constant-time encodes a raw 32-byte SHA-256 digest into 44 padded standard Base64 bytes.
@@ -708,18 +719,38 @@ pub fn encode_sha512_base64(digest: &[u8; 64]) -> [u8; 88] {
     out
 }
 
+#[inline(always)]
+fn write_sha256_sfv_into(digest: &[u8; 32], dst: &mut [u8]) -> usize {
+    dst[..9].copy_from_slice(b"sha-256=:");
+    let _ = base64::encode_standard(digest, &mut dst[9..53]);
+    dst[53] = b':';
+    54
+}
+
+#[inline(always)]
+fn write_sha512_sfv_into(digest: &[u8; 64], dst: &mut [u8]) -> usize {
+    dst[..9].copy_from_slice(b"sha-512=:");
+    let _ = base64::encode_standard(digest, &mut dst[9..97]);
+    dst[97] = b':';
+    98
+}
+
 /// Formats a single SHA-256 digest as an RFC 9530 SFV dictionary (`sha-256=:...:`) into `out`.
 #[inline]
 pub fn encode_digest_sha256<S: ByteSink + ?Sized>(digest: &[u8; 32], out: &mut S) -> Result<usize, DigestError> {
-    let b64 = encode_sha256_base64(digest);
-    encode_digests(&[DigestEntry { algorithm: b"sha-256", value: &b64 }], out)
+    let mut buf = [0u8; 54];
+    write_sha256_sfv_into(digest, &mut buf);
+    out.try_extend_from_slice(&buf)?;
+    Ok(54)
 }
 
 /// Formats a single SHA-512 digest as an RFC 9530 SFV dictionary (`sha-512=:...:`) into `out`.
 #[inline]
 pub fn encode_digest_sha512<S: ByteSink + ?Sized>(digest: &[u8; 64], out: &mut S) -> Result<usize, DigestError> {
-    let b64 = encode_sha512_base64(digest);
-    encode_digests(&[DigestEntry { algorithm: b"sha-512", value: &b64 }], out)
+    let mut buf = [0u8; 98];
+    write_sha512_sfv_into(digest, &mut buf);
+    out.try_extend_from_slice(&buf)?;
+    Ok(98)
 }
 
 /// Finalized digest bytes produced by [`BodyDigestHasher`].
@@ -753,19 +784,24 @@ impl ComputedDigests {
 
     /// Encodes all computed digests as an RFC 9530 SFV dictionary into `out`.
     pub fn encode_sfv<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, DigestError> {
-        let b256 = self.sha256.as_ref().map(encode_sha256_base64);
-        let b512 = self.sha512.as_ref().map(encode_sha512_base64);
-        let mut entries = [DigestEntry { algorithm: b"", value: b"" }; 2];
-        let mut count = 0usize;
-        if let Some(ref b) = b256 {
-            entries[count] = DigestEntry { algorithm: b"sha-256", value: b };
-            count += 1;
+        let mut buf = [0u8; Self::MAX_SFV_LEN];
+        let mut pos = 0usize;
+        if let Some(ref d256) = self.sha256 {
+            pos += write_sha256_sfv_into(d256, &mut buf[pos..]);
         }
-        if let Some(ref b) = b512 {
-            entries[count] = DigestEntry { algorithm: b"sha-512", value: b };
-            count += 1;
+        if let Some(ref d512) = self.sha512 {
+            if pos > 0 {
+                buf[pos] = b',';
+                buf[pos + 1] = b' ';
+                pos += 2;
+            }
+            pos += write_sha512_sfv_into(d512, &mut buf[pos..]);
         }
-        encode_digests(&entries[..count], out)
+        if pos == 0 {
+            return Err(DigestError::Empty);
+        }
+        out.try_extend_from_slice(&buf[..pos])?;
+        Ok(pos)
     }
 
     /// Formats all computed digests as an RFC 9530 SFV dictionary into `buf`, returning bytes written.
@@ -801,15 +837,15 @@ impl ComputedDigests {
 #[derive(Clone, Debug)]
 pub struct BodyDigestHasher {
     algorithms: DigestAlgorithms,
-    sha256: Sha256,
-    sha512: Sha512,
+    sha256: Option<Sha256>,
+    sha512: Option<Sha512>,
 }
 
 impl BodyDigestHasher {
     /// Creates a new multi-algorithm streaming body hasher for `algorithms`.
     #[inline(always)]
     pub const fn new(algorithms: DigestAlgorithms) -> Self {
-        Self { algorithms, sha256: Sha256::new(), sha512: Sha512::new() }
+        Self { algorithms, sha256: if algorithms.contains(DigestAlgorithm::Sha256) { Some(Sha256::new()) } else { None }, sha512: if algorithms.contains(DigestAlgorithm::Sha512) { Some(Sha512::new()) } else { None } }
     }
 
     /// Creates a SHA-256-only streaming body hasher.
@@ -833,28 +869,29 @@ impl BodyDigestHasher {
     /// Feeds `data` into every enabled hasher in a single pass.
     #[inline]
     pub fn update(&mut self, data: &[u8]) {
-        if self.algorithms.contains(DigestAlgorithm::Sha256) {
-            self.sha256.update(data);
+        if let Some(ref mut h) = self.sha256 {
+            h.update(data);
         }
-        if self.algorithms.contains(DigestAlgorithm::Sha512) {
-            self.sha512.update(data);
+        if let Some(ref mut h) = self.sha512 {
+            h.update(data);
         }
     }
 
     /// Resets all enabled hashers while keeping the configured algorithm set.
     #[inline]
     pub fn reset(&mut self) {
-        self.sha256.reset();
-        self.sha512.reset();
+        if let Some(ref mut h) = self.sha256 {
+            h.reset();
+        }
+        if let Some(ref mut h) = self.sha512 {
+            h.reset();
+        }
     }
 
     /// Finalizes all enabled hashers and returns [`ComputedDigests`].
     #[inline]
     pub fn finalize(self) -> ComputedDigests {
-        ComputedDigests {
-            sha256: if self.algorithms.contains(DigestAlgorithm::Sha256) { Some(self.sha256.finalize()) } else { None },
-            sha512: if self.algorithms.contains(DigestAlgorithm::Sha512) { Some(self.sha512.finalize()) } else { None },
-        }
+        ComputedDigests { sha256: self.sha256.map(Sha256::finalize), sha512: self.sha512.map(Sha512::finalize) }
     }
 }
 

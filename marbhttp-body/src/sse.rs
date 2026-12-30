@@ -359,9 +359,8 @@ impl<'a> SseEvent<'a> {
         (self.comment = Some(comment), self).1
     }
 }
-#[cold]
-#[inline(never)]
-fn write_retry_line_fallback(millis: u64, n: usize, out: &mut dyn ByteSink) -> Result<(), SE> {
+#[inline]
+fn write_retry_line<S: ByteSink + ?Sized>(millis: u64, n: usize, out: &mut S) -> Result<(), SE> {
     let mut tmp = [0u8; 28];
     tmp[..7].copy_from_slice(b"retry: ");
     let _ = marbhttp_header_secure::_swar::write_u64_slice(millis, &mut tmp[7..7 + n]);
@@ -370,8 +369,15 @@ fn write_retry_line_fallback(millis: u64, n: usize, out: &mut dyn ByteSink) -> R
     Ok(())
 }
 #[inline(always)]
-fn write_prefixed_line(prefix: &[u8], val: &[u8], out: &mut dyn ByteSink) -> Result<(), SE> {
+fn write_prefixed_line<S: ByteSink + ?Sized>(prefix: &[u8], val: &[u8], out: &mut S) -> Result<(), SE> {
     let total = prefix.len().checked_add(val.len()).and_then(|n| n.checked_add(1)).ok_or(SE::SinkOverflow)?;
+    if out.is_unbounded() {
+        out.reserve(total);
+        out.try_extend_from_slice(prefix)?;
+        out.try_extend_from_slice(val)?;
+        out.try_push(b'\n')?;
+        return Ok(());
+    }
     if !out.claim_is_zero_fill()
         && let Some(dst) = out.try_claim_slice(total)
     {
@@ -454,10 +460,19 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
             (*ef, *eb) = (*ef + 1, *eb + line_len);
         }
     }
-    #[inline(never)]
-    fn write_single_dyn(&mut self, prefix: &[u8], val: &[u8], out: &mut dyn ByteSink) -> Result<usize, SE> {
+    #[inline]
+    fn write_single<S: ByteSink + ?Sized>(&mut self, prefix: &[u8], val: &[u8], out: &mut S) -> Result<usize, SE> {
         bail_if!(has_cr_lf_or_nul(val), SE::InvalidField);
-        let n = write_atomic(out, |out| write_prefixed_line(prefix, val, out))?;
+        let n = if out.is_unbounded() {
+            let total = prefix.len().checked_add(val.len()).and_then(|n| n.checked_add(1)).ok_or(SE::SinkOverflow)?;
+            out.reserve(total);
+            out.try_extend_from_slice(prefix)?;
+            out.try_extend_from_slice(val)?;
+            out.try_push(b'\n')?;
+            total
+        } else {
+            write_atomic(out, |out| write_prefixed_line(prefix, val, out))?
+        };
         Ok(self.record(n))
     }
     #[inline(always)]
@@ -472,7 +487,9 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
         Ok(())
     }
     #[inline]
-    fn write_data_raw<const CHECK: bool>(wire_written: u64, data: &[u8], mut eol: Option<usize>, cfg: Option<&SseConfig>, counters: (&mut usize, &mut usize, &mut usize), out: &mut dyn ByteSink) -> Result<(), SE> {
+    fn write_data_raw<const CHECK: bool, S: ByteSink + ?Sized>(
+        wire_written: u64, data: &[u8], mut eol: Option<usize>, cfg: Option<&SseConfig>, counters: (&mut usize, &mut usize, &mut usize), out: &mut S,
+    ) -> Result<(), SE> {
         let ((fields, ev_bytes, wire), mut rem) = (counters, data);
         if eol.is_some() {
             out.reserve(data.len().saturating_add(16));
@@ -493,17 +510,32 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
             eol = find_eol_simd(rem);
         }
     }
-    #[inline(never)]
-    fn data_inner_dyn<const CHECK: bool>(&mut self, data: &[u8], cfg: Option<&SseConfig>, event_fields: &mut usize, event_bytes: &mut usize, out: &mut dyn ByteSink) -> Result<usize, SE> {
+    #[inline]
+    fn data_inner<const CHECK: bool, S: ByteSink + ?Sized>(&mut self, data: &[u8], cfg: Option<&SseConfig>, event_fields: &mut usize, event_bytes: &mut usize, out: &mut S) -> Result<usize, SE> {
         let (mut f, mut b, mut w) = (*event_fields, *event_bytes, 0usize);
-        let n = write_atomic(out, |out| Self::write_data_raw::<CHECK>(self.wire_written, data, find_eol_simd(data), cfg, (&mut f, &mut b, &mut w), out))?;
+        let first_eol = find_eol_simd(data);
+        let n = if !CHECK && out.is_unbounded() && first_eol.is_none() {
+            if data.is_empty() {
+                out.try_extend_from_slice(b"data:\n")?;
+                6
+            } else {
+                let total = 7usize.checked_add(data.len()).ok_or(SE::SinkOverflow)?;
+                out.reserve(total);
+                out.try_extend_from_slice(b"data: ")?;
+                out.try_extend_from_slice(data)?;
+                out.try_push(b'\n')?;
+                total
+            }
+        } else {
+            write_atomic(out, |out| Self::write_data_raw::<CHECK, _>(self.wire_written, data, first_eol, cfg, (&mut f, &mut b, &mut w), out))?
+        };
         if CHECK {
             (*event_fields, *event_bytes) = (f, b);
         }
         Ok(self.record(n))
     }
     #[inline(always)]
-    fn write_event_headers(ev: &SseEvent<'_>, retry_len: usize, out: &mut dyn ByteSink) -> Result<(), SE> {
+    fn write_event_headers<S: ByteSink + ?Sized>(ev: &SseEvent<'_>, retry_len: usize, out: &mut S) -> Result<(), SE> {
         if let Some(t) = ev.comment {
             if t.is_empty() {
                 out.try_extend_from_slice(b":\n")?;
@@ -518,12 +550,12 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
             write_prefixed_line(b"id: ", id, out)?;
         }
         if let Some(ms) = ev.retry {
-            write_retry_line_fallback(ms, retry_len, out)?;
+            write_retry_line(ms, retry_len, out)?;
         }
         Ok(())
     }
-    #[inline(never)]
-    fn encode_event_inner_dyn<const CHECK: bool>(&mut self, ev: &SseEvent<'_>, cfg: Option<&SseConfig>, mut fields: usize, mut ev_bytes: usize, mut c_bytes: usize, out: &mut dyn ByteSink) -> Result<usize, SE> {
+    #[inline]
+    fn encode_event_inner<const CHECK: bool, S: ByteSink + ?Sized>(&mut self, ev: &SseEvent<'_>, cfg: Option<&SseConfig>, mut fields: usize, mut ev_bytes: usize, mut c_bytes: usize, out: &mut S) -> Result<usize, SE> {
         let (base_wire, mut wire, mut base_len) = (self.wire_written, 0usize, 0usize);
         if let Some(text) = ev.comment {
             if text.is_empty() {
@@ -572,6 +604,18 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
                 Self::check_field_budget_raw(c, dline, 2, base_wire, &mut fields, &mut ev_bytes, &mut wire)?;
             }
             let total = base_len.checked_add(dline + 2).ok_or(SE::SinkOverflow)?;
+            if out.is_unbounded() {
+                out.reserve(total);
+                Self::write_event_headers(ev, rn, out)?;
+                if ev.data.is_empty() {
+                    out.try_extend_from_slice(b"data:\n\n")?;
+                } else {
+                    out.try_extend_from_slice(b"data: ")?;
+                    out.try_extend_from_slice(ev.data)?;
+                    out.try_extend_from_slice(b"\n\n")?;
+                }
+                return Ok(self.record(total));
+            }
             if !out.claim_is_zero_fill()
                 && let Some(dst) = out.try_claim_slice(total)
             {
@@ -635,7 +679,7 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
         let n = write_atomic(out, |out| -> Result<(), SE> {
             out.reserve(base_len.saturating_add(ev.data.len()).saturating_add(24));
             Self::write_event_headers(ev, rn, out)?;
-            Self::write_data_raw::<CHECK>(base_wire, ev.data, first_eol, cfg, (&mut fields, &mut ev_bytes, &mut wire), out)?;
+            Self::write_data_raw::<CHECK, _>(base_wire, ev.data, first_eol, cfg, (&mut fields, &mut ev_bytes, &mut wire), out)?;
             if CHECK && let Some(c) = cfg {
                 wire = wire.saturating_add(1);
                 bail_if!(base_wire.saturating_add(wire as u64) > c.max_stream_bytes, SE::StreamTooLarge);
@@ -646,26 +690,25 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
         Ok(self.record(n))
     }
     #[doc = "Writes a `data:` payload, safely splitting multi-line input on `\\r\\n`, `\\n`, and `\\r` across separate `data:` lines."]
-    #[inline(always)]
+    #[inline]
     pub fn data<S: ByteSink + ?Sized>(&mut self, data: &[u8], out: &mut S) -> Result<usize, SE> {
-        let sink = &mut marbhttp_header_secure::binary_http::as_dyn_sink(out);
         if let Some(cfg) = self.policy.limits() {
             let (mut f, mut b) = self.policy.counters_mut().map_or((0, 0), |(ef, eb, _)| (*ef, *eb));
-            let n = self.data_inner_dyn::<true>(data, Some(&cfg), &mut f, &mut b, sink)?;
+            let n = self.data_inner::<true, _>(data, Some(&cfg), &mut f, &mut b, out)?;
             if let Some((ef, eb, _)) = self.policy.counters_mut() {
                 (*ef, *eb) = (f, b);
             }
             Ok(n)
         } else {
             let (mut f, mut b) = (0, 0);
-            self.data_inner_dyn::<false>(data, None, &mut f, &mut b, sink)
+            self.data_inner::<false, _>(data, None, &mut f, &mut b, out)
         }
     }
     #[inline(always)]
     fn write_checked_field<S: ByteSink + ?Sized>(&mut self, prefix: &'static [u8], value: &[u8], out: &mut S) -> Result<usize, SE> {
         let line_len = prefix.len().saturating_add(value.len());
         self.check_field_budget(line_len)?;
-        let n = self.write_single_dyn(prefix, value, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))?;
+        let n = self.write_single(prefix, value, out)?;
         self.commit_field_budget(line_len);
         Ok(n)
     }
@@ -679,8 +722,8 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
     pub fn id<S: ByteSink + ?Sized>(&mut self, id: &[u8], out: &mut S) -> Result<usize, SE> {
         self.write_checked_field(b"id: ", id, out)
     }
-    #[inline(never)]
-    fn retry_with_len_dyn(&mut self, millis: u64, n: usize, out: &mut dyn ByteSink) -> Result<usize, SE> {
+    #[inline]
+    fn retry_with_len<S: ByteSink + ?Sized>(&mut self, millis: u64, n: usize, out: &mut S) -> Result<usize, SE> {
         if !out.claim_is_zero_fill()
             && let Some(dst) = out.try_claim_slice(8 + n)
         {
@@ -689,7 +732,7 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
             dst[7 + n] = b'\n';
             return Ok(self.record(8 + n));
         }
-        write_retry_line_fallback(millis, n, out)?;
+        write_retry_line(millis, n, out)?;
         Ok(self.record(8 + n))
     }
     #[doc = "Writes a `retry: <millis>\\n` line."]
@@ -698,7 +741,7 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
         let digits = u64_dec_len(millis) as usize;
         let line_len = 7 + digits;
         self.check_field_budget(line_len)?;
-        let n = self.retry_with_len_dyn(millis, digits, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))?;
+        let n = self.retry_with_len(millis, digits, out)?;
         self.commit_field_budget(line_len);
         Ok(n)
     }
@@ -715,13 +758,13 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
             bail_if!(line_len > c.max_line_bytes, SE::LineTooLong);
             bail_if!(next_c > c.max_comment_bytes, SE::CommentTooLarge);
             self.check_stream_limit((line_len + 1) as u64)?;
-            let n = self.write_single_dyn(b": ", text, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))?;
+            let n = self.write_single(b": ", text, out)?;
             if let Some((_, _, cb)) = self.policy.counters_mut() {
                 *cb = next_c;
             }
             return Ok(n);
         }
-        self.write_single_dyn(b": ", text, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
+        self.write_single(b": ", text, out)
     }
     #[doc = "Writes a keep-alive ping comment (`:\\n`)."]
     #[inline]
@@ -744,18 +787,17 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
         Ok(self.record(1))
     }
     #[doc = "Atomically encodes a complete structured [`SseEvent`] (optional comment, event, id, retry, multi-line data, and terminating blank line) into `out`."]
-    #[inline(always)]
+    #[inline]
     pub fn encode_event<S: ByteSink + ?Sized>(&mut self, ev: &SseEvent<'_>, out: &mut S) -> Result<usize, SE> {
-        let sink = &mut marbhttp_header_secure::binary_http::as_dyn_sink(out);
         if let Some(cfg) = self.policy.limits() {
             let (ef, eb, cb) = self.policy.counters_mut().map_or((0, 0, 0), |(ef, eb, cb)| (*ef, *eb, *cb));
-            let n = self.encode_event_inner_dyn::<true>(ev, Some(&cfg), ef, eb, cb, sink)?;
+            let n = self.encode_event_inner::<true, _>(ev, Some(&cfg), ef, eb, cb, out)?;
             if let Some((ef, eb, cb)) = self.policy.counters_mut() {
                 (*ef, *eb, *cb) = (0, 0, 0);
             }
             Ok(n)
         } else {
-            self.encode_event_inner_dyn::<false>(ev, None, 0, 0, 0, sink)
+            self.encode_event_inner::<false, _>(ev, None, 0, 0, 0, out)
         }
     }
 }
@@ -1058,13 +1100,11 @@ impl<P: SsePolicy> SseEventDecoder<P> {
             return Ok(SseEventStep::Incomplete { consumed });
         }
         let event = OwnedSseEvent {
-            event: if self.event_type.is_empty() { b"message".to_vec() } else { self.event_type.clone() },
-            data: self.data.clone(),
+            event: if self.event_type.is_empty() { b"message".to_vec() } else { core::mem::take(&mut self.event_type) },
+            data: core::mem::take(&mut self.data),
             last_event_id: self.last_event_id.clone(),
             retry: self.event_retry.take(),
         };
-        self.event_type.clear();
-        self.data.clear();
         Ok(SseEventStep::Event { event, consumed })
     }
 }
