@@ -61,6 +61,28 @@ if [ -z "$missing_quiche_tools" ]; then
 else
     printf '[pre-push] SKIP: marbhttp-h3 --features tokio-quiche clippy/tests (missing build tools: %s)\n' "$missing_quiche_tools"
 fi
+if command -v antt >/dev/null 2>&1; then
+    if [ -d verification/antt/src ]; then
+        run_step antt check --no-cache verification/antt/src
+    fi
+else
+    printf '[pre-push] SKIP: antt check verification/antt/src (antt not found on PATH; run bash verification/antt/setup_antt.sh)\n'
+fi
+bazel_bin=""
+if command -v bazelisk >/dev/null 2>&1; then
+    bazel_bin="bazelisk"
+elif command -v bazel >/dev/null 2>&1; then
+    bazel_bin="bazel"
+fi
+if [ -n "$bazel_bin" ] && command -v rattle >/dev/null 2>&1 && [ -n "${MH_RATTLE_DIR:-}" ] && [ -f verification/rattle/MODULE.bazel ]; then
+    if find verification/rattle -name '*.rt' -print -quit 2>/dev/null | grep -q .; then
+        run_step sh -c 'cd verification/rattle && "$1" build --override_module=rattle="$2" //...' _ "$bazel_bin" "$MH_RATTLE_DIR"
+    else
+        printf '[pre-push] SKIP: Rattle Bazel verification (no .rt targets staged under verification/rattle yet)\n'
+    fi
+else
+    printf '[pre-push] SKIP: Rattle Bazel verification (requires rattle, bazelisk/bazel, and MH_RATTLE_DIR; see verification/rattle/README.md)\n'
+fi
 run_step sh -n .githooks/pre-commit .githooks/pre-push
 if [ -d bench/competitors_ext ]; then
     for s in bench/competitors_ext/*.sh; do
@@ -81,6 +103,13 @@ if [ -d scripts ]; then
         [ -f "$s" ] && run_step bash -n "$s"
     done
 fi
+for d in verification/antt verification/rattle; do
+    if [ -d "$d" ]; then
+        for s in "$d"/*.sh; do
+            [ -f "$s" ] && run_step bash -n "$s"
+        done
+    fi
+done
 competitor_test_count=0
 for s in bench/competitors_ext/test_*.sh; do
     if [ -f "$s" ]; then

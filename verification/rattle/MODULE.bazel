@@ -1,0 +1,15 @@
+"""Staged Stage 2 Rattle verification sidecar module for mustafa-phd/mh.
+
+This Bazel module is intentionally decoupled from the Cargo workspace so the
+7 Cargo crates remain untouched. Activate Stage 2 by importing a pre-built
+x86-64 Linux Rattle bootstrap checkout with `verification/rattle/setup_rattle.sh`
+and passing `--override_module=rattle=<path-to-rattle-dir>` (or adding a local
+`.bazelrc.user` entry) when running Bazel.
+"""
+
+module(
+    name = "mh_rattle_verification",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "rattle")

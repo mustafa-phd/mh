@@ -1,0 +1,23 @@
+# Staged Stage 2 Rattle verification package for mustafa-phd/mh.
+#
+# Once a cached x86-64 Linux Rattle bootstrap artifact is imported via
+# `bash verification/rattle/setup_rattle.sh`, add verified `rattle_library`
+# targets here (with full `requires`/`ensures` contracts and zero proof
+# shortcuts) using:
+#
+#   load("@rattle//bazel:rules.bzl", "rattle_library")
+#
+#   rattle_library(
+#       name = "mh_http1_framing",
+#       deps = ["@rattle//library/std"],
+#   )
+
+filegroup(
+    name = "scaffold_docs",
+    srcs = [
+        "MODULE.bazel",
+        "README.md",
+        "setup_rattle.sh",
+    ],
+    visibility = ["//visibility:public"],
+)
