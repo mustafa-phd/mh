@@ -4,39 +4,9 @@ use marbhttp_header::span::{
     SecureResponseStatus, SecureStatus, SpanConfig,
 };
 
-#[cfg(feature = "simd-tier-override")]
-fn with_all_tiers<T: PartialEq + core::fmt::Debug>(label: &str, f: impl Fn() -> T) {
-    use std::sync::{Mutex, MutexGuard};
-    static LOCK: Mutex<()> = Mutex::new(());
-    struct TierGuard {
-        prev: u8,
-        _lock: MutexGuard<'static, ()>,
-    }
-    impl TierGuard {
-        fn new(cap: u8) -> Self {
-            let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            Self { prev: marbhttp_header::__set_simd_tier_cap(cap), _lock: lock }
-        }
-    }
-    impl Drop for TierGuard {
-        fn drop(&mut self) {
-            marbhttp_header::__set_simd_tier_cap(self.prev);
-        }
-    }
-    let base = {
-        let _g = TierGuard::new(0);
-        f()
-    };
-    for cap in [1u8, 3u8, 7u8] {
-        let _g = TierGuard::new(cap);
-        assert_eq!(f(), base, "{label}: SIMD tier cap={cap} diverged from scalar baseline");
-    }
-}
-
-#[cfg(not(feature = "simd-tier-override"))]
-fn with_all_tiers<T: PartialEq + core::fmt::Debug>(label: &str, f: impl Fn() -> T) {
-    assert_eq!(f(), f(), "{label}: non-deterministic result");
-}
+#[path = "common/tiers.rs"]
+mod tiers;
+use tiers::with_all_tiers;
 
 fn build_padded_req(headers: &[(&[u8], &[u8], &[u8])], tail_eol: &[u8]) -> Vec<u8> {
     let mut out = b"GET /api/v1/resource HTTP/1.1\r\n".to_vec();
@@ -76,7 +46,7 @@ fn underscore_headers_strict_rejected_and_lenient_accepted_all_positions() {
     ];
     let lenient_cfg = SecureConfig::new().with_strict_no_underscores(false);
     for (idx, raw) in cases.iter().enumerate() {
-        with_all_tiers(&format!("underscore_req_{idx}"), || {
+        let _ = with_all_tiers(&format!("underscore_req_{idx}"), || {
             let (mut req_plain, mut req_strict) = (Request::default(), Request::default());
             let plain = parse_request(raw, &mut req_plain);
             let strict_res = parse_request_secure_default(raw, &mut req_strict);
@@ -94,7 +64,7 @@ fn underscore_headers_strict_rejected_and_lenient_accepted_all_positions() {
         });
     }
     let smuggling = build_padded_req(&[(b"Host", b"api.example.com", b"\r\n"), (b"X-Pad", b"0123456789abcdef0123456789abcdef", b"\r\n"), (b"Content_Length", b"5", b"\r\n")], b"\r\n");
-    with_all_tiers("underscore_smuggling_content_length", || {
+    let _ = with_all_tiers("underscore_smuggling_content_length", || {
         let res = parse_request_secure(&smuggling, &mut Request::default(), &lenient_cfg);
         assert_eq!(res, Err(SecureError::UnderscoreInHeaderName));
         res
@@ -119,7 +89,7 @@ fn bare_lf_headers_strict_rejected_and_lenient_accepted_including_with_underscor
     let lf_only_cfg = SecureConfig::new().with_strict_crlf(false);
     let both_cfg = SecureConfig::new().with_strict_crlf(false).with_strict_no_underscores(false);
     for (idx, raw) in cases.iter().enumerate() {
-        with_all_tiers(&format!("bare_lf_req_{idx}"), || {
+        let _ = with_all_tiers(&format!("bare_lf_req_{idx}"), || {
             let mut req_plain = Request::default();
             assert_eq!(parse_request(raw, &mut req_plain), Ok(raw.len()));
             let strict_res = parse_request_secure_default(raw, &mut Request::default());
@@ -161,7 +131,7 @@ fn relaxed_header_values_accepted_with_config_and_rejected_strict() {
     let hdr_block = b"Host: api.example.com\r\nX-Pad: 0123456789abcdef0123456789abcdef\r\nX-Rel: a\x0bb\x7fc\r\nX-End: done\r\n\r\n";
     let resp_raw = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nX-Pad: 0123456789abcdef0123456789abcdef\r\nX-Rel: a\x0bb\x7fc\r\nServer: marb\r\n\r\n";
     let resp_sec_cfg = SecureConfig::new().with_allow_relaxed_header_values(true);
-    with_all_tiers("relaxed_headers_and_resp", || {
+    let _ = with_all_tiers("relaxed_headers_and_resp", || {
         let mut hs = [Header::default(); 16];
         assert_eq!(parse_headers(hdr_block, &mut hs), Err(Error::Invalid));
         let hres = parse_headers_with_config(hdr_block, &mut hs, &relaxed_cfg);
@@ -230,7 +200,7 @@ fn underscore_headers_across_simd_block_boundaries() {
         for suffix_len in [0usize, 1, 3, 7, 16] {
             let name = [vec![b'a'; prefix_len].as_slice(), b"_", &vec![b'b'; suffix_len]].concat();
             let req_raw = build_padded_req(&[(b"Host", b"api.example.com", b"\r\n"), (&name, b"boundary-val", b"\r\n"), (b"Connection", b"keep-alive", b"\r\n")], b"\r\n");
-            with_all_tiers(&format!("us_boundary_req_p{prefix_len}_s{suffix_len}"), || {
+            let _ = with_all_tiers(&format!("us_boundary_req_p{prefix_len}_s{suffix_len}"), || {
                 let mut req_plain = Request::default();
                 assert_eq!(parse_request(&req_raw, &mut req_plain), Ok(req_raw.len()));
                 let strict_res = parse_request_secure_default(&req_raw, &mut Request::default());
@@ -243,7 +213,7 @@ fn underscore_headers_across_simd_block_boundaries() {
     let multi_us: Vec<u8> = [b"X-".as_slice(), &[b'a'; 20], b"_", &[b'b'; 45], b"_End"].concat();
     let req_multi = build_padded_req(&[(b"Host", b"api.example.com", b"\n"), (&multi_us, b"multi-ok", b"\r\n"), (b"Accept", b"*/*", b"\r\n")], b"\r\n");
     let resp_multi = [b"HTTP/1.1 200 OK\r\nContent-Length: 0\n".as_slice(), &multi_us, b": resp-multi-ok\r\nServer: marb\r\n\r\n"].concat();
-    with_all_tiers("us_boundary_multi_req_and_resp", || {
+    let _ = with_all_tiers("us_boundary_multi_req_and_resp", || {
         let (mut req, mut resp) = (Request::default(), Response::default());
         let rres = parse_request_secure(&req_multi, &mut req, &both_cfg);
         assert!(matches!(rres, Ok(SecureStatus::Complete(o)) if o.consumed == req_multi.len()));

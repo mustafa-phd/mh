@@ -1062,6 +1062,19 @@ impl core::fmt::Debug for CompiledCorsPolicy<'_> {
         f.debug_struct("CompiledCorsPolicy").field("policy", &self.policy).field("origin_indexed", &self.origin_index.is_indexed()).field("header_indexed", &self.header_index.is_indexed()).finish()
     }
 }
+macro_rules! def_cors_setters {
+    ($( $(#[$m:meta])* $fn_name:ident ($arg:ident : $ty:ty) => $field:ident = $val:expr ),+ $(,)?) => {
+        $(
+            $(#[$m])*
+            #[inline]
+            pub const fn $fn_name(mut self, $arg: $ty) -> Self {
+                self.$field = $val;
+                self
+            }
+        )+
+    };
+}
+
 impl<'a> CorsPolicy<'a> {
     #[doc = "Creates a restrictive CORS policy for `allowed_origins` permitting `GET`, `HEAD`, and `POST` without credentials.\n\nInternal origin and custom-header Bloom/hash seeds are automatically randomized per instance (using `std::collections::hash_map::RandomState` when `std` is enabled). For deterministic seeding or `const` construction, use [`Self::new_with_seed`] or [`Self::with_seed`]."]
     #[inline]
@@ -1125,11 +1138,17 @@ impl<'a> CorsPolicy<'a> {
         }
         self
     }
-    #[doc = "Sets the permitted standard HTTP methods bitmask."]
-    #[inline]
-    pub const fn with_methods(mut self, methods: CorsMethodMask) -> Self {
-        self.allowed_methods = methods;
-        self
+    def_cors_setters! {
+        #[doc = "Sets the permitted standard HTTP methods bitmask."]
+        with_methods(methods: CorsMethodMask) => allowed_methods = methods,
+        #[doc = "Sets the list of response header names to expose via `Access-Control-Expose-Headers`."]
+        with_expose_headers(headers: &'a [&'a [u8]]) => expose_headers = headers,
+        #[doc = "Permits any valid requested header (ignored when credentials are enabled unless explicit headers are listed)."]
+        with_allow_any_header(allow: bool) => allow_any_header = allow,
+        #[doc = "Enables or disables `Access-Control-Allow-Credentials: true`."]
+        with_credentials(allow: bool) => allow_credentials = allow,
+        #[doc = "Sets the preflight `Access-Control-Max-Age` duration in seconds."]
+        with_max_age(seconds: u64) => max_age = Some(seconds),
     }
     #[doc = "Sets the list of permitted request header names (matched ASCII case-insensitively)."]
     #[inline]
@@ -1137,30 +1156,6 @@ impl<'a> CorsPolicy<'a> {
         let seed = derive_list_seed(headers, self.header_seed);
         self.allowed_headers = headers;
         self.apply_header_meta(headers, seed);
-        self
-    }
-    #[doc = "Sets the list of response header names to expose via `Access-Control-Expose-Headers`."]
-    #[inline]
-    pub const fn with_expose_headers(mut self, headers: &'a [&'a [u8]]) -> Self {
-        self.expose_headers = headers;
-        self
-    }
-    #[doc = "Permits any valid requested header (ignored when credentials are enabled unless explicit headers are listed)."]
-    #[inline]
-    pub const fn with_allow_any_header(mut self, allow: bool) -> Self {
-        self.allow_any_header = allow;
-        self
-    }
-    #[doc = "Enables or disables `Access-Control-Allow-Credentials: true`."]
-    #[inline]
-    pub const fn with_credentials(mut self, allow: bool) -> Self {
-        self.allow_credentials = allow;
-        self
-    }
-    #[doc = "Sets the preflight `Access-Control-Max-Age` duration in seconds."]
-    #[inline]
-    pub const fn with_max_age(mut self, seconds: u64) -> Self {
-        self.max_age = Some(seconds);
         self
     }
     #[doc = "Compiles this policy into a [`CompiledCorsPolicy`] in `const` contexts using fixed-size inline O(1) hash tables (up to 192 origins and 95 custom headers)."]

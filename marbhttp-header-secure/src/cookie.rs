@@ -317,6 +317,19 @@ fn parse_same_site(val: &[u8]) -> Result<SameSite, CookieError> {
         _ => Err(CookieError::InvalidAttribute),
     }
 }
+macro_rules! def_set_cookie_setters {
+    ($( $(#[$m:meta])* $fn_name:ident ($field:ident : $ty:ty) => $val:expr ),+ $(,)?) => {
+        $(
+            $(#[$m])*
+            #[inline(always)]
+            pub const fn $fn_name(mut self, $field: $ty) -> Self {
+                self.$field = $val;
+                self
+            }
+        )+
+    };
+}
+
 impl<'a> SetCookie<'a> {
     #[doc = "Creates a [`SetCookie`] with `name` and `value` and all optional attributes unset."]
     #[inline]
@@ -328,53 +341,23 @@ impl<'a> SetCookie<'a> {
     pub const fn removal(name: &'a [u8]) -> Self {
         Self::new(name, b"").with_max_age(0).with_expires(b"Thu, 01 Jan 1970 00:00:00 GMT")
     }
-    #[doc = "Sets the `Expires` attribute."]
-    #[inline(always)]
-    pub const fn with_expires(mut self, expires: &'a [u8]) -> Self {
-        self.expires = Some(expires);
-        self
-    }
-    #[doc = "Sets the `Max-Age` attribute in seconds."]
-    #[inline(always)]
-    pub const fn with_max_age(mut self, max_age: i64) -> Self {
-        self.max_age = Some(max_age);
-        self
-    }
-    #[doc = "Sets the `Domain` attribute."]
-    #[inline(always)]
-    pub const fn with_domain(mut self, domain: &'a [u8]) -> Self {
-        self.domain = Some(domain);
-        self
-    }
-    #[doc = "Sets the `Path` attribute."]
-    #[inline(always)]
-    pub const fn with_path(mut self, path: &'a [u8]) -> Self {
-        self.path = Some(path);
-        self
-    }
-    #[doc = "Sets the `Secure` attribute."]
-    #[inline(always)]
-    pub const fn with_secure(mut self, secure: bool) -> Self {
-        self.secure = secure;
-        self
-    }
-    #[doc = "Sets the `HttpOnly` attribute."]
-    #[inline(always)]
-    pub const fn with_http_only(mut self, http_only: bool) -> Self {
-        self.http_only = http_only;
-        self
-    }
-    #[doc = "Sets the `SameSite` attribute."]
-    #[inline(always)]
-    pub const fn with_same_site(mut self, same_site: SameSite) -> Self {
-        self.same_site = Some(same_site);
-        self
-    }
-    #[doc = "Sets the `Partitioned` (CHIPS) attribute."]
-    #[inline(always)]
-    pub const fn with_partitioned(mut self, partitioned: bool) -> Self {
-        self.partitioned = partitioned;
-        self
+    def_set_cookie_setters! {
+        /// Sets the `Expires` attribute.
+        with_expires(expires: &'a [u8]) => Some(expires),
+        /// Sets the `Max-Age` attribute in seconds.
+        with_max_age(max_age: i64) => Some(max_age),
+        /// Sets the `Domain` attribute.
+        with_domain(domain: &'a [u8]) => Some(domain),
+        /// Sets the `Path` attribute.
+        with_path(path: &'a [u8]) => Some(path),
+        /// Sets the `Secure` attribute.
+        with_secure(secure: bool) => secure,
+        /// Sets the `HttpOnly` attribute.
+        with_http_only(http_only: bool) => http_only,
+        /// Sets the `SameSite` attribute.
+        with_same_site(same_site: SameSite) => Some(same_site),
+        /// Sets the `Partitioned` (CHIPS) attribute.
+        with_partitioned(partitioned: bool) => partitioned,
     }
     #[doc = "Validates RFC 6265bis and CHIPS security invariants (`__Secure-`, `__Host-`, `SameSite=None`, and `Partitioned`)."]
     #[inline]
@@ -1278,38 +1261,13 @@ const _: () = assert!(core::mem::size_of::<CookieSlot>() <= 64);
 #[cfg(feature = "alloc")]
 impl CookieSlot {
     #[inline(always)]
-    const fn is_alive(self) -> bool {
-        (self.flags & CF_ALIVE) != 0
-    }
-
-    #[inline(always)]
-    const fn is_host_only(self) -> bool {
-        (self.flags & CF_HOST_ONLY) != 0
-    }
-
-    #[inline(always)]
-    const fn is_secure(self) -> bool {
-        (self.flags & CF_SECURE) != 0
-    }
-
-    #[inline(always)]
-    const fn is_http_only(self) -> bool {
-        (self.flags & CF_HTTP_ONLY) != 0
-    }
-
-    #[inline(always)]
-    const fn is_persistent(self) -> bool {
-        (self.flags & CF_PERSISTENT) != 0
-    }
-
-    #[inline(always)]
-    const fn is_partitioned(self) -> bool {
-        (self.flags & CF_PARTITIONED) != 0
+    const fn has_flag(self, flag: u8) -> bool {
+        (self.flags & flag) != 0
     }
 
     #[inline(always)]
     const fn is_expired_at(self, now_secs: i64) -> bool {
-        (self.flags & CF_HAS_EXPIRES) != 0 && self.expires_at <= now_secs
+        self.has_flag(CF_HAS_EXPIRES) && self.expires_at <= now_secs
     }
 
     #[inline(always)]
@@ -1324,14 +1282,14 @@ impl CookieSlot {
             value: self.value.as_slice(buf),
             domain: self.domain.as_slice(buf),
             path: self.path.as_slice(buf),
-            expires_at: ((self.flags & CF_HAS_EXPIRES) != 0).then_some(self.expires_at),
+            expires_at: self.has_flag(CF_HAS_EXPIRES).then_some(self.expires_at),
             creation_seq: self.creation_seq,
-            host_only: self.is_host_only(),
-            secure: self.is_secure(),
-            http_only: self.is_http_only(),
-            persistent: self.is_persistent(),
+            host_only: self.has_flag(CF_HOST_ONLY),
+            secure: self.has_flag(CF_SECURE),
+            http_only: self.has_flag(CF_HTTP_ONLY),
+            persistent: self.has_flag(CF_PERSISTENT),
             same_site: decode_same_site_tag(self.same_site),
-            partitioned: self.is_partitioned(),
+            partitioned: self.has_flag(CF_PARTITIONED),
         }
     }
 }
@@ -1417,6 +1375,24 @@ impl Default for CookieJar {
 
 #[cfg(feature = "alloc")]
 impl CookieJar {
+    #[inline]
+    const fn from_table(domain_table: KeyTable<false>, limits: CookieJarLimits) -> Self {
+        Self {
+            buf: Vec::new(),
+            slots: Vec::new(),
+            free_head: COOKIE_SLOT_NONE,
+            order_head: COOKIE_SLOT_NONE,
+            order_tail: COOKIE_SLOT_NONE,
+            domain_table,
+            domain_chains: Vec::new(),
+            len: 0,
+            live_bytes: 0,
+            dead_bytes: 0,
+            next_seq: 1,
+            limits,
+        }
+    }
+
     /// Creates an empty [`CookieJar`] with [`CookieJarLimits::DEFAULT`] and a randomized per-instance hash seed.
     #[inline]
     pub const fn new() -> Self {
@@ -1426,20 +1402,7 @@ impl CookieJar {
     /// Creates an empty [`CookieJar`] with explicit [`CookieJarLimits`] and a randomized per-instance hash seed.
     #[inline]
     pub const fn with_limits(limits: CookieJarLimits) -> Self {
-        Self {
-            buf: Vec::new(),
-            slots: Vec::new(),
-            free_head: COOKIE_SLOT_NONE,
-            order_head: COOKIE_SLOT_NONE,
-            order_tail: COOKIE_SLOT_NONE,
-            domain_table: KeyTable::new(),
-            domain_chains: Vec::new(),
-            len: 0,
-            live_bytes: 0,
-            dead_bytes: 0,
-            next_seq: 1,
-            limits,
-        }
+        Self::from_table(KeyTable::new(), limits)
     }
 
     /// Creates an empty [`CookieJar`] with an explicit deterministic hash `seed` and [`CookieJarLimits::DEFAULT`].
@@ -1451,20 +1414,7 @@ impl CookieJar {
     /// Creates an empty [`CookieJar`] with an explicit deterministic hash `seed` and [`CookieJarLimits`].
     #[inline]
     pub const fn with_seed_and_limits(seed: u64, limits: CookieJarLimits) -> Self {
-        Self {
-            buf: Vec::new(),
-            slots: Vec::new(),
-            free_head: COOKIE_SLOT_NONE,
-            order_head: COOKIE_SLOT_NONE,
-            order_tail: COOKIE_SLOT_NONE,
-            domain_table: KeyTable::with_seed(seed),
-            domain_chains: Vec::new(),
-            len: 0,
-            live_bytes: 0,
-            dead_bytes: 0,
-            next_seq: 1,
-            limits,
-        }
+        Self::from_table(KeyTable::with_seed(seed), limits)
     }
 
     /// Returns the configured [`CookieJarLimits`].
@@ -1670,7 +1620,7 @@ impl CookieJar {
         let mut cur = self.domain_chains[bucket].head;
         while cur != COOKIE_SLOT_NONE {
             let slot = self.slots[cur as usize];
-            if slot.is_secure() && !slot.is_expired_at(now_secs) && (allow_host_only || !slot.is_host_only()) && slot.name.as_slice(&self.buf) == name {
+            if slot.has_flag(CF_SECURE) && !slot.is_expired_at(now_secs) && (allow_host_only || !slot.has_flag(CF_HOST_ONLY)) && slot.name.as_slice(&self.buf) == name {
                 let existing_path = slot.path.as_slice(&self.buf);
                 if path_matches(cookie_path, existing_path) || path_matches(existing_path, cookie_path) {
                     return true;
@@ -1779,7 +1729,7 @@ impl CookieJar {
         }
         let mut new_buf = Vec::with_capacity(self.live_bytes);
         for slot in &mut self.slots {
-            if !slot.is_alive() {
+            if !slot.has_flag(CF_ALIVE) {
                 continue;
             }
             let copy_span = |sp: Span, old: &[u8], dst: &mut Vec<u8>| -> Span {
@@ -2063,7 +2013,12 @@ impl CookieJar {
             let mut cur = self.domain_chains[bucket].head;
             while cur != COOKIE_SLOT_NONE {
                 let slot = self.slots[cur as usize];
-                if (exact || !slot.is_host_only()) && (!slot.is_secure() || is_secure) && (!slot.is_http_only() || is_http_api) && !slot.is_expired_at(now_secs) && path_matches(req_path, slot.path.as_slice(&self.buf)) {
+                if (exact || !slot.has_flag(CF_HOST_ONLY))
+                    && (!slot.has_flag(CF_SECURE) || is_secure)
+                    && (!slot.has_flag(CF_HTTP_ONLY) || is_http_api)
+                    && !slot.is_expired_at(now_secs)
+                    && path_matches(req_path, slot.path.as_slice(&self.buf))
+                {
                     out.push(cur);
                 }
                 cur = slot.next_in_domain;
@@ -2185,7 +2140,7 @@ impl CookieJar {
     /// Removes all non-persistent (session) cookies, returning the number of cookies removed.
     #[inline]
     pub fn clear_session_cookies(&mut self) -> usize {
-        self.retain_all(|_, slot| slot.is_persistent())
+        self.retain_all(|_, slot| slot.has_flag(CF_PERSISTENT))
     }
 
     /// Removes all cookies from this jar while retaining backing table allocations.

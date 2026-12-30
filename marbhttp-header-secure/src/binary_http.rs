@@ -1215,50 +1215,16 @@ impl<'a> OutboundHeaderValidator<'a> {
             has_capsule_protocol: false,
         }
     }
-    #[doc = "Returns the number of headers validated so far."]
-    #[inline(always)]
-    pub const fn header_count(&self) -> usize {
-        self.header_count
-    }
-    #[doc = "Returns the accumulated RFC 9113/9114 header list size (`sum(name.len() + value.len() + 32)`)."]
-    #[inline(always)]
-    pub const fn total_list_size(&self) -> usize {
-        self.total_list_size
-    }
-    #[doc = "Returns the maximum header name length observed so far."]
-    #[inline(always)]
-    pub const fn max_name_len(&self) -> usize {
-        self.max_name_len
-    }
-    #[doc = "Returns the maximum header value length observed so far."]
-    #[inline(always)]
-    pub const fn max_val_len(&self) -> usize {
-        self.max_val_len
-    }
-    #[doc = "Returns the `:path` length observed so far (`0` when absent)."]
-    #[inline(always)]
-    pub const fn path_len(&self) -> usize {
-        self.path_len
-    }
-    #[doc = "Returns `true` if either `:authority` or `host` has been observed."]
-    #[inline(always)]
-    pub const fn has_auth_or_host(&self) -> bool {
-        self.authority.is_some() || self.has_host
-    }
-    #[doc = "Returns `true` if `:method` is `GET` or `HEAD`."]
-    #[inline(always)]
-    pub const fn is_get_or_head(&self) -> bool {
-        matches!(self.method, Some(b"GET" | b"HEAD"))
-    }
-    #[doc = "Returns `true` if a `priority` header (RFC 9218) has been observed."]
-    #[inline(always)]
-    pub const fn has_priority(&self) -> bool {
-        self.has_priority
-    }
-    #[doc = "Returns `true` if a `capsule-protocol` header (RFC 9297) has been observed."]
-    #[inline(always)]
-    pub const fn has_capsule_protocol(&self) -> bool {
-        self.has_capsule_protocol
+    crate::pub_getters! {
+        #[inline(always)] const header_count(&self) -> usize => self.header_count, "Returns the number of headers validated so far.";
+        #[inline(always)] const total_list_size(&self) -> usize => self.total_list_size, "Returns the accumulated RFC 9113/9114 header list size (`sum(name.len() + value.len() + 32)`).";
+        #[inline(always)] const max_name_len(&self) -> usize => self.max_name_len, "Returns the maximum header name length observed so far.";
+        #[inline(always)] const max_val_len(&self) -> usize => self.max_val_len, "Returns the maximum header value length observed so far.";
+        #[inline(always)] const path_len(&self) -> usize => self.path_len, "Returns the `:path` length observed so far (`0` when absent).";
+        #[inline(always)] const has_auth_or_host(&self) -> bool => self.authority.is_some() || self.has_host, "Returns `true` if either `:authority` or `host` has been observed.";
+        #[inline(always)] const is_get_or_head(&self) -> bool => matches!(self.method, Some(b"GET" | b"HEAD")), "Returns `true` if `:method` is `GET` or `HEAD`.";
+        #[inline(always)] const has_priority(&self) -> bool => self.has_priority, "Returns `true` if a `priority` header (RFC 9218) has been observed.";
+        #[inline(always)] const has_capsule_protocol(&self) -> bool => self.has_capsule_protocol, "Returns `true` if a `capsule-protocol` header (RFC 9297) has been observed.";
     }
     #[doc = "Returns cached outbound validation metadata for H2/H3 section caches."]
     #[inline(always)]

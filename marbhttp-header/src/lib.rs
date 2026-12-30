@@ -189,6 +189,7 @@ pub(crate) fn validate_token_list<E: Copy>(input: &[u8], err: E) -> result::Resu
 }
 #[inline]
 pub(crate) fn is_canonical_delimited<const SEP: u8, const REJECT_QUOTE: bool>(raw: &[u8]) -> bool {
+    let sep_ok = |i: usize| i > 0 && i + 2 < raw.len() && raw[i + 1] == b' ' && !matches!(raw[i + 2], b' ' | b'\t') && raw[i + 2] != SEP && (!REJECT_QUOTE || raw[i + 2] != b'"');
     let (len, mut i) = (raw.len(), 0usize);
     while i + 8 <= len {
         let w = simd::read_le_u64(raw, i);
@@ -201,61 +202,63 @@ pub(crate) fn is_canonical_delimited<const SEP: u8, const REJECT_QUOTE: bool>(ra
             continue;
         }
         i += (m.trailing_zeros() >> 3) as usize;
-        if raw[i] == SEP {
-            if i == 0 || i + 2 >= len || raw[i + 1] != b' ' || matches!(raw[i + 2], b' ' | b'\t') || raw[i + 2] == SEP || (REJECT_QUOTE && raw[i + 2] == b'"') {
-                return false;
-            }
-            i += 2;
-            continue;
+        if raw[i] != SEP || !sep_ok(i) {
+            return false;
         }
-        return false;
+        i += 2;
     }
     while i < len {
         let b = raw[i];
         if b == SEP {
-            if i == 0 || i + 2 >= len || raw[i + 1] != b' ' || matches!(raw[i + 2], b' ' | b'\t') || raw[i + 2] == SEP || (REJECT_QUOTE && raw[i + 2] == b'"') {
+            if !sep_ok(i) {
                 return false;
             }
             i += 2;
-            continue;
-        }
-        if matches!(b, b' ' | b'\t') || (REJECT_QUOTE && b == b'"') {
+        } else if matches!(b, b' ' | b'\t') || (REJECT_QUOTE && b == b'"') {
             return false;
+        } else {
+            i += 1;
         }
-        i += 1;
     }
     true
 }
 #[inline]
-fn format_raw_token_list_noncanon_uninit(raw: &[u8], dst: &mut [MaybeUninit<u8>]) -> Option<usize> {
+fn format_comma_list<'a>(items: impl Iterator<Item = &'a [u8]>, dst: &mut [u8]) -> Option<usize> {
     let mut pos = 0usize;
-    for tok in TokenListIter::new(raw) {
+    for tok in items {
         if pos > 0 {
-            let s = dst.get_mut(pos..pos + 2)?;
-            s[0].write(b',');
-            s[1].write(b' ');
+            dst.get_mut(pos..pos + 2)?.copy_from_slice(b", ");
             pos += 2;
         }
-        let out = dst.get_mut(pos..pos + tok.len())?;
-        // SAFETY: `tok` and `MaybeUninit<u8>` have identical layout; writing initialized bytes into `out`.
-        unsafe {
-            core::ptr::copy_nonoverlapping(tok.as_ptr(), out.as_mut_ptr().cast::<u8>(), tok.len());
-        }
+        dst.get_mut(pos..pos + tok.len())?.copy_from_slice(tok);
         pos += tok.len();
     }
     Some(pos)
 }
 #[inline]
-pub(crate) fn format_raw_token_list_uninit(raw: &[u8], dst: &mut [MaybeUninit<u8>]) -> Option<usize> {
+pub(crate) fn format_raw_token_list(raw: &[u8], dst: &mut [u8]) -> Option<usize> {
     if is_canonical_delimited::<b',', false>(raw) {
-        let out = dst.get_mut(..raw.len())?;
-        // SAFETY: `raw` and `MaybeUninit<u8>` have identical layout; writing initialized bytes into `out`.
-        unsafe {
-            core::ptr::copy_nonoverlapping(raw.as_ptr(), out.as_mut_ptr().cast::<u8>(), raw.len());
-        }
+        dst.get_mut(..raw.len())?.copy_from_slice(raw);
         return Some(raw.len());
     }
-    format_raw_token_list_noncanon_uninit(raw, dst)
+    format_comma_list(TokenListIter::new(raw), dst)
+}
+#[inline]
+fn encode_comma_list_dyn<'a, I: Iterator<Item = &'a [u8]> + Clone>(items: I, out: &mut dyn ByteSink) -> result::Result<usize, SinkOverflow> {
+    let mut buf = [0u8; 256];
+    if let Some(n) = format_comma_list(items.clone(), &mut buf) {
+        out.try_extend_from_slice(&buf[..n])?;
+        return Ok(n);
+    }
+    marbhttp_header_secure::write_atomic(out, |o| {
+        for (idx, tok) in items.enumerate() {
+            if idx > 0 {
+                o.try_extend_from_slice(b", ")?;
+            }
+            o.try_extend_from_slice(tok)?;
+        }
+        Ok(())
+    })
 }
 #[inline(never)]
 fn encode_raw_token_list_dyn(raw: &[u8], out: &mut dyn ByteSink) -> result::Result<usize, SinkOverflow> {
@@ -263,24 +266,7 @@ fn encode_raw_token_list_dyn(raw: &[u8], out: &mut dyn ByteSink) -> result::Resu
         out.try_extend_from_slice(raw)?;
         return Ok(raw.len());
     }
-    if raw.len() <= 256 {
-        let mut buf = [const { MaybeUninit::<u8>::uninit() }; 256];
-        if let Some(n) = format_raw_token_list_noncanon_uninit(raw, &mut buf) {
-            // SAFETY: `format_raw_token_list_noncanon_uninit` initialized `buf[..n]`.
-            let staged = unsafe { simd::assume_init_slice(&buf, n) };
-            out.try_extend_from_slice(staged)?;
-            return Ok(n);
-        }
-    }
-    let (start, mut first) = (out.len(), true);
-    for tok in TokenListIter::new(raw) {
-        if (!first && out.try_extend_from_slice(b", ").is_err()) || out.try_extend_from_slice(tok).is_err() {
-            out.truncate(start);
-            return Err(SinkOverflow);
-        }
-        first = false;
-    }
-    Ok(out.len() - start)
+    encode_comma_list_dyn(TokenListIter::new(raw), out)
 }
 #[inline(always)]
 pub(crate) fn encode_raw_token_list<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S) -> result::Result<usize, SinkOverflow> {
@@ -288,41 +274,7 @@ pub(crate) fn encode_raw_token_list<S: ByteSink + ?Sized>(raw: &[u8], out: &mut 
 }
 #[inline(never)]
 pub(crate) fn encode_mapped_tokens_dyn<T>(items: &[T], as_bytes: fn(&T) -> &[u8], out: &mut dyn ByteSink) -> result::Result<usize, SinkOverflow> {
-    let mut buf = [const { MaybeUninit::<u8>::uninit() }; 256];
-    let mut pos = 0usize;
-    let mut fits = true;
-    for (idx, item) in items.iter().enumerate() {
-        let s = as_bytes(item);
-        let need = s.len() + if idx > 0 { 2 } else { 0 };
-        if pos + need > buf.len() {
-            fits = false;
-            break;
-        }
-        if idx > 0 {
-            buf[pos].write(b',');
-            buf[pos + 1].write(b' ');
-            pos += 2;
-        }
-        // SAFETY: `pos + s.len() <= buf.len()` was checked above.
-        unsafe {
-            core::ptr::copy_nonoverlapping(s.as_ptr(), buf.as_mut_ptr().add(pos).cast::<u8>(), s.len());
-        }
-        pos += s.len();
-    }
-    if fits {
-        // SAFETY: `buf[..pos]` was initialized by the loop above.
-        let staged = unsafe { simd::assume_init_slice(&buf, pos) };
-        out.try_extend_from_slice(staged)?;
-        return Ok(pos);
-    }
-    let start = out.len();
-    for (idx, item) in items.iter().enumerate() {
-        if (idx > 0 && out.try_extend_from_slice(b", ").is_err()) || out.try_extend_from_slice(as_bytes(item)).is_err() {
-            out.truncate(start);
-            return Err(SinkOverflow);
-        }
-    }
-    Ok(out.len() - start)
+    encode_comma_list_dyn(items.iter().map(as_bytes), out)
 }
 macro_rules! def_token_list_iter {
     ($doc:literal, $name:ident) => {
@@ -400,7 +352,7 @@ impl<'a> Allow<'a> {
     #[doc = "Formats this `Allow` header value into `dst` without allocation, returning `None` if `dst` is too small."]
     #[inline]
     pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> {
-        format_raw_token_list_uninit(self.raw, simd::slice_as_uninit_mut(dst))
+        format_raw_token_list(self.raw, dst)
     }
 }
 impl_typed_header!(Allow<'a>, Error, Allow);
@@ -1150,37 +1102,31 @@ pub mod cond {
             }
             let pfx: &[u8] = if self.weak { b"W/\"" } else { b"\"" };
             let total = self.tag.len().checked_add(pfx.len() + 1).ok_or(crate::SinkOverflow)?;
+            let write_into = |dst: &mut [u8]| {
+                dst[..pfx.len()].copy_from_slice(pfx);
+                dst[pfx.len()..total - 1].copy_from_slice(self.tag);
+                dst[total - 1] = b'"';
+            };
             if !out.claim_is_zero_fill()
                 && let Some(dst) = out.try_claim_slice(total)
             {
-                dst[..pfx.len()].copy_from_slice(pfx);
-                dst[pfx.len()..pfx.len() + self.tag.len()].copy_from_slice(self.tag);
-                dst[total - 1] = b'"';
+                write_into(dst);
                 return Ok(total);
             }
             if total <= 256 {
-                let mut buf = [const { core::mem::MaybeUninit::<u8>::uninit() }; 256];
-                // SAFETY: `total <= 256` and all slices are non-overlapping within `buf[..total]`.
-                unsafe {
-                    let bp = buf.as_mut_ptr().cast::<u8>();
-                    core::ptr::copy_nonoverlapping(pfx.as_ptr(), bp, pfx.len());
-                    core::ptr::copy_nonoverlapping(self.tag.as_ptr(), bp.add(pfx.len()), self.tag.len());
-                    *bp.add(total - 1) = b'"';
-                }
-                // SAFETY: `buf[..total]` was fully initialized above.
-                let staged = unsafe { crate::simd::assume_init_slice(&buf, total) };
-                out.try_extend_from_slice(staged)?;
+                let mut buf = [0u8; 256];
+                write_into(&mut buf[..total]);
+                out.try_extend_from_slice(&buf[..total])?;
                 return Ok(total);
             }
             if out.is_unbounded() {
                 out.reserve(total);
             }
-            let start = out.len();
-            if out.try_extend_from_slice(pfx).is_err() || out.try_extend_from_slice(self.tag).is_err() || out.try_push(b'"').is_err() {
-                out.truncate(start);
-                return Err(crate::SinkOverflow);
-            }
-            Ok(total)
+            marbhttp_header_secure::write_atomic(out, |o| {
+                o.try_extend_from_slice(pfx)?;
+                o.try_extend_from_slice(self.tag)?;
+                o.try_push(b'"')
+            })
         }
         crate::impl_dyn_encode!("Encodes this `ETag` (`\"tag\"` or `W/\"tag\"`) into `out` without allocation, returning `Err(SinkOverflow)` if `out` overflows or `self.tag` contains invalid `etagc` bytes.", by_ref);
         #[doc = "Encodes this `ETag` (`\"tag\"` or `W/\"tag\"`) into `dst` without allocation, returning `None` if `dst` is too small or `self.tag` contains invalid `etagc` bytes."]
@@ -1422,7 +1368,7 @@ pub mod cond {
                     *dst.first_mut()? = b'*';
                     Some(1)
                 }
-                Self::Fields(b) => crate::format_raw_token_list_uninit(b, crate::simd::slice_as_uninit_mut(dst)),
+                Self::Fields(b) => crate::format_raw_token_list(b, dst),
             }
         }
     }
@@ -1480,18 +1426,16 @@ pub mod cond {
                 $(#[doc = $doc] #[inline(always)] pub const fn $fn(self) -> bool { (self.flags & $bit) != 0 }
                 #[doc = "Consuming builder setter for the corresponding `Cache-Control` flag directive."] #[inline(always)] pub const fn $with(mut self, value: bool) -> Self { if value { self.flags |= $bit; } else { self.flags &= !$bit; } self })*
                 #[doc = "Merges directives from another `Cache-Control` header (flags OR'd, later delta-seconds override if present)."] #[inline] pub fn merge(&mut self, other: Self) { self.flags |= other.flags; (self.max_age, self.s_maxage, self.min_fresh, self.stale_while_revalidate, self.stale_if_error) = (other.max_age.or(self.max_age), other.s_maxage.or(self.s_maxage), other.min_fresh.or(self.min_fresh), other.stale_while_revalidate.or(self.stale_while_revalidate), other.stale_if_error.or(self.stale_if_error)); self.max_stale = if other.has_max_stale() { other.max_stale } else { other.max_stale.or(self.max_stale) }; }
+                #[doc = "Formats these `Cache-Control` directives into `dst` without allocation, returning `None` if `dst` is too small."]
                 #[inline]
-                fn format_into_uninit(&self, dst: &mut [core::mem::MaybeUninit<u8>]) -> Option<usize> {
+                pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> {
                     let mut pos = 0usize;
-                    let push = |dst: &mut [core::mem::MaybeUninit<u8>], pos: &mut usize, src: &[u8]| -> Option<()> {
-                        let out = dst.get_mut(*pos..*pos + src.len())?;
-                        for (d, &s) in out.iter_mut().zip(src.iter()) {
-                            d.write(s);
-                        }
+                    let push = |dst: &mut [u8], pos: &mut usize, src: &[u8]| -> Option<()> {
+                        dst.get_mut(*pos..*pos + src.len())?.copy_from_slice(src);
                         *pos += src.len();
                         Some(())
                     };
-                    let push_sep = |dst: &mut [core::mem::MaybeUninit<u8>], pos: &mut usize, src: &[u8]| -> Option<()> {
+                    let push_sep = |dst: &mut [u8], pos: &mut usize, src: &[u8]| -> Option<()> {
                         if *pos > 0 {
                             push(dst, pos, b", ")?;
                         }
@@ -1518,15 +1462,12 @@ pub mod cond {
                     Some(pos)
                 }
                 #[inline(never)] fn encode_dyn(&self, out: &mut dyn crate::ByteSink) -> Result<usize, crate::SinkOverflow> {
-                    let mut buf = [const { core::mem::MaybeUninit::<u8>::uninit() }; 320];
-                    let n = self.format_into_uninit(&mut buf).ok_or(crate::SinkOverflow)?;
-                    // SAFETY: `format_into_uninit` initialized `buf[..n]`.
-                    let staged = unsafe { crate::simd::assume_init_slice(&buf, n) };
-                    out.try_extend_from_slice(staged)?;
+                    let mut buf = [0u8; 320];
+                    let n = self.format_into(&mut buf).ok_or(crate::SinkOverflow)?;
+                    out.try_extend_from_slice(&buf[..n])?;
                     Ok(n)
                 }
                 crate::impl_dyn_encode!("Encodes these `Cache-Control` directives into `out` without allocation.", by_ref);
-                #[doc = "Formats these `Cache-Control` directives into `dst` without allocation, returning `None` if `dst` is too small."] #[inline] pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> { self.format_into_uninit(crate::simd::slice_as_uninit_mut(dst)) }
                 #[doc = "Calculates RFC 9111 §4.2.1 freshness lifetime in seconds (`s-maxage` for shared caches > `max-age` > `Expires - Date`)."] #[inline] pub fn freshness_lifetime(&self, is_shared: bool, date: Option<HttpDate>, expires: Option<HttpDate>) -> Option<u64> {
                     if is_shared && let Some(s) = self.s_maxage { Some(s as u64) } else if let Some(m) = self.max_age { Some(m as u64) } else if let (Some(d), Some(e)) = (date, expires) { Some(e.to_unix_secs().saturating_sub(d.to_unix_secs()).max(0) as u64) } else { None } }
                 #[doc = "Calculates remaining fresh TTL in seconds (`freshness_lifetime.saturating_sub(current_age)`)."] #[inline] pub fn remaining_ttl(&self, is_shared: bool, date: Option<HttpDate>, expires: Option<HttpDate>, current_age: u32) -> Option<u64> { self.freshness_lifetime(is_shared, date, expires).map(|lt| lt.saturating_sub(current_age as u64)) }
@@ -1547,12 +1488,10 @@ pub mod cond {
     }
     impl fmt::Display for CacheControl {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            let mut buf = [const { core::mem::MaybeUninit::<u8>::uninit() }; 320];
-            let n = self.format_into_uninit(&mut buf).ok_or(fmt::Error)?;
-            // SAFETY: `format_into_uninit` initialized `buf[..n]` with static ASCII directive tokens, `", "`, and ASCII decimal digits.
-            let staged = unsafe { crate::simd::assume_init_slice(&buf, n) };
-            // SAFETY: all bytes in `staged` are ASCII.
-            f.write_str(unsafe { crate::simd::ascii_str_unchecked(staged) })
+            let mut buf = [0u8; 320];
+            let n = self.format_into(&mut buf).ok_or(fmt::Error)?;
+            // SAFETY: `format_into` writes only static ASCII directive tokens, `", "`, and ASCII decimal digits.
+            f.write_str(unsafe { crate::simd::ascii_str_unchecked(&buf[..n]) })
         }
     }
     #[cold]
@@ -1856,11 +1795,7 @@ pub mod uri {
     use marbhttp_header_secure::{ByteSink, SecureError, SinkOverflow, SliceSink, Span};
     #[cold]
     #[inline(never)]
-    fn parse_target_origin_slow(buf: &[u8], span: Span, allow_browser_target: bool) -> Result<ParsedTarget, SecureError> {
-        marbhttp_header_secure::uri::parse_target_with_browser(buf, span, allow_browser_target)
-    }
-    #[inline(never)]
-    fn parse_target_non_origin_fast(buf: &[u8], span: Span, allow_browser_target: bool) -> Result<ParsedTarget, SecureError> {
+    fn parse_target_slow(buf: &[u8], span: Span, allow_browser_target: bool) -> Result<ParsedTarget, SecureError> {
         marbhttp_header_secure::uri::parse_target_with_browser(buf, span, allow_browser_target)
     }
     #[inline(always)]
@@ -1879,9 +1814,8 @@ pub mod uri {
             if let Some(pq) = crate::simd::scan_uri_pq_fast(ps, span.off) {
                 return Ok(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(pq) });
             }
-            return parse_target_origin_slow(buf, span, allow_browser_target);
         }
-        parse_target_non_origin_fast(buf, span, allow_browser_target)
+        parse_target_slow(buf, span, allow_browser_target)
     }
     #[doc = "Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` with configurable browser-target leniency."]
     #[inline(always)]

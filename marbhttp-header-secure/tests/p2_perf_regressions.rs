@@ -10,21 +10,18 @@ use marbhttp_header_secure::{
     ByteSink, Header, Location, Referer, SecureConfig, SecureError, SliceSink, Span,
 };
 
-fn enc_into<const N: usize, E: core::fmt::Debug>(f: impl FnOnce(&mut SliceSink<'_>) -> Result<usize, E>) -> Vec<u8> {
-    let mut buf = [0u8; N];
-    let mut sink = SliceSink::new(&mut buf);
-    let n = f(&mut sink).unwrap();
-    buf[..n].to_vec()
-}
+#[path = "common/enc.rs"]
+mod enc;
+use enc::enc_with;
 
 #[test]
 fn websocket_encoders_slice_overflow_and_round_trip() {
     let upg = Upgrade::parse(b"h2c, websocket, HTTP/2.0").unwrap();
     assert!(upg.encode(&mut SliceSink::new(&mut [0u8; 4])).is_err());
-    assert_eq!(enc_into::<128, _>(|s| upg.encode(s)), b"h2c, websocket, HTTP/2.0");
-    assert_eq!(enc_into::<64, _>(|s| SecWebSocketProtocol::parse(b"chat, superchat, graphql-ws").unwrap().encode(s)), b"chat, superchat, graphql-ws");
+    assert_eq!(enc_with(128, |s| upg.encode(s)), b"h2c, websocket, HTTP/2.0");
+    assert_eq!(enc_with(64, |s| SecWebSocketProtocol::parse(b"chat, superchat, graphql-ws").unwrap().encode(s)), b"chat, superchat, graphql-ws");
     let exts = SecWebSocketExtensions::parse(b"permessage-deflate; client_max_window_bits=15; server_no_context_takeover, x-custom; foo=\"bar\\\"baz\"").unwrap();
-    let wire = enc_into::<256, _>(|s| exts.encode(s));
+    let wire = enc_with(256, |s| exts.encode(s));
     assert_eq!(exts.iter().count(), SecWebSocketExtensions::parse(&wire).unwrap().iter().count());
 }
 
@@ -113,14 +110,14 @@ fn percent_encode_and_query_helpers_coalescing_boundaries() {
             Decoded::Borrowed(s) => s,
             Decoded::Written(n) => &sa.as_slice()[..n],
         };
-        assert_eq!(encoded_a, enc_into::<512, _>(|s| encode_query_component(inp, s)).as_slice());
+        assert_eq!(encoded_a, enc_with(512, |s| encode_query_component(inp, s)).as_slice());
     }
-    assert_eq!(enc_into::<256, _>(|s| encode_query_pairs(&[(b"page", b"1"), (b"q", b"hello world/100%"), (b"sort", b"desc")], s)), b"page=1&q=hello%20world%2F100%25&sort=desc");
+    assert_eq!(enc_with(256, |s| encode_query_pairs(&[(b"page", b"1"), (b"q", b"hello world/100%"), (b"sort", b"desc")], s)), b"page=1&q=hello%20world%2F100%25&sort=desc");
     let mut ebuf = [0u8; 256];
     let mut esink = SliceSink::new(&mut ebuf);
     QueryEncoder::new(&mut esink).pair(b"page", b"1").unwrap().pair(b"q", b"hello world/100%").unwrap().flag(b"raw").unwrap();
     assert_eq!(esink.as_slice(), b"page=1&q=hello%20world%2F100%25&raw");
-    assert_eq!(enc_into::<256, _>(|s| encode_ext_value(b"UTF-8", Some(b"en"), "report 2026 ✓.pdf".as_bytes(), s)), b"UTF-8'en'report%202026%20%E2%9C%93.pdf");
+    assert_eq!(enc_with(256, |s| encode_ext_value(b"UTF-8", Some(b"en"), "report 2026 ✓.pdf".as_bytes(), s)), b"UTF-8'en'report%202026%20%E2%9C%93.pdf");
 }
 
 #[test]
@@ -142,22 +139,22 @@ fn digest_trusted_iter_and_flattened_encoders() {
         (Some(b"X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=".as_slice()), Some(b"WZDPaVn/7XgHaAy8pmojAkGWoRx2UFChF41A2svX+TaPm+AbwAgBWnrIiYllu7BNNyealdVLvRwEmTHWXvJwew==".as_slice()), None)
     );
     assert_eq!(
-        enc_into::<256, _>(|s| encode_digests(&[DigestEntry { algorithm: b"sha-256", value: b"X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=" }, DigestEntry { algorithm: b"blake2b-256", value: b"AAAA" }], s)),
+        enc_with(256, |s| encode_digests(&[DigestEntry { algorithm: b"sha-256", value: b"X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=" }, DigestEntry { algorithm: b"blake2b-256", value: b"AAAA" }], s)),
         b"sha-256=:X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=:, blake2b-256=:AAAA:"
     );
 
     let wd = WantContentDigest::parse(b"sha-512=10, sha-256=5, custom-alg=0").unwrap();
     assert_eq!((wd.get(b"sha-512"), wd.get(b"sha-256"), wd.get(b"custom-alg"), wd.get(b"missing")), (Some(10), Some(5), Some(0), None));
-    assert_eq!(enc_into::<128, _>(|s| encode_want_digests(&[DigestPreference { algorithm: b"sha-512", weight: 10 }, DigestPreference { algorithm: b"sha-256", weight: 5 }], s)), b"sha-512=10, sha-256=5");
+    assert_eq!(enc_with(128, |s| encode_want_digests(&[DigestPreference { algorithm: b"sha-512", weight: 10 }, DigestPreference { algorithm: b"sha-256", weight: 5 }], s)), b"sha-512=10, sha-256=5");
     assert!(encode_want_digests(&[DigestPreference { algorithm: b"sha-256", weight: 11 }], &mut SliceSink::new(&mut [0u8; 64])).is_err());
 }
 
 #[test]
 fn ext_value_decode_pure_ascii_and_utf8_percent_coalescing() {
     let cd_ascii = parse_content_disposition(b"attachment; filename*=UTF-8''quarterly_report_2026_final_v2.pdf").unwrap();
-    assert_eq!(enc_into::<128, _>(|s| cd_ascii.filename_ext.unwrap().decode(s)), b"quarterly_report_2026_final_v2.pdf");
+    assert_eq!(enc_with(128, |s| cd_ascii.filename_ext.unwrap().decode(s)), b"quarterly_report_2026_final_v2.pdf");
     let cd_utf8 = parse_content_disposition(b"attachment; filename*=UTF-8'en'report%202026%20%E2%9C%93%20%C3%A9t%C3%A9%20final.pdf").unwrap();
-    assert_eq!(enc_into::<128, _>(|s| cd_utf8.filename_ext.unwrap().decode(s)), "report 2026 ✓ été final.pdf".as_bytes());
+    assert_eq!(enc_with(128, |s| cd_utf8.filename_ext.unwrap().decode(s)), "report 2026 ✓ été final.pdf".as_bytes());
     let cd_bad = parse_content_disposition(b"attachment; filename*=UTF-8''ok%FFbad").unwrap();
     let mut out = [0u8; 64];
     let mut sink = SliceSink::new(&mut out);

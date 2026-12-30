@@ -2229,81 +2229,45 @@ struct ValidatedUri<'a> {
 }
 impl ValidatedUri<'_> {
     #[inline]
-    fn write_to_slice(&self, dst: &mut [u8]) {
+    fn write_parts(&self, s: &mut dyn ByteSink) -> Result<(), UriBuildError> {
         if matches!(self.form, TargetForm::Asterisk) {
-            dst[0] = b'*';
-            return;
+            s.try_push(b'*')?;
+            return Ok(());
         }
-        let mut pos = 0usize;
-        if let Some(s) = self.scheme {
-            dst[pos..pos + s.len()].copy_from_slice(s);
-            pos += s.len();
-            dst[pos..pos + 3].copy_from_slice(b"://");
-            pos += 3;
+        if let Some(sc) = self.scheme {
+            s.try_extend_from_slice(sc)?;
+            s.try_extend_from_slice(b"://")?;
         }
         if let Some(h) = self.host {
             if self.bracket_ipv6 {
-                dst[pos] = b'[';
-                pos += 1;
-                dst[pos..pos + h.len()].copy_from_slice(h);
-                pos += h.len();
-                dst[pos] = b']';
-                pos += 1;
+                s.try_push(b'[')?;
+                s.try_extend_from_slice(h)?;
+                s.try_push(b']')?;
             } else {
-                dst[pos..pos + h.len()].copy_from_slice(h);
-                pos += h.len();
+                s.try_extend_from_slice(h)?;
             }
         }
-        if let Some(p) = self.port {
-            dst[pos] = b':';
-            pos += 1;
-            if let Some(n) = crate::_swar::write_u64_slice(p as u64, &mut dst[pos..]) {
-                pos += n;
-            }
-        }
+        write_opt_port(self.port, s)?;
         if let Some(p) = self.path {
-            dst[pos..pos + p.len()].copy_from_slice(p);
-            pos += p.len();
+            s.try_extend_from_slice(p)?;
         }
         if let Some(q) = self.query {
-            dst[pos] = b'?';
-            pos += 1;
-            dst[pos..pos + q.len()].copy_from_slice(q);
+            s.try_push(b'?')?;
+            s.try_extend_from_slice(q)?;
         }
+        Ok(())
+    }
+    #[inline]
+    fn write_to_slice(&self, dst: &mut [u8]) {
+        let mut sink = SliceSink::new(dst);
+        let _ = self.write_parts(&mut sink);
     }
     #[inline(never)]
     fn write_long_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, UriBuildError> {
         if out.is_unbounded() {
             out.reserve(self.total_len);
         }
-        write_atomic(out, |s| {
-            if matches!(self.form, TargetForm::Asterisk) {
-                s.try_push(b'*')?;
-                return Ok(());
-            }
-            if let Some(sc) = self.scheme {
-                s.try_extend_from_slice(sc)?;
-                s.try_extend_from_slice(b"://")?;
-            }
-            if let Some(h) = self.host {
-                if self.bracket_ipv6 {
-                    s.try_push(b'[')?;
-                    s.try_extend_from_slice(h)?;
-                    s.try_push(b']')?;
-                } else {
-                    s.try_extend_from_slice(h)?;
-                }
-            }
-            write_opt_port(self.port, s)?;
-            if let Some(p) = self.path {
-                s.try_extend_from_slice(p)?;
-            }
-            if let Some(q) = self.query {
-                s.try_push(b'?')?;
-                s.try_extend_from_slice(q)?;
-            }
-            Ok(())
-        })
+        write_atomic(out, |s| self.write_parts(s))
     }
 }
 #[doc = "Borrowed, zero-allocation builder for validated RFC 9112 §3.2 HTTP request-targets.\n\nSupports origin-form, absolute-form, authority-form, and asterisk-form targets, automatically brackets bare IPv6 host literals, and emits bytes transactionally into any [`ByteSink`]."]
@@ -2530,6 +2494,26 @@ fn is_dot_segment_in_ref(s: &[u8], d: usize) -> bool {
     (d == 0 || s[d - 1] == b'/') && (is_ref_path_sep(s.get(d + 1)) || (s.get(d + 1) == Some(&b'.') && is_ref_path_sep(s.get(d + 2))))
 }
 type ScannedRefPq<'a> = (&'a [u8], Option<&'a [u8]>, bool);
+#[inline(always)]
+fn scan_pq_masks(s: &[u8], i: usize, qm: u64, mut dm: u64, shift: u32, query_pos: &mut Option<usize>, path_has_dot_seg: &mut bool) {
+    if qm != 0 {
+        *query_pos = Some(i + (qm.trailing_zeros() >> shift) as usize);
+    }
+    if !*path_has_dot_seg {
+        let q_lim = query_pos.unwrap_or(usize::MAX);
+        while dm != 0 {
+            let pos = i + (dm.trailing_zeros() >> shift) as usize;
+            if pos >= q_lim {
+                break;
+            }
+            if is_dot_segment_in_ref(s, pos) {
+                *path_has_dot_seg = true;
+                break;
+            }
+            dm &= dm - 1;
+        }
+    }
+}
 #[inline]
 fn scan_ref_pq_single_pass(s: &[u8], mut i: usize) -> Result<ScannedRefPq<'_>, UriResolveError> {
     let (len, mut query_pos, mut path_has_dot_seg, mut end) = (s.len(), None, false, s.len());
@@ -2540,25 +2524,7 @@ fn scan_ref_pq_single_pass(s: &[u8], mut i: usize) -> Result<ScannedRefPq<'_>, U
                 break;
             }
             if query_pos.is_none() {
-                let qm = byte_mask_16(c, b'?');
-                if qm != 0 {
-                    query_pos = Some(i + qm.trailing_zeros() as usize);
-                }
-                if !path_has_dot_seg {
-                    let mut dm = byte_mask_16(c, b'.');
-                    let q_lim = query_pos.unwrap_or(usize::MAX);
-                    while dm != 0 {
-                        let pos = i + dm.trailing_zeros() as usize;
-                        if pos >= q_lim {
-                            break;
-                        }
-                        if is_dot_segment_in_ref(s, pos) {
-                            path_has_dot_seg = true;
-                            break;
-                        }
-                        dm &= dm - 1;
-                    }
-                }
+                scan_pq_masks(s, i, byte_mask_16(c, b'?') as u64, byte_mask_16(c, b'.') as u64, 0, &mut query_pos, &mut path_has_dot_seg);
             }
             i += 16;
         }
@@ -2568,25 +2534,7 @@ fn scan_ref_pq_single_pass(s: &[u8], mut i: usize) -> Result<ScannedRefPq<'_>, U
                 break;
             }
             if query_pos.is_none() {
-                let qm = _swar::word_has_mask(w, b'?');
-                if qm != 0 {
-                    query_pos = Some(i + (qm.trailing_zeros() >> 3) as usize);
-                }
-                if !path_has_dot_seg {
-                    let mut dm = _swar::word_has_mask(w, b'.');
-                    let q_lim = query_pos.unwrap_or(usize::MAX);
-                    while dm != 0 {
-                        let pos = i + (dm.trailing_zeros() >> 3) as usize;
-                        if pos >= q_lim {
-                            break;
-                        }
-                        if is_dot_segment_in_ref(s, pos) {
-                            path_has_dot_seg = true;
-                            break;
-                        }
-                        dm &= dm - 1;
-                    }
-                }
+                scan_pq_masks(s, i, _swar::word_has_mask(w, b'?'), _swar::word_has_mask(w, b'.'), 3, &mut query_pos, &mut path_has_dot_seg);
             }
             i += 8;
         }

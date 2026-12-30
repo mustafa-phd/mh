@@ -91,13 +91,9 @@ impl AcceptEncoding {
         if mask == 0 {
             return Ok(0);
         }
-        let mut buf = [const { MaybeUninit::<u8>::uninit() }; 96];
-        let mut pos = 0usize;
-        let push = |buf: &mut [MaybeUninit<u8>; 96], pos: &mut usize, src: &[u8]| {
-            // SAFETY: max possible encoded length for 6 codings is 84 <= 96 bytes.
-            unsafe {
-                core::ptr::copy_nonoverlapping(src.as_ptr(), buf.as_mut_ptr().add(*pos).cast::<u8>(), src.len());
-            }
+        let (mut buf, mut pos) = ([0u8; 96], 0usize);
+        let push = |buf: &mut [u8; 96], pos: &mut usize, src: &[u8]| {
+            buf[*pos..*pos + src.len()].copy_from_slice(src);
             *pos += src.len();
         };
         while mask != 0 {
@@ -107,8 +103,7 @@ impl AcceptEncoding {
                 push(&mut buf, &mut pos, b", ");
             }
             push(&mut buf, &mut pos, CODING_NAMES[idx]);
-            let bit = 1u8 << idx;
-            let q = if (self.rejected & bit) != 0 { 0 } else { self.weights[idx] };
+            let q = if (self.rejected & (1u8 << idx)) != 0 { 0 } else { self.weights[idx] };
             if q < 1000 {
                 let qb = [b';', b'q', b'=', b'0', b'.', b'0' + (q / 100) as u8, b'0' + ((q / 10) % 10) as u8, b'0' + (q % 10) as u8];
                 let qlen = if q == 0 {
@@ -123,9 +118,7 @@ impl AcceptEncoding {
                 push(&mut buf, &mut pos, &qb[..qlen]);
             }
         }
-        // SAFETY: `buf[..pos]` was initialized by the loop above.
-        let staged = unsafe { crate::simd::assume_init_slice(&buf, pos) };
-        out.try_extend_from_slice(staged)?;
+        out.try_extend_from_slice(&buf[..pos])?;
         Ok(pos)
     }
 }
@@ -376,14 +369,22 @@ impl<'a> MediaType<'a> {
         Ok(())
     }
     #[inline]
-    fn format_noncanon_uninit(&self, dst: &mut [MaybeUninit<u8>]) -> Option<usize> {
+    fn write_canonical_into(&self, dst: &mut [u8]) {
+        let tl = self.ty.len();
+        let se = tl + 1 + self.subtype.len();
+        dst[..tl].copy_from_slice(self.ty);
+        dst[tl] = b'/';
+        dst[tl + 1..se].copy_from_slice(self.subtype);
+        if !self.params.is_empty() {
+            dst[se..se + 2].copy_from_slice(b"; ");
+            dst[se + 2..].copy_from_slice(self.params);
+        }
+    }
+    #[inline]
+    fn format_noncanon_into(&self, dst: &mut [u8]) -> Option<usize> {
         let mut pos = 0usize;
         self.write_params_to(false, |src| -> Result<(), ()> {
-            let out = dst.get_mut(pos..pos + src.len()).ok_or(())?;
-            // SAFETY: `src` and `MaybeUninit<u8>` have identical layout; writing initialized bytes into `out`.
-            unsafe {
-                core::ptr::copy_nonoverlapping(src.as_ptr(), out.as_mut_ptr().cast::<u8>(), src.len());
-            }
+            dst.get_mut(pos..pos + src.len()).ok_or(())?.copy_from_slice(src);
             pos += src.len();
             Ok(())
         })
@@ -399,54 +400,23 @@ impl<'a> MediaType<'a> {
             if !out.claim_is_zero_fill()
                 && let Some(dst) = out.try_claim_slice(total)
             {
-                let tl = self.ty.len();
-                dst[..tl].copy_from_slice(self.ty);
-                dst[tl] = b'/';
-                let se = tl + 1 + self.subtype.len();
-                dst[tl + 1..se].copy_from_slice(self.subtype);
-                if has_p {
-                    dst[se] = b';';
-                    dst[se + 1] = b' ';
-                    dst[se + 2..].copy_from_slice(self.params);
-                }
+                self.write_canonical_into(dst);
                 return Ok(total);
             }
             if total <= 256 {
-                let mut buf = [const { MaybeUninit::<u8>::uninit() }; 256];
-                let tl = self.ty.len();
-                let se = tl + 1 + self.subtype.len();
-                // SAFETY: `total <= 256` and all destination ranges are disjoint within `buf[..total]`.
-                unsafe {
-                    let bp = buf.as_mut_ptr().cast::<u8>();
-                    core::ptr::copy_nonoverlapping(self.ty.as_ptr(), bp, tl);
-                    *bp.add(tl) = b'/';
-                    core::ptr::copy_nonoverlapping(self.subtype.as_ptr(), bp.add(tl + 1), self.subtype.len());
-                    if has_p {
-                        *bp.add(se) = b';';
-                        *bp.add(se + 1) = b' ';
-                        core::ptr::copy_nonoverlapping(self.params.as_ptr(), bp.add(se + 2), self.params.len());
-                    }
-                }
-                // SAFETY: `buf[..total]` was initialized above.
-                let staged = unsafe { crate::simd::assume_init_slice(&buf, total) };
-                out.try_extend_from_slice(staged)?;
+                let mut buf = [0u8; 256];
+                self.write_canonical_into(&mut buf[..total]);
+                out.try_extend_from_slice(&buf[..total])?;
                 return Ok(total);
             }
         } else if self.ty.len() + 1 + self.subtype.len() + 2 + self.params.len() <= 256 {
-            let mut buf = [const { MaybeUninit::<u8>::uninit() }; 256];
-            if let Some(n) = self.format_noncanon_uninit(&mut buf) {
-                // SAFETY: `format_noncanon_uninit` initialized `buf[..n]`.
-                let staged = unsafe { crate::simd::assume_init_slice(&buf, n) };
-                out.try_extend_from_slice(staged)?;
+            let mut buf = [0u8; 256];
+            if let Some(n) = self.format_noncanon_into(&mut buf) {
+                out.try_extend_from_slice(&buf[..n])?;
                 return Ok(n);
             }
         }
-        let s = out.len();
-        if self.write_params_to(canonical, |x| out.try_extend_from_slice(x)).is_err() {
-            out.truncate(s);
-            return Err(crate::SinkOverflow);
-        }
-        Ok(out.len() - s)
+        marbhttp_header_secure::write_atomic(out, |o| self.write_params_to(canonical, |x| o.try_extend_from_slice(x)))
     }
     #[doc = "Encodes this `MediaType` (including parameters) into `out` without allocation."]
     #[inline(always)]
@@ -1293,12 +1263,11 @@ impl<'b, 'r> NegotiateOps<'b, 'r> for LangNegOps {
     }
 }
 #[inline]
-fn negotiate_single_chunk<'b, 'r, const CAP: usize, O: NegotiateOps<'b, 'r>, I: Iterator<Item = O::Range>>(offered: &[&'b [u8]], ranges_iter: I) -> Option<&'b [u8]> {
-    let (mut parsed, mut orig, mut scores, mut best, mut bsc) =
-        ([const { MaybeUninit::<O::Cand>::uninit() }; CAP], [const { MaybeUninit::<u8>::uninit() }; CAP], [const { MaybeUninit::<(u16, u16)>::uninit() }; CAP], None, (0u16, 0u16));
+fn negotiate_chunk_into<'b, 'r, const CAP: usize, O: NegotiateOps<'b, 'r>, I: Iterator<Item = O::Range>>(offered: &[&'b [u8]], ranges_iter: I, best: &mut Option<&'b [u8]>, bsc: &mut (u16, u16)) {
+    let (mut parsed, mut orig, mut scores) = ([const { MaybeUninit::<O::Cand>::uninit() }; CAP], [const { MaybeUninit::<u8>::uninit() }; CAP], [const { MaybeUninit::<(u16, u16)>::uninit() }; CAP]);
     let n = parse_chunk::<CAP, O::Cand>(offered, &mut O::parse_cand, &mut parsed, &mut orig, &mut scores);
     if n == 0 {
-        return None;
+        return;
     }
     // SAFETY: `parse_chunk` initialized the first `n <= CAP` elements of `parsed`, `orig`, and `scores`.
     let (ps, os, ss) = unsafe { (crate::simd::assume_init_slice(&parsed, n), crate::simd::assume_init_slice(&orig, n), crate::simd::assume_init_slice_mut(&mut scores, n)) };
@@ -1306,7 +1275,12 @@ fn negotiate_single_chunk<'b, 'r, const CAP: usize, O: NegotiateOps<'b, 'r>, I: 
     for item in ranges_iter {
         O::score_range(&item, ps, &idx, ss);
     }
-    pick_best(offered, os, ss, &mut best, &mut bsc);
+    pick_best(offered, os, ss, best, bsc);
+}
+#[inline]
+fn negotiate_single_chunk<'b, 'r, const CAP: usize, O: NegotiateOps<'b, 'r>, I: Iterator<Item = O::Range>>(offered: &[&'b [u8]], ranges_iter: I) -> Option<&'b [u8]> {
+    let (mut best, mut bsc) = (None, (0u16, 0u16));
+    negotiate_chunk_into::<CAP, O, I>(offered, ranges_iter, &mut best, &mut bsc);
     best
 }
 #[cold]
@@ -1343,20 +1317,9 @@ fn negotiate_core_large<'b, 'r, O: NegotiateOps<'b, 'r>, I: Iterator<Item = O::R
     }
     #[cfg(not(feature = "alloc"))]
     {
-        let (mut parsed, mut orig, mut scores, mut best, mut bsc) =
-            ([const { MaybeUninit::<O::Cand>::uninit() }; 32], [const { MaybeUninit::<u8>::uninit() }; 32], [const { MaybeUninit::<(u16, u16)>::uninit() }; 32], None, (0u16, 0u16));
+        let (mut best, mut bsc) = (None, (0u16, 0u16));
         for chunk in offered.chunks(32) {
-            let n = parse_chunk::<32, O::Cand>(chunk, &mut O::parse_cand, &mut parsed, &mut orig, &mut scores);
-            if n == 0 {
-                continue;
-            }
-            // SAFETY: `parse_chunk` initialized the first `n <= 32` elements of `parsed`, `orig`, and `scores`.
-            let (ps, os, ss) = unsafe { (crate::simd::assume_init_slice(&parsed, n), crate::simd::assume_init_slice(&orig, n), crate::simd::assume_init_slice_mut(&mut scores, n)) };
-            let idx = CandBuckets::build_n(ps.len(), |i, seed| O::hash_cand(&ps[i], seed));
-            for item in ranges_iter.clone() {
-                O::score_range(&item, ps, &idx, ss);
-            }
-            pick_best(chunk, os, ss, &mut best, &mut bsc);
+            negotiate_chunk_into::<32, O, I>(chunk, ranges_iter.clone(), &mut best, &mut bsc);
         }
         best
     }
@@ -1842,7 +1805,7 @@ impl<'a> ContentEncoding<'a> {
     #[doc = "Formats this `Content-Encoding` header value into `dst` without allocation, returning `None` if `dst` is too small."]
     #[inline]
     pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> {
-        crate::format_raw_token_list_uninit(self.raw, crate::simd::slice_as_uninit_mut(dst))
+        crate::format_raw_token_list(self.raw, dst)
     }
 }
 crate::impl_typed_header!(ContentEncoding<'a>, MediaError, ContentEncoding);
