@@ -211,7 +211,7 @@ impl ClearSiteData {
             out.try_extend_from_slice(b"\"*\"")?;
             return Ok(3);
         }
-        const DIRECTIVES: [(ClearSiteData, &[u8]); 5] = [
+        static DIRECTIVES: [(ClearSiteData, &[u8]); 5] = [
             (ClearSiteData::CACHE, b"\"cache\""),
             (ClearSiteData::COOKIES, b"\"cookies\""),
             (ClearSiteData::STORAGE, b"\"storage\""),
@@ -387,66 +387,60 @@ pub enum PermissionsAllowlist<'a> {
     Origins(&'a [&'a [u8]]),
 }
 
-const MAX_BUILDER_ORIGINS: usize = 64;
-const MAX_BUILDER_DIRECTIVES: usize = 32;
-
 #[inline(never)]
 fn encode_permissions_policy_dyn(directives: &[(&[u8], PermissionsAllowlist<'_>)], out: &mut dyn ByteSink) -> Result<usize, BrowserSecError> {
     ensure!(!directives.is_empty(), BrowserSecError::Empty);
-    ensure!(directives.len() <= MAX_BUILDER_DIRECTIVES, BrowserSecError::Overflow);
-    const EMPTY_PARAMS: &[sfv::ParamEntry<'static>] = &[];
-    const SELF_ITEM: &[sfv::ItemEntry<'static>] = &[(sfv::BareItem::Token(b"self"), EMPTY_PARAMS)];
-    const EMPTY_ITEMS: &[sfv::ItemEntry<'static>] = &[];
-
-    let mut item_pool: [sfv::ItemEntry<'_>; MAX_BUILDER_ORIGINS] = [(sfv::BareItem::Token(b"self"), EMPTY_PARAMS); MAX_BUILDER_ORIGINS];
-    let mut item_ranges: [(usize, usize); MAX_BUILDER_DIRECTIVES] = [(0, 0); MAX_BUILDER_DIRECTIVES];
-    let mut pool_len = 0usize;
-
-    for (idx, &(_feat, allowlist)) in directives.iter().enumerate() {
+    for &(feat, allowlist) in directives {
+        ensure!(sfv::is_valid_key(feat), BrowserSecError::InvalidValue);
         match allowlist {
             PermissionsAllowlist::None | PermissionsAllowlist::All | PermissionsAllowlist::SelfOnly => {}
-            PermissionsAllowlist::SelfAndOrigins(origins) => {
-                let start = pool_len;
-                ensure!(pool_len + 1 + origins.len() <= MAX_BUILDER_ORIGINS, BrowserSecError::Overflow);
-                item_pool[pool_len] = (sfv::BareItem::Token(b"self"), EMPTY_PARAMS);
-                pool_len += 1;
+            PermissionsAllowlist::SelfAndOrigins(origins) | PermissionsAllowlist::Origins(origins) => {
                 for &orig in origins {
                     ensure!(is_valid_permissions_origin(orig), BrowserSecError::InvalidValue);
-                    item_pool[pool_len] = (sfv::BareItem::String(orig), EMPTY_PARAMS);
-                    pool_len += 1;
                 }
-                item_ranges[idx] = (start, pool_len);
-            }
-            PermissionsAllowlist::Origins(origins) => {
-                let start = pool_len;
-                ensure!(pool_len + origins.len() <= MAX_BUILDER_ORIGINS, BrowserSecError::Overflow);
-                for &orig in origins {
-                    ensure!(is_valid_permissions_origin(orig), BrowserSecError::InvalidValue);
-                    item_pool[pool_len] = (sfv::BareItem::String(orig), EMPTY_PARAMS);
-                    pool_len += 1;
-                }
-                item_ranges[idx] = (start, pool_len);
             }
         }
     }
-
-    let mut dict_entries: [sfv::DictMemberEntry<'_>; MAX_BUILDER_DIRECTIVES] = [(b"", sfv::MemberEntry::InnerList(EMPTY_ITEMS, EMPTY_PARAMS)); MAX_BUILDER_DIRECTIVES];
-    for (idx, &(feat, allowlist)) in directives.iter().enumerate() {
-        let member = match allowlist {
-            PermissionsAllowlist::None => sfv::MemberEntry::InnerList(EMPTY_ITEMS, EMPTY_PARAMS),
-            PermissionsAllowlist::All => sfv::MemberEntry::Item(sfv::BareItem::Token(b"*"), EMPTY_PARAMS),
-            PermissionsAllowlist::SelfOnly => sfv::MemberEntry::InnerList(SELF_ITEM, EMPTY_PARAMS),
-            PermissionsAllowlist::SelfAndOrigins(_) | PermissionsAllowlist::Origins(_) => {
-                let (s, e) = item_ranges[idx];
-                sfv::MemberEntry::InnerList(&item_pool[s..e], EMPTY_PARAMS)
+    write_atomic(out, |s| -> Result<(), BrowserSecError> {
+        let mut emitted = false;
+        for (idx, &(feat, _)) in directives.iter().enumerate() {
+            if directives[..idx].iter().any(|&(k, _)| k == feat) {
+                continue;
             }
-        };
-        dict_entries[idx] = (feat, member);
-    }
-
-    sfv::encode_dict_members(&dict_entries[..directives.len()], out).map_err(|e| match e {
-        sfv::SfvError::Overflow => BrowserSecError::Overflow,
-        _ => BrowserSecError::InvalidValue,
+            let allowlist = directives[idx..].iter().rev().find(|&&(k, _)| k == feat).map_or(directives[idx].1, |&(_, a)| a);
+            if emitted {
+                s.try_extend_from_slice(b", ")?;
+            }
+            s.try_extend_from_slice(feat)?;
+            match allowlist {
+                PermissionsAllowlist::None => s.try_extend_from_slice(b"=()")?,
+                PermissionsAllowlist::All => s.try_extend_from_slice(b"=*")?,
+                PermissionsAllowlist::SelfOnly => s.try_extend_from_slice(b"=(self)")?,
+                PermissionsAllowlist::SelfAndOrigins(origins) => {
+                    s.try_extend_from_slice(b"=(self")?;
+                    for &orig in origins {
+                        s.try_extend_from_slice(b" \"")?;
+                        s.try_extend_from_slice(orig)?;
+                        s.try_push(b'"')?;
+                    }
+                    s.try_push(b')')?;
+                }
+                PermissionsAllowlist::Origins(origins) => {
+                    s.try_extend_from_slice(b"=(")?;
+                    for (oi, &orig) in origins.iter().enumerate() {
+                        if oi > 0 {
+                            s.try_push(b' ')?;
+                        }
+                        s.try_push(b'"')?;
+                        s.try_extend_from_slice(orig)?;
+                        s.try_push(b'"')?;
+                    }
+                    s.try_push(b')')?;
+                }
+            }
+            emitted = true;
+        }
+        Ok(())
     })
 }
 
@@ -736,52 +730,10 @@ impl<'a> HardenedResponseHeaders<'a> {
         self.write_http1_headers_dyn(&mut crate::sink::DynSinkRef(out))
     }
 
-    /// Inserts or replaces all configured security headers into `headers` using [`crate::HeaderMap::typed_insert`].
+    /// Inserts or replaces all configured security headers into `headers` using [`crate::HeaderMap::insert`].
     #[cfg(feature = "alloc")]
     pub fn apply_to_header_map(&self, headers: &mut crate::HeaderMap) -> Result<(), crate::SecureError> {
-        fn insert_typed<'h, H: TypedHeader<'h>>(headers: &mut crate::HeaderMap, value: &H) -> Result<(), crate::SecureError> {
-            match headers.typed_insert(value) {
-                Ok(_) => Ok(()),
-                Err(crate::TypedInsertError::Header(e)) => Err(e),
-                Err(crate::TypedInsertError::Encode(_)) => Err(crate::SecureError::Parse(crate::ParseError::Invalid)),
-            }
-        }
-        if let Some(ref v) = self.coop {
-            insert_typed(headers, v)?;
-        }
-        if let Some(ref v) = self.coep {
-            insert_typed(headers, v)?;
-        }
-        if let Some(ref v) = self.corp {
-            insert_typed(headers, v)?;
-        }
-        if let Some(ref v) = self.origin_agent_cluster {
-            insert_typed(headers, v)?;
-        }
-        if let Some(ref v) = self.referrer_policy {
-            insert_typed(headers, v)?;
-        }
-        if let Some(ref v) = self.x_content_type_options {
-            insert_typed(headers, v)?;
-        }
-        if let Some(ref v) = self.x_frame_options {
-            insert_typed(headers, v)?;
-        }
-        if let Some(ref v) = self.x_dns_prefetch_control {
-            insert_typed(headers, v)?;
-        }
-        if let Some(ref v) = self.x_permitted_cross_domain_policies {
-            insert_typed(headers, v)?;
-        }
-        if let Some(ref v) = self.permissions_policy {
-            insert_typed(headers, v)?;
-        }
-        if let Some(ref v) = self.clear_site_data
-            && !v.is_empty()
-        {
-            insert_typed(headers, v)?;
-        }
-        Ok(())
+        self.visit_headers(|name, val| headers.insert(name, val).map(|_| ()))
     }
 }
 #[doc = "Result of evaluating W3C Fetch Metadata CSRF / Resource Isolation Policy."]

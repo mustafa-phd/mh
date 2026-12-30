@@ -505,10 +505,8 @@ fn validate_value_inline(value: &[u8], cfg: &SecureConfig) -> Result<(), BinaryH
     bail_if!(value.len() > cfg.max_value, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
     validate_value_syntax(value)
 }
-#[doc = "Validates a binary HTTP header value against control-byte, OWS, and length policies."]
-#[doc(hidden)]
 #[inline(never)]
-pub fn validate_value(value: &[u8], cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
+fn validate_value(value: &[u8], cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
     validate_value_inline(value, cfg)
 }
 #[doc = "Returns `true` when `name` is a sensitive HTTP header (`cookie`, `x-api-key`, `set-cookie`, `authorization`, or `proxy-authorization`) that must use `NeverIndexed`."]
@@ -536,22 +534,16 @@ pub fn is_forbidden_header_name(name: &[u8]) -> bool {
             _ => false,
         }
 }
-#[doc = "Returns `true` when a regular header `(name, value)` is forbidden in HTTP/2 or HTTP/3."]
-#[doc(hidden)]
 #[inline(always)]
-pub fn is_forbidden_regular(name: &[u8], value: &[u8]) -> bool {
+fn is_forbidden_regular(name: &[u8], value: &[u8]) -> bool {
     (name == b"te" && value != b"trailers") || is_forbidden_header_name(name)
 }
-#[doc = "Returns `true` when `s` is a syntactically valid RFC 3986 URI scheme."]
-#[doc(hidden)]
 #[inline(always)]
-pub fn scheme_valid(s: &[u8]) -> bool {
+fn scheme_valid(s: &[u8]) -> bool {
     crate::uri::scheme_valid(s)
 }
-#[doc = "Returns `true` when `auth` contains a non-empty `:port` suffix."]
-#[doc(hidden)]
 #[inline]
-pub fn has_non_empty_port(auth: &[u8]) -> bool {
+fn has_non_empty_port(auth: &[u8]) -> bool {
     crate::uri::has_non_empty_port(auth)
 }
 #[inline(always)]
@@ -570,10 +562,8 @@ fn validate_regular_val(name: &[u8], value: &[u8], static_val: bool, non_forbidd
 fn host_valid_outlined(value: &[u8]) -> bool {
     host_valid(value)
 }
-#[doc = "Parses and validates a `content-length` value, enforcing duplicate and `max_content_length` limits."]
-#[doc(hidden)]
 #[inline(never)]
-pub fn parse_cl_checked(value: &[u8], current: &mut Option<u64>, cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
+fn parse_cl_checked(value: &[u8], current: &mut Option<u64>, cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
     bail_if!(value.len() > cfg.max_value, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
     let Some(cl) = parse_content_length(value) else {
         validate_value(value, cfg)?;
@@ -603,10 +593,8 @@ fn path_valid_provenance(path: &[u8], method: &[u8], pchar_clean: bool, cfg: &Se
 pub fn path_valid(path: &[u8], method: &[u8], cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
     path_valid_provenance(path, method, false, cfg)
 }
-#[doc = "Parses a 3-digit HTTP/2 or HTTP/3 `:status` pseudo-header value (`100..=599`, excluding `101`)."]
-#[doc(hidden)]
 #[inline]
-pub fn parse_status(v: &[u8]) -> Option<u16> {
+fn parse_status(v: &[u8]) -> Option<u16> {
     let &[a, b, c] = v else { return None };
     let (d0, d1, d2) = (a.wrapping_sub(b'0'), b.wrapping_sub(b'0'), c.wrapping_sub(b'0'));
     if d0 == 0 || d0 > 5 || d1 > 9 || d2 > 9 {

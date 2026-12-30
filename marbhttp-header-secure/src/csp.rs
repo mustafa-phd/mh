@@ -598,10 +598,8 @@ impl<'a> CspPolicy<'a> {
         CspDirectiveIter { rest: self.raw }
     }
 
-    /// Looks up a standard directive using W3C CSP Level 3 first-directive-wins semantics.
     #[inline]
-    pub fn get(&self, directive: CspDirective) -> Option<CspDirectiveEntry<'a>> {
-        let target = directive.as_bytes();
+    fn find_directive(&self, target: &[u8]) -> Option<(&'a [u8], &'a [u8])> {
         let mut rest = self.raw;
         while let Some(seg) = split_next_byte(&mut rest, b';') {
             let mut s = 0usize;
@@ -617,34 +615,24 @@ impl<'a> CspPolicy<'a> {
             }
             let name = &seg[s..e];
             if name.len() == target.len() && eq_ascii_ci_fast(name, target) {
-                return Some(CspDirectiveEntry { name, kind: Some(directive), value: trim_ows(&seg[e..]) });
+                return Some((name, trim_ows(&seg[e..])));
             }
         }
         None
     }
 
+    /// Looks up a standard directive using W3C CSP Level 3 first-directive-wins semantics.
+    #[inline]
+    pub fn get(&self, directive: CspDirective) -> Option<CspDirectiveEntry<'a>> {
+        let (name, value) = self.find_directive(directive.as_bytes())?;
+        Some(CspDirectiveEntry { name, kind: Some(directive), value })
+    }
+
     /// Looks up a directive by ASCII case-insensitive name using W3C CSP Level 3 first-directive-wins semantics.
     #[inline]
     pub fn get_name(&self, target: &[u8]) -> Option<CspDirectiveEntry<'a>> {
-        let mut rest = self.raw;
-        while let Some(seg) = split_next_byte(&mut rest, b';') {
-            let mut s = 0usize;
-            while s < seg.len() && is_csp_ws(seg[s]) {
-                s += 1;
-            }
-            if s >= seg.len() {
-                continue;
-            }
-            let mut e = s;
-            while e < seg.len() && !is_csp_ws(seg[e]) {
-                e += 1;
-            }
-            let name = &seg[s..e];
-            if name.len() == target.len() && eq_ascii_ci_fast(name, target) {
-                return Some(CspDirectiveEntry { name, kind: CspDirective::from_bytes(name), value: trim_ows(&seg[e..]) });
-            }
-        }
-        None
+        let (name, value) = self.find_directive(target)?;
+        Some(CspDirectiveEntry { name, kind: CspDirective::from_bytes(name), value })
     }
 }
 
@@ -772,77 +760,60 @@ fn validate_csp_source(src: CspSource<'_>) -> Result<usize, CspError> {
     }
 }
 
-#[inline]
-fn write_csp_source_to_slice(src: CspSource<'_>, dst: &mut [u8], pos: &mut usize) {
+#[inline(always)]
+fn write_csp_source_validated<S: ByteSink + ?Sized>(src: CspSource<'_>, out: &mut S) -> Result<(), SinkOverflow> {
     match src {
-        CspSource::Keyword(kw) => {
-            let b = kw.as_bytes();
-            dst[*pos..*pos + b.len()].copy_from_slice(b);
-            *pos += b.len();
-        }
-        CspSource::Raw(raw) => {
-            dst[*pos..*pos + raw.len()].copy_from_slice(raw);
-            *pos += raw.len();
-        }
-        CspSource::Nonce(val) => {
-            dst[*pos..*pos + 7].copy_from_slice(b"'nonce-");
-            *pos += 7;
-            dst[*pos..*pos + val.len()].copy_from_slice(val);
-            *pos += val.len();
-            dst[*pos] = b'\'';
-            *pos += 1;
-        }
-        CspSource::Hash(alg, val) => {
-            let p = alg.prefix_bytes();
-            dst[*pos..*pos + p.len()].copy_from_slice(p);
-            *pos += p.len();
-            dst[*pos..*pos + val.len()].copy_from_slice(val);
-            *pos += val.len();
-            dst[*pos] = b'\'';
-            *pos += 1;
-        }
-    }
-}
-
-#[inline]
-fn write_csp_source_validated(src: CspSource<'_>, out: &mut dyn ByteSink) -> Result<(), CspError> {
-    match src {
-        CspSource::Keyword(kw) => Ok(out.try_extend_from_slice(kw.as_bytes())?),
-        CspSource::Raw(raw) => Ok(out.try_extend_from_slice(raw)?),
+        CspSource::Keyword(kw) => out.try_extend_from_slice(kw.as_bytes()),
+        CspSource::Raw(raw) => out.try_extend_from_slice(raw),
         CspSource::Nonce(val) => {
             out.try_extend_from_slice(b"'nonce-")?;
             out.try_extend_from_slice(val)?;
-            Ok(out.try_push(b'\'')?)
+            out.try_push(b'\'')
         }
         CspSource::Hash(alg, val) => {
             out.try_extend_from_slice(alg.prefix_bytes())?;
             out.try_extend_from_slice(val)?;
-            Ok(out.try_push(b'\'')?)
+            out.try_push(b'\'')
         }
     }
 }
 
-#[cold]
+#[inline(always)]
+fn write_directive_parts<S: ByteSink + ?Sized>(s: &mut S, need_semi: bool, name: &[u8], sources: &[CspSource<'_>], extra: Option<CspSource<'_>>) -> Result<(), SinkOverflow> {
+    if need_semi {
+        s.try_extend_from_slice(b"; ")?;
+    }
+    s.try_extend_from_slice(name)?;
+    for &src in sources {
+        s.try_push(b' ')?;
+        write_csp_source_validated(src, s)?;
+    }
+    if let Some(src) = extra {
+        s.try_push(b' ')?;
+        write_csp_source_validated(src, s)?;
+    }
+    Ok(())
+}
+
 #[inline(never)]
-fn write_directive_long_dyn(out: &mut dyn ByteSink, total_len: usize, need_semi: bool, name: &[u8], sources: &[CspSource<'_>], extra: Option<CspSource<'_>>) -> Result<(), CspError> {
+fn write_directive_dyn(out: &mut dyn ByteSink, need_semi: bool, name: &[u8], sources: &[CspSource<'_>], extra: Option<CspSource<'_>>) -> Result<(), CspError> {
+    let mut total_len = if need_semi { 2 } else { 0 } + name.len();
+    for &src in sources {
+        total_len += 1 + validate_csp_source(src)?;
+    }
+    if let Some(src) = extra {
+        total_len += 1 + validate_csp_source(src)?;
+    }
+    if !out.claim_is_zero_fill()
+        && let Some(dst) = out.try_claim_slice(total_len)
+    {
+        let _ = write_directive_parts(&mut crate::SliceSink::new(dst), need_semi, name, sources, extra);
+        return Ok(());
+    }
     if out.is_unbounded() {
         out.reserve(total_len);
     }
-    write_atomic(out, |s| -> Result<(), CspError> {
-        if need_semi {
-            s.try_extend_from_slice(b"; ")?;
-        }
-        s.try_extend_from_slice(name)?;
-        for &src in sources {
-            s.try_push(b' ')?;
-            write_csp_source_validated(src, s)?;
-        }
-        if let Some(src) = extra {
-            s.try_push(b' ')?;
-            write_csp_source_validated(src, s)?;
-        }
-        Ok(())
-    })?;
+    write_atomic(out, |s| write_directive_parts(s, need_semi, name, sources, extra))?;
     Ok(())
 }
 
@@ -874,39 +845,9 @@ impl<'s, S: ByteSink + ?Sized> CspBuilder<'s, S> {
         self.out.len().saturating_sub(self.start_len)
     }
 
-    #[inline]
+    #[inline(always)]
     fn write_directive(&mut self, name: &[u8], sources: &[CspSource<'_>], extra: Option<CspSource<'_>>) -> Result<&mut Self, CspError> {
-        let need_semi = self.has_directive_in_policy;
-        let mut total_len = if need_semi { 2 } else { 0 } + name.len();
-        for &src in sources {
-            total_len += 1 + validate_csp_source(src)?;
-        }
-        if let Some(src) = extra {
-            total_len += 1 + validate_csp_source(src)?;
-        }
-        if total_len <= 256 {
-            let (mut buf, mut pos) = ([0u8; 256], 0usize);
-            if need_semi {
-                buf[0] = b';';
-                buf[1] = b' ';
-                pos = 2;
-            }
-            buf[pos..pos + name.len()].copy_from_slice(name);
-            pos += name.len();
-            for &src in sources {
-                buf[pos] = b' ';
-                pos += 1;
-                write_csp_source_to_slice(src, &mut buf, &mut pos);
-            }
-            if let Some(src) = extra {
-                buf[pos] = b' ';
-                pos += 1;
-                write_csp_source_to_slice(src, &mut buf, &mut pos);
-            }
-            self.out.try_extend_from_slice(&buf[..pos])?;
-        } else {
-            write_directive_long_dyn(&mut crate::sink::DynSinkRef(self.out), total_len, need_semi, name, sources, extra)?;
-        }
+        write_directive_dyn(&mut crate::sink::DynSinkRef(self.out), self.has_directive_in_policy, name, sources, extra)?;
         self.has_directive_in_policy = true;
         self.has_policy = true;
         Ok(self)

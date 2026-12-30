@@ -866,13 +866,7 @@ impl HttpDate {
     #[doc = "Converts a `std::time::SystemTime` to an [`HttpDate`] (truncating sub-second precision), returning `None` if outside `0000-01-01T00:00:00Z..=9999-12-31T23:59:59Z`."]
     #[inline]
     pub fn from_system_time(time: std::time::SystemTime) -> Option<Self> {
-        Self::from_unix_secs(match time.duration_since(std::time::UNIX_EPOCH) {
-            Ok(d) => i64::try_from(d.as_secs()).ok()?,
-            Err(e) => {
-                let d = e.duration();
-                i64::try_from(d.as_secs()).ok()?.checked_add(i64::from(d.subsec_nanos() != 0))?.checked_neg()?
-            }
-        })
+        Self::from_unix_secs(system_time_to_unix_secs(time)?)
     }
     #[cfg(feature = "std")]
     #[doc = "Converts this [`HttpDate`] to a `std::time::SystemTime`, returning `None` if invalid or out of platform `SystemTime` range."]
@@ -931,6 +925,17 @@ impl core::fmt::Display for HttpDate {
         f.write_str(core::str::from_utf8(&arr).map_err(|_| core::fmt::Error)?)
     }
 }
+#[cfg(feature = "std")]
+#[inline]
+fn system_time_to_unix_secs(time: std::time::SystemTime) -> Option<i64> {
+    match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).ok(),
+        Err(e) => {
+            let d = e.duration();
+            i64::try_from(d.as_secs()).ok()?.checked_add(i64::from(d.subsec_nanos() != 0))?.checked_neg()
+        }
+    }
+}
 #[inline]
 fn is_ip_literal(host: &[u8]) -> bool {
     if host.is_empty() {
@@ -944,6 +949,17 @@ fn is_ip_literal(host: &[u8]) -> bool {
     }
     crate::uri::_fast_canonical_ipv4(host)
 }
+#[inline]
+fn domain_matches_non_ip(request_host: &[u8], cd: &[u8]) -> bool {
+    if crate::eq_ascii_ci_fast(request_host, cd) {
+        return true;
+    }
+    if request_host.len() <= cd.len() {
+        return false;
+    }
+    let split = request_host.len() - cd.len();
+    request_host[split - 1] == b'.' && crate::eq_ascii_ci_fast(&request_host[split..], cd)
+}
 #[doc = "Returns `true` if `request_host` domain-matches `cookie_domain` per RFC 6265 §5.1.3.\n\nStrips a single leading `.` from `cookie_domain` (per RFC 6265 §5.2.3), performs ASCII case-insensitive comparison, and forbids suffix-matching against IPv4 or IPv6 literals."]
 pub fn domain_matches(request_host: &[u8], cookie_domain: &[u8]) -> bool {
     let cd = cookie_domain.strip_prefix(b".").unwrap_or(cookie_domain);
@@ -953,11 +969,7 @@ pub fn domain_matches(request_host: &[u8], cookie_domain: &[u8]) -> bool {
     if crate::eq_ascii_ci_fast(request_host, cd) {
         return true;
     }
-    if request_host.len() <= cd.len() {
-        return false;
-    }
-    let split = request_host.len() - cd.len();
-    if request_host[split - 1] != b'.' || !crate::eq_ascii_ci_fast(&request_host[split..], cd) {
+    if !domain_matches_non_ip(request_host, cd) {
         return false;
     }
     !is_ip_literal(request_host)
@@ -1078,6 +1090,56 @@ fn is_valid_host_bytes(host: &[u8]) -> bool {
 #[inline]
 fn has_secure_or_host_prefix(name: &[u8]) -> bool {
     name.len() >= 7 && name[0] == b'_' && name[1] == b'_' && ((name[6] == b'-' && eq_ascii_4(name, 2, b"host")) || (name.len() >= 9 && name[8] == b'-' && eq_ascii_4(name, 2, b"secu") && eq_ascii_4(name, 4, b"cure")))
+}
+
+#[cfg(feature = "alloc")]
+const MATCH_STACK_CAP: usize = 64;
+
+#[cfg(feature = "alloc")]
+struct SlotStage {
+    buf: [u32; MATCH_STACK_CAP],
+    len: usize,
+    heap: Vec<u32>,
+}
+
+#[cfg(feature = "alloc")]
+impl SlotStage {
+    #[inline(always)]
+    const fn new() -> Self {
+        Self { buf: [0; MATCH_STACK_CAP], len: 0, heap: Vec::new() }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, idx: u32) {
+        if self.heap.is_empty() {
+            if self.len < MATCH_STACK_CAP {
+                self.buf[self.len] = idx;
+                self.len += 1;
+                return;
+            }
+            self.heap.reserve(MATCH_STACK_CAP * 2);
+            self.heap.extend_from_slice(&self.buf);
+        }
+        self.heap.push(idx);
+    }
+
+    #[inline(always)]
+    fn as_slice(&self) -> &[u32] {
+        if self.heap.is_empty() {
+            &self.buf[..self.len]
+        } else {
+            self.heap.as_slice()
+        }
+    }
+
+    #[inline(always)]
+    fn as_mut_slice(&mut self) -> &mut [u32] {
+        if self.heap.is_empty() {
+            &mut self.buf[..self.len]
+        } else {
+            self.heap.as_mut_slice()
+        }
+    }
 }
 
 #[cfg(feature = "alloc")]
@@ -1421,23 +1483,75 @@ impl CookieJar {
         self.dead_bytes = self.dead_bytes.saturating_add(bytes);
     }
 
+    #[inline(always)]
+    fn delete_empty_domain_bucket(&mut self, bucket: usize) {
+        if self.domain_chains[bucket].count == 0 {
+            let chains = &mut self.domain_chains;
+            self.domain_table.delete_at(bucket, |dst, src| chains[dst] = chains[src]);
+        }
+    }
+
+    #[inline(always)]
+    fn unlink_node(&mut self, bucket: usize, prev: u32, cur: u32, next: u32) {
+        if prev == COOKIE_SLOT_NONE {
+            self.domain_chains[bucket].head = next;
+        } else {
+            self.slots[prev as usize].next_in_domain = next;
+        }
+        self.domain_chains[bucket].count = self.domain_chains[bucket].count.saturating_sub(1);
+        self.free_slot(cur);
+    }
+
+    fn retain_in_bucket(&mut self, bucket: usize, mut keep: impl FnMut(u32, CookieSlot) -> bool) -> usize {
+        let mut removed = 0usize;
+        let mut prev = COOKIE_SLOT_NONE;
+        let mut cur = self.domain_chains[bucket].head;
+        while cur != COOKIE_SLOT_NONE {
+            let slot = self.slots[cur as usize];
+            let next = slot.next_in_domain;
+            if keep(cur, slot) {
+                prev = cur;
+            } else {
+                self.unlink_node(bucket, prev, cur, next);
+                removed += 1;
+            }
+            cur = next;
+        }
+        self.delete_empty_domain_bucket(bucket);
+        removed
+    }
+
+    fn retain_all(&mut self, mut keep: impl FnMut(u32, CookieSlot) -> bool) -> usize {
+        if self.len == 0 {
+            return 0;
+        }
+        let mut removed = 0usize;
+        let mut bucket = 0usize;
+        while bucket < self.domain_table.keys.len() {
+            if self.domain_table.keys[bucket] != INTMAP_EMPTY {
+                let before_len = self.domain_table.len;
+                removed += self.retain_in_bucket(bucket, &mut keep);
+                // If backward-shift deletion removed this bucket, re-check the same index.
+                if self.domain_table.len < before_len {
+                    continue;
+                }
+            }
+            bucket += 1;
+        }
+        if removed > 0 {
+            self.maybe_compact();
+        }
+        removed
+    }
+
     fn unlink_slot_from_bucket(&mut self, bucket: usize, target_idx: u32) -> bool {
         let mut prev = COOKIE_SLOT_NONE;
         let mut cur = self.domain_chains[bucket].head;
         while cur != COOKIE_SLOT_NONE {
             let next = self.slots[cur as usize].next_in_domain;
             if cur == target_idx {
-                if prev == COOKIE_SLOT_NONE {
-                    self.domain_chains[bucket].head = next;
-                } else {
-                    self.slots[prev as usize].next_in_domain = next;
-                }
-                self.domain_chains[bucket].count = self.domain_chains[bucket].count.saturating_sub(1);
-                if self.domain_chains[bucket].count == 0 {
-                    let chains = &mut self.domain_chains;
-                    self.domain_table.delete_at(bucket, |dst, src| chains[dst] = chains[src]);
-                }
-                self.free_slot(target_idx);
+                self.unlink_node(bucket, prev, cur, next);
+                self.delete_empty_domain_bucket(bucket);
                 return true;
             }
             prev = cur;
@@ -1450,45 +1564,86 @@ impl CookieJar {
         let Some(bucket) = self.find_domain_bucket(domain) else {
             return false;
         };
+        let mut prev = COOKIE_SLOT_NONE;
         let mut cur = self.domain_chains[bucket].head;
         while cur != COOKIE_SLOT_NONE {
             let slot = self.slots[cur as usize];
+            let next = slot.next_in_domain;
             if slot.name.as_slice(&self.buf) == name && slot.path.as_slice(&self.buf) == path {
-                let removed = self.unlink_slot_from_bucket(bucket, cur);
+                self.unlink_node(bucket, prev, cur, next);
+                self.delete_empty_domain_bucket(bucket);
                 self.maybe_compact();
-                return removed;
+                return true;
+            }
+            prev = cur;
+            cur = next;
+        }
+        false
+    }
+
+    #[inline]
+    fn purge_expired_in_bucket(&mut self, bucket: usize, now_secs: i64, exclude_slot: Option<u32>) -> usize {
+        self.retain_in_bucket(bucket, |cur, slot| Some(cur) == exclude_slot || !slot.is_expired_at(now_secs))
+    }
+
+    #[inline]
+    fn bucket_has_conflicting_secure(&self, bucket: usize, allow_host_only: bool, name: &[u8], cookie_path: &[u8], now_secs: i64) -> bool {
+        let mut cur = self.domain_chains[bucket].head;
+        while cur != COOKIE_SLOT_NONE {
+            let slot = self.slots[cur as usize];
+            if slot.is_secure() && !slot.is_expired_at(now_secs) && (allow_host_only || !slot.is_host_only()) && slot.name.as_slice(&self.buf) == name {
+                let existing_path = slot.path.as_slice(&self.buf);
+                if path_matches(cookie_path, existing_path) || path_matches(existing_path, cookie_path) {
+                    return true;
+                }
             }
             cur = slot.next_in_domain;
         }
         false
     }
 
-    fn purge_expired_in_bucket(&mut self, bucket: usize, now_secs: i64, exclude_slot: Option<u32>) -> usize {
-        let mut removed = 0usize;
-        let mut prev = COOKIE_SLOT_NONE;
-        let mut cur = self.domain_chains[bucket].head;
-        while cur != COOKIE_SLOT_NONE {
-            let slot = self.slots[cur as usize];
-            let next = slot.next_in_domain;
-            if Some(cur) != exclude_slot && slot.is_expired_at(now_secs) {
-                if prev == COOKIE_SLOT_NONE {
-                    self.domain_chains[bucket].head = next;
-                } else {
-                    self.slots[prev as usize].next_in_domain = next;
-                }
-                self.domain_chains[bucket].count = self.domain_chains[bucket].count.saturating_sub(1);
-                self.free_slot(cur);
-                removed += 1;
-            } else {
-                prev = cur;
+    fn has_conflicting_secure_cookie(&self, request_host: &[u8], host_is_ip: bool, cookie_domain: &[u8], host_only: bool, name: &[u8], cookie_path: &[u8], now_secs: i64) -> bool {
+        if self.len == 0 {
+            return false;
+        }
+        let mut suffix_start = 0usize;
+        loop {
+            let suffix = &request_host[suffix_start..];
+            let exact = suffix_start == 0;
+            if let Some(bucket) = self.find_domain_bucket(suffix)
+                && self.bucket_has_conflicting_secure(bucket, exact, name, cookie_path, now_secs)
+            {
+                return true;
             }
-            cur = next;
+            if host_is_ip {
+                break;
+            }
+            let Some(dot) = _swar::find_byte_from_swar(request_host, suffix_start, b'.') else {
+                break;
+            };
+            suffix_start = dot + 1;
+            if suffix_start >= request_host.len() {
+                break;
+            }
         }
-        if self.domain_chains[bucket].count == 0 {
-            let chains = &mut self.domain_chains;
-            self.domain_table.delete_at(bucket, |dst, src| chains[dst] = chains[src]);
+        // If an insecure origin sets a Domain cookie (e.g. Domain=example.com from example.com),
+        // it would also be sent to subdomains (e.g. api.example.com) and shadow any Secure cookie there.
+        if !host_only {
+            for (bucket, &key) in self.domain_table.keys.iter().enumerate() {
+                if key == INTMAP_EMPTY {
+                    continue;
+                }
+                let head = self.domain_chains[bucket].head;
+                if head == COOKIE_SLOT_NONE {
+                    continue;
+                }
+                let bucket_dom = self.slots[head as usize].domain.as_slice(&self.buf);
+                if bucket_dom.len() > cookie_domain.len() && domain_matches_non_ip(bucket_dom, cookie_domain) && self.bucket_has_conflicting_secure(bucket, true, name, cookie_path, now_secs) {
+                    return true;
+                }
+            }
         }
-        removed
+        false
     }
 
     fn evict_oldest_in_bucket(&mut self, bucket: usize) -> bool {
@@ -1519,9 +1674,7 @@ impl CookieJar {
         if oldest == COOKIE_SLOT_NONE {
             return false;
         }
-        let dom_span = self.slots[oldest as usize].domain;
-        let dom = LowerHostBuf::from_ascii_lower(dom_span.as_slice(&self.buf));
-        let Some(bucket) = self.find_domain_bucket(dom.as_slice()) else {
+        let Some(bucket) = self.find_domain_bucket(self.slots[oldest as usize].domain.as_slice(&self.buf)) else {
             return false;
         };
         self.unlink_slot_from_bucket(bucket, oldest)
@@ -1588,27 +1741,30 @@ impl CookieJar {
         if has_secure_or_host_prefix(set_cookie.name) {
             ensure!(is_secure, CookieError::InsecurePrefix);
         }
+        // RFC 6265bis §5.7 step 12: reject creating a Secure cookie from a non-secure origin.
+        if set_cookie.secure && !is_secure {
+            return Ok(false);
+        }
         if !is_valid_host_bytes(request_host) {
             return Ok(false);
         }
 
-        let norm_req_host = LowerHostBuf::from_ascii_lower(request_host);
+        let mut host_is_ip = None;
         let (cookie_domain, host_only) = match set_cookie.domain {
             Some(raw_dom) => {
                 let stripped = raw_dom.strip_prefix(b".").unwrap_or(raw_dom);
                 if !is_valid_host_bytes(stripped) || stripped.starts_with(b".") || stripped.ends_with(b".") {
                     return Ok(false);
                 }
-                if is_ip_literal(stripped) || is_ip_literal(request_host) {
-                    return Ok(false);
-                }
-                if !domain_matches(request_host, raw_dom) {
+                let req_ip = is_ip_literal(request_host);
+                host_is_ip = Some(req_ip);
+                if req_ip || is_ip_literal(stripped) || !domain_matches_non_ip(request_host, stripped) {
                     return Ok(false);
                 }
                 let norm_dom = LowerHostBuf::from_ascii_lower(stripped);
                 if is_public_suffix(norm_dom.as_slice()) {
-                    if norm_dom.as_slice() == norm_req_host.as_slice() {
-                        (norm_req_host, true)
+                    if crate::eq_ascii_ci_fast(norm_dom.as_slice(), request_host) {
+                        (norm_dom, true)
                     } else {
                         return Ok(false);
                     }
@@ -1616,13 +1772,22 @@ impl CookieJar {
                     (norm_dom, false)
                 }
             }
-            None => (norm_req_host, true),
+            None => (LowerHostBuf::from_ascii_lower(request_host), true),
         };
 
         let cookie_path = match set_cookie.path {
             Some(p) if p.starts_with(b"/") => p,
             _ => default_path(request_path),
         };
+
+        // RFC 6265bis §5.7 step 20: non-secure origins MUST NOT overwrite, downgrade, shadow,
+        // or delete (via Max-Age<=0 / past Expires) an existing live Secure cookie.
+        if !is_secure {
+            let req_ip = host_is_ip.unwrap_or_else(|| is_ip_literal(request_host));
+            if self.has_conflicting_secure_cookie(request_host, req_ip, cookie_domain.as_slice(), host_only, set_cookie.name, cookie_path, now_secs) {
+                return Ok(false);
+            }
+        }
 
         let (persistent, has_expires, expires_at) = if let Some(max_age) = set_cookie.max_age {
             if max_age <= 0 {
@@ -1794,7 +1959,7 @@ impl CookieJar {
         self.store_raw(set_cookie_header, request_host, request_path, is_secure, now.to_unix_secs())
     }
 
-    fn collect_matching_slots(&self, request_host: &[u8], request_path: &[u8], is_secure: bool, is_http_api: bool, now_secs: i64, out: &mut Vec<u32>) {
+    fn collect_matching_slots(&self, request_host: &[u8], request_path: &[u8], is_secure: bool, is_http_api: bool, now_secs: i64, out: &mut SlotStage) {
         if self.len == 0 || !is_valid_host_bytes(request_host) {
             return;
         }
@@ -1830,19 +1995,45 @@ impl CookieJar {
                 break;
             }
         }
-        out.sort_unstable_by(|&a, &b| {
+        let slice = out.as_mut_slice();
+        if slice.len() <= 1 {
+            return;
+        }
+        let precedes = |a: u32, b: u32| {
             let sa = self.slots[a as usize];
             let sb = self.slots[b as usize];
-            sb.path.len.cmp(&sa.path.len).then_with(|| sa.creation_seq.cmp(&sb.creation_seq))
-        });
+            sa.path.len > sb.path.len || (sa.path.len == sb.path.len && sa.creation_seq < sb.creation_seq)
+        };
+        if slice.len() <= 32 {
+            for i in 1..slice.len() {
+                let key = slice[i];
+                let mut j = i;
+                while j > 0 && precedes(key, slice[j - 1]) {
+                    slice[j] = slice[j - 1];
+                    j -= 1;
+                }
+                slice[j] = key;
+            }
+        } else {
+            slice.sort_unstable_by(|&a, &b| {
+                let sa = self.slots[a as usize];
+                let sb = self.slots[b as usize];
+                sb.path.len.cmp(&sa.path.len).then_with(|| sa.creation_seq.cmp(&sb.creation_seq))
+            });
+        }
     }
 
     /// Returns all cookies matching `(request_host, request_path, is_secure, is_http_api)` at `now_secs`,
     /// sorted per RFC 6265 §5.4 (descending `path.len()`, then ascending `creation_seq`).
     pub fn matching_cookies(&self, request_host: &[u8], request_path: &[u8], is_secure: bool, is_http_api: bool, now_secs: i64) -> Vec<StoredCookieRef<'_>> {
-        let mut idxs = Vec::new();
-        self.collect_matching_slots(request_host, request_path, is_secure, is_http_api, now_secs, &mut idxs);
-        idxs.into_iter().map(|i| self.slots[i as usize].as_ref(&self.buf)).collect()
+        let mut stage = SlotStage::new();
+        self.collect_matching_slots(request_host, request_path, is_secure, is_http_api, now_secs, &mut stage);
+        let idxs = stage.as_slice();
+        let mut out = Vec::with_capacity(idxs.len());
+        for &i in idxs {
+            out.push(self.slots[i as usize].as_ref(&self.buf));
+        }
+        out
     }
 
     /// Returns all cookies matching the request at [`HttpDate`] `now`, sorted per RFC 6265 §5.4.
@@ -1853,8 +2044,9 @@ impl CookieJar {
 
     #[inline(never)]
     fn write_cookie_header_dyn(&self, request_host: &[u8], request_path: &[u8], is_secure: bool, is_http_api: bool, now_secs: i64, out: &mut dyn ByteSink) -> Result<usize, SinkOverflow> {
-        let mut idxs = Vec::new();
-        self.collect_matching_slots(request_host, request_path, is_secure, is_http_api, now_secs, &mut idxs);
+        let mut stage = SlotStage::new();
+        self.collect_matching_slots(request_host, request_path, is_secure, is_http_api, now_secs, &mut stage);
+        let idxs = stage.as_slice();
         if idxs.is_empty() {
             return Ok(0);
         }
@@ -1898,27 +2090,9 @@ impl CookieJar {
         self.write_cookie_header(request_host, request_path, is_secure, now.to_unix_secs(), out)
     }
 
+    #[inline]
     fn purge_expired_except(&mut self, now_secs: i64, exclude_slot: Option<u32>) -> usize {
-        if self.len == 0 {
-            return 0;
-        }
-        let mut removed = 0usize;
-        let mut bucket = 0usize;
-        while bucket < self.domain_table.keys.len() {
-            if self.domain_table.keys[bucket] != INTMAP_EMPTY {
-                let before_len = self.domain_table.len;
-                removed += self.purge_expired_in_bucket(bucket, now_secs, exclude_slot);
-                // If backward-shift deletion removed this bucket, re-check the same index.
-                if self.domain_table.len < before_len {
-                    continue;
-                }
-            }
-            bucket += 1;
-        }
-        if removed > 0 {
-            self.maybe_compact();
-        }
-        removed
+        self.retain_all(|cur, slot| Some(cur) == exclude_slot || !slot.is_expired_at(now_secs))
     }
 
     /// Removes all cookies expired at `now_secs`, returning the number of cookies removed.
@@ -1934,48 +2108,9 @@ impl CookieJar {
     }
 
     /// Removes all non-persistent (session) cookies, returning the number of cookies removed.
+    #[inline]
     pub fn clear_session_cookies(&mut self) -> usize {
-        if self.len == 0 {
-            return 0;
-        }
-        let mut removed = 0usize;
-        let mut bucket = 0usize;
-        while bucket < self.domain_table.keys.len() {
-            if self.domain_table.keys[bucket] != INTMAP_EMPTY {
-                let before_len = self.domain_table.len;
-                let mut prev = COOKIE_SLOT_NONE;
-                let mut cur = self.domain_chains[bucket].head;
-                while cur != COOKIE_SLOT_NONE {
-                    let slot = self.slots[cur as usize];
-                    let next = slot.next_in_domain;
-                    if !slot.is_persistent() {
-                        if prev == COOKIE_SLOT_NONE {
-                            self.domain_chains[bucket].head = next;
-                        } else {
-                            self.slots[prev as usize].next_in_domain = next;
-                        }
-                        self.domain_chains[bucket].count = self.domain_chains[bucket].count.saturating_sub(1);
-                        self.free_slot(cur);
-                        removed += 1;
-                    } else {
-                        prev = cur;
-                    }
-                    cur = next;
-                }
-                if self.domain_chains[bucket].count == 0 {
-                    let chains = &mut self.domain_chains;
-                    self.domain_table.delete_at(bucket, |dst, src| chains[dst] = chains[src]);
-                }
-                if self.domain_table.len < before_len {
-                    continue;
-                }
-            }
-            bucket += 1;
-        }
-        if removed > 0 {
-            self.maybe_compact();
-        }
-        removed
+        self.retain_all(|_, slot| slot.is_persistent())
     }
 
     /// Removes all cookies from this jar while retaining backing table allocations.
@@ -1996,7 +2131,7 @@ impl CookieJar {
     #[cfg(feature = "std")]
     #[inline]
     fn system_now_secs() -> i64 {
-        HttpDate::from_system_time(std::time::SystemTime::now()).map_or(0, HttpDate::to_unix_secs)
+        system_time_to_unix_secs(std::time::SystemTime::now()).unwrap_or(0)
     }
 
     /// Convenience `std` wrapper around [`Self::store_set_cookie`] using `std::time::SystemTime::now()`.
