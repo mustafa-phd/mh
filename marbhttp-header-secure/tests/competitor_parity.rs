@@ -356,8 +356,10 @@ fn http_date_system_time_round_trip() {
 #[test]
 fn macro_typed_headers_round_trip_ows_and_errors_no_std() {
     use marbhttp_header_secure::{
-        auth::Credentials, decode_combined, AcceptRanges, AccessControlAllowCredentials, AccessControlExposeHeaders, AccessControlMaxAge, Connection, ContentLength, Expires, Header, HeaderIndex, Host, IfModifiedSince,
-        IfUnmodifiedSince, KnownHeader, LastModified, Location, MaxForwards, ProxyAuthorization, Referer, Server, Span, TransferEncoding, TypedHeader, TypedHeaderName, UserAgent,
+        auth::{AuthError, Credentials},
+        cors::CorsError,
+        decode_combined, AcceptRanges, AccessControlAllowCredentials, AccessControlExposeHeaders, AccessControlMaxAge, Connection, ContentLength, Expires, Header, HeaderIndex, Host, IfModifiedSince, IfUnmodifiedSince,
+        KnownHeader, LastModified, Location, MaxForwards, ProxyAuthorization, Referer, SecureError, Server, Span, TransferEncoding, TypedHeader, TypedHeaderName, UserAgent,
     };
 
     assert_eq!(KnownHeader::COUNT, 70);
@@ -365,45 +367,49 @@ fn macro_typed_headers_round_trip_ows_and_errors_no_std() {
 
     let mut buf = [0u8; 128];
     macro_rules! check_rt {
-        ($ty:ty, $kh:ident, $input:expr, $expected:expr $(; err $($bad:expr),+ )?) => {{
+        ($ty:ty, $kh:ident, $input:expr, $expected:expr $(; err $($bad:expr => $err:expr),+ )?) => {{
             assert_eq!(<$ty as TypedHeader<'_>>::NAME, TypedHeaderName::Known(KnownHeader::$kh));
             let val = <$ty as TypedHeader<'_>>::decode($input).unwrap();
             let mut sink = SliceSink::new(&mut buf);
             <$ty as TypedHeader<'_>>::encode(&val, &mut sink).unwrap();
             assert_eq!(sink.as_slice(), $expected);
-            $($(assert!(<$ty as TypedHeader<'_>>::decode($bad).is_err());)+)?
+            $($(assert_eq!(<$ty as TypedHeader<'_>>::decode($bad), Err($err));)+)?
             val
         }};
     }
 
-    assert_eq!(check_rt!(Host, Host, b" example.com:8080 ", b"example.com:8080"; err b"bad host").authority().unwrap().port, Some(8080));
-    assert_eq!(check_rt!(ContentLength, ContentLength, b" 4096 ", b"4096"; err b"12a").0, 4096);
+    assert_eq!(check_rt!(Host, Host, b" example.com:8080 ", b"example.com:8080"; err b"bad host" => SecureError::MalformedHost).authority().unwrap().port, Some(8080));
+    assert_eq!(check_rt!(ContentLength, ContentLength, b" 4096 ", b"4096"; err b"12a" => SecureError::MalformedContentLength).0, 4096);
     let dt = b"Wed, 21 Oct 2015 07:28:00 GMT";
     let (lm, exp, ims, ius) = (
-        check_rt!(LastModified, LastModified, dt, dt; err b"not-a-date"),
+        check_rt!(LastModified, LastModified, dt, dt; err b"not-a-date" => CookieError::InvalidAttribute),
         check_rt!(Expires, Expires, dt, dt),
         check_rt!(IfModifiedSince, IfModifiedSince, dt, dt),
         check_rt!(IfUnmodifiedSince, IfUnmodifiedSince, dt, dt),
     );
     assert_eq!((lm.0, exp.0, ims.0), (ius.0, ius.0, ius.0));
-    assert!(matches!(check_rt!(ProxyAuthorization, ProxyAuthorization, b"Bearer tok123", b"Bearer tok123"; err b"").0, Credentials::Bearer(b"tok123")));
-    assert!(check_rt!(AccessControlAllowCredentials, AccessControlAllowCredentials, b" true ", b"true"; err b"false").0);
-    assert_eq!(check_rt!(AccessControlMaxAge, AccessControlMaxAge, b" 86400 ", b"86400"; err b"-5").0, 86_400);
-    let _ = check_rt!(AccessControlExposeHeaders, AccessControlExposeHeaders, b"X-Req-Id, X-Rate", b"X-Req-Id, X-Rate"; err b"");
-    assert_eq!(check_rt!(AcceptRanges, AcceptRanges, b" bytes ", b"bytes"; err b"bad range").as_bytes(), b"bytes");
-    assert_eq!(check_rt!(Location, Location, b" /next/page?a=1 ", b"/next/page?a=1"; err b"/bad\r\npath", b"/bad path").as_bytes(), b"/next/page?a=1");
-    assert_eq!(check_rt!(Referer, Referer, b" https://example.com/ref ", b"https://example.com/ref"; err b"").as_bytes(), b"https://example.com/ref");
-    assert_eq!(check_rt!(UserAgent, UserAgent, b" mh/1.0 (no_std) ", b"mh/1.0 (no_std)"; err b"bad\x00ua").as_bytes(), b"mh/1.0 (no_std)");
-    assert_eq!(check_rt!(Server, Server, b" marbhttp/1.0 ", b"marbhttp/1.0"; err b"bad\nsrv").as_bytes(), b"marbhttp/1.0");
-    assert_eq!(check_rt!(MaxForwards, MaxForwards, b" 5 ", b"5"; err b"xyz").0, 5);
+    assert!(matches!(check_rt!(ProxyAuthorization, ProxyAuthorization, b"Bearer tok123", b"Bearer tok123"; err b"" => AuthError::Empty).0, Credentials::Bearer(b"tok123")));
+    assert!(check_rt!(AccessControlAllowCredentials, AccessControlAllowCredentials, b" true ", b"true"; err b"false" => CorsError::InvalidCredentials).0);
+    assert_eq!(check_rt!(AccessControlMaxAge, AccessControlMaxAge, b" 86400 ", b"86400"; err b"-5" => CorsError::InvalidMaxAge).0, 86_400);
+    let _ = check_rt!(AccessControlExposeHeaders, AccessControlExposeHeaders, b"X-Req-Id, X-Rate", b"X-Req-Id, X-Rate"; err b"" => CorsError::Empty);
+    assert_eq!(check_rt!(AcceptRanges, AcceptRanges, b" bytes ", b"bytes"; err b"bad range" => SecureError::MalformedHeaderValue).as_bytes(), b"bytes");
+    assert_eq!(
+        check_rt!(Location, Location, b" /next/page?a=1 ", b"/next/page?a=1"; err b"/bad\r\npath" => SecureError::MalformedHeaderValue, b"/bad path" => SecureError::MalformedHeaderValue).as_bytes(),
+        b"/next/page?a=1"
+    );
+    assert_eq!(check_rt!(Referer, Referer, b" https://example.com/ref ", b"https://example.com/ref"; err b"" => SecureError::MalformedHeaderValue).as_bytes(), b"https://example.com/ref");
+    assert_eq!(check_rt!(UserAgent, UserAgent, b" mh/1.0 (no_std) ", b"mh/1.0 (no_std)"; err b"bad\x00ua" => SecureError::MalformedHeaderValue).as_bytes(), b"mh/1.0 (no_std)");
+    assert_eq!(check_rt!(Server, Server, b" marbhttp/1.0 ", b"marbhttp/1.0"; err b"bad\nsrv" => SecureError::MalformedHeaderValue).as_bytes(), b"marbhttp/1.0");
+    assert_eq!(check_rt!(MaxForwards, MaxForwards, b" 5 ", b"5"; err b"xyz" => SecureError::MalformedHeaderValue).0, 5);
 
-    let conn = check_rt!(Connection, Connection, b" keep-alive, upgrade ", b"keep-alive, upgrade"; err b"bad token!@");
+    let conn = check_rt!(Connection, Connection, b" keep-alive, upgrade ", b"keep-alive, upgrade"; err b"bad token!@" => SecureError::MalformedHeaderValue);
     let conn_comb = decode_combined::<Connection>([b"keep-alive".as_slice(), b"close"].into_iter()).unwrap().unwrap();
     assert!(conn.has_keep_alive() && conn.has_upgrade() && !conn.has_close() && conn_comb.has_keep_alive() && conn_comb.has_close());
 
     let te = check_rt!(TransferEncoding, TransferEncoding, b" gzip, chunked ", b"gzip, chunked");
     let te_comb = decode_combined::<TransferEncoding>([b"gzip".as_slice(), b"chunked"].into_iter()).unwrap().unwrap();
-    assert!(te.is_chunked() && te_comb.is_chunked() && decode_combined::<TransferEncoding>([b"chunked".as_slice(), b"gzip"].into_iter()).unwrap().is_err());
+    assert!(te.is_chunked() && te_comb.is_chunked());
+    assert_eq!(decode_combined::<TransferEncoding>([b"chunked".as_slice(), b"gzip"].into_iter()), Some(Err(SecureError::MalformedTransferEncoding)));
 
     // O(1) HeaderIndex lookup
     let raw = b"Host: api.example\r\nContent-Length: 99\r\nMax-Forwards: 3\r\n";

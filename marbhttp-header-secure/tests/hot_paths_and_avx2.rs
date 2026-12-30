@@ -8,7 +8,7 @@ use marbhttp_header_secure::{
     content_disposition::{encode_ext_value, parse_content_disposition, ContentDisposition, DispositionError, DispositionType},
     cookie::domain_matches,
     csp::{ContentSecurityPolicy, CspBuilder, CspDirective, CspError, CspKeyword, CspSource},
-    digest::{encode_digests, encode_want_digests, ContentDigest, DigestEntry, DigestPreference, WantContentDigest},
+    digest::{encode_digests, encode_want_digests, ContentDigest, DigestEntry, DigestError, DigestPreference, WantContentDigest},
     encode_http1_request_head, encode_http1_response_head,
     huffman::{huffman_decode_into, huffman_decode_into_slice, huffman_encode_into_slice, HuffmanError},
     link::{parse_link, LinkValue},
@@ -16,7 +16,7 @@ use marbhttp_header_secure::{
     uri::{encode_query_component, encode_query_pairs, percent_encode, resolve_reference_slice, Decoded, EncodeSet, QueryEncoder, UriBuildError, UriBuilder, UriResolveError},
     validate_response_headers,
     websocket::{SecWebSocketExtensions, SecWebSocketProtocol, Upgrade},
-    ByteSink, Header, Http1EncodeError, Location, Referer, SecureConfig, SecureError, SliceSink, Span,
+    ByteSink, Header, Http1EncodeError, Location, Referer, SecureConfig, SecureError, SinkOverflow, SliceSink, Span,
 };
 
 #[test]
@@ -211,7 +211,7 @@ fn slab_priority_scheduler_pop_or_rotate_next_and_extensions_contains() {
 #[test]
 fn websocket_encoders_slice_overflow_and_round_trip() {
     let upg = Upgrade::parse(b"h2c, websocket, HTTP/2.0").unwrap();
-    assert!(upg.encode(&mut SliceSink::new(&mut [0u8; 4])).is_err());
+    assert_eq!(upg.encode(&mut SliceSink::new(&mut [0u8; 4])), Err(SinkOverflow));
     assert_eq!(enc_with(128, |s| upg.encode(s)), b"h2c, websocket, HTTP/2.0");
     assert_eq!(enc_with(64, |s| SecWebSocketProtocol::parse(b"chat, superchat, graphql-ws").unwrap().encode(s)), b"chat, superchat, graphql-ws");
     let exts = SecWebSocketExtensions::parse(b"permessage-deflate; client_max_window_bits=15; server_no_context_takeover, x-custom; foo=\"bar\\\"baz\"").unwrap();
@@ -230,7 +230,8 @@ fn uri_ref_location_referer_simd_boundaries_and_obstext() {
                     continue;
                 }
                 buf[pos] = bad;
-                assert!(Location::parse(&buf[..len]).is_err() && Referer::parse(&buf[..len]).is_err());
+                assert_eq!(Location::parse(&buf[..len]), Err(SecureError::MalformedHeaderValue));
+                assert_eq!(Referer::parse(&buf[..len]), Err(SecureError::MalformedHeaderValue));
             }
             buf[pos] = 0x80;
             assert_eq!((Location::parse(&buf[..len]).unwrap().as_bytes()[pos], Referer::parse(&buf[..len]).unwrap().as_bytes()[pos]), (0x80, 0x80));
@@ -266,7 +267,7 @@ fn trace_context_parse_boundaries_and_error_precedence() {
         assert_eq!(Traceparent::parse(bad), Err(err));
     }
     assert_eq!((Tracestate::parse(b"vendor1=val1, tenant@vendor2=val_2 , empty_ok , a=1"), Tracestate::parse(b"BadKey=val")), (Err(TraceContextError::InvalidValue), Err(TraceContextError::InvalidKey)));
-    assert!(Tracestate::parse(b"k=v\r\n").is_err());
+    assert_eq!(Tracestate::parse(b"k=v\r\n"), Err(TraceContextError::InvalidValue));
     let valid = Tracestate::parse(b"congo=t61rcWkgMzE, rojo@tenant1=1234567890abcdef, vend_3=a b c").unwrap();
     assert_eq!((valid.get(b"congo"), valid.get(b"rojo@tenant1"), valid.get(b"vend_3")), (Some(b"t61rcWkgMzE".as_slice()), Some(b"1234567890abcdef".as_slice()), Some(b"a b c".as_slice())));
 }
@@ -343,7 +344,7 @@ fn digest_trusted_iter_and_flattened_encoders() {
     let wd = WantContentDigest::parse(b"sha-512=10, sha-256=5, custom-alg=0").unwrap();
     assert_eq!((wd.get(b"sha-512"), wd.get(b"sha-256"), wd.get(b"custom-alg"), wd.get(b"missing")), (Some(10), Some(5), Some(0), None));
     assert_eq!(enc_with(128, |s| encode_want_digests(&[DigestPreference { algorithm: b"sha-512", weight: 10 }, DigestPreference { algorithm: b"sha-256", weight: 5 }], s)), b"sha-512=10, sha-256=5");
-    assert!(encode_want_digests(&[DigestPreference { algorithm: b"sha-256", weight: 11 }], &mut SliceSink::new(&mut [0u8; 64])).is_err());
+    assert_eq!(encode_want_digests(&[DigestPreference { algorithm: b"sha-256", weight: 11 }], &mut SliceSink::new(&mut [0u8; 64])), Err(DigestError::InvalidPreference));
 }
 
 #[test]

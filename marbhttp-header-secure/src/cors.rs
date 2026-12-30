@@ -878,13 +878,9 @@ fn vary_cors_bit(tok: &[u8]) -> u8 {
     }
 }
 #[cfg(feature = "alloc")]
-fn apply_vary_headers(headers: &mut crate::HeaderMap, vary_mask: usize) -> Result<(), crate::SecureError> {
-    if vary_mask == 0 {
-        return Ok(());
-    }
-    if !headers.contains_key(KnownHeader::Vary) {
-        return headers.insert_known_prevalidated_no_compact(KnownHeader::Vary, vary_lut_slice(vary_mask), true);
-    }
+#[cold]
+#[inline(never)]
+fn apply_vary_headers_heap(headers: &mut crate::HeaderMap, vary_mask: usize) -> Result<(), crate::SecureError> {
     let mut existing_has_star = false;
     let mut vary_count = 0usize;
     let mut single_is_exact_star = false;
@@ -938,6 +934,95 @@ fn apply_vary_headers(headers: &mut crate::HeaderMap, vary_mask: usize) -> Resul
         return Ok(());
     }
     headers.insert_known_prevalidated_no_compact(KnownHeader::Vary, &merged, true)
+}
+#[cfg(feature = "alloc")]
+fn apply_vary_headers(headers: &mut crate::HeaderMap, vary_mask: usize) -> Result<(), crate::SecureError> {
+    if vary_mask == 0 {
+        return Ok(());
+    }
+    if !headers.contains_key(KnownHeader::Vary) {
+        return headers.insert_known_prevalidated_no_compact(KnownHeader::Vary, vary_lut_slice(vary_mask), true);
+    }
+    let mut stack_buf = [0u8; 256];
+    let mut stack_len = 0usize;
+    let mut stack_spans = [(0u16, 0u16); 16];
+    let mut span_len = 0usize;
+    let mut vary_count = 0usize;
+    let mut first_raw: &[u8] = b"";
+    let mut seen_cors_mask = 0u8;
+    let mut existing_has_star = false;
+    let mut has_dup = false;
+    let mut spilled = false;
+    for raw in headers.get_all(KnownHeader::Vary) {
+        vary_count += 1;
+        if vary_count == 1 {
+            first_raw = raw;
+            if trim_ows(raw) == b"*" {
+                existing_has_star = true;
+                break;
+            }
+        }
+        let mut rest = raw;
+        while let Some(tok) = next_comma_tok(&mut rest) {
+            if tok == b"*" {
+                existing_has_star = true;
+                break;
+            }
+            let dup = stack_spans[..span_len].iter().any(|&(s, e)| crate::eq_ascii_ci_fast(&stack_buf[s as usize..e as usize], tok));
+            if dup {
+                has_dup = true;
+            } else {
+                let sep = usize::from(stack_len > 0) * 2;
+                if span_len >= stack_spans.len() || stack_len + sep + tok.len() > stack_buf.len() {
+                    spilled = true;
+                    break;
+                }
+                seen_cors_mask |= vary_cors_bit(tok);
+                if sep != 0 {
+                    stack_buf[stack_len] = b',';
+                    stack_buf[stack_len + 1] = b' ';
+                    stack_len += 2;
+                }
+                let start = stack_len;
+                stack_buf[start..start + tok.len()].copy_from_slice(tok);
+                stack_len += tok.len();
+                stack_spans[span_len] = (start as u16, stack_len as u16);
+                span_len += 1;
+            }
+        }
+        if existing_has_star || spilled {
+            break;
+        }
+    }
+    if spilled {
+        return apply_vary_headers_heap(headers, vary_mask);
+    }
+    if existing_has_star {
+        if vary_count == 1 && trim_ows(first_raw) == b"*" && headers.get_all(KnownHeader::Vary).nth(1).is_none() {
+            return Ok(());
+        }
+        return headers.insert_known_prevalidated_no_compact(KnownHeader::Vary, b"*", true);
+    }
+    let missing_cors = (vary_mask as u8) & !seen_cors_mask;
+    if missing_cors == 0 {
+        if stack_len == 0 || (vary_count == 1 && !has_dup && first_raw == &stack_buf[..stack_len]) {
+            return Ok(());
+        }
+        return headers.insert_known_prevalidated_no_compact(KnownHeader::Vary, &stack_buf[..stack_len], true);
+    }
+    let extra = vary_lut_slice(missing_cors as usize);
+    let sep = usize::from(stack_len > 0) * 2;
+    if stack_len + sep + extra.len() > stack_buf.len() {
+        return apply_vary_headers_heap(headers, vary_mask);
+    }
+    if sep != 0 {
+        stack_buf[stack_len] = b',';
+        stack_buf[stack_len + 1] = b' ';
+        stack_len += 2;
+    }
+    stack_buf[stack_len..stack_len + extra.len()].copy_from_slice(extra);
+    stack_len += extra.len();
+    headers.insert_known_prevalidated_no_compact(KnownHeader::Vary, &stack_buf[..stack_len], true)
 }
 #[cfg(feature = "alloc")]
 #[derive(Clone, Copy)]

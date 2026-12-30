@@ -2091,13 +2091,27 @@ pub fn scan_h1_header_value_swar(buf: &[u8], colon: usize) -> Result<Option<(usi
     let mut rem = slice;
     let mut ctrl_free = true;
     let eol_rel = loop {
-        while let Some((&chunk, rest)) = rem.split_first_chunk::<8>() {
-            let m = crate::swar_bad_vchar8(u64::from_le_bytes(chunk));
-            if m != 0 {
-                rem = &rem[(m.trailing_zeros() as usize) >> 3..];
+        let mut found_bad = false;
+        while let Some((chunk, rest)) = rem.split_first_chunk::<16>() {
+            let bad = crate::bad_val_fast(chunk);
+            if crate::is_nonzero16(bad) {
+                let mut m = 0u16;
+                for (i, &b) in bad.iter().enumerate() {
+                    m |= u16::from(b != 0) << i;
+                }
+                rem = &rem[m.trailing_zeros() as usize..];
+                found_bad = true;
                 break;
             }
             rem = rest;
+        }
+        if !found_bad && let Some((&chunk, rest)) = rem.split_first_chunk::<8>() {
+            let m = crate::swar_bad_vchar8(u64::from_le_bytes(chunk));
+            if m != 0 {
+                rem = &rem[(m.trailing_zeros() as usize) >> 3..];
+            } else {
+                rem = rest;
+            }
         }
         let Some((&b, after)) = rem.split_first() else {
             return Ok(None);

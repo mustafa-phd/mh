@@ -1,10 +1,10 @@
 //! HTTP/1.x security validation, incremental framing state machine, and trusted/strict header scanners.
 
 use crate::{
-    _swar, bad_alnum, bad_alnum_mask16, bad_relaxed, bad_val, chunk16, classify_name_kind, classify_name_trusted, classify_name_untrusted, ensure, eq_ascii_4, eq_ascii_7, eq_ascii_ci_fast, has_underscore_fast,
-    has_us_le16, host_valid, is_connection_name_10, is_host_name_4, is_nonzero16, is_standard_method, masked_nonzero16, maybe_security_header_first_rt, name_has_no_us_fast, or16, parse_cl_le19, parse_content_length,
-    read_le_u16, read_le_u32, read_le_u64, reject_if_forbidden_underscore, span_bytes, tchar_name_valid, te_list_line, trim_slice, trim_slice_slow, uri, us16, us16_mask16, value_control_free, value_relaxed_free,
-    ConnectionSignals, Header, ParseError, SecureConfig, SecureError, SecureMetadata, Span, LEN_MASK, SEC_FIRST_BYTE_STATIC,
+    _swar, bad_alnum, bad_alnum_mask16, bad_relaxed, bad_val, byte_mask_16, chunk16, classify_name_kind, classify_name_trusted, classify_name_untrusted, ensure, eq_ascii_4, eq_ascii_7, eq_ascii_ci_fast,
+    has_underscore_fast, has_us_le16, host_valid, is_connection_name_10, is_host_name_4, is_nonzero16, is_standard_method, masked_nonzero16, maybe_security_header_first_rt, name_has_no_us_fast, or16, parse_cl_le19,
+    parse_content_length, read_le_u16, read_le_u32, read_le_u64, reject_if_forbidden_underscore, span_bytes, tchar_name_valid, te_list_line, trim_slice, trim_slice_slow, uri, us16, value_control_free,
+    value_relaxed_free, ConnectionSignals, Header, ParseError, SecureConfig, SecureError, SecureMetadata, Span, LEN_MASK, SEC_FIRST_BYTE_STATIC,
 };
 
 /// Typed result of a fused SIMD framing header scan.
@@ -906,7 +906,11 @@ fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs
                 break;
             }
             let c = chunk16(buf, no);
-            name_bad_acc = or16(name_bad_acc, if TRUSTED { us16_mask16(c, &LEN_MASK[nl]) } else { bad_alnum_mask16(c, &LEN_MASK[nl]) });
+            if TRUSTED {
+                line_bad_acc |= (byte_mask_16(c, b'_') as u32) & ((1u32 << nl) - 1);
+            } else {
+                name_bad_acc = or16(name_bad_acc, bad_alnum_mask16(c, &LEN_MASK[nl]));
+            }
             if ((sec_first_bits[nl] >> (c[0] & 31)) & 1) != 0 {
                 let (vo, vl) = (h.value.off as usize, h.value.len as usize);
                 if !RESP && nl == 4 {
@@ -952,14 +956,18 @@ fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs
                     flags |= FS_TE | FS_CHUNK;
                 } else {
                     let (c0, c1) = (chunk16(buf, no), chunk16(buf, no + nl - 16));
-                    name_bad_acc = or16(name_bad_acc, if TRUSTED { or16(us16(c0), us16(c1)) } else { or16(bad_alnum(c0), bad_alnum(c1)) });
+                    if TRUSTED {
+                        line_bad_acc |= (byte_mask_16(c0, b'_') | byte_mask_16(c1, b'_')) as u32;
+                    } else {
+                        name_bad_acc = or16(name_bad_acc, or16(bad_alnum(c0), bad_alnum(c1)));
+                    }
                 }
             } else {
                 line_bad_acc |= scan_long_name_bad::<TRUSTED>(&buf[no..no + nl]);
             }
         }
     }
-    if line_bad_acc != 0 || is_nonzero16(name_bad_acc) {
+    if line_bad_acc != 0 || (!TRUSTED && is_nonzero16(name_bad_acc)) {
         return FastScan::Bail(FastResume { start_idx: 0, flags: 0, host_p: 0, cl_value: 0 });
     }
     if bail_idx != usize::MAX {

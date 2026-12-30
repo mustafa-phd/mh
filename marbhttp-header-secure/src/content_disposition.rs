@@ -197,7 +197,7 @@ fn scan_clean_ext_ascii(val: &[u8], mut i: usize) -> usize {
 }
 impl<'a> ExtValue<'a> {
     #[inline(never)]
-    fn decode_with_dyn<const VALIDATE_UTF8: bool, const REJECT_TAB: bool>(&self, clean_prefix: usize, out: &mut dyn ByteSink) -> Result<usize, DispositionError> {
+    fn decode_with_slow<const VALIDATE_UTF8: bool, const REJECT_TAB: bool, S: ByteSink + ?Sized>(&self, clean_prefix: usize, out: &mut S) -> Result<usize, DispositionError> {
         let (is_utf8, bad_ctl) = (VALIDATE_UTF8 && self.charset.eq_ignore_ascii_case(b"utf-8"), if REJECT_TAB { is_encode_ctl } else { is_ctl_byte });
         if out.is_unbounded() {
             out.reserve(self.value.len());
@@ -263,7 +263,7 @@ impl<'a> ExtValue<'a> {
             out.try_extend_from_slice(self.value)?;
             return Ok(self.value.len());
         }
-        self.decode_with_dyn::<VALIDATE_UTF8, REJECT_TAB>(clean_prefix, &mut crate::sink::DynSinkRef(out))
+        self.decode_with_slow::<VALIDATE_UTF8, REJECT_TAB, S>(clean_prefix, out)
     }
     #[doc = "Percent-decodes this RFC 8187 value into `out`, validating UTF-8 when `charset` is `UTF-8`."]
     #[inline]
@@ -369,7 +369,7 @@ pub fn _parse_disposition_raw_strict(raw: &[u8]) -> Result<RawDisposition<'_>, D
     Ok((kind, name, filename, quoted, ext.map(|(r, _)| r)))
 }
 #[inline(never)]
-fn unescape_param(val: Option<&[u8]>, quoted: bool, out: &mut dyn ByteSink) -> Result<Option<usize>, DispositionError> {
+fn unescape_param<S: ByteSink + ?Sized>(val: Option<&[u8]>, quoted: bool, out: &mut S) -> Result<Option<usize>, DispositionError> {
     let Some(raw) = val else {
         return Ok(None);
     };
@@ -380,7 +380,7 @@ fn unescape_param(val: Option<&[u8]>, quoted: bool, out: &mut dyn ByteSink) -> R
     unescape_quoted_to_sink(raw, is_ctl_byte, DispositionError::ControlChar, DispositionError::InvalidQuotedString, out).map(Some)
 }
 #[inline]
-fn write_quoted_param(prefix: &[u8], val: &[u8], quoted: bool, o: &mut dyn ByteSink) -> Result<(), DispositionError> {
+fn write_quoted_param<S: ByteSink + ?Sized>(prefix: &[u8], val: &[u8], quoted: bool, o: &mut S) -> Result<(), DispositionError> {
     o.try_extend_from_slice(prefix)?;
     if quoted {
         write_raw_quoted(val, is_encode_ctl, DispositionError::ControlChar, DispositionError::InvalidQuotedString, o)
@@ -443,15 +443,37 @@ impl<'a> ContentDisposition<'a> {
     #[doc = "Writes the unescaped `name` parameter into `out`, returning `Ok(None)` if absent."]
     #[inline(always)]
     pub fn unescape_name<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<Option<usize>, DispositionError> {
-        unescape_param(self.name, self.name_quoted, &mut crate::sink::DynSinkRef(out))
+        unescape_param(self.name, self.name_quoted, out)
     }
     #[doc = "Writes the unescaped `filename` parameter into `out`, returning `Ok(None)` if absent."]
     #[inline(always)]
     pub fn unescape_filename<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<Option<usize>, DispositionError> {
-        unescape_param(self.filename, self.filename_quoted, &mut crate::sink::DynSinkRef(out))
+        unescape_param(self.filename, self.filename_quoted, out)
     }
-    #[inline(never)]
-    fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, DispositionError> {
+    #[inline]
+    fn encode_body<S: ByteSink + ?Sized>(&self, o: &mut S) -> Result<(), DispositionError> {
+        if let DispositionType::Other(t) = self.kind {
+            ensure!(!t.is_empty(), DispositionError::InvalidType);
+            check_token_ctl(t, is_tchar_byte, DispositionError::InvalidType)?;
+        }
+        o.try_extend_from_slice(self.kind.as_bytes())?;
+        if let Some(n) = self.name {
+            write_quoted_param(b"; name=", n, self.name_quoted, o)?;
+        }
+        if let Some(f) = self.filename {
+            write_quoted_param(b"; filename=", f, self.filename_quoted, o)?;
+        }
+        if let Some(ext) = self.filename_ext {
+            validate_ext_parts(ext.charset, ext.language.unwrap_or(b""), ext.value)?;
+            for s in [b"; filename*=".as_slice(), ext.charset, b"'", ext.language.unwrap_or(b""), b"'", ext.value] {
+                o.try_extend_from_slice(s)?;
+            }
+        }
+        Ok(())
+    }
+    #[doc = "Validates all fields and encodes this `Content-Disposition` value into `out` atomically, returning bytes written."]
+    #[inline]
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, DispositionError> {
         if out.is_unbounded() {
             out.reserve(
                 self.kind.as_bytes().len()
@@ -460,48 +482,20 @@ impl<'a> ContentDisposition<'a> {
                     + self.filename_ext.map_or(0, |e| 14 + e.charset.len() + e.language.map_or(0, <[u8]>::len) + e.value.len()),
             );
         }
-        write_atomic(out, |o| {
-            if let DispositionType::Other(t) = self.kind {
-                ensure!(!t.is_empty(), DispositionError::InvalidType);
-                check_token_ctl(t, is_tchar_byte, DispositionError::InvalidType)?;
-            }
-            o.try_extend_from_slice(self.kind.as_bytes())?;
-            if let Some(n) = self.name {
-                write_quoted_param(b"; name=", n, self.name_quoted, o)?;
-            }
-            if let Some(f) = self.filename {
-                write_quoted_param(b"; filename=", f, self.filename_quoted, o)?;
-            }
-            if let Some(ext) = self.filename_ext {
-                validate_ext_parts(ext.charset, ext.language.unwrap_or(b""), ext.value)?;
-                for s in [b"; filename*=".as_slice(), ext.charset, b"'", ext.language.unwrap_or(b""), b"'", ext.value] {
-                    o.try_extend_from_slice(s)?;
-                }
-            }
-            Ok(())
-        })
+        write_atomic(out, |o| self.encode_body(o))
     }
-    #[doc = "Validates all fields and encodes this `Content-Disposition` value into `out` atomically, returning bytes written."]
-    #[inline(always)]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, DispositionError> {
-        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
-    }
-    #[inline(never)]
-    fn encode_with_filename_utf8_dyn(&self, language: Option<&[u8]>, filename_utf8: &str, out: &mut dyn ByteSink) -> Result<usize, DispositionError> {
+    #[doc = "Atomically encodes this `Content-Disposition` plus an RFC 8187 UTF-8 `filename*` parameter into `out`, rejecting CR/LF/NUL/CTL injection.\n\nReturns [`DispositionError::DuplicateParameter`] if `self.filename_ext` is already set."]
+    #[inline]
+    pub fn encode_with_filename_utf8<S: ByteSink + ?Sized>(&self, language: Option<&[u8]>, filename_utf8: &str, out: &mut S) -> Result<usize, DispositionError> {
         ensure!(self.filename_ext.is_none(), DispositionError::DuplicateParameter);
         if out.is_unbounded() {
-            out.reserve(self.kind.as_bytes().len() + filename_utf8.len().saturating_mul(3) + 32);
+            out.reserve(self.kind.as_bytes().len() + self.name.map_or(0, |n| 9 + n.len()) + self.filename.map_or(0, |f| 13 + f.len()) + filename_utf8.len().saturating_mul(3) + 32);
         }
         write_atomic(out, |o| {
-            self.encode_dyn(o)?;
+            self.encode_body(o)?;
             o.try_extend_from_slice(b"; filename*=")?;
             write_ext_value_inner(b"UTF-8", language, filename_utf8.as_bytes(), o)
         })
-    }
-    #[doc = "Atomically encodes this `Content-Disposition` plus an RFC 8187 UTF-8 `filename*` parameter into `out`, rejecting CR/LF/NUL/CTL injection.\n\nReturns [`DispositionError::DuplicateParameter`] if `self.filename_ext` is already set."]
-    #[inline(always)]
-    pub fn encode_with_filename_utf8<S: ByteSink + ?Sized>(&self, language: Option<&[u8]>, filename_utf8: &str, out: &mut S) -> Result<usize, DispositionError> {
-        self.encode_with_filename_utf8_dyn(language, filename_utf8, &mut crate::sink::DynSinkRef(out))
     }
     #[cfg(feature = "alloc")]
     #[doc = "Validates all fields and encodes this `Content-Disposition` value into a `String`."]

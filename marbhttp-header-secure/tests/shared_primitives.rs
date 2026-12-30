@@ -4,12 +4,12 @@ use marbhttp_header_secure::{
         self, capsule, decode_string_prefixed_into, encode_string_prefixed, validate_trailer_allowlist, validate_trailers_allowlist, BinaryHttpError, OriginPayloadError, OriginPayloadIter, OutboundHeaderValidator,
         OutboundMode, OutboundStepInfo, StringCodecError,
     },
-    content_disposition::parse_content_disposition,
+    content_disposition::{parse_content_disposition, DispositionError},
     cors::{CorsAllowedOrigins, CorsMethod, CorsMethodMask, CorsPolicy, CorsRejectReason, Origin},
     huffman::{huffman_decode_into, huffman_encode_shorter, HuffmanError},
-    sfv,
+    sfv::{self, SfvError},
     uri::{_swar_bad_pchar8, parse_target_bytes, percent_encode, EncodeSet},
-    ByteSink, DynSinkRef, Header, SecureConfig, SinkOverflow, SliceSink, Span, HEX_LUT_STATIC, TE_TOKEN_CHARS, TE_TOKEN_CHARS_STATIC,
+    ByteSink, DynSinkRef, Header, SecureConfig, SecureError, SinkOverflow, SliceSink, Span, HEX_LUT_STATIC, TE_TOKEN_CHARS, TE_TOKEN_CHARS_STATIC,
 };
 #[cfg(feature = "alloc")]
 use marbhttp_header_secure::{uri::percent_encode_cow, HeaderMap};
@@ -555,7 +555,7 @@ fn swar_bad_alnum_and_token_name_reject_comma_after_hyphen() {
 #[test]
 fn header_map_insert_rejects_comma_after_hyphen() {
     for bad in [b"X-,-Test".as_slice(), b"X-,-", b"a-,b", b"X-Long-,-Header"] {
-        assert!(HeaderMap::new().insert(bad, b"v").is_err());
+        assert_eq!(HeaderMap::new().insert(bad, b"v"), Err(SecureError::MalformedHeaderName));
     }
 }
 
@@ -581,7 +581,7 @@ fn percent_encode_encodes_borrow_bypass_inputs() {
 fn uri_parse_target_bytes_rejects_caret_after_underscore_and_del_after_tilde() {
     assert!(_swar_bad_pchar8(u64::from_le_bytes(*b"/abc_^ef")) != 0 && _swar_bad_pchar8(u64::from_le_bytes(*b"abcdef~\x7f")) != 0);
     for bad in [b"/abc_^ef".as_slice(), b"/ab_^", b"/a_^bcdefgh", b"/abc~\x7fef", b"/path?q=abc_^ef"] {
-        assert!(parse_target_bytes(bad).is_err(), "expected target rejection for {bad:?}");
+        assert_eq!(parse_target_bytes(bad), Err(SecureError::MalformedRequestTarget), "expected target rejection for {bad:?}");
     }
     assert!(parse_target_bytes(b"/abc_def?k=v~1").is_ok());
 }
@@ -589,17 +589,19 @@ fn uri_parse_target_bytes_rejects_caret_after_underscore_and_del_after_tilde() {
 #[test]
 fn content_disposition_rejects_raw_slash_after_dot_and_xor1_ext_values() {
     for bad in [b"attachment; filename*=UTF-8''abc../de".as_slice(), b"attachment; filename*=UTF-8''a../bcdef", b"attachment; filename*=UTF-8''abc-,-de"] {
-        assert!(parse_content_disposition(bad).is_err(), "expected disposition rejection for {bad:?}");
+        assert_eq!(parse_content_disposition(bad), Err(DispositionError::InvalidExtValue), "expected disposition rejection for {bad:?}");
     }
     assert!(parse_content_disposition(b"attachment; filename*=UTF-8''abc..%2Fde").is_ok() && parse_content_disposition(b"attachment; filename*=UTF-8''abc_^def").is_ok());
 }
 
 #[test]
 fn sfv_key_validation_rejects_comma_after_hyphen_and_caret_after_underscore() {
-    for bad in [b"a-,-bcdef=1".as_slice(), b"a_^bcdefg=1"] {
-        assert!(sfv::parse_dict(bad).any(|r| r.is_err()));
+    for (bad, expected) in [(b"a-,-bcdef=1".as_slice(), SfvError::InvalidKey), (b"a_^bcdefg=1", SfvError::InvalidSyntax)] {
+        assert!(sfv::parse_dict(bad).any(|r| r == Err(expected)));
     }
-    assert!(sfv::parse_item(b"1;a-,-bcdef=1").is_err() && sfv::parse_item(b"1;a_^bcdefg=1").is_err() && sfv::parse_dict(b"a-b_cdefg=1").all(|r| r.is_ok()));
+    assert_eq!(sfv::parse_item(b"1;a-,-bcdef=1"), Err(SfvError::InvalidSyntax));
+    assert_eq!(sfv::parse_item(b"1;a_^bcdefg=1"), Err(SfvError::InvalidSyntax));
+    assert!(sfv::parse_dict(b"a-b_cdefg=1").all(|r| r.is_ok()));
 }
 
 #[test]

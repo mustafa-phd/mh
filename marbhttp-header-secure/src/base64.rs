@@ -202,26 +202,78 @@ pub fn is_valid_standard_fixed(s: &[u8], expected_len: usize, expected_pad: usiz
     s.len() == expected_len && pad_len(s) == Some(expected_pad) && trailing_bits_ok(s, expected_pad) && is_valid_standard_body(&s[..expected_len - expected_pad])
 }
 
+#[inline(always)]
+fn bad_csp_b64_16(c: &[u8; 16]) -> ([u8; 16], [u8; 16]) {
+    let (mut bad, mut url) = ([0u8; 16], [0u8; 16]);
+    for i in 0..16 {
+        let b = c[i];
+        let is_dash = b ^ b'-';
+        let is_under = b ^ b'_';
+        bad[i] = (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'0').saturating_sub(9)).min(b ^ b'+').min(b ^ b'/').min(is_dash).min(is_under);
+        url[i] = u8::from(is_dash == 0) | u8::from(is_under == 0);
+    }
+    (bad, url)
+}
+
 /// Validates a CSP Level 3 Base64 / Base64URL nonce or digest token.
 #[inline]
 pub fn is_valid_csp_token(val: &[u8]) -> bool {
-    let pad = val.iter().rev().take_while(|&&b| b == b'=').count();
-    if pad > 2 {
+    let len = val.len();
+    if len == 0 {
         return false;
     }
-    let body = &val[..val.len() - pad];
-    if body.is_empty() || !body.iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_')) {
+    let pad = if val[len - 1] == b'=' {
+        if len >= 2 && val[len - 2] == b'=' {
+            if len >= 3 && val[len - 3] == b'=' {
+                return false;
+            }
+            2
+        } else {
+            1
+        }
+    } else {
+        0
+    };
+    let body = &val[..len - pad];
+    if body.is_empty() || (pad > 0 && !len.is_multiple_of(4)) {
         return false;
     }
-    if pad > 0 {
-        if !val.len().is_multiple_of(4) {
-            return false;
+    let has_url = if body.len() >= 16 {
+        if body.len() <= 32 {
+            let (b0, u0) = bad_csp_b64_16(chunk16(body, 0));
+            let (b1, u1) = bad_csp_b64_16(chunk16(body, body.len() - 16));
+            if is_nonzero16(or16(b0, b1)) {
+                return false;
+            }
+            is_nonzero16(or16(u0, u1))
+        } else {
+            let (mut bad_acc, mut url_acc) = ([0u8; 16], [0u8; 16]);
+            let (chunks, _) = body.as_chunks::<16>();
+            for c in chunks {
+                let (b, u) = bad_csp_b64_16(c);
+                bad_acc = or16(bad_acc, b);
+                url_acc = or16(url_acc, u);
+            }
+            let (bt, ut) = bad_csp_b64_16(chunk16(body, body.len() - 16));
+            if is_nonzero16(or16(bad_acc, bt)) {
+                return false;
+            }
+            is_nonzero16(or16(url_acc, ut))
         }
-        if !body.iter().any(|&b| b == b'-' || b == b'_') && (pad_len(val) != Some(pad) || !trailing_bits_ok(val, pad)) {
-            return false;
+    } else {
+        let mut url = false;
+        for &b in body {
+            if (CHAR_FLAGS[b as usize] & CF_SFV_B64) == 0 {
+                if b == b'-' || b == b'_' {
+                    url = true;
+                } else {
+                    return false;
+                }
+            }
         }
-    }
-    true
+        url
+    };
+    pad == 0 || has_url || trailing_bits_ok(val, pad)
 }
 
 static B64URL_ENC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";

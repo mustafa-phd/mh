@@ -685,21 +685,23 @@ impl<'a> HardenedResponseHeaders<'a> {
 
     /// Invokes `emit(name, value)` for each configured header in deterministic order without heap allocation.
     pub fn visit_headers<E>(&self, mut emit: impl FnMut(&'static [u8], &[u8]) -> Result<(), E>) -> Result<(), E> {
-        let headers: [Option<(&'static [u8], &[u8])>; 10] = [
-            self.coop.map(|v| (CrossOriginOpenerPolicy::NAME.as_bytes(), v.as_bytes())),
-            self.coep.map(|v| (CrossOriginEmbedderPolicy::NAME.as_bytes(), v.as_bytes())),
-            self.corp.map(|v| (CrossOriginResourcePolicy::NAME.as_bytes(), v.as_bytes())),
-            self.origin_agent_cluster.map(|v| (OriginAgentCluster::NAME.as_bytes(), v.as_bytes())),
-            self.referrer_policy.map(|v| (ReferrerPolicy::NAME.as_bytes(), v.as_bytes())),
-            self.x_content_type_options.map(|v| (XContentTypeOptions::NAME.as_bytes(), v.as_bytes())),
-            self.x_frame_options.map(|v| (XFrameOptions::NAME.as_bytes(), v.as_bytes())),
-            self.x_dns_prefetch_control.map(|v| (XDnsPrefetchControl::NAME.as_bytes(), v.as_bytes())),
-            self.x_permitted_cross_domain_policies.map(|v| (XPermittedCrossDomainPolicies::NAME.as_bytes(), v.as_bytes())),
-            self.permissions_policy.as_ref().map(|v| (PermissionsPolicy::NAME.as_bytes(), v.as_bytes())),
-        ];
-        for (name, val) in headers.into_iter().flatten() {
-            emit(name, val)?;
+        macro_rules! emit_opt {
+            ($opt:expr, $ty:ty) => {
+                if let Some(ref v) = $opt {
+                    emit(<$ty>::NAME.as_bytes(), v.as_bytes())?;
+                }
+            };
         }
+        emit_opt!(self.coop, CrossOriginOpenerPolicy);
+        emit_opt!(self.coep, CrossOriginEmbedderPolicy);
+        emit_opt!(self.corp, CrossOriginResourcePolicy);
+        emit_opt!(self.origin_agent_cluster, OriginAgentCluster);
+        emit_opt!(self.referrer_policy, ReferrerPolicy);
+        emit_opt!(self.x_content_type_options, XContentTypeOptions);
+        emit_opt!(self.x_frame_options, XFrameOptions);
+        emit_opt!(self.x_dns_prefetch_control, XDnsPrefetchControl);
+        emit_opt!(self.x_permitted_cross_domain_policies, XPermittedCrossDomainPolicies);
+        emit_opt!(self.permissions_policy, PermissionsPolicy<'_>);
         if let Some(v) = self.clear_site_data
             && !v.is_empty()
         {
@@ -711,16 +713,83 @@ impl<'a> HardenedResponseHeaders<'a> {
         Ok(())
     }
 
+    #[inline]
+    fn write_into_slice(&self, dst: &mut [u8], csd: &[u8]) {
+        let mut p = 0usize;
+        macro_rules! put_opt {
+            ($opt:expr, $ty:ty) => {
+                if let Some(ref v) = $opt {
+                    crate::http1_encode::write_hdr_to(dst, &mut p, <$ty>::NAME.as_bytes(), v.as_bytes());
+                }
+            };
+        }
+        put_opt!(self.coop, CrossOriginOpenerPolicy);
+        put_opt!(self.coep, CrossOriginEmbedderPolicy);
+        put_opt!(self.corp, CrossOriginResourcePolicy);
+        put_opt!(self.origin_agent_cluster, OriginAgentCluster);
+        put_opt!(self.referrer_policy, ReferrerPolicy);
+        put_opt!(self.x_content_type_options, XContentTypeOptions);
+        put_opt!(self.x_frame_options, XFrameOptions);
+        put_opt!(self.x_dns_prefetch_control, XDnsPrefetchControl);
+        put_opt!(self.x_permitted_cross_domain_policies, XPermittedCrossDomainPolicies);
+        put_opt!(self.permissions_policy, PermissionsPolicy<'_>);
+        if !csd.is_empty() {
+            crate::http1_encode::write_hdr_to(dst, &mut p, ClearSiteData::NAME.as_bytes(), csd);
+        }
+    }
+
     /// Transactionally writes all configured headers as HTTP/1.x `name: value\r\n` lines into `out` without heap allocation.
     #[inline]
     pub fn write_http1_headers<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
+        let mut csd_buf = [0u8; 80];
+        let csd_len = if let Some(v) = self.clear_site_data
+            && !v.is_empty()
+        {
+            v.format_into_buf(&mut csd_buf).unwrap_or(0)
+        } else {
+            0
+        };
+        let mut total = 0usize;
+        macro_rules! add_opt {
+            ($opt:expr, $ty:ty) => {
+                if let Some(ref v) = $opt {
+                    total += <$ty>::NAME.as_bytes().len() + v.as_bytes().len() + 4;
+                }
+            };
+        }
+        add_opt!(self.coop, CrossOriginOpenerPolicy);
+        add_opt!(self.coep, CrossOriginEmbedderPolicy);
+        add_opt!(self.corp, CrossOriginResourcePolicy);
+        add_opt!(self.origin_agent_cluster, OriginAgentCluster);
+        add_opt!(self.referrer_policy, ReferrerPolicy);
+        add_opt!(self.x_content_type_options, XContentTypeOptions);
+        add_opt!(self.x_frame_options, XFrameOptions);
+        add_opt!(self.x_dns_prefetch_control, XDnsPrefetchControl);
+        add_opt!(self.x_permitted_cross_domain_policies, XPermittedCrossDomainPolicies);
+        add_opt!(self.permissions_policy, PermissionsPolicy<'_>);
+        if csd_len > 0 {
+            total += ClearSiteData::NAME.as_bytes().len() + csd_len + 4;
+        }
+        if total == 0 {
+            return Ok(0);
+        }
+        if !out.claim_is_zero_fill()
+            && let Some(dst) = out.try_claim_slice(total)
+        {
+            self.write_into_slice(dst, &csd_buf[..csd_len]);
+            return Ok(total);
+        }
+        if total <= 512 {
+            let mut stage = [0u8; 512];
+            self.write_into_slice(&mut stage[..total], &csd_buf[..csd_len]);
+            out.try_extend_from_slice(&stage[..total])?;
+            return Ok(total);
+        }
+        out.reserve(total);
         write_atomic(out, |s| {
-            self.visit_headers(|name, val| {
-                s.try_extend_from_slice(name)?;
-                s.try_extend_from_slice(b": ")?;
-                s.try_extend_from_slice(val)?;
-                s.try_extend_from_slice(b"\r\n")
-            })
+            let mut st = crate::http1_encode::H1Stage::new(s);
+            self.visit_headers(|name, val| st.push_hdr(name, val, name.len() + val.len() + 4))?;
+            st.flush()
         })
     }
 
