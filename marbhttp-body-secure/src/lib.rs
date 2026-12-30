@@ -17,10 +17,14 @@
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
+pub mod digest;
 pub mod form;
 pub mod multipart;
 pub mod sse;
 pub mod timeout;
+#[cfg(feature = "std")]
+pub use crate::digest::VerifyDigestReader;
+pub use crate::digest::{constant_time_eq, DigestVerifier, DigestVerifyError, VerifyDigestBody, VerifyDigestBodyError};
 #[cfg(feature = "alloc")]
 pub use crate::form::collect_form_bounded;
 #[cfg(feature = "std")]
@@ -40,19 +44,19 @@ pub use crate::timeout::{BodyClock, BodyTimeoutConfig, BodyTimeoutError, BodyTim
 #[cfg(feature = "std")]
 pub use crate::timeout::{StdMonotonicClock, TimeoutReader};
 pub use marbhttp_body::{
-    body, chunk_encoded_len, codec, encode_chunk, encode_chunk_end, frame_chunk_vectored, frame_final_chunk_vectored, ndjson, outbound_request_framing, outbound_response_framing, Body, BodyDataIter, BodyFrame,
-    BodyFrames, BodyPolicy, ByteSink, Chain, ClEncoder, DecodedChunked, DrainStep, Either, Empty, EncodeError, Framing, Full, Fuse, InPlaceDecoded, InPlaceStep, InspectErr, InspectFrame, IntoHeaderPair, IterBody,
-    LengthLimitError, Limited, LimitedError, MapErr, MapFrame, MergeTrailers, RequestMethod, ResumableTrailerEncoder, SinkOverflow, SizeHint, SliceSink, Step, Trailer, VectoredChunk, VectoredTrailer,
-    WithDeferredTrailers, WithTrailers,
+    body, chunk_encoded_len, codec, encode_chunk, encode_chunk_end, frame_chunk_vectored, frame_final_chunk_vectored, ndjson, outbound_request_framing, outbound_response_framing, AllowedEncodings, Body, BodyDataIter,
+    BodyDigestHasher, BodyFrame, BodyFrames, BodyPolicy, ByteSink, Chain, ClEncoder, ComputedDigests, DecodedChunked, DigestAlgorithm, DigestAlgorithms, DigestHeaderKind, DrainStep, Either, Empty, EncodeError, Framing,
+    Full, Fuse, InPlaceDecoded, InPlaceStep, InspectErr, InspectFrame, IntoHeaderPair, IterBody, LengthLimitError, Limited, LimitedError, MapErr, MapFrame, MergeTrailers, RequestMethod, ResumableTrailerEncoder, Sha256,
+    Sha512, SinkOverflow, SizeHint, SliceSink, Step, Trailer, VectoredChunk, VectoredTrailer, WithDeferredTrailers, WithTrailers, DEFAULT_MAX_GZIP_HEADER_BYTES,
 };
 #[cfg(feature = "alloc")]
-pub use marbhttp_body::{collect_body_bounded, BoundedVecSink, BoxBody, Collect, CollectedBody, IntoCollectedTrailers, LocalBoxBody, SyncBoxBody};
+pub use marbhttp_body::{collect_body_bounded, BoundedVecSink, BoxBody, Collect, CollectedBody, DigestBody, IntoCollectedTrailers, LocalBoxBody, SyncBoxBody};
 use marbhttp_body::{
     decide_framing, decide_response_framing, decode_chunked_in_place_policy, decode_chunked_with_policy, decode_chunked_with_trailer_cb_policy, decode_chunked_with_trailers_policy, find_colon_swar,
     scan_standalone_trailers_fast, scan_trailer_line_checked, scan_trailer_line_fast, scan_val_ctl_or_eol, validate_token_name, wrap_response_framing_ka, BodyError as BE, FramingAccum,
 };
 #[cfg(feature = "std")]
-pub use marbhttp_body::{BodyReader, BodyStreamReader, BodyWriter, Channel, ReadBody, Sender};
+pub use marbhttp_body::{BodyReader, BodyStreamReader, BodyWriter, Channel, DigestReader, DigestWriter, ReadBody, Sender};
 pub use marbhttp_header_secure::KnownHeader;
 use marbhttp_header_secure::{
     bail_if, classify_known_header, host_valid, impl_default, is_forbidden_trailer_name as is_forbidden_trailer_fast, matches_obfuscated_header as matches_obfuscated, trim_ows, value_control_free, SecureOutcome as SO,
@@ -1214,7 +1218,7 @@ impl SecureNdjsonConfig {
         marbhttp_body::ndjson::NdjsonWriter::new(writer, self.encoder())
     }
 }
-#[doc = "Hardened streaming decompression-bomb guard configuration with conservative output, expansion-ratio, zstd/brotli window, and encoding-stack depth caps."]
+#[doc = "Hardened streaming decompression-bomb guard configuration with conservative output, expansion-ratio, encoding allowlist, gzip header, zstd/brotli window, and encoding-stack depth caps."]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SecureDecompressionConfig {
@@ -1222,18 +1226,24 @@ pub struct SecureDecompressionConfig {
     pub inner: marbhttp_body::codec::DecompressionGuardConfig,
     #[doc = "Maximum number of stacked non-identity `Content-Encoding` layers allowed (default: `4`)."]
     pub max_encoding_depth: usize,
+    #[doc = "Bitmask of permitted `Content-Encoding` algorithms (default: all built-in encodings)."]
+    pub allowed_encodings: marbhttp_body::codec::AllowedEncodings,
+    #[doc = "Maximum cumulative RFC 1952 gzip header metadata bytes allowed (default: `64` KiB)."]
+    pub max_gzip_header_bytes: usize,
     #[doc = "Maximum RFC 8878 Zstandard history window size in bytes allowed per `zstd` layer (default: `8` MiB)."]
     pub max_zstd_window_bytes: usize,
     #[doc = "Maximum RFC 7932 Brotli history window size in bytes allowed per `br` layer (default: `16` MiB)."]
     pub max_brotli_window_bytes: usize,
 }
 impl SecureDecompressionConfig {
-    #[doc = "Creates a hardened decompression config (`8` MiB max output, `50x` max expansion ratio, `8` KiB grace bytes, max encoding stack depth `4`, `8` MiB max zstd window, `16` MiB max brotli window)."]
+    #[doc = "Creates a hardened decompression config (`8` MiB max output, `50x` max expansion ratio, `8` KiB grace bytes, max encoding stack depth `4`, all built-in encodings allowed, `64` KiB max gzip header bytes, `8` MiB max zstd window, `16` MiB max brotli window)."]
     #[inline(always)]
     pub const fn new() -> Self {
         Self {
             inner: marbhttp_body::codec::DecompressionGuardConfig::new().with_max_output_bytes(8 * 1024 * 1024).with_max_expansion_ratio(50).with_ratio_grace_bytes(8 * 1024),
             max_encoding_depth: marbhttp_body::codec::DEFAULT_MAX_ENCODING_DEPTH,
+            allowed_encodings: marbhttp_body::codec::AllowedEncodings::all(),
+            max_gzip_header_bytes: marbhttp_body::codec::DEFAULT_MAX_GZIP_HEADER_BYTES,
             max_zstd_window_bytes: marbhttp_body::codec::DEFAULT_MAX_ZSTD_WINDOW_BYTES,
             max_brotli_window_bytes: marbhttp_body::codec::DEFAULT_MAX_BROTLI_WINDOW_BYTES,
         }
@@ -1247,6 +1257,41 @@ impl SecureDecompressionConfig {
     #[inline(always)]
     pub const fn with_max_encoding_depth(mut self, max_encoding_depth: usize) -> Self {
         (self.max_encoding_depth = max_encoding_depth, self).1
+    }
+    #[doc = "Replaces the bitmask of permitted `Content-Encoding` algorithms."]
+    #[inline(always)]
+    pub const fn with_allowed_encodings(mut self, allowed_encodings: marbhttp_body::codec::AllowedEncodings) -> Self {
+        (self.allowed_encodings = allowed_encodings, self).1
+    }
+    #[doc = "Enables or disables `identity` in the decompression encoding allowlist."]
+    #[inline(always)]
+    pub const fn with_identity(mut self, allow: bool) -> Self {
+        (self.allowed_encodings = self.allowed_encodings.with_identity(allow), self).1
+    }
+    #[doc = "Enables or disables `gzip` (and `x-gzip`) in the decompression encoding allowlist."]
+    #[inline(always)]
+    pub const fn with_gzip(mut self, allow: bool) -> Self {
+        (self.allowed_encodings = self.allowed_encodings.with_gzip(allow), self).1
+    }
+    #[doc = "Enables or disables `deflate` in the decompression encoding allowlist."]
+    #[inline(always)]
+    pub const fn with_deflate(mut self, allow: bool) -> Self {
+        (self.allowed_encodings = self.allowed_encodings.with_deflate(allow), self).1
+    }
+    #[doc = "Enables or disables `zstd` in the decompression encoding allowlist."]
+    #[inline(always)]
+    pub const fn with_zstd(mut self, allow: bool) -> Self {
+        (self.allowed_encodings = self.allowed_encodings.with_zstd(allow), self).1
+    }
+    #[doc = "Enables or disables `br` in the decompression encoding allowlist."]
+    #[inline(always)]
+    pub const fn with_br(mut self, allow: bool) -> Self {
+        (self.allowed_encodings = self.allowed_encodings.with_br(allow), self).1
+    }
+    #[doc = "Sets the maximum cumulative RFC 1952 gzip header metadata bytes allowed."]
+    #[inline(always)]
+    pub const fn with_max_gzip_header_bytes(mut self, max_gzip_header_bytes: usize) -> Self {
+        (self.max_gzip_header_bytes = max_gzip_header_bytes, self).1
     }
     #[doc = "Sets the maximum RFC 8878 Zstandard history window size in bytes allowed per `zstd` layer."]
     #[inline(always)]
@@ -1269,10 +1314,18 @@ impl SecureDecompressionConfig {
         marbhttp_body::codec::BoundedDecoder::new(codec, self.inner)
     }
     #[cfg(feature = "alloc")]
-    #[doc = "Parses `content_encoding` and builds a decompression-bomb-guarded [`marbhttp_body::codec::ContentEncodingDecoder`] enforcing `self.max_encoding_depth`, `self.max_zstd_window_bytes`, `self.max_brotli_window_bytes`, and `self.inner` across both individual layers and the full stacked chain."]
+    #[doc = "Parses `content_encoding` and builds a decompression-bomb-guarded [`marbhttp_body::codec::ContentEncodingDecoder`] enforcing `self.allowed_encodings`, `self.max_encoding_depth`, `self.max_gzip_header_bytes`, `self.max_zstd_window_bytes`, `self.max_brotli_window_bytes`, and `self.inner` across both individual layers and the full stacked chain."]
     #[inline]
     pub fn decoder_for_encoding(self, content_encoding: &[u8]) -> Result<marbhttp_body::codec::BoundedDecoder<marbhttp_body::codec::ContentEncodingDecoder>, marbhttp_body::codec::CodecError> {
-        let dec = marbhttp_body::codec::ContentEncodingDecoder::from_header_outer_guarded_with_windows(content_encoding, self.max_encoding_depth, self.inner, self.max_zstd_window_bytes, self.max_brotli_window_bytes)?;
+        let dec = marbhttp_body::codec::ContentEncodingDecoder::from_header_outer_guarded_with_policy(
+            content_encoding,
+            self.max_encoding_depth,
+            self.inner,
+            self.allowed_encodings,
+            self.max_gzip_header_bytes,
+            self.max_zstd_window_bytes,
+            self.max_brotli_window_bytes,
+        )?;
         Ok(self.wrap(dec))
     }
     #[cfg(feature = "alloc")]
@@ -1292,10 +1345,10 @@ impl SecureDecompressionConfig {
         Ok(marbhttp_body::codec::CodecReader::new(reader, self.decoder_for_encoding(content_encoding)?))
     }
     #[cfg(feature = "std")]
-    #[doc = "Wraps `reader` in a decompression-bomb-guarded gzip [`marbhttp_body::codec::CodecReader`]."]
+    #[doc = "Wraps `reader` in a decompression-bomb-guarded gzip [`marbhttp_body::codec::CodecReader`] enforcing `self.max_gzip_header_bytes` and `self.inner`."]
     #[inline]
     pub fn gzip_reader<R>(self, reader: R) -> marbhttp_body::codec::CodecReader<R, marbhttp_body::codec::BoundedDecoder<marbhttp_body::codec::GzipDecoder>> {
-        marbhttp_body::codec::CodecReader::new(reader, self.wrap(marbhttp_body::codec::GzipDecoder::new()))
+        marbhttp_body::codec::CodecReader::new(reader, self.wrap(marbhttp_body::codec::GzipDecoder::new().with_max_header_bytes(self.max_gzip_header_bytes)))
     }
     #[cfg(feature = "std")]
     #[doc = "Wraps `reader` in a decompression-bomb-guarded zlib [`marbhttp_body::codec::CodecReader`]."]

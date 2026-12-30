@@ -33,6 +33,101 @@ pub const DEFAULT_MAX_ZSTD_WINDOW_BYTES: usize = 8 * 1024 * 1024;
 /// Default maximum RFC 7932 Brotli history window size in bytes (`16` MiB).
 pub const DEFAULT_MAX_BROTLI_WINDOW_BYTES: usize = 16 * 1024 * 1024;
 
+/// Default maximum cumulative RFC 1952 gzip header metadata bytes allowed (`64` KiB).
+pub const DEFAULT_MAX_GZIP_HEADER_BYTES: usize = 64 * 1024;
+
+/// Bitmask controlling which HTTP `Content-Encoding` algorithms are permitted during decompression.
+///
+/// ```rust
+/// use marbhttp_body::codec::{AllowedEncodings, ContentEncoding};
+///
+/// let only_zstd = AllowedEncodings::none().with_zstd(true);
+/// assert!(only_zstd.allows(ContentEncoding::Zstd));
+/// assert!(!only_zstd.allows(ContentEncoding::Gzip));
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AllowedEncodings(u8);
+
+impl Default for AllowedEncodings {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::all()
+    }
+}
+
+impl AllowedEncodings {
+    const IDENTITY_BIT: u8 = 1 << 0;
+    const GZIP_BIT: u8 = 1 << 1;
+    const DEFLATE_BIT: u8 = 1 << 2;
+    const ZSTD_BIT: u8 = 1 << 3;
+    const BR_BIT: u8 = 1 << 4;
+    const ALL_BITS: u8 = Self::IDENTITY_BIT | Self::GZIP_BIT | Self::DEFLATE_BIT | Self::ZSTD_BIT | Self::BR_BIT;
+
+    /// Allows all built-in `Content-Encoding` algorithms (`identity`, `gzip`, `deflate`, `zstd`, `br`).
+    #[inline(always)]
+    pub const fn all() -> Self {
+        Self(Self::ALL_BITS)
+    }
+
+    /// Disallows all `Content-Encoding` algorithms.
+    #[inline(always)]
+    pub const fn none() -> Self {
+        Self(0)
+    }
+
+    #[inline(always)]
+    const fn set_bit(self, bit: u8, allow: bool) -> Self {
+        if allow {
+            Self(self.0 | bit)
+        } else {
+            Self(self.0 & !bit)
+        }
+    }
+
+    /// Enables or disables `identity`.
+    #[inline(always)]
+    pub const fn with_identity(self, allow: bool) -> Self {
+        self.set_bit(Self::IDENTITY_BIT, allow)
+    }
+
+    /// Enables or disables `gzip` (including the `x-gzip` alias).
+    #[inline(always)]
+    pub const fn with_gzip(self, allow: bool) -> Self {
+        self.set_bit(Self::GZIP_BIT, allow)
+    }
+
+    /// Enables or disables `deflate`.
+    #[inline(always)]
+    pub const fn with_deflate(self, allow: bool) -> Self {
+        self.set_bit(Self::DEFLATE_BIT, allow)
+    }
+
+    /// Enables or disables `zstd`.
+    #[inline(always)]
+    pub const fn with_zstd(self, allow: bool) -> Self {
+        self.set_bit(Self::ZSTD_BIT, allow)
+    }
+
+    /// Enables or disables `br`.
+    #[inline(always)]
+    pub const fn with_br(self, allow: bool) -> Self {
+        self.set_bit(Self::BR_BIT, allow)
+    }
+
+    /// Returns `true` if `enc` is permitted by this allowlist in O(1) time.
+    #[inline(always)]
+    pub const fn allows(self, enc: ContentEncoding) -> bool {
+        let bit = match enc {
+            ContentEncoding::Identity => Self::IDENTITY_BIT,
+            ContentEncoding::Gzip => Self::GZIP_BIT,
+            ContentEncoding::Deflate => Self::DEFLATE_BIT,
+            ContentEncoding::Zstd => Self::ZSTD_BIT,
+            ContentEncoding::Br => Self::BR_BIT,
+        };
+        (self.0 & bit) != 0
+    }
+}
+
 /// Supported HTTP `Content-Encoding` coding tokens (RFC 9110 §8.4).
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1352,8 +1447,8 @@ mod inflate {
     use marbhttp_header_secure::bail_if;
 
     use super::{
-        adler32_update, bit_rev_u16, check_done, crc32_update, fill_fixed, CodecError as CE, CodecProgress, ContentEncoding, DecompressionGuard, DecompressionGuardConfig, GzipHeader, IdentityCodec, StreamCodec,
-        CL_ORDER, DEFAULT_MAX_ENCODING_DEPTH, DIST_BASE, DIST_EXTRA, FIXED_DIST_LUT, LEN_BASE, LEN_EXTRA,
+        adler32_update, bit_rev_u16, check_done, crc32_update, fill_fixed, AllowedEncodings, CodecError as CE, CodecProgress, ContentEncoding, DecompressionGuard, DecompressionGuardConfig, GzipHeader, IdentityCodec,
+        StreamCodec, CL_ORDER, DEFAULT_MAX_ENCODING_DEPTH, DEFAULT_MAX_GZIP_HEADER_BYTES, DIST_BASE, DIST_EXTRA, FIXED_DIST_LUT, LEN_BASE, LEN_EXTRA,
     };
     use crate::body::{Body, BodyFrame};
     use crate::SizeHint;
@@ -1368,7 +1463,6 @@ mod inflate {
     const FIXED_LIT_SIZE: usize = 1 << FIXED_LIT_BITS;
     const FIXED_LIT_MASK: u64 = (FIXED_LIT_SIZE as u64) - 1;
     const SUB_FLAG: u16 = 0x8000;
-    const DEFAULT_MAX_GZIP_HEADER_BYTES: u32 = 64 * 1024;
     const MAX_PENDING_IN_STALL: usize = 64 * 1024;
 
     #[inline(always)]
@@ -2598,7 +2692,7 @@ mod inflate {
                 flg: 0,
                 skip_rem: 0,
                 header_bytes: 0,
-                max_header_bytes: DEFAULT_MAX_GZIP_HEADER_BYTES,
+                max_header_bytes: DEFAULT_MAX_GZIP_HEADER_BYTES as u32,
                 hdr_crc: 0,
                 crc: 0,
                 isize_mod: 0,
@@ -3128,14 +3222,16 @@ mod inflate {
         }
     }
 
-    fn parse_content_encoding_with(header_value: &[u8], max_depth: usize, mut push: impl FnMut(ContentEncoding)) -> Result<(), CE> {
+    fn parse_content_encoding_with(header_value: &[u8], max_depth: usize, allowed: AllowedEncodings, mut push: impl FnMut(ContentEncoding)) -> Result<(), CE> {
         let mut count = 0usize;
         for part in header_value.split(|&b| b == b',') {
             let tok = marbhttp_header_secure::trim_ows(part);
             if tok.is_empty() {
                 continue;
             }
-            match ContentEncoding::from_token(tok)? {
+            let enc = ContentEncoding::from_token(tok)?;
+            bail_if!(!allowed.allows(enc), CE::UnsupportedEncoding);
+            match enc {
                 ContentEncoding::Identity => {}
                 enc => {
                     if count >= max_depth {
@@ -3153,7 +3249,7 @@ mod inflate {
     /// ordered in RFC 9110 §8.4 decoding order (reverse of application order), enforcing `max_depth`.
     pub fn parse_content_encoding(header_value: &[u8], max_depth: usize) -> Result<Vec<ContentEncoding>, CE> {
         let mut layers = Vec::new();
-        parse_content_encoding_with(header_value, max_depth, |enc| layers.push(enc))?;
+        parse_content_encoding_with(header_value, max_depth, AllowedEncodings::all(), |enc| layers.push(enc))?;
         layers.reverse();
         Ok(layers)
     }
@@ -3182,10 +3278,10 @@ mod inflate {
 
     impl LayerCodec {
         #[inline]
-        fn from_encoding(enc: ContentEncoding, max_zstd_window_bytes: usize, max_brotli_window_bytes: usize) -> Option<Self> {
+        fn from_encoding(enc: ContentEncoding, max_gzip_header_bytes: usize, max_zstd_window_bytes: usize, max_brotli_window_bytes: usize) -> Option<Self> {
             match enc {
                 ContentEncoding::Identity => None,
-                ContentEncoding::Gzip => Some(Self::Gzip(Box::default())),
+                ContentEncoding::Gzip => Some(Self::Gzip(Box::new(GzipDecoder::new().with_max_header_bytes(max_gzip_header_bytes)))),
                 ContentEncoding::Deflate => Some(Self::Deflate(Box::default())),
                 ContentEncoding::Zstd => Some(Self::Zstd(super::ZstdDecoder::with_max_window_bytes(max_zstd_window_bytes))),
                 ContentEncoding::Br => Some(Self::Br(super::BrotliDecoder::with_max_window_bytes(max_brotli_window_bytes))),
@@ -3379,6 +3475,17 @@ mod inflate {
 
     const _: () = assert!(core::mem::size_of::<ContentEncodingDecoder>() <= 128);
 
+    #[derive(Clone, Copy)]
+    struct DecoderPolicy {
+        max_depth: usize,
+        guard_cfg: Option<DecompressionGuardConfig>,
+        allowed: AllowedEncodings,
+        max_gzip_header_bytes: usize,
+        max_zstd_window_bytes: usize,
+        max_brotli_window_bytes: usize,
+        outer_guarded: bool,
+    }
+
     impl ContentEncodingDecoder {
         /// Parses `content_encoding` and builds a streaming decoder using [`DEFAULT_MAX_ENCODING_DEPTH`].
         #[inline]
@@ -3389,7 +3496,18 @@ mod inflate {
         /// Parses `content_encoding` and builds a streaming decoder enforcing `max_depth`.
         #[inline]
         pub fn from_header_with_max_depth(content_encoding: &[u8], max_depth: usize) -> Result<Self, CE> {
-            Self::from_header_inner(content_encoding, max_depth, None, super::DEFAULT_MAX_ZSTD_WINDOW_BYTES, super::DEFAULT_MAX_BROTLI_WINDOW_BYTES, false)
+            Self::from_header_inner(
+                content_encoding,
+                DecoderPolicy {
+                    max_depth,
+                    guard_cfg: None,
+                    allowed: AllowedEncodings::all(),
+                    max_gzip_header_bytes: DEFAULT_MAX_GZIP_HEADER_BYTES,
+                    max_zstd_window_bytes: super::DEFAULT_MAX_ZSTD_WINDOW_BYTES,
+                    max_brotli_window_bytes: super::DEFAULT_MAX_BROTLI_WINDOW_BYTES,
+                    outer_guarded: false,
+                },
+            )
         }
 
         /// Parses `content_encoding` and builds a streaming decoder enforcing `max_depth` and per-layer
@@ -3403,57 +3521,101 @@ mod inflate {
         /// [`DecompressionGuardConfig`] limits, and `max_zstd_window_bytes` for any `zstd` layer.
         #[inline]
         pub fn from_header_guarded_with_max_zstd_window(content_encoding: &[u8], max_depth: usize, guard: DecompressionGuardConfig, max_zstd_window_bytes: usize) -> Result<Self, CE> {
-            Self::from_header_inner(content_encoding, max_depth, Some(guard), max_zstd_window_bytes, super::DEFAULT_MAX_BROTLI_WINDOW_BYTES, false)
+            Self::from_header_inner(
+                content_encoding,
+                DecoderPolicy {
+                    max_depth,
+                    guard_cfg: Some(guard),
+                    allowed: AllowedEncodings::all(),
+                    max_gzip_header_bytes: DEFAULT_MAX_GZIP_HEADER_BYTES,
+                    max_zstd_window_bytes,
+                    max_brotli_window_bytes: super::DEFAULT_MAX_BROTLI_WINDOW_BYTES,
+                    outer_guarded: false,
+                },
+            )
         }
 
         #[doc(hidden)]
         #[inline]
         pub fn from_header_outer_guarded_with_max_zstd_window(content_encoding: &[u8], max_depth: usize, guard: DecompressionGuardConfig, max_zstd_window_bytes: usize) -> Result<Self, CE> {
-            Self::from_header_inner(content_encoding, max_depth, Some(guard), max_zstd_window_bytes, super::DEFAULT_MAX_BROTLI_WINDOW_BYTES, true)
+            Self::from_header_inner(
+                content_encoding,
+                DecoderPolicy {
+                    max_depth,
+                    guard_cfg: Some(guard),
+                    allowed: AllowedEncodings::all(),
+                    max_gzip_header_bytes: DEFAULT_MAX_GZIP_HEADER_BYTES,
+                    max_zstd_window_bytes,
+                    max_brotli_window_bytes: super::DEFAULT_MAX_BROTLI_WINDOW_BYTES,
+                    outer_guarded: true,
+                },
+            )
         }
 
         #[doc(hidden)]
         #[inline]
         pub fn from_header_outer_guarded_with_windows(content_encoding: &[u8], max_depth: usize, guard: DecompressionGuardConfig, max_zstd_window_bytes: usize, max_brotli_window_bytes: usize) -> Result<Self, CE> {
-            Self::from_header_inner(content_encoding, max_depth, Some(guard), max_zstd_window_bytes, max_brotli_window_bytes, true)
+            Self::from_header_inner(
+                content_encoding,
+                DecoderPolicy {
+                    max_depth,
+                    guard_cfg: Some(guard),
+                    allowed: AllowedEncodings::all(),
+                    max_gzip_header_bytes: DEFAULT_MAX_GZIP_HEADER_BYTES,
+                    max_zstd_window_bytes,
+                    max_brotli_window_bytes,
+                    outer_guarded: true,
+                },
+            )
         }
 
-        fn from_header_inner(
-            content_encoding: &[u8], max_depth: usize, guard_cfg: Option<DecompressionGuardConfig>, max_zstd_window_bytes: usize, max_brotli_window_bytes: usize, outer_guarded: bool,
+        #[doc(hidden)]
+        #[inline]
+        pub fn from_header_outer_guarded_with_policy(
+            content_encoding: &[u8], max_depth: usize, guard: DecompressionGuardConfig, allowed: AllowedEncodings, max_gzip_header_bytes: usize, max_zstd_window_bytes: usize, max_brotli_window_bytes: usize,
         ) -> Result<Self, CE> {
-            if max_depth <= 4 {
+            Self::from_header_inner(content_encoding, DecoderPolicy { max_depth, guard_cfg: Some(guard), allowed, max_gzip_header_bytes, max_zstd_window_bytes, max_brotli_window_bytes, outer_guarded: true })
+        }
+
+        fn from_header_inner(content_encoding: &[u8], policy: DecoderPolicy) -> Result<Self, CE> {
+            if policy.max_depth <= 4 {
                 let mut inline = [ContentEncoding::Identity; 4];
                 let mut count = 0usize;
-                parse_content_encoding_with(content_encoding, max_depth, |enc| {
+                parse_content_encoding_with(content_encoding, policy.max_depth, policy.allowed, |enc| {
                     inline[count] = enc;
                     count += 1;
                 })?;
                 inline[..count].reverse();
-                return Ok(Self::build(&inline[..count], guard_cfg, max_zstd_window_bytes, max_brotli_window_bytes, outer_guarded));
+                return Ok(Self::build(&inline[..count], policy.guard_cfg, policy.max_gzip_header_bytes, policy.max_zstd_window_bytes, policy.max_brotli_window_bytes, policy.outer_guarded));
             }
-            let encodings = parse_content_encoding(content_encoding, max_depth)?;
-            Ok(Self::build(&encodings, guard_cfg, max_zstd_window_bytes, max_brotli_window_bytes, outer_guarded))
+            let mut encodings = Vec::new();
+            parse_content_encoding_with(content_encoding, policy.max_depth, policy.allowed, |enc| encodings.push(enc))?;
+            encodings.reverse();
+            Ok(Self::build(&encodings, policy.guard_cfg, policy.max_gzip_header_bytes, policy.max_zstd_window_bytes, policy.max_brotli_window_bytes, policy.outer_guarded))
         }
 
         /// Builds a streaming decoder from an explicit slice of [`ContentEncoding`] values in decode order
         /// (outermost first; [`ContentEncoding::Identity`] entries are ignored).
         #[inline]
         pub fn from_encodings(encodings: &[ContentEncoding]) -> Self {
-            Self::build(encodings, None, super::DEFAULT_MAX_ZSTD_WINDOW_BYTES, super::DEFAULT_MAX_BROTLI_WINDOW_BYTES, false)
+            Self::build(encodings, None, DEFAULT_MAX_GZIP_HEADER_BYTES, super::DEFAULT_MAX_ZSTD_WINDOW_BYTES, super::DEFAULT_MAX_BROTLI_WINDOW_BYTES, false)
         }
 
-        fn build(encodings: &[ContentEncoding], guard_cfg: Option<DecompressionGuardConfig>, max_zstd_window_bytes: usize, max_brotli_window_bytes: usize, outer_guarded: bool) -> Self {
+        fn build(encodings: &[ContentEncoding], guard_cfg: Option<DecompressionGuardConfig>, max_gzip_header_bytes: usize, max_zstd_window_bytes: usize, max_brotli_window_bytes: usize, outer_guarded: bool) -> Self {
             let non_id = encodings.iter().filter(|&&e| e != ContentEncoding::Identity).count();
             let mode = match non_id {
                 0 | 1 => {
                     let layer_guard = if outer_guarded { None } else { guard_cfg };
-                    let lc = encodings.iter().find_map(|&enc| LayerCodec::from_encoding(enc, max_zstd_window_bytes, max_brotli_window_bytes)).unwrap_or_else(|| LayerCodec::Identity(IdentityCodec::new()));
+                    let lc = encodings
+                        .iter()
+                        .find_map(|&enc| LayerCodec::from_encoding(enc, max_gzip_header_bytes, max_zstd_window_bytes, max_brotli_window_bytes))
+                        .unwrap_or_else(|| LayerCodec::Identity(IdentityCodec::new()));
                     DecoderMode::Single(StackLayer::new(lc, layer_guard))
                 }
                 _ => {
                     let mut layers = Vec::with_capacity(non_id);
                     for &enc in encodings {
-                        if let Some(lc) = LayerCodec::from_encoding(enc, max_zstd_window_bytes, max_brotli_window_bytes) {
+                        if let Some(lc) = LayerCodec::from_encoding(enc, max_gzip_header_bytes, max_zstd_window_bytes, max_brotli_window_bytes) {
                             let layer_guard = if outer_guarded && layers.len() + 1 == non_id { None } else { guard_cfg };
                             layers.push(StackLayer::new(lc, layer_guard));
                         }
@@ -3603,7 +3765,7 @@ pub(crate) use inflate::SpillBuf;
 #[cfg(feature = "alloc")]
 pub use inflate::{parse_content_encoding, CodecBody, ContentEncodingDecoder, DeflateDecoder, GzipDecoder, ZlibDecoder};
 #[cfg(feature = "alloc")]
-pub use zstd::{ZstdDecoder, ZstdEncoder};
+pub use zstd::{ZstdDecoder, ZstdDecoderDictionary, ZstdEncoder, ZstdEncoderDictionary, DEFAULT_MAX_ZSTD_DICT_BYTES};
 
 #[cfg(feature = "alloc")]
 mod deflate {

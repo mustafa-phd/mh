@@ -40,16 +40,24 @@ pub use crate::body::{
 #[cfg(feature = "alloc")]
 pub use crate::body::{BoxBody, Collect, IntoCollectedTrailers, LocalBoxBody, SyncBoxBody};
 pub use crate::codec::{
-    adler32_update, crc32_update, BoundedDecoder, CodecError, CodecProgress, ContentEncoding, DecompressionGuard, DecompressionGuardConfig, IdentityCodec, StreamCodec, DEFAULT_MAX_BROTLI_WINDOW_BYTES,
-    DEFAULT_MAX_ENCODING_DEPTH, DEFAULT_MAX_ZSTD_WINDOW_BYTES,
+    adler32_update, crc32_update, AllowedEncodings, BoundedDecoder, CodecError, CodecProgress, ContentEncoding, DecompressionGuard, DecompressionGuardConfig, IdentityCodec, StreamCodec, DEFAULT_MAX_BROTLI_WINDOW_BYTES,
+    DEFAULT_MAX_ENCODING_DEPTH, DEFAULT_MAX_GZIP_HEADER_BYTES, DEFAULT_MAX_ZSTD_WINDOW_BYTES,
 };
 #[cfg(feature = "alloc")]
 pub use crate::codec::{
     parse_content_encoding, BrotliDecoder, BrotliEncoder, CodecBody, CompressionLevel, ContentEncodingDecoder, ContentEncodingEncoder, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, GzipHeader,
-    GzipHeaderBuilder, ZlibDecoder, ZlibEncoder, ZstdDecoder, ZstdEncoder,
+    GzipHeaderBuilder, ZlibDecoder, ZlibEncoder, ZstdDecoder, ZstdDecoderDictionary, ZstdEncoder, ZstdEncoderDictionary, DEFAULT_MAX_ZSTD_DICT_BYTES,
 };
 #[cfg(feature = "std")]
 pub use crate::codec::{CodecReader, CodecWriter};
+#[cfg(feature = "alloc")]
+pub use crate::digest::DigestBody;
+pub use crate::digest::{
+    encode_digest_sha256, encode_digest_sha512, encode_sha256_base64, encode_sha512_base64, negotiate_want_content_digest, negotiate_want_content_digests, negotiate_want_repr_digest, negotiate_want_repr_digests,
+    BodyDigestHasher, ComputedDigests, DigestAlgorithm, DigestAlgorithms, DigestHeaderKind, Sha256, Sha512,
+};
+#[cfg(feature = "std")]
+pub use crate::digest::{DigestReader, DigestWriter};
 pub use crate::encode::{
     chunk_encoded_len, encode_chunk, encode_chunk_end, encode_chunk_end_with_trailers, frame_chunk_vectored, frame_final_chunk_vectored, outbound_request_framing, outbound_response_framing, BodyEncoder, ChunkedEncoder,
     ClEncoder, EncodeError, EncodePolicy, ResumableTrailerEncoder, VectoredChunk, VectoredTrailer,
@@ -241,6 +249,7 @@ macro_rules! define_decode_wrappers {
 
 pub mod body;
 pub mod codec;
+pub mod digest;
 pub mod form;
 #[cfg(feature = "std")]
 pub mod io;

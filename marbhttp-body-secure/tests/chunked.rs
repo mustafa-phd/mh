@@ -242,13 +242,18 @@ fn secure_hardening_latching_and_o1_obfuscated_lookup() {
         assert_eq!(validate_trailers(&[sc.as_slice(), b": v\r\n"].concat(), &lenient), Err(E::TrailerFramingHeader));
     }
     let empty_hdrs: [(&[u8], &[u8]); 0] = [];
+    let expected_cd = b"sha-256=:ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=:";
     let (d101, d_conn, wire) = (
         SecureBodyDecoder::from_response_headers(empty_hdrs, 1, 101, M::Other, strict).unwrap(),
         SecureBodyDecoder::from_response_headers(empty_hdrs, 1, 200, M::Connect, strict).unwrap(),
-        b"3\r\nabc\r\n0\r\nContent-Digest: sha-256=:ok:\r\n\r\n",
+        b"3\r\nabc\r\n0\r\nContent-Digest: sha-256=:ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=:\r\n\r\n",
     );
     let (body, pos, trls) = drive_trl(&mut SecureBodyDecoder::new(F::Chunked, strict).unwrap(), wire, 4, |d, b, cb| d.step_with_trailers(b, cb));
-    eq!(framing_from_secure_headers([(b"C_o_o_k_i_e".as_slice(), b"1".as_slice())], 1, F::NoBody, &lenient) => Ok(F::NoBody); framing_from_secure_headers([(b"___".as_slice(), b"1".as_slice())], 1, F::NoBody, &lenient) => Ok(F::NoBody); validate_trailers(b"___: 1\r\n", &lenient) => Ok(()); validate_trailers(b"X_Very_Long_Custom_Trailer_Name_Exceeding_24_Chars: 1\r\n", &lenient) => Ok(()); d101.framing() => F::NoBody; d101.can_keep_alive() => false; d_conn.framing() => F::NoBody; d_conn.can_keep_alive() => false; pos => wire.len(); body.as_slice() => b"abc".as_slice(); trls => vec![(b"Content-Digest".to_vec(), b"sha-256=:ok:".to_vec())]);
+    let parsed_cd = marbhttp_header_secure::digest::ContentDigest::parse(&trls[0].1).unwrap();
+    let mut dv = marbhttp_body_secure::DigestVerifier::from_content_digest(&parsed_cd).unwrap();
+    dv.update(&body);
+    assert_eq!(dv.verify(), Ok(()));
+    eq!(framing_from_secure_headers([(b"C_o_o_k_i_e".as_slice(), b"1".as_slice())], 1, F::NoBody, &lenient) => Ok(F::NoBody); framing_from_secure_headers([(b"___".as_slice(), b"1".as_slice())], 1, F::NoBody, &lenient) => Ok(F::NoBody); validate_trailers(b"___: 1\r\n", &lenient) => Ok(()); validate_trailers(b"X_Very_Long_Custom_Trailer_Name_Exceeding_24_Chars: 1\r\n", &lenient) => Ok(()); d101.framing() => F::NoBody; d101.can_keep_alive() => false; d_conn.framing() => F::NoBody; d_conn.can_keep_alive() => false; pos => wire.len(); body.as_slice() => b"abc".as_slice(); trls => vec![(b"Content-Digest".to_vec(), expected_cd.to_vec())]);
 }
 
 #[test]

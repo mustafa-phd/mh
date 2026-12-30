@@ -1,4 +1,5 @@
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use marbhttp_header_secure::bail_if;
@@ -6,8 +7,11 @@ use marbhttp_header_secure::bail_if;
 use super::{drain_vec_out, ensure_boxed, fill_fixed, le_u32, le_u64, match_len_u64, CodecError as CE, CodecProgress, HashChain4, LsbBitWriter, RingWindow, StreamCodec, DEFAULT_MAX_ZSTD_WINDOW_BYTES};
 
 const ZSTD_MAGIC: u32 = 0xFD2F_B528;
+const ZSTD_DICT_MAGIC: u32 = 0xEC30_A437;
 const SKIPPABLE_MAGIC_MASK: u32 = 0xFFFF_FFF0;
 const SKIPPABLE_MAGIC_BASE: u32 = 0x184D_2A50;
+/// Default maximum Zstandard dictionary size in bytes (`8` MiB).
+pub const DEFAULT_MAX_ZSTD_DICT_BYTES: usize = DEFAULT_MAX_ZSTD_WINDOW_BYTES;
 const MAX_BLOCK_SIZE: usize = 128 * 1024;
 const MAX_HUFF_BITS: u8 = 11;
 const MAX_LL_LOG: u8 = 9;
@@ -45,8 +49,8 @@ const fn xxh64_merge_round(acc: u64, val: u64) -> u64 {
 }
 
 #[inline]
-fn parse_frame_header_bytes(fhd: u8, bytes: &[u8], max_window_bytes: usize) -> Result<(Option<u64>, usize, usize), CE> {
-    let (fcs_flag, single_segment) = (fhd >> 6, (fhd & 0x20) != 0);
+fn parse_frame_header_bytes(fhd: u8, bytes: &[u8], max_window_bytes: usize) -> Result<(Option<u32>, Option<u64>, usize, usize), CE> {
+    let (fcs_flag, single_segment, did_flag) = (fhd >> 6, (fhd & 0x20) != 0, fhd & 0x03);
     let mut pos = 0usize;
     let window_size: u64 = if !single_segment {
         bail_if!(pos >= bytes.len(), CE::InvalidData);
@@ -59,6 +63,24 @@ fn parse_frame_header_bytes(fhd: u8, bytes: &[u8], max_window_bytes: usize) -> R
     } else {
         0
     };
+    let did_len = [0usize, 1, 2, 4][usize::from(did_flag)];
+    bail_if!(pos + did_len > bytes.len(), CE::InvalidData);
+    let dict_id = match did_len {
+        0 => None,
+        1 => {
+            let v = u32::from(bytes[pos]);
+            (v != 0).then_some(v)
+        }
+        2 => {
+            let v = u32::from(u16::from_le_bytes([bytes[pos], bytes[pos + 1]]));
+            (v != 0).then_some(v)
+        }
+        _ => {
+            let v = le_u32(bytes, pos);
+            (v != 0).then_some(v)
+        }
+    };
+    pos += did_len;
     let fcs_len = [usize::from(single_segment), 2, 4, 8][usize::from(fcs_flag)];
     bail_if!(pos + fcs_len > bytes.len(), CE::InvalidData);
     let fcs = match fcs_len {
@@ -76,7 +98,7 @@ fn parse_frame_header_bytes(fhd: u8, bytes: &[u8], max_window_bytes: usize) -> R
     } else {
         window_size as usize
     };
-    Ok((fcs, effective_window, pos))
+    Ok((dict_id, fcs, effective_window, pos))
 }
 
 #[derive(Clone, Debug)]
@@ -496,6 +518,13 @@ impl FseBank {
     #[inline(always)]
     fn clear_slot(&mut self) {
         self.slot = FseSlot::Unset;
+    }
+
+    #[inline]
+    fn load_custom(&mut self, entries: &[FseEntry], accuracy_log: u8) {
+        self.custom_buf.clear();
+        self.custom_buf.extend_from_slice(entries);
+        self.slot = FseSlot::Custom { accuracy_log, len: entries.len() };
     }
 
     fn read_custom(&mut self, data: &[u8], max_symbol: usize, max_log: u8) -> Result<usize, CE> {
@@ -951,6 +980,149 @@ enum LiteralSource {
 }
 
 #[derive(Clone, Debug)]
+struct DictEntropyTables {
+    huff: HuffTable,
+    of_entries: Vec<FseEntry>,
+    of_log: u8,
+    ml_entries: Vec<FseEntry>,
+    ml_log: u8,
+    ll_entries: Vec<FseEntry>,
+    ll_log: u8,
+}
+
+#[derive(Clone, Debug)]
+struct ZstdDecoderDictInner {
+    dict_id: Option<u32>,
+    rep_offsets: [usize; 3],
+    tables: Option<DictEntropyTables>,
+    content: Vec<u8>,
+}
+
+fn parse_fse_table_vec(data: &[u8], max_symbol: usize, max_log: u8) -> Result<(Vec<FseEntry>, u8, usize), CE> {
+    let mut probs = [0i16; 64];
+    let (accuracy_log, sym_count, bytes_read) = read_fse_header(data, max_symbol, max_log, &mut probs)?;
+    let table_size = 1usize << accuracy_log;
+    let mut entries = alloc::vec![EMPTY_FSE_ENTRY; table_size];
+    build_fse_into(&mut entries, accuracy_log, &probs[..sym_count])?;
+    Ok((entries, accuracy_log, bytes_read))
+}
+
+type ParsedFormattedDict<'a> = (u32, DictEntropyTables, [usize; 3], &'a [u8]);
+
+fn parse_formatted_dict_parts(bytes: &[u8]) -> Result<ParsedFormattedDict<'_>, CE> {
+    bail_if!(bytes.len() < 8 || le_u32(bytes, 0) != ZSTD_DICT_MAGIC, CE::InvalidData);
+    let dict_id = le_u32(bytes, 4);
+    bail_if!(dict_id == 0, CE::InvalidData);
+    let mut pos = 8usize;
+
+    let mut huff = HuffTable::new();
+    pos += huff.build_from_tree_description(&bytes[pos..])?;
+
+    let (of_entries, of_log, of_n) = parse_fse_table_vec(&bytes[pos..], 31, MAX_OF_LOG)?;
+    pos += of_n;
+    let (ml_entries, ml_log, ml_n) = parse_fse_table_vec(&bytes[pos..], ML_BASE.len() - 1, MAX_ML_LOG)?;
+    pos += ml_n;
+    let (ll_entries, ll_log, ll_n) = parse_fse_table_vec(&bytes[pos..], LL_BASE.len() - 1, MAX_LL_LOG)?;
+    pos += ll_n;
+
+    bail_if!(pos + 12 > bytes.len(), CE::InvalidData);
+    let r0 = le_u32(bytes, pos) as usize;
+    let r1 = le_u32(bytes, pos + 4) as usize;
+    let r2 = le_u32(bytes, pos + 8) as usize;
+    pos += 12;
+
+    let content = &bytes[pos..];
+    bail_if!(content.is_empty(), CE::InvalidData);
+    bail_if!(r0 == 0 || r1 == 0 || r2 == 0 || r0 > content.len() || r1 > content.len() || r2 > content.len(), CE::InvalidData);
+
+    Ok((dict_id, DictEntropyTables { huff, of_entries, of_log, ml_entries, ml_log, ll_entries, ll_log }, [r0, r1, r2], content))
+}
+
+/// Reusable, pre-parsed Zstandard dictionary for [`ZstdDecoder`] supporting both raw content-only
+/// dictionaries and RFC 8878 §5 formatted dictionaries.
+///
+/// Cloning is cheap (`Arc`-backed) so one dictionary can be shared across concurrent decoders
+/// without reparsing entropy tables or copying dictionary bytes.
+#[derive(Clone, Debug)]
+pub struct ZstdDecoderDictionary {
+    inner: Arc<ZstdDecoderDictInner>,
+}
+
+impl ZstdDecoderDictionary {
+    /// Parses a raw or RFC 8878 §5 formatted Zstandard dictionary using [`DEFAULT_MAX_ZSTD_DICT_BYTES`].
+    ///
+    /// Inputs beginning with the RFC 8878 §5 magic (`0xEC30A437`) are parsed as formatted dictionaries;
+    /// all other inputs are loaded as raw content-only dictionaries.
+    #[inline]
+    pub fn new(bytes: &[u8]) -> Result<Self, CE> {
+        Self::with_max_size(bytes, DEFAULT_MAX_ZSTD_DICT_BYTES)
+    }
+
+    /// Parses a raw or RFC 8878 §5 formatted Zstandard dictionary enforcing `max_dict_bytes`.
+    pub fn with_max_size(bytes: &[u8], max_dict_bytes: usize) -> Result<Self, CE> {
+        bail_if!(bytes.len() > max_dict_bytes, CE::DecompressedTooLarge);
+        if bytes.len() >= 4 && le_u32(bytes, 0) == ZSTD_DICT_MAGIC {
+            Self::from_formatted_with_max_size(bytes, max_dict_bytes)
+        } else {
+            Self::from_raw_with_max_size(bytes, max_dict_bytes)
+        }
+    }
+
+    /// Loads a raw content-only dictionary using [`DEFAULT_MAX_ZSTD_DICT_BYTES`].
+    #[inline]
+    pub fn from_raw(bytes: &[u8]) -> Result<Self, CE> {
+        Self::from_raw_with_max_size(bytes, DEFAULT_MAX_ZSTD_DICT_BYTES)
+    }
+
+    /// Loads a raw content-only dictionary enforcing `max_dict_bytes`.
+    pub fn from_raw_with_max_size(bytes: &[u8], max_dict_bytes: usize) -> Result<Self, CE> {
+        bail_if!(bytes.len() > max_dict_bytes, CE::DecompressedTooLarge);
+        Ok(Self { inner: Arc::new(ZstdDecoderDictInner { dict_id: None, rep_offsets: [1, 4, 8], tables: None, content: bytes.to_vec() }) })
+    }
+
+    /// Parses an RFC 8878 §5 formatted dictionary using [`DEFAULT_MAX_ZSTD_DICT_BYTES`].
+    #[inline]
+    pub fn from_formatted(bytes: &[u8]) -> Result<Self, CE> {
+        Self::from_formatted_with_max_size(bytes, DEFAULT_MAX_ZSTD_DICT_BYTES)
+    }
+
+    /// Parses an RFC 8878 §5 formatted dictionary enforcing `max_dict_bytes`.
+    pub fn from_formatted_with_max_size(bytes: &[u8], max_dict_bytes: usize) -> Result<Self, CE> {
+        bail_if!(bytes.len() > max_dict_bytes, CE::DecompressedTooLarge);
+        let (dict_id, tables, rep_offsets, content) = parse_formatted_dict_parts(bytes)?;
+        Ok(Self { inner: Arc::new(ZstdDecoderDictInner { dict_id: Some(dict_id), rep_offsets, tables: Some(tables), content: content.to_vec() }) })
+    }
+
+    /// Returns the 32-bit `Dictionary_ID` for formatted dictionaries, or `None` for raw dictionaries.
+    #[inline(always)]
+    pub fn dict_id(&self) -> Option<u32> {
+        self.inner.dict_id
+    }
+
+    /// Returns the dictionary history content bytes.
+    #[inline(always)]
+    pub fn content(&self) -> &[u8] {
+        &self.inner.content
+    }
+
+    /// Returns `true` if this dictionary was parsed from RFC 8878 §5 formatted dictionary bytes.
+    #[inline(always)]
+    pub fn is_formatted(&self) -> bool {
+        self.inner.tables.is_some()
+    }
+
+    #[inline(always)]
+    fn rep_offsets(&self) -> [usize; 3] {
+        self.inner.rep_offsets
+    }
+
+    #[inline(always)]
+    fn tables(&self) -> Option<&DictEntropyTables> {
+        self.inner.tables.as_ref()
+    }
+}
+
+#[derive(Clone, Debug)]
 struct ZstdInner {
     fcs: Option<u64>,
     frame_window_size: usize,
@@ -968,6 +1140,7 @@ struct ZstdInner {
     ml_bank: FseBank,
     rep_offsets: [usize; 3],
     seq_exec: Option<SeqExecState>,
+    dict: Option<ZstdDecoderDictionary>,
     hdr_buf: [u8; 16],
     hdr_len: u8,
     hdr_need: u8,
@@ -997,6 +1170,7 @@ impl ZstdInner {
             ml_bank: FseBank::new(),
             rep_offsets: [1, 4, 8],
             seq_exec: None,
+            dict: None,
             hdr_buf: [0u8; 16],
             hdr_len: 0,
             hdr_need: 0,
@@ -1069,11 +1243,33 @@ impl ZstdInner {
     }
 
     fn parse_frame_header(&mut self, max_window_bytes: usize) -> Result<(), CE> {
-        let (fcs, effective_window, _) = parse_frame_header_bytes(self.fhd, &self.hdr_buf[..usize::from(self.hdr_need)], max_window_bytes)?;
+        let (dict_id, fcs, effective_window, _) = parse_frame_header_bytes(self.fhd, &self.hdr_buf[..usize::from(self.hdr_need)], max_window_bytes)?;
+        if let Some(frame_did) = dict_id {
+            let Some(ref dict) = self.dict else {
+                return Err(CE::InvalidData);
+            };
+            bail_if!(dict.dict_id() != Some(frame_did), CE::InvalidData);
+        }
         self.fcs = fcs;
-        self.frame_window_size = effective_window;
         self.max_block_size = effective_window.min(MAX_BLOCK_SIZE);
-        self.ring.cap = effective_window;
+        if let Some(ref dict) = self.dict {
+            let content = dict.content();
+            bail_if!(content.len() > max_window_bytes, CE::DecompressedTooLarge);
+            let win_cap = effective_window.max(content.len());
+            self.frame_window_size = win_cap;
+            self.ring.reset(win_cap);
+            self.ring.push_slice(content);
+            self.rep_offsets = dict.rep_offsets();
+            if let Some(tables) = dict.tables() {
+                self.huff_table.clone_from(&tables.huff);
+                self.of_bank.load_custom(&tables.of_entries, tables.of_log);
+                self.ml_bank.load_custom(&tables.ml_entries, tables.ml_log);
+                self.ll_bank.load_custom(&tables.ll_entries, tables.ll_log);
+            }
+        } else {
+            self.frame_window_size = effective_window;
+            self.ring.cap = effective_window;
+        }
         self.hdr_len = 0;
         Ok(())
     }
@@ -1580,10 +1776,32 @@ impl ZstdDecoder {
         Self { state: ZstdState::FrameMagic, skip_rem: 0, max_window_bytes, inner: None }
     }
 
+    /// Creates a new streaming RFC 8878 Zstandard decoder pre-loaded with `dict` and the default
+    /// 8 MiB maximum history window.
+    #[inline]
+    pub fn with_dictionary(dict: ZstdDecoderDictionary) -> Self {
+        Self::with_dictionary_and_max_window(dict, DEFAULT_MAX_ZSTD_WINDOW_BYTES)
+    }
+
+    /// Creates a new streaming RFC 8878 Zstandard decoder pre-loaded with `dict` and enforcing
+    /// `max_window_bytes` as the upper bound on frame window and dictionary history allocation.
+    #[inline]
+    pub fn with_dictionary_and_max_window(dict: ZstdDecoderDictionary, max_window_bytes: usize) -> Self {
+        let mut inner = ZstdInner::new();
+        inner.dict = Some(dict);
+        Self { state: ZstdState::FrameMagic, skip_rem: 0, max_window_bytes, inner: Some(Box::new(inner)) }
+    }
+
     /// Returns the configured maximum history window size in bytes.
     #[inline(always)]
     pub const fn max_window_bytes(&self) -> usize {
         self.max_window_bytes
+    }
+
+    /// Returns the attached [`ZstdDecoderDictionary`], if any.
+    #[inline(always)]
+    pub fn dictionary(&self) -> Option<&ZstdDecoderDictionary> {
+        self.inner.as_deref().and_then(|i| i.dict.as_ref())
     }
 
     #[inline]
@@ -1615,7 +1833,7 @@ impl ZstdDecoder {
             return None;
         }
         let has_checksum = (fhd & 0x04) != 0;
-        let (fcs, effective_window, hdr_used) = match parse_frame_header_bytes(fhd, &input[5..], self.max_window_bytes) {
+        let (_, fcs, effective_window, hdr_used) = match parse_frame_header_bytes(fhd, &input[5..], self.max_window_bytes) {
             Ok(v) => v,
             Err(CE::DecompressedTooLarge) => return Some(Err(CE::DecompressedTooLarge)),
             Err(_) => return None,
@@ -1670,7 +1888,7 @@ impl StreamCodec for ZstdDecoder {
         }
 
         if matches!(self.state, ZstdState::FrameMagic)
-            && self.inner.as_deref().is_none_or(|i| i.hdr_len == 0)
+            && self.inner.as_deref().is_none_or(|i| i.hdr_len == 0 && i.dict.is_none())
             && let Some(res) = self.try_decode_oneshot(input, output, is_eof)
         {
             if let Err(e) = res {
@@ -1734,15 +1952,16 @@ impl StreamCodec for ZstdDecoder {
                     }
                     let fhd = input[in_pos];
                     in_pos += 1;
-                    // Unused bit (bit 4) must be 0; Reserved bit (bit 3) and external dictionaries (bits 1..0) are unsupported.
+                    // Unused bit (bit 4) must be 0; Reserved bit (bit 3) is unsupported; external dict without loaded dictionary is unsupported.
                     bail_if!((fhd & 0x10) != 0, CE::InvalidData);
-                    bail_if!((fhd & 0x08) != 0 || (fhd & 0x03) != 0, CE::UnsupportedMethod);
+                    bail_if!((fhd & 0x08) != 0 || ((fhd & 0x03) != 0 && inner.dict.is_none()), CE::UnsupportedMethod);
                     let single_segment = (fhd & 0x20) != 0;
+                    let did_len = [0usize, 1, 2, 4][usize::from(fhd & 0x03)];
                     let fcs_len = [usize::from(single_segment), 2, 4, 8][usize::from(fhd >> 6)];
                     inner.fhd = fhd;
                     inner.has_checksum = (fhd & 0x04) != 0;
                     inner.hdr_len = 0;
-                    inner.hdr_need = (usize::from(!single_segment) + fcs_len) as u8;
+                    inner.hdr_need = (usize::from(!single_segment) + did_len + fcs_len) as u8;
                     state = ZstdState::FrameHeaderRest;
                 }
                 ZstdState::FrameHeaderRest => {
@@ -2087,6 +2306,93 @@ enum ZstdEncState {
 }
 
 #[derive(Clone, Debug)]
+struct ZstdEncoderDictInner {
+    dict_id: Option<u32>,
+    rep_offsets: [usize; 3],
+    prefix: Vec<u8>,
+    hc: ZstdHashChain,
+}
+
+/// Reusable, pre-seeded Zstandard dictionary for [`ZstdEncoder`] supporting both raw content-only
+/// dictionaries and RFC 8878 §5 formatted dictionaries.
+///
+/// Cloning is cheap (`Arc`-backed) so one dictionary can be shared across concurrent encoders
+/// without re-indexing dictionary history bytes.
+#[derive(Clone, Debug)]
+pub struct ZstdEncoderDictionary {
+    inner: Arc<ZstdEncoderDictInner>,
+}
+
+impl ZstdEncoderDictionary {
+    /// Builds a reusable encoder dictionary from raw or RFC 8878 §5 formatted dictionary bytes
+    /// using [`DEFAULT_MAX_ZSTD_DICT_BYTES`].
+    #[inline]
+    pub fn new(bytes: &[u8]) -> Result<Self, CE> {
+        Self::with_max_size(bytes, DEFAULT_MAX_ZSTD_DICT_BYTES)
+    }
+
+    /// Builds a reusable encoder dictionary from raw or RFC 8878 §5 formatted dictionary bytes
+    /// enforcing `max_dict_bytes`.
+    pub fn with_max_size(bytes: &[u8], max_dict_bytes: usize) -> Result<Self, CE> {
+        bail_if!(bytes.len() > max_dict_bytes, CE::DecompressedTooLarge);
+        if bytes.len() >= 4 && le_u32(bytes, 0) == ZSTD_DICT_MAGIC {
+            Self::from_formatted_with_max_size(bytes, max_dict_bytes)
+        } else {
+            Self::from_raw_with_max_size(bytes, max_dict_bytes)
+        }
+    }
+
+    /// Builds a raw content-only encoder dictionary using [`DEFAULT_MAX_ZSTD_DICT_BYTES`].
+    #[inline]
+    pub fn from_raw(bytes: &[u8]) -> Result<Self, CE> {
+        Self::from_raw_with_max_size(bytes, DEFAULT_MAX_ZSTD_DICT_BYTES)
+    }
+
+    /// Builds a raw content-only encoder dictionary enforcing `max_dict_bytes`.
+    pub fn from_raw_with_max_size(bytes: &[u8], max_dict_bytes: usize) -> Result<Self, CE> {
+        bail_if!(bytes.len() > max_dict_bytes, CE::DecompressedTooLarge);
+        Ok(Self::build(None, [1, 4, 8], bytes))
+    }
+
+    /// Builds an encoder dictionary from RFC 8878 §5 formatted dictionary bytes using [`DEFAULT_MAX_ZSTD_DICT_BYTES`].
+    #[inline]
+    pub fn from_formatted(bytes: &[u8]) -> Result<Self, CE> {
+        Self::from_formatted_with_max_size(bytes, DEFAULT_MAX_ZSTD_DICT_BYTES)
+    }
+
+    /// Builds an encoder dictionary from RFC 8878 §5 formatted dictionary bytes enforcing `max_dict_bytes`.
+    pub fn from_formatted_with_max_size(bytes: &[u8], max_dict_bytes: usize) -> Result<Self, CE> {
+        bail_if!(bytes.len() > max_dict_bytes, CE::DecompressedTooLarge);
+        let (dict_id, _, rep_offsets, content) = parse_formatted_dict_parts(bytes)?;
+        Ok(Self::build(Some(dict_id), rep_offsets, content))
+    }
+
+    fn build(dict_id: Option<u32>, rep_offsets: [usize; 3], content: &[u8]) -> Self {
+        let prefix = if content.len() > ENC_WINDOW_SIZE { content[content.len() - ENC_WINDOW_SIZE..].to_vec() } else { content.to_vec() };
+        let mut hc = ZstdHashChain::new();
+        if prefix.len() >= 4 {
+            hc.ensure_tables(true);
+            for pos in 0..prefix.len() - 3 {
+                let _ = hc.insert(&prefix, pos, 1, true);
+            }
+        }
+        Self { inner: Arc::new(ZstdEncoderDictInner { dict_id, rep_offsets, prefix, hc }) }
+    }
+
+    /// Returns the 32-bit `Dictionary_ID` written into frame headers, or `None` for raw dictionaries.
+    #[inline(always)]
+    pub fn dict_id(&self) -> Option<u32> {
+        self.inner.dict_id
+    }
+
+    /// Returns the bounded dictionary history prefix retained for match seeding.
+    #[inline(always)]
+    pub fn prefix(&self) -> &[u8] {
+        &self.inner.prefix
+    }
+}
+
+#[derive(Clone, Debug)]
 struct ZstdEncInner {
     window: Vec<u8>,
     block_start: usize,
@@ -2100,6 +2406,7 @@ struct ZstdEncInner {
     rep_offsets: [usize; 3],
     hasher: XxHash64,
     total_in: u64,
+    dict: Option<ZstdEncoderDictionary>,
 }
 
 impl ZstdEncInner {
@@ -2117,6 +2424,19 @@ impl ZstdEncInner {
             rep_offsets: [1, 4, 8],
             hasher: XxHash64::new(),
             total_in: 0,
+            dict: None,
+        }
+    }
+
+    fn seed_from_dict(&mut self) {
+        if let Some(ref dict) = self.dict {
+            let d = &dict.inner;
+            self.window.clear();
+            self.window.extend_from_slice(&d.prefix);
+            self.block_start = d.prefix.len();
+            self.win_base = 1;
+            self.rep_offsets = d.rep_offsets;
+            self.hc.clone_from(&d.hc);
         }
     }
 
@@ -2133,32 +2453,52 @@ impl ZstdEncInner {
         self.rep_offsets = [1, 4, 8];
         self.hasher.reset();
         self.total_in = 0;
+        self.seed_from_dict();
     }
 
     fn emit_frame_header(&mut self, checksum: bool, content_size: Option<u64>) {
         self.out_buf.extend_from_slice(&ZSTD_MAGIC.to_le_bytes());
         let cksum_bit = if checksum { 0x04u8 } else { 0u8 };
+        let dict_id = self.dict.as_ref().and_then(ZstdEncoderDictionary::dict_id);
+        let did_flag: u8 = match dict_id {
+            None => 0,
+            Some(id) if id <= 0xFF => 1,
+            Some(id) if id <= 0xFFFF => 2,
+            Some(_) => 3,
+        };
+        let write_did = |out: &mut Vec<u8>| match dict_id {
+            None => {}
+            Some(id) if id <= 0xFF => out.push(id as u8),
+            Some(id) if id <= 0xFFFF => out.extend_from_slice(&(id as u16).to_le_bytes()),
+            Some(id) => out.extend_from_slice(&id.to_le_bytes()),
+        };
+        let has_dict = self.dict.is_some();
         match content_size {
             None => {
-                self.out_buf.push(cksum_bit);
+                self.out_buf.push(cksum_bit | did_flag);
                 self.out_buf.push(ENC_WINDOW_DESCRIPTOR);
+                write_did(&mut self.out_buf);
             }
-            Some(sz) if sz <= 255 => {
-                self.out_buf.push(0x20 | cksum_bit);
+            Some(sz) if !has_dict && sz <= 255 => {
+                self.out_buf.push(0x20 | cksum_bit | did_flag);
+                write_did(&mut self.out_buf);
                 self.out_buf.push(sz as u8);
             }
-            Some(sz) if sz <= 65_791 => {
-                self.out_buf.push(0x40 | 0x20 | cksum_bit);
+            Some(sz) if !has_dict && sz <= 65_791 => {
+                self.out_buf.push(0x40 | 0x20 | cksum_bit | did_flag);
+                write_did(&mut self.out_buf);
                 self.out_buf.extend_from_slice(&((sz - 256) as u16).to_le_bytes());
             }
             Some(sz) if sz <= u64::from(u32::MAX) => {
-                self.out_buf.push(0x80 | cksum_bit);
+                self.out_buf.push(0x80 | cksum_bit | did_flag);
                 self.out_buf.push(ENC_WINDOW_DESCRIPTOR);
+                write_did(&mut self.out_buf);
                 self.out_buf.extend_from_slice(&(sz as u32).to_le_bytes());
             }
             Some(sz) => {
-                self.out_buf.push(0xC0 | cksum_bit);
+                self.out_buf.push(0xC0 | cksum_bit | did_flag);
                 self.out_buf.push(ENC_WINDOW_DESCRIPTOR);
+                write_did(&mut self.out_buf);
                 self.out_buf.extend_from_slice(&sz.to_le_bytes());
             }
         }
@@ -2448,6 +2788,22 @@ impl ZstdEncoder {
     pub const fn with_content_size(mut self, content_size: u64) -> Self {
         self.content_size = Some(content_size);
         self
+    }
+
+    /// Attaches a reusable [`ZstdEncoderDictionary`] to seed history matching and emit
+    /// `Dictionary_ID` headers when present.
+    #[inline]
+    pub fn with_dictionary(mut self, dict: ZstdEncoderDictionary) -> Self {
+        let inner = ensure_boxed(&mut self.inner, ZstdEncInner::new);
+        inner.dict = Some(dict);
+        inner.seed_from_dict();
+        self
+    }
+
+    /// Returns the attached [`ZstdEncoderDictionary`], if any.
+    #[inline(always)]
+    pub fn dictionary(&self) -> Option<&ZstdEncoderDictionary> {
+        self.inner.as_deref().and_then(|i| i.dict.as_ref())
     }
 
     /// Returns the configured [`super::CompressionLevel`].
