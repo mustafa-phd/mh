@@ -103,40 +103,34 @@ impl CacheOptions {
     pub const fn new() -> Self {
         Self::shared()
     }
-
     /// Creates options for a shared HTTP cache (`shared = true`).
     #[inline]
     pub const fn shared() -> Self {
         Self { shared: true, heuristic_percent: DEFAULT_HEURISTIC_PERCENT, heuristic_max_age: DEFAULT_HEURISTIC_MAX_AGE, max_stored_bytes: DEFAULT_MAX_STORED_BYTES }
     }
-
     /// Creates options for a private HTTP cache (`shared = false`).
     #[inline]
     pub const fn private() -> Self {
-        Self { shared: false, heuristic_percent: DEFAULT_HEURISTIC_PERCENT, heuristic_max_age: DEFAULT_HEURISTIC_MAX_AGE, max_stored_bytes: DEFAULT_MAX_STORED_BYTES }
+        Self::shared().with_shared(false)
     }
-
     /// Sets whether the cache is shared (`true`) or private (`false`).
     #[inline]
     pub const fn with_shared(mut self, shared: bool) -> Self {
         self.shared = shared;
         self
     }
-
     /// Sets the RFC 9111 §4.2.2 heuristic freshness percentage (`0..=100`, clamped at `100`).
     #[inline]
     pub const fn with_heuristic_percent(mut self, percent: u8) -> Self {
         self.heuristic_percent = if percent > 100 { 100 } else { percent };
         self
     }
-
     /// Sets the maximum heuristic freshness lifetime in seconds.
     #[inline]
     pub const fn with_heuristic_max_age(mut self, max_age: u64) -> Self {
         self.heuristic_max_age = max_age;
         self
     }
-
     /// Sets the maximum total bytes retained in an owned cache policy buffer.
     #[inline]
     pub const fn with_max_stored_bytes(mut self, max_bytes: usize) -> Self {
@@ -226,22 +220,16 @@ pub const fn is_heuristically_cacheable_status(status: u16) -> bool {
 /// (standard RFC 9110 status codes in `200..=599`, excluding `304 Not Modified`).
 #[inline]
 pub const fn is_understood_status(status: u16) -> bool {
-    // Compact O(1) bitsets for canonical RFC 9110 status codes in 200..=599 (excluding 304).
     const MASK_2XX: u64 = 0x1FF | (1u64 << 26); // 200..=208, 226
-    const MASK_3XX: u64 = (1u64 << 0) | (1u64 << 1) | (1u64 << 2) | (1u64 << 3) | (1u64 << 5) | (1u64 << 7) | (1u64 << 8); // 300..=303, 305, 307, 308
-    const MASK_4XX: u64 = ((1u64 << 19) - 1) | (1u64 << 21) | (1u64 << 22) | (1u64 << 23) | (1u64 << 24) | (1u64 << 25) | (1u64 << 26) | (1u64 << 28) | (1u64 << 29) | (1u64 << 31) | (1u64 << 51); // 400..=418, 421..=426, 428, 429, 431, 451
+    const MASK_3XX: u64 = 0b1_1010_1111; // 300..=303, 305, 307, 308
+    const MASK_4XX: u64 = ((1u64 << 19) - 1) | (0x3F << 21) | (1u64 << 28) | (1u64 << 29) | (1u64 << 31) | (1u64 << 51);
     const MASK_5XX: u64 = 0x1FF | (1u64 << 10) | (1u64 << 11); // 500..=508, 510, 511
-
-    if status >= 200 && status <= 226 {
-        (MASK_2XX & (1u64 << (status - 200))) != 0
-    } else if status >= 300 && status <= 308 {
-        (MASK_3XX & (1u64 << (status - 300))) != 0
-    } else if status >= 400 && status <= 451 {
-        (MASK_4XX & (1u64 << (status - 400))) != 0
-    } else if status >= 500 && status <= 511 {
-        (MASK_5XX & (1u64 << (status - 500))) != 0
-    } else {
-        false
+    match status {
+        200..=226 => (MASK_2XX & (1u64 << (status - 200))) != 0,
+        300..=308 => (MASK_3XX & (1u64 << (status - 300))) != 0,
+        400..=451 => (MASK_4XX & (1u64 << (status - 400))) != 0,
+        500..=511 => (MASK_5XX & (1u64 << (status - 500))) != 0,
+        _ => false,
     }
 }
 
@@ -249,6 +237,17 @@ pub const fn is_understood_status(status: u16) -> bool {
 #[inline]
 pub const fn is_cacheable_method(method: &[u8]) -> bool {
     matches!(method, b"GET" | b"HEAD")
+}
+
+#[inline]
+const fn expires_from_parts(expires: Option<HttpDate>, invalid: bool) -> ExpiresHeader {
+    if invalid {
+        ExpiresHeader::Invalid
+    } else if let Some(d) = expires {
+        ExpiresHeader::Valid(d)
+    } else {
+        ExpiresHeader::Absent
+    }
 }
 
 #[inline]
@@ -264,8 +263,7 @@ const fn compute_initial_age(date: Option<HttpDate>, age_header: u32, request_ti
         }
         None => 0,
     };
-    let response_delay = response_time.saturating_sub(request_time);
-    let corrected_age_value = (age_header as u64).saturating_add(response_delay);
+    let corrected_age_value = (age_header as u64).saturating_add(response_time.saturating_sub(request_time));
     if apparent_age > corrected_age_value {
         apparent_age
     } else {
@@ -557,24 +555,29 @@ fn try_single_vary_token(val: &[u8]) -> Option<Option<&[u8]>> {
     }
 }
 
-/// Indexes `headers` in a single pass against `fields[..field_count]`, recording the first
-/// matching header index (`u32::MAX` if absent) and a bitmask of fields with multiple matches.
+#[inline]
+fn record_vary_hit(first_idx: &mut [u32; MAX_VARY_FIELDS], multi_mask: &mut u16, k: usize, hdr_i: usize) {
+    if first_idx[k] == u32::MAX {
+        if hdr_i < u32::MAX as usize {
+            first_idx[k] = hdr_i as u32;
+        } else {
+            first_idx[k] = 0;
+            *multi_mask |= 1u16 << k;
+        }
+    } else {
+        *multi_mask |= 1u16 << k;
+    }
+}
+
+/// Indexes `headers` in a single pass against `fields`, recording the first matching header index
+/// (`u32::MAX` if absent) and a bitmask of fields with multiple matches.
 #[inline]
 fn index_vary_headers(fields: &[&[u8]], headers: &[(&[u8], &[u8])], first_idx: &mut [u32; MAX_VARY_FIELDS]) -> u16 {
     let mut multi_mask = 0u16;
     for (hdr_i, &(name, _)) in headers.iter().enumerate() {
         for (k, &field) in fields.iter().enumerate() {
             if crate::simd::eq_ci(name, field) {
-                if first_idx[k] == u32::MAX {
-                    if hdr_i < u32::MAX as usize {
-                        first_idx[k] = hdr_i as u32;
-                    } else {
-                        first_idx[k] = 0;
-                        multi_mask |= 1u16 << k;
-                    }
-                } else {
-                    multi_mask |= 1u16 << k;
-                }
+                record_vary_hit(first_idx, &mut multi_mask, k, hdr_i);
                 break;
             }
         }
@@ -647,38 +650,48 @@ struct ScannedRequest<'a> {
     host: Option<&'a [u8]>,
 }
 
-#[inline]
-fn scan_request_headers<'a>(headers: &'a [(&'a [u8], &'a [u8])]) -> ScannedRequest<'a> {
-    let mut out = ScannedRequest::default();
-    for &(name, val) in headers {
+impl<'a> ScannedRequest<'a> {
+    #[inline]
+    fn feed(&mut self, name: &[u8], val: &'a [u8], parse_cc: bool) {
         let Some(kh) = classify_known_header(name) else {
-            continue;
+            return;
         };
         match kh {
-            KnownHeader::CacheControl => {
+            KnownHeader::CacheControl if parse_cc => {
                 if let Ok(parsed) = parse_cache_control(val) {
-                    out.saw_cc = true;
-                    out.cc.merge(parsed);
+                    self.saw_cc = true;
+                    self.cc.merge(parsed);
                 }
             }
-            KnownHeader::Pragma if !out.saw_cc && !out.pragma_no_cache && TokenListIter::new(val).any(|tok| crate::simd::eq_ci(tok, b"no-cache")) => {
-                out.pragma_no_cache = true;
+            KnownHeader::Pragma if parse_cc && !self.saw_cc && !self.pragma_no_cache && TokenListIter::new(val).any(|tok| crate::simd::eq_ci(tok, b"no-cache")) => {
+                self.pragma_no_cache = true;
             }
-            KnownHeader::Authorization => {
-                out.has_authorization = true;
-            }
-            KnownHeader::Host if out.host.is_none() => {
+            KnownHeader::Authorization => self.has_authorization = true,
+            KnownHeader::Host if self.host.is_none() => {
                 let h = trim_ows(val);
                 if !h.is_empty() {
-                    out.host = Some(h);
+                    self.host = Some(h);
                 }
             }
             _ => {}
         }
     }
-    if !out.saw_cc && out.pragma_no_cache {
-        out.cc = out.cc.with_no_cache(true);
+
+    #[inline]
+    fn finalize_cc(&mut self) {
+        if !self.saw_cc && self.pragma_no_cache {
+            self.cc = self.cc.with_no_cache(true);
+        }
     }
+}
+
+#[inline]
+fn scan_request_headers<'a>(headers: &'a [(&'a [u8], &'a [u8])]) -> ScannedRequest<'a> {
+    let mut out = ScannedRequest::default();
+    for &(name, val) in headers {
+        out.feed(name, val, true);
+    }
+    out.finalize_cc();
     out
 }
 
@@ -702,46 +715,13 @@ struct ScannedResponse<'a> {
 }
 
 impl<'a> ScannedResponse<'a> {
-    #[cfg(feature = "alloc")]
     #[inline]
-    const fn saw_cc(&self) -> bool {
-        (self.flags & SRESP_SAW_CC) != 0
+    const fn has(&self, bit: u8) -> bool {
+        (self.flags & bit) != 0
     }
-
-    #[inline]
-    const fn invalid_cc(&self) -> bool {
-        (self.flags & SRESP_INVALID_CC) != 0
-    }
-
-    #[inline]
-    const fn saw_expires(&self) -> bool {
-        (self.flags & SRESP_SAW_EXPIRES) != 0
-    }
-
-    #[inline]
-    const fn expires_invalid(&self) -> bool {
-        (self.flags & SRESP_EXPIRES_INVALID) != 0
-    }
-
-    #[inline]
-    const fn saw_vary(&self) -> bool {
-        (self.flags & SRESP_SAW_VARY) != 0
-    }
-
-    #[inline]
-    const fn multi_vary(&self) -> bool {
-        (self.flags & SRESP_MULTI_VARY) != 0
-    }
-
     #[inline]
     const fn expires_header(&self) -> ExpiresHeader {
-        if self.expires_invalid() {
-            ExpiresHeader::Invalid
-        } else if let Some(d) = self.expires {
-            ExpiresHeader::Valid(d)
-        } else {
-            ExpiresHeader::Absent
-        }
+        expires_from_parts(self.expires, self.has(SRESP_EXPIRES_INVALID))
     }
 }
 
@@ -769,11 +749,9 @@ fn scan_response_headers<'a>(headers: &'a [(&'a [u8], &'a [u8])]) -> ScannedResp
             }
             KnownHeader::Expires => {
                 out.flags |= SRESP_SAW_EXPIRES;
-                if !out.expires_invalid() {
+                if !out.has(SRESP_EXPIRES_INVALID) {
                     match parse_http_date(val) {
-                        Ok(d) => {
-                            out.expires = Some(d);
-                        }
+                        Ok(d) => out.expires = Some(d),
                         Err(_) => {
                             out.expires = None;
                             out.flags |= SRESP_EXPIRES_INVALID;
@@ -800,7 +778,7 @@ fn scan_response_headers<'a>(headers: &'a [(&'a [u8], &'a [u8])]) -> ScannedResp
                 }
             }
             KnownHeader::Vary => {
-                if out.saw_vary() {
+                if out.has(SRESP_SAW_VARY) {
                     out.flags |= SRESP_MULTI_VARY;
                 } else {
                     out.flags |= SRESP_SAW_VARY;
@@ -813,38 +791,40 @@ fn scan_response_headers<'a>(headers: &'a [(&'a [u8], &'a [u8])]) -> ScannedResp
     out
 }
 
-/// Outlined cold/slow-path helper that evaluates `vary_any` when a response has multi-token or
-/// multi-header `Vary` without bloating the stack frame of `scan_response_headers` / `evaluate`.
+/// Collects deduplicated `Vary` field names into `fields`, returning `(count, vary_any)`.
+#[inline]
+fn collect_vary_fields<'a>(first_vary: Option<&'a [u8]>, multi_vary: bool, resp_headers: &'a [(&'a [u8], &'a [u8])], fields: &mut [&'a [u8]; MAX_VARY_FIELDS]) -> (usize, bool) {
+    let mut count = 0usize;
+    if !multi_vary {
+        let any = first_vary.is_some_and(|val| !parse_vary_header(val, fields, &mut count));
+        return (count, any);
+    }
+    for &(name, val) in resp_headers {
+        if classify_known_header(name) == Some(KnownHeader::Vary) && !parse_vary_header(val, fields, &mut count) {
+            return (count, true);
+        }
+    }
+    (count, false)
+}
+
 #[inline(never)]
 fn eval_vary_any_multi(first_vary: Option<&[u8]>, multi_vary: bool, resp_headers: &[(&[u8], &[u8])]) -> bool {
     let mut fields: [&[u8]; MAX_VARY_FIELDS] = [b""; MAX_VARY_FIELDS];
-    let mut count = 0usize;
-    if !multi_vary {
-        let Some(val) = first_vary else {
-            return false;
-        };
-        return !parse_vary_header(val, &mut fields, &mut count);
-    }
-    for &(name, val) in resp_headers {
-        if classify_known_header(name) == Some(KnownHeader::Vary) && !parse_vary_header(val, &mut fields, &mut count) {
-            return true;
-        }
-    }
-    false
+    collect_vary_fields(first_vary, multi_vary, resp_headers, &mut fields).1
 }
 
 #[inline]
 fn eval_vary_any(sresp: &ScannedResponse<'_>, resp_headers: &[(&[u8], &[u8])]) -> bool {
-    if !sresp.saw_vary() {
+    if !sresp.has(SRESP_SAW_VARY) {
         return false;
     }
-    if !sresp.multi_vary()
+    if !sresp.has(SRESP_MULTI_VARY)
         && let Some(val) = sresp.first_vary
         && let Some(single) = try_single_vary_token(val)
     {
         return single.is_none();
     }
-    eval_vary_any_multi(sresp.first_vary, sresp.multi_vary(), resp_headers)
+    eval_vary_any_multi(sresp.first_vary, sresp.has(SRESP_MULTI_VARY), resp_headers)
 }
 
 #[inline]
@@ -901,40 +881,32 @@ impl CachePolicyMeta {
     /// without allocating.
     #[inline]
     pub fn evaluate(req: &CacheRequest<'_>, resp: &CacheResponse<'_>, options: CacheOptions, request_time: u64, response_time: u64) -> Self {
-        let sreq = scan_request_headers(req.headers);
-        let sresp = scan_response_headers(resp.headers);
-        let storable = !sresp.invalid_cc() && evaluate_storable(req.method, resp.status, sreq.cc, sreq.has_authorization, sresp.cc, sresp.saw_expires(), &options);
-        let vary_any = eval_vary_any(&sresp, resp.headers);
-        Self::from_scanned(resp.status, &sreq, &sresp, storable, vary_any, options, (request_time, response_time))
+        let (sreq, sresp) = (scan_request_headers(req.headers), scan_response_headers(resp.headers));
+        let storable = !sresp.has(SRESP_INVALID_CC) && evaluate_storable(req.method, resp.status, sreq.cc, sreq.has_authorization, sresp.cc, sresp.has(SRESP_SAW_EXPIRES), &options);
+        Self::from_scanned(resp.status, &sreq, &sresp, storable, eval_vary_any(&sresp, resp.headers), options, (request_time, response_time))
     }
 
     #[inline]
     const fn build_flags(storable: bool, vary_any: bool, saw_expires: bool, expires_invalid: bool, req_had_authorization: bool) -> u8 {
-        let mut f = 0u8;
-        if storable {
-            f |= META_STORABLE;
-        }
-        if vary_any {
-            f |= META_VARY_ANY;
-        }
-        if saw_expires {
-            f |= META_SAW_EXPIRES;
-        }
-        if expires_invalid {
-            f |= META_EXPIRES_INVALID;
-        }
-        if req_had_authorization {
-            f |= META_REQ_HAD_AUTH;
-        }
-        f
+        (if storable { META_STORABLE } else { 0 })
+            | (if vary_any { META_VARY_ANY } else { 0 })
+            | (if saw_expires { META_SAW_EXPIRES } else { 0 })
+            | (if expires_invalid { META_EXPIRES_INVALID } else { 0 })
+            | (if req_had_authorization { META_REQ_HAD_AUTH } else { 0 })
     }
 
     #[inline]
     fn from_scanned(status: u16, sreq: &ScannedRequest<'_>, sresp: &ScannedResponse<'_>, storable: bool, vary_any: bool, options: CacheOptions, (request_time, response_time): (u64, u64)) -> Self {
         let initial_age = compute_initial_age(sresp.date, sresp.age, request_time, response_time);
         let freshness_lifetime = calculate_freshness_lifetime(sresp.cc, status, sresp.date, sresp.expires_header(), sresp.last_modified, response_time, &options);
-        let flags = Self::build_flags(storable, vary_any, sresp.saw_expires(), sresp.expires_invalid(), sreq.has_authorization);
+        let flags = Self::build_flags(storable, vary_any, sresp.has(SRESP_SAW_EXPIRES), sresp.has(SRESP_EXPIRES_INVALID), sreq.has_authorization);
         Self { options, response_time, initial_age, freshness_lifetime, date: sresp.date, last_modified: sresp.last_modified, expires: sresp.expires, response_cc: sresp.cc, status, flags }
+    }
+
+    #[cfg(feature = "alloc")]
+    #[inline]
+    const fn has_flag(&self, bit: u8) -> bool {
+        (self.flags & bit) != 0
     }
 
     #[cfg(feature = "alloc")]
@@ -945,24 +917,6 @@ impl CachePolicyMeta {
         } else {
             self.flags &= !META_STORABLE;
         }
-    }
-
-    #[cfg(feature = "alloc")]
-    #[inline]
-    const fn saw_expires(&self) -> bool {
-        (self.flags & META_SAW_EXPIRES) != 0
-    }
-
-    #[cfg(feature = "alloc")]
-    #[inline]
-    const fn expires_invalid(&self) -> bool {
-        (self.flags & META_EXPIRES_INVALID) != 0
-    }
-
-    #[cfg(feature = "alloc")]
-    #[inline]
-    const fn req_had_authorization(&self) -> bool {
-        (self.flags & META_REQ_HAD_AUTH) != 0
     }
 
     /// Returns `true` if the response is storable according to RFC 9111 §3.
@@ -1406,6 +1360,9 @@ pub struct RevalidationResult {
 }
 
 #[cfg(feature = "alloc")]
+type PolicyTarget<'a> = (&'a [u8], &'a [u8], Option<&'a [u8]>, Option<&'a [u8]>);
+
+#[cfg(feature = "alloc")]
 impl CachePolicy {
     /// Evaluates a new shared-cache [`CachePolicy`] at timestamp `now` (Unix epoch seconds).
     #[inline]
@@ -1416,69 +1373,49 @@ impl CachePolicy {
     /// Evaluates a new [`CachePolicy`] with explicit [`CacheOptions`] and `request_time` /
     /// `response_time` Unix epoch second timestamps (RFC 9111 §4.2.3).
     pub fn with_options(req: &CacheRequest<'_>, resp: &CacheResponse<'_>, options: CacheOptions, request_time: u64, response_time: u64) -> Self {
-        let sreq = scan_request_headers(req.headers);
-        let sresp = scan_response_headers(resp.headers);
-        let storable = !sresp.invalid_cc() && evaluate_storable(req.method, resp.status, sreq.cc, sreq.has_authorization, sresp.cc, sresp.saw_expires(), &options);
-
+        let (sreq, sresp) = (scan_request_headers(req.headers), scan_response_headers(resp.headers));
+        let storable = !sresp.has(SRESP_INVALID_CC) && evaluate_storable(req.method, resp.status, sreq.cc, sreq.has_authorization, sresp.cc, sresp.has(SRESP_SAW_EXPIRES), &options);
         if !storable {
-            let vary_any = eval_vary_any(&sresp, resp.headers);
-            let meta = CachePolicyMeta::from_scanned(resp.status, &sreq, &sresp, false, vary_any, options, (request_time, response_time));
+            let meta = CachePolicyMeta::from_scanned(resp.status, &sreq, &sresp, false, eval_vary_any(&sresp, resp.headers), options, (request_time, response_time));
             return Self::non_storable(meta);
         }
+        let meta = CachePolicyMeta::from_scanned(resp.status, &sreq, &sresp, true, false, options, (request_time, response_time));
+        Self::pack_with_response_vary(meta, (req.method, req.uri, sreq.host, sresp.etag), &sresp, req.headers, resp.headers)
+    }
 
-        if !sresp.saw_vary() {
-            let meta = CachePolicyMeta::from_scanned(resp.status, &sreq, &sresp, true, false, options, (request_time, response_time));
-            return match pack_policy_arena(meta, req.method, req.uri, sreq.host, sresp.etag, VarySource::None) {
-                Some(p) => p,
-                None => Self::non_storable(meta),
-            };
+    #[inline]
+    fn pack_or_non_storable(meta: CachePolicyMeta, method: &[u8], uri: &[u8], host: Option<&[u8]>, etag: Option<&[u8]>, vary_src: VarySource<'_>) -> Self {
+        pack_policy_arena(meta, method, uri, host, etag, vary_src).unwrap_or_else(|| Self::non_storable(meta))
+    }
+
+    fn pack_with_response_vary(mut meta: CachePolicyMeta, target: PolicyTarget<'_>, sresp: &ScannedResponse<'_>, req_headers: &[(&[u8], &[u8])], resp_headers: &[(&[u8], &[u8])]) -> Self {
+        let (method, uri, host, etag) = target;
+        if !sresp.has(SRESP_SAW_VARY) {
+            return Self::pack_or_non_storable(meta, method, uri, host, etag, VarySource::None);
         }
-
-        if !sresp.multi_vary()
+        if !sresp.has(SRESP_MULTI_VARY)
             && let Some(val) = sresp.first_vary
             && let Some(single) = try_single_vary_token(val)
         {
-            let vary_any = single.is_none();
-            let meta = CachePolicyMeta::from_scanned(resp.status, &sreq, &sresp, true, vary_any, options, (request_time, response_time));
-            let single_arr = [match single {
-                Some(f) => f,
-                None => b"",
-            }];
-            let vary_src = if vary_any { VarySource::None } else { VarySource::FromHeaders { fields: &single_arr, req_headers: req.headers } };
-            return match pack_policy_arena(meta, req.method, req.uri, sreq.host, sresp.etag, vary_src) {
-                Some(p) => p,
-                None => Self::non_storable(meta),
-            };
+            if let Some(f) = single {
+                let single_arr = [f];
+                return Self::pack_or_non_storable(meta, method, uri, host, etag, VarySource::FromHeaders { fields: &single_arr, req_headers });
+            }
+            meta.flags |= META_VARY_ANY;
+            return Self::pack_or_non_storable(meta, method, uri, host, etag, VarySource::None);
         }
-
-        Self::build_with_multi_vary(req, resp, &sreq, &sresp, options, (request_time, response_time))
+        Self::pack_with_multi_vary(meta, target, sresp, req_headers, resp_headers)
     }
 
     #[inline(never)]
-    fn build_with_multi_vary(req: &CacheRequest<'_>, resp: &CacheResponse<'_>, sreq: &ScannedRequest<'_>, sresp: &ScannedResponse<'_>, options: CacheOptions, times: (u64, u64)) -> Self {
+    fn pack_with_multi_vary(mut meta: CachePolicyMeta, (method, uri, host, etag): PolicyTarget<'_>, sresp: &ScannedResponse<'_>, req_headers: &[(&[u8], &[u8])], resp_headers: &[(&[u8], &[u8])]) -> Self {
         let mut fields: [&[u8]; MAX_VARY_FIELDS] = [b""; MAX_VARY_FIELDS];
-        let mut count = 0usize;
-        let vary_any = if !sresp.multi_vary() {
-            match sresp.first_vary {
-                Some(val) => !parse_vary_header(val, &mut fields, &mut count),
-                None => false,
-            }
-        } else {
-            let mut any = false;
-            for &(name, val) in resp.headers {
-                if classify_known_header(name) == Some(KnownHeader::Vary) && !parse_vary_header(val, &mut fields, &mut count) {
-                    any = true;
-                    break;
-                }
-            }
-            any
-        };
-        let meta = CachePolicyMeta::from_scanned(resp.status, sreq, sresp, true, vary_any, options, times);
-        let vary_src = if vary_any || count == 0 { VarySource::None } else { VarySource::FromHeaders { fields: &fields[..count], req_headers: req.headers } };
-        match pack_policy_arena(meta, req.method, req.uri, sreq.host, sresp.etag, vary_src) {
-            Some(p) => p,
-            None => Self::non_storable(meta),
+        let (count, vary_any) = collect_vary_fields(sresp.first_vary, sresp.has(SRESP_MULTI_VARY), resp_headers, &mut fields);
+        if vary_any {
+            meta.flags |= META_VARY_ANY;
         }
+        let vary_src = if vary_any || count == 0 { VarySource::None } else { VarySource::FromHeaders { fields: &fields[..count], req_headers } };
+        Self::pack_or_non_storable(meta, method, uri, host, etag, vary_src)
     }
 
     #[inline]
@@ -1593,93 +1530,37 @@ impl CachePolicy {
         self.meta.stale_if_error(now)
     }
 
-    /// Single-pass request target, `Host`, `Vary`, and optional `Cache-Control`/`Pragma` scanner.
-    ///
-    /// Returns `Some(req_cc)` if `req` matches this policy, or `None` if it does not match.
     #[inline]
     fn match_request_inner(&self, req: &CacheRequest<'_>, parse_cc: bool) -> Option<CacheControl> {
         if !self.meta.is_storable() || self.meta.vary_any() {
             return None;
         }
         let stored_method = self.method.get(&self.buf);
-        let method_ok = stored_method == req.method || (stored_method == b"GET" && req.method == b"HEAD");
-        if !method_ok || self.uri.get(&self.buf) != req.uri {
+        if (stored_method != req.method && !(stored_method == b"GET" && req.method == b"HEAD")) || self.uri.get(&self.buf) != req.uri {
             return None;
         }
 
-        let mut req_cc = CacheControl::default();
-        let mut saw_cc = false;
-        let mut pragma_no_cache = false;
-        let mut inc_host: Option<&[u8]> = None;
-
+        let mut sreq = ScannedRequest::default();
         if self.vary.is_empty() {
             for &(name, val) in req.headers {
-                let Some(kh) = classify_known_header(name) else {
-                    continue;
-                };
-                match kh {
-                    KnownHeader::Host if inc_host.is_none() => {
-                        let h = trim_ows(val);
-                        if !h.is_empty() {
-                            inc_host = Some(h);
-                        }
-                    }
-                    KnownHeader::CacheControl if parse_cc => {
-                        if let Ok(parsed) = parse_cache_control(val) {
-                            saw_cc = true;
-                            req_cc.merge(parsed);
-                        }
-                    }
-                    KnownHeader::Pragma if parse_cc && !saw_cc && !pragma_no_cache && TokenListIter::new(val).any(|tok| crate::simd::eq_ci(tok, b"no-cache")) => {
-                        pragma_no_cache = true;
-                    }
-                    _ => {}
-                }
+                sreq.feed(name, val, parse_cc);
             }
-            if !self.host_matches(inc_host) {
+            if !self.host_matches(sreq.host) {
                 return None;
             }
         } else {
             let mut first_idx = [u32::MAX; MAX_VARY_FIELDS];
             let mut multi_mask = 0u16;
             for (hdr_i, &(name, val)) in req.headers.iter().enumerate() {
-                if let Some(kh) = classify_known_header(name) {
-                    match kh {
-                        KnownHeader::Host if inc_host.is_none() => {
-                            let h = trim_ows(val);
-                            if !h.is_empty() {
-                                inc_host = Some(h);
-                            }
-                        }
-                        KnownHeader::CacheControl if parse_cc => {
-                            if let Ok(parsed) = parse_cache_control(val) {
-                                saw_cc = true;
-                                req_cc.merge(parsed);
-                            }
-                        }
-                        KnownHeader::Pragma if parse_cc && !saw_cc && !pragma_no_cache && TokenListIter::new(val).any(|tok| crate::simd::eq_ci(tok, b"no-cache")) => {
-                            pragma_no_cache = true;
-                        }
-                        _ => {}
-                    }
-                }
+                sreq.feed(name, val, parse_cc);
                 for (k, entry) in self.vary.iter().enumerate() {
                     if crate::simd::eq_ci(name, entry.name.get(&self.buf)) {
-                        if first_idx[k] == u32::MAX {
-                            if hdr_i < u32::MAX as usize {
-                                first_idx[k] = hdr_i as u32;
-                            } else {
-                                first_idx[k] = 0;
-                                multi_mask |= 1u16 << k;
-                            }
-                        } else {
-                            multi_mask |= 1u16 << k;
-                        }
+                        record_vary_hit(&mut first_idx, &mut multi_mask, k, hdr_i);
                         break;
                     }
                 }
             }
-            if !self.host_matches(inc_host) {
+            if !self.host_matches(sreq.host) {
                 return None;
             }
             for (k, entry) in self.vary.iter().enumerate() {
@@ -1691,25 +1572,22 @@ impl CachePolicy {
                     continue;
                 }
                 let expected = entry.value.get(&self.buf);
-                let bit = 1u16 << k;
-                if (multi_mask & bit) == 0 {
+                if (multi_mask & (1u16 << k)) == 0 {
                     if !eq_normalized_single(req.headers[first_idx[k] as usize].1, expected) {
                         return None;
                     }
                 } else {
-                    let field_name = entry.name.get(&self.buf);
-                    let (mut iter, _) = NormalizedHeaderByteIter::new(field_name, &req.headers[first_idx[k] as usize..]);
+                    let (mut iter, _) = NormalizedHeaderByteIter::new(entry.name.get(&self.buf), &req.headers[first_idx[k] as usize..]);
                     if !iter.by_ref().eq(expected.iter().copied()) {
                         return None;
                     }
                 }
             }
         }
-
-        if parse_cc && !saw_cc && pragma_no_cache {
-            req_cc = req_cc.with_no_cache(true);
+        if parse_cc {
+            sreq.finalize_cc();
         }
-        Some(req_cc)
+        Some(sreq.cc)
     }
 
     #[inline]
@@ -1820,9 +1698,7 @@ impl CachePolicy {
             return RevalidationResult { policy: Self::non_storable(self.meta), modified: false };
         }
 
-        let sreq = scan_request_headers(req.headers);
-        let sresp = scan_response_headers(resp.headers);
-
+        let (sreq, sresp) = (scan_request_headers(req.headers), scan_response_headers(resp.headers));
         let old_etag = self.etag();
         if let (Some(old_raw), Some(new_raw)) = (old_etag, sresp.etag)
             && !validated_etag_weak_eq(old_raw, new_raw)
@@ -1830,175 +1706,48 @@ impl CachePolicy {
             return RevalidationResult { policy: Self::non_storable(self.meta), modified: true };
         }
 
-        let merged_cc = if sresp.saw_cc() { sresp.cc } else { self.meta.response_cc };
+        let merged_cc = if sresp.has(SRESP_SAW_CC) { sresp.cc } else { self.meta.response_cc };
         let (merged_expires, merged_saw_expires, merged_expires_invalid) =
-            if sresp.saw_expires() { (sresp.expires, true, sresp.expires_invalid()) } else { (self.meta.expires, self.meta.saw_expires(), self.meta.expires_invalid()) };
-        let merged_date = sresp.date.or(self.meta.date);
-        let merged_last_modified = sresp.last_modified.or(self.meta.last_modified);
-        let req_has_auth = self.meta.req_had_authorization() || sreq.has_authorization;
+            if sresp.has(SRESP_SAW_EXPIRES) { (sresp.expires, true, sresp.has(SRESP_EXPIRES_INVALID)) } else { (self.meta.expires, self.meta.has_flag(META_SAW_EXPIRES), self.meta.has_flag(META_EXPIRES_INVALID)) };
+        let (merged_date, merged_last_modified) = (sresp.date.or(self.meta.date), sresp.last_modified.or(self.meta.last_modified));
+        let req_has_auth = self.meta.has_flag(META_REQ_HAD_AUTH) || sreq.has_authorization;
         let stored_method = self.method.get(&self.buf);
-
-        let storable = !sresp.invalid_cc() && evaluate_storable(stored_method, self.meta.status, sreq.cc, req_has_auth, merged_cc, merged_saw_expires, &self.meta.options);
-
-        let expires_hdr = if merged_expires_invalid {
-            ExpiresHeader::Invalid
-        } else if let Some(d) = merged_expires {
-            ExpiresHeader::Valid(d)
-        } else {
-            ExpiresHeader::Absent
-        };
+        let storable = !sresp.has(SRESP_INVALID_CC) && evaluate_storable(stored_method, self.meta.status, sreq.cc, req_has_auth, merged_cc, merged_saw_expires, &self.meta.options);
         let initial_age = compute_initial_age(sresp.date, sresp.age, request_time, response_time);
-        let freshness_lifetime = calculate_freshness_lifetime(merged_cc, self.meta.status, merged_date, expires_hdr, merged_last_modified, response_time, &self.meta.options);
+        let freshness_lifetime =
+            calculate_freshness_lifetime(merged_cc, self.meta.status, merged_date, expires_from_parts(merged_expires, merged_expires_invalid), merged_last_modified, response_time, &self.meta.options);
+        let make_meta = |st, va| CachePolicyMeta {
+            options: self.meta.options,
+            response_time,
+            initial_age,
+            freshness_lifetime,
+            date: merged_date,
+            last_modified: merged_last_modified,
+            expires: merged_expires,
+            response_cc: merged_cc,
+            status: self.meta.status,
+            flags: CachePolicyMeta::build_flags(st, va, merged_saw_expires, merged_expires_invalid, req_has_auth),
+        };
 
         if !storable {
-            let merged_vary_any = if sresp.saw_vary() { eval_vary_any(&sresp, resp.headers) } else { self.meta.vary_any() };
-            let flags = CachePolicyMeta::build_flags(false, merged_vary_any, merged_saw_expires, merged_expires_invalid, req_has_auth);
-            let merged_meta = CachePolicyMeta {
-                options: self.meta.options,
-                response_time,
-                initial_age,
-                freshness_lifetime,
-                date: merged_date,
-                last_modified: merged_last_modified,
-                expires: merged_expires,
-                response_cc: merged_cc,
-                status: self.meta.status,
-                flags,
-            };
-            return RevalidationResult { policy: Self::non_storable(merged_meta), modified: false };
+            let va = if sresp.has(SRESP_SAW_VARY) { eval_vary_any(&sresp, resp.headers) } else { self.meta.vary_any() };
+            return RevalidationResult { policy: Self::non_storable(make_meta(false, va)), modified: false };
         }
-
-        let etag_unchanged = match (old_etag, sresp.etag) {
-            (_, None) => true,
-            (Some(old), Some(new)) => old == new,
-            (None, Some(_)) => false,
-        };
-
-        // Fast path: unchanged ETag and no new Vary header — reuse existing packed arena directly.
-        if !sresp.saw_vary() && etag_unchanged {
-            let flags = CachePolicyMeta::build_flags(true, self.meta.vary_any(), merged_saw_expires, merged_expires_invalid, req_has_auth);
-            let merged_meta = CachePolicyMeta {
-                options: self.meta.options,
-                response_time,
-                initial_age,
-                freshness_lifetime,
-                date: merged_date,
-                last_modified: merged_last_modified,
-                expires: merged_expires,
-                response_cc: merged_cc,
-                status: self.meta.status,
-                flags,
+        let etag_unchanged = sresp.etag.is_none_or(|new| old_etag == Some(new));
+        if !sresp.has(SRESP_SAW_VARY) && etag_unchanged {
+            return RevalidationResult {
+                policy: Self { meta: make_meta(true, self.meta.vary_any()), buf: self.buf.clone(), vary: self.vary.clone(), method: self.method, uri: self.uri, host: self.host, etag: self.etag },
+                modified: false,
             };
-            return RevalidationResult { policy: Self { meta: merged_meta, buf: self.buf.clone(), vary: self.vary.clone(), method: self.method, uri: self.uri, host: self.host, etag: self.etag }, modified: false };
         }
-
-        let stored_uri = self.uri.get(&self.buf);
-        let stored_host = if self.host.is_some() { Some(self.host.get(&self.buf)) } else { None };
-        let merged_etag = sresp.etag.or(old_etag);
-
-        if !sresp.saw_vary() {
-            let merged_vary_any = self.meta.vary_any();
-            let flags = CachePolicyMeta::build_flags(true, merged_vary_any, merged_saw_expires, merged_expires_invalid, req_has_auth);
-            let merged_meta = CachePolicyMeta {
-                options: self.meta.options,
-                response_time,
-                initial_age,
-                freshness_lifetime,
-                date: merged_date,
-                last_modified: merged_last_modified,
-                expires: merged_expires,
-                response_cc: merged_cc,
-                status: self.meta.status,
-                flags,
-            };
-            let vary_src = if merged_vary_any || self.vary.is_empty() { VarySource::None } else { VarySource::CopyExisting { entries: &self.vary, old_buf: &self.buf } };
-            let policy = match pack_policy_arena(merged_meta, stored_method, stored_uri, stored_host, merged_etag, vary_src) {
-                Some(p) => p,
-                None => Self::non_storable(merged_meta),
-            };
-            return RevalidationResult { policy, modified: false };
-        }
-
-        if !sresp.multi_vary()
-            && let Some(val) = sresp.first_vary
-            && let Some(single) = try_single_vary_token(val)
-        {
-            let vary_any = single.is_none();
-            let flags = CachePolicyMeta::build_flags(true, vary_any, merged_saw_expires, merged_expires_invalid, req_has_auth);
-            let merged_meta = CachePolicyMeta {
-                options: self.meta.options,
-                response_time,
-                initial_age,
-                freshness_lifetime,
-                date: merged_date,
-                last_modified: merged_last_modified,
-                expires: merged_expires,
-                response_cc: merged_cc,
-                status: self.meta.status,
-                flags,
-            };
-            let single_arr = [match single {
-                Some(f) => f,
-                None => b"",
-            }];
-            let vary_src = if vary_any { VarySource::None } else { VarySource::FromHeaders { fields: &single_arr, req_headers: req.headers } };
-            let policy = match pack_policy_arena(merged_meta, stored_method, stored_uri, stored_host, merged_etag, vary_src) {
-                Some(p) => p,
-                None => Self::non_storable(merged_meta),
-            };
-            return RevalidationResult { policy, modified: false };
-        }
-
-        let policy = self.revalidate_with_multi_vary(
-            req,
-            resp,
-            &sresp,
-            CachePolicyMeta {
-                options: self.meta.options,
-                response_time,
-                initial_age,
-                freshness_lifetime,
-                date: merged_date,
-                last_modified: merged_last_modified,
-                expires: merged_expires,
-                response_cc: merged_cc,
-                status: self.meta.status,
-                flags: CachePolicyMeta::build_flags(true, false, merged_saw_expires, merged_expires_invalid, req_has_auth),
-            },
-            merged_etag,
-        );
-        RevalidationResult { policy, modified: false }
-    }
-
-    #[inline(never)]
-    fn revalidate_with_multi_vary(&self, req: &CacheRequest<'_>, resp: &CacheResponse<'_>, sresp: &ScannedResponse<'_>, mut merged_meta: CachePolicyMeta, merged_etag: Option<&[u8]>) -> Self {
-        let mut fields: [&[u8]; MAX_VARY_FIELDS] = [b""; MAX_VARY_FIELDS];
-        let mut count = 0usize;
-        let vary_any = if !sresp.multi_vary() {
-            match sresp.first_vary {
-                Some(val) => !parse_vary_header(val, &mut fields, &mut count),
-                None => false,
-            }
+        let (stored_uri, stored_host, merged_etag) = (self.uri.get(&self.buf), self.host.is_some().then(|| self.host.get(&self.buf)), sresp.etag.or(old_etag));
+        let policy = if !sresp.has(SRESP_SAW_VARY) {
+            let va = self.meta.vary_any();
+            let vary_src = if va || self.vary.is_empty() { VarySource::None } else { VarySource::CopyExisting { entries: &self.vary, old_buf: &self.buf } };
+            Self::pack_or_non_storable(make_meta(true, va), stored_method, stored_uri, stored_host, merged_etag, vary_src)
         } else {
-            let mut any = false;
-            for &(name, val) in resp.headers {
-                if classify_known_header(name) == Some(KnownHeader::Vary) && !parse_vary_header(val, &mut fields, &mut count) {
-                    any = true;
-                    break;
-                }
-            }
-            any
+            Self::pack_with_response_vary(make_meta(true, false), (stored_method, stored_uri, stored_host, merged_etag), &sresp, req.headers, resp.headers)
         };
-        if vary_any {
-            merged_meta.flags |= META_VARY_ANY;
-        }
-        let stored_method = self.method.get(&self.buf);
-        let stored_uri = self.uri.get(&self.buf);
-        let stored_host = if self.host.is_some() { Some(self.host.get(&self.buf)) } else { None };
-        let vary_src = if vary_any || count == 0 { VarySource::None } else { VarySource::FromHeaders { fields: &fields[..count], req_headers: req.headers } };
-        match pack_policy_arena(merged_meta, stored_method, stored_uri, stored_host, merged_etag, vary_src) {
-            Some(p) => p,
-            None => Self::non_storable(merged_meta),
-        }
+        RevalidationResult { policy, modified: false }
     }
 }

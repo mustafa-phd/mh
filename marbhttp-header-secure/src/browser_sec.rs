@@ -416,19 +416,11 @@ fn encode_permissions_policy_dyn(directives: &[(&[u8], PermissionsAllowlist<'_>)
                 PermissionsAllowlist::None => s.try_extend_from_slice(b"=()")?,
                 PermissionsAllowlist::All => s.try_extend_from_slice(b"=*")?,
                 PermissionsAllowlist::SelfOnly => s.try_extend_from_slice(b"=(self)")?,
-                PermissionsAllowlist::SelfAndOrigins(origins) => {
-                    s.try_extend_from_slice(b"=(self")?;
-                    for &orig in origins {
-                        s.try_extend_from_slice(b" \"")?;
-                        s.try_extend_from_slice(orig)?;
-                        s.try_push(b'"')?;
-                    }
-                    s.try_push(b')')?;
-                }
-                PermissionsAllowlist::Origins(origins) => {
-                    s.try_extend_from_slice(b"=(")?;
+                PermissionsAllowlist::SelfAndOrigins(origins) | PermissionsAllowlist::Origins(origins) => {
+                    let with_self = matches!(allowlist, PermissionsAllowlist::SelfAndOrigins(_));
+                    s.try_extend_from_slice(if with_self { b"=(self" } else { b"=(" })?;
                     for (oi, &orig) in origins.iter().enumerate() {
-                        if oi > 0 {
+                        if with_self || oi > 0 {
                             s.try_push(b' ')?;
                         }
                         s.try_push(b'"')?;
@@ -683,35 +675,20 @@ impl<'a> HardenedResponseHeaders<'a> {
 
     /// Invokes `emit(name, value)` for each configured header in deterministic order without heap allocation.
     pub fn visit_headers<E>(&self, mut emit: impl FnMut(&'static [u8], &[u8]) -> Result<(), E>) -> Result<(), E> {
-        if let Some(v) = self.coop {
-            emit(CrossOriginOpenerPolicy::NAME.as_bytes(), v.as_bytes())?;
-        }
-        if let Some(v) = self.coep {
-            emit(CrossOriginEmbedderPolicy::NAME.as_bytes(), v.as_bytes())?;
-        }
-        if let Some(v) = self.corp {
-            emit(CrossOriginResourcePolicy::NAME.as_bytes(), v.as_bytes())?;
-        }
-        if let Some(v) = self.origin_agent_cluster {
-            emit(OriginAgentCluster::NAME.as_bytes(), v.as_bytes())?;
-        }
-        if let Some(v) = self.referrer_policy {
-            emit(ReferrerPolicy::NAME.as_bytes(), v.as_bytes())?;
-        }
-        if let Some(v) = self.x_content_type_options {
-            emit(XContentTypeOptions::NAME.as_bytes(), v.as_bytes())?;
-        }
-        if let Some(v) = self.x_frame_options {
-            emit(XFrameOptions::NAME.as_bytes(), v.as_bytes())?;
-        }
-        if let Some(v) = self.x_dns_prefetch_control {
-            emit(XDnsPrefetchControl::NAME.as_bytes(), v.as_bytes())?;
-        }
-        if let Some(v) = self.x_permitted_cross_domain_policies {
-            emit(XPermittedCrossDomainPolicies::NAME.as_bytes(), v.as_bytes())?;
-        }
-        if let Some(v) = self.permissions_policy {
-            emit(PermissionsPolicy::NAME.as_bytes(), v.as_bytes())?;
+        let headers: [Option<(&'static [u8], &[u8])>; 10] = [
+            self.coop.map(|v| (CrossOriginOpenerPolicy::NAME.as_bytes(), v.as_bytes())),
+            self.coep.map(|v| (CrossOriginEmbedderPolicy::NAME.as_bytes(), v.as_bytes())),
+            self.corp.map(|v| (CrossOriginResourcePolicy::NAME.as_bytes(), v.as_bytes())),
+            self.origin_agent_cluster.map(|v| (OriginAgentCluster::NAME.as_bytes(), v.as_bytes())),
+            self.referrer_policy.map(|v| (ReferrerPolicy::NAME.as_bytes(), v.as_bytes())),
+            self.x_content_type_options.map(|v| (XContentTypeOptions::NAME.as_bytes(), v.as_bytes())),
+            self.x_frame_options.map(|v| (XFrameOptions::NAME.as_bytes(), v.as_bytes())),
+            self.x_dns_prefetch_control.map(|v| (XDnsPrefetchControl::NAME.as_bytes(), v.as_bytes())),
+            self.x_permitted_cross_domain_policies.map(|v| (XPermittedCrossDomainPolicies::NAME.as_bytes(), v.as_bytes())),
+            self.permissions_policy.as_ref().map(|v| (PermissionsPolicy::NAME.as_bytes(), v.as_bytes())),
+        ];
+        for (name, val) in headers.into_iter().flatten() {
+            emit(name, val)?;
         }
         if let Some(v) = self.clear_site_data
             && !v.is_empty()

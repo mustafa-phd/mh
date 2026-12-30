@@ -379,9 +379,11 @@ macro_rules! packed_headers_avx2_eager {
                         let (a0, a1) = (simd_block_scanner!(@load avx2, $ptr, $sp), simd_block_scanner!(@load avx2, $ptr, $sp + 32)); let (m0, m1) = (simd_block_scanner!(@val_mask avx2, $sc, a0), simd_block_scanner!(@val_mask avx2, $sc, a1));
                         if (m0 | m1) != 0 { set_hit!($sp, a0, a1, m0, m1); } $sp += 64; }
                         if $sp >= $total { break $lbl Err(Error::Incomplete); } continue; } set_hit!(bp, d0, d1, m0, m1); }
-        }; (@val_refill $lbl:lifetime, 32, $sc:ident, $ptr:expr, $total:expr, $sp:ident, $bs:ident, $bn:ident, $bv:ident) => {
+        };
+        (@val_refill $lbl:lifetime, 32, $sc:ident, $ptr:expr, $total:expr, $sp:ident, $bs:ident, $bn:ident, $bv:ident) => {
             loop { let (full, bp) = ($total - $sp >= 32, if $total - $sp >= 32 { $sp } else { $total - 32 }); let d = simd_block_scanner!(@load avx2, $ptr, bp); let m = simd_block_scanner!(@val_mask avx2, $sc, d); if full && m == 0 { $sp += 32; if $sp >= $total { break $lbl Err(Error::Incomplete); } continue; } ($bs, $bn, $bv) = (bp, simd_block_scanner!(@name_mask avx2, $sc, d), m); break; }
-        }; (@scan_val_loop $w:tt, $sc:ident, $ptr:expr, $lim:expr, $sp:ident, $bs:ident, $bn:ident, $bv:ident, $on_eof:expr, |$cr_at:ident| $on_cr_eof:expr, $on_inv:expr) => { loop {
+        };
+        (@scan_val_loop $w:tt, $sc:ident, $ptr:expr, $lim:expr, $sp:ident, $bs:ident, $bn:ident, $bv:ident, $on_eof:expr, |$cr_at:ident| $on_cr_eof:expr, $on_inv:expr) => { loop {
                 if $sp >= $bs + $w { if $sp >= $lim { $on_eof; }
                 if 'vr_wrap: { packed_headers_avx2_eager!(@val_refill 'vr_wrap, $w, $sc, $ptr, $lim, $sp, $bs, $bn, $bv); Ok::<(), Error>(()) }.is_err() { $on_eof; } }
                 let comb = $bv >> ($sp - $bs); if comb == 0 { $sp = $bs + $w; continue; } let at = $sp + comb.trailing_zeros() as usize; simd_block_scanner!(@check_val_eol $ptr, $lim, $sp, at, $on_eof, |$cr_at| $on_cr_eof, $on_inv); }
@@ -399,15 +401,13 @@ macro_rules! packed_headers_avx2_eager {
         };
         (@chk_long_name false, $nlen:expr, $sok:ident) => {};
         (@upd_sec true, $is_resp:expr, $ptr:ident, $pos:ident, $nlen:expr, $sm:ident) => {
-            let _slm: u64 = if $is_resp { marbhttp_header_secure::_swar::SEC_LEN_MASK_RESP } else { marbhttp_header_secure::_swar::SEC_LEN_MASK_REQ };
             let _shm: u64 = if $is_resp {
-                (1u64 << (13 - 11)) | (1u64 << (17 - 11)) | (1u64 << (28 - 11)) | (1u64 << (37 - 11))
+                (1u64 << 13) | (1u64 << 17) | (1u64 << 28) | (1u64 << 37)
             } else {
-                (1u64 << (11 - 11)) | (1u64 << (12 - 11)) | (1u64 << (13 - 11)) | (1u64 << (17 - 11)) | (1u64 << (22 - 11)) | (1u64 << (28 - 11)) | (1u64 << (37 - 11))
+                (1u64 << 11) | (1u64 << 12) | (1u64 << 13) | (1u64 << 17) | (1u64 << 22) | (1u64 << 28) | (1u64 << 37)
             };
-            let _n = $nlen;
-            let _h = (_n + ((*$ptr.add($pos) & 31) as usize)).wrapping_sub(11);
-            $sm = ($sm << 1) | (((_slm >> (_n & 63)) & (_shm >> (_h & 63))) & 1);
+            let _h = ($nlen + ((*$ptr.add($pos) & 31) as usize)) & 63;
+            $sm = ($sm << 1) | ((_shm >> _h) & 1);
         };
         (@upd_sec false, $is_resp:expr, $ptr:ident, $pos:ident, $nlen:expr, $sm:ident) => {};
         (@ret_sec true, $cnt:expr, $sm:ident, $sok:ident) => {
@@ -1111,13 +1111,18 @@ fn host_short_check(b: &[u8], off: usize, len: usize, bh: u32, dm: u32) -> bool 
     // SAFETY: caller guarantees `off + len <= b.len()` and `len >= 1`; when `dm >> (len - 1) == 0`, `32 - dm.leading_zeros() < len`.
     bh == 0 && ((dm & 1) | (dm & (dm >> 1)) | (dm >> (len - 1))) == 0 && unsafe { !(*b.as_ptr().add(off + if dm == 0 { 0 } else { 32 - dm.leading_zeros() as usize })).is_ascii_digit() }
 }
+#[cold]
+#[inline(never)]
+fn host_valid_cold(buf: &[u8], hs: Span) -> bool {
+    marbhttp_header_secure::host_valid(hs.as_slice(buf))
+}
 #[inline]
 pub(crate) fn host_valid_fast(buf: &[u8], hs: Span) -> bool {
     #[cfg(target_arch = "x86_64")]
     if allow_sse2_fast() && host_valid_fast_sse2(buf, hs) {
         return true;
     }
-    marbhttp_header_secure::host_valid(hs.as_slice(buf))
+    host_valid_cold(buf, hs)
 }
 #[cfg(target_arch = "x86_64")]
 #[inline]
@@ -1126,17 +1131,50 @@ pub(crate) fn host_valid_fast_sse2(buf: &[u8], hs: Span) -> bool {
     if len == 0 || len > 32 || off + len > buf.len() || buf.len() < 16 {
         return false;
     }
-    let (bh, mut dm): (u32, u32) = if len <= 16 {
-        if off + len >= 16 {
-            let ((b, d), sh) = (host16_sse2(buf, off + len - 16), 16 - len);
-            (b >> sh, d >> sh)
+    let (bh, mut dm): (u32, u32) = {
+        #[cfg(all(target_feature = "avx2", not(feature = "simd-tier-override")))]
+        if buf.len() >= 32 {
+            // SAFETY: AVX2 is enabled at compile time and `buf.len() >= 32`, `off + len <= buf.len()`.
+            unsafe {
+                let (at, sh) = if off + len >= 32 { (off + len - 32, 32 - len) } else { (0, off) };
+                let hd = _mm256_loadu_si256(buf.as_ptr().add(at).cast());
+                let (bad_a, bad_n) = (
+                    _mm256_cmpgt_epi8(_mm256_add_epi8(_mm256_or_si256(hd, _mm256_set1_epi8(0x20)), _mm256_set1_epi8(31)), _mm256_set1_epi8(-103)),
+                    _mm256_or_si256(_mm256_cmpgt_epi8(_mm256_add_epi8(hd, _mm256_set1_epi8(83)), _mm256_set1_epi8(-116)), _mm256_cmpeq_epi8(hd, _mm256_set1_epi8(b'/' as i8))),
+                );
+                let (b, d) = (_mm256_movemask_epi8(_mm256_and_si256(bad_a, bad_n)) as u32, _mm256_movemask_epi8(_mm256_cmpeq_epi8(hd, _mm256_set1_epi8(b'.' as i8))) as u32);
+                if off + len >= 32 {
+                    (b >> sh, d >> sh)
+                } else {
+                    let m = if len == 32 { u32::MAX } else { (1u32 << len) - 1 };
+                    ((b >> sh) & m, (d >> sh) & m)
+                }
+            }
+        } else if len <= 16 {
+            if off + len >= 16 {
+                let ((b, d), sh) = (host16_sse2(buf, off + len - 16), 16 - len);
+                (b >> sh, d >> sh)
+            } else {
+                let ((b, d), m) = (host16_sse2(buf, 0), (1u32 << len) - 1);
+                ((b >> off) & m, (d >> off) & m)
+            }
         } else {
-            let ((b, d), m) = (host16_sse2(buf, 0), (1u32 << len) - 1);
-            ((b >> off) & m, (d >> off) & m)
+            let ((b0, d0), (b1, d1), sh) = (host16_sse2(buf, off), host16_sse2(buf, off + len - 16), len - 16);
+            (b0 | (b1 << sh), d0 | (d1 << sh))
         }
-    } else {
-        let ((b0, d0), (b1, d1), sh) = (host16_sse2(buf, off), host16_sse2(buf, off + len - 16), len - 16);
-        (b0 | (b1 << sh), d0 | (d1 << sh))
+        #[cfg(not(all(target_feature = "avx2", not(feature = "simd-tier-override"))))]
+        if len <= 16 {
+            if off + len >= 16 {
+                let ((b, d), sh) = (host16_sse2(buf, off + len - 16), 16 - len);
+                (b >> sh, d >> sh)
+            } else {
+                let ((b, d), m) = (host16_sse2(buf, 0), (1u32 << len) - 1);
+                ((b >> off) & m, (d >> off) & m)
+            }
+        } else {
+            let ((b0, d0), (b1, d1), sh) = (host16_sse2(buf, off), host16_sse2(buf, off + len - 16), len - 16);
+            (b0 | (b1 << sh), d0 | (d1 << sh))
+        }
     };
     let mut hlen = len;
     if bh != 0 {
@@ -1156,10 +1194,7 @@ pub(crate) fn host_valid_fast_sse2(buf: &[u8], hs: Span) -> bool {
         return false;
     }
     let last_off = if dm == 0 { 0 } else { 32 - dm.leading_zeros() as usize };
-    if !buf[off + last_off].is_ascii_digit() {
-        return true;
-    }
-    !had_tdot && (7..=15).contains(&hlen) && marbhttp_header_secure::uri::_fast_canonical_ipv4(&buf[off..off + hlen])
+    !buf[off + last_off].is_ascii_digit()
 }
 #[cfg(target_arch = "x86_64")]
 #[inline]
@@ -3176,6 +3211,33 @@ cfg_tier!(avx2 macro_rules! parse_lazy_head_avx2_impl {
         if tot - $hs <= 64 {
             scan_le64!($hs, $ms, $ps, $ver);
         }
+        if tot - $hs <= 96 {
+            let (lf, v14) = (_mm256_set1_epi8(10), _mm256_set1_epi8(14));
+            let (h0, h1, h2) = (avx2_blank_hit32!(ptr, lf, v14, $hs), avx2_blank_hit32!(ptr, lf, v14, $hs + 32), avx2_blank_hit32!(ptr, lf, v14, tot - 32));
+            let any01 = _mm256_or_si256(h0, h1);
+            if _mm256_testz_si256(any01, any01) == 0 {
+                let mut m01 = (_mm256_movemask_epi8(h0) as u32 as u64) | ((_mm256_movemask_epi8(h1) as u32 as u64) << 32);
+                while m01 != 0 {
+                    let p = $hs + m01.trailing_zeros() as usize;
+                    avx2_blank_check!(ptr, tot, p, |e, c| {
+                        let ($e, $c) = (e, c);
+                        return $on_ok;
+                    });
+                    m01 &= m01 - 1;
+                }
+            }
+            let mut m2 = _mm256_movemask_epi8(h2) as u32;
+            while m2 != 0 {
+                let p = (tot - 32) + m2.trailing_zeros() as usize;
+                avx2_blank_check!(ptr, tot, p, |e, c| {
+                    let ($e, $c) = (e, c);
+                    return $on_ok;
+                });
+                m2 &= m2 - 1;
+            }
+            let $err = Error::Incomplete;
+            return $on_err;
+        }
         let Some(($e, $c)) = blank_search_avx2_body!($head, $hs, tot) else {
             let $err = Error::Incomplete;
             return $on_err;
@@ -3743,14 +3805,9 @@ fn extract_value_span(buf: &[u8], v0: usize, he: usize) -> (Span, usize) {
                 // SAFETY: AVX2 is enabled at compile time, `tot >= 32`, and `v0 < he <= tot`.
                 unsafe {
                     let (cr, lf) = (_mm256_set1_epi8(13), _mm256_set1_epi8(10));
-                    let m = if v0 + 32 <= tot {
-                        let d = _mm256_loadu_si256(ptr.add(v0).cast());
-                        _mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(d, cr), _mm256_cmpeq_epi8(d, lf))) as u32
-                    } else {
-                        let at = tot - 32;
-                        let d = _mm256_loadu_si256(ptr.add(at).cast());
-                        (_mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(d, cr), _mm256_cmpeq_epi8(d, lf))) as u32) >> (v0 - at)
-                    };
+                    let (at, sh) = if v0 + 32 <= tot { (v0, 0) } else { (tot - 32, v0 - (tot - 32)) };
+                    let d = _mm256_loadu_si256(ptr.add(at).cast());
+                    let m = (_mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(d, cr), _mm256_cmpeq_epi8(d, lf))) as u32) >> sh;
                     let vs_off = usize::from(*ptr.add(v0) == b' ');
                     if m != 0 {
                         let rel_le = m.trailing_zeros() as usize;

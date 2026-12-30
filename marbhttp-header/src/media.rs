@@ -813,6 +813,71 @@ fn match_params_alloc(range_params: &[u8], cand_params: &[u8], seed: u64) -> boo
     }
     unmatched == 0
 }
+#[inline]
+fn match_params_batch(init: &[(&[u8], &[u8])], tab: &[u8; 128], cand_params: &[u8], seed: u64) -> bool {
+    const MASK: usize = 127;
+    if init.is_empty() {
+        return true;
+    }
+    let (mut matched_mask, mut unmatched) = (0u64, init.len());
+    for (ck, cv) in (MediaParamsIter { rest: cand_params }) {
+        let mut s = hash_bytes_ci_seeded(ck, seed) & MASK;
+        while tab[s] != 0 {
+            let idx = (tab[s] - 1) as usize;
+            let (ek, ev) = init[idx];
+            if eq_ci(ek, ck) {
+                let bit = 1u64 << idx;
+                if (matched_mask & bit) == 0 {
+                    if !param_val_eq(cv, ev) {
+                        return false;
+                    }
+                    matched_mask |= bit;
+                    unmatched -= 1;
+                    if unmatched == 0 {
+                        return true;
+                    }
+                }
+                break;
+            }
+            s = (s + 1) & MASK;
+        }
+    }
+    unmatched == 0
+}
+#[inline]
+fn fill_params_batch<'a>(iter: &mut MediaParamsIter<'a>, entries: &mut [MaybeUninit<(&'a [u8], &'a [u8])>; 64], tab: &mut [u8; 128], seed: u64) -> Option<(usize, &'a [u8])> {
+    const CAP: usize = 64;
+    const MASK: usize = 127;
+    let mut rn = 0usize;
+    loop {
+        let before = iter.rest;
+        let Some((k, v)) = iter.next() else {
+            return Some((rn, b""));
+        };
+        let mut s = hash_bytes_ci_seeded(k, seed) & MASK;
+        let mut found = false;
+        while tab[s] != 0 {
+            // SAFETY: `tab[s] - 1 < rn` points to an initialized entry.
+            let (ek, ev) = unsafe { entries[(tab[s] - 1) as usize].assume_init() };
+            if eq_ci(ek, k) {
+                if !param_val_eq(ev, v) {
+                    return None;
+                }
+                found = true;
+                break;
+            }
+            s = (s + 1) & MASK;
+        }
+        if !found {
+            if rn == CAP {
+                return Some((rn, before));
+            }
+            entries[rn].write((k, v));
+            tab[s] = (rn + 1) as u8;
+            rn += 1;
+        }
+    }
+}
 #[cold]
 #[inline(never)]
 fn match_params_slow(range_params: &[u8], cand_params: &[u8]) -> bool {
@@ -869,148 +934,31 @@ fn match_params_slow(range_params: &[u8], cand_params: &[u8]) -> bool {
         }
         return unmatched == 0;
     }
-    const CAP: usize = 64;
-    const TAB: usize = 128;
-    const MASK: usize = TAB - 1;
     let seed = marbhttp_header_secure::_swar::splitmix64(marbhttp_header_secure::_swar::next_intmap_seed() ^ (range_params.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (cand_params.len() as u64).rotate_left(19));
-    let mut entries = [const { MaybeUninit::<(&[u8], &[u8])>::uninit() }; CAP];
-    let mut iter = MediaParamsIter { rest: range_params };
-    let mut rn = 0usize;
-    let mut tab = [0u8; TAB];
-    let mut overflowed = false;
-    for (k, v) in iter.by_ref() {
-        let mut s = hash_bytes_ci_seeded(k, seed) & MASK;
-        let mut found = false;
-        while tab[s] != 0 {
-            // SAFETY: `tab[s] - 1 < rn` points to an initialized entry.
-            let (ek, ev) = unsafe { entries[(tab[s] - 1) as usize].assume_init() };
-            if eq_ci(ek, k) {
-                if !param_val_eq(ev, v) {
-                    return false;
-                }
-                found = true;
-                break;
+    let mut rest = range_params;
+    loop {
+        let mut entries = [const { MaybeUninit::<(&[u8], &[u8])>::uninit() }; 64];
+        let mut tab = [0u8; 128];
+        let mut iter = MediaParamsIter { rest };
+        let Some((rn, next_rest)) = fill_params_batch(&mut iter, &mut entries, &mut tab, seed) else {
+            return false;
+        };
+        if !next_rest.is_empty() {
+            #[cfg(feature = "alloc")]
+            {
+                return match_params_alloc(range_params, cand_params, seed);
             }
-            s = (s + 1) & MASK;
         }
-        if !found {
-            if rn == CAP {
-                overflowed = true;
-                break;
-            }
-            entries[rn].write((k, v));
-            tab[s] = (rn + 1) as u8;
-            rn += 1;
+        // SAFETY: `entries[..rn]` was initialized by `fill_params_batch`.
+        let init = unsafe { crate::simd::assume_init_slice(&entries, rn) };
+        if !match_params_batch(init, &tab, cand_params, seed) {
+            return false;
         }
-    }
-    if overflowed {
-        #[cfg(feature = "alloc")]
-        {
-            return match_params_alloc(range_params, cand_params, seed);
-        }
-        #[cfg(not(feature = "alloc"))]
-        {
-            // Pure `no_std` fallback: verify current 64-entry batch, then continue remaining batches in bounded stack space.
-            let mut rest = range_params;
-            while !rest.is_empty() {
-                let mut batch_entries = [const { MaybeUninit::<(&[u8], &[u8])>::uninit() }; CAP];
-                let mut batch_tab = [0u8; TAB];
-                let mut bn = 0usize;
-                let mut biter = MediaParamsIter { rest };
-                let mut next_rest = b"".as_slice();
-                loop {
-                    let before = biter.rest;
-                    let Some((k, v)) = biter.next() else {
-                        break;
-                    };
-                    let mut s = hash_bytes_ci_seeded(k, seed) & MASK;
-                    let mut found = false;
-                    while batch_tab[s] != 0 {
-                        // SAFETY: `batch_tab[s] - 1 < bn` points to an initialized entry.
-                        let (ek, ev) = unsafe { batch_entries[(batch_tab[s] - 1) as usize].assume_init() };
-                        if eq_ci(ek, k) {
-                            if !param_val_eq(ev, v) {
-                                return false;
-                            }
-                            found = true;
-                            break;
-                        }
-                        s = (s + 1) & MASK;
-                    }
-                    if !found {
-                        if bn == CAP {
-                            next_rest = before;
-                            break;
-                        }
-                        batch_entries[bn].write((k, v));
-                        batch_tab[s] = (bn + 1) as u8;
-                        bn += 1;
-                    }
-                }
-                if bn > 0 {
-                    // SAFETY: `batch_entries[..bn]` was initialized in the loop above.
-                    let init = unsafe { crate::simd::assume_init_slice(&batch_entries, bn) };
-                    let (mut matched_mask, mut unmatched) = (0u64, bn);
-                    for (ck, cv) in (MediaParamsIter { rest: cand_params }) {
-                        let mut s = hash_bytes_ci_seeded(ck, seed) & MASK;
-                        while batch_tab[s] != 0 {
-                            let idx = (batch_tab[s] - 1) as usize;
-                            let (ek, ev) = init[idx];
-                            if eq_ci(ek, ck) {
-                                let bit = 1u64 << idx;
-                                if (matched_mask & bit) == 0 {
-                                    if !param_val_eq(cv, ev) {
-                                        return false;
-                                    }
-                                    matched_mask |= bit;
-                                    unmatched -= 1;
-                                }
-                                break;
-                            }
-                            s = (s + 1) & MASK;
-                        }
-                        if unmatched == 0 {
-                            break;
-                        }
-                    }
-                    if unmatched != 0 {
-                        return false;
-                    }
-                }
-                rest = next_rest;
-            }
+        if next_rest.is_empty() {
             return true;
         }
+        rest = next_rest;
     }
-    if rn == 0 {
-        return true;
-    }
-    // SAFETY: `entries[..rn]` was initialized by the loop above.
-    let init = unsafe { crate::simd::assume_init_slice(&entries, rn) };
-    let (mut matched_mask, mut unmatched) = (0u64, rn);
-    for (ck, cv) in (MediaParamsIter { rest: cand_params }) {
-        let mut s = hash_bytes_ci_seeded(ck, seed) & MASK;
-        while tab[s] != 0 {
-            let idx = (tab[s] - 1) as usize;
-            let (ek, ev) = init[idx];
-            if eq_ci(ek, ck) {
-                let bit = 1u64 << idx;
-                if (matched_mask & bit) == 0 {
-                    if !param_val_eq(cv, ev) {
-                        return false;
-                    }
-                    matched_mask |= bit;
-                    unmatched -= 1;
-                    if unmatched == 0 {
-                        return true;
-                    }
-                }
-                break;
-            }
-            s = (s + 1) & MASK;
-        }
-    }
-    unmatched == 0
 }
 impl<'a> MediaRange<'a> {
     #[doc = "Returns a zero-copy iterator over media-range parameters preceding `;q=`."]

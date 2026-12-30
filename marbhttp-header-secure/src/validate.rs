@@ -453,13 +453,11 @@ impl FramingState {
         }
         Some(rem)
     }
-    #[inline]
+    #[inline(always)]
     fn scan_fused_sec_hdr<const IS_RESP: bool>(pre: &[u8], hdr: Header, idx: usize, (ver, code, max_cl, allow_te): (u8, u16, u64, bool), mut scan: FusedScan) -> Option<FusedScan> {
         let (no, nl) = (hdr.name.off as usize, hdr.name.len as usize);
-        let b0 = *pre.get(no)?;
-        let hash_bits = if IS_RESP { SEC_HASH_MASK_RESP } else { SEC_HASH_MASK_REQ };
-        if ((hash_bits >> (nl + ((b0 & 31) as usize))) & 1) != 0 {
-            if !IS_RESP && nl == 4 {
+        match nl {
+            4 if !IS_RESP => {
                 if pre.len() >= no + 4 && is_host_name_4(pre, no) {
                     if scan.has_host() {
                         return None;
@@ -467,7 +465,8 @@ impl FramingState {
                     scan.flags |= FusedScan::FL_HOST;
                     scan.host_p = (hdr.value.off as u64) | ((hdr.value.len as u64) << 32);
                 }
-            } else if nl == 10 {
+            }
+            10 => {
                 if pre.len() >= no + 10 && is_connection_name_10(pre, no) {
                     let cb = (match_conn_fast(hdr.value.get(pre)?) >> 13) as u8;
                     if (cb & FusedScan::FL_CONN_MASK) != 0 {
@@ -476,16 +475,22 @@ impl FramingState {
                         scan.rem |= 1u64 << idx;
                     }
                 }
-            } else if nl == 14 && (b0 | 0x20) == b'c' {
+            }
+            14 => {
                 let ns = pre.get(no..no + 14)?;
-                if _swar::is_content_length_14(ns) {
-                    if scan.has_cl() || (IS_RESP && (code < 200 || code == 204)) {
-                        return None;
+                if (ns[0] | 0x20) == b'c' {
+                    if _swar::is_content_length_14(ns) {
+                        if scan.has_cl() || (IS_RESP && (code < 200 || code == 204)) {
+                            return None;
+                        }
+                        scan.cl_val = parse_cl_fast(hdr.value.get(pre)?, max_cl)?;
+                        scan.flags |= FusedScan::FL_CL;
                     }
-                    scan.cl_val = parse_cl_fast(hdr.value.get(pre)?, max_cl)?;
-                    scan.flags |= FusedScan::FL_CL;
+                } else if !IS_RESP && (ns[0] | 0x20) == b'h' {
+                    scan.rem = Self::scan_fused_other::<IS_RESP>(pre, hdr, idx, scan.rem)?;
                 }
-            } else if nl == 17 {
+            }
+            17 => {
                 let ns = pre.get(no..no + 17)?;
                 if _swar::is_transfer_encoding_17(ns) {
                     if scan.is_chunked() || ver != 1 || (IS_RESP && (code < 200 || code == 204 || code == 304)) {
@@ -499,9 +504,15 @@ impl FramingState {
                         return None;
                     }
                 }
-            } else {
-                scan.rem = Self::scan_fused_other::<IS_RESP>(pre, hdr, idx, scan.rem)?;
             }
+            6 | 7 => {
+                let b0 = *pre.get(no)?;
+                let hash_bits = if IS_RESP { SEC_HASH_MASK_RESP } else { SEC_HASH_MASK_REQ };
+                if ((hash_bits >> (nl + ((b0 & 31) as usize))) & 1) != 0 {
+                    scan.rem = Self::scan_fused_other::<IS_RESP>(pre, hdr, idx, scan.rem)?;
+                }
+            }
+            _ => {}
         }
         Some(scan)
     }
