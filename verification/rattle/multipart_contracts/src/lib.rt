@@ -1,0 +1,79 @@
+// Stage 2 Rattle specification & contract module for RFC 2046 / RFC 7578 streaming
+// multipart framing, boundary length validation, allowlist policy, and resource-limit
+// enforcement (`marbhttp-body/src/multipart.rs` and `marbhttp-body-secure/src/multipart.rs`).
+//
+// Zero proof shortcuts; every function declares complete `requires` and `ensures` contracts.
+
+#![targets("x86_64-linux")]
+
+/// Validates RFC 2046 §5.1.1 boundary length (`1..=min(max_len, 70)`) and trailing-space prohibition.
+#[total]
+pub fn is_valid_boundary_meta(len: usize, max_len: usize, ends_with_space: bool) -> bool
+    ensures { len ≡ 0 → result ≡ false }
+    ensures { len > 70 → result ≡ false }
+    ensures { len > max_len → result ≡ false }
+    ensures { ends_with_space ≡ true → result ≡ false }
+{
+    let cap = if max_len < 70 { max_len } else { 70 };
+    len >= 1 && len <= cap && !ends_with_space
+}
+
+/// Computes the effective per-part body byte limit for a field rule, rejecting unlisted
+/// fields when `allowlist_only` is enabled and clamping rule caps to `config_max_part_body`.
+#[total]
+pub fn effective_field_body_limit(
+    allowlist_only: bool,
+    rule_matched: bool,
+    rule_cap: u64,
+    config_max_part_body: u64,
+) -> Option<u64>
+    ensures { allowlist_only ≡ true → rule_matched ≡ false → result ≡ None }
+    ensures { allowlist_only ≡ false → rule_matched ≡ false → result ≡ Some config_max_part_body }
+    ensures { rule_matched ≡ true → rule_cap ≤ config_max_part_body → result ≡ Some rule_cap }
+    ensures { rule_matched ≡ true → config_max_part_body < rule_cap → result ≡ Some config_max_part_body }
+{
+    if !rule_matched {
+        if allowlist_only {
+            None
+        } else {
+            Some(config_max_part_body)
+        }
+    } else if rule_cap <= config_max_part_body {
+        Some(rule_cap)
+    } else {
+        Some(config_max_part_body)
+    }
+}
+
+/// Enforces per-part and cumulative multipart body byte budgets simultaneously.
+#[total]
+pub fn check_multipart_body_chunk(
+    part_used: u64,
+    part_cap: u64,
+    total_used: u64,
+    total_cap: u64,
+    chunk_len: u64,
+) -> bool
+    requires { part_used ≤ part_cap × total_used ≤ total_cap }
+    ensures { chunk_len > part_cap - part_used → result ≡ false }
+    ensures { chunk_len > total_cap - total_used → result ≡ false }
+    ensures { chunk_len ≤ part_cap - part_used → chunk_len ≤ total_cap - total_used → result ≡ true }
+{
+    chunk_len <= part_cap - part_used && chunk_len <= total_cap - total_used
+}
+
+/// Enforces hardened part header name policy (`SecureMultipartConfig::check_header`).
+#[total]
+pub fn check_secure_part_header_policy(
+    name_len: usize,
+    max_header_name: usize,
+    ctl_ok: bool,
+    has_underscore: bool,
+    strict_no_underscores: bool,
+) -> bool
+    ensures { name_len > max_header_name → result ≡ false }
+    ensures { ctl_ok ≡ false → result ≡ false }
+    ensures { has_underscore ≡ true → strict_no_underscores ≡ true → result ≡ false }
+{
+    name_len <= max_header_name && ctl_ok && !(has_underscore && strict_no_underscores)
+}

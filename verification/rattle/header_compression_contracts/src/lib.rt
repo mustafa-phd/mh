@@ -13,8 +13,8 @@
 /// for `pb` in `1..=8`, returning `None` for out-of-range prefix widths.
 #[total]
 pub fn prefix_bit_mask(prefix_bits: u8) -> Option<u8>
-    ensures { (prefix_bits == 0 || prefix_bits > 8) ==> result == None }
-    ensures { (prefix_bits >= 1 && prefix_bits <= 8) ==> result != None }
+    ensures { ((prefix_bits ≡ 0) ⊎ (prefix_bits > 8)) → result ≡ None }
+    ensures { 1 ≤ prefix_bits → prefix_bits ≤ 8 → result ≢ None }
 {
     if prefix_bits == 0 || prefix_bits > 8 {
         None
@@ -29,9 +29,9 @@ pub fn prefix_bit_mask(prefix_bits: u8) -> Option<u8>
 #[total]
 pub fn prefixed_int_continuation_safe(shift: u32, chunk: u64) -> bool
     requires { chunk < 128 }
-    ensures { (shift >= 64) ==> !result }
-    ensures { (shift == 63 && chunk >= 2) ==> !result }
-    ensures { (shift < 57) ==> result }
+    ensures { 64 ≤ shift → result ≡ false }
+    ensures { shift ≡ 63 → 2 ≤ chunk → result ≡ false }
+    ensures { shift < 57 → result ≡ true }
 {
     if shift >= 64 {
         false
@@ -46,8 +46,8 @@ pub fn prefixed_int_continuation_safe(shift: u32, chunk: u64) -> bool
 /// at most 7 bits remaining, and every remaining bit must be `1`.
 #[total]
 pub fn verify_huffman_padding_contract(bits: u64, avail: u32) -> bool
-    ensures { (avail > 7) ==> !result }
-    ensures { (avail == 0) ==> result }
+    ensures { avail > 7 → result ≡ false }
+    ensures { avail ≡ 0 → result ≡ true }
 {
     if avail > 7 {
         false
@@ -62,9 +62,9 @@ pub fn verify_huffman_padding_contract(bits: u64, avail: u32) -> bool
 /// (`name_len + val_len + 32`).
 #[total]
 pub fn dynamic_entry_size(name_len: usize, val_len: usize) -> usize
-    requires { name_len <= 1048576 && val_len <= 1048576 }
-    ensures { result == name_len + val_len + 32 }
-    ensures { result >= 32 }
+    requires { name_len ≤ 1048576 × val_len ≤ 1048576 }
+    ensures { result ≡ name_len + val_len + 32 }
+    ensures { 32 ≤ result }
 {
     name_len + val_len + 32
 }
@@ -73,8 +73,9 @@ pub fn dynamic_entry_size(name_len: usize, val_len: usize) -> usize
 /// relative offset, returning `None` if evicted or not yet inserted.
 #[total]
 pub fn qpack_abs_to_rel(abs_idx: u64, dropped: u64, count: u64) -> Option<u64>
-    ensures { (abs_idx < dropped) ==> result == None }
-    ensures { (abs_idx >= dropped + count) ==> result == None }
+    ensures { abs_idx < dropped → result ≡ None }
+    ensures { dropped + count ≤ abs_idx → result ≡ None }
+    ensures { dropped ≤ abs_idx → abs_idx < dropped + count → result ≡ Some (abs_idx - dropped) }
 {
     if abs_idx < dropped {
         None
@@ -92,8 +93,8 @@ pub fn qpack_abs_to_rel(abs_idx: u64, dropped: u64, count: u64) -> Option<u64>
 /// an entry with `ref_count > 0` cannot be evicted.
 #[total]
 pub fn qpack_entry_evictable(ref_count: u32) -> bool
-    ensures { (ref_count > 0) ==> !result }
-    ensures { (ref_count == 0) ==> result }
+    ensures { ref_count > 0 → result ≡ false }
+    ensures { ref_count ≡ 0 → result ≡ true }
 {
     ref_count == 0
 }

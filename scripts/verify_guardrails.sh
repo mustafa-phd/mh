@@ -5,12 +5,14 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
 RUN_FEATURE_MATRIX=0
+REQUIRE_ANTT=0
+REQUIRE_RATTLE=0
 
 usage() {
     cat <<'EOF'
-Usage: scripts/verify_guardrails.sh [--feature-matrix]
+Usage: scripts/verify_guardrails.sh [options]
 
-Runs automated static guardrails across the marbhttp workspace:
+Runs automated static guardrails and formal verification checks across the marbhttp workspace:
   1. Zero forbidden attributes (#[allow(...)], #![allow(...)], #[ignore], #[rustfmt::skip])
      across marbhttp-* and bench.
   2. Zero inline #[cfg(*test*)] blocks in marbhttp-*/src/.
@@ -18,14 +20,28 @@ Runs automated static guardrails across the marbhttp workspace:
      - Zero `.unwrap()`, `todo!(`, or `unimplemented!(` anywhere in library src/ (outside comments).
      - Zero `.expect(`, `panic!(`, or `unreachable!(` in hot parser/decoder/encoder paths, and
        zero new unapproved occurrences in any library src/ file.
-  4. Proof-shortcut sweep across `.antt`, `.rt`, `BUILD.bazel`/`MODULE.bazel`/`*.bzl`,
+  4. Proof-shortcut & hole sweep across `.antt`, `.rt`, `BUILD.bazel`/`MODULE.bazel`/`*.bzl`,
      `antt-project.json`, and `verification/**/*.sh`:
-     - Zero `unproved`, `proved = False`, `--unproved`, or `axiom` (`"axioms"`).
+     - Zero `unproved`, `proved = False`, `--unproved`, `sorry`, `admit`, `axiom` (`"axioms"`),
+       or open AnTT holes (`?name` / `?`).
+  5. Staged Rattle crate wiring & AnTT contract syntax sweep:
+     - Every `.rt` crate under `verification/rattle/` must have a `BUILD.bazel` with
+       `rattle_library(` and a `proofs/Lib.antt` file, and be wired in `verification/rattle/BUILD.bazel`.
+     - Zero Rust-only operators (`==>`, `==`, `!=`, `<=`, `>=`) inside `.rt` `requires`/`ensures` clauses.
+  6. Formal toolchain verification:
+     - Automatically runs `antt check --no-cache verification/antt/src` whenever `antt` is
+       configured (`ANTT_BIN`, PATH, or `~/.local/bin/antt`) or `--verify-antt` is passed.
+     - Automatically runs Rattle Bazel verification whenever `MH_RATTLE_DIR` is set or
+       `--verify-rattle` is passed. Never silently exits 0 on a missing/broken toolchain.
 
 Options:
   --feature-matrix  Also run `--no-default-features`, `--no-default-features --features alloc`
                     (HTTP/1.x + H3), and `--all-features` (HTTP/1.x + H2, plus H3
                     `--features std,quinn-proto`) debug tests.
+  --verify-antt     Require `antt` and fail non-zero if unavailable or if any proof fails.
+  --verify-rattle   Require Bazel + pre-built Rattle (`MH_RATTLE_DIR`) and fail non-zero if
+                    unavailable or if `bazel build //...` fails.
+  --require-formal  Implies both `--verify-antt` and `--verify-rattle`.
   -h, --help        Show this help message and exit.
 EOF
 }
@@ -34,6 +50,19 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --feature-matrix)
             RUN_FEATURE_MATRIX=1
+            shift
+            ;;
+        --verify-antt)
+            REQUIRE_ANTT=1
+            shift
+            ;;
+        --verify-rattle)
+            REQUIRE_RATTLE=1
+            shift
+            ;;
+        --require-formal)
+            REQUIRE_ANTT=1
+            REQUIRE_RATTLE=1
             shift
             ;;
         -h|--help)
@@ -57,8 +86,11 @@ forbidden_attr_re = re.compile(r'#!?\[(allow\(|ignore(\]| |=|\()|rustfmt::skip\]
 inline_cfg_test_re = re.compile(r'#!?\[cfg\(.*test')
 always_banned_panic_re = re.compile(r'\.unwrap\s*\(|\b(?:todo|unimplemented)!\s*[(\[{]')
 cold_only_panic_re = re.compile(r'\.expect\s*\(|\b(?:panic|unreachable)!\s*[(\[{]')
-proof_shortcut_re = re.compile(r'--unproved\b|\bunproved\b|\bproved\s*=\s*False\b|\baxiom\b')
+proof_shortcut_re = re.compile(r'--unproved\b|\bunproved\b|\bproved\s*=\s*False\b|\baxiom\b|\bsorry\b|\badmit\b')
 antt_project_axioms_re = re.compile(r'"axioms"\s*:')
+antt_hole_re = re.compile(r'(?<![A-Za-z0-9_])(\?[A-Za-z0-9_]*)(?![A-Za-z0-9_])')
+rt_clause_re = re.compile(r'\b(?:requires|ensures)(?:\s+[A-Za-z0-9_]+)?\s*\{([^}]*)\}')
+rt_bad_clause_op_re = re.compile(r'==>|==|!=|<=|>=')
 
 # Audited cold/infallible sites in marbhttp-*/src/ (NOT hot parser paths).
 # Any new `.expect(`, `panic!(`, or `unreachable!(` outside these files fails loudly.
@@ -107,6 +139,7 @@ errors = []
 files_scanned = 0
 lib_src_scanned = 0
 verification_files_scanned = 0
+rattle_crates_checked = 0
 
 def walk_rs(base_dir):
     for root, dirs, files in os.walk(base_dir):
@@ -150,7 +183,7 @@ for r in roots:
                     elif rel not in audited_cold_panic_files:
                         errors.append(f"unaudited-panic-op: {rel}:{lineno}: {line.strip()}")
 
-# 4. Formal verification proof-shortcut sweep across .antt, .rt, Bazel files, antt-project.json, and verification/ scripts
+# 4. Formal verification proof-shortcut & hole sweep across .antt, .rt, Bazel files, antt-project.json, and verification/ scripts
 bazel_names = {"BUILD", "BUILD.bazel", "MODULE.bazel"}
 skip_dirs = {".git", "target", "third_party"}
 for root, dirs, files in os.walk("."):
@@ -170,12 +203,60 @@ for root, dirs, files in os.walk("."):
         if not (is_formal_src or is_antt_cfg or is_verif_script):
             continue
         verification_files_scanned += 1
-        with open(os.path.join(root, fn), "r", encoding="utf-8") as fh:
-            for lineno, line in enumerate(fh, 1):
-                if proof_shortcut_re.search(line):
-                    errors.append(f"proof-shortcut: {rel}:{lineno}: {line.strip()}")
-                elif is_antt_cfg and antt_project_axioms_re.search(line):
-                    errors.append(f"proof-shortcut-axioms-config: {rel}:{lineno}: {line.strip()}")
+        full_path = os.path.join(root, fn)
+        with open(full_path, "r", encoding="utf-8") as fh:
+            text = fh.read()
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if proof_shortcut_re.search(line):
+                errors.append(f"proof-shortcut: {rel}:{lineno}: {line.strip()}")
+            elif is_antt_cfg and antt_project_axioms_re.search(line):
+                errors.append(f"proof-shortcut-axioms-config: {rel}:{lineno}: {line.strip()}")
+            if fn.endswith(".antt"):
+                code_only = line.split("--", 1)[0]
+                if antt_hole_re.search(code_only):
+                    errors.append(f"antt-open-hole: {rel}:{lineno}: {line.strip()}")
+        if fn.endswith(".rt"):
+            for m in rt_clause_re.finditer(text):
+                clause_body = m.group(1)
+                bad = rt_bad_clause_op_re.search(clause_body)
+                if bad:
+                    lineno = text.count("\n", 0, m.start()) + 1
+                    errors.append(
+                        f"rattle-invalid-contract-syntax: {rel}:{lineno}: "
+                        f"found Rust operator `{bad.group(0)}` in AnTT clause `{m.group(0).strip()}`"
+                    )
+
+# 5. Staged Rattle crate Bazel & proofs/Lib.antt wiring sweep
+rattle_root = "verification/rattle"
+if os.path.isdir(rattle_root):
+    root_build_path = os.path.join(rattle_root, "BUILD.bazel")
+    root_build_text = ""
+    if os.path.isfile(root_build_path):
+        with open(root_build_path, "r", encoding="utf-8") as fh:
+            root_build_text = fh.read()
+    else:
+        errors.append("rattle-missing-root-build: verification/rattle/BUILD.bazel not found")
+    for entry in sorted(os.listdir(rattle_root)):
+        crate_dir = os.path.join(rattle_root, entry)
+        lib_rt = os.path.join(crate_dir, "src", "lib.rt")
+        if not (os.path.isdir(crate_dir) and os.path.isfile(lib_rt)):
+            continue
+        rattle_crates_checked += 1
+        crate_build = os.path.join(crate_dir, "BUILD.bazel")
+        proofs_lib = os.path.join(crate_dir, "proofs", "Lib.antt")
+        if not os.path.isfile(crate_build):
+            errors.append(f"rattle-missing-crate-build: {crate_build}")
+        else:
+            with open(crate_build, "r", encoding="utf-8") as fh:
+                btext = fh.read()
+            if "rattle_library(" not in btext:
+                errors.append(f"rattle-missing-library-rule: {crate_build} does not declare rattle_library(...)")
+        if not os.path.isfile(proofs_lib):
+            errors.append(f"rattle-missing-proofs-lib: {proofs_lib}")
+        if f"//{entry}:{entry}" not in root_build_text:
+            errors.append(
+                f"rattle-unwired-crate: verification/rattle/BUILD.bazel does not reference //{entry}:{entry}"
+            )
 
 if errors:
     sys.stderr.write(f"[guardrails] FAILED: {len(errors)} violation(s) found:\n")
@@ -185,10 +266,85 @@ if errors:
 
 print(
     f"[guardrails] OK: {files_scanned} Rust files scanned ({lib_src_scanned} library src files), "
-    f"{verification_files_scanned} verification files scanned; "
-    f"0 forbidden attributes, 0 inline #[cfg(test)], 0 hot-path/unaudited panic ops, 0 proof shortcuts."
+    f"{verification_files_scanned} verification files scanned ({rattle_crates_checked} Rattle crates wired); "
+    f"0 forbidden attributes, 0 inline #[cfg(test)], 0 hot-path/unaudited panic ops, "
+    f"0 proof shortcuts/holes, 0 invalid Rattle contracts."
 )
 PY
+
+resolve_antt_bin() {
+    if [ -n "${ANTT_BIN:-}" ]; then
+        if [ -x "$ANTT_BIN" ]; then
+            printf '%s\n' "$ANTT_BIN"
+            return 0
+        fi
+        printf '[guardrails] ERROR: ANTT_BIN=%s is not executable\n' "$ANTT_BIN" >&2
+        return 2
+    fi
+    if command -v antt >/dev/null 2>&1; then
+        command -v antt
+        return 0
+    fi
+    local local_bin="${ANTT_INSTALL_DIR:-${HOME}/.local/bin}/antt"
+    if [ -x "$local_bin" ]; then
+        printf '%s\n' "$local_bin"
+        return 0
+    fi
+    return 1
+}
+
+resolve_rattle_module_dir() {
+    local candidate="$1"
+    if [ -x "${candidate}/build/rattle" ] && [ -f "${candidate}/MODULE.bazel" ]; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    if [ -x "${candidate}/rattle/build/rattle" ] && [ -f "${candidate}/rattle/MODULE.bazel" ]; then
+        printf '%s\n' "${candidate}/rattle"
+        return 0
+    fi
+    return 1
+}
+
+# 6a. Stage 1 AnTT proof verification (run whenever configured/available, or mandatory with --verify-antt)
+if [ -d verification/antt/src ]; then
+    ANTT_FOUND=""
+    ANTT_RC=0
+    ANTT_FOUND="$(resolve_antt_bin)" || ANTT_RC=$?
+    if [ "$ANTT_RC" -eq 2 ]; then
+        exit 1
+    elif [ "$ANTT_RC" -eq 0 ] && [ -n "$ANTT_FOUND" ]; then
+        printf '[guardrails] Running Stage 1 AnTT check (%s check --no-cache verification/antt/src)...\n' "$ANTT_FOUND"
+        "$ANTT_FOUND" check --no-cache verification/antt/src
+        printf '[guardrails] OK: Stage 1 AnTT proofs verified with 0 errors and 0 open goals.\n'
+    elif [ "$REQUIRE_ANTT" -eq 1 ]; then
+        printf '[guardrails] ERROR: --verify-antt requested but `antt` not found on PATH or %s/antt (run bash verification/antt/setup_antt.sh)\n' \
+            "${ANTT_INSTALL_DIR:-${HOME}/.local/bin}" >&2
+        exit 1
+    fi
+fi
+
+# 6b. Stage 2 Rattle Bazel verification (run whenever MH_RATTLE_DIR is set or --verify-rattle is passed)
+if [ "$REQUIRE_RATTLE" -eq 1 ] || [ -n "${MH_RATTLE_DIR:-}" ]; then
+    RATTLE_CANDIDATE="${MH_RATTLE_DIR:-${MH_RATTLE_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME}/.cache}/mh-rattle}}"
+    BAZEL_BIN=""
+    if command -v bazelisk >/dev/null 2>&1; then
+        BAZEL_BIN="$(command -v bazelisk)"
+    elif command -v bazel >/dev/null 2>&1; then
+        BAZEL_BIN="$(command -v bazel)"
+    else
+        printf '[guardrails] ERROR: Rattle verification requires bazelisk or bazel on PATH.\n' >&2
+        exit 1
+    fi
+    RATTLE_MOD_DIR=""
+    if ! RATTLE_MOD_DIR="$(resolve_rattle_module_dir "$RATTLE_CANDIDATE")"; then
+        printf '[guardrails] ERROR: pre-built Rattle compiler not found under %s (expected build/rattle + MODULE.bazel).\n' "$RATTLE_CANDIDATE" >&2
+        exit 1
+    fi
+    printf '[guardrails] Running Stage 2 Rattle Bazel build (%s build --override_module=rattle=%s //...)...\n' "$BAZEL_BIN" "$RATTLE_MOD_DIR"
+    (cd verification/rattle && "$BAZEL_BIN" build --override_module=rattle="$RATTLE_MOD_DIR" //...)
+    printf '[guardrails] OK: Stage 2 Rattle Bazel verification passed.\n'
+fi
 
 if [ "$RUN_FEATURE_MATRIX" -eq 1 ]; then
     printf '[guardrails] Running feature matrix (--no-default-features, --alloc, --all-features)...\n'

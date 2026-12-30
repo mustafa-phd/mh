@@ -1,0 +1,372 @@
+-- RFC 9113 HTTP/2 Stream State Machine, Flow-Control Window Arithmetic,
+-- Rapid Reset Flood-Guard Bounds, Intrusive Queue Invariants, and `h2c` Upgrade Validation
+--
+-- Stage 1 formal model only (does not by itself claim Rust or Rattle code parity;
+-- Stage 2 compiles and verifies the corresponding .rt crate under verification/rattle/http2_contracts/).
+--
+-- Rust module mapping:
+--   - marbhttp-h2/src/conn/mod.rs:
+--       * StreamState, add_window_i32, BoundedIdSet (local/peer reset grace window)
+--   - marbhttp-h2/src/lifecycle.rs:
+--       * validate_window_inc, clamp_stream_window_target, compute_bdp_target
+--   - marbhttp-h2/src/conn/inbound.rs & outbound.rs:
+--       * RFC 9113 §5.1 stream state transitions & CVE-2023-44487 rapid-reset flood guard
+--   - marbhttp-h2/src/sched.rs:
+--       * StreamQueues intrusive linked-list membership & length conservation
+--   - marbhttp-h2/src/h2c.rs:
+--       * detect_cleartext_protocol, decode_http2_settings_into, precheck_h2c_upgrade
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+
+infix 4 ◌≡◌
+abbrev pub ◌≡◌ {ℓ} : {A : Type ℓ} → A → A → Type ℓ
+◌≡◌ {A = A} a b = (i : 𝕀) → A [ i = 0 ↦ a | i = 1 ↦ b ]
+
+abbrev pub refl {ℓ} : {A : Type ℓ} {a : A} → a ≡ a
+refl {a = a} = λ _. a
+
+pub data Bool : Type 0 where
+  false true : Bool
+
+abbrev pub not : Bool → Bool
+not true = false
+not false = true
+
+infixl 35 ◌&&◌
+abbrev pub ◌&&◌ : Bool → Bool → Bool
+true && b = b
+false && b = false
+
+infixl 30 ◌||◌
+abbrev pub ◌||◌ : Bool → Bool → Bool
+true || b = true
+false || b = b
+
+abbrev pub cond {ℓ} : {A : Type ℓ} → Bool → A → A → A
+cond true x y = x
+cond false x y = y
+
+pub data Option (A : Type 0) : Type 0 where
+  none : Option A
+  some : A → Option A
+
+-- ---------------------------------------------------------------------------
+-- 1. RFC 9113 §5.1 Stream State Machine
+-- ---------------------------------------------------------------------------
+
+pub data H2StreamState : Type 0 where
+  stIdle : H2StreamState
+  stReservedLocal : H2StreamState
+  stReservedRemote : H2StreamState
+  stOpen : H2StreamState
+  stHalfClosedLocal : H2StreamState
+  stHalfClosedRemote : H2StreamState
+  stClosed : H2StreamState
+
+pub data H2StreamEvent : Type 0 where
+  evSendHeaders : H2StreamEvent
+  evRecvHeaders : H2StreamEvent
+  evSendEndStream : H2StreamEvent
+  evRecvEndStream : H2StreamEvent
+  evSendData : H2StreamEvent
+  evRecvData : H2StreamEvent
+  evSendPushPromise : H2StreamEvent
+  evRecvPushPromise : H2StreamEvent
+  evSendRst : H2StreamEvent
+  evRecvRst : H2StreamEvent
+
+pub data H2TransitionErr : Type 0 where
+  errProtocol : H2TransitionErr
+  errStreamClosed : H2TransitionErr
+
+pub data H2TransitionRes : Type 0 where
+  trOk : H2StreamState → H2TransitionRes
+  trErr : H2TransitionErr → H2TransitionRes
+
+abbrev pub h2_stream_step : H2StreamState → H2StreamEvent → H2TransitionRes
+h2_stream_step stClosed _ = trErr errStreamClosed
+h2_stream_step stIdle ev = elim ev [
+    evSendHeaders ↦ trOk stOpen
+  | evRecvHeaders ↦ trOk stOpen
+  | evSendPushPromise ↦ trOk stReservedLocal
+  | evRecvPushPromise ↦ trOk stReservedRemote
+  | evSendEndStream ↦ trErr errProtocol
+  | evRecvEndStream ↦ trErr errProtocol
+  | evSendData ↦ trErr errProtocol
+  | evRecvData ↦ trErr errProtocol
+  | evSendRst ↦ trErr errProtocol
+  | evRecvRst ↦ trErr errProtocol
+  ]
+h2_stream_step stReservedLocal ev = elim ev [
+    evSendHeaders ↦ trOk stHalfClosedRemote
+  | evSendRst ↦ trOk stClosed
+  | evRecvRst ↦ trOk stClosed
+  | evRecvHeaders ↦ trErr errProtocol
+  | evSendEndStream ↦ trErr errProtocol
+  | evRecvEndStream ↦ trErr errProtocol
+  | evSendData ↦ trErr errProtocol
+  | evRecvData ↦ trErr errProtocol
+  | evSendPushPromise ↦ trErr errProtocol
+  | evRecvPushPromise ↦ trErr errProtocol
+  ]
+h2_stream_step stReservedRemote ev = elim ev [
+    evRecvHeaders ↦ trOk stHalfClosedLocal
+  | evSendRst ↦ trOk stClosed
+  | evRecvRst ↦ trOk stClosed
+  | evSendHeaders ↦ trErr errProtocol
+  | evSendEndStream ↦ trErr errProtocol
+  | evRecvEndStream ↦ trErr errProtocol
+  | evSendData ↦ trErr errProtocol
+  | evRecvData ↦ trErr errProtocol
+  | evSendPushPromise ↦ trErr errProtocol
+  | evRecvPushPromise ↦ trErr errProtocol
+  ]
+h2_stream_step stOpen ev = elim ev [
+    evSendHeaders ↦ trOk stOpen
+  | evRecvHeaders ↦ trOk stOpen
+  | evSendData ↦ trOk stOpen
+  | evRecvData ↦ trOk stOpen
+  | evSendEndStream ↦ trOk stHalfClosedLocal
+  | evRecvEndStream ↦ trOk stHalfClosedRemote
+  | evSendRst ↦ trOk stClosed
+  | evRecvRst ↦ trOk stClosed
+  | evSendPushPromise ↦ trOk stOpen
+  | evRecvPushPromise ↦ trOk stOpen
+  ]
+h2_stream_step stHalfClosedLocal ev = elim ev [
+    evRecvHeaders ↦ trOk stHalfClosedLocal
+  | evRecvData ↦ trOk stHalfClosedLocal
+  | evRecvEndStream ↦ trOk stClosed
+  | evSendRst ↦ trOk stClosed
+  | evRecvRst ↦ trOk stClosed
+  | evSendHeaders ↦ trErr errStreamClosed
+  | evSendData ↦ trErr errStreamClosed
+  | evSendEndStream ↦ trErr errStreamClosed
+  | evSendPushPromise ↦ trErr errStreamClosed
+  | evRecvPushPromise ↦ trErr errProtocol
+  ]
+h2_stream_step stHalfClosedRemote ev = elim ev [
+    evSendHeaders ↦ trOk stHalfClosedRemote
+  | evSendData ↦ trOk stHalfClosedRemote
+  | evSendEndStream ↦ trOk stClosed
+  | evSendRst ↦ trOk stClosed
+  | evRecvRst ↦ trOk stClosed
+  | evRecvHeaders ↦ trErr errStreamClosed
+  | evRecvData ↦ trErr errStreamClosed
+  | evRecvEndStream ↦ trErr errStreamClosed
+  | evSendPushPromise ↦ trOk stHalfClosedRemote
+  | evRecvPushPromise ↦ trErr errStreamClosed
+  ]
+
+-- Theorem 1 (RFC 9113 §5.1): Closed state rejects all subsequent stream events.
+pub closed_is_absorbing :
+    (ev : H2StreamEvent) → h2_stream_step stClosed ev ≡ trErr errStreamClosed
+closed_is_absorbing ev = refl
+
+-- Theorem 2 (RFC 9113 §5.1): Receiving DATA or RST_STREAM on an Idle stream is a protocol error.
+pub idle_rejects_data_and_rst :
+    (h2_stream_step stIdle evRecvData ≡ trErr errProtocol)
+    × (h2_stream_step stIdle evRecvRst ≡ trErr errProtocol)
+idle_rejects_data_and_rst = (refl, refl)
+
+-- Theorem 3 (RFC 9113 §5.1): HalfClosedRemote rejects inbound DATA and END_STREAM with StreamClosed.
+pub half_closed_remote_rejects_inbound :
+    (h2_stream_step stHalfClosedRemote evRecvData ≡ trErr errStreamClosed)
+    × (h2_stream_step stHalfClosedRemote evRecvEndStream ≡ trErr errStreamClosed)
+half_closed_remote_rejects_inbound = (refl, refl)
+
+-- Theorem 4 (RFC 9113 §5.1): HalfClosedLocal rejects outbound DATA and END_STREAM with StreamClosed.
+pub half_closed_local_rejects_outbound :
+    (h2_stream_step stHalfClosedLocal evSendData ≡ trErr errStreamClosed)
+    × (h2_stream_step stHalfClosedLocal evSendEndStream ≡ trErr errStreamClosed)
+half_closed_local_rejects_outbound = (refl, refl)
+
+-- Theorem 5 (RFC 9113 §5.1): RST_STREAM closes every non-Idle, non-Closed stream immediately.
+pub rst_closes_active_stream :
+    (st : H2StreamState)
+    → (st ≡ stIdle → ⊥)
+    → (st ≡ stClosed → ⊥)
+    → h2_stream_step st evRecvRst ≡ trOk stClosed
+rst_closes_active_stream stIdle h _ = absurd (h refl)
+rst_closes_active_stream stReservedLocal _ _ = refl
+rst_closes_active_stream stReservedRemote _ _ = refl
+rst_closes_active_stream stOpen _ _ = refl
+rst_closes_active_stream stHalfClosedLocal _ _ = refl
+rst_closes_active_stream stHalfClosedRemote _ _ = refl
+rst_closes_active_stream stClosed _ h = absurd (h refl)
+
+-- Theorem 6 (RFC 9113 §5.1): Normal request/response lifecycle Idle -> Open -> HalfClosedRemote -> Closed.
+pub request_response_lifecycle :
+    (h2_stream_step stIdle evRecvHeaders ≡ trOk stOpen)
+    × (h2_stream_step stOpen evRecvEndStream ≡ trOk stHalfClosedRemote)
+    × (h2_stream_step stHalfClosedRemote evSendEndStream ≡ trOk stClosed)
+request_response_lifecycle = (refl, refl, refl)
+
+-- ---------------------------------------------------------------------------
+-- 2. RFC 9113 §6.9 Flow-Control Window Arithmetic (No Overflow / Underflow)
+-- ---------------------------------------------------------------------------
+
+-- RFC 9113 §6.9.1: Maximum flow-control window is 2^31 - 1 = 2147483647.
+abbrev pub MAX_WINDOW_SIZE : ℕ
+MAX_WINDOW_SIZE = 2147483647
+
+abbrev pub DEFAULT_INITIAL_WINDOW_SIZE : ℕ
+DEFAULT_INITIAL_WINDOW_SIZE = 65535
+
+-- Theorem 7 (marbhttp-h2/src/lifecycle.rs::validate_window_inc):
+-- Accepting a non-zero WINDOW_UPDATE increment `1 <= inc <= MAX_WINDOW_SIZE` when
+-- `cur + inc <= MAX_WINDOW_SIZE` strictly increases the window and stays within `i32::MAX`.
+pub window_update_no_overflow :
+    (cur inc : ℕ)
+    → 1 ≤ inc
+    → inc ≤ MAX_WINDOW_SIZE
+    → cur + inc ≤ MAX_WINDOW_SIZE
+    → (cur < cur + inc) × (cur + inc ≤ MAX_WINDOW_SIZE)
+window_update_no_overflow cur inc hpos hinc hsum = (omega, hsum)
+
+-- Theorem 8 (RFC 9113 §6.9.1):
+-- A flow-control window increment of 0 is invalid (strictly fails `1 <= inc`).
+pub window_update_zero_invalid : (inc : ℕ) → inc ≡ 0 → (1 ≤ inc → ⊥)
+window_update_zero_invalid inc hz hpos = absurd omega
+
+-- Theorem 9 (marbhttp-h2/src/conn/mod.rs::add_window_i32):
+-- Consuming `payload_len <= cur` bytes from a non-negative window `cur <= MAX_WINDOW_SIZE`
+-- never underflows and preserves `cur - payload_len <= MAX_WINDOW_SIZE`.
+pub window_consume_no_underflow :
+    (cur payload_len : ℕ)
+    → cur ≤ MAX_WINDOW_SIZE
+    → payload_len ≤ cur
+    → (cur - payload_len ≤ cur) × (cur - payload_len ≤ MAX_WINDOW_SIZE)
+window_consume_no_underflow cur payload_len hmax hle = (omega, omega)
+
+-- Theorem 10 (marbhttp-h2/src/lifecycle.rs::clamp_stream_window_target):
+-- Increasing initial window size by `delta = new_iws - old_iws` when `max_w + delta <= MAX_WINDOW_SIZE`
+-- keeps every stream window `w <= max_w` within `MAX_WINDOW_SIZE`.
+pub settings_iws_increase_safe :
+    (w max_w old_iws new_iws : ℕ)
+    → w ≤ max_w
+    → old_iws ≤ new_iws
+    → max_w + (new_iws - old_iws) ≤ MAX_WINDOW_SIZE
+    → w + (new_iws - old_iws) ≤ MAX_WINDOW_SIZE
+settings_iws_increase_safe w max_w old_iws new_iws hw ho hcap = omega
+
+-- ---------------------------------------------------------------------------
+-- 3. CVE-2023-44487 Rapid Reset Flood-Guard & Bounded Grace-Window ID Set
+-- ---------------------------------------------------------------------------
+
+pub record RapidResetState : Type 0 where
+  resets : ℕ
+  max_resets : ℕ
+  grace_len : ℕ
+  grace_cap : ℕ
+  grace_bounded : grace_len ≤ grace_cap
+
+-- Theorem 11 (marbhttp-h2/src/conn/inbound.rs rapid-reset guard):
+-- Accepting a peer RST_STREAM only when `resets < max_resets` preserves `suc resets <= max_resets`,
+-- and once `resets == max_resets`, any further reset exceeds the threshold.
+pub rapid_reset_budget_preserved :
+    (resets max_resets : ℕ)
+    → resets < max_resets
+    → suc resets ≤ max_resets
+rapid_reset_budget_preserved resets max_resets h = omega
+
+pub rapid_reset_threshold_trips :
+    (resets max_resets : ℕ)
+    → max_resets ≤ resets
+    → max_resets < suc resets
+rapid_reset_threshold_trips resets max_resets h = omega
+
+-- Theorem 12 (marbhttp-h2/src/conn/mod.rs::BoundedIdSet::insert):
+-- Inserting into a bounded grace-window set of capacity `cap > 0` (evicting one entry if full)
+-- always maintains `len <= cap`.
+pub bounded_id_set_preserves_cap :
+    (len cap : ℕ)
+    → 0 < cap
+    → len ≤ cap
+    → (len < cap → suc len ≤ cap) × (len ≡ cap → len ≤ cap)
+bounded_id_set_preserves_cap len cap hpos hle = (λ hlt. omega, λ heq. omega)
+
+-- ---------------------------------------------------------------------------
+-- 4. Intrusive Queue Invariants (`marbhttp-h2/src/sched.rs::StreamQueues`)
+-- ---------------------------------------------------------------------------
+
+pub record QueueNode : Type 0 where
+  linked : Bool
+
+pub record QueueState : Type 0 where
+  len : ℕ
+  cap : ℕ
+  bounded : len ≤ cap
+
+-- Enqueue is idempotent when node is already linked; otherwise increments `len` if `len < cap`.
+abbrev pub queue_push_len : Bool → ℕ → ℕ
+queue_push_len true n = n
+queue_push_len false n = suc n
+
+-- Theorem 13 (marbhttp-h2/src/sched.rs::StreamQueues):
+-- Pushing an already-linked stream node does not duplicate it or change queue length;
+-- pushing an unlinked node when `len < cap` preserves `len <= cap`.
+pub intrusive_queue_push_no_dup :
+    (n : ℕ) → queue_push_len true n ≡ n
+intrusive_queue_push_no_dup n = refl
+
+pub intrusive_queue_push_bounded :
+    (n cap : ℕ) → n < cap → queue_push_len false n ≤ cap
+intrusive_queue_push_bounded n cap h = omega
+
+-- Theorem 14 (marbhttp-h2/src/sched.rs::StreamQueues):
+-- Popping from a non-empty queue (`0 < len <= cap`) strictly decreases `len` and preserves `len <= cap`.
+pub intrusive_queue_pop_decreases :
+    (n cap : ℕ)
+    → 0 < n
+    → n ≤ cap
+    → (n - 1 < n) × (n - 1 ≤ cap)
+intrusive_queue_pop_decreases n cap hpos hle = (omega, omega)
+
+-- ---------------------------------------------------------------------------
+-- 5. Cleartext `h2c` Upgrade Validation (`marbhttp-h2/src/h2c.rs`)
+-- ---------------------------------------------------------------------------
+
+pub data CleartextProto : Type 0 where
+  cpH2cPriorKnowledge : CleartextProto
+  cpHttp1 : CleartextProto
+  cpIncomplete : CleartextProto
+  cpInvalid : CleartextProto
+
+pub data H2cErr : Type 0 where
+  h2cDisabled : H2cErr
+  h2cMalformedSettings : H2cErr
+  h2cTooManySettings : H2cErr
+
+pub data H2cVerdict : Type 0 where
+  h2cOk : H2StreamState → H2cVerdict
+  h2cErr : H2cErr → H2cVerdict
+
+-- Models marbhttp-h2/src/h2c.rs::precheck_h2c_upgrade & decode_h2c_settings_state:
+-- `settings_mod6_zero` models `raw_len % 6 == 0`; `within_max_entries` models `raw_len / 6 <= max_entries`.
+abbrev pub validate_h2c_upgrade : Bool → Bool → Bool → H2cVerdict
+validate_h2c_upgrade false _ _ = h2cErr h2cDisabled
+validate_h2c_upgrade true false _ = h2cErr h2cMalformedSettings
+validate_h2c_upgrade true true false = h2cErr h2cTooManySettings
+validate_h2c_upgrade true true true = h2cOk stHalfClosedRemote
+
+-- Theorem 15 (marbhttp-h2/src/h2c.rs::precheck_h2c_upgrade):
+-- When `allow_h2c_upgrade` is false, upgrade is unconditionally rejected.
+pub h2c_disabled_always_rejected :
+    (m w : Bool) → validate_h2c_upgrade false m w ≡ h2cErr h2cDisabled
+h2c_disabled_always_rejected m w = refl
+
+-- Theorem 16 (marbhttp-h2/src/h2c.rs::decode_http2_settings_into):
+-- Valid HTTP2-Settings raw payload length `len = count * 6` with `count <= max_entries`
+-- satisfies `len % 6 == 0` and `len / 6 == count <= max_entries`.
+pub h2c_settings_frame_alignment :
+    (count max_entries : ℕ)
+    → count ≤ max_entries
+    → ((count * 6) % 6 ≡ 0) × ((count * 6) / 6 ≤ max_entries)
+h2c_settings_frame_alignment count max_entries h = (grind, grind)
+
+-- Theorem 17 (RFC 7540 §3.2 / marbhttp-h2/src/conn/mod.rs::from_h2c_upgrade):
+-- A valid h2c upgrade opens stream 1 directly in `stHalfClosedRemote`.
+pub h2c_upgrade_enters_half_closed_remote :
+    validate_h2c_upgrade true true true ≡ h2cOk stHalfClosedRemote
+h2c_upgrade_enters_half_closed_remote = refl

@@ -61,27 +61,43 @@ if [ -z "$missing_quiche_tools" ]; then
 else
     printf '[pre-push] SKIP: marbhttp-h3 --features tokio-quiche clippy/tests (missing build tools: %s)\n' "$missing_quiche_tools"
 fi
-if command -v antt >/dev/null 2>&1; then
-    if [ -d verification/antt/src ]; then
-        run_step antt check --no-cache verification/antt/src
+run_step bash scripts/verify_guardrails.sh
+if [ -d verification/antt/src ]; then
+    antt_bin=""
+    if [ -n "${ANTT_BIN:-}" ] && [ -x "$ANTT_BIN" ]; then
+        antt_bin="$ANTT_BIN"
+    elif command -v antt >/dev/null 2>&1; then
+        antt_bin="$(command -v antt)"
+    elif [ -x "${ANTT_INSTALL_DIR:-${HOME}/.local/bin}/antt" ]; then
+        antt_bin="${ANTT_INSTALL_DIR:-${HOME}/.local/bin}/antt"
     fi
-else
-    printf '[pre-push] SKIP: antt check verification/antt/src (antt not found on PATH; run bash verification/antt/setup_antt.sh)\n'
-fi
-bazel_bin=""
-if command -v bazelisk >/dev/null 2>&1; then
-    bazel_bin="bazelisk"
-elif command -v bazel >/dev/null 2>&1; then
-    bazel_bin="bazel"
-fi
-if [ -n "$bazel_bin" ] && command -v rattle >/dev/null 2>&1 && [ -n "${MH_RATTLE_DIR:-}" ] && [ -f verification/rattle/MODULE.bazel ]; then
-    if find verification/rattle -name '*.rt' -print -quit 2>/dev/null | grep -q .; then
-        run_step sh -c 'cd verification/rattle && "$1" build --override_module=rattle="$2" //...' _ "$bazel_bin" "$MH_RATTLE_DIR"
+    if [ -n "$antt_bin" ]; then
+        run_step "$antt_bin" check --no-cache verification/antt/src
     else
-        printf '[pre-push] SKIP: Rattle Bazel verification (no .rt targets staged under verification/rattle yet)\n'
+        printf '[pre-push] FAILED: antt not found on PATH or %s/antt (run bash verification/antt/setup_antt.sh)\n' "${ANTT_INSTALL_DIR:-${HOME}/.local/bin}" >&2
+        exit 1
     fi
-else
-    printf '[pre-push] SKIP: Rattle Bazel verification (requires rattle, bazelisk/bazel, and MH_RATTLE_DIR; see verification/rattle/README.md)\n'
+fi
+if [ -f verification/rattle/MODULE.bazel ] && find verification/rattle -name '*.rt' -print -quit 2>/dev/null | grep -q .; then
+    bazel_bin=""
+    if command -v bazelisk >/dev/null 2>&1; then
+        bazel_bin="bazelisk"
+    elif command -v bazel >/dev/null 2>&1; then
+        bazel_bin="bazel"
+    fi
+    rattle_root="${MH_RATTLE_DIR:-${MH_RATTLE_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME}/.cache}/mh-rattle}}"
+    rattle_mod_dir=""
+    if [ -x "${rattle_root}/build/rattle" ] && [ -f "${rattle_root}/MODULE.bazel" ]; then
+        rattle_mod_dir="$rattle_root"
+    elif [ -x "${rattle_root}/rattle/build/rattle" ] && [ -f "${rattle_root}/rattle/MODULE.bazel" ]; then
+        rattle_mod_dir="${rattle_root}/rattle"
+    fi
+    if [ -n "$bazel_bin" ] && [ -n "$rattle_mod_dir" ]; then
+        run_step sh -c 'cd verification/rattle && "$1" build --override_module=rattle="$2" //...' _ "$bazel_bin" "$rattle_mod_dir"
+    else
+        printf '[pre-push] FAILED: Rattle Bazel verification requires bazelisk/bazel and a pre-built Rattle checkout under MH_RATTLE_DIR (see verification/rattle/README.md)\n' >&2
+        exit 1
+    fi
 fi
 run_step sh -n .githooks/pre-commit .githooks/pre-push
 if [ -d bench/competitors_ext ]; then
