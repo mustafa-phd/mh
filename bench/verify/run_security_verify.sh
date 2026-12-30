@@ -548,6 +548,23 @@ else
     record_result "Rust/Formal" "CBMC" "SKIP" "install: apt install cbmc / https://github.com/diffblue/cbmc"
 fi
 
+ANTT_LOCAL_BIN="${ANTT_BIN:-}"
+if [ -z "$ANTT_LOCAL_BIN" ]; then
+    if command -v antt >/dev/null 2>&1; then
+        ANTT_LOCAL_BIN="$(command -v antt)"
+    elif [ -x "${ANTT_INSTALL_DIR:-${HOME}/.local/bin}/antt" ]; then
+        ANTT_LOCAL_BIN="${ANTT_INSTALL_DIR:-${HOME}/.local/bin}/antt"
+    fi
+fi
+if [ -n "$ANTT_LOCAL_BIN" ] && [ -x "$ANTT_LOCAL_BIN" ]; then
+    echo "  [antt] running bash scripts/verify_guardrails.sh --verify-antt"
+    ANTT_BIN="$ANTT_LOCAL_BIN" bash scripts/verify_guardrails.sh --verify-antt
+    record_result "Rust/Formal" "AnTT (Stage 1 proofs)" "PASS" "scripts/verify_guardrails.sh --verify-antt passed (0 errors, 0 open goals)"
+else
+    echo "  [SKIP: run bash verification/antt/setup_antt.sh] AnTT not installed locally."
+    record_result "Rust/Formal" "AnTT (Stage 1 proofs)" "SKIP" "install: bash verification/antt/setup_antt.sh"
+fi
+
 if [ "$SHOW_INVENTORY" -eq 1 ]; then
     detect_external_tool "Rust/Formal" "Verus" "verus cargo-verus" "VERUS_DIR" "https://github.com/verus-lang/verus"
     detect_external_tool "Rust/Formal" "Prusti" "cargo-prusti prusti-rustc" "PRUSTI_DIR" "https://github.com/viperproject/prusti-dev"

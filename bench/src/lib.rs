@@ -1368,7 +1368,7 @@ pub mod diff_oracle {
     const SEED_HTTP1_RESP: &str = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n|HTTP/1.1 204 No Content\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\n\r\n|HTTP/1.0 404 Not Found\r\nServer: mh\r\nConnection: close\r\n\r\n|HTTP/1.1 200 \r\nTransfer-Encoding: chunked\r\nX-Trace: 123\r\n\r\n|HTTP/1.1 100 Continue\r\n\r\n|HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n|HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nContent-Length: 10\r\n\r\n";
     const SEED_CHUNKED: &str = "0\r\n\r\n|5\r\nhello\r\n0\r\n\r\n|4;ext=1\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n|a\r\n0123456789\r\n0\r\nX-Checksum: abc123\r\nX-Sig: def456\r\n\r\n|3\r\nabc\r\n0\r\nContent-Length: 3\r\n\r\n|2\r\nhi\r\n0\r\nX_Under: val\r\n\r\n";
     const SEED_RANGE: &str = "bytes=0-499|bytes=500-999, 1000-1499|bytes=-500|bytes=9500-|bytes=0-0, -1|BYTES=10-20, 30-|bytes=99999-100000|bytes=10-5|items=0-5|bytes 0-499/1234|bytes */1234|\"etag-v1\"|bytes=0-0|bytes=-0|bytes=18446744073709551615-|bytes=18446744073709551616-0|bytes=,|items=0-1|bytes=0-1, 2-3, -4|bytes=0-9, 5-15, 10-20";
-    const SEED_COND: &str = "Wed, 21 Oct 2015 07:28:00 GMT|Sunday, 06-Nov-94 08:49:37 GMT|Sun Nov  6 08:49:37 1994|Thu, 29 Feb 2024 23:59:60 GMT|Thu, 29 Feb 2023 00:00:00 GMT|\"v1\"|W/\"v1\"|\"a\", W/\"b\", \"c\"|*|public, max-age=3600, stale-while-revalidate=60|no-cache, no-store, max-stale=10, must-revalidate, immutable|private=\"Set-Cookie\", s-maxage=120, min-fresh=5|max-age=\"bad\"|a=1; b=\"2\"|sid=abc; Path=/; HttpOnly; Secure; SameSite=Lax|zstd, br;q=0.9, gzip;q=0|multipart/form-data; boundary=\"--b;1\"; charset=utf-8|https://api.example.com:8443|true|86400|GET, POST, OPTIONS|Authorization, X-Custom|for=192.0.2.60;proto=https|203.0.113.195, 70.41.3.18|1.1 vegur, 2.0 edge|Basic dXNlcjpwYXNz|Bearer tok.123-abc|Digest username=\"Mufasa\", realm=\"test\"|u=1, i|\"abc\";k=1|Basic bad\r\nX: 1|attachment; filename=\"a.txt\"|max-age=31536000; includeSubDomains; preload|Bearer realm=\"api\", error=\"invalid_token\"|en-US, en;q=0.9, fr;q=0.5|gzip, br|120|websocket, h2c|dGhlIHNhbXBsZSBub25jZQ==|s3pPLMBiTxaQ9kYGzzhZRbK+xOo=|13|chat, superchat|permessage-deflate; client_max_window_bits=15|same-origin|cross-site|navigate|document|?1|require-corp|nosniff|DENY|strict-origin-when-cross-origin|</next>; rel=\"next\"; title=\"p2\"|X-Request-Id, X-RateLimit-Remaining|session=abc; theme=dark|off|on|none|master-only|\"cache\", \"cookies\"|\"*\"|camera=(), geolocation=(self \"https://a.example\")|__Host-sid=1; Path=/; Secure";
+    const SEED_COND: &str = "Wed, 21 Oct 2015 07:28:00 GMT|Sunday, 06-Nov-94 08:49:37 GMT|Sun Nov  6 08:49:37 1994|Thu, 29 Feb 2024 23:59:60 GMT|Thu, 29 Feb 2023 00:00:00 GMT|\"v1\"|W/\"v1\"|\"a\", W/\"b\", \"c\"|*|public, max-age=3600, stale-while-revalidate=60|no-cache, no-store, max-stale=10, must-revalidate, immutable|private=\"Set-Cookie\", s-maxage=120, min-fresh=5|max-age=\"bad\"|a=1; b=\"2\"|sid=abc; Path=/; HttpOnly; Secure; SameSite=Lax|zstd, br;q=0.9, gzip;q=0|multipart/form-data; boundary=\"--b;1\"; charset=utf-8|https://api.example.com:8443|true|86400|GET, POST, OPTIONS|Authorization, X-Custom|for=192.0.2.60;proto=https|203.0.113.195, 70.41.3.18|1.1 vegur, 2.0 edge|Basic dXNlcjpwYXNz|Bearer tok.123-abc|Digest username=\"Mufasa\", realm=\"test\"|u=1, i|\"abc\";k=1|Basic bad\r\nX: 1|attachment; filename=\"a.txt\"|max-age=31536000; includeSubDomains; preload|Bearer realm=\"api\", error=\"invalid_token\"|en-US, en;q=0.9, fr;q=0.5|gzip, br|120|websocket, h2c|dGhlIHNhbXBsZSBub25jZQ==|s3pPLMBiTxaQ9kYGzzhZRbK+xOo=|13|chat, superchat|permessage-deflate; client_max_window_bits=15|same-origin|cross-site|navigate|document|?1|require-corp|nosniff|DENY|strict-origin-when-cross-origin|</next>; rel=\"next\"; title=\"p2\"|X-Request-Id, X-RateLimit-Remaining|session=abc; theme=dark|off|on|none|master-only|\"cache\", \"cookies\"|\"*\"|camera=(), geolocation=(self \"https://a.example\")|__Host-sid=1; Path=/; Secure|__Host-p=1; Path=/; Secure; SameSite=None; Partitioned|10.0.0.0/8|2001:db8::/32|edge-proxy; error=connection_timeout; next-hop=\"192.0.2.1:443\"";
     const SEED_URI: &str = "/v1/items?a=1&b=2&empty=&flag|/a/b/../c/./d|/%2e%2e/etc/passwd|https://api.example.com:8443/path?k=v|http://[::1]:8080/x|http://evil.com\\@good.com/|example.com:443|[2001:db8::1]:443|127.0.0.1:80|*|../g|//cdn.example.com/a/b|?q=a+b%2Bc#frag";
     const SEED_H2: &[&[u8]] = &[
         b"",
@@ -2901,6 +2901,24 @@ pub mod diff_oracle {
                 dbg_ctx("cors apply preflight", dec.apply_to_headers(&mut hmap))?;
                 ensure!(hmap.get(b"access-control-max-age") == Some(b"600"), "cors apply preflight headers");
             }
+            if let Ok(cidr) = marbhttp_header_secure::IpCidr::parse(input) {
+                match cidr {
+                    marbhttp_header_secure::IpCidr::V4(v4) => ensure!(v4.prefix_len() <= 32 && v4.contains(v4.network()), "Ipv4Cidr invariant"),
+                    marbhttp_header_secure::IpCidr::V6(v6) => ensure!(v6.prefix_len() <= 128 && v6.contains(v6.network()), "Ipv6Cidr invariant"),
+                }
+            }
+            let pna_pol = cors::CorsPolicy::new(cors::CorsAllowedOrigins::Exact(b"https://app.example.com")).with_allow_private_network(true);
+            if let Ok(pna_dec) = pna_pol.evaluate_preflight_with_pna(Some(b"https://app.example.com"), Some(b"GET"), None, Some(input)) {
+                ensure!(pna_dec.vary_origin, "cors pna preflight vary_origin");
+                let mut ph = marbhttp_header_secure::HeaderMap::new();
+                let _ = ph.append(marbhttp_header_secure::KnownHeader::Vary, b"Accept-Encoding, origin");
+                dbg_ctx("cors pna apply", pna_dec.apply_to_headers(&mut ph))?;
+                ensure!(ph.get_all(marbhttp_header_secure::KnownHeader::Vary).count() == 1, "cors pna vary canonical merge");
+            }
+            let mut cjar = marbhttp_header_secure::cookie::CookieJar::with_seed(91);
+            let chips_ctx = marbhttp_header_secure::cookie::CookieRequestContext::CROSS_SITE_SUBRESOURCE.with_partition_key(b"https://top.example");
+            let _ = cjar.store_raw_in_context(input, b"example.com", b"/", true, 1_700_000_000, chips_ctx);
+            ensure!(cjar.len() <= 1, "cookie jar single store bound");
         }
         Ok(())
     }
@@ -3445,6 +3463,20 @@ pub mod diff_oracle {
             let cee_br = dbg_ctx("ContentEncodingEncoder br", ContentEncodingEncoder::from_token(b"br"))?;
             ceq("cee br header", &cee_br.content_encoding_header(), &Some("br"))?;
             chk_codec_rt("ce-enc-br", sample, cee_br, BrotliDecoder::new())?;
+            {
+                use marbhttp_body::digest::{BodyDigestHasher, DigestAlgorithms, Sha256};
+                use marbhttp_body_secure::digest::DigestVerifier;
+                use marbhttp_header_secure::digest::ContentDigest;
+                let mut h = BodyDigestHasher::new(DigestAlgorithms::sha256());
+                h.update(sample);
+                let computed = h.finalize();
+                ceq("sha256 one-shot vs streaming", &computed.sha256(), &Some(&Sha256::digest(sample)))?;
+                let sfv = dbg_ctx("digest sfv", computed.to_sfv_vec())?;
+                let parsed = dbg_ctx("ContentDigest parse", ContentDigest::parse(&sfv))?;
+                let mut ver = dbg_ctx("DigestVerifier", DigestVerifier::from_content_digest(&parsed))?;
+                ver.update(sample);
+                dbg_ctx("DigestVerifier verify", ver.verify())?;
+            }
             let def_then_gz = dbg_ctx("ce stacked enc", CodecBody::<_, _, 512>::new(Full::new(gz_wire.as_slice()), ZlibEncoder::new()).collect().collect())?.body;
             let ce_stack = dbg_ctx("ce stack hdr", ContentEncodingDecoder::from_header_with_max_depth(b"gzip, deflate", 4))?;
             ceq("ContentEncodingDecoder depth", &ce_stack.depth(), &2)?;
@@ -4692,6 +4724,13 @@ pub mod diff_oracle {
             if valid_icmp.is_ok() {
                 ceq("icmp validate matches parse", &parsed_icmp, &valid_icmp)?;
             }
+            if let Ok(entries) = marbhttp_h3::masque::parse_proxy_status(buf) {
+                let mut ps_w = Vec::new();
+                dbg_ctx("proxy_status re-encode", marbhttp_h3::masque::encode_proxy_status(&entries, &mut ps_w))?;
+                let entries2 = dbg_ctx("proxy_status re-parse", marbhttp_h3::masque::parse_proxy_status(&ps_w))?;
+                ceq("proxy_status rt count", &entries.len(), &entries2.len())?;
+            }
+            let _ = marbhttp_h3::check_same_origin(buf, b"https", b"wt.example");
         }
         ensure!(fdrv.buffered_stream_bytes() <= srv_cfg.max_total_buffered_bytes, "H3TransportDriver buffered_stream_bytes exceeded cap");
         Ok(())
@@ -5194,6 +5233,129 @@ pub mod diff_oracle {
                 let assigned = [AssignedAddress { request_id: 1, addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), prefix_len: 32 }];
                 let routes = [IpAddressRange { start: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 0)), end: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 255)), ip_protocol: 17 }];
                 ceq("validate_icmpv4", &dbg_ctx("validate_icmpv4", validate_tunneled_icmp_error(&icmp_pkt, &assigned, &routes))?, &info)?;
+            }
+            {
+                // Wave 90-91 static invariants: RFC 9530 digests, decompression allowlist, zstd dicts,
+                // CookieJar SameSite/CHIPS, CORS PNA/Vary, Forwarded CIDR, Proxy-Status, WebTransport, H2/H3 GOAWAY disposition.
+                use marbhttp_body::{
+                    body::Full,
+                    codec::{AllowedEncodings, ZstdDecoder, ZstdDecoderDictionary, ZstdEncoder, ZstdEncoderDictionary},
+                    digest::{negotiate_want_content_digest, BodyDigestHasher, DigestAlgorithm, DigestAlgorithms, DigestBody, Sha256, Sha512},
+                };
+                use marbhttp_body_secure::{
+                    digest::{constant_time_eq, DigestVerifier, DigestVerifyError, VerifyDigestBody},
+                    SecureDecompressionConfig,
+                };
+                use marbhttp_header_secure::{
+                    cookie::{CookieJar, CookieRequestContext},
+                    cors::{CorsAllowedOrigins, CorsMethod, CorsMethodMask, CorsPolicy, CorsRejectReason},
+                    digest::{ContentDigest, WantContentDigest},
+                    forwarded::{resolve_x_forwarded_for_client_cidrs, Ipv4Cidr, Ipv6Cidr},
+                    HeaderMap, IpCidr, KnownHeader,
+                };
+
+                // 1. RFC 9530 digests + VerifyDigestBody + tamper rejection
+                let msg = b"wave90-rfc9530-digest-payload";
+                let mut hasher = BodyDigestHasher::new(DigestAlgorithms::both());
+                hasher.update(msg);
+                let comp = hasher.finalize();
+                ensure!(comp.sha256() == Some(&Sha256::digest(msg)) && comp.sha512() == Some(&Sha512::digest(msg)) && constant_time_eq(&Sha256::digest(msg), &Sha256::digest(msg)), "RFC 9530 SHA-256/512 mismatch");
+                let want = dbg_ctx("WantContentDigest", WantContentDigest::parse(b"sha-512=3, sha-256=9"))?;
+                ceq("negotiate_want_content_digest", &negotiate_want_content_digest(&want), &Some(DigestAlgorithm::Sha256))?;
+                let dcol = dbg_ctx("DigestBody collect", DigestBody::sha256_content_digest(Full::new(msg.as_slice())).collect().collect())?;
+                cbytes("DigestBody payload", &dcol.body, msg)?;
+                let cd_val = dcol.trailers.iter().find(|(k, _)| k.eq_ignore_ascii_case(b"content-digest")).map(|(_, v)| v.as_slice()).ok_or("missing content-digest trailer")?;
+                let cd_hdr = dbg_ctx("ContentDigest parse", ContentDigest::parse(cd_val))?;
+                let vcol = dbg_ctx("VerifyDigestBody ok", dbg_ctx("VerifyDigestBody new", VerifyDigestBody::from_content_digest(Full::new(msg.as_slice()), &cd_hdr))?.collect().collect())?;
+                cbytes("VerifyDigestBody payload", &vcol.body, msg)?;
+                let mut bad_ver = dbg_ctx("DigestVerifier bad", DigestVerifier::from_content_digest(&cd_hdr))?;
+                bad_ver.update(b"tampered-payload");
+                ceq("DigestVerifier tamper", &bad_ver.verify(), &Err(DigestVerifyError::DigestMismatch))?;
+
+                // 2. Decompression allowlist + max_gzip_header_bytes
+                let only_gz = SecureDecompressionConfig::new().with_allowed_encodings(AllowedEncodings::none().with_gzip(true)).with_max_gzip_header_bytes(64);
+                ensure!(only_gz.allowed_encodings.allows(marbhttp_body::codec::ContentEncoding::Gzip) && !only_gz.allowed_encodings.allows(marbhttp_body::codec::ContentEncoding::Zstd), "AllowedEncodings mask");
+                ensure!(only_gz.decoder_for_encoding(b"zstd").is_err(), "allowlist must reject zstd");
+                let gz_ok = chk_codec_rt("allowlist gz", msg, marbhttp_body::codec::GzipEncoder::new(), marbhttp_body::codec::GzipDecoder::new())?;
+                let gz_dec = dbg_ctx("allowlist gz decoder", only_gz.decoder_for_encoding(b"gzip"))?;
+                let gz_out = dbg_ctx("allowlist gz decode", marbhttp_body::CodecBody::<_, _, 512>::new(Full::new(gz_ok.as_slice()), gz_dec).collect().collect())?.body;
+                cbytes("allowlist gz payload", &gz_out, msg)?;
+
+                // 3. Zstd raw dictionary round-trip
+                let raw_dict = b"wave90-shared-dictionary-prefix-for-http-json-headers-and-fields-0123456789";
+                let enc_dict = dbg_ctx("ZstdEncoderDictionary", ZstdEncoderDictionary::from_raw(raw_dict))?;
+                let dec_dict = dbg_ctx("ZstdDecoderDictionary", ZstdDecoderDictionary::from_raw(raw_dict))?;
+                let dict_payload = b"wave90-shared-dictionary-prefix-for-http-json-headers-and-fields-0123456789!payload";
+                chk_codec_rt("zstd-raw-dict", dict_payload, ZstdEncoder::new().with_dictionary(enc_dict), ZstdDecoder::with_dictionary(dec_dict))?;
+
+                // 4. CookieJar SameSite & CHIPS Partitioned isolation
+                let mut sjar = CookieJar::with_seed(90);
+                let ctx_a = CookieRequestContext::CROSS_SITE_SUBRESOURCE.with_partition_key(b"https://site-a.example");
+                let ctx_b = CookieRequestContext::CROSS_SITE_SUBRESOURCE.with_partition_key(b"https://site-b.example");
+                ensure!(dbg_ctx("jar store strict", sjar.store_raw_in_context(b"st=1; Path=/; Secure; SameSite=Strict", b"api.example", b"/", true, 1_700_000_000, CookieRequestContext::SAME_SITE))?, "jar store strict");
+                ensure!(dbg_ctx("jar store chips", sjar.store_raw_in_context(b"__Host-ch=a; Path=/; Secure; SameSite=None; Partitioned", b"api.example", b"/", true, 1_700_000_000, ctx_a))?, "jar store chips");
+                let (mut hdr_same, mut hdr_a, mut hdr_b) = (Vec::new(), Vec::new(), Vec::new());
+                dbg_ctx("jar same-site", sjar.write_cookie_header_in_context(b"api.example", b"/", true, 1_700_000_001, CookieRequestContext::SAME_SITE, &mut hdr_same))?;
+                dbg_ctx("jar chips a", sjar.write_cookie_header_in_context(b"api.example", b"/", true, 1_700_000_001, ctx_a, &mut hdr_a))?;
+                dbg_ctx("jar chips b", sjar.write_cookie_header_in_context(b"api.example", b"/", true, 1_700_000_001, ctx_b, &mut hdr_b))?;
+                ensure!(hdr_same == b"st=1" && hdr_a == b"__Host-ch=a" && hdr_b.is_empty(), "CookieJar SameSite/CHIPS isolation failed");
+
+                // 5. CORS PNA & canonical Vary merging
+                let mut m = CorsMethodMask::EMPTY;
+                m.insert(CorsMethod::Get);
+                let pna_deny = CorsPolicy::new(CorsAllowedOrigins::Exact(b"https://app.example")).with_methods(m);
+                ceq("cors pna denied", &pna_deny.evaluate_preflight_with_pna(Some(b"https://app.example"), Some(b"GET"), None, Some(b"true")), &Err(CorsRejectReason::PrivateNetworkNotAllowed))?;
+                let pna_allow = pna_deny.with_allow_private_network(true);
+                let pna_dec = dbg_ctx("cors pna allow", pna_allow.evaluate_preflight_with_pna(Some(b"https://app.example"), Some(b"GET"), None, Some(b"true")))?;
+                let mut vh = HeaderMap::new();
+                dbg_ctx("vary seed", vh.append(KnownHeader::Vary, b"Accept-Encoding, origin"))?;
+                dbg_ctx("cors pna apply", pna_dec.apply_to_headers(&mut vh))?;
+                ensure!(vh.get(b"access-control-allow-private-network") == Some(b"true".as_slice()) && vh.get_all(KnownHeader::Vary).count() == 1, "CORS PNA/Vary emission failed");
+
+                // 6. Forwarded CIDR resolution
+                let trusted = [IpCidr::V4(dbg_ctx("cidr v4", Ipv4Cidr::parse(b"10.0.0.0/8"))?), IpCidr::V6(dbg_ctx("cidr v6", Ipv6Cidr::parse(b"2001:db8::/32"))?)];
+                let resolved = resolve_x_forwarded_for_client_cidrs([b"198.51.100.9, 10.1.2.3".as_slice()], &trusted);
+                ceq("forwarded cidr resolve", &resolved, &Ok(Some(b"198.51.100.9".as_slice())))?;
+
+                // 7. RFC 9209 Proxy-Status
+                use marbhttp_h3::masque::{encode_masque_error_response, encode_proxy_status, parse_proxy_status, ProxyErrorType, ProxyStatusEntry};
+                let ps_entry = ProxyStatusEntry::with_token("edge-proxy").with_error(ProxyErrorType::ConnectionTimeout).with_next_hop("192.0.2.1:443");
+                let mut ps_wire = Vec::new();
+                dbg_ctx("encode_proxy_status", encode_proxy_status(core::slice::from_ref(&ps_entry), &mut ps_wire))?;
+                let ps_parsed = dbg_ctx("parse_proxy_status", parse_proxy_status(&ps_wire))?;
+                ceq("proxy_status rt", &(ps_parsed.len(), ps_parsed[0].error, ps_parsed[0].recommended_status_code()), &(1, Some(ProxyErrorType::ConnectionTimeout), 504))?;
+                let mut ps_err_buf = Vec::new();
+                let (st_bytes, _) = dbg_ctx("encode_masque_error_response", encode_masque_error_response(&ps_entry, &mut ps_err_buf))?;
+                cbytes("masque error status", st_bytes, b"504")?;
+
+                // 8. WebTransport OriginPolicy + H3 GOAWAY disposition + H2 GOAWAY disposition
+                use marbhttp_h3::{check_same_origin, GoAwayStreamDisposition, H3Config, H3Connection, H3Error, H3ErrorCode, H3Frame};
+                ensure!(check_same_origin(b"https://wt.example:443", b"https", b"wt.example") && !check_same_origin(b"https://evil.example", b"https", b"wt.example"), "WT check_same_origin");
+                let mut h3g = H3Connection::new_client_established(H3Config::new());
+                let (mut sw, mut gw) = (Vec::new(), Vec::new());
+                dbg_ctx("h3g settings", marbhttp_h3::encode_h3_frame(&H3Frame::Settings { payload: &[] }, &mut sw))?;
+                dbg_ctx("h3g goaway", marbhttp_h3::encode_h3_frame(&H3Frame::GoAway { id: 8 }, &mut gw))?;
+                dbg_ctx("h3g feed settings", h3g.feed_control_frame(&sw))?;
+                ensure!(!h3g.is_peer_draining() && h3g.stream_goaway_disposition(8) == GoAwayStreamDisposition::Active, "h3g pre-goaway");
+                dbg_ctx("h3g feed goaway", h3g.feed_control_frame(&gw))?;
+                ensure!(
+                    h3g.is_peer_draining()
+                        && h3g.stream_goaway_disposition(4) == GoAwayStreamDisposition::MayHaveBeenProcessed
+                        && h3g.stream_goaway_disposition(8) == GoAwayStreamDisposition::GuaranteedUnprocessed
+                        && h3g.is_stream_unprocessed_by_peer(12)
+                        && H3Error::RequestRejected.is_retryable_request_error()
+                        && H3ErrorCode::VersionFallback.requires_version_fallback(),
+                    "H3 GOAWAY disposition invariant"
+                );
+                let (mut h2_srv, mut h2_cli) = h2_establish_pair(H2Config::new(), H2Config::new(), false)?;
+                let mut h2w = Vec::new();
+                let s1 = dbg_ctx("h2g s1", h2_cli.send_request(&get_pseudo_hdrs(b"a.example", b"/1"), true, &mut h2w))?;
+                let s3 = dbg_ctx("h2g s3", h2_cli.send_request(&get_pseudo_hdrs(b"a.example", b"/3"), true, &mut h2w))?;
+                let mut gwire = Vec::new();
+                dbg_ctx("h2g send_goaway", h2_srv.send_goaway(s1, marbhttp_h2::ErrorCode::NoError, b"drain", &mut gwire))?;
+                dbg_ctx("h2g cli feed goaway", h2_cli.feed_frame(&gwire))?;
+                ceq("h2 goaway aborted streams", &h2_cli.take_goaway_aborted_streams(), &vec![s3])?;
+                ensure!(h2_srv.local_goaway_last_stream_id() == Some(s1) && h2_cli.remote_goaway_last_stream_id() == Some(s1), "H2 GOAWAY last_stream_id tracking");
             }
         }
         Ok(())

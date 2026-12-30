@@ -855,7 +855,8 @@ fn check_cache_policy_bounds(s: &[u8], status: u16, age_hdr: u32, now_offset: u1
 
 fn check_browser_sec_and_cookie_jar_bounds(s: &[u8]) {
     use marbhttp_header_secure::browser_sec::{ClearSiteData, HardenedResponseHeaders, OriginAgentCluster, PermissionsPolicy, XDnsPrefetchControl, XPermittedCrossDomainPolicies};
-    use marbhttp_header_secure::cookie::{CookieJar, CookieJarLimits};
+    use marbhttp_header_secure::cookie::{CookieJar, CookieJarLimits, CookieRequestContext};
+    use marbhttp_header_secure::csp::ContentSecurityPolicy;
     if let Ok(oac) = OriginAgentCluster::parse(s) {
         check_sink_rt_eq!(16, oac, |sink| oac.encode(sink), OriginAgentCluster::parse);
     }
@@ -869,9 +870,21 @@ fn check_browser_sec_and_cookie_jar_bounds(s: &[u8]) {
         check_sink_rt_eq!(64, csd, |sink| csd.encode(sink), ClearSiteData::parse);
     }
     if let Ok(pp) = PermissionsPolicy::parse(s) {
-        with_sink::<64, _>(|sink| {
+        with_sink::<80, _>(|sink| {
             if pp.encode(sink).is_ok() {
                 assert!(PermissionsPolicy::parse(sink.as_slice()).is_ok());
+            }
+        });
+    }
+    if let Ok(hsts) = StrictTransportSecurity::decode(s) {
+        let mut hmap = HeaderMap::new();
+        assert!(hmap.typed_insert(&hsts).is_ok());
+        assert_eq!(hmap.typed_try_get::<StrictTransportSecurity>(), Ok(Some(hsts)));
+    }
+    if let Ok(csp) = ContentSecurityPolicy::parse(s) {
+        with_sink::<96, _>(|sink| {
+            if csp.encode(sink).is_ok() {
+                assert!(ContentSecurityPolicy::parse(sink.as_slice()).is_ok());
             }
         });
     }
@@ -880,7 +893,11 @@ fn check_browser_sec_and_cookie_jar_bounds(s: &[u8]) {
     assert_eq!(hm.typed_try_get::<OriginAgentCluster>(), Ok(Some(OriginAgentCluster::Enabled)));
     let limits = CookieJarLimits::default().with_max_cookies(8).with_max_per_domain(4);
     let mut jar = CookieJar::with_seed_and_limits(7, limits);
-    let _ = jar.store_raw(s, b"example.com", b"/", true, 1_700_000_000);
+    if let Ok(stored) = jar.store_raw(s, b"example.com", b"/", true, 1_700_000_000) {
+        assert!(!stored || jar.len() <= 1);
+    }
+    let chips_ctx = CookieRequestContext::CROSS_SITE_SUBRESOURCE.with_partition_key(b"https://top.example");
+    let _ = jar.store_raw_in_context(s, b"example.com", b"/", true, 1_700_000_000, chips_ctx);
     assert!(jar.len() <= 8);
 }
 
@@ -1002,13 +1019,31 @@ pub fn run_smoke_checks() {
     for (s, st) in [(&b"public, max-age=60"[..], 200u16), (b"no-store", 200), (b"s-maxage=30", 404), (b"", 500)] {
         check_cache_policy_bounds(s, st, 5, 10);
     }
-    for s in [&b"?1"[..], b"off", b"none", b"\"cache\", \"cookies\"", b"camera=(), geolocation=(self)", b"sid=abc; Path=/; Secure", b"bad\x00"] {
+    for s in [
+        &b"?1"[..],
+        b"off",
+        b"none",
+        b"\"cache\", \"cookies\"",
+        b"camera=(), geolocation=(self)",
+        b"default-src 'self'; script-src 'none'",
+        b"max-age=31536000; includeSubDomains; preload",
+        b"sid=abc; Path=/; Secure; HttpOnly; SameSite=Strict; Partitioned",
+        b"bad\x00",
+    ] {
         check_browser_sec_and_cookie_jar_bounds(s);
     }
     for s in [&b""[..], b"\x06", b"\x0b\x00\x80hi\x03", b"hello", b"\xff\xff\xff\xff"] {
         check_brotli_decoder_and_gzip_header_bounds(s, 1);
     }
-    [&b""[..], b"\x45\x00\x00\x1c", b"\x60\x00\x00\x00"].into_iter().for_each(check_h3_icmp_error_bounds);
+    let mut valid_icmp = Vec::new();
+    {
+        use core::net::Ipv4Addr;
+        let mut inv = [0x45u8, 0, 0, 28, 0, 1, 0, 0, 1, 17, 0, 0, 192, 0, 2, 1, 198, 51, 100, 7, 0, 53, 0, 53, 0, 8, 0, 0];
+        let csum = marbhttp_h3::ipv4_checksum(&inv[..20]);
+        inv[10..12].copy_from_slice(&csum.to_be_bytes());
+        marbhttp_h3::masque::build_icmpv4_time_exceeded(Ipv4Addr::new(192, 0, 2, 254), &inv, &mut valid_icmp).expect("valid icmpv4");
+    }
+    [&b""[..], b"\x45\x00\x00\x1c", b"\x60\x00\x00\x00", valid_icmp.as_slice()].into_iter().for_each(check_h3_icmp_error_bounds);
     for (cl, te, ver, status, is_resp) in
         [(&b"5"[..], &b"chunked"[..], 1u8, 200u16, false), (b"5", b"chunked", 0, 200, false), (b"5", b"gzip, chunked", 1, 204, true), (b"5", b"chunked", 1, 304, true), (b"0", b"chunked, gzip", 1, 200, true)]
     {
@@ -1049,8 +1084,11 @@ fn check_anti_smuggling_framing_state(cl: &[u8], te: &[u8], host: &[u8], ver: u8
     fr_cl_te.header_pair(b"Content-Length", cl, v);
     fr_cl_te.header_pair(b"Transfer-Encoding", te, v);
     let cl_te_res = fr_cl_te.finish_framing(v, is_resp.then_some(status));
-    if parse_content_length(cl).is_some() && te_chunked(te, false) && v == 1 {
-        assert!(matches!(cl_te_res, Err(SecureError::ContentLengthAndTransferEncoding | SecureError::ContentLengthTooLarge | SecureError::MalformedHost)));
+    if parse_content_length(cl).is_some() && (te_chunked(te, false) || te_chunked(te, true)) && v == 1 {
+        assert!(matches!(
+            cl_te_res,
+            Err(SecureError::ContentLengthAndTransferEncoding | SecureError::ContentLengthTooLarge | SecureError::MalformedHost | SecureError::MalformedTransferEncoding | SecureError::UnexpectedBody)
+        ));
     }
     let mut fr_dup = if is_resp { FramingState::new_response(&cfg) } else { FramingState::new(&cfg) };
     fr_dup.header_pair(b"Content-Length", cl, v);
@@ -1074,7 +1112,18 @@ fn check_te_list_and_obs_fold_rejection(te_val: &[u8], raw_req: &[u8]) {
     }
     assert!(te_chunked(b"gzip, chunked", true) && !te_chunked(b"chunked, gzip", true) && !te_chunked(b"chunked, chunked", true));
     let mut req = Request::default();
-    let _ = parse_request_secure_default(raw_req, &mut req);
+    match parse_request_secure_default(raw_req, &mut req) {
+        Ok(marbhttp_header::span::SecureStatus::Complete(outcome)) => {
+            assert!(outcome.consumed <= raw_req.len() && req.count <= req.headers.len());
+            let head = &raw_req[..outcome.consumed];
+            assert!(!head.windows(3).any(|w| w == b"\r\n " || w == b"\r\n\t"));
+            for i in 0..req.count {
+                assert!(req.header_slice_checked(head, i).is_some());
+            }
+        }
+        Ok(marbhttp_header::span::SecureStatus::Partial) => assert!(req.count <= req.headers.len()),
+        Err(_) => {}
+    }
     let mut fold_req = Request::default();
     assert!(parse_request_secure_default(b"GET / HTTP/1.1\r\nHost: a\r\n obs: x\r\n\r\n", &mut fold_req).is_err());
 }
@@ -1180,14 +1229,53 @@ fn check_huffman_decode_and_roundtrip_bounds(s: &[u8]) {
 }
 
 fn check_adversarial_hpack_qpack_wire_bounds(wire: &[u8], cap: u16) {
+    let max_list = 4096usize;
     let tbl_cap = usize::from(cap) & 511;
     let mut hdec = HpackDecoder::new(tbl_cap);
     let mut hscratch = HeaderBlockScratch::new();
-    let _ = hdec.decode_into(wire, &mut hscratch, 4096);
+    match hdec.decode_into(wire, &mut hscratch, max_list) {
+        Ok(()) => {
+            let mut count = 0usize;
+            let mut total = 0usize;
+            for (k, v) in hscratch.iter() {
+                count += 1;
+                total = total.saturating_add(k.len().saturating_add(v.len()).saturating_add(32));
+            }
+            assert_eq!(count, hscratch.len());
+            assert!(total <= max_list);
+        }
+        Err(_) => {
+            let mut fresh = HpackDecoder::new(tbl_cap);
+            let mut fscratch = HeaderBlockScratch::new();
+            assert!(fresh.decode_into(wire, &mut fscratch, max_list).is_err());
+            let mut empty_scratch = HeaderBlockScratch::new();
+            assert!(HpackDecoder::new(tbl_cap).decode_into(b"", &mut empty_scratch, max_list).is_ok());
+            assert!(empty_scratch.is_empty());
+        }
+    }
     let mut qdec = QpackDecoder::new(tbl_cap, 8);
-    let _ = qdec.feed_encoder_stream(wire);
+    let feed_res = qdec.feed_encoder_stream(wire);
+    match feed_res {
+        Ok(consumed) => assert!(consumed <= wire.len()),
+        Err(_) => assert!(QpackDecoder::new(tbl_cap, 8).feed_encoder_stream(wire).is_err()),
+    }
     let mut qscratch = QpackScratch::new();
-    let _ = qdec.decode_field_section(wire, &mut qscratch, 4096);
+    match qdec.decode_field_section(wire, &mut qscratch, max_list) {
+        Ok(ric) => {
+            let mut count = 0usize;
+            let mut total = 0usize;
+            for (k, v) in qscratch.iter() {
+                count += 1;
+                total = total.saturating_add(k.len().saturating_add(v.len()).saturating_add(32));
+            }
+            assert_eq!(count, qscratch.len());
+            assert!(total <= max_list);
+            if feed_res.is_err() {
+                assert_eq!(ric, 0);
+            }
+        }
+        Err(_) => assert!(!qdec.cancel_stream(0)),
+    }
 }
 
 #[cfg(not(kani))]
@@ -1341,16 +1429,16 @@ pub mod kani_harnesses {
     kani_harness!(kani_content_encoding_encoder_dispatch_bounds, unwind = 14, buf = 10, |s| check_content_encoding_encoder_dispatch_bounds(s));
     kani_harness!(kani_multipart_body_builder_bounds, unwind = 12, buf = 8, |s| check_multipart_body_builder_bounds(s));
     kani_harness!(kani_cache_policy_bounds, unwind = 24, buf = 20, |s| check_cache_policy_bounds(s, kani::any(), kani::any(), kani::any()));
-    kani_harness!(kani_browser_sec_and_cookie_jar_bounds, unwind = 36, buf = 32, |s| check_browser_sec_and_cookie_jar_bounds(s));
+    kani_harness!(kani_browser_sec_and_cookie_jar_bounds, unwind = 68, buf = 64, |s| check_browser_sec_and_cookie_jar_bounds(s));
     kani_harness!(kani_brotli_decoder_and_gzip_header_bounds, unwind = 20, buf = 16, |s| check_brotli_decoder_and_gzip_header_bounds(s, kani::any()));
-    kani_harness!(kani_h3_icmp_error_bounds, unwind = 36, buf = 32, |s| check_h3_icmp_error_bounds(s));
-    kani_harness!(kani_anti_smuggling_framing_state_bounds, unwind = 16, {
-        let ((cl_b, cl_l), (te_b, te_l)) = (any_buf::<8>(), any_buf::<12>());
-        let (hb, hl) = any_buf::<12>();
+    kani_harness!(kani_h3_icmp_error_bounds, unwind = 68, buf = 64, |s| check_h3_icmp_error_bounds(s));
+    kani_harness!(kani_anti_smuggling_framing_state_bounds, unwind = 28, {
+        let ((cl_b, cl_l), (te_b, te_l)) = (any_buf::<24>(), any_buf::<24>());
+        let (hb, hl) = any_buf::<24>();
         check_anti_smuggling_framing_state(&cl_b[..cl_l], &te_b[..te_l], &hb[..hl], kani::any(), kani::any(), kani::any::<u8>() & 1 != 0);
     });
-    kani_harness!(kani_te_list_and_obs_fold_rejection, unwind = 20, {
-        let ((tb, tl), (rb, rl)) = (any_buf::<12>(), any_buf::<16>());
+    kani_harness!(kani_te_list_and_obs_fold_rejection, unwind = 52, {
+        let ((tb, tl), (rb, rl)) = (any_buf::<24>(), any_buf::<48>());
         check_te_list_and_obs_fold_rejection(&tb[..tl], &rb[..rl]);
     });
     kani_harness!(kani_chunk_ext_validation_bounds, unwind = 18, buf = 16, |s| check_chunk_ext_validation_bounds(s, kani::any()));
@@ -1360,7 +1448,7 @@ pub mod kani_harnesses {
         kani::assume((1..=8).contains(&pb));
         check_prefixed_int_11byte_overflow_bounds(s, pb);
     });
-    kani_harness!(kani_huffman_decode_and_roundtrip_bounds, unwind = 16, buf = 8, |s| check_huffman_decode_and_roundtrip_bounds(s));
+    kani_harness!(kani_huffman_decode_and_roundtrip_bounds, unwind = 34, buf = 8, |s| check_huffman_decode_and_roundtrip_bounds(s));
     kani_harness!(kani_adversarial_hpack_qpack_wire_bounds, unwind = 18, buf = 12, |s| check_adversarial_hpack_qpack_wire_bounds(s, kani::any()));
 }
 

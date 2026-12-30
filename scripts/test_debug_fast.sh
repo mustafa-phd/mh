@@ -86,7 +86,22 @@ case "$FEATURE_MODE" in
             cargo build --no-default-features --lib -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --message-format=json >"$H1_JSON"
             cargo build --no-default-features --lib -p marbhttp-h2 -p marbhttp-h3 --message-format=json >"$H23_JSON"
         else
-            cargo test --no-default-features --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --no-run --message-format=json >"$H1_JSON"
+            HDR_JSON="${TMP_DIR}/hdr.json"
+            HDR_SEC_JSON="${TMP_DIR}/hdr_sec.json"
+            BODY_JSON="${TMP_DIR}/body.json"
+            cargo test --no-default-features --lib \
+                --test api_and_perf --test avx2_uri_range_security_parity --test builders \
+                --test cache_policy --test cache_policy_alloc --test content_and_preconditions \
+                --test parsers_uri_resume --test perf_security_opt --test simd_parity --test suite \
+                -p marbhttp-header --no-run --message-format=json >"$HDR_JSON"
+            cargo test --no-default-features --lib \
+                --test browser_sec_and_cors --test compact_framing_validator --test competitor_parity \
+                --test cookie_jar --test cors_forwarded_auth --test csp_and_codecs --test foundations_q01 \
+                --test header_map_and_sfv --test header_map_retain --test hot_paths_and_avx2 \
+                --test parity_codecs --test security_and_unwind_regressions --test shared_primitives --test suite \
+                -p marbhttp-header-secure --no-run --message-format=json >"$HDR_SEC_JSON"
+            cargo test --no-default-features --lib --tests -p marbhttp-body -p marbhttp-body-secure --no-run --message-format=json >"$BODY_JSON"
+            cat "$HDR_JSON" "$HDR_SEC_JSON" "$BODY_JSON" >"$H1_JSON"
             cargo test --no-default-features --lib --tests -p marbhttp-h2 -p marbhttp-h3 --no-run --message-format=json >"$H23_JSON"
         fi
         JSON_SPECS=("h1:${H1_JSON}:marbhttp_header,marbhttp_header_secure,marbhttp_body,marbhttp_body_secure" "h23:${H23_JSON}:marbhttp_h2,marbhttp_h3")
