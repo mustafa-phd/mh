@@ -1600,7 +1600,9 @@ unsafe fn finish_hdr_fast(ptr: *const u8, ls: usize, at: usize, nlen: usize, dst
     if vs >= at {
         return false;
     }
-    // SAFETY: Caller guarantees `ls < at` and `at + 2 <= total`, so `cp + 2 < at` and `at + 2 <= total`.
+    // SAFETY: Caller guarantees `ls < at` and `at + 2 <= total`, and `dst` is valid for writing a `Header`.
+    // Because `vs = cp + 2 < at`, we have `cp + 2 < at < total`, `vs < at`, `at - 1 >= vs > ls`, and `at + 2 <= total`,
+    // so the unaligned 2-byte reads at `cp` and `at` and byte reads at `vs` and `at - 1` are all in bounds.
     unsafe {
         if core::ptr::read_unaligned(ptr.add(cp) as *const u16).to_le() != u16::from_le_bytes(*b": ")
             || *ptr.add(vs) == b' '
@@ -1616,7 +1618,10 @@ unsafe fn finish_hdr_fast(ptr: *const u8, ls: usize, at: usize, nlen: usize, dst
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2", not(feature = "simd-tier-override")))]
 #[inline(always)]
 unsafe fn parse_hdr_tail(ptr: *const u8, total: usize, line_start: usize, at: usize, tc: (__m128i, __m128i, __m128i, __m128i)) -> Option<Header> {
-    // SAFETY: Caller guarantees `total >= 16`, `line_start < at < total`, and AVX2+BMI1.
+    // SAFETY: Caller guarantees AVX2+BMI1, `total >= 16`, and `line_start < at < total`.
+    // `shift = (line_start + 16).saturating_sub(total)` satisfies `shift < 16` and `line_start - shift + 16 <= total`,
+    // so `_mm_loadu_si128(ptr.add(line_start - shift))` is in bounds and `>> shift` shifts by `< 16` bits.
+    // The guard `vs < at` ensures `cp + 2 < at < total`, so `read_unaligned(ptr.add(cp))`, `*ptr.add(vs)`, and `*ptr.add(at - 1)` are in bounds.
     unsafe {
         let (ta, tb, m0f, z) = tc;
         let shift = (line_start + 16).saturating_sub(total);
@@ -1633,7 +1638,11 @@ unsafe fn parse_hdr_tail(ptr: *const u8, total: usize, line_start: usize, at: us
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2", not(feature = "simd-tier-override")))]
 #[inline(never)]
 unsafe fn parse_request_native_med<const N: usize>(b: &[u8], o: &mut crate::span::RequestN<N>, pe: usize, ver: u8) -> Result<usize, Error> {
-    // SAFETY: AVX2+BMI1+BMI2 verified at compile time; `32 <= b.len() <= MAX_TOTAL`; `68 <= b.len() - (pe + 11) <= 96`; `N >= 3`.
+    // SAFETY: AVX2+BMI1+BMI2 verified at compile time; `32 <= total <= MAX_TOTAL`; `68 <= rem0 <= 96`; `N >= 3`.
+    // Therefore `hs + 64 < total`, `total >= 32`, `tail_rem = rem0 - 64` is in `4..=32` (so `32 - tail_rem` is in `0..=28` and `tail_rem - 4` is in `0..=28`).
+    // In the match branch: `7 <= b0 < 62`, `b0 + 4 < b1 < 62`, and `b1 + 18 <= rem0`, which guarantees
+    // `ls1 + 16 < ls2 + 16 = hs + b1 + 18 <= total` for both 16-byte loads, `eol0 + 2 <= total`, `eol2 + 4 == total`,
+    // and `hstart.add(1)` / `hstart.add(2)` are within `o.headers[..N]` since `N >= 3`.
     unsafe {
         let (total, ptr, hs, prev) = (b.len(), b.as_ptr(), pe + 11, o.count.min(N));
         let rem0 = total - hs;
@@ -1682,7 +1691,12 @@ unsafe fn parse_request_native_med<const N: usize>(b: &[u8], o: &mut crate::span
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2", not(feature = "simd-tier-override")))]
 #[inline(never)]
 unsafe fn parse_request_native_long<const N: usize>(b: &[u8], o: &mut crate::span::RequestN<N>, pe: usize, ver: u8) -> Result<usize, Error> {
-    // SAFETY: AVX2+BMI1+BMI2 verified at compile time; `32 <= b.len() <= MAX_TOTAL`; `pe + 11 < b.len()`.
+    // SAFETY: AVX2+BMI1+BMI2 verified at compile time; `32 <= total <= MAX_TOTAL`; `pe + 11 < total`.
+    // In the main loop, `chunk_base + 64 <= safe_end = total - 20` (and `chunk_base + 128 <= safe_end` in the 128B skip loop),
+    // ensuring all 32B loads, `at + 2 <= total`, `line_start + 16 <= total`, and `cp + 4 <= total` (checked explicitly for `nlen >= 16`).
+    // Because `at` is the first CTL byte at or after `line_start`, non-break implies `cp <= at - 3`, so `vs = cp + 2 < at`.
+    // In the tail, `rem = total - chunk_base`: `rem >= 64` loads `[chunk_base..+64]`; `rem <= 32` loads `[total-32..total]` with shift `32 - rem < 32`;
+    // `33..=63` loads `[chunk_base..+32]` and `[total-32..total]` with shift `rem - 32 < 32`. `hcur < hend == hstart + N` is checked before every write.
     unsafe {
         let (total, ptr, hs, prev) = (b.len(), b.as_ptr(), pe + 11, o.count.min(N));
         let hstart = o.headers.as_mut_ptr();
@@ -1813,7 +1827,13 @@ pub(crate) fn parse_request_native_avx2<const N: usize>(b: &[u8], o: &mut crate:
         return parse_request_native_fallback(b, o);
     }
     let ptr = b.as_ptr();
-    // SAFETY: AVX2+BMI1+BMI2 verified at compile time; `32 <= total <= MAX_TOTAL`; all loads bounds-checked.
+    // SAFETY: AVX2+BMI1+BMI2 verified at compile time; `32 <= total <= MAX_TOTAL`.
+    // - Initial 4B (`ptr`) and 8B (`ptr + 4`) reads are within `total >= 32`; the AVX2 path loop guards `q + 32 <= total`.
+    // - `pe + 11 < total` guards the 8B (`pe`) and 4B (`pe + 7`) version/CRLF reads, yielding `rem = total - hs >= 1`.
+    // - `11 <= rem <= 32`: `total - 32` 32B load is in bounds, `32 - rem <= 21`, `rem - 4 <= 28`, `hs + 8 <= total - 3`, and `N >= 1`.
+    // - `33 <= rem <= 64`: `hs + 32 < total`, `total - 32 >= 0`, `1 <= rem - 32 <= 32`; `b0 >= 7 && b0 + 18 <= rem` guarantees
+    //   `ls1 + 16 = hs + b0 + 18 <= total`, `eol0 + 2 <= total`, `eol1 + 4 == total`, and `N >= 2` for `hstart.add(1)`.
+    // - `68 <= rem <= 96 && N >= 3` satisfies all `parse_request_native_med` preconditions.
     unsafe {
         if core::ptr::read_unaligned(ptr as *const u32).to_le() != u32::from_le_bytes(*b"GET ") {
             return parse_request_native_fallback(b, o);
@@ -3084,8 +3104,8 @@ impl HeaderScanner for NeonHeaderScanner {
     #[inline]
     unsafe fn scan_name(buf: &[u8], mut sp: usize) -> SwarNameScan {
         let (total, ptr) = (buf.len(), buf.as_ptr());
-        // SAFETY: `TCHAR_A`/`TCHAR_B` are 16-byte static tables; `sp + 16 <= total == buf.len()`; NEON is enabled.
         if sp + 16 <= total {
+            // SAFETY: `TCHAR_A`/`TCHAR_B` are 16-byte static tables; `sp + 16 <= total == buf.len()`; NEON is enabled.
             unsafe {
                 let (ta, tb, lo, zero) = (vld1q_u8(TCHAR_A.as_ptr()), vld1q_u8(TCHAR_B.as_ptr()), vdupq_n_u8(0x0f), vdupq_n_u8(0));
                 while sp + 16 <= total {
@@ -3102,8 +3122,8 @@ impl HeaderScanner for NeonHeaderScanner {
     #[target_feature(enable = "neon")]
     #[inline]
     unsafe fn scan_value(buf: &[u8], mut sp: usize) -> SwarValueScan {
-        // SAFETY: `sp + 16 <= buf.len()`.
         while sp + 16 <= buf.len() {
+            // SAFETY: `sp + 16 <= buf.len()` and NEON is enabled.
             let dat = unsafe { vld1q_u8(buf.as_ptr().add(sp)) };
             if vmaxvq_u8(vorrq_u8(vandq_u8(vcltq_u8(dat, vdupq_n_u8(32)), vmvnq_u8(vceqq_u8(dat, vdupq_n_u8(9)))), vceqq_u8(dat, vdupq_n_u8(127)))) != 0 {
                 break;
