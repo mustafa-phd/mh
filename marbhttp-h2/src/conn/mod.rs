@@ -45,6 +45,20 @@ doc_enum! {
 impl_default!(H2Role => Self::Server);
 
 /// Declarative RFC 9113 §10.7 outbound padding policy for `DATA`, `HEADERS`, and `PUSH_PROMISE` frames.
+///
+/// ```
+/// use marbhttp_h2::{parse_frame, Frame, H2Config, H2Connection, H2PaddingPolicy};
+///
+/// assert_eq!(H2PaddingPolicy::BlockAlign(255).normalize(), H2PaddingPolicy::BlockAlign(128));
+/// let cfg = H2Config::new().with_outbound_padding(H2PaddingPolicy::Fixed(8));
+/// let mut client = H2Connection::new_client(cfg);
+/// let mut wire = Vec::new();
+/// let sid = client.send_request(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/")], false, &mut wire).unwrap();
+/// wire.clear();
+/// client.send_data(sid, b"hello", true, &mut wire).unwrap();
+/// let (Frame::Data { data, pad_len, .. }, _) = parse_frame(&wire, 16_384).unwrap() else { unreachable!() };
+/// assert_eq!((data, pad_len), (b"hello".as_slice(), 8));
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum H2PaddingPolicy {
     /// Disable outbound frame padding (default; uses the unpadded fast path).

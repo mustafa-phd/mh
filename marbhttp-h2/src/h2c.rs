@@ -122,10 +122,10 @@ fn decode_base64url_no_pad_into_dyn(input: &[u8], out: &mut dyn ByteSink) -> Res
     }
     Ok(dl)
 }
-#[doc = "Decodes unpadded base64url bytes (RFC 4648 §5) into `out`, returning the number of bytes written."]
-#[inline]
-pub fn decode_base64url_no_pad(input: &[u8], out: &mut Vec<u8>) -> Result<usize, H2Error> {
-    decode_base64url_no_pad_into(input, out)
+#[doc = "Decodes unpadded base64url bytes (RFC 4648 §5) into any [`ByteSink`], returning the number of bytes written and rolling back `out` on error."]
+#[inline(always)]
+pub fn decode_base64url_no_pad<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Result<usize, H2Error> {
+    decode_base64url_no_pad_into_dyn(input, &mut as_dyn_sink(out))
 }
 #[inline(always)]
 const fn b64url_encoded_len(n: usize) -> usize {
@@ -158,7 +158,7 @@ fn encode_base64url_no_pad_into_dyn(input: &[u8], out: &mut dyn ByteSink) -> Res
     }
     Ok(el)
 }
-#[doc = "Encodes `input` as unpadded base64url bytes (RFC 4648 §5) into `out`, returning the number of bytes written."]
+#[doc = "Encodes `input` as unpadded base64url bytes (RFC 4648 §5) into `out`, returning the number of bytes written (use [`encode_base64url_no_pad_into`] for fallible [`ByteSink`] encoding)."]
 #[inline]
 pub fn encode_base64url_no_pad(input: &[u8], out: &mut Vec<u8>) -> usize {
     encode_base64url_no_pad_into_dyn(input, &mut as_dyn_sink(out)).unwrap_or(0)
@@ -257,11 +257,11 @@ fn decode_http2_settings_into_dyn(input: &[u8], max_frame_size: u32, out: &mut d
     .inspect_err(|_| out.truncate(start))?;
     Ok(out.len() - start)
 }
-#[doc = "Decodes and validates an `HTTP2-Settings` header value (RFC 7540 §3.2.1)."]
+#[doc = "Decodes and validates an `HTTP2-Settings` header value (RFC 7540 §3.2.1) into any [`ByteSink`], clearing `out` first."]
 #[inline]
-pub fn decode_http2_settings(input: &[u8], max_frame_size: u32, out: &mut Vec<u8>) -> Result<(), H2Error> {
-    out.clear();
-    decode_http2_settings_into(input, max_frame_size, out).map(|_| ())
+pub fn decode_http2_settings<S: ByteSink + ?Sized>(input: &[u8], max_frame_size: u32, out: &mut S) -> Result<(), H2Error> {
+    out.truncate(0);
+    decode_http2_settings_into_dyn(input, max_frame_size, &mut as_dyn_sink(out)).map(|_| ())
 }
 #[inline]
 pub(crate) fn decode_h2c_settings_state(input: &[u8], max_frame_size: u32, max_settings_entries: usize, eff_enc_hts: usize, mut on_ext: impl FnMut(u16, u32)) -> Result<RemoteSettingsState, H2Error> {

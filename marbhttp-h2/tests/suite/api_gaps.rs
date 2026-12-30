@@ -441,3 +441,43 @@ fn typed_header_map_trailers_sensitive_wire_encoding_and_validation() {
     assert_eq!(srv.feed_frame(&wire).unwrap().0, H2Event::Trailers { stream_id: sid });
     assert_eq!((cli.stream_state(sid), srv.stream_state(sid)), (StreamState::Closed, StreamState::Closed));
 }
+
+#[test]
+fn bytesink_generalized_h2c_and_huffman_decoders() {
+    use marbhttp_h2::{decode_base64url_no_pad, decode_http2_settings, huffman_decode, huffman_encode};
+
+    // 1. decode_base64url_no_pad accepts SliceSink and rolls back on overflow.
+    let mut b64_buf = [0u8; 8];
+    let mut b64_sink = SliceSink::new(&mut b64_buf);
+    b64_sink.try_push(0x55).unwrap();
+    let n = decode_base64url_no_pad(b"aGVsbG8", &mut b64_sink).unwrap();
+    assert_eq!((n, b64_sink.as_slice()), (5, b"\x55hello".as_slice()));
+    assert_sink_too_small(4, |s| decode_base64url_no_pad(b"aGVsbG8", s));
+
+    // 2. decode_http2_settings clears SliceSink before writing and reports BufferTooSmall on overflow.
+    let mut set_buf = [0u8; 8];
+    let mut set_sink = SliceSink::new(&mut set_buf);
+    set_sink.try_extend_from_slice(b"old").unwrap();
+    decode_http2_settings(b"AAMAAABk", MIN_MAX_FRAME_SIZE, &mut set_sink).unwrap();
+    assert_eq!(set_sink.as_slice(), &[0, 3, 0, 0, 0, 100]);
+    let mut tiny_set = [0u8; 4];
+    let mut tiny_sink = SliceSink::new(&mut tiny_set);
+    tiny_sink.try_extend_from_slice(b"xx").unwrap();
+    assert_eq!(decode_http2_settings(b"AAMAAABk", MIN_MAX_FRAME_SIZE, &mut tiny_sink), Err(H2Error::BufferTooSmall));
+    assert!(tiny_sink.as_slice().is_empty());
+
+    // 3. huffman_decode accepts SliceSink, appends decoded bytes, and enforces capacity/max_out_len.
+    let mut enc = Vec::new();
+    huffman_encode(b"www.example.com", &mut enc);
+    let mut huf_buf = [0u8; 24];
+    let mut huf_sink = SliceSink::new(&mut huf_buf);
+    huf_sink.try_extend_from_slice(b"p:").unwrap();
+    huffman_decode(&enc, &mut huf_sink, 32).unwrap();
+    assert_eq!(huf_sink.as_slice(), b"p:www.example.com");
+
+    let mut small_huf = [0u8; 8];
+    let mut small_sink = SliceSink::new(&mut small_huf);
+    small_sink.try_extend_from_slice(b"ok").unwrap();
+    assert_eq!(huffman_decode(&enc, &mut small_sink, 64), Err(H2Error::HeaderListTooLarge));
+    assert_eq!(small_sink.as_slice(), b"ok");
+}

@@ -166,6 +166,26 @@ impl H2Connection {
     }
 
     /// Encodes trailing `HEADERS` (`END_STREAM`) from a typed [`marbhttp_header_secure::HeaderMap`] into `out`, normalizing mixed-case header names to lowercase and preserving sensitive entries as HPACK never-indexed (`0x10`) literals while enforcing RFC 9113 trailer prohibitions.
+    ///
+    /// ```
+    /// use marbhttp_h2::{H2Config, H2Connection, H2Event, HeaderMap};
+    ///
+    /// let mut server = H2Connection::new(H2Config::new());
+    /// let mut client = H2Connection::new_client(H2Config::new());
+    /// let (mut c2s, mut s2c) = (Vec::new(), Vec::new());
+    /// client.write_client_preface(&mut c2s).unwrap();
+    /// let sid = client.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/")], true, &mut c2s).unwrap();
+    /// let pos = server.feed_preface(&c2s).unwrap();
+    /// server.feed_frame(&c2s[pos..]).unwrap();
+    /// server.send_response(sid, &[(b":status", b"200")], false, &mut s2c).unwrap();
+    /// let mut trailers = HeaderMap::new();
+    /// trailers.append(b"X-Checksum", b"sha256=ok").unwrap();
+    /// server.send_trailers_map(sid, &trailers, &mut s2c).unwrap();
+    /// let (_, n) = client.feed_frame(&s2c).unwrap();
+    /// let (H2Event::Trailers { stream_id }, _) = client.feed_frame(&s2c[n..]).unwrap() else { unreachable!() };
+    /// assert_eq!(stream_id, sid);
+    /// assert_eq!(client.header_scratch().get(0), Some((b"x-checksum".as_slice(), b"sha256=ok".as_slice())));
+    /// ```
     #[inline(always)]
     pub fn send_trailers_map(&mut self, stream_id: u32, headers: &marbhttp_header_secure::HeaderMap, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
         self.send_trailers_inner(stream_id, &mut as_dyn_sink(out), OutboundHeaders::Head { prefix: &[], headers, skip_host: false, skip_protocol: false })
