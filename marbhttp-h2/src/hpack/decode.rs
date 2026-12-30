@@ -1545,7 +1545,7 @@ impl HpackDecoder {
             let (name_span, name_prov, name_known, rk, is_prio) = if index != 0 && index <= STATIC_LEN {
                 let (o, nl, _, pf, raw_rk) = static_entry_meta(index);
                 ensure!(nl <= max_kv, H2Error::HeaderListTooLarge);
-                (scratch.block.append_bytes_padded(&STATIC_PACKED_BUF, o, nl), pf & (PROV_VALID_NAME | PROV_NON_FORBIDDEN), true, if raw_rk == RK_METHOD || raw_rk == RK_SCHEME { RK_OTHER } else { raw_rk }, false)
+                (scratch.block.append_bytes_padded(STATIC_PACKED_BUF, o, nl), pf & (PROV_VALID_NAME | PROV_NON_FORBIDDEN), true, if raw_rk == RK_METHOD || raw_rk == RK_SCHEME { RK_OTHER } else { raw_rk }, false)
             } else if index == 0 {
                 let n_huff = block.get(pos).is_some_and(|&x| (x & 0x80) != 0);
                 let (span, n, nf) = scratch.block.decode_string_with_flags::<7, 0x80>(&block[pos..], max_kv).map_err(map_str_err)?;

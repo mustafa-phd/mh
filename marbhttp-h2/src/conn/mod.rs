@@ -269,6 +269,25 @@ impl ExtState {
     fn with_seed(seed: u64) -> Self {
         Self { extension_frame_mask: [0; 4], remote_ext_settings: int_map_with_seed(seed), remote_ext_setting_ids: Vec::new() }
     }
+    #[inline(always)]
+    const fn ext_frame_bit(frame_type: u8) -> (usize, u64) {
+        ((frame_type >> 6) as usize, 1u64 << (frame_type & 63))
+    }
+    #[inline(always)]
+    fn set_ext_frame(&mut self, frame_type: u8) {
+        let (word, bit) = Self::ext_frame_bit(frame_type);
+        self.extension_frame_mask[word] |= bit;
+    }
+    #[inline(always)]
+    fn clear_ext_frame(&mut self, frame_type: u8) {
+        let (word, bit) = Self::ext_frame_bit(frame_type);
+        self.extension_frame_mask[word] &= !bit;
+    }
+    #[inline(always)]
+    const fn has_ext_frame(&self, frame_type: u8) -> bool {
+        let (word, bit) = Self::ext_frame_bit(frame_type);
+        (self.extension_frame_mask[word] & bit) != 0
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -525,8 +544,8 @@ impl ColdQueues {
     #[inline]
     pub(super) fn record_remote_ext_setting(&mut self, id: u16, value: u32) {
         let ext = self.ext_mut();
-        if ext.remote_ext_settings.contains_key(id as u64) {
-            ext.remote_ext_settings.insert(id as u64, value);
+        if let Some(slot) = ext.remote_ext_settings.get_mut(id as u64) {
+            *slot = value;
         } else if ext.remote_ext_settings.len() < MAX_REMOTE_EXTENSION_SETTINGS {
             ext.remote_ext_settings.insert(id as u64, value);
             ext.remote_ext_setting_ids.push(id);
@@ -1038,19 +1057,19 @@ impl H2Connection {
     /// Registers an HTTP/2 extension frame type to be delivered as [`H2Event::ExtensionFrame`] instead of [`H2Event::Ignored`]. Rejects core RFC 9113 (`0x00..=0x09`) and built-in handled (`0x0a`, `0x0c`, `0x10`, `0x11`) frame types.
     pub fn register_extension_frame_type(&mut self, frame_type: u8) -> Result<(), H2Error> {
         ensure!(!is_builtin_frame_type(frame_type), H2Error::ProtocolError);
-        self.cold_mut().ext_mut().extension_frame_mask[(frame_type >> 6) as usize] |= 1u64 << (frame_type & 63);
+        self.cold_mut().ext_mut().set_ext_frame(frame_type);
         Ok(())
     }
     /// Unregisters a previously registered HTTP/2 extension frame type so future frames revert to [`H2Event::Ignored`].
     #[inline]
     pub fn unregister_extension_frame_type(&mut self, frame_type: u8) {
         if let Some(e) = self.cold.as_deref_mut().and_then(|c| c.ext.as_deref_mut()) {
-            e.extension_frame_mask[(frame_type >> 6) as usize] &= !(1u64 << (frame_type & 63));
+            e.clear_ext_frame(frame_type);
         }
     }
     #[inline]
     pub(super) fn is_extension_frame_registered(&self, frame_type: u8) -> bool {
-        self.cold.as_deref().and_then(|c| c.ext.as_deref()).is_some_and(|e| (e.extension_frame_mask[(frame_type >> 6) as usize] & (1u64 << (frame_type & 63))) != 0)
+        self.cold.as_deref().and_then(|c| c.ext.as_deref()).is_some_and(|e| e.has_ext_frame(frame_type))
     }
     #[inline(always)]
     pub(super) const fn is_peer_initiated(&self, sid: u32) -> bool {

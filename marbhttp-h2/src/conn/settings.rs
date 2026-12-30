@@ -273,8 +273,24 @@ impl H2Connection {
         }
     }
 
-    fn max_pending<T: Ord + Default>(&self, f: fn(&PendingLocalSettings) -> Option<T>) -> T {
-        self.cold.as_deref().and_then(|c| c.pending_local_settings.iter().filter_map(f).max()).unwrap_or_default()
+    fn pending_maxima(&self) -> (usize, u32, u32, usize) {
+        let Some(c) = self.cold.as_deref() else { return (0, 0, 0, 0) };
+        let (mut hts, mut mfs, mut mcs, mut mhls) = (0usize, 0u32, 0u32, 0usize);
+        for p in &c.pending_local_settings {
+            if let Some(v) = p.header_table_size {
+                hts = hts.max(v);
+            }
+            if let Some(v) = p.max_frame_size {
+                mfs = mfs.max(v);
+            }
+            if let Some(v) = p.max_concurrent_streams {
+                mcs = mcs.max(v);
+            }
+            if let Some(v) = p.max_header_list_size {
+                mhls = mhls.max(v);
+            }
+        }
+        (hts, mfs, mcs, mhls)
     }
 
     pub(super) fn check_stream_windows(&self, d_lo: i64, d_hi: i64, recv: bool) -> Result<(), H2Error> {
@@ -345,19 +361,21 @@ impl H2Connection {
         if let Some(min_sz) = acked.header_table_size_min {
             self.hpack.set_protocol_max_table_size(min_sz);
         }
+        let (max_hts, max_mfs, max_mcs, max_mhls) =
+            if acked.header_table_size.is_some() || acked.max_frame_size.is_some() || acked.max_concurrent_streams.is_some() || acked.max_header_list_size.is_some() { self.pending_maxima() } else { (0, 0, 0, 0) };
         if let Some(sz) = acked.header_table_size {
             self.config.header_table_size = sz;
-            self.hpack.set_protocol_max_table_size(sz.max(self.max_pending(|p| p.header_table_size)));
+            self.hpack.set_protocol_max_table_size(sz.max(max_hts));
         }
         if let Some(v) = acked.max_frame_size {
-            (self.config.max_frame_size, self.active_max_frame_size) = (v, v.max(self.max_pending(|p| p.max_frame_size)));
+            (self.config.max_frame_size, self.active_max_frame_size) = (v, v.max(max_mfs));
         }
         if let Some(v) = acked.max_concurrent_streams {
-            (self.config.max_concurrent_streams, self.active_max_concurrent_streams) = (v, v.max(self.max_pending(|p| p.max_concurrent_streams)));
+            (self.config.max_concurrent_streams, self.active_max_concurrent_streams) = (v, v.max(max_mcs));
             self.streams.set_retain_cap(self.config.max_concurrent_streams);
         }
         if let Some(v) = acked.max_header_list_size {
-            (self.config.max_header_list_size, self.active_max_header_list_size) = (v, v.max(self.max_pending(|p| p.max_header_list_size)).min(u32::MAX as usize) as u32);
+            (self.config.max_header_list_size, self.active_max_header_list_size) = (v, v.max(max_mhls).min(u32::MAX as usize) as u32);
         }
         if let Some((_, _, iws)) = acked.initial_window_size {
             let d = (iws as i64) - (self.active_initial_window_size as i64);
