@@ -11,7 +11,7 @@
 /// (RFC 9112 §6.3), matching `FramingState::finish_framing`.
 #[total]
 pub fn validate_cl_te_exclusive(has_cl: bool, has_te: bool) -> bool
-    ensures { result == !(has_cl && has_te) }
+    ensures { result ≡ not (has_cl && has_te) }
 {
     !(has_cl && has_te)
 }
@@ -20,9 +20,9 @@ pub fn validate_cl_te_exclusive(has_cl: bool, has_te: bool) -> bool
 /// HTTP/1.0 rejects all `Transfer-Encoding`, and HTTP/1.1 requires `chunked` to be final.
 #[total]
 pub fn validate_te_final_chunked(is_http11: bool, has_te: bool, te_chunked: bool) -> bool
-    ensures { (!is_http11 && has_te) ==> !result }
-    ensures { (has_te && !te_chunked) ==> !result }
-    ensures { (!has_te) ==> result }
+    ensures { is_http11 ≡ false → has_te ≡ true → result ≡ false }
+    ensures { has_te ≡ true → te_chunked ≡ false → result ≡ false }
+    ensures { has_te ≡ false → result ≡ true }
 {
     if !has_te {
         true
@@ -35,10 +35,10 @@ pub fn validate_te_final_chunked(is_http11: bool, has_te: bool, te_chunked: bool
 /// `1xx` and `204` reject both CL and TE; `304` rejects TE and allows CL as metadata.
 #[total]
 pub fn validate_response_status_body(status: u16, has_cl: bool, has_te: bool) -> bool
-    requires { status >= 100 && status <= 599 }
-    ensures { ((status < 200 || status == 204) && (has_cl || has_te)) ==> !result }
-    ensures { (status == 304 && has_te) ==> !result }
-    ensures { (status == 304 && !has_te) ==> result }
+    requires { 100 ≤ status × status ≤ 599 }
+    ensures { ((status < 200) ⊎ (status ≡ 204)) → ((has_cl ≡ true) ⊎ (has_te ≡ true)) → result ≡ false }
+    ensures { status ≡ 304 → has_te ≡ true → result ≡ false }
+    ensures { status ≡ 304 → has_te ≡ false → result ≡ true }
 {
     if status < 200 || status == 204 {
         !(has_cl || has_te)
@@ -53,8 +53,8 @@ pub fn validate_response_status_body(status: u16, has_cl: bool, has_te: bool) ->
 /// HTTP/1.1 requires `host_count == 1`; HTTP/1.0 allows `host_count <= 1`.
 #[total]
 pub fn validate_request_host_count(is_http11: bool, host_count: u8) -> bool
-    ensures { is_http11 ==> (result == (host_count == 1)) }
-    ensures { !is_http11 ==> (result == (host_count <= 1)) }
+    ensures { is_http11 ≡ true → result ≡ eqb host_count 1 }
+    ensures { is_http11 ≡ false → result ≡ leb host_count 1 }
 {
     if is_http11 {
         host_count == 1
@@ -67,9 +67,9 @@ pub fn validate_request_host_count(is_http11: bool, host_count: u8) -> bool
 /// `marbhttp-header-secure/src/lib.rs::_internal::te_list_line`.
 #[total]
 pub fn validate_te_list_summary(all_valid_tokens: bool, chunked_count: u8, last_is_chunked: bool) -> bool
-    ensures { !all_valid_tokens ==> !result }
-    ensures { (chunked_count > 1) ==> !result }
-    ensures { (chunked_count == 1 && !last_is_chunked) ==> !result }
+    ensures { all_valid_tokens ≡ false → result ≡ false }
+    ensures { chunked_count > 1 → result ≡ false }
+    ensures { chunked_count ≡ 1 → last_is_chunked ≡ false → result ≡ false }
 {
     if !all_valid_tokens {
         false
@@ -92,11 +92,11 @@ pub fn should_keep_alive(
     is_connect_2xx: bool,
     is_close_delimited: bool,
 ) -> bool
-    ensures { conn_close ==> !result }
-    ensures { is_101 ==> !result }
-    ensures { is_connect_2xx ==> !result }
-    ensures { is_close_delimited ==> !result }
-    ensures { (!is_http11 && !conn_keep_alive) ==> !result }
+    ensures { conn_close ≡ true → result ≡ false }
+    ensures { is_101 ≡ true → result ≡ false }
+    ensures { is_connect_2xx ≡ true → result ≡ false }
+    ensures { is_close_delimited ≡ true → result ≡ false }
+    ensures { is_http11 ≡ false → conn_keep_alive ≡ false → result ≡ false }
 {
     let persists = if is_http11 { !conn_close } else { !conn_close && conn_keep_alive };
     !is_101 && !is_connect_2xx && persists && !is_close_delimited

@@ -1,0 +1,79 @@
+// Stage 2 Rattle specification & contract module for RFC 9113 HTTP/2 state machine,
+// flow-control window arithmetic, Rapid Reset flood-guard bounds, intrusive queue
+// invariants, and `h2c` upgrade validation (`marbhttp-h2/src/{conn,lifecycle,sched,h2c}.rs`).
+//
+// Zero proof shortcuts; every function declares complete `requires` and `ensures` contracts.
+
+#![targets("x86_64-linux")]
+
+/// Validates an RFC 9113 §6.9.1 `WINDOW_UPDATE` increment against `MAX_WINDOW_SIZE` (`2^31 - 1`),
+/// returning the updated window or `None` on zero increment or overflow.
+#[total]
+pub fn apply_window_update(cur: u32, inc: u32) -> Option<u32>
+    requires { cur ≤ 2147483647 }
+    ensures { inc ≡ 0 → result ≡ None }
+    ensures { inc > 2147483647 - cur → result ≡ None }
+    ensures { 1 ≤ inc → inc ≤ 2147483647 - cur → result ≡ Some (cur + inc) }
+{
+    if inc == 0 || inc > 2147483647 - cur {
+        None
+    } else {
+        Some(cur + inc)
+    }
+}
+
+/// Consumes `payload_len` bytes from a non-negative flow-control window without underflow.
+#[total]
+pub fn consume_window(cur: u32, payload_len: u32) -> Option<u32>
+    requires { cur ≤ 2147483647 }
+    ensures { payload_len > cur → result ≡ None }
+    ensures { payload_len ≤ cur → result ≡ Some (cur - payload_len) }
+{
+    if payload_len > cur {
+        None
+    } else {
+        Some(cur - payload_len)
+    }
+}
+
+/// Enforces the CVE-2023-44487 Rapid Reset flood guard: rejects once `resets >= max_resets`.
+#[total]
+pub fn record_peer_reset_count(resets: u32, max_resets: u32) -> Option<u32>
+    requires { resets ≤ max_resets }
+    ensures { resets ≡ max_resets → result ≡ None }
+    ensures { resets < max_resets → result ≡ Some (resets + 1) }
+{
+    if resets == max_resets {
+        None
+    } else {
+        Some(resets + 1)
+    }
+}
+
+/// Computes the next intrusive queue length on push: already-linked nodes are a no-op,
+/// unlinked nodes increment length only while `len < cap`.
+#[total]
+pub fn intrusive_queue_push_len(already_linked: bool, len: usize, cap: usize) -> Option<usize>
+    requires { len ≤ cap }
+    ensures { already_linked ≡ true → result ≡ Some len }
+    ensures { already_linked ≡ false → len ≡ cap → result ≡ None }
+    ensures { already_linked ≡ false → len < cap → result ≡ Some (len + 1) }
+{
+    if already_linked {
+        Some(len)
+    } else if len == cap {
+        None
+    } else {
+        Some(len + 1)
+    }
+}
+
+/// Validates cleartext `h2c` upgrade eligibility and `HTTP2-Settings` 6-byte frame alignment.
+#[total]
+pub fn validate_h2c_settings_len(allow_h2c: bool, raw_len: usize, max_entries: usize) -> bool
+    ensures { allow_h2c ≡ false → result ≡ false }
+    ensures { raw_len % 6 ≢ 0 → result ≡ false }
+    ensures { raw_len / 6 > max_entries → result ≡ false }
+{
+    allow_h2c && (raw_len % 6 == 0) && (raw_len / 6 <= max_entries)
+}

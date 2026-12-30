@@ -11,10 +11,10 @@
 /// Decodes one ASCII hex digit byte into `0..=15`, or returns `255` for non-hex bytes.
 #[total]
 pub fn hex_nibble(b: u8) -> u8
-    ensures { (b >= 48 && b <= 57) ==> result == b - 48 }
-    ensures { (b >= 65 && b <= 70) ==> result == b - 55 }
-    ensures { (b >= 97 && b <= 102) ==> result == b - 87 }
-    ensures { result <= 15 || result == 255 }
+    ensures { 48 ≤ b → b ≤ 57 → result ≡ b - 48 }
+    ensures { 65 ≤ b → b ≤ 70 → result ≡ b - 55 }
+    ensures { 97 ≤ b → b ≤ 102 → result ≡ b - 87 }
+    ensures { (result ≤ 15) ⊎ (result ≡ 255) }
 {
     if b >= 48 && b <= 57 {
         b - 48
@@ -32,7 +32,9 @@ pub fn hex_nibble(b: u8) -> u8
 #[total]
 pub fn accumulate_chunk_hex(acc: u64, nib: u8, max_chunk_size: u64) -> Option<u64>
     requires { nib < 16 }
-    ensures { (acc >= 1152921504606846976) ==> result == None }
+    ensures { 1152921504606846976 ≤ acc → result ≡ None }
+    ensures { acc < 1152921504606846976 → acc * 16 + nib > max_chunk_size → result ≡ None }
+    ensures { acc < 1152921504606846976 → acc * 16 + nib ≤ max_chunk_size → result ≡ Some (acc * 16 + nib) }
 {
     if acc >= 1152921504606846976 {
         None
@@ -50,8 +52,8 @@ pub fn accumulate_chunk_hex(acc: u64, nib: u8, max_chunk_size: u64) -> Option<u6
 /// inside quoted-string chunk extensions (`validate_chunk_ext`).
 #[total]
 pub fn is_valid_chunk_ext_qchar(b: u8) -> bool
-    ensures { (b == 13 || b == 10 || b == 127) ==> !result }
-    ensures { (b < 32 && b != 9) ==> !result }
+    ensures { ((b ≡ 13) ⊎ (b ≡ 10) ⊎ (b ≡ 127)) → result ≡ false }
+    ensures { b < 32 → b ≢ 9 → result ≡ false }
 {
     b == 9 || (b >= 32 && b != 127)
 }
@@ -60,7 +62,7 @@ pub fn is_valid_chunk_ext_qchar(b: u8) -> bool
 /// `marbhttp-body/src/lib.rs::overhead_exceeded`.
 #[total]
 pub fn overhead_exceeded(bytes_read: u64, decoded_bytes: u64) -> bool
-    ensures { (bytes_read < decoded_bytes + 102400) ==> !result }
+    ensures { bytes_read < decoded_bytes + 102400 → result ≡ false }
 {
     let overhead = if bytes_read >= decoded_bytes { bytes_read - decoded_bytes } else { 0 };
     overhead >= 102400 && decoded_bytes < (bytes_read / 4)
@@ -69,9 +71,9 @@ pub fn overhead_exceeded(bytes_read: u64, decoded_bytes: u64) -> bool
 /// Enforces cumulative chunk-extension and trailer byte/count budgets.
 #[total]
 pub fn check_budget_addition(used: usize, add: usize, limit: usize) -> Option<usize>
-    requires { used <= limit }
-    ensures { (add > limit - used) ==> result == None }
-    ensures { (add <= limit - used) ==> result == Some(used + add) }
+    requires { used ≤ limit }
+    ensures { add > limit - used → result ≡ None }
+    ensures { add ≤ limit - used → result ≡ Some (used + add) }
 {
     if add > limit - used {
         None

@@ -11,9 +11,9 @@
 /// the full buffer coordinate space while preserving bounds.
 #[total]
 pub fn shift_span_offset(off: usize, len: usize, lead: usize, buf_len: usize) -> usize
-    requires { off + len + lead <= buf_len }
-    ensures { result == off + lead }
-    ensures { result + len <= buf_len }
+    requires { off + len + lead ≤ buf_len }
+    ensures { result ≡ off + lead }
+    ensures { result + len ≤ buf_len }
 {
     off + lead
 }
@@ -22,11 +22,11 @@ pub fn shift_span_offset(off: usize, len: usize, lead: usize, buf_len: usize) ->
 /// load of width `width` (`16`, `32`, or `64`), guaranteeing `result + width <= total`.
 #[total]
 pub fn clamped_tail_offset(pos: usize, total: usize, width: usize) -> usize
-    requires { width <= total }
-    requires { pos <= total }
-    ensures { result + width <= total }
-    ensures { result <= pos }
-    ensures { pos - result <= width }
+    requires { width ≤ total }
+    requires { pos ≤ total }
+    ensures { result + width ≤ total }
+    ensures { result ≤ pos }
+    ensures { pos - result ≤ width }
 {
     let max_off = total - width;
     if pos <= max_off {
@@ -40,7 +40,7 @@ pub fn clamped_tail_offset(pos: usize, total: usize, width: usize) -> usize
 /// matching `marbhttp-header/src/simd.rs::scan_reason_fast_{sse2,avx2}`.
 #[total]
 pub fn is_reason_stop_scalar(b: u8) -> bool
-    ensures { result == (b < 32 || b >= 127) }
+    ensures { result ≡ (ltb b 32 || leb 127 b) }
 {
     b < 32 || b >= 127
 }
@@ -49,7 +49,7 @@ pub fn is_reason_stop_scalar(b: u8) -> bool
 /// matching `marbhttp-header/src/simd.rs::path_scan_avx2_32`.
 #[total]
 pub fn is_path_stop_scalar(b: u8) -> bool
-    ensures { result == (b <= 32 || b >= 127) }
+    ensures { result ≡ (leb b 32 || leb 127 b) }
 {
     b <= 32 || b >= 127
 }
@@ -57,8 +57,8 @@ pub fn is_path_stop_scalar(b: u8) -> bool
 /// ASCII case-folding matching `marbhttp-header/src/simd.rs::fold_byte`.
 #[total]
 pub fn fold_ascii_byte(b: u8) -> u8
-    ensures { (b >= 65 && b <= 90) ==> result == b + 32 }
-    ensures { (b < 65 || b > 90) ==> result == b }
+    ensures { 65 ≤ b → b ≤ 90 → result ≡ b + 32 }
+    ensures { ((b < 65) ⊎ (90 < b)) → result ≡ b }
 {
     if b >= 65 && b <= 90 {
         b + 32

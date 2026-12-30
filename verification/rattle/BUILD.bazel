@@ -1,16 +1,23 @@
-# Staged Stage 2 Rattle verification package for mustafa-phd/mh.
+# Stage 2 Rattle verification package for mustafa-phd/mh.
 #
-# Once a cached x86-64 Linux Rattle bootstrap artifact is imported via
-# `bash verification/rattle/setup_rattle.sh`, add verified `rattle_library`
-# targets here (with full `requires`/`ensures` contracts and zero proof
-# shortcuts) using:
-#
-#   load("@rattle//bazel:rules.bzl", "rattle_library")
-#
-#   rattle_library(
-#       name = "mh_http1_framing",
-#       deps = ["@rattle//library/std"],
-#   )
+# Every staged `.rt` crate lives in its own subpackage with a `rattle_library`
+# target and `proofs/Lib.antt` so `bazel build //...` compiles and verifies
+# every contract with zero proof shortcuts.
+
+filegroup(
+    name = "all_contracts",
+    srcs = [
+        "//anti_smuggling_contracts:anti_smuggling_contracts",
+        "//body_decompression_contracts:body_decompression_contracts",
+        "//chunked_body_contracts:chunked_body_contracts",
+        "//header_compression_contracts:header_compression_contracts",
+        "//header_contracts:header_contracts",
+        "//http2_contracts:http2_contracts",
+        "//http3_quic_contracts:http3_quic_contracts",
+        "//multipart_contracts:multipart_contracts",
+    ],
+    visibility = ["//visibility:public"],
+)
 
 filegroup(
     name = "scaffold_docs",

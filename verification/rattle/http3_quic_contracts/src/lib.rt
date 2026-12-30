@@ -1,0 +1,82 @@
+// Stage 2 Rattle specification & contract module for RFC 9114 HTTP/3 unidirectional
+// stream uniqueness, control stream monotonicity, WebTransport flow control, prefix
+// reassembly bounds, and MASQUE datagram/capsule invariants
+// (`marbhttp-h3/src/{conn,conn_state,webtransport,quic,masque}.rs`).
+//
+// Zero proof shortcuts; every function declares complete `requires` and `ensures` contracts.
+
+#![targets("x86_64-linux")]
+
+/// Enforces RFC 9114 §6.2.1 uniqueness of a peer critical unidirectional stream
+/// (Control `0x00`, QPACK Encoder `0x02`, or QPACK Decoder `0x03`).
+#[total]
+pub fn accept_critical_uni_stream(already_open: bool) -> bool
+    ensures { already_open ≡ true → result ≡ false }
+    ensures { already_open ≡ false → result ≡ true }
+{
+    !already_open
+}
+
+/// Enforces RFC 9114 §7.2.6 `GOAWAY` ID monotonic non-increasing invariant (`new_id <= prev_id`).
+#[total]
+pub fn validate_goaway_monotonic(has_prev: bool, prev_id: u64, new_id: u64) -> bool
+    ensures { has_prev ≡ false → result ≡ true }
+    ensures { has_prev ≡ true → new_id > prev_id → result ≡ false }
+    ensures { has_prev ≡ true → new_id ≤ prev_id → result ≡ true }
+{
+    !has_prev || new_id <= prev_id
+}
+
+/// Enforces WebTransport flow-control consumption (`WT_MAX_DATA` / `WT_MAX_STREAMS`).
+#[total]
+pub fn wt_consume_credit(used: u64, add: u64, peer_max: u64) -> Option<u64>
+    requires { used ≤ peer_max }
+    ensures { add > peer_max - used → result ≡ None }
+    ensures { add ≤ peer_max - used → result ≡ Some (used + add) }
+{
+    if add > peer_max - used {
+        None
+    } else {
+        Some(used + add)
+    }
+}
+
+/// Enforces prefix reassembly buffer bounds (`CursorBuf::try_append`).
+#[total]
+pub fn prefix_reassembly_append(buf_len: usize, data_len: usize, max_buf: usize) -> Option<usize>
+    requires { buf_len ≤ max_buf }
+    ensures { data_len > max_buf - buf_len → result ≡ None }
+    ensures { data_len ≤ max_buf - buf_len → result ≡ Some (buf_len + data_len) }
+{
+    if data_len > max_buf - buf_len {
+        None
+    } else {
+        Some(buf_len + data_len)
+    }
+}
+
+/// Validates a MASQUE client-initiated bidirectional stream ID (`stream_id % 4 == 0`
+/// and `stream_id <= MAX_VARINT`) and returns its Quarter Stream ID (`stream_id / 4`).
+#[total]
+pub fn masque_quarter_stream_id(stream_id: u64) -> Option<u64>
+    ensures { stream_id % 4 ≢ 0 → result ≡ None }
+    ensures { stream_id > 4611686018427387903 → result ≡ None }
+    ensures { stream_id % 4 ≡ 0 → stream_id ≤ 4611686018427387903 → result ≡ Some (stream_id / 4) }
+{
+    if stream_id % 4 != 0 || stream_id > 4611686018427387903 {
+        None
+    } else {
+        Some(stream_id / 4)
+    }
+}
+
+/// Validates RFC 9484 §4.7.1 `ADDRESS_ASSIGN` prefix length (`1..=32` IPv4, `1..=128` IPv6).
+#[total]
+pub fn is_valid_masque_prefix_len(is_ipv6: bool, prefix_len: u8) -> bool
+    ensures { prefix_len ≡ 0 → result ≡ false }
+    ensures { is_ipv6 ≡ false → prefix_len > 32 → result ≡ false }
+    ensures { is_ipv6 ≡ true → prefix_len > 128 → result ≡ false }
+{
+    let max_bits = if is_ipv6 { 128 } else { 32 };
+    prefix_len >= 1 && prefix_len <= max_bits
+}

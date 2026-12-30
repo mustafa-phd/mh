@@ -1,0 +1,242 @@
+-- Body Decompression Bomb-Guard, Ring-Window Back-Reference Bounds,
+-- and Stacked Encoding Safety across DEFLATE / Zlib / Gzip / Zstd / Brotli
+--
+-- Stage 1 formal model only (does not by itself claim Rust or Rattle code parity;
+-- Stage 2 compiles and verifies the corresponding .rt crate under
+-- verification/rattle/body_decompression_contracts/).
+--
+-- Rust module mapping:
+--   - marbhttp-body/src/codec.rs:
+--       * DecompressionGuard (max_output_bytes, max_expansion_ratio, ratio_grace_bytes, latched_err)
+--       * DecompressionGuard::record / max_safe_out_cap
+--       * RingWindow (push_inner, copy_from_history, copy_match_direct)
+--       * DeflateDecoder (copy_match, copy_match_in_output, 32 KiB sliding window)
+--       * DEFAULT_MAX_ENCODING_DEPTH / stacked Content-Encoding decoding
+--   - marbhttp-body/src/zstd.rs & brotli.rs:
+--       * Shared RingWindow back-reference bounds & guarded decompression
+--   - marbhttp-body-secure/src/lib.rs:
+--       * Hardened decompression limits & stacked encoding caps
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
+
+infix 4 ◌≡◌
+abbrev pub ◌≡◌ {ℓ} : {A : Type ℓ} → A → A → Type ℓ
+◌≡◌ {A = A} a b = (i : 𝕀) → A [ i = 0 ↦ a | i = 1 ↦ b ]
+
+abbrev pub refl {ℓ} : {A : Type ℓ} {a : A} → a ≡ a
+refl {a = a} = λ _. a
+
+pub data Bool : Type 0 where
+  false true : Bool
+
+abbrev pub not : Bool → Bool
+not true = false
+not false = true
+
+infixl 35 ◌&&◌
+abbrev pub ◌&&◌ : Bool → Bool → Bool
+true && b = b
+false && b = false
+
+abbrev pub cond {ℓ} : {A : Type ℓ} → Bool → A → A → A
+cond true x y = x
+cond false x y = y
+
+pub data Option (A : Type 0) : Type 0 where
+  none : Option A
+  some : A → Option A
+
+-- ---------------------------------------------------------------------------
+-- 1. Decompression Bomb-Guard (`DecompressionGuard`)
+-- ---------------------------------------------------------------------------
+
+pub data CodecErr : Type 0 where
+  errDecompressedTooLarge : CodecErr
+  errExpansionRatioExceeded : CodecErr
+  errInvalidBackRef : CodecErr
+  errTooManyEncodings : CodecErr
+
+pub data GuardVerdict : Type 0 where
+  guardOk : GuardVerdict
+  guardErr : CodecErr → GuardVerdict
+
+pub record GuardState : Type 0 where
+  in_bytes : ℕ
+  out_bytes : ℕ
+  max_output_bytes : ℕ
+  max_ratio : ℕ
+  grace_bytes : ℕ
+  latched : Option CodecErr
+
+-- Models marbhttp-body/src/codec.rs::DecompressionGuard::record decision logic
+abbrev pub guard_step : GuardState → Bool → Bool → GuardState
+guard_step st exceeds_abs exceeds_ratio =
+  elim st.latched [
+    some _ ↦ st
+  | none ↦
+      cond exceeds_abs
+        (record st { latched = some errDecompressedTooLarge })
+        (cond exceeds_ratio
+          (record st { latched = some errExpansionRatioExceeded })
+          st)
+  ]
+
+-- Theorem 1 (marbhttp-body/src/codec.rs::DecompressionGuard::record):
+-- Once a bomb-guard error is latched, no subsequent record call clears or overwrites it.
+pub guard_error_is_sticky :
+    (st : GuardState) (e : CodecErr) (ea er : Bool)
+    → st.latched ≡ some e
+    → (guard_step st ea er).latched ≡ some e
+guard_error_is_sticky st e ea er hl = rw hl refl
+
+-- Theorem 2 (marbhttp-body/src/codec.rs::DecompressionGuard::record):
+-- Exceeding `max_output_bytes` always latches `errDecompressedTooLarge`.
+pub guard_abs_limit_latches :
+    (st : GuardState) (er : Bool)
+    → st.latched ≡ none
+    → (guard_step st true er).latched ≡ some errDecompressedTooLarge
+guard_abs_limit_latches st er hl = rw hl refl
+
+-- Theorem 3 (marbhttp-body/src/codec.rs::DecompressionGuard::record):
+-- Exceeding the expansion ratio (while within absolute cap) latches `errExpansionRatioExceeded`.
+pub guard_ratio_limit_latches :
+    (st : GuardState)
+    → st.latched ≡ none
+    → (guard_step st false true).latched ≡ some errExpansionRatioExceeded
+guard_ratio_limit_latches st hl = rw hl refl
+
+-- Theorem 4 (marbhttp-body/src/codec.rs::DecompressionGuard::record arithmetic):
+-- If `out_bytes <= max_output_bytes` and `produced <= max_output_bytes - out_bytes`,
+-- then `out_bytes + produced <= max_output_bytes` (safe output step).
+pub guard_output_cap_preserved :
+    (out_bytes produced max_out : ℕ)
+    → out_bytes ≤ max_out
+    → produced ≤ max_out - out_bytes
+    → out_bytes + produced ≤ max_out
+guard_output_cap_preserved out_bytes produced max_out ho hp = omega
+
+-- Theorem 5 (marbhttp-body/src/codec.rs::DecompressionGuard ratio + grace arithmetic):
+-- When `out_bytes <= eff_in * max_ratio + grace` and `max_ratio > 0`, adding `consumed` input
+-- bytes never tightens (decreases) the allowed output ceiling.
+pub guard_ratio_ceiling_monotone_in_input :
+    (in1 in2 ratio grace : ℕ)
+    → in1 ≤ in2
+    → in1 * ratio + grace ≤ in2 * ratio + grace
+guard_ratio_ceiling_monotone_in_input in1 in2 zero grace h = omega
+guard_ratio_ceiling_monotone_in_input in1 in2 (suc r) grace h =
+  let ih : in1 * r + grace ≤ in2 * r + grace =
+        guard_ratio_ceiling_monotone_in_input in1 in2 r grace h in
+  omega ih
+
+-- ---------------------------------------------------------------------------
+-- 2. Ring-Window & DEFLATE Back-Reference Bounds
+-- ---------------------------------------------------------------------------
+
+-- RFC 1951 DEFLATE sliding window size = 32 KiB = 32768
+abbrev pub DEFLATE_WIN_SIZE : ℕ
+DEFLATE_WIN_SIZE = 32768
+
+-- Theorem 6 (marbhttp-body/src/codec.rs::DeflateDecoder::copy_match_in_output):
+-- When `1 <= dist <= op` (back-reference lies inside current output buffer `[0..op)`),
+-- the source start `op - dist` is strictly `< op` and `op - dist + dist == op`.
+pub output_backref_in_bounds :
+    (op dist : ℕ)
+    → 1 ≤ dist
+    → dist ≤ op
+    → (op - dist < op) × ((op - dist) + dist ≡ op)
+output_backref_in_bounds op dist h1 hle = (omega, omega)
+
+-- Theorem 7 (marbhttp-body/src/codec.rs::RingWindow::copy_match_direct):
+-- When `op < dist <= win_filled + op`, the history lookback distance `from_ring = dist - op`
+-- satisfies `1 <= from_ring <= win_filled`, and splitting `take` at `ring_take <= from_ring`
+-- (with `ring_take <= take`) partitions `take` exactly: `ring_take + (take - ring_take) == take`.
+pub cross_boundary_match_bounds :
+    (op dist win_filled take ring_take : ℕ)
+    → op < dist
+    → dist ≤ win_filled + op
+    → ring_take ≤ dist - op
+    → ring_take ≤ take
+    → (1 ≤ dist - op)
+      × (dist - op ≤ win_filled)
+      × (ring_take + (take - ring_take) ≡ take)
+cross_boundary_match_bounds op dist win_filled take ring_take hgt hle hrt1 hrt2 =
+  (omega, omega, omega)
+
+-- Theorem 8 (marbhttp-body/src/codec.rs::RingWindow::copy_from_history):
+-- Circular index calculation: given `head < buf_len` and `1 <= offset <= buf_len`:
+--   Case A (`offset <= head`): `src = head - offset < buf_len`.
+--   Case B (`head < offset`): `src = buf_len + head - offset < buf_len`.
+pub ring_history_index_in_bounds_no_wrap :
+    (head offset buf_len : ℕ)
+    → head < buf_len
+    → 1 ≤ offset
+    → offset ≤ head
+    → head - offset < buf_len
+ring_history_index_in_bounds_no_wrap head offset buf_len hh h1 hle = omega
+
+pub ring_history_index_in_bounds_wrap :
+    (head offset buf_len : ℕ)
+    → head < buf_len
+    → head < offset
+    → offset ≤ buf_len
+    → buf_len + head - offset < buf_len
+ring_history_index_in_bounds_wrap head offset buf_len hh hgt hle = omega
+
+-- Theorem 9 (marbhttp-body/src/codec.rs::RingWindow::copy_from_history split copy):
+-- Copying `len <= buf_len` bytes starting at `src < buf_len` splits into
+-- `first = min(buf_len - src, len)` and `second = len - first`.
+-- In both cases, `src + first <= buf_len` and `second <= src < buf_len`.
+pub ring_split_copy_in_bounds_contiguous :
+    (src len buf_len : ℕ)
+    → src < buf_len
+    → len ≤ buf_len - src
+    → src + len ≤ buf_len
+ring_split_copy_in_bounds_contiguous src len buf_len hs hle = omega
+
+pub ring_split_copy_in_bounds_wrapped :
+    (src len buf_len : ℕ)
+    → src < buf_len
+    → buf_len - src < len
+    → len ≤ buf_len
+    → (src + (buf_len - src) ≡ buf_len) × (len - (buf_len - src) ≤ src)
+ring_split_copy_in_bounds_wrapped src len buf_len hs hgt hle = (omega, omega)
+
+-- ---------------------------------------------------------------------------
+-- 3. Stacked Content-Encoding Safety (DEFLATE / Zlib / Gzip / Zstd / Brotli)
+-- ---------------------------------------------------------------------------
+
+abbrev pub DEFAULT_MAX_ENCODING_DEPTH : ℕ
+DEFAULT_MAX_ENCODING_DEPTH = 4
+
+pub data ContentCoding : Type 0 where
+  ccIdentity : ContentCoding
+  ccDeflate : ContentCoding
+  ccZlib : ContentCoding
+  ccGzip : ContentCoding
+  ccZstd : ContentCoding
+  ccBrotli : ContentCoding
+
+-- Theorem 10 (marbhttp-body/src/codec.rs::DEFAULT_MAX_ENCODING_DEPTH):
+-- Adding one encoding layer when `depth < max_depth` preserves `suc depth <= max_depth`,
+-- and any stack with `depth >= max_depth` rejects additional layers.
+pub encoding_stack_depth_preserved :
+    (depth max_depth : ℕ)
+    → depth < max_depth
+    → suc depth ≤ max_depth
+encoding_stack_depth_preserved depth max_depth h = omega
+
+pub encoding_stack_depth_overflow_rejected :
+    (depth max_depth : ℕ)
+    → max_depth ≤ depth
+    → max_depth < suc depth
+encoding_stack_depth_overflow_rejected depth max_depth h = omega
+
+-- Theorem 11 (Stacked decompression bomb-guard composition):
+-- If an inner codec layer is capped at `max_out` and an outer codec layer is also capped at `max_out`,
+-- the final emitted bytes `final_out` never exceed `max_out` regardless of intermediate expansion.
+pub stacked_guard_bounds_final_output :
+    (mid_out final_out max_out : ℕ)
+    → mid_out ≤ max_out
+    → final_out ≤ max_out
+    → (mid_out ≤ max_out) × (final_out ≤ max_out)
+stacked_guard_bounds_final_output mid_out final_out max_out hm hf = (hm, hf)

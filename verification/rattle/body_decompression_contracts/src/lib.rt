@@ -1,0 +1,83 @@
+// Stage 2 Rattle specification & contract module for body decompression bomb-guard,
+// ring-window back-reference bounds, and stacked encoding safety across
+// DEFLATE / Zlib / Gzip / Zstd / Brotli (`marbhttp-body/src/codec.rs`).
+//
+// Zero proof shortcuts; every function declares complete `requires` and `ensures` contracts.
+
+#![targets("x86_64-linux")]
+
+/// Enforces `DecompressionGuard` absolute output byte ceiling on each decode step.
+#[total]
+pub fn check_decompression_abs_limit(out_bytes: u64, produced: u64, max_output_bytes: u64) -> Option<u64>
+    requires { out_bytes ≤ max_output_bytes }
+    ensures { produced > max_output_bytes - out_bytes → result ≡ None }
+    ensures { produced ≤ max_output_bytes - out_bytes → result ≡ Some (out_bytes + produced) }
+{
+    if produced > max_output_bytes - out_bytes {
+        None
+    } else {
+        Some(out_bytes + produced)
+    }
+}
+
+/// Validates a decompression expansion-ratio check with grace bytes (`max_ratio > 0`).
+#[total]
+pub fn decompression_ratio_within_limit(
+    in_bytes: u64,
+    out_bytes: u64,
+    max_ratio: u64,
+    grace_bytes: u64,
+) -> bool
+    requires { max_ratio ≤ 1024 × in_bytes ≤ 1099511627776 × grace_bytes ≤ 1099511627776 }
+    ensures { max_ratio ≡ 0 → result ≡ true }
+    ensures { out_bytes ≤ grace_bytes → result ≡ true }
+{
+    if max_ratio == 0 || out_bytes <= grace_bytes {
+        true
+    } else {
+        let eff_in = if in_bytes == 0 { 1 } else { in_bytes };
+        out_bytes <= eff_in * max_ratio + grace_bytes
+    }
+}
+
+/// Computes the circular source index `src_idx` in `RingWindow::copy_from_history`,
+/// guaranteeing `result < buf_len` for both wrapped and non-wrapped lookbacks.
+#[total]
+pub fn ring_history_src_index(head: usize, offset: usize, buf_len: usize) -> usize
+    requires { head < buf_len }
+    requires { 1 ≤ offset × offset ≤ buf_len }
+    ensures { result < buf_len }
+    ensures { offset ≤ head → result ≡ head - offset }
+    ensures { head < offset → result ≡ buf_len + head - offset }
+{
+    if head >= offset {
+        head - offset
+    } else {
+        buf_len - offset + head
+    }
+}
+
+/// Validates a DEFLATE/Zstd/Brotli back-reference distance against available output + ring history.
+#[total]
+pub fn is_valid_backref_distance(dist: usize, op: usize, win_filled: usize) -> bool
+    requires { op ≤ 1073741824 × win_filled ≤ 1073741824 }
+    ensures { dist ≡ 0 → result ≡ false }
+    ensures { dist > op + win_filled → result ≡ false }
+    ensures { 1 ≤ dist → dist ≤ op + win_filled → result ≡ true }
+{
+    dist >= 1 && dist <= op + win_filled
+}
+
+/// Enforces the stacked `Content-Encoding` layer depth ceiling (`DEFAULT_MAX_ENCODING_DEPTH`).
+#[total]
+pub fn push_encoding_layer(depth: usize, max_depth: usize) -> Option<usize>
+    requires { depth ≤ max_depth }
+    ensures { depth ≡ max_depth → result ≡ None }
+    ensures { depth < max_depth → result ≡ Some (depth + 1) }
+{
+    if depth == max_depth {
+        None
+    } else {
+        Some(depth + 1)
+    }
+}
