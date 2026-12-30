@@ -26,6 +26,9 @@ const TOKS: &[&[u8]] = &[
     b"0\r\n\r\n",
     b"data: ",
     b"--bnd\r\n",
+    b"\x28\xb5\x2f\xfd",
+    b"\x0b\x00\x80hi\x03",
+    b"\x1f\x8b\x08\x1e",
 ];
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

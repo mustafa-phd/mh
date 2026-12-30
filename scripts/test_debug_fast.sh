@@ -142,6 +142,19 @@ specs = sys.argv[5:]
 
 os.makedirs(cache_dir, exist_ok=True)
 rustdoc_ver = subprocess.check_output(["rustdoc", "--version"], text=True).strip()
+lld_args = []
+if sys.platform.startswith("linux"):
+    try:
+        sysroot = subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip()
+        rustlib_dir = os.path.join(sysroot, "lib", "rustlib")
+        if os.path.isdir(rustlib_dir):
+            for entry in sorted(os.listdir(rustlib_dir)):
+                gccld = os.path.join(rustlib_dir, entry, "bin", "gcc-ld")
+                if os.path.isfile(os.path.join(gccld, "ld.lld")):
+                    lld_args = ["-C", f"link-arg=-B{gccld}", "-C", "link-arg=-fuse-ld=lld"]
+                    break
+    except Exception:
+        lld_args = []
 timings_file = os.path.join(cache_dir, "job_timings.json")
 prior_timings = {}
 try:
@@ -237,7 +250,6 @@ for spec in specs:
             sys.stderr.write(f"[test_debug_fast] ERROR: missing rlib for {crate_name} in group {group}\n")
             sys.exit(1)
         src_path, rlib_path, features = libs[crate_name]
-        fp = crate_fingerprint(crate_name, src_path, features, libs)
         cache_file = os.path.join(cache_dir, f"{crate_name}_{feature_mode}.json")
         cmd = [
             "rustdoc",
@@ -250,11 +262,10 @@ for spec in specs:
             src_path,
             "-C",
             "debuginfo=0",
-            "-C",
-            "codegen-units=4",
             "--extern",
             f"{crate_name}={rlib_path}",
         ]
+        cmd.extend(lld_args)
         for dep_name, (_, dep_rlib, _) in sorted(libs.items()):
             if dep_name != crate_name:
                 cmd.extend(["--extern", f"{dep_name}={dep_rlib}"])
@@ -265,22 +276,25 @@ for spec in specs:
             cmd.extend(["-L", f"dependency={d}"])
         for feat in features:
             cmd.extend(["--cfg", f'feature="{feat}"'])
-        doctest_jobs.append((crate_name, cmd, fp, cache_file))
+        doctest_jobs.append((crate_name, cmd, src_path, features, libs, cache_file))
 
 passed_re = re.compile(r"^test result: ok\. (\d+) passed;", re.MULTILINE)
 
 # Check which doctests hit cache upfront so uncached doctests get LPT priority.
 def check_doc_cache(item):
-    name, cmd, fp, cache_file = item
-    if not no_cache and os.path.isfile(cache_file):
+    name, cmd, src_path, features, libs, cache_file = item
+    if no_cache:
+        return (None, None)
+    fp = crate_fingerprint(name, src_path, features, libs)
+    if os.path.isfile(cache_file):
         try:
             with open(cache_file, "r", encoding="utf-8") as cf:
                 entry = json.load(cf)
             if entry.get("fingerprint") == fp and isinstance(entry.get("passed"), int):
-                return entry["passed"]
+                return (fp, entry["passed"])
         except Exception:
             pass
-    return None
+    return (fp, None)
 
 def est_cost(kind, name, exe=""):
     key = f"{kind}:{os.path.basename(exe) if exe else name}"
@@ -297,10 +311,12 @@ def est_cost(kind, name, exe=""):
     except OSError:
         return 0.05
 
+cpu_count = max(2, os.cpu_count() or 4)
+
 def run_test_bin(item):
-    name, exe = item
+    name, exe, threads = item
     ts = time.monotonic()
-    p = subprocess.run([exe, "--quiet", "--test-threads=1"], capture_output=True, text=True)
+    p = subprocess.run([exe, "--quiet", f"--test-threads={threads}"], capture_output=True, text=True)
     dt = time.monotonic() - ts
     passed = 0
     if p.returncode == 0:
@@ -309,7 +325,7 @@ def run_test_bin(item):
     return ("test", name, os.path.basename(exe), p.returncode, p.stdout, p.stderr, passed, False, dt)
 
 def run_doctest(item):
-    name, cmd, fp, cache_file = item
+    name, cmd, src_path, features, libs, cache_file, fp = item
     ts = time.monotonic()
     p = subprocess.run(cmd, capture_output=True, text=True)
     dt = time.monotonic() - ts
@@ -317,31 +333,45 @@ def run_doctest(item):
     if p.returncode == 0:
         for m in passed_re.finditer(p.stdout):
             passed += int(m.group(1))
+        if fp is None:
+            fp = crate_fingerprint(name, src_path, features, libs)
         tmp_cache = f"{cache_file}.{os.getpid()}.tmp"
         with open(tmp_cache, "w", encoding="utf-8") as cf:
             json.dump({"fingerprint": fp, "passed": passed}, cf)
         os.replace(tmp_cache, cache_file)
     return ("doc", name, name, p.returncode, p.stdout, p.stderr, passed, False, dt)
 
-workers = max(2, os.cpu_count() or 4)
 failed = False
 doc_passed = 0
 doc_cached = 0
 bin_passed = 0
 work = []
+uncached_docs = []
 
-for job in doctest_jobs:
-    cached_n = check_doc_cache(job)
-    if cached_n is not None:
-        doc_passed += cached_n
-        doc_cached += 1
-    else:
-        work.append((est_cost("doc", job[0]), run_doctest, job))
+if no_cache:
+    for job in doctest_jobs:
+        uncached_docs.append((job, None))
+else:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(doctest_jobs) or 1, cpu_count)) as fp_pool:
+        for job, (fp, cached_n) in zip(doctest_jobs, fp_pool.map(check_doc_cache, doctest_jobs)):
+            if cached_n is not None:
+                doc_passed += cached_n
+                doc_cached += 1
+            else:
+                uncached_docs.append((job, fp))
 
-for item in test_bins:
-    work.append((est_cost("test", item[0], item[1]), run_test_bin, item))
+cgu = "1" if len(uncached_docs) >= cpu_count else "4"
+for (name, cmd, src_path, features, libs, cache_file), fp in uncached_docs:
+    doc_cmd = cmd + ["-C", f"codegen-units={cgu}"]
+    work.append((est_cost("doc", name), run_doctest, (name, doc_cmd, src_path, features, libs, cache_file, fp)))
+
+for name, exe in test_bins:
+    cost = est_cost("test", name, exe)
+    work.append((cost, run_test_bin, (name, exe, 1)))
 
 work.sort(key=lambda w: w[0], reverse=True)
+# Overlap rustdoc single-threaded frontend/linking across crates when uncached doctests dominate.
+workers = max(cpu_count, min(len(uncached_docs) + 2, cpu_count * 2)) if len(uncached_docs) >= cpu_count else cpu_count
 new_timings = dict(prior_timings)
 
 with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
