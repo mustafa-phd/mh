@@ -6,7 +6,7 @@ items! {
     use std::hint::black_box;
     use bench::{bench_gated_ns_per_iter, build_chunked_payload as chunked, build_chunked_payload_with_trailers as chunked_trl, eager_chunked_len as eager_n, eager_secure_chunked_len as sec_eager_n, finish_or_exit, init_baseline_cli, run_step_full, run_step_full_mut, BaselineGate, BenchReport, BenchRole, StepDecoder, TimingSpec};
     use marbhttp_body::{
-        codec::{ContentEncodingDecoder, ContentEncodingEncoder, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, StreamCodec, ZlibDecoder, ZlibEncoder, ZstdDecoder},
+        codec::{BrotliDecoder, BrotliEncoder, ContentEncodingDecoder, ContentEncodingEncoder, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, StreamCodec, ZlibDecoder, ZlibEncoder, ZstdDecoder, ZstdEncoder},
         decode_chunked_in_place, decode_chunked_with, decode_chunked_with_trailers, decode_cl, BodyConfig, BodyDecoder, ChunkedDecoder, ClDecoder, CloseDelimitedDecoder, Framing, InPlaceChunkedDecoder, InPlaceStep,
         Step, Trailer, TrailerIter,
     };
@@ -20,6 +20,8 @@ items! {
         rle_plain: Vec<u8>,
         zstd_raw: Vec<u8>,
         zstd_rle: Vec<u8>,
+        zstd_enc: Vec<u8>,
+        brotli: Vec<u8>,
         gzip: Vec<u8>,
         zlib: Vec<u8>,
         deflate: Vec<u8>,
@@ -56,11 +58,13 @@ items! {
             let rle_plain = vec![b'Z'; 4096];
             let zstd_raw = bench::zstd_fixtures::raw_frame(&plain, true, true, 0);
             let zstd_rle = bench::zstd_fixtures::rle_frame(b'Z', rle_plain.len(), true);
+            let zstd_enc = encode_codec_vec(ZstdEncoder::new(), &plain);
+            let brotli = encode_codec_vec(BrotliEncoder::new(), &plain);
             let gzip = encode_codec_vec(GzipEncoder::new(), &plain);
             let zlib = encode_codec_vec(ZlibEncoder::new(), &plain);
             let deflate = encode_codec_vec(DeflateEncoder::new(), &plain);
             let zstd_gzip = encode_codec_vec(GzipEncoder::new(), &zstd_raw);
-            Self { plain, rle_plain, zstd_raw, zstd_rle, gzip, zlib, deflate, zstd_gzip }
+            Self { plain, rle_plain, zstd_raw, zstd_rle, zstd_enc, brotli, gzip, zlib, deflate, zstd_gzip }
         }
     }
     struct BodyPayloads { cs: (Vec<u8>, usize), cl: (Vec<u8>, usize), cst: (Vec<u8>, usize), clt: (Vec<u8>, usize), cl_s: Vec<u8>, cl_l: Vec<u8>, codecs: CodecPayloads }
@@ -130,6 +134,10 @@ items! {
         assert_eq!(&cbuf[..n], p.codecs.plain.as_slice());
         let n = run_codec_all(&mut zd, &p.codecs.zstd_rle, &mut cbuf);
         assert_eq!(&cbuf[..n], p.codecs.rle_plain.as_slice());
+        let n = run_codec_all(&mut zd, &p.codecs.zstd_enc, &mut cbuf);
+        assert_eq!(&cbuf[..n], p.codecs.plain.as_slice());
+        let n = run_codec_all(&mut BrotliDecoder::new(), &p.codecs.brotli, &mut cbuf);
+        assert_eq!(&cbuf[..n], p.codecs.plain.as_slice());
         let n = run_codec_all(&mut GzipDecoder::new(), &p.codecs.gzip, &mut cbuf);
         assert_eq!(&cbuf[..n], p.codecs.plain.as_slice());
         let n = run_codec_all(&mut ZlibDecoder::new(), &p.codecs.zlib, &mut cbuf);
@@ -144,6 +152,12 @@ items! {
         assert_eq!(&cbuf[..n], p.codecs.plain.as_slice());
         let def_enc_wire = encode_codec_vec(ContentEncodingEncoder::from_token(b"deflate").unwrap(), &p.codecs.plain);
         let n = run_codec_all(&mut ZlibDecoder::new(), &def_enc_wire, &mut cbuf);
+        assert_eq!(&cbuf[..n], p.codecs.plain.as_slice());
+        let br_enc_wire = encode_codec_vec(ContentEncodingEncoder::from_token(b"br").unwrap(), &p.codecs.plain);
+        let n = run_codec_all(&mut BrotliDecoder::new(), &br_enc_wire, &mut cbuf);
+        assert_eq!(&cbuf[..n], p.codecs.plain.as_slice());
+        let zstd_enc_wire = encode_codec_vec(ContentEncodingEncoder::from_token(b"zstd").unwrap(), &p.codecs.plain);
+        let n = run_codec_all(&mut zd, &zstd_enc_wire, &mut cbuf);
         assert_eq!(&cbuf[..n], p.codecs.plain.as_slice());
     }
     fn run_all(r: &mut Runner, fc: BodyConfig, sc: SecureBodyConfig, p: &mut BodyPayloads) {
@@ -202,6 +216,16 @@ items! {
             r.g("codec ce-enc-gzip-4K", p.codecs.plain.len(), p.codecs.gzip.len(), || run_codec_all(&mut cee_gz, black_box(&p.codecs.plain), &mut cbuf));
             let mut cee_def = ContentEncodingEncoder::from_token(b"deflate").unwrap();
             r.g("codec ce-enc-deflate-4K", p.codecs.plain.len(), p.codecs.zlib.len(), || run_codec_all(&mut cee_def, black_box(&p.codecs.plain), &mut cbuf));
+            let mut brd = BrotliDecoder::new();
+            r.g("codec brotli-4K dec", p.codecs.brotli.len(), p.codecs.plain.len(), || run_codec_all(&mut brd, black_box(&p.codecs.brotli), &mut cbuf));
+            let mut bre = BrotliEncoder::new();
+            r.g("codec brotli-4K enc", p.codecs.plain.len(), p.codecs.brotli.len(), || run_codec_all(&mut bre, black_box(&p.codecs.plain), &mut cbuf));
+            let mut zse = ZstdEncoder::new();
+            r.g("codec zstd-4K enc", p.codecs.plain.len(), p.codecs.zstd_enc.len(), || run_codec_all(&mut zse, black_box(&p.codecs.plain), &mut cbuf));
+            let mut cee_br = ContentEncodingEncoder::from_token(b"br").unwrap();
+            r.g("codec ce-enc-br-4K", p.codecs.plain.len(), p.codecs.brotli.len(), || run_codec_all(&mut cee_br, black_box(&p.codecs.plain), &mut cbuf));
+            let mut cee_zstd = ContentEncodingEncoder::from_token(b"zstd").unwrap();
+            r.g("codec ce-enc-zstd-4K", p.codecs.plain.len(), p.codecs.zstd_enc.len(), || run_codec_all(&mut cee_zstd, black_box(&p.codecs.plain), &mut cbuf));
         }
         black_box((&mut p.cl_s, &mut p.cl_l));
     }
@@ -227,9 +251,9 @@ mod tests {
         #[test] fn bench_runner_records_finite_positive_timings_for_all_workloads() {
             let (mut p, mut r) = (BodyPayloads::build(), Runner::new(false, TimingSpec::new(std::time::Duration::ZERO, std::time::Duration::from_micros(100), 1, 1), None));
             run_all(&mut r, BodyConfig::default(), SecureBodyConfig::default(), &mut p);
-            const KEYS: &str = "chunk-small eager|chunk-small lazy-full|chunk-small step-full|chunk-small step-split-64B|chunk-small secure-eager|chunk-small secure-step-full|chunk-small secure-step-split-64B|chunk-small lazy-first|chunk-small secure-step-first|chunk-large eager|chunk-large lazy-full|chunk-large step-full|chunk-large step-split-1024B|chunk-large secure-eager|chunk-large secure-step-full|chunk-large secure-step-split-1K|chunk-large lazy-first|chunk-large secure-step-first|chunk-large eager-1st-only-equiv|chunk-small-trl eager|chunk-small-trl step-full|chunk-small-trl secure-eager|chunk-small-trl secure-step-full|chunk-small-trl secure-step-split|chunk-large-trl eager|chunk-large-trl step-full|chunk-large-trl secure-eager|chunk-large-trl secure-step-full|chunk-large-trl secure-step-split|validate-trailers small (2 hdrs)|validate-trailers large (8 hdrs)|cl-small slice|cl-small step-full|cl-small step-split-128B|cl-small secure-slice|cl-small secure-step-full|cl-small secure-step-split-128B|cl-large slice|cl-large step-full|cl-large step-split-4096B|cl-large memcpy-baseline|cl-large secure-slice|cl-large secure-step-full|cl-large secure-step-split-4096B|body-dec cl-small full|sec-body-dec cl-small full|body-dec cl-large full|sec-body-dec cl-large full|body-dec chunk-small full|sec-body-dec chunk-small full|body-dec chunk-large full|sec-body-dec chunk-large full|body-dec close-small full|sec-body-dec close-small full|body-dec close-large full|sec-body-dec close-large full|body-dec keepalive-reset|sec-body-dec keepalive-reset|in-place chunk-small oneshot|in-place chunk-small step|sec-in-place chunk-small oneshot|sec-in-place chunk-small step|in-place chunk-large oneshot|in-place chunk-large step|sec-in-place chunk-large oneshot|sec-in-place chunk-large step|chunk-small-trl eager-trailers|chunk-small-trl sec-eager-trl|chunk-large-trl eager-trailers|chunk-large-trl sec-eager-trl|trailer-iter small (2 hdrs)|sec-trailer-iter small (2 hdrs)|trailer-iter large (8 hdrs)|sec-trailer-iter large (8 hdrs)|close-delim small full|close-delim small split-128B|sec-close-delim small full|sec-close-delim small split-128B|close-delim large full|close-delim large split-4096B|sec-close-delim large full|sec-close-delim large split-4096B|codec zstd-raw-4K dec|codec zstd-rle-4K dec|codec gzip-4K dec|codec zlib-4K dec|codec deflate-4K dec|codec ce-zstd-gzip-4K dec|codec ce-enc-gzip-4K|codec ce-enc-deflate-4K";
+            const KEYS: &str = "chunk-small eager|chunk-small lazy-full|chunk-small step-full|chunk-small step-split-64B|chunk-small secure-eager|chunk-small secure-step-full|chunk-small secure-step-split-64B|chunk-small lazy-first|chunk-small secure-step-first|chunk-large eager|chunk-large lazy-full|chunk-large step-full|chunk-large step-split-1024B|chunk-large secure-eager|chunk-large secure-step-full|chunk-large secure-step-split-1K|chunk-large lazy-first|chunk-large secure-step-first|chunk-large eager-1st-only-equiv|chunk-small-trl eager|chunk-small-trl step-full|chunk-small-trl secure-eager|chunk-small-trl secure-step-full|chunk-small-trl secure-step-split|chunk-large-trl eager|chunk-large-trl step-full|chunk-large-trl secure-eager|chunk-large-trl secure-step-full|chunk-large-trl secure-step-split|validate-trailers small (2 hdrs)|validate-trailers large (8 hdrs)|cl-small slice|cl-small step-full|cl-small step-split-128B|cl-small secure-slice|cl-small secure-step-full|cl-small secure-step-split-128B|cl-large slice|cl-large step-full|cl-large step-split-4096B|cl-large memcpy-baseline|cl-large secure-slice|cl-large secure-step-full|cl-large secure-step-split-4096B|body-dec cl-small full|sec-body-dec cl-small full|body-dec cl-large full|sec-body-dec cl-large full|body-dec chunk-small full|sec-body-dec chunk-small full|body-dec chunk-large full|sec-body-dec chunk-large full|body-dec close-small full|sec-body-dec close-small full|body-dec close-large full|sec-body-dec close-large full|body-dec keepalive-reset|sec-body-dec keepalive-reset|in-place chunk-small oneshot|in-place chunk-small step|sec-in-place chunk-small oneshot|sec-in-place chunk-small step|in-place chunk-large oneshot|in-place chunk-large step|sec-in-place chunk-large oneshot|sec-in-place chunk-large step|chunk-small-trl eager-trailers|chunk-small-trl sec-eager-trl|chunk-large-trl eager-trailers|chunk-large-trl sec-eager-trl|trailer-iter small (2 hdrs)|sec-trailer-iter small (2 hdrs)|trailer-iter large (8 hdrs)|sec-trailer-iter large (8 hdrs)|close-delim small full|close-delim small split-128B|sec-close-delim small full|sec-close-delim small split-128B|close-delim large full|close-delim large split-4096B|sec-close-delim large full|sec-close-delim large split-4096B|codec zstd-raw-4K dec|codec zstd-rle-4K dec|codec gzip-4K dec|codec zlib-4K dec|codec deflate-4K dec|codec ce-zstd-gzip-4K dec|codec ce-enc-gzip-4K|codec ce-enc-deflate-4K|codec brotli-4K dec|codec brotli-4K enc|codec zstd-4K enc|codec ce-enc-br-4K|codec ce-enc-zstd-4K";
             let (exp, got): (Vec<_>, Vec<_>) = (KEYS.split('|').collect(), r.report.results.iter().map(|e| e.key.as_str()).collect());
-            assert_eq!((exp.len(), r.report.binary.as_str(), r.report.schema_version, got), (90, "bodybench", bench::SCHEMA_VERSION, exp));
+            assert_eq!((exp.len(), r.report.binary.as_str(), r.report.schema_version, got), (95, "bodybench", bench::SCHEMA_VERSION, exp));
             r.report.results.iter().for_each(|e| assert!(e.ns_per_iter.is_finite() && e.ns_per_iter > 0.0 && e.role == if e.key == "cl-large memcpy-baseline" { BenchRole::Reference } else { BenchRole::Gated }));
             bench::format_json(&r.report).expect("valid JSON");
         }

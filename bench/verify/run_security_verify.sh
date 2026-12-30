@@ -217,14 +217,15 @@ cargo test --no-default-features --lib --tests -p marbhttp-header -p marbhttp-he
 cargo test --no-default-features --lib --tests -p marbhttp-h2 -p marbhttp-h3
 record_result "Core" "pure no_std tests" "PASS" "split --no-default-features HTTP/1.x and H2/H3 tests passed"
 
-printf '  [run] alloc feature tests (marbhttp-header, marbhttp-header-secure, marbhttp-body, marbhttp-body-secure)\n'
-cargo test --no-default-features --features alloc --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
-record_result "Core" "alloc feature tests" "PASS" "no_std+alloc suite tests passed"
+printf '  [run] alloc feature tests (marbhttp-header, marbhttp-header-secure, marbhttp-body, marbhttp-body-secure, marbhttp-h3)\n'
+cargo test --no-default-features --features alloc --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h3
+record_result "Core" "alloc feature tests" "PASS" "no_std+alloc suite tests passed (HTTP/1.x + H3)"
 
-printf '  [run] all-features tests (HTTP/1.x + H2 --all-features, H3 --features std)\n'
+printf '  [run] all-features tests (HTTP/1.x + H2 --all-features, H3 --features std,quinn-proto clippy + tests)\n'
 cargo test --all-features --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2
-cargo test --features std --lib --tests -p marbhttp-h3
-record_result "Core" "all-features tests" "PASS" "HTTP/1.x+H2 --all-features and H3 --features std tests passed"
+cargo clippy --no-deps -p marbhttp-h3 --features std,quinn-proto --all-targets -- -D warnings
+cargo test --features std,quinn-proto --lib --tests -p marbhttp-h3
+record_result "Core" "all-features tests" "PASS" "HTTP/1.x+H2 --all-features and H3 --features std,quinn-proto clippy + tests passed"
 
 case "$(uname -m)" in
     x86_64|amd64)

@@ -23,8 +23,9 @@ Runs automated static guardrails across the marbhttp workspace:
      - Zero `unproved`, `proved = False`, `--unproved`, or `axiom` (`"axioms"`).
 
 Options:
-  --feature-matrix  Also run `--no-default-features`, `--no-default-features --features alloc`,
-                    and `--all-features` (HTTP/1.x + H2, plus H3 `--features std`) debug tests.
+  --feature-matrix  Also run `--no-default-features`, `--no-default-features --features alloc`
+                    (HTTP/1.x + H3), and `--all-features` (HTTP/1.x + H2, plus H3
+                    `--features std,quinn-proto`) debug tests.
   -h, --help        Show this help message and exit.
 EOF
 }

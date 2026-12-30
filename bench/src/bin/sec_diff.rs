@@ -1,7 +1,7 @@
 use bench::{
     diff_oracle::{
-        oracle_mode_seeds, record_capped, run_http_message_oracle_raw, seed_corpus, verify_chunked_parity_verdict, verify_static_protocol_invariants, verify_uri_invariants_verdict, HttpMessageOracle, HttpOracleFailure,
-        RequestOracle, ResponseOracle, ORACLE_MODES,
+        all_oracle_seeds, record_capped, run_http_message_oracle_raw, verify_chunked_parity_verdict, verify_static_protocol_invariants, verify_uri_invariants_verdict, HttpMessageOracle, HttpOracleFailure, RequestOracle,
+        ResponseOracle, MODE_BODY, MODE_COND, MODE_H2, MODE_H3, MODE_HMAP, MODE_RANGE, ORACLE_MODES,
     },
     run_help_only_bin, DiffReport, SHARED_REJECT_CHUNKED, SHARED_REJECT_H1_REQUESTS,
 };
@@ -52,13 +52,24 @@ fn sweep_msg<M: HttpMessageOracle>(sample: &[u8], hand: &[(&[u8], bool)], valid:
     for len in (0..sample.len()).step_by(trunc_stride).chain(std::iter::once(sample.len())) {
         trunc_n += 1;
         let ctx = format!("TRUNC trunc={len}");
-        run_http_message_oracle_raw::<M>(&sample[..len], None, false, |k, m| record_fail(k, m, &ctx, 5, &mut tm, r));
+        let (_, sp, sec_ok) = run_http_message_oracle_raw::<M>(&sample[..len], None, false, |k, m| record_fail(k, m, &ctx, 5, &mut tm, r));
+        if len == sample.len() {
+            if sp.is_none() {
+                record_capped(&mut r.fails[5], usize::MAX, || format!("FAST-VS-STRICT-{}-DIFF sample valid case rejected", M::TAG));
+            }
+            if !sec_ok {
+                record_capped(&mut r.fails[6], usize::MAX, || format!("SECURE-{}-VALID-REJECT sample", M::TAG));
+            }
+        }
     }
     for (i, &(buf, exp)) in hand.iter().enumerate() {
         let ctx = format!("CASE {i}");
-        let (_, _, sec_ok) = run_http_message_oracle_raw::<M>(buf, Some(i), false, |k, m| record_fail(k, m, &ctx, usize::MAX, &mut cm, r));
+        let (_, sp, sec_ok) = run_http_message_oracle_raw::<M>(buf, Some(i), false, |k, m| record_fail(k, m, &ctx, usize::MAX, &mut cm, r));
         if sec_ok != exp {
             record_capped(&mut r.fails[6], usize::MAX, || format!("SECURE-{}-VERDICT CASE {i} expected_accept={exp} got={sec_ok}", M::TAG));
+        }
+        if exp && sp.is_none() {
+            record_capped(&mut r.fails[5], usize::MAX, || format!("FAST-VS-STRICT-{}-DIFF CASE {i} valid case rejected", M::TAG));
         }
     }
     for (i, &buf) in valid.iter().enumerate() {
@@ -197,8 +208,7 @@ fn run_sec_diff_with_stride(trunc_stride: usize) -> SecDiffReport {
         (b"5;ext=1\r\nhello\r\n0\r\n\r\nPIPELINED", true),
         (b"0\r\n\r\nGET /smuggled HTTP/1.1\r\nHost: evil\r\n\r\n", true),
     ]);
-    let sc = seed_corpus();
-    let seeds = oracle_mode_seeds(sc);
+    let seeds = all_oracle_seeds();
     let uri_c: &[(&[u8], bool)] = &[
         (b"/", true),
         (b"*", true),
@@ -233,16 +243,14 @@ fn run_sec_diff_with_stride(trunc_stride: usize) -> SecDiffReport {
     ];
     let (h3_res, h3_smug): (&[&[u8]], &[&[u8]]) = (&[b"\x02\x00", b"\x06\x00", b"\x08\x00", b"\x09\x00"], &[b"\x00\x00\xd1\xd7\xc1\x23x-a\x0bv\r\nX-Smug: 1"]);
     let h3_push_wt: &[&[u8]] = &[b"\x0d\x01\x02", b"\x03\x01\x01", b"\x05\x06\x00\x00\x00\xd1\xd7\xc1", b"\x01\x00", b"\x54\x00", b"\x41\x00", b"\xb8\xae\x00", b"\x68\x43\x04\x00\x00\x00\x00"];
-    let mut h3_c: Vec<&[u8]> = seeds[9].to_vec();
+    let mut h3_c: Vec<&[u8]> = seeds[MODE_H3].to_vec();
     h3_c.extend_from_slice(h3_push_wt);
     let (h, mut r, sec_cfg) = (bench::REQ_B430, SecDiffReport::default(), SecureConfig::new());
     if let Err(e) = verify_static_protocol_invariants() {
         record_capped(&mut r.fails[12], usize::MAX, || format!("STATIC-PROTO {e}"));
     }
-    (r.totals[0], r.fails[0], r.totals[3], r.fails[3]) =
-        sweep_msg::<RequestOracle>(h, &req_c, &[h, b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", b"POST /api HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\n"], trunc_stride, &mut r);
-    (r.totals[1], r.fails[1], r.totals[4], r.fails[4]) =
-        sweep_msg::<ResponseOracle>(RESP_SAMPLE, resp_c, &[RESP_SAMPLE, b"HTTP/1.1 204 No Content\r\n\r\n", b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"], trunc_stride, &mut r);
+    (r.totals[0], r.fails[0], r.totals[3], r.fails[3]) = sweep_msg::<RequestOracle>(h, &req_c, &[b"POST /api HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\n"], trunc_stride, &mut r);
+    (r.totals[1], r.fails[1], r.totals[4], r.fails[4]) = sweep_msg::<ResponseOracle>(RESP_SAMPLE, resp_c, &[b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"], trunc_stride, &mut r);
     println!(
         "strict-req-truncations total={} mismatches={}\nreq-hand-cases mismatches={}/{}\nstrict-resp-truncations total={} mismatches={}\nresp-hand-cases mismatches={}/{}",
         r.totals[0], r.fails[0], r.fails[3], r.totals[3], r.totals[1], r.fails[1], r.fails[4], r.totals[4]
@@ -250,12 +258,12 @@ fn run_sec_diff_with_stride(trunc_stride: usize) -> SecDiffReport {
     r.totals[2] = sweep_verdict(CHUNKED_SAMPLE, &chk_c, trunc_stride, ("CHUNKED", "SECURE-CHUNKED-VERDICT"), verify_chunked_parity_verdict, &mut r.fails[9]);
     r.totals[10] = sweep_verdict(URI_SAMPLE, uri_c, trunc_stride, ("URI", "SECURE-URI-VERDICT"), verify_uri_invariants_verdict, &mut r.fails[15]);
     for (ti, fi, mode_idx, sample, cases, tag) in [
-        (5usize, 10usize, 5usize, RANGE_SAMPLE, seeds[5], "RANGE"),
-        (6, 11, 8, H2_SAMPLE, seeds[8], "H2"),
-        (7, 12, 9, H3_SAMPLE, &h3_c[..], "H3"),
-        (8, 13, 4, BODY_SAMPLE, seeds[4], "BODY-FRAME"),
-        (9, 14, 7, COND_SAMPLE, seeds[7], "COND"),
-        (11, 16, 2, HMAP_SAMPLE, seeds[2], "HMAP"),
+        (5usize, 10usize, MODE_RANGE, RANGE_SAMPLE, seeds[MODE_RANGE], "RANGE"),
+        (6, 11, MODE_H2, H2_SAMPLE, seeds[MODE_H2], "H2"),
+        (7, 12, MODE_H3, H3_SAMPLE, &h3_c[..], "H3"),
+        (8, 13, MODE_BODY, BODY_SAMPLE, seeds[MODE_BODY], "BODY-FRAME"),
+        (9, 14, MODE_COND, COND_SAMPLE, seeds[MODE_COND], "COND"),
+        (11, 16, MODE_HMAP, HMAP_SAMPLE, seeds[MODE_HMAP], "HMAP"),
     ] {
         r.totals[ti] = sweep_oracle(sample, cases, trunc_stride, tag, ORACLE_MODES[mode_idx].verify, &mut r.fails[fi]);
     }
