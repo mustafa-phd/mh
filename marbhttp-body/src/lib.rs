@@ -26,10 +26,12 @@ extern crate alloc;
 use core::marker::PhantomData;
 
 use marbhttp_header_secure::_chunk::validate_chunk_ext;
-use marbhttp_header_secure::_swar::{skip_ows, word_has_mask, HEX_LOWER};
+use marbhttp_header_secure::_swar::{skip_ows, word_has_mask, HEX_LOWER, HEX_UPPER};
 use marbhttp_header_secure::{
     bail_if, classify_known_header, doc_struct, doc_struct_enum, parse_content_length, trim_ows, Header as SpanHeader, KnownHeader, SecureOutcome, SecureResponseOutcome, Span, HEX_LUT, TE_TOKEN_CHARS_STATIC,
 };
+
+pub(crate) static HEX_UPPER_STATIC: [u8; 16] = *HEX_UPPER;
 
 pub use crate::body::{
     Body, BodyDataIter, BodyFrame, BodyFrames, Chain, Either, Empty, Full, Fuse, InspectErr, InspectFrame, IterBody, LengthLimitError, Limited, LimitedError, MapErr, MapFrame, MergeTrailers, WithDeferredTrailers,

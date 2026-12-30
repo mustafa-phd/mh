@@ -15,14 +15,14 @@
 use marbhttp_header_secure::_swar::{hash_bytes_wy, next_intmap_seed, splitmix64};
 pub use marbhttp_header_secure::ContentRange;
 use marbhttp_header_secure::{
-    _swar::{is_ctl_byte, scan_quoted_checked, skip_ows, u64_dec_len, word_has_mask, write_u64_slice, HEX_LOWER, HEX_UPPER},
+    _swar::{is_ctl_byte, scan_quoted_checked, skip_ows, u64_dec_len, word_has_mask, write_u64_slice, HEX_LOWER},
     bail_if,
     binary_http::write_atomic,
     content_disposition::_parse_disposition_raw_strict,
     doc_struct_enum, trim_ows, value_control_free, ByteSink, SinkOverflow, SliceSink, TE_TOKEN_CHARS_STATIC,
 };
 
-use crate::{find_byte_simd, find_simd_32_16, find_two_bytes_simd, is_common_hdr_byte, scan_trailer_line_fast, scan_val_ctl_or_eol, validate_token_name};
+use crate::{find_byte_simd, find_simd_32_16, find_two_bytes_simd, is_common_hdr_byte, scan_trailer_line_fast, scan_val_ctl_or_eol, validate_token_name, HEX_UPPER_STATIC};
 
 #[doc = "Maximum RFC 2046 boundary length in bytes (`70`)."]
 pub const MAX_BOUNDARY_LEN: usize = 70;
@@ -2461,7 +2461,7 @@ impl<P: MultipartEncodePolicy> MultipartEncoder<P> {
                 b.push(&fb[s..j])?;
             }
             let Some(&c) = fb.get(j) else { break };
-            b.push(&[b'%', HEX_UPPER[(c >> 4) as usize], HEX_UPPER[(c & 0xF) as usize]])?;
+            b.push(&[b'%', HEX_UPPER_STATIC[(c >> 4) as usize], HEX_UPPER_STATIC[(c & 0xF) as usize]])?;
             j += 1;
         }
         Ok(())
