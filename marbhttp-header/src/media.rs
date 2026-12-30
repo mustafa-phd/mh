@@ -83,46 +83,51 @@ ae_flag_fns!(
         DEFLATE = 1 << 3, "Bitmask flag for `deflate`."; deflate, "Returns `true` if `deflate` was explicitly accepted (`q > 0`) and not rejected.";
         IDENTITY = 1 << 4, "Bitmask flag for `identity`."; identity, "Returns `true` if `identity` was explicitly listed with `q > 0` and not rejected.";
         WILDCARD = 1 << 5, "Bitmask flag for `*` (wildcard)."; wildcard, "Returns `true` if `*` was listed with `q > 0` and not rejected."; );
-static CODING_NAMES: [&[u8]; 6] = [b"gzip", b"br", b"zstd", b"deflate", b"identity", b"*"];
+const CODING_BYTES: &[u8] = b"gzipbrzstddeflateidentity*";
+const CODING_OFFS: [u8; 7] = [0, 4, 6, 10, 17, 25, 26];
+const _: () = assert!(CODING_BYTES.len() == CODING_OFFS[6] as usize);
+#[inline(always)]
+fn coding_name(idx: usize) -> &'static [u8] {
+    &CODING_BYTES[CODING_OFFS[idx] as usize..CODING_OFFS[idx + 1] as usize]
+}
 impl AcceptEncoding {
-    #[inline(never)]
-    fn encode_dyn(&self, out: &mut dyn crate::ByteSink) -> Result<usize, crate::SinkOverflow> {
+    #[doc = "Encodes this `Accept-Encoding` header value into `out` without allocation."]
+    #[inline]
+    pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
         let mut mask = (self.accepted | self.rejected) & 0x3F;
         if mask == 0 {
             return Ok(0);
         }
-        let (mut buf, mut pos) = ([0u8; 96], 0usize);
-        let push = |buf: &mut [u8; 96], pos: &mut usize, src: &[u8]| {
-            buf[*pos..*pos + src.len()].copy_from_slice(src);
-            *pos += src.len();
-        };
-        while mask != 0 {
-            let idx = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            if pos > 0 {
-                push(&mut buf, &mut pos, b", ");
+        marbhttp_header_secure::write_atomic(out, |o| {
+            let mut wrote = false;
+            while mask != 0 {
+                let idx = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if wrote {
+                    o.try_extend_from_slice(b", ")?;
+                }
+                wrote = true;
+                o.try_extend_from_slice(coding_name(idx))?;
+                let q = if (self.rejected & (1u8 << idx)) != 0 { 0 } else { self.weights[idx] };
+                if q < 1000 {
+                    let qb = [b';', b'q', b'=', b'0', b'.', b'0' + (q / 100) as u8, b'0' + ((q / 10) % 10) as u8, b'0' + (q % 10) as u8];
+                    let qlen = if q == 0 {
+                        4
+                    } else if q % 10 != 0 {
+                        8
+                    } else if q % 100 != 0 {
+                        7
+                    } else {
+                        6
+                    };
+                    o.try_extend_from_slice(&qb[..qlen])?;
+                }
             }
-            push(&mut buf, &mut pos, CODING_NAMES[idx]);
-            let q = if (self.rejected & (1u8 << idx)) != 0 { 0 } else { self.weights[idx] };
-            if q < 1000 {
-                let qb = [b';', b'q', b'=', b'0', b'.', b'0' + (q / 100) as u8, b'0' + ((q / 10) % 10) as u8, b'0' + (q % 10) as u8];
-                let qlen = if q == 0 {
-                    4
-                } else if q % 10 != 0 {
-                    8
-                } else if q % 100 != 0 {
-                    7
-                } else {
-                    6
-                };
-                push(&mut buf, &mut pos, &qb[..qlen]);
-            }
-        }
-        out.try_extend_from_slice(&buf[..pos])?;
-        Ok(pos)
+            Ok(())
+        })
     }
 }
-crate::impl_typed_header!(AcceptEncoding, MediaError, AcceptEncoding, |v| Self::parse(v), |self, out| self.encode_dyn(&mut crate::as_dyn_sink(out)));
+crate::impl_typed_header!(AcceptEncoding, MediaError, AcceptEncoding, |v| Self::parse(v), |self, out| self.encode(out));
 impl<'a> crate::CombinableTypedHeader<'a> for AcceptEncoding {
     #[inline]
     fn combine_value(&mut self, value: &'a [u8]) -> Result<(), Self::DecodeError> {
@@ -359,19 +364,9 @@ impl<'a> MediaType<'a> {
             dst[se + 2..].copy_from_slice(self.params);
         }
     }
+    #[doc = "Encodes this `MediaType` (including parameters) into `out` without allocation."]
     #[inline]
-    fn format_noncanon_into(&self, dst: &mut [u8]) -> Option<usize> {
-        let mut pos = 0usize;
-        self.write_params_to(false, |src| -> Result<(), ()> {
-            dst.get_mut(pos..pos + src.len()).ok_or(())?.copy_from_slice(src);
-            pos += src.len();
-            Ok(())
-        })
-        .ok()
-        .map(|()| pos)
-    }
-    #[inline(never)]
-    fn encode_dyn(&self, out: &mut dyn crate::ByteSink) -> Result<usize, crate::SinkOverflow> {
+    pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
         let has_p = !self.params.is_empty();
         let canonical = !has_p || crate::is_canonical_delimited::<b';', true>(self.params);
         if canonical {
@@ -382,25 +377,8 @@ impl<'a> MediaType<'a> {
                 self.write_canonical_into(dst);
                 return Ok(total);
             }
-            if total <= 256 {
-                let mut buf = [0u8; 256];
-                self.write_canonical_into(&mut buf[..total]);
-                out.try_extend_from_slice(&buf[..total])?;
-                return Ok(total);
-            }
-        } else if self.ty.len() + 1 + self.subtype.len() + 2 + self.params.len() <= 256 {
-            let mut buf = [0u8; 256];
-            if let Some(n) = self.format_noncanon_into(&mut buf) {
-                out.try_extend_from_slice(&buf[..n])?;
-                return Ok(n);
-            }
         }
         marbhttp_header_secure::write_atomic(out, |o| self.write_params_to(canonical, |x| o.try_extend_from_slice(x)))
-    }
-    #[doc = "Encodes this `MediaType` (including parameters) into `out` without allocation."]
-    #[inline(always)]
-    pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
-        self.encode_dyn(&mut crate::as_dyn_sink(out))
     }
     #[doc = "Formats this `MediaType` (including parameters) into `dst` without allocation, returning `None` if `dst` is too small."]
     #[inline]
@@ -1247,13 +1225,13 @@ fn negotiate_core_large<'b, 'r, O: NegotiateOps<'b, 'r>, I: Iterator<Item = O::R
 fn negotiate_core<'b, 'r, O: NegotiateOps<'b, 'r>, I: Iterator<Item = O::Range> + Clone>(offered: &[&'b [u8]], ranges_iter: I) -> Option<&'b [u8]> {
     if offered.is_empty() {
         None
-    } else if offered.len() > 8 {
+    } else if offered.len() > 16 {
         negotiate_core_large::<O, I>(offered, ranges_iter)
     } else {
-        negotiate_single_chunk::<8, O, I>(offered, ranges_iter)
+        negotiate_single_chunk::<16, O, I>(offered, ranges_iter)
     }
 }
-#[inline]
+#[inline(always)]
 fn score_media_core<'a, const HAS_PARAMS: bool, B: BucketIndex>(mr: &MediaRange<'_>, buckets: &B, scores: &mut [(u16, u16)], rsp: u16, rq: u16, new_q: u16, get: impl Fn(usize) -> (&'a [u8], &'a [u8], &'a [u8])) {
     match mr.specificity >> 8 {
         0 => {
@@ -1311,7 +1289,7 @@ fn score_media_range_offered(mr: &MediaRange<'_>, offered: &OfferedMedia<'_>, sc
     let (raw, spans) = (&offered.raw[..n], &offered.spans[..n]);
     score_media_dispatch(mr, &offered.buckets, scores, |i| (spans[i].ty(raw[i]), spans[i].subtype(raw[i]), spans[i].params(raw[i])));
 }
-#[inline]
+#[inline(always)]
 fn score_lang_core<'a, B: BucketIndex>(lr: &LanguageRange<'_>, buckets: &B, scores: &mut [(u16, u16)], get: impl Fn(usize) -> &'a [u8]) {
     let (rq, new_q) = (lr.q, if lr.q == 0 { u16::MAX } else { lr.q });
     if lr.tag == b"*" {

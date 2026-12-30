@@ -71,11 +71,11 @@ mod alloc_checks {
         assert!(p_no_vary.is_storable());
         assert_eq!(allocs_no_vary, 1, "storable policy without Vary should do exactly 1 exact allocation");
 
-        // 3. Storable response with multi-field Vary -> exactly 2 heap allocations (1 exact buf + 1 exact vary Vec)
+        // 3. Storable response with multi-field Vary -> exactly 1 heap allocation (packed Vary metadata + arena buf)
         let resp_vary = CacheResponse::new(200, &[(b"Date", DATE_T0), (b"Cache-Control", b"public, max-age=300"), (b"ETag", b"\"v1\""), (b"Vary", b"Accept-Encoding, Accept-Language")]);
         let (p_vary, allocs_vary) = count_allocs(|| CachePolicy::new(&req, &resp_vary, T0));
         assert!(p_vary.is_storable());
-        assert_eq!(allocs_vary, 2, "storable policy with Vary should do exactly 2 exact allocations (buf + vary)");
+        assert_eq!(allocs_vary, 1, "storable policy with Vary should do exactly 1 exact allocation (packed buf)");
 
         // 4. Cache hit matching & freshness checks -> 0 heap allocations
         let (hit, allocs_hit) = count_allocs(|| p_vary.satisfies_without_revalidation(&req, T0 + 60));
@@ -103,7 +103,7 @@ mod alloc_checks {
         let (res_304_v, allocs_304_v) = count_allocs(|| p_vary.revalidated_policy(&req, &resp_304_ok, T0 + 600));
         assert!(!res_304_v.modified);
         assert!(res_304_v.policy.is_storable());
-        assert_eq!(allocs_304_v, 2, "304 refresh with unchanged Vary should clone buf + vary in 2 allocations");
+        assert_eq!(allocs_304_v, 1, "304 refresh with unchanged Vary should clone packed buf in 1 allocation");
 
         // 7. 304 revalidation on a non-storable policy -> 0 heap allocations and stays non-storable
         let (res_304_from_ns, allocs_304_from_ns) = count_allocs(|| p_ns.revalidated_policy(&req, &resp_304_ok, T0 + 600));
