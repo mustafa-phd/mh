@@ -780,12 +780,19 @@ pub(crate) struct BidiStreamState {
     pub(crate) pending_fin: bool,
     pub(crate) counted_unstarted: bool,
 }
-#[derive(Clone, Debug, Default)]
+pub(crate) const NOT_STALLED: u32 = u32::MAX;
+#[derive(Clone, Debug)]
 pub(crate) struct PendingOutEntry {
     pub(crate) buf: CursorBuf,
     pub(crate) fin: bool,
     pub(crate) err_retries: u8,
-    pub(crate) stalled: bool,
+    pub(crate) stalled_pos: u32,
+}
+impl Default for PendingOutEntry {
+    #[inline(always)]
+    fn default() -> Self {
+        Self { buf: CursorBuf::default(), fin: false, err_retries: 0, stalled_pos: NOT_STALLED }
+    }
 }
 #[derive(Clone, Debug, Default)]
 struct BidiStreamEntry {
@@ -1033,11 +1040,26 @@ impl TransportBidiState {
         self.streams.get_mut(sid).and_then(|e| e.in_state.as_mut())
     }
     #[inline]
+    fn remove_stalled_at(&mut self, pos: u32) {
+        let idx = pos as usize;
+        if idx < self.stalled_buf.len() {
+            self.stalled_buf.swap_remove(idx);
+            if let Some(&moved_sid) = self.stalled_buf.get(idx)
+                && let Some(e) = self.streams.get_mut(moved_sid).and_then(|e| e.out_queue.as_mut())
+            {
+                e.stalled_pos = pos;
+            }
+        }
+    }
+    #[inline]
     pub(crate) fn insert_and_enqueue_out(&mut self, sid: u64, entry: PendingOutEntry, prio: H3Priority) {
         self.out_bytes = self.out_bytes.saturating_add(entry.buf.len());
         let prev = self.streams.get_or_insert_with(sid, BidiStreamEntry::default).out_queue.replace(entry);
         if let Some(prev) = prev {
             self.out_bytes = self.out_bytes.saturating_sub(prev.buf.len());
+            if prev.stalled_pos != NOT_STALLED {
+                self.remove_stalled_at(prev.stalled_pos);
+            }
         } else {
             self.out_queue_count += 1;
         }
@@ -1048,6 +1070,9 @@ impl TransportBidiState {
     fn detach_out_queue(&mut self, sid: u64, q: &PendingOutEntry) {
         self.out_queue_count = self.out_queue_count.saturating_sub(1);
         self.out_bytes = self.out_bytes.saturating_sub(q.buf.len());
+        if q.stalled_pos != NOT_STALLED {
+            self.remove_stalled_at(q.stalled_pos);
+        }
         if let Some(s) = self.sched.as_deref_mut() {
             s.remove(sid);
         }
@@ -1127,18 +1152,27 @@ impl TransportBidiState {
             s.on_stream_blocked(sid);
         }
         if let Some(e) = self.streams.get_mut(sid).and_then(|e| e.out_queue.as_mut())
-            && !e.stalled
+            && e.stalled_pos == NOT_STALLED
+            && let Ok(pos) = u32::try_from(self.stalled_buf.len())
+            && pos < NOT_STALLED
         {
-            e.stalled = true;
+            e.stalled_pos = pos;
             self.stalled_buf.push(sid);
         }
     }
     #[inline]
     pub(crate) fn mark_writable(&mut self, sid: u64) {
-        if let Some(e) = self.streams.get_mut(sid).and_then(|e| e.out_queue.as_mut())
-            && e.stalled
+        let pos = if let Some(e) = self.streams.get_mut(sid).and_then(|e| e.out_queue.as_mut())
+            && e.stalled_pos != NOT_STALLED
         {
-            e.stalled = false;
+            let p = e.stalled_pos;
+            e.stalled_pos = NOT_STALLED;
+            Some(p)
+        } else {
+            None
+        };
+        if let Some(p) = pos {
+            self.remove_stalled_at(p);
             if let Some(s) = self.sched.as_deref_mut() {
                 s.on_stream_writable(sid);
             }
@@ -1149,9 +1183,9 @@ impl TransportBidiState {
         if let Some(s) = self.sched.as_deref_mut() {
             for &sid in &self.stalled_buf {
                 if let Some(e) = self.streams.get_mut(sid).and_then(|e| e.out_queue.as_mut())
-                    && e.stalled
+                    && e.stalled_pos != NOT_STALLED
                 {
-                    e.stalled = false;
+                    e.stalled_pos = NOT_STALLED;
                     s.on_stream_writable(sid);
                 }
             }

@@ -2476,4 +2476,101 @@ mod qpack_security {
         enc.feed_decoder_stream(&dec_stream).unwrap();
         assert_eq!(enc.known_received_count(), target_rics[3]);
     }
+
+    #[test]
+    fn p1_6e047dc7_qpack_dyn_index_grows_past_512_entries_without_cliff() {
+        let mut tbl = QpackDynamicTable::with_seed(256 * 1024, 0x1234_5678);
+        let n = 1500usize;
+        for i in 0..n {
+            let name = format!("x-scale-{i:04}");
+            let val = format!("value-{i:04}-payload");
+            tbl.insert(name.as_bytes(), val.as_bytes()).unwrap();
+        }
+        assert_eq!(tbl.len(), n);
+        for i in [0usize, 1, 511, 512, 513, 1023, 1024, 1499] {
+            let name = format!("x-scale-{i:04}");
+            let val = format!("value-{i:04}-payload");
+            assert_eq!(tbl.find(name.as_bytes(), val.as_bytes()), Some((i as u64, true)));
+            assert_eq!(tbl.find(name.as_bytes(), b"other"), Some((i as u64, false)));
+        }
+        // Full encoder -> decoder roundtrip with >512 dynamic entries.
+        let mut enc = QpackEncoder::with_seed(256 * 1024, true, 0xabcd);
+        let mut dec = QpackDecoder::with_seed(256 * 1024, 64, 0xabcd);
+        let (mut fs, mut es, mut sc) = (Vec::new(), Vec::new(), QpackScratch::new());
+        for i in 0..700u64 {
+            let name = format!("x-hdr-{i:04}");
+            let val = format!("val-{i:04}");
+            fs.clear();
+            es.clear();
+            enc.encode_field_section_for_stream(i * 4, &[(name.as_bytes(), val.as_bytes())], &mut fs, Some(&mut es));
+            if !es.is_empty() {
+                dec.feed_encoder_stream(&es).unwrap();
+            }
+            dec.decode_field_section(&fs, &mut sc, 65_536).unwrap();
+            assert_eq!(sc.get(0), Some((name.as_bytes(), val.as_bytes())));
+            let mut ds = Vec::new();
+            encode_decoder_instruction(QpackDecoderInstruction::SectionAck(i * 4), &mut ds);
+            enc.feed_decoder_stream(&ds).unwrap();
+        }
+        assert!(enc.dynamic_table().len() >= 700);
+        // Re-encoding an early entry must still hit the dynamic table (RIC != 0, no new insertions).
+        fs.clear();
+        es.clear();
+        enc.encode_field_section_for_stream(9996, &[(b"x-hdr-0005", b"val-0005")], &mut fs, Some(&mut es));
+        assert!(es.is_empty() && fs[0] != 0, "warm entry past 512 must hit dynamic index without re-inserting");
+        dec.decode_field_section(&fs, &mut sc, 65_536).unwrap();
+        assert_eq!(sc.get(0), Some((b"x-hdr-0005".as_slice(), b"val-0005".as_slice())));
+    }
+
+    #[test]
+    fn p1_7e2cc438_and_p2_bcdffedb_concurrent_streams_and_lazy_inline_coalescing() {
+        let mut enc = QpackEncoder::with_seed(8192, true, 0x55aa);
+        assert!(enc.max_tracked_sections() >= 4096);
+        let mut dec = QpackDecoder::with_seed(8192, 64, 0x55aa);
+        let mut sc = QpackScratch::new();
+        let hdrs: &[(&[u8], &[u8])] = &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/v1/items"), (b"x-tenant", b"acme-corp")];
+        let (mut fs, mut es) = (Vec::new(), Vec::new());
+        // Warm dynamic table and advance KRC.
+        enc.encode_field_section_for_stream(0, hdrs, &mut fs, Some(&mut es));
+        dec.feed_encoder_stream(&es).unwrap();
+        dec.decode_field_section(&fs, &mut sc, 65_536).unwrap();
+        let mut ds = Vec::new();
+        encode_decoder_instruction(QpackDecoderInstruction::SectionAck(0), &mut ds);
+        enc.feed_decoder_stream(&ds).unwrap();
+
+        // Concurrently encode 512 streams (> old 256 cap, covering both 16 inline slots and spill map) with RIC != 0.
+        for s in 0..512u64 {
+            let sid = s * 4;
+            fs.clear();
+            es.clear();
+            enc.encode_field_section_for_stream(sid, hdrs, &mut fs, Some(&mut es));
+            assert!(es.is_empty() && fs[0] != 0, "stream {sid} must use warm dynamic encoding without falling back to RIC=0");
+            dec.decode_field_section(&fs, &mut sc, 65_536).unwrap();
+            assert_eq!(sc.len(), hdrs.len());
+        }
+        assert_eq!(enc.unacked_section_count(), 512);
+
+        // Cancel odd-indexed streams and ack even-indexed streams out of order.
+        for s in (0..512u64).rev() {
+            let sid = s * 4;
+            ds.clear();
+            let inst = if (s & 1) == 1 { QpackDecoderInstruction::StreamCancellation(sid) } else { QpackDecoderInstruction::SectionAck(sid) };
+            encode_decoder_instruction(inst, &mut ds);
+            enc.feed_decoder_stream(&ds).unwrap();
+        }
+        assert_eq!(enc.unacked_section_count(), 0);
+
+        // Pipelined / repeated warm sections on the same stream (committed_count lazy coalescing).
+        for _ in 0..4 {
+            fs.clear();
+            es.clear();
+            enc.encode_field_section_for_stream(0, hdrs, &mut fs, Some(&mut es));
+            assert!(es.is_empty() && fs[0] != 0);
+        }
+        assert_eq!(enc.unacked_section_count(), 4);
+        for _ in 0..4 {
+            enc.feed_decoder_stream(&[0x80]).unwrap();
+        }
+        assert_eq!(enc.unacked_section_count(), 0);
+    }
 }

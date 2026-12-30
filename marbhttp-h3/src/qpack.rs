@@ -1039,7 +1039,8 @@ fn decode_string_prefixed(buf: &[u8], prefix_bits: u8, h_bit_mask: u8, out: &mut
     shared_decode_string(buf, prefix_bits, h_bit_mask, out, max_out_len).map_err(|e| map_str_err(e, H3Error::Incomplete))
 }
 const DYN_INDEX_MIN_SETS: usize = 8;
-const DYN_INDEX_MAX_SETS: usize = 128;
+const DYN_INDEX_INIT_MAX_SETS: usize = 128;
+const DYN_INDEX_ABS_MAX_SETS: usize = 1 << 20;
 const DYN_SIG_SEED: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
 #[derive(Clone, Debug)]
 struct DynIndexPair {
@@ -1050,10 +1051,16 @@ struct DynIndexPair {
 impl DynIndexPair {
     #[cold]
     #[inline(never)]
+    fn alloc_sets(sets: usize) -> Box<Self> {
+        let sets = sets.next_power_of_two().clamp(DYN_INDEX_MIN_SETS, DYN_INDEX_ABS_MAX_SETS);
+        Box::new(Self { buckets: alloc::vec![[0u64; 4]; sets * 2].into_boxed_slice(), sets, mask: sets - 1 })
+    }
+    #[cold]
+    #[inline(never)]
     fn alloc_boxed(max_capacity: usize) -> Box<Self> {
         let est = (max_capacity / QPACK_ENTRY_OVERHEAD).max(DYN_INDEX_MIN_SETS);
-        let sets = est.next_power_of_two().clamp(DYN_INDEX_MIN_SETS, DYN_INDEX_MAX_SETS);
-        Box::new(Self { buckets: alloc::vec![[0u64; 4]; sets * 2].into_boxed_slice(), sets, mask: sets - 1 })
+        let sets = est.next_power_of_two().clamp(DYN_INDEX_MIN_SETS, DYN_INDEX_INIT_MAX_SETS);
+        Self::alloc_sets(sets)
     }
     #[inline(always)]
     fn clear(&mut self) {
@@ -1288,10 +1295,35 @@ impl QpackDynamicTable {
             marbhttp_header_secure::_swar::splitmix64(crate::default_hash_seed()) | 1
         }
     }
+    #[cold]
+    #[inline(never)]
+    fn grow_index_cold(&mut self) -> bool {
+        let cur_sets = self.indices.as_deref().map_or(DYN_INDEX_MIN_SETS, |i| i.sets);
+        let target = self.arena.len().saturating_mul(2).next_power_of_two().max(cur_sets.saturating_mul(2)).clamp(DYN_INDEX_MIN_SETS, DYN_INDEX_ABS_MAX_SETS);
+        if target <= cur_sets {
+            return false;
+        }
+        let mut next = DynIndexPair::alloc_sets(target);
+        let (seed, dropped, ic) = (self.effective_seed(), self.arena.dropped_count(), self.arena.insert_count());
+        for abs in dropped..ic {
+            if let Some((name, value)) = self.arena.get_absolute(abs) {
+                let (ph, nh) = seeded_hash_pair_and_name(seed, name, value);
+                let tag = abs + 1;
+                next.insert_exact(self.seed_idx(ph), tag);
+                next.insert_name(self.seed_idx(nh), tag);
+            }
+        }
+        self.indices = Some(next);
+        true
+    }
     #[inline(always)]
     fn index_hashed<const INDEXED: bool>(&mut self, abs_idx: u64, pair_hash: u64, name_hash: u64) {
         self.mix_sig(abs_idx, pair_hash);
         if INDEXED {
+            let live = self.arena.len();
+            if self.indices.as_deref().is_some_and(|i| live > i.sets && i.sets < DYN_INDEX_ABS_MAX_SETS) && self.grow_index_cold() {
+                return;
+            }
             let (ps, ns, cap) = (self.seed_idx(pair_hash), self.seed_idx(name_hash), self.max_capacity);
             let idx = self.indices.get_or_insert_with(|| DynIndexPair::alloc_boxed(cap));
             let tag = abs_idx + 1;

@@ -23,6 +23,7 @@
 //! ```
 
 use crate::error::H3ErrorCode;
+use alloc::string::String;
 use alloc::sync::Arc;
 use core::fmt;
 
@@ -184,4 +185,155 @@ pub(crate) struct ColdStats {
     pub(crate) extension_frames_recv: u64,
     pub(crate) extension_uni_streams_opened: u64,
     pub(crate) errors: u64,
+}
+
+impl H3QlogOwner {
+    #[doc = "Returns the IETF qlog lowercase perspective string (`\"local\"` or `\"remote\"`)."]
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Remote => "remote",
+        }
+    }
+}
+
+fn write_json_escaped(s: &str, out: &mut impl fmt::Write) -> fmt::Result {
+    out.write_char('"')?;
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let esc = match ch {
+            '"' => Some("\\\""),
+            '\\' => Some("\\\\"),
+            '\u{08}' => Some("\\b"),
+            '\u{0c}' => Some("\\f"),
+            '\n' => Some("\\n"),
+            '\r' => Some("\\r"),
+            '\t' => Some("\\t"),
+            c if (c as u32) < 0x20 => None,
+            _ => continue,
+        };
+        if start < idx {
+            out.write_str(&s[start..idx])?;
+        }
+        if let Some(e) = esc {
+            out.write_str(e)?;
+        } else {
+            write!(out, "\\u{:04x}", ch as u32)?;
+        }
+        start = idx + ch.len_utf8();
+    }
+    if start < s.len() {
+        out.write_str(&s[start..])?;
+    }
+    out.write_char('"')
+}
+
+impl H3QlogEvent {
+    #[doc = "Returns the IETF `http3-16` / `qpack` qlog event name string (e.g. `\"http3:frame_parsed\"`)."]
+    #[inline]
+    pub const fn event_name(&self) -> &'static str {
+        match self {
+            Self::ParametersSet { .. } => "http3:parameters_set",
+            Self::StreamTypeSet { .. } => "http3:stream_type_set",
+            Self::FrameCreated { .. } => "http3:frame_created",
+            Self::FrameParsed { .. } => "http3:frame_parsed",
+            Self::QpackStreamStateUpdated { .. } => "qpack:state_updated",
+            Self::Error { .. } => "http3:error",
+        }
+    }
+    #[doc = "Writes this event as a single RFC 7464 JSON-SEQ qlog record (`\\x1e{...}\\n`) with timestamp `time_ms` (in milliseconds) into `out`."]
+    pub fn write_json_seq(&self, time_ms: u64, out: &mut impl fmt::Write) -> fmt::Result {
+        write!(out, "\x1e{{\"time\":{time_ms},\"name\":\"{}\",\"data\":{{", self.event_name())?;
+        match *self {
+            Self::ParametersSet { owner, max_field_section_size, qpack_max_table_capacity, qpack_blocked_streams, enable_connect_protocol, h3_datagram } => {
+                write!(out, "\"owner\":\"{}\",", owner.as_str())?;
+                if let Some(max_hdr) = max_field_section_size {
+                    write!(out, "\"max_field_section_size\":{max_hdr},")?;
+                }
+                write!(
+                    out,
+                    "\"qpack_max_table_capacity\":{qpack_max_table_capacity},\"qpack_blocked_streams\":{qpack_blocked_streams},\"enable_connect_protocol\":{enable_connect_protocol},\"h3_datagram\":{h3_datagram}"
+                )?;
+            }
+            Self::StreamTypeSet { owner, stream_id, stream_type } => {
+                write!(out, "\"owner\":\"{}\",\"stream_id\":{stream_id},\"stream_type\":{stream_type}", owner.as_str())?;
+            }
+            Self::FrameCreated { stream_id, frame_type, length } | Self::FrameParsed { stream_id, frame_type, length } => {
+                write!(out, "\"stream_id\":{stream_id},\"frame_type\":{frame_type},\"length\":{length}")?;
+            }
+            Self::QpackStreamStateUpdated { owner, is_encoder, bytes, insert_count, known_received_count } => {
+                write!(out, "\"owner\":\"{}\",\"is_encoder\":{is_encoder},\"bytes\":{bytes},\"insert_count\":{insert_count},\"known_received_count\":{known_received_count}", owner.as_str())?;
+            }
+            Self::Error { code, stream_id } => {
+                write!(out, "\"error_code\":{}", code.as_u64())?;
+                if let Some(sid) = stream_id {
+                    write!(out, ",\"stream_id\":{sid}")?;
+                }
+            }
+        }
+        out.write_str("}}\n")
+    }
+    #[doc = "Serializes this event into a single RFC 7464 JSON-SEQ qlog record (`\\x1e{...}\\n`) with timestamp `time_ms` (in milliseconds)."]
+    pub fn to_json_seq(&self, time_ms: u64) -> String {
+        let mut s = String::with_capacity(128);
+        let _ = self.write_json_seq(time_ms, &mut s);
+        s
+    }
+}
+
+/// Writes an IETF qlog JSON-SEQ file header record (`\x1e{...}\n`) declaring `qlog_format: "JSON-SEQ"`,
+/// `qlog_version: "0.4"`, `title`, `vantage_point`, and the `http3-16` event schema into `out`.
+pub fn write_qlog_json_seq_header(title: &str, vantage_point: &str, out: &mut impl fmt::Write) -> fmt::Result {
+    out.write_str("\x1e{\"qlog_format\":\"JSON-SEQ\",\"qlog_version\":\"0.4\",\"title\":")?;
+    write_json_escaped(title, out)?;
+    out.write_str(",\"trace\":{\"vantage_point\":{\"type\":")?;
+    write_json_escaped(vantage_point, out)?;
+    out.write_str("},\"event_schemas\":[\"urn:ietf:params:qlog:events:http3-16\"]}}\n")
+}
+
+/// Formats an IETF qlog JSON-SEQ file header record (`\x1e{...}\n`) as a [`String`].
+pub fn qlog_json_seq_header(title: &str, vantage_point: &str) -> String {
+    let mut s = String::with_capacity(160 + title.len() + vantage_point.len());
+    let _ = write_qlog_json_seq_header(title, vantage_point, &mut s);
+    s
+}
+
+/// In-memory [`H3QlogObserver`] that records HTTP/3 qlog events directly in IETF JSON-SEQ (`\x1e...\n`) format.
+#[cfg(feature = "std")]
+#[derive(Debug)]
+pub struct H3QlogJsonSeqCollector {
+    start: std::time::Instant,
+    state: std::sync::Mutex<(String, usize)>,
+}
+
+#[cfg(feature = "std")]
+impl H3QlogJsonSeqCollector {
+    #[doc = "Creates a new JSON-SEQ qlog collector pre-populated with the RFC 7464 qlog file header record."]
+    pub fn new(title: &str, vantage_point: &str) -> Self {
+        Self { start: std::time::Instant::now(), state: std::sync::Mutex::new((qlog_json_seq_header(title, vantage_point), 0)) }
+    }
+    #[doc = "Returns the number of qlog events recorded so far (excluding the initial header record)."]
+    pub fn event_count(&self) -> usize {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).1
+    }
+    #[doc = "Returns a cloned snapshot of the accumulated JSON-SEQ qlog document."]
+    pub fn snapshot(&self) -> String {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0.clone()
+    }
+    #[doc = "Drains and returns the accumulated JSON-SEQ records, leaving an empty buffer for incremental flushing."]
+    pub fn take(&self) -> String {
+        let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        core::mem::take(&mut guard.0)
+    }
+}
+
+#[cfg(feature = "std")]
+impl H3QlogObserver for H3QlogJsonSeqCollector {
+    fn on_event(&self, event: H3QlogEvent) {
+        let elapsed_ms = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = event.write_json_seq(elapsed_ms, &mut guard.0);
+        guard.1 = guard.1.saturating_add(1);
+    }
 }

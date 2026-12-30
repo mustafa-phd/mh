@@ -2563,6 +2563,29 @@ impl H3Connection {
         }
         Ok(ev)
     }
+    pub(crate) fn feed_push_data_chunk<'a>(&mut self, stream_id: u64, payload: &'a [u8], is_last: bool) -> Result<H3Event<'a>, H3Error> {
+        self.ensure_client_push_stream(stream_id)?;
+        let Some(&st) = self.ext.as_deref().and_then(|e| e.push_streams.get(stream_id)) else { return Err(H3Error::IdError) };
+        if let Err(e) = (|| -> Result<(), H3Error> {
+            bail_if!(!st.headers_received() || st.awaiting_final_response() || st.trailers_received() || st.trailers_pending(), H3Error::FrameUnexpected);
+            if payload.is_empty() && !is_last {
+                self.note_control_frame()?;
+            }
+            let mut next_st = st;
+            next_st.push_body(payload.len())?;
+            if is_last {
+                next_st.finish_body()?;
+                self.remove_push_stream(stream_id, st.push_id);
+            } else if let Some(p) = self.ext_mut().push_streams.get_mut(stream_id) {
+                p.req.body_remaining = next_st.req.body_remaining;
+            }
+            Ok(())
+        })() {
+            self.abort_push_stream(stream_id, st.push_id, false);
+            return Err(e);
+        }
+        Ok(H3Event::PushData { stream_id, push_id: st.push_id, data: payload, fin: is_last })
+    }
     #[doc = "Processes a single HTTP/3 frame from a bound incoming Push unidirectional stream, emitting `PushHeaders`, `PushData`, `PushTrailers`, `HeadersBlocked`, or `Ignored`."]
     pub fn feed_push_frame<'a>(&mut self, stream_id: u64, buf: &'a [u8], fin: bool) -> Result<(H3Event<'a>, usize), H3Error> {
         self.ensure_client_push_stream(stream_id)?;
@@ -2594,27 +2617,7 @@ impl H3Connection {
                 };
                 self.finalize_push_headers(stream_id, st.push_id, ric, is_last, is_trailers).inspect_err(|_| self.abort_push_stream(stream_id, st.push_id, false))?
             }
-            H3Frame::Data { payload } => {
-                if let Err(e) = (|| -> Result<(), H3Error> {
-                    bail_if!(!st.headers_received() || st.awaiting_final_response() || st.trailers_received() || st.trailers_pending(), H3Error::FrameUnexpected);
-                    if payload.is_empty() && !is_last {
-                        self.note_control_frame()?;
-                    }
-                    let mut next_st = st;
-                    next_st.push_body(payload.len())?;
-                    if is_last {
-                        next_st.finish_body()?;
-                        self.remove_push_stream(stream_id, st.push_id);
-                    } else if let Some(p) = self.ext_mut().push_streams.get_mut(stream_id) {
-                        p.req.body_remaining = next_st.req.body_remaining;
-                    }
-                    Ok(())
-                })() {
-                    self.abort_push_stream(stream_id, st.push_id, false);
-                    return Err(e);
-                }
-                H3Event::PushData { stream_id, push_id: st.push_id, data: payload, fin: is_last }
-            }
+            H3Frame::Data { payload } => self.feed_push_data_chunk(stream_id, payload, is_last)?,
             H3Frame::Unknown { frame_type, payload } => {
                 self.note_control_frame()?;
                 if is_last {
@@ -3469,6 +3472,12 @@ impl H3Connection {
     }
     #[inline(always)]
     pub(crate) fn feed_request_frame_with<'a, F: FnOnce(H3Event<'a>, &Self)>(&mut self, stream_id: u64, buf: &'a [u8], fin: bool, on_event: F) -> Result<(bool, usize), H3Error> {
+        if buf.first() == Some(&0x00)
+            && (buf.get(1).is_some_and(|&b| b >= 0x80) || self.config.max_frame_payload_size < 16_384)
+            && crate::H3FrameHeader::decode(buf).is_ok_and(|(h, _)| h.length > self.config.max_frame_payload_size as u64)
+        {
+            return Err(H3Error::Incomplete);
+        }
         let (ev, consumed) = self.feed_request_frame(stream_id, buf, fin)?;
         let blocked = matches!(ev, H3Event::HeadersBlocked { .. });
         on_event(ev, self);
