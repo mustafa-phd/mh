@@ -859,6 +859,130 @@ fn drain_vec_out(out_buf: &mut alloc::vec::Vec<u8>, out_pos: &mut usize, output:
     }
 }
 
+#[cfg(feature = "alloc")]
+#[cold]
+#[inline(never)]
+fn alloc_boxed<T>(init: fn() -> T) -> alloc::boxed::Box<T> {
+    alloc::boxed::Box::new(init())
+}
+
+#[cfg(feature = "alloc")]
+#[inline(always)]
+fn ensure_boxed<T>(slot: &mut Option<alloc::boxed::Box<T>>, init: fn() -> T) -> &mut T {
+    slot.get_or_insert_with(|| alloc_boxed(init))
+}
+
+#[cfg(feature = "alloc")]
+#[derive(Clone, Debug)]
+struct HashChain4<const HASH_BITS: usize, const PREV_SIZE: usize, const MAX_DIST: usize, const MAX_MATCH: usize> {
+    head: alloc::vec::Vec<u32>,
+    prev: alloc::vec::Vec<u16>,
+}
+
+#[cfg(feature = "alloc")]
+impl<const HASH_BITS: usize, const PREV_SIZE: usize, const MAX_DIST: usize, const MAX_MATCH: usize> HashChain4<HASH_BITS, PREV_SIZE, MAX_DIST, MAX_MATCH> {
+    const HASH_SIZE: usize = 1 << HASH_BITS;
+    const HASH_SHIFT: u32 = 32 - (HASH_BITS as u32);
+    const PREV_MASK: usize = PREV_SIZE - 1;
+    const NO_POS: u32 = 0;
+
+    #[inline(always)]
+    const fn new() -> Self {
+        Self { head: alloc::vec::Vec::new(), prev: alloc::vec::Vec::new() }
+    }
+
+    fn reset(&mut self) {
+        if !self.head.is_empty() {
+            self.head.fill(Self::NO_POS);
+        }
+    }
+
+    fn ensure_tables(&mut self, use_prev: bool) {
+        if self.head.is_empty() {
+            self.head.resize(Self::HASH_SIZE, Self::NO_POS);
+        }
+        if use_prev && self.prev.is_empty() {
+            self.prev.resize(PREV_SIZE, 0);
+        }
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, win: &[u8], pos: usize, win_base: u32, use_prev: bool) -> u32 {
+        let gpos = win_base + (pos as u32);
+        let h = hash4(win, pos, Self::HASH_SHIFT);
+        let cand = self.head[h];
+        self.head[h] = gpos;
+        if use_prev {
+            let delta = if cand >= win_base && cand < gpos && gpos - cand <= u32::from(u16::MAX) { (gpos - cand) as u16 } else { 0 };
+            self.prev[pos & Self::PREV_MASK] = delta;
+        }
+        cand
+    }
+
+    #[inline(always)]
+    fn probe(&self, win: &[u8], pos: usize, win_base: u32, mut cand: u32, max_chain: usize, mut best: (usize, usize)) -> (usize, usize) {
+        let gpos = win_base + (pos as u32);
+        let use_prev = max_chain > 1;
+        let min_cand = gpos.saturating_sub(MAX_DIST as u32).max(win_base);
+        let max_m = (win.len() - pos).min(MAX_MATCH);
+        let mut probes = 0usize;
+        while cand >= min_cand && cand < gpos && probes < max_chain {
+            let c = (cand - win_base) as usize;
+            if le_u32(win, c) == le_u32(win, pos) {
+                let mlen = match_len_u64(win, c, pos, 4, max_m);
+                if mlen > best.0 {
+                    best = (mlen, pos - c);
+                    if best.0 >= 64 {
+                        break;
+                    }
+                }
+            }
+            probes += 1;
+            if !use_prev || probes >= max_chain {
+                break;
+            }
+            let d = self.prev[c & Self::PREV_MASK];
+            if d == 0 {
+                break;
+            }
+            cand = cand.saturating_sub(u32::from(d));
+        }
+        best
+    }
+
+    #[inline(always)]
+    fn insert_intermediate(&mut self, win: &[u8], pos: usize, best_len: usize, win_base: u32, use_prev: bool) {
+        let insert_end = (pos + best_len).min(win.len().saturating_sub(3));
+        let mut ip = pos + 1;
+        let max_ins = pos + 3;
+        while ip < insert_end && ip <= max_ins {
+            let _ = self.insert(win, ip, win_base, use_prev);
+            ip += 1;
+        }
+    }
+
+    fn slide_window(&mut self, window: &mut alloc::vec::Vec<u8>, block_start: &mut usize, win_base: &mut u32) {
+        let len = window.len();
+        if len > PREV_SIZE {
+            let drop_len = len - PREV_SIZE;
+            window.copy_within(drop_len..len, 0);
+            window.truncate(PREV_SIZE);
+            *block_start = window.len();
+            match win_base.checked_add(drop_len as u32) {
+                Some(nb) if nb < u32::MAX - (PREV_SIZE as u32 * 2) => {
+                    *win_base = nb;
+                }
+                _ => {
+                    *win_base = 1;
+                    self.reset();
+                }
+            }
+        } else {
+            *block_start = len;
+        }
+    }
+}
+
 /// Shared LSB-first bit-writer used by DEFLATE, Zstandard, and Brotli encoders.
 #[cfg(feature = "alloc")]
 struct LsbBitWriter<'a> {
@@ -1076,13 +1200,12 @@ impl RingWindow {
     }
 }
 
-/// Stack-allocated Moffat-Katajainen length-limited Huffman code-length builder (`N <= 1024`, `max_bits <= 15`).
+/// Scratch-backed Moffat-Katajainen length-limited Huffman code-length builder (`N <= 1024`, `max_bits <= 15`).
 #[cfg(feature = "alloc")]
 #[inline(never)]
-fn build_huff_lengths<const N: usize>(freqs: &[u32], max_bits: u8, lens: &mut [u8]) {
-    let limit = freqs.len().min(lens.len()).min(N);
+fn build_huff_lengths_with_scratch(freqs: &[u32], max_bits: u8, lens: &mut [u8], a: &mut [u32], sym_ids: &mut [u16]) {
+    let limit = freqs.len().min(lens.len()).min(a.len()).min(sym_ids.len());
     lens[..limit].fill(0);
-    let mut a = [0u32; N];
     let mut n = 0usize;
     for (s, &f) in freqs[..limit].iter().enumerate() {
         if f > 0 {
@@ -1098,7 +1221,6 @@ fn build_huff_lengths<const N: usize>(freqs: &[u32], max_bits: u8, lens: &mut [u
         return;
     }
     a[..n].sort_unstable();
-    let mut sym_ids = [0u16; N];
     for i in 0..n {
         sym_ids[i] = (a[i] & 0x3FF) as u16;
         a[i] >>= 10;
@@ -1187,6 +1309,15 @@ fn build_huff_lengths<const N: usize>(freqs: &[u32], max_bits: u8, lens: &mut [u
             lens[sym_ids[sym_idx] as usize] = d as u8;
         }
     }
+}
+
+/// Stack-allocated Moffat-Katajainen length-limited Huffman code-length builder (`N <= 1024`, `max_bits <= 15`).
+#[cfg(feature = "alloc")]
+#[inline(never)]
+fn build_huff_lengths<const N: usize>(freqs: &[u32], max_bits: u8, lens: &mut [u8]) {
+    let mut a = [0u32; N];
+    let mut sym_ids = [0u16; N];
+    build_huff_lengths_with_scratch(freqs, max_bits, lens, &mut a, &mut sym_ids);
 }
 
 /// Builds LSB-first bit-reversed canonical Huffman codes from symbol bit-lengths (`lens <= 15`).
@@ -3620,7 +3751,7 @@ mod deflate {
 
     impl CompressionLevel {
         #[inline(always)]
-        const fn max_chain(self) -> usize {
+        pub(super) const fn max_chain(self) -> usize {
             match self {
                 Self::None => 0,
                 Self::Fast => 1,
@@ -5280,16 +5411,24 @@ mod std_io {
             if self.prepare_read()? {
                 return Ok(0);
             }
-            let mut tmp = [0u8; 8192];
+            const CHUNK: usize = 8192;
             let start = out.len();
             loop {
-                let (produced, finished) = self.step_read(&mut tmp)?;
-                if produced > 0 {
-                    out.extend_from_slice(&tmp[..produced]);
-                }
-                if finished {
-                    self.check_trailing_eof()?;
-                    return Ok(out.len() - start);
+                let cur = out.len();
+                let target = cur.saturating_add(CHUNK);
+                out.resize(target, 0);
+                match self.step_read(&mut out[cur..target]) {
+                    Ok((produced, finished)) => {
+                        out.truncate(cur + produced);
+                        if finished {
+                            self.check_trailing_eof()?;
+                            return Ok(out.len() - start);
+                        }
+                    }
+                    Err(e) => {
+                        out.truncate(cur);
+                        return Err(e);
+                    }
                 }
             }
         }

@@ -505,6 +505,18 @@ impl<B: Body, F: FnMut(BodyFrame<B::Data, B::Trailers>) -> BodyFrame<D2, T2>, D2
         }
     }
 }
+macro_rules! impl_forward_body_meta {
+    () => {
+        #[inline(always)]
+        fn is_end_stream(&self) -> bool {
+            self.inner.is_end_stream()
+        }
+        #[inline(always)]
+        fn size_hint(&self) -> SizeHint {
+            self.inner.size_hint()
+        }
+    };
+}
 def_fn_combinator!(MapErr, "Streaming [`Body`] combinator applying a mapping closure `F` to any yielded error.", "Creates a new [`MapErr`] combinator over `inner` and error-mapping function `f`.");
 impl<B: Body, F: FnMut(B::Error) -> E2, E2> Body for MapErr<B, F> {
     type Data = B::Data;
@@ -514,14 +526,7 @@ impl<B: Body, F: FnMut(B::Error) -> E2, E2> Body for MapErr<B, F> {
     fn next_frame(&mut self) -> NextFrame<B::Data, B::Trailers, E2> {
         self.inner.next_frame().map_err(&mut self.f)
     }
-    #[inline(always)]
-    fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
-    }
-    #[inline(always)]
-    fn size_hint(&self) -> SizeHint {
-        self.inner.size_hint()
-    }
+    impl_forward_body_meta!();
 }
 def_fn_combinator!(InspectFrame, "Streaming [`Body`] combinator invoking an inspection closure `F` on every yielded [`BodyFrame`].", "Creates a new [`InspectFrame`] combinator over `inner` and inspection closure `f`.");
 impl<B: Body, F: FnMut(&BodyFrame<B::Data, B::Trailers>)> Body for InspectFrame<B, F> {
@@ -536,14 +541,7 @@ impl<B: Body, F: FnMut(&BodyFrame<B::Data, B::Trailers>)> Body for InspectFrame<
         }
         Ok(frame)
     }
-    #[inline(always)]
-    fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
-    }
-    #[inline(always)]
-    fn size_hint(&self) -> SizeHint {
-        self.inner.size_hint()
-    }
+    impl_forward_body_meta!();
 }
 def_fn_combinator!(InspectErr, "Streaming [`Body`] combinator invoking an inspection closure `F` on every yielded error.", "Creates a new [`InspectErr`] combinator over `inner` and error-inspection closure `f`.");
 impl<B: Body, F: FnMut(&B::Error)> Body for InspectErr<B, F> {
@@ -558,14 +556,7 @@ impl<B: Body, F: FnMut(&B::Error)> Body for InspectErr<B, F> {
         }
         res
     }
-    #[inline(always)]
-    fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
-    }
-    #[inline(always)]
-    fn size_hint(&self) -> SizeHint {
-        self.inner.size_hint()
-    }
+    impl_forward_body_meta!();
 }
 #[doc = "Static-dispatch sum [`Body`] delegating to either a [`Self::Left`] or [`Self::Right`] body."]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

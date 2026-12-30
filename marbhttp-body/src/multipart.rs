@@ -3013,31 +3013,12 @@ impl<R, D, const BUF: usize> MultipartReader<R, D, BUF> {
     pub const fn constraints(&self) -> Option<&MultipartConstraints> {
         self.constraints.as_ref()
     }
-    #[doc = "Returns a shared reference to the underlying multipart decoder."]
-    #[inline(always)]
-    pub const fn decoder(&self) -> &D {
-        &self.decoder
-    }
-    #[doc = "Returns a mutable reference to the underlying multipart decoder."]
-    #[inline(always)]
-    pub const fn decoder_mut(&mut self) -> &mut D {
-        &mut self.decoder
-    }
     #[doc = "Returns `true` once the closing `--boundary--` delimiter has been reached cleanly."]
     #[inline(always)]
     pub const fn is_done(&self) -> bool {
         self.done
     }
-    #[doc = "Returns any unconsumed bytes remaining in the internal read buffer."]
-    #[inline(always)]
-    pub fn remaining_buffered(&self) -> &[u8] {
-        self.io.buffered()
-    }
-    #[doc = "Consumes this reader and returns the underlying `R`."]
-    #[inline]
-    pub fn into_inner(self) -> R {
-        self.io.into_inner()
-    }
+    crate::io::impl_stream_reader_accessors!(D, "multipart decoder");
 }
 #[cfg(feature = "std")]
 impl<R: std::io::Read, D: MultipartStreamDecoder, const BUF: usize> MultipartReader<R, D, BUF> {
