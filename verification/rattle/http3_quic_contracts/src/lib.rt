@@ -7,6 +7,8 @@
 
 #![targets("x86_64-linux")]
 
+ghost { from native.List use get_elem? as item_at };
+
 /// Enforces RFC 9114 §6.2.1 uniqueness of a peer critical unidirectional stream
 /// (Control `0x00`, QPACK Encoder `0x02`, or QPACK Decoder `0x03`).
 #[total]
@@ -76,7 +78,33 @@ pub fn is_valid_masque_prefix_len(is_ipv6: bool, prefix_len: u8) -> bool
     ensures { prefix_len ≡ 0 → result ≡ false }
     ensures { is_ipv6 ≡ false → prefix_len > 32 → result ≡ false }
     ensures { is_ipv6 ≡ true → prefix_len > 128 → result ≡ false }
+    ensures { is_ipv6 ≡ false → 1 ≤ prefix_len → prefix_len ≤ 32 → result ≡ true }
+    ensures { is_ipv6 ≡ true → 1 ≤ prefix_len → prefix_len ≤ 128 → result ≡ true }
 {
     let max_bits = if is_ipv6 { 128 } else { 32 };
     prefix_len >= 1 && prefix_len <= max_bits
+}
+
+/// Validates a sequence of RFC 9114 §7.2.6 `GOAWAY` stream IDs is monotonically
+/// non-increasing (`ids[i] <= ids[i - 1]` for all `i > 0`).
+#[total]
+pub fn validate_goaway_sequence(ids: &[u64]) -> bool
+    ensures empty_ok { length ids.now ≡ 0 → result ≡ true }
+    ensures monotone {
+        result ≡ true → (j : ℕ) → j + 1 < length ids.now
+        → (a b : ℕ) → item_at ids.now j ≡ Some a → item_at ids.now (j + 1) ≡ Some b
+        → b ≤ a
+    }
+{
+    if ids.len() <= 1 {
+        return true;
+    }
+    let mut i = 1;
+    while i < ids.len() {
+        if ids[i] > ids[i - 1] {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }

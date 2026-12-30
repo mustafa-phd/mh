@@ -7,6 +7,8 @@
 
 #![targets("x86_64-linux")]
 
+ghost { from native.List use get_elem? as item_at };
+
 /// Shifts a byte span `(off, len)` from a suffix buffer `buf[lead..]` back into
 /// the full buffer coordinate space while preserving bounds.
 #[total]
@@ -37,7 +39,7 @@ pub fn clamped_tail_offset(pos: usize, total: usize, width: usize) -> usize
 }
 
 /// Scalar reference predicate for HTTP reason-phrase stop bytes (`b < 0x20 || b >= 0x7f`),
-/// matching `marbhttp-header/src/simd.rs::scan_reason_fast_{sse2,avx2}`.
+/// matching `marbhttp-header/src/simd.rs::scan_reason_fast_sse2`.
 #[total]
 pub fn is_reason_stop_scalar(b: u8) -> bool
     ensures { result ≡ (ltb b 32 || leb 127 b) }
@@ -46,7 +48,7 @@ pub fn is_reason_stop_scalar(b: u8) -> bool
 }
 
 /// Scalar reference predicate for HTTP request-target stop bytes (`b <= 0x20 || b >= 0x7f`),
-/// matching `marbhttp-header/src/simd.rs::path_scan_avx2_32`.
+/// matching `marbhttp-header/src/simd.rs::path_scan_inner`.
 #[total]
 pub fn is_path_stop_scalar(b: u8) -> bool
     ensures { result ≡ (leb b 32 || leb 127 b) }
@@ -65,4 +67,25 @@ pub fn fold_ascii_byte(b: u8) -> u8
     } else {
         b
     }
+}
+
+/// Scans a slice starting at `start` until the first HTTP request-target stop byte
+/// (`b <= 0x20 || b >= 0x7f`), returning the end offset `start <= result <= buf.len()`.
+#[total]
+pub fn scan_path_end_scalar(buf: &[u8], start: usize) -> usize
+    requires { start ≤ length buf.now }
+    ensures bounds { (start ≤ result) × (result ≤ length buf.now) }
+    ensures valid_prefix {
+        (j : ℕ) → start ≤ j → j < result
+        → (b : ℕ) → item_at buf.now j ≡ Some b → (33 ≤ b) × (b < 127)
+    }
+{
+    let mut i = start;
+    while i < buf.len() {
+        if is_path_stop_scalar(buf[i]) {
+            return i;
+        }
+        i += 1;
+    }
+    i
 }

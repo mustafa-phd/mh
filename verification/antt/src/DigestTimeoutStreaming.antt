@@ -1,0 +1,208 @@
+-- Digest Verification (RFC 9530), Body Timeout Guard, and Streaming Body Parsers
+-- (`form.rs`, `sse.rs`, `ndjson.rs`) State & Arithmetic Invariants
+--
+-- Stage 1 formal model only (does not by itself claim Rust or Rattle code parity;
+-- Stage 2 must compile and verify the corresponding .rt implementations).
+--
+-- Rust module mapping:
+--   - marbhttp-body-secure/src/digest.rs & marbhttp-body/src/digest.rs:
+--       * VerifyDigestBody inner-error sticky latching (Wave 94), SHA-256/SHA-512 verification
+--   - marbhttp-body-secure/src/timeout.rs:
+--       * BodyTimeoutGuard (sub_ts, exceeds_duration, check_deadlines, record_progress, latched_error)
+--   - marbhttp-body/src/form.rs & marbhttp-body-secure/src/form.rs:
+--       * FormDecoder state machine, field count & total byte caps
+--   - marbhttp-body/src/sse.rs & marbhttp-body-secure/src/sse.rs:
+--       * SseDecoder state machine, event field/byte/total caps, CRLF/NUL rejection
+--   - marbhttp-body/src/ndjson.rs:
+--       * NdjsonDecoder (NDJSON & RFC 7464 JSON-SEQ) state machine, record/byte caps
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+
+infix 4 ◌≡◌
+abbrev pub ◌≡◌ {ℓ} : {A : Type ℓ} → A → A → Type ℓ
+◌≡◌ {A = A} a b = (i : 𝕀) → A [ i = 0 ↦ a | i = 1 ↦ b ]
+
+abbrev pub refl {ℓ} : {A : Type ℓ} {a : A} → a ≡ a
+refl {a = a} = λ _. a
+
+pub data Bool : Type 0 where
+  false true : Bool
+
+abbrev pub not : Bool → Bool
+not true = false
+not false = true
+
+infixl 35 ◌&&◌
+abbrev pub ◌&&◌ : Bool → Bool → Bool
+true && b = b
+false && b = false
+
+abbrev pub cond {ℓ} : {A : Type ℓ} → Bool → A → A → A
+cond true x y = x
+cond false x y = y
+
+pub data Option (A : Type 0) : Type 0 where
+  none : Option A
+  some : A → Option A
+
+pub data List (A : Type 0) : Type 0 where
+  nil : List A
+  cons : A → List A → List A
+
+abbrev pub append : {A : Type 0} → List A → List A → List A
+append nil ys = ys
+append (cons x xs) ys = cons x (append xs ys)
+
+-- ---------------------------------------------------------------------------
+-- 1. RFC 9530 Digest Verification (`VerifyDigestBody`)
+-- ---------------------------------------------------------------------------
+
+pub data DigestAlg : Type 0 where
+  algSha256 : DigestAlg
+  algSha512 : DigestAlg
+
+abbrev pub digest_byte_len : DigestAlg → ℕ
+digest_byte_len algSha256 = 32
+digest_byte_len algSha512 = 64
+
+pub data DigestPhase : Type 0 where
+  dgStreaming : DigestPhase
+  dgVerified : DigestPhase
+  dgInnerErr : DigestPhase
+  dgMismatch : DigestPhase
+
+pub data DigestEvent : Type 0 where
+  dgChunk : DigestEvent
+  dgInnerFail : DigestEvent
+  dgEofMatch : DigestEvent
+  dgEofMismatch : DigestEvent
+
+-- Models Wave 94 `marbhttp-body-secure/src/digest.rs::VerifyDigestBody`:
+-- Once an inner body error occurs, it latches permanently in `dgInnerErr` so subsequent
+-- polls never report false verification success (`dgVerified`).
+abbrev pub digest_step : DigestPhase → DigestEvent → DigestPhase
+digest_step dgVerified _ = dgVerified
+digest_step dgInnerErr _ = dgInnerErr
+digest_step dgMismatch _ = dgMismatch
+digest_step dgStreaming ev = elim ev [
+    dgChunk ↦ dgStreaming
+  | dgInnerFail ↦ dgInnerErr
+  | dgEofMatch ↦ dgVerified
+  | dgEofMismatch ↦ dgMismatch
+  ]
+
+-- Theorem 1 (`marbhttp-body-secure/src/digest.rs::VerifyDigestBody`, Wave 94):
+-- Terminal states `dgInnerErr`, `dgMismatch`, and `dgVerified` are absorbing;
+-- an inner error can never transition to `dgVerified` even if `dgEofMatch` is later fed.
+pub digest_inner_error_is_sticky :
+    (ev : DigestEvent) → digest_step dgInnerErr ev ≡ dgInnerErr
+digest_inner_error_is_sticky ev = refl
+
+pub digest_mismatch_is_sticky :
+    (ev : DigestEvent) → digest_step dgMismatch ev ≡ dgMismatch
+digest_mismatch_is_sticky ev = refl
+
+-- Theorem 2 (RFC 9530 SHA-256 / SHA-512 output sizes):
+-- SHA-256 produces 32 bytes and SHA-512 produces 64 bytes (both strictly positive and <= 64).
+pub digest_alg_lengths_bounded :
+    (alg : DigestAlg) → (0 < digest_byte_len alg) × (digest_byte_len alg ≤ 64)
+digest_alg_lengths_bounded algSha256 = (omega, omega)
+digest_alg_lengths_bounded algSha512 = (omega, omega)
+
+-- ---------------------------------------------------------------------------
+-- 2. Body Timeout & Slowloris Guard (`marbhttp-body-secure/src/timeout.rs`)
+-- ---------------------------------------------------------------------------
+
+pub data TimeoutErr : Type 0 where
+  errIdleTimeout : TimeoutErr
+  errTotalTimeout : TimeoutErr
+  errSlowThroughput : TimeoutErr
+
+pub record TimeoutState : Type 0 where
+  latched : Option TimeoutErr
+  bytes_received : ℕ
+
+abbrev pub timeout_step : TimeoutState → Bool → Bool → Bool → ℕ → TimeoutState
+timeout_step st idle_exp total_exp slow_exp chunk_bytes =
+  elim st.latched [
+    some _ ↦ st
+  | none ↦
+      cond total_exp
+        (record st { latched = some errTotalTimeout })
+        (cond idle_exp
+          (record st { latched = some errIdleTimeout })
+          (cond slow_exp
+            (record st { latched = some errSlowThroughput })
+            (record st { bytes_received = st.bytes_received + chunk_bytes })))
+  ]
+
+-- Theorem 3 (`marbhttp-body-secure/src/timeout.rs::BodyTimeoutGuard`):
+-- Once any timeout or slowloris error is latched, no subsequent progress call clears it.
+pub timeout_error_is_sticky :
+    (st : TimeoutState) (e : TimeoutErr) (i t s : Bool) (n : ℕ)
+    → st.latched ≡ some e
+    → (timeout_step st i t s n).latched ≡ some e
+timeout_error_is_sticky st e i t s n hl = rw hl refl
+
+-- Theorem 4 (`marbhttp-body-secure/src/timeout.rs::sub_ts` monotonic timestamp subtraction):
+-- For monotonic timestamps `start <= now1 <= now2`, elapsed time is monotonically non-decreasing.
+pub timeout_elapsed_monotone :
+    (start now1 now2 : ℕ)
+    → start ≤ now1
+    → now1 ≤ now2
+    → now1 - start ≤ now2 - start
+timeout_elapsed_monotone start now1 now2 h1 h2 = omega
+
+-- ---------------------------------------------------------------------------
+-- 3. Streaming Body Parsers: Form, SSE, & NDJSON (`form.rs`, `sse.rs`, `ndjson.rs`)
+-- ---------------------------------------------------------------------------
+
+pub data StreamParseState : Type 0 where
+  spActive : StreamParseState
+  spDone : StreamParseState
+  spErrored : StreamParseState
+
+pub data StreamParseEvent : Type 0 where
+  speItem : StreamParseEvent
+  speEof : StreamParseEvent
+  speErr : StreamParseEvent
+
+abbrev pub stream_parse_step : StreamParseState → StreamParseEvent → StreamParseState
+stream_parse_step spDone _ = spDone
+stream_parse_step spErrored _ = spErrored
+stream_parse_step spActive speItem = spActive
+stream_parse_step spActive speEof = spDone
+stream_parse_step spActive speErr = spErrored
+
+abbrev pub run_stream_parse :
+    StreamParseState → List StreamParseEvent → StreamParseState
+run_stream_parse st nil = st
+run_stream_parse st (cons ev rest) = run_stream_parse (stream_parse_step st ev) rest
+
+-- Theorem 5 (`form.rs`, `sse.rs`, `ndjson.rs` terminal absorption):
+-- Both `spDone` and `spErrored` are absorbing states across all three streaming decoders.
+pub stream_parser_terminal_absorbing :
+    (ev : StreamParseEvent)
+    → (stream_parse_step spDone ev ≡ spDone)
+      × (stream_parse_step spErrored ev ≡ spErrored)
+stream_parser_terminal_absorbing ev = (refl, refl)
+
+-- Theorem 6 (`form.rs`, `sse.rs`, `ndjson.rs` split-input streaming equivalence):
+-- Feeding `append xs ys` in one buffer produces the exact same decoder state as
+-- feeding `xs` and then `ys`.
+pub stream_parser_split_equiv :
+    (st : StreamParseState) (xs ys : List StreamParseEvent)
+    → run_stream_parse st (append xs ys)
+      ≡ run_stream_parse (run_stream_parse st xs) ys
+stream_parser_split_equiv st nil ys = refl
+stream_parser_split_equiv st (cons ev xs) ys =
+  stream_parser_split_equiv (stream_parse_step st ev) xs ys
+
+-- Theorem 7 (`FormDecoder`, `SseDecoder`, `NdjsonDecoder` item-count & byte budget caps):
+-- Enforcing `count < max_count` and `bytes + chunk <= max_bytes` preserves both ceilings.
+pub stream_parser_budgets_preserved :
+    (count max_count bytes chunk max_bytes : ℕ)
+    → count < max_count
+    → bytes + chunk ≤ max_bytes
+    → (suc count ≤ max_count) × (bytes + chunk ≤ max_bytes)
+stream_parser_budgets_preserved count max_count bytes chunk max_bytes hc hb = (omega, hb)

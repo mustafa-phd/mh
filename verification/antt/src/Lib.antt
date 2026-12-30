@@ -5,12 +5,16 @@
 pub mod AntiSmuggling
 pub mod BodyDecompression
 pub mod ChunkedBody
+pub mod CookieBinaryHttpArena
+pub mod DigestTimeoutStreaming
 pub mod HeaderCompression
 pub mod HeaderScalar
 pub mod HeaderSimd
 pub mod Http1Framing
+pub mod Http2H3Wave92StateMachines
 pub mod Http2StateMachine
 pub mod Http3Quic
 pub mod MultipartFraming
 pub mod SimdHeaderBounds
 pub mod UriRangeParsers
+pub mod WebSecurityCache

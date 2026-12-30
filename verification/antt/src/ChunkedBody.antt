@@ -488,7 +488,7 @@ pub full_chunk_lifecycle_terminates :
       ≡ phDone
 full_chunk_lifecycle_terminates mt mb = refl
 
--- Theorem 13 (marbhttp-body/src/lib.rs::ChunkedPullCore::consume_data):
+-- Theorem 13 (marbhttp-body/src/lib.rs::ChunkedPullCore / ChunkPullState::Data):
 -- Consuming `k > 0` bytes with `k <= rem_data` strictly decreases `rem_data` (progress / termination).
 pub data_consumption_decreases_remaining :
     (rem k : ℕ)

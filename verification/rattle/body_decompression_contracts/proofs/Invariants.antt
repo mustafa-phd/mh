@@ -1,0 +1,13 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.body_decompression_contracts.crate.given use validate_decompressed_chunk_stream-given
+from RattleGenerated.Prelude use length, ◌-◌, ◌≤◌
+
+abbrev pub validate_decompressed_chunk_stream {𝓁} : validate_decompressed_chunk_stream-given {𝓁, _}
+validate_decompressed_chunk_stream = record {
+  loop-i = λ now.
+    (now.i ≤ length now.chunks.now)
+    × (now.total ≤ now.max_output_bytes);
+  loop-i-measure = λ now. length now.chunks - now.i;
+}

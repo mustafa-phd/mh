@@ -6,6 +6,8 @@
 
 #![targets("x86_64-linux")]
 
+ghost { from native.List use get_elem? as item_at };
+
 /// Validates an RFC 9113 §6.9.1 `WINDOW_UPDATE` increment against `MAX_WINDOW_SIZE` (`2^31 - 1`),
 /// returning the updated window or `None` on zero increment or overflow.
 #[total]
@@ -74,6 +76,26 @@ pub fn validate_h2c_settings_len(allow_h2c: bool, raw_len: usize, max_entries: u
     ensures { allow_h2c ≡ false → result ≡ false }
     ensures { raw_len % 6 ≢ 0 → result ≡ false }
     ensures { raw_len / 6 > max_entries → result ≡ false }
+    ensures { allow_h2c ≡ true → raw_len % 6 ≡ 0 → raw_len / 6 ≤ max_entries → result ≡ true }
 {
     allow_h2c && (raw_len % 6 == 0) && (raw_len / 6 <= max_entries)
+}
+
+/// Applies a slice of `WINDOW_UPDATE` increments sequentially to an initial window `cur`,
+/// guaranteeing the resulting window never exceeds `MAX_WINDOW_SIZE` (`2^31 - 1`).
+#[total]
+pub fn apply_window_updates_batch(initial_cur: u32, incs: &[u32]) -> Option<u32>
+    requires { initial_cur ≤ 2147483647 }
+    ensures bounded { (w : ℕ) → result ≡ Some w → (initial_cur ≤ w) × (w ≤ 2147483647) }
+{
+    let mut i = 0;
+    let mut cur = initial_cur;
+    while i < incs.len() {
+        match apply_window_update(cur, incs[i]) {
+            Some(next) => { cur = next; }
+            None => { return None; }
+        }
+        i += 1;
+    }
+    Some(cur)
 }

@@ -12,6 +12,8 @@
 --       * parse_request_native_long (`safe_end = total - 20`, 64B/128B chunk loops & tail loads)
 --       * finish_hdr_fast / parse_hdr_tail (`name_end <= colon_pos < val_start <= val_end <= line_end <= len`)
 --       * bitmask extraction (`tzcnt` / `trailing_zeros() < width`, shifted offset monotonicity)
+--       * scan_uri_pq_fast / scan_uri_pq_avx2_cold / scan_abs_http_uri_fast (Wave 94 AVX2 URI paths)
+--       * parse_short_headers_loop / next_header_matches_batch / build_header_index_tier
 --   - marbhttp-header/src/span.rs & lib.rs:
 --       * RequestN<N> / MaybeUninit<Header> initialized-prefix capacity & monotonicity (`written <= max_headers`)
 
@@ -325,3 +327,58 @@ pub header_prefix_retain_max_safe :
       × (new_written ≤ prev → (new_written ≤ prev) × (prev ≤ max_headers))
 header_prefix_retain_max_safe prev new_written max_headers hp hn =
   (λ hle. (hle, hn), λ hge. (hge, hp))
+
+-- ---------------------------------------------------------------------------
+-- 4. Wave 94 AVX2 URI Scanner, Short-Header Mask Loop, & Batch Match Bounds
+-- ---------------------------------------------------------------------------
+
+-- Theorem 16 (`marbhttp-header/src/simd.rs::scan_uri_pq_fast` / `scan_uri_pq_avx2_cold`):
+-- When scanning a URI path+query slice of length `len` with `q` denoting the first `'?'`
+-- byte index (`q < len`):
+--   1. The path span `[base_off, base_off + q)` and query span `[base_off + q + 1, base_off + len)`
+--      are strictly disjoint and lie within `[base_off, base_off + len)`.
+--   2. `q + 1 + (len - (q + 1)) == len`.
+pub uri_pq_query_split_bounds :
+    (base_off q len : ℕ)
+    → q < len
+    → (base_off + q < base_off + len)
+      × (base_off + q + 1 ≤ base_off + len)
+      × ((q + 1) + (len - (q + 1)) ≡ len)
+uri_pq_query_split_bounds base_off q len hq = (omega, omega, omega)
+
+-- Theorem 17 (`marbhttp-header/src/simd.rs::scan_abs_http_uri_fast`):
+-- Skipping the `"http://"` (7B) or `"https://"` (8B) scheme prefix when `scheme_len < len`
+-- and splitting authority at `slash_pos` (`scheme_len <= slash_pos <= len`) guarantees
+-- both authority `[scheme_len, slash_pos)` and path tail `[slash_pos, len)` are in bounds.
+pub abs_http_uri_scheme_and_authority_bounds :
+    (scheme_len slash_pos len : ℕ)
+    → (scheme_len ≡ 7) ⊎ (scheme_len ≡ 8)
+    → scheme_len ≤ slash_pos
+    → slash_pos ≤ len
+    → (scheme_len ≤ len)
+      × (scheme_len + (slash_pos - scheme_len) ≡ slash_pos)
+      × (slash_pos + (len - slash_pos) ≡ len)
+abs_http_uri_scheme_and_authority_bounds scheme_len slash_pos len hs hlo hhi =
+  elim hs [
+    inl h7 ↦ (omega, omega, omega)
+  | inr h8 ↦ (omega, omega, omega)
+  ]
+
+-- Theorem 18 (`marbhttp-header/src/simd.rs::parse_short_headers_loop`):
+-- With 64-byte mask base `MASK_BASE <= pos` and bit index `bit < 64` within the
+-- 64-byte window `MASK_BASE + bit < total`, the decoded offset `MASK_BASE + bit`
+-- is strictly in bounds and advancing past CRLF (`+ 2`) stays `<= total` when `bit + 2 <= total - MASK_BASE`.
+pub short_headers_mask_offset_safe :
+    (mask_base bit total : ℕ)
+    → mask_base ≤ total
+    → bit < 64
+    → mask_base + bit + 2 ≤ total
+    → (mask_base + bit < total) × (mask_base + bit + 2 ≤ total)
+short_headers_mask_offset_safe mask_base bit total hbase hbit htot = (omega, htot)
+
+-- Theorem 19 (`marbhttp-header/src/simd.rs::next_header_matches_batch`):
+-- Writing matched header spans into the fixed `[Span; 8]` batch buffer while `count < 8`
+-- preserves `count + 1 <= 8` and never indexes out of bounds.
+pub next_header_batch_8_safe :
+    (count : ℕ) → count < 8 → (count < 8) × (count + 1 ≤ 8)
+next_header_batch_8_safe count h = (h, omega)

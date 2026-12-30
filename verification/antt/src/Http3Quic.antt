@@ -9,8 +9,10 @@
 --   - marbhttp-h3/src/conn.rs:
 --       * H3Connection (control_stream_id, qpack_encoder_stream_id, qpack_decoder_stream_id)
 --       * SETTINGS first-frame & single-SETTINGS rule, GOAWAY & MAX_PUSH_ID monotonicity
---   - marbhttp-h3/src/conn_state.rs:
+--       * feed_push_data_chunk & streaming large DATA frames (Wave 93; see Http2H3Wave92StateMachines.antt)
+--   - marbhttp-h3/src/conn_state.rs & transport.rs:
 --       * CursorBuf::try_append (prefix reassembly bounds), WtFcMetric
+--       * remove_stalled_at O(1) swap-remove, flush_all_bidi, RestoreGuard in send_capsule_dyn (Waves 93-94)
 --   - marbhttp-h3/src/webtransport.rs:
 --       * WebTransport session count caps & WT_MAX_DATA / WT_MAX_STREAMS flow control
 --   - marbhttp-h3/src/quic.rs:

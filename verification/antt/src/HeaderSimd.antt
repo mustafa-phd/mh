@@ -6,15 +6,15 @@
 --
 -- Rust module mapping:
 --   - marbhttp-header/src/simd.rs:
---       * scan_reason_fast_sse2 / scan_reason_fast_avx2 (`cmpgt(33, add(b, 1))`)
---       * path_scan_avx2_32 (`cmpgt(add(b, 0x5f), -35)`)
+--       * scan_reason_fast_sse2 / scan_reason_fast_tier (`cmpgt(33, add(b, 1))`)
+--       * path_scan_inner / path_scan_fused (`cmpgt(add(b, 0x5f), -35)`)
 --       * TCHAR_B upper-nibble lookup table (`b / 16` in `2..=7` => 7-bit ASCII)
 --       * fold_byte ASCII case-folding
---       * simd_block_scanner! / short_masks_from / blank_search_tier / get_header_tier /
+--       * short_masks_from / build_header_index_tier / get_header_fast /
 --         HeaderIndexBlock / extract_value_span clamped tail loads (`pos.min(total - W)`)
---       * avx2_blank_hit32! / blank_search_avx2_body! lookback loads (`o - 1`)
 --       * dec_range_u64 backward unaligned loads (`sub(4)`, `sub(8)`, `sub(16)`)
---       * parse_byte_ranges_x86_body! `pair_w!` / `tail_w!` overlapping loads
+--       * parse_byte_ranges_fast_x86 / parse_byte_ranges_sse2 overlapping loads
+--       * scan_uri_pq_fast / scan_abs_http_uri_fast (Wave 94 AVX2 URI scanners)
 --   - marbhttp-header/src/span.rs:
 --       * is_200_ok_17 response line fast path
 --
