@@ -527,8 +527,7 @@ macro_rules! def_strict_msg {
                         let mut $fh = <$Head>::default(); match $disp::<RESTORE_ON_ERR>($fb, &mut $fh, out) { Ok((pos, $fa)) => { let $fs = self; $fast; return Ok(Status::Complete((pos, $fh.count))); }
                             Err(span::Error::Incomplete) => { $(self.$f = None;)* return Ok(Status::Partial); } Err(_) => {} } } self.parse_core_slow($fb, $fc, out) }
                 #[inline(always)] fn parse_cfg(&mut self, buf: &'b [u8], cfg: &span::SpanConfig) -> Result<usize> { let o = core::mem::take(&mut self.headers); match self.parse_core::<true>(buf, cfg, simd::slice_as_uninit_mut(o)) {
-                        // SAFETY: `parse_core` guarantees `c <= o.len()` (modeled by `HeaderScalar.antt::prefix_init_in_bounds`).
-                        Ok(Status::Complete((pos, c))) => { self.headers = unsafe { o.get_unchecked_mut(..c) }; Ok(Status::Complete(pos)) } r => { self.headers = o; r.map(|_| Status::Partial) } } }
+                        Ok(Status::Complete((pos, c))) => { self.headers = &mut o[..c]; Ok(Status::Complete(pos)) } r => { self.headers = o; r.map(|_| Status::Partial) } } }
                 #[inline] fn parse_uninit_cfg(&mut self, buf: &'b [u8], cfg: &span::SpanConfig, h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> { match self.parse_core::<false>(buf, cfg, h)? {
                         // SAFETY: `c <= h.len()` elements were initialized by `parse_core`.
                         Status::Complete((pos, c)) => { self.headers = unsafe { simd::assume_init_slice_mut(h, c) }; Ok(Status::Complete(pos)) } Status::Partial => Ok(Status::Partial), } }
@@ -546,7 +545,8 @@ fn dispatch_resp_compat<'b, const RESTORE_ON_ERR: bool>(b: &'b [u8], h: &mut spa
 def_strict_msg!( "Parsed HTTP/1.x request referencing slices of the input buffer.", Request, span::RequestHead, dispatch_req_compat, false,
     ("Parsed HTTP request method (e.g. `\"GET\"`).", method: &'buf str, "Parsed HTTP request target/path.", path: &'buf str, "HTTP/1.x minor version (`0` or `1`).", version: u8), |r, b, _c, h, _ascii| {
         // SAFETY: `$disp` validated `h.method` and `h.path` as in-bounds ASCII spans within `b`.
-        (r.method, r.path, r.version) = (Some(unsafe { simd::span_str_unchecked(b, h.method) }), Some(unsafe { simd::span_str_unchecked(b, h.path) }), Some(h.version)); },
+        let (method, path) = unsafe { (simd::span_str_unchecked(b, h.method), simd::span_str_unchecked(b, h.path)) };
+        (r.method, r.path, r.version) = (Some(method), Some(path), Some(h.version)); },
     |r, b, c| scalar_req_line(b, c.allow_multiple_spaces_in_request_line_delimiters, true).map(|(ms, ps, v, p)| { (r.method, r.path, r.version) = (Some(simd::ascii_or_empty(ms.as_slice(b))), Some(str::from_utf8(ps.as_slice(b)).unwrap_or("")), Some(v)); p })
 );
 #[cold]
