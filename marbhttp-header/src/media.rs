@@ -333,37 +333,16 @@ impl<'a> MediaType<'a> {
             push(b"; ")?;
             return push(self.params);
         }
-        let mut rest = self.params;
-        loop {
-            let i = skip_ows_sep(rest, 0, b';');
-            if i >= rest.len() {
-                break;
-            }
-            let Some(ne) = find_byte_from_swar(rest, i, b'=') else {
-                break;
-            };
-            let vs = ne + 1;
-            if vs >= rest.len() {
-                break;
-            }
+        for (k, v) in self.params() {
             push(b"; ")?;
-            push(&rest[i..ne])?;
+            push(k)?;
             push(b"=")?;
-            if rest[vs] == b'"' {
-                let end = scan_trusted_quoted_end(rest, vs + 1);
-                let v = &rest[vs + 1..end];
-                if !v.is_empty() && crate::simd::scan_token_end(v, 0) == v.len() {
-                    push(v)?;
-                } else {
-                    push(b"\"")?;
-                    push(v)?;
-                    push(b"\"")?;
-                }
-                rest = &rest[(end + 1).min(rest.len())..];
+            if !v.is_empty() && crate::simd::scan_token_end(v, 0) == v.len() {
+                push(v)?;
             } else {
-                let end = skip_trusted_token(rest, vs);
-                push(&rest[vs..end])?;
-                rest = &rest[end..];
+                push(b"\"")?;
+                push(v)?;
+                push(b"\"")?;
             }
         }
         Ok(())
@@ -851,59 +830,6 @@ fn fill_params_batch<'a>(iter: &mut MediaParamsIter<'a>, entries: &mut [MaybeUni
 #[cold]
 #[inline(never)]
 fn match_params_slow(range_params: &[u8], cand_params: &[u8]) -> bool {
-    const SMALL: usize = 8;
-    let mut small = [const { MaybeUninit::<(&[u8], &[u8])>::uninit() }; SMALL];
-    let mut sn = 0usize;
-    let mut small_overflow = false;
-    for (k, v) in (MediaParamsIter { rest: range_params }) {
-        let mut found = false;
-        for slot in &small[..sn] {
-            // SAFETY: `small[..sn]` entries were initialized above.
-            let (ek, ev) = unsafe { slot.assume_init() };
-            if eq_ci(ek, k) {
-                if !param_val_eq(ev, v) {
-                    return false;
-                }
-                found = true;
-                break;
-            }
-        }
-        if !found {
-            if sn == SMALL {
-                small_overflow = true;
-                break;
-            }
-            small[sn].write((k, v));
-            sn += 1;
-        }
-    }
-    if !small_overflow {
-        if sn == 0 {
-            return true;
-        }
-        // SAFETY: `small[..sn]` was initialized by the loop above.
-        let init = unsafe { crate::simd::assume_init_slice(&small, sn) };
-        let (mut matched_mask, mut unmatched) = (0u8, sn);
-        for (ck, cv) in (MediaParamsIter { rest: cand_params }) {
-            for (idx, &(ek, ev)) in init.iter().enumerate() {
-                if eq_ci(ek, ck) {
-                    let bit = 1u8 << idx;
-                    if (matched_mask & bit) == 0 {
-                        if !param_val_eq(cv, ev) {
-                            return false;
-                        }
-                        matched_mask |= bit;
-                        unmatched -= 1;
-                        if unmatched == 0 {
-                            return true;
-                        }
-                    }
-                    break;
-                }
-            }
-        }
-        return unmatched == 0;
-    }
     let seed = marbhttp_header_secure::_swar::splitmix64(marbhttp_header_secure::_swar::next_intmap_seed() ^ (range_params.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (cand_params.len() as u64).rotate_left(19));
     let mut rest = range_params;
     loop {

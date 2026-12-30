@@ -1507,22 +1507,44 @@ fn finish_secure_req(b: &[u8], pre: &[u8], h: &RequestHead, init: &[Header], (pa
         && (path_ok || origin_target_fast_fallback(pre, h.path.off as usize, h.path.len as usize))
         && let Some(pre_n) = pre.get(..n)
     {
-        let (scan, host) = if sec_mask == 0 {
-            (Some(FramingState::_empty_fused()), None)
-        } else if sec_mask == 1
+        if (sec_mask & 1) != 0
             && let Some(h0) = init.first()
             && h0.name.len == 4
             && (h0.name.off as usize) + 4 <= pre_n.len()
             && marbhttp_header_secure::_swar::is_host_w4(crate::simd::read_le_u32(pre_n, h0.name.off as usize) | 0x2020_2020)
         {
-            (Some(FramingState::_empty_fused()), Some(h0.value))
-        } else if let Some(s) = FramingState::_scan_fused_masked::<false>(pre_n, init, sec_mask, h.version, 0, g) {
-            (Some(s), s.host_span())
-        } else {
-            (None, None)
-        };
+            let rest = sec_mask & !1;
+            let fast_conn = if rest == 0 {
+                Some(ConnectionSignals::default())
+            } else if rest.is_power_of_two()
+                && let Some(hk) = init.get(rest.trailing_zeros() as usize)
+                && hk.name.len == 10
+                && let Some(kn) = hk.name.get(pre_n)
+                && marbhttp_header_secure::_swar::eq_ascii_8(kn, 0, b"connecti")
+                && (crate::simd::read_le_u16(kn, 8) | 0x2020) == u16::from_le_bytes(*b"on")
+                && let Some(kv) = hk.value.get(pre_n)
+            {
+                if kv.len() == 10 && marbhttp_header_secure::_swar::eq_ascii_8(kv, 0, b"keep-ali") && (crate::simd::read_le_u16(kv, 8) | 0x2020) == u16::from_le_bytes(*b"ve") {
+                    Some(ConnectionSignals::_from_bits(1))
+                } else if kv.len() == 5 && marbhttp_header_secure::_swar::eq_ascii_4(kv, 0, b"clos") && (kv[4] | 0x20) == b'e' {
+                    Some(ConnectionSignals::_from_bits(2))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(conn) = fast_conn {
+                if !crate::simd::host_valid_fast(pre, h0.value) {
+                    return Err(SecureError::MalformedHost);
+                }
+                let m = SecureMetadata::_new(None, false, Some(h0.value), None, false, conn);
+                return Ok(SecureStatus::Complete(SecureOutcome::_from_meta(n, h.method, h.path, h.version, h.count, m)));
+            }
+        }
+        let scan = if sec_mask == 0 { Some(FramingState::_empty_fused()) } else { FramingState::_scan_fused_masked::<false>(pre_n, init, sec_mask, h.version, 0, g) };
         if let Some(scan) = scan {
-            let simple = scan.is_simple();
+            let (simple, host) = (scan.is_simple(), scan.host_span());
             if h.version == 1 && host.is_none() {
                 if simple {
                     return Err(SecureError::MissingHost);

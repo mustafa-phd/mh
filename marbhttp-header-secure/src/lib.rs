@@ -116,6 +116,17 @@ macro_rules! doc_err_enum {
         ($(#[$m:meta])* pub enum $name:ident { $($var:ident => $doc:literal, $msg:literal;)+ }) => { $(#[$m])* pub enum $name { $(#[doc = $doc] $var,)+ } crate::impl_error_display!($name { $($var => $msg),+ }); };
         ($(#[$m:meta])* pub enum $name:ident { $($var:ident => $doc:literal;)+ }) => { $(#[$m])* pub enum $name { $(#[doc = $doc] $var,)+ } crate::impl_error_display!($name { $($var => $doc),+ }); }; }
 pub(crate) use doc_err_enum;
+macro_rules! impl_from_sink_overflow {
+    ($ty:ty => $var:ident) => {
+        impl From<crate::SinkOverflow> for $ty {
+            #[inline(always)]
+            fn from(_: crate::SinkOverflow) -> Self {
+                Self::$var
+            }
+        }
+    };
+}
+pub(crate) use impl_from_sink_overflow;
 
 #[doc(hidden)]
 #[macro_export]

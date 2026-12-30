@@ -18,12 +18,7 @@ doc_err_enum! { /// Error returned when parsing or encoding a browser security o
     InvalidValue => "Header value was not a recognized token for this header.", "invalid browser security header value";
     Overflow => "Destination `ByteSink` overflowed or builder capacity was exceeded.", "browser security header sink overflow";
 } }
-impl From<SinkOverflow> for BrowserSecError {
-    #[inline(always)]
-    fn from(_: SinkOverflow) -> Self {
-        Self::Overflow
-    }
-}
+crate::impl_from_sink_overflow!(BrowserSecError => Overflow);
 macro_rules! def_browser_sec_header {
         (@parse $s:ident, false, $($var:ident => $wire:literal),+) => { match $s { $($wire => Ok(Self::$var),)+ _ => Err(BrowserSecError::InvalidValue) } };
         (@parse $s:ident, true, $($var:ident => $wire:literal),+) => {{ $(if $s.eq_ignore_ascii_case($wire) { return Ok(Self::$var); })+ Err(BrowserSecError::InvalidValue) }};

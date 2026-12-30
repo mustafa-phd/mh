@@ -13,7 +13,7 @@ use crate::{
     sink::write_atomic,
     skip_ows, split_byte_swar, swar_bad_vchar8, trim_ows, unescape_quoted_to_sink,
     uri::{self, Authority},
-    write_quoted_escaped, write_raw_quoted, write_u64_sink, ByteSink, SinkOverflow, Span, StreamCursor,
+    write_quoted_escaped, write_raw_quoted, write_u64_sink, ByteSink, Span, StreamCursor,
 };
 
 /// Maximum number of unknown extension parameters recorded per RFC 7239 `Forwarded` element.
@@ -91,12 +91,7 @@ pub struct ViaHop<'a> {
 #[derive(Clone, Debug)]
 pub struct ViaIter<'a>(StreamCursor<'a>);
 impl_error_display!(ForwardedError { Empty => "empty forwarding header", InvalidSyntax => "invalid forwarding header syntax", InvalidNode => "invalid Forwarded node", InvalidHost => "invalid forwarded host", InvalidProto => "invalid forwarded proto", InvalidVia => "invalid Via header", TooManyExtensions => "too many Forwarded extension parameters", Overflow => "forwarding sink overflow" });
-impl From<SinkOverflow> for ForwardedError {
-    #[inline(always)]
-    fn from(_: SinkOverflow) -> Self {
-        Self::Overflow
-    }
-}
+crate::impl_from_sink_overflow!(ForwardedError => Overflow);
 #[inline(always)]
 fn is_obf(s: &[u8]) -> bool {
     s.len() >= 2 && s[0] == b'_' && s[1..].iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))

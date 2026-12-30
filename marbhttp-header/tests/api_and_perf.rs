@@ -18,6 +18,16 @@ fn expect_resp_ok(res: Result<SecureResponseStatus, SecureError>) -> SecureRespo
     }
 }
 
+fn assert_byte_ranges(cases: &[(&[u8], &[marbhttp_header::range::ByteRangeSpec])]) {
+    let mut out = [marbhttp_header::range::ByteRangeSpec::From(0); 8];
+    for &(inp, exp) in cases {
+        let n = marbhttp_header::range::parse_byte_ranges_into(inp, &mut out).unwrap();
+        assert_eq!(&out[..n], exp);
+        let iter_res: Vec<_> = marbhttp_header::range::parse_range_header(inp).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(iter_res.as_slice(), exp);
+    }
+}
+
 mod api_symmetry {
     use marbhttp_header::{
         canonical_reason, cookie, encode_http1_request_head, encode_http1_response_head, host_valid, is_forbidden_trailer_name, parse_content_length, sfv, te_chunked, uri, value_control_free, ByteSink,
@@ -238,7 +248,7 @@ mod perf_guards {
     use marbhttp_header::cond::parse_cache_control;
     use marbhttp_header::lazy::{self, parse_head};
     use marbhttp_header::media::parse_media_type;
-    use marbhttp_header::range::{parse_byte_ranges_into, ByteRangeSpec, ContentRange, ResolvedByteRange};
+    use marbhttp_header::range::{ByteRangeSpec, ContentRange, ResolvedByteRange};
     use marbhttp_header::span::{
         parse_request, parse_request_secure, parse_request_secure_default, parse_response, parse_response_secure, parse_response_secure_default, Error, Header, KnownHeader, Request, Response, SecureConfig, SecureError,
         SecureResponseStatus, SecureStatus,
@@ -373,15 +383,11 @@ mod perf_guards {
         assert_eq!(ContentRange::bytes(ResolvedByteRange { start: 10, end: 20 }, None).format_into(&mut buf), Some("bytes 10-20/*"));
         assert_eq!(ContentRange::unsatisfied(9876543210).format_into(&mut buf), Some("bytes */9876543210"));
         use ByteRangeSpec::*;
-        for &(inp, exp) in &[
-            (b"bytes=10000-19999, 20000-29999".as_slice(), [FromTo(10000, 19999), FromTo(20000, 29999)].as_slice()),
+        super::assert_byte_ranges(&[
+            (b"bytes=10000-19999, 20000-29999", &[FromTo(10000, 19999), FromTo(20000, 29999)]),
             (b"bytes=1000000-1999999, 2000000-2999999", &[FromTo(1000000, 1999999), FromTo(2000000, 2999999)]),
             (b"bytes=100000-199999, 200000-299999, 300000-399999", &[FromTo(100000, 199999), FromTo(200000, 299999), FromTo(300000, 399999)]),
-        ] {
-            let mut specs = [From(0); 8];
-            let n = parse_byte_ranges_into(inp, &mut specs).unwrap();
-            assert_eq!(&specs[..n], exp);
-        }
+        ]);
     }
     #[test]
     fn token_quoted_media_and_cache_control() {
@@ -607,13 +613,6 @@ mod perf_cliffs {
             assert_eq!(span_parse_headers(raw, &mut sh), Err(err));
         }
     }
-    fn assert_byte_ranges(cases: &[(&[u8], &[ByteRangeSpec])]) {
-        let mut out = [ByteRangeSpec::From(0); 8];
-        for &(inp, exp) in cases {
-            let n = parse_byte_ranges_into(inp, &mut out).unwrap();
-            assert_eq!(&out[..n], exp);
-        }
-    }
     fn assert_headers_resume_parity<const N: usize>(block: &[u8], steps: impl Iterator<Item = usize>) {
         let (mut h_one, mut cur_one, mut h_inc, mut cur_inc, mut inc) = ([Header::default(); N], ParseCursor::default(), [Header::default(); N], ParseCursor::default(), None);
         let one = parse_headers_resume(block, &mut h_one, &mut cur_one).expect("one-shot ok");
@@ -689,7 +688,7 @@ mod perf_cliffs {
     #[test]
     fn range_short_and_large_offsets() {
         use ByteRangeSpec::*;
-        assert_byte_ranges(&[
+        super::assert_byte_ranges(&[
             (b"bytes=0-1023", &[FromTo(0, 1023)]),
             (b"bytes=-500", &[Suffix(500)]),
             (b"bytes=100-", &[From(100)]),
@@ -757,7 +756,7 @@ mod perf_cliffs {
     #[test]
     fn range_shift_64_overflow_wide_digits_and_short_fast_path() {
         use ByteRangeSpec::*;
-        assert_byte_ranges(&[
+        super::assert_byte_ranges(&[
             (b"bytes=0-9", &[FromTo(0, 9)]),
             (b"bytes=0-0", &[FromTo(0, 0)]),
             (b"bytes=-5", &[Suffix(5)]),
@@ -870,40 +869,35 @@ mod perf_cliffs {
     }
     #[test]
     fn range_5_to_8_digit_fast_path() {
-        let mut out = [ByteRangeSpec::From(0); 8];
-        for &(inp, exp) in &[
-            (b"bytes=0-0".as_slice(), [ByteRangeSpec::FromTo(0, 0)].as_slice()),
-            (b"bytes=1-9", &[ByteRangeSpec::FromTo(1, 9)]),
-            (b"bytes=10000-99999", &[ByteRangeSpec::FromTo(10_000, 99_999)]),
-            (b"bytes=123456-789012", &[ByteRangeSpec::FromTo(123_456, 789_012)]),
-            (b"bytes=10000000-99999999", &[ByteRangeSpec::FromTo(10_000_000, 99_999_999)]),
-            (b"bytes=123456789-987654321", &[ByteRangeSpec::FromTo(123_456_789, 987_654_321)]),
-            (b"bytes=1000000000000-9999999999999", &[ByteRangeSpec::FromTo(1_000_000_000_000, 9_999_999_999_999)]),
-            (b"bytes=123456789012345678-999999999999999999", &[ByteRangeSpec::FromTo(123_456_789_012_345_678, 999_999_999_999_999_999)]),
-            (b"bytes=18446744073709551614-18446744073709551615", &[ByteRangeSpec::FromTo(u64::MAX - 1, u64::MAX)]),
-            (b"bytes=-12345678", &[ByteRangeSpec::Suffix(12_345_678)]),
-            (b"bytes=-123456789012345678", &[ByteRangeSpec::Suffix(123_456_789_012_345_678)]),
-            (b"bytes=99999999-", &[ByteRangeSpec::From(99_999_999)]),
-            (b"bytes=123456789012345678-", &[ByteRangeSpec::From(123_456_789_012_345_678)]),
+        use marbhttp_header::range::RangeError;
+        use ByteRangeSpec::*;
+        super::assert_byte_ranges(&[
+            (b"bytes=0-0", &[FromTo(0, 0)]),
+            (b"bytes=1-9", &[FromTo(1, 9)]),
+            (b"bytes=10000-99999", &[FromTo(10_000, 99_999)]),
+            (b"bytes=123456-789012", &[FromTo(123_456, 789_012)]),
+            (b"bytes=10000000-99999999", &[FromTo(10_000_000, 99_999_999)]),
+            (b"bytes=123456789-987654321", &[FromTo(123_456_789, 987_654_321)]),
+            (b"bytes=1000000000000-9999999999999", &[FromTo(1_000_000_000_000, 9_999_999_999_999)]),
+            (b"bytes=123456789012345678-999999999999999999", &[FromTo(123_456_789_012_345_678, 999_999_999_999_999_999)]),
+            (b"bytes=18446744073709551614-18446744073709551615", &[FromTo(u64::MAX - 1, u64::MAX)]),
+            (b"bytes=-12345678", &[Suffix(12_345_678)]),
+            (b"bytes=-123456789012345678", &[Suffix(123_456_789_012_345_678)]),
+            (b"bytes=99999999-", &[From(99_999_999)]),
+            (b"bytes=123456789012345678-", &[From(123_456_789_012_345_678)]),
             (
                 b"bytes=10000-20000, 100000-200000, 10000000-99999999, 100000000000-200000000000",
-                &[ByteRangeSpec::FromTo(10_000, 20_000), ByteRangeSpec::FromTo(100_000, 200_000), ByteRangeSpec::FromTo(10_000_000, 99_999_999), ByteRangeSpec::FromTo(100_000_000_000, 200_000_000_000)],
+                &[FromTo(10_000, 20_000), FromTo(100_000, 200_000), FromTo(10_000_000, 99_999_999), FromTo(100_000_000_000, 200_000_000_000)],
             ),
-        ] {
-            let n = parse_byte_ranges_into(inp, &mut out).unwrap();
-            assert_eq!(&out[..n], exp);
-            let iter_res: Vec<ByteRangeSpec> = marbhttp_header::range::parse_range_header(inp).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
-            assert_eq!(iter_res.as_slice(), exp);
-        }
+        ]);
+        let mut out = [From(0); 8];
         for (bad, exp_err) in [
-            (b"bytes=99999-10000".as_slice(), marbhttp_header::range::RangeError::InvalidBounds),
-            (b"bytes=18446744073709551616-18446744073709551617", marbhttp_header::range::RangeError::Overflow),
-            (b"bytes=-18446744073709551616", marbhttp_header::range::RangeError::Overflow),
-            (b"bytes=123456789012345678901-", marbhttp_header::range::RangeError::Overflow),
+            (b"bytes=99999-10000".as_slice(), RangeError::InvalidBounds),
+            (b"bytes=18446744073709551616-18446744073709551617", RangeError::Overflow),
+            (b"bytes=-18446744073709551616", RangeError::Overflow),
+            (b"bytes=123456789012345678901-", RangeError::Overflow),
         ] {
-            assert_eq!(parse_byte_ranges_into(bad, &mut out), Err(exp_err));
-            let it_err = marbhttp_header::range::parse_range_header(bad).and_then(|it| it.collect::<Result<Vec<_>, _>>());
-            assert_eq!(it_err, Err(exp_err));
+            assert_eq!((parse_byte_ranges_into(bad, &mut out), parse_range_header(bad).and_then(|it| it.collect::<Result<Vec<_>, _>>())), (Err(exp_err), Err(exp_err)));
         }
     }
     #[test]

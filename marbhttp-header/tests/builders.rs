@@ -238,21 +238,12 @@ fn query_build_error_from_uri_build_error_and_unified_http_date() {
     let d_sec: marbhttp_header_secure::cookie::HttpDate = d_cond;
     assert_eq!(d_cond, d_sec);
 
-    struct SimpleHasher(u64);
-    impl Hasher for SimpleHasher {
-        fn finish(&self) -> u64 {
-            self.0
-        }
-        fn write(&mut self, bytes: &[u8]) {
-            for &b in bytes {
-                self.0 = self.0.wrapping_mul(31).wrapping_add(b as u64);
-            }
-        }
-    }
-    let (mut h1, mut h2) = (SimpleHasher(0), SimpleHasher(0));
-    d_cond.hash(&mut h1);
-    d_sec.hash(&mut h2);
-    assert_eq!(h1.finish(), h2.finish());
+    let hash_of = |d: &marbhttp_header::cond::HttpDate| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        d.hash(&mut h);
+        h.finish()
+    };
+    assert_eq!(hash_of(&d_cond), hash_of(&d_sec));
 
     let mut dbuf = [0u8; 29];
     assert_eq!(d_sec.format_into(&mut dbuf), Some("Wed, 21 Oct 2015 07:28:00 GMT"));

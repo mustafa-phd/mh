@@ -19,7 +19,7 @@ use crate::{
     sink::write_atomic,
     split_byte_swar, trim_ows,
     uri::{self, HostKind},
-    write_u64_sink, ByteSink, KnownHeader, SinkOverflow,
+    write_u64_sink, ByteSink, KnownHeader,
 };
 
 doc_enum! { /// Error returned when parsing or encoding `Origin` or `Access-Control-*` CORS headers.
@@ -127,12 +127,7 @@ pub struct CorsHeaderIter<'a> {
     rest: &'a [u8],
 }
 impl_error_display!(CorsError { Empty => "empty CORS header value", InvalidOrigin => "invalid Origin header value", InvalidMethod => "invalid CORS method token", InvalidHeaderName => "invalid CORS header name", InvalidCredentials => "invalid Access-Control-Allow-Credentials value", InvalidMaxAge => "invalid Access-Control-Max-Age value", Overflow => "CORS numeric or buffer overflow" });
-impl From<SinkOverflow> for CorsError {
-    #[inline(always)]
-    fn from(_: SinkOverflow) -> Self {
-        Self::Overflow
-    }
-}
+crate::impl_from_sink_overflow!(CorsError => Overflow);
 #[inline(always)]
 fn next_comma_tok<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
     while !rest.is_empty() {

@@ -518,7 +518,7 @@ impl FramingState {
     }
     #[doc = "Fast masked header framing scan using a precomputed `sec_mask` from the SIMD fused pass (works identically in `std` and `no_std`)."]
     #[doc(hidden)]
-    #[inline]
+    #[inline(never)]
     pub fn _scan_fused_masked<const IS_RESP: bool>(pre: &[u8], init: &[Header], mut sec_mask: u64, ver: u8, code: u16, g: &SecureConfig) -> Option<FusedScan> {
         if init.len() > 64 {
             return None;

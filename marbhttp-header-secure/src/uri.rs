@@ -1420,12 +1420,7 @@ pub fn parse_path_and_query(buf: &[u8], span: Span) -> Result<PathAndQuery, Secu
     parse_pq_inner(buf, span.off as usize, ps.len(), span.off, false)
 }
 impl_error_display!(UriNormalizeError { InvalidPercentEncoding => "invalid percent-encoding sequence", EmbeddedNul => "embedded NUL byte in URI", PathTraversal => "URI path traversal past root", PathTooDeep => "URI path segment nesting depth exceeded", BufferTooSmall => "destination buffer too small for normalized URI" });
-impl From<SinkOverflow> for UriNormalizeError {
-    #[inline(always)]
-    fn from(_: SinkOverflow) -> Self {
-        Self::BufferTooSmall
-    }
-}
+crate::impl_from_sink_overflow!(UriNormalizeError => BufferTooSmall);
 impl<'a> Decoded<'a> {
     #[doc = "Returns `true` when the zero-copy fast path was taken."]
     #[inline(always)]
@@ -2150,20 +2145,10 @@ pub(crate) fn parse_authority_no_empty_port(s: &[u8]) -> Option<Authority> {
 }
 crate::doc_err_enum! { /// Error returned by [`UriBuilder`] when validating or emitting a URI target.
 #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum UriBuildError { MissingComponent => "Required URI component was missing for the selected target form.", "missing required URI component"; InvalidScheme => "URI scheme violated RFC 3986 §3.1 syntax.", "invalid URI scheme"; InvalidHost => "URI host violated RFC 3986 §3.2.2 syntax.", "invalid URI host"; InvalidPort => "URI port was invalid or missing where required.", "invalid URI port"; InvalidPath => "URI path violated RFC 3986 / RFC 9112 syntax.", "invalid URI path"; InvalidQuery => "URI query violated RFC 3986 §3.4 syntax.", "invalid URI query"; InvalidAuthority => "URI authority violated RFC 3986 §3.2 syntax.", "invalid URI authority"; InvalidControlByte => "URI component contained a forbidden control byte, NUL, or fragment `#`.", "forbidden control byte or fragment in URI"; BufferTooSmall => "Destination [`ByteSink`] or slice lacked capacity.", "destination buffer too small for URI"; } }
-impl From<SinkOverflow> for UriBuildError {
-    #[inline(always)]
-    fn from(_: SinkOverflow) -> Self {
-        Self::BufferTooSmall
-    }
-}
+crate::impl_from_sink_overflow!(UriBuildError => BufferTooSmall);
 crate::doc_err_enum! { /// Error returned by [`resolve_reference`] and related RFC 3986 §5.2 resolution functions.
 #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum UriResolveError { InvalidBaseUri => "Base URI was not a valid absolute URI with scheme and authority.", "invalid base URI for relative resolution"; InvalidReference => "Relative or absolute URI reference contained invalid syntax or control bytes.", "invalid URI reference"; EmbeddedNul => "URI or reference contained an embedded NUL byte.", "embedded NUL byte in URI reference"; PathTooDeep => "Resolved URI path exceeded maximum segment nesting depth (`256`).", "resolved URI path exceeds maximum nesting depth"; BufferTooSmall => "Destination [`ByteSink`] or slice lacked capacity.", "destination buffer too small for resolved URI"; } }
-impl From<SinkOverflow> for UriResolveError {
-    #[inline(always)]
-    fn from(_: SinkOverflow) -> Self {
-        Self::BufferTooSmall
-    }
-}
+crate::impl_from_sink_overflow!(UriResolveError => BufferTooSmall);
 #[inline(always)]
 fn has_ctl_or_frag(s: &[u8]) -> bool {
     s.iter().any(|&b| b < 0x20 || b == 0x7F || b == b'#')

@@ -45,12 +45,7 @@ impl From<SecureError> for Http1EncodeError {
         Self::Security(e)
     }
 }
-impl From<SinkOverflow> for Http1EncodeError {
-    #[inline(always)]
-    fn from(_: SinkOverflow) -> Self {
-        Self::BufferTooSmall
-    }
-}
+crate::impl_from_sink_overflow!(Http1EncodeError => BufferTooSmall);
 #[cold]
 #[inline(never)]
 const fn canonical_reason_rest(status: u16) -> &'static str {

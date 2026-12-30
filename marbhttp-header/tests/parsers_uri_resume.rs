@@ -194,36 +194,33 @@ fn uri_path_normalization_and_percent_decoding() {
 }
 #[test]
 fn resumable_parsers_preserve_progress_without_rescanning_byte_zero() {
+    fn poison_prefix(raw: &[u8], committed: usize) -> Vec<u8> {
+        let mut p = raw.to_vec();
+        p[..committed].fill(0);
+        p
+    }
     let (raw_req, mut req, mut cur) = (b"GET /api/v1/orders HTTP/1.1\r\nHost: api.example.com\r\nX-One: alpha\r\nX-Two: beta\r\n\r\n", SpanRequest::default(), ParseCursor::new());
     assert!(cur.is_fresh() && span::parse_request_resume(&raw_req[..b"GET /api/v1/orders HTTP/1.1\r\nHost: api.example.com\r\nX-One: alpha\r\nX-Tw".len()], &mut req, &mut cur) == Err(SpanError::Incomplete));
     let committed = cur.offset();
     assert!(!cur.is_fresh() && cur.header_count() == 2 && req.count == 2 && committed == b"GET /api/v1/orders HTTP/1.1\r\nHost: api.example.com\r\nX-One: alpha\r\n".len());
-    assert_eq!(
-        (req.method_slice(raw_req), req.path_slice(raw_req), req.header_slice(raw_req, 0), req.header_slice(raw_req, 1)),
-        (b"GET".as_slice(), b"/api/v1/orders".as_slice(), (b"Host".as_slice(), b"api.example.com".as_slice()), (b"X-One".as_slice(), b"alpha".as_slice()))
-    );
-    let mut poisoned = raw_req.to_vec();
-    poisoned[..committed].fill(0);
+    let exp_prefix = (b"GET".as_slice(), b"/api/v1/orders".as_slice(), (b"Host".as_slice(), b"api.example.com".as_slice()), (b"X-One".as_slice(), b"alpha".as_slice()));
+    assert_eq!((req.method_slice(raw_req), req.path_slice(raw_req), req.header_slice(raw_req, 0), req.header_slice(raw_req, 1)), exp_prefix);
+    let poisoned = poison_prefix(raw_req, committed);
     assert_eq!(span::parse_request_resume(&poisoned, &mut req, &mut cur), Ok(raw_req.len()));
     assert!(cur.is_fresh() && req.count == 3 && req.header_slice(&poisoned, 2) == (b"X-Two".as_slice(), b"beta".as_slice()));
-    assert_eq!(
-        (req.method_slice(raw_req), req.path_slice(raw_req), req.header_slice(raw_req, 0), req.header_slice(raw_req, 1)),
-        (b"GET".as_slice(), b"/api/v1/orders".as_slice(), (b"Host".as_slice(), b"api.example.com".as_slice()), (b"X-One".as_slice(), b"alpha".as_slice()))
-    );
+    assert_eq!((req.method_slice(raw_req), req.path_slice(raw_req), req.header_slice(raw_req, 0), req.header_slice(raw_req, 1)), exp_prefix);
     let (raw_hdrs, mut hs, mut hcur) = (b"Host: api.example.com\r\nX-One: alpha\r\nX-Two: beta\r\n\r\n", [SpanHeader::default(); 8], ParseCursor::new());
     assert_eq!(span::parse_headers_resume(&raw_hdrs[..b"Host: api.example.com\r\nX-One: alpha\r\nX-Two: be".len()], &mut hs, &mut hcur), Err(SpanError::Incomplete));
     let hc = hcur.offset();
     assert_eq!((hcur.header_count(), hc), (2, b"Host: api.example.com\r\nX-One: alpha\r\n".len()));
-    let mut ph = raw_hdrs.to_vec();
-    ph[..hc].fill(0);
+    let ph = poison_prefix(raw_hdrs, hc);
     assert_eq!(span::parse_headers_resume(&ph, &mut hs, &mut hcur), Ok((raw_hdrs.len(), 3)));
     assert!(hcur.is_fresh() && (hs[2].name.as_slice(&ph), hs[2].value.as_slice(&ph)) == (b"X-Two".as_slice(), b"beta".as_slice()));
     let (raw_resp, mut resp, mut rcur) = (b"HTTP/1.1 200 OK\r\nServer: marb\r\nContent-Length: 0\r\n\r\n", SpanResponse::default(), ParseCursor::new());
     assert_eq!(span::parse_response_resume(&raw_resp[..b"HTTP/1.1 200 OK\r\nServer: marb\r\nContent-Len".len()], &mut resp, &mut rcur), Err(SpanError::Incomplete));
     let rc = rcur.offset();
     assert_eq!((resp.code, rcur.header_count(), rc), (200, 1, b"HTTP/1.1 200 OK\r\nServer: marb\r\n".len()));
-    let mut pr = raw_resp.to_vec();
-    pr[..rc].fill(0);
+    let pr = poison_prefix(raw_resp, rc);
     assert_eq!(span::parse_response_resume(&pr, &mut resp, &mut rcur), Ok(raw_resp.len()));
     assert!(rcur.is_fresh() && (resp.code, resp.count) == (200, 2) && resp.header_slice(&pr, 1) == (b"Content-Length".as_slice(), b"0".as_slice()));
     let (mut sreq, mut scur, cfg) = (SpanRequest::default(), ParseCursor::new(), SecureConfig::default());
@@ -439,6 +436,11 @@ mod avx2_compaction_guards {
     use marbhttp_header::span::{parse_request, parse_request_secure_default, parse_response, parse_response_secure_default, Error, Header, RequestN, ResponseN, SecureError, SecureResponseStatus, SecureStatus};
     use marbhttp_header::uri::{is_clean_path, normalize_path, percent_decode, NormalizedPath, PathNormError};
     use marbhttp_header::{Request as CompatRequest, Response as CompatResponse, Status, EMPTY_HEADER};
+    fn assert_headers_parity(raw: &[u8], shs: &[Header], chs: &[marbhttp_header::Header<'_>]) {
+        for (sh, ch) in shs.iter().zip(chs.iter()) {
+            assert_eq!((sh.name.as_slice(raw), sh.value.as_slice(raw)), (ch.name.as_bytes(), ch.value));
+        }
+    }
     fn assert_req_span_compat_parity(raw: &[u8]) {
         let (mut sreq, mut chdrs) = (RequestN::<64>::default(), [EMPTY_HEADER; 64]);
         let (sres, mut creq) = (parse_request(raw, &mut sreq), CompatRequest::new(&mut chdrs));
@@ -448,9 +450,7 @@ mod avx2_compaction_guards {
                     (sn, sreq.method.as_slice(raw), sreq.path.as_slice(raw), sreq.version, sreq.count),
                     (cn, creq.method.unwrap().as_bytes(), creq.path.unwrap().as_bytes(), creq.version.unwrap(), creq.headers.len())
                 );
-                for (sh, ch) in sreq.headers[..sreq.count].iter().zip(creq.headers.iter()) {
-                    assert_eq!((sh.name.as_slice(raw), sh.value.as_slice(raw)), (ch.name.as_bytes(), ch.value));
-                }
+                assert_headers_parity(raw, &sreq.headers[..sreq.count], creq.headers);
             }
             (Err(Error::Incomplete), Ok(Status::Partial)) | (Err(Error::TooManyHeaders), Err(marbhttp_header::Error::TooManyHeaders)) | (Err(Error::Invalid), Err(_)) => {}
             other => panic!("span vs compat mismatch: {other:?}"),
@@ -462,9 +462,7 @@ mod avx2_compaction_guards {
         match (sres, cresp.parse(raw)) {
             (Ok(sn), Ok(Status::Complete(cn))) => {
                 assert_eq!((sn, sresp.version, sresp.code, sresp.reason.as_slice(raw), sresp.count), (cn, cresp.version.unwrap(), cresp.code.unwrap(), cresp.reason.unwrap().as_bytes(), cresp.headers.len()));
-                for (sh, ch) in sresp.headers[..sresp.count].iter().zip(cresp.headers.iter()) {
-                    assert_eq!((sh.name.as_slice(raw), sh.value.as_slice(raw)), (ch.name.as_bytes(), ch.value));
-                }
+                assert_headers_parity(raw, &sresp.headers[..sresp.count], cresp.headers);
             }
             (Err(Error::Incomplete), Ok(Status::Partial)) | (Err(Error::TooManyHeaders), Err(marbhttp_header::Error::TooManyHeaders)) | (Err(Error::Invalid), Err(_)) => {}
             other => panic!("resp span vs compat mismatch: {other:?}"),
@@ -669,18 +667,16 @@ mod avx2_compaction_guards {
         let exp_req = parse_request_secure(&req_raw, &mut single_req, &cfg);
         let Ok(SecureStatus::Complete(exp_out)) = exp_req else { panic!("expected complete: {exp_req:?}") };
         assert_eq!((exp_out.content_length, exp_out.header_count), (Some(42), 69));
-        // Fresh cursor (>80B eager AVX2 path)
-        let (mut r_fresh, mut c_fresh) = (RequestN::<80>::default(), ParseCursor::new());
-        assert_eq!(parse_request_secure_resume(&req_raw, &mut r_fresh, &mut c_fresh, &cfg), exp_req);
-        // Multi-chunk splits across request line, long header name, and >64 headers
-        for split in [10usize, 32, 64, 96, 150, req_raw.len() - 10] {
-            let (mut r_s, mut c_s) = (RequestN::<80>::default(), ParseCursor::new());
-            let res = match parse_request_secure_resume(&req_raw[..split], &mut r_s, &mut c_s, &cfg) {
-                Ok(SecureStatus::Partial) => parse_request_secure_resume(&req_raw, &mut r_s, &mut c_s, &cfg),
-                other => other,
-            };
-            assert_eq!(res, exp_req, "req split={split}");
+        fn assert_splits<T: Default, R: PartialEq + core::fmt::Debug>(raw: &[u8], splits: &[usize], exp: &R, is_partial: fn(&R) -> bool, mut f: impl FnMut(&[u8], &mut T, &mut ParseCursor) -> R) {
+            assert_eq!(&f(raw, &mut T::default(), &mut ParseCursor::new()), exp);
+            for &split in splits {
+                let (mut dst, mut cur) = (T::default(), ParseCursor::new());
+                let first = f(&raw[..split], &mut dst, &mut cur);
+                let res = if is_partial(&first) { f(raw, &mut dst, &mut cur) } else { first };
+                assert_eq!(&res, exp, "split={split}");
+            }
         }
+        assert_splits::<RequestN<80>, _>(&req_raw, &[10, 32, 64, 96, 150, req_raw.len() - 10], &exp_req, |r| matches!(r, Ok(SecureStatus::Partial)), |b, r, c| parse_request_secure_resume(b, r, c, &cfg));
         // >76B response with >64 headers
         let mut resp_raw = b"HTTP/1.1 200 OK\r\nServer: marb/1.0\r\n".to_vec();
         for i in 0..66u32 {
@@ -688,18 +684,8 @@ mod avx2_compaction_guards {
         }
         resp_raw.extend_from_slice(b"Content-Length: 99\r\n\r\n");
         assert!(resp_raw.len() > 76);
-        let mut single_resp = ResponseN::<80>::default();
-        let exp_resp = parse_response_secure(&resp_raw, &mut single_resp, &cfg);
-        let (mut rf, mut cf) = (ResponseN::<80>::default(), ParseCursor::new());
-        assert_eq!(parse_response_secure_resume(&resp_raw, &mut rf, &mut cf, &cfg), exp_resp);
-        for split in [12usize, 32, 76, 128, resp_raw.len() - 8] {
-            let (mut rs, mut cs) = (ResponseN::<80>::default(), ParseCursor::new());
-            let res = match parse_response_secure_resume(&resp_raw[..split], &mut rs, &mut cs, &cfg) {
-                Ok(SecureResponseStatus::Partial) => parse_response_secure_resume(&resp_raw, &mut rs, &mut cs, &cfg),
-                other => other,
-            };
-            assert_eq!(res, exp_resp, "resp split={split}");
-        }
+        let exp_resp = parse_response_secure(&resp_raw, &mut ResponseN::<80>::default(), &cfg);
+        assert_splits::<ResponseN<80>, _>(&resp_raw, &[12, 32, 76, 128, resp_raw.len() - 8], &exp_resp, |r| matches!(r, Ok(SecureResponseStatus::Partial)), |b, r, c| parse_response_secure_resume(b, r, c, &cfg));
         // URI origin SSE2 boundaries: 16, 31, 32, 48, 64, 65B
         for len in [16usize, 31, 32, 48, 64, 65] {
             let mut p = vec![b'/'];

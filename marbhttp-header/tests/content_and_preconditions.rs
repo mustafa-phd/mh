@@ -175,31 +175,25 @@ mod content_negotiation {
             s.push_str(extra);
             s.into_bytes()
         };
-        // 8 unique params (linear path, with duplicates before boundary)
-        let c8 = mk_cand(8, "; p0=dup; p7=dup7");
-        let acc8 = parse_accept(b"application/json; p7=v7; p0=v0; q=0.9").unwrap();
-        let acc8_dup = parse_accept(b"application/json; p0=dup; q=0.9").unwrap();
-        assert_eq!((acc8.quality(&c8), acc8_dup.quality(&c8)), (900, 0));
-
-        // 9 unique params (linear -> hash promotion boundary, with duplicates before & after)
-        let c9 = mk_cand(9, "; p0=dup0; p8=dup8");
-        let acc9 = parse_accept(b"application/json; p8=v8; p0=v0; p4=v4; q=0.8").unwrap();
-        let acc9_dup = parse_accept(b"application/json; p8=dup8; q=0.8").unwrap();
-        assert_eq!((acc9.quality(&c9), acc9_dup.quality(&c9)), (800, 0));
-
-        // 32 unique params (exact hash CAP, with duplicates of earlier keys)
-        let c32 = mk_cand(32, "; p0=dup0; p31=dup31");
-        let acc32 = parse_accept(b"application/json; p31=v31; p0=v0; p15=v15; q=0.7").unwrap();
-        let acc32_dup = parse_accept(b"application/json; p31=dup31; q=0.7").unwrap();
-        assert_eq!((acc32.quality(&c32), acc32_dup.quality(&c32)), (700, 0));
-
-        // 35 unique params (overflow beyond CAP=32, with duplicates before and after the 32-entry boundary)
-        let c35 = mk_cand(35, "; p0=dup0; p31=dup31; p32=dup32; p34=dup34");
-        let acc35_ok = parse_accept(b"application/json; p34=v34; p32=v32; p31=v31; p0=v0; q=0.6").unwrap();
-        let acc35_dup_pre = parse_accept(b"application/json; p0=dup0; q=0.6").unwrap();
-        let acc35_dup_post = parse_accept(b"application/json; p32=dup32; q=0.6").unwrap();
-        let acc35_miss = parse_accept(b"application/json; p35=v35; q=0.6").unwrap();
-        assert_eq!((acc35_ok.quality(&c35), acc35_dup_pre.quality(&c35), acc35_dup_post.quality(&c35), acc35_miss.quality(&c35)), (600, 0, 0, 0));
+        // 8 (linear), 9 (linear->hash), 32 (exact hash CAP), 35 (overflow beyond CAP=32) unique params with duplicates.
+        for &(n, extra, ok_hdr, ok_q, zero_hdrs) in &[
+            (8usize, "; p0=dup; p7=dup7", b"application/json; p7=v7; p0=v0; q=0.9".as_slice(), 900u16, &[b"application/json; p0=dup; q=0.9".as_slice()][..]),
+            (9, "; p0=dup0; p8=dup8", b"application/json; p8=v8; p0=v0; p4=v4; q=0.8", 800, &[b"application/json; p8=dup8; q=0.8"]),
+            (32, "; p0=dup0; p31=dup31", b"application/json; p31=v31; p0=v0; p15=v15; q=0.7", 700, &[b"application/json; p31=dup31; q=0.7"]),
+            (
+                35,
+                "; p0=dup0; p31=dup31; p32=dup32; p34=dup34",
+                b"application/json; p34=v34; p32=v32; p31=v31; p0=v0; q=0.6",
+                600,
+                &[b"application/json; p0=dup0; q=0.6", b"application/json; p32=dup32; q=0.6", b"application/json; p35=v35; q=0.6"],
+            ),
+        ] {
+            let cand = mk_cand(n, extra);
+            assert_eq!(parse_accept(ok_hdr).unwrap().quality(&cand), ok_q);
+            for &zh in zero_hdrs {
+                assert_eq!(parse_accept(zh).unwrap().quality(&cand), 0);
+            }
+        }
     }
     #[test]
     fn media_negotiate_large_offered_and_many_params() {

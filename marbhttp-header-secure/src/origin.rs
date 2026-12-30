@@ -16,7 +16,7 @@
 
 use core::fmt;
 
-use crate::{sink::write_atomic, ByteSink, SinkOverflow};
+use crate::{sink::write_atomic, ByteSink};
 
 /// Error returned while validating or encoding an RFC 8336 / RFC 9412 `ORIGIN` payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -41,12 +41,7 @@ impl fmt::Display for OriginEncodeError {
 
 impl core::error::Error for OriginEncodeError {}
 
-impl From<SinkOverflow> for OriginEncodeError {
-    #[inline(always)]
-    fn from(_: SinkOverflow) -> Self {
-        Self::SinkOverflow
-    }
-}
+crate::impl_from_sink_overflow!(OriginEncodeError => SinkOverflow);
 
 /// Validates `origins` and returns the exact encoded `ORIGIN` frame payload length in bytes.
 #[inline]

@@ -253,21 +253,15 @@ const fn expires_from_parts(expires: Option<HttpDate>, invalid: bool) -> Expires
 #[inline]
 const fn compute_initial_age(date: Option<HttpDate>, age_header: u32, request_time: u64, response_time: u64) -> u64 {
     let apparent_age = match date {
-        Some(d) => {
-            let ds = d.to_unix_secs();
-            if ds <= 0 {
-                response_time
-            } else {
-                response_time.saturating_sub(ds as u64)
-            }
-        }
+        Some(d) if d.to_unix_secs() > 0 => response_time.saturating_sub(d.to_unix_secs() as u64),
+        Some(_) => response_time,
         None => 0,
     };
-    let corrected_age_value = (age_header as u64).saturating_add(response_time.saturating_sub(request_time));
-    if apparent_age > corrected_age_value {
+    let corrected_age = (age_header as u64).saturating_add(response_time.saturating_sub(request_time));
+    if apparent_age > corrected_age {
         apparent_age
     } else {
-        corrected_age_value
+        corrected_age
     }
 }
 
@@ -423,6 +417,20 @@ impl Iterator for NormalizedHeaderByteIter<'_> {
     }
 }
 
+#[inline]
+fn next_norm_byte(s: &[u8], i: &mut usize) -> Option<u8> {
+    let b = *s.get(*i)?;
+    *i += 1;
+    if is_ows(b) {
+        while *i < s.len() && is_ows(s[*i]) {
+            *i += 1;
+        }
+        Some(b' ')
+    } else {
+        Some(b)
+    }
+}
+
 /// Fast single-value comparison against an already-normalized `expected` slice.
 #[cfg(feature = "alloc")]
 #[inline]
@@ -432,21 +440,8 @@ fn eq_normalized_single(val: &[u8], expected: &[u8]) -> bool {
         return true;
     }
     let (mut i, mut j) = (0usize, 0usize);
-    while i < trimmed.len() {
-        if j >= expected.len() {
-            return false;
-        }
-        let b = trimmed[i];
-        i += 1;
-        let exp = if is_ows(b) {
-            while i < trimmed.len() && is_ows(trimmed[i]) {
-                i += 1;
-            }
-            b' '
-        } else {
-            b
-        };
-        if expected[j] != exp {
+    while let Some(b) = next_norm_byte(trimmed, &mut i) {
+        if expected.get(j) != Some(&b) {
             return false;
         }
         j += 1;
@@ -457,35 +452,18 @@ fn eq_normalized_single(val: &[u8], expected: &[u8]) -> bool {
 /// Fast single-value comparison of two raw header values under OWS normalization.
 #[inline]
 fn eq_normalized_pair(a: &[u8], b: &[u8]) -> bool {
-    let ta = trim_ows(a);
-    let tb = trim_ows(b);
+    let (ta, tb) = (trim_ows(a), trim_ows(b));
     if ta == tb {
         return true;
     }
-    let mut i = 0usize;
-    let mut j = 0usize;
-    while i < ta.len() && j < tb.len() {
-        let ba = ta[i];
-        let bb = tb[j];
-        if is_ows(ba) {
-            if !is_ows(bb) {
-                return false;
-            }
-            while i < ta.len() && is_ows(ta[i]) {
-                i += 1;
-            }
-            while j < tb.len() && is_ows(tb[j]) {
-                j += 1;
-            }
-        } else {
-            if ba != bb {
-                return false;
-            }
-            i += 1;
-            j += 1;
+    let (mut i, mut j) = (0usize, 0usize);
+    loop {
+        match (next_norm_byte(ta, &mut i), next_norm_byte(tb, &mut j)) {
+            (None, None) => return true,
+            (Some(ba), Some(bb)) if ba == bb => {}
+            _ => return false,
         }
     }
-    i == ta.len() && j == tb.len()
 }
 
 /// Single-pass parser, validator, and deduplicator for a `Vary` header value.
@@ -1003,6 +981,12 @@ impl CachePolicyMeta {
         self.response_cc.must_revalidate() || (self.options.shared && (self.response_cc.proxy_revalidate() || self.response_cc.s_maxage.is_some()))
     }
 
+    #[inline]
+    const fn in_stale_window(&self, window: u32, now: u64) -> bool {
+        let age = self.age(now);
+        age >= self.freshness_lifetime && age < self.freshness_lifetime.saturating_add(window as u64)
+    }
+
     /// Returns `true` if a stale response may be served while asynchronously revalidating
     /// per RFC 5861 `stale-while-revalidate`.
     #[inline]
@@ -1010,11 +994,10 @@ impl CachePolicyMeta {
         if !self.is_storable() || self.response_cc.no_cache() || self.forbids_stale() {
             return false;
         }
-        let Some(swr) = self.response_cc.stale_while_revalidate else {
-            return false;
-        };
-        let age = self.age(now);
-        age >= self.freshness_lifetime && age < self.freshness_lifetime.saturating_add(swr as u64)
+        match self.response_cc.stale_while_revalidate {
+            Some(swr) => self.in_stale_window(swr, now),
+            None => false,
+        }
     }
 
     /// Returns `true` if a stale response may be served on origin error per RFC 5861
@@ -1037,19 +1020,12 @@ impl CachePolicyMeta {
             return false;
         }
         let window = match (self.response_cc.stale_if_error, req_sie) {
-            (Some(a), Some(b)) => {
-                if a >= b {
-                    a
-                } else {
-                    b
-                }
-            }
+            (Some(a), Some(b)) if a >= b => a,
+            (Some(_), Some(b)) | (None, Some(b)) => b,
             (Some(a), None) => a,
-            (None, Some(b)) => b,
             (None, None) => return false,
         };
-        let age = self.age(now);
-        age >= self.freshness_lifetime && age < self.freshness_lifetime.saturating_add(window as u64)
+        self.in_stale_window(window, now)
     }
 
     /// Evaluates whether this stored response's freshness satisfies an incoming request's
@@ -1111,11 +1087,7 @@ impl ByteRange {
     #[inline]
     fn get(self, buf: &[u8]) -> &[u8] {
         let start = self.off as usize;
-        let end = start.saturating_add(self.len as usize);
-        match buf.get(start..end) {
-            Some(s) => s,
-            None => b"",
-        }
+        buf.get(start..start.saturating_add(self.len as usize)).unwrap_or(b"")
     }
 }
 
@@ -1146,22 +1118,20 @@ fn push_exact(buf: &mut Vec<u8>, bytes: &[u8]) -> ByteRange {
 #[inline]
 fn push_normalized_single_bounded(buf: &mut Vec<u8>, trimmed: &[u8], max_total: usize) -> Option<ByteRange> {
     let off = buf.len();
-    let mut run_start = 0usize;
-    let mut i = 0usize;
+    let push = |buf: &mut Vec<u8>, src: &[u8]| -> Option<()> {
+        if buf.len().checked_add(src.len())? > max_total {
+            return None;
+        }
+        buf.extend_from_slice(src);
+        Some(())
+    };
+    let (mut run_start, mut i) = (0usize, 0usize);
     while i < trimmed.len() {
-        let b = trimmed[i];
-        if is_ows(b) {
+        if is_ows(trimmed[i]) {
             if i > run_start {
-                let run_len = i - run_start;
-                if buf.len().checked_add(run_len)? > max_total {
-                    return None;
-                }
-                buf.extend_from_slice(&trimmed[run_start..i]);
+                push(buf, &trimmed[run_start..i])?;
             }
-            if buf.len() >= max_total {
-                return None;
-            }
-            buf.push(b' ');
+            push(buf, b" ")?;
             i += 1;
             while i < trimmed.len() && is_ows(trimmed[i]) {
                 i += 1;
@@ -1172,11 +1142,7 @@ fn push_normalized_single_bounded(buf: &mut Vec<u8>, trimmed: &[u8], max_total: 
         }
     }
     if run_start < trimmed.len() {
-        let run_len = trimmed.len() - run_start;
-        if buf.len().checked_add(run_len)? > max_total {
-            return None;
-        }
-        buf.extend_from_slice(&trimmed[run_start..]);
+        push(buf, &trimmed[run_start..])?;
     }
     Some(ByteRange { off: off as u32, len: (buf.len() - off) as u32 })
 }
@@ -1184,15 +1150,7 @@ fn push_normalized_single_bounded(buf: &mut Vec<u8>, trimmed: &[u8], max_total: 
 #[cfg(feature = "alloc")]
 #[inline]
 fn validated_etag_weak_eq(a: &[u8], b: &[u8]) -> bool {
-    let a_quoted = match a.strip_prefix(b"W/") {
-        Some(s) => s,
-        None => a,
-    };
-    let b_quoted = match b.strip_prefix(b"W/") {
-        Some(s) => s,
-        None => b,
-    };
-    a_quoted == b_quoted
+    a.strip_prefix(b"W/").unwrap_or(a) == b.strip_prefix(b"W/").unwrap_or(b)
 }
 
 #[cfg(feature = "alloc")]
@@ -1541,25 +1499,13 @@ impl CachePolicy {
     /// Returns `true` if the stored response can satisfy `req` at `now` without revalidation
     /// (RFC 9111 §4).
     pub fn satisfies_without_revalidation(&self, req: &CacheRequest<'_>, now: u64) -> bool {
-        if self.meta.response_cc.no_cache() {
-            return false;
-        }
-        let Some(req_cc) = self.match_request_inner(req, true) else {
-            return false;
-        };
-        self.meta.satisfies_freshness(req_cc, now)
+        !self.meta.response_cc.no_cache() && self.match_request_inner(req, true).is_some_and(|cc| self.meta.satisfies_freshness(cc, now))
     }
 
     /// Returns `true` if the stored response matches `req` and may be served stale on origin
     /// error per RFC 5861 `stale-if-error` (honoring both response and request directives).
     pub fn satisfies_on_error(&self, req: &CacheRequest<'_>, now: u64) -> bool {
-        if self.meta.response_cc.no_cache() {
-            return false;
-        }
-        let Some(req_cc) = self.match_request_inner(req, true) else {
-            return false;
-        };
-        self.meta.stale_if_error_with_request(req_cc, now)
+        !self.meta.response_cc.no_cache() && self.match_request_inner(req, true).is_some_and(|cc| self.meta.stale_if_error_with_request(cc, now))
     }
 
     /// Returns `true` if the stored response carries at least one validator (`ETag`,

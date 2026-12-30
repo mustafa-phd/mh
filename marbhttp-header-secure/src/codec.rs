@@ -810,7 +810,7 @@ pub const fn unpack_prov16(prov: u64) -> crate::binary_http::ValidationProvenanc
 /// assert_eq!(decode_varint_minimal(&buf[..n]).unwrap(), (15_293, n));
 /// ```
 pub mod varint {
-    use crate::{bail_if, doc_err_enum, pub_consts, ByteSink, SinkOverflow};
+    use crate::{bail_if, doc_err_enum, pub_consts, ByteSink};
 
     pub_consts! { "Maximum representable QUIC variable-length integer (`2^62 - 1`)." => MAX_VARINT: u64 = (1u64 << 62) - 1; "Maximum value representable in a 1-byte QUIC VarInt (`2^6 - 1 = 63`)." => MAX_VARINT_1B: u64 = 63;
     "Maximum value representable in a 2-byte QUIC VarInt (`2^14 - 1 = 16_383`)." => MAX_VARINT_2B: u64 = 16_383; "Maximum value representable in a 4-byte QUIC VarInt (`2^30 - 1 = 1_073_741_823`)." => MAX_VARINT_4B: u64 = 1_073_741_823; }
@@ -818,12 +818,7 @@ pub mod varint {
     #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum VarIntError { Incomplete => "Input ended before the variable-length integer completed.", "incomplete QUIC variable-length integer";
         Overflow => "Integer value exceeded `2^62 - 1`.", "QUIC variable-length integer overflow"; NonMinimal => "Variable-length integer did not use minimal-length encoding.", "non-minimal QUIC variable-length integer encoding";
         BufferTooSmall => "Destination buffer was too small for the encoded integer.", "destination buffer too small for QUIC variable-length integer"; } }
-    impl From<SinkOverflow> for VarIntError {
-        #[inline(always)]
-        fn from(_: SinkOverflow) -> Self {
-            Self::BufferTooSmall
-        }
-    }
+    crate::impl_from_sink_overflow!(VarIntError => BufferTooSmall);
     #[doc = "Returns the encoded byte length (`1`, `2`, `4`, or `8`) for `v`, or `None` if `v > MAX_VARINT`."]
     #[inline(always)]
     pub const fn varint_len(v: u64) -> Option<usize> {
@@ -895,7 +890,7 @@ pub mod varint {
 /// ```
 pub mod capsule {
     use super::varint::{decode_varint, encode_varint, VarIntError};
-    use crate::{bail_if, doc_err_enum, pub_consts, sink::write_atomic, ByteSink, SinkOverflow};
+    use crate::{bail_if, doc_err_enum, pub_consts, sink::write_atomic, ByteSink};
     #[cfg(feature = "alloc")]
     use alloc::vec::Vec;
 
@@ -973,12 +968,7 @@ pub mod capsule {
             }
         }
     }
-    impl From<SinkOverflow> for CapsuleCodecError {
-        #[inline(always)]
-        fn from(_: SinkOverflow) -> Self {
-            Self::BufferTooSmall
-        }
-    }
+    crate::impl_from_sink_overflow!(CapsuleCodecError => BufferTooSmall);
     #[doc = "Decodes a raw RFC 9297 §3.2 HTTP Capsule (`Type` VarInt + `Length` VarInt + `Value`) from `buf`, returning `(capsule_type, value, bytes_consumed)`."]
     #[inline]
     pub fn decode_raw_capsule(buf: &[u8], max_capsule_len: usize) -> Result<(u64, &[u8], usize), CapsuleCodecError> {

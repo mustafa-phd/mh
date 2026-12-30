@@ -34,12 +34,7 @@ doc_err_enum! { /// Error returned when parsing or encoding RFC 6455 WebSocket u
     InvalidControlByte => "WebSocket header value contained a forbidden control byte.", "forbidden control byte in WebSocket header";
     BufferTooSmall => "Destination [`ByteSink`] lacked capacity.", "output buffer too small";
 } }
-impl From<SinkOverflow> for WebSocketError {
-    #[inline(always)]
-    fn from(_: SinkOverflow) -> Self {
-        Self::BufferTooSmall
-    }
-}
+crate::impl_from_sink_overflow!(WebSocketError => BufferTooSmall);
 #[cold]
 #[inline(never)]
 fn classify_ws_err(s: &[u8], err: WebSocketError) -> WebSocketError {
