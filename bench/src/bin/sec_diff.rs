@@ -425,6 +425,32 @@ fn run_sec_diff_with_stride(trunc_stride: usize) -> SecDiffReport {
                 fail_if(14, resolve_x_forwarded_for_client_cidrs([b"1.2.3.4, 198.51.100.7".as_slice()], &trusted) != Ok(Some(b"198.51.100.7".as_slice())), "FORWARDED-CIDR-SPOOF-ACCEPTED");
                 fail_if(12, marbhttp_h3::check_same_origin(b"https://evil.example", b"https", b"wt.example"), "WT-CROSS-ORIGIN-ACCEPTED");
                 fail_if(12, marbhttp_h3::masque::parse_proxy_status(b"edge; error=bad\r\nX-Inject: 1").is_ok(), "PROXY-STATUS-CRLF-ACCEPTED");
+                // Wave 92-94 security checks: redirect credential/referer stripping + CRLF rejection in CDN-Cache-Control, Baggage, Traceparent, Tracestate.
+                use marbhttp_header_secure::{
+                    baggage::Baggage,
+                    cdn_cache::CdnCacheControl,
+                    redirect::{sanitize_redirect_headers, RedirectRelation},
+                    trace_context::{Traceparent, Tracestate},
+                    HeaderMap, KnownHeader,
+                };
+                let mut rmap = HeaderMap::new();
+                let _ = rmap.insert(KnownHeader::Authorization, b"Bearer secret");
+                let _ = rmap.insert(KnownHeader::Cookie, b"sid=1");
+                let _ = rmap.insert(KnownHeader::Referer, b"https://a.example/secret");
+                let _ = rmap.insert_sensitive(b"x-api-key", b"k-123");
+                fail_if(
+                    14,
+                    sanitize_redirect_headers(&mut rmap, b"https://a.example/x", b"http://a.example/y") != Ok(RedirectRelation::SchemeDowngrade)
+                        || rmap.get(KnownHeader::Authorization).is_some()
+                        || rmap.get(KnownHeader::Cookie).is_some()
+                        || rmap.get(KnownHeader::Referer).is_some()
+                        || rmap.get(b"x-api-key").is_some(),
+                    "REDIRECT-DOWNGRADE-CREDENTIAL-LEAK",
+                );
+                fail_if(14, CdnCacheControl::parse(b"max-age=60\r\nX-Inject: 1").is_ok(), "CDN-CACHE-CONTROL-CRLF-ACCEPTED");
+                fail_if(14, Baggage::parse(b"k=v\r\nX-Inject: 1").is_ok(), "BAGGAGE-CRLF-ACCEPTED");
+                fail_if(14, Traceparent::parse(b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n").is_ok(), "TRACEPARENT-CRLF-ACCEPTED");
+                fail_if(14, Tracestate::parse(b"rojo=1\r\nX-Inject: 1").is_ok(), "TRACESTATE-CRLF-ACCEPTED");
             }
         }
         {

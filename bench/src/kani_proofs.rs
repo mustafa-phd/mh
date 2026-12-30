@@ -1074,6 +1074,21 @@ pub fn run_smoke_checks() {
     for (wire, cap) in [(&b""[..], 0u16), (b"\x82\x86\x41\x8a\x08\x9d\x5c\x0b\x81\x70\xff", 256), (b"\x00\x00\xd1\xd7", 128), (b"\x3f\xe1\x1f\x20", 64)] {
         check_adversarial_hpack_qpack_wire_bounds(wire, cap);
     }
+    for s in [
+        &b""[..],
+        b"https://example.com:443/a",
+        b"http://example.com/a",
+        b"max-age=600, stale-while-revalidate=30, must-revalidate",
+        b"OriginCache; hit; ttl=45, \"CDN Edge\"; fwd=miss; fwd-status=200; stored",
+        b"userId=alice, serverNode=DF%2028;prop1=val1;flag",
+        b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        b"rojo=00f067aa0ba902b7, congo=t61rcWkgMzE",
+        b"sha-256=:X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=:",
+        b"sha-512=3, sha-256=10",
+        b"bad\r\nX-Inject: 1",
+    ] {
+        check_wave90_94_redirect_cdn_baggage_digest_bounds(s);
+    }
 }
 
 fn check_anti_smuggling_framing_state(cl: &[u8], te: &[u8], host: &[u8], ver: u8, status: u16, is_resp: bool) {
@@ -1144,7 +1159,8 @@ fn check_secure_chunked_state_and_split_equiv(wire: &[u8]) {
     let (mut whole_out, mut split_out) = (Vec::new(), Vec::new());
     let mut pos = 0usize;
     let mut whole_done = false;
-    while pos <= wire.len() {
+    let mut whole_err = false;
+    for _ in 0..wire.len().saturating_mul(2) + 4 {
         match whole.step(&wire[pos..]) {
             Ok(Step::Data { data, consumed }) => {
                 assert!(consumed <= wire.len() - pos);
@@ -1163,38 +1179,55 @@ fn check_secure_chunked_state_and_split_equiv(wire: &[u8]) {
                 assert!(consumed <= wire.len() - pos);
                 break;
             }
-            Err(_) => break,
+            Err(_) => {
+                whole_err = true;
+                break;
+            }
         }
     }
     let mut split_done = false;
+    let mut split_err = false;
     let mut cur = 0usize;
-    while cur < wire.len() {
-        let end = cur + 1;
+    let mut end = 1usize.min(wire.len());
+    for _ in 0..wire.len().saturating_mul(2) + 4 {
         match split.step(&wire[cur..end]) {
             Ok(Step::Data { data, consumed }) => {
-                assert!(consumed <= 1);
+                assert!(consumed <= end - cur);
                 split_out.extend_from_slice(data);
                 cur += consumed;
                 if consumed == 0 {
-                    break;
+                    if end < wire.len() {
+                        end += 1;
+                    } else {
+                        break;
+                    }
+                } else if end <= cur && cur < wire.len() {
+                    end = cur + 1;
                 }
             }
             Ok(Step::End { consumed, .. }) => {
-                assert!(consumed <= 1);
+                assert!(consumed <= end - cur);
                 split_done = true;
                 break;
             }
             Ok(Step::Incomplete { consumed }) => {
-                assert!(consumed <= 1);
-                if consumed == 0 {
+                assert!(consumed <= end - cur);
+                cur += consumed;
+                if end < wire.len() {
+                    end += 1;
+                } else {
                     break;
                 }
-                cur += consumed;
             }
-            Err(_) => break,
+            Err(_) => {
+                split_err = true;
+                break;
+            }
         }
     }
-    if whole_done && split_done {
+    assert_eq!(whole_done, split_done);
+    assert_eq!(whole_err, split_err);
+    if whole_done {
         assert_eq!(whole_out, split_out);
     }
 }
@@ -1275,6 +1308,63 @@ fn check_adversarial_hpack_qpack_wire_bounds(wire: &[u8], cap: u16) {
             }
         }
         Err(_) => assert!(!qdec.cancel_stream(0)),
+    }
+}
+
+fn check_wave90_94_redirect_cdn_baggage_digest_bounds(s: &[u8]) {
+    use marbhttp_header_secure::{
+        baggage::Baggage,
+        cdn_cache::{parse_cache_status, CdnCacheControl},
+        digest::{ContentDigest, WantContentDigest},
+        redirect::{classify_redirect, parse_uri_origin, same_origin, RedirectRelation},
+        trace_context::{Traceparent, Tracestate},
+    };
+    if let Ok(orig) = parse_uri_origin(s) {
+        assert!(!orig.scheme.is_empty() && !orig.host.is_empty());
+        assert_eq!(same_origin(s, s), Ok(true));
+        assert_eq!(classify_redirect(s, s), Ok(RedirectRelation::SameOrigin));
+        if let Ok(rel) = classify_redirect(b"https://example.com/a", s) {
+            assert_eq!(rel.strips_credentials(), !matches!(rel, RedirectRelation::SameOrigin));
+        }
+    }
+    if let Ok(cc) = CdnCacheControl::parse(s) {
+        check_sink_rt_eq!(128, cc, |sink| cc.encode(sink), CdnCacheControl::parse);
+    }
+    for entry in parse_cache_status(s).take(8).flatten() {
+        let _ = (entry.hit, entry.ttl, entry.fwd, entry.fwd_status, entry.stored);
+    }
+    if let Ok(bag) = Baggage::parse(s) {
+        for member in bag.iter().take(8).flatten() {
+            assert!(!member.key.is_empty());
+        }
+        with_sink::<128, _>(|sink| {
+            if bag.encode(sink).is_ok() {
+                assert!(Baggage::parse(sink.as_slice()).is_ok());
+            }
+        });
+    }
+    if let Ok(tp) = Traceparent::parse(s) {
+        assert!(tp.version != 0xff && tp.trace_id != [0u8; 16] && tp.parent_id != [0u8; 8]);
+        let mut buf = [0u8; 55];
+        let fmt = tp.format_into(&mut buf);
+        assert_eq!(Traceparent::parse(fmt), Ok(tp));
+    }
+    if let Ok(ts) = Tracestate::parse(s) {
+        with_sink::<128, _>(|sink| {
+            if ts.encode(sink).is_ok() {
+                assert!(Tracestate::parse(sink.as_slice()).is_ok());
+            }
+        });
+    }
+    if let Ok(cd) = ContentDigest::parse(s) {
+        for entry in cd.iter().take(8) {
+            assert!(!entry.algorithm.is_empty());
+        }
+    }
+    if let Ok(want) = WantContentDigest::parse(s) {
+        for pref in want.iter().take(8) {
+            assert!(!pref.algorithm.is_empty() && pref.weight <= 10);
+        }
     }
 }
 
@@ -1442,7 +1532,7 @@ pub mod kani_harnesses {
         check_te_list_and_obs_fold_rejection(&tb[..tl], &rb[..rl]);
     });
     kani_harness!(kani_chunk_ext_validation_bounds, unwind = 18, buf = 16, |s| check_chunk_ext_validation_bounds(s, kani::any()));
-    kani_harness!(kani_secure_chunked_state_and_split_equiv, unwind = 18, buf = 16, |s| check_secure_chunked_state_and_split_equiv(s));
+    kani_harness!(kani_secure_chunked_state_and_split_equiv, unwind = 38, buf = 16, |s| check_secure_chunked_state_and_split_equiv(s));
     kani_harness!(kani_prefixed_int_11byte_overflow_bounds, unwind = 13, buf = 11, |s| {
         let pb: u8 = kani::any();
         kani::assume((1..=8).contains(&pb));
@@ -1450,6 +1540,7 @@ pub mod kani_harnesses {
     });
     kani_harness!(kani_huffman_decode_and_roundtrip_bounds, unwind = 34, buf = 8, |s| check_huffman_decode_and_roundtrip_bounds(s));
     kani_harness!(kani_adversarial_hpack_qpack_wire_bounds, unwind = 18, buf = 12, |s| check_adversarial_hpack_qpack_wire_bounds(s, kani::any()));
+    kani_harness!(kani_wave90_94_redirect_cdn_baggage_digest_bounds, unwind = 64, buf = 60, |s| check_wave90_94_redirect_cdn_baggage_digest_bounds(s));
 }
 
 #[cfg(test)]

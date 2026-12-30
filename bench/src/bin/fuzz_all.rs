@@ -33,6 +33,10 @@ const TOKS: &[&[u8]] = &[
     b"/24",
     b"; error=connection_timeout",
     b"sha-256=:",
+    b"; hit; ttl=45",
+    b"userId=alice;p=1",
+    b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+    b"http://a.example/",
 ];
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

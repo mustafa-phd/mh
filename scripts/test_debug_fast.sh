@@ -86,23 +86,8 @@ case "$FEATURE_MODE" in
             cargo build --no-default-features --lib -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --message-format=json >"$H1_JSON"
             cargo build --no-default-features --lib -p marbhttp-h2 -p marbhttp-h3 --message-format=json >"$H23_JSON"
         else
-            HDR_JSON="${TMP_DIR}/hdr.json"
-            HDR_SEC_JSON="${TMP_DIR}/hdr_sec.json"
-            BODY_JSON="${TMP_DIR}/body.json"
-            cargo test --no-default-features --lib \
-                --test api_and_perf --test avx2_uri_range_security_parity --test builders \
-                --test cache_policy --test cache_policy_alloc --test content_and_preconditions \
-                --test parsers_uri_resume --test perf_security_opt --test simd_parity --test suite \
-                -p marbhttp-header --no-run --message-format=json >"$HDR_JSON"
-            cargo test --no-default-features --lib \
-                --test browser_sec_and_cors --test compact_framing_validator --test competitor_parity \
-                --test cookie_jar --test cors_forwarded_auth --test csp_and_codecs --test foundations_q01 \
-                --test header_map_and_sfv --test header_map_retain --test hot_paths_and_avx2 \
-                --test parity_codecs --test security_and_unwind_regressions --test shared_primitives --test suite \
-                -p marbhttp-header-secure --no-run --message-format=json >"$HDR_SEC_JSON"
-            cargo test --no-default-features --lib --tests -p marbhttp-body -p marbhttp-body-secure --no-run --message-format=json >"$BODY_JSON"
-            cat "$HDR_JSON" "$HDR_SEC_JSON" "$BODY_JSON" >"$H1_JSON"
-            cargo test --no-default-features --lib --tests -p marbhttp-h2 -p marbhttp-h3 --no-run --message-format=json >"$H23_JSON"
+            cargo test --no-default-features --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --no-run --no-fail-fast --message-format=json >"$H1_JSON"
+            cargo test --no-default-features --lib --tests -p marbhttp-h2 -p marbhttp-h3 --no-run --no-fail-fast --message-format=json >"$H23_JSON"
         fi
         JSON_SPECS=("h1:${H1_JSON}:marbhttp_header,marbhttp_header_secure,marbhttp_body,marbhttp_body_secure" "h23:${H23_JSON}:marbhttp_h2,marbhttp_h3")
         ;;
@@ -111,7 +96,7 @@ case "$FEATURE_MODE" in
         if [ "$DOC_ONLY" -eq 1 ]; then
             cargo build --no-default-features --features alloc --lib -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h3 --message-format=json >"$ALLOC_JSON"
         else
-            cargo test --no-default-features --features alloc --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h3 --no-run --message-format=json >"$ALLOC_JSON"
+            cargo test --no-default-features --features alloc --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h3 --no-run --no-fail-fast --message-format=json >"$ALLOC_JSON"
         fi
         JSON_SPECS=("alloc:${ALLOC_JSON}:marbhttp_header,marbhttp_header_secure,marbhttp_body,marbhttp_body_secure,marbhttp_h3")
         ;;
@@ -122,8 +107,8 @@ case "$FEATURE_MODE" in
             cargo build --all-features --lib -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 --message-format=json >"$AF_JSON"
             cargo build --features std,quinn-proto --lib -p marbhttp-h3 --message-format=json >"$H3_JSON"
         else
-            cargo test --all-features --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 --no-run --message-format=json >"$AF_JSON"
-            cargo test --features std,quinn-proto --lib --tests -p marbhttp-h3 --no-run --message-format=json >"$H3_JSON"
+            cargo test --all-features --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 --no-run --no-fail-fast --message-format=json >"$AF_JSON"
+            cargo test --features std,quinn-proto --lib --tests -p marbhttp-h3 --no-run --no-fail-fast --message-format=json >"$H3_JSON"
         fi
         JSON_SPECS=("af:${AF_JSON}:marbhttp_header,marbhttp_header_secure,marbhttp_body,marbhttp_body_secure,marbhttp_h2" "h3:${H3_JSON}:marbhttp_h3")
         ;;
@@ -132,7 +117,7 @@ case "$FEATURE_MODE" in
         if [ "$DOC_ONLY" -eq 1 ]; then
             cargo build --lib -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3 --message-format=json >"$WS_JSON"
         else
-            cargo test --workspace --lib --tests --bins --no-run --message-format=json >"$WS_JSON"
+            cargo test --workspace --lib --tests --bins --no-run --no-fail-fast --message-format=json >"$WS_JSON"
         fi
         JSON_SPECS=("ws:${WS_JSON}:marbhttp_header,marbhttp_header_secure,marbhttp_body,marbhttp_body_secure,marbhttp_h2,marbhttp_h3")
         ;;
@@ -144,6 +129,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -159,17 +145,22 @@ os.makedirs(cache_dir, exist_ok=True)
 rustdoc_ver = subprocess.check_output(["rustdoc", "--version"], text=True).strip()
 lld_args = []
 if sys.platform.startswith("linux"):
-    try:
-        sysroot = subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip()
-        rustlib_dir = os.path.join(sysroot, "lib", "rustlib")
-        if os.path.isdir(rustlib_dir):
-            for entry in sorted(os.listdir(rustlib_dir)):
-                gccld = os.path.join(rustlib_dir, entry, "bin", "gcc-ld")
-                if os.path.isfile(os.path.join(gccld, "ld.lld")):
-                    lld_args = ["-C", f"link-arg=-B{gccld}", "-C", "link-arg=-fuse-ld=lld"]
-                    break
-    except Exception:
-        lld_args = []
+    if shutil.which("mold"):
+        lld_args = ["-C", "link-arg=-fuse-ld=mold"]
+    elif shutil.which("ld.lld"):
+        lld_args = ["-C", "link-arg=-fuse-ld=lld"]
+    else:
+        try:
+            sysroot = subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip()
+            rustlib_dir = os.path.join(sysroot, "lib", "rustlib")
+            if os.path.isdir(rustlib_dir):
+                for entry in sorted(os.listdir(rustlib_dir)):
+                    gccld = os.path.join(rustlib_dir, entry, "bin", "gcc-ld")
+                    if os.path.isfile(os.path.join(gccld, "ld.lld")):
+                        lld_args = ["-C", f"link-arg=-B{gccld}", "-C", "link-arg=-fuse-ld=lld"]
+                        break
+        except Exception:
+            lld_args = []
 timings_file = os.path.join(cache_dir, "job_timings.json")
 prior_timings = {}
 try:
