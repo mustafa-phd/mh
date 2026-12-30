@@ -411,6 +411,27 @@ impl<'a> MediaType<'a> {
                 }
                 return Ok(total);
             }
+            if total <= 256 {
+                let mut buf = [const { MaybeUninit::<u8>::uninit() }; 256];
+                let tl = self.ty.len();
+                let se = tl + 1 + self.subtype.len();
+                // SAFETY: `total <= 256` and all destination ranges are disjoint within `buf[..total]`.
+                unsafe {
+                    let bp = buf.as_mut_ptr().cast::<u8>();
+                    core::ptr::copy_nonoverlapping(self.ty.as_ptr(), bp, tl);
+                    *bp.add(tl) = b'/';
+                    core::ptr::copy_nonoverlapping(self.subtype.as_ptr(), bp.add(tl + 1), self.subtype.len());
+                    if has_p {
+                        *bp.add(se) = b';';
+                        *bp.add(se + 1) = b' ';
+                        core::ptr::copy_nonoverlapping(self.params.as_ptr(), bp.add(se + 2), self.params.len());
+                    }
+                }
+                // SAFETY: `buf[..total]` was initialized above.
+                let staged = unsafe { crate::simd::assume_init_slice(&buf, total) };
+                out.try_extend_from_slice(staged)?;
+                return Ok(total);
+            }
         } else if self.ty.len() + 1 + self.subtype.len() + 2 + self.params.len() <= 256 {
             let mut buf = [const { MaybeUninit::<u8>::uninit() }; 256];
             if let Some(n) = self.format_noncanon_uninit(&mut buf) {
@@ -795,6 +816,59 @@ fn match_params_alloc(range_params: &[u8], cand_params: &[u8], seed: u64) -> boo
 #[cold]
 #[inline(never)]
 fn match_params_slow(range_params: &[u8], cand_params: &[u8]) -> bool {
+    const SMALL: usize = 8;
+    let mut small = [const { MaybeUninit::<(&[u8], &[u8])>::uninit() }; SMALL];
+    let mut sn = 0usize;
+    let mut small_overflow = false;
+    for (k, v) in (MediaParamsIter { rest: range_params }) {
+        let mut found = false;
+        for slot in &small[..sn] {
+            // SAFETY: `small[..sn]` entries were initialized above.
+            let (ek, ev) = unsafe { slot.assume_init() };
+            if eq_ci(ek, k) {
+                if !param_val_eq(ev, v) {
+                    return false;
+                }
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            if sn == SMALL {
+                small_overflow = true;
+                break;
+            }
+            small[sn].write((k, v));
+            sn += 1;
+        }
+    }
+    if !small_overflow {
+        if sn == 0 {
+            return true;
+        }
+        // SAFETY: `small[..sn]` was initialized by the loop above.
+        let init = unsafe { crate::simd::assume_init_slice(&small, sn) };
+        let (mut matched_mask, mut unmatched) = (0u8, sn);
+        for (ck, cv) in (MediaParamsIter { rest: cand_params }) {
+            for (idx, &(ek, ev)) in init.iter().enumerate() {
+                if eq_ci(ek, ck) {
+                    let bit = 1u8 << idx;
+                    if (matched_mask & bit) == 0 {
+                        if !param_val_eq(cv, ev) {
+                            return false;
+                        }
+                        matched_mask |= bit;
+                        unmatched -= 1;
+                        if unmatched == 0 {
+                            return true;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        return unmatched == 0;
+    }
     const CAP: usize = 64;
     const TAB: usize = 128;
     const MASK: usize = TAB - 1;
@@ -994,8 +1068,7 @@ fn pick_best<'b>(chunk: &[&'b [u8]], orig: &[u8], scores: &[(u16, u16)], best: &
     }
 }
 trait BucketIndex {
-    fn seed(&self) -> u64;
-    fn for_each_cand(&self, slot: usize, scores: &mut [(u16, u16)], f: impl FnMut(usize, &mut (u16, u16)));
+    fn for_each_cand(&self, hash: impl FnOnce(u64) -> usize, scores: &mut [(u16, u16)], f: impl FnMut(usize, &mut (u16, u16)));
 }
 struct CandBuckets {
     head: [MaybeUninit<u8>; 32],
@@ -1037,13 +1110,9 @@ impl CandBuckets {
 }
 impl BucketIndex for CandBuckets {
     #[inline(always)]
-    fn seed(&self) -> u64 {
-        self.seed
-    }
-    #[inline(always)]
-    fn for_each_cand(&self, slot: usize, scores: &mut [(u16, u16)], mut f: impl FnMut(usize, &mut (u16, u16))) {
+    fn for_each_cand(&self, hash: impl FnOnce(u64) -> usize, scores: &mut [(u16, u16)], mut f: impl FnMut(usize, &mut (u16, u16))) {
         if self.indexed {
-            let mut cur = self.head_at(slot);
+            let mut cur = self.head_at(hash(self.seed));
             while cur != 0xFF {
                 let i = cur as usize;
                 cur = self.next_at(i);
@@ -1082,12 +1151,8 @@ impl LargeCandBuckets {
 #[cfg(feature = "alloc")]
 impl BucketIndex for LargeCandBuckets {
     #[inline(always)]
-    fn seed(&self) -> u64 {
-        self.seed
-    }
-    #[inline(always)]
-    fn for_each_cand(&self, slot: usize, scores: &mut [(u16, u16)], mut f: impl FnMut(usize, &mut (u16, u16))) {
-        let mut cur = self.head[slot & self.mask];
+    fn for_each_cand(&self, hash: impl FnOnce(u64) -> usize, scores: &mut [(u16, u16)], mut f: impl FnMut(usize, &mut (u16, u16))) {
+        let mut cur = self.head[hash(self.seed) & self.mask];
         while cur != usize::MAX {
             let i = cur;
             cur = self.next[i];
@@ -1381,14 +1446,18 @@ fn score_media_core<'a, const HAS_PARAMS: bool, B: BucketIndex>(mr: &MediaRange<
         }
         _ => {
             let (tl, sl, s0) = (mr.ty.len(), mr.subtype.len(), mr.subtype[0] | 0x20);
-            buckets.for_each_cand(hash_media_ci(mr.ty, mr.subtype, buckets.seed()), scores, |i, sc| {
-                if !is_dominated(*sc, rsp, rq) {
-                    let (ty, sub, params) = get(i);
-                    if sub.len() == sl && ty.len() == tl && (sub[0] | 0x20) == s0 && eq_ci(mr.subtype, sub) && eq_ci(mr.ty, ty) && (!HAS_PARAMS || mr.matches_params(params)) {
-                        *sc = (rsp, new_q);
+            buckets.for_each_cand(
+                |seed| hash_media_ci(mr.ty, mr.subtype, seed),
+                scores,
+                |i, sc| {
+                    if !is_dominated(*sc, rsp, rq) {
+                        let (ty, sub, params) = get(i);
+                        if sub.len() == sl && ty.len() == tl && (sub[0] | 0x20) == s0 && eq_ci(mr.subtype, sub) && eq_ci(mr.ty, ty) && (!HAS_PARAMS || mr.matches_params(params)) {
+                            *sc = (rsp, new_q);
+                        }
                     }
-                }
-            });
+                },
+            );
         }
     }
 }
@@ -1424,14 +1493,18 @@ fn score_lang_core<'a, B: BucketIndex>(lr: &LanguageRange<'_>, buckets: &B, scor
         }
     } else {
         let (rlen, r0, rsp) = (lr.tag.len(), lr.tag[0] | 0x20, lr.tag.len().min(u16::MAX as usize - 1) as u16 + 1);
-        buckets.for_each_cand(hash_lang_primary_ci(lr.tag, buckets.seed()), scores, |i, sc| {
-            if !is_dominated(*sc, rsp, rq) {
-                let t = get(i);
-                if t.len() >= rlen && (t[0] | 0x20) == r0 && (t.len() == rlen || t[rlen] == b'-') && eq_ci(&t[..rlen], lr.tag) {
-                    *sc = (rsp, new_q);
+        buckets.for_each_cand(
+            |seed| hash_lang_primary_ci(lr.tag, seed),
+            scores,
+            |i, sc| {
+                if !is_dominated(*sc, rsp, rq) {
+                    let t = get(i);
+                    if t.len() >= rlen && (t[0] | 0x20) == r0 && (t.len() == rlen || t[rlen] == b'-') && eq_ci(&t[..rlen], lr.tag) {
+                        *sc = (rsp, new_q);
+                    }
                 }
-            }
-        });
+            },
+        );
     }
 }
 #[inline(always)]

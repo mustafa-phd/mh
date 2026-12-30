@@ -77,7 +77,7 @@ pub fn get_header(buf: &[u8], head: &LazyHead, name: &[u8]) -> Option<Span> {
     if let Some((sp, _)) = crate::simd::first_line_match_fast(buf, hs, he, name) {
         return Some(sp);
     }
-    crate::simd::get_header_fast(buf, hs, he, name).map(|(sp, _)| sp)
+    crate::simd::get_header_fast(buf, hs, he, name)
 }
 #[doc = "Validates every header in the block with SIMD/SWAR syntax checks and returns the first match for `name`."]
 pub fn get_header_checked(buf: &[u8], head: &LazyHead, name: &[u8]) -> Result<Option<Span>, Error> {
@@ -153,11 +153,10 @@ pub fn get_all<'a, 'n>(buf: &'a [u8], head: &LazyHead, name: &'n [u8]) -> LazyHe
 pub fn build_header_index(buf: &[u8], head: &LazyHead) -> HeaderIndex {
     crate::simd::build_header_index_simd(buf, head.headers_start as usize, head.headers_end as usize)
 }
-#[doc = "Scans and RFC 9110/9112-validates a [`LazyHead`] header block into `out` and populates `index` in place, returning the active header slice."]
-pub fn index_headers_into<'h>(buf: &[u8], head: &LazyHead, out: &'h mut [Header], index: &mut HeaderIndex) -> Result<&'h [Header], Error> {
+#[inline]
+fn index_headers_into_cleared<'h>(buf: &[u8], head: &LazyHead, out: &'h mut [Header], index: &mut HeaderIndex) -> Result<&'h [Header], Error> {
     let (hs, he) = (head.headers_start as usize, head.headers_end as usize);
     ensure!(hs <= he && he <= buf.len(), Error::Invalid);
-    *index = HeaderIndex::empty();
     if hs == he {
         return Ok(&[]);
     }
@@ -170,11 +169,16 @@ pub fn index_headers_into<'h>(buf: &[u8], head: &LazyHead, out: &'h mut [Header]
     };
     Ok(&out[..cnt])
 }
+#[doc = "Scans and RFC 9110/9112-validates a [`LazyHead`] header block into `out` and populates `index` in place, returning the active header slice."]
+pub fn index_headers_into<'h>(buf: &[u8], head: &LazyHead, out: &'h mut [Header], index: &mut HeaderIndex) -> Result<&'h [Header], Error> {
+    *index = HeaderIndex::empty();
+    index_headers_into_cleared(buf, head, out, index)
+}
 #[doc = "Scans and RFC 9110/9112-validates a [`LazyHead`] header block once into `out`, returning `(HeaderIndex, active_headers)` for O(1) standard header access."]
 #[inline]
 pub fn index_headers<'h>(buf: &[u8], head: &LazyHead, out: &'h mut [Header]) -> Result<(HeaderIndex, &'h [Header]), Error> {
     let mut idx = HeaderIndex::empty();
-    let hdrs = index_headers_into(buf, head, out, &mut idx)?;
+    let hdrs = index_headers_into_cleared(buf, head, out, &mut idx)?;
     Ok((idx, hdrs))
 }
 impl LazyHead {
