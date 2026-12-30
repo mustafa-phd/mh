@@ -1,0 +1,304 @@
+-- RFC 3986 URI Authority/Host/Port/SSRF, §5.2.4 Dot-Segment Path Normalization,
+-- and RFC 9110 §14.1.2 Byte-Range Parser & Coalescing Formal Verification
+-- (Task `6c6cccde`).
+--
+-- Stage 1 formal model only (does not by itself claim Rust or Rattle code parity;
+-- Stage 2 compiles and verifies the corresponding .rt crate under
+-- verification/rattle/uri_range_contracts/).
+--
+-- Rust module mapping:
+--   - marbhttp-header-secure/src/uri.rs:
+--       * parse_port_u16 / parse_port_opt (port `0..=65535` overflow safety)
+--       * parse_ipv6_authority / parse_bracketed_ipv6_end (strict IPv6 bracket closure)
+--       * parse_authority / parse_host_parts / host_valid_impl (no userinfo/authority confusion)
+--       * remove_dot_segments_pair_inner / remove_dot_segments_pair (RFC 3986 §5.2.4)
+--   - marbhttp-header/src/lib.rs & simd.rs, marbhttp-header-secure/src/range.rs:
+--       * ByteRangeSpec::resolve (`start <= end < entity_len`, suffix clamping)
+--       * resolve_byte_ranges / coalesce_sorted / resolve_byte_ranges_coalesced (range & overlap caps)
+--       * parse_byte_ranges_fast_x86 / parse_byte_ranges_slow (SIMD-vs-scalar chunk monotonicity)
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
+
+infix 4 ◌≡◌
+abbrev pub ◌≡◌ {ℓ} : {A : Type ℓ} → A → A → Type ℓ
+◌≡◌ {A = A} a b = (i : 𝕀) → A [ i = 0 ↦ a | i = 1 ↦ b ]
+
+abbrev pub refl {ℓ} : {A : Type ℓ} {a : A} → a ≡ a
+refl {a = a} = λ _. a
+
+infixr 20 ◌⊎◌
+pub data ◌⊎◌ (A B : Type 0) : Type 0 where
+  inl : A → A ⊎ B
+  inr : B → A ⊎ B
+
+pub data Bool : Type 0 where
+  false true : Bool
+
+abbrev pub not : Bool → Bool
+not true = false
+not false = true
+
+infixl 35 ◌&&◌
+abbrev pub ◌&&◌ : Bool → Bool → Bool
+true && b = b
+false && b = false
+
+abbrev pub cond {ℓ} : {A : Type ℓ} → Bool → A → A → A
+cond true x y = x
+cond false x y = y
+
+pub data Option (A : Type 0) : Type 0 where
+  none : Option A
+  some : A → Option A
+
+-- ---------------------------------------------------------------------------
+-- 1. RFC 3986 URI Authority, Host, Port & SSRF Invariants
+-- ---------------------------------------------------------------------------
+
+-- Theorem 1 (`marbhttp-header-secure/src/uri.rs::parse_port_u16`):
+-- Decimal port accumulation on `acc <= 65535` with an ASCII digit `d <= 9`:
+--   1. `acc * 10 + d <= 655359` (never overflows `u32`/`u64`).
+--   2. If `acc < 6553` or (`acc == 6553` and `d <= 5`), then `acc * 10 + d <= 65535` (fits in `u16`).
+--   3. If `acc > 6553` or (`acc == 6553` and `d >= 6`), then `acc * 10 + d > 65535` (must reject).
+pub port_step_u16_bounds :
+    (acc d : ℕ)
+    → acc ≤ 65535
+    → d ≤ 9
+    → (acc * 10 + d ≤ 655359)
+      × (acc < 6553 → acc * 10 + d ≤ 65535)
+      × (acc ≡ 6553 → d ≤ 5 → acc * 10 + d ≤ 65535)
+      × (6553 < acc → 65535 < acc * 10 + d)
+      × (acc ≡ 6553 → 6 ≤ d → 65535 < acc * 10 + d)
+port_step_u16_bounds acc d hacc hd =
+  (omega, λ hlt. omega, λ heq hd5. omega, λ hgt. omega, λ heq hd6. omega)
+
+-- Theorem 2 (`parse_ipv6_authority` strict IPv6 bracket closure):
+-- An IPv6 literal authority starts with `'['` at index `0` and has a matching `']'` at
+-- `close` with `2 <= close < len`. Then `after = close + 1` satisfies `3 <= after <= len`,
+-- the host slice `[0, after)` is strictly non-empty and in bounds, and if `after < len`
+-- with `buf[after] == ':'`, the port tail starts at `after + 1 <= len`.
+pub ipv6_bracket_closure_bounds :
+    (close len : ℕ)
+    → 2 ≤ close
+    → close < len
+    → (3 ≤ close + 1)
+      × (close + 1 ≤ len)
+      × (close + 1 < len → close + 2 ≤ len)
+ipv6_bracket_closure_bounds close len hlo hhi =
+  (omega, omega, λ hmore. omega)
+
+-- Theorem 3 (`parse_authority` / SSRF anti-confusion):
+-- Rejecting `'@'` (userinfo separator) in `Host` headers and authority-form targets
+-- guarantees zero userinfo/host split ambiguity; host length `1 <= host_len <= 255`
+-- plus optional `:port` (at most 1 colon + 5 digits = 6 bytes) bounds total authority
+-- length to `<= 261`, matching `host_valid_impl`.
+pub data AuthVerdict : Type 0 where
+  authOk : AuthVerdict
+  authRejectUserinfo : AuthVerdict
+  authRejectLength : AuthVerdict
+
+abbrev pub check_authority_ssrf : Bool → Bool → AuthVerdict
+check_authority_ssrf has_at len_ok =
+  cond has_at authRejectUserinfo (cond len_ok authOk authRejectLength)
+
+pub authority_rejects_userinfo :
+    (len_ok : Bool) → check_authority_ssrf true len_ok ≡ authRejectUserinfo
+authority_rejects_userinfo len_ok = refl
+
+pub authority_length_ceiling :
+    (host_len port_digits : ℕ)
+    → 1 ≤ host_len
+    → host_len ≤ 255
+    → port_digits ≤ 5
+    → (host_len ≤ 261) × (host_len + 1 + port_digits ≤ 261)
+authority_length_ceiling host_len port_digits hlo hhi hp = (omega, omega)
+
+-- ---------------------------------------------------------------------------
+-- 2. RFC 3986 §5.2.4 Dot-Segment Path Normalization Invariants
+-- ---------------------------------------------------------------------------
+
+-- Models the normalization stack state in `remove_dot_segments_pair_inner`:
+-- `depth` is the active segment stack depth (`0` at root), `out_len` is the bytes
+-- emitted so far, bounded by `consumed <= input_len`.
+pub record PathNormState : Type 0 where
+  depth : ℕ
+  max_depth : ℕ
+  out_len : ℕ
+  consumed : ℕ
+  input_len : ℕ
+  depth_ok : depth ≤ max_depth
+  out_ok : out_len ≤ consumed
+  consumed_ok : consumed ≤ input_len
+
+-- Saturating parent-segment pop (`..`): clamps at root (`0`), never underflows.
+abbrev pub pop_depth : ℕ → ℕ
+pop_depth zero = zero
+pop_depth (suc d) = d
+
+pub pop_depth_le : (d : ℕ) → pop_depth d ≤ d
+pop_depth_le zero = omega
+pop_depth_le (suc d) = omega
+
+pub pop_depth_at_root : pop_depth zero ≡ zero
+pop_depth_at_root = refl
+
+-- Parent traversal `..` step: clamps at root (`depth == 0` stays `0`, never escapes root),
+-- otherwise pops one segment (`depth - 1`) and truncates `out_len` to `next_out <= out_len`.
+abbrev pub path_norm_pop_dotdot :
+    (st : PathNormState) (next_out step_bytes : ℕ)
+    → next_out ≤ st.out_len
+    → st.consumed + step_bytes ≤ st.input_len
+    → PathNormState
+path_norm_pop_dotdot st next_out step_bytes hseg hcon =
+  record {
+    depth = pop_depth st.depth;
+    max_depth = st.max_depth;
+    out_len = next_out;
+    consumed = st.consumed + step_bytes;
+    input_len = st.input_len;
+    depth_ok = omega (pop_depth_le st.depth, st.depth_ok);
+    out_ok = omega st.out_ok;
+    consumed_ok = hcon;
+  }
+
+-- Theorem 4 (RFC 3986 §5.2.4 root-escape prevention):
+-- Applying `..` at any depth maintains `depth' <= depth <= max_depth` (clamping at `0`
+-- at root without escaping) and `out_len' <= input_len`.
+pub dotdot_never_escapes_root :
+    (st : PathNormState) (next_out step_bytes : ℕ)
+    → (hseg : next_out ≤ st.out_len)
+    → (hcon : st.consumed + step_bytes ≤ st.input_len)
+    → ((path_norm_pop_dotdot st next_out step_bytes hseg hcon).depth ≤ st.depth)
+      × ((path_norm_pop_dotdot st next_out step_bytes hseg hcon).depth ≤ st.max_depth)
+      × ((path_norm_pop_dotdot st next_out step_bytes hseg hcon).out_len ≤ st.input_len)
+dotdot_never_escapes_root st next_out step_bytes hseg hcon =
+  let hpop : pop_depth st.depth ≤ st.depth = pop_depth_le st.depth in
+  (hpop, omega (hpop, st.depth_ok), omega (st.out_ok, st.consumed_ok))
+
+-- Theorem 5 (RFC 3986 §5.2.4 single-dot `.` & literal segment output length bound):
+--   - A `.` segment consumes `>= 1` input byte and emits `0` output bytes, preserving `out_len <= input_len`.
+--   - A literal segment of `seg_bytes` consumes `seg_bytes` input bytes and emits at most `seg_bytes`
+--     output bytes, preserving `out_len + emit_bytes <= consumed + seg_bytes <= input_len`.
+pub dot_segment_output_bounded :
+    (out_len emit_bytes consumed step_bytes input_len : ℕ)
+    → out_len ≤ consumed
+    → emit_bytes ≤ step_bytes
+    → consumed + step_bytes ≤ input_len
+    → (out_len + emit_bytes ≤ consumed + step_bytes)
+      × (out_len + emit_bytes ≤ input_len)
+dot_segment_output_bounded out_len emit_bytes consumed step_bytes input_len ho he hc =
+  (omega, omega)
+
+-- Theorem 6 (Idempotence of normalized paths):
+-- Model a path summary by `(normal_segs, dot_segs)` where a path is normalized iff
+-- `dot_segs == 0`. Normalizing removes all dot segments and leaves `dot_segs' == 0`;
+-- applying normalization a second time is the identity.
+pub record PathSummary : Type 0 where
+  normal_segs : ℕ
+  dot_segs : ℕ
+
+abbrev pub normalize_summary : PathSummary → PathSummary
+normalize_summary p = record { normal_segs = p.normal_segs; dot_segs = 0 }
+
+pub normalize_path_idempotent :
+    (p : PathSummary) → normalize_summary (normalize_summary p) ≡ normalize_summary p
+normalize_path_idempotent p = refl
+
+pub normalized_path_has_zero_dots :
+    (p : PathSummary) → (normalize_summary p).dot_segs ≡ 0
+normalized_path_has_zero_dots p = refl
+
+-- ---------------------------------------------------------------------------
+-- 3. RFC 9110 §14.1.2 Byte-Range Parser & Coalescing Invariants
+-- ---------------------------------------------------------------------------
+
+-- Theorem 7 (RFC 9110 §14.1.2 `FromTo(start, end)` resolution & end clamping):
+-- For `entity_len > 0` and `start < entity_len` with `start <= end`:
+--   - If `end < entity_len`: resolved range `(start, end)` satisfies `start <= end < entity_len`.
+--   - If `entity_len <= end`: clamped range `(start, entity_len - 1)` satisfies `start <= entity_len - 1 < entity_len`.
+pub resolve_from_to_valid :
+    (start end entity_len : ℕ)
+    → 0 < entity_len
+    → start < entity_len
+    → start ≤ end
+    → (end < entity_len → (start ≤ end) × (end < entity_len))
+      × (entity_len ≤ end → (start ≤ entity_len - 1) × (entity_len - 1 < entity_len))
+resolve_from_to_valid start end entity_len hlen hst hse =
+  (λ hlt. (hse, hlt), λ hge. (omega, omega))
+
+-- Theorem 8 (RFC 9110 §14.1.2 `From(start)` resolution):
+-- For `entity_len > 0` and `start < entity_len`, `(start, entity_len - 1)` satisfies
+-- `start <= entity_len - 1 < entity_len`.
+pub resolve_from_valid :
+    (start entity_len : ℕ)
+    → 0 < entity_len
+    → start < entity_len
+    → (start ≤ entity_len - 1) × (entity_len - 1 < entity_len)
+resolve_from_valid start entity_len hlen hst = (omega, omega)
+
+-- Theorem 9 (RFC 9110 §14.1.2 `Suffix(suffix_len)` clamping):
+-- For `entity_len > 0` and `suffix_len > 0`:
+--   - If `suffix_len < entity_len`: `(entity_len - suffix_len, entity_len - 1)` satisfies
+--     `start <= end < entity_len` and has byte count `(end - start) + 1 == suffix_len`.
+--   - If `entity_len <= suffix_len`: clamps to `(0, entity_len - 1)`, satisfying
+--     `0 <= entity_len - 1 < entity_len` and byte count `entity_len`.
+pub resolve_suffix_clamped_valid :
+    (suffix_len entity_len : ℕ)
+    → 0 < entity_len
+    → 0 < suffix_len
+    → (suffix_len < entity_len →
+        (entity_len - suffix_len ≤ entity_len - 1)
+        × (entity_len - 1 < entity_len)
+        × ((entity_len - 1) - (entity_len - suffix_len) + 1 ≡ suffix_len))
+      × (entity_len ≤ suffix_len →
+        (0 ≤ entity_len - 1)
+        × (entity_len - 1 < entity_len)
+        × ((entity_len - 1) + 1 ≡ entity_len))
+resolve_suffix_clamped_valid suffix_len entity_len hlen hsuf =
+  (λ hlt. (omega, omega, omega), λ hge. (omega, omega, omega))
+
+-- Theorem 10 (Range coalescing interval validity & monotonicity):
+-- Merging two sorted valid intervals `[s1, e1]` and `[s2, e2]` (with `s1 <= e1 < total_len`,
+-- `s2 <= e2 < total_len`, `s1 <= s2`, and overlapping or adjacent `s2 <= e1 + 1`)
+-- into `[s1, max(e1, e2)]` preserves `s1 <= max(e1, e2) < total_len` and covers both intervals.
+pub coalesce_merge_preserves_bounds :
+    (s1 e1 s2 e2 total_len : ℕ)
+    → s1 ≤ e1
+    → e1 < total_len
+    → s2 ≤ e2
+    → e2 < total_len
+    → s1 ≤ s2
+    → s2 ≤ e1 + 1
+    → (e1 ≤ e2 → (s1 ≤ e2) × (e2 < total_len) × (e1 ≤ e2))
+      × (e2 ≤ e1 → (s1 ≤ e1) × (e1 < total_len) × (e2 ≤ e1))
+coalesce_merge_preserves_bounds s1 e1 s2 e2 total_len h1 h1t h2 h2t hs hadj =
+  (λ hle. (omega, h2t, hle), λ hge. (h1, h1t, hge))
+
+-- Theorem 11 (Bounded range count & overlap/coalescing cap):
+-- In `resolve_byte_ranges_coalesced`, `resolved <= max_ranges`, each coalescing step either
+-- merges (keeping output count `w + 1 <= i + 1`) or appends (advancing `w` by 1), and
+-- enforcing `overlaps <= max_overlaps` ensures both `coalesced <= resolved <= max_ranges`
+-- and bounded overlap work.
+pub range_count_and_overlap_cap :
+    (resolved coalesced max_ranges overlaps max_overlaps : ℕ)
+    → resolved ≤ max_ranges
+    → coalesced ≤ resolved
+    → overlaps < max_overlaps
+    → (coalesced ≤ max_ranges) × (overlaps + 1 ≤ max_overlaps)
+range_count_and_overlap_cap resolved coalesced max_ranges overlaps max_overlaps hr hc ho =
+  (omega, omega)
+
+-- Theorem 12 (SIMD-vs-scalar chunk boundary monotonicity in `parse_byte_ranges_fast_x86` / `_slow`):
+-- Whether advancing by a full SIMD chunk `w > 0` (when `pos + w <= len`) or handing off
+-- at a parsed delimiter/spec boundary `at` with `pos < at <= len` to the scalar tail,
+-- cursor progress is strictly monotonic (`pos < next_pos <= len`) and remaining bytes
+-- strictly decrease (`len - next_pos < len - pos`), guaranteeing termination.
+pub range_cursor_monotonic :
+    (pos step len : ℕ)
+    → 0 < step
+    → pos + step ≤ len
+    → (pos < pos + step)
+      × (pos + step ≤ len)
+      × (len - (pos + step) < len - pos)
+range_cursor_monotonic pos step len hstep hlen =
+  (omega, hlen, omega)

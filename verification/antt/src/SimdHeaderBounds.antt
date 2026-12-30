@@ -1,0 +1,327 @@
+-- AVX2/BMI2 & Scalar Header Parser Pointer, Window, Bitmask, and Prefix-Init
+-- Invariants for `marbhttp-header` (Task `2d429286`).
+--
+-- Stage 1 formal model only (does not by itself claim Rust or Rattle code parity;
+-- Stage 2 compiles and verifies the corresponding .rt crate under
+-- verification/rattle/simd_header_contracts/).
+--
+-- Rust module mapping:
+--   - marbhttp-header/src/simd.rs:
+--       * parse_request_native_avx2 (`rem <= 32`, `rem <= 64`, `rem in 68..=96` dispatch)
+--       * parse_request_native_med (32B loads at `hs`, `hs + 32`, `total - 32`; 16B name loads)
+--       * parse_request_native_long (`safe_end = total - 20`, 64B/128B chunk loops & tail loads)
+--       * finish_hdr_fast / parse_hdr_tail (`name_end <= colon_pos < val_start <= val_end <= line_end <= len`)
+--       * bitmask extraction (`tzcnt` / `trailing_zeros() < width`, shifted offset monotonicity)
+--   - marbhttp-header/src/span.rs & lib.rs:
+--       * RequestN<N> / MaybeUninit<Header> initialized-prefix capacity & monotonicity (`written <= max_headers`)
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+
+infix 4 ◌≡◌
+abbrev pub ◌≡◌ {ℓ} : {A : Type ℓ} → A → A → Type ℓ
+◌≡◌ {A = A} a b = (i : 𝕀) → A [ i = 0 ↦ a | i = 1 ↦ b ]
+
+abbrev pub refl {ℓ} : {A : Type ℓ} {a : A} → a ≡ a
+refl {a = a} = λ _. a
+
+infixr 20 ◌⊎◌
+pub data ◌⊎◌ (A B : Type 0) : Type 0 where
+  inl : A → A ⊎ B
+  inr : B → A ⊎ B
+
+pub data Bool : Type 0 where
+  false true : Bool
+
+abbrev pub cond {ℓ} : {A : Type ℓ} → Bool → A → A → A
+cond true x y = x
+cond false x y = y
+
+-- ---------------------------------------------------------------------------
+-- 1. Remaining-Length (`rem`) Window Preconditions for 16B/32B/64B/128B Loads
+-- ---------------------------------------------------------------------------
+
+-- Supported unaligned SIMD vector load widths (SSE2/NEON 16B, AVX2 32B,
+-- dual-AVX2/AVX-512 64B, unrolled 4xAVX2/2xAVX-512 128B).
+abbrev pub is_simd_width : ℕ → Type 0
+is_simd_width w = (w ≡ 16) ⊎ ((w ≡ 32) ⊎ ((w ≡ 64) ⊎ (w ≡ 128)))
+
+-- Theorem 1 (general SIMD window precondition):
+-- If `rem = len - pos` with `pos <= len` and `width <= rem`, then the unaligned
+-- load `[pos, pos + width)` is strictly within `[0, len)`.
+pub simd_window_in_bounds :
+    (pos width len : ℕ)
+    → pos ≤ len
+    → width ≤ len - pos
+    → pos + width ≤ len
+simd_window_in_bounds pos width len hpos hrem = omega
+
+-- Theorem 2 (16B/32B/64B/128B width positivity and sub-window containment):
+-- Every supported SIMD width `w in {16, 32, 64, 128}` is at least 16 bytes,
+-- so `pos + w <= len` guarantees any 16B sub-load at `pos` is also in bounds.
+pub simd_width_ge_16_and_subload_safe :
+    (pos w len : ℕ)
+    → is_simd_width w
+    → pos + w ≤ len
+    → (16 ≤ w) × (pos + 16 ≤ len)
+simd_width_ge_16_and_subload_safe pos w len hw hlen =
+  elim hw [
+    inl h16 ↦ (omega, omega)
+  | inr hrest ↦
+      elim hrest [
+        inl h32 ↦ (omega, omega)
+      | inr hrest2 ↦
+          elim hrest2 [
+            inl h64 ↦ (omega, omega)
+          | inr h128 ↦ (omega, omega)
+          ]
+      ]
+  ]
+
+-- Theorem 3 (`parse_request_native_avx2` short fast path: `rem <= 32`):
+-- Given `32 <= total`, `hs + rem == total`, and `11 <= rem <= 32`:
+--   1. The clamped tail 32B load at `total - 32` satisfies `(total - 32) + 32 <= total`.
+--   2. The right-shift `32 - rem` is strictly `< 32` (no UB / shift overflow on `u32`).
+--   3. The unaligned `u64` `"Host: "` load at `hs` satisfies `hs + 8 <= total`.
+--   4. The trailing `u32` `"\r\n\r\n"` load at `total - 4` and byte at `total - 5` are in bounds.
+--   5. The Host value span `[hs + 6, total - 4)` is non-empty and in bounds (`hs + 6 < total - 4`).
+pub avx2_rem_le_32_loads_safe :
+    (hs rem total : ℕ)
+    → 32 ≤ total
+    → hs + rem ≡ total
+    → 11 ≤ rem
+    → rem ≤ 32
+    → ((total - 32) + 32 ≤ total)
+      × (32 - rem < 32)
+      × (hs + 8 ≤ total)
+      × (5 ≤ total)
+      × ((total - 4) + 4 ≤ total)
+      × (hs + 6 < total - 4)
+avx2_rem_le_32_loads_safe hs rem total htot hsum hlo hhi =
+  (omega, omega, omega, omega, omega, omega)
+
+-- Theorem 4 (`parse_request_native_avx2` two-header fast path: `32 < rem <= 64`):
+-- Given `hs + rem == total`, `32 < rem`, `rem <= 64`, and first-EOL offset `b0`
+-- with `7 <= b0` and `b0 + 18 <= rem`:
+--   1. Head 32B load at `hs` satisfies `hs + 32 <= total`.
+--   2. Tail 32B load at `total - 32` satisfies `(total - 32) + 32 <= total`.
+--   3. Overlap shift `rem - 32` satisfies `0 < rem - 32 <= 32`.
+--   4. Second-line 16B header-name load at `ls1 = hs + b0 + 2` satisfies `ls1 + 16 <= total`.
+--   5. First-line `"\r\n"` (`hs + b0`) and final `"\r\n\r\n"` (`total - 4`) are in bounds.
+pub avx2_rem_le_64_loads_safe :
+    (hs rem total b0 : ℕ)
+    → hs + rem ≡ total
+    → 32 < rem
+    → rem ≤ 64
+    → 7 ≤ b0
+    → b0 + 18 ≤ rem
+    → (hs + 32 ≤ total)
+      × ((total - 32) + 32 ≤ total)
+      × (rem - 32 ≤ 32)
+      × ((hs + b0 + 2) + 16 ≤ total)
+      × ((hs + b0) + 2 ≤ total)
+      × ((total - 4) + 4 ≤ total)
+avx2_rem_le_64_loads_safe hs rem total b0 hsum hgt hle hb0 hb18 =
+  (omega, omega, omega, omega, omega, omega)
+
+-- Theorem 5 (`parse_request_native_med` three-header fast path: `68 <= rem <= 96`):
+-- Given `hs + rem == total`, `68 <= rem <= 96`, `7 <= b0 < 62`, `b0 + 4 < b1 < 62`,
+-- and `b1 + 18 <= rem`:
+--   1. First two 32B loads at `hs` and `hs + 32` fit inside `total` (`hs + 64 <= total`).
+--   2. Tail 32B load at `total - 32` fits inside `total`.
+--   3. `tail_rem = rem - 64` satisfies `4 <= tail_rem <= 32`, so `32 - tail_rem < 32`.
+--   4. Both 16B header-name loads at `ls1 = hs + b0 + 2` and `ls2 = hs + b1 + 2`
+--      satisfy `ls1 + 16 <= total` and `ls2 + 16 <= total`.
+pub avx2_rem_68_to_96_loads_safe :
+    (hs rem total b0 b1 : ℕ)
+    → hs + rem ≡ total
+    → 68 ≤ rem
+    → rem ≤ 96
+    → 7 ≤ b0
+    → b0 + 4 < b1
+    → b1 < 62
+    → b1 + 18 ≤ rem
+    → (hs + 64 ≤ total)
+      × ((total - 32) + 32 ≤ total)
+      × (4 ≤ rem - 64)
+      × (rem - 64 ≤ 32)
+      × (32 - (rem - 64) < 32)
+      × ((hs + b0 + 2) + 16 ≤ total)
+      × ((hs + b1 + 2) + 16 ≤ total)
+avx2_rem_68_to_96_loads_safe hs rem total b0 b1 hsum h68 h96 hb0 hb01 hb1 hb18 =
+  (omega, omega, omega, omega, omega, omega, omega)
+
+-- Theorem 6 (`parse_request_native_long` 64B loop with 20B tail margin):
+-- When `safe_end = total - 20` (for `20 <= total`) and `chunk_base + 64 <= safe_end`:
+--   1. Both 32B loads at `chunk_base` and `chunk_base + 32` are strictly in bounds (`chunk_base + 64 <= total`).
+--   2. Any hit `at = chunk_base + tz` with `tz < 64` satisfies `at + 20 <= total`,
+--      guaranteeing `at + 1 < total`, `at + 16 <= total`, and `at + 4 <= total`.
+pub avx2_long_loop_64_safe :
+    (chunk_base tz total : ℕ)
+    → 20 ≤ total
+    → chunk_base + 64 ≤ total - 20
+    → tz < 64
+    → (chunk_base + 64 ≤ total)
+      × ((chunk_base + tz) + 1 < total)
+      × ((chunk_base + tz) + 16 ≤ total)
+      × ((chunk_base + tz) + 4 ≤ total)
+avx2_long_loop_64_safe chunk_base tz total h20 hloop htz =
+  (omega, omega, omega, omega)
+
+-- Theorem 7 (128B unrolled SIMD loop window safety):
+-- When `pos + 128 <= len`, all four consecutive 32B loads (and both 64B halves)
+-- at `pos`, `pos + 32`, `pos + 64`, `pos + 96` are in bounds, and advancing
+-- `pos` by `128` preserves `pos + 128 <= len` with strict progress `pos < pos + 128`.
+pub simd_loop_128_loads_safe :
+    (pos len : ℕ)
+    → pos + 128 ≤ len
+    → (pos + 32 ≤ len)
+      × ((pos + 32) + 32 ≤ len)
+      × ((pos + 64) + 32 ≤ len)
+      × ((pos + 96) + 32 ≤ len)
+      × (pos < pos + 128)
+simd_loop_128_loads_safe pos len h =
+  (omega, omega, omega, omega, omega)
+
+-- Theorem 8 (`parse_request_native_long` tail dispatch for `rem < 64`):
+-- In the tail after the 64B loop, `total >= 32` and `chunk_base + rem == total`:
+--   - If `rem <= 32`: clamped 32B load at `total - 32` is in bounds and shift `32 - rem <= 32`.
+--   - If `32 < rem < 64`: head load at `chunk_base` (`chunk_base + 32 <= total`),
+--     tail load at `total - 32` (`(total - 32) + 32 <= total`), and shift `rem - 32 < 32`.
+pub avx2_long_tail_loads_safe :
+    (chunk_base rem total : ℕ)
+    → 32 ≤ total
+    → chunk_base + rem ≡ total
+    → rem < 64
+    → (rem ≤ 32 → ((total - 32) + 32 ≤ total) × (32 - rem ≤ 32))
+      × (32 < rem → (chunk_base + 32 ≤ total) × ((total - 32) + 32 ≤ total) × (rem - 32 < 32))
+avx2_long_tail_loads_safe chunk_base rem total htot hsum hlt =
+  (λ hle. (omega, omega), λ hgt. (omega, omega, omega))
+
+-- ---------------------------------------------------------------------------
+-- 2. Bitmask Extraction (`tzcnt`) & Strict Header Slice Bounds
+-- ---------------------------------------------------------------------------
+
+-- Theorem 9 (`tzcnt` / first-set-bit index bound & strict cursor monotonicity):
+-- For a non-zero bitmask over a SIMD block of width `w` loaded at `base` (`base + w <= len`),
+-- any first-set-bit index `tz < w` lands at `hit = base + tz < len`, and advancing past the
+-- hit to `next_pos = base + tz + 1` satisfies `base < next_pos <= len`.
+pub tzcnt_hit_and_monotonic_advance :
+    (base tz w len : ℕ)
+    → base + w ≤ len
+    → tz < w
+    → (base + tz < len)
+      × (base < base + tz + 1)
+      × (base + tz + 1 ≤ len)
+tzcnt_hit_and_monotonic_advance base tz w len hwin htz =
+  (omega, omega, omega)
+
+-- Theorem 10 (shifted bitmask correspondence & monotonic advance on clamped tail):
+-- When a `w`-byte tail block is loaded at `at = total - w` (with `total - w <= pos <= total`)
+-- and right-shifted by `sh = pos - at`, a set bit at `tz` with `pos + tz < total`
+-- maps to raw lane `sh + tz < w`, exact buffer offset `at + (sh + tz) == pos + tz`,
+-- and strictly monotonic `next_pos = pos + tz + 1 > pos` with `next_pos <= total`.
+pub shifted_bitmask_monotonic :
+    (pos total w tz : ℕ)
+    → w ≤ total
+    → total - w ≤ pos
+    → pos ≤ total
+    → pos + tz < total
+    → ((total - w) + ((pos - (total - w)) + tz) ≡ pos + tz)
+      × ((pos - (total - w)) + tz < w)
+      × (pos < pos + tz + 1)
+      × (pos + tz + 1 ≤ total)
+shifted_bitmask_monotonic pos total w tz hw hge hle hhit =
+  (omega, omega, omega, omega)
+
+-- Theorem 11 (strict header line slice bounds: `name_end <= colon_pos < val_start <= val_end <= line_end <= len`):
+-- Models `finish_hdr_fast` and `parse_hdr_tail` in `marbhttp-header/src/simd.rs`.
+-- From `line_start <= name_end <= colon_pos < val_start <= val_end <= line_end` and
+-- `line_end + 2 <= len`:
+--   1. Name span `[line_start, name_end)` is in bounds and disjoint from value span `[val_start, val_end)`.
+--   2. Colon byte at `colon_pos` lies strictly before `val_start` and in bounds (`colon_pos < len`).
+--   3. Value span `[val_start, val_end)` is in bounds (`val_start + (val_end - val_start) <= len`).
+--   4. CRLF terminator at `[line_end, line_end + 2)` is in bounds, and the next line starts
+--      strictly after `line_start` (`line_start < line_end + 2 <= len`).
+pub header_line_slice_bounds_valid :
+    (line_start name_end colon_pos val_start val_end line_end len : ℕ)
+    → line_start ≤ name_end
+    → name_end ≤ colon_pos
+    → colon_pos < val_start
+    → val_start ≤ val_end
+    → val_end ≤ line_end
+    → line_end + 2 ≤ len
+    → (line_start + (name_end - line_start) ≤ len)
+      × (name_end < val_start)
+      × (colon_pos < len)
+      × (val_start + (val_end - val_start) ≤ len)
+      × (line_start < line_end + 2)
+      × (line_end + 2 ≤ len)
+header_line_slice_bounds_valid ls ne cp vs ve le len h1 h2 h3 h4 h5 h6 =
+  (omega, omega, omega, omega, omega, h6)
+
+-- Theorem 12 (`finish_hdr_fast` specific colon+space check):
+-- Given `ls < at`, `at + 2 <= total`, `1 <= nlen`, `cp = ls + nlen`, `vs = cp + 2`, and `vs < at`:
+-- `name_end = cp`, `colon_pos = cp`, `val_start = vs`, `val_end = at`, `line_end = at`
+-- satisfy the full strict slice chain `ls < cp < vs < at < at + 2 <= total`.
+pub finish_hdr_fast_chain :
+    (ls nlen at total : ℕ)
+    → 1 ≤ nlen
+    → ls + nlen + 2 < at
+    → at + 2 ≤ total
+    → (ls < ls + nlen)
+      × (ls + nlen < ls + nlen + 2)
+      × (ls + nlen + 2 < at)
+      × (at + 2 ≤ total)
+      × ((ls + nlen) + 2 ≤ total)
+finish_hdr_fast_chain ls nlen at total hn hvs hat =
+  (omega, omega, hvs, hat, omega)
+
+-- ---------------------------------------------------------------------------
+-- 3. Header Output Array Capacity & Initialized-Prefix Monotonicity
+-- ---------------------------------------------------------------------------
+
+-- Tracks the initialized prefix `[0, written)` of a `MaybeUninit<Header>` slice
+-- of capacity `max_headers` (`RequestN<N>` / `parse_uninit_headers`).
+pub record HeaderPrefix : Type 0 where
+  max_headers : ℕ
+  written : ℕ
+  bounded : written ≤ max_headers
+
+abbrev pub header_prefix_empty : (max_headers : ℕ) → HeaderPrefix
+header_prefix_empty cap = record { max_headers = cap; written = 0; bounded = omega }
+
+abbrev pub header_prefix_push : (p : HeaderPrefix) → p.written < p.max_headers → HeaderPrefix
+header_prefix_push p h =
+  record { max_headers = p.max_headers; written = p.written + 1; bounded = omega p.bounded }
+
+-- Theorem 13 (`MaybeUninit<Header>` push monotonicity and capacity preservation):
+-- Pushing a header when `written < max_headers` strictly advances the initialized prefix
+-- (`p.written < p'.written`), preserves capacity, and maintains `p'.written <= max_headers`.
+pub header_prefix_push_monotonic :
+    (p : HeaderPrefix) (h : p.written < p.max_headers)
+    → (p.written < (header_prefix_push p h).written)
+      × ((header_prefix_push p h).written ≤ p.max_headers)
+      × ((header_prefix_push p h).max_headers ≡ p.max_headers)
+header_prefix_push_monotonic p h = (omega, omega h, refl)
+
+-- Theorem 14 (batch initialized-prefix write for 1/2/3-header AVX2 fast paths):
+-- When `written + k <= max_headers`, initializing `k` contiguous slots `[written, written + k)`
+-- keeps every written index `< max_headers` and preserves `written <= written + k <= max_headers`.
+pub header_prefix_batch_monotonic :
+    (written k max_headers : ℕ)
+    → written + k ≤ max_headers
+    → (written ≤ written + k) × (written + k ≤ max_headers)
+header_prefix_batch_monotonic written k max_headers h = (omega, h)
+
+-- Theorem 15 (`finish_native_req` / `parse_request_native_med` fallback prefix retention):
+-- When `prev = min(old_count, max_headers) <= max_headers` and `new_written <= max_headers`,
+-- retaining `max(prev, new_written)` never shrinks the initialized prefix below `prev`
+-- or `new_written`, and never exceeds `max_headers`.
+pub header_prefix_retain_max_safe :
+    (prev new_written max_headers : ℕ)
+    → prev ≤ max_headers
+    → new_written ≤ max_headers
+    → (prev ≤ new_written → (prev ≤ new_written) × (new_written ≤ max_headers))
+      × (new_written ≤ prev → (new_written ≤ prev) × (prev ≤ max_headers))
+header_prefix_retain_max_safe prev new_written max_headers hp hn =
+  (λ hle. (hle, hn), λ hge. (hge, hp))

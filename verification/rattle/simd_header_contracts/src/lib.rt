@@ -1,0 +1,119 @@
+// Stage 2 Rattle specification & contract module for `marbhttp-header` AVX2/BMI2
+// & scalar header parser pointer windows, bitmask extraction, strict slice bounds,
+// and `MaybeUninit<Header>` initialized-prefix monotonicity (Task `2d429286`).
+//
+// Zero proof shortcuts; every function declares complete `requires` and `ensures` contracts.
+
+#![targets("x86_64-linux")]
+
+/// Validates remaining-length window preconditions (`pos + width <= len`) for
+/// 16B/32B/64B/128B unaligned SIMD loads without overflowing `usize`.
+#[total]
+pub fn simd_window_in_bounds(pos: usize, width: usize, len: usize) -> bool
+    requires { pos ≤ len }
+    requires { (width ≡ 16) ⊎ ((width ≡ 32) ⊎ ((width ≡ 64) ⊎ (width ≡ 128))) }
+    ensures { result ≡ true → pos + width ≤ len }
+    ensures { result ≡ false → len - pos < width }
+{
+    len - pos >= width
+}
+
+/// Computes the clamped 32B tail-load right-shift `32 - rem` for the AVX2 short
+/// fast path (`rem <= 32`, `total >= 32`, `rem >= 11`), guaranteeing shift `< 32`
+/// and in-bounds load at `total - 32`.
+#[total]
+pub fn avx2_short_tail_shift(rem: usize, total: usize) -> usize
+    requires { 32 ≤ total }
+    requires { 11 ≤ rem × rem ≤ 32 }
+    ensures { result ≡ 32 - rem }
+    ensures { result < 32 }
+    ensures { (total - 32) + 32 ≤ total }
+{
+    32 - rem
+}
+
+/// Computes `tail_rem = rem - 64` for the AVX2 medium three-header fast path
+/// (`68 <= rem <= 96`), proving `4 <= result <= 32` and safe 32B tail-shift `< 32`.
+#[total]
+pub fn avx2_med_tail_rem(rem: usize, hs: usize, total: usize) -> usize
+    requires { hs + rem ≡ total }
+    requires { 68 ≤ rem × rem ≤ 96 }
+    ensures { result ≡ rem - 64 }
+    ensures { 4 ≤ result × result ≤ 32 }
+    ensures { hs + 64 ≤ total }
+    ensures { (total - 32) + 32 ≤ total }
+{
+    rem - 64
+}
+
+/// Advances the long-request SIMD loop cursor by `stride` (`64` or `128`) while
+/// respecting `safe_end = total - 20`, guaranteeing `next_pos <= safe_end <= total`.
+#[total]
+pub fn avx2_long_loop_step(chunk_base: usize, stride: usize, safe_end: usize, total: usize) -> Option<usize>
+    requires { safe_end ≤ total }
+    requires { chunk_base ≤ safe_end }
+    requires { (stride ≡ 64) ⊎ (stride ≡ 128) }
+    ensures { safe_end - chunk_base < stride → result ≡ None }
+    ensures { stride ≤ safe_end - chunk_base → result ≡ Some (chunk_base + stride) }
+{
+    if safe_end - chunk_base < stride {
+        None
+    } else {
+        Some(chunk_base + stride)
+    }
+}
+
+/// Converts a first-set-bit index `tz < width` from a SIMD bitmask loaded at `base`
+/// (`base + width <= len`) into the strictly advancing next cursor `base + tz + 1`.
+#[total]
+pub fn bitmask_next_pos(base: usize, tz: usize, width: usize, len: usize) -> usize
+    requires { base + width ≤ len }
+    requires { tz < width }
+    ensures { result ≡ base + tz + 1 }
+    ensures { base < result }
+    ensures { result ≤ len }
+{
+    base + tz + 1
+}
+
+/// Validates strict header line slice ordering
+/// `line_start <= name_end <= colon_pos < val_start <= val_end <= line_end <= len`.
+#[total]
+pub fn validate_header_line_bounds(
+    line_start: usize,
+    name_end: usize,
+    colon_pos: usize,
+    val_start: usize,
+    val_end: usize,
+    line_end: usize,
+    len: usize,
+) -> bool
+    ensures { result ≡ true → line_start ≤ name_end }
+    ensures { result ≡ true → name_end ≤ colon_pos }
+    ensures { result ≡ true → colon_pos < val_start }
+    ensures { result ≡ true → val_start ≤ val_end }
+    ensures { result ≡ true → val_end ≤ line_end }
+    ensures { result ≡ true → line_end ≤ len }
+{
+    line_start <= name_end
+        && name_end <= colon_pos
+        && colon_pos < val_start
+        && val_start <= val_end
+        && val_end <= line_end
+        && line_end <= len
+}
+
+/// Advances the initialized-prefix counter of a `MaybeUninit<Header>` output slice
+/// of capacity `max_headers`, enforcing `written <= max_headers` and monotonicity.
+#[total]
+pub fn push_header_prefix(written: usize, max_headers: usize) -> Option<usize>
+    requires { written ≤ max_headers }
+    ensures { written ≡ max_headers → result ≡ None }
+    ensures { written < max_headers → result ≡ Some (written + 1) }
+{
+    if written == max_headers {
+        None
+    } else {
+        Some(written + 1)
+    }
+}

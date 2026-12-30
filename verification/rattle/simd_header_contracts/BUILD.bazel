@@ -1,0 +1,6 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "simd_header_contracts",
+    visibility = ["//visibility:public"],
+)

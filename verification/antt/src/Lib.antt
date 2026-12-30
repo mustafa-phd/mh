@@ -12,3 +12,5 @@ pub mod Http1Framing
 pub mod Http2StateMachine
 pub mod Http3Quic
 pub mod MultipartFraming
+pub mod SimdHeaderBounds
+pub mod UriRangeParsers
