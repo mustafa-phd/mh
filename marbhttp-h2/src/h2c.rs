@@ -239,28 +239,10 @@ pub fn decode_http2_settings<S: ByteSink + ?Sized>(input: &[u8], max_frame_size:
     out.truncate(0);
     decode_http2_settings_into_dyn(input, max_frame_size, &mut as_dyn_sink(out)).map(|_| ())
 }
-const B64URL_DEC: [u8; 256] = {
-    let mut t = [0xFFu8; 256];
-    let mut i = 0u8;
-    while i < 26 {
-        t[(b'A' + i) as usize] = i;
-        t[(b'a' + i) as usize] = i + 26;
-        i += 1;
-    }
-    let mut d = 0u8;
-    while d < 10 {
-        t[(b'0' + d) as usize] = d + 52;
-        d += 1;
-    }
-    t[b'-' as usize] = 62;
-    t[b'_' as usize] = 63;
-    t
-};
-
 #[inline(always)]
 fn decode_b64url_setting8(c: &[u8; 8]) -> Result<[u8; 6], H2Error> {
-    let (a0, a1, a2, a3) = (B64URL_DEC[c[0] as usize], B64URL_DEC[c[1] as usize], B64URL_DEC[c[2] as usize], B64URL_DEC[c[3] as usize]);
-    let (b0, b1, b2, b3) = (B64URL_DEC[c[4] as usize], B64URL_DEC[c[5] as usize], B64URL_DEC[c[6] as usize], B64URL_DEC[c[7] as usize]);
+    let (a0, a1, a2, a3) = (base64::url_dec(c[0]), base64::url_dec(c[1]), base64::url_dec(c[2]), base64::url_dec(c[3]));
+    let (b0, b1, b2, b3) = (base64::url_dec(c[4]), base64::url_dec(c[5]), base64::url_dec(c[6]), base64::url_dec(c[7]));
     ensure!(((a0 | a1 | a2 | a3 | b0 | b1 | b2 | b3) & 0xC0) == 0, H2Error::InvalidH2cUpgrade);
     Ok([(a0 << 2) | (a1 >> 4), (a1 << 4) | (a2 >> 2), (a2 << 6) | a3, (b0 << 2) | (b1 >> 4), (b1 << 4) | (b2 >> 2), (b2 << 6) | b3])
 }

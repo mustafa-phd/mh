@@ -519,9 +519,12 @@ impl H2Connection {
             }
             Frame::Priority { stream_id, priority } => self.record_control_frame().map(|()| H2Event::Priority { stream_id, priority }),
             Frame::PriorityUpdate { push, prioritized_element_id, priority_field_value } => {
+                const MAX_PRIORITY_FIELD_VALUE_LEN: usize = 1024;
                 ensure!(self.config.role == H2Role::Server, H2Error::ProtocolError);
                 self.record_control_frame()?;
-                if let Some(prio) = StreamPriority::try_parse(priority_field_value) {
+                if priority_field_value.len() <= MAX_PRIORITY_FIELD_VALUE_LEN
+                    && let Some(prio) = StreamPriority::try_parse(priority_field_value)
+                {
                     if push {
                         if self.is_pushed_stream(prioritized_element_id) {
                             self.set_stream_priority(prioritized_element_id, prio);

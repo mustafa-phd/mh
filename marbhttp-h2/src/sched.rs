@@ -368,6 +368,7 @@ struct StreamOverflow {
     index: Option<Box<IntMap<u32>>>,
     active: IntrusiveList<u32>,
     active_links: Vec<IntrusiveLink<u32>>,
+    head_idx: usize,
     free_head: u32,
     dir_seed: u32,
     dir_mask: u32,
@@ -377,6 +378,7 @@ struct StreamOverflow {
     max_sid: u32,
     dir_shift: u8,
     sorted: bool,
+    contiguous: bool,
     fast_append: bool,
 }
 impl StreamOverflow {
@@ -389,6 +391,7 @@ impl StreamOverflow {
             index: None,
             active: IntrusiveList::EMPTY,
             active_links: Vec::new(),
+            head_idx: 0,
             free_head: SLOT_NONE,
             dir_seed,
             dir_mask: 0,
@@ -398,6 +401,7 @@ impl StreamOverflow {
             max_sid: 0,
             dir_shift: 26,
             sorted: true,
+            contiguous: true,
             fast_append: true,
         }
     }
@@ -408,15 +412,11 @@ impl StreamOverflow {
     #[inline]
     fn reset_retaining_capacity(&mut self) {
         self.entries.clear();
-        if !self.dir.is_empty() {
-            self.dir.fill(SLOT_NONE);
-        }
-        if let Some(ix) = self.index.as_deref_mut() {
-            ix.clear();
-        }
-        (self.active, self.free_head, self.last_sid, self.first_sid, self.max_sid, self.sorted) = (IntrusiveList::EMPTY, SLOT_NONE, 0, 0, 0, true);
+        self.dir.clear();
+        self.index = None;
+        (self.active, self.head_idx, self.free_head, self.last_sid, self.first_sid, self.max_sid, self.sorted, self.contiguous) = (IntrusiveList::EMPTY, 0, SLOT_NONE, 0, 0, 0, true, true);
         self.active_links.clear();
-        self.fast_append = self.dir.is_empty();
+        self.fast_append = true;
     }
     #[inline]
     fn new_index(seed: u64) -> Box<IntMap<u32>> {
@@ -447,7 +447,7 @@ impl StreamOverflow {
             m &= m - 1;
             self.link_active(s);
         }
-        for i in 0..self.entries.len() {
+        for i in self.head_idx..self.entries.len() {
             if self.entries[i].sid != 0 {
                 self.link_active((INLINE_SLOTS + i) as u32);
             }
@@ -600,7 +600,7 @@ impl StreamTable {
             if self.inline_mask != 0 {
                 return Some(self.inline_mask.trailing_zeros());
             }
-            return (!ov.entries.is_empty()).then_some(INLINE_SLOTS as u32);
+            return (ov.head_idx < ov.entries.len()).then_some((INLINE_SLOTS + ov.head_idx) as u32);
         }
         (self.inline_mask != 0).then(|| self.inline_mask.trailing_zeros())
     }
@@ -616,27 +616,33 @@ impl StreamTable {
             if rest != 0 {
                 return Some(rest.trailing_zeros());
             }
-            return self.overflow.as_deref().and_then(|ov| (!ov.entries.is_empty()).then_some(INLINE_SLOTS as u32));
+            return self.overflow.as_deref().and_then(|ov| (ov.head_idx < ov.entries.len()).then_some((INLINE_SLOTS + ov.head_idx) as u32));
         }
         let ov = self.overflow.as_deref()?;
-        let next = slot + 1;
-        ((next as usize) < INLINE_SLOTS + ov.entries.len()).then_some(next)
+        let mut next = (slot as usize) + 1 - INLINE_SLOTS;
+        while next < ov.entries.len() && ov.entries[next].sid == 0 {
+            next += 1;
+        }
+        (next < ov.entries.len()).then_some((INLINE_SLOTS + next) as u32)
     }
     #[cold]
     #[inline(never)]
     fn binary_search_entry_idx(ov: &StreamOverflow, sid: u32) -> Option<usize> {
-        ov.entries.binary_search_by_key(&sid, |e| e.sid).ok()
+        ov.entries[ov.head_idx..].binary_search_by_key(&sid, |e| e.sid).ok().map(|i| ov.head_idx + i)
     }
     #[inline(always)]
     fn sorted_entry_idx(ov: &StreamOverflow, sid: u32) -> Option<usize> {
         let first = ov.first_sid;
-        if first != 0 && sid >= first {
-            let idx = ((sid - first) >> 1) as usize;
+        if first != 0 && sid >= first && ((sid - first) & 1) == 0 {
+            let idx = ov.head_idx + (((sid - first) >> 1) as usize);
             if let Some(e) = ov.entries.get(idx)
                 && e.sid == sid
             {
                 return Some(idx);
             }
+        }
+        if ov.contiguous {
+            return None;
         }
         Self::binary_search_entry_idx(ov, sid)
     }
@@ -741,8 +747,11 @@ impl StreamTable {
             && ov.entries.len() < ov.entries.capacity()
             && sid > ov.max_sid
         {
-            if ov.entries.is_empty() {
+            if ov.entries.len() == ov.head_idx {
                 ov.first_sid = sid;
+                ov.contiguous = true;
+            } else if sid != ov.max_sid + 2 {
+                ov.contiguous = false;
             }
             let slot = (INLINE_SLOTS + ov.entries.len()) as u32;
             ov.entries.push(entry);
@@ -778,10 +787,13 @@ impl StreamTable {
             && ov.free_head == SLOT_NONE
             && ov.entries.len() < ov.entries.capacity()
             && ov.active_links.is_empty()
-            && ((ov.dir.is_empty() && ov.sorted && sid > ov.max_sid) || (!ov.dir.is_empty() && ((self.count as usize) + 1) < ov.dir.len()))
+            && ((ov.dir.is_empty() && ov.sorted && sid > ov.max_sid && (ov.contiguous || ov.entries.len() == ov.head_idx || sid == ov.max_sid + 2)) || (!ov.dir.is_empty() && ((self.count as usize) + 1) < ov.dir.len()))
         {
-            if ov.entries.is_empty() {
+            if ov.entries.len() == ov.head_idx {
                 ov.first_sid = sid;
+                ov.contiguous = true;
+            } else if sid != ov.max_sid + 2 {
+                ov.contiguous = false;
             }
             let slot = (INLINE_SLOTS + ov.entries.len()) as u32;
             ov.entries.push(entry);
@@ -800,9 +812,11 @@ impl StreamTable {
     #[inline(never)]
     fn insert_overflow(&mut self, sid: u32, entry: StreamEntry) -> u32 {
         let hash_seed = self.seed_or_init();
+        let inline_mask = self.inline_mask;
         let ov = self.overflow.get_or_insert_with(|| Box::new(StreamOverflow::new(hash_seed)));
         let slot = if ov.free_head != SLOT_NONE {
             ov.sorted = false;
+            ov.contiguous = false;
             ov.fast_append = false;
             let s = ov.free_head;
             let idx = (s as usize) - INLINE_SLOTS;
@@ -813,11 +827,17 @@ impl StreamTable {
             if ov.entries.len() == ov.entries.capacity() {
                 ov.grow_entries();
             }
-            if ov.entries.is_empty() {
+            if ov.entries.len() == ov.head_idx {
                 ov.first_sid = sid;
-            } else if sid <= ov.max_sid {
-                ov.sorted = false;
-                ov.fast_append = false;
+                ov.contiguous = true;
+            } else {
+                if sid != ov.max_sid + 2 {
+                    ov.contiguous = false;
+                }
+                if sid <= ov.max_sid {
+                    ov.sorted = false;
+                    ov.fast_append = false;
+                }
             }
             if sid > ov.max_sid {
                 ov.max_sid = sid;
@@ -826,12 +846,19 @@ impl StreamTable {
             ov.entries.push(entry);
             s
         };
-        if !ov.active_links.is_empty() {
+        let has_tombstones = !ov.contiguous && ov.dir.is_empty() && (self.count as usize) + 1 < (ov.entries.len() - ov.head_idx) + (self.inline_mask.count_ones() as usize);
+        if has_tombstones {
+            ov.sorted = false;
+            ov.fast_append = false;
+            if ov.active_links.is_empty() {
+                ov.materialize_active(inline_mask);
+            }
+        } else if !ov.active_links.is_empty() {
             ov.link_active(slot);
         }
         self.count += 1;
         (ov.last_sid, ov.last_slot) = (sid, slot);
-        if ov.dir.is_empty() && ov.sorted {
+        if !has_tombstones && ov.dir.is_empty() && ov.sorted {
             return slot;
         }
         if (self.count as usize) >= ov.dir.len() {
@@ -884,19 +911,49 @@ impl StreamTable {
             self.on_empty_overflow();
             return;
         }
-        let hash_seed = self.seed_or_init();
         let inline_mask = self.inline_mask;
         let Some(ov) = self.overflow.as_deref_mut() else { return };
-        ov.sorted = false;
-        ov.fast_append = false;
         if ov.last_slot == slot {
             ov.last_sid = 0;
         }
+        let idx = (slot as usize) - INLINE_SLOTS;
+        if ov.active_links.is_empty() && ov.dir.is_empty() {
+            if ov.contiguous {
+                ov.entries[idx].sid = 0;
+                if idx == ov.head_idx {
+                    while ov.head_idx < ov.entries.len() && ov.entries[ov.head_idx].sid == 0 {
+                        ov.head_idx += 1;
+                    }
+                    ov.first_sid = if ov.head_idx < ov.entries.len() { ov.entries[ov.head_idx].sid } else { 0 };
+                } else if idx + 1 == ov.entries.len() {
+                    while ov.entries.len() > ov.head_idx && ov.entries[ov.entries.len() - 1].sid == 0 {
+                        ov.entries.pop();
+                    }
+                    ov.max_sid = if ov.head_idx < ov.entries.len() { ov.entries[ov.entries.len() - 1].sid } else { 0 };
+                }
+                return;
+            }
+            if idx == ov.head_idx {
+                ov.entries[idx].sid = 0;
+                ov.head_idx += 1;
+                ov.first_sid = if ov.head_idx < ov.entries.len() { ov.entries[ov.head_idx].sid } else { 0 };
+                return;
+            }
+            if idx + 1 == ov.entries.len() {
+                ov.entries.pop();
+                ov.max_sid = if ov.head_idx < ov.entries.len() { ov.entries[ov.entries.len() - 1].sid } else { 0 };
+                return;
+            }
+        }
+        let hash_seed = self.seed_or_init();
+        let Some(ov) = self.overflow.as_deref_mut() else { return };
+        ov.sorted = false;
+        ov.contiguous = false;
+        ov.fast_append = false;
         if ov.active_links.is_empty() {
             ov.materialize_active(inline_mask);
         }
         ov.unlink_active(slot);
-        let idx = (slot as usize) - INLINE_SLOTS;
         let old_sid = ov.entries[idx].sid;
         (ov.entries[idx].sid, ov.entries[idx].links[0].next, ov.free_head) = (0, ov.free_head, slot);
         if ov.dir.is_empty() {

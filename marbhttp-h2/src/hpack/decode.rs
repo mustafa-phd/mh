@@ -1235,6 +1235,9 @@ impl HpackDecoder {
                     if new_bpos + hl * HPACK_ENTRY_OVERHEAD <= max_list && ((vf & HUFF_FLAG_CLEAN_VALUE) != 0 || (!v_huff && is_valid_strict_header_value(&parts.buf[vstart..new_bpos]))) {
                         parts.headers[k].value.len = vlen as u32;
                         (*parts.buf_len, *parts.hdr_len) = (new_bpos, hl);
+                        if k < 16 {
+                            *parts.prov_packed |= 1u64 << (16 + k);
+                        }
                         scratch.block_stamp = m.stamp | 1;
                         scratch.fast_req.max_val_bound = m.max_val_bound.max(vlen.min(u16::MAX as usize) as u16);
                         return Ok(true);

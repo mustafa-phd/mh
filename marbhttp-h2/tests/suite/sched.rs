@@ -447,3 +447,41 @@ fn stream_table_default_randomized_seed_and_zero_seed_collision_resistance() {
         assert_eq!((conn.active_stream_count(), conn.active_streams().count()), (0, 0));
     }
 }
+
+#[test]
+fn wave91d_contiguous_o1_stream_closes_fifo_lifo_and_middle() {
+    let mut conn = H2Connection::new(H2Config::new().with_require_preface(false).with_max_concurrent_streams(2048));
+    // 1. FIFO closes across 256 contiguous streams.
+    for i in 0..256u32 {
+        open_stream(&mut conn, 1 + i * 2, b"GET", b"/fifo", true);
+    }
+    assert_eq!(conn.active_stream_count(), 256);
+    for i in 0..256u32 {
+        let sid = 1 + i * 2;
+        assert_eq!(conn.next_writable_stream(), Some(sid));
+        conn.close_local(sid);
+        assert_eq!(conn.stream_state(sid), StreamState::Closed);
+    }
+    assert_eq!((conn.active_stream_count(), conn.next_writable_stream()), (0, None));
+
+    // 2. Middle-first then endpoint closes across 256 contiguous streams.
+    let base = 513u32;
+    for i in 0..256u32 {
+        open_stream(&mut conn, base + i * 2, b"GET", b"/mid", true);
+    }
+    for i in (1..255u32).step_by(2) {
+        conn.close_local(base + i * 2);
+    }
+    assert_eq!(conn.active_stream_count(), 129);
+    assert_eq!(conn.stream_state(base), StreamState::HalfClosedRemote);
+    assert_eq!(conn.stream_state(base + 255 * 2), StreamState::HalfClosedRemote);
+    assert_eq!(conn.stream_state(base + 2), StreamState::Closed);
+    // Close head and tail to verify tombstone trimming.
+    conn.close_local(base);
+    conn.close_local(base + 255 * 2);
+    assert_eq!(conn.next_writable_stream(), Some(base + 4));
+    for i in (2..255u32).step_by(2) {
+        conn.close_local(base + i * 2);
+    }
+    assert_eq!((conn.active_stream_count(), conn.active_streams().count()), (0, 0));
+}
