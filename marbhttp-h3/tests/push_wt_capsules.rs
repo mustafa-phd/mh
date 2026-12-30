@@ -1585,7 +1585,7 @@ mod security_dos_and_uni_isolation {
         assert!(!check_same_origin(b"null", b"https", b"wt.example"));
         assert!(!check_same_origin(b"not-an-origin", b"https", b"wt.example"));
 
-        let cfg = wt_cfg(4).with_wt_enabled(true).with_wt_max_sessions(4);
+        let cfg = wt_cfg(32).with_wt_enabled(true).with_wt_max_sessions(32).with_max_concurrent_streams(32);
         let (mut cli, mut srv, mut cc, mut sc) = (cli_cfg(cfg), srv_cfg(cfg), Vec::new(), Vec::new());
         cli.encode_local_control_stream(&mut cc).unwrap();
         srv.encode_local_control_stream(&mut sc).unwrap();
@@ -1674,6 +1674,104 @@ mod security_dos_and_uni_isolation {
         .unwrap();
         let (H3Event::RequestHeaders { head, .. }, _) = srv.feed_request_frame(20, &wire, false).unwrap() else { panic!("expected RequestHeaders") };
         assert_eq!(parse_webtransport_request(&head, srv.header_scratch(), OriginPolicy::SameOrigin, &[]), Err(H3Error::InvalidHeaderValue));
+
+        // 6. Malformed Origin rejected with InvalidHeaderValue under both SameOrigin and AllowList.
+        for (idx, bad_origin) in [b"not-a-valid-origin".as_slice(), b"://missing-scheme", b"https://"].into_iter().enumerate() {
+            let sid = 24 + (idx as u64) * 4;
+            wire.clear();
+            cli.encode_headers(
+                sid,
+                &[(b":method", b"CONNECT"), (b":protocol", PROTOCOL_WEBTRANSPORT), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/bad-origin"), (ORIGIN_HEADER, bad_origin)],
+                &mut wire,
+                None,
+            )
+            .unwrap();
+            let (H3Event::RequestHeaders { head, .. }, _) = srv.feed_request_frame(sid, &wire, false).unwrap() else { panic!("expected RequestHeaders") };
+            assert_eq!(parse_webtransport_request(&head, srv.header_scratch(), OriginPolicy::SameOrigin, &[]), Err(H3Error::InvalidHeaderValue));
+            assert_eq!(parse_webtransport_request(&head, srv.header_scratch(), OriginPolicy::AllowList(&[b"https://wt.example"]), &[]), Err(H3Error::InvalidHeaderValue));
+        }
+
+        // 7. Opaque Origin: null rejected with RequestRejected under both SameOrigin and AllowList (even if AllowList includes "null").
+        wire.clear();
+        cli.encode_headers(
+            36,
+            &[(b":method", b"CONNECT"), (b":protocol", PROTOCOL_WEBTRANSPORT), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/null-origin"), (ORIGIN_HEADER, b"null")],
+            &mut wire,
+            None,
+        )
+        .unwrap();
+        let (H3Event::RequestHeaders { head, .. }, _) = srv.feed_request_frame(36, &wire, false).unwrap() else { panic!("expected RequestHeaders") };
+        assert_eq!(parse_webtransport_request(&head, srv.header_scratch(), OriginPolicy::SameOrigin, &[]), Err(H3Error::RequestRejected));
+        assert_eq!(parse_webtransport_request(&head, srv.header_scratch(), OriginPolicy::AllowList(&[b"https://wt.example", b"null"]), &[]), Err(H3Error::RequestRejected));
+
+        // 8. Malformed WT-Available-Protocols rejected with InvalidHeaderValue.
+        for (idx, bad_proto) in [b"123".as_slice(), br#""unterminated"#, b"bare-token"].into_iter().enumerate() {
+            let sid = 40 + (idx as u64) * 4;
+            wire.clear();
+            cli.encode_headers(
+                sid,
+                &[(b":method", b"CONNECT"), (b":protocol", PROTOCOL_WEBTRANSPORT), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/bad-proto"), (WT_AVAILABLE_PROTOCOLS_HEADER, bad_proto)],
+                &mut wire,
+                None,
+            )
+            .unwrap();
+            let (H3Event::RequestHeaders { head, .. }, _) = srv.feed_request_frame(sid, &wire, false).unwrap() else { panic!("expected RequestHeaders") };
+            assert_eq!(parse_webtransport_request(&head, srv.header_scratch(), OriginPolicy::AllowAny, &[b"chat-v1"]), Err(H3Error::InvalidHeaderValue));
+        }
+
+        // 9. Multiple WT-Available-Protocols headers: picks first match across headers, and still rejects if a later header is malformed.
+        wire.clear();
+        cli.encode_headers(
+            52,
+            &[
+                (b":method", b"CONNECT"),
+                (b":protocol", PROTOCOL_WEBTRANSPORT),
+                (b":scheme", b"https"),
+                (b":authority", b"wt.example"),
+                (b":path", b"/multi-proto-ok"),
+                (WT_AVAILABLE_PROTOCOLS_HEADER, br#""other-v1""#),
+                (WT_AVAILABLE_PROTOCOLS_HEADER, br#""chat-v2", "rpc""#),
+            ],
+            &mut wire,
+            None,
+        )
+        .unwrap();
+        let (H3Event::RequestHeaders { head, .. }, _) = srv.feed_request_frame(52, &wire, false).unwrap() else { panic!("expected RequestHeaders") };
+        let req_multi = parse_webtransport_request(&head, srv.header_scratch(), OriginPolicy::AllowAny, &[b"chat-v2", b"rpc"]).unwrap();
+        assert_eq!(req_multi.negotiated_protocol, Some(b"chat-v2".as_slice()));
+
+        wire.clear();
+        cli.encode_headers(
+            56,
+            &[
+                (b":method", b"CONNECT"),
+                (b":protocol", PROTOCOL_WEBTRANSPORT),
+                (b":scheme", b"https"),
+                (b":authority", b"wt.example"),
+                (b":path", b"/multi-proto-bad"),
+                (WT_AVAILABLE_PROTOCOLS_HEADER, br#""chat-v2""#),
+                (WT_AVAILABLE_PROTOCOLS_HEADER, b"123"),
+            ],
+            &mut wire,
+            None,
+        )
+        .unwrap();
+        let (H3Event::RequestHeaders { head, .. }, _) = srv.feed_request_frame(56, &wire, false).unwrap() else { panic!("expected RequestHeaders") };
+        assert_eq!(parse_webtransport_request(&head, srv.header_scratch(), OriginPolicy::AllowAny, &[b"chat-v2"]), Err(H3Error::InvalidHeaderValue));
+
+        // 10. OriginPolicy::Custom(false) and invalid OriginPolicy::AllowList entries.
+        wire.clear();
+        cli.encode_headers(
+            60,
+            &[(b":method", b"CONNECT"), (b":protocol", PROTOCOL_WEBTRANSPORT), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/policy"), (ORIGIN_HEADER, b"https://wt.example")],
+            &mut wire,
+            None,
+        )
+        .unwrap();
+        let (H3Event::RequestHeaders { head, .. }, _) = srv.feed_request_frame(60, &wire, false).unwrap() else { panic!("expected RequestHeaders") };
+        assert_eq!(parse_webtransport_request(&head, srv.header_scratch(), OriginPolicy::Custom(&|_| false), &[]), Err(H3Error::RequestRejected));
+        assert_eq!(parse_webtransport_request(&head, srv.header_scratch(), OriginPolicy::AllowList(&[b"not-an-origin", b"null", b"://bad"]), &[]), Err(H3Error::RequestRejected));
+        assert!(parse_webtransport_request(&head, srv.header_scratch(), OriginPolicy::AllowList(&[b"not-an-origin", b"null", b"https://wt.example"]), &[]).is_ok());
     }
 
     #[test]
