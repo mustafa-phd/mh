@@ -391,3 +391,116 @@ fn cookie_jar_insecure_subdomain_cannot_attack_parent_host_only_secure_cookie() 
     assert_eq!(jar.store_raw(b"app_tok=unrelated; Domain=example.com; Path=/other", b"sub.example.com", b"/other", false, NOW + 2), Ok(true));
     assert_eq!(header_of(&jar, b"example.com", b"/app", true, NOW + 2), b"app_tok=secret_app; sid=secret_parent; other=ok");
 }
+
+#[test]
+fn cookie_jar_default_limits_stale_bucket_shift_cannot_bypass_secure_protection() {
+    // Regression test for P1 f75d7357 using CookieJarLimits::DEFAULT (1 MiB max_bytes).
+    // Fill near 1 MiB with expired domains so probe chains collide with victim.example;
+    // then upgrade victim.example's cookie from non-Secure -> Secure with a larger value
+    // that forces purge_expired_except / evict_oldest_global and backward-shifts victim's bucket.
+    let pad_60k = alloc::vec![b'x'; 60 * 1024];
+    let grow_80k = alloc::vec![b'S'; 80 * 1024];
+
+    for seed in [1u64, 7, 42, 0x9e37_79b9_7f4a_7c15] {
+        let mut jar = CookieJar::with_seed(seed);
+        assert_eq!(jar.limits(), CookieJarLimits::DEFAULT);
+
+        // Insert 16 expired domains (~960 KiB) plus victim.example (~30 B).
+        for i in 0..16usize {
+            let host = alloc::format!("exp{i}.shift.test");
+            let sc = SetCookie::new(b"blob", &pad_60k).with_path(b"/").with_max_age(1);
+            assert_eq!(jar.store_set_cookie(&sc, host.as_bytes(), b"/", false, NOW), Ok(true));
+        }
+        assert_eq!(jar.store_raw(b"sid=init; Path=/", b"victim.example", b"/", false, NOW), Ok(true));
+        // Insert one more expired domain so total is ~1,020 KiB (just below 1 MiB).
+        let sc_last = SetCookie::new(b"blob", &pad_60k).with_path(b"/").with_max_age(1);
+        assert_eq!(jar.store_set_cookie(&sc_last, b"exp16.shift.test", b"/", false, NOW), Ok(true));
+
+        // Advance time so all exp*.shift.test cookies are expired, then replace victim.example's
+        // cookie with a larger Secure cookie (growth ~80 KiB pushes live_bytes > 1 MiB,
+        // triggering purge_expired_except and backward-shift deletion in domain_table).
+        let sc_upgrade = SetCookie::new(b"sid", &grow_80k).with_path(b"/").with_secure(true);
+        assert_eq!(jar.store_set_cookie(&sc_upgrade, b"victim.example", b"/", true, NOW + 10), Ok(true));
+        assert_eq!(jar.len(), 1);
+
+        // An insecure HTTP origin MUST NOT be able to overwrite or delete the Secure cookie!
+        assert_eq!(jar.store_raw(b"sid=hijacked; Path=/", b"victim.example", b"/", false, NOW + 11), Ok(false));
+        assert_eq!(jar.store_raw(b"sid=gone; Max-Age=0; Path=/", b"victim.example", b"/", false, NOW + 11), Ok(false));
+        assert_eq!(jar.store_raw(b"sid=gone; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/", b"victim.example", b"/", false, NOW + 11), Ok(false));
+
+        let matched = jar.matching_cookies(b"victim.example", b"/", true, true, NOW + 12);
+        assert_eq!(matched.len(), 1);
+        assert!(matched[0].secure);
+        assert_eq!(matched[0].value, grow_80k.as_slice());
+    }
+}
+
+#[test]
+fn cookie_jar_500_same_domain_o1_scaling_eviction_and_slot_stage_tiers() {
+    assert!(core::mem::size_of::<CookieJar>() <= 192);
+
+    // Exercise SlotStage::Empty, One, Small(2..=8), Stack(9..=64), Heap(>64) and 500 same-domain cookies.
+    let limits = CookieJarLimits::new().with_max_cookies(600).with_max_per_domain(500).with_max_bytes(4 * 1024 * 1024);
+    let mut jar = CookieJar::with_seed_and_limits(0x6b0a_1356, limits);
+
+    // Empty lookup
+    assert!(jar.matching_cookies(b"bulk.example.com", b"/", true, true, NOW).is_empty());
+    assert!(header_of(&jar, b"bulk.example.com", b"/", true, NOW).is_empty());
+
+    // 1 match (SlotStage::One)
+    assert_eq!(jar.store_raw(b"c0=v0; Path=/", b"bulk.example.com", b"/", true, NOW), Ok(true));
+    assert_eq!(header_of(&jar, b"bulk.example.com", b"/", true, NOW), b"c0=v0");
+
+    // 5 matches (SlotStage::Small)
+    for i in 1..5usize {
+        let raw = alloc::format!("c{i}=v{i}; Path=/");
+        assert_eq!(jar.store_raw(raw.as_bytes(), b"bulk.example.com", b"/", true, NOW), Ok(true));
+    }
+    assert_eq!(jar.matching_cookies(b"bulk.example.com", b"/", true, true, NOW).len(), 5);
+
+    // 20 matches (SlotStage::Stack)
+    for i in 5..20usize {
+        let raw = alloc::format!("c{i}=v{i}; Path=/");
+        assert_eq!(jar.store_raw(raw.as_bytes(), b"bulk.example.com", b"/", true, NOW), Ok(true));
+    }
+    assert_eq!(jar.matching_cookies(b"bulk.example.com", b"/", true, true, NOW).len(), 20);
+
+    // Up to 500 same-domain cookies (SlotStage::Heap + active CookieKeyIndex)
+    for i in 20..500usize {
+        let raw = alloc::format!("c{i}=v{i}; Path=/");
+        assert_eq!(jar.store_raw(raw.as_bytes(), b"bulk.example.com", b"/", true, NOW), Ok(true));
+    }
+    assert_eq!((jar.len(), jar.domain_count()), (500, 1));
+
+    // In-place replacement of 100 cookies preserves creation_seq order
+    for i in 0..100usize {
+        let raw = alloc::format!("c{i}=updated_{i}; Path=/");
+        assert_eq!(jar.store_raw(raw.as_bytes(), b"bulk.example.com", b"/", true, NOW + 1), Ok(true));
+    }
+    assert_eq!(jar.len(), 500);
+    let all = jar.matching_cookies(b"bulk.example.com", b"/", true, true, NOW + 1);
+    assert_eq!(all.len(), 500);
+    assert_eq!((all[0].name, all[0].value), (b"c0".as_slice(), b"updated_0".as_slice()));
+    assert_eq!((all[499].name, all[499].value), (b"c499".as_slice(), b"v499".as_slice()));
+
+    // Trigger 50 per-domain evictions (evicts oldest c0..c49 in O(1) via tail pointer)
+    for i in 500..550usize {
+        let raw = alloc::format!("c{i}=v{i}; Path=/");
+        assert_eq!(jar.store_raw(raw.as_bytes(), b"bulk.example.com", b"/", true, NOW + 2), Ok(true));
+    }
+    assert_eq!(jar.len(), 500);
+    let after_evict = jar.matching_cookies(b"bulk.example.com", b"/", true, true, NOW + 2);
+    assert_eq!(after_evict.len(), 500);
+    assert_eq!((after_evict[0].name, after_evict[0].value), (b"c50".as_slice(), b"updated_50".as_slice()));
+    assert_eq!((after_evict[499].name, after_evict[499].value), (b"c549".as_slice(), b"v549".as_slice()));
+
+    // Remove 25 cookies via Max-Age=0 in O(1) via CookieKeyIndex + doubly-linked unlink
+    for i in 50..75usize {
+        let raw = alloc::format!("c{i}=gone; Max-Age=0; Path=/");
+        assert_eq!(jar.store_raw(raw.as_bytes(), b"bulk.example.com", b"/", true, NOW + 3), Ok(false));
+    }
+    assert_eq!(jar.len(), 475);
+    let after_del = jar.matching_cookies(b"bulk.example.com", b"/", true, true, NOW + 3);
+    assert_eq!(after_del.len(), 475);
+    assert_eq!(after_del[0].name, b"c75");
+}
