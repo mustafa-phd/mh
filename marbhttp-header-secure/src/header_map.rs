@@ -554,8 +554,10 @@ impl HeaderMap {
     }
 }
 impl HeaderMap {
-    #[doc = "Validates and appends parsed [`Header`] spans referencing `buf` atomically in a single pass, marking entries sensitive where `is_sensitive(index)` returns `true`."]
-    pub fn extend_from_headers_with_flags(&mut self, buf: &[u8], headers: &[Header], mut is_sensitive: impl FnMut(usize) -> bool) -> Result<(), SecureError> {
+    #[inline(always)]
+    fn extend_spans_inner<'a, const CHECK_BOUNDS_UPFRONT: bool>(
+        &mut self, buf: &'a [u8], headers: &[Header], mut resolve: impl FnMut(usize, &Header) -> Result<(&'a [u8], &'a [u8], Option<KnownHeader>, bool, bool), SecureError>,
+    ) -> Result<(), SecureError> {
         if headers.is_empty() {
             return Ok(());
         }
@@ -563,6 +565,11 @@ impl HeaderMap {
             ensure!(headers.len() < SLOT_NONE as usize, SecureError::TooLarge);
             let (mut total_bytes, mut max_n, mut max_v) = (0u64, 0u32, 0u32);
             for h in headers {
+                if CHECK_BOUNDS_UPFRONT {
+                    let n_end = (h.name.off as u64) + (h.name.len as u64);
+                    let v_end = (h.value.off as u64) + (h.value.len as u64);
+                    ensure!(n_end <= buf.len() as u64 && v_end <= buf.len() as u64, SecureError::Parse(ParseError::Invalid));
+                }
                 total_bytes += h.name.len as u64 + h.value.len as u64;
                 max_n = max_n.max(h.name.len);
                 max_v = max_v.max(h.value.len);
@@ -573,8 +580,7 @@ impl HeaderMap {
             let mut guard = self.extend_guard();
             let (mut has_us, mut has_up, mut sec_mask) = (false, false, 0u8);
             headers.iter().enumerate().try_for_each(|(i, h)| {
-                let (n, v, known, us) = Self::validate_hdr_span(buf, h)?;
-                let sens = is_sensitive(i);
+                let (n, v, known, us, sens) = resolve(i, h)?;
                 has_us |= us;
                 if known.is_none() {
                     has_up |= has_ascii_upper(n);
@@ -612,7 +618,7 @@ impl HeaderMap {
         self.entries.reserve(headers.len());
         let mut guard = self.extend_guard();
         headers.iter().enumerate().try_for_each(|(i, h)| {
-            let (n, v, known, us) = Self::validate_hdr_span(buf, h)?;
+            let (n, v, known, us, sens) = resolve(i, h)?;
             let map = &mut *guard.map;
             ensure!(map.buf.len().checked_add(n.len()).and_then(|s| s.checked_add(v.len())).is_some_and(|s| s <= u32::MAX as usize), SecureError::TooLarge);
             ensure!(map.free_head != SLOT_NONE || map.entries.len() < SLOT_NONE as usize, SecureError::TooLarge);
@@ -620,11 +626,18 @@ impl HeaderMap {
             if known.is_none() {
                 map.may_have_custom_uppercase |= has_ascii_upper(n);
             }
-            map.push_validated(known, n, v, false, is_sensitive(i));
+            map.push_validated(known, n, v, false, sens);
             Ok(())
         })?;
         guard.armed = false;
         Ok(())
+    }
+    #[doc = "Validates and appends parsed [`Header`] spans referencing `buf` atomically in a single pass, marking entries sensitive where `is_sensitive(index)` returns `true`."]
+    pub fn extend_from_headers_with_flags(&mut self, buf: &[u8], headers: &[Header], mut is_sensitive: impl FnMut(usize) -> bool) -> Result<(), SecureError> {
+        self.extend_spans_inner::<false>(buf, headers, |i, h| {
+            let (n, v, known, us) = Self::validate_hdr_span(buf, h)?;
+            Ok((n, v, known, us, is_sensitive(i)))
+        })
     }
     #[doc = "Appends a single pre-validated `(name, value)` entry carrying its [`KnownHeader`] classification, underscore flag, and sensitivity bit without re-running header syntax validation."]
     #[doc(hidden)]
@@ -669,81 +682,46 @@ impl HeaderMap {
     #[doc = "Atomically appends pre-validated [`Header`] spans referencing `buf` in a single pass using `meta(index) -> (known, has_underscore, sensitive)` without calling `validate_hdr_span`."]
     #[doc(hidden)]
     pub fn _extend_from_prevalidated_spans(&mut self, buf: &[u8], headers: &[Header], mut meta: impl FnMut(usize) -> (Option<KnownHeader>, bool, bool)) -> Result<(), SecureError> {
-        if headers.is_empty() {
-            return Ok(());
-        }
-        if self.len == 0 {
-            ensure!(headers.len() < SLOT_NONE as usize, SecureError::TooLarge);
-            let (mut total_bytes, mut max_n, mut max_v) = (0u64, 0u32, 0u32);
-            for h in headers {
-                let n_end = (h.name.off as u64) + (h.name.len as u64);
-                let v_end = (h.value.off as u64) + (h.value.len as u64);
-                ensure!(n_end <= buf.len() as u64 && v_end <= buf.len() as u64, SecureError::Parse(ParseError::Invalid));
-                total_bytes += h.name.len as u64 + h.value.len as u64;
-                max_n = max_n.max(h.name.len);
-                max_v = max_v.max(h.value.len);
-            }
-            ensure!(total_bytes <= u32::MAX as u64, SecureError::TooLarge);
-            self.buf.reserve(total_bytes as usize);
-            self.entries.reserve(headers.len());
-            let mut guard = self.extend_guard();
-            let (mut has_us, mut has_up, mut sec_mask) = (false, false, 0u8);
-            for (i, h) in headers.iter().enumerate() {
-                let n = h.name.as_slice(buf);
-                let v = h.value.as_slice(buf);
-                let (known, us, sens) = meta(i);
-                has_us |= us;
-                if known.is_none() {
-                    has_up |= has_ascii_upper(n);
-                }
-                let map = &mut *guard.map;
-                let noff = map.buf.len() as u32;
-                map.buf.extend_from_slice(n);
-                let voff = map.buf.len() as u32;
-                map.buf.extend_from_slice(v);
-                let (loc, existed, known_id) = if let Some(kh) = known {
-                    let ki = kh.index();
-                    let (l, ex) = map.register_known(ki, &mut sec_mask);
-                    (l, ex, ki as u8)
-                } else {
-                    let (slot, ex) = insert_custom_key(&mut map.custom_table, &mut map.custom_chains, n, &map.entries, &map.buf);
-                    (EntryLoc::Custom(slot), ex, KNOWN_NONE)
-                };
-                Self::push_contiguous_slot(
-                    &mut map.entries,
-                    &mut map.known,
-                    &mut map.custom_chains,
-                    loc,
-                    (Span { off: noff, len: n.len() as u32 }, Span { off: voff, len: v.len() as u32 }),
-                    (headers.len(), existed, known_id, sens),
-                );
-                map.len += 1;
-            }
-            guard.map.order = IntrusiveList::from_raw(0, (headers.len() - 1) as u32);
-            (guard.map.wire_bytes, guard.map.may_have_underscore, guard.map.may_have_custom_uppercase, guard.map.contiguous, guard.map.sec_mask, guard.map.max_name_len, guard.map.max_val_len) =
-                (total_bytes as usize + headers.len() * 4, has_us, has_up, true, sec_mask, max_n, max_v);
-            guard.armed = false;
-            return Ok(());
-        }
-        self.entries.reserve(headers.len());
-        let mut guard = self.extend_guard();
-        for (i, h) in headers.iter().enumerate() {
-            let n_end = (h.name.off as u64) + (h.name.len as u64);
-            let v_end = (h.value.off as u64) + (h.value.len as u64);
-            ensure!(n_end <= buf.len() as u64 && v_end <= buf.len() as u64, SecureError::Parse(ParseError::Invalid));
-            let n = h.name.as_slice(buf);
-            let v = h.value.as_slice(buf);
+        self.extend_spans_inner::<true>(buf, headers, |i, h| {
+            let (n, v) = (h.name.get(buf).ok_or(SecureError::Parse(ParseError::Invalid))?, h.value.get(buf).ok_or(SecureError::Parse(ParseError::Invalid))?);
             let (known, us, sens) = meta(i);
-            let map = &mut *guard.map;
-            ensure!(map.buf.len().checked_add(n.len()).and_then(|s| s.checked_add(v.len())).is_some_and(|s| s <= u32::MAX as usize), SecureError::TooLarge);
-            ensure!(map.free_head != SLOT_NONE || map.entries.len() < SLOT_NONE as usize, SecureError::TooLarge);
-            map.may_have_underscore |= us;
-            if known.is_none() {
-                map.may_have_custom_uppercase |= has_ascii_upper(n);
-            }
-            map.push_validated(known, n, v, false, sens);
+            Ok((n, v, known, us, sens))
+        })
+    }
+    #[doc = "Populates this map with all non-pseudo regular headers from decoded HTTP/2 or HTTP/3 [`Header`] spans referencing `buf`, using `prevalidated_mask` (bit `i` = header `i` has pre-validated name and value) and `is_sensitive(index)`."]
+    #[doc(hidden)]
+    #[inline]
+    pub fn _populate_from_decoded_spans(&mut self, buf: &[u8], headers: &[Header], prevalidated_mask: u64, mut is_sensitive: impl FnMut(usize) -> bool) -> Result<(), SecureError> {
+        let mut reg_start = 0usize;
+        while reg_start < headers.len() && headers[reg_start].name.get(buf).is_some_and(|n| n.starts_with(b":")) {
+            reg_start += 1;
         }
-        guard.armed = false;
+        let reg = &headers[reg_start..];
+        if reg.is_empty() {
+            return Ok(());
+        }
+        if headers.len() <= 64 {
+            let reg_mask = if reg.len() == 64 { u64::MAX } else { ((1u64 << reg.len()) - 1) << reg_start };
+            if (prevalidated_mask & reg_mask) == reg_mask {
+                return self._extend_from_prevalidated_spans(buf, reg, |j| (classify_known_header(reg[j].name.as_slice(buf)), false, is_sensitive(reg_start + j)));
+            }
+        }
+        for (i, h) in reg.iter().enumerate() {
+            let idx = reg_start + i;
+            let n = h.name.get(buf).ok_or(SecureError::Parse(ParseError::Invalid))?;
+            if n.starts_with(b":") {
+                continue;
+            }
+            let v = h.value.get(buf).ok_or(SecureError::Parse(ParseError::Invalid))?;
+            let sens = is_sensitive(idx);
+            if idx < 64 && ((prevalidated_mask >> idx) & 1) != 0 {
+                self._push_prevalidated(n, v, classify_known_header(n), false, sens)?;
+            } else if sens {
+                self.append_sensitive(n, v)?;
+            } else {
+                self.append(n, v)?;
+            }
+        }
         Ok(())
     }
 }
@@ -1330,6 +1308,31 @@ impl HeaderMap {
         if self.len > 0 && self.should_compact() {
             self.compact();
         }
+    }
+    #[inline(always)]
+    pub(crate) fn buf_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.buf
+    }
+    #[inline]
+    pub(crate) fn insert_known_prevalidated_no_compact(&mut self, key: KnownHeader, value: &[u8], replace: bool) -> Result<(), SecureError> {
+        let name = key.as_bytes();
+        ensure!(self.buf.len().checked_add(name.len()).and_then(|n| n.checked_add(value.len())).is_some_and(|n| n <= u32::MAX as usize), SecureError::TooLarge);
+        ensure!(self.free_head != SLOT_NONE || self.entries.len() < SLOT_NONE as usize, SecureError::TooLarge);
+        self.push_validated(Some(key), name, value, replace, false);
+        Ok(())
+    }
+    #[inline]
+    pub(crate) fn insert_known_staged_no_compact(&mut self, key: KnownHeader, value_span: Span, replace: bool) -> Result<(), SecureError> {
+        let name = key.as_bytes();
+        ensure!(self.buf.len().checked_add(name.len()).is_some_and(|n| n <= u32::MAX as usize), SecureError::TooLarge);
+        ensure!(self.free_head != SLOT_NONE || self.entries.len() < SLOT_NONE as usize, SecureError::TooLarge);
+        let (loc, existed, known_id, tail) = self.prepare_chain(Some(key), name, replace);
+        let is_head = replace || !existed;
+        let noff = self.buf.len() as u32;
+        self.buf.extend_from_slice(name);
+        let idx = self.alloc_slot_spans(Span { off: noff, len: name.len() as u32 }, value_span, is_head, known_id, false);
+        self.link_into_chain(loc, idx, tail, is_head);
+        Ok(())
     }
     #[inline]
     fn validate_and_reserve(&mut self, is_custom: bool, raw_name: &[u8], value: &[u8]) -> Result<bool, SecureError> {

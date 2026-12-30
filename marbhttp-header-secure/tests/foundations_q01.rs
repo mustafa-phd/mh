@@ -373,3 +373,37 @@ fn shared_request_head_prefix_and_prevalidated_header_map() {
     assert_eq!(m_pre.get(b"x-foo"), Some(b"baz".as_slice()));
     assert_eq!(m_pre._extend_from_prevalidated_spans(buf, &[Header { name: Span { off: 0, len: 999 }, value: Span { off: 0, len: 1 } }], |_| (None, false, false)), Err(SecureError::Parse(ParseError::Invalid)));
 }
+
+#[cfg(feature = "alloc")]
+#[test]
+fn header_map_populate_from_decoded_spans() {
+    use marbhttp_header_secure::{HeaderMap, ParseError};
+    let buf = b":methodGET:path/hostexample.comauthorizationBearer tox-foobaz";
+    let spans = [
+        Header { name: Span { off: 0, len: 7 }, value: Span { off: 7, len: 3 } },
+        Header { name: Span { off: 10, len: 5 }, value: Span { off: 15, len: 1 } },
+        Header { name: Span { off: 16, len: 4 }, value: Span { off: 20, len: 11 } },
+        Header { name: Span { off: 31, len: 13 }, value: Span { off: 44, len: 9 } },
+        Header { name: Span { off: 53, len: 5 }, value: Span { off: 58, len: 3 } },
+    ];
+    // Fast path: all regular headers (indices 2, 3, 4) prevalidated
+    let mut m_fast = HeaderMap::new();
+    m_fast._populate_from_decoded_spans(buf, &spans, (1 << 2) | (1 << 3) | (1 << 4), |idx| idx == 3).unwrap();
+    assert_eq!(m_fast.len(), 3);
+    assert_eq!(m_fast.get(KnownHeader::Host), Some(b"example.com".as_slice()));
+    assert!(m_fast.is_sensitive(KnownHeader::Authorization));
+    assert_eq!(m_fast.get(b"x-foo"), Some(b"baz".as_slice()));
+
+    // Fallback path: partial prevalidated mask produces identical map
+    let mut m_mixed = HeaderMap::new();
+    m_mixed._populate_from_decoded_spans(buf, &spans, 1 << 2, |idx| idx == 3).unwrap();
+    assert_eq!(m_mixed, m_fast);
+
+    // Pseudo-only input is a no-op
+    let mut m_empty = HeaderMap::new();
+    m_empty._populate_from_decoded_spans(buf, &spans[..2], 0, |_| false).unwrap();
+    assert!(m_empty.is_empty());
+
+    // Out-of-bounds span rejected cleanly
+    assert_eq!(m_empty._populate_from_decoded_spans(buf, &[Header { name: Span { off: 0, len: 999 }, value: Span { off: 0, len: 1 } }], 0, |_| false), Err(SecureError::Parse(ParseError::Invalid)));
+}

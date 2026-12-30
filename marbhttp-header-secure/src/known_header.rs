@@ -16,13 +16,13 @@ macro_rules! define_known_headers { ($($v:ident => $name:literal),* $(,)?) => {
     impl KnownHeader {
         #[doc = "Total number of [`KnownHeader`] variants (`70`)."] pub const COUNT: usize = [$(Self::$v,)*].len();
         #[doc = "All [`KnownHeader`] variants in discriminant order."] pub const ALL: [Self; Self::COUNT] = [$(Self::$v,)*];
-        #[doc = "Returns the canonical lowercase HTTP header name as a byte slice."] #[inline(always)] pub const fn as_bytes(self) -> &'static [u8] { match self { $(Self::$v => $name.as_bytes(),)* } }
-        #[doc = "Returns the canonical lowercase HTTP header name as a `&'static str`."] #[inline(always)] pub const fn as_str(self) -> &'static str { match core::str::from_utf8(self.as_bytes()) { Ok(s) => s, Err(_) => "" } }
+        #[doc = "Returns the canonical lowercase HTTP header name as a byte slice."] #[inline] pub const fn as_bytes(self) -> &'static [u8] { RAW_KNOWN_NAMES[self as usize].as_bytes() }
+        #[doc = "Returns the canonical lowercase HTTP header name as a `&'static str`."] #[inline] pub const fn as_str(self) -> &'static str { RAW_KNOWN_NAMES[self as usize] }
         #[doc = "Returns the compact `0..70` table index for this header."] #[inline(always)] pub const fn index(self) -> usize { self as usize }
         #[doc = "Returns `true` if this header is forbidden in HTTP trailer sections per RFC 9110 §6.5.1."] #[inline(always)] pub const fn is_forbidden_trailer(self) -> bool { crate::validate::is_forbidden_trailer_known(self) } }
     impl core::fmt::Display for KnownHeader { #[inline] fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.write_str(self.as_str()) } }
-    impl AsRef<str> for KnownHeader { #[inline(always)] fn as_ref(&self) -> &str { self.as_str() } }
-    impl AsRef<[u8]> for KnownHeader { #[inline(always)] fn as_ref(&self) -> &[u8] { self.as_bytes() } } }; }
+    impl AsRef<str> for KnownHeader { #[inline] fn as_ref(&self) -> &str { self.as_str() } }
+    impl AsRef<[u8]> for KnownHeader { #[inline] fn as_ref(&self) -> &[u8] { self.as_bytes() } } }; }
 define_known_headers! {
     Host => "host", Connection => "connection", ContentLength => "content-length", TransferEncoding => "transfer-encoding",
     Upgrade => "upgrade", Expect => "expect", Http2Settings => "http2-settings", Accept => "accept",

@@ -346,8 +346,18 @@ impl<S: ByteSink + ?Sized> ByteSink for DynSinkRef<'_, S> {
         self.0.try_extend_zeros(c)
     }
 }
-#[inline]
-pub(crate) fn write_percent_encoded_from<E: From<SinkOverflow>>(input: &[u8], start: usize, out: &mut dyn ByteSink, is_ctl: impl Fn(u8) -> bool, is_safe: impl Fn(u8) -> bool, ctl_err: E) -> Result<(), E> {
+enum PercentEncodeErr {
+    Ctl,
+    Overflow,
+}
+impl From<SinkOverflow> for PercentEncodeErr {
+    #[inline(always)]
+    fn from(_: SinkOverflow) -> Self {
+        Self::Overflow
+    }
+}
+#[inline(never)]
+fn write_percent_encoded_core(input: &[u8], start: usize, out: &mut dyn ByteSink, is_ctl: fn(u8) -> bool, is_safe: &dyn Fn(u8) -> bool) -> Result<(), PercentEncodeErr> {
     let (len, mut run, mut i) = (input.len(), 0usize, start);
     let (mut enc_buf, mut enc_len) = ([0u8; 64], 0usize);
     while i < len {
@@ -366,7 +376,7 @@ pub(crate) fn write_percent_encoded_from<E: From<SinkOverflow>>(input: &[u8], st
         }
         let b = input[i];
         if is_ctl(b) {
-            return Err(ctl_err);
+            return Err(PercentEncodeErr::Ctl);
         }
         if !is_safe(b) {
             if i > run {
@@ -404,4 +414,11 @@ pub(crate) fn write_percent_encoded_from<E: From<SinkOverflow>>(input: &[u8], st
         out.try_extend_from_slice(&input[run..])?;
     }
     Ok(())
+}
+#[inline(always)]
+pub(crate) fn write_percent_encoded_from<E: From<SinkOverflow>>(input: &[u8], start: usize, out: &mut dyn ByteSink, is_ctl: fn(u8) -> bool, is_safe: impl Fn(u8) -> bool, ctl_err: E) -> Result<(), E> {
+    write_percent_encoded_core(input, start, out, is_ctl, &is_safe).map_err(|e| match e {
+        PercentEncodeErr::Ctl => ctl_err,
+        PercentEncodeErr::Overflow => E::from(SinkOverflow),
+    })
 }

@@ -1763,18 +1763,18 @@ pub const fn percent_encoded_len(input: &[u8], set: EncodeSet) -> usize {
 }
 #[cold]
 #[inline(never)]
-fn percent_encode_slow<S: ByteSink + ?Sized>(input: &[u8], set: EncodeSet, first: usize, out: &mut S) -> Result<usize, SinkOverflow> {
+fn percent_encode_slow_dyn(input: &[u8], set: EncodeSet, first: usize, out: &mut dyn ByteSink) -> Result<usize, SinkOverflow> {
     if out.is_unbounded() {
         out.reserve(input.len().saturating_add(16));
     }
-    write_atomic(out, |o| crate::sink::write_percent_encoded_from(input, first, &mut crate::sink::DynSinkRef(o), |_| false, |b| is_encode_safe(b, set), SinkOverflow))
+    write_atomic(out, |o| crate::sink::write_percent_encoded_from(input, first, o, |_| false, |b| is_encode_safe(b, set), SinkOverflow))
 }
 #[doc = "Percent-encodes `input` (RFC 3986 §2.1) using `set`, returning [`Decoded::Borrowed`] zero-copy when all bytes are already safe."]
 #[inline]
 pub fn percent_encode<'a, S: ByteSink + ?Sized>(input: &'a [u8], set: EncodeSet, out: &mut S) -> Result<Decoded<'a>, SinkOverflow> {
     match find_first_encode_unsafe(input, set) {
         None => Ok(Decoded::Borrowed(input)),
-        Some(i) => Ok(Decoded::Written(percent_encode_slow(input, set, i, out)?)),
+        Some(i) => Ok(Decoded::Written(percent_encode_slow_dyn(input, set, i, &mut crate::sink::DynSinkRef(out))?)),
     }
 }
 #[doc = "Percent-encodes `input` into a caller-supplied stack slice `buf`, returning `input` zero-copy when all bytes are safe."]
@@ -1790,7 +1790,7 @@ pub fn percent_encode_cow(input: &[u8], set: EncodeSet) -> Cow<'_, [u8]> {
         None => Cow::Borrowed(input),
         Some(i) => {
             let mut out = Vec::with_capacity(input.len().saturating_add(16));
-            let _ = percent_encode_slow(input, set, i, &mut out);
+            let _ = percent_encode_slow_dyn(input, set, i, &mut out);
             Cow::Owned(out)
         }
     }
@@ -2692,7 +2692,7 @@ fn pair_byte(a: &[u8], b: &[u8], i: usize) -> u8 {
     }
 }
 #[inline(always)]
-fn write_pair_range<S: ByteSink + ?Sized>(a: &[u8], b: &[u8], start: usize, end: usize, out: &mut S) -> Result<(), SinkOverflow> {
+fn write_pair_range(a: &[u8], b: &[u8], start: usize, end: usize, out: &mut dyn ByteSink) -> Result<(), SinkOverflow> {
     if end <= a.len() {
         out.try_extend_from_slice(&a[start..end])
     } else if start >= a.len() {
@@ -2959,47 +2959,58 @@ pub fn resolve_reference_vec(base: &[u8], reference: &[u8]) -> Result<Vec<u8>, U
 const fn is_query_ctl(b: u8) -> bool {
     b < 0x20 || b == 0x7F
 }
+#[inline]
+fn write_query_part_dyn(input: &[u8], first_bad: Option<usize>, out: &mut dyn ByteSink) -> Result<(), UriBuildError> {
+    match first_bad {
+        None => Ok(out.try_extend_from_slice(input)?),
+        Some(first) => crate::sink::write_percent_encoded_from(input, first, out, is_query_ctl, |b| is_encode_safe(b, EncodeSet::Unreserved), UriBuildError::InvalidControlByte),
+    }
+}
+#[inline]
+fn stage_or_write_query_entry(sep: Option<u8>, key: &[u8], value: Option<&[u8]>, buf: &mut [u8; 128], pos: &mut usize, out: &mut dyn ByteSink) -> Result<(), UriBuildError> {
+    let k_bad = find_first_encode_unsafe(key, EncodeSet::Unreserved);
+    let v_bad = value.and_then(|v| find_first_encode_unsafe(v, EncodeSet::Unreserved));
+    let entry_len = usize::from(sep.is_some()) + key.len() + value.map_or(0, |v| 1 + v.len());
+    if k_bad.is_none() && v_bad.is_none() && entry_len <= buf.len() {
+        if *pos + entry_len > buf.len() {
+            out.try_extend_from_slice(&buf[..*pos])?;
+            *pos = 0;
+        }
+        if let Some(s) = sep {
+            buf[*pos] = s;
+            *pos += 1;
+        }
+        buf[*pos..*pos + key.len()].copy_from_slice(key);
+        *pos += key.len();
+        if let Some(v) = value {
+            buf[*pos] = b'=';
+            *pos += 1;
+            buf[*pos..*pos + v.len()].copy_from_slice(v);
+            *pos += v.len();
+        }
+        return Ok(());
+    }
+    if *pos > 0 {
+        out.try_extend_from_slice(&buf[..*pos])?;
+        *pos = 0;
+    }
+    if let Some(s) = sep {
+        out.try_push(s)?;
+    }
+    write_query_part_dyn(key, k_bad, out)?;
+    if let Some(v) = value {
+        out.try_push(b'=')?;
+        write_query_part_dyn(v, v_bad, out)?;
+    }
+    Ok(())
+}
 #[inline(never)]
 fn write_query_entry_dyn(sep: Option<u8>, key: &[u8], value: Option<&[u8]>, out: &mut dyn ByteSink) -> Result<usize, UriBuildError> {
-    let k_bad = find_first_encode_unsafe(key, EncodeSet::Unreserved);
-    let v_bad = match value {
-        Some(v) => find_first_encode_unsafe(v, EncodeSet::Unreserved),
-        None => None,
-    };
-    if k_bad.is_none() && v_bad.is_none() {
-        let total = usize::from(sep.is_some()) + key.len() + value.map_or(0, |v| 1 + v.len());
-        if total <= 128 {
-            let (mut buf, mut pos) = ([0u8; 128], 0usize);
-            if let Some(s) = sep {
-                buf[pos] = s;
-                pos += 1;
-            }
-            buf[pos..pos + key.len()].copy_from_slice(key);
-            pos += key.len();
-            if let Some(v) = value {
-                buf[pos] = b'=';
-                pos += 1;
-                buf[pos..pos + v.len()].copy_from_slice(v);
-                pos += v.len();
-            }
-            out.try_extend_from_slice(&buf[..pos])?;
-            return Ok(pos);
-        }
-    }
     write_atomic(out, |o| {
-        if let Some(s) = sep {
-            o.try_push(s)?;
-        }
-        match k_bad {
-            None => o.try_extend_from_slice(key)?,
-            Some(first) => crate::sink::write_percent_encoded_from(key, first, o, is_query_ctl, |b| is_encode_safe(b, EncodeSet::Unreserved), UriBuildError::InvalidControlByte)?,
-        }
-        if let Some(v) = value {
-            o.try_push(b'=')?;
-            match v_bad {
-                None => o.try_extend_from_slice(v)?,
-                Some(first) => crate::sink::write_percent_encoded_from(v, first, o, is_query_ctl, |b| is_encode_safe(b, EncodeSet::Unreserved), UriBuildError::InvalidControlByte)?,
-            }
+        let (mut buf, mut pos) = ([0u8; 128], 0usize);
+        stage_or_write_query_entry(sep, key, value, &mut buf, &mut pos, o)?;
+        if pos > 0 {
+            o.try_extend_from_slice(&buf[..pos])?;
         }
         Ok(())
     })
@@ -3007,6 +3018,14 @@ fn write_query_entry_dyn(sep: Option<u8>, key: &[u8], value: Option<&[u8]>, out:
 #[inline(always)]
 fn write_query_entry<S: ByteSink + ?Sized>(sep: Option<u8>, key: &[u8], value: Option<&[u8]>, out: &mut S) -> Result<usize, UriBuildError> {
     write_query_entry_dyn(sep, key, value, &mut crate::sink::DynSinkRef(out))
+}
+#[cold]
+#[inline(never)]
+fn encode_query_component_slow_dyn(input: &[u8], first: usize, out: &mut dyn ByteSink) -> Result<usize, UriBuildError> {
+    if out.is_unbounded() {
+        out.reserve(input.len().saturating_add(16));
+    }
+    write_atomic(out, |o| crate::sink::write_percent_encoded_from(input, first, o, is_query_ctl, |b| is_encode_safe(b, EncodeSet::Unreserved), UriBuildError::InvalidControlByte))
 }
 #[doc = "Transactionally percent-encodes a single URI query key or value into `out` using RFC 3986 `unreserved` bytes verbatim and uppercase `%XX` for all other non-control bytes.\n\nRejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) with [`UriBuildError::InvalidControlByte`] to prevent request-line or header injection."]
 #[inline]
@@ -3016,12 +3035,7 @@ pub fn encode_query_component<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -
             out.try_extend_from_slice(input)?;
             Ok(input.len())
         }
-        Some(first) => {
-            if out.is_unbounded() {
-                out.reserve(input.len().saturating_add(16));
-            }
-            write_atomic(out, |o| crate::sink::write_percent_encoded_from(input, first, &mut crate::sink::DynSinkRef(o), is_query_ctl, |b| is_encode_safe(b, EncodeSet::Unreserved), UriBuildError::InvalidControlByte))
-        }
+        Some(first) => encode_query_component_slow_dyn(input, first, &mut crate::sink::DynSinkRef(out)),
     }
 }
 #[inline(never)]
@@ -3036,42 +3050,7 @@ fn encode_query_pairs_dyn(pairs: &[(&[u8], &[u8])], out: &mut dyn ByteSink) -> R
     write_atomic(out, |o| {
         let (mut buf, mut pos) = ([0u8; 128], 0usize);
         for (idx, &(k, v)) in pairs.iter().enumerate() {
-            let k_bad = find_first_encode_unsafe(k, EncodeSet::Unreserved);
-            let v_bad = find_first_encode_unsafe(v, EncodeSet::Unreserved);
-            let pair_len = usize::from(idx > 0) + k.len() + 1 + v.len();
-            if k_bad.is_none() && v_bad.is_none() && pair_len <= buf.len() {
-                if pos + pair_len > buf.len() {
-                    o.try_extend_from_slice(&buf[..pos])?;
-                    pos = 0;
-                }
-                if idx > 0 {
-                    buf[pos] = b'&';
-                    pos += 1;
-                }
-                buf[pos..pos + k.len()].copy_from_slice(k);
-                pos += k.len();
-                buf[pos] = b'=';
-                pos += 1;
-                buf[pos..pos + v.len()].copy_from_slice(v);
-                pos += v.len();
-            } else {
-                if pos > 0 {
-                    o.try_extend_from_slice(&buf[..pos])?;
-                    pos = 0;
-                }
-                if idx > 0 {
-                    o.try_push(b'&')?;
-                }
-                match k_bad {
-                    None => o.try_extend_from_slice(k)?,
-                    Some(first) => crate::sink::write_percent_encoded_from(k, first, o, is_query_ctl, |b| is_encode_safe(b, EncodeSet::Unreserved), UriBuildError::InvalidControlByte)?,
-                }
-                o.try_push(b'=')?;
-                match v_bad {
-                    None => o.try_extend_from_slice(v)?,
-                    Some(first) => crate::sink::write_percent_encoded_from(v, first, o, is_query_ctl, |b| is_encode_safe(b, EncodeSet::Unreserved), UriBuildError::InvalidControlByte)?,
-                }
-            }
+            stage_or_write_query_entry((idx > 0).then_some(b'&'), k, Some(v), &mut buf, &mut pos, o)?;
         }
         if pos > 0 {
             o.try_extend_from_slice(&buf[..pos])?;
