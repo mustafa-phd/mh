@@ -481,6 +481,14 @@ impl H2Connection {
         }
     }
 
+    #[inline(always)]
+    fn finish_miss_fps_write(&mut self, dyn_fp: Option<u32>, path_fp: Option<u32>) {
+        if let Some(ob) = self.outbound.as_deref_mut() {
+            ob.hpack.commit_miss_fps(dyn_fp, path_fp);
+        }
+        self.mark_ping_strikes_reset();
+    }
+
     #[cold]
     #[inline(never)]
     fn write_varied_outbound_vec(&mut self, (stream_id, end_stream, max_f): (u32, bool, u32), (slot, idx): (usize, usize), lv: &[u8], out: &mut dyn ByteSink) -> Result<Option<usize>, H2Error> {
@@ -497,18 +505,9 @@ impl H2Connection {
             Self::write_single_headers_frame(stream_id, end_stream, &mut self.ensure_outbound().buf, out)
         } else {
             write_header_frames(stream_id, end_stream, &self.ensure_outbound().buf[FRAME_HEADER_LEN..], max_f, pad_len, out)
-        };
-        let w = match w {
-            Ok(w) => w,
-            Err(e) => {
-                self.restore_padding_rng(saved_rng);
-                return Err(e);
-            }
-        };
-        if let Some(ob) = self.outbound.as_deref_mut() {
-            ob.hpack.commit_miss_fps(dyn_fp, path_fp);
         }
-        self.mark_ping_strikes_reset();
+        .inspect_err(|_| self.restore_padding_rng(saved_rng))?;
+        self.finish_miss_fps_write(dyn_fp, path_fp);
         Ok(Some(w))
     }
 
@@ -522,16 +521,10 @@ impl H2Connection {
             && plen <= max_f as usize
         {
             let w = self.write_stack_headers_frame(stream_id, end_stream, &mut stack, plen, max_f, out)?;
-            if let Some(ob) = self.outbound.as_deref_mut() {
-                ob.hpack.commit_miss_fps(dyn_fp, path_fp);
-            }
-            self.mark_ping_strikes_reset();
+            self.finish_miss_fps_write(dyn_fp, path_fp);
             return Ok(Some((meta, extra, w)));
         }
-        if let Some(w) = self.write_varied_outbound_vec((stream_id, end_stream, max_f), (slot, idx), val, out)? {
-            return Ok(Some((meta, extra, w)));
-        }
-        Ok(None)
+        Ok(self.write_varied_outbound_vec((stream_id, end_stream, max_f), (slot, idx), val, out)?.map(|w| (meta, extra, w)))
     }
 
     #[inline(never)]
@@ -679,10 +672,8 @@ impl H2Connection {
             }
             if let Some(c) = self.cold.as_deref_mut() {
                 (c.outbound_pending_min, c.outbound_pending_final) = (saved_min, saved_fin);
-                if let Some(r) = saved_rng {
-                    c.padding_rng_state = r;
-                }
             }
+            self.restore_padding_rng(saved_rng);
         }
         res
     }

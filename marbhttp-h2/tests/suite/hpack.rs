@@ -52,6 +52,13 @@ fn assert_scratch_eq(sc: &HeaderBlockScratch, expected: &[(&[u8], &[u8])]) {
     }
 }
 
+fn rt_slice_check(enc: &mut HpackEncoder, dec: &mut HpackDecoder, sc: &mut HeaderBlockScratch, hdrs: &[(&[u8], &[u8])], buf: &mut [u8]) -> usize {
+    let n = enc.encode_into_slice(hdrs, buf).unwrap();
+    dec.decode_into(&buf[..n], sc, 65_536).unwrap();
+    assert_scratch_eq(sc, hdrs);
+    n
+}
+
 fn rt_check(enc: &mut HpackEncoder, dec: &mut HpackDecoder, sc: &mut HeaderBlockScratch, hdrs: &[(&[u8], &[u8])]) -> Vec<u8> {
     let w = rt_decode(enc, dec, sc, hdrs);
     assert_scratch_eq(sc, hdrs);
@@ -1101,11 +1108,9 @@ fn hpack_p1_alternating_8_blocks_lifted_browser_caps_and_outbound_headermap() {
 }
 
 fn send_resp_head_feed(srv: &mut H2Connection, cli: &mut H2Connection, sid: u32, head: &ResponseHead) -> (u16, usize) {
-    let mut wire = Vec::new();
-    srv.send_response_head(sid, head, true, &mut wire).unwrap();
-    let (H2Event::Response { stream_id, head, end_stream: true }, _) = cli.feed_frame(&wire).unwrap() else { panic!("expected Response") };
-    assert_eq!(stream_id, sid);
-    (head.status, head.header_count)
+    let (stream_id, rh, es) = super::common::send_resp_head_feed(srv, cli, sid, head, true);
+    assert_eq!((stream_id, es), (sid, true));
+    (rh.status, rh.header_count)
 }
 
 #[test]
@@ -1646,72 +1651,50 @@ fn hpack_flat_arena_compaction_wraparound_eviction_and_reset_hygiene() {
 
 #[test]
 fn hpack_tx_name_bit_seeds_lazy_encoder_and_rolls_back_cleanly() {
-    let mut enc = HpackEncoder::new(4096);
-    let mut dec = HpackDecoder::new(4096);
-    let mut sc = HeaderBlockScratch::new();
+    let (mut enc, mut dec, mut sc) = enc_dec_sc(4096);
     let hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"tx-seed.example"), (b":path", b"/tx"), (b"x-custom-dup", b"first-value"), (b"x-custom-dup", b"second-value")];
 
     // Overflow on a tiny slice must roll back dynamic table cleanly without panicking or corrupting state.
-    let mut tiny = [0u8; 8];
-    assert!(enc.encode_into_slice(hdrs, &mut tiny).is_none());
-    assert!(enc.dynamic_table().is_empty());
+    assert!(enc.encode_into_slice(hdrs, &mut [0u8; 8]).is_none() && enc.dynamic_table().is_empty());
 
     // Now encode into a sufficient slice; lazy seed must be initialized before TxPendingLog.
     let mut buf = [0u8; 256];
-    let n = enc.encode_into_slice(hdrs, &mut buf).unwrap();
-    dec.decode_into(&buf[..n], &mut sc, 65_536).unwrap();
-    assert_scratch_eq(&sc, hdrs);
+    let n = rt_slice_check(&mut enc, &mut dec, &mut sc, hdrs, &mut buf);
     assert!(!enc.dynamic_table().is_empty());
 
     // Second transactional encode reuses dynamic entries and round-trips identically.
-    let n2 = enc.encode_into_slice(hdrs, &mut buf).unwrap();
-    assert!(n2 < n);
-    dec.decode_into(&buf[..n2], &mut sc, 65_536).unwrap();
-    assert_scratch_eq(&sc, hdrs);
+    assert!(rt_slice_check(&mut enc, &mut dec, &mut sc, hdrs, &mut buf) < n);
 }
 
 #[test]
 fn hpack_encode_into_slice_empty_dynamic_table_does_not_poison_cache() {
-    let mut enc = HpackEncoder::new(0);
-    let mut dec = HpackDecoder::new(4096);
-    let mut sc = HeaderBlockScratch::new();
-    let hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"empty-dyn.example"), (b":path", b"/cache"), (b"x-tenant", b"alpha")];
+    let (mut enc, mut dec, mut sc) = (HpackEncoder::new(0), HpackDecoder::new(4096), HeaderBlockScratch::new());
+    let hdrs = get5(b"empty-dyn.example", b"/cache", b"x-tenant", b"alpha");
     let mut buf = [0u8; 256];
     for _ in 0..4 {
-        let n = enc.encode_into_slice(hdrs, &mut buf).unwrap();
+        rt_slice_check(&mut enc, &mut dec, &mut sc, &hdrs, &mut buf);
         assert!(enc.dynamic_table().is_empty());
-        dec.decode_into(&buf[..n], &mut sc, 65_536).unwrap();
-        assert_scratch_eq(&sc, hdrs);
     }
 
     // Enabling dynamic table afterward must transition cleanly to dynamic indexing once DTSU is emitted.
     enc.set_max_table_size(4096);
-    assert!(enc.encode_into_slice(hdrs, &mut buf).is_none());
-    let mut wire = Vec::new();
-    enc.encode_into(hdrs, &mut wire);
-    dec.decode_into(&wire, &mut sc, 65_536).unwrap();
-    assert_scratch_eq(&sc, hdrs);
-    let n2 = enc.encode_into_slice(hdrs, &mut buf).unwrap();
-    assert!(n2 < wire.len());
-    dec.decode_into(&buf[..n2], &mut sc, 65_536).unwrap();
-    assert_scratch_eq(&sc, hdrs);
+    assert!(enc.encode_into_slice(&hdrs, &mut buf).is_none());
+    let wire = rt_check(&mut enc, &mut dec, &mut sc, &hdrs);
+    assert!(rt_slice_check(&mut enc, &mut dec, &mut sc, &hdrs, &mut buf) < wire.len());
 }
 
 #[test]
 fn hpack_dynamic_priority_header_across_evictions_and_resizes() {
     let mut enc = HpackEncoder::new(512);
     let mut srv = H2Connection::new(H2Config::new().with_require_preface(false).with_header_table_size(512));
-    let prio_hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"prio.example"), (b":path", b"/p"), (b"priority", b"u=1, i")];
+    let prio_hdrs = get5(b"prio.example", b"/p", b"priority", b"u=1, i");
     let expected_prio = StreamPriority { urgency: 1, incremental: true };
 
     let mut sid = 1u32;
     let feed_hdrs = |enc: &mut HpackEncoder, srv: &mut H2Connection, sid: &mut u32, hdrs: &[(&[u8], &[u8])]| -> StreamPriority {
         let mut blk = Vec::new();
         enc.encode_into(hdrs, &mut blk);
-        let mut frame = Vec::new();
-        marbhttp_h2::encode_frame(&marbhttp_h2::Frame::Headers { stream_id: *sid, end_stream: false, end_headers: true, priority: None, header_block: &blk, pad_len: 0 }, &mut frame).unwrap();
-        let (ev, _) = srv.feed_frame(&frame).unwrap();
-        assert!(matches!(ev, H2Event::RequestHeaders { .. }));
+        assert_eq!(feed_req(srv, &hdr_f(*sid, false, true, &blk)).0, *sid);
         let p = srv.stream_priority(*sid);
         *sid += 2;
         p
@@ -1719,7 +1702,7 @@ fn hpack_dynamic_priority_header_across_evictions_and_resizes() {
 
     // Insert priority into dynamic table, then hit it via dynamic index.
     for _ in 0..3 {
-        assert_eq!(feed_hdrs(&mut enc, &mut srv, &mut sid, prio_hdrs), expected_prio);
+        assert_eq!(feed_hdrs(&mut enc, &mut srv, &mut sid, &prio_hdrs), expected_prio);
     }
 
     // Evict everything via large custom headers.
@@ -1729,74 +1712,52 @@ fn hpack_dynamic_priority_header_across_evictions_and_resizes() {
 
     // Shrink dynamic table via DTSU, re-insert priority, and re-hit via dynamic index.
     enc.set_max_table_size(128);
-    assert_eq!(feed_hdrs(&mut enc, &mut srv, &mut sid, prio_hdrs), expected_prio);
-    assert_eq!(feed_hdrs(&mut enc, &mut srv, &mut sid, prio_hdrs), expected_prio);
+    assert_eq!(feed_hdrs(&mut enc, &mut srv, &mut sid, &prio_hdrs), expected_prio);
+    assert_eq!(feed_hdrs(&mut enc, &mut srv, &mut sid, &prio_hdrs), expected_prio);
 }
 
 #[test]
 fn hpack_wire_tail4_varied_blocks_and_inline_overflow_spill() {
-    let mut enc = HpackEncoder::new(0);
+    let (mut enc, mut dec, mut sc) = (HpackEncoder::new(0), HpackDecoder::new(4096), HeaderBlockScratch::new());
     enc.set_use_huffman(false);
-    let mut dec = HpackDecoder::new(4096);
-    let mut sc = HeaderBlockScratch::new();
 
     // Same length and identical last byte ('Z'), differing only in the 3rd-to-last byte -> exercises wire_tail4.
-    let base_hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"tail4.example"), (b":path", b"/t"), (b"x-id", b"req-AAA-Z")];
-    let alt_hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"tail4.example"), (b":path", b"/t"), (b"x-id", b"req-BBB-Z")];
+    let base_hdrs = get5(b"tail4.example", b"/t", b"x-id", b"req-AAA-Z");
+    let alt_hdrs = get5(b"tail4.example", b"/t", b"x-id", b"req-BBB-Z");
     let (mut w_base, mut w_alt) = (Vec::new(), Vec::new());
-    enc.encode_into(base_hdrs, &mut w_base);
-    enc.encode_into(alt_hdrs, &mut w_alt);
-    assert_eq!(w_base.len(), w_alt.len());
-    assert_eq!(w_base.last(), w_alt.last());
-    for _ in 0..3 {
-        dec.decode_into(&w_base, &mut sc, 65_536).unwrap();
-        assert_scratch_eq(&sc, base_hdrs);
+    enc.encode_into(&base_hdrs, &mut w_base);
+    enc.encode_into(&alt_hdrs, &mut w_alt);
+    assert_eq!((w_base.len(), w_base.last()), (w_alt.len(), w_alt.last()));
+    for (w, h, reps) in [(&w_base, &base_hdrs[..], 3), (&w_alt, &alt_hdrs[..], 1)] {
+        for _ in 0..reps {
+            dec.decode_into(w, &mut sc, 65_536).unwrap();
+            assert_scratch_eq(&sc, h);
+        }
     }
-    dec.decode_into(&w_alt, &mut sc, 65_536).unwrap();
-    assert_scratch_eq(&sc, alt_hdrs);
 
     // Varied middle header whose expanded value pushes total decoded bytes across the 512B inline slab boundary.
-    let pad = "p".repeat(420);
+    let (pad, big_mid_val) = ("p".repeat(420), "m".repeat(120));
     let small_mid: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"spill.example"), (b":path", b"/s"), (b"x-mid", b"short"), (b"x-pad", pad.as_bytes())];
-    let big_mid_val = "m".repeat(120);
     let big_mid: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"spill.example"), (b":path", b"/s"), (b"x-mid", big_mid_val.as_bytes()), (b"x-pad", pad.as_bytes())];
-    let (mut w_small, mut w_big) = (Vec::new(), Vec::new());
-    enc.encode_into(small_mid, &mut w_small);
-    enc.encode_into(big_mid, &mut w_big);
     for _ in 0..3 {
-        dec.decode_into(&w_small, &mut sc, 65_536).unwrap();
-        assert_scratch_eq(&sc, small_mid);
+        rt_check(&mut enc, &mut dec, &mut sc, small_mid);
     }
-    dec.decode_into(&w_big, &mut sc, 65_536).unwrap();
-    assert_scratch_eq(&sc, big_mid);
+    rt_check(&mut enc, &mut dec, &mut sc, big_mid);
 }
 
 #[test]
 fn hpack_scaled_64_slot_multiplexed_decode_and_encode() {
     for table_size in [0usize, 4096usize] {
         let (mut enc, mut dec, mut sc) = enc_dec_sc(table_size);
-        let shapes: Vec<Vec<(Vec<u8>, Vec<u8>)>> = (0..40usize)
-            .map(|i| {
-                vec![
-                    (b":method".to_vec(), b"GET".to_vec()),
-                    (b":scheme".to_vec(), b"https".to_vec()),
-                    (b":authority".to_vec(), format!("svc-{i:02}.example.com").into_bytes()),
-                    (b":path".to_vec(), format!("/api/v1/endpoint/{i:02}").into_bytes()),
-                    (b"x-tenant".to_vec(), format!("tenant-{i:02}").into_bytes()),
-                    (b"x-request-id".to_vec(), format!("req-{i:02}-base").into_bytes()),
-                ]
-            })
+        let shapes: Vec<Vec<(String, String)>> = (0..40usize)
+            .map(|i| owned_req("GET", &format!("svc-{i:02}.example.com"), &format!("/api/v1/endpoint/{i:02}"), [("x-tenant".into(), format!("tenant-{i:02}")), ("x-request-id".into(), format!("req-{i:02}-base"))]))
             .collect();
         // Warm all 40 shapes (well above the old 8-slot limit) across 3 passes.
         let mut wires = Vec::with_capacity(shapes.len());
         for pass in 0..3 {
             wires.clear();
             for shape in &shapes {
-                let pairs: Vec<(&[u8], &[u8])> = shape.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
-                let mut wire = Vec::new();
-                enc.encode_into(&pairs, &mut wire);
-                dec.decode_into(&wire, &mut sc, 65_536).unwrap();
-                assert_scratch_eq(&sc, &pairs);
+                let wire = rt_check(&mut enc, &mut dec, &mut sc, &as_pairs(shape));
                 if pass == 2 {
                     wires.push(wire);
                 }
@@ -1804,19 +1765,14 @@ fn hpack_scaled_64_slot_multiplexed_decode_and_encode() {
         }
         // Re-decode all 40 cached wire blocks in reverse order (non-MRU O(1) lookups).
         for (shape, wire) in shapes.iter().zip(&wires).rev() {
-            let pairs: Vec<(&[u8], &[u8])> = shape.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
             dec.decode_into(wire, &mut sc, 65_536).unwrap();
-            assert_scratch_eq(&sc, &pairs);
+            assert_scratch_eq(&sc, &as_pairs(shape));
         }
         // Varied tail values across all 40 multiplexed shapes.
         for (i, shape) in shapes.iter().enumerate() {
             let mut varied = shape.clone();
-            varied[5].1 = format!("req-{i:02}-varied-999").into_bytes();
-            let pairs: Vec<(&[u8], &[u8])> = varied.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
-            let mut wire = Vec::new();
-            enc.encode_into(&pairs, &mut wire);
-            dec.decode_into(&wire, &mut sc, 65_536).unwrap();
-            assert_scratch_eq(&sc, &pairs);
+            varied[5].1 = format!("req-{i:02}-varied-999");
+            rt_check(&mut enc, &mut dec, &mut sc, &as_pairs(&varied));
         }
     }
 }
@@ -1826,45 +1782,29 @@ fn hpack_17_to_64_headers_inline_and_cache_fast_paths() {
     for &count in &[17usize, 24, 33, 48, 64] {
         for &table_size in &[0usize, 4096] {
             let (mut enc, mut dec, mut sc) = enc_dec_sc(table_size);
-            let mut owned: Vec<(Vec<u8>, Vec<u8>)> =
-                vec![(b":method".to_vec(), b"POST".to_vec()), (b":scheme".to_vec(), b"https".to_vec()), (b":authority".to_vec(), b"wide.example.com".to_vec()), (b":path".to_vec(), b"/v2/wide".to_vec())];
-            for i in 4..count {
-                owned.push((format!("x-h-{i:02}").into_bytes(), format!("val-{i:02}").into_bytes()));
-            }
-            let pairs: Vec<(&[u8], &[u8])> = owned.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
+            let owned = owned_req("POST", "wide.example.com", "/v2/wide", (4..count).map(|i| (format!("x-h-{i:02}"), format!("val-{i:02}"))));
+            let pairs = as_pairs(&owned);
             // Run 4 rounds to trigger cache admission, replay, and steady-state cache hits.
             for _ in 0..4 {
-                let mut wire = Vec::new();
-                enc.encode_into(&pairs, &mut wire);
-                dec.decode_into(&wire, &mut sc, 131_072).unwrap();
-                assert_scratch_eq(&sc, &pairs);
+                rt_check(&mut enc, &mut dec, &mut sc, &pairs);
             }
             // Varied middle and tail values on wide blocks.
             let mut varied_tail = owned.clone();
-            varied_tail[count - 1].1 = b"varied-tail-value".to_vec();
-            let vtail_pairs: Vec<(&[u8], &[u8])> = varied_tail.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
-            let mut wire = Vec::new();
-            enc.encode_into(&vtail_pairs, &mut wire);
-            dec.decode_into(&wire, &mut sc, 131_072).unwrap();
-            assert_scratch_eq(&sc, &vtail_pairs);
+            varied_tail[count - 1].1 = "varied-tail-value".into();
+            rt_check(&mut enc, &mut dec, &mut sc, &as_pairs(&varied_tail));
         }
     }
 
     // Verify 64-bit never_indexed_mask tracks never-indexed headers at indices >= 32 (up to 63).
     let (mut enc, mut dec, mut sc) = enc_dec_sc(4096);
-    let owned: Vec<(Vec<u8>, Vec<u8>, IndexingMode)> = (0..64usize)
-        .map(|i| {
-            let mode = if i == 0 || i == 17 || i == 32 || i == 47 || i == 63 { IndexingMode::NeverIndexed } else { IndexingMode::Indexed };
-            (format!("x-ni-{i:02}").into_bytes(), format!("secret-{i:02}").into_bytes(), mode)
-        })
-        .collect();
-    let modes: Vec<(&[u8], &[u8], IndexingMode)> = owned.iter().map(|(k, v, m)| (k.as_slice(), v.as_slice(), *m)).collect();
+    let owned: Vec<(String, String, IndexingMode)> =
+        (0..64usize).map(|i| (format!("x-ni-{i:02}"), format!("secret-{i:02}"), if matches!(i, 0 | 17 | 32 | 47 | 63) { IndexingMode::NeverIndexed } else { IndexingMode::Indexed })).collect();
+    let modes = as_mode_pairs(&owned);
     for _ in 0..4 {
         assert!(!rt_modes(&mut enc, &mut dec, &mut sc, &modes).is_empty());
         assert_eq!(sc.len(), 64);
         for (i, (k, v, m)) in owned.iter().enumerate() {
-            assert_eq!(sc.get(i), Some((k.as_slice(), v.as_slice())));
-            assert_eq!(sc.is_never_indexed(i), *m == IndexingMode::NeverIndexed, "idx {i}");
+            assert_eq!((sc.get(i), sc.is_never_indexed(i)), (Some((k.as_bytes(), v.as_bytes())), *m == IndexingMode::NeverIndexed), "idx {i}");
         }
     }
 }
@@ -1874,12 +1814,12 @@ fn hpack_varied_sensitive_mixed_case_headermap_and_modes() {
     let (mut enc, mut dec, mut sc) = enc_dec_sc(4096);
     let make_hm = |tok: &[u8], trace: &[u8]| hm_from(&[(b"accept", b"application/json", false), (b"X-Trace-Id", trace, false), (b"authorization", tok, true), (b"X-Custom-Secret", tok, true)]);
     let rt_hm = |enc: &mut HpackEncoder, dec: &mut HpackDecoder, sc: &mut HeaderBlockScratch, hm: &HeaderMap, use_sink: bool| {
-        let mut wire = Vec::new();
         if use_sink {
             let mut buf = [0u8; 512];
             let n = enc.encode_header_map_into_sink(hm, &mut SliceSink::new(&mut buf)).unwrap();
             dec.decode_into(&buf[..n], sc, 65_536).unwrap();
         } else {
+            let mut wire = Vec::new();
             enc.encode_header_map(hm, &mut wire);
             dec.decode_into(&wire, sc, 65_536).unwrap();
         }
@@ -1911,14 +1851,8 @@ fn hpack_varied_sensitive_mixed_case_headermap_and_modes() {
 
     let (mut enc, mut dec, mut sc) = enc_dec_sc(4096);
     fn mk_modes(k: &[u8]) -> [(&[u8], &[u8], IndexingMode); 6] {
-        [
-            (b":method", b"GET", IndexingMode::Indexed),
-            (b":scheme", b"https", IndexingMode::Indexed),
-            (b":authority", b"modes.example", IndexingMode::Indexed),
-            (b":path", b"/m", IndexingMode::Indexed),
-            (b"x-api-key", k, IndexingMode::NeverIndexed),
-            (b"x-nonce", b"nonce-0", IndexingMode::WithoutIndexing),
-        ]
+        use IndexingMode::*;
+        [(b":method", b"GET", Indexed), (b":scheme", b"https", Indexed), (b":authority", b"modes.example", Indexed), (b":path", b"/m", Indexed), (b"x-api-key", k, NeverIndexed), (b"x-nonce", b"nonce-0", WithoutIndexing)]
     }
     for _ in 0..3 {
         assert!(!rt_modes(&mut enc, &mut dec, &mut sc, &mk_modes(b"key-0")).is_empty());
@@ -1947,29 +1881,19 @@ fn hpack_varied_sensitive_mixed_case_headermap_and_modes() {
         let tok = format!("Bearer conn-secret-{i}");
         assert_eq!(send_req_head_feed(&mut cli, &mut srv, &make_req(tok.as_bytes()), b"sec.example").1.header_count, 6);
     }
+    fn mk_sec<'a>(path: &'a [u8], name: &'a [u8], val: &'a [u8]) -> [(&'a [u8], &'a [u8], IndexingMode); 5] {
+        use IndexingMode::*;
+        [(b":method", b"GET", Indexed), (b":scheme", b"https", Indexed), (b":authority", b"sec.example", Indexed), (b":path", path, Indexed), (name, val, NeverIndexed)]
+    }
     for i in 0..5 {
         let key = format!("mode-secret-{i}");
-        let hdrs = [
-            (b":method".as_slice(), b"GET".as_slice(), IndexingMode::Indexed),
-            (b":scheme", b"https", IndexingMode::Indexed),
-            (b":authority", b"sec.example", IndexingMode::Indexed),
-            (b":path", b"/modes", IndexingMode::Indexed),
-            (b"x-secret", key.as_bytes(), IndexingMode::NeverIndexed),
-        ];
         let mut wire = Vec::new();
-        let sid = cli.send_request_with_modes(&hdrs, true, &mut wire).unwrap();
+        let sid = cli.send_request_with_modes(&mk_sec(b"/modes", b"x-secret", key.as_bytes()), true, &mut wire).unwrap();
         let (stream_id, head, end_stream) = feed_req(&mut srv, &wire);
         assert_eq!((stream_id, head.header_count, end_stream), (sid, 5, true));
     }
     let mut bad_wire = Vec::new();
-    let bad_modes = [
-        (b":method".as_slice(), b"GET".as_slice(), IndexingMode::Indexed),
-        (b":scheme", b"https", IndexingMode::Indexed),
-        (b":authority", b"sec.example", IndexingMode::Indexed),
-        (b":path", b"/bad", IndexingMode::Indexed),
-        (b"X-Upper-Bad", b"v", IndexingMode::NeverIndexed),
-    ];
-    assert_eq!((cli.send_request_with_modes(&bad_modes, true, &mut bad_wire), bad_wire.is_empty()), (Err(H2Error::InvalidHeaderName), true));
+    assert_eq!((cli.send_request_with_modes(&mk_sec(b"/bad", b"X-Upper-Bad", b"v"), true, &mut bad_wire), bad_wire.is_empty()), (Err(H2Error::InvalidHeaderName), true));
 }
 
 #[test]
@@ -1989,20 +1913,17 @@ fn hpack_large_varied_outbound_block_vec_fallback() {
 
 #[test]
 fn hpack_cache_init_small_stack_thread() {
-    let handle = std::thread::Builder::new()
+    std::thread::Builder::new()
         .stack_size(64 * 1024)
         .spawn(|| {
             let (mut enc, mut dec, mut sc) = enc_dec_sc(4096);
-            let hdrs = STD_POST_HDRS;
             for _ in 0..4 {
-                let mut wire = Vec::new();
-                enc.encode_into(hdrs, &mut wire);
-                dec.decode_into(&wire, &mut sc, 65_536).unwrap();
-                assert_scratch_eq(&sc, hdrs);
+                rt_check(&mut enc, &mut dec, &mut sc, STD_POST_HDRS);
             }
         })
+        .unwrap()
+        .join()
         .unwrap();
-    handle.join().unwrap();
 }
 
 #[test]
@@ -2093,36 +2014,34 @@ fn compact_hpack_cache_ceiling_and_shared_fast_req_parity() {
 
 #[test]
 fn populate_header_map_prevalidated_fast_path_and_strict_rejection() {
+    use IndexingMode::*;
     // 1. All-prevalidated HPACK block (fast bulk path) into empty and pre-populated HeaderMap
     let (mut enc, mut dec, mut sc) = enc_dec_sc(4096);
-    let mut blk = Vec::new();
-    enc.encode_headers_with_modes(
+    rt_modes(
+        &mut enc,
+        &mut dec,
+        &mut sc,
         &[
-            (b":method", b"GET", IndexingMode::Indexed),
-            (b":scheme", b"https", IndexingMode::Indexed),
-            (b":authority", b"map.example", IndexingMode::Indexed),
-            (b":path", b"/items", IndexingMode::Indexed),
-            (b"accept", b"application/json", IndexingMode::Indexed),
-            (b"authorization", b"Bearer secret-tok", IndexingMode::NeverIndexed),
-            (b"x-custom", b"hello-world", IndexingMode::WithoutIndexing),
-            (b"x-secret", b"top-secret", IndexingMode::NeverIndexed),
+            (b":method", b"GET", Indexed),
+            (b":scheme", b"https", Indexed),
+            (b":authority", b"map.example", Indexed),
+            (b":path", b"/items", Indexed),
+            (b"accept", b"application/json", Indexed),
+            (b"authorization", b"Bearer secret-tok", NeverIndexed),
+            (b"x-custom", b"hello-world", WithoutIndexing),
+            (b"x-secret", b"top-secret", NeverIndexed),
         ],
-        &mut blk,
     );
-    dec.decode_into(&blk, &mut sc, 65_536).unwrap();
 
     for map in [sc.to_header_map().unwrap(), sc.to_header_map_with_seed(0x1234_5678_9ABC_DEF0).unwrap()] {
-        assert_eq!(map.len(), 4);
-        assert_eq!(map.get(b"accept"), Some(b"application/json".as_slice()));
-        assert_eq!(map.get(b"authorization"), Some(b"Bearer secret-tok".as_slice()));
-        assert_eq!(map.get(b"x-custom"), Some(b"hello-world".as_slice()));
-        assert_eq!(map.get(b"x-secret"), Some(b"top-secret".as_slice()));
-        assert!(map.is_sensitive(b"authorization") && map.is_sensitive(b"x-secret"));
-        assert!(!map.is_sensitive(b"accept") && !map.is_sensitive(b"x-custom"));
+        assert_eq!(
+            (map.len(), map.get(b"accept"), map.get(b"authorization"), map.get(b"x-custom"), map.get(b"x-secret")),
+            (4, Some(b"application/json".as_slice()), Some(b"Bearer secret-tok".as_slice()), Some(b"hello-world".as_slice()), Some(b"top-secret".as_slice()))
+        );
+        assert!(map.is_sensitive(b"authorization") && map.is_sensitive(b"x-secret") && !map.is_sensitive(b"accept") && !map.is_sensitive(b"x-custom"));
     }
 
-    let mut existing = HeaderMap::new();
-    existing.append(b"x-pre", b"keep").unwrap();
+    let mut existing = hm_from(&[(b"x-pre", b"keep", false)]);
     sc.populate_header_map(&mut existing).unwrap();
     assert_eq!((existing.len(), existing.get(b"x-pre"), existing.get(b"x-custom"), existing.is_sensitive(b"x-secret")), (5, Some(b"keep".as_slice()), Some(b"hello-world".as_slice()), true));
 
@@ -2132,20 +2051,17 @@ fn populate_header_map_prevalidated_fast_path_and_strict_rejection() {
     let m_static = sc_static.to_header_map().unwrap();
     assert_eq!((m_static.len(), m_static.get(b"accept-encoding")), (1, Some(b"gzip, deflate".as_slice())));
 
-    let mut sc_pseudo = HeaderBlockScratch::new();
-    dec.decode_into(&[0x82, 0x84], &mut sc_pseudo, 65_536).unwrap();
-    assert!(sc_pseudo.to_header_map().unwrap().is_empty());
+    dec.decode_into(&[0x82, 0x84], &mut sc_static, 65_536).unwrap();
+    assert!(sc_static.to_header_map().unwrap().is_empty());
 
     // 3. Mixed provenance fallback (pre-validated + push_raw underscore/uppercase/HTAB) and >64 headers
     sc.push_raw(b"X_Mixed_Hdr", b"a\tb").unwrap();
     let m_mixed = sc.to_header_map().unwrap();
     assert_eq!((m_mixed.len(), m_mixed.get(b"x_mixed_hdr"), m_mixed.is_sensitive(b"x-secret")), (5, Some(b"a\tb".as_slice()), true));
 
-    let mut sc_many = HeaderBlockScratch::new();
     let many_owned: Vec<(String, String)> = (0..70usize).map(|i| (format!("x-h-{i:02}"), format!("v-{i:02}"))).collect();
-    let many_pairs: Vec<(&[u8], &[u8])> = many_owned.iter().map(|(k, v)| (k.as_bytes(), v.as_bytes())).collect();
-    rt_decode(&mut enc, &mut dec, &mut sc_many, &many_pairs);
-    let m_many = sc_many.to_header_map().unwrap();
+    rt_decode(&mut enc, &mut dec, &mut sc_static, &as_pairs(&many_owned));
+    let m_many = sc_static.to_header_map().unwrap();
     assert_eq!((m_many.len(), m_many.get(b"x-h-00"), m_many.get(b"x-h-69")), (70, Some(b"v-00".as_slice()), Some(b"v-69".as_slice())));
 
     // 4. Strict rejection of invalid headers via push_raw and raw HPACK wire literals

@@ -1211,26 +1211,17 @@ fn seeded_hpack_and_connection_request_response_head_roundtrip() {
 
     let (mut srv, mut cli) = (H2Connection::with_seed(H2Config::new(), 0x1111_2222_3333_4444), H2Connection::new_client_with_seed(H2Config::new(), 0x5555_6666_7777_8888));
     let req_head = RequestHead::new(b"POST", b"/submit").unwrap().header(KnownHeader::Host, b"api.seed.test").unwrap().header(b"x-trace-id".as_slice(), b"trace-42").unwrap();
-    let mut wire = Vec::new();
-    let sid = cli.send_request_head(&req_head, b"https", None, true, &mut wire).unwrap();
-    let H2Event::RequestHeaders { stream_id, head, end_stream: true } = srv.feed_frame(&wire).unwrap().0 else { panic!("expected RequestHeaders") };
-    assert_eq!(
-        (stream_id, head.method(srv.header_scratch()), head.authority(srv.header_scratch()), head.path(srv.header_scratch())),
-        (sid, b"POST".as_slice(), Some(b"api.seed.test".as_slice()), Some(b"/submit".as_slice()))
-    );
+    let (sid, head, _) = send_req_head_feed(&mut cli, &mut srv, &req_head, b"https", None, true);
+    assert_eq!((head.method(srv.header_scratch()), head.authority(srv.header_scratch()), head.path(srv.header_scratch())), (b"POST".as_slice(), Some(b"api.seed.test".as_slice()), Some(b"/submit".as_slice())));
     let mut srv_map = HeaderMap::new();
     srv.header_scratch().populate_header_map(&mut srv_map).unwrap();
     assert_eq!(srv_map.get(b"x-trace-id"), Some(b"trace-42".as_slice()));
 
     let hints = ResponseHead::new(103).unwrap().header(b"link".as_slice(), b"</app.css>; rel=preload").unwrap();
-    wire.clear();
-    srv.send_response_head(sid, &hints, false, &mut wire).unwrap();
-    assert!(matches!(cli.feed_frame(&wire).unwrap().0, H2Event::InformationalResponse { stream_id, head } if stream_id == sid && head.status == 103));
+    assert_eq!(send_info_head_feed(&mut srv, &mut cli, sid, &hints).1.status, 103);
 
     let resp = ResponseHead::new(200).unwrap().header(KnownHeader::ContentType, b"application/json").unwrap();
-    wire.clear();
-    srv.send_response_head(sid, &resp, true, &mut wire).unwrap();
-    assert!(matches!(cli.feed_frame(&wire).unwrap().0, H2Event::Response { stream_id, head, end_stream: true } if stream_id == sid && head.status == 200));
+    assert_eq!(send_resp_head_feed(&mut srv, &mut cli, sid, &resp, true).1.status, 200);
 }
 
 #[test]
@@ -1259,26 +1250,17 @@ fn stream_table_retains_small_burst_overflow_and_lowers_mixed_case_and_spill_hea
     close_streams(&mut srv, &mut cli, &burst_sids);
     assert_eq!((srv.active_stream_count(), cli.active_stream_count(), srv.has_stream_overflow(), cli.has_stream_overflow()), (0, 0, true, true));
 
-    let mut wire = Vec::new();
-
     let mut req = RequestHead::new(b"POST", b"/spill").unwrap().header(b"Host".as_slice(), b"spill.test").unwrap();
     let mut resp = ResponseHead::new(200).unwrap();
     for i in 0..36u8 {
         req = req.header(format!("X-Custom-Header-{i:02}").as_bytes(), format!("value-{i:02}").as_bytes()).unwrap();
         resp = resp.header(format!("X-Resp-Hdr-{i:02}").as_bytes(), format!("rv-{i:02}").as_bytes()).unwrap();
     }
-    wire.clear();
-    let sid = cli.send_request_head(&req, b"https", None, true, &mut wire).unwrap();
-    let H2Event::RequestHeaders { stream_id, head, end_stream: true } = srv.feed_frame(&wire).unwrap().0 else { panic!("expected RequestHeaders") };
-    assert_eq!(
-        (stream_id, head.authority(srv.header_scratch()), head.header_count, srv.header_scratch().get(40)),
-        (sid, Some(b"spill.test".as_slice()), 41, Some((b"x-custom-header-35".as_slice(), b"value-35".as_slice())))
-    );
+    let (sid, head, _) = send_req_head_feed(&mut cli, &mut srv, &req, b"https", None, true);
+    assert_eq!((head.authority(srv.header_scratch()), head.header_count, srv.header_scratch().get(40)), (Some(b"spill.test".as_slice()), 41, Some((b"x-custom-header-35".as_slice(), b"value-35".as_slice()))));
 
-    wire.clear();
-    srv.send_response_head(sid, &resp, true, &mut wire).unwrap();
-    let H2Event::Response { stream_id: rsid, head: rhead, end_stream: true } = cli.feed_frame(&wire).unwrap().0 else { panic!("expected Response") };
-    assert_eq!((rsid, rhead.status, rhead.header_count, cli.header_scratch().get(36)), (sid, 200, 37, Some((b"x-resp-hdr-35".as_slice(), b"rv-35".as_slice()))));
+    let (rsid, rhead, res) = send_resp_head_feed(&mut srv, &mut cli, sid, &resp, true);
+    assert_eq!((rsid, rhead.status, rhead.header_count, res, cli.header_scratch().get(36)), (sid, 200, 37, true, Some((b"x-resp-hdr-35".as_slice(), b"rv-35".as_slice()))));
 
     let p1 = send_req_feed(&mut cli, &mut srv, &get5(b"prio.test", b"/low", b"priority", b"u=5"), true);
     let p2 = send_req_feed(&mut cli, &mut srv, &get5(b"prio.test", b"/high", b"priority", b"u=1, i"), true);

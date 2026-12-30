@@ -1,6 +1,8 @@
 //! Consolidated `h2c` upgrade, `HTTP2-Settings`, and root-target boundary regression tests.
 
-use super::common::{assert_sink_too_small, b64url_no_pad, cli, data_f, enc_headers, encode_settings_b64, hdr_f, pf, post4, root_req, send_req_feed, send_resp_feed, set_ack_f, set_f, srv, upg_err, upg_ok, upg_req};
+use super::common::{
+    assert_sink_too_small, b64url_no_pad, cli, data_f, enc_headers, encode_settings_b64, has_hdr, hdr_f, pf, post4, root_req, send_req_feed, send_resp_feed, set_ack_f, set_f, srv, upg_err, upg_ok, upg_req,
+};
 use marbhttp_h2::{
     decode_base64url_no_pad, decode_http2_settings, encode_base64url_no_pad, encode_base64url_no_pad_into, encode_config_http2_settings, encode_http2_settings, encode_settings, parse_frame, Frame, FrameType, H2Config,
     H2Connection, H2Error, H2Event, H2Role, RequestMethod, Setting, SettingId, SettingsIter, SliceSink, StreamPriority, StreamState, CLIENT_PREFACE,
@@ -583,92 +585,59 @@ fn h2c_connection_te_strips_te_trailers() {
     let stripped_before = b"GET /te-strip2 HTTP/1.1\r\nHost: te.example\r\nTE: trailers\r\nConnection: Upgrade, HTTP2-Settings, te\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\nX-Keep: ok\r\n\r\n";
     let (conn_b, _, consumed_b) = upg_ok(H2Config::new(), stripped_before);
     assert_eq!(consumed_b, stripped_before.len());
-    assert!(conn_b.header_scratch().iter().all(|(k, _)| k != b"te"));
-    assert!(conn_b.header_scratch().iter().any(|(k, v)| k == b"x-keep" && v == b"ok"));
+    assert!(conn_b.header_scratch().iter().all(|(k, _)| k != b"te") && has_hdr(conn_b.header_scratch(), b"x-keep", b"ok"));
 
-    let raw_without_te = b"GET /te HTTP/1.1\r\nHost: te.example\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\nTE: trailers\r\n\r\n";
-    let (conn2, _, _) = upg_ok(H2Config::new(), raw_without_te);
-    assert!(conn2.header_scratch().iter().any(|(k, v)| k == b"te" && v == b"trailers"));
+    let (conn2, _, _) = upg_ok(H2Config::new(), &upg_req("GET", "/te", "te.example", "AAMAAABk", "TE: trailers\r\n"));
+    assert!(has_hdr(conn2.header_scratch(), b"te", b"trailers"));
 }
 
 #[test]
 fn h2c_inline_and_heap_spill_boundaries() {
     // 1. Spill triggered during regular header append (> 512 bytes)
     let big_val = "v".repeat(600);
-    let raw_big = format!("GET /spill-bytes HTTP/1.1\r\nHost: spill.example\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\nX-Big: {big_val}\r\nX-Tail: ok\r\n\r\n");
-    let (mut conn, head, consumed) = upg_ok(H2Config::new(), raw_big.as_bytes());
-    assert_eq!(consumed, raw_big.len());
-    assert_eq!(head.path(conn.header_scratch()), Some(b"/spill-bytes".as_slice()));
-    assert!(conn.header_scratch().iter().any(|(k, v)| k == b"x-big" && v == big_val.as_bytes()));
-    assert!(conn.header_scratch().iter().any(|(k, v)| k == b"x-tail" && v == b"ok"));
+    let raw_big = upg_req("GET", "/spill-bytes", "spill.example", "AAMAAABk", &format!("X-Big: {big_val}\r\nX-Tail: ok\r\n"));
+    let (mut conn, head, consumed) = upg_ok(H2Config::new(), &raw_big);
+    assert_eq!((consumed, head.path(conn.header_scratch())), (raw_big.len(), Some(b"/spill-bytes".as_slice())));
+    assert!(has_hdr(conn.header_scratch(), b"x-big", big_val.as_bytes()) && has_hdr(conn.header_scratch(), b"x-tail", b"ok"));
 
     // 2. Spill triggered specifically during final pseudo-header append (regular headers <= 512B, total > 512B)
     let near_val = "a".repeat(490);
-    let raw_pseudo_spill = format!("GET /pseudo-spill HTTP/1.1\r\nHost: spill.example\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\nX-Near: {near_val}\r\n\r\n");
-    let (head2, consumed2) = conn.from_h2c_upgrade_into(H2Config::new(), raw_pseudo_spill.as_bytes()).unwrap();
-    assert_eq!(consumed2, raw_pseudo_spill.len());
-    assert_eq!(head2.path(conn.header_scratch()), Some(b"/pseudo-spill".as_slice()));
-    assert!(conn.header_scratch().iter().any(|(k, v)| k == b"x-near" && v == near_val.as_bytes()));
+    let raw_pseudo_spill = upg_req("GET", "/pseudo-spill", "spill.example", "AAMAAABk", &format!("X-Near: {near_val}\r\n"));
+    let (head2, consumed2) = conn.from_h2c_upgrade_into(H2Config::new(), &raw_pseudo_spill).unwrap();
+    assert_eq!((consumed2, head2.path(conn.header_scratch())), (raw_pseudo_spill.len(), Some(b"/pseudo-spill".as_slice())));
+    assert!(has_hdr(conn.header_scratch(), b"x-near", near_val.as_bytes()));
 
     // 3. Spill triggered by header count (> 24 total headers including 4 pseudos)
-    let mut raw_many = String::from("GET /many HTTP/1.1\r\nHost: many.example\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n");
-    for i in 0..25 {
-        raw_many.push_str(&format!("X-H-{i:02}: v{i}\r\n"));
-    }
-    raw_many.push_str("\r\n");
-    let (head3, consumed3) = conn.from_h2c_upgrade_into(H2Config::new(), raw_many.as_bytes()).unwrap();
-    assert_eq!(consumed3, raw_many.len());
-    assert_eq!(head3.header_count, 29);
-    assert!(conn.header_scratch().iter().any(|(k, v)| k == b"x-h-24" && v == b"v24"));
+    let many_hdrs: String = (0..25).map(|i| format!("X-H-{i:02}: v{i}\r\n")).collect();
+    let raw_many = upg_req("GET", "/many", "many.example", "AAMAAABk", &many_hdrs);
+    let (head3, consumed3) = conn.from_h2c_upgrade_into(H2Config::new(), &raw_many).unwrap();
+    assert_eq!((consumed3, head3.header_count), (raw_many.len(), 29));
+    assert!(has_hdr(conn.header_scratch(), b"x-h-24", b"v24"));
 
     // 4. Pooled transition back from heap to small inline upgrade
-    let raw_small = b"GET /small HTTP/1.1\r\nHost: small.example\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\nX-S: 1\r\n\r\n";
-    let (head4, consumed4) = conn.from_h2c_upgrade_into(H2Config::new(), raw_small).unwrap();
-    assert_eq!(consumed4, raw_small.len());
-    assert_eq!(head4.header_count, 5);
-    assert_eq!(head4.path(conn.header_scratch()), Some(b"/small".as_slice()));
-    assert!(conn.header_scratch().iter().any(|(k, v)| k == b"x-s" && v == b"1"));
+    let raw_small = upg_req("GET", "/small", "small.example", "AAMAAABk", "X-S: 1\r\n");
+    let (head4, consumed4) = conn.from_h2c_upgrade_into(H2Config::new(), &raw_small).unwrap();
+    assert_eq!((consumed4, head4.header_count, head4.path(conn.header_scratch())), (raw_small.len(), 5, Some(b"/small".as_slice())));
+    assert!(has_hdr(conn.header_scratch(), b"x-s", b"1"));
 }
 
 #[test]
 fn h2c_http2_settings_single_pass_and_streaming_boundaries() {
-    let encode_settings_b64 = |pairs: &[(u16, u32)]| -> String {
-        let mut raw = Vec::with_capacity(pairs.len() * 6);
-        for &(id, val) in pairs {
-            raw.extend_from_slice(&id.to_be_bytes());
-            raw.extend_from_slice(&val.to_be_bytes());
-        }
-        let mut b64 = Vec::new();
-        marbhttp_h2::h2c::encode_base64url_no_pad(&raw, &mut b64);
-        String::from_utf8(b64).unwrap()
-    };
-
-    // Medium (> 48B, <= 384B) single-pass stack buffer path: 12 settings = 72 decoded bytes
-    let mut med_pairs: Vec<(u16, u32)> = (0..11).map(|i| (3u16, 100 + i)).collect();
-    med_pairs.push((3, 250));
-    let med_b64 = encode_settings_b64(&med_pairs);
-    let raw_med = format!("GET /med HTTP/1.1\r\nHost: m.example\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: {med_b64}\r\n\r\n");
-    let (conn_med, _, _) = upg_ok(H2Config::new(), raw_med.as_bytes());
-    assert_eq!(conn_med.remote_max_concurrent_streams(), Some(250));
-
-    // Exact max single-pass boundary: 64 settings = 384 decoded bytes
-    let mut max_pairs: Vec<(u16, u32)> = (0..63).map(|i| (3u16, 10 + i)).collect();
-    max_pairs.push((3, 512));
-    let max_b64 = encode_settings_b64(&max_pairs);
-    let raw_max = format!("GET /max HTTP/1.1\r\nHost: b.example\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: {max_b64}\r\n\r\n");
-    let (conn_max, _, _) = upg_ok(H2Config::new(), raw_max.as_bytes());
-    assert_eq!(conn_max.remote_max_concurrent_streams(), Some(512));
+    // Medium (> 48B, <= 384B) single-pass stack buffer path (12 settings = 72B) and exact max single-pass boundary (64 settings = 384B)
+    for (count, final_val, path) in [(11u32, 250u32, "/med"), (63, 512, "/max")] {
+        let mut pairs: Vec<(u16, u32)> = (0..count).map(|i| (3u16, 10 + i)).collect();
+        pairs.push((3, final_val));
+        let (conn, _, _) = upg_ok(H2Config::new(), &upg_req("GET", path, "b.example", &encode_settings_b64(&pairs), ""));
+        assert_eq!(conn.remote_max_concurrent_streams(), Some(final_val));
+    }
 
     // Oversize (> 384B / > 64 settings) streaming fallback must enforce ControlFrameLimitExceeded
     let over_pairs: Vec<(u16, u32)> = (0..65).map(|i| (3u16, 10 + i)).collect();
-    let over_b64 = encode_settings_b64(&over_pairs);
-    let raw_over = format!("GET /over HTTP/1.1\r\nHost: b.example\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: {over_b64}\r\n\r\n");
-    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), raw_over.as_bytes()).unwrap_err(), H2Error::ControlFrameLimitExceeded);
+    assert_eq!(upg_err(H2Config::new(), &upg_req("GET", "/over", "b.example", &encode_settings_b64(&over_pairs), "")), H2Error::ControlFrameLimitExceeded);
 
     // Invalid base64url -> InvalidH2cUpgrade; non-multiple-of-6 decoded payload -> FrameSizeError
     for (bad, expected) in [("A", H2Error::InvalidH2cUpgrade), ("!!!!!!!!", H2Error::InvalidH2cUpgrade), ("AAAA", H2Error::FrameSizeError)] {
-        let raw_bad = format!("GET /bad HTTP/1.1\r\nHost: b.example\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: {bad}\r\n\r\n");
-        assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), raw_bad.as_bytes()).unwrap_err(), expected);
+        assert_eq!(upg_err(H2Config::new(), &upg_req("GET", "/bad", "b.example", bad, "")), expected);
     }
 }
 
@@ -677,37 +646,37 @@ fn h2c_shared_line_and_value_scanning_edge_cases() {
     let base_hdrs = "Host: scan.example\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n";
 
     // Request-line CRLF edge cases: bare LF, bare CR, trailing CR at EOF, truncated max_head
-    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), b"GET / HTTP/1.1\nHost: scan.example\r\n\r\n").unwrap_err(), H2Error::HeaderSecurity(SecureError::BareLineEnding));
-    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), b"GET / HTTP/1.1\rHost: scan.example\r\n\r\n").unwrap_err(), H2Error::HeaderSecurity(SecureError::BareLineEnding));
-    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), b"GET / HTTP/1.1\r").unwrap_err(), H2Error::Incomplete);
+    for (raw, err) in [
+        (b"GET / HTTP/1.1\nHost: scan.example\r\n\r\n".as_slice(), H2Error::HeaderSecurity(SecureError::BareLineEnding)),
+        (b"GET / HTTP/1.1\rHost: scan.example\r\n\r\n", H2Error::HeaderSecurity(SecureError::BareLineEnding)),
+        (b"GET / HTTP/1.1\r", H2Error::Incomplete),
+    ] {
+        assert_eq!(upg_err(H2Config::new(), raw), err);
+    }
     let mut tiny_sec = SecureConfig::new();
     tiny_sec.max_head = 12;
-    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new().with_header_security(tiny_sec), b"GET /long-path HTTP/1.1\r\nHost: scan.example\r\n\r\n").unwrap_err(), H2Error::HeaderSecurity(SecureError::TooLarge));
+    assert_eq!(upg_err(cfg_sec(tiny_sec), b"GET /long-path HTTP/1.1\r\nHost: scan.example\r\n\r\n"), H2Error::HeaderSecurity(SecureError::TooLarge));
 
     // Header value OWS trimming, internal HTAB, and >8-byte SWAR chunks
-    let raw_ows = format!("GET /ows HTTP/1.1\r\n{base_hdrs}X-Trim: \t  alpha\tbeta-0123456789abcdef  \t \r\nX-Empty:\t  \r\n\r\n");
-    let (conn, _, consumed) = upg_ok(H2Config::new(), raw_ows.as_bytes());
+    let raw_ows = upg_req("GET", "/ows", "scan.example", "AAMAAABk", "X-Trim: \t  alpha\tbeta-0123456789abcdef  \t \r\nX-Empty:\t  \r\n");
+    let (conn, _, consumed) = upg_ok(H2Config::new(), &raw_ows);
     assert_eq!(consumed, raw_ows.len());
-    assert_eq!(conn.header_scratch().iter().find(|(k, _)| *k == b"x-trim"), Some((b"x-trim".as_slice(), b"alpha\tbeta-0123456789abcdef".as_slice())));
-    assert_eq!(conn.header_scratch().iter().find(|(k, _)| *k == b"x-empty"), Some((b"x-empty".as_slice(), b"".as_slice())));
+    assert!(has_hdr(conn.header_scratch(), b"x-trim", b"alpha\tbeta-0123456789abcdef") && has_hdr(conn.header_scratch(), b"x-empty", b""));
 
     // Bare CR, bare LF, and control bytes in header values across SWAR chunk boundaries
     for bad_tail in ["X-Bad: 0123456789\nX-Next: 1\r\n\r\n", "X-Bad: 0123456789\rX-Next: 1\r\n\r\n", "X-Bad: 01234567\x0089\n\r\n"] {
-        let raw = format!("GET /bad HTTP/1.1\r\n{base_hdrs}{bad_tail}");
-        assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), raw.as_bytes()).unwrap_err(), H2Error::HeaderSecurity(SecureError::BareLineEnding));
+        assert_eq!(upg_err(H2Config::new(), format!("GET /bad HTTP/1.1\r\n{base_hdrs}{bad_tail}").as_bytes()), H2Error::HeaderSecurity(SecureError::BareLineEnding));
     }
     for ctrl in [0x00u8, 0x0bu8, 0x1fu8, 0x7fu8] {
         let mut raw = format!("GET /ctrl HTTP/1.1\r\n{base_hdrs}X-Ctrl: 012345678").into_bytes();
         raw.push(ctrl);
         raw.extend_from_slice(b"tail\r\n\r\n");
-        assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), &raw).unwrap_err(), H2Error::HeaderSecurity(SecureError::MalformedHeaderValue));
+        assert_eq!(upg_err(H2Config::new(), &raw), H2Error::HeaderSecurity(SecureError::MalformedHeaderValue));
     }
 
     // Incomplete header value at EOF vs truncated max_head
-    let raw_eof = format!("GET /eof HTTP/1.1\r\n{base_hdrs}X-Cut: 0123456789\r");
-    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), raw_eof.as_bytes()).unwrap_err(), H2Error::Incomplete);
+    assert_eq!(upg_err(H2Config::new(), format!("GET /eof HTTP/1.1\r\n{base_hdrs}X-Cut: 0123456789\r").as_bytes()), H2Error::Incomplete);
     let mut cap_sec = SecureConfig::new();
     cap_sec.max_head = base_hdrs.len() + 30;
-    let raw_trunc = format!("GET /eof HTTP/1.1\r\n{base_hdrs}X-Cut: 0123456789abcdef0123456789\r\n\r\n");
-    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new().with_header_security(cap_sec), raw_trunc.as_bytes()).unwrap_err(), H2Error::HeaderSecurity(SecureError::TooLarge));
+    assert_eq!(upg_err(cfg_sec(cap_sec), &upg_req("GET", "/eof", "scan.example", "AAMAAABk", "X-Cut: 0123456789abcdef0123456789\r\n")), H2Error::HeaderSecurity(SecureError::TooLarge));
 }

@@ -476,10 +476,7 @@ fn server_push_reserved_local_rejects_window_update_and_detects_activation_overf
 #[test]
 fn server_push_interleaved_window_update_preserves_overflow_lookup() {
     let (mut cli, mut srv) = handshake_push_enabled();
-    let s1 = open_get_request(&mut cli, &mut srv, b"push.example", b"/1");
-    let s3 = open_get_request(&mut cli, &mut srv, b"push.example", b"/3");
-    let s5 = open_get_request(&mut cli, &mut srv, b"push.example", b"/5");
-    let s7 = open_get_request(&mut cli, &mut srv, b"push.example", b"/7");
+    let [s1, s3, s5, s7] = [b"/1".as_slice(), b"/3", b"/5", b"/7"].map(|p| open_get_request(&mut cli, &mut srv, b"push.example", p));
     assert_eq!((s1, s3, s5, s7), (1, 3, 5, 7));
 
     // Look up earlier stream 3 via WINDOW_UPDATE before inserting pushed even stream IDs.
@@ -491,8 +488,7 @@ fn server_push_interleaved_window_update_preserves_overflow_lookup() {
 
     // Mutate lookup cache to stream 5 on both client and server.
     send_wu_feed(&mut cli, &mut srv, s5, 1024);
-    assert_eq!(cli.stream_state(p4), StreamState::ReservedRemote);
-    assert_eq!(srv.stream_state(p4), StreamState::ReservedLocal);
+    assert_eq!((cli.stream_state(p4), srv.stream_state(p4)), (StreamState::ReservedRemote, StreamState::ReservedLocal));
 
     // HEADERS and DATA on pushed stream 4 must succeed without ConnectionStreamClosed.
     let mut wire = Vec::new();
@@ -506,11 +502,9 @@ fn server_push_interleaved_window_update_preserves_overflow_lookup() {
 
     // All remaining client and pushed streams remain addressable on both sides.
     for sid in [s1, s3, s5, s7] {
-        assert_eq!(cli.stream_state(sid), StreamState::HalfClosedLocal);
-        assert_eq!(srv.stream_state(sid), StreamState::HalfClosedRemote);
+        assert_eq!((cli.stream_state(sid), srv.stream_state(sid)), (StreamState::HalfClosedLocal, StreamState::HalfClosedRemote));
     }
-    assert_eq!(cli.stream_state(p2), StreamState::ReservedRemote);
-    assert_eq!(srv.stream_state(p2), StreamState::ReservedLocal);
+    assert_eq!((cli.stream_state(p2), srv.stream_state(p2)), (StreamState::ReservedRemote, StreamState::ReservedLocal));
     send_resp_feed(&mut srv, &mut cli, p2, STATUS_200, true);
     assert_eq!((cli.stream_state(p2), srv.stream_state(p2)), (StreamState::Closed, StreamState::Closed));
 }
