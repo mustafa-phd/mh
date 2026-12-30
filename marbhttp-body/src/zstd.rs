@@ -1509,6 +1509,21 @@ impl ZstdInner {
 
 /// Pure-Rust, zero-dependency, `no_std` + `alloc` streaming RFC 8878 Zstandard decoder
 /// with a bounded circular history window.
+///
+/// ```rust
+/// use marbhttp_body::codec::{StreamCodec, ZstdDecoder, ZstdEncoder};
+///
+/// let mut enc = ZstdEncoder::new();
+/// let mut compressed = [0u8; 64];
+/// let e = enc.process(b"hello zstd", &mut compressed, true).unwrap();
+/// assert!(enc.is_finished());
+///
+/// let mut dec = ZstdDecoder::new();
+/// let mut plain = [0u8; 64];
+/// let d = dec.process(&compressed[..e.produced], &mut plain, true).unwrap();
+/// assert!(dec.is_finished());
+/// assert_eq!(&plain[..d.produced], b"hello zstd");
+/// ```
 #[derive(Clone, Debug)]
 pub struct ZstdDecoder {
     state: ZstdState,
@@ -2454,6 +2469,20 @@ impl ZstdEncInner {
 
 /// Pure-Rust, zero-dependency, `no_std` + `alloc` streaming RFC 8878 Zstandard encoder
 /// implementing [`StreamCodec`] with Raw, RLE, and LZ77+FSE Compressed blocks and optional XXH64 checksum.
+///
+/// ```rust
+/// use marbhttp_body::codec::{CompressionLevel, StreamCodec, ZstdDecoder, ZstdEncoder};
+///
+/// let mut enc = ZstdEncoder::with_level(CompressionLevel::Fast).with_content_size(14);
+/// let mut wire = [0u8; 64];
+/// let e = enc.process(b"zstd roundtrip", &mut wire, true).unwrap();
+/// assert!(enc.is_finished());
+///
+/// let mut dec = ZstdDecoder::new();
+/// let mut out = [0u8; 64];
+/// let d = dec.process(&wire[..e.produced], &mut out, true).unwrap();
+/// assert_eq!(&out[..d.produced], b"zstd roundtrip");
+/// ```
 #[derive(Clone, Debug)]
 pub struct ZstdEncoder {
     state: ZstdEncState,
@@ -2462,6 +2491,8 @@ pub struct ZstdEncoder {
     content_size: Option<u64>,
     inner: Option<Box<ZstdEncInner>>,
 }
+
+const _: () = assert!(core::mem::size_of::<ZstdEncoder>() <= 32);
 
 impl Default for ZstdEncoder {
     #[inline]

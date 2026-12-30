@@ -1530,6 +1530,21 @@ impl BrotliDecInner {
 
 /// Pure-Rust, zero-dependency, `no_std` + `alloc` streaming RFC 7932 Brotli decoder
 /// with bounded circular history window and full static dictionary + transform support.
+///
+/// ```rust
+/// use marbhttp_body::codec::{BrotliDecoder, BrotliEncoder, StreamCodec};
+///
+/// let mut enc = BrotliEncoder::new();
+/// let mut compressed = [0u8; 64];
+/// let p = enc.process(b"hello brotli", &mut compressed, true).unwrap();
+/// assert!(enc.is_finished());
+///
+/// let mut dec = BrotliDecoder::new();
+/// let mut plain = [0u8; 64];
+/// let d = dec.process(&compressed[..p.produced], &mut plain, true).unwrap();
+/// assert!(dec.is_finished());
+/// assert_eq!(&plain[..d.produced], b"hello brotli");
+/// ```
 #[derive(Clone, Debug)]
 pub struct BrotliDecoder {
     state: BrDecState,
@@ -2575,12 +2590,28 @@ impl BrotliEncInner {
 
 /// Pure-Rust, zero-dependency, `no_std` + `alloc` streaming RFC 7932 Brotli encoder
 /// implementing [`StreamCodec`] with uncompressed and LZ77+Huffman compressed meta-blocks.
+///
+/// ```rust
+/// use marbhttp_body::codec::{BrotliDecoder, BrotliEncoder, CompressionLevel, StreamCodec};
+///
+/// let mut enc = BrotliEncoder::with_level(CompressionLevel::Fast);
+/// let mut wire = [0u8; 128];
+/// let e = enc.process(b"brotli roundtrip!", &mut wire, true).unwrap();
+/// assert!(enc.is_finished());
+///
+/// let mut dec = BrotliDecoder::new();
+/// let mut out = [0u8; 64];
+/// let d = dec.process(&wire[..e.produced], &mut out, true).unwrap();
+/// assert_eq!(&out[..d.produced], b"brotli roundtrip!");
+/// ```
 #[derive(Clone, Debug)]
 pub struct BrotliEncoder {
     state: BrEncState,
     level: CompressionLevel,
     inner: Option<Box<BrotliEncInner>>,
 }
+
+const _: () = assert!(core::mem::size_of::<BrotliEncoder>() <= 24);
 
 impl Default for BrotliEncoder {
     #[inline]

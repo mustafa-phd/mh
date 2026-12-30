@@ -707,6 +707,21 @@ impl GzipHeader {
 }
 
 /// Builder for constructing RFC 1952 [`GzipHeader`] metadata.
+///
+/// ```rust
+/// use marbhttp_body::codec::{CompressionLevel, GzipDecoder, GzipEncoder, GzipHeaderBuilder, StreamCodec};
+///
+/// let hdr = GzipHeaderBuilder::new().mtime(1_700_000_000).filename(b"report.txt").fhcrc(true).build();
+/// let mut enc = GzipEncoder::try_with_header(CompressionLevel::Fast, &hdr).unwrap();
+/// let mut wire = [0u8; 128];
+/// let e = enc.process(b"hello gzip", &mut wire, true).unwrap();
+///
+/// let mut dec = GzipDecoder::new();
+/// let mut out = [0u8; 64];
+/// let d = dec.process(&wire[..e.produced], &mut out, true).unwrap();
+/// assert_eq!(&out[..d.produced], b"hello gzip");
+/// assert_eq!(dec.header().and_then(|h| h.filename.as_deref()), Some(b"report.txt".as_slice()));
+/// ```
 #[cfg(feature = "alloc")]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GzipHeaderBuilder {
@@ -3912,7 +3927,7 @@ mod deflate {
             self.level
         }
 
-        #[inline(always)]
+        #[inline]
         fn ensure_lz77_tables(&mut self, est_out: usize) {
             let init = self.win.is_empty();
             if init {
@@ -4661,6 +4676,8 @@ mod deflate {
         custom_hdr_pos: usize,
         invalid_hdr: bool,
     }
+
+    const _: () = assert!(core::mem::size_of::<GzipEncoder>() <= 256);
 
     impl Default for GzipEncoder {
         #[inline]

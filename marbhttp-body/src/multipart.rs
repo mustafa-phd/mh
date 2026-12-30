@@ -136,14 +136,14 @@ impl<'a> FieldRule<'a> {
         (self.max_body = Some(max_body), self).1
     }
 }
-const DEFAULT_FIELD_RULE_SEED: u32 = 0x9E37_79B9;
+const DEFAULT_FIELD_RULE_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 const MAX_INLINE_FIELD_RULES: usize = 16;
 const INLINE_RULE_SLOTS: usize = 32;
 const INLINE_RULE_EMPTY: u8 = 0;
 
 #[inline]
-const fn hash_field_rule_name(name: &[u8], seed: u32) -> u32 {
-    let mut h = (seed as u64) ^ ((name.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+const fn hash_field_rule_name(name: &[u8], seed: u64) -> u32 {
+    let mut h = seed ^ ((name.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let mut i = 0;
     while i < name.len() {
         h = (h ^ (name[i] as u64)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -177,7 +177,7 @@ const fn bytes_eq_const(a: &[u8], b: &[u8]) -> bool {
 }
 
 #[inline]
-const fn build_inline_rule_index(rules: &[FieldRule<'_>], seed: u32) -> ([u8; INLINE_RULE_SLOTS], u32, bool) {
+const fn build_inline_rule_index(rules: &[FieldRule<'_>], seed: u64) -> ([u8; INLINE_RULE_SLOTS], u32, bool) {
     let mut slots = [INLINE_RULE_EMPTY; INLINE_RULE_SLOTS];
     let mut len_mask = 0u32;
     let mut i = 0;
@@ -217,7 +217,7 @@ pub struct MultipartFieldRules<'a> {
     pub allowlist_only: bool,
     slots: [u8; INLINE_RULE_SLOTS],
     len_mask: u32,
-    seed: u32,
+    seed: u64,
     indexed: bool,
 }
 impl PartialEq for MultipartFieldRules<'_> {
@@ -242,7 +242,7 @@ impl<'a> MultipartFieldRules<'a> {
     }
     #[doc = "Creates per-field limit rules indexed with an explicit hash `seed`."]
     #[inline]
-    pub const fn new_with_seed(rules: &'a [FieldRule<'a>], seed: u32) -> Self {
+    pub const fn new_with_seed(rules: &'a [FieldRule<'a>], seed: u64) -> Self {
         let (slots, len_mask, indexed) = build_inline_rule_index(rules, seed);
         Self { rules, allowlist_only: false, slots, len_mask, seed, indexed }
     }
@@ -253,7 +253,7 @@ impl<'a> MultipartFieldRules<'a> {
     }
     #[doc = "Re-indexes these rules with an explicit hash `seed` for deterministic or DoS-hardened lookup."]
     #[inline]
-    pub const fn with_seed(self, seed: u32) -> Self {
+    pub const fn with_seed(self, seed: u64) -> Self {
         let (slots, len_mask, indexed) = build_inline_rule_index(self.rules, seed);
         Self { rules: self.rules, allowlist_only: self.allowlist_only, slots, len_mask, seed, indexed }
     }
@@ -3662,6 +3662,7 @@ mod body_builder {
     }
 
     /// Error returned while polling a [`MultipartBody`].
+    #[non_exhaustive]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum MultipartBodyError<E = core::convert::Infallible> {
         /// Error yielded by an underlying streaming part [`Body`].

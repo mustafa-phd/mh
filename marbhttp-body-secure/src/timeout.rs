@@ -126,6 +126,16 @@ const fn exceeds_duration(elapsed_s: u64, elapsed_ns: u32, limit: Duration) -> b
 ///
 /// Once a timeout or throughput violation triggers, the error is latched so subsequent calls immediately return
 /// the same [`BodyTimeoutError`] until [`Self::reset`] is called.
+///
+/// ```rust
+/// use core::time::Duration;
+/// use marbhttp_body_secure::timeout::{BodyTimeoutConfig, BodyTimeoutError, BodyTimeoutGuard};
+///
+/// let mut guard = BodyTimeoutGuard::new(BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_secs(3))));
+/// assert_eq!(guard.record_progress(128, Duration::from_secs(0)), Ok(()));
+/// assert_eq!(guard.check(Duration::from_secs(4)), Err(BodyTimeoutError::IdleTimeout));
+/// assert_eq!(guard.latched_error(), Some(BodyTimeoutError::IdleTimeout));
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BodyTimeoutGuard {
     config: BodyTimeoutConfig,
@@ -333,6 +343,26 @@ impl<E> From<BodyTimeoutError> for TimeoutBodyError<E> {
 }
 
 /// Streaming [`Body`] adapter enforcing [`BodyTimeoutConfig`] using an injectable [`BodyClock`].
+///
+/// ```rust
+/// use core::cell::Cell;
+/// use core::time::Duration;
+/// use marbhttp_body_secure::{Body, BodyFrame, Full};
+/// use marbhttp_body_secure::timeout::{BodyClock, BodyTimeoutConfig, TimeoutBody};
+///
+/// struct StepClock(Cell<u64>);
+/// impl BodyClock for StepClock {
+///     fn now(&self) -> Duration {
+///         let s = self.0.get();
+///         self.0.set(s + 1);
+///         Duration::from_secs(s)
+///     }
+/// }
+///
+/// let mut body = TimeoutBody::new(Full::new(b"hello".as_slice()), BodyTimeoutConfig::new(), StepClock(Cell::new(0)));
+/// assert_eq!(body.next_frame().unwrap(), Some(BodyFrame::Data(b"hello".as_slice())));
+/// assert_eq!(body.next_frame().unwrap(), None);
+/// ```
 #[derive(Clone, Debug)]
 pub struct TimeoutBody<B, C> {
     inner: B,
@@ -498,6 +528,7 @@ impl<R: std::io::Read, C: BodyClock> std::io::Read for TimeoutReader<R, C> {
 }
 
 /// Combined [`SecureBodyConfig`] and [`BodyTimeoutConfig`] pairing structural body limits with slow-body timeout enforcement.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SecureTimeoutConfig {
     /// Structural HTTP body decoding limits.
