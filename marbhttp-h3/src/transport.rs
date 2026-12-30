@@ -574,71 +574,6 @@ struct PendingUniPrefix {
     len: u8,
 }
 #[derive(Clone, Debug)]
-struct ExtTransportWt {
-    pending_wt_bidi: IntMap<([u8; 16], u8)>,
-    wt_buffered_streams: IntMap<BufferedWtStream>,
-    wt_buffered_by_session: IntMap<WtBufferedSessionQueue>,
-    wt_buffered_bytes: usize,
-    out_wt_uni: IntMap<u64>,
-    aborted_wt_uni: IntSet,
-    aborted_wt_bidi: IntSet,
-}
-impl ExtTransportWt {
-    #[inline(always)]
-    fn alloc_boxed(seed: u64) -> Box<Self> {
-        crate::alloc_boxed_cold(|| Self {
-            pending_wt_bidi: IntMap::with_seed(seed),
-            wt_buffered_streams: IntMap::with_seed(seed),
-            wt_buffered_by_session: IntMap::with_seed(seed),
-            wt_buffered_bytes: 0,
-            out_wt_uni: IntMap::with_seed(seed),
-            aborted_wt_uni: IntSet::with_seed(seed),
-            aborted_wt_bidi: IntSet::with_seed(seed),
-        })
-    }
-}
-#[derive(Clone, Debug)]
-struct ExtTransportStreams {
-    unknown_uni_streams: IntSet,
-    pending_uni: IntMap<PendingUniPrefix>,
-    push_bufs: IntMap<PushInBuf>,
-    in_push_bytes: usize,
-    out_uni: OutStreamQueue,
-    out_push_state: IntMap<OutPushState>,
-    out_push_by_id: IntMap<u64>,
-    out_ext_uni: IntMap<u64>,
-    wt: Box<ExtTransportWt>,
-}
-impl ExtTransportStreams {
-    #[inline(always)]
-    fn alloc_boxed(seed: u64) -> Box<Self> {
-        crate::alloc_boxed_cold(|| Self {
-            unknown_uni_streams: IntSet::with_seed(seed),
-            pending_uni: IntMap::with_seed(seed),
-            push_bufs: IntMap::with_seed(seed),
-            in_push_bytes: 0,
-            out_uni: OutStreamQueue::with_seed(seed),
-            out_push_state: IntMap::with_seed(seed),
-            out_push_by_id: IntMap::with_seed(seed),
-            out_ext_uni: IntMap::with_seed(seed),
-            wt: ExtTransportWt::alloc_boxed(seed),
-        })
-    }
-}
-impl core::ops::Deref for ExtTransportStreams {
-    type Target = ExtTransportWt;
-    #[inline(always)]
-    fn deref(&self) -> &Self::Target {
-        &self.wt
-    }
-}
-impl core::ops::DerefMut for ExtTransportStreams {
-    #[inline(always)]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.wt
-    }
-}
-#[derive(Clone, Debug)]
 struct ExtTransportState {
     control_buf: CursorBuf,
     pending_control_out: CursorBuf,
@@ -648,20 +583,21 @@ struct ExtTransportState {
     pending_decoder_out: CursorBuf,
     tx_enc_buf: Vec<u8>,
     unblocked_buf: Vec<u64>,
-    streams: Box<ExtTransportStreams>,
-}
-impl core::ops::Deref for ExtTransportState {
-    type Target = ExtTransportStreams;
-    #[inline(always)]
-    fn deref(&self) -> &Self::Target {
-        &self.streams
-    }
-}
-impl core::ops::DerefMut for ExtTransportState {
-    #[inline(always)]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.streams
-    }
+    unknown_uni_streams: IntSet,
+    pending_uni: IntMap<PendingUniPrefix>,
+    push_bufs: IntMap<PushInBuf>,
+    in_push_bytes: usize,
+    out_uni: OutStreamQueue,
+    out_push_state: IntMap<OutPushState>,
+    out_push_by_id: IntMap<u64>,
+    out_ext_uni: IntMap<u64>,
+    pending_wt_bidi: IntMap<([u8; 16], u8)>,
+    wt_buffered_streams: IntMap<BufferedWtStream>,
+    wt_buffered_by_session: IntMap<WtBufferedSessionQueue>,
+    wt_buffered_bytes: usize,
+    out_wt_uni: IntMap<u64>,
+    aborted_wt_uni: IntSet,
+    aborted_wt_bidi: IntSet,
 }
 impl ExtTransportState {
     #[inline(always)]
@@ -675,7 +611,21 @@ impl ExtTransportState {
             pending_decoder_out: CursorBuf::default(),
             tx_enc_buf: Vec::new(),
             unblocked_buf: Vec::new(),
-            streams: ExtTransportStreams::alloc_boxed(seed),
+            unknown_uni_streams: IntSet::with_seed(seed),
+            pending_uni: IntMap::with_seed(seed),
+            push_bufs: IntMap::with_seed(seed),
+            in_push_bytes: 0,
+            out_uni: OutStreamQueue::with_seed(seed),
+            out_push_state: IntMap::with_seed(seed),
+            out_push_by_id: IntMap::with_seed(seed),
+            out_ext_uni: IntMap::with_seed(seed),
+            pending_wt_bidi: IntMap::with_seed(seed),
+            wt_buffered_streams: IntMap::with_seed(seed),
+            wt_buffered_by_session: IntMap::with_seed(seed),
+            wt_buffered_bytes: 0,
+            out_wt_uni: IntMap::with_seed(seed),
+            aborted_wt_uni: IntSet::with_seed(seed),
+            aborted_wt_bidi: IntSet::with_seed(seed),
         })
     }
     #[inline]
@@ -715,26 +665,24 @@ impl ExtTransportState {
     fn insert_wt_buffered(&mut self, sid: u64, entry: BufferedWtStream) {
         let _ = self.take_wt_buffered(sid);
         let session_id = entry.session_id;
-        let wt = &mut *self.streams.wt;
-        wt.wt_buffered_bytes = wt.wt_buffered_bytes.saturating_add(entry.buf.len());
-        wt.wt_buffered_streams.insert(sid, entry);
-        let q = wt.wt_buffered_by_session.get_or_insert_with(session_id, WtBufferedSessionQueue::default);
-        let link = q.list.link_tail(sid, &mut wt.wt_buffered_streams, Self::wt_buffered_link_mut);
+        self.wt_buffered_bytes = self.wt_buffered_bytes.saturating_add(entry.buf.len());
+        self.wt_buffered_streams.insert(sid, entry);
+        let q = self.wt_buffered_by_session.get_or_insert_with(session_id, WtBufferedSessionQueue::default);
+        let link = q.list.link_tail(sid, &mut self.wt_buffered_streams, Self::wt_buffered_link_mut);
         q.len += 1;
-        if let Some(e) = wt.wt_buffered_streams.get_mut(sid) {
+        if let Some(e) = self.wt_buffered_streams.get_mut(sid) {
             e.link = link;
         }
     }
     #[inline]
     fn take_wt_buffered(&mut self, sid: u64) -> Option<BufferedWtStream> {
-        let wt = &mut *self.streams.wt;
-        let entry = wt.wt_buffered_streams.remove(sid)?;
-        wt.wt_buffered_bytes = wt.wt_buffered_bytes.saturating_sub(entry.buf.len());
-        if let Some(q) = wt.wt_buffered_by_session.get_mut(entry.session_id) {
-            q.list.unlink_links(entry.link, &mut wt.wt_buffered_streams, Self::wt_buffered_link_mut);
+        let entry = self.wt_buffered_streams.remove(sid)?;
+        self.wt_buffered_bytes = self.wt_buffered_bytes.saturating_sub(entry.buf.len());
+        if let Some(q) = self.wt_buffered_by_session.get_mut(entry.session_id) {
+            q.list.unlink_links(entry.link, &mut self.wt_buffered_streams, Self::wt_buffered_link_mut);
             q.len = q.len.saturating_sub(1);
             if q.len == 0 {
-                wt.wt_buffered_by_session.remove(entry.session_id);
+                self.wt_buffered_by_session.remove(entry.session_id);
             }
         }
         Some(entry)
@@ -1170,18 +1118,18 @@ impl H3TransportDriver {
                 self.reject_wt_buffered_stream(transport, sid, entry.is_uni, entry.fin);
                 continue;
             }
-            if entry.is_uni {
-                if let Err(err) = self.deliver_wt_in_data::<true, T>(transport, sid, session_id, entry.buf.as_slice(), entry.fin, on_event) {
-                    self.reject_buffered_wt_queue(transport, cur);
-                    return Err(err);
-                }
-                if entry.fin {
-                    let _ = self.conn.close_uni_stream(sid);
-                    self.release_uni_stream(sid);
-                }
-            } else if let Err(err) = self.deliver_wt_in_data::<false, T>(transport, sid, session_id, entry.buf.as_slice(), entry.fin, on_event) {
+            let deliver = if entry.is_uni {
+                self.deliver_wt_in_data::<true, T>(transport, sid, session_id, entry.buf.as_slice(), entry.fin, on_event)
+            } else {
+                self.deliver_wt_in_data::<false, T>(transport, sid, session_id, entry.buf.as_slice(), entry.fin, on_event)
+            };
+            if let Err(err) = deliver {
                 self.reject_buffered_wt_queue(transport, cur);
                 return Err(err);
+            }
+            if entry.is_uni && entry.fin {
+                let _ = self.conn.close_uni_stream(sid);
+                self.release_uni_stream(sid);
             }
             promoted += 1;
         }
@@ -1194,7 +1142,7 @@ impl H3TransportDriver {
     #[cold]
     #[inline(never)]
     fn append_buffered_wt_stream<const IS_UNI: bool, T: QuicTransport>(&mut self, transport: &mut T, sid: u64, data: &[u8], fin: bool, on_event: &mut dyn FnMut(H3Event<'_>, &H3Connection)) -> Result<(), H3Error> {
-        let Some(session_id) = self.ext.as_deref().and_then(|e| e.wt_buffered_streams.get(sid)).map(|b| b.session_id) else {
+        let Some((session_id, cur_stream)) = self.ext.as_deref().and_then(|e| e.wt_buffered_streams.get(sid)).map(|b| (b.session_id, b.buf.len())) else {
             return Ok(());
         };
         if self.conn.is_webtransport_session(session_id) {
@@ -1204,31 +1152,21 @@ impl H3TransportDriver {
             }
             return Ok(());
         }
-        if self.conn.is_webtransport_session_closed(session_id) {
+        let over_cap = cur_stream.saturating_add(data.len()) > self.max_frame_buf() || self.buffered_stream_bytes().saturating_add(data.len()) > self.max_total_stream_buf();
+        if self.conn.is_webtransport_session_closed(session_id) || over_cap {
             if let Some(entry) = self.ext.as_deref_mut().and_then(|e| e.take_wt_buffered(sid)) {
                 self.reject_wt_buffered_stream(transport, sid, IS_UNI, entry.fin || fin);
             }
             return Ok(());
         }
-        let max_frame = self.max_frame_buf();
-        let max_total = self.max_total_stream_buf();
-        let cur_total = self.buffered_stream_bytes();
-        let cur_stream = self.ext.as_deref().and_then(|e| e.wt_buffered_streams.get(sid)).map_or(0, |b| b.buf.len());
-        if cur_stream.saturating_add(data.len()) > max_frame || cur_total.saturating_add(data.len()) > max_total {
-            if let Some(entry) = self.ext.as_deref_mut().and_then(|e| e.take_wt_buffered(sid)) {
-                self.reject_wt_buffered_stream(transport, sid, IS_UNI, entry.fin || fin);
+        if let Some(e) = self.ext.as_deref_mut()
+            && let Some(entry) = e.wt_buffered_streams.get_mut(sid)
+        {
+            if !data.is_empty() {
+                entry.buf.extend_from_slice(data);
+                e.wt_buffered_bytes = e.wt_buffered_bytes.saturating_add(data.len());
             }
-            return Ok(());
-        }
-        if let Some(e) = self.ext.as_deref_mut() {
-            let wt = &mut *e.streams.wt;
-            if let Some(entry) = wt.wt_buffered_streams.get_mut(sid) {
-                if !data.is_empty() {
-                    entry.buf.extend_from_slice(data);
-                    wt.wt_buffered_bytes = wt.wt_buffered_bytes.saturating_add(data.len());
-                }
-                entry.fin |= fin;
-            }
+            entry.fin |= fin;
         }
         Ok(())
     }

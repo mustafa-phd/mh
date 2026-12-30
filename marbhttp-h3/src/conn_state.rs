@@ -292,143 +292,6 @@ pub(crate) const WT_ST_EXT_CONNECT_PENDING: u8 = 8;
 pub(crate) const WT_ST_DRAINING: u8 = 16;
 
 #[derive(Clone, Debug)]
-pub(crate) struct ExtConnWtStreams {
-    pub(crate) wt_uni_streams: IntMap<u64>,
-    pub(crate) wt_out_uni_streams: IntMap<u64>,
-    pub(crate) wt_bidi_streams: IntMap<u64>,
-    pub(crate) wt_session_children: IntMap<IntMap<()>>,
-    pub(crate) wt_aborted_children: Vec<(u64, bool, bool)>,
-}
-impl ExtConnWtStreams {
-    #[inline(always)]
-    fn alloc_boxed(seed: u64) -> Box<Self> {
-        crate::alloc_boxed_cold(|| Self {
-            wt_uni_streams: IntMap::with_seed(seed),
-            wt_out_uni_streams: IntMap::with_seed(seed),
-            wt_bidi_streams: IntMap::with_seed(seed),
-            wt_session_children: IntMap::with_seed(seed),
-            wt_aborted_children: Vec::new(),
-        })
-    }
-}
-#[derive(Clone, Debug)]
-pub(crate) struct ExtConnWt {
-    pub(crate) wt_session_states: IntMap<u8>,
-    wt_active_count: u32,
-    wt_pending_client_count: u32,
-    wt_pending_server_count: u32,
-    ext_connect_pending_count: u32,
-    pub(crate) wt_closed_sessions: BoundedIdSet,
-    pub(crate) wt_flow_control: IntMap<WtFlowControlState>,
-    pub(crate) capsule_readers: IntMap<CapsuleReader>,
-    pub(crate) capsule_buffered_bytes: usize,
-    pub(crate) wt_streams: Box<ExtConnWtStreams>,
-}
-impl ExtConnWt {
-    #[inline(always)]
-    fn alloc_boxed(seed: u64) -> Box<Self> {
-        crate::alloc_boxed_cold(|| Self {
-            wt_session_states: IntMap::with_seed(seed),
-            wt_active_count: 0,
-            wt_pending_client_count: 0,
-            wt_pending_server_count: 0,
-            ext_connect_pending_count: 0,
-            wt_closed_sessions: BoundedIdSet::with_seed(seed),
-            wt_flow_control: IntMap::with_seed(seed),
-            capsule_readers: IntMap::with_seed(seed),
-            capsule_buffered_bytes: 0,
-            wt_streams: ExtConnWtStreams::alloc_boxed(seed),
-        })
-    }
-}
-impl core::ops::Deref for ExtConnWt {
-    type Target = ExtConnWtStreams;
-    #[inline(always)]
-    fn deref(&self) -> &Self::Target {
-        &self.wt_streams
-    }
-}
-impl core::ops::DerefMut for ExtConnWt {
-    #[inline(always)]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.wt_streams
-    }
-}
-#[derive(Clone, Debug)]
-pub(crate) struct ExtConnPushIds {
-    pub(crate) peer_max_push_id: Option<u64>,
-    pub(crate) local_max_push_id: Option<u64>,
-    pub(crate) max_received_push_id_plus1: u64,
-    pub(crate) promised_pushes: BoundedIdSet,
-    pub(crate) cancelled_pushes: BoundedIdSet,
-    pub(crate) opened_push_ids: BoundedIdSet,
-    pub(crate) cancelled_push_stream: Option<u64>,
-    pub(crate) wt: Box<ExtConnWt>,
-}
-impl ExtConnPushIds {
-    #[inline(always)]
-    fn alloc_boxed(seed: u64) -> Box<Self> {
-        crate::alloc_boxed_cold(|| Self {
-            peer_max_push_id: None,
-            local_max_push_id: None,
-            max_received_push_id_plus1: 0,
-            promised_pushes: BoundedIdSet::with_seed(seed),
-            cancelled_pushes: BoundedIdSet::with_seed(seed),
-            opened_push_ids: BoundedIdSet::with_seed(seed),
-            cancelled_push_stream: None,
-            wt: ExtConnWt::alloc_boxed(seed),
-        })
-    }
-}
-impl core::ops::Deref for ExtConnPushIds {
-    type Target = ExtConnWt;
-    #[inline(always)]
-    fn deref(&self) -> &Self::Target {
-        &self.wt
-    }
-}
-impl core::ops::DerefMut for ExtConnPushIds {
-    #[inline(always)]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.wt
-    }
-}
-#[derive(Clone, Debug)]
-pub(crate) struct ExtConnPush {
-    pub(crate) push_streams: IntMap<PushStreamState>,
-    pub(crate) push_id_to_stream: IntMap<u64>,
-    pub(crate) blocked_push_meta: IntMap<BlockedQueue<BlockedPushMeta>>,
-    pub(crate) push_priorities: PriorityTable,
-    pub(crate) push_methods: MethodTable,
-    pub(crate) push_ids: Box<ExtConnPushIds>,
-}
-impl ExtConnPush {
-    #[inline(always)]
-    fn alloc_boxed(seed: u64) -> Box<Self> {
-        crate::alloc_boxed_cold(|| Self {
-            push_streams: IntMap::with_seed(seed),
-            push_id_to_stream: IntMap::with_seed(seed),
-            blocked_push_meta: IntMap::with_seed(seed),
-            push_priorities: PriorityTable::with_seed(seed),
-            push_methods: MethodTable::with_seed(seed),
-            push_ids: ExtConnPushIds::alloc_boxed(seed),
-        })
-    }
-}
-impl core::ops::Deref for ExtConnPush {
-    type Target = ExtConnPushIds;
-    #[inline(always)]
-    fn deref(&self) -> &Self::Target {
-        &self.push_ids
-    }
-}
-impl core::ops::DerefMut for ExtConnPush {
-    #[inline(always)]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.push_ids
-    }
-}
-#[derive(Clone, Debug)]
 pub(crate) struct ExtConnState {
     pub(crate) zero_rtt_peer_settings: Option<PeerSettings>,
     pub(crate) custom_settings: Vec<H3Setting>,
@@ -440,20 +303,32 @@ pub(crate) struct ExtConnState {
     pub(crate) qlog: Option<QlogHook>,
     pub(crate) decoder_stream_out: CursorBuf,
     hash_seed: u64,
-    pub(crate) push: Box<ExtConnPush>,
-}
-impl core::ops::Deref for ExtConnState {
-    type Target = ExtConnPush;
-    #[inline(always)]
-    fn deref(&self) -> &Self::Target {
-        &self.push
-    }
-}
-impl core::ops::DerefMut for ExtConnState {
-    #[inline(always)]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.push
-    }
+    pub(crate) push_streams: IntMap<PushStreamState>,
+    pub(crate) push_id_to_stream: IntMap<u64>,
+    pub(crate) blocked_push_meta: IntMap<BlockedQueue<BlockedPushMeta>>,
+    pub(crate) push_priorities: PriorityTable,
+    pub(crate) push_methods: MethodTable,
+    pub(crate) peer_max_push_id: Option<u64>,
+    pub(crate) local_max_push_id: Option<u64>,
+    pub(crate) max_received_push_id_plus1: u64,
+    pub(crate) promised_pushes: BoundedIdSet,
+    pub(crate) cancelled_pushes: BoundedIdSet,
+    pub(crate) opened_push_ids: BoundedIdSet,
+    pub(crate) cancelled_push_stream: Option<u64>,
+    pub(crate) wt_session_states: IntMap<u8>,
+    wt_active_count: u32,
+    wt_pending_client_count: u32,
+    wt_pending_server_count: u32,
+    ext_connect_pending_count: u32,
+    pub(crate) wt_closed_sessions: BoundedIdSet,
+    pub(crate) wt_flow_control: IntMap<WtFlowControlState>,
+    pub(crate) capsule_readers: IntMap<CapsuleReader>,
+    pub(crate) capsule_buffered_bytes: usize,
+    pub(crate) wt_uni_streams: IntMap<u64>,
+    pub(crate) wt_out_uni_streams: IntMap<u64>,
+    pub(crate) wt_bidi_streams: IntMap<u64>,
+    pub(crate) wt_session_children: IntMap<IntMap<()>>,
+    pub(crate) wt_aborted_children: Vec<(u64, bool, bool)>,
 }
 impl Default for ExtConnState {
     #[inline]
@@ -476,7 +351,32 @@ impl ExtConnState {
             qlog: None,
             decoder_stream_out: CursorBuf::new(),
             hash_seed: seed,
-            push: ExtConnPush::alloc_boxed(seed),
+            push_streams: IntMap::with_seed(seed),
+            push_id_to_stream: IntMap::with_seed(seed),
+            blocked_push_meta: IntMap::with_seed(seed),
+            push_priorities: PriorityTable::with_seed(seed),
+            push_methods: MethodTable::with_seed(seed),
+            peer_max_push_id: None,
+            local_max_push_id: None,
+            max_received_push_id_plus1: 0,
+            promised_pushes: BoundedIdSet::with_seed(seed),
+            cancelled_pushes: BoundedIdSet::with_seed(seed),
+            opened_push_ids: BoundedIdSet::with_seed(seed),
+            cancelled_push_stream: None,
+            wt_session_states: IntMap::with_seed(seed),
+            wt_active_count: 0,
+            wt_pending_client_count: 0,
+            wt_pending_server_count: 0,
+            ext_connect_pending_count: 0,
+            wt_closed_sessions: BoundedIdSet::with_seed(seed),
+            wt_flow_control: IntMap::with_seed(seed),
+            capsule_readers: IntMap::with_seed(seed),
+            capsule_buffered_bytes: 0,
+            wt_uni_streams: IntMap::with_seed(seed),
+            wt_out_uni_streams: IntMap::with_seed(seed),
+            wt_bidi_streams: IntMap::with_seed(seed),
+            wt_session_children: IntMap::with_seed(seed),
+            wt_aborted_children: Vec::new(),
         }
     }
     #[inline(always)]
@@ -594,8 +494,7 @@ impl ExtConnState {
         self.wt_flow_control.remove(session_id);
         self.remove_capsule_reader(session_id);
         if let Some(mut children) = self.wt_session_children.remove(session_id) {
-            let ws = &mut *self.push.push_ids.wt.wt_streams;
-            let (wt_uni, wt_out_uni, wt_bidi, aborted) = (&mut ws.wt_uni_streams, &mut ws.wt_out_uni_streams, &mut ws.wt_bidi_streams, &mut ws.wt_aborted_children);
+            let (wt_uni, wt_out_uni, wt_bidi, aborted) = (&mut self.wt_uni_streams, &mut self.wt_out_uni_streams, &mut self.wt_bidi_streams, &mut self.wt_aborted_children);
             children.for_each_mut(|cid, _| {
                 let entry = if (cid & 0x02) != 0 {
                     if wt_uni.remove(cid).is_some() {
@@ -1121,16 +1020,20 @@ impl TransportBidiState {
         }
     }
     #[inline]
+    fn detach_in_state(&mut self, inc: &BidiStreamState) {
+        self.in_count = self.in_count.saturating_sub(1);
+        if inc.counted_unstarted {
+            self.unstarted_in = self.unstarted_in.saturating_sub(1);
+        }
+        self.in_bytes = self.in_bytes.saturating_sub(inc.buf.len());
+    }
+    #[inline]
     pub(crate) fn remove_in(&mut self, sid: u64) -> Option<BidiStreamState> {
         if self.in_count == 0 {
             return None;
         }
         let prev = self.streams.get_mut(sid)?.in_state.take()?;
-        self.in_count = self.in_count.saturating_sub(1);
-        if prev.counted_unstarted {
-            self.unstarted_in = self.unstarted_in.saturating_sub(1);
-        }
-        self.in_bytes = self.in_bytes.saturating_sub(prev.buf.len());
+        self.detach_in_state(&prev);
         self.prune_if_empty(sid);
         Some(prev)
     }
@@ -1196,11 +1099,7 @@ impl TransportBidiState {
                 self.unlink_out_state_entry(o.link);
             }
             if let Some(inc) = e.in_state {
-                self.in_count = self.in_count.saturating_sub(1);
-                if inc.counted_unstarted {
-                    self.unstarted_in = self.unstarted_in.saturating_sub(1);
-                }
-                self.in_bytes = self.in_bytes.saturating_sub(inc.buf.len());
+                self.detach_in_state(&inc);
             }
             if let Some(q) = e.out_queue {
                 self.detach_out_queue(sid, &q);
@@ -1396,9 +1295,7 @@ impl StreamRegistry {
     #[inline(always)]
     const fn slot_idx_mul(id: u64, mul: u64, seed: u64) -> usize {
         let x = id >> 2;
-        let lo = x.wrapping_mul(mul);
-        let hi = (x >> 6).wrapping_mul(mul) >> 58;
-        ((lo ^ hi ^ seed) as usize) & (FAST_STREAMS - 1)
+        (((x ^ (x >> 6) ^ (x >> 12)).wrapping_mul(mul) ^ seed) as usize) & (FAST_STREAMS - 1)
     }
     #[inline(always)]
     fn find_slot(&self, id: u64) -> Option<usize> {
@@ -1597,7 +1494,7 @@ impl StreamRegistry {
     }
     #[inline(always)]
     pub(crate) fn insert_new(&mut self, id: u64, state: RequestStreamState) {
-        if self.active_count == 0 && (self.slow_flags & SLOW_STREAMS) == 0 {
+        if self.fast.is_none() && self.active_count == 0 && (self.slow_flags & SLOW_STREAMS) == 0 {
             self.single_id = id;
             self.single_state = state;
             self.active_count = 1;
@@ -1625,37 +1522,7 @@ impl StreamRegistry {
     }
     #[inline(never)]
     fn try_insert_new_slow(&mut self, id: u64, max_concurrent: usize, expected_body: Option<u64>, max_body: u64) -> Option<Result<(), H3Error>> {
-        if self.slow_flags == 0 {
-            if self.single_id != NO_SINGLE_ID {
-                if self.single_id == id || max_concurrent <= 1 {
-                    return None;
-                }
-                self.spill_single();
-            }
-            let seed = self.hash_seed;
-            let active_mask = self.active_mask;
-            let active_count = self.active_count;
-            let fast = self.fast_mut();
-            let base = Self::slot_idx_mul(id, fast.slot_mul, seed);
-            let bit = 1u64 << base;
-            if (active_mask & bit) == 0 {
-                if max_concurrent < FAST_STREAMS && (active_count as usize) >= max_concurrent {
-                    return None;
-                }
-                let state = match RequestStreamState::new(expected_body, max_body, 0, 0) {
-                    Ok(s) => s,
-                    Err(e) => return Some(Err(e)),
-                };
-                fast.slots[base] = (id, state);
-                self.active_mask = active_mask | bit;
-                self.active_count = active_count + 1;
-                return Some(Ok(()));
-            }
-        }
-        if (self.slow_flags & SLOW_BLOCKED) != 0 {
-            return None;
-        }
-        if self.active_count() >= max_concurrent || self.has_active(id) {
+        if (self.slow_flags & SLOW_BLOCKED) != 0 || self.active_count() >= max_concurrent || self.has_active(id) {
             return None;
         }
         let state = match RequestStreamState::new(expected_body, max_body, 0, 0) {
@@ -1668,40 +1535,44 @@ impl StreamRegistry {
     #[inline(always)]
     pub(crate) fn insert_idle_fast(&mut self, id: u64, expected_body: Option<u64>, max_body: u64) -> Result<(), H3Error> {
         let state = RequestStreamState::new(expected_body, max_body, 0, 0)?;
-        self.single_id = id;
-        self.single_state = state;
+        if let Some(fast) = self.fast.as_deref_mut() {
+            let base = Self::slot_idx_mul(id, fast.slot_mul, self.hash_seed);
+            fast.slots[base] = (id, state);
+            self.active_mask = 1u64 << base;
+        } else {
+            self.single_id = id;
+            self.single_state = state;
+        }
         self.active_count = 1;
         Ok(())
     }
     #[inline(always)]
     fn try_insert_new_inline<F: FnOnce() -> Result<RequestStreamState, H3Error>>(&mut self, id: u64, max_concurrent: usize, make_state: F) -> Option<Result<(), H3Error>> {
-        if (self.active_count | self.slow_flags) == 0 {
-            let state = match make_state() {
-                Ok(s) => s,
-                Err(e) => return Some(Err(e)),
-            };
-            self.single_id = id;
-            self.single_state = state;
-            self.active_count = 1;
-            return Some(Ok(()));
-        }
-        if self.slow_flags == 0
-            && self.single_id == NO_SINGLE_ID
-            && let Some(fast) = self.fast.as_deref_mut()
-        {
-            let base = Self::slot_idx_mul(id, fast.slot_mul, self.hash_seed);
-            let bit = 1u64 << base;
-            if (self.active_mask & bit) == 0 {
-                if max_concurrent < FAST_STREAMS && (self.active_count as usize) >= max_concurrent {
-                    return None;
+        if self.slow_flags == 0 {
+            if let Some(fast) = self.fast.as_deref_mut() {
+                let base = Self::slot_idx_mul(id, fast.slot_mul, self.hash_seed);
+                let bit = 1u64 << base;
+                if (self.active_mask & bit) == 0 {
+                    if max_concurrent < FAST_STREAMS && (self.active_count as usize) >= max_concurrent {
+                        return None;
+                    }
+                    let state = match make_state() {
+                        Ok(s) => s,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    fast.slots[base] = (id, state);
+                    self.active_mask |= bit;
+                    self.active_count += 1;
+                    return Some(Ok(()));
                 }
+            } else if self.active_count == 0 {
                 let state = match make_state() {
                     Ok(s) => s,
                     Err(e) => return Some(Err(e)),
                 };
-                fast.slots[base] = (id, state);
-                self.active_mask |= bit;
-                self.active_count += 1;
+                self.single_id = id;
+                self.single_state = state;
+                self.active_count = 1;
                 return Some(Ok(()));
             }
         }
@@ -1836,32 +1707,31 @@ impl StreamRegistry {
     }
     #[inline(always)]
     pub(crate) fn finish_fast_data_server(&mut self, id: u64, data_len: usize) -> Option<Result<(), H3Error>> {
-        if self.single_id == id && (self.slow_flags & (SLOW_PRIOS | SLOW_METHODS)) == 0 {
-            let st = self.single_state;
-            if (st.flags & !ST_HAS_CL) != 0 {
-                return None;
-            }
-            self.single_id = NO_SINGLE_ID;
-            self.active_count = 0;
-            return Some(Self::check_fin_body(st, data_len));
-        }
         if (self.slow_flags & (SLOW_PRIOS | SLOW_METHODS)) == 0 {
-            if self.active_mask != 0
-                && let Some(fast) = self.fast.as_deref()
-            {
-                let base = Self::slot_idx_mul(id, fast.slot_mul, self.hash_seed);
-                let bit = 1u64 << base;
-                if (self.active_mask & bit) != 0 {
-                    let (sid, st) = fast.slots[base];
-                    if sid == id {
-                        if (st.flags & !ST_HAS_CL) != 0 {
-                            return None;
+            if let Some(fast) = self.fast.as_deref() {
+                if self.active_mask != 0 {
+                    let base = Self::slot_idx_mul(id, fast.slot_mul, self.hash_seed);
+                    let bit = 1u64 << base;
+                    if (self.active_mask & bit) != 0 {
+                        let (sid, st) = fast.slots[base];
+                        if sid == id {
+                            if (st.flags & !ST_HAS_CL) != 0 {
+                                return None;
+                            }
+                            self.active_mask &= !bit;
+                            self.active_count -= 1;
+                            return Some(Self::check_fin_body(st, data_len));
                         }
-                        self.active_mask &= !bit;
-                        self.active_count -= 1;
-                        return Some(Self::check_fin_body(st, data_len));
                     }
                 }
+            } else if self.single_id == id {
+                let st = self.single_state;
+                if (st.flags & !ST_HAS_CL) != 0 {
+                    return None;
+                }
+                self.single_id = NO_SINGLE_ID;
+                self.active_count = 0;
+                return Some(Self::check_fin_body(st, data_len));
             }
             if self.slow_flags == 0 {
                 return None;

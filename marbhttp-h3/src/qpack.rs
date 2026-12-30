@@ -2755,10 +2755,7 @@ impl QpackDecoder {
         let tracker = if IS_DYN { RicTracker { ric, max_ref: if min_idx == u64::MAX { 0 } else { base - min_idx } } } else { RicTracker::new(0) };
         let (res, final_sz, req_out, req_valid) = self.decode_general(tail_rem, (if IS_DYN { base } else { 0 }, tracker, section_size), (acc, req), scratch, max_field_section_size)?;
         if IS_DYN && let Some(fw) = full_wire {
-            if Self::admit_dyn_wire_into_fast(scratch.fast_mut(), Some(fw), final_sz, sig, res) {
-                scratch.fast_dyn_wire_len = fw.len() as u16;
-            }
-            self.store_dyn_dec_cache_general(fw, res, sig, final_sz, scratch);
+            self.admit_and_store_dyn_general(fw, res, sig, final_sz, scratch);
         }
         Ok((res, final_sz, req_out, req_valid))
     }
@@ -3627,12 +3624,16 @@ impl QpackDecoder {
         if let Some(fw) = full_wire
             && !scratch.is_empty()
         {
-            if Self::admit_dyn_wire_into_fast(scratch.fast_mut(), Some(fw), final_sz, sig, res) {
-                scratch.fast_dyn_wire_len = fw.len() as u16;
-            }
-            self.store_dyn_dec_cache_general(fw, res, sig, final_sz, scratch);
+            self.admit_and_store_dyn_general(fw, res, sig, final_sz, scratch);
         }
         Ok(res)
+    }
+    #[inline]
+    fn admit_and_store_dyn_general(&mut self, fw: &[u8], res: u64, sig: u128, final_sz: usize, scratch: &mut QpackScratch) {
+        if Self::admit_dyn_wire_into_fast(scratch.fast_mut(), Some(fw), final_sz, sig, res) {
+            scratch.fast_dyn_wire_len = fw.len() as u16;
+        }
+        self.store_dyn_dec_cache_general(fw, res, sig, final_sz, scratch);
     }
     #[inline(always)]
     fn admit_dyn_wire_into_fast(fast: &mut FastCacheMeta, full_wire: Option<&[u8]>, final_sz: usize, sig: u128, ric: u64) -> bool {

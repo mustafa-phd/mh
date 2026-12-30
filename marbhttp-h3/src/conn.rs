@@ -2892,6 +2892,12 @@ impl H3Connection {
         }
         Ok(Some(wlen))
     }
+    #[inline(always)]
+    fn check_tpl_cached_outbound<'a>(
+        hdr_sec: &SecureConfig, max_fs: Option<u64>, req_m: RequestMethod, hdr_count: usize, flags: (bool, bool, bool), body: (usize, bool), tpl: (u8, &[u8], &[u8], u64, u16, crate::qpack_enc::OutboundMeta),
+    ) -> Result<Option<OutboundChecked<'a>>, H3Error> {
+        OutboundVal::check_tpl_cached_raw(tpl, hdr_sec, max_fs, req_m, hdr_count, flags, (body.0, body.1, true))
+    }
     #[inline(never)]
     fn try_encode_static_tpl_fused(
         &mut self, stream_id: u64, headers: &[(&[u8], &[u8])], sens_mask: u32, (is_trailers, is_client_req, track_prio, req_m): (bool, bool, bool, RequestMethod), (body_len, fin): (usize, bool), out: &mut dyn ByteSink,
@@ -2899,16 +2905,9 @@ impl H3Connection {
         let Some(enc) = self.encoder.as_deref_mut() else {
             return Ok(None);
         };
+        let (hdr_sec, max_fs) = (&self.config.header_security, self.peer_settings.max_field_section_size);
         if let Some((written, checked)) = enc.try_encode_framed_static_tpl(headers, sens_mask, out, |vk, vn, vv, fts, fmv, meta| {
-            OutboundVal::check_tpl_cached_raw(
-                (vk, vn, vv, fts, fmv, meta),
-                &self.config.header_security,
-                self.peer_settings.max_field_section_size,
-                req_m,
-                headers.len(),
-                (is_trailers, is_client_req, track_prio),
-                (body_len, fin, true),
-            )
+            Self::check_tpl_cached_outbound(hdr_sec, max_fs, req_m, headers.len(), (is_trailers, is_client_req, track_prio), (body_len, fin), (vk, vn, vv, fts, fmv, meta))
         })? {
             self.apply_outbound_post_state(stream_id, checked, is_trailers, fin);
             return Ok(Some((written, checked.expected_body, checked.is_info, checked.merged_prio)));
@@ -2924,11 +2923,11 @@ impl H3Connection {
         let (cfg, peer, seed, cap) = (&self.config, self.peer_settings, self.streams.hash_seed(), self.metadata_cap());
         let enc = self.encoder.get_or_insert_with(|| Self::alloc_encoder_box(cfg, peer, seed, cap));
         let is_static = enc.is_static_only();
+        let (hdr_sec, max_fs, flags) = (&self.config.header_security, self.peer_settings.max_field_section_size, (is_trailers, is_client_req, track_prio));
         if is_static {
             if !enc.last_was_static_tpl()
                 && let Some((wire, meta)) = enc.try_encode_framed_static_cached_slice(headers, sens_mask)
-                && let Some(checked) =
-                    OutboundVal::check_cached_raw(meta, &self.config.header_security, self.peer_settings.max_field_section_size, req_m, headers.len(), (is_trailers, is_client_req, track_prio), (body_len, fin, true))?
+                && let Some(checked) = OutboundVal::check_cached_raw(meta, hdr_sec, max_fs, req_m, headers.len(), flags, (body_len, fin, true))?
             {
                 let written = wire.len();
                 out.try_extend_from_slice(wire).map_err(H3Error::from)?;
@@ -2942,24 +2941,14 @@ impl H3Connection {
             (stream_id, sens_mask, encoder_stream_out.is_some()),
             headers,
             out,
-            |meta| OutboundVal::check_cached_raw(meta, &self.config.header_security, self.peer_settings.max_field_section_size, req_m, headers.len(), (is_trailers, is_client_req, track_prio), (body_len, fin, true)),
-            |vk, vn, vv, fts, fmv, meta| {
-                OutboundVal::check_tpl_cached_raw(
-                    (vk, vn, vv, fts, fmv, meta),
-                    &self.config.header_security,
-                    self.peer_settings.max_field_section_size,
-                    req_m,
-                    headers.len(),
-                    (is_trailers, is_client_req, track_prio),
-                    (body_len, fin, true),
-                )
-            },
+            |meta| OutboundVal::check_cached_raw(meta, hdr_sec, max_fs, req_m, headers.len(), flags, (body_len, fin, true)),
+            |vk, vn, vv, fts, fmv, meta| Self::check_tpl_cached_outbound(hdr_sec, max_fs, req_m, headers.len(), flags, (body_len, fin), (vk, vn, vv, fts, fmv, meta)),
         )? {
             return Ok(self.complete_outbound_headers(stream_id, written, checked, is_trailers, fin));
         }
         let (cfg, peer, seed, cap) = (&self.config, self.peer_settings, self.streams.hash_seed(), self.metadata_cap());
         let enc = self.encoder.get_or_insert_with(|| Self::alloc_encoder_box(cfg, peer, seed, cap));
-        let mut val = Self::make_outbound_val(&self.config.header_security, self.peer_settings.max_field_section_size, req_m, base_prio, headers.len(), (is_trailers, is_client_req, track_prio), (body_len, fin, true));
+        let mut val = Self::make_outbound_val(&self.config.header_security, self.peer_settings.max_field_section_size, req_m, base_prio, headers.len(), flags, (body_len, fin, true));
         let encoded = if is_static {
             enc.encode_framed_static_fused_miss(headers, sens_mask, out, encoder_stream_out.as_deref_mut(), &mut val)?
         } else {
@@ -2975,9 +2964,7 @@ impl H3Connection {
                 enc.encode_framed_headers_with_sens_mask(stream_id, headers, sens_mask, out, encoder_stream_out)
             }
         })?;
-        self.inc_stat_1(0);
-        self.add_stat_bytes(2, res.0);
-        self.emit_qlog_frame(true, stream_id, 0x01, res.0 as u64);
+        self.record_outbound_hdr_stats(stream_id, res.0);
         Ok(res)
     }
     #[inline(never)]
@@ -3625,6 +3612,13 @@ impl H3Connection {
         res?;
         Ok(H3Event::Trailers { stream_id })
     }
+    #[inline]
+    fn record_resp_priority(&mut self, stream_id: u64, resp_prio: Option<H3Priority>) {
+        if let Some(prio) = resp_prio {
+            let cap = self.metadata_cap();
+            self.streams.record_priority(stream_id, prio, true, cap, self.qpack.is_stream_blocked(stream_id));
+        }
+    }
     #[cold]
     #[inline(never)]
     fn finalize_client_response_inner<'a>(&mut self, stream_id: u64, ric: u64, fin: bool) -> Result<H3Event<'a>, H3Error> {
@@ -3650,10 +3644,7 @@ impl H3Connection {
             } else if let Some(st) = new_st {
                 self.streams.insert(stream_id, st);
             }
-            if let Some(prio) = resp_prio {
-                let cap = self.metadata_cap();
-                self.streams.record_priority(stream_id, prio, true, cap, self.qpack.is_stream_blocked(stream_id));
-            }
+            self.record_resp_priority(stream_id, resp_prio);
             return Ok(H3Event::InformationalResponse { stream_id, head });
         }
         let req_method = self.streams.request_method(stream_id);
@@ -3697,10 +3688,7 @@ impl H3Connection {
             } else {
                 self.streams.insert(stream_id, st_body);
             }
-            if let Some(prio) = resp_prio {
-                let cap = self.metadata_cap();
-                self.streams.record_priority(stream_id, prio, true, cap, self.qpack.is_stream_blocked(stream_id));
-            }
+            self.record_resp_priority(stream_id, resp_prio);
         }
         Ok(H3Event::Response { stream_id, head, fin })
     }

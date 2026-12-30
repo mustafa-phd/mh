@@ -1,57 +1,17 @@
 //! Integration tests for custom extension unidirectional streams, connection stats snapshots,
 //! and opt-in IETF `http3-16` qlog observer hooks on `H3Connection` and `H3TransportDriver`.
 
-#[path = "common/mock_transport.rs"]
-mod mock_transport;
+#[path = "common/core.rs"]
+mod common;
 
+use common::{bidi_stream, cli, cli_cfg, drv_tr, feed_bidi_ok, feed_uni, feed_uni_ok, mk_req, req4, srv, srv_cfg};
 use marbhttp_h3::{
-    encode_h3_frame, encode_varint_vec, H3Config, H3Connection, H3Error, H3ErrorCode, H3Event, H3Frame, H3FrameHeader, H3QlogEvent, H3QlogObserver, H3QlogOwner, H3TransportDriver, HeaderMap, QpackEncoder, QuicTransport,
-    SliceSink, TransportEvent, UniStreamType, MAX_VARINT,
+    encode_h3_frame, encode_varint_vec, H3Config, H3Error, H3ErrorCode, H3Event, H3Frame, H3FrameHeader, H3QlogEvent, H3QlogObserver, H3QlogOwner, HeaderMap, QuicTransport, SliceSink, UniStreamType, MAX_VARINT,
 };
-use mock_transport::MockTransport;
 use std::sync::{Arc, Mutex};
 
-fn srv() -> H3Connection {
-    H3Connection::new_established(H3Config::new())
-}
-fn srv_cfg(c: H3Config) -> H3Connection {
-    H3Connection::new_established(c)
-}
-fn cli() -> H3Connection {
-    H3Connection::new_client_established(H3Config::new())
-}
-fn cli_cfg(c: H3Config) -> H3Connection {
-    H3Connection::new_client_established(c)
-}
-fn drv_tr(c: H3Connection) -> (H3TransportDriver, MockTransport) {
-    (H3TransportDriver::new(c), MockTransport::default())
-}
-fn req4<'a>(m: &'a [u8], a: &'a [u8], p: &'a [u8]) -> [(&'a [u8], &'a [u8]); 4] {
-    [(b":method", m), (b":scheme", b"https"), (b":authority", a), (b":path", p)]
-}
-fn mk_req(m: &[u8], a: &[u8], p: &[u8]) -> Vec<u8> {
-    let (mut e, mut fs, mut o) = (QpackEncoder::new(0, true), Vec::new(), Vec::new());
-    e.encode_field_section(&req4(m, a, p), &mut fs, None);
-    encode_h3_frame(&H3Frame::Headers { encoded_field_section: &fs }, &mut o).unwrap();
-    o
-}
-fn bidi_stream(s: &[(u64, Vec<u8>, bool)], id: u64) -> (Vec<u8>, bool) {
-    s.iter().filter(|(sid, _, _)| *sid == id).fold((Vec::new(), false), |(mut o, f), (_, b, fin)| {
-        o.extend_from_slice(b);
-        (o, f || *fin)
-    })
-}
 fn uni_fin_bytes(uni_fin: &[(u64, Vec<u8>, bool)], id: u64) -> (Vec<u8>, bool) {
     bidi_stream(uni_fin, id)
-}
-fn feed_uni<F: FnMut(H3Event<'_>, &H3Connection)>(d: &mut H3TransportDriver, t: &mut MockTransport, stream_id: u64, data: &[u8], fin: bool, cb: F) -> Result<(), H3Error> {
-    d.process_event(t, TransportEvent::UniStreamData { stream_id, data, fin }, cb)
-}
-fn feed_uni_ok(d: &mut H3TransportDriver, t: &mut MockTransport, stream_id: u64, data: &[u8], fin: bool) -> Result<(), H3Error> {
-    feed_uni(d, t, stream_id, data, fin, |_, _| {})
-}
-fn feed_bidi_ok(d: &mut H3TransportDriver, t: &mut MockTransport, stream_id: u64, data: &[u8], fin: bool) -> Result<(), H3Error> {
-    d.process_event(t, TransportEvent::BidiStreamData { stream_id, data, fin }, |_, _| {})
 }
 
 #[derive(Default)]

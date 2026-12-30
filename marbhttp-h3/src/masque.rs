@@ -932,16 +932,17 @@ const fn fold_ones_complement(mut sum: u32) -> u16 {
 pub fn ipv4_checksum(data: &[u8]) -> u16 {
     fold_ones_complement(ones_complement_sum(0, data))
 }
+#[inline]
+fn icmpv6_pseudo_sum(src: Ipv6Addr, dst: Ipv6Addr, payload_len: usize) -> u32 {
+    let mut sum = ones_complement_sum(0, &src.octets());
+    sum = ones_complement_sum(sum, &dst.octets());
+    sum = ones_complement_sum(sum, &(payload_len as u32).to_be_bytes());
+    sum + IP_PROTOCOL_ICMPV6 as u32
+}
 #[doc = "Computes the RFC 4443 §2.3 / RFC 8200 §8.1 ICMPv6 checksum over the IPv6 pseudo-header (`src`, `dst`, `icmpv6_packet.len()`, `58`) and `icmpv6_packet`."]
 #[inline]
 pub fn icmpv6_checksum(src: Ipv6Addr, dst: Ipv6Addr, icmpv6_packet: &[u8]) -> u16 {
-    let mut sum = ones_complement_sum(0, &src.octets());
-    sum = ones_complement_sum(sum, &dst.octets());
-    let len_be = (icmpv6_packet.len() as u32).to_be_bytes();
-    sum = ones_complement_sum(sum, &len_be);
-    sum += IP_PROTOCOL_ICMPV6 as u32;
-    sum = ones_complement_sum(sum, icmpv6_packet);
-    fold_ones_complement(sum)
+    fold_ones_complement(ones_complement_sum(icmpv6_pseudo_sum(src, dst, icmpv6_packet.len()), icmpv6_packet))
 }
 #[inline]
 fn verify_ipv4_checksum(header: &[u8]) -> bool {
@@ -1030,15 +1031,14 @@ fn build_icmpv4_error_dyn(src: Ipv4Addr, invoking_packet: &[u8], error: Icmpv4Er
     ip_hdr[16..20].copy_from_slice(&dst.octets());
     let ip_csum = ipv4_checksum(&ip_hdr);
     ip_hdr[10..12].copy_from_slice(&ip_csum.to_be_bytes());
-    let (icmp_type, icmp_code, rest) = error.header_fields();
-    let mut icmp_hdr = [icmp_type, icmp_code, 0, 0, rest[0], rest[1], rest[2], rest[3]];
-    let icmp_sum = ones_complement_sum(ones_complement_sum(0, &icmp_hdr), embedded);
-    icmp_hdr[2..4].copy_from_slice(&fold_ones_complement(icmp_sum).to_be_bytes());
-    write_icmp_parts(out, &ip_hdr, &icmp_hdr, embedded)
+    write_icmp_error(out, &ip_hdr, 0, error.header_fields(), embedded)
 }
-fn write_icmp_parts(out: &mut dyn ByteSink, ip_hdr: &[u8], icmp_hdr: &[u8; 8], embedded: &[u8]) -> Result<usize, IpPacketError> {
+fn write_icmp_error(out: &mut dyn ByteSink, ip_hdr: &[u8], pseudo_sum: u32, (icmp_type, icmp_code, rest): (u8, u8, [u8; 4]), embedded: &[u8]) -> Result<usize, IpPacketError> {
+    let mut icmp_hdr = [icmp_type, icmp_code, 0, 0, rest[0], rest[1], rest[2], rest[3]];
+    let sum = ones_complement_sum(ones_complement_sum(pseudo_sum, &icmp_hdr), embedded);
+    icmp_hdr[2..4].copy_from_slice(&fold_ones_complement(sum).to_be_bytes());
     let start = out.len();
-    if out.try_extend_from_slice(ip_hdr).is_err() || out.try_extend_from_slice(icmp_hdr).is_err() || out.try_extend_from_slice(embedded).is_err() {
+    if out.try_extend_from_slice(ip_hdr).is_err() || out.try_extend_from_slice(&icmp_hdr).is_err() || out.try_extend_from_slice(embedded).is_err() {
         out.truncate(start);
         return Err(IpPacketError::BufferTooSmall);
     }
@@ -1097,16 +1097,7 @@ fn build_icmpv6_error_dyn(src: Ipv6Addr, invoking_packet: &[u8], error: Icmpv6Er
     ip_hdr[7] = 64;
     ip_hdr[8..24].copy_from_slice(&src.octets());
     ip_hdr[24..40].copy_from_slice(&dst.octets());
-    let (icmp_type, icmp_code, rest) = error.header_fields();
-    let mut icmp_hdr = [icmp_type, icmp_code, 0, 0, rest[0], rest[1], rest[2], rest[3]];
-    let mut sum = ones_complement_sum(0, &src.octets());
-    sum = ones_complement_sum(sum, &dst.octets());
-    sum = ones_complement_sum(sum, &(payload_len as u32).to_be_bytes());
-    sum += IP_PROTOCOL_ICMPV6 as u32;
-    sum = ones_complement_sum(sum, &icmp_hdr);
-    sum = ones_complement_sum(sum, embedded);
-    icmp_hdr[2..4].copy_from_slice(&fold_ones_complement(sum).to_be_bytes());
-    write_icmp_parts(out, &ip_hdr, &icmp_hdr, embedded)
+    write_icmp_error(out, &ip_hdr, icmpv6_pseudo_sum(src, dst, payload_len), error.header_fields(), embedded)
 }
 #[doc = "Builds a complete RFC 4443 / RFC 9484 IPv6 + ICMPv6 error packet addressed to `invoking_packet`'s source IP with accurate IPv6 pseudo-header checksum, capped at 1280 bytes total."]
 #[inline(always)]
