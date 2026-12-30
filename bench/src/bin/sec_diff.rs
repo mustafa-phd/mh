@@ -375,6 +375,57 @@ fn run_sec_diff_with_stride(trunc_stride: usize) -> SecDiffReport {
             fail_if(13, tg.record_progress(10, Duration::from_secs(0)).is_err(), "BODY-TIMEOUT-INIT-FAILED");
             fail_if(13, tg.record_progress(1, Duration::from_secs(2)) != Err(BodyTimeoutError::ThroughputTooLow), "BODY-TIMEOUT-SLOWLORIS-ACCEPTED");
             fail_if(13, tg.record_progress(10_000, Duration::from_secs(2)) != Err(BodyTimeoutError::ThroughputTooLow), "BODY-TIMEOUT-LATCH-BYPASSED");
+            {
+                // Wave 90-91 security checks: RFC 9530 digest tamper, decompression allowlist, zstd dict mismatch.
+                use marbhttp_body::codec::{AllowedEncodings, ZstdDecoder, ZstdDecoderDictionary, ZstdEncoder, ZstdEncoderDictionary};
+                use marbhttp_body::digest::{BodyDigestHasher, DigestAlgorithms};
+                use marbhttp_body_secure::digest::{DigestVerifier, DigestVerifyError};
+                use marbhttp_header_secure::digest::ContentDigest;
+                let mut h = BodyDigestHasher::new(DigestAlgorithms::sha256());
+                h.update(b"authentic-body");
+                let sfv = h.finalize().to_sfv_vec().unwrap_or_default();
+                let cd_ok = ContentDigest::parse(&sfv).ok().and_then(|cd| DigestVerifier::from_content_digest(&cd).ok()).is_some_and(|mut v| {
+                    v.update(b"tampered-body");
+                    v.verify() == Err(DigestVerifyError::DigestMismatch)
+                });
+                fail_if(13, !cd_ok, "RFC9530-DIGEST-TAMPER-ACCEPTED");
+                let allow_only_gz = SecureDecompressionConfig::new().with_allowed_encodings(AllowedEncodings::none().with_gzip(true));
+                fail_if(13, allow_only_gz.decoder_for_encoding(b"zstd").is_ok(), "DECOMP-ALLOWLIST-ZSTD-BYPASSED");
+                fail_if(13, allow_only_gz.decoder_for_encoding(b"br").is_ok(), "DECOMP-ALLOWLIST-BR-BYPASSED");
+                let enc_d = ZstdEncoderDictionary::from_raw(b"dict-A-shared-content-0123456789abcdef").ok();
+                let wrong_d = ZstdDecoderDictionary::from_raw(b"dict-B-different-content-fedcba9876543210").ok();
+                if let (Some(ed), Some(wd)) = (enc_d, wrong_d) {
+                    let src = b"dict-A-shared-content-0123456789abcdef-payload";
+                    let mut zw = [0u8; 128];
+                    if let Ok(ep) = ZstdEncoder::new().with_checksum(true).with_dictionary(ed).process(src, &mut zw, true) {
+                        let mut zout = [0u8; 128];
+                        let wrong_ok = ZstdDecoder::with_dictionary(wd).process(&zw[..ep.produced], &mut zout, true).is_ok_and(|dp| &zout[..dp.produced] == src);
+                        fail_if(13, wrong_ok, "ZSTD-WRONG-DICT-ACCEPTED");
+                    }
+                }
+            }
+            {
+                // Wave 90-91 header-secure & H3/H2 security checks: CookieJar SameSite/CHIPS, CORS PNA, Forwarded CIDR, Proxy-Status, WebTransport OriginPolicy, GOAWAY disposition.
+                use marbhttp_header_secure::{
+                    cookie::{CookieJar, CookieRequestContext},
+                    cors::{CorsAllowedOrigins, CorsMethod, CorsMethodMask, CorsPolicy, CorsRejectReason},
+                    forwarded::{resolve_x_forwarded_for_client_cidrs, Ipv4Cidr},
+                    IpCidr,
+                };
+                let mut jar = CookieJar::with_seed(91);
+                let _ = jar.store_raw_in_context(b"s=1; Path=/; Secure; SameSite=Strict", b"api.example", b"/", true, 1_700_000_000, CookieRequestContext::SAME_SITE);
+                let mut xs_hdr = Vec::new();
+                let _ = jar.write_cookie_header_in_context(b"api.example", b"/", true, 1_700_000_001, CookieRequestContext::CROSS_SITE_SUBRESOURCE, &mut xs_hdr);
+                fail_if(14, !xs_hdr.is_empty(), "COOKIE-JAR-SAMESITE-STRICT-LEAKED-CROSS-SITE");
+                let mut mm = CorsMethodMask::EMPTY;
+                mm.insert(CorsMethod::Get);
+                let pna_pol = CorsPolicy::new(CorsAllowedOrigins::Exact(b"https://app.example")).with_methods(mm);
+                fail_if(14, pna_pol.evaluate_preflight_with_pna(Some(b"https://app.example"), Some(b"GET"), None, Some(b"true")) != Err(CorsRejectReason::PrivateNetworkNotAllowed), "CORS-PNA-BYPASSED");
+                let trusted = [IpCidr::V4(Ipv4Cidr::parse(b"10.0.0.0/8").expect("valid cidr"))];
+                fail_if(14, resolve_x_forwarded_for_client_cidrs([b"1.2.3.4, 198.51.100.7".as_slice()], &trusted) != Ok(Some(b"198.51.100.7".as_slice())), "FORWARDED-CIDR-SPOOF-ACCEPTED");
+                fail_if(12, marbhttp_h3::check_same_origin(b"https://evil.example", b"https", b"wt.example"), "WT-CROSS-ORIGIN-ACCEPTED");
+                fail_if(12, marbhttp_h3::masque::parse_proxy_status(b"edge; error=bad\r\nX-Inject: 1").is_ok(), "PROXY-STATUS-CRLF-ACCEPTED");
+            }
         }
         {
             use marbhttp_header_secure::{HeaderMap, KnownHeader};

@@ -29,6 +29,10 @@ const TOKS: &[&[u8]] = &[
     b"\x28\xb5\x2f\xfd",
     b"\x0b\x00\x80hi\x03",
     b"\x1f\x8b\x08\x1e",
+    b"; Partitioned",
+    b"/24",
+    b"; error=connection_timeout",
+    b"sha-256=:",
 ];
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

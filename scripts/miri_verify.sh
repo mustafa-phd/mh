@@ -155,7 +155,7 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
         no_std_core_age_and_freshness_calculation \
         no_std_core_vary_matches_and_meta
     run_miri "marbhttp-header/cache_policy_alloc_quick" -p marbhttp-header --test cache_policy_alloc -- cache_policy_allocation_budgets
-    run_miri "marbhttp-header/hot_path_opt_quick" --no-default-features -p marbhttp-header --test hot_path_opt_tests -- \
+    run_miri "marbhttp-header/hot_path_opt_quick" --no-default-features --features alloc -p marbhttp-header --test hot_path_opt_tests -- \
         accept_8_range_cache_and_negotiate_tiers \
         accept_encoding_and_media_type_staged_encoders
     run_miri "marbhttp-header/parsers_uri_resume" --no-default-features -p marbhttp-header --test parsers_uri_resume -- uri_path_helpers_short_and_simd_lengths
@@ -171,7 +171,9 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
         http_date_parsing_and_formatting
     run_miri "marbhttp-header-secure/cookie_jar_quick" --no-default-features --features alloc -p marbhttp-header-secure --test cookie_jar -- \
         cookie_jar_rfc6265_storage_replacement_and_sorting \
-        cookie_jar_security_prefixes_ip_literals_psl_and_flags
+        cookie_jar_security_prefixes_ip_literals_psl_and_flags \
+        cookie_jar_rfc6265bis_samesite_request_context_filtering \
+        cookie_jar_chips_partition_key_isolation_and_lifecycle
     run_miri "marbhttp-header-secure/csp_and_codecs_quick" --no-default-features -p marbhttp-header-secure --test csp_and_codecs -- \
         csp_directive_classification_and_parsing \
         altsvc_rfc7838_parse_encode_and_typed_header
@@ -201,12 +203,18 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
         cors_policy_expose_headers_apply_to_headers_and_large_allowlist \
         core_typed_headers_and_credentials_encode_roundtrips
     run_miri "marbhttp-header-secure/compact_framing" --no-default-features -p marbhttp-header-secure --test compact_framing_validator -- hop_by_hop_and_protected_target_predicates_nostd
-    run_miri "marbhttp-header-secure/cors_forwarded_auth" --no-default-features -p marbhttp-header-secure --test cors_forwarded_auth -- cors_origin_and_all_access_control_headers
+    run_miri "marbhttp-header-secure/cors_forwarded_auth" --no-default-features -p marbhttp-header-secure --test cors_forwarded_auth -- \
+        cors_origin_and_all_access_control_headers \
+        forwarded_cidr_primitives_and_multi_header_resolution
+    run_miri "marbhttp-header-secure/cors_pna_vary_alloc" --no-default-features --features alloc -p marbhttp-header-secure --test cors_forwarded_auth -- \
+        cors_private_network_access_preflight_policy_and_compiled \
+        cors_pna_header_emission_and_canonical_vary_merging \
+        forwarded_multi_header_resolution_from_header_map_get_all
     run_miri "marbhttp-header-secure/browser_sec_and_cors" --no-default-features -p marbhttp-header-secure --test browser_sec_and_cors -- \
         browser_security_headers_round_trip_and_errors \
         fetch_metadata_csrf_resource_isolation_policy \
         cors_policy_actual_and_preflight_evaluation
-    run_miri "marbhttp-header-secure/uri_cookie_sink" --no-default-features -p marbhttp-header-secure --test uri_cookie_sink -- uri_percent_decode_fast_and_slow_paths
+    run_miri "marbhttp-header-secure/uri_cookie_sink" --no-default-features --features alloc -p marbhttp-header-secure --test uri_cookie_sink -- uri_percent_decode_fast_and_slow_paths
     run_miri "marbhttp-body/body_trait" --no-default-features -p marbhttp-body --test body_trait
     run_miri "marbhttp-body/chunked_quick" --no-default-features -p marbhttp-body --test chunked -- chunked_long_hex_overhead_and_short_trailer_guards::chunked_long_hex_varied_sizes_and_split_reads
     run_miri "marbhttp-body/competitor_parity_quick" --no-default-features --features alloc -p marbhttp-body --test competitor_parity -- \
@@ -239,8 +247,21 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
         zstd_content_encoding_and_defaults_no_std \
         raw_rle_skippable_multiframe_and_1byte_streaming \
         prealloc_window_rejection_dict_rejection_checksum_trailing_eof_and_latching
+    run_miri "marbhttp-body/digest_quick" --no-default-features -p marbhttp-body --test digest -- \
+        sha256_fips_180_4_vectors_and_streaming \
+        sha512_fips_180_4_vectors_and_streaming \
+        rfc9530_sfv_formatting_and_want_negotiation_no_std
+    run_miri "marbhttp-body/zstd_dict_quick" --no-default-features --features alloc -p marbhttp-body --test zstd_dict -- \
+        zstd_raw_dictionary_roundtrip_compression_and_reset \
+        zstd_dictionary_bounds_and_validation_errors
     run_miri "marbhttp-body/std_body_trait" -p marbhttp-body --test body_trait
     run_miri "marbhttp-body-secure/body_trait" --no-default-features -p marbhttp-body-secure --test body_trait
+    run_miri "marbhttp-body-secure/decompression_policy_quick" --no-default-features --features alloc -p marbhttp-body-secure --test decompression_policy -- \
+        allowed_encodings_bitmask_and_defaults_no_std \
+        secure_decompression_allowlist_and_gzip_header_cap_alloc
+    run_miri "marbhttp-body-secure/digest_verify_quick" --no-default-features -p marbhttp-body-secure --test digest_verify -- \
+        constant_time_eq_and_verifier_no_std \
+        verify_digest_body_streaming_pass_and_tamper_no_std
     run_miri "marbhttp-body-secure/chunked_quick" --no-default-features -p marbhttp-body-secure --test chunked -- rfc9110_trailer_header_parsing_and_inbound_chunked_allowlisting
     run_miri "marbhttp-body-secure/competitor_parity_quick" --no-default-features --features alloc -p marbhttp-body-secure --test competitor_parity -- \
         secure_multipart_body_builder_send_and_policy_enforcement \
@@ -270,7 +291,9 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
     run_miri "marbhttp-h2/sched" --no-default-features -p marbhttp-h2 --test suite -- sched::
     run_miri "marbhttp-h2/conn_quick" --no-default-features -p marbhttp-h2 --test suite -- \
         conn::inbound_2xx_connect_cl_outbound_secure_config_and_bdp_clamp \
-        conn::extended_connect_capsule_send_feed_and_reset_cleanup
+        conn::extended_connect_capsule_send_feed_and_reset_cleanup \
+        conn::goaway_aborted_streams_and_active_streams_iterator \
+        conn::wave91d_priority_update_field_cap_and_self_dependency_scopes
     run_miri "marbhttp-h2/capsule_quick" --no-default-features -p marbhttp-h2 --test suite -- \
         capsule::capsule_half_closed_local_eof_complete_and_split
     run_miri "marbhttp-h2/extensions_quick" --no-default-features -p marbhttp-h2 --test suite -- \
@@ -285,7 +308,8 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
         hpack::hpack_encode_never_indexed_flushes_pending_dynamic_table_size_updates \
         hpack::hpack_inline_provenance_poisoning_blocked_across_static_and_large_blocks \
         hpack::hpack_stale_lazy_flags_reset_across_all_decode_paths \
-        hpack::hpack_tx_pending_wraparound_clears_real_table_and_rolls_back_atomically
+        hpack::hpack_tx_pending_wraparound_clears_real_table_and_rolls_back_atomically \
+        hpack::wave91d_sensitive_headers_never_cached_and_tail_provenance_and_dyn_bloom
     run_miri "marbhttp-h2/h2c_quick" --no-default-features -p marbhttp-h2 --test suite -- \
         h2c::static_table_single_rodata_buffer_and_fused_h2c_settings
     run_miri "marbhttp-h2/suite_quick" --no-default-features -p marbhttp-h2 --test suite -- \
@@ -308,7 +332,8 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
         api_parity::settings_supports_64_unknown_entries_and_rejects_duplicates_and_overflow \
         api_parity::quic_lifecycle_rejects_packet_number_above_max_varint \
         api_parity::public_sans_io_priority_scheduler_rfc9218_ordering_blocking_and_reprioritize \
-        api_parity::opt_in_extension_frames_control_request_push_and_reserved_rejection
+        api_parity::opt_in_extension_frames_control_request_push_and_reserved_rejection \
+        api_parity::goaway_stream_disposition_and_error_retryability_helpers
     run_miri "marbhttp-h3/ext_uni_qlog_stats_quick" --no-default-features -p marbhttp-h3 --test ext_uni_qlog_stats -- \
         extension_uni_stream_registration_validation_and_conn_delivery \
         connection_stats_and_qlog_observer_end_to_end
@@ -318,15 +343,19 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
     run_miri "marbhttp-h3/transport_quick" --no-default-features -p marbhttp-h3 --test transport -- \
         invalid_response_headers_with_priority_do_not_mutate_stream_priority \
         stream_registry_slow_displaced_and_method_table_lru_and_out_stream_bounded_id_set \
-        driver_send_and_receive_extension_frames_control_and_request
+        driver_send_and_receive_extension_frames_control_and_request \
+        webtransport_driver_typed_helpers_reject_non_session_and_critical_streams
     run_miri "marbhttp-h3/push_wt_capsules_quick" --no-default-features -p marbhttp-h3 --test push_wt_capsules -- \
         outbound_webtransport_uni_bidi_streams_and_capsules_roundtrip \
         push_promise_lifecycle_validation_and_error_guards \
-        wt_draft15_settings_protocol_capsules_and_flow_control
+        wt_draft15_settings_protocol_capsules_and_flow_control \
+        webtransport_request_validation_and_origin_policy \
+        webtransport_typed_driver_helpers
     run_miri "marbhttp-h3/masque_quick" --no-default-features -p marbhttp-h3 --test masque -- \
         masque_datagram_context_id_roundtrip_and_h3_composition \
         masque_connect_ip_capsules_ipv4_ipv6_roundtrip_and_validation \
-        masque_end_to_end_connect_udp_and_connect_ip_over_h3_connection
+        masque_end_to_end_connect_udp_and_connect_ip_over_h3_connection \
+        masque_proxy_status_codec_and_error_mapping
     run_miri "marbhttp-h3/conformance_and_parity_quick" --no-default-features -p marbhttp-h3 --test conformance_and_parity -- \
         qpack_two_hit_admission_prevents_rotating_header_thrashing \
         masque_rfc9484_address_request_zero_and_route_overlap_and_dot_segments \
@@ -336,7 +365,11 @@ fi
 if [ "$MODE" = "full" ] || [ "$MODE" = "check-targets" ]; then
     # Cover all marbhttp-header no_std, alloc, and std integration suites cleanly,
     # skipping only the two large-buffer/length-sweep tests that are prohibitively slow under Miri.
-    run_miri "marbhttp-header/no_std" --no-default-features -p marbhttp-header --lib --tests -- \
+    # (`hot_path_opt_tests` and `uri_cookie_sink` require `alloc` and are covered by the `/alloc` and `/std` runs.)
+    run_miri "marbhttp-header/no_std" --no-default-features -p marbhttp-header --lib \
+        --test api_and_perf --test avx2_uri_range_security_parity --test builders \
+        --test cache_policy --test cache_policy_alloc --test content_and_preconditions \
+        --test parsers_uri_resume --test perf_security_opt --test simd_parity --test suite -- \
         --skip fused_simd_large_head_over_256kib_regression \
         --skip simd_length_sweep_byte_pairs_and_tier_parity
     run_miri "marbhttp-header/alloc" --no-default-features --features alloc -p marbhttp-header --lib --tests -- \
@@ -345,7 +378,11 @@ if [ "$MODE" = "full" ] || [ "$MODE" = "check-targets" ]; then
     run_miri "marbhttp-header/std" -p marbhttp-header --lib --tests -- \
         --skip fused_simd_large_head_over_256kib_regression \
         --skip simd_length_sweep_byte_pairs_and_tier_parity
-    run_miri "marbhttp-header-secure" --no-default-features -p marbhttp-header-secure --lib --tests
+    run_miri "marbhttp-header-secure" --no-default-features -p marbhttp-header-secure --lib \
+        --test browser_sec_and_cors --test compact_framing_validator --test competitor_parity \
+        --test cookie_jar --test cors_forwarded_auth --test csp_and_codecs --test foundations_q01 \
+        --test header_map_and_sfv --test header_map_retain --test hot_paths_and_avx2 \
+        --test parity_codecs --test security_and_unwind_regressions --test shared_primitives --test suite
     run_miri "marbhttp-header-secure/alloc" --no-default-features --features alloc -p marbhttp-header-secure --lib --tests
     run_miri "marbhttp-header-secure/std" -p marbhttp-header-secure --lib --tests
     run_miri "marbhttp-body" --no-default-features -p marbhttp-body --lib --tests

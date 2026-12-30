@@ -36,8 +36,9 @@ Runs automated static guardrails and formal verification checks across the marbh
 
 Options:
   --feature-matrix  Also run `--no-default-features`, `--no-default-features --features alloc`
-                    (HTTP/1.x + H3), and `--all-features` (HTTP/1.x + H2, plus H3
-                    `--features std,quinn-proto`) debug tests.
+                    (HTTP/1.x + H3), `--all-features` (HTTP/1.x + H2, plus H3
+                    `--features std,quinn-proto`) debug tests, and on x86_64 an
+                    `+avx2,+bmi1,+bmi2` compile check for header crates.
   --verify-antt     Require `antt` and fail non-zero if unavailable or if any proof fails.
   --verify-rattle   Require Bazel + pre-built Rattle (`MH_RATTLE_DIR`) and fail non-zero if
                     unavailable or if `bazel build //...` fails.
@@ -92,12 +93,14 @@ antt_hole_re = re.compile(r'(?<![A-Za-z0-9_])(\?[A-Za-z0-9_]*)(?![A-Za-z0-9_])')
 rt_clause_re = re.compile(r'\b(?:requires|ensures)(?:\s+[A-Za-z0-9_]+)?\s*\{([^}]*)\}')
 rt_bad_clause_op_re = re.compile(r'==>|==|!=|<=|>=')
 
-# Audited cold/infallible sites in marbhttp-*/src/ (NOT hot parser paths).
-# Any new `.expect(`, `panic!(`, or `unreachable!(` outside these files fails loudly.
-audited_cold_panic_files = {
-    "marbhttp-header/src/lib.rs",
-    "marbhttp-header-secure/src/extensions.rs",
+# Audited cold/infallible sites in marbhttp-*/src/ (NOT hot parser paths) with explicit
+# per-file maximum occurrence caps so no new `.expect(`, `panic!(`, or `unreachable!(` can
+# slip into exempted files.
+audited_cold_panic_caps = {
+    "marbhttp-header/src/lib.rs": 1,
+    "marbhttp-header-secure/src/extensions.rs": 1,
 }
+audited_cold_panic_counts = {k: 0 for k in audited_cold_panic_caps}
 
 # Hot parser/decoder/encoder paths that must remain 100% free of all panicking ops.
 hot_parser_files = {
@@ -180,8 +183,15 @@ for r in roots:
                 if cold_only_panic_re.search(code):
                     if rel in hot_parser_files:
                         errors.append(f"hot-path-panic-op: {rel}:{lineno}: {line.strip()}")
-                    elif rel not in audited_cold_panic_files:
+                    elif rel not in audited_cold_panic_caps:
                         errors.append(f"unaudited-panic-op: {rel}:{lineno}: {line.strip()}")
+                    else:
+                        audited_cold_panic_counts[rel] += 1
+                        if audited_cold_panic_counts[rel] > audited_cold_panic_caps[rel]:
+                            errors.append(
+                                f"audited-panic-cap-exceeded: {rel}:{lineno}: "
+                                f"found {audited_cold_panic_counts[rel]} > cap {audited_cold_panic_caps[rel]}: {line.strip()}"
+                            )
 
 # 4. Formal verification proof-shortcut & hole sweep across .antt, .rt, Bazel files, antt-project.json, and verification/ scripts
 bazel_names = {"BUILD", "BUILD.bazel", "MODULE.bazel"}
@@ -351,5 +361,13 @@ if [ "$RUN_FEATURE_MATRIX" -eq 1 ]; then
     bash scripts/test_debug_fast.sh --no-default-features
     bash scripts/test_debug_fast.sh --alloc
     bash scripts/test_debug_fast.sh --all-features
+    case "$(uname -m)" in
+        x86_64|amd64)
+            printf '[guardrails] Running x86_64 +avx2,+bmi1,+bmi2 check...\n'
+            RUSTFLAGS="-D warnings -C target-feature=+avx2,+bmi1,+bmi2" \
+                cargo check -p marbhttp-header -p marbhttp-header-secure --all-targets \
+                --target-dir "${CARGO_TARGET_DIR:-target}/guardrails-avx2-bmi"
+            ;;
+    esac
     printf '[guardrails] OK: full feature matrix passed.\n'
 fi
