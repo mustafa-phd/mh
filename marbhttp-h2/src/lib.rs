@@ -232,6 +232,11 @@ pub use huffman::{huffman_decode, huffman_encode, huffman_encode_into, huffman_e
 pub use marbhttp_header_secure::{is_forbidden_trailer_name, BoundedVecSink, ByteSink, ExtensiblePriority, Header, HeaderMap, RequestHead, ResponseHead, SecureConfig, SecureError, SinkOverflow, SliceSink, Span};
 pub use validate::{validate_h2_request, validate_h2_response, validate_h2_trailers, validate_h2_trailers_allowlist, Framing, H2RequestHead, H2ResponseHead, RequestMethod};
 
+#[inline(never)]
+pub(crate) fn copy_lower_ascii_outlined(dst: &mut [u8], src: &[u8]) {
+    marbhttp_header_secure::binary_http::copy_lower_ascii_swar(dst, src);
+}
+
 macro_rules! pub_aliases { ($($doc:literal => $a:ident $(<$lt:lifetime>)? = $t:ty;)*) => { $(#[doc = $doc] pub type $a $(<$lt>)? = $t;)* }; }
 pub_aliases! {
     "Alias for [`ErrorCode`] matching `marbhttp-h3::H3ErrorCode`." => H2ErrorCode = ErrorCode; "Alias for [`ErrorScope`] matching `marbhttp-h3::H3ErrorScope`." => H2ErrorScope = ErrorScope;

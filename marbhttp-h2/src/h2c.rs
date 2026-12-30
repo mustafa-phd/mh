@@ -343,9 +343,16 @@ impl<'a> CaseInsensitiveNameSet<'a> {
 #[cold]
 #[inline(never)]
 fn parse_upgrade_slow(value: &[u8], has_u: &mut bool) -> Result<(), H2Error> {
-    for t in value.split(|&b| b == b',').map(trim_ows) {
-        ensure!(!t.eq_ignore_ascii_case(b"h2"), H2Error::InvalidH2cUpgrade);
-        *has_u |= t.eq_ignore_ascii_case(b"h2c");
+    for t in value.split(|&b| b == b',').map(trim_ows).filter(|t| !t.is_empty()) {
+        if let Some(slash) = _swar::find_byte_swar(t, b'/') {
+            let (name, ver) = (&t[..slash], &t[slash + 1..]);
+            ensure!(_swar::validate_token_name(name).is_some() && _swar::validate_token_name(ver).is_some(), H2Error::InvalidH2cUpgrade);
+            ensure!(!name.eq_ignore_ascii_case(b"h2"), H2Error::InvalidH2cUpgrade);
+        } else {
+            ensure!(_swar::validate_token_name(t).is_some(), H2Error::InvalidH2cUpgrade);
+            ensure!(!t.eq_ignore_ascii_case(b"h2"), H2Error::InvalidH2cUpgrade);
+            *has_u |= t == b"h2c";
+        }
     }
     Ok(())
 }
@@ -367,8 +374,9 @@ const fn eof_err(truncated: bool) -> H2Error {
 }
 #[cold]
 #[inline(never)]
-fn parse_connection_slow<'a>(value: &'a [u8], has_u: &mut bool, has_s: &mut bool, hash_seed: u64, extra: &mut Option<alloc::boxed::Box<CaseInsensitiveNameSet<'a>>>) {
+fn parse_connection_slow<'a>(value: &'a [u8], has_u: &mut bool, has_s: &mut bool, hash_seed: u64, extra: &mut Option<alloc::boxed::Box<CaseInsensitiveNameSet<'a>>>) -> Result<(), H2Error> {
     for t in value.split(|&b| b == b',').map(trim_ows).filter(|t| !t.is_empty()) {
+        ensure!(_swar::validate_token_name(t).is_some(), H2Error::InvalidH2cUpgrade);
         if t.eq_ignore_ascii_case(b"upgrade") {
             *has_u = true;
         } else if t.eq_ignore_ascii_case(b"http2-settings") {
@@ -377,6 +385,7 @@ fn parse_connection_slow<'a>(value: &'a [u8], has_u: &mut bool, has_s: &mut bool
             extra.get_or_insert_with(|| alloc::boxed::Box::new(CaseInsensitiveNameSet::new(hash_seed))).insert(t);
         }
     }
+    Ok(())
 }
 #[cold]
 #[inline(never)]
@@ -568,6 +577,7 @@ pub(crate) fn precheck_h2c_upgrade(config: &H2Config, raw: &[u8]) -> Result<H2cP
     };
     let (method, raw_target) = (&raw[..sp1], &raw[sp1 + 1..sp2]);
     if !matches!(method, b"GET" | b"POST" | b"HEAD" | b"PUT") {
+        ensure!(method != b"PRI", H2Error::InvalidH2cUpgrade);
         validate_method(buf, Span { off: 0, len: sp1 as u32 }, cfg)?;
     }
     let fast_origin_target = !raw_target.is_empty()
@@ -682,14 +692,14 @@ fn append_h2c_header_heap(scratch: &mut HeaderBlockScratch, spilled: &mut bool, 
         hbuf.extend_from_slice(b"tetrailers");
     } else if nl <= 64 {
         let mut lower = [0u8; 64];
-        copy_lower_ascii_swar(&mut lower[..nl], name);
+        crate::copy_lower_ascii_outlined(&mut lower[..nl], name);
         hbuf.reserve(total);
         hbuf.extend_from_slice(&lower[..nl]);
         hbuf.extend_from_slice(value);
     } else {
         hbuf.reserve(total);
         hbuf.resize(no + nl, 0);
-        copy_lower_ascii_swar(&mut hbuf[no..no + nl], name);
+        crate::copy_lower_ascii_outlined(&mut hbuf[no..no + nl], name);
         hbuf.extend_from_slice(value);
     }
     hhdrs.push(SpanHeader { name: Span { off: no as u32, len: nl as u32 }, value: Span { off: (no + nl) as u32, len: vl as u32 } });
@@ -781,7 +791,7 @@ pub(crate) fn parse_h2c_upgrade_into_scratch<'a>(raw: &'a [u8], config: &H2Confi
                 }
                 H2cHdr::Upgrade => {
                     keep = false;
-                    if value.len() == 3 && (value[0] | 0x20) == b'h' && value[1] == b'2' && (value[2] | 0x20) == b'c' {
+                    if value == b"h2c" {
                         has_upgrade_h2c = true;
                     } else {
                         parse_upgrade_slow(value, &mut has_upgrade_h2c)?;
@@ -793,7 +803,7 @@ pub(crate) fn parse_h2c_upgrade_into_scratch<'a>(raw: &'a [u8], config: &H2Confi
                         (has_conn_upgrade, has_conn_settings) = (true, true);
                     } else {
                         feed_framing = true;
-                        parse_connection_slow(value, &mut has_conn_upgrade, &mut has_conn_settings, hash_seed, &mut extra_hops);
+                        parse_connection_slow(value, &mut has_conn_upgrade, &mut has_conn_settings, hash_seed, &mut extra_hops)?;
                     }
                 }
                 H2cHdr::Drop => keep = false,
@@ -827,7 +837,7 @@ pub(crate) fn parse_h2c_upgrade_into_scratch<'a>(raw: &'a [u8], config: &H2Confi
                     parts.buf[bp..end].copy_from_slice(b"tetrailers");
                 } else {
                     if !name_prelowered {
-                        copy_lower_ascii_swar(&mut parts.buf[bp..bp + nl], name);
+                        crate::copy_lower_ascii_outlined(&mut parts.buf[bp..bp + nl], name);
                     }
                     copy_short_inline(&mut parts.buf[bp + nl..end], value);
                 }

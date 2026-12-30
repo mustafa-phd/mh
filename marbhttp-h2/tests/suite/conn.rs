@@ -1689,3 +1689,137 @@ fn wave91d_priority_update_field_cap_and_self_dependency_scopes() {
     assert_eq!(fe_prio.error, H2Error::StreamProtocolError);
     assert_eq!(collect_frames(&out_prio), vec![Frame::RstStream { stream_id: sid, error_code: ErrorCode::ProtocolError }]);
 }
+
+struct NonContiguousBoundedSink {
+    buf: Vec<u8>,
+    cap: usize,
+}
+
+impl NonContiguousBoundedSink {
+    fn new(cap: usize) -> Self {
+        Self { buf: Vec::new(), cap }
+    }
+}
+
+impl marbhttp_h2::ByteSink for NonContiguousBoundedSink {
+    fn len(&self) -> usize {
+        self.buf.len()
+    }
+    fn truncate(&mut self, len: usize) {
+        self.buf.truncate(len);
+    }
+    fn try_push(&mut self, byte: u8) -> Result<(), marbhttp_h2::SinkOverflow> {
+        if self.buf.len() >= self.cap {
+            return Err(marbhttp_h2::SinkOverflow);
+        }
+        self.buf.push(byte);
+        Ok(())
+    }
+    fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), marbhttp_h2::SinkOverflow> {
+        if self.buf.len().saturating_add(bytes.len()) > self.cap {
+            return Err(marbhttp_h2::SinkOverflow);
+        }
+        self.buf.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
+#[test]
+fn queued_goaway_under_backpressure_deduplicates_and_never_wedges() {
+    let bad_settings = enc_raw_settings(&[(0x05, 1000)]);
+    let mut s = H2Connection::new(H2Config::new().with_require_preface(false).with_max_outbound_control_frames(1));
+    let mut tiny = NonContiguousBoundedSink::new(10);
+    let fe1 = s.feed_frame_into(&bad_settings, &mut tiny).unwrap_err();
+    assert_eq!((fe1.error, fe1.written, s.local_goaway_last_stream_id()), (H2Error::ProtocolError, 0, None));
+
+    // Second connection error while GOAWAY(0) is queued must NOT enqueue a duplicate GOAWAY
+    // (otherwise max_outbound_control_frames=1 would fail with OutboundControlFrameLimitExceeded).
+    let fe2 = s.feed_frame_into(&bad_settings, &mut tiny).unwrap_err();
+    assert_eq!((fe2.error, fe2.written), (H2Error::ProtocolError, 0));
+
+    // Direct send_goaway(0) while GOAWAY(0) is queued must not wedge subsequent queue flush.
+    let mut direct_out = NonContiguousBoundedSink::new(64);
+    let w_direct = s.send_goaway(0, ErrorCode::NoError, b"manual", &mut direct_out).unwrap();
+    assert_eq!(w_direct, 23);
+    assert_eq!(s.local_goaway_last_stream_id(), Some(0));
+
+    // Flushing pending replies with a valid frame drains cleanly without ProtocolError wedge.
+    let mut drain_out = NonContiguousBoundedSink::new(64);
+    let ping_wire = ping_f(false, *b"12345678");
+    let o = s.feed_frame_into(&ping_wire, &mut drain_out).unwrap();
+    assert!(matches!(o.event, H2Event::Ping { ack: false, .. }));
+    assert!(collect_frames(&drain_out.buf).contains(&Frame::Ping { ack: true, opaque_data: *b"12345678" }));
+}
+
+#[test]
+fn non_contiguous_bounded_sink_data_padding_cl_and_zero_control_cap() {
+    // 1. DATA padding + Content-Length accounting on a non-contiguous bounded sink.
+    let (mut c, mut s) = (H2Connection::new_client(H2Config::new().with_require_preface(false).with_outbound_padding(marbhttp_h2::H2PaddingPolicy::Fixed(7))), srv());
+    let mut hdr_out = NonContiguousBoundedSink::new(256);
+    let sid = c.send_request(&post5(b"pad.example", b"/upload", b"content-length", b"10"), false, &mut hdr_out).unwrap();
+    s.feed_frame(&hdr_out.buf).unwrap();
+
+    // Sink too small for padded frame rolls back cleanly without mutating windows or body count.
+    let mut too_small = NonContiguousBoundedSink::new(12);
+    assert_eq!(c.send_data_vectored(sid, &[b"hello", b"world"], true, &mut too_small).unwrap_err(), H2Error::BufferTooSmall);
+    assert!(too_small.buf.is_empty());
+    assert_eq!(c.stream_send_window(sid), Some(65_535));
+
+    // Sufficient non-contiguous sink emits padded DATA (10 payload + 1 pad_len + 7 pad = 18 flow bytes, 10 CL bytes).
+    let mut ok_sink = NonContiguousBoundedSink::new(64);
+    let w = c.send_data_vectored(sid, &[b"hello", b"world"], true, &mut ok_sink).unwrap();
+    assert_eq!(w, 9 + 18);
+    assert_eq!(c.stream_send_window(sid), Some(65_535 - 18));
+    assert_eq!(c.stream_state(sid), StreamState::HalfClosedLocal);
+    let (ev, _) = s.feed_frame(&ok_sink.buf).unwrap();
+    assert!(matches!(ev, H2Event::Data { stream_id, end_stream: true, data } if stream_id == sid && data == b"helloworld"));
+
+    // 2. Zero control frame cap: precheck rejects undersized sink for PING cleanly, and queued GOAWAY hits OutboundControlFrameLimitExceeded.
+    let mut s_zero = H2Connection::new(H2Config::new().with_require_preface(false).with_max_outbound_control_frames(0));
+    let fe_pre = s_zero.feed_frame_into(&ping_f(false, *b"00000000"), &mut NonContiguousBoundedSink::new(4)).unwrap_err();
+    assert_eq!((fe_pre.error, fe_pre.consumed), (H2Error::BufferTooSmall, 0));
+    let fe_cap = s_zero.feed_frame_into(&enc_raw_settings(&[(0x05, 1000)]), &mut NonContiguousBoundedSink::new(10)).unwrap_err();
+    assert_eq!(fe_cap.error, H2Error::OutboundControlFrameLimitExceeded);
+}
+
+#[test]
+fn refused_stream_records_local_reset_immediately_under_backpressure() {
+    let mut s = H2Connection::new(H2Config::new().with_require_preface(false).with_max_concurrent_streams(1));
+    let req1 = enc_headers(&get4(b"refuse.example", b"/1"), 0);
+    let req3 = enc_headers(&post5(b"refuse.example", b"/3", b"content-length", b"4"), 0);
+    s.feed_frame(&hdr_f(1, false, true, &req1)).unwrap();
+
+    // Stream 3 exceeds max_concurrent_streams=1 while output sink is full -> RST_STREAM queued.
+    let mut tiny = NonContiguousBoundedSink::new(4);
+    let fe = s.feed_frame_into(&hdr_f(3, false, true, &req3), &mut tiny).unwrap_err();
+    assert_eq!((fe.error, fe.written), (H2Error::MaxConcurrentStreamsExceeded, 0));
+
+    // Before pending_replies drains, peer sends DATA on refused stream 3 -> must NOT tear down connection!
+    let mut drain = NonContiguousBoundedSink::new(128);
+    let data_wire = data_f(3, true, b"body");
+    let o = s.feed_frame_into(&data_wire, &mut drain).unwrap();
+    assert_eq!(o.event, H2Event::Ignored { frame_type: FrameType::Data, stream_id: 3 });
+    let frames = collect_frames(&drain.buf);
+    assert!(frames.contains(&Frame::RstStream { stream_id: 3, error_code: ErrorCode::RefusedStream }));
+}
+
+#[test]
+fn outbound_options_varied_path_never_bypasses_host_validation() {
+    let mut c = H2Connection::new_client(H2Config::strict().with_require_preface(false));
+    let mut out = Vec::new();
+    // 1. OPTIONS * without :authority or host is allowed and populates outbound encoder cache.
+    let opts_star = [(b":method".as_slice(), b"OPTIONS".as_slice()), (b":scheme", b"http"), (b":path", b"*")];
+    let sid1 = c.send_request(&opts_star, true, &mut out).unwrap();
+    assert_eq!(sid1, 1);
+    // Repeat once to ensure cache admission.
+    out.clear();
+    let sid3 = c.send_request(&opts_star, true, &mut out).unwrap();
+    assert_eq!(sid3, 3);
+
+    // 2. Varied OPTIONS /secret still without :authority or host MUST be rejected with MissingHost!
+    out.clear();
+    let opts_path = [(b":method".as_slice(), b"OPTIONS".as_slice()), (b":scheme", b"http"), (b":path", b"/secret")];
+    let err = c.send_request(&opts_path, true, &mut out).unwrap_err();
+    assert_eq!(err, H2Error::HeaderSecurity(SecureError::MissingHost));
+    assert!(out.is_empty());
+}

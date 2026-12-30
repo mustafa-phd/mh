@@ -383,6 +383,7 @@ pub(crate) struct ColdQueues {
     unblocked_log: VecDeque<(u64, u32)>,
     pub(super) pending_replies: VecDeque<PendingReply>,
     pub(super) pending_conn_window_update: bool,
+    pub(super) queued_goaway_last_stream_id: u32,
     window_epoch: u64,
     pub(crate) active_conn_recv_window: u32,
     pub(crate) pending_conn_release: u32,
@@ -591,7 +592,9 @@ pub(super) fn sink_has_capacity(out: &mut (impl ByteSink + ?Sized), n: usize) ->
         return true;
     }
     let start = out.len();
-    out.try_claim_slice(n).is_some().then(|| out.truncate(start)).is_some()
+    let ok = out.try_claim_slice(n).is_some() || out.try_extend_zeros(n).is_ok();
+    out.truncate(start);
+    ok
 }
 
 /// RFC 9113 HTTP/2 connection and stream state machine supporting both server and client roles.
@@ -1416,12 +1419,17 @@ impl H2Connection {
         );
         Ok((parsed.head, parsed.consumed))
     }
+    #[cold]
+    #[inline(never)]
+    fn reset_for_upgrade_err(&mut self, config: &H2Config) {
+        self.reset_for_upgrade(config, true);
+    }
     /// Accepts a cleartext HTTP/1.1 `Upgrade: h2c` request from raw wire bytes into an existing pooled [`H2Connection`], reusing its retained header scratch capacity without heap allocation (RFC 7540 §3.2). On error, `self` is left cleanly reset.
     pub fn from_h2c_upgrade_into(&mut self, config: H2Config, raw: &[u8]) -> Result<(H2RequestHead, usize), H2Error> {
         let pre = match precheck_h2c_upgrade(&config, raw) {
             Ok(p) => p,
             Err(e) => {
-                self.reset_for_upgrade(&config, true);
+                self.reset_for_upgrade_err(&config);
                 return Err(e);
             }
         };

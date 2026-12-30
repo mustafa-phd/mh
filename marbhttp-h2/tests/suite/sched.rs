@@ -537,3 +537,37 @@ fn stream_table_pinned_open_stream_with_10k_churn_stays_bounded_and_o_active() {
     assert_eq!(conn2.stream_state(1), StreamState::Open);
     assert_eq!(conn2.stream_state(pinned_ov), StreamState::Open);
 }
+
+#[test]
+fn stream_table_four_concurrent_middle_close_churn_stays_bounded() {
+    let mut conn = H2Connection::new(H2Config::new().with_require_preface(false).with_max_concurrent_streams(16));
+    let mut active_sids = [1u32, 3, 5, 7];
+    for &sid in &active_sids {
+        open_stream(&mut conn, sid, b"GET", b"/mid-churn", true);
+    }
+    assert_eq!(conn.active_stream_count(), 4);
+
+    let mut next_sid = 9u32;
+    for step in 0..10_000u32 {
+        // Repeatedly close a middle slot (index 1 or 2) and open a fresh stream while holding 4 concurrent streams.
+        let victim_idx = 1 + ((step as usize) & 1);
+        let victim = active_sids[victim_idx];
+        conn.close_local(victim);
+        assert_eq!(conn.stream_state(victim), StreamState::Closed);
+        assert_eq!(conn.active_stream_count(), 3);
+
+        open_stream(&mut conn, next_sid, b"GET", b"/mid-churn", true);
+        assert_eq!(conn.stream_state(next_sid), StreamState::HalfClosedRemote);
+        active_sids[victim_idx] = next_sid;
+        next_sid += 2;
+        assert_eq!(conn.active_stream_count(), 4);
+    }
+
+    let mut observed: Vec<u32> = conn.active_streams().map(|(id, _)| id).collect();
+    observed.sort_unstable();
+    let mut expected = active_sids.to_vec();
+    expected.sort_unstable();
+    assert_eq!(observed, expected);
+    close_all(&mut conn, expected);
+    assert_eq!((conn.active_stream_count(), conn.active_streams().count()), (0, 0));
+}

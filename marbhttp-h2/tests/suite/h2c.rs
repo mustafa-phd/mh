@@ -655,3 +655,32 @@ fn h2c_shared_line_and_value_scanning_edge_cases() {
         H2Error::HeaderSecurity(SecureError::TooLarge)
     );
 }
+
+#[test]
+fn h2c_upgrade_rejects_pri_uppercase_h2c_and_malformed_upgrade_connection() {
+    // 1. PRI method must be rejected (RFC 9113 §3.5).
+    for raw in [upg_req("PRI", "/", "pri.example", "AAMAAABk", ""), upg_req("PRI", "*", "pri.example", "AAMAAABk", "")] {
+        assert_eq!(upg_err_def(&raw), H2Error::InvalidH2cUpgrade);
+    }
+
+    // 2. Non-exact / uppercase h2c tokens must be rejected (RFC 9113 §3.2 requires exact lowercase "h2c").
+    for bad_upg in ["H2C", "H2c", "h2C", "foo/1, H2C"] {
+        let raw = format!("GET / HTTP/1.1\r\nHost: case.example\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: {bad_upg}\r\nHTTP2-Settings: AAMAAABk\r\n\r\n");
+        assert_eq!(upg_err_def(raw.as_bytes()), H2Error::InvalidH2cUpgrade);
+    }
+
+    // 3. Malformed Upgrade protocol values must be rejected (RFC 9110 §7.8: protocol = token ["/" token]).
+    for bad_upg in ["h2c, bad proto", "h2c, foo/", "h2c, /1.0", "h2c, a/b/c", "h2c;x=1"] {
+        let raw = format!("GET / HTTP/1.1\r\nHost: upg.example\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: {bad_upg}\r\nHTTP2-Settings: AAMAAABk\r\n\r\n");
+        assert_eq!(upg_err_def(raw.as_bytes()), H2Error::InvalidH2cUpgrade);
+    }
+    // Valid multi-protocol Upgrade with exact lowercase h2c and valid token/version must succeed.
+    let valid_upg = b"GET / HTTP/1.1\r\nHost: upg.example\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: foo/1.0, h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n";
+    assert_eq!(upg_ok_def(valid_upg).2, valid_upg.len());
+
+    // 4. Malformed Connection option values must be rejected (RFC 9110 §7.6.1: connection-option = token).
+    for bad_conn in ["Upgrade, HTTP2-Settings, bad opt", "Upgrade, HTTP2-Settings, foo/bar", "Upgrade, HTTP2-Settings, a=b"] {
+        let raw = format!("GET / HTTP/1.1\r\nHost: conn.example\r\nConnection: {bad_conn}\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n");
+        assert_eq!(upg_err_def(raw.as_bytes()), H2Error::InvalidH2cUpgrade);
+    }
+}

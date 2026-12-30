@@ -13,8 +13,8 @@ use alloc::{boxed::Box, vec::Vec};
 use marbhttp_header_secure::{
     _swar::{eq_ascii_ci, has_ascii_upper, hash_bytes_wy},
     binary_http::{
-        as_dyn_sink, copy_lower_ascii_swar, copy_short_inline, encode_string_prefixed, encode_string_prefixed_vec, eq_bytes_swar, is_sensitive_header, is_valid_strict_header_value, is_valid_strict_pchar,
-        should_skip_head_entry, IndexingMode, Lru4ArenaSlot, Lru4SectionArena, StageBufN,
+        as_dyn_sink, copy_short_inline, encode_string_prefixed, encode_string_prefixed_vec, eq_bytes_swar, is_sensitive_header, is_valid_strict_header_value, is_valid_strict_pchar, should_skip_head_entry, IndexingMode,
+        Lru4ArenaSlot, Lru4SectionArena, StageBufN,
     },
     impl_default, prefixed_int, ByteSink, KnownHeader, SecureConfig, SinkOverflow, SliceSink,
 };
@@ -117,11 +117,11 @@ fn hash_lower_name(k: &[u8], h: u64) -> u64 {
     }
     let mut stack = [0u8; 256];
     if k.len() <= stack.len() {
-        copy_lower_ascii_swar(&mut stack[..k.len()], k);
+        crate::copy_lower_ascii_outlined(&mut stack[..k.len()], k);
         hash_bytes_wy::<false>(&stack[..k.len()], h)
     } else {
         let mut v = alloc::vec![0u8; k.len()];
-        copy_lower_ascii_swar(&mut v, k);
+        crate::copy_lower_ascii_outlined(&mut v, k);
         hash_bytes_wy::<false>(&v, h)
     }
 }
@@ -192,13 +192,13 @@ fn outbound_headers_sigs(headers: OutboundHeaders<'_>, flags: u8, seed: u64) -> 
 }
 
 #[inline]
-fn validate_varied_outbound_field(lk: &[u8], lv: &[u8], sec: &EncSecSlot, old_vlen: usize, max_list: Option<u32>, sec_cfg: &SecureConfig) -> Option<H2OutboundMeta> {
-    let new_list = (sec.out_meta.total_list_size as usize).checked_sub(old_vlen)?.saturating_add(lv.len());
+fn validate_varied_outbound_field(lk: &[u8], old_lv: &[u8], lv: &[u8], sec: &EncSecSlot, max_list: Option<u32>, sec_cfg: &SecureConfig) -> Option<H2OutboundMeta> {
+    let new_list = (sec.out_meta.total_list_size as usize).checked_sub(old_lv.len())?.saturating_add(lv.len());
     if max_list.is_some_and(|lim| new_list > lim as usize) || lv.len() > sec_cfg.max_value {
         return None;
     }
     let valid = if lk.first() == Some(&b':') {
-        lk == b":path" && lv.len() <= sec_cfg.max_target && lv.first() == Some(&b'/') && lv.get(1) != Some(&b'/') && is_valid_strict_pchar(lv)
+        lk == b":path" && old_lv != b"*" && lv.len() <= sec_cfg.max_target && lv.first() == Some(&b'/') && lv.get(1) != Some(&b'/') && is_valid_strict_pchar(lv)
     } else {
         lk != b"content-length" && lk != b"host" && lk != b"te" && is_valid_strict_header_value(lv)
     };
@@ -463,6 +463,8 @@ impl EncCache {
         self.arena.clear_all(reset_meta);
         self.shape_idx.fill(0);
         self.live_count = 0;
+        self.live_gen_count = 0;
+        self.live_gen = 0;
         if reset_meta {
             self.mru_slot = 0;
             self.recent_exact.fill(0);
@@ -847,6 +849,7 @@ impl HpackEncoder {
         if self.use_huffman != use_huffman {
             self.use_huffman = use_huffman;
             self.last_enc_sig = 0;
+            self.dyn_gen = self.dyn_gen.wrapping_add(1);
             if let Some(c) = self.enc_cache.as_deref_mut() {
                 c.clear(true);
             }
@@ -1091,7 +1094,7 @@ impl HpackEncoder {
         let kv_off = (ec.arena.buf.len() - buf_off) as u16;
         let start = ec.arena.buf.len();
         ec.arena.buf.resize(start + k.len(), 0);
-        copy_lower_ascii_swar(&mut ec.arena.buf[start..start + k.len()], k);
+        crate::copy_lower_ascii_outlined(&mut ec.arena.buf[start..start + k.len()], k);
         let nh = Self::enc_entry_name_hash(&ec.arena.buf[start..start + k.len()], hflags, hash_seed);
         ec.arena.buf.extend_from_slice(v);
         let nl_vl = (k.len() as u32) | ((v.len() as u32) << 16);
@@ -1409,7 +1412,8 @@ impl HpackEncoder {
                 let buf = ec.slot_buf(sec);
                 let off = e.kv_off as usize;
                 let cached_lk = &buf[off..off + e.nlen()];
-                match validate_varied_outbound_field(cached_lk, lv, sec, e.vlen(), max_list, sec_cfg) {
+                let cached_lv = &buf[off + e.nlen()..off + e.nlen() + e.vlen()];
+                match validate_varied_outbound_field(cached_lk, cached_lv, lv, sec, max_list, sec_cfg) {
                     Some(meta) => Ok(OutboundCacheMatch::VariedVal { slot, idx, val: lv, meta }),
                     None => Err(pre_sigs),
                 }
@@ -1834,13 +1838,13 @@ impl HpackEncoder {
         let mut stack = [0u8; 256];
         if name.len() <= stack.len() {
             stack[..first_up].copy_from_slice(&name[..first_up]);
-            copy_lower_ascii_swar(&mut stack[first_up..name.len()], &name[first_up..]);
+            crate::copy_lower_ascii_outlined(&mut stack[first_up..name.len()], &name[first_up..]);
             f(&stack[..name.len()])
         } else {
             heap.clear();
             heap.resize(name.len(), 0);
             heap[..first_up].copy_from_slice(&name[..first_up]);
-            copy_lower_ascii_swar(&mut heap[first_up..], &name[first_up..]);
+            crate::copy_lower_ascii_outlined(&mut heap[first_up..], &name[first_up..]);
             f(heap)
         }
     }
@@ -2236,7 +2240,7 @@ impl HpackEncoder {
                             return Ok(Err((count, out.len() - base)));
                         }
                         lower_buf[..first_up].copy_from_slice(&n[..first_up]);
-                        copy_lower_ascii_swar(&mut lower_buf[first_up..n.len()], &n[first_up..]);
+                        crate::copy_lower_ascii_outlined(&mut lower_buf[first_up..n.len()], &n[first_up..]);
                         self.try_encode_warm_one((buf, seed, live_real, base), (&lower_buf[..n.len()], v, mode), out, (&mut dyn_fp, &mut path_fp), &mut validate)?
                     } else {
                         self.try_encode_warm_one((buf, seed, live_real, base), (n, v, mode), out, (&mut dyn_fp, &mut path_fp), &mut validate)?

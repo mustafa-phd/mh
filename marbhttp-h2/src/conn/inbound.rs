@@ -198,24 +198,47 @@ impl H2Connection {
 
     #[cold]
     #[inline(never)]
-    fn emit_pending_reply(&mut self, reply: PendingReply, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
+    fn emit_pending_reply(&mut self, reply: PendingReply, queued: bool, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         match reply {
             PendingReply::SettingsAck => encode_frame(&Frame::Settings { ack: true, payload: &[] }, out),
             PendingReply::PingAck(opaque_data) => encode_frame(&Frame::Ping { ack: true, opaque_data }, out),
             PendingReply::RstStream(stream_id, error_code) => {
                 let w = encode_frame(&Frame::RstStream { stream_id, error_code }, out)?;
-                self.record_local_reset(stream_id);
+                if !queued {
+                    self.record_local_reset(stream_id);
+                }
                 Ok(w)
             }
             PendingReply::RstStreamAndConnWindowUpdate(stream_id, error_code) => self.emit_rst_and_conn_window_update(stream_id, error_code, out),
+            PendingReply::GoAway(last_stream_id, error_code, debug_data) if queued => {
+                if self.local_goaway_last_stream_id != GOAWAY_NONE && last_stream_id >= self.local_goaway_last_stream_id {
+                    return Ok(0);
+                }
+                self.send_goaway_dyn(last_stream_id, error_code, debug_data, out)
+            }
             PendingReply::GoAway(last_stream_id, error_code, debug_data) => self.send_goaway_dyn(last_stream_id, error_code, debug_data, out),
             PendingReply::ConnWindowUpdate => self.release_capacity_inner(0, 0, 0, out),
+        }
+    }
+
+    #[inline]
+    fn effective_local_goaway_last_stream_id(&self) -> Option<u32> {
+        let emitted = self.local_goaway_last_stream_id();
+        let queued = self.cold.as_deref().and_then(|c| (c.queued_goaway_last_stream_id != GOAWAY_NONE).then(|| c.queued_goaway_last_stream_id - 1));
+        match (emitted, queued) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
     }
 
     #[cold]
     #[inline(never)]
     fn enqueue_pending_reply(&mut self, reply: PendingReply) -> Result<(), H2Error> {
+        if let PendingReply::GoAway(last_stream_id, _, _) = reply
+            && self.effective_local_goaway_last_stream_id().is_some_and(|prev| last_stream_id >= prev)
+        {
+            return Ok(());
+        }
         let max_cap = self.config.max_outbound_control_frames;
         let c = self.cold_mut();
         if matches!(reply, PendingReply::ConnWindowUpdate) && c.pending_conn_window_update {
@@ -225,7 +248,13 @@ impl H2Connection {
         if matches!(reply, PendingReply::ConnWindowUpdate) {
             c.pending_conn_window_update = true;
         }
+        if let PendingReply::GoAway(last_stream_id, _, _) = reply {
+            c.queued_goaway_last_stream_id = last_stream_id + 1;
+        }
         c.pending_replies.push_back(reply);
+        if let PendingReply::RstStream(stream_id, _) | PendingReply::RstStreamAndConnWindowUpdate(stream_id, _) = reply {
+            self.record_local_reset(stream_id);
+        }
         Ok(())
     }
 
@@ -234,13 +263,15 @@ impl H2Connection {
     fn flush_pending_reply(&mut self, out: &mut dyn ByteSink) -> Result<usize, FeedError> {
         let mut total = 0usize;
         while let Some(&reply) = self.cold.as_deref().and_then(|c| c.pending_replies.front()) {
-            match self.emit_pending_reply(reply, out) {
+            match self.emit_pending_reply(reply, true, out) {
                 Ok(w) => {
                     total += w;
                     if let Some(c) = self.cold.as_deref_mut() {
                         c.pending_replies.pop_front();
                         if matches!(reply, PendingReply::ConnWindowUpdate) {
                             c.pending_conn_window_update = false;
+                        } else if matches!(reply, PendingReply::GoAway(..)) && !c.pending_replies.iter().any(|r| matches!(r, PendingReply::GoAway(..))) {
+                            c.queued_goaway_last_stream_id = GOAWAY_NONE;
                         }
                     }
                 }
@@ -362,7 +393,7 @@ impl H2Connection {
             self.enqueue_pending_reply(reply)?;
             return Ok(0);
         }
-        match self.emit_pending_reply(reply, out) {
+        match self.emit_pending_reply(reply, false, out) {
             Ok(w) => Ok(w),
             Err(H2Error::BufferTooSmall) => {
                 self.enqueue_pending_reply(reply)?;
@@ -383,7 +414,7 @@ impl H2Connection {
                 None if release => Some(PendingReply::ConnWindowUpdate),
                 None => None,
             }
-        } else if error.is_connection_error() && self.local_goaway_last_stream_id().is_none_or(|prev| self.last_remote_stream_id < prev) {
+        } else if error.is_connection_error() && self.effective_local_goaway_last_stream_id().is_none_or(|prev| self.last_remote_stream_id < prev) {
             let debug = match error {
                 H2Error::PingStrikeLimitExceeded => b"too_many_pings".as_slice(),
                 H2Error::DataFrameBudgetExceeded => b"too_many_data_frames".as_slice(),

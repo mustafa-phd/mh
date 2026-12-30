@@ -800,12 +800,12 @@ impl HpackDecoder {
                 return Ok(());
             }
         }
-        self.decode_loop(block, max_header_list_size.min(u32::MAX as usize), scratch)
+        self.decode_loop_outlined(block, max_header_list_size.min(u32::MAX as usize), scratch)
     }
 
     #[inline(always)]
     pub(crate) fn decode_for_conn(&mut self, block: &[u8], scratch: &mut HeaderBlockScratch, max_header_list_size: usize) -> Result<(), H2Error> {
-        self.decode_loop(block, max_header_list_size.min(u32::MAX as usize), scratch)
+        self.decode_loop_inline(block, max_header_list_size.min(u32::MAX as usize), scratch)
     }
 
     fn decode_stream_item(&mut self, state: &mut HpackStreamState, item: &[u8], max_list: usize, scratch: &mut HeaderBlockScratch) -> Result<(), H2Error> {
@@ -1457,8 +1457,13 @@ impl HpackDecoder {
         Self::try_decode_varied_at(cache, slot, block, (slot.hdr_len - 1) as usize, tv, max_list, scratch)
     }
 
+    #[inline(never)]
+    fn decode_loop_outlined(&mut self, block: &[u8], max_list: usize, scratch: &mut HeaderBlockScratch) -> Result<(), H2Error> {
+        self.decode_loop_inline(block, max_list, scratch)
+    }
+
     #[inline(always)]
-    fn decode_loop(&mut self, block: &[u8], max_list: usize, scratch: &mut HeaderBlockScratch) -> Result<(), H2Error> {
+    fn decode_loop_inline(&mut self, block: &[u8], max_list: usize, scratch: &mut HeaderBlockScratch) -> Result<(), H2Error> {
         let len = block.len();
         if let Some(cache) = self.cache.as_deref() {
             if len.wrapping_sub(1) < WIRE_INLINE_MAX {
