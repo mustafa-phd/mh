@@ -26,7 +26,7 @@ use crate::{doc_struct, impl_default, ByteSink, SinkOverflow};
 pub mod sfv {
     use crate::{
         _swar, base64, doc_enum, ensure, impl_error_display, lower_hex_nibble, read_le_u64, scan_clean_quoted, sink::write_atomic, split_byte_swar, swar_bad_alnum8, swar_bad_vchar8, swar_out8, write_i64_sink,
-        write_quoted_escaped, ByteSink, SinkOverflow, Utf8ByteStepper, CF_SFV_B64, CF_SFV_KEY, CF_SFV_TOKEN, CHAR_FLAGS,
+        write_quoted_escaped, ByteSink, Utf8ByteStepper, CF_SFV_B64, CF_SFV_KEY, CF_SFV_TOKEN, CHAR_FLAGS,
     };
 
     const MAX_INT: i64 = 999_999_999_999_999;
@@ -132,12 +132,7 @@ pub mod sfv {
     #[doc = "Dictionary `(key, member)` entry supporting both items and inner lists."]
     pub type DictMemberEntry<'a> = (&'a [u8], MemberEntry<'a>);
     impl_error_display!(SfvError { InvalidSyntax => "invalid RFC 9651 Structured Field syntax", NumberOutOfRange => "RFC 9651 number out of range", InvalidKey => "invalid RFC 9651 key", InvalidValue => "invalid RFC 9651 bare item value", Overflow => "Structured Field sink overflow" });
-    impl From<SinkOverflow> for SfvError {
-        #[inline(always)]
-        fn from(_: SinkOverflow) -> Self {
-            Self::Overflow
-        }
-    }
+    crate::impl_from_sink_overflow!(SfvError => Overflow);
     #[inline(always)]
     fn skip_sp(s: &[u8], i: &mut usize) {
         while *i < s.len() && s[*i] == b' ' {
@@ -806,38 +801,6 @@ pub mod sfv {
         }
         Ok(())
     }
-    #[inline(always)]
-    fn emit_dedup_2<'a, V: Copy>((k0, v0): (&'a [u8], V), (k1, v1): (&'a [u8], V), mut emit: impl FnMut(usize, &'a [u8], V, &mut dyn ByteSink) -> Result<(), SfvError>, out: &mut dyn ByteSink) -> Result<(), SfvError> {
-        if k0 == k1 {
-            emit(0, k0, v1, out)
-        } else {
-            emit(0, k0, v0, out)?;
-            emit(1, k1, v1, out)
-        }
-    }
-    #[inline(always)]
-    fn emit_dedup_3<'a, V: Copy>(
-        (k0, v0): (&'a [u8], V), (k1, v1): (&'a [u8], V), (k2, v2): (&'a [u8], V), mut emit: impl FnMut(usize, &'a [u8], V, &mut dyn ByteSink) -> Result<(), SfvError>, out: &mut dyn ByteSink,
-    ) -> Result<(), SfvError> {
-        if k0 == k1 {
-            if k0 == k2 {
-                emit(0, k0, v2, out)
-            } else {
-                emit(0, k0, v1, out)?;
-                emit(1, k2, v2, out)
-            }
-        } else if k2 == k0 {
-            emit(0, k0, v2, out)?;
-            emit(1, k1, v1, out)
-        } else if k2 == k1 {
-            emit(0, k0, v0, out)?;
-            emit(1, k1, v2, out)
-        } else {
-            emit(0, k0, v0, out)?;
-            emit(1, k1, v1, out)?;
-            emit(2, k2, v2, out)
-        }
-    }
     fn write_dedup_iter<'a, V: Copy>(
         mut iter: impl Iterator<Item = Result<(&'a [u8], V), SfvError>>, default_v: V, mut emit: impl FnMut(usize, &'a [u8], V, &mut dyn ByteSink) -> Result<(), SfvError>, out: &mut dyn ByteSink,
     ) -> Result<(), SfvError> {
@@ -847,13 +810,7 @@ pub mod sfv {
         let Some(e1) = iter.next().transpose()? else {
             return emit(0, e0.0, e0.1, out);
         };
-        let Some(e2) = iter.next().transpose()? else {
-            return emit_dedup_2(e0, e1, emit, out);
-        };
-        let Some(e3) = iter.next().transpose()? else {
-            return emit_dedup_3(e0, e1, e2, emit, out);
-        };
-        try_dedup_small(&[e0, e1, e2, e3], iter, default_v, emit, out)
+        try_dedup_small(&[e0, e1], iter, default_v, emit, out)
     }
     #[inline(never)]
     fn write_params(params: &[ParamEntry<'_>], out: &mut dyn ByteSink) -> Result<(), SfvError> {
@@ -862,14 +819,6 @@ pub mod sfv {
             [p0] => {
                 ensure!(is_valid_key(p0.0), SfvError::InvalidKey);
                 write_param_kv::<false>(p0.0, p0.1, out)
-            }
-            [p0, p1] => {
-                ensure!(is_valid_key(p0.0) && is_valid_key(p1.0), SfvError::InvalidKey);
-                emit_dedup_2(*p0, *p1, |_, k, v, o| write_param_kv::<false>(k, v, o), out)
-            }
-            [p0, p1, p2] => {
-                ensure!(is_valid_key(p0.0) && is_valid_key(p1.0) && is_valid_key(p2.0), SfvError::InvalidKey);
-                emit_dedup_3(*p0, *p1, *p2, |_, k, v, o| write_param_kv::<false>(k, v, o), out)
             }
             _ => try_dedup_small(
                 &[],

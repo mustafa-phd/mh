@@ -18,7 +18,7 @@
 
 use crate::{
     _swar, bail_if, doc_enum, ensure, eq_ascii_4, eq_ascii_8, impl_error_display, is_ctl_byte, is_tchar_byte, read_le_u16, read_le_u64, scan_quoted_checked, scan_tchar_end, sink::write_atomic, skip_ows, swar_bad_alnum8,
-    swar_bad_vchar8, unescape_quoted_to_sink, write_quoted_escaped, write_raw_quoted, ByteSink, SinkOverflow, HEX_LUT_STATIC,
+    swar_bad_vchar8, unescape_quoted_to_sink, write_quoted_escaped, write_raw_quoted, ByteSink, HEX_LUT_STATIC,
 };
 #[cfg(feature = "alloc")]
 use alloc::{string::String, vec::Vec};
@@ -30,12 +30,7 @@ doc_enum! { /// Error returned when parsing or decoding a `Content-Disposition` 
     DuplicateParameter => "A `name`, `filename`, or `filename*` parameter appeared more than once."; ControlChar => "Header value contained a forbidden control byte."; BufferTooSmall => "Destination [`ByteSink`] did not have enough capacity.";
 } }
 impl_error_display!(DispositionError { Empty => "empty content-disposition", InvalidType => "invalid disposition type", InvalidParameter => "invalid disposition parameter", InvalidQuotedString => "invalid quoted string", InvalidExtValue => "invalid RFC 8187 ext-value", InvalidCharset => "invalid RFC 8187 charset", InvalidPercentEncoding => "invalid percent-encoding", InvalidUtf8 => "invalid UTF-8", DuplicateParameter => "duplicate disposition parameter", ControlChar => "control character", BufferTooSmall => "destination byte sink overflow" });
-impl From<SinkOverflow> for DispositionError {
-    #[inline(always)]
-    fn from(_: SinkOverflow) -> Self {
-        Self::BufferTooSmall
-    }
-}
+crate::impl_from_sink_overflow!(DispositionError => BufferTooSmall);
 doc_enum! { /// RFC 6266 disposition type token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum DispositionType<'a> { "`inline` disposition." => Inline; "`attachment` disposition." => Attachment; "`form-data` disposition (RFC 7578)." => FormData; "Custom RFC 9110 token disposition type." => Other(&'a [u8]); } }
 impl<'a> DispositionType<'a> {

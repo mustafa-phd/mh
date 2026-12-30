@@ -1313,7 +1313,17 @@ unsafe fn scan_request_line_short<const SECURE: bool>(buf: &[u8], mlen: usize) -
                 if ((pw0 >> 8) as u8) == b'/' {
                     return None;
                 }
-                if plen <= 16 && ps + 16 <= total {
+                if plen <= 8 {
+                    let mask = !0u64 >> ((8 - plen) << 3);
+                    let w = (pw0 & mask) | (0x6161_6161_6161_6161 & !mask);
+                    const H80: u64 = 0x8080_8080_8080_8080;
+                    let a = w | 0x2020_2020_2020_2020;
+                    let bad_a = !((a | H80) - 0x6161_6161_6161_6161) | (a + 0x0505_0505_0505_0505);
+                    let bad_n = !((w | H80) - 0x2d2d_2d2d_2d2d_2d2d) | (w + 0x4646_4646_4646_4646);
+                    if (bad_a & bad_n & H80) != 0 && !marbhttp_header_secure::uri::_origin_target_fast(buf, ps, plen) {
+                        return None;
+                    }
+                } else if plen <= 16 && ps + 16 <= total {
                     let pd = _mm_loadu_si128(ptr.add(ps) as *const __m128i);
                     let (bad_a, bad_n) =
                         (_mm_cmpgt_epi8(_mm_add_epi8(_mm_or_si128(pd, _mm_set1_epi8(0x20)), _mm_set1_epi8(31)), _mm_set1_epi8(-103)), _mm_cmpgt_epi8(_mm_add_epi8(pd, _mm_set1_epi8(83)), _mm_set1_epi8(-116)));
@@ -1390,12 +1400,18 @@ fn parse_request_short_fast_into<'b, const SECURE: bool, H: HeaderOut<'b>>(buf: 
     if !(16..=80).contains(&len) {
         return (0, 0);
     }
-    let Some((mlen, _, tag)) = crate::span::match_known_method_u64(read_le_u64(buf, 0)) else {
-        return (0, 0);
+    let w8 = read_le_u64(buf, 0);
+    let mlen = if (w8 as u32) == u32::from_le_bytes(*b"GET ") {
+        3
+    } else {
+        let Some((mlen, _, tag)) = crate::span::match_known_method_u64(w8) else {
+            return (0, 0);
+        };
+        if tag == HeadMeta::METHOD_CONNECT {
+            return (0, 0);
+        }
+        mlen
     };
-    if tag == HeadMeta::METHOD_CONNECT {
-        return (0, 0);
-    }
     // SAFETY: `16 <= buf.len() <= 80`, `mlen` is `3..=7`, and SSE2 is baseline on x86_64.
     let Some((hstart, meta)) = (unsafe { scan_request_line_short::<SECURE>(buf, mlen) }) else {
         return (0, 0);

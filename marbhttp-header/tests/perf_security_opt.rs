@@ -8,26 +8,26 @@ use marbhttp_header::{HeaderIndex, KnownHeader};
 
 #[test]
 fn media_buckets_use_randomized_per_table_seeds() {
+    fn assert_randomized_seeds(mut sample: impl FnMut() -> u64) {
+        let seeds: [u64; 8] = core::array::from_fn(|_| {
+            let s = sample();
+            assert_ne!(s, 0);
+            s
+        });
+        assert!(seeds[1..].iter().any(|&s| s != seeds[0]));
+    }
     let media_types: [&[u8]; 6] = [b"text/html", b"application/json", b"application/xml", b"text/plain", b"image/webp", b"application/octet-stream"];
-    let media_seeds: [u64; 8] = core::array::from_fn(|_| {
+    assert_randomized_seeds(|| {
         let offered = OfferedMedia::new(&media_types);
-        let s = offered._bucket_seed();
-        assert_ne!(s, 0);
         assert_eq!(Accept::parse(b"text/plain;q=0.5, application/json;q=0.9").unwrap().negotiate_offered(&offered), Some(b"application/json".as_slice()));
-        s
+        offered._bucket_seed()
     });
-    assert!(media_seeds[1..].iter().any(|&s| s != media_seeds[0]));
-
     let langs: [&[u8]; 6] = [b"en-US", b"fr-FR", b"de-DE", b"es-ES", b"ja-JP", b"ko-KR"];
-    let lang_seeds: [u64; 8] = core::array::from_fn(|_| {
+    assert_randomized_seeds(|| {
         let offered = OfferedLanguages::new(&langs);
-        let s = offered._bucket_seed();
-        assert_ne!(s, 0);
         assert_eq!(AcceptLanguage::parse(b"de-DE;q=0.4, ja-JP;q=0.95").unwrap().negotiate_offered(&offered), Some(b"ja-JP".as_slice()));
-        s
+        offered._bucket_seed()
     });
-    assert!(lang_seeds[1..].iter().any(|&s| s != lang_seeds[0]));
-
     let small = OfferedMedia::new(&[b"text/html", b"application/json"]);
     assert_eq!((small._bucket_seed(), Accept::parse(b"application/json").unwrap().negotiate_offered(&small)), (0, Some(b"application/json".as_slice())));
 }

@@ -102,12 +102,7 @@ impl_error_display!(CookieError {
     MissingEquals => "missing '=' in cookie pair", InvalidAttribute => "invalid Set-Cookie attribute",
     InsecurePrefix => "cookie prefix violates RFC 6265bis security invariants", SameSiteNoneWithoutSecure => "SameSite=None requires Secure attribute", PartitionedWithoutSecure => "Partitioned requires Secure attribute", Overflow => "cookie sink overflow",
 });
-impl From<SinkOverflow> for CookieError {
-    #[inline(always)]
-    fn from(_: SinkOverflow) -> Self {
-        Self::Overflow
-    }
-}
+crate::impl_from_sink_overflow!(CookieError => Overflow);
 #[inline(always)]
 fn bad_cookie_octet16(c: &[u8; 16]) -> [u8; 16] {
     let mut r = [0u8; 16];

@@ -19,8 +19,8 @@ use core::fmt;
 
 use crate::{
     bad_alnum_mask16, bail_if, base64, byte_mask_16, chunk16, doc_enum, ensure, eq_ascii_4, find_byte_from, impl_error_display, is_ctl_byte, is_nonzero16, is_tchar, read_le_u16, scan_all_16, scan_quoted_checked,
-    sink::write_atomic, skip_ows, skip_ows_comma, trim_ows, unescape_quoted_to_sink, value_control_free, write_quoted_escaped, write_raw_quoted, ByteSink, SinkOverflow, CF_AUTH_OWS, CF_AUTH_OWS_COMMA, CF_AUTH_T68,
-    CF_AUTH_TCHAR, CHAR_FLAGS, LEN_MASK,
+    sink::write_atomic, skip_ows, skip_ows_comma, trim_ows, unescape_quoted_to_sink, value_control_free, write_quoted_escaped, write_raw_quoted, ByteSink, CF_AUTH_OWS, CF_AUTH_OWS_COMMA, CF_AUTH_T68, CF_AUTH_TCHAR,
+    CHAR_FLAGS, LEN_MASK,
 };
 
 doc_enum! { /// Error returned when parsing, decoding, or encoding RFC 9110 authentication headers.
@@ -113,12 +113,7 @@ pub struct ChallengeIter<'a> {
     done: bool,
 }
 impl_error_display!(AuthError { Empty => "empty authentication header", InvalidScheme => "invalid authentication scheme", InvalidToken68 => "invalid token68", InvalidParam => "invalid auth-param", InvalidBase64 => "invalid Basic base64 payload", MissingColon => "missing ':' in Basic credentials", InvalidControlByte => "forbidden control byte in auth header", BufferTooSmall => "output buffer too small", InvalidSyntax => "invalid authentication header syntax" });
-impl From<SinkOverflow> for AuthError {
-    #[inline(always)]
-    fn from(_: SinkOverflow) -> Self {
-        Self::BufferTooSmall
-    }
-}
+crate::impl_from_sink_overflow!(AuthError => BufferTooSmall);
 impl fmt::Debug for AuthParam<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AuthParam").field("name", &self.name).field("value", &"<redacted>").field("quoted", &self.quoted).finish()

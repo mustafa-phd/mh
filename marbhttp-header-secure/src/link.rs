@@ -16,7 +16,7 @@ use crate::{
     _swar::{find_byte_from_swar, scan_comma_outside_quotes, scan_quoted_end, word_has_mask},
     doc_err_enum, ensure, eq_ascii_ci_fast, is_tchar, read_le_u64, scan_quoted_checked, scan_tchar_end,
     sink::write_atomic,
-    skip_ows, skip_ows_comma as skip_ows_commas, trim_ows, write_quoted_escaped, ByteSink, SinkOverflow,
+    skip_ows, skip_ows_comma as skip_ows_commas, trim_ows, write_quoted_escaped, ByteSink,
 };
 
 doc_err_enum! { /// Error returned when parsing or encoding an RFC 8288 `Link` header value.
@@ -28,12 +28,7 @@ doc_err_enum! { /// Error returned when parsing or encoding an RFC 8288 `Link` h
     InvalidParameter => "`Link` parameter violated RFC 8288 `link-param` syntax.", "invalid Link parameter";
     Overflow => "Destination [`ByteSink`] overflowed.", "Link sink overflow";
 } }
-impl From<SinkOverflow> for LinkError {
-    #[inline(always)]
-    fn from(_: SinkOverflow) -> Self {
-        Self::Overflow
-    }
-}
+crate::impl_from_sink_overflow!(LinkError => Overflow);
 
 #[doc = "Single RFC 8288 `link-param` (`name` with optional `value`)."]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

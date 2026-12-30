@@ -33,12 +33,7 @@ doc_err_enum! {
     }
 }
 
-impl From<SinkOverflow> for AltSvcError {
-    #[inline(always)]
-    fn from(_: SinkOverflow) -> Self {
-        Self::Overflow
-    }
-}
+crate::impl_from_sink_overflow!(AltSvcError => Overflow);
 
 #[inline]
 fn parse_alt_authority(raw: &[u8]) -> Result<(Option<&[u8]>, u16), AltSvcError> {

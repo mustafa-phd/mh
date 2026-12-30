@@ -15,6 +15,14 @@ fn get<'a>(uri: &'a [u8], hdrs: &'a [(&'a [u8], &'a [u8])]) -> CacheRequest<'a> 
     CacheRequest::new(b"GET", uri, hdrs)
 }
 
+fn resp200<'a>(hdrs: &'a [(&'a [u8], &'a [u8])]) -> CacheResponse<'a> {
+    CacheResponse::new(200, hdrs)
+}
+
+fn resp304<'a>(hdrs: &'a [(&'a [u8], &'a [u8])]) -> CacheResponse<'a> {
+    CacheResponse::new(304, hdrs)
+}
+
 #[test]
 fn no_std_core_status_and_method_helpers() {
     for (codes, heur, under) in [(&[200u16, 203, 204, 206, 300, 301, 308, 404, 405, 410, 414, 501][..], true, true), (&[302, 303, 307, 400, 403, 500, 503], false, true), (&[100, 101, 103, 304, 599, 999], false, false)] {
@@ -83,35 +91,38 @@ mod owned_policy {
 
     const DATE_MINUS_100S: &[u8] = b"Wed, 21 Oct 2015 07:26:20 GMT";
 
+    fn policy200(req: &CacheRequest<'_>, hdrs: &[(&[u8], &[u8])]) -> CachePolicy {
+        CachePolicy::new(req, &resp200(hdrs), T0)
+    }
+
     #[test]
     fn shared_vs_private_and_authorization_rules() {
         let req = get(b"/profile", &[]);
-        let resp_private = CacheResponse::new(200, &[(b"Date", DATE_T0), (b"Cache-Control", b"private, max-age=60")]);
+        let resp_private = resp200(&[(b"Date", DATE_T0), (b"Cache-Control", b"private, max-age=60")]);
         let shared = CachePolicy::with_options(&req, &resp_private, CacheOptions::shared(), T0, T0);
         let priv_p = CachePolicy::with_options(&req, &resp_private, CacheOptions::private(), T0, T0);
         assert!(!shared.is_storable() && priv_p.is_storable() && priv_p.satisfies_without_revalidation(&req, T0 + 30));
 
         let auth_req = get(b"/secret", &[(b"Authorization", b"Bearer tok")]);
-        let plain_resp = CacheResponse::new(200, &[(b"Date", DATE_T0), (b"Cache-Control", b"max-age=60")]);
+        let plain_resp = resp200(&[(b"Date", DATE_T0), (b"Cache-Control", b"max-age=60")]);
         assert!(!CachePolicy::with_options(&auth_req, &plain_resp, CacheOptions::shared(), T0, T0).is_storable());
         assert!(CachePolicy::with_options(&auth_req, &plain_resp, CacheOptions::private(), T0, T0).is_storable());
 
         for cc in [b"public, max-age=60".as_slice(), b"must-revalidate, max-age=60", b"s-maxage=60"] {
-            let hdrs = [(b"Date".as_slice(), DATE_T0), (b"Cache-Control", cc)];
-            assert!(CachePolicy::with_options(&auth_req, &CacheResponse::new(200, &hdrs), CacheOptions::shared(), T0, T0).is_storable());
+            assert!(CachePolicy::with_options(&auth_req, &resp200(&[(b"Date", DATE_T0), (b"Cache-Control", cc)]), CacheOptions::shared(), T0, T0).is_storable());
         }
     }
 
     #[test]
     fn methods_and_status_code_cacheability() {
-        let pub_resp = CacheResponse::new(200, &[(b"Date", DATE_T0), (b"Cache-Control", b"public, max-age=60")]);
+        let pub_resp = resp200(&[(b"Date", DATE_T0), (b"Cache-Control", b"public, max-age=60")]);
         for method in [b"POST".as_slice(), b"PUT", b"DELETE", b"PATCH", b"OPTIONS"] {
             assert!(!CachePolicy::new(&CacheRequest::new(method, b"/items", &[]), &pub_resp, T0).is_storable());
         }
 
         let get_req = get(b"/doc", &[(b"Host", b"example.com")]);
         let head_req = CacheRequest::new(b"HEAD", b"/doc", &[(b"Host", b"EXAMPLE.COM")]);
-        let resp = CacheResponse::new(200, &[(b"Date", DATE_T0), (b"Cache-Control", b"max-age=60")]);
+        let resp = resp200(&[(b"Date", DATE_T0), (b"Cache-Control", b"max-age=60")]);
         let (get_policy, head_policy) = (CachePolicy::new(&get_req, &resp, T0), CachePolicy::new(&head_req, &resp, T0));
         assert!(get_policy.matches_request(&get_req) && get_policy.matches_request(&head_req) && get_policy.satisfies_without_revalidation(&head_req, T0 + 10));
         assert!(head_policy.matches_request(&head_req) && !head_policy.matches_request(&get_req));
@@ -131,25 +142,25 @@ mod owned_policy {
     #[test]
     fn no_store_no_cache_pragma_and_immutable() {
         let req = get(b"/app.js", &[]);
-        let r_ok = CacheResponse::new(200, &[(b"Date", DATE_T0), (b"Cache-Control", b"public, max-age=3600")]);
-        assert!(!CachePolicy::new(&req, &CacheResponse::new(200, &[(b"Date", DATE_T0), (b"Cache-Control", b"no-store, max-age=3600")]), T0).is_storable());
+        let r_ok = resp200(&[(b"Date", DATE_T0), (b"Cache-Control", b"public, max-age=3600")]);
+        assert!(!policy200(&req, &[(b"Date", DATE_T0), (b"Cache-Control", b"no-store, max-age=3600")]).is_storable());
         assert!(!CachePolicy::new(&get(b"/app.js", &[(b"Cache-Control", b"no-store")]), &r_ok, T0).is_storable());
 
-        let p_nc = CachePolicy::new(&req, &CacheResponse::new(200, &[(b"Date", DATE_T0), (b"Cache-Control", b"no-cache, max-age=3600")]), T0);
+        let p_nc = policy200(&req, &[(b"Date", DATE_T0), (b"Cache-Control", b"no-cache, max-age=3600")]);
         assert!(p_nc.is_storable() && p_nc.stale(T0) && p_nc.time_to_live(T0) == 0 && !p_nc.satisfies_without_revalidation(&req, T0));
 
         let p_ok = CachePolicy::new(&req, &r_ok, T0);
         assert!(!p_ok.satisfies_without_revalidation(&get(b"/app.js", &[(b"Pragma", b"no-cache")]), T0 + 10));
         assert!(p_ok.satisfies_without_revalidation(&get(b"/app.js", &[(b"Pragma", b"no-cache"), (b"Cache-Control", b"max-age=600")]), T0 + 10));
 
-        let p_imm = CachePolicy::new(&req, &CacheResponse::new(200, &[(b"Date", DATE_T0), (b"Cache-Control", b"public, max-age=31536000, immutable")]), T0);
+        let p_imm = policy200(&req, &[(b"Date", DATE_T0), (b"Cache-Control", b"public, max-age=31536000, immutable")]);
         assert!(p_imm.is_immutable() && p_imm.satisfies_without_revalidation(&req, T0 + 86_400));
     }
 
     #[test]
     fn age_expires_request_directives_and_stale_extensions() {
         let req = get(b"/feed", &[]);
-        let resp = CacheResponse::new(200, &[(b"Date", DATE_T0), (b"Age", b"10"), (b"Cache-Control", b"public, max-age=100, stale-while-revalidate=30, stale-if-error=60")]);
+        let resp = resp200(&[(b"Date", DATE_T0), (b"Age", b"10"), (b"Cache-Control", b"public, max-age=100, stale-while-revalidate=30, stale-if-error=60")]);
         let p = CachePolicy::with_options(&req, &resp, CacheOptions::shared(), T0 + 2, T0 + 5);
         assert_eq!((p.age(T0 + 5), p.age(T0 + 25), p.freshness_lifetime(), p.time_to_live(T0 + 25)), (13, 33, 100, 67));
 
@@ -163,30 +174,29 @@ mod owned_policy {
             (b"max-stale=20", T0 + 113, false),
             (b"max-stale", T0 + 10_000, true),
         ] {
-            let hdrs = [(b"Cache-Control".as_slice(), cc)];
-            assert_eq!(p.satisfies_without_revalidation(&get(b"/feed", &hdrs), t), want);
+            assert_eq!(p.satisfies_without_revalidation(&get(b"/feed", &[(b"Cache-Control", cc)]), t), want);
         }
 
         assert!(p.stale(T0 + 92) && p.stale_while_revalidate(T0 + 92) && p.stale_while_revalidate(T0 + 121) && !p.stale_while_revalidate(T0 + 122));
         assert!(p.stale_if_error(T0 + 151) && !p.stale_if_error(T0 + 152) && p.satisfies_on_error(&req, T0 + 151));
 
         let req_ms_any = get(b"/feed", &[(b"Cache-Control", b"max-stale")]);
-        let p_mr = CachePolicy::new(&req, &CacheResponse::new(200, &[(b"Date", DATE_T0), (b"Cache-Control", b"max-age=10, must-revalidate, stale-while-revalidate=60")]), T0);
+        let p_mr = policy200(&req, &[(b"Date", DATE_T0), (b"Cache-Control", b"max-age=10, must-revalidate, stale-while-revalidate=60")]);
         assert!(!p_mr.satisfies_without_revalidation(&req_ms_any, T0 + 20) && !p_mr.stale_while_revalidate(T0 + 20));
 
-        let resp_pr = CacheResponse::new(200, &[(b"Date", DATE_T0), (b"Cache-Control", b"max-age=10, proxy-revalidate")]);
+        let resp_pr = resp200(&[(b"Date", DATE_T0), (b"Cache-Control", b"max-age=10, proxy-revalidate")]);
         assert!(!CachePolicy::with_options(&req, &resp_pr, CacheOptions::shared(), T0, T0).satisfies_without_revalidation(&req_ms_any, T0 + 20));
         assert!(CachePolicy::with_options(&req, &resp_pr, CacheOptions::private(), T0, T0).satisfies_without_revalidation(&req_ms_any, T0 + 20));
 
-        assert_eq!(CachePolicy::new(&req, &CacheResponse::new(200, &[(b"Date", DATE_T0), (b"Expires", DATE_PLUS_10M)]), T0).freshness_lifetime(), 600);
-        let p_exp0 = CachePolicy::new(&req, &CacheResponse::new(200, &[(b"Date", DATE_T0), (b"Expires", b"0")]), T0);
+        assert_eq!(policy200(&req, &[(b"Date", DATE_T0), (b"Expires", DATE_PLUS_10M)]).freshness_lifetime(), 600);
+        let p_exp0 = policy200(&req, &[(b"Date", DATE_T0), (b"Expires", b"0")]);
         assert!(p_exp0.is_storable() && p_exp0.freshness_lifetime() == 0 && p_exp0.stale(T0));
     }
 
     #[test]
     fn vary_target_matching_and_bounded_limits() {
         let req = get(b"/api/v1/items?sort=asc", &[(b"Host", b"api.example.com"), (b"Accept-Encoding", b"gzip,  br"), (b"Accept-Language", b"en-US"), (b"Accept-Language", b"fr")]);
-        let resp = CacheResponse::new(200, &[(b"Date", DATE_T0), (b"Cache-Control", b"max-age=60"), (b"Vary", b"Accept-Encoding"), (b"Vary", b"accept-language, Accept-Encoding")]);
+        let resp = resp200(&[(b"Date", DATE_T0), (b"Cache-Control", b"max-age=60"), (b"Vary", b"Accept-Encoding"), (b"Vary", b"accept-language, Accept-Encoding")]);
         let policy = CachePolicy::new(&req, &resp, T0);
         assert!(policy.is_storable() && !policy.vary_any());
 
@@ -195,7 +205,7 @@ mod owned_policy {
         assert!(!policy.matches_request(&get(b"/api/v1/items?sort=asc", &[(b"Host", b"api.example.com"), (b"Accept-Encoding", b"gzip"), (b"Accept-Language", b"en-US, fr")])));
         assert!(!policy.matches_request(&get(b"/api/v1/items?sort=desc", &[(b"Host", b"api.example.com"), (b"Accept-Encoding", b"gzip, br"), (b"Accept-Language", b"en-US, fr")])));
 
-        let p_star = CachePolicy::new(&req, &CacheResponse::new(200, &[(b"Date", DATE_T0), (b"Cache-Control", b"max-age=60"), (b"Vary", b"*")]), T0);
+        let p_star = policy200(&req, &[(b"Date", DATE_T0), (b"Cache-Control", b"max-age=60"), (b"Vary", b"*")]);
         assert!(p_star.vary_any() && !p_star.matches_request(&req) && !p_star.satisfies_without_revalidation(&req, T0));
         assert!(!CachePolicy::with_options(&req, &resp, CacheOptions::shared().with_max_stored_bytes(8), T0, T0).is_storable());
     }
@@ -203,26 +213,25 @@ mod owned_policy {
     #[test]
     fn conditional_revalidation_and_304_merging() {
         let req = get(b"/article", &[(b"Accept-Encoding", b"gzip")]);
-        let resp = CacheResponse::new(200, &[(b"Date", DATE_T0), (b"Last-Modified", DATE_MINUS_100S), (b"ETag", b"\"v1\""), (b"Cache-Control", b"public, max-age=60"), (b"Vary", b"Accept-Encoding")]);
-        let policy = CachePolicy::new(&req, &resp, T0);
+        let policy = policy200(&req, &[(b"Date", DATE_T0), (b"Last-Modified", DATE_MINUS_100S), (b"ETag", b"\"v1\""), (b"Cache-Control", b"public, max-age=60"), (b"Vary", b"Accept-Encoding")]);
         let rh = policy.revalidation_headers();
         assert!(policy.can_revalidate() && !rh.is_empty());
         assert_eq!((rh.if_none_match(), rh.if_modified_since(), rh.if_modified_since_str()), (Some(b"\"v1\"".as_slice()), Some(DATE_MINUS_100S), Some("Wed, 21 Oct 2015 07:26:20 GMT")));
 
-        let p_no_lm = CachePolicy::new(&req, &CacheResponse::new(200, &[(b"Date", DATE_T0), (b"Cache-Control", b"max-age=60")]), T0);
+        let p_no_lm = policy200(&req, &[(b"Date", DATE_T0), (b"Cache-Control", b"max-age=60")]);
         assert_eq!((p_no_lm.revalidation_headers().if_none_match(), p_no_lm.revalidation_headers().if_modified_since()), (None, Some(DATE_T0)));
 
         let t1 = T0 + 600;
-        let res = policy.revalidated_policy(&req, &CacheResponse::new(304, &[(b"Date", DATE_PLUS_10M), (b"Cache-Control", b"public, max-age=120")]), t1);
+        let res = policy.revalidated_policy(&req, &resp304(&[(b"Date", DATE_PLUS_10M), (b"Cache-Control", b"public, max-age=120")]), t1);
         let req_br = get(b"/article", &[(b"Accept-Encoding", b"br")]);
         assert!(!res.modified && res.policy.is_storable() && res.policy.satisfies_without_revalidation(&req, t1 + 60) && !res.policy.matches_request(&req_br));
         assert_eq!((res.policy.age(t1), res.policy.freshness_lifetime(), res.policy.etag()), (0, 120, Some(b"\"v1\"".as_slice())));
 
-        let res_ns = policy.revalidated_policy(&req, &CacheResponse::new(304, &[(b"Cache-Control", b"no-store")]), t1);
+        let res_ns = policy.revalidated_policy(&req, &resp304(&[(b"Cache-Control", b"no-store")]), t1);
         assert!(!res_ns.modified && !res_ns.policy.is_storable());
-        assert!(policy.revalidated_policy(&req, &CacheResponse::new(304, &[(b"ETag", b"\"v2\"")]), t1).modified);
+        assert!(policy.revalidated_policy(&req, &resp304(&[(b"ETag", b"\"v2\"")]), t1).modified);
 
-        let res_new = policy.revalidated_policy(&req, &CacheResponse::new(200, &[(b"Date", DATE_PLUS_10M), (b"ETag", b"\"v2\""), (b"Cache-Control", b"public, max-age=300")]), t1);
+        let res_new = policy.revalidated_policy(&req, &resp200(&[(b"Date", DATE_PLUS_10M), (b"ETag", b"\"v2\""), (b"Cache-Control", b"public, max-age=300")]), t1);
         assert!(res_new.modified && res_new.policy.is_storable() && res_new.policy.matches_request(&req_br));
         assert_eq!((res_new.policy.etag(), res_new.policy.freshness_lifetime()), (Some(b"\"v2\"".as_slice()), 300));
     }
@@ -230,38 +239,37 @@ mod owned_policy {
     #[test]
     fn revalidation_304_fast_path_and_etag_vary_updates() {
         let req = get(b"/asset", &[(b"Host", b"cdn.example.com"), (b"Accept-Encoding", b"gzip, br"), (b"Accept-Language", b"en-US")]);
-        let resp = CacheResponse::new(200, &[(b"Date", DATE_T0), (b"ETag", b"\"v1\""), (b"Cache-Control", b"public, max-age=60"), (b"Vary", b"Accept-Encoding, Accept-Language")]);
-        let policy = CachePolicy::new(&req, &resp, T0);
+        let policy = policy200(&req, &[(b"Date", DATE_T0), (b"ETag", b"\"v1\""), (b"Cache-Control", b"public, max-age=60"), (b"Vary", b"Accept-Encoding, Accept-Language")]);
         let t1 = T0 + 600;
-        let resp_304_same = CacheResponse::new(304, &[(b"Date", DATE_PLUS_10M), (b"ETag", b"\"v1\""), (b"Cache-Control", b"public, max-age=180")]);
+        let resp_304_same = resp304(&[(b"Date", DATE_PLUS_10M), (b"ETag", b"\"v1\""), (b"Cache-Control", b"public, max-age=180")]);
 
         let res_same = policy.revalidated_policy_at(&req, &resp_304_same, t1 - 2, t1);
         assert!(!res_same.modified && res_same.policy.is_storable() && res_same.policy.satisfies_without_revalidation(&req, t1 + 100));
         assert_eq!((res_same.policy.etag(), res_same.policy.age(t1), res_same.policy.freshness_lifetime()), (Some(b"\"v1\"".as_slice()), 2, 180));
 
-        let res_weak = policy.revalidated_policy(&req, &CacheResponse::new(304, &[(b"Date", DATE_PLUS_10M), (b"ETag", b"W/\"v1\""), (b"Cache-Control", b"public, max-age=240")]), t1);
+        let res_weak = policy.revalidated_policy(&req, &resp304(&[(b"Date", DATE_PLUS_10M), (b"ETag", b"W/\"v1\""), (b"Cache-Control", b"public, max-age=240")]), t1);
         assert!(!res_weak.modified && res_weak.policy.is_storable() && res_weak.policy.matches_request(&req));
         assert_eq!((res_weak.policy.etag(), res_weak.policy.freshness_lifetime()), (Some(b"W/\"v1\"".as_slice()), 240));
 
-        let p_no_etag = CachePolicy::new(&req, &CacheResponse::new(200, &[(b"Date", DATE_T0), (b"Last-Modified", DATE_MINUS_100S), (b"Cache-Control", b"max-age=60"), (b"Vary", b"Accept-Encoding")]), T0);
+        let p_no_etag = policy200(&req, &[(b"Date", DATE_T0), (b"Last-Modified", DATE_MINUS_100S), (b"Cache-Control", b"max-age=60"), (b"Vary", b"Accept-Encoding")]);
         let res_added = p_no_etag.revalidated_policy(&req, &resp_304_same, t1);
         assert!(p_no_etag.etag().is_none() && !res_added.modified && res_added.policy.etag() == Some(b"\"v1\"".as_slice()) && res_added.policy.matches_request(&req));
 
         let req_new_vary = get(b"/asset", &[(b"Host", b"cdn.example.com"), (b"Origin", b"https://app.example.com"), (b"Accept-Encoding", b"br")]);
-        let res_vary = policy.revalidated_policy(&req_new_vary, &CacheResponse::new(304, &[(b"Date", DATE_PLUS_10M), (b"Vary", b"Origin")]), t1);
+        let res_vary = policy.revalidated_policy(&req_new_vary, &resp304(&[(b"Date", DATE_PLUS_10M), (b"Vary", b"Origin")]), t1);
         assert!(!res_vary.modified && res_vary.policy.is_storable() && !res_vary.policy.vary_any() && res_vary.policy.matches_request(&req_new_vary) && !res_vary.policy.matches_request(&req));
 
-        let res_mv = policy.revalidated_policy(&req_new_vary, &CacheResponse::new(304, &[(b"Date", DATE_PLUS_10M), (b"Vary", b"Origin"), (b"Vary", b"Accept-Encoding, Origin")]), t1);
+        let res_mv = policy.revalidated_policy(&req_new_vary, &resp304(&[(b"Date", DATE_PLUS_10M), (b"Vary", b"Origin"), (b"Vary", b"Accept-Encoding, Origin")]), t1);
         assert!(!res_mv.modified && res_mv.policy.is_storable() && res_mv.policy.matches_request(&req_new_vary));
 
-        let res_star = policy.revalidated_policy(&req, &CacheResponse::new(304, &[(b"Date", DATE_PLUS_10M), (b"Vary", b"*")]), t1);
+        let res_star = policy.revalidated_policy(&req, &resp304(&[(b"Date", DATE_PLUS_10M), (b"Vary", b"*")]), t1);
         assert!(!res_star.modified && res_star.policy.vary_any() && !res_star.policy.matches_request(&req));
     }
 
     #[test]
     fn single_pass_request_and_multi_field_vary_matching() {
         let req = get(b"/v2/search?q=rust", &[(b"Host", b"search.example.com"), (b"Accept-Encoding", b"gzip, br"), (b"Accept-Language", b"en-US"), (b"X-Region", b"us-west"), (b"X-Multi", b"a"), (b"X-Multi", b"b")]);
-        let resp = CacheResponse::new(200, &[(b"Date", DATE_T0), (b"Cache-Control", b"public, max-age=100, stale-if-error=50"), (b"Vary", b"Accept-Encoding, Accept-Language"), (b"Vary", b"X-Region, X-Multi, X-Absent")]);
+        let resp = resp200(&[(b"Date", DATE_T0), (b"Cache-Control", b"public, max-age=100, stale-if-error=50"), (b"Vary", b"Accept-Encoding, Accept-Language"), (b"Vary", b"X-Region, X-Multi, X-Absent")]);
         let policy = CachePolicy::new(&req, &resp, T0);
         assert!(policy.is_storable());
 
@@ -297,7 +305,7 @@ mod owned_policy {
             get(b"/v2/search?q=rust", &[(b"Host", b"search.example.com"), (b"Accept-Encoding", b"gzip, br"), (b"Accept-Language", b"en-US"), (b"X-Region", b"us-west"), (b"X-Multi", b"a, b"), (b"X-Absent", b"")]);
         assert!(!policy.matches_request(&bad_absent));
 
-        let ns_policy = CachePolicy::new(&req, &CacheResponse::new(200, &[(b"Date", DATE_T0), (b"Cache-Control", b"no-store"), (b"ETag", b"\"ns\""), (b"Vary", b"*")]), T0);
+        let ns_policy = policy200(&req, &[(b"Date", DATE_T0), (b"Cache-Control", b"no-store"), (b"ETag", b"\"ns\""), (b"Vary", b"*")]);
         assert!(!ns_policy.is_storable() && ns_policy.vary_any() && ns_policy.etag().is_none() && !ns_policy.matches_request(&req));
     }
 }
@@ -314,7 +322,7 @@ fn exhaustive_understood_status_matches_canonical_reason() {
 fn precomputed_freshness_and_age_match_standalone_calculators() {
     let (date, lm, exp) = (parse_http_date(DATE_T0).unwrap(), parse_http_date(DATE_MINUS_1000S).unwrap(), parse_http_date(DATE_PLUS_10M).unwrap());
     let req = get(b"/static/logo.png", &[]);
-    let resp = CacheResponse::new(200, &[(b"Date", DATE_T0), (b"Last-Modified", DATE_MINUS_1000S), (b"Age", b"15")]);
+    let resp = resp200(&[(b"Date", DATE_T0), (b"Last-Modified", DATE_MINUS_1000S), (b"Age", b"15")]);
     let opts = CacheOptions::shared().with_heuristic_percent(10).with_heuristic_max_age(500);
     let (req_t, resp_t) = (T0 + 2, T0 + 7);
     let meta = CachePolicyMeta::evaluate(&req, &resp, opts, req_t, resp_t);
@@ -325,7 +333,7 @@ fn precomputed_freshness_and_age_match_standalone_calculators() {
         assert_eq!(meta.age(resp_t + delta), calculate_age(Some(date), 15, req_t, resp_t, resp_t + delta));
     }
 
-    let meta_exp = CachePolicyMeta::evaluate(&req, &CacheResponse::new(200, &[(b"Date", DATE_T0), (b"Expires", DATE_PLUS_10M)]), CacheOptions::shared(), T0, T0);
+    let meta_exp = CachePolicyMeta::evaluate(&req, &resp200(&[(b"Date", DATE_T0), (b"Expires", DATE_PLUS_10M)]), CacheOptions::shared(), T0, T0);
     assert_eq!((meta_exp.freshness_lifetime(), calculate_freshness_lifetime(empty, 200, Some(date), ExpiresHeader::Valid(exp), None, T0, &CacheOptions::shared()), meta_exp.time_to_live(T0 + 250)), (600, 600, 350));
 }
 
@@ -333,7 +341,7 @@ fn precomputed_freshness_and_age_match_standalone_calculators() {
 fn expires_zero_not_overwritten_and_malformed_req_cc_pragma_fallback() {
     let req = get(b"/expires-order", &[]);
     for hdrs in [&[(b"Date".as_slice(), DATE_T0), (b"Expires", b"0"), (b"Expires", DATE_PLUS_10M)][..], &[(b"Date", DATE_T0), (b"Expires", DATE_PLUS_10M), (b"Expires", b"0")]] {
-        let meta = CachePolicyMeta::evaluate(&req, &CacheResponse::new(200, hdrs), CacheOptions::shared(), T0, T0);
+        let meta = CachePolicyMeta::evaluate(&req, &resp200(hdrs), CacheOptions::shared(), T0, T0);
         assert!(meta.is_storable() && meta.expires().is_none() && meta.freshness_lifetime() == 0 && meta.stale(T0));
     }
 
@@ -341,10 +349,13 @@ fn expires_zero_not_overwritten_and_malformed_req_cc_pragma_fallback() {
     assert_eq!(opts, CacheOptions::default().with_shared(false).with_heuristic_percent(100).with_heuristic_max_age(900).with_max_stored_bytes(4096));
 
     let (date, lm, exp) = (parse_http_date(DATE_T0).unwrap(), parse_http_date(DATE_MINUS_1000S).unwrap(), parse_http_date(DATE_PLUS_10M).unwrap());
-    let resp_full = CacheResponse::new(
-        200,
-        &[(b"Date", DATE_T0), (b"Last-Modified", DATE_MINUS_1000S), (b"Expires", DATE_PLUS_10M), (b"Cache-Control", b"public, max-age=60, immutable, stale-while-revalidate=30, stale-if-error=120"), (b"Vary", b"*")],
-    );
+    let resp_full = resp200(&[
+        (b"Date", DATE_T0),
+        (b"Last-Modified", DATE_MINUS_1000S),
+        (b"Expires", DATE_PLUS_10M),
+        (b"Cache-Control", b"public, max-age=60, immutable, stale-while-revalidate=30, stale-if-error=120"),
+        (b"Vary", b"*"),
+    ]);
     let meta = CachePolicyMeta::evaluate(&req, &resp_full, opts, T0, T0);
     assert_eq!((meta.options(), meta.status(), meta.date(), meta.last_modified(), meta.expires()), (opts, 200, Some(date), Some(lm), Some(exp)));
     assert!(meta.response_cache_control().public() && meta.vary_any() && meta.is_immutable());
@@ -361,11 +372,11 @@ fn revalidated_policy_at_rfc9111_edge_cases_and_full_api() {
     let req = get(b"/article", &[(b"Accept-Encoding", b"gzip")]);
     let (date_t0, date_t1, date_lm) = (parse_http_date(DATE_T0).unwrap(), parse_http_date(DATE_PLUS_10M).unwrap(), parse_http_date(DATE_MINUS_1000S).unwrap());
 
-    let ns_policy = CachePolicy::new(&req, &CacheResponse::new(200, &[(b"Date", DATE_T0), (b"Cache-Control", b"no-store")]), T0);
-    let res_still_ns = ns_policy.revalidated_policy_at(&req, &CacheResponse::new(304, &[(b"Date", DATE_PLUS_10M), (b"Cache-Control", b"public, max-age=3600")]), T0 + 598, T0 + 600);
+    let ns_policy = CachePolicy::new(&req, &resp200(&[(b"Date", DATE_T0), (b"Cache-Control", b"no-store")]), T0);
+    let res_still_ns = ns_policy.revalidated_policy_at(&req, &resp304(&[(b"Date", DATE_PLUS_10M), (b"Cache-Control", b"public, max-age=3600")]), T0 + 598, T0 + 600);
     assert!(!ns_policy.is_storable() && !res_still_ns.modified && !res_still_ns.policy.is_storable() && !res_still_ns.policy.satisfies_without_revalidation(&req, T0 + 600));
 
-    let resp_200 = CacheResponse::new(200, &[(b"Date", DATE_T0), (b"Last-Modified", DATE_MINUS_1000S), (b"Expires", DATE_PLUS_10M), (b"Cache-Control", b"public, max-age=60")]);
+    let resp_200 = resp200(&[(b"Date", DATE_T0), (b"Last-Modified", DATE_MINUS_1000S), (b"Expires", DATE_PLUS_10M), (b"Cache-Control", b"public, max-age=60")]);
     let res_replaced = ns_policy.revalidated_policy_at(&req, &resp_200, T0, T0);
     assert!(res_replaced.modified && res_replaced.policy.is_storable());
     let policy = res_replaced.policy;
@@ -373,20 +384,20 @@ fn revalidated_policy_at_rfc9111_edge_cases_and_full_api() {
     assert!(policy.response_cache_control().public() && policy.can_revalidate());
 
     let t1 = T0 + 120;
-    let res_keep = policy.revalidated_policy_at(&req, &CacheResponse::new(304, &[(b"Cache-Control", b"public, max-age=180")]), t1 - 2, t1);
+    let res_keep = policy.revalidated_policy_at(&req, &resp304(&[(b"Cache-Control", b"public, max-age=180")]), t1 - 2, t1);
     assert!(!res_keep.modified && res_keep.policy.is_storable() && res_keep.policy.satisfies_without_revalidation(&req, t1 + 100));
     assert_eq!((res_keep.policy.date(), res_keep.policy.age(t1), res_keep.policy.freshness_lifetime()), (Some(date_t0), 2, 180));
 
-    let p_date_only = CachePolicy::new(&req, &CacheResponse::new(200, &[(b"Date", DATE_T0), (b"Expires", DATE_PLUS_10M)]), T0);
-    let res_pres = p_date_only.revalidated_policy_at(&req, &CacheResponse::new(304, &[]), t1, t1);
+    let p_date_only = CachePolicy::new(&req, &resp200(&[(b"Date", DATE_T0), (b"Expires", DATE_PLUS_10M)]), T0);
+    let res_pres = p_date_only.revalidated_policy_at(&req, &resp304(&[]), t1, t1);
     assert!(!res_pres.modified && res_pres.policy.is_storable());
     assert_eq!((res_pres.policy.date(), res_pres.policy.freshness_lifetime(), res_pres.policy.revalidation_headers().if_modified_since()), (Some(date_t0), 600, Some(DATE_T0)));
 
-    let res_upd = p_date_only.revalidated_policy_at(&req, &CacheResponse::new(304, &[(b"Date", DATE_PLUS_10M), (b"Last-Modified", DATE_T0), (b"Expires", b"0"), (b"Age", b"5")]), T0 + 599, T0 + 600);
+    let res_upd = p_date_only.revalidated_policy_at(&req, &resp304(&[(b"Date", DATE_PLUS_10M), (b"Last-Modified", DATE_T0), (b"Expires", b"0"), (b"Age", b"5")]), T0 + 599, T0 + 600);
     assert!(!res_upd.modified && res_upd.policy.is_storable());
     assert_eq!((res_upd.policy.date(), res_upd.policy.last_modified(), res_upd.policy.expires(), res_upd.policy.freshness_lifetime(), res_upd.policy.age(T0 + 600)), (Some(date_t1), Some(date_t0), None, 0, 6));
 
-    let p_no_val = CachePolicy::new(&req, &CacheResponse::new(200, &[(b"Cache-Control", b"public, max-age=60")]), T0);
+    let p_no_val = CachePolicy::new(&req, &resp200(&[(b"Cache-Control", b"public, max-age=60")]), T0);
     assert!(!p_no_val.can_revalidate() && p_no_val.revalidation_headers().is_empty());
 
     for bad in [b"max-age=\"unterminated".as_slice(), b"=bad"] {
@@ -395,7 +406,7 @@ fn revalidated_policy_at_rfc9111_edge_cases_and_full_api() {
     for hdrs in [&[(b"Cache-Control".as_slice(), b"max-age=\"unterminated".as_slice()), (b"Pragma", b"no-cache")][..], &[(b"Pragma", b"no-cache"), (b"Cache-Control", b"=bad")]] {
         assert!(!policy.satisfies_without_revalidation(&get(b"/article", hdrs), T0 + 10));
     }
-    let p_vary = CachePolicy::new(&req, &CacheResponse::new(200, &[(b"Date", DATE_T0), (b"Cache-Control", b"public, max-age=60"), (b"Vary", b"Accept-Encoding")]), T0);
+    let p_vary = CachePolicy::new(&req, &resp200(&[(b"Date", DATE_T0), (b"Cache-Control", b"public, max-age=60"), (b"Vary", b"Accept-Encoding")]), T0);
     assert!(!p_vary.satisfies_without_revalidation(&get(b"/article", &[(b"Accept-Encoding", b"gzip"), (b"Cache-Control", b"=bad"), (b"Pragma", b"no-cache")]), T0 + 10));
 }
 

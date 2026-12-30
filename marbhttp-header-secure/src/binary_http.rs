@@ -20,7 +20,7 @@ use crate::{
     _swar, bad_val_fast, bail_if, chunk16, doc_enum, doc_struct, eq_ascii_ci_fast, eq_ascii_lower_const, host_valid, http1_status_prefix, impl_error_display, is_all_vchar_sp, is_connect_2xx, is_ctl_byte,
     is_no_body_response, is_nonzero16, is_standard_method, is_tchar_byte, parse_content_length, read_le_u64, reject_if_forbidden_underscore, scan_all_16, span_bytes, swar_bad_alnum8,
     uri::{bad_pchar, pchar_valid, swar_bad_path_fast4, swar_bad_path_fast8},
-    validate_method, ByteSink, FramingState, Header, ParseError, SecureConfig, SecureError, SecureOutcome, SinkOverflow, Span, CF_CC_NOT_LOWER_TCHAR, CF_CC_UNDERSCORE, CF_PCHAR_MASK, CHAR_FLAGS,
+    validate_method, ByteSink, FramingState, Header, ParseError, SecureConfig, SecureError, SecureOutcome, Span, CF_CC_NOT_LOWER_TCHAR, CF_CC_UNDERSCORE, CF_PCHAR_MASK, CHAR_FLAGS,
 };
 
 /// Defines protocol-specific `RequestHead`, `ResponseHead`, error mapping, and `validate_*` wrappers.
@@ -140,12 +140,7 @@ impl From<SecureError> for BinaryHttpError {
         Self::HeaderSecurity(err)
     }
 }
-impl From<SinkOverflow> for BinaryHttpError {
-    #[inline(always)]
-    fn from(_: SinkOverflow) -> Self {
-        Self::BufferTooSmall
-    }
-}
+crate::impl_from_sink_overflow!(BinaryHttpError => BufferTooSmall);
 impl From<(u64, u64)> for ValidationProvenance {
     #[inline(always)]
     fn from((valid_name, valid_value): (u64, u64)) -> Self {

@@ -17,7 +17,7 @@
 //! assert_eq!(ts.get(b"rojo"), Some(b"00f067aa0ba902b7".as_slice()));
 //! ```
 
-use crate::{_swar::HEX_LOWER, doc_err_enum, ensure, lower_hex_byte, read_le_u64, sink::write_atomic, swar_out8, trim_ows, ByteSink, CombinableTypedHeader, SinkOverflow, TypedHeader, TypedHeaderName};
+use crate::{_swar::HEX_LOWER, doc_err_enum, ensure, lower_hex_byte, read_le_u64, sink::write_atomic, swar_out8, trim_ows, ByteSink, CombinableTypedHeader, TypedHeader, TypedHeaderName};
 
 /// Maximum number of list members permitted in a W3C `tracestate` header (32).
 pub const MAX_TRACESTATE_MEMBERS: usize = 32;
@@ -42,12 +42,7 @@ doc_err_enum! {
     }
 }
 
-impl From<SinkOverflow> for TraceContextError {
-    #[inline(always)]
-    fn from(_: SinkOverflow) -> Self {
-        Self::Overflow
-    }
-}
+crate::impl_from_sink_overflow!(TraceContextError => Overflow);
 
 #[inline(always)]
 const fn swar_bad_lhex8(w: u64) -> u64 {

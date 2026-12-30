@@ -350,12 +350,7 @@ enum PercentEncodeErr {
     Ctl,
     Overflow,
 }
-impl From<SinkOverflow> for PercentEncodeErr {
-    #[inline(always)]
-    fn from(_: SinkOverflow) -> Self {
-        Self::Overflow
-    }
-}
+crate::impl_from_sink_overflow!(PercentEncodeErr => Overflow);
 #[inline(never)]
 fn write_percent_encoded_core(input: &[u8], start: usize, out: &mut dyn ByteSink, is_ctl: fn(u8) -> bool, is_safe: &dyn Fn(u8) -> bool) -> Result<(), PercentEncodeErr> {
     let (len, mut run, mut i) = (input.len(), 0usize, start);

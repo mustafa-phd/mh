@@ -69,12 +69,7 @@ impl From<SfvError> for DigestError {
     }
 }
 
-impl From<SinkOverflow> for DigestError {
-    #[inline(always)]
-    fn from(_: SinkOverflow) -> Self {
-        Self::Overflow
-    }
-}
+crate::impl_from_sink_overflow!(DigestError => Overflow);
 
 /// Single parsed or constructed RFC 9530 digest dictionary entry (`algorithm=:base64:`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

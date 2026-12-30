@@ -19,7 +19,9 @@
 
 use core::fmt;
 
-use crate::{_swar, base64, chunk16, doc_err_enum, ensure, eq_ascii_ci_fast, read_le_u64, sink::write_atomic, swar_bad_alnum8, swar_bad_vchar8, trim_ows, ByteSink, SinkOverflow, TypedHeader, TypedHeaderName};
+use crate::{
+    _swar, base64, doc_err_enum, ensure, eq_ascii_ci_fast, impl_from_sink_overflow, read_le_u64, sink::write_atomic, swar_bad_alnum8, swar_bad_vchar8, trim_ows, ByteSink, SinkOverflow, TypedHeader, TypedHeaderName,
+};
 
 doc_err_enum! {
     /// Error returned when parsing or building a W3C CSP Level 3 header value.
@@ -34,12 +36,7 @@ doc_err_enum! {
     }
 }
 
-impl From<SinkOverflow> for CspError {
-    #[inline(always)]
-    fn from(_: SinkOverflow) -> Self {
-        Self::Overflow
-    }
-}
+impl_from_sink_overflow!(CspError => Overflow);
 
 macro_rules! def_csp_directives {
     ($( $(#[$m:meta])* $var:ident => $wire:literal ),+ $(,)?) => {
@@ -449,18 +446,6 @@ fn validate_csp_wire(input: &[u8]) -> Result<(), CspError> {
             ensure!(i > name_start, CspError::InvalidDirectiveName);
             policy_directives += 1;
             loop {
-                while i + 16 <= len {
-                    let c = chunk16(input, i);
-                    let mut m = 0u16;
-                    for (k, &b) in c.iter().enumerate() {
-                        m |= u16::from(b.wrapping_sub(0x20) > 0x5e || b == b';' || b == b',') << k;
-                    }
-                    if m != 0 {
-                        i += m.trailing_zeros() as usize;
-                        break;
-                    }
-                    i += 16;
-                }
                 while i + 8 <= len {
                     let w = read_le_u64(input, i);
                     let m = swar_bad_vchar8(w) | _swar::word_has_mask(w, b';') | _swar::word_has_mask(w, b',');

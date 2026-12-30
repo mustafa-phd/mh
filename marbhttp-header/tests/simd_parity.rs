@@ -83,11 +83,19 @@ fn resume_split<T, E>(raw: &[u8], is_partial: fn(&T) -> bool, mut step: impl FnM
     }
 }
 
+fn collect_compat_hdrs(hdrs: &[marbhttp_header::Header<'_>], ok: bool) -> Vec<(Vec<u8>, Vec<u8>)> {
+    if ok {
+        hdrs.iter().map(|h| (h.name.as_bytes().to_vec(), h.value.to_vec())).collect()
+    } else {
+        Vec::new()
+    }
+}
+
 fn eval_req(raw: &[u8], cfg: &SecureConfig) -> ReqSnapshot {
     let mut compat_buf = [EMPTY_HEADER; 80];
     let mut compat_req = Request::new(&mut compat_buf);
     let compat = compat_req.parse(raw);
-    let compat_hdrs = if compat.is_ok() { compat_req.headers.iter().map(|h| (h.name.as_bytes().to_vec(), h.value.to_vec())).collect() } else { Vec::new() };
+    let compat_hdrs = collect_compat_hdrs(compat_req.headers, compat.is_ok());
     let (mut r1, mut r2, mut r3, mut r4, mut cur4) = (RequestN::<80>::default(), RequestN::<80>::default(), RequestN::<80>::default(), RequestN::<80>::default(), ParseCursor::new());
     let span_fast = span::parse_request(raw, &mut r1);
     let common = CommonSnapshot {
@@ -111,7 +119,7 @@ fn eval_resp(raw: &[u8], cfg: &SecureConfig) -> RespSnapshot {
     let mut compat_buf = [EMPTY_HEADER; 80];
     let mut compat_resp = Response::new(&mut compat_buf);
     let compat = compat_resp.parse(raw);
-    let compat_hdrs = if compat.is_ok() { compat_resp.headers.iter().map(|h| (h.name.as_bytes().to_vec(), h.value.to_vec())).collect() } else { Vec::new() };
+    let compat_hdrs = collect_compat_hdrs(compat_resp.headers, compat.is_ok());
     let (mut r1, mut r2, mut r3, mut r4, mut cur4) = (ResponseN::<80>::default(), ResponseN::<80>::default(), ResponseN::<80>::default(), ResponseN::<80>::default(), ParseCursor::new());
     let span_fast = span::parse_response(raw, &mut r1);
     CommonSnapshot {
@@ -563,38 +571,241 @@ fn simd_tier_parity_short_rest_targets_and_max_target() {
     ];
     let eval_short = || {
         let mut results = Vec::new();
+        let mut req = span::Request::default();
         for &(raw, expected_path) in valid_cases {
             assert!((32..=80).contains(&raw.len()), "len={}", raw.len());
-            let mut req = span::Request::default();
             let n = span::parse_request(raw, &mut req).unwrap();
             assert_eq!((n, req.path.as_slice(raw)), (raw.len(), expected_path));
 
-            let mut sreq = span::Request::default();
-            let SecureStatus::Complete(o) = span::parse_request_secure_default(raw, &mut sreq).unwrap() else {
-                panic!("expected complete");
-            };
+            let SecureStatus::Complete(o) = span::parse_request_secure_default(raw, &mut req).unwrap() else { panic!("expected complete") };
             assert_eq!((o.consumed, o.path.as_slice(raw)), (raw.len(), expected_path));
 
-            // Exact max_target boundary: plen == max_target succeeds, plen == max_target + 1 fails with TooLarge.
-            let cfg_exact = SecureConfig::new().with_max_target(expected_path.len());
-            let mut sreq_exact = span::Request::default();
-            assert!(matches!(span::parse_request_secure(raw, &mut sreq_exact, &cfg_exact), Ok(SecureStatus::Complete(co)) if co.path.as_slice(raw) == expected_path));
-            let cfg_tight = SecureConfig::new().with_max_target(expected_path.len() - 1);
-            let mut sreq_tight = span::Request::default();
-            assert_eq!(span::parse_request_secure(raw, &mut sreq_tight, &cfg_tight), Err(span::SecureError::TargetTooLarge));
+            // Exact max_target boundary: plen == max_target succeeds, plen == max_target + 1 fails with TargetTooLarge.
+            assert!(matches!(span::parse_request_secure(raw, &mut req, &SecureConfig::new().with_max_target(expected_path.len())), Ok(SecureStatus::Complete(co)) if co.path.as_slice(raw) == expected_path));
+            assert_eq!(span::parse_request_secure(raw, &mut req, &SecureConfig::new().with_max_target(expected_path.len() - 1)), Err(span::SecureError::TargetTooLarge));
             results.push((n, o.header_count, expected_path.len()));
         }
-        let mut inv_res = Vec::new();
-        for &raw in invalid_cases {
-            assert!((32..=80).contains(&raw.len()), "len={}", raw.len());
-            let mut req = span::Request::default();
-            let r_def = span::parse_request(raw, &mut req).map(|n| (n, req.path.len));
-            let mut sreq = span::Request::default();
-            let r_sec = span::parse_request_secure_default(raw, &mut sreq);
-            assert!(r_sec.is_err(), "expected secure error for {:?}", core::str::from_utf8(raw));
-            inv_res.push((r_def, r_sec.err()));
-        }
+        let inv_res = invalid_cases
+            .iter()
+            .map(|&raw| {
+                assert!((32..=80).contains(&raw.len()), "len={}", raw.len());
+                let r_def = span::parse_request(raw, &mut req).map(|n| (n, req.path.len));
+                let r_sec = span::parse_request_secure_default(raw, &mut req);
+                assert!(r_sec.is_err(), "expected secure error for {:?}", core::str::from_utf8(raw));
+                (r_def, r_sec.err())
+            })
+            .collect::<Vec<_>>();
         (results, inv_res)
     };
     with_all_tiers("short REST targets and max_target", eval_short);
+}
+
+fn build_padded_req(headers: &[(&[u8], &[u8], &[u8])], tail_eol: &[u8]) -> Vec<u8> {
+    let mut out = b"GET /api/v1/resource HTTP/1.1\r\n".to_vec();
+    for (name, val, eol) in headers {
+        out.extend_from_slice(name);
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(val);
+        out.extend_from_slice(eol);
+    }
+    out.extend_from_slice(tail_eol);
+    out
+}
+
+fn assert_req_matches_plain(raw: &[u8], cfg: &SecureConfig, plain: &span::Request) -> Result<SecureStatus, span::SecureError> {
+    let mut req = span::Request::default();
+    let res = span::parse_request_secure(raw, &mut req, cfg);
+    let Ok(SecureStatus::Complete(out)) = res else { panic!("expected Complete, got {res:?}") };
+    assert_eq!((out.consumed, req.count), (raw.len(), plain.count));
+    for i in 0..req.count {
+        assert_eq!(req.header_slice(raw, i), plain.header_slice(raw, i));
+    }
+    res
+}
+
+fn check_underscore_req(label: &str, raw: &[u8], lenient_cfg: &SecureConfig, missing_host: bool) {
+    let _ = with_all_tiers(label, || {
+        let (mut req_plain, mut req_strict) = (span::Request::default(), span::Request::default());
+        let plain = span::parse_request(raw, &mut req_plain);
+        let strict_res = span::parse_request_secure_default(raw, &mut req_strict);
+        assert_eq!(plain, Ok(raw.len()));
+        let len_res = if missing_host {
+            assert!(matches!(strict_res, Err(span::SecureError::UnderscoreInHeaderName | span::SecureError::MissingHost)));
+            let r = span::parse_request_secure(raw, &mut span::Request::default(), lenient_cfg);
+            assert_eq!(r, Err(span::SecureError::MissingHost));
+            r
+        } else {
+            assert_eq!(strict_res, Err(span::SecureError::UnderscoreInHeaderName));
+            assert_req_matches_plain(raw, lenient_cfg, &req_plain)
+        };
+        (plain, req_plain.count, strict_res, len_res)
+    });
+}
+
+#[test]
+fn underscore_headers_strict_rejected_and_lenient_accepted_all_positions() {
+    let long_us_name: Vec<u8> = [b"X-".as_slice(), &[b'a'; 70], b"_Tail"].concat();
+    let cases = [
+        b"GET / HTTP/1.1\r\nX_A: 1\r\n\r\n".to_vec(),
+        b"GET /ok HTTP/1.1\r\nHost: ex.com\r\nX_Mid: val\r\n\r\n".to_vec(),
+        build_padded_req(&[(b"_Lead", b"1", b"\r\n"), (b"Host", b"api.example.com", b"\r\n"), (b"Accept", b"application/json", b"\r\n"), (b"User-Agent", b"marb-test/1.0", b"\r\n")], b"\r\n"),
+        build_padded_req(&[(b"Host", b"api.example.com", b"\r\n"), (b"User-Agent", b"marb-test/1.0 (linux-x86_64)", b"\r\n"), (b"X_Mid_Header", b"middle-value", b"\r\n"), (b"Content-Length", b"0", b"\r\n")], b"\r\n"),
+        build_padded_req(&[(b"Host", b"api.example.com", b"\r\n"), (b"Accept", b"text/plain, application/json", b"\r\n"), (b"X-Pad", b"0123456789abcdef0123456789abcdef", b"\r\n"), (b"X_Last", b"end", b"\r\n")], b"\r\n"),
+        build_padded_req(&[(b"Host", b"api.example.com", b"\r\n"), (&long_us_name, b"long-ok", b"\r\n"), (b"Connection", b"keep-alive", b"\r\n")], b"\r\n"),
+    ];
+    let lenient_cfg = SecureConfig::new().with_strict_no_underscores(false);
+    for (idx, raw) in cases.iter().enumerate() {
+        check_underscore_req(&format!("underscore_req_{idx}"), raw, &lenient_cfg, idx == 0);
+    }
+    let smuggling = build_padded_req(&[(b"Host", b"api.example.com", b"\r\n"), (b"X-Pad", b"0123456789abcdef0123456789abcdef", b"\r\n"), (b"Content_Length", b"5", b"\r\n")], b"\r\n");
+    let _ = with_all_tiers("underscore_smuggling_content_length", || {
+        let res = span::parse_request_secure(&smuggling, &mut span::Request::default(), &lenient_cfg);
+        assert_eq!(res, Err(span::SecureError::UnderscoreInHeaderName));
+        res
+    });
+}
+
+#[test]
+fn bare_lf_headers_strict_rejected_and_lenient_accepted_including_with_underscore() {
+    let long_us_name: Vec<u8> = [b"X-".as_slice(), &[b'b'; 70], b"_AfterLf"].concat();
+    let cases = [
+        b"GET /lf-reqline HTTP/1.1\nHost: api.example.com\r\nAccept: */*\r\nX-Pad: 0123456789abcdef\r\n\r\n".to_vec(),
+        b"GET /lf32 HTTP/1.1\r\nHost: ex.com\nX-A: 1\r\n\r\n".to_vec(),
+        build_padded_req(
+            &[(b"Host", b"api.example.com", b"\r\n"), (b"User-Agent", b"marb-test/1.0", b"\n"), (b"Accept", b"application/json", b"\r\n"), (b"X-Trace", b"0123456789abcdef0123456789abcdef", b"\r\n")],
+            b"\r\n",
+        ),
+        build_padded_req(&[(b"Host", b"api.example.com", b"\r\n"), (b"X-Pad", b"0123456789abcdef0123456789abcdef", b"\r\n"), (b"Connection", b"keep-alive", b"\n")], b"\n"),
+        build_padded_req(&[(b"Host", b"api.example.com", b"\n"), (b"Accept", b"application/json", b"\r\n"), (b"X_After_Lf", b"ok", b"\r\n"), (b"X-Tail", b"0123456789abcdef", b"\r\n")], b"\r\n"),
+        build_padded_req(&[(b"Host", b"api.example.com", b"\n"), (&long_us_name, b"ok", b"\r\n"), (b"Connection", b"keep-alive", b"\r\n")], b"\r\n"),
+        build_padded_req(&[(b"Host", b"api.example.com", b"\r\n"), (b"X_Before_Lf", b"ok", b"\r\n"), (b"X-Pad", b"0123456789abcdef0123456789abcdef", b"\n"), (b"Connection", b"keep-alive", b"\r\n")], b"\r\n"),
+    ];
+    let (lf_only_cfg, both_cfg) = (SecureConfig::new().with_strict_crlf(false), SecureConfig::new().with_strict_crlf(false).with_strict_no_underscores(false));
+    for (idx, raw) in cases.iter().enumerate() {
+        let _ = with_all_tiers(&format!("bare_lf_req_{idx}"), || {
+            let mut req_plain = span::Request::default();
+            assert_eq!(span::parse_request(raw, &mut req_plain), Ok(raw.len()));
+            let strict_res = span::parse_request_secure_default(raw, &mut span::Request::default());
+            assert!(matches!(strict_res, Err(span::SecureError::BareLineEnding | span::SecureError::UnderscoreInHeaderName)));
+            let lf_res = if idx >= 4 {
+                let r = span::parse_request_secure(raw, &mut span::Request::default(), &lf_only_cfg);
+                assert_eq!(r, Err(span::SecureError::UnderscoreInHeaderName));
+                r
+            } else {
+                assert_req_matches_plain(raw, &lf_only_cfg, &req_plain)
+            };
+            (req_plain.count, strict_res, lf_res, assert_req_matches_plain(raw, &both_cfg, &req_plain))
+        });
+    }
+    let bare_cr = b"GET /cr HTTP/1.1\r\nHost: api.example.com\rAccept: */*\r\n\r\n";
+    assert_eq!(
+        (span::parse_request(bare_cr, &mut span::Request::default()), span::parse_request_secure(bare_cr, &mut span::Request::default(), &both_cfg)),
+        (Err(span::Error::Invalid), Err(span::SecureError::Parse(span::ParseError::Invalid)))
+    );
+}
+
+#[test]
+fn relaxed_header_values_accepted_with_config_and_rejected_strict() {
+    let (relaxed_cfg, strict_cfg) = (span::SpanConfig::new().with_allow_relaxed_header_values(true), span::SpanConfig::new());
+    for b in (0x01u8..=0x08).chain([0x0b, 0x0c]).chain(0x0e..=0x1f).chain([0x7f]) {
+        let raw = [b"GET /relaxed HTTP/1.1\r\nHost: api.example.com\r\nX-Pad: 0123456789abcdef0123456789abcdef\r\nX-Ctrl:  ".as_slice(), &[b], b"mid", &[b], b"\t \r\nX-After: ok\r\n\r\n"].concat();
+        assert_eq!((span::parse_request(&raw, &mut span::Request::default()), span::parse_request_with_config(&raw, &mut span::Request::default(), &strict_cfg)), (Err(span::Error::Invalid), Err(span::Error::Invalid)));
+        let mut req_rel = span::Request::default();
+        assert_eq!(span::parse_request_with_config(&raw, &mut req_rel, &relaxed_cfg), Ok(raw.len()));
+        assert_eq!((req_rel.count, req_rel.get_header(&raw, b"X-Ctrl"), req_rel.get_header(&raw, b"X-After")), (4, Some([b, b'm', b'i', b'd', b].as_slice()), Some(b"ok".as_slice())));
+    }
+    for bad in [
+        b"GET /nul HTTP/1.1\r\nHost: api.example.com\r\nX-Pad: 0123456789abcdef0123456789abcdef\r\nX-Nul: a\x00b\r\n\r\n".as_slice(),
+        b"GET /cr HTTP/1.1\r\nHost: api.example.com\r\nX-Pad: 0123456789abcdef0123456789abcdef\r\nX-Cr: a\rb\r\n\r\n",
+    ] {
+        assert_eq!(span::parse_request_with_config(bad, &mut span::Request::default(), &relaxed_cfg), Err(span::Error::Invalid));
+    }
+    let hdr_block = b"Host: api.example.com\r\nX-Pad: 0123456789abcdef0123456789abcdef\r\nX-Rel: a\x0bb\x7fc\r\nX-End: done\r\n\r\n";
+    let resp_raw = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nX-Pad: 0123456789abcdef0123456789abcdef\r\nX-Rel: a\x0bb\x7fc\r\nServer: marb\r\n\r\n";
+    let resp_sec_cfg = SecureConfig::new().with_allow_relaxed_header_values(true);
+    let _ = with_all_tiers("relaxed_headers_and_resp", || {
+        let mut hs = [span::Header::default(); 16];
+        assert_eq!(span::parse_headers(hdr_block, &mut hs), Err(span::Error::Invalid));
+        let hres = span::parse_headers_with_config(hdr_block, &mut hs, &relaxed_cfg);
+        assert_eq!((hres, hs[2].value.as_slice(hdr_block)), (Ok((hdr_block.len(), 4)), b"a\x0bb\x7fc".as_slice()));
+        assert_eq!(
+            (span::parse_response(resp_raw, &mut span::Response::default()), span::parse_response_secure_default(resp_raw, &mut span::Response::default())),
+            (Err(span::Error::Invalid), Err(span::SecureError::Parse(span::ParseError::Invalid)))
+        );
+        let mut resp_r = span::Response::default();
+        let rres = span::parse_response_with_config(resp_raw, &mut resp_r, &relaxed_cfg);
+        assert_eq!((rres, resp_r.get_header(resp_raw, b"X-Rel")), (Ok(resp_raw.len()), Some(b"a\x0bb\x7fc".as_slice())));
+        let sres = span::parse_response_secure(resp_raw, &mut span::Response::default(), &resp_sec_cfg);
+        assert!(matches!(sres, Ok(SecureResponseStatus::Complete(o)) if o.consumed == resp_raw.len() && o.content_length == Some(4)));
+        (hres, rres, sres)
+    });
+}
+
+#[test]
+fn span_config_non_relaxed_leniencies_interleaved_and_resumed() {
+    let resp_raw = b"HTTP/1.1  200   OK\r\nDate: Tue, 29 Dec 2026 12:00:00 GMT\r\nX-Pad-Before: 0123456789abcdef0123456789abcdef\r\nServer : upstream/1.0\r\nX-Fold: part1\r\n part2\r\nX-Pad-After: fedcba9876543210fedcba9876543210\r\nContent-Length: 0\r\n\r\n";
+    let resp_cfg = span::SpanConfig::new().with_allow_multiple_spaces_in_response_status_delimiters(true).with_allow_spaces_after_header_name_in_responses(true).with_allow_obsolete_multiline_headers_in_responses(true);
+    with_all_tiers("span_cfg_resp_interleaved", || {
+        let mut r = span::Response::default();
+        assert_eq!(span::parse_response_with_config(resp_raw, &mut r, &resp_cfg), Ok(resp_raw.len()));
+        assert_eq!(
+            (r.code, r.reason_slice(resp_raw), r.count, r.get_header(resp_raw, b"Server"), r.get_header(resp_raw, b"X-Fold"), r.get_header(resp_raw, b"Content-Length")),
+            (200, b"OK".as_slice(), 6, Some(b"upstream/1.0".as_slice()), Some(b"part1\r\n part2".as_slice()), Some(b"0".as_slice()))
+        );
+        let (mut rr, mut cur) = (span::Response::default(), ParseCursor::new());
+        for split in [10usize, 45, 95, resp_raw.len() - 5] {
+            assert_eq!(span::parse_response_resume_with_config(&resp_raw[..split], &mut rr, &mut cur, &resp_cfg), Err(span::Error::Incomplete));
+        }
+        assert_eq!(span::parse_response_resume_with_config(resp_raw, &mut rr, &mut cur, &resp_cfg), Ok(resp_raw.len()));
+        assert_eq!(rr.count, r.count);
+        for i in 0..r.count {
+            assert_eq!(rr.header_slice(resp_raw, i), r.header_slice(resp_raw, i));
+        }
+        r.count
+    });
+
+    let ign_req = b"GET /ign HTTP/1.1\r\nHost: api.example.com\r\nX-Pad: 0123456789abcdef0123456789abcdef\r\nBad Header Line\r\n\r\n";
+    let mut r2 = RequestN::<2>::default();
+    assert_eq!((span::parse_request_with_config(ign_req, &mut r2, &span::SpanConfig::new().with_ignore_invalid_headers_in_requests(true)), r2.count), (Ok(ign_req.len()), 2));
+
+    let lead_sp_req = b"GET  /sp  HTTP/1.1\r\n  Host: api.example.com\r\nX-Pad: 0123456789abcdef0123456789abcdef\r\nX-Rel: a\x0bb\r\n\r\n";
+    let lead_cfg = span::SpanConfig::new().with_allow_multiple_spaces_in_request_line_delimiters(true).with_allow_space_before_first_header_name(true).with_allow_relaxed_header_values(true);
+    let (mut req, mut cur) = (RequestN::<8>::default(), ParseCursor::new());
+    for split in [21usize, 60] {
+        assert_eq!(span::parse_request_resume_with_config(&lead_sp_req[..split], &mut req, &mut cur, &lead_cfg), Err(span::Error::Incomplete));
+    }
+    assert_eq!((span::parse_request_resume_with_config(lead_sp_req, &mut req, &mut cur, &lead_cfg), req.count, req.get_header(lead_sp_req, b"X-Rel")), (Ok(lead_sp_req.len()), 3, Some(b"a\x0bb".as_slice())));
+
+    let resp_us_lf = b"HTTP/1.1 200 OK\r\nContent-Length: 0\nX_Custom_Resp: 123\r\nX-Pad: 0123456789abcdef0123456789abcdef\r\n\r\n";
+    let mut resp_n = ResponseN::<16>::default();
+    assert!(
+        matches!(span::parse_response_secure(resp_us_lf, &mut resp_n, &SecureConfig::new().with_strict_crlf(false).with_strict_no_underscores(false)), Ok(SecureResponseStatus::Complete(o)) if o.consumed == resp_us_lf.len())
+    );
+    assert!(matches!(span::parse_response_secure_default(resp_us_lf, &mut resp_n), Err(span::SecureError::BareLineEnding | span::SecureError::UnderscoreInHeaderName)));
+}
+
+#[test]
+fn underscore_headers_across_simd_block_boundaries() {
+    let (lenient_cfg, both_cfg) = (SecureConfig::new().with_strict_no_underscores(false), SecureConfig::new().with_strict_crlf(false).with_strict_no_underscores(false));
+    for prefix_len in [0usize, 1, 14, 15, 16, 17, 30, 31, 32, 33, 62, 63, 64, 65, 70, 79] {
+        for suffix_len in [0usize, 1, 3, 7, 16] {
+            let name = [vec![b'a'; prefix_len].as_slice(), b"_", &vec![b'b'; suffix_len]].concat();
+            let req_raw = build_padded_req(&[(b"Host", b"api.example.com", b"\r\n"), (&name, b"boundary-val", b"\r\n"), (b"Connection", b"keep-alive", b"\r\n")], b"\r\n");
+            check_underscore_req(&format!("us_boundary_req_p{prefix_len}_s{suffix_len}"), &req_raw, &lenient_cfg, false);
+        }
+    }
+    let multi_us: Vec<u8> = [b"X-".as_slice(), &[b'a'; 20], b"_", &[b'b'; 45], b"_End"].concat();
+    let req_multi = build_padded_req(&[(b"Host", b"api.example.com", b"\n"), (&multi_us, b"multi-ok", b"\r\n"), (b"Accept", b"*/*", b"\r\n")], b"\r\n");
+    let resp_multi = [b"HTTP/1.1 200 OK\r\nContent-Length: 0\n".as_slice(), &multi_us, b": resp-multi-ok\r\nServer: marb\r\n\r\n"].concat();
+    let _ = with_all_tiers("us_boundary_multi_req_and_resp", || {
+        let (mut req, mut resp) = (span::Request::default(), span::Response::default());
+        let rres = span::parse_request_secure(&req_multi, &mut req, &both_cfg);
+        assert!(matches!(rres, Ok(SecureStatus::Complete(o)) if o.consumed == req_multi.len()));
+        assert_eq!(req.get_header(&req_multi, &multi_us), Some(b"multi-ok".as_slice()));
+        assert!(matches!(span::parse_response_secure_default(&resp_multi, &mut span::Response::default()), Err(span::SecureError::BareLineEnding | span::SecureError::UnderscoreInHeaderName)));
+        let sres = span::parse_response_secure(&resp_multi, &mut resp, &both_cfg);
+        assert!(matches!(sres, Ok(SecureResponseStatus::Complete(o)) if o.consumed == resp_multi.len()));
+        assert_eq!(resp.get_header(&resp_multi, &multi_us), Some(b"resp-multi-ok".as_slice()));
+        (rres, sres)
+    });
 }
