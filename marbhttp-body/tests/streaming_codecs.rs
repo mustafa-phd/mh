@@ -814,32 +814,20 @@ mod std_tests {
 
             let mut small = [0u8; 8];
             let mut ss = SliceSink::new(&mut small);
-            assert!(nr.next_record_into_sink(&mut ss).unwrap());
-            assert_eq!(ss.as_slice(), b"{\"a\":1}");
-            assert_eq!(nr.decoder().record_count(), 1);
+            assert!(nr.next_record_into_sink(&mut ss).unwrap() && ss.as_slice() == b"{\"a\":1}" && nr.decoder().record_count() == 1);
 
             // Second record overflows 8-byte SliceSink; state must remain clean and uncorrupted.
-            assert!(matches!(nr.next_record_into_sink(&mut ss), Err(NdjsonReadError::Ndjson(NdjsonError::SinkOverflow))));
-            assert!(ss.as_slice().is_empty());
-            assert_eq!(nr.decoder().record_count(), 1);
+            assert!(matches!(nr.next_record_into_sink(&mut ss), Err(NdjsonReadError::Ndjson(NdjsonError::SinkOverflow))) && ss.as_slice().is_empty() && nr.decoder().record_count() == 1);
 
             // Retry with BoundedVecSink (too small, then large enough) recovers the exact same record.
             let mut bvec = Vec::new();
-            assert!(matches!(nr.next_record_into_sink(&mut BoundedVecSink::new(&mut bvec, 10)), Err(NdjsonReadError::Ndjson(NdjsonError::SinkOverflow))));
-            assert!(bvec.is_empty());
-            assert_eq!(nr.decoder().record_count(), 1);
-            assert!(nr.next_record_into_sink(&mut BoundedVecSink::new(&mut bvec, 32)).unwrap());
-            assert_eq!(bvec, b"{\"long\":\"0123456789\"}");
-            assert_eq!(nr.decoder().record_count(), 2);
+            assert!(matches!(nr.next_record_into_sink(&mut BoundedVecSink::new(&mut bvec, 10)), Err(NdjsonReadError::Ndjson(NdjsonError::SinkOverflow))) && bvec.is_empty() && nr.decoder().record_count() == 1);
+            assert!(nr.next_record_into_sink(&mut BoundedVecSink::new(&mut bvec, 32)).unwrap() && bvec == b"{\"long\":\"0123456789\"}" && nr.decoder().record_count() == 2);
 
             // Final trailing EOF record overflows 8-byte SliceSink; done must NOT latch, retry into Vec succeeds.
-            assert!(matches!(nr.next_record_into_sink(&mut ss), Err(NdjsonReadError::Ndjson(NdjsonError::SinkOverflow))));
-            assert_eq!(nr.decoder().record_count(), 2);
+            assert!(matches!(nr.next_record_into_sink(&mut ss), Err(NdjsonReadError::Ndjson(NdjsonError::SinkOverflow))) && nr.decoder().record_count() == 2);
             let mut vec_out = b"stale".to_vec();
-            assert!(nr.next_record_into(&mut vec_out).unwrap());
-            assert_eq!(vec_out, b"{\"tail\":\"abcdef\"}");
-            assert_eq!(nr.decoder().record_count(), 3);
-            assert!(!nr.next_record_into_sink(&mut ss).unwrap());
+            assert!(nr.next_record_into(&mut vec_out).unwrap() && vec_out == b"{\"tail\":\"abcdef\"}" && nr.decoder().record_count() == 3 && !nr.next_record_into_sink(&mut ss).unwrap());
         }
     }
 }
@@ -988,13 +976,10 @@ fn deflate_deep_huffman_oneshot_64k_streaming_none_and_checksum_boundaries() {
         rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         rand_64k.push((rng >> 56) as u8);
     }
-    let mut none_enc = DeflateEncoder::with_level(CompressionLevel::None);
-    let none_wire = run_codec_chunked(&mut none_enc, &rand_64k, 4096, 8192).unwrap();
-    assert_eq!(codec_all(DeflateDecoder::new(), &none_wire).unwrap(), rand_64k);
-
-    let mut rand_enc = DeflateEncoder::with_level(CompressionLevel::Default);
-    let rand_wire = run_codec_chunked(&mut rand_enc, &rand_64k, 4096, 8192).unwrap();
-    assert_eq!(codec_all(DeflateDecoder::new(), &rand_wire).unwrap(), rand_64k);
+    for level in [CompressionLevel::None, CompressionLevel::Default] {
+        let wire = run_codec_chunked(&mut DeflateEncoder::with_level(level), &rand_64k, 4096, 8192).unwrap();
+        assert_eq!(codec_all(DeflateDecoder::new(), &wire).unwrap(), rand_64k);
+    }
 
     // 4. CRC-32 and Adler-32 reference & chunked-boundary verification across 5552 / 2048 / 16 / 8 boundaries.
     let ref_adler32 = |data: &[u8]| -> u32 {

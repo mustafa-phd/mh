@@ -1514,6 +1514,16 @@ impl BrotliDecInner {
         }
     }
 
+    #[inline(always)]
+    fn update_prev(&mut self, slice: &[u8]) {
+        let n = slice.len();
+        if n >= 2 {
+            (self.prev2, self.prev1) = (slice[n - 2], slice[n - 1]);
+        } else if n == 1 {
+            (self.prev2, self.prev1) = (self.prev1, slice[0]);
+        }
+    }
+
     fn pull_input(&mut self, input: &[u8], in_pos: &mut usize, max_chunk: usize) -> bool {
         let avail = input.len() - *in_pos;
         if avail == 0 {
@@ -1770,13 +1780,7 @@ impl StreamCodec for BrotliDecoder {
                                 }
                             }
                             if produced_run > 0 {
-                                if produced_run >= 2 {
-                                    inner.prev2 = output[out_pos + produced_run - 2];
-                                    inner.prev1 = output[out_pos + produced_run - 1];
-                                } else {
-                                    inner.prev2 = inner.prev1;
-                                    inner.prev1 = output[out_pos];
-                                }
+                                inner.update_prev(&output[out_pos..out_pos + produced_run]);
                                 out_pos += produced_run;
                                 inner.insert_rem -= produced_run;
                                 inner.meta_rem -= produced_run;
@@ -1877,13 +1881,7 @@ impl StreamCodec for BrotliDecoder {
                     }
                     let take = inner.copy_len.min(avail_out);
                     BrotliDecInner::copy_match_direct(&inner.ring, out_pos, inner.copy_dist, take, output);
-                    if take >= 2 {
-                        inner.prev2 = output[out_pos + take - 2];
-                        inner.prev1 = output[out_pos + take - 1];
-                    } else {
-                        inner.prev2 = inner.prev1;
-                        inner.prev1 = output[out_pos];
-                    }
+                    inner.update_prev(&output[out_pos..out_pos + take]);
                     out_pos += take;
                     inner.copy_len -= take;
                     inner.meta_rem -= take;
@@ -1902,15 +1900,8 @@ impl StreamCodec for BrotliDecoder {
                         return Ok(false);
                     }
                     let take = rem.min(avail_out);
-                    let src = &inner.dict_buf[inner.dict_pos..inner.dict_pos + take];
-                    output[out_pos..out_pos + take].copy_from_slice(src);
-                    if take >= 2 {
-                        inner.prev2 = src[take - 2];
-                        inner.prev1 = src[take - 1];
-                    } else {
-                        inner.prev2 = inner.prev1;
-                        inner.prev1 = src[0];
-                    }
+                    output[out_pos..out_pos + take].copy_from_slice(&inner.dict_buf[inner.dict_pos..inner.dict_pos + take]);
+                    inner.update_prev(&output[out_pos..out_pos + take]);
                     inner.dict_pos += take;
                     inner.meta_rem -= take;
                     out_pos += take;

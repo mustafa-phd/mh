@@ -253,31 +253,30 @@ fn no_std_combinators_with_trailers_iter_chain_fuse_inspect_dyn_and_accessors() 
     let (mut empty_def, mut full_def) = (Empty::<&[u8], ()>::default(), Full::<&[u8], ()>::default());
     assert!(empty_def.is_end_stream() && empty_def.next_frame() == Ok(None) && full_def.is_end_stream() && full_def.next_frame() == Ok(None));
 
-    let mut me = MapErr::new(Full::new(b"m".as_slice()), |n: core::convert::Infallible| match n {});
-    assert_eq!((me.get_ref().size_hint(), me.get_mut().size_hint(), me.into_inner().size_hint()), (SizeHint::with_exact(1), SizeHint::with_exact(1), SizeHint::with_exact(1)));
-    let mut wt2 = WithTrailers::new(Full::new(b"w".as_slice()), ());
-    assert_eq!((wt2.get_ref().size_hint(), wt2.get_mut().size_hint(), wt2.into_inner().size_hint()), (SizeHint::with_exact(1), SizeHint::with_exact(1), SizeHint::with_exact(1)));
+    let mut ch = Chain::new(Full::new(b"aa".as_slice()), Full::new(b"bbb".as_slice()));
+    let (s2, s3) = (SizeHint::with_exact(2), SizeHint::with_exact(3));
+    assert_eq!((ch.first_ref().size_hint(), ch.second_ref().size_hint(), ch.first_mut().size_hint(), ch.second_mut().size_hint()), (s2, s3, s2, s3));
+    let (f1, f2) = ch.into_inner();
+    assert_eq!((f1.size_hint(), f2.size_hint()), (s2, s3));
     let mut ib = IterBody::new([Ok::<_, ()>(BodyFrame::<_, ()>::Data(b"i".as_slice()))].into_iter());
     assert_eq!((ib.get_ref().len(), ib.get_mut().len(), ib.into_inner().len()), (1, 1, 1));
-    let mut ch = Chain::new(Full::new(b"aa".as_slice()), Full::new(b"bbb".as_slice()));
-    assert_eq!(
-        (ch.first_ref().size_hint(), ch.second_ref().size_hint(), ch.first_mut().size_hint(), ch.second_mut().size_hint()),
-        (SizeHint::with_exact(2), SizeHint::with_exact(3), SizeHint::with_exact(2), SizeHint::with_exact(3))
-    );
-    let (f1, f2) = ch.into_inner();
-    assert_eq!((f1.size_hint(), f2.size_hint()), (SizeHint::with_exact(2), SizeHint::with_exact(3)));
-    let mut fz = Fuse::new(Full::new(b"f".as_slice()));
-    assert_eq!((fz.get_mut().size_hint(), fz.into_inner().size_hint()), (SizeHint::with_exact(1), SizeHint::with_exact(1)));
-    let mut inf = InspectFrame::new(Full::new(b"if".as_slice()), |_: &BodyFrame<&[u8], ()>| {});
-    assert!(!inf.is_end_stream() && inf.size_hint() == SizeHint::with_exact(2));
-    assert_eq!((inf.get_ref().size_hint(), inf.get_mut().size_hint(), inf.into_inner().size_hint()), (SizeHint::with_exact(2), SizeHint::with_exact(2), SizeHint::with_exact(2)));
-    let mut ine = InspectErr::new(Full::new(b"ie".as_slice()), |_: &core::convert::Infallible| {});
-    assert!(!ine.is_end_stream() && ine.size_hint() == SizeHint::with_exact(2));
-    assert_eq!((ine.get_ref().size_hint(), ine.get_mut().size_hint(), ine.into_inner().size_hint()), (SizeHint::with_exact(2), SizeHint::with_exact(2), SizeHint::with_exact(2)));
-    let mut bf = BodyFrames::new(Full::new(b"bf".as_slice()));
-    assert_eq!((bf.get_ref().size_hint(), bf.get_mut().size_hint(), bf.into_inner().size_hint()), (SizeHint::with_exact(2), SizeHint::with_exact(2), SizeHint::with_exact(2)));
-    let mut bd = BodyDataIter::new(Full::new(b"bd".as_slice()));
-    assert_eq!((bd.get_ref().size_hint(), bd.get_mut().size_hint(), bd.into_inner().size_hint()), (SizeHint::with_exact(2), SizeHint::with_exact(2), SizeHint::with_exact(2)));
+    macro_rules! check_wrap {
+        ($w:expr, $n:expr) => {{
+            let (mut w, exp) = ($w, SizeHint::with_exact($n));
+            assert_eq!((w.get_ref().size_hint(), w.get_mut().size_hint(), w.into_inner().size_hint()), (exp, exp, exp));
+        }};
+    }
+    check_wrap!(MapErr::new(Full::new(b"m".as_slice()), |n: core::convert::Infallible| match n {}), 1);
+    check_wrap!(WithTrailers::new(Full::new(b"w".as_slice()), ()), 1);
+    check_wrap!(Fuse::new(Full::new(b"f".as_slice())), 1);
+    check_wrap!(BodyFrames::new(Full::new(b"bf".as_slice())), 2);
+    check_wrap!(BodyDataIter::new(Full::new(b"bd".as_slice())), 2);
+    let inf = InspectFrame::new(Full::new(b"if".as_slice()), |_: &BodyFrame<&[u8], ()>| {});
+    assert!(!inf.is_end_stream() && inf.size_hint() == s2);
+    check_wrap!(inf, 2);
+    let ine = InspectErr::new(Full::new(b"ie".as_slice()), |_: &core::convert::Infallible| {});
+    assert!(!ine.is_end_stream() && ine.size_hint() == s2);
+    check_wrap!(ine, 2);
 }
 
 #[cfg(feature = "alloc")]

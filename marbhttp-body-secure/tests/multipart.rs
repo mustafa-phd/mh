@@ -87,18 +87,21 @@ fn secure_multipart_defaults_policies_config_and_encoder_roundtrip() {
         .with_max_preamble_bytes(128)
         .with_max_epilogue_bytes(64)
         .with_max_boundary_len(40);
-    let expected_inner = MultipartConfig::new()
-        .with_max_parts(12)
-        .with_max_part_headers(8)
-        .with_max_part_header_line(512)
-        .with_max_header_bytes_per_part(1024)
-        .with_max_total_header_bytes(4096)
-        .with_max_part_body(8192)
-        .with_max_total_body(16384)
-        .with_max_preamble_bytes(128)
-        .with_max_epilogue_bytes(64)
-        .with_max_boundary_len(40);
-    assert_eq!(bcfg.inner, expected_inner);
+    assert_eq!(
+        (
+            bcfg.inner.max_parts,
+            bcfg.inner.max_part_headers,
+            bcfg.inner.max_part_header_line,
+            bcfg.inner.max_header_bytes_per_part,
+            bcfg.inner.max_total_header_bytes,
+            bcfg.inner.max_part_body,
+            bcfg.inner.max_total_body,
+            bcfg.inner.max_preamble_bytes,
+            bcfg.inner.max_epilogue_bytes,
+            bcfg.inner.max_boundary_len
+        ),
+        (12, 8, 512, 1024, 4096, 8192, 16384, 128, 64, 40)
+    );
     #[cfg(feature = "std")]
     assert!(matches!(marbhttp_body_secure::MultipartReadError::from(MultipartError::InvalidBoundary), marbhttp_body_secure::MultipartReadError::Multipart(MultipartError::InvalidBoundary)));
 }

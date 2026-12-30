@@ -460,6 +460,17 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
         let n = write_atomic(out, |out| write_prefixed_line(prefix, val, out))?;
         Ok(self.record(n))
     }
+    #[inline(always)]
+    fn check_field_budget_raw(cfg: &SseConfig, ll: usize, extra_wire: usize, base_wire: u64, fields: &mut usize, ev_bytes: &mut usize, wire: &mut usize) -> Result<(), SE> {
+        bail_if!(ll > cfg.max_line_bytes, SE::LineTooLong);
+        bail_if!(*fields >= cfg.max_fields_per_event, SE::TooManyFields);
+        *ev_bytes = ev_bytes.saturating_add(ll);
+        bail_if!(*ev_bytes > cfg.max_event_bytes, SE::EventTooLarge);
+        *wire = wire.saturating_add(ll + extra_wire);
+        bail_if!(base_wire.saturating_add(*wire as u64) > cfg.max_stream_bytes, SE::StreamTooLarge);
+        *fields += 1;
+        Ok(())
+    }
     #[inline]
     fn write_data_raw<const CHECK: bool>(wire_written: u64, data: &[u8], mut eol: Option<usize>, cfg: Option<&SseConfig>, counters: (&mut usize, &mut usize, &mut usize), out: &mut dyn ByteSink) -> Result<(), SE> {
         let ((fields, ev_bytes, wire), mut rem) = (counters, data);
@@ -470,13 +481,7 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
             let seg = eol.map_or(rem, |i| &rem[..i]);
             if CHECK && let Some(cfg) = cfg {
                 let ll = if seg.is_empty() { 5 } else { 6usize.saturating_add(seg.len()) };
-                bail_if!(ll > cfg.max_line_bytes, SE::LineTooLong);
-                bail_if!(*fields >= cfg.max_fields_per_event, SE::TooManyFields);
-                *ev_bytes = ev_bytes.saturating_add(ll);
-                bail_if!(*ev_bytes > cfg.max_event_bytes, SE::EventTooLarge);
-                *wire = wire.saturating_add(ll + 1);
-                bail_if!(wire_written.saturating_add(*wire as u64) > cfg.max_stream_bytes, SE::StreamTooLarge);
-                *fields += 1;
+                Self::check_field_budget_raw(cfg, ll, 1, wire_written, fields, ev_bytes, wire)?;
             }
             if seg.is_empty() {
                 out.try_extend_from_slice(b"data:\n")?;
@@ -520,20 +525,6 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
     #[inline(never)]
     fn encode_event_inner_dyn<const CHECK: bool>(&mut self, ev: &SseEvent<'_>, cfg: Option<&SseConfig>, mut fields: usize, mut ev_bytes: usize, mut c_bytes: usize, out: &mut dyn ByteSink) -> Result<usize, SE> {
         let (base_wire, mut wire, mut base_len) = (self.wire_written, 0usize, 0usize);
-        macro_rules! check_field {
-            ($ll:expr) => {
-                if CHECK && let Some(c) = cfg {
-                    let ll: usize = $ll;
-                    bail_if!(ll > c.max_line_bytes, SE::LineTooLong);
-                    bail_if!(fields >= c.max_fields_per_event, SE::TooManyFields);
-                    ev_bytes = ev_bytes.saturating_add(ll);
-                    bail_if!(ev_bytes > c.max_event_bytes, SE::EventTooLarge);
-                    wire = wire.saturating_add(ll + 1);
-                    bail_if!(base_wire.saturating_add(wire as u64) > c.max_stream_bytes, SE::StreamTooLarge);
-                    fields += 1;
-                }
-            };
-        }
         if let Some(text) = ev.comment {
             if text.is_empty() {
                 if CHECK && let Some(c) = cfg {
@@ -557,14 +548,18 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
         }
         for (val, pre_len) in [(ev.event, 7usize), (ev.id, 4usize)] {
             if let Some(v) = val {
-                check_field!(pre_len.saturating_add(v.len()));
+                if CHECK && let Some(c) = cfg {
+                    Self::check_field_budget_raw(c, pre_len.saturating_add(v.len()), 1, base_wire, &mut fields, &mut ev_bytes, &mut wire)?;
+                }
                 bail_if!(has_cr_lf_or_nul(v), SE::InvalidField);
                 base_len = base_len.checked_add(pre_len + 1).and_then(|n| n.checked_add(v.len())).ok_or(SE::SinkOverflow)?;
             }
         }
         let rn = if let Some(ms) = ev.retry {
             let r = u64_dec_len(ms) as usize;
-            check_field!(7usize + r);
+            if CHECK && let Some(c) = cfg {
+                Self::check_field_budget_raw(c, 7usize + r, 1, base_wire, &mut fields, &mut ev_bytes, &mut wire)?;
+            }
             base_len = base_len.checked_add(8 + r).ok_or(SE::SinkOverflow)?;
             r
         } else {
@@ -574,11 +569,7 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
         if first_eol.is_none() {
             let dline = if ev.data.is_empty() { 5 } else { 6usize.checked_add(ev.data.len()).ok_or(SE::SinkOverflow)? };
             if CHECK && let Some(c) = cfg {
-                bail_if!(dline > c.max_line_bytes, SE::LineTooLong);
-                bail_if!(fields >= c.max_fields_per_event, SE::TooManyFields);
-                bail_if!(ev_bytes.saturating_add(dline) > c.max_event_bytes, SE::EventTooLarge);
-                wire = wire.saturating_add(dline + 2);
-                bail_if!(base_wire.saturating_add(wire as u64) > c.max_stream_bytes, SE::StreamTooLarge);
+                Self::check_field_budget_raw(c, dline, 2, base_wire, &mut fields, &mut ev_bytes, &mut wire)?;
             }
             let total = base_len.checked_add(dline + 2).ok_or(SE::SinkOverflow)?;
             if !out.claim_is_zero_fill()

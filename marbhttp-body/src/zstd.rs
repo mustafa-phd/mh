@@ -242,12 +242,17 @@ impl XxHash64 {
         let (dst_stripes, dst_rem) = dst.as_chunks_mut::<32>();
         let h = if !src_stripes.is_empty() {
             let [mut v0, mut v1, mut v2, mut v3] = Self::INIT_V;
-            for (s, d) in src_stripes.iter().zip(dst_stripes.iter_mut()) {
+            let (s_quads, s_tail) = src_stripes.as_chunks::<4>();
+            let (d_quads, d_tail) = dst_stripes.as_chunks_mut::<4>();
+            for (sq, dq) in s_quads.iter().zip(d_quads.iter_mut()) {
+                for (s, d) in sq.iter().zip(dq.iter_mut()) {
+                    *d = *s;
+                    (v0, v1, v2, v3) = (xxh64_round(v0, le_u64(s, 0)), xxh64_round(v1, le_u64(s, 8)), xxh64_round(v2, le_u64(s, 16)), xxh64_round(v3, le_u64(s, 24)));
+                }
+            }
+            for (s, d) in s_tail.iter().zip(d_tail.iter_mut()) {
                 *d = *s;
-                v0 = xxh64_round(v0, le_u64(s, 0));
-                v1 = xxh64_round(v1, le_u64(s, 8));
-                v2 = xxh64_round(v2, le_u64(s, 16));
-                v3 = xxh64_round(v3, le_u64(s, 24));
+                (v0, v1, v2, v3) = (xxh64_round(v0, le_u64(s, 0)), xxh64_round(v1, le_u64(s, 8)), xxh64_round(v2, le_u64(s, 16)), xxh64_round(v3, le_u64(s, 24)));
             }
             Self::finalize_acc([v0, v1, v2, v3])
         } else {
@@ -266,13 +271,18 @@ impl XxHash64 {
         let (dst_stripes, dst_rem) = dst.as_chunks_mut::<32>();
         let h = if !dst_stripes.is_empty() {
             let k_mul = u64::from_ne_bytes([byte; 8]).wrapping_mul(PRIME64_2);
+            let step = |x: u64| x.wrapping_add(k_mul).rotate_left(31).wrapping_mul(PRIME64_1);
             let [mut v0, mut v1, mut v2, mut v3] = Self::INIT_V;
-            for d in dst_stripes {
+            let (d_quads, d_tail) = dst_stripes.as_chunks_mut::<4>();
+            for dq in d_quads {
+                for d in dq {
+                    *d = fill_stripe;
+                    (v0, v1, v2, v3) = (step(v0), step(v1), step(v2), step(v3));
+                }
+            }
+            for d in d_tail {
                 *d = fill_stripe;
-                v0 = v0.wrapping_add(k_mul).rotate_left(31).wrapping_mul(PRIME64_1);
-                v1 = v1.wrapping_add(k_mul).rotate_left(31).wrapping_mul(PRIME64_1);
-                v2 = v2.wrapping_add(k_mul).rotate_left(31).wrapping_mul(PRIME64_1);
-                v3 = v3.wrapping_add(k_mul).rotate_left(31).wrapping_mul(PRIME64_1);
+                (v0, v1, v2, v3) = (step(v0), step(v1), step(v2), step(v3));
             }
             Self::finalize_acc([v0, v1, v2, v3])
         } else {
@@ -836,44 +846,28 @@ impl HuffTable {
             let (mut n0, mut n1, mut n2, mut n3) = (c0 & 7, c1 & 7, c2 & 7, c3 & 7);
 
             macro_rules! step {
-                ($idx:expr, shift) => {{
+                ($idx:expr) => {{
                     let e0 = table[((b0 >> shift) as usize) & table_mask];
                     let e1 = table[((b1 >> shift) as usize) & table_mask];
                     let e2 = table[((b2 >> shift) as usize) & table_mask];
                     let e3 = table[((b3 >> shift) as usize) & table_mask];
-                    d0[$idx] = e0.symbol;
-                    d1[$idx] = e1.symbol;
-                    d2[$idx] = e2.symbol;
-                    d3[$idx] = e3.symbol;
-                    b0 <<= e0.num_bits;
-                    b1 <<= e1.num_bits;
-                    b2 <<= e2.num_bits;
-                    b3 <<= e3.num_bits;
+                    (d0[$idx], d1[$idx], d2[$idx], d3[$idx]) = (e0.symbol, e1.symbol, e2.symbol, e3.symbol);
                     n0 = n0.wrapping_add(e0.num_bits);
                     n1 = n1.wrapping_add(e1.num_bits);
                     n2 = n2.wrapping_add(e2.num_bits);
                     n3 = n3.wrapping_add(e3.num_bits);
+                    (e0.num_bits, e1.num_bits, e2.num_bits, e3.num_bits)
                 }};
-                ($idx:expr, last) => {{
-                    let e0 = table[((b0 >> shift) as usize) & table_mask];
-                    let e1 = table[((b1 >> shift) as usize) & table_mask];
-                    let e2 = table[((b2 >> shift) as usize) & table_mask];
-                    let e3 = table[((b3 >> shift) as usize) & table_mask];
-                    d0[$idx] = e0.symbol;
-                    d1[$idx] = e1.symbol;
-                    d2[$idx] = e2.symbol;
-                    d3[$idx] = e3.symbol;
-                    n0 = n0.wrapping_add(e0.num_bits);
-                    n1 = n1.wrapping_add(e1.num_bits);
-                    n2 = n2.wrapping_add(e2.num_bits);
-                    n3 = n3.wrapping_add(e3.num_bits);
+                ($idx:expr, shift) => {{
+                    let (nb0, nb1, nb2, nb3) = step!($idx);
+                    (b0, b1, b2, b3) = (b0 << nb0, b1 << nb1, b2 << nb2, b3 << nb3);
                 }};
             }
 
             step!(0, shift);
             step!(1, shift);
             step!(2, shift);
-            step!(3, last);
+            step!(3);
 
             // n <= 7 + 4*11 = 51 < 64, so (n >> 3) <= 6 < 8 <= s.len() (zero bounds checks).
             s0 = &s0[..s0.len() - (usize::from(n0 >> 3) & 7)];
