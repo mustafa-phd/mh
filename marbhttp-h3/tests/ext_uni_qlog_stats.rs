@@ -451,3 +451,27 @@ fn p2_b8cc8c86_qlog_json_seq_header_events_escaping_and_collector() {
         assert!(collector.snapshot().is_empty());
     }
 }
+
+#[test]
+fn p1_encode_header_map_slow_records_stats_and_qlog() {
+    let mut cli = cli_cfg(H3Config::new());
+    #[cfg(feature = "std")]
+    let collector = Arc::new(marbhttp_h3::H3QlogJsonSeqCollector::new("slow-map", "client"));
+    #[cfg(feature = "std")]
+    cli.set_qlog_observer(Some(collector.clone()));
+
+    let mut head = marbhttp_header_secure::RequestHead::new(b"GET", b"/slow-stats").unwrap();
+    for i in 0..36u32 {
+        head.headers_mut().append(format!("X-Slow-Hdr-{i:02}").as_bytes(), format!("val-{i:02}").as_bytes()).unwrap();
+    }
+    let mut wire = Vec::new();
+    let n = cli.encode_request_head(0, &head, b"https", Some(b"api.example.com"), &mut wire, None).unwrap();
+    assert_eq!(n, wire.len());
+    let st = cli.stats();
+    assert_eq!(st.frames_sent, 1, "encode_header_map_slow must record frames_sent");
+    #[cfg(feature = "std")]
+    {
+        let snap = collector.snapshot();
+        assert!(snap.contains("\"name\":\"http3:frame_created\""), "encode_header_map_slow must emit QLOG FrameCreated: {snap}");
+    }
+}

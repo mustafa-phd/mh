@@ -1710,21 +1710,22 @@ pub fn parse_proxy_status(header_value: &[u8]) -> Result<Vec<ProxyStatusEntry<'_
                     BareItem::Token(raw) => entry.next_hop = Some(Cow::Borrowed(core::str::from_utf8(raw).map_err(|_| H3Error::InvalidHeaderValue)?)),
                     _ => return Err(H3Error::InvalidHeaderValue),
                 },
-                b"next-protocol" => {
-                    let BareItem::ByteSequence(raw) = val else {
-                        return Err(H3Error::InvalidHeaderValue);
-                    };
-                    if raw.is_empty() {
-                        entry.next_protocol = Some(Cow::Borrowed(&[]));
-                    } else {
-                        let max_len = (raw.len() / 4) * 3;
-                        let mut decoded = alloc::vec![0u8; max_len];
-                        let (dec_len, bad) = base64::decode_standard_ct(raw, &mut decoded).ok_or(H3Error::InvalidHeaderValue)?;
-                        bail_if!(bad != 0, H3Error::InvalidHeaderValue);
-                        decoded.truncate(dec_len);
-                        entry.next_protocol = Some(Cow::Owned(decoded));
+                b"next-protocol" => match val {
+                    BareItem::Token(raw) => entry.next_protocol = Some(Cow::Borrowed(raw)),
+                    BareItem::ByteSequence(raw) => {
+                        if raw.is_empty() {
+                            entry.next_protocol = Some(Cow::Borrowed(&[]));
+                        } else {
+                            let max_len = (raw.len() / 4) * 3;
+                            let mut decoded = alloc::vec![0u8; max_len];
+                            let (dec_len, bad) = base64::decode_standard_ct(raw, &mut decoded).ok_or(H3Error::InvalidHeaderValue)?;
+                            bail_if!(bad != 0, H3Error::InvalidHeaderValue);
+                            decoded.truncate(dec_len);
+                            entry.next_protocol = Some(Cow::Owned(decoded));
+                        }
                     }
-                }
+                    _ => return Err(H3Error::InvalidHeaderValue),
+                },
                 b"received-status" => {
                     let BareItem::Integer(code) = val else {
                         return Err(H3Error::InvalidHeaderValue);

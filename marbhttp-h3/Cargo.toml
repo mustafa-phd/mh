@@ -31,8 +31,12 @@ tokio-quiche = [
 quinn-proto = [
     "std",
     "dep:quinn-proto",
-    "quinn-proto/rustls-ring",
     "dep:bytes",
+]
+# Enables `quinn_proto::crypto::rustls::HandshakeData` ALPN extraction using `rustls-ring`.
+quinn-proto-ring = [
+    "quinn-proto",
+    "quinn-proto/rustls-ring",
 ]
 
 [dependencies]

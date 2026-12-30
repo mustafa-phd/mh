@@ -1930,6 +1930,23 @@ impl H3Connection {
     pub fn send_local_settings<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, H3Error> {
         self.encode_local_control_stream(out)
     }
+    #[doc = "Returns `true` if the most recently decoded request arrived in 0-RTT early data (`level == EncryptionLevel::ZeroRtt`) or carries an RFC 8470 `Early-Data: 1` header."]
+    #[inline]
+    pub fn is_early_data_request(&self, level: EncryptionLevel) -> bool {
+        level == EncryptionLevel::ZeroRtt || crate::quic::has_early_data_header(self.scratch.iter())
+    }
+    #[doc = "Returns `true` if the most recently decoded request (`head` at `level`) should be rejected with HTTP `425 Too Early` (RFC 8470 §5.2) under the connection's [`ZeroRttPolicy`]."]
+    #[inline]
+    pub fn should_reject_too_early(&self, level: EncryptionLevel, head: &H3RequestHead) -> bool {
+        let method = head.method.as_slice(self.scratch.buffer());
+        let has_ed = crate::quic::has_early_data_header(self.scratch.iter());
+        self.lifecycle.should_reject_too_early(level, method, has_ed)
+    }
+    #[doc = "Encodes an RFC 8470 §5.2 `425 Too Early` HTTP/3 `HEADERS` frame on `stream_id` into `out`."]
+    #[inline]
+    pub fn encode_too_early_response<S: ByteSink + ?Sized>(&mut self, stream_id: u64, out: &mut S) -> Result<usize, H3Error> {
+        self.encode_headers(stream_id, &[(b":status", b"425")], out, None)
+    }
     #[doc = "Alias for [`Self::encode_headers`] (parallel to `marbhttp-h2`'s `H2Connection::send_request` and `H2Connection::send_response`)."]
     #[inline]
     pub fn send_headers<S: ByteSink + ?Sized>(&mut self, stream_id: u64, headers: &[(&[u8], &[u8])], out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>) -> Result<usize, H3Error> {
@@ -2891,11 +2908,11 @@ impl H3Connection {
     #[inline]
     pub(crate) fn try_encode_headers_cached_into_slice(
         &mut self, stream_id: u64, headers: &[(&[u8], &[u8])], (body_len, fin, track_prio, merge_prio): (usize, bool, bool, bool), dst: &mut [u8],
-    ) -> Result<Option<usize>, H3Error> {
+    ) -> Result<Option<(usize, Option<u64>, bool)>, H3Error> {
         let Some(enc) = self.encoder.as_deref() else {
             return Ok(None);
         };
-        if !enc.is_static_only() {
+        if !enc.is_static_only() || enc.needs_capacity_announcement() {
             return Ok(None);
         }
         let fast_srv = (self.fast_flags & (FAST_CFG_SERVER | FAST_HAS_EXT)) == FAST_CFG_SERVER && !self.streams.has_slow_methods();
@@ -2928,7 +2945,7 @@ impl H3Connection {
         if !fast_srv {
             self.emit_qlog_frame(true, stream_id, 0x01, wlen as u64);
         }
-        Ok(Some(wlen))
+        Ok(Some((wlen, checked.expected_body, checked.is_info)))
     }
     #[inline(always)]
     fn check_tpl_cached_outbound<'a>(
@@ -3039,10 +3056,25 @@ impl H3Connection {
         bail_if!(stream_id > MAX_VARINT || (stream_id & 0x03) != 0x00, H3Error::IdError);
         let track_prio = !is_trailer && self.config.role == H3Role::Server && (stream_id & 0x03) == 0;
         let (is_client_req, _, _) = self.prepare_outbound_ctx(stream_id, is_trailer, track_prio)?;
+        let cap = prefix.len().saturating_add(headers.len());
+        let mut name_arena = Vec::<u8>::new();
+        let mut entries = Vec::<(usize, usize, &[u8], crate::qpack::IndexingMode)>::with_capacity(cap);
+        crate::qpack_enc::for_each_header_map_entry(prefix, headers, (skip_host, skip_protocol), |name, value, mode| {
+            let off = name_arena.len();
+            name_arena.extend_from_slice(name);
+            entries.push((off, name.len(), value, mode));
+        });
         let checked = self.check_outbound_headers_stream(stream_id, (is_trailer, is_client_req, self.peer_settings.enable_connect_protocol, self.peer_enable_webtransport(), track_prio), |emit| {
-            crate::qpack_enc::for_each_header_map_entry(prefix, headers, (skip_host, skip_protocol), |name, value, _| emit(name, value));
+            for &(off, nlen, value, _) in &entries {
+                emit(&name_arena[off..off + nlen], value);
+            }
         })?;
-        self.finish_outbound_headers(stream_id, checked, (is_trailer, body_len, fin), |enc| enc.encode_header_map_heap_cold((Some(stream_id), true), prefix, headers, (skip_host, skip_protocol), out, encoder_stream_out))
+        let res = self.finish_outbound_headers(stream_id, checked, (is_trailer, body_len, fin), |enc| {
+            let pairs: Vec<(&[u8], &[u8], crate::qpack::IndexingMode)> = entries.iter().map(|&(off, nlen, value, mode)| (&name_arena[off..off + nlen], value, mode)).collect();
+            enc.encode_header_entries_heap_cold((Some(stream_id), true), &pairs, out, encoder_stream_out)
+        })?;
+        self.record_outbound_hdr_stats(stream_id, res.0);
+        Ok(res)
     }
     #[doc = "Encodes a client request `HEADERS` frame from a [`marbhttp_header_secure::RequestHead`] into any [`ByteSink`] (client role only)."]
     #[inline(always)]
@@ -3472,9 +3504,9 @@ impl H3Connection {
     }
     #[inline(always)]
     pub(crate) fn feed_request_frame_with<'a, F: FnOnce(H3Event<'a>, &Self)>(&mut self, stream_id: u64, buf: &'a [u8], fin: bool, on_event: F) -> Result<(bool, usize), H3Error> {
-        if buf.first() == Some(&0x00)
-            && (buf.get(1).is_some_and(|&b| b >= 0x80) || self.config.max_frame_payload_size < 16_384)
-            && crate::H3FrameHeader::decode(buf).is_ok_and(|(h, _)| h.length > self.config.max_frame_payload_size as u64)
+        if buf.first().is_some_and(|&b| (b & 0x3f) == 0)
+            && (buf[0] != 0 || buf.get(1).is_some_and(|&b| b >= 0x80) || self.config.max_frame_payload_size < 16_384)
+            && crate::H3FrameHeader::decode(buf).is_ok_and(|(h, _)| h.frame_type == H3FrameType::Data && h.length > self.config.max_frame_payload_size as u64)
         {
             return Err(H3Error::Incomplete);
         }
@@ -3803,11 +3835,13 @@ impl H3Connection {
     }
     #[inline(never)]
     fn handle_request_headers_slow<'a>(&mut self, stream_id: u64, encoded_field_section: &[u8], fin: bool, level: EncryptionLevel) -> Result<H3Event<'a>, H3Error> {
+        let is_idle = self.streams.is_idle();
         if (self.fast_flags & (FAST_CFG_SERVER | FAST_HAS_GOAWAY | FAST_HAS_QLOG | FAST_HAS_STREAK)) == FAST_CFG_SERVER
             && level == EncryptionLevel::OneRtt
-            && self.streams.is_idle()
             && encoded_field_section.len() >= 2
             && (encoded_field_section[0] | encoded_field_section[1]) == 0
+            && (is_idle
+                || (!self.streams.has_active(stream_id) && !self.streams.has_blocked(stream_id) && self.streams.active_count() + self.streams.blocked_unstarted_count() < self.config.max_concurrent_streams as usize))
         {
             if let Err(e) = self.qpack.decode_static_body_inline(&encoded_field_section[2..], &mut self.scratch, self.config.max_field_section_size) {
                 self.reset_request_stream(stream_id);
@@ -3817,8 +3851,11 @@ impl H3Connection {
                 if fin {
                     RequestStreamState::new(h.content_length, self.config.max_body, 0, 0).and_then(|s| s.finish_body())?;
                     self.inc_stat_1(7);
-                } else {
+                } else if is_idle {
                     self.streams.insert_idle_fast(stream_id, h.content_length, self.config.max_body)?;
+                } else {
+                    let st = RequestStreamState::new(h.content_length, self.config.max_body, 0, 0)?;
+                    self.streams.insert_new(stream_id, st);
                 }
                 self.note_accepted_request_fast(stream_id);
                 self.record_fast_rx_stats(6, 3, encoded_field_section.len());
