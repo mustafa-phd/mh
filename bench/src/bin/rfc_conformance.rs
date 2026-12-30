@@ -1,7 +1,7 @@
 use bench::items;
 
 items! {
-    use bench::{die_arg, diff_oracle::{drive_sse, trim_ows, HttpMessageOracle, RequestOracle, ResponseOracle}, loopback::{h1_exchange, h2_connect_and_handshake, h2c_client_roundtrip, read_h2_frame, serve_h2_conn, spawn_h1_loopback, spawn_h2_loopback, H1_LOOPBACK_CASES}, parse_flags, parse_json_value, take_flag_val, DiffReport, JVal};
+    use bench::{die_arg, diff_oracle::{check_monotonic_secure, drive_sse, trim_ows, RequestOracle, ResponseOracle}, loopback::{h1_exchange, h2_connect_and_handshake, h2c_client_roundtrip, read_h2_frame, serve_h2_conn, spawn_h1_loopback, spawn_h2_loopback, H1_LOOPBACK_CASES}, parse_flags, parse_json_value, take_flag_val, DiffReport, JVal};
     use marbhttp_body::{decode_chunked_with_trailers, BodyConfig};
     use marbhttp_body_secure::{decode_secure_chunked_with_trailers, SecureBodyConfig};
     use marbhttp_h2::{encode_frame, huffman_decode, huffman_encode, parse_frame, validate_h2_request, validate_h2_response, validate_h2_trailers, ErrorCode, Frame, FrameHeader, FrameType, H2Config, H2Connection, H2Event, HeaderBlockScratch, HpackDecoder, HpackEncoder, StreamPriority, CLIENT_PREFACE, MIN_MAX_FRAME_SIZE};
@@ -51,31 +51,35 @@ items! {
             ("media_type_params", parse_media_type(b"multipart/form-data; boundary=\"--abc;1\"; charset=utf-8").is_ok_and(|m| m.is_type(b"multipart", b"form-data") && m.boundary() == Some(b"--abc;1".as_slice()) && m.charset() == Some(b"utf-8".as_slice())), "MediaType"),
         ]);
         {
-            use marbhttp_body::{body::{Body as _, Full}, codec::{BrotliDecoder, CodecBody, CodecError, ContentEncodingDecoder, ContentEncodingEncoder, GzipDecoder, GzipEncoder, ZlibDecoder, ZlibEncoder, ZstdDecoder}, multipart::MultipartBodyBuilder};
+            use marbhttp_body::{body::{Body as _, Full}, codec::{BrotliDecoder, CodecBody, CodecError, ContentEncodingDecoder, ContentEncodingEncoder, GzipDecoder, GzipEncoder, StreamCodec, ZlibDecoder, ZlibEncoder, ZstdDecoder}, multipart::MultipartBodyBuilder};
             use marbhttp_body_secure::{multipart::{SecureMultipartConfig, SecureMultipartDecoder}, timeout::{BodyTimeoutConfig, BodyTimeoutError, BodyTimeoutGuard}};
             use marbhttp_header_secure::{HeaderMap, KnownHeader};
             use std::time::Duration;
+            fn codec_collect<C: StreamCodec>(src: &[u8], codec: C) -> Result<Vec<u8>, CodecError> {
+                CodecBody::<_, _, 512>::new(Full::new(src), codec).collect().collect().map(|c| c.body)
+            }
             let payload = b"rfc9110-wave62-conformance-payload";
-            let gz = CodecBody::<_, _, 512>::new(Full::new(payload.as_slice()), GzipEncoder::new()).collect().collect().map(|c| c.body);
-            let stacked = gz.as_ref().ok().and_then(|g| CodecBody::<_, _, 512>::new(Full::new(g.as_slice()), ZlibEncoder::new()).collect().collect().ok()).map(|c| c.body);
-            let ce_rt_ok = stacked.as_ref().is_some_and(|w| ContentEncodingDecoder::from_header_with_max_depth(b"GZIP, deflate", 4).ok().and_then(|d| CodecBody::<_, _, 512>::new(Full::new(w.as_slice()), d).collect().collect().ok()).is_some_and(|c| c.body == payload));
+            let gz = codec_collect(payload, GzipEncoder::new());
+            let stacked = gz.as_ref().ok().and_then(|g| codec_collect(g, ZlibEncoder::new()).ok());
+            let ce_rt_ok = stacked.as_ref().is_some_and(|w| ContentEncodingDecoder::from_header_with_max_depth(b"GZIP, deflate", 4).ok().and_then(|d| codec_collect(w, d).ok()).is_some_and(|b| b == payload));
             let ce_depth_ok = ContentEncodingDecoder::from_header_with_max_depth(b"gzip, deflate", 1).is_err() && ContentEncodingDecoder::from_header_with_max_depth(b"identity", 0).is_ok();
             let zstd_raw = bench::zstd_fixtures::raw_frame(payload, true, true, 0);
-            let zstd_raw_ok = CodecBody::<_, _, 512>::new(Full::new(zstd_raw.as_slice()), ZstdDecoder::new()).collect().collect().is_ok_and(|c| c.body == payload);
+            let zstd_raw_ok = codec_collect(&zstd_raw, ZstdDecoder::new()).is_ok_and(|b| b == payload);
             let zstd_rle = bench::zstd_fixtures::rle_frame(b'Z', 128, true);
-            let zstd_rle_ok = CodecBody::<_, _, 512>::new(Full::new(zstd_rle.as_slice()), ZstdDecoder::new()).collect().collect().is_ok_and(|c| c.body == vec![b'Z'; 128]);
+            let zstd_rle_ok = codec_collect(&zstd_rle, ZstdDecoder::new()).is_ok_and(|b| b == vec![b'Z'; 128]);
             let mut zstd_skip = bench::zstd_fixtures::skippable_frame(3, b"rfc8878-skip");
             zstd_skip.extend_from_slice(&bench::zstd_fixtures::raw_frame(payload, true, false, 0));
-            let zstd_skip_ok = CodecBody::<_, _, 512>::new(Full::new(zstd_skip.as_slice()), ZstdDecoder::new()).collect().collect().is_ok_and(|c| c.body == payload);
+            let zstd_skip_ok = codec_collect(&zstd_skip, ZstdDecoder::new()).is_ok_and(|b| b == payload);
             let mut zstd_bad_ck = zstd_raw.clone();
             if let Some(last) = zstd_bad_ck.last_mut() { *last ^= 0x01; }
-            let zstd_ck_err_ok = matches!(CodecBody::<_, _, 512>::new(Full::new(zstd_bad_ck.as_slice()), ZstdDecoder::new()).collect().collect(), Err(CodecError::ChecksumMismatch));
-            let zstd_stacked_ok = CodecBody::<_, _, 512>::new(Full::new(zstd_raw.as_slice()), GzipEncoder::new()).collect().collect().ok().and_then(|g| ContentEncodingDecoder::from_header_with_max_depth(b"zstd, gzip", 4).ok().and_then(|d| CodecBody::<_, _, 512>::new(Full::new(g.body.as_slice()), d).collect().collect().ok())).is_some_and(|c| c.body == payload);
-            let cee_id_ok = ContentEncodingEncoder::from_token(b"identity").ok().and_then(|e| CodecBody::<_, _, 512>::new(Full::new(payload.as_slice()), e).collect().collect().ok()).is_some_and(|c| c.body == payload);
-            let cee_gz_ok = ContentEncodingEncoder::from_token(b"gzip").ok().and_then(|e| CodecBody::<_, _, 512>::new(Full::new(payload.as_slice()), e).collect().collect().ok()).and_then(|w| CodecBody::<_, _, 512>::new(Full::new(w.body.as_slice()), GzipDecoder::new()).collect().collect().ok()).is_some_and(|c| c.body == payload);
-            let cee_def_ok = ContentEncodingEncoder::from_token(b"deflate").ok().and_then(|e| CodecBody::<_, _, 512>::new(Full::new(payload.as_slice()), e).collect().collect().ok()).and_then(|w| CodecBody::<_, _, 512>::new(Full::new(w.body.as_slice()), ZlibDecoder::new()).collect().collect().ok()).is_some_and(|c| c.body == payload);
-            let cee_zstd_ok = ContentEncodingEncoder::from_token(b"zstd").ok().and_then(|e| CodecBody::<_, _, 512>::new(Full::new(payload.as_slice()), e).collect().collect().ok()).and_then(|w| CodecBody::<_, _, 512>::new(Full::new(w.body.as_slice()), ZstdDecoder::new()).collect().collect().ok()).is_some_and(|c| c.body == payload);
-            let cee_br_ok = ContentEncodingEncoder::from_token(b"br").ok().and_then(|e| CodecBody::<_, _, 512>::new(Full::new(payload.as_slice()), e).collect().collect().ok()).and_then(|w| CodecBody::<_, _, 512>::new(Full::new(w.body.as_slice()), BrotliDecoder::new()).collect().collect().ok()).is_some_and(|c| c.body == payload);
+            let zstd_ck_err_ok = matches!(codec_collect(&zstd_bad_ck, ZstdDecoder::new()), Err(CodecError::ChecksumMismatch));
+            let zstd_stacked_ok = codec_collect(&zstd_raw, GzipEncoder::new()).ok().and_then(|g| ContentEncodingDecoder::from_header_with_max_depth(b"zstd, gzip", 4).ok().and_then(|d| codec_collect(&g, d).ok())).is_some_and(|b| b == payload);
+            let cee_rt = |tok: &[u8], dec: fn(&[u8]) -> Result<Vec<u8>, CodecError>| ContentEncodingEncoder::from_token(tok).ok().and_then(|e| codec_collect(payload, e).ok()).and_then(|w| dec(&w).ok()).is_some_and(|b| b == payload);
+            let cee_id_ok = ContentEncodingEncoder::from_token(b"identity").ok().and_then(|e| codec_collect(payload, e).ok()).is_some_and(|b| b == payload);
+            let cee_gz_ok = cee_rt(b"gzip", |w| codec_collect(w, GzipDecoder::new()));
+            let cee_def_ok = cee_rt(b"deflate", |w| codec_collect(w, ZlibDecoder::new()));
+            let cee_zstd_ok = cee_rt(b"zstd", |w| codec_collect(w, ZstdDecoder::new()));
+            let cee_br_ok = cee_rt(b"br", |w| codec_collect(w, BrotliDecoder::new()));
             let cee_unsup_rej_ok = [b"lz4".as_slice(), b"x-unknown".as_slice()].into_iter().all(|tok| ContentEncodingEncoder::from_token(tok).err() == Some(CodecError::UnsupportedEncoding));
             let mp_ok = MultipartBodyBuilder::<std::convert::Infallible>::new(b"rfc7578bnd").and_then(|b| b.field(b"f1", b"v1".to_vec())).and_then(|b| b.file(b"up", b"a.txt", Some(b"text/plain"), payload.to_vec())).and_then(|b| b.build()).ok().and_then(|b| b.collect().collect().ok()).is_some_and(|c| SecureMultipartDecoder::new(b"rfc7578bnd", SecureMultipartConfig::new()).and_then(|mut d| d.collect_bounded(&c.body, 4096)).is_ok_and(|ps| ps.len() == 2 && ps[0].body == b"v1" && ps[1].body == payload));
             let mut tg = BodyTimeoutGuard::new(BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_secs(2))).with_total_deadline(Some(Duration::from_secs(5))).with_min_bytes_per_sec(10).with_throughput_grace(Duration::from_secs(1)));
@@ -423,12 +427,6 @@ items! {
         *i += 1;
         match b[*i] { b'r' => out.push(b'\r'), b'n' => out.push(b'\n'), b't' => out.push(b'\t'), b'f' => out.push(0x0c), b'0' => out.push(0), b'\\' | b'"' | b'\'' => out.push(b[*i]), b'x' if *i + 2 < b.len() => if let Ok(v) = u8::from_str_radix(&src[*i + 1..*i + 3], 16) { out.push(v); *i += 2; } else if strict_hex { return false; } else { out.push(b'x'); } o => out.push(o) }
         true
-    }
-    fn check_monotonic_secure<M: HttpMessageOracle>(raw: &[u8]) -> (bool, bool) {
-        let sec = M::parse_secure_raw(raw);
-        let accepted = M::secure_info(&sec.0, &sec.1).is_some();
-        let mono_ok = !accepted || M::secure_monotonic_check(&sec, &M::parse_span_raw(raw));
-        (accepted, mono_ok)
     }
     fn scan_py_literals(src: &str, allow_u: bool, mut on_lit: impl FnMut(u8, Vec<u8>)) {
         let (b, mut i) = (src.as_bytes(), 0usize);

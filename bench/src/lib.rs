@@ -1255,6 +1255,16 @@ pub mod diff_oracle {
     pub(crate) type HeaderPairs = Vec<(Vec<u8>, Vec<u8>)>;
     pub type OracleFn = fn(&[u8]) -> Result<(), String>;
     pub const ORACLE_MODE_COUNT: usize = 10;
+    pub const MODE_REQ: usize = 0;
+    pub const MODE_RESP: usize = 1;
+    pub const MODE_HMAP: usize = 2;
+    pub const MODE_CHUNKED: usize = 3;
+    pub const MODE_BODY: usize = 4;
+    pub const MODE_RANGE: usize = 5;
+    pub const MODE_URI: usize = 6;
+    pub const MODE_COND: usize = 7;
+    pub const MODE_H2: usize = 8;
+    pub const MODE_H3: usize = 9;
     #[derive(Clone, Copy)]
     pub struct OracleMode {
         pub name: &'static str,
@@ -1274,6 +1284,9 @@ pub mod diff_oracle {
     ];
     pub fn oracle_mode_seeds(sc: &SeedCorpus) -> [&[&[u8]]; ORACLE_MODE_COUNT] {
         [&sc.http1_req, &sc.http1_resp, SEED_HMAP, &sc.chunked, SEED_BODY, &sc.range, &sc.uri, &sc.cond, SEED_H2, SEED_H3]
+    }
+    pub fn all_oracle_seeds() -> [&'static [&'static [u8]]; ORACLE_MODE_COUNT] {
+        oracle_mode_seeds(seed_corpus())
     }
     pub struct Rng(pub u64);
     impl Rng {
@@ -1813,6 +1826,12 @@ pub mod diff_oracle {
     }
     pub fn run_http_message_oracle<M: HttpMessageOracle>(buf: &[u8], resume_seed: Option<usize>, stop_on_first: bool, on_fail: impl FnMut(HttpOracleFailure, String)) -> bool {
         run_http_message_oracle_raw::<M>(buf, resume_seed, stop_on_first, on_fail).0
+    }
+    pub fn check_monotonic_secure<M: HttpMessageOracle>(raw: &[u8]) -> (bool, bool) {
+        let sec = M::parse_secure_raw(raw);
+        let accepted = M::secure_info(&sec.0, &sec.1).is_some();
+        let mono_ok = !accepted || M::secure_monotonic_check(&sec, &M::parse_span_raw(raw));
+        (accepted, mono_ok)
     }
     pub(super) fn verify_http_message_oracle<M: HttpMessageOracle>(buf: &[u8]) -> Result<(), String> {
         let mut err = None;
@@ -3743,10 +3762,9 @@ pub mod diff_oracle {
         use marbhttp_header_secure::{Entry, HeaderMap};
         let (mut sreq, mut sec_req) = (SpanReq::default(), SpanReq::default());
         if span::parse_request(buf, &mut sreq).is_ok() {
-            let sec_ok = matches!(span::parse_request_secure_default(buf, &mut sec_req), Ok(SecureStatus::Complete(_)));
             let res = HeaderMap::from_headers(buf, sreq.headers_slice());
-            if sec_ok {
-                ensure!(res.is_ok(), "HeaderMap::from_headers rejected secure-valid request: {res:?}");
+            if res.is_err() && matches!(span::parse_request_secure_default(buf, &mut sec_req), Ok(SecureStatus::Complete(_))) {
+                return Err(format!("HeaderMap::from_headers rejected secure-valid request: {res:?}"));
             }
             if let Ok(mut map) = res {
                 let pairs: Vec<(&[u8], &[u8])> = sreq.headers_iter(buf).collect();

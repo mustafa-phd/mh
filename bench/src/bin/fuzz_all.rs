@@ -1,6 +1,6 @@
 use bench::{
     die_arg,
-    diff_oracle::{log_capped, mutate_bytes, oracle_mode_seeds, parse_fuzz_cli, seed_corpus, verify_static_protocol_invariants, Rng, ORACLE_MODES, ORACLE_MODE_COUNT},
+    diff_oracle::{all_oracle_seeds, log_capped, mutate_bytes, parse_fuzz_cli, verify_static_protocol_invariants, Rng, MODE_H3, ORACLE_MODES, ORACLE_MODE_COUNT},
     kani_proofs, DiffReport,
 };
 use std::process::ExitCode;
@@ -44,12 +44,11 @@ impl DiffReport for FuzzAllReport {
 }
 
 fn run_fuzz_all(iters: usize, seed: u64) -> FuzzAllReport {
-    let sc = seed_corpus();
-    let seeds = oracle_mode_seeds(sc);
+    let seeds = all_oracle_seeds();
     kani_proofs::run_smoke_checks();
     let (mut rng, mut r, mut shown, mut buf) = (Rng(seed.max(1)), FuzzAllReport::default(), [0usize; ORACLE_MODE_COUNT], Vec::with_capacity(256));
     if let Err(e) = verify_static_protocol_invariants() {
-        log_capped(&mut r.fails[9], &mut shown[9], 5, || format!("STATIC-PROTO {e}"));
+        log_capped(&mut r.fails[MODE_H3], &mut shown[MODE_H3], 5, || format!("STATIC-PROTO {e}"));
     }
     for (mode, spec) in ORACLE_MODES.iter().enumerate() {
         for &s in seeds[mode] {

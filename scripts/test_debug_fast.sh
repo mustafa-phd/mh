@@ -22,7 +22,7 @@ Runs fast local debug verification without Cargo build-lock contention:
 Options:
   --doc-only             Only run parallel per-crate doctests across the 6 library crates.
   --no-default-features  Build and test with `--no-default-features` (split HTTP/1.x vs H2/H3).
-  --alloc                Build and test HTTP/1.x crates with `--no-default-features --features alloc`.
+  --alloc                Build and test HTTP/1.x + H3 crates with `--no-default-features --features alloc`.
   --all-features         Build and test HTTP/1.x + H2 with `--all-features` and H3 with `--features std,quinn-proto`.
   --no-cache             Bypass the content-addressed doctest cache and re-run all doctests.
   -h, --help             Show this help message and exit.
@@ -94,11 +94,11 @@ case "$FEATURE_MODE" in
     alloc)
         ALLOC_JSON="${TMP_DIR}/alloc.json"
         if [ "$DOC_ONLY" -eq 1 ]; then
-            cargo build --no-default-features --features alloc --lib -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --message-format=json >"$ALLOC_JSON"
+            cargo build --no-default-features --features alloc --lib -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h3 --message-format=json >"$ALLOC_JSON"
         else
-            cargo test --no-default-features --features alloc --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --no-run --message-format=json >"$ALLOC_JSON"
+            cargo test --no-default-features --features alloc --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h3 --no-run --message-format=json >"$ALLOC_JSON"
         fi
-        JSON_SPECS=("alloc:${ALLOC_JSON}:marbhttp_header,marbhttp_header_secure,marbhttp_body,marbhttp_body_secure")
+        JSON_SPECS=("alloc:${ALLOC_JSON}:marbhttp_header,marbhttp_header_secure,marbhttp_body,marbhttp_body_secure,marbhttp_h3")
         ;;
     all_features)
         AF_JSON="${TMP_DIR}/all_features.json"
@@ -300,14 +300,26 @@ def est_cost(kind, name, exe=""):
     key = f"{kind}:{os.path.basename(exe) if exe else name}"
     if key in prior_timings:
         return prior_timings[key]
+    fallback = f"{kind}:{name}"
+    if fallback in prior_timings:
+        return prior_timings[fallback]
     if kind == "doc":
         return {"marbhttp_header_secure": 1.6, "marbhttp_body": 1.3, "marbhttp_h3": 1.1, "marbhttp_h2": 1.1, "marbhttp_header": 1.0, "marbhttp_body_secure": 0.9}.get(name, 1.0)
-    if name == "chunked":
-        return 1.2
-    if name in ("streaming_codecs", "proto_harness", "suite"):
-        return 0.3
+    cold_costs = {
+        "streaming_codecs": 1.0,
+        "browser_sec_and_cors": 0.7,
+        "suite": 0.5,
+        "fuzz_all": 0.45,
+        "sec_diff": 0.4,
+        "difffuzz": 0.4,
+        "chunked": 0.35,
+        "gzip_zstd_brotli": 0.25,
+        "proto_harness": 0.25,
+    }
+    if name in cold_costs:
+        return cold_costs[name]
     try:
-        return min(0.25, os.path.getsize(exe) / 50_000_000.0)
+        return min(0.2, os.path.getsize(exe) / 50_000_000.0)
     except OSError:
         return 0.05
 
@@ -367,7 +379,13 @@ for (name, cmd, src_path, features, libs, cache_file), fp in uncached_docs:
 
 for name, exe in test_bins:
     cost = est_cost("test", name, exe)
-    work.append((cost, run_test_bin, (name, exe, 1)))
+    if len(uncached_docs) == 0 and cost >= 0.25:
+        threads = min(cpu_count, 4)
+    elif cost >= 0.4:
+        threads = 2
+    else:
+        threads = 1
+    work.append((cost, run_test_bin, (name, exe, threads)))
 
 work.sort(key=lambda w: w[0], reverse=True)
 # Overlap rustdoc single-threaded frontend/linking across crates when uncached doctests dominate.
@@ -379,6 +397,7 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
     for fut in concurrent.futures.as_completed(futures):
         kind, name, tkey, rc, stdout, stderr, passed, cached, dt = fut.result()
         new_timings[f"{kind}:{tkey}"] = round(dt, 4)
+        new_timings[f"{kind}:{name}"] = max(new_timings.get(f"{kind}:{name}", 0.0), round(dt, 4))
         if rc != 0:
             failed = True
             sys.stderr.write(f"[test_debug_fast] FAILED {kind} {name} (exit {rc}):\n{stdout}{stderr}\n")

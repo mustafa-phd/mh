@@ -1,8 +1,8 @@
 use bench::{
     die_arg,
     diff_oracle::{
-        apply_byte_mutation, log_capped, oracle_mode_seeds, parse_iters_cli as parse_iters, run_http_message_oracle, seed_corpus, verify_static_protocol_invariants, HttpMessageOracle, HttpOracleFailure, RequestOracle,
-        ResponseOracle, Rng, ORACLE_MODES,
+        all_oracle_seeds, apply_byte_mutation, log_capped, parse_iters_cli as parse_iters, run_http_message_oracle, verify_static_protocol_invariants, HttpMessageOracle, HttpOracleFailure, RequestOracle, ResponseOracle,
+        Rng, MODE_BODY, MODE_CHUNKED, MODE_COND, MODE_H2, MODE_H3, MODE_HMAP, MODE_RANGE, MODE_REQ, MODE_RESP, MODE_URI, ORACLE_MODES,
     },
     DiffReport,
 };
@@ -331,23 +331,22 @@ fn run_oracle_loop(rng: &mut Rng, iters: usize, meta: (u8, usize, usize, &str), 
 }
 
 fn run_difffuzz(req_n: usize, resp_n: usize, chk_n: usize, extra_n: usize, stride: usize) -> DiffFuzzReport {
-    let sc = seed_corpus();
-    let seeds = oracle_mode_seeds(sc);
+    let seeds = all_oracle_seeds();
     let (mut rng, mut r) = (Rng(0x9E37_79B9_7F4A_7C15), DiffFuzzReport::default());
     if let Err(e) = verify_static_protocol_invariants() {
         log_capped(&mut r.fails[9], &mut 0, 1, || format!("STATIC-PROTO {e}"));
     }
-    run_http::<RequestOracle>(&mut rng, req_n, stride, seeds[0], &mut r);
-    run_http::<ResponseOracle>(&mut rng, resp_n, stride, seeds[1], &mut r);
+    run_http::<RequestOracle>(&mut rng, req_n, stride, seeds[MODE_REQ], &mut r);
+    run_http::<ResponseOracle>(&mut rng, resp_n, stride, seeds[MODE_RESP], &mut r);
     for (n, mode_idx, meta) in [
-        (chk_n, 3usize, (2u8, 2usize, 4usize, "CHUNKED-DIFF")),
-        (extra_n, 5, (3, 3, 7, "RANGE-DIFF")),
-        (extra_n, 8, (4, 4, 8, "H2-INV-DIFF")),
-        (extra_n, 9, (6, 5, 9, "H3-INV-DIFF")),
-        (extra_n, 4, (7, 6, 10, "BODY-FRAME-DIFF")),
-        (extra_n, 7, (5, 7, 11, "COND-INV-DIFF")),
-        (extra_n, 6, (8, 8, 12, "URI-INV-DIFF")),
-        (extra_n, 2, (0, 9, 13, "HMAP-INV-DIFF")),
+        (chk_n, MODE_CHUNKED, (2u8, 2usize, 4usize, "CHUNKED-DIFF")),
+        (extra_n, MODE_RANGE, (3, 3, 7, "RANGE-DIFF")),
+        (extra_n, MODE_H2, (4, 4, 8, "H2-INV-DIFF")),
+        (extra_n, MODE_H3, (6, 5, 9, "H3-INV-DIFF")),
+        (extra_n, MODE_BODY, (7, 6, 10, "BODY-FRAME-DIFF")),
+        (extra_n, MODE_COND, (5, 7, 11, "COND-INV-DIFF")),
+        (extra_n, MODE_URI, (8, 8, 12, "URI-INV-DIFF")),
+        (extra_n, MODE_HMAP, (0, 9, 13, "HMAP-INV-DIFF")),
     ] {
         run_oracle_loop(&mut rng, n, meta, seeds[mode_idx], ORACLE_MODES[mode_idx].verify, &mut r);
     }

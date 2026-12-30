@@ -20,9 +20,8 @@ an AddressSanitizer error, a Miri UB error, or a test failure.
 
 - `cargo test --release --workspace` and `cargo test --workspace` (debug),
   `cargo test --workspace --doc`, and `--no-default-features` across all 6 library crates.
-- `cargo run --release --bin difffuzz -p bench` (Normal vs reference oracle, 20000 random inputs):
-  total=20000 agree=20000 unknown_diff=0.
-- `cargo run --release --bin sec_diff -p bench` (fused Secure path vs standalone `marbhttp-header-secure` parity).
+- `cargo run --release --bin difffuzz -p bench` (grammar-aware multi-protocol differential fuzzer across HTTP/1.x, chunked, range, H2, H3, body/codecs, cond, URI, and HeaderMap; default `--iters 10000`, `0` failures).
+- `cargo run --release --bin sec_diff -p bench` (HTTP/1.x, chunked, range, H2/HPACK, H3/QPACK, body/codec/timeout, cond, URI, and HeaderMap smuggling/desync & security-parity corpus).
 - `cargo run --release --bin h2bench -p bench` and `cargo run --release --bin h3bench -p bench`
   (HTTP/2 HPACK/frame/connection and HTTP/3 QPACK/frame/QUIC/connection benchmarks with `--save-baseline` / `--compare-baseline` regression gating).
 
@@ -61,15 +60,18 @@ full suites under Miri:
 - `cargo +nightly miri test -p marbhttp-h2`
 - `cargo +nightly miri test -p marbhttp-h3`
 
-## HTTP Garden: not run (no Docker on this machine)
+## HTTP Garden: static corpus verified offline; live Docker harness open
 
-`docker` is not installed here, and HTTP Garden needs Docker plus a
-server harness. Substitute, run under both Miri and ASan: the secure
-suite's standard request-smuggling vectors (duplicate Content-Length,
-duplicate Transfer-Encoding, CL+TE, bare LF/CR, TE on HTTP/1.0,
-non-chunked TE, underscore and obscured security names, Host
-confusion, forged version, invalid UTF-8 target) — all rejected, 0
-errors. A Garden run remains open work for a machine with Docker.
+`docker` is not installed here, so live Docker-based HTTP Garden
+server-to-server differential testing remains open for a machine with
+Docker. However, the pinned upstream `narfindustries/http-garden` static
+corpus vectors are verified offline via
+`bench/verify/fetch_official_corpora.sh` and
+`rfc_conformance --corpora-dir`, alongside `sec_diff`'s built-in
+request-smuggling vectors (duplicate Content-Length, duplicate
+Transfer-Encoding, CL+TE, bare LF/CR, TE on HTTP/1.0, non-chunked TE,
+underscore and obscured security names, Host confusion, forged version,
+invalid UTF-8 target) — all rejected with 0 errors.
 
 ## Scope notes
 
@@ -79,11 +81,15 @@ errors. A Garden run remains open work for a machine with Docker.
 - ASan redzones catch reads past the allocation; reads inside a Vec's
   spare capacity are not flagged. The boundary and fuzz inputs are
   exact-size, so this gap does not apply to the tail proof above.
-- Kani was not run in this round (not part of this order).
+- Bounded model checking (Kani harnesses in `bench/src/kani_proofs.rs`,
+  run via `cargo kani -p bench` / `bench/verify/run_security_verify.sh`)
+  and staged formal verification (AnTT models in `verification/antt/`
+  and Rattle Bazel sidecar in `verification/rattle/`) are available when
+  their respective toolchains are installed.
 
 ## Reproduce
 
-Matches `.githooks/pre-commit` (including `scripts/verify_guardrails.sh` for forbidden attributes, inline `#[cfg(test)]`, and library `src/` panic-freedom) and `.githooks/pre-push`:
+Matches `.githooks/pre-commit` (including `scripts/verify_guardrails.sh` for forbidden attributes, inline `#[cfg(test)]`, library `src/` panic-freedom, and proof shortcuts) and `.githooks/pre-push`:
 
 ```bash
 bash scripts/verify_guardrails.sh
@@ -97,7 +103,8 @@ cargo test --release --workspace --lib --tests --bins
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features -p marbhttp-h2 -p marbhttp-h3
-RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features --features alloc -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features --features alloc -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h3
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p marbhttp-h3 --features std,quinn-proto
 cargo run --release -p bench --bin rfc_conformance
 cargo run --release -p bench --bin sec_diff
 cargo run --release -p bench --bin difffuzz -- --iters 2000
@@ -108,7 +115,9 @@ cargo check --no-default-features -p marbhttp-h2 -p marbhttp-h3
 cargo test --no-default-features --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 cargo test --no-default-features --lib --tests -p marbhttp-h2 -p marbhttp-h3
 bash scripts/test_debug_fast.sh --doc-only --no-default-features
-cargo test --no-default-features --features alloc --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
+cargo test --no-default-features --features alloc --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h3
+cargo clippy --no-deps -p marbhttp-h3 --features std,quinn-proto --all-targets -- -D warnings
+cargo test -p marbhttp-h3 --features std,quinn-proto --lib --tests
 RUSTFLAGS="-D warnings -C target-feature=-sse4.2,-avx2" cargo test --release -p marbhttp-header --tests --target-dir target/simd-scalar
 RUSTFLAGS="-D warnings -C target-cpu=x86-64-v2" cargo test --release -p marbhttp-header --tests --target-dir target/simd-v2
 RUSTFLAGS="-D warnings -C target-cpu=x86-64-v3" cargo test --release -p marbhttp-header --tests --target-dir target/simd-v3
@@ -116,7 +125,7 @@ RUSTFLAGS="-D warnings -C target-feature=+avx2,-bmi1,-bmi2" cargo test --release
 RUSTFLAGS="-D warnings -C target-feature=+avx512f,+avx512bw,+avx512vl,+avx2,+bmi1,+bmi2" cargo check -p marbhttp-header --all-targets --target-dir target/simd-avx512
 bash scripts/miri_verify.sh --check-targets
 sh -n .githooks/pre-commit .githooks/pre-push
-bash -n scripts/*.sh bench/verify/*.sh bench/competitors_ext/*.sh
+bash -n scripts/*.sh bench/verify/*.sh bench/competitors_ext/*.sh verification/antt/*.sh verification/rattle/*.sh
 for s in bench/competitors_ext/test_*.sh; do bash "$s"; done
 python3 -B -m unittest bench/competitors_ext/test_merge_report.py
 # Split no_std Clippy so H2/H3 `alloc` does not unify onto alloc-free HTTP/1.x crates
@@ -130,7 +139,7 @@ cargo check --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --target-di
 cargo clippy --no-deps --locked --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir target/fuzz --all-targets -- -D warnings
 ```
 
-- Optional HTTP/3 transport-adapter Clippy & tests (`quinn-proto` is pure Rust; `tokio-quiche` is run automatically by `.githooks/pre-push` when `cmake`, `clang`, `perl`, and `go` are installed): `cargo clippy --no-deps -p marbhttp-h3 --features quinn-proto --all-targets -- -D warnings`, `cargo clippy --no-deps -p marbhttp-h3 --features tokio-quiche --all-targets -- -D warnings`, and `cargo test -p marbhttp-h3 --features tokio-quiche --lib --tests`
+- Optional tool-gated HTTP/3 `tokio-quiche` transport-adapter Clippy & tests (run automatically by `.githooks/pre-push` when `cmake`, `clang`, `perl`, and `go` are installed): `cargo clippy --no-deps -p marbhttp-h3 --features tokio-quiche --all-targets -- -D warnings` and `cargo test -p marbhttp-h3 --features tokio-quiche --lib --tests`
 
 - Differential & security parity: `cargo run --release --bin difffuzz -p bench` and `cargo run --release --bin sec_diff -p bench`
 - HTTP/2 & HTTP/3 benchmarks: `cargo run --release --bin h2bench -p bench` and `cargo run --release --bin h3bench -p bench`

@@ -17,7 +17,7 @@ Guardrails for contributors and automated coding agents working in `mustafa-phd/
 
 ## Required Local Verification
 
-Enable the versioned repository Git hooks once per clone (`.githooks/pre-commit` enforces the structural guardrails via `scripts/verify_guardrails.sh`—zero forbidden attributes, zero inline `#[cfg(test)]` in `marbhttp-*/src`, and library `src/` panic-freedom—plus locked workspace + fuzz metadata, workspace + tracked `.rs` (`check_rustfmt_tracked`) + fuzz formatting, split `no_std` `--lib --tests` Clippy across alloc-free HTTP/1.x, `--no-default-features --features alloc` across all 4 HTTP/1.x crates, and `alloc` HTTP/2 & HTTP/3 crates, and workspace + optional-feature + HTTP/3 (`std`) + fuzz Clippy; `.githooks/pre-push` runs debug workspace tests + parallel per-crate doctests, release `--lib --tests --bins` tests, `rfc_conformance`, `sec_diff`, `difffuzz`, `fuzz_all`, `proto_harness --self-test`, warning-free default + split `no_std` and `alloc` rustdoc checks, split `no_std` unit + parallel doc tests, `alloc` tests, all 5 x86_64 SIMD tiers including non-BMI AVX2 and AVX-512, `scripts/miri_verify.sh --check-targets`, optional Miri (`--quick`), optional tool-gated `marbhttp-h3 --features tokio-quiche` Clippy + tests when `cmake`/`clang`/`perl`/`go` are installed, shell syntax checks, offline competitor tests, and locked fuzz fmt + check + Clippy):
+Enable the versioned repository Git hooks once per clone (`.githooks/pre-commit` enforces the structural guardrails via `scripts/verify_guardrails.sh`—zero forbidden attributes, zero inline `#[cfg(test)]` in `marbhttp-*/src`, library `src/` panic-freedom, and zero formal proof shortcuts—plus locked workspace + fuzz metadata, workspace + tracked `.rs` (`check_rustfmt_tracked`) + fuzz formatting, split `no_std` `--lib --tests` Clippy across alloc-free HTTP/1.x, `--no-default-features --features alloc` across all 4 HTTP/1.x crates, and `alloc` HTTP/2 & HTTP/3 crates, and workspace + optional-feature + HTTP/3 (`std`) + fuzz Clippy; `.githooks/pre-push` runs debug workspace tests + parallel per-crate doctests, release `--lib --tests --bins` tests, `rfc_conformance`, `sec_diff`, `difffuzz`, `fuzz_all`, `proto_harness --self-test`, warning-free default + split `no_std`, `alloc` (HTTP/1.x + `marbhttp-h3`), and `marbhttp-h3 --features std,quinn-proto` rustdoc checks, split `no_std` unit + parallel doc tests, `alloc` tests (HTTP/1.x + `marbhttp-h3`), unconditional `marbhttp-h3 --features std,quinn-proto` Clippy + tests, all 5 x86_64 SIMD tiers including non-BMI AVX2 and AVX-512, `scripts/miri_verify.sh --check-targets`, optional Miri (`--quick`), optional tool-gated `marbhttp-h3 --features tokio-quiche` Clippy + tests when `cmake`/`clang`/`perl`/`go` are installed, optional `antt` and Rattle Bazel checks, shell syntax checks including `verification/`, offline competitor tests, and locked fuzz fmt + check + Clippy):
 
 ```bash
 git config core.hooksPath .githooks
@@ -42,14 +42,17 @@ cargo run --release -p bench --bin proto_harness -- --self-test
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features -p marbhttp-h2 -p marbhttp-h3
-RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features --features alloc -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features --features alloc -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h3
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p marbhttp-h3 --features std,quinn-proto
 cargo clippy --no-deps --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --lib --tests -- -D warnings
 cargo clippy --no-deps --no-default-features --features alloc -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --lib --tests -- -D warnings
 cargo clippy --no-deps --no-default-features -p marbhttp-h2 -p marbhttp-h3 --lib --tests -- -D warnings
 cargo test --no-default-features --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 cargo test --no-default-features --lib --tests -p marbhttp-h2 -p marbhttp-h3
 bash scripts/test_debug_fast.sh --doc-only --no-default-features
-cargo test --no-default-features --features alloc --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
+cargo test --no-default-features --features alloc --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h3
+cargo clippy --no-deps -p marbhttp-h3 --features std,quinn-proto --all-targets -- -D warnings
+cargo test -p marbhttp-h3 --features std,quinn-proto --lib --tests
 RUSTFLAGS="-D warnings -C target-feature=-sse4.2,-avx2" cargo test --release -p marbhttp-header --tests --target-dir target/simd-scalar
 RUSTFLAGS="-D warnings -C target-cpu=x86-64-v2" cargo test --release -p marbhttp-header --tests --target-dir target/simd-v2
 RUSTFLAGS="-D warnings -C target-cpu=x86-64-v3" cargo test --release -p marbhttp-header --tests --target-dir target/simd-v3
@@ -57,7 +60,7 @@ RUSTFLAGS="-D warnings -C target-feature=+avx2,-bmi1,-bmi2" cargo test --release
 RUSTFLAGS="-D warnings -C target-feature=+avx512f,+avx512bw,+avx512vl,+avx2,+bmi1,+bmi2" cargo check -p marbhttp-header --all-targets --target-dir target/simd-avx512
 bash scripts/miri_verify.sh --check-targets
 sh -n .githooks/pre-commit .githooks/pre-push
-bash -n scripts/*.sh bench/verify/*.sh bench/competitors_ext/*.sh
+bash -n scripts/*.sh bench/verify/*.sh bench/competitors_ext/*.sh verification/antt/*.sh verification/rattle/*.sh
 for s in bench/competitors_ext/test_*.sh; do bash "$s"; done
 python3 -B -m unittest bench/competitors_ext/test_merge_report.py
 cargo clippy --no-deps --workspace --all-targets -- -D warnings

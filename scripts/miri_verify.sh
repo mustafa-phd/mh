@@ -158,13 +158,12 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
     run_miri "marbhttp-header/hot_path_opt_quick" --no-default-features -p marbhttp-header --test hot_path_opt_tests -- \
         accept_8_range_cache_and_negotiate_tiers \
         accept_encoding_and_media_type_staged_encoders
-    run_miri "marbhttp-header/lenient_simd_quick" --no-default-features -p marbhttp-header --test lenient_simd_tests -- \
-        underscore_headers_strict_rejected_and_lenient_accepted_all_positions
     run_miri "marbhttp-header/parsers_uri_resume" --no-default-features -p marbhttp-header --test parsers_uri_resume -- uri_path_helpers_short_and_simd_lengths
     run_miri "marbhttp-header/perf_security_opt_quick" --no-default-features -p marbhttp-header --test perf_security_opt -- \
         media_buckets_use_randomized_per_table_seeds
     run_miri "marbhttp-header/simd_parity_quick" --no-default-features -p marbhttp-header --test simd_parity -- \
-        simd_tier_parity_uri_and_range_boundaries
+        simd_tier_parity_uri_and_range_boundaries \
+        underscore_headers_strict_rejected_and_lenient_accepted_all_positions
     run_miri "marbhttp-header/std_quick" -p marbhttp-header --test content_and_preconditions -- precondition_caching::http_date_system_time_roundtrips
     run_miri "marbhttp-header-secure/consistency" --no-default-features -p marbhttp-header-secure --test suite -- consistency
     run_miri "marbhttp-header-secure/competitor_parity_quick" --no-default-features -p marbhttp-header-secure --test competitor_parity -- \
@@ -185,16 +184,14 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
         retain_clears_security_header_masks_and_known_bits
     run_miri "marbhttp-header-secure/hot_paths_and_avx2_quick" --no-default-features -p marbhttp-header-secure --test hot_paths_and_avx2 -- \
         avx2_header_value_boundaries_all_positions \
-        trailer_allowlist_empty_small_and_large
-    run_miri "marbhttp-header-secure/p2_perf_regressions_quick" --no-default-features -p marbhttp-header-secure --test p2_perf_regressions -- \
+        trailer_allowlist_empty_small_and_large \
         websocket_encoders_slice_overflow_and_round_trip
     run_miri "marbhttp-header-secure/security_and_unwind_quick" --no-default-features -p marbhttp-header-secure --test security_and_unwind_regressions -- \
         cors_wildcard_rejects_authorization_and_o1_preflight \
         referrer_policy_o1_dispatch_all_variants
     run_miri "marbhttp-header-secure/shared_primitives_quick" --no-default-features -p marbhttp-header-secure --test shared_primitives -- \
         swar_eq_ascii_ci_no_delim_all_lengths \
-        static_luts_match_const_definitions
-    run_miri "marbhttp-header-secure/swar_security_quick" --no-default-features -p marbhttp-header-secure --test swar_security -- \
+        static_luts_match_const_definitions \
         word_has_mask_is_borrow_free_for_all_adjacent_xor1_pairs \
         swar_bad_alnum_and_token_name_reject_comma_after_hyphen
     run_miri "marbhttp-header-secure/wave46a_quick" --no-default-features --features alloc -p marbhttp-header-secure --test header_map_and_sfv -- \
@@ -216,7 +213,10 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
         content_encoding_token_parsing_no_std
     run_miri "marbhttp-body/gzip_zstd_brotli_quick" --no-default-features --features alloc -p marbhttp-body --test gzip_zstd_brotli -- \
         gzip_header_metadata_roundtrip_all_fields_and_1byte_streaming \
-        zstd_encoder_all_levels_payload_types_and_chunked_streaming
+        zstd_encoder_all_levels_payload_types_and_chunked_streaming \
+        zstd_encoder_content_size_sync_flush_reset_and_stacked \
+        brotli_encoder_all_levels_window_bounds_trailing_and_stacked \
+        zstd_and_brotli_encoder_o1_table_buckets_and_levels
     run_miri "marbhttp-body/multipart_quick" --no-default-features -p marbhttp-body --test multipart -- form_data_roundtrip_and_arbitrary_splits
     run_miri "marbhttp-body/sse_form_quick" --no-default-features -p marbhttp-body --test sse_form -- \
         form_decoder_whatwg_strict_lenient_caps_iter_and_encoder_roundtrip \
