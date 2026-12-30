@@ -70,7 +70,7 @@ const fn build_static_packed_buf() -> [u8; STATIC_ARENA_LEN + FIELD_BLOCK_INLINE
     }
     buf
 }
-pub(super) static STATIC_PACKED_BUF: [u8; STATIC_ARENA_LEN + FIELD_BLOCK_INLINE_PAD] = build_static_packed_buf();
+pub(super) const STATIC_PACKED_BUF: &[u8; STATIC_ARENA_LEN + FIELD_BLOCK_INLINE_PAD] = &build_static_packed_buf();
 pub(super) static STATIC_META_U32: [u32; 64] = {
     let (mut m, mut off, mut i) = ([0u32; 64], 0usize, 1usize);
     while i <= STATIC_RAW.len() {
@@ -94,12 +94,11 @@ pub(super) static STATIC_META_U32: [u32; 64] = {
 };
 /// All 61 RFC 7541 Appendix A static table entries (1-based index `i` maps to `STATIC_TABLE[i - 1]`).
 pub const STATIC_TABLE: [(&[u8], &[u8]); 61] = {
-    const PACKED: &[u8] = &build_static_packed_buf();
     let (mut t, mut off, mut i) = ([(&[] as &[u8], &[] as &[u8]); 61], 0usize, 0usize);
     while i < 61 {
         let (k, v) = STATIC_RAW[i];
         let (nl, vl) = (k.len(), v.len());
-        t[i] = (PACKED.split_at(off).1.split_at(nl).0, PACKED.split_at(off + nl).1.split_at(vl).0);
+        t[i] = (STATIC_PACKED_BUF.split_at(off).1.split_at(nl).0, STATIC_PACKED_BUF.split_at(off + nl).1.split_at(vl).0);
         off += nl + vl;
         i += 1;
     }

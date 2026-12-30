@@ -11,7 +11,7 @@ use crate::{
 };
 use alloc::{boxed::Box, vec::Vec};
 use marbhttp_header_secure::{
-    _swar::{has_ascii_upper, hash_bytes_wy},
+    _swar::{eq_ascii_ci, has_ascii_upper, hash_bytes_wy},
     binary_http::{
         as_dyn_sink, copy_lower_ascii_swar, copy_short_inline, encode_string_prefixed, encode_string_prefixed_vec, eq_bytes_swar, is_sensitive_header, is_valid_strict_header_value, is_valid_strict_pchar,
         should_skip_head_entry, IndexingMode, Lru4, Lru4ArenaSlot, Lru4SectionArena, StageBufN,
@@ -92,19 +92,6 @@ fn first_custom_upper(name: &[u8], known: Option<KnownHeader>, all_lower: bool) 
     } else {
         None
     }
-}
-
-#[inline]
-fn eq_ascii_lower(cached_lower: &[u8], raw: &[u8]) -> bool {
-    if cached_lower.len() != raw.len() {
-        return false;
-    }
-    for (&a, &b) in cached_lower.iter().zip(raw) {
-        if a != b.to_ascii_lowercase() {
-            return false;
-        }
-    }
-    true
 }
 
 #[inline]
@@ -914,7 +901,7 @@ impl HpackEncoder {
         if !has_ascii_upper(k) {
             eq_short_inline(cached, k)
         } else {
-            eq_ascii_lower(cached, k)
+            eq_ascii_ci(cached, k)
         }
     }
 

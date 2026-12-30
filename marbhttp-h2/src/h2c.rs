@@ -30,7 +30,7 @@ use marbhttp_header_secure::{
         as_dyn_sink, copy_lower_ascii_swar, copy_short_inline, find_h1_line_crlf, http1_target_to_path, is_valid_strict_pchar, next_intmap_seed, path_valid, scan_h1_header_value_swar, FIELD_BLOCK_INLINE_BUF,
         FIELD_BLOCK_INLINE_HDRS,
     },
-    host_valid, matches_obfuscated_header, trim_ows, validate_method, ByteSink, FramingState, Header as SpanHeader, ParseError, SecureConfig, SecureError, Span, OBF_FRAMING, TE_TOKEN_CHARS_STATIC,
+    host_valid, is_tchar_byte, matches_obfuscated_header, trim_ows, validate_method, ByteSink, FramingState, Header as SpanHeader, ParseError, SecureConfig, SecureError, Span, OBF_FRAMING,
 };
 
 /// Standard HTTP/1.1 `101 Switching Protocols` response for accepted `h2c` upgrades (RFC 7540 §3.2).
@@ -61,7 +61,7 @@ fn detect_cleartext_slow(buf: &[u8]) -> CleartextProtocol {
     for (i, &b) in buf[..scan_len].iter().enumerate() {
         if b == b' ' {
             return if i == 0 { CleartextProtocol::Invalid } else { CleartextProtocol::Http1 };
-        } else if !TE_TOKEN_CHARS_STATIC[b as usize] {
+        } else if !is_tchar_byte(b) {
             return CleartextProtocol::Invalid;
         }
     }
