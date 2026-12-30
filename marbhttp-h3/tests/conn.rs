@@ -18,7 +18,7 @@ use wt::{wt_cfg, wt_req_hdrs as wt_connect_req, wt_settings};
 
 mod suite {
 
-    use crate::common::{self, cli, cli_cfg, drv_tr, feed_bidi, feed_bidi_ok, feed_uni, feed_uni_ok, mk_data, mk_hdrs, mk_hdrs_raw, mk_req, mk_settings, mk_uni, req4, setting, srv, srv_cfg, MockTransport};
+    use crate::common::{self, cli, cli_cfg, drv_tr, feed_bidi, feed_bidi_ok, feed_uni, feed_uni_ok, mk_data, mk_hdr_frame, mk_hdrs, mk_hdrs_raw, mk_req, mk_settings, mk_uni, req4, setting, srv, srv_cfg, MockTransport};
     use crate::qpack_pair::{exchange_ctrl, hdrs_eq, QpackPair};
     use crate::req5;
     use crate::wt::setup_driver_pair;
@@ -30,6 +30,10 @@ mod suite {
             d.flush_pending(t).unwrap();
         }
     }
+    fn mk_st(s: &[u8]) -> Vec<u8> {
+        mk_hdrs(&[(b":status", s)])
+    }
+
     fn enc_dinst(inst: QpackDecoderInstruction) -> Vec<u8> {
         let mut o = Vec::new();
         encode_decoder_instruction(inst, &mut o);
@@ -63,14 +67,6 @@ mod suite {
     }
     fn mk_prio_req(element_id: u64, priority_field_value: &[u8]) -> Vec<u8> {
         mk_frame(H3Frame::PriorityUpdateRequest { element_id, priority_field_value })
-    }
-    fn mk_hdr_frame(enc: &mut QpackEncoder, hdrs: &[(&[u8], &[u8])]) -> Vec<u8> {
-        let mut b = Vec::new();
-        enc.encode_field_section(hdrs, &mut b, None);
-        mk_hdrs_raw(&b)
-    }
-    fn mk_st(s: &[u8]) -> Vec<u8> {
-        mk_hdrs(&[(b":status", s)])
     }
     fn mk_settings_5(cap: u64, mfs: u64, blk: u64, conn: u64, dg: u64) -> Vec<u8> {
         mk_settings(&[
@@ -190,7 +186,7 @@ mod suite {
             assert_eq!((conn.open_uni_stream(id1, &[wire]).unwrap().0, conn.open_uni_stream(id2, &[wire]).unwrap_err()), (ty, H3Error::DuplicateCriticalStream));
         }
         err_code!(conn.close_uni_stream(2), H3Error::ClosedCriticalStream, H3ErrorCode::ClosedCriticalStream);
-        let (goaway, settings) = (mk_frame(H3Frame::GoAway { id: 0 }), mk_settings(&[H3Setting { id: H3SettingId::MaxFieldSectionSize, value: 32_768 }]));
+        let (goaway, settings) = (mk_frame(H3Frame::GoAway { id: 0 }), mk_settings(&[setting(H3SettingId::MaxFieldSectionSize, 32_768)]));
         err_code!(conn.feed_control_frame(&goaway), H3Error::MissingSettings, H3ErrorCode::MissingSettings);
         assert!(matches!(conn.feed_control_frame(&settings).unwrap().0, H3Event::Settings(s) if s.max_field_section_size == Some(32_768)));
         assert_eq!((conn.feed_control_frame(&settings).unwrap_err(), conn.feed_control_frame(&mk_data(b"x")).unwrap_err()), (H3Error::FrameUnexpected, H3Error::FrameUnexpected));
@@ -287,7 +283,7 @@ mod suite {
         let mut enc = QpackEncoder::new(0, true);
         let hdr_frame = mk_hdr_frame(&mut enc, &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/upload"), (b"content-length", b"10")]);
         let (short_data, over_data) = (mk_data(b"1234"), mk_data(b"0123456789EXTRA"));
-        let (mut c1, mut c2, mut c3) = (srv(), srv(), H3Connection::new_established(H3Config::new().with_max_body(4)));
+        let (mut c1, mut c2, mut c3) = (srv(), srv(), srv_cfg(H3Config::new().with_max_body(4)));
         c1.feed_request_frame(0, &hdr_frame, false).unwrap();
         c2.feed_request_frame(0, &hdr_frame, false).unwrap();
         err_code!(c1.feed_request_frame(0, &short_data, true), H3Error::ContentLengthMismatch, H3ErrorCode::MessageError);
@@ -299,7 +295,7 @@ mod suite {
     fn transport_driver_routes_uni_and_bidi_streams() {
         let (mut driver, mut transport, mut got_settings, mut got_req) = (H3TransportDriver::new(srv()), MockTransport::default(), false, false);
         driver.set_local_qpack_decoder_stream(11);
-        let ctrl = mk_uni(UniStreamType::Control, &mk_settings(&[H3Setting { id: H3SettingId::QpackMaxTableCapacity, value: 4096 }]));
+        let ctrl = mk_uni(UniStreamType::Control, &mk_settings(&[setting(H3SettingId::QpackMaxTableCapacity, 4096)]));
         feed_uni(&mut driver, &mut transport, 2, &ctrl, false, |ev, _| got_settings |= matches!(ev, H3Event::Settings(_))).unwrap();
         assert!(got_settings);
         let (mut enc, mut enc_inst, mut fs) = (QpackEncoder::new(4096, true), Vec::new(), Vec::new());
@@ -411,12 +407,8 @@ mod suite {
             assert_eq!((conn.feed_request_frame(0, tail, fin).unwrap_err(), conn.active_stream_count()), (exp, 0));
         }
         let mut ctrl = srv();
-        err_code!(
-            ctrl.feed_control_frame(&mk_settings(&[H3Setting { id: H3SettingId::Unknown(0x21), value: 1 }, H3Setting { id: H3SettingId::Unknown(0x21), value: 2 }])),
-            H3Error::SettingsError,
-            H3ErrorCode::SettingsError
-        );
-        ctrl.feed_control_frame(&mk_settings(&[H3Setting { id: H3SettingId::Unknown(0x21), value: 1 }])).unwrap();
+        err_code!(ctrl.feed_control_frame(&mk_settings(&[setting(H3SettingId::Unknown(0x21), 1), setting(H3SettingId::Unknown(0x21), 2)])), H3Error::SettingsError, H3ErrorCode::SettingsError);
+        ctrl.feed_control_frame(&mk_settings(&[setting(H3SettingId::Unknown(0x21), 1)])).unwrap();
         ctrl.feed_control_frame(&mk_frame(H3Frame::GoAway { id: 8 })).unwrap();
         ctrl.feed_control_frame(&mk_frame(H3Frame::GoAway { id: 4 })).unwrap();
         err_code!(ctrl.feed_control_frame(&mk_frame(H3Frame::GoAway { id: 8 })), H3Error::IdError, H3ErrorCode::IdError);
@@ -432,7 +424,7 @@ mod suite {
         assert_eq!(drv.tracked_uni_stream_count(), 3);
         let (mut fdrv, mut ftr) = drv_tr(srv());
         fdrv.set_local_qpack_decoder_stream(11);
-        let mut ctrl = mk_uni(UniStreamType::Control, &mk_settings(&[H3Setting { id: H3SettingId::QpackMaxTableCapacity, value: 4096 }]));
+        let mut ctrl = mk_uni(UniStreamType::Control, &mk_settings(&[setting(H3SettingId::QpackMaxTableCapacity, 4096)]));
         encode_h3_frame(&H3Frame::GoAway { id: 12 }, &mut ctrl).unwrap();
         let (mut got_settings, mut got_goaway) = (false, false);
         for b in &ctrl {
@@ -585,9 +577,9 @@ mod suite {
     fn h3_client_role_1xx_responses_streaming_goaway_resets_and_rfc9220() {
         for (val, expected) in [(0u64, Ok(false)), (1, Ok(true)), (2, Err(H3Error::SettingsError))] {
             let s_wire = if val <= 1 {
-                mk_settings(&[H3Setting { id: H3SettingId::EnableConnectProtocol, value: val }])
+                mk_settings(&[setting(H3SettingId::EnableConnectProtocol, val)])
             } else {
-                assert_eq!(encode_h3_settings(&[H3Setting { id: H3SettingId::EnableConnectProtocol, value: val }], &mut Vec::new()), Err(H3Error::SettingsError));
+                assert_eq!(encode_h3_settings(&[setting(H3SettingId::EnableConnectProtocol, val)], &mut Vec::new()), Err(H3Error::SettingsError));
                 mk_frame(H3Frame::Settings { payload: &[0x08, val as u8] })
             };
             let mut c = srv_cfg(H3Config::new().with_enable_connect_protocol(true));
@@ -597,7 +589,7 @@ mod suite {
                 Err(e) => err_code!(c.feed_control_frame(&s_wire), e, H3ErrorCode::SettingsError),
             }
         }
-        err_code!(srv().feed_control_frame(&mk_settings(&[H3Setting { id: H3SettingId::EnableConnectProtocol, value: 1 }; 2])), H3Error::SettingsError, H3ErrorCode::SettingsError);
+        err_code!(srv().feed_control_frame(&mk_settings(&[setting(H3SettingId::EnableConnectProtocol, 1); 2])), H3Error::SettingsError, H3ErrorCode::SettingsError);
         let mut server = srv_cfg(H3Config::new().with_enable_connect_protocol(true).with_qpack_blocked_streams(4));
         let mut client = cli_cfg(H3Config::new().with_enable_connect_protocol(true));
         assert_eq!((client.role(), server.role()), (H3Role::Client, H3Role::Server));
@@ -870,7 +862,7 @@ mod suite {
         assert_eq!(got_prio, Some((false, 0, b"u=0, i".to_vec())));
         err_code!(sdrv.connection_mut().feed_control_frame(&mk_prio_req(1, b"u=1")), H3Error::IdError, H3ErrorCode::IdError);
         err_code!(sdrv.connection_mut().feed_request_frame(0, &mk_prio_req(0, b"u=1"), false), H3Error::FrameUnexpected, H3ErrorCode::FrameUnexpected);
-        assert_eq!(encode_h3_settings(&[H3Setting { id: H3SettingId::H3Datagram, value: 2 }], &mut Vec::new()), Err(H3Error::SettingsError));
+        assert_eq!(encode_h3_settings(&[setting(H3SettingId::H3Datagram, 2)], &mut Vec::new()), Err(H3Error::SettingsError));
         err_code!(srv().feed_control_frame(&mk_frame(H3Frame::Settings { payload: &[0x33, 0x02] })), H3Error::SettingsError, H3ErrorCode::SettingsError);
         let mut dgram = Vec::new();
         encode_h3_datagram(8, b"ping", &mut dgram).unwrap();
@@ -1189,7 +1181,7 @@ mod suite {
         }
         err_code!(s.feed_control_frame(&mk_frame(H3Frame::MaxPushId { push_id: 11 })), H3Error::IdError, H3ErrorCode::IdError);
         for (id, value) in [(H3SettingId::Unknown(2), 0), (H3SettingId::Unknown(3), 0), (H3SettingId::Unknown(4), 0), (H3SettingId::Unknown(5), 0), (H3SettingId::EnableConnectProtocol, 2), (H3SettingId::H3Datagram, 3)] {
-            assert_eq!(encode_h3_settings(&[H3Setting { id, value }], &mut Vec::new()), Err(H3Error::SettingsError));
+            assert_eq!(encode_h3_settings(&[setting(id, value)], &mut Vec::new()), Err(H3Error::SettingsError));
         }
         for (err, scope, is_conn, is_stream) in [
             (H3Error::FrameUnexpected, H3ErrorScope::Connection, true, false),
@@ -1345,7 +1337,7 @@ mod suite {
             assert!(!matches!(enc_sens.dynamic_table().get_relative(sens_ic, i as u64).unwrap().0, b"authorization" | b"cookie" | b"proxy-authorization" | b"set-cookie" | b"x-api-key" | b"X-API-Key"));
         }
         let (mut cli, mut wire, mut wire2) = (cli_cfg(H3Config::new()), Vec::new(), Vec::new());
-        cli.feed_control_frame(&mk_settings(&[H3Setting { id: H3SettingId::MaxFieldSectionSize, value: 180 }])).unwrap();
+        cli.feed_control_frame(&mk_settings(&[setting(H3SettingId::MaxFieldSectionSize, 180)])).unwrap();
         assert_eq!(cli.encode_headers(0, &req5(b"GET", b"big.example", b"/", b"x-big", &[b'a'; 120]), &mut wire, None), Err(H3Error::FieldSectionTooLarge));
         assert_eq!(cli.encode_trailers(0, &[(b"x-tr", &[b'b'; 160])], &mut wire, None), Err(H3Error::FieldSectionTooLarge));
         let long_path = format!("/api/v1/resources/{}", "abcdefghij".repeat(12));
@@ -2675,14 +2667,14 @@ mod validation_guards {
         let mut conn = srv_cfg(H3Config::new().with_grease(true));
         assert_eq!((conn.add_custom_setting(0x02, 1), conn.add_custom_setting(0x06, 1024)), (Err(H3Error::SettingsError), Err(H3Error::SettingsError)));
         conn.add_custom_setting(0x99, 42).unwrap();
-        assert_eq!((conn.add_custom_setting(0x99, 43), conn.custom_settings()), (Err(H3Error::SettingsError), &[H3Setting { id: H3SettingId::Unknown(0x99), value: 42 }][..]));
+        assert_eq!((conn.add_custom_setting(0x99, 43), conn.custom_settings()), (Err(H3Error::SettingsError), &[setting(H3SettingId::Unknown(0x99), 42)][..]));
         let mut ctrl = Vec::new();
         conn.encode_local_control_stream(&mut ctrl).unwrap();
         let (ty, n0) = UniStreamType::decode(&ctrl).unwrap();
         assert_eq!(ty, UniStreamType::Control);
         let (H3Frame::Settings { payload }, n1) = parse_h3_frame(&ctrl[n0..], 65_536).unwrap() else { panic!("expected SETTINGS") };
         let parsed: Vec<H3Setting> = H3SettingsIter::new(payload).collect::<Result<_, _>>().unwrap();
-        assert!(parsed.contains(&H3Setting { id: H3SettingId::Unknown(0x99), value: 42 }) && parsed.contains(&H3Setting { id: H3SettingId::Unknown(0x21), value: 0 }));
+        assert!(parsed.contains(&setting(H3SettingId::Unknown(0x99), 42)) && parsed.contains(&setting(H3SettingId::Unknown(0x21), 0)));
         let (f2, n2) = parse_h3_frame(&ctrl[n0 + n1..], 65_536).unwrap();
         assert_eq!((f2, n0 + n1 + n2), (H3Frame::Unknown { frame_type: 0x21, payload: &[] }, ctrl.len()));
         let mut peer = srv();
@@ -2705,7 +2697,7 @@ mod robustness_guards {
     use crate::common::{cli_cfg, drv_tr, feed_bidi, feed_bidi_ok, mk_frame, mk_hdrs as encode_headers_frame, mk_req, mk_settings, srv, srv_cfg};
     use crate::wt_connect_req;
     use alloc::{vec, vec::Vec};
-    use marbhttp_h3::{encode_h3_frame, encode_webtransport_bidi_header, parse_h3_frame, H3Config, H3Connection, H3Error, H3Event, H3Frame, H3SettingId, H3SettingsIter};
+    use marbhttp_h3::{encode_h3_frame, encode_webtransport_bidi_header, parse_h3_frame, H3Config, H3Error, H3Event, H3Frame, H3SettingId, H3SettingsIter};
 
     #[test]
     fn p1_a0016f45_server_head_response_with_content_length_auto_tracked() {
@@ -2825,7 +2817,7 @@ mod robustness_guards {
             (strict.zero_rtt_policy, strict.max_field_section_size, strict.qpack_max_table_capacity, strict.qpack_blocked_streams, strict.webtransport_max_sessions),
             (ZeroRttPolicy::Disabled, MAX_VARINT as usize, MAX_VARINT as usize, MAX_VARINT, MAX_VARINT)
         );
-        let (mut srv, mut settings, mut orig) = (H3Connection::new_established(H3Config::strict()), Vec::new(), Vec::new());
+        let (mut srv, mut settings, mut orig) = (srv_cfg(H3Config::strict()), Vec::new(), Vec::new());
         assert!(!srv.peer_settings_received());
         encode_h3_frame(&H3Frame::Settings { payload: &[] }, &mut settings).unwrap();
         srv.feed_control_frame(&settings).unwrap();
@@ -3152,7 +3144,7 @@ mod api_parity {
         assert_eq!(lc.check_method_allowed(b"POST"), Ok(()));
         let mut conn = srv_cfg(H3Config::new().with_enable_h3_datagram(true).with_max_concurrent_streams(32));
         assert!(conn.config().max_concurrent_streams == 32 && conn.local_h3_datagram() && !conn.h3_datagram_enabled());
-        conn.feed_control_frame(&mk_settings(&[H3Setting { id: H3SettingId::H3Datagram, value: 1 }])).unwrap();
+        conn.feed_control_frame(&mk_settings(&[setting(H3SettingId::H3Datagram, 1)])).unwrap();
         assert!(conn.h3_datagram_enabled());
         assert_eq!((conn.control_stream_id(), conn.qpack_encoder_stream_id(), conn.qpack_decoder_stream_id()), (None, None, None));
         for (sid, b) in [(2u64, 0x00u8), (6, 0x02), (10, 0x03)] {

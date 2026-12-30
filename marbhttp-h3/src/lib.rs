@@ -740,12 +740,14 @@ pub mod frame {
     fn parse_h3_frame_fast<const REQ_ONLY: bool>(buf: &[u8], max_payload_len: usize, allow_push: bool) -> Result<(H3Frame<'_>, usize), H3Error> {
         macro_rules! finish_fast {
             ($pl:expr, $hl:expr, |$p:ident| $frame:expr) => {{
-                let total = $hl + $pl;
-                if $pl <= max_payload_len && total <= buf.len() {
-                    let $p = &buf[$hl..total];
+                let pl = $pl;
+                let hl = $hl;
+                if pl <= max_payload_len.min(buf.len() - hl) {
+                    let total = hl + pl;
+                    let $p = &buf[hl..total];
                     return Ok(($frame, total));
                 }
-                return Err(if $pl > max_payload_len { H3Error::FrameTooLarge } else { H3Error::Incomplete });
+                return Err(if pl > max_payload_len { H3Error::FrameTooLarge } else { H3Error::Incomplete });
             }};
         }
         if buf.len() >= 6 {
@@ -778,7 +780,10 @@ pub mod frame {
                 } else {
                     return parse_h3_frame_slow(buf, max_payload_len, REQ_ONLY, allow_push);
                 };
-                finish_fast!(pl, hl, |payload| if b0 == 1 { H3Frame::Headers { encoded_field_section: payload } } else { H3Frame::Unknown { frame_type: b0 as u64, payload } });
+                if b0 == 1 {
+                    finish_fast!(pl, hl, |payload| H3Frame::Headers { encoded_field_section: payload });
+                }
+                finish_fast!(pl, hl, |payload| H3Frame::Unknown { frame_type: b0 as u64, payload });
             }
             if b0 < 0x80 {
                 let raw = (((b0 & 0x3f) as u64) << 8) | (buf[1] as u64);

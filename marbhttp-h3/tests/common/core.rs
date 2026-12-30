@@ -19,8 +19,11 @@ pub fn mk_hdrs_raw(encoded_field_section: &[u8]) -> Vec<u8> {
     mk_frame(&H3Frame::Headers { encoded_field_section })
 }
 pub fn mk_hdrs(headers: &[(&[u8], &[u8])]) -> Vec<u8> {
-    let (mut e, mut fs) = (QpackEncoder::new(0, true), Vec::new());
-    e.encode_field_section(headers, &mut fs, None);
+    mk_hdr_frame(&mut QpackEncoder::new(0, true), headers)
+}
+pub fn mk_hdr_frame(enc: &mut QpackEncoder, headers: &[(&[u8], &[u8])]) -> Vec<u8> {
+    let mut fs = Vec::new();
+    enc.encode_field_section(headers, &mut fs, None);
     mk_hdrs_raw(&fs)
 }
 pub fn req4<'a>(m: &'a [u8], a: &'a [u8], p: &'a [u8]) -> [(&'a [u8], &'a [u8]); 4] {
