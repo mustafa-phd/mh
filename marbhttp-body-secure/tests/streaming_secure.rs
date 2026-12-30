@@ -357,136 +357,89 @@ mod std_secure_tests {
         }
     }
 
+    fn read_ok(mut r: impl Read) -> Vec<u8> {
+        let mut out = Vec::new();
+        r.read_to_end(&mut out).unwrap();
+        out
+    }
+
+    fn check_codec_err(mut r: impl Read, exp: marbhttp_body_secure::codec::CodecError) {
+        super::io_err::assert_io_err(&r.read_to_end(&mut Vec::new()).unwrap_err(), ErrorKind::InvalidData, &exp);
+    }
+
+    fn encode_all(mut enc: impl marbhttp_body_secure::codec::StreamCodec, data: &[u8]) -> Vec<u8> {
+        let (mut out, mut tmp, mut pos) = (Vec::new(), [0u8; 4096], 0usize);
+        loop {
+            let p = enc.process(&data[pos..], &mut tmp, true).unwrap();
+            pos += p.consumed;
+            out.extend_from_slice(&tmp[..p.produced]);
+            if p.finished {
+                return out;
+            }
+        }
+    }
+
     #[test]
-    fn secure_decompression_zstd_window_bounds_reader_body_and_bombs() {
-        use marbhttp_body_secure::codec::{CodecError, GzipEncoder, StreamCodec, DEFAULT_MAX_ZSTD_WINDOW_BYTES};
+    fn secure_decompression_zstd_and_brotli_window_bounds_reader_body_and_bombs() {
+        use marbhttp_body_secure::codec::{BrotliEncoder, CodecError, CompressionLevel, GzipEncoder, StreamCodec, DEFAULT_MAX_BROTLI_WINDOW_BYTES, DEFAULT_MAX_ZSTD_WINDOW_BYTES};
 
         fn zstd_raw_frame(payload: &[u8], wd: u8) -> Vec<u8> {
-            let mut out = 0xFD2F_B528u32.to_le_bytes().to_vec();
-            out.push(0x00); // single_segment=0, no checksum, no fcs
-            out.push(wd);
-            let hdr = 1u32 | ((payload.len() as u32) << 3);
-            out.extend_from_slice(&hdr.to_le_bytes()[..3]);
-            out.extend_from_slice(payload);
-            out
+            [0xFD2F_B528u32.to_le_bytes().as_slice(), &[0x00, wd], &(1u32 | ((payload.len() as u32) << 3)).to_le_bytes()[..3], payload].concat()
         }
-
-        fn zstd_rle_bomb(count: usize) -> Vec<u8> {
-            let mut out = 0xFD2F_B528u32.to_le_bytes().to_vec();
-            out.push(0x00);
-            out.push(0x38); // 128 KiB window
-            let mut rem = count;
+        fn zstd_rle_bomb(mut rem: usize) -> Vec<u8> {
+            let mut out = [0xFD2F_B528u32.to_le_bytes().as_slice(), &[0x00, 0x38]].concat();
             while rem > 0 {
                 let take = rem.min(128 * 1024);
                 rem -= take;
-                let hdr = u32::from(rem == 0) | (1u32 << 1) | ((take as u32) << 3);
-                out.extend_from_slice(&hdr.to_le_bytes()[..3]);
+                out.extend_from_slice(&(u32::from(rem == 0) | 2 | ((take as u32) << 3)).to_le_bytes()[..3]);
                 out.push(b'A');
             }
             out
         }
 
         let cfg = SecureDecompressionConfig::new();
-        assert_eq!(cfg.max_zstd_window_bytes, DEFAULT_MAX_ZSTD_WINDOW_BYTES);
-        fn read_ok(mut r: impl Read) -> Vec<u8> {
-            let mut out = Vec::new();
-            r.read_to_end(&mut out).unwrap();
-            out
-        }
-        fn check_err(mut r: impl Read, exp: CodecError) {
-            super::io_err::assert_io_err(&r.read_to_end(&mut Vec::new()).unwrap_err(), ErrorKind::InvalidData, &exp);
-        }
+        assert_eq!((cfg.max_zstd_window_bytes, cfg.max_brotli_window_bytes), (DEFAULT_MAX_ZSTD_WINDOW_BYTES, DEFAULT_MAX_BROTLI_WINDOW_BYTES));
 
-        let plain = b"SecureDecompressionConfig zstd streaming payload! ".repeat(12);
+        let plain = b"SecureDecompressionConfig streaming payload! ".repeat(20);
         let (zstd_1k, zstd_4k) = (zstd_raw_frame(&plain, 0x00), zstd_raw_frame(&plain, 2 << 3));
-
-        assert_eq!(read_ok(cfg.zstd_reader(Cursor::new(&zstd_1k))), plain);
-        assert_eq!(read_ok(cfg.reader_for_encoding(Cursor::new(&zstd_1k), b"zstd").unwrap()), plain);
-        assert_eq!(super::body_drain::drain_body_data(cfg.body_for_encoding(Full::new(zstd_1k.as_slice()), b"ZSTD").unwrap()).unwrap(), plain);
-
-        // Stacked "zstd, gzip" via reader_for_encoding
-        let mut stacked_wire = vec![0u8; zstd_1k.len() + 128];
-        let p = GzipEncoder::new().process(&zstd_1k, &mut stacked_wire, true).unwrap();
-        assert!(p.finished);
-        stacked_wire.truncate(p.produced);
-        assert_eq!(read_ok(cfg.reader_for_encoding(Cursor::new(&stacked_wire), b"zstd, gzip").unwrap()), plain);
-
-        // Window bound enforcement propagated to zstd_reader, decoder_for_encoding, body_for_encoding, and reader_for_encoding!
-        let tight_win = SecureDecompressionConfig::new().with_max_zstd_window_bytes(2048);
-        assert_eq!(tight_win.max_zstd_window_bytes, 2048);
-        check_err(tight_win.zstd_reader(Cursor::new(&zstd_4k)), CodecError::DecompressedTooLarge);
-        check_err(tight_win.reader_for_encoding(Cursor::new(&zstd_4k), b"zstd").unwrap(), CodecError::DecompressedTooLarge);
-        assert_eq!(tight_win.decoder_for_encoding(b"zstd").unwrap().process(&zstd_4k, &mut [0u8; 64], true), Err(CodecError::DecompressedTooLarge));
-        assert_eq!(super::body_drain::drain_body_data(tight_win.body_for_encoding(Full::new(zstd_4k.as_slice()), b"zstd").unwrap()), Err(CodecError::DecompressedTooLarge));
-
-        // Decompression bomb via zstd_reader and decoder_for_encoding("zstd") latches error
-        let bomb = zstd_rle_bomb(512 * 1024);
-        let mut bomb_reader = cfg.zstd_reader(Cursor::new(&bomb));
-        super::io_err::assert_io_err(&bomb_reader.read_to_end(&mut Vec::new()).unwrap_err(), ErrorKind::InvalidData, &CodecError::ExpansionRatioExceeded);
-        for _ in 0..3 {
-            assert_eq!(bomb_reader.read(&mut [0u8; 32]).unwrap_err().kind(), ErrorKind::InvalidData);
-        }
-        check_err(cfg.reader_for_encoding(Cursor::new(&bomb), b"zstd").unwrap(), CodecError::ExpansionRatioExceeded);
-    }
-
-    #[test]
-    fn secure_decompression_brotli_window_bounds_reader_body_and_bombs() {
-        use marbhttp_body_secure::codec::{BrotliEncoder, CodecError, CompressionLevel, GzipEncoder, StreamCodec, DEFAULT_MAX_BROTLI_WINDOW_BYTES};
-
-        fn read_ok(mut r: impl Read) -> Vec<u8> {
-            let mut out = Vec::new();
-            r.read_to_end(&mut out).unwrap();
-            out
-        }
-        fn check_err(mut r: impl Read, exp: CodecError) {
-            super::io_err::assert_io_err(&r.read_to_end(&mut Vec::new()).unwrap_err(), ErrorKind::InvalidData, &exp);
-        }
-        fn encode_all(mut enc: impl StreamCodec, data: &[u8]) -> Vec<u8> {
-            let mut out = Vec::new();
-            let mut tmp = [0u8; 4096];
-            let mut pos = 0usize;
-            loop {
-                let p = enc.process(&data[pos..], &mut tmp, true).unwrap();
-                pos += p.consumed;
-                out.extend_from_slice(&tmp[..p.produced]);
-                if p.finished {
-                    return out;
-                }
-            }
-        }
-
-        let cfg = SecureDecompressionConfig::new();
-        assert_eq!(cfg.max_brotli_window_bytes, DEFAULT_MAX_BROTLI_WINDOW_BYTES);
-
-        let plain = b"SecureDecompressionConfig brotli streaming payload! ".repeat(24);
         let br_wire = encode_all(BrotliEncoder::with_level(CompressionLevel::Default), &plain);
         assert!(br_wire.len() < plain.len());
 
+        assert_eq!(read_ok(cfg.zstd_reader(Cursor::new(&zstd_1k))), plain);
         assert_eq!(read_ok(cfg.br_reader(Cursor::new(&br_wire))), plain);
-        assert_eq!(read_ok(cfg.reader_for_encoding(Cursor::new(&br_wire), b"br").unwrap()), plain);
-        assert_eq!(super::body_drain::drain_body_data(cfg.body_for_encoding(Full::new(br_wire.as_slice()), b"BR").unwrap()).unwrap(), plain);
+        for (tok, tok_upper, stacked_hdr, wire) in [(b"zstd".as_slice(), b"ZSTD".as_slice(), b"zstd, gzip".as_slice(), zstd_1k.as_slice()), (b"br", b"BR", b"br, gzip", br_wire.as_slice())] {
+            assert_eq!(read_ok(cfg.reader_for_encoding(Cursor::new(wire), tok).unwrap()), plain);
+            assert_eq!(super::body_drain::drain_body_data(cfg.body_for_encoding(Full::new(wire), tok_upper).unwrap()).unwrap(), plain);
+            let stacked = encode_all(GzipEncoder::new(), wire);
+            assert_eq!(read_ok(cfg.reader_for_encoding(Cursor::new(&stacked), stacked_hdr).unwrap()), plain);
+        }
 
-        // Stacked "br, gzip" via reader_for_encoding
-        let stacked_wire = encode_all(GzipEncoder::new(), &br_wire);
-        assert_eq!(read_ok(cfg.reader_for_encoding(Cursor::new(&stacked_wire), b"br, gzip").unwrap()), plain);
+        let tight_z = cfg.with_max_zstd_window_bytes(2048);
+        let tight_b = cfg.with_max_brotli_window_bytes(32 * 1024);
+        assert_eq!((tight_z.max_zstd_window_bytes, tight_b.max_brotli_window_bytes), (2048, 32 * 1024));
+        check_codec_err(tight_z.zstd_reader(Cursor::new(&zstd_4k)), CodecError::DecompressedTooLarge);
+        check_codec_err(tight_b.br_reader(Cursor::new(&br_wire)), CodecError::DecompressedTooLarge);
+        for (tcfg, tok, wire) in [(tight_z, b"zstd".as_slice(), zstd_4k.as_slice()), (tight_b, b"br", br_wire.as_slice())] {
+            check_codec_err(tcfg.reader_for_encoding(Cursor::new(wire), tok).unwrap(), CodecError::DecompressedTooLarge);
+            assert_eq!(tcfg.decoder_for_encoding(tok).unwrap().process(wire, &mut [0u8; 64], true), Err(CodecError::DecompressedTooLarge));
+            assert_eq!(super::body_drain::drain_body_data(tcfg.body_for_encoding(Full::new(wire), tok).unwrap()), Err(CodecError::DecompressedTooLarge));
+        }
 
-        // Window bound enforcement propagated to br_reader, decoder_for_encoding, body_for_encoding, and reader_for_encoding!
-        // BrotliEncoder emits WBITS=16 (64 KiB window); capping at 32 KiB must reject before allocating.
-        let tight_win = SecureDecompressionConfig::new().with_max_brotli_window_bytes(32 * 1024);
-        assert_eq!(tight_win.max_brotli_window_bytes, 32 * 1024);
-        check_err(tight_win.br_reader(Cursor::new(&br_wire)), CodecError::DecompressedTooLarge);
-        check_err(tight_win.reader_for_encoding(Cursor::new(&br_wire), b"br").unwrap(), CodecError::DecompressedTooLarge);
-        assert_eq!(tight_win.decoder_for_encoding(b"br").unwrap().process(&br_wire, &mut [0u8; 64], true), Err(CodecError::DecompressedTooLarge));
-        assert_eq!(super::body_drain::drain_body_data(tight_win.body_for_encoding(Full::new(br_wire.as_slice()), b"br").unwrap()), Err(CodecError::DecompressedTooLarge));
+        let z_bomb = zstd_rle_bomb(512 * 1024);
+        let mut z_bomb_r = cfg.zstd_reader(Cursor::new(&z_bomb));
+        super::io_err::assert_io_err(&z_bomb_r.read_to_end(&mut Vec::new()).unwrap_err(), ErrorKind::InvalidData, &CodecError::ExpansionRatioExceeded);
+        for _ in 0..3 {
+            assert_eq!(z_bomb_r.read(&mut [0u8; 32]).unwrap_err().kind(), ErrorKind::InvalidData);
+        }
+        check_codec_err(cfg.reader_for_encoding(Cursor::new(&z_bomb), b"zstd").unwrap(), CodecError::ExpansionRatioExceeded);
 
-        // Decompression bomb via br_reader and reader_for_encoding("br")
-        let bomb_wire = encode_all(BrotliEncoder::with_level(CompressionLevel::Default), &vec![0u8; 512 * 1024]);
-        assert!(bomb_wire.len() < 4096);
-        let ratio_cfg = SecureDecompressionConfig::new().with_max_output_bytes(2 * 1024 * 1024).with_max_expansion_ratio(20).with_ratio_grace_bytes(4096);
-        check_err(ratio_cfg.br_reader(Cursor::new(&bomb_wire)), CodecError::ExpansionRatioExceeded);
-        check_err(ratio_cfg.reader_for_encoding(Cursor::new(&bomb_wire), b"br").unwrap(), CodecError::ExpansionRatioExceeded);
-        let cap_cfg = SecureDecompressionConfig::new().with_max_output_bytes(16 * 1024).with_max_expansion_ratio(0);
-        check_err(cap_cfg.br_reader(Cursor::new(&bomb_wire)), CodecError::DecompressedTooLarge);
-        assert_eq!(super::body_drain::drain_body_data(cap_cfg.body_for_encoding(Full::new(bomb_wire.as_slice()), b"br").unwrap()), Err(CodecError::DecompressedTooLarge));
+        let b_bomb = encode_all(BrotliEncoder::with_level(CompressionLevel::Default), &vec![0u8; 512 * 1024]);
+        assert!(b_bomb.len() < 4096);
+        let ratio_cfg = cfg.with_max_output_bytes(2 * 1024 * 1024).with_max_expansion_ratio(20).with_ratio_grace_bytes(4096);
+        check_codec_err(ratio_cfg.br_reader(Cursor::new(&b_bomb)), CodecError::ExpansionRatioExceeded);
+        check_codec_err(ratio_cfg.reader_for_encoding(Cursor::new(&b_bomb), b"br").unwrap(), CodecError::ExpansionRatioExceeded);
+        let cap_cfg = cfg.with_max_output_bytes(16 * 1024).with_max_expansion_ratio(0);
+        check_codec_err(cap_cfg.br_reader(Cursor::new(&b_bomb)), CodecError::DecompressedTooLarge);
+        assert_eq!(super::body_drain::drain_body_data(cap_cfg.body_for_encoding(Full::new(b_bomb.as_slice()), b"br").unwrap()), Err(CodecError::DecompressedTooLarge));
     }
 }

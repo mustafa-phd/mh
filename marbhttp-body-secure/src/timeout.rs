@@ -232,16 +232,6 @@ impl BodyTimeoutGuard {
     #[inline]
     fn record_progress_unchecked(&mut self, bytes: usize, now: Duration) -> Result<(), BodyTimeoutError> {
         let (now_s, now_ns) = (now.as_secs(), now.subsec_nanos());
-        if self.started_subsec_ns == UNINIT_SUBSEC {
-            self.init_at(now_s, now_ns);
-            if bytes > 0 {
-                self.bytes_received = self.bytes_received.saturating_add(bytes as u64);
-                self.need_pre_check = false;
-            } else {
-                self.need_pre_check = true;
-            }
-            return Ok(());
-        }
         let total_elapsed = self.check_deadlines(now_s, now_ns)?;
         if bytes > 0 {
             self.bytes_received = self.bytes_received.saturating_add(bytes as u64);

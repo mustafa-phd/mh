@@ -110,24 +110,33 @@ impl XxHash64 {
 
     #[inline(always)]
     fn fold_stripes(v: &mut [u64; 4], stripes: &[[u8; 32]]) {
-        let (pairs, single) = stripes.as_chunks::<2>();
-        for [s0, s1] in pairs {
-            Self::stripe_round(v, s0);
-            Self::stripe_round(v, s1);
+        let (mut v0, mut v1, mut v2, mut v3) = (v[0], v[1], v[2], v[3]);
+        let (quads, rem) = stripes.as_chunks::<4>();
+        for quad in quads {
+            for s in quad {
+                (v0, v1, v2, v3) = (xxh64_round(v0, le_u64(s, 0)), xxh64_round(v1, le_u64(s, 8)), xxh64_round(v2, le_u64(s, 16)), xxh64_round(v3, le_u64(s, 24)));
+            }
         }
-        for s in single {
-            Self::stripe_round(v, s);
+        for s in rem {
+            (v0, v1, v2, v3) = (xxh64_round(v0, le_u64(s, 0)), xxh64_round(v1, le_u64(s, 8)), xxh64_round(v2, le_u64(s, 16)), xxh64_round(v3, le_u64(s, 24)));
         }
+        *v = [v0, v1, v2, v3];
     }
 
     #[inline(always)]
     fn fold_repeated(v: &mut [u64; 4], byte: u8, n_stripes: usize) {
         let k_mul = u64::from_ne_bytes([byte; 8]).wrapping_mul(PRIME64_2);
-        for _ in 0..n_stripes {
-            for lane in v.iter_mut() {
-                *lane = lane.wrapping_add(k_mul).rotate_left(31).wrapping_mul(PRIME64_1);
+        let step = |x: u64| x.wrapping_add(k_mul).rotate_left(31).wrapping_mul(PRIME64_1);
+        let (mut v0, mut v1, mut v2, mut v3) = (v[0], v[1], v[2], v[3]);
+        for _ in 0..(n_stripes >> 2) {
+            for _ in 0..4 {
+                (v0, v1, v2, v3) = (step(v0), step(v1), step(v2), step(v3));
             }
         }
+        for _ in 0..(n_stripes & 3) {
+            (v0, v1, v2, v3) = (step(v0), step(v1), step(v2), step(v3));
+        }
+        *v = [v0, v1, v2, v3];
     }
 
     #[inline(always)]
@@ -228,30 +237,52 @@ impl XxHash64 {
     }
 
     #[inline]
-    fn oneshot_u32(data: &[u8]) -> u32 {
-        let (stripes, rem) = data.as_chunks::<32>();
-        let h = if !stripes.is_empty() {
-            let mut v = Self::INIT_V;
-            Self::fold_stripes(&mut v, stripes);
-            Self::finalize_acc(v)
+    fn copy_and_hash_u32(src: &[u8], dst: &mut [u8]) -> u32 {
+        let (src_stripes, src_rem) = src.as_chunks::<32>();
+        let (dst_stripes, dst_rem) = dst.as_chunks_mut::<32>();
+        let h = if !src_stripes.is_empty() {
+            let [mut v0, mut v1, mut v2, mut v3] = Self::INIT_V;
+            for (s, d) in src_stripes.iter().zip(dst_stripes.iter_mut()) {
+                *d = *s;
+                v0 = xxh64_round(v0, le_u64(s, 0));
+                v1 = xxh64_round(v1, le_u64(s, 8));
+                v2 = xxh64_round(v2, le_u64(s, 16));
+                v3 = xxh64_round(v3, le_u64(s, 24));
+            }
+            Self::finalize_acc([v0, v1, v2, v3])
         } else {
             PRIME64_5
         };
-        Self::finalize_tail(h.wrapping_add(data.len() as u64), rem)
+        if !src_rem.is_empty() {
+            dst_rem.copy_from_slice(src_rem);
+        }
+        Self::finalize_tail(h.wrapping_add(src.len() as u64), src_rem)
     }
 
     #[inline]
-    fn oneshot_repeated_u32(byte: u8, count: usize) -> u32 {
-        let n_stripes = count >> 5;
-        let h = if n_stripes > 0 {
-            let mut v = Self::INIT_V;
-            Self::fold_repeated(&mut v, byte, n_stripes);
-            Self::finalize_acc(v)
+    fn fill_and_hash_u32(byte: u8, dst: &mut [u8]) -> u32 {
+        let total_len = dst.len();
+        let fill_stripe = [byte; 32];
+        let (dst_stripes, dst_rem) = dst.as_chunks_mut::<32>();
+        let h = if !dst_stripes.is_empty() {
+            let k_mul = u64::from_ne_bytes([byte; 8]).wrapping_mul(PRIME64_2);
+            let [mut v0, mut v1, mut v2, mut v3] = Self::INIT_V;
+            for d in dst_stripes {
+                *d = fill_stripe;
+                v0 = v0.wrapping_add(k_mul).rotate_left(31).wrapping_mul(PRIME64_1);
+                v1 = v1.wrapping_add(k_mul).rotate_left(31).wrapping_mul(PRIME64_1);
+                v2 = v2.wrapping_add(k_mul).rotate_left(31).wrapping_mul(PRIME64_1);
+                v3 = v3.wrapping_add(k_mul).rotate_left(31).wrapping_mul(PRIME64_1);
+            }
+            Self::finalize_acc([v0, v1, v2, v3])
         } else {
             PRIME64_5
         };
-        let tail = [byte; 31];
-        Self::finalize_tail(h.wrapping_add(count as u64), &tail[..count & 31])
+        let rem_len = dst_rem.len();
+        if rem_len > 0 {
+            dst_rem.fill(byte);
+        }
+        Self::finalize_tail(h.wrapping_add(total_len as u64), &fill_stripe[..rem_len])
     }
 
     fn digest_u32(&self) -> u32 {
@@ -1613,15 +1644,21 @@ impl ZstdDecoder {
         }
         if block_type == 0 {
             let src = &input[pos..pos + block_size];
-            output[..block_size].copy_from_slice(src);
-            if has_checksum && le_u32(input, pos + payload_in) != XxHash64::oneshot_u32(src) {
-                return Some(Err(CE::ChecksumMismatch));
+            if has_checksum {
+                if le_u32(input, pos + payload_in) != XxHash64::copy_and_hash_u32(src, &mut output[..block_size]) {
+                    return Some(Err(CE::ChecksumMismatch));
+                }
+            } else {
+                output[..block_size].copy_from_slice(src);
             }
         } else {
             let byte = input[pos];
-            output[..block_size].fill(byte);
-            if has_checksum && le_u32(input, pos + payload_in) != XxHash64::oneshot_repeated_u32(byte, block_size) {
-                return Some(Err(CE::ChecksumMismatch));
+            if has_checksum {
+                if le_u32(input, pos + payload_in) != XxHash64::fill_and_hash_u32(byte, &mut output[..block_size]) {
+                    return Some(Err(CE::ChecksumMismatch));
+                }
+            } else {
+                output[..block_size].fill(byte);
             }
         }
         self.state = if is_eof { ZstdState::Done } else { ZstdState::BetweenFrames };

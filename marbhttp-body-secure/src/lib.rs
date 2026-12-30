@@ -63,6 +63,24 @@ use {Framing as SF, RequestMethod as RM, SecureBodyConfig as SC, SecureBodyError
 type R<T> = Result<T, SE>;
 macro_rules! delegate_inner_builders { ($($fn:ident($ty:ty) : $doc:literal;)*) => { $(#[doc = $doc] #[inline(always)] pub const fn $fn(mut self, v: $ty) -> Self { (self.inner = self.inner.$fn(v), self).1 })* }; }
 pub(crate) use delegate_inner_builders;
+macro_rules! impl_newtype_deref {
+    ($ty:ty => $target:ty) => {
+        impl core::ops::Deref for $ty {
+            type Target = $target;
+            #[inline(always)]
+            fn deref(&self) -> &Self::Target {
+                &self.0
+            }
+        }
+        impl core::ops::DerefMut for $ty {
+            #[inline(always)]
+            fn deref_mut(&mut self) -> &mut Self::Target {
+                &mut self.0
+            }
+        }
+    };
+}
+pub(crate) use impl_newtype_deref;
 marbhttp_body::define_body_error!(#[doc = "Errors returned by secure HTTP body decoders and trailer validators."] SecureBodyError { Incomplete => "incomplete HTTP body", BodyTooLarge => "body exceeds configured maximum size", MalformedChunkSize => "malformed chunk size", ChunkSizeOverflow => "chunk size overflow", MalformedChunkExtension => "malformed chunk extension", MissingChunkTerminator => "missing chunk terminator", MalformedTrailer => "malformed trailer", TrailerFramingHeader => "forbidden framing header in trailer", TrailerUnderscore => "underscore not allowed in trailer name", TrailerMalformedName => "malformed trailer header name", TrailerMalformedValue => "malformed trailer header value", TrailerNotAllowed => "trailer header not permitted by allowlist", FramingConflict => "conflicting HTTP body framing headers", MalformedContentLength => "malformed Content-Length header", OverheadTooLarge => "chunked framing overhead exceeds limit", ExpectationFailed => "unsupported HTTP Expect header (417 Expectation Failed)" });
 marbhttp_body::define_config_builders!(#[doc = "Secure-by-default body decoding limits."] SecureBodyConfig {
     max_body: u64 = 16 * 1024 * 1024 => with_max_body : "Maximum decoded body size in bytes (default: 16 MiB).",

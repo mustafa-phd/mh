@@ -784,14 +784,11 @@ mod alloc_zstd_tests {
         let oversized_blk = wrap_blocks(0x20, &[10], &[(2, &[0u8; 12])], None);
         assert_eq!(codec_all(ZstdDecoder::new(), &oversized_blk), Err(CodecError::InvalidData));
 
-        // 4-stream Huffman edge lengths (6, 7, 9, 13, 15, 32) + reuse across reset().
-        let mut reusable = ZstdDecoder::new();
-        for &n in &[6usize, 7, 9, 13, 15, 32] {
-            let plain: Vec<u8> = (0..n).map(|i| (i & 3) as u8).collect();
-            let q = n.div_ceil(4);
+        fn pack_4stream_2bit(plain: &[u8]) -> Vec<u8> {
+            let q = plain.len().div_ceil(4);
             let streams: Vec<Vec<u8>> = (0..4)
                 .map(|s| {
-                    let (start, end) = ((s * q).min(n), if s == 3 { n } else { ((s + 1) * q).min(n) });
+                    let (start, end) = ((s * q).min(plain.len()), if s == 3 { plain.len() } else { ((s + 1) * q).min(plain.len()) });
                     let mut bw = RevBitWriter::new();
                     for &b in &plain[start..end] {
                         bw.push_bits(u32::from(b), 2);
@@ -799,36 +796,29 @@ mod alloc_zstd_tests {
                     bw.finish()
                 })
                 .collect();
-            let huff = [&[130u8, 0x22, 0x20][..], &pack_4streams(&streams)].concat();
+            pack_4streams(&streams)
+        }
+
+        // 4-stream Huffman edge lengths (6, 7, 9, 13, 15, 32) + reuse across reset().
+        let mut reusable = ZstdDecoder::new();
+        for &n in &[6usize, 7, 9, 13, 15, 32] {
+            let plain: Vec<u8> = (0..n).map(|i| (i & 3) as u8).collect();
+            let huff = [&[130u8, 0x22, 0x20][..], &pack_4stream_2bit(&plain)].concat();
             let cblk = lit_comp_block(2, 1, n, &huff);
             let frame = wrap_blocks(0x04, &[0x00], &[(2, &cblk)], Some(&plain));
             reusable.reset();
             assert_eq!(run_codec_chunked(&mut reusable, &frame, 7, 5).unwrap(), plain);
         }
 
-        // Multi-block 4-stream Huffman (Compressed + Treeless) verified both contiguously (zero-copy direct output)
-        // and chunked (partial input/output suspension + literals_buf reuse without per-block zero-fill).
+        // Multi-block 4-stream Huffman (Compressed + Treeless) verified both contiguously and chunked.
         let blk_plain: Vec<u8> = (0..1024usize).map(|i| ((i * 7 + (i >> 3)) & 3) as u8).collect();
-        let q = blk_plain.len().div_ceil(4);
-        let streams: Vec<Vec<u8>> = (0..4)
-            .map(|s| {
-                let mut bw = RevBitWriter::new();
-                for &b in &blk_plain[s * q..(s + 1) * q] {
-                    bw.push_bits(u32::from(b), 2);
-                }
-                bw.finish()
-            })
-            .collect();
-        let packed = pack_4streams(&streams);
+        let packed = pack_4stream_2bit(&blk_plain);
         let huff1 = [&[130u8, 0x22, 0x20][..], &packed].concat();
-        let lhdr1: u32 = 2 | (2 << 2) | ((blk_plain.len() as u32) << 4) | ((huff1.len() as u32) << 18);
-        let mut cblk1 = lhdr1.to_le_bytes().to_vec();
-        cblk1.extend_from_slice(&huff1);
-        cblk1.push(0);
-        let lhdr2: u32 = 3 | (2 << 2) | ((blk_plain.len() as u32) << 4) | ((packed.len() as u32) << 18);
-        let mut cblk2 = lhdr2.to_le_bytes().to_vec();
-        cblk2.extend_from_slice(&packed);
-        cblk2.push(0);
+        let mk_blk4 = |lit_type: u32, payload: &[u8]| {
+            let lhdr: u32 = lit_type | (2 << 2) | ((blk_plain.len() as u32) << 4) | ((payload.len() as u32) << 18);
+            [lhdr.to_le_bytes().as_slice(), payload, &[0]].concat()
+        };
+        let (cblk1, cblk2) = (mk_blk4(2, &huff1), mk_blk4(3, &packed));
         let expected = [blk_plain.as_slice(), blk_plain.as_slice()].concat();
         let multi_frame = wrap_blocks(0x04, &[0x00], &[(2, &cblk1), (2, &cblk2)], Some(&expected));
         assert_eq!(codec_all(ZstdDecoder::new(), &multi_frame).unwrap(), expected);

@@ -80,12 +80,7 @@ impl SecureMultipartConfig {
         with_max_boundary_len(usize) : "Configures the maximum accepted boundary byte length, clamped to RFC 2046 limit 70.";
     );
 }
-impl Default for SecureMultipartConfig {
-    #[inline(always)]
-    fn default() -> Self {
-        Self::new()
-    }
-}
+marbhttp_header_secure::impl_default!(SecureMultipartConfig => Self::new());
 #[inline(always)]
 fn check_part_policy(name: &[u8], has_us: bool, ctl_ok: bool, strict_us: bool, max_name: usize) -> Result<(), MultipartError> {
     bail_if!(name.len() > max_name || !ctl_ok || (has_us && (strict_us || crate::matches_obfuscated(name, crate::OBF_FRAMING))), MultipartError::ForbiddenHeader);
@@ -129,12 +124,7 @@ impl SecureMultipartEncodePolicy {
         Self { config, boundary_valid, total_header_bytes: 0, cur_part_body: 0, total_body_bytes: 0 }
     }
 }
-impl Default for SecureMultipartEncodePolicy {
-    #[inline(always)]
-    fn default() -> Self {
-        Self::new(SecureMultipartConfig::new(), true)
-    }
-}
+marbhttp_header_secure::impl_default!(SecureMultipartEncodePolicy => Self::new(SecureMultipartConfig::new(), true));
 impl MultipartEncodePolicy for SecureMultipartEncodePolicy {
     const CHARGE_SYNTHETIC_HEADERS: bool = true;
     type PartBudget = [usize; 3];
@@ -284,19 +274,7 @@ impl SecureMultipartEncoder {
         MultipartWriter::from_encoder(writer, self)
     }
 }
-impl core::ops::Deref for SecureMultipartEncoder {
-    type Target = MultipartEncoder<SecureMultipartEncodePolicy>;
-    #[inline(always)]
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-impl core::ops::DerefMut for SecureMultipartEncoder {
-    #[inline(always)]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
+crate::impl_newtype_deref!(SecureMultipartEncoder => MultipartEncoder<SecureMultipartEncodePolicy>);
 impl MultipartStreamEncoder for SecureMultipartEncoder {
     #[inline(always)]
     fn boundary(&self) -> &[u8] {
