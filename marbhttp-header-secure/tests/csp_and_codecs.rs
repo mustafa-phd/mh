@@ -143,7 +143,9 @@ fn altsvc_rfc7838_parse_encode_and_typed_header() {
     let entries = [AltSvcEntry::new(b"h3", None, 443).with_max_age(86_400).with_persist(true), AltSvcEntry::new(b"h2", Some(b"cdn.example.com"), 8443)];
     let wire = enc_with(128, |s| encode_entries(&entries, s));
     assert_eq!(wire, b"h3=\":443\"; ma=86400; persist=1, h2=\"cdn.example.com:8443\"");
-    assert!(AltSvc::parse(&wire).is_ok());
+    let reparsed = AltSvc::parse(&wire).unwrap();
+    assert_eq!(reparsed.as_bytes(), wire.as_slice());
+    assert_eq!(reparsed.iter().count(), 2);
 
     let mut tiny = [0u8; 6];
     let mut tsink = SliceSink::new(&mut tiny);
@@ -278,4 +280,114 @@ fn csp_altsvc_digest_trace_context_header_map_integration() {
     );
     let combined_ts = map.typed_get_combined::<Tracestate>().unwrap().unwrap();
     assert_eq!((combined_ts.get(b"rojo"), combined_ts.get(b"congo")), (Some(b"1".as_slice()), Some(b"2".as_slice())));
+}
+
+#[test]
+fn codec_correctness_regressions_and_origin_api_harmony() {
+    use core::error::Error;
+    use marbhttp_header_secure::origin::{encode_payload_into, payload_len, OriginEncodeError};
+
+    // 1. WantDigestIter RFC 9651 leading-zero and -0 weight decoding.
+    let wcd = WantContentDigest::parse(b"sha-256=05, sha-512=010, blake2b=-0, md5=-00, sha-1=0000;foo=1").unwrap();
+    let prefs: Vec<_> = wcd.iter().collect();
+    assert_eq!(
+        prefs,
+        vec![
+            DigestPreference { algorithm: b"sha-256", weight: 5 },
+            DigestPreference { algorithm: b"sha-512", weight: 10 },
+            DigestPreference { algorithm: b"blake2b", weight: 0 },
+            DigestPreference { algorithm: b"md5", weight: 0 },
+            DigestPreference { algorithm: b"sha-1", weight: 0 },
+        ]
+    );
+    assert_eq!((wcd.get(b"sha-256"), wcd.get(b"sha-512"), wcd.get(b"blake2b"), wcd.get(b"md5"), wcd.get(b"sha-1")), (Some(5), Some(10), Some(0), Some(0), Some(0)));
+    let wrd = WantReprDigest::parse(b"sha-256=007, sha-512=-0").unwrap();
+    assert_eq!((wrd.get(b"sha-256"), wrd.get(b"sha-512")), (Some(7), Some(0)));
+
+    // 2. Tracestate::append_header rollback must clear stale entries for PartialEq/Eq/Hash.
+    let clean = Tracestate::parse(b"rojo=1").unwrap();
+    let mut rolled_back = Tracestate::parse(b"rojo=1").unwrap();
+    assert_eq!(rolled_back.append_header(b"congo=2, vendor=3, rojo=dup"), Err(TraceContextError::DuplicateKey));
+    assert_eq!(rolled_back, clean);
+    #[cfg(feature = "std")]
+    {
+        use core::hash::{Hash, Hasher};
+        let hash_of = |ts: &Tracestate<'_>| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            ts.hash(&mut h);
+            h.finish()
+        };
+        assert_eq!(hash_of(&rolled_back), hash_of(&clean));
+    }
+
+    // 3. Traceparent::parse rejects trailing '-' and CTL bytes on future versions (version > 0x00).
+    for (bad, err) in [
+        (b"01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-".as_slice(), TraceContextError::InvalidLength),
+        (b"01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra-", TraceContextError::InvalidLength),
+        (b"01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-ext\x00ra", TraceContextError::InvalidValue),
+        (b"01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-ext\r\nX: 1", TraceContextError::InvalidValue),
+        (b"01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-ext\x7fra", TraceContextError::InvalidValue),
+        (b"01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-ext\tra", TraceContextError::InvalidValue),
+    ] {
+        assert_eq!(Traceparent::parse(bad), Err(err));
+    }
+
+    // 4. AltSvcEntry::encode rejects hosts containing ':port' or trailing ':'.
+    let mut buf = [0u8; 128];
+    for bad_host in [b"example.com:8443".as_slice(), b"example.com:", b"[::1]:8443", b"[::1]:", b"127.0.0.1:443"] {
+        let mut sink = SliceSink::new(&mut buf);
+        assert_eq!(AltSvcEntry::new(b"h3", Some(bad_host), 443).encode(&mut sink), Err(AltSvcError::InvalidAuthority));
+        assert_eq!(sink.len(), 0);
+    }
+    for ok_host in [b"cdn.example.com".as_slice(), b"[::1]", b"127.0.0.1"] {
+        let mut sink = SliceSink::new(&mut buf);
+        let n = AltSvcEntry::new(b"h3", Some(ok_host), 443).encode(&mut sink).unwrap();
+        let parsed = AltSvc::parse(&sink.as_slice()[..n]).unwrap();
+        let entry = parsed.iter().next().unwrap();
+        assert_eq!((entry.host, entry.port), (Some(ok_host), 443));
+    }
+
+    // 5. CspBuilder::next_policy builds multi-policy CSP and rejects empty policy transitions.
+    let mut csp_buf = [0u8; 128];
+    let mut csp_sink = SliceSink::new(&mut csp_buf);
+    {
+        let mut b = CspBuilder::new(&mut csp_sink);
+        assert_eq!(b.next_policy().unwrap_err(), CspError::Empty);
+        b.directive(CspDirective::DefaultSrc, &[CspKeyword::Self_.into()]).unwrap();
+        b.next_policy().unwrap();
+        b.directive(CspDirective::ObjectSrc, &[CspKeyword::None.into()]).unwrap();
+        let n = b.finish().unwrap();
+        assert_eq!(n, b"default-src 'self', object-src 'none'".len());
+    }
+    assert_eq!(csp_sink.as_slice(), b"default-src 'self', object-src 'none'");
+    let multi_csp = ContentSecurityPolicy::parse(csp_sink.as_slice()).unwrap();
+    assert_eq!(multi_csp.policies().count(), 2);
+
+    // 6. origin::OriginEncodeError Display/Error/Hash & generic encode_payload_into u16 length check.
+    let mut out = [0u8; 64];
+    let mut osink = SliceSink::new(&mut out);
+    let origins: &[&[u8]] = &[b"https://a.example", b"https://b.example"];
+    let expected_len = payload_len(origins).unwrap();
+    assert_eq!(encode_payload_into(origins, &mut osink), Ok(expected_len));
+    assert_eq!(&osink.as_slice()[..2], &17u16.to_be_bytes());
+    assert_eq!(&osink.as_slice()[2..19], b"https://a.example");
+
+    let oversized = vec![b'a'; usize::from(u16::MAX) + 1];
+    let mut rollback_sink = SliceSink::new(&mut out);
+    rollback_sink.try_extend_from_slice(b"keep").unwrap();
+    assert_eq!(encode_payload_into(&[b"https://ok.example".as_slice(), oversized.as_slice()], &mut rollback_sink), Err(OriginEncodeError::OriginTooLong));
+    assert_eq!(rollback_sink.as_slice(), b"keep");
+
+    for err in [OriginEncodeError::OriginTooLong, OriginEncodeError::PayloadOverflow, OriginEncodeError::SinkOverflow] {
+        assert!(!format!("{err}").is_empty());
+        assert!(err.source().is_none());
+    }
+    #[cfg(feature = "std")]
+    {
+        let mut set = std::collections::HashSet::new();
+        set.insert(OriginEncodeError::OriginTooLong);
+        set.insert(OriginEncodeError::PayloadOverflow);
+        set.insert(OriginEncodeError::SinkOverflow);
+        assert_eq!(set.len(), 3);
+    }
 }

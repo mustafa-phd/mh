@@ -93,7 +93,8 @@ impl Traceparent {
         if version == 0x00 {
             ensure!(s.len() == 55, TraceContextError::InvalidLength);
         } else if s.len() > 55 {
-            ensure!(s[55] == b'-', TraceContextError::InvalidLength);
+            ensure!(s[55] == b'-' && s.len() > 56 && s[s.len() - 1] != b'-', TraceContextError::InvalidLength);
+            ensure!(s[56..].iter().all(|&b| b >= 0x20 && b != 0x7f), TraceContextError::InvalidValue);
         }
 
         // Branchless combined SWAR lowercase-hex validation across all 6 words, then unchecked nibble decoding.
@@ -239,6 +240,7 @@ impl<'a> Tracestate<'a> {
         let saved_len = self.len;
         let res = self.append_header_inner(input);
         if res.is_err() {
+            self.entries[saved_len as usize..self.len as usize].fill((b"", b""));
             self.len = saved_len;
         }
         res

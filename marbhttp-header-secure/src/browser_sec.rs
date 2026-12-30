@@ -66,7 +66,7 @@ macro_rules! def_browser_sec_header {
             }
         }};
         ($(#[$m:meta])* pub enum $ty:ident ($hdr_name:literal, $ci:tt) { $($var:ident => ($wire:literal, $doc:literal)),+ $(,)? }) => {
-            $(#[$m])* #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum $ty { $(#[doc = $doc] $var,)+ }
+            $(#[$m])* #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum $ty { $(#[doc = $doc] $var,)+ }
             impl $ty {
                 #[doc = "Parses a header value slice into `Self`."] #[inline] pub fn parse(input: &[u8]) -> Result<Self, BrowserSecError> {
                     let s = trim_ows(input); ensure!(!s.is_empty(), BrowserSecError::Empty);
@@ -539,6 +539,19 @@ impl<'a, const N: usize> PermissionsPolicyBuilder<'a, N> {
 /// `Origin-Agent-Cluster: ?1`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`,
 /// `X-Frame-Options: sameorigin`, `X-DNS-Prefetch-Control: off`, `X-Permitted-Cross-Domain-Policies: none`),
 /// with optional `Cross-Origin-Embedder-Policy`, `Permissions-Policy`, and `Clear-Site-Data`.
+///
+/// ```
+/// use marbhttp_header_secure::browser_sec::{HardenedResponseHeaders, XFrameOptions};
+/// use marbhttp_header_secure::SliceSink;
+///
+/// let preset = HardenedResponseHeaders::helmet_defaults().with_x_frame_options(Some(XFrameOptions::Deny));
+/// let mut buf = [0u8; 512];
+/// let mut sink = SliceSink::new(&mut buf);
+/// let n = preset.write_http1_headers(&mut sink).unwrap();
+/// let wire = core::str::from_utf8(&sink.as_slice()[..n]).unwrap();
+/// assert!(wire.contains("x-content-type-options: nosniff\r\n"));
+/// assert!(wire.contains("x-frame-options: deny\r\n"));
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HardenedResponseHeaders<'a> {
     /// `Cross-Origin-Opener-Policy` header value.
@@ -737,6 +750,7 @@ impl<'a> HardenedResponseHeaders<'a> {
     }
 }
 #[doc = "Result of evaluating W3C Fetch Metadata CSRF / Resource Isolation Policy."]
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FetchMetadataDecision {
     #[doc = "Request is permitted under the Resource Isolation Policy."]

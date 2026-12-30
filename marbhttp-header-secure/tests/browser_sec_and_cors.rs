@@ -3,7 +3,7 @@ use marbhttp_header_secure::{
         evaluate_fetch_metadata, BrowserSecError, CrossOriginEmbedderPolicy, CrossOriginOpenerPolicy, CrossOriginResourcePolicy, FetchMetadataDecision, ReferrerPolicy, SecFetchDest, SecFetchMode, SecFetchSite,
         SecFetchUser, XContentTypeOptions, XFrameOptions,
     },
-    cors::{AccessControlAllowOrigin, CorsAllowedOrigins, CorsMethod, CorsMethodMask, CorsPolicy, CorsRejectReason},
+    cors::{parse_origin, AccessControlAllowOrigin, CorsAllowedOrigins, CorsMethod, CorsMethodMask, CorsPolicy, CorsRejectReason},
     decode_combined, ByteSink, ExtensiblePriority, Header, HeaderIndex, KnownHeader, SliceSink, Span, TypedHeader,
 };
 
@@ -180,10 +180,13 @@ fn cors_policy_edge_cases_error_variants_and_preindexed_tables() {
 
     for p in [&pol, &pol_seeded] {
         for ok_o in [b"https://tenant000.example.com".as_slice(), b"HTTPS://TENANT064.EXAMPLE.COM", b"https://tenant127.example.com"] {
-            assert!(p.evaluate_actual(Some(ok_o)).is_ok());
+            assert_eq!(p.evaluate_actual(Some(ok_o)).unwrap().allow_origin, AccessControlAllowOrigin::Origin(parse_origin(ok_o).unwrap()));
         }
         assert_eq!(p.evaluate_actual(Some(b"https://tenant128.example.com")), Err(CorsRejectReason::OriginNotAllowed));
-        assert!(p.evaluate_preflight(Some(b"https://tenant127.example.com"), Some(b"POST"), Some(b"x-tenant-hdr-00, X-Tenant-Hdr-71")).is_ok());
+        assert_eq!(
+            p.evaluate_preflight(Some(b"https://tenant127.example.com"), Some(b"POST"), Some(b"x-tenant-hdr-00, X-Tenant-Hdr-71")).unwrap().allow_origin,
+            AccessControlAllowOrigin::Origin(parse_origin(b"https://tenant127.example.com").unwrap())
+        );
         assert_eq!(p.evaluate_preflight(Some(b"https://tenant127.example.com"), Some(b"POST"), Some(b"x-tenant-hdr-99")), Err(CorsRejectReason::HeaderNotAllowed));
     }
 
@@ -191,7 +194,10 @@ fn cors_policy_edge_cases_error_variants_and_preindexed_tables() {
     let many_hdrs: Vec<String> = (0..104).map(|i| format!("X-Many-{i:03}")).collect();
     let many_refs: Vec<&[u8]> = many_hdrs.iter().map(String::as_bytes).collect();
     let pol_many = CorsPolicy::new(CorsAllowedOrigins::Exact(b"https://app.example.com")).with_methods(methods).with_headers(&many_refs);
-    assert!(pol_many.evaluate_preflight(Some(b"https://app.example.com"), Some(b"POST"), Some(b"x-many-000, x-many-103")).is_ok());
+    assert_eq!(
+        pol_many.evaluate_preflight(Some(b"https://app.example.com"), Some(b"POST"), Some(b"x-many-000, x-many-103")).unwrap().allow_origin,
+        AccessControlAllowOrigin::Origin(parse_origin(b"https://app.example.com").unwrap())
+    );
     assert_eq!(pol_many.evaluate_preflight(Some(b"https://app.example.com"), Some(b"POST"), Some(b"x-many-104")), Err(CorsRejectReason::HeaderNotAllowed));
 }
 
@@ -416,7 +422,9 @@ fn cors_policy_randomized_seeds_and_deterministic_with_seed() {
     for (pol, comp) in [(&p1, &c1), (&p2, &c2)] {
         for &ok in &origins {
             let (act, pre) = (pol.evaluate_actual(Some(ok)), pol.evaluate_preflight(Some(ok), Some(b"PUT"), Some(b"content-type, x-tenant-id, X-CUSTOM-AUTH")));
-            assert!(act.is_ok() && pre.is_ok());
+            let expected_origin = AccessControlAllowOrigin::Origin(parse_origin(ok).unwrap());
+            assert_eq!(act.as_ref().unwrap().allow_origin, expected_origin);
+            assert_eq!(pre.as_ref().unwrap().allow_origin, expected_origin);
             assert_eq!((act, pre), (comp.evaluate_actual(Some(ok)), comp.evaluate_preflight(Some(ok), Some(b"PUT"), Some(b"content-type, x-tenant-id, X-CUSTOM-AUTH"))));
         }
         assert_eq!((pol.evaluate_actual(Some(b"https://omega.example.com")), comp.evaluate_actual(Some(b"https://omega.example.com"))), (Err(CorsRejectReason::OriginNotAllowed), Err(CorsRejectReason::OriginNotAllowed)));
@@ -443,7 +451,10 @@ fn cors_policy_randomized_seeds_and_deterministic_with_seed() {
     const CONST_POLICY: CorsPolicy<'static> = CorsPolicy::new_with_seed(CorsAllowedOrigins::List(CONST_ORIGINS), 0x4242_4242).with_methods(CorsMethodMask::ALL_STANDARD).with_headers(CONST_HEADERS);
     const CONST_COMPILED: CompiledCorsPolicy<'static> = CONST_POLICY.compile_const();
     assert_eq!(CONST_POLICY._seeds(), CorsPolicy::new_with_seed(CorsAllowedOrigins::List(CONST_ORIGINS), 0x4242_4242).with_headers(CONST_HEADERS)._seeds());
-    assert!(CONST_COMPILED.evaluate_preflight(Some(b"HTTPS://C5.EXAMPLE"), Some(b"PATCH"), Some(b"x-const-a, X-CONST-B")).is_ok());
+    assert_eq!(
+        CONST_COMPILED.evaluate_preflight(Some(b"HTTPS://C5.EXAMPLE"), Some(b"PATCH"), Some(b"x-const-a, X-CONST-B")).unwrap().allow_origin,
+        AccessControlAllowOrigin::Origin(parse_origin(b"HTTPS://C5.EXAMPLE").unwrap())
+    );
     assert_eq!(CONST_COMPILED.evaluate_preflight(Some(b"https://c5.example"), Some(b"PATCH"), Some(b"X-Const-C")), Err(CorsRejectReason::HeaderNotAllowed));
 }
 
@@ -467,13 +478,13 @@ fn cors_policy_randomized_large_lists_bloom_and_probe_ci_table_accuracy() {
             let ok_origin = origins_slices[idx];
             assert_eq!(p1.evaluate_actual(Some(ok_origin)), c1.evaluate_actual(Some(ok_origin)));
             assert_eq!(p2.evaluate_actual(Some(ok_origin)), c2.evaluate_actual(Some(ok_origin)));
-            assert!(c1.evaluate_actual(Some(ok_origin)).is_ok());
+            assert_eq!(c1.evaluate_actual(Some(ok_origin)).unwrap().allow_origin, AccessControlAllowOrigin::Origin(parse_origin(ok_origin).unwrap()));
         }
         assert_eq!(p1.evaluate_actual(Some(b"https://svc-999.example.com")), Err(CorsRejectReason::OriginNotAllowed));
         assert_eq!(c1.evaluate_actual(Some(b"https://svc-999.example.com")), Err(CorsRejectReason::OriginNotAllowed));
 
         let ok_hdr_pair = format!("x-svc-hdr-000, X-SVC-HDR-{:03}", h_count - 1);
-        assert!(p1.evaluate_preflight(Some(origins_slices[0]), Some(b"POST"), Some(ok_hdr_pair.as_bytes())).is_ok());
+        assert_eq!(p1.evaluate_preflight(Some(origins_slices[0]), Some(b"POST"), Some(ok_hdr_pair.as_bytes())).unwrap().allow_origin, AccessControlAllowOrigin::Origin(parse_origin(origins_slices[0]).unwrap()));
         assert_eq!(p1.evaluate_preflight(Some(origins_slices[0]), Some(b"POST"), Some(ok_hdr_pair.as_bytes())), c1.evaluate_preflight(Some(origins_slices[0]), Some(b"POST"), Some(ok_hdr_pair.as_bytes())));
         assert_eq!(p1.evaluate_preflight(Some(origins_slices[0]), Some(b"POST"), Some(b"X-Svc-Hdr-999")), Err(CorsRejectReason::HeaderNotAllowed));
         assert_eq!(c1.evaluate_preflight(Some(origins_slices[0]), Some(b"POST"), Some(b"X-Svc-Hdr-999")), Err(CorsRejectReason::HeaderNotAllowed));
@@ -502,7 +513,7 @@ fn cors_compiled_dynamic_hash_table_large_origins_and_headers() {
 
             let upper = String::from_utf8_lossy(exact).to_ascii_uppercase();
             assert_eq!(policy.evaluate_actual(Some(upper.as_bytes())), compiled.evaluate_actual(Some(upper.as_bytes())));
-            assert!(compiled.evaluate_actual(Some(upper.as_bytes())).is_ok());
+            assert_eq!(compiled.evaluate_actual(Some(upper.as_bytes())).unwrap().allow_origin, AccessControlAllowOrigin::Origin(parse_origin(upper.as_bytes()).unwrap()));
         }
 
         // Verify misses, opaque null origin, and invalid origin rejection.
@@ -521,8 +532,8 @@ fn cors_compiled_dynamic_hash_table_large_origins_and_headers() {
         dup_origins.push(origins_slices[i % 100]);
     }
     let dup_compiled = CorsPolicy::new(CorsAllowedOrigins::List(&dup_origins)).compile();
-    assert!(dup_compiled.evaluate_actual(Some(origins_slices[0])).is_ok());
-    assert!(dup_compiled.evaluate_actual(Some(origins_slices[99])).is_ok());
+    assert_eq!(dup_compiled.evaluate_actual(Some(origins_slices[0])).unwrap().allow_origin, AccessControlAllowOrigin::Origin(parse_origin(origins_slices[0]).unwrap()));
+    assert_eq!(dup_compiled.evaluate_actual(Some(origins_slices[99])).unwrap().allow_origin, AccessControlAllowOrigin::Origin(parse_origin(origins_slices[99]).unwrap()));
     assert_eq!(dup_compiled.evaluate_actual(Some(origins_slices[100])), Err(CorsRejectReason::OriginNotAllowed));
     assert_eq!(dup_compiled.evaluate_actual(Some(b"null")), Err(CorsRejectReason::OriginNotAllowed));
 
@@ -542,9 +553,10 @@ fn cors_compiled_dynamic_hash_table_large_origins_and_headers() {
         for idx in [0, 1, count / 2, count - 1] {
             let lower = format!("content-type, x-custom-header-{idx:03}");
             let upper = format!("AUTHORIZATION, X-CUSTOM-HEADER-{idx:03}");
+            let exp_255 = AccessControlAllowOrigin::Origin(parse_origin(origins_slices[255]).unwrap());
             assert_eq!(policy.evaluate_preflight(Some(origins_slices[255]), Some(b"PUT"), Some(lower.as_bytes())), compiled.evaluate_preflight(Some(origins_slices[255]), Some(b"PUT"), Some(lower.as_bytes())));
-            assert!(compiled.evaluate_preflight(Some(origins_slices[255]), Some(b"PUT"), Some(lower.as_bytes())).is_ok());
-            assert!(compiled.evaluate_preflight(Some(origins_slices[255]), Some(b"PUT"), Some(upper.as_bytes())).is_ok());
+            assert_eq!(compiled.evaluate_preflight(Some(origins_slices[255]), Some(b"PUT"), Some(lower.as_bytes())).unwrap().allow_origin, exp_255);
+            assert_eq!(compiled.evaluate_preflight(Some(origins_slices[255]), Some(b"PUT"), Some(upper.as_bytes())).unwrap().allow_origin, exp_255);
         }
 
         for bad in [b"x-custom-header-999".as_slice(), b"X-Custom-Header-256", b"X-Unknown-Header"] {
@@ -558,7 +570,10 @@ fn cors_compiled_dynamic_hash_table_large_origins_and_headers() {
     wide_hdrs.push(b"X-Tail-Custom-One");
     wide_hdrs.push(b"X-Tail-Custom-Two");
     let wide_compiled = CorsPolicy::new(CorsAllowedOrigins::Exact(b"https://app.example.com")).with_methods(CorsMethodMask::ALL_STANDARD).with_headers(&wide_hdrs).compile();
-    assert!(wide_compiled.evaluate_preflight(Some(b"https://app.example.com"), Some(b"POST"), Some(b"content-type, x-tail-custom-one, X-TAIL-CUSTOM-TWO")).is_ok());
+    assert_eq!(
+        wide_compiled.evaluate_preflight(Some(b"https://app.example.com"), Some(b"POST"), Some(b"content-type, x-tail-custom-one, X-TAIL-CUSTOM-TWO")).unwrap().allow_origin,
+        AccessControlAllowOrigin::Origin(parse_origin(b"https://app.example.com").unwrap())
+    );
     assert_eq!(wide_compiled.evaluate_preflight(Some(b"https://app.example.com"), Some(b"POST"), Some(b"X-Tail-Missing")), Err(CorsRejectReason::HeaderNotAllowed));
 }
 
@@ -850,9 +865,15 @@ fn hardened_response_headers_header_map_and_response_head() {
     assert_eq!(map.typed_try_get::<PermissionsPolicy<'_>>().unwrap(), Some(pp));
     assert_eq!(map.typed_try_get::<ClearSiteData>().unwrap(), Some(ClearSiteData::ALL));
 
-    // ResponseHead convenience builder wrapper.
+    // ResponseHead convenience builder wrapper and in-place apply_hardened_headers.
     let resp = ResponseHead::new(200).unwrap().hardened_headers(&HardenedResponseHeaders::helmet_defaults()).unwrap();
     assert_eq!(resp.typed_try_get::<OriginAgentCluster>().unwrap(), Some(OriginAgentCluster::Enabled));
     assert_eq!(resp.typed_try_get::<XDnsPrefetchControl>().unwrap(), Some(XDnsPrefetchControl::Off));
     assert_eq!(resp.typed_try_get::<XPermittedCrossDomainPolicies>().unwrap(), Some(XPermittedCrossDomainPolicies::None));
+
+    let mut resp_in_place = ResponseHead::new(200).unwrap();
+    resp_in_place.apply_hardened_headers(&preset).unwrap();
+    assert_eq!(resp_in_place.typed_try_get::<CrossOriginOpenerPolicy>().unwrap(), Some(CrossOriginOpenerPolicy::SameOrigin));
+    assert_eq!(resp_in_place.typed_try_get::<PermissionsPolicy<'_>>().unwrap(), Some(pp));
+    assert_eq!(resp_in_place.typed_try_get::<ClearSiteData>().unwrap(), Some(ClearSiteData::ALL));
 }

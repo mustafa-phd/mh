@@ -116,10 +116,14 @@ its spans to it.)
   `is_expired_at`), RFC 6265 domain/path matching (`domain_matches`,
   `path_matches`, `default_path`, `SetCookie::matches_domain`,
   `matches_request_host`, `matches_path`), fluent `const fn` builders
-  (`SetCookie::with_*`, `SetCookie::removal`), and encoders (`Cookie`,
+  (`SetCookie::with_*`, `SetCookie::removal`), encoders (`Cookie`,
   `CookieIter`, `encode_cookies`, `SetCookie`, `SetCookie::parse`,
   `SetCookie::parse_strict`, `SameSite`, `parse_set_cookie`,
-  `parse_set_cookie_strict`, `CookieError`).
+  `parse_set_cookie_strict`, `CookieError`), and the stateful alloc-backed
+  RFC 6265 / 6265bis client **`CookieJar`** (`CookieJar`, `CookieJarLimits`,
+  `StoredCookieRef`, `store_raw`, `store_set_cookie_with_psl`, `matching_cookies`,
+  `write_cookie_header`, `write_cookie_header_for_api`, `purge_expired`,
+  `clear_session_cookies`, with O(1) global oldest-entry eviction and DoS limits).
 - **`uri`**: Zero-copy, allocation-free RFC 9112 §3.2 request-target and
   RFC 3986 authority parser, `UriBuilder`, query iterator and injection-safe
   query encoders (`QueryIter`, `QueryEncoder`, `encode_query_component`,
@@ -139,12 +143,37 @@ its spans to it.)
   parsers and `ByteSink` encoders (`Upgrade`, `UpgradeProtocol`, `UpgradeIter`,
   `SecWebSocketKey`, `SecWebSocketAccept`, `SecWebSocketVersion`,
   `SecWebSocketProtocol`, `SecWebSocketExtensions`, `WebSocketError`).
-- **`browser_sec`**: Zero-copy, allocation-free browser security header codecs
-  and W3C Fetch Metadata CSRF evaluator (`SecFetchSite`, `SecFetchMode`,
-  `SecFetchDest`, `SecFetchUser`, `CrossOriginOpenerPolicy`,
-  `CrossOriginEmbedderPolicy`, `CrossOriginResourcePolicy`,
-  `XContentTypeOptions`, `XFrameOptions`, `ReferrerPolicy`,
-  `evaluate_fetch_metadata`, `FetchMetadataDecision`, `BrowserSecError`).
+- **`browser_sec`**: Zero-copy, allocation-free browser security header codecs,
+  Helmet-compatible hardened response defaults (`HardenedResponseHeaders`,
+  `HardenedResponseHeaders::helmet_defaults`, `ResponseHead::apply_hardened_headers`),
+  `PermissionsPolicy` / `PermissionsPolicyBuilder`, `ClearSiteData`, and W3C Fetch
+  Metadata CSRF evaluator (`SecFetchSite`, `SecFetchMode`, `SecFetchDest`,
+  `SecFetchUser`, `CrossOriginOpenerPolicy`, `CrossOriginEmbedderPolicy`,
+  `CrossOriginResourcePolicy`, `XContentTypeOptions`, `XFrameOptions`,
+  `ReferrerPolicy`, `OriginAgentCluster`, `XDnsPrefetchControl`,
+  `XPermittedCrossDomainPolicies`, `evaluate_fetch_metadata`,
+  `FetchMetadataDecision`, `BrowserSecError`).
+- **`csp`**: Zero-copy, allocation-free W3C Content Security Policy Level 3
+  `Content-Security-Policy` and `Content-Security-Policy-Report-Only` parsers,
+  directive classifier (`CspDirective`), injection-safe streaming `CspBuilder`
+  (with nonce/hash helpers and multi-policy `next_policy`), and Helmet-compatible
+  strict baseline policy (`DEFAULT_STRICT_POLICY`, `encode_default_policy`,
+  `CspError`).
+- **`altsvc`**: Zero-copy, allocation-free RFC 7838 `Alt-Svc` header parser,
+  iterator, and `ByteSink` encoders (`AltSvc`, `AltSvcEntry`, `AltSvcIter`,
+  `encode_entries`, `AltSvcError`).
+- **`digest`**: Zero-copy, allocation-free RFC 9530 HTTP Digest header parsers
+  and `ByteSink` encoders built on `sfv` (`ContentDigest`, `ReprDigest`,
+  `WantContentDigest`, `WantReprDigest`, `DigestEntry`, `DigestPreference`,
+  `DigestIter`, `WantDigestIter`, `encode_digests`, `encode_want_digests`,
+  `DigestError`).
+- **`trace_context`**: Zero-copy, allocation-free W3C Trace Context
+  `traceparent` and `tracestate` parsers, multi-header `CombinableTypedHeader`
+  support, and `ByteSink` encoders (`Traceparent`, `Tracestate`,
+  `MAX_TRACESTATE_MEMBERS`, `TraceContextError`).
+- **`origin`**: Shared RFC 8336 (HTTP/2) and RFC 9412 (HTTP/3) `ORIGIN` frame
+  payload length validation and `ByteSink` / slice encoders (`payload_len`,
+  `write_payload_into_slice`, `encode_payload_into`, `OriginEncodeError`).
 - **`Extensions` (`alloc`/`std`, re-exported at crate root)**: lightweight
   type-erased per-request/response extension map (`Extensions::new`, `insert`,
   `get`, `get_mut`, `remove`, `clear`).
@@ -234,6 +263,7 @@ decode, or validate the body: that is `marbhttp-body-secure`.
 
 Integration suites live in `tests/suite.rs`, `tests/compact_framing_validator.rs`,
 `tests/cors_forwarded_auth.rs`, `tests/browser_sec_and_cors.rs`,
+`tests/cookie_jar.rs`, `tests/csp_and_codecs.rs`,
 `tests/header_map_and_sfv.rs`, `tests/security_and_unwind_regressions.rs`,
 `tests/shared_primitives.rs`, `tests/uri_cookie_sink.rs`, and
 `tests/competitor_parity.rs`, covering: duplicates, duplicate TE, CL+TE, TE policy,
@@ -242,6 +272,8 @@ response rules, forged version, limits, CONNECT, the Connection-header vector
 (legal tokens like keep-alive pass; only framing-header nominations are rejected),
 HSTS, `HeaderMap` / `HeaderMap::with_seed` / capacity & removal ergonomics,
 `RequestHead` / `ResponseHead` equality & typed getters, `sanitize_hop_by_hop`,
-SFV, CORS, browser security headers, `Forwarded`, auth, multi-header cookies,
-typed `HttpDate` `Expires` & RFC 6265 domain/path matching, structured query and
-RFC 8187 `Content-Disposition` builders, and URI normalization.
+SFV, CORS, browser security headers & Helmet defaults, CSP, `Alt-Svc`, RFC 9530
+Digest headers, W3C Trace Context, `ORIGIN` payload encoding, `Forwarded`, auth,
+multi-header cookies, stateful `CookieJar`, typed `HttpDate` `Expires` & RFC 6265
+domain/path matching, structured query and RFC 8187 `Content-Disposition` builders,
+and URI normalization.
