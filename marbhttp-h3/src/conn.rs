@@ -3188,20 +3188,7 @@ impl H3Connection {
             return Ok((H3Event::Settings(settings), consumed));
         }
         self.note_control_frame()?;
-        let (ft_raw, flen) = match frame {
-            H3Frame::Data { payload } => (0x00, payload.len() as u64),
-            H3Frame::Headers { encoded_field_section } => (0x01, encoded_field_section.len() as u64),
-            H3Frame::CancelPush { .. } => (0x03, consumed as u64),
-            H3Frame::Settings { payload } => (0x04, payload.len() as u64),
-            H3Frame::PushPromise { encoded_field_section, .. } => (0x05, encoded_field_section.len() as u64),
-            H3Frame::GoAway { .. } => (0x07, consumed as u64),
-            H3Frame::Origin { payload } => (0x0c, payload.len() as u64),
-            H3Frame::MaxPushId { .. } => (0x0d, consumed as u64),
-            H3Frame::PriorityUpdateRequest { priority_field_value, .. } => (0x0f0700, priority_field_value.len() as u64),
-            H3Frame::PriorityUpdatePush { priority_field_value, .. } => (0x0f0701, priority_field_value.len() as u64),
-            H3Frame::Unknown { frame_type, payload } => (frame_type, payload.len() as u64),
-        };
-        let event = match frame {
+        let (event, ft_raw, flen) = match frame {
             H3Frame::Settings { .. } | H3Frame::Data { .. } | H3Frame::Headers { .. } | H3Frame::PushPromise { .. } => {
                 self.record_error(H3Error::FrameUnexpected, Some(control_id));
                 return Err(H3Error::FrameUnexpected);
@@ -3209,24 +3196,24 @@ impl H3Connection {
             H3Frame::GoAway { id } => {
                 bail_if!((self.config.role == H3Role::Client && (id & 0x03) != 0) || (self.peer_goaway_id != NO_ID && id > self.peer_goaway_id), H3Error::IdError);
                 self.peer_goaway_id = id;
-                H3Event::GoAway { id }
+                (H3Event::GoAway { id }, 0x07, consumed as u64)
             }
             H3Frame::CancelPush { push_id } => {
                 self.record_cancel_push(push_id)?;
-                H3Event::CancelPush { push_id }
+                (H3Event::CancelPush { push_id }, 0x03, consumed as u64)
             }
             H3Frame::MaxPushId { push_id } => {
                 bail_if!(self.config.role == H3Role::Client, H3Error::FrameUnexpected);
                 bail_if!(self.peer_max_push_id().is_some_and(|p| push_id < p), H3Error::IdError);
                 self.ext_mut().peer_max_push_id = Some(push_id);
-                H3Event::MaxPushId { push_id }
+                (H3Event::MaxPushId { push_id }, 0x0d, consumed as u64)
             }
             H3Frame::Origin { payload } => {
                 bail_if!(self.config.role == H3Role::Server, H3Error::FrameUnexpected);
                 for entry in H3OriginIter::new(payload) {
                     entry?;
                 }
-                H3Event::Origin { payload }
+                (H3Event::Origin { payload }, 0x0c, payload.len() as u64)
             }
             H3Frame::PriorityUpdateRequest { element_id, priority_field_value } => {
                 bail_if!(self.config.role == H3Role::Client, H3Error::FrameUnexpected);
@@ -3237,7 +3224,7 @@ impl H3Connection {
                     let cap = self.metadata_cap();
                     self.streams.record_priority(element_id, prio, true, cap, self.qpack.is_stream_blocked(element_id));
                 }
-                H3Event::PriorityUpdate { is_push: false, element_id, priority_field_value }
+                (H3Event::PriorityUpdate { is_push: false, element_id, priority_field_value }, 0x0f0700, priority_field_value.len() as u64)
             }
             H3Frame::PriorityUpdatePush { element_id, priority_field_value } => {
                 bail_if!(self.config.role == H3Role::Client, H3Error::FrameUnexpected);
@@ -3248,9 +3235,9 @@ impl H3Connection {
                     let cap = self.metadata_cap();
                     self.ext_mut().push_priorities.record(element_id, prio, true, false, cap);
                 }
-                H3Event::PriorityUpdate { is_push: true, element_id, priority_field_value }
+                (H3Event::PriorityUpdate { is_push: true, element_id, priority_field_value }, 0x0f0701, priority_field_value.len() as u64)
             }
-            H3Frame::Unknown { frame_type, payload } => self.unknown_frame_event(frame_type, control_id, payload),
+            H3Frame::Unknown { frame_type, payload } => (self.unknown_frame_event(frame_type, control_id, payload), frame_type, payload.len() as u64),
         };
         self.inc_stat_1(1);
         self.emit_qlog_frame(false, control_id, ft_raw, flen);
@@ -3424,8 +3411,8 @@ impl H3Connection {
                 if plen2 <= max_p
                     && hlen2 + plen2 == rest.len()
                     && (plen2 as u64) <= self.config.max_body
-                    && let Some(h) = self.scratch.try_cached_conn_request(&data[hlen1..end1])
-                    && h.content_length.is_none_or(|cl| cl <= self.config.max_body && cl == plen2 as u64)
+                    && let Some(cl_opt) = self.scratch.try_cached_conn_request_cl(&data[hlen1..end1])
+                    && cl_opt.is_none_or(|cl| cl <= self.config.max_body && cl == plen2 as u64)
                 {
                     self.max_received_stream_id_plus1 = self.max_received_stream_id_plus1.max(stream_id + 1);
                     self.add_stat_u64(1, 2);
@@ -3433,7 +3420,7 @@ impl H3Connection {
                     self.add_stat_bytes(5, plen2);
                     self.inc_stat_1(6);
                     self.inc_stat_1(7);
-                    on_event(H3Event::RequestHeaders { stream_id, head: H3RequestHead::from(h), fin: false, level: EncryptionLevel::OneRtt }, self);
+                    on_event(H3Event::RequestHeaders { stream_id, head: H3RequestHead::from(self.scratch.cached_conn_request_head()), fin: false, level: EncryptionLevel::OneRtt }, self);
                     on_event(H3Event::Data { stream_id, data: &rest[hlen2..], fin: true }, self);
                     return true;
                 }
@@ -3651,28 +3638,23 @@ impl H3Connection {
         let is_connect_tunnel = req_method == RequestMethod::Connect && (200..300).contains(&head.status);
         bail_if!(is_connect_tunnel && head.content_length.is_some(), H3Error::HeaderSecurity(SecureError::UnexpectedBody));
         let mut st_body = RequestStreamState::new(expected_response_body_len(head.status, head.content_length, req_method), if is_connect_tunnel { u64::MAX } else { self.config.max_body }, 0, 0)?;
+        let was_wt_pending = self.ext.as_deref_mut().is_some_and(|e| e.wt_clear_flag(stream_id, WT_ST_PENDING_CLIENT));
+        let is_wt = !fin && is_connect_tunnel && was_wt_pending;
         if fin {
             st_body.finish_body()?;
-            self.emit_section_ack_cold(stream_id, ric)?;
-            self.control_frame_streak = 0;
-            self.fast_flags &= !FAST_HAS_STREAK;
-            if self.ext.as_deref_mut().is_some_and(|ext| ext.wt_clear_flag(stream_id, WT_ST_PENDING_CLIENT)) {
-                self.mark_wt_session_closed(stream_id);
-            }
+        } else if is_wt {
+            self.register_webtransport_session(stream_id)?;
+        }
+        if was_wt_pending && !is_wt {
+            self.mark_wt_session_closed(stream_id);
+        }
+        self.emit_section_ack_cold(stream_id, ric)?;
+        self.control_frame_streak = 0;
+        self.fast_flags &= !FAST_HAS_STREAK;
+        if fin {
             self.remove_stream(stream_id);
         } else {
-            let was_wt_pending = self.ext.as_deref_mut().is_some_and(|e| e.wt_clear_flag(stream_id, WT_ST_PENDING_CLIENT));
-            let is_wt = is_connect_tunnel && was_wt_pending;
-            if was_wt_pending && !is_wt {
-                self.mark_wt_session_closed(stream_id);
-            }
             let is_ext = is_wt || (is_connect_tunnel && (self.ext.as_deref_mut().is_some_and(|e| e.wt_clear_flag(stream_id, WT_ST_EXT_CONNECT_PENDING)) || self.header_scratch().has_capsule_protocol()));
-            if is_wt {
-                self.register_webtransport_session(stream_id)?;
-            }
-            self.emit_section_ack_cold(stream_id, ric)?;
-            self.control_frame_streak = 0;
-            self.fast_flags &= !FAST_HAS_STREAK;
             if is_ext {
                 self.fast_flags |= FAST_HAS_EXT_CONNECT;
             }
@@ -3810,17 +3792,17 @@ impl H3Connection {
     fn handle_request_headers<'a>(&mut self, stream_id: u64, encoded_field_section: &[u8], fin: bool, level: EncryptionLevel) -> Result<H3Event<'a>, H3Error> {
         if (self.fast_flags & (FAST_CFG_SERVER | FAST_HAS_GOAWAY | FAST_HAS_QLOG | FAST_HAS_STREAK)) == FAST_CFG_SERVER
             && level == EncryptionLevel::OneRtt
-            && let Some(h) = self.scratch.try_cached_conn_request(encoded_field_section)
+            && let Some(cl_opt) = self.scratch.try_cached_conn_request_cl(encoded_field_section)
         {
             if !fin {
-                if self.streams.try_insert_new_prechecked(stream_id, self.config.max_concurrent_streams as usize, h.content_length, self.config.max_body).is_some() {
+                if self.streams.try_insert_new_prechecked(stream_id, self.config.max_concurrent_streams as usize, cl_opt, self.config.max_body).is_some() {
                     self.note_accepted_request_fast(stream_id);
                     self.record_fast_rx_stats(6, 3, encoded_field_section.len());
-                    return Ok(H3Event::RequestHeaders { stream_id, head: H3RequestHead::from(h), fin: false, level });
+                    return Ok(H3Event::RequestHeaders { stream_id, head: H3RequestHead::from(self.scratch.cached_conn_request_head()), fin: false, level });
                 }
-            } else if let Some(res) = self.try_accept_fast_request(stream_id, h.content_length, true, encoded_field_section.len()) {
+            } else if let Some(res) = self.try_accept_fast_request(stream_id, cl_opt, true, encoded_field_section.len()) {
                 res?;
-                return Ok(H3Event::RequestHeaders { stream_id, head: H3RequestHead::from(h), fin: true, level });
+                return Ok(H3Event::RequestHeaders { stream_id, head: H3RequestHead::from(self.scratch.cached_conn_request_head()), fin: true, level });
             }
         }
         self.handle_request_headers_slow(stream_id, encoded_field_section, fin, level)

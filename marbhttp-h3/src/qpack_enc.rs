@@ -2897,11 +2897,8 @@ impl QpackEncoder {
             stage.push_byte(0x00);
             for &p in plans {
                 let val = p & PLAN_VAL_MASK;
-                if (p & PLAN_STATIC_BIT) != 0 {
-                    stage.push_prefixed_int(val, 6, 0xc0);
-                } else {
-                    stage.push_prefixed_int(ric - val - 1, 6, 0x80);
-                }
+                let (v, pfx) = if (p & PLAN_STATIC_BIT) != 0 { (val, 0xc0u8) } else { (ric - val - 1, 0x80u8) };
+                stage.push_prefixed_int(v, 6, pfx);
             }
             let wire = stage.payload_from(0);
             field_section_out.try_extend_from_slice(wire).map(|()| wire.len()).map_err(H3Error::from)
@@ -3524,54 +3521,46 @@ impl QpackEncoder {
     #[inline(never)]
     fn encode_static_only_core(&mut self, headers: HeaderSlice<'_>, field_section_out: &mut dyn ByteSink, mut spill: Option<&mut Vec<u8>>) -> Result<(usize, bool, bool), H3Error> {
         let (use_huff, start_len) = (self.use_huffman, field_section_out.len());
-        if self.lit_cache.is_none() && !self.static_enc_seen {
-            self.static_enc_seen = true;
-            let (buf, pos, _) = match Self::encode_static_uncached_loop(headers, 2, use_huff, field_section_out, None) {
-                Ok(Some(v)) => v,
-                Ok(None) => return Ok((0, false, false)),
-                Err(e) => return Self::rollback_err(field_section_out, start_len, e).map(|w| (w, false, false)),
+        let res: Result<(usize, bool, bool), H3Error> = (|| {
+            if self.lit_cache.is_none() && !self.static_enc_seen {
+                self.static_enc_seen = true;
+                let Some((buf, pos, _)) = Self::encode_static_uncached_loop(headers, 2, use_huff, field_section_out, None)? else {
+                    return Ok((0, false, false));
+                };
+                if pos > 0 {
+                    field_section_out.try_extend_from_slice(&buf[..pos])?;
+                }
+                return Ok((field_section_out.len() - start_len, false, false));
+            }
+            let seed = self.dynamic.hash_seed();
+            let cache = self.lit_cache.get_or_insert_with(|| EncodeLitCache::alloc_boxed(seed));
+            let mut hdr_offs = [0u16; SEC_KV_HDR_MAX + 2];
+            let mut noop = |_: &[u8], _: &[u8], _: bool, _: bool| Ok(OutboundStep::Continue(0));
+            let Some((pos, spilled)) = (match spill.as_deref_mut() {
+                Some(sp) => Self::encode_static_cached_loop(cache, (seed, 2, use_huff), headers, sp, Some(&mut hdr_offs), &mut noop)?,
+                None => Self::encode_static_cached_loop(cache, (seed, 2, use_huff), headers, field_section_out, Some(&mut hdr_offs), &mut noop)?,
+            }) else {
+                return Ok((0, false, false));
             };
-            if pos > 0
-                && let Err(e) = field_section_out.try_extend_from_slice(&buf[..pos])
-            {
-                return Self::rollback_err(field_section_out, start_len, H3Error::from(e)).map(|w| (w, false, false));
+            if spilled && let Some(sp) = spill {
+                if pos > 0 {
+                    sp.extend_from_slice(&cache.stage[..pos]);
+                }
+                field_section_out.try_extend_from_slice(sp)?;
+                return Ok((sp.len(), true, false));
             }
-            return Ok((field_section_out.len() - start_len, false, false));
-        }
-        let seed = self.dynamic.hash_seed();
-        let cache = self.lit_cache.get_or_insert_with(|| EncodeLitCache::alloc_boxed(seed));
-        let mut hdr_offs = [0u16; SEC_KV_HDR_MAX + 2];
-        let mut noop = |_: &[u8], _: &[u8], _: bool, _: bool| Ok(OutboundStep::Continue(0));
-        let res = match spill.as_deref_mut() {
-            Some(sp) => Self::encode_static_cached_loop(cache, (seed, 2, use_huff), headers, sp, Some(&mut hdr_offs), &mut noop),
-            None => Self::encode_static_cached_loop(cache, (seed, 2, use_huff), headers, field_section_out, Some(&mut hdr_offs), &mut noop),
-        };
-        let (pos, spilled) = match res {
-            Ok(Some(v)) => v,
-            Ok(None) => return Ok((0, false, false)),
-            Err(e) => return Self::rollback_err(field_section_out, start_len, e).map(|w| (w, false, false)),
-        };
-        if spilled && let Some(sp) = spill {
             if pos > 0 {
-                sp.extend_from_slice(&cache.stage[..pos]);
+                field_section_out.try_extend_from_slice(&cache.stage[..pos])?;
             }
-            if let Err(e) = field_section_out.try_extend_from_slice(sp) {
-                return Self::rollback_err(field_section_out, start_len, H3Error::from(e)).map(|w| (w, false, false));
-            }
-            return Ok((sp.len(), true, false));
-        }
-        if pos > 0
-            && let Err(e) = field_section_out.try_extend_from_slice(&cache.stage[..pos])
-        {
-            return Self::rollback_err(field_section_out, start_len, H3Error::from(e)).map(|w| (w, false, false));
-        }
-        let written = field_section_out.len() - start_len;
-        let varied_tpl = match headers {
-            HeaderSlice::Pairs(hdrs) if written == pos => Self::store_static_tpl_from_stage(cache, hdrs, (0, use_huff, false), OutboundMeta::NONE, (0, pos), &mut hdr_offs),
-            HeaderSlice::PairsSens(hdrs, sm) if written == pos => Self::store_static_tpl_from_stage(cache, hdrs, (sm, use_huff, false), OutboundMeta::NONE, (0, pos), &mut hdr_offs),
-            _ => false,
-        };
-        Ok((written, false, varied_tpl))
+            let written = field_section_out.len() - start_len;
+            let varied_tpl = match headers {
+                HeaderSlice::Pairs(hdrs) if written == pos => Self::store_static_tpl_from_stage(cache, hdrs, (0, use_huff, false), OutboundMeta::NONE, (0, pos), &mut hdr_offs),
+                HeaderSlice::PairsSens(hdrs, sm) if written == pos => Self::store_static_tpl_from_stage(cache, hdrs, (sm, use_huff, false), OutboundMeta::NONE, (0, pos), &mut hdr_offs),
+                _ => false,
+            };
+            Ok((written, false, varied_tpl))
+        })();
+        res.or_else(|e| Self::rollback_err(field_section_out, start_len, e).map(|w| (w, false, false)))
     }
     #[inline]
     fn cache_var_name_wire(vname: &[u8], never: bool, use_huff: bool, dst_name: &mut [u8; LIT_NAME_MAX], dst_wire: &mut [u8; LIT_NAME_WIRE_MAX]) -> (u8, u8, u8) {

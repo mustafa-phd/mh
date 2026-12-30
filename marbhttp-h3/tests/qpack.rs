@@ -4,13 +4,12 @@ mod qpack_pair;
 
 mod perf_guards {
 
-    use crate::common::{bidi_stream, cli, cli_cfg, drv_tr, feed_bidi, mk_data, mk_hdrs as encode_headers_frame, mk_hdrs_raw, mk_req, req4, req5, srv, srv_cfg, MockTransport as MemTransport};
+    use crate::common::{bidi_stream, cli, cli_cfg, drv_tr, feed_bidi, mk_data, mk_hdrs as encode_headers_frame, mk_hdrs_raw, mk_req, req4, req5, setting, srv, srv_cfg, MockTransport as MemTransport};
     use crate::qpack_pair::{hdrs_eq, QpackPair};
     use marbhttp_h3::{
         decode_varint, encode_capsule, encode_prefixed_int, encode_quic_packet_header, encode_varint, encode_varint_vec, huffman_encode, parse_h3_frame, parse_quic_packet_header, validate_h3_request,
-        validate_h3_trailers, varint_len, Capsule, CapsuleReader, H3Config, H3Connection, H3Error, H3ErrorCode, H3Event, H3Frame, H3FrameHeader, H3FrameType, H3Role, H3Setting, H3SettingId, H3TransportDriver,
-        IndexingMode, QpackDecoder, QpackDecoderInstruction, QpackDynamicTable, QpackEncoder, QpackScratch, QuicPacketHeader, RequestMethod, SliceSink, TransportEvent, MAX_VARINT, QPACK_STATIC_TABLE, QUIC_VERSION_1,
-        QUIC_VERSION_2,
+        validate_h3_trailers, varint_len, Capsule, CapsuleReader, H3Config, H3Connection, H3Error, H3ErrorCode, H3Event, H3Frame, H3FrameHeader, H3FrameType, H3Role, H3SettingId, H3TransportDriver, IndexingMode,
+        QpackDecoder, QpackDecoderInstruction, QpackDynamicTable, QpackEncoder, QpackScratch, QuicPacketHeader, RequestMethod, SliceSink, TransportEvent, MAX_VARINT, QPACK_STATIC_TABLE, QUIC_VERSION_1, QUIC_VERSION_2,
     };
     use marbhttp_header_secure::SecureConfig;
     const FORBIDDEN_TRAILERS_41: &str = "te age via date host vary range cookie expect pragma expires trailer upgrade warning if-match if-range location forwarded connection keep-alive set-cookie retry-after content-type max-forwards authorization cache-control content-range if-none-match content-length http2-settings content-encoding content-location proxy-connection www-authenticate if-modified-since transfer-encoding proxy-authenticate authentication-info if-unmodified-since proxy-authorization proxy-authentication-info";
@@ -89,7 +88,7 @@ mod perf_guards {
         cdrv.send_request(&mut ctr, 0, &post_hdrs, Some(b"12"), false).unwrap();
         cdrv.send_data(&mut ctr, 0, b"34", true).unwrap();
         let mut sconn = srv_cfg(H3Config::new().with_qpack_max_table_capacity(4096));
-        sconn.feed_control_frame(&crate::common::mk_settings(&[H3Setting { id: H3SettingId::QpackMaxTableCapacity, value: 4096 }])).unwrap();
+        sconn.feed_control_frame(&crate::common::mk_settings(&[setting(H3SettingId::QpackMaxTableCapacity, 4096)])).unwrap();
         let (mut tdrv, mut ttr) = drv_tr(sconn);
         tdrv.set_local_qpack_encoder_stream(7);
         assert_eq!(tdrv.send_response(&mut ttr, 0, &[(b":status", b"204"), (b"x-should-not-index", b"secret-value")], Some(b"bad"), true), Err(H3Error::ContentLengthMismatch));
@@ -117,8 +116,7 @@ mod perf_guards {
         assert_eq!(zero_conn.encode_data(b"a", &mut zout), Err(H3Error::FrameTooLarge));
         assert!(zero_conn.encode_data(b"", &mut zout).is_ok());
         let cfg = H3Config::new().with_max_frame_payload_size(32);
-        let (mut sdrv, mut str_tr, mut cdrv, mut ctr) =
-            (H3TransportDriver::new(H3Connection::new_established(cfg)), MemTransport::default(), H3TransportDriver::new(H3Connection::new_client_established(cfg)), MemTransport::default());
+        let (mut sdrv, mut str_tr, mut cdrv, mut ctr) = (H3TransportDriver::new(srv_cfg(cfg)), MemTransport::default(), H3TransportDriver::new(cli_cfg(cfg)), MemTransport::default());
         let (part1, part2): (Vec<u8>, Vec<u8>) = ((0u8..70).collect(), (70u8..135).collect());
         sdrv.send_response(&mut str_tr, 0, &[(b":status", b"200")], Some(&part1), false).unwrap();
         sdrv.send_data(&mut str_tr, 0, &part2, true).unwrap();
@@ -242,7 +240,7 @@ mod perf_guards {
     #[test]
     fn bounded_ext_and_pending_wt_bidi_stream_maps() {
         let cfg = H3Config::new().with_max_uni_streams(2).with_max_concurrent_streams(2).with_enable_webtransport(true);
-        let mut srv = H3Connection::new_established(cfg);
+        let mut srv = srv_cfg(cfg);
         srv.register_webtransport_session(0).unwrap();
         for sid in [2u64, 6] {
             srv.bind_webtransport_uni_stream(sid, &[0x00]).unwrap();
@@ -642,7 +640,7 @@ mod perf_guards {
 
 mod security {
 
-    use crate::common::{cli_cfg, feed_uni_ok, mk_frame, mk_hdrs_raw, mk_settings, mk_uni, req4, req5, MockTransport as SecTransport};
+    use crate::common::{cli_cfg, feed_uni_ok, mk_frame, mk_hdrs_raw, mk_settings, mk_uni, req4, req5, srv_cfg, MockTransport as SecTransport};
     use crate::qpack_pair::QpackPair;
     use marbhttp_h3::*;
     fn push_prefixed_int(out: &mut Vec<u8>, bits: u8, mask: u8, val: usize) {
@@ -692,7 +690,7 @@ mod security {
         for post_base in [false, true] {
             let ok_req = mk_hdrs_raw(&build_dyn_req_block(post_base, b"/clean", b"clean"));
             for &bad_val in bad_values {
-                let (mut srv, mut cli, mut tsrv) = (H3Connection::new_established(cfg), H3Connection::new_client_established(cfg), H3Connection::new_established(cfg));
+                let (mut srv, mut cli, mut tsrv) = (srv_cfg(cfg), cli_cfg(cfg), srv_cfg(cfg));
                 for c in [&mut srv, &mut cli, &mut tsrv] {
                     c.feed_qpack_encoder_stream(&dyn_inserts).unwrap();
                 }
@@ -702,11 +700,11 @@ mod security {
                 assert_eq!(tsrv.feed_request_frame(0, &mk_hdrs_raw(&build_dyn_trailer_block(post_base, bad_val)), true), Err(H3Error::InvalidHeaderValue));
             }
             for &bad_path in bad_paths {
-                let mut srv = H3Connection::new_established(cfg);
+                let mut srv = srv_cfg(cfg);
                 srv.feed_qpack_encoder_stream(&dyn_inserts).unwrap();
                 assert!(matches!(srv.feed_request_frame(0, &mk_hdrs_raw(&build_dyn_req_block(post_base, bad_path, b"clean")), true), Err(H3Error::InvalidHeaderValue | H3Error::HeaderSecurity(_))));
             }
-            let (mut srv, mut cli) = (H3Connection::new_established(cfg), H3Connection::new_client_established(cfg));
+            let (mut srv, mut cli) = (srv_cfg(cfg), cli_cfg(cfg));
             srv.feed_qpack_encoder_stream(&dyn_inserts).unwrap();
             cli.feed_qpack_encoder_stream(&dyn_inserts).unwrap();
             let (r_blk, t_blk, resp_blk) = (build_dyn_req_block(post_base, b"/clean/path", b"clean-val"), build_dyn_trailer_block(post_base, b"clean-trailer"), build_dyn_resp_block(post_base, b"clean-resp-val"));
@@ -918,7 +916,7 @@ mod security {
 
 mod qpack_security {
 
-    use crate::common::{cli_cfg, drv_tr, feed_bidi, feed_bidi_ok, mk_hdrs_raw, req5, srv_cfg};
+    use crate::common::{cli_cfg, drv_tr, feed_bidi, feed_bidi_ok, mk_hdrs_raw, req5, setting, srv_cfg};
     use crate::qpack_pair::{exchange_ctrl, hdrs_eq, QpackPair};
     use marbhttp_h3::*;
     use marbhttp_header_secure::{SecureConfig, SliceSink};
@@ -2035,7 +2033,7 @@ mod qpack_security {
         let mut client = H3Connection::new_client_with_seed_established(cfg, 0xA1);
         let mut server = H3Connection::with_seed_established(cfg, 0xB2);
         let mut settings_wire = Vec::new();
-        encode_h3_settings(&[H3Setting { id: H3SettingId::QpackMaxTableCapacity, value: 4096 }, H3Setting { id: H3SettingId::QpackBlockedStreams, value: 16 }], &mut settings_wire).unwrap();
+        encode_h3_settings(&[setting(H3SettingId::QpackMaxTableCapacity, 4096), setting(H3SettingId::QpackBlockedStreams, 16)], &mut settings_wire).unwrap();
         client.feed_control_frame(&settings_wire).unwrap();
         server.feed_control_frame(&settings_wire).unwrap();
 
@@ -2085,7 +2083,7 @@ mod qpack_security {
             let mut server = H3Connection::with_seed_established(cfg, 0xD2);
             if cap > 0 {
                 let mut settings_wire = Vec::new();
-                encode_h3_settings(&[H3Setting { id: H3SettingId::QpackMaxTableCapacity, value: cap as u64 }, H3Setting { id: H3SettingId::QpackBlockedStreams, value: 16 }], &mut settings_wire).unwrap();
+                encode_h3_settings(&[setting(H3SettingId::QpackMaxTableCapacity, cap as u64), setting(H3SettingId::QpackBlockedStreams, 16)], &mut settings_wire).unwrap();
                 client.feed_control_frame(&settings_wire).unwrap();
                 server.feed_control_frame(&settings_wire).unwrap();
             }

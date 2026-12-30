@@ -29,10 +29,10 @@ fn attach_wt_children(p: &mut DriverPair, session_id: u64) {
     p.s.open_webtransport_bidi_stream(&mut p.st, 1, session_id).unwrap();
     p.s.send_webtransport_bidi_data(&mut p.st, 1, b"s-bidi", false).unwrap();
     p.s2c_bidi(1, false);
-    p.ct.resets.clear();
-    p.ct.stopped.clear();
-    p.st.resets.clear();
-    p.st.stopped.clear();
+    for tr in [&mut p.ct, &mut p.st] {
+        tr.resets.clear();
+        tr.stopped.clear();
+    }
 }
 fn assert_wt_children_aborted(tr: &common::MockTransport, gone: marbhttp_h3::H3ErrorCode, is_server: bool) {
     let (stopped_uni, reset_uni) = if is_server { (6, 7) } else { (7, 6) };
@@ -41,24 +41,26 @@ fn assert_wt_children_aborted(tr: &common::MockTransport, gone: marbhttp_h3::H3E
 fn bidi_write_order(tr: &common::MockTransport) -> Vec<u64> {
     tr.bidi.iter().map(|(id, _, _)| *id).collect()
 }
-fn mk_wt_uni(session_id: u64, payload: &[u8]) -> Vec<u8> {
+fn mk_wt(bidi: bool, session_id: u64, payload: &[u8]) -> Vec<u8> {
     let mut o = Vec::new();
-    marbhttp_h3::encode_webtransport_uni_header(session_id, &mut o).unwrap();
+    if bidi {
+        marbhttp_h3::encode_webtransport_bidi_header(session_id, &mut o).unwrap()
+    } else {
+        marbhttp_h3::encode_webtransport_uni_header(session_id, &mut o).unwrap()
+    };
     o.extend_from_slice(payload);
     o
 }
+fn mk_wt_uni(session_id: u64, payload: &[u8]) -> Vec<u8> {
+    mk_wt(false, session_id, payload)
+}
 fn mk_wt_bidi(session_id: u64, payload: &[u8]) -> Vec<u8> {
-    let mut o = Vec::new();
-    marbhttp_h3::encode_webtransport_bidi_header(session_id, &mut o).unwrap();
-    o.extend_from_slice(payload);
-    o
+    mk_wt(true, session_id, payload)
 }
 fn mk_push_uni(push_id: u64, frames: &[&[u8]]) -> Vec<u8> {
     let mut o = common::mk_uni(marbhttp_h3::UniStreamType::Push, &[]);
     marbhttp_h3::encode_varint_vec(push_id, &mut o).unwrap();
-    for f in frames {
-        o.extend_from_slice(f);
-    }
+    frames.iter().for_each(|f| o.extend_from_slice(f));
     o
 }
 fn mk_raw_setting_frame(id: marbhttp_h3::H3SettingId, val: u64) -> Vec<u8> {
@@ -67,25 +69,25 @@ fn mk_raw_setting_frame(id: marbhttp_h3::H3SettingId, val: u64) -> Vec<u8> {
     marbhttp_h3::encode_varint_vec(val, &mut p).unwrap();
     common::mk_frame(&marbhttp_h3::H3Frame::Settings { payload: &p })
 }
-fn collect_wt_bidi(d: &mut marbhttp_h3::H3TransportDriver, t: &mut common::MockTransport, stream_id: u64, data: &[u8], fin: bool) -> Vec<(u64, u64, Vec<u8>, bool)> {
+fn collect_wt(bidi: bool, d: &mut marbhttp_h3::H3TransportDriver, t: &mut common::MockTransport, stream_id: u64, data: &[u8], fin: bool) -> Vec<(u64, u64, Vec<u8>, bool)> {
     let mut got = Vec::new();
-    common::feed_bidi(d, t, stream_id, data, fin, |ev, _| {
-        if let marbhttp_h3::H3Event::WebTransportBidiData { stream_id, session_id, data, fin } = ev {
-            got.push((stream_id, session_id, data.to_vec(), fin));
-        }
-    })
-    .unwrap();
+    let cb = |ev: marbhttp_h3::H3Event<'_>, _: &marbhttp_h3::H3Connection| match ev {
+        marbhttp_h3::H3Event::WebTransportBidiData { stream_id, session_id, data, fin } if bidi => got.push((stream_id, session_id, data.to_vec(), fin)),
+        marbhttp_h3::H3Event::WebTransportUniData { stream_id, session_id, data, fin } if !bidi => got.push((stream_id, session_id, data.to_vec(), fin)),
+        _ => {}
+    };
+    if bidi {
+        common::feed_bidi(d, t, stream_id, data, fin, cb).unwrap()
+    } else {
+        common::feed_uni(d, t, stream_id, data, fin, cb).unwrap()
+    };
     got
 }
+fn collect_wt_bidi(d: &mut marbhttp_h3::H3TransportDriver, t: &mut common::MockTransport, stream_id: u64, data: &[u8], fin: bool) -> Vec<(u64, u64, Vec<u8>, bool)> {
+    collect_wt(true, d, t, stream_id, data, fin)
+}
 fn collect_wt_uni(d: &mut marbhttp_h3::H3TransportDriver, t: &mut common::MockTransport, stream_id: u64, data: &[u8], fin: bool) -> Vec<(u64, u64, Vec<u8>, bool)> {
-    let mut got = Vec::new();
-    common::feed_uni(d, t, stream_id, data, fin, |ev, _| {
-        if let marbhttp_h3::H3Event::WebTransportUniData { stream_id, session_id, data, fin } = ev {
-            got.push((stream_id, session_id, data.to_vec(), fin));
-        }
-    })
-    .unwrap();
-    got
+    collect_wt(false, d, t, stream_id, data, fin)
 }
 fn feed_wt_capsules(reader: &mut marbhttp_h3::CapsuleReader, data: &[u8], out: &mut Vec<(u64, u32, Vec<u8>)>) {
     use marbhttp_h3::{Capsule, CAPSULE_TYPE_CLOSE_WEBTRANSPORT_SESSION, CAPSULE_TYPE_DRAIN_WEBTRANSPORT_SESSION};
@@ -145,7 +147,7 @@ mod priority_origin {
     #[test]
     fn push_priority_storage_cancel_push_clearing_and_bounded_eviction() {
         let (mut srv, mut cli, mut s_wire, mut max_wire, mut pu_wire, mut cancel_wire) =
-            (H3Connection::new_established(H3Config::new().with_max_concurrent_streams(4)), H3Connection::new_client_established(H3Config::new()), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            (H3Connection::new_established(H3Config::new().with_max_concurrent_streams(4)), cli(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         encode_h3_settings(&[], &mut s_wire).unwrap();
         srv.feed_control_frame(&s_wire).unwrap();
         cli.feed_control_frame(&s_wire).unwrap();
