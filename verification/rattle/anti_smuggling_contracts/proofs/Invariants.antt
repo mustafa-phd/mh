@@ -1,0 +1,17 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.anti_smuggling_contracts.crate.given use scan_header_value_no_crlf_nul-given
+from RattleGenerated.Prelude use Some, length, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
+from native.List use get_elem?
+
+abbrev pub scan_header_value_no_crlf_nul {𝓁} : scan_header_value_no_crlf_nul-given {𝓁, _}
+scan_header_value_no_crlf_nul = record {
+  loop-i = λ now.
+    (now.i ≤ length now.buf.now)
+    × ((j : ℕ) → j < now.i →
+        (get_elem? now.buf.now j ≢ Some 0)
+        × (get_elem? now.buf.now j ≢ Some 10)
+        × (get_elem? now.buf.now j ≢ Some 13));
+  loop-i-measure = λ now. length now.buf - now.i;
+}

@@ -9,12 +9,14 @@
 
 #![targets("x86_64-linux")]
 
+ghost { from native.List use get_elem? as item_at };
+
 /// Computes the RFC 7541 §5.1 / RFC 9204 §4.1.1 prefix mask `(1 << pb) - 1`
 /// for `pb` in `1..=8`, returning `None` for out-of-range prefix widths.
 #[total]
 pub fn prefix_bit_mask(prefix_bits: u8) -> Option<u8>
     ensures { ((prefix_bits ≡ 0) ⊎ (prefix_bits > 8)) → result ≡ None }
-    ensures { 1 ≤ prefix_bits → prefix_bits ≤ 8 → result ≢ None }
+    ensures { 1 ≤ prefix_bits → prefix_bits ≤ 8 → result ≡ Some (2 ^ prefix_bits - 1) }
 {
     if prefix_bits == 0 || prefix_bits > 8 {
         None
@@ -32,6 +34,7 @@ pub fn prefixed_int_continuation_safe(shift: u32, chunk: u64) -> bool
     ensures { 64 ≤ shift → result ≡ false }
     ensures { shift ≡ 63 → 2 ≤ chunk → result ≡ false }
     ensures { shift < 57 → result ≡ true }
+    ensures { 57 ≤ shift → shift < 64 → result ≡ eqb (chunk / (2 ^ (64 - shift))) 0 }
 {
     if shift >= 64 {
         false
@@ -48,6 +51,7 @@ pub fn prefixed_int_continuation_safe(shift: u32, chunk: u64) -> bool
 pub fn verify_huffman_padding_contract(bits: u64, avail: u32) -> bool
     ensures { avail > 7 → result ≡ false }
     ensures { avail ≡ 0 → result ≡ true }
+    ensures { 1 ≤ avail → avail ≤ 7 → result ≡ eqb (bit_or bits ((2 ^ 64 - 1) / (2 ^ avail))) (2 ^ 64 - 1) }
 {
     if avail > 7 {
         false
@@ -62,7 +66,8 @@ pub fn verify_huffman_padding_contract(bits: u64, avail: u32) -> bool
 /// (`name_len + val_len + 32`).
 #[total]
 pub fn dynamic_entry_size(name_len: usize, val_len: usize) -> usize
-    requires { name_len ≤ 1048576 × val_len ≤ 1048576 }
+    requires { name_len ≤ 1048576 }
+    requires { val_len ≤ 1048576 }
     ensures { result ≡ name_len + val_len + 32 }
     ensures { 32 ≤ result }
 {
@@ -97,4 +102,30 @@ pub fn qpack_entry_evictable(ref_count: u32) -> bool
     ensures { ref_count ≡ 0 → result ≡ true }
 {
     ref_count == 0
+}
+
+/// Counts continuation bytes in an RFC 7541 §5.1 prefixed-integer byte slice
+/// starting at offset `1`, enforcing the 10-continuation-byte cap (`shift < 64`).
+#[total]
+pub fn count_prefixed_int_continuations(buf: &[u8]) -> Option<usize>
+    ensures empty_rejected { length buf.now ≡ 0 → result ≡ None }
+    ensures bounded { (n : ℕ) → result ≡ Some n → (1 ≤ n) × (n ≤ length buf.now) × (n ≤ 11) }
+{
+    if buf.len() == 0 {
+        return None;
+    }
+    let mut i: usize = 1;
+    let mut shift: u32 = 0;
+    while i < buf.len() {
+        if shift >= 64 {
+            return None;
+        }
+        let b = buf[i];
+        i += 1;
+        if (b & 128) == 0 {
+            return Some(i);
+        }
+        shift += 7;
+    }
+    None
 }

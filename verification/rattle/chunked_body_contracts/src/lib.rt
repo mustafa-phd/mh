@@ -8,6 +8,8 @@
 
 #![targets("x86_64-linux")]
 
+ghost { from native.List use get_elem? as item_at };
+
 /// Decodes one ASCII hex digit byte into `0..=15`, or returns `255` for non-hex bytes.
 #[total]
 pub fn hex_nibble(b: u8) -> u8
@@ -52,8 +54,10 @@ pub fn accumulate_chunk_hex(acc: u64, nib: u8, max_chunk_size: u64) -> Option<u6
 /// inside quoted-string chunk extensions (`validate_chunk_ext`).
 #[total]
 pub fn is_valid_chunk_ext_qchar(b: u8) -> bool
-    ensures { ((b ≡ 13) ⊎ (b ≡ 10) ⊎ (b ≡ 127)) → result ≡ false }
+    ensures { (b ≡ 13) ⊎ ((b ≡ 10) ⊎ (b ≡ 127)) → result ≡ false }
     ensures { b < 32 → b ≢ 9 → result ≡ false }
+    ensures { b ≡ 9 → result ≡ true }
+    ensures { 32 ≤ b → b ≢ 127 → result ≡ true }
 {
     b == 9 || (b >= 32 && b != 127)
 }
@@ -63,6 +67,7 @@ pub fn is_valid_chunk_ext_qchar(b: u8) -> bool
 #[total]
 pub fn overhead_exceeded(bytes_read: u64, decoded_bytes: u64) -> bool
     ensures { bytes_read < decoded_bytes + 102400 → result ≡ false }
+    ensures { decoded_bytes + 102400 ≤ bytes_read → result ≡ ltb decoded_bytes (bytes_read / 4) }
 {
     let overhead = if bytes_read >= decoded_bytes { bytes_read - decoded_bytes } else { 0 };
     overhead >= 102400 && decoded_bytes < (bytes_read / 4)
@@ -80,4 +85,30 @@ pub fn check_budget_addition(used: usize, add: usize, limit: usize) -> Option<us
     } else {
         Some(used + add)
     }
+}
+
+/// Parses an RFC 9112 §7.1 hex chunk-size slice into a bounded `u64` (`<= max_chunk_size`),
+/// rejecting empty slices, non-hex bytes, and `u64` overflow.
+#[total]
+pub fn parse_chunk_size_slice(buf: &[u8], max_chunk_size: u64) -> Option<u64>
+    ensures empty_rejected { length buf.now ≡ 0 → result ≡ None }
+    ensures bounded { (sz : ℕ) → result ≡ Some sz → sz ≤ max_chunk_size }
+{
+    if buf.len() == 0 {
+        return None;
+    }
+    let mut i = 0;
+    let mut acc: u64 = 0;
+    while i < buf.len() {
+        let nib = hex_nibble(buf[i]);
+        if nib >= 16 {
+            return None;
+        }
+        match accumulate_chunk_hex(acc, nib, max_chunk_size) {
+            Some(next) => { acc = next; }
+            None => { return None; }
+        }
+        i += 1;
+    }
+    Some(acc)
 }

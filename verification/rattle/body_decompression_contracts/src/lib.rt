@@ -6,6 +6,8 @@
 
 #![targets("x86_64-linux")]
 
+ghost { from native.List use get_elem? as item_at };
+
 /// Enforces `DecompressionGuard` absolute output byte ceiling on each decode step.
 #[total]
 pub fn check_decompression_abs_limit(out_bytes: u64, produced: u64, max_output_bytes: u64) -> Option<u64>
@@ -28,9 +30,19 @@ pub fn decompression_ratio_within_limit(
     max_ratio: u64,
     grace_bytes: u64,
 ) -> bool
-    requires { max_ratio ≤ 1024 × in_bytes ≤ 1099511627776 × grace_bytes ≤ 1099511627776 }
+    requires { max_ratio ≤ 1024 }
+    requires { in_bytes ≤ 1099511627776 }
+    requires { grace_bytes ≤ 1099511627776 }
     ensures { max_ratio ≡ 0 → result ≡ true }
     ensures { out_bytes ≤ grace_bytes → result ≡ true }
+    ensures {
+        0 < max_ratio → grace_bytes < out_bytes → in_bytes ≡ 0
+        → result ≡ leb out_bytes (max_ratio + grace_bytes)
+    }
+    ensures {
+        0 < max_ratio → grace_bytes < out_bytes → 0 < in_bytes
+        → result ≡ leb out_bytes (in_bytes * max_ratio + grace_bytes)
+    }
 {
     if max_ratio == 0 || out_bytes <= grace_bytes {
         true
@@ -45,7 +57,8 @@ pub fn decompression_ratio_within_limit(
 #[total]
 pub fn ring_history_src_index(head: usize, offset: usize, buf_len: usize) -> usize
     requires { head < buf_len }
-    requires { 1 ≤ offset × offset ≤ buf_len }
+    requires { 1 ≤ offset }
+    requires { offset ≤ buf_len }
     ensures { result < buf_len }
     ensures { offset ≤ head → result ≡ head - offset }
     ensures { head < offset → result ≡ buf_len + head - offset }
@@ -60,7 +73,8 @@ pub fn ring_history_src_index(head: usize, offset: usize, buf_len: usize) -> usi
 /// Validates a DEFLATE/Zstd/Brotli back-reference distance against available output + ring history.
 #[total]
 pub fn is_valid_backref_distance(dist: usize, op: usize, win_filled: usize) -> bool
-    requires { op ≤ 1073741824 × win_filled ≤ 1073741824 }
+    requires { op ≤ 1073741824 }
+    requires { win_filled ≤ 1073741824 }
     ensures { dist ≡ 0 → result ≡ false }
     ensures { dist > op + win_filled → result ≡ false }
     ensures { 1 ≤ dist → dist ≤ op + win_filled → result ≡ true }
@@ -80,4 +94,23 @@ pub fn push_encoding_layer(depth: usize, max_depth: usize) -> Option<usize>
     } else {
         Some(depth + 1)
     }
+}
+
+/// Validates a slice of decoded chunk sizes against a cumulative `DecompressionGuard`
+/// ceiling `max_output_bytes`, returning the final total or `None` if any chunk overflows.
+#[total]
+pub fn validate_decompressed_chunk_stream(chunks: &[u64], max_output_bytes: u64) -> Option<u64>
+    ensures bounded { (tot : ℕ) → result ≡ Some tot → tot ≤ max_output_bytes }
+{
+    let mut i = 0;
+    let mut total: u64 = 0;
+    while i < chunks.len() {
+        let c = chunks[i];
+        if c > max_output_bytes - total {
+            return None;
+        }
+        total += c;
+        i += 1;
+    }
+    Some(total)
 }

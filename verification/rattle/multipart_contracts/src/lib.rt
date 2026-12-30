@@ -6,6 +6,8 @@
 
 #![targets("x86_64-linux")]
 
+ghost { from native.List use get_elem? as item_at };
+
 /// Validates RFC 2046 §5.1.1 boundary length (`1..=min(max_len, 70)`) and trailing-space prohibition.
 #[total]
 pub fn is_valid_boundary_meta(len: usize, max_len: usize, ends_with_space: bool) -> bool
@@ -13,6 +15,7 @@ pub fn is_valid_boundary_meta(len: usize, max_len: usize, ends_with_space: bool)
     ensures { len > 70 → result ≡ false }
     ensures { len > max_len → result ≡ false }
     ensures { ends_with_space ≡ true → result ≡ false }
+    ensures { 1 ≤ len → len ≤ 70 → len ≤ max_len → ends_with_space ≡ false → result ≡ true }
 {
     let cap = if max_len < 70 { max_len } else { 70 };
     len >= 1 && len <= cap && !ends_with_space
@@ -54,7 +57,8 @@ pub fn check_multipart_body_chunk(
     total_cap: u64,
     chunk_len: u64,
 ) -> bool
-    requires { part_used ≤ part_cap × total_used ≤ total_cap }
+    requires { part_used ≤ part_cap }
+    requires { total_used ≤ total_cap }
     ensures { chunk_len > part_cap - part_used → result ≡ false }
     ensures { chunk_len > total_cap - total_used → result ≡ false }
     ensures { chunk_len ≤ part_cap - part_used → chunk_len ≤ total_cap - total_used → result ≡ true }
@@ -74,6 +78,37 @@ pub fn check_secure_part_header_policy(
     ensures { name_len > max_header_name → result ≡ false }
     ensures { ctl_ok ≡ false → result ≡ false }
     ensures { has_underscore ≡ true → strict_no_underscores ≡ true → result ≡ false }
+    ensures { name_len ≤ max_header_name → ctl_ok ≡ true → strict_no_underscores ≡ false → result ≡ true }
+    ensures { name_len ≤ max_header_name → ctl_ok ≡ true → has_underscore ≡ false → result ≡ true }
 {
     name_len <= max_header_name && ctl_ok && !(has_underscore && strict_no_underscores)
+}
+
+/// Validates a multipart boundary byte slice against RFC 2046 §5.1.1 length (`1..=70`),
+/// no trailing space (`0x20`), and printable ASCII (`0x20..=0x7e`) constraints.
+#[total]
+pub fn validate_boundary_slice(boundary: &[u8]) -> bool
+    ensures empty_rejected { length boundary.now ≡ 0 → result ≡ false }
+    ensures long_rejected { length boundary.now > 70 → result ≡ false }
+    ensures printable {
+        result ≡ true → (j : ℕ) → j < length boundary.now
+        → (b : ℕ) → item_at boundary.now j ≡ Some b → (32 ≤ b) × (b ≤ 126)
+    }
+{
+    let n = boundary.len();
+    if n == 0 || n > 70 {
+        return false;
+    }
+    if boundary[n - 1] == 32 {
+        return false;
+    }
+    let mut i = 0;
+    while i < n {
+        let b = boundary[i];
+        if b < 32 || b > 126 {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }

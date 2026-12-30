@@ -1,0 +1,207 @@
+-- Web Security & HTTP Caching Invariants:
+-- CORS (`cors.rs`), Redirect Sanitization (`redirect.rs`), CSP (`csp.rs`), & RFC 9111 Cache (`cache.rs`)
+--
+-- Stage 1 formal model only (does not by itself claim Rust or Rattle code parity;
+-- Stage 2 must compile and verify the corresponding .rt implementations).
+--
+-- Rust module mapping:
+--   - marbhttp-header-secure/src/cors.rs:
+--       * Origin, AccessControlAllowOrigin, parse_allow_credentials, CorsMethodMask
+--   - marbhttp-header-secure/src/redirect.rs:
+--       * RedirectRelation, same_origin, is_scheme_downgrade, classify_redirect,
+--         is_sensitive_redirect_header, sanitize_redirect_headers_with_config
+--   - marbhttp-header-secure/src/csp.rs:
+--       * CspDirective, CspKeyword, CspSource, validate_csp_wire, is_csp_allowed_wire_byte
+--   - marbhttp-header/src/cache.rs:
+--       * CacheOptions, calculate_age, calculate_freshness_lifetime, is_cacheable_method
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+
+infix 4 ◌≡◌
+abbrev pub ◌≡◌ {ℓ} : {A : Type ℓ} → A → A → Type ℓ
+◌≡◌ {A = A} a b = (i : 𝕀) → A [ i = 0 ↦ a | i = 1 ↦ b ]
+
+abbrev pub refl {ℓ} : {A : Type ℓ} {a : A} → a ≡ a
+refl {a = a} = λ _. a
+
+pub data Bool : Type 0 where
+  false true : Bool
+
+abbrev pub not : Bool → Bool
+not true = false
+not false = true
+
+infixl 35 ◌&&◌
+abbrev pub ◌&&◌ : Bool → Bool → Bool
+true && b = b
+false && b = false
+
+infixl 30 ◌||◌
+abbrev pub ◌||◌ : Bool → Bool → Bool
+true || b = true
+false || b = b
+
+abbrev pub cond {ℓ} : {A : Type ℓ} → Bool → A → A → A
+cond true x y = x
+cond false x y = y
+
+-- ---------------------------------------------------------------------------
+-- 1. CORS Policy Invariants (`marbhttp-header-secure/src/cors.rs`)
+-- ---------------------------------------------------------------------------
+
+pub data AllowOrigin : Type 0 where
+  aoWildcard : AllowOrigin
+  aoExact : AllowOrigin
+  aoNull : AllowOrigin
+
+-- Fetch Standard §4.9: `Access-Control-Allow-Origin: *` is forbidden whenever
+-- `Access-Control-Allow-Credentials: true` (credentialed requests require exact origin).
+abbrev pub cors_response_safe : AllowOrigin → Bool → Bool
+cors_response_safe aoWildcard true = false
+cors_response_safe aoWildcard false = true
+cors_response_safe aoExact _ = true
+cors_response_safe aoNull true = false
+cors_response_safe aoNull false = true
+
+-- Theorem 1 (`marbhttp-header-secure/src/cors.rs`):
+-- Credentialed CORS responses never permit wildcard `*` or `null` origin reflection.
+pub cors_credentials_forbids_wildcard_and_null :
+    (cors_response_safe aoWildcard true ≡ false)
+    × (cors_response_safe aoNull true ≡ false)
+cors_credentials_forbids_wildcard_and_null = (refl, refl)
+
+-- ---------------------------------------------------------------------------
+-- 2. Redirect Sanitization Invariants (`marbhttp-header-secure/src/redirect.rs`)
+-- ---------------------------------------------------------------------------
+
+pub data RedirectRelation : Type 0 where
+  rrSameOrigin : RedirectRelation
+  rrCrossOrigin : RedirectRelation
+  rrSchemeDowngrade : RedirectRelation
+
+-- Models `marbhttp-header-secure/src/redirect.rs::RedirectRelation::strips_credentials`
+abbrev pub strips_credentials : RedirectRelation → Bool
+strips_credentials rrSameOrigin = false
+strips_credentials rrCrossOrigin = true
+strips_credentials rrSchemeDowngrade = true
+
+-- Models `marbhttp-header-secure/src/redirect.rs::classify_redirect`:
+-- Scheme downgrade (`https -> http`) implies cross-origin and strips both credentials and Referer.
+abbrev pub classify_redirect_model : Bool → Bool → RedirectRelation
+classify_redirect_model _ true = rrSchemeDowngrade
+classify_redirect_model true false = rrSameOrigin
+classify_redirect_model false false = rrCrossOrigin
+
+-- Models `sanitize_redirect_headers_with_config` for sensitive headers (`Authorization`, `Cookie`,
+-- `Proxy-Authorization`) and `Referer` on downgrade:
+abbrev pub should_strip_referer : RedirectRelation → Bool → Bool
+should_strip_referer rrSchemeDowngrade strip_on_downgrade = strip_on_downgrade
+should_strip_referer rrSameOrigin _ = false
+should_strip_referer rrCrossOrigin _ = false
+
+-- Theorem 2 (`marbhttp-header-secure/src/redirect.rs::classify_redirect`):
+-- Any scheme downgrade (`is_downgrade = true`) is classified as `rrSchemeDowngrade`,
+-- strips credentials, and strips `Referer` under default config.
+pub redirect_downgrade_strips_credentials_and_referer :
+    (same_orig : Bool)
+    → (classify_redirect_model same_orig true ≡ rrSchemeDowngrade)
+      × (strips_credentials (classify_redirect_model same_orig true) ≡ true)
+      × (should_strip_referer (classify_redirect_model same_orig true) true ≡ true)
+redirect_downgrade_strips_credentials_and_referer same_orig = (refl, refl, refl)
+
+-- Theorem 3 (`marbhttp-header-secure/src/redirect.rs::RedirectRelation::strips_credentials`):
+-- Cross-origin redirects always strip credentials; same-origin redirects preserve them.
+pub redirect_cross_origin_strips_same_origin_keeps :
+    (strips_credentials rrCrossOrigin ≡ true)
+    × (strips_credentials rrSameOrigin ≡ false)
+redirect_cross_origin_strips_same_origin_keeps = (refl, refl)
+
+-- ---------------------------------------------------------------------------
+-- 3. Content-Security-Policy (CSP) Invariants (`marbhttp-header-secure/src/csp.rs`)
+-- ---------------------------------------------------------------------------
+
+-- Models `marbhttp-header-secure/src/csp.rs::is_csp_allowed_wire_byte`:
+-- Rejects ASCII control characters (`b < 0x20` other than HTAB `0x09`, and DEL `0x7f`),
+-- preventing header-splitting / CRLF injection (`\r` = 13, `\n` = 10, NUL = 0).
+pub data CspByteVerdict : Type 0 where
+  cspAllow : CspByteVerdict
+  cspRejectCtl : CspByteVerdict
+
+-- Theorem 4 (`marbhttp-header-secure/src/csp.rs::is_csp_allowed_wire_byte`):
+-- CR (13), LF (10), and NUL (0) are all `< 32` and strictly distinct from HTAB (9).
+pub csp_crlf_and_nul_are_forbidden_ctls :
+    ((13 < 32) × (13 ≡ 9 → ⊥))
+    × ((10 < 32) × (10 ≡ 9 → ⊥))
+    × ((0 < 32) × (0 ≡ 9 → ⊥))
+csp_crlf_and_nul_are_forbidden_ctls =
+  ((omega, λ _. absurd omega), (omega, λ _. absurd omega), (omega, λ _. absurd omega))
+
+-- CSP3 §6.6.1.1: `'unsafe-inline'` is ignored when any nonce or hash source is present
+-- in the same directive, and `'none'` disables all execution.
+abbrev pub csp_inline_allowed : Bool → Bool → Bool → Bool
+csp_inline_allowed has_none has_unsafe_inline has_nonce_or_hash =
+  not has_none && has_unsafe_inline && not has_nonce_or_hash
+
+-- Theorem 5 (`marbhttp-header-secure/src/csp.rs` CSP3 inline evaluation):
+-- Presence of `'none'` or any nonce/hash unconditionally disables `'unsafe-inline'`.
+pub csp_nonce_or_none_disables_unsafe_inline :
+    (u : Bool)
+    → (csp_inline_allowed true u false ≡ false)
+      × (csp_inline_allowed false u true ≡ false)
+csp_nonce_or_none_disables_unsafe_inline true = (refl, refl)
+csp_nonce_or_none_disables_unsafe_inline false = (refl, refl)
+
+-- ---------------------------------------------------------------------------
+-- 4. RFC 9111 HTTP Caching Invariants (`marbhttp-header/src/cache.rs`)
+-- ---------------------------------------------------------------------------
+
+-- Models `marbhttp-header/src/cache.rs` storeability predicate:
+--   - `no_store` forbids storing in any cache (shared or private).
+--   - `private` forbids storing in a shared cache (`is_shared = true`).
+--   - `vary_star` (`Vary: *`) forbids reusing a stored response.
+abbrev pub cache_may_store : Bool → Bool → Bool → Bool
+cache_may_store is_shared cc_no_store cc_private =
+  not cc_no_store && not (is_shared && cc_private)
+
+abbrev pub cache_may_reuse : Bool → Bool → Bool → Bool → Bool
+cache_may_reuse is_shared cc_no_store cc_private vary_star =
+  cache_may_store is_shared cc_no_store cc_private && not vary_star
+
+-- Theorem 6 (`marbhttp-header/src/cache.rs` RFC 9111 §3):
+-- `Cache-Control: no-store` prevents storage in both shared and private caches.
+pub cache_no_store_never_stored :
+    (is_shared cc_private : Bool)
+    → cache_may_store is_shared true cc_private ≡ false
+cache_no_store_never_stored is_shared cc_private = refl
+
+-- Theorem 7 (`marbhttp-header/src/cache.rs` RFC 9111 §5.2.2.7):
+-- `Cache-Control: private` prevents storage in any shared cache (`is_shared = true`).
+pub cache_private_never_in_shared :
+    (cc_no_store : Bool)
+    → cache_may_store true cc_no_store true ≡ false
+cache_private_never_in_shared true = refl
+cache_private_never_in_shared false = refl
+
+-- Theorem 8 (`marbhttp-header/src/cache.rs` RFC 9111 §4.1):
+-- `Vary: *` unconditionally prevents cache reuse.
+pub cache_vary_star_never_reused :
+    (is_shared cc_no_store cc_private : Bool)
+    → cache_may_reuse is_shared cc_no_store cc_private true ≡ false
+cache_vary_star_never_reused true true true = refl
+cache_vary_star_never_reused true true false = refl
+cache_vary_star_never_reused true false true = refl
+cache_vary_star_never_reused true false false = refl
+cache_vary_star_never_reused false true true = refl
+cache_vary_star_never_reused false true false = refl
+cache_vary_star_never_reused false false true = refl
+cache_vary_star_never_reused false false false = refl
+
+-- Theorem 9 (`marbhttp-header/src/cache.rs::calculate_age`):
+-- RFC 9111 §5.1 current age `initial_age + resident_time` is monotonically non-decreasing
+-- as `now` advances (`now1 <= now2` implies `initial_age + (now1 - resp_time) <= initial_age + (now2 - resp_time)`).
+pub cache_age_monotone :
+    (initial_age resp_time now1 now2 : ℕ)
+    → resp_time ≤ now1
+    → now1 ≤ now2
+    → initial_age + (now1 - resp_time) ≤ initial_age + (now2 - resp_time)
+cache_age_monotone initial_age resp_time now1 now2 h1 h2 = omega

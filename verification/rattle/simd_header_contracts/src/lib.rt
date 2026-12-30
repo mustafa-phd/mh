@@ -1,10 +1,12 @@
 // Stage 2 Rattle specification & contract module for `marbhttp-header` AVX2/BMI2
 // & scalar header parser pointer windows, bitmask extraction, strict slice bounds,
-// and `MaybeUninit<Header>` initialized-prefix monotonicity (Task `2d429286`).
+// and `MaybeUninit<Header>` initialized-prefix monotonicity.
 //
 // Zero proof shortcuts; every function declares complete `requires` and `ensures` contracts.
 
 #![targets("x86_64-linux")]
+
+ghost { from native.List use get_elem? as item_at };
 
 /// Validates remaining-length window preconditions (`pos + width <= len`) for
 /// 16B/32B/64B/128B unaligned SIMD loads without overflowing `usize`.
@@ -14,6 +16,7 @@ pub fn simd_window_in_bounds(pos: usize, width: usize, len: usize) -> bool
     requires { (width ≡ 16) ⊎ ((width ≡ 32) ⊎ ((width ≡ 64) ⊎ (width ≡ 128))) }
     ensures { result ≡ true → pos + width ≤ len }
     ensures { result ≡ false → len - pos < width }
+    ensures { pos + width ≤ len → result ≡ true }
 {
     len - pos >= width
 }
@@ -24,7 +27,8 @@ pub fn simd_window_in_bounds(pos: usize, width: usize, len: usize) -> bool
 #[total]
 pub fn avx2_short_tail_shift(rem: usize, total: usize) -> usize
     requires { 32 ≤ total }
-    requires { 11 ≤ rem × rem ≤ 32 }
+    requires { 11 ≤ rem }
+    requires { rem ≤ 32 }
     ensures { result ≡ 32 - rem }
     ensures { result < 32 }
     ensures { (total - 32) + 32 ≤ total }
@@ -37,9 +41,11 @@ pub fn avx2_short_tail_shift(rem: usize, total: usize) -> usize
 #[total]
 pub fn avx2_med_tail_rem(rem: usize, hs: usize, total: usize) -> usize
     requires { hs + rem ≡ total }
-    requires { 68 ≤ rem × rem ≤ 96 }
+    requires { 68 ≤ rem }
+    requires { rem ≤ 96 }
     ensures { result ≡ rem - 64 }
-    ensures { 4 ≤ result × result ≤ 32 }
+    ensures { 4 ≤ result }
+    ensures { result ≤ 32 }
     ensures { hs + 64 ≤ total }
     ensures { (total - 32) + 32 ≤ total }
 {
@@ -94,6 +100,10 @@ pub fn validate_header_line_bounds(
     ensures { result ≡ true → val_start ≤ val_end }
     ensures { result ≡ true → val_end ≤ line_end }
     ensures { result ≡ true → line_end ≤ len }
+    ensures {
+        line_start ≤ name_end → name_end ≤ colon_pos → colon_pos < val_start
+        → val_start ≤ val_end → val_end ≤ line_end → line_end ≤ len → result ≡ true
+    }
 {
     line_start <= name_end
         && name_end <= colon_pos
@@ -116,4 +126,26 @@ pub fn push_header_prefix(written: usize, max_headers: usize) -> Option<usize>
     } else {
         Some(written + 1)
     }
+}
+
+/// Finds the first colon (`0x3a`) or line-ending (`0x0d` / `0x0a`) in a header slice
+/// starting at `start`, matching `marbhttp-header/src/simd.rs::find_colon_or_eol_swar_slice`.
+#[total]
+pub fn find_colon_or_eol(buf: &[u8], start: usize) -> usize
+    requires { start ≤ length buf.now }
+    ensures bounds { (start ≤ result) × (result ≤ length buf.now) }
+    ensures no_earlier_delim {
+        (j : ℕ) → start ≤ j → j < result
+        → (item_at buf.now j ≢ Some 58) × (item_at buf.now j ≢ Some 13) × (item_at buf.now j ≢ Some 10)
+    }
+{
+    let mut i = start;
+    while i < buf.len() {
+        let b = buf[i];
+        if b == 58 || b == 13 || b == 10 {
+            return i;
+        }
+        i += 1;
+    }
+    i
 }

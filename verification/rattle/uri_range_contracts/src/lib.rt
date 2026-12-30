@@ -1,11 +1,12 @@
 // Stage 2 Rattle specification & contract module for RFC 3986 URI authority/host/port/SSRF,
 // RFC 3986 §5.2.4 dot-segment path normalization, and RFC 9110 §14.1.2 byte-range parsing
-// & coalescing (`marbhttp-header-secure/src/{uri,range}.rs`, `marbhttp-header/src/lib.rs`,
-// Task `6c6cccde`).
+// & coalescing (`marbhttp-header-secure/src/{uri,range}.rs`, `marbhttp-header/src/lib.rs`).
 //
 // Zero proof shortcuts; every function declares complete `requires` and `ensures` contracts.
 
 #![targets("x86_64-linux")]
+
+ghost { from native.List use get_elem? as item_at };
 
 /// Validates RFC 3986 URI port digit count (`1..=5`) and `0..=65535` range without `u16` overflow.
 #[total]
@@ -35,6 +36,8 @@ pub fn validate_ipv6_authority_bounds(
     ensures { close_pos < 2 → result ≡ false }
     ensures { close_pos ≥ total_len → result ≡ false }
     ensures { close_pos + 1 < total_len → has_colon_after ≡ false → result ≡ false }
+    ensures { open_pos ≡ 0 → 2 ≤ close_pos → close_pos + 1 ≡ total_len → result ≡ true }
+    ensures { open_pos ≡ 0 → 2 ≤ close_pos → close_pos + 1 < total_len → has_colon_after ≡ true → result ≡ true }
 {
     if open_pos != 0 || close_pos < 2 || close_pos >= total_len {
         false
@@ -53,6 +56,10 @@ pub fn validate_authority_no_userinfo(has_at: bool, host_len: usize, total_len: 
     ensures { host_len > 255 → result ≡ false }
     ensures { total_len > 261 → result ≡ false }
     ensures { host_len > total_len → result ≡ false }
+    ensures {
+        has_at ≡ false → 1 ≤ host_len → host_len ≤ 255 → total_len ≤ 261 → host_len ≤ total_len
+        → result ≡ true
+    }
 {
     !has_at && host_len >= 1 && host_len <= 255 && total_len <= 261 && host_len <= total_len
 }
@@ -150,4 +157,32 @@ pub fn advance_range_cursor(pos: usize, step: usize, len: usize) -> Option<usize
     } else {
         Some(pos + step)
     }
+}
+
+/// Parses an RFC 3986 decimal port slice (`1..=5` ASCII digits, value `<= 65535`)
+/// without overflow, matching `marbhttp-header-secure/src/uri.rs::parse_port_u16`.
+#[total]
+pub fn parse_port_slice(buf: &[u8]) -> Option<u16>
+    ensures empty_rejected { length buf.now ≡ 0 → result ≡ None }
+    ensures long_rejected { length buf.now > 5 → result ≡ None }
+    ensures bounded { (p : ℕ) → result ≡ Some p → p ≤ 65535 }
+{
+    let n = buf.len();
+    if n == 0 || n > 5 {
+        return None;
+    }
+    let mut i = 0;
+    let mut acc: u64 = 0;
+    while i < n {
+        let b = buf[i];
+        if b < 48 || b > 57 {
+            return None;
+        }
+        acc = acc * 10 + ((b - 48) as u64);
+        if acc > 65535 {
+            return None;
+        }
+        i += 1;
+    }
+    Some(acc as u16)
 }
