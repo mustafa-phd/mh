@@ -3373,6 +3373,43 @@ impl H3TransportDriver {
         self.flush_decoder_out(transport)?;
         transport.stop_sending(sid, code).map_err(|_| H3Error::ConnectionClosed)
     }
+    #[doc = "Resets a WebTransport stream (bidirectional or unidirectional) using a 32-bit WebTransport application error code translated via [`crate::error::wt_error_to_h3`]."]
+    #[inline]
+    pub fn reset_webtransport_stream<T: QuicTransport>(&mut self, transport: &mut T, stream_id: u64, error_code: u32) -> Result<(), H3Error> {
+        self.reset_stream(transport, stream_id, crate::error::wt_error_to_h3(error_code))
+    }
+    #[doc = "Sends `STOP_SENDING` for a WebTransport stream (bidirectional or non-critical unidirectional) using a 32-bit WebTransport application error code translated via [`crate::error::wt_error_to_h3`]."]
+    pub fn stop_sending_webtransport_stream<T: QuicTransport>(&mut self, transport: &mut T, stream_id: u64, error_code: u32) -> Result<(), H3Error> {
+        let code = crate::error::wt_error_to_h3(error_code);
+        if (stream_id & 0x02) != 0 {
+            bail_if!(stream_id > MAX_VARINT, H3Error::IdError);
+            bail_if!(
+                self.is_local_critical_uni(stream_id)
+                    || self.conn.control_stream_id() == Some(stream_id)
+                    || self.conn.qpack_encoder_stream_id() == Some(stream_id)
+                    || self.conn.qpack_decoder_stream_id() == Some(stream_id),
+                H3Error::ClosedCriticalStream
+            );
+            self.close_non_critical_uni(stream_id)?;
+            self.maybe_flush_aborted_wt_children(transport);
+            self.flush_decoder_out(transport)?;
+            return transport.stop_sending(stream_id, code).map_err(|_| H3Error::ConnectionClosed);
+        }
+        self.stop_sending_bidi_stream(transport, stream_id, code)
+    }
+    #[doc = "Sends a `DRAIN_WEBTRANSPORT_SESSION` capsule on an active WebTransport session stream (`fin = false`), marking the session as draining."]
+    #[inline]
+    pub fn drain_webtransport_session<T: QuicTransport>(&mut self, transport: &mut T, session_id: u64) -> Result<usize, H3Error> {
+        bail_if!(!self.conn.is_webtransport_session(session_id), H3Error::FrameUnexpected);
+        self.send_capsule(transport, session_id, &Capsule::DrainWebTransportSession, false)
+    }
+    #[doc = "Sends a `CLOSE_WEBTRANSPORT_SESSION` capsule with a 32-bit application `error_code` and UTF-8 `message` on an active WebTransport session stream (`fin = true`), closing the session, flushing aborted child streams, and rejecting buffered early streams."]
+    pub fn close_webtransport_session_with_error<T: QuicTransport>(&mut self, transport: &mut T, session_id: u64, error_code: u32, message: &[u8]) -> Result<usize, H3Error> {
+        bail_if!(!self.conn.is_webtransport_session(session_id), H3Error::FrameUnexpected);
+        let written = self.send_capsule(transport, session_id, &Capsule::CloseWebTransportSession { error_code, message }, true)?;
+        self.reject_buffered_wt_for_session(transport, session_id);
+        Ok(written)
+    }
 }
 
 #[cfg(any(feature = "tokio-quiche", feature = "quinn-proto"))]

@@ -18,12 +18,20 @@ use crate::{
     varint::{decode_varint, encode_varint_into, varint_len, MAX_VARINT},
     write_atomic,
 };
-use alloc::string::{String, ToString};
-use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use alloc::{
+    borrow::Cow,
+    string::{String, ToString},
+    vec::Vec,
+};
+use core::{
+    fmt,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+};
 use marbhttp_header_secure::{
     _swar::write_u64_slice,
+    base64,
     binary_http::as_dyn_sink,
-    sfv::{self, BareItem},
+    sfv::{self, BareItem, ListMember, ParamEntry, SfvError},
     uri::{percent_decode_cow, percent_encode_cow, EncodeSet},
     ByteSink,
 };
@@ -44,6 +52,8 @@ pub const PROTOCOL_CONNECT_UDP: &[u8] = b"connect-udp";
 pub const PROTOCOL_CONNECT_IP: &[u8] = b"connect-ip";
 #[doc = "RFC 9297 §3.4 Structured Field header enabling the HTTP Capsule Protocol (`capsule-protocol: ?1`)."]
 pub const CAPSULE_PROTOCOL_HEADER: (&[u8], &[u8]) = (b"capsule-protocol", b"?1");
+#[doc = "Lowercase HTTP/3 header name for RFC 9209 `Proxy-Status` (`\"proxy-status\"`)."]
+pub const PROXY_STATUS_HEADER: &[u8] = b"proxy-status";
 
 #[doc = "Decodes a single-pass MASQUE datagram payload (`Context ID` VarInt + payload) per RFC 9298 §5 / RFC 9484 §6."]
 #[inline]
@@ -1230,4 +1240,528 @@ pub fn decrement_ip_ttl(packet: &mut [u8]) -> Result<IpPacketInfo, IpPacketError
         packet[7] = info.ttl;
     }
     Ok(info)
+}
+
+#[inline]
+const fn map_proxy_status_sfv_err(err: SfvError) -> H3Error {
+    match err {
+        SfvError::Overflow => H3Error::BufferTooSmall,
+        _ => H3Error::InvalidHeaderValue,
+    }
+}
+
+/// RFC 9209 §2.3 standard `Proxy-Status` `error` parameter tokens and recommended HTTP status mappings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ProxyErrorType {
+    /// RFC 9209 §2.3.1: `dns_timeout` (recommended HTTP `504`).
+    DnsTimeout,
+    /// RFC 9209 §2.3.2: `dns_error` (recommended HTTP `502`).
+    DnsError,
+    /// RFC 9209 §2.3.3: `destination_not_found` (recommended HTTP `500`).
+    DestinationNotFound,
+    /// RFC 9209 §2.3.4: `destination_unavailable` (recommended HTTP `503`).
+    DestinationUnavailable,
+    /// RFC 9209 §2.3.5: `destination_ip_prohibited` (recommended HTTP `403`).
+    DestinationIpProhibited,
+    /// RFC 9209 §2.3.6: `destination_ip_unroutable` (recommended HTTP `502`).
+    DestinationIpUnroutable,
+    /// RFC 9209 §2.3.7: `connection_refused` (recommended HTTP `502`).
+    ConnectionRefused,
+    /// RFC 9209 §2.3.8: `connection_terminated` (recommended HTTP `502`).
+    ConnectionTerminated,
+    /// RFC 9209 §2.3.9: `connection_timeout` (recommended HTTP `504`).
+    ConnectionTimeout,
+    /// RFC 9209 §2.3.10: `connection_read_timeout` (recommended HTTP `504`).
+    ConnectionReadTimeout,
+    /// RFC 9209 §2.3.11: `connection_write_timeout` (recommended HTTP `504`).
+    ConnectionWriteTimeout,
+    /// RFC 9209 §2.3.12: `connection_limit_reached` (recommended HTTP `503`).
+    ConnectionLimitReached,
+    /// RFC 9209 §2.3.13: `tls_protocol_error` (recommended HTTP `502`).
+    TlsProtocolError,
+    /// RFC 9209 §2.3.14: `tls_certificate_error` (recommended HTTP `502`).
+    TlsCertificateError,
+    /// RFC 9209 §2.3.15: `http_request_denied` (recommended HTTP `403`).
+    HttpRequestDenied,
+    /// RFC 9209 §2.3.16: `http_request_error` (recommended HTTP `400`).
+    HttpRequestError,
+    /// RFC 9209 §2.3.17: `http_response_incomplete` (recommended HTTP `502`).
+    HttpResponseIncomplete,
+    /// RFC 9209 §2.3.18: `http_response_header_section_size` (recommended HTTP `502`).
+    HttpResponseHeaderSectionSize,
+    /// RFC 9209 §2.3.19: `http_response_header_size` (recommended HTTP `502`).
+    HttpResponseHeaderSize,
+    /// RFC 9209 §2.3.20: `http_response_body_size` (recommended HTTP `502`).
+    HttpResponseBodySize,
+    /// RFC 9209 §2.3.21: `http_response_trailer_section_size` (recommended HTTP `502`).
+    HttpResponseTrailerSectionSize,
+    /// RFC 9209 §2.3.22: `http_response_trailer_size` (recommended HTTP `502`).
+    HttpResponseTrailerSize,
+    /// RFC 9209 §2.3.23: `http_response_transfer_coding` (recommended HTTP `502`).
+    HttpResponseTransferCoding,
+    /// RFC 9209 §2.3.24: `http_response_content_coding` (recommended HTTP `502`).
+    HttpResponseContentCoding,
+    /// RFC 9209 §2.3.25: `http_response_timeout` (recommended HTTP `504`).
+    HttpResponseTimeout,
+    /// RFC 9209 §2.3.26: `http_upgrade_failed` (recommended HTTP `502`).
+    HttpUpgradeFailed,
+    /// RFC 9209 §2.3.27: `http_protocol_error` (recommended HTTP `502`).
+    HttpProtocolError,
+    /// RFC 9209 §2.3.28: `proxy_internal_response` (recommended HTTP `500`).
+    ProxyInternalResponse,
+    /// RFC 9209 §2.3.29: `proxy_internal_error` (recommended HTTP `500`).
+    ProxyInternalError,
+    /// RFC 9209 §2.3.30: `proxy_configuration_error` (recommended HTTP `500`).
+    ProxyConfigurationError,
+    /// RFC 9209 §2.3.31: `proxy_loop_detected` (recommended HTTP `502`).
+    ProxyLoopDetected,
+}
+
+impl ProxyErrorType {
+    #[doc = "Returns the RFC 9209 §2.3 wire token string for this proxy error type in O(1)."]
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DnsTimeout => "dns_timeout",
+            Self::DnsError => "dns_error",
+            Self::DestinationNotFound => "destination_not_found",
+            Self::DestinationUnavailable => "destination_unavailable",
+            Self::DestinationIpProhibited => "destination_ip_prohibited",
+            Self::DestinationIpUnroutable => "destination_ip_unroutable",
+            Self::ConnectionRefused => "connection_refused",
+            Self::ConnectionTerminated => "connection_terminated",
+            Self::ConnectionTimeout => "connection_timeout",
+            Self::ConnectionReadTimeout => "connection_read_timeout",
+            Self::ConnectionWriteTimeout => "connection_write_timeout",
+            Self::ConnectionLimitReached => "connection_limit_reached",
+            Self::TlsProtocolError => "tls_protocol_error",
+            Self::TlsCertificateError => "tls_certificate_error",
+            Self::HttpRequestDenied => "http_request_denied",
+            Self::HttpRequestError => "http_request_error",
+            Self::HttpResponseIncomplete => "http_response_incomplete",
+            Self::HttpResponseHeaderSectionSize => "http_response_header_section_size",
+            Self::HttpResponseHeaderSize => "http_response_header_size",
+            Self::HttpResponseBodySize => "http_response_body_size",
+            Self::HttpResponseTrailerSectionSize => "http_response_trailer_section_size",
+            Self::HttpResponseTrailerSize => "http_response_trailer_size",
+            Self::HttpResponseTransferCoding => "http_response_transfer_coding",
+            Self::HttpResponseContentCoding => "http_response_content_coding",
+            Self::HttpResponseTimeout => "http_response_timeout",
+            Self::HttpUpgradeFailed => "http_upgrade_failed",
+            Self::HttpProtocolError => "http_protocol_error",
+            Self::ProxyInternalResponse => "proxy_internal_response",
+            Self::ProxyInternalError => "proxy_internal_error",
+            Self::ProxyConfigurationError => "proxy_configuration_error",
+            Self::ProxyLoopDetected => "proxy_loop_detected",
+        }
+    }
+
+    #[doc = "Returns the RFC 9209 §2.3 wire token bytes for this proxy error type in O(1)."]
+    #[inline]
+    pub const fn as_bytes(self) -> &'static [u8] {
+        self.as_str().as_bytes()
+    }
+
+    #[doc = "Parses an RFC 9209 §2.3 wire token into a [`ProxyErrorType`], returning `None` for unknown extension tokens."]
+    #[inline]
+    pub fn from_token(token: &[u8]) -> Option<Self> {
+        match token {
+            b"dns_timeout" => Some(Self::DnsTimeout),
+            b"dns_error" => Some(Self::DnsError),
+            b"destination_not_found" => Some(Self::DestinationNotFound),
+            b"destination_unavailable" => Some(Self::DestinationUnavailable),
+            b"destination_ip_prohibited" => Some(Self::DestinationIpProhibited),
+            b"destination_ip_unroutable" => Some(Self::DestinationIpUnroutable),
+            b"connection_refused" => Some(Self::ConnectionRefused),
+            b"connection_terminated" => Some(Self::ConnectionTerminated),
+            b"connection_timeout" => Some(Self::ConnectionTimeout),
+            b"connection_read_timeout" => Some(Self::ConnectionReadTimeout),
+            b"connection_write_timeout" => Some(Self::ConnectionWriteTimeout),
+            b"connection_limit_reached" => Some(Self::ConnectionLimitReached),
+            b"tls_protocol_error" => Some(Self::TlsProtocolError),
+            b"tls_certificate_error" => Some(Self::TlsCertificateError),
+            b"http_request_denied" => Some(Self::HttpRequestDenied),
+            b"http_request_error" => Some(Self::HttpRequestError),
+            b"http_response_incomplete" => Some(Self::HttpResponseIncomplete),
+            b"http_response_header_section_size" => Some(Self::HttpResponseHeaderSectionSize),
+            b"http_response_header_size" => Some(Self::HttpResponseHeaderSize),
+            b"http_response_body_size" => Some(Self::HttpResponseBodySize),
+            b"http_response_trailer_section_size" => Some(Self::HttpResponseTrailerSectionSize),
+            b"http_response_trailer_size" => Some(Self::HttpResponseTrailerSize),
+            b"http_response_transfer_coding" => Some(Self::HttpResponseTransferCoding),
+            b"http_response_content_coding" => Some(Self::HttpResponseContentCoding),
+            b"http_response_timeout" => Some(Self::HttpResponseTimeout),
+            b"http_upgrade_failed" => Some(Self::HttpUpgradeFailed),
+            b"http_protocol_error" => Some(Self::HttpProtocolError),
+            b"proxy_internal_response" => Some(Self::ProxyInternalResponse),
+            b"proxy_internal_error" => Some(Self::ProxyInternalError),
+            b"proxy_configuration_error" => Some(Self::ProxyConfigurationError),
+            b"proxy_loop_detected" => Some(Self::ProxyLoopDetected),
+            _ => None,
+        }
+    }
+
+    #[doc = "Returns the RFC 9209 §2.3 recommended HTTP status code (`400`, `403`, `500`, `502`, `503`, or `504`) in O(1)."]
+    #[inline]
+    pub const fn recommended_status_code(self) -> u16 {
+        match self {
+            Self::HttpRequestError => 400,
+            Self::DestinationIpProhibited | Self::HttpRequestDenied => 403,
+            Self::DestinationNotFound | Self::ProxyInternalResponse | Self::ProxyInternalError | Self::ProxyConfigurationError => 500,
+            Self::DestinationUnavailable | Self::ConnectionLimitReached => 503,
+            Self::DnsTimeout | Self::ConnectionTimeout | Self::ConnectionReadTimeout | Self::ConnectionWriteTimeout | Self::HttpResponseTimeout => 504,
+            Self::DnsError
+            | Self::DestinationIpUnroutable
+            | Self::ConnectionRefused
+            | Self::ConnectionTerminated
+            | Self::TlsProtocolError
+            | Self::TlsCertificateError
+            | Self::HttpResponseIncomplete
+            | Self::HttpResponseHeaderSectionSize
+            | Self::HttpResponseHeaderSize
+            | Self::HttpResponseBodySize
+            | Self::HttpResponseTrailerSectionSize
+            | Self::HttpResponseTrailerSize
+            | Self::HttpResponseTransferCoding
+            | Self::HttpResponseContentCoding
+            | Self::HttpUpgradeFailed
+            | Self::HttpProtocolError
+            | Self::ProxyLoopDetected => 502,
+        }
+    }
+
+    #[doc = "Returns the RFC 9209 §2.3 recommended HTTP status code as an ASCII byte slice (e.g. `b\"502\"`) in O(1)."]
+    #[inline]
+    pub const fn recommended_status_bytes(self) -> &'static [u8] {
+        match self.recommended_status_code() {
+            400 => b"400",
+            403 => b"403",
+            500 => b"500",
+            503 => b"503",
+            504 => b"504",
+            _ => b"502",
+        }
+    }
+}
+
+impl fmt::Display for ProxyErrorType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// RFC 9209 §2 proxy identifier in a `Proxy-Status` Structured Field List member (either a Token or String).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ProxyId<'a> {
+    /// RFC 9651 Token proxy identifier (e.g. `example-proxy`).
+    Token(Cow<'a, str>),
+    /// RFC 9651 String proxy identifier (e.g. `"Example Proxy"`).
+    String(Cow<'a, str>),
+}
+
+impl<'a> ProxyId<'a> {
+    #[doc = "Returns the proxy identifier as a string slice."]
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Token(s) | Self::String(s) => s.as_ref(),
+        }
+    }
+}
+
+/// A single hop entry in an RFC 9209 `Proxy-Status` Structured Field List.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ProxyStatusEntry<'a> {
+    #[doc = "Proxy identifier (RFC 9651 Token or String)."]
+    pub proxy: ProxyId<'a>,
+    #[doc = "RFC 9209 §2.1.1 `error` parameter (standard [`ProxyErrorType`] token, if present and recognized)."]
+    pub error: Option<ProxyErrorType>,
+    #[doc = "RFC 9209 §2.1.2 `next-hop` parameter (hostname, IP, or `host:port`)."]
+    pub next_hop: Option<Cow<'a, str>>,
+    #[doc = "RFC 9209 §2.1.3 `next-protocol` parameter (raw ALPN protocol identifier bytes, wire-encoded as an SFV Byte Sequence)."]
+    pub next_protocol: Option<Cow<'a, [u8]>>,
+    #[doc = "RFC 9209 §2.1.4 `received-status` parameter (HTTP status code received from the next hop, `100..=999`)."]
+    pub received_status: Option<u16>,
+    #[doc = "RFC 9209 §2.1.5 `details` parameter (human-readable diagnostic string)."]
+    pub details: Option<Cow<'a, str>>,
+    #[doc = "RFC 9209 §2.3.2 `rcode` extra parameter for `dns_error` (e.g. `\"NXDOMAIN\"`, `\"SERVFAIL\"`)."]
+    pub rcode: Option<Cow<'a, str>>,
+}
+
+#[inline]
+fn is_sfv_token_str(s: &str) -> bool {
+    let b = s.as_bytes();
+    let Some(&first) = b.first() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'*') {
+        return false;
+    }
+    b[1..].iter().all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~' | b':' | b'/'))
+}
+
+impl<'a> ProxyStatusEntry<'a> {
+    #[doc = "Creates a new [`ProxyStatusEntry`], choosing [`ProxyId::Token`] when `proxy` is a valid RFC 9651 Token and [`ProxyId::String`] otherwise."]
+    #[inline]
+    pub fn new(proxy: impl Into<Cow<'a, str>>) -> Self {
+        let proxy = proxy.into();
+        let id = if is_sfv_token_str(proxy.as_ref()) { ProxyId::Token(proxy) } else { ProxyId::String(proxy) };
+        Self::from_id(id)
+    }
+
+    #[doc = "Creates a new [`ProxyStatusEntry`] with an explicit [`ProxyId::Token`]."]
+    #[inline]
+    pub fn with_token(token: impl Into<Cow<'a, str>>) -> Self {
+        Self::from_id(ProxyId::Token(token.into()))
+    }
+
+    #[doc = "Creates a new [`ProxyStatusEntry`] with an explicit [`ProxyId::String`]."]
+    #[inline]
+    pub fn with_string(name: impl Into<Cow<'a, str>>) -> Self {
+        Self::from_id(ProxyId::String(name.into()))
+    }
+
+    #[inline]
+    const fn from_id(proxy: ProxyId<'a>) -> Self {
+        Self { proxy, error: None, next_hop: None, next_protocol: None, received_status: None, details: None, rcode: None }
+    }
+
+    #[doc = "Sets the RFC 9209 `error` parameter."]
+    #[inline]
+    pub const fn with_error(mut self, error: ProxyErrorType) -> Self {
+        self.error = Some(error);
+        self
+    }
+
+    #[doc = "Sets the RFC 9209 `next-hop` parameter."]
+    #[inline]
+    pub fn with_next_hop(mut self, next_hop: impl Into<Cow<'a, str>>) -> Self {
+        self.next_hop = Some(next_hop.into());
+        self
+    }
+
+    #[doc = "Sets the RFC 9209 `next-protocol` parameter (raw ALPN bytes, e.g. `b\"h3\"`)."]
+    #[inline]
+    pub fn with_next_protocol(mut self, next_protocol: impl Into<Cow<'a, [u8]>>) -> Self {
+        self.next_protocol = Some(next_protocol.into());
+        self
+    }
+
+    #[doc = "Sets the RFC 9209 `received-status` parameter (`100..=999`)."]
+    #[inline]
+    pub const fn with_received_status(mut self, status: u16) -> Self {
+        self.received_status = Some(status);
+        self
+    }
+
+    #[doc = "Sets the RFC 9209 `details` parameter."]
+    #[inline]
+    pub fn with_details(mut self, details: impl Into<Cow<'a, str>>) -> Self {
+        self.details = Some(details.into());
+        self
+    }
+
+    #[doc = "Sets the RFC 9209 §2.3.2 `rcode` parameter (for `dns_error`)."]
+    #[inline]
+    pub fn with_rcode(mut self, rcode: impl Into<Cow<'a, str>>) -> Self {
+        self.rcode = Some(rcode.into());
+        self
+    }
+
+    #[doc = "Returns the RFC 9209 recommended HTTP status code for [`Self::error`], defaulting to `502` when no error is set."]
+    #[inline]
+    pub const fn recommended_status_code(&self) -> u16 {
+        match self.error {
+            Some(err) => err.recommended_status_code(),
+            None => 502,
+        }
+    }
+
+    #[doc = "Returns the RFC 9209 recommended HTTP status code bytes for [`Self::error`], defaulting to `b\"502\"` when no error is set."]
+    #[inline]
+    pub const fn recommended_status_bytes(&self) -> &'static [u8] {
+        match self.error {
+            Some(err) => err.recommended_status_bytes(),
+            None => b"502",
+        }
+    }
+}
+
+fn encode_proxy_status_entry_into(entry: &ProxyStatusEntry<'_>, sink: &mut dyn ByteSink) -> Result<(), H3Error> {
+    let bare = match &entry.proxy {
+        ProxyId::Token(s) => BareItem::Token(s.as_bytes()),
+        ProxyId::String(s) => BareItem::String(s.as_bytes()),
+    };
+
+    let mut stack_b64 = [0u8; 64];
+    let mut heap_b64 = Vec::new();
+    let mut params: [ParamEntry<'_>; 6] = [(b"", BareItem::Boolean(false)); 6];
+    let mut n_params = 0usize;
+
+    if let Some(err) = entry.error {
+        params[n_params] = (b"error", BareItem::Token(err.as_bytes()));
+        n_params += 1;
+    }
+    if let Some(ref next_hop) = entry.next_hop {
+        params[n_params] = (b"next-hop", BareItem::String(next_hop.as_bytes()));
+        n_params += 1;
+    }
+    if let Some(ref next_proto) = entry.next_protocol {
+        let raw = next_proto.as_ref();
+        let b64_slice: &[u8] = if raw.is_empty() {
+            b""
+        } else if raw.len() <= 48 {
+            let written = base64::encode_standard(raw, &mut stack_b64);
+            &stack_b64[..written]
+        } else {
+            let b64_len = raw.len().div_ceil(3).checked_mul(4).ok_or(H3Error::InvalidHeaderValue)?;
+            heap_b64.resize(b64_len, 0);
+            let written = base64::encode_standard(raw, &mut heap_b64);
+            &heap_b64[..written]
+        };
+        params[n_params] = (b"next-protocol", BareItem::ByteSequence(b64_slice));
+        n_params += 1;
+    }
+    if let Some(status) = entry.received_status {
+        bail_if!(!(100..=999).contains(&status), H3Error::InvalidHeaderValue);
+        params[n_params] = (b"received-status", BareItem::Integer(status as i64));
+        n_params += 1;
+    }
+    if let Some(ref details) = entry.details {
+        params[n_params] = (b"details", BareItem::String(details.as_bytes()));
+        n_params += 1;
+    }
+    if let Some(ref rcode) = entry.rcode {
+        params[n_params] = (b"rcode", BareItem::String(rcode.as_bytes()));
+        n_params += 1;
+    }
+
+    sfv::encode_item(bare, &params[..n_params], sink).map_err(map_proxy_status_sfv_err)?;
+    Ok(())
+}
+
+#[inline(never)]
+fn encode_proxy_status_entry_dyn(entry: &ProxyStatusEntry<'_>, out: &mut dyn ByteSink) -> Result<usize, H3Error> {
+    write_atomic(out, |sink| encode_proxy_status_entry_into(entry, sink))
+}
+
+#[doc = "Transactionally encodes a single [`ProxyStatusEntry`] as an RFC 9209 / RFC 9651 Structured Field Item into `out`."]
+#[inline(always)]
+pub fn encode_proxy_status_entry<S: ByteSink + ?Sized>(entry: &ProxyStatusEntry<'_>, out: &mut S) -> Result<usize, H3Error> {
+    encode_proxy_status_entry_dyn(entry, &mut as_dyn_sink(out))
+}
+
+#[inline(never)]
+fn encode_proxy_status_dyn(entries: &[ProxyStatusEntry<'_>], out: &mut dyn ByteSink) -> Result<usize, H3Error> {
+    bail_if!(entries.is_empty(), H3Error::InvalidHeaderValue);
+    write_atomic(out, |sink| {
+        for (idx, entry) in entries.iter().enumerate() {
+            if idx > 0 {
+                sink.try_extend_from_slice(b", ")?;
+            }
+            encode_proxy_status_entry_into(entry, sink)?;
+        }
+        Ok(())
+    })
+}
+
+#[doc = "Transactionally encodes a non-empty slice of [`ProxyStatusEntry`] hops as an RFC 9209 `Proxy-Status` Structured Field List into `out`."]
+#[inline(always)]
+pub fn encode_proxy_status<S: ByteSink + ?Sized>(entries: &[ProxyStatusEntry<'_>], out: &mut S) -> Result<usize, H3Error> {
+    encode_proxy_status_dyn(entries, &mut as_dyn_sink(out))
+}
+
+fn unescape_sfv_str<'a>(raw: &'a [u8]) -> Result<Cow<'a, str>, H3Error> {
+    if raw.contains(&b'\\') {
+        let mut buf = Vec::with_capacity(raw.len());
+        sfv::unescape_string(raw, &mut buf).map_err(map_proxy_status_sfv_err)?;
+        let s = String::from_utf8(buf).map_err(|_| H3Error::InvalidHeaderValue)?;
+        Ok(Cow::Owned(s))
+    } else {
+        let s = core::str::from_utf8(raw).map_err(|_| H3Error::InvalidHeaderValue)?;
+        Ok(Cow::Borrowed(s))
+    }
+}
+
+#[doc = "Parses an RFC 9209 `Proxy-Status` Structured Field List in a single pass.\n\nExtracts each proxy hop (Token or String) and known parameters (`error`, `next-hop`, `next-protocol`, `received-status`, `details`, `rcode`), tolerating unknown extension parameters and unknown `error` tokens while rejecting empty lists, inner lists, invalid parameter types, or malformed RFC 9651 syntax with [`H3Error::InvalidHeaderValue`]."]
+pub fn parse_proxy_status(header_value: &[u8]) -> Result<Vec<ProxyStatusEntry<'_>>, H3Error> {
+    let mut entries = Vec::new();
+    for member in sfv::parse_list(header_value) {
+        let member = member.map_err(map_proxy_status_sfv_err)?;
+        let ListMember::Item(item) = member else {
+            return Err(H3Error::InvalidHeaderValue);
+        };
+        let proxy = match item.bare {
+            BareItem::Token(raw) => ProxyId::Token(Cow::Borrowed(core::str::from_utf8(raw).map_err(|_| H3Error::InvalidHeaderValue)?)),
+            BareItem::String(raw) => ProxyId::String(unescape_sfv_str(raw)?),
+            _ => return Err(H3Error::InvalidHeaderValue),
+        };
+        let mut entry = ProxyStatusEntry::from_id(proxy);
+        for (key, val) in item.params.iter() {
+            match key {
+                b"error" => {
+                    let BareItem::Token(tok) = val else {
+                        return Err(H3Error::InvalidHeaderValue);
+                    };
+                    entry.error = ProxyErrorType::from_token(tok);
+                }
+                b"next-hop" => match val {
+                    BareItem::String(raw) => entry.next_hop = Some(unescape_sfv_str(raw)?),
+                    BareItem::Token(raw) => entry.next_hop = Some(Cow::Borrowed(core::str::from_utf8(raw).map_err(|_| H3Error::InvalidHeaderValue)?)),
+                    _ => return Err(H3Error::InvalidHeaderValue),
+                },
+                b"next-protocol" => {
+                    let BareItem::ByteSequence(raw) = val else {
+                        return Err(H3Error::InvalidHeaderValue);
+                    };
+                    if raw.is_empty() {
+                        entry.next_protocol = Some(Cow::Borrowed(&[]));
+                    } else {
+                        let max_len = (raw.len() / 4) * 3;
+                        let mut decoded = alloc::vec![0u8; max_len];
+                        let (dec_len, bad) = base64::decode_standard_ct(raw, &mut decoded).ok_or(H3Error::InvalidHeaderValue)?;
+                        bail_if!(bad != 0, H3Error::InvalidHeaderValue);
+                        decoded.truncate(dec_len);
+                        entry.next_protocol = Some(Cow::Owned(decoded));
+                    }
+                }
+                b"received-status" => {
+                    let BareItem::Integer(code) = val else {
+                        return Err(H3Error::InvalidHeaderValue);
+                    };
+                    bail_if!(!(100..=999).contains(&code), H3Error::InvalidHeaderValue);
+                    entry.received_status = Some(code as u16);
+                }
+                b"details" => {
+                    let BareItem::String(raw) = val else {
+                        return Err(H3Error::InvalidHeaderValue);
+                    };
+                    entry.details = Some(unescape_sfv_str(raw)?);
+                }
+                b"rcode" => {
+                    let BareItem::String(raw) = val else {
+                        return Err(H3Error::InvalidHeaderValue);
+                    };
+                    entry.rcode = Some(unescape_sfv_str(raw)?);
+                }
+                _ => {}
+            }
+        }
+        entries.push(entry);
+    }
+    bail_if!(entries.is_empty(), H3Error::InvalidHeaderValue);
+    Ok(entries)
+}
+
+#[doc = "Builds RFC 9209 MASQUE error response headers pairing the recommended HTTP `:status` for `error` with a pre-encoded `proxy-status` header value."]
+#[inline]
+pub const fn masque_error_response_headers(error: ProxyErrorType, encoded_proxy_status: &[u8]) -> [(&[u8], &[u8]); 2] {
+    [(b":status", error.recommended_status_bytes()), (PROXY_STATUS_HEADER, encoded_proxy_status)]
+}
+
+#[doc = "Transactionally encodes `entry` into `out` as an RFC 9209 `Proxy-Status` header value and returns `(recommended_status_bytes, bytes_written)` for constructing a MASQUE error response."]
+#[inline]
+pub fn encode_masque_error_response<S: ByteSink + ?Sized>(entry: &ProxyStatusEntry<'_>, out: &mut S) -> Result<(&'static [u8], usize), H3Error> {
+    let written = encode_proxy_status_entry(entry, out)?;
+    Ok((entry.recommended_status_bytes(), written))
 }
