@@ -1133,7 +1133,7 @@ pub(crate) fn host_valid_fast_sse2(buf: &[u8], hs: Span) -> bool {
     }
     let (bh, mut dm): (u32, u32) = {
         #[cfg(all(target_feature = "avx2", not(feature = "simd-tier-override")))]
-        if buf.len() >= 32 {
+        let avx2_hit = if buf.len() >= 32 {
             // SAFETY: AVX2 is enabled at compile time and `buf.len() >= 32`, `off + len <= buf.len()`.
             unsafe {
                 let (at, sh) = if off + len >= 32 { (off + len - 32, 32 - len) } else { (0, off) };
@@ -1143,27 +1143,21 @@ pub(crate) fn host_valid_fast_sse2(buf: &[u8], hs: Span) -> bool {
                     _mm256_or_si256(_mm256_cmpgt_epi8(_mm256_add_epi8(hd, _mm256_set1_epi8(83)), _mm256_set1_epi8(-116)), _mm256_cmpeq_epi8(hd, _mm256_set1_epi8(b'/' as i8))),
                 );
                 let (b, d) = (_mm256_movemask_epi8(_mm256_and_si256(bad_a, bad_n)) as u32, _mm256_movemask_epi8(_mm256_cmpeq_epi8(hd, _mm256_set1_epi8(b'.' as i8))) as u32);
-                if off + len >= 32 {
+                Some(if off + len >= 32 {
                     (b >> sh, d >> sh)
                 } else {
                     let m = if len == 32 { u32::MAX } else { (1u32 << len) - 1 };
                     ((b >> sh) & m, (d >> sh) & m)
-                }
-            }
-        } else if len <= 16 {
-            if off + len >= 16 {
-                let ((b, d), sh) = (host16_sse2(buf, off + len - 16), 16 - len);
-                (b >> sh, d >> sh)
-            } else {
-                let ((b, d), m) = (host16_sse2(buf, 0), (1u32 << len) - 1);
-                ((b >> off) & m, (d >> off) & m)
+                })
             }
         } else {
-            let ((b0, d0), (b1, d1), sh) = (host16_sse2(buf, off), host16_sse2(buf, off + len - 16), len - 16);
-            (b0 | (b1 << sh), d0 | (d1 << sh))
-        }
+            None
+        };
         #[cfg(not(all(target_feature = "avx2", not(feature = "simd-tier-override"))))]
-        if len <= 16 {
+        let avx2_hit: Option<(u32, u32)> = None;
+        if let Some(pair) = avx2_hit {
+            pair
+        } else if len <= 16 {
             if off + len >= 16 {
                 let ((b, d), sh) = (host16_sse2(buf, off + len - 16), 16 - len);
                 (b >> sh, d >> sh)
@@ -1194,7 +1188,7 @@ pub(crate) fn host_valid_fast_sse2(buf: &[u8], hs: Span) -> bool {
         return false;
     }
     let last_off = if dm == 0 { 0 } else { 32 - dm.leading_zeros() as usize };
-    !buf[off + last_off].is_ascii_digit()
+    !buf[off + last_off].is_ascii_digit() || (!had_tdot && rlen <= 15 && dm.count_ones() == 3 && marbhttp_header_secure::uri::_fast_canonical_ipv4(&buf[off..off + rlen]))
 }
 #[cfg(target_arch = "x86_64")]
 #[inline]
@@ -3101,8 +3095,32 @@ cfg_tier!(avx2 macro_rules! blank_search_avx2_body { ($buf:expr, $hs:expr, $tot:
         let hit = _mm256_subs_epu8(v23, _mm256_min_epu8(pair_score!(bp), pair_score!(bp + 32)));
         if _mm256_testz_si256(hit, hit) != 0 { bp += 64; }
     }
-    'bs: { avx2_scan_128!(ptr, bp, $tot, |o| avx2_blank_hit32!(ptr, lf, v14, o), |base, m| { let mut m = m; while m != 0 { let at = base + m.trailing_zeros() as usize; avx2_blank_check!(ptr, $tot, at, |e, c| { found = Some((e, c)); break 'bs; }); m &= m - 1; } }, |sb| if *ptr.add(sb - 1) == b'\n' { avx2_blank_check!(ptr, $tot, sb, |e, c| { found = Some((e, c)); break 'bs; }); }); }
-    found
+    if bp + 64 > $tot && $tot >= 33 {
+        if bp < $tot {
+            if bp + 32 < $tot {
+                let mut m0 = _mm256_movemask_epi8(avx2_blank_hit32!(ptr, lf, v14, bp)) as u32;
+                while m0 != 0 {
+                    let at = bp + m0.trailing_zeros() as usize;
+                    avx2_blank_check!(ptr, $tot, at, |e, c| { found = Some((e, c)); break; });
+                    m0 &= m0 - 1;
+                }
+            }
+            if found.is_none() {
+                let at0 = $tot - 32;
+                let skip = bp.saturating_sub(at0);
+                let mut m1 = (_mm256_movemask_epi8(avx2_blank_hit32!(ptr, lf, v14, at0)) as u32) & !((1u32 << skip) - 1);
+                while m1 != 0 {
+                    let at = at0 + m1.trailing_zeros() as usize;
+                    avx2_blank_check!(ptr, $tot, at, |e, c| { found = Some((e, c)); break; });
+                    m1 &= m1 - 1;
+                }
+            }
+        }
+        found
+    } else {
+        'bs: { avx2_scan_128!(ptr, bp, $tot, |o| avx2_blank_hit32!(ptr, lf, v14, o), |base, m| { let mut m = m; while m != 0 { let at = base + m.trailing_zeros() as usize; avx2_blank_check!(ptr, $tot, at, |e, c| { found = Some((e, c)); break 'bs; }); m &= m - 1; } }, |sb| if *ptr.add(sb - 1) == b'\n' { avx2_blank_check!(ptr, $tot, sb, |e, c| { found = Some((e, c)); break 'bs; }); }); }
+        found
+    }
 }}; });
 def_avx2_fn!(
     fn blank_search_avx2(buf: &[u8], hs: usize, tot: usize) -> Option<usize> {

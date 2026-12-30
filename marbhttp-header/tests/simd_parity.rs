@@ -4,49 +4,9 @@ use marbhttp_header::{
     uri, Request, Response, Status as CompatStatus, EMPTY_HEADER,
 };
 
-#[cfg(feature = "simd-tier-override")]
-mod tier_override {
-    use std::sync::Mutex;
-
-    static TIER_LOCK: Mutex<()> = Mutex::new(());
-
-    pub struct TierGuard {
-        prev: u8,
-        _lock: std::sync::MutexGuard<'static, ()>,
-    }
-
-    impl TierGuard {
-        pub fn set(mask: u8) -> Self {
-            let lock = TIER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let prev = marbhttp_header::__set_simd_tier_cap(mask);
-            Self { prev, _lock: lock }
-        }
-    }
-
-    impl Drop for TierGuard {
-        fn drop(&mut self) {
-            marbhttp_header::__set_simd_tier_cap(self.prev);
-        }
-    }
-}
-
-fn eval_base<T>(f: impl FnOnce() -> T) -> T {
-    #[cfg(feature = "simd-tier-override")]
-    let _g = tier_override::TierGuard::set(0);
-    f()
-}
-
-fn check_all_tiers<T: PartialEq + core::fmt::Debug>(base: &T, label: &str, f: impl Fn() -> T) {
-    #[cfg(feature = "simd-tier-override")]
-    for cap in [1u8, 3u8, 7u8] {
-        let _g = tier_override::TierGuard::set(cap);
-        assert_eq!(&f(), base, "{label} parity mismatch at cap={cap}");
-    }
-    #[cfg(not(feature = "simd-tier-override"))]
-    {
-        assert_eq!(&f(), base, "{label} determinism mismatch");
-    }
-}
+#[path = "common/tiers.rs"]
+mod tiers;
+use tiers::with_all_tiers;
 
 fn push_padded(out: &mut Vec<Vec<u8>>, pre: &[u8], fill: u8, pads: &[usize], suf: &[u8]) {
     for &pad in pads {
@@ -168,14 +128,13 @@ fn eval_resp(raw: &[u8], cfg: &SecureConfig) -> RespSnapshot {
 #[test]
 fn simd_tier_differential_parity_all_apis() {
     let (reqs, resps, cfg) = (build_request_corpus(), build_response_corpus(), SecureConfig::default().with_max_headers(80));
-    let (base_reqs, base_resps): (Vec<ReqSnapshot>, Vec<RespSnapshot>) = eval_base(|| (reqs.iter().map(|r| eval_req(r, &cfg)).collect(), resps.iter().map(|r| eval_resp(r, &cfg)).collect()));
+    let (base_reqs, base_resps): (Vec<ReqSnapshot>, Vec<RespSnapshot>) = with_all_tiers("req/resp", || (reqs.iter().map(|r| eval_req(r, &cfg)).collect(), resps.iter().map(|r| eval_resp(r, &cfg)).collect()));
     for (i, (r, _, _)) in base_reqs.iter().enumerate() {
         assert_eq!((&r.sec, &r.sec), (&r.sec_resume_full, &r.sec_resume_split), "req sec resume mismatch at idx={i}");
     }
     for (i, r) in base_resps.iter().enumerate() {
         assert_eq!((&r.sec, &r.sec), (&r.sec_resume_full, &r.sec_resume_split), "resp sec resume mismatch at idx={i}");
     }
-    check_all_tiers(&(base_reqs, base_resps), "req/resp", || (reqs.iter().map(|r| eval_req(r, &cfg)).collect(), resps.iter().map(|r| eval_resp(r, &cfg)).collect()));
 }
 
 #[test]
@@ -197,11 +156,9 @@ fn simd_tier_parity_uri_and_range_boundaries() {
     }
 
     let ranges = "bytes=0-499|bytes=0-12345678901|bytes=0-123456789012|bytes=0-12345678901234567|bytes=0-12345678901234567890123|bytes=0-123456789012345678901234|bytes=0-9, 10-19, 20-29, 30-39, 40-49|bytes=-500|bytes=100-|bytes=99999999999999999999-100";
-    let eval_ur = || {
+    with_all_tiers("uri/range", || {
         (targets.iter().map(|t| uri::parse_target_bytes(t)).collect::<Vec<_>>(), ranges.split('|').map(|r| range::parse_range_header(r.as_bytes()).and_then(|it| it.collect::<Result<Vec<_>, _>>())).collect::<Vec<_>>())
-    };
-    let base = eval_base(eval_ur);
-    check_all_tiers(&base, "uri/range", eval_ur);
+    });
 }
 
 #[test]
@@ -232,10 +189,9 @@ fn simd_tier_parity_fused_limits_and_lazy_get_all() {
         (ok_res, err_res, dups, checked, folded, cl, res_plain)
     };
 
-    let base = eval_base(eval_extra);
+    let base = with_all_tiers("extra", eval_extra);
     assert!(matches!(base.0, Ok(SecureStatus::Complete(_))));
     assert_eq!((base.1, &base.2, &base.3, base.4, &base.5, base.6), (Err(span::SecureError::TooLarge), &vec![b"a".to_vec(), b"b".to_vec()], &Ok(Some(b"42".to_vec())), false, &Some(b"42".to_vec()), Ok(req.len())));
-    check_all_tiers(&base, "extra", eval_extra);
 }
 
 #[test]
@@ -315,7 +271,7 @@ Connection: keep-alive\r\n\r\n";
         (parsed_hdrs, short_hdrs, parsed_req, range_into, pct_results, lazy_vals)
     };
 
-    let base = eval_base(eval_suite);
+    let base = with_all_tiers("avx2/range/percent/lazy", eval_suite);
     assert!(base.0.is_ok() && base.1[0].is_ok() && base.1[1].is_ok() && base.1[2] == Err(span::Error::Invalid) && base.2.is_ok() && base.4[0].1.is_ok());
     assert_eq!(
         (&base.3[0], &base.3[4], &base.3[6], &base.4[5].1, base.5 .1, &base.5 .2, &base.5 .5, base.5 .6.len(), base.5 .8),
@@ -331,7 +287,6 @@ Connection: keep-alive\r\n\r\n";
             false
         )
     );
-    check_all_tiers(&base, "avx2/range/percent/lazy", eval_suite);
 }
 
 #[test]
@@ -375,7 +330,7 @@ fn avx2_fused_secure_request_parity_across_tiers() {
             .collect::<Vec<_>>()
     };
 
-    let base = eval_base(eval_all);
+    let base = with_all_tiers("fused secure request", eval_all);
     assert!(base[0].is_ok() && base[1].as_ref().unwrap().3 && base[1].as_ref().unwrap().4 && base[6].as_ref().unwrap().2 == Some(42));
     for (idx, err) in [
         (2, span::SecureError::DuplicateHost),
@@ -387,7 +342,6 @@ fn avx2_fused_secure_request_parity_across_tiers() {
     ] {
         assert_eq!(base[idx], Err(err));
     }
-    check_all_tiers(&base, "fused secure request", eval_all);
 }
 
 #[test]
@@ -423,7 +377,7 @@ fn simd_tier_parity_resume_full_header_slice() {
         (out, rr, sr, pr, sp)
     };
 
-    let base = eval_base(eval_resume_full);
+    let base = with_all_tiers("resume full header slice", eval_resume_full);
     for &(r1, r2) in &base.0 {
         assert_eq!((r1, r2), (Err(span::Error::Incomplete), Err(span::Error::TooManyHeaders)));
     }
@@ -436,7 +390,6 @@ fn simd_tier_parity_resume_full_header_slice() {
             (Ok(SecureResponseStatus::Partial), Err(span::SecureError::TooLarge)),
         )
     );
-    check_all_tiers(&base, "resume full header slice", eval_resume_full);
 }
 
 #[test]
@@ -472,13 +425,12 @@ fn simd_tier_parity_header_index_and_index_headers_into() {
 
         (bi1, idx1, idx1.get(KnownHeader::ContentLength, &boundary_req, act1).map(|v| v.to_vec()), bi2, err2, s_host, s_cl)
     };
-    let base = eval_base(eval_idx);
+    let base = with_all_tiers("header_index and index_headers_into", eval_idx);
     assert_eq!(base.0, base.1);
     assert_eq!(base.2.as_deref(), Some(b"123".as_slice()));
     assert_eq!(base.4, span::Error::Invalid);
     assert_eq!(base.5.as_deref(), Some(b"synth.example".as_slice()));
     assert_eq!(base.6.as_deref(), Some(b"9".as_slice()));
-    check_all_tiers(&base, "header_index and index_headers_into", eval_idx);
 }
 
 #[test]
@@ -524,8 +476,7 @@ fn simd_tier_parity_compat_short_error_restoration() {
         }
         results
     };
-    let base = eval_base(eval_compat);
-    check_all_tiers(&base, "compat short error restoration", eval_compat);
+    with_all_tiers("compat short error restoration", eval_compat);
 }
 
 #[test]
@@ -561,9 +512,8 @@ fn simd_tier_parity_lazy_batch_iter_and_folded_tiers() {
         let folds = fold_cases.iter().map(|&raw| lazy::has_folded_line(raw, &lazy::parse_head(raw).unwrap().0)).collect::<Vec<_>>();
         (by_next, folds)
     };
-    let base = eval_base(eval_lazy);
+    let base = with_all_tiers("lazy batch iter and folded tiers", eval_lazy);
     assert_eq!(base.1, vec![false, true, false, true, true]);
-    check_all_tiers(&base, "lazy batch iter and folded tiers", eval_lazy);
 }
 
 #[test]
@@ -593,8 +543,7 @@ fn simd_tier_parity_resume_64b_splits_and_pipelined() {
         assert_eq!(r_full, head_len);
         outs
     };
-    let base = eval_base(eval_pipe);
-    check_all_tiers(&base, "resume 64B splits and pipelined", eval_pipe);
+    with_all_tiers("resume 64B splits and pipelined", eval_pipe);
 }
 
 #[test]
@@ -647,6 +596,5 @@ fn simd_tier_parity_short_rest_targets_and_max_target() {
         }
         (results, inv_res)
     };
-    let base = eval_base(eval_short);
-    check_all_tiers(&base, "short REST targets and max_target", eval_short);
+    with_all_tiers("short REST targets and max_target", eval_short);
 }

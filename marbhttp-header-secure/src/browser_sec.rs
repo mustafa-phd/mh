@@ -577,6 +577,19 @@ impl Default for HardenedResponseHeaders<'_> {
     }
 }
 
+macro_rules! def_hardened_opt_setters {
+    ($( $(#[$m:meta])* $fn_name:ident ($field:ident : $ty:ty) ),+ $(,)?) => {
+        $(
+            $(#[$m])*
+            #[inline(always)]
+            pub const fn $fn_name(mut self, value: Option<$ty>) -> Self {
+                self.$field = value;
+                self
+            }
+        )+
+    };
+}
+
 impl<'a> HardenedResponseHeaders<'a> {
     /// Returns the Helmet-compatible hardened response header defaults.
     #[inline]
@@ -596,81 +609,29 @@ impl<'a> HardenedResponseHeaders<'a> {
         }
     }
 
-    /// Sets or clears `Cross-Origin-Opener-Policy`.
-    #[inline(always)]
-    pub const fn with_coop(mut self, coop: Option<CrossOriginOpenerPolicy>) -> Self {
-        self.coop = coop;
-        self
-    }
-
-    /// Sets or clears `Cross-Origin-Embedder-Policy`.
-    #[inline(always)]
-    pub const fn with_coep(mut self, coep: Option<CrossOriginEmbedderPolicy>) -> Self {
-        self.coep = coep;
-        self
-    }
-
-    /// Sets or clears `Cross-Origin-Resource-Policy`.
-    #[inline(always)]
-    pub const fn with_corp(mut self, corp: Option<CrossOriginResourcePolicy>) -> Self {
-        self.corp = corp;
-        self
-    }
-
-    /// Sets or clears `Origin-Agent-Cluster`.
-    #[inline(always)]
-    pub const fn with_origin_agent_cluster(mut self, oac: Option<OriginAgentCluster>) -> Self {
-        self.origin_agent_cluster = oac;
-        self
-    }
-
-    /// Sets or clears `Referrer-Policy`.
-    #[inline(always)]
-    pub const fn with_referrer_policy(mut self, rp: Option<ReferrerPolicy>) -> Self {
-        self.referrer_policy = rp;
-        self
-    }
-
-    /// Sets or clears `X-Content-Type-Options`.
-    #[inline(always)]
-    pub const fn with_x_content_type_options(mut self, xcto: Option<XContentTypeOptions>) -> Self {
-        self.x_content_type_options = xcto;
-        self
-    }
-
-    /// Sets or clears `X-Frame-Options`.
-    #[inline(always)]
-    pub const fn with_x_frame_options(mut self, xfo: Option<XFrameOptions>) -> Self {
-        self.x_frame_options = xfo;
-        self
-    }
-
-    /// Sets or clears `X-DNS-Prefetch-Control`.
-    #[inline(always)]
-    pub const fn with_x_dns_prefetch_control(mut self, dns: Option<XDnsPrefetchControl>) -> Self {
-        self.x_dns_prefetch_control = dns;
-        self
-    }
-
-    /// Sets or clears `X-Permitted-Cross-Domain-Policies`.
-    #[inline(always)]
-    pub const fn with_x_permitted_cross_domain_policies(mut self, pcdp: Option<XPermittedCrossDomainPolicies>) -> Self {
-        self.x_permitted_cross_domain_policies = pcdp;
-        self
-    }
-
-    /// Sets or clears `Permissions-Policy`.
-    #[inline(always)]
-    pub const fn with_permissions_policy(mut self, policy: Option<PermissionsPolicy<'a>>) -> Self {
-        self.permissions_policy = policy;
-        self
-    }
-
-    /// Sets or clears `Clear-Site-Data`.
-    #[inline(always)]
-    pub const fn with_clear_site_data(mut self, clear: Option<ClearSiteData>) -> Self {
-        self.clear_site_data = clear;
-        self
+    def_hardened_opt_setters! {
+        /// Sets or clears `Cross-Origin-Opener-Policy`.
+        with_coop(coop: CrossOriginOpenerPolicy),
+        /// Sets or clears `Cross-Origin-Embedder-Policy`.
+        with_coep(coep: CrossOriginEmbedderPolicy),
+        /// Sets or clears `Cross-Origin-Resource-Policy`.
+        with_corp(corp: CrossOriginResourcePolicy),
+        /// Sets or clears `Origin-Agent-Cluster`.
+        with_origin_agent_cluster(origin_agent_cluster: OriginAgentCluster),
+        /// Sets or clears `Referrer-Policy`.
+        with_referrer_policy(referrer_policy: ReferrerPolicy),
+        /// Sets or clears `X-Content-Type-Options`.
+        with_x_content_type_options(x_content_type_options: XContentTypeOptions),
+        /// Sets or clears `X-Frame-Options`.
+        with_x_frame_options(x_frame_options: XFrameOptions),
+        /// Sets or clears `X-DNS-Prefetch-Control`.
+        with_x_dns_prefetch_control(x_dns_prefetch_control: XDnsPrefetchControl),
+        /// Sets or clears `X-Permitted-Cross-Domain-Policies`.
+        with_x_permitted_cross_domain_policies(x_permitted_cross_domain_policies: XPermittedCrossDomainPolicies),
+        /// Sets or clears `Permissions-Policy`.
+        with_permissions_policy(permissions_policy: PermissionsPolicy<'a>),
+        /// Sets or clears `Clear-Site-Data`.
+        with_clear_site_data(clear_site_data: ClearSiteData),
     }
 
     /// Invokes `emit(name, value)` for each configured header in deterministic order without heap allocation.

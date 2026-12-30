@@ -1507,9 +1507,22 @@ fn finish_secure_req(b: &[u8], pre: &[u8], h: &RequestHead, init: &[Header], (pa
         && (path_ok || origin_target_fast_fallback(pre, h.path.off as usize, h.path.len as usize))
         && let Some(pre_n) = pre.get(..n)
     {
-        let scan = if sec_mask == 0 { Some(FramingState::_empty_fused()) } else { FramingState::_scan_fused_masked::<false>(pre_n, init, sec_mask, h.version, 0, g) };
+        let (scan, host) = if sec_mask == 0 {
+            (Some(FramingState::_empty_fused()), None)
+        } else if sec_mask == 1
+            && let Some(h0) = init.first()
+            && h0.name.len == 4
+            && (h0.name.off as usize) + 4 <= pre_n.len()
+            && marbhttp_header_secure::_swar::is_host_w4(crate::simd::read_le_u32(pre_n, h0.name.off as usize) | 0x2020_2020)
+        {
+            (Some(FramingState::_empty_fused()), Some(h0.value))
+        } else if let Some(s) = FramingState::_scan_fused_masked::<false>(pre_n, init, sec_mask, h.version, 0, g) {
+            (Some(s), s.host_span())
+        } else {
+            (None, None)
+        };
         if let Some(scan) = scan {
-            let (simple, host) = (scan.is_simple(), scan.host_span());
+            let simple = scan.is_simple();
             if h.version == 1 && host.is_none() {
                 if simple {
                     return Err(SecureError::MissingHost);

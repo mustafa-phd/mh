@@ -170,7 +170,13 @@ fn unified_uri_pchar_and_dot_segment_normalizers() {
 
 #[test]
 fn validate_collapsed_bailout_resume_preserves_semantics() {
-    let cfg = SecureConfig::new();
+    let (cfg, strict_cfg) = (SecureConfig::new(), SecureConfig::new().with_strict_no_underscores(true));
+    let (m, p) = (Span { off: 0, len: 3 }, Span { off: 4, len: 3 });
+    let assert_both = |raw: &[u8], hs: &[Header], c: &SecureConfig, err: SecureError| {
+        assert_eq!(validate_request_headers_strict(raw, hs, c, Some(p), 1, Some(m)), Err(err));
+        assert_eq!(validate_preparsed_request_headers(raw, hs, c, Some(p), 1, Some(m)), Err(err));
+    };
+
     // Valid prefix headers followed by a duplicate Host header (triggers bailout at idx 2)
     let raw = b"GET /ok HTTP/1.1\r\nHost: a.example\r\nUser-Agent: test\r\nHost: b.example\r\n\r\n";
     let hs = [
@@ -178,22 +184,12 @@ fn validate_collapsed_bailout_resume_preserves_semantics() {
         Header { name: Span { off: 35, len: 10 }, value: Span { off: 47, len: 4 } },
         Header { name: Span { off: 53, len: 4 }, value: Span { off: 59, len: 9 } },
     ];
-    let m = Span { off: 0, len: 3 };
-    let p = Span { off: 4, len: 3 };
-    assert_eq!(validate_request_headers_strict(raw, &hs, &cfg, Some(p), 1, Some(m)), Err(SecureError::DuplicateHost));
-    assert_eq!(validate_preparsed_request_headers(raw, &hs, &cfg, Some(p), 1, Some(m)), Err(SecureError::DuplicateHost));
+    assert_both(raw, &hs, &cfg, SecureError::DuplicateHost);
 
-    // Valid prefix followed by bare LF on header 1
-    let raw_lf = b"GET /ok HTTP/1.1\r\nHost: a.example\r\nX-Foo: bar\n\r\n";
+    // Valid prefix followed by bare LF on header 1, or underscore header under strict_no_underscores
     let hs_lf = [Header { name: Span { off: 18, len: 4 }, value: Span { off: 24, len: 9 } }, Header { name: Span { off: 35, len: 5 }, value: Span { off: 42, len: 3 } }];
-    assert_eq!(validate_request_headers_strict(raw_lf, &hs_lf, &cfg, Some(p), 1, Some(m)), Err(SecureError::BareLineEnding));
-    assert_eq!(validate_preparsed_request_headers(raw_lf, &hs_lf, &cfg, Some(p), 1, Some(m)), Err(SecureError::BareLineEnding));
-
-    // Valid prefix followed by underscore header when strict_no_underscores is enabled
-    let strict_cfg = SecureConfig::new().with_strict_no_underscores(true);
-    let raw_us = b"GET /ok HTTP/1.1\r\nHost: a.example\r\nX_Foo: bar\r\n\r\n";
-    assert_eq!(validate_request_headers_strict(raw_us, &hs_lf, &strict_cfg, Some(p), 1, Some(m)), Err(SecureError::UnderscoreInHeaderName));
-    assert_eq!(validate_preparsed_request_headers(raw_us, &hs_lf, &strict_cfg, Some(p), 1, Some(m)), Err(SecureError::UnderscoreInHeaderName));
+    assert_both(b"GET /ok HTTP/1.1\r\nHost: a.example\r\nX-Foo: bar\n\r\n", &hs_lf, &cfg, SecureError::BareLineEnding);
+    assert_both(b"GET /ok HTTP/1.1\r\nHost: a.example\r\nX_Foo: bar\r\n\r\n", &hs_lf, &strict_cfg, SecureError::UnderscoreInHeaderName);
 }
 
 #[test]
@@ -208,32 +204,19 @@ fn validate_response_ex_single_pass_priority_and_delegation() {
     ];
     let all_clean = ValidationProvenance { valid_name: 0b1111, valid_value: 0b1111, non_forbidden: 0b1111, valid_pchar: 0 };
     let (head_ex, prio) = validate_response_ex::<true, true>(&hs, buf, all_clean, &cfg).unwrap();
-    assert_eq!(head_ex.status, 200);
-    assert_eq!(head_ex.content_length, Some(12));
-    assert_eq!(prio, Some(ExtensiblePriority::new(5, true)));
+    assert_eq!((head_ex.status, head_ex.content_length, prio), (200, Some(12), Some(ExtensiblePriority::new(5, true))));
 
-    // Slow-path provenance (default = 0) produces identical result
-    let (head_slow, prio_slow) = validate_response_ex::<false, true>(&hs, buf, ValidationProvenance::default(), &cfg).unwrap();
-    assert_eq!(head_slow, head_ex);
-    assert_eq!(prio_slow, prio);
-
-    // validate_response delegates cleanly
-    let head = validate_response::<true>(&hs, buf, all_clean, &cfg).unwrap();
-    assert_eq!(head, head_ex);
+    // Slow-path provenance (default = 0) and validate_response delegation produce identical results
+    assert_eq!(validate_response_ex::<false, true>(&hs, buf, ValidationProvenance::default(), &cfg).unwrap(), (head_ex, prio));
+    assert_eq!(validate_response::<true>(&hs, buf, all_clean, &cfg).unwrap(), head_ex);
 
     // Out-of-range urgency in valid SFV yields default priority (RFC 9218); malformed SFV yields None
-    let buf_oor = b":status200priorityu=99";
-    let hs_oor = [Header { name: Span { off: 0, len: 7 }, value: Span { off: 7, len: 3 } }, Header { name: Span { off: 10, len: 8 }, value: Span { off: 18, len: 4 } }];
     let clean2 = ValidationProvenance { valid_name: 0b11, valid_value: 0b11, non_forbidden: 0b11, valid_pchar: 0 };
-    let (head_oor, prio_oor) = validate_response_ex::<true, true>(&hs_oor, buf_oor, clean2, &cfg).unwrap();
-    assert_eq!(head_oor.status, 200);
-    assert_eq!(prio_oor, Some(ExtensiblePriority::DEFAULT));
-
-    let buf_bad = b":status200priority==bad==";
-    let hs_bad = [Header { name: Span { off: 0, len: 7 }, value: Span { off: 7, len: 3 } }, Header { name: Span { off: 10, len: 8 }, value: Span { off: 18, len: 7 } }];
-    let (head_bad, prio_bad) = validate_response_ex::<true, true>(&hs_bad, buf_bad, clean2, &cfg).unwrap();
-    assert_eq!(head_bad.status, 200);
-    assert_eq!(prio_bad, None);
+    for (raw, vlen, exp_prio) in [(b":status200priorityu=99".as_slice(), 4u32, Some(ExtensiblePriority::DEFAULT)), (b":status200priority==bad==", 7, None)] {
+        let h2 = [Header { name: Span { off: 0, len: 7 }, value: Span { off: 7, len: 3 } }, Header { name: Span { off: 10, len: 8 }, value: Span { off: 18, len: vlen } }];
+        let (head, prio) = validate_response_ex::<true, true>(&h2, raw, clean2, &cfg).unwrap();
+        assert_eq!((head.status, prio), (200, exp_prio));
+    }
 }
 
 #[test]
@@ -247,67 +230,49 @@ fn shared_h2_h3_status_skip_and_swar_h1_scanners() {
     assert!(should_skip_head_entry(false, true, b":PROTOCOL", None));
     assert!(!should_skip_head_entry(false, false, b":protocol", None));
 
-    assert_eq!(find_h1_line_crlf(b"GET / HTTP/1.1\r\nHost: a\r\n"), Ok(Some(14)));
-    assert_eq!(find_h1_line_crlf(b"GET / HTTP/1.1\r"), Ok(None));
-    assert_eq!(find_h1_line_crlf(b"GET / HTTP/1.1\n"), Err(SecureError::BareLineEnding));
-    assert_eq!(find_h1_line_crlf(b"GET / HTTP/1.1\rX"), Err(SecureError::BareLineEnding));
+    for (raw, exp) in
+        [(b"GET / HTTP/1.1\r\nHost: a\r\n".as_slice(), Ok(Some(14))), (b"GET / HTTP/1.1\r", Ok(None)), (b"GET / HTTP/1.1\n", Err(SecureError::BareLineEnding)), (b"GET / HTTP/1.1\rX", Err(SecureError::BareLineEnding))]
+    {
+        assert_eq!(find_h1_line_crlf(raw), exp);
+    }
 
-    let line = b"X-Long:   abcdefghijklmnop \t\r\n";
-    let (vs, ve, eol, ctrl_free) = scan_h1_header_value_swar(line, 6).unwrap().unwrap();
-    assert_eq!(&line[vs..ve], b"abcdefghijklmnop");
-    assert_eq!(eol, 28);
-    assert!(ctrl_free);
-
-    let ctrl_line = b"X-Ctrl: abc\x01def\r\n";
-    let (vs2, ve2, _, ctrl_free2) = scan_h1_header_value_swar(ctrl_line, 6).unwrap().unwrap();
-    assert_eq!(&ctrl_line[vs2..ve2], b"abc\x01def");
-    assert!(!ctrl_free2);
-    assert_eq!(scan_h1_header_value_swar(b"X-Bare: val\n", 6), Err(SecureError::BareLineEnding));
-    assert_eq!(scan_h1_header_value_swar(b"X-Eof: val", 6), Ok(None));
-
-    // Empty and OWS-only values
-    let empty_line = b"X-Empty:\r\n";
-    let (vs, ve, eol, cf) = scan_h1_header_value_swar(empty_line, 7).unwrap().unwrap();
-    assert_eq!((vs, ve, eol, cf), (8, 8, 8, true));
-    let ows_line = b"X-Ows:  \t \t\r\n";
-    let (vs, ve, eol, cf) = scan_h1_header_value_swar(ows_line, 5).unwrap().unwrap();
-    assert_eq!(&ows_line[vs..ve], b"");
-    assert_eq!((eol, cf), (11, true));
-
-    // HTAB allowed inside value (both inside 8-byte SWAR chunk and tail), obs-text 0x80..=0xFF allowed
-    let htab_line = b"X-Tab: 12345678\t90abcdef\tval\r\n";
-    let (vs, ve, eol, cf) = scan_h1_header_value_swar(htab_line, 5).unwrap().unwrap();
-    assert_eq!(&htab_line[vs..ve], b"12345678\t90abcdef\tval");
-    assert_eq!((eol, cf), (28, true));
-    let obs_line = b"X-Obs: abcdef\x80\xff~ghijkl\xfe\r\n";
-    let (vs, ve, eol, cf) = scan_h1_header_value_swar(obs_line, 5).unwrap().unwrap();
-    assert_eq!(&obs_line[vs..ve], b"abcdef\x80\xff~ghijkl\xfe");
-    assert_eq!((eol, cf), (23, true));
+    // Valid, control-flagged, empty, OWS-only, HTAB-containing, and obs-text header values
+    for (line, colon, exp_val, exp_eol, exp_cf) in [
+        (b"X-Long:   abcdefghijklmnop \t\r\n".as_slice(), 6usize, b"abcdefghijklmnop".as_slice(), 28usize, true),
+        (b"X-Ctrl: abc\x01def\r\n", 6, b"abc\x01def", 15, false),
+        (b"X-Empty:\r\n", 7, b"", 8, true),
+        (b"X-Ows:  \t \t\r\n", 5, b"", 11, true),
+        (b"X-Tab: 12345678\t90abcdef\tval\r\n", 5, b"12345678\t90abcdef\tval", 28, true),
+        (b"X-Obs: abcdef\x80\xff~ghijkl\xfe\r\n", 5, b"abcdef\x80\xff~ghijkl\xfe", 23, true),
+    ] {
+        let (vs, ve, eol, cf) = scan_h1_header_value_swar(line, colon).unwrap().unwrap();
+        assert_eq!((&line[vs..ve], eol, cf), (exp_val, exp_eol, exp_cf));
+    }
 
     // NUL (0x00), CTL (0x01..=0x08, 0x0B..=0x1F), and DEL (0x7F) rejected across 8-byte chunk boundaries
     for bad in [0x00u8, 0x01, 0x08, 0x0B, 0x0C, 0x1F, 0x7F] {
         for pad in [0usize, 1, 7, 8, 9, 15, 16] {
             let mut buf = [b'a'; 32];
-            buf[0] = b'X';
-            buf[1] = b':';
-            buf[2] = b' ';
-            buf[3 + pad] = bad;
-            buf[4 + pad] = b'z';
-            buf[5 + pad] = b'\r';
-            buf[6 + pad] = b'\n';
-            let line = &buf[..7 + pad];
-            let (vs, ve, eol, cf) = scan_h1_header_value_swar(line, 1).unwrap().unwrap();
+            buf[..3].copy_from_slice(b"X: ");
+            buf[3 + pad..7 + pad].copy_from_slice(&[bad, b'z', b'\r', b'\n']);
+            let (vs, ve, eol, cf) = scan_h1_header_value_swar(&buf[..7 + pad], 1).unwrap().unwrap();
             assert_eq!((vs, ve, eol, cf), (3, 5 + pad, 5 + pad, false));
         }
     }
 
-    // Control byte followed by bare LF, bare CR, or EOF
-    assert_eq!(scan_h1_header_value_swar(b"X: a\x00b\n", 1), Err(SecureError::BareLineEnding));
-    assert_eq!(scan_h1_header_value_swar(b"X: a\x7fb\rX", 1), Err(SecureError::BareLineEnding));
-    assert_eq!(scan_h1_header_value_swar(b"X: a\x00b\r", 1), Ok(None));
-    assert_eq!(scan_h1_header_value_swar(b"X: a\x00b", 1), Ok(None));
-    assert_eq!(scan_h1_header_value_swar(b"X: val\r", 1), Ok(None));
-    assert_eq!(scan_h1_header_value_swar(b"X: val\rX", 1), Err(SecureError::BareLineEnding));
+    // Bare LF, bare CR, or EOF (with and without control bytes)
+    for (line, colon, exp) in [
+        (b"X-Bare: val\n".as_slice(), 6usize, Err(SecureError::BareLineEnding)),
+        (b"X-Eof: val", 6, Ok(None)),
+        (b"X: a\x00b\n", 1, Err(SecureError::BareLineEnding)),
+        (b"X: a\x7fb\rX", 1, Err(SecureError::BareLineEnding)),
+        (b"X: a\x00b\r", 1, Ok(None)),
+        (b"X: a\x00b", 1, Ok(None)),
+        (b"X: val\r", 1, Ok(None)),
+        (b"X: val\rX", 1, Err(SecureError::BareLineEnding)),
+    ] {
+        assert_eq!(scan_h1_header_value_swar(line, colon), exp);
+    }
 }
 
 #[cfg(feature = "alloc")]

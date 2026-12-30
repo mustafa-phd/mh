@@ -326,29 +326,19 @@ static WS_ACCEPT_W1: [u32; 80] = {
 };
 #[inline(always)]
 fn sha1_compress_w(state: &mut [u32; 5], w: &[u32; 80]) {
-    let (mut a, mut b, mut c, mut d, mut e) = (state[0], state[1], state[2], state[3], state[4]);
-    let mut i = 0usize;
-    while i < 20 {
-        let f = d ^ (b & (c ^ d));
-        (e, d, c, b, a, i) = (d, c, b.rotate_left(30), a, a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(0x5A82_7999).wrapping_add(w[i]), i + 1);
+    let [mut a, mut b, mut c, mut d, mut e] = *state;
+    for (i, &wi) in w.iter().enumerate() {
+        let (f, k) = match i {
+            0..20 => (d ^ (b & (c ^ d)), 0x5A82_7999u32),
+            20..40 => (b ^ c ^ d, 0x6ED9_EBA1),
+            40..60 => ((b & c) | (d & (b | c)), 0x8F1B_BCDC),
+            _ => (b ^ c ^ d, 0xCA62_C1D6),
+        };
+        (e, d, c, b, a) = (d, c, b.rotate_left(30), a, a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(wi));
     }
-    while i < 40 {
-        let f = b ^ c ^ d;
-        (e, d, c, b, a, i) = (d, c, b.rotate_left(30), a, a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(0x6ED9_EBA1).wrapping_add(w[i]), i + 1);
+    for (s, v) in state.iter_mut().zip([a, b, c, d, e]) {
+        *s = s.wrapping_add(v);
     }
-    while i < 60 {
-        let f = (b & c) | (d & (b | c));
-        (e, d, c, b, a, i) = (d, c, b.rotate_left(30), a, a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(0x8F1B_BCDC).wrapping_add(w[i]), i + 1);
-    }
-    while i < 80 {
-        let f = b ^ c ^ d;
-        (e, d, c, b, a, i) = (d, c, b.rotate_left(30), a, a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(0xCA62_C1D6).wrapping_add(w[i]), i + 1);
-    }
-    state[0] = state[0].wrapping_add(a);
-    state[1] = state[1].wrapping_add(b);
-    state[2] = state[2].wrapping_add(c);
-    state[3] = state[3].wrapping_add(d);
-    state[4] = state[4].wrapping_add(e);
 }
 #[inline]
 fn sha1_ws_accept_digest(key: &[u8; 24]) -> [u8; 20] {
@@ -683,41 +673,22 @@ impl<'a> SecWebSocketExtensions<'a> {
     }
     #[inline]
     fn write_to<W: WsWriter + ?Sized>(&self, w: &mut W) -> Result<(), W::Err> {
-        let (s, len, mut i, mut idx) = (self.raw, self.raw.len(), 0usize, 0usize);
-        while i < len {
-            i = skip_ows_comma(s, i);
-            if i >= len {
-                break;
-            }
-            let ne = scan_ws_token_end_trusted(s, i);
-            if ne == i {
-                break;
-            }
+        for (idx, ext) in self.iter().enumerate() {
             if idx > 0 {
                 w.push_bytes(b", ")?;
             }
-            w.push_bytes(&s[i..ne])?;
-            idx += 1;
-            i = skip_ows(s, ne);
-            while i < len && s[i] == b';' {
-                i = skip_ows(s, i + 1);
-                let pne = scan_ws_token_end_trusted(s, i);
+            w.push_bytes(ext.name)?;
+            for p in ext.params() {
                 w.push_bytes(b"; ")?;
-                w.push_bytes(&s[i..pne])?;
-                i = skip_ows(s, pne);
-                if i < len && s[i] == b'=' {
-                    i = skip_ows(s, i + 1);
+                w.push_bytes(p.name)?;
+                if let Some(v) = p.value {
                     w.push_byte(b'=')?;
-                    if i < len && s[i] == b'"' {
-                        let Some(end) = scan_quoted_end(s, i + 1) else {
-                            return Ok(());
-                        };
-                        w.push_bytes(&s[i..=end])?;
-                        i = skip_ows(s, end + 1);
+                    if p.quoted {
+                        w.push_byte(b'"')?;
+                        w.push_bytes(v)?;
+                        w.push_byte(b'"')?;
                     } else {
-                        let ve = scan_ws_token_end_trusted(s, i);
-                        w.push_bytes(&s[i..ve])?;
-                        i = skip_ows(s, ve);
+                        w.push_bytes(v)?;
                     }
                 }
             }

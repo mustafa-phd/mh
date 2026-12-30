@@ -7,6 +7,10 @@ use marbhttp_header_secure::{
     decode_combined, ByteSink, ExtensiblePriority, Header, HeaderIndex, KnownHeader, SliceSink, Span, TypedHeader,
 };
 
+#[path = "common/enc.rs"]
+mod enc;
+use enc::enc_with;
+
 #[test]
 fn browser_security_headers_round_trip_and_errors() {
     assert_eq!(KnownHeader::COUNT, 70);
@@ -51,10 +55,10 @@ fn browser_security_headers_round_trip_and_errors() {
         )
     );
 
-    let mut buf = [0u8; 64];
-    let mut sink = SliceSink::new(&mut buf);
-    let n = ReferrerPolicy::StrictOriginWhenCrossOrigin.encode(&mut sink).unwrap();
-    assert_eq!((&sink.as_slice()[..n], CrossOriginOpenerPolicy::NAME.as_bytes()), (b"strict-origin-when-cross-origin".as_slice(), b"cross-origin-opener-policy".as_slice()));
+    assert_eq!(
+        (enc_with(64, |s| ReferrerPolicy::StrictOriginWhenCrossOrigin.encode(s)).as_slice(), CrossOriginOpenerPolicy::NAME.as_bytes()),
+        (b"strict-origin-when-cross-origin".as_slice(), b"cross-origin-opener-policy".as_slice())
+    );
 }
 
 #[test]
@@ -583,32 +587,29 @@ fn cors_compiled_large_allowlist_o1_scaling_smoke() {
     use std::hint::black_box;
     use std::time::Instant;
 
-    let origins_owned: Vec<Vec<u8>> = (0..1024).map(|i| format!("https://tenant-{i:04}.example.com").into_bytes()).collect();
-    let origins_slices: Vec<&[u8]> = origins_owned.iter().map(Vec::as_slice).collect();
-    let iters = 20_000usize;
-
-    let measure_origin = |count: usize| -> (u128, u128) {
-        let compiled = CorsPolicy::new(CorsAllowedOrigins::List(&origins_slices[..count])).with_seed(0x1122_3344_5566_7788).compile();
-        let hit = origins_slices[count - 1];
-        let miss = b"https://missing-origin.example.com";
+    fn bench_pair<T>(iters: usize, mut hit: impl FnMut() -> T, mut miss: impl FnMut() -> T) -> (u128, u128) {
         let t0 = Instant::now();
         for _ in 0..iters {
-            let _ = black_box(compiled.evaluate_actual(Some(black_box(hit))));
+            let _ = black_box(hit());
         }
         let hit_ns = t0.elapsed().as_nanos();
         let t1 = Instant::now();
         for _ in 0..iters {
-            let _ = black_box(compiled.evaluate_actual(Some(black_box(miss))));
+            let _ = black_box(miss());
         }
-        let miss_ns = t1.elapsed().as_nanos();
-        (hit_ns / iters as u128, miss_ns / iters as u128)
-    };
+        (hit_ns / iters as u128, t1.elapsed().as_nanos() / iters as u128)
+    }
 
-    let (h192, m192) = measure_origin(192);
-    let (h193, m193) = measure_origin(193);
-    let (h512, m512) = measure_origin(512);
-    let (h1024, m1024) = measure_origin(1024);
-    assert!(black_box((h192, m192, h193, m193, h512, m512, h1024, m1024)).0 < u128::MAX);
+    let origins_owned: Vec<Vec<u8>> = (0..1024).map(|i| format!("https://tenant-{i:04}.example.com").into_bytes()).collect();
+    let origins_slices: Vec<&[u8]> = origins_owned.iter().map(Vec::as_slice).collect();
+    let iters = 20_000usize;
+    let measure_origin = |count: usize| -> (u128, u128) {
+        let compiled = CorsPolicy::new(CorsAllowedOrigins::List(&origins_slices[..count])).with_seed(0x1122_3344_5566_7788).compile();
+        let hit = origins_slices[count - 1];
+        let miss = b"https://missing-origin.example.com";
+        bench_pair(iters, || compiled.evaluate_actual(Some(black_box(hit))), || compiled.evaluate_actual(Some(black_box(miss))))
+    };
+    assert!(black_box([192, 193, 512, 1024].map(measure_origin))[0].0 < u128::MAX);
 
     let hdrs_owned: Vec<Vec<u8>> = (0..256).map(|i| format!("X-Custom-Hdr-{i:03}").into_bytes()).collect();
     let hdrs_slices: Vec<&[u8]> = hdrs_owned.iter().map(Vec::as_slice).collect();
@@ -616,45 +617,43 @@ fn cors_compiled_large_allowlist_o1_scaling_smoke() {
         let compiled = CorsPolicy::new(CorsAllowedOrigins::Exact(b"https://app.example.com")).with_methods(CorsMethodMask::ALL_STANDARD).with_headers(&hdrs_slices[..count]).with_seed(0x8877_6655_4433_2211).compile();
         let hit = hdrs_slices[count - 1];
         let miss = b"X-Custom-Hdr-999";
-        let t0 = Instant::now();
-        for _ in 0..iters {
-            let _ = black_box(compiled.evaluate_preflight(Some(b"https://app.example.com"), Some(b"POST"), Some(black_box(hit))));
-        }
-        let hit_ns = t0.elapsed().as_nanos();
-        let t1 = Instant::now();
-        for _ in 0..iters {
-            let _ = black_box(compiled.evaluate_preflight(Some(b"https://app.example.com"), Some(b"POST"), Some(black_box(miss))));
-        }
-        let miss_ns = t1.elapsed().as_nanos();
-        (hit_ns / iters as u128, miss_ns / iters as u128)
+        bench_pair(
+            iters,
+            || compiled.evaluate_preflight(Some(b"https://app.example.com"), Some(b"POST"), Some(black_box(hit))),
+            || compiled.evaluate_preflight(Some(b"https://app.example.com"), Some(b"POST"), Some(black_box(miss))),
+        )
     };
-    let (hh95, hm95) = measure_hdr(95);
-    let (hh96, hm96) = measure_hdr(96);
-    let (hh256, hm256) = measure_hdr(256);
-    assert!(black_box((hh95, hm95, hh96, hm96, hh256, hm256)).0 < u128::MAX);
+    assert!(black_box([95, 96, 256].map(measure_hdr))[0].0 < u128::MAX);
 }
 
 #[test]
 fn new_browser_sec_enums_round_trip_and_invariants() {
     use marbhttp_header_secure::browser_sec::{OriginAgentCluster, XDnsPrefetchControl, XPermittedCrossDomainPolicies};
 
-    assert_eq!(KnownHeader::COUNT, 70);
-    assert_eq!(core::mem::size_of::<HeaderIndex>(), 80);
+    assert_eq!((KnownHeader::COUNT, core::mem::size_of::<HeaderIndex>()), (70, 80));
 
     // Origin-Agent-Cluster (case-sensitive ?1 / ?0)
-    assert_eq!(OriginAgentCluster::parse(b"?1"), Ok(OriginAgentCluster::Enabled));
-    assert_eq!(OriginAgentCluster::parse(b" ?0 "), Ok(OriginAgentCluster::Disabled));
-    assert_eq!(OriginAgentCluster::parse(b""), Err(BrowserSecError::Empty));
-    assert_eq!(OriginAgentCluster::parse(b"1"), Err(BrowserSecError::InvalidValue));
-    assert_eq!(OriginAgentCluster::parse(b"?2"), Err(BrowserSecError::InvalidValue));
+    for (raw, exp) in [
+        (b"?1".as_slice(), Ok(OriginAgentCluster::Enabled)),
+        (b" ?0 ", Ok(OriginAgentCluster::Disabled)),
+        (b"", Err(BrowserSecError::Empty)),
+        (b"1", Err(BrowserSecError::InvalidValue)),
+        (b"?2", Err(BrowserSecError::InvalidValue)),
+    ] {
+        assert_eq!(OriginAgentCluster::parse(raw), exp);
+    }
     assert_eq!(OriginAgentCluster::NAME.as_bytes(), b"origin-agent-cluster");
 
     // X-DNS-Prefetch-Control (case-insensitive off / on)
-    assert_eq!(XDnsPrefetchControl::parse(b"off"), Ok(XDnsPrefetchControl::Off));
-    assert_eq!(XDnsPrefetchControl::parse(b"OFF"), Ok(XDnsPrefetchControl::Off));
-    assert_eq!(XDnsPrefetchControl::parse(b"On"), Ok(XDnsPrefetchControl::On));
-    assert_eq!(XDnsPrefetchControl::parse(b" \t "), Err(BrowserSecError::Empty));
-    assert_eq!(XDnsPrefetchControl::parse(b"yes"), Err(BrowserSecError::InvalidValue));
+    for (raw, exp) in [
+        (b"off".as_slice(), Ok(XDnsPrefetchControl::Off)),
+        (b"OFF", Ok(XDnsPrefetchControl::Off)),
+        (b"On", Ok(XDnsPrefetchControl::On)),
+        (b" \t ", Err(BrowserSecError::Empty)),
+        (b"yes", Err(BrowserSecError::InvalidValue)),
+    ] {
+        assert_eq!(XDnsPrefetchControl::parse(raw), exp);
+    }
     assert_eq!(XDnsPrefetchControl::NAME.as_bytes(), b"x-dns-prefetch-control");
 
     // X-Permitted-Cross-Domain-Policies (case-insensitive O(1) dispatch)
@@ -669,10 +668,7 @@ fn new_browser_sec_enums_round_trip_and_invariants() {
     ] {
         let parsed = XPermittedCrossDomainPolicies::parse(raw).unwrap();
         assert_eq!(parsed, exp);
-        let mut buf = [0u8; 32];
-        let mut sink = SliceSink::new(&mut buf);
-        let n = parsed.encode(&mut sink).unwrap();
-        assert_eq!(&sink.as_slice()[..n], canonical);
+        assert_eq!(enc_with(32, |s| parsed.encode(s)), canonical);
     }
     assert_eq!(XPermittedCrossDomainPolicies::parse(b""), Err(BrowserSecError::Empty));
     assert_eq!(XPermittedCrossDomainPolicies::parse(b"by-unknown-type"), Err(BrowserSecError::InvalidValue));
@@ -686,24 +682,18 @@ fn clear_site_data_parse_encode_and_errors() {
 
     let csd = ClearSiteData::parse(b"\"cache\", \"cookies\", \"storage\", \"executionContexts\", \"clientHints\"").unwrap();
     assert!(csd.contains(ClearSiteData::CACHE | ClearSiteData::COOKIES | ClearSiteData::STORAGE | ClearSiteData::EXECUTION_CONTEXTS | ClearSiteData::CLIENT_HINTS));
-    assert!(!csd.contains(ClearSiteData::ALL));
-    assert!(!csd.is_empty());
+    assert!(!csd.contains(ClearSiteData::ALL) && !csd.is_empty());
 
-    let mut buf = [0u8; 128];
-    let mut sink = SliceSink::new(&mut buf);
-    let n = csd.encode(&mut sink).unwrap();
-    assert_eq!(&sink.as_slice()[..n], b"\"cache\", \"cookies\", \"storage\", \"executionContexts\", \"clientHints\"");
+    assert_eq!(enc_with(128, |s| csd.encode(s)), b"\"cache\", \"cookies\", \"storage\", \"executionContexts\", \"clientHints\"");
     assert_eq!(csd.to_string(), "\"cache\", \"cookies\", \"storage\", \"executionContexts\", \"clientHints\"");
 
     // Wildcard ALL encodes cleanly as "*" without duplicates even if combined with other flags.
     let all = ClearSiteData::parse(b"\"*\", \"cache\"").unwrap();
     assert!(all.contains(ClearSiteData::ALL) && all.contains(ClearSiteData::CACHE));
-    let mut all_buf = [0u8; 16];
-    let mut all_sink = SliceSink::new(&mut all_buf);
-    let n_all = all.encode(&mut all_sink).unwrap();
-    assert_eq!(&all_sink.as_slice()[..n_all], b"\"*\"");
+    assert_eq!(enc_with(16, |s| all.encode(s)), b"\"*\"");
 
     // Empty and invalid inputs
+    let mut all_buf = [0u8; 16];
     assert_eq!(ClearSiteData::parse(b""), Err(BrowserSecError::Empty));
     assert_eq!(ClearSiteData::parse(b"   "), Err(BrowserSecError::Empty));
     assert_eq!(ClearSiteData::EMPTY.encode(&mut SliceSink::new(&mut all_buf)), Err(BrowserSecError::Empty));
@@ -725,19 +715,11 @@ fn permissions_policy_parse_builder_and_errors() {
 
     let raw = b"geolocation=(self \"https://maps.example.com:8443\"), camera=(), fullscreen=*";
     let pp = PermissionsPolicy::parse(raw).unwrap();
-    assert_eq!(pp.as_bytes(), raw);
-    assert_eq!(pp.iter().count(), 3);
-    assert_eq!(PermissionsPolicy::NAME.as_bytes(), b"permissions-policy");
-
-    let mut buf = [0u8; 128];
-    let mut sink = SliceSink::new(&mut buf);
-    let n = pp.encode(&mut sink).unwrap();
-    assert_eq!(&sink.as_slice()[..n], raw);
+    assert_eq!((pp.as_bytes(), pp.iter().count(), PermissionsPolicy::NAME.as_bytes()), (raw.as_slice(), 3, b"permissions-policy".as_slice()));
+    assert_eq!(enc_with(128, |s| pp.encode(s)), raw);
 
     // Undersized sink returns SinkOverflow.
-    let mut small = [0u8; 8];
-    let mut small_sink = SliceSink::new(&mut small);
-    assert_eq!(pp.encode(&mut small_sink), Err(SinkOverflow));
+    assert_eq!(pp.encode(&mut SliceSink::new(&mut [0u8; 8])), Err(SinkOverflow));
 
     // Reject empty, non-inner-list items (other than `*`), invalid origins, parameters, and CTLs.
     assert_eq!(PermissionsPolicy::parse(b""), Err(BrowserSecError::Empty));
@@ -773,29 +755,22 @@ fn permissions_policy_parse_builder_and_errors() {
         .unwrap()
         .directive(b"payment", PermissionsAllowlist::Origins(&origins))
         .unwrap();
-    assert_eq!(built.len(), 5);
-    assert!(!built.is_empty());
+    assert_eq!((built.len(), built.is_empty()), (5, false));
 
-    let mut bbuf = [0u8; 256];
-    let mut bsink = SliceSink::new(&mut bbuf);
-    let bn = built.encode(&mut bsink).unwrap();
+    let wire = enc_with(256, |s| built.encode(s));
     let expected = b"camera=(), microphone=(self), geolocation=(self \"https://maps.example.com\"), fullscreen=*, payment=(\"https://maps.example.com\")";
-    assert_eq!(&bsink.as_slice()[..bn], expected);
-    assert_eq!(PermissionsPolicy::parse(&bsink.as_slice()[..bn]).unwrap().as_bytes(), expected);
+    assert_eq!(wire, expected);
+    assert_eq!(PermissionsPolicy::parse(&wire).unwrap().as_bytes(), expected);
 
     // Builder rejects invalid origin and undersized sink.
     let bad_origins: [&[u8]; 1] = [b"not-an-origin"];
     let bad_builder = PermissionsPolicyBuilder::<4>::new().allow_origins(b"geolocation", &bad_origins).unwrap();
-    assert_eq!(bad_builder.encode(&mut SliceSink::new(&mut bbuf)), Err(BrowserSecError::InvalidValue));
-    let mut tiny = [0u8; 10];
-    assert_eq!(built.encode(&mut SliceSink::new(&mut tiny)), Err(BrowserSecError::Overflow));
+    assert_eq!(bad_builder.encode(&mut SliceSink::new(&mut [0u8; 256])), Err(BrowserSecError::InvalidValue));
+    assert_eq!(built.encode(&mut SliceSink::new(&mut [0u8; 10])), Err(BrowserSecError::Overflow));
 
     // Duplicate keys follow RFC 9651 §3.2 ordered last-write-wins deduplication.
     let dedup = PermissionsPolicyBuilder::<4>::new().disallow(b"camera").unwrap().allow_self(b"microphone").unwrap().allow_all(b"camera").unwrap();
-    let mut dbuf = [0u8; 64];
-    let mut dsink = SliceSink::new(&mut dbuf);
-    let dn = dedup.encode(&mut dsink).unwrap();
-    assert_eq!(&dsink.as_slice()[..dn], b"camera=*, microphone=(self)");
+    assert_eq!(enc_with(64, |s| dedup.encode(s)), b"camera=*, microphone=(self)");
 }
 
 #[test]
@@ -816,10 +791,8 @@ fn hardened_response_headers_nostd_emission() {
         .unwrap();
     assert_eq!(count, 11);
 
-    let mut buf = [0u8; 512];
-    let mut sink = SliceSink::new(&mut buf);
-    let n = preset.write_http1_headers(&mut sink).unwrap();
-    let wire = core::str::from_utf8(&sink.as_slice()[..n]).unwrap();
+    let wire_bytes = enc_with(512, |s| preset.write_http1_headers(s));
+    let wire = core::str::from_utf8(&wire_bytes).unwrap();
     for expected_line in [
         "cross-origin-opener-policy: same-origin\r\n",
         "cross-origin-embedder-policy: require-corp\r\n",
@@ -854,26 +827,44 @@ fn hardened_response_headers_header_map_and_response_head() {
 
     let mut map = HeaderMap::new();
     preset.apply_to_header_map(&mut map).unwrap();
-    assert_eq!(map.typed_try_get::<CrossOriginOpenerPolicy>().unwrap(), Some(CrossOriginOpenerPolicy::SameOrigin));
-    assert_eq!(map.typed_try_get::<CrossOriginResourcePolicy>().unwrap(), Some(CrossOriginResourcePolicy::SameOrigin));
-    assert_eq!(map.typed_try_get::<OriginAgentCluster>().unwrap(), Some(OriginAgentCluster::Enabled));
-    assert_eq!(map.typed_try_get::<ReferrerPolicy>().unwrap(), Some(ReferrerPolicy::NoReferrer));
-    assert_eq!(map.typed_try_get::<XContentTypeOptions>().unwrap(), Some(XContentTypeOptions::NoSniff));
-    assert_eq!(map.typed_try_get::<XFrameOptions>().unwrap(), Some(XFrameOptions::SameOrigin));
-    assert_eq!(map.typed_try_get::<XDnsPrefetchControl>().unwrap(), Some(XDnsPrefetchControl::Off));
-    assert_eq!(map.typed_try_get::<XPermittedCrossDomainPolicies>().unwrap(), Some(XPermittedCrossDomainPolicies::None));
-    assert_eq!(map.typed_try_get::<PermissionsPolicy<'_>>().unwrap(), Some(pp));
-    assert_eq!(map.typed_try_get::<ClearSiteData>().unwrap(), Some(ClearSiteData::ALL));
+    assert_eq!(
+        (
+            map.typed_try_get::<CrossOriginOpenerPolicy>().unwrap(),
+            map.typed_try_get::<CrossOriginResourcePolicy>().unwrap(),
+            map.typed_try_get::<OriginAgentCluster>().unwrap(),
+            map.typed_try_get::<ReferrerPolicy>().unwrap(),
+            map.typed_try_get::<XContentTypeOptions>().unwrap(),
+            map.typed_try_get::<XFrameOptions>().unwrap(),
+            map.typed_try_get::<XDnsPrefetchControl>().unwrap(),
+            map.typed_try_get::<XPermittedCrossDomainPolicies>().unwrap(),
+            map.typed_try_get::<PermissionsPolicy<'_>>().unwrap(),
+            map.typed_try_get::<ClearSiteData>().unwrap(),
+        ),
+        (
+            Some(CrossOriginOpenerPolicy::SameOrigin),
+            Some(CrossOriginResourcePolicy::SameOrigin),
+            Some(OriginAgentCluster::Enabled),
+            Some(ReferrerPolicy::NoReferrer),
+            Some(XContentTypeOptions::NoSniff),
+            Some(XFrameOptions::SameOrigin),
+            Some(XDnsPrefetchControl::Off),
+            Some(XPermittedCrossDomainPolicies::None),
+            Some(pp),
+            Some(ClearSiteData::ALL),
+        )
+    );
 
     // ResponseHead convenience builder wrapper and in-place apply_hardened_headers.
     let resp = ResponseHead::new(200).unwrap().hardened_headers(&HardenedResponseHeaders::helmet_defaults()).unwrap();
-    assert_eq!(resp.typed_try_get::<OriginAgentCluster>().unwrap(), Some(OriginAgentCluster::Enabled));
-    assert_eq!(resp.typed_try_get::<XDnsPrefetchControl>().unwrap(), Some(XDnsPrefetchControl::Off));
-    assert_eq!(resp.typed_try_get::<XPermittedCrossDomainPolicies>().unwrap(), Some(XPermittedCrossDomainPolicies::None));
+    assert_eq!(
+        (resp.typed_try_get::<OriginAgentCluster>().unwrap(), resp.typed_try_get::<XDnsPrefetchControl>().unwrap(), resp.typed_try_get::<XPermittedCrossDomainPolicies>().unwrap()),
+        (Some(OriginAgentCluster::Enabled), Some(XDnsPrefetchControl::Off), Some(XPermittedCrossDomainPolicies::None))
+    );
 
     let mut resp_in_place = ResponseHead::new(200).unwrap();
     resp_in_place.apply_hardened_headers(&preset).unwrap();
-    assert_eq!(resp_in_place.typed_try_get::<CrossOriginOpenerPolicy>().unwrap(), Some(CrossOriginOpenerPolicy::SameOrigin));
-    assert_eq!(resp_in_place.typed_try_get::<PermissionsPolicy<'_>>().unwrap(), Some(pp));
-    assert_eq!(resp_in_place.typed_try_get::<ClearSiteData>().unwrap(), Some(ClearSiteData::ALL));
+    assert_eq!(
+        (resp_in_place.typed_try_get::<CrossOriginOpenerPolicy>().unwrap(), resp_in_place.typed_try_get::<PermissionsPolicy<'_>>().unwrap(), resp_in_place.typed_try_get::<ClearSiteData>().unwrap()),
+        (Some(CrossOriginOpenerPolicy::SameOrigin), Some(pp), Some(ClearSiteData::ALL))
+    );
 }

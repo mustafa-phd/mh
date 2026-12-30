@@ -607,13 +607,18 @@ mod perf_cliffs {
             assert_eq!(span_parse_headers(raw, &mut sh), Err(err));
         }
     }
-    #[test]
-    fn resumable_one_shot_vs_incremental_parity() {
-        let hdr_block = b"Host: example.com\r\nUser-Agent: marb-test/1.0\r\nAccept: text/html,application/xhtml+xml\r\nConnection: keep-alive\r\n\r\n";
-        let (mut h_one, mut cur_one, mut h_inc, mut cur_inc, mut inc) = ([Header::default(); 16], ParseCursor::default(), [Header::default(); 16], ParseCursor::default(), None);
-        let one = parse_headers_resume(hdr_block, &mut h_one, &mut cur_one).expect("one-shot ok");
-        for end in 1..=hdr_block.len() {
-            match parse_headers_resume(&hdr_block[..end], &mut h_inc, &mut cur_inc) {
+    fn assert_byte_ranges(cases: &[(&[u8], &[ByteRangeSpec])]) {
+        let mut out = [ByteRangeSpec::From(0); 8];
+        for &(inp, exp) in cases {
+            let n = parse_byte_ranges_into(inp, &mut out).unwrap();
+            assert_eq!(&out[..n], exp);
+        }
+    }
+    fn assert_headers_resume_parity<const N: usize>(block: &[u8], steps: impl Iterator<Item = usize>) {
+        let (mut h_one, mut cur_one, mut h_inc, mut cur_inc, mut inc) = ([Header::default(); N], ParseCursor::default(), [Header::default(); N], ParseCursor::default(), None);
+        let one = parse_headers_resume(block, &mut h_one, &mut cur_one).expect("one-shot ok");
+        for end in steps {
+            match parse_headers_resume(&block[..end], &mut h_inc, &mut cur_inc) {
                 Ok(v) => {
                     inc = Some(v);
                     break;
@@ -623,6 +628,11 @@ mod perf_cliffs {
             }
         }
         assert_eq!((Some(one), &h_one[..one.1]), (inc, &h_inc[..one.1]));
+    }
+    #[test]
+    fn resumable_one_shot_vs_incremental_parity() {
+        let hdr_block = b"Host: example.com\r\nUser-Agent: marb-test/1.0\r\nAccept: text/html,application/xhtml+xml\r\nConnection: keep-alive\r\n\r\n";
+        assert_headers_resume_parity::<16>(hdr_block, 1..=hdr_block.len());
         for req in [
             b"GET /hello/world HTTP/1.1\r\nHost: example.com\r\nAccept: */*\r\nUser-Agent: curl/8.0\r\n\r\n".as_slice(),
             b"GET /lf HTTP/1.1\nHost: example.com\nAccept: */*\n\n",
@@ -679,19 +689,15 @@ mod perf_cliffs {
     #[test]
     fn range_short_and_large_offsets() {
         use ByteRangeSpec::*;
-        for &(inp, exp) in &[
-            (b"bytes=0-1023".as_slice(), [FromTo(0, 1023)].as_slice()),
+        assert_byte_ranges(&[
+            (b"bytes=0-1023", &[FromTo(0, 1023)]),
             (b"bytes=-500", &[Suffix(500)]),
             (b"bytes=100-", &[From(100)]),
             (b"bytes=100000000-200000000", &[FromTo(100_000_000, 200_000_000)]),
             (b"bytes=100000000000000000-200000000000000000", &[FromTo(100_000_000_000_000_000, 200_000_000_000_000_000)]),
             (b"bytes=1234567890123456789-1234567890123456790", &[FromTo(1_234_567_890_123_456_789, 1_234_567_890_123_456_790)]),
             (b"bytes=0-9, 100000000-200000000, -1000000000", &[FromTo(0, 9), FromTo(100_000_000, 200_000_000), Suffix(1_000_000_000)]),
-        ] {
-            let mut out = [From(0); 8];
-            let n = parse_byte_ranges_into(inp, &mut out).unwrap();
-            assert_eq!(&out[..n], exp);
-        }
+        ]);
         assert_eq!(parse_byte_ranges_into(b"bytes=99999999999999999999-99999999999999999999", &mut [From(0); 4]), Err(marbhttp_header::range::RangeError::Overflow));
         assert_eq!(parse_content_range(b"bytes 100000000-200000000/300000000"), Ok(ContentRange::Bytes { start: 100_000_000, end: 200_000_000, complete_len: Some(300_000_000) }));
     }
@@ -751,9 +757,8 @@ mod perf_cliffs {
     #[test]
     fn range_shift_64_overflow_wide_digits_and_short_fast_path() {
         use ByteRangeSpec::*;
-        let mut out = [From(0); 8];
-        for &(inp, exp) in &[
-            (b"bytes=0-9".as_slice(), [FromTo(0, 9)].as_slice()),
+        assert_byte_ranges(&[
+            (b"bytes=0-9", &[FromTo(0, 9)]),
             (b"bytes=0-0", &[FromTo(0, 0)]),
             (b"bytes=-5", &[Suffix(5)]),
             (b"bytes=10-", &[From(10)]),
@@ -761,10 +766,8 @@ mod perf_cliffs {
             (b"bytes=-0", &[Suffix(0)]),
             (b"bytes=0-999999999999999999", &[FromTo(0, 999_999_999_999_999_999)]),
             (b"bytes=1000000000-200000000000, -123456789012, 999999999999999999-", &[FromTo(1_000_000_000, 200_000_000_000), Suffix(123_456_789_012), From(999_999_999_999_999_999)]),
-        ] {
-            let n = parse_byte_ranges_into(inp, &mut out).unwrap();
-            assert_eq!(&out[..n], exp);
-        }
+        ]);
+        let mut out = [From(0); 8];
         assert_eq!(parse_byte_ranges_into(b"bytes=5-2", &mut out), Err(marbhttp_header::range::RangeError::InvalidBounds));
         assert_eq!(parse_byte_ranges_into(b"bytes=", &mut out), Err(marbhttp_header::range::RangeError::Empty));
         for pad in 0usize..12 {
@@ -916,21 +919,9 @@ mod perf_cliffs {
         assert_eq!(get_header_checked(&req, &head, b"user-agent").unwrap().unwrap().as_slice(&req), b"marbhttp-avx2-64/1.0");
         assert_eq!(get_header_checked(&req, &head, b"x-missing").unwrap(), None);
         let hdr_start = head.headers_start as usize;
-        let (mut hs_one, mut cur_one, mut hs_inc, mut cur_inc) = ([Header::default(); 24], ParseCursor::new(), [Header::default(); 24], ParseCursor::new());
-        let one = parse_headers_resume(&req[hdr_start..], &mut hs_one, &mut cur_one).unwrap();
-        let mut inc = None;
         let hdr_len = req[hdr_start..].len();
-        for step in (1..=hdr_len).step_by(17).chain(core::iter::once(hdr_len)) {
-            match parse_headers_resume(&req[hdr_start..hdr_start + step], &mut hs_inc, &mut cur_inc) {
-                Ok(v) => {
-                    inc = Some(v);
-                    break;
-                }
-                Err(Error::Incomplete) => {}
-                Err(e) => panic!("unexpected err at {step}: {e:?}"),
-            }
-        }
-        assert_eq!((Some(one), &hs_one[..one.1]), (inc, &hs_inc[..one.1]));
+        assert_headers_resume_parity::<24>(&req[hdr_start..], (1..=hdr_len).step_by(17).chain(core::iter::once(hdr_len)));
+        let mut hs_one = [Header::default(); 24];
         let (idx, active) = index_headers(&req, &head, &mut hs_one).unwrap();
         assert_eq!(idx, build_header_index(&req, &head));
         assert_eq!(idx.get(KnownHeader::UserAgent, &req, active), Some(b"marbhttp-avx2-64/1.0".as_slice()));

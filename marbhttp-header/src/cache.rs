@@ -431,28 +431,25 @@ fn eq_normalized_single(val: &[u8], expected: &[u8]) -> bool {
     if trimmed == expected {
         return true;
     }
-    let mut i = 0usize;
-    let mut j = 0usize;
+    let (mut i, mut j) = (0usize, 0usize);
     while i < trimmed.len() {
         if j >= expected.len() {
             return false;
         }
         let b = trimmed[i];
         i += 1;
-        if is_ows(b) {
+        let exp = if is_ows(b) {
             while i < trimmed.len() && is_ows(trimmed[i]) {
                 i += 1;
             }
-            if expected[j] != b' ' {
-                return false;
-            }
-            j += 1;
+            b' '
         } else {
-            if expected[j] != b {
-                return false;
-            }
-            j += 1;
+            b
+        };
+        if expected[j] != exp {
+            return false;
         }
+        j += 1;
     }
     j == expected.len()
 }
@@ -1254,14 +1251,8 @@ fn pack_policy_arena(meta: CachePolicyMeta, method_bytes: &[u8], uri_bytes: &[u8
     let mut buf = Vec::with_capacity(cap_hint);
     let method = push_exact(&mut buf, method_bytes);
     let uri = push_exact(&mut buf, uri_bytes);
-    let host = match host_bytes {
-        Some(h) => push_exact(&mut buf, h),
-        None => RANGE_NONE,
-    };
-    let etag = match etag_bytes {
-        Some(e) => push_exact(&mut buf, e),
-        None => RANGE_NONE,
-    };
+    let host = host_bytes.map_or(RANGE_NONE, |h| push_exact(&mut buf, h));
+    let etag = etag_bytes.map_or(RANGE_NONE, |e| push_exact(&mut buf, e));
 
     let vary = match vary_src {
         VarySource::None => Vec::new(),
@@ -1363,6 +1354,19 @@ pub struct RevalidationResult {
 type PolicyTarget<'a> = (&'a [u8], &'a [u8], Option<&'a [u8]>, Option<&'a [u8]>);
 
 #[cfg(feature = "alloc")]
+macro_rules! forward_meta {
+    ($($doc:literal => $fn:ident($($arg:ident: $aty:ty),*) -> $ret:ty;)*) => {
+        $(
+            #[doc = $doc]
+            #[inline]
+            pub const fn $fn(&self $(, $arg: $aty)*) -> $ret {
+                self.meta.$fn($($arg),*)
+            }
+        )*
+    };
+}
+
+#[cfg(feature = "alloc")]
 impl CachePolicy {
     /// Evaluates a new shared-cache [`CachePolicy`] at timestamp `now` (Unix epoch seconds).
     #[inline]
@@ -1430,104 +1434,28 @@ impl CachePolicy {
         &self.meta
     }
 
-    /// Returns `true` if the response is storable according to RFC 9111 §3.
-    #[inline]
-    pub const fn is_storable(&self) -> bool {
-        self.meta.is_storable()
-    }
-
-    /// Returns the [`CacheOptions`] configured on this policy.
-    #[inline]
-    pub const fn options(&self) -> CacheOptions {
-        self.meta.options()
-    }
-
-    /// Returns the stored HTTP response status code.
-    #[inline]
-    pub const fn status(&self) -> u16 {
-        self.meta.status()
-    }
-
-    /// Returns the parsed response [`CacheControl`] directives.
-    #[inline]
-    pub const fn response_cache_control(&self) -> CacheControl {
-        self.meta.response_cache_control()
-    }
-
-    /// Returns the parsed response `Date` header, if present.
-    #[inline]
-    pub const fn date(&self) -> Option<HttpDate> {
-        self.meta.date()
-    }
-
-    /// Returns the parsed response `Last-Modified` header, if present.
-    #[inline]
-    pub const fn last_modified(&self) -> Option<HttpDate> {
-        self.meta.last_modified()
-    }
-
-    /// Returns the parsed response `Expires` header, if present and valid.
-    #[inline]
-    pub const fn expires(&self) -> Option<HttpDate> {
-        self.meta.expires()
-    }
-
     /// Returns the stored raw `ETag` bytes (e.g. `b"\"abc\""` or `b"W/\"abc\""`), if present.
     #[inline]
     pub fn etag(&self) -> Option<&[u8]> {
-        if self.etag.is_some() {
-            Some(self.etag.get(&self.buf))
-        } else {
-            None
-        }
+        self.etag.is_some().then(|| self.etag.get(&self.buf))
     }
 
-    /// Returns `true` if the response declared `Vary: *` (or exceeded [`MAX_VARY_FIELDS`]).
-    #[inline]
-    pub const fn vary_any(&self) -> bool {
-        self.meta.vary_any()
-    }
-
-    /// Returns the RFC 9111 §4.2.3 current age in seconds at timestamp `now`.
-    #[inline]
-    pub const fn age(&self, now: u64) -> u64 {
-        self.meta.age(now)
-    }
-
-    /// Returns the RFC 9111 §4.2.1 / §4.2.2 freshness lifetime in seconds.
-    #[inline]
-    pub const fn freshness_lifetime(&self) -> u64 {
-        self.meta.freshness_lifetime()
-    }
-
-    /// Returns remaining fresh time-to-live in seconds at `now`.
-    #[inline]
-    pub const fn time_to_live(&self, now: u64) -> u64 {
-        self.meta.time_to_live(now)
-    }
-
-    /// Returns `true` if the stored response is stale (or requires revalidation) at `now`.
-    #[inline]
-    pub const fn stale(&self, now: u64) -> bool {
-        self.meta.stale(now)
-    }
-
-    /// Returns `true` if the response carries the RFC 8246 `immutable` directive.
-    #[inline]
-    pub const fn is_immutable(&self) -> bool {
-        self.meta.is_immutable()
-    }
-
-    /// Returns `true` if a stale response may be served while revalidating (RFC 5861).
-    #[inline]
-    pub const fn stale_while_revalidate(&self, now: u64) -> bool {
-        self.meta.stale_while_revalidate(now)
-    }
-
-    /// Returns `true` if a stale response may be served on origin error (RFC 5861).
-    #[inline]
-    pub const fn stale_if_error(&self, now: u64) -> bool {
-        self.meta.stale_if_error(now)
+    forward_meta! {
+        "Returns `true` if the response is storable according to RFC 9111 §3." => is_storable() -> bool;
+        "Returns the [`CacheOptions`] configured on this policy." => options() -> CacheOptions;
+        "Returns the stored HTTP response status code." => status() -> u16;
+        "Returns the parsed response [`CacheControl`] directives." => response_cache_control() -> CacheControl;
+        "Returns the parsed response `Date` header, if present." => date() -> Option<HttpDate>;
+        "Returns the parsed response `Last-Modified` header, if present." => last_modified() -> Option<HttpDate>;
+        "Returns the parsed response `Expires` header, if present and valid." => expires() -> Option<HttpDate>;
+        "Returns `true` if the response declared `Vary: *` (or exceeded [`MAX_VARY_FIELDS`])." => vary_any() -> bool;
+        "Returns the RFC 9111 §4.2.3 current age in seconds at timestamp `now`." => age(now: u64) -> u64;
+        "Returns the RFC 9111 §4.2.1 / §4.2.2 freshness lifetime in seconds." => freshness_lifetime() -> u64;
+        "Returns remaining fresh time-to-live in seconds at `now`." => time_to_live(now: u64) -> u64;
+        "Returns `true` if the stored response is stale (or requires revalidation) at `now`." => stale(now: u64) -> bool;
+        "Returns `true` if the response carries the RFC 8246 `immutable` directive." => is_immutable() -> bool;
+        "Returns `true` if a stale response may be served while revalidating (RFC 5861)." => stale_while_revalidate(now: u64) -> bool;
+        "Returns `true` if a stale response may be served on origin error (RFC 5861)." => stale_if_error(now: u64) -> bool;
     }
 
     #[inline]

@@ -401,31 +401,11 @@ fn resumable_two_chunk_path_ok_connect_and_underscore_headers() {
 #[test]
 fn uri_host_dns_label_and_length_parity() {
     let (l63, l64) = ([b'a'; 63], [b'a'; 64]);
-    let make_uri = |host: &[u8], tail: &[u8]| {
-        let mut v = Vec::with_capacity(8 + host.len() + tail.len());
-        v.extend_from_slice(b"https://");
-        v.extend_from_slice(host);
-        v.extend_from_slice(tail);
-        v
-    };
-    let mut h253 = Vec::new();
-    for _ in 0..3 {
-        h253.extend_from_slice(&l63);
-        h253.push(b'.');
-    }
-    h253.extend_from_slice(&[b'b'; 61]);
+    let make_uri = |host: &[u8], tail: &[u8]| [b"https://".as_slice(), host, tail].concat();
+    let h253 = [l63.as_slice(), b".", &l63, b".", &l63, b".", &[b'b'; 61]].concat();
     assert_eq!(h253.len(), 253);
-    let mut h254 = h253.clone();
-    h254.push(b'c');
-    let mut h255 = h254.clone();
-    h255.push(b'd');
-    let mut h256 = h255.clone();
-    h256.push(b'e');
-    let l63_dot_l63 = [l63.as_slice(), b".", l63.as_slice()].concat();
-    let l64_com = [l64.as_slice(), b".com"].concat();
-    let sub_l64_com = [b"sub.".as_slice(), l64.as_slice(), b".com"].concat();
-    let mut trail_dot_16 = vec![b'a'; 15];
-    trail_dot_16.push(b'.');
+    let (h254, h255, h256) = ([h253.as_slice(), b"c"].concat(), [h253.as_slice(), b"cd"].concat(), [h253.as_slice(), b"cde"].concat());
+    let (l63_dot_l63, l64_com, sub_l64_com, trail_dot_16) = ([l63.as_slice(), b".", &l63].concat(), [l64.as_slice(), b".com"].concat(), [b"sub.".as_slice(), &l64, b".com"].concat(), [&[b'a'; 15][..], b"."].concat());
     let host_cases: &[(&[u8], &[u8])] = &[
         (&l63, b"/ok"),
         (&l64, b"/bad"),
@@ -782,35 +762,27 @@ mod avx2_compaction_guards {
             parse_request_secure, parse_request_secure_resume, parse_request_with_config, parse_request_with_headers, parse_response, parse_response_resume, parse_response_resume_with_config, parse_response_secure,
             parse_response_secure_resume, parse_response_with_config, Header as SpanHdr, ParseCursor, Request, RequestHead, Response, SecureConfig, SpanConfig,
         };
-        let cfg = SecureConfig::default();
-        let scfg = SpanConfig::new();
+        fn assert_resume_eq<R: Default + PartialEq + core::fmt::Debug, O: PartialEq + core::fmt::Debug>(raw: &[u8], one: impl FnOnce(&[u8], &mut R) -> O, res: impl FnOnce(&[u8], &mut R, &mut ParseCursor) -> O) {
+            let (mut r1, mut r2, mut c) = (R::default(), R::default(), ParseCursor::new());
+            assert_eq!(res(raw, &mut r2, &mut c), one(raw, &mut r1));
+            assert_eq!((r2, c.is_fresh()), (r1, true));
+        }
+        let (cfg, scfg) = (SecureConfig::default(), SpanConfig::new());
         for req_raw in [
             b"POST /v1 HTTP/1.1\r\nHost: a.test\r\nContent-Length: 5\r\n\r\nhello".as_slice(),
             b"POST /api/v1/items/1234567890 HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 11\r\nX-Trace-Id: abcdef0123456789\r\n\r\nhello world",
         ] {
-            let (mut r1, mut r2, mut c) = (Request::default(), Request::default(), ParseCursor::new());
-            assert_eq!(parse_request_resume(req_raw, &mut r2, &mut c), parse_request(req_raw, &mut r1));
-            assert_eq!((r2, c.is_fresh()), (r1, true));
+            assert_resume_eq::<Request, _>(req_raw, parse_request, parse_request_resume);
+            assert_resume_eq::<Request, _>(req_raw, |b, r| parse_request_with_config(b, r, &scfg), |b, r, c| parse_request_resume_with_config(b, r, c, &scfg));
+            assert_resume_eq::<Request, _>(req_raw, |b, r| parse_request_secure(b, r, &cfg), |b, r, c| parse_request_secure_resume(b, r, c, &cfg));
             let (mut h1, mut h2, mut hs1, mut hs2, mut ch) = (RequestHead::default(), RequestHead::default(), [SpanHdr::default(); 8], [SpanHdr::default(); 8], ParseCursor::new());
             assert_eq!(parse_request_resume_with_headers(req_raw, &mut h2, &mut hs2, &mut ch), parse_request_with_headers(req_raw, &mut h1, &mut hs1));
             assert_eq!((h2, ch.is_fresh()), (h1, true));
-            let (mut rc1, mut rc2, mut cc) = (Request::default(), Request::default(), ParseCursor::new());
-            assert_eq!(parse_request_resume_with_config(req_raw, &mut rc2, &mut cc, &scfg), parse_request_with_config(req_raw, &mut rc1, &scfg));
-            assert_eq!((rc2, cc.is_fresh()), (rc1, true));
-            let (mut rs1, mut rs2, mut cs) = (Request::default(), Request::default(), ParseCursor::new());
-            assert_eq!(parse_request_secure_resume(req_raw, &mut rs2, &mut cs, &cfg), parse_request_secure(req_raw, &mut rs1, &cfg));
-            assert_eq!((rs2, cs.is_fresh()), (rs1, true));
         }
         for resp_raw in [b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".as_slice(), b"HTTP/1.1 200 OK\r\nServer: marbhttp/1.0\r\nContent-Length: 11\r\nX-Request-Id: 0123456789abcdef\r\n\r\nhello world"] {
-            let (mut p1, mut p2, mut c) = (Response::default(), Response::default(), ParseCursor::new());
-            assert_eq!(parse_response_resume(resp_raw, &mut p2, &mut c), parse_response(resp_raw, &mut p1));
-            assert_eq!((p2, c.is_fresh()), (p1, true));
-            let (mut pc1, mut pc2, mut cc) = (Response::default(), Response::default(), ParseCursor::new());
-            assert_eq!(parse_response_resume_with_config(resp_raw, &mut pc2, &mut cc, &scfg), parse_response_with_config(resp_raw, &mut pc1, &scfg));
-            assert_eq!((pc2, cc.is_fresh()), (pc1, true));
-            let (mut ps1, mut ps2, mut cs) = (Response::default(), Response::default(), ParseCursor::new());
-            assert_eq!(parse_response_secure_resume(resp_raw, &mut ps2, &mut cs, &cfg), parse_response_secure(resp_raw, &mut ps1, &cfg));
-            assert_eq!((ps2, cs.is_fresh()), (ps1, true));
+            assert_resume_eq::<Response, _>(resp_raw, parse_response, parse_response_resume);
+            assert_resume_eq::<Response, _>(resp_raw, |b, r| parse_response_with_config(b, r, &scfg), |b, r, c| parse_response_resume_with_config(b, r, c, &scfg));
+            assert_resume_eq::<Response, _>(resp_raw, |b, r| parse_response_secure(b, r, &cfg), |b, r, c| parse_response_secure_resume(b, r, c, &cfg));
         }
         let hdr_raw = b"Host: example.com\r\nContent-Length: 4\r\n\r\nbody";
         let (mut o1, mut o2, mut c) = ([SpanHdr::default(); 8], [SpanHdr::default(); 8], ParseCursor::new());
