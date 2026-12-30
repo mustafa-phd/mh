@@ -268,7 +268,7 @@ mod std_secure_tests {
 
         let dcfg = SecureDecompressionConfig::new();
         assert_eq!(read_ok(dcfg.gzip_reader(Cursor::new(G1))), b"Hello, marbhttp streaming codec! ".repeat(20));
-        assert_eq!(dcfg.gzip_reader(Cursor::new(BOMB)).read_to_end(&mut Vec::new()).unwrap_err().kind(), ErrorKind::InvalidData);
+        super::io_err::assert_io_err(&dcfg.gzip_reader(Cursor::new(BOMB)).read_to_end(&mut Vec::new()).unwrap_err(), ErrorKind::InvalidData, &marbhttp_body_secure::codec::CodecError::ExpansionRatioExceeded);
 
         let ncfg = SecureNdjsonConfig::new().with_max_record_bytes(8).with_max_records(2).with_max_stream_bytes(14).with_require_utf8(true).with_allow_trailing_without_lf(false).with_skip_empty_lines(true);
         let mut nw = ncfg.writer(Vec::new());
@@ -297,9 +297,9 @@ mod std_secure_tests {
         // Decompression bomb via SecureDecompressionConfig::gzip_reader stays strictly latched on repeated reads
         let mut bomb_reader = dcfg.gzip_reader(Cursor::new(BOMB));
         let mut tmp = [0u8; 64];
-        assert_eq!(bomb_reader.read_to_end(&mut Vec::new()).unwrap_err().kind(), ErrorKind::InvalidData);
+        super::io_err::assert_io_err(&bomb_reader.read_to_end(&mut Vec::new()).unwrap_err(), ErrorKind::InvalidData, &marbhttp_body_secure::codec::CodecError::ExpansionRatioExceeded);
         for _ in 0..3 {
-            assert_eq!(bomb_reader.read(&mut tmp).unwrap_err().kind(), ErrorKind::InvalidData);
+            super::io_err::assert_io_err(&bomb_reader.read(&mut tmp).unwrap_err(), ErrorKind::InvalidData, &marbhttp_body_secure::codec::CodecError::ExpansionRatioExceeded);
         }
 
         // TimeoutBody checks clock BEFORE polling inner body so stalled WouldBlock sockets always time out
@@ -393,7 +393,7 @@ mod std_secure_tests {
         let mut z_bomb_r = cfg.zstd_reader(Cursor::new(&z_bomb));
         super::io_err::assert_io_err(&z_bomb_r.read_to_end(&mut Vec::new()).unwrap_err(), ErrorKind::InvalidData, &CodecError::ExpansionRatioExceeded);
         for _ in 0..3 {
-            assert_eq!(z_bomb_r.read(&mut [0u8; 32]).unwrap_err().kind(), ErrorKind::InvalidData);
+            super::io_err::assert_io_err(&z_bomb_r.read(&mut [0u8; 32]).unwrap_err(), ErrorKind::InvalidData, &CodecError::ExpansionRatioExceeded);
         }
         check_codec_err(cfg.reader_for_encoding(Cursor::new(&z_bomb), b"zstd").unwrap(), CodecError::ExpansionRatioExceeded);
 

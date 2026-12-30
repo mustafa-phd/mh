@@ -1,3 +1,6 @@
+#[cfg(feature = "std")]
+#[path = "common/counting_writer.rs"]
+mod counting_writer;
 #[path = "common/hash.rs"]
 mod hash_util;
 mod mp_common;
@@ -1174,24 +1177,13 @@ fn multipart_encoder_cached_quoting_preserved_across_reset() {
 #[cfg(feature = "std")]
 #[test]
 fn multipart_writer_write_form_field_coalesces_writes() {
-    struct CountingWriter(Vec<u8>, usize);
-    impl Write for CountingWriter {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.1 += 1;
-            self.0.extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut mw = MultipartWriter::new(CountingWriter(Vec::new(), 0), b"coal-bnd").unwrap();
+    let mut mw = MultipartWriter::new(counting_writer::CountingWriter::default(), b"coal-bnd").unwrap();
     for i in 0..10u8 {
         mw.write_form_field(format!("k{i}").as_bytes(), format!("val_{i}").as_bytes()).unwrap();
     }
     let cw = mw.finish().unwrap();
-    assert_eq!(cw.1, 11);
-    let parts = mp_reader::<128>(&cw.0, b"coal-bnd", MultipartConfig::new()).collect_all(1024).unwrap();
+    assert_eq!(cw.writes, 11);
+    let parts = mp_reader::<128>(&cw.buf, b"coal-bnd", MultipartConfig::new()).collect_all(1024).unwrap();
     assert_eq!(parts.len(), 10);
     for (i, p) in parts.iter().enumerate() {
         assert_eq!((p.name_str(), p.body_str().unwrap()), (Some(format!("k{i}").as_str()), format!("val_{i}").as_str()));

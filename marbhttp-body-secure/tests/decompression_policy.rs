@@ -1,3 +1,7 @@
+#[cfg(feature = "std")]
+#[path = "../../marbhttp-body/tests/common/io_err.rs"]
+mod io_err;
+
 use marbhttp_body_secure::codec::{AllowedEncodings, ContentEncoding, DEFAULT_MAX_GZIP_HEADER_BYTES};
 use marbhttp_body_secure::SecureDecompressionConfig;
 
@@ -33,7 +37,7 @@ fn allowed_encodings_bitmask_and_defaults_no_std() {
 fn secure_decompression_allowlist_and_gzip_header_cap_alloc() {
     extern crate alloc;
     use alloc::vec::Vec;
-    use marbhttp_body_secure::codec::{CodecError, CompressionLevel, GzipEncoder, GzipHeaderBuilder, StreamCodec};
+    use marbhttp_body_secure::codec::{CodecError, CompressionLevel, GzipDecoder, GzipEncoder, GzipHeaderBuilder, StreamCodec};
     use marbhttp_body_secure::{Body, BodyFrame, Full};
 
     // Per-algorithm allow/deny + x-gzip alias handling
@@ -47,14 +51,24 @@ fn secure_decompression_allowlist_and_gzip_header_cap_alloc() {
     assert!(no_gzip.decoder_for_encoding(b"identity").is_ok());
 
     let no_identity = SecureDecompressionConfig::new().with_identity(false);
-    assert_eq!(no_identity.decoder_for_encoding(b"identity").unwrap_err(), CodecError::UnsupportedEncoding);
-    assert_eq!(no_identity.decoder_for_encoding(b"gzip, identity").unwrap_err(), CodecError::UnsupportedEncoding);
+    for hdr in [b"identity".as_slice(), b"gzip, identity", b"", b"   ", b" , "] {
+        assert_eq!(no_identity.decoder_for_encoding(hdr).unwrap_err(), CodecError::UnsupportedEncoding);
+        assert_eq!(no_identity.body_for_encoding(Full::new(b"".as_slice()), hdr).unwrap_err(), CodecError::UnsupportedEncoding);
+    }
+    // Default config still accepts empty and comma-only Content-Encoding as identity
+    let default_cfg = SecureDecompressionConfig::new();
+    for hdr in [b"".as_slice(), b" , "] {
+        let mut dec = default_cfg.decoder_for_encoding(hdr).unwrap();
+        let mut out = [0u8; 16];
+        let p = dec.process(b"plain", &mut out, true).unwrap();
+        assert_eq!((p.produced, p.finished, &out[..p.produced]), (5, true, b"plain".as_slice()));
+    }
 
     // Stacked header rejected when either layer is disallowed
     let no_br = SecureDecompressionConfig::new().with_br(false);
     assert_eq!(no_br.decoder_for_encoding(b"gzip, br").unwrap_err(), CodecError::UnsupportedEncoding);
     assert_eq!(no_br.decoder_for_encoding(b"br, gzip").unwrap_err(), CodecError::UnsupportedEncoding);
-    assert!(no_br.body_for_encoding(Full::new(b"".as_slice()), b"gzip, br").is_err());
+    assert_eq!(no_br.body_for_encoding(Full::new(b"".as_slice()), b"gzip, br").unwrap_err(), CodecError::UnsupportedEncoding);
 
     let only_zstd = SecureDecompressionConfig::new().with_allowed_encodings(AllowedEncodings::none().with_zstd(true));
     assert!(only_zstd.decoder_for_encoding(b"zstd").is_ok());
@@ -75,7 +89,7 @@ fn secure_decompression_allowlist_and_gzip_header_cap_alloc() {
     assert_eq!(dec_tight.process(gz, &mut out, true), Err(CodecError::InvalidData));
 
     let mut body_tight = tight.body_for_encoding(Full::new(gz), b"gzip").unwrap();
-    assert!(body_tight.next_frame().is_err());
+    assert_eq!(body_tight.next_frame(), Err(CodecError::InvalidData));
 
     // Sufficient cap decodes cleanly
     let roomy = SecureDecompressionConfig::new().with_max_gzip_header_bytes(256);
@@ -87,16 +101,54 @@ fn secure_decompression_allowlist_and_gzip_header_cap_alloc() {
         }
     }
     assert_eq!(plain, b"hello gzip header cap");
+
+    // GzipDecoder::with_max_header_bytes boundaries: 0, 10, cumulative multi-member across reset_member, and reset()
+    let mut min_enc = GzipEncoder::new();
+    let mut min_gz = [0u8; 128];
+    let p_min = min_enc.process(b"m1", &mut min_gz, true).unwrap();
+    let member1 = &min_gz[..p_min.produced];
+
+    let mut dec0 = GzipDecoder::new().with_max_header_bytes(0);
+    assert_eq!(dec0.process(member1, &mut out, true), Err(CodecError::InvalidData));
+
+    let mut dec10 = GzipDecoder::new().with_max_header_bytes(10);
+    let p10 = dec10.process(member1, &mut out, true).unwrap();
+    assert_eq!((p10.finished, &out[..p10.produced]), (true, b"m1".as_slice()));
+
+    let mut dec10_fname = GzipDecoder::new().with_max_header_bytes(10);
+    assert_eq!(dec10_fname.process(gz, &mut out, true), Err(CodecError::InvalidData));
+
+    // Concatenated 2-member gzip stream: each member has a 10-byte header -> 20 cumulative header bytes
+    let mut two_members = Vec::with_capacity(member1.len() * 2);
+    two_members.extend_from_slice(member1);
+    two_members.extend_from_slice(member1);
+
+    let mut dec_cum_fail = GzipDecoder::new().with_max_header_bytes(15);
+    assert_eq!(dec_cum_fail.process(&two_members, &mut out, true), Err(CodecError::InvalidData));
+
+    // Calling reset() clears cumulative header byte counter so a fresh single member succeeds
+    dec_cum_fail.reset();
+    let p_after_reset = dec_cum_fail.process(member1, &mut out, true).unwrap();
+    assert_eq!((p_after_reset.finished, &out[..p_after_reset.produced]), (true, b"m1".as_slice()));
+
+    // Exact 20-byte cumulative cap allows both members
+    let mut dec_cum_ok = GzipDecoder::new().with_max_header_bytes(20);
+    let p20 = dec_cum_ok.process(&two_members, &mut out, true).unwrap();
+    assert_eq!((p20.finished, &out[..p20.produced]), (true, b"m1m1".as_slice()));
 }
 
 #[cfg(feature = "std")]
 #[test]
 fn secure_decompression_allowlist_and_gzip_header_cap_std_readers() {
     use marbhttp_body_secure::codec::{CodecError, CompressionLevel, GzipEncoder, GzipHeaderBuilder, StreamCodec};
-    use std::io::Read;
+    use std::io::{ErrorKind, Read};
 
     let no_deflate = SecureDecompressionConfig::new().with_deflate(false);
     assert_eq!(no_deflate.reader_for_encoding(&b""[..], b"deflate").unwrap_err(), CodecError::UnsupportedEncoding);
+
+    let no_identity = SecureDecompressionConfig::new().with_identity(false);
+    assert_eq!(no_identity.reader_for_encoding(&b""[..], b"").unwrap_err(), CodecError::UnsupportedEncoding);
+    assert_eq!(no_identity.reader_for_encoding(&b""[..], b" , ").unwrap_err(), CodecError::UnsupportedEncoding);
 
     let hdr = GzipHeaderBuilder::new().filename(b"long-filename-exceeding-tight-gzip-header-cap.bin").build();
     let mut enc = GzipEncoder::with_header(CompressionLevel::Default, hdr);
@@ -108,11 +160,11 @@ fn secure_decompression_allowlist_and_gzip_header_cap_std_readers() {
     let mut r_tight = tight.gzip_reader(gz);
     let mut buf = Vec::new();
     let err = r_tight.read_to_end(&mut buf).unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    io_err::assert_io_err(&err, ErrorKind::InvalidData, &CodecError::InvalidData);
 
     let mut r_enc_tight = tight.reader_for_encoding(gz, b"x-gzip").unwrap();
     let err2 = r_enc_tight.read_to_end(&mut buf).unwrap_err();
-    assert_eq!(err2.kind(), std::io::ErrorKind::InvalidData);
+    io_err::assert_io_err(&err2, ErrorKind::InvalidData, &CodecError::InvalidData);
 
     let roomy = SecureDecompressionConfig::new().with_max_gzip_header_bytes(256);
     let mut r_ok = roomy.gzip_reader(gz);
