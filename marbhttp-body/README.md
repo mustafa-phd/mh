@@ -21,13 +21,20 @@ event/form decoders; `std` enables
 ## Quickstart
 
 ```rust
+use marbhttp_body::digest::{encode_digest_sha256, Sha256};
 use marbhttp_body::{BodyConfig, BodyDecoder, ChunkedEncoder, Framing, SliceSink, Step, TrailerIter};
+
+let digest = Sha256::digest(b"hello");
+let mut digest_hdr = [0u8; 64];
+let mut digest_sink = SliceSink::new(&mut digest_hdr);
+let digest_len = encode_digest_sha256(&digest, &mut digest_sink).unwrap();
+let digest_val = &digest_hdr[..digest_len];
 
 let mut wire = [0u8; 128];
 let mut sink = SliceSink::new(&mut wire);
 let mut enc = ChunkedEncoder::new();
 enc.write_chunk(b"hello", &mut sink).unwrap();
-enc.finish_with_trailers([(b"X-Digest".as_slice(), b"sha256:ok".as_slice())], &mut sink).unwrap();
+enc.finish_with_trailers([(b"Content-Digest".as_slice(), digest_val)], &mut sink).unwrap();
 let encoded = sink.as_slice();
 
 let cfg = BodyConfig::new().with_max_body(1024);
@@ -36,7 +43,7 @@ let Step::Data { data, consumed } = dec.step(encoded).unwrap() else { unreachabl
 assert_eq!(data, b"hello");
 let Step::End { trailers, .. } = dec.step(&encoded[consumed..]).unwrap() else { unreachable!() };
 let trailer = TrailerIter::new(trailers, cfg).next().unwrap().unwrap();
-assert_eq!((trailer.name, trailer.value), (b"X-Digest".as_slice(), b"sha256:ok".as_slice()));
+assert_eq!((trailer.name, trailer.value), (b"Content-Digest".as_slice(), digest_val));
 ```
 
 ## Why marbhttp-only
