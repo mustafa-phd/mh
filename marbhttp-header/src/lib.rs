@@ -227,37 +227,30 @@ pub(crate) fn format_raw_token_list(raw: &[u8], dst: &mut [u8]) -> Option<usize>
     format_comma_list(TokenListIter::new(raw), dst)
 }
 #[inline]
-fn encode_comma_list_dyn<'a, I: Iterator<Item = &'a [u8]> + Clone>(items: I, out: &mut dyn ByteSink) -> result::Result<usize, SinkOverflow> {
-    let mut buf = [0u8; 256];
-    if let Some(n) = format_comma_list(items.clone(), &mut buf) {
-        out.try_extend_from_slice(&buf[..n])?;
-        return Ok(n);
-    }
+fn encode_comma_list<'a, I: Iterator<Item = &'a [u8]>, S: ByteSink + ?Sized>(items: I, out: &mut S) -> result::Result<usize, SinkOverflow> {
     marbhttp_header_secure::write_atomic(out, |o| {
-        for (idx, tok) in items.enumerate() {
-            if idx > 0 {
+        let mut first = true;
+        for tok in items {
+            if !first {
                 o.try_extend_from_slice(b", ")?;
             }
+            first = false;
             o.try_extend_from_slice(tok)?;
         }
         Ok(())
     })
 }
-#[inline(never)]
-fn encode_raw_token_list_dyn(raw: &[u8], out: &mut dyn ByteSink) -> result::Result<usize, SinkOverflow> {
+#[inline]
+pub(crate) fn encode_raw_token_list<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S) -> result::Result<usize, SinkOverflow> {
     if is_canonical_delimited::<b',', false>(raw) {
         out.try_extend_from_slice(raw)?;
         return Ok(raw.len());
     }
-    encode_comma_list_dyn(TokenListIter::new(raw), out)
-}
-#[inline(always)]
-pub(crate) fn encode_raw_token_list<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S) -> result::Result<usize, SinkOverflow> {
-    encode_raw_token_list_dyn(raw, &mut as_dyn_sink(out))
+    encode_comma_list(TokenListIter::new(raw), out)
 }
 #[inline(never)]
 pub(crate) fn encode_mapped_tokens_dyn<T>(items: &[T], as_bytes: fn(&T) -> &[u8], out: &mut dyn ByteSink) -> result::Result<usize, SinkOverflow> {
-    encode_comma_list_dyn(items.iter().map(as_bytes), out)
+    encode_comma_list(items.iter().map(as_bytes), out)
 }
 macro_rules! def_token_list_iter {
     ($doc:literal, $name:ident) => {
@@ -1423,12 +1416,14 @@ pub mod cond {
                         if self.max_stale.is_none() && self.has_max_stale() {
                             push_sep(o, &mut wrote, b"max-stale")?;
                         }
-                        let mut tmp = [0u8; 10];
-                        for (val, pfx) in [(self.max_stale, b"max-stale=".as_slice()), (self.max_age, b"max-age="), (self.s_maxage, b"s-maxage="), (self.min_fresh, b"min-fresh="), (self.stale_while_revalidate, b"stale-while-revalidate="), (self.stale_if_error, b"stale-if-error=")] {
-                            if let Some(v) = val {
-                                push_sep(o, &mut wrote, pfx)?;
-                                if let Some(n) = crate::range::write_u64_dec(v as u64, &mut tmp) {
-                                    o.try_extend_from_slice(&tmp[..n])?;
+                        if self.max_stale.is_some() || self.max_age.is_some() || self.s_maxage.is_some() || self.min_fresh.is_some() || self.stale_while_revalidate.is_some() || self.stale_if_error.is_some() {
+                            let mut tmp = [0u8; 10];
+                            for (val, pfx) in [(self.max_stale, b"max-stale=".as_slice()), (self.max_age, b"max-age="), (self.s_maxage, b"s-maxage="), (self.min_fresh, b"min-fresh="), (self.stale_while_revalidate, b"stale-while-revalidate="), (self.stale_if_error, b"stale-if-error=")] {
+                                if let Some(v) = val {
+                                    push_sep(o, &mut wrote, pfx)?;
+                                    if let Some(n) = crate::range::write_u64_dec(v as u64, &mut tmp) {
+                                        o.try_extend_from_slice(&tmp[..n])?;
+                                    }
                                 }
                             }
                         }
@@ -1780,7 +1775,7 @@ pub mod uri {
             if let Some(pq) = crate::simd::scan_uri_pq_fast(ps, span.off) {
                 return Ok(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(pq) });
             }
-        } else if len >= 64 && (crate::simd::read_le_u32(ps, 0) | 0x2020_2020) == u32::from_le_bytes(*b"http") {
+        } else if len >= 10 && (crate::simd::read_le_u32(ps, 0) | 0x2020_2020) == u32::from_le_bytes(*b"http") {
             let scheme_len = if ps[4] == b':' && ps[5] == b'/' && ps[6] == b'/' {
                 4usize
             } else if (ps[4] | 0x20) == b's' && ps[5] == b':' && ps[6] == b'/' && ps[7] == b'/' {
@@ -1791,21 +1786,55 @@ pub mod uri {
             if scheme_len != 0 {
                 let auth_start = scheme_len + 3;
                 let mut auth_end = auth_start;
+                let mut simple_reg = true;
+                let mut prev_dot = true;
+                let mut has_alpha = false;
+                let mut label_len = 0usize;
                 while auth_end < len {
                     let c = ps[auth_end];
                     if c == b'/' || c == b'?' || c == b'#' {
                         break;
                     }
+                    if c == b'.' {
+                        if prev_dot || ps[auth_end - 1] == b'-' {
+                            simple_reg = false;
+                        }
+                        prev_dot = true;
+                        has_alpha = false;
+                        label_len = 0;
+                    } else if (c | 0x20).wrapping_sub(b'a') <= 25 {
+                        has_alpha = true;
+                        prev_dot = false;
+                        label_len += 1;
+                        if label_len > 63 {
+                            simple_reg = false;
+                        }
+                    } else if c.wrapping_sub(b'0') <= 9 || (c == b'-' && !prev_dot) {
+                        prev_dot = false;
+                        label_len += 1;
+                        if label_len > 63 {
+                            simple_reg = false;
+                        }
+                    } else {
+                        simple_reg = false;
+                    }
                     auth_end += 1;
                 }
-                if auth_end > auth_start && auth_end < len && ps[auth_end] == b'/' {
+                let auth_len = auth_end - auth_start;
+                if auth_len > 0 && auth_end < len && ps[auth_end] == b'/' {
                     let pq_slice = &ps[auth_end..];
                     let pq =
                         if pq_slice.len() == 1 { Some(PathAndQuery { path: Span { off: span.off + auth_end as u32, len: 1 }, query: None }) } else { crate::simd::scan_uri_pq_fast(pq_slice, span.off + auth_end as u32) };
-                    if let Some(pq) = pq
-                        && let Ok(auth) = marbhttp_header_secure::uri::parse_authority(buf, Span { off: span.off + auth_start as u32, len: (auth_end - auth_start) as u32 })
-                    {
-                        return Ok(ParsedTarget { form: TargetForm::Absolute, scheme: Some(Span { off: span.off, len: scheme_len as u32 }), authority: Some(auth), path_and_query: Some(pq) });
+                    if let Some(pq) = pq {
+                        let auth_span = Span { off: span.off + auth_start as u32, len: auth_len as u32 };
+                        let auth = if simple_reg && has_alpha && !prev_dot && auth_len <= 253 && ps[auth_end - 1] != b'-' {
+                            Some(Authority { host: auth_span, port: None, kind: HostKind::RegName })
+                        } else {
+                            marbhttp_header_secure::uri::parse_authority(buf, auth_span).ok()
+                        };
+                        if let Some(auth) = auth {
+                            return Ok(ParsedTarget { form: TargetForm::Absolute, scheme: Some(Span { off: span.off, len: scheme_len as u32 }), authority: Some(auth), path_and_query: Some(pq) });
+                        }
                     }
                 }
             }
