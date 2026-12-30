@@ -1933,15 +1933,23 @@ macro_rules! define_msg_pipeline { (@short_fast , $b:ident, $o:ident, $rc:ident)
         (@finish_secure_fused , $b:ident, $pre:ident, $h:ident, $init:ident, $packed:ident, $sec_mask:ident, $mh:ident, $g:ident) => { finish_secure_req($b, $pre, $h, $init, ($packed, $sec_mask), $mh, $g) };
         (@finish_secure_fused $len:ident, $b:ident, $pre:ident, $h:ident, $init:ident, $packed:ident, $sec_mask:ident, $mh:ident, $g:ident) => { finish_secure_resp($b, $pre, $h, $init, ($packed, $sec_mask), $mh, $g) };
         (@parse_body , $b:ident, $o:ident, $H:ty, $rh:ident, $rc:ident, $d:path) => {{
-            #[cfg(target_arch = "x86_64")]
-            if let Some(r) = crate::simd::try_parse_request_native($b, $o) {
-                return r;
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2", not(feature = "simd-tier-override")))]
+            {
+                // SAFETY: AVX2+BMI1+BMI2 verified at compile time by the `cfg` gate above.
+                unsafe { crate::simd::parse_request_native_avx2($b, $o) }
             }
-            define_msg_pipeline!(@short_fast , $b, $o, $rc);
-            let mut h = <$H>::default();
-            let r = define_msg_pipeline!(@dispatch_inline , $d)(capped_head($b), &mut h, slice_as_uninit_mut(&mut $o.headers)).map_err(|e| { $rh(&mut h); cap_inc(e, $b.len() > crate::simd::MAX_TOTAL) });
-            $o.apply_head_clear(h);
-            r
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2", not(feature = "simd-tier-override"))))]
+            {
+                #[cfg(target_arch = "x86_64")]
+                if let Some(r) = crate::simd::try_parse_request_native($b, $o) {
+                    return r;
+                }
+                define_msg_pipeline!(@short_fast , $b, $o, $rc);
+                let mut h = <$H>::default();
+                let r = define_msg_pipeline!(@dispatch_inline , $d)(capped_head($b), &mut h, slice_as_uninit_mut(&mut $o.headers)).map_err(|e| { $rh(&mut h); cap_inc(e, $b.len() > crate::simd::MAX_TOTAL) });
+                $o.apply_head_clear(h);
+                r
+            }
         }};
         (@parse_body $len:ident, $b:ident, $o:ident, $H:ty, $rh:ident, $rc:ident, $d:path) => {{
             define_msg_pipeline!(@short_fast $len, $b, $o, $rc);
