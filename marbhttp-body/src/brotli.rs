@@ -1497,24 +1497,6 @@ impl BrotliDecInner {
     }
 
     #[inline(always)]
-    fn copy_match_direct(ring: &RingWindow, op: usize, dist: usize, take: usize, output: &mut [u8]) {
-        if dist <= op {
-            super::DeflateDecoder::copy_match_in_output(output, op, dist, take);
-        } else {
-            let from_ring = dist - op;
-            let ring_take = take.min(from_ring);
-            ring.copy_from_history(from_ring, &mut output[op..op + ring_take]);
-            let mut copied = ring_take;
-            while copied < take {
-                let src_pos = copied - from_ring;
-                let step = dist.min(take - copied);
-                output.copy_within(src_pos..src_pos + step, op + copied);
-                copied += step;
-            }
-        }
-    }
-
-    #[inline(always)]
     fn update_prev(&mut self, slice: &[u8]) {
         let n = slice.len();
         if n >= 2 {
@@ -1611,7 +1593,7 @@ impl StreamCodec for BrotliDecoder {
                 BrDecState::StreamHeader => match inner.parse_wbits(max_window_bytes) {
                     Ok(()) => state = BrDecState::MetaHeader,
                     Err(BrReadErr::NeedMore) => {
-                        if !inner.pull_input(input, &mut in_pos, 64) {
+                        if !inner.pull_input(input, &mut in_pos, 16_384) {
                             return Ok(false);
                         }
                     }
@@ -1628,7 +1610,7 @@ impl StreamCodec for BrotliDecoder {
                         }
                     }
                     Err(BrReadErr::NeedMore) => {
-                        if !inner.pull_input(input, &mut in_pos, 64) {
+                        if !inner.pull_input(input, &mut in_pos, 16_384) {
                             return Ok(false);
                         }
                     }
@@ -1678,15 +1660,9 @@ impl StreamCodec for BrotliDecoder {
                     let from_buf = inner.br.bytes_unread().min(inner.meta_rem).min(avail_out);
                     if from_buf > 0 {
                         let start = inner.br.byte_pos;
-                        let src = &inner.br.buf[start..start + from_buf];
-                        output[out_pos..out_pos + from_buf].copy_from_slice(src);
-                        if from_buf >= 2 {
-                            inner.prev2 = src[from_buf - 2];
-                            inner.prev1 = src[from_buf - 1];
-                        } else {
-                            inner.prev2 = inner.prev1;
-                            inner.prev1 = src[0];
-                        }
+                        let dst = &mut output[out_pos..out_pos + from_buf];
+                        dst.copy_from_slice(&inner.br.buf[start..start + from_buf]);
+                        inner.update_prev(dst);
                         inner.br.byte_pos += from_buf;
                         inner.meta_rem -= from_buf;
                         out_pos += from_buf;
@@ -1700,13 +1676,7 @@ impl StreamCodec for BrotliDecoder {
                     let take = avail_in.min(inner.meta_rem).min(avail_out);
                     let src = &input[in_pos..in_pos + take];
                     output[out_pos..out_pos + take].copy_from_slice(src);
-                    if take >= 2 {
-                        inner.prev2 = src[take - 2];
-                        inner.prev1 = src[take - 1];
-                    } else {
-                        inner.prev2 = inner.prev1;
-                        inner.prev1 = src[0];
-                    }
+                    inner.update_prev(src);
                     in_pos += take;
                     out_pos += take;
                     inner.meta_rem -= take;
@@ -1880,7 +1850,7 @@ impl StreamCodec for BrotliDecoder {
                         return Ok(false);
                     }
                     let take = inner.copy_len.min(avail_out);
-                    BrotliDecInner::copy_match_direct(&inner.ring, out_pos, inner.copy_dist, take, output);
+                    inner.ring.copy_match_direct(0, out_pos, inner.copy_dist, take, output);
                     inner.update_prev(&output[out_pos..out_pos + take]);
                     out_pos += take;
                     inner.copy_len -= take;
@@ -2548,12 +2518,42 @@ impl BrotliEncoder {
     pub const fn level(&self) -> CompressionLevel {
         self.level
     }
+    #[inline]
+    fn try_encode_oneshot(&mut self, input: &[u8], output: &mut [u8]) -> Option<CodecProgress> {
+        if input.is_empty() {
+            if output.is_empty() {
+                return None;
+            }
+            output[0] = 0x06;
+            self.state = BrEncState::Done;
+            return Some(CodecProgress { consumed: 0, produced: 1, finished: true });
+        }
+        if (self.level == CompressionLevel::None || input.len() <= 32) && input.len() <= 65_536 && output.len() >= input.len() + 4 {
+            let mlen = (input.len() - 1) as u32;
+            let hdr = (mlen << 4) | (1u32 << 20);
+            output[0] = hdr as u8;
+            output[1] = (hdr >> 8) as u8;
+            output[2] = (hdr >> 16) as u8;
+            output[3..3 + input.len()].copy_from_slice(input);
+            output[3 + input.len()] = 0x03;
+            self.state = BrEncState::Done;
+            return Some(CodecProgress { consumed: input.len(), produced: input.len() + 4, finished: true });
+        }
+        None
+    }
 }
 
 impl StreamCodec for BrotliEncoder {
     fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
         if matches!(self.state, BrEncState::Done) {
             return super::check_done(input);
+        }
+        if matches!(self.state, BrEncState::Streaming)
+            && is_eof
+            && self.inner.is_none()
+            && let Some(prog) = self.try_encode_oneshot(input, output)
+        {
+            return Ok(prog);
         }
         let level = self.level;
         let mut state = self.state;

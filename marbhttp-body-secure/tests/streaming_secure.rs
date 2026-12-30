@@ -144,20 +144,45 @@ fn body_timeout_guard_and_timeout_body_no_std_and_clock_reads() {
     let mut gd = BodyTimeoutGuard::new(disabled);
     assert!(gd.check(Duration::from_secs(100)).is_ok() && gd.record_progress(10, Duration::from_secs(200)).is_ok() && gd.bytes_received() == 10);
 
-    // Steady-state reads after non-empty progress query the clock once post-op (catching both
-    // pre-op idle gaps and stalls inside `op()`, including on the final chunk), while the initial
-    // call and calls after errors/0-byte reads also check pre-op deadlines.
+    // Every read checks deadlines pre-op (so an expired idle/total deadline rejects immediately
+    // without polling `inner`) and records progress post-op (catching stalls inside `op()`).
     let hot_clk = CountingClock::new(0);
     let hot_cfg = timeout_cfg(Some(5), Some(20), 5).with_throughput_grace(Duration::from_secs(2));
     let frames =
         IterBody::new([Ok::<BodyFrame<&[u8], ()>, core::convert::Infallible>(BodyFrame::Data(b"chunk-1")), Ok(BodyFrame::Data(b"chunk-2")), Ok(BodyFrame::Data(b"chunk-3")), Ok(BodyFrame::Data(b"chunk-4"))].into_iter());
     let mut hot_tb = TimeoutBody::new(frames, hot_cfg, &hot_clk);
     assert!(matches!(hot_tb.next_frame().unwrap(), Some(BodyFrame::Data(b"chunk-1"))) && hot_clk.reads.get() == 2);
-    for (chunk, exp_reads) in [(b"chunk-2".as_slice(), 3), (b"chunk-3", 4), (b"chunk-4", 5)] {
+    for (chunk, exp_reads) in [(b"chunk-2".as_slice(), 4), (b"chunk-3", 6), (b"chunk-4", 8)] {
         hot_clk.advance(Duration::from_secs(1));
         assert_eq!((hot_tb.next_frame().unwrap(), hot_clk.reads.get()), (Some(BodyFrame::Data(chunk)), exp_reads));
     }
-    assert_eq!((hot_tb.next_frame().unwrap(), hot_clk.reads.get()), (None, 6));
+    assert_eq!((hot_tb.next_frame().unwrap(), hot_clk.reads.get()), (None, 10));
+
+    // Regression: after a successful first read, expiring idle_timeout or total_deadline before the
+    // second read MUST reject pre-op without invoking inner.next_frame().
+    struct PollCountingBody {
+        polls: usize,
+    }
+    impl Body for PollCountingBody {
+        type Data = &'static [u8];
+        type Trailers = ();
+        type Error = core::convert::Infallible;
+        fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
+            self.polls += 1;
+            Ok(Some(BodyFrame::Data(b"chunk")))
+        }
+    }
+    for (cfg, jump, expected) in [(timeout_cfg(Some(3), Some(20), 0), 4, BodyTimeoutError::IdleTimeout), (timeout_cfg(Some(20), Some(5), 0), 6, BodyTimeoutError::TotalDeadlineExceeded)] {
+        let clk = CountingClock::new(0);
+        let mut tb = TimeoutBody::new(PollCountingBody { polls: 0 }, cfg, &clk);
+        assert_eq!(tb.next_frame().unwrap(), Some(BodyFrame::Data(b"chunk".as_slice())));
+        assert_eq!(tb.inner().polls, 1);
+        clk.advance(Duration::from_secs(jump));
+        assert_eq!(tb.next_frame(), Err(TimeoutBodyError::Timeout(expected)));
+        assert_eq!(tb.inner().polls, 1, "expired deadline must reject pre-op without polling inner body");
+        assert_eq!(tb.next_frame(), Err(TimeoutBodyError::Timeout(expected)));
+        assert_eq!(tb.inner().polls, 1);
+    }
 
     // Final-chunk and mid-stream stall regressions: a stall during step 2 must be rejected immediately and latched.
     struct StallOnStep2Body<'a>(&'a CountingClock, u8, Duration, &'static [&'static [u8]]);

@@ -70,34 +70,19 @@ impl From<SinkOverflow> for FE {
 }
 #[inline]
 fn scan_form_unquoted_run<const IS_NAME: bool, const TRACK_ASCII: bool>(s: &[u8]) -> (usize, bool) {
-    let (mut i, mut hi_acc) = (0usize, 0u64);
+    let (mut i, mut non_ascii) = (0usize, false);
     let (c16, _) = s.as_chunks::<16>();
     for c in c16 {
-        let mut any = 0u8;
-        let mut k = 0;
-        while k < 16 {
-            let b = c[k];
-            any |= u8::from((b == 0) | (b == b'&') | (b == b'+') | (b == b'%') | (IS_NAME && b == b'='));
-            k += 1;
-        }
-        if any != 0 {
-            let mut hi_tail = 0u8;
-            let mut j = 0;
-            while j < 16 {
-                let b = c[j];
-                if !is_form_unquoted(b, IS_NAME) {
-                    return (i + j, TRACK_ASCII && (((hi_acc & 0x8080_8080_8080_8080) != 0) || ((hi_tail & 0x80) != 0)));
-                }
-                if TRACK_ASCII {
-                    hi_tail |= b;
-                }
-                j += 1;
+        let m = crate::mask16(c, |b| (b == 0) | (b == b'&') | (b == b'+') | (b == b'%') | (IS_NAME && b == b'='));
+        if m != 0 {
+            let j = m.trailing_zeros() as usize;
+            if TRACK_ASCII && !non_ascii {
+                non_ascii = c[..j].iter().any(|&b| b >= 0x80);
             }
+            return (i + j, non_ascii);
         }
-        if TRACK_ASCII {
-            let w0 = u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
-            let w1 = u64::from_ne_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]);
-            hi_acc |= w0 | w1;
+        if TRACK_ASCII && !non_ascii {
+            non_ascii = crate::mask16(c, |b| b >= 0x80) != 0;
         }
         i += 16;
     }
@@ -112,7 +97,7 @@ fn scan_form_unquoted_run<const IS_NAME: bool, const TRACK_ASCII: bool>(s: &[u8]
         }
         i += 1;
     }
-    (i, TRACK_ASCII && (((hi_acc & 0x8080_8080_8080_8080) != 0) || ((hi_tail & 0x80) != 0)))
+    (i, TRACK_ASCII && (non_ascii || (hi_tail & 0x80) != 0))
 }
 #[inline(always)]
 fn find_form_esc(s: &[u8]) -> usize {

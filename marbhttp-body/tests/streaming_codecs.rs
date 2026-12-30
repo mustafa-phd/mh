@@ -152,6 +152,20 @@ fn ndjson_and_json_seq_no_std_streaming_bom_and_all_errors() {
     let utf8_line = "{\"s\":\"héllo 🚀\"}\n".as_bytes();
     assert_eq!(NdjsonDecoder::new(NdjsonConfig::new().with_require_utf8(true)).step(utf8_line), Ok(NdjsonStep::Record { data: &utf8_line[..utf8_line.len() - 1], consumed: utf8_line.len() }));
     assert_eq!(NdjsonEncoder::ndjson().write_record(b"abc", &mut SliceSink::new(&mut [0u8; 2])), Err(NdjsonError::SinkOverflow));
+
+    // Edge cases: finish_eof with leading BOM, bare BOM, BOM exceeding max_stream_bytes, and embedded LF.
+    let mut d_bom_eof = NdjsonDecoder::new(NdjsonConfig::new().with_allow_trailing_without_lf(true));
+    assert_eq!(d_bom_eof.finish_eof(b"\xEF\xBB\xBF{\"x\":1}"), Ok(Some(b"{\"x\":1}".as_slice())));
+    assert_eq!(d_bom_eof.total_bytes(), 10);
+    let mut d_bom_only = NdjsonDecoder::new(NdjsonConfig::new().with_allow_trailing_without_lf(true));
+    assert_eq!(d_bom_only.finish_eof(b"\xEF\xBB\xBF"), Ok(None));
+    assert_eq!(d_bom_only.total_bytes(), 3);
+    let mut d_bom_cr = NdjsonDecoder::new(NdjsonConfig::new().with_allow_trailing_without_lf(true).with_skip_empty_lines(true));
+    assert_eq!(d_bom_cr.finish_eof(b"\xEF\xBB\xBF\r"), Ok(Some(b"".as_slice())));
+    let mut d_bom_lim = NdjsonDecoder::new(NdjsonConfig::new().with_allow_trailing_without_lf(true).with_max_stream_bytes(2));
+    assert_eq!(d_bom_lim.finish_eof(b"\xEF\xBB\xBFa"), Err(NdjsonError::StreamTooLarge));
+    let mut d_lf_eof = NdjsonDecoder::new(NdjsonConfig::new().with_allow_trailing_without_lf(true));
+    assert_eq!(d_lf_eof.finish_eof(b"{\"a\":1}\n{\"b\":2}"), Err(NdjsonError::InvalidRecord));
 }
 
 #[test]
