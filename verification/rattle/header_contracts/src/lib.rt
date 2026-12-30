@@ -1,0 +1,68 @@
+// Stage 2 Rattle specification & contract module for `marbhttp-header`
+// scalar span bounds, prefix initialization, and SIMD-vs-scalar byte classification.
+//
+// Activated once a cached x86-64 Linux Rattle bootstrap artifact is imported via
+// `bash verification/rattle/setup_rattle.sh`.
+// Zero proof shortcuts; every function declares complete `requires` and `ensures` contracts.
+
+#![targets("x86_64-linux")]
+
+/// Shifts a byte span `(off, len)` from a suffix buffer `buf[lead..]` back into
+/// the full buffer coordinate space while preserving bounds.
+#[total]
+pub fn shift_span_offset(off: usize, len: usize, lead: usize, buf_len: usize) -> usize
+    requires { off + len + lead <= buf_len }
+    ensures { result == off + lead }
+    ensures { result + len <= buf_len }
+{
+    off + lead
+}
+
+/// Computes a clamped tail-load offset `min(pos, total - width)` for a SIMD vector
+/// load of width `width` (`16`, `32`, or `64`), guaranteeing `result + width <= total`.
+#[total]
+pub fn clamped_tail_offset(pos: usize, total: usize, width: usize) -> usize
+    requires { width <= total }
+    requires { pos <= total }
+    ensures { result + width <= total }
+    ensures { result <= pos }
+    ensures { pos - result <= width }
+{
+    let max_off = total - width;
+    if pos <= max_off {
+        pos
+    } else {
+        max_off
+    }
+}
+
+/// Scalar reference predicate for HTTP reason-phrase stop bytes (`b < 0x20 || b >= 0x7f`),
+/// matching `marbhttp-header/src/simd.rs::scan_reason_fast_{sse2,avx2}`.
+#[total]
+pub fn is_reason_stop_scalar(b: u8) -> bool
+    ensures { result == (b < 32 || b >= 127) }
+{
+    b < 32 || b >= 127
+}
+
+/// Scalar reference predicate for HTTP request-target stop bytes (`b <= 0x20 || b >= 0x7f`),
+/// matching `marbhttp-header/src/simd.rs::path_scan_avx2_32`.
+#[total]
+pub fn is_path_stop_scalar(b: u8) -> bool
+    ensures { result == (b <= 32 || b >= 127) }
+{
+    b <= 32 || b >= 127
+}
+
+/// ASCII case-folding matching `marbhttp-header/src/simd.rs::fold_byte`.
+#[total]
+pub fn fold_ascii_byte(b: u8) -> u8
+    ensures { (b >= 65 && b <= 90) ==> result == b + 32 }
+    ensures { (b < 65 || b > 90) ==> result == b }
+{
+    if b >= 65 && b <= 90 {
+        b + 32
+    } else {
+        b
+    }
+}

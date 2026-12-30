@@ -1,0 +1,185 @@
+-- Scalar Span, Prefix-Initialization, UTF-8/ASCII, and In-Place Expansion Invariants
+-- for `marbhttp-header`.
+--
+-- Stage 1 formal model only (does not by itself claim Rust or Rattle code parity;
+-- Stage 2 must compile and verify the corresponding .rt implementation).
+--
+-- Rust module mapping:
+--   - marbhttp-header/src/span.rs:
+--       * Span / ShiftHeadSpans / apply_lead_shift
+--       * parse_uninit_headers / assume_init_slice / assume_init_slice_mut
+--       * SpanSink::fold (`i == cnt - 1` initialized prefix)
+--       * continue_short_sec_req / continue_short_sec_resp (`total_cnt <= hs_u.len()`)
+--   - marbhttp-header/src/lib.rs:
+--       * Request / Response parse_cfg (`c <= o.len()`) and parse_uninit_cfg (`c <= h.len()`)
+--       * CompatSliceSink::fold (`idx < cnt <= self.0.len()`)
+--       * span_str_unchecked / ascii_str_unchecked on validated ASCII method/path/reason spans
+--   - marbhttp-header/src/simd.rs:
+--       * parse_compat_in_place backward expansion (`size_of::<crate::Header>() >= size_of::<Header>()`)
+--
+-- Open Stage 2 .rt binding items:
+--   - [ ] Bind Span / shift_spans / prefix-init slice helpers to verification/rattle/header_contracts/
+--   - [ ] Bind parse_compat_in_place backward expansion to verification/rattle/header_contracts/
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
+
+infix 4 ◌≡◌
+abbrev pub ◌≡◌ {ℓ} : {A : Type ℓ} → A → A → Type ℓ
+◌≡◌ {A = A} a b = (i : 𝕀) → A [ i = 0 ↦ a | i = 1 ↦ b ]
+
+abbrev pub refl {ℓ} : {A : Type ℓ} {a : A} → a ≡ a
+refl {a = a} = λ _. a
+
+-- ---------------------------------------------------------------------------
+-- 1. Span bounds and slice-offset safety
+-- ---------------------------------------------------------------------------
+
+pub record Span : Type 0 where
+  off : ℕ
+  len : ℕ
+
+abbrev pub span_in_bounds : Span → ℕ → Type 0
+span_in_bounds s buf_len = s.off + s.len ≤ buf_len
+
+abbrev pub shift_span : Span → ℕ → Span
+shift_span s d = record { off = s.off + d; len = s.len }
+
+-- Theorem 1 (marbhttp-header/src/span.rs::apply_lead_shift / ShiftHeadSpans):
+-- Shifting an in-bounds span from a suffix slice `b[lead..]` by `lead` keeps it
+-- within bounds of the full buffer `b`.
+pub shift_span_in_bounds :
+    (s : Span) (sub_len lead buf_len : ℕ)
+    → span_in_bounds s sub_len
+    → lead + sub_len ≤ buf_len
+    → span_in_bounds (shift_span s lead) buf_len
+shift_span_in_bounds s sub_len lead buf_len hs hbuf = omega
+
+-- Theorem 2 (marbhttp-header/src/span.rs::ShiftHeadSpans):
+-- Shifting a span preserves its byte length identically.
+pub shift_span_preserves_len :
+    (s : Span) (d : ℕ) → (shift_span s d).len ≡ s.len
+shift_span_preserves_len s d = refl
+
+-- Theorem 3 (marbhttp-header/src/span.rs::Span::as_slice / simd.rs::span_str_unchecked):
+-- An in-bounds span defines ordered slice endpoints `off <= off + len <= buf_len`.
+pub span_slice_endpoints :
+    (s : Span) (buf_len : ℕ)
+    → span_in_bounds s buf_len
+    → (s.off ≤ s.off + s.len) × (s.off + s.len ≤ buf_len)
+span_slice_endpoints s buf_len h = (omega, h)
+
+-- Theorem 4 (marbhttp-header/src/lib.rs / span.rs leading-space stripping):
+-- Advancing `off` by `k <= len` and reducing `len` by `k` preserves buffer bounds.
+pub subspan_trim_in_bounds :
+    (off len k buf_len : ℕ)
+    → off + len ≤ buf_len
+    → k ≤ len
+    → (off + k) + (len - k) ≤ buf_len
+subspan_trim_in_bounds off len k buf_len h hk = omega
+
+-- ---------------------------------------------------------------------------
+-- 2. Prefix initialization invariants for `MaybeUninit<Header>` buffers
+-- ---------------------------------------------------------------------------
+
+pub record PrefixBuf : Type 0 where
+  cap : ℕ
+  init : ℕ
+  bounded : init ≤ cap
+
+pub prefix_empty : (cap : ℕ) → PrefixBuf
+prefix_empty cap = record { cap = cap; init = 0; bounded = omega }
+
+pub prefix_push : (p : PrefixBuf) → p.init < p.cap → PrefixBuf
+prefix_push p h = record { cap = p.cap; init = p.init + 1; bounded = omega p.bounded }
+
+-- Theorem 5 (marbhttp-header/src/lib.rs::parse_cfg, parse_uninit_cfg, span.rs::parse_uninit_headers):
+-- Every valid prefix buffer satisfies `init <= cap`, justifying slicing `..init`
+-- and `assume_init_slice` / `assume_init_slice_mut` over the first `init` slots.
+pub prefix_init_in_bounds : (p : PrefixBuf) → p.init ≤ p.cap
+prefix_init_in_bounds p = p.bounded
+
+-- Theorem 6 (marbhttp-header/src/lib.rs::CompatSliceSink::fold, span.rs::SpanSink::fold):
+-- When folding a continuation line into the previous header (`idx + 1 == init` with `init > 0`),
+-- `idx` is strictly within both the initialized prefix and the underlying capacity.
+pub fold_index_initialized :
+    (p : PrefixBuf) (idx : ℕ)
+    → 0 < p.init
+    → idx + 1 ≡ p.init
+    → (idx < p.init) × (idx < p.cap)
+fold_index_initialized p idx hpos heq = (omega, omega p.bounded)
+
+-- Theorem 7 (marbhttp-header/src/span.rs::continue_short_sec_req / continue_short_sec_resp):
+-- When short-fast initializes `short_cnt <= cap` headers and continuation writes
+-- `cont_cnt <= cap - short_cnt` additional headers, `total_cnt = short_cnt + cont_cnt <= cap`.
+pub two_phase_prefix_in_bounds :
+    (short_cnt cont_cnt cap : ℕ)
+    → short_cnt ≤ cap
+    → cont_cnt ≤ cap - short_cnt
+    → short_cnt + cont_cnt ≤ cap
+two_phase_prefix_in_bounds short_cnt cont_cnt cap hs hc = omega
+
+-- ---------------------------------------------------------------------------
+-- 3. ASCII & UTF-8 validity invariants
+-- ---------------------------------------------------------------------------
+
+abbrev pub is_ascii_byte : ℕ → Type 0
+is_ascii_byte b = b < 128
+
+abbrev pub is_utf8_single_byte : ℕ → Type 0
+is_utf8_single_byte b = b ≤ 127
+
+abbrev pub is_vchar_or_sp : ℕ → Type 0
+is_vchar_or_sp b = (32 ≤ b) × (b ≤ 126)
+
+abbrev pub is_tchar_range : ℕ → Type 0
+is_tchar_range b = (33 ≤ b) × (b ≤ 126)
+
+abbrev pub is_ascii_digit : ℕ → Type 0
+is_ascii_digit b = (48 ≤ b) × (b ≤ 57)
+
+-- Theorem 8 (marbhttp-header/src/simd.rs::ascii_str_unchecked / span_str_unchecked):
+-- Every 7-bit ASCII byte (`b < 128`) is a valid single-byte UTF-8 scalar value (`b <= 127`).
+pub ascii_is_utf8_single_byte :
+    (b : ℕ) → is_ascii_byte b → is_utf8_single_byte b
+ascii_is_utf8_single_byte b h = omega
+
+-- Theorem 9 (marbhttp-header/src/lib.rs::Response fast-path reason phrase):
+-- Every byte in `0x20..=0x7e` (`VCHAR` or `SP`) is strictly 7-bit ASCII, hence valid UTF-8.
+pub vchar_or_sp_is_ascii :
+    (b : ℕ) → is_vchar_or_sp b → is_ascii_byte b
+vchar_or_sp_is_ascii b h = omega h.1
+
+-- Theorem 10 (marbhttp-header/src/lib.rs::Request fast-path method & path):
+-- Every byte in `0x21..=0x7e` (token/target printable range) is strictly 7-bit ASCII.
+pub tchar_range_is_ascii :
+    (b : ℕ) → is_tchar_range b → is_ascii_byte b
+tchar_range_is_ascii b h = omega h.1
+
+-- Theorem 11 (ASCII decimal digits `'0'..='9'`):
+-- Every ASCII decimal digit is both in `VCHAR | SP` and strictly 7-bit ASCII.
+pub ascii_digit_is_vchar_and_ascii :
+    (b : ℕ) → is_ascii_digit b → is_vchar_or_sp b × is_ascii_byte b
+ascii_digit_is_vchar_and_ascii b h = ((omega h.0, omega h.1), omega h.1)
+
+-- ---------------------------------------------------------------------------
+-- 4. Backward in-place expansion non-overlap (`parse_compat_in_place`)
+-- ---------------------------------------------------------------------------
+
+-- Lemma: monotonicity of multiplication in the second factor.
+pub mul_le_right :
+    (i sz_in sz_out : ℕ) → sz_in ≤ sz_out → i * sz_in ≤ i * sz_out
+mul_le_right zero sz_in sz_out h = omega
+mul_le_right (suc k) sz_in sz_out h = omega (mul_le_right k sz_in sz_out h)
+
+-- Theorem 12 (marbhttp-header/src/simd.rs::parse_compat_in_place):
+-- When `size_of::<crate::Header>() >= size_of::<span::Header>()` (`sz_in <= sz_out`),
+-- expanding element `i` backwards from `count - 1` down to `0` writes to byte range
+-- `[i * sz_out, (i + 1) * sz_out)`, which starts at or after the end of all unread
+-- input slots `[0, i * sz_in)` and fits within `(i + 1) * sz_out`.
+pub backward_expand_no_clobber :
+    (i sz_in sz_out : ℕ)
+    → sz_in ≤ sz_out
+    → (i * sz_in ≤ i * sz_out) × (i * sz_in + sz_in ≤ (i + 1) * sz_out)
+backward_expand_no_clobber i sz_in sz_out h =
+  let mono : i * sz_in ≤ i * sz_out = mul_le_right i sz_in sz_out h in
+  (mono, omega mono)

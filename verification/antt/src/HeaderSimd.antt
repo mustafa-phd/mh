@@ -1,0 +1,301 @@
+-- SIMD-vs-Scalar Equivalence, Lane-Mask Correspondence, Tail-Bounds Safety,
+-- and Request/Response Line Scanning Invariants for `marbhttp-header`.
+--
+-- Stage 1 formal model only (does not by itself claim Rust or Rattle code parity;
+-- Stage 2 must compile and verify the corresponding .rt implementation).
+--
+-- Rust module mapping:
+--   - marbhttp-header/src/simd.rs:
+--       * scan_reason_fast_sse2 / scan_reason_fast_avx2 (`cmpgt(33, add(b, 1))`)
+--       * path_scan_avx2_32 (`cmpgt(add(b, 0x5f), -35)`)
+--       * TCHAR_B upper-nibble lookup table (`b / 16` in `2..=7` => 7-bit ASCII)
+--       * fold_byte ASCII case-folding
+--       * simd_block_scanner! / short_masks_from / blank_search_tier / get_header_tier /
+--         HeaderIndexBlock / extract_value_span clamped tail loads (`pos.min(total - W)`)
+--       * avx2_blank_hit32! / blank_search_avx2_body! lookback loads (`o - 1`)
+--       * dec_range_u64 backward unaligned loads (`sub(4)`, `sub(8)`, `sub(16)`)
+--       * parse_byte_ranges_x86_body! `pair_w!` / `tail_w!` overlapping loads
+--   - marbhttp-header/src/span.rs:
+--       * is_200_ok_17 response line fast path
+--
+-- Open Stage 2 .rt binding items:
+--   - [ ] Bind byte-classification SIMD-vs-scalar kernels to verification/rattle/header_contracts/
+--   - [ ] Bind clamped tail-load and lane-mask index helpers to verification/rattle/header_contracts/
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+
+infix 4 ◌≡◌
+abbrev pub ◌≡◌ {ℓ} : {A : Type ℓ} → A → A → Type ℓ
+◌≡◌ {A = A} a b = (i : 𝕀) → A [ i = 0 ↦ a | i = 1 ↦ b ]
+
+abbrev pub refl {ℓ} : {A : Type ℓ} {a : A} → a ≡ a
+refl {a = a} = λ _. a
+
+pub data Bool : Type 0 where
+  false true : Bool
+
+abbrev pub not : Bool → Bool
+not true = false
+not false = true
+
+infixl 35 ◌&&◌
+abbrev pub ◌&&◌ : Bool → Bool → Bool
+true && b = b
+false && b = false
+
+infixl 30 ◌||◌
+abbrev pub ◌||◌ : Bool → Bool → Bool
+true || b = true
+false || b = b
+
+abbrev pub cond {ℓ} : {A : Type ℓ} → Bool → A → A → A
+cond true x y = x
+cond false x y = y
+
+-- Structural boolean comparisons on native ℕ for decision predicates.
+abbrev pub ltb : ℕ → ℕ → Bool
+ltb a b = cond_lt a b
+  where
+    cond_lt : ℕ → ℕ → Bool
+    cond_lt zero zero = false
+    cond_lt zero (suc _) = true
+    cond_lt (suc _) zero = false
+    cond_lt (suc x) (suc y) = cond_lt x y
+
+abbrev pub leb : ℕ → ℕ → Bool
+leb a b = not (ltb b a)
+
+abbrev pub eqb : ℕ → ℕ → Bool
+eqb a b = leb a b && leb b a
+
+abbrev pub min_nat : ℕ → ℕ → ℕ
+min_nat a b = cond (leb a b) a b
+
+-- ---------------------------------------------------------------------------
+-- 1. Byte Classification: SIMD-vs-Scalar Equivalence
+-- ---------------------------------------------------------------------------
+
+-- Minimal sum type for propositional equivalence.
+infixr 20 ◌⊎◌
+pub data ◌⊎◌ (A B : Type 0) : Type 0 where
+  inl : A → A ⊎ B
+  inr : B → A ⊎ B
+
+-- Helper: signed i8 less-than test `signed_i8(x) < signed_i8(k)` for `x, k < 256`
+-- when `k < 128`: `x < k` (non-negative and smaller) or `128 <= x` (negative i8).
+abbrev pub simd_reason_stop : ℕ → Type 0
+simd_reason_stop b = ((b + 1) % 256 < 33) ⊎ (128 ≤ (b + 1) % 256)
+
+-- Scalar reason-phrase stop predicate: byte outside `0x20..=0x7e` (`b < 32` or `b >= 127`).
+abbrev pub scalar_reason_stop : ℕ → Type 0
+scalar_reason_stop b = (b < 32) ⊎ (127 ≤ b)
+
+-- Theorem 1 (marbhttp-header/src/simd.rs::scan_reason_fast_sse2 / scan_reason_fast_avx2):
+-- For every byte `b < 256`, the SIMD signed comparison `cmpgt_epi8(33, add_epi8(b, 1))`
+-- holds if and only if `b < 0x20 || b >= 0x7f` (non-printable / stop byte).
+pub simd_reason_stop_to_scalar :
+    (b : ℕ) → b < 256 → simd_reason_stop b → scalar_reason_stop b
+simd_reason_stop_to_scalar b hb h =
+  elim h [
+    inl hlt ↦
+      let cases : (b < 255) ⊎ (b ≡ 255) = omega in
+      elim cases [
+        inl h255 ↦ inl (grind)
+      | inr heq ↦ inr (omega)
+      ]
+  | inr hge ↦ inr (grind)
+  ]
+
+pub scalar_reason_stop_to_simd :
+    (b : ℕ) → b < 256 → scalar_reason_stop b → simd_reason_stop b
+scalar_reason_stop_to_simd b hb h =
+  elim h [
+    inl hlt ↦ inl (grind)
+  | inr hge ↦
+      let cases : (b < 255) ⊎ (b ≡ 255) = omega in
+      elim cases [
+        inl h255 ↦ inr (grind)
+      | inr heq ↦ inl (grind)
+      ]
+  ]
+
+-- Path stop test (`marbhttp-header/src/simd.rs::path_scan_avx2_32`):
+-- SIMD computes `cmpgt_epi8(add_epi8(b, 0x5f), -35)`.
+-- In unsigned `u8` (`x = (b + 95) % 256`), `signed_i8(x) > -35` iff `x < 128` or `222 <= x`.
+abbrev pub simd_path_stop : ℕ → Type 0
+simd_path_stop b = ((b + 95) % 256 < 128) ⊎ (222 ≤ (b + 95) % 256)
+
+-- Scalar path stop predicate: `b <= 0x20` (`b < 33`, space or CTL) or `b >= 0x7f` (DEL / non-ASCII).
+abbrev pub scalar_path_stop : ℕ → Type 0
+scalar_path_stop b = (b < 33) ⊎ (127 ≤ b)
+
+-- Theorem 2 (marbhttp-header/src/simd.rs::path_scan_avx2_32):
+-- For every byte `b < 256`, `cmpgt_epi8(add_epi8(b, 0x5f), -35)` matches `b <= 0x20 || b >= 0x7f`.
+pub simd_path_stop_to_scalar :
+    (b : ℕ) → b < 256 → simd_path_stop b → scalar_path_stop b
+simd_path_stop_to_scalar b hb h =
+  elim h [
+    inl hlt ↦
+      let cases : (b < 161) ⊎ (161 ≤ b) = omega in
+      elim cases [
+        inl hlo ↦ inl (grind)
+      | inr hhi ↦ inr (omega)
+      ]
+  | inr hge ↦ inr (grind)
+  ]
+
+pub scalar_path_stop_to_simd :
+    (b : ℕ) → b < 256 → scalar_path_stop b → simd_path_stop b
+scalar_path_stop_to_simd b hb h =
+  elim h [
+    inl hlt ↦ inl (grind)
+  | inr hge ↦
+      let cases : (b < 161) ⊎ (161 ≤ b) = omega in
+      elim cases [
+        inl hlo ↦ inr (grind)
+      | inr hhi ↦ inl (grind)
+      ]
+  ]
+
+-- Theorem 3 (marbhttp-header/src/simd.rs::TCHAR_B nibble-LUT):
+-- `TCHAR_B[hi]` is nonzero iff `2 <= hi <= 7` where `hi = b / 16`.
+-- Every byte passing `TCHAR_B[b >> 4] != 0` lies strictly in `32 <= b < 128` (7-bit ASCII).
+abbrev pub tchar_hi_valid : ℕ → Type 0
+tchar_hi_valid b = (2 ≤ b / 16) × (b / 16 ≤ 7)
+
+pub tchar_nibble_implies_ascii :
+    (b : ℕ) → tchar_hi_valid b → (32 ≤ b) × (b < 128)
+tchar_nibble_implies_ascii b h = (grind h.0, grind h.1)
+
+-- Theorem 4 (marbhttp-header/src/simd.rs::colon / CR / LF classification):
+-- Colon (`58`) and EOL (`13` CR or `10` LF) are disjoint; EOL bytes are strictly `< 32`
+-- and therefore never pass the `tchar` upper-nibble check.
+abbrev pub is_eol_byte : ℕ → Type 0
+is_eol_byte b = (b ≡ 13) ⊎ (b ≡ 10)
+
+pub eol_disjoint_from_colon_and_tchar :
+    (b : ℕ) → is_eol_byte b → (b < 32) × (b < 58)
+eol_disjoint_from_colon_and_tchar b h =
+  elim h [
+    inl hcr ↦ (omega, omega)
+  | inr hlf ↦ (omega, omega)
+  ]
+
+-- Theorem 5 (marbhttp-header/src/simd.rs::fold_byte ASCII case-folding):
+-- Folding uppercase `'A'..='Z'` (`65..=90`) by adding `32` maps them into `'a'..='z'` (`97..=122`),
+-- which is strictly 7-bit ASCII and disjoint from uppercase (hence idempotent).
+pub fold_upper_in_lower_and_ascii :
+    (b : ℕ) → 65 ≤ b → b ≤ 90 → (97 ≤ b + 32) × (b + 32 ≤ 122) × (b + 32 < 128)
+fold_upper_in_lower_and_ascii b hlo hhi = (omega, omega, omega)
+
+-- ---------------------------------------------------------------------------
+-- 2. Lane-Mask Bit-Index Correspondence
+-- ---------------------------------------------------------------------------
+
+-- Theorem 6 (marbhttp-header/src/simd.rs lane-mask hit index):
+-- When a SIMD block of width `w` is loaded at `base` with `base + w <= total`,
+-- any set bit at `tz = mask.trailing_zeros() < w` corresponds to an in-bounds
+-- byte offset `base + tz < total`.
+pub lane_hit_in_bounds :
+    (base w tz total : ℕ)
+    → base + w ≤ total
+    → tz < w
+    → base + tz < total
+lane_hit_in_bounds base w tz total hb htz = omega
+
+-- Theorem 7 (marbhttp-header/src/simd.rs clamped overlapping tail shift):
+-- When loading an overlapping tail block at `at = total - w` (for `total - w <= pos <= total`)
+-- and right-shifting the bitmask by `sh = pos - at`, bit `tz` of the shifted mask corresponds
+-- to raw lane `sh + tz` of the loaded vector, whose buffer offset `at + (sh + tz)` equals
+-- `pos + tz` identically, and if `pos + tz < total` then `sh + tz < w`.
+pub clamped_tail_hit_correspondence :
+    (pos total w tz : ℕ)
+    → w ≤ total
+    → total - w ≤ pos
+    → pos ≤ total
+    → ((total - w) + ((pos - (total - w)) + tz) ≡ pos + tz)
+      × (pos + tz < total → (pos - (total - w)) + tz < w)
+clamped_tail_hit_correspondence pos total w tz hw hge hle =
+  (omega, λ hlt. omega)
+
+-- ---------------------------------------------------------------------------
+-- 3. Tail-Bounds, Lookback, and Backward-Load Safety
+-- ---------------------------------------------------------------------------
+
+-- Theorem 8 (marbhttp-header/src/simd.rs::simd_block_scanner!, short_masks_from,
+-- blank_search_tier, get_header_tier, HeaderIndexBlock, extract_value_span):
+-- Clamping any load offset `pos` to `at = min(pos, total - w)` guarantees `at + w <= total`
+-- whenever `total >= w` (covering `w = 16` SSE2/NEON, `w = 32` AVX2, `w = 64` AVX-512).
+pub clamped_tail_load_safe :
+    (pos total w : ℕ)
+    → w ≤ total
+    → (pos ≤ total - w → pos + w ≤ total)
+      × (total - w ≤ pos → (total - w) + w ≤ total)
+clamped_tail_load_safe pos total w hw = (λ hle. omega, λ hge. omega)
+
+-- Theorem 9 (clamped tail shift width bound):
+-- For `pos <= total` and `w <= total`, the shift distance `pos - (total - w)` is at most `w`.
+pub clamped_tail_shift_bounded :
+    (pos total w : ℕ)
+    → w ≤ total
+    → pos ≤ total
+    → pos - (total - w) ≤ w
+clamped_tail_shift_bounded pos total w hw hle = omega
+
+-- Theorem 10 (marbhttp-header/src/simd.rs::avx2_blank_hit32! / blank_search_avx2_body!):
+-- Lookback vector load at `o - 1` stays within `[0, tot)` when `1 <= o` and `o + w <= tot`.
+pub lookback_load_safe :
+    (o w tot : ℕ)
+    → 1 ≤ o
+    → o + w ≤ tot
+    → (o - 1) + w ≤ tot
+lookback_load_safe o w tot ho hhi = omega
+
+-- Theorem 11 (marbhttp-header/src/simd.rs::parse_byte_ranges_x86_body! `pair_w!`):
+-- Overlapping head+tail vector loads at `base` and `base + rem - w` are both in bounds
+-- when `w <= rem` and `base + rem <= len`.
+pub byte_range_pair_load_safe :
+    (base rem w len : ℕ)
+    → w ≤ rem
+    → base + rem ≤ len
+    → (base + w ≤ len) × ((base + rem - w) + w ≤ len)
+byte_range_pair_load_safe base rem w len hw hlen = (omega, omega)
+
+-- Theorem 12 (marbhttp-header/src/simd.rs::dec_range_u64):
+-- Backward unaligned loads `end.sub(4)`, `end.sub(8)`, and `end.sub(16).sub(4)` stay
+-- at offset `>= 0` (in fact `>= 3`) when `base >= 6`, `n <= o`, and `1 <= n <= 18`.
+pub dec_range_backward_safe :
+    (base o n len : ℕ)
+    → 6 ≤ base
+    → n ≤ o
+    → 1 ≤ n
+    → n ≤ 18
+    → base + o ≤ len
+    → (4 ≤ base + o)
+      × (4 < n → 8 ≤ base + o)
+      × (16 < n → 20 ≤ base + o)
+dec_range_backward_safe base o n len hb hno hn1 hn18 hlen =
+  (omega, λ h4. omega, λ h16. omega)
+
+-- ---------------------------------------------------------------------------
+-- 4. Request / Response Line Scanning Invariants
+-- ---------------------------------------------------------------------------
+
+-- Theorem 13 (marbhttp-header/src/span.rs::is_200_ok_17):
+-- When `pos + 17 <= len`, the fast-path `"HTTP/1.1 200 OK\r\n"` reason span
+-- `(pos + 13, 2)` and next offset `pos + 17` are both strictly in bounds.
+pub is_200_ok_17_span_valid :
+    (pos len : ℕ)
+    → pos + 17 ≤ len
+    → ((pos + 13) + 2 ≤ len) × (pos + 17 ≤ len)
+is_200_ok_17_span_valid pos len h = (omega, h)
+
+-- Theorem 14 (marbhttp-header/src/simd.rs::scan_reason_fast_sse2 / scan_reason_fast_avx2):
+-- When the first stop byte `at >= rs` satisfies `at + 1 < len` and `buf[at..at+2] == "\r\n"`,
+-- both the reason span `(rs, at - rs)` and the post-CRLF offset `at + 2` are in bounds.
+pub scan_reason_fast_crlf_bounds :
+    (rs at len : ℕ)
+    → rs ≤ at
+    → at + 1 < len
+    → (rs + (at - rs) ≤ len) × (at + 2 ≤ len)
+scan_reason_fast_crlf_bounds rs at len hra hat = (omega, omega)
