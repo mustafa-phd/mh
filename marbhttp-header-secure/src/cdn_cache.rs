@@ -27,8 +27,11 @@ use crate::{
     doc_err_enum, ensure,
     sfv::{self, BareItem, ListMember, SfvError},
     sink::write_atomic,
-    trim_ows, ByteSink, TypedHeader, TypedHeaderName,
+    trim_ows, write_i64_sink, ByteSink, TypedHeader, TypedHeaderName,
 };
+
+const SFV_INT_MAX: i64 = 999_999_999_999_999;
+const SFV_INT_MIN: i64 = -999_999_999_999_999;
 
 doc_err_enum! {
     /// Error returned when parsing or encoding RFC 9213 `CDN-Cache-Control` or RFC 9211 `Cache-Status` headers.
@@ -207,37 +210,64 @@ impl CdnCacheControl {
 
     #[inline(never)]
     fn encode_into(&self, out: &mut dyn ByteSink) -> Result<usize, CdnCacheError> {
-        let mut entries: [sfv::DictEntry<'_>; 10] = [(b"", BareItem::Boolean(true), &[]); 10];
-        let mut n = 0usize;
-        for (k, v) in [(b"max-age".as_slice(), self.max_age), (b"s-maxage", self.s_maxage)] {
-            if let Some(secs) = v {
-                ensure!(secs >= 0, CdnCacheError::InvalidDirective);
-                entries[n] = (k, BareItem::Integer(secs), &[]);
-                n += 1;
-            }
+        for secs in [self.max_age, self.s_maxage, self.stale_while_revalidate, self.stale_if_error].into_iter().flatten() {
+            ensure!((0..=SFV_INT_MAX).contains(&secs), CdnCacheError::InvalidDirective);
         }
-        for (k, flag) in [
-            (b"no-cache".as_slice(), self.no_cache),
-            (b"no-store", self.no_store),
-            (b"private", self.private),
-            (b"public", self.public),
-            (b"must-revalidate", self.must_revalidate),
-            (b"proxy-revalidate", self.proxy_revalidate),
-        ] {
-            if flag {
-                entries[n] = (k, BareItem::Boolean(true), &[]);
-                n += 1;
+        let has_any = self.max_age.is_some()
+            || self.s_maxage.is_some()
+            || self.no_cache
+            || self.no_store
+            || self.private
+            || self.public
+            || self.must_revalidate
+            || self.proxy_revalidate
+            || self.stale_while_revalidate.is_some()
+            || self.stale_if_error.is_some();
+        ensure!(has_any, CdnCacheError::Empty);
+        write_atomic(out, |s| {
+            let mut first = true;
+            let mut sep = |s: &mut dyn ByteSink| -> Result<(), CdnCacheError> {
+                if !first {
+                    s.try_extend_from_slice(b", ")?;
+                }
+                first = false;
+                Ok(())
+            };
+            if let Some(secs) = self.max_age {
+                sep(s)?;
+                s.try_extend_from_slice(b"max-age=")?;
+                write_i64_sink(secs, s)?;
             }
-        }
-        for (k, v) in [(b"stale-while-revalidate".as_slice(), self.stale_while_revalidate), (b"stale-if-error", self.stale_if_error)] {
-            if let Some(secs) = v {
-                ensure!(secs >= 0, CdnCacheError::InvalidDirective);
-                entries[n] = (k, BareItem::Integer(secs), &[]);
-                n += 1;
+            if let Some(secs) = self.s_maxage {
+                sep(s)?;
+                s.try_extend_from_slice(b"s-maxage=")?;
+                write_i64_sink(secs, s)?;
             }
-        }
-        ensure!(n > 0, CdnCacheError::Empty);
-        sfv::encode_dict(&entries[..n], out).map_err(CdnCacheError::from)
+            for (k, flag) in [
+                (b"no-cache".as_slice(), self.no_cache),
+                (b"no-store", self.no_store),
+                (b"private", self.private),
+                (b"public", self.public),
+                (b"must-revalidate", self.must_revalidate),
+                (b"proxy-revalidate", self.proxy_revalidate),
+            ] {
+                if flag {
+                    sep(s)?;
+                    s.try_extend_from_slice(k)?;
+                }
+            }
+            if let Some(secs) = self.stale_while_revalidate {
+                sep(s)?;
+                s.try_extend_from_slice(b"stale-while-revalidate=")?;
+                write_i64_sink(secs, s)?;
+            }
+            if let Some(secs) = self.stale_if_error {
+                sep(s)?;
+                s.try_extend_from_slice(b"stale-if-error=")?;
+                write_i64_sink(secs, s)?;
+            }
+            Ok(())
+        })
     }
 
     /// Transactionally encodes this [`CdnCacheControl`] as an RFC 9651 Structured Field Dictionary into `out`.
@@ -495,46 +525,50 @@ impl<'a> CacheStatusEntry<'a> {
 
     #[inline(never)]
     fn encode_into(&self, out: &mut dyn ByteSink) -> Result<usize, CdnCacheError> {
+        if let Some(st) = self.fwd_status {
+            ensure!((100..=999).contains(&st), CdnCacheError::InvalidDirective);
+        }
+        if let Some(ttl) = self.ttl {
+            ensure!((SFV_INT_MIN..=SFV_INT_MAX).contains(&ttl), CdnCacheError::InvalidDirective);
+        }
         let bare = match self.cache {
             CacheIdentifier::Token(t) => BareItem::Token(t),
             CacheIdentifier::String(s) => BareItem::String(s),
         };
-        let mut params: [sfv::ParamEntry<'_>; 8] = [(b"", BareItem::Boolean(true)); 8];
-        let mut n = 0usize;
-        if self.hit {
-            params[n] = (b"hit", BareItem::Boolean(true));
-            n += 1;
-        }
-        if let Some(fwd) = self.fwd {
-            params[n] = (b"fwd", BareItem::Token(fwd.as_token()));
-            n += 1;
-        }
-        if let Some(st) = self.fwd_status {
-            ensure!((100..=999).contains(&st), CdnCacheError::InvalidDirective);
-            params[n] = (b"fwd-status", BareItem::Integer(st as i64));
-            n += 1;
-        }
-        if let Some(ttl) = self.ttl {
-            params[n] = (b"ttl", BareItem::Integer(ttl));
-            n += 1;
-        }
-        if let Some(stored) = self.stored {
-            params[n] = (b"stored", BareItem::Boolean(stored));
-            n += 1;
-        }
-        if let Some(collapsed) = self.collapsed {
-            params[n] = (b"collapsed", BareItem::Boolean(collapsed));
-            n += 1;
-        }
-        if let Some(key) = self.key {
-            params[n] = (b"key", BareItem::String(key));
-            n += 1;
-        }
-        if let Some(detail) = self.detail {
-            params[n] = (b"detail", if self.detail_is_token { BareItem::Token(detail) } else { BareItem::String(detail) });
-            n += 1;
-        }
-        sfv::encode_item(bare, &params[..n], out).map_err(CdnCacheError::from)
+        write_atomic(out, |s| {
+            let _ = sfv::encode_item(bare, &[], s)?;
+            if self.hit {
+                s.try_extend_from_slice(b";hit")?;
+            }
+            if let Some(fwd) = self.fwd {
+                s.try_extend_from_slice(b";fwd=")?;
+                s.try_extend_from_slice(fwd.as_token())?;
+            }
+            if let Some(st) = self.fwd_status {
+                s.try_extend_from_slice(b";fwd-status=")?;
+                write_i64_sink(st as i64, s)?;
+            }
+            if let Some(ttl) = self.ttl {
+                s.try_extend_from_slice(b";ttl=")?;
+                write_i64_sink(ttl, s)?;
+            }
+            if let Some(stored) = self.stored {
+                s.try_extend_from_slice(if stored { b";stored" } else { b";stored=?0" })?;
+            }
+            if let Some(collapsed) = self.collapsed {
+                s.try_extend_from_slice(if collapsed { b";collapsed" } else { b";collapsed=?0" })?;
+            }
+            if let Some(key) = self.key {
+                s.try_extend_from_slice(b";key=")?;
+                let _ = sfv::encode_item(BareItem::String(key), &[], s)?;
+            }
+            if let Some(detail) = self.detail {
+                s.try_extend_from_slice(b";detail=")?;
+                let item = if self.detail_is_token { BareItem::Token(detail) } else { BareItem::String(detail) };
+                let _ = sfv::encode_item(item, &[], s)?;
+            }
+            Ok(())
+        })
     }
 
     /// Transactionally encodes this [`CacheStatusEntry`] as an RFC 9651 Structured Field Item into `out`.

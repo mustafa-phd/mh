@@ -317,8 +317,18 @@ impl<'a> LinkValue<'a> {
         })
     }
     #[doc = "Transactionally validates and encodes this [`LinkValue`] into `out`."]
-    #[inline(always)]
+    #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, LinkError> {
+        if self.params.is_empty() && !out.claim_is_zero_fill() {
+            ensure!(is_valid_target(self.target), LinkError::InvalidTarget);
+            let total = self.target.len().checked_add(2).ok_or(LinkError::Overflow)?;
+            if let Some(dst) = out.try_claim_slice(total) {
+                dst[0] = b'<';
+                dst[1..1 + self.target.len()].copy_from_slice(self.target);
+                dst[1 + self.target.len()] = b'>';
+                return Ok(total);
+            }
+        }
         self.encode_dyn(&mut crate::sink::DynSinkRef(out))
     }
 }
@@ -417,7 +427,17 @@ fn encode_link_value_dyn(target: &[u8], params: &[(&[u8], &[u8])], out: &mut dyn
     })
 }
 #[doc = "Transactionally validates and encodes a single RFC 8288 `link-value` (`<target>; k=v...`) into `out`."]
-#[inline(always)]
+#[inline]
 pub fn encode_link_value<S: ByteSink + ?Sized>(target: &[u8], params: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, LinkError> {
+    if params.is_empty() && !out.claim_is_zero_fill() {
+        ensure!(is_valid_target(target), LinkError::InvalidTarget);
+        let total = target.len().checked_add(2).ok_or(LinkError::Overflow)?;
+        if let Some(dst) = out.try_claim_slice(total) {
+            dst[0] = b'<';
+            dst[1..1 + target.len()].copy_from_slice(target);
+            dst[1 + target.len()] = b'>';
+            return Ok(total);
+        }
+    }
     encode_link_value_dyn(target, params, &mut crate::sink::DynSinkRef(out))
 }

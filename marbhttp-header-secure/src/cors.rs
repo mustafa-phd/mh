@@ -825,7 +825,7 @@ pub struct CorsDecision<'a> {
     #[doc = "Whether `Vary` must include `Access-Control-Request-Private-Network` (populated for Private Network Access preflight decisions)."]
     pub vary_request_private_network: bool,
 }
-static AUTH_HEADER_SLICE: [&[u8]; 1] = [b"Authorization"];
+const AUTH_HEADER_SLICE: [&[u8]; 1] = [b"Authorization"];
 #[cfg(feature = "alloc")]
 static VARY_PACKED: ([u8; 858], [(u16, u8); 16]) = {
     const PARTS: [&[u8]; 4] = [b"Origin", b"Access-Control-Request-Method", b"Access-Control-Request-Headers", b"Access-Control-Request-Private-Network"];
@@ -878,63 +878,138 @@ fn vary_cors_bit(tok: &[u8]) -> u8 {
     }
 }
 #[cfg(feature = "alloc")]
+const VARY_HASH_SEED: u64 = 0x517c_c1b7_2722_0a95;
+
+#[cfg(feature = "alloc")]
+enum VaryHeapOutcome {
+    Star,
+    Merged(alloc::vec::Vec<u8>),
+}
+
+#[cfg(feature = "alloc")]
+fn vary_heap_insert_table(tab: &mut [u32], merged: &[u8], spans: &[(usize, usize)], idx: usize, h: u64) {
+    let mask = tab.len() - 1;
+    let mut slot = (h as usize) & mask;
+    while tab[slot] != 0 {
+        slot = (slot + 1) & mask;
+    }
+    let _ = (merged, spans);
+    tab[slot] = (idx + 1) as u32;
+}
+
+#[cfg(feature = "alloc")]
+fn vary_heap_contains(tab: &[u32], merged: &[u8], spans: &[(usize, usize)], tok: &[u8], h: u64) -> bool {
+    let mask = tab.len() - 1;
+    let mut slot = (h as usize) & mask;
+    loop {
+        let entry = tab[slot];
+        if entry == 0 {
+            return false;
+        }
+        let (s, e) = spans[(entry - 1) as usize];
+        if crate::eq_ascii_ci_fast(&merged[s..e], tok) {
+            return true;
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+
+#[cfg(feature = "alloc")]
+struct VarySpillState<'s> {
+    prefix: &'s [u8],
+    prefix_spans: &'s [(u16, u16)],
+    seen_cors_mask: u8,
+    seen_bloom: u64,
+    vary_mask: usize,
+    seed: u64,
+}
+
+#[cfg(feature = "alloc")]
 #[cold]
 #[inline(never)]
-fn apply_vary_headers_heap(headers: &mut crate::HeaderMap, vary_mask: usize) -> Result<(), crate::SecureError> {
-    let mut existing_has_star = false;
-    let mut vary_count = 0usize;
-    let mut single_is_exact_star = false;
-    let mut seen_cors_mask = 0u8;
-    let mut seen_bloom = 0u64;
-    let mut merged = alloc::vec::Vec::new();
-    let mut spans: alloc::vec::Vec<(usize, usize)> = alloc::vec::Vec::new();
-    for raw in headers.get_all(KnownHeader::Vary) {
-        vary_count += 1;
-        if vary_count == 1 && trim_ows(raw) == b"*" {
-            single_is_exact_star = true;
+fn collect_vary_heap<'a>(state: VarySpillState<'_>, first_tok: Option<&'a [u8]>, mut current_rest: &'a [u8], mut remaining_headers: impl Iterator<Item = &'a [u8]>) -> VaryHeapOutcome {
+    let mut seen_cors_mask = state.seen_cors_mask;
+    let mut seen_bloom = state.seen_bloom;
+    let seed = state.seed;
+    let mut merged = alloc::vec::Vec::with_capacity(state.prefix.len().saturating_add(128));
+    merged.extend_from_slice(state.prefix);
+    let mut spans: alloc::vec::Vec<(usize, usize)> = alloc::vec::Vec::with_capacity(state.prefix_spans.len().saturating_add(16));
+    for &(s, e) in state.prefix_spans {
+        spans.push((s as usize, e as usize));
+    }
+    let mut hash_tab: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+    let push_tok = |tok: &[u8], merged: &mut alloc::vec::Vec<u8>, spans: &mut alloc::vec::Vec<(usize, usize)>, hash_tab: &mut alloc::vec::Vec<u32>, seen_bloom: &mut u64, seen_cors_mask: &mut u8| -> bool {
+        if tok == b"*" {
+            return true;
         }
-        let mut rest = raw;
-        while let Some(tok) = next_comma_tok(&mut rest) {
-            if tok == b"*" {
-                existing_has_star = true;
-                break;
+        let h = crate::_swar::hash_bytes_wy::<true>(tok, seed);
+        let bloom_bits = (1u64 << (h & 63)) | (1u64 << ((h >> 6) & 63));
+        let dup = if (*seen_bloom & bloom_bits) != bloom_bits {
+            false
+        } else if !hash_tab.is_empty() {
+            vary_heap_contains(hash_tab, merged, spans, tok, h)
+        } else {
+            spans.iter().any(|&(s, e)| crate::eq_ascii_ci_fast(&merged[s..e], tok))
+        };
+        if !dup {
+            *seen_bloom |= bloom_bits;
+            *seen_cors_mask |= vary_cors_bit(tok);
+            if !merged.is_empty() {
+                merged.extend_from_slice(b", ");
             }
-            let h = crate::_swar::hash_bytes_wy::<true>(tok, 0x517c_c1b7_2722_0a95);
-            let bloom_bits = (1u64 << (h & 63)) | (1u64 << ((h >> 6) & 63));
-            let dup = (seen_bloom & bloom_bits) == bloom_bits && spans.iter().any(|&(s, e)| crate::eq_ascii_ci_fast(&merged[s..e], tok));
-            if !dup {
-                seen_bloom |= bloom_bits;
-                seen_cors_mask |= vary_cors_bit(tok);
-                if !merged.is_empty() {
-                    merged.extend_from_slice(b", ");
+            let start = merged.len();
+            merged.extend_from_slice(tok);
+            let idx = spans.len();
+            spans.push((start, merged.len()));
+            if hash_tab.is_empty() && spans.len() >= 16 {
+                let cap = (spans.len() * 2).next_power_of_two();
+                hash_tab.resize(cap, 0);
+                for (i, &(s, e)) in spans.iter().enumerate() {
+                    let hi = crate::_swar::hash_bytes_wy::<true>(&merged[s..e], seed);
+                    vary_heap_insert_table(hash_tab, merged, spans, i, hi);
                 }
-                let start = merged.len();
-                merged.extend_from_slice(tok);
-                spans.push((start, merged.len()));
+            } else if !hash_tab.is_empty() {
+                if spans.len() * 2 > hash_tab.len() {
+                    let new_cap = hash_tab.len().saturating_mul(2);
+                    hash_tab.clear();
+                    hash_tab.resize(new_cap, 0);
+                    for (i, &(s, e)) in spans.iter().enumerate() {
+                        let hi = crate::_swar::hash_bytes_wy::<true>(&merged[s..e], seed);
+                        vary_heap_insert_table(hash_tab, merged, spans, i, hi);
+                    }
+                } else {
+                    vary_heap_insert_table(hash_tab, merged, spans, idx, h);
+                }
             }
         }
-        if existing_has_star {
+        false
+    };
+    if let Some(tok) = first_tok
+        && push_tok(tok, &mut merged, &mut spans, &mut hash_tab, &mut seen_bloom, &mut seen_cors_mask)
+    {
+        return VaryHeapOutcome::Star;
+    }
+    loop {
+        while let Some(tok) = next_comma_tok(&mut current_rest) {
+            if push_tok(tok, &mut merged, &mut spans, &mut hash_tab, &mut seen_bloom, &mut seen_cors_mask) {
+                return VaryHeapOutcome::Star;
+            }
+        }
+        let Some(next_raw) = remaining_headers.next() else {
             break;
-        }
+        };
+        current_rest = next_raw;
     }
-    if existing_has_star {
-        if vary_count == 1 && single_is_exact_star && headers.get_all(KnownHeader::Vary).nth(1).is_none() {
-            return Ok(());
-        }
-        return headers.insert_known_prevalidated_no_compact(KnownHeader::Vary, b"*", true);
-    }
-    let missing_cors = (vary_mask as u8) & !seen_cors_mask;
+    let missing_cors = (state.vary_mask as u8) & !seen_cors_mask;
     if missing_cors != 0 {
         if !merged.is_empty() {
             merged.extend_from_slice(b", ");
         }
         merged.extend_from_slice(vary_lut_slice(missing_cors as usize));
     }
-    if merged.is_empty() {
-        return Ok(());
-    }
-    headers.insert_known_prevalidated_no_compact(KnownHeader::Vary, &merged, true)
+    VaryHeapOutcome::Merged(merged)
 }
+
 #[cfg(feature = "alloc")]
 fn apply_vary_headers(headers: &mut crate::HeaderMap, vary_mask: usize) -> Result<(), crate::SecureError> {
     if vary_mask == 0 {
@@ -943,69 +1018,90 @@ fn apply_vary_headers(headers: &mut crate::HeaderMap, vary_mask: usize) -> Resul
     if !headers.contains_key(KnownHeader::Vary) {
         return headers.insert_known_prevalidated_no_compact(KnownHeader::Vary, vary_lut_slice(vary_mask), true);
     }
+    let seed = VARY_HASH_SEED ^ (headers as *const crate::HeaderMap as usize as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     let mut stack_buf = [0u8; 256];
     let mut stack_len = 0usize;
     let mut stack_spans = [(0u16, 0u16); 16];
     let mut span_len = 0usize;
     let mut vary_count = 0usize;
-    let mut first_raw: &[u8] = b"";
+    let mut first_raw_exact_star = false;
+    let mut first_raw_len = 0usize;
+    let mut first_raw_eq_stack = false;
     let mut seen_cors_mask = 0u8;
+    let mut seen_bloom = 0u64;
     let mut existing_has_star = false;
     let mut has_dup = false;
-    let mut spilled = false;
-    for raw in headers.get_all(KnownHeader::Vary) {
-        vary_count += 1;
-        if vary_count == 1 {
-            first_raw = raw;
-            if trim_ows(raw) == b"*" {
-                existing_has_star = true;
-                break;
-            }
-        }
-        let mut rest = raw;
-        while let Some(tok) = next_comma_tok(&mut rest) {
-            if tok == b"*" {
-                existing_has_star = true;
-                break;
-            }
-            let dup = stack_spans[..span_len].iter().any(|&(s, e)| crate::eq_ascii_ci_fast(&stack_buf[s as usize..e as usize], tok));
-            if dup {
-                has_dup = true;
-            } else {
-                let sep = usize::from(stack_len > 0) * 2;
-                if span_len >= stack_spans.len() || stack_len + sep + tok.len() > stack_buf.len() {
-                    spilled = true;
+    let mut heap_outcome: Option<VaryHeapOutcome> = None;
+    {
+        let mut iter = headers.get_all(KnownHeader::Vary);
+        let mut first_raw: &[u8] = b"";
+        while let Some(raw) = iter.next() {
+            vary_count += 1;
+            if vary_count == 1 {
+                first_raw = raw;
+                first_raw_len = raw.len();
+                if trim_ows(raw) == b"*" {
+                    first_raw_exact_star = true;
+                    existing_has_star = true;
                     break;
                 }
-                seen_cors_mask |= vary_cors_bit(tok);
-                if sep != 0 {
-                    stack_buf[stack_len] = b',';
-                    stack_buf[stack_len + 1] = b' ';
-                    stack_len += 2;
+            }
+            let mut rest = raw;
+            while let Some(tok) = next_comma_tok(&mut rest) {
+                if tok == b"*" {
+                    existing_has_star = true;
+                    break;
                 }
-                let start = stack_len;
-                stack_buf[start..start + tok.len()].copy_from_slice(tok);
-                stack_len += tok.len();
-                stack_spans[span_len] = (start as u16, stack_len as u16);
-                span_len += 1;
+                let h = crate::_swar::hash_bytes_wy::<true>(tok, seed);
+                let bloom_bits = (1u64 << (h & 63)) | (1u64 << ((h >> 6) & 63));
+                let dup = (seen_bloom & bloom_bits) == bloom_bits && stack_spans[..span_len].iter().any(|&(s, e)| crate::eq_ascii_ci_fast(&stack_buf[s as usize..e as usize], tok));
+                if dup {
+                    has_dup = true;
+                } else {
+                    let sep = usize::from(stack_len > 0) * 2;
+                    if span_len >= stack_spans.len() || stack_len + sep + tok.len() > stack_buf.len() {
+                        let spill = VarySpillState { prefix: &stack_buf[..stack_len], prefix_spans: &stack_spans[..span_len], seen_cors_mask, seen_bloom, vary_mask, seed };
+                        heap_outcome = Some(collect_vary_heap(spill, Some(tok), rest, &mut iter));
+                        break;
+                    }
+                    seen_bloom |= bloom_bits;
+                    seen_cors_mask |= vary_cors_bit(tok);
+                    if sep != 0 {
+                        stack_buf[stack_len] = b',';
+                        stack_buf[stack_len + 1] = b' ';
+                        stack_len += 2;
+                    }
+                    let start = stack_len;
+                    stack_buf[start..start + tok.len()].copy_from_slice(tok);
+                    stack_len += tok.len();
+                    stack_spans[span_len] = (start as u16, stack_len as u16);
+                    span_len += 1;
+                }
+            }
+            if existing_has_star || heap_outcome.is_some() {
+                break;
             }
         }
-        if existing_has_star || spilled {
-            break;
+        if !existing_has_star && heap_outcome.is_none() && vary_count == 1 && !has_dup && first_raw_len == stack_len {
+            first_raw_eq_stack = first_raw == &stack_buf[..stack_len];
         }
     }
-    if spilled {
-        return apply_vary_headers_heap(headers, vary_mask);
+    if let Some(outcome) = heap_outcome {
+        return match outcome {
+            VaryHeapOutcome::Star => headers.insert_known_prevalidated_no_compact(KnownHeader::Vary, b"*", true),
+            VaryHeapOutcome::Merged(merged) if merged.is_empty() => Ok(()),
+            VaryHeapOutcome::Merged(merged) => headers.insert_known_prevalidated_no_compact(KnownHeader::Vary, &merged, true),
+        };
     }
     if existing_has_star {
-        if vary_count == 1 && trim_ows(first_raw) == b"*" && headers.get_all(KnownHeader::Vary).nth(1).is_none() {
+        if vary_count == 1 && first_raw_exact_star && headers.get_all(KnownHeader::Vary).nth(1).is_none() {
             return Ok(());
         }
         return headers.insert_known_prevalidated_no_compact(KnownHeader::Vary, b"*", true);
     }
     let missing_cors = (vary_mask as u8) & !seen_cors_mask;
     if missing_cors == 0 {
-        if stack_len == 0 || (vary_count == 1 && !has_dup && first_raw == &stack_buf[..stack_len]) {
+        if stack_len == 0 || (vary_count == 1 && !has_dup && first_raw_eq_stack) {
             return Ok(());
         }
         return headers.insert_known_prevalidated_no_compact(KnownHeader::Vary, &stack_buf[..stack_len], true);
@@ -1013,7 +1109,13 @@ fn apply_vary_headers(headers: &mut crate::HeaderMap, vary_mask: usize) -> Resul
     let extra = vary_lut_slice(missing_cors as usize);
     let sep = usize::from(stack_len > 0) * 2;
     if stack_len + sep + extra.len() > stack_buf.len() {
-        return apply_vary_headers_heap(headers, vary_mask);
+        let mut merged = alloc::vec::Vec::with_capacity(stack_len + sep + extra.len());
+        merged.extend_from_slice(&stack_buf[..stack_len]);
+        if sep != 0 {
+            merged.extend_from_slice(b", ");
+        }
+        merged.extend_from_slice(extra);
+        return headers.insert_known_prevalidated_no_compact(KnownHeader::Vary, &merged, true);
     }
     if sep != 0 {
         stack_buf[stack_len] = b',';
@@ -1103,7 +1205,7 @@ impl CorsDecision<'_> {
             headers.insert_known_prevalidated_no_compact(KnownHeader::AccessControlAllowCredentials, b"true", true)?;
         }
         if !self.allow_methods.is_empty() {
-            static STD: [CorsMethod<'static>; 9] =
+            const STD: [CorsMethod<'static>; 9] =
                 [CorsMethod::Get, CorsMethod::Head, CorsMethod::Post, CorsMethod::Put, CorsMethod::Delete, CorsMethod::Connect, CorsMethod::Options, CorsMethod::Trace, CorsMethod::Patch];
             let mut mstack = [0u8; 64];
             let mut sink = crate::SliceSink::new(&mut mstack);

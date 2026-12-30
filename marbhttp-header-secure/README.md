@@ -171,6 +171,17 @@ its spans to it.)
   `traceparent` and `tracestate` parsers, multi-header `CombinableTypedHeader`
   support, and `ByteSink` encoders (`Traceparent`, `Tracestate`,
   `MAX_TRACESTATE_MEMBERS`, `TraceContextError`).
+- **`server_timing`**: Zero-copy, allocation-free W3C `Server-Timing` and
+  `Timing-Allow-Origin` parsers and `ByteSink` encoders (`ServerTiming`,
+  `ServerTimingMetric`, `ServerTimingIter`, `parse_server_timing`,
+  `encode_server_timing`, `TimingAllowOrigin`, `encode_timing_allow_origin`,
+  `ServerTimingError`).
+- **`http_sig`**: Zero-copy, allocation-free RFC 9421 HTTP Message Signatures
+  (`Signature-Input`, `Signature`, and §2.5 signature-base canonicalization)
+  built on `sfv` (`SignatureInput`, `SignatureInputEntry`, `Signature`,
+  `SignatureEntry`, `ComponentId`, `DerivedComponent`, `SignatureParams`,
+  `encode_signature_input`, `encode_signature`, `encode_signature_base`,
+  `encode_signature_base_with`, `HttpSigError`).
 - **`origin`**: Shared RFC 8336 (HTTP/2) and RFC 9412 (HTTP/3) `ORIGIN` frame
   payload length validation and `ByteSink` / slice encoders (`payload_len`,
   `write_payload_into_slice`, `encode_payload_into`, `OriginEncodeError`).

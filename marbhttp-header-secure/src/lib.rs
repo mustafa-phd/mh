@@ -58,6 +58,7 @@ mod head;
 mod header_map;
 mod hsts;
 mod http1_encode;
+pub mod http_sig;
 #[doc(hidden)]
 pub mod huffman;
 mod known_header;
@@ -66,6 +67,7 @@ pub mod origin;
 mod priority;
 pub mod range;
 pub mod redirect;
+pub mod server_timing;
 mod sink;
 pub mod trace_context;
 mod typed;

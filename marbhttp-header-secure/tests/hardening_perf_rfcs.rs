@@ -1,0 +1,472 @@
+use marbhttp_header_secure::{
+    auth::{encode_basic, encode_bearer, encode_challenge_token68, AuthScheme},
+    baggage::{encode_baggage, encode_baggage_member_with_properties, is_valid_baggage_value, BaggageMember, BaggageProperty},
+    base64,
+    binary_http::{verify_http1_request_head, OutboundHeaderValidator, OutboundMode},
+    capsule,
+    cdn_cache::{CacheIdentifier, CacheStatusEntry, CacheStatusForward, CdnCacheControl, CdnCacheError},
+    csp::{CspBuilder, CspDirective, CspError, CspHashAlgorithm, CspSource},
+    http_sig::{
+        encode_signature, encode_signature_base, encode_signature_base_with, encode_signature_input, parse_signature, parse_signature_input, ComponentId, DerivedComponent, HttpSigError, Signature, SignatureInput,
+        SignatureParams,
+    },
+    link::{encode_link_value, LinkValue},
+    origin::encode_payload_into,
+    redirect::{classify_redirect, is_redirect_body_header, rewrite_redirect_method, RedirectMethodRewrite, RedirectRelation},
+    server_timing::{encode_server_timing, encode_timing_allow_origin, parse_duration_micros, parse_server_timing, ServerTiming, ServerTimingError, ServerTimingMetric, TimingAllowOrigin},
+    trace_context::Tracestate,
+    SecureConfig, SliceSink, TypedHeader,
+};
+
+#[test]
+fn redirect_non_tls_downgrades_and_method_rewrite() {
+    for target in [b"http://example.com/a".as_slice(), b"ftp://example.com/a", b"ws://example.com/a", b"file://localhost/etc/passwd"] {
+        assert_eq!(classify_redirect(b"https://example.com/start", target).unwrap(), RedirectRelation::SchemeDowngrade);
+    }
+    assert_eq!(classify_redirect(b"wss://example.com/s", b"ws://example.com/s").unwrap(), RedirectRelation::SchemeDowngrade);
+    assert_eq!(classify_redirect(b"https://example.com/a", b"wss://example.com/b").unwrap(), RedirectRelation::CrossOrigin);
+
+    assert_eq!(rewrite_redirect_method(301, b"POST"), RedirectMethodRewrite { method: b"GET", strip_body: true });
+    assert_eq!(rewrite_redirect_method(302, b"POST"), RedirectMethodRewrite { method: b"GET", strip_body: true });
+    assert_eq!(rewrite_redirect_method(302, b"PUT"), RedirectMethodRewrite { method: b"PUT", strip_body: false });
+    assert_eq!(rewrite_redirect_method(303, b"PUT"), RedirectMethodRewrite { method: b"GET", strip_body: true });
+    assert_eq!(rewrite_redirect_method(303, b"GET"), RedirectMethodRewrite { method: b"GET", strip_body: false });
+    assert_eq!(rewrite_redirect_method(303, b"HEAD"), RedirectMethodRewrite { method: b"HEAD", strip_body: false });
+    assert_eq!(rewrite_redirect_method(307, b"POST"), RedirectMethodRewrite { method: b"POST", strip_body: false });
+    assert_eq!(rewrite_redirect_method(308, b"POST"), RedirectMethodRewrite { method: b"POST", strip_body: false });
+
+    assert!(is_redirect_body_header(b"Content-Length"));
+    assert!(is_redirect_body_header(b"content-type"));
+    assert!(is_redirect_body_header(b"Transfer-Encoding"));
+    assert!(is_redirect_body_header(b"Content-Encoding"));
+    assert!(is_redirect_body_header(b"Content-Language"));
+    assert!(is_redirect_body_header(b"Content-Location"));
+    assert!(is_redirect_body_header(b"Content-Digest"));
+    assert!(is_redirect_body_header(b"Repr-Digest"));
+    assert!(is_redirect_body_header(b"Content-MD5"));
+    assert!(!is_redirect_body_header(b"Accept"));
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn redirect_headers_sanitize_strip_body_and_host_update() {
+    use marbhttp_header_secure::{
+        redirect::{sanitize_redirect_headers, strip_redirect_body_headers, update_redirect_host_header},
+        HeaderMap,
+    };
+
+    let mut hdrs = HeaderMap::new();
+    hdrs.insert(b"authorization", b"Bearer secret").unwrap();
+    hdrs.insert(b"cookie", b"sid=1").unwrap();
+    hdrs.insert(b"referer", b"https://example.com/private").unwrap();
+    hdrs.insert(b"accept", b"text/plain").unwrap();
+    let rel = sanitize_redirect_headers(&mut hdrs, b"https://example.com/private", b"ftp://example.com/pub").unwrap();
+    assert_eq!(rel, RedirectRelation::SchemeDowngrade);
+    assert!(hdrs.get(b"authorization").is_none());
+    assert!(hdrs.get(b"cookie").is_none());
+    assert!(hdrs.get(b"referer").is_none());
+    assert_eq!(hdrs.get(b"accept"), Some(b"text/plain".as_slice()));
+
+    let mut req = HeaderMap::new();
+    req.insert(b"content-length", b"42").unwrap();
+    req.insert(b"content-type", b"application/json").unwrap();
+    req.insert(b"content-encoding", b"gzip").unwrap();
+    req.insert(b"accept", b"*/*").unwrap();
+    strip_redirect_body_headers(&mut req);
+    assert!(req.get(b"content-length").is_none());
+    assert!(req.get(b"content-type").is_none());
+    assert!(req.get(b"content-encoding").is_none());
+    assert_eq!(req.get(b"accept"), Some(b"*/*".as_slice()));
+
+    update_redirect_host_header(&mut req, b"https://api.example.com:443/v2").unwrap();
+    assert_eq!(req.get(b"host"), Some(b"api.example.com".as_slice()));
+    update_redirect_host_header(&mut req, b"https://api.example.com:8443/v2").unwrap();
+    assert_eq!(req.get(b"host"), Some(b"api.example.com:8443".as_slice()));
+    update_redirect_host_header(&mut req, b"http://[::1]:8080/v2").unwrap();
+    assert_eq!(req.get(b"host"), Some(b"[::1]:8080".as_slice()));
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn arena_insert_packed_bounds_and_intmap_unwind_and_lru4_swar() {
+    use marbhttp_header_secure::binary_http::{DynamicArena, IntMap, Lru4ArenaSlot, Lru4SectionArena};
+
+    #[derive(Clone, Copy)]
+    struct DummySlot;
+    impl Lru4ArenaSlot for DummySlot {
+        const EMPTY: Self = Self;
+        fn is_live(&self) -> bool {
+            false
+        }
+        fn invalidate(&mut self) {}
+        fn buf_span(&self) -> (usize, usize) {
+            (0, 0)
+        }
+        fn aux_span(&self) -> (usize, usize) {
+            (0, 0)
+        }
+        fn set_buf_off(&mut self, _new_off: usize) {}
+        fn set_aux_off(&mut self, _new_off: usize) {}
+    }
+
+    let mut arena: DynamicArena<u32> = DynamicArena::new(256);
+    assert!(arena.insert(b"host", b"example.com", 1, true).is_some());
+    assert_eq!(arena.len(), 1);
+    assert!(arena.insert_packed(b"abc", 10, 2, false).is_none());
+    assert_eq!(arena.len(), 1);
+    assert_eq!(arena.get_newest(0), Some((b"host".as_slice(), b"example.com".as_slice())));
+
+    let mut map: IntMap<u32> = IntMap::new();
+    map.insert(7, 70);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = map.get_or_insert_with(42, || panic!("boom normal"));
+    }));
+    assert!(res.is_err());
+    assert_eq!(map.len(), 1);
+    assert_eq!(map.get(42), None);
+    assert_eq!(map.get(7), Some(&70));
+
+    let res_max = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = map.get_or_insert_with(u64::MAX, || panic!("boom max"));
+    }));
+    assert!(res_max.is_err());
+    assert_eq!(map.len(), 1);
+    assert_eq!(map.get(u64::MAX), None);
+
+    assert_eq!(*map.get_or_insert_with(42, || 420), 420);
+    assert_eq!(*map.get_or_insert_with(u64::MAX, || 999), 999);
+    assert_eq!(map.len(), 3);
+
+    let mut lru: Lru4SectionArena<DummySlot, u8, 2, 8> = Lru4SectionArena::new();
+    assert!(!lru.has_tag_in_set(0, 0x1234));
+    lru.tags[0] = 0x1234;
+    lru.tags[1] = 0x5678;
+    lru.tags[2] = 0x9abc;
+    lru.tags[3] = 0xdef0;
+    for tag in [0x1234u16, 0x5678, 0x9abc, 0xdef0] {
+        assert!(lru.has_tag_in_set(0, tag));
+    }
+    assert!(!lru.has_tag_in_set(0, 0x1235));
+    assert!(!lru.has_tag_in_set(1, 0x1234));
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn cookie_jar_expiry_fast_path_hysteresis_secure_suffix_index_and_encoders() {
+    use marbhttp_header_secure::{
+        cookie::{encode_cookies, CookieJar, CookieJarLimits, SetCookie},
+        BoundedVecSink, ByteSink,
+    };
+
+    let limits = CookieJarLimits::new().with_max_bytes(256).with_max_cookies(64).with_max_per_domain(64);
+    let mut jar = CookieJar::with_limits(limits);
+
+    jar.store_raw(b"a=1; Max-Age=900; Secure", b"app.example.com", b"/", true, 100).unwrap();
+    jar.store_raw(b"b=2; Max-Age=1900; Secure", b"app.example.com", b"/", true, 100).unwrap();
+    assert_eq!(jar.purge_expired(500), 0);
+    assert_eq!(jar.len(), 2);
+    assert_eq!(jar.purge_expired(1000), 1);
+    assert_eq!(jar.len(), 1);
+    assert_eq!(jar.purge_expired(2000), 1);
+    assert_eq!(jar.len(), 0);
+
+    let mut big_jar = CookieJar::new();
+    for i in 0..20u32 {
+        let host = format!("d{i}.other.test");
+        let sc = format!("tok=v{i}; Domain=d{i}.other.test; Path=/; Secure");
+        big_jar.store_raw(sc.as_bytes(), host.as_bytes(), b"/", true, 100).unwrap();
+    }
+    big_jar.store_raw(b"session=good; Domain=victim.test; Path=/; Secure", b"sub.victim.test", b"/", true, 100).unwrap();
+    assert!(!big_jar.store_raw(b"session=evil; Domain=victim.test; Path=/", b"sub.victim.test", b"/", false, 101).unwrap());
+    assert!(big_jar.store_raw(b"session=ok; Domain=clean.test; Path=/", b"sub.clean.test", b"/", false, 101).unwrap());
+
+    let cap_limits = CookieJarLimits::new().with_max_bytes(128);
+    let mut cap_jar = CookieJar::with_limits(cap_limits);
+    for i in 0..40u32 {
+        let sc = format!("k=val_{i:04}; Path=/; Secure");
+        cap_jar.store_raw(sc.as_bytes(), b"app.example.com", b"/", true, 100).unwrap();
+    }
+    assert_eq!(cap_jar.len(), 1);
+
+    let pairs: &[(&[u8], &[u8])] = &[(b"sid", b"abc123"), (b"theme", b"dark")];
+    let mut sbuf = [0u8; 64];
+    let mut ssink = SliceSink::new(&mut sbuf);
+    let n1 = encode_cookies(pairs, &mut ssink).unwrap();
+    let mut vbuf = Vec::new();
+    let n2 = encode_cookies(pairs, &mut vbuf).unwrap();
+    let mut bstorage = Vec::new();
+    let mut bbuf = BoundedVecSink::new(&mut bstorage, 64);
+    let n3 = encode_cookies(pairs, &mut bbuf).unwrap();
+    assert_eq!((n1, n2, n3), (22, 22, 22));
+    assert_eq!(ssink.as_slice(), b"sid=abc123; theme=dark");
+    assert_eq!(vbuf.as_slice(), b"sid=abc123; theme=dark");
+    assert_eq!(bstorage.as_slice(), b"sid=abc123; theme=dark");
+
+    let mut tiny = [0u8; 8];
+    let mut tsink = SliceSink::new(&mut tiny);
+    tsink.try_extend_from_slice(b"PRE").unwrap();
+    assert!(encode_cookies(pairs, &mut tsink).is_err());
+    assert_eq!(tsink.as_slice(), b"PRE");
+
+    let long_host = format!("{}.example.com", "a".repeat(20));
+    let sc_str = format!("a=1; Domain={long_host}; Secure; Path=/; Partitioned");
+    let sc = SetCookie::parse(sc_str.as_bytes()).unwrap();
+    assert_eq!(sc.domain, Some(long_host.as_bytes()));
+}
+
+#[test]
+fn binary_http_strict_no_underscores() {
+    let strict_cfg = SecureConfig::new().with_strict_no_underscores(true);
+    let mut v = OutboundHeaderValidator::new(OutboundMode::Request);
+    assert!(v.push_regular(b"x_bad", b"1", false, false, &strict_cfg).is_err());
+    assert!(v.push_regular(b"x-good", b"1", false, false, &strict_cfg).is_ok());
+
+    let raw_req = b"GET / HTTP/1.1\r\nHost: example.com\r\nX_Bad: 1\r\n\r\n";
+    assert!(verify_http1_request_head(raw_req, &strict_cfg).is_err());
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn cors_vary_dedup_spill_and_high_cardinality() {
+    use marbhttp_header_secure::{
+        cors::{CorsAllowedOrigins, CorsMethodMask, CorsPolicy},
+        HeaderMap,
+    };
+
+    let policy = CorsPolicy::new(CorsAllowedOrigins::List(&[b"https://app.example"])).with_methods(CorsMethodMask::ALL_STANDARD);
+    let decision = policy.evaluate_actual(Some(b"https://app.example")).unwrap();
+
+    let mut hmap = HeaderMap::new();
+    let mut vary_line = String::new();
+    for i in 0..24 {
+        if i > 0 {
+            vary_line.push_str(", ");
+        }
+        vary_line.push_str(&format!("X-Custom-Vary-Header-{i:02}"));
+    }
+    vary_line.push_str(", x-custom-vary-header-05, X-CUSTOM-VARY-HEADER-19");
+    hmap.insert(b"vary", vary_line.as_bytes()).unwrap();
+    decision.apply_to_headers(&mut hmap).unwrap();
+    let merged = core::str::from_utf8(hmap.get(b"vary").unwrap()).unwrap();
+    let tokens: Vec<&str> = merged.split(", ").collect();
+    assert_eq!(tokens.len(), 25);
+    assert_eq!(tokens.last().copied(), Some("Origin"));
+
+    let mut hmap_star = HeaderMap::new();
+    hmap_star.insert(b"vary", format!("{vary_line}, *").as_bytes()).unwrap();
+    decision.apply_to_headers(&mut hmap_star).unwrap();
+    assert_eq!(hmap_star.get(b"vary"), Some(b"*".as_slice()));
+}
+
+#[test]
+fn vectorized_csp_baggage_and_optimized_encoders_parity() {
+    for tok in [b"YWJj".as_slice(), b"YWJjZA==", b"r4nd0mN0nc3_with-url_chars_1234567890", b"47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU=", b"47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="] {
+        assert!(base64::is_valid_csp_token(tok), "expected valid: {:?}", core::str::from_utf8(tok));
+        let mut buf = [0u8; 128];
+        let mut sink = SliceSink::new(&mut buf);
+        let mut b = CspBuilder::new(&mut sink);
+        b.directive(CspDirective::ScriptSrc, &[CspSource::Hash(CspHashAlgorithm::Sha256, tok)]).unwrap();
+    }
+    let mut buf = [0u8; 64];
+    let mut sink = SliceSink::new(&mut buf);
+    let mut b = CspBuilder::new(&mut sink);
+    assert_eq!(b.directive(CspDirective::ScriptSrc, &[CspSource::Nonce(b"valid\r\nEvil: 1")]).unwrap_err(), CspError::InvalidControlByte);
+
+    for len in 0..=40 {
+        let valid = vec![b'a'; len];
+        assert!(is_valid_baggage_value(&valid));
+        if len > 0 {
+            for &bad in &[b' ', b'"', b',', b';', b'\\', b'\t', b'\r', b'\n', 0x00, 0x7f, 0x80] {
+                for pos in [0, len / 2, len - 1] {
+                    let mut v = valid.clone();
+                    v[pos] = bad;
+                    assert!(!is_valid_baggage_value(&v), "len={len} pos={pos} bad={bad:#x}");
+                }
+            }
+        }
+    }
+
+    let m1 = BaggageMember::new(b"user", b"alice");
+    let m2 = BaggageMember::new(b"env", b"prod");
+    let mut sbuf = [0u8; 64];
+    let mut ssink = SliceSink::new(&mut sbuf);
+    encode_baggage(&[m1, m2], &mut ssink).unwrap();
+    assert_eq!(ssink.as_slice(), b"user=alice, env=prod");
+
+    let props = [BaggageProperty { key: b"p1", value: Some(b"v1") }, BaggageProperty { key: b"flag", value: None }];
+    let mut psbuf = [0u8; 64];
+    let mut pssink = SliceSink::new(&mut psbuf);
+    encode_baggage_member_with_properties(b"k", b"v", &props, &mut pssink).unwrap();
+    assert_eq!(pssink.as_slice(), b"k=v;p1=v1;flag");
+
+    let ts_small = Tracestate::parse(b"a=1,b=2,c=3").unwrap();
+    assert_eq!(ts_small.len(), 3);
+    assert!(Tracestate::parse(b"a=1,b=2,a=3").is_err());
+    let ts_large = Tracestate::parse(b"k1=1,k2=2,k3=3,k4=4,k5=5,k6=6").unwrap();
+    assert_eq!(ts_large.len(), 6);
+    assert!(Tracestate::parse(b"k1=1,k2=2,k3=3,k4=4,k5=5,k2=9").is_err());
+    let mut ts_slice = [0u8; 64];
+    let mut ts_ss = SliceSink::new(&mut ts_slice);
+    ts_large.encode(&mut ts_ss).unwrap();
+    assert_eq!(ts_ss.as_slice(), b"k1=1,k2=2,k3=3,k4=4,k5=5,k6=6");
+
+    let origins: &[&[u8]] = &[b"https://a.example", b"https://b.example"];
+    let mut obuf = [0u8; 64];
+    let mut osink = SliceSink::new(&mut obuf);
+    encode_payload_into(origins, &mut osink).unwrap();
+    assert_eq!(&osink.as_slice()[..2], &17u16.to_be_bytes());
+
+    let lv = LinkValue::parse(b"</style.css>").unwrap();
+    let mut lbuf = [0u8; 32];
+    let mut lsink = SliceSink::new(&mut lbuf);
+    lv.encode(&mut lsink).unwrap();
+    assert_eq!(lsink.as_slice(), b"</style.css>");
+    let mut lbuf2 = [0u8; 32];
+    let mut lsink2 = SliceSink::new(&mut lbuf2);
+    encode_link_value(b"/style.css", &[], &mut lsink2).unwrap();
+    assert_eq!(lsink2.as_slice(), b"</style.css>");
+
+    let mut cbuf = [0u8; 32];
+    let mut csink = SliceSink::new(&mut cbuf);
+    capsule::encode_raw_capsule_parts(0, b"", b"hello", &mut csink).unwrap();
+    assert_eq!(csink.as_slice(), b"\x00\x05hello");
+
+    let cc = CdnCacheControl::new().with_max_age(600).with_no_cache(true).with_stale_if_error(30);
+    let mut ccbuf = [0u8; 64];
+    let mut ccsink = SliceSink::new(&mut ccbuf);
+    cc.encode(&mut ccsink).unwrap();
+    assert_eq!(CdnCacheControl::parse(ccsink.as_slice()).unwrap(), cc);
+    let mut oob = [0u8; 64];
+    assert_eq!(CdnCacheControl::new().with_max_age(1_000_000_000_000_000).encode(&mut SliceSink::new(&mut oob)), Err(CdnCacheError::InvalidDirective));
+
+    let cse = CacheStatusEntry::token(b"Edge").with_hit(true).with_fwd(CacheStatusForward::Stale).with_fwd_status(200).with_ttl(-5).with_stored(false).with_collapsed(true).with_key(b"k1").with_detail(b"ok");
+    let mut csebuf = [0u8; 128];
+    let mut csesink = SliceSink::new(&mut csebuf);
+    cse.encode(&mut csesink).unwrap();
+    let parsed_cse = marbhttp_header_secure::cdn_cache::parse_cache_status(csesink.as_slice()).next().unwrap().unwrap();
+    assert_eq!(parsed_cse, cse);
+    assert_eq!(CacheStatusEntry::new(CacheIdentifier::Token(b"Edge")).with_ttl(1_000_000_000_000_000).encode(&mut SliceSink::new(&mut oob)), Err(CdnCacheError::InvalidDirective));
+
+    let mut abuf = [0u8; 64];
+    let mut asink = SliceSink::new(&mut abuf);
+    encode_basic(b"user", b"pass", &mut asink).unwrap();
+    assert_eq!(asink.as_slice(), b"Basic dXNlcjpwYXNz");
+
+    let mut bbuf2 = [0u8; 64];
+    let mut bsink2 = SliceSink::new(&mut bbuf2);
+    encode_bearer(b"tok123==", &mut bsink2).unwrap();
+    assert_eq!(bsink2.as_slice(), b"Bearer tok123==");
+
+    let mut tbuf = [0u8; 64];
+    let mut tsink2 = SliceSink::new(&mut tbuf);
+    encode_challenge_token68(AuthScheme::Bearer, b"abc123", &mut tsink2).unwrap();
+    assert_eq!(tsink2.as_slice(), b"Bearer abc123");
+}
+
+#[test]
+fn server_timing_and_timing_allow_origin_round_trip() {
+    let raw = b"db;dur=53.125;desc=\"Read, primary\", cache;desc=hit;dur=0.5, miss;DUR=10;dur=99";
+    let st = ServerTiming::parse(raw).unwrap();
+    assert_eq!(st.len(), 3);
+    assert!(!st.is_empty());
+    let db = st.get(b"db").unwrap();
+    assert_eq!(db.dur, Some(b"53.125".as_slice()));
+    assert_eq!(db.dur_micros(), Some(53_125));
+    assert_eq!(db.desc, Some(b"Read, primary".as_slice()));
+    assert!(db.desc_quoted);
+    let miss = st.get(b"miss").unwrap();
+    assert_eq!(miss.dur, Some(b"10".as_slice()));
+    assert_eq!(parse_duration_micros(b"0.001"), Some(1));
+    assert_eq!(parse_duration_micros(b"bad"), None);
+
+    assert_eq!(ServerTiming::parse(b""), Err(ServerTimingError::Empty));
+    assert_eq!(parse_server_timing(b"db;dur=-1").next().unwrap(), Err(ServerTimingError::InvalidDuration));
+    assert_eq!(parse_server_timing(b"db;dur=12.").next().unwrap(), Err(ServerTimingError::InvalidDuration));
+
+    let mut buf = [0u8; 128];
+    let mut sink = SliceSink::new(&mut buf);
+    encode_server_timing(&[ServerTimingMetric::new(b"db").with_dur(b"12.5").with_desc(b"a \"b\""), ServerTimingMetric::new(b"miss")], &mut sink).unwrap();
+    assert_eq!(sink.as_slice(), b"db;dur=12.5;desc=\"a \\\"b\\\"\", miss");
+
+    let decoded = <ServerTiming<'_> as TypedHeader<'_>>::decode(sink.as_slice()).unwrap();
+    assert_eq!(decoded.len(), 2);
+
+    let tao = TimingAllowOrigin::parse(b"https://a.example, https://b.example:8443").unwrap();
+    assert!(tao.allows(b"https://a.example"));
+    assert!(tao.allows(b"https://b.example:8443"));
+    assert!(!tao.allows(b"https://c.example"));
+    let any = TimingAllowOrigin::parse(b"https://a.example, *").unwrap();
+    assert_eq!(any, TimingAllowOrigin::Any);
+    assert!(any.allows(b"https://anything.example"));
+    assert_eq!(TimingAllowOrigin::parse(b"not an origin"), Err(ServerTimingError::InvalidOrigin));
+
+    let mut tbuf = [0u8; 64];
+    let mut tsink = SliceSink::new(&mut tbuf);
+    encode_timing_allow_origin(&[b"https://a.example", b"null"], &mut tsink).unwrap();
+    assert_eq!(tsink.as_slice(), b"https://a.example, null");
+}
+
+#[test]
+fn http_sig_rfc9421_parse_encode_and_signature_base() {
+    let comps = [
+        ComponentId::derived(DerivedComponent::Method),
+        ComponentId::derived(DerivedComponent::Authority),
+        ComponentId::query_param(b"foo"),
+        ComponentId::field(b"content-type"),
+        ComponentId::field(b"example-dict").with_key(b"a"),
+    ];
+    let params = SignatureParams::new().with_created(1_618_884_473).with_expires(1_618_888_073).with_nonce(b"n123").with_alg(b"ed25519").with_keyid(b"k1").with_tag(b"app");
+
+    let mut inp_buf = [0u8; 256];
+    let mut inp_sink = SliceSink::new(&mut inp_buf);
+    encode_signature_input(b"sig1", &comps, &params, &mut inp_sink).unwrap();
+    let parsed_inp = SignatureInput::parse(inp_sink.as_slice()).unwrap();
+    assert_eq!(parsed_inp.len(), 1);
+    let entry = parsed_inp.get(b"sig1").unwrap();
+    assert_eq!(entry.params, params);
+    let parsed_comps: Vec<_> = entry.components().collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(parsed_comps.as_slice(), &comps);
+
+    let mut base_buf = [0u8; 512];
+    let mut base_sink = SliceSink::new(&mut base_buf);
+    encode_signature_base(
+        &comps[..2],
+        &SignatureParams::new().with_created(1_618_884_473),
+        |c| match c.derived_kind() {
+            Some(DerivedComponent::Method) => Some(b"POST".as_slice()),
+            Some(DerivedComponent::Authority) => Some(b"example.com".as_slice()),
+            _ => None,
+        },
+        &mut base_sink,
+    )
+    .unwrap();
+    assert_eq!(base_sink.as_slice(), b"\"@method\": POST\n\"@authority\": example.com\n\"@signature-params\": (\"@method\" \"@authority\");created=1618884473");
+
+    let dup_comps = [ComponentId::field(b"host"), ComponentId::field(b"host")];
+    let mut scratch = [0u8; 128];
+    assert_eq!(encode_signature_base(&dup_comps, &SignatureParams::new(), |_| Some(b"example.com".as_slice()), &mut SliceSink::new(&mut scratch)), Err(HttpSigError::DuplicateComponent));
+    assert_eq!(encode_signature_base(&[ComponentId::field(b"host")], &SignatureParams::new(), |_| None, &mut SliceSink::new(&mut scratch)), Err(HttpSigError::MissingComponent));
+
+    let mut stream_buf = [0u8; 128];
+    let mut stream_sink = SliceSink::new(&mut stream_buf);
+    encode_signature_base_with(&[ComponentId::derived(DerivedComponent::Status)], &SignatureParams::new(), |_, s| Ok(s.try_extend_from_slice(b"200")?), &mut stream_sink).unwrap();
+    assert_eq!(stream_sink.as_slice(), b"\"@status\": 200\n\"@signature-params\": (\"@status\")");
+
+    assert_eq!(ComponentId::field(b"Host").validate(), Err(HttpSigError::InvalidComponent));
+    assert_eq!(ComponentId::derived(DerivedComponent::QueryParam).validate(), Err(HttpSigError::InvalidComponent));
+    assert_eq!(ComponentId::field(b"host").with_bs(true).with_sf(true).validate(), Err(HttpSigError::InvalidComponent));
+
+    let raw_sig = b"0123456789abcdef0123456789abcdef";
+    let mut sbuf = [0u8; 128];
+    let mut ssink = SliceSink::new(&mut sbuf);
+    encode_signature(b"sig1", raw_sig, &mut ssink).unwrap();
+
+    let parsed_sig = Signature::parse(ssink.as_slice()).unwrap();
+    assert_eq!(parsed_sig.len(), 1);
+    let sig_entry = parsed_sig.get(b"sig1").unwrap();
+    let mut dec = [0u8; 64];
+    let dec_len = sig_entry.decode_bytes_into(&mut dec).unwrap();
+    assert_eq!(&dec[..dec_len], raw_sig);
+    assert_eq!(parse_signature(b"sig1=\"not-bytes\"").next().unwrap(), Err(HttpSigError::InvalidSignature));
+    assert!(parse_signature_input(b"sig1=42").next().unwrap().is_err());
+}

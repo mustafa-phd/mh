@@ -15,7 +15,7 @@ use crate::{
 #[cfg(feature = "alloc")]
 use crate::{
     arena::{find_empty_slot, KeyTable, INTMAP_EMPTY},
-    Span,
+    chunk16, is_nonzero16, Span,
 };
 #[cfg(feature = "alloc")]
 use alloc::{boxed::Box, vec, vec::Vec};
@@ -235,17 +235,14 @@ impl<'a> Cookie<'a> {
         })
     }
 }
+#[cold]
 #[inline(never)]
-fn encode_cookies_dyn(pairs: &[(&[u8], &[u8])], out: &mut dyn ByteSink) -> Result<usize, CookieError> {
-    ensure!(!pairs.is_empty(), CookieError::EmptyName);
+fn encode_cookies_dyn(pairs: &[(&[u8], &[u8])], total: usize, out: &mut dyn ByteSink) -> Result<usize, CookieError> {
     if out.is_unbounded() {
-        out.reserve(pairs.iter().map(|(k, v)| k.len() + v.len() + 3).sum());
+        out.reserve(total);
     }
     write_atomic(out, |s| {
         for (idx, &(name, value)) in pairs.iter().enumerate() {
-            ensure!(!name.is_empty(), CookieError::EmptyName);
-            ensure!(tchar_name_valid(name), CookieError::InvalidName);
-            ensure!(is_valid_cookie_value(value), CookieError::InvalidValue);
             if idx > 0 {
                 s.try_extend_from_slice(b"; ")?;
             }
@@ -256,10 +253,42 @@ fn encode_cookies_dyn(pairs: &[(&[u8], &[u8])], out: &mut dyn ByteSink) -> Resul
         Ok(())
     })
 }
+#[inline(never)]
+fn validate_cookie_pairs_len(pairs: &[(&[u8], &[u8])]) -> Result<usize, CookieError> {
+    ensure!(!pairs.is_empty(), CookieError::EmptyName);
+    let mut total = (pairs.len() - 1) * 2;
+    for &(name, value) in pairs {
+        ensure!(!name.is_empty(), CookieError::EmptyName);
+        ensure!(tchar_name_valid(name), CookieError::InvalidName);
+        ensure!(is_valid_cookie_value(value), CookieError::InvalidValue);
+        total = total.checked_add(name.len() + 1 + value.len()).ok_or(CookieError::Overflow)?;
+    }
+    Ok(total)
+}
 #[doc = "Transactionally validates and encodes `(name, value)` pairs as an RFC 6265 §4.2.1 `Cookie` request header (`a=1; b=2`)."]
-#[inline(always)]
+#[inline]
 pub fn encode_cookies<S: ByteSink + ?Sized>(pairs: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, CookieError> {
-    encode_cookies_dyn(pairs, &mut crate::sink::DynSinkRef(out))
+    let total = validate_cookie_pairs_len(pairs)?;
+    if !out.claim_is_zero_fill()
+        && let Some(dst) = out.try_claim_slice(total)
+    {
+        let mut off = 0usize;
+        for (idx, &(name, value)) in pairs.iter().enumerate() {
+            if idx > 0 {
+                dst[off] = b';';
+                dst[off + 1] = b' ';
+                off += 2;
+            }
+            dst[off..off + name.len()].copy_from_slice(name);
+            off += name.len();
+            dst[off] = b'=';
+            off += 1;
+            dst[off..off + value.len()].copy_from_slice(value);
+            off += value.len();
+        }
+        return Ok(total);
+    }
+    encode_cookies_dyn(pairs, total, &mut crate::sink::DynSinkRef(out))
 }
 #[inline(always)]
 fn is_valid_av(val: &[u8]) -> bool {
@@ -636,12 +665,11 @@ impl<'a> Cookies<'a> {
     pub fn is_empty(&self) -> bool {
         self.parts.is_empty()
     }
+    #[cold]
     #[inline(never)]
-    fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, CookieError> {
-        ensure!(!self.parts.is_empty(), CookieError::EmptyName);
+    fn encode_dyn(&self, total: usize, out: &mut dyn ByteSink) -> Result<usize, CookieError> {
         if out.is_unbounded() {
-            let est: usize = self.parts.iter().map(|p| p.as_bytes().len() + 2).sum();
-            out.reserve(est);
+            out.reserve(total);
         }
         write_atomic(out, |s| {
             for (idx, part) in self.parts.iter().enumerate() {
@@ -654,9 +682,30 @@ impl<'a> Cookies<'a> {
         })
     }
     #[doc = "Transactionally encodes all combined `Cookie` headers into `out`, joining multiple headers with `\"; \"` per RFC 9113 §8.2.3."]
-    #[inline(always)]
+    #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CookieError> {
-        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
+        ensure!(!self.parts.is_empty(), CookieError::EmptyName);
+        let mut total = (self.parts.len() - 1) * 2;
+        for part in &self.parts {
+            total = total.checked_add(part.as_bytes().len()).ok_or(CookieError::Overflow)?;
+        }
+        if !out.claim_is_zero_fill()
+            && let Some(dst) = out.try_claim_slice(total)
+        {
+            let mut off = 0usize;
+            for (idx, part) in self.parts.iter().enumerate() {
+                if idx > 0 {
+                    dst[off] = b';';
+                    dst[off + 1] = b' ';
+                    off += 2;
+                }
+                let b = part.as_bytes();
+                dst[off..off + b.len()].copy_from_slice(b);
+                off += b.len();
+            }
+            return Ok(total);
+        }
+        self.encode_dyn(total, &mut crate::sink::DynSinkRef(out))
     }
 }
 #[cfg(feature = "alloc")]
@@ -1061,9 +1110,51 @@ fn hash_domain_ci(domain: &[u8], seed: u64) -> u64 {
 }
 
 #[cfg(feature = "alloc")]
+#[inline(always)]
+fn bad_host_chunk16(c: &[u8; 16]) -> bool {
+    let mut r = [0u8; 16];
+    for i in 0..16 {
+        let b = c[i];
+        let out = b.wrapping_sub(0x21).saturating_sub(0x5d);
+        let bad_ch = u8::from(b == b'/' || b == b'?' || b == b'#' || b == b';' || b == b'\\' || b == b'"');
+        r[i] = out | bad_ch;
+    }
+    is_nonzero16(r)
+}
+
+#[cfg(feature = "alloc")]
+#[inline(always)]
+const fn swar_bad_host8(w: u64) -> u64 {
+    (w | _swar::swar_out8(w, 0x21, 0x7e)
+        | _swar::word_has_mask(w, b'/')
+        | _swar::word_has_mask(w, b'?')
+        | _swar::word_has_mask(w, b'#')
+        | _swar::word_has_mask(w, b';')
+        | _swar::word_has_mask(w, b'\\')
+        | _swar::word_has_mask(w, b'"'))
+        & 0x8080_8080_8080_8080
+}
+
+#[cfg(feature = "alloc")]
 #[inline]
 fn is_valid_host_bytes(host: &[u8]) -> bool {
-    !host.is_empty() && host[0] != b'.' && host.iter().all(|&b| (0x21..=0x7e).contains(&b) && !matches!(b, b'/' | b'?' | b'#' | b';' | b'\\' | b'"'))
+    let len = host.len();
+    if len == 0 || host[0] == b'.' {
+        return false;
+    }
+    if len >= 16 {
+        let (chunks, rem) = host.as_chunks::<16>();
+        for c in chunks {
+            if bad_host_chunk16(c) {
+                return false;
+            }
+        }
+        return rem.is_empty() || !bad_host_chunk16(chunk16(host, len - 16));
+    }
+    if len >= 8 {
+        return (swar_bad_host8(read_le_u64(host, 0)) | swar_bad_host8(read_le_u64(host, len - 8))) == 0;
+    }
+    host.iter().all(|&b| (0x21..=0x7e).contains(&b) && !matches!(b, b'/' | b'?' | b'#' | b';' | b'\\' | b'"'))
 }
 
 #[cfg(feature = "alloc")]
@@ -1325,9 +1416,37 @@ impl<'a> CookieRequestContext<'a> {
 }
 
 #[cfg(feature = "alloc")]
+#[inline(always)]
+fn bad_vchar_chunk16(c: &[u8; 16]) -> bool {
+    let mut r = [0u8; 16];
+    for i in 0..16 {
+        r[i] = c[i].wrapping_sub(0x21).saturating_sub(0x5d);
+    }
+    is_nonzero16(r)
+}
+
+#[cfg(feature = "alloc")]
 #[inline]
 fn is_valid_partition_key(pk: &[u8]) -> bool {
-    !pk.is_empty() && pk.iter().all(|&b| (0x21..=0x7e).contains(&b))
+    let len = pk.len();
+    if len == 0 {
+        return false;
+    }
+    if len >= 16 {
+        let (chunks, rem) = pk.as_chunks::<16>();
+        for c in chunks {
+            if bad_vchar_chunk16(c) {
+                return false;
+            }
+        }
+        return rem.is_empty() || !bad_vchar_chunk16(chunk16(pk, len - 16));
+    }
+    if len >= 8 {
+        let w0 = read_le_u64(pk, 0);
+        let w1 = read_le_u64(pk, len - 8);
+        return (((w0 | _swar::swar_out8(w0, 0x21, 0x7e)) | (w1 | _swar::swar_out8(w1, 0x21, 0x7e))) & 0x8080_8080_8080_8080) == 0;
+    }
+    pk.iter().all(|&b| (0x21..=0x7e).contains(&b))
 }
 
 #[cfg(feature = "alloc")]
@@ -1589,10 +1708,132 @@ impl CookieKeyIndex {
 }
 
 #[cfg(feature = "alloc")]
+const SECURE_INDEX_THRESHOLD: u32 = 8;
+
+#[cfg(feature = "alloc")]
+#[inline(always)]
+fn hash_secure_suffix_name(partition_id: u16, suffix: &[u8], name: &[u8], seed: u64) -> u64 {
+    let h_suf = _swar::hash_bytes_wy::<true>(suffix, seed);
+    let h_name = _swar::hash_bytes_wy::<false>(name, seed ^ 0x517c_c1b7_2722_0a95);
+    let h = _swar::splitmix64_mix(h_suf ^ h_name.rotate_left(23) ^ (partition_id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    if h == INTMAP_EMPTY {
+        0
+    } else {
+        h
+    }
+}
+
+#[cfg(feature = "alloc")]
+#[inline]
+fn for_each_non_ip_suffix(domain: &[u8], mut f: impl FnMut(&[u8])) {
+    if domain.is_empty() || is_ip_literal(domain) {
+        return;
+    }
+    let mut start = 0usize;
+    loop {
+        f(&domain[start..]);
+        let Some(dot) = _swar::find_byte_from_swar(domain, start, b'.') else {
+            break;
+        };
+        start = dot + 1;
+        if start >= domain.len() {
+            break;
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
+#[derive(Clone, Debug, Default)]
+struct SecureSuffixIndex {
+    table: KeyTable<false>,
+    counts: Vec<u32>,
+    active: bool,
+}
+
+#[cfg(feature = "alloc")]
+#[cold]
+#[inline(never)]
+fn grow_secure_suffix_index(table: &mut KeyTable<false>, counts: &mut Vec<u32>) {
+    let mut next_counts = vec![0u32; (table.keys.len() * 2).max(16)];
+    table.rehash_keys(|old_i, new_i| next_counts[new_i] = counts[old_i]);
+    *counts = next_counts;
+}
+
+#[cfg(feature = "alloc")]
+impl SecureSuffixIndex {
+    #[inline]
+    fn clear(&mut self) {
+        if self.table.len > 0 {
+            self.table.keys.fill(INTMAP_EMPTY);
+            self.table.len = 0;
+            self.counts.fill(0);
+        }
+        self.active = false;
+    }
+
+    #[inline]
+    fn inc_hash(&mut self, h: u64) {
+        let (bucket, existed) = match self.table.probe_insert_by(h, |_| true) {
+            Some(found) => found,
+            None => {
+                grow_secure_suffix_index(&mut self.table, &mut self.counts);
+                (find_empty_slot::<false>(&self.table.keys, self.table.seed, h), false)
+            }
+        };
+        if existed {
+            self.counts[bucket] = self.counts[bucket].saturating_add(1);
+        } else {
+            self.table.keys[bucket] = h;
+            self.table.len += 1;
+            self.counts[bucket] = 1;
+        }
+    }
+
+    #[inline]
+    fn dec_hash(&mut self, h: u64) {
+        if let Some(bucket) = self.table.find_by(h, |_| true) {
+            let next = self.counts[bucket].saturating_sub(1);
+            if next == 0 {
+                let counts = &mut self.counts;
+                self.table.delete_at(bucket, |dst, src| counts[dst] = counts[src]);
+            } else {
+                self.counts[bucket] = next;
+            }
+        }
+    }
+
+    #[inline]
+    fn add_cookie(&mut self, partition_id: u16, domain: &[u8], name: &[u8]) {
+        let seed = self.table.seed;
+        for_each_non_ip_suffix(domain, |suf| {
+            self.inc_hash(hash_secure_suffix_name(partition_id, suf, name, seed));
+        });
+    }
+
+    #[inline]
+    fn remove_cookie(&mut self, partition_id: u16, domain: &[u8], name: &[u8]) {
+        let seed = self.table.seed;
+        for_each_non_ip_suffix(domain, |suf| {
+            self.dec_hash(hash_secure_suffix_name(partition_id, suf, name, seed));
+        });
+    }
+
+    #[inline]
+    fn may_contain(&self, partition_id: u16, domain: &[u8], name: &[u8]) -> bool {
+        if self.table.len == 0 {
+            return false;
+        }
+        let h = hash_secure_suffix_name(partition_id, domain, name, self.table.seed);
+        self.table.find_by(h, |_| true).is_some()
+    }
+}
+
+#[cfg(feature = "alloc")]
 #[derive(Clone, Debug, Default)]
 struct JarAux {
     partitions: PartitionTable,
     key_index: CookieKeyIndex,
+    secure_index: SecureSuffixIndex,
 }
 
 #[cfg(feature = "alloc")]
@@ -1760,8 +2001,9 @@ pub struct CookieJar {
     domain_table: KeyTable<false>,
     domain_chains: Vec<DomainChain>,
     len: u32,
-    live_bytes: usize,
-    dead_bytes: usize,
+    live_bytes: u32,
+    dead_bytes: u32,
+    min_expires_at: i64,
     next_seq: u64,
     limits: CookieJarLimits,
     aux: Option<Box<JarAux>>,
@@ -1798,6 +2040,7 @@ impl CookieJar {
             len: 0,
             live_bytes: 0,
             dead_bytes: 0,
+            min_expires_at: i64::MAX,
             next_seq: 1,
             limits,
             aux: None,
@@ -1849,7 +2092,7 @@ impl CookieJar {
     /// Returns the total live byte size (`name + value + domain + path`) of stored cookies.
     #[inline(always)]
     pub const fn live_bytes(&self) -> usize {
-        self.live_bytes
+        self.live_bytes as usize
     }
 
     /// Returns the number of distinct domain keys currently indexed.
@@ -1927,8 +2170,35 @@ impl CookieJar {
             aux.partitions.dec_ref(pid);
         }
         self.len = self.len.saturating_sub(1);
-        self.live_bytes = self.live_bytes.saturating_sub(bytes);
-        self.dead_bytes = self.dead_bytes.saturating_add(bytes);
+        self.live_bytes = self.live_bytes.saturating_sub(bytes as u32);
+        self.dead_bytes = self.dead_bytes.saturating_add(bytes as u32);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn activate_secure_index(&mut self) {
+        let seed = self.domain_table.ensure_seed();
+        let aux = self.aux.get_or_insert_with(|| Box::new(JarAux::default()));
+        if aux.secure_index.active {
+            return;
+        }
+        if aux.secure_index.table.seed == 0 {
+            aux.secure_index.table.seed = seed;
+        }
+        aux.secure_index.active = true;
+        let mut cur_bucket = self.secure_bucket_head;
+        while cur_bucket != COOKIE_SLOT_NONE {
+            let chain = self.domain_chains[cur_bucket as usize];
+            let mut cur = chain.head;
+            while cur != COOKIE_SLOT_NONE {
+                let slot = self.slots[cur as usize];
+                if slot.has_flag(CF_SECURE) {
+                    aux.secure_index.add_cookie(slot.partition_id, slot.domain.as_slice(&self.buf), slot.name.as_slice(&self.buf));
+                }
+                cur = slot.next_in_domain;
+            }
+            cur_bucket = chain.next_secure;
+        }
     }
 
     #[cold]
@@ -2070,6 +2340,12 @@ impl CookieJar {
         self.slots[cur as usize].prev_in_domain = COOKIE_SLOT_NONE;
         self.domain_chains[bucket].count = self.domain_chains[bucket].count.saturating_sub(1);
         if self.slots[cur as usize].has_flag(CF_SECURE) {
+            if let Some(aux) = self.aux.as_deref_mut()
+                && aux.secure_index.active
+            {
+                let slot = self.slots[cur as usize];
+                aux.secure_index.remove_cookie(slot.partition_id, slot.domain.as_slice(&self.buf), slot.name.as_slice(&self.buf));
+            }
             self.dec_bucket_secure(bucket);
         }
         self.remove_from_key_index(cur);
@@ -2130,6 +2406,9 @@ impl CookieJar {
 
     #[inline]
     fn purge_expired_in_bucket(&mut self, bucket: usize, now_secs: i64, exclude_slot: Option<u32>) -> usize {
+        if now_secs < self.min_expires_at {
+            return 0;
+        }
         self.retain_in_bucket(bucket, |cur, slot| Some(cur) == exclude_slot || !slot.is_expired_at(now_secs))
     }
 
@@ -2187,6 +2466,12 @@ impl CookieJar {
         // If an insecure origin sets a Domain cookie (e.g. Domain=example.com from example.com or sub.example.com),
         // it would also be sent to example.com and all subdomains and could overwrite/shadow any Secure cookie there.
         if !q.host_only {
+            if let Some(aux) = self.aux.as_deref()
+                && aux.secure_index.active
+                && !aux.secure_index.may_contain(q.partition_id, q.cookie_domain, q.name)
+            {
+                return false;
+            }
             let mut cur_bucket = self.secure_bucket_head;
             while cur_bucket != COOKIE_SLOT_NONE {
                 let bucket = cur_bucket as usize;
@@ -2241,9 +2526,11 @@ impl CookieJar {
         self.order_tail = COOKIE_SLOT_NONE;
         self.live_bytes = 0;
         self.dead_bytes = 0;
+        self.min_expires_at = i64::MAX;
         if let Some(aux) = self.aux.as_deref_mut() {
             aux.partitions.clear();
             aux.key_index.clear();
+            aux.secure_index.clear();
         }
     }
 
@@ -2254,7 +2541,7 @@ impl CookieJar {
             self.reset_storage();
             return;
         }
-        let mut new_buf = Vec::with_capacity(self.live_bytes);
+        let mut new_buf = Vec::with_capacity(self.live_bytes as usize);
         for slot in &mut self.slots {
             if !slot.has_flag(CF_ALIVE) {
                 continue;
@@ -2273,9 +2560,23 @@ impl CookieJar {
         self.dead_bytes = 0;
     }
 
+    #[inline(always)]
+    const fn compaction_slack_cap(&self) -> usize {
+        let half = self.limits.max_bytes >> 1;
+        let slack = if half > 4096 { half } else { 4096 };
+        self.limits.max_bytes.saturating_add(slack)
+    }
+
     #[inline]
     fn maybe_compact(&mut self) {
-        if (self.len == 0 && (!self.buf.is_empty() || !self.slots.is_empty())) || (self.dead_bytes > 0 && ((self.dead_bytes >= 1024 && self.dead_bytes * 2 >= self.buf.len()) || self.buf.len() > self.limits.max_bytes)) {
+        if self.len == 0 {
+            if !self.buf.is_empty() || !self.slots.is_empty() {
+                self.reset_storage();
+            }
+            return;
+        }
+        let dead = self.dead_bytes as usize;
+        if dead > 0 && ((dead >= 1024 && dead * 2 >= self.buf.len()) || self.buf.len() > self.compaction_slack_cap()) {
             self.compact_arena();
         }
     }
@@ -2371,6 +2672,9 @@ impl CookieJar {
         // RFC 6265bis §5.7 step 20: non-secure origins MUST NOT overwrite, downgrade, shadow,
         // or delete (via Max-Age<=0 / past Expires) an existing live Secure cookie.
         if !is_secure && let Some(pid) = existing_pid {
+            if !host_only && self.secure_count >= SECURE_INDEX_THRESHOLD && !self.aux.as_deref().is_some_and(|a| a.secure_index.active) {
+                self.activate_secure_index();
+            }
             let req_ip = host_is_ip.unwrap_or_else(|| is_ip_literal(request_host));
             if self.has_conflicting_secure_cookie(&SecureConflictQuery {
                 request_host,
@@ -2437,10 +2741,10 @@ impl CookieJar {
                 let mut bucket_may_have_shifted = false;
                 if new_val_len > old_val_len {
                     let growth = new_val_len - old_val_len;
-                    if self.live_bytes.saturating_add(growth) > self.limits.max_bytes {
+                    if (self.live_bytes as usize).saturating_add(growth) > self.limits.max_bytes {
                         bucket_may_have_shifted = true;
                         self.purge_expired_except(now_secs, Some(cur));
-                        while self.live_bytes.saturating_add(growth) > self.limits.max_bytes {
+                        while (self.live_bytes as usize).saturating_add(growth) > self.limits.max_bytes {
                             if !self.evict_oldest_global(Some(cur)) {
                                 return Ok(false);
                             }
@@ -2451,18 +2755,27 @@ impl CookieJar {
                     let start = self.slots[cur as usize].value.off as usize;
                     self.buf[start..start + new_val_len].copy_from_slice(set_cookie.value);
                     self.slots[cur as usize].value.len = new_val_len as u32;
-                    self.dead_bytes = self.dead_bytes.saturating_add(old_val_len - new_val_len);
+                    self.dead_bytes = self.dead_bytes.saturating_add((old_val_len - new_val_len) as u32);
                 } else {
-                    if self.dead_bytes > 0 && self.buf.len().saturating_add(new_val_len) > self.limits.max_bytes {
+                    if self.dead_bytes > 0 && self.buf.len().saturating_add(new_val_len) > self.compaction_slack_cap() {
                         self.compact_arena();
                     }
                     let new_span = self.append_bytes(set_cookie.value)?;
                     self.slots[cur as usize].value = new_span;
-                    self.dead_bytes = self.dead_bytes.saturating_add(old_val_len);
+                    self.dead_bytes = self.dead_bytes.saturating_add(old_val_len as u32);
                 }
                 let was_secure = self.slots[cur as usize].has_flag(CF_SECURE);
                 let now_secure = (flags & CF_SECURE) != 0;
                 if was_secure != now_secure {
+                    if let Some(aux) = self.aux.as_deref_mut()
+                        && aux.secure_index.active
+                    {
+                        if now_secure {
+                            aux.secure_index.add_cookie(pid, cookie_domain.as_slice(), set_cookie.name);
+                        } else {
+                            aux.secure_index.remove_cookie(pid, cookie_domain.as_slice(), set_cookie.name);
+                        }
+                    }
                     let live_bucket = if bucket_may_have_shifted { self.find_domain_bucket(cookie_domain.as_slice()) } else { Some(bucket) };
                     if let Some(b) = live_bucket {
                         if now_secure {
@@ -2472,10 +2785,13 @@ impl CookieJar {
                         }
                     }
                 }
-                self.live_bytes = self.live_bytes - old_val_len + new_val_len;
+                self.live_bytes = (self.live_bytes as usize - old_val_len + new_val_len) as u32;
                 self.slots[cur as usize].expires_at = expires_at;
                 self.slots[cur as usize].flags = flags;
                 self.slots[cur as usize].same_site = same_site;
+                if has_expires && expires_at < self.min_expires_at {
+                    self.min_expires_at = expires_at;
+                }
                 self.maybe_compact();
                 return Ok(true);
             }
@@ -2501,18 +2817,28 @@ impl CookieJar {
         }
 
         // Enforce global count and byte limits.
-        if (self.len as usize) >= self.limits.max_cookies || self.live_bytes.saturating_add(cookie_bytes) > self.limits.max_bytes {
+        if (self.len as usize) >= self.limits.max_cookies || (self.live_bytes as usize).saturating_add(cookie_bytes) > self.limits.max_bytes {
             self.purge_expired(now_secs);
-            while (self.len as usize) >= self.limits.max_cookies || self.live_bytes.saturating_add(cookie_bytes) > self.limits.max_bytes {
+            while (self.len as usize) >= self.limits.max_cookies || (self.live_bytes as usize).saturating_add(cookie_bytes) > self.limits.max_bytes {
                 if !self.evict_oldest_global(None) {
                     return Ok(false);
                 }
             }
         }
 
-        if self.dead_bytes > 0 && self.buf.len().saturating_add(cookie_bytes) > self.limits.max_bytes {
+        if self.dead_bytes > 0 && self.buf.len().saturating_add(cookie_bytes) > self.compaction_slack_cap() {
             self.compact_arena();
         }
+
+        // Pre-validate arena and slot bounds before interning a CHIPS partition key so a failed insert
+        // can never leak a partition refcount.
+        if self.buf.len().checked_add(cookie_bytes).is_none_or(|n| u32::try_from(n).is_err()) {
+            if self.dead_bytes > 0 {
+                self.compact_arena();
+            }
+            ensure!(self.buf.len().checked_add(cookie_bytes).is_some_and(|n| u32::try_from(n).is_ok()), CookieError::Overflow);
+        }
+        ensure!(self.free_head != COOKIE_SLOT_NONE || u32::try_from(self.slots.len()).is_ok(), CookieError::Overflow);
 
         let partition_id = match partition_key_bytes {
             Some(pk) => self.intern_partition_id(pk)?,
@@ -2572,9 +2898,17 @@ impl CookieJar {
         self.domain_chains[bucket].count += 1;
         if (flags & CF_SECURE) != 0 {
             self.inc_bucket_secure(bucket);
+            if let Some(aux) = self.aux.as_deref_mut()
+                && aux.secure_index.active
+            {
+                aux.secure_index.add_cookie(partition_id, cookie_domain.as_slice(), set_cookie.name);
+            }
         }
         self.len += 1;
-        self.live_bytes += cookie_bytes;
+        self.live_bytes += cookie_bytes as u32;
+        if has_expires && expires_at < self.min_expires_at {
+            self.min_expires_at = expires_at;
+        }
         if let Some(aux) = self.aux.as_deref_mut()
             && aux.key_index.active
         {
@@ -2822,7 +3156,19 @@ impl CookieJar {
 
     #[inline]
     fn purge_expired_except(&mut self, now_secs: i64, exclude_slot: Option<u32>) -> usize {
-        self.retain_all(|cur, slot| Some(cur) == exclude_slot || !slot.is_expired_at(now_secs))
+        if self.len == 0 || now_secs < self.min_expires_at {
+            return 0;
+        }
+        let mut next_min = i64::MAX;
+        let removed = self.retain_all(|cur, slot| {
+            let keep = Some(cur) == exclude_slot || !slot.is_expired_at(now_secs);
+            if keep && slot.has_flag(CF_HAS_EXPIRES) && slot.expires_at < next_min {
+                next_min = slot.expires_at;
+            }
+            keep
+        });
+        self.min_expires_at = next_min;
+        removed
     }
 
     /// Removes all cookies expired at `now_secs`, returning the number of cookies removed.
