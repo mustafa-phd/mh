@@ -147,6 +147,14 @@ impl SseStreamEncoder for SecureSseEncoder {
 #[cfg(feature = "std")]
 #[doc = "Streaming `std::io::Read` SSE reader backed by [`SecureSseEventDecoder`]."]
 pub type SecureSseReader<R, const BUF: usize = 4096> = SseReader<R, SecureSseEventDecoder, BUF>;
+#[cfg(feature = "alloc")]
+pub use marbhttp_body::sse::{BodySse, BodySseError, SseBody, SseBodyItem};
+#[cfg(feature = "alloc")]
+#[doc = "`no_std + alloc` streaming Server-Sent Events decoder over any [`marbhttp_body::Body`] backed by [`SecureSseEventDecoder`]."]
+pub type SecureBodySse<B> = BodySse<B, SecureSseEventDecoder>;
+#[cfg(feature = "alloc")]
+#[doc = "`no_std + alloc` streaming [`marbhttp_body::Body`] adapter encoding [`SseBodyItem`] values via [`SecureSseEncoder`]."]
+pub type SecureSseBody<I> = SseBody<I, SecureSseEncoder>;
 #[cfg(feature = "std")]
 #[doc = "Streaming `std::io::Write` SSE writer backed by [`SecureSseEncoder`]."]
 pub type SecureSseWriter<W> = SseWriter<W, SecureSseEncoder>;

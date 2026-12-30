@@ -1057,3 +1057,215 @@ where
         Ok(out)
     }
 }
+
+/// Zero-copy sliced chunk yielded by [`RangeBody`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RangeChunk<D> {
+    data: D,
+    start: usize,
+    end: usize,
+}
+impl<D: AsRef<[u8]>> RangeChunk<D> {
+    /// Returns the sliced byte view of this chunk.
+    #[inline(always)]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.data.as_ref()[self.start..self.end]
+    }
+    /// Returns the underlying un-sliced chunk together with `(start, end)` byte bounds.
+    #[inline(always)]
+    pub fn into_parts(self) -> (D, usize, usize) {
+        (self.data, self.start, self.end)
+    }
+}
+impl<D: AsRef<[u8]>> AsRef<[u8]> for RangeChunk<D> {
+    #[inline(always)]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+impl<D: AsRef<[u8]>> core::ops::Deref for RangeChunk<D> {
+    type Target = [u8];
+    #[inline(always)]
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+/// Zero-copy `no_std` byte-range slicing [`Body`] adapter for RFC 9110 §14 `206 Partial Content`.
+///
+/// Skips `offset` payload bytes from `inner`, yields at most `len` payload bytes via [`RangeChunk`],
+/// and stops cleanly at range end with an accurate [`SizeHint`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RangeBody<B> {
+    inner: B,
+    skip: u64,
+    remaining: u64,
+    eof: bool,
+}
+impl<B> RangeBody<B> {
+    /// Wraps `inner` to emit up to `len` payload bytes starting at byte `offset`.
+    #[inline(always)]
+    pub const fn new(inner: B, offset: u64, len: u64) -> Self {
+        Self { inner, skip: offset, remaining: len, eof: len == 0 }
+    }
+    /// Wraps `inner` for an RFC 9110 inclusive byte range `start..=end_inclusive`, returning `None` if `start > end_inclusive`.
+    #[inline(always)]
+    pub fn from_inclusive(inner: B, start: u64, end_inclusive: u64) -> Option<Self> {
+        if start > end_inclusive {
+            return None;
+        }
+        let len = (end_inclusive - start).checked_add(1)?;
+        Some(Self::new(inner, start, len))
+    }
+    /// Returns the number of leading payload bytes still to be skipped before emitting data.
+    #[inline(always)]
+    pub const fn offset_remaining(&self) -> u64 {
+        self.skip
+    }
+    /// Returns the remaining number of payload bytes left to emit in this range.
+    #[inline(always)]
+    pub const fn remaining(&self) -> u64 {
+        self.remaining
+    }
+    impl_inner_accessors!(B);
+}
+impl<B: Body> Body for RangeBody<B> {
+    type Data = RangeChunk<B::Data>;
+    type Trailers = B::Trailers;
+    type Error = B::Error;
+    #[inline]
+    fn next_frame(&mut self) -> NextFrame<Self::Data, Self::Trailers, Self::Error> {
+        if self.remaining == 0 || self.eof {
+            return Ok(None);
+        }
+        loop {
+            match self.inner.next_frame()? {
+                None => {
+                    self.eof = true;
+                    return Ok(None);
+                }
+                Some(BodyFrame::Trailers(t)) => return Ok(Some(BodyFrame::Trailers(t))),
+                Some(BodyFrame::Data(d)) => {
+                    let bytes = d.as_ref();
+                    let n = bytes.len() as u64;
+                    if n == 0 {
+                        continue;
+                    }
+                    if self.skip >= n {
+                        self.skip -= n;
+                        continue;
+                    }
+                    let start = self.skip as usize;
+                    self.skip = 0;
+                    let avail = (bytes.len() - start) as u64;
+                    let take = avail.min(self.remaining) as usize;
+                    self.remaining -= take as u64;
+                    return Ok(Some(BodyFrame::Data(RangeChunk { data: d, start, end: start + take })));
+                }
+            }
+        }
+    }
+    #[inline(always)]
+    fn is_end_stream(&self) -> bool {
+        self.remaining == 0 || self.eof || self.inner.is_end_stream()
+    }
+    #[inline]
+    fn size_hint(&self) -> SizeHint {
+        if self.remaining == 0 || self.eof {
+            return SizeHint::with_exact(0);
+        }
+        let sh = self.inner.size_hint();
+        let lower = sh.lower.saturating_sub(self.skip).min(self.remaining);
+        let upper = Some(sh.upper.map_or(self.remaining, |u| u.saturating_sub(self.skip).min(self.remaining)));
+        SizeHint { lower, upper }
+    }
+}
+
+#[cfg(feature = "alloc")]
+/// Bounded replayable/retry [`Body`] wrapper for HTTP 307/308 redirects and idempotent request retries.
+///
+/// Streams frames transparently from `inner` while retaining up to `max_buffer_bytes` of payload
+/// bytes. If the streamed payload exceeds `max_buffer_bytes`, the retained buffer is cleared and
+/// streaming continues transparently without failing; [`Self::try_clone_replay`] and
+/// [`Self::try_into_replay`] then return `None`.
+#[derive(Clone, Debug)]
+pub struct ReplayBody<B> {
+    inner: B,
+    max_buffer_bytes: usize,
+    buffer: alloc::vec::Vec<u8>,
+    overflowed: bool,
+    finished: bool,
+}
+#[cfg(feature = "alloc")]
+impl<B> ReplayBody<B> {
+    /// Wraps `inner`, retaining up to `max_buffer_bytes` of streamed payload bytes for replay.
+    #[inline]
+    pub const fn new(inner: B, max_buffer_bytes: usize) -> Self {
+        Self { inner, max_buffer_bytes, buffer: alloc::vec::Vec::new(), overflowed: false, finished: false }
+    }
+    /// Returns the configured maximum replay buffer capacity in bytes.
+    #[inline(always)]
+    pub const fn max_buffer_bytes(&self) -> usize {
+        self.max_buffer_bytes
+    }
+    /// Returns the payload bytes retained so far (empty if the body overflowed `max_buffer_bytes`).
+    #[inline(always)]
+    pub fn buffered(&self) -> &[u8] {
+        &self.buffer
+    }
+    /// Returns `true` if the streamed body exceeded `max_buffer_bytes` and can no longer be replayed.
+    #[inline(always)]
+    pub const fn has_overflowed(&self) -> bool {
+        self.overflowed
+    }
+    /// Returns `true` if the body has finished streaming within `max_buffer_bytes` and can be replayed.
+    #[inline(always)]
+    pub const fn is_replayable(&self) -> bool {
+        self.finished && !self.overflowed
+    }
+    /// Clones the retained payload into a replayable [`Full`] body if the stream completed within `max_buffer_bytes`.
+    #[inline]
+    pub fn try_clone_replay(&self) -> Option<Full<alloc::vec::Vec<u8>>> {
+        self.is_replayable().then(|| Full::new(self.buffer.clone()))
+    }
+    /// Moves the retained payload into a replayable [`Full`] body without copying if the stream completed within `max_buffer_bytes`.
+    #[inline]
+    pub fn try_into_replay(self) -> Option<Full<alloc::vec::Vec<u8>>> {
+        self.is_replayable().then(|| Full::new(self.buffer))
+    }
+    impl_inner_accessors!(B);
+}
+#[cfg(feature = "alloc")]
+impl<B: Body> Body for ReplayBody<B> {
+    type Data = B::Data;
+    type Trailers = B::Trailers;
+    type Error = B::Error;
+    #[inline]
+    fn next_frame(&mut self) -> NextFrame<Self::Data, Self::Trailers, Self::Error> {
+        let frame = self.inner.next_frame()?;
+        match &frame {
+            Some(BodyFrame::Data(d)) => {
+                if !self.overflowed {
+                    let bytes = d.as_ref();
+                    if self.buffer.len().checked_add(bytes.len()).is_some_and(|n| n <= self.max_buffer_bytes) {
+                        self.buffer.extend_from_slice(bytes);
+                    } else {
+                        self.overflowed = true;
+                        self.buffer.clear();
+                    }
+                }
+            }
+            Some(BodyFrame::Trailers(_)) => {}
+            None => self.finished = true,
+        }
+        Ok(frame)
+    }
+    #[inline(always)]
+    fn is_end_stream(&self) -> bool {
+        self.finished || self.inner.is_end_stream()
+    }
+    #[inline(always)]
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}

@@ -1331,10 +1331,10 @@ impl RingWindow {
     #[inline]
     fn copy_from_history(&self, offset: usize, dst: &mut [u8]) {
         let len = dst.len();
-        if len == 0 {
+        let buf_len = self.buf.len();
+        if len == 0 || offset == 0 || offset > buf_len {
             return;
         }
-        let buf_len = self.buf.len();
         let src_idx = if self.head >= offset { self.head - offset } else { buf_len + self.head - offset };
         let first = (buf_len - src_idx).min(len);
         dst[..first].copy_from_slice(&self.buf[src_idx..src_idx + first]);
@@ -3256,19 +3256,26 @@ mod inflate {
             if self.scratch.len() != out_cap {
                 self.scratch.resize(out_cap, 0);
             }
-            if self.flush_pending {
-                let fp = self.codec.sync_flush(&mut self.scratch).map_err(|e| self.fail(e))?;
-                if fp.finished {
-                    self.flush_pending = false;
-                }
-                if fp.produced > 0 {
-                    return Ok(Some(BodyFrame::Data(self.scratch[..fp.produced].to_vec())));
-                }
-                if !fp.finished {
-                    return Err(self.fail(CE::UnexpectedEof));
-                }
-            }
             loop {
+                if self.flush_pending {
+                    let fp = self.codec.sync_flush(&mut self.scratch).map_err(|e| self.fail(e))?;
+                    if fp.finished {
+                        self.flush_pending = false;
+                    }
+                    if fp.produced > 0 {
+                        let data = if fp.produced >= out_cap / 2 {
+                            let mut buf = core::mem::take(&mut self.scratch);
+                            buf.truncate(fp.produced);
+                            buf
+                        } else {
+                            self.scratch[..fp.produced].to_vec()
+                        };
+                        return Ok(Some(BodyFrame::Data(data)));
+                    }
+                    if !fp.finished {
+                        return Err(self.fail(CE::UnexpectedEof));
+                    }
+                }
                 if !self.has_unconsumed_input() && !self.inner_eof {
                     self.pending_in.clear();
                     (self.in_pos, self.current_in, self.cur_pos) = (0, None, 0);
@@ -3306,7 +3313,7 @@ mod inflate {
                     self.flush_pending = !fp.finished;
                 }
                 if produced > 0 {
-                    let data = if self.codec_done {
+                    let data = if self.codec_done || produced >= out_cap / 2 {
                         let mut buf = core::mem::take(&mut self.scratch);
                         buf.truncate(produced);
                         buf
@@ -3319,6 +3326,8 @@ mod inflate {
                     return Ok(Some(BodyFrame::Data(data)));
                 } else if self.codec_done {
                     return Ok(self.poll_trailers_after_codec_eof()?.map(BodyFrame::Trailers));
+                } else if self.flush_pending {
+                    continue;
                 } else if p.consumed == 0 {
                     if self.inner_eof {
                         return Err(self.fail(CE::UnexpectedEof));
@@ -3888,6 +3897,28 @@ pub(crate) use inflate::SpillBuf;
 pub use inflate::{parse_content_encoding, CodecBody, ContentEncodingDecoder, DeflateDecoder, GzipDecoder, ZlibDecoder};
 #[cfg(feature = "alloc")]
 pub use zstd::{ZstdDecoder, ZstdDecoderDictionary, ZstdEncoder, ZstdEncoderDictionary, DEFAULT_MAX_ZSTD_DICT_BYTES};
+
+#[cfg(feature = "alloc")]
+#[inline(always)]
+fn copy_match_with_dict(ring: &RingWindow, dict: &[u8], frame_out_start: usize, op: usize, dist: usize, len: usize, output: &mut [u8]) {
+    let in_out = op - frame_out_start;
+    if dist <= in_out {
+        DeflateDecoder::copy_match_in_output(output, op, dist, len);
+        return;
+    }
+    let frame_avail = ring.total_written.saturating_add(in_out as u64);
+    if (dist as u64) <= frame_avail {
+        ring.copy_match_direct(frame_out_start, op, dist, len, output);
+        return;
+    }
+    let dict_back = dist - (frame_avail as usize);
+    let dict_start = dict.len() - dict_back;
+    let from_dict = len.min(dict_back);
+    output[op..op + from_dict].copy_from_slice(&dict[dict_start..dict_start + from_dict]);
+    if len > from_dict {
+        ring.copy_match_direct(frame_out_start, op + from_dict, dist, len - from_dict, output);
+    }
+}
 
 #[cfg(feature = "alloc")]
 mod deflate {
@@ -4557,8 +4588,9 @@ mod deflate {
                 u64::MAX
             };
 
-            let skip_dyn = (128..=MAX_STORED_BLOCK).contains(&raw_len) && match_count * 32 < raw_len && fixed_bits > stored_bits + (stored_bits >> 3);
-            if tokens.len() >= 24 && !skip_dyn && Self::try_write_dynamic_block(out_buf, bit_buf, bit_len, tokens, freqs, stored_bits.min(fixed_bits), is_final) {
+            let skip_dyn = (128..=MAX_STORED_BLOCK).contains(&raw_len)
+                && ((match_count == 0 && lit_freq[..256].iter().filter(|&&f| f > 0).count() >= 220) || (match_count * 32 < raw_len && fixed_bits > stored_bits + (stored_bits >> 3)));
+            if tokens.len() >= 96 && !skip_dyn && Self::try_write_dynamic_block(out_buf, bit_buf, bit_len, tokens, freqs, stored_bits.min(fixed_bits), is_final) {
                 return;
             }
 
@@ -4592,6 +4624,45 @@ mod deflate {
             }
         }
 
+        #[inline]
+        fn is_incompressible_block(block: &[u8]) -> bool {
+            if block.len() < 4096 {
+                return false;
+            }
+            let mut seen = [0u64; 4];
+            let step = block.len() / 3;
+            for base in [0, step, step * 2] {
+                for &b in &block[base..base + 256] {
+                    seen[usize::from(b >> 6)] |= 1u64 << (b & 63);
+                }
+            }
+            let distinct = seen[0].count_ones() + seen[1].count_ones() + seen[2].count_ones() + seen[3].count_ones();
+            if distinct < 230 {
+                return false;
+            }
+            let mut htab = [0u16; 256];
+            let mut hits = 0u32;
+            for base in [0, step, step * 2] {
+                let win = &block[base..base + 256];
+                let mut i = 0usize;
+                while i + 4 <= win.len() {
+                    let v = u32::from_le_bytes([win[i], win[i + 1], win[i + 2], win[i + 3]]);
+                    let h = (v.wrapping_mul(0x1e35_a7bd) >> 24) as usize;
+                    let tag = (v as u16) | 1;
+                    if htab[h] == tag {
+                        hits += 1;
+                        if hits > 4 {
+                            return false;
+                        }
+                    } else {
+                        htab[h] = tag;
+                    }
+                    i += 4;
+                }
+            }
+            true
+        }
+
         fn encode_oneshot(&mut self, input: &[u8]) {
             let end = input.len();
             let hash_bits: u32 = match end {
@@ -4613,27 +4684,43 @@ mod deflate {
                 nice_match: self.level.nice_match(),
                 max_insert: self.level.max_insert(),
             };
-            if self.head.len() < hash_size {
-                self.head.resize(hash_size, 0);
-            }
-            self.head[..hash_size].fill(0);
-            if prev_len > 0 && self.prev.len() < prev_len {
-                self.prev.resize(prev_len, 0);
-            }
-            self.hash_dirty = true;
             let tok_cap = end.min(TOK_CAP) + 2;
-            if self.tokens.len() < tok_cap {
-                self.tokens.resize(tok_cap, 0);
-            }
-            let head = &mut self.head[..hash_size];
-            let prev = &mut self.prev[..prev_len];
-            let tokens = &mut self.tokens[..tok_cap];
-            let freqs = super::ensure_boxed(&mut self.freqs, BlockFreqsBuf::new);
+            let mut tables_ready = false;
             let (mut pos, mut misses) = (0usize, 0usize);
 
             while pos < end {
                 let block_start = pos;
                 let raw_limit = (block_start + MAX_STORED_BLOCK).min(end);
+                if Self::is_incompressible_block(&input[block_start..raw_limit]) {
+                    let is_final = raw_limit == end;
+                    self.out_buf.reserve((raw_limit - block_start) + 8);
+                    put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, u32::from(is_final), 3);
+                    flush_bit_buf(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len);
+                    push_stored_payload(&mut self.out_buf, &input[block_start..raw_limit]);
+                    pos = raw_limit;
+                    if is_final {
+                        self.finished_encoding = true;
+                    }
+                    continue;
+                }
+                if !tables_ready {
+                    if self.head.len() < hash_size {
+                        self.head.resize(hash_size, 0);
+                    }
+                    self.head[..hash_size].fill(0);
+                    if prev_len > 0 && self.prev.len() < prev_len {
+                        self.prev.resize(prev_len, 0);
+                    }
+                    self.hash_dirty = true;
+                    if self.tokens.len() < tok_cap {
+                        self.tokens.resize(tok_cap, 0);
+                    }
+                    tables_ready = true;
+                }
+                let head = &mut self.head[..hash_size];
+                let prev = &mut self.prev[..prev_len];
+                let tokens = &mut self.tokens[..tok_cap];
+                let freqs = super::ensure_boxed(&mut self.freqs, BlockFreqsBuf::new);
                 freqs.reset();
                 let tok_len;
                 (pos, tok_len) = if is_fast {
@@ -4859,9 +4946,7 @@ mod deflate {
             } else if !self.head.is_empty() {
                 self.hash_dirty = true;
             }
-            if self.tok_len > 0
-                && let Some(f) = self.freqs.as_deref_mut()
-            {
+            if let Some(f) = self.freqs.as_deref_mut() {
                 f.reset();
             }
             self.out_buf.clear();
@@ -5690,52 +5775,33 @@ mod rfc9842 {
         Ok((take, true))
     }
 
-    /// Streaming RFC 9842 §4 Dictionary-Compressed Brotli (`dcb`) encoder emitting the 36-byte
-    /// `\xffDCB` + SHA-256 dictionary hash header followed by a shared-dictionary Brotli stream.
     #[derive(Clone, Debug)]
-    pub struct DcbEncoder {
-        hdr: [u8; 36],
+    struct PrefixedEncoder<C, const N: usize> {
+        hdr: [u8; N],
         hdr_pos: u8,
-        inner: BrotliEncoder,
+        inner: C,
     }
 
-    impl DcbEncoder {
-        /// Creates a new RFC 9842 `dcb` encoder using `dict` and [`CompressionLevel::Default`].
+    impl<C: StreamCodec, const N: usize> PrefixedEncoder<C, N> {
         #[inline]
-        pub fn new(dict: BrotliSharedDictionary) -> Self {
-            Self::with_level(dict, CompressionLevel::Default)
+        fn new(hdr: [u8; N], inner: C) -> Self {
+            Self { hdr, hdr_pos: 0, inner }
         }
 
-        /// Creates a new RFC 9842 `dcb` encoder using `dict` and `level`.
-        pub fn with_level(dict: BrotliSharedDictionary, level: CompressionLevel) -> Self {
-            let mut hdr = [0u8; 36];
-            hdr[..4].copy_from_slice(&DCB_MAGIC);
-            hdr[4..36].copy_from_slice(&dict.sha256());
-            Self { hdr, hdr_pos: 0, inner: BrotliEncoder::with_level(level).with_dictionary(dict) }
-        }
-
-        /// Returns the expected 32-byte SHA-256 hash of the attached dictionary.
         #[inline]
-        pub fn dict_sha256(&self) -> [u8; 32] {
-            let mut h = [0u8; 32];
-            h.copy_from_slice(&self.hdr[4..36]);
-            h
-        }
-    }
-
-    impl StreamCodec for DcbEncoder {
         fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
             let written = write_prefix(&self.hdr, &mut self.hdr_pos, output);
-            if usize::from(self.hdr_pos) < 36 {
+            if usize::from(self.hdr_pos) < N {
                 return Ok(CodecProgress { consumed: 0, produced: written, finished: false });
             }
             let p = self.inner.process(input, &mut output[written..], is_eof)?;
             Ok(CodecProgress { consumed: p.consumed, produced: written + p.produced, finished: p.finished })
         }
 
+        #[inline]
         fn sync_flush(&mut self, output: &mut [u8]) -> Result<CodecProgress, CE> {
             let written = write_prefix(&self.hdr, &mut self.hdr_pos, output);
-            if usize::from(self.hdr_pos) < 36 {
+            if usize::from(self.hdr_pos) < N {
                 return Ok(CodecProgress { consumed: 0, produced: written, finished: false });
             }
             let p = self.inner.sync_flush(&mut output[written..])?;
@@ -5744,7 +5810,7 @@ mod rfc9842 {
 
         #[inline(always)]
         fn is_finished(&self) -> bool {
-            usize::from(self.hdr_pos) == 36 && self.inner.is_finished()
+            usize::from(self.hdr_pos) == N && self.inner.is_finished()
         }
 
         #[inline]
@@ -5754,32 +5820,21 @@ mod rfc9842 {
         }
     }
 
-    /// Streaming RFC 9842 §4 Dictionary-Compressed Brotli (`dcb`) decoder validating the 36-byte
-    /// `\xffDCB` + SHA-256 dictionary hash header before decoding the shared-dictionary Brotli stream.
     #[derive(Clone, Debug)]
-    pub struct DcbDecoder {
-        expected_hdr: [u8; 36],
+    struct PrefixedDecoder<C, const N: usize> {
+        expected_hdr: [u8; N],
         hdr_pos: u8,
         latched: Option<CE>,
-        inner: BrotliDecoder,
+        inner: C,
     }
 
-    impl DcbDecoder {
-        /// Creates a new RFC 9842 `dcb` decoder bound to `dict`.
-        pub fn new(dict: BrotliSharedDictionary) -> Self {
-            Self::with_decoder(dict, BrotliDecoder::new())
+    impl<C: StreamCodec, const N: usize> PrefixedDecoder<C, N> {
+        #[inline]
+        fn new(expected_hdr: [u8; N], inner: C) -> Self {
+            Self { expected_hdr, hdr_pos: 0, latched: None, inner }
         }
 
-        /// Creates a new RFC 9842 `dcb` decoder bound to `dict` with a custom [`BrotliDecoder`].
-        pub fn with_decoder(dict: BrotliSharedDictionary, decoder: BrotliDecoder) -> Self {
-            let mut expected_hdr = [0u8; 36];
-            expected_hdr[..4].copy_from_slice(&DCB_MAGIC);
-            expected_hdr[4..36].copy_from_slice(&dict.sha256());
-            Self { expected_hdr, hdr_pos: 0, latched: None, inner: decoder.with_dictionary(dict) }
-        }
-    }
-
-    impl StreamCodec for DcbDecoder {
+        #[inline]
         fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
             if let Some(e) = self.latched {
                 return Err(e);
@@ -5800,7 +5855,7 @@ mod rfc9842 {
 
         #[inline(always)]
         fn is_finished(&self) -> bool {
-            usize::from(self.hdr_pos) == 36 && self.inner.is_finished()
+            usize::from(self.hdr_pos) == N && self.inner.is_finished()
         }
 
         #[inline]
@@ -5811,13 +5866,98 @@ mod rfc9842 {
         }
     }
 
+    /// Streaming RFC 9842 §4 Dictionary-Compressed Brotli (`dcb`) encoder emitting the 36-byte
+    /// `\xffDCB` + SHA-256 dictionary hash header followed by a shared-dictionary Brotli stream.
+    #[derive(Clone, Debug)]
+    pub struct DcbEncoder {
+        inner: PrefixedEncoder<BrotliEncoder, 36>,
+    }
+
+    impl DcbEncoder {
+        /// Creates a new RFC 9842 `dcb` encoder using `dict` and [`CompressionLevel::Default`].
+        #[inline]
+        pub fn new(dict: BrotliSharedDictionary) -> Self {
+            Self::with_level(dict, CompressionLevel::Default)
+        }
+
+        /// Creates a new RFC 9842 `dcb` encoder using `dict` and `level`.
+        pub fn with_level(dict: BrotliSharedDictionary, level: CompressionLevel) -> Self {
+            let mut hdr = [0u8; 36];
+            hdr[..4].copy_from_slice(&DCB_MAGIC);
+            hdr[4..36].copy_from_slice(&dict.sha256());
+            Self { inner: PrefixedEncoder::new(hdr, BrotliEncoder::with_level(level).with_dictionary(dict)) }
+        }
+
+        /// Returns the expected 32-byte SHA-256 hash of the attached dictionary.
+        #[inline]
+        pub fn dict_sha256(&self) -> [u8; 32] {
+            let mut h = [0u8; 32];
+            h.copy_from_slice(&self.inner.hdr[4..36]);
+            h
+        }
+    }
+
+    impl StreamCodec for DcbEncoder {
+        #[inline]
+        fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
+            self.inner.process(input, output, is_eof)
+        }
+        #[inline]
+        fn sync_flush(&mut self, output: &mut [u8]) -> Result<CodecProgress, CE> {
+            self.inner.sync_flush(output)
+        }
+        #[inline(always)]
+        fn is_finished(&self) -> bool {
+            self.inner.is_finished()
+        }
+        #[inline]
+        fn reset(&mut self) {
+            self.inner.reset();
+        }
+    }
+
+    /// Streaming RFC 9842 §4 Dictionary-Compressed Brotli (`dcb`) decoder validating the 36-byte
+    /// `\xffDCB` + SHA-256 dictionary hash header before decoding the shared-dictionary Brotli stream.
+    #[derive(Clone, Debug)]
+    pub struct DcbDecoder {
+        inner: PrefixedDecoder<BrotliDecoder, 36>,
+    }
+
+    impl DcbDecoder {
+        /// Creates a new RFC 9842 `dcb` decoder bound to `dict`.
+        pub fn new(dict: BrotliSharedDictionary) -> Self {
+            Self::with_decoder(dict, BrotliDecoder::new())
+        }
+
+        /// Creates a new RFC 9842 `dcb` decoder bound to `dict` with a custom [`BrotliDecoder`].
+        pub fn with_decoder(dict: BrotliSharedDictionary, decoder: BrotliDecoder) -> Self {
+            let mut expected_hdr = [0u8; 36];
+            expected_hdr[..4].copy_from_slice(&DCB_MAGIC);
+            expected_hdr[4..36].copy_from_slice(&dict.sha256());
+            Self { inner: PrefixedDecoder::new(expected_hdr, decoder.with_dictionary(dict)) }
+        }
+    }
+
+    impl StreamCodec for DcbDecoder {
+        #[inline]
+        fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
+            self.inner.process(input, output, is_eof)
+        }
+        #[inline(always)]
+        fn is_finished(&self) -> bool {
+            self.inner.is_finished()
+        }
+        #[inline]
+        fn reset(&mut self) {
+            self.inner.reset();
+        }
+    }
+
     /// Streaming RFC 9842 §5 Dictionary-Compressed Zstandard (`dcz`) encoder emitting the 40-byte
     /// skippable-frame magic + SHA-256 dictionary hash header followed by a dictionary-compressed Zstd frame.
     #[derive(Clone, Debug)]
     pub struct DczEncoder {
-        hdr: [u8; 40],
-        hdr_pos: u8,
-        inner: ZstdEncoder,
+        inner: PrefixedEncoder<ZstdEncoder, 40>,
     }
 
     impl DczEncoder {
@@ -5839,45 +5979,33 @@ mod rfc9842 {
             let mut hdr = [0u8; 40];
             hdr[..8].copy_from_slice(&DCZ_MAGIC);
             hdr[8..40].copy_from_slice(&dict_sha256);
-            Self { hdr, hdr_pos: 0, inner: ZstdEncoder::with_level(level).with_dictionary(dict) }
+            Self { inner: PrefixedEncoder::new(hdr, ZstdEncoder::with_level(level).with_dictionary(dict)) }
         }
 
         /// Returns the 32-byte SHA-256 hash emitted in the RFC 9842 `dcz` header.
         #[inline]
         pub fn dict_sha256(&self) -> [u8; 32] {
             let mut h = [0u8; 32];
-            h.copy_from_slice(&self.hdr[8..40]);
+            h.copy_from_slice(&self.inner.hdr[8..40]);
             h
         }
     }
 
     impl StreamCodec for DczEncoder {
+        #[inline]
         fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
-            let written = write_prefix(&self.hdr, &mut self.hdr_pos, output);
-            if usize::from(self.hdr_pos) < 40 {
-                return Ok(CodecProgress { consumed: 0, produced: written, finished: false });
-            }
-            let p = self.inner.process(input, &mut output[written..], is_eof)?;
-            Ok(CodecProgress { consumed: p.consumed, produced: written + p.produced, finished: p.finished })
+            self.inner.process(input, output, is_eof)
         }
-
+        #[inline]
         fn sync_flush(&mut self, output: &mut [u8]) -> Result<CodecProgress, CE> {
-            let written = write_prefix(&self.hdr, &mut self.hdr_pos, output);
-            if usize::from(self.hdr_pos) < 40 {
-                return Ok(CodecProgress { consumed: 0, produced: written, finished: false });
-            }
-            let p = self.inner.sync_flush(&mut output[written..])?;
-            Ok(CodecProgress { consumed: 0, produced: written + p.produced, finished: p.finished })
+            self.inner.sync_flush(output)
         }
-
         #[inline(always)]
         fn is_finished(&self) -> bool {
-            usize::from(self.hdr_pos) == 40 && self.inner.is_finished()
+            self.inner.is_finished()
         }
-
         #[inline]
         fn reset(&mut self) {
-            self.hdr_pos = 0;
             self.inner.reset();
         }
     }
@@ -5886,10 +6014,7 @@ mod rfc9842 {
     /// skippable-frame magic + SHA-256 dictionary hash header before decoding the Zstd frame.
     #[derive(Clone, Debug)]
     pub struct DczDecoder {
-        expected_hdr: [u8; 40],
-        hdr_pos: u8,
-        latched: Option<CE>,
-        inner: ZstdDecoder,
+        inner: PrefixedDecoder<ZstdDecoder, 40>,
     }
 
     impl DczDecoder {
@@ -5906,38 +6031,21 @@ mod rfc9842 {
             let mut expected_hdr = [0u8; 40];
             expected_hdr[..8].copy_from_slice(&DCZ_MAGIC);
             expected_hdr[8..40].copy_from_slice(&dict_sha256);
-            Self { expected_hdr, hdr_pos: 0, latched: None, inner: ZstdDecoder::with_dictionary_and_max_window(dict, max_window_bytes) }
+            Self { inner: PrefixedDecoder::new(expected_hdr, ZstdDecoder::with_dictionary_and_max_window(dict, max_window_bytes)) }
         }
     }
 
     impl StreamCodec for DczDecoder {
+        #[inline]
         fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
-            if let Some(e) = self.latched {
-                return Err(e);
-            }
-            let (hdr_in, ready) = match verify_prefix(&self.expected_hdr, &mut self.hdr_pos, input, is_eof) {
-                Ok(v) => v,
-                Err(e) => {
-                    self.latched = Some(e);
-                    return Err(e);
-                }
-            };
-            if !ready {
-                return Ok(CodecProgress { consumed: hdr_in, produced: 0, finished: false });
-            }
-            let p = self.inner.process(&input[hdr_in..], output, is_eof).inspect_err(|&e| self.latched = Some(e))?;
-            Ok(CodecProgress { consumed: hdr_in + p.consumed, produced: p.produced, finished: p.finished })
+            self.inner.process(input, output, is_eof)
         }
-
         #[inline(always)]
         fn is_finished(&self) -> bool {
-            usize::from(self.hdr_pos) == 40 && self.inner.is_finished()
+            self.inner.is_finished()
         }
-
         #[inline]
         fn reset(&mut self) {
-            self.hdr_pos = 0;
-            self.latched = None;
             self.inner.reset();
         }
     }

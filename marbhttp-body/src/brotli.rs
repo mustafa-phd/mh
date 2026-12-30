@@ -16,8 +16,15 @@ pub const DEFAULT_MAX_BROTLI_DICT_BYTES: usize = 16 * 1024 * 1024;
 struct BrotliSharedDictInner {
     bytes: Vec<u8>,
     sha256: [u8; 32],
-    prefix: Vec<u8>,
+    prefix_start: usize,
     hc: BrHashChain,
+}
+
+impl BrotliSharedDictInner {
+    #[inline(always)]
+    fn prefix(&self) -> &[u8] {
+        &self.bytes[self.prefix_start..]
+    }
 }
 
 /// Reusable, pre-indexed raw shared dictionary for [`BrotliDecoder`], [`BrotliEncoder`], and
@@ -25,6 +32,20 @@ struct BrotliSharedDictInner {
 ///
 /// Cloning is O(1) (`Arc`-backed) so one dictionary can be shared across concurrent encoders and
 /// decoders without copying dictionary bytes or re-indexing the match hash table.
+///
+/// ```
+/// # fn main() -> Result<(), marbhttp_body::CodecError> {
+/// use marbhttp_body::{BrotliDecoder, BrotliEncoder, BrotliSharedDictionary, StreamCodec};
+/// let dict = BrotliSharedDictionary::new(b"shared HTTP API response prefix: {\"status\":\"ok\"}")?;
+/// let payload = b"shared HTTP API response prefix: {\"status\":\"ok\",\"id\":42}";
+/// let (mut enc, mut dec) = (BrotliEncoder::new().with_dictionary(dict.clone()), BrotliDecoder::new().with_dictionary(dict));
+/// let (mut wire, mut plain) = ([0u8; 256], [0u8; 256]);
+/// let ep = enc.process(payload, &mut wire, true)?;
+/// let dp = dec.process(&wire[..ep.produced], &mut plain, true)?;
+/// assert_eq!(&plain[..dp.produced], payload);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone, Debug)]
 pub struct BrotliSharedDictionary {
     inner: Arc<BrotliSharedDictInner>,
@@ -42,15 +63,16 @@ impl BrotliSharedDictionary {
         bail_if!(bytes.len() > max_dict_bytes, CE::DecompressedTooLarge);
         let sha256 = crate::digest::Sha256::digest(bytes);
         let prefix_start = bytes.len().saturating_sub(BR_ENC_WIN_SIZE);
-        let prefix = bytes[prefix_start..].to_vec();
+        let owned = bytes.to_vec();
+        let prefix = &owned[prefix_start..];
         let mut hc = BrHashChain::new();
         if prefix.len() >= 4 {
             hc.ensure_tables(true);
             for pos in 0..=prefix.len() - 4 {
-                let _ = hc.insert(&prefix, pos, 1, true);
+                let _ = hc.insert(prefix, pos, 1, true);
             }
         }
-        Ok(Self { inner: Arc::new(BrotliSharedDictInner { bytes: bytes.to_vec(), sha256, prefix, hc }) })
+        Ok(Self { inner: Arc::new(BrotliSharedDictInner { bytes: owned, sha256, prefix_start, hc }) })
     }
 
     /// Returns the raw dictionary bytes.
@@ -621,7 +643,6 @@ impl PrefixTree {
         self.single_sym = None;
 
         let mut has_long = false;
-        let mut sub_max = [0u8; BR_FAST_SIZE];
 
         for (sym, &len) in lengths.iter().enumerate() {
             if len == 0 {
@@ -641,7 +662,7 @@ impl PrefixTree {
             } else {
                 has_long = true;
                 let p = usize::from(rev) & BR_FAST_MASK;
-                sub_max[p] = sub_max[p].max(len - BR_FAST_BITS as u8);
+                self.fast[p] = self.fast[p].max(u32::from(len - BR_FAST_BITS as u8));
             }
         }
 
@@ -657,8 +678,8 @@ impl PrefixTree {
                     continue;
                 }
                 let p = usize::from(rev) & BR_FAST_MASK;
-                if self.fast[p] == 0 {
-                    let sb = sub_max[p];
+                if (self.fast[p] & BR_SUB_FLAG) == 0 {
+                    let sb = self.fast[p] as u8;
                     let sub_size = 1usize << sb;
                     let sub_off = self.sub.len();
                     self.sub.resize(sub_off + sub_size, 0);
@@ -1569,46 +1590,13 @@ impl BrotliDecInner {
     #[inline(always)]
     fn max_back_dist(&self, out_pos: usize) -> usize {
         let frame_avail = self.ring.total_written.saturating_add(out_pos as u64);
-        if let Some(ref d) = self.dict {
-            let dl = d.as_bytes().len() as u64;
-            frame_avail.saturating_add(dl).min((self.window_size as u64).max(dl)) as usize
-        } else {
-            frame_avail.min(self.window_size as u64) as usize
-        }
+        let avail = if let Some(ref d) = self.dict { frame_avail.saturating_add(d.as_bytes().len() as u64) } else { frame_avail };
+        avail.min(self.window_size as u64) as usize
     }
 
     #[inline(always)]
     fn copy_match_out(ring: &RingWindow, dict: &[u8], out_pos: usize, dist: usize, len: usize, output: &mut [u8]) {
-        if dist <= out_pos {
-            let src = out_pos - dist;
-            if dist >= len {
-                output.copy_within(src..src + len, out_pos);
-            } else if dist == 1 {
-                let b = output[src];
-                output[out_pos..out_pos + len].fill(b);
-            } else {
-                output.copy_within(src..out_pos, out_pos);
-                let mut copied = dist;
-                while copied < len {
-                    let chunk = copied.min(len - copied);
-                    output.copy_within(out_pos..out_pos + chunk, out_pos + copied);
-                    copied += chunk;
-                }
-            }
-            return;
-        }
-        let frame_avail = ring.total_written.saturating_add(out_pos as u64);
-        if (dist as u64) <= frame_avail {
-            ring.copy_match_direct(0, out_pos, dist, len, output);
-            return;
-        }
-        let dict_back = dist - (frame_avail as usize);
-        let dict_start = dict.len() - dict_back;
-        let from_dict = len.min(dict_back);
-        output[out_pos..out_pos + from_dict].copy_from_slice(&dict[dict_start..dict_start + from_dict]);
-        if len > from_dict {
-            ring.copy_match_direct(0, out_pos + from_dict, dist, len - from_dict, output);
-        }
+        super::copy_match_with_dict(ring, dict, 0, out_pos, dist, len, output);
     }
 
     #[inline]
@@ -2169,17 +2157,8 @@ fn write_cl_fixed(bw: &mut LsbBitWriter<'_>, len: u8) {
     }
 }
 
-fn write_prefix_code(bw: &mut LsbBitWriter<'_>, lens: &[u8], alphabet_size: usize, tokens: &mut [(u8, u8, u8); 704]) {
-    let mut non_zero = [0usize; 4];
-    let mut nz_count = 0usize;
-    for (sym, &l) in lens[..alphabet_size].iter().enumerate() {
-        if l > 0 {
-            if nz_count < 4 {
-                non_zero[nz_count] = sym;
-            }
-            nz_count += 1;
-        }
-    }
+fn write_prefix_code(bw: &mut LsbBitWriter<'_>, lens: &[u8], alphabet_size: usize, nz_info: (usize, usize, usize), tokens: &mut [(u8, u8, u8)]) {
+    let (nz_count, s0, s1) = nz_info;
     let al_bits = if alphabet_size <= 1 { 0u8 } else { (usize::BITS - (alphabet_size - 1).leading_zeros()) as u8 };
     if nz_count == 0 {
         // Simple prefix code with 1 dummy symbol 0
@@ -2191,21 +2170,21 @@ fn write_prefix_code(bw: &mut LsbBitWriter<'_>, lens: &[u8], alphabet_size: usiz
     if nz_count == 1 {
         bw.put_bits(1, 2);
         bw.put_bits(0, 2);
-        bw.put_bits(non_zero[0] as u32, al_bits);
+        bw.put_bits(s0 as u32, al_bits);
         return;
     }
     if nz_count == 2 {
         bw.put_bits(1, 2);
         bw.put_bits(1, 2);
-        bw.put_bits(non_zero[0] as u32, al_bits);
-        bw.put_bits(non_zero[1] as u32, al_bits);
+        bw.put_bits(s0 as u32, al_bits);
+        bw.put_bits(s1 as u32, al_bits);
         return;
     }
 
     // Complex prefix code (hskip = 0)
     bw.put_bits(0, 2);
     // Find last non-zero symbol
-    let mut trim_len = alphabet_size;
+    let mut trim_len = lens.len().min(alphabet_size);
     while trim_len > 0 && lens[trim_len - 1] == 0 {
         trim_len -= 1;
     }
@@ -2381,37 +2360,190 @@ const _: () = assert!(core::mem::size_of::<BrCmd>() == 20);
 
 #[derive(Clone, Debug)]
 struct BrotliHuffScratch {
-    lit_freqs: [u32; 256],
-    iac_freqs: [u32; 704],
-    dist_freqs: [u32; 64],
-    lit_lens: [u8; 256],
-    iac_lens: [u8; 704],
-    dist_lens: [u8; 64],
-    lit_codes: [u16; 256],
-    iac_codes: [u16; 704],
-    dist_codes: [u16; 64],
-    huff_a: [u32; 704],
-    huff_syms: [u16; 704],
-    rle_tokens: [(u8, u8, u8); 704],
+    lit_freqs: Box<[u32]>,
+    iac_freqs: Box<[u32]>,
+    dist_freqs: Box<[u32]>,
+    lit_lens: Box<[u8]>,
+    iac_lens: Box<[u8]>,
+    dist_lens: Box<[u8]>,
+    lit_codes: Box<[u16]>,
+    iac_codes: Box<[u16]>,
+    dist_codes: Box<[u16]>,
+    huff_a: Box<[u32]>,
+    huff_syms: Box<[u16]>,
+    rle_tokens: Box<[(u8, u8, u8)]>,
 }
 
 impl BrotliHuffScratch {
     fn new() -> Self {
         Self {
-            lit_freqs: [0; 256],
-            iac_freqs: [0; 704],
-            dist_freqs: [0; 64],
-            lit_lens: [0; 256],
-            iac_lens: [0; 704],
-            dist_lens: [0; 64],
-            lit_codes: [0; 256],
-            iac_codes: [0; 704],
-            dist_codes: [0; 64],
-            huff_a: [0; 704],
-            huff_syms: [0; 704],
-            rle_tokens: [(0, 0, 0); 704],
+            lit_freqs: alloc::vec![0u32; 256].into_boxed_slice(),
+            iac_freqs: alloc::vec![0u32; 704].into_boxed_slice(),
+            dist_freqs: alloc::vec![0u32; 64].into_boxed_slice(),
+            lit_lens: alloc::vec![0u8; 256].into_boxed_slice(),
+            iac_lens: alloc::vec![0u8; 704].into_boxed_slice(),
+            dist_lens: alloc::vec![0u8; 64].into_boxed_slice(),
+            lit_codes: alloc::vec![0u16; 256].into_boxed_slice(),
+            iac_codes: alloc::vec![0u16; 704].into_boxed_slice(),
+            dist_codes: alloc::vec![0u16; 64].into_boxed_slice(),
+            huff_a: alloc::vec![0u32; 704].into_boxed_slice(),
+            huff_syms: alloc::vec![0u16; 704].into_boxed_slice(),
+            rle_tokens: alloc::vec![(0u8, 0u8, 0u8); 704].into_boxed_slice(),
         }
     }
+}
+
+#[inline]
+fn count_nz_freqs(freqs: &[u32]) -> (usize, usize, usize) {
+    let (mut nz, mut s0, mut s1) = (0usize, 0usize, 0usize);
+    for (sym, &f) in freqs.iter().enumerate() {
+        if f > 0 {
+            if nz == 0 {
+                s0 = sym;
+            } else if nz == 1 {
+                s1 = sym;
+            }
+            nz += 1;
+        }
+    }
+    (nz, s0, s1)
+}
+
+#[inline]
+fn build_huff_for_alphabet(freqs: &[u32], lens: &mut [u8], codes: &mut [u16], huff_a: &mut [u32], huff_syms: &mut [u16]) -> (usize, usize, usize) {
+    let info @ (nz, s0, s1) = count_nz_freqs(freqs);
+    if nz <= 1 {
+        return info;
+    }
+    if nz == 2 {
+        lens[s0] = 1;
+        lens[s1] = 1;
+        codes[s0] = 0;
+        codes[s1] = 1;
+        return info;
+    }
+    build_huff_lengths_with_scratch(freqs, 15, lens, huff_a, huff_syms);
+    build_canonical_codes(lens, codes);
+    info
+}
+
+struct BrMetaOut<'a> {
+    buf: &'a mut Vec<u8>,
+    bit_buf: &'a mut u64,
+    bit_len: &'a mut u8,
+    header_emitted: bool,
+    is_last: bool,
+}
+
+fn emit_compressed_meta_from_cmds(win: &[u8], raw_len: usize, cmds: &[BrCmd], scratch: &mut BrotliHuffScratch, out: BrMetaOut<'_>) -> bool {
+    scratch.lit_freqs.fill(0);
+    scratch.iac_freqs.fill(0);
+    scratch.dist_freqs.fill(0);
+    let (mut max_iac, mut max_dist, mut has_lits) = (0usize, 0usize, false);
+    for cmd in cmds {
+        let iac = usize::from(cmd.iac);
+        scratch.iac_freqs[iac] += 1;
+        if iac > max_iac {
+            max_iac = iac;
+        }
+        if cmd.dcode != 0 {
+            let dc = usize::from(cmd.dcode);
+            scratch.dist_freqs[dc] += 1;
+            if dc > max_dist {
+                max_dist = dc;
+            }
+        }
+        if cmd.ins_len > 0 {
+            has_lits = true;
+            let s = cmd.lit_start as usize;
+            for &b in &win[s..s + cmd.ins_len as usize] {
+                scratch.lit_freqs[usize::from(b)] += 1;
+            }
+        }
+    }
+
+    let lit_info = if has_lits { build_huff_for_alphabet(&scratch.lit_freqs, &mut scratch.lit_lens, &mut scratch.lit_codes, &mut scratch.huff_a, &mut scratch.huff_syms) } else { (0, 0, 0) };
+    let iac_bound = max_iac + 1;
+    let iac_info = build_huff_for_alphabet(&scratch.iac_freqs[..iac_bound], &mut scratch.iac_lens[..iac_bound], &mut scratch.iac_codes[..iac_bound], &mut scratch.huff_a, &mut scratch.huff_syms);
+    let dist_info = if max_dist > 0 {
+        let db = max_dist + 1;
+        build_huff_for_alphabet(&scratch.dist_freqs[..db], &mut scratch.dist_lens[..db], &mut scratch.dist_codes[..db], &mut scratch.huff_a, &mut scratch.huff_syms)
+    } else {
+        (0, 0, 0)
+    };
+
+    // Encode directly into `out.buf`, truncating back to `out_start` if compressed size >= raw_len.
+    let out_start = out.buf.len();
+    out.buf.reserve(raw_len + 64);
+    let mut bw = LsbBitWriter::from_parts(out.buf, *out.bit_buf, *out.bit_len);
+    if !out.header_emitted {
+        bw.put_bits_fast(0, 1); // WBITS = 16
+    }
+
+    let mlen = raw_len - 1;
+    let mnibbles_code = if mlen < (1 << 16) {
+        0u32
+    } else if mlen < (1 << 20) {
+        1u32
+    } else {
+        2u32
+    };
+    let mlen_bits = ((mnibbles_code + 4) * 4) as u8;
+    bw.put_bits_fast(u32::from(out.is_last), 1);
+    if out.is_last {
+        bw.put_bits_fast(0, 1); // ISLASTEMPTY = 0
+    }
+    bw.put_bits_fast(mnibbles_code, 2);
+    bw.put_bits_fast(mlen as u32, mlen_bits);
+    if !out.is_last {
+        bw.put_bits_fast(0, 1); // ISUNCOMPRESSED = 0
+    }
+    // NBLTYPESL = 1, NBLTYPESI = 1, NBLTYPESD = 1
+    bw.put_bits_fast(0, 3);
+    // NPOSTFIX = 0 (2 bits), NDIRECT = 0 (4 bits), Context mode 0 = LSB6 (2 bits)
+    bw.put_bits_fast(0, 8);
+    // NTREESL = 1 (1 bit), NTREESD = 1 (1 bit)
+    bw.put_bits_fast(0, 2);
+
+    write_prefix_code(&mut bw, &scratch.lit_lens, 256, lit_info, &mut scratch.rle_tokens);
+    write_prefix_code(&mut bw, &scratch.iac_lens[..iac_bound], 704, iac_info, &mut scratch.rle_tokens);
+    write_prefix_code(&mut bw, &scratch.dist_lens[..=max_dist], 64, dist_info, &mut scratch.rle_tokens);
+
+    let (lit_nz, iac_nz, dist_nz) = (lit_info.0, iac_info.0, dist_info.0);
+    for cmd in cmds {
+        if iac_nz > 1 {
+            let s = usize::from(cmd.iac);
+            bw.put_bits_fast(u32::from(scratch.iac_codes[s]), scratch.iac_lens[s]);
+        }
+        bw.put_bits_fast(u32::from(cmd.ins_ex), cmd.ins_nb);
+        bw.put_bits_fast(u32::from(cmd.copy_ex), cmd.copy_nb);
+        if lit_nz > 1 && cmd.ins_len > 0 {
+            let lit_start = cmd.lit_start as usize;
+            let lit_end = lit_start + cmd.ins_len as usize;
+            for &b in &win[lit_start..lit_end] {
+                let s = usize::from(b);
+                bw.put_bits_fast(u32::from(scratch.lit_codes[s]), scratch.lit_lens[s]);
+            }
+        }
+        if cmd.dcode != 0 {
+            if dist_nz > 1 {
+                let s = usize::from(cmd.dcode);
+                bw.put_bits_fast(u32::from(scratch.dist_codes[s]), scratch.dist_lens[s]);
+            }
+            bw.put_bits_fast(u32::from(cmd.dist_ex), cmd.dist_nb);
+        }
+    }
+    if out.is_last {
+        bw.align_zero();
+    }
+    let (next_bit_buf, next_bit_len) = bw.into_parts_flushed();
+    if out.buf.len() - out_start >= raw_len {
+        out.buf.truncate(out_start);
+        return false;
+    }
+    *out.bit_buf = next_bit_buf;
+    *out.bit_len = next_bit_len;
+    true
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2560,7 +2692,8 @@ impl BrotliEncInner {
                 && let Some(d) = dict_inner
                 && pos + dict_slid < BR_ENC_WIN_SIZE
             {
-                best = d.hc.probe_dict(&d.prefix, win, pos, d.prefix.len() + pos + dict_slid, max_chain, best);
+                let prefix = d.prefix();
+                best = d.hc.probe_dict(prefix, win, pos, prefix.len() + pos + dict_slid, max_chain, best);
             }
             let (best_len, best_dist) = best;
 
@@ -2599,104 +2732,13 @@ impl BrotliEncInner {
         }
 
         let scratch = ensure_boxed(&mut self.huff_scratch, BrotliHuffScratch::new);
-        scratch.lit_freqs.fill(0);
-        scratch.iac_freqs.fill(0);
-        scratch.dist_freqs.fill(0);
-        for cmd in &self.cmds {
-            scratch.iac_freqs[usize::from(cmd.iac)] += 1;
-            if cmd.dcode != 0 {
-                scratch.dist_freqs[usize::from(cmd.dcode)] += 1;
-            }
-            if cmd.ins_len > 0 {
-                let s = cmd.lit_start as usize;
-                for &b in &win[s..s + cmd.ins_len as usize] {
-                    scratch.lit_freqs[usize::from(b)] += 1;
-                }
-            }
-        }
-
-        build_huff_lengths_with_scratch(&scratch.lit_freqs, 15, &mut scratch.lit_lens, &mut scratch.huff_a, &mut scratch.huff_syms);
-        build_huff_lengths_with_scratch(&scratch.iac_freqs, 15, &mut scratch.iac_lens, &mut scratch.huff_a, &mut scratch.huff_syms);
-        build_huff_lengths_with_scratch(&scratch.dist_freqs, 15, &mut scratch.dist_lens, &mut scratch.huff_a, &mut scratch.huff_syms);
-        build_canonical_codes(&scratch.lit_lens, &mut scratch.lit_codes);
-        build_canonical_codes(&scratch.iac_lens, &mut scratch.iac_codes);
-        build_canonical_codes(&scratch.dist_lens, &mut scratch.dist_codes);
-
-        let lit_nz = scratch.lit_lens.iter().filter(|&&l| l > 0).count();
-        let iac_nz = scratch.iac_lens.iter().filter(|&&l| l > 0).count();
-        let dist_nz = scratch.dist_lens.iter().filter(|&&l| l > 0).count();
-
-        // Encode directly into `self.out_buf`, truncating back to `out_start` if compressed size >= raw_len.
-        let out_start = self.out_buf.len();
-        let mut bw = LsbBitWriter::from_parts(&mut self.out_buf, self.bit_buf, self.bit_len);
-        if !self.header_emitted {
-            bw.put_bits(0, 1); // WBITS = 16
-        }
-
-        let mlen = raw_len - 1;
-        let mnibbles_code = if mlen < (1 << 16) {
-            0u32
-        } else if mlen < (1 << 20) {
-            1u32
+        let meta_out = BrMetaOut { buf: &mut self.out_buf, bit_buf: &mut self.bit_buf, bit_len: &mut self.bit_len, header_emitted: self.header_emitted, is_last };
+        if emit_compressed_meta_from_cmds(win, raw_len, &self.cmds, scratch, meta_out) {
+            self.header_emitted = true;
+            true
         } else {
-            2u32
-        };
-        let mlen_bits = ((mnibbles_code + 4) * 4) as u8;
-        bw.put_bits(u32::from(is_last), 1);
-        if is_last {
-            bw.put_bits(0, 1); // ISLASTEMPTY = 0
+            false
         }
-        bw.put_bits(mnibbles_code, 2);
-        bw.put_bits(mlen as u32, mlen_bits);
-        if !is_last {
-            bw.put_bits(0, 1); // ISUNCOMPRESSED = 0
-        }
-        // NBLTYPESL = 1, NBLTYPESI = 1, NBLTYPESD = 1
-        bw.put_bits(0, 3);
-        // NPOSTFIX = 0 (2 bits), NDIRECT = 0 (4 bits), Context mode 0 = LSB6 (2 bits)
-        bw.put_bits(0, 8);
-        // NTREESL = 1 (1 bit), NTREESD = 1 (1 bit)
-        bw.put_bits(0, 2);
-
-        write_prefix_code(&mut bw, &scratch.lit_lens, 256, &mut scratch.rle_tokens);
-        write_prefix_code(&mut bw, &scratch.iac_lens, 704, &mut scratch.rle_tokens);
-        write_prefix_code(&mut bw, &scratch.dist_lens, 64, &mut scratch.rle_tokens);
-
-        for cmd in &self.cmds {
-            if iac_nz > 1 {
-                let s = usize::from(cmd.iac);
-                bw.put_bits(u32::from(scratch.iac_codes[s]), scratch.iac_lens[s]);
-            }
-            bw.put_bits(u32::from(cmd.ins_ex), cmd.ins_nb);
-            bw.put_bits(u32::from(cmd.copy_ex), cmd.copy_nb);
-            if lit_nz > 1 && cmd.ins_len > 0 {
-                let lit_start = cmd.lit_start as usize;
-                let lit_end = lit_start + cmd.ins_len as usize;
-                for &b in &win[lit_start..lit_end] {
-                    let s = usize::from(b);
-                    bw.put_bits(u32::from(scratch.lit_codes[s]), scratch.lit_lens[s]);
-                }
-            }
-            if cmd.dcode != 0 {
-                if dist_nz > 1 {
-                    let s = usize::from(cmd.dcode);
-                    bw.put_bits(u32::from(scratch.dist_codes[s]), scratch.dist_lens[s]);
-                }
-                bw.put_bits(u32::from(cmd.dist_ex), cmd.dist_nb);
-            }
-        }
-        if is_last {
-            bw.align_zero();
-        }
-        let (next_bit_buf, next_bit_len) = bw.into_parts_flushed();
-        if self.out_buf.len() - out_start >= raw_len {
-            self.out_buf.truncate(out_start);
-            return false;
-        }
-        self.header_emitted = true;
-        self.bit_buf = next_bit_buf;
-        self.bit_len = next_bit_len;
-        true
     }
 
     fn flush_block(&mut self, level: CompressionLevel, is_last: bool) {
@@ -2815,6 +2857,73 @@ impl BrotliEncoder {
             output[3 + input.len()] = 0x03;
             self.state = BrEncState::Done;
             return Some(CodecProgress { consumed: input.len(), produced: input.len() + 4, finished: true });
+        }
+        if !has_dict && self.inner.is_none() && input.len() <= 16_384 && output.len() >= input.len() + 4 {
+            // Compact 2 KiB stack hash table avoids allocating 256 KiB BrHashChain + 64 KiB window on fresh oneshot calls.
+            let mut htab = [0u16; 1024];
+            let mut cmds = Vec::new();
+            let (mut pos, mut anchor, mut misses, mut matched_bytes) = (0usize, 0usize, 0usize, 0usize);
+            let end = input.len();
+            while pos + 4 <= end {
+                let v = u32::from_le_bytes([input[pos], input[pos + 1], input[pos + 2], input[pos + 3]]);
+                let h = (v.wrapping_mul(0x1e35_a7bd) >> 22) as usize;
+                let prev_slot = htab[h];
+                htab[h] = (pos + 1) as u16;
+                let mut best = (0usize, 0usize);
+                if prev_slot != 0 {
+                    let cp = usize::from(prev_slot - 1);
+                    let dist = pos - cp;
+                    if dist > 0 && input[cp] == input[pos] && input[cp + 1] == input[pos + 1] && input[cp + 2] == input[pos + 2] && input[cp + 3] == input[pos + 3] {
+                        best = (super::match_len_u64(input, cp, pos, 4, end - pos), dist);
+                    }
+                }
+                if best.0 >= 4 {
+                    misses = 0;
+                    matched_bytes += best.0;
+                    let ins_len = pos - anchor;
+                    let (ins_c, ins_ex, ins_nb) = find_insert_code(ins_len);
+                    let (copy_c, copy_ex, copy_nb) = find_copy_code(best.0);
+                    let iac = combine_iac(ins_c, copy_c);
+                    let (dcode, dist_ex, dist_nb) = encode_br_distance(best.1);
+                    cmds.push(BrCmd { lit_start: anchor as u32, ins_len: ins_len as u32, iac, ins_ex: ins_ex as u16, copy_ex: copy_ex as u16, dist_ex, dcode, ins_nb, copy_nb, dist_nb });
+                    if pos + 2 + 4 <= end {
+                        let v1 = u32::from_le_bytes([input[pos + 1], input[pos + 2], input[pos + 3], input[pos + 4]]);
+                        htab[(v1.wrapping_mul(0x1e35_a7bd) >> 22) as usize] = (pos + 2) as u16;
+                    }
+                    pos += best.0;
+                    anchor = pos;
+                } else {
+                    misses += 1;
+                    pos += 1 + (misses >> 5).min(15);
+                }
+            }
+            if !cmds.is_empty() && (matched_bytes > cmds.len() * 2 + 8 || end < 256) {
+                if anchor < end {
+                    let ins_len = end - anchor;
+                    let (ins_c, ins_ex, ins_nb) = find_insert_code(ins_len);
+                    let iac = combine_iac(ins_c, 0);
+                    cmds.push(BrCmd { lit_start: anchor as u32, ins_len: ins_len as u32, iac, ins_ex: ins_ex as u16, copy_ex: 0, dist_ex: 0, dcode: 0, ins_nb, copy_nb: 0, dist_nb: 0 });
+                }
+                let mut scratch = BrotliHuffScratch::new();
+                let mut comp = Vec::new();
+                let (mut bit_buf, mut bit_len) = (0u64, 0u8);
+                let meta_out = BrMetaOut { buf: &mut comp, bit_buf: &mut bit_buf, bit_len: &mut bit_len, header_emitted: false, is_last: true };
+                if emit_compressed_meta_from_cmds(input, end, &cmds, &mut scratch, meta_out) && comp.len() <= output.len() {
+                    output[..comp.len()].copy_from_slice(&comp);
+                    self.state = BrEncState::Done;
+                    return Some(CodecProgress { consumed: end, produced: comp.len(), finished: true });
+                }
+            }
+            // Incompressible or didn't shrink: emit uncompressed meta-block directly into output (0 heap allocations if no matches).
+            let mlen = (end - 1) as u32;
+            let hdr = (mlen << 4) | (1u32 << 20);
+            output[0] = hdr as u8;
+            output[1] = (hdr >> 8) as u8;
+            output[2] = (hdr >> 16) as u8;
+            output[3..3 + end].copy_from_slice(input);
+            output[3 + end] = 0x03;
+            self.state = BrEncState::Done;
+            return Some(CodecProgress { consumed: end, produced: end + 4, finished: true });
         }
         None
     }

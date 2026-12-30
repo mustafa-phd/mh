@@ -23,25 +23,8 @@ use core::fmt;
 use marbhttp_body::body::{Body, BodyFrame, NextFrame};
 use marbhttp_body::digest::{BodyDigestHasher, DigestAlgorithm, DigestAlgorithms};
 use marbhttp_body::SizeHint;
+use marbhttp_header_secure::base64;
 use marbhttp_header_secure::digest::{ContentDigest, DigestEntry, ReprDigest};
-
-const B64_DEC_LUT: [u8; 256] = {
-    let mut t = [0xFFu8; 256];
-    let mut i = 0u8;
-    while i < 26 {
-        t[(b'A' + i) as usize] = i;
-        t[(b'a' + i) as usize] = i + 26;
-        i += 1;
-    }
-    let mut d = 0u8;
-    while d < 10 {
-        t[(b'0' + d) as usize] = d + 52;
-        d += 1;
-    }
-    t[b'+' as usize] = 62;
-    t[b'/' as usize] = 63;
-    t
-};
 
 /// Errors returned when parsing expected RFC 9530 digests or verifying a streamed body.
 #[non_exhaustive]
@@ -90,75 +73,25 @@ fn decode_fixed_digest<const N: usize>(b64: &[u8]) -> Result<[u8; N], DigestVeri
     if b64.is_empty() {
         return Err(DigestVerifyError::InvalidDigestLength);
     }
-    if (b64.len() & 3) != 0 {
+    let Some(pad) = base64::pad_len(b64) else {
         return Err(DigestVerifyError::InvalidBase64);
-    }
-    let len = b64.len();
-    let pad = if b64[len - 1] == b'=' { 1 + usize::from(b64[len - 2] == b'=') } else { 0 };
-    let decoded_len = (len >> 2) * 3 - pad;
+    };
+    let decoded_len = (b64.len() / 4) * 3 - pad;
     if decoded_len != N {
-        // Still validate characters before reporting InvalidDigestLength vs InvalidBase64?
-        // Note: existing decode_standard_ct returned None when decoded_len > N, then checked pad_len(b64).is_none()
-        // which only checks length % 4 == 0 and valid trailing '=' count, reporting InvalidDigestLength.
-        // For decoded_len < N, it validated chars first and returned InvalidBase64 on bad char, else InvalidDigestLength.
-        if decoded_len > N {
-            return Err(DigestVerifyError::InvalidDigestLength);
-        }
-        let body = &b64[..len - pad];
-        let mut bad = 0u8;
-        for &c in body {
-            bad |= B64_DEC_LUT[usize::from(c)] >> 7;
-        }
-        if bad != 0 {
-            return Err(DigestVerifyError::InvalidBase64);
-        }
-        if pad == 1 && (B64_DEC_LUT[usize::from(b64[len - 2])] & 0x03) != 0 {
-            return Err(DigestVerifyError::InvalidBase64);
-        }
-        if pad == 2 && (B64_DEC_LUT[usize::from(b64[len - 3])] & 0x0F) != 0 {
+        if !base64::is_valid_standard(b64, false) {
             return Err(DigestVerifyError::InvalidBase64);
         }
         return Err(DigestVerifyError::InvalidDigestLength);
     }
-
     let mut out = [0u8; N];
-    let full_quads = (len >> 2) - usize::from(pad > 0);
-    let mut bad = 0u8;
-    let mut si = 0usize;
-    let mut di = 0usize;
-    for _ in 0..full_quads {
-        let v0 = B64_DEC_LUT[usize::from(b64[si])];
-        let v1 = B64_DEC_LUT[usize::from(b64[si + 1])];
-        let v2 = B64_DEC_LUT[usize::from(b64[si + 2])];
-        let v3 = B64_DEC_LUT[usize::from(b64[si + 3])];
-        bad |= (v0 | v1 | v2 | v3) >> 7;
-        out[di] = (v0 << 2) | (v1 >> 4);
-        out[di + 1] = (v1 << 4) | (v2 >> 2);
-        out[di + 2] = (v2 << 6) | v3;
-        si += 4;
-        di += 3;
-    }
-    if pad == 1 {
-        let v0 = B64_DEC_LUT[usize::from(b64[si])];
-        let v1 = B64_DEC_LUT[usize::from(b64[si + 1])];
-        let v2 = B64_DEC_LUT[usize::from(b64[si + 2])];
-        bad |= (v0 | v1 | v2) >> 7;
-        if (v2 & 0x03) != 0 {
-            return Err(DigestVerifyError::InvalidBase64);
-        }
-        out[di] = (v0 << 2) | (v1 >> 4);
-        out[di + 1] = (v1 << 4) | (v2 >> 2);
-    } else if pad == 2 {
-        let v0 = B64_DEC_LUT[usize::from(b64[si])];
-        let v1 = B64_DEC_LUT[usize::from(b64[si + 1])];
-        bad |= (v0 | v1) >> 7;
-        if (v1 & 0x0F) != 0 {
-            return Err(DigestVerifyError::InvalidBase64);
-        }
-        out[di] = (v0 << 2) | (v1 >> 4);
-    }
+    let Some((out_len, bad)) = base64::decode_standard_ct(b64, &mut out) else {
+        return Err(DigestVerifyError::InvalidBase64);
+    };
     if bad != 0 {
         return Err(DigestVerifyError::InvalidBase64);
+    }
+    if out_len != N {
+        return Err(DigestVerifyError::InvalidDigestLength);
     }
     Ok(out)
 }
@@ -449,7 +382,16 @@ impl<R: std::io::Read> std::io::Read for VerifyDigestReader<R> {
         if buf.is_empty() {
             return Ok(0);
         }
-        let n = self.inner.read(buf)?;
+        let n = match self.inner.read(buf) {
+            Ok(n) => n,
+            Err(e) => {
+                if !matches!(e.kind(), std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock) {
+                    self.verifier = None;
+                    self.latched_err = Some(DigestVerifyError::StreamAborted);
+                }
+                return Err(e);
+            }
+        };
         if n > 0 {
             if let Some(ref mut v) = self.verifier {
                 v.update(&buf[..n]);

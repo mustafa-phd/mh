@@ -749,6 +749,9 @@ where
                 let direct = self.decoder.direct_read_remaining_u64();
                 let cap = if CHECK { direct.min(remaining) } else { direct };
                 if cap >= direct_threshold {
+                    if cap >= 4096 {
+                        dst.reserve(cap.min(256 * 1024) as usize);
+                    }
                     let got = self.read_direct_into::<CHECK>(dst, cap, &mut remaining)?;
                     if (got as u64) < cap {
                         return self.finish_eof_io().map_err(LimitedError::Inner);

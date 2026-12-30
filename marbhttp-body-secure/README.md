@@ -4,10 +4,10 @@ Secure HTTP/1.1 body decoder and encoder. Zero external runtime
 dependencies (depends only on `marbhttp-body` and `marbhttp-header-secure`),
 MSRV 1.89, `#![forbid(unsafe_code)]`, and `#![no_std]` compatible (Cargo
 features: `default = ["std"]`, `alloc`, `std`; alloc-free core when both
-`std` and `alloc` features are off; `alloc` enables `BoxBody`, `LocalBoxBody`,
-`SyncBoxBody`, `Collect`, `CollectedBody`, `collect_secure_body_bounded`,
+`std` and `alloc` features are off (including `RangeBody` / `RangeChunk`); `alloc` enables `BoxBody`, `LocalBoxBody`,
+`SyncBoxBody`, `ReplayBody`, `Collect`, `CollectedBody`, `collect_secure_body_bounded`,
 `collect_multipart_bounded_with_rules`, `MultipartConstraints`, `MultipartBodyBuilder`,
-`MultipartBody`, `BoundedVecSink`, `SecureSseEventDecoder`, `collect_form_bounded`,
+`MultipartBody`, `BoundedVecSink`, `SecureSseEventDecoder`, `SecureBodySse`, `SecureSseBody`, `SseBodyItem`, `collect_form_bounded`,
 and `SecureDecompressionConfig::decoder_for_encoding`/`body_for_encoding`;
 `std` enables `SecureBodyReader`, `SecureBodyWriter`, `CompactSecureBodyWriter`,
 `BodyStreamReader`, `ReadBody`, `Channel`, `Sender`, `StdMonotonicClock`,

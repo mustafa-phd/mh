@@ -1554,3 +1554,31 @@ fn multipart_field_rules_seeded_o1_table_and_semantic_eq() {
     let parts = drive_multipart_with_rules(b"o1-esc", &wire_esc, MultipartConfig::new(), &r2).unwrap();
     assert_eq!((parts.len(), parts[0].1.as_slice()), (1, b"1234".as_slice()));
 }
+
+#[cfg(feature = "alloc")]
+#[test]
+fn multipart_body_latches_error_and_reports_not_end_stream() {
+    use marbhttp_body::{Body, BodyFrame, IterBody, MultipartBodyBuilder, MultipartBodyError};
+
+    // A byterange stream that claims 5 bytes (0..=4) but yields only 2 bytes triggers MultipartError::InvalidRange during streaming
+    let short_stream = IterBody::new([Ok::<_, ()>(BodyFrame::<Vec<u8>, ()>::Data(b"ab".to_vec()))].into_iter());
+    let mut body = MultipartBodyBuilder::<(), ()>::byteranges(b"latch-bnd").unwrap().byterange_stream(b"text/plain", 0, 4, 10, short_stream).unwrap().build().unwrap();
+    // Drain header frame + 2-byte data frame, then hit error on EOF of short stream
+    let mut err1 = None;
+    for _ in 0..8 {
+        match body.next_frame() {
+            Ok(Some(_)) => continue,
+            Ok(None) => panic!("expected MultipartError::InvalidRange, got Ok(None)"),
+            Err(e) => {
+                err1 = Some(e);
+                break;
+            }
+        }
+    }
+    assert!(matches!(err1, Some(MultipartBodyError::Multipart(MultipartError::InvalidRange))));
+    assert!(!body.is_end_stream());
+    // Subsequent polls must return the latched error rather than Ok(None)
+    let err2 = body.next_frame().unwrap_err();
+    assert!(matches!(err2, MultipartBodyError::Multipart(MultipartError::InvalidRange)));
+    assert!(!body.is_end_stream());
+}

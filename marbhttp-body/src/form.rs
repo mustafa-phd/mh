@@ -146,11 +146,37 @@ fn decode_esc_byte(raw: &[u8], i: &mut usize, strict: bool) -> Result<u8, FE> {
     *i += 1;
     Ok(b'%')
 }
+#[cold]
 #[inline(never)]
-fn form_decode_into_dyn(raw: &[u8], out: &mut dyn ByteSink, strict_percent: bool) -> Result<usize, FE> {
+fn form_decode_into_fallback(raw: &[u8], mut i: usize, out: &mut dyn ByteSink, strict_percent: bool) -> Result<usize, FE> {
+    if out.is_unbounded() {
+        out.reserve(raw.len());
+    }
+    write_atomic(out, |s| {
+        if i > 0 {
+            s.try_extend_from_slice(&raw[..i])?;
+        }
+        while i < raw.len() {
+            if raw[i] == b'+' || raw[i] == b'%' {
+                let b = decode_esc_byte(raw, &mut i, strict_percent)?;
+                s.try_push(b)?;
+            } else {
+                let start = i;
+                i = next_form_run(raw, i);
+                s.try_extend_from_slice(&raw[start..i])?;
+            }
+        }
+        Ok(())
+    })
+}
+#[doc = "Decodes one `application/x-www-form-urlencoded` field component (`+` -> `0x20`, `%XX` via O(1) LUT) into `out`, returning bytes written."]
+#[inline]
+pub fn form_decode_into<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S, strict_percent: bool) -> Result<usize, FE> {
     let mut i = find_form_esc(raw);
     if i == raw.len() {
-        out.try_extend_from_slice(raw)?;
+        if !raw.is_empty() {
+            out.try_extend_from_slice(raw)?;
+        }
         return Ok(raw.len());
     }
     let base = out.len();
@@ -186,28 +212,29 @@ fn form_decode_into_dyn(raw: &[u8], out: &mut dyn ByteSink, strict_percent: bool
     }
     if out.is_unbounded() {
         out.reserve(raw.len());
-    }
-    write_atomic(out, |s| {
         if i > 0 {
-            s.try_extend_from_slice(&raw[..i])?;
+            out.try_extend_from_slice(&raw[..i])?;
         }
         while i < raw.len() {
             if raw[i] == b'+' || raw[i] == b'%' {
-                let b = decode_esc_byte(raw, &mut i, strict_percent)?;
-                s.try_push(b)?;
+                match decode_esc_byte(raw, &mut i, strict_percent) {
+                    Ok(b) => {
+                        out.try_push(b)?;
+                    }
+                    Err(e) => {
+                        out.truncate(base);
+                        return Err(e);
+                    }
+                }
             } else {
                 let start = i;
                 i = next_form_run(raw, i);
-                s.try_extend_from_slice(&raw[start..i])?;
+                out.try_extend_from_slice(&raw[start..i])?;
             }
         }
-        Ok(())
-    })
-}
-#[doc = "Decodes one `application/x-www-form-urlencoded` field component (`+` -> `0x20`, `%XX` via O(1) LUT) into `out`, returning bytes written."]
-#[inline(always)]
-pub fn form_decode_into<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S, strict_percent: bool) -> Result<usize, FE> {
-    form_decode_into_dyn(raw, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out), strict_percent)
+        return Ok(out.len() - base);
+    }
+    form_decode_into_fallback(raw, i, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out), strict_percent)
 }
 #[doc = "Decodes one `application/x-www-form-urlencoded` field component into `buf`, returning the decoded subslice."]
 #[inline]

@@ -1492,37 +1492,7 @@ impl ZstdInner {
 
     #[inline(always)]
     fn copy_match_fast(ring: &RingWindow, dict_content: &[u8], frame_out_start: usize, op: usize, offset: usize, len: usize, output: &mut [u8]) {
-        let in_out = op - frame_out_start;
-        if offset <= in_out {
-            let src = op - offset;
-            if offset >= len {
-                output.copy_within(src..src + len, op);
-            } else if offset == 1 {
-                let b = output[src];
-                output[op..op + len].fill(b);
-            } else {
-                output.copy_within(src..op, op);
-                let mut copied = offset;
-                while copied < len {
-                    let chunk = copied.min(len - copied);
-                    output.copy_within(op..op + chunk, op + copied);
-                    copied += chunk;
-                }
-            }
-            return;
-        }
-        let frame_avail = ring.total_written.saturating_add(in_out as u64);
-        if (offset as u64) <= frame_avail {
-            ring.copy_match_direct(frame_out_start, op, offset, len, output);
-            return;
-        }
-        let dict_back = offset - (frame_avail as usize);
-        let dict_start = dict_content.len() - dict_back;
-        let from_dict = len.min(dict_back);
-        output[op..op + from_dict].copy_from_slice(&dict_content[dict_start..dict_start + from_dict]);
-        if len > from_dict {
-            ring.copy_match_direct(frame_out_start, op + from_dict, offset, len - from_dict, output);
-        }
+        super::copy_match_with_dict(ring, dict_content, frame_out_start, op, offset, len, output);
     }
 
     fn step_compressed_exec_from(&mut self, block_buf: &[u8], output: &mut [u8], out_pos: &mut usize, frame_out_start: usize) -> Result<bool, CE> {
@@ -2727,36 +2697,47 @@ impl ZstdEncInner {
             self.literals.extend_from_slice(&win[anchor..end]);
         }
 
+        Self::emit_compressed_block(&self.literals, &self.seqs, &mut self.comp_tmp);
+
+        if self.comp_tmp.len() >= raw_len {
+            self.rep_offsets = saved_rep;
+            return false;
+        }
+        self.rep_offsets = rep;
+        true
+    }
+
+    fn emit_compressed_block(literals: &[u8], seqs: &[ZstdSeq], out: &mut Vec<u8>) {
         // 1. Literals section (RLE if all identical and >= 4 bytes, else Raw)
-        if self.literals.len() >= 4
-            && let Some(b) = Self::is_all_same(&self.literals)
+        if literals.len() >= 4
+            && let Some(b) = Self::is_all_same(literals)
         {
-            Self::push_literals_header(&mut self.comp_tmp, 1, self.literals.len());
-            self.comp_tmp.push(b);
+            Self::push_literals_header(out, 1, literals.len());
+            out.push(b);
         } else {
-            Self::push_literals_header(&mut self.comp_tmp, 0, self.literals.len());
-            self.comp_tmp.extend_from_slice(&self.literals);
+            Self::push_literals_header(out, 0, literals.len());
+            out.extend_from_slice(literals);
         }
 
         // 2. Sequences section header
-        let n_seq = self.seqs.len();
+        let n_seq = seqs.len();
         if n_seq < 128 {
-            self.comp_tmp.push(n_seq as u8);
+            out.push(n_seq as u8);
         } else if n_seq < 0x7F00 {
-            self.comp_tmp.push(((n_seq >> 8) + 128) as u8);
-            self.comp_tmp.push((n_seq & 0xFF) as u8);
+            out.push(((n_seq >> 8) + 128) as u8);
+            out.push((n_seq & 0xFF) as u8);
         } else {
             let adj = n_seq - 0x7F00;
-            self.comp_tmp.push(255);
-            self.comp_tmp.push((adj & 0xFF) as u8);
-            self.comp_tmp.push((adj >> 8) as u8);
+            out.push(255);
+            out.push((adj & 0xFF) as u8);
+            out.push((adj >> 8) as u8);
         }
         // Symbol_Compression_Modes: Predefined for LL (0), OF (0), ML (0).
-        self.comp_tmp.push(0x00);
+        out.push(0x00);
 
         // 3. Sequences bitstream (written forward in reverse sequence order for RevBitReader)
-        let mut bw = LsbBitWriter::new(&mut self.comp_tmp);
-        let last = self.seqs[n_seq - 1];
+        let mut bw = LsbBitWriter::new(out);
+        let last = seqs[n_seq - 1];
         let (ll_c, ll_ex, ll_nb) = encode_ll(last.ll as usize);
         let (ml_c, ml_ex, ml_nb) = encode_ml(last.ml as usize);
         let (of_c, of_ex, of_nb) = encode_of(last.offset_val);
@@ -2770,7 +2751,7 @@ impl ZstdEncInner {
         let mut idx = n_seq - 1;
         while idx > 0 {
             idx -= 1;
-            let seq = self.seqs[idx];
+            let seq = seqs[idx];
             let (ll_c, ll_ex, ll_nb) = encode_ll(seq.ll as usize);
             let (ml_c, ml_ex, ml_nb) = encode_ml(seq.ml as usize);
             let (of_c, of_ex, of_nb) = encode_of(seq.offset_val);
@@ -2789,13 +2770,6 @@ impl ZstdEncInner {
         bw.put_bits(of_st as u32, 5);
         bw.put_bits(ll_st as u32, 6);
         bw.finish_with_sentinel();
-
-        if self.comp_tmp.len() >= raw_len {
-            self.rep_offsets = saved_rep;
-            return false;
-        }
-        self.rep_offsets = rep;
-        true
     }
 
     fn flush_block(&mut self, level: super::CompressionLevel, last: bool) {
@@ -2934,7 +2908,8 @@ impl ZstdEncoder {
         }
         let is_rle = !input.is_empty() && input.iter().all(|&b| b == input[0]);
         let is_raw = input.is_empty() || self.level == super::CompressionLevel::None || input.len() < 16;
-        if !is_rle && !is_raw {
+        let try_small_compress = !is_rle && !is_raw && self.inner.is_none() && input.len() <= 16_384;
+        if !is_rle && !is_raw && !try_small_compress {
             return None;
         }
         let fcs_val = self.content_size.unwrap_or(input.len() as u64);
@@ -2945,8 +2920,100 @@ impl ZstdEncoder {
         } else {
             (2, 4)
         };
-        let payload_len = if is_rle { 1 } else { input.len() };
         let checksum_len = usize::from(self.checksum) * 4;
+        let mut comp_tmp = Vec::new();
+        let mut use_compressed = false;
+        if try_small_compress {
+            // Compact 2 KiB stack hash table avoids allocating 320 KiB streaming HashChain4 on fresh oneshot calls.
+            let mut htab = [0u16; 1024];
+            let mut rep = [1usize, 4, 8];
+            let mut literals = Vec::new();
+            let mut seqs = Vec::new();
+            let (mut pos, mut anchor, mut misses, mut matched_bytes) = (0usize, 0usize, 0usize, 0usize);
+            let end = input.len();
+            while pos + 4 <= end {
+                let v = u32::from_le_bytes([input[pos], input[pos + 1], input[pos + 2], input[pos + 3]]);
+                let h = (v.wrapping_mul(0x1e35_a7bd) >> 22) as usize;
+                let prev_slot = htab[h];
+                htab[h] = (pos + 1) as u16;
+
+                let mut best = (0usize, 0usize);
+                let r0 = rep[0];
+                if r0 > 0 && pos >= r0 {
+                    let rp = pos - r0;
+                    if input[rp] == input[pos] && input[rp + 1] == input[pos + 1] && input[rp + 2] == input[pos + 2] {
+                        best = (match_len_u64(input, rp, pos, 3, end - pos), r0);
+                    }
+                }
+                if best.0 < 32 && prev_slot != 0 {
+                    let cp = usize::from(prev_slot - 1);
+                    let dist = pos - cp;
+                    if dist > 0 && input[cp] == input[pos] && input[cp + 1] == input[pos + 1] && input[cp + 2] == input[pos + 2] && input[cp + 3] == input[pos + 3] {
+                        let ml = match_len_u64(input, cp, pos, 4, end - pos);
+                        if ml > best.0 {
+                            best = (ml, dist);
+                        }
+                    }
+                }
+                let (best_len, best_dist) = best;
+                if best_len >= 4 || (best_len >= 3 && best_dist == rep[0]) {
+                    misses = 0;
+                    matched_bytes += best_len;
+                    let ll = pos - anchor;
+                    if ll > 0 {
+                        literals.extend_from_slice(&input[anchor..pos]);
+                    }
+                    let offset_val: u32 = if best_dist == rep[0] && ll > 0 {
+                        1u32
+                    } else if best_dist == rep[1] {
+                        rep.swap(0, 1);
+                        if ll > 0 {
+                            2
+                        } else {
+                            1
+                        }
+                    } else if best_dist == rep[2] {
+                        rep = [best_dist, rep[0], rep[1]];
+                        if ll > 0 {
+                            3
+                        } else {
+                            2
+                        }
+                    } else {
+                        let val = if ll == 0 && rep[0] > 1 && best_dist == rep[0] - 1 { 3 } else { (best_dist + 3) as u32 };
+                        rep = [best_dist, rep[0], rep[1]];
+                        val
+                    };
+                    seqs.push(ZstdSeq { ll: ll as u32, ml: best_len as u32, offset_val });
+                    if pos + 2 + 4 <= end {
+                        let v1 = u32::from_le_bytes([input[pos + 1], input[pos + 2], input[pos + 3], input[pos + 4]]);
+                        htab[(v1.wrapping_mul(0x1e35_a7bd) >> 22) as usize] = (pos + 2) as u16;
+                    }
+                    pos += best_len;
+                    anchor = pos;
+                } else {
+                    misses += 1;
+                    pos += 1 + (misses >> 5).min(31);
+                }
+            }
+            if !seqs.is_empty() && matched_bytes > seqs.len() * 2 + 8 {
+                if anchor < end {
+                    literals.extend_from_slice(&input[anchor..end]);
+                }
+                comp_tmp.reserve(literals.len() + seqs.len() * 4 + 16);
+                ZstdEncInner::emit_compressed_block(&literals, &seqs, &mut comp_tmp);
+                if comp_tmp.len() < input.len() {
+                    use_compressed = true;
+                }
+            }
+        }
+        let payload_len = if is_rle {
+            1
+        } else if use_compressed {
+            comp_tmp.len()
+        } else {
+            input.len()
+        };
         let total_out = 5 + fcs_len + 3 + payload_len + checksum_len;
         if output.len() < total_out {
             return None;
@@ -2968,13 +3035,22 @@ impl ZstdEncoder {
                 p += 4;
             }
         }
-        let block_type = u32::from(is_rle);
-        let bh = 1u32 | (block_type << 1) | ((input.len() as u32) << 3);
+        let (block_type, block_size) = if is_rle {
+            (1u32, input.len())
+        } else if use_compressed {
+            (2u32, comp_tmp.len())
+        } else {
+            (0u32, input.len())
+        };
+        let bh = 1u32 | (block_type << 1) | ((block_size as u32) << 3);
         output[p..p + 3].copy_from_slice(&bh.to_le_bytes()[..3]);
         p += 3;
         if is_rle {
             output[p] = input[0];
             p += 1;
+        } else if use_compressed {
+            output[p..p + comp_tmp.len()].copy_from_slice(&comp_tmp);
+            p += comp_tmp.len();
         } else {
             output[p..p + input.len()].copy_from_slice(input);
             p += input.len();
