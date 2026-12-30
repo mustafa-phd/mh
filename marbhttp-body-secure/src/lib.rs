@@ -479,7 +479,10 @@ impl<'a> TrailerAllowlist<'a> {
     fn insert_slot(&mut self, idx: usize) {
         let (mut slot, want_tag) = allowlist_slot_and_tag(hash_header_ci(self.custom[idx], self.seed));
         while self.slots[slot] != ALLOWLIST_EMPTY_SLOT {
-            slot = (slot + 1) & (ALLOWLIST_SLOTS - 1);
+            slot += 1;
+            if slot == ALLOWLIST_SLOTS {
+                slot = 0;
+            }
         }
         self.slots[slot] = want_tag | (idx as u8);
     }

@@ -1026,3 +1026,87 @@ fn trailer_allowlist_custom_known_mixed_and_swar_lookup() {
     assert_eq!(promoted.extend_from_trailer_header(b"X-G, Bad Header"), Err(E::TrailerMalformedName));
     assert!(!promoted.contains(b"X-G") && promoted.contains(b"X-F"));
 }
+
+#[test]
+fn trailer_allowlist_probe_wrap_regression() {
+    let names16: [&[u8]; 16] = [
+        b"X-Wrap-Header-00",
+        b"X-Wrap-Header-01",
+        b"X-Wrap-Header-02",
+        b"X-Wrap-Header-03",
+        b"X-Wrap-Header-04",
+        b"X-Wrap-Header-05",
+        b"X-Wrap-Header-06",
+        b"X-Wrap-Header-07",
+        b"X-Wrap-Header-08",
+        b"X-Wrap-Header-09",
+        b"X-Wrap-Header-10",
+        b"X-Wrap-Header-11",
+        b"X-Wrap-Header-12",
+        b"X-Wrap-Header-13",
+        b"X-Wrap-Header-14",
+        b"X-Wrap-Header-15",
+    ];
+    let lower16: [&[u8]; 16] = [
+        b"x-wrap-header-00",
+        b"x-wrap-header-01",
+        b"x-wrap-header-02",
+        b"x-wrap-header-03",
+        b"x-wrap-header-04",
+        b"x-wrap-header-05",
+        b"x-wrap-header-06",
+        b"x-wrap-header-07",
+        b"x-wrap-header-08",
+        b"x-wrap-header-09",
+        b"x-wrap-header-10",
+        b"x-wrap-header-11",
+        b"x-wrap-header-12",
+        b"x-wrap-header-13",
+        b"x-wrap-header-14",
+        b"x-wrap-header-15",
+    ];
+    let header16 = b"X-Wrap-Header-00, X-Wrap-Header-01, X-Wrap-Header-02, X-Wrap-Header-03, X-Wrap-Header-04, X-Wrap-Header-05, X-Wrap-Header-06, X-Wrap-Header-07, X-Wrap-Header-08, X-Wrap-Header-09, X-Wrap-Header-10, X-Wrap-Header-11, X-Wrap-Header-12, X-Wrap-Header-13, X-Wrap-Header-14, X-Wrap-Header-15";
+
+    // Sweep explicit seeds to deterministically exercise collisions across all 24-slot wrap boundaries (including 7 -> 8 and 23 -> 0).
+    for seed in 1u64..=512 {
+        // 1. promote_to_hash_table via try_from_slice_with_seed (4 inline -> 16 hash-table entries).
+        let full = TrailerAllowlist::try_from_slice_with_seed(&names16, seed).unwrap();
+        for i in 0..16 {
+            assert!(full.contains(names16[i]), "seed {seed}: missing promoted entry {i}");
+            assert!(full.contains(lower16[i]), "seed {seed}: missing promoted lowercase entry {i}");
+        }
+        assert!(!full.contains(b"X-Wrap-Header-16"));
+
+        // 2. promote_to_hash_table via from_trailer_header_with_seed (16 entries).
+        let from_hdr = TrailerAllowlist::from_trailer_header_with_seed(header16, seed).unwrap();
+        assert_eq!(from_hdr, full);
+        for (i, &name) in names16.iter().enumerate() {
+            assert!(from_hdr.contains(name), "seed {seed}: missing header entry {i}");
+        }
+
+        // 3. rollback_extend rebuilding a densely populated hash table (15/24 slots -> insert_slot on all 15 entries).
+        let base15 = TrailerAllowlist::try_from_slice_with_seed(&names16[..15], seed).unwrap();
+        let mut rolled = base15;
+        assert_eq!(rolled.extend_from_trailer_header(b"X-Wrap-Header-15, Content-Length"), Err(E::TrailerFramingHeader));
+        assert_eq!(rolled, base15);
+        for i in 0..15 {
+            assert!(rolled.contains(names16[i]), "seed {seed}: missing entry {i} after framing rollback");
+            assert!(rolled.contains(lower16[i]), "seed {seed}: missing lowercase entry {i} after framing rollback");
+        }
+        assert!(!rolled.contains(names16[15]));
+
+        assert_eq!(rolled.extend_from_trailer_header(b"X-Wrap-Header-15, Bad Header"), Err(E::TrailerMalformedName));
+        assert_eq!(rolled, base15);
+        for (i, &name) in names16.iter().enumerate().take(15) {
+            assert!(rolled.contains(name), "seed {seed}: missing entry {i} after malformed-name rollback");
+        }
+        assert!(!rolled.contains(names16[15]));
+
+        // 4. Subsequent valid extend after rollback succeeds and preserves all 16 entries.
+        rolled.extend_from_trailer_header(b"X-Wrap-Header-15").unwrap();
+        assert_eq!(rolled, full);
+        for (i, &name) in names16.iter().enumerate() {
+            assert!(rolled.contains(name), "seed {seed}: missing entry {i} after post-rollback extend");
+        }
+    }
+}
