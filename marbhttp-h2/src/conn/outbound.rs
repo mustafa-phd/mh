@@ -139,6 +139,7 @@ impl H2Connection {
         let pre = response_head_prefix(&sb);
         let hdrs = OutboundHeaders::Head { prefix: &pre, headers: head.headers(), skip_host: false, skip_protocol: false };
         if st < 200 {
+            ensure!(!end_stream, H2Error::ProtocolError);
             self.send_informational_response_inner(stream_id, out, hdrs)
         } else {
             self.send_response_inner(stream_id, end_stream, out, hdrs)

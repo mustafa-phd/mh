@@ -1685,3 +1685,92 @@ fn outbound_request_and_response_head_prefix_parity() {
     let (H2Event::Response { stream_id, head, end_stream }, _) = cli.feed_frame(&wire).unwrap() else { panic!("expected Response") };
     assert_eq!((stream_id, head.status, end_stream), (s3, 404, true));
 }
+
+#[test]
+fn send_response_head_rejects_1xx_with_end_stream() {
+    let (mut cli, mut srv) = (cli(), srv());
+    let mut wire = Vec::new();
+    let sid = cli.send_request(&get4(b"info.example", b"/"), true, &mut wire).unwrap();
+    assert!(matches!(srv.feed_frame(&wire).unwrap().0, H2Event::RequestHeaders { stream_id, end_stream: true, .. } if stream_id == sid));
+
+    for status in [100u16, 102, 103] {
+        wire.clear();
+        let info = marbhttp_header_secure::ResponseHead::new(status).unwrap();
+        assert_eq!(srv.send_response_head(sid, &info, true, &mut wire), Err(H2Error::ProtocolError));
+        assert!(wire.is_empty());
+        assert_eq!(srv.stream_state(sid), StreamState::HalfClosedRemote);
+    }
+
+    // Valid 103 with end_stream == false followed by 200 with end_stream == true still succeeds.
+    wire.clear();
+    let hints = marbhttp_header_secure::ResponseHead::new(103).unwrap();
+    assert!(srv.send_response_head(sid, &hints, false, &mut wire).unwrap() > 0);
+    let (H2Event::InformationalResponse { stream_id, head }, _) = cli.feed_frame(&wire).unwrap() else { panic!("expected InformationalResponse") };
+    assert_eq!((stream_id, head.status), (sid, 103));
+
+    wire.clear();
+    let ok = marbhttp_header_secure::ResponseHead::new(200).unwrap();
+    assert!(srv.send_response_head(sid, &ok, true, &mut wire).unwrap() > 0);
+    let (H2Event::Response { stream_id, head, end_stream }, _) = cli.feed_frame(&wire).unwrap() else { panic!("expected Response") };
+    assert_eq!((stream_id, head.status, end_stream), (sid, 200, true));
+}
+
+#[test]
+fn fatal_settings_and_goaway_errors_do_not_emit_duplicate_goaway() {
+    // 1. Repeated fatal inbound SETTINGS errors must emit only one GOAWAY.
+    let bad_settings = enc_raw_settings(&[(0x05, 1000)]); // MAX_FRAME_SIZE = 1000 (< 16384)
+    let mut s = srv();
+    let mut out = Vec::new();
+    let fe1 = s.feed_frame_into(&bad_settings, &mut out).unwrap_err();
+    assert_eq!((fe1.error, fe1.written, s.local_goaway_last_stream_id()), (H2Error::ProtocolError, 17, Some(0)));
+    assert_eq!(collect_frames(&out), vec![Frame::GoAway { last_stream_id: 0, error_code: ErrorCode::ProtocolError, debug_data: &[] }]);
+
+    out.clear();
+    let fe2 = s.feed_frame_into(&bad_settings, &mut out).unwrap_err();
+    assert_eq!((fe2.error, fe2.written, out.is_empty()), (H2Error::ProtocolError, 0, true));
+
+    // 2. Repeated fatal inbound GOAWAY errors (increasing last_stream_id) must emit only one GOAWAY.
+    let mut c = cli();
+    let mut out = Vec::new();
+    let ga5 = goaway_f(5);
+    let o0 = c.feed_frame_into(&ga5, &mut out).unwrap();
+    assert_eq!((o0.event, o0.written, c.remote_goaway_last_stream_id()), (H2Event::GoAway { last_stream_id: 5, error_code: ErrorCode::NoError, debug_data: &[] }, 0, Some(5)));
+
+    let fe1 = c.feed_frame_into(&goaway_f(7), &mut out).unwrap_err();
+    assert_eq!((fe1.error, fe1.written, c.local_goaway_last_stream_id()), (H2Error::ProtocolError, 17, Some(0)));
+    assert_eq!(collect_frames(&out), vec![Frame::GoAway { last_stream_id: 0, error_code: ErrorCode::ProtocolError, debug_data: &[] }]);
+
+    out.clear();
+    let fe2 = c.feed_frame_into(&goaway_f(7), &mut out).unwrap_err();
+    assert_eq!((fe2.error, fe2.written, out.is_empty()), (H2Error::ProtocolError, 0, true));
+
+    // 3. BufferTooSmall retry on fatal SETTINGS error flushes the queued GOAWAY once without emitting a duplicate.
+    let mut s_retry = srv();
+    let mut tiny_buf = [0u8; 10];
+    let mut tiny = marbhttp_header_secure::SliceSink::new(&mut tiny_buf);
+    let fe_tiny = s_retry.feed_frame_into(&bad_settings, &mut tiny).unwrap_err();
+    assert_eq!((fe_tiny.error, fe_tiny.written, s_retry.local_goaway_last_stream_id()), (H2Error::ProtocolError, 0, None));
+
+    let mut out = Vec::new();
+    let fe_retry = s_retry.feed_frame_into(&bad_settings, &mut out).unwrap_err();
+    assert_eq!((fe_retry.error, fe_retry.written, s_retry.local_goaway_last_stream_id()), (H2Error::ProtocolError, 17, Some(0)));
+    assert_eq!(collect_frames(&out), vec![Frame::GoAway { last_stream_id: 0, error_code: ErrorCode::ProtocolError, debug_data: &[] }]);
+
+    // 4. Phase-1 graceful shutdown GOAWAY(2^31 - 1) allows lowering to last_remote_stream_id once, then suppresses duplicates.
+    let (mut c_gs, mut s_gs) = (cli(), srv());
+    let mut req_wire = Vec::new();
+    let sid = c_gs.send_request(&get4(b"gs.example", b"/"), true, &mut req_wire).unwrap();
+    assert!(matches!(s_gs.feed_frame(&req_wire).unwrap().0, H2Event::RequestHeaders { stream_id, .. } if stream_id == sid));
+    let mut gs_out = Vec::new();
+    s_gs.begin_graceful_shutdown(*b"gs000001", &mut gs_out).unwrap();
+    assert_eq!(s_gs.local_goaway_last_stream_id(), Some(0x7FFF_FFFF));
+
+    gs_out.clear();
+    let fe_drop = s_gs.feed_frame_into(&bad_settings, &mut gs_out).unwrap_err();
+    assert_eq!((fe_drop.error, fe_drop.written, s_gs.local_goaway_last_stream_id()), (H2Error::ProtocolError, 17, Some(sid)));
+    assert_eq!(collect_frames(&gs_out), vec![Frame::GoAway { last_stream_id: sid, error_code: ErrorCode::ProtocolError, debug_data: &[] }]);
+
+    gs_out.clear();
+    let fe_dup = s_gs.feed_frame_into(&bad_settings, &mut gs_out).unwrap_err();
+    assert_eq!((fe_dup.error, fe_dup.written, gs_out.is_empty()), (H2Error::ProtocolError, 0, true));
+}

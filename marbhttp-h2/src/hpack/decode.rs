@@ -407,9 +407,10 @@ impl DecCache {
             _pad: [0; 7],
         };
         let wl = slot.wire_len as usize;
-        if wl <= WIRE_INLINE_MAX {
+        let copy_len = wl.min(WIRE_INLINE_MAX);
+        if copy_len > 0 {
             let off = (slot.buf_off as usize) + (slot.wire_off as usize);
-            self.mru_wire[..wl].copy_from_slice(&self.arena.buf[off..off + wl]);
+            self.mru_wire[..copy_len].copy_from_slice(&self.arena.buf[off..off + copy_len]);
         }
     }
 
@@ -1121,7 +1122,7 @@ impl HpackDecoder {
         let diff_pos = first_diff_pos(wire, block);
         let tv = slot.tail_vpos as usize;
         if tv > 0 && len > tv && diff_pos >= tv {
-            if is_mru && len <= WIRE_INLINE_MAX && tv <= WIRE_INLINE_MAX {
+            if is_mru && slen <= WIRE_INLINE_MAX && len <= WIRE_INLINE_MAX && tv <= WIRE_INLINE_MAX {
                 return Ok(false);
             }
             Self::try_decode_tail_fast(cache, slot, block, tv, max_list, scratch)
@@ -1242,7 +1243,7 @@ impl HpackDecoder {
                         return Ok(());
                     }
                     let tv = m.tail_vpos as usize;
-                    if tv > 0 && len > tv && self.required_table_size_update == NO_REQ_TABLE_SIZE_UPDATE && Self::eq_wire_inline(&cache.mru_wire, block, tv) {
+                    if tv > 0 && (m.wire_len as usize) <= WIRE_INLINE_MAX && len > tv && self.required_table_size_update == NO_REQ_TABLE_SIZE_UPDATE && Self::eq_wire_inline(&cache.mru_wire, block, tv) {
                         let mru_idx = (m.slot_idx as usize) & (CACHE_SLOTS - 1);
                         match Self::try_decode_tail_fast(cache, &cache.arena.slots[mru_idx], block, tv, max_list, scratch) {
                             Ok(true) => return Ok(()),
