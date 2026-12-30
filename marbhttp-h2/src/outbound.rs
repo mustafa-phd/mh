@@ -16,6 +16,7 @@ use marbhttp_header_secure::{
 pub(crate) struct OutboundEncoder {
     pub(crate) hpack: HpackEncoder,
     pub(crate) buf: Vec<u8>,
+    pub(crate) wmeta: [(u16, u16, u8); crate::hpack::ENC_SEC_HDR_MAX],
 }
 #[derive(Clone, Copy)]
 pub(crate) enum OutboundHeaders<'a> {

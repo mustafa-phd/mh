@@ -2129,3 +2129,72 @@ fn wave91d_sensitive_headers_never_cached_and_tail_provenance_and_dyn_bloom() {
         assert_eq!(hdr_val(&sc_b, b"x-custom-tail"), Some(val.as_bytes()));
     }
 }
+
+#[test]
+fn outbound_hpack_gt64_headers_and_oversized_warm_block_roundtrip() {
+    let cfg = H2Config::new().with_max_header_list_size(65_536).with_header_security(SecureConfig::new().with_max_headers(128));
+    let mut cli = H2Connection::new_client(cfg);
+    let mut srv = H2Connection::new(cfg);
+    // Warm up outbound encoder first with a small request.
+    let mut wire = Vec::new();
+    let _ = cli.send_request(&get5(b"warm.example.com", b"/warmup", b"x-init", b"1"), true, &mut wire).unwrap();
+    srv.feed_frame(&wire).unwrap();
+
+    // Now send 72 headers (> ENC_SEC_HDR_MAX = 64) and >1024 bytes total wire length on the warm path.
+    let owned = owned_req("GET", "warm.example.com", "/many-headers", (0..68u8).map(|i| (format!("x-hdr-{i:02}"), format!("value-padding-{i:02}-abcdefghij"))));
+    let pairs = as_pairs(&owned);
+    assert_eq!(pairs.len(), 72);
+    for _round in 0..3 {
+        wire.clear();
+        let sid = cli.send_request(&pairs, true, &mut wire).unwrap();
+        let mut got = false;
+        crate::common::feed_all(&mut srv, &wire, |ev| {
+            if matches!(ev, H2Event::RequestHeaders { stream_id, .. } if stream_id == sid) {
+                got = true;
+            }
+        });
+        assert!(got);
+        assert_eq!(srv.header_scratch().len(), 72);
+        assert_eq!(srv.header_scratch().get(71), Some((b"x-hdr-67".as_slice(), b"value-padding-67-abcdefghij".as_slice())));
+    }
+}
+
+#[test]
+fn dec_cache_multiplexed_64_routes_exact_and_varied_roundtrip() {
+    let sec = SecureConfig::new();
+    let (mut enc, mut dec, mut sc) = enc_dec_sc(4096);
+    // Pre-encode 48 distinct routes (testing DecCache 64-slot capacity without thrashing).
+    let routes: Vec<_> = (0..48usize)
+        .map(|i| {
+            let owned =
+                owned_req("GET", &format!("svc-{i:02}.example.com"), &format!("/v1/routes/{i:02}/items"), [("x-route-id".to_string(), format!("route-{i:02}")), ("x-trace".to_string(), format!("trace-base-{i:02}"))]);
+            let mut wire = Vec::new();
+            enc.encode_into(&as_pairs(&owned), &mut wire);
+            (owned, wire)
+        })
+        .collect();
+
+    // Decode all 48 routes across 4 multiplexed rounds (exact hits after admission).
+    for _round in 0..4 {
+        for (i, (owned, wire)) in routes.iter().enumerate() {
+            dec.decode_into(wire, &mut sc, 16_384).unwrap();
+            let head = validate_h2_request(&sc, &sec).unwrap();
+            assert_eq!(head.path(&sc), Some(owned[3].1.as_bytes()));
+            assert_eq!(hdr_val(&sc, b"x-route-id"), Some(format!("route-{i:02}").as_bytes()));
+        }
+    }
+
+    // Varied tail values on routes 0..16 with static-only encoder (no dyn inserts) exercise varied-candidate matching.
+    let mut lit_enc = HpackEncoder::new(0);
+    for round in 0..4u32 {
+        for i in 0..16usize {
+            let owned = owned_req("GET", &format!("var-{i:02}.example.com"), &format!("/v2/var/{i:02}"), [("x-req-seq".to_string(), format!("seq-{i:02}-{round:04}"))]);
+            let mut wire = Vec::new();
+            lit_enc.encode_into(&as_pairs(&owned), &mut wire);
+            dec.decode_into(&wire, &mut sc, 16_384).unwrap();
+            let head = validate_h2_request(&sc, &sec).unwrap();
+            assert_eq!(head.path(&sc), Some(owned[3].1.as_bytes()));
+            assert_eq!(hdr_val(&sc, b"x-req-seq"), Some(format!("seq-{i:02}-{round:04}").as_bytes()));
+        }
+    }
+}

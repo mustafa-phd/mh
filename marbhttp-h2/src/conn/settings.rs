@@ -139,7 +139,7 @@ impl H2Connection {
     #[inline(never)]
     pub(crate) fn send_settings_dyn(&mut self, settings: &[Setting], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         ensure!(self.pending_settings_acks() < MAX_PENDING_LOCAL_SETTINGS as u32, H2Error::ControlFrameLimitExceeded);
-        ensure!(settings.len().checked_mul(6).is_some_and(|l| l <= self.remote_max_frame_size as usize), H2Error::FrameSizeError);
+        ensure!(settings.len().checked_mul(6).is_some_and(|l| l <= self.effective_max_send_frame_size() as usize), H2Error::FrameSizeError);
         ensure!(settings.len() <= self.config.max_settings_entries, H2Error::ControlFrameLimitExceeded);
         let (role, mut enable_connect, mut no_prio, mut pending) = (self.config.role, self.config.enable_connect_protocol, self.opt_bool_flag(F_LOC_NO_PRIO_SET, F_LOC_NO_PRIO_VAL), PendingLocalSettings::default());
         let written = encode_settings_with_dyn(settings, out, &mut |s| {
@@ -195,7 +195,7 @@ impl H2Connection {
         let max_entries = self.config.max_settings_entries;
         if self.has_flag(F_LOC_SETTINGS_SENT) {
             ensure!(extensions.len() <= max_entries, H2Error::ControlFrameLimitExceeded);
-            ensure!(extensions.len().checked_mul(6).is_some_and(|l| l <= self.remote_max_frame_size as usize), H2Error::FrameSizeError);
+            ensure!(extensions.len().checked_mul(6).is_some_and(|l| l <= self.effective_max_send_frame_size() as usize), H2Error::FrameSizeError);
             let w = encode_settings_unchecked(extensions, out)?;
             self.push_pending_local_settings(PendingLocalSettings::default());
             return Ok(w);
@@ -204,7 +204,7 @@ impl H2Connection {
         let n = collect_local_settings(&self.config, &mut local);
         let total = n.checked_add(extensions.len()).ok_or(H2Error::ControlFrameLimitExceeded)?;
         ensure!(total <= max_entries, H2Error::ControlFrameLimitExceeded);
-        ensure!(total.checked_mul(6).is_some_and(|l| l <= self.remote_max_frame_size as usize), H2Error::FrameSizeError);
+        ensure!(total.checked_mul(6).is_some_and(|l| l <= self.effective_max_send_frame_size() as usize), H2Error::FrameSizeError);
         let written = write_atomic(out, |out| -> Result<(), H2Error> {
             encode_settings_pair_unchecked(&local[..n], extensions, out)?;
             let d = self.config.initial_connection_window_size - DEFAULT_INITIAL_WINDOW_SIZE;

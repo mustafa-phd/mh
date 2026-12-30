@@ -485,3 +485,55 @@ fn wave91d_contiguous_o1_stream_closes_fifo_lifo_and_middle() {
     }
     assert_eq!((conn.active_stream_count(), conn.active_streams().count()), (0, 0));
 }
+
+#[test]
+fn stream_table_pinned_open_stream_with_10k_churn_stays_bounded_and_o_active() {
+    // 1. Pinned inline[0] stream (sid 1) + 10,000+ short-lived overflow streams churned in batches.
+    let mut conn = H2Connection::new(H2Config::new().with_require_preface(false).with_max_concurrent_streams(256));
+    open_stream(&mut conn, 1, b"POST", b"/pinned", false);
+    let mut next_sid = 3u32;
+    for _batch in 0..400u32 {
+        let start = next_sid;
+        for _ in 0..32u32 {
+            open_stream(&mut conn, next_sid, b"GET", b"/short", true);
+            next_sid += 2;
+        }
+        assert_eq!(conn.active_stream_count(), 33);
+        for i in 0..32u32 {
+            conn.close_local(start + i * 2);
+        }
+        assert_eq!(conn.active_stream_count(), 1);
+    }
+    let active: Vec<_> = conn.active_streams().collect();
+    assert_eq!(active, vec![(1, StreamState::Open)]);
+    assert_eq!(conn.stream_state(1), StreamState::Open);
+    assert_eq!(conn.next_writable_stream(), Some(1));
+
+    // 2. Pinned inline[0] stream (sid 1) + pinned overflow stream (sid 35) + 10,000+ middle-churned streams.
+    let mut conn2 = H2Connection::new(H2Config::new().with_require_preface(false).with_max_concurrent_streams(256));
+    open_stream(&mut conn2, 1, b"POST", b"/pinned-inline", false);
+    for i in 0..16u32 {
+        open_stream(&mut conn2, 3 + i * 2, b"GET", b"/fill", true);
+    }
+    let pinned_ov = 35u32;
+    open_stream(&mut conn2, pinned_ov, b"POST", b"/pinned-ov", false);
+    for i in 0..16u32 {
+        conn2.close_local(3 + i * 2);
+    }
+    assert_eq!(conn2.active_stream_count(), 2);
+
+    let mut sid = 37u32;
+    for _ in 0..10_000u32 {
+        open_stream(&mut conn2, sid, b"GET", b"/churn", true);
+        assert_eq!(conn2.stream_state(sid), StreamState::HalfClosedRemote);
+        conn2.close_local(sid);
+        assert_eq!(conn2.stream_state(sid), StreamState::Closed);
+        sid += 2;
+    }
+    assert_eq!(conn2.active_stream_count(), 2);
+    let mut remaining: Vec<u32> = conn2.active_streams().map(|(id, _)| id).collect();
+    remaining.sort_unstable();
+    assert_eq!(remaining, vec![1, pinned_ov]);
+    assert_eq!(conn2.stream_state(1), StreamState::Open);
+    assert_eq!(conn2.stream_state(pinned_ov), StreamState::Open);
+}

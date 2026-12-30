@@ -13,6 +13,7 @@ mod encode;
 mod table;
 
 pub use self::decode::HpackDecoder;
+pub(crate) use self::decode::HpackStreamState;
 pub use self::encode::HpackEncoder;
 pub(crate) use self::encode::{OutboundCacheMatch, ENC_SEC_HDR_MAX};
 pub use self::table::{DynamicTable, HeaderBlockScratch};
@@ -107,7 +108,7 @@ pub const STATIC_TABLE: [(&[u8], &[u8]); 61] = {
 
 pub(super) const STATIC_LEN: usize = STATIC_RAW.len();
 pub(super) const STATIC_FAST_CAP: usize = 6;
-pub(super) const NO_REQ_TABLE_SIZE_UPDATE: usize = usize::MAX;
+pub(super) const NO_REQ_TABLE_SIZE_UPDATE: u32 = u32::MAX;
 pub(super) const DYN_META_IS_PRIORITY: u8 = 1 << 7;
 pub(super) const SPAN_NONE: Span = Span { off: u32::MAX, len: 0 };
 pub(super) const HASH_INIT_CAP: usize = 128;
@@ -329,7 +330,7 @@ pub(super) const BLOCK_HDR_MAX: usize = 64;
 pub(super) const CACHE_SETS: usize = 16;
 pub(super) const CACHE_WAYS: usize = 4;
 pub(super) const CACHE_SLOTS: usize = CACHE_SETS * CACHE_WAYS;
-pub(super) const DEC_CACHE_SETS: usize = 4;
+pub(super) const DEC_CACHE_SETS: usize = CACHE_SETS;
 pub(super) const DEC_CACHE_SLOTS: usize = DEC_CACHE_SETS * CACHE_WAYS;
 pub(super) const CACHE_RECENT_LEN: usize = 128;
 

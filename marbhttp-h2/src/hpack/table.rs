@@ -4,8 +4,8 @@ use super::{BLOCK_HDR_MAX, HASH_INIT_CAP, HASH_MAX_PROBE, SPAN_NONE, STATIC_AREN
 use crate::error::H2Error;
 use alloc::vec::Vec;
 use marbhttp_header_secure::{
-    binary_http::{pack_prov, BinaryRequestHead, DynamicArena, FastReqCache, FieldBlock, FieldBlockInlineParts, ValidationProvenance, FIELD_BLOCK_INLINE_HDRS},
-    impl_default, Header as SpanHeader, SecureConfig, Span,
+    binary_http::{pack_prov, write_atomic, BinaryRequestHead, DynamicArena, FastReqCache, FieldBlock, FieldBlockInlineParts, ValidationProvenance, FIELD_BLOCK_INLINE_HDRS},
+    impl_default, ByteSink, Header as SpanHeader, SecureConfig, Span,
 };
 
 #[inline]
@@ -275,6 +275,95 @@ impl HeaderBlockScratch {
         let mut m = marbhttp_header_secure::HeaderMap::with_seed(seed);
         self.populate_header_map(&mut m)?;
         Ok(m)
+    }
+
+    /// Writes all RFC 9113 §8.2.3 `cookie` header values in this scratch buffer joined by `"; "` into `out`, returning `Ok(None)` if no `cookie` header is present.
+    pub fn write_recombined_cookie(&self, out: &mut (impl ByteSink + ?Sized)) -> Result<Option<usize>, H2Error> {
+        let mut has_cookie = false;
+        for (name, _) in self.iter() {
+            if name == b"cookie" {
+                has_cookie = true;
+                break;
+            }
+        }
+        if !has_cookie {
+            return Ok(None);
+        }
+        let w = write_atomic(out, |out| -> Result<(), H2Error> {
+            let mut first = true;
+            for (name, value) in self.iter() {
+                if name == b"cookie" {
+                    if !first {
+                        out.try_extend_from_slice(b"; ")?;
+                    }
+                    out.try_extend_from_slice(value)?;
+                    first = false;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(Some(w))
+    }
+
+    /// Recombines multiple RFC 9113 §8.2.3 `cookie` field lines in-place into a single `"; "`-delimited `cookie` header at the first `cookie` position, returning `true` if recombination occurred.
+    #[cold]
+    #[inline(never)]
+    pub fn recombine_cookies(&mut self) -> bool {
+        let (mut cookie_count, mut comb_len, mut cookie_ni) = (0usize, 0usize, false);
+        for (i, (name, value)) in self.iter().enumerate() {
+            if name == b"cookie" {
+                cookie_count += 1;
+                comb_len = comb_len.saturating_add(value.len());
+                cookie_ni |= self.is_never_indexed(i);
+            }
+        }
+        if cookie_count < 2 {
+            return false;
+        }
+        if self.static_key != 0 {
+            self.materialize_static();
+        }
+        comb_len = comb_len.saturating_add((cookie_count - 1) * 2);
+        let mut combined = Vec::with_capacity(comb_len);
+        let mut first = true;
+        for (name, value) in self.iter() {
+            if name == b"cookie" {
+                if !first {
+                    combined.extend_from_slice(b"; ");
+                }
+                combined.extend_from_slice(value);
+                first = false;
+            }
+        }
+        let mut new_block = FieldBlock::new();
+        let (mut new_ni_mask, mut new_prio, mut out_idx, mut emitted_cookie) = (0u64, SPAN_NONE, 0usize, false);
+        let old_buf = self.buffer();
+        for (i, h) in self.headers().iter().enumerate() {
+            let (name, val) = (h.name.as_slice(old_buf), h.value.as_slice(old_buf));
+            if name == b"cookie" {
+                if !emitted_cookie {
+                    emitted_cookie = true;
+                    let _ = new_block.push_prefixed(b"cookie", &[], &combined);
+                    if cookie_ni && out_idx < BLOCK_HDR_MAX {
+                        new_ni_mask |= 1u64 << out_idx;
+                    }
+                    out_idx += 1;
+                }
+                continue;
+            }
+            let sh = new_block.push_prefixed(name, &[], val);
+            if self.is_never_indexed(i) && out_idx < BLOCK_HDR_MAX {
+                new_ni_mask |= 1u64 << out_idx;
+            }
+            if name == b"priority" && new_prio.off == u32::MAX {
+                new_prio = sh.value;
+            }
+            out_idx += 1;
+        }
+        self.block = new_block;
+        (self.block_stamp, self.static_key, self.priority_val, self.never_indexed_mask, self.slow_dirty) = (0, 0, new_prio, new_ni_mask, true);
+        self.reset_fast_meta();
+        true
     }
 
     #[inline]

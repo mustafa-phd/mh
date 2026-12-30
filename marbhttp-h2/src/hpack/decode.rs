@@ -7,7 +7,7 @@ use super::{
     RK_PATH, RK_REG, RK_SCHEME, SPAN_NONE, STATIC_FAST_CAP, STATIC_LEN, STATIC_META_U32, STATIC_PACKED_BUF,
 };
 use crate::{error::H2Error, sched::next_seed32};
-use alloc::boxed::Box;
+use alloc::{boxed::Box, vec::Vec};
 use core::sync::atomic::{AtomicU32, Ordering};
 use marbhttp_header_secure::{
     _swar::hash_bytes_wy,
@@ -23,7 +23,7 @@ use marbhttp_header_secure::{
 
 const BLOCK_WIRE_MAX: usize = 4096;
 const BLOCK_DEC_MAX: usize = 8192;
-const DEC_POOL_MAX: usize = 48 * 1024;
+const DEC_POOL_MAX: usize = 96 * 1024;
 const DEC_AUX_MAX: usize = DEC_CACHE_SLOTS * 16;
 const BF_REQ_VALID: u8 = 1;
 const BF_TAIL_REG: u8 = 2;
@@ -73,7 +73,7 @@ fn wire_sig(block: &[u8], dyn_gen: u64, seed: u64) -> u64 {
 }
 
 #[inline]
-fn shape_sig(block: &[u8], hpos: usize, hdr_wire_off: &[u16; BLOCK_HDR_MAX], hdr_name_wlen: &[u16; BLOCK_HDR_MAX], dyn_gen: u64, seed: u64) -> u64 {
+fn shape_sig(block: &[u8], hpos: usize, hdr_wire_off: &[u16], hdr_name_wlen: &[u16], dyn_gen: u64, seed: u64) -> u64 {
     let mut h = seed ^ ((hpos as u64) << 40) ^ dyn_gen.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     for i in 0..hpos {
         let off = hdr_wire_off[i] as usize;
@@ -114,12 +114,12 @@ fn wire_exact_sig(block: &[u8], seed: u64) -> u64 {
 
 #[inline(always)]
 fn tail4_bucket(tail4: u32, seed: u64) -> usize {
-    (((tail4 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ seed) >> 60) as usize
+    (((tail4 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ seed) >> 58) as usize
 }
 
 #[inline(always)]
 fn pfx_bucket(pfx: &[u8], seed: u64) -> usize {
-    (hash_bytes_wy::<false>(pfx, seed) >> 60) as usize
+    (hash_bytes_wy::<false>(pfx, seed) >> 58) as usize
 }
 
 #[inline(always)]
@@ -367,6 +367,7 @@ struct DecCache {
     last_replace_gen: u64,
     last_replace_key: u64,
     mru_wire: [u8; WIRE_INLINE_MAX],
+    varied_slots: u64,
     seed: u32,
     arena: Lru4SectionArena<BlockSlot, DecAuxEntry, DEC_CACHE_SETS, DEC_CACHE_SLOTS>,
     tail4_idx: [u8; DEC_CACHE_SLOTS],
@@ -384,6 +385,7 @@ impl DecCache {
             last_replace_gen: u64::MAX,
             last_replace_key: 0,
             mru_wire: [0; WIRE_INLINE_MAX],
+            varied_slots: 0,
             seed,
             arena: Lru4SectionArena::new(),
             tail4_idx: [0; DEC_CACHE_SLOTS],
@@ -447,6 +449,7 @@ impl DecCache {
     #[inline]
     fn clear_slots(&mut self, reset_meta: bool) {
         self.arena.clear_all(reset_meta);
+        self.varied_slots = 0;
         self.tail4_idx.fill(0);
         self.pfx16_idx.fill(0);
         self.pfx8_idx.fill(0);
@@ -457,6 +460,68 @@ impl DecCache {
             self.recent_shape.fill(0);
         }
     }
+}
+
+#[inline]
+fn decode_int_streaming(buf: &[u8], prefix_bits: u8) -> Result<Option<(usize, usize)>, H2Error> {
+    let Some(&first) = buf.first() else { return Ok(None) };
+    let mask = ((1u16 << prefix_bits) - 1) as u8;
+    let low = first & mask;
+    if low < mask {
+        return Ok(Some((low as usize, 1)));
+    }
+    let (mut val, mut shift, mut pos) = (mask as u64, 0u32, 1usize);
+    loop {
+        let Some(&b) = buf.get(pos) else { return Ok(None) };
+        pos += 1;
+        let add = ((b & 0x7F) as u64).checked_shl(shift).ok_or(H2Error::IntegerOverflow)?;
+        if ((b & 0x7F) as u64) != (add >> shift) {
+            return Err(H2Error::IntegerOverflow);
+        }
+        val = val.checked_add(add).ok_or(H2Error::IntegerOverflow)?;
+        if (b & 0x80) == 0 {
+            return Ok(Some((usize::try_from(val).map_err(|_| H2Error::IntegerOverflow)?, pos)));
+        }
+        shift += 7;
+        ensure!(shift < 64, H2Error::IntegerOverflow);
+    }
+}
+
+fn inspect_hpack_item_len(buf: &[u8], max_list: usize) -> Result<Option<usize>, H2Error> {
+    let Some(&b) = buf.first() else { return Ok(None) };
+    if (b & 0x80) != 0 {
+        return Ok(decode_int_streaming(buf, 7)?.map(|(_, n)| n));
+    }
+    if (b & 0xE0) == 0x20 {
+        return Ok(decode_int_streaming(buf, 5)?.map(|(_, n)| n));
+    }
+    let pb = if (b & 0xC0) == 0x40 { 6 } else { 4 };
+    let Some((idx, mut pos)) = decode_int_streaming(buf, pb)? else { return Ok(None) };
+    let max_wire_str = max_list.saturating_mul(4);
+    if idx == 0 {
+        let Some((nlen, nn)) = decode_int_streaming(&buf[pos..], 7)? else { return Ok(None) };
+        ensure!(nlen <= max_wire_str, H2Error::HeaderListTooLarge);
+        pos = pos.checked_add(nn).and_then(|p| p.checked_add(nlen)).ok_or(H2Error::HeaderListTooLarge)?;
+        if pos > buf.len() {
+            return Ok(None);
+        }
+    }
+    let Some((vlen, vn)) = decode_int_streaming(&buf[pos..], 7)? else { return Ok(None) };
+    ensure!(vlen <= max_wire_str, H2Error::HeaderListTooLarge);
+    pos = pos.checked_add(vn).and_then(|p| p.checked_add(vlen)).ok_or(H2Error::HeaderListTooLarge)?;
+    if pos > buf.len() {
+        return Ok(None);
+    }
+    Ok(Some(pos))
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct HpackStreamState {
+    seen_header: bool,
+    size_updates: u8,
+    list_size: usize,
+    pub(crate) total_wire_bytes: usize,
+    tail: Vec<u8>,
 }
 
 type LitMiss = (usize, usize, usize, u8, u8, bool, u16);
@@ -473,8 +538,8 @@ type LitMiss = (usize, usize, usize, u8, u8, bool, u16);
 #[derive(Clone, Debug)]
 pub struct HpackDecoder {
     dynamic: DynamicTable,
-    protocol_max_table_size: usize,
-    required_table_size_update: usize,
+    protocol_max_table_size: u32,
+    required_table_size_update: u32,
     dyn_gen: u64,
     last_dec_sig: u64,
     hash_seed: u64,
@@ -486,13 +551,23 @@ impl_default!(HpackDecoder => Self::new(DEFAULT_HEADER_TABLE_SIZE));
 impl HpackDecoder {
     pub_getters! {
         #[inline] dynamic_table(&self) -> &DynamicTable => &self.dynamic, "Returns a reference to the underlying dynamic table.";
-        #[inline] const protocol_max_table_size(&self) -> usize => self.protocol_max_table_size, "Returns the active protocol-negotiated `SETTINGS_HEADER_TABLE_SIZE` upper bound.";
+        #[inline] const protocol_max_table_size(&self) -> usize => self.protocol_max_table_size as usize, "Returns the active protocol-negotiated `SETTINGS_HEADER_TABLE_SIZE` upper bound.";
+    }
+
+    #[inline(always)]
+    const fn clamp_table_size_u32(sz: usize) -> u32 {
+        if sz >= NO_REQ_TABLE_SIZE_UPDATE as usize {
+            NO_REQ_TABLE_SIZE_UPDATE - 1
+        } else {
+            sz as u32
+        }
     }
 
     /// Creates a new HPACK decoder with the given `SETTINGS_HEADER_TABLE_SIZE`.
     #[inline]
     pub const fn new(protocol_max_table_size: usize) -> Self {
-        Self { dynamic: DynamicTable::new(protocol_max_table_size), protocol_max_table_size, required_table_size_update: NO_REQ_TABLE_SIZE_UPDATE, dyn_gen: 0, last_dec_sig: 0, hash_seed: 0, cache: None }
+        let cap = Self::clamp_table_size_u32(protocol_max_table_size);
+        Self { dynamic: DynamicTable::new(cap as usize), protocol_max_table_size: cap, required_table_size_update: NO_REQ_TABLE_SIZE_UPDATE, dyn_gen: 0, last_dec_sig: 0, hash_seed: 0, cache: None }
     }
 
     /// Creates a new HPACK decoder with an explicit `no_std` CSPRNG hash seed for HashDoS resistance parity with [`marbhttp_header_secure::HeaderMap::with_seed`].
@@ -510,13 +585,14 @@ impl HpackDecoder {
 
     #[inline]
     pub(crate) fn reset_for_upgrade(&mut self, protocol_max_table_size: usize) {
+        let cap = Self::clamp_table_size_u32(protocol_max_table_size);
         if !self.dynamic.is_empty() {
             self.dynamic.arena.clear();
         }
-        if self.dynamic.max_size() != protocol_max_table_size {
-            self.dynamic.set_max_size(protocol_max_table_size);
+        if self.dynamic.max_size() != cap as usize {
+            self.dynamic.set_max_size(cap as usize);
         }
-        self.protocol_max_table_size = protocol_max_table_size;
+        self.protocol_max_table_size = cap;
         self.required_table_size_update = NO_REQ_TABLE_SIZE_UPDATE;
         self.dyn_gen = self.dyn_gen.wrapping_add(1);
         self.last_dec_sig = 0;
@@ -528,24 +604,26 @@ impl HpackDecoder {
     /// Updates the protocol-negotiated `SETTINGS_HEADER_TABLE_SIZE` upper bound, enforcing RFC 7541 §4.2's mandatory size update when reduced.
     #[inline]
     pub fn set_protocol_max_table_size(&mut self, max_size: usize) {
-        self.protocol_max_table_size = max_size;
-        if max_size < self.dynamic.max_size() {
-            self.dynamic.set_max_size(max_size);
+        let cap = Self::clamp_table_size_u32(max_size);
+        self.protocol_max_table_size = cap;
+        if (cap as usize) < self.dynamic.max_size() {
+            self.dynamic.set_max_size(cap as usize);
             self.dyn_gen = self.dyn_gen.wrapping_add(1);
-            self.required_table_size_update = self.required_table_size_update.min(max_size);
+            self.required_table_size_update = self.required_table_size_update.min(cap);
             if let Some(c) = self.cache.as_deref_mut() {
                 c.clear_slots(false);
             }
         } else if self.required_table_size_update != NO_REQ_TABLE_SIZE_UPDATE {
-            self.required_table_size_update = self.required_table_size_update.min(max_size);
+            self.required_table_size_update = self.required_table_size_update.min(cap);
         }
     }
 
     #[inline]
     pub(crate) fn raise_initial_max_table_size(&mut self, max_size: usize) {
-        self.protocol_max_table_size = self.protocol_max_table_size.max(max_size);
-        if max_size > self.dynamic.max_size() {
-            self.dynamic.set_max_size(max_size);
+        let cap = Self::clamp_table_size_u32(max_size);
+        self.protocol_max_table_size = self.protocol_max_table_size.max(cap);
+        if (cap as usize) > self.dynamic.max_size() {
+            self.dynamic.set_max_size(cap as usize);
             self.dyn_gen = self.dyn_gen.wrapping_add(1);
         }
     }
@@ -730,6 +808,131 @@ impl HpackDecoder {
         self.decode_loop(block, max_header_list_size.min(u32::MAX as usize), scratch)
     }
 
+    fn decode_stream_item(&mut self, state: &mut HpackStreamState, item: &[u8], max_list: usize, scratch: &mut HeaderBlockScratch) -> Result<(), H2Error> {
+        let b = item[0];
+        if (b & 0xE0) == 0x20 {
+            ensure!(!state.seen_header, H2Error::InvalidDynamicTableSizeUpdate);
+            state.size_updates = state.size_updates.saturating_add(1);
+            ensure!(state.size_updates <= 2, H2Error::InvalidDynamicTableSizeUpdate);
+            let (new_max, _) = decode_int(item, 5)?;
+            ensure!(new_max <= self.protocol_max_table_size as usize, H2Error::InvalidDynamicTableSizeUpdate);
+            self.dynamic.set_max_size(new_max);
+            self.dyn_gen = self.dyn_gen.wrapping_add(1);
+            if self.required_table_size_update != NO_REQ_TABLE_SIZE_UPDATE && new_max <= self.required_table_size_update as usize {
+                self.required_table_size_update = NO_REQ_TABLE_SIZE_UPDATE;
+            }
+            return Ok(());
+        }
+        if !state.seen_header {
+            ensure!(self.required_table_size_update == NO_REQ_TABLE_SIZE_UPDATE, H2Error::InvalidDynamicTableSizeUpdate);
+            state.seen_header = true;
+        }
+        let hpos = scratch.len();
+        if (b & 0x80) != 0 {
+            ensure!((b & 0x7F) != 0, H2Error::InvalidTableIndex);
+            let (index, _) = decode_int_fast::<7>(item, 0)?;
+            let _ = self.decode_indexed_nonzero(index, &mut state.list_size, max_list, scratch)?;
+            return Ok(());
+        }
+        let Some((index, mut pos, mode)) = decode_lit_prefix(item, 0)? else { return Err(H2Error::InvalidDynamicTableSizeUpdate) };
+        let rem_budget = max_list.saturating_sub(state.list_size);
+        ensure!(rem_budget >= HPACK_ENTRY_OVERHEAD, H2Error::HeaderListTooLarge);
+        let max_kv = rem_budget - HPACK_ENTRY_OVERHEAD;
+        let (name_span, name_prov, name_known, rk, is_prio) = if index != 0 && index <= STATIC_LEN {
+            let (o, nl, _, pf, raw_rk) = static_entry_meta(index);
+            ensure!(nl <= max_kv, H2Error::HeaderListTooLarge);
+            (scratch.block.append_bytes_padded(STATIC_PACKED_BUF, o, nl), pf & (PROV_VALID_NAME | PROV_NON_FORBIDDEN), true, if raw_rk == RK_METHOD || raw_rk == RK_SCHEME { RK_OTHER } else { raw_rk }, false)
+        } else if index == 0 {
+            let n_huff = item.get(pos).is_some_and(|&x| (x & 0x80) != 0);
+            let (span, n, nf) = scratch.block.decode_string_with_flags::<7, 0x80>(&item[pos..], max_kv).map_err(map_str_err)?;
+            pos += n;
+            let nb = span.as_slice(scratch.block.buffer());
+            let clean_n = if (nf & HUFF_FLAG_CLEAN_NAME) != 0 { span.len != 0 } else { !n_huff && is_valid_strict_header_name(nb) };
+            let (np, rk, is_p) = classify_lit_name(nb, clean_n);
+            (span, np, clean_n, rk, is_p)
+        } else {
+            let (padded, off, _, nlen, meta) = self.dynamic.get_entry_padded(index - STATIC_LEN - 1).ok_or(H2Error::InvalidTableIndex)?;
+            ensure!(nlen <= max_kv, H2Error::HeaderListTooLarge);
+            (scratch.block.append_bytes_padded(padded, off, nlen), meta & (PROV_VALID_NAME | PROV_NON_FORBIDDEN), true, (meta >> 4) & 7, (meta & DYN_META_IS_PRIORITY) != 0)
+        };
+        let v_huff = item.get(pos).is_some_and(|&x| (x & 0x80) != 0);
+        let (val_span, _, vf) = scratch.block.decode_string_with_flags::<7, 0x80>(&item[pos..], max_kv - name_span.len as usize).map_err(map_str_err)?;
+        state.list_size += (name_span.len + val_span.len) as usize + HPACK_ENTRY_OVERHEAD;
+        let (v_ok, p_ok) = if hpos < BLOCK_HDR_MAX { classify_lit_value(rk, val_span.as_slice(scratch.block.buffer()), vf, v_huff) } else { ((vf & HUFF_FLAG_CLEAN_VALUE) != 0, (vf & HUFF_FLAG_CLEAN_PCHAR) != 0) };
+        let never_indexed = (mode & 1) != 0;
+        scratch.block.push_span_header_provenance(SpanHeader { name: name_span, value: val_span }, (name_prov & PROV_VALID_NAME) != 0, v_ok, (name_prov & PROV_NON_FORBIDDEN) != 0, p_ok, never_indexed);
+        if never_indexed && hpos < BLOCK_HDR_MAX {
+            scratch.never_indexed_mask |= 1u64 << hpos;
+        }
+        if is_prio {
+            record_priority_span(&mut scratch.priority_val, val_span);
+        }
+        if mode == 2 {
+            Self::insert_dyn_cold(
+                &mut self.dynamic,
+                &mut self.dyn_gen,
+                scratch.block.buffer(),
+                name_span,
+                val_span,
+                (name_prov as u32) | ((vf as u32) << 8) | (u32::from(name_known) << 16) | (u32::from(is_prio) << 17) | ((rk as u32) << 20),
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn decode_stream_fragment(&mut self, state: &mut HpackStreamState, frag: &[u8], scratch: &mut HeaderBlockScratch, max_header_list_size: usize) -> Result<(), H2Error> {
+        let max_list = max_header_list_size.min(u32::MAX as usize);
+        (scratch.block_stamp, scratch.slow_dirty) = (0, true);
+        scratch.reset_fast_meta();
+        if frag.is_empty() {
+            return Ok(());
+        }
+        let mut rest = frag;
+        if !state.tail.is_empty() {
+            let old_tail_len = state.tail.len();
+            let mut copied = 0usize;
+            while copied < rest.len() {
+                let take = (rest.len() - copied).min(256);
+                state.tail.extend_from_slice(&rest[copied..copied + take]);
+                copied += take;
+                if let Some(item_len) = inspect_hpack_item_len(&state.tail, max_list).map_err(|e| Self::clear_err(scratch, e))? {
+                    let mut tmp = Vec::new();
+                    core::mem::swap(&mut tmp, &mut state.tail);
+                    let res = self.decode_stream_item(state, &tmp[..item_len], max_list, scratch);
+                    tmp.clear();
+                    state.tail = tmp;
+                    res.map_err(|e| Self::clear_err(scratch, e))?;
+                    let used_from_rest = item_len.saturating_sub(old_tail_len);
+                    rest = &rest[used_from_rest..];
+                    break;
+                }
+            }
+            if !state.tail.is_empty() {
+                return Ok(());
+            }
+        }
+        let mut pos = 0usize;
+        while pos < rest.len() {
+            let Some(item_len) = inspect_hpack_item_len(&rest[pos..], max_list).map_err(|e| Self::clear_err(scratch, e))? else {
+                state.tail.extend_from_slice(&rest[pos..]);
+                break;
+            };
+            self.decode_stream_item(state, &rest[pos..pos + item_len], max_list, scratch).map_err(|e| Self::clear_err(scratch, e))?;
+            pos += item_len;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish_stream(&mut self, state: &mut HpackStreamState, scratch: &mut HeaderBlockScratch) -> Result<(), H2Error> {
+        if !state.tail.is_empty() {
+            return Err(Self::clear_err(scratch, H2Error::CompressionError));
+        }
+        if self.required_table_size_update != NO_REQ_TABLE_SIZE_UPDATE {
+            return Err(Self::clear_err(scratch, H2Error::InvalidDynamicTableSizeUpdate));
+        }
+        Ok(())
+    }
+
     #[cold]
     #[inline(never)]
     fn decode_leading_size_updates(&mut self, block: &[u8]) -> Result<usize, H2Error> {
@@ -739,10 +942,10 @@ impl HpackDecoder {
             ensure!(updates <= 2, H2Error::InvalidDynamicTableSizeUpdate);
             let (new_max, n) = decode_int(&block[pos..], 5)?;
             pos += n;
-            ensure!(new_max <= self.protocol_max_table_size, H2Error::InvalidDynamicTableSizeUpdate);
+            ensure!(new_max <= self.protocol_max_table_size as usize, H2Error::InvalidDynamicTableSizeUpdate);
             self.dynamic.set_max_size(new_max);
             self.dyn_gen = self.dyn_gen.wrapping_add(1);
-            if self.required_table_size_update != NO_REQ_TABLE_SIZE_UPDATE && new_max <= self.required_table_size_update {
+            if self.required_table_size_update != NO_REQ_TABLE_SIZE_UPDATE && new_max <= self.required_table_size_update as usize {
                 self.required_table_size_update = NO_REQ_TABLE_SIZE_UPDATE;
             }
         }
@@ -1096,27 +1299,32 @@ impl HpackDecoder {
             return Ok(false);
         }
         let wire = cache.slot_wire(slot);
-        if wire[0] != b0 && slot.wire_tail4 != btail4 {
+        let tv = slot.tail_vpos as usize;
+        let can_tail = tv > 0 && len > tv && wire[0] == b0 && wire[tv - 1] == block[tv - 1] && !(is_mru && slen <= WIRE_INLINE_MAX && len <= WIRE_INLINE_MAX && tv <= WIRE_INLINE_MAX);
+        let can_mid = slot.wire_tail4 == btail4;
+        if !can_tail && !can_mid {
             return Ok(false);
         }
         let diff_pos = first_diff_pos(wire, block);
-        let tv = slot.tail_vpos as usize;
-        if tv > 0 && len > tv && diff_pos >= tv {
-            if is_mru && slen <= WIRE_INLINE_MAX && len <= WIRE_INLINE_MAX && tv <= WIRE_INLINE_MAX {
-                return Ok(false);
-            }
+        if can_tail && diff_pos >= tv {
             Self::try_decode_varied_at(cache, slot, block, (slot.hdr_len - 1) as usize, tv, max_list, scratch)
-        } else {
+        } else if can_mid {
             Self::try_decode_prefix_mid_suffix(cache, slot, block, diff_pos, max_list, scratch)
+        } else {
+            Ok(false)
         }
     }
 
     #[inline(never)]
     fn decode_loop_other_slots(&mut self, block: &[u8], max_list: usize, scratch: &mut HeaderBlockScratch) -> Result<(), H2Error> {
         let len = block.len();
+        let mut pre_wsig = None;
         if let Some(cache) = self.cache.as_deref_mut() {
             let seed = if self.hash_seed != 0 { self.hash_seed } else { (cache.seed as u64) | 1 };
             let wsig = wire_exact_sig(block, seed);
+            if self.hash_seed != 0 {
+                pre_wsig = Some(wsig);
+            }
             let set = Lru4SectionArena::<BlockSlot, DecAuxEntry, DEC_CACHE_SETS, DEC_CACHE_SLOTS>::set_of(wsig);
             let tag = Lru4SectionArena::<BlockSlot, DecAuxEntry, DEC_CACHE_SETS, DEC_CACHE_SLOTS>::tag_of(wsig);
             if cache.arena.has_tag_in_set(set, tag) {
@@ -1138,14 +1346,22 @@ impl HpackDecoder {
                     }
                 }
             }
-            if self.required_table_size_update == NO_REQ_TABLE_SIZE_UPDATE && (block[0] & 0xE0) != 0x20 {
+            if cache.varied_slots != 0 && self.required_table_size_update == NO_REQ_TABLE_SIZE_UPDATE && (block[0] & 0xE0) != 0x20 {
                 let (b0, btail4) = (block[0], wire_tail4(block));
                 let mru_idx = (cache.mru.slot_idx as usize) & (DEC_CACHE_SLOTS - 1);
-                let (mut cands, mut nc) = ([mru_idx as u8, u8::MAX, u8::MAX, u8::MAX], 1usize);
+                let vmask = cache.varied_slots;
+                let (mut cands, mut nc) = ([u8::MAX; 4], 0usize);
+                if (vmask & (1u64 << mru_idx)) != 0 {
+                    cands[0] = mru_idx as u8;
+                    nc = 1;
+                }
                 let mut push_cand = |idx1: u8| {
-                    if idx1 != 0 && !cands[..nc].contains(&(idx1 - 1)) {
-                        cands[nc] = idx1 - 1;
-                        nc += 1;
+                    if idx1 != 0 {
+                        let ci = idx1 - 1;
+                        if (vmask & (1u64 << ci)) != 0 && !cands[..nc].contains(&ci) {
+                            cands[nc] = ci;
+                            nc += 1;
+                        }
                     }
                 };
                 push_cand(cache.tail4_idx[tail4_bucket(btail4, seed)]);
@@ -1168,7 +1384,7 @@ impl HpackDecoder {
                 }
             }
         }
-        self.decode_loop_miss(block, max_list, self.required_table_size_update == NO_REQ_TABLE_SIZE_UPDATE && (block[0] & 0xE0) != 0x20, scratch)
+        self.decode_loop_miss(block, max_list, self.required_table_size_update == NO_REQ_TABLE_SIZE_UPDATE && (block[0] & 0xE0) != 0x20, pre_wsig, scratch)
     }
 
     #[cold]
@@ -1273,14 +1489,14 @@ impl HpackDecoder {
                 return self.decode_loop_other_slots(block, max_list, scratch);
             }
         }
-        self.decode_loop_miss(block, max_list, len.wrapping_sub(1) < BLOCK_WIRE_MAX && self.required_table_size_update == NO_REQ_TABLE_SIZE_UPDATE && (block[0] & 0xE0) != 0x20, scratch)
+        self.decode_loop_miss(block, max_list, len.wrapping_sub(1) < BLOCK_WIRE_MAX && self.required_table_size_update == NO_REQ_TABLE_SIZE_UPDATE && (block[0] & 0xE0) != 0x20, None, scratch)
     }
 
     #[cold]
     #[inline(never)]
     fn cache_block_slot(
-        cache: &mut Option<Box<DecCache>>, hash_seed: u64, (block, ibuf, ihdrs): (&[u8], &[u8], &[SpanHeader]), (dyn_gen, prov, prio_val, fast_req): (u64, u64, Span, FastReqCache),
-        (reads_dyn, req_valid, ni_mask, ins_mask): (bool, bool, u64, u64), hdr_meta_in: Option<(&[u16; BLOCK_HDR_MAX], &[u16; BLOCK_HDR_MAX], &[u8; BLOCK_HDR_MAX])>,
+        cache: &mut Option<Box<DecCache>>, hash_seed: u64, pre_wsig: Option<u64>, (block, ibuf, ihdrs): (&[u8], &[u8], &[SpanHeader]), (dyn_gen, prov, prio_val, fast_req): (u64, u64, Span, FastReqCache),
+        (reads_dyn, req_valid, ni_mask, ins_mask): (bool, bool, u64, u64), hdr_meta_in: Option<(&[u16], &[u16], &[u8])>,
     ) -> u64 {
         let dc = crate::get_or_alloc_boxed(cache, || DecCache::new(hash_seed));
         let seed = if hash_seed != 0 { hash_seed } else { (dc.seed as u64) | 1 };
@@ -1300,12 +1516,13 @@ impl HpackDecoder {
         let pad_len = if bpos <= FIELD_BLOCK_INLINE_BUF { FIELD_BLOCK_INLINE_PAD } else { 0 };
         let wire_off = bpos + pad_len;
         let need = wire_off + block.len();
-        let wsig = wire_exact_sig(block, seed);
+        let wsig = pre_wsig.unwrap_or_else(|| wire_exact_sig(block, seed));
         let set = Lru4SectionArena::<BlockSlot, DecAuxEntry, DEC_CACHE_SETS, DEC_CACHE_SLOTS>::set_of(wsig);
         let victim = dc.arena.victim_idx(set);
         let ok = dc.arena.ensure_space(victim, need, hpos, DEC_POOL_MAX, DEC_AUX_MAX);
         if !ok {
             dc.mru = MruHdr::EMPTY;
+            dc.varied_slots = 0;
             return 0;
         }
         let buf_off = dc.arena.buf.len();
@@ -1355,6 +1572,7 @@ impl HpackDecoder {
         dc.arena.promote_victim(set);
         dc.set_mru(victim);
         if ins_mask == 0 && meta_len >= hpos as u8 && hpos >= 2 {
+            dc.varied_slots |= 1u64 << victim;
             let v1 = (victim + 1) as u8;
             dc.tail4_idx[tail4_bucket(tail4, seed)] = v1;
             if (tail_vpos as usize) >= 16 && block.len() >= 16 {
@@ -1363,19 +1581,21 @@ impl HpackDecoder {
             if (tail_vpos as usize) >= 8 && block.len() >= 8 {
                 dc.pfx8_idx[pfx_bucket(&block[..8], seed)] = v1;
             }
+        } else {
+            dc.varied_slots &= !(1u64 << victim);
         }
         stamp
     }
 
     #[inline(never)]
-    fn decode_loop_miss(&mut self, block: &[u8], max_list: usize, can_cache: bool, scratch: &mut HeaderBlockScratch) -> Result<(), H2Error> {
+    fn decode_loop_miss(&mut self, block: &[u8], max_list: usize, can_cache: bool, pre_wsig: Option<u64>, scratch: &mut HeaderBlockScratch) -> Result<(), H2Error> {
         let pos = if self.required_table_size_update != NO_REQ_TABLE_SIZE_UPDATE || block.first().is_some_and(|&b| (b & 0xE0) == 0x20) {
             self.decode_leading_size_updates(block).map_err(|e| Self::clear_err(scratch, e))?
         } else {
             0
         };
         let (mut pos, mut bpos, mut hpos, mut fm) = (pos, 0usize, 0usize, FastMetaAcc::new());
-        let (mut hdr_wire_off, mut hdr_name_wlen, mut hdr_meta, mut prev_pos) = ([0u16; BLOCK_HDR_MAX], [0u16; BLOCK_HDR_MAX], [0u8; BLOCK_HDR_MAX], 0usize);
+        let (mut hdr_wire_off, mut hdr_name_wlen, mut hdr_meta, mut prev_pos) = ([0u16; FIELD_BLOCK_INLINE_HDRS], [0u16; FIELD_BLOCK_INLINE_HDRS], [0u8; FIELD_BLOCK_INLINE_HDRS], 0usize);
         let max_fast_hdrs = if FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_HDRS * HPACK_ENTRY_OVERHEAD <= max_list {
             FIELD_BLOCK_INLINE_HDRS
         } else if FIELD_BLOCK_INLINE_BUF + 16 * HPACK_ENTRY_OVERHEAD <= max_list {
@@ -1478,10 +1698,11 @@ impl HpackDecoder {
                     if can_cache && hpos <= BLOCK_HDR_MAX && bpos <= BLOCK_DEC_MAX && !(reads_dyn && ins_mask != 0) {
                         scratch.block_stamp = Self::maybe_cache_decoded(
                             (cache, hash_seed, last_dec_sig),
+                            pre_wsig,
                             (block, &ibuf[..bpos], &ihdrs[..hpos]),
                             (*dyn_gen, prov, prio_val, scratch.fast_req),
                             (reads_dyn, freq_ok, ni_mask, ins_mask, prev_pos),
-                            (&hdr_wire_off, &hdr_name_wlen, &hdr_meta),
+                            (&hdr_wire_off[..hpos], &hdr_name_wlen[..hpos], &hdr_meta[..hpos]),
                         );
                     }
                     return Ok(());
@@ -1489,29 +1710,33 @@ impl HpackDecoder {
                 return self.decode_loop_slow(
                     block,
                     (pos, bpos + hpos * HPACK_ENTRY_OVERHEAD, max_list),
-                    (can_cache, reads_dyn, ins_mask),
+                    (can_cache, reads_dyn, ins_mask, pre_wsig),
                     (fm, prev_pos),
-                    (&mut hdr_wire_off, &mut hdr_name_wlen, &mut hdr_meta),
+                    (&hdr_wire_off[..hpos], &hdr_name_wlen[..hpos], &hdr_meta[..hpos]),
                     scratch,
                 );
             }
         }
         scratch.clear();
-        self.decode_loop_slow(block, (pos, 0, max_list), (can_cache, false, 0), (fm, 0), (&mut hdr_wire_off, &mut hdr_name_wlen, &mut hdr_meta), scratch)
+        self.decode_loop_slow(block, (pos, 0, max_list), (can_cache, false, 0, pre_wsig), (fm, 0), (&[], &[], &[]), scratch)
     }
 
     #[inline(never)]
     fn decode_loop_slow(
-        &mut self, block: &[u8], bounds: (usize, usize, usize), flags: (bool, bool, u64), acc: (FastMetaAcc, usize), meta: (&mut [u16; BLOCK_HDR_MAX], &mut [u16; BLOCK_HDR_MAX], &mut [u8; BLOCK_HDR_MAX]),
-        scratch: &mut HeaderBlockScratch,
+        &mut self, block: &[u8], bounds: (usize, usize, usize), flags: (bool, bool, u64, Option<u64>), acc: (FastMetaAcc, usize), meta_prefix: (&[u16], &[u16], &[u8]), scratch: &mut HeaderBlockScratch,
     ) -> Result<(), H2Error> {
-        self.decode_loop_slow_inner(block, bounds, flags, acc, meta, scratch).map_err(|e| Self::clear_err(scratch, e))
+        let (mut hdr_wire_off, mut hdr_name_wlen, mut hdr_meta) = ([0u16; BLOCK_HDR_MAX], [0u16; BLOCK_HDR_MAX], [0u8; BLOCK_HDR_MAX]);
+        let plen = meta_prefix.0.len().min(BLOCK_HDR_MAX);
+        hdr_wire_off[..plen].copy_from_slice(&meta_prefix.0[..plen]);
+        hdr_name_wlen[..plen].copy_from_slice(&meta_prefix.1[..plen]);
+        hdr_meta[..plen].copy_from_slice(&meta_prefix.2[..plen]);
+        self.decode_loop_slow_inner(block, bounds, flags, acc, (&mut hdr_wire_off, &mut hdr_name_wlen, &mut hdr_meta), scratch).map_err(|e| Self::clear_err(scratch, e))
     }
 
     #[inline]
     fn decode_loop_slow_inner(
-        &mut self, block: &[u8], (mut pos, mut list_size, max_list): (usize, usize, usize), (can_cache, mut reads_dyn, mut ins_mask): (bool, bool, u64), (mut fm, mut prev_pos): (FastMetaAcc, usize),
-        (hdr_wire_off, hdr_name_wlen, hdr_meta): (&mut [u16; BLOCK_HDR_MAX], &mut [u16; BLOCK_HDR_MAX], &mut [u8; BLOCK_HDR_MAX]), scratch: &mut HeaderBlockScratch,
+        &mut self, block: &[u8], (mut pos, mut list_size, max_list): (usize, usize, usize), (can_cache, mut reads_dyn, mut ins_mask, pre_wsig): (bool, bool, u64, Option<u64>),
+        (mut fm, mut prev_pos): (FastMetaAcc, usize), (hdr_wire_off, hdr_name_wlen, hdr_meta): (&mut [u16; BLOCK_HDR_MAX], &mut [u16; BLOCK_HDR_MAX], &mut [u8; BLOCK_HDR_MAX]), scratch: &mut HeaderBlockScratch,
     ) -> Result<(), H2Error> {
         (scratch.block_stamp, scratch.slow_dirty) = (0, true);
         scratch.reset_fast_meta();
@@ -1606,10 +1831,11 @@ impl HpackDecoder {
             }
             let stamp = Self::maybe_cache_decoded(
                 (&mut self.cache, &mut self.hash_seed, &mut self.last_dec_sig),
+                pre_wsig,
                 (block, scratch.buffer(), scratch.headers()),
                 (self.dyn_gen, prov, scratch.priority_val, scratch.fast_req),
                 (reads_dyn, freq_ok, ni_mask, ins_mask, prev_pos),
-                (hdr_wire_off, hdr_name_wlen, hdr_meta),
+                (&hdr_wire_off[..hl], &hdr_name_wlen[..hl], &hdr_meta[..hl]),
             );
             if stamp != 0 {
                 scratch.never_indexed_mask = ni_mask;
@@ -1621,25 +1847,29 @@ impl HpackDecoder {
 
     #[inline]
     fn maybe_cache_decoded(
-        (cache, hash_seed, last_dec_sig): (&mut Option<Box<DecCache>>, &mut u64, &mut u64), (block, ibuf, ihdrs): (&[u8], &[u8], &[SpanHeader]), (dyn_gen, prov, prio_val, fast_req): (u64, u64, Span, FastReqCache),
-        (reads_dyn, freq_ok, ni_mask, ins_mask, prev_pos): (bool, bool, u64, u64, usize), hdr_meta: (&[u16; BLOCK_HDR_MAX], &[u16; BLOCK_HDR_MAX], &[u8; BLOCK_HDR_MAX]),
+        (cache, hash_seed, last_dec_sig): (&mut Option<Box<DecCache>>, &mut u64, &mut u64), pre_wsig: Option<u64>, (block, ibuf, ihdrs): (&[u8], &[u8], &[SpanHeader]),
+        (dyn_gen, prov, prio_val, fast_req): (u64, u64, Span, FastReqCache), (reads_dyn, freq_ok, ni_mask, ins_mask, prev_pos): (bool, bool, u64, u64, usize), hdr_meta: (&[u16], &[u16], &[u8]),
     ) -> u64 {
         let hpos = ihdrs.len();
         let sig_slice = if hpos > 1 && prev_pos > 0 { &block[..prev_pos] } else { block };
+        let exact_pre = if !reads_dyn && sig_slice.len() == block.len() { pre_wsig } else { None };
         let ssig_fn = |dkey, seed| if hpos > 1 && ins_mask == 0 { shape_sig(block, hpos, hdr_meta.0, hdr_meta.1, dkey, seed) } else { 0 };
-        if Self::try_admit_cache(cache, hash_seed, last_dec_sig, dyn_gen, reads_dyn, sig_slice, ssig_fn) {
-            Self::cache_block_slot(cache, *hash_seed, (block, ibuf, ihdrs), (dyn_gen, prov, prio_val, fast_req), (reads_dyn, freq_ok, ni_mask, ins_mask), Some(hdr_meta))
+        if Self::try_admit_cache(cache, hash_seed, last_dec_sig, (dyn_gen, reads_dyn), sig_slice, exact_pre, ssig_fn) {
+            Self::cache_block_slot(cache, *hash_seed, pre_wsig, (block, ibuf, ihdrs), (dyn_gen, prov, prio_val, fast_req), (reads_dyn, freq_ok, ni_mask, ins_mask), Some(hdr_meta))
         } else {
             0
         }
     }
 
     #[inline]
-    fn try_admit_cache(cache: &mut Option<Box<DecCache>>, hash_seed: &mut u64, last_dec_sig: &mut u64, dyn_gen: u64, reads_dyn: bool, sig_slice: &[u8], ssig_fn: impl FnOnce(u64, u64) -> u64) -> bool {
+    fn try_admit_cache(
+        cache: &mut Option<Box<DecCache>>, hash_seed: &mut u64, last_dec_sig: &mut u64, (dyn_gen, reads_dyn): (u64, bool), sig_slice: &[u8], exact_pre: Option<u64>, ssig_fn: impl FnOnce(u64, u64) -> u64,
+    ) -> bool {
         if *hash_seed == 0 {
             *hash_seed = next_seed64();
         }
         let (dkey, seed) = (if reads_dyn { dyn_gen } else { 0 }, *hash_seed);
-        admit_or_init_sig(cache, last_dec_sig, wire_sig(sig_slice, dkey, seed), ssig_fn(dkey, seed), |c| crate::get_or_alloc_boxed(c, || DecCache::new(seed)), |dc| (&mut dc.recent_exact, &mut dc.recent_shape))
+        let sig = exact_pre.unwrap_or_else(|| wire_sig(sig_slice, dkey, seed));
+        admit_or_init_sig(cache, last_dec_sig, sig, ssig_fn(dkey, seed), |c| crate::get_or_alloc_boxed(c, || DecCache::new(seed)), |dc| (&mut dc.recent_exact, &mut dc.recent_shape))
     }
 }
