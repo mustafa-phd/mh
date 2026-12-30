@@ -309,7 +309,7 @@ static WS_GUID_WORDS: [u32; 10] = {
     w[9] = 0x8000_0000;
     w
 };
-static WS_ACCEPT_W1: [u32; 80] = {
+static WS_ACCEPT_W1_K: [u32; 80] = {
     let mut w = [0u32; 80];
     w[15] = 0x0000_01E0;
     let mut i = 16usize;
@@ -317,47 +317,160 @@ static WS_ACCEPT_W1: [u32; 80] = {
         w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
         i += 1;
     }
+    let mut j = 0usize;
+    while j < 80 {
+        let k = if j < 20 {
+            0x5A82_7999u32
+        } else if j < 40 {
+            0x6ED9_EBA1
+        } else if j < 60 {
+            0x8F1B_BCDC
+        } else {
+            0xCA62_C1D6
+        };
+        w[j] = w[j].wrapping_add(k);
+        j += 1;
+    }
     w
 };
+macro_rules! sha1_sched {
+    ($w:ident, $i:expr) => {{
+        let t = ($w[($i + 13) & 15] ^ $w[($i + 8) & 15] ^ $w[($i + 2) & 15] ^ $w[$i & 15]).rotate_left(1);
+        $w[$i & 15] = t;
+        t
+    }};
+}
+macro_rules! sha1_r0 {
+    ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $wk:expr) => {
+        $e = $e.wrapping_add($a.rotate_left(5)).wrapping_add($d ^ ($b & ($c ^ $d))).wrapping_add($wk);
+        $b = $b.rotate_left(30);
+    };
+}
+macro_rules! sha1_r1 {
+    ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $wk:expr) => {
+        $e = $e.wrapping_add($a.rotate_left(5)).wrapping_add($b ^ $c ^ $d).wrapping_add($wk);
+        $b = $b.rotate_left(30);
+    };
+}
+macro_rules! sha1_r2 {
+    ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $wk:expr) => {
+        $e = $e.wrapping_add($a.rotate_left(5)).wrapping_add(($b & $c) | ($d & ($b | $c))).wrapping_add($wk);
+        $b = $b.rotate_left(30);
+    };
+}
 #[inline(always)]
-fn sha1_compress_w(state: &mut [u32; 5], w: &[u32; 80]) {
+fn sha1_compress_block0(state: &mut [u32; 5], w: &mut [u32; 16]) {
+    const K0: u32 = 0x5A82_7999;
+    const K1: u32 = 0x6ED9_EBA1;
+    const K2: u32 = 0x8F1B_BCDC;
+    const K3: u32 = 0xCA62_C1D6;
     let [mut a, mut b, mut c, mut d, mut e] = *state;
-    for (i, &wi) in w.iter().enumerate() {
-        let (f, k) = match i {
-            0..20 => (d ^ (b & (c ^ d)), 0x5A82_7999u32),
-            20..40 => (b ^ c ^ d, 0x6ED9_EBA1),
-            40..60 => ((b & c) | (d & (b | c)), 0x8F1B_BCDC),
-            _ => (b ^ c ^ d, 0xCA62_C1D6),
-        };
-        (e, d, c, b, a) = (d, c, b.rotate_left(30), a, a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(wi));
+    let mut i = 0usize;
+    while i < 15 {
+        sha1_r0!(a, b, c, d, e, w[i].wrapping_add(K0));
+        sha1_r0!(e, a, b, c, d, w[i + 1].wrapping_add(K0));
+        sha1_r0!(d, e, a, b, c, w[i + 2].wrapping_add(K0));
+        sha1_r0!(c, d, e, a, b, w[i + 3].wrapping_add(K0));
+        sha1_r0!(b, c, d, e, a, w[i + 4].wrapping_add(K0));
+        i += 5;
     }
-    for (s, v) in state.iter_mut().zip([a, b, c, d, e]) {
-        *s = s.wrapping_add(v);
+    sha1_r0!(a, b, c, d, e, w[15].wrapping_add(K0));
+    sha1_r0!(e, a, b, c, d, sha1_sched!(w, 16).wrapping_add(K0));
+    sha1_r0!(d, e, a, b, c, sha1_sched!(w, 17).wrapping_add(K0));
+    sha1_r0!(c, d, e, a, b, sha1_sched!(w, 18).wrapping_add(K0));
+    sha1_r0!(b, c, d, e, a, sha1_sched!(w, 19).wrapping_add(K0));
+    i = 20;
+    while i < 40 {
+        sha1_r1!(a, b, c, d, e, sha1_sched!(w, i).wrapping_add(K1));
+        sha1_r1!(e, a, b, c, d, sha1_sched!(w, i + 1).wrapping_add(K1));
+        sha1_r1!(d, e, a, b, c, sha1_sched!(w, i + 2).wrapping_add(K1));
+        sha1_r1!(c, d, e, a, b, sha1_sched!(w, i + 3).wrapping_add(K1));
+        sha1_r1!(b, c, d, e, a, sha1_sched!(w, i + 4).wrapping_add(K1));
+        i += 5;
     }
+    while i < 60 {
+        sha1_r2!(a, b, c, d, e, sha1_sched!(w, i).wrapping_add(K2));
+        sha1_r2!(e, a, b, c, d, sha1_sched!(w, i + 1).wrapping_add(K2));
+        sha1_r2!(d, e, a, b, c, sha1_sched!(w, i + 2).wrapping_add(K2));
+        sha1_r2!(c, d, e, a, b, sha1_sched!(w, i + 3).wrapping_add(K2));
+        sha1_r2!(b, c, d, e, a, sha1_sched!(w, i + 4).wrapping_add(K2));
+        i += 5;
+    }
+    while i < 80 {
+        sha1_r1!(a, b, c, d, e, sha1_sched!(w, i).wrapping_add(K3));
+        sha1_r1!(e, a, b, c, d, sha1_sched!(w, i + 1).wrapping_add(K3));
+        sha1_r1!(d, e, a, b, c, sha1_sched!(w, i + 2).wrapping_add(K3));
+        sha1_r1!(c, d, e, a, b, sha1_sched!(w, i + 3).wrapping_add(K3));
+        sha1_r1!(b, c, d, e, a, sha1_sched!(w, i + 4).wrapping_add(K3));
+        i += 5;
+    }
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+    state[4] = state[4].wrapping_add(e);
+}
+#[inline(always)]
+fn sha1_compress_precomputed(state: &mut [u32; 5], wk: &[u32; 80]) {
+    let [mut a, mut b, mut c, mut d, mut e] = *state;
+    let mut i = 0usize;
+    while i < 20 {
+        sha1_r0!(a, b, c, d, e, wk[i]);
+        sha1_r0!(e, a, b, c, d, wk[i + 1]);
+        sha1_r0!(d, e, a, b, c, wk[i + 2]);
+        sha1_r0!(c, d, e, a, b, wk[i + 3]);
+        sha1_r0!(b, c, d, e, a, wk[i + 4]);
+        i += 5;
+    }
+    while i < 40 {
+        sha1_r1!(a, b, c, d, e, wk[i]);
+        sha1_r1!(e, a, b, c, d, wk[i + 1]);
+        sha1_r1!(d, e, a, b, c, wk[i + 2]);
+        sha1_r1!(c, d, e, a, b, wk[i + 3]);
+        sha1_r1!(b, c, d, e, a, wk[i + 4]);
+        i += 5;
+    }
+    while i < 60 {
+        sha1_r2!(a, b, c, d, e, wk[i]);
+        sha1_r2!(e, a, b, c, d, wk[i + 1]);
+        sha1_r2!(d, e, a, b, c, wk[i + 2]);
+        sha1_r2!(c, d, e, a, b, wk[i + 3]);
+        sha1_r2!(b, c, d, e, a, wk[i + 4]);
+        i += 5;
+    }
+    while i < 80 {
+        sha1_r1!(a, b, c, d, e, wk[i]);
+        sha1_r1!(e, a, b, c, d, wk[i + 1]);
+        sha1_r1!(d, e, a, b, c, wk[i + 2]);
+        sha1_r1!(c, d, e, a, b, wk[i + 3]);
+        sha1_r1!(b, c, d, e, a, wk[i + 4]);
+        i += 5;
+    }
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+    state[4] = state[4].wrapping_add(e);
 }
 #[inline]
 fn sha1_ws_accept_digest(key: &[u8; 24]) -> [u8; 20] {
-    let mut w0 = [0u32; 80];
-    let mut i = 0usize;
-    while i < 6 {
-        w0[i] = u32::from_be_bytes([key[i * 4], key[i * 4 + 1], key[i * 4 + 2], key[i * 4 + 3]]);
-        i += 1;
-    }
+    let mut w0 = [0u32; 16];
+    w0[0] = u32::from_be_bytes([key[0], key[1], key[2], key[3]]);
+    w0[1] = u32::from_be_bytes([key[4], key[5], key[6], key[7]]);
+    w0[2] = u32::from_be_bytes([key[8], key[9], key[10], key[11]]);
+    w0[3] = u32::from_be_bytes([key[12], key[13], key[14], key[15]]);
+    w0[4] = u32::from_be_bytes([key[16], key[17], key[18], key[19]]);
+    w0[5] = u32::from_be_bytes([key[20], key[21], key[22], key[23]]);
     w0[6..16].copy_from_slice(&WS_GUID_WORDS);
-    i = 16;
-    while i < 80 {
-        w0[i] = (w0[i - 3] ^ w0[i - 8] ^ w0[i - 14] ^ w0[i - 16]).rotate_left(1);
-        i += 1;
-    }
     let mut state = [0x6745_2301u32, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
-    sha1_compress_w(&mut state, &w0);
-    sha1_compress_w(&mut state, &WS_ACCEPT_W1);
+    sha1_compress_block0(&mut state, &mut w0);
+    sha1_compress_precomputed(&mut state, &WS_ACCEPT_W1_K);
     let mut digest = [0u8; 20];
-    i = 0;
-    while i < 5 {
-        digest[i * 4..i * 4 + 4].copy_from_slice(&state[i].to_be_bytes());
-        i += 1;
-    }
+    digest[0..4].copy_from_slice(&state[0].to_be_bytes());
+    digest[4..8].copy_from_slice(&state[1].to_be_bytes());
+    digest[8..12].copy_from_slice(&state[2].to_be_bytes());
+    digest[12..16].copy_from_slice(&state[3].to_be_bytes());
+    digest[16..20].copy_from_slice(&state[4].to_be_bytes());
     digest
 }
 def_ws_b64!(

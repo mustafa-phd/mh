@@ -561,20 +561,19 @@ impl HeaderMap {
         if headers.is_empty() {
             return Ok(());
         }
-        if self.len == 0 {
-            ensure!(headers.len() < SLOT_NONE as usize, SecureError::TooLarge);
-            let (mut total_bytes, mut max_n, mut max_v) = (0u64, 0u32, 0u32);
-            for h in headers {
-                if CHECK_BOUNDS_UPFRONT {
-                    let n_end = (h.name.off as u64) + (h.name.len as u64);
-                    let v_end = (h.value.off as u64) + (h.value.len as u64);
-                    ensure!(n_end <= buf.len() as u64 && v_end <= buf.len() as u64, SecureError::Parse(ParseError::Invalid));
-                }
-                total_bytes += h.name.len as u64 + h.value.len as u64;
-                max_n = max_n.max(h.name.len);
-                max_v = max_v.max(h.value.len);
+        let (mut total_bytes, mut max_n, mut max_v) = (0u64, 0u32, 0u32);
+        for h in headers {
+            if CHECK_BOUNDS_UPFRONT {
+                let n_end = (h.name.off as u64) + (h.name.len as u64);
+                let v_end = (h.value.off as u64) + (h.value.len as u64);
+                ensure!(n_end <= buf.len() as u64 && v_end <= buf.len() as u64, SecureError::Parse(ParseError::Invalid));
             }
-            ensure!(total_bytes <= u32::MAX as u64, SecureError::TooLarge);
+            total_bytes += h.name.len as u64 + h.value.len as u64;
+            max_n = max_n.max(h.name.len);
+            max_v = max_v.max(h.value.len);
+        }
+        if self.len == 0 {
+            ensure!(headers.len() < SLOT_NONE as usize && total_bytes <= u32::MAX as u64, SecureError::TooLarge);
             self.buf.reserve(total_bytes as usize);
             self.entries.reserve(headers.len());
             let mut guard = self.extend_guard();
@@ -615,13 +614,17 @@ impl HeaderMap {
             guard.armed = false;
             return Ok(());
         }
+        ensure!((self.buf.len() as u64).checked_add(total_bytes).is_some_and(|s| s <= u32::MAX as u64), SecureError::TooLarge);
+        let fits_without_free_list = self.entries.len().checked_add(headers.len()).is_some_and(|n| n <= SLOT_NONE as usize);
+        self.buf.reserve(total_bytes as usize);
         self.entries.reserve(headers.len());
         let mut guard = self.extend_guard();
         headers.iter().enumerate().try_for_each(|(i, h)| {
             let (n, v, known, us, sens) = resolve(i, h)?;
             let map = &mut *guard.map;
-            ensure!(map.buf.len().checked_add(n.len()).and_then(|s| s.checked_add(v.len())).is_some_and(|s| s <= u32::MAX as usize), SecureError::TooLarge);
-            ensure!(map.free_head != SLOT_NONE || map.entries.len() < SLOT_NONE as usize, SecureError::TooLarge);
+            if !fits_without_free_list {
+                ensure!(map.free_head != SLOT_NONE || map.entries.len() < SLOT_NONE as usize, SecureError::TooLarge);
+            }
             map.may_have_underscore |= us;
             if known.is_none() {
                 map.may_have_custom_uppercase |= has_ascii_upper(n);
@@ -683,7 +686,7 @@ impl HeaderMap {
     #[doc(hidden)]
     pub fn _extend_from_prevalidated_spans(&mut self, buf: &[u8], headers: &[Header], mut meta: impl FnMut(usize) -> (Option<KnownHeader>, bool, bool)) -> Result<(), SecureError> {
         self.extend_spans_inner::<true>(buf, headers, |i, h| {
-            let (n, v) = (h.name.get(buf).ok_or(SecureError::Parse(ParseError::Invalid))?, h.value.get(buf).ok_or(SecureError::Parse(ParseError::Invalid))?);
+            let (n, v) = (h.name.as_slice(buf), h.value.as_slice(buf));
             let (known, us, sens) = meta(i);
             Ok((n, v, known, us, sens))
         })
@@ -703,7 +706,10 @@ impl HeaderMap {
         if headers.len() <= 64 {
             let reg_mask = if reg.len() == 64 { u64::MAX } else { ((1u64 << reg.len()) - 1) << reg_start };
             if (prevalidated_mask & reg_mask) == reg_mask {
-                return self._extend_from_prevalidated_spans(buf, reg, |j| (classify_known_header(reg[j].name.as_slice(buf)), false, is_sensitive(reg_start + j)));
+                return self.extend_spans_inner::<true>(buf, reg, |j, h| {
+                    let (n, v) = (h.name.as_slice(buf), h.value.as_slice(buf));
+                    Ok((n, v, classify_known_header(n), false, is_sensitive(reg_start + j)))
+                });
             }
         }
         for (i, h) in reg.iter().enumerate() {

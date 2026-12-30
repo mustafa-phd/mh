@@ -1461,4 +1461,24 @@ mod uri_rfc_guards {
             assert_eq!(dt(y, mo, d, h, mi, s).to_imf_fixdate(), None);
         }
     }
+
+    #[test]
+    fn stage_buf_atomic_rollback_after_spill() {
+        use marbhttp_header_secure::binary_http::StageBufN;
+        use marbhttp_header_secure::{write_atomic, ByteSink};
+
+        let mut stage = StageBufN::<8>::new(0);
+        let res: Result<usize, ()> = write_atomic(&mut stage, |s| {
+            s.try_extend_from_slice(b"1234").unwrap();
+            s.try_extend_from_slice(b"567890123456").unwrap();
+            assert_eq!(s.len(), 16);
+            Err(())
+        });
+        assert_eq!(res, Err(()));
+        assert_eq!(stage.len(), 0);
+        assert!(stage.payload_from(0).is_empty());
+
+        stage.try_extend_from_slice(b"ok").unwrap();
+        assert_eq!(stage.payload_from(0), b"ok");
+    }
 }

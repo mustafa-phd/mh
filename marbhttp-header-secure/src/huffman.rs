@@ -942,13 +942,13 @@ pub fn huffman_decode_into_slice(input: &[u8], dst: &mut [u8]) -> Result<usize, 
 }
 #[cold]
 #[inline(never)]
-fn huffman_decode_sink_chunked(input: &[u8], out: &mut dyn ByteSink, max_possible: usize, rem_limit: usize) -> Result<(usize, u8), HuffmanError> {
+fn huffman_decode_sink_chunked<S: ByteSink + ?Sized>(input: &[u8], out: &mut S, max_possible: usize, rem_limit: usize) -> Result<(usize, u8), HuffmanError> {
     if out.is_unbounded() {
         out.reserve(max_possible.min(rem_limit));
     }
     let mut fl = 0u8;
     let written = write_atomic(out, |o| {
-        let mut buf = [0u8; 264];
+        let mut buf = [0u8; 520];
         let mut overflow = false;
         let res = huffman_decode_fast_core_chunked(input, &mut buf, rem_limit, |chunk| {
             if !overflow && o.try_extend_from_slice(chunk).is_err() {
@@ -964,28 +964,60 @@ fn huffman_decode_sink_chunked(input: &[u8], out: &mut dyn ByteSink, max_possibl
     Ok((written, fl))
 }
 #[inline(never)]
-fn huffman_decode_sink_dyn(input: &[u8], out: &mut dyn ByteSink, max_out_len: usize) -> Result<(usize, u8), HuffmanError> {
+fn huffman_decode_sink_slow<S: ByteSink + ?Sized>(input: &[u8], out: &mut S, max_out_len: usize) -> Result<(usize, u8), HuffmanError> {
     let (old_len, max_possible) = (out.len(), input.len().saturating_mul(8) / 5);
     let rem_limit = max_out_len.saturating_sub(old_len);
-    if rem_limit >= max_possible && max_possible <= 256 {
-        let mut tmp = [0u8; 264];
-        let (n, fl) = huffman_decode_into_slice_checked(input, &mut tmp)?;
-        out.try_extend_from_slice(&tmp[..n]).map_err(|_| HuffmanError::OutputTooLarge)?;
-        return Ok((n, fl));
+    if rem_limit >= max_possible {
+        if !out.claim_is_zero_fill()
+            && let Some(dst) = out.try_claim_slice(max_possible)
+        {
+            return match huffman_decode_into_slice_checked(input, dst) {
+                Ok((n, fl)) => {
+                    out.truncate(old_len + n);
+                    Ok((n, fl))
+                }
+                Err(e) => {
+                    out.truncate(old_len);
+                    Err(e)
+                }
+            };
+        }
+        if max_possible <= 256 {
+            let mut tmp = [0u8; 264];
+            let (n, fl) = huffman_decode_into_slice_checked(input, &mut tmp)?;
+            out.try_extend_from_slice(&tmp[..n]).map_err(|_| HuffmanError::OutputTooLarge)?;
+            return Ok((n, fl));
+        }
     }
     huffman_decode_sink_chunked(input, out, max_possible, rem_limit)
 }
 #[inline(always)]
 fn huffman_decode_sink<S: ByteSink + ?Sized>(input: &[u8], out: &mut S, max_out_len: usize) -> Result<(usize, u8), HuffmanError> {
-    let max_possible = input.len().saturating_mul(8) / 5;
-    let rem_limit = max_out_len.saturating_sub(out.len());
-    if rem_limit >= max_possible && max_possible <= 64 {
-        let mut tmp = [0u8; 72];
-        let (n, fl) = huffman_decode_into_slice_checked(input, &mut tmp)?;
-        out.try_extend_from_slice(&tmp[..n]).map_err(|_| HuffmanError::OutputTooLarge)?;
-        return Ok((n, fl));
+    let (old_len, max_possible) = (out.len(), input.len().saturating_mul(8) / 5);
+    let rem_limit = max_out_len.saturating_sub(old_len);
+    if rem_limit >= max_possible {
+        if !out.claim_is_zero_fill()
+            && let Some(dst) = out.try_claim_slice(max_possible)
+        {
+            return match huffman_decode_into_slice_checked(input, dst) {
+                Ok((n, fl)) => {
+                    out.truncate(old_len + n);
+                    Ok((n, fl))
+                }
+                Err(e) => {
+                    out.truncate(old_len);
+                    Err(e)
+                }
+            };
+        }
+        if max_possible <= 64 {
+            let mut tmp = [0u8; 72];
+            let (n, fl) = huffman_decode_into_slice_checked(input, &mut tmp)?;
+            out.try_extend_from_slice(&tmp[..n]).map_err(|_| HuffmanError::OutputTooLarge)?;
+            return Ok((n, fl));
+        }
     }
-    huffman_decode_sink_dyn(input, &mut crate::sink::DynSinkRef(out), max_out_len)
+    huffman_decode_sink_slow(input, out, max_out_len)
 }
 #[cfg(feature = "alloc")]
 #[inline]

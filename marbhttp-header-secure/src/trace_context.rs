@@ -230,6 +230,23 @@ impl<'a> Tracestate<'a> {
     }
 
     fn append_header_inner(&mut self, input: &'a [u8]) -> Result<(), TraceContextError> {
+        const SEEN_EMPTY: u8 = 0xFF;
+        #[inline(always)]
+        fn hash_key(k: &[u8]) -> usize {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for &b in k {
+                h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+            }
+            ((h ^ (h >> 32)) as usize) & 63
+        }
+        let mut seen = [SEEN_EMPTY; 64];
+        for (idx, &(k, _)) in self.as_slice().iter().enumerate() {
+            let mut slot = hash_key(k);
+            while seen[slot] != SEEN_EMPTY {
+                slot = (slot + 1) & 63;
+            }
+            seen[slot] = idx as u8;
+        }
         let (len, mut i) = (input.len(), 0usize);
         while i < len {
             while i < len && matches!(input[i], b' ' | b'\t' | b',') {
@@ -302,11 +319,14 @@ impl<'a> Tracestate<'a> {
             let val_len = val_end - val_start;
             ensure!((1..=256).contains(&val_len), TraceContextError::InvalidValue);
             let val = &input[val_start..val_end];
-            for &(existing_k, _) in self.as_slice() {
-                ensure!(existing_k != key, TraceContextError::DuplicateKey);
+            let mut slot = hash_key(key);
+            while seen[slot] != SEEN_EMPTY {
+                ensure!(self.entries[seen[slot] as usize].0 != key, TraceContextError::DuplicateKey);
+                slot = (slot + 1) & 63;
             }
             let n = self.len as usize;
             ensure!(n < MAX_TRACESTATE_MEMBERS, TraceContextError::TooManyMembers);
+            seen[slot] = n as u8;
             self.entries[n] = (key, val);
             self.len = (n + 1) as u8;
             if i < len {

@@ -476,9 +476,8 @@ impl<const N: usize> ByteSink for StageBufN<N> {
     }
     #[inline(always)]
     fn truncate(&mut self, len: usize) {
-        if self.spilled.is_empty() {
-            self.pos = self.pos.min(len);
-        } else {
+        self.pos = self.pos.min(len);
+        if !self.spilled.is_empty() {
             self.spilled.truncate(len);
         }
     }

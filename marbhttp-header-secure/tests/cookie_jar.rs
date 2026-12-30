@@ -349,3 +349,45 @@ fn cookie_jar_chips_partition_key_isolation_and_lifecycle() {
     let is_psl = |d: &[u8]| d == b"co.uk";
     assert_eq!(jar.store_raw_in_context_with_psl(b"sup=1; Domain=co.uk; Path=/; Secure; SameSite=None; Partitioned", (b"app.co.uk", b"/", true), NOW + 10, ctx_site_a, is_psl), Ok(false));
 }
+
+#[test]
+fn cookie_jar_insecure_subdomain_cannot_attack_parent_host_only_secure_cookie() {
+    let mut jar = CookieJar::with_seed(0x5ec0_495a);
+
+    // Parent HTTPS origin sets a host-only Secure cookie on example.com (Path=/).
+    assert_eq!(jar.store_raw(b"sid=secret_parent; Secure; Path=/", b"example.com", b"/", true, NOW), Ok(true));
+    // Also set a host-only Secure cookie on a subpath /app.
+    assert_eq!(jar.store_raw(b"app_tok=secret_app; Secure; Path=/app", b"example.com", b"/app", true, NOW), Ok(true));
+    // Also set a host-only Secure cookie on intermediate subdomain b.example.com.
+    assert_eq!(jar.store_raw(b"mid=secret_mid; Secure; Path=/", b"b.example.com", b"/", true, NOW), Ok(true));
+    assert_eq!(jar.len(), 3);
+
+    // 1. Overwrite / downgrade attempt from insecure HTTP subdomain using Domain=example.com.
+    assert_eq!(jar.store_raw(b"sid=evil; Domain=example.com; Path=/", b"sub.example.com", b"/", false, NOW + 1), Ok(false));
+    // 2. Deletion attempt via Max-Age=0 from insecure HTTP subdomain.
+    assert_eq!(jar.store_raw(b"sid=gone; Domain=example.com; Path=/; Max-Age=0", b"sub.example.com", b"/", false, NOW + 1), Ok(false));
+    // 3. Deletion attempt via past Expires from insecure HTTP subdomain.
+    assert_eq!(jar.store_raw(b"sid=gone; Domain=example.com; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT", b"sub.example.com", b"/", false, NOW + 1), Ok(false));
+    // 4. Subpath shadowing: parent has Path=/, HTTP subdomain tries Domain=example.com; Path=/admin.
+    assert_eq!(jar.store_raw(b"sid=shadow; Domain=example.com; Path=/admin", b"sub.example.com", b"/admin", false, NOW + 1), Ok(false));
+    // 5. Reverse subpath shadowing: parent has Path=/app, HTTP subdomain tries Domain=example.com; Path=/.
+    assert_eq!(jar.store_raw(b"app_tok=shadow_root; Domain=example.com; Path=/", b"sub.example.com", b"/", false, NOW + 1), Ok(false));
+    // 6. Subpath shadowing under /app/v1: parent has Path=/app, HTTP subdomain tries Domain=example.com; Path=/app/v1.
+    assert_eq!(jar.store_raw(b"app_tok=shadow_sub; Domain=example.com; Path=/app/v1", b"sub.example.com", b"/app/v1", false, NOW + 1), Ok(false));
+    // 7. Multi-level subdomain (a.b.example.com) targeting Domain=example.com must NOT shadow intermediate b.example.com's host-only Secure cookie.
+    assert_eq!(jar.store_raw(b"mid=evil_mid; Domain=example.com; Path=/", b"a.b.example.com", b"/", false, NOW + 1), Ok(false));
+
+    // Verify all 3 original Secure cookies remain intact and untouched!
+    assert_eq!(jar.len(), 3);
+    assert_eq!(header_of(&jar, b"example.com", b"/app/v1", true, NOW + 2), b"app_tok=secret_app; sid=secret_parent");
+    assert_eq!(header_of(&jar, b"b.example.com", b"/", true, NOW + 2), b"mid=secret_mid");
+    assert_eq!(header_of(&jar, b"example.com", b"/admin", true, NOW + 2), b"sid=secret_parent");
+
+    // Non-conflicting cookie name from HTTP subdomain on Domain=example.com IS still allowed.
+    assert_eq!(jar.store_raw(b"other=ok; Domain=example.com; Path=/", b"sub.example.com", b"/", false, NOW + 2), Ok(true));
+    assert_eq!(header_of(&jar, b"example.com", b"/", false, NOW + 2), b"other=ok");
+
+    // Non-overlapping path on same name IS still allowed (e.g. parent has /app, HTTP sets /other).
+    assert_eq!(jar.store_raw(b"app_tok=unrelated; Domain=example.com; Path=/other", b"sub.example.com", b"/other", false, NOW + 2), Ok(true));
+    assert_eq!(header_of(&jar, b"example.com", b"/app", true, NOW + 2), b"app_tok=secret_app; sid=secret_parent; other=ok");
+}

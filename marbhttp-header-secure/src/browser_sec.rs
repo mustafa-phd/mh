@@ -10,7 +10,7 @@
 //! assert_eq!(XContentTypeOptions::parse(b"nosniff").unwrap(), XContentTypeOptions::NoSniff);
 //! ```
 
-use crate::{doc_err_enum, ensure, sfv, sink::write_atomic, trim_ows, ByteSink, SinkOverflow, SliceSink, TypedHeader, TypedHeaderName};
+use crate::{doc_err_enum, ensure, sfv, sink::write_atomic, trim_ows, ByteSink, SinkOverflow, TypedHeader, TypedHeaderName};
 
 doc_err_enum! { /// Error returned when parsing or encoding a browser security or Fetch Metadata header.
 #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum BrowserSecError {
@@ -199,41 +199,43 @@ impl ClearSiteData {
         Ok(Self(mask))
     }
 
-    #[inline(never)]
-    fn encode_dyn(self, out: &mut dyn ByteSink) -> Result<usize, BrowserSecError> {
+    #[inline]
+    fn format_into_buf(self, buf: &mut [u8; 80]) -> Result<usize, BrowserSecError> {
         ensure!(!self.is_empty(), BrowserSecError::Empty);
         if self.contains(Self::ALL) {
-            out.try_extend_from_slice(b"\"*\"")?;
+            buf[..3].copy_from_slice(b"\"*\"");
             return Ok(3);
         }
-        static DIRECTIVES: [(ClearSiteData, &[u8]); 5] = [
+        const DIRECTIVES: [(ClearSiteData, &[u8]); 5] = [
             (ClearSiteData::CACHE, b"\"cache\""),
             (ClearSiteData::COOKIES, b"\"cookies\""),
             (ClearSiteData::STORAGE, b"\"storage\""),
             (ClearSiteData::EXECUTION_CONTEXTS, b"\"executionContexts\""),
             (ClearSiteData::CLIENT_HINTS, b"\"clientHints\""),
         ];
-        write_atomic(out, |s| {
-            let mut written_any = false;
-            for &(flag, wire) in &DIRECTIVES {
-                if self.contains(flag) {
-                    if written_any {
-                        s.try_extend_from_slice(b", ")?;
-                    }
-                    s.try_extend_from_slice(wire)?;
-                    written_any = true;
+        let mut pos = 0usize;
+        for &(flag, wire) in &DIRECTIVES {
+            if self.contains(flag) {
+                if pos > 0 {
+                    buf[pos..pos + 2].copy_from_slice(b", ");
+                    pos += 2;
                 }
+                buf[pos..pos + wire.len()].copy_from_slice(wire);
+                pos += wire.len();
             }
-            Ok(())
-        })
+        }
+        Ok(pos)
     }
 
     /// Transactionally encodes this `Clear-Site-Data` value into `out`.
     ///
     /// When [`Self::ALL`] is set, emits canonical `"*"` without duplicate directives.
-    #[inline(always)]
+    #[inline]
     pub fn encode<S: ByteSink + ?Sized>(self, out: &mut S) -> Result<usize, BrowserSecError> {
-        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
+        let mut buf = [0u8; 80];
+        let n = self.format_into_buf(&mut buf)?;
+        out.try_extend_from_slice(&buf[..n])?;
+        Ok(n)
     }
 }
 
@@ -255,9 +257,8 @@ impl core::ops::BitOrAssign for ClearSiteData {
 impl core::fmt::Display for ClearSiteData {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let mut buf = [0u8; 80];
-        let mut sink = SliceSink::new(&mut buf);
-        let n = self.encode(&mut sink).map_err(|_| core::fmt::Error)?;
-        f.write_str(core::str::from_utf8(&sink.as_slice()[..n]).map_err(|_| core::fmt::Error)?)
+        let n = self.format_into_buf(&mut buf).map_err(|_| core::fmt::Error)?;
+        f.write_str(core::str::from_utf8(&buf[..n]).map_err(|_| core::fmt::Error)?)
     }
 }
 
@@ -382,8 +383,44 @@ pub enum PermissionsAllowlist<'a> {
     Origins(&'a [&'a [u8]]),
 }
 
-#[inline(never)]
-fn encode_permissions_policy_dyn(directives: &[(&[u8], PermissionsAllowlist<'_>)], out: &mut dyn ByteSink) -> Result<usize, BrowserSecError> {
+#[inline]
+fn write_permissions_directive<S: ByteSink + ?Sized>(s: &mut S, emitted: bool, feat: &[u8], allowlist: PermissionsAllowlist<'_>) -> Result<(), BrowserSecError> {
+    if emitted {
+        s.try_extend_from_slice(b", ")?;
+    }
+    s.try_extend_from_slice(feat)?;
+    match allowlist {
+        PermissionsAllowlist::None => s.try_extend_from_slice(b"=()")?,
+        PermissionsAllowlist::All => s.try_extend_from_slice(b"=*")?,
+        PermissionsAllowlist::SelfOnly => s.try_extend_from_slice(b"=(self)")?,
+        PermissionsAllowlist::SelfAndOrigins(origins) | PermissionsAllowlist::Origins(origins) => {
+            let with_self = matches!(allowlist, PermissionsAllowlist::SelfAndOrigins(_));
+            s.try_extend_from_slice(if with_self { b"=(self" } else { b"=(" })?;
+            for (oi, &orig) in origins.iter().enumerate() {
+                if with_self || oi > 0 {
+                    s.try_push(b' ')?;
+                }
+                s.try_push(b'"')?;
+                s.try_extend_from_slice(orig)?;
+                s.try_push(b'"')?;
+            }
+            s.try_push(b')')?;
+        }
+    }
+    Ok(())
+}
+
+#[inline(always)]
+fn hash_perm_key(k: &[u8]) -> usize {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in k {
+        h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+    }
+    ((h ^ (h >> 32)) as usize) & 127
+}
+
+#[inline]
+fn validate_permissions_directives(directives: &[(&[u8], PermissionsAllowlist<'_>)]) -> Result<(), BrowserSecError> {
     ensure!(!directives.is_empty(), BrowserSecError::Empty);
     for &(feat, allowlist) in directives {
         ensure!(sfv::is_valid_key(feat), BrowserSecError::InvalidValue);
@@ -396,35 +433,55 @@ fn encode_permissions_policy_dyn(directives: &[(&[u8], PermissionsAllowlist<'_>)
             }
         }
     }
-    write_atomic(out, |s| -> Result<(), BrowserSecError> {
+    Ok(())
+}
+
+#[inline]
+fn encode_permissions_policy<S: ByteSink + ?Sized>(directives: &[(&[u8], PermissionsAllowlist<'_>)], out: &mut S) -> Result<usize, BrowserSecError> {
+    validate_permissions_directives(directives)?;
+    if directives.len() <= 64 {
+        const EMPTY: u8 = 0xFF;
+        let mut table = [EMPTY; 128];
+        let mut last_idx = [0u8; 64];
+        let mut is_first = 0u64;
+        for (idx, &(feat, _)) in directives.iter().enumerate() {
+            let mut slot = hash_perm_key(feat);
+            loop {
+                let cur = table[slot];
+                if cur == EMPTY {
+                    table[slot] = idx as u8;
+                    last_idx[idx] = idx as u8;
+                    is_first |= 1u64 << idx;
+                    break;
+                }
+                if directives[cur as usize].0 == feat {
+                    last_idx[cur as usize] = idx as u8;
+                    break;
+                }
+                slot = (slot + 1) & 127;
+            }
+        }
+        return write_atomic(out, |s| {
+            let mut emitted = false;
+            let mut bits = is_first;
+            while bits != 0 {
+                let idx = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let (feat, allowlist) = (directives[idx].0, directives[last_idx[idx] as usize].1);
+                write_permissions_directive(s, emitted, feat, allowlist)?;
+                emitted = true;
+            }
+            Ok(())
+        });
+    }
+    write_atomic(out, |s| {
         let mut emitted = false;
         for (idx, &(feat, _)) in directives.iter().enumerate() {
             if directives[..idx].iter().any(|&(k, _)| k == feat) {
                 continue;
             }
             let allowlist = directives[idx..].iter().rev().find(|&&(k, _)| k == feat).map_or(directives[idx].1, |&(_, a)| a);
-            if emitted {
-                s.try_extend_from_slice(b", ")?;
-            }
-            s.try_extend_from_slice(feat)?;
-            match allowlist {
-                PermissionsAllowlist::None => s.try_extend_from_slice(b"=()")?,
-                PermissionsAllowlist::All => s.try_extend_from_slice(b"=*")?,
-                PermissionsAllowlist::SelfOnly => s.try_extend_from_slice(b"=(self)")?,
-                PermissionsAllowlist::SelfAndOrigins(origins) | PermissionsAllowlist::Origins(origins) => {
-                    let with_self = matches!(allowlist, PermissionsAllowlist::SelfAndOrigins(_));
-                    s.try_extend_from_slice(if with_self { b"=(self" } else { b"=(" })?;
-                    for (oi, &orig) in origins.iter().enumerate() {
-                        if with_self || oi > 0 {
-                            s.try_push(b' ')?;
-                        }
-                        s.try_push(b'"')?;
-                        s.try_extend_from_slice(orig)?;
-                        s.try_push(b'"')?;
-                    }
-                    s.try_push(b')')?;
-                }
-            }
+            write_permissions_directive(s, emitted, feat, allowlist)?;
             emitted = true;
         }
         Ok(())
@@ -504,9 +561,9 @@ impl<'a, const N: usize> PermissionsPolicyBuilder<'a, N> {
     }
 
     /// Validates and transactionally encodes all directives into `out` via [`crate::sfv::encode_dict_members`].
-    #[inline(always)]
+    #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, BrowserSecError> {
-        encode_permissions_policy_dyn(&self.directives[..self.len], &mut crate::sink::DynSinkRef(out))
+        encode_permissions_policy(&self.directives[..self.len], out)
     }
 
     /// Validates and encodes all directives into an owned `Vec<u8>`.
@@ -650,16 +707,16 @@ impl<'a> HardenedResponseHeaders<'a> {
             && !v.is_empty()
         {
             let mut csd_buf = [0u8; 80];
-            let mut sink = SliceSink::new(&mut csd_buf);
-            if let Ok(n) = v.encode(&mut sink) {
-                emit(ClearSiteData::NAME.as_bytes(), &sink.as_slice()[..n])?;
+            if let Ok(n) = v.format_into_buf(&mut csd_buf) {
+                emit(ClearSiteData::NAME.as_bytes(), &csd_buf[..n])?;
             }
         }
         Ok(())
     }
 
-    #[inline(never)]
-    fn write_http1_headers_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, SinkOverflow> {
+    /// Transactionally writes all configured headers as HTTP/1.x `name: value\r\n` lines into `out` without heap allocation.
+    #[inline]
+    pub fn write_http1_headers<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
         write_atomic(out, |s| {
             self.visit_headers(|name, val| {
                 s.try_extend_from_slice(name)?;
@@ -668,12 +725,6 @@ impl<'a> HardenedResponseHeaders<'a> {
                 s.try_extend_from_slice(b"\r\n")
             })
         })
-    }
-
-    /// Transactionally writes all configured headers as HTTP/1.x `name: value\r\n` lines into `out` without heap allocation.
-    #[inline(always)]
-    pub fn write_http1_headers<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
-        self.write_http1_headers_dyn(&mut crate::sink::DynSinkRef(out))
     }
 
     /// Inserts or replaces all configured security headers into `headers` using [`crate::HeaderMap::insert`].

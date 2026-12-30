@@ -518,6 +518,14 @@ impl<'a> ContentDisposition<'a> {
         String::from_utf8(buf).map_err(|_| DispositionError::InvalidUtf8)
     }
 }
+static ATTR_CHAR_MASK: [u8; 256] = {
+    let (mut t, mut i) = ([0u8; 256], 0usize);
+    while i < 256 {
+        t[i] = is_attr_char(i as u8) as u8;
+        i += 1;
+    }
+    t
+};
 fn write_ext_value_inner<S: ByteSink + ?Sized>(charset: &[u8], language: Option<&[u8]>, raw_value: &[u8], out: &mut S) -> Result<(), DispositionError> {
     let lang = language.unwrap_or(b"");
     validate_ext_header(charset, lang)?;
@@ -535,7 +543,7 @@ fn write_ext_value_inner<S: ByteSink + ?Sized>(charset: &[u8], language: Option<
         out.try_extend_from_slice(lang)?;
         out.try_push(b'\'')?;
     }
-    crate::sink::write_percent_encoded_from(raw_value, 0, &mut crate::sink::DynSinkRef(out), is_encode_ctl, is_attr_char, DispositionError::ControlChar)
+    crate::sink::write_percent_encoded_from::<true, _, _>(raw_value, 0, out, &ATTR_CHAR_MASK, 1, DispositionError::ControlChar)
 }
 #[doc = "Transactionally encodes an RFC 8187 extended parameter value (`charset'language'value-chars`) into `out`, rejecting CR/LF/NUL/CTL bytes (`< 0x20` or `0x7F`)."]
 #[inline]

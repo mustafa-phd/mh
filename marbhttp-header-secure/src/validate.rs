@@ -3,8 +3,8 @@
 use crate::{
     _swar, bad_alnum, bad_alnum_mask16, bad_relaxed, bad_val, chunk16, classify_name_kind, classify_name_trusted, classify_name_untrusted, ensure, eq_ascii_4, eq_ascii_7, eq_ascii_ci_fast, has_underscore_fast,
     has_us_le16, host_valid, is_connection_name_10, is_host_name_4, is_nonzero16, is_standard_method, masked_nonzero16, maybe_security_header_first_rt, name_has_no_us_fast, or16, parse_cl_le19, parse_content_length,
-    read_le_u16, read_le_u32, read_le_u64, reject_if_forbidden_underscore, span_bytes, tchar_name_valid, te_list_line, trim_slice, trim_slice_slow, uri, us16, value_control_free, value_relaxed_free, ConnectionSignals,
-    Header, ParseError, SecureConfig, SecureError, SecureMetadata, Span, LEN_MASK, SEC_FIRST_BYTE_STATIC,
+    read_le_u16, read_le_u32, read_le_u64, reject_if_forbidden_underscore, span_bytes, tchar_name_valid, te_list_line, trim_slice, trim_slice_slow, uri, us16, us16_mask16, value_control_free, value_relaxed_free,
+    ConnectionSignals, Header, ParseError, SecureConfig, SecureError, SecureMetadata, Span, LEN_MASK, SEC_FIRST_BYTE_STATIC,
 };
 
 /// Typed result of a fused SIMD framing header scan.
@@ -872,48 +872,52 @@ enum FastScan {
     Done(u32, u64, u64),
     Bail(FastResume),
 }
+#[cold]
+#[inline(never)]
+fn fast_bail(idx: usize, flags: u32, host_p: u64, cl_value: u64, line_bad_acc: u32, name_bad_acc: [u8; 16]) -> FastScan {
+    if line_bad_acc != 0 || is_nonzero16(name_bad_acc) {
+        FastScan::Bail(FastResume { start_idx: 0, flags: 0, host_p: 0, cl_value: 0 })
+    } else {
+        FastScan::Bail(FastResume { start_idx: idx, flags, host_p, cl_value })
+    }
+}
 #[inline]
 fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs: &[Header], no0: usize, max_name: usize, max_cl: u64, ver: u8) -> FastScan {
     let (blen, lim16, lim2) = (buf.len(), buf.len() - 16, (buf.len() - 2) as u64);
     let (mut flags, mut host_p, mut cl_value, mut prev_end) = (0u32, 0u64, 0u64, no0);
+    let (mut line_bad_acc, mut name_bad_acc) = (0u32, [0u8; 16]);
     let sec_first_bits = if RESP { &SEC_FIRST_BITS_RESP } else { &SEC_FIRST_BITS_REQ };
     for (idx, h) in hs.iter().enumerate() {
         let (no, nl) = (h.name.off as usize, h.name.len as usize);
         let ve_u64 = h.value.off as u64 + h.value.len as u64;
         if ve_u64 > lim2 {
-            return FastScan::Bail(FastResume { start_idx: idx, flags, host_p, cl_value });
+            return fast_bail(idx, flags, host_p, cl_value, line_bad_acc, name_bad_acc);
         }
         let ve = ve_u64 as usize;
-        let mut line_bad = (read_le_u16(buf, ve) ^ u16::from_le_bytes(*b"\r\n")) as u32;
+        line_bad_acc |= (read_le_u16(buf, ve) ^ u16::from_le_bytes(*b"\r\n")) as u32;
         if !TRUSTED {
             let (vo, vl) = (h.value.off as usize, h.value.len as usize);
-            line_bad |= u32::from((no < prev_end) | ((vo as u64) < (no as u64 + nl as u64)));
+            line_bad_acc |= u32::from((no < prev_end) | ((vo as u64) < (no as u64 + nl as u64)));
             prev_end = ve + 2;
             if vl > 0 {
                 if !crate::is_all_vchar_sp(&buf[vo..ve]) {
-                    return FastScan::Bail(FastResume { start_idx: idx, flags, host_p, cl_value });
+                    return fast_bail(idx, flags, host_p, cl_value, line_bad_acc, name_bad_acc);
                 }
-                line_bad |= u32::from((buf[vo] == b' ') | (buf[ve - 1] == b' '));
+                line_bad_acc |= u32::from((buf[vo] == b' ') | (buf[ve - 1] == b' '));
             }
-        }
-        if line_bad != 0 {
-            return FastScan::Bail(FastResume { start_idx: idx, flags, host_p, cl_value });
         }
         if nl.wrapping_sub(1) < 16 {
             if no > lim16 {
-                return FastScan::Bail(FastResume { start_idx: idx, flags, host_p, cl_value });
+                return fast_bail(idx, flags, host_p, cl_value, line_bad_acc, name_bad_acc);
             }
             let c = chunk16(buf, no);
-            let name_bad = if TRUSTED { has_us_le16(c, nl) } else { is_nonzero16(bad_alnum_mask16(c, &LEN_MASK[nl])) };
-            if name_bad {
-                return FastScan::Bail(FastResume { start_idx: idx, flags, host_p, cl_value });
-            }
+            name_bad_acc = or16(name_bad_acc, if TRUSTED { us16_mask16(c, &LEN_MASK[nl]) } else { bad_alnum_mask16(c, &LEN_MASK[nl]) });
             if ((sec_first_bits[nl] >> (c[0] & 31)) & 1) != 0 {
                 let (vo, vl) = (h.value.off as usize, h.value.len as usize);
                 if !RESP && nl == 4 {
                     if is_host_name_4(c, 0) {
                         if (flags & FS_HOST) != 0 {
-                            return FastScan::Bail(FastResume { start_idx: idx, flags, host_p, cl_value });
+                            return fast_bail(idx, flags, host_p, cl_value, line_bad_acc, name_bad_acc);
                         }
                         (flags, host_p) = (flags | FS_HOST, (vo as u64) | ((vl as u64) << 32));
                     }
@@ -921,13 +925,13 @@ fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs
                     if is_connection_name_10(c, 0) {
                         let b = match_conn_fast(&buf[vo..ve]);
                         if b == 0 {
-                            return FastScan::Bail(FastResume { start_idx: idx, flags, host_p, cl_value });
+                            return fast_bail(idx, flags, host_p, cl_value, line_bad_acc, name_bad_acc);
                         }
                         flags |= b;
                     }
                 } else {
                     let Some((nf, cv)) = scan_fast_sec_other::<RESP>(buf, (no, nl, vo, ve), c[0], max_cl, flags) else {
-                        return FastScan::Bail(FastResume { start_idx: idx, flags, host_p, cl_value });
+                        return fast_bail(idx, flags, host_p, cl_value, line_bad_acc, name_bad_acc);
                     };
                     if (nf & FS_CL) != (flags & FS_CL) {
                         cl_value = cv;
@@ -937,26 +941,26 @@ fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs
             }
         } else {
             if nl == 0 || nl > max_name || (no as u64 + nl as u64) > blen as u64 {
-                return FastScan::Bail(FastResume { start_idx: idx, flags, host_p, cl_value });
+                return fast_bail(idx, flags, host_p, cl_value, line_bad_acc, name_bad_acc);
             }
             if nl <= 32 {
                 if nl == 17 && (buf[no] | 0x20) == b't' && _swar::is_transfer_encoding_17(&buf[no..no + 17]) {
                     let vo = h.value.off as usize;
                     if (flags & (FS_TE | FS_CL)) != 0 || ver != 1 || !eq_ascii_7(&buf[vo..ve], b"chun", b"nked") {
-                        return FastScan::Bail(FastResume { start_idx: idx, flags, host_p, cl_value });
+                        return fast_bail(idx, flags, host_p, cl_value, line_bad_acc, name_bad_acc);
                     }
                     flags |= FS_TE | FS_CHUNK;
                 } else {
                     let (c0, c1) = (chunk16(buf, no), chunk16(buf, no + nl - 16));
-                    let name_bad = if TRUSTED { is_nonzero16(or16(us16(c0), us16(c1))) } else { is_nonzero16(or16(bad_alnum(c0), bad_alnum(c1))) };
-                    if name_bad {
-                        return FastScan::Bail(FastResume { start_idx: idx, flags, host_p, cl_value });
-                    }
+                    name_bad_acc = or16(name_bad_acc, if TRUSTED { or16(us16(c0), us16(c1)) } else { or16(bad_alnum(c0), bad_alnum(c1)) });
                 }
-            } else if scan_long_name_bad::<TRUSTED>(&buf[no..no + nl]) != 0 {
-                return FastScan::Bail(FastResume { start_idx: idx, flags, host_p, cl_value });
+            } else {
+                line_bad_acc |= scan_long_name_bad::<TRUSTED>(&buf[no..no + nl]);
             }
         }
+    }
+    if line_bad_acc != 0 || is_nonzero16(name_bad_acc) {
+        return FastScan::Bail(FastResume { start_idx: 0, flags: 0, host_p: 0, cl_value: 0 });
     }
     FastScan::Done(flags, host_p, cl_value)
 }
