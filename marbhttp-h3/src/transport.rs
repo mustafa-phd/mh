@@ -500,17 +500,7 @@ pub trait QuicTransport {
     #[doc = "Sends an RFC 9221 / RFC 9297 QUIC `DATAGRAM` frame composed of `prefix` followed by `payload` without copying large payloads when overridden."]
     #[inline]
     fn send_datagram_parts(&mut self, prefix: &[u8], payload: &[u8]) -> Result<usize, Self::Error> {
-        let total = prefix.len().saturating_add(payload.len());
-        if total <= 1500 {
-            let mut buf = [0u8; 1500];
-            buf[..prefix.len()].copy_from_slice(prefix);
-            buf[prefix.len()..total].copy_from_slice(payload);
-            return self.send_datagram(&buf[..total]);
-        }
-        let mut buf = Vec::with_capacity(total);
-        buf.extend_from_slice(prefix);
-        buf.extend_from_slice(payload);
-        self.send_datagram(&buf)
+        send_datagram_parts_default(self, prefix, payload)
     }
     #[doc = "Returns the maximum writable QUIC `DATAGRAM` payload size in bytes, if supported by the transport."]
     fn max_datagram_size(&self) -> Option<usize> {
@@ -526,6 +516,21 @@ pub trait QuicTransport {
     fn is_stream_error(&self, _err: &Self::Error) -> bool {
         false
     }
+}
+
+#[inline(never)]
+fn send_datagram_parts_default<T: QuicTransport + ?Sized>(transport: &mut T, prefix: &[u8], payload: &[u8]) -> Result<usize, T::Error> {
+    let total = prefix.len().saturating_add(payload.len());
+    if total <= 1500 {
+        let mut buf = [0u8; 1500];
+        buf[..prefix.len()].copy_from_slice(prefix);
+        buf[prefix.len()..total].copy_from_slice(payload);
+        return transport.send_datagram(&buf[..total]);
+    }
+    let mut buf = Vec::with_capacity(total);
+    buf.extend_from_slice(prefix);
+    buf.extend_from_slice(payload);
+    transport.send_datagram(&buf)
 }
 
 #[derive(Clone, Debug, Default)]

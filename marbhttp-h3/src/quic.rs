@@ -427,9 +427,8 @@ pub fn encode_quic_packet_header_into_slice(header: &QuicPacketHeader<'_>, dst: 
     }
     encode_quic_packet_header_into_slice_slow(header, dst)
 }
-#[doc = "Encodes a [`QuicPacketHeader`] into any [`ByteSink`], returning the number of bytes written."]
 #[inline(always)]
-pub fn encode_quic_packet_header<S: ByteSink + ?Sized>(header: &QuicPacketHeader<'_>, out: &mut S) -> Result<usize, H3Error> {
+fn encode_quic_packet_header_dyn(header: &QuicPacketHeader<'_>, out: &mut dyn ByteSink) -> Result<usize, H3Error> {
     if let QuicPacketHeader::ShortOneRtt { spin_bit, key_phase, pn_len, dcid } = *header
         && pn_len.wrapping_sub(1) < 4
         && let Ok(&d) = <&[u8; 8]>::try_from(dcid)
@@ -447,7 +446,12 @@ pub fn encode_quic_packet_header<S: ByteSink + ?Sized>(header: &QuicPacketHeader
         out.try_extend_from_slice(&[0xc0 | (pn_len - 1), 0, 0, 0, 1, 8, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], 8, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], 0, p[0], p[1]])?;
         return Ok(26);
     }
-    encode_quic_packet_header_slow(header, &mut as_dyn_sink(out))
+    encode_quic_packet_header_slow(header, out)
+}
+#[doc = "Encodes a [`QuicPacketHeader`] into any [`ByteSink`], returning the number of bytes written."]
+#[inline(always)]
+pub fn encode_quic_packet_header<S: ByteSink + ?Sized>(header: &QuicPacketHeader<'_>, out: &mut S) -> Result<usize, H3Error> {
+    encode_quic_packet_header_dyn(header, &mut as_dyn_sink(out))
 }
 #[doc = "Detects an RFC 9000 §10.3 Stateless Reset datagram in constant time over the trailing 16-byte token."]
 #[inline]
