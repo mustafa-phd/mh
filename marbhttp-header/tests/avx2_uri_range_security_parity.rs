@@ -600,3 +600,112 @@ fn byte_range_suffix_resolution_and_overlap_coalescing_caps() {
     assert_eq!(n, 2);
     assert_eq!(&raw_resolved[..n], &[ResolvedByteRange { start: 0, end: 20 }, ResolvedByteRange { start: u64::MAX - 2, end: u64::MAX }]);
 }
+
+#[test]
+fn range_simd_multi_dash_and_malformed_parity() {
+    with_all_tiers("range_simd_multi_dash_parity", || {
+        let cases: &[&[u8]] = &[
+            b"bytes=500--999, 1000-1499",
+            b"bytes=-200, 1-0-5, -0",
+            b"bytes=500--999, 10001499",
+            b"bytes=1-2-3, 4-5",
+            b"bytes=0-1, 2--3, 4-5, 6-7, 8-9, 10-11, 12-13, 14-15",
+            b"bytes=0-1, 2-3, 4-5, 6-7, 8-9, 10-11, 12-13, 14-15-16",
+        ];
+        for &input in cases {
+            assert_range_simd_scalar_parity(input, 16);
+            assert_range_simd_scalar_parity(input, 2);
+            let mut out = [ByteRangeSpec::From(0); 16];
+            assert!(range::parse_byte_ranges_into(input, &mut out).is_err(), "expected error for {:?}", core::str::from_utf8(input));
+        }
+    });
+}
+
+#[test]
+fn response_secure_max_content_length_enforced_on_fast_path() {
+    with_all_tiers("response_secure_max_content_length", || {
+        let cfg = span::SecureConfig::new().with_max_content_length(100);
+        let cases: &[(&[u8], bool)] = &[
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n", true),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 101\r\n\r\n", false),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 999999999\r\n\r\n", false),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: keep-alive\r\n\r\n", true),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 101\r\nConnection: keep-alive\r\n\r\n", false),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 101\r\nConnection: close\r\n\r\n", false),
+            (b"HTTP/1.1 200 OK\r\nX-Pad: 0123456789abcdef0123456789abcdef0123456789abcdef\r\nContent-Length: 101\r\n\r\n", false),
+        ];
+        for &(wire, expect_ok) in cases {
+            let mut resp = span::Response::default();
+            let res = span::parse_response_secure(wire, &mut resp, &cfg);
+            if expect_ok {
+                assert!(matches!(res, Ok(span::SecureResponseStatus::Complete(_))), "expected Ok for {:?}", core::str::from_utf8(wire));
+            } else {
+                assert_eq!(res, Err(span::SecureError::ContentLengthTooLarge), "expected ContentLengthTooLarge for {:?}", core::str::from_utf8(wire));
+                assert_eq!(resp.count, 0);
+            }
+        }
+    });
+}
+
+#[test]
+fn native_avx2_non_get_methods_response_compat_and_resume() {
+    with_all_tiers("native_avx2_methods_resp_compat_resume", || {
+        for method in [b"GET".as_slice(), b"POST", b"PUT", b"DELETE", b"PATCH", b"HEAD", b"OPTIONS"] {
+            let mut wire = Vec::new();
+            wire.extend_from_slice(method);
+            wire.extend_from_slice(b" /api/v1/resource HTTP/1.1\r\nHost: api.example.com\r\nX-Long-Header-Name-16: value-16\r\nAccept: application/json\r\n\r\ntrailing-body");
+            let head_len = wire.len() - b"trailing-body".len();
+
+            // Span normal
+            let mut sreq = span::Request::default();
+            assert_eq!(span::parse_request(&wire, &mut sreq), Ok(head_len));
+            assert_eq!((sreq.method_slice(&wire), sreq.path_slice(&wire), sreq.count), (method, b"/api/v1/resource".as_slice(), 3));
+
+            // Span secure
+            let mut secreq = span::Request::default();
+            let Ok(span::SecureStatus::Complete(out)) = span::parse_request_secure_default(&wire, &mut secreq) else {
+                panic!("expected secure complete for {:?}", core::str::from_utf8(method));
+            };
+            assert_eq!((out.consumed, secreq.method_slice(&wire), secreq.count), (head_len, method, 3));
+
+            // Compat Request::parse
+            let mut hdrs = [marbhttp_header::EMPTY_HEADER; 16];
+            let mut creq = marbhttp_header::Request::new(&mut hdrs);
+            assert_eq!(creq.parse(&wire), Ok(marbhttp_header::Status::Complete(head_len)));
+            assert_eq!((creq.method, creq.path, creq.version, creq.headers.len()), (Some(core::str::from_utf8(method).unwrap()), Some("/api/v1/resource"), Some(1), 3));
+
+            // Resumable: 1-shot with trailing body AND 2-chunk split mid-headers
+            let mut rreq = span::Request::default();
+            let mut cur = span::ParseCursor::default();
+            assert_eq!(span::parse_request_resume(&wire, &mut rreq, &mut cur), Ok(head_len));
+            assert!(cur.is_fresh());
+            assert_eq!(rreq.count, 3);
+
+            let mut rreq2 = span::Request::default();
+            let mut cur2 = span::ParseCursor::default();
+            let split = 52;
+            assert_eq!(span::parse_request_resume(&wire[..split], &mut rreq2, &mut cur2), Err(span::Error::Incomplete));
+            assert_eq!(span::parse_request_resume(&wire, &mut rreq2, &mut cur2), Ok(head_len));
+            assert!(cur2.is_fresh());
+            assert_eq!((rreq2.method_slice(&wire), rreq2.count), (method, 3));
+        }
+
+        // Response normal, secure, and compat
+        let rwire = b"HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nX-Long-Response-Hdr: ok\r\nContent-Length: 4\r\n\r\nbody";
+        let rhead_len = rwire.len() - 4;
+        let mut sresp = span::Response::default();
+        assert_eq!(span::parse_response(rwire, &mut sresp), Ok(rhead_len));
+        assert_eq!((sresp.code, sresp.reason_slice(rwire), sresp.count), (201, b"Created".as_slice(), 3));
+
+        let mut secresp = span::Response::default();
+        let Ok(span::SecureResponseStatus::Complete(rout)) = span::parse_response_secure_default(rwire, &mut secresp) else {
+            panic!("expected secure response complete");
+        };
+        assert_eq!((rout.consumed, rout.code, rout.content_length, secresp.count), (rhead_len, 201, Some(4), 3));
+
+        let mut rhdrs = [marbhttp_header::EMPTY_HEADER; 16];
+        let mut cresp = marbhttp_header::Response::new(&mut rhdrs);
+        assert_eq!(cresp.parse(rwire), Ok(marbhttp_header::Status::Complete(rhead_len)));
+        assert_eq!((cresp.version, cresp.code, cresp.reason, cresp.headers.len()), (Some(1), Some(201), Some("Created"), 3));
+    });
+}
