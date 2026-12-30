@@ -1559,6 +1559,13 @@ struct DomainChain {
     head: u32,
     count: u32,
     secure_count: u32,
+    prev_secure: u32,
+    next_secure: u32,
+}
+
+#[cfg(feature = "alloc")]
+impl DomainChain {
+    const EMPTY: Self = Self { head: COOKIE_SLOT_NONE, count: 0, secure_count: 0, prev_secure: COOKIE_SLOT_NONE, next_secure: COOKIE_SLOT_NONE };
 }
 
 #[cfg(feature = "alloc")]
@@ -1586,10 +1593,24 @@ struct MatchQuery<'a> {
 #[cfg(feature = "alloc")]
 #[cold]
 #[inline(never)]
-fn grow_domain_table(table: &mut KeyTable<false>, chains: &mut Vec<DomainChain>) {
-    let mut next_chains = vec![DomainChain { head: COOKIE_SLOT_NONE, count: 0, secure_count: 0 }; (table.keys.len() * 2).max(16)];
-    table.rehash_keys(|old_i, new_i| next_chains[new_i] = chains[old_i]);
+fn grow_domain_table(table: &mut KeyTable<false>, chains: &mut Vec<DomainChain>, secure_head: &mut u32) {
+    let mut next_chains = vec![DomainChain::EMPTY; (table.keys.len() * 2).max(16)];
+    let mut new_sec_head = COOKIE_SLOT_NONE;
+    table.rehash_keys(|old_i, new_i| {
+        let mut c = chains[old_i];
+        c.prev_secure = COOKIE_SLOT_NONE;
+        c.next_secure = COOKIE_SLOT_NONE;
+        if c.secure_count > 0 {
+            c.next_secure = new_sec_head;
+            if new_sec_head != COOKIE_SLOT_NONE {
+                next_chains[new_sec_head as usize].prev_secure = new_i as u32;
+            }
+            new_sec_head = new_i as u32;
+        }
+        next_chains[new_i] = c;
+    });
     *chains = next_chains;
+    *secure_head = new_sec_head;
 }
 
 /// Stateful, alloc-backed RFC 6265 HTTP client cookie store indexed by domain via a keyed open-addressed table.
@@ -1625,9 +1646,10 @@ pub struct CookieJar {
     order_head: u32,
     order_tail: u32,
     secure_count: u32,
+    secure_bucket_head: u32,
     domain_table: KeyTable<false>,
     domain_chains: Vec<DomainChain>,
-    len: usize,
+    len: u32,
     live_bytes: usize,
     dead_bytes: usize,
     next_seq: u64,
@@ -1660,6 +1682,7 @@ impl CookieJar {
             order_head: COOKIE_SLOT_NONE,
             order_tail: COOKIE_SLOT_NONE,
             secure_count: 0,
+            secure_bucket_head: COOKIE_SLOT_NONE,
             domain_table,
             domain_chains: Vec::new(),
             len: 0,
@@ -1704,7 +1727,7 @@ impl CookieJar {
     /// Returns the number of currently stored cookies.
     #[inline(always)]
     pub const fn len(&self) -> usize {
-        self.len
+        self.len as usize
     }
 
     /// Returns `true` if no cookies are stored.
@@ -1747,14 +1770,14 @@ impl CookieJar {
         }) {
             Some(found) => found,
             None => {
-                grow_domain_table(&mut self.domain_table, &mut self.domain_chains);
+                grow_domain_table(&mut self.domain_table, &mut self.domain_chains, &mut self.secure_bucket_head);
                 (find_empty_slot::<false>(&self.domain_table.keys, self.domain_table.seed, h), false)
             }
         };
         if !existed {
             self.domain_table.keys[bucket] = h;
             self.domain_table.len += 1;
-            self.domain_chains[bucket] = DomainChain { head: COOKIE_SLOT_NONE, count: 0, secure_count: 0 };
+            self.domain_chains[bucket] = DomainChain::EMPTY;
         }
         bucket
     }
@@ -1798,10 +1821,63 @@ impl CookieJar {
     }
 
     #[inline(always)]
+    fn inc_bucket_secure(&mut self, bucket: usize) {
+        let was_zero = self.domain_chains[bucket].secure_count == 0;
+        self.domain_chains[bucket].secure_count += 1;
+        self.secure_count += 1;
+        if was_zero {
+            let old_head = self.secure_bucket_head;
+            self.domain_chains[bucket].prev_secure = COOKIE_SLOT_NONE;
+            self.domain_chains[bucket].next_secure = old_head;
+            if old_head != COOKIE_SLOT_NONE {
+                self.domain_chains[old_head as usize].prev_secure = bucket as u32;
+            }
+            self.secure_bucket_head = bucket as u32;
+        }
+    }
+
+    #[inline(always)]
+    fn dec_bucket_secure(&mut self, bucket: usize) {
+        let next_cnt = self.domain_chains[bucket].secure_count.saturating_sub(1);
+        self.domain_chains[bucket].secure_count = next_cnt;
+        self.secure_count = self.secure_count.saturating_sub(1);
+        if next_cnt == 0 {
+            let prev = self.domain_chains[bucket].prev_secure;
+            let next = self.domain_chains[bucket].next_secure;
+            if prev == COOKIE_SLOT_NONE {
+                if self.secure_bucket_head == bucket as u32 {
+                    self.secure_bucket_head = next;
+                }
+            } else {
+                self.domain_chains[prev as usize].next_secure = next;
+            }
+            if next != COOKIE_SLOT_NONE {
+                self.domain_chains[next as usize].prev_secure = prev;
+            }
+            self.domain_chains[bucket].prev_secure = COOKIE_SLOT_NONE;
+            self.domain_chains[bucket].next_secure = COOKIE_SLOT_NONE;
+        }
+    }
+
+    #[inline(always)]
     fn delete_empty_domain_bucket(&mut self, bucket: usize) {
         if self.domain_chains[bucket].count == 0 {
             let chains = &mut self.domain_chains;
-            self.domain_table.delete_at(bucket, |dst, src| chains[dst] = chains[src]);
+            let sec_head = &mut self.secure_bucket_head;
+            self.domain_table.delete_at(bucket, |dst, src| {
+                let c = chains[src];
+                chains[dst] = c;
+                if c.secure_count > 0 {
+                    if c.prev_secure == COOKIE_SLOT_NONE {
+                        *sec_head = dst as u32;
+                    } else {
+                        chains[c.prev_secure as usize].next_secure = dst as u32;
+                    }
+                    if c.next_secure != COOKIE_SLOT_NONE {
+                        chains[c.next_secure as usize].prev_secure = dst as u32;
+                    }
+                }
+            });
         }
     }
 
@@ -1814,8 +1890,7 @@ impl CookieJar {
         }
         self.domain_chains[bucket].count = self.domain_chains[bucket].count.saturating_sub(1);
         if self.slots[cur as usize].has_flag(CF_SECURE) {
-            self.domain_chains[bucket].secure_count = self.domain_chains[bucket].secure_count.saturating_sub(1);
-            self.secure_count = self.secure_count.saturating_sub(1);
+            self.dec_bucket_secure(bucket);
         }
         self.free_slot(cur);
     }
@@ -1958,11 +2033,12 @@ impl CookieJar {
         // If an insecure origin sets a Domain cookie (e.g. Domain=example.com from example.com or sub.example.com),
         // it would also be sent to example.com and all subdomains and could overwrite/shadow any Secure cookie there.
         if !q.host_only {
-            for (bucket, &key) in self.domain_table.keys.iter().enumerate() {
-                if key == INTMAP_EMPTY || self.domain_chains[bucket].secure_count == 0 {
-                    continue;
-                }
-                let head = self.domain_chains[bucket].head;
+            let mut cur_bucket = self.secure_bucket_head;
+            while cur_bucket != COOKIE_SLOT_NONE {
+                let bucket = cur_bucket as usize;
+                let chain = self.domain_chains[bucket];
+                cur_bucket = chain.next_secure;
+                let head = chain.head;
                 if head == COOKIE_SLOT_NONE {
                     continue;
                 }
@@ -2234,11 +2310,9 @@ impl CookieJar {
                         let now_secure = (flags & CF_SECURE) != 0;
                         if was_secure != now_secure {
                             if now_secure {
-                                self.domain_chains[bucket].secure_count += 1;
-                                self.secure_count += 1;
+                                self.inc_bucket_secure(bucket);
                             } else {
-                                self.domain_chains[bucket].secure_count = self.domain_chains[bucket].secure_count.saturating_sub(1);
-                                self.secure_count = self.secure_count.saturating_sub(1);
+                                self.dec_bucket_secure(bucket);
                             }
                         }
                         self.live_bytes = self.live_bytes - old_val_len + new_val_len;
@@ -2273,9 +2347,9 @@ impl CookieJar {
         }
 
         // Enforce global count and byte limits.
-        if self.len >= self.limits.max_cookies || self.live_bytes.saturating_add(cookie_bytes) > self.limits.max_bytes {
+        if (self.len as usize) >= self.limits.max_cookies || self.live_bytes.saturating_add(cookie_bytes) > self.limits.max_bytes {
             self.purge_expired(now_secs);
-            while self.len >= self.limits.max_cookies || self.live_bytes.saturating_add(cookie_bytes) > self.limits.max_bytes {
+            while (self.len as usize) >= self.limits.max_cookies || self.live_bytes.saturating_add(cookie_bytes) > self.limits.max_bytes {
                 if !self.evict_oldest_global(None) {
                     return Ok(false);
                 }
@@ -2337,8 +2411,7 @@ impl CookieJar {
         self.domain_chains[bucket].head = slot_idx;
         self.domain_chains[bucket].count += 1;
         if (flags & CF_SECURE) != 0 {
-            self.domain_chains[bucket].secure_count += 1;
-            self.secure_count += 1;
+            self.inc_bucket_secure(bucket);
         }
         self.len += 1;
         self.live_bytes += cookie_bytes;
@@ -2599,9 +2672,10 @@ impl CookieJar {
         if self.domain_table.len > 0 {
             self.domain_table.keys.fill(INTMAP_EMPTY);
             self.domain_table.len = 0;
-            self.domain_chains.fill(DomainChain { head: COOKIE_SLOT_NONE, count: 0, secure_count: 0 });
+            self.domain_chains.fill(DomainChain::EMPTY);
         }
         self.secure_count = 0;
+        self.secure_bucket_head = COOKIE_SLOT_NONE;
         self.len = 0;
     }
 

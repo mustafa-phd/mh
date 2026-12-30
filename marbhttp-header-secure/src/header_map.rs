@@ -427,9 +427,14 @@ impl HeaderMap {
             SLOT_NONE
         }
     }
+    #[cold]
+    #[inline(never)]
+    fn alloc_known_table() -> Box<[(u32, u32); KnownHeader::COUNT]> {
+        Box::new([(SLOT_NONE, SLOT_NONE); KnownHeader::COUNT])
+    }
     #[inline(always)]
     fn ensure_known(&mut self) -> &mut [(u32, u32); KnownHeader::COUNT] {
-        self.known.get_or_insert_with(|| Box::new([(SLOT_NONE, SLOT_NONE); KnownHeader::COUNT]))
+        self.known.get_or_insert_with(Self::alloc_known_table)
     }
     #[inline]
     fn clear_tables(&mut self) {
@@ -1254,7 +1259,7 @@ impl HeaderMap {
         let next = if (idx as usize) + 1 < total_len { idx + 1 } else { ORDER_NONE };
         entries.push(Slot { name, value, order: IntrusiveLink { prev, next }, next_same: Slot::pack_next(SLOT_NONE, !existed, known_id, sensitive) });
         let chain = match loc {
-            EntryLoc::Known(kh) => &mut known.get_or_insert_with(|| Box::new([(SLOT_NONE, SLOT_NONE); KnownHeader::COUNT]))[kh.index()],
+            EntryLoc::Known(kh) => &mut known.get_or_insert_with(HeaderMap::alloc_known_table)[kh.index()],
             EntryLoc::Custom(s) => &mut custom_chains[s],
         };
         if !existed {

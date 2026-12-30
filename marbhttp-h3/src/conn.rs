@@ -2719,8 +2719,10 @@ impl H3Connection {
         &self, stream_id: u64, (is_trailers, is_client_req, allow_ext_connect, allow_wt_connect, track_prio): (bool, bool, bool, bool, bool), feed: impl FnOnce(&mut dyn FnMut(&[u8], &'a [u8])),
     ) -> Result<OutboundChecked<'a>, H3Error> {
         let (cfg, peer_max, mut total_size, mut size_exceeded) = (&self.config.header_security, self.peer_settings.max_field_section_size, 0u64, false);
-        let eff_cfg = if is_client_req { cfg.with_allow_extended_connect(allow_ext_connect || allow_wt_connect) } else { *cfg };
         let mut val = OutboundHeaderValidator::new(outbound_mode(is_trailers, is_client_req));
+        if is_client_req {
+            val = val.with_allow_extended_connect(allow_ext_connect || allow_wt_connect);
+        }
         let (mut first_err, mut method_raw, mut protocol, mut has_capsule_hdr, mut prio, mut prio_updated, base_prio) = (
             None::<H3Error>,
             None::<&'a [u8]>,
@@ -2738,7 +2740,7 @@ impl H3Connection {
             if first_err.is_some() {
                 return;
             }
-            if let Err(e) = val.push(k, v, &eff_cfg).map_err(map_bin_err) {
+            if let Err(e) = val.push(k, v, cfg).map_err(map_bin_err) {
                 first_err = Some(e);
                 return;
             }
@@ -2763,7 +2765,7 @@ impl H3Connection {
         if let Some(e) = first_err {
             return Err(e);
         }
-        let summary = val.finish(&eff_cfg).map_err(map_bin_err)?;
+        let summary = val.finish(cfg).map_err(map_bin_err)?;
         if is_trailers {
             return Ok(OutboundChecked::default());
         }

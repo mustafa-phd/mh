@@ -206,16 +206,13 @@ impl ClearSiteData {
             buf[..3].copy_from_slice(b"\"*\"");
             return Ok(3);
         }
-        const DIRECTIVES: [(ClearSiteData, &[u8]); 5] = [
-            (ClearSiteData::CACHE, b"\"cache\""),
-            (ClearSiteData::COOKIES, b"\"cookies\""),
-            (ClearSiteData::STORAGE, b"\"storage\""),
-            (ClearSiteData::EXECUTION_CONTEXTS, b"\"executionContexts\""),
-            (ClearSiteData::CLIENT_HINTS, b"\"clientHints\""),
-        ];
+        const DIRECTIVE_BYTES: &[u8] = b"\"cache\"\"cookies\"\"storage\"\"executionContexts\"\"clientHints\"";
+        const DIRECTIVE_SPANS: [(ClearSiteData, u8, u8); 5] =
+            [(ClearSiteData::CACHE, 0, 7), (ClearSiteData::COOKIES, 7, 9), (ClearSiteData::STORAGE, 16, 9), (ClearSiteData::EXECUTION_CONTEXTS, 25, 19), (ClearSiteData::CLIENT_HINTS, 44, 13)];
         let mut pos = 0usize;
-        for &(flag, wire) in &DIRECTIVES {
+        for &(flag, off, len) in &DIRECTIVE_SPANS {
             if self.contains(flag) {
+                let wire = &DIRECTIVE_BYTES[off as usize..off as usize + len as usize];
                 if pos > 0 {
                     buf[pos..pos + 2].copy_from_slice(b", ");
                     pos += 2;

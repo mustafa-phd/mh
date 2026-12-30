@@ -250,6 +250,71 @@ pub fn url_enc(v: u8) -> u8 {
     B64URL_ENC[(v & 0x3F) as usize]
 }
 
+/// Returns the unpadded Base64URL encoded length for `n` raw bytes.
+#[inline(always)]
+pub const fn url_nopad_encoded_len(n: usize) -> usize {
+    (n / 3) * 4
+        + match n % 3 {
+            0 => 0,
+            1 => 2,
+            _ => 3,
+        }
+}
+
+/// Returns the unpadded Base64URL decoded length for `n` encoded bytes, or `None` if `n % 4 == 1`.
+#[inline(always)]
+pub const fn url_nopad_decoded_len(n: usize) -> Option<usize> {
+    let r = n & 3;
+    if r == 1 {
+        None
+    } else {
+        Some((n / 4) * 3 + r.saturating_sub(1))
+    }
+}
+
+/// Decodes unpadded Base64URL `input` into `out`, rolling back `out` on error.
+#[inline(never)]
+pub fn decode_url_nopad_into_sink<E: From<crate::SinkOverflow>>(input: &[u8], out: &mut dyn crate::ByteSink, invalid_err: E) -> Result<usize, E> {
+    let Some(dl) = url_nopad_decoded_len(input.len()) else {
+        return Err(invalid_err);
+    };
+    let start = out.len();
+    if let Some(dst) = out.try_claim_slice(dl) {
+        return decode_url_nopad_into(input, dst).ok_or(invalid_err).inspect_err(|_| out.truncate(start));
+    }
+    let mut rem = input;
+    let mut tmp = [0u8; 48];
+    while !rem.is_empty() {
+        let take = if rem.len() > 64 { 64 } else { rem.len() };
+        let Some(n) = decode_url_nopad_into(&rem[..take], &mut tmp) else {
+            out.truncate(start);
+            return Err(invalid_err);
+        };
+        out.try_extend_from_slice(&tmp[..n]).inspect_err(|_| out.truncate(start))?;
+        rem = &rem[take..];
+    }
+    Ok(dl)
+}
+
+/// Encodes `input` as unpadded Base64URL into `out`, rolling back `out` on sink overflow.
+#[inline(never)]
+pub fn encode_url_nopad_into_sink(input: &[u8], out: &mut dyn crate::ByteSink) -> Result<usize, crate::SinkOverflow> {
+    let (el, start) = (url_nopad_encoded_len(input.len()), out.len());
+    if let Some(dst) = out.try_claim_slice(el) {
+        let _ = encode_url_nopad_into(input, dst);
+        return Ok(el);
+    }
+    let mut rem = input;
+    let mut tmp = [0u8; 64];
+    while !rem.is_empty() {
+        let take = if rem.len() > 48 { 48 } else { rem.len() };
+        let n = encode_url_nopad_into(&rem[..take], &mut tmp).unwrap_or(0);
+        out.try_extend_from_slice(&tmp[..n]).inspect_err(|_| out.truncate(start))?;
+        rem = &rem[take..];
+    }
+    Ok(el)
+}
+
 /// Encodes `src` as unpadded Base64URL into `dst`, returning the number of bytes written or `None` if `dst` is too small.
 #[inline]
 pub fn encode_url_nopad_into(src: &[u8], dst: &mut [u8]) -> Option<usize> {

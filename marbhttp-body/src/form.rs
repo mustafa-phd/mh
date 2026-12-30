@@ -176,31 +176,22 @@ fn form_decode_into_dyn(raw: &[u8], out: &mut dyn ByteSink, strict_percent: bool
     if out.is_unbounded() {
         out.reserve(raw.len());
     }
-    let res: Result<usize, FE> = (|| {
-        let mut written = 0usize;
+    write_atomic(out, |s| {
         if i > 0 {
-            out.try_extend_from_slice(&raw[..i])?;
-            written = i;
+            s.try_extend_from_slice(&raw[..i])?;
         }
         while i < raw.len() {
             if raw[i] == b'+' || raw[i] == b'%' {
                 let b = decode_esc_byte(raw, &mut i, strict_percent)?;
-                out.try_push(b)?;
-                written += 1;
+                s.try_push(b)?;
             } else {
-                let s = i;
+                let start = i;
                 i = next_form_run(raw, i);
-                let run = i - s;
-                out.try_extend_from_slice(&raw[s..i])?;
-                written += run;
+                s.try_extend_from_slice(&raw[start..i])?;
             }
         }
-        Ok(written)
-    })();
-    if res.is_err() {
-        out.truncate(base);
-    }
-    res
+        Ok(())
+    })
 }
 #[doc = "Decodes one `application/x-www-form-urlencoded` field component (`+` -> `0x20`, `%XX` via O(1) LUT) into `out`, returning bytes written."]
 #[inline(always)]

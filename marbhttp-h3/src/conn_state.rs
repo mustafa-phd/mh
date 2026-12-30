@@ -11,7 +11,7 @@ use crate::{
 };
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 pub(crate) use marbhttp_header_secure::binary_http::CursorBuf;
-use marbhttp_header_secure::binary_http::{BoundedIdSet, IntMap, IntSet, IntrusiveLink, IntrusiveList, SlabPriorityScheduler};
+use marbhttp_header_secure::binary_http::{slot_mul_from_seed, BoundedIdSet, IntMap, IntSet, IntrusiveLink, IntrusiveList, SlabPriorityScheduler};
 
 pub(crate) trait CursorBufExt {
     fn append(&mut self, data: &[u8], max_buf: usize) -> Result<(), H3Error>;
@@ -735,19 +735,6 @@ pub(crate) const OUT_PHASE_HEADERS: u8 = 2;
 pub(crate) const OUT_PHASE_FINISHED: u8 = 3;
 const OUT_HAS_CL: u8 = 0x80;
 const OUT_PHASE_MASK: u8 = 0x03;
-
-#[inline(always)]
-const fn mix_seed64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
-}
-#[inline(always)]
-const fn slot_mul_from_seed(seed: u64) -> u64 {
-    let base = if seed == 0 { 0x243f_6a88_85a3_08d3 } else { seed };
-    mix_seed64(base) | 1
-}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct OutStreamState {
