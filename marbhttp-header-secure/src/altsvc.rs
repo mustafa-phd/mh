@@ -145,7 +145,8 @@ impl<'a> AltSvcEntry<'a> {
     fn write_into(&self, s: &mut dyn ByteSink) -> Result<(), AltSvcError> {
         ensure!(is_tchar(self.protocol_id), AltSvcError::InvalidProtocol);
         if let Some(h) = self.host {
-            ensure!(!h.is_empty() && crate::host_valid(h), AltSvcError::InvalidAuthority);
+            let bare = !h.is_empty() && if h[0] == b'[' { h[h.len() - 1] == b']' } else { !h.contains(&b':') };
+            ensure!(bare && crate::host_valid(h), AltSvcError::InvalidAuthority);
         }
         s.try_extend_from_slice(self.protocol_id)?;
         s.try_extend_from_slice(b"=\"")?;

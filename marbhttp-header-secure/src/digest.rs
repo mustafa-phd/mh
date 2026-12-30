@@ -157,10 +157,24 @@ impl<'a> Iterator for WantDigestIter<'a> {
         }
         let eq = _swar::find_byte_from_swar(s, i, b'=')?;
         let algorithm = &s[i..eq];
-        let p = eq + 1;
-        let b0 = *s.get(p)?;
-        let (weight, next) = if b0 == b'1' && s.get(p + 1) == Some(&b'0') { (10u8, p + 2) } else { (b0.wrapping_sub(b'0'), p + 1) };
-        self.rest = advance_past_dict_member(s, next);
+        let mut p = eq + 1;
+        if s.get(p) == Some(&b'-') {
+            p += 1;
+        }
+        let mut weight = 0u8;
+        let dstart = p;
+        while let Some(&b) = s.get(p) {
+            let d = b.wrapping_sub(b'0');
+            if d > 9 {
+                break;
+            }
+            weight = weight.saturating_mul(10).saturating_add(d);
+            p += 1;
+        }
+        if p == dstart {
+            return None;
+        }
+        self.rest = advance_past_dict_member(s, p);
         Some(DigestPreference { algorithm, weight })
     }
 }

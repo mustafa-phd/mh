@@ -1767,7 +1767,7 @@ fn percent_encode_slow<S: ByteSink + ?Sized>(input: &[u8], set: EncodeSet, first
     if out.is_unbounded() {
         out.reserve(input.len().saturating_add(16));
     }
-    write_atomic(out, |o| crate::sink::write_percent_encoded_from(input, first, o, |_| false, |b| is_encode_safe(b, set), SinkOverflow))
+    write_atomic(out, |o| crate::sink::write_percent_encoded_from(input, first, &mut crate::sink::DynSinkRef(o), |_| false, |b| is_encode_safe(b, set), SinkOverflow))
 }
 #[doc = "Percent-encodes `input` (RFC 3986 §2.1) using `set`, returning [`Decoded::Borrowed`] zero-copy when all bytes are already safe."]
 #[inline]
@@ -2959,8 +2959,8 @@ pub fn resolve_reference_vec(base: &[u8], reference: &[u8]) -> Result<Vec<u8>, U
 const fn is_query_ctl(b: u8) -> bool {
     b < 0x20 || b == 0x7F
 }
-#[inline]
-fn write_query_entry<S: ByteSink + ?Sized>(sep: Option<u8>, key: &[u8], value: Option<&[u8]>, out: &mut S) -> Result<usize, UriBuildError> {
+#[inline(never)]
+fn write_query_entry_dyn(sep: Option<u8>, key: &[u8], value: Option<&[u8]>, out: &mut dyn ByteSink) -> Result<usize, UriBuildError> {
     let k_bad = find_first_encode_unsafe(key, EncodeSet::Unreserved);
     let v_bad = match value {
         Some(v) => find_first_encode_unsafe(v, EncodeSet::Unreserved),
@@ -3004,6 +3004,10 @@ fn write_query_entry<S: ByteSink + ?Sized>(sep: Option<u8>, key: &[u8], value: O
         Ok(())
     })
 }
+#[inline(always)]
+fn write_query_entry<S: ByteSink + ?Sized>(sep: Option<u8>, key: &[u8], value: Option<&[u8]>, out: &mut S) -> Result<usize, UriBuildError> {
+    write_query_entry_dyn(sep, key, value, &mut crate::sink::DynSinkRef(out))
+}
 #[doc = "Transactionally percent-encodes a single URI query key or value into `out` using RFC 3986 `unreserved` bytes verbatim and uppercase `%XX` for all other non-control bytes.\n\nRejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) with [`UriBuildError::InvalidControlByte`] to prevent request-line or header injection."]
 #[inline]
 pub fn encode_query_component<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Result<usize, UriBuildError> {
@@ -3016,13 +3020,12 @@ pub fn encode_query_component<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -
             if out.is_unbounded() {
                 out.reserve(input.len().saturating_add(16));
             }
-            write_atomic(out, |o| crate::sink::write_percent_encoded_from(input, first, o, is_query_ctl, |b| is_encode_safe(b, EncodeSet::Unreserved), UriBuildError::InvalidControlByte))
+            write_atomic(out, |o| crate::sink::write_percent_encoded_from(input, first, &mut crate::sink::DynSinkRef(o), is_query_ctl, |b| is_encode_safe(b, EncodeSet::Unreserved), UriBuildError::InvalidControlByte))
         }
     }
 }
-#[doc = "Transactionally encodes `(key, value)` pairs as an `&`-delimited RFC 3986 query string (`k1=v1&k2=v2`) into `out`.\n\nRejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) in any key or value with [`UriBuildError::InvalidControlByte`]."]
-#[inline]
-pub fn encode_query_pairs<S: ByteSink + ?Sized>(pairs: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, UriBuildError> {
+#[inline(never)]
+fn encode_query_pairs_dyn(pairs: &[(&[u8], &[u8])], out: &mut dyn ByteSink) -> Result<usize, UriBuildError> {
     if pairs.is_empty() {
         return Ok(0);
     }
@@ -3075,6 +3078,11 @@ pub fn encode_query_pairs<S: ByteSink + ?Sized>(pairs: &[(&[u8], &[u8])], out: &
         }
         Ok(())
     })
+}
+#[doc = "Transactionally encodes `(key, value)` pairs as an `&`-delimited RFC 3986 query string (`k1=v1&k2=v2`) into `out`.\n\nRejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) in any key or value with [`UriBuildError::InvalidControlByte`]."]
+#[inline(always)]
+pub fn encode_query_pairs<S: ByteSink + ?Sized>(pairs: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, UriBuildError> {
+    encode_query_pairs_dyn(pairs, &mut crate::sink::DynSinkRef(out))
 }
 #[doc = "Canonical zero-allocation streaming RFC 3986 query string encoder writing directly into any [`ByteSink`].\n\nRejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) atomically on every appended parameter. Prefer this type for streaming sink encoding; see `QueryStringBuilder` (requires `alloc`) for owned `String` construction."]
 pub struct QueryEncoder<'a, S: ByteSink + ?Sized> {

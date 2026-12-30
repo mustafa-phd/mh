@@ -1083,7 +1083,7 @@ fn hash_domain_ci(domain: &[u8], seed: u64) -> u64 {
 #[cfg(feature = "alloc")]
 #[inline]
 fn is_valid_host_bytes(host: &[u8]) -> bool {
-    !host.is_empty() && host.iter().all(|&b| (0x21..=0x7e).contains(&b) && !matches!(b, b'/' | b'?' | b'#' | b';' | b'\\' | b'"'))
+    !host.is_empty() && host[0] != b'.' && host.iter().all(|&b| (0x21..=0x7e).contains(&b) && !matches!(b, b'/' | b'?' | b'#' | b';' | b'\\' | b'"'))
 }
 
 #[cfg(feature = "alloc")]
@@ -1174,6 +1174,7 @@ impl LowerHostBuf {
 
 /// Memory and capacity bounds for [`CookieJar`] against untrusted upstream servers.
 #[cfg(feature = "alloc")]
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CookieJarLimits {
     /// Maximum total number of stored cookies across all domains (default: `3000`).
@@ -1265,9 +1266,14 @@ struct CookieSlot {
     expires_at: i64,
     creation_seq: u64,
     next_in_domain: u32,
+    prev_order: u32,
+    next_order: u32,
     flags: u8,
     same_site: u8,
 }
+
+#[cfg(feature = "alloc")]
+const _: () = assert!(core::mem::size_of::<CookieSlot>() <= 64);
 
 #[cfg(feature = "alloc")]
 impl CookieSlot {
@@ -1338,6 +1344,17 @@ struct DomainChain {
 }
 
 #[cfg(feature = "alloc")]
+struct SecureConflictQuery<'a> {
+    request_host: &'a [u8],
+    host_is_ip: bool,
+    cookie_domain: &'a [u8],
+    host_only: bool,
+    name: &'a [u8],
+    cookie_path: &'a [u8],
+    now_secs: i64,
+}
+
+#[cfg(feature = "alloc")]
 #[cold]
 #[inline(never)]
 fn grow_domain_table(table: &mut KeyTable<false>, chains: &mut Vec<DomainChain>) {
@@ -1358,12 +1375,26 @@ fn grow_domain_table(table: &mut KeyTable<false>, chains: &mut Vec<DomainChain>)
 /// Under `std`, hashing is automatically seeded from `std::collections::hash_map::RandomState`.
 /// On `no_std` targets without ASLR handling untrusted input, pass a CSPRNG seed via [`CookieJar::with_seed`]
 /// or [`CookieJar::with_seed_and_limits`].
+///
+/// ```
+/// use marbhttp_header_secure::cookie::CookieJar;
+/// use marbhttp_header_secure::SliceSink;
+///
+/// let mut jar = CookieJar::with_seed(1);
+/// assert_eq!(jar.store_raw(b"sid=abc; Path=/; Secure", b"api.example.com", b"/", true, 1_700_000_000), Ok(true));
+/// let mut buf = [0u8; 64];
+/// let mut sink = SliceSink::new(&mut buf);
+/// let n = jar.write_cookie_header(b"api.example.com", b"/v1", true, 1_700_000_000, &mut sink).unwrap();
+/// assert_eq!(&sink.as_slice()[..n], b"sid=abc");
+/// ```
 #[cfg(feature = "alloc")]
 #[derive(Clone, Debug)]
 pub struct CookieJar {
     buf: Vec<u8>,
     slots: Vec<CookieSlot>,
     free_head: u32,
+    order_head: u32,
+    order_tail: u32,
     domain_table: KeyTable<false>,
     domain_chains: Vec<DomainChain>,
     len: usize,
@@ -1372,6 +1403,9 @@ pub struct CookieJar {
     next_seq: u64,
     limits: CookieJarLimits,
 }
+
+#[cfg(feature = "alloc")]
+const _: () = assert!(core::mem::size_of::<CookieJar>() <= 192);
 
 #[cfg(feature = "alloc")]
 impl Default for CookieJar {
@@ -1392,7 +1426,20 @@ impl CookieJar {
     /// Creates an empty [`CookieJar`] with explicit [`CookieJarLimits`] and a randomized per-instance hash seed.
     #[inline]
     pub const fn with_limits(limits: CookieJarLimits) -> Self {
-        Self { buf: Vec::new(), slots: Vec::new(), free_head: COOKIE_SLOT_NONE, domain_table: KeyTable::new(), domain_chains: Vec::new(), len: 0, live_bytes: 0, dead_bytes: 0, next_seq: 1, limits }
+        Self {
+            buf: Vec::new(),
+            slots: Vec::new(),
+            free_head: COOKIE_SLOT_NONE,
+            order_head: COOKIE_SLOT_NONE,
+            order_tail: COOKIE_SLOT_NONE,
+            domain_table: KeyTable::new(),
+            domain_chains: Vec::new(),
+            len: 0,
+            live_bytes: 0,
+            dead_bytes: 0,
+            next_seq: 1,
+            limits,
+        }
     }
 
     /// Creates an empty [`CookieJar`] with an explicit deterministic hash `seed` and [`CookieJarLimits::DEFAULT`].
@@ -1404,7 +1451,20 @@ impl CookieJar {
     /// Creates an empty [`CookieJar`] with an explicit deterministic hash `seed` and [`CookieJarLimits`].
     #[inline]
     pub const fn with_seed_and_limits(seed: u64, limits: CookieJarLimits) -> Self {
-        Self { buf: Vec::new(), slots: Vec::new(), free_head: COOKIE_SLOT_NONE, domain_table: KeyTable::with_seed(seed), domain_chains: Vec::new(), len: 0, live_bytes: 0, dead_bytes: 0, next_seq: 1, limits }
+        Self {
+            buf: Vec::new(),
+            slots: Vec::new(),
+            free_head: COOKIE_SLOT_NONE,
+            order_head: COOKIE_SLOT_NONE,
+            order_tail: COOKIE_SLOT_NONE,
+            domain_table: KeyTable::with_seed(seed),
+            domain_chains: Vec::new(),
+            len: 0,
+            live_bytes: 0,
+            dead_bytes: 0,
+            next_seq: 1,
+            limits,
+        }
     }
 
     /// Returns the configured [`CookieJarLimits`].
@@ -1472,7 +1532,26 @@ impl CookieJar {
     }
 
     #[inline]
+    fn unlink_order(&mut self, idx: u32) {
+        let prev = self.slots[idx as usize].prev_order;
+        let next = self.slots[idx as usize].next_order;
+        if prev == COOKIE_SLOT_NONE {
+            self.order_head = next;
+        } else {
+            self.slots[prev as usize].next_order = next;
+        }
+        if next == COOKIE_SLOT_NONE {
+            self.order_tail = prev;
+        } else {
+            self.slots[next as usize].prev_order = prev;
+        }
+        self.slots[idx as usize].prev_order = COOKIE_SLOT_NONE;
+        self.slots[idx as usize].next_order = COOKIE_SLOT_NONE;
+    }
+
+    #[inline]
     fn free_slot(&mut self, idx: u32) {
+        self.unlink_order(idx);
         let slot = &mut self.slots[idx as usize];
         let bytes = slot.byte_len();
         slot.flags = 0;
@@ -1602,33 +1681,33 @@ impl CookieJar {
         false
     }
 
-    fn has_conflicting_secure_cookie(&self, request_host: &[u8], host_is_ip: bool, cookie_domain: &[u8], host_only: bool, name: &[u8], cookie_path: &[u8], now_secs: i64) -> bool {
+    fn has_conflicting_secure_cookie(&self, q: &SecureConflictQuery<'_>) -> bool {
         if self.len == 0 {
             return false;
         }
         let mut suffix_start = 0usize;
         loop {
-            let suffix = &request_host[suffix_start..];
+            let suffix = &q.request_host[suffix_start..];
             let exact = suffix_start == 0;
             if let Some(bucket) = self.find_domain_bucket(suffix)
-                && self.bucket_has_conflicting_secure(bucket, exact, name, cookie_path, now_secs)
+                && self.bucket_has_conflicting_secure(bucket, exact, q.name, q.cookie_path, q.now_secs)
             {
                 return true;
             }
-            if host_is_ip {
+            if q.host_is_ip {
                 break;
             }
-            let Some(dot) = _swar::find_byte_from_swar(request_host, suffix_start, b'.') else {
+            let Some(dot) = _swar::find_byte_from_swar(q.request_host, suffix_start, b'.') else {
                 break;
             };
             suffix_start = dot + 1;
-            if suffix_start >= request_host.len() {
+            if suffix_start >= q.request_host.len() {
                 break;
             }
         }
         // If an insecure origin sets a Domain cookie (e.g. Domain=example.com from example.com),
         // it would also be sent to subdomains (e.g. api.example.com) and shadow any Secure cookie there.
-        if !host_only {
+        if !q.host_only {
             for (bucket, &key) in self.domain_table.keys.iter().enumerate() {
                 if key == INTMAP_EMPTY {
                     continue;
@@ -1638,7 +1717,7 @@ impl CookieJar {
                     continue;
                 }
                 let bucket_dom = self.slots[head as usize].domain.as_slice(&self.buf);
-                if bucket_dom.len() > cookie_domain.len() && domain_matches_non_ip(bucket_dom, cookie_domain) && self.bucket_has_conflicting_secure(bucket, true, name, cookie_path, now_secs) {
+                if bucket_dom.len() > q.cookie_domain.len() && domain_matches_non_ip(bucket_dom, q.cookie_domain) && self.bucket_has_conflicting_secure(bucket, true, q.name, q.cookie_path, q.now_secs) {
                     return true;
                 }
             }
@@ -1662,14 +1741,9 @@ impl CookieJar {
     }
 
     fn evict_oldest_global(&mut self, exclude_slot: Option<u32>) -> bool {
-        let mut oldest = COOKIE_SLOT_NONE;
-        let mut oldest_seq = u64::MAX;
-        for (idx, slot) in self.slots.iter().enumerate() {
-            let u = idx as u32;
-            if slot.is_alive() && Some(u) != exclude_slot && slot.creation_seq < oldest_seq {
-                oldest_seq = slot.creation_seq;
-                oldest = u;
-            }
+        let mut oldest = self.order_head;
+        if oldest != COOKIE_SLOT_NONE && Some(oldest) == exclude_slot {
+            oldest = self.slots[oldest as usize].next_order;
         }
         if oldest == COOKIE_SLOT_NONE {
             return false;
@@ -1687,6 +1761,8 @@ impl CookieJar {
             self.buf.clear();
             self.slots.clear();
             self.free_head = COOKIE_SLOT_NONE;
+            self.order_head = COOKIE_SLOT_NONE;
+            self.order_tail = COOKIE_SLOT_NONE;
             self.live_bytes = 0;
             self.dead_bytes = 0;
             return;
@@ -1784,7 +1860,7 @@ impl CookieJar {
         // or delete (via Max-Age<=0 / past Expires) an existing live Secure cookie.
         if !is_secure {
             let req_ip = host_is_ip.unwrap_or_else(|| is_ip_literal(request_host));
-            if self.has_conflicting_secure_cookie(request_host, req_ip, cookie_domain.as_slice(), host_only, set_cookie.name, cookie_path, now_secs) {
+            if self.has_conflicting_secure_cookie(&SecureConflictQuery { request_host, host_is_ip: req_ip, cookie_domain: cookie_domain.as_slice(), host_only, name: set_cookie.name, cookie_path, now_secs }) {
                 return Ok(false);
             }
         }
@@ -1907,7 +1983,9 @@ impl CookieJar {
 
         let bucket = self.get_or_insert_domain_bucket(cookie_domain.as_slice());
         let old_head = self.domain_chains[bucket].head;
-        let new_slot = CookieSlot { name: name_span, value: val_span, domain: dom_span, path: path_span, expires_at, creation_seq, next_in_domain: old_head, flags, same_site };
+        let old_tail = self.order_tail;
+        let new_slot =
+            CookieSlot { name: name_span, value: val_span, domain: dom_span, path: path_span, expires_at, creation_seq, next_in_domain: old_head, prev_order: old_tail, next_order: COOKIE_SLOT_NONE, flags, same_site };
         let slot_idx = if self.free_head != COOKIE_SLOT_NONE {
             let idx = self.free_head;
             self.free_head = self.slots[idx as usize].next_in_domain;
@@ -1918,6 +1996,13 @@ impl CookieJar {
             self.slots.push(new_slot);
             idx
         };
+
+        if old_tail == COOKIE_SLOT_NONE {
+            self.order_head = slot_idx;
+        } else {
+            self.slots[old_tail as usize].next_order = slot_idx;
+        }
+        self.order_tail = slot_idx;
 
         self.domain_chains[bucket].head = slot_idx;
         self.domain_chains[bucket].count += 1;
@@ -2118,6 +2203,8 @@ impl CookieJar {
         self.buf.clear();
         self.slots.clear();
         self.free_head = COOKIE_SLOT_NONE;
+        self.order_head = COOKIE_SLOT_NONE;
+        self.order_tail = COOKIE_SLOT_NONE;
         if self.domain_table.len > 0 {
             self.domain_table.keys.fill(INTMAP_EMPTY);
             self.domain_table.len = 0;

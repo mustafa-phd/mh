@@ -347,7 +347,7 @@ impl<S: ByteSink + ?Sized> ByteSink for DynSinkRef<'_, S> {
     }
 }
 #[inline]
-pub(crate) fn write_percent_encoded_from<S: ByteSink + ?Sized, E: From<SinkOverflow>>(input: &[u8], start: usize, out: &mut S, is_ctl: impl Fn(u8) -> bool, is_safe: impl Fn(u8) -> bool, ctl_err: E) -> Result<(), E> {
+pub(crate) fn write_percent_encoded_from<E: From<SinkOverflow>>(input: &[u8], start: usize, out: &mut dyn ByteSink, is_ctl: impl Fn(u8) -> bool, is_safe: impl Fn(u8) -> bool, ctl_err: E) -> Result<(), E> {
     let (len, mut run, mut i) = (input.len(), 0usize, start);
     let (mut enc_buf, mut enc_len) = ([0u8; 64], 0usize);
     while i < len {

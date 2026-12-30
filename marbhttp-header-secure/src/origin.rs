@@ -1,9 +1,25 @@
 //! Shared RFC 8336 (HTTP/2) and RFC 9412 (HTTP/3) `ORIGIN` frame payload encoding.
+//!
+//! ```
+//! use marbhttp_header_secure::origin::{encode_payload_into, payload_len};
+//! use marbhttp_header_secure::SliceSink;
+//!
+//! let origins: &[&[u8]] = &[b"https://example.com"];
+//! assert_eq!(payload_len(origins), Ok(2 + 19));
+//! let mut buf = [0u8; 32];
+//! let mut sink = SliceSink::new(&mut buf);
+//! let written = encode_payload_into(origins, &mut sink).unwrap();
+//! assert_eq!(written, 21);
+//! assert_eq!(&sink.as_slice()[..2], &19u16.to_be_bytes());
+//! assert_eq!(&sink.as_slice()[2..], b"https://example.com");
+//! ```
 
-use crate::{ByteSink, SinkOverflow};
+use core::fmt;
+
+use crate::{sink::write_atomic, ByteSink, SinkOverflow};
 
 /// Error returned while validating or encoding an RFC 8336 / RFC 9412 `ORIGIN` payload.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OriginEncodeError {
     /// An individual origin byte slice exceeded the 16-bit length prefix (`u16::MAX`).
     OriginTooLong,
@@ -12,6 +28,18 @@ pub enum OriginEncodeError {
     /// The destination [`ByteSink`] ran out of capacity.
     SinkOverflow,
 }
+
+impl fmt::Display for OriginEncodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::OriginTooLong => f.write_str("ORIGIN entry exceeded 65535-byte 16-bit length prefix"),
+            Self::PayloadOverflow => f.write_str("ORIGIN frame payload length overflowed usize"),
+            Self::SinkOverflow => f.write_str("ORIGIN destination byte sink overflow"),
+        }
+    }
+}
+
+impl core::error::Error for OriginEncodeError {}
 
 impl From<SinkOverflow> for OriginEncodeError {
     #[inline(always)]
@@ -46,15 +74,22 @@ pub fn write_payload_into_slice(origins: &[&[u8]], dst: &mut [u8]) -> usize {
     off
 }
 
-/// Appends the length-prefixed `ORIGIN` payload into `out`, returning bytes written.
-#[inline]
-pub fn encode_payload_into(origins: &[&[u8]], out: &mut dyn ByteSink) -> Result<usize, OriginEncodeError> {
-    let start = out.len();
-    for &o in origins {
-        out.try_extend_from_slice(&(o.len() as u16).to_be_bytes())?;
-        if !o.is_empty() {
-            out.try_extend_from_slice(o)?;
+#[inline(never)]
+fn encode_payload_into_dyn(origins: &[&[u8]], out: &mut dyn ByteSink) -> Result<usize, OriginEncodeError> {
+    write_atomic(out, |s| {
+        for &o in origins {
+            let olen = u16::try_from(o.len()).map_err(|_| OriginEncodeError::OriginTooLong)?;
+            s.try_extend_from_slice(&olen.to_be_bytes())?;
+            if !o.is_empty() {
+                s.try_extend_from_slice(o)?;
+            }
         }
-    }
-    Ok(out.len() - start)
+        Ok(())
+    })
+}
+
+/// Transactionally appends the length-prefixed `ORIGIN` payload into `out`, returning bytes written.
+#[inline(always)]
+pub fn encode_payload_into<S: ByteSink + ?Sized>(origins: &[&[u8]], out: &mut S) -> Result<usize, OriginEncodeError> {
+    encode_payload_into_dyn(origins, &mut crate::sink::DynSinkRef(out))
 }

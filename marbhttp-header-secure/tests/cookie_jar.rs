@@ -310,3 +310,58 @@ fn cookie_jar_stack_and_heap_spill_sorting_parity() {
         assert_eq!(&sink.as_slice()[..n], expected.as_slice());
     }
 }
+
+#[test]
+fn cookie_jar_leading_dot_host_rejection_o1_eviction_and_api_coverage() {
+    let mut jar = CookieJar::with_seed(0xabc1_2345);
+    let now = 1_700_000_000i64;
+
+    // Leading-dot request hosts must be rejected on both store and lookup.
+    assert_eq!(jar.store_raw(b"sid=1; Domain=example.com; Path=/", b"api.example.com", b"/", true, now), Ok(true));
+    assert_eq!(jar.store_raw(b"bad=1; Path=/", b".example.com", b"/", true, now), Ok(false));
+    assert_eq!(jar.store_raw(b"bad2=1; Path=/", b"..example.com", b"/", true, now), Ok(false));
+    assert!(jar.matching_cookies(b".example.com", b"/", true, true, now).is_empty());
+    assert!(jar.matching_cookies(b"..example.com", b"/", true, true, now).is_empty());
+    let mut buf = [0u8; 64];
+    let mut sink = SliceSink::new(&mut buf);
+    assert_eq!(jar.write_cookie_header(b".example.com", b"/", true, now, &mut sink), Ok(0));
+    assert_eq!(sink.len(), 0);
+
+    // store_set_cookie_with_psl direct coverage.
+    let sc_psl = SetCookie::new(b"psl_block", b"1").with_domain(b"co.uk").with_path(b"/");
+    assert_eq!(jar.store_set_cookie_with_psl(&sc_psl, b"sub.co.uk", b"/", true, now, |d| d == b"co.uk"), Ok(false));
+    let sc_ok = SetCookie::new(b"psl_ok", b"2").with_domain(b"app.co.uk").with_path(b"/").with_http_only(true);
+    assert_eq!(jar.store_set_cookie_with_psl(&sc_ok, b"sub.app.co.uk", b"/", true, now, |d| d == b"co.uk"), Ok(true));
+    let sc_js = SetCookie::new(b"js_ok", b"3").with_domain(b"app.co.uk").with_path(b"/");
+    assert_eq!(jar.store_set_cookie_with_psl(&sc_js, b"sub.app.co.uk", b"/", true, now, |d| d == b"co.uk"), Ok(true));
+
+    // write_cookie_header_for_api excludes HttpOnly when is_http_api = false and includes it when true.
+    let mut api_buf = [0u8; 64];
+    let mut api_sink = SliceSink::new(&mut api_buf);
+    let n_http = jar.write_cookie_header_for_api(b"sub.app.co.uk", b"/", true, true, now, &mut api_sink).unwrap();
+    assert_eq!(&api_sink.as_slice()[..n_http], b"psl_ok=2; js_ok=3");
+    api_sink.clear();
+    let n_js = jar.write_cookie_header_for_api(b"sub.app.co.uk", b"/", true, false, now, &mut api_sink).unwrap();
+    assert_eq!(&api_sink.as_slice()[..n_js], b"js_ok=3");
+
+    // O(1) global eviction order: verify exact FIFO eviction across distinct domains and replacement growth with exclude_slot.
+    let limits = CookieJarLimits::new().with_max_cookies(4).with_max_per_domain(4).with_max_bytes(80);
+    let mut evict_jar = CookieJar::with_seed_and_limits(0x7777, limits);
+    assert_eq!(evict_jar.store_raw(b"a=1; Path=/", b"d0.test", b"/", true, now), Ok(true));
+    assert_eq!(evict_jar.store_raw(b"b=2; Path=/", b"d1.test", b"/", true, now), Ok(true));
+    assert_eq!(evict_jar.store_raw(b"c=3; Path=/", b"d2.test", b"/", true, now), Ok(true));
+    assert_eq!(evict_jar.store_raw(b"d=4; Path=/", b"d3.test", b"/", true, now), Ok(true));
+    // Replacing oldest cookie 'a' with a much larger value must evict 'b' (next oldest) while preserving 'a' (exclude_slot)!
+    assert_eq!(evict_jar.store_raw(b"a=12345678901234567890123456789012345678901234567890; Path=/", b"d0.test", b"/", true, now), Ok(true));
+    assert_eq!(evict_jar.matching_cookies(b"d0.test", b"/", true, true, now).len(), 1);
+    assert!(evict_jar.matching_cookies(b"d1.test", b"/", true, true, now).is_empty());
+    // Inserting a 5th cookie when at max_cookies must evict oldest remaining ('a' has creation_seq 1).
+    let limits2 = CookieJarLimits::new().with_max_cookies(2).with_max_per_domain(2).with_max_bytes(256);
+    let mut fifo = CookieJar::with_seed_and_limits(0x8888, limits2);
+    assert_eq!(fifo.store_raw(b"first=1; Path=/", b"d0.test", b"/", true, now), Ok(true));
+    assert_eq!(fifo.store_raw(b"second=2; Path=/", b"d1.test", b"/", true, now), Ok(true));
+    assert_eq!(fifo.store_raw(b"third=3; Path=/", b"d2.test", b"/", true, now), Ok(true));
+    assert!(fifo.matching_cookies(b"d0.test", b"/", true, true, now).is_empty());
+    assert_eq!(fifo.matching_cookies(b"d1.test", b"/", true, true, now).len(), 1);
+    assert_eq!(fifo.matching_cookies(b"d2.test", b"/", true, true, now).len(), 1);
+}
