@@ -264,6 +264,50 @@ fn shared_h2_h3_status_skip_and_swar_h1_scanners() {
     assert!(!ctrl_free2);
     assert_eq!(scan_h1_header_value_swar(b"X-Bare: val\n", 6), Err(SecureError::BareLineEnding));
     assert_eq!(scan_h1_header_value_swar(b"X-Eof: val", 6), Ok(None));
+
+    // Empty and OWS-only values
+    let empty_line = b"X-Empty:\r\n";
+    let (vs, ve, eol, cf) = scan_h1_header_value_swar(empty_line, 7).unwrap().unwrap();
+    assert_eq!((vs, ve, eol, cf), (8, 8, 8, true));
+    let ows_line = b"X-Ows:  \t \t\r\n";
+    let (vs, ve, eol, cf) = scan_h1_header_value_swar(ows_line, 5).unwrap().unwrap();
+    assert_eq!(&ows_line[vs..ve], b"");
+    assert_eq!((eol, cf), (11, true));
+
+    // HTAB allowed inside value (both inside 8-byte SWAR chunk and tail), obs-text 0x80..=0xFF allowed
+    let htab_line = b"X-Tab: 12345678\t90abcdef\tval\r\n";
+    let (vs, ve, eol, cf) = scan_h1_header_value_swar(htab_line, 5).unwrap().unwrap();
+    assert_eq!(&htab_line[vs..ve], b"12345678\t90abcdef\tval");
+    assert_eq!((eol, cf), (28, true));
+    let obs_line = b"X-Obs: abcdef\x80\xff~ghijkl\xfe\r\n";
+    let (vs, ve, eol, cf) = scan_h1_header_value_swar(obs_line, 5).unwrap().unwrap();
+    assert_eq!(&obs_line[vs..ve], b"abcdef\x80\xff~ghijkl\xfe");
+    assert_eq!((eol, cf), (23, true));
+
+    // NUL (0x00), CTL (0x01..=0x08, 0x0B..=0x1F), and DEL (0x7F) rejected across 8-byte chunk boundaries
+    for bad in [0x00u8, 0x01, 0x08, 0x0B, 0x0C, 0x1F, 0x7F] {
+        for pad in [0usize, 1, 7, 8, 9, 15, 16] {
+            let mut buf = [b'a'; 32];
+            buf[0] = b'X';
+            buf[1] = b':';
+            buf[2] = b' ';
+            buf[3 + pad] = bad;
+            buf[4 + pad] = b'z';
+            buf[5 + pad] = b'\r';
+            buf[6 + pad] = b'\n';
+            let line = &buf[..7 + pad];
+            let (vs, ve, eol, cf) = scan_h1_header_value_swar(line, 1).unwrap().unwrap();
+            assert_eq!((vs, ve, eol, cf), (3, 5 + pad, 5 + pad, false));
+        }
+    }
+
+    // Control byte followed by bare LF, bare CR, or EOF
+    assert_eq!(scan_h1_header_value_swar(b"X: a\x00b\n", 1), Err(SecureError::BareLineEnding));
+    assert_eq!(scan_h1_header_value_swar(b"X: a\x7fb\rX", 1), Err(SecureError::BareLineEnding));
+    assert_eq!(scan_h1_header_value_swar(b"X: a\x00b\r", 1), Ok(None));
+    assert_eq!(scan_h1_header_value_swar(b"X: a\x00b", 1), Ok(None));
+    assert_eq!(scan_h1_header_value_swar(b"X: val\r", 1), Ok(None));
+    assert_eq!(scan_h1_header_value_swar(b"X: val\rX", 1), Err(SecureError::BareLineEnding));
 }
 
 #[cfg(feature = "alloc")]

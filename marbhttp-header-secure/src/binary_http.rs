@@ -2114,15 +2114,17 @@ pub fn find_h1_line_crlf(buf: &[u8]) -> Result<Option<usize>, SecureError> {
     let Some(i) = _swar::find_eol_swar(buf, 0) else {
         return Ok(None);
     };
-    if buf[i] == b'\n' {
-        Err(SecureError::BareLineEnding)
-    } else if i + 1 == buf.len() {
-        Ok(None)
-    } else if buf[i + 1] == b'\n' {
-        Ok(Some(i))
-    } else {
-        Err(SecureError::BareLineEnding)
+    match buf.get(i..) {
+        Some([b'\r', b'\n', ..]) => Ok(Some(i)),
+        Some([b'\r']) => Ok(None),
+        _ => Err(SecureError::BareLineEnding),
     }
+}
+
+#[cold]
+#[inline(never)]
+fn find_h1_line_crlf_cold(buf: &[u8]) -> Result<Option<usize>, SecureError> {
+    find_h1_line_crlf(buf)
 }
 
 /// Scans an HTTP/1.1 header value starting after `colon` to the next strict `\r\n` using safe 8-byte SWAR.
@@ -2143,52 +2145,46 @@ pub fn scan_h1_header_value_swar(buf: &[u8], colon: usize) -> Result<Option<(usi
         vs = _swar::skip_ows(buf, vs + 1);
     }
     let slice = &buf[vs..];
-    let mut i = 0usize;
+    let mut rem = slice;
     let mut ctrl_free = true;
     let eol_rel = loop {
-        while i + 8 <= slice.len() {
-            let w = read_le_u64(slice, i);
-            let lo = w.wrapping_sub(0x2020_2020_2020_2020) & !w;
-            let x = w ^ 0x7F7F_7F7F_7F7F_7F7F;
-            let del = x.wrapping_sub(0x0101_0101_0101_0101) & !x;
-            let m = (lo | del) & 0x8080_8080_8080_8080;
+        while let Some((&chunk, rest)) = rem.split_first_chunk::<8>() {
+            let m = crate::swar_bad_vchar8(u64::from_le_bytes(chunk));
             if m != 0 {
-                i += (m.trailing_zeros() as usize) >> 3;
+                rem = &rem[(m.trailing_zeros() as usize) >> 3..];
                 break;
             }
-            i += 8;
+            rem = rest;
         }
-        if i >= slice.len() {
+        let Some((&b, after)) = rem.split_first() else {
             return Ok(None);
-        }
-        let b = slice[i];
+        };
         if b == b'\r' {
-            if i + 1 == slice.len() {
-                return Ok(None);
-            } else if slice[i + 1] == b'\n' {
-                break i;
-            } else {
-                return Err(SecureError::BareLineEnding);
+            match after.first() {
+                Some(&b'\n') => break slice.len() - rem.len(),
+                Some(_) => return Err(SecureError::BareLineEnding),
+                None => return Ok(None),
             }
         } else if b == b'\n' {
             return Err(SecureError::BareLineEnding);
         } else if b == b'\t' || (b >= 0x20 && b != 0x7F) {
-            i += 1;
+            rem = after;
         } else {
             ctrl_free = false;
-            let Some(rest_eol) = find_h1_line_crlf(&slice[i + 1..])? else {
+            let Some(rest_eol) = find_h1_line_crlf_cold(after)? else {
                 return Ok(None);
             };
-            break rest_eol + i + 1;
+            break (slice.len() - after.len()) + rest_eol;
         }
     };
     let eol = vs + eol_rel;
-    let mut ve = eol;
-    if ve > vs && matches!(buf[ve - 1], b' ' | b'\t') {
-        ve -= 1;
-        while ve > vs && matches!(buf[ve - 1], b' ' | b'\t') {
-            ve -= 1;
+    let mut val = &slice[..eol_rel];
+    while let Some((&b, init)) = val.split_last() {
+        if matches!(b, b' ' | b'\t') {
+            val = init;
+        } else {
+            break;
         }
     }
-    Ok(Some((vs, ve, eol, ctrl_free)))
+    Ok(Some((vs, vs + val.len(), eol, ctrl_free)))
 }
