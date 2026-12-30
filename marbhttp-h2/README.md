@@ -6,14 +6,14 @@ with `marbhttp-header-secure`.
 
 ## Architecture
 
-- `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]` (Cargo features: `default = ["std"]`, `std`; `alloc` is always enabled in `no_std` mode)
+- `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]` (Cargo features: `default = ["std"]`, `alloc`, `std`; `alloc` is also always enabled in `--no-default-features` mode)
 - Zero third-party runtime dependencies (depends only on `marbhttp-header-secure`), MSRV 1.89
 - **`frame`**: Zero-copy RFC 9113 frame parser/encoder (`parse_frame`,
   `encode_frame`, `encode_settings`, `SettingsIter`, `CLIENT_PREFACE`).
 - **`hpack` & `huffman`**: O(1) indexed HPACK encoder (`HpackEncoder`,
   `IndexingMode`, `encode_int` / `encode_int_into`), flat-arena `HeaderBlockScratch`
   decoder (`HpackDecoder`), and 13-bit 2-symbol static Huffman codec (`huffman_encode` /
-  `huffman_encode_into` / `huffman_decode`).
+  `huffman_encode_into` / `ByteSink`-generic `huffman_decode`).
 - **`validate`**: Strict `marbhttp-header-secure`-aligned HTTP/2 request,
   response, and trailer validation (`validate_h2_request`, `validate_h2_response`,
   `validate_h2_trailers`) and HTTP/1.1 wire translation (`write_http1`,
@@ -26,11 +26,14 @@ with `marbhttp-header-secure`.
   - Full client/server outbound framing (`write_client_preface`, `send_request`,
     `send_push_promise`, `send_push_promise_with_modes`, `send_informational_response`,
     `send_response`, `send_data`, `send_data_partial`, `send_trailers`,
-    `send_local_settings`, `send_settings_ack`, `send_window_update`,
-    `send_ping`, `send_rst_stream`, `send_goaway`, `send_priority_update`,
-    `send_altsvc`, `send_origin`) generic over `ByteSink` (re-exported alongside
-    `SliceSink` for fixed-buffer encoding), with automatic `CONTINUATION` splitting
-    when header blocks exceed `max_frame_size`, plus `feed_frame_into` (auto-emitting
+    `send_trailers_map` / `encode_trailers_map`, `send_local_settings`,
+    `send_settings_ack`, `send_window_update`, `send_ping`, `send_rst_stream`,
+    `send_goaway`, `send_priority_update`, `send_altsvc`, `send_origin`) generic
+    over `ByteSink` (re-exported alongside `SliceSink` for fixed-buffer encoding),
+    with automatic `CONTINUATION` splitting when header blocks exceed
+    `max_frame_size`, declarative RFC 9113 §10.7 outbound padding
+    (`H2PaddingPolicy::{Disabled, Fixed, BlockAlign, RandomRange}` via
+    `H2Config::with_outbound_padding`), plus `feed_frame_into` (auto-emitting
     `SETTINGS`/`PING` ACKs) and `H2Event::{stream_id, is_end_stream}` helpers.
   - **Opt-in HTTP/2 Server Push (RFC 9113 §8.4)**: disabled by default for security
     (`H2Config::enable_push = false`, advertising `SETTINGS_ENABLE_PUSH = 0` on clients);
@@ -76,10 +79,14 @@ with `marbhttp-header-secure`.
     bootstrap rules on both endpoints.
   - Receive window replenishment (`replenish_recv_window`), `CONTINUATION` /
     Rapid Reset (CVE-2023-44487) / control-frame & empty-`DATA` flood guards,
+    bounded RFC 9113 §5.1 local-reset stream grace tracking (`max_local_reset_streams`),
+    per-frame `SETTINGS` / `HTTP2-Settings` parameter limits (`max_settings_entries`),
     and leak-free rejected-stream handling.
 - **`h2c`**: Cleartext `h2c` prior-knowledge detection (`detect_cleartext_protocol`),
-  `ByteSink`-generic `encode_base64url_no_pad_into` / `decode_base64url_no_pad_into` /
-  `encode_http2_settings` / `encode_config_http2_settings` / `decode_http2_settings_into`,
+  `ByteSink`-generic `encode_base64url_no_pad_into` / `decode_base64url_no_pad` /
+  `decode_base64url_no_pad_into` / `encode_http2_settings` /
+  `encode_config_http2_settings` / `decode_http2_settings` /
+  `decode_http2_settings_into`,
   and hardened HTTP/1.1 `Upgrade: h2c` handling (`H2Connection::from_h2c_upgrade`,
   `H2Connection::from_h2c_upgrade_with_seed`, `H2Connection::from_client_h2c_upgrade`,
   `H2Connection::from_client_h2c_upgrade_with_seed`) that rejects body-bearing upgrades
@@ -153,7 +160,8 @@ Integration suites live in `tests/suite/api_gaps.rs`, `tests/suite/capsule.rs`,
 `tests/suite/conn.rs`, `tests/suite/extensions.rs`, `tests/suite/h2c.rs`,
 `tests/suite/hpack.rs`, `tests/suite/lifecycle.rs`, `tests/suite/sched.rs`,
 `tests/suite/server_push.rs`, and `tests/suite/main.rs` (run
-`cargo test -p marbhttp-h2` and
+`cargo test -p marbhttp-h2`,
+`cargo test --no-default-features --features alloc -p marbhttp-h2`, and
 `cargo test --no-default-features -p marbhttp-h2`).
 
 ## License

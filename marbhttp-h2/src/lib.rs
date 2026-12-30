@@ -161,16 +161,19 @@ mod sched;
 /// ```
 pub mod huffman {
     use crate::error::H2Error;
-    use alloc::vec::Vec;
-    use marbhttp_header_secure::huffman as shared;
     pub use marbhttp_header_secure::huffman::{huffman_encode, huffman_encode_into, huffman_encoded_len};
-    #[doc = "Decodes RFC 7541 Appendix B Huffman-encoded bytes from `input` into `out`, enforcing `max_out_len`."]
-    #[inline]
-    pub fn huffman_decode(input: &[u8], out: &mut Vec<u8>, max_out_len: usize) -> Result<(), H2Error> {
-        shared::huffman_decode(input, out, max_out_len).map_err(|e| match e {
+    use marbhttp_header_secure::{binary_http::as_dyn_sink, huffman as shared, ByteSink};
+    #[inline(never)]
+    fn huffman_decode_dyn(input: &[u8], out: &mut dyn ByteSink, max_out_len: usize) -> Result<(), H2Error> {
+        shared::huffman_decode_into(input, out, max_out_len).map(|_| ()).map_err(|e| match e {
             shared::HuffmanError::OutputTooLarge => H2Error::HeaderListTooLarge,
             _ => H2Error::InvalidHuffman,
         })
+    }
+    #[doc = "Decodes RFC 7541 Appendix B Huffman-encoded bytes from `input` into any [`ByteSink`], enforcing `max_out_len`."]
+    #[inline(always)]
+    pub fn huffman_decode<S: ByteSink + ?Sized>(input: &[u8], out: &mut S, max_out_len: usize) -> Result<(), H2Error> {
+        huffman_decode_dyn(input, &mut as_dyn_sink(out), max_out_len)
     }
 }
 /// RFC 9113 §8.2/§8.3 and RFC 8441 HTTP/2 header validation integrated with `marbhttp-header-secure`.
