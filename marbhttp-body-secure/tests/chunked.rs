@@ -594,7 +594,7 @@ fn secure_body_types_implement_hash_eq_clone_debug() {
     assert_hash_eq(E::TrailerFramingHeader);
     assert_hash_eq(C::new());
     assert_hash_eq(allow);
-    assert_hash_eq(SecureAllowlistConfig { config: C::new(), allowlist: Some(&allow) });
+    assert_hash_eq(C::new().with_trailer_allowlist(&allow));
     assert_hash_eq(pol_none);
     assert_hash_eq(pol_empty);
     assert!(pol_none != pol_empty && core::mem::size_of::<SecureEncodePolicy>() <= 336);

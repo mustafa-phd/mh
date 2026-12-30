@@ -688,6 +688,7 @@ impl<'a> TrailerAllowlist<'a> {
     }
 }
 #[doc = "Zero-allocation [`BodyPolicy`] combining [`SecureBodyConfig`] with an optional inbound [`TrailerAllowlist`] enforced in O(1) per trailer."]
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SecureAllowlistConfig<'a> {
     #[doc = "Underlying secure body decoding limits."]

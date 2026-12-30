@@ -1543,8 +1543,8 @@ fn multipart_field_rules_seeded_o1_table_and_semantic_eq() {
         FieldRule::new(b"gamma").with_max_body(30),
         FieldRule::new(b"esc\"field").with_max_body(4),
     ];
-    let r1 = MultipartFieldRules::new_with_seed(&rules, 0x1111_2222).with_allowlist_only(true);
-    let r2 = MultipartFieldRules::allowlist(&rules).with_seed(0x9999_AAAA);
+    let r1 = MultipartFieldRules::new_with_seed(&rules, 0x1111_2222_3333_4444).with_allowlist_only(true);
+    let r2 = MultipartFieldRules::allowlist(&rules).with_seed(0x9999_AAAA_BBBB_CCCC);
     assert_eq!(r1, r2);
     assert_hash_eq(r1);
 
