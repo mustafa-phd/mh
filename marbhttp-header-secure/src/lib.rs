@@ -439,16 +439,6 @@ pub mod _swar {
     pub fn is_keep_alive_10(b: &[u8], off: usize) -> bool {
         off + 10 <= b.len() && (read_le_u64(b, off) | 0x2020_2000_2020_2020) == u64::from_le_bytes(*b"keep-ali") && (super::read_le_u16(b, off + 8) | 0x2020) == u16::from_le_bytes(*b"ve")
     }
-    #[doc = "Returns `true` when `b[off..off + 5]` is ASCII case-insensitively `\"close\"`."]
-    #[inline(always)]
-    pub fn is_close_5(b: &[u8], off: usize) -> bool {
-        off + 5 <= b.len() && (super::read_le_u32(b, off) | 0x2020_2020) == u32::from_le_bytes(*b"clos") && (b[off + 4] | 0x20) == b'e'
-    }
-    #[doc = "Returns `true` when `b[off..off + 7]` is ASCII case-insensitively `\"chunked\"`."]
-    #[inline(always)]
-    pub fn is_chunked_7(b: &[u8], off: usize) -> bool {
-        off + 7 <= b.len() && (super::read_le_u32(b, off) | 0x2020_2020) == u32::from_le_bytes(*b"chun") && (super::read_le_u32(b, off + 3) | 0x2020_2020) == u32::from_le_bytes(*b"nked")
-    }
     #[doc = "Canonical bitmask of request security header name lengths (6, 7, 10, 14, 15, 17)."]
     pub const SEC_LEN_MASK_REQ: u64 = super::validate::SEC_LEN_MASK_REQ as u64;
     #[doc = "Canonical bitmask of response security header name lengths (7, 10, 14, 17)."]
@@ -470,15 +460,13 @@ pub mod _swar {
         };
         (f == expected) | ((len == 14) & (f == b'h'))
     }
-    #[doc = "Returns a SWAR bitmask with bit 7 set in each byte of `w` outside `lo..=hi`."]
     #[inline(always)]
-    pub const fn swar_out8(w: u64, lo: u8, hi: u8) -> u64 {
+    pub(crate) const fn swar_out8(w: u64, lo: u8, hi: u8) -> u64 {
         const B: u64 = 0x0101_0101_0101_0101;
         !((w | H8).wrapping_sub(lo as u64 * B)) | w.wrapping_add((127 - hi) as u64 * B)
     }
-    #[doc = "Returns a 4-byte SWAR bitmask with bit 7 set in each byte of `w` outside `lo..=hi`."]
     #[inline(always)]
-    pub const fn swar_out4(w: u32, lo: u8, hi: u8) -> u32 {
+    pub(crate) const fn swar_out4(w: u32, lo: u8, hi: u8) -> u32 {
         const B: u32 = 0x0101_0101;
         !((w | 0x8080_8080).wrapping_sub(lo as u32 * B)) | w.wrapping_add((127 - hi) as u32 * B)
     }
@@ -607,8 +595,6 @@ pub mod _swar {
         }
         Some(i)
     }
-    #[doc = "200-byte two-digit ASCII decimal lookup table (`00`..`99`)."]
-    pub const DEC_PAIRS: &[u8; 200] = super::DEC_PAIRS;
     #[doc = "Formats `v` as ASCII decimal into an uninitialized slice `dst` without `unsafe`, returning bytes written or `None` if `dst` is too small."]
     #[inline(always)]
     pub fn write_u64_uninit(mut v: u64, dst: &mut [core::mem::MaybeUninit<u8>]) -> Option<usize> {
@@ -668,16 +654,6 @@ pub mod _swar {
         } else {
             !is_ctl_byte(b)
         }
-    }
-    #[doc = "Walks RFC 9110 quoted-string body bytes unescaping quoted-pairs, calling `f` for each decoded byte."]
-    #[inline(always)]
-    pub fn walk_quoted_pairs<E: Copy>(raw: &[u8], bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E, mut f: impl FnMut(u8) -> Result<(), E>) -> Result<(), E> {
-        super::walk_quoted_chunks::<true, _>(raw, bad, ctl_err, syn_err, |chunk| {
-            for &b in chunk {
-                f(b)?;
-            }
-            Ok(())
-        })
     }
     #[doc = "Scans an RFC 9110 quoted-string body starting at `start` (after opening `\"`), returning `(inner, next_pos, had_escapes)`."]
     #[inline(always)]

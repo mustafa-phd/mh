@@ -202,3 +202,111 @@ fn cookie_jar_std_now_convenience_wrappers() {
     assert_eq!(&out[..n], b"live=yes; s2=ok");
     assert_eq!(jar.purge_expired_now(), 0);
 }
+
+#[test]
+fn cookie_jar_rfc6265bis_secure_origin_protection() {
+    let mut jar = CookieJar::with_seed(0x5ec0_1234);
+    let now = 1_700_000_000i64;
+
+    // 1. Insecure origin MUST NOT create any Secure cookie (even without __Secure-/__Host- prefix).
+    assert!(!jar.store_raw(b"sid=secret; Secure; Path=/", b"api.example.com", b"/", false, now).unwrap());
+    assert!(jar.is_empty());
+
+    // Secure origin CAN create it.
+    assert!(jar.store_raw(b"sid=secret; Secure; Path=/app", b"api.example.com", b"/app", true, now).unwrap());
+    assert_eq!(jar.len(), 1);
+
+    // 2. Insecure origin MUST NOT overwrite or downgrade an existing Secure cookie.
+    assert!(!jar.store_raw(b"sid=hijacked; Path=/app", b"api.example.com", b"/app", false, now + 1).unwrap());
+    assert!(!jar.store_raw(b"sid=hijacked; Secure; Path=/app", b"api.example.com", b"/app", false, now + 1).unwrap());
+    let cur = jar.matching_cookies(b"api.example.com", b"/app", true, true, now + 1);
+    assert_eq!(cur.len(), 1);
+    assert_eq!((cur[0].value, cur[0].secure), (b"secret".as_slice(), true));
+
+    // 3. Insecure origin MUST NOT delete an existing Secure cookie via Max-Age=0 or past Expires.
+    assert!(!jar.store_raw(b"sid=gone; Max-Age=0; Path=/app", b"api.example.com", b"/app", false, now + 2).unwrap());
+    assert!(!jar.store_raw(b"sid=gone; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/app", b"api.example.com", b"/app", false, now + 2).unwrap());
+    assert_eq!(jar.len(), 1);
+    assert_eq!(jar.matching_cookies(b"api.example.com", b"/app", true, true, now + 2)[0].value, b"secret");
+
+    // 4. Insecure origin MUST NOT shadow an existing Secure cookie via overlapping domain or path.
+    // Parent domain shadowing host-only Secure cookie on api.example.com/app:
+    assert!(!jar.store_raw(b"sid=shadow_dom; Domain=example.com; Path=/", b"api.example.com", b"/", false, now + 3).unwrap());
+    assert!(!jar.store_raw(b"sid=shadow_parent; Domain=example.com; Path=/app", b"example.com", b"/app", false, now + 3).unwrap());
+    // Overlapping subpath or ancestor path on same host:
+    assert!(!jar.store_raw(b"sid=shadow_root; Path=/", b"api.example.com", b"/", false, now + 3).unwrap());
+    assert!(!jar.store_raw(b"sid=shadow_sub; Path=/app/v1", b"api.example.com", b"/app/v1", false, now + 3).unwrap());
+    assert_eq!(jar.len(), 1);
+
+    // 5. Non-overlapping path or unrelated domain from insecure origin IS allowed.
+    assert!(jar.store_raw(b"sid=public_ok; Path=/public", b"api.example.com", b"/public", false, now + 4).unwrap());
+    assert!(jar.store_raw(b"sid=other_ok; Path=/app", b"other.org", b"/app", false, now + 4).unwrap());
+    assert_eq!(jar.len(), 3);
+
+    // 6. Existing Domain Secure cookie cannot be shadowed by insecure host-only cookie on subdomain.
+    assert!(jar.store_raw(b"domsec=v1; Secure; Domain=example.com; Path=/", b"example.com", b"/", true, now + 5).unwrap());
+    assert!(!jar.store_raw(b"domsec=evil; Path=/sub", b"sub.example.com", b"/sub", false, now + 6).unwrap());
+    assert!(!jar.store_raw(b"domsec=gone; Max-Age=0; Domain=example.com; Path=/", b"sub.example.com", b"/", false, now + 6).unwrap());
+    let dom_cur = jar.matching_cookies(b"sub.example.com", b"/sub", true, true, now + 6);
+    assert_eq!(dom_cur.len(), 1);
+    assert_eq!((dom_cur[0].name, dom_cur[0].value, dom_cur[0].secure), (b"domsec".as_slice(), b"v1".as_slice(), true));
+
+    // 7. Once a Secure cookie has expired, an insecure origin CAN set a non-Secure cookie of the same name.
+    assert!(jar.store_raw(b"temp=sec; Secure; Max-Age=10; Path=/", b"exp.example.com", b"/", true, now).unwrap());
+    assert!(!jar.store_raw(b"temp=insec; Path=/", b"exp.example.com", b"/", false, now + 5).unwrap());
+    assert!(jar.store_raw(b"temp=insec; Path=/", b"exp.example.com", b"/", false, now + 10).unwrap());
+    let exp_cur = jar.matching_cookies(b"exp.example.com", b"/", false, true, now + 10);
+    assert_eq!(exp_cur.len(), 1);
+    assert_eq!((exp_cur[0].value, exp_cur[0].secure), (b"insec".as_slice(), false));
+
+    // 8. Secure origin CAN overwrite, downgrade, and delete its own Secure cookie.
+    assert!(jar.store_raw(b"sid=updated; Secure; Path=/app", b"api.example.com", b"/app", true, now + 11).unwrap());
+    assert_eq!(jar.matching_cookies(b"api.example.com", b"/app", true, true, now + 11)[0].value, b"updated");
+    assert!(jar.store_raw(b"sid=downgraded; Path=/app", b"api.example.com", b"/app", true, now + 12).unwrap());
+    let dg = jar.matching_cookies(b"api.example.com", b"/app", false, true, now + 12);
+    assert_eq!(dg.len(), 1);
+    assert_eq!((dg[0].value, dg[0].secure), (b"downgraded".as_slice(), false));
+    assert!(!jar.store_raw(b"sid=gone; Max-Age=0; Path=/app", b"api.example.com", b"/app", true, now + 13).unwrap());
+    assert!(!jar.matching_cookies(b"api.example.com", b"/app", true, true, now + 13).iter().any(|c| c.name == b"sid"));
+}
+
+#[test]
+fn cookie_jar_stack_and_heap_spill_sorting_parity() {
+    let limits = CookieJarLimits::new().with_max_cookies(256).with_max_per_domain(128).with_max_bytes(65_536);
+    let mut jar = CookieJar::with_seed_and_limits(0xfeed_face, limits);
+    let now = 1_700_000_000i64;
+    let paths: [&[u8]; 4] = [b"/", b"/a", b"/a/b", b"/a/b/c"];
+
+    // Test three regimes: <=32 (stack insertion sort), 33..=64 (stack sort_unstable_by), >64 (heap spill).
+    for total in [16usize, 48, 80] {
+        jar.clear();
+        for i in 0..total {
+            let p = paths[i % paths.len()];
+            let hdr = alloc::format!("c{i:02}=v{i:02}; Path={}", core::str::from_utf8(p).unwrap());
+            assert!(jar.store_raw(hdr.as_bytes(), b"many.example.com", b"/a/b/c", true, now).unwrap());
+        }
+
+        let matched = jar.matching_cookies(b"many.example.com", b"/a/b/c", true, true, now);
+        assert_eq!(matched.len(), total);
+
+        // Verify RFC 6265 §5.4 order: descending path length, then ascending creation_seq.
+        for pair in matched.windows(2) {
+            assert!(pair[0].path.len() > pair[1].path.len() || (pair[0].path.len() == pair[1].path.len() && pair[0].creation_seq < pair[1].creation_seq));
+        }
+
+        // Verify write_cookie_header into a fixed SliceSink matches matching_cookies byte-for-byte.
+        let mut buf = [0u8; 2048];
+        let mut sink = SliceSink::new(&mut buf);
+        let n = jar.write_cookie_header(b"many.example.com", b"/a/b/c", true, now, &mut sink).unwrap();
+        let mut expected = Vec::new();
+        for (idx, c) in matched.iter().enumerate() {
+            if idx > 0 {
+                expected.extend_from_slice(b"; ");
+            }
+            expected.extend_from_slice(c.name);
+            expected.push(b'=');
+            expected.extend_from_slice(c.value);
+        }
+        assert_eq!(&sink.as_slice()[..n], expected.as_slice());
+    }
+}

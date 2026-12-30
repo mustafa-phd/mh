@@ -772,34 +772,11 @@ pub fn copy_short_padded(dst: &mut [u8], dst_off: usize, src: &[u8], src_off: us
         copy_long_cold(&mut dst[dst_off..dst_off + len], &src[src_off..src_off + len]);
     }
 }
-#[doc = "Reads a native-endian `u32` from the start of `s`, returning `0` if `s.len() < 4`."]
-#[doc(hidden)]
-#[inline(always)]
-pub fn read_u32_ne(s: &[u8]) -> u32 {
-    s.first_chunk::<4>().map_or(0, |&b| u32::from_ne_bytes(b))
-}
 #[doc = "Reads a native-endian `u64` from the start of `s`, returning `0` if `s.len() < 8`."]
 #[doc(hidden)]
 #[inline(always)]
 pub fn read_u64_ne(s: &[u8]) -> u64 {
     s.first_chunk::<8>().map_or(0, |&b| u64::from_ne_bytes(b))
-}
-#[doc = "Fast non-cryptographic 64-bit wire signature for HPACK/QPACK section cache admission."]
-#[doc(hidden)]
-#[inline(always)]
-pub fn wire_sig64(b: &[u8]) -> u64 {
-    let len = b.len();
-    let (w0, w1, wm) = if len >= 8 {
-        (read_u64_ne(b), read_u64_ne(&b[len - 8..]), read_u32_ne(&b[len >> 1..]) as u64)
-    } else if len >= 4 {
-        (read_u32_ne(b) as u64, read_u32_ne(&b[len - 4..]) as u64, b[len >> 1] as u64)
-    } else if len > 0 {
-        (b[0] as u64, b[len - 1] as u64, b[len >> 1] as u64)
-    } else {
-        (0, 0, 0)
-    };
-    let h = (w0 ^ w1.rotate_left(17) ^ (wm << 23) ^ ((len as u64) << 48)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    (h ^ (h >> 32)) | 1
 }
 #[doc = "Copies `len` bytes from `src` into `dst` in 32-byte padded strides."]
 #[doc(hidden)]

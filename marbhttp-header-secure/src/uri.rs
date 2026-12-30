@@ -214,10 +214,8 @@ fn bad_ipv6_char(c: &[u8; 16]) -> [u8; 16] {
     }
     r
 }
-#[doc = "Validates IPv6 colon/bad-char bitmasks for an `n`-byte address."]
-#[doc(hidden)]
 #[inline(always)]
-pub fn _ipv6_masks_valid(n: usize, col: u64, bad: u64) -> bool {
+fn _ipv6_masks_valid(n: usize, col: u64, bad: u64) -> bool {
     if !(2..=39).contains(&n) {
         return false;
     }
@@ -769,10 +767,8 @@ fn authority_matches(ha: &[u8], pa: Option<u16>, b: &[u8], sch: &[u8]) -> bool {
     let (hb, pb) = split_auth_port(b);
     ha.eq_ignore_ascii_case(hb) && pa.filter(|&p| Some(p) != def) == pb.filter(|&p| Some(p) != def)
 }
-/// Constructs a [`PathAndQuery`] from a base offset, total length, and optional `?` index.
-#[doc(hidden)]
 #[inline(always)]
-pub fn _make_pq(base_off: u32, len: usize, q: Option<usize>) -> PathAndQuery {
+fn _make_pq(base_off: u32, len: usize, q: Option<usize>) -> PathAndQuery {
     match q {
         Some(q) => PathAndQuery { path: Span { off: base_off, len: q as u32 }, query: Some(Span { off: base_off + q as u32 + 1, len: (len - q - 1) as u32 }) },
         None => PathAndQuery { path: Span { off: base_off, len: len as u32 }, query: None },
@@ -1075,10 +1071,8 @@ fn scan_regname_short(rest: &[u8]) -> Option<usize> {
     }
     scan_regname_long_from(rest, 0, false, 0)
 }
-#[doc = "SIMD/scalar prefix scanner for reg-name hosts starting at `ps[a_start..]`."]
-#[doc(hidden)]
 #[inline(always)]
-pub fn _scan_regname_prefix_swar(ps: &[u8], a_start: usize) -> Option<usize> {
+fn _scan_regname_prefix_swar(ps: &[u8], a_start: usize) -> Option<usize> {
     let rest = &ps[a_start..];
     if rest.is_empty() || rest[0] == b'.' {
         return None;
@@ -1148,18 +1142,8 @@ fn parse_abs_host_fast(ps: &[u8], a_start: usize) -> Option<(usize, Option<u16>,
     };
     Some((host_len, port, kind, a_end))
 }
-#[doc = "Internal fast path for parsing `http://` or `https://` scheme and authority prefix of an absolute-form target."]
-#[doc(hidden)]
-#[inline(always)]
-pub fn _parse_abs_prefix_fast(ps: &[u8]) -> Option<(usize, usize, Option<u16>, HostKind, usize)> {
-    let ss = fast_http_scheme_len(ps)?;
-    let (host_len, port, kind, p) = parse_abs_host_fast(ps, ss + 3)?;
-    Some((ss, host_len, port, kind, p))
-}
-#[doc = "Internal fast path for non-origin HTTP request targets (absolute-form, authority-form, asterisk-form)."]
-#[doc(hidden)]
 #[inline]
-pub fn _parse_target_non_origin(ps: &[u8], base_off: u32, br: bool) -> Result<ParsedTarget, SecureError> {
+fn _parse_target_non_origin(ps: &[u8], base_off: u32, br: bool) -> Result<ParsedTarget, SecureError> {
     let len = ps.len();
     if let Some(ss) = fast_http_scheme_len(ps) {
         let a_start = ss + 3;

@@ -108,10 +108,8 @@ impl Span {
     }
 }
 impl ConnectionSignals {
-    #[doc = "Constructs `ConnectionSignals` directly from raw bitflags (`1` = keep-alive, `2` = close, `4` = upgrade)."]
-    #[doc(hidden)]
     #[inline(always)]
-    pub const fn _from_bits(bits: u8) -> Self {
+    pub(crate) const fn _from_bits(bits: u8) -> Self {
         Self(bits & 0x7)
     }
     #[doc = "Returns `true` if `Connection` included `keep-alive`."]

@@ -923,28 +923,26 @@ impl CorsDecision<'_> {
     pub fn apply_to_headers(&self, headers: &mut crate::HeaderMap) -> Result<(), crate::SecureError> {
         let allow_hdrs_len = if !self.allow_headers.is_empty() { validate_header_list(self.allow_headers, self.allow_any_header)? } else { 0 };
         let expose_hdrs_len = if !self.expose_headers.is_empty() { validate_header_list(self.expose_headers, false)? } else { 0 };
-        {
-            match self.allow_origin {
-                AccessControlAllowOrigin::Any => {
-                    headers.insert(KnownHeader::AccessControlAllowOrigin, b"*")?;
-                }
-                AccessControlAllowOrigin::Null => {
-                    headers.insert(KnownHeader::AccessControlAllowOrigin, b"null")?;
-                }
-                AccessControlAllowOrigin::Origin(_) => {
-                    let mut origin_stack = [0u8; 128];
-                    let mut sink = crate::SliceSink::new(&mut origin_stack);
-                    match self.allow_origin.encode(&mut sink) {
-                        Ok(n) => {
-                            headers.insert(KnownHeader::AccessControlAllowOrigin, &origin_stack[..n])?;
-                        }
-                        Err(CorsError::Overflow) => {
-                            let mut v = alloc::vec::Vec::new();
-                            self.allow_origin.encode(&mut v).map_err(|_| crate::SecureError::MalformedHeaderValue)?;
-                            headers.insert(KnownHeader::AccessControlAllowOrigin, &v)?;
-                        }
-                        Err(_) => return Err(crate::SecureError::MalformedHeaderValue),
+        let mut stack = [0u8; 128];
+        match self.allow_origin {
+            AccessControlAllowOrigin::Any => {
+                headers.insert(KnownHeader::AccessControlAllowOrigin, b"*")?;
+            }
+            AccessControlAllowOrigin::Null => {
+                headers.insert(KnownHeader::AccessControlAllowOrigin, b"null")?;
+            }
+            AccessControlAllowOrigin::Origin(_) => {
+                let mut sink = crate::SliceSink::new(&mut stack);
+                match self.allow_origin.encode(&mut sink) {
+                    Ok(n) => {
+                        headers.insert(KnownHeader::AccessControlAllowOrigin, &stack[..n])?;
                     }
+                    Err(CorsError::Overflow) => {
+                        let mut v = alloc::vec::Vec::new();
+                        self.allow_origin.encode(&mut v).map_err(|_| crate::SecureError::MalformedHeaderValue)?;
+                        headers.insert(KnownHeader::AccessControlAllowOrigin, &v)?;
+                    }
+                    Err(_) => return Err(crate::SecureError::MalformedHeaderValue),
                 }
             }
         }
@@ -954,8 +952,7 @@ impl CorsDecision<'_> {
         if !self.allow_methods.is_empty() {
             static STD: [CorsMethod<'static>; 9] =
                 [CorsMethod::Get, CorsMethod::Head, CorsMethod::Post, CorsMethod::Put, CorsMethod::Delete, CorsMethod::Connect, CorsMethod::Options, CorsMethod::Trace, CorsMethod::Patch];
-            let mut methods_stack = [0u8; 64];
-            let mut sink = crate::SliceSink::new(&mut methods_stack);
+            let mut sink = crate::SliceSink::new(&mut stack);
             for m in STD.iter().copied().filter(|&m| self.allow_methods.contains(m)) {
                 if !sink.is_empty() {
                     let _ = sink.try_extend_from_slice(b", ");
@@ -983,10 +980,9 @@ impl CorsDecision<'_> {
             insert_formatted_list(headers, KnownHeader::AccessControlExposeHeaders, None, self.expose_headers, expose_hdrs_len)?;
         }
         if let Some(age) = self.max_age {
-            let mut age_stack = [0u8; 24];
-            let age_len = encode_max_age(age, &mut crate::SliceSink::new(&mut age_stack)).map_err(|_| crate::SecureError::MalformedHeaderValue)?;
+            let age_len = encode_max_age(age, &mut crate::SliceSink::new(&mut stack[..24])).map_err(|_| crate::SecureError::MalformedHeaderValue)?;
             if age_len != 0 {
-                headers.insert(KnownHeader::AccessControlMaxAge, &age_stack[..age_len])?;
+                headers.insert(KnownHeader::AccessControlMaxAge, &stack[..age_len])?;
             }
         }
         let vary_slice = VARY_LUT[(self.vary_origin as usize) | ((self.vary_request_method as usize) << 1) | ((self.vary_request_headers as usize) << 2)];

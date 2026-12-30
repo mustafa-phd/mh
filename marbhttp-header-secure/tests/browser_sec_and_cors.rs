@@ -774,6 +774,13 @@ fn permissions_policy_parse_builder_and_errors() {
     assert_eq!(bad_builder.encode(&mut SliceSink::new(&mut bbuf)), Err(BrowserSecError::InvalidValue));
     let mut tiny = [0u8; 10];
     assert_eq!(built.encode(&mut SliceSink::new(&mut tiny)), Err(BrowserSecError::Overflow));
+
+    // Duplicate keys follow RFC 9651 §3.2 ordered last-write-wins deduplication.
+    let dedup = PermissionsPolicyBuilder::<4>::new().disallow(b"camera").unwrap().allow_self(b"microphone").unwrap().allow_all(b"camera").unwrap();
+    let mut dbuf = [0u8; 64];
+    let mut dsink = SliceSink::new(&mut dbuf);
+    let dn = dedup.encode(&mut dsink).unwrap();
+    assert_eq!(&dsink.as_slice()[..dn], b"camera=*, microphone=(self)");
 }
 
 #[test]

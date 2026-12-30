@@ -2088,26 +2088,20 @@ pub trait Lru4ArenaSlot: Copy {
 }
 
 /// Offset/length span descriptor used during in-place arena compaction.
-#[doc(hidden)]
 #[derive(Clone, Copy, Debug)]
-pub struct ArenaSpan {
-    /// Start offset in the compacted `Vec`.
-    pub off: u32,
-    /// Element count in the compacted `Vec`.
-    pub len: u16,
-    /// Owning slot index.
-    pub idx: u8,
+struct ArenaSpan {
+    off: u32,
+    len: u16,
+    idx: u8,
 }
 impl ArenaSpan {
-    /// Zeroed span sentinel.
-    pub const EMPTY: Self = Self { off: 0, len: 0, idx: 0 };
+    const EMPTY: Self = Self { off: 0, len: 0, idx: 0 };
 }
 
 /// Compacts live `spans` inside `buf` in place in ascending offset order.
-#[doc(hidden)]
 #[cold]
 #[inline(never)]
-pub fn compact_vec_in_place<T: Copy>(buf: &mut Vec<T>, spans: &mut [ArenaSpan]) {
+fn compact_vec_in_place<T: Copy>(buf: &mut Vec<T>, spans: &mut [ArenaSpan]) {
     let n = spans.len();
     for i in 1..n {
         let cur = spans[i];
