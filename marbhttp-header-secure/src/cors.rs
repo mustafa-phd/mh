@@ -686,6 +686,8 @@ crate::doc_err_enum! { /// Reason a CORS actual or preflight request was rejecte
         MethodNotAllowed => "Requested method is not permitted by the policy.", "requested method not allowed by CORS policy";
         InvalidRequestHeaders => "`Access-Control-Request-Headers` contained invalid header name syntax.", "invalid Access-Control-Request-Headers header";
         HeaderNotAllowed => "One or more requested headers are not permitted by the policy.", "requested header not allowed by CORS policy";
+        InvalidRequestPrivateNetwork => "`Access-Control-Request-Private-Network` value was not exact case-sensitive `true`.", "invalid Access-Control-Request-Private-Network header";
+        PrivateNetworkNotAllowed => "Private Network Access preflight request is not permitted by the policy.", "private network access not allowed by CORS policy";
     }
 }
 const CORS_ORIGIN_TAB: usize = 256;
@@ -842,10 +844,14 @@ pub struct CorsDecision<'a> {
     pub vary_request_method: bool,
     #[doc = "Whether `Vary` must include `Access-Control-Request-Headers` (populated for preflight decisions)."]
     pub vary_request_headers: bool,
+    #[doc = "Whether to emit `Access-Control-Allow-Private-Network: true` (populated for Private Network Access preflight decisions)."]
+    pub allow_private_network: bool,
+    #[doc = "Whether `Vary` must include `Access-Control-Request-Private-Network` (populated for Private Network Access preflight decisions)."]
+    pub vary_request_private_network: bool,
 }
 static AUTH_HEADER_SLICE: [&[u8]; 1] = [b"Authorization"];
 #[cfg(feature = "alloc")]
-static VARY_LUT: [&[u8]; 8] = [
+static VARY_LUT: [&[u8]; 16] = [
     b"",
     b"Origin",
     b"Access-Control-Request-Method",
@@ -854,7 +860,74 @@ static VARY_LUT: [&[u8]; 8] = [
     b"Origin, Access-Control-Request-Headers",
     b"Access-Control-Request-Method, Access-Control-Request-Headers",
     b"Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
+    b"Access-Control-Request-Private-Network",
+    b"Origin, Access-Control-Request-Private-Network",
+    b"Access-Control-Request-Method, Access-Control-Request-Private-Network",
+    b"Origin, Access-Control-Request-Method, Access-Control-Request-Private-Network",
+    b"Access-Control-Request-Headers, Access-Control-Request-Private-Network",
+    b"Origin, Access-Control-Request-Headers, Access-Control-Request-Private-Network",
+    b"Access-Control-Request-Method, Access-Control-Request-Headers, Access-Control-Request-Private-Network",
+    b"Origin, Access-Control-Request-Method, Access-Control-Request-Headers, Access-Control-Request-Private-Network",
 ];
+#[cfg(feature = "alloc")]
+fn apply_vary_headers(headers: &mut crate::HeaderMap, vary_mask: usize) -> Result<(), crate::SecureError> {
+    if vary_mask == 0 {
+        return Ok(());
+    }
+    if !headers.contains_key(KnownHeader::Vary) {
+        return headers.insert_known_prevalidated_no_compact(KnownHeader::Vary, VARY_LUT[vary_mask], true);
+    }
+    let mut existing_has_star = false;
+    let mut vary_count = 0usize;
+    let mut single_is_exact_star = false;
+    let mut merged = alloc::vec::Vec::new();
+    let mut spans: alloc::vec::Vec<(usize, usize)> = alloc::vec::Vec::new();
+    for raw in headers.get_all(KnownHeader::Vary) {
+        vary_count += 1;
+        if vary_count == 1 && trim_ows(raw) == b"*" {
+            single_is_exact_star = true;
+        }
+        let mut rest = raw;
+        while let Some(tok) = next_comma_tok(&mut rest) {
+            if tok == b"*" {
+                existing_has_star = true;
+                break;
+            }
+            if !spans.iter().any(|&(s, e)| crate::eq_ascii_ci_fast(&merged[s..e], tok)) {
+                if !merged.is_empty() {
+                    merged.extend_from_slice(b", ");
+                }
+                let start = merged.len();
+                merged.extend_from_slice(tok);
+                spans.push((start, merged.len()));
+            }
+        }
+        if existing_has_star {
+            break;
+        }
+    }
+    if existing_has_star {
+        if vary_count == 1 && single_is_exact_star && headers.get_all(KnownHeader::Vary).nth(1).is_none() {
+            return Ok(());
+        }
+        return headers.insert_known_prevalidated_no_compact(KnownHeader::Vary, b"*", true);
+    }
+    const CORS_VARY_TOKENS: [&[u8]; 4] = [b"Origin", b"Access-Control-Request-Method", b"Access-Control-Request-Headers", b"Access-Control-Request-Private-Network"];
+    for (bit, &tok) in CORS_VARY_TOKENS.iter().enumerate() {
+        if (vary_mask & (1 << bit)) != 0 && !spans.iter().any(|&(s, e)| crate::eq_ascii_ci_fast(&merged[s..e], tok)) {
+            if !merged.is_empty() {
+                merged.extend_from_slice(b", ");
+            }
+            let start = merged.len();
+            merged.extend_from_slice(tok);
+            spans.push((start, merged.len()));
+        }
+    }
+    if merged.is_empty() {
+        return Ok(());
+    }
+    headers.insert_known_prevalidated_no_compact(KnownHeader::Vary, &merged, true)
+}
 #[cfg(feature = "alloc")]
 #[derive(Clone, Copy)]
 enum StagedCorsVal {
@@ -961,10 +1034,11 @@ impl CorsDecision<'_> {
                 headers.insert_known_prevalidated_no_compact(KnownHeader::AccessControlMaxAge, &astack[..age_len], true)?;
             }
         }
-        let vary_slice = VARY_LUT[(self.vary_origin as usize) | ((self.vary_request_method as usize) << 1) | ((self.vary_request_headers as usize) << 2)];
-        if !vary_slice.is_empty() {
-            headers.insert_known_prevalidated_no_compact(KnownHeader::Vary, vary_slice, false)?;
+        if self.allow_private_network {
+            headers.insert(b"access-control-allow-private-network", b"true")?;
         }
+        let vary_mask = (self.vary_origin as usize) | ((self.vary_request_method as usize) << 1) | ((self.vary_request_headers as usize) << 2) | ((self.vary_request_private_network as usize) << 3);
+        apply_vary_headers(headers, vary_mask)?;
         headers.maybe_compact();
         Ok(())
     }
@@ -984,6 +1058,7 @@ pub struct CorsPolicy<'a> {
     allowed_has_custom: bool,
     allow_any_header: bool,
     allow_credentials: bool,
+    allow_private_network: bool,
     max_age: Option<u64>,
 }
 const _: () = assert!(core::mem::size_of::<CorsPolicy<'_>>() <= 200);
@@ -995,6 +1070,7 @@ impl PartialEq for CorsPolicy<'_> {
             && self.expose_headers == other.expose_headers
             && self.allow_any_header == other.allow_any_header
             && self.allow_credentials == other.allow_credentials
+            && self.allow_private_network == other.allow_private_network
             && self.max_age == other.max_age
     }
 }
@@ -1008,6 +1084,7 @@ impl core::fmt::Debug for CorsPolicy<'_> {
             .field("expose_headers", &self.expose_headers)
             .field("allow_any_header", &self.allow_any_header)
             .field("allow_credentials", &self.allow_credentials)
+            .field("allow_private_network", &self.allow_private_network)
             .field("max_age", &self.max_age)
             .finish()
     }
@@ -1101,6 +1178,7 @@ impl<'a> CorsPolicy<'a> {
             allowed_has_custom: false,
             allow_any_header: false,
             allow_credentials: false,
+            allow_private_network: false,
             max_age: None,
         }
     }
@@ -1142,6 +1220,8 @@ impl<'a> CorsPolicy<'a> {
         with_allow_any_header(allow: bool) => allow_any_header = allow,
         #[doc = "Enables or disables `Access-Control-Allow-Credentials: true`."]
         with_credentials(allow: bool) => allow_credentials = allow,
+        #[doc = "Enables or disables Private Network Access (`Access-Control-Allow-Private-Network: true`) for preflight requests with `Access-Control-Request-Private-Network: true`."]
+        with_allow_private_network(allow: bool) => allow_private_network = allow,
         #[doc = "Sets the preflight `Access-Control-Max-Age` duration in seconds."]
         with_max_age(seconds: u64) => max_age = Some(seconds),
     }
@@ -1262,11 +1342,14 @@ impl<'a> CorsPolicy<'a> {
             expose_headers: self.expose_headers,
             vary_request_method: false,
             vary_request_headers: false,
+            allow_private_network: false,
+            vary_request_private_network: false,
         })
     }
     #[inline]
     fn evaluate_preflight_with<'b>(
-        &self, origin: Option<&'b [u8]>, req_method: Option<&'b [u8]>, req_headers: Option<&'b [u8]>, origin_contains: impl FnOnce(&[&[u8]], &[u8]) -> bool, mut custom_allowed: impl FnMut(&[u8]) -> bool,
+        &self, origin: Option<&'b [u8]>, req_method: Option<&'b [u8]>, req_headers: Option<&'b [u8]>, req_private_network: Option<&'b [u8]>, origin_contains: impl FnOnce(&[&[u8]], &[u8]) -> bool,
+        mut custom_allowed: impl FnMut(&[u8]) -> bool,
     ) -> Result<CorsDecision<'b>, CorsRejectReason>
     where
         'a: 'b,
@@ -1274,6 +1357,14 @@ impl<'a> CorsPolicy<'a> {
         let (allow_origin, vary_origin) = self.resolve_origin_with(origin, origin_contains)?;
         let method = CorsMethod::parse(req_method.ok_or(CorsRejectReason::MissingRequestMethod)?).map_err(|_| CorsRejectReason::InvalidRequestMethod)?;
         ensure!(self.allowed_methods.contains(method), CorsRejectReason::MethodNotAllowed);
+        let allow_private_network = if let Some(raw_pna) = req_private_network {
+            let s = trim_ows(raw_pna);
+            ensure!(s == b"true", CorsRejectReason::InvalidRequestPrivateNetwork);
+            ensure!(self.allow_private_network, CorsRejectReason::PrivateNetworkNotAllowed);
+            true
+        } else {
+            false
+        };
         let emit_any_header = self.allow_any_header && !self.allow_credentials;
         if let Some(raw_hdrs) = req_headers {
             let s = trim_ows(raw_hdrs);
@@ -1318,6 +1409,8 @@ impl<'a> CorsPolicy<'a> {
             expose_headers: &[],
             vary_request_method: true,
             vary_request_headers: true,
+            allow_private_network,
+            vary_request_private_network: self.allow_private_network,
         })
     }
     #[doc = "Evaluates an actual (non-preflight) CORS request given its `Origin` header value."]
@@ -1334,7 +1427,17 @@ impl<'a> CorsPolicy<'a> {
     where
         'a: 'b,
     {
-        self.evaluate_preflight_with(origin, req_method, req_headers, |l, t| self.origin_list_contains(l, t), |h| self.custom_header_allowed(h))
+        self.evaluate_preflight_with(origin, req_method, req_headers, None, |l, t| self.origin_list_contains(l, t), |h| self.custom_header_allowed(h))
+    }
+    #[doc = "Evaluates a CORS `OPTIONS` preflight request including an optional `Access-Control-Request-Private-Network` header."]
+    #[inline]
+    pub fn evaluate_preflight_with_pna<'b>(
+        &self, origin: Option<&'b [u8]>, req_method: Option<&'b [u8]>, req_headers: Option<&'b [u8]>, req_private_network: Option<&'b [u8]>,
+    ) -> Result<CorsDecision<'b>, CorsRejectReason>
+    where
+        'a: 'b,
+    {
+        self.evaluate_preflight_with(origin, req_method, req_headers, req_private_network, |l, t| self.origin_list_contains(l, t), |h| self.custom_header_allowed(h))
     }
 }
 impl<'a> CompiledCorsPolicy<'a> {
@@ -1376,6 +1479,16 @@ impl<'a> CompiledCorsPolicy<'a> {
     where
         'a: 'b,
     {
-        self.policy.evaluate_preflight_with(origin, req_method, req_headers, |l, t| self.origin_list_contains(l, t), |h| self.custom_header_allowed(h))
+        self.policy.evaluate_preflight_with(origin, req_method, req_headers, None, |l, t| self.origin_list_contains(l, t), |h| self.custom_header_allowed(h))
+    }
+    #[doc = "Evaluates a CORS `OPTIONS` preflight request including `Access-Control-Request-Private-Network` using the pre-compiled lookup tables."]
+    #[inline]
+    pub fn evaluate_preflight_with_pna<'b>(
+        &self, origin: Option<&'b [u8]>, req_method: Option<&'b [u8]>, req_headers: Option<&'b [u8]>, req_private_network: Option<&'b [u8]>,
+    ) -> Result<CorsDecision<'b>, CorsRejectReason>
+    where
+        'a: 'b,
+    {
+        self.policy.evaluate_preflight_with(origin, req_method, req_headers, req_private_network, |l, t| self.origin_list_contains(l, t), |h| self.custom_header_allowed(h))
     }
 }

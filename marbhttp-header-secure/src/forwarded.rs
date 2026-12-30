@@ -24,6 +24,7 @@ doc_enum! { /// Error returned when parsing or formatting `Forwarded`, `X-Forwar
     Empty => "Forwarding header value was empty."; InvalidSyntax => "Forwarding header violated RFC 7239 / RFC 9110 syntax or contained control bytes.";
     InvalidNode => "RFC 7239 `for`/`by` node identifier or port was invalid."; InvalidHost => "`host` / `X-Forwarded-Host` authority was invalid.";
     InvalidProto => "`proto` / `X-Forwarded-Proto` scheme was invalid."; InvalidVia => "RFC 9110 `Via` hop entry was malformed.";
+    InvalidCidr => "CIDR block syntax or prefix length was invalid.";
     TooManyExtensions => "`Forwarded` element exceeded `MAX_FORWARDED_EXTENSIONS`."; Overflow => "Destination [`ByteSink`] overflowed.";
 } }
 #[doc = "Validated RFC 7239 §6 `nodename` identifier."]
@@ -90,8 +91,380 @@ pub struct ViaHop<'a> {
 #[doc = "Zero-copy streaming iterator over comma-separated RFC 9110 `Via` hops."]
 #[derive(Clone, Debug)]
 pub struct ViaIter<'a>(StreamCursor<'a>);
-impl_error_display!(ForwardedError { Empty => "empty forwarding header", InvalidSyntax => "invalid forwarding header syntax", InvalidNode => "invalid Forwarded node", InvalidHost => "invalid forwarded host", InvalidProto => "invalid forwarded proto", InvalidVia => "invalid Via header", TooManyExtensions => "too many Forwarded extension parameters", Overflow => "forwarding sink overflow" });
+impl_error_display!(ForwardedError { Empty => "empty forwarding header", InvalidSyntax => "invalid forwarding header syntax", InvalidNode => "invalid Forwarded node", InvalidHost => "invalid forwarded host", InvalidProto => "invalid forwarded proto", InvalidVia => "invalid Via header", InvalidCidr => "invalid CIDR block", TooManyExtensions => "too many Forwarded extension parameters", Overflow => "forwarding sink overflow" });
 crate::impl_from_sink_overflow!(ForwardedError => Overflow);
+
+/// Validated `no_std` IPv4 CIDR block (`network/prefix_len`, `prefix_len <= 32`) with O(1) bitmask membership checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Ipv4Cidr {
+    network: u32,
+    mask: u32,
+    prefix_len: u8,
+}
+
+impl Ipv4Cidr {
+    /// Creates an [`Ipv4Cidr`] from raw big-endian octets and `prefix_len` (`0..=32`), masking host bits.
+    #[inline]
+    pub const fn new(octets: [u8; 4], prefix_len: u8) -> Result<Self, ForwardedError> {
+        if prefix_len > 32 {
+            return Err(ForwardedError::InvalidCidr);
+        }
+        let mask = if prefix_len == 0 { 0 } else { u32::MAX << (32 - prefix_len) };
+        let network = u32::from_be_bytes(octets) & mask;
+        Ok(Self { network, mask, prefix_len })
+    }
+
+    /// Creates an [`Ipv4Cidr`] from a [`core::net::Ipv4Addr`] and `prefix_len` (`0..=32`), masking host bits.
+    #[inline]
+    pub const fn from_ipv4(addr: core::net::Ipv4Addr, prefix_len: u8) -> Result<Self, ForwardedError> {
+        Self::new(addr.octets(), prefix_len)
+    }
+
+    /// Parses a canonical IPv4 CIDR byte slice (e.g. `b"10.0.0.0/8"`, `b"192.0.2.1/32"`).
+    #[inline]
+    pub fn parse(input: &[u8]) -> Result<Self, ForwardedError> {
+        let s = trim_ows(input);
+        ensure!(!s.is_empty(), ForwardedError::Empty);
+        let (addr_raw, prefix_raw) = match split_byte_swar(s, b'/') {
+            (a, Some(p)) => (a, p),
+            (_, None) => return Err(ForwardedError::InvalidCidr),
+        };
+        let addr = parse_ipv4_addr(addr_raw).ok_or(ForwardedError::InvalidCidr)?;
+        let prefix_len = parse_prefix_len(prefix_raw, 32).ok_or(ForwardedError::InvalidCidr)?;
+        Self::from_ipv4(addr, prefix_len)
+    }
+
+    /// Returns the masked IPv4 network address.
+    #[inline(always)]
+    pub const fn network(&self) -> core::net::Ipv4Addr {
+        core::net::Ipv4Addr::from_bits(self.network)
+    }
+
+    /// Returns the CIDR prefix length (`0..=32`).
+    #[inline(always)]
+    pub const fn prefix_len(&self) -> u8 {
+        self.prefix_len
+    }
+
+    /// Returns `true` if `octets` falls inside this IPv4 CIDR range in O(1) time.
+    #[inline(always)]
+    pub const fn contains_octets(&self, octets: [u8; 4]) -> bool {
+        (u32::from_be_bytes(octets) & self.mask) == self.network
+    }
+
+    /// Returns `true` if `addr` falls inside this IPv4 CIDR range in O(1) time.
+    #[inline(always)]
+    pub const fn contains(&self, addr: core::net::Ipv4Addr) -> bool {
+        self.contains_octets(addr.octets())
+    }
+}
+
+/// Validated `no_std` IPv6 CIDR block (`network/prefix_len`, `prefix_len <= 128`) with O(1) bitmask membership checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Ipv6Cidr {
+    network: u128,
+    mask: u128,
+    prefix_len: u8,
+}
+
+impl Ipv6Cidr {
+    /// Creates an [`Ipv6Cidr`] from raw big-endian octets and `prefix_len` (`0..=128`), masking host bits.
+    #[inline]
+    pub const fn new(octets: [u8; 16], prefix_len: u8) -> Result<Self, ForwardedError> {
+        if prefix_len > 128 {
+            return Err(ForwardedError::InvalidCidr);
+        }
+        let mask = if prefix_len == 0 { 0 } else { u128::MAX << (128 - prefix_len) };
+        let network = u128::from_be_bytes(octets) & mask;
+        Ok(Self { network, mask, prefix_len })
+    }
+
+    /// Creates an [`Ipv6Cidr`] from a [`core::net::Ipv6Addr`] and `prefix_len` (`0..=128`), masking host bits.
+    #[inline]
+    pub const fn from_ipv6(addr: core::net::Ipv6Addr, prefix_len: u8) -> Result<Self, ForwardedError> {
+        Self::new(addr.octets(), prefix_len)
+    }
+
+    /// Parses a canonical IPv6 CIDR byte slice (e.g. `b"2001:db8::/32"`, `b"::1/128"`).
+    #[inline]
+    pub fn parse(input: &[u8]) -> Result<Self, ForwardedError> {
+        let s = trim_ows(input);
+        ensure!(!s.is_empty(), ForwardedError::Empty);
+        let (addr_raw, prefix_raw) = match split_byte_swar(s, b'/') {
+            (a, Some(p)) => (a, p),
+            (_, None) => return Err(ForwardedError::InvalidCidr),
+        };
+        let addr = parse_ipv6_addr(addr_raw).ok_or(ForwardedError::InvalidCidr)?;
+        let prefix_len = parse_prefix_len(prefix_raw, 128).ok_or(ForwardedError::InvalidCidr)?;
+        Self::from_ipv6(addr, prefix_len)
+    }
+
+    /// Returns the masked IPv6 network address.
+    #[inline(always)]
+    pub const fn network(&self) -> core::net::Ipv6Addr {
+        core::net::Ipv6Addr::from_bits(self.network)
+    }
+
+    /// Returns the CIDR prefix length (`0..=128`).
+    #[inline(always)]
+    pub const fn prefix_len(&self) -> u8 {
+        self.prefix_len
+    }
+
+    /// Returns `true` if `octets` falls inside this IPv6 CIDR range in O(1) time.
+    #[inline(always)]
+    pub const fn contains_octets(&self, octets: [u8; 16]) -> bool {
+        (u128::from_be_bytes(octets) & self.mask) == self.network
+    }
+
+    /// Returns `true` if `addr` falls inside this IPv6 CIDR range in O(1) time.
+    #[inline(always)]
+    pub const fn contains(&self, addr: core::net::Ipv6Addr) -> bool {
+        self.contains_octets(addr.octets())
+    }
+}
+
+/// Validated `no_std` IPv4 or IPv6 CIDR block for trusted-proxy matching.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IpCidr {
+    /// IPv4 CIDR block.
+    V4(Ipv4Cidr),
+    /// IPv6 CIDR block.
+    V6(Ipv6Cidr),
+}
+
+impl From<Ipv4Cidr> for IpCidr {
+    #[inline(always)]
+    fn from(v: Ipv4Cidr) -> Self {
+        Self::V4(v)
+    }
+}
+
+impl From<Ipv6Cidr> for IpCidr {
+    #[inline(always)]
+    fn from(v: Ipv6Cidr) -> Self {
+        Self::V6(v)
+    }
+}
+
+impl IpCidr {
+    /// Parses either an IPv4 or IPv6 CIDR byte slice (e.g. `b"10.0.0.0/8"` or `b"2001:db8::/32"`).
+    #[inline]
+    pub fn parse(input: &[u8]) -> Result<Self, ForwardedError> {
+        let s = trim_ows(input);
+        ensure!(!s.is_empty(), ForwardedError::Empty);
+        if _swar::find_byte_swar(s, b':').is_some() {
+            Ipv6Cidr::parse(s).map(Self::V6)
+        } else {
+            Ipv4Cidr::parse(s).map(Self::V4)
+        }
+    }
+
+    /// Returns `true` if `ip` matches this CIDR block in O(1) time.
+    #[inline(always)]
+    pub const fn contains(&self, ip: core::net::IpAddr) -> bool {
+        match (*self, ip) {
+            (Self::V4(c), core::net::IpAddr::V4(a)) => c.contains(a),
+            (Self::V6(c), core::net::IpAddr::V6(a)) => c.contains(a),
+            _ => false,
+        }
+    }
+
+    /// Parses a validated IP byte slice (including optional `[...]` brackets for IPv6) and checks CIDR membership.
+    #[inline]
+    pub fn contains_bytes(&self, ip: &[u8]) -> bool {
+        parse_ip_addr(ip).is_some_and(|a| self.contains(a))
+    }
+}
+
+#[inline]
+fn parse_prefix_len(s: &[u8], max: u8) -> Option<u8> {
+    if s.is_empty() || s.len() > 3 || (s.len() > 1 && s[0] == b'0') {
+        return None;
+    }
+    let mut val = 0u16;
+    for &b in s {
+        let d = b.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        val = val * 10 + d as u16;
+    }
+    (val <= max as u16).then_some(val as u8)
+}
+
+/// Parses a canonical dotted-quad IPv4 byte slice (`0.0.0.0`..`255.255.255.255`, no leading zeros) into a [`core::net::Ipv4Addr`].
+#[inline]
+pub fn parse_ipv4_addr(s: &[u8]) -> Option<core::net::Ipv4Addr> {
+    if !(7..=15).contains(&s.len()) {
+        return None;
+    }
+    let mut octets = [0u8; 4];
+    let mut idx = 0usize;
+    let mut i = 0usize;
+    while idx < 4 {
+        let d0 = s.get(i)?.wrapping_sub(b'0');
+        if d0 > 9 {
+            return None;
+        }
+        i += 1;
+        let mut val = d0 as u16;
+        if d0 != 0
+            && let Some(&b1) = s.get(i)
+            && b1.is_ascii_digit()
+        {
+            val = val * 10 + (b1 - b'0') as u16;
+            i += 1;
+            if let Some(&b2) = s.get(i)
+                && b2.is_ascii_digit()
+            {
+                val = val * 10 + (b2 - b'0') as u16;
+                i += 1;
+            }
+        }
+        if val > 255 {
+            return None;
+        }
+        octets[idx] = val as u8;
+        idx += 1;
+        if idx < 4 {
+            if s.get(i) != Some(&b'.') {
+                return None;
+            }
+            i += 1;
+        }
+    }
+    (i == s.len()).then(|| core::net::Ipv4Addr::from(octets))
+}
+
+/// Parses a bare (unbracketed) RFC 3986 / RFC 5952 IPv6 byte slice (including embedded IPv4 tails) into a [`core::net::Ipv6Addr`].
+pub fn parse_ipv6_addr(s: &[u8]) -> Option<core::net::Ipv6Addr> {
+    if !(2..=45).contains(&s.len()) {
+        return None;
+    }
+    let mut segs = [0u16; 8];
+    let mut count = 0usize;
+    let mut compress_at: Option<usize> = None;
+    let mut i = 0usize;
+
+    if s[0] == b':' {
+        if s.get(1) != Some(&b':') {
+            return None;
+        }
+        compress_at = Some(0);
+        i = 2;
+        if i == s.len() {
+            return Some(core::net::Ipv6Addr::from(segs));
+        }
+    }
+
+    while i < s.len() {
+        if count >= 8 {
+            return None;
+        }
+        let seg_start = i;
+        let mut val = 0u16;
+        let mut digits = 0usize;
+        let mut saw_dot = false;
+        while i < s.len() {
+            let b = s[i];
+            if b == b':' {
+                break;
+            }
+            if b == b'.' {
+                saw_dot = true;
+                break;
+            }
+            let h = crate::hex_nibble(b);
+            if h == 0xFF {
+                return None;
+            }
+            digits += 1;
+            if digits > 4 {
+                return None;
+            }
+            val = (val << 4) | h as u16;
+            i += 1;
+        }
+        if saw_dot {
+            if count > 6 {
+                return None;
+            }
+            let v4 = parse_ipv4_addr(&s[seg_start..])?.octets();
+            segs[count] = u16::from_be_bytes([v4[0], v4[1]]);
+            segs[count + 1] = u16::from_be_bytes([v4[2], v4[3]]);
+            count += 2;
+            break;
+        }
+        if digits == 0 {
+            return None;
+        }
+        segs[count] = val;
+        count += 1;
+        if i == s.len() {
+            break;
+        }
+        // s[i] == b':'
+        i += 1;
+        if i == s.len() {
+            // Trailing single ':' is invalid.
+            return None;
+        }
+        if s[i] == b':' {
+            if compress_at.is_some() {
+                return None;
+            }
+            compress_at = Some(count);
+            i += 1;
+            if i == s.len() {
+                break;
+            }
+        }
+    }
+
+    if let Some(at) = compress_at {
+        if count >= 8 {
+            return None;
+        }
+        let tail_len = count - at;
+        let shift = 8 - count;
+        let mut k = tail_len;
+        while k > 0 {
+            k -= 1;
+            segs[at + shift + k] = segs[at + k];
+        }
+        for slot in &mut segs[at..at + shift] {
+            *slot = 0;
+        }
+    } else if count != 8 {
+        return None;
+    }
+    Some(core::net::Ipv6Addr::from(segs))
+}
+
+/// Parses a validated IPv4 or IPv6 byte slice (accepting optional `[...]` brackets for IPv6) into a [`core::net::IpAddr`].
+#[inline]
+pub fn parse_ip_addr(s: &[u8]) -> Option<core::net::IpAddr> {
+    if s.len() >= 4 && s[0] == b'[' && s[s.len() - 1] == b']' {
+        parse_ipv6_addr(&s[1..s.len() - 1]).map(core::net::IpAddr::V6)
+    } else if s.len() >= 2 && s[..s.len().min(5)].contains(&b':') {
+        parse_ipv6_addr(s).map(core::net::IpAddr::V6)
+    } else {
+        parse_ipv4_addr(s).map(core::net::IpAddr::V4)
+    }
+}
+
+impl NodeId<'_> {
+    /// Converts an IPv4 or IPv6 [`NodeId`] into a [`core::net::IpAddr`], returning `None` for `Unknown` or `Obfuscated`.
+    #[inline]
+    pub fn to_ip_addr(&self) -> Option<core::net::IpAddr> {
+        match *self {
+            Self::Ipv4(ip) => parse_ipv4_addr(ip).map(core::net::IpAddr::V4),
+            Self::Ipv6(ip) => parse_ipv6_addr(ip).map(core::net::IpAddr::V6),
+            Self::Unknown | Self::Obfuscated(_) => None,
+        }
+    }
+}
 #[inline(always)]
 fn is_obf(s: &[u8]) -> bool {
     s.len() >= 2 && s[0] == b'_' && s[1..].iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
@@ -473,6 +846,87 @@ pub fn resolve_x_forwarded_for_client(input: &[u8], trusted_proxies: usize) -> R
             None => return Ok(resolved),
         }
     }
+}
+
+/// Validates all hops across multiple `X-Forwarded-For` header values in a single zero-allocation pass
+/// and returns the rightmost IP hop for which `is_trusted(ip)` returns `false`.
+///
+/// Returns `Ok(None)` when every hop is trusted, `Err(ForwardedError::Empty)` when no headers or an
+/// empty header value is supplied, or `Err(ForwardedError::InvalidNode)` if any hop is malformed.
+pub fn resolve_x_forwarded_for_client_by<'a, I>(headers: I, mut is_trusted: impl FnMut(&'a [u8]) -> bool) -> Result<Option<&'a [u8]>, ForwardedError>
+where
+    I: IntoIterator<Item = &'a [u8]>,
+{
+    let mut last_untrusted: Option<&'a [u8]> = None;
+    let mut saw_any = false;
+    for header in headers {
+        let trimmed = trim_ows(header);
+        ensure!(!trimmed.is_empty(), ForwardedError::Empty);
+        for hop in parse_x_forwarded_for(trimmed) {
+            let ip = hop?;
+            saw_any = true;
+            if !is_trusted(ip) {
+                last_untrusted = Some(ip);
+            }
+        }
+    }
+    ensure!(saw_any, ForwardedError::Empty);
+    Ok(last_untrusted)
+}
+
+/// Validates all hops across multiple `X-Forwarded-For` header values in a single zero-allocation pass
+/// and returns the rightmost IP hop not matching any CIDR in `trusted_cidrs`.
+///
+/// Returns `Ok(None)` when every hop matches a trusted CIDR, `Err(ForwardedError::Empty)` when no
+/// headers or an empty header value is supplied, or `Err(ForwardedError::InvalidNode)` on malformed hops.
+#[inline]
+pub fn resolve_x_forwarded_for_client_cidrs<'a, I>(headers: I, trusted_cidrs: &[IpCidr]) -> Result<Option<&'a [u8]>, ForwardedError>
+where
+    I: IntoIterator<Item = &'a [u8]>,
+{
+    resolve_x_forwarded_for_client_by(headers, |ip| parse_ip_addr(ip).is_some_and(|addr| trusted_cidrs.iter().any(|c| c.contains(addr))))
+}
+
+/// Validates all elements across multiple RFC 7239 `Forwarded` header values in a single zero-allocation pass
+/// and returns the rightmost `for=` [`NodeId`] for which `is_trusted(node_id)` returns `false`.
+///
+/// Elements without a `for=` parameter are still syntax-validated and skipped when selecting the client node.
+/// Returns `Ok(None)` when all `for=` nodes are trusted (or no `for=` parameters were present),
+/// `Err(ForwardedError::Empty)` when no headers or an empty header value is supplied, or an error on malformed syntax/nodes.
+pub fn resolve_forwarded_client_by<'a, I>(headers: I, mut is_trusted: impl FnMut(NodeId<'a>) -> bool) -> Result<Option<NodeId<'a>>, ForwardedError>
+where
+    I: IntoIterator<Item = &'a [u8]>,
+{
+    let mut last_untrusted: Option<NodeId<'a>> = None;
+    let mut saw_any = false;
+    for header in headers {
+        let trimmed = trim_ows(header);
+        ensure!(!trimmed.is_empty(), ForwardedError::Empty);
+        for elem in parse_forwarded(trimmed) {
+            let el = elem?;
+            saw_any = true;
+            if let Some(node) = el.for_node
+                && !is_trusted(node.id)
+            {
+                last_untrusted = Some(node.id);
+            }
+        }
+    }
+    ensure!(saw_any, ForwardedError::Empty);
+    Ok(last_untrusted)
+}
+
+/// Validates all elements across multiple RFC 7239 `Forwarded` header values in a single zero-allocation pass
+/// and returns the rightmost `for=` [`NodeId`] whose IP address does not match any CIDR in `trusted_cidrs`.
+///
+/// Non-IP nodes (`NodeId::Unknown` and `NodeId::Obfuscated`) never match an IP CIDR and are treated as untrusted.
+/// Returns `Ok(None)` when all `for=` nodes match a trusted CIDR (or none were present).
+#[inline]
+pub fn resolve_forwarded_client_cidrs<'a, I>(headers: I, trusted_cidrs: &[IpCidr]) -> Result<Option<NodeId<'a>>, ForwardedError>
+where
+    I: IntoIterator<Item = &'a [u8]>,
+{
+    resolve_forwarded_client_by(headers, |node_id| node_id.to_ip_addr().is_some_and(|addr| trusted_cidrs.iter().any(|c| c.contains(addr))))
 }
 #[doc = "Transactionally formats or appends a validated IP hop onto an optional existing `X-Forwarded-For` value."]
 #[inline(always)]
