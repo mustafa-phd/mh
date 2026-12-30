@@ -262,12 +262,9 @@ impl H2Connection {
     pub fn send_goaway(&mut self, last_stream_id: u32, error_code: ErrorCode, debug_data: &[u8], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
         self.send_goaway_dyn(last_stream_id, error_code, debug_data, &mut as_dyn_sink(out))
     }
+    #[cold]
     #[inline(never)]
-    pub(crate) fn send_goaway_dyn(&mut self, last_stream_id: u32, error_code: ErrorCode, debug_data: &[u8], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
-        ensure!(last_stream_id <= STREAM_ID_MASK, H2Error::InvalidStreamId);
-        ensure!(self.local_goaway_last_stream_id == GOAWAY_NONE || last_stream_id < self.local_goaway_last_stream_id, H2Error::ProtocolError);
-        ensure!(8usize.saturating_add(debug_data.len()) <= self.effective_max_send_frame_size() as usize, H2Error::FrameSizeError);
-        let w = encode_frame(&Frame::GoAway { last_stream_id, error_code, debug_data }, out)?;
+    pub(crate) fn record_local_goaway(&mut self, last_stream_id: u32) {
         self.local_goaway_last_stream_id = last_stream_id + 1;
         let empty = self.streams.is_empty();
         if let Some(t) = self.timers_mut_existing() {
@@ -279,6 +276,15 @@ impl H2Connection {
                 }
             }
         }
+    }
+
+    #[inline(never)]
+    pub(crate) fn send_goaway_dyn(&mut self, last_stream_id: u32, error_code: ErrorCode, debug_data: &[u8], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
+        ensure!(last_stream_id <= STREAM_ID_MASK, H2Error::InvalidStreamId);
+        ensure!(self.local_goaway_last_stream_id == GOAWAY_NONE || last_stream_id < self.local_goaway_last_stream_id, H2Error::ProtocolError);
+        ensure!(8usize.saturating_add(debug_data.len()) <= self.effective_max_send_frame_size() as usize, H2Error::FrameSizeError);
+        let w = encode_frame(&Frame::GoAway { last_stream_id, error_code, debug_data }, out)?;
+        self.record_local_goaway(last_stream_id);
         Ok(w)
     }
 
@@ -847,62 +853,6 @@ impl H2Connection {
         Ok(w)
     }
 
-    #[cold]
-    #[inline(never)]
-    fn write_data_parts_padded(&mut self, stream_id: u32, slot: u32, p0: &[u8], p1: &[u8], end_stream: bool, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
-        let (max_f, total) = (self.effective_max_send_frame_size() as usize, p0.len().checked_add(p1.len()).ok_or(H2Error::FrameSizeError)?);
-        let avail_win = self.conn_send_window.min(self.streams.get_slot(slot).send_window).max(0) as usize;
-        let saved_rng = self.cold.as_deref().map(|c| c.padding_rng_state);
-        let mut total_flow_len = 0usize;
-        let write_res = write_atomic(out, |out| -> Result<(), H2Error> {
-            if total == 0 {
-                let pad_len = self.select_pad_len(0, max_f.min(avail_win));
-                let flow = if pad_len > 0 { 1 + pad_len as usize } else { 0 };
-                encode_frame(&Frame::Data { stream_id, end_stream, data: &[], pad_len }, out)?;
-                total_flow_len = flow;
-                return Ok(());
-            }
-            let (mut r0, mut r1) = (p0, p1);
-            let (mut rem_payload, mut rem_win) = (total, avail_win);
-            let mut hdr = [0u8; FRAME_HEADER_LEN];
-            while !r0.is_empty() || !r1.is_empty() {
-                let take0 = r0.len().min(max_f);
-                let take1 = r1.len().min(max_f - take0);
-                let chunk_len = take0 + take1;
-                let is_last = take0 == r0.len() && take1 == r1.len();
-                let frame_surplus = max_f - chunk_len;
-                let win_surplus = rem_win.saturating_sub(rem_payload);
-                let pad_len = self.select_pad_len(chunk_len, frame_surplus.min(win_surplus));
-                let pad_overhead = if pad_len > 0 { 1 + pad_len as usize } else { 0 };
-                let wire_len = chunk_len + pad_overhead;
-                let flags = if end_stream && is_last { FrameFlags::END_STREAM } else { 0 } | if pad_len > 0 { FrameFlags::PADDED } else { 0 };
-                FrameHeader { length: wire_len as u32, frame_type: FrameType::Data, flags, stream_id }.encode(&mut hdr)?;
-                if pad_len > 0 {
-                    out.try_extend_from_slice(&hdr)?;
-                    out.try_push(pad_len)?;
-                    if take0 > 0 {
-                        out.try_extend_from_slice(&r0[..take0])?;
-                    }
-                    if take1 > 0 {
-                        out.try_extend_from_slice(&r1[..take1])?;
-                    }
-                    out.try_extend_zeros(pad_len as usize)?;
-                } else {
-                    write_frame_parts(&hdr, &r0[..take0], &r1[..take1], 0, out)?;
-                }
-                total_flow_len += wire_len;
-                rem_payload -= chunk_len;
-                rem_win = rem_win.saturating_sub(wire_len);
-                r0 = &r0[take0..];
-                r1 = &r1[take1..];
-            }
-            Ok(())
-        });
-        let written = write_res.inspect_err(|_| self.restore_padding_rng(saved_rng))?;
-        self.finish_data_write(slot, total_flow_len, total, end_stream);
-        Ok(written)
-    }
-
     #[inline]
     fn finish_data_write(&mut self, slot: u32, flow_len: usize, body_len: usize, end_stream: bool) {
         self.mark_ping_strikes_reset();
@@ -929,31 +879,10 @@ impl H2Connection {
         }
     }
 
-    #[inline(never)]
+    #[inline]
     fn write_data_parts(&mut self, stream_id: u32, slot: u32, p0: &[u8], p1: &[u8], end_stream: bool, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
-        if self.config.outbound_padding != H2PaddingPolicy::Disabled {
-            return self.write_data_parts_padded(stream_id, slot, p0, p1, end_stream, out);
-        }
-        let (max_f, total) = (self.effective_max_send_frame_size() as usize, p0.len().checked_add(p1.len()).ok_or(H2Error::FrameSizeError)?);
-        let written = write_atomic(out, |out| -> Result<(), H2Error> {
-            if total == 0 {
-                return encode_frame(&Frame::Data { stream_id, end_stream, data: &[], pad_len: 0 }, out).map(|_| ());
-            }
-            let (mut r0, mut r1) = (p0, p1);
-            let mut hdr = [0u8; FRAME_HEADER_LEN];
-            while !r0.is_empty() || !r1.is_empty() {
-                let take0 = r0.len().min(max_f);
-                let take1 = r1.len().min(max_f - take0);
-                let is_last = take0 == r0.len() && take1 == r1.len();
-                FrameHeader { length: (take0 + take1) as u32, frame_type: FrameType::Data, flags: if end_stream && is_last { FrameFlags::END_STREAM } else { 0 }, stream_id }.encode(&mut hdr)?;
-                write_frame_parts(&hdr, &r0[..take0], &r1[..take1], 0, out)?;
-                r0 = &r0[take0..];
-                r1 = &r1[take1..];
-            }
-            Ok(())
-        })?;
-        self.finish_data_write(slot, total, total, end_stream);
-        Ok(written)
+        let total = p0.len().checked_add(p1.len()).ok_or(H2Error::FrameSizeError)?;
+        self.write_data_slices(stream_id, slot, &[p0, p1], total, end_stream, out)
     }
 
     fn check_send_data_slot(&self, stream_id: u32, len: usize, end_stream: bool) -> Result<u32, H2Error> {
@@ -1006,46 +935,8 @@ impl H2Connection {
         Ok(total)
     }
 
-    #[inline]
-    fn write_data_slice_frame(hdr: &[u8; FRAME_HEADER_LEN], chunks: &[&[u8]], ci: &mut usize, off: &mut usize, chunk_len: usize, pad_len: u8, out: &mut dyn ByteSink) -> Result<(), H2Error> {
-        let wire_len = chunk_len + if pad_len > 0 { 1 + pad_len as usize } else { 0 };
-        if let Some(dst) = out.try_claim_slice(FRAME_HEADER_LEN + wire_len) {
-            dst[..FRAME_HEADER_LEN].copy_from_slice(hdr);
-            let mut pos = FRAME_HEADER_LEN;
-            if pad_len > 0 {
-                dst[pos] = pad_len;
-                pos += 1;
-            }
-            let mut left = chunk_len;
-            while left > 0
-                && let Some(slice) = chunks.get(*ci)
-            {
-                let rem = &slice[*off..];
-                if rem.is_empty() {
-                    *ci += 1;
-                    *off = 0;
-                    continue;
-                }
-                let take = rem.len().min(left);
-                dst[pos..pos + take].copy_from_slice(&rem[..take]);
-                pos += take;
-                *off += take;
-                left -= take;
-                if *off == slice.len() {
-                    *ci += 1;
-                    *off = 0;
-                }
-            }
-            if pad_len > 0 {
-                dst[pos..pos + pad_len as usize].fill(0);
-            }
-            return Ok(());
-        }
-        out.try_extend_from_slice(hdr)?;
-        if pad_len > 0 {
-            out.try_push(pad_len)?;
-        }
-        let mut left = chunk_len;
+    #[inline(always)]
+    fn advance_data_chunks(chunks: &[&[u8]], ci: &mut usize, off: &mut usize, mut left: usize, mut emit: impl FnMut(&[u8]) -> Result<(), H2Error>) -> Result<(), H2Error> {
         while left > 0
             && let Some(slice) = chunks.get(*ci)
         {
@@ -1056,7 +947,7 @@ impl H2Connection {
                 continue;
             }
             let take = rem.len().min(left);
-            out.try_extend_from_slice(&rem[..take])?;
+            emit(&rem[..take])?;
             *off += take;
             left -= take;
             if *off == slice.len() {
@@ -1064,6 +955,34 @@ impl H2Connection {
                 *off = 0;
             }
         }
+        Ok(())
+    }
+
+    #[inline]
+    fn write_data_slice_frame(hdr: &[u8; FRAME_HEADER_LEN], chunks: &[&[u8]], ci: &mut usize, off: &mut usize, chunk_len: usize, pad_len: u8, out: &mut dyn ByteSink) -> Result<(), H2Error> {
+        let wire_len = chunk_len + if pad_len > 0 { 1 + pad_len as usize } else { 0 };
+        if let Some(dst) = out.try_claim_slice(FRAME_HEADER_LEN + wire_len) {
+            dst[..FRAME_HEADER_LEN].copy_from_slice(hdr);
+            let mut pos = FRAME_HEADER_LEN;
+            if pad_len > 0 {
+                dst[pos] = pad_len;
+                pos += 1;
+            }
+            let _ = Self::advance_data_chunks(chunks, ci, off, chunk_len, |part| {
+                dst[pos..pos + part.len()].copy_from_slice(part);
+                pos += part.len();
+                Ok(())
+            });
+            if pad_len > 0 {
+                dst[pos..pos + pad_len as usize].fill(0);
+            }
+            return Ok(());
+        }
+        out.try_extend_from_slice(hdr)?;
+        if pad_len > 0 {
+            out.try_push(pad_len)?;
+        }
+        Self::advance_data_chunks(chunks, ci, off, chunk_len, |part| out.try_extend_from_slice(part).map_err(Into::into))?;
         if pad_len > 0 {
             out.try_extend_zeros(pad_len as usize)?;
         }

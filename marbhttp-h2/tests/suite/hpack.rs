@@ -2198,3 +2198,36 @@ fn dec_cache_multiplexed_64_routes_exact_and_varied_roundtrip() {
         }
     }
 }
+
+#[test]
+fn hpack_warm_huffman_disabled_and_cache_clear_generation_safety() {
+    let mut enc = HpackEncoder::new(4096);
+    enc.set_use_huffman(false);
+    let mut dec = HpackDecoder::new(4096);
+    let mut sc = HeaderBlockScratch::new();
+    let req_a: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"nohuff.example.com"), (b":path", b"/v1/items/alpha"), (b"x-trace-id", b"trace-0001")];
+    let req_b: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"nohuff.example.com"), (b":path", b"/v1/items/alpha"), (b"x-trace-id", b"trace-0002")];
+
+    // Warm exact and varied dynamic paths with Huffman disabled.
+    let mut wire = Vec::new();
+    for round in 0..4 {
+        let hdrs = if round % 2 == 0 { req_a } else { req_b };
+        wire.clear();
+        enc.encode_into(hdrs, &mut wire);
+        dec.decode_into(&wire, &mut sc, 16_384).unwrap();
+        assert_eq!(sc.iter().collect::<Vec<_>>(), hdrs);
+    }
+
+    // Toggle Huffman on and back off to ensure EncCache::clear resets live_gen_count/live_gen and bumps dyn_gen.
+    enc.set_use_huffman(true);
+    let mut wire_huff = Vec::new();
+    enc.encode_into(req_a, &mut wire_huff);
+    dec.decode_into(&wire_huff, &mut sc, 16_384).unwrap();
+    assert_eq!(sc.iter().collect::<Vec<_>>(), req_a);
+
+    enc.set_use_huffman(false);
+    let mut wire_plain = Vec::new();
+    enc.encode_into(req_b, &mut wire_plain);
+    dec.decode_into(&wire_plain, &mut sc, 16_384).unwrap();
+    assert_eq!(sc.iter().collect::<Vec<_>>(), req_b);
+}
