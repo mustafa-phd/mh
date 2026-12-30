@@ -949,6 +949,7 @@ fn verify_ipv4_checksum(header: &[u8]) -> bool {
 }
 
 /// RFC 792 / RFC 1191 / RFC 9484 ICMPv4 error message parameters.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Icmpv4Error {
     #[doc = "Destination Unreachable (Type `3`, caller-supplied `code`, e.g. `0` Net, `1` Host, `3` Port, `13` Admin Prohibited)."]
@@ -982,6 +983,7 @@ impl Icmpv4Error {
 }
 
 /// RFC 4443 / RFC 9484 ICMPv6 error message parameters.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Icmpv6Error {
     #[doc = "Destination Unreachable (Type `1`, caller-supplied `code`, e.g. `0` No Route, `1` Admin Prohibited, `3` Address, `4` Port)."]
@@ -1039,7 +1041,24 @@ fn build_icmpv4_error_dyn(src: Ipv4Addr, invoking_packet: &[u8], error: Icmpv4Er
     }
     Ok(total_len)
 }
-#[doc = "Builds a complete RFC 792 / RFC 9484 IPv4 + ICMPv4 error packet addressed to `invoking_packet`'s source IP with accurate RFC 1071 IPv4 and ICMPv4 checksums, capped at 576 bytes total."]
+/// Builds a complete RFC 792 / RFC 9484 IPv4 + ICMPv4 error packet addressed to `invoking_packet`'s source IP with accurate RFC 1071 IPv4 and ICMPv4 checksums, capped at 576 bytes total.
+///
+/// ```
+/// use core::net::Ipv4Addr;
+/// use marbhttp_h3::masque::{build_icmpv4_time_exceeded, ipv4_checksum, parse_icmp_error_packet};
+///
+/// let mut invoking: [u8; 20] = [
+///     0x45, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x01, 0x11, 0x00, 0x00,
+///     192, 0, 2, 10, 198, 51, 100, 1,
+/// ];
+/// let csum = ipv4_checksum(&invoking);
+/// invoking[10..12].copy_from_slice(&csum.to_be_bytes());
+/// let mut icmp = Vec::new();
+/// let len = build_icmpv4_time_exceeded(Ipv4Addr::new(192, 0, 2, 1), &invoking, &mut icmp).unwrap();
+/// assert_eq!(len, icmp.len());
+/// let info = parse_icmp_error_packet(&icmp).unwrap();
+/// assert_eq!((info.version, info.icmp_type, info.icmp_code), (4, 11, 0));
+/// ```
 #[inline(always)]
 pub fn build_icmpv4_error<S: ByteSink + ?Sized>(src: Ipv4Addr, invoking_packet: &[u8], error: Icmpv4Error, out: &mut S) -> Result<usize, IpPacketError> {
     build_icmpv4_error_dyn(src, invoking_packet, error, &mut as_dyn_sink(out))
@@ -1132,27 +1151,38 @@ pub struct IcmpErrorInfo {
     pub invoking_len: usize,
 }
 
-fn parse_invoking_ip_header(expected_version: u8, embedded: &[u8]) -> Result<IpPacketInfo, IpPacketError> {
-    let &v_ihl = embedded.first().ok_or(IpPacketError::InvalidInvokingPacket)?;
-    bail_if!((v_ihl >> 4) != expected_version, IpPacketError::InvalidInvokingPacket);
-    if expected_version == 4 {
-        bail_if!(embedded.len() < 20, IpPacketError::InvalidInvokingPacket);
-        let ihl = (v_ihl & 0x0f) as usize;
-        let header_len = ihl * 4;
-        bail_if!(ihl < 5 || header_len > embedded.len(), IpPacketError::InvalidInvokingPacket);
-        let total_len = u16::from_be_bytes([embedded[2], embedded[3]]) as usize;
-        bail_if!(total_len < header_len || !verify_ipv4_checksum(&embedded[..header_len]), IpPacketError::InvalidInvokingPacket);
-        let src = IpAddr::V4(Ipv4Addr::new(embedded[12], embedded[13], embedded[14], embedded[15]));
-        let dst = IpAddr::V4(Ipv4Addr::new(embedded[16], embedded[17], embedded[18], embedded[19]));
-        Ok(IpPacketInfo { version: 4, header_len, total_len, src, dst, ip_protocol: embedded[9], ttl: embedded[8] })
-    } else {
-        bail_if!(embedded.len() < 40, IpPacketError::InvalidInvokingPacket);
-        let total_len = 40 + u16::from_be_bytes([embedded[4], embedded[5]]) as usize;
-        let (Some(src), Some(dst)) = (embedded[8..24].first_chunk::<16>(), embedded[24..40].first_chunk::<16>()) else {
-            return Err(IpPacketError::InvalidInvokingPacket);
-        };
-        Ok(IpPacketInfo { version: 6, header_len: 40, total_len, src: IpAddr::V6(Ipv6Addr::from(*src)), dst: IpAddr::V6(Ipv6Addr::from(*dst)), ip_protocol: embedded[6], ttl: embedded[7] })
+fn parse_ip_header_inner(packet: &[u8], require_full_len: bool) -> Result<IpPacketInfo, IpPacketError> {
+    let &v_ihl = packet.first().ok_or(IpPacketError::Truncated)?;
+    match v_ihl >> 4 {
+        4 => {
+            bail_if!(packet.len() < 20, IpPacketError::Truncated);
+            let ihl = (v_ihl & 0x0f) as usize;
+            let header_len = ihl * 4;
+            bail_if!(ihl < 5 || header_len > packet.len(), IpPacketError::InvalidHeaderLength);
+            let total_len = u16::from_be_bytes([packet[2], packet[3]]) as usize;
+            bail_if!(total_len < header_len || (require_full_len && total_len != packet.len()), IpPacketError::LengthMismatch);
+            bail_if!(!verify_ipv4_checksum(&packet[..header_len]), IpPacketError::InvalidChecksum);
+            let src = IpAddr::V4(Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]));
+            let dst = IpAddr::V4(Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]));
+            Ok(IpPacketInfo { version: 4, header_len, total_len, src, dst, ip_protocol: packet[9], ttl: packet[8] })
+        }
+        6 => {
+            bail_if!(packet.len() < 40, IpPacketError::Truncated);
+            let total_len = 40 + u16::from_be_bytes([packet[4], packet[5]]) as usize;
+            bail_if!(require_full_len && total_len != packet.len(), IpPacketError::LengthMismatch);
+            let (Some(src), Some(dst)) = (packet[8..24].first_chunk::<16>(), packet[24..40].first_chunk::<16>()) else {
+                return Err(IpPacketError::Truncated);
+            };
+            Ok(IpPacketInfo { version: 6, header_len: 40, total_len, src: IpAddr::V6(Ipv6Addr::from(*src)), dst: IpAddr::V6(Ipv6Addr::from(*dst)), ip_protocol: packet[6], ttl: packet[7] })
+        }
+        _ => Err(IpPacketError::UnsupportedVersion),
     }
+}
+
+fn parse_invoking_ip_header(expected_version: u8, embedded: &[u8]) -> Result<IpPacketInfo, IpPacketError> {
+    let info = parse_ip_header_inner(embedded, false).map_err(|_| IpPacketError::InvalidInvokingPacket)?;
+    bail_if!(info.version != expected_version, IpPacketError::InvalidInvokingPacket);
+    Ok(info)
 }
 
 #[doc = "Validates an ICMPv4 or ICMPv6 error packet (outer IP header, ICMP checksum, ICMP error type, and embedded invoking IP header) in a single zero-allocation pass."]
@@ -1192,31 +1222,7 @@ pub fn validate_tunneled_icmp_error(packet: &[u8], assigned_addresses: &[Assigne
 
 #[doc = "Validates an encapsulated IPv4 or IPv6 packet in a single O(1), allocation-free pass per RFC 9484 §6."]
 pub fn validate_ip_packet(packet: &[u8]) -> Result<IpPacketInfo, IpPacketError> {
-    let &v_ihl = packet.first().ok_or(IpPacketError::Truncated)?;
-    match v_ihl >> 4 {
-        4 => {
-            bail_if!(packet.len() < 20, IpPacketError::Truncated);
-            let ihl = (v_ihl & 0x0f) as usize;
-            let header_len = ihl * 4;
-            bail_if!(ihl < 5 || header_len > packet.len(), IpPacketError::InvalidHeaderLength);
-            let total_len = u16::from_be_bytes([packet[2], packet[3]]) as usize;
-            bail_if!(total_len != packet.len() || total_len < header_len, IpPacketError::LengthMismatch);
-            bail_if!(!verify_ipv4_checksum(&packet[..header_len]), IpPacketError::InvalidChecksum);
-            let src = IpAddr::V4(Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]));
-            let dst = IpAddr::V4(Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]));
-            Ok(IpPacketInfo { version: 4, header_len, total_len, src, dst, ip_protocol: packet[9], ttl: packet[8] })
-        }
-        6 => {
-            bail_if!(packet.len() < 40, IpPacketError::Truncated);
-            let total_len = 40 + u16::from_be_bytes([packet[4], packet[5]]) as usize;
-            bail_if!(total_len != packet.len(), IpPacketError::LengthMismatch);
-            let (Some(src), Some(dst)) = (packet[8..24].first_chunk::<16>(), packet[24..40].first_chunk::<16>()) else {
-                return Err(IpPacketError::Truncated);
-            };
-            Ok(IpPacketInfo { version: 6, header_len: 40, total_len, src: IpAddr::V6(Ipv6Addr::from(*src)), dst: IpAddr::V6(Ipv6Addr::from(*dst)), ip_protocol: packet[6], ttl: packet[7] })
-        }
-        _ => Err(IpPacketError::UnsupportedVersion),
-    }
+    parse_ip_header_inner(packet, true)
 }
 
 #[doc = "Validates an encapsulated IPv4 or IPv6 packet and decrements its TTL (IPv4) or Hop Limit (IPv6) in O(1) with an incremental RFC 1624 IPv4 header checksum update.\n\nIf TTL or Hop Limit is `<= 1`, returns [`IpPacketError::TtlExpired`] without mutating `packet`."]

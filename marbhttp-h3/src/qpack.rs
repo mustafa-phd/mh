@@ -1484,11 +1484,6 @@ impl QpackDynamicTable {
         }
         None
     }
-    #[inline(always)]
-    pub(crate) fn find_exact_fast(&self, name: &[u8], value: &[u8], max_abs_exclusive: u64) -> Option<u64> {
-        self.indices.as_ref()?;
-        self.find_exact_fast_hashed(seeded_hash_pair(self.effective_seed(), name, value), name, value, max_abs_exclusive)
-    }
     #[inline(never)]
     pub(crate) fn find_name_fast_hashed(&self, name_hash: u64, name: &[u8], max_abs_exclusive: u64) -> Option<u64> {
         let (dropped, indices) = (self.dropped_count(), self.indices.as_ref()?);
@@ -1516,25 +1511,49 @@ impl QpackDynamicTable {
         let len = self.len() as u64;
         len >= 4 && self.size().saturating_mul(4) >= self.capacity().saturating_mul(3) && abs.saturating_sub(self.dropped_count()) < (len >> 2)
     }
+    #[cold]
+    #[inline(never)]
+    fn find_linear(&self, name: &[u8], value: &[u8]) -> Option<(u64, bool)> {
+        let mut name_hit = None;
+        for rel in 0..self.len() {
+            let abs = self.insert_count() - 1 - rel as u64;
+            if self.matches_exact(abs, name, value) {
+                return Some((abs, true));
+            } else if name_hit.is_none() && self.matches_name(abs, name) {
+                name_hit = Some(abs);
+            }
+        }
+        name_hit.map(|a| (a, false))
+    }
     #[doc = "Searches resident dynamic entries for `(name, value)`, returning `(abs_idx, exact_value_match)` in O(1) on indexed encoder tables or via an O(n) linear scan on unindexed decoder tables."]
     #[inline]
     pub fn find(&self, name: &[u8], value: &[u8]) -> Option<(u64, bool)> {
         if self.is_empty() {
             return None;
         }
-        if self.indices.is_none() {
-            let mut name_hit = None;
-            for rel in 0..self.len() {
-                let abs = self.insert_count() - 1 - rel as u64;
-                if self.matches_exact(abs, name, value) {
-                    return Some((abs, true));
-                } else if name_hit.is_none() && self.matches_name(abs, name) {
-                    name_hit = Some(abs);
-                }
-            }
-            return name_hit.map(|a| (a, false));
+        let Some(indices) = self.indices.as_ref() else {
+            return self.find_linear(name, value);
+        };
+        let seed = self.effective_seed();
+        let exact_hash = seeded_hash_pair(seed, name, value);
+        if let Some(a) = self.find_exact_fast_hashed(exact_hash, name, value, u64::MAX) {
+            return Some((a, true));
         }
-        self.find_exact_fast(name, value, u64::MAX).map(|a| (a, true)).or_else(|| self.find_name_fast(name, u64::MAX).map(|a| (a, self.matches_exact(a, name, value))))
+        let exact_saturated = indices.get_exact(self.seed_idx(exact_hash))[3] != 0;
+        let name_hash = hash_bytes_wy::<false>(name, seed);
+        if let Some(a) = self.find_name_fast_hashed(name_hash, name, u64::MAX) {
+            if self.matches_exact(a, name, value) {
+                return Some((a, true));
+            }
+            if !exact_saturated {
+                return Some((a, false));
+            }
+            return self.find_linear(name, value);
+        }
+        if exact_saturated || indices.get_name(self.seed_idx(name_hash))[3] != 0 {
+            return self.find_linear(name, value);
+        }
+        None
     }
 }
 
