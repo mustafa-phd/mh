@@ -1309,7 +1309,6 @@ const SWAR_LT_0E: u64 = 0x0E0E_0E0E_0E0E_0E0E;
 const SWAR_HI: u64 = 0x8080_8080_8080_8080;
 const SWAR_0X60: u64 = 0x6060_6060_6060_6060;
 const CRLF_U16: u16 = u16::from_le_bytes(*b"\r\n");
-const CRLF2_U32: u32 = u32::from_le_bytes(*b"\r\n\r\n");
 const UNBOUNDED_FRAMING_CFG: BodyConfig = BodyConfig::new().with_max_body(u64::MAX);
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2229,13 +2228,11 @@ fn parse_chunk_hdr_fast(s: &[u8], eff_me: usize) -> Option<(usize, usize, usize,
 }
 #[inline(always)]
 fn is_zero_chunk_end(s: &[u8]) -> bool {
-    let [b'0', b1, b2, b3, b4, ..] = *s else { return false };
-    u32::from_le_bytes([b1, b2, b3, b4]) == CRLF2_U32
+    s.first_chunk::<5>().is_some_and(|c| c[0] == b'0' && u32::from_le_bytes([c[1], c[2], c[3], c[4]]) == u32::from_le_bytes(*b"\r\n\r\n"))
 }
 #[inline(always)]
 fn is_crlf_zero_end(s: &[u8]) -> bool {
-    let Some(t) = s.first_chunk::<7>() else { return false };
-    ((u32::from_le_bytes([t[0], t[1], t[2], t[3]]) ^ u32::from_le_bytes(*b"\r\n0\r")) | (u32::from_le_bytes([t[3], t[4], t[5], t[6]]) ^ CRLF2_U32)) == 0
+    s.first_chunk::<7>().is_some_and(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) == u32::from_le_bytes(*b"\r\n0\r") && u32::from_le_bytes([c[3], c[4], c[5], c[6]]) == u32::from_le_bytes(*b"\r\n\r\n"))
 }
 #[inline(always)]
 fn parse_chunk_size_slice(s: &[u8], me: usize, st: bool) -> R<(u64, &[u8])> {
@@ -2449,8 +2446,8 @@ fn decode_chunked_slow_core<'a>(
     }
 }
 #[inline(always)]
-fn hdr_xor(s: &[u8], o: usize, ch: u64) -> u64 {
-    match s.get(o..).and_then(|t| t.first_chunk::<8>()) {
+fn hdr_xor0(s: &[u8], ch: u64) -> u64 {
+    match s.first_chunk::<8>() {
         Some(c) => u64::from_le_bytes(*c) ^ ch,
         None => u64::MAX,
     }
@@ -2478,27 +2475,6 @@ impl UniformChunkMatcher {
         }
     }
     #[inline(always)]
-    fn matches1(&self, s: &[u8]) -> bool {
-        (hdr_xor(s, 0, self.ch) & self.cmask) == 0
-    }
-    #[inline(always)]
-    fn matches2(&self, s: &[u8]) -> bool {
-        ((hdr_xor(s, 0, self.ch) | hdr_xor(s, self.step, self.ch)) & self.cmask) == 0
-    }
-    #[inline(always)]
-    fn xor4(&self, s: &[u8]) -> u64 {
-        let (o1, o2, o3) = (self.step, self.step * 2, self.step * 3);
-        (hdr_xor(s, 0, self.ch) | hdr_xor(s, o1, self.ch)) | (hdr_xor(s, o2, self.ch) | hdr_xor(s, o3, self.ch))
-    }
-    #[inline(always)]
-    fn matches4(&self, s: &[u8]) -> bool {
-        (self.xor4(s) & self.cmask) == 0
-    }
-    #[inline(always)]
-    fn matches8(&self, s0: &[u8], s1: &[u8]) -> bool {
-        ((self.xor4(s0) | self.xor4(s1)) & self.cmask) == 0
-    }
-    #[inline(always)]
     fn match_crlf_zero_end<const CHK: bool, E: From<BE>>(tail: &[u8], consumed_before_tail: u64, decoded: u64) -> Result<bool, E> {
         if !is_crlf_zero_end(tail) {
             return Ok(false);
@@ -2509,59 +2485,59 @@ impl UniformChunkMatcher {
         Ok(true)
     }
     #[inline(always)]
+    fn split4(s: &[u8], step: usize) -> (&[u8], &[u8], &[u8], &[u8]) {
+        let (c0, r) = s.split_at(step);
+        let (c1, r) = r.split_at(step);
+        let (c2, c3) = r.split_at(step);
+        (c0, c1, c2, c3)
+    }
+    #[inline(always)]
+    fn xor4_chunks(c: (&[u8], &[u8], &[u8], &[u8]), ch: u64) -> u64 {
+        (hdr_xor0(c.0, ch) | hdr_xor0(c.1, ch)) | (hdr_xor0(c.2, ch) | hdr_xor0(c.3, ch))
+    }
+    #[inline(always)]
     fn scan_uniform_run<'a, const TRACK_MAX: bool, const CHECK_LIMIT: bool>(self, mut rem: &'a [u8], sz: usize, rem_max: &mut u64, mut on_chunk: impl FnMut(&'a [u8])) -> &'a [u8] {
-        let (p0, step) = (self.p0, self.step);
-        let (step4, step8, o1, o2, o3) = (step * 4, step * 8, step, step * 2, step * 3);
-        let sz64 = sz as u64;
-        macro_rules! emit4 {
-            ($s:expr) => {
-                on_chunk(&$s[p0..o1]);
-                on_chunk(&$s[o1 + p0..o2]);
-                on_chunk(&$s[o2 + p0..o3]);
-                on_chunk(&$s[o3 + p0..step4]);
-            };
+        let (ch, cmask, p0, step) = (self.ch, self.cmask, self.p0, self.step);
+        if !(9..=0x10010).contains(&step) || p0 > 8 || p0 + sz != step {
+            return rem;
         }
-        while rem.len() >= step8 + 2 && (!CHECK_LIMIT || sz64 * 8 <= *rem_max) {
-            let (s0, s1) = rem[..step8].split_at(step4);
-            if !self.matches8(s0, s1) {
+        let (step2, step4) = (step * 2, step * 4);
+        let sz64 = sz as u64;
+        while rem.len() >= step4 + 2 && (!CHECK_LIMIT || sz64 * 4 <= *rem_max) {
+            let (s0, rest) = rem.split_at(step4);
+            let a = Self::split4(s0, step);
+            if (Self::xor4_chunks(a, ch) & cmask) != 0 {
                 break;
             }
             if TRACK_MAX {
-                *rem_max -= sz64 * 8;
+                *rem_max -= sz64 * 4;
             }
-            emit4!(s0);
-            emit4!(s1);
-            rem = &rem[step8..];
+            on_chunk(&a.0[p0..]);
+            on_chunk(&a.1[p0..]);
+            on_chunk(&a.2[p0..]);
+            on_chunk(&a.3[p0..]);
+            rem = rest;
         }
-        if rem.len() >= step4 + 2 && (!CHECK_LIMIT || sz64 * 4 <= *rem_max) {
-            let s0 = &rem[..step4];
-            if self.matches4(s0) {
-                if TRACK_MAX {
-                    *rem_max -= sz64 * 4;
-                }
-                emit4!(s0);
-                rem = &rem[step4..];
-            }
-        }
-        if rem.len() >= o2 + 2 && (!CHECK_LIMIT || sz64 * 2 <= *rem_max) {
-            let s0 = &rem[..o2];
-            if self.matches2(s0) {
+        if rem.len() >= step2 + 2 && (!CHECK_LIMIT || sz64 * 2 <= *rem_max) {
+            let (s0, rest) = rem.split_at(step2);
+            let (c0, c1) = s0.split_at(step);
+            if ((hdr_xor0(c0, ch) | hdr_xor0(c1, ch)) & cmask) == 0 {
                 if TRACK_MAX {
                     *rem_max -= sz64 * 2;
                 }
-                on_chunk(&s0[p0..o1]);
-                on_chunk(&s0[o1 + p0..o2]);
-                rem = &rem[o2..];
+                on_chunk(&c0[p0..]);
+                on_chunk(&c1[p0..]);
+                rem = rest;
             }
         }
         if rem.len() >= step + 2 && (!CHECK_LIMIT || sz64 <= *rem_max) {
-            let s0 = &rem[..step];
-            if self.matches1(s0) {
+            let (c0, rest) = rem.split_at(step);
+            if (hdr_xor0(c0, ch) & cmask) == 0 {
                 if TRACK_MAX {
                     *rem_max -= sz64;
                 }
-                on_chunk(&s0[p0..step]);
-                rem = &rem[step..];
+                on_chunk(&c0[p0..]);
+                rem = rest;
             }
         }
         rem

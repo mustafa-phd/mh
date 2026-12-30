@@ -36,12 +36,7 @@ impl SecureSseConfig {
     }
     crate::delegate_inner_builders!(with_max_line_bytes(usize) : "Configures the maximum byte length of a single SSE line."; with_max_fields_per_event(usize) : "Configures the maximum number of field lines per SSE event."; with_max_event_bytes(usize) : "Configures the maximum cumulative field bytes per SSE event."; with_max_comment_bytes(usize) : "Configures the maximum cumulative comment bytes between dispatches."; with_max_stream_bytes(u64) : "Configures the maximum cumulative wire bytes across the entire SSE stream.";);
 }
-impl Default for SecureSseConfig {
-    #[inline(always)]
-    fn default() -> Self {
-        Self::new()
-    }
-}
+marbhttp_header_secure::impl_default!(SecureSseConfig => Self::new());
 impl marbhttp_body::sse::SsePolicy for SecureSseConfig {
     #[inline(always)]
     fn config(&self) -> SseConfig {
@@ -68,12 +63,7 @@ impl SecureSseEncodePolicy {
         Self { config, event_fields: 0, event_bytes: 0, comment_bytes: 0 }
     }
 }
-impl Default for SecureSseEncodePolicy {
-    #[inline(always)]
-    fn default() -> Self {
-        Self::new(SecureSseConfig::new())
-    }
-}
+marbhttp_header_secure::impl_default!(SecureSseEncodePolicy => Self::new(SecureSseConfig::new()));
 impl marbhttp_body::sse::SseEncodePolicy for SecureSseEncodePolicy {
     #[inline(always)]
     fn limits(&self) -> Option<SseConfig> {
@@ -110,25 +100,8 @@ impl SecureSseEncoder {
         SseWriter::new(writer, self)
     }
 }
-impl Default for SecureSseEncoder {
-    #[inline(always)]
-    fn default() -> Self {
-        Self::new(SecureSseConfig::new())
-    }
-}
-impl core::ops::Deref for SecureSseEncoder {
-    type Target = SseEncoder<SecureSseEncodePolicy>;
-    #[inline(always)]
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-impl core::ops::DerefMut for SecureSseEncoder {
-    #[inline(always)]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
+marbhttp_header_secure::impl_default!(SecureSseEncoder => Self::new(SecureSseConfig::new()));
+crate::impl_newtype_deref!(SecureSseEncoder => SseEncoder<SecureSseEncodePolicy>);
 impl SseStreamEncoder for SecureSseEncoder {
     #[inline(always)]
     fn data<S: marbhttp_body::ByteSink + ?Sized>(&mut self, payload: &[u8], out: &mut S) -> Result<usize, SseError> {

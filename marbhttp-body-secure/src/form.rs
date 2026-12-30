@@ -45,12 +45,7 @@ impl SecureFormConfig {
     }
     crate::delegate_inner_builders!(with_max_fields(usize) : "Configures the maximum number of form fields."; with_max_name_bytes(usize) : "Configures the maximum decoded byte length of a single field name."; with_max_value_bytes(usize) : "Configures the maximum decoded byte length of a single field value."; with_max_total_bytes(u64) : "Configures the maximum cumulative wire bytes across the form body."; with_reject_nul(bool) : "Configures whether decoded NUL (`0x00`) bytes are rejected."; with_require_utf8(bool) : "Configures whether decoded names and values must be valid UTF-8.";);
 }
-impl Default for SecureFormConfig {
-    #[inline(always)]
-    fn default() -> Self {
-        Self::new()
-    }
-}
+marbhttp_header_secure::impl_default!(SecureFormConfig => Self::new());
 impl marbhttp_body::form::FormPolicy for SecureFormConfig {
     #[inline(always)]
     fn config(&self) -> FormConfig {
@@ -87,25 +82,8 @@ impl SecureFormEncoder {
         FormWriter::new(writer, self)
     }
 }
-impl Default for SecureFormEncoder {
-    #[inline(always)]
-    fn default() -> Self {
-        Self::new(SecureFormConfig::new())
-    }
-}
-impl core::ops::Deref for SecureFormEncoder {
-    type Target = FormEncoder<SecureFormConfig>;
-    #[inline(always)]
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-impl core::ops::DerefMut for SecureFormEncoder {
-    #[inline(always)]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
+marbhttp_header_secure::impl_default!(SecureFormEncoder => Self::new(SecureFormConfig::new()));
+crate::impl_newtype_deref!(SecureFormEncoder => FormEncoder<SecureFormConfig>);
 impl FormStreamEncoder for SecureFormEncoder {
     #[inline(always)]
     fn field<S: marbhttp_body::ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], out: &mut S) -> Result<usize, FormError> {
