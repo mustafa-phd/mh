@@ -1681,29 +1681,34 @@ impl CookieJar {
         false
     }
 
+    #[inline(always)]
+    fn visit_domain_suffix_buckets(&self, host: &[u8], host_is_ip: bool, mut f: impl FnMut(usize, bool) -> bool) -> bool {
+        let mut suffix_start = 0usize;
+        loop {
+            if let Some(bucket) = self.find_domain_bucket(&host[suffix_start..])
+                && f(bucket, suffix_start == 0)
+            {
+                return true;
+            }
+            if host_is_ip {
+                return false;
+            }
+            let Some(dot) = _swar::find_byte_from_swar(host, suffix_start, b'.') else {
+                return false;
+            };
+            suffix_start = dot + 1;
+            if suffix_start >= host.len() {
+                return false;
+            }
+        }
+    }
+
     fn has_conflicting_secure_cookie(&self, q: &SecureConflictQuery<'_>) -> bool {
         if self.len == 0 {
             return false;
         }
-        let mut suffix_start = 0usize;
-        loop {
-            let suffix = &q.request_host[suffix_start..];
-            let exact = suffix_start == 0;
-            if let Some(bucket) = self.find_domain_bucket(suffix)
-                && self.bucket_has_conflicting_secure(bucket, exact, q.name, q.cookie_path, q.now_secs)
-            {
-                return true;
-            }
-            if q.host_is_ip {
-                break;
-            }
-            let Some(dot) = _swar::find_byte_from_swar(q.request_host, suffix_start, b'.') else {
-                break;
-            };
-            suffix_start = dot + 1;
-            if suffix_start >= q.request_host.len() {
-                break;
-            }
+        if self.visit_domain_suffix_buckets(q.request_host, q.host_is_ip, |bucket, exact| self.bucket_has_conflicting_secure(bucket, exact, q.name, q.cookie_path, q.now_secs)) {
+            return true;
         }
         // If an insecure origin sets a Domain cookie (e.g. Domain=example.com from example.com),
         // it would also be sent to subdomains (e.g. api.example.com) and shadow any Secure cookie there.
@@ -1754,17 +1759,22 @@ impl CookieJar {
         self.unlink_slot_from_bucket(bucket, oldest)
     }
 
+    #[inline]
+    fn reset_storage(&mut self) {
+        self.buf.clear();
+        self.slots.clear();
+        self.free_head = COOKIE_SLOT_NONE;
+        self.order_head = COOKIE_SLOT_NONE;
+        self.order_tail = COOKIE_SLOT_NONE;
+        self.live_bytes = 0;
+        self.dead_bytes = 0;
+    }
+
     #[cold]
     #[inline(never)]
     fn compact_arena(&mut self) {
         if self.len == 0 {
-            self.buf.clear();
-            self.slots.clear();
-            self.free_head = COOKIE_SLOT_NONE;
-            self.order_head = COOKIE_SLOT_NONE;
-            self.order_tail = COOKIE_SLOT_NONE;
-            self.live_bytes = 0;
-            self.dead_bytes = 0;
+            self.reset_storage();
             return;
         }
         let mut new_buf = Vec::with_capacity(self.live_bytes);
@@ -2049,37 +2059,17 @@ impl CookieJar {
             return;
         }
         let req_path = if request_path.is_empty() { b"/".as_slice() } else { request_path };
-        let host_is_ip = is_ip_literal(request_host);
-        let mut suffix_start = 0usize;
-        loop {
-            let suffix = &request_host[suffix_start..];
-            let exact = suffix_start == 0;
-            if let Some(bucket) = self.find_domain_bucket(suffix) {
-                let mut cur = self.domain_chains[bucket].head;
-                while cur != COOKIE_SLOT_NONE {
-                    let slot = self.slots[cur as usize];
-                    if (exact || !slot.is_host_only())
-                        && (!slot.is_secure() || is_secure)
-                        && (!slot.is_http_only() || is_http_api)
-                        && !slot.is_expired_at(now_secs)
-                        && path_matches(req_path, slot.path.as_slice(&self.buf))
-                    {
-                        out.push(cur);
-                    }
-                    cur = slot.next_in_domain;
+        self.visit_domain_suffix_buckets(request_host, is_ip_literal(request_host), |bucket, exact| {
+            let mut cur = self.domain_chains[bucket].head;
+            while cur != COOKIE_SLOT_NONE {
+                let slot = self.slots[cur as usize];
+                if (exact || !slot.is_host_only()) && (!slot.is_secure() || is_secure) && (!slot.is_http_only() || is_http_api) && !slot.is_expired_at(now_secs) && path_matches(req_path, slot.path.as_slice(&self.buf)) {
+                    out.push(cur);
                 }
+                cur = slot.next_in_domain;
             }
-            if host_is_ip {
-                break;
-            }
-            let Some(dot) = _swar::find_byte_from_swar(request_host, suffix_start, b'.') else {
-                break;
-            };
-            suffix_start = dot + 1;
-            if suffix_start >= request_host.len() {
-                break;
-            }
-        }
+            false
+        });
         let slice = out.as_mut_slice();
         if slice.len() <= 1 {
             return;
@@ -2200,19 +2190,13 @@ impl CookieJar {
 
     /// Removes all cookies from this jar while retaining backing table allocations.
     pub fn clear(&mut self) {
-        self.buf.clear();
-        self.slots.clear();
-        self.free_head = COOKIE_SLOT_NONE;
-        self.order_head = COOKIE_SLOT_NONE;
-        self.order_tail = COOKIE_SLOT_NONE;
+        self.reset_storage();
         if self.domain_table.len > 0 {
             self.domain_table.keys.fill(INTMAP_EMPTY);
             self.domain_table.len = 0;
             self.domain_chains.fill(DomainChain { head: COOKIE_SLOT_NONE, count: 0 });
         }
         self.len = 0;
-        self.live_bytes = 0;
-        self.dead_bytes = 0;
     }
 
     #[cfg(feature = "std")]

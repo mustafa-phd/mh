@@ -696,67 +696,55 @@ pub mod sfv {
         &mut dyn FnMut(usize, &'a [u8], V, &mut dyn ByteSink) -> Result<(), SfvError>,
         &mut dyn ByteSink,
     ) -> Result<(), SfvError>;
-    #[cold]
-    #[inline(never)]
-    fn dedup_stack_table_u8<'a, const CAP: usize, const TAB: usize, V: Copy>(
-        seed: u64, init: &[(&'a [u8], V)], mut iter: impl Iterator<Item = Result<(&'a [u8], V), SfvError>>, default_v: V, mut emit: impl FnMut(usize, &'a [u8], V, &mut dyn ByteSink) -> Result<(), SfvError>,
-        out: &mut dyn ByteSink, on_spill: DedupSpillFn<'a, V>,
-    ) -> Result<(), SfvError> {
-        let (mask, mut entries, mut tab, mut len, mut spill) = (TAB - 1, [(&[][..], default_v); CAP], [0u8; TAB], 0usize, None);
-        for item in init.iter().map(|&x| Ok(x)).chain(&mut iter) {
-            let (k, v) = item?;
-            let mut s = hash_key(k, seed) & mask;
-            loop {
-                let e = tab[s];
-                if e == 0 {
-                    if len == CAP {
-                        spill = Some((k, v));
-                        break;
-                    }
-                    (entries[len], tab[s], len) = ((k, v), (len + 1) as u8, len + 1);
-                    break;
-                }
-                let idx = (e - 1) as usize;
-                if entries[idx].0 == k {
-                    entries[idx].1 = v;
-                    break;
-                }
-                s = (s + 1) & mask;
-            }
-            if spill.is_some() {
-                break;
-            }
+    trait DedupIdx: Copy + Eq {
+        const ZERO: Self;
+        fn from_index(n: usize) -> Self;
+        fn to_index(self) -> usize;
+    }
+    impl DedupIdx for u8 {
+        const ZERO: Self = 0;
+        #[inline(always)]
+        fn from_index(n: usize) -> Self {
+            n as u8
         }
-        if let Some(first) = spill {
-            return on_spill(&entries, first, &mut iter, default_v, &mut emit, out);
+        #[inline(always)]
+        fn to_index(self) -> usize {
+            self as usize
         }
-        for (idx, &(k, v)) in entries[..len].iter().enumerate() {
-            emit(idx, k, v, out)?;
-        }
-        Ok(())
     }
     #[cfg(not(feature = "alloc"))]
+    impl DedupIdx for u16 {
+        const ZERO: Self = 0;
+        #[inline(always)]
+        fn from_index(n: usize) -> Self {
+            n as u16
+        }
+        #[inline(always)]
+        fn to_index(self) -> usize {
+            self as usize
+        }
+    }
     #[cold]
     #[inline(never)]
-    fn dedup_stack_table_u16<'a, const CAP: usize, const TAB: usize, V: Copy>(
+    fn dedup_stack_table<'a, T: DedupIdx, const CAP: usize, const TAB: usize, V: Copy>(
         seed: u64, init: &[(&'a [u8], V)], mut iter: impl Iterator<Item = Result<(&'a [u8], V), SfvError>>, default_v: V, mut emit: impl FnMut(usize, &'a [u8], V, &mut dyn ByteSink) -> Result<(), SfvError>,
         out: &mut dyn ByteSink, on_spill: DedupSpillFn<'a, V>,
     ) -> Result<(), SfvError> {
-        let (mask, mut entries, mut tab, mut len, mut spill) = (TAB - 1, [(&[][..], default_v); CAP], [0u16; TAB], 0usize, None);
+        let (mask, mut entries, mut tab, mut len, mut spill) = (TAB - 1, [(&[][..], default_v); CAP], [T::ZERO; TAB], 0usize, None);
         for item in init.iter().map(|&x| Ok(x)).chain(&mut iter) {
             let (k, v) = item?;
             let mut s = hash_key(k, seed) & mask;
             loop {
                 let e = tab[s];
-                if e == 0 {
+                if e == T::ZERO {
                     if len == CAP {
                         spill = Some((k, v));
                         break;
                     }
-                    (entries[len], tab[s], len) = ((k, v), (len + 1) as u16, len + 1);
+                    (entries[len], tab[s], len) = ((k, v), T::from_index(len + 1), len + 1);
                     break;
                 }
-                let idx = (e - 1) as usize;
+                let idx = e.to_index() - 1;
                 if entries[idx].0 == k {
                     entries[idx].1 = v;
                     break;
@@ -780,7 +768,7 @@ pub mod sfv {
     fn try_dedup_32<'a, V: Copy>(
         init: &[(&'a [u8], V)], iter: impl Iterator<Item = Result<(&'a [u8], V), SfvError>>, default_v: V, emit: impl FnMut(usize, &'a [u8], V, &mut dyn ByteSink) -> Result<(), SfvError>, out: &mut dyn ByteSink,
     ) -> Result<(), SfvError> {
-        dedup_stack_table_u8::<32, 64, V>(_swar::next_intmap_seed(), init, iter, default_v, emit, out, |entries, first, rest, dv, em, o| {
+        dedup_stack_table::<u8, 32, 64, V>(_swar::next_intmap_seed(), init, iter, default_v, emit, out, |entries, first, rest, dv, em, o| {
             #[cfg(feature = "alloc")]
             {
                 let _ = dv;
@@ -788,8 +776,8 @@ pub mod sfv {
             }
             #[cfg(not(feature = "alloc"))]
             {
-                dedup_stack_table_u8::<64, 128, V>(_swar::next_intmap_seed(), entries, core::iter::once(Ok(first)).chain(rest), dv, em, o, |e64, f64, r64, dv64, em64, o64| {
-                    dedup_stack_table_u16::<256, 512, V>(_swar::next_intmap_seed(), e64, core::iter::once(Ok(f64)).chain(r64), dv64, em64, o64, |_, _, _, _, _, _| Err(SfvError::Overflow))
+                dedup_stack_table::<u8, 64, 128, V>(_swar::next_intmap_seed(), entries, core::iter::once(Ok(first)).chain(rest), dv, em, o, |e64, f64, r64, dv64, em64, o64| {
+                    dedup_stack_table::<u16, 256, 512, V>(_swar::next_intmap_seed(), e64, core::iter::once(Ok(f64)).chain(r64), dv64, em64, o64, |_, _, _, _, _, _| Err(SfvError::Overflow))
                 })
             }
         })

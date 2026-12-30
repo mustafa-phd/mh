@@ -332,23 +332,25 @@ fn b64_err_or_ctl(tail: &[u8]) -> CspError {
     CspError::InvalidSource
 }
 
-#[inline]
-fn validate_directive_name(name: &[u8]) -> Result<(), CspError> {
-    ensure!(!name.is_empty(), CspError::InvalidDirectiveName);
-    let mut i = 0usize;
-    while i + 8 <= name.len() {
-        let m = swar_bad_alnum8(read_le_u64(name, i));
+#[inline(always)]
+fn skip_alnum_swar(bytes: &[u8], mut i: usize) -> usize {
+    while i + 8 <= bytes.len() {
+        let m = swar_bad_alnum8(read_le_u64(bytes, i));
         if m != 0 {
-            i += (m.trailing_zeros() >> 3) as usize;
-            break;
+            return i + (m.trailing_zeros() >> 3) as usize;
         }
         i += 8;
     }
+    i
+}
+
+#[inline]
+fn validate_directive_name(name: &[u8]) -> Result<(), CspError> {
+    ensure!(!name.is_empty(), CspError::InvalidDirectiveName);
+    let mut i = skip_alnum_swar(name, 0);
     while i < name.len() {
         let b = name[i];
-        if !is_csp_allowed_wire_byte(b) {
-            return Err(CspError::InvalidControlByte);
-        }
+        ensure!(is_csp_allowed_wire_byte(b), CspError::InvalidControlByte);
         ensure!(is_csp_name_byte(b), CspError::InvalidDirectiveName);
         i += 1;
     }
@@ -434,22 +436,13 @@ fn validate_csp_wire(input: &[u8]) -> Result<(), CspError> {
                 continue;
             }
             let name_start = i;
-            while i + 8 <= len {
-                let m = swar_bad_alnum8(read_le_u64(input, i));
-                if m != 0 {
-                    i += (m.trailing_zeros() >> 3) as usize;
-                    break;
-                }
-                i += 8;
-            }
+            i = skip_alnum_swar(input, i);
             while i < len {
                 let b = input[i];
                 if b == b';' || b == b',' || is_csp_ws(b) {
                     break;
                 }
-                if !is_csp_allowed_wire_byte(b) {
-                    return Err(CspError::InvalidControlByte);
-                }
+                ensure!(is_csp_allowed_wire_byte(b), CspError::InvalidControlByte);
                 ensure!(is_csp_name_byte(b), CspError::InvalidDirectiveName);
                 i += 1;
             }
@@ -558,20 +551,25 @@ pub struct CspDirectiveIter<'a> {
     rest: &'a [u8],
 }
 
+#[inline(always)]
+fn split_directive_seg(seg: &[u8]) -> Option<(&[u8], &[u8])> {
+    let trimmed = trim_ows(seg);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let name_end = trimmed.iter().position(|&b| is_csp_ws(b)).unwrap_or(trimmed.len());
+    Some((&trimmed[..name_end], trim_ows(&trimmed[name_end..])))
+}
+
 impl<'a> Iterator for CspDirectiveIter<'a> {
     type Item = CspDirectiveEntry<'a>;
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         while let Some(seg) = split_next_byte(&mut self.rest, b';') {
-            let trimmed = trim_ows(seg);
-            if trimmed.is_empty() {
-                continue;
+            if let Some((name, value)) = split_directive_seg(seg) {
+                return Some(CspDirectiveEntry { name, kind: CspDirective::from_bytes(name), value });
             }
-            let name_end = trimmed.iter().position(|&b| is_csp_ws(b)).unwrap_or(trimmed.len());
-            let name = &trimmed[..name_end];
-            let value = trim_ows(&trimmed[name_end..]);
-            return Some(CspDirectiveEntry { name, kind: CspDirective::from_bytes(name), value });
         }
         None
     }
@@ -602,20 +600,11 @@ impl<'a> CspPolicy<'a> {
     fn find_directive(&self, target: &[u8]) -> Option<(&'a [u8], &'a [u8])> {
         let mut rest = self.raw;
         while let Some(seg) = split_next_byte(&mut rest, b';') {
-            let mut s = 0usize;
-            while s < seg.len() && is_csp_ws(seg[s]) {
-                s += 1;
-            }
-            if s >= seg.len() {
-                continue;
-            }
-            let mut e = s;
-            while e < seg.len() && !is_csp_ws(seg[e]) {
-                e += 1;
-            }
-            let name = &seg[s..e];
-            if name.len() == target.len() && eq_ascii_ci_fast(name, target) {
-                return Some((name, trim_ows(&seg[e..])));
+            if let Some((name, value)) = split_directive_seg(seg)
+                && name.len() == target.len()
+                && eq_ascii_ci_fast(name, target)
+            {
+                return Some((name, value));
             }
         }
         None
@@ -762,20 +751,15 @@ fn validate_csp_source(src: CspSource<'_>) -> Result<usize, CspError> {
 
 #[inline(always)]
 fn write_csp_source_validated<S: ByteSink + ?Sized>(src: CspSource<'_>, out: &mut S) -> Result<(), SinkOverflow> {
-    match src {
-        CspSource::Keyword(kw) => out.try_extend_from_slice(kw.as_bytes()),
-        CspSource::Raw(raw) => out.try_extend_from_slice(raw),
-        CspSource::Nonce(val) => {
-            out.try_extend_from_slice(b"'nonce-")?;
-            out.try_extend_from_slice(val)?;
-            out.try_push(b'\'')
-        }
-        CspSource::Hash(alg, val) => {
-            out.try_extend_from_slice(alg.prefix_bytes())?;
-            out.try_extend_from_slice(val)?;
-            out.try_push(b'\'')
-        }
-    }
+    let (prefix, val) = match src {
+        CspSource::Keyword(kw) => return out.try_extend_from_slice(kw.as_bytes()),
+        CspSource::Raw(raw) => return out.try_extend_from_slice(raw),
+        CspSource::Nonce(val) => (b"'nonce-".as_slice(), val),
+        CspSource::Hash(alg, val) => (alg.prefix_bytes(), val),
+    };
+    out.try_extend_from_slice(prefix)?;
+    out.try_extend_from_slice(val)?;
+    out.try_push(b'\'')
 }
 
 #[inline(always)]
@@ -784,11 +768,7 @@ fn write_directive_parts<S: ByteSink + ?Sized>(s: &mut S, need_semi: bool, name:
         s.try_extend_from_slice(b"; ")?;
     }
     s.try_extend_from_slice(name)?;
-    for &src in sources {
-        s.try_push(b' ')?;
-        write_csp_source_validated(src, s)?;
-    }
-    if let Some(src) = extra {
+    for src in sources.iter().copied().chain(extra) {
         s.try_push(b' ')?;
         write_csp_source_validated(src, s)?;
     }
@@ -798,10 +778,7 @@ fn write_directive_parts<S: ByteSink + ?Sized>(s: &mut S, need_semi: bool, name:
 #[inline(never)]
 fn write_directive_dyn(out: &mut dyn ByteSink, need_semi: bool, name: &[u8], sources: &[CspSource<'_>], extra: Option<CspSource<'_>>) -> Result<(), CspError> {
     let mut total_len = if need_semi { 2 } else { 0 } + name.len();
-    for &src in sources {
-        total_len += 1 + validate_csp_source(src)?;
-    }
-    if let Some(src) = extra {
+    for src in sources.iter().copied().chain(extra) {
         total_len += 1 + validate_csp_source(src)?;
     }
     if !out.claim_is_zero_fill()

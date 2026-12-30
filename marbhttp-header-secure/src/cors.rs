@@ -807,31 +807,19 @@ fn insert_ci_slot_u32(tab: &mut [u32], list: &[&[u8]], idx: usize, seed: u64) {
     tab[slot] = (idx + 1) as u32;
 }
 #[cfg(feature = "alloc")]
-fn build_dynamic_origin_index(list: &[&[u8]], seed: u64) -> Option<alloc::boxed::Box<[u32]>> {
+fn build_dynamic_ci_index(list: &[&[u8]], seed: u64, include: impl Fn(&[u8]) -> bool) -> Option<alloc::boxed::Box<[u32]>> {
     if list.is_empty() || list.len() >= u32::MAX as usize {
         return None;
     }
-    let cap = list.len().checked_mul(2)?.checked_next_power_of_two()?;
-    let mut tab = alloc::vec![0u32; cap];
-    for idx in 0..list.len() {
-        insert_ci_slot_u32(&mut tab, list, idx, seed);
-    }
-    Some(tab.into_boxed_slice())
-}
-#[cfg(feature = "alloc")]
-fn build_dynamic_header_index(headers: &[&[u8]], seed: u64) -> Option<alloc::boxed::Box<[u32]>> {
-    if headers.is_empty() || headers.len() >= u32::MAX as usize {
+    let count = list.iter().filter(|&&item| include(item)).count();
+    if count == 0 {
         return None;
     }
-    let custom_count = headers.iter().filter(|&&h| classify_known_header(h).is_none()).count();
-    if custom_count == 0 {
-        return None;
-    }
-    let cap = custom_count.checked_mul(2)?.checked_next_power_of_two()?;
+    let cap = count.checked_mul(2)?.checked_next_power_of_two()?;
     let mut tab = alloc::vec![0u32; cap];
-    for (idx, &h) in headers.iter().enumerate() {
-        if classify_known_header(h).is_none() {
-            insert_ci_slot_u32(&mut tab, headers, idx, seed);
+    for (idx, &item) in list.iter().enumerate() {
+        if include(item) {
+            insert_ci_slot_u32(&mut tab, list, idx, seed);
         }
     }
     Some(tab.into_boxed_slice())
@@ -1207,13 +1195,13 @@ impl<'a> CorsPolicy<'a> {
             if !compiled.origin_index.is_indexed()
                 && let CorsAllowedOrigins::List(l) = self.allowed_origins
                 && l.len() > CORS_ORIGIN_MAX
-                && let Some(tab) = build_dynamic_origin_index(l, self.origin_seed)
+                && let Some(tab) = build_dynamic_ci_index(l, self.origin_seed, |_| true)
             {
                 compiled.origin_index = CorsOriginIndex::Dynamic(tab);
             }
             if self.allowed_has_custom
                 && !compiled.header_index.is_indexed()
-                && let Some(tab) = build_dynamic_header_index(self.allowed_headers, self.header_seed)
+                && let Some(tab) = build_dynamic_ci_index(self.allowed_headers, self.header_seed, |h| classify_known_header(h).is_none())
             {
                 compiled.header_index = CorsHeaderIndex::Dynamic(tab);
             }
@@ -1221,31 +1209,15 @@ impl<'a> CorsPolicy<'a> {
         compiled
     }
     #[inline]
-    fn probe_ci_table(tab: &[u8], list: &[&[u8]], key: &[u8], seed: u64) -> bool {
+    fn probe_ci_table<T: Copy>(tab: &[T], list: &[&[u8]], key: &[u8], seed: u64, to_usize: impl Fn(T) -> usize) -> bool {
         let mask = tab.len() - 1;
         let mut slot = (crate::hash_bytes_wy::<true>(key, seed) as usize) & mask;
         loop {
-            let e = tab[slot];
+            let e = to_usize(tab[slot]);
             if e == 0 {
                 return false;
             }
-            if crate::eq_ascii_ci_fast(key, list[(e - 1) as usize]) {
-                return true;
-            }
-            slot = (slot + 1) & mask;
-        }
-    }
-    #[cfg(feature = "alloc")]
-    #[inline]
-    fn probe_ci_table_u32(tab: &[u32], list: &[&[u8]], key: &[u8], seed: u64) -> bool {
-        let mask = tab.len() - 1;
-        let mut slot = (crate::hash_bytes_wy::<true>(key, seed) as usize) & mask;
-        loop {
-            let e = tab[slot];
-            if e == 0 {
-                return false;
-            }
-            if crate::eq_ascii_ci_fast(key, list[(e - 1) as usize]) {
+            if crate::eq_ascii_ci_fast(key, list[e - 1]) {
                 return true;
             }
             slot = (slot + 1) & mask;
@@ -1384,19 +1356,19 @@ impl<'a> CompiledCorsPolicy<'a> {
     #[inline]
     fn origin_list_contains(&self, list: &[&[u8]], trimmed: &[u8]) -> bool {
         match &self.origin_index {
-            CorsOriginIndex::InlineSmall(tab) => CorsPolicy::probe_ci_table(tab, list, trimmed, self.policy.origin_seed),
-            CorsOriginIndex::InlineLarge(tab) => CorsPolicy::probe_ci_table(tab, list, trimmed, self.policy.origin_seed),
+            CorsOriginIndex::InlineSmall(tab) => CorsPolicy::probe_ci_table(tab, list, trimmed, self.policy.origin_seed, |v| v as usize),
+            CorsOriginIndex::InlineLarge(tab) => CorsPolicy::probe_ci_table(tab, list, trimmed, self.policy.origin_seed, |v| v as usize),
             #[cfg(feature = "alloc")]
-            CorsOriginIndex::Dynamic(tab) => CorsPolicy::probe_ci_table_u32(tab, list, trimmed, self.policy.origin_seed),
+            CorsOriginIndex::Dynamic(tab) => CorsPolicy::probe_ci_table(tab, list, trimmed, self.policy.origin_seed, |v| v as usize),
             CorsOriginIndex::None => self.policy.origin_list_contains(list, trimmed),
         }
     }
     #[inline]
     fn custom_header_allowed(&self, h: &[u8]) -> bool {
         match &self.header_index {
-            CorsHeaderIndex::Inline(tab) => CorsPolicy::probe_ci_table(tab, self.policy.allowed_headers, h, self.policy.header_seed),
+            CorsHeaderIndex::Inline(tab) => CorsPolicy::probe_ci_table(tab, self.policy.allowed_headers, h, self.policy.header_seed, |v| v as usize),
             #[cfg(feature = "alloc")]
-            CorsHeaderIndex::Dynamic(tab) => CorsPolicy::probe_ci_table_u32(tab, self.policy.allowed_headers, h, self.policy.header_seed),
+            CorsHeaderIndex::Dynamic(tab) => CorsPolicy::probe_ci_table(tab, self.policy.allowed_headers, h, self.policy.header_seed, |v| v as usize),
             CorsHeaderIndex::None => self.policy.custom_header_allowed(h),
         }
     }
