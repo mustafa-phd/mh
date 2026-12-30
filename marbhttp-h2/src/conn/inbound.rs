@@ -215,13 +215,39 @@ impl H2Connection {
 
     #[cold]
     #[inline(never)]
-    fn flush_pending_reply(&mut self, out: &mut dyn ByteSink) -> Result<usize, FeedError> {
-        let Some(reply) = self.cold.as_deref().and_then(|c| c.pending_reply) else { return Ok(0) };
-        let w = self.emit_pending_reply(reply, out).map_err(|error| FeedError { error, consumed: 0, written: 0 })?;
-        if let Some(c) = self.cold.as_deref_mut() {
-            c.pending_reply = None;
+    fn enqueue_pending_reply(&mut self, reply: PendingReply) -> Result<(), H2Error> {
+        let max_cap = self.config.max_outbound_control_frames;
+        let c = self.cold_mut();
+        if matches!(reply, PendingReply::ConnWindowUpdate) && c.pending_conn_window_update {
+            return Ok(());
         }
-        Ok(w)
+        ensure!(c.pending_replies.len() < max_cap, H2Error::OutboundControlFrameLimitExceeded);
+        if matches!(reply, PendingReply::ConnWindowUpdate) {
+            c.pending_conn_window_update = true;
+        }
+        c.pending_replies.push_back(reply);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_pending_reply(&mut self, out: &mut dyn ByteSink) -> Result<usize, FeedError> {
+        let mut total = 0usize;
+        while let Some(&reply) = self.cold.as_deref().and_then(|c| c.pending_replies.front()) {
+            match self.emit_pending_reply(reply, out) {
+                Ok(w) => {
+                    total += w;
+                    if let Some(c) = self.cold.as_deref_mut() {
+                        c.pending_replies.pop_front();
+                        if matches!(reply, PendingReply::ConnWindowUpdate) {
+                            c.pending_conn_window_update = false;
+                        }
+                    }
+                }
+                Err(error) => return Err(FeedError { error, consumed: 0, written: total }),
+            }
+        }
+        Ok(total)
     }
 
     #[inline]
@@ -316,11 +342,15 @@ impl H2Connection {
         }
     }
 
-    /// Drains any queued automatic control reply (`GOAWAY`, `RST_STREAM`, `SETTINGS ACK`, `PING ACK`, or `WINDOW_UPDATE`) into `out`.
+    /// Drains queued automatic control replies (`GOAWAY`, `RST_STREAM`, `SETTINGS ACK`, `PING ACK`, or `WINDOW_UPDATE`) in FIFO order into `out`.
     #[inline(always)]
     pub fn drain_pending_into(&mut self, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-        if self.cold.as_deref().is_some_and(|c| c.pending_reply.is_some()) {
-            self.flush_pending_reply(&mut as_dyn_sink(out)).map_err(|fe| fe.error)
+        if self.cold.as_deref().is_some_and(|c| !c.pending_replies.is_empty()) {
+            match self.flush_pending_reply(&mut as_dyn_sink(out)) {
+                Ok(w) => Ok(w),
+                Err(fe) if fe.error == H2Error::BufferTooSmall && fe.written > 0 => Ok(fe.written),
+                Err(fe) => Err(fe.error),
+            }
         } else {
             Ok(0)
         }
@@ -328,11 +358,18 @@ impl H2Connection {
 
     #[inline]
     fn emit_or_queue_reply(&mut self, reply: PendingReply, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
-        self.emit_pending_reply(reply, out).inspect_err(|&e| {
-            if e == H2Error::BufferTooSmall {
-                self.cold_mut().pending_reply = Some(reply);
+        if self.cold.as_deref().is_some_and(|c| !c.pending_replies.is_empty()) {
+            self.enqueue_pending_reply(reply)?;
+            return Ok(0);
+        }
+        match self.emit_pending_reply(reply, out) {
+            Ok(w) => Ok(w),
+            Err(H2Error::BufferTooSmall) => {
+                self.enqueue_pending_reply(reply)?;
+                Ok(0)
             }
-        })
+            Err(e) => Err(e),
+        }
     }
 
     #[cold]
@@ -356,8 +393,14 @@ impl H2Connection {
         } else {
             None
         };
-        let extra = reply.and_then(|r| self.emit_or_queue_reply(r, out).ok()).unwrap_or(0);
-        FeedError { error, consumed, written: prev_written + extra }
+        if let Some(r) = reply {
+            match self.emit_or_queue_reply(r, out) {
+                Ok(extra) => return FeedError { error, consumed, written: prev_written + extra },
+                Err(H2Error::OutboundControlFrameLimitExceeded) => return FeedError { error: H2Error::OutboundControlFrameLimitExceeded, consumed, written: prev_written },
+                Err(_) => return FeedError { error, consumed, written: prev_written },
+            }
+        }
+        FeedError { error, consumed, written: prev_written }
     }
 
     /// Transactionally processes a single HTTP/2 frame from `buf` and emits mandatory RFC 9113 replies (`SETTINGS ACK`, `PING ACK`, `RST_STREAM`, `GOAWAY`, ignored `DATA` connection `WINDOW_UPDATE`, and optional automatic BDP probes/updates) atomically into `out`.
@@ -368,7 +411,15 @@ impl H2Connection {
 
     #[inline(never)]
     fn feed_frame_into_dyn<'a>(&mut self, buf: &'a [u8], out: &mut dyn ByteSink) -> Result<FeedOutcome<'a>, FeedError> {
-        let prev_w = if self.cold.as_deref().is_some_and(|c| c.pending_reply.is_some()) { self.flush_pending_reply(out)? } else { 0 };
+        let prev_w = if self.cold.as_deref().is_some_and(|c| !c.pending_replies.is_empty()) {
+            match self.flush_pending_reply(out) {
+                Ok(w) => w,
+                Err(fe) if fe.error == H2Error::BufferTooSmall => fe.written,
+                Err(fe) => return Err(fe),
+            }
+        } else {
+            0
+        };
         let res = if let Some((hdr_bytes, rest)) = buf.split_first_chunk::<FRAME_HEADER_LEN>() {
             let raw = decode_raw_header(hdr_bytes);
             if !out.is_unbounded() && !self.precheck_reply_capacity_raw(raw, rest, out) {

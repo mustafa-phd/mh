@@ -355,11 +355,14 @@ impl H2Connection {
 
     #[inline]
     fn ensure_outbound(&mut self) -> &mut OutboundEncoder {
-        let (cap, default_cap, seed) = (self.remote_header_table_size as usize, DEFAULT_HEADER_TABLE_SIZE.min(self.effective_encoder_header_table_size()), self.hpack.hash_seed());
+        let (cap, default_cap, seed, use_huffman) = (self.remote_header_table_size as usize, DEFAULT_HEADER_TABLE_SIZE.min(self.effective_encoder_header_table_size()), self.hpack.hash_seed(), self.config.use_huffman);
         let (pmin, pfin) = self.cold.as_deref_mut().map_or((None, None), |c| (c.outbound_pending_min.take(), c.outbound_pending_final.take()));
         self.outbound.get_or_insert_with(|| {
             let init_cap = if pmin.is_some() { default_cap } else { cap };
             let mut hpack = if seed != 0 { HpackEncoder::with_seed(init_cap, seed) } else { HpackEncoder::new(init_cap) };
+            if !use_huffman {
+                hpack.set_use_huffman(false);
+            }
             if let Some(m) = pmin {
                 hpack.queue_size_update(m as usize);
                 if let Some(f) = pfin
@@ -902,6 +905,178 @@ impl H2Connection {
         }
         let n = data.len().min(avail);
         Ok((n, self.write_data_parts(stream_id, slot, &data[..n], &[], end_stream && n == data.len(), out)?))
+    }
+
+    #[inline]
+    fn checked_chunks_len(chunks: &[&[u8]]) -> Result<usize, H2Error> {
+        let mut total = 0usize;
+        for chunk in chunks {
+            total = total.checked_add(chunk.len()).ok_or(H2Error::FrameSizeError)?;
+        }
+        Ok(total)
+    }
+
+    #[inline]
+    fn write_data_slice_frame(hdr: &[u8; FRAME_HEADER_LEN], chunks: &[&[u8]], ci: &mut usize, off: &mut usize, chunk_len: usize, pad_len: u8, out: &mut dyn ByteSink) -> Result<(), H2Error> {
+        let wire_len = chunk_len + if pad_len > 0 { 1 + pad_len as usize } else { 0 };
+        if let Some(dst) = out.try_claim_slice(FRAME_HEADER_LEN + wire_len) {
+            dst[..FRAME_HEADER_LEN].copy_from_slice(hdr);
+            let mut pos = FRAME_HEADER_LEN;
+            if pad_len > 0 {
+                dst[pos] = pad_len;
+                pos += 1;
+            }
+            let mut left = chunk_len;
+            while left > 0
+                && let Some(slice) = chunks.get(*ci)
+            {
+                let rem = &slice[*off..];
+                if rem.is_empty() {
+                    *ci += 1;
+                    *off = 0;
+                    continue;
+                }
+                let take = rem.len().min(left);
+                dst[pos..pos + take].copy_from_slice(&rem[..take]);
+                pos += take;
+                *off += take;
+                left -= take;
+                if *off == slice.len() {
+                    *ci += 1;
+                    *off = 0;
+                }
+            }
+            if pad_len > 0 {
+                dst[pos..pos + pad_len as usize].fill(0);
+            }
+            return Ok(());
+        }
+        out.try_extend_from_slice(hdr)?;
+        if pad_len > 0 {
+            out.try_push(pad_len)?;
+        }
+        let mut left = chunk_len;
+        while left > 0
+            && let Some(slice) = chunks.get(*ci)
+        {
+            let rem = &slice[*off..];
+            if rem.is_empty() {
+                *ci += 1;
+                *off = 0;
+                continue;
+            }
+            let take = rem.len().min(left);
+            out.try_extend_from_slice(&rem[..take])?;
+            *off += take;
+            left -= take;
+            if *off == slice.len() {
+                *ci += 1;
+                *off = 0;
+            }
+        }
+        if pad_len > 0 {
+            out.try_extend_zeros(pad_len as usize)?;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_data_slices_padded(&mut self, stream_id: u32, slot: u32, chunks: &[&[u8]], total: usize, end_stream: bool, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
+        let max_f = self.remote_max_frame_size as usize;
+        let avail_win = self.conn_send_window.min(self.streams.get_slot(slot).send_window).max(0) as usize;
+        let saved_rng = self.cold.as_deref().map(|c| c.padding_rng_state);
+        let mut total_flow_len = 0usize;
+        let write_res = write_atomic(out, |out| -> Result<(), H2Error> {
+            if total == 0 {
+                let pad_len = self.select_pad_len(0, max_f.min(avail_win));
+                let flow = if pad_len > 0 { 1 + pad_len as usize } else { 0 };
+                encode_frame(&Frame::Data { stream_id, end_stream, data: &[], pad_len }, out)?;
+                total_flow_len = flow;
+                return Ok(());
+            }
+            let (mut ci, mut off, mut rem_payload, mut rem_win) = (0usize, 0usize, total, avail_win);
+            let mut hdr = [0u8; FRAME_HEADER_LEN];
+            while rem_payload > 0 {
+                let chunk_len = rem_payload.min(max_f);
+                let is_last = chunk_len == rem_payload;
+                let frame_surplus = max_f - chunk_len;
+                let win_surplus = rem_win.saturating_sub(rem_payload);
+                let pad_len = self.select_pad_len(chunk_len, frame_surplus.min(win_surplus));
+                let pad_overhead = if pad_len > 0 { 1 + pad_len as usize } else { 0 };
+                let wire_len = chunk_len + pad_overhead;
+                let flags = if end_stream && is_last { FrameFlags::END_STREAM } else { 0 } | if pad_len > 0 { FrameFlags::PADDED } else { 0 };
+                FrameHeader { length: wire_len as u32, frame_type: FrameType::Data, flags, stream_id }.encode(&mut hdr)?;
+                Self::write_data_slice_frame(&hdr, chunks, &mut ci, &mut off, chunk_len, pad_len, out)?;
+                total_flow_len += wire_len;
+                rem_payload -= chunk_len;
+                rem_win = rem_win.saturating_sub(wire_len);
+            }
+            Ok(())
+        });
+        let written = write_res.inspect_err(|_| self.restore_padding_rng(saved_rng))?;
+        self.finish_data_write(slot, total_flow_len, total, end_stream);
+        Ok(written)
+    }
+
+    #[inline(never)]
+    fn write_data_slices(&mut self, stream_id: u32, slot: u32, chunks: &[&[u8]], total: usize, end_stream: bool, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
+        if self.config.outbound_padding != H2PaddingPolicy::Disabled {
+            return self.write_data_slices_padded(stream_id, slot, chunks, total, end_stream, out);
+        }
+        let max_f = self.remote_max_frame_size as usize;
+        let written = write_atomic(out, |out| -> Result<(), H2Error> {
+            if total == 0 {
+                return encode_frame(&Frame::Data { stream_id, end_stream, data: &[], pad_len: 0 }, out).map(|_| ());
+            }
+            let (mut ci, mut off, mut rem_payload) = (0usize, 0usize, total);
+            let mut hdr = [0u8; FRAME_HEADER_LEN];
+            while rem_payload > 0 {
+                let chunk_len = rem_payload.min(max_f);
+                let is_last = chunk_len == rem_payload;
+                FrameHeader { length: chunk_len as u32, frame_type: FrameType::Data, flags: if end_stream && is_last { FrameFlags::END_STREAM } else { 0 }, stream_id }.encode(&mut hdr)?;
+                Self::write_data_slice_frame(&hdr, chunks, &mut ci, &mut off, chunk_len, 0, out)?;
+                rem_payload -= chunk_len;
+            }
+            Ok(())
+        })?;
+        self.finish_data_write(slot, total, total, end_stream);
+        Ok(written)
+    }
+
+    /// Encodes `DATA` frame(s) directly from a disjoint slice chain `chunks` up to peer `max_frame_size` without intermediate allocations, deducting connection & stream send windows.
+    #[inline(always)]
+    pub fn send_data_vectored(&mut self, stream_id: u32, chunks: &[&[u8]], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+        self.send_data_vectored_dyn(stream_id, chunks, end_stream, &mut as_dyn_sink(out))
+    }
+    #[inline(never)]
+    fn send_data_vectored_dyn(&mut self, stream_id: u32, chunks: &[&[u8]], end_stream: bool, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
+        let total = Self::checked_chunks_len(chunks)?;
+        let slot = self.check_send_data_slot(stream_id, total, end_stream)?;
+        self.write_data_slices(stream_id, slot, chunks, total, end_stream, out)
+    }
+
+    /// Encodes as much of the disjoint slice chain `chunks` as fits in available send windows without intermediate allocations, setting `END_STREAM` only when all payload bytes are sent and returning `(payload_bytes_sent, wire_bytes_written)`.
+    #[inline(always)]
+    pub fn send_data_vectored_partial(&mut self, stream_id: u32, chunks: &[&[u8]], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<(usize, usize), H2Error> {
+        self.send_data_vectored_partial_dyn(stream_id, chunks, end_stream, &mut as_dyn_sink(out))
+    }
+    #[inline(never)]
+    fn send_data_vectored_partial_dyn(&mut self, stream_id: u32, chunks: &[&[u8]], end_stream: bool, out: &mut dyn ByteSink) -> Result<(usize, usize), H2Error> {
+        let total = Self::checked_chunks_len(chunks)?;
+        let slot = self.writable_stream_slot(stream_id, true)?;
+        let e = self.streams.get_slot(slot);
+        e.check_out_body(total, end_stream)?;
+        let send_win = e.send_window;
+        if total == 0 {
+            return self.write_data_slices(stream_id, slot, &[], 0, end_stream, out).map(|w| (0, w));
+        }
+        let avail = self.conn_send_window.min(send_win).max(0) as usize;
+        if avail == 0 {
+            return Ok((0, 0));
+        }
+        let n = total.min(avail);
+        Ok((n, self.write_data_slices(stream_id, slot, chunks, n, end_stream && n == total, out)?))
     }
 
     /// Encodes an RFC 9297 [`Capsule`] directly as `DATA` frame(s) on an active Extended CONNECT `stream_id` with zero intermediate heap allocations.

@@ -1,0 +1,333 @@
+use crate::common::{cli, collect_frames, data_f, enc_headers, feed_all, get4, get5, hdr_f, pf, ping_f, post4, rst_f, send_req_sid, set1, set_ack_f, set_f, srv, wu_f};
+use marbhttp_h2::conn::H2ConnectionStats as ConnStats;
+use marbhttp_h2::*;
+
+#[test]
+fn outbound_control_reply_queue_fifo_partial_drain_and_limit() {
+    let cfg = H2Config::new();
+    assert_eq!((cfg.max_outbound_control_frames, cfg.max_peer_reset_streams), (1_000, 64));
+
+    let post_cl2 = enc_headers(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"q.test"), (b":path", b"/cl"), (b"content-length", b"2")], 0);
+    let bad_hdr = enc_headers(&get5(b"q.test", b"/bad", b"connection", b"keep-alive"), 0);
+
+    let mut srv = H2Connection::new(H2Config::new().with_max_outbound_control_frames(3));
+    let mut out = Vec::new();
+    srv.feed_frame_into(&hdr_f(1, false, true, &post_cl2), &mut out).unwrap();
+
+    // Queue #1: RstStreamAndConnWindowUpdate (26 bytes) fails to fit in a 17-byte SliceSink.
+    let mut buf17 = [0u8; 17];
+    let fe1 = srv.feed_frame_into(&data_f(1, true, b"toolong"), &mut SliceSink::new(&mut buf17)).unwrap_err();
+    assert_eq!((fe1.error, fe1.written), (H2Error::ContentLengthMismatch, 0));
+
+    // Queue #2: PING (needs 17 bytes -> passes precheck, queued behind #1 to preserve FIFO).
+    let ping_wire = ping_f(false, *b"fifo1234");
+    let o_ping = srv.feed_frame_into(&ping_wire, &mut SliceSink::new(&mut buf17)).unwrap();
+    assert_eq!((o_ping.event, o_ping.consumed, o_ping.written), (H2Event::Ping { ack: false, opaque_data: *b"fifo1234" }, ping_wire.len(), 0));
+
+    // Queue #3: SETTINGS (needs 9 bytes -> passes precheck, queued behind #2).
+    let set_wire = set1(SettingId::MaxConcurrentStreams, 64);
+    let o_set = srv.feed_frame_into(&set_wire, &mut SliceSink::new(&mut buf17)).unwrap();
+    assert_eq!((o_set.event, o_set.consumed, o_set.written), (H2Event::Settings { ack: false }, set_wire.len(), 0));
+
+    // Queue #4 exceeds max_outbound_control_frames (3) -> connection-level EnhanceYourCalm.
+    let fe_over = srv.feed_frame_into(&hdr_f(3, true, true, &bad_hdr), &mut SliceSink::new(&mut buf17)).unwrap_err();
+    assert_eq!(
+        (fe_over.error, fe_over.error.error_code(), fe_over.error.scope(), fe_over.error.is_connection_error(), fe_over.written),
+        (H2Error::OutboundControlFrameLimitExceeded, ErrorCode::EnhanceYourCalm, ErrorScope::Connection, true, 0)
+    );
+    assert!(!format!("{}", H2Error::OutboundControlFrameLimitExceeded).is_empty());
+
+    // Too small for front reply (26B) returns BufferTooSmall with atomic rollback.
+    let mut small10 = [0u8; 10];
+    let mut ss10 = SliceSink::new(&mut small10);
+    assert_eq!(srv.drain_pending_into(&mut ss10), Err(H2Error::BufferTooSmall));
+    assert_eq!(ss10.len(), 0);
+
+    // Partial drain: 30 bytes fits reply #1 (26B) but not reply #2 (17B); returns Ok(26) and rolls back #2.
+    let mut partial30 = [0u8; 30];
+    let mut ss30 = SliceSink::new(&mut partial30);
+    assert_eq!(srv.drain_pending_into(&mut ss30), Ok(26));
+    assert_eq!(collect_frames(ss30.as_slice()), vec![Frame::RstStream { stream_id: 1, error_code: ErrorCode::ProtocolError }, Frame::WindowUpdate { stream_id: 0, increment: 7 }]);
+
+    // Partial drain #2: 20 bytes fits reply #2 (17B) but not reply #3 (9B); returns Ok(17).
+    let mut partial20 = [0u8; 20];
+    let mut ss20 = SliceSink::new(&mut partial20);
+    assert_eq!(srv.drain_pending_into(&mut ss20), Ok(17));
+    assert_eq!(collect_frames(ss20.as_slice()), vec![Frame::Ping { ack: true, opaque_data: *b"fifo1234" }]);
+
+    // Final drain: reply #3 (9B) drains cleanly, then Ok(0).
+    out.clear();
+    assert_eq!(srv.drain_pending_into(&mut out), Ok(9));
+    assert_eq!(collect_frames(&out), vec![Frame::Settings { ack: true, payload: &[] }]);
+    assert_eq!(srv.drain_pending_into(&mut out), Ok(0));
+}
+
+#[test]
+fn outbound_control_reply_queue_coalesces_conn_window_updates() {
+    let mut srv = H2Connection::new(H2Config::new().with_max_outbound_control_frames(2));
+    let mut out = Vec::new();
+    let req_blk = enc_headers(&post4(b"coal.test", b"/up"), 0);
+    srv.feed_frame_into(&hdr_f(1, false, true, &req_blk), &mut out).unwrap();
+    srv.send_rst_stream(1, ErrorCode::Cancel, &mut out).unwrap();
+
+    // Queue #1: GoAway (17 bytes) does not fit in a 13-byte SliceSink.
+    let mut buf13 = [0u8; 13];
+    let bad_wu = [0u8, 0, 4, 0x8, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let fe = srv.feed_frame_into(&bad_wu, &mut SliceSink::new(&mut buf13)).unwrap_err();
+    assert_eq!((fe.error, fe.written), (H2Error::ProtocolError, 0));
+
+    // Send 8 ignored DATA frames on locally-reset stream 1 (each needs 13B ConnWindowUpdate).
+    // All 8 must coalesce into a single queued PendingReply::ConnWindowUpdate without hitting cap=2.
+    let start_win = srv.conn_recv_window();
+    let df = data_f(1, false, b"12345");
+    for _ in 0..8 {
+        let o = srv.feed_frame_into(&df, &mut SliceSink::new(&mut buf13)).unwrap();
+        assert_eq!((o.event, o.written), (H2Event::Ignored { frame_type: FrameType::Data, stream_id: 1 }, 0));
+    }
+
+    // Drain everything: 1 GOAWAY (17B) + 1 coalesced WINDOW_UPDATE(0, 40) (13B) = 30 bytes.
+    out.clear();
+    assert_eq!(srv.drain_pending_into(&mut out), Ok(30));
+    assert_eq!(srv.conn_recv_window(), start_win);
+    assert_eq!(collect_frames(&out), vec![Frame::GoAway { last_stream_id: 1, error_code: ErrorCode::ProtocolError, debug_data: &[] }, Frame::WindowUpdate { stream_id: 0, increment: 40 }]);
+    assert_eq!(srv.drain_pending_into(&mut out), Ok(0));
+}
+
+#[test]
+fn configurable_max_peer_reset_streams_retention_eviction_and_zero() {
+    let req_blk = enc_headers(&post4(b"rst.test", b"/s"), 0);
+
+    // 1. Retaining > 64 peer-reset streams (128).
+    let mut srv_large = H2Connection::new(H2Config::new().with_max_concurrent_streams(256).with_max_rst_stream_per_conn(256).with_max_control_frames(1_000).with_max_peer_reset_streams(128));
+    for i in 0u32..128 {
+        let sid = 2 * i + 1;
+        srv_large.feed_frame(&hdr_f(sid, false, true, &req_blk)).unwrap();
+        srv_large.feed_frame(&rst_f(sid)).unwrap();
+    }
+    // Stream 1 (oldest) and stream 255 (newest) are both retained -> StreamClosed.
+    assert_eq!(srv_large.feed_frame(&data_f(1, true, b"late")), Err(H2Error::StreamClosed));
+    assert_eq!(srv_large.feed_frame(&data_f(255, true, b"late")), Err(H2Error::StreamClosed));
+
+    // 2. Small cap (4) evicts oldest peer-reset stream IDs FIFO -> ConnectionStreamClosed.
+    let mut srv_small = H2Connection::new(H2Config::new().with_max_rst_stream_per_conn(32).with_max_control_frames(100).with_max_peer_reset_streams(4));
+    for i in 0u32..6 {
+        let sid = 2 * i + 1;
+        srv_small.feed_frame(&hdr_f(sid, false, true, &req_blk)).unwrap();
+        srv_small.feed_frame(&rst_f(sid)).unwrap();
+    }
+    // Streams 1 and 3 were evicted; streams 5, 7, 9, 11 remain retained.
+    assert_eq!(srv_small.feed_frame(&data_f(1, true, b"x")), Err(H2Error::ConnectionStreamClosed));
+    assert_eq!(srv_small.feed_frame(&data_f(3, true, b"x")), Err(H2Error::ConnectionStreamClosed));
+    assert_eq!(srv_small.feed_frame(&data_f(5, true, b"x")), Err(H2Error::StreamClosed));
+    assert_eq!(srv_small.feed_frame(&data_f(11, true, b"x")), Err(H2Error::StreamClosed));
+
+    // 3. Zero cap retains none -> ConnectionStreamClosed immediately.
+    let mut srv_zero = H2Connection::new(H2Config::new().with_max_peer_reset_streams(0));
+    srv_zero.feed_frame(&hdr_f(1, false, true, &req_blk)).unwrap();
+    srv_zero.feed_frame(&rst_f(1)).unwrap();
+    assert_eq!(srv_zero.feed_frame(&data_f(1, true, b"x")), Err(H2Error::ConnectionStreamClosed));
+}
+
+#[test]
+fn connection_stats_snapshot_and_hpack_encoder_getter() {
+    let mut srv = H2Connection::new(H2Config::new().with_enable_push(true));
+    let mut cli = H2Connection::new_client(H2Config::new().with_enable_push(true));
+
+    // Before any ColdQueues or OutboundEncoder allocation: O(1) read-only inspection.
+    let s0: H2ConnectionStats = srv.stats();
+    let s0_alias: ConnStats = s0; // Copy + exported from marbhttp_h2::conn
+    assert_eq!(s0, s0_alias);
+    assert_eq!(s0, H2ConnectionStats::default());
+    assert!(srv.hpack_encoder().is_none());
+    assert!(cli.hpack_encoder().is_none());
+
+    // Exchange SETTINGS (client enables push; server has 1 pending settings ACK until acked).
+    let (mut c2s, mut s2c) = (Vec::new(), Vec::new());
+    cli.send_local_settings(&mut c2s).unwrap();
+    srv.send_local_settings(&mut s2c).unwrap();
+    assert_eq!(srv.stats().pending_settings_acks, 1);
+    srv.feed_frame(&c2s).unwrap();
+    cli.feed_frame(&s2c).unwrap();
+    srv.feed_frame(&set_ack_f()).unwrap();
+    assert_eq!(srv.stats().pending_settings_acks, 0);
+    assert!(srv.stats().control_frame_streak >= 1);
+
+    // Client sends request -> initializes client outbound encoder and server decoder table.
+    let sid = send_req_sid(&mut cli, &mut srv, &post4(b"stats.example", b"/api"), false);
+    assert!(cli.hpack_encoder().is_some());
+    assert!(cli.hpack_encoder().unwrap().use_huffman());
+    assert!(cli.stats().hpack_encoder_table_size > 0);
+    assert_eq!(cli.stats().hpack_encoder_table_size, cli.hpack_encoder().unwrap().dynamic_table().size());
+    assert_eq!(srv.stats().hpack_decoder_table_size, srv.hpack().dynamic_table().size());
+    assert!(srv.stats().hpack_decoder_table_size > 0);
+    assert!(srv.hpack_encoder().is_none());
+    assert_eq!(srv.stats().hpack_encoder_table_size, 0);
+
+    // Verify open stream counts.
+    assert_eq!((cli.stats().active_streams, cli.stats().local_open_streams, cli.stats().remote_open_streams), (1, 1, 0));
+    assert_eq!((srv.stats().active_streams, srv.stats().local_open_streams, srv.stats().remote_open_streams), (1, 0, 1));
+
+    // Small DATA frame increments data_frame_overhead on server.
+    c2s.clear();
+    cli.send_data(sid, b"x", false, &mut c2s).unwrap();
+    srv.feed_frame(&c2s).unwrap();
+    assert!(srv.stats().data_frame_overhead > 0);
+
+    // Server sends PUSH_PROMISE -> increments reserved_local_streams on server and reserved_remote_streams on client.
+    s2c.clear();
+    let pid = srv.send_push_promise(sid, &get4(b"stats.example", b"/pushed.js"), &mut s2c).unwrap();
+    assert!(srv.hpack_encoder().is_some());
+    assert_eq!(srv.stats().hpack_encoder_table_size, srv.hpack_encoder().unwrap().dynamic_table().size());
+    cli.feed_frame(&s2c).unwrap();
+    assert_eq!((srv.stats().active_streams, srv.stats().reserved_local_streams, srv.stats().reserved_remote_streams), (2, 1, 0));
+    assert_eq!((cli.stats().active_streams, cli.stats().reserved_local_streams, cli.stats().reserved_remote_streams), (2, 0, 1));
+
+    // Peer RST_STREAM increments rst_stream_count and decrements reserved stream count.
+    c2s.clear();
+    cli.send_rst_stream(pid, ErrorCode::Cancel, &mut c2s).unwrap();
+    srv.feed_frame(&c2s).unwrap();
+    assert_eq!((srv.stats().rst_stream_count, srv.stats().reserved_local_streams, srv.stats().active_streams), (1, 0, 1));
+    assert_eq!((cli.stats().reserved_remote_streams, cli.stats().active_streams), (0, 1));
+}
+
+#[test]
+fn config_use_huffman_toggle_controls_outbound_encoder() {
+    assert!(H2Config::new().use_huffman);
+    assert!(!H2Config::new().with_use_huffman(false).use_huffman);
+
+    let hdrs = [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"huffman.example.com"), (b":path", b"/v1/diagnostic/resource/path"), (b"x-custom-trace", b"aaaaaaaaaaaaaaaaaaaaaaaa")];
+
+    let (mut cli_huff, mut cli_plain) = (H2Connection::new_client(H2Config::new().with_use_huffman(true)), H2Connection::new_client(H2Config::new().with_use_huffman(false)));
+    let (mut srv_huff, mut srv_plain) = (srv(), srv());
+    let (mut w_huff, mut w_plain) = (Vec::new(), Vec::new());
+
+    cli_huff.send_request(&hdrs, true, &mut w_huff).unwrap();
+    cli_plain.send_request(&hdrs, true, &mut w_plain).unwrap();
+
+    assert!(cli_huff.hpack_encoder().unwrap().use_huffman());
+    assert!(!cli_plain.hpack_encoder().unwrap().use_huffman());
+    // Plain literal wire bytes contain raw ASCII value bytes and are longer than Huffman-compressed bytes.
+    assert!(w_plain.len() > w_huff.len());
+    assert!(w_plain.windows(b"aaaaaaaaaaaaaaaaaaaaaaaa".len()).any(|w| w == b"aaaaaaaaaaaaaaaaaaaaaaaa"));
+
+    // Both decode cleanly on server to identical headers.
+    srv_huff.feed_frame(&w_huff).unwrap();
+    srv_plain.feed_frame(&w_plain).unwrap();
+    let got_huff: Vec<_> = srv_huff.header_scratch().iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
+    let got_plain: Vec<_> = srv_plain.header_scratch().iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
+    assert_eq!(got_huff, got_plain);
+    assert_eq!(got_plain.len(), hdrs.len());
+}
+
+#[test]
+fn send_data_vectored_ring_buffer_multiframe_empty_and_rollback() {
+    let (mut cli, mut srv) = (cli(), srv());
+    let sid = send_req_sid(&mut cli, &mut srv, &post4(b"vec.test", b"/ring"), false);
+
+    // 1. Ring-buffer two-slice send with interspersed empty slices.
+    let mut wire = Vec::new();
+    let w = cli.send_data_vectored(sid, &[b"", b"hello ", b"", b"world", b""], false, &mut wire).unwrap();
+    assert_eq!(w, 9 + 11);
+    let (Frame::Data { stream_id, end_stream, data, pad_len }, _) = pf(&wire) else { panic!("expected DATA") };
+    assert_eq!((stream_id, end_stream, data, pad_len), (sid, false, b"hello world".as_slice(), 0));
+    assert_eq!(srv.feed_frame(&wire).unwrap().0, H2Event::Data { stream_id: sid, data: b"hello world", end_stream: false });
+
+    // 2. Multi-chunk send spanning remote_max_frame_size (16_384) packs into minimal full frames.
+    let c1 = vec![b'A'; 10_000];
+    let c2 = vec![b'B'; 10_000];
+    let c3 = vec![b'C'; 5_000];
+    wire.clear();
+    let w2 = cli.send_data_vectored(sid, &[&c1, &[], &c2, &c3], false, &mut wire).unwrap();
+    assert_eq!(w2, 2 * 9 + 25_000);
+    let frames = collect_frames(&wire);
+    assert_eq!(frames.len(), 2);
+    let Frame::Data { data: d0, end_stream: es0, .. } = frames[0] else { panic!("expected DATA 0") };
+    let Frame::Data { data: d1, end_stream: es1, .. } = frames[1] else { panic!("expected DATA 1") };
+    assert_eq!((d0.len(), es0, d1.len(), es1), (16_384, false, 25_000 - 16_384, false));
+    let mut reassembled = Vec::new();
+    feed_all(&mut srv, &wire, |ev| {
+        if let H2Event::Data { data, .. } = ev {
+            reassembled.extend_from_slice(data);
+        }
+    });
+    assert_eq!(&reassembled[..10_000], c1.as_slice());
+    assert_eq!(&reassembled[10_000..20_000], c2.as_slice());
+    assert_eq!(&reassembled[20_000..], c3.as_slice());
+
+    // 3. BufferTooSmall rollback leaves sink, send windows, and stream state untouched.
+    let win_before = (cli.conn_send_window(), cli.stream_send_window(sid));
+    let mut tiny = [0u8; 10];
+    let mut sink = SliceSink::new(&mut tiny);
+    assert_eq!(cli.send_data_vectored(sid, &[b"1234", b"5678"], true, &mut sink), Err(H2Error::BufferTooSmall));
+    assert_eq!((sink.len(), cli.conn_send_window(), cli.stream_send_window(sid), cli.stream_state(sid)), (0, win_before.0, win_before.1, StreamState::Open));
+
+    // 4. Empty chunks and all-empty inner slices behave identically to send_data(..., &[], ...).
+    wire.clear();
+    assert_eq!(cli.send_data_vectored(sid, &[], false, &mut wire), Ok(9));
+    assert_eq!(pf(&wire).0, Frame::Data { stream_id: sid, end_stream: false, data: b"", pad_len: 0 });
+    wire.clear();
+    assert_eq!(cli.send_data_vectored(sid, &[b"", b""], true, &mut wire), Ok(9));
+    assert_eq!(pf(&wire).0, Frame::Data { stream_id: sid, end_stream: true, data: b"", pad_len: 0 });
+    assert_eq!(cli.stream_state(sid), StreamState::HalfClosedLocal);
+}
+
+#[test]
+fn send_data_vectored_partial_window_truncation_and_padding_rollback() {
+    // 1. Partial window truncation sets END_STREAM only when all payload bytes are sent.
+    let (mut cli, mut srv) = (cli(), srv());
+    // Shrink peer initial window size to 10 bytes.
+    cli.feed_frame(&set_f(&[Setting { id: SettingId::InitialWindowSize, value: 10 }])).unwrap();
+    let sid = send_req_sid(&mut cli, &mut srv, &post4(b"part.test", b"/p"), false);
+    let mut wire = Vec::new();
+    let (sent, written) = cli.send_data_vectored_partial(sid, &[b"abcd", b"efgh", b"ijkl"], true, &mut wire).unwrap();
+    assert_eq!((sent, written, cli.stream_state(sid)), (10, 19, StreamState::Open));
+    assert_eq!(pf(&wire).0, Frame::Data { stream_id: sid, end_stream: false, data: b"abcdefghij", pad_len: 0 });
+
+    // Window exhausted -> Ok((0, 0)), stream remains Open.
+    wire.clear();
+    assert_eq!(cli.send_data_vectored_partial(sid, &[b"kl"], true, &mut wire), Ok((0, 0)));
+    assert_eq!(cli.stream_state(sid), StreamState::Open);
+
+    // Replenish window -> remaining 2 bytes sent with END_STREAM.
+    cli.feed_frame(&wu_f(sid, 10)).unwrap();
+    let (sent2, written2) = cli.send_data_vectored_partial(sid, &[b"", b"k", b"l"], true, &mut wire).unwrap();
+    assert_eq!((sent2, written2, cli.stream_state(sid)), (2, 11, StreamState::HalfClosedLocal));
+    assert_eq!(pf(&wire).0, Frame::Data { stream_id: sid, end_stream: true, data: b"kl", pad_len: 0 });
+
+    // Empty slices on send_data_vectored_partial emit empty DATA with END_STREAM.
+    let sid2 = send_req_sid(&mut cli, &mut srv, &post4(b"part.test", b"/empty"), false);
+    wire.clear();
+    assert_eq!(cli.send_data_vectored_partial(sid2, &[b"", b""], true, &mut wire), Ok((0, 9)));
+    assert_eq!((pf(&wire).0, cli.stream_state(sid2)), (Frame::Data { stream_id: sid2, end_stream: true, data: b"", pad_len: 0 }, StreamState::HalfClosedLocal));
+
+    // 2. Padded vectored DATA with RandomRange + BufferTooSmall restores padding_rng_state deterministically.
+    let pad_cfg = H2Config::new().with_outbound_padding(H2PaddingPolicy::RandomRange { min: 2, max: 14 });
+    let mut c_a = H2Connection::new_client_with_seed(pad_cfg, 0xCAFE_BABE);
+    let mut c_b = H2Connection::new_client_with_seed(pad_cfg, 0xCAFE_BABE);
+    let mut dummy = Vec::new();
+    let sa = c_a.send_request(&post4(b"pad.test", b"/v"), false, &mut dummy).unwrap();
+    let sb = c_b.send_request(&post4(b"pad.test", b"/v"), false, &mut dummy).unwrap();
+
+    // Force BufferTooSmall on c_a -> must roll back sink and restore padding_rng_state.
+    let mut tiny = [0u8; 10];
+    assert_eq!(c_a.send_data_vectored(sa, &[b"hello", b" world"], true, &mut SliceSink::new(&mut tiny)), Err(H2Error::BufferTooSmall));
+
+    // Now send identically on both c_a and c_b -> wire bytes must match bit-for-bit!
+    let (mut wa, mut wb) = (Vec::new(), Vec::new());
+    c_a.send_data_vectored(sa, &[b"hello", b" world"], true, &mut wa).unwrap();
+    c_b.send_data_vectored(sb, &[b"hello", b" world"], true, &mut wb).unwrap();
+    assert_eq!(wa, wb);
+    let (Frame::Data { data, end_stream, pad_len, .. }, _) = pf(&wa) else { panic!("expected padded DATA") };
+    assert!(data == b"hello world" && end_stream && (2..=14).contains(&pad_len));
+
+    // BoundedVecSink path works without panics or partial writes.
+    let mut c_c = H2Connection::new_client(H2Config::new().with_outbound_padding(H2PaddingPolicy::Fixed(4)));
+    dummy.clear();
+    let sc = c_c.send_request(&post4(b"pad.test", b"/bvs"), false, &mut dummy).unwrap();
+    let mut bvs_buf = Vec::new();
+    let mut bvs = BoundedVecSink::new(&mut bvs_buf, 64);
+    let wbvs = c_c.send_data_vectored(sc, &[b"ab", b"cd"], true, &mut bvs).unwrap();
+    assert_eq!(wbvs, 9 + 1 + 4 + 4);
+    let (Frame::Data { data, end_stream, pad_len, .. }, _) = pf(&bvs_buf) else { panic!("expected padded DATA") };
+    assert_eq!((data, end_stream, pad_len), (b"abcd".as_slice(), true, 4));
+}

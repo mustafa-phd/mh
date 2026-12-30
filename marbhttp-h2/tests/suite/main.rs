@@ -6,6 +6,7 @@ mod extensions;
 mod h2c;
 mod hpack;
 mod lifecycle;
+mod parity;
 mod sched;
 mod server_push;
 
