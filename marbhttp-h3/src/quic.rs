@@ -530,6 +530,7 @@ pub struct QuicLifecycle {
     path_challenges_pending: u32,
     migrations_completed: u32,
     closed: bool,
+    one_rtt_open: bool,
     close_kind: u8,
     close_code: u64,
 }
@@ -557,6 +558,7 @@ impl QuicLifecycle {
             path_challenges_pending: 0,
             migrations_completed: 0,
             closed: false,
+            one_rtt_open: false,
             close_kind: 0,
             close_code: 0,
         }
@@ -564,7 +566,7 @@ impl QuicLifecycle {
     #[doc = "Creates a [`QuicLifecycle`] already confirmed at [`EncryptionLevel::OneRtt`]."]
     pub const fn established(zero_rtt_policy: ZeroRttPolicy) -> Self {
         let mut s = Self::new(zero_rtt_policy);
-        (s.level, s.alpn_h3_negotiated, s.handshake_confirmed, s.address_validated) = (EncryptionLevel::OneRtt, true, true, true);
+        (s.level, s.alpn_h3_negotiated, s.handshake_confirmed, s.address_validated, s.one_rtt_open) = (EncryptionLevel::OneRtt, true, true, true, true);
         s
     }
     #[doc = "Returns the active [`EncryptionLevel`]."]
@@ -662,7 +664,7 @@ impl QuicLifecycle {
     }
     #[inline(always)]
     pub(crate) const fn is_one_rtt_open(&self) -> bool {
-        !self.closed && matches!(self.level, EncryptionLevel::OneRtt)
+        self.one_rtt_open
     }
     #[inline]
     const fn ensure_open(&self) -> Result<(), H3Error> {
@@ -729,11 +731,13 @@ impl QuicLifecycle {
             self.close_code = code;
         }
         self.closed = true;
+        self.one_rtt_open = false;
     }
     #[doc = "Marks the connection closed after detecting a verified Stateless Reset."]
     #[inline]
     pub fn on_stateless_reset(&mut self) {
         self.closed = true;
+        self.one_rtt_open = false;
     }
     #[doc = "Processes an incoming client `Initial` packet datagram, enforcing RFC 9000 §14.1 (`>= 1200` bytes)."]
     #[inline]
@@ -774,7 +778,7 @@ impl QuicLifecycle {
     pub fn confirm_handshake(&mut self) -> Result<(), H3Error> {
         self.ensure_open()?;
         bail_if!(!self.alpn_h3_negotiated || self.level != EncryptionLevel::Handshake, H3Error::InvalidEncryptionState);
-        (self.handshake_confirmed, self.address_validated, self.level) = (true, true, EncryptionLevel::OneRtt);
+        (self.handshake_confirmed, self.address_validated, self.level, self.one_rtt_open) = (true, true, EncryptionLevel::OneRtt, true);
         Ok(())
     }
     #[doc = "Completes a pending `PATH_RESPONSE` and increments the connection migration counter."]

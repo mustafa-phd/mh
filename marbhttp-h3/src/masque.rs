@@ -1034,12 +1034,15 @@ fn build_icmpv4_error_dyn(src: Ipv4Addr, invoking_packet: &[u8], error: Icmpv4Er
     let mut icmp_hdr = [icmp_type, icmp_code, 0, 0, rest[0], rest[1], rest[2], rest[3]];
     let icmp_sum = ones_complement_sum(ones_complement_sum(0, &icmp_hdr), embedded);
     icmp_hdr[2..4].copy_from_slice(&fold_ones_complement(icmp_sum).to_be_bytes());
+    write_icmp_parts(out, &ip_hdr, &icmp_hdr, embedded)
+}
+fn write_icmp_parts(out: &mut dyn ByteSink, ip_hdr: &[u8], icmp_hdr: &[u8; 8], embedded: &[u8]) -> Result<usize, IpPacketError> {
     let start = out.len();
-    if out.try_extend_from_slice(&ip_hdr).is_err() || out.try_extend_from_slice(&icmp_hdr).is_err() || out.try_extend_from_slice(embedded).is_err() {
+    if out.try_extend_from_slice(ip_hdr).is_err() || out.try_extend_from_slice(icmp_hdr).is_err() || out.try_extend_from_slice(embedded).is_err() {
         out.truncate(start);
         return Err(IpPacketError::BufferTooSmall);
     }
-    Ok(total_len)
+    Ok(ip_hdr.len() + 8 + embedded.len())
 }
 /// Builds a complete RFC 792 / RFC 9484 IPv4 + ICMPv4 error packet addressed to `invoking_packet`'s source IP with accurate RFC 1071 IPv4 and ICMPv4 checksums, capped at 576 bytes total.
 ///
@@ -1087,7 +1090,6 @@ fn build_icmpv6_error_dyn(src: Ipv6Addr, invoking_packet: &[u8], error: Icmpv6Er
     };
     let embedded = &invoking_packet[..invoking_packet.len().min(ICMPV6_MAX_PACKET_LEN - 48)];
     let payload_len = 8 + embedded.len();
-    let total_len = 40 + payload_len;
     let mut ip_hdr = [0u8; 40];
     ip_hdr[0] = 0x60;
     ip_hdr[4..6].copy_from_slice(&(payload_len as u16).to_be_bytes());
@@ -1104,12 +1106,7 @@ fn build_icmpv6_error_dyn(src: Ipv6Addr, invoking_packet: &[u8], error: Icmpv6Er
     sum = ones_complement_sum(sum, &icmp_hdr);
     sum = ones_complement_sum(sum, embedded);
     icmp_hdr[2..4].copy_from_slice(&fold_ones_complement(sum).to_be_bytes());
-    let start = out.len();
-    if out.try_extend_from_slice(&ip_hdr).is_err() || out.try_extend_from_slice(&icmp_hdr).is_err() || out.try_extend_from_slice(embedded).is_err() {
-        out.truncate(start);
-        return Err(IpPacketError::BufferTooSmall);
-    }
-    Ok(total_len)
+    write_icmp_parts(out, &ip_hdr, &icmp_hdr, embedded)
 }
 #[doc = "Builds a complete RFC 4443 / RFC 9484 IPv6 + ICMPv6 error packet addressed to `invoking_packet`'s source IP with accurate IPv6 pseudo-header checksum, capped at 1280 bytes total."]
 #[inline(always)]
