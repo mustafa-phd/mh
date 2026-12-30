@@ -380,38 +380,10 @@ fn validate_raw_source(src: &[u8]) -> Result<(), CspError> {
 
 #[inline]
 fn validate_b64_token(val: &[u8]) -> Result<(), CspError> {
-    let len = val.len();
-    ensure!(len > 0, CspError::InvalidSource);
-    let pad = if val[len - 1] == b'=' { 1 + usize::from(len >= 2 && val[len - 2] == b'=') } else { 0 };
-    let body_len = len - pad;
-    if body_len == 0 {
-        return Err(b64_err_or_ctl(val));
-    }
-    let body = &val[..body_len];
-    if body_len >= 16 && base64::is_valid_standard_body(body) {
-        if pad > 0 && (!len.is_multiple_of(4) || !base64::trailing_bits_ok(val, pad)) {
-            return Err(CspError::InvalidSource);
-        }
+    if base64::is_valid_csp_token(val) {
         return Ok(());
     }
-    let mut has_url = false;
-    for (idx, &b) in body.iter().enumerate() {
-        if b.is_ascii_alphanumeric() || b == b'+' || b == b'/' {
-            continue;
-        }
-        if b == b'-' || b == b'_' {
-            has_url = true;
-            continue;
-        }
-        return Err(b64_err_or_ctl(&val[idx..]));
-    }
-    if pad > 0 {
-        ensure!(len.is_multiple_of(4), CspError::InvalidSource);
-        if !has_url {
-            ensure!(base64::trailing_bits_ok(val, pad), CspError::InvalidSource);
-        }
-    }
-    Ok(())
+    Err(b64_err_or_ctl(val))
 }
 
 /// Validates a W3C CSP Level 3 serialized policy list in a single SIMD/SWAR-accelerated pass.

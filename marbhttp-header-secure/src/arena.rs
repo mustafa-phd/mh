@@ -776,12 +776,44 @@ impl<M: Copy + Default> DynamicArena<M> {
     }
     #[inline(always)]
     fn prepare_insert(&mut self, name_len: usize, val_len: usize, clear_on_oversize: bool) -> Option<(usize, usize)> {
-        let add = name_len.saturating_add(val_len);
-        let entry_size = add.saturating_add(DYNAMIC_ENTRY_OVERHEAD);
+        let add = name_len.checked_add(val_len)?;
+        let entry_size = add.checked_add(DYNAMIC_ENTRY_OVERHEAD)?;
         if entry_size > self.capacity {
             if clear_on_oversize {
                 self.clear();
             }
+            return None;
+        }
+        if u32::try_from(name_len).is_err() || u32::try_from(val_len).is_err() {
+            return None;
+        }
+        let mut proj_count = self.count;
+        let mut proj_size = self.size;
+        let mut proj_head = self.head;
+        let mut proj_data_len = self.data_len;
+        if proj_size + entry_size > self.capacity {
+            let target = self.capacity - entry_size;
+            let mask = self.entries.len() - 1;
+            while proj_count > 0 && proj_size > target {
+                proj_size -= self.entries[proj_head].size();
+                proj_head = proj_head.wrapping_add(1) & mask;
+                proj_count -= 1;
+            }
+            if proj_count == 0 {
+                proj_data_len = 0;
+            }
+        }
+        let proj_off = if proj_count > 0 {
+            let dead = self.entries[proj_head].off as usize;
+            if dead >= self.capacity.max(4096) {
+                proj_data_len - dead
+            } else {
+                proj_data_len
+            }
+        } else {
+            proj_data_len
+        };
+        if u32::try_from(proj_off).is_err() || proj_off.checked_add(add).and_then(|n| n.checked_add(FIELD_BLOCK_INLINE_PAD)).is_none() {
             return None;
         }
         if self.size + entry_size > self.capacity {
@@ -794,9 +826,6 @@ impl<M: Copy + Default> DynamicArena<M> {
             }
         }
         let off = self.data_len;
-        if u32::try_from(off).is_err() || u32::try_from(name_len).is_err() || u32::try_from(val_len).is_err() {
-            return None;
-        }
         let needed = off + add + FIELD_BLOCK_INLINE_PAD;
         if needed > self.buf.len() {
             self.ensure_buf_len(needed);
@@ -806,7 +835,8 @@ impl<M: Copy + Default> DynamicArena<M> {
     /// Inserts contiguous `pair` (`name || value`) split at `name_len` with `meta`, evicting oldest entries as needed.
     #[inline]
     pub fn insert_packed(&mut self, pair: &[u8], name_len: usize, meta: M, clear_on_oversize: bool) -> Option<u64> {
-        let (add, val_len) = (pair.len(), pair.len() - name_len);
+        let val_len = pair.len().checked_sub(name_len)?;
+        let add = pair.len();
         let (off, entry_size) = self.prepare_insert(name_len, val_len, clear_on_oversize)?;
         copy_short_inline(&mut self.buf[off..off + add], pair);
         self.data_len = off + add;
@@ -826,12 +856,36 @@ impl<M: Copy + Default> DynamicArena<M> {
     pub fn insert_from_self(&mut self, rel_idx: u64, override_val: Option<&[u8]>, meta: M) -> Option<u64> {
         let src = self.get_absolute_meta(self.inserted.checked_sub(rel_idx.checked_add(1)?)?)?;
         let (name_len, val_len) = (src.name_len as usize, override_val.map_or(src.val_len as usize, <[u8]>::len));
-        let entry_size = name_len.saturating_add(val_len).saturating_add(DYNAMIC_ENTRY_OVERHEAD);
+        let add = name_len.checked_add(val_len)?;
+        let entry_size = add.checked_add(DYNAMIC_ENTRY_OVERHEAD)?;
         if entry_size > self.capacity || u32::try_from(name_len).is_err() || u32::try_from(val_len).is_err() {
             return None;
         }
-        let (src_start, dst_off, add) = (src.off as usize, self.data_len, name_len + val_len);
-        let needed = dst_off + add + FIELD_BLOCK_INLINE_PAD;
+        let (src_start, dst_off) = (src.off as usize, self.data_len);
+        let needed = dst_off.checked_add(add)?.checked_add(FIELD_BLOCK_INLINE_PAD)?;
+        let mut proj_count = self.count;
+        let mut proj_size = self.size;
+        let mut proj_head = self.head;
+        let target = self.capacity - entry_size;
+        if proj_size > target {
+            let mask = self.entries.len() - 1;
+            while proj_count > 0 && proj_size > target {
+                proj_size -= self.entries[proj_head].size();
+                proj_head = proj_head.wrapping_add(1) & mask;
+                proj_count -= 1;
+            }
+        }
+        let proj_new_off = if proj_count == 0 {
+            0
+        } else {
+            let dead = self.entries[proj_head].off as usize;
+            if dead >= self.capacity.max(4096) {
+                dst_off - dead
+            } else {
+                dst_off
+            }
+        };
+        let new_off_u32 = u32::try_from(proj_new_off).ok()?;
         if needed > self.buf.len() {
             self.ensure_buf_len(needed);
         }
@@ -843,21 +897,17 @@ impl<M: Copy + Default> DynamicArena<M> {
             None => self.buf.copy_within(src_start..src_start + add, dst_off),
         }
         self.data_len = dst_off + add;
-        self.evict_to(self.capacity - entry_size);
-        let new_off = if self.count == 0 {
+        self.evict_to(target);
+        if self.count == 0 {
             self.buf.copy_within(dst_off..dst_off + add, 0);
             (self.data_len, self.head) = (add, 0);
-            0
         } else {
             let dead = self.entries[self.head].off as usize;
             if dead >= self.capacity.max(4096) {
                 self.compact(dead);
-                dst_off - dead
-            } else {
-                dst_off
             }
-        };
-        Some(self.push_entry(u32::try_from(new_off).ok()?, name_len, val_len, entry_size, meta))
+        }
+        Some(self.push_entry(new_off_u32, name_len, val_len, entry_size, meta))
     }
 }
 #[inline(always)]
@@ -1133,16 +1183,18 @@ impl<V> IntMap<V> {
     #[inline]
     pub fn get_or_insert_with<F: FnOnce() -> V>(&mut self, key: u64, f: F) -> &mut V {
         if key == INTMAP_EMPTY {
-            let len = &mut self.table.len;
-            return self.max_val.get_or_insert_with(|| {
-                *len += 1;
-                Box::new(f())
-            });
+            if self.max_val.is_none() {
+                let val = Box::new(f());
+                self.table.len += 1;
+                return self.max_val.insert(val);
+            }
+            return self.max_val.get_or_insert_with(|| Box::new(f()));
         }
         let (i, existed) = self.find_or_prepare_slot(key);
         if !existed {
+            let val = f();
             (self.table.keys[i], self.table.len) = (key, self.table.len + 1);
-            return self.vals[i].insert(f());
+            return self.vals[i].insert(val);
         }
         self.vals[i].get_or_insert_with(f)
     }
@@ -2335,12 +2387,16 @@ impl<S: Lru4ArenaSlot, A: Copy, const SETS: usize, const SLOTS: usize> Lru4Secti
     pub const fn tag_of(sig: u64) -> u16 {
         (sig as u16) | 1
     }
-    /// Returns `true` if any of the 4 ways in `set` holds `tag`.
+    /// Returns `true` if any of the 4 ways in `set` holds `tag` using a single 64-bit SWAR word probe.
     #[inline(always)]
     pub fn has_tag_in_set(&self, set: usize, tag: u16) -> bool {
+        const LO15: u64 = 0x7fff_7fff_7fff_7fff;
+        const HI16: u64 = 0x8000_8000_8000_8000;
         let base = (set & (SETS - 1)) * 4;
         let wt = &self.tags[base..base + 4];
-        wt[0] == tag || wt[1] == tag || wt[2] == tag || wt[3] == tag
+        let w = (wt[0] as u64) | ((wt[1] as u64) << 16) | ((wt[2] as u64) << 32) | ((wt[3] as u64) << 48);
+        let d = w ^ (tag as u64).wrapping_mul(0x0001_0001_0001_0001);
+        (!((d & LO15).wrapping_add(LO15) | d) & HI16) != 0
     }
     /// Returns the flat slot index for `(set, ord)`.
     #[inline(always)]

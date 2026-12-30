@@ -69,11 +69,15 @@ pub fn write_payload_into_slice(origins: &[&[u8]], dst: &mut [u8]) -> usize {
     off
 }
 
+#[cold]
 #[inline(never)]
-fn encode_payload_into_dyn(origins: &[&[u8]], out: &mut dyn ByteSink) -> Result<usize, OriginEncodeError> {
+fn encode_payload_into_dyn(origins: &[&[u8]], total: usize, out: &mut dyn ByteSink) -> Result<usize, OriginEncodeError> {
+    if out.is_unbounded() {
+        out.reserve(total);
+    }
     write_atomic(out, |s| {
         for &o in origins {
-            let olen = u16::try_from(o.len()).map_err(|_| OriginEncodeError::OriginTooLong)?;
+            let olen = o.len() as u16;
             s.try_extend_from_slice(&olen.to_be_bytes())?;
             if !o.is_empty() {
                 s.try_extend_from_slice(o)?;
@@ -84,7 +88,13 @@ fn encode_payload_into_dyn(origins: &[&[u8]], out: &mut dyn ByteSink) -> Result<
 }
 
 /// Transactionally appends the length-prefixed `ORIGIN` payload into `out`, returning bytes written.
-#[inline(always)]
+#[inline]
 pub fn encode_payload_into<S: ByteSink + ?Sized>(origins: &[&[u8]], out: &mut S) -> Result<usize, OriginEncodeError> {
-    encode_payload_into_dyn(origins, &mut crate::sink::DynSinkRef(out))
+    let total = payload_len(origins)?;
+    if !out.claim_is_zero_fill()
+        && let Some(dst) = out.try_claim_slice(total)
+    {
+        return Ok(write_payload_into_slice(origins, dst));
+    }
+    encode_payload_into_dyn(origins, total, &mut crate::sink::DynSinkRef(out))
 }

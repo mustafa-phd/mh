@@ -239,13 +239,17 @@ impl<'a> Tracestate<'a> {
             }
             ((h ^ (h >> 32)) as usize) & 63
         }
-        let mut seen = [SEEN_EMPTY; 64];
-        for (idx, &(k, _)) in self.as_slice().iter().enumerate() {
-            let mut slot = hash_key(k);
-            while seen[slot] != SEEN_EMPTY {
-                slot = (slot + 1) & 63;
+        let mut seen_tab: Option<[u8; 64]> = None;
+        if self.len >= 4 {
+            let mut tab = [SEEN_EMPTY; 64];
+            for (idx, &(k, _)) in self.as_slice().iter().enumerate() {
+                let mut slot = hash_key(k);
+                while tab[slot] != SEEN_EMPTY {
+                    slot = (slot + 1) & 63;
+                }
+                tab[slot] = idx as u8;
             }
-            seen[slot] = idx as u8;
+            seen_tab = Some(tab);
         }
         let (len, mut i) = (input.len(), 0usize);
         while i < len {
@@ -319,14 +323,37 @@ impl<'a> Tracestate<'a> {
             let val_len = val_end - val_start;
             ensure!((1..=256).contains(&val_len), TraceContextError::InvalidValue);
             let val = &input[val_start..val_end];
-            let mut slot = hash_key(key);
-            while seen[slot] != SEEN_EMPTY {
-                ensure!(self.entries[seen[slot] as usize].0 != key, TraceContextError::DuplicateKey);
-                slot = (slot + 1) & 63;
-            }
             let n = self.len as usize;
-            ensure!(n < MAX_TRACESTATE_MEMBERS, TraceContextError::TooManyMembers);
-            seen[slot] = n as u8;
+            if let Some(seen) = seen_tab.as_mut() {
+                let mut slot = hash_key(key);
+                while seen[slot] != SEEN_EMPTY {
+                    ensure!(self.entries[seen[slot] as usize].0 != key, TraceContextError::DuplicateKey);
+                    slot = (slot + 1) & 63;
+                }
+                ensure!(n < MAX_TRACESTATE_MEMBERS, TraceContextError::TooManyMembers);
+                seen[slot] = n as u8;
+            } else {
+                for &(existing_k, _) in &self.entries[..n] {
+                    ensure!(existing_k != key, TraceContextError::DuplicateKey);
+                }
+                ensure!(n < MAX_TRACESTATE_MEMBERS, TraceContextError::TooManyMembers);
+                if n + 1 >= 4 {
+                    let mut tab = [SEEN_EMPTY; 64];
+                    for (idx, &(k, _)) in self.entries[..n].iter().enumerate() {
+                        let mut slot = hash_key(k);
+                        while tab[slot] != SEEN_EMPTY {
+                            slot = (slot + 1) & 63;
+                        }
+                        tab[slot] = idx as u8;
+                    }
+                    let mut slot = hash_key(key);
+                    while tab[slot] != SEEN_EMPTY {
+                        slot = (slot + 1) & 63;
+                    }
+                    tab[slot] = n as u8;
+                    seen_tab = Some(tab);
+                }
+            }
             self.entries[n] = (key, val);
             self.len = (n + 1) as u8;
             if i < len {
@@ -366,8 +393,12 @@ impl<'a> Tracestate<'a> {
         self.as_slice().iter().find(|&&(k, _)| k == key).map(|&(_, v)| v)
     }
 
-    /// Transactionally encodes this `tracestate` list into `out`.
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, TraceContextError> {
+    #[cold]
+    #[inline(never)]
+    fn encode_dyn(&self, total: usize, out: &mut dyn ByteSink) -> Result<usize, TraceContextError> {
+        if out.is_unbounded() {
+            out.reserve(total);
+        }
         write_atomic(out, |s| {
             for (idx, &(k, v)) in self.as_slice().iter().enumerate() {
                 if idx > 0 {
@@ -379,6 +410,38 @@ impl<'a> Tracestate<'a> {
             }
             Ok(())
         })
+    }
+
+    /// Transactionally encodes this `tracestate` list into `out`.
+    #[inline]
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, TraceContextError> {
+        let slice = self.as_slice();
+        if slice.is_empty() {
+            return Ok(0);
+        }
+        let mut total = slice.len() - 1;
+        for &(k, v) in slice {
+            total = total.checked_add(1).and_then(|n| n.checked_add(k.len())).and_then(|n| n.checked_add(v.len())).ok_or(TraceContextError::Overflow)?;
+        }
+        if !out.claim_is_zero_fill()
+            && let Some(dst) = out.try_claim_slice(total)
+        {
+            let mut pos = 0usize;
+            for (idx, &(k, v)) in slice.iter().enumerate() {
+                if idx > 0 {
+                    dst[pos] = b',';
+                    pos += 1;
+                }
+                dst[pos..pos + k.len()].copy_from_slice(k);
+                pos += k.len();
+                dst[pos] = b'=';
+                pos += 1;
+                dst[pos..pos + v.len()].copy_from_slice(v);
+                pos += v.len();
+            }
+            return Ok(total);
+        }
+        self.encode_dyn(total, &mut crate::sink::DynSinkRef(out))
     }
 }
 

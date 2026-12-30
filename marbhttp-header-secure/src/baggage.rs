@@ -22,7 +22,10 @@
 //! assert_eq!(sink.as_slice(), b"k1=v1;p=1, k2=v2");
 //! ```
 
-use crate::{_swar, bail_if, doc_err_enum, ensure, is_tchar, sink::write_atomic, split_byte_swar, trim_ows, ByteSink, StreamCursor, TypedHeader, TypedHeaderName};
+use crate::{
+    _swar, bail_if, chunk16, doc_err_enum, ensure, is_nonzero16, is_tchar, or16, read_le_u64, scan_all_16, sink::write_atomic, split_byte_swar, swar_bad_vchar8, trim_ows, ByteSink, StreamCursor, TypedHeader,
+    TypedHeaderName,
+};
 
 doc_err_enum! {
     /// Error returned when parsing or encoding a W3C `baggage` header.
@@ -46,10 +49,36 @@ pub const fn is_baggage_octet(b: u8) -> bool {
     b >= 0x21 && b <= 0x7e && !matches!(b, b'"' | b',' | b';' | b'\\')
 }
 
+#[inline(always)]
+fn bad_baggage_16(c: &[u8; 16]) -> [u8; 16] {
+    let mut r = [0u8; 16];
+    for i in 0..16 {
+        let b = c[i];
+        r[i] = u8::from(b.wrapping_sub(0x21) > 0x5d) | u8::from(b == b'"') | u8::from(b == b',') | u8::from(b == b';') | u8::from(b == b'\\');
+    }
+    r
+}
+
+#[inline(always)]
+fn bad_baggage_word8(w: u64) -> u64 {
+    swar_bad_vchar8(w) | _swar::word_has_mask(w, b' ') | _swar::word_has_mask(w, b'"') | _swar::word_has_mask(w, b',') | _swar::word_has_mask(w, b';') | _swar::word_has_mask(w, b'\\')
+}
+
 /// Returns `true` if every byte in `val` is a valid W3C Baggage `baggage-octet`.
 #[inline]
 pub fn is_valid_baggage_value(val: &[u8]) -> bool {
-    val.iter().all(|&b| is_baggage_octet(b))
+    let len = val.len();
+    if len >= 16 {
+        if len <= 32 {
+            !is_nonzero16(or16(bad_baggage_16(chunk16(val, 0)), bad_baggage_16(chunk16(val, len - 16))))
+        } else {
+            scan_all_16(val, bad_baggage_16)
+        }
+    } else if len >= 8 {
+        (bad_baggage_word8(read_le_u64(val, 0)) | bad_baggage_word8(read_le_u64(val, len - 8))) == 0
+    } else {
+        val.iter().all(|&b| is_baggage_octet(b))
+    }
 }
 
 /// A single validated property (`key` or `key=value`) attached to a [`BaggageMember`].
@@ -154,6 +183,12 @@ impl<'a> BaggageMember<'a> {
         self.properties().find(|p| p.key == key).map(|p| p.value)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn encode_into_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, BaggageError> {
+        write_atomic(out, |s| self.encode_into(s))
+    }
+
     #[inline(never)]
     fn encode_into(&self, s: &mut dyn ByteSink) -> Result<(), BaggageError> {
         ensure!(!self.key.is_empty() && is_tchar(self.key), BaggageError::InvalidKey);
@@ -176,9 +211,21 @@ impl<'a> BaggageMember<'a> {
     }
 
     /// Validates and transactionally encodes this [`BaggageMember`] into `out`.
-    #[inline(always)]
+    #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, BaggageError> {
-        write_atomic(&mut crate::sink::DynSinkRef(out), |s| self.encode_into(s))
+        if self.raw_properties.is_empty() && !out.claim_is_zero_fill() {
+            ensure!(!self.key.is_empty() && is_tchar(self.key), BaggageError::InvalidKey);
+            ensure!(is_valid_baggage_value(self.value), BaggageError::InvalidValue);
+            let total = self.key.len().checked_add(1).and_then(|n| n.checked_add(self.value.len())).ok_or(BaggageError::Overflow)?;
+            if let Some(dst) = out.try_claim_slice(total) {
+                let kl = self.key.len();
+                dst[..kl].copy_from_slice(self.key);
+                dst[kl] = b'=';
+                dst[kl + 1..].copy_from_slice(self.value);
+                return Ok(total);
+            }
+        }
+        self.encode_into_dyn(&mut crate::sink::DynSinkRef(out))
     }
 }
 
@@ -246,6 +293,7 @@ pub fn find_baggage<'a>(input: &'a [u8], key: &[u8]) -> Result<Option<BaggageMem
     Ok(found)
 }
 
+#[cold]
 #[inline(never)]
 fn encode_baggage_dyn(members: &[BaggageMember<'_>], out: &mut dyn ByteSink) -> Result<usize, BaggageError> {
     ensure!(!members.is_empty(), BaggageError::Empty);
@@ -261,9 +309,55 @@ fn encode_baggage_dyn(members: &[BaggageMember<'_>], out: &mut dyn ByteSink) -> 
 }
 
 /// Transactionally validates and encodes a slice of [`BaggageMember`] entries into `out` as a comma-separated W3C `baggage` header value.
-#[inline(always)]
+#[inline]
 pub fn encode_baggage<S: ByteSink + ?Sized>(members: &[BaggageMember<'_>], out: &mut S) -> Result<usize, BaggageError> {
+    ensure!(!members.is_empty(), BaggageError::Empty);
+    if !out.claim_is_zero_fill() && members.iter().all(|m| m.raw_properties.is_empty()) {
+        let mut total = 0usize;
+        for (i, m) in members.iter().enumerate() {
+            ensure!(!m.key.is_empty() && is_tchar(m.key), BaggageError::InvalidKey);
+            ensure!(is_valid_baggage_value(m.value), BaggageError::InvalidValue);
+            let add = usize::from(i > 0) * 2 + 1;
+            total = total.checked_add(add).and_then(|n| n.checked_add(m.key.len())).and_then(|n| n.checked_add(m.value.len())).ok_or(BaggageError::Overflow)?;
+        }
+        if let Some(dst) = out.try_claim_slice(total) {
+            let mut pos = 0usize;
+            for (i, m) in members.iter().enumerate() {
+                if i > 0 {
+                    dst[pos] = b',';
+                    dst[pos + 1] = b' ';
+                    pos += 2;
+                }
+                dst[pos..pos + m.key.len()].copy_from_slice(m.key);
+                pos += m.key.len();
+                dst[pos] = b'=';
+                pos += 1;
+                dst[pos..pos + m.value.len()].copy_from_slice(m.value);
+                pos += m.value.len();
+            }
+            return Ok(total);
+        }
+    }
     encode_baggage_dyn(members, &mut crate::sink::DynSinkRef(out))
+}
+
+#[cold]
+#[inline(never)]
+fn encode_member_with_props_dyn(key: &[u8], value: &[u8], properties: &[BaggageProperty<'_>], out: &mut dyn ByteSink) -> Result<usize, BaggageError> {
+    write_atomic(out, |s| {
+        s.try_extend_from_slice(key)?;
+        s.try_push(b'=')?;
+        s.try_extend_from_slice(value)?;
+        for prop in properties {
+            s.try_push(b';')?;
+            s.try_extend_from_slice(prop.key)?;
+            if let Some(v) = prop.value {
+                s.try_push(b'=')?;
+                s.try_extend_from_slice(v)?;
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Transactionally validates and encodes a single `(key, value, properties)` member into `out`.
@@ -271,22 +365,40 @@ pub fn encode_baggage<S: ByteSink + ?Sized>(members: &[BaggageMember<'_>], out: 
 pub fn encode_baggage_member_with_properties<S: ByteSink + ?Sized>(key: &[u8], value: &[u8], properties: &[BaggageProperty<'_>], out: &mut S) -> Result<usize, BaggageError> {
     ensure!(!key.is_empty() && is_tchar(key), BaggageError::InvalidKey);
     ensure!(is_valid_baggage_value(value), BaggageError::InvalidValue);
-    write_atomic(out, |s| {
-        s.try_extend_from_slice(key)?;
-        s.try_push(b'=')?;
-        s.try_extend_from_slice(value)?;
+    let mut total = key.len().checked_add(1).and_then(|n| n.checked_add(value.len())).ok_or(BaggageError::Overflow)?;
+    for prop in properties {
+        ensure!(!prop.key.is_empty() && is_tchar(prop.key), BaggageError::InvalidProperty);
+        total = total.checked_add(1).and_then(|n| n.checked_add(prop.key.len())).ok_or(BaggageError::Overflow)?;
+        if let Some(v) = prop.value {
+            ensure!(is_valid_baggage_value(v), BaggageError::InvalidProperty);
+            total = total.checked_add(1).and_then(|n| n.checked_add(v.len())).ok_or(BaggageError::Overflow)?;
+        }
+    }
+    if !out.claim_is_zero_fill()
+        && let Some(dst) = out.try_claim_slice(total)
+    {
+        let mut pos = 0usize;
+        dst[..key.len()].copy_from_slice(key);
+        pos += key.len();
+        dst[pos] = b'=';
+        pos += 1;
+        dst[pos..pos + value.len()].copy_from_slice(value);
+        pos += value.len();
         for prop in properties {
-            ensure!(!prop.key.is_empty() && is_tchar(prop.key), BaggageError::InvalidProperty);
-            s.try_push(b';')?;
-            s.try_extend_from_slice(prop.key)?;
+            dst[pos] = b';';
+            pos += 1;
+            dst[pos..pos + prop.key.len()].copy_from_slice(prop.key);
+            pos += prop.key.len();
             if let Some(v) = prop.value {
-                ensure!(is_valid_baggage_value(v), BaggageError::InvalidProperty);
-                s.try_push(b'=')?;
-                s.try_extend_from_slice(v)?;
+                dst[pos] = b'=';
+                pos += 1;
+                dst[pos..pos + v.len()].copy_from_slice(v);
+                pos += v.len();
             }
         }
-        Ok(())
-    })
+        return Ok(total);
+    }
+    encode_member_with_props_dyn(key, value, properties, &mut crate::sink::DynSinkRef(out))
 }
 
 /// Zero-copy validated W3C `baggage` header wrapper implementing [`TypedHeader`].

@@ -162,7 +162,9 @@ fn encode_string_prefixed_long_huff(input: &[u8], prefix_bits: u8, h_bit_mask: u
     if out.is_unbounded() && input.len() <= 240 {
         return try_huff_stack_mid(input, prefix_bits, ((1u16 << prefix_bits) - 1) as usize, first_byte_prefix | h_bit_mask, out);
     }
-    if let Some(dst) = max_int_len.checked_add(max_huff).and_then(|n| out.try_claim_slice(n)) {
+    if !out.claim_is_zero_fill()
+        && let Some(dst) = max_int_len.checked_add(max_huff).and_then(|n| out.try_claim_slice(n))
+    {
         if let Some(hlen) = huffman::huffman_encode_into_slice(input, &mut dst[max_int_len..]) {
             let int_len = prefixed_int::encoded_len(hlen as u64, prefix_bits);
             prefixed_int::encode_into(hlen as u64, prefix_bits, first_byte_prefix | h_bit_mask, &mut SliceSink::new(&mut dst[..int_len]))?;
@@ -233,7 +235,9 @@ fn encode_string_prefixed_dyn(input: &[u8], prefix_bits: u8, h_bit_mask: u8, fir
     }
     let int_len = prefixed_int::encoded_len(input.len() as u64, prefix_bits);
     let total = int_len + input.len();
-    if let Some(dst) = out.try_claim_slice(total) {
+    if !out.claim_is_zero_fill()
+        && let Some(dst) = out.try_claim_slice(total)
+    {
         if int_len == 1 {
             dst[0] = (first_byte_prefix & !(max_1b as u8)) | (input.len() as u8);
         } else {
@@ -1000,8 +1004,23 @@ pub mod capsule {
         let mut hdr = [0u8; 16];
         let total_len = (prefix.len() as u64).checked_add(payload.len() as u64).ok_or(CapsuleCodecError::VarIntOverflow)?;
         let hdr_len = encode_raw_capsule_header(capsule_type, total_len, &mut hdr)?;
+        let total = hdr_len.checked_add(prefix.len()).and_then(|n| n.checked_add(payload.len())).ok_or(CapsuleCodecError::TooLarge)?;
+        if !out.claim_is_zero_fill()
+            && let Some(dst) = out.try_claim_slice(total)
+        {
+            dst[..hdr_len].copy_from_slice(&hdr[..hdr_len]);
+            let mut pos = hdr_len;
+            if !prefix.is_empty() {
+                dst[pos..pos + prefix.len()].copy_from_slice(prefix);
+                pos += prefix.len();
+            }
+            if !payload.is_empty() {
+                dst[pos..pos + payload.len()].copy_from_slice(payload);
+            }
+            return Ok(total);
+        }
         if out.is_unbounded() {
-            out.reserve(hdr_len.saturating_add(prefix.len()).saturating_add(payload.len()));
+            out.reserve(total);
         }
         write_atomic(out, |o| -> Result<(), CapsuleCodecError> {
             o.try_extend_from_slice(&hdr[..hdr_len])?;
@@ -1015,11 +1034,20 @@ pub mod capsule {
         })
     }
     #[doc = "Encodes an RFC 9297 §3.2 capsule header plus optional `prefix` and `payload` slices atomically into any [`ByteSink`]."]
-    #[inline(always)]
+    #[inline]
     pub fn encode_raw_capsule_parts<S: ByteSink + ?Sized>(capsule_type: u64, prefix: &[u8], payload: &[u8], out: &mut S) -> Result<usize, CapsuleCodecError> {
         if capsule_type <= 63 && prefix.is_empty() && payload.len() <= 62 {
-            let mut buf = [0u8; 64];
             let plen = payload.len();
+            if !out.claim_is_zero_fill()
+                && let Some(dst) = out.try_claim_slice(2 + plen)
+            {
+                (dst[0], dst[1]) = (capsule_type as u8, plen as u8);
+                if plen > 0 {
+                    dst[2..2 + plen].copy_from_slice(payload);
+                }
+                return Ok(2 + plen);
+            }
+            let mut buf = [0u8; 64];
             (buf[0], buf[1]) = (capsule_type as u8, plen as u8);
             if plen > 0 {
                 buf[2..2 + plen].copy_from_slice(payload);

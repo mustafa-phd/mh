@@ -768,7 +768,9 @@ pub fn encode_basic<S: ByteSink + ?Sized>(user_id: &[u8], password: &[u8], out: 
     bail_if!(has_basic_ctl(password), AuthError::InvalidControlByte);
     let total = user_id.len().checked_add(1).and_then(|n| n.checked_add(password.len())).ok_or(AuthError::BufferTooSmall)?;
     let out_len = total.div_ceil(3).checked_mul(4).and_then(|n| n.checked_add(6)).ok_or(AuthError::BufferTooSmall)?;
-    if let Some(dst) = out.try_claim_slice(out_len) {
+    if !out.claim_is_zero_fill()
+        && let Some(dst) = out.try_claim_slice(out_len)
+    {
         dst[..6].copy_from_slice(b"Basic ");
         encode_basic_into(user_id, password, &mut dst[6..]);
         return Ok(out_len);
@@ -781,7 +783,9 @@ fn encode_bearer_dyn(token: &[u8], out: &mut dyn ByteSink) -> Result<usize, Auth
         return Err(ctl_or(token, AuthError::InvalidToken68));
     }
     let out_len = 7usize.checked_add(token.len()).ok_or(AuthError::BufferTooSmall)?;
-    if let Some(dst) = out.try_claim_slice(out_len) {
+    if !out.claim_is_zero_fill()
+        && let Some(dst) = out.try_claim_slice(out_len)
+    {
         dst[..7].copy_from_slice(b"Bearer ");
         dst[7..].copy_from_slice(token);
         return Ok(out_len);
@@ -832,13 +836,27 @@ pub fn encode_challenge<S: ByteSink + ?Sized>(scheme: AuthScheme<'_>, params: &[
 }
 #[inline(never)]
 fn encode_challenge_token68_dyn(scheme: AuthScheme<'_>, token68: &[u8], out: &mut dyn ByteSink) -> Result<usize, AuthError> {
-    if out.is_unbounded() {
-        out.reserve(scheme.as_bytes().len() + 1 + token68.len());
+    if let AuthScheme::Other(raw) = scheme {
+        ensure!(is_tchar(raw), AuthError::InvalidScheme);
     }
-    write_challenge(scheme, out, |s| {
-        if !is_valid_token68(token68) {
-            return Err(ctl_or(token68, AuthError::InvalidToken68));
-        }
+    if !is_valid_token68(token68) {
+        return Err(ctl_or(token68, AuthError::InvalidToken68));
+    }
+    let sb = scheme.as_bytes();
+    let total = sb.len().checked_add(1).and_then(|n| n.checked_add(token68.len())).ok_or(AuthError::BufferTooSmall)?;
+    if !out.claim_is_zero_fill()
+        && let Some(dst) = out.try_claim_slice(total)
+    {
+        dst[..sb.len()].copy_from_slice(sb);
+        dst[sb.len()] = b' ';
+        dst[sb.len() + 1..].copy_from_slice(token68);
+        return Ok(total);
+    }
+    if out.is_unbounded() {
+        out.reserve(total);
+    }
+    write_atomic(out, |s| {
+        s.try_extend_from_slice(sb)?;
         s.try_push(b' ')?;
         Ok(s.try_extend_from_slice(token68)?)
     })
