@@ -74,30 +74,40 @@ fn swar_hit_pos<const TRACK_ASCII: bool>(base: usize, w: u64, m: u64, hi_acc: u6
 
 #[inline]
 fn scan_delim_fused<const CHECK_CR: bool, const CHECK_RS: bool, const TRACK_ASCII: bool>(bytes: &[u8]) -> (Option<usize>, bool) {
-    let (mut i, mut hi_acc) = (0usize, 0u64);
+    let (mut i, mut hi_acc, mut hi32) = (0usize, 0u64, 0u8);
     let (c32, r32) = bytes.as_chunks::<32>();
     for ch in c32 {
-        let words = [
-            u64::from_le_bytes([ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7]]),
-            u64::from_le_bytes([ch[8], ch[9], ch[10], ch[11], ch[12], ch[13], ch[14], ch[15]]),
-            u64::from_le_bytes([ch[16], ch[17], ch[18], ch[19], ch[20], ch[21], ch[22], ch[23]]),
-            u64::from_le_bytes([ch[24], ch[25], ch[26], ch[27], ch[28], ch[29], ch[30], ch[31]]),
-        ];
-        let masks = words.map(word_delim_mask::<CHECK_CR, CHECK_RS>);
-        if (masks[0] | masks[1] | masks[2] | masks[3]) != 0 {
-            for k in 0..4 {
-                if masks[k] != 0 {
-                    return swar_hit_pos::<TRACK_ASCII>(i + k * 8, words[k], masks[k], hi_acc);
+        let m = crate::mask32(ch, |b| (b == b'\n') | (CHECK_CR && b == b'\r') | (CHECK_RS && b == RS));
+        if m != 0 {
+            let rel = m.trailing_zeros() as usize;
+            let non_ascii = if TRACK_ASCII {
+                if (hi32 & 0x80) != 0 {
+                    true
+                } else {
+                    let mut t = 0u8;
+                    for &b in &ch[..rel] {
+                        t |= b;
+                    }
+                    (t & 0x80) != 0
                 }
-                if TRACK_ASCII {
-                    hi_acc |= words[k];
-                }
-            }
+            } else {
+                false
+            };
+            return (Some(i + rel), non_ascii);
         }
         if TRACK_ASCII {
-            hi_acc |= words[0] | words[1] | words[2] | words[3];
+            let mut acc = 0u8;
+            let mut k = 0usize;
+            while k < 32 {
+                acc |= ch[k];
+                k += 1;
+            }
+            hi32 |= acc;
         }
         i += 32;
+    }
+    if TRACK_ASCII && (hi32 & 0x80) != 0 {
+        hi_acc |= SWAR_HI;
     }
     let (c8, _) = r32.as_chunks::<8>();
     for ch in c8 {
@@ -505,7 +515,15 @@ impl<P: NdjsonEncodePolicy> NdjsonEncoder<P> {
     }
     #[inline]
     fn write_record_raw<S: ByteSink + ?Sized>(&mut self, record: &[u8], is_seq: bool, total: usize, out: &mut S) -> Result<usize, NE> {
-        let n = if !out.claim_is_zero_fill()
+        let n = if out.is_unbounded() {
+            out.reserve(total);
+            if is_seq {
+                out.try_push(RS)?;
+            }
+            out.try_extend_from_slice(record)?;
+            out.try_push(b'\n')?;
+            total
+        } else if !out.claim_is_zero_fill()
             && let Some(dst) = out.try_claim_slice(total)
         {
             let p = usize::from(is_seq);
