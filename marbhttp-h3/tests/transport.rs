@@ -1339,57 +1339,9 @@ fn wt_bidi_fallback_enforces_max_concurrent_streams_and_buffer_caps() {
     assert_eq!(drv.buffered_stream_bytes(), 4);
 }
 
-#[derive(Default)]
-struct PartialErrTransport {
-    bidi: Vec<(u64, Vec<u8>, bool)>,
-    uni: Vec<(u64, Vec<u8>, bool)>,
-    partial_limit: usize,
-    fail_after_partial: bool,
-    hit_partial: bool,
-}
-
-impl PartialErrTransport {
-    fn arm(&mut self, partial_limit: usize) {
-        (self.partial_limit, self.fail_after_partial, self.hit_partial) = (partial_limit, true, false);
-    }
-    fn recover(&mut self) {
-        (self.fail_after_partial, self.partial_limit) = (false, usize::MAX);
-    }
-    fn send_chunk(&mut self, is_bidi: bool, sid: u64, data: &[u8], fin: bool) -> Result<usize, MockErr> {
-        let out = if is_bidi { &mut self.bidi } else { &mut self.uni };
-        if self.fail_after_partial {
-            if self.hit_partial {
-                return Err(MockErr::Conn);
-            }
-            self.hit_partial = true;
-            let n = data.len().min(self.partial_limit);
-            out.push((sid, data[..n].to_vec(), fin && n == data.len()));
-            return Ok(n);
-        }
-        out.push((sid, data.to_vec(), fin));
-        Ok(data.len())
-    }
-}
-
-impl QuicTransport for PartialErrTransport {
-    type Error = MockErr;
-    fn send_uni_stream(&mut self, sid: u64, data: &[u8]) -> Result<usize, Self::Error> {
-        self.send_chunk(false, sid, data, false)
-    }
-    fn send_uni_stream_fin(&mut self, sid: u64, data: &[u8], fin: bool) -> Result<usize, Self::Error> {
-        self.send_chunk(false, sid, data, fin)
-    }
-    fn send_bidi_stream(&mut self, sid: u64, data: &[u8], fin: bool) -> Result<usize, Self::Error> {
-        self.send_chunk(true, sid, data, fin)
-    }
-    fn close_connection(&mut self, _: H3ErrorCode, _: &[u8]) -> Result<(), Self::Error> {
-        Ok(())
-    }
-}
-
 #[test]
 fn outbound_partial_write_backpressure_commits_state_for_flush_recovery() {
-    let (mut sdrv, mut tr) = (H3TransportDriver::new(srv()), PartialErrTransport::default());
+    let (mut sdrv, mut tr) = drv_tr(srv());
     tr_arm_flush(&mut sdrv, &mut tr, 2, |d, t| d.send_response(t, 0, &[(b":status", b"200"), (b"content-length", b"10")], None, false));
     tr_arm_flush(&mut sdrv, &mut tr, 3, |d, t| d.send_data(t, 0, b"hello", false));
     sdrv.send_data(&mut tr, 0, b"world", true).unwrap();
@@ -1410,9 +1362,8 @@ fn outbound_partial_write_backpressure_commits_state_for_flush_recovery() {
     .unwrap();
     assert_eq!((status, body.as_slice(), got_fin), (Some(200), b"helloworld".as_slice(), true));
     let wt_cfg = wt_cfg(4).with_wt_enabled(true).with_wt_initial_max_data(10).with_wt_initial_max_streams_bidi(2);
-    let (mut c_wt, mut s_ctrl, mut wt_tr) = (H3TransportDriver::new(cli_cfg(wt_cfg)), Vec::new(), PartialErrTransport::default());
+    let ((mut c_wt, mut wt_tr), mut s_ctrl) = (drv_tr(cli_cfg(wt_cfg)), Vec::new());
     srv_cfg(wt_cfg).encode_local_control_stream(&mut s_ctrl).unwrap();
-    wt_tr.recover();
     c_wt.process_event(&mut wt_tr, TransportEvent::UniStreamData { stream_id: 3, data: &s_ctrl, fin: false }, |_, _| {}).unwrap();
     c_wt.connection_mut().register_webtransport_session(0).unwrap();
     tr_arm_flush(&mut c_wt, &mut wt_tr, 1, |d, t| d.open_webtransport_bidi_stream(t, 4, 0));
@@ -1422,11 +1373,13 @@ fn outbound_partial_write_backpressure_commits_state_for_flush_recovery() {
     c_wt.send_webtransport_bidi_data(&mut wt_tr, 4, b"67890", true).unwrap();
     assert_eq!(c_wt.connection().webtransport_flow_control(0).unwrap().peer_data_sent, 10);
 }
-fn tr_arm_flush<T>(d: &mut H3TransportDriver, tr: &mut PartialErrTransport, lim: usize, f: impl FnOnce(&mut H3TransportDriver, &mut PartialErrTransport) -> Result<T, H3Error>) {
-    tr.arm(lim);
+fn tr_arm_flush<T>(d: &mut H3TransportDriver, tr: &mut MockTransport, lim: usize, f: impl FnOnce(&mut H3TransportDriver, &mut MockTransport) -> Result<T, H3Error>) {
+    tr.partial_fail_limit = Some(lim);
+    tr.hit_partial_fail = false;
     assert_eq!(f(d, tr).err(), Some(H3Error::ConnectionClosed));
     assert!(d.has_pending_writes());
-    tr.recover();
+    tr.partial_fail_limit = None;
+    tr.hit_partial_fail = false;
     assert!(d.flush_pending(tr).unwrap() > 0 && !d.has_pending_writes());
 }
 
@@ -2309,39 +2262,8 @@ fn webtransport_driver_typed_helpers_reject_non_session_and_critical_streams() {
 
 #[test]
 fn wave91e_p1_stalled_streams_not_rescanned_when_new_stream_or_writable_flushed() {
-    struct CountingMock {
-        writable: std::collections::BTreeSet<u64>,
-        send_calls: std::collections::BTreeMap<u64, usize>,
-    }
-    impl QuicTransport for CountingMock {
-        type Error = &'static str;
-        fn send_bidi_stream(&mut self, sid: u64, data: &[u8], _fin: bool) -> Result<usize, Self::Error> {
-            *self.send_calls.entry(sid).or_insert(0) += 1;
-            if self.writable.contains(&sid) {
-                Ok(data.len())
-            } else {
-                Ok(0)
-            }
-        }
-        fn send_uni_stream(&mut self, _sid: u64, data: &[u8]) -> Result<usize, Self::Error> {
-            Ok(data.len())
-        }
-        fn send_datagram(&mut self, data: &[u8]) -> Result<usize, Self::Error> {
-            Ok(data.len())
-        }
-        fn stop_sending(&mut self, _sid: u64, _code: H3ErrorCode) -> Result<(), Self::Error> {
-            Ok(())
-        }
-        fn reset_stream(&mut self, _sid: u64, _code: H3ErrorCode) -> Result<(), Self::Error> {
-            Ok(())
-        }
-        fn close_connection(&mut self, _code: H3ErrorCode, _reason: &[u8]) -> Result<(), Self::Error> {
-            Ok(())
-        }
-    }
-
-    let mut drv = H3TransportDriver::new(cli());
-    let mut tr = CountingMock { writable: std::collections::BTreeSet::new(), send_calls: std::collections::BTreeMap::new() };
+    let (mut drv, mut tr) = drv_tr(cli());
+    tr.writable_bidi = Some(std::collections::BTreeSet::new());
     drv.open_local_control_stream(&mut tr, 2).unwrap();
 
     // Queue 64 bidi streams that are all flow-control stalled (send returns Ok(0)).
@@ -2351,23 +2273,58 @@ fn wave91e_p1_stalled_streams_not_rescanned_when_new_stream_or_writable_flushed(
     }
     // Flush once so all 64 streams are marked stalled.
     assert_eq!(drv.flush_pending(&mut tr).unwrap(), 0);
-    tr.send_calls.clear();
+    tr.bidi_send_calls.clear();
 
     // Wake ONLY stream 12 and call flush_pending: MUST NOT rescan the other 63 stalled streams!
-    tr.writable.insert(12);
+    tr.writable_bidi.as_mut().unwrap().insert(12);
     drv.on_stream_writable(12);
     assert!(drv.flush_pending(&mut tr).unwrap() > 0);
-    assert_eq!(tr.send_calls.len(), 1, "only the newly writable stream should be touched");
-    assert_eq!(tr.send_calls.get(&12).copied(), Some(1));
+    assert_eq!(tr.bidi_send_calls.len(), 1, "only the newly writable stream should be touched");
+    assert_eq!(tr.bidi_send_calls.get(&12).copied(), Some(1));
 
-    // Enqueue a brand-new writable stream 256 while 63 streams remain stalled:
-    // send_headers writes it immediately; subsequent flush_pending must NOT touch the 63 stalled streams if another stream is active.
-    tr.send_calls.clear();
-    tr.writable.insert(20);
+    // Enqueue a brand-new writable stream 20 while 63 streams remain stalled:
+    // subsequent flush_pending must NOT touch the 62 other stalled streams.
+    tr.bidi_send_calls.clear();
+    tr.writable_bidi.as_mut().unwrap().insert(20);
     drv.on_stream_writable(20);
     assert!(drv.flush_pending(&mut tr).unwrap() > 0);
-    assert_eq!(tr.send_calls.len(), 1);
-    assert_eq!(tr.send_calls.get(&20).copied(), Some(1));
+    assert_eq!(tr.bidi_send_calls.len(), 1);
+    assert_eq!(tr.bidi_send_calls.get(&20).copied(), Some(1));
+}
+
+#[test]
+fn send_capsule_dyn_large_capsule_unwind_safety_restores_tx_wire_buf() {
+    // Use a 17 KiB capsule payload (> default 16 KiB max_frame_payload_size) so send_capsule_dyn enters the large-capsule tx_wire_buf branch.
+    let mut p = DriverPair::wt(4);
+    let big_payload = vec![0xABu8; 17 * 1024];
+    let big_capsule = Capsule::Unknown { capsule_type: 0x33, value: &big_payload };
+    p.ct.panic_on_bidi = true;
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = p.c.send_capsule(&mut p.ct, 0, &big_capsule, false);
+    }));
+    assert!(panicked.is_err());
+
+    // After unwind, RestoreGuard restored tx_wire_buf; subsequent large capsule sends succeed cleanly and decode intact.
+    p.ct.panic_on_bidi = false;
+    p.ct.bidi.clear();
+    let sent = p.c.send_capsule(&mut p.ct, 0, &big_capsule, false).unwrap();
+    assert!(sent > big_payload.len());
+    let (cap_wire, _) = bidi_stream(&p.ct.bidi, 0);
+    let mut reader = CapsuleReader::new(32 * 1024);
+    let mut decoded = Vec::new();
+    p.s.process_event(&mut p.st, TransportEvent::BidiStreamData { stream_id: 0, data: &cap_wire, fin: false }, |ev, _| {
+        if let H3Event::Data { data, .. } = ev {
+            reader
+                .feed(data, |c| {
+                    if let Capsule::Unknown { capsule_type, value } = c {
+                        decoded.push((capsule_type, value.to_vec()));
+                    }
+                })
+                .unwrap();
+        }
+    })
+    .unwrap();
+    assert_eq!(decoded, vec![(0x33, big_payload)]);
 }
 
 #[test]
@@ -2400,30 +2357,8 @@ fn wave91e_p2_driver_unwind_safety_restores_buffers_on_callback_panic() {
 
 #[test]
 fn p1_04844f0a_6b47c0c1_event_driven_stalled_streams_no_requeue_storm_or_leak() {
-    struct SelectiveWritableTransport {
-        writable: std::collections::HashSet<u64>,
-        attempts: std::collections::HashMap<u64, usize>,
-    }
-    impl QuicTransport for SelectiveWritableTransport {
-        type Error = ();
-        fn send_uni_stream(&mut self, _: u64, data: &[u8]) -> Result<usize, ()> {
-            Ok(data.len())
-        }
-        fn send_bidi_stream(&mut self, sid: u64, data: &[u8], _fin: bool) -> Result<usize, ()> {
-            *self.attempts.entry(sid).or_insert(0) += 1;
-            if self.writable.contains(&sid) {
-                Ok(data.len())
-            } else {
-                Ok(0)
-            }
-        }
-        fn close_connection(&mut self, _: H3ErrorCode, _: &[u8]) -> Result<(), ()> {
-            Ok(())
-        }
-    }
-
-    let mut drv = H3TransportDriver::new(H3Connection::new_established(H3Config::new().with_max_concurrent_streams(256)));
-    let mut tr = SelectiveWritableTransport { writable: std::collections::HashSet::new(), attempts: std::collections::HashMap::new() };
+    let (mut drv, mut tr) = drv_tr(H3Connection::new_established(H3Config::new().with_max_concurrent_streams(256)));
+    tr.writable_bidi = Some(std::collections::BTreeSet::new());
     // Mark driver as event-driven by calling on_stream_writable once.
     drv.on_stream_writable(0);
     // Queue 64 stalled streams (all blocked on QUIC flow control -> return Ok(0)).
@@ -2433,13 +2368,31 @@ fn p1_04844f0a_6b47c0c1_event_driven_stalled_streams_no_requeue_storm_or_leak() 
     }
     // One initial flush moves all 64 queued streams to stalled; subsequent flush_pending calls with NO newly writable stream must NOT rescan/requeue them!
     assert_eq!(drv.flush_pending(&mut tr).unwrap(), 0);
-    tr.attempts.clear();
+    tr.bidi_send_calls.clear();
     for _ in 0..10 {
         assert_eq!(drv.flush_pending(&mut tr).unwrap(), 0);
     }
-    assert!(tr.attempts.is_empty(), "event-driven flush_pending must not rescan stalled streams: {:?}", tr.attempts);
+    assert!(tr.bidi_send_calls.is_empty(), "event-driven flush_pending must not rescan stalled streams: {:?}", tr.bidi_send_calls);
 
-    // Repeated stall -> writable -> re-stall -> reset cycles must not leak or duplicate entries.
+    // Repeated stall -> writable -> re-stall cycles on the SAME stream (stream 8) must not duplicate entries or touch other stalled streams.
+    for _ in 0..64 {
+        tr.bidi_send_calls.clear();
+        drv.on_stream_writable(8);
+        assert_eq!(drv.flush_pending(&mut tr).unwrap(), 0);
+        assert_eq!(tr.bidi_send_calls.len(), 1);
+        assert_eq!(tr.bidi_send_calls.get(&8).copied(), Some(1));
+    }
+
+    // Remove a mid-set stalled stream (stream 12) so swap_remove moves the tail stalled stream (stream 252), then verify stream 252 still wakes cleanly in O(1).
+    drv.process_event(&mut tr, TransportEvent::BidiStreamStopSending { stream_id: 12, error_code: H3ErrorCode::NoError }, |_, _| {}).unwrap();
+    tr.bidi_send_calls.clear();
+    tr.writable_bidi.as_mut().unwrap().insert(252);
+    drv.on_stream_writable(252);
+    assert!(drv.flush_pending(&mut tr).unwrap() > 0);
+    assert_eq!(tr.bidi_send_calls.len(), 1);
+    assert_eq!(tr.bidi_send_calls.get(&252).copied(), Some(1));
+
+    // Repeated stall -> writable -> re-stall -> reset cycles on new streams must not leak or duplicate entries.
     for cycle in 0..128u64 {
         let sid = 1000 + cycle * 4;
         drv.send_response(&mut tr, sid, &[(b":status", b"200")], Some(b"payload"), true).unwrap();
@@ -2448,12 +2401,12 @@ fn p1_04844f0a_6b47c0c1_event_driven_stalled_streams_no_requeue_storm_or_leak() 
         drv.process_event(&mut tr, TransportEvent::BidiStreamStopSending { stream_id: sid, error_code: H3ErrorCode::NoError }, |_, _| {}).unwrap();
     }
     // Wake one original stalled stream and verify ONLY that stream is written.
-    tr.attempts.clear();
-    tr.writable.insert(16);
+    tr.bidi_send_calls.clear();
+    tr.writable_bidi.as_mut().unwrap().insert(16);
     drv.on_stream_writable(16);
     assert!(drv.flush_pending(&mut tr).unwrap() > 0);
-    assert_eq!(tr.attempts.len(), 1);
-    assert_eq!(tr.attempts.get(&16).copied(), Some(1));
+    assert_eq!(tr.bidi_send_calls.len(), 1);
+    assert_eq!(tr.bidi_send_calls.get(&16).copied(), Some(1));
 }
 
 #[test]

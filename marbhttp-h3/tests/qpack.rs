@@ -1765,7 +1765,7 @@ mod qpack_security {
             // Req 3: omits :method and :scheme, sharing the cached suffix. MUST be rejected!
             let r3: &[(&[u8], &[u8])] = &[(b":authority", b"example.com"), (b":path", b"/c"), (b"x-shared", b"v1")];
             let res = send(&mut server, &mut enc, 8, r3);
-            assert!(res.is_err(), "use_dyn={use_dyn}: request omitting :method/:scheme must be rejected, got {res:?}");
+            assert_eq!(res, Err(H3Error::InvalidPseudoHeader), "use_dyn={use_dyn}: request omitting :method/:scheme must be rejected");
         }
     }
 
@@ -1910,14 +1910,19 @@ mod qpack_security {
                 assert!(validate_h3_request(&qp.sc, &sec_cfg).is_ok());
             }
             // Malformed 18-header requests must be rejected on BOTH cold and cached decode.
-            let bad_cases: [(&str, &str); 4] = [("te", "chunked"), ("connection", "keep-alive"), ("transfer-encoding", "chunked"), (":status", "200")];
-            for (bk, bv) in bad_cases {
+            let bad_cases: [(&str, &str, H3Error); 4] = [
+                ("te", "chunked", H3Error::ForbiddenHeader),
+                ("connection", "keep-alive", H3Error::ForbiddenHeader),
+                ("transfer-encoding", "chunked", H3Error::ForbiddenHeader),
+                (":status", "200", H3Error::InvalidPseudoHeader),
+            ];
+            for (bk, bv, expected_err) in bad_cases {
                 let mut bad = valid_hdrs.clone();
                 bad[17] = (bk.into(), bv.into());
                 let bad_refs: Vec<(&[u8], &[u8])> = bad.iter().map(|(k, v)| (k.as_bytes(), v.as_bytes())).collect();
                 for pass in 0..2 {
                     qp.rt(&bad_refs, use_dyn);
-                    assert!(validate_h3_request(&qp.sc, &sec_cfg).is_err(), "use_dyn={use_dyn} pass={pass} bad=({bk}, {bv}) must be rejected");
+                    assert_eq!(validate_h3_request(&qp.sc, &sec_cfg), Err(expected_err), "use_dyn={use_dyn} pass={pass} bad=({bk}, {bv}) must be rejected");
                 }
             }
         }
@@ -2103,11 +2108,16 @@ mod qpack_security {
 
             // Invalid varying :path values must be rejected even with a warm :path template!
             let mut wire = Vec::new();
-            for bad_path in [b"".as_slice(), b"//evil", b"relative/path", b"/bad\r\ninject"] {
+            for (bad_path, expected_err) in [
+                (b"".as_slice(), H3Error::InvalidPseudoHeader),
+                (b"//evil", H3Error::HeaderSecurity(marbhttp_header_secure::SecureError::MalformedRequestTarget)),
+                (b"relative/path", H3Error::HeaderSecurity(marbhttp_header_secure::SecureError::MalformedRequestTarget)),
+                (b"/bad\r\ninject", H3Error::HeaderSecurity(marbhttp_header_secure::SecureError::MalformedRequestTarget)),
+            ] {
                 wire.clear();
                 let bad_hdrs =
                     [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"shop.example.com"), (b":path", bad_path), (b"accept", b"application/json"), (b"x-client-region", b"us-west-2")];
-                assert!(client.encode_headers(40, &bad_hdrs, &mut wire, None).is_err(), "cap={cap} bad_path={bad_path:?} must fail");
+                assert_eq!(client.encode_headers(40, &bad_hdrs, &mut wire, None), Err(expected_err), "cap={cap} bad_path={bad_path:?} must fail");
             }
 
             // OPTIONS * must still succeed via fallback without breaking the :path template.
@@ -2122,7 +2132,7 @@ mod qpack_security {
             for bad_val in [b" leading-space".as_slice(), b"bad\r\nval", b"bad\x00val"] {
                 wire.clear();
                 let bad_hdrs = [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"shop.example.com"), (b":path", b"/v1/search"), (b"x-request-id", bad_val)];
-                assert!(client.encode_headers(80, &bad_hdrs, &mut wire, None).is_err(), "cap={cap} bad x-request-id={bad_val:?} must fail");
+                assert_eq!(client.encode_headers(80, &bad_hdrs, &mut wire, None), Err(H3Error::InvalidHeaderValue), "cap={cap} bad x-request-id={bad_val:?} must fail");
             }
 
             // 3. Varying etag on server responses.
@@ -2329,7 +2339,7 @@ mod qpack_security {
         // Manually pushed invalid header (control byte in value) must still be rejected.
         let mut bad_sc = QpackScratch::new();
         bad_sc.push(b"x-bad", b"line1\r\nline2");
-        assert!(bad_sc.to_header_map().is_err());
+        assert_eq!(bad_sc.to_header_map(), Err(H3Error::HeaderSecurity(marbhttp_header_secure::SecureError::MalformedHeaderValue)));
     }
 
     #[test]
@@ -2346,7 +2356,7 @@ mod qpack_security {
         // Craft a malformed wire sharing the same prefix as good_wire but ending in an invalid Huffman EOS / truncated string.
         let mut bad_wire = good_wire[..good_wire.len() - 3].to_vec();
         bad_wire.extend_from_slice(&[0xff, 0xff]);
-        assert!(dec.decode_field_section(&bad_wire, &mut sc, 65_536).is_err());
+        assert_eq!(dec.decode_field_section(&bad_wire, &mut sc, 65_536), Err(H3Error::QpackDecompressionFailed));
 
         // Re-decoding the original good_wire MUST NOT return corrupted data from the failed decode!
         dec.decode_field_section(&good_wire, &mut sc, 65_536).unwrap();
@@ -2363,7 +2373,7 @@ mod qpack_security {
         assert!(matches!(ddec.decode_field_section_or_block(0, &dyn_wire, &mut dsc, 65_536).unwrap(), QpackDecodeStatus::Decoded(_)));
         assert!(matches!(ddec.decode_field_section_or_block(4, &dyn_wire, &mut dsc, 65_536).unwrap(), QpackDecodeStatus::Decoded(_)));
         // Oversized field section triggers error mid-decode on dynamic path.
-        assert!(ddec.decode_field_section_or_block(8, &dyn_wire, &mut dsc, 16).is_err());
+        assert_eq!(ddec.decode_field_section_or_block(8, &dyn_wire, &mut dsc, 16), Err(H3Error::FieldSectionTooLarge));
         // Subsequent decode of good dyn_wire must still yield exact headers.
         assert!(matches!(ddec.decode_field_section_or_block(12, &dyn_wire, &mut dsc, 65_536).unwrap(), QpackDecodeStatus::Decoded(_)));
         assert_eq!(dsc.len(), good_hdrs.len());
@@ -2387,7 +2397,7 @@ mod qpack_security {
         marbhttp_header_secure::ByteSink::try_extend_from_slice(&mut sink, &[0x55u8; 16]).unwrap();
         assert_eq!(marbhttp_header_secure::ByteSink::len(&sink), 16);
         let res = enc.encode_header_map_into_sinks(&map, &mut sink, None::<&mut Vec<u8>>);
-        assert!(res.is_err());
+        assert_eq!(res, Err(H3Error::BufferTooSmall));
         // Partial writes must be rolled back to the pre-call length of 16!
         assert_eq!(marbhttp_header_secure::ByteSink::len(&sink), 16);
         assert_eq!(&raw[..16], &[0x55u8; 16]);

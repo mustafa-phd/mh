@@ -639,7 +639,7 @@ fn masque_proxy_status_codec_and_error_mapping() {
     assert_eq!(ext_parsed[0].received_status, Some(503));
     assert_eq!(ext_parsed[0].details.as_deref(), Some("ok"));
 
-    // 5. Reject malformed SFV, empty lists, inner lists, non-Token/non-String items, and wrong parameter types.
+    // 5. Reject malformed SFV, empty lists, inner lists, non-Token/non-String items, invalid Base64, and wrong parameter types.
     for bad in [
         b"".as_slice(),
         b"   ",
@@ -649,6 +649,8 @@ fn masque_proxy_status_codec_and_error_mapping() {
         b"proxy;error=\"dns_error\"",
         b"proxy;next-hop=123",
         b"proxy;next-protocol=\"h3\"",
+        b"proxy;next-protocol=:not*b64!:",
+        b"proxy;next-protocol=:abc:",
         b"proxy;received-status=\"502\"",
         b"proxy;received-status=99",
         b"proxy;received-status=1000",
@@ -661,16 +663,57 @@ fn masque_proxy_status_codec_and_error_mapping() {
     assert_eq!(encode_proxy_status(&[], &mut Vec::new()), Err(H3Error::InvalidHeaderValue));
     assert_eq!(encode_proxy_status_entry(&ProxyStatusEntry::new("p").with_received_status(99), &mut Vec::new()), Err(H3Error::InvalidHeaderValue));
 
-    // 6. Transactional write_atomic behavior on small SliceSink.
+    // 5b. Empty next-protocol, >48B heap Base64 next-protocol, invalid ProxyId::Token, control bytes, and default 502 when error == None.
+    let empty_np = ProxyStatusEntry::new("empty-np").with_next_protocol(b"".as_slice());
+    let mut empty_np_buf = Vec::new();
+    encode_proxy_status_entry(&empty_np, &mut empty_np_buf).unwrap();
+    assert_eq!(empty_np_buf, b"empty-np;next-protocol=::");
+    assert_eq!(parse_proxy_status(&empty_np_buf).unwrap(), alloc::vec![empty_np]);
+
+    let long_proto: Vec<u8> = (0u8..60).collect();
+    let heap_np = ProxyStatusEntry::new("heap-np").with_next_protocol(long_proto.as_slice());
+    let mut heap_np_buf = Vec::new();
+    encode_proxy_status_entry(&heap_np, &mut heap_np_buf).unwrap();
+    assert_eq!(parse_proxy_status(&heap_np_buf).unwrap(), alloc::vec![heap_np]);
+
+    for bad_entry in [
+        ProxyStatusEntry::with_token("bad token"),
+        ProxyStatusEntry::with_token("123bad"),
+        ProxyStatusEntry::with_string("bad\x01id"),
+        ProxyStatusEntry::new("p").with_details("bad\r\ndetails"),
+        ProxyStatusEntry::new("p").with_rcode("bad\x7f"),
+    ] {
+        assert_eq!(encode_proxy_status_entry(&bad_entry, &mut Vec::new()), Err(H3Error::InvalidHeaderValue), "expected InvalidHeaderValue for {bad_entry:?}");
+    }
+
+    let no_err = ProxyStatusEntry::new("edge-no-err").with_details("upstream reset");
+    assert_eq!(no_err.recommended_status_code(), 502);
+    assert_eq!(no_err.recommended_status_bytes(), b"502");
+    let mut no_err_buf = Vec::new();
+    let (default_st, default_len) = encode_masque_error_response(&no_err, &mut no_err_buf).unwrap();
+    assert_eq!((default_st, default_len), (b"502".as_slice(), no_err_buf.len()));
+
+    // 6. Transactional write_atomic behavior on small SliceSink (single-entry and second-entry rollback with sentinel).
     let mut small = [0u8; 8];
     let mut sink = SliceSink::new(&mut small);
     assert_eq!(encode_proxy_status_entry(&dns_entry, &mut sink), Err(H3Error::BufferTooSmall));
     assert!(sink.as_slice().is_empty());
 
+    let mut hop1_only = Vec::new();
+    encode_proxy_status_entry(&ProxyStatusEntry::with_token("first-hop"), &mut hop1_only).unwrap();
+    let mut two_buf = [0u8; 32];
+    let cap = 4 + hop1_only.len() + 4;
+    let mut two_sink = SliceSink::new(&mut two_buf[..cap]);
+    marbhttp_header_secure::ByteSink::try_extend_from_slice(&mut two_sink, b"HDR:").unwrap();
+    assert_eq!(encode_proxy_status(&[ProxyStatusEntry::with_token("first-hop"), ProxyStatusEntry::with_token("second-hop-overflow").with_error(ProxyErrorType::DnsError)], &mut two_sink), Err(H3Error::BufferTooSmall));
+    assert_eq!(two_sink.as_slice(), b"HDR:");
+
     // 7. End-to-end MASQUE error response over H3Connection for key error types.
     let (mut cli, mut srv) = setup_masque_pair();
     let req_hdrs = connect_udp_request_headers(b"proxy.example", b"/.well-known/masque/udp/192.0.2.1/443/");
-    let _ = feed_req_hdrs(&mut cli, &mut srv, 0, &req_hdrs, false);
+    let udp_tpl = "/.well-known/masque/udp/{target_host}/{target_port}/";
+    let head0 = feed_req_hdrs(&mut cli, &mut srv, 0, &req_hdrs, false);
+    assert!(parse_connect_udp_request(udp_tpl, &head0, srv.header_scratch()).is_ok());
     for (idx, (err_ty, expected_status)) in
         [(ProxyErrorType::DnsError, 502u16), (ProxyErrorType::ConnectionRefused, 502), (ProxyErrorType::ConnectionTimeout, 504), (ProxyErrorType::HttpRequestDenied, 403), (ProxyErrorType::ProxyInternalError, 500)]
             .into_iter()
@@ -678,7 +721,8 @@ fn masque_proxy_status_codec_and_error_mapping() {
     {
         let sid = (idx as u64) * 4;
         if sid > 0 {
-            let _ = feed_req_hdrs(&mut cli, &mut srv, sid, &req_hdrs, false);
+            let head = feed_req_hdrs(&mut cli, &mut srv, sid, &req_hdrs, false);
+            assert!(parse_connect_udp_request(udp_tpl, &head, srv.header_scratch()).is_ok());
         }
         let mut ps = Vec::new();
         let entry = ProxyStatusEntry::new("masque-gw").with_error(err_ty);

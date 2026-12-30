@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use marbhttp_h3::{H3ErrorCode, QuicTransport};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,7 +24,12 @@ pub struct MockTransport {
     pub block_fin: bool,
     pub fin_delivered: bool,
     pub legacy_uni_fallback: bool,
+    pub panic_on_bidi: bool,
     pub bidi_calls: usize,
+    pub bidi_send_calls: BTreeMap<u64, usize>,
+    pub writable_bidi: Option<BTreeSet<u64>>,
+    pub partial_fail_limit: Option<usize>,
+    pub hit_partial_fail: bool,
     pub max_chunk: Option<usize>,
     pub bidi_chunk_limit: Option<usize>,
     pub budget: Option<usize>,
@@ -63,6 +70,21 @@ impl QuicTransport for MockTransport {
         {
             return Err(kind);
         }
+        if let Some(lim) = self.partial_fail_limit {
+            if self.hit_partial_fail {
+                return Err(MockErr::Conn);
+            }
+            self.hit_partial_fail = true;
+            let n = data.len().min(lim);
+            let sf = !self.legacy_uni_fallback && fin && n == data.len();
+            if n > 0 {
+                self.uni.push((id, data[..n].to_vec()));
+            }
+            if n > 0 || sf {
+                self.uni_fin.push((id, data[..n].to_vec(), sf));
+            }
+            return Ok(n);
+        }
         if self.stall_uni || self.stall_uni_id == Some(id) || self.budget == Some(0) {
             return Ok(0);
         }
@@ -88,6 +110,10 @@ impl QuicTransport for MockTransport {
     }
     fn send_bidi_stream(&mut self, id: u64, data: &[u8], fin: bool) -> Result<usize, MockErr> {
         self.bidi_calls += 1;
+        *self.bidi_send_calls.entry(id).or_insert(0) += 1;
+        if self.panic_on_bidi {
+            panic!("simulated transport panic on bidi stream {id}");
+        }
         if self.fail_bidi {
             return Err(MockErr::Conn);
         }
@@ -104,7 +130,22 @@ impl QuicTransport for MockTransport {
         if self.fail_bidi_stream_id == Some(id) {
             return Err(MockErr::Stream);
         }
-        if self.stall_bidi || self.budget == Some(0) {
+        if let Some(lim) = self.partial_fail_limit {
+            if self.hit_partial_fail {
+                return Err(MockErr::Conn);
+            }
+            self.hit_partial_fail = true;
+            let n = data.len().min(lim);
+            let sf = fin && n == data.len();
+            if sf {
+                self.fin_delivered = true;
+            }
+            if n > 0 || sf {
+                self.bidi.push((id, data[..n].to_vec(), sf));
+            }
+            return Ok(n);
+        }
+        if self.stall_bidi || self.budget == Some(0) || self.writable_bidi.as_ref().is_some_and(|w| !w.contains(&id)) {
             return Ok(0);
         }
         let n = self.take_len(data.len(), self.bidi_chunk_limit.or(self.max_chunk));

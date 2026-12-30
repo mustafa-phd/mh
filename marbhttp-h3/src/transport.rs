@@ -3557,13 +3557,17 @@ impl H3TransportDriver {
         } else {
             let mut buf = core::mem::take(&mut self.tx_wire_buf);
             buf.clear();
-            let limit = self.max_total_stream_buf().saturating_sub(self.buffered_stream_bytes());
-            let enc = encode_capsule(capsule, &mut BoundedVecSink::new(&mut buf, limit)).map_err(|e| (if e == H3Error::BufferTooSmall { H3Error::FrameTooLarge } else { e }, false));
-            let res = enc.and_then(|_| self.send_data_common_tracked::<false, DynTransportRef<'_>>(transport, stream_id, &buf, fin));
-            if buf.capacity() >= self.tx_wire_buf.capacity() {
-                self.tx_wire_buf = buf;
-            }
-            res
+            let mut guard = RestoreGuard::new(self, buf, |this, b| {
+                if b.capacity() >= this.tx_wire_buf.capacity() {
+                    this.tx_wire_buf = b;
+                }
+            });
+            let (this, Some(buf)) = guard.parts_mut() else {
+                return Err(H3Error::BufferTooSmall);
+            };
+            let limit = this.max_total_stream_buf().saturating_sub(this.buffered_stream_bytes());
+            let enc = encode_capsule(capsule, &mut BoundedVecSink::new(buf, limit)).map_err(|e| (if e == H3Error::BufferTooSmall { H3Error::FrameTooLarge } else { e }, false));
+            enc.and_then(|_| this.send_data_common_tracked::<false, DynTransportRef<'_>>(transport, stream_id, buf, fin))
         };
         if matches!(res, Ok(_) | Err((_, true))) {
             match *capsule {
