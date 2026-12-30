@@ -1159,7 +1159,7 @@ pub mod validate {
             crate::error::H3Error,
             true,
             false,
-            validate_h3_request_slow,
+            _,
             validate_h3_response,
             validate_h3_trailers,
             |sc: &crate::qpack::QpackScratch| sc.validation_provenance()
