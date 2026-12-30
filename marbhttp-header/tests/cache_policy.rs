@@ -359,4 +359,161 @@ mod owned_policy {
         // New 200 had no Vary, so req_br now matches
         assert!(res_new.policy.matches_request(&req_br));
     }
+
+    #[test]
+    fn revalidation_304_fast_path_and_etag_vary_updates() {
+        let req = CacheRequest::new(b"GET", b"/asset", &[(b"Host", b"cdn.example.com"), (b"Accept-Encoding", b"gzip, br"), (b"Accept-Language", b"en-US")]);
+        let resp = CacheResponse::new(200, &[(b"Date", DATE_T0), (b"ETag", b"\"v1\""), (b"Cache-Control", b"public, max-age=60"), (b"Vary", b"Accept-Encoding, Accept-Language")]);
+        let policy = CachePolicy::new(&req, &resp, T0);
+        assert!(policy.is_storable());
+
+        // 1. 304 with identical ETag and no Vary -> fast path clones existing arena & Vary
+        let t1 = T0 + 600;
+        let resp_304_same = CacheResponse::new(304, &[(b"Date", DATE_PLUS_10M), (b"ETag", b"\"v1\""), (b"Cache-Control", b"public, max-age=180")]);
+        let res_same = policy.revalidated_policy_at(&req, &resp_304_same, t1 - 2, t1);
+        assert!(!res_same.modified);
+        assert!(res_same.policy.is_storable());
+        assert_eq!(res_same.policy.etag(), Some(b"\"v1\"".as_slice()));
+        assert_eq!(res_same.policy.age(t1), 2); // response_delay = 2
+        assert_eq!(res_same.policy.freshness_lifetime(), 180);
+        assert!(res_same.policy.satisfies_without_revalidation(&req, t1 + 100));
+
+        // 2. 304 with weak-matching ETag whose raw bytes changed ("v1" -> W/"v1")
+        let resp_304_weak = CacheResponse::new(304, &[(b"Date", DATE_PLUS_10M), (b"ETag", b"W/\"v1\""), (b"Cache-Control", b"public, max-age=240")]);
+        let res_weak = policy.revalidated_policy(&req, &resp_304_weak, t1);
+        assert!(!res_weak.modified);
+        assert!(res_weak.policy.is_storable());
+        assert_eq!(res_weak.policy.etag(), Some(b"W/\"v1\"".as_slice()));
+        assert_eq!(res_weak.policy.freshness_lifetime(), 240);
+        assert!(res_weak.policy.matches_request(&req));
+
+        // 3. 304 adding an ETag when original had none
+        let resp_no_etag = CacheResponse::new(200, &[(b"Date", DATE_T0), (b"Last-Modified", DATE_MINUS_100S), (b"Cache-Control", b"max-age=60"), (b"Vary", b"Accept-Encoding")]);
+        let p_no_etag = CachePolicy::new(&req, &resp_no_etag, T0);
+        assert_eq!(p_no_etag.etag(), None);
+        let res_added = p_no_etag.revalidated_policy(&req, &resp_304_same, t1);
+        assert!(!res_added.modified);
+        assert_eq!(res_added.policy.etag(), Some(b"\"v1\"".as_slice()));
+        assert!(res_added.policy.matches_request(&req));
+
+        // 4. 304 updating Vary to a new single field and to multiple fields
+        let req_new_vary = CacheRequest::new(b"GET", b"/asset", &[(b"Host", b"cdn.example.com"), (b"Origin", b"https://app.example.com"), (b"Accept-Encoding", b"br")]);
+        let resp_304_vary = CacheResponse::new(304, &[(b"Date", DATE_PLUS_10M), (b"Vary", b"Origin")]);
+        let res_vary = policy.revalidated_policy(&req_new_vary, &resp_304_vary, t1);
+        assert!(!res_vary.modified);
+        assert!(res_vary.policy.is_storable());
+        assert!(!res_vary.policy.vary_any());
+        assert!(res_vary.policy.matches_request(&req_new_vary));
+        assert!(!res_vary.policy.matches_request(&req)); // missing Origin
+
+        let resp_304_multi_vary = CacheResponse::new(304, &[(b"Date", DATE_PLUS_10M), (b"Vary", b"Origin"), (b"Vary", b"Accept-Encoding, Origin")]);
+        let res_mv = policy.revalidated_policy(&req_new_vary, &resp_304_multi_vary, t1);
+        assert!(!res_mv.modified);
+        assert!(res_mv.policy.is_storable());
+        assert!(res_mv.policy.matches_request(&req_new_vary));
+
+        // 5. 304 with Vary: * marks vary_any and never matches
+        let resp_304_star = CacheResponse::new(304, &[(b"Date", DATE_PLUS_10M), (b"Vary", b"*")]);
+        let res_star = policy.revalidated_policy(&req, &resp_304_star, t1);
+        assert!(!res_star.modified);
+        assert!(res_star.policy.vary_any());
+        assert!(!res_star.policy.matches_request(&req));
+    }
+
+    #[test]
+    fn single_pass_request_and_multi_field_vary_matching() {
+        let req = CacheRequest::new(
+            b"GET",
+            b"/v2/search?q=rust",
+            &[(b"Host", b"search.example.com"), (b"Accept-Encoding", b"gzip, br"), (b"Accept-Language", b"en-US"), (b"X-Region", b"us-west"), (b"X-Multi", b"a"), (b"X-Multi", b"b")],
+        );
+        let resp = CacheResponse::new(200, &[(b"Date", DATE_T0), (b"Cache-Control", b"public, max-age=100, stale-if-error=50"), (b"Vary", b"Accept-Encoding, Accept-Language"), (b"Vary", b"X-Region, X-Multi, X-Absent")]);
+        let policy = CachePolicy::new(&req, &resp, T0);
+        assert!(policy.is_storable());
+
+        // Fast normalized slice match + multi-line match + absent Vary field match
+        let hit_req =
+            CacheRequest::new(b"GET", b"/v2/search?q=rust", &[(b"x-multi", b"a, b"), (b"accept-encoding", b"gzip, br"), (b"Host", b"SEARCH.EXAMPLE.COM"), (b"accept-language", b"  en-US "), (b"x-region", b"us-west")]);
+        assert!(policy.matches_request(&hit_req));
+        assert!(policy.satisfies_without_revalidation(&hit_req, T0 + 50));
+        assert!(!policy.satisfies_without_revalidation(&hit_req, T0 + 100));
+        assert!(policy.satisfies_on_error(&hit_req, T0 + 120));
+        assert!(!policy.satisfies_on_error(&hit_req, T0 + 150));
+
+        // Request Cache-Control max-age & Pragma combined with Vary in single pass
+        let hit_with_cc = CacheRequest::new(
+            b"GET",
+            b"/v2/search?q=rust",
+            &[
+                (b"Host", b"search.example.com"),
+                (b"Accept-Encoding", b"gzip,\t  br"),
+                (b"Accept-Language", b"en-US"),
+                (b"X-Region", b"us-west"),
+                (b"X-Multi", b"a"),
+                (b"X-Multi", b"b"),
+                (b"Cache-Control", b"max-age=40, stale-if-error=200"),
+            ],
+        );
+        assert!(policy.satisfies_without_revalidation(&hit_with_cc, T0 + 40));
+        assert!(!policy.satisfies_without_revalidation(&hit_with_cc, T0 + 41));
+        // Request stale-if-error=200 extends error window beyond response's 50
+        assert!(policy.satisfies_on_error(&hit_with_cc, T0 + 250));
+        assert!(!policy.satisfies_on_error(&hit_with_cc, T0 + 300));
+
+        // Present X-Absent fails match even if empty
+        let bad_absent = CacheRequest::new(
+            b"GET",
+            b"/v2/search?q=rust",
+            &[(b"Host", b"search.example.com"), (b"Accept-Encoding", b"gzip, br"), (b"Accept-Language", b"en-US"), (b"X-Region", b"us-west"), (b"X-Multi", b"a, b"), (b"X-Absent", b"")],
+        );
+        assert!(!policy.matches_request(&bad_absent));
+
+        // Non-storable response preserves metadata while failing match
+        let ns_resp = CacheResponse::new(200, &[(b"Date", DATE_T0), (b"Cache-Control", b"no-store"), (b"ETag", b"\"ns\""), (b"Vary", b"*")]);
+        let ns_policy = CachePolicy::new(&req, &ns_resp, T0);
+        assert!(!ns_policy.is_storable());
+        assert!(ns_policy.vary_any());
+        assert_eq!(ns_policy.etag(), None);
+        assert!(!ns_policy.matches_request(&req));
+    }
+}
+
+#[test]
+fn exhaustive_understood_status_matches_canonical_reason() {
+    for status in 0u16..=999 {
+        let expected = (200..=599).contains(&status) && status != 304 && marbhttp_header::StatusCode::from_u16(status).and_then(marbhttp_header::StatusCode::canonical_reason).is_some();
+        assert_eq!(is_understood_status(status), expected, "mismatch for HTTP status code {status}");
+    }
+}
+
+#[test]
+fn precomputed_freshness_and_age_match_standalone_calculators() {
+    let date = parse_http_date(DATE_T0).unwrap();
+    let lm = parse_http_date(DATE_MINUS_1000S).unwrap();
+    let exp = parse_http_date(DATE_PLUS_10M).unwrap();
+
+    // Heuristic freshness with non-zero request/response delay and Age header
+    let req = CacheRequest::new(b"GET", b"/static/logo.png", &[]);
+    let resp = CacheResponse::new(200, &[(b"Date", DATE_T0), (b"Last-Modified", DATE_MINUS_1000S), (b"Age", b"15")]);
+    let opts = CacheOptions::shared().with_heuristic_percent(10).with_heuristic_max_age(500);
+    let req_t = T0 + 2;
+    let resp_t = T0 + 7;
+    let meta = CachePolicyMeta::evaluate(&req, &resp, opts, req_t, resp_t);
+    assert!(meta.is_storable());
+
+    let expected_lifetime = calculate_freshness_lifetime(parse_cache_control(b"").unwrap(), 200, Some(date), ExpiresHeader::Absent, Some(lm), resp_t, &opts);
+    assert_eq!(meta.freshness_lifetime(), expected_lifetime);
+    assert_eq!(meta.freshness_lifetime(), 100);
+
+    for delta in [0u64, 1, 10, 79, 80, 100, 500] {
+        let now = resp_t + delta;
+        assert_eq!(meta.age(now), calculate_age(Some(date), 15, req_t, resp_t, now));
+    }
+
+    // Expires-based freshness
+    let resp_exp = CacheResponse::new(200, &[(b"Date", DATE_T0), (b"Expires", DATE_PLUS_10M)]);
+    let meta_exp = CachePolicyMeta::evaluate(&req, &resp_exp, CacheOptions::shared(), T0, T0);
+    assert_eq!(meta_exp.freshness_lifetime(), calculate_freshness_lifetime(parse_cache_control(b"").unwrap(), 200, Some(date), ExpiresHeader::Valid(exp), None, T0, &CacheOptions::shared()));
+    assert_eq!(meta_exp.freshness_lifetime(), 600);
+    assert_eq!(meta_exp.time_to_live(T0 + 250), 350);
 }
