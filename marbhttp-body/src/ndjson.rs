@@ -576,36 +576,7 @@ pub struct NdjsonReader<R, const BUF: usize = 4096> {
 }
 #[cfg(feature = "std")]
 impl<R, const BUF: usize> NdjsonReader<R, BUF> {
-    #[doc = "Wraps `reader` and `decoder` into a streaming NDJSON / JSON-seq reader."]
-    #[inline(always)]
-    pub const fn new(reader: R, decoder: NdjsonDecoder) -> Self {
-        Self { io: crate::io::BufferedReaderCore::new(reader), decoder, done: false, latched_err: None }
-    }
-    #[doc = "Wraps `reader` and `decoder` seeded with leftover `prefill` bytes."]
-    #[inline]
-    pub fn with_prefill(reader: R, decoder: NdjsonDecoder, prefill: &[u8]) -> Self {
-        Self { io: crate::io::BufferedReaderCore::with_prefill(reader, prefill), decoder, done: false, latched_err: None }
-    }
-    #[doc = "Returns a shared reference to the underlying decoder."]
-    #[inline(always)]
-    pub const fn decoder(&self) -> &NdjsonDecoder {
-        &self.decoder
-    }
-    #[doc = "Returns a mutable reference to the underlying decoder."]
-    #[inline(always)]
-    pub const fn decoder_mut(&mut self) -> &mut NdjsonDecoder {
-        &mut self.decoder
-    }
-    #[doc = "Returns any unconsumed bytes remaining in the internal read buffer."]
-    #[inline(always)]
-    pub fn remaining_buffered(&self) -> &[u8] {
-        self.io.buffered()
-    }
-    #[doc = "Consumes this reader and returns the underlying `R`."]
-    #[inline]
-    pub fn into_inner(self) -> R {
-        self.io.into_inner()
-    }
+    crate::io::impl_stream_reader_accessors!("NDJSON / JSON-seq", NdjsonDecoder, "decoder", { done: false, latched_err: None });
 }
 #[cfg(feature = "std")]
 impl<R: std::io::Read, const BUF: usize> NdjsonReader<R, BUF> {
@@ -710,26 +681,7 @@ pub struct NdjsonWriter<W, E = NdjsonEncoder> {
 }
 #[cfg(feature = "std")]
 impl<W, E> NdjsonWriter<W, E> {
-    #[doc = "Wraps `writer` and `encoder` into a streaming NDJSON / JSON-seq writer."]
-    #[inline(always)]
-    pub const fn new(writer: W, encoder: E) -> Self {
-        Self { io: crate::io::BufferedWriterCore::new(writer), encoder }
-    }
-    #[doc = "Returns a shared reference to the underlying encoder."]
-    #[inline(always)]
-    pub const fn encoder(&self) -> &E {
-        &self.encoder
-    }
-    #[doc = "Returns a mutable reference to the underlying encoder."]
-    #[inline(always)]
-    pub const fn encoder_mut(&mut self) -> &mut E {
-        &mut self.encoder
-    }
-    #[doc = "Consumes this writer and returns the underlying `W`."]
-    #[inline]
-    pub fn into_inner(self) -> W {
-        self.io.into_inner()
-    }
+    crate::io::impl_stream_writer_accessors!("NDJSON / JSON-seq", "encoder");
 }
 #[cfg(feature = "std")]
 impl<W: std::io::Write, E: NdjsonStreamEncoder> NdjsonWriter<W, E> {

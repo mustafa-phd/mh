@@ -966,26 +966,7 @@ pub struct FormWriter<W, E = FormEncoder> {
 }
 #[cfg(feature = "std")]
 impl<W, E> FormWriter<W, E> {
-    #[doc = "Wraps `writer` and `encoder` into a streaming form writer."]
-    #[inline(always)]
-    pub const fn new(writer: W, encoder: E) -> Self {
-        Self { io: crate::io::BufferedWriterCore::new(writer), encoder }
-    }
-    #[doc = "Returns a shared reference to the underlying form encoder."]
-    #[inline(always)]
-    pub const fn encoder(&self) -> &E {
-        &self.encoder
-    }
-    #[doc = "Returns a mutable reference to the underlying form encoder."]
-    #[inline(always)]
-    pub const fn encoder_mut(&mut self) -> &mut E {
-        &mut self.encoder
-    }
-    #[doc = "Consumes this writer and returns the underlying `W`."]
-    #[inline]
-    pub fn into_inner(self) -> W {
-        self.io.into_inner()
-    }
+    crate::io::impl_stream_writer_accessors!("form", "form encoder");
 }
 #[cfg(feature = "std")]
 impl<W: std::io::Write, E: FormStreamEncoder> FormWriter<W, E> {
@@ -1032,36 +1013,7 @@ pub struct FormReader<R, D = FormDecoder, const BUF: usize = 4096> {
 }
 #[cfg(feature = "std")]
 impl<R, D, const BUF: usize> FormReader<R, D, BUF> {
-    #[doc = "Wraps `reader` and `decoder` into a streaming form reader."]
-    #[inline]
-    pub const fn new(reader: R, decoder: D) -> Self {
-        Self { io: crate::io::BufferedReaderCore::new(reader), decoder, finishing: false, done: false }
-    }
-    #[doc = "Wraps `reader` and `decoder` seeded with leftover `prefill` bytes."]
-    #[inline]
-    pub fn with_prefill(reader: R, decoder: D, prefill: &[u8]) -> Self {
-        Self { io: crate::io::BufferedReaderCore::with_prefill(reader, prefill), decoder, finishing: false, done: false }
-    }
-    #[doc = "Returns a shared reference to the underlying form decoder."]
-    #[inline(always)]
-    pub const fn decoder(&self) -> &D {
-        &self.decoder
-    }
-    #[doc = "Returns a mutable reference to the underlying form decoder."]
-    #[inline(always)]
-    pub const fn decoder_mut(&mut self) -> &mut D {
-        &mut self.decoder
-    }
-    #[doc = "Returns any unconsumed bytes remaining in the internal read buffer."]
-    #[inline(always)]
-    pub fn remaining_buffered(&self) -> &[u8] {
-        self.io.buffered()
-    }
-    #[doc = "Consumes this reader and returns the underlying `R`."]
-    #[inline]
-    pub fn into_inner(self) -> R {
-        self.io.into_inner()
-    }
+    crate::io::impl_stream_reader_accessors!("form", D, "form decoder", { finishing: false, done: false });
 }
 #[cfg(feature = "std")]
 impl<R: std::io::Read, D: FormStreamDecoder, const BUF: usize> FormReader<R, D, BUF> {

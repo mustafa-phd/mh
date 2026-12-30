@@ -1121,26 +1121,7 @@ pub struct SseWriter<W, E = SseEncoder> {
 }
 #[cfg(feature = "std")]
 impl<W, E> SseWriter<W, E> {
-    #[doc = "Wraps `writer` and `encoder` into a streaming SSE writer."]
-    #[inline(always)]
-    pub const fn new(writer: W, encoder: E) -> Self {
-        Self { io: crate::io::BufferedWriterCore::new(writer), encoder }
-    }
-    #[doc = "Returns a shared reference to the underlying SSE encoder."]
-    #[inline(always)]
-    pub const fn encoder(&self) -> &E {
-        &self.encoder
-    }
-    #[doc = "Returns a mutable reference to the underlying SSE encoder."]
-    #[inline(always)]
-    pub const fn encoder_mut(&mut self) -> &mut E {
-        &mut self.encoder
-    }
-    #[doc = "Consumes this writer and returns the underlying `W`."]
-    #[inline]
-    pub fn into_inner(self) -> W {
-        self.io.into_inner()
-    }
+    crate::io::impl_stream_writer_accessors!("SSE", "SSE encoder");
 }
 #[cfg(feature = "std")]
 impl<W: std::io::Write, E: SseStreamEncoder> SseWriter<W, E> {
@@ -1205,36 +1186,7 @@ pub struct SseReader<R, D = SseEventDecoder, const BUF: usize = 4096> {
 }
 #[cfg(feature = "std")]
 impl<R, D, const BUF: usize> SseReader<R, D, BUF> {
-    #[doc = "Wraps `reader` and `decoder` into a streaming SSE reader."]
-    #[inline]
-    pub const fn new(reader: R, decoder: D) -> Self {
-        Self { io: crate::io::BufferedReaderCore::new(reader), decoder, done: false }
-    }
-    #[doc = "Wraps `reader` and `decoder` seeded with leftover `prefill` bytes."]
-    #[inline]
-    pub fn with_prefill(reader: R, decoder: D, prefill: &[u8]) -> Self {
-        Self { io: crate::io::BufferedReaderCore::with_prefill(reader, prefill), decoder, done: false }
-    }
-    #[doc = "Returns a shared reference to the underlying SSE decoder."]
-    #[inline(always)]
-    pub const fn decoder(&self) -> &D {
-        &self.decoder
-    }
-    #[doc = "Returns a mutable reference to the underlying SSE decoder."]
-    #[inline(always)]
-    pub const fn decoder_mut(&mut self) -> &mut D {
-        &mut self.decoder
-    }
-    #[doc = "Returns any unconsumed bytes remaining in the internal read buffer."]
-    #[inline(always)]
-    pub fn remaining_buffered(&self) -> &[u8] {
-        self.io.buffered()
-    }
-    #[doc = "Consumes this reader and returns the underlying `R`."]
-    #[inline]
-    pub fn into_inner(self) -> R {
-        self.io.into_inner()
-    }
+    crate::io::impl_stream_reader_accessors!("SSE", D, "SSE decoder", { done: false });
 }
 #[cfg(feature = "std")]
 impl<R, D: SseStreamDecoder, const BUF: usize> SseReader<R, D, BUF> {

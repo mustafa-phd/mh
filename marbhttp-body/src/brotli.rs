@@ -4,8 +4,8 @@ use alloc::vec::Vec;
 use marbhttp_header_secure::bail_if;
 
 use super::{
-    bit_rev_u16, build_canonical_codes, build_huff_lengths, drain_vec_out, hash4, le_u32, match_len_u64, CodecError as CE, CodecProgress, CompressionLevel, LsbBitWriter, RingWindow, StreamCodec,
-    DEFAULT_MAX_BROTLI_WINDOW_BYTES,
+    bit_rev_u16, build_canonical_codes, build_huff_lengths, build_huff_lengths_with_scratch, drain_vec_out, ensure_boxed, CodecError as CE, CodecProgress, CompressionLevel, HashChain4, LsbBitWriter, RingWindow,
+    StreamCodec, DEFAULT_MAX_BROTLI_WINDOW_BYTES,
 };
 
 /// RFC 7932 Appendix A static dictionary (122,784 bytes) stored in pure `.rodata`.
@@ -16,7 +16,7 @@ const DICT_MAX_LEN: usize = 24;
 
 static DICT_SIZE_BITS: [u8; 25] = [0, 0, 0, 0, 10, 10, 11, 11, 10, 10, 10, 10, 10, 9, 9, 8, 7, 7, 8, 7, 7, 6, 6, 5, 5];
 
-static DICT_OFFSETS: [usize; 25] = [0, 0, 0, 0, 0, 4096, 9216, 21504, 35840, 44032, 53248, 63488, 74752, 87040, 93696, 100864, 104704, 106752, 108928, 113536, 115968, 118528, 119872, 121280, 122016];
+static DICT_OFFSETS: [u32; 25] = [0, 0, 0, 0, 0, 4096, 9216, 21504, 35840, 44032, 53248, 63488, 74752, 87040, 93696, 100864, 104704, 106752, 108928, 113536, 115968, 118528, 119872, 121280, 122016];
 
 /// Packed RFC 7932 Appendix B transform descriptor indexing into [`TRANSFORM_BYTES`] (zero pointers).
 #[derive(Clone, Copy)]
@@ -226,17 +226,17 @@ static CTX_LUT2: [u8; 256] = [
     5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 7,
 ];
 
-static INSERT_BASE: [u32; 24] = [0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210, 22594];
+static INSERT_BASE: [u16; 24] = [0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210, 22594];
 static INSERT_EXTRA: [u8; 24] = [0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24];
-static COPY_BASE: [u32; 24] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30, 38, 54, 70, 102, 134, 198, 326, 582, 1094, 2118];
+static COPY_BASE: [u16; 24] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30, 38, 54, 70, 102, 134, 198, 326, 582, 1094, 2118];
 static COPY_EXTRA: [u8; 24] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24];
-static INSERT_RANGE_LUT: [usize; 11] = [0, 0, 0, 0, 8, 8, 0, 16, 8, 16, 16];
-static COPY_RANGE_LUT: [usize; 11] = [0, 8, 0, 8, 0, 8, 16, 0, 16, 8, 16];
+static INSERT_RANGE_LUT: [u8; 11] = [0, 0, 0, 0, 8, 8, 0, 16, 8, 16, 16];
+static COPY_RANGE_LUT: [u8; 11] = [0, 8, 0, 8, 0, 8, 16, 0, 16, 8, 16];
 
-static BLEN_BASE: [u32; 26] = [1, 5, 9, 13, 17, 25, 33, 41, 49, 65, 81, 97, 113, 145, 177, 209, 241, 305, 369, 497, 753, 1265, 2289, 4337, 8433, 16625];
+static BLEN_BASE: [u16; 26] = [1, 5, 9, 13, 17, 25, 33, 41, 49, 65, 81, 97, 113, 145, 177, 209, 241, 305, 369, 497, 753, 1265, 2289, 4337, 8433, 16625];
 static BLEN_EXTRA: [u8; 26] = [2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13, 24];
 
-static CL_CODE_ORDER: [usize; 18] = [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+static CL_CODE_ORDER: [u8; 18] = [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 
 /// Fixed 4-bit LUT for RFC 7932 §3.5 code-length prefix code: `(symbol_len, bits_consumed)`.
 static CL_FIXED_LUT: [(u8, u8); 16] = [
@@ -258,8 +258,8 @@ static CL_FIXED_LUT: [(u8, u8); 16] = [
     (5, 4), // 1111
 ];
 
-static DIST_SHORT_RING_IDX: [usize; 16] = [0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1];
-static DIST_SHORT_DELTA: [i32; 16] = [0, 0, 0, 0, -1, 1, -2, 2, -3, 3, -1, 1, -2, 2, -3, 3];
+static DIST_SHORT_RING_IDX: [u8; 16] = [0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1];
+static DIST_SHORT_DELTA: [i8; 16] = [0, 0, 0, 0, -1, 1, -2, 2, -3, 3, -1, 1, -2, 2, -3, 3];
 
 const MAX_HEADER_BUF: usize = 256 * 1024;
 const BR_FAST_BITS: usize = 9;
@@ -741,7 +741,7 @@ impl PrefixCodeParser {
                         }
                         br.bits >>= nb;
                         br.nbits -= nb;
-                        let cl_sym = CL_CODE_ORDER[*idx];
+                        let cl_sym = usize::from(CL_CODE_ORDER[*idx]);
                         *idx += 1;
                         cl_lens[cl_sym] = v;
                         if v != 0 {
@@ -860,7 +860,7 @@ fn read_block_len(br: &mut BitBuf, tree: &PrefixTree) -> Result<u32, BrReadErr> 
             return Err(BrReadErr::Codec(CE::InvalidData));
         }
         let extra = br.read_bits(BLEN_EXTRA[code])?;
-        Ok(BLEN_BASE[code] + extra)
+        Ok(u32::from(BLEN_BASE[code]) + extra)
     })();
     if res.is_err() {
         br.restore(saved);
@@ -1429,13 +1429,13 @@ impl BrotliDecInner {
             if group >= 11 {
                 return Err(BrReadErr::Codec(CE::InvalidData));
             }
-            let ins_code = INSERT_RANGE_LUT[group] + ((iac >> 3) & 7);
-            let copy_code = COPY_RANGE_LUT[group] + (iac & 7);
+            let ins_code = usize::from(INSERT_RANGE_LUT[group]) + ((iac >> 3) & 7);
+            let copy_code = usize::from(COPY_RANGE_LUT[group]) + (iac & 7);
             let ins_extra = self.br.read_bits(INSERT_EXTRA[ins_code])?;
             let copy_extra = self.br.read_bits(COPY_EXTRA[copy_code])?;
             self.blk_i.rem_len -= 1;
-            self.insert_rem = (INSERT_BASE[ins_code] + ins_extra) as usize;
-            self.copy_len = (COPY_BASE[copy_code] + copy_extra) as usize;
+            self.insert_rem = (u32::from(INSERT_BASE[ins_code]) + ins_extra) as usize;
+            self.copy_len = (u32::from(COPY_BASE[copy_code]) + copy_extra) as usize;
             self.use_dist0 = group < 2;
             Ok(())
         })();
@@ -1460,7 +1460,7 @@ impl BrotliDecInner {
             let tree_idx = usize::from(self.cmap_d[self.blk_d.cur_type * 4 + dctx]);
             let dcode = usize::from(self.trees_d[tree_idx].decode(&mut self.br)?);
             let (dist, push) = if dcode < 16 {
-                let r_idx = (self.dist_idx.wrapping_sub(DIST_SHORT_RING_IDX[dcode])) & 3;
+                let r_idx = (self.dist_idx.wrapping_sub(usize::from(DIST_SHORT_RING_IDX[dcode]))) & 3;
                 let base = self.dist_ring[r_idx] as i64;
                 let d = base + i64::from(DIST_SHORT_DELTA[dcode]);
                 if d <= 0 {
@@ -1580,17 +1580,6 @@ impl BrotliDecoder {
     pub const fn max_window_bytes(&self) -> usize {
         self.max_window_bytes
     }
-
-    #[cold]
-    #[inline(never)]
-    fn alloc_inner() -> Box<BrotliDecInner> {
-        Box::new(BrotliDecInner::new())
-    }
-
-    #[inline(always)]
-    fn ensure_inner(&mut self) -> &mut BrotliDecInner {
-        self.inner.get_or_insert_with(Self::alloc_inner)
-    }
 }
 
 impl StreamCodec for BrotliDecoder {
@@ -1604,7 +1593,7 @@ impl StreamCodec for BrotliDecoder {
 
         let max_window_bytes = self.max_window_bytes;
         let mut state = self.state;
-        let inner = self.ensure_inner();
+        let inner = ensure_boxed(&mut self.inner, BrotliDecInner::new);
         let (mut in_pos, mut out_pos) = (0usize, 0usize);
 
         let res: Result<bool, CE> = (|| loop {
@@ -1859,7 +1848,7 @@ impl StreamCodec for BrotliDecoder {
                             let word_idx = word_id & (nwords - 1);
                             let transform_id = word_id >> nbits;
                             bail_if!(transform_id >= TRANSFORMS.len(), CE::InvalidData);
-                            let off = DICT_OFFSETS[clen] + word_idx * clen;
+                            let off = DICT_OFFSETS[clen] as usize + word_idx * clen;
                             let word = &DICT_DATA[off..off + clen];
                             let mut tmp = [0u8; 64];
                             let tlen = apply_dict_transform(word, transform_id, &mut tmp)?;
@@ -1961,14 +1950,7 @@ impl StreamCodec for BrotliDecoder {
 const BR_ENC_WIN_SIZE: usize = 65_536 - 16; // WBITS = 16 -> window_size = 65520
 const BR_ENC_BLOCK_MAX: usize = 65_536;
 const BR_ENC_HASH_BITS: usize = 14;
-const BR_ENC_HASH_SIZE: usize = 1 << BR_ENC_HASH_BITS;
-const BR_ENC_HASH_SHIFT: u32 = 32 - (BR_ENC_HASH_BITS as u32);
-const BR_ENC_NO_POS: u32 = 0;
-
-#[inline(always)]
-fn br_hash4(buf: &[u8], pos: usize) -> usize {
-    hash4(buf, pos, BR_ENC_HASH_SHIFT)
-}
+type BrHashChain = HashChain4<BR_ENC_HASH_BITS, BR_ENC_BLOCK_MAX, BR_ENC_WIN_SIZE, 16_384>;
 
 fn write_cl_fixed(bw: &mut LsbBitWriter<'_>, len: u8) {
     match len {
@@ -1981,7 +1963,7 @@ fn write_cl_fixed(bw: &mut LsbBitWriter<'_>, len: u8) {
     }
 }
 
-fn write_prefix_code(bw: &mut LsbBitWriter<'_>, lens: &[u8], alphabet_size: usize) {
+fn write_prefix_code(bw: &mut LsbBitWriter<'_>, lens: &[u8], alphabet_size: usize, tokens: &mut [(u8, u8, u8); 704]) {
     let mut non_zero = [0usize; 4];
     let mut nz_count = 0usize;
     for (sym, &l) in lens[..alphabet_size].iter().enumerate() {
@@ -2024,7 +2006,6 @@ fn write_prefix_code(bw: &mut LsbBitWriter<'_>, lens: &[u8], alphabet_size: usiz
     // Simple RLE encoding of code lengths using symbols 0..=15 and 17 (zeros).
     // RFC 7932 §3.5: consecutive symbol 17 tokens accumulate into a larger repeat count,
     // so emit a literal 0 after each 17 token before starting another 17 run.
-    let mut tokens = [(0u8, 0u8, 0u8); 704];
     let mut n_tokens = 0usize;
     let mut i = 0usize;
     let mut prev_was_17 = false;
@@ -2065,7 +2046,7 @@ fn write_prefix_code(bw: &mut LsbBitWriter<'_>, lens: &[u8], alphabet_size: usiz
     }
     let mut space = 32i32;
     for &cl_sym in &CL_CODE_ORDER {
-        let l = cl_lens[cl_sym];
+        let l = cl_lens[usize::from(cl_sym)];
         write_cl_fixed(bw, l);
         if l > 0 {
             space -= 32 >> l;
@@ -2163,30 +2144,68 @@ fn combine_iac(ins_code: usize, copy_code: usize) -> u16 {
 }
 
 #[inline]
-fn encode_br_distance(dist: usize) -> (u16, u32, u8) {
-    // NPOSTFIX = 0, NDIRECT = 0: dcode >= 16
+fn encode_br_distance(dist: usize) -> (u8, u16, u8) {
+    // NPOSTFIX = 0, NDIRECT = 0: dcode >= 16 (max 45 for dist <= 65_520)
     // offset = ((2 + (hcode & 1)) << ndistbits) - 4, dist = offset + extra + 1
     let d = dist + 3;
     let nb = (usize::BITS - 1 - d.leading_zeros()) as usize - 1;
     let half = (d >> nb) & 1;
     let dcode = 16 + ((nb - 1) << 1) + half;
     let base = ((2 + half) << nb) - 3;
-    let extra = (dist - base) as u32;
-    (dcode as u16, extra, nb as u8)
+    let extra = (dist - base) as u16;
+    (dcode as u8, extra, nb as u8)
 }
 
 #[derive(Clone, Copy, Debug)]
 struct BrCmd {
-    iac: u16,
+    lit_start: u32,
     ins_len: u32,
-    ins_ex: u32,
+    iac: u16,
+    ins_ex: u16,
+    copy_ex: u16,
+    dist_ex: u16,
+    /// Distance code (`>= 16` when copy is present, `0` for trailing literal-only command).
+    dcode: u8,
     ins_nb: u8,
-    copy_ex: u32,
     copy_nb: u8,
-    dcode: u16,
-    dist_ex: u32,
     dist_nb: u8,
-    has_copy: bool,
+}
+
+const _: () = assert!(core::mem::size_of::<BrCmd>() == 20);
+
+#[derive(Clone, Debug)]
+struct BrotliHuffScratch {
+    lit_freqs: [u32; 256],
+    iac_freqs: [u32; 704],
+    dist_freqs: [u32; 64],
+    lit_lens: [u8; 256],
+    iac_lens: [u8; 704],
+    dist_lens: [u8; 64],
+    lit_codes: [u16; 256],
+    iac_codes: [u16; 704],
+    dist_codes: [u16; 64],
+    huff_a: [u32; 704],
+    huff_syms: [u16; 704],
+    rle_tokens: [(u8, u8, u8); 704],
+}
+
+impl BrotliHuffScratch {
+    fn new() -> Self {
+        Self {
+            lit_freqs: [0; 256],
+            iac_freqs: [0; 704],
+            dist_freqs: [0; 64],
+            lit_lens: [0; 256],
+            iac_lens: [0; 704],
+            dist_lens: [0; 64],
+            lit_codes: [0; 256],
+            iac_codes: [0; 704],
+            dist_codes: [0; 64],
+            huff_a: [0; 704],
+            huff_syms: [0; 704],
+            rle_tokens: [(0, 0, 0); 704],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2206,11 +2225,10 @@ struct BrotliEncInner {
     bit_buf: u64,
     bit_len: u8,
     header_emitted: bool,
-    head: Vec<u32>,
-    prev: Vec<u16>,
-    literals: Vec<u8>,
+    hc: BrHashChain,
     cmds: Vec<BrCmd>,
     comp_tmp: Vec<u8>,
+    huff_scratch: Option<Box<BrotliHuffScratch>>,
 }
 
 impl BrotliEncInner {
@@ -2224,11 +2242,10 @@ impl BrotliEncInner {
             bit_buf: 0,
             bit_len: 0,
             header_emitted: false,
-            head: Vec::new(),
-            prev: Vec::new(),
-            literals: Vec::new(),
+            hc: BrHashChain::new(),
             cmds: Vec::new(),
             comp_tmp: Vec::new(),
+            huff_scratch: None,
         }
     }
 
@@ -2241,21 +2258,9 @@ impl BrotliEncInner {
         self.bit_buf = 0;
         self.bit_len = 0;
         self.header_emitted = false;
-        if !self.head.is_empty() {
-            self.head.fill(BR_ENC_NO_POS);
-        }
-        self.literals.clear();
+        self.hc.reset();
         self.cmds.clear();
         self.comp_tmp.clear();
-    }
-
-    fn ensure_hash_tables(&mut self, use_prev: bool) {
-        if self.head.is_empty() {
-            self.head.resize(BR_ENC_HASH_SIZE, BR_ENC_NO_POS);
-        }
-        if use_prev && self.prev.is_empty() {
-            self.prev.resize(BR_ENC_BLOCK_MAX, 0);
-        }
     }
 
     #[inline(always)]
@@ -2327,93 +2332,43 @@ impl BrotliEncInner {
             return false;
         }
         let use_prev = max_chain > 1;
-        self.ensure_hash_tables(use_prev);
-        self.literals.clear();
+        self.hc.ensure_tables(use_prev);
         self.cmds.clear();
+
+        let scratch = ensure_boxed(&mut self.huff_scratch, BrotliHuffScratch::new);
+        scratch.lit_freqs.fill(0);
+        scratch.iac_freqs.fill(0);
+        scratch.dist_freqs.fill(0);
 
         let win = &self.window;
         let win_base = self.win_base;
-        let mask = BR_ENC_BLOCK_MAX - 1;
         let mut pos = start;
         let mut anchor = start;
         let mut misses = 0usize;
         let mut matched_bytes = 0usize;
 
-        let mut lit_freqs = [0u32; 256];
-        let mut iac_freqs = [0u32; 704];
-        let mut dist_freqs = [0u32; 64];
-
         while pos + 4 <= end {
-            let gpos = win_base + (pos as u32);
-            let h = br_hash4(win, pos);
-            let mut cand = self.head[h];
-            self.head[h] = gpos;
-            if use_prev {
-                let delta = if cand >= win_base && cand < gpos && gpos - cand <= u32::from(u16::MAX) { (gpos - cand) as u16 } else { 0 };
-                self.prev[pos & mask] = delta;
-            }
-
-            let mut best_len = 0usize;
-            let mut best_dist = 0usize;
-            let mut probes = 0usize;
-            let min_cand = gpos.saturating_sub(BR_ENC_WIN_SIZE as u32).max(win_base);
-            while cand >= min_cand && cand < gpos && probes < max_chain {
-                let c = (cand - win_base) as usize;
-                if le_u32(win, c) == le_u32(win, pos) {
-                    let max_m = (end - pos).min(16_384);
-                    let mlen = match_len_u64(win, c, pos, 4, max_m);
-                    if mlen > best_len {
-                        best_len = mlen;
-                        best_dist = pos - c;
-                        if best_len >= 64 {
-                            break;
-                        }
-                    }
-                }
-                probes += 1;
-                if !use_prev || probes >= max_chain {
-                    break;
-                }
-                let d = self.prev[c & mask];
-                if d == 0 {
-                    break;
-                }
-                cand = cand.saturating_sub(u32::from(d));
-            }
+            let cand = self.hc.insert(win, pos, win_base, use_prev);
+            let (best_len, best_dist) = self.hc.probe(win, pos, win_base, cand, max_chain, (0, 0));
 
             if best_len >= 4 {
                 misses = 0;
                 matched_bytes += best_len;
                 let ins_len = pos - anchor;
                 if ins_len > 0 {
-                    let lit_slice = &win[anchor..pos];
-                    self.literals.extend_from_slice(lit_slice);
-                    for &b in lit_slice {
-                        lit_freqs[usize::from(b)] += 1;
+                    for &b in &win[anchor..pos] {
+                        scratch.lit_freqs[usize::from(b)] += 1;
                     }
                 }
                 let (ins_c, ins_ex, ins_nb) = find_insert_code(ins_len);
                 let (copy_c, copy_ex, copy_nb) = find_copy_code(best_len);
                 let iac = combine_iac(ins_c, copy_c);
                 let (dcode, dist_ex, dist_nb) = encode_br_distance(best_dist);
-                iac_freqs[usize::from(iac)] += 1;
-                dist_freqs[usize::from(dcode)] += 1;
-                self.cmds.push(BrCmd { iac, ins_len: ins_len as u32, ins_ex, ins_nb, copy_ex, copy_nb, dcode, dist_ex, dist_nb, has_copy: true });
+                scratch.iac_freqs[usize::from(iac)] += 1;
+                scratch.dist_freqs[usize::from(dcode)] += 1;
+                self.cmds.push(BrCmd { lit_start: anchor as u32, ins_len: ins_len as u32, iac, ins_ex: ins_ex as u16, copy_ex: copy_ex as u16, dist_ex, dcode, ins_nb, copy_nb, dist_nb });
 
-                let insert_end = (pos + best_len).min(end.saturating_sub(3));
-                let mut ip = pos + 1;
-                let max_ins = pos + 3;
-                while ip < insert_end && ip <= max_ins {
-                    let igpos = win_base + (ip as u32);
-                    let ih = br_hash4(win, ip);
-                    let prev_h = self.head[ih];
-                    self.head[ih] = igpos;
-                    if use_prev {
-                        let delta = if prev_h >= win_base && prev_h < igpos && igpos - prev_h <= u32::from(u16::MAX) { (igpos - prev_h) as u16 } else { 0 };
-                        self.prev[ip & mask] = delta;
-                    }
-                    ip += 1;
-                }
+                self.hc.insert_intermediate(win, pos, best_len, win_base, use_prev);
                 pos += best_len;
                 anchor = pos;
             } else {
@@ -2432,33 +2387,25 @@ impl BrotliEncInner {
 
         if anchor < end {
             let ins_len = end - anchor;
-            let lit_slice = &win[anchor..end];
-            self.literals.extend_from_slice(lit_slice);
-            for &b in lit_slice {
-                lit_freqs[usize::from(b)] += 1;
+            for &b in &win[anchor..end] {
+                scratch.lit_freqs[usize::from(b)] += 1;
             }
             let (ins_c, ins_ex, ins_nb) = find_insert_code(ins_len);
             let iac = combine_iac(ins_c, 0);
-            iac_freqs[usize::from(iac)] += 1;
-            self.cmds.push(BrCmd { iac, ins_len: ins_len as u32, ins_ex, ins_nb, copy_ex: 0, copy_nb: 0, dcode: 0, dist_ex: 0, dist_nb: 0, has_copy: false });
+            scratch.iac_freqs[usize::from(iac)] += 1;
+            self.cmds.push(BrCmd { lit_start: anchor as u32, ins_len: ins_len as u32, iac, ins_ex: ins_ex as u16, copy_ex: 0, dist_ex: 0, dcode: 0, ins_nb, copy_nb: 0, dist_nb: 0 });
         }
 
-        let mut lit_lens = [0u8; 256];
-        let mut iac_lens = [0u8; 704];
-        let mut dist_lens = [0u8; 64];
-        build_huff_lengths::<256>(&lit_freqs, 15, &mut lit_lens);
-        build_huff_lengths::<704>(&iac_freqs, 15, &mut iac_lens);
-        build_huff_lengths::<64>(&dist_freqs, 15, &mut dist_lens);
-        let mut lit_codes = [0u16; 256];
-        let mut iac_codes = [0u16; 704];
-        let mut dist_codes = [0u16; 64];
-        build_canonical_codes(&lit_lens, &mut lit_codes);
-        build_canonical_codes(&iac_lens, &mut iac_codes);
-        build_canonical_codes(&dist_lens, &mut dist_codes);
+        build_huff_lengths_with_scratch(&scratch.lit_freqs, 15, &mut scratch.lit_lens, &mut scratch.huff_a, &mut scratch.huff_syms);
+        build_huff_lengths_with_scratch(&scratch.iac_freqs, 15, &mut scratch.iac_lens, &mut scratch.huff_a, &mut scratch.huff_syms);
+        build_huff_lengths_with_scratch(&scratch.dist_freqs, 15, &mut scratch.dist_lens, &mut scratch.huff_a, &mut scratch.huff_syms);
+        build_canonical_codes(&scratch.lit_lens, &mut scratch.lit_codes);
+        build_canonical_codes(&scratch.iac_lens, &mut scratch.iac_codes);
+        build_canonical_codes(&scratch.dist_lens, &mut scratch.dist_codes);
 
-        let lit_nz = lit_lens.iter().filter(|&&l| l > 0).count();
-        let iac_nz = iac_lens.iter().filter(|&&l| l > 0).count();
-        let dist_nz = dist_lens.iter().filter(|&&l| l > 0).count();
+        let lit_nz = scratch.lit_lens.iter().filter(|&&l| l > 0).count();
+        let iac_nz = scratch.iac_lens.iter().filter(|&&l| l > 0).count();
+        let dist_nz = scratch.dist_lens.iter().filter(|&&l| l > 0).count();
 
         // Encode into reusable temporary buffer to check if it actually shrinks raw_len
         self.comp_tmp.clear();
@@ -2492,32 +2439,31 @@ impl BrotliEncInner {
         // NTREESL = 1 (1 bit), NTREESD = 1 (1 bit)
         bw.put_bits(0, 2);
 
-        write_prefix_code(&mut bw, &lit_lens, 256);
-        write_prefix_code(&mut bw, &iac_lens, 704);
-        write_prefix_code(&mut bw, &dist_lens, 64);
+        write_prefix_code(&mut bw, &scratch.lit_lens, 256, &mut scratch.rle_tokens);
+        write_prefix_code(&mut bw, &scratch.iac_lens, 704, &mut scratch.rle_tokens);
+        write_prefix_code(&mut bw, &scratch.dist_lens, 64, &mut scratch.rle_tokens);
 
-        let mut lit_idx = 0usize;
         for cmd in &self.cmds {
             if iac_nz > 1 {
                 let s = usize::from(cmd.iac);
-                bw.put_bits(u32::from(iac_codes[s]), iac_lens[s]);
+                bw.put_bits(u32::from(scratch.iac_codes[s]), scratch.iac_lens[s]);
             }
-            bw.put_bits(cmd.ins_ex, cmd.ins_nb);
-            bw.put_bits(cmd.copy_ex, cmd.copy_nb);
-            let ins_end = lit_idx + cmd.ins_len as usize;
-            if lit_nz > 1 {
-                for &b in &self.literals[lit_idx..ins_end] {
+            bw.put_bits(u32::from(cmd.ins_ex), cmd.ins_nb);
+            bw.put_bits(u32::from(cmd.copy_ex), cmd.copy_nb);
+            if lit_nz > 1 && cmd.ins_len > 0 {
+                let lit_start = cmd.lit_start as usize;
+                let lit_end = lit_start + cmd.ins_len as usize;
+                for &b in &win[lit_start..lit_end] {
                     let s = usize::from(b);
-                    bw.put_bits(u32::from(lit_codes[s]), lit_lens[s]);
+                    bw.put_bits(u32::from(scratch.lit_codes[s]), scratch.lit_lens[s]);
                 }
             }
-            lit_idx = ins_end;
-            if cmd.has_copy {
+            if cmd.dcode != 0 {
                 if dist_nz > 1 {
                     let s = usize::from(cmd.dcode);
-                    bw.put_bits(u32::from(dist_codes[s]), dist_lens[s]);
+                    bw.put_bits(u32::from(scratch.dist_codes[s]), scratch.dist_lens[s]);
                 }
-                bw.put_bits(cmd.dist_ex, cmd.dist_nb);
+                bw.put_bits(u32::from(cmd.dist_ex), cmd.dist_nb);
             }
         }
         if is_last {
@@ -2542,13 +2488,9 @@ impl BrotliEncInner {
             }
             return;
         }
-        let max_chain = match level {
-            CompressionLevel::None => 0,
-            CompressionLevel::Fast => 1,
-            CompressionLevel::Default => 4,
-        };
+        let max_chain = level.max_chain();
         if max_chain > 0 && self.try_emit_compressed_meta(max_chain, is_last) {
-            self.slide_window();
+            self.hc.slide_window(&mut self.window, &mut self.block_start, &mut self.win_base);
             return;
         }
         // Fallback: uncompressed meta-block
@@ -2556,30 +2498,7 @@ impl BrotliEncInner {
         if is_last {
             self.emit_empty_last_meta();
         }
-        self.slide_window();
-    }
-
-    fn slide_window(&mut self) {
-        let len = self.window.len();
-        if len > BR_ENC_BLOCK_MAX {
-            let drop_len = len - BR_ENC_BLOCK_MAX;
-            self.window.copy_within(drop_len..len, 0);
-            self.window.truncate(BR_ENC_BLOCK_MAX);
-            self.block_start = self.window.len();
-            match self.win_base.checked_add(drop_len as u32) {
-                Some(nb) if nb < u32::MAX - (BR_ENC_BLOCK_MAX as u32 * 2) => {
-                    self.win_base = nb;
-                }
-                _ => {
-                    self.win_base = 1;
-                    if !self.head.is_empty() {
-                        self.head.fill(BR_ENC_NO_POS);
-                    }
-                }
-            }
-        } else {
-            self.block_start = len;
-        }
+        self.hc.slide_window(&mut self.window, &mut self.block_start, &mut self.win_base);
     }
 
     #[inline]
@@ -2638,17 +2557,6 @@ impl BrotliEncoder {
     pub const fn level(&self) -> CompressionLevel {
         self.level
     }
-
-    #[cold]
-    #[inline(never)]
-    fn alloc_inner() -> Box<BrotliEncInner> {
-        Box::new(BrotliEncInner::new())
-    }
-
-    #[inline(always)]
-    fn ensure_inner(&mut self) -> &mut BrotliEncInner {
-        self.inner.get_or_insert_with(Self::alloc_inner)
-    }
 }
 
 impl StreamCodec for BrotliEncoder {
@@ -2658,7 +2566,7 @@ impl StreamCodec for BrotliEncoder {
         }
         let level = self.level;
         let mut state = self.state;
-        let inner = self.ensure_inner();
+        let inner = ensure_boxed(&mut self.inner, BrotliEncInner::new);
         let (mut in_pos, mut out_pos) = (0usize, 0usize);
 
         loop {
@@ -2702,7 +2610,7 @@ impl StreamCodec for BrotliEncoder {
         }
         let level = self.level;
         let state = self.state;
-        let inner = self.ensure_inner();
+        let inner = ensure_boxed(&mut self.inner, BrotliEncInner::new);
         let mut out_pos = 0usize;
         if matches!(state, BrEncState::Streaming) {
             if inner.window.len() > inner.block_start {

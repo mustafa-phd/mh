@@ -185,6 +185,69 @@ impl<W: Write> BufferedWriterCore<W> {
         self.writer.flush().map_err(E::from)
     }
 }
+macro_rules! impl_stream_writer_accessors {
+    ($name:literal, $enc_doc:literal) => {
+        #[doc = concat!("Wraps `writer` and `encoder` into a streaming ", $name, " writer.")]
+        #[inline(always)]
+        pub const fn new(writer: W, encoder: E) -> Self {
+            Self { io: crate::io::BufferedWriterCore::new(writer), encoder }
+        }
+        #[doc = concat!("Returns a shared reference to the underlying ", $enc_doc, ".")]
+        #[inline(always)]
+        pub const fn encoder(&self) -> &E {
+            &self.encoder
+        }
+        #[doc = concat!("Returns a mutable reference to the underlying ", $enc_doc, ".")]
+        #[inline(always)]
+        pub const fn encoder_mut(&mut self) -> &mut E {
+            &mut self.encoder
+        }
+        #[doc = "Consumes this writer and returns the underlying `W`."]
+        #[inline]
+        pub fn into_inner(self) -> W {
+            self.io.into_inner()
+        }
+    };
+}
+pub(crate) use impl_stream_writer_accessors;
+macro_rules! impl_stream_reader_accessors {
+    ($dec_ty:ty, $dec_doc:literal) => {
+        #[doc = concat!("Returns a shared reference to the underlying ", $dec_doc, ".")]
+        #[inline(always)]
+        pub const fn decoder(&self) -> &$dec_ty {
+            &self.decoder
+        }
+        #[doc = concat!("Returns a mutable reference to the underlying ", $dec_doc, ".")]
+        #[inline(always)]
+        pub const fn decoder_mut(&mut self) -> &mut $dec_ty {
+            &mut self.decoder
+        }
+        #[doc = "Returns any unconsumed bytes remaining in the internal read buffer."]
+        #[inline(always)]
+        pub fn remaining_buffered(&self) -> &[u8] {
+            self.io.buffered()
+        }
+        #[doc = "Consumes this reader and returns the underlying `R`."]
+        #[inline]
+        pub fn into_inner(self) -> R {
+            self.io.into_inner()
+        }
+    };
+    ($name:literal, $dec_ty:ty, $dec_doc:literal, { $($field:ident : $init:expr),* $(,)? }) => {
+        #[doc = concat!("Wraps `reader` and `decoder` into a streaming ", $name, " reader.")]
+        #[inline]
+        pub const fn new(reader: R, decoder: $dec_ty) -> Self {
+            Self { io: crate::io::BufferedReaderCore::new(reader), decoder, $($field: $init),* }
+        }
+        #[doc = "Wraps `reader` and `decoder` seeded with leftover `prefill` bytes."]
+        #[inline]
+        pub fn with_prefill(reader: R, decoder: $dec_ty, prefill: &[u8]) -> Self {
+            Self { io: crate::io::BufferedReaderCore::with_prefill(reader, prefill), decoder, $($field: $init),* }
+        }
+        crate::io::impl_stream_reader_accessors!($dec_ty, $dec_doc);
+    };
+}
+pub(crate) use impl_stream_reader_accessors;
 pub(crate) struct VecFlushSink<'a, W> {
     inner: &'a mut W,
     buf: &'a mut std::vec::Vec<u8>,

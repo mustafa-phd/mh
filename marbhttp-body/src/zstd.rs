@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 
 use marbhttp_header_secure::bail_if;
 
-use super::{drain_vec_out, fill_fixed, hash4, le_u32, le_u64, match_len_u64, CodecError as CE, CodecProgress, LsbBitWriter, RingWindow, StreamCodec, DEFAULT_MAX_ZSTD_WINDOW_BYTES};
+use super::{drain_vec_out, ensure_boxed, fill_fixed, le_u32, le_u64, match_len_u64, CodecError as CE, CodecProgress, HashChain4, LsbBitWriter, RingWindow, StreamCodec, DEFAULT_MAX_ZSTD_WINDOW_BYTES};
 
 const ZSTD_MAGIC: u32 = 0xFD2F_B528;
 const SKIPPABLE_MAGIC_MASK: u32 = 0xFFFF_FFF0;
@@ -1561,17 +1561,6 @@ impl ZstdDecoder {
         self.max_window_bytes
     }
 
-    #[cold]
-    #[inline(never)]
-    fn alloc_inner() -> Box<ZstdInner> {
-        Box::new(ZstdInner::new())
-    }
-
-    #[inline(always)]
-    fn ensure_inner(&mut self) -> &mut ZstdInner {
-        self.inner.get_or_insert_with(Self::alloc_inner)
-    }
-
     #[inline]
     fn finish_block(state: &mut ZstdState, inner: &mut ZstdInner) -> Result<(), CE> {
         if inner.last_block {
@@ -1662,7 +1651,7 @@ impl StreamCodec for ZstdDecoder {
         let max_window_bytes = self.max_window_bytes;
         let mut state = self.state;
         let mut skip_rem = self.skip_rem;
-        let inner = self.ensure_inner();
+        let inner = ensure_boxed(&mut self.inner, ZstdInner::new);
         let (mut in_pos, mut out_pos) = (0usize, 0usize);
 
         let res: Result<bool, CE> = (|| loop {
@@ -1892,10 +1881,8 @@ impl StreamCodec for ZstdDecoder {
 
 const ENC_WINDOW_SIZE: usize = MAX_BLOCK_SIZE;
 const ENC_HASH_BITS: usize = 14;
-const ENC_HASH_SIZE: usize = 1 << ENC_HASH_BITS;
-const ENC_HASH_SHIFT: u32 = 32 - (ENC_HASH_BITS as u32);
 const ENC_WINDOW_DESCRIPTOR: u8 = 7 << 3; // 1 << (10 + 7) = 128 KiB
-const ENC_NO_POS: u32 = 0;
+type ZstdHashChain = HashChain4<ENC_HASH_BITS, ENC_WINDOW_SIZE, ENC_WINDOW_SIZE, 131_074>;
 
 #[derive(Clone, Copy)]
 struct FseSymEnc {
@@ -2052,11 +2039,6 @@ fn encode_of(offset_val: u32) -> (u8, u32, u8) {
     (code, extra, code)
 }
 
-#[inline(always)]
-fn zstd_hash4(buf: &[u8], pos: usize) -> usize {
-    hash4(buf, pos, ENC_HASH_SHIFT)
-}
-
 #[derive(Clone, Copy, Debug)]
 struct ZstdSeq {
     ll: u32,
@@ -2080,8 +2062,7 @@ struct ZstdEncInner {
     win_base: u32,
     out_buf: Vec<u8>,
     out_pos: usize,
-    head: Vec<u32>,
-    prev: Vec<u16>,
+    hc: ZstdHashChain,
     literals: Vec<u8>,
     seqs: Vec<ZstdSeq>,
     comp_tmp: Vec<u8>,
@@ -2098,8 +2079,7 @@ impl ZstdEncInner {
             win_base: 1,
             out_buf: Vec::new(),
             out_pos: 0,
-            head: Vec::new(),
-            prev: Vec::new(),
+            hc: ZstdHashChain::new(),
             literals: Vec::new(),
             seqs: Vec::new(),
             comp_tmp: Vec::new(),
@@ -2115,24 +2095,13 @@ impl ZstdEncInner {
         self.win_base = 1;
         self.out_buf.clear();
         self.out_pos = 0;
-        if !self.head.is_empty() {
-            self.head.fill(ENC_NO_POS);
-        }
+        self.hc.reset();
         self.literals.clear();
         self.seqs.clear();
         self.comp_tmp.clear();
         self.rep_offsets = [1, 4, 8];
         self.hasher.reset();
         self.total_in = 0;
-    }
-
-    fn ensure_hash_tables(&mut self, use_prev: bool) {
-        if self.head.is_empty() {
-            self.head.resize(ENC_HASH_SIZE, ENC_NO_POS);
-        }
-        if use_prev && self.prev.is_empty() {
-            self.prev.resize(ENC_WINDOW_SIZE, 0);
-        }
     }
 
     fn emit_frame_header(&mut self, checksum: bool, content_size: Option<u64>) {
@@ -2203,7 +2172,7 @@ impl ZstdEncInner {
             return false;
         }
         let use_prev = max_chain > 1;
-        self.ensure_hash_tables(use_prev);
+        self.hc.ensure_tables(use_prev);
         self.literals.clear();
         self.seqs.clear();
         self.comp_tmp.clear();
@@ -2211,24 +2180,15 @@ impl ZstdEncInner {
         let mut rep = self.rep_offsets;
         let win = &self.window;
         let win_base = self.win_base;
-        let mask = ENC_WINDOW_SIZE - 1;
         let mut pos = start;
         let mut anchor = start;
         let mut misses = 0usize;
         let mut matched_bytes = 0usize;
 
         while pos + 4 <= end {
-            let gpos = win_base + (pos as u32);
-            let h = zstd_hash4(win, pos);
-            let mut cand = self.head[h];
-            self.head[h] = gpos;
-            if use_prev {
-                let delta = if cand >= win_base && cand < gpos && gpos - cand <= u32::from(u16::MAX) { (gpos - cand) as u16 } else { 0 };
-                self.prev[pos & mask] = delta;
-            }
+            let cand = self.hc.insert(win, pos, win_base, use_prev);
 
-            let mut best_len = 0usize;
-            let mut best_dist = 0usize;
+            let mut best = (0usize, 0usize);
 
             // Quick repeat-offset check (rep[0])
             let r0 = rep[0];
@@ -2236,38 +2196,14 @@ impl ZstdEncInner {
                 let rp = pos - r0;
                 if win[rp] == win[pos] && win[rp + 1] == win[pos + 1] && win[rp + 2] == win[pos + 2] {
                     let max_m = (end - pos).min(131_074);
-                    best_len = match_len_u64(win, rp, pos, 3, max_m);
-                    best_dist = r0;
+                    best = (match_len_u64(win, rp, pos, 3, max_m), r0);
                 }
             }
 
-            if best_len < 32 {
-                let mut probes = 0usize;
-                let min_cand = gpos.saturating_sub(ENC_WINDOW_SIZE as u32).max(win_base);
-                while cand >= min_cand && cand < gpos && probes < max_chain {
-                    let c = (cand - win_base) as usize;
-                    if le_u32(win, c) == le_u32(win, pos) {
-                        let max_m = (end - pos).min(131_074);
-                        let mlen = match_len_u64(win, c, pos, 4, max_m);
-                        if mlen > best_len {
-                            best_len = mlen;
-                            best_dist = pos - c;
-                            if best_len >= 64 {
-                                break;
-                            }
-                        }
-                    }
-                    probes += 1;
-                    if !use_prev || probes >= max_chain {
-                        break;
-                    }
-                    let d = self.prev[c & mask];
-                    if d == 0 {
-                        break;
-                    }
-                    cand = cand.saturating_sub(u32::from(d));
-                }
+            if best.0 < 32 {
+                best = self.hc.probe(win, pos, win_base, cand, max_chain, best);
             }
+            let (best_len, best_dist) = best;
 
             if best_len >= 4 || (best_len >= 3 && best_dist == r0) {
                 misses = 0;
@@ -2305,20 +2241,7 @@ impl ZstdEncInner {
                 self.seqs.push(ZstdSeq { ll: ll as u32, ml: best_len as u32, offset_val });
 
                 // Insert a few intermediate positions into hash table for better chaining
-                let insert_end = (pos + best_len).min(end.saturating_sub(3));
-                let mut ip = pos + 1;
-                let max_ins = pos + 3;
-                while ip < insert_end && ip <= max_ins {
-                    let igpos = win_base + (ip as u32);
-                    let ih = zstd_hash4(win, ip);
-                    let prev_h = self.head[ih];
-                    self.head[ih] = igpos;
-                    if use_prev {
-                        let delta = if prev_h >= win_base && prev_h < igpos && igpos - prev_h <= u32::from(u16::MAX) { (igpos - prev_h) as u16 } else { 0 };
-                        self.prev[ip & mask] = delta;
-                    }
-                    ip += 1;
-                }
+                self.hc.insert_intermediate(win, pos, best_len, win_base, use_prev);
                 pos += best_len;
                 anchor = pos;
             } else {
@@ -2412,53 +2335,26 @@ impl ZstdEncInner {
             Self::push_block_header(&mut self.out_buf, last, 0, 0);
             return;
         }
-        let max_chain = match level {
-            super::CompressionLevel::None => 0,
-            super::CompressionLevel::Fast => 1,
-            super::CompressionLevel::Default => 4,
-        };
+        let max_chain = level.max_chain();
         if max_chain > 0 {
             if let Some(b) = Self::is_all_same(&self.window[self.block_start..])
                 && raw_len >= 4
             {
                 Self::push_block_header(&mut self.out_buf, last, 1, raw_len);
                 self.out_buf.push(b);
-                self.slide_window();
+                self.hc.slide_window(&mut self.window, &mut self.block_start, &mut self.win_base);
                 return;
             }
             if self.try_compress_block(max_chain) {
                 Self::push_block_header(&mut self.out_buf, last, 2, self.comp_tmp.len());
                 self.out_buf.extend_from_slice(&self.comp_tmp);
-                self.slide_window();
+                self.hc.slide_window(&mut self.window, &mut self.block_start, &mut self.win_base);
                 return;
             }
         }
         Self::push_block_header(&mut self.out_buf, last, 0, raw_len);
         self.out_buf.extend_from_slice(&self.window[self.block_start..]);
-        self.slide_window();
-    }
-
-    fn slide_window(&mut self) {
-        let len = self.window.len();
-        if len > ENC_WINDOW_SIZE {
-            let drop_len = len - ENC_WINDOW_SIZE;
-            self.window.copy_within(drop_len..len, 0);
-            self.window.truncate(ENC_WINDOW_SIZE);
-            self.block_start = self.window.len();
-            match self.win_base.checked_add(drop_len as u32) {
-                Some(nb) if nb < u32::MAX - (ENC_WINDOW_SIZE as u32 * 2) => {
-                    self.win_base = nb;
-                }
-                _ => {
-                    self.win_base = 1;
-                    if !self.head.is_empty() {
-                        self.head.fill(ENC_NO_POS);
-                    }
-                }
-            }
-        } else {
-            self.block_start = len;
-        }
+        self.hc.slide_window(&mut self.window, &mut self.block_start, &mut self.win_base);
     }
 
     #[inline]
@@ -2544,17 +2440,6 @@ impl ZstdEncoder {
     pub const fn checksum(&self) -> bool {
         self.checksum
     }
-
-    #[cold]
-    #[inline(never)]
-    fn alloc_inner() -> Box<ZstdEncInner> {
-        Box::new(ZstdEncInner::new())
-    }
-
-    #[inline(always)]
-    fn ensure_inner(&mut self) -> &mut ZstdEncInner {
-        self.inner.get_or_insert_with(Self::alloc_inner)
-    }
 }
 
 impl StreamCodec for ZstdEncoder {
@@ -2569,7 +2454,7 @@ impl StreamCodec for ZstdEncoder {
         let checksum = self.checksum;
         let content_size = self.content_size;
         let mut state = self.state;
-        let inner = self.ensure_inner();
+        let inner = ensure_boxed(&mut self.inner, ZstdEncInner::new);
         let (mut in_pos, mut out_pos) = (0usize, 0usize);
 
         let res: Result<bool, CE> = (|| loop {
@@ -2646,7 +2531,7 @@ impl StreamCodec for ZstdEncoder {
         let checksum = self.checksum;
         let content_size = self.content_size;
         let mut state = self.state;
-        let inner = self.ensure_inner();
+        let inner = ensure_boxed(&mut self.inner, ZstdEncInner::new);
         let mut out_pos = 0usize;
 
         if matches!(state, ZstdEncState::Header) {
