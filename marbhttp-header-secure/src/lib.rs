@@ -36,11 +36,13 @@ pub mod altsvc;
 #[cfg(feature = "alloc")]
 mod arena;
 pub mod auth;
+pub mod baggage;
 #[doc(hidden)]
 pub mod base64;
 #[doc(hidden)]
 pub mod binary_http;
 pub mod browser_sec;
+pub mod cdn_cache;
 mod codec;
 pub mod content_disposition;
 pub mod cookie;
@@ -63,6 +65,7 @@ pub mod link;
 pub mod origin;
 mod priority;
 pub mod range;
+pub mod redirect;
 mod sink;
 pub mod trace_context;
 mod typed;
@@ -93,6 +96,8 @@ pub use http1_encode::{encode_http1_request_head_map, encode_http1_request_head_
 pub use known_header::{classify_known_header, is_hop_by_hop_header, is_hop_by_hop_known, is_protected_connection_target, is_protected_forwarding_header, HeaderIndex, IndexedHeaderValuesIter, KnownHeader};
 pub use priority::{sfv, ExtensiblePriority};
 pub use range::{format_content_range, format_unsatisfied_content_range, parse_content_range, ContentRange, RangeError, ResolvedByteRange};
+#[cfg(feature = "alloc")]
+pub use redirect::sanitize_redirect_headers;
 #[doc(hidden)]
 pub use sink::write_atomic;
 #[cfg(feature = "alloc")]

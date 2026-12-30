@@ -1082,7 +1082,12 @@ impl HeaderMap {
         }
     }
     #[doc = "Retains only entries for which `f(name, value)` returns `true`, preserving insertion order."]
+    #[inline]
     pub fn retain(&mut self, mut f: impl FnMut(&[u8], &[u8]) -> bool) {
+        self.retain_with_flags(|name, value, _| f(name, value));
+    }
+    #[doc = "Retains only entries for which `f(name, value, is_sensitive)` returns `true`, preserving insertion order."]
+    pub fn retain_with_flags(&mut self, mut f: impl FnMut(&[u8], &[u8], bool) -> bool) {
         struct RetainGuard<'a> {
             map: &'a mut HeaderMap,
             any_removed: bool,
@@ -1109,7 +1114,7 @@ impl HeaderMap {
         while cur != ORDER_NONE {
             let e = guard.map.entries[cur as usize];
             let next_order = e.order.next;
-            if !f(e.name.as_slice(&guard.map.buf), e.value.as_slice(&guard.map.buf)) {
+            if !f(e.name.as_slice(&guard.map.buf), e.value.as_slice(&guard.map.buf), e.is_sensitive()) {
                 guard.map.order.unlink_links(e.order, &mut guard.map.entries, Self::order_link);
                 guard.map.entries[cur as usize].order = IntrusiveLink::EMPTY;
                 guard.map.wire_bytes -= e.name.len as usize + e.value.len as usize + 4;

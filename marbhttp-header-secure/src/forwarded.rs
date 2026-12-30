@@ -877,6 +877,10 @@ where
 /// Validates all hops across multiple `X-Forwarded-For` header values in a single zero-allocation pass
 /// and returns the rightmost IP hop not matching any CIDR in `trusted_cidrs`.
 ///
+/// Scans each header right-to-left, parsing each rightmost hop once until the rightmost untrusted hop
+/// is found, and only syntax-validating remaining attacker-controlled prefix hops without redundant
+/// IP parsing or CIDR checks.
+///
 /// Returns `Ok(None)` when every hop matches a trusted CIDR, `Err(ForwardedError::Empty)` when no
 /// headers or an empty header value is supplied, or `Err(ForwardedError::InvalidNode)` on malformed hops.
 #[inline]
@@ -884,7 +888,183 @@ pub fn resolve_x_forwarded_for_client_cidrs<'a, I>(headers: I, trusted_cidrs: &[
 where
     I: IntoIterator<Item = &'a [u8]>,
 {
-    resolve_x_forwarded_for_client_by(headers, |ip| parse_ip_addr(ip).is_some_and(|addr| trusted_cidrs.iter().any(|c| c.contains(addr))))
+    let mut last_untrusted: Option<&'a [u8]> = None;
+    let mut saw_any = false;
+    for header in headers {
+        let mut rem = trim_ows(header);
+        ensure!(!rem.is_empty(), ForwardedError::Empty);
+        let mut header_untrusted: Option<&'a [u8]> = None;
+        loop {
+            let (seg, next_rem) = rsplit_byte_swar(rem, b',');
+            let ip = trim_ows(seg);
+            if header_untrusted.is_none() {
+                let addr = parse_ip_addr(ip).ok_or(ForwardedError::InvalidNode)?;
+                if !trusted_cidrs.iter().any(|c| c.contains(addr)) {
+                    header_untrusted = Some(ip);
+                }
+            } else {
+                ensure!(is_valid_xff_ip(ip), ForwardedError::InvalidNode);
+            }
+            saw_any = true;
+            match next_rem {
+                Some(r) => rem = r,
+                None => break,
+            }
+        }
+        if header_untrusted.is_some() {
+            last_untrusted = header_untrusted;
+        }
+    }
+    ensure!(saw_any, ForwardedError::Empty);
+    Ok(last_untrusted)
+}
+
+#[inline]
+fn rsplit_forwarded_comma(s: &[u8]) -> (&[u8], Option<&[u8]>) {
+    let mut i = s.len();
+    let mut in_quote = false;
+    while i > 0 {
+        if !in_quote {
+            while i >= 8 {
+                let w = read_le_u64(s, i - 8).swap_bytes();
+                let m = _swar::word_has_mask(w, b',') | _swar::word_has_mask(w, b'"');
+                if m != 0 {
+                    i -= 1 + (m.trailing_zeros() >> 3) as usize;
+                    if s[i] == b',' {
+                        return (&s[i + 1..], Some(&s[..i]));
+                    }
+                    let mut bs = 0usize;
+                    let mut j = i;
+                    while j > 0 && s[j - 1] == b'\\' {
+                        bs += 1;
+                        j -= 1;
+                    }
+                    if (bs & 1) == 0 {
+                        in_quote = true;
+                    }
+                    break;
+                }
+                i -= 8;
+            }
+            if in_quote || i == 0 {
+                continue;
+            }
+        }
+        i -= 1;
+        let b = s[i];
+        if b == b'"' {
+            let mut bs = 0usize;
+            let mut j = i;
+            while j > 0 && s[j - 1] == b'\\' {
+                bs += 1;
+                j -= 1;
+            }
+            if (bs & 1) == 0 {
+                in_quote = !in_quote;
+            }
+        } else if b == b',' && !in_quote {
+            return (&s[i + 1..], Some(&s[..i]));
+        }
+    }
+    (s, None)
+}
+
+#[inline]
+fn parse_node_with_ip(s: &[u8]) -> Result<(Node<'_>, Option<core::net::IpAddr>), ForwardedError> {
+    ensure!(!s.is_empty(), ForwardedError::InvalidNode);
+    if s[0] == b'[' {
+        let close = _swar::find_byte_swar(s, b']').ok_or(ForwardedError::InvalidNode)?;
+        let ip = &s[1..close];
+        let v6 = parse_ipv6_addr(ip).ok_or(ForwardedError::InvalidNode)?;
+        let rest = &s[close + 1..];
+        let port = if rest.is_empty() {
+            None
+        } else {
+            ensure!(rest[0] == b':', ForwardedError::InvalidNode);
+            Some(parse_node_port(&rest[1..])?)
+        };
+        return Ok((Node { id: NodeId::Ipv6(ip), port }, Some(core::net::IpAddr::V6(v6))));
+    }
+    if s[0].is_ascii_digit()
+        && let Some(v4) = parse_ipv4_addr(s)
+    {
+        return Ok((Node { id: NodeId::Ipv4(s), port: None }, Some(core::net::IpAddr::V4(v4))));
+    }
+    let (head, port) = match s.iter().position(|&b| b == b':') {
+        Some(c) => (&s[..c], Some(parse_node_port(&s[c + 1..])?)),
+        None => (s, None),
+    };
+    if head.eq_ignore_ascii_case(b"unknown") {
+        Ok((Node { id: NodeId::Unknown, port }, None))
+    } else if is_obf(head) {
+        Ok((Node { id: NodeId::Obfuscated(head), port }, None))
+    } else if let Some(v4) = parse_ipv4_addr(head) {
+        Ok((Node { id: NodeId::Ipv4(head), port }, Some(core::net::IpAddr::V4(v4))))
+    } else {
+        Err(ForwardedError::InvalidNode)
+    }
+}
+
+fn parse_forwarded_elem_for_ip(s: &[u8]) -> Result<(Option<NodeId<'_>>, Option<core::net::IpAddr>), ForwardedError> {
+    let mut i = skip_ows(s, 0);
+    if i == s.len() {
+        return Err(ForwardedError::Empty);
+    }
+    let (mut has_by, mut has_host, mut has_proto, mut ext_cnt) = (false, false, false, 0usize);
+    let (mut for_id, mut for_ip) = (None, None);
+    loop {
+        i = skip_ows(s, i);
+        let ks = i;
+        i = scan_tchar_end(s, i);
+        ensure!(i > ks && i < s.len() && s[i] == b'=', ForwardedError::InvalidSyntax);
+        let key = &s[ks..i];
+        i += 1;
+        ensure!(i < s.len(), ForwardedError::InvalidSyntax);
+        let (val, had_esc) = if s[i] == b'"' {
+            let (inner, next, esc) = scan_quoted_checked(s, i + 1, is_bad_ascii_qbyte, ForwardedError::InvalidSyntax, ForwardedError::InvalidSyntax)?;
+            i = next;
+            (inner, esc)
+        } else {
+            let vs = i;
+            i = scan_tchar_end(s, i);
+            ensure!(i > vs, ForwardedError::InvalidSyntax);
+            (&s[vs..i], false)
+        };
+        match (key.len(), key[0] | 0x20) {
+            (2, b'b') if (key[1] | 0x20) == b'y' => {
+                bail_if!(has_by || had_esc, ForwardedError::InvalidSyntax);
+                let _ = parse_node(val)?;
+                has_by = true;
+            }
+            (3, b'f') if (key[1] | 0x20) == b'o' && (key[2] | 0x20) == b'r' => {
+                bail_if!(for_id.is_some() || had_esc, ForwardedError::InvalidSyntax);
+                let (node, ip) = parse_node_with_ip(val)?;
+                for_id = Some(node.id);
+                for_ip = ip;
+            }
+            (4, b'h') if eq_ascii_4(key, 0, b"host") => {
+                bail_if!(has_host || had_esc, ForwardedError::InvalidSyntax);
+                ensure!(is_valid_host(val), ForwardedError::InvalidHost);
+                has_host = true;
+            }
+            (5, b'p') if eq_ascii_4(key, 0, b"prot") && (key[4] | 0x20) == b'o' => {
+                bail_if!(has_proto || had_esc, ForwardedError::InvalidSyntax);
+                ensure!(uri::scheme_valid(val), ForwardedError::InvalidProto);
+                has_proto = true;
+            }
+            _ => {
+                ensure!(ext_cnt < MAX_FORWARDED_EXTENSIONS, ForwardedError::TooManyExtensions);
+                ext_cnt += 1;
+            }
+        }
+        i = skip_ows(s, i);
+        if i == s.len() {
+            return Ok((for_id, for_ip));
+        }
+        ensure!(s[i] == b';', ForwardedError::InvalidSyntax);
+        i += 1;
+        ensure!(i < s.len(), ForwardedError::InvalidSyntax);
+    }
 }
 
 /// Validates all elements across multiple RFC 7239 `Forwarded` header values in a single zero-allocation pass
@@ -919,6 +1099,10 @@ where
 /// Validates all elements across multiple RFC 7239 `Forwarded` header values in a single zero-allocation pass
 /// and returns the rightmost `for=` [`NodeId`] whose IP address does not match any CIDR in `trusted_cidrs`.
 ///
+/// Scans each header right-to-left, parsing each rightmost `for=` node once until the rightmost untrusted
+/// hop is found, and only syntax-validating remaining attacker-controlled prefix elements without redundant
+/// IP parsing or CIDR checks.
+///
 /// Non-IP nodes (`NodeId::Unknown` and `NodeId::Obfuscated`) never match an IP CIDR and are treated as untrusted.
 /// Returns `Ok(None)` when all `for=` nodes match a trusted CIDR (or none were present).
 #[inline]
@@ -926,7 +1110,39 @@ pub fn resolve_forwarded_client_cidrs<'a, I>(headers: I, trusted_cidrs: &[IpCidr
 where
     I: IntoIterator<Item = &'a [u8]>,
 {
-    resolve_forwarded_client_by(headers, |node_id| node_id.to_ip_addr().is_some_and(|addr| trusted_cidrs.iter().any(|c| c.contains(addr))))
+    let mut last_untrusted: Option<NodeId<'a>> = None;
+    let mut saw_any = false;
+    for header in headers {
+        let mut rem = trim_ows(header);
+        ensure!(!rem.is_empty(), ForwardedError::Empty);
+        let mut header_untrusted: Option<NodeId<'a>> = None;
+        loop {
+            let (seg, next_rem) = rsplit_forwarded_comma(rem);
+            let (for_id, for_ip) = parse_forwarded_elem_for_ip(seg)?;
+            saw_any = true;
+            if let Some(node_id) = for_id {
+                let trusted = for_ip.is_some_and(|addr| trusted_cidrs.iter().any(|c| c.contains(addr)));
+                if !trusted {
+                    header_untrusted = Some(node_id);
+                    if let Some(prefix) = next_rem {
+                        for elem in parse_forwarded(prefix) {
+                            let _ = elem?;
+                        }
+                    }
+                    break;
+                }
+            }
+            match next_rem {
+                Some(r) => rem = r,
+                None => break,
+            }
+        }
+        if header_untrusted.is_some() {
+            last_untrusted = header_untrusted;
+        }
+    }
+    ensure!(saw_any, ForwardedError::Empty);
+    Ok(last_untrusted)
 }
 #[doc = "Transactionally formats or appends a validated IP hop onto an optional existing `X-Forwarded-For` value."]
 #[inline(always)]

@@ -971,3 +971,44 @@ fn forwarded_multi_header_resolution_from_header_map_get_all() {
     map.append(KnownHeader::Forwarded, b"for=10.0.0.2;proto=https").unwrap();
     assert_eq!(resolve_forwarded_client_cidrs(map.get_all(KnownHeader::Forwarded), &trusted), Ok(Some(NodeId::Ipv4(b"203.0.113.9"))));
 }
+
+#[cfg(feature = "alloc")]
+#[test]
+fn forwarded_and_xff_cidr_64_spoofed_prefix_and_quoted_commas() {
+    use marbhttp_header_secure::{
+        forwarded::{resolve_forwarded_client_cidrs, resolve_x_forwarded_for_client_cidrs, ForwardedError, NodeId},
+        IpCidr,
+    };
+
+    let trusted = [IpCidr::parse(b"10.0.0.0/8").unwrap(), IpCidr::parse(b"2001:db8:ff00::/40").unwrap()];
+
+    // 64 attacker-spoofed prefix hops + real client + 2 trusted proxies (XFF)
+    let mut xff = Vec::new();
+    for i in 1..=64u8 {
+        xff.extend_from_slice(format!("198.51.100.{i}, ").as_bytes());
+    }
+    xff.extend_from_slice(b"203.0.113.77, 10.1.2.3, [2001:db8:ff00::1]");
+    assert_eq!(resolve_x_forwarded_for_client_cidrs([xff.as_slice()], &trusted), Ok(Some(b"203.0.113.77".as_slice())));
+
+    // Malformed hop buried in attacker prefix must still be rejected
+    let mut bad_xff = b"not-an-ip, ".to_vec();
+    bad_xff.extend_from_slice(&xff);
+    assert_eq!(resolve_x_forwarded_for_client_cidrs([bad_xff.as_slice()], &trusted), Err(ForwardedError::InvalidNode));
+
+    // 64 attacker-spoofed prefix hops + quoted commas/escapes + real client + trusted proxy (Forwarded)
+    let mut fwd = Vec::new();
+    for i in 1..=64u8 {
+        fwd.extend_from_slice(format!("for=198.51.100.{i};ext=\"a,b\\\"c\", ").as_bytes());
+    }
+    fwd.extend_from_slice(br#"for="[2001:db8:cafe::42]:8080";ext="x,y\\";proto=https, for=10.9.8.7;by=_edge"#);
+    assert_eq!(resolve_forwarded_client_cidrs([fwd.as_slice()], &trusted), Ok(Some(NodeId::Ipv6(b"2001:db8:cafe::42"))));
+
+    // Malformed element in attacker prefix must still be rejected
+    let mut bad_fwd = b"for=bad-host, ".to_vec();
+    bad_fwd.extend_from_slice(&fwd);
+    assert_eq!(resolve_forwarded_client_cidrs([bad_fwd.as_slice()], &trusted), Err(ForwardedError::InvalidNode));
+
+    // Leading / trailing empty comma elements must still return Empty
+    assert_eq!(resolve_forwarded_client_cidrs([b", for=203.0.113.1, for=10.0.0.1".as_slice()], &trusted), Err(ForwardedError::Empty));
+    assert_eq!(resolve_forwarded_client_cidrs([b"for=203.0.113.1, ".as_slice()], &trusted), Err(ForwardedError::Empty));
+}

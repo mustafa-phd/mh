@@ -1,0 +1,657 @@
+//! Zero-copy, `no_std`, allocation-free RFC 9213 `CDN-Cache-Control` and RFC 9211 `Cache-Status`
+//! Structured Field codecs built on [`crate::sfv`].
+//!
+//! Matches `pingora` and Envoy CDN caching header semantics without heap allocation.
+//!
+//! ```
+//! use marbhttp_header_secure::cdn_cache::{
+//!     encode_cache_status, parse_cache_status, CacheIdentifier, CacheStatusEntry, CacheStatusForward, CdnCacheControl,
+//! };
+//! use marbhttp_header_secure::SliceSink;
+//!
+//! let cc = CdnCacheControl::parse(b"max-age=600, stale-while-revalidate=30, must-revalidate").unwrap();
+//! assert_eq!((cc.max_age, cc.stale_while_revalidate, cc.must_revalidate), (Some(600), Some(30), true));
+//! let mut buf = [0u8; 96];
+//! let mut sink = SliceSink::new(&mut buf);
+//! cc.encode(&mut sink).unwrap();
+//! assert_eq!(sink.as_slice(), b"max-age=600, must-revalidate, stale-while-revalidate=30");
+//!
+//! let mut it = parse_cache_status(b"OriginCache; hit; ttl=45, \"CDN Edge\"; fwd=miss; fwd-status=200; stored");
+//! let e0 = it.next().unwrap().unwrap();
+//! assert_eq!((e0.cache, e0.hit, e0.ttl), (CacheIdentifier::Token(b"OriginCache"), true, Some(45)));
+//! let e1 = it.next().unwrap().unwrap();
+//! assert_eq!((e1.cache, e1.fwd, e1.fwd_status, e1.stored), (CacheIdentifier::String(b"CDN Edge"), Some(CacheStatusForward::Miss), Some(200), Some(true)));
+//! ```
+
+use crate::{
+    doc_err_enum, ensure,
+    sfv::{self, BareItem, ListMember, SfvError},
+    sink::write_atomic,
+    trim_ows, ByteSink, TypedHeader, TypedHeaderName,
+};
+
+doc_err_enum! {
+    /// Error returned when parsing or encoding RFC 9213 `CDN-Cache-Control` or RFC 9211 `Cache-Status` headers.
+    #[non_exhaustive]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum CdnCacheError {
+        Empty => "Header value was empty.", "empty CDN cache header";
+        InvalidSyntax => "Header violated RFC 9651 Structured Field syntax.", "invalid structured-field syntax";
+        InvalidDirective => "Directive or parameter had an invalid type or out-of-range value.", "invalid CDN-Cache-Control or Cache-Status directive";
+        Overflow => "Destination [`ByteSink`] overflowed.", "CDN cache header sink overflow";
+    }
+}
+
+crate::impl_from_sink_overflow!(CdnCacheError => Overflow);
+
+impl From<SfvError> for CdnCacheError {
+    #[inline]
+    fn from(e: SfvError) -> Self {
+        match e {
+            SfvError::Overflow => Self::Overflow,
+            SfvError::NumberOutOfRange | SfvError::InvalidValue => Self::InvalidDirective,
+            _ => Self::InvalidSyntax,
+        }
+    }
+}
+
+/// Parsed RFC 9213 `CDN-Cache-Control` Structured Field Dictionary.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct CdnCacheControl {
+    /// `max-age=<seconds>` non-negative freshness lifetime in seconds.
+    pub max_age: Option<i64>,
+    /// `s-maxage=<seconds>` non-negative shared-cache freshness lifetime in seconds.
+    pub s_maxage: Option<i64>,
+    /// `no-cache` boolean directive.
+    pub no_cache: bool,
+    /// `no-store` boolean directive.
+    pub no_store: bool,
+    /// `private` boolean directive.
+    pub private: bool,
+    /// `public` boolean directive.
+    pub public: bool,
+    /// `must-revalidate` boolean directive.
+    pub must_revalidate: bool,
+    /// `proxy-revalidate` boolean directive.
+    pub proxy_revalidate: bool,
+    /// `stale-while-revalidate=<seconds>` non-negative window in seconds.
+    pub stale_while_revalidate: Option<i64>,
+    /// `stale-if-error=<seconds>` non-negative window in seconds.
+    pub stale_if_error: Option<i64>,
+}
+
+#[inline]
+fn expect_nonneg_int(member: ListMember<'_>) -> Result<i64, CdnCacheError> {
+    match member {
+        ListMember::Item(item) => match item.bare {
+            BareItem::Integer(v) if v >= 0 => Ok(v),
+            _ => Err(CdnCacheError::InvalidDirective),
+        },
+        ListMember::InnerList(_) => Err(CdnCacheError::InvalidDirective),
+    }
+}
+
+#[inline]
+fn expect_bool_directive(member: ListMember<'_>) -> Result<bool, CdnCacheError> {
+    match member {
+        ListMember::Item(item) => match item.bare {
+            BareItem::Boolean(b) => Ok(b),
+            _ => Err(CdnCacheError::InvalidDirective),
+        },
+        ListMember::InnerList(_) => Err(CdnCacheError::InvalidDirective),
+    }
+}
+
+impl CdnCacheControl {
+    /// Creates an empty [`CdnCacheControl`] with all directives unset.
+    #[inline(always)]
+    pub const fn new() -> Self {
+        Self { max_age: None, s_maxage: None, no_cache: false, no_store: false, private: false, public: false, must_revalidate: false, proxy_revalidate: false, stale_while_revalidate: None, stale_if_error: None }
+    }
+
+    /// Sets `max-age` in seconds.
+    #[inline(always)]
+    pub const fn with_max_age(mut self, secs: i64) -> Self {
+        self.max_age = Some(secs);
+        self
+    }
+
+    /// Sets `s-maxage` in seconds.
+    #[inline(always)]
+    pub const fn with_s_maxage(mut self, secs: i64) -> Self {
+        self.s_maxage = Some(secs);
+        self
+    }
+
+    /// Sets `no-cache`.
+    #[inline(always)]
+    pub const fn with_no_cache(mut self, enabled: bool) -> Self {
+        self.no_cache = enabled;
+        self
+    }
+
+    /// Sets `no-store`.
+    #[inline(always)]
+    pub const fn with_no_store(mut self, enabled: bool) -> Self {
+        self.no_store = enabled;
+        self
+    }
+
+    /// Sets `private`.
+    #[inline(always)]
+    pub const fn with_private(mut self, enabled: bool) -> Self {
+        self.private = enabled;
+        self
+    }
+
+    /// Sets `public`.
+    #[inline(always)]
+    pub const fn with_public(mut self, enabled: bool) -> Self {
+        self.public = enabled;
+        self
+    }
+
+    /// Sets `must-revalidate`.
+    #[inline(always)]
+    pub const fn with_must_revalidate(mut self, enabled: bool) -> Self {
+        self.must_revalidate = enabled;
+        self
+    }
+
+    /// Sets `proxy-revalidate`.
+    #[inline(always)]
+    pub const fn with_proxy_revalidate(mut self, enabled: bool) -> Self {
+        self.proxy_revalidate = enabled;
+        self
+    }
+
+    /// Sets `stale-while-revalidate` in seconds.
+    #[inline(always)]
+    pub const fn with_stale_while_revalidate(mut self, secs: i64) -> Self {
+        self.stale_while_revalidate = Some(secs);
+        self
+    }
+
+    /// Sets `stale-if-error` in seconds.
+    #[inline(always)]
+    pub const fn with_stale_if_error(mut self, secs: i64) -> Self {
+        self.stale_if_error = Some(secs);
+        self
+    }
+
+    /// Parses an RFC 9213 `CDN-Cache-Control` Structured Field Dictionary.
+    ///
+    /// Unknown extension directives are validated as RFC 9651 syntax and ignored.
+    pub fn parse(input: &[u8]) -> Result<Self, CdnCacheError> {
+        let s = trim_ows(input);
+        ensure!(!s.is_empty(), CdnCacheError::Empty);
+        let mut out = Self::new();
+        for entry in sfv::parse_dict(s) {
+            let (key, member) = entry?;
+            match key {
+                b"max-age" => out.max_age = Some(expect_nonneg_int(member)?),
+                b"s-maxage" => out.s_maxage = Some(expect_nonneg_int(member)?),
+                b"no-cache" => out.no_cache = expect_bool_directive(member)?,
+                b"no-store" => out.no_store = expect_bool_directive(member)?,
+                b"private" => out.private = expect_bool_directive(member)?,
+                b"public" => out.public = expect_bool_directive(member)?,
+                b"must-revalidate" => out.must_revalidate = expect_bool_directive(member)?,
+                b"proxy-revalidate" => out.proxy_revalidate = expect_bool_directive(member)?,
+                b"stale-while-revalidate" => out.stale_while_revalidate = Some(expect_nonneg_int(member)?),
+                b"stale-if-error" => out.stale_if_error = Some(expect_nonneg_int(member)?),
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
+    #[inline(never)]
+    fn encode_into(&self, out: &mut dyn ByteSink) -> Result<usize, CdnCacheError> {
+        let mut entries: [sfv::DictEntry<'_>; 10] = [(b"", BareItem::Boolean(true), &[]); 10];
+        let mut n = 0usize;
+        for (k, v) in [(b"max-age".as_slice(), self.max_age), (b"s-maxage", self.s_maxage)] {
+            if let Some(secs) = v {
+                ensure!(secs >= 0, CdnCacheError::InvalidDirective);
+                entries[n] = (k, BareItem::Integer(secs), &[]);
+                n += 1;
+            }
+        }
+        for (k, flag) in [
+            (b"no-cache".as_slice(), self.no_cache),
+            (b"no-store", self.no_store),
+            (b"private", self.private),
+            (b"public", self.public),
+            (b"must-revalidate", self.must_revalidate),
+            (b"proxy-revalidate", self.proxy_revalidate),
+        ] {
+            if flag {
+                entries[n] = (k, BareItem::Boolean(true), &[]);
+                n += 1;
+            }
+        }
+        for (k, v) in [(b"stale-while-revalidate".as_slice(), self.stale_while_revalidate), (b"stale-if-error", self.stale_if_error)] {
+            if let Some(secs) = v {
+                ensure!(secs >= 0, CdnCacheError::InvalidDirective);
+                entries[n] = (k, BareItem::Integer(secs), &[]);
+                n += 1;
+            }
+        }
+        ensure!(n > 0, CdnCacheError::Empty);
+        sfv::encode_dict(&entries[..n], out).map_err(CdnCacheError::from)
+    }
+
+    /// Transactionally encodes this [`CdnCacheControl`] as an RFC 9651 Structured Field Dictionary into `out`.
+    #[inline(always)]
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CdnCacheError> {
+        self.encode_into(&mut crate::sink::DynSinkRef(out))
+    }
+}
+
+impl<'a> TypedHeader<'a> for CdnCacheControl {
+    type DecodeError = CdnCacheError;
+    type EncodeError = CdnCacheError;
+    const NAME: TypedHeaderName = TypedHeaderName::Custom(b"cdn-cache-control");
+
+    #[inline]
+    fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> {
+        Self::parse(value)
+    }
+
+    #[inline]
+    fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> {
+        Self::encode(self, out)
+    }
+}
+
+/// RFC 9211 §2 cache identifier (either a Structured Field Token or String).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CacheIdentifier<'a> {
+    /// RFC 9651 Token cache identifier (e.g. `OriginCache`, `Cloudflare`).
+    Token(&'a [u8]),
+    /// RFC 9651 String cache identifier (e.g. `"CDN Edge"`).
+    String(&'a [u8]),
+}
+
+/// Standard RFC 9211 §2.2 `fwd` reason tokens ordered from least to most cache-involved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CacheStatusForward {
+    /// `bypass`: cache was configured to not handle the request.
+    Bypass,
+    /// `method`: request method's semantics required forwarding.
+    Method,
+    /// `uri-miss`: cache did not contain any responses matching the target URI.
+    UriMiss,
+    /// `vary-miss`: cache contained a response for the URI, but none matched `Vary`.
+    VaryMiss,
+    /// `miss`: cache did not contain any usable response.
+    Miss,
+    /// `request`: cache was able to select a fresh response, but request directives prevented use.
+    Request,
+    /// `stale`: cache selected a response, but it was stale and needed validation/refresh.
+    Stale,
+    /// `partial`: cache selected a partial response that did not cover the full request.
+    Partial,
+}
+
+impl CacheStatusForward {
+    /// Parses a standard RFC 9211 §2.2 `fwd` token.
+    #[inline]
+    pub fn from_token(tok: &[u8]) -> Option<Self> {
+        match tok {
+            b"bypass" => Some(Self::Bypass),
+            b"method" => Some(Self::Method),
+            b"uri-miss" => Some(Self::UriMiss),
+            b"vary-miss" => Some(Self::VaryMiss),
+            b"miss" => Some(Self::Miss),
+            b"request" => Some(Self::Request),
+            b"stale" => Some(Self::Stale),
+            b"partial" => Some(Self::Partial),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical RFC 9211 token bytes for this forward reason.
+    #[inline(always)]
+    pub const fn as_token(self) -> &'static [u8] {
+        match self {
+            Self::Bypass => b"bypass",
+            Self::Method => b"method",
+            Self::UriMiss => b"uri-miss",
+            Self::VaryMiss => b"vary-miss",
+            Self::Miss => b"miss",
+            Self::Request => b"request",
+            Self::Stale => b"stale",
+            Self::Partial => b"partial",
+        }
+    }
+}
+
+/// Zero-copy parsed RFC 9211 `Cache-Status` list entry representing one cache hop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CacheStatusEntry<'a> {
+    /// Cache identifier (Token or String).
+    pub cache: CacheIdentifier<'a>,
+    /// `;hit` boolean parameter (`true` when the request was satisfied by the cache).
+    pub hit: bool,
+    /// `;fwd=<token>` reason the request was forwarded to the next hop.
+    pub fwd: Option<CacheStatusForward>,
+    /// `;fwd-status=<integer>` HTTP status code returned by the next hop (`100..=999`).
+    pub fwd_status: Option<u16>,
+    /// `;ttl=<integer>` remaining freshness lifetime in seconds (may be negative per RFC 9211 §2.4).
+    pub ttl: Option<i64>,
+    /// `;stored` boolean parameter indicating whether the cache stored the response.
+    pub stored: Option<bool>,
+    /// `;collapsed` boolean parameter indicating whether the request was collapsed with another.
+    pub collapsed: Option<bool>,
+    /// `;key="..."` string parameter identifying the cache key.
+    pub key: Option<&'a [u8]>,
+    /// `;detail=...` string or token parameter carrying implementation-specific diagnostics.
+    pub detail: Option<&'a [u8]>,
+    /// `true` when `detail` should be encoded as a Structured Field Token rather than a String.
+    pub detail_is_token: bool,
+}
+
+impl<'a> CacheStatusEntry<'a> {
+    /// Creates a new [`CacheStatusEntry`] with a Token cache identifier and all parameters unset.
+    #[inline(always)]
+    pub const fn token(name: &'a [u8]) -> Self {
+        Self::new(CacheIdentifier::Token(name))
+    }
+
+    /// Creates a new [`CacheStatusEntry`] with a String cache identifier and all parameters unset.
+    #[inline(always)]
+    pub const fn string(name: &'a [u8]) -> Self {
+        Self::new(CacheIdentifier::String(name))
+    }
+
+    /// Creates a new [`CacheStatusEntry`] for `cache` with all parameters unset.
+    #[inline(always)]
+    pub const fn new(cache: CacheIdentifier<'a>) -> Self {
+        Self { cache, hit: false, fwd: None, fwd_status: None, ttl: None, stored: None, collapsed: None, key: None, detail: None, detail_is_token: false }
+    }
+
+    /// Sets `;hit`.
+    #[inline(always)]
+    pub const fn with_hit(mut self, hit: bool) -> Self {
+        self.hit = hit;
+        self
+    }
+
+    /// Sets `;fwd=<reason>`.
+    #[inline(always)]
+    pub const fn with_fwd(mut self, fwd: CacheStatusForward) -> Self {
+        self.fwd = Some(fwd);
+        self
+    }
+
+    /// Sets `;fwd-status=<status>`.
+    #[inline(always)]
+    pub const fn with_fwd_status(mut self, status: u16) -> Self {
+        self.fwd_status = Some(status);
+        self
+    }
+
+    /// Sets `;ttl=<seconds>`.
+    #[inline(always)]
+    pub const fn with_ttl(mut self, ttl: i64) -> Self {
+        self.ttl = Some(ttl);
+        self
+    }
+
+    /// Sets `;stored=<bool>`.
+    #[inline(always)]
+    pub const fn with_stored(mut self, stored: bool) -> Self {
+        self.stored = Some(stored);
+        self
+    }
+
+    /// Sets `;collapsed=<bool>`.
+    #[inline(always)]
+    pub const fn with_collapsed(mut self, collapsed: bool) -> Self {
+        self.collapsed = Some(collapsed);
+        self
+    }
+
+    /// Sets `;key="..."`.
+    #[inline(always)]
+    pub const fn with_key(mut self, key: &'a [u8]) -> Self {
+        self.key = Some(key);
+        self
+    }
+
+    /// Sets `;detail="..."` as a Structured Field String.
+    #[inline(always)]
+    pub const fn with_detail(mut self, detail: &'a [u8]) -> Self {
+        self.detail = Some(detail);
+        self.detail_is_token = false;
+        self
+    }
+
+    /// Sets `;detail=<token>` as a Structured Field Token.
+    #[inline(always)]
+    pub const fn with_detail_token(mut self, detail: &'a [u8]) -> Self {
+        self.detail = Some(detail);
+        self.detail_is_token = true;
+        self
+    }
+
+    fn from_sfv_member(member: ListMember<'a>) -> Result<Self, CdnCacheError> {
+        let item = match member {
+            ListMember::Item(it) => it,
+            ListMember::InnerList(_) => return Err(CdnCacheError::InvalidDirective),
+        };
+        let cache = match item.bare {
+            BareItem::Token(t) => CacheIdentifier::Token(t),
+            BareItem::String(s) => CacheIdentifier::String(s),
+            _ => return Err(CdnCacheError::InvalidDirective),
+        };
+        let mut entry = Self::new(cache);
+        for (pk, pv) in item.params.iter() {
+            match pk {
+                b"hit" => match pv {
+                    BareItem::Boolean(b) => entry.hit = b,
+                    _ => return Err(CdnCacheError::InvalidDirective),
+                },
+                b"fwd" => match pv {
+                    BareItem::Token(t) => entry.fwd = Some(CacheStatusForward::from_token(t).ok_or(CdnCacheError::InvalidDirective)?),
+                    _ => return Err(CdnCacheError::InvalidDirective),
+                },
+                b"fwd-status" => match pv {
+                    BareItem::Integer(v) if (100..=999).contains(&v) => entry.fwd_status = Some(v as u16),
+                    _ => return Err(CdnCacheError::InvalidDirective),
+                },
+                b"ttl" => match pv {
+                    BareItem::Integer(v) => entry.ttl = Some(v),
+                    _ => return Err(CdnCacheError::InvalidDirective),
+                },
+                b"stored" => match pv {
+                    BareItem::Boolean(b) => entry.stored = Some(b),
+                    _ => return Err(CdnCacheError::InvalidDirective),
+                },
+                b"collapsed" => match pv {
+                    BareItem::Boolean(b) => entry.collapsed = Some(b),
+                    _ => return Err(CdnCacheError::InvalidDirective),
+                },
+                b"key" => match pv {
+                    BareItem::String(s) => entry.key = Some(s),
+                    _ => return Err(CdnCacheError::InvalidDirective),
+                },
+                b"detail" => match pv {
+                    BareItem::String(s) => {
+                        entry.detail = Some(s);
+                        entry.detail_is_token = false;
+                    }
+                    BareItem::Token(t) => {
+                        entry.detail = Some(t);
+                        entry.detail_is_token = true;
+                    }
+                    _ => return Err(CdnCacheError::InvalidDirective),
+                },
+                _ => {}
+            }
+        }
+        Ok(entry)
+    }
+
+    #[inline(never)]
+    fn encode_into(&self, out: &mut dyn ByteSink) -> Result<usize, CdnCacheError> {
+        let bare = match self.cache {
+            CacheIdentifier::Token(t) => BareItem::Token(t),
+            CacheIdentifier::String(s) => BareItem::String(s),
+        };
+        let mut params: [sfv::ParamEntry<'_>; 8] = [(b"", BareItem::Boolean(true)); 8];
+        let mut n = 0usize;
+        if self.hit {
+            params[n] = (b"hit", BareItem::Boolean(true));
+            n += 1;
+        }
+        if let Some(fwd) = self.fwd {
+            params[n] = (b"fwd", BareItem::Token(fwd.as_token()));
+            n += 1;
+        }
+        if let Some(st) = self.fwd_status {
+            ensure!((100..=999).contains(&st), CdnCacheError::InvalidDirective);
+            params[n] = (b"fwd-status", BareItem::Integer(st as i64));
+            n += 1;
+        }
+        if let Some(ttl) = self.ttl {
+            params[n] = (b"ttl", BareItem::Integer(ttl));
+            n += 1;
+        }
+        if let Some(stored) = self.stored {
+            params[n] = (b"stored", BareItem::Boolean(stored));
+            n += 1;
+        }
+        if let Some(collapsed) = self.collapsed {
+            params[n] = (b"collapsed", BareItem::Boolean(collapsed));
+            n += 1;
+        }
+        if let Some(key) = self.key {
+            params[n] = (b"key", BareItem::String(key));
+            n += 1;
+        }
+        if let Some(detail) = self.detail {
+            params[n] = (b"detail", if self.detail_is_token { BareItem::Token(detail) } else { BareItem::String(detail) });
+            n += 1;
+        }
+        sfv::encode_item(bare, &params[..n], out).map_err(CdnCacheError::from)
+    }
+
+    /// Transactionally encodes this [`CacheStatusEntry`] as an RFC 9651 Structured Field Item into `out`.
+    #[inline(always)]
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CdnCacheError> {
+        self.encode_into(&mut crate::sink::DynSinkRef(out))
+    }
+}
+
+/// Zero-copy streaming iterator over RFC 9211 `Cache-Status` list entries.
+#[derive(Clone, Debug)]
+pub struct CacheStatusIter<'a> {
+    inner: sfv::ListIter<'a>,
+}
+
+impl<'a> Iterator for CacheStatusIter<'a> {
+    type Item = Result<CacheStatusEntry<'a>, CdnCacheError>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let res = self.inner.next()?;
+        Some(res.map_err(CdnCacheError::from).and_then(CacheStatusEntry::from_sfv_member))
+    }
+}
+
+impl core::iter::FusedIterator for CacheStatusIter<'_> {}
+
+/// Parses an RFC 9211 `Cache-Status` Structured Field List into a zero-copy [`CacheStatusIter`].
+#[inline(always)]
+pub const fn parse_cache_status(input: &[u8]) -> CacheStatusIter<'_> {
+    CacheStatusIter { inner: sfv::parse_list(input) }
+}
+
+#[inline(never)]
+fn encode_cache_status_dyn(entries: &[CacheStatusEntry<'_>], out: &mut dyn ByteSink) -> Result<usize, CdnCacheError> {
+    ensure!(!entries.is_empty(), CdnCacheError::Empty);
+    write_atomic(out, |s| {
+        for (i, entry) in entries.iter().enumerate() {
+            if i > 0 {
+                s.try_extend_from_slice(b", ")?;
+            }
+            let _ = entry.encode_into(s)?;
+        }
+        Ok(())
+    })
+}
+
+/// Transactionally validates and encodes a slice of [`CacheStatusEntry`] items as an RFC 9211 `Cache-Status` header value into `out`.
+#[inline(always)]
+pub fn encode_cache_status<S: ByteSink + ?Sized>(entries: &[CacheStatusEntry<'_>], out: &mut S) -> Result<usize, CdnCacheError> {
+    encode_cache_status_dyn(entries, &mut crate::sink::DynSinkRef(out))
+}
+
+/// Zero-copy validated RFC 9211 `Cache-Status` header wrapper implementing [`TypedHeader`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CacheStatus<'a> {
+    raw: &'a [u8],
+    count: usize,
+}
+
+impl<'a> CacheStatus<'a> {
+    /// Validates a complete RFC 9211 `Cache-Status` header value in a single zero-allocation pass.
+    pub fn parse(input: &'a [u8]) -> Result<Self, CdnCacheError> {
+        let s = trim_ows(input);
+        ensure!(!s.is_empty(), CdnCacheError::Empty);
+        let mut count = 0usize;
+        for res in parse_cache_status(s) {
+            let _ = res?;
+            count += 1;
+        }
+        ensure!(count > 0, CdnCacheError::Empty);
+        Ok(Self { raw: s, count })
+    }
+
+    /// Returns the number of cache-hop entries in this `Cache-Status` header.
+    #[inline(always)]
+    pub const fn len(&self) -> usize {
+        self.count
+    }
+
+    /// Returns `true` if this `Cache-Status` header contains zero entries.
+    #[inline(always)]
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Returns the validated raw header bytes.
+    #[inline(always)]
+    pub const fn as_bytes(&self) -> &'a [u8] {
+        self.raw
+    }
+
+    /// Returns a zero-copy iterator over all validated [`CacheStatusEntry`] items.
+    #[inline(always)]
+    pub const fn iter(&self) -> CacheStatusIter<'a> {
+        parse_cache_status(self.raw)
+    }
+
+    /// Transactionally encodes this validated `Cache-Status` header into `out`.
+    #[inline]
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CdnCacheError> {
+        write_atomic(out, |s| Ok(s.try_extend_from_slice(self.raw)?))
+    }
+}
+
+impl<'a> TypedHeader<'a> for CacheStatus<'a> {
+    type DecodeError = CdnCacheError;
+    type EncodeError = CdnCacheError;
+    const NAME: TypedHeaderName = TypedHeaderName::Custom(b"cache-status");
+
+    #[inline]
+    fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> {
+        Self::parse(value)
+    }
+
+    #[inline]
+    fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> {
+        Self::encode(self, out)
+    }
+}

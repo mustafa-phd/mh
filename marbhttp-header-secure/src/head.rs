@@ -529,6 +529,16 @@ impl RequestHead {
         self.target = resolved;
         Ok(())
     }
+    #[doc = "Strips sensitive headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `Cookie2`, sensitive-flagged entries, and `Referer` on HTTPS/WSS downgrade) when redirecting cross-origin or downgrading scheme from `from_uri` to `to_uri`."]
+    #[inline]
+    pub fn sanitize_redirect(&mut self, from_uri: &[u8], to_uri: &[u8]) -> Result<crate::redirect::RedirectRelation, crate::redirect::RedirectError> {
+        crate::redirect::sanitize_redirect_headers(&mut self.headers, from_uri, to_uri)
+    }
+    #[doc = "Strips sensitive headers on redirect from `from_uri` to `to_uri` according to `config`."]
+    #[inline]
+    pub fn sanitize_redirect_with_config(&mut self, from_uri: &[u8], to_uri: &[u8], config: &crate::redirect::RedirectSanitizeConfig) -> Result<crate::redirect::RedirectRelation, crate::redirect::RedirectError> {
+        crate::redirect::sanitize_redirect_headers_with_config(&mut self.headers, from_uri, to_uri, config)
+    }
     #[doc = "Validates against `cfg` and encodes this HTTP/1.x request head into `out` atomically."]
     #[inline]
     pub fn encode_http1<S: ByteSink + ?Sized>(&self, cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> {
