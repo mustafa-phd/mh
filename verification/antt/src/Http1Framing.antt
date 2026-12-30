@@ -1,0 +1,191 @@
+-- HTTP/1.1 Message Framing & Keep-Alive Invariants (RFC 9112 §6.3)
+--
+-- Stage 1 formal model only (does not by itself claim Rust or Rattle code parity;
+-- Stage 2 must compile and verify the corresponding .rt implementation).
+--
+-- Rust module mapping:
+--   - marbhttp-header-secure/src/types.rs:
+--       * ResponseFraming
+--       * no_body_status
+--       * is_connect_2xx
+--       * is_no_body_response
+--       * response_framing_impl
+--       * keep_alive_resp_impl
+--   - marbhttp-header-secure/src/validate.rs:
+--       * FramingState (Content-Length + Transfer-Encoding mutual exclusion)
+--
+-- Open Stage 2 .rt binding items:
+--   - [ ] Bind ResponseFraming / response_framing_impl to a verified .rt crate under verification/rattle/
+--   - [ ] Bind FramingState CL+TE rejection to a verified .rt crate under verification/rattle/
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+
+-- Minimal self-contained propositional equality and booleans so this project
+-- checks with zero external mounts or machine-specific paths.
+
+infix 4 ◌≡◌
+abbrev pub ◌≡◌ {ℓ} : {A : Type ℓ} → A → A → Type ℓ
+◌≡◌ {A = A} a b = (i : 𝕀) → A [ i = 0 ↦ a | i = 1 ↦ b ]
+
+abbrev pub refl {ℓ} : {A : Type ℓ} {a : A} → a ≡ a
+refl {a = a} = λ _. a
+
+pub data Bool : Type 0 where
+  false true : Bool
+
+abbrev pub not : Bool → Bool
+not true = false
+not false = true
+
+infixl 35 ◌&&◌
+abbrev pub ◌&&◌ : Bool → Bool → Bool
+true && b = b
+false && b = false
+
+infixl 30 ◌||◌
+abbrev pub ◌||◌ : Bool → Bool → Bool
+true || b = true
+false || b = b
+
+abbrev pub cond {ℓ} : {A : Type ℓ} → Bool → A → A → A
+cond true x y = x
+cond false x y = y
+
+pub data Option (A : Type 0) : Type 0 where
+  none : Option A
+  some : A → Option A
+
+-- Native boolean comparisons built via `omega`-friendly structural helpers or
+-- directly via Prim.Native.Nat predicates. For decidable checks in the model,
+-- we define a small native-Nat equality and less-than test.
+
+pub data RequestMethod : Type 0 where
+  head : RequestMethod
+  connect : RequestMethod
+  other : RequestMethod
+
+pub data ResponseFraming : Type 0 where
+  noBody : ResponseFraming
+  contentLength : ℕ → ResponseFraming
+  chunked : ResponseFraming
+  closeDelimited : ResponseFraming
+
+pub data FramingVerdict : Type 0 where
+  accept : ResponseFraming → FramingVerdict
+  rejectAmbiguousClTe : FramingVerdict
+
+-- Models marbhttp-header-secure/src/validate.rs:
+-- Reject any HTTP/1.1 message that carries both Content-Length and Transfer-Encoding.
+abbrev pub validate_cl_te : Option ℕ → Bool → ResponseFraming → FramingVerdict
+validate_cl_te (some _) true _ = rejectAmbiguousClTe
+validate_cl_te none true f = accept f
+validate_cl_te _ false f = accept f
+
+-- Models marbhttp-header-secure/src/types.rs::is_no_body_response (propositional inputs):
+--   no_body_status: status < 200 || status == 204 || status == 304
+--   is_connect_2xx: method == CONNECT && 200 <= status < 300
+abbrev pub is_no_body_response : Bool → Bool → RequestMethod → Bool
+is_no_body_response status_no_body _ head = true
+is_no_body_response status_no_body status_2xx connect = status_2xx || status_no_body
+is_no_body_response status_no_body _ other = status_no_body
+
+-- Models marbhttp-header-secure/src/types.rs::response_framing_impl:
+abbrev pub response_framing : Option ℕ → Bool → Bool → Bool → RequestMethod → ResponseFraming
+response_framing cl is_chunked status_no_body status_2xx method =
+  cond (is_no_body_response status_no_body status_2xx method)
+    noBody
+    (cond is_chunked
+      chunked
+      (elim cl [
+        none ↦ closeDelimited
+      | some n ↦ contentLength n
+      ]))
+
+abbrev pub is_close_delimited : ResponseFraming → Bool
+is_close_delimited closeDelimited = true
+is_close_delimited noBody = false
+is_close_delimited (contentLength _) = false
+is_close_delimited chunked = false
+
+-- Models marbhttp-header-secure/src/types.rs::keep_alive_resp_impl:
+--   !is_status_101 && !is_connect_2xx && conn_persists && framing != CloseDelimited
+abbrev pub keep_alive_response :
+    Bool → Bool → Option ℕ → Bool → Bool → Bool → RequestMethod → Bool
+keep_alive_response is_101 conn_persists cl is_chunked status_no_body status_2xx method =
+  not is_101
+    && not (elim method [ connect ↦ status_2xx | head ↦ false | other ↦ false ])
+    && conn_persists
+    && not (is_close_delimited (response_framing cl is_chunked status_no_body status_2xx method))
+
+-- Theorem 1 (marbhttp-header-secure/src/validate.rs):
+-- Any message carrying both Content-Length and Transfer-Encoding is rejected.
+pub cl_and_te_rejected :
+    (n : ℕ) (f : ResponseFraming) → validate_cl_te (some n) true f ≡ rejectAmbiguousClTe
+cl_and_te_rejected n f = refl
+
+-- Theorem 2 (marbhttp-header-secure/src/types.rs::response_framing_impl):
+-- Any HEAD response has NoBody framing regardless of Content-Length or chunked flags.
+pub head_forces_no_body :
+    (cl : Option ℕ) (is_chunked status_no_body status_2xx : Bool)
+    → response_framing cl is_chunked status_no_body status_2xx head ≡ noBody
+head_forces_no_body cl is_chunked status_no_body status_2xx = refl
+
+-- Theorem 3 (marbhttp-header-secure/src/types.rs::response_framing_impl):
+-- Any 2xx CONNECT tunnel response has NoBody framing.
+pub connect_2xx_forces_no_body :
+    (cl : Option ℕ) (is_chunked status_no_body : Bool)
+    → response_framing cl is_chunked status_no_body true connect ≡ noBody
+connect_2xx_forces_no_body cl is_chunked status_no_body = refl
+
+-- Theorem 4 (marbhttp-header-secure/src/types.rs::response_framing_impl):
+-- Any 1xx, 204, or 304 response (status_no_body = true) has NoBody framing for every method.
+pub no_body_status_forces_no_body :
+    (cl : Option ℕ) (is_chunked status_2xx : Bool) (m : RequestMethod)
+    → response_framing cl is_chunked true status_2xx m ≡ noBody
+no_body_status_forces_no_body cl is_chunked status_2xx head = refl
+no_body_status_forces_no_body cl is_chunked true connect = refl
+no_body_status_forces_no_body cl is_chunked false connect = refl
+no_body_status_forces_no_body cl is_chunked status_2xx other = refl
+
+-- Theorem 5 (marbhttp-header-secure/src/types.rs::response_framing_impl):
+-- For a body-bearing response with chunked TE, Chunked takes precedence over Content-Length.
+pub chunked_framing_when_body_allowed :
+    (cl : Option ℕ)
+    → response_framing cl true false false other ≡ chunked
+chunked_framing_when_body_allowed cl = refl
+
+-- Theorem 6 (marbhttp-header-secure/src/types.rs::response_framing_impl):
+-- For a body-bearing non-chunked response with no Content-Length, framing is CloseDelimited.
+pub missing_cl_and_te_is_close_delimited :
+    response_framing none false false false other ≡ closeDelimited
+missing_cl_and_te_is_close_delimited = refl
+
+-- Theorem 7 (marbhttp-header-secure/src/types.rs::keep_alive_resp_impl):
+-- Status 101 Switching Protocols always disables keep-alive.
+pub status_101_disables_keep_alive :
+    (conn_persists : Bool) (cl : Option ℕ) (is_chunked status_no_body status_2xx : Bool) (m : RequestMethod)
+    → keep_alive_response true conn_persists cl is_chunked status_no_body status_2xx m ≡ false
+status_101_disables_keep_alive conn_persists cl is_chunked status_no_body status_2xx m = refl
+
+-- Theorem 8 (marbhttp-header-secure/src/types.rs::keep_alive_resp_impl):
+-- A 2xx CONNECT tunnel response always disables HTTP keep-alive.
+pub connect_2xx_disables_keep_alive :
+    (is_101 conn_persists : Bool) (cl : Option ℕ) (is_chunked status_no_body : Bool)
+    → keep_alive_response is_101 conn_persists cl is_chunked status_no_body true connect ≡ false
+connect_2xx_disables_keep_alive true conn_persists cl is_chunked status_no_body = refl
+connect_2xx_disables_keep_alive false conn_persists cl is_chunked status_no_body = refl
+
+-- Theorem 9 (marbhttp-header-secure/src/types.rs::keep_alive_resp_impl):
+-- A close-delimited response (no CL, not chunked, body-bearing) always disables keep-alive.
+pub close_delimited_disables_keep_alive :
+    (is_101 conn_persists : Bool)
+    → keep_alive_response is_101 conn_persists none false false false other ≡ false
+close_delimited_disables_keep_alive true conn_persists = refl
+close_delimited_disables_keep_alive false true = refl
+close_delimited_disables_keep_alive false false = refl
+
+-- Theorem 10 (marbhttp-header-secure/src/types.rs::no_body_status arithmetic property):
+-- Any 1xx status code (100 <= code < 200) is strictly below 200 and distinct from 204 and 304.
+pub status_1xx_lt_200 :
+    (code : ℕ) → 100 ≤ code → code < 200 → (code < 204) × (code < 304)
+status_1xx_lt_200 code hlo hhi = (omega, omega)

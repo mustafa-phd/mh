@@ -18,6 +18,9 @@ Runs automated static guardrails across the marbhttp workspace:
      - Zero `.unwrap()`, `todo!(`, or `unimplemented!(` anywhere in library src/ (outside comments).
      - Zero `.expect(`, `panic!(`, or `unreachable!(` in hot parser/decoder/encoder paths, and
        zero new unapproved occurrences in any library src/ file.
+  4. Proof-shortcut sweep across `.antt`, `.rt`, `BUILD.bazel`/`MODULE.bazel`/`*.bzl`,
+     `antt-project.json`, and `verification/**/*.sh`:
+     - Zero `unproved`, `proved = False`, `--unproved`, or `axiom` (`"axioms"`).
 
 Options:
   --feature-matrix  Also run `--no-default-features`, `--no-default-features --features alloc`,
@@ -53,6 +56,8 @@ forbidden_attr_re = re.compile(r'#!?\[(allow\(|ignore(\]| |=|\()|rustfmt::skip\]
 inline_cfg_test_re = re.compile(r'#!?\[cfg\(.*test')
 always_banned_panic_re = re.compile(r'\.unwrap\s*\(|\b(?:todo|unimplemented)!\s*[(\[{]')
 cold_only_panic_re = re.compile(r'\.expect\s*\(|\b(?:panic|unreachable)!\s*[(\[{]')
+proof_shortcut_re = re.compile(r'--unproved\b|\bunproved\b|\bproved\s*=\s*False\b|\baxiom\b')
+antt_project_axioms_re = re.compile(r'"axioms"\s*:')
 
 # Audited cold/infallible sites in marbhttp-*/src/ (NOT hot parser paths).
 # Any new `.expect(`, `panic!(`, or `unreachable!(` outside these files fails loudly.
@@ -100,6 +105,7 @@ hot_parser_files = {
 errors = []
 files_scanned = 0
 lib_src_scanned = 0
+verification_files_scanned = 0
 
 def walk_rs(base_dir):
     for root, dirs, files in os.walk(base_dir):
@@ -143,6 +149,33 @@ for r in roots:
                     elif rel not in audited_cold_panic_files:
                         errors.append(f"unaudited-panic-op: {rel}:{lineno}: {line.strip()}")
 
+# 4. Formal verification proof-shortcut sweep across .antt, .rt, Bazel files, antt-project.json, and verification/ scripts
+bazel_names = {"BUILD", "BUILD.bazel", "MODULE.bazel"}
+skip_dirs = {".git", "target", "third_party"}
+for root, dirs, files in os.walk("."):
+    dirs[:] = sorted(
+        d for d in dirs
+        if d not in skip_dirs and not d.startswith("bazel-")
+    )
+    rel_root = os.path.relpath(root, ".").replace("\\", "/")
+    if rel_root.startswith("bench/competitors_ext"):
+        dirs[:] = []
+        continue
+    for fn in sorted(files):
+        rel = os.path.join(rel_root, fn).replace("\\", "/") if rel_root != "." else fn
+        is_formal_src = fn.endswith((".antt", ".rt", ".bzl")) or fn in bazel_names
+        is_antt_cfg = fn == "antt-project.json"
+        is_verif_script = rel.startswith("verification/") and fn.endswith(".sh")
+        if not (is_formal_src or is_antt_cfg or is_verif_script):
+            continue
+        verification_files_scanned += 1
+        with open(os.path.join(root, fn), "r", encoding="utf-8") as fh:
+            for lineno, line in enumerate(fh, 1):
+                if proof_shortcut_re.search(line):
+                    errors.append(f"proof-shortcut: {rel}:{lineno}: {line.strip()}")
+                elif is_antt_cfg and antt_project_axioms_re.search(line):
+                    errors.append(f"proof-shortcut-axioms-config: {rel}:{lineno}: {line.strip()}")
+
 if errors:
     sys.stderr.write(f"[guardrails] FAILED: {len(errors)} violation(s) found:\n")
     for err in errors:
@@ -150,8 +183,9 @@ if errors:
     sys.exit(1)
 
 print(
-    f"[guardrails] OK: {files_scanned} Rust files scanned ({lib_src_scanned} library src files); "
-    f"0 forbidden attributes, 0 inline #[cfg(test)], 0 hot-path/unaudited panic ops."
+    f"[guardrails] OK: {files_scanned} Rust files scanned ({lib_src_scanned} library src files), "
+    f"{verification_files_scanned} verification files scanned; "
+    f"0 forbidden attributes, 0 inline #[cfg(test)], 0 hot-path/unaudited panic ops, 0 proof shortcuts."
 )
 PY
 

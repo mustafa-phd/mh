@@ -12,6 +12,7 @@ Guardrails for contributors and automated coding agents working in `mustafa-phd/
   - **Zero forbidden attributes**: no `#[allow(...)]`, `#[ignore]`, or `#[rustfmt::skip]` (inner or outer) in `marbhttp-*` or `bench`.
   - **Zero inline `#[cfg(test)]` modules**: no inline `#[cfg(*test*)]` blocks in `src/` across any of the 6 `marbhttp-*` library crates (keep tests in `tests/`).
   - **Panic-freedom in library `src/`**: zero `.unwrap()`, `todo!(`, or `unimplemented!(` in `marbhttp-*/src/`, and zero `.expect(`, `panic!(`, or `unreachable!(` in hot parser/decoder/encoder paths or outside audited cold/infallible sites.
+  - **Zero formal proof shortcuts**: no `unproved`, `proved = False`, `--unproved`, or `axiom` (`"axioms"`) in any `.antt`, `.rt`, `BUILD.bazel`, `MODULE.bazel`, `*.bzl`, `antt-project.json`, or `verification/` script.
 - **Lightweight workflows**: keep `.github/workflows/` lightweight auto-merge only (do not modify `.github/workflows/instant-merge.yml` or add heavy CI jobs).
 
 ## Required Local Verification
@@ -74,7 +75,28 @@ cargo clippy --no-deps -p marbhttp-h3 --features tokio-quiche --all-targets -- -
 cargo test -p marbhttp-h3 --features tokio-quiche --lib --tests
 # Requires nightly toolchain with miri and rust-src components
 bash scripts/miri_verify.sh --quick
+# Requires standalone `antt` binary on PATH (see Formal Verification below)
+antt check --no-cache verification/antt/src
 ```
+
+## Formal Verification (Staged AnTT & Rattle)
+
+Formal verification is intentionally decoupled from the 7-crate Cargo workspace and staged into two phases so engineers can prove protocol invariants immediately without waiting for a 4–6 hour from-source Rattle compiler bootstrap:
+
+- **Stage 1 — Standalone AnTT (`verification/antt/`)**: Build or locate the standalone `antt` CLI from `anthropics/rattle` (`antt/` crate) and verify all `.antt` protocol models with zero open goals:
+  ```bash
+  bash verification/antt/setup_antt.sh
+  antt check --no-cache verification/antt/src
+  ```
+- **Stage 2 — Cached Rattle Bazel Sidecar (`verification/rattle/`)**: Import a pre-built x86-64 Linux Rattle bootstrap artifact outside the git tree and compile/verify `.rt` targets with Bazelisk:
+  ```bash
+  bash verification/rattle/setup_rattle.sh --archive /path/to/rattle-x86_64-linux-bootstrap.tar.zst
+  # Or point to an existing bootstrapped Rattle checkout:
+  bash verification/rattle/setup_rattle.sh --rattle-dir /path/to/rattle
+  ```
+- **Proof-shortcut prohibition**: `scripts/verify_guardrails.sh` (invoked by `.githooks/pre-commit`) strictly bans `unproved`, `proved = False`, `--unproved`, and `axiom` (`"axioms"`) across all `.antt`, `.rt`, Bazel, `antt-project.json`, and `verification/` script files. Every `.rt` function must carry complete `requires` and `ensures` contracts.
+- **Specification-drift prevention**: Every Stage 1 `.antt` theorem must cite its corresponding Rust module path and track open Stage 2 `.rt` binding items.
+- **Promotion gate**: Stage 1 `.antt` files are formal models only. Never claim Rust or `.rt` code parity, or mark a Rattle rewrite complete, until Stage 2 compiles the `.rt` implementation and passes full AnTT proof verification via `bazel build` with exit code `0`.
 
 Optional official upstream corpora verification (downloads pinned `http2jp/hpack-test-case`, `httpwg/structured-field-tests`, WPT `urltestdata.json`, `qpackers/qifs`, `narfindustries/http-garden`, `nodejs/llhttp`, WPT `eventsource`, and `kazu-yamamoto/h3spec` into a local cache without dirtying the git tree):
 
