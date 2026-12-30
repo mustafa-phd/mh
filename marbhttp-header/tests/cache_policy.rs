@@ -517,3 +517,181 @@ fn precomputed_freshness_and_age_match_standalone_calculators() {
     assert_eq!(meta_exp.freshness_lifetime(), 600);
     assert_eq!(meta_exp.time_to_live(T0 + 250), 350);
 }
+
+#[test]
+fn expires_zero_not_overwritten_and_malformed_req_cc_pragma_fallback() {
+    let req = CacheRequest::new(b"GET", b"/expires-order", &[]);
+    // Earlier invalid `Expires: 0` followed by valid future `Expires` must stay expired (RFC 9111 §5.3).
+    let resp_invalid_first = CacheResponse::new(200, &[(b"Date", DATE_T0), (b"Expires", b"0"), (b"Expires", DATE_PLUS_10M)]);
+    let meta_inv = CachePolicyMeta::evaluate(&req, &resp_invalid_first, CacheOptions::shared(), T0, T0);
+    assert!(meta_inv.is_storable());
+    assert_eq!(meta_inv.expires(), None);
+    assert_eq!(meta_inv.freshness_lifetime(), 0);
+    assert!(meta_inv.stale(T0));
+
+    // Later invalid `Expires: 0` after a valid `Expires` also forces already-expired.
+    let resp_invalid_second = CacheResponse::new(200, &[(b"Date", DATE_T0), (b"Expires", DATE_PLUS_10M), (b"Expires", b"0")]);
+    let meta_inv2 = CachePolicyMeta::evaluate(&req, &resp_invalid_second, CacheOptions::shared(), T0, T0);
+    assert!(meta_inv2.is_storable());
+    assert_eq!(meta_inv2.expires(), None);
+    assert_eq!(meta_inv2.freshness_lifetime(), 0);
+
+    // CacheOptions builders and getters (including >100 clamping).
+    let opts = CacheOptions::new().with_shared(false).with_heuristic_percent(150).with_heuristic_max_age(900).with_max_stored_bytes(4096);
+    assert_eq!(opts, CacheOptions::default().with_shared(false).with_heuristic_percent(100).with_heuristic_max_age(900).with_max_stored_bytes(4096));
+
+    // CachePolicyMeta getters & stale extensions coverage.
+    let date = parse_http_date(DATE_T0).unwrap();
+    let lm = parse_http_date(DATE_MINUS_1000S).unwrap();
+    let exp = parse_http_date(DATE_PLUS_10M).unwrap();
+    let resp_full = CacheResponse::new(
+        200,
+        &[(b"Date", DATE_T0), (b"Last-Modified", DATE_MINUS_1000S), (b"Expires", DATE_PLUS_10M), (b"Cache-Control", b"public, max-age=60, immutable, stale-while-revalidate=30, stale-if-error=120"), (b"Vary", b"*")],
+    );
+    let meta = CachePolicyMeta::evaluate(&req, &resp_full, opts, T0, T0);
+    assert_eq!(meta.options(), opts);
+    assert_eq!(meta.status(), 200);
+    assert_eq!(meta.date(), Some(date));
+    assert_eq!(meta.last_modified(), Some(lm));
+    assert_eq!(meta.expires(), Some(exp));
+    assert!(meta.response_cache_control().public());
+    assert!(meta.vary_any());
+    assert!(meta.is_immutable());
+    assert!(meta.stale_while_revalidate(T0 + 70));
+    assert!(!meta.stale_while_revalidate(T0 + 90));
+    assert!(meta.stale_if_error(T0 + 170));
+    assert!(!meta.stale_if_error(T0 + 180));
+    assert!(meta.stale_if_error_with_request(parse_cache_control(b"stale-if-error=300").unwrap(), T0 + 300));
+    assert!(!meta.stale_if_error_with_request(parse_cache_control(b"stale-if-error=300").unwrap(), T0 + 360));
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn revalidated_policy_at_rfc9111_edge_cases_and_full_api() {
+    use marbhttp_header::cache::CachePolicy;
+
+    let req = CacheRequest::new(b"GET", b"/article", &[(b"Accept-Encoding", b"gzip")]);
+    let date_t0 = parse_http_date(DATE_T0).unwrap();
+    let date_t1 = parse_http_date(DATE_PLUS_10M).unwrap();
+    let date_lm = parse_http_date(DATE_MINUS_1000S).unwrap();
+
+    // 1. Non-storable cached response must NEVER be resurrected by a 304.
+    let resp_ns = CacheResponse::new(200, &[(b"Date", DATE_T0), (b"Cache-Control", b"no-store")]);
+    let ns_policy = CachePolicy::new(&req, &resp_ns, T0);
+    assert!(!ns_policy.is_storable());
+    let resp_304_pub = CacheResponse::new(304, &[(b"Date", DATE_PLUS_10M), (b"Cache-Control", b"public, max-age=3600")]);
+    let res_still_ns = ns_policy.revalidated_policy_at(&req, &resp_304_pub, T0 + 598, T0 + 600);
+    assert!(!res_still_ns.modified);
+    assert!(!res_still_ns.policy.is_storable());
+    assert!(!res_still_ns.policy.satisfies_without_revalidation(&req, T0 + 600));
+
+    // A full 200 OK replacement on a non-storable policy creates a fresh storable policy.
+    let resp_200 = CacheResponse::new(200, &[(b"Date", DATE_T0), (b"Last-Modified", DATE_MINUS_1000S), (b"Expires", DATE_PLUS_10M), (b"Cache-Control", b"public, max-age=60")]);
+    let res_replaced = ns_policy.revalidated_policy_at(&req, &resp_200, T0, T0);
+    assert!(res_replaced.modified);
+    assert!(res_replaced.policy.is_storable());
+    let policy = res_replaced.policy;
+
+    // Verify all CachePolicy getter delegations.
+    assert_eq!(policy.meta().status(), 200);
+    assert_eq!(policy.options(), CacheOptions::shared());
+    assert_eq!(policy.status(), 200);
+    assert!(policy.response_cache_control().public());
+    assert_eq!(policy.date(), Some(date_t0));
+    assert_eq!(policy.last_modified(), Some(date_lm));
+    assert_eq!(policy.expires(), Some(date_t1));
+    assert!(policy.can_revalidate());
+
+    // 2. 304 omitting `Date` preserves stored `Date` (RFC 9111 §3.2) and keeps Expires/heuristic accurate.
+    let resp_304_no_date = CacheResponse::new(304, &[(b"Cache-Control", b"public, max-age=180")]);
+    let t1 = T0 + 120;
+    let res_keep_date = policy.revalidated_policy_at(&req, &resp_304_no_date, t1 - 2, t1);
+    assert!(!res_keep_date.modified);
+    assert!(res_keep_date.policy.is_storable());
+    assert_eq!(res_keep_date.policy.date(), Some(date_t0));
+    assert_eq!(res_keep_date.policy.age(t1), 2); // response_delay = 2, not (t1 - T0)
+    assert_eq!(res_keep_date.policy.freshness_lifetime(), 180);
+    assert!(res_keep_date.policy.satisfies_without_revalidation(&req, t1 + 100));
+
+    // When stored response only had Date (no ETag/Last-Modified), 304 omitting Date preserves Date for revalidation_headers.
+    let resp_date_only = CacheResponse::new(200, &[(b"Date", DATE_T0), (b"Expires", DATE_PLUS_10M)]);
+    let p_date_only = CachePolicy::new(&req, &resp_date_only, T0);
+    let resp_304_empty = CacheResponse::new(304, &[]);
+    let res_preserved = p_date_only.revalidated_policy_at(&req, &resp_304_empty, t1, t1);
+    assert!(!res_preserved.modified);
+    assert!(res_preserved.policy.is_storable());
+    assert_eq!(res_preserved.policy.date(), Some(date_t0));
+    assert_eq!(res_preserved.policy.freshness_lifetime(), 600);
+    assert_eq!(res_preserved.policy.revalidation_headers().if_modified_since(), Some(DATE_T0));
+
+    // 3. 304 updating Expires, Last-Modified, and Age updates freshness & validators accurately.
+    let resp_304_upd = CacheResponse::new(304, &[(b"Date", DATE_PLUS_10M), (b"Last-Modified", DATE_T0), (b"Expires", b"0"), (b"Age", b"5")]);
+    let res_upd = p_date_only.revalidated_policy_at(&req, &resp_304_upd, T0 + 599, T0 + 600);
+    assert!(!res_upd.modified);
+    assert!(res_upd.policy.is_storable());
+    assert_eq!(res_upd.policy.date(), Some(date_t1));
+    assert_eq!(res_upd.policy.last_modified(), Some(date_t0));
+    assert_eq!(res_upd.policy.expires(), None);
+    assert_eq!(res_upd.policy.freshness_lifetime(), 0);
+    assert_eq!(res_upd.policy.age(T0 + 600), 6); // Age(5) + delay(1)
+
+    // 4. Policy without any validators has can_revalidate() == false and empty RevalidationHeaders.
+    let resp_no_val = CacheResponse::new(200, &[(b"Cache-Control", b"public, max-age=60")]);
+    let p_no_val = CachePolicy::new(&req, &resp_no_val, T0);
+    assert!(!p_no_val.can_revalidate());
+    assert!(p_no_val.revalidation_headers().is_empty());
+
+    // 5. Malformed request Cache-Control must NOT suppress Pragma: no-cache fallback (RFC 9111 §5.4).
+    assert_eq!(parse_cache_control(b"max-age=\"unterminated"), Err(marbhttp_header::cond::CondError::InvalidCacheControl));
+    assert_eq!(parse_cache_control(b"=bad"), Err(marbhttp_header::cond::CondError::InvalidCacheControl));
+    let req_bad_cc_before = CacheRequest::new(b"GET", b"/article", &[(b"Cache-Control", b"max-age=\"unterminated"), (b"Pragma", b"no-cache")]);
+    let req_bad_cc_after = CacheRequest::new(b"GET", b"/article", &[(b"Pragma", b"no-cache"), (b"Cache-Control", b"=bad")]);
+    assert!(!policy.satisfies_without_revalidation(&req_bad_cc_before, T0 + 10));
+    assert!(!policy.satisfies_without_revalidation(&req_bad_cc_after, T0 + 10));
+
+    // Same check when the policy has Vary headers (exercises the Vary loop in match_request_inner).
+    let resp_vary = CacheResponse::new(200, &[(b"Date", DATE_T0), (b"Cache-Control", b"public, max-age=60"), (b"Vary", b"Accept-Encoding")]);
+    let p_vary = CachePolicy::new(&req, &resp_vary, T0);
+    let req_vary_bad_cc = CacheRequest::new(b"GET", b"/article", &[(b"Accept-Encoding", b"gzip"), (b"Cache-Control", b"=bad"), (b"Pragma", b"no-cache")]);
+    assert!(!p_vary.satisfies_without_revalidation(&req_vary_bad_cc, T0 + 10));
+}
+
+#[test]
+fn workspace_reexports_smoke() {
+    use marbhttp_header::{
+        altsvc::AltSvc, csp::ContentSecurityPolicy, digest::ContentDigest, trace_context::Traceparent, AcceptRanges, AccessControlAllowCredentials, AccessControlExposeHeaders, AccessControlMaxAge, Connection,
+        ContentLength, Expires, Host, IfModifiedSince, IfUnmodifiedSince, LastModified, Location, MaxForwards, ProxyAuthorization, Referer, Server, TransferEncoding, TypedHeader, UserAgent,
+    };
+
+    assert_eq!(AltSvc::parse(b"h3=\":443\"; ma=3600").unwrap().iter().count(), 1);
+    assert_eq!(ContentSecurityPolicy::parse(b"default-src 'self'").unwrap().first_policy().directives().count(), 1);
+    assert_eq!(ContentDigest::parse(b"sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:").unwrap().iter().count(), 1);
+    assert_eq!(Traceparent::parse(b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").unwrap().trace_flags, 1);
+
+    assert_eq!(AcceptRanges::decode(b"bytes").unwrap().as_bytes(), b"bytes");
+    assert_eq!(AccessControlAllowCredentials::decode(b"true").unwrap(), AccessControlAllowCredentials(true));
+    assert_eq!(AccessControlExposeHeaders::decode(b"X-Req-Id").unwrap().0.iter().count(), 1);
+    assert_eq!(AccessControlMaxAge::decode(b"600").unwrap().0, 600);
+    assert!(Connection::decode(b"keep-alive").unwrap().has_keep_alive());
+    assert_eq!(ContentLength::decode(b"123").unwrap().0, 123);
+    assert_eq!(Expires::decode(DATE_T0).unwrap().0, parse_http_date(DATE_T0).unwrap());
+    assert_eq!(Host::decode(b"example.com").unwrap().as_bytes(), b"example.com");
+    assert_eq!(IfModifiedSince::decode(DATE_T0).unwrap().0, parse_http_date(DATE_T0).unwrap());
+    assert_eq!(IfUnmodifiedSince::decode(DATE_T0).unwrap().0, parse_http_date(DATE_T0).unwrap());
+    assert_eq!(LastModified::decode(DATE_T0).unwrap().0, parse_http_date(DATE_T0).unwrap());
+    assert_eq!(Location::decode(b"/next").unwrap().as_bytes(), b"/next");
+    assert_eq!(MaxForwards::decode(b"5").unwrap().0, 5);
+    assert!(ProxyAuthorization::decode(b"Basic dXNlcjpwYXNz").is_ok());
+    assert_eq!(Referer::decode(b"https://example.com/").unwrap().as_bytes(), b"https://example.com/");
+    assert_eq!(Server::decode(b"marb/1.0").unwrap().as_bytes(), b"marb/1.0");
+    assert_eq!(TransferEncoding::decode(b"chunked").unwrap().lines(), &[b"chunked".as_slice()]);
+    assert_eq!(UserAgent::decode(b"curl/8.0").unwrap().as_bytes(), b"curl/8.0");
+
+    #[cfg(feature = "alloc")]
+    {
+        let mut map = marbhttp_header::HeaderMap::new();
+        map.insert(b"X-Test", b"1").unwrap();
+        let iter: marbhttp_header::HeaderMapIntoIter = map.into_iter();
+        assert_eq!(iter.count(), 1);
+    }
+}

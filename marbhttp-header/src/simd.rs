@@ -3764,9 +3764,16 @@ fn extract_value_span(buf: &[u8], v0: usize, he: usize) -> (Span, usize) {
             }
             #[cfg(not(all(target_feature = "avx2", not(feature = "simd-tier-override"))))]
             {
-                // SAFETY: `v0 < he <= tot` so `v0` and `vs` (when `< he`) are in-bounds.
-                let vs = v0 + usize::from(unsafe { *ptr.add(v0) } == b' ');
-                if vs < he && unsafe { *ptr.add(vs) } > b' ' {
+                // SAFETY: `v0 < he <= tot` guarantees `ptr.add(v0)` is within `buf`.
+                let b0 = unsafe { *ptr.add(v0) };
+                let vs = v0 + usize::from(b0 == b' ');
+                let vs_non_ws = if vs < he {
+                    // SAFETY: `vs < he <= tot` guarantees `ptr.add(vs)` is within `buf`.
+                    unsafe { *ptr.add(vs) > b' ' }
+                } else {
+                    false
+                };
+                if vs_non_ws {
                     // SAFETY: SSE2 is baseline on x86_64 and `tot >= 16`.
                     let m = unsafe {
                         let (at, cr, lf) = (vs.min(tot - 16), _mm_set1_epi8(13), _mm_set1_epi8(10));
@@ -3783,9 +3790,12 @@ fn extract_value_span(buf: &[u8], v0: usize, he: usize) -> (Span, usize) {
                     };
                     if m != 0 {
                         let le = (vs + m.trailing_zeros() as usize).min(he);
-                        // SAFETY: `vs < le <= he <= tot`.
-                        if le > vs && unsafe { *ptr.add(le - 1) } > b' ' {
-                            return (Span { off: vs as u32, len: (le - vs) as u32 }, le);
+                        if le > vs {
+                            // SAFETY: `vs < le <= he <= tot` guarantees `ptr.add(le - 1)` is within `buf`.
+                            let last = unsafe { *ptr.add(le - 1) };
+                            if last > b' ' {
+                                return (Span { off: vs as u32, len: (le - vs) as u32 }, le);
+                            }
                         }
                     }
                 }

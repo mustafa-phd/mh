@@ -4,11 +4,11 @@ use marbhttp_header::{
     cond::{parse_etag, CacheControl, Vary},
     media::{parse_accept, parse_accept_encoding, parse_accept_language, parse_content_encoding, parse_media_type, Accept, AcceptEncoding, AcceptLanguage, OfferedLanguages, OfferedMedia},
     uri::{parse_authority_bytes, parse_target_bytes, HostKind, TargetForm},
-    ByteSink, TypedHeader,
+    ByteSink, SinkOverflow, TypedHeader,
 };
 use marbhttp_header_secure::{
     classify_known_header,
-    cookie::{SameSite, SetCookie},
+    cookie::{CookieError, SameSite, SetCookie},
     uri::_split_digit_end_port,
     KnownHeader, SliceSink,
 };
@@ -89,7 +89,7 @@ fn accept_encoding_and_media_type_staged_encoders() {
     assert_eq!(&out[..n], b"gzip, br;q=0.9, zstd;q=0.75, deflate;q=0.125, identity;q=0, *;q=0.5");
     // Overflow returns Err and does not partially write
     let mut small = [0u8; 8];
-    assert!(ae.encode(&mut SliceSink::new(&mut small)).is_err());
+    assert_eq!(ae.encode(&mut SliceSink::new(&mut small)), Err(SinkOverflow));
 
     // Empty AcceptEncoding
     let empty_ae = AcceptEncoding::default();
@@ -102,7 +102,7 @@ fn accept_encoding_and_media_type_staged_encoders() {
     assert_eq!(&out[..mn], b"text/plain");
 
     // MediaType non-canonical > 256 bytes fallback
-    #[cfg(feature = "std")]
+    #[cfg(feature = "alloc")]
     {
         let long_val = "a;b".repeat(100);
         let raw = format!("multipart/form-data;  boundary=\"{long_val}\";  charset=\"utf-8\"");
@@ -156,7 +156,7 @@ fn cache_control_canonical_order_and_vary_staging() {
     let vn = vary.encode(&mut SliceSink::new(&mut buf)).unwrap();
     assert_eq!(&buf[..vn], b"Accept-Encoding, Origin, User-Agent");
 
-    #[cfg(feature = "std")]
+    #[cfg(feature = "alloc")]
     {
         assert_eq!(cc.to_string().as_bytes(), expected.as_slice());
         let long_ce = vec!["gzip"; 70].join(",");
@@ -165,7 +165,7 @@ fn cache_control_canonical_order_and_vary_staging() {
         ce.encode(&mut cbuf).unwrap();
         assert_eq!(cbuf, vec!["gzip"; 70].join(", ").as_bytes());
     }
-    #[cfg(not(feature = "std"))]
+    #[cfg(not(feature = "alloc"))]
     {
         let ce = parse_content_encoding(b"gzip,  br").unwrap();
         let cn = ce.encode(&mut SliceSink::new(&mut buf)).unwrap();
@@ -197,10 +197,10 @@ fn set_cookie_staging_and_oversized_fallback() {
     // Overflow on oversized cookie leaves sink untouched
     let mut tiny = [0u8; 64];
     let mut tiny_sink = SliceSink::new(&mut tiny);
-    assert!(big_sc.write_to(&mut tiny_sink).is_err());
+    assert_eq!(big_sc.write_to(&mut tiny_sink), Err(CookieError::Overflow));
     assert_eq!(tiny_sink.len(), 0);
 
-    #[cfg(feature = "std")]
+    #[cfg(feature = "alloc")]
     {
         let mut vbuf = Vec::new();
         let n2 = sc.write_to(&mut vbuf).unwrap();
