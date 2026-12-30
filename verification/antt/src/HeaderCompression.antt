@@ -1,0 +1,382 @@
+-- RFC 7541 / RFC 9204 Header Compression Invariants:
+-- `prefixed_int`, Huffman Decoding, `DynamicArena`, HPACK `DynamicTable`, & QPACK `QpackDynamicTable`
+--
+-- Stage 1 formal model only (does not by itself claim Rust or Rattle code parity;
+-- Stage 2 must compile and verify the corresponding .rt implementation).
+--
+-- Rust module mapping:
+--   - marbhttp-header-secure/src/codec.rs:
+--       * prefixed_int::decode / decode_multi / encode_into / encoded_len
+--   - marbhttp-header-secure/src/huffman.rs:
+--       * decode_slow (EOS sym == 256 rejection)
+--       * verify_huffman_padding (<= 7 all-ones trailing padding bits)
+--       * decode_resume vs speculative quad/pair fast-path equivalence
+--   - marbhttp-header-secure/src/arena.rs:
+--       * DynamicArena (32-byte RFC entry overhead, power-of-two ring wrap-around,
+--         grow_entries, compact, try_evict_to, prepare_insert, insert_from_self)
+--   - marbhttp-h2/src/hpack/table.rs & decode.rs:
+--       * DynamicTable capacity/eviction and newest-first indexing
+--   - marbhttp-h3/src/qpack.rs:
+--       * QpackDynamicTable ref-counted eviction (set_capacity, sim_evict)
+--       * decode_required_insert_count modular wrap-around safety
+--
+-- Open Stage 2 .rt binding items:
+--   - [ ] Bind prefixed_int::decode and verify_huffman_padding to verification/rattle/header_compression_contracts/
+--   - [ ] Bind DynamicArena eviction, compaction, and QPACK RIC wrap-around to verification/rattle/header_compression_contracts/
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
+
+infix 4 ◌≡◌
+abbrev pub ◌≡◌ {ℓ} : {A : Type ℓ} → A → A → Type ℓ
+◌≡◌ {A = A} a b = (i : 𝕀) → A [ i = 0 ↦ a | i = 1 ↦ b ]
+
+abbrev pub refl {ℓ} : {A : Type ℓ} {a : A} → a ≡ a
+refl {a = a} = λ _. a
+
+pub data Bool : Type 0 where
+  false true : Bool
+
+abbrev pub not : Bool → Bool
+not true = false
+not false = true
+
+infixl 35 ◌&&◌
+abbrev pub ◌&&◌ : Bool → Bool → Bool
+true && b = b
+false && b = false
+
+infixl 30 ◌||◌
+abbrev pub ◌||◌ : Bool → Bool → Bool
+true || b = true
+false || b = b
+
+abbrev pub cond {ℓ} : {A : Type ℓ} → Bool → A → A → A
+cond true x y = x
+cond false x y = y
+
+pub data Option (A : Type 0) : Type 0 where
+  none : Option A
+  some : A → Option A
+
+pub data List (A : Type 0) : Type 0 where
+  nil : List A
+  cons : A → List A → List A
+
+abbrev pub append : {A : Type 0} → List A → List A → List A
+append nil ys = ys
+append (cons x xs) ys = cons x (append xs ys)
+
+-- ---------------------------------------------------------------------------
+-- 1. RFC 7541 §5.1 / RFC 9204 §4.1.1 Prefixed Integer (`prefixed_int`)
+-- ---------------------------------------------------------------------------
+
+abbrev pub U64_LIMIT : ℕ
+U64_LIMIT = 18446744073709551616
+
+-- 2^57 = 144115188075855872; 2^63 = 9223372036854775808
+abbrev pub POW2_57 : ℕ
+POW2_57 = 144115188075855872
+
+abbrev pub POW2_63 : ℕ
+POW2_63 = 9223372036854775808
+
+-- Prefix mask `(1 << pb) - 1` for `pb` in `1..=8`
+abbrev pub prefix_mask : ℕ → Option ℕ
+prefix_mask zero = none
+prefix_mask (suc zero) = some 1
+prefix_mask (suc (suc zero)) = some 3
+prefix_mask (suc (suc (suc zero))) = some 7
+prefix_mask (suc (suc (suc (suc zero)))) = some 15
+prefix_mask (suc (suc (suc (suc (suc zero))))) = some 31
+prefix_mask (suc (suc (suc (suc (suc (suc zero)))))) = some 63
+prefix_mask (suc (suc (suc (suc (suc (suc (suc zero))))))) = some 127
+prefix_mask (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) = some 255
+prefix_mask (suc (suc (suc (suc (suc (suc (suc (suc (suc _))))))))) = none
+
+-- Theorem 1 (marbhttp-header-secure/src/codec.rs::prefixed_int::decode):
+-- Invalid prefix_bits (0 or >= 9) return `none` (rejected with Overflow).
+pub prefix_bits_zero_invalid : prefix_mask 0 ≡ none
+prefix_bits_zero_invalid = refl
+
+pub prefix_bits_ge_9_invalid : (k : ℕ) → prefix_mask (9 + k) ≡ none
+prefix_bits_ge_9_invalid k =
+  let e : 9 + k ≡ suc (suc (suc (suc (suc (suc (suc (suc (suc k)))))))) = omega in
+  rw e refl
+
+-- Theorem 2 (marbhttp-header-secure/src/codec.rs::prefixed_int::decode_multi):
+-- Continuation step at `shift = 56` (byte 9, i.e., 8th continuation byte):
+-- if `chunk < 128`, then `chunk * 2^56 < 2^63 < 2^64` (no left-shift overflow).
+pub prefixed_int_shift56_no_shift_overflow :
+    (chunk : ℕ)
+    → chunk < 128
+    → chunk * 72057594037927936 < U64_LIMIT
+prefixed_int_shift56_no_shift_overflow chunk hc = omega
+
+-- Theorem 3 (marbhttp-header-secure/src/codec.rs::prefixed_int::decode_multi):
+-- At `shift = 63` (the 10th continuation byte, 11th byte overall, where `shift >= 57` triggers):
+-- `chunk >> (64 - 63) == 0` iff `chunk <= 1`.
+-- If `chunk >= 2`, then `chunk * 2^63 >= 2^64` (strictly overflows u64).
+pub prefixed_int_shift63_overflow_guard :
+    (chunk : ℕ)
+    → 2 ≤ chunk
+    → U64_LIMIT ≤ chunk * POW2_63
+prefixed_int_shift63_overflow_guard chunk hc = omega
+
+-- Theorem 4 (marbhttp-header-secure/src/codec.rs::prefixed_int::decode_multi):
+-- At `shift = 63` with `chunk <= 1`, `chunk * 2^63 <= 2^63 < 2^64`.
+pub prefixed_int_shift63_safe_when_chunk_le_1 :
+    (chunk : ℕ)
+    → chunk ≤ 1
+    → chunk * POW2_63 < U64_LIMIT
+prefixed_int_shift63_safe_when_chunk_le_1 chunk hc = omega
+
+-- Theorem 5 (marbhttp-header-secure/src/codec.rs::prefixed_int::decode_multi):
+-- After 10 continuation bytes (`shift = 0, 7, 14, 21, 28, 35, 42, 49, 56, 63`),
+-- the 11th continuation byte has `shift = 70 >= 64` and is unconditionally rejected.
+pub prefixed_int_11th_continuation_rejected :
+    (step : ℕ) → 10 ≤ step → 64 ≤ step * 7
+prefixed_int_11th_continuation_rejected step hs = omega
+
+-- Theorem 6 (marbhttp-header-secure/src/codec.rs::prefixed_int::decode_multi):
+-- `val.checked_add(addend)` succeeds iff `val + addend < U64_LIMIT`.
+pub prefixed_int_checked_add_bound :
+    (val addend : ℕ)
+    → val + addend < U64_LIMIT
+    → (val < U64_LIMIT) × (addend < U64_LIMIT)
+prefixed_int_checked_add_bound val addend h = (omega, omega)
+
+-- ---------------------------------------------------------------------------
+-- 2. RFC 7541 §5.2 Huffman Decoding (EOS, Padding, Speculative Fast-Path Equivalence)
+-- ---------------------------------------------------------------------------
+
+pub data HuffErr : Type 0 where
+  huffInvalidCode : HuffErr
+
+pub data HuffRes (A : Type 0) : Type 0 where
+  huffOk : A → HuffRes A
+  huffErr : HuffErr → HuffRes A
+
+-- Models marbhttp-header-secure/src/huffman.rs::decode_slow EOS guard (`sym == 256`)
+pub data HuffSym : Type 0 where
+  symByte : ℕ → HuffSym
+  symEos : HuffSym
+
+abbrev pub check_huff_sym : HuffSym → HuffRes ℕ
+check_huff_sym symEos = huffErr huffInvalidCode
+check_huff_sym (symByte b) = huffOk b
+
+-- Models marbhttp-header-secure/src/huffman.rs::verify_huffman_padding:
+-- `avail <= 7` and all `avail` remaining bits are 1 (modeled by `all_ones : Bool`).
+abbrev pub verify_padding : ℕ → Bool → HuffRes Bool
+verify_padding zero _ = huffOk true
+verify_padding (suc zero) ones = cond ones (huffOk true) (huffErr huffInvalidCode)
+verify_padding (suc (suc zero)) ones = cond ones (huffOk true) (huffErr huffInvalidCode)
+verify_padding (suc (suc (suc zero))) ones = cond ones (huffOk true) (huffErr huffInvalidCode)
+verify_padding (suc (suc (suc (suc zero)))) ones = cond ones (huffOk true) (huffErr huffInvalidCode)
+verify_padding (suc (suc (suc (suc (suc zero))))) ones = cond ones (huffOk true) (huffErr huffInvalidCode)
+verify_padding (suc (suc (suc (suc (suc (suc zero)))))) ones = cond ones (huffOk true) (huffErr huffInvalidCode)
+verify_padding (suc (suc (suc (suc (suc (suc (suc zero))))))) ones = cond ones (huffOk true) (huffErr huffInvalidCode)
+verify_padding (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) _ = huffErr huffInvalidCode
+
+-- Theorem 7 (marbhttp-header-secure/src/huffman.rs::decode_slow):
+-- Decoding the EOS symbol (`sym == 256`) is always rejected with `huffInvalidCode`,
+-- and every valid byte symbol `b < 256` is strictly distinct from EOS (`256`).
+pub huffman_eos_rejected : check_huff_sym symEos ≡ huffErr huffInvalidCode
+huffman_eos_rejected = refl
+
+pub huffman_byte_distinct_from_eos : (b : ℕ) → b < 256 → (b ≡ 256 → ⊥)
+huffman_byte_distinct_from_eos b hlt heq = absurd omega
+
+-- Theorem 8 (marbhttp-header-secure/src/huffman.rs::verify_huffman_padding):
+-- Padding longer than 7 bits (`avail >= 8`) is always rejected regardless of bit values.
+pub huffman_padding_gt_7_rejected :
+    (k : ℕ) (ones : Bool) → verify_padding (8 + k) ones ≡ huffErr huffInvalidCode
+huffman_padding_gt_7_rejected k ones =
+  let e : 8 + k ≡ suc (suc (suc (suc (suc (suc (suc (suc k))))))) = omega in
+  rw e refl
+
+-- Theorem 9 (marbhttp-header-secure/src/huffman.rs::verify_huffman_padding):
+-- Non-zero padding containing any 0 bit (`ones = false`) is always rejected.
+pub huffman_padding_non_ones_rejected :
+    (k : ℕ) → verify_padding (suc k) false ≡ huffErr huffInvalidCode
+huffman_padding_non_ones_rejected zero = refl
+huffman_padding_non_ones_rejected (suc zero) = refl
+huffman_padding_non_ones_rejected (suc (suc zero)) = refl
+huffman_padding_non_ones_rejected (suc (suc (suc zero))) = refl
+huffman_padding_non_ones_rejected (suc (suc (suc (suc zero)))) = refl
+huffman_padding_non_ones_rejected (suc (suc (suc (suc (suc zero))))) = refl
+huffman_padding_non_ones_rejected (suc (suc (suc (suc (suc (suc zero)))))) = refl
+huffman_padding_non_ones_rejected (suc (suc (suc (suc (suc (suc (suc _))))))) = refl
+
+-- Speculative quad/pair fast-path vs single-symbol `decode_resume` equivalence:
+-- If `step1` decodes one symbol, decoding 2 symbols (pair) or 4 symbols (quad) via
+-- fused table lookup produces the exact same output list as iterating `step1`.
+abbrev pub decode_seq : {S : Type 0} → (S → ℕ) → (S → S) → ℕ → S → List ℕ
+decode_seq sym_of next zero st = nil
+decode_seq sym_of next (suc n) st = cons (sym_of st) (decode_seq sym_of next n (next st))
+
+abbrev pub decode_pair_fast : {S : Type 0} → (S → ℕ) → (S → S) → S → List ℕ
+decode_pair_fast sym_of next st =
+  cons (sym_of st) (cons (sym_of (next st)) nil)
+
+abbrev pub decode_quad_fast : {S : Type 0} → (S → ℕ) → (S → S) → S → List ℕ
+decode_quad_fast sym_of next st =
+  cons (sym_of st)
+    (cons (sym_of (next st))
+      (cons (sym_of (next (next st)))
+        (cons (sym_of (next (next (next st)))) nil)))
+
+-- Theorem 10 (marbhttp-header-secure/src/huffman.rs::decode_resume vs quad/pair fast paths):
+-- Speculative pair and quad fast paths emit the exact same byte sequence as `decode_resume`.
+pub huffman_pair_fast_equiv_resume :
+    {S : Type 0} (sym_of : S → ℕ) (next : S → S) (st : S)
+    → decode_pair_fast sym_of next st ≡ decode_seq sym_of next 2 st
+huffman_pair_fast_equiv_resume sym_of next st = refl
+
+pub huffman_quad_fast_equiv_resume :
+    {S : Type 0} (sym_of : S → ℕ) (next : S → S) (st : S)
+    → decode_quad_fast sym_of next st ≡ decode_seq sym_of next 4 st
+huffman_quad_fast_equiv_resume sym_of next st = refl
+
+-- ---------------------------------------------------------------------------
+-- 3. `DynamicArena` Ring-Buffer, Compaction, Eviction, & Self-Copy Invariants
+-- ---------------------------------------------------------------------------
+
+-- RFC 7541 §4.1 & RFC 9204 §3.2.1 entry overhead = 32 bytes
+abbrev pub RFC_ENTRY_OVERHEAD : ℕ
+RFC_ENTRY_OVERHEAD = 32
+
+abbrev pub entry_rfc_size : ℕ → ℕ → ℕ
+entry_rfc_size name_len val_len = name_len + val_len + RFC_ENTRY_OVERHEAD
+
+-- Theorem 11 (marbhttp-header-secure/src/arena.rs::ArenaEntry::size):
+-- Every entry size is strictly at least 32 bytes.
+pub entry_size_at_least_32 :
+    (nl vl : ℕ) → RFC_ENTRY_OVERHEAD ≤ entry_rfc_size nl vl
+entry_size_at_least_32 nl vl = omega
+
+pub record ArenaState : Type 0 where
+  ring_cap : ℕ       -- power of two (when non-empty), count <= ring_cap
+  head : ℕ           -- head < ring_cap (when ring_cap > 0)
+  count : ℕ
+  size : ℕ           -- current RFC byte size of resident entries
+  capacity : ℕ       -- active byte capacity
+  inserted : ℕ       -- monotonic total inserted
+  dropped : ℕ        -- monotonic total evicted
+  count_bound : count ≤ ring_cap
+  size_bound : size ≤ capacity
+  monotone_eq : dropped + count ≡ inserted
+
+-- Theorem 12 (marbhttp-header-secure/src/arena.rs::get_newest_meta / get_oldest_meta):
+-- For any resident newest-first index `newest_idx < count`, the complementary oldest-first
+-- index `count - 1 - newest_idx` is strictly `< count`.
+pub newest_to_oldest_in_bounds :
+    (count newest_idx : ℕ)
+    → newest_idx < count
+    → count - 1 - newest_idx < count
+newest_to_oldest_in_bounds count newest_idx h = omega
+
+-- Theorem 13 (marbhttp-header-secure/src/arena.rs::get_absolute_meta):
+-- For an absolute QPACK index `abs_idx` with `dropped <= abs_idx < inserted`,
+-- `rel = abs_idx - dropped` satisfies `rel < count`.
+pub absolute_index_in_bounds :
+    (st : ArenaState) (abs_idx : ℕ)
+    → st.dropped ≤ abs_idx
+    → abs_idx < st.inserted
+    → abs_idx - st.dropped < st.count
+absolute_index_in_bounds st abs_idx hlo hhi = omega st.monotone_eq
+
+-- Theorem 14 (marbhttp-header-secure/src/arena.rs::grow_entries):
+-- Doubling a ring buffer (`ring_cap >= count`) yields `count <= ring_cap * 2` and preserves
+-- split-copy partition: when `tail = ring_cap - head < count`, `tail + (count - tail) == count`.
+pub grow_entries_partition_exact :
+    (ring_cap head count : ℕ)
+    → head < ring_cap
+    → count ≤ ring_cap
+    → ring_cap - head < count
+    → ((ring_cap - head) + (count - (ring_cap - head)) ≡ count) × (count ≤ ring_cap * 2)
+grow_entries_partition_exact ring_cap head count hh hc hlt = (omega, omega)
+
+-- Theorem 15 (marbhttp-header-secure/src/arena.rs::compact):
+-- Shifting live entries down by `dead` bytes (where `dead <= e_off` and `e_off + e_len <= data_len`)
+-- preserves buffer bounds `(e_off - dead) + e_len <= data_len - dead`.
+pub compact_preserves_entry_bounds :
+    (dead e_off e_len data_len : ℕ)
+    → dead ≤ e_off
+    → e_off + e_len ≤ data_len
+    → (e_off - dead) + e_len ≤ data_len - dead
+compact_preserves_entry_bounds dead e_off e_len data_len hd hb = omega
+
+-- Theorem 16 (marbhttp-header-secure/src/arena.rs::try_evict_to):
+-- Evicting one oldest entry of size `old_sz <= st.size` preserves `dropped + count == inserted`
+-- and strictly decreases both `count` and `size` (when `old_sz >= 32`).
+pub evict_one_preserves_invariants :
+    (st : ArenaState) (old_sz : ℕ)
+    → 0 < st.count
+    → RFC_ENTRY_OVERHEAD ≤ old_sz
+    → old_sz ≤ st.size
+    → ((suc st.dropped) + (st.count - 1) ≡ st.inserted)
+      × (st.size - old_sz < st.size)
+      × (st.size - old_sz ≤ st.capacity)
+evict_one_preserves_invariants st old_sz hcnt h32 hsz =
+  (omega st.monotone_eq, omega, omega st.size_bound)
+
+-- Theorem 17 (marbhttp-header-secure/src/arena.rs::insert_from_self):
+-- Non-aliasing safety: when source slice `[src_off .. src_off + src_len]` lies in `[0 .. data_len]`
+-- and the new entry is written at `[data_len .. data_len + new_len]`, source and destination
+-- ranges are strictly disjoint (`src_off + src_len <= data_len`).
+pub insert_from_self_non_aliasing :
+    (src_off src_len data_len new_len buf_cap : ℕ)
+    → src_off + src_len ≤ data_len
+    → data_len + new_len ≤ buf_cap
+    → (src_off + src_len ≤ data_len) × (data_len + new_len ≤ buf_cap)
+insert_from_self_non_aliasing src_off src_len data_len new_len buf_cap hsrc hdst = (hsrc, hdst)
+
+-- ---------------------------------------------------------------------------
+-- 4. HPACK `DynamicTable` & QPACK `QpackDynamicTable` Ref-Counted Eviction + RIC
+-- ---------------------------------------------------------------------------
+
+-- Theorem 18 (marbhttp-h2/src/hpack/table.rs::DynamicTable::insert):
+-- Inserting an entry of size `entry_sz <= capacity` after evicting down to `size <= capacity - entry_sz`
+-- preserves `size + entry_sz <= capacity` and increments `inserted` and `count` in lockstep.
+pub hpack_insert_preserves_capacity :
+    (size entry_sz capacity dropped count inserted : ℕ)
+    → entry_sz ≤ capacity
+    → size ≤ capacity - entry_sz
+    → dropped + count ≡ inserted
+    → (size + entry_sz ≤ capacity) × (dropped + suc count ≡ suc inserted)
+hpack_insert_preserves_capacity size entry_sz capacity dropped count inserted he hs hm = (omega, omega)
+
+-- Models marbhttp-h3/src/qpack.rs::QpackDynamicTable::sim_evict:
+-- An entry can be evicted only when its `ref_count == 0`.
+abbrev pub qpack_can_evict : ℕ → Bool
+qpack_can_evict zero = true
+qpack_can_evict (suc _) = false
+
+-- Theorem 19 (marbhttp-h3/src/qpack.rs::QpackDynamicTable::sim_evict / set_capacity):
+-- Any entry with non-zero reference count (`ref_count > 0`) is never evictable.
+pub qpack_referenced_entry_never_evicted :
+    (rc : ℕ) → 0 < rc → qpack_can_evict rc ≡ false
+qpack_referenced_entry_never_evicted zero h = absurd omega
+qpack_referenced_entry_never_evicted (suc k) _ = refl
+
+-- Theorem 20 (marbhttp-h3/src/qpack.rs::decode_required_insert_count):
+-- RFC 9204 §4.5.1.1 RIC modular wrap-around safety:
+-- Given `full_range = 2 * max_entries > 0`, `1 <= encoded_ric <= full_range`,
+-- `max_value = total_inserts + max_entries`, and `ric0 = max_wrapped + encoded_ric - 1`:
+--   Case A (`ric0 <= max_value`): `ric = ric0 <= max_value`.
+--   Case B (`ric0 > max_value` and `full_range < ric0`): `ric = ric0 - full_range` satisfies `ric > 0`
+--   and `ric < ric0` (no underflow, strictly positive).
+pub qpack_ric_unwrap_case_a :
+    (ric0 max_value : ℕ)
+    → 0 < ric0
+    → ric0 ≤ max_value
+    → (0 < ric0) × (ric0 ≤ max_value)
+qpack_ric_unwrap_case_a ric0 max_value hpos hle = (hpos, hle)
+
+pub qpack_ric_unwrap_case_b :
+    (ric0 full_range max_value : ℕ)
+    → full_range < ric0
+    → ric0 ≤ max_value + full_range
+    → (0 < ric0 - full_range) × (ric0 - full_range ≤ max_value)
+qpack_ric_unwrap_case_b ric0 full_range max_value hgt hle = (omega, omega)

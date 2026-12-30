@@ -1,0 +1,606 @@
+-- RFC 9112 §6.3 Anti-Smuggling Validator State Machine & Fused-Path Equivalence
+--
+-- Stage 1 formal model only (does not by itself claim Rust or Rattle code parity;
+-- Stage 2 must compile and verify the corresponding .rt implementation).
+--
+-- Rust module mapping:
+--   - marbhttp-header-secure/src/validate.rs:
+--       * FramingState (flags, cl_value, host, transfer-encoding, connection, error)
+--       * FramingState::apply_cold / header_pair
+--       * FramingState::finish_framing / finish
+--       * FramingState::_seed_fused / FusedScan equivalence
+--       * check_eol_slow / check_leading_empty_lines (strict CRLF & obs-fold rejection)
+--       * is_forbidden_trailer_name / matches_obfuscated_header
+--   - marbhttp-header-secure/src/lib.rs:
+--       * _internal::te_list_line (comma-separated TE token list validation)
+--       * parse_content_length / host_valid / reject_if_forbidden_underscore
+--   - marbhttp-header-secure/src/types.rs:
+--       * no_body_status / response_framing_impl / keep_alive_resp_impl
+--
+-- Open Stage 2 .rt binding items:
+--   - [ ] Bind FramingState / apply_cold / finish_framing to verification/rattle/anti_smuggling_contracts/
+--   - [ ] Bind te_list_line and strict CRLF / obs-fold checks to verification/rattle/anti_smuggling_contracts/
+
+from Prim.Native.Nat use suc, zero, ℕ
+
+infix 4 ◌≡◌
+abbrev pub ◌≡◌ {ℓ} : {A : Type ℓ} → A → A → Type ℓ
+◌≡◌ {A = A} a b = (i : 𝕀) → A [ i = 0 ↦ a | i = 1 ↦ b ]
+
+abbrev pub refl {ℓ} : {A : Type ℓ} {a : A} → a ≡ a
+refl {a = a} = λ _. a
+
+pub data Bool : Type 0 where
+  false true : Bool
+
+abbrev pub not : Bool → Bool
+not true = false
+not false = true
+
+infixl 35 ◌&&◌
+abbrev pub ◌&&◌ : Bool → Bool → Bool
+true && b = b
+false && b = false
+
+infixl 30 ◌||◌
+abbrev pub ◌||◌ : Bool → Bool → Bool
+true || b = true
+false || b = b
+
+abbrev pub cond {ℓ} : {A : Type ℓ} → Bool → A → A → A
+cond true x y = x
+cond false x y = y
+
+pub data Option (A : Type 0) : Type 0 where
+  none : Option A
+  some : A → Option A
+
+pub data List (A : Type 0) : Type 0 where
+  nil : List A
+  cons : A → List A → List A
+
+-- ---------------------------------------------------------------------------
+-- 1. HTTP/1.x Message Types, Errors, and Framing State
+-- ---------------------------------------------------------------------------
+
+pub data HttpVer : Type 0 where
+  http10 : HttpVer
+  http11 : HttpVer
+
+pub data MsgKind : Type 0 where
+  request : MsgKind
+  response : MsgKind
+
+pub data SecErr : Type 0 where
+  errClAndTe : SecErr
+  errDupCl : SecErr
+  errClTooLarge : SecErr
+  errDupTe : SecErr
+  errMalformedTe : SecErr
+  errObsFold : SecErr
+  errBareLineEnding : SecErr
+  errMissingHost : SecErr
+  errDupHost : SecErr
+  errUnexpectedBody : SecErr
+  errConnFramingHeader : SecErr
+
+pub data FramingMode : Type 0 where
+  fmNoBody : FramingMode
+  fmContentLength : ℕ → FramingMode
+  fmChunked : FramingMode
+  fmCloseDelimited : FramingMode
+
+pub data Verdict (A : Type 0) : Type 0 where
+  ok : A → Verdict A
+  err : SecErr → Verdict A
+
+pub data TeToken : Type 0 where
+  teChunked : TeToken
+  teOtherValid : TeToken
+  teInvalid : TeToken
+
+pub data LineEnding : Type 0 where
+  leCrlf : LineEnding
+  leBareCr : LineEnding
+  leBareLf : LineEnding
+  leObsFold : LineEnding
+
+pub data ConnToken : Type 0 where
+  ctClose : ConnToken
+  ctKeepAlive : ConnToken
+  ctFramingHeader : ConnToken
+  ctOther : ConnToken
+
+pub data HeaderEvent : Type 0 where
+  evContentLength : ℕ → Bool → HeaderEvent
+  evTransferEncoding : TeToken → HeaderEvent
+  evHost : HeaderEvent
+  evConnection : ConnToken → HeaderEvent
+  evLine : LineEnding → HeaderEvent
+  evOther : HeaderEvent
+
+-- Models marbhttp-header-secure/src/validate.rs::FramingState
+pub record FramingState : Type 0 where
+  kind : MsgKind
+  ver : HttpVer
+  has_cl : Bool
+  cl_val : ℕ
+  has_te : Bool
+  te_chunked : Bool
+  te_list_mode : Bool
+  has_host : Bool
+  conn_close : Bool
+  conn_keep_alive : Bool
+  first_err : Option SecErr
+
+abbrev pub init_state : MsgKind → HttpVer → Bool → FramingState
+init_state k v te_list = record {
+  kind = k;
+  ver = v;
+  has_cl = false;
+  cl_val = 0;
+  has_te = false;
+  te_chunked = false;
+  te_list_mode = te_list;
+  has_host = false;
+  conn_close = false;
+  conn_keep_alive = false;
+  first_err = none;
+}
+
+abbrev pub set_err : FramingState → SecErr → FramingState
+set_err st e = record st { first_err = some e }
+
+-- Models marbhttp-header-secure/src/validate.rs::FramingState::apply_cold
+abbrev pub step_event : FramingState → HeaderEvent → FramingState
+step_event st ev = elim st.first_err [
+    some _ ↦ st
+  | none ↦ elim ev [
+      evContentLength n within_cap ↦
+        cond st.has_cl
+          (set_err st errDupCl)
+          (cond within_cap
+            (record st { has_cl = true; cl_val = n })
+            (set_err st errClTooLarge))
+    | evTransferEncoding tok ↦
+        elim st.ver [
+          http10 ↦ set_err st errMalformedTe
+        | http11 ↦
+            cond st.te_list_mode
+              (cond st.te_chunked
+                (set_err st errMalformedTe)
+                (elim tok [
+                  teChunked ↦ record st { has_te = true; te_chunked = true }
+                | teOtherValid ↦ record st { has_te = true }
+                | teInvalid ↦ set_err st errMalformedTe
+                ]))
+              (cond st.has_te
+                (set_err st errDupTe)
+                (elim tok [
+                  teChunked ↦ record st { has_te = true; te_chunked = true }
+                | teOtherValid ↦ set_err st errMalformedTe
+                | teInvalid ↦ set_err st errMalformedTe
+                ]))
+        ]
+    | evHost ↦
+        elim st.kind [
+          request ↦ cond st.has_host (set_err st errDupHost) (record st { has_host = true })
+        | response ↦ st
+        ]
+    | evConnection ct ↦
+        elim ct [
+          ctClose ↦ record st { conn_close = true }
+        | ctKeepAlive ↦ record st { conn_keep_alive = true }
+        | ctFramingHeader ↦ set_err st errConnFramingHeader
+        | ctOther ↦ st
+        ]
+    | evLine le ↦
+        elim le [
+          leCrlf ↦ st
+        | leBareCr ↦ set_err st errBareLineEnding
+        | leBareLf ↦ set_err st errBareLineEnding
+        | leObsFold ↦ set_err st errObsFold
+        ]
+    | evOther ↦ st
+    ]
+  ]
+
+-- Sequential fold of header events (unfused validator loop)
+abbrev pub run_events : FramingState → List HeaderEvent → FramingState
+run_events st nil = st
+run_events st (cons ev rest) = run_events (step_event st ev) rest
+
+-- ---------------------------------------------------------------------------
+-- 2. Transfer-Encoding Token List Validator (te_list_line)
+-- ---------------------------------------------------------------------------
+
+-- Models marbhttp-header-secure/src/lib.rs::_internal::te_list_line:
+-- Tracks (seen_chunked, last_is_chunked, valid) across comma-separated tokens.
+pub record TeListAcc : Type 0 where
+  chunked_count : ℕ
+  last_chunked : Bool
+  valid : Bool
+
+abbrev pub te_acc_init : TeListAcc
+te_acc_init = record { chunked_count = 0; last_chunked = false; valid = true }
+
+abbrev pub te_acc_step : TeListAcc → TeToken → TeListAcc
+te_acc_step acc teInvalid = record acc { valid = false; last_chunked = false }
+te_acc_step acc teOtherValid = record acc { last_chunked = false }
+te_acc_step acc teChunked = record acc { chunked_count = suc acc.chunked_count; last_chunked = true }
+
+abbrev pub te_list_ok : TeListAcc → Bool
+te_list_ok acc =
+  acc.valid &&
+  elim acc.chunked_count [
+    zero ↦ true
+  | suc zero ↦ acc.last_chunked
+  | suc (suc _) ↦ false
+  ]
+
+-- ---------------------------------------------------------------------------
+-- 3. Finalization: Request & Response Framing + Keep-Alive
+-- ---------------------------------------------------------------------------
+
+-- Models marbhttp-header-secure/src/validate.rs::FramingState::finish_framing & finish
+-- Inputs:
+--   is_connect: request method is CONNECT
+--   status_1xx_or_204: response status < 200 || status == 204
+--   status_304: response status == 304
+--   is_head_resp: response to HEAD request
+--   is_connect_2xx: 2xx response to CONNECT
+abbrev pub finish_framing :
+    FramingState → Bool → Bool → Bool → Bool → Bool → Verdict FramingMode
+finish_framing st is_connect status_1xx_or_204 status_304 is_head_resp is_connect_2xx =
+  elim st.first_err [
+    some e ↦ err e
+  | none ↦
+      cond (st.has_cl && st.has_te)
+        (err errClAndTe)
+        (cond (st.has_te && not st.te_chunked)
+          (err errMalformedTe)
+          (elim st.kind [
+            request ↦
+              elim st.ver [
+                http11 ↦
+                  cond (not st.has_host)
+                    (err errMissingHost)
+                    (cond (is_connect && (st.has_cl || st.te_chunked))
+                      (err errUnexpectedBody)
+                      (cond st.te_chunked
+                        (ok fmChunked)
+                        (cond st.has_cl (ok (fmContentLength st.cl_val)) (ok fmNoBody))))
+              | http10 ↦
+                  cond (is_connect && (st.has_cl || st.te_chunked))
+                    (err errUnexpectedBody)
+                    (cond st.te_chunked
+                      (ok fmChunked)
+                      (cond st.has_cl (ok (fmContentLength st.cl_val)) (ok fmNoBody)))
+              ]
+          | response ↦
+              cond (status_1xx_or_204 && (st.has_cl || st.has_te))
+                (err errUnexpectedBody)
+                (cond (status_304 && st.has_te)
+                  (err errUnexpectedBody)
+                  (cond (status_1xx_or_204 || status_304 || is_head_resp || is_connect_2xx)
+                    (ok fmNoBody)
+                    (cond st.te_chunked
+                      (ok fmChunked)
+                      (cond st.has_cl (ok (fmContentLength st.cl_val)) (ok fmCloseDelimited)))))
+          ]))
+  ]
+
+-- Models marbhttp-header-secure/src/types.rs::keep_alive_impl
+abbrev pub conn_persists : HttpVer → Bool → Bool → Bool
+conn_persists http11 conn_close _ = not conn_close
+conn_persists http10 conn_close conn_ka = not conn_close && conn_ka
+
+abbrev pub is_close_delim : FramingMode → Bool
+is_close_delim fmCloseDelimited = true
+is_close_delim fmNoBody = false
+is_close_delim (fmContentLength _) = false
+is_close_delim fmChunked = false
+
+abbrev pub should_keep_alive :
+    HttpVer → Bool → Bool → Bool → Bool → FramingMode → Bool
+should_keep_alive ver conn_close conn_ka is_101 is_connect_2xx fm =
+  not is_101 && not is_connect_2xx && conn_persists ver conn_close conn_ka && not (is_close_delim fm)
+
+-- ---------------------------------------------------------------------------
+-- 4. Fused-Scan Seeding Equivalence (_seed_fused vs sequential FramingState)
+-- ---------------------------------------------------------------------------
+
+-- Models marbhttp-header-secure/src/validate.rs::FusedScan & _seed_fused
+pub record FusedScan : Type 0 where
+  fused_cl : Option ℕ
+  fused_chunked : Bool
+  fused_host : Bool
+  fused_conn_close : Bool
+  fused_conn_ka : Bool
+
+abbrev pub seed_fused : MsgKind → HttpVer → Bool → FusedScan → FramingState
+seed_fused k v te_list sc = record {
+  kind = k;
+  ver = v;
+  has_cl = elim sc.fused_cl [ none ↦ false | some _ ↦ true ];
+  cl_val = elim sc.fused_cl [ none ↦ 0 | some n ↦ n ];
+  has_te = sc.fused_chunked;
+  te_chunked = sc.fused_chunked;
+  te_list_mode = te_list;
+  has_host = sc.fused_host;
+  conn_close = sc.fused_conn_close;
+  conn_keep_alive = sc.fused_conn_ka;
+  first_err = none;
+}
+
+-- ---------------------------------------------------------------------------
+-- 5. Machine-Checked Anti-Smuggling Theorems
+-- ---------------------------------------------------------------------------
+
+-- Theorem 1 (validate.rs::finish_framing):
+-- Any state carrying both Content-Length and Transfer-Encoding is rejected with errClAndTe.
+pub te_and_cl_rejected :
+    (k : MsgKind) (v : HttpVer) (n : ℕ) (tc tl hh cc ck c s1 s3 hd c2 : Bool)
+    → finish_framing
+        (record {
+          kind = k; ver = v; has_cl = true; cl_val = n;
+          has_te = true; te_chunked = tc; te_list_mode = tl;
+          has_host = hh; conn_close = cc; conn_keep_alive = ck; first_err = none
+        })
+        c s1 s3 hd c2
+      ≡ err errClAndTe
+te_and_cl_rejected k v n tc tl hh cc ck c s1 s3 hd c2 = refl
+
+-- Theorem 2 (validate.rs::apply_cold):
+-- Duplicate Content-Length (even with identical or different values) is always rejected.
+pub duplicate_cl_rejected :
+    (st : FramingState) (n1 n2 : ℕ) (ok2 : Bool)
+    → st.first_err ≡ none
+    → st.has_cl ≡ true
+    → (step_event st (evContentLength n2 ok2)).first_err ≡ some errDupCl
+duplicate_cl_rejected st n1 n2 ok2 herr hcl = rw (herr, hcl) refl
+
+-- Theorem 3 (validate.rs::apply_cold):
+-- Content-Length exceeding max_cl (`within_cap = false`) is rejected with errClTooLarge.
+pub cl_overflow_rejected :
+    (st : FramingState) (n : ℕ)
+    → st.first_err ≡ none
+    → st.has_cl ≡ false
+    → (step_event st (evContentLength n false)).first_err ≡ some errClTooLarge
+cl_overflow_rejected st n herr hcl = rw (herr, hcl) refl
+
+-- Theorem 4 (validate.rs::apply_cold):
+-- HTTP/1.0 rejects any Transfer-Encoding header regardless of token or list mode.
+pub http10_te_rejected :
+    (st : FramingState) (tok : TeToken)
+    → st.first_err ≡ none
+    → st.ver ≡ http10
+    → (step_event st (evTransferEncoding tok)).first_err ≡ some errMalformedTe
+http10_te_rejected st tok herr hv = rw (herr, hv) refl
+
+-- Theorem 5 (validate.rs::apply_cold):
+-- In strict single-TE mode, a second Transfer-Encoding header is rejected with errDupTe.
+pub duplicate_te_rejected :
+    (st : FramingState) (tok : TeToken)
+    → st.first_err ≡ none
+    → st.ver ≡ http11
+    → st.te_list_mode ≡ false
+    → st.has_te ≡ true
+    → (step_event st (evTransferEncoding tok)).first_err ≡ some errDupTe
+duplicate_te_rejected st tok herr hv hmode hte = rw (herr, hv, hmode, hte) refl
+
+-- Theorem 6 (validate.rs::apply_cold):
+-- In TE-list mode, any Transfer-Encoding header after `chunked` is rejected (chunked must be final).
+pub non_final_chunked_te_rejected :
+    (st : FramingState) (tok : TeToken)
+    → st.first_err ≡ none
+    → st.ver ≡ http11
+    → st.te_list_mode ≡ true
+    → st.te_chunked ≡ true
+    → (step_event st (evTransferEncoding tok)).first_err ≡ some errMalformedTe
+non_final_chunked_te_rejected st tok herr hv hmode hch = rw (herr, hv, hmode, hch) refl
+
+-- Theorem 7 (lib.rs::te_list_line):
+-- Two `chunked` tokens in a Transfer-Encoding list are always rejected.
+pub te_list_double_chunked_rejected :
+    (acc : TeListAcc)
+    → te_list_ok (te_acc_step (te_acc_step acc teChunked) teChunked) ≡ false
+te_list_double_chunked_rejected acc =
+  elim acc.valid as (λ b. b && false ≡ false) [
+    true ↦ refl
+  | false ↦ refl
+  ]
+
+-- Theorem 8 (lib.rs::te_list_line):
+-- A non-final `chunked` token followed by another transfer coding is always rejected.
+pub te_list_chunked_then_other_rejected :
+    te_list_ok (te_acc_step (te_acc_step te_acc_init teChunked) teOtherValid) ≡ false
+te_list_chunked_then_other_rejected = refl
+
+-- Theorem 9 (lib.rs::te_list_line):
+-- A valid coding followed by a final `chunked` token is accepted.
+pub te_list_gzip_then_chunked_accepted :
+    te_list_ok (te_acc_step (te_acc_step te_acc_init teOtherValid) teChunked) ≡ true
+te_list_gzip_then_chunked_accepted = refl
+
+-- Theorem 10 (validate.rs::finish_framing):
+-- Transfer-Encoding present without final `chunked` is rejected with errMalformedTe.
+pub non_chunked_te_rejected_at_finish :
+    (k : MsgKind) (v : HttpVer) (n : ℕ) (tl hh cc ck c s1 s3 hd c2 : Bool)
+    → finish_framing
+        (record {
+          kind = k; ver = v; has_cl = false; cl_val = n;
+          has_te = true; te_chunked = false; te_list_mode = tl;
+          has_host = hh; conn_close = cc; conn_keep_alive = ck; first_err = none
+        })
+        c s1 s3 hd c2
+      ≡ err errMalformedTe
+non_chunked_te_rejected_at_finish k v n tl hh cc ck c s1 s3 hd c2 = refl
+
+-- Theorem 11 (validate.rs::check_eol_slow / obs-fold rejection):
+-- Obs-fold continuation lines are unconditionally rejected.
+pub obs_fold_rejected :
+    (st : FramingState)
+    → st.first_err ≡ none
+    → (step_event st (evLine leObsFold)).first_err ≡ some errObsFold
+obs_fold_rejected st herr = rw herr refl
+
+-- Theorem 12 (validate.rs::check_eol_slow):
+-- Bare CR and bare LF line endings are both rejected with errBareLineEnding.
+pub bare_cr_rejected :
+    (st : FramingState)
+    → st.first_err ≡ none
+    → (step_event st (evLine leBareCr)).first_err ≡ some errBareLineEnding
+bare_cr_rejected st herr = rw herr refl
+
+pub bare_lf_rejected :
+    (st : FramingState)
+    → st.first_err ≡ none
+    → (step_event st (evLine leBareLf)).first_err ≡ some errBareLineEnding
+bare_lf_rejected st herr = rw herr refl
+
+-- Theorem 13 (validate.rs::finish):
+-- HTTP/1.1 requests missing a Host header are rejected with errMissingHost.
+pub http11_missing_host_rejected :
+    (n : ℕ) (cl te tc tl cc ck c s1 s3 hd c2 : Bool)
+    → cl && te ≡ false
+    → te && not tc ≡ false
+    → finish_framing
+        (record {
+          kind = request; ver = http11; has_cl = cl; cl_val = n;
+          has_te = te; te_chunked = tc; te_list_mode = tl;
+          has_host = false; conn_close = cc; conn_keep_alive = ck; first_err = none
+        })
+        c s1 s3 hd c2
+      ≡ err errMissingHost
+http11_missing_host_rejected n cl te tc tl cc ck c s1 s3 hd c2 hct hnc = rw (hct, hnc) refl
+
+-- Theorem 14 (validate.rs::apply_cold):
+-- Duplicate Host header on a request is rejected with errDupHost.
+pub duplicate_host_rejected :
+    (st : FramingState)
+    → st.first_err ≡ none
+    → st.kind ≡ request
+    → st.has_host ≡ true
+    → (step_event st evHost).first_err ≡ some errDupHost
+duplicate_host_rejected st herr hk hh = rw (herr, hk, hh) refl
+
+-- Theorem 15 (validate.rs::finish_framing):
+-- 1xx and 204 responses reject Content-Length and Transfer-Encoding with errUnexpectedBody.
+pub status_1xx_204_rejects_cl :
+    (v : HttpVer) (n : ℕ) (tl hh cc ck c s3 hd c2 : Bool)
+    → finish_framing
+        (record {
+          kind = response; ver = v; has_cl = true; cl_val = n;
+          has_te = false; te_chunked = false; te_list_mode = tl;
+          has_host = hh; conn_close = cc; conn_keep_alive = ck; first_err = none
+        })
+        c true s3 hd c2
+      ≡ err errUnexpectedBody
+status_1xx_204_rejects_cl v n tl hh cc ck c s3 hd c2 = refl
+
+pub status_1xx_204_rejects_te :
+    (v : HttpVer) (n : ℕ) (tl hh cc ck c s3 hd c2 : Bool)
+    → finish_framing
+        (record {
+          kind = response; ver = v; has_cl = false; cl_val = n;
+          has_te = true; te_chunked = true; te_list_mode = tl;
+          has_host = hh; conn_close = cc; conn_keep_alive = ck; first_err = none
+        })
+        c true s3 hd c2
+      ≡ err errUnexpectedBody
+status_1xx_204_rejects_te v n tl hh cc ck c s3 hd c2 = refl
+
+-- Theorem 16 (validate.rs::finish_framing):
+-- 304 Not Modified rejects Transfer-Encoding, but allows Content-Length as metadata with fmNoBody.
+pub status_304_rejects_te :
+    (v : HttpVer) (n : ℕ) (tl hh cc ck c hd c2 : Bool)
+    → finish_framing
+        (record {
+          kind = response; ver = v; has_cl = false; cl_val = n;
+          has_te = true; te_chunked = true; te_list_mode = tl;
+          has_host = hh; conn_close = cc; conn_keep_alive = ck; first_err = none
+        })
+        c false true hd c2
+      ≡ err errUnexpectedBody
+status_304_rejects_te v n tl hh cc ck c hd c2 = refl
+
+pub status_304_allows_cl_as_no_body :
+    (v : HttpVer) (n : ℕ) (tl hh cc ck c hd c2 : Bool)
+    → finish_framing
+        (record {
+          kind = response; ver = v; has_cl = true; cl_val = n;
+          has_te = false; te_chunked = false; te_list_mode = tl;
+          has_host = hh; conn_close = cc; conn_keep_alive = ck; first_err = none
+        })
+        c false true hd c2
+      ≡ ok fmNoBody
+status_304_allows_cl_as_no_body v n tl hh cc ck c hd c2 = refl
+
+-- Theorem 17 (validate.rs::apply_cold):
+-- Listing Host, Content-Length, or Transfer-Encoding in Connection is rejected.
+pub connection_framing_header_rejected :
+    (st : FramingState)
+    → st.first_err ≡ none
+    → (step_event st (evConnection ctFramingHeader)).first_err ≡ some errConnFramingHeader
+connection_framing_header_rejected st herr = rw herr refl
+
+-- Theorem 18 (types.rs::keep_alive_impl):
+-- `Connection: close` always disables keep-alive on both HTTP/1.0 and HTTP/1.1.
+pub conn_close_disables_keep_alive :
+    (v : HttpVer) (ka is101 c2 : Bool) (fm : FramingMode)
+    → should_keep_alive v true ka is101 c2 fm ≡ false
+conn_close_disables_keep_alive http11 ka true c2 fm = refl
+conn_close_disables_keep_alive http11 ka false true fm = refl
+conn_close_disables_keep_alive http11 ka false false fm = refl
+conn_close_disables_keep_alive http10 ka true c2 fm = refl
+conn_close_disables_keep_alive http10 ka false true fm = refl
+conn_close_disables_keep_alive http10 ka false false fm = refl
+
+-- Theorem 19 (types.rs::keep_alive_impl):
+-- HTTP/1.0 without `Connection: keep-alive` defaults to non-persistent.
+pub http10_default_closes :
+    (cc is101 c2 : Bool) (fm : FramingMode)
+    → should_keep_alive http10 cc false is101 c2 fm ≡ false
+http10_default_closes true true c2 fm = refl
+http10_default_closes true false true fm = refl
+http10_default_closes true false false fm = refl
+http10_default_closes false true c2 fm = refl
+http10_default_closes false false true fm = refl
+http10_default_closes false false false fm = refl
+
+-- Theorem 20 (validate.rs::FramingState sticky error invariant):
+-- Once an error is recorded in FramingState, no subsequent header event clears or overwrites it.
+pub error_is_sticky :
+    (st : FramingState) (e : SecErr) (ev : HeaderEvent)
+    → st.first_err ≡ some e
+    → (step_event st ev).first_err ≡ some e
+error_is_sticky st e ev herr = rw herr refl
+
+-- Theorem 21 (validate.rs::_seed_fused vs sequential FramingState equivalence):
+-- Seeding a fused HTTP/1.1 request with Host + Content-Length produces the exact same
+-- FramingState as feeding `[evHost, evContentLength n true]` sequentially.
+pub fused_vs_unfused_host_cl_equiv :
+    (n : ℕ) (tl : Bool)
+    → seed_fused request http11 tl
+        (record {
+          fused_cl = some n; fused_chunked = false;
+          fused_host = true; fused_conn_close = false; fused_conn_ka = false
+        })
+      ≡ run_events (init_state request http11 tl) (cons evHost (cons (evContentLength n true) nil))
+fused_vs_unfused_host_cl_equiv n tl = refl
+
+-- Theorem 22 (validate.rs::_seed_fused vs sequential FramingState equivalence):
+-- Seeding a fused HTTP/1.1 request with Host + chunked TE + Connection: close produces
+-- the exact same FramingState as feeding `[evHost, evTransferEncoding teChunked, evConnection ctClose]`.
+pub fused_vs_unfused_host_chunked_close_equiv :
+    (tl : Bool)
+    → seed_fused request http11 tl
+        (record {
+          fused_cl = none; fused_chunked = true;
+          fused_host = true; fused_conn_close = true; fused_conn_ka = false
+        })
+      ≡ run_events (init_state request http11 tl)
+          (cons evHost (cons (evTransferEncoding teChunked) (cons (evConnection ctClose) nil)))
+fused_vs_unfused_host_chunked_close_equiv true = refl
+fused_vs_unfused_host_chunked_close_equiv false = refl
