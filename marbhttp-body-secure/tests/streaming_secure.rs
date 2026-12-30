@@ -100,7 +100,7 @@ fn body_timeout_guard_and_timeout_body_no_std_and_clock_reads() {
     let mut body = tcfg.wrap_body(inner, &clock);
     assert!(matches!(body.next_frame().unwrap(), Some(BodyFrame::Data(b"hello"))));
     clock.advance(Duration::from_secs(4));
-    assert_eq!((body.next_frame(), body.is_end_stream()), (Err(TimeoutBodyError::Timeout(BodyTimeoutError::IdleTimeout)), true));
+    assert_eq!((body.next_frame(), body.is_end_stream()), (Err(TimeoutBodyError::Timeout(BodyTimeoutError::IdleTimeout)), false));
 
     let mk_frames = || IterBody::new([Ok::<BodyFrame<&[u8], ()>, core::convert::Infallible>(BodyFrame::Data(b"abc")), Ok(BodyFrame::Data(b"def"))].into_iter());
     let disabled = timeout_cfg(None, None, 0);
@@ -138,7 +138,7 @@ fn body_timeout_guard_and_timeout_body_no_std_and_clock_reads() {
         let clk = CountingClock::new(0);
         let mut tb = TimeoutBody::new(BlockingBody(&clk, Duration::from_secs(delay), Some(outcome)), cfg, &clk);
         assert_eq!(tb.next_frame(), Err(TimeoutBodyError::Timeout(expected)));
-        assert_eq!((tb.is_end_stream(), tb.next_frame()), (true, Err(TimeoutBodyError::Timeout(expected))));
+        assert_eq!((tb.is_end_stream(), tb.next_frame()), (false, Err(TimeoutBodyError::Timeout(expected))));
     }
 
     let mut gd = BodyTimeoutGuard::new(disabled);

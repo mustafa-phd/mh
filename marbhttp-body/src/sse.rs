@@ -514,17 +514,36 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
     fn data_inner<const CHECK: bool, S: ByteSink + ?Sized>(&mut self, data: &[u8], cfg: Option<&SseConfig>, event_fields: &mut usize, event_bytes: &mut usize, out: &mut S) -> Result<usize, SE> {
         let (mut f, mut b, mut w) = (*event_fields, *event_bytes, 0usize);
         let first_eol = find_eol_simd(data);
-        let n = if !CHECK && out.is_unbounded() && first_eol.is_none() {
+        let n = if first_eol.is_none() {
+            let ll = if data.is_empty() { 5 } else { 6usize.checked_add(data.len()).ok_or(SE::SinkOverflow)? };
+            if CHECK && let Some(c) = cfg {
+                Self::check_field_budget_raw(c, ll, 1, self.wire_written, &mut f, &mut b, &mut w)?;
+            }
+            let total = ll.checked_add(1).ok_or(SE::SinkOverflow)?;
             if data.is_empty() {
                 out.try_extend_from_slice(b"data:\n")?;
                 6
-            } else {
-                let total = 7usize.checked_add(data.len()).ok_or(SE::SinkOverflow)?;
+            } else if out.is_unbounded() {
                 out.reserve(total);
                 out.try_extend_from_slice(b"data: ")?;
                 out.try_extend_from_slice(data)?;
                 out.try_push(b'\n')?;
                 total
+            } else if !out.claim_is_zero_fill()
+                && let Some(dst) = out.try_claim_slice(total)
+            {
+                dst[..6].copy_from_slice(b"data: ");
+                dst[6..6 + data.len()].copy_from_slice(data);
+                dst[total - 1] = b'\n';
+                total
+            } else {
+                write_atomic(out, |out| -> Result<(), SE> {
+                    out.reserve(total);
+                    out.try_extend_from_slice(b"data: ")?;
+                    out.try_extend_from_slice(data)?;
+                    out.try_push(b'\n')?;
+                    Ok(())
+                })?
             }
         } else {
             write_atomic(out, |out| Self::write_data_raw::<CHECK, _>(self.wire_written, data, first_eol, cfg, (&mut f, &mut b, &mut w), out))?
@@ -1280,5 +1299,359 @@ impl<R: std::io::Read, D: SseStreamDecoder, const BUF: usize> core::iter::Iterat
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         self.next_event().transpose()
+    }
+}
+
+#[cfg(feature = "alloc")]
+/// Error returned by [`BodySse`].
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BodySseError<E> {
+    /// Underlying [`crate::Body`] error.
+    Body(E),
+    /// SSE framing or DoS-limit error from the decoder.
+    Sse(SE),
+}
+#[cfg(feature = "alloc")]
+impl<E: core::fmt::Display> core::fmt::Display for BodySseError<E> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Body(e) => core::fmt::Display::fmt(e, f),
+            Self::Sse(e) => core::fmt::Display::fmt(e, f),
+        }
+    }
+}
+#[cfg(feature = "alloc")]
+impl<E: core::error::Error + 'static> core::error::Error for BodySseError<E> {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Body(e) => Some(e),
+            Self::Sse(e) => Some(e),
+        }
+    }
+}
+#[cfg(feature = "alloc")]
+impl<E> From<SE> for BodySseError<E> {
+    #[inline(always)]
+    fn from(e: SE) -> Self {
+        Self::Sse(e)
+    }
+}
+
+#[cfg(feature = "alloc")]
+/// `no_std + alloc` streaming Server-Sent Events decoder over any [`crate::Body`] and [`SseStreamDecoder`].
+///
+/// Composes directly with `CodecBody`, `TimeoutBody`, `VerifyDigestBody`, and `RangeBody`.
+pub struct BodySse<B: crate::Body, D = SseEventDecoder> {
+    body: B,
+    decoder: D,
+    current: Option<B::Data>,
+    cur_pos: usize,
+    buf: alloc::vec::Vec<u8>,
+    pos: usize,
+    eof: bool,
+    done: bool,
+}
+#[cfg(feature = "alloc")]
+impl<B: crate::Body + core::fmt::Debug, D: core::fmt::Debug> core::fmt::Debug for BodySse<B, D> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BodySse").field("body", &self.body).field("decoder", &self.decoder).field("has_current", &self.current.is_some()).field("buf_len", &self.buf.len()).field("done", &self.done).finish()
+    }
+}
+#[cfg(feature = "alloc")]
+impl<B: crate::Body> BodySse<B, SseEventDecoder> {
+    /// Wraps `body` with a new [`SseEventDecoder`] configured by `config`.
+    #[inline]
+    pub fn with_config(body: B, config: SseConfig) -> Self {
+        Self::new(body, SseEventDecoder::new(config))
+    }
+}
+#[cfg(feature = "alloc")]
+impl<B: crate::Body, D> BodySse<B, D> {
+    /// Wraps `body` and `decoder` into a streaming `Body`-backed SSE event decoder.
+    #[inline]
+    pub const fn new(body: B, decoder: D) -> Self {
+        Self { body, decoder, current: None, cur_pos: 0, buf: alloc::vec::Vec::new(), pos: 0, eof: false, done: false }
+    }
+    /// Returns a shared reference to the underlying [`crate::Body`].
+    #[inline(always)]
+    pub const fn inner(&self) -> &B {
+        &self.body
+    }
+    /// Returns a mutable reference to the underlying [`crate::Body`].
+    #[inline(always)]
+    pub const fn inner_mut(&mut self) -> &mut B {
+        &mut self.body
+    }
+    /// Consumes the reader and returns the underlying [`crate::Body`].
+    #[inline(always)]
+    pub fn into_inner(self) -> B {
+        self.body
+    }
+    /// Returns a shared reference to the underlying SSE decoder.
+    #[inline(always)]
+    pub const fn decoder(&self) -> &D {
+        &self.decoder
+    }
+    /// Returns a mutable reference to the underlying SSE decoder.
+    #[inline(always)]
+    pub const fn decoder_mut(&mut self) -> &mut D {
+        &mut self.decoder
+    }
+}
+#[cfg(feature = "alloc")]
+impl<B: crate::Body, D: SseStreamDecoder> BodySse<B, D> {
+    /// Returns the current persistent `Last-Event-ID` bytes.
+    #[inline(always)]
+    pub fn last_event_id(&self) -> &[u8] {
+        self.decoder.last_event_id()
+    }
+    /// Returns the most recent valid `retry:` reconnection delay in milliseconds, if any.
+    #[inline(always)]
+    pub fn retry(&self) -> Option<u64> {
+        self.decoder.retry()
+    }
+    #[inline]
+    fn advance(&mut self, n: usize) {
+        if self.pos < self.buf.len() {
+            self.pos += n;
+            if self.pos >= self.buf.len() {
+                self.buf.clear();
+                self.pos = 0;
+            }
+        } else if let Some(ref cur) = self.current {
+            self.cur_pos += n;
+            if self.cur_pos >= cur.as_ref().len() {
+                self.current = None;
+                self.cur_pos = 0;
+            }
+        }
+    }
+    fn refill(&mut self) -> Result<bool, BodySseError<B::Error>> {
+        let cap = self.decoder.config().max_line_bytes.saturating_add(4);
+        if self.pos > 0 {
+            if self.pos >= self.buf.len() {
+                self.buf.clear();
+            } else {
+                self.buf.copy_within(self.pos.., 0);
+                self.buf.truncate(self.buf.len() - self.pos);
+            }
+            self.pos = 0;
+        }
+        if self.buf.is_empty()
+            && let Some(cur) = self.current.take()
+        {
+            let rem = &cur.as_ref()[self.cur_pos..];
+            if !rem.is_empty() {
+                if rem.len() > cap {
+                    self.current = Some(cur);
+                    return Err(BodySseError::Sse(SE::LineTooLong));
+                }
+                self.buf.extend_from_slice(rem);
+            }
+            self.cur_pos = 0;
+        }
+        if self.buf.len() >= cap {
+            return Err(BodySseError::Sse(SE::LineTooLong));
+        }
+        if self.eof {
+            return Ok(false);
+        }
+        loop {
+            match self.body.next_frame().map_err(BodySseError::Body)? {
+                Some(crate::BodyFrame::Data(chunk)) => {
+                    let s = chunk.as_ref();
+                    if s.is_empty() {
+                        continue;
+                    }
+                    if self.buf.is_empty() {
+                        self.current = Some(chunk);
+                        self.cur_pos = 0;
+                        return Ok(true);
+                    }
+                    let room = cap - self.buf.len();
+                    if s.len() <= room {
+                        self.buf.extend_from_slice(s);
+                    } else {
+                        self.buf.extend_from_slice(&s[..room]);
+                        self.current = Some(chunk);
+                        self.cur_pos = room;
+                    }
+                    return Ok(true);
+                }
+                Some(crate::BodyFrame::Trailers(_)) => {}
+                None => {
+                    self.eof = true;
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    /// Reads and returns the next complete WHATWG §9.2 [`OwnedSseEvent`], or `Ok(None)` on EOF.
+    pub fn next_event(&mut self) -> Result<Option<OwnedSseEvent>, BodySseError<B::Error>> {
+        let mut event = OwnedSseEvent::default();
+        Ok(self.next_event_into(&mut event)?.then_some(event))
+    }
+    /// Reads the next complete WHATWG §9.2 event into `out` (reusing its buffers), returning `Ok(true)` if an event was written or `Ok(false)` on EOF.
+    pub fn next_event_into(&mut self, out: &mut OwnedSseEvent) -> Result<bool, BodySseError<B::Error>> {
+        if self.done {
+            return Ok(false);
+        }
+        loop {
+            let slice = if self.pos < self.buf.len() {
+                &self.buf[self.pos..]
+            } else if let Some(ref cur) = self.current {
+                &cur.as_ref()[self.cur_pos..]
+            } else {
+                &[]
+            };
+            let (dispatched, consumed) = self.decoder.step_into(slice, out)?;
+            self.advance(consumed);
+            if dispatched {
+                return Ok(true);
+            }
+            if !self.refill()? {
+                self.decoder.finish_eof()?;
+                self.done = true;
+                return Ok(false);
+            }
+        }
+    }
+}
+#[cfg(feature = "alloc")]
+impl<B: crate::Body, D: SseStreamDecoder> core::iter::Iterator for BodySse<B, D> {
+    type Item = Result<OwnedSseEvent, BodySseError<B::Error>>;
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_event().transpose()
+    }
+}
+
+#[cfg(feature = "alloc")]
+/// Item yielded into [`SseBody`] for streaming SSE wire encoding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SseBodyItem {
+    /// Complete structured SSE event (encoded via [`SseStreamEncoder::encode_event`]).
+    Event(OwnedSseEvent),
+    /// Keep-alive ping comment (`:\n`).
+    KeepAlive,
+    /// Comment line (`: <text>\n`).
+    Comment(alloc::vec::Vec<u8>),
+}
+#[cfg(feature = "alloc")]
+impl SseBodyItem {
+    /// Creates an [`SseBodyItem::Event`] with the given `data` bytes and default `"message"` event type.
+    #[inline]
+    pub fn data(data: impl Into<alloc::vec::Vec<u8>>) -> Self {
+        Self::Event(OwnedSseEvent { event: alloc::vec::Vec::new(), data: data.into(), last_event_id: alloc::vec::Vec::new(), retry: None })
+    }
+    /// Creates an [`SseBodyItem::Event`] from an [`OwnedSseEvent`].
+    #[inline]
+    pub const fn event(ev: OwnedSseEvent) -> Self {
+        Self::Event(ev)
+    }
+    /// Creates a keep-alive ping item (`:\n`).
+    #[inline]
+    pub const fn keep_alive() -> Self {
+        Self::KeepAlive
+    }
+    /// Creates a comment item (`: <text>\n`).
+    #[inline]
+    pub fn comment(text: impl Into<alloc::vec::Vec<u8>>) -> Self {
+        Self::Comment(text.into())
+    }
+}
+
+#[cfg(feature = "alloc")]
+/// `no_std + alloc` streaming [`crate::Body`] adapter encoding [`SseBodyItem`] values via any [`SseStreamEncoder`].
+///
+/// Composes directly with `CodecBody`, `DigestBody`, `TimeoutBody`, and `VerifyDigestBody`.
+#[derive(Clone, Debug)]
+pub struct SseBody<I, E = SseEncoder> {
+    items: I,
+    encoder: E,
+    latched_err: Option<SE>,
+    done: bool,
+}
+#[cfg(feature = "alloc")]
+impl<I> SseBody<I, SseEncoder> {
+    /// Creates a new [`SseBody`] with a default [`SseEncoder`] over `items`.
+    #[inline]
+    pub fn from_items(items: I) -> Self {
+        Self::new(items, SseEncoder::new())
+    }
+}
+#[cfg(feature = "alloc")]
+impl<I, E> SseBody<I, E> {
+    /// Creates a new [`SseBody`] wrapping `items` and `encoder`.
+    #[inline]
+    pub const fn new(items: I, encoder: E) -> Self {
+        Self { items, encoder, latched_err: None, done: false }
+    }
+    /// Returns a shared reference to the underlying SSE encoder.
+    #[inline(always)]
+    pub const fn encoder(&self) -> &E {
+        &self.encoder
+    }
+    /// Returns a mutable reference to the underlying SSE encoder.
+    #[inline(always)]
+    pub const fn encoder_mut(&mut self) -> &mut E {
+        &mut self.encoder
+    }
+    /// Returns total wire bytes emitted so far.
+    #[inline(always)]
+    pub fn wire_written(&self) -> u64
+    where
+        E: SseStreamEncoder,
+    {
+        self.encoder.wire_written()
+    }
+}
+#[cfg(feature = "alloc")]
+impl<I: core::iter::Iterator<Item = SseBodyItem>, E: SseStreamEncoder> crate::Body for SseBody<I, E> {
+    type Data = alloc::vec::Vec<u8>;
+    type Trailers = ();
+    type Error = SE;
+    fn next_frame(&mut self) -> crate::body::NextFrame<Self::Data, Self::Trailers, Self::Error> {
+        if let Some(e) = self.latched_err {
+            return Err(e);
+        }
+        if self.done {
+            return Ok(None);
+        }
+        let Some(item) = self.items.next() else {
+            self.done = true;
+            return Ok(None);
+        };
+        let mut out = alloc::vec::Vec::new();
+        let res = match item {
+            SseBodyItem::Event(ev) => {
+                let s =
+                    SseEvent { event: (!ev.event.is_empty()).then_some(ev.event.as_slice()), id: (!ev.last_event_id.is_empty()).then_some(ev.last_event_id.as_slice()), retry: ev.retry, comment: None, data: &ev.data };
+                self.encoder.encode_event(&s, &mut out)
+            }
+            SseBodyItem::KeepAlive => self.encoder.keep_alive(&mut out),
+            SseBodyItem::Comment(c) => self.encoder.comment(&c, &mut out),
+        };
+        match res {
+            Ok(_) => Ok(Some(crate::BodyFrame::Data(out))),
+            Err(e) => {
+                self.latched_err = Some(e);
+                self.done = true;
+                Err(e)
+            }
+        }
+    }
+    #[inline(always)]
+    fn is_end_stream(&self) -> bool {
+        self.done && self.latched_err.is_none()
+    }
+    #[inline(always)]
+    fn size_hint(&self) -> crate::SizeHint {
+        if self.done && self.latched_err.is_none() {
+            crate::SizeHint::with_exact(0)
+        } else {
+            crate::SizeHint::default()
+        }
     }
 }

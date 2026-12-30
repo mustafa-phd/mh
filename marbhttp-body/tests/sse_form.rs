@@ -617,3 +617,41 @@ fn form_encode_safe_run_tail_after_unsafe_byte_regression() {
         check_encoded(input, expected_val);
     }
 }
+
+#[cfg(feature = "alloc")]
+#[test]
+fn sse_body_and_body_sse_compose_with_codec_body_and_digest_body() {
+    extern crate alloc;
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use marbhttp_body::codec::{CodecBody, GzipDecoder, GzipEncoder};
+    use marbhttp_body::sse::OwnedSseEvent;
+    use marbhttp_body::{Body, BodyFrame, BodySse, DigestAlgorithms, DigestBody, Full, SseBody, SseBodyItem};
+
+    let items = vec![
+        SseBodyItem::keep_alive(),
+        SseBodyItem::comment(b"hello comment"),
+        SseBodyItem::event(OwnedSseEvent { event: b"update".to_vec(), data: b"line1\nline2".to_vec(), last_event_id: b"42".to_vec(), retry: Some(1500) }),
+        SseBodyItem::data(b"second"),
+    ];
+    let sse_body = marbhttp_body::MapErr::new(SseBody::from_items(items.into_iter()), |_| marbhttp_body::CodecError::InvalidData);
+    let mut compressed = DigestBody::content_digest(CodecBody::<_, _, 4096>::new(sse_body, GzipEncoder::new()), DigestAlgorithms::sha256());
+    let mut wire = Vec::new();
+    let mut has_digest_trailer = false;
+    while let Some(frame) = compressed.next_frame().unwrap() {
+        match frame {
+            BodyFrame::Data(d) => wire.extend_from_slice(&d),
+            BodyFrame::Trailers(t) => has_digest_trailer = !t.is_empty(),
+        }
+    }
+    assert!(has_digest_trailer && !wire.is_empty());
+
+    // Decode gzipped SSE stream back through CodecBody + BodySse
+    let dec_body = CodecBody::<_, _, 4096>::new(Full::new(wire.as_slice()), GzipDecoder::new());
+    let mut body_sse = BodySse::with_config(dec_body, SseConfig::new());
+    let events: Vec<_> = (&mut body_sse).collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!((events[0].event.as_slice(), events[0].data.as_slice(), events[0].last_event_id.as_slice(), events[0].retry), (b"update".as_slice(), b"line1\nline2".as_slice(), b"42".as_slice(), Some(1500)));
+    assert_eq!((events[1].event.as_slice(), events[1].data.as_slice(), events[1].last_event_id.as_slice(), events[1].retry), (b"message".as_slice(), b"second".as_slice(), b"42".as_slice(), None));
+    assert_eq!((body_sse.last_event_id(), body_sse.retry()), (b"42".as_slice(), Some(1500)));
+}

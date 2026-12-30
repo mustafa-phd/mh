@@ -301,8 +301,60 @@ fn verify_digest_body_fused_channel_abort_and_reader_std_io() {
     let err_empty = bad_r.read(&mut []).unwrap_err();
     io_err::assert_io_err(&err_empty, ErrorKind::InvalidData, &DigestVerifyError::DigestMismatch);
 
-    // VerifyDigestReader propagates inner reader error without losing verifier state
+    // VerifyDigestReader latches fatal inner I/O errors so subsequent reads fail with StreamAborted
     let mut fail_r = VerifyDigestReader::from_content_digest(fail_reader::FailReader::new(ErrorKind::BrokenPipe, "pipe"), &cd).unwrap();
     let io_e = fail_r.read(&mut [0u8; 8]).unwrap_err();
     assert_eq!(io_e.kind(), ErrorKind::BrokenPipe);
+    let latched_e = fail_r.read(&mut [0u8; 8]).unwrap_err();
+    io_err::assert_io_err(&latched_e, ErrorKind::InvalidData, &DigestVerifyError::StreamAborted);
+}
+
+#[test]
+fn digest_verifier_rejects_oversized_invalid_base64_as_invalid_base64() {
+    use marbhttp_header_secure::digest::DigestEntry;
+
+    // 64 bytes (> 32-byte SHA-256) with invalid Base64 characters must be rejected as InvalidBase64, not InvalidDigestLength
+    let bad = DigestEntry { algorithm: b"sha-256", value: b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA@@@@AAAA" };
+    assert_eq!(DigestVerifier::from_entries([bad]).unwrap_err(), DigestVerifyError::InvalidBase64);
+    // Valid 64-byte Base64 (48 decoded bytes != 32) is rejected as InvalidDigestLength
+    let oversized_valid = DigestEntry { algorithm: b"sha-256", value: b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" };
+    assert_eq!(DigestVerifier::from_entries([oversized_valid]).unwrap_err(), DigestVerifyError::InvalidDigestLength);
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn secure_sse_body_and_body_sse_compose_with_timeout_and_verify_digest() {
+    extern crate alloc;
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use core::time::Duration;
+    use marbhttp_body_secure::sse::{SecureBodySse, SecureSseBody, SecureSseConfig, SecureSseEncoder, SecureSseEventDecoder};
+    use marbhttp_body_secure::{BodyClock, BodyTimeoutConfig, DigestBody, SseBodyItem, TimeoutBody};
+
+    struct FixedClock(u64);
+    impl BodyClock for FixedClock {
+        fn now(&self) -> Duration {
+            Duration::from_millis(self.0)
+        }
+    }
+
+    let items = vec![SseBodyItem::keep_alive(), SseBodyItem::data(b"secure-msg")];
+    let enc = SecureSseEncoder::new(SecureSseConfig::new());
+    let sse_body = SecureSseBody::new(items.into_iter(), enc);
+    let mut digested = DigestBody::content_digest(sse_body, DigestAlgorithms::sha256());
+    let mut wire = Vec::new();
+    let mut cd_hdr = Vec::new();
+    while let Some(frame) = digested.next_frame().unwrap() {
+        match frame {
+            BodyFrame::Data(d) => wire.extend_from_slice(&d),
+            BodyFrame::Trailers(t) => cd_hdr = t[0].1.clone(),
+        }
+    }
+    let cd = ContentDigest::parse(&cd_hdr).unwrap();
+    let verified = VerifyDigestBody::from_content_digest(Full::new(wire.as_slice()), &cd).unwrap();
+    let timed = TimeoutBody::new(verified, BodyTimeoutConfig::new(), FixedClock(100));
+    let mut dec = SecureBodySse::new(timed, SecureSseEventDecoder::new(SecureSseConfig::new()));
+    let ev = dec.next_event().unwrap().unwrap();
+    assert_eq!(ev.data, b"secure-msg");
+    assert!(dec.next_event().unwrap().is_none());
 }

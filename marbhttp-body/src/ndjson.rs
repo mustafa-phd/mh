@@ -74,21 +74,19 @@ fn swar_hit_pos<const TRACK_ASCII: bool>(base: usize, w: u64, m: u64, hi_acc: u6
 
 #[inline]
 fn scan_delim_fused<const CHECK_CR: bool, const CHECK_RS: bool, const TRACK_ASCII: bool>(bytes: &[u8]) -> (Option<usize>, bool) {
-    let (mut i, mut hi_acc, mut hi32) = (0usize, 0u64, 0u8);
+    let (mut i, mut hi_acc, mut hi32) = (0usize, 0u64, 0u32);
     let (c32, r32) = bytes.as_chunks::<32>();
     for ch in c32 {
         let m = crate::mask32(ch, |b| (b == b'\n') | (CHECK_CR && b == b'\r') | (CHECK_RS && b == RS));
         if m != 0 {
             let rel = m.trailing_zeros() as usize;
             let non_ascii = if TRACK_ASCII {
-                if (hi32 & 0x80) != 0 {
+                if hi32 != 0 {
                     true
                 } else {
-                    let mut t = 0u8;
-                    for &b in &ch[..rel] {
-                        t |= b;
-                    }
-                    (t & 0x80) != 0
+                    let hi_m = crate::mask32(ch, |b| b >= 0x80);
+                    let before_mask = (1u32 << rel).wrapping_sub(1);
+                    (hi_m & before_mask) != 0
                 }
             } else {
                 false
@@ -96,17 +94,11 @@ fn scan_delim_fused<const CHECK_CR: bool, const CHECK_RS: bool, const TRACK_ASCI
             return (Some(i + rel), non_ascii);
         }
         if TRACK_ASCII {
-            let mut acc = 0u8;
-            let mut k = 0usize;
-            while k < 32 {
-                acc |= ch[k];
-                k += 1;
-            }
-            hi32 |= acc;
+            hi32 |= crate::mask32(ch, |b| b >= 0x80);
         }
         i += 32;
     }
-    if TRACK_ASCII && (hi32 & 0x80) != 0 {
+    if TRACK_ASCII && hi32 != 0 {
         hi_acc |= SWAR_HI;
     }
     let (c8, _) = r32.as_chunks::<8>();
