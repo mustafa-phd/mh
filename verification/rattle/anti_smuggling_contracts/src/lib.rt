@@ -1,0 +1,103 @@
+// Stage 2 Rattle specification & contract module for RFC 9112 §6.3 anti-smuggling
+// validation (`marbhttp-header-secure/src/validate.rs` and `src/lib.rs`).
+//
+// Activated once a cached x86-64 Linux Rattle bootstrap artifact is imported via
+// `bash verification/rattle/setup_rattle.sh`.
+// Zero proof shortcuts; every function declares complete `requires` and `ensures` contracts.
+
+#![targets("x86_64-linux")]
+
+/// Rejects any HTTP/1.x message carrying both `Content-Length` and `Transfer-Encoding`
+/// (RFC 9112 §6.3), matching `FramingState::finish_framing`.
+#[total]
+pub fn validate_cl_te_exclusive(has_cl: bool, has_te: bool) -> bool
+    ensures { result == !(has_cl && has_te) }
+{
+    !(has_cl && has_te)
+}
+
+/// Validates HTTP/1.x `Transfer-Encoding` presence and final `chunked` invariant:
+/// HTTP/1.0 rejects all `Transfer-Encoding`, and HTTP/1.1 requires `chunked` to be final.
+#[total]
+pub fn validate_te_final_chunked(is_http11: bool, has_te: bool, te_chunked: bool) -> bool
+    ensures { (!is_http11 && has_te) ==> !result }
+    ensures { (has_te && !te_chunked) ==> !result }
+    ensures { (!has_te) ==> result }
+{
+    if !has_te {
+        true
+    } else {
+        is_http11 && te_chunked
+    }
+}
+
+/// Enforces RFC 9112 §6.3 status-code body prohibitions for `1xx`, `204`, and `304`:
+/// `1xx` and `204` reject both CL and TE; `304` rejects TE and allows CL as metadata.
+#[total]
+pub fn validate_response_status_body(status: u16, has_cl: bool, has_te: bool) -> bool
+    requires { status >= 100 && status <= 599 }
+    ensures { ((status < 200 || status == 204) && (has_cl || has_te)) ==> !result }
+    ensures { (status == 304 && has_te) ==> !result }
+    ensures { (status == 304 && !has_te) ==> result }
+{
+    if status < 200 || status == 204 {
+        !(has_cl || has_te)
+    } else if status == 304 {
+        !has_te
+    } else {
+        true
+    }
+}
+
+/// Enforces HTTP/1.1 `Host` presence and uniqueness on requests:
+/// HTTP/1.1 requires `host_count == 1`; HTTP/1.0 allows `host_count <= 1`.
+#[total]
+pub fn validate_request_host_count(is_http11: bool, host_count: u8) -> bool
+    ensures { is_http11 ==> (result == (host_count == 1)) }
+    ensures { !is_http11 ==> (result == (host_count <= 1)) }
+{
+    if is_http11 {
+        host_count == 1
+    } else {
+        host_count <= 1
+    }
+}
+
+/// Validates a `Transfer-Encoding` comma-separated token count summary matching
+/// `marbhttp-header-secure/src/lib.rs::_internal::te_list_line`.
+#[total]
+pub fn validate_te_list_summary(all_valid_tokens: bool, chunked_count: u8, last_is_chunked: bool) -> bool
+    ensures { !all_valid_tokens ==> !result }
+    ensures { (chunked_count > 1) ==> !result }
+    ensures { (chunked_count == 1 && !last_is_chunked) ==> !result }
+{
+    if !all_valid_tokens {
+        false
+    } else if chunked_count == 0 {
+        true
+    } else {
+        chunked_count == 1 && last_is_chunked
+    }
+}
+
+/// Determines HTTP/1.x keep-alive persistence matching `keep_alive_resp_impl`:
+/// `101`, `2xx CONNECT`, `Connection: close`, HTTP/1.0 without `keep-alive`,
+/// and close-delimited bodies all disable keep-alive.
+#[total]
+pub fn should_keep_alive(
+    is_http11: bool,
+    conn_close: bool,
+    conn_keep_alive: bool,
+    is_101: bool,
+    is_connect_2xx: bool,
+    is_close_delimited: bool,
+) -> bool
+    ensures { conn_close ==> !result }
+    ensures { is_101 ==> !result }
+    ensures { is_connect_2xx ==> !result }
+    ensures { is_close_delimited ==> !result }
+    ensures { (!is_http11 && !conn_keep_alive) ==> !result }
+{
+    let persists = if is_http11 { !conn_close } else { !conn_close && conn_keep_alive };
+    !is_101 && !is_connect_2xx && persists && !is_close_delimited
+}

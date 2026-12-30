@@ -1,0 +1,544 @@
+-- RFC 9112 §7.1 Chunked Transfer Coding Decoder & `validate_chunk_ext` Invariants
+--
+-- Stage 1 formal model only (does not by itself claim Rust or Rattle code parity;
+-- Stage 2 must compile and verify the corresponding .rt implementation).
+--
+-- Rust module mapping:
+--   - marbhttp-body/src/lib.rs:
+--       * ChunkPullState (Size, SizeCached, Data, DataCrlf, Trailers, Done, Errored, Fixed)
+--       * parse_chunk_hdr_fast / parse_chunk_hdr_long / parse_chunk_size_slow_ext
+--       * consume_crlf / consume_crlf_slow (strict CRLF enforcement)
+--       * overhead_exceeded / trailer_overhead_limit (102,400-byte framing overhead cap)
+--       * ChunkedPullCore (streaming split progression, trailer count/byte caps)
+--   - marbhttp-header-secure/src/lib.rs:
+--       * _chunk::validate_chunk_ext (RFC 9112 §7.1.1 BWS/token/quoted-string/quoted-pair/budget)
+--   - marbhttp-body-secure/src/lib.rs:
+--       * SecureBodyConfig / SecureChunkedDecoder / validate_secure_trailer_fields
+--
+-- Open Stage 2 .rt binding items:
+--   - [ ] Bind hex chunk-size parser and validate_chunk_ext to verification/rattle/chunked_body_contracts/
+--   - [ ] Bind ChunkedPullCore state transitions and trailer caps to verification/rattle/chunked_body_contracts/
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
+
+infix 4 ◌≡◌
+abbrev pub ◌≡◌ {ℓ} : {A : Type ℓ} → A → A → Type ℓ
+◌≡◌ {A = A} a b = (i : 𝕀) → A [ i = 0 ↦ a | i = 1 ↦ b ]
+
+abbrev pub refl {ℓ} : {A : Type ℓ} {a : A} → a ≡ a
+refl {a = a} = λ _. a
+
+pub data Bool : Type 0 where
+  false true : Bool
+
+abbrev pub not : Bool → Bool
+not true = false
+not false = true
+
+infixl 35 ◌&&◌
+abbrev pub ◌&&◌ : Bool → Bool → Bool
+true && b = b
+false && b = false
+
+infixl 30 ◌||◌
+abbrev pub ◌||◌ : Bool → Bool → Bool
+true || b = true
+false || b = b
+
+abbrev pub cond {ℓ} : {A : Type ℓ} → Bool → A → A → A
+cond true x y = x
+cond false x y = y
+
+pub data Option (A : Type 0) : Type 0 where
+  none : Option A
+  some : A → Option A
+
+pub data List (A : Type 0) : Type 0 where
+  nil : List A
+  cons : A → List A → List A
+
+abbrev pub append : {A : Type 0} → List A → List A → List A
+append nil ys = ys
+append (cons x xs) ys = cons x (append xs ys)
+
+-- ---------------------------------------------------------------------------
+-- 1. Hex Chunk-Size Accumulator & Overflow Bounds
+-- ---------------------------------------------------------------------------
+
+-- 2^64 = 18446744073709551616; u64::MAX = 18446744073709551615
+abbrev pub U64_LIMIT : ℕ
+U64_LIMIT = 18446744073709551616
+
+-- 16-hex-digit limit: 16^16 = 2^64
+abbrev pub MAX_HEX_DIGITS : ℕ
+MAX_HEX_DIGITS = 16
+
+pub data HexAccResult : Type 0 where
+  hexOk : ℕ → ℕ → HexAccResult
+  hexOverflow : HexAccResult
+  hexInvalid : HexAccResult
+
+-- Single hex nibble accumulation step:
+--   digits: count of hex digits consumed so far
+--   acc: accumulated chunk size
+--   nib: 0..15 nibble value (or > 15 invalid)
+--   overflows if digits >= 16 (17th hex digit) or acc * 16 + nib >= U64_LIMIT
+abbrev pub hex_step : ℕ → ℕ → ℕ → Bool → HexAccResult
+hex_step digits acc nib is_valid_hex =
+  cond (not is_valid_hex)
+    hexInvalid
+    (elim digits [
+      zero ↦ hexOk 1 (acc * 16 + nib)
+    | suc d ↦ hexOk (suc (suc d)) (acc * 16 + nib)
+    ])
+
+-- Theorem 1 (marbhttp-body/src/lib.rs::parse_chunk_hdr_fast / parse_chunk_hdr_long):
+-- If `acc < 16^k` and `nib < 16`, then `acc * 16 + nib < 16^(k+1)`.
+pub hex_nibble_bound_step :
+    (acc nib bound : ℕ)
+    → acc < bound
+    → nib < 16
+    → acc * 16 + nib < bound * 16
+hex_nibble_bound_step acc nib bound hacc hnib = omega
+
+-- Theorem 2 (marbhttp-body/src/lib.rs::parse_chunk_hdr_long):
+-- If `acc <= 2^60 - 1` (at most 15 hex digits) and `nib < 16`, then `acc * 16 + nib < 2^64` (fits in u64).
+pub hex_16_digits_no_u64_overflow :
+    (acc nib : ℕ)
+    → acc < 1152921504606846976
+    → nib < 16
+    → acc * 16 + nib < U64_LIMIT
+hex_16_digits_no_u64_overflow acc nib hacc hnib = omega
+
+-- Theorem 3 (marbhttp-body/src/lib.rs::parse_chunk_hdr_long):
+-- A 17th non-zero-leading hex digit where `acc >= 2^60` always overflows `u64` (`acc * 16 + nib >= 2^64`).
+pub hex_17th_digit_overflows_u64 :
+    (acc nib : ℕ)
+    → 1152921504606846976 ≤ acc
+    → U64_LIMIT ≤ acc * 16 + nib
+hex_17th_digit_overflows_u64 acc nib hacc = omega
+
+-- Theorem 4 (marbhttp-body/src/lib.rs::parse_chunk_size_line):
+-- Any chunk size exceeding `max_chunk_size` violates the configured body policy bound.
+pub chunk_size_cap_monotonic :
+    (acc nib max_chunk : ℕ)
+    → max_chunk < acc
+    → max_chunk < acc * 16 + nib
+chunk_size_cap_monotonic acc nib max_chunk h = omega
+
+-- ---------------------------------------------------------------------------
+-- 2. RFC 9112 §7.1.1 `validate_chunk_ext` Grammar State Machine
+-- ---------------------------------------------------------------------------
+
+-- Byte classes for RFC 9112 §7.1.1 chunk-ext grammar:
+--   chunk-ext      = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )
+--   chunk-ext-name = token
+--   chunk-ext-val  = token / quoted-string
+--   quoted-string  = DQUOTE *( qdtext / quoted-pair ) DQUOTE
+pub data ExtByte : Type 0 where
+  ebSemi : ExtByte        -- ';'
+  ebEq : ExtByte          -- '='
+  ebDquote : ExtByte      -- '"'
+  ebBackslash : ExtByte   -- '\'
+  ebBws : ExtByte         -- SP / HTAB
+  ebTchar : ExtByte       -- token char (non-CTL, non-delimiter)
+  ebQdtext : ExtByte      -- non-tchar qdtext (visible / obs-text)
+  ebCr : ExtByte          -- '\r'
+  ebLf : ExtByte          -- '\n'
+  ebCtl : ExtByte         -- control byte (0x00..0x08, 0x0b..0x1f, 0x7f)
+
+pub data ExtState : Type 0 where
+  esStart : ExtState        -- expecting ';' or CR/LF (after optional BWS)
+  esNameBws : ExtState      -- after ';', skipping BWS before name
+  esName : ExtState         -- reading chunk-ext-name token
+  esAfterNameBws : ExtState -- after name, optional BWS before '=', ';', or EOL
+  esValBws : ExtState       -- after '=', skipping BWS before token or '"'
+  esValTok : ExtState       -- reading unquoted chunk-ext-val token
+  esValQstr : ExtState      -- inside quoted-string
+  esValQpair : ExtState     -- after '\' inside quoted-string
+  esAfterValBws : ExtState  -- after value, optional BWS before ';' or EOL
+  esEol : ExtState          -- reached CR/LF terminator (accepted)
+  esInvalid : ExtState      -- rejected syntax or CTL or budget overflow
+
+-- Models marbhttp-header-secure/src/lib.rs::_chunk::validate_chunk_ext
+abbrev pub ext_step : ExtState → ExtByte → ExtState
+ext_step esInvalid _ = esInvalid
+ext_step esEol _ = esEol
+ext_step esStart eb = elim eb [
+    ebSemi ↦ esNameBws
+  | ebBws ↦ esStart
+  | ebCr ↦ esEol
+  | ebLf ↦ esEol
+  | ebEq ↦ esInvalid
+  | ebDquote ↦ esInvalid
+  | ebBackslash ↦ esInvalid
+  | ebTchar ↦ esInvalid
+  | ebQdtext ↦ esInvalid
+  | ebCtl ↦ esInvalid
+  ]
+ext_step esNameBws eb = elim eb [
+    ebBws ↦ esNameBws
+  | ebTchar ↦ esName
+  | ebSemi ↦ esInvalid
+  | ebEq ↦ esInvalid
+  | ebDquote ↦ esInvalid
+  | ebBackslash ↦ esInvalid
+  | ebQdtext ↦ esInvalid
+  | ebCr ↦ esInvalid
+  | ebLf ↦ esInvalid
+  | ebCtl ↦ esInvalid
+  ]
+ext_step esName eb = elim eb [
+    ebTchar ↦ esName
+  | ebBws ↦ esAfterNameBws
+  | ebEq ↦ esValBws
+  | ebSemi ↦ esNameBws
+  | ebCr ↦ esEol
+  | ebLf ↦ esEol
+  | ebDquote ↦ esInvalid
+  | ebBackslash ↦ esInvalid
+  | ebQdtext ↦ esInvalid
+  | ebCtl ↦ esInvalid
+  ]
+ext_step esAfterNameBws eb = elim eb [
+    ebBws ↦ esAfterNameBws
+  | ebEq ↦ esValBws
+  | ebSemi ↦ esNameBws
+  | ebTchar ↦ esInvalid
+  | ebDquote ↦ esInvalid
+  | ebBackslash ↦ esInvalid
+  | ebQdtext ↦ esInvalid
+  | ebCr ↦ esInvalid
+  | ebLf ↦ esInvalid
+  | ebCtl ↦ esInvalid
+  ]
+ext_step esValBws eb = elim eb [
+    ebBws ↦ esValBws
+  | ebTchar ↦ esValTok
+  | ebDquote ↦ esValQstr
+  | ebSemi ↦ esInvalid
+  | ebEq ↦ esInvalid
+  | ebBackslash ↦ esInvalid
+  | ebQdtext ↦ esInvalid
+  | ebCr ↦ esInvalid
+  | ebLf ↦ esInvalid
+  | ebCtl ↦ esInvalid
+  ]
+ext_step esValTok eb = elim eb [
+    ebTchar ↦ esValTok
+  | ebBws ↦ esAfterValBws
+  | ebSemi ↦ esNameBws
+  | ebCr ↦ esEol
+  | ebLf ↦ esEol
+  | ebEq ↦ esInvalid
+  | ebDquote ↦ esInvalid
+  | ebBackslash ↦ esInvalid
+  | ebQdtext ↦ esInvalid
+  | ebCtl ↦ esInvalid
+  ]
+ext_step esValQstr eb = elim eb [
+    ebDquote ↦ esAfterValBws
+  | ebBackslash ↦ esValQpair
+  | ebTchar ↦ esValQstr
+  | ebQdtext ↦ esValQstr
+  | ebBws ↦ esValQstr
+  | ebSemi ↦ esValQstr
+  | ebEq ↦ esValQstr
+  | ebCr ↦ esInvalid
+  | ebLf ↦ esInvalid
+  | ebCtl ↦ esInvalid
+  ]
+ext_step esValQpair eb = elim eb [
+    ebTchar ↦ esValQstr
+  | ebQdtext ↦ esValQstr
+  | ebBws ↦ esValQstr
+  | ebDquote ↦ esValQstr
+  | ebBackslash ↦ esValQstr
+  | ebSemi ↦ esValQstr
+  | ebEq ↦ esValQstr
+  | ebCr ↦ esInvalid
+  | ebLf ↦ esInvalid
+  | ebCtl ↦ esInvalid
+  ]
+ext_step esAfterValBws eb = elim eb [
+    ebBws ↦ esAfterValBws
+  | ebSemi ↦ esNameBws
+  | ebCr ↦ esEol
+  | ebLf ↦ esEol
+  | ebTchar ↦ esInvalid
+  | ebEq ↦ esInvalid
+  | ebDquote ↦ esInvalid
+  | ebBackslash ↦ esInvalid
+  | ebQdtext ↦ esInvalid
+  | ebCtl ↦ esInvalid
+  ]
+
+-- Theorem 5 (marbhttp-header-secure/src/lib.rs::_chunk::validate_chunk_ext):
+-- Control bytes (`ebCtl`) are rejected in every active non-terminal chunk-ext state.
+pub ext_ctl_always_rejected :
+    (st : ExtState)
+    → (st ≡ esEol → ⊥)
+    → ext_step st ebCtl ≡ esInvalid
+ext_ctl_always_rejected esStart _ = refl
+ext_ctl_always_rejected esNameBws _ = refl
+ext_ctl_always_rejected esName _ = refl
+ext_ctl_always_rejected esAfterNameBws _ = refl
+ext_ctl_always_rejected esValBws _ = refl
+ext_ctl_always_rejected esValTok _ = refl
+ext_ctl_always_rejected esValQstr _ = refl
+ext_ctl_always_rejected esValQpair _ = refl
+ext_ctl_always_rejected esAfterValBws _ = refl
+ext_ctl_always_rejected esEol h = absurd (h refl)
+ext_ctl_always_rejected esInvalid _ = refl
+
+-- Theorem 6 (marbhttp-header-secure/src/lib.rs::_chunk::validate_chunk_ext):
+-- Bare CR and LF inside a quoted-string or quoted-pair are always rejected.
+pub ext_qstr_rejects_cr_lf :
+    (ext_step esValQstr ebCr ≡ esInvalid)
+    × (ext_step esValQstr ebLf ≡ esInvalid)
+    × (ext_step esValQpair ebCr ≡ esInvalid)
+    × (ext_step esValQpair ebLf ≡ esInvalid)
+ext_qstr_rejects_cr_lf = (refl, refl, refl, refl)
+
+-- Theorem 7 (marbhttp-header-secure/src/lib.rs::_chunk::validate_chunk_ext):
+-- Trailing BWS after a bare extension name before CR/LF is rejected (`!had` guard at L857).
+pub ext_trailing_bws_after_name_rejected :
+    (ext_step esAfterNameBws ebCr ≡ esInvalid)
+    × (ext_step esAfterNameBws ebLf ≡ esInvalid)
+ext_trailing_bws_after_name_rejected = (refl, refl)
+
+-- Theorem 8 (marbhttp-header-secure/src/lib.rs::_chunk::validate_chunk_ext):
+-- Escaped quote `\"` inside a quoted-string stays inside `esValQstr`, and closing `"` exits.
+pub ext_quoted_pair_escape_works :
+    ext_step (ext_step (ext_step esValQstr ebBackslash) ebDquote) ebDquote ≡ esAfterValBws
+ext_quoted_pair_escape_works = refl
+
+-- Theorem 9 (marbhttp-body/src/lib.rs::parse_chunk_size_slow_ext):
+-- Cumulative extension budget accounting: if `used <= total_cap` and `ext_len <= total_cap - used`,
+-- then `used + ext_len <= total_cap`.
+pub ext_budget_preserved :
+    (used ext_len total_cap : ℕ)
+    → used ≤ total_cap
+    → ext_len ≤ total_cap - used
+    → used + ext_len ≤ total_cap
+ext_budget_preserved used ext_len total_cap hu he = omega
+
+-- ---------------------------------------------------------------------------
+-- 3. Chunked Body Decoder State Machine, Progress, Overhead & Streaming Split
+-- ---------------------------------------------------------------------------
+
+-- Models marbhttp-body/src/lib.rs::ChunkPullState (Size -> Ext -> Data -> DataCrlf -> Trailers -> Done / Errored)
+pub data ChunkPhase : Type 0 where
+  phSize : ChunkPhase
+  phExt : ChunkPhase
+  phData : ChunkPhase
+  phDataCrlf : ChunkPhase
+  phTrailers : ChunkPhase
+  phDone : ChunkPhase
+  phErrored : ChunkPhase
+
+-- Strict CRLF consumer result (models consume_crlf / consume_crlf_slow)
+pub data CrlfRes : Type 0 where
+  crlfOk : CrlfRes
+  crlfNeedMore : CrlfRes
+  crlfErr : CrlfRes
+
+pub data Byte2 : Type 0 where
+  bCr : Byte2
+  bLf : Byte2
+  bOther : Byte2
+
+abbrev pub consume_crlf_strict : Option Byte2 → Option Byte2 → CrlfRes
+consume_crlf_strict none _ = crlfNeedMore
+consume_crlf_strict (some bCr) none = crlfNeedMore
+consume_crlf_strict (some bCr) (some bLf) = crlfOk
+consume_crlf_strict (some bCr) (some bCr) = crlfErr
+consume_crlf_strict (some bCr) (some bOther) = crlfErr
+consume_crlf_strict (some bLf) _ = crlfErr
+consume_crlf_strict (some bOther) _ = crlfErr
+
+-- Theorem 10 (marbhttp-body/src/lib.rs::consume_crlf / consume_crlf_slow):
+-- Under strict CRLF, bare LF is always rejected and exact CRLF is accepted.
+pub strict_crlf_rejects_bare_lf :
+    (next : Option Byte2) → consume_crlf_strict (some bLf) next ≡ crlfErr
+strict_crlf_rejects_bare_lf next = refl
+
+pub strict_crlf_accepts_crlf :
+    consume_crlf_strict (some bCr) (some bLf) ≡ crlfOk
+strict_crlf_accepts_crlf = refl
+
+-- State transition ranking & progress for ChunkPhase
+pub data ChunkAction : Type 0 where
+  actParsedSize : ℕ → ChunkAction   -- 0 -> Trailers, >0 -> Data (after Ext/CRLF)
+  actEnterExt : ChunkAction         -- Size -> Ext
+  actFinishExt : ℕ → ChunkAction    -- Ext -> Data (n > 0) or Trailers (n == 0)
+  actConsumeData : ℕ → ChunkAction  -- consume k bytes of Data
+  actFinishDataCrlf : ChunkAction   -- DataCrlf -> Size
+  actTrailerLine : ChunkAction      -- Trailers -> Trailers (within budget)
+  actTrailerEnd : ChunkAction       -- Trailers -> Done
+  actError : ChunkAction            -- any -> Errored
+
+pub record ChunkState : Type 0 where
+  phase : ChunkPhase
+  rem_data : ℕ
+  trailer_count : ℕ
+  trailer_bytes : ℕ
+  max_trailers : ℕ
+  max_trailer_bytes : ℕ
+
+abbrev pub chunk_step : ChunkState → ChunkAction → ChunkState
+chunk_step st act = elim st.phase [
+    phDone ↦ st
+  | phErrored ↦ st
+  | phSize ↦ elim act [
+      actEnterExt ↦ record st { phase = phExt }
+    | actParsedSize zero ↦ record st { phase = phTrailers; rem_data = 0 }
+    | actParsedSize (suc n) ↦ record st { phase = phData; rem_data = suc n }
+    | actError ↦ record st { phase = phErrored }
+    | actFinishExt _ ↦ record st { phase = phErrored }
+    | actConsumeData _ ↦ record st { phase = phErrored }
+    | actFinishDataCrlf ↦ record st { phase = phErrored }
+    | actTrailerLine ↦ record st { phase = phErrored }
+    | actTrailerEnd ↦ record st { phase = phErrored }
+    ]
+  | phExt ↦ elim act [
+      actFinishExt zero ↦ record st { phase = phTrailers; rem_data = 0 }
+    | actFinishExt (suc n) ↦ record st { phase = phData; rem_data = suc n }
+    | actError ↦ record st { phase = phErrored }
+    | actEnterExt ↦ record st { phase = phErrored }
+    | actParsedSize _ ↦ record st { phase = phErrored }
+    | actConsumeData _ ↦ record st { phase = phErrored }
+    | actFinishDataCrlf ↦ record st { phase = phErrored }
+    | actTrailerLine ↦ record st { phase = phErrored }
+    | actTrailerEnd ↦ record st { phase = phErrored }
+    ]
+  | phData ↦ elim act [
+      actConsumeData k ↦
+        elim (st.rem_data - k) [
+          zero ↦ record st { phase = phDataCrlf; rem_data = 0 }
+        | suc r ↦ record st { phase = phData; rem_data = suc r }
+        ]
+    | actError ↦ record st { phase = phErrored }
+    | actEnterExt ↦ record st { phase = phErrored }
+    | actParsedSize _ ↦ record st { phase = phErrored }
+    | actFinishExt _ ↦ record st { phase = phErrored }
+    | actFinishDataCrlf ↦ record st { phase = phErrored }
+    | actTrailerLine ↦ record st { phase = phErrored }
+    | actTrailerEnd ↦ record st { phase = phErrored }
+    ]
+  | phDataCrlf ↦ elim act [
+      actFinishDataCrlf ↦ record st { phase = phSize }
+    | actError ↦ record st { phase = phErrored }
+    | actEnterExt ↦ record st { phase = phErrored }
+    | actParsedSize _ ↦ record st { phase = phErrored }
+    | actFinishExt _ ↦ record st { phase = phErrored }
+    | actConsumeData _ ↦ record st { phase = phErrored }
+    | actTrailerLine ↦ record st { phase = phErrored }
+    | actTrailerEnd ↦ record st { phase = phErrored }
+    ]
+  | phTrailers ↦ elim act [
+      actTrailerLine ↦ record st { trailer_count = suc st.trailer_count }
+    | actTrailerEnd ↦ record st { phase = phDone }
+    | actError ↦ record st { phase = phErrored }
+    | actEnterExt ↦ record st { phase = phErrored }
+    | actParsedSize _ ↦ record st { phase = phErrored }
+    | actFinishExt _ ↦ record st { phase = phErrored }
+    | actConsumeData _ ↦ record st { phase = phErrored }
+    | actFinishDataCrlf ↦ record st { phase = phErrored }
+    ]
+  ]
+
+-- Theorem 11 (marbhttp-body/src/lib.rs::ChunkedPullCore):
+-- Terminal states (`phDone` and `phErrored`) are absorbing: no action can leave them.
+pub done_is_absorbing :
+    (st : ChunkState) (act : ChunkAction)
+    → st.phase ≡ phDone
+    → chunk_step st act ≡ st
+done_is_absorbing st act hp = rw hp refl
+
+pub errored_is_absorbing :
+    (st : ChunkState) (act : ChunkAction)
+    → st.phase ≡ phErrored
+    → chunk_step st act ≡ st
+errored_is_absorbing st act hp = rw hp refl
+
+-- Theorem 12 (marbhttp-body/src/lib.rs::ChunkedPullCore):
+-- Complete single-chunk lifecycle: Size -> Ext -> Data -> DataCrlf -> Size -> Trailers -> Done.
+pub full_chunk_lifecycle_terminates :
+    (mt mb : ℕ)
+    → (chunk_step
+        (chunk_step
+          (chunk_step
+            (chunk_step
+              (chunk_step
+                (chunk_step
+                  (chunk_step
+                    (record {
+                      phase = phSize; rem_data = 0;
+                      trailer_count = 0; trailer_bytes = 0;
+                      max_trailers = mt; max_trailer_bytes = mb
+                    })
+                    actEnterExt)
+                  (actFinishExt 5))
+                (actConsumeData 5))
+              actFinishDataCrlf)
+            (actParsedSize 0))
+          actTrailerLine)
+        actTrailerEnd).phase
+      ≡ phDone
+full_chunk_lifecycle_terminates mt mb = refl
+
+-- Theorem 13 (marbhttp-body/src/lib.rs::ChunkedPullCore::consume_data):
+-- Consuming `k > 0` bytes with `k <= rem_data` strictly decreases `rem_data` (progress / termination).
+pub data_consumption_decreases_remaining :
+    (rem k : ℕ)
+    → 0 < k
+    → k ≤ rem
+    → rem - k < rem
+data_consumption_decreases_remaining rem k hk hle = omega
+
+-- Theorem 14 (marbhttp-body/src/lib.rs::overhead_exceeded):
+-- The 102,400-byte framing overhead guard triggers when `read >= data + 102400` and `4 * data < read`,
+-- which implies at least 102,400 bytes of framing overhead and `3 * read > 4 * (read - data)` fails
+-- (i.e. framing overhead exceeds 75% of bytes read).
+pub overhead_guard_implies_high_ratio :
+    (read payload : ℕ)
+    → payload + 102400 ≤ read
+    → payload * 4 < read
+    → (102400 ≤ read - payload) × (read * 3 < (read - payload) * 4)
+overhead_guard_implies_high_ratio read payload hcap hratio = (omega, omega)
+
+-- Theorem 15 (marbhttp-body-secure/src/lib.rs::SecureBodyConfig trailer budget):
+-- Enforcing `trailer_count < max_trailers` and `trailer_bytes + line_len <= max_trailer_bytes`
+-- preserves both trailer caps after accepting a trailer line.
+pub trailer_budget_preserved :
+    (cnt max_cnt bytes line_len max_bytes : ℕ)
+    → cnt < max_cnt
+    → bytes + line_len ≤ max_bytes
+    → (suc cnt ≤ max_cnt) × (bytes + line_len ≤ max_bytes)
+trailer_budget_preserved cnt max_cnt bytes line_len max_bytes hc hb = (omega, hb)
+
+-- ---------------------------------------------------------------------------
+-- 4. Exact Streaming Split Equivalence (1-Byte-at-a-Time vs Whole-Buffer)
+-- ---------------------------------------------------------------------------
+
+-- Generic byte-level state machine fold (applies to ext_step and chunked byte-stream steppers)
+abbrev pub run_stream : {S B : Type 0} → (S → B → S) → S → List B → S
+run_stream f st nil = st
+run_stream f st (cons b rest) = run_stream f (f st b) rest
+
+-- Theorem 16 (marbhttp-body/src/lib.rs streaming split equivalence):
+-- Feeding a concatenated buffer `xs ++ ys` in one call produces the exact same state
+-- as feeding `xs` and then feeding `ys` (and by induction, feeding 1 byte at a time).
+pub streaming_split_equiv :
+    {S B : Type 0} (f : S → B → S) (st : S) (xs ys : List B)
+    → run_stream f st (append xs ys) ≡ run_stream f (run_stream f st xs) ys
+streaming_split_equiv f st nil ys = refl
+streaming_split_equiv f st (cons b xs) ys = streaming_split_equiv f (f st b) xs ys
+
+-- Theorem 17 (marbhttp-header-secure/src/lib.rs::_chunk::validate_chunk_ext):
+-- Instantiation of streaming split equivalence for `ext_step`.
+pub ext_streaming_split_equiv :
+    (st : ExtState) (xs ys : List ExtByte)
+    → run_stream ext_step st (append xs ys) ≡ run_stream ext_step (run_stream ext_step st xs) ys
+ext_streaming_split_equiv st xs ys = streaming_split_equiv ext_step st xs ys

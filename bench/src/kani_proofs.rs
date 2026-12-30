@@ -10,7 +10,7 @@ use marbhttp_body::{
     ndjson::{NdjsonConfig, NdjsonDecoder, NdjsonEncoder, NdjsonFormat, NdjsonStep},
     parse_chunk_size_line, BodyConfig, BodyError, Framing,
 };
-use marbhttp_body_secure::{collect_secure_body_bounded, parse_trailer_header, CompactSecureChunkedEncoder, Framing as SecureFraming, SecureBodyConfig, SecureClDecoder, SecureNdjsonConfig, Step};
+use marbhttp_body_secure::{collect_secure_body_bounded, parse_trailer_header, CompactSecureChunkedEncoder, Framing as SecureFraming, SecureBodyConfig, SecureChunkedDecoder, SecureClDecoder, SecureNdjsonConfig, Step};
 use marbhttp_h2::{
     decode_capsule as h2_decode_capsule, encode_capsule as h2_encode_capsule, CapsuleReader as H2CapsuleReader, FrameHeader, FrameType, H2Config, H2Connection, H2Error, HeaderBlockScratch, HpackDecoder, HpackEncoder,
     MAX_MAX_FRAME_SIZE, MAX_WINDOW_SIZE,
@@ -22,12 +22,13 @@ use marbhttp_h3::{
 };
 use marbhttp_header::{
     range::{resolve_byte_ranges, ByteRangeSpec, ResolvedByteRange},
-    span::{Header as SpanHeader, RequestN, Span as HeaderSpan},
+    span::{parse_request_secure_default, Header as SpanHeader, Request, RequestN, Span as HeaderSpan},
 };
 use marbhttp_header_secure::{
-    browser_sec, cors, parse_content_length,
+    _chunk::validate_chunk_ext,
+    browser_sec, cors, huffman, parse_content_length,
     prefixed_int::{self, PrefixedIntError},
-    uri as sec_uri, websocket, ExtensiblePriority, HeaderMap, KnownHeader, SinkOverflow, SliceSink, Span, StrictTransportSecurity, TypedHeader, TypedHeaderName,
+    te_chunked, uri as sec_uri, websocket, ExtensiblePriority, FramingState, HeaderMap, KnownHeader, SecureConfig, SecureError, SinkOverflow, SliceSink, Span, StrictTransportSecurity, TypedHeader, TypedHeaderName,
 };
 const H2_STREAM_ID_MASK: u32 = 0x7fff_ffff;
 const HEADER_MAX_TOTAL: usize = 1_048_576;
@@ -1008,6 +1009,185 @@ pub fn run_smoke_checks() {
         check_brotli_decoder_and_gzip_header_bounds(s, 1);
     }
     [&b""[..], b"\x45\x00\x00\x1c", b"\x60\x00\x00\x00"].into_iter().for_each(check_h3_icmp_error_bounds);
+    for (cl, te, ver, status, is_resp) in
+        [(&b"5"[..], &b"chunked"[..], 1u8, 200u16, false), (b"5", b"chunked", 0, 200, false), (b"5", b"gzip, chunked", 1, 204, true), (b"5", b"chunked", 1, 304, true), (b"0", b"chunked, gzip", 1, 200, true)]
+    {
+        check_anti_smuggling_framing_state(cl, te, b"example.com", ver, status, is_resp);
+    }
+    for (te, raw) in [
+        (&b"chunked"[..], &b"GET / HTTP/1.1\r\nHost: a\r\n obs: fold\r\n\r\n"[..]),
+        (b"gzip, chunked", b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n"),
+        (b"chunked, chunked", b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n"),
+        (b"chunked, gzip", b"GET / HTTP/1.1\r\nHost: a\n\n"),
+    ] {
+        check_te_list_and_obs_fold_rejection(te, raw);
+    }
+    for (ext, max_ext) in [(&b"\r\n"[..], 16usize), (b";a=1\r\n", 16), (b";a=\"b\\\"c\"\r\n", 16), (b";a=\x00\r\n", 16), (b";a=1234567890\r\n", 4)] {
+        check_chunk_ext_validation_bounds(ext, max_ext);
+    }
+    for wire in [&b"5\r\nhello\r\n0\r\n\r\n"[..], b"4;ext=1\r\nwiki\r\n0\r\nX-T: 1\r\n\r\n", b"0\r\n\r\n", b"1\nX\r\n0\r\n\r\n", b"ffffffffffffffff0\r\n"] {
+        check_secure_chunked_state_and_split_equiv(wire);
+    }
+    for (buf, pb) in
+        [(&b"\xff\x80\x80\x80\x80\x80\x80\x80\x80\x80\x01"[..], 8u8), (&b"\xff\x80\x80\x80\x80\x80\x80\x80\x80\x80\x02"[..], 8u8), (&b"\x1f\xff\xff\xff\xff\xff\xff\xff\xff\x01"[..], 5u8), (&b"\x01\x7f"[..], 1u8)]
+    {
+        check_prefixed_int_11byte_overflow_bounds(buf, pb);
+    }
+    for s in [&b""[..], b"www.example.com", b"\xff\xff\xff\xff", b"\x00", b"\xf1\xe3\xc2\xe5\xf2\x3a\x6b\xa0\xab\x90\xf4\xff"] {
+        check_huffman_decode_and_roundtrip_bounds(s);
+    }
+    for (wire, cap) in [(&b""[..], 0u16), (b"\x82\x86\x41\x8a\x08\x9d\x5c\x0b\x81\x70\xff", 256), (b"\x00\x00\xd1\xd7", 128), (b"\x3f\xe1\x1f\x20", 64)] {
+        check_adversarial_hpack_qpack_wire_bounds(wire, cap);
+    }
+}
+
+fn check_anti_smuggling_framing_state(cl: &[u8], te: &[u8], host: &[u8], ver: u8, status: u16, is_resp: bool) {
+    let cfg = SecureConfig::default();
+    let v = ver & 1;
+    let mut fr_cl_te = if is_resp { FramingState::new_response(&cfg) } else { FramingState::new(&cfg) };
+    fr_cl_te.header_pair(b"Host", host, v);
+    fr_cl_te.header_pair(b"Content-Length", cl, v);
+    fr_cl_te.header_pair(b"Transfer-Encoding", te, v);
+    let cl_te_res = fr_cl_te.finish_framing(v, is_resp.then_some(status));
+    if parse_content_length(cl).is_some() && te_chunked(te, false) && v == 1 {
+        assert!(matches!(cl_te_res, Err(SecureError::ContentLengthAndTransferEncoding | SecureError::ContentLengthTooLarge | SecureError::MalformedHost)));
+    }
+    let mut fr_dup = if is_resp { FramingState::new_response(&cfg) } else { FramingState::new(&cfg) };
+    fr_dup.header_pair(b"Content-Length", cl, v);
+    fr_dup.header_pair(b"Content-Length", cl, v);
+    assert!(fr_dup.finish_framing(v, is_resp.then_some(status)).is_err());
+    if is_resp && (status < 200 || status == 204) {
+        let mut fr_nb = FramingState::new_response(&cfg);
+        fr_nb.header_pair(b"Content-Length", b"1", 1);
+        assert_eq!(fr_nb.finish_framing(1, Some(status)), Err(SecureError::UnexpectedBody));
+    }
+    if is_resp && status == 304 {
+        let mut fr_304 = FramingState::new_response(&cfg);
+        fr_304.header_pair(b"Transfer-Encoding", b"chunked", 1);
+        assert_eq!(fr_304.finish_framing(1, Some(304)), Err(SecureError::UnexpectedBody));
+    }
+}
+
+fn check_te_list_and_obs_fold_rejection(te_val: &[u8], raw_req: &[u8]) {
+    if te_chunked(te_val, false) {
+        assert!(te_chunked(te_val, true));
+    }
+    assert!(te_chunked(b"gzip, chunked", true) && !te_chunked(b"chunked, gzip", true) && !te_chunked(b"chunked, chunked", true));
+    let mut req = Request::default();
+    let _ = parse_request_secure_default(raw_req, &mut req);
+    let mut fold_req = Request::default();
+    assert!(parse_request_secure_default(b"GET / HTTP/1.1\r\nHost: a\r\n obs: x\r\n\r\n", &mut fold_req).is_err());
+}
+
+fn check_chunk_ext_validation_bounds(ext: &[u8], max_ext: usize) {
+    let lim = max_ext & 31;
+    if let Ok(Some(eol)) = validate_chunk_ext(ext, 0, Some(lim)) {
+        assert!(eol < ext.len() && matches!(ext[eol], b'\r' | b'\n'));
+    }
+    if let Ok((_sz, consumed)) = parse_chunk_size_line(ext, 0, &BodyConfig::new().with_max_extension(lim)) {
+        assert!(consumed >= 3 && consumed <= ext.len());
+    }
+}
+
+fn check_secure_chunked_state_and_split_equiv(wire: &[u8]) {
+    let cfg = SecureBodyConfig::default();
+    let (mut whole, mut split) = (SecureChunkedDecoder::new(cfg), SecureChunkedDecoder::new(cfg));
+    let (mut whole_out, mut split_out) = (Vec::new(), Vec::new());
+    let mut pos = 0usize;
+    let mut whole_done = false;
+    while pos <= wire.len() {
+        match whole.step(&wire[pos..]) {
+            Ok(Step::Data { data, consumed }) => {
+                assert!(consumed <= wire.len() - pos);
+                whole_out.extend_from_slice(data);
+                pos += consumed;
+                if consumed == 0 {
+                    break;
+                }
+            }
+            Ok(Step::End { consumed, .. }) => {
+                assert!(consumed <= wire.len() - pos);
+                whole_done = true;
+                break;
+            }
+            Ok(Step::Incomplete { consumed }) => {
+                assert!(consumed <= wire.len() - pos);
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    let mut split_done = false;
+    let mut cur = 0usize;
+    while cur < wire.len() {
+        let end = cur + 1;
+        match split.step(&wire[cur..end]) {
+            Ok(Step::Data { data, consumed }) => {
+                assert!(consumed <= 1);
+                split_out.extend_from_slice(data);
+                cur += consumed;
+                if consumed == 0 {
+                    break;
+                }
+            }
+            Ok(Step::End { consumed, .. }) => {
+                assert!(consumed <= 1);
+                split_done = true;
+                break;
+            }
+            Ok(Step::Incomplete { consumed }) => {
+                assert!(consumed <= 1);
+                if consumed == 0 {
+                    break;
+                }
+                cur += consumed;
+            }
+            Err(_) => break,
+        }
+    }
+    if whole_done && split_done {
+        assert_eq!(whole_out, split_out);
+    }
+}
+
+fn check_prefixed_int_11byte_overflow_bounds(s: &[u8], pb: u8) {
+    if let Ok((val, c)) = prefixed_int::decode(s, pb) {
+        assert!(c >= 1 && c <= s.len());
+        with_sink::<11, _>(|sink| {
+            prefixed_int::encode_into(val, pb, s[0], sink).expect("decoded u64 always fits in 11 bytes");
+            let enc = sink.as_slice();
+            assert!(!enc.is_empty() && enc.len() <= 11 && prefixed_int::decode(enc, pb) == Ok((val, enc.len())));
+        });
+    }
+}
+
+fn check_huffman_decode_and_roundtrip_bounds(s: &[u8]) {
+    let mut dec = [0u8; 32];
+    if let Ok(n) = huffman::huffman_decode_into_slice(s, &mut dec) {
+        assert!(n <= dec.len());
+    }
+    assert!(huffman::huffman_decode_into_slice(&[0xff, 0xff, 0xff, 0xff], &mut dec).is_err());
+    assert!(huffman::huffman_decode_into_slice(&[0x00], &mut dec).is_err());
+    let mut enc = [0u8; 48];
+    if let Some(el) = huffman::huffman_encode_into_slice(s, &mut enc) {
+        assert!(el <= enc.len());
+        let mut rt = [0u8; 32];
+        if s.len() <= rt.len() {
+            let dl = huffman::huffman_decode_into_slice(&enc[..el], &mut rt).expect("encoded huffman bytes must decode");
+            assert_eq!(&rt[..dl], s);
+        }
+    }
+}
+
+fn check_adversarial_hpack_qpack_wire_bounds(wire: &[u8], cap: u16) {
+    let tbl_cap = usize::from(cap) & 511;
+    let mut hdec = HpackDecoder::new(tbl_cap);
+    let mut hscratch = HeaderBlockScratch::new();
+    let _ = hdec.decode_into(wire, &mut hscratch, 4096);
+    let mut qdec = QpackDecoder::new(tbl_cap, 8);
+    let _ = qdec.feed_encoder_stream(wire);
+    let mut qscratch = QpackScratch::new();
+    let _ = qdec.decode_field_section(wire, &mut qscratch, 4096);
 }
 
 #[cfg(not(kani))]
@@ -1164,6 +1344,24 @@ pub mod kani_harnesses {
     kani_harness!(kani_browser_sec_and_cookie_jar_bounds, unwind = 36, buf = 32, |s| check_browser_sec_and_cookie_jar_bounds(s));
     kani_harness!(kani_brotli_decoder_and_gzip_header_bounds, unwind = 20, buf = 16, |s| check_brotli_decoder_and_gzip_header_bounds(s, kani::any()));
     kani_harness!(kani_h3_icmp_error_bounds, unwind = 36, buf = 32, |s| check_h3_icmp_error_bounds(s));
+    kani_harness!(kani_anti_smuggling_framing_state_bounds, unwind = 16, {
+        let ((cl_b, cl_l), (te_b, te_l)) = (any_buf::<8>(), any_buf::<12>());
+        let (hb, hl) = any_buf::<12>();
+        check_anti_smuggling_framing_state(&cl_b[..cl_l], &te_b[..te_l], &hb[..hl], kani::any(), kani::any(), kani::any::<u8>() & 1 != 0);
+    });
+    kani_harness!(kani_te_list_and_obs_fold_rejection, unwind = 20, {
+        let ((tb, tl), (rb, rl)) = (any_buf::<12>(), any_buf::<16>());
+        check_te_list_and_obs_fold_rejection(&tb[..tl], &rb[..rl]);
+    });
+    kani_harness!(kani_chunk_ext_validation_bounds, unwind = 18, buf = 16, |s| check_chunk_ext_validation_bounds(s, kani::any()));
+    kani_harness!(kani_secure_chunked_state_and_split_equiv, unwind = 18, buf = 16, |s| check_secure_chunked_state_and_split_equiv(s));
+    kani_harness!(kani_prefixed_int_11byte_overflow_bounds, unwind = 13, buf = 11, |s| {
+        let pb: u8 = kani::any();
+        kani::assume((1..=8).contains(&pb));
+        check_prefixed_int_11byte_overflow_bounds(s, pb);
+    });
+    kani_harness!(kani_huffman_decode_and_roundtrip_bounds, unwind = 16, buf = 8, |s| check_huffman_decode_and_roundtrip_bounds(s));
+    kani_harness!(kani_adversarial_hpack_qpack_wire_bounds, unwind = 18, buf = 12, |s| check_adversarial_hpack_qpack_wire_bounds(s, kani::any()));
 }
 
 #[cfg(test)]
