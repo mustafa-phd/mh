@@ -345,24 +345,25 @@ const fn is_ows(b: u8) -> bool {
     b == b' ' || b == b'\t'
 }
 
-/// Zero-allocation byte iterator over the OWS-normalized, comma-combined value of all request
-/// headers matching `field_name` (ASCII case-insensitive).
-struct NormalizedHeaderByteIter<'a> {
+/// Slice-chunk cursor over the OWS-normalized, comma-combined value of all request headers
+/// matching `field_name` (ASCII case-insensitive). Yields whole non-OWS runs and `b" "`/`b", "`
+/// slices instead of individual bytes.
+struct NormalizedChunkIter<'a> {
     field_name: &'a [u8],
     headers: &'a [(&'a [u8], &'a [u8])],
     hdr_idx: usize,
     cur: &'a [u8],
     pos: usize,
-    sep_stage: u8,
+    pending_sep: bool,
     saw_any: bool,
 }
 
-impl<'a> NormalizedHeaderByteIter<'a> {
+impl<'a> NormalizedChunkIter<'a> {
     #[inline]
-    fn new(field_name: &'a [u8], headers: &'a [(&'a [u8], &'a [u8])]) -> (Self, bool) {
-        let mut it = Self { field_name, headers, hdr_idx: 0, cur: b"", pos: 0, sep_stage: 0, saw_any: false };
-        let present = it.advance_header();
-        (it, present)
+    fn new(field_name: &'a [u8], headers: &'a [(&'a [u8], &'a [u8])]) -> Self {
+        let mut it = Self { field_name, headers, hdr_idx: 0, cur: b"", pos: 0, pending_sep: false, saw_any: false };
+        it.advance_header();
+        it
     }
 
     #[inline]
@@ -374,7 +375,7 @@ impl<'a> NormalizedHeaderByteIter<'a> {
                 self.cur = trim_ows(val);
                 self.pos = 0;
                 if self.saw_any {
-                    self.sep_stage = 2; // emit ',' then ' '
+                    self.pending_sep = true;
                 } else {
                     self.saw_any = true;
                 }
@@ -383,38 +384,115 @@ impl<'a> NormalizedHeaderByteIter<'a> {
         }
         false
     }
-}
-
-impl Iterator for NormalizedHeaderByteIter<'_> {
-    type Item = u8;
 
     #[inline]
-    fn next(&mut self) -> Option<u8> {
+    fn next_chunk(&mut self) -> Option<&'a [u8]> {
         loop {
-            if self.sep_stage == 2 {
-                self.sep_stage = 1;
-                return Some(b',');
-            }
-            if self.sep_stage == 1 {
-                self.sep_stage = 0;
-                return Some(b' ');
+            if self.pending_sep {
+                self.pending_sep = false;
+                return Some(b", ");
             }
             if self.pos < self.cur.len() {
                 let b = self.cur[self.pos];
-                self.pos += 1;
                 if is_ows(b) {
+                    self.pos += 1;
                     while self.pos < self.cur.len() && is_ows(self.cur[self.pos]) {
                         self.pos += 1;
                     }
-                    return Some(b' ');
+                    return Some(b" ");
                 }
-                return Some(b);
+                let start = self.pos;
+                self.pos += 1;
+                while self.pos < self.cur.len() && !is_ows(self.cur[self.pos]) {
+                    self.pos += 1;
+                }
+                return Some(&self.cur[start..self.pos]);
             }
             if !self.advance_header() {
                 return None;
             }
         }
     }
+}
+
+/// Slice-based comparison of two multi-line selecting header streams under OWS normalization.
+#[inline]
+fn eq_normalized_multi_pair(field_name: &[u8], a_headers: &[(&[u8], &[u8])], b_headers: &[(&[u8], &[u8])]) -> bool {
+    let mut a_it = NormalizedChunkIter::new(field_name, a_headers);
+    let mut b_it = NormalizedChunkIter::new(field_name, b_headers);
+    let (mut a_rem, mut b_rem) = (b"".as_slice(), b"".as_slice());
+    loop {
+        if a_rem.is_empty() {
+            match a_it.next_chunk() {
+                Some(c) => a_rem = c,
+                None => return b_rem.is_empty() && b_it.next_chunk().is_none(),
+            }
+        }
+        if b_rem.is_empty() {
+            match b_it.next_chunk() {
+                Some(c) => b_rem = c,
+                None => return false,
+            }
+        }
+        let n = a_rem.len().min(b_rem.len());
+        if a_rem[..n] != b_rem[..n] {
+            return false;
+        }
+        a_rem = &a_rem[n..];
+        b_rem = &b_rem[n..];
+    }
+}
+
+/// Slice-based comparison of a multi-line selecting header against an already-normalized slice.
+#[cfg(feature = "alloc")]
+#[inline]
+fn eq_normalized_multi(field_name: &[u8], headers: &[(&[u8], &[u8])], expected: &[u8]) -> bool {
+    let mut pos = 0usize;
+    let mut first = true;
+    for &(name, val) in headers {
+        if !crate::simd::eq_ci(name, field_name) {
+            continue;
+        }
+        if !first {
+            if expected.get(pos..pos + 2) != Some(b", ".as_slice()) {
+                return false;
+            }
+            pos += 2;
+        }
+        first = false;
+        let trimmed = trim_ows(val);
+        let len = trimmed.len();
+        let (mut run_start, mut i) = (0usize, 0usize);
+        while i < len {
+            let b = trimmed[i];
+            if b == b'\t' || (b == b' ' && i + 1 < len && is_ows(trimmed[i + 1])) {
+                let chunk = &trimmed[run_start..i];
+                if expected.get(pos..pos + chunk.len()) != Some(chunk) {
+                    return false;
+                }
+                pos += chunk.len();
+                if expected.get(pos) != Some(&b' ') {
+                    return false;
+                }
+                pos += 1;
+                i += 1;
+                while i < len && is_ows(trimmed[i]) {
+                    i += 1;
+                }
+                run_start = i;
+            } else {
+                i += 1;
+            }
+        }
+        if run_start < len {
+            let tail = &trimmed[run_start..];
+            if expected.get(pos..pos + tail.len()) != Some(tail) {
+                return false;
+            }
+            pos += tail.len();
+        }
+    }
+    pos == expected.len()
 }
 
 #[inline]
@@ -544,6 +622,52 @@ fn record_vary_hit(first_idx: &mut [u32; MAX_VARY_FIELDS], multi_mask: &mut u16,
     }
 }
 
+const VARY_SLOT_MAP_LEN: usize = 32;
+const VARY_SLOT_MAP_MASK: usize = VARY_SLOT_MAP_LEN - 1;
+
+#[inline(always)]
+fn vary_name_hash(name: &[u8]) -> usize {
+    let len = name.len();
+    let b0 = (name[0] | 0x20) as u32;
+    let bl = (name[len - 1] | 0x20) as u32;
+    let bm = (name[len >> 1] | 0x20) as u32;
+    let b2 = (name[len.saturating_sub(2)] | 0x20) as u32;
+    let h = (len as u32).wrapping_mul(0x9e37_79b1) ^ (b0 | (bl << 8) | (bm << 16) | (b2 << 24));
+    ((h ^ (h >> 16)).wrapping_mul(0x045d_9f3b) >> 27) as usize
+}
+
+#[inline]
+fn build_vary_slot_map(fields: &[&[u8]]) -> [u8; VARY_SLOT_MAP_LEN] {
+    let mut slots = [0u8; VARY_SLOT_MAP_LEN];
+    for (k, &field) in fields.iter().enumerate() {
+        if field.is_empty() {
+            continue;
+        }
+        let mut idx = vary_name_hash(field) & VARY_SLOT_MAP_MASK;
+        while slots[idx] != 0 {
+            idx = (idx + 1) & VARY_SLOT_MAP_MASK;
+        }
+        slots[idx] = (k + 1) as u8;
+    }
+    slots
+}
+
+#[inline(always)]
+fn lookup_vary_slot<'a>(slots: &[u8; VARY_SLOT_MAP_LEN], name: &[u8], mut field_at: impl FnMut(usize) -> &'a [u8]) -> Option<usize> {
+    let mut idx = vary_name_hash(name) & VARY_SLOT_MAP_MASK;
+    loop {
+        let entry = slots[idx];
+        if entry == 0 {
+            return None;
+        }
+        let k = (entry - 1) as usize;
+        if crate::simd::eq_ci(name, field_at(k)) {
+            return Some(k);
+        }
+        idx = (idx + 1) & VARY_SLOT_MAP_MASK;
+    }
+}
+
 /// Computes O(1) length and first-byte bitmasks over Vary field names for fast header rejection.
 #[inline(always)]
 fn vary_masks(fields: &[&[u8]]) -> (u64, u32) {
@@ -560,16 +684,22 @@ fn vary_masks(fields: &[&[u8]]) -> (u64, u32) {
 /// Indexes `headers` in a single pass against `fields`, recording the first matching header index
 /// (`u32::MAX` if absent) and a bitmask of fields with multiple matches.
 #[inline]
-fn index_vary_headers(fields: &[&[u8]], len_mask: u64, first_mask: u32, headers: &[(&[u8], &[u8])], first_idx: &mut [u32; MAX_VARY_FIELDS]) -> u16 {
+fn index_vary_headers(fields: &[&[u8]], len_mask: u64, first_mask: u32, slot_map: Option<&[u8; VARY_SLOT_MAP_LEN]>, headers: &[(&[u8], &[u8])], first_idx: &mut [u32; MAX_VARY_FIELDS]) -> u16 {
     let mut multi_mask = 0u16;
     for (hdr_i, &(name, _)) in headers.iter().enumerate() {
         if name.is_empty() || (len_mask & (1u64 << name.len().min(63))) == 0 || (first_mask & (1u32 << (name[0] & 31))) == 0 {
             continue;
         }
-        for (k, &field) in fields.iter().enumerate() {
-            if crate::simd::eq_ci(name, field) {
+        if let Some(slots) = slot_map {
+            if let Some(k) = lookup_vary_slot(slots, name, |i| fields[i]) {
                 record_vary_hit(first_idx, &mut multi_mask, k, hdr_i);
-                break;
+            }
+        } else {
+            for (k, &field) in fields.iter().enumerate() {
+                if crate::simd::eq_ci(name, field) {
+                    record_vary_hit(first_idx, &mut multi_mask, k, hdr_i);
+                    break;
+                }
             }
         }
     }
@@ -621,9 +751,7 @@ pub fn vary_matches(vary_headers: &[&[u8]], stored_req_headers: &[(&[u8], &[u8])
         if !a_multi && !b_multi {
             return eq_normalized_pair(stored_req_headers[a_first].1, incoming_req_headers[b_first].1);
         }
-        let (mut a, _) = NormalizedHeaderByteIter::new(field, &stored_req_headers[a_first..]);
-        let (mut b, _) = NormalizedHeaderByteIter::new(field, &incoming_req_headers[b_first..]);
-        return a.by_ref().eq(b.by_ref());
+        return eq_normalized_multi_pair(field, &stored_req_headers[a_first..], &incoming_req_headers[b_first..]);
     }
 
     let mut seen: [&[u8]; MAX_VARY_FIELDS] = [b""; MAX_VARY_FIELDS];
@@ -641,10 +769,11 @@ pub fn vary_matches(vary_headers: &[&[u8]], stored_req_headers: &[(&[u8], &[u8])
 
     let fields = &seen[..seen_len];
     let (len_mask, first_mask) = vary_masks(fields);
+    let slot_map = (seen_len > 4).then(|| build_vary_slot_map(fields));
     let mut stored_first = [u32::MAX; MAX_VARY_FIELDS];
-    let stored_multi = index_vary_headers(fields, len_mask, first_mask, stored_req_headers, &mut stored_first);
+    let stored_multi = index_vary_headers(fields, len_mask, first_mask, slot_map.as_ref(), stored_req_headers, &mut stored_first);
     let mut inc_first = [u32::MAX; MAX_VARY_FIELDS];
-    let inc_multi = index_vary_headers(fields, len_mask, first_mask, incoming_req_headers, &mut inc_first);
+    let inc_multi = index_vary_headers(fields, len_mask, first_mask, slot_map.as_ref(), incoming_req_headers, &mut inc_first);
 
     for (k, &field) in fields.iter().enumerate() {
         let a_present = stored_first[k] != u32::MAX;
@@ -660,12 +789,8 @@ pub fn vary_matches(vary_headers: &[&[u8]], stored_req_headers: &[(&[u8], &[u8])
             if !eq_normalized_pair(stored_req_headers[stored_first[k] as usize].1, incoming_req_headers[inc_first[k] as usize].1) {
                 return false;
             }
-        } else {
-            let (mut a, _) = NormalizedHeaderByteIter::new(field, &stored_req_headers[stored_first[k] as usize..]);
-            let (mut b, _) = NormalizedHeaderByteIter::new(field, &incoming_req_headers[inc_first[k] as usize..]);
-            if !a.by_ref().eq(b.by_ref()) {
-                return false;
-            }
+        } else if !eq_normalized_multi_pair(field, &stored_req_headers[stored_first[k] as usize..], &incoming_req_headers[inc_first[k] as usize..]) {
+            return false;
         }
     }
     true
@@ -735,10 +860,30 @@ const SRESP_SAW_EXPIRES: u8 = 1 << 2;
 const SRESP_EXPIRES_INVALID: u8 = 1 << 3;
 const SRESP_SAW_VARY: u8 = 1 << 4;
 const SRESP_MULTI_VARY: u8 = 1 << 5;
+const SRESP_SAW_CDN_CC: u8 = 1 << 6;
+const SRESP_INVALID_CDN_CC: u8 = 1 << 7;
+
+#[inline]
+fn cdn_cc_to_cache_control(cdn: marbhttp_header_secure::cdn_cache::CdnCacheControl) -> CacheControl {
+    let clamp = |v: i64| v.clamp(0, u32::MAX as i64) as u32;
+    let mut cc = CacheControl::default()
+        .with_no_cache(cdn.no_cache)
+        .with_no_store(cdn.no_store)
+        .with_private(cdn.private)
+        .with_public(cdn.public)
+        .with_must_revalidate(cdn.must_revalidate)
+        .with_proxy_revalidate(cdn.proxy_revalidate);
+    cc.max_age = cdn.max_age.map(clamp);
+    cc.s_maxage = cdn.s_maxage.map(clamp);
+    cc.stale_while_revalidate = cdn.stale_while_revalidate.map(clamp);
+    cc.stale_if_error = cdn.stale_if_error.map(clamp);
+    cc
+}
 
 #[derive(Copy, Clone, Default)]
 struct ScannedResponse<'a> {
     cc: CacheControl,
+    cdn_cc: CacheControl,
     date: Option<HttpDate>,
     expires: Option<HttpDate>,
     last_modified: Option<HttpDate>,
@@ -757,6 +902,14 @@ impl<'a> ScannedResponse<'a> {
     const fn expires_header(&self) -> ExpiresHeader {
         expires_from_parts(self.expires, self.has(SRESP_EXPIRES_INVALID))
     }
+    #[inline]
+    const fn effective_cc(&self, shared: bool) -> (CacheControl, bool, bool) {
+        if shared && self.has(SRESP_SAW_CDN_CC) && !self.has(SRESP_INVALID_CDN_CC) {
+            (self.cdn_cc, false, true)
+        } else {
+            (self.cc, self.has(SRESP_INVALID_CC), self.has(SRESP_SAW_CC))
+        }
+    }
 }
 
 #[inline]
@@ -764,6 +917,13 @@ fn scan_response_headers<'a>(headers: &'a [(&'a [u8], &'a [u8])]) -> ScannedResp
     let mut out = ScannedResponse::default();
     for &(name, val) in headers {
         let Some(kh) = classify_known_header(name) else {
+            if name.len() == 17 && (name[0] | 0x20) == b'c' && crate::simd::eq_ci(name, b"cdn-cache-control") {
+                out.flags |= SRESP_SAW_CDN_CC;
+                match marbhttp_header_secure::cdn_cache::CdnCacheControl::parse(val) {
+                    Ok(parsed) => out.cdn_cc.merge(cdn_cc_to_cache_control(parsed)),
+                    Err(_) => out.flags |= SRESP_INVALID_CDN_CC,
+                }
+            }
             continue;
         };
         match kh {
@@ -916,7 +1076,8 @@ impl CachePolicyMeta {
     #[inline]
     pub fn evaluate(req: &CacheRequest<'_>, resp: &CacheResponse<'_>, options: CacheOptions, request_time: u64, response_time: u64) -> Self {
         let (sreq, sresp) = (scan_request_headers(req.headers), scan_response_headers(resp.headers));
-        let storable = !sresp.has(SRESP_INVALID_CC) && evaluate_storable(req.method, resp.status, sreq.cc, sreq.has_authorization, sresp.cc, sresp.has(SRESP_SAW_EXPIRES), &options);
+        let (eff_cc, invalid_cc, _) = sresp.effective_cc(options.shared);
+        let storable = !invalid_cc && evaluate_storable(req.method, resp.status, sreq.cc, sreq.has_authorization, eff_cc, sresp.has(SRESP_SAW_EXPIRES), &options);
         Self::from_scanned(resp.status, &sreq, &sresp, storable, eval_vary_any(&sresp, resp.headers), options, (request_time, response_time))
     }
 
@@ -931,10 +1092,11 @@ impl CachePolicyMeta {
 
     #[inline]
     fn from_scanned(status: u16, sreq: &ScannedRequest<'_>, sresp: &ScannedResponse<'_>, storable: bool, vary_any: bool, options: CacheOptions, (request_time, response_time): (u64, u64)) -> Self {
+        let (eff_cc, _, _) = sresp.effective_cc(options.shared);
         let initial_age = compute_initial_age(sresp.date, sresp.age, request_time, response_time);
-        let freshness_lifetime = calculate_freshness_lifetime(sresp.cc, status, sresp.date, sresp.expires_header(), sresp.last_modified, response_time, &options);
+        let freshness_lifetime = calculate_freshness_lifetime(eff_cc, status, sresp.date, sresp.expires_header(), sresp.last_modified, response_time, &options);
         let flags = Self::build_flags(storable, vary_any, sresp.has(SRESP_SAW_EXPIRES), sresp.has(SRESP_EXPIRES_INVALID), sreq.has_authorization);
-        Self { options, response_time, initial_age, freshness_lifetime, date: sresp.date, last_modified: sresp.last_modified, expires: sresp.expires, response_cc: sresp.cc, status, flags }
+        Self { options, response_time, initial_age, freshness_lifetime, date: sresp.date, last_modified: sresp.last_modified, expires: sresp.expires, response_cc: eff_cc, status, flags }
     }
 
     #[cfg(feature = "alloc")]
@@ -1245,6 +1407,27 @@ fn push_normalized_single_bounded(buf: &mut Vec<u8>, trimmed: &[u8], max_buf_len
 
 #[cfg(feature = "alloc")]
 #[inline]
+fn push_normalized_multi_bounded(buf: &mut Vec<u8>, field_name: &[u8], headers: &[(&[u8], &[u8])], max_buf_len: usize) -> Option<ByteRange> {
+    let off = buf.len();
+    let mut first = true;
+    for &(name, val) in headers {
+        if !crate::simd::eq_ci(name, field_name) {
+            continue;
+        }
+        if !first {
+            if buf.len().checked_add(2)? > max_buf_len {
+                return None;
+            }
+            buf.extend_from_slice(b", ");
+        }
+        first = false;
+        push_normalized_single_bounded(buf, trim_ows(val), max_buf_len)?;
+    }
+    Some(ByteRange { off: off as u32, len: (buf.len() - off) as u32 })
+}
+
+#[cfg(feature = "alloc")]
+#[inline]
 fn validated_etag_weak_eq(a: &[u8], b: &[u8]) -> bool {
     a.strip_prefix(b"W/").unwrap_or(a) == b.strip_prefix(b"W/").unwrap_or(b)
 }
@@ -1264,7 +1447,8 @@ fn pack_policy_arena(meta: CachePolicyMeta, method_bytes: &[u8], uri_bytes: &[u8
         VarySource::FromHeaders { fields, .. } => fields.len(),
         VarySource::CopyExisting { count, .. } => count,
     };
-    let vary_meta_bytes = vary_count * VARY_ENTRY_BYTES;
+    let has_slot_map = vary_count > 4;
+    let vary_meta_bytes = vary_count * VARY_ENTRY_BYTES + if has_slot_map { VARY_SLOT_MAP_LEN } else { 0 };
     let max_u32_str = (u32::MAX - 1) as usize - vary_meta_bytes;
     let max_total = cap.min(max_u32_str);
     let max_buf_len = vary_meta_bytes + max_total;
@@ -1283,11 +1467,18 @@ fn pack_policy_arena(meta: CachePolicyMeta, method_bytes: &[u8], uri_bytes: &[u8
     let mut first_idx = [u32::MAX; MAX_VARY_FIELDS];
     let mut trimmed_vals: [&[u8]; MAX_VARY_FIELDS] = [b""; MAX_VARY_FIELDS];
     let mut multi_mask = 0u16;
+    let mut slot_map_buf = [0u8; VARY_SLOT_MAP_LEN];
     let cap_hint = match vary_src {
         VarySource::None => base_total,
         VarySource::FromHeaders { fields, req_headers } => {
             let (len_mask, first_mask) = vary_masks(fields);
-            multi_mask = index_vary_headers(fields, len_mask, first_mask, req_headers, &mut first_idx);
+            let sm = if has_slot_map {
+                slot_map_buf = build_vary_slot_map(fields);
+                Some(&slot_map_buf)
+            } else {
+                None
+            };
+            multi_mask = index_vary_headers(fields, len_mask, first_mask, sm, req_headers, &mut first_idx);
             let mut est = base_total;
             for (k, &field) in fields.iter().enumerate() {
                 est = est.saturating_add(field.len());
@@ -1311,6 +1502,10 @@ fn pack_policy_arena(meta: CachePolicyMeta, method_bytes: &[u8], uri_bytes: &[u8
                     return None;
                 }
             }
+            if has_slot_map {
+                let sm_off = count * VARY_ENTRY_BYTES;
+                slot_map_buf.copy_from_slice(&old_buf[sm_off..sm_off + VARY_SLOT_MAP_LEN]);
+            }
             total
         }
     };
@@ -1318,6 +1513,10 @@ fn pack_policy_arena(meta: CachePolicyMeta, method_bytes: &[u8], uri_bytes: &[u8
     let mut buf = Vec::with_capacity(vary_meta_bytes.saturating_add(cap_hint));
     if vary_meta_bytes > 0 {
         buf.resize(vary_meta_bytes, 0);
+        if has_slot_map {
+            let sm_off = vary_count * VARY_ENTRY_BYTES;
+            buf[sm_off..sm_off + VARY_SLOT_MAP_LEN].copy_from_slice(&slot_map_buf);
+        }
     }
     let method = push_exact(&mut buf, method_bytes);
     let uri = push_exact(&mut buf, uri_bytes);
@@ -1342,15 +1541,7 @@ fn pack_policy_arena(meta: CachePolicyMeta, method_bytes: &[u8], uri_bytes: &[u8
                 } else if (multi_mask & (1u16 << k)) == 0 {
                     push_normalized_single_bounded(&mut buf, trimmed_vals[k], max_buf_len)?
                 } else {
-                    let off = buf.len();
-                    let (iter, _) = NormalizedHeaderByteIter::new(field, &req_headers[first_idx[k] as usize..]);
-                    for b in iter {
-                        if buf.len() >= max_buf_len {
-                            return None;
-                        }
-                        buf.push(b);
-                    }
-                    ByteRange { off: off as u32, len: (buf.len() - off) as u32 }
+                    push_normalized_multi_bounded(&mut buf, field, &req_headers[first_idx[k] as usize..], max_buf_len)?
                 };
                 write_vary_entry(&mut buf, k, VaryEntry { name, value });
             }
@@ -1456,7 +1647,8 @@ impl CachePolicy {
     /// `response_time` Unix epoch second timestamps (RFC 9111 §4.2.3).
     pub fn with_options(req: &CacheRequest<'_>, resp: &CacheResponse<'_>, options: CacheOptions, request_time: u64, response_time: u64) -> Self {
         let (sreq, sresp) = (scan_request_headers(req.headers), scan_response_headers(resp.headers));
-        let storable = !sresp.has(SRESP_INVALID_CC) && evaluate_storable(req.method, resp.status, sreq.cc, sreq.has_authorization, sresp.cc, sresp.has(SRESP_SAW_EXPIRES), &options);
+        let (eff_cc, invalid_cc, _) = sresp.effective_cc(options.shared);
+        let storable = !invalid_cc && evaluate_storable(req.method, resp.status, sreq.cc, sreq.has_authorization, eff_cc, sresp.has(SRESP_SAW_EXPIRES), &options);
         if !storable {
             let meta = CachePolicyMeta::from_scanned(resp.status, &sreq, &sresp, false, eval_vary_any(&sresp, resp.headers), options, (request_time, response_time));
             return Self::non_storable(meta);
@@ -1588,17 +1780,20 @@ impl CachePolicy {
                     if !eq_normalized_single(req.headers[first_i].1, expected) {
                         return None;
                     }
-                } else {
-                    let (mut iter, _) = NormalizedHeaderByteIter::new(vname, &req.headers[first_i..]);
-                    if !iter.by_ref().eq(expected.iter().copied()) {
-                        return None;
-                    }
+                } else if !eq_normalized_multi(vname, &req.headers[first_i..], expected) {
+                    return None;
                 }
             }
         } else {
             let mut first_idx = [u32::MAX; MAX_VARY_FIELDS];
             let mut multi_mask = 0u16;
             let (len_mask, first_mask) = (self.vary_len_mask, self.vary_first_mask);
+            let slot_map: Option<&[u8; VARY_SLOT_MAP_LEN]> = if vary_count > 4 {
+                let sm_off = vary_count * VARY_ENTRY_BYTES;
+                self.buf.get(sm_off..sm_off + VARY_SLOT_MAP_LEN).and_then(|s| s.try_into().ok())
+            } else {
+                None
+            };
             for (hdr_i, &(name, val)) in req.headers.iter().enumerate() {
                 sreq.feed(name, val, parse_cc);
                 if reject_no_cache && sreq.cc.no_cache() {
@@ -1607,11 +1802,17 @@ impl CachePolicy {
                 if name.is_empty() || (len_mask & (1u64 << name.len().min(63))) == 0 || (first_mask & (1u32 << (name[0] & 31))) == 0 {
                     continue;
                 }
-                for k in 0..vary_count {
-                    let entry = read_vary_entry(&self.buf, k);
-                    if crate::simd::eq_ci(name, entry.name.get(&self.buf)) {
+                if let Some(slots) = slot_map {
+                    if let Some(k) = lookup_vary_slot(slots, name, |i| read_vary_entry(&self.buf, i).name.get(&self.buf)) {
                         record_vary_hit(&mut first_idx, &mut multi_mask, k, hdr_i);
-                        break;
+                    }
+                } else {
+                    for k in 0..vary_count {
+                        let entry = read_vary_entry(&self.buf, k);
+                        if crate::simd::eq_ci(name, entry.name.get(&self.buf)) {
+                            record_vary_hit(&mut first_idx, &mut multi_mask, k, hdr_i);
+                            break;
+                        }
                     }
                 }
             }
@@ -1632,11 +1833,8 @@ impl CachePolicy {
                     if !eq_normalized_single(req.headers[first_idx[k] as usize].1, expected) {
                         return None;
                     }
-                } else {
-                    let (mut iter, _) = NormalizedHeaderByteIter::new(entry.name.get(&self.buf), &req.headers[first_idx[k] as usize..]);
-                    if !iter.by_ref().eq(expected.iter().copied()) {
-                        return None;
-                    }
+                } else if !eq_normalized_multi(entry.name.get(&self.buf), &req.headers[first_idx[k] as usize..], expected) {
+                    return None;
                 }
             }
         }
@@ -1756,13 +1954,14 @@ impl CachePolicy {
             return RevalidationResult { policy: Self::non_storable(self.meta), modified: true };
         }
 
-        let merged_cc = if sresp.has(SRESP_SAW_CC) { sresp.cc } else { self.meta.response_cc };
+        let (eff_cc, invalid_cc, saw_cc) = sresp.effective_cc(self.meta.options.shared);
+        let merged_cc = if saw_cc { eff_cc } else { self.meta.response_cc };
         let (merged_expires, merged_saw_expires, merged_expires_invalid) =
             if sresp.has(SRESP_SAW_EXPIRES) { (sresp.expires, true, sresp.has(SRESP_EXPIRES_INVALID)) } else { (self.meta.expires, self.meta.has_flag(META_SAW_EXPIRES), self.meta.has_flag(META_EXPIRES_INVALID)) };
         let (merged_date, merged_last_modified) = (sresp.date.or(self.meta.date), sresp.last_modified.or(self.meta.last_modified));
         let req_has_auth = self.meta.has_flag(META_REQ_HAD_AUTH) || sreq.has_authorization;
         let stored_method = self.method.get(&self.buf);
-        let storable = !sresp.has(SRESP_INVALID_CC) && evaluate_storable(stored_method, self.meta.status, sreq.cc, req_has_auth, merged_cc, merged_saw_expires, &self.meta.options);
+        let storable = !invalid_cc && evaluate_storable(stored_method, self.meta.status, sreq.cc, req_has_auth, merged_cc, merged_saw_expires, &self.meta.options);
         let initial_age = compute_initial_age(sresp.date, sresp.age, request_time, response_time);
         let freshness_lifetime =
             calculate_freshness_lifetime(merged_cc, self.meta.status, merged_date, expires_from_parts(merged_expires, merged_expires_invalid), merged_last_modified, response_time, &self.meta.options);

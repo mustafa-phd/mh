@@ -1763,9 +1763,9 @@ fn coding_bytes(c: &ContentCoding) -> &[u8] {
     c.as_str().as_bytes()
 }
 #[doc = "Encodes a slice of [`ContentCoding`] values as a comma-separated RFC 9110 `Content-Encoding` header into `out` without allocation."]
-#[inline(always)]
+#[inline]
 pub fn encode_content_encoding<S: crate::ByteSink + ?Sized>(codings: &[ContentCoding], out: &mut S) -> Result<usize, crate::SinkOverflow> {
-    crate::encode_mapped_tokens_dyn(codings, coding_bytes, &mut crate::as_dyn_sink(out))
+    crate::encode_mapped_tokens(codings, coding_bytes, out)
 }
 #[doc = "Formats a slice of [`ContentCoding`] values as a comma-separated RFC 9110 `Content-Encoding` header into `dst` without allocation."]
 #[inline]

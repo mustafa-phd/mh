@@ -464,3 +464,123 @@ fn workspace_reexports_smoke() {
         assert_eq!(iter.count(), 1);
     }
 }
+
+#[test]
+fn vary_16_fields_colliding_length_and_repeated_headers() {
+    let vary_hdr: &[(&[u8], &[u8])] = &[(
+        b"Vary",
+        b"X-Custom-01, X-Custom-02, X-Custom-03, X-Custom-04, X-Custom-05, X-Custom-06, X-Custom-07, X-Custom-08, X-Custom-09, X-Custom-10, X-Custom-11, X-Custom-12, X-Custom-13, X-Custom-14, X-Custom-15, X-Custom-16",
+    )];
+    let stored: &[(&[u8], &[u8])] = &[
+        (b"X-Custom-01", b"v1"),
+        (b"X-Custom-02", b"v2"),
+        (b"X-Custom-03", b"v3"),
+        (b"X-Custom-04", b"v4"),
+        (b"X-Custom-05", b"a"),
+        (b"X-Custom-05", b"b"),
+        (b"X-Custom-06", b"v6"),
+        (b"X-Custom-07", b"v7"),
+        (b"X-Custom-08", b"v8"),
+        (b"X-Custom-09", b"v9"),
+        (b"X-Custom-10", b"v10"),
+        (b"X-Custom-11", b"v11"),
+        (b"X-Custom-12", b"v12"),
+        (b"X-Custom-13", b"v13"),
+        (b"X-Custom-14", b"v14"),
+        (b"X-Custom-15", b"v15"),
+        (b"X-Custom-16", b"v16"),
+    ];
+    let matching: &[(&[u8], &[u8])] = &[
+        (b"x-custom-16", b"  v16 "),
+        (b"x-custom-15", b"v15"),
+        (b"x-custom-14", b"v14"),
+        (b"x-custom-13", b"v13"),
+        (b"x-custom-12", b"v12"),
+        (b"x-custom-11", b"v11"),
+        (b"x-custom-10", b"v10"),
+        (b"x-custom-09", b"v9"),
+        (b"x-custom-08", b"v8"),
+        (b"x-custom-07", b"v7"),
+        (b"x-custom-06", b"v6"),
+        (b"x-custom-05", b"a, b"),
+        (b"x-custom-04", b"v4"),
+        (b"x-custom-03", b"v3"),
+        (b"x-custom-02", b"v2"),
+        (b"x-custom-01", b"v1"),
+    ];
+    let mismatch_16: &[(&[u8], &[u8])] = &[
+        (b"x-custom-16", b"DIFFERENT"),
+        (b"x-custom-15", b"v15"),
+        (b"x-custom-14", b"v14"),
+        (b"x-custom-13", b"v13"),
+        (b"x-custom-12", b"v12"),
+        (b"x-custom-11", b"v11"),
+        (b"x-custom-10", b"v10"),
+        (b"x-custom-09", b"v9"),
+        (b"x-custom-08", b"v8"),
+        (b"x-custom-07", b"v7"),
+        (b"x-custom-06", b"v6"),
+        (b"x-custom-05", b"a, b"),
+        (b"x-custom-04", b"v4"),
+        (b"x-custom-03", b"v3"),
+        (b"x-custom-02", b"v2"),
+        (b"x-custom-01", b"v1"),
+    ];
+    assert!(vary_matches(&[vary_hdr[0].1], stored, matching));
+    assert!(!vary_matches(&[vary_hdr[0].1], stored, mismatch_16));
+
+    #[cfg(feature = "alloc")]
+    {
+        let req_stored = get(b"/vary16", stored);
+        let req_match = get(b"/vary16", matching);
+        let req_miss = get(b"/vary16", mismatch_16);
+        let resp_hdrs = [(b"Date".as_slice(), DATE_T0), (b"Cache-Control", b"public, max-age=120"), vary_hdr[0]];
+        let resp = resp200(&resp_hdrs);
+        let policy = marbhttp_header::cache::CachePolicy::new(&req_stored, &resp, T0);
+        assert!(policy.is_storable());
+        assert!(policy.matches_request(&req_match));
+        assert!(!policy.matches_request(&req_miss));
+    }
+}
+
+#[test]
+fn rfc9213_cdn_cache_control_overrides_and_reexport() {
+    let parsed = marbhttp_header::cdn_cache::CdnCacheControl::parse(b"max-age=600, stale-while-revalidate=30").unwrap();
+    assert_eq!(parsed.max_age, Some(600));
+    assert_eq!(parsed.stale_while_revalidate, Some(30));
+
+    let req = get(b"/cdn-asset", &[]);
+
+    // Shared cache: CDN-Cache-Control overrides Cache-Control (even private / shorter max-age)
+    let resp_override = resp200(&[(b"Date", DATE_T0), (b"Cache-Control", b"private, max-age=10"), (b"CDN-Cache-Control", b"max-age=300")]);
+    let shared_meta = CachePolicyMeta::evaluate(&req, &resp_override, CacheOptions::shared(), T0, T0);
+    assert!(shared_meta.is_storable());
+    assert_eq!(shared_meta.freshness_lifetime(), 300);
+
+    // Private cache: ignores CDN-Cache-Control and uses Cache-Control
+    let priv_meta = CachePolicyMeta::evaluate(&req, &resp_override, CacheOptions::private(), T0, T0);
+    assert!(priv_meta.is_storable());
+    assert_eq!(priv_meta.freshness_lifetime(), 10);
+
+    // Shared cache: CDN-Cache-Control: no-store blocks storage even when Cache-Control is public
+    let resp_nostore = resp200(&[(b"Date", DATE_T0), (b"Cache-Control", b"public, max-age=600"), (b"CDN-Cache-Control", b"no-store")]);
+    let shared_ns = CachePolicyMeta::evaluate(&req, &resp_nostore, CacheOptions::shared(), T0, T0);
+    assert!(!shared_ns.is_storable());
+    let priv_ns = CachePolicyMeta::evaluate(&req, &resp_nostore, CacheOptions::private(), T0, T0);
+    assert!(priv_ns.is_storable());
+
+    // Malformed CDN-Cache-Control falls back to Cache-Control
+    let resp_bad_cdn = resp200(&[(b"Date", DATE_T0), (b"Cache-Control", b"public, max-age=45"), (b"CDN-Cache-Control", b"max-age=\"bad\"")]);
+    let shared_fb = CachePolicyMeta::evaluate(&req, &resp_bad_cdn, CacheOptions::shared(), T0, T0);
+    assert!(shared_fb.is_storable());
+    assert_eq!(shared_fb.freshness_lifetime(), 45);
+
+    #[cfg(feature = "alloc")]
+    {
+        let policy = marbhttp_header::cache::CachePolicy::with_options(&req, &resp_override, CacheOptions::shared(), T0, T0);
+        assert!(policy.is_storable());
+        assert_eq!(policy.freshness_lifetime(), 300);
+        let reval = policy.revalidated_policy(&req, &resp304(&[(b"Date", DATE_PLUS_10M), (b"Cache-Control", b"max-age=5"), (b"CDN-Cache-Control", b"max-age=900")]), T0 + 600);
+        assert!(!reval.modified && reval.policy.is_storable() && reval.policy.freshness_lifetime() == 900);
+    }
+}

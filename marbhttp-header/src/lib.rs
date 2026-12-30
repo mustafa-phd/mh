@@ -38,10 +38,9 @@ pub mod media;
 mod simd;
 pub mod span;
 use marbhttp_header_secure::_swar::{eq_ascii_4, eq_ascii_8};
-pub(crate) use marbhttp_header_secure::as_dyn_sink;
 pub(crate) use marbhttp_header_secure::is_tchar_byte;
 pub use marbhttp_header_secure::{
-    altsvc, auth, browser_sec, canonical_reason, classify_known_header, cookie, cors, csp, decode_combined, digest, encode_http1_request_head, encode_http1_request_head_version, encode_http1_response_head,
+    altsvc, auth, browser_sec, canonical_reason, cdn_cache, classify_known_header, cookie, cors, csp, decode_combined, digest, encode_http1_request_head, encode_http1_request_head_version, encode_http1_response_head,
     encode_http1_response_head_version, forwarded, host_valid, is_forbidden_trailer_name, link, parse_content_length, parse_hsts, sfv, te_chunked, trace_context, value_control_free, websocket, AcceptRanges,
     AccessControlAllowCredentials, AccessControlExposeHeaders, AccessControlMaxAge, ByteSink, CombinableTypedHeader, Connection, ContentLength, Expires, ExtensiblePriority, HeaderIndex, Host, HstsError,
     Http1EncodeError, IfModifiedSince, IfUnmodifiedSince, IndexedHeaderValuesIter, IndexingMode, KnownHeader, LastModified, Location, MaxForwards, ProxyAuthorization, Referer, RequestMethod, ResponseFraming, Server,
@@ -248,8 +247,8 @@ pub(crate) fn encode_raw_token_list<S: ByteSink + ?Sized>(raw: &[u8], out: &mut 
     }
     encode_comma_list(TokenListIter::new(raw), out)
 }
-#[inline(never)]
-pub(crate) fn encode_mapped_tokens_dyn<T>(items: &[T], as_bytes: fn(&T) -> &[u8], out: &mut dyn ByteSink) -> result::Result<usize, SinkOverflow> {
+#[inline]
+pub(crate) fn encode_mapped_tokens<T, S: ByteSink + ?Sized>(items: &[T], as_bytes: fn(&T) -> &[u8], out: &mut S) -> result::Result<usize, SinkOverflow> {
     encode_comma_list(items.iter().map(as_bytes), out)
 }
 macro_rules! def_token_list_iter {
@@ -345,9 +344,9 @@ fn method_bytes(m: &Method) -> &[u8] {
     m.as_bytes()
 }
 #[doc = "Encodes a slice of [`Method`] values as a comma-separated RFC 9110 `Allow` header into `out` without allocation."]
-#[inline(always)]
+#[inline]
 pub fn encode_allow<S: ByteSink + ?Sized>(methods: &[Method], out: &mut S) -> result::Result<usize, SinkOverflow> {
-    encode_mapped_tokens_dyn(methods, method_bytes, &mut as_dyn_sink(out))
+    encode_mapped_tokens(methods, method_bytes, out)
 }
 #[doc = "Formats a slice of [`Method`] values as a comma-separated RFC 9110 `Allow` header into `dst` without allocation."]
 #[inline]
@@ -511,7 +510,7 @@ def_parser_config!(
     ignore_invalid_headers_in_requests / with_ignore_invalid_headers_in_requests / invalid_headers_in_requests_are_ignored,
 );
 macro_rules! def_strict_msg {
-        ($doc:literal, $ty:ident, $Head:ty, $disp:ident, $is_resp:expr, ($($fdoc:literal, $f:ident : $ft:ty),*), |$fs:ident, $fb:ident, $fc:ident, $fh:ident, $fa:ident| $fast:expr, |$s:ident, $b:ident, $c:ident| $line:expr) => {
+        ($doc:literal, $ty:ident, $Head:ty, $disp:ident, $is_resp:expr, ($($fdoc:literal, $f:ident : $ft:ty),*), |$ns:ident, $nb:ident, $no:ident| $native:expr, |$fs:ident, $fb:ident, $fc:ident, $fh:ident, $fa:ident| $fast:expr, |$s:ident, $b:ident, $c:ident| $line:expr) => {
             #[doc = $doc] #[derive(Debug, Eq, PartialEq)] pub struct $ty<'headers, 'buf> { $(#[doc = $fdoc] pub $f: Option<$ft>,)* #[doc = "Slice of parsed headers referencing `buf`."] pub headers: &'headers mut [Header<'buf>] } impl<'h, 'b> $ty<'h, 'b> {
                 #[doc = "Creates a new message backed by `headers`."] #[inline] pub fn new(headers: &'h mut [Header<'b>]) -> Self { Self { $($f: None,)* headers } }
                 #[cold] #[inline(never)] fn parse_core_slow(&mut self, $b: &'b [u8], $c: &span::SpanConfig, dst: &mut [MaybeUninit<Header<'b>>]) -> Result<(usize, usize)> { $(self.$f = None;)* let ($s, mut sink) = (self, CompatSliceSink(dst));
@@ -524,7 +523,16 @@ macro_rules! def_strict_msg {
                 #[inline] fn parse_uninit_cfg(&mut self, buf: &'b [u8], cfg: &span::SpanConfig, h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> { match self.parse_core::<false>(buf, cfg, h)? {
                         // SAFETY: `c <= h.len()` elements were initialized by `parse_core`.
                         Status::Complete((pos, c)) => { self.headers = unsafe { simd::assume_init_slice_mut(h, c) }; Ok(Status::Complete(pos)) } Status::Partial => Ok(Status::Partial), } }
-                #[doc = "Parses an HTTP/1.x message from `buf` using default strict rules."] #[inline] pub fn parse(&mut self, buf: &'b [u8]) -> Result<usize> { self.parse_cfg(buf, &span::SpanConfig::new()) }
+                #[doc = "Parses an HTTP/1.x message from `buf` using default strict rules."] #[inline] pub fn parse(&mut self, $nb: &'b [u8]) -> Result<usize> {
+                    let $no = core::mem::take(&mut self.headers);
+                    let $ns = self;
+                    if let Some((pos, c)) = $native {
+                        $ns.headers = &mut $no[..c];
+                        return Ok(Status::Complete(pos));
+                    }
+                    $ns.headers = $no;
+                    $ns.parse_cfg($nb, &span::SpanConfig::new())
+                }
                 #[doc = "Parses an HTTP/1.x message into uninitialized header storage using default strict rules."] #[inline] pub fn parse_with_uninit_headers(&mut self, buf: &'b [u8], h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> { self.parse_uninit_cfg(buf, &span::SpanConfig::new(), h) }
             } }; }
 #[inline(always)]
@@ -536,7 +544,9 @@ fn dispatch_resp_compat<'b, const RESTORE_ON_ERR: bool>(b: &'b [u8], h: &mut spa
     simd::dispatch_parse_response_compat_ascii::<RESTORE_ON_ERR>(b, h, o)
 }
 def_strict_msg!( "Parsed HTTP/1.x request referencing slices of the input buffer.", Request, span::RequestHead, dispatch_req_compat, false,
-    ("Parsed HTTP request method (e.g. `\"GET\"`).", method: &'buf str, "Parsed HTTP request target/path.", path: &'buf str, "HTTP/1.x minor version (`0` or `1`).", version: u8), |r, b, _c, h, _ascii| {
+    ("Parsed HTTP request method (e.g. `\"GET\"`).", method: &'buf str, "Parsed HTTP request target/path.", path: &'buf str, "HTTP/1.x minor version (`0` or `1`).", version: u8),
+    |r, b, o| simd::try_parse_request_compat_native(b, simd::slice_as_uninit_mut(o)).map(|(m, p, v, pos, c)| { (r.method, r.path, r.version) = (Some(m), Some(p), Some(v)); (pos, c) }),
+    |r, b, _c, h, _ascii| {
         // SAFETY: `$disp` validated `h.method` and `h.path` as in-bounds ASCII spans within `b`.
         let (method, path) = unsafe { (simd::span_str_unchecked(b, h.method), simd::span_str_unchecked(b, h.path)) };
         (r.method, r.path, r.version) = (Some(method), Some(path), Some(h.version)); },
@@ -548,7 +558,9 @@ fn reason_non_ascii_fallback(sl: &[u8]) -> &str {
     simd::ascii_or_empty(sl)
 }
 def_strict_msg!( "Parsed HTTP/1.x response referencing slices of the input buffer.", Response, span::ResponseHead, dispatch_resp_compat, true,
-        ("HTTP/1.x minor version (`0` or `1`).", version: u8, "Three-digit HTTP status code (e.g. `200`).", code: u16, "ASCII reason phrase (empty if non-ASCII).", reason: &'buf str), |r, b, c, h, ascii| { let mut sl = h.reason.as_slice(b);
+        ("HTTP/1.x minor version (`0` or `1`).", version: u8, "Three-digit HTTP status code (e.g. `200`).", code: u16, "ASCII reason phrase (empty if non-ASCII).", reason: &'buf str),
+        |r, b, o| simd::try_parse_response_compat_native(b, simd::slice_as_uninit_mut(o)).map(|(v, code, rs, pos, c)| { (r.version, r.code, r.reason) = (Some(v), Some(code), Some(rs)); (pos, c) }),
+        |r, b, c, h, ascii| { let mut sl = h.reason.as_slice(b);
             if c.allow_multiple_spaces_in_response_status_delimiters { while let Some(rest) = sl.strip_prefix(b" ") { sl = rest; } }
             // SAFETY: `ascii` is `true` only when SIMD scanning proved every byte of `h.reason` is in `0x20..=0x7e`; stripping leading ASCII spaces preserves ASCII validity.
             let reason = if ascii { unsafe { simd::ascii_str_unchecked(sl) } } else { reason_non_ascii_fallback(sl) }; (r.version, r.code, r.reason) = (Some(h.version), Some(h.code), Some(reason)); },
@@ -663,15 +675,11 @@ pub mod range {
     }
     crate::impl_typed_header!(IfRange<'a>, RangeError, IfRange);
     pub(crate) use marbhttp_header_secure::_swar::write_u64_slice as write_u64_dec;
-    #[inline(never)]
-    fn write_u64_dec_sink_dyn(v: u64, out: &mut dyn crate::ByteSink) -> Result<usize, crate::SinkOverflow> {
+    #[inline]
+    pub(crate) fn write_u64_dec_sink<S: crate::ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<usize, crate::SinkOverflow> {
         let b = out.len();
         marbhttp_header_secure::_swar::write_u64_sink(v, out)?;
         Ok(out.len() - b)
-    }
-    #[inline(always)]
-    pub(crate) fn write_u64_dec_sink<S: crate::ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<usize, crate::SinkOverflow> {
-        write_u64_dec_sink_dyn(v, &mut crate::as_dyn_sink(out))
     }
     impl ByteRangeSpec {
         #[doc = "Resolves this range spec against `entity_len`, returning `None` if unsatisfiable or inverted."]

@@ -71,7 +71,7 @@ pub fn has_folded_line(buf: &[u8], head: &LazyHead) -> bool {
 #[inline(always)]
 pub fn get_header(buf: &[u8], head: &LazyHead, name: &[u8]) -> Option<Span> {
     let (hs, he) = (head.headers_start as usize, head.headers_end as usize);
-    if hs >= he || he > buf.len() || crate::simd::has_header_name_delim(name) {
+    if hs >= he || he > buf.len() {
         return None;
     }
     if let Some((sp, _)) = crate::simd::first_line_match_fast(buf, hs, he, name) {
