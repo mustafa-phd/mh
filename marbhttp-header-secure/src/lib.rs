@@ -329,7 +329,8 @@ pub mod _swar {
     pub const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
     #[doc = "Uppercase ASCII hexadecimal digit lookup table."]
     pub const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
-    pub(crate) static HEX_UPPER_STATIC: [u8; 16] = *HEX_UPPER;
+    #[doc = "Static uppercase ASCII hexadecimal digit lookup table."]
+    pub static HEX_UPPER_STATIC: [u8; 16] = *HEX_UPPER;
     #[doc = "Returns a SWAR bitmask with bit 7 set in each lane of `w` equal to `c`."]
     #[inline(always)]
     pub const fn word_has_mask(w: u64, c: u8) -> u64 {
@@ -1284,8 +1285,9 @@ pub(crate) fn is_tchar(s: &[u8]) -> bool {
 pub(crate) fn scan_tchar_end(s: &[u8], i: usize) -> usize {
     _swar::scan_token_end(s, i)
 }
+#[doc(hidden)]
 #[inline(always)]
-pub(crate) fn walk_quoted_chunks<'a, const UNESCAPE: bool, E: Copy>(raw: &'a [u8], bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E, mut on_slice: impl FnMut(&'a [u8]) -> Result<(), E>) -> Result<(), E> {
+pub fn walk_quoted_chunks<'a, const UNESCAPE: bool, E: Copy>(raw: &'a [u8], bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E, mut on_slice: impl FnMut(&'a [u8]) -> Result<(), E>) -> Result<(), E> {
     let mut i = 0usize;
     while i < raw.len() {
         let next = scan_clean_quoted(raw, i);
@@ -1311,8 +1313,9 @@ pub(crate) fn walk_quoted_chunks<'a, const UNESCAPE: bool, E: Copy>(raw: &'a [u8
     }
     Ok(())
 }
+#[doc(hidden)]
 #[inline(always)]
-pub(crate) fn unescape_quoted_to_sink<S: ByteSink + ?Sized, E: Copy + From<SinkOverflow>>(raw: &[u8], bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E, out: &mut S) -> Result<usize, E> {
+pub fn unescape_quoted_to_sink<S: ByteSink + ?Sized, E: Copy + From<SinkOverflow>>(raw: &[u8], bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E, out: &mut S) -> Result<usize, E> {
     if out.is_unbounded() {
         out.reserve(raw.len());
     }

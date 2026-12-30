@@ -14,7 +14,7 @@ use marbhttp_header_secure::{
     _swar::{eq_ascii_ci, has_ascii_upper, hash_bytes_wy},
     binary_http::{
         as_dyn_sink, copy_lower_ascii_swar, copy_short_inline, encode_string_prefixed, encode_string_prefixed_vec, eq_bytes_swar, is_sensitive_header, is_valid_strict_header_value, is_valid_strict_pchar,
-        should_skip_head_entry, IndexingMode, Lru4, Lru4ArenaSlot, Lru4SectionArena, StageBufN,
+        should_skip_head_entry, IndexingMode, Lru4ArenaSlot, Lru4SectionArena, StageBufN,
     },
     impl_default, prefixed_int, ByteSink, KnownHeader, SecureConfig, SinkOverflow, SliceSink,
 };
@@ -320,7 +320,6 @@ struct EncCache {
     live_gen_count: u8,
     live_gen: u64,
     arena: Lru4SectionArena<EncSecSlot, EncHdrEntry, CACHE_SETS, CACHE_SLOTS>,
-    tags: [u16; CACHE_SLOTS],
     shape_idx: [u8; ENC_SHAPE_IDX_LEN],
     recent_exact: [u16; CACHE_RECENT_LEN],
     recent_shape: [u16; CACHE_RECENT_LEN],
@@ -328,17 +327,7 @@ struct EncCache {
 
 impl EncCache {
     fn new() -> Self {
-        Self {
-            mru_slot: 0,
-            live_count: 0,
-            live_gen_count: 0,
-            live_gen: 0,
-            arena: Lru4SectionArena::new(),
-            tags: [0; CACHE_SLOTS],
-            shape_idx: [0; ENC_SHAPE_IDX_LEN],
-            recent_exact: [0; CACHE_RECENT_LEN],
-            recent_shape: [0; CACHE_RECENT_LEN],
-        }
+        Self { mru_slot: 0, live_count: 0, live_gen_count: 0, live_gen: 0, arena: Lru4SectionArena::new(), shape_idx: [0; ENC_SHAPE_IDX_LEN], recent_exact: [0; CACHE_RECENT_LEN], recent_shape: [0; CACHE_RECENT_LEN] }
     }
 
     #[inline(always)]
@@ -433,13 +422,11 @@ impl EncCache {
     #[inline]
     fn probe_exact_set(&mut self, sig: u64, mut matches_slot: impl FnMut(&Self, &EncSecSlot) -> bool) -> Option<usize> {
         let set = Lru4SectionArena::<EncSecSlot, EncHdrEntry, CACHE_SETS, CACHE_SLOTS>::set_of(sig);
-        let tag = (sig as u16) | 1;
-        let base = set * CACHE_WAYS;
-        let wt = &self.tags[base..base + CACHE_WAYS];
-        if wt[0] == tag || wt[1] == tag || wt[2] == tag || wt[3] == tag {
+        let tag = Lru4SectionArena::<EncSecSlot, EncHdrEntry, CACHE_SETS, CACHE_SLOTS>::tag_of(sig);
+        if self.arena.has_tag_in_set(set, tag) {
             for ord in 0..CACHE_WAYS {
                 let idx = self.arena.slot_idx(set, ord);
-                if self.tags[idx] != tag {
+                if self.arena.tags[idx] != tag {
                     continue;
                 }
                 let sec = &self.arena.slots[idx];
@@ -455,16 +442,10 @@ impl EncCache {
 
     #[inline]
     fn clear(&mut self, reset_meta: bool) {
-        for s in self.arena.slots.iter_mut() {
-            s.invalidate();
-        }
-        self.tags.fill(0);
+        self.arena.clear_all(reset_meta);
         self.shape_idx.fill(0);
-        self.arena.buf.clear();
-        self.arena.aux.clear();
         self.live_count = 0;
         if reset_meta {
-            self.arena.orders = [Lru4::INIT; CACHE_SETS];
             self.mru_slot = 0;
             self.recent_exact.fill(0);
             self.recent_shape.fill(0);
@@ -1133,10 +1114,8 @@ impl HpackEncoder {
         let ok = ec.arena.ensure_space(victim, need_bytes, entry_len, ENC_POOL_MAX, ENC_AUX_MAX);
         if will_compact {
             let (mut live, mut gen_live) = (0u8, 0u8);
-            for (i, s) in ec.arena.slots.iter().enumerate() {
-                if !s.is_live() {
-                    ec.tags[i] = 0;
-                } else {
+            for s in ec.arena.slots.iter() {
+                if s.is_live() {
                     live = live.saturating_add(1);
                     if s.dyn_gen_mask != 0 && s.dyn_gen == ec.live_gen {
                         gen_live = gen_live.saturating_add(1);
@@ -1186,7 +1165,7 @@ impl HpackEncoder {
             shape_sig,
             out_meta,
         };
-        ec.tags[victim] = (sig as u16) | 1;
+        ec.arena.set_tag(victim, sig);
         ec.arena.promote_victim(set);
         ec.mru_slot = victim as u8;
         ec.live_count = ec.live_count.saturating_add(1).min(CACHE_SLOTS as u8);
@@ -1319,7 +1298,7 @@ impl HpackEncoder {
         if wmeta[..n].iter().any(|&(_, _, hf)| (hf & EHF_SENSITIVE) != 0) {
             return;
         }
-        if admit_or_init_sig(&mut self.enc_cache, &mut self.last_enc_sig, sig, shape_sig, |c| crate::alloc_boxed_cold(c, EncCache::new), |ec| (&mut ec.recent_exact, &mut ec.recent_shape)) {
+        if admit_or_init_sig(&mut self.enc_cache, &mut self.last_enc_sig, sig, shape_sig, |c| crate::get_or_alloc_boxed(c, EncCache::new), |ec| (&mut ec.recent_exact, &mut ec.recent_shape)) {
             let dyn_gen = if (flags & 2) != 0 { self.dyn_gen } else { 0 };
             let bloom = self.dyn_val_bloom.as_deref();
             match headers {
@@ -1812,7 +1791,7 @@ impl HpackEncoder {
 
     #[inline(always)]
     fn push_and_encode_deferred<'a>(
-        &self, (n, v): (&'a [u8], &'a [u8]), mode: IndexingMode, allow_insert: bool, val: &mut crate::outbound::H2OutboundValidator<'a>, log: &mut TxPendingLog<'a>, out: &mut Vec<u8>,
+        &self, (n, v): (&'a [u8], &'a [u8]), mode: IndexingMode, allow_insert: bool, val: &mut crate::outbound::H2OutboundValidator<'a, '_>, log: &mut TxPendingLog<'a>, out: &mut Vec<u8>,
     ) -> Result<(usize, u8), H2Error> {
         val.push(n, v)?;
         let (_, val_pos, hflags) = self.encode_one_deferred(n, v, mode, allow_insert, log, out).unwrap_or((false, 0, 0));
@@ -1839,7 +1818,7 @@ impl HpackEncoder {
     #[cold]
     #[inline(never)]
     fn push_and_encode_lowered_deferred<'a>(
-        &self, (name, first_up, value): (&[u8], usize, &'a [u8]), (mode, allow_insert): (IndexingMode, bool), val: &mut crate::outbound::H2OutboundValidator<'a>, log: &mut TxPendingLog<'a>, out: &mut Vec<u8>,
+        &self, (name, first_up, value): (&[u8], usize, &'a [u8]), (mode, allow_insert): (IndexingMode, bool), val: &mut crate::outbound::H2OutboundValidator<'a, '_>, log: &mut TxPendingLog<'a>, out: &mut Vec<u8>,
     ) -> Result<(usize, u8), H2Error> {
         let mut heap = Vec::new();
         Self::with_lowered_name(name, first_up, &mut heap, |ln| {
@@ -1854,7 +1833,7 @@ impl HpackEncoder {
 
     #[inline(never)]
     pub(crate) fn encode_validated_deferred<'a>(
-        &mut self, headers: crate::outbound::OutboundHeaders<'a>, skip_prefix: usize, val: &mut crate::outbound::H2OutboundValidator<'a>, mut wmeta: Option<(usize, &mut [WireMetaEntry])>, out: &mut Vec<u8>,
+        &mut self, headers: crate::outbound::OutboundHeaders<'a>, skip_prefix: usize, val: &mut crate::outbound::H2OutboundValidator<'a, '_>, mut wmeta: Option<(usize, &mut [WireMetaEntry])>, out: &mut Vec<u8>,
     ) -> Result<TxPendingLog<'a>, H2Error> {
         let base_start = wmeta.as_ref().map_or_else(|| out.len(), |&(b, _)| b);
         self.peek_pending_size_updates(out);

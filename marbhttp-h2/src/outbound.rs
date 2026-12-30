@@ -60,30 +60,27 @@ impl H2OutboundMeta {
     pub(crate) const EMPTY: Self = Self { method: RequestMethod::Other, status: 0, content_length: None, is_ext_connect: false, total_list_size: 0 };
 }
 
-pub(crate) struct H2OutboundValidator<'a> {
+pub(crate) struct H2OutboundValidator<'a, 'c> {
     inner: OutboundHeaderValidator<'a>,
     kind: H2OutboundKind,
-    cfg: SecureConfig,
+    cfg: &'c SecureConfig,
     max_list: Option<u32>,
 }
 
-impl<'a> H2OutboundValidator<'a> {
+impl<'a, 'c> H2OutboundValidator<'a, 'c> {
     #[inline]
-    pub(crate) fn new(kind: H2OutboundKind, max_list: Option<u32>, cfg: &SecureConfig) -> Self {
-        let mut eff_cfg = *cfg;
-        let mode = match kind {
-            H2OutboundKind::Request { allow_connect_proto } => {
-                eff_cfg.allow_extended_connect = allow_connect_proto;
-                OutboundMode::Request
-            }
-            H2OutboundKind::PushPromise => {
-                eff_cfg.allow_extended_connect = false;
-                OutboundMode::Request
-            }
-            H2OutboundKind::Response { .. } => OutboundMode::Response,
-            H2OutboundKind::Trailers => OutboundMode::Trailers,
+    pub(crate) fn new(kind: H2OutboundKind, max_list: Option<u32>, cfg: &'c SecureConfig) -> Self {
+        let (mode, allow_ext) = match kind {
+            H2OutboundKind::Request { allow_connect_proto } => (OutboundMode::Request, Some(allow_connect_proto)),
+            H2OutboundKind::PushPromise => (OutboundMode::Request, Some(false)),
+            H2OutboundKind::Response { .. } => (OutboundMode::Response, None),
+            H2OutboundKind::Trailers => (OutboundMode::Trailers, None),
         };
-        Self { inner: OutboundHeaderValidator::new(mode), kind, cfg: eff_cfg, max_list }
+        let inner = match allow_ext {
+            Some(allow) => OutboundHeaderValidator::new(mode).with_allow_extended_connect(allow),
+            None => OutboundHeaderValidator::new(mode),
+        };
+        Self { inner, kind, cfg, max_list }
     }
     #[inline]
     pub(crate) fn push(&mut self, name: &[u8], value: &'a [u8]) -> Result<(), H2Error> {
@@ -93,13 +90,13 @@ impl<'a> H2OutboundValidator<'a> {
                 H2OutboundKind::PushPromise if name == b":method" => ensure!(value == b"GET" || value == b"HEAD", H2Error::ProtocolError),
                 _ => {}
             }
-            return self.inner.push(name, value, &self.cfg).map_err(map_err);
+            return self.inner.push(name, value, self.cfg).map_err(map_err);
         }
-        self.inner.push_regular(name, value, false, false, &self.cfg).map_err(map_err)
+        self.inner.push_regular(name, value, false, false, self.cfg).map_err(map_err)
     }
     #[inline]
     pub(crate) fn finish(&self) -> Result<H2OutboundMeta, H2Error> {
-        let s = self.inner.finish(&self.cfg).map_err(map_err)?;
+        let s = self.inner.finish(self.cfg).map_err(map_err)?;
         ensure!(self.max_list.is_none_or(|lim| s.total_list_size <= lim as usize), H2Error::HeaderListTooLarge);
         let total_list_size = s.total_list_size.min(u32::MAX as usize) as u32;
         match self.kind {

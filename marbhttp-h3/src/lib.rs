@@ -52,17 +52,7 @@ pub mod webtransport;
 pub(crate) fn default_hash_seed() -> u64 {
     marbhttp_header_secure::_swar::next_intmap_seed()
 }
-#[cold]
-#[inline(never)]
-pub(crate) fn alloc_boxed_cold<T>(f: impl FnOnce() -> T) -> alloc::boxed::Box<T> {
-    alloc::boxed::Box::new(f())
-}
-#[cold]
-#[inline(never)]
-pub(crate) fn alloc_boxed_slice_cold<T: Clone>(elem: T, len: usize) -> alloc::boxed::Box<[T]> {
-    alloc::vec![elem; len].into_boxed_slice()
-}
-pub(crate) use marbhttp_header_secure::binary_http::write_atomic;
+pub(crate) use marbhttp_header_secure::binary_http::{alloc_boxed_cold, alloc_boxed_slice_cold, write_atomic};
 
 macro_rules! define_u64_enum {
     ($(#[$meta:meta])* pub enum $ty:ident { $($var:ident = $code:literal $(=> $name:literal)?, $doc:literal;)* } $(extra: $(#[$em:meta])* $ev:ident($et:ty), $efp:pat => $efe:expr, $etp:pat => $ete:expr, $edp:pat => $ede:expr;)? $(reject $rej:pat => $err:expr;)?) => {

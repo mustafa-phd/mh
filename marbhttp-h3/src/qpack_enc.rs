@@ -567,9 +567,7 @@ fn validate_enc_sec_kv(headers: &[(&[u8], &[u8])], wire: &[u8], max_wire: usize)
 trait EncSecArenaExt<E: EncSlotExtra> {
     fn kv_matches(&self, slot: &EncSecSlot<E>, headers: &[(&[u8], &[u8])]) -> bool;
     fn wire_slice(&self, slot: &EncSecSlot<E>, framed: bool) -> &[u8];
-    fn pack_enc_slot(
-        &mut self, tags: &mut [u16], loc_sig: (usize, usize, Option<usize>, u64), headers: &[(&[u8], &[u8])], wire_info: (&[u8; 3], usize, &[u8]), meta_extra: (OutboundMeta, E), limits: (usize, usize, usize),
-    ) -> bool;
+    fn pack_enc_slot(&mut self, loc_sig: (usize, usize, Option<usize>, u64), headers: &[(&[u8], &[u8])], wire_info: (&[u8; 3], usize, &[u8]), meta_extra: (OutboundMeta, E), limits: (usize, usize, usize)) -> bool;
 }
 impl<E: EncSlotExtra, const SETS: usize, const SLOTS: usize> EncSecArenaExt<E> for Lru4SectionArena<EncSecSlot<E>, u32, SETS, SLOTS> {
     #[inline(always)]
@@ -589,19 +587,10 @@ impl<E: EncSlotExtra, const SETS: usize, const SLOTS: usize> EncSecArenaExt<E> f
     #[cold]
     #[inline(never)]
     fn pack_enc_slot(
-        &mut self, tags: &mut [u16], (set, victim, existing_ord, sig): (usize, usize, Option<usize>, u64), headers: &[(&[u8], &[u8])], (hdr, hs, wire): (&[u8; 3], usize, &[u8]), (out_meta, extra): (OutboundMeta, E),
+        &mut self, (set, victim, existing_ord, sig): (usize, usize, Option<usize>, u64), headers: &[(&[u8], &[u8])], (hdr, hs, wire): (&[u8; 3], usize, &[u8]), (out_meta, extra): (OutboundMeta, E),
         (need_bytes, max_pool, max_meta): (usize, usize, usize),
     ) -> bool {
-        let will_compact = self.buf.len().saturating_add(need_bytes) > max_pool || self.aux.len().saturating_add(headers.len()) > max_meta;
-        let ok = self.ensure_space(victim, need_bytes, headers.len(), max_pool, max_meta);
-        if will_compact {
-            for (i, s) in self.slots.iter().enumerate() {
-                if !s.is_live() {
-                    tags[i] = 0;
-                }
-            }
-        }
-        if !ok {
+        if !self.ensure_space(victim, need_bytes, headers.len(), max_pool, max_meta) {
             return false;
         }
         let (meta_off, kv_off) = (self.aux.len() as u16, self.buf.len() as u32);
@@ -621,7 +610,7 @@ impl<E: EncSlotExtra, const SETS: usize, const SLOTS: usize> EncSecArenaExt<E> f
         } else {
             self.promote_victim(set);
         }
-        tags[victim] = (sig as u16) | 1;
+        self.set_tag(victim, sig);
         true
     }
 }
@@ -629,13 +618,12 @@ impl<E: EncSlotExtra, const SETS: usize, const SLOTS: usize> EncSecArenaExt<E> f
 struct EncSecCache {
     last_slot: u8,
     arena: Lru4SectionArena<EncSecSlot, u32, ENC_SEC_SETS, ENC_SEC_SLOTS>,
-    tags: [u16; ENC_SEC_SLOTS],
 }
 impl EncSecCache {
     #[cold]
     #[inline(never)]
     fn empty() -> Self {
-        Self { last_slot: 0, tags: [0; ENC_SEC_SLOTS], arena: Lru4SectionArena::new() }
+        Self { last_slot: 0, arena: Lru4SectionArena::new() }
     }
     #[inline(never)]
     fn lookup_mru_raw(&self, headers: &[(&[u8], &[u8])], sens_mask: u32, use_huff: bool) -> Option<&[u8]> {
@@ -648,15 +636,13 @@ impl EncSecCache {
     }
     #[inline(always)]
     fn probe_set(&self, sig: u64, headers: &[(&[u8], &[u8])], sens_mask: u32, use_huff: bool, require_out_meta: bool) -> Option<(usize, usize, usize)> {
-        let (set, tag) = (Lru4SectionArena::<EncSecSlot, u32, ENC_SEC_SETS, ENC_SEC_SLOTS>::set_of(sig), (sig as u16) | 1);
-        let base = set * ENC_SEC_WAYS;
-        let wt = &self.tags[base..base + ENC_SEC_WAYS];
-        if wt[0] != tag && wt[1] != tag && wt[2] != tag && wt[3] != tag {
+        let (set, tag) = (Lru4SectionArena::<EncSecSlot, u32, ENC_SEC_SETS, ENC_SEC_SLOTS>::set_of(sig), Lru4SectionArena::<EncSecSlot, u32, ENC_SEC_SETS, ENC_SEC_SLOTS>::tag_of(sig));
+        if !self.arena.has_tag_in_set(set, tag) {
             return None;
         }
         for ord in 0..ENC_SEC_WAYS {
             let idx = self.arena.slot_idx(set, ord);
-            if self.tags[idx] != tag {
+            if self.arena.tags[idx] != tag {
                 continue;
             }
             let sec = &self.arena.slots[idx];
@@ -681,7 +667,7 @@ impl EncSecCache {
         };
         let set = Lru4SectionArena::<EncSecSlot, u32, ENC_SEC_SETS, ENC_SEC_SLOTS>::set_of(sig);
         let victim = self.arena.victim_idx(set);
-        if self.arena.pack_enc_slot(&mut self.tags, (set, victim, None, sig), headers, (&hdr, hs, wire), (out_meta, StaticEncExtra { sens_mask, use_huff }), (need_bytes, ENC_SEC_POOL_MAX, ENC_SEC_META_MAX)) {
+        if self.arena.pack_enc_slot((set, victim, None, sig), headers, (&hdr, hs, wire), (out_meta, StaticEncExtra { sens_mask, use_huff }), (need_bytes, ENC_SEC_POOL_MAX, ENC_SEC_META_MAX)) {
             self.last_slot = victim as u8;
         }
     }
@@ -962,7 +948,6 @@ struct DynSecCache {
     last_slot: u8,
     last_was_tpl: bool,
     tpl: Option<Box<TemplateSet<DynSecTemplate>>>,
-    tags: [u16; DYN_ENC_SEC_SLOTS],
 }
 #[derive(Clone, Debug)]
 struct EncodeLitCache {
@@ -1009,7 +994,7 @@ impl EncodeLitCache {
 impl DynSecCache {
     #[inline(always)]
     fn alloc_boxed() -> Box<Self> {
-        crate::alloc_boxed_cold(|| Self { arena: Lru4SectionArena::new(), tags: [0; DYN_ENC_SEC_SLOTS], drain_before: 0, last_slot: 0, last_was_tpl: false, tpl: None })
+        crate::alloc_boxed_cold(|| Self { arena: Lru4SectionArena::new(), drain_before: 0, last_slot: 0, last_was_tpl: false, tpl: None })
     }
     #[inline(never)]
     fn lookup_mru(&self, headers: &[(&[u8], &[u8])], sens_mask: u32, has_enc_stream: bool, framed: bool) -> Option<(usize, &[u8], u64, u8)> {
@@ -1023,15 +1008,13 @@ impl DynSecCache {
     }
     #[inline(always)]
     fn probe_set(&self, sig: u64, headers: &[(&[u8], &[u8])], (sens_mask, drain_before, max_abs, require_out_meta): (u32, u64, u64, bool)) -> Option<(usize, usize, usize)> {
-        let (set, tag) = (Lru4SectionArena::<DynSecEntry, u32, DYN_ENC_SEC_SETS, DYN_ENC_SEC_SLOTS>::set_of(sig), (sig as u16) | 1);
-        let base = set * DYN_ENC_SEC_WAYS;
-        let wt = &self.tags[base..base + DYN_ENC_SEC_WAYS];
-        if wt[0] != tag && wt[1] != tag && wt[2] != tag && wt[3] != tag {
+        let (set, tag) = (Lru4SectionArena::<DynSecEntry, u32, DYN_ENC_SEC_SETS, DYN_ENC_SEC_SLOTS>::set_of(sig), Lru4SectionArena::<DynSecEntry, u32, DYN_ENC_SEC_SETS, DYN_ENC_SEC_SLOTS>::tag_of(sig));
+        if !self.arena.has_tag_in_set(set, tag) {
             return None;
         }
         for ord in 0..DYN_ENC_SEC_WAYS {
             let idx = self.arena.slot_idx(set, ord);
-            if self.tags[idx] != tag {
+            if self.arena.tags[idx] != tag {
                 continue;
             }
             let ds = &self.arena.slots[idx];
@@ -1058,11 +1041,11 @@ impl DynSecCache {
         let Some((need_bytes, hdr, hs)) = validate_enc_sec_kv(headers, wire, DYN_ENC_WIRE_MAX) else {
             return;
         };
-        let (set, tag) = (Lru4SectionArena::<DynSecEntry, u32, DYN_ENC_SEC_SETS, DYN_ENC_SEC_SLOTS>::set_of(sig), (sig as u16) | 1);
+        let (set, tag) = (Lru4SectionArena::<DynSecEntry, u32, DYN_ENC_SEC_SETS, DYN_ENC_SEC_SLOTS>::set_of(sig), Lru4SectionArena::<DynSecEntry, u32, DYN_ENC_SEC_SETS, DYN_ENC_SEC_SLOTS>::tag_of(sig));
         let mut victim_ord = None;
         for ord in 0..DYN_ENC_SEC_WAYS {
             let idx = self.arena.slot_idx(set, ord);
-            if self.tags[idx] != tag {
+            if self.arena.tags[idx] != tag {
                 continue;
             }
             let e = &self.arena.slots[idx];
@@ -1085,7 +1068,6 @@ impl DynSecCache {
             delta as u16
         };
         if self.arena.pack_enc_slot(
-            &mut self.tags,
             (set, victim, existing_ord, sig),
             headers,
             (&hdr, hs, wire),
@@ -1556,7 +1538,7 @@ impl QpackEncoder {
             for e in ds.arena.slots.iter_mut() {
                 e.valid = false;
             }
-            ds.tags.fill(0);
+            ds.arena.tags.fill(0);
             ds.arena.buf.clear();
             ds.arena.aux.clear();
             if let Some(tset) = ds.tpl.as_deref_mut() {
@@ -1585,7 +1567,7 @@ impl QpackEncoder {
             for (i, e) in ds.arena.slots.iter_mut().enumerate() {
                 if e.valid && e.extra.min_abs() < new_dropped {
                     e.valid = false;
-                    ds.tags[i] = 0;
+                    ds.arena.tags[i] = 0;
                 }
             }
             if let Some(tset) = ds.tpl.as_deref_mut() {

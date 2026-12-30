@@ -809,30 +809,8 @@ fn scan_param_clean_swar(s: &[u8]) -> usize {
     i
 }
 #[inline]
-fn walk_param_chunks<'a, const STRICT_CTL: bool>(raw: &'a [u8], mut on_slice: impl FnMut(&'a [u8]) -> Result<(), ME>) -> Result<(), ME> {
-    let mut i = 0usize;
-    while i < raw.len() {
-        let adv = scan_param_clean_swar(&raw[i..]);
-        if adv > 0 {
-            on_slice(&raw[i..i + adv])?;
-            i += adv;
-            if i == raw.len() {
-                break;
-            }
-        }
-        if raw[i] == b'\\' {
-            let &c = raw.get(i + 1).ok_or(ME::InvalidContentDisposition)?;
-            bail_if!(if STRICT_CTL { is_strict_ctl(c) } else { is_ctl_byte(c) }, ME::InvalidContentDisposition);
-            on_slice(&raw[i + 1..i + 2])?;
-            i += 2;
-        } else if !STRICT_CTL && raw[i] == b'\t' {
-            on_slice(&raw[i..i + 1])?;
-            i += 1;
-        } else {
-            return Err(ME::InvalidContentDisposition);
-        }
-    }
-    Ok(())
+fn walk_param_chunks<'a, const STRICT_CTL: bool>(raw: &'a [u8], on_slice: impl FnMut(&'a [u8]) -> Result<(), ME>) -> Result<(), ME> {
+    marbhttp_header_secure::binary_http::walk_quoted_chunks::<true, ME>(raw, |c| if STRICT_CTL { is_strict_ctl(c) } else { is_ctl_byte(c) }, ME::InvalidContentDisposition, ME::InvalidContentDisposition, on_slice)
 }
 #[inline]
 fn walk_param_strict_chunks<'a>(raw: &'a [u8], on_slice: impl FnMut(&'a [u8]) -> Result<(), ME>) -> Result<(), ME> {

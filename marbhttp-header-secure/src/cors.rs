@@ -867,6 +867,17 @@ fn vary_lut_slice(mask: usize) -> &'static [u8] {
     &VARY_PACKED.0[off as usize..off as usize + len as usize]
 }
 #[cfg(feature = "alloc")]
+#[inline]
+fn vary_cors_bit(tok: &[u8]) -> u8 {
+    match tok.len() {
+        6 if crate::eq_ascii_ci_fast(tok, b"Origin") => 1 << 0,
+        29 if crate::eq_ascii_ci_fast(tok, b"Access-Control-Request-Method") => 1 << 1,
+        30 if crate::eq_ascii_ci_fast(tok, b"Access-Control-Request-Headers") => 1 << 2,
+        38 if crate::eq_ascii_ci_fast(tok, b"Access-Control-Request-Private-Network") => 1 << 3,
+        _ => 0,
+    }
+}
+#[cfg(feature = "alloc")]
 fn apply_vary_headers(headers: &mut crate::HeaderMap, vary_mask: usize) -> Result<(), crate::SecureError> {
     if vary_mask == 0 {
         return Ok(());
@@ -877,6 +888,8 @@ fn apply_vary_headers(headers: &mut crate::HeaderMap, vary_mask: usize) -> Resul
     let mut existing_has_star = false;
     let mut vary_count = 0usize;
     let mut single_is_exact_star = false;
+    let mut seen_cors_mask = 0u8;
+    let mut seen_bloom = 0u64;
     let mut merged = alloc::vec::Vec::new();
     let mut spans: alloc::vec::Vec<(usize, usize)> = alloc::vec::Vec::new();
     for raw in headers.get_all(KnownHeader::Vary) {
@@ -890,7 +903,12 @@ fn apply_vary_headers(headers: &mut crate::HeaderMap, vary_mask: usize) -> Resul
                 existing_has_star = true;
                 break;
             }
-            if !spans.iter().any(|&(s, e)| crate::eq_ascii_ci_fast(&merged[s..e], tok)) {
+            let h = crate::_swar::hash_bytes_wy::<true>(tok, 0x517c_c1b7_2722_0a95);
+            let bloom_bits = (1u64 << (h & 63)) | (1u64 << ((h >> 6) & 63));
+            let dup = (seen_bloom & bloom_bits) == bloom_bits && spans.iter().any(|&(s, e)| crate::eq_ascii_ci_fast(&merged[s..e], tok));
+            if !dup {
+                seen_bloom |= bloom_bits;
+                seen_cors_mask |= vary_cors_bit(tok);
                 if !merged.is_empty() {
                     merged.extend_from_slice(b", ");
                 }
@@ -909,16 +927,12 @@ fn apply_vary_headers(headers: &mut crate::HeaderMap, vary_mask: usize) -> Resul
         }
         return headers.insert_known_prevalidated_no_compact(KnownHeader::Vary, b"*", true);
     }
-    const CORS_VARY_TOKENS: [&[u8]; 4] = [b"Origin", b"Access-Control-Request-Method", b"Access-Control-Request-Headers", b"Access-Control-Request-Private-Network"];
-    for (bit, &tok) in CORS_VARY_TOKENS.iter().enumerate() {
-        if (vary_mask & (1 << bit)) != 0 && !spans.iter().any(|&(s, e)| crate::eq_ascii_ci_fast(&merged[s..e], tok)) {
-            if !merged.is_empty() {
-                merged.extend_from_slice(b", ");
-            }
-            let start = merged.len();
-            merged.extend_from_slice(tok);
-            spans.push((start, merged.len()));
+    let missing_cors = (vary_mask as u8) & !seen_cors_mask;
+    if missing_cors != 0 {
+        if !merged.is_empty() {
+            merged.extend_from_slice(b", ");
         }
+        merged.extend_from_slice(vary_lut_slice(missing_cors as usize));
     }
     if merged.is_empty() {
         return Ok(());

@@ -13,7 +13,7 @@ use marbhttp_header_secure::{
     _swar::hash_bytes_wy,
     binary_http::{
         copy_padded_32, copy_short_inline, copy_short_padded, eq_bytes_swar, is_forbidden_header_name, is_valid_strict_header_name, is_valid_strict_header_value, is_valid_strict_pchar, pack_prov, read_u64_ne,
-        FastReqAcc, FastReqCache, Lru4, Lru4ArenaSlot, Lru4SectionArena, StringCodecError, FIELD_BLOCK_INLINE_BUF, FIELD_BLOCK_INLINE_HDRS, FIELD_BLOCK_INLINE_PAD, PROV_NON_FORBIDDEN, PROV_VALID_NAME, PROV_VALID_PCHAR,
+        FastReqAcc, FastReqCache, Lru4ArenaSlot, Lru4SectionArena, StringCodecError, FIELD_BLOCK_INLINE_BUF, FIELD_BLOCK_INLINE_HDRS, FIELD_BLOCK_INLINE_PAD, PROV_NON_FORBIDDEN, PROV_VALID_NAME, PROV_VALID_PCHAR,
         PROV_VALID_VALUE,
     },
     host_valid,
@@ -369,7 +369,6 @@ struct DecCache {
     mru_wire: [u8; WIRE_INLINE_MAX],
     seed: u32,
     arena: Lru4SectionArena<BlockSlot, DecAuxEntry, DEC_CACHE_SETS, DEC_CACHE_SLOTS>,
-    tags: [u16; DEC_CACHE_SLOTS],
     tail4_idx: [u8; DEC_CACHE_SLOTS],
     pfx16_idx: [u8; DEC_CACHE_SLOTS],
     pfx8_idx: [u8; DEC_CACHE_SLOTS],
@@ -387,7 +386,6 @@ impl DecCache {
             mru_wire: [0; WIRE_INLINE_MAX],
             seed,
             arena: Lru4SectionArena::new(),
-            tags: [0; DEC_CACHE_SLOTS],
             tail4_idx: [0; DEC_CACHE_SLOTS],
             pfx16_idx: [0; DEC_CACHE_SLOTS],
             pfx8_idx: [0; DEC_CACHE_SLOTS],
@@ -448,18 +446,12 @@ impl DecCache {
 
     #[inline]
     fn clear_slots(&mut self, reset_meta: bool) {
-        for s in self.arena.slots.iter_mut() {
-            s.invalidate();
-        }
-        self.tags.fill(0);
+        self.arena.clear_all(reset_meta);
         self.tail4_idx.fill(0);
         self.pfx16_idx.fill(0);
         self.pfx8_idx.fill(0);
-        self.arena.buf.clear();
-        self.arena.aux.clear();
         self.mru = MruHdr::EMPTY;
         if reset_meta {
-            self.arena.orders = [Lru4::INIT; DEC_CACHE_SETS];
             (self.last_replace_gen, self.last_replace_key) = (u64::MAX, 0);
             self.recent_exact.fill(0);
             self.recent_shape.fill(0);
@@ -1126,13 +1118,11 @@ impl HpackDecoder {
             let seed = if self.hash_seed != 0 { self.hash_seed } else { (cache.seed as u64) | 1 };
             let wsig = wire_exact_sig(block, seed);
             let set = Lru4SectionArena::<BlockSlot, DecAuxEntry, DEC_CACHE_SETS, DEC_CACHE_SLOTS>::set_of(wsig);
-            let tag = (wsig as u16) | 1;
-            let base = set * CACHE_WAYS;
-            let wt = &cache.tags[base..base + CACHE_WAYS];
-            if wt[0] == tag || wt[1] == tag || wt[2] == tag || wt[3] == tag {
+            let tag = Lru4SectionArena::<BlockSlot, DecAuxEntry, DEC_CACHE_SETS, DEC_CACHE_SLOTS>::tag_of(wsig);
+            if cache.arena.has_tag_in_set(set, tag) {
                 for ord in 0..CACHE_WAYS {
                     let idx = cache.arena.slot_idx(set, ord);
-                    if cache.tags[idx] != tag {
+                    if cache.arena.tags[idx] != tag {
                         continue;
                     }
                     let slot = &cache.arena.slots[idx];
@@ -1313,15 +1303,7 @@ impl HpackDecoder {
         let wsig = wire_exact_sig(block, seed);
         let set = Lru4SectionArena::<BlockSlot, DecAuxEntry, DEC_CACHE_SETS, DEC_CACHE_SLOTS>::set_of(wsig);
         let victim = dc.arena.victim_idx(set);
-        let will_compact = dc.arena.buf.len().saturating_add(need) > DEC_POOL_MAX || dc.arena.aux.len().saturating_add(hpos) > DEC_AUX_MAX;
         let ok = dc.arena.ensure_space(victim, need, hpos, DEC_POOL_MAX, DEC_AUX_MAX);
-        if will_compact {
-            for (i, s) in dc.arena.slots.iter().enumerate() {
-                if !s.is_live() {
-                    dc.tags[i] = 0;
-                }
-            }
-        }
         if !ok {
             dc.mru = MruHdr::EMPTY;
             return 0;
@@ -1369,7 +1351,7 @@ impl HpackDecoder {
         s.buf_off = buf_off as u32;
         s.buf_len = need as u16;
         s.aux_off = aux_off as u16;
-        dc.tags[victim] = (wsig as u16) | 1;
+        dc.arena.set_tag(victim, wsig);
         dc.arena.promote_victim(set);
         dc.set_mru(victim);
         if ins_mask == 0 && meta_len >= hpos as u8 && hpos >= 2 {
@@ -1658,6 +1640,6 @@ impl HpackDecoder {
             *hash_seed = next_seed64();
         }
         let (dkey, seed) = (if reads_dyn { dyn_gen } else { 0 }, *hash_seed);
-        admit_or_init_sig(cache, last_dec_sig, wire_sig(sig_slice, dkey, seed), ssig_fn(dkey, seed), |c| crate::alloc_boxed_cold(c, || DecCache::new(seed)), |dc| (&mut dc.recent_exact, &mut dc.recent_shape))
+        admit_or_init_sig(cache, last_dec_sig, wire_sig(sig_slice, dkey, seed), ssig_fn(dkey, seed), |c| crate::get_or_alloc_boxed(c, || DecCache::new(seed)), |dc| (&mut dc.recent_exact, &mut dc.recent_shape))
     }
 }

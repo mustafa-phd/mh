@@ -1903,36 +1903,23 @@ impl Lru4ArenaSlot for DecSecSlot {
 #[derive(Clone, Debug)]
 struct DecSecCache {
     arena: Lru4SectionArena<DecSecSlot, SpanHeader, DEC_SEC_SETS, SEC_CACHE_SLOTS>,
-    tags: [u16; SEC_CACHE_SLOTS],
 }
 impl DecSecCache {
     #[inline(always)]
     fn alloc_boxed() -> Box<Self> {
-        crate::alloc_boxed_cold(|| Self { arena: Lru4SectionArena::new(), tags: [0; SEC_CACHE_SLOTS] })
+        crate::alloc_boxed_cold(|| Self { arena: Lru4SectionArena::new() })
     }
     #[inline(always)]
     fn probe(&mut self, wire_sig: u64, dyn_sig: u128, block: &[u8], max_size: usize) -> Option<usize> {
-        let (blen, set, tag) = (block.len(), Lru4SectionArena::<DecSecSlot, SpanHeader, DEC_SEC_SETS, SEC_CACHE_SLOTS>::set_of(wire_sig), (wire_sig as u16) | 1);
-        let base = set * DEC_SEC_WAYS;
-        let wt = &self.tags[base..base + DEC_SEC_WAYS];
-        if wt[0] != tag && wt[1] != tag && wt[2] != tag && wt[3] != tag {
-            return None;
-        }
-        for ord in 0..DEC_SEC_WAYS {
-            let idx = self.arena.slot_idx(set, ord);
-            if self.tags[idx] != tag {
-                continue;
-            }
-            let s = &self.arena.slots[idx];
+        let blen = block.len();
+        self.arena.probe_set_promote(wire_sig, |_, s, buf, _| {
             if s.wire_len != INVALID_WIRE_LEN && (s.wire_len as usize) == blen && s.sig == wire_sig && s.dyn_sig == dyn_sig && max_size >= (s.section_size as usize) {
                 let w0 = s.wire_off as usize;
-                if eq_bytes_fast(&self.arena.buf[w0..w0 + blen], block) {
-                    self.arena.promote(set, ord);
-                    return Some(idx);
-                }
+                eq_bytes_fast(&buf[w0..w0 + blen], block)
+            } else {
+                false
             }
-        }
-        None
+        })
     }
     #[cold]
     #[inline(never)]
@@ -1944,16 +1931,7 @@ impl DecSecCache {
         let need_bytes = block.len() + dec.len();
         let set = Lru4SectionArena::<DecSecSlot, SpanHeader, DEC_SEC_SETS, SEC_CACHE_SLOTS>::set_of(wire_sig);
         let victim = self.arena.victim_idx(set);
-        let will_compact = self.arena.buf.len().saturating_add(need_bytes) > DEC_SEC_POOL_MAX || self.arena.aux.len().saturating_add(hdrs.len()) > DEC_SEC_HDR_POOL_MAX;
-        let ok = self.arena.ensure_space(victim, need_bytes, hdrs.len(), DEC_SEC_POOL_MAX, DEC_SEC_HDR_POOL_MAX);
-        if will_compact {
-            for (i, s) in self.arena.slots.iter().enumerate() {
-                if !s.is_live() {
-                    self.tags[i] = 0;
-                }
-            }
-        }
-        if !ok {
+        if !self.arena.ensure_space(victim, need_bytes, hdrs.len(), DEC_SEC_POOL_MAX, DEC_SEC_HDR_POOL_MAX) {
             return;
         }
         let (section_size, req_valid, has_capsule, inline_ok, prov, prov_full, never_indexed_mask, req) = meta;
@@ -1983,7 +1961,7 @@ impl DecSecCache {
             ric,
         };
         self.arena.promote_victim(set);
-        self.tags[victim] = (wire_sig as u16) | 1;
+        self.arena.set_tag(victim, wire_sig);
     }
 }
 #[derive(Clone, Debug)]

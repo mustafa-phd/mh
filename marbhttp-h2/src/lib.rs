@@ -22,19 +22,7 @@ extern crate alloc;
 #[macro_use]
 extern crate marbhttp_header_secure;
 
-#[cold]
-#[inline(never)]
-pub(crate) fn alloc_boxed_cold<T>(slot: &mut Option<alloc::boxed::Box<T>>, init: impl FnOnce() -> T) -> &mut T {
-    slot.insert(alloc::boxed::Box::new(init()))
-}
-
-#[inline(always)]
-pub(crate) fn get_or_alloc_boxed<T>(slot: &mut Option<alloc::boxed::Box<T>>, init: impl FnOnce() -> T) -> &mut T {
-    match slot {
-        Some(v) => v,
-        None => alloc_boxed_cold(slot, init),
-    }
-}
+pub(crate) use marbhttp_header_secure::binary_http::get_or_alloc_boxed;
 
 macro_rules! wire_enum {
     ($(#[$ed:meta])* pub enum $name:ident ($repr:ty, $from:ident, $as:ident, $udoc:literal) { $($var:ident = $val:literal $(=> $disp:literal)?, $doc:literal;)* }) => {

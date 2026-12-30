@@ -637,7 +637,7 @@ impl H2Connection {
 
     #[inline(never)]
     fn validate_and_write_headers_slow<'a>(
-        &mut self, (stream_id, end_stream, kind_tag, prefix_len): (u32, bool, u8, usize), headers: OutboundHeaders<'a>, precond: OutboundPrecond, val: &mut H2OutboundValidator<'a>,
+        &mut self, (stream_id, end_stream, kind_tag, prefix_len): (u32, bool, u8, usize), headers: OutboundHeaders<'a>, precond: OutboundPrecond, val: &mut H2OutboundValidator<'a, '_>,
         wmeta: &mut [(u16, u16, u8); crate::hpack::ENC_SEC_HDR_MAX], out: &mut dyn ByteSink,
     ) -> Result<(H2OutboundMeta, Option<u64>, usize), H2Error> {
         let max_f = self.remote_max_frame_size;

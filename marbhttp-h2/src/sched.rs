@@ -6,29 +6,15 @@ use crate::{
     frame::StreamPriority,
 };
 use alloc::{boxed::Box, vec::Vec};
+pub(crate) use marbhttp_header_secure::binary_http::normalize_stream_seed;
 use marbhttp_header_secure::{
-    _swar::splitmix64_mix,
-    binary_http::{next_intmap_seed, BodyTracker, IntMap, IntrusiveKey, IntrusiveLink, IntrusiveList, PendingRecheckAction, RequestMethod, SlabPriorityScheduler, UrgencyBuckets},
+    binary_http::{next_intmap_seed, BodyTracker, IntrusiveKey, IntrusiveLink, IntrusiveList, PendingRecheckAction, RequestMethod, SeededDirectDir, SlabPriorityScheduler, UrgencyBuckets},
     impl_default,
 };
 
 pub(crate) const SLOT_NONE: u32 = u32::MAX;
 const INLINE_SLOTS: usize = 1;
 const FULL_INLINE_MASK: u16 = (1u16 << INLINE_SLOTS) - 1;
-const STREAM_SEED_FALLBACK: u64 = 0x9E37_79B9_7F4A_7C15;
-#[inline(always)]
-pub(crate) const fn normalize_stream_seed(seed: u64) -> u64 {
-    if seed == 0 {
-        STREAM_SEED_FALLBACK
-    } else {
-        seed | 1
-    }
-}
-#[inline(always)]
-const fn derive_dir_seed(hash_seed: u64) -> u32 {
-    let mixed = splitmix64_mix(normalize_stream_seed(hash_seed));
-    ((mixed ^ (mixed >> 32)) as u32) | 1
-}
 #[inline]
 pub(crate) fn next_seed32() -> u32 {
     next_intmap_seed() as u32
@@ -364,19 +350,15 @@ impl StreamEntry {
 #[derive(Clone, Debug)]
 struct StreamOverflow {
     entries: Vec<StreamEntry>,
-    dir: Vec<u32>,
-    index: Option<Box<IntMap<u32>>>,
+    dir: SeededDirectDir,
     active: IntrusiveList<u32>,
     active_links: Vec<IntrusiveLink<u32>>,
     head_idx: usize,
     free_head: u32,
-    dir_seed: u32,
-    dir_mask: u32,
     last_sid: u32,
     last_slot: u32,
     first_sid: u32,
     max_sid: u32,
-    dir_shift: u8,
     sorted: bool,
     contiguous: bool,
     fast_append: bool,
@@ -384,43 +366,30 @@ struct StreamOverflow {
 impl StreamOverflow {
     #[inline]
     fn new(hash_seed: u64) -> Self {
-        let dir_seed = derive_dir_seed(hash_seed);
         Self {
             entries: Vec::new(),
-            dir: Vec::new(),
-            index: None,
+            dir: SeededDirectDir::new(hash_seed),
             active: IntrusiveList::EMPTY,
             active_links: Vec::new(),
             head_idx: 0,
             free_head: SLOT_NONE,
-            dir_seed,
-            dir_mask: 0,
             last_sid: 0,
             last_slot: 0,
             first_sid: 0,
             max_sid: 0,
-            dir_shift: 26,
             sorted: true,
             contiguous: true,
             fast_append: true,
         }
     }
-    #[inline(always)]
-    fn dir_index(&self, sid: u32) -> usize {
-        ((((sid >> 1) ^ (sid >> 16)).wrapping_mul(self.dir_seed) >> self.dir_shift) & self.dir_mask) as usize
-    }
     #[inline]
     fn reset_retaining_capacity(&mut self) {
         self.entries.clear();
-        self.dir.clear();
-        self.index = None;
+        self.dir.dir.clear();
+        self.dir.index = None;
         (self.active, self.head_idx, self.free_head, self.last_sid, self.first_sid, self.max_sid, self.sorted, self.contiguous) = (IntrusiveList::EMPTY, 0, SLOT_NONE, 0, 0, 0, true, true);
         self.active_links.clear();
         self.fast_append = true;
-    }
-    #[inline]
-    fn new_index(seed: u64) -> Box<IntMap<u32>> {
-        Box::new(IntMap::with_seed(normalize_stream_seed(seed)))
     }
     #[inline(always)]
     fn link_active(&mut self, slot: u32) {
@@ -457,34 +426,14 @@ impl StreamOverflow {
     #[inline(never)]
     fn rebuild_dir(&mut self, next_len: usize, hash_seed: u64) {
         self.fast_append = false;
-        let cap = next_len.next_power_of_two().max(64);
-        self.dir_mask = (cap - 1) as u32;
-        self.dir_shift = (32 - cap.trailing_zeros()) as u8;
-        self.dir.clear();
-        self.dir.resize(cap, SLOT_NONE);
-        if let Some(ix) = self.index.as_deref_mut() {
-            ix.clear();
-        }
-        let mut any_collision = false;
-        for (i, e) in self.entries.iter().enumerate() {
-            if e.sid != 0 {
-                let (slot, di) = ((INLINE_SLOTS + i) as u32, self.dir_index(e.sid));
-                if self.dir[di] == SLOT_NONE {
-                    self.dir[di] = slot;
-                } else {
-                    self.index.get_or_insert_with(|| Self::new_index(hash_seed)).insert(e.sid as u64, slot);
-                    any_collision = true;
+        let entries = &self.entries;
+        self.dir.rebuild(next_len, hash_seed, |emit| {
+            for (i, e) in entries.iter().enumerate() {
+                if e.sid != 0 {
+                    emit(e.sid, (INLINE_SLOTS + i) as u32);
                 }
             }
-        }
-        if !any_collision {
-            self.index = None;
-        }
-    }
-    #[cold]
-    #[inline(never)]
-    fn insert_collision_cold(&mut self, sid: u32, slot: u32, hash_seed: u64) {
-        self.index.get_or_insert_with(|| Self::new_index(hash_seed)).insert(sid as u64, slot);
+        });
     }
     #[cold]
     #[inline(never)]
@@ -497,38 +446,13 @@ impl StreamOverflow {
         };
         self.entries.reserve_exact(next - self.entries.len());
     }
-    #[cold]
-    #[inline(never)]
-    fn remove_collision_cold(&mut self, old_sid: u32) {
-        if let Some(ix) = self.index.as_deref_mut() {
-            ix.remove(old_sid as u64);
-            if ix.is_empty() {
-                self.index = None;
-            }
-        }
-    }
     #[inline(always)]
     fn lookup_dir_or_index(&self, sid: u32) -> Option<u32> {
-        if !self.dir.is_empty() {
-            let s = self.dir[self.dir_index(sid)];
-            if s != SLOT_NONE {
-                if self.entries[(s as usize) - INLINE_SLOTS].sid == sid {
-                    return Some(s);
-                }
-            } else if self.index.is_none() {
-                return None;
-            }
-        }
-        self.index.as_deref().and_then(|ix| ix.get(sid as u64).copied())
+        self.dir.lookup(sid, |s| self.entries[(s as usize) - INLINE_SLOTS].sid)
     }
     #[inline(always)]
     fn record_dir(&mut self, sid: u32, slot: u32, hash_seed: u64) {
-        let di = self.dir_index(sid);
-        if self.dir[di] == SLOT_NONE {
-            self.dir[di] = slot;
-        } else {
-            self.insert_collision_cold(sid, slot, hash_seed);
-        }
+        self.dir.record(sid, slot, hash_seed);
     }
 }
 
@@ -655,7 +579,7 @@ impl StreamTable {
         if ov.last_sid == sid {
             return Some(ov.last_slot);
         }
-        if ov.dir.is_empty() && ov.sorted {
+        if !ov.dir.is_allocated() && ov.sorted {
             return Self::sorted_entry_idx(ov, sid).map(|i| (INLINE_SLOTS + i) as u32);
         }
         ov.lookup_dir_or_index(sid)
@@ -687,7 +611,7 @@ impl StreamTable {
     #[cold]
     #[inline(never)]
     fn get_mut_overflow_slow(ov: &mut StreamOverflow, count: u32, hash_seed: u64, sid: u32) -> Option<(u32, &mut StreamEntry)> {
-        if ov.dir.is_empty() {
+        if !ov.dir.is_allocated() {
             if ov.sorted {
                 let idx = Self::sorted_entry_idx(ov, sid)?;
                 let s = (INLINE_SLOTS + idx) as u32;
@@ -787,7 +711,8 @@ impl StreamTable {
             && ov.free_head == SLOT_NONE
             && ov.entries.len() < ov.entries.capacity()
             && ov.active_links.is_empty()
-            && ((ov.dir.is_empty() && ov.sorted && sid > ov.max_sid && (ov.contiguous || ov.entries.len() == ov.head_idx || sid == ov.max_sid + 2)) || (!ov.dir.is_empty() && ((self.count as usize) + 1) < ov.dir.len()))
+            && ((!ov.dir.is_allocated() && ov.sorted && sid > ov.max_sid && (ov.contiguous || ov.entries.len() == ov.head_idx || sid == ov.max_sid + 2))
+                || (ov.dir.is_allocated() && ((self.count as usize) + 1) < ov.dir.dir.len()))
         {
             if ov.entries.len() == ov.head_idx {
                 ov.first_sid = sid;
@@ -798,7 +723,7 @@ impl StreamTable {
             let slot = (INLINE_SLOTS + ov.entries.len()) as u32;
             ov.entries.push(entry);
             self.count += 1;
-            if !ov.dir.is_empty() {
+            if ov.dir.is_allocated() {
                 ov.record_dir(sid, slot, self.hash_seed);
             }
             if sid > ov.max_sid {
@@ -846,7 +771,7 @@ impl StreamTable {
             ov.entries.push(entry);
             s
         };
-        let has_tombstones = !ov.contiguous && ov.dir.is_empty() && (self.count as usize) + 1 < (ov.entries.len() - ov.head_idx) + (self.inline_mask.count_ones() as usize);
+        let has_tombstones = !ov.contiguous && !ov.dir.is_allocated() && (self.count as usize) + 1 < (ov.entries.len() - ov.head_idx) + (self.inline_mask.count_ones() as usize);
         if has_tombstones {
             ov.sorted = false;
             ov.fast_append = false;
@@ -858,10 +783,10 @@ impl StreamTable {
         }
         self.count += 1;
         (ov.last_sid, ov.last_slot) = (sid, slot);
-        if !has_tombstones && ov.dir.is_empty() && ov.sorted {
+        if !has_tombstones && !ov.dir.is_allocated() && ov.sorted {
             return slot;
         }
-        if (self.count as usize) >= ov.dir.len() {
+        if (self.count as usize) >= ov.dir.dir.len() {
             ov.rebuild_dir((self.count as usize) * 4, hash_seed);
             return slot;
         }
@@ -917,7 +842,7 @@ impl StreamTable {
             ov.last_sid = 0;
         }
         let idx = (slot as usize) - INLINE_SLOTS;
-        if ov.active_links.is_empty() && ov.dir.is_empty() {
+        if ov.active_links.is_empty() && !ov.dir.is_allocated() {
             if ov.contiguous {
                 ov.entries[idx].sid = 0;
                 if idx == ov.head_idx {
@@ -956,17 +881,11 @@ impl StreamTable {
         ov.unlink_active(slot);
         let old_sid = ov.entries[idx].sid;
         (ov.entries[idx].sid, ov.entries[idx].links[0].next, ov.free_head) = (0, ov.free_head, slot);
-        if ov.dir.is_empty() {
+        if !ov.dir.is_allocated() {
             ov.rebuild_dir((self.count as usize) * 4, hash_seed);
             return;
         }
-        let di = ov.dir_index(old_sid);
-        if ov.dir[di] == slot {
-            ov.dir[di] = SLOT_NONE;
-        }
-        if ov.index.is_some() {
-            ov.remove_collision_cold(old_sid);
-        }
+        ov.dir.remove(old_sid, slot);
     }
     #[inline(always)]
     pub(crate) fn reset_for_upgrade(&mut self, retain_cap: u32) {

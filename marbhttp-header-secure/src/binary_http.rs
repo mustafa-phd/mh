@@ -15,6 +15,8 @@ pub use crate::codec::*;
 pub use crate::huffman;
 pub use crate::priority::ExtensiblePriority;
 pub use crate::sink::{as_dyn_sink, write_atomic, DynSinkRef};
+#[doc(hidden)]
+pub use crate::{unescape_quoted_to_sink, walk_quoted_chunks};
 
 use crate::{
     _swar, bad_val_fast, bail_if, chunk16, doc_enum, doc_struct, eq_ascii_ci_fast, eq_ascii_lower_const, host_valid, http1_status_prefix, impl_error_display, is_all_vchar_sp, is_connect_2xx, is_ctl_byte,
@@ -1185,6 +1187,7 @@ pub struct OutboundHeaderValidator<'a> {
     has_host: bool,
     has_priority: bool,
     has_capsule_protocol: bool,
+    allow_ext_connect_override: Option<bool>,
 }
 impl<'a> OutboundHeaderValidator<'a> {
     #[doc = "Creates a new streaming outbound validator for `mode`."]
@@ -1208,7 +1211,14 @@ impl<'a> OutboundHeaderValidator<'a> {
             has_host: false,
             has_priority: false,
             has_capsule_protocol: false,
+            allow_ext_connect_override: None,
         }
+    }
+    #[doc = "Overrides `cfg.allow_extended_connect` for this validator without copying [`SecureConfig`]."]
+    #[inline(always)]
+    pub const fn with_allow_extended_connect(mut self, allow: bool) -> Self {
+        self.allow_ext_connect_override = Some(allow);
+        self
     }
     crate::pub_getters! {
         #[inline(always)] const header_count(&self) -> usize => self.header_count, "Returns the number of headers validated so far.";
@@ -1293,7 +1303,7 @@ impl<'a> OutboundHeaderValidator<'a> {
                         bail_if!(value.len() > cfg.max_value, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
                         (self.path, self.path_len) = (Some(value), value.len());
                     }
-                    b":protocol" if cfg.allow_extended_connect && self.protocol.is_none() => {
+                    b":protocol" if self.allow_ext_connect_override.unwrap_or(cfg.allow_extended_connect) && self.protocol.is_none() => {
                         validate_pseudo_protocol(value, cfg)?;
                         self.protocol = Some(value);
                     }

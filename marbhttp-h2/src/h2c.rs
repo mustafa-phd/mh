@@ -93,9 +93,7 @@ pub fn detect_cleartext_protocol(buf: &[u8]) -> CleartextProtocol {
 
 #[inline(always)]
 fn b64url_decoded_len(n: usize) -> Result<usize, H2Error> {
-    let r = n & 3;
-    ensure!(r != 1, H2Error::InvalidH2cUpgrade);
-    Ok((n / 4) * 3 + r.saturating_sub(1))
+    base64::url_nopad_decoded_len(n).ok_or(H2Error::InvalidH2cUpgrade)
 }
 #[doc = "Decodes unpadded base64url bytes (RFC 4648 §5) into any [`ByteSink`], returning the number of bytes written and rolling back `out` on error."]
 #[inline(always)]
@@ -104,36 +102,12 @@ pub fn decode_base64url_no_pad_into<S: ByteSink + ?Sized>(input: &[u8], out: &mu
 }
 #[inline(never)]
 fn decode_base64url_no_pad_into_dyn(input: &[u8], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
-    let (dl, start) = (b64url_decoded_len(input.len())?, out.len());
-    if let Some(dst) = out.try_claim_slice(dl) {
-        return base64::decode_url_nopad_into(input, dst).ok_or(H2Error::InvalidH2cUpgrade).inspect_err(|_| out.truncate(start));
-    }
-    let mut rem = input;
-    let mut tmp = [0u8; 48];
-    while !rem.is_empty() {
-        let take = if rem.len() > 64 { 64 } else { rem.len() };
-        let Some(n) = base64::decode_url_nopad_into(&rem[..take], &mut tmp) else {
-            out.truncate(start);
-            return Err(H2Error::InvalidH2cUpgrade);
-        };
-        out.try_extend_from_slice(&tmp[..n]).inspect_err(|_| out.truncate(start))?;
-        rem = &rem[take..];
-    }
-    Ok(dl)
+    base64::decode_url_nopad_into_sink(input, out, H2Error::InvalidH2cUpgrade)
 }
 #[doc = "Decodes unpadded base64url bytes (RFC 4648 §5) into any [`ByteSink`], returning the number of bytes written and rolling back `out` on error."]
 #[inline(always)]
 pub fn decode_base64url_no_pad<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Result<usize, H2Error> {
     decode_base64url_no_pad_into_dyn(input, &mut as_dyn_sink(out))
-}
-#[inline(always)]
-const fn b64url_encoded_len(n: usize) -> usize {
-    (n / 3) * 4
-        + match n % 3 {
-            0 => 0,
-            1 => 2,
-            _ => 3,
-        }
 }
 #[doc = "Encodes `input` as unpadded base64url bytes (RFC 4648 §5) into any [`ByteSink`], returning the number of bytes written and rolling back `out` on error."]
 #[inline(always)]
@@ -142,20 +116,7 @@ pub fn encode_base64url_no_pad_into<S: ByteSink + ?Sized>(input: &[u8], out: &mu
 }
 #[inline(never)]
 fn encode_base64url_no_pad_into_dyn(input: &[u8], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
-    let (el, start) = (b64url_encoded_len(input.len()), out.len());
-    if let Some(dst) = out.try_claim_slice(el) {
-        let _ = base64::encode_url_nopad_into(input, dst);
-        return Ok(el);
-    }
-    let mut rem = input;
-    let mut tmp = [0u8; 64];
-    while !rem.is_empty() {
-        let take = if rem.len() > 48 { 48 } else { rem.len() };
-        let n = base64::encode_url_nopad_into(&rem[..take], &mut tmp).unwrap_or(0);
-        out.try_extend_from_slice(&tmp[..n]).inspect_err(|_| out.truncate(start))?;
-        rem = &rem[take..];
-    }
-    Ok(el)
+    base64::encode_url_nopad_into_sink(input, out).map_err(H2Error::from)
 }
 #[doc = "Encodes `input` as unpadded base64url bytes (RFC 4648 §5) into `out`, returning the number of bytes written (use [`encode_base64url_no_pad_into`] for fallible [`ByteSink`] encoding)."]
 #[inline]

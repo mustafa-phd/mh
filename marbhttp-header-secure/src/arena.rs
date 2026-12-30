@@ -2124,12 +2124,182 @@ fn compact_vec_in_place<T: Copy>(buf: &mut Vec<T>, spans: &mut [ArenaSpan]) {
     buf.truncate(write_pos);
 }
 
+/// Allocates `f()` on the heap in a cold out-of-line function to keep hot callers' stack frames small.
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+pub fn alloc_boxed_cold<T>(f: impl FnOnce() -> T) -> Box<T> {
+    Box::new(f())
+}
+
+/// Returns a mutable reference to `*slot`, allocating `init()` on the heap in a cold helper if `None`.
+#[doc(hidden)]
+#[inline(always)]
+pub fn get_or_alloc_boxed<T>(slot: &mut Option<Box<T>>, init: impl FnOnce() -> T) -> &mut T {
+    match slot {
+        Some(v) => v,
+        None => slot.insert(alloc_boxed_cold(init)),
+    }
+}
+
+/// Allocates a boxed slice of `len` clones of `elem` in a cold out-of-line helper.
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+pub fn alloc_boxed_slice_cold<T: Clone>(elem: T, len: usize) -> Box<[T]> {
+    alloc::vec![elem; len].into_boxed_slice()
+}
+
+/// Normalizes a stream-table hash seed so it is always non-zero.
+#[doc(hidden)]
+#[inline(always)]
+pub const fn normalize_stream_seed(seed: u64) -> u64 {
+    if seed == 0 {
+        0x9e37_79b9_7f4a_7c15
+    } else {
+        seed
+    }
+}
+
+/// Derives an odd multiplicative hash factor from a stream-table seed.
+#[doc(hidden)]
+#[inline(always)]
+pub const fn slot_mul_from_seed(seed: u64) -> u64 {
+    (seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xbf58_476d_1ce4_e5b9) | 1
+}
+
+/// Shared direct-mapped directory + collision `IntMap<u32>` for seeded H2/H3 stream tables.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct SeededDirectDir {
+    /// Direct-mapped slot directory (`u32::MAX` = empty).
+    pub dir: Vec<u32>,
+    /// Power-of-2 mask (`dir.len() - 1`).
+    pub dir_mask: u32,
+    /// Right-shift for Fibonacci-style multiplicative hashing.
+    pub dir_shift: u8,
+    /// Odd multiplicative hash factor derived from seed.
+    pub dir_mul: u32,
+    /// Overflow collision map allocated only on direct-directory collision.
+    pub index: Option<Box<IntMap<u32>>>,
+}
+
+impl SeededDirectDir {
+    /// Creates an empty directory seeded with `seed`.
+    #[inline]
+    pub const fn new(seed: u64) -> Self {
+        let dir_mul = ((seed ^ (seed >> 32)) as u32).wrapping_mul(0x9e37_79b1) | 1;
+        Self { dir: Vec::new(), dir_mask: 0, dir_shift: 0, dir_mul, index: None }
+    }
+    /// Computes the direct-mapped bucket index for `sid`.
+    #[inline(always)]
+    pub const fn dir_index(&self, sid: u32) -> usize {
+        ((sid.wrapping_mul(self.dir_mul) >> self.dir_shift) & self.dir_mask) as usize
+    }
+    /// Returns `true` if the direct directory has been allocated.
+    #[inline(always)]
+    pub fn is_allocated(&self) -> bool {
+        !self.dir.is_empty()
+    }
+    #[cold]
+    #[inline(never)]
+    fn insert_collision_cold(&mut self, sid: u32, slot: u32, hash_seed: u64) {
+        self.index.get_or_insert_with(|| alloc_boxed_cold(|| IntMap::with_seed(normalize_stream_seed(hash_seed)))).insert(sid as u64, slot);
+    }
+    /// Removes a colliding `sid` from the overflow index, dropping the map when empty.
+    #[cold]
+    #[inline(never)]
+    pub fn remove_collision_cold(&mut self, old_sid: u32) {
+        if let Some(ix) = self.index.as_deref_mut() {
+            ix.remove(old_sid as u64);
+            if ix.is_empty() {
+                self.index = None;
+            }
+        }
+    }
+    /// Records `(sid -> slot)` into the direct directory or overflow collision map.
+    #[inline(always)]
+    pub fn record(&mut self, sid: u32, slot: u32, hash_seed: u64) {
+        let di = self.dir_index(sid);
+        if self.dir[di] == u32::MAX {
+            self.dir[di] = slot;
+        } else {
+            self.insert_collision_cold(sid, slot, hash_seed);
+        }
+    }
+    /// Looks up `sid` in the direct directory or overflow collision map, validating direct hits via `slot_sid`.
+    #[inline(always)]
+    pub fn lookup(&self, sid: u32, slot_sid: impl FnOnce(u32) -> u32) -> Option<u32> {
+        if !self.dir.is_empty() {
+            let s = self.dir[self.dir_index(sid)];
+            if s != u32::MAX {
+                if slot_sid(s) == sid {
+                    return Some(s);
+                }
+            } else if self.index.is_none() {
+                return None;
+            }
+        }
+        self.index.as_deref().and_then(|ix| ix.get(sid as u64).copied())
+    }
+    /// Removes `(sid -> slot)` from the direct directory or overflow collision map.
+    #[inline(always)]
+    pub fn remove(&mut self, sid: u32, slot: u32) {
+        if !self.dir.is_empty() {
+            let di = self.dir_index(sid);
+            if self.dir[di] == slot {
+                self.dir[di] = u32::MAX;
+                return;
+            }
+        }
+        if self.index.is_some() {
+            self.remove_collision_cold(sid);
+        }
+    }
+    /// Rebuilds the direct directory to hold `next_len` entries using `for_each_live` yielding `(sid, slot)`.
+    #[cold]
+    #[inline(never)]
+    pub fn rebuild(&mut self, next_len: usize, hash_seed: u64, mut for_each_live: impl FnMut(&mut dyn FnMut(u32, u32))) {
+        let cap = next_len.next_power_of_two().max(64);
+        self.dir_mask = (cap - 1) as u32;
+        self.dir_shift = (32 - cap.trailing_zeros()) as u8;
+        self.dir.clear();
+        self.dir.resize(cap, u32::MAX);
+        if let Some(ix) = self.index.as_deref_mut() {
+            ix.clear();
+        }
+        let mut any_collision = false;
+        for_each_live(&mut |sid, slot| {
+            let di = self.dir_index(sid);
+            if self.dir[di] == u32::MAX {
+                self.dir[di] = slot;
+            } else {
+                self.index.get_or_insert_with(|| alloc_boxed_cold(|| IntMap::with_seed(normalize_stream_seed(hash_seed)))).insert(sid as u64, slot);
+                any_collision = true;
+            }
+        });
+        if !any_collision {
+            self.index = None;
+        }
+    }
+    /// Clears all directory entries and releases the collision map.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.dir.clear();
+        self.dir_mask = 0;
+        self.dir_shift = 0;
+        self.index = None;
+    }
+}
+
 /// 4-way set-associative section cache backed by compacting byte and auxiliary arenas.
 #[doc(hidden)]
 #[derive(Clone, Debug)]
 pub struct Lru4SectionArena<S: Lru4ArenaSlot, A: Copy, const SETS: usize, const SLOTS: usize> {
     /// Per-set 4-way LRU orderings.
     pub orders: [Lru4; SETS],
+    /// Per-slot 16-bit signature tags (`0` = empty/invalid, `(sig as u16) | 1` = live).
+    pub tags: [u16; SLOTS],
     /// Heap-allocated slot table of length `SLOTS`.
     pub slots: Box<[S; SLOTS]>,
     /// Auxiliary metadata pool.
@@ -2153,34 +2323,91 @@ impl<S: Lru4ArenaSlot, A: Copy, const SETS: usize, const SLOTS: usize> Lru4Secti
             Box::new([S::EMPTY; SLOTS])
         }
         let slots = alloc::vec![S::EMPTY; SLOTS].into_boxed_slice().try_into().unwrap_or_else(|_| fallback());
-        Self { orders: [Lru4::INIT; SETS], slots, aux: Vec::new(), buf: Vec::new() }
+        Self { orders: [Lru4::INIT; SETS], tags: [0; SLOTS], slots, aux: Vec::new(), buf: Vec::new() }
     }
     /// Computes the set index from a 64-bit signature.
     #[inline(always)]
     pub const fn set_of(sig: u64) -> usize {
         ((sig >> 4) as usize) & (SETS - 1)
     }
+    /// Computes the non-zero 16-bit tag from a 64-bit signature.
+    #[inline(always)]
+    pub const fn tag_of(sig: u64) -> u16 {
+        (sig as u16) | 1
+    }
+    /// Returns `true` if any of the 4 ways in `set` holds `tag`.
+    #[inline(always)]
+    pub fn has_tag_in_set(&self, set: usize, tag: u16) -> bool {
+        let base = (set & (SETS - 1)) * 4;
+        let wt = &self.tags[base..base + 4];
+        wt[0] == tag || wt[1] == tag || wt[2] == tag || wt[3] == tag
+    }
     /// Returns the flat slot index for `(set, ord)`.
     #[inline(always)]
     pub fn slot_idx(&self, set: usize, ord: usize) -> usize {
+        let set = set & (SETS - 1);
         set * 4 + self.orders[set].slot(ord)
     }
     /// Returns the victim slot index for `set`.
     #[inline(always)]
     pub fn victim_idx(&self, set: usize) -> usize {
+        let set = set & (SETS - 1);
         set * 4 + self.orders[set].victim()
     }
     /// Promotes `ord` in `set` to MRU.
     #[inline(always)]
     pub fn promote(&mut self, set: usize, ord: usize) {
-        self.orders[set].promote(ord);
+        self.orders[set & (SETS - 1)].promote(ord);
     }
     /// Promotes the victim way in `set` to MRU.
     #[inline(always)]
     pub fn promote_victim(&mut self, set: usize) {
-        self.orders[set].promote_victim();
+        self.orders[set & (SETS - 1)].promote_victim();
     }
-    /// Compacts `buf` and `aux` in place, excluding `victim`.
+    /// Records the signature tag for slot `idx`.
+    #[inline(always)]
+    pub fn set_tag(&mut self, idx: usize, sig: u64) {
+        self.tags[idx & (SLOTS - 1)] = Self::tag_of(sig);
+    }
+    /// Probes the 4-way set for `sig` in MRU order, returning `(set, ord, idx)` on the first matching slot.
+    #[inline(always)]
+    pub fn probe_set(&self, sig: u64, mut matches: impl FnMut(usize, &S, &[u8], &[A]) -> bool) -> Option<(usize, usize, usize)> {
+        let (set, tag) = (Self::set_of(sig), Self::tag_of(sig));
+        if !self.has_tag_in_set(set, tag) {
+            return None;
+        }
+        for ord in 0..4 {
+            let idx = self.slot_idx(set, ord) & (SLOTS - 1);
+            if self.tags[idx] != tag {
+                continue;
+            }
+            if matches(idx, &self.slots[idx], &self.buf, &self.aux) {
+                return Some((set, ord, idx));
+            }
+        }
+        None
+    }
+    /// Probes the 4-way set for `sig`, promoting the matching way to MRU and returning its flat slot index.
+    #[inline(always)]
+    pub fn probe_set_promote(&mut self, sig: u64, matches: impl FnMut(usize, &S, &[u8], &[A]) -> bool) -> Option<usize> {
+        let (set, ord, idx) = self.probe_set(sig, matches)?;
+        self.promote(set, ord);
+        Some(idx)
+    }
+    /// Invalidates all slots, zeroes all tags, clears `buf`/`aux`, and optionally resets LRU orders.
+    #[inline]
+    pub fn clear_all(&mut self, reset_orders: bool) {
+        for s in self.slots.iter_mut() {
+            s.invalidate();
+        }
+        self.tags.fill(0);
+        self.buf.clear();
+        self.aux.clear();
+        if reset_orders {
+            self.orders = [Lru4::INIT; SETS];
+        }
+    }
+    /// Compacts `buf` and `aux` in place, excluding `victim` and clearing tags of dead slots.
     #[cold]
     #[inline(never)]
     pub fn compact_excluding(&mut self, victim: usize) {
@@ -2190,6 +2417,7 @@ impl<S: Lru4ArenaSlot, A: Copy, const SETS: usize, const SLOTS: usize> Lru4Secti
         for (idx, s) in self.slots.iter_mut().enumerate() {
             if idx == victim || !s.is_live() {
                 s.invalidate();
+                self.tags[idx] = 0;
                 continue;
             }
             let (bo, bl) = s.buf_span();

@@ -954,16 +954,9 @@ fn drain_vec_out(out_buf: &mut alloc::vec::Vec<u8>, out_pos: &mut usize, output:
 }
 
 #[cfg(feature = "alloc")]
-#[cold]
-#[inline(never)]
-fn alloc_boxed<T>(init: fn() -> T) -> alloc::boxed::Box<T> {
-    alloc::boxed::Box::new(init())
-}
-
-#[cfg(feature = "alloc")]
 #[inline(always)]
-fn ensure_boxed<T>(slot: &mut Option<alloc::boxed::Box<T>>, init: fn() -> T) -> &mut T {
-    slot.get_or_insert_with(|| alloc_boxed(init))
+fn ensure_boxed<T>(slot: &mut Option<alloc::boxed::Box<T>>, init: impl FnOnce() -> T) -> &mut T {
+    marbhttp_header_secure::binary_http::get_or_alloc_boxed(slot, init)
 }
 
 #[cfg(feature = "alloc")]
@@ -1797,14 +1790,8 @@ mod inflate {
             }
         }
 
-        #[cold]
-        #[inline(never)]
-        fn alloc_dyn_tables() -> Box<DynTables> {
-            Box::new(DynTables::new())
-        }
-
         fn ensure_dyn_tables(&mut self) -> &mut DynTables {
-            self.dyn_tables.get_or_insert_with(Self::alloc_dyn_tables)
+            super::ensure_boxed(&mut self.dyn_tables, DynTables::new)
         }
 
         #[inline(always)]
@@ -2336,7 +2323,7 @@ mod inflate {
                 self.ensure_dyn_tables().cl_lens = [0; 19];
                 self.state = InfState::DynCodeLens;
             }
-            let dt = self.dyn_tables.get_or_insert_with(Self::alloc_dyn_tables);
+            let dt = super::ensure_boxed(&mut self.dyn_tables, DynTables::new);
             if matches!(self.state, InfState::DynCodeLens) {
                 let hclen = usize::from(self.hclen);
                 let mut cl_idx = usize::from(self.cl_idx);
@@ -4270,7 +4257,7 @@ mod deflate {
             let init = self.win.is_empty();
             if init {
                 self.win = vec![0u8; WIN_BUF_LEN];
-                self.freqs = Some(Box::new(BlockFreqsBuf::new()));
+                let _ = super::ensure_boxed(&mut self.freqs, BlockFreqsBuf::new);
                 self.out_buf.reserve(est_out.clamp(256, 8192));
             }
             if self.tokens.len() < TOK_CAP {
@@ -4478,7 +4465,7 @@ mod deflate {
         }
 
         fn flush_block(&mut self, is_final: bool) {
-            let freqs = self.freqs.get_or_insert_with(|| Box::new(BlockFreqsBuf::new()));
+            let freqs = super::ensure_boxed(&mut self.freqs, BlockFreqsBuf::new);
             freqs.lit[256] = 1;
             let tokens = &self.tokens[..self.tok_len];
             let raw = &self.win[self.block_raw_start..self.pos];
@@ -4527,7 +4514,7 @@ mod deflate {
             let head = &mut self.head[..hash_size];
             let prev = &mut self.prev[..prev_len];
             let tokens = &mut self.tokens[..tok_cap];
-            let freqs = self.freqs.get_or_insert_with(|| Box::new(BlockFreqsBuf::new()));
+            let freqs = super::ensure_boxed(&mut self.freqs, BlockFreqsBuf::new);
             let (mut pos, mut misses) = (0usize, 0usize);
 
             while pos < end {
@@ -4582,7 +4569,7 @@ mod deflate {
                     }
                 }
 
-                let freqs = self.freqs.get_or_insert_with(|| Box::new(BlockFreqsBuf::new()));
+                let freqs = super::ensure_boxed(&mut self.freqs, BlockFreqsBuf::new);
                 let head = &mut self.head[..HASH_SIZE];
                 let prev = if self.level == CompressionLevel::Fast { &mut [][..] } else { &mut self.prev[..WIN_SIZE] };
                 let tokens = &mut self.tokens[..TOK_CAP];
