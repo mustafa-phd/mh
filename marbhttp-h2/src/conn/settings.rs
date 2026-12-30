@@ -432,9 +432,21 @@ impl H2Connection {
             }
         }
         if seen_iws && final_delta != 0 && !self.streams.is_empty() {
-            self.queues.apply_send_window_delta(&mut self.streams, final_delta);
-            if final_delta > 0 {
+            let (mut unblocked, mut unblocked_n, mut overflow) = ([0u32; 64], 0usize, false);
+            self.queues.apply_send_window_delta(&mut self.streams, final_delta, |sid| {
+                if unblocked_n < unblocked.len() {
+                    unblocked[unblocked_n] = sid;
+                    unblocked_n += 1;
+                } else {
+                    overflow = true;
+                }
+            });
+            if overflow {
                 self.record_window_unblocked(0);
+            } else {
+                for &sid in &unblocked[..unblocked_n] {
+                    self.record_window_unblocked(sid);
+                }
             }
         }
         Ok(())

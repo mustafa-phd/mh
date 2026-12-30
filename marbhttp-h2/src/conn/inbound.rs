@@ -211,8 +211,12 @@ impl H2Connection {
             }
             PendingReply::RstStreamAndConnWindowUpdate(stream_id, error_code) => self.emit_rst_and_conn_window_update(stream_id, error_code, out),
             PendingReply::GoAway(last_stream_id, error_code, debug_data) if queued => {
-                if self.local_goaway_last_stream_id != GOAWAY_NONE && last_stream_id >= self.local_goaway_last_stream_id {
-                    return Ok(0);
+                if self.local_goaway_last_stream_id != GOAWAY_NONE {
+                    let prev = self.local_goaway_last_stream_id - 1;
+                    let is_fatal = error_code != ErrorCode::NoError;
+                    if last_stream_id > prev || (last_stream_id == prev && (!is_fatal || self.cold.as_deref().is_some_and(|c| c.local_goaway_fatal))) {
+                        return Ok(0);
+                    }
                 }
                 self.send_goaway_dyn(last_stream_id, error_code, debug_data, out)
             }
@@ -223,20 +227,38 @@ impl H2Connection {
 
     #[inline]
     fn effective_local_goaway_last_stream_id(&self) -> Option<u32> {
-        let emitted = self.local_goaway_last_stream_id();
-        let queued = self.cold.as_deref().and_then(|c| (c.queued_goaway_last_stream_id != GOAWAY_NONE).then(|| c.queued_goaway_last_stream_id - 1));
-        match (emitted, queued) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        let ga = self.effective_local_goaway_encoded();
+        (ga != GOAWAY_NONE).then(|| ga - 1)
     }
 
     #[cold]
     #[inline(never)]
     fn enqueue_pending_reply(&mut self, reply: PendingReply) -> Result<(), H2Error> {
-        if let PendingReply::GoAway(last_stream_id, _, _) = reply
-            && self.effective_local_goaway_last_stream_id().is_some_and(|prev| last_stream_id >= prev)
-        {
+        if let PendingReply::GoAway(last_stream_id, error_code, _) = reply {
+            let is_fatal = error_code != ErrorCode::NoError;
+            if let Some(prev) = self.effective_local_goaway_last_stream_id()
+                && (last_stream_id > prev || (last_stream_id == prev && (!is_fatal || self.has_fatal_local_goaway())))
+            {
+                return Ok(());
+            }
+            let max_cap = self.config.max_outbound_control_frames;
+            let c = self.cold_mut();
+            if is_fatal {
+                ensure!(max_cap > 0, H2Error::OutboundControlFrameLimitExceeded);
+                c.pending_replies.retain(|r| !matches!(r, PendingReply::GoAway(..)));
+                if c.pending_replies.len() >= max_cap
+                    && let Some(PendingReply::ConnWindowUpdate) = c.pending_replies.pop_back()
+                {
+                    c.pending_conn_window_update = false;
+                }
+                c.queued_goaway_last_stream_id = if c.queued_goaway_last_stream_id == GOAWAY_NONE { last_stream_id + 1 } else { c.queued_goaway_last_stream_id.min(last_stream_id + 1) };
+                c.queued_goaway_fatal = true;
+                c.pending_replies.push_front(reply);
+                return Ok(());
+            }
+            ensure!(c.pending_replies.len() < max_cap, H2Error::OutboundControlFrameLimitExceeded);
+            c.queued_goaway_last_stream_id = if c.queued_goaway_last_stream_id == GOAWAY_NONE { last_stream_id + 1 } else { c.queued_goaway_last_stream_id.min(last_stream_id + 1) };
+            c.pending_replies.push_back(reply);
             return Ok(());
         }
         let max_cap = self.config.max_outbound_control_frames;
@@ -247,9 +269,6 @@ impl H2Connection {
         ensure!(c.pending_replies.len() < max_cap, H2Error::OutboundControlFrameLimitExceeded);
         if matches!(reply, PendingReply::ConnWindowUpdate) {
             c.pending_conn_window_update = true;
-        }
-        if let PendingReply::GoAway(last_stream_id, _, _) = reply {
-            c.queued_goaway_last_stream_id = last_stream_id + 1;
         }
         c.pending_replies.push_back(reply);
         if let PendingReply::RstStream(stream_id, _) | PendingReply::RstStreamAndConnWindowUpdate(stream_id, _) = reply {
@@ -272,6 +291,7 @@ impl H2Connection {
                             c.pending_conn_window_update = false;
                         } else if matches!(reply, PendingReply::GoAway(..)) && !c.pending_replies.iter().any(|r| matches!(r, PendingReply::GoAway(..))) {
                             c.queued_goaway_last_stream_id = GOAWAY_NONE;
+                            c.queued_goaway_fatal = false;
                         }
                     }
                 }
@@ -346,7 +366,7 @@ impl H2Connection {
             return 0;
         }
         match *event {
-            H2Event::Data { data, .. } if !data.is_empty() && !self.timers().is_some_and(|t| t.bdp.is_in_flight()) && sink_has_capacity(out, 17) => {
+            H2Event::Data { data, .. } if !data.is_empty() && !self.timers().is_some_and(|t| t.bdp.is_in_flight() || t.last_now_us.is_some_and(|now| now < t.bdp.next_probe_us)) && sink_has_capacity(out, 17) => {
                 let (now, seq) = {
                     let t = self.timers_mut();
                     t.bdp_ping_seq = t.bdp_ping_seq.wrapping_add(1);
@@ -360,10 +380,10 @@ impl H2Connection {
                     Ok(_) => out.len().saturating_sub(before),
                     Err(_) => {
                         if let Some(t) = self.timers_mut_existing() {
-                            if let (Some(now), Some(sent)) = (now, t.bdp.ping_sent_us) {
-                                t.bdp.last_rtt_us = Some(now.saturating_sub(sent).max(1));
-                            }
+                            let sent = t.bdp.ping_sent_us;
+                            t.bdp.record_rtt(now, sent);
                             t.bdp.ping_in_flight = false;
+                            t.bdp.schedule_next_probe(now, false);
                         }
                         0
                     }
@@ -414,7 +434,8 @@ impl H2Connection {
                 None if release => Some(PendingReply::ConnWindowUpdate),
                 None => None,
             }
-        } else if error.is_connection_error() && self.effective_local_goaway_last_stream_id().is_none_or(|prev| self.last_remote_stream_id < prev) {
+        } else if error.is_connection_error() && self.effective_local_goaway_last_stream_id().is_none_or(|prev| self.last_remote_stream_id < prev || (self.last_remote_stream_id == prev && !self.has_fatal_local_goaway()))
+        {
             let debug = match error {
                 H2Error::PingStrikeLimitExceeded => b"too_many_pings".as_slice(),
                 H2Error::DataFrameBudgetExceeded => b"too_many_data_frames".as_slice(),
@@ -561,9 +582,12 @@ impl H2Connection {
                             self.set_stream_priority(prioritized_element_id, prio);
                         }
                     } else if !self.set_stream_priority(prioritized_element_id, prio) && !self.is_known_closed(prioritized_element_id) {
-                        let m = &mut self.cold_mut().pending_priorities;
-                        if m.get(prioritized_element_id as u64).is_some() || m.len() < MAX_PENDING_PRIORITIES {
-                            m.insert(prioritized_element_id as u64, prio);
+                        let c = self.cold_mut();
+                        if c.pending_priorities.get(prioritized_element_id as u64).is_some() || c.pending_priorities.len() < MAX_PENDING_PRIORITIES {
+                            c.pending_priorities.insert(prioritized_element_id as u64, prio);
+                            if c.pending_priority_min_sid == 0 || prioritized_element_id < c.pending_priority_min_sid {
+                                c.pending_priority_min_sid = prioritized_element_id;
+                            }
                         }
                     }
                 }
@@ -646,7 +670,8 @@ impl H2Connection {
             return self.finalize_header_block(stream_id, end_stream, kind, header_block);
         }
         let max_list = self.active_max_header_list_size as usize;
-        if header_block.len() > max_list {
+        let max_wire = max_list.saturating_mul(4).saturating_add(64);
+        if header_block.len() > max_wire {
             if matches!(kind, HeaderBlockKind::Response | HeaderBlockKind::Trailers) {
                 self.remove_stream(stream_id);
             }
@@ -756,7 +781,7 @@ impl H2Connection {
             && end_headers
             && (stream_id & 1) == 1
             && stream_id > self.last_remote_stream_id
-            && self.local_goaway_last_stream_id == GOAWAY_NONE
+            && self.effective_local_goaway_encoded() == GOAWAY_NONE
             && self.remote_open_streams < self.active_max_concurrent_streams
         {
             self.advance_last_remote_stream_id(stream_id, false);
@@ -770,7 +795,8 @@ impl H2Connection {
     #[inline(never)]
     fn handle_headers_slow<'a>(&mut self, stream_id: u32, end_stream: bool, end_headers: bool, header_block: &[u8]) -> Result<H2Event<'a>, H2Error> {
         let kind = if self.config.role == H2Role::Server && (stream_id & 1) == 1 && stream_id > self.last_remote_stream_id {
-            if self.local_goaway_last_stream_id != GOAWAY_NONE && stream_id >= self.local_goaway_last_stream_id {
+            let ga = self.effective_local_goaway_encoded();
+            if ga != GOAWAY_NONE && stream_id >= ga {
                 if self.is_locally_reset(stream_id) {
                     HeaderBlockKind::Ignored
                 } else {
@@ -812,10 +838,11 @@ impl H2Connection {
         ensure!(cont.stream_id == stream_id, H2Error::ContinuationRequired);
         cont.frames_seen += 1;
         let max_list = self.active_max_header_list_size as usize;
+        let max_wire = max_list.saturating_mul(4).saturating_add(64);
         let (kind, frames_seen, new_len) = (cont.kind, cont.frames_seen, cont.hpack.total_wire_bytes.saturating_add(header_block.len()));
         let abort_err = if frames_seen > self.config.max_continuation_frames {
             Some(H2Error::ContinuationLimitExceeded)
-        } else if new_len > max_list {
+        } else if new_len > max_wire {
             Some(H2Error::HeaderListTooLarge)
         } else {
             self.record_control_frame().err()
@@ -894,7 +921,23 @@ impl H2Connection {
     }
 
     fn finalize_decoded_header_block<'a>(&mut self, stream_id: u32, end_stream: bool, kind: HeaderBlockKind) -> Result<H2Event<'a>, H2Error> {
-        if self.config.recombine_cookies {
+        if self.config.recombine_cookies && matches!(kind, HeaderBlockKind::Request | HeaderBlockKind::Response | HeaderBlockKind::Trailers | HeaderBlockKind::PushPromise { .. }) && self.scratch.has_multiple_cookies() {
+            let pre_err = if self.scratch.len() > self.config.header_security.max_headers {
+                Some(H2Error::HeaderSecurity(SecureError::TooLarge))
+            } else if self.scratch.iter().any(|(n, v)| n == b"cookie" && !super::is_valid_h2_field_value(v)) {
+                Some(H2Error::InvalidHeaderValue)
+            } else {
+                None
+            };
+            if let Some(err) = pre_err {
+                match kind {
+                    HeaderBlockKind::Response | HeaderBlockKind::Trailers => self.fail_stream(stream_id, Err(err))?,
+                    HeaderBlockKind::PushPromise { promised_stream_id } => {
+                        return Err(if err.is_stream_error() { self.record_stream_error(promised_stream_id, err) } else { err });
+                    }
+                    _ => return Err(err),
+                }
+            }
             self.scratch.recombine_cookies();
         }
         match kind {
