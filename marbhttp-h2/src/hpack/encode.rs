@@ -384,6 +384,29 @@ impl EncCache {
     }
 
     #[inline]
+    fn probe_exact_set(&mut self, sig: u64, mut matches_slot: impl FnMut(&Self, &EncSecSlot) -> bool) -> Option<usize> {
+        let set = Lru4SectionArena::<EncSecSlot, EncHdrEntry, CACHE_SETS, CACHE_SLOTS>::set_of(sig);
+        let tag = (sig as u16) | 1;
+        let base = set * CACHE_WAYS;
+        let wt = &self.tags[base..base + CACHE_WAYS];
+        if wt[0] == tag || wt[1] == tag || wt[2] == tag || wt[3] == tag {
+            for ord in 0..CACHE_WAYS {
+                let idx = self.arena.slot_idx(set, ord);
+                if self.tags[idx] != tag {
+                    continue;
+                }
+                let sec = &self.arena.slots[idx];
+                if sec.sig == sig && matches_slot(self, sec) {
+                    self.arena.promote(set, ord);
+                    self.mru_slot = idx as u8;
+                    return Some(idx);
+                }
+            }
+        }
+        None
+    }
+
+    #[inline]
     fn clear(&mut self, reset_meta: bool) {
         for s in self.arena.slots.iter_mut() {
             s.invalidate();
@@ -824,7 +847,7 @@ impl HpackEncoder {
         EncHit::VariedVal(diff_idx)
     }
 
-    #[inline(always)]
+    #[inline]
     fn enc_sec_check(ec: &EncCache, sec: &EncSecSlot, headers: &[(&[u8], &[u8])], want_meta: u16, dyn_gen: u64) -> EncHit {
         if sec.meta != want_meta || ((sec.dyn_gen ^ dyn_gen) & sec.dyn_gen_mask) != 0 {
             return EncHit::Miss;
@@ -1316,23 +1339,8 @@ impl HpackEncoder {
         if n.wrapping_sub(1) >= ENC_SEC_HDR_MAX {
             return varied;
         }
-        let set = Lru4SectionArena::<EncSecSlot, EncHdrEntry, CACHE_SETS, CACHE_SLOTS>::set_of(sig);
-        let tag = (sig as u16) | 1;
-        let base = set * CACHE_WAYS;
-        let wt = &ec.tags[base..base + CACHE_WAYS];
-        if wt[0] == tag || wt[1] == tag || wt[2] == tag || wt[3] == tag {
-            for ord in 0..CACHE_WAYS {
-                let idx = ec.arena.slot_idx(set, ord);
-                if ec.tags[idx] != tag {
-                    continue;
-                }
-                let sec = &ec.arena.slots[idx];
-                if (kind_tag == 0 || sec.out_kind == kind_tag) && sec.sig == sig && matches!(Self::enc_sec_check_outbound(ec, sec, headers, flags, dyn_gen), OutboundEncHit::Exact) {
-                    ec.arena.promote(set, ord);
-                    ec.mru_slot = idx as u8;
-                    return Some((idx, OutboundEncHit::Exact));
-                }
-            }
+        if let Some(idx) = ec.probe_exact_set(sig, |ec, sec| (kind_tag == 0 || sec.out_kind == kind_tag) && matches!(Self::enc_sec_check_outbound(ec, sec, headers, flags, dyn_gen), OutboundEncHit::Exact)) {
+            return Some((idx, OutboundEncHit::Exact));
         }
         if varied.is_some() {
             return varied;
@@ -1413,8 +1421,8 @@ impl HpackEncoder {
         None
     }
 
-    #[inline]
-    fn splice_varied_slot_into_sink<S: ByteSink + ?Sized>(&mut self, slot: usize, idx: usize, lv: &[u8], out: &mut S) -> Option<(Option<u32>, Option<u32>)> {
+    #[inline(never)]
+    fn splice_varied_slot_into_sink(&mut self, slot: usize, idx: usize, lv: &[u8], out: &mut dyn ByteSink) -> Option<(Option<u32>, Option<u32>)> {
         let flags = self.fast_flags;
         self.enc_cache.as_deref_mut()?.mru_slot = slot as u8;
         let ec = self.enc_cache.as_deref()?;
@@ -1516,8 +1524,8 @@ impl HpackEncoder {
     }
 
     #[inline]
-    fn try_emit_tx_or_dyn_exact<S: ByteSink + ?Sized>(
-        &self, (name, value): (&[u8], &[u8]), static_idx: u8, hn64: Option<u64>, (live_real, live_pending): (usize, usize), tx: Option<&TxPendingLog<'_>>, out: &mut S,
+    fn try_emit_tx_or_dyn_exact(
+        &self, (name, value): (&[u8], &[u8]), static_idx: u8, hn64: Option<u64>, (live_real, live_pending): (usize, usize), tx: Option<&TxPendingLog<'_>>, out: &mut dyn ByteSink,
     ) -> Result<(bool, Option<usize>), SinkOverflow> {
         if let Some(t) = tx
             && let Some(pidx) = t.find_entry(name, Some(value))
@@ -2254,27 +2262,10 @@ impl HpackEncoder {
         if ec.live_count <= 1 {
             return None;
         }
+        let dyn_gen = self.dyn_gen;
         let sig = headers_sig(headers, flags, seed);
-        let set = Lru4SectionArena::<EncSecSlot, EncHdrEntry, CACHE_SETS, CACHE_SLOTS>::set_of(sig);
-        let tag = (sig as u16) | 1;
-        let base = set * CACHE_WAYS;
-        let wt = &ec.tags[base..base + CACHE_WAYS];
-        if wt[0] != tag && wt[1] != tag && wt[2] != tag && wt[3] != tag {
-            return None;
-        }
-        for ord in 0..CACHE_WAYS {
-            let idx = ec.arena.slot_idx(set, ord);
-            if ec.tags[idx] != tag {
-                continue;
-            }
-            let sec = &ec.arena.slots[idx];
-            if sec.meta == want_meta && sec.sig == sig && matches!(Self::enc_sec_check(ec, sec, headers, want_meta, self.dyn_gen), EncHit::Exact) {
-                ec.arena.promote(set, ord);
-                ec.mru_slot = idx as u8;
-                return ec.mru_wire();
-            }
-        }
-        None
+        ec.probe_exact_set(sig, |ec, sec| sec.meta == want_meta && matches!(Self::enc_sec_check(ec, sec, headers, want_meta, dyn_gen), EncHit::Exact))?;
+        ec.mru_wire()
     }
 
     /// Transactionally encodes `headers` directly into `dst`, returning bytes written or `None` without mutating encoder state if `dst` is too small or size updates are pending.
@@ -2428,25 +2419,11 @@ impl HpackEncoder {
                 EncHit::Miss | EncHit::Exact => None,
                 h => Some((mru_idx, h)),
             };
-            let sig = headers_sig(headers, flags, seed);
-            let set = Lru4SectionArena::<EncSecSlot, EncHdrEntry, CACHE_SETS, CACHE_SLOTS>::set_of(sig);
-            let tag = (sig as u16) | 1;
-            let base = set * CACHE_WAYS;
-            let wt = &ec.tags[base..base + CACHE_WAYS];
-            if wt[0] == tag || wt[1] == tag || wt[2] == tag || wt[3] == tag {
-                for ord in 0..CACHE_WAYS {
-                    let idx = ec.arena.slot_idx(set, ord);
-                    if ec.tags[idx] != tag {
-                        continue;
-                    }
-                    let sec = &ec.arena.slots[idx];
-                    if sec.meta == want_meta && sec.sig == sig && matches!(Self::enc_sec_check(ec, sec, headers, want_meta, self.dyn_gen), EncHit::Exact) {
-                        push_slot_wire_fast(ec, sec, sec.wire_len as usize, out);
-                        ec.arena.promote(set, ord);
-                        ec.mru_slot = idx as u8;
-                        return;
-                    }
-                }
+            let (dyn_gen, sig) = (self.dyn_gen, headers_sig(headers, flags, seed));
+            if let Some(idx) = ec.probe_exact_set(sig, |ec, sec| sec.meta == want_meta && matches!(Self::enc_sec_check(ec, sec, headers, want_meta, dyn_gen), EncHit::Exact)) {
+                let sec = &ec.arena.slots[idx];
+                push_slot_wire_fast(ec, sec, sec.wire_len as usize, out);
+                return;
             }
             if varied.is_none() && headers.len() >= 2 {
                 let shape_sig = headers_shape_sig(headers, flags, seed);
