@@ -1663,9 +1663,34 @@ const fn is_encode_safe_flags(b: u8, f: u16, set: EncodeSet) -> bool {
         EncodeSet::Userinfo => (f & CF_PCHAR_MASK) == 1 && b != b'?' && b != b'/' && b != b'@',
     }
 }
+static ENCODE_SAFE_MASK: [u8; 256] = {
+    let (mut t, mut i) = ([0u8; 256], 0usize);
+    while i < 256 {
+        let b = i as u8;
+        let mut m = 0u8;
+        if is_encode_safe_const(b, EncodeSet::Unreserved) {
+            m |= EncodeSet::Unreserved as u8;
+        }
+        if is_encode_safe_const(b, EncodeSet::PathSegment) {
+            m |= EncodeSet::PathSegment as u8;
+        }
+        if is_encode_safe_const(b, EncodeSet::Path) {
+            m |= EncodeSet::Path as u8;
+        }
+        if is_encode_safe_const(b, EncodeSet::Query) {
+            m |= EncodeSet::Query as u8;
+        }
+        if is_encode_safe_const(b, EncodeSet::Userinfo) {
+            m |= EncodeSet::Userinfo as u8;
+        }
+        t[i] = m;
+        i += 1;
+    }
+    t
+};
 #[inline(always)]
 fn is_encode_safe(b: u8, set: EncodeSet) -> bool {
-    is_encode_safe_flags(b, crate::CHAR_FLAGS[b as usize], set)
+    (ENCODE_SAFE_MASK[b as usize] & (set as u8)) != 0
 }
 #[inline(always)]
 const fn is_encode_safe_const(b: u8, set: EncodeSet) -> bool {
@@ -1758,18 +1783,18 @@ pub const fn percent_encoded_len(input: &[u8], set: EncodeSet) -> usize {
 }
 #[cold]
 #[inline(never)]
-fn percent_encode_slow_dyn(input: &[u8], set: EncodeSet, first: usize, out: &mut dyn ByteSink) -> Result<usize, SinkOverflow> {
+fn percent_encode_slow<S: ByteSink + ?Sized>(input: &[u8], set: EncodeSet, first: usize, out: &mut S) -> Result<usize, SinkOverflow> {
     if out.is_unbounded() {
         out.reserve(input.len().saturating_add(16));
     }
-    write_atomic(out, |o| crate::sink::write_percent_encoded_from(input, first, o, |_| false, |b| is_encode_safe(b, set), SinkOverflow))
+    write_atomic(out, |o| crate::sink::write_percent_encoded_from::<false, _, _>(input, first, o, &ENCODE_SAFE_MASK, set as u8, SinkOverflow))
 }
 #[doc = "Percent-encodes `input` (RFC 3986 §2.1) using `set`, returning [`Decoded::Borrowed`] zero-copy when all bytes are already safe."]
 #[inline]
 pub fn percent_encode<'a, S: ByteSink + ?Sized>(input: &'a [u8], set: EncodeSet, out: &mut S) -> Result<Decoded<'a>, SinkOverflow> {
     match find_first_encode_unsafe(input, set) {
         None => Ok(Decoded::Borrowed(input)),
-        Some(i) => Ok(Decoded::Written(percent_encode_slow_dyn(input, set, i, &mut crate::sink::DynSinkRef(out))?)),
+        Some(i) => Ok(Decoded::Written(percent_encode_slow(input, set, i, out)?)),
     }
 }
 #[doc = "Percent-encodes `input` into a caller-supplied stack slice `buf`, returning `input` zero-copy when all bytes are safe."]
@@ -1785,7 +1810,7 @@ pub fn percent_encode_cow(input: &[u8], set: EncodeSet) -> Cow<'_, [u8]> {
         None => Cow::Borrowed(input),
         Some(i) => {
             let mut out = Vec::with_capacity(input.len().saturating_add(16));
-            let _ = percent_encode_slow_dyn(input, set, i, &mut out);
+            let _ = percent_encode_slow(input, set, i, &mut out);
             Cow::Owned(out)
         }
     }
@@ -2154,7 +2179,7 @@ fn has_ctl_or_frag(s: &[u8]) -> bool {
     s.iter().any(|&b| b < 0x20 || b == 0x7F || b == b'#')
 }
 #[inline(always)]
-fn write_opt_port(port: Option<u16>, out: &mut dyn ByteSink) -> Result<(), SinkOverflow> {
+fn write_opt_port<S: ByteSink + ?Sized>(port: Option<u16>, out: &mut S) -> Result<(), SinkOverflow> {
     if let Some(p) = port {
         out.try_push(b':')?;
         crate::write_u64_sink(p as u64, out)?;
@@ -2740,7 +2765,7 @@ fn check_pair_depth(a: &[u8], b: &[u8]) -> Result<(), UriResolveError> {
     Ok(())
 }
 #[inline]
-fn remove_dot_segments_pair(a: &[u8], b: &[u8], b_has_dot_seg: bool, out: &mut dyn ByteSink) -> Result<(), UriResolveError> {
+fn remove_dot_segments_pair<S: ByteSink + ?Sized>(a: &[u8], b: &[u8], b_has_dot_seg: bool, out: &mut S) -> Result<(), UriResolveError> {
     let total = a.len().saturating_add(b.len());
     if total == 0 {
         return Ok(());
@@ -2753,10 +2778,10 @@ fn remove_dot_segments_pair(a: &[u8], b: &[u8], b_has_dot_seg: bool, out: &mut d
         out.try_extend_from_slice(b)?;
         return Ok(());
     }
-    remove_dot_segments_pair_slow(a, b, out)
+    remove_dot_segments_pair_slow(a, b, &mut crate::sink::DynSinkRef(out))
 }
 #[inline]
-fn write_resolved_pq(pq: &[u8], s: &mut dyn ByteSink) -> Result<(), UriResolveError> {
+fn write_resolved_pq<S: ByteSink + ?Sized>(pq: &[u8], s: &mut S) -> Result<(), UriResolveError> {
     let (r_path, r_query, has_dot_seg) = scan_ref_pq_single_pass(pq, 0)?;
     remove_dot_segments_pair(b"", r_path, has_dot_seg, s)?;
     if let Some(q) = r_query {
@@ -2766,7 +2791,7 @@ fn write_resolved_pq(pq: &[u8], s: &mut dyn ByteSink) -> Result<(), UriResolveEr
     Ok(())
 }
 #[inline]
-fn write_resolved_auth_pq(rest: &[u8], s: &mut dyn ByteSink) -> Result<(), UriResolveError> {
+fn write_resolved_auth_pq<S: ByteSink + ?Sized>(rest: &[u8], s: &mut S) -> Result<(), UriResolveError> {
     let a_end = find_auth_end_swar(rest);
     let auth = &rest[..a_end];
     ensure!(parse_host_parts(auth).is_some(), UriResolveError::InvalidReference);
@@ -2774,7 +2799,7 @@ fn write_resolved_auth_pq(rest: &[u8], s: &mut dyn ByteSink) -> Result<(), UriRe
     write_resolved_pq(&rest[a_end..], s)
 }
 #[inline]
-fn write_scheme_ref(r_scheme: &[u8], after_colon: &[u8], s: &mut dyn ByteSink) -> Result<(), UriResolveError> {
+fn write_scheme_ref<S: ByteSink + ?Sized>(r_scheme: &[u8], after_colon: &[u8], s: &mut S) -> Result<(), UriResolveError> {
     s.try_extend_from_slice(r_scheme)?;
     s.try_push(b':')?;
     if let Some(rest) = after_colon.strip_prefix(b"//") {
@@ -2784,7 +2809,7 @@ fn write_scheme_ref(r_scheme: &[u8], after_colon: &[u8], s: &mut dyn ByteSink) -
     write_resolved_pq(after_colon, s)
 }
 #[inline]
-fn write_merged_relative_pq(base_path: &[u8], base_query: Option<&[u8]>, r_path: &[u8], r_query: Option<&[u8]>, r_has_dot_seg: bool, force_slash: bool, s: &mut dyn ByteSink) -> Result<(), UriResolveError> {
+fn write_merged_relative_pq<S: ByteSink + ?Sized>(base_path: &[u8], base_query: Option<&[u8]>, r_path: &[u8], r_query: Option<&[u8]>, r_has_dot_seg: bool, force_slash: bool, s: &mut S) -> Result<(), UriResolveError> {
     if r_path.is_empty() {
         if force_slash && base_path.is_empty() {
             s.try_push(b'/')?;
@@ -2816,8 +2841,22 @@ fn write_merged_relative_pq(base_path: &[u8], base_query: Option<&[u8]>, r_path:
     }
     Ok(())
 }
+#[cfg(feature = "alloc")]
 #[inline(never)]
-fn resolve_parsed_reference_dyn(base: ParsedTarget, base_buf: &[u8], reference: &[u8], out: &mut dyn ByteSink) -> Result<usize, UriResolveError> {
+pub(crate) fn resolve_origin_redirect_into(cur_origin: &[u8], reference: &[u8], out: &mut dyn ByteSink) -> Result<usize, UriResolveError> {
+    let parsed_ref = parse_ref_single_pass(reference)?;
+    write_atomic(out, |s| match parsed_ref {
+        ParsedRef::Scheme(r_scheme, after_colon) => write_scheme_ref(r_scheme, after_colon, s),
+        ParsedRef::Network(_) => Err(UriResolveError::InvalidReference),
+        ParsedRef::Relative(r_path, r_query, r_has_dot_seg) => {
+            let (base_path, base_query) = crate::split_byte_swar(cur_origin, b'?');
+            write_merged_relative_pq(base_path, base_query, r_path, r_query, r_has_dot_seg, true, s)
+        }
+    })
+}
+#[doc = "Resolves an RFC 3986 §5.2 URI reference against a pre-parsed absolute [`ParsedTarget`] in a single transactional pass.\n\nStrips any `#fragment` component per RFC 9112 request-target rules, preserves valid `%XX` escapes without double-decoding, and enforces `MAX_NORMALIZE_DEPTH` (`256`)."]
+#[inline]
+pub fn resolve_parsed_reference<S: ByteSink + ?Sized>(base: ParsedTarget, base_buf: &[u8], reference: &[u8], out: &mut S) -> Result<usize, UriResolveError> {
     ensure!(matches!(base.form, TargetForm::Absolute), UriResolveError::InvalidBaseUri);
     let base_scheme = base.scheme_slice(base_buf).ok_or(UriResolveError::InvalidBaseUri)?;
     let base_auth = base.authority.ok_or(UriResolveError::InvalidBaseUri)?;
@@ -2840,24 +2879,6 @@ fn resolve_parsed_reference_dyn(base: ParsedTarget, base_buf: &[u8], reference: 
             write_merged_relative_pq(base_path, base_query, r_path, r_query, r_has_dot_seg, false, s)
         }
     })
-}
-#[cfg(feature = "alloc")]
-#[inline(never)]
-pub(crate) fn resolve_origin_redirect_into(cur_origin: &[u8], reference: &[u8], out: &mut dyn ByteSink) -> Result<usize, UriResolveError> {
-    let parsed_ref = parse_ref_single_pass(reference)?;
-    write_atomic(out, |s| match parsed_ref {
-        ParsedRef::Scheme(r_scheme, after_colon) => write_scheme_ref(r_scheme, after_colon, s),
-        ParsedRef::Network(_) => Err(UriResolveError::InvalidReference),
-        ParsedRef::Relative(r_path, r_query, r_has_dot_seg) => {
-            let (base_path, base_query) = crate::split_byte_swar(cur_origin, b'?');
-            write_merged_relative_pq(base_path, base_query, r_path, r_query, r_has_dot_seg, true, s)
-        }
-    })
-}
-#[doc = "Resolves an RFC 3986 §5.2 URI reference against a pre-parsed absolute [`ParsedTarget`] in a single transactional pass.\n\nStrips any `#fragment` component per RFC 9112 request-target rules, preserves valid `%XX` escapes without double-decoding, and enforces `MAX_NORMALIZE_DEPTH` (`256`)."]
-#[inline]
-pub fn resolve_parsed_reference<S: ByteSink + ?Sized>(base: ParsedTarget, base_buf: &[u8], reference: &[u8], out: &mut S) -> Result<usize, UriResolveError> {
-    resolve_parsed_reference_dyn(base, base_buf, reference, &mut crate::sink::DynSinkRef(out))
 }
 #[doc = "Resolves an RFC 3986 §5.2 URI `reference` against an absolute `base` URI into `out` in a single pass."]
 #[inline]
@@ -2888,19 +2909,15 @@ pub fn resolve_reference_vec(base: &[u8], reference: &[u8]) -> Result<Vec<u8>, U
     resolve_reference(base, reference, &mut out)?;
     Ok(out)
 }
-#[inline(always)]
-const fn is_query_ctl(b: u8) -> bool {
-    b < 0x20 || b == 0x7F
-}
 #[inline]
-fn write_query_part_dyn(input: &[u8], first_bad: Option<usize>, out: &mut dyn ByteSink) -> Result<(), UriBuildError> {
+fn write_query_part<S: ByteSink + ?Sized>(input: &[u8], first_bad: Option<usize>, out: &mut S) -> Result<(), UriBuildError> {
     match first_bad {
         None => Ok(out.try_extend_from_slice(input)?),
-        Some(first) => crate::sink::write_percent_encoded_from(input, first, out, is_query_ctl, |b| is_encode_safe(b, EncodeSet::Unreserved), UriBuildError::InvalidControlByte),
+        Some(first) => crate::sink::write_percent_encoded_from::<true, _, _>(input, first, out, &ENCODE_SAFE_MASK, EncodeSet::Unreserved as u8, UriBuildError::InvalidControlByte),
     }
 }
 #[inline]
-fn stage_or_write_query_entry(sep: Option<u8>, key: &[u8], value: Option<&[u8]>, buf: &mut [u8; 128], pos: &mut usize, out: &mut dyn ByteSink) -> Result<(), UriBuildError> {
+fn stage_or_write_query_entry<S: ByteSink + ?Sized>(sep: Option<u8>, key: &[u8], value: Option<&[u8]>, buf: &mut [u8; 128], pos: &mut usize, out: &mut S) -> Result<(), UriBuildError> {
     let k_bad = find_first_encode_unsafe(key, EncodeSet::Unreserved);
     let v_bad = value.and_then(|v| find_first_encode_unsafe(v, EncodeSet::Unreserved));
     let entry_len = usize::from(sep.is_some()) + key.len() + value.map_or(0, |v| 1 + v.len());
@@ -2930,15 +2947,15 @@ fn stage_or_write_query_entry(sep: Option<u8>, key: &[u8], value: Option<&[u8]>,
     if let Some(s) = sep {
         out.try_push(s)?;
     }
-    write_query_part_dyn(key, k_bad, out)?;
+    write_query_part(key, k_bad, out)?;
     if let Some(v) = value {
         out.try_push(b'=')?;
-        write_query_part_dyn(v, v_bad, out)?;
+        write_query_part(v, v_bad, out)?;
     }
     Ok(())
 }
-#[inline(never)]
-fn write_query_entry_dyn(sep: Option<u8>, key: &[u8], value: Option<&[u8]>, out: &mut dyn ByteSink) -> Result<usize, UriBuildError> {
+#[inline]
+fn write_query_entry<S: ByteSink + ?Sized>(sep: Option<u8>, key: &[u8], value: Option<&[u8]>, out: &mut S) -> Result<usize, UriBuildError> {
     write_atomic(out, |o| {
         let (mut buf, mut pos) = ([0u8; 128], 0usize);
         stage_or_write_query_entry(sep, key, value, &mut buf, &mut pos, o)?;
@@ -2948,17 +2965,13 @@ fn write_query_entry_dyn(sep: Option<u8>, key: &[u8], value: Option<&[u8]>, out:
         Ok(())
     })
 }
-#[inline(always)]
-fn write_query_entry<S: ByteSink + ?Sized>(sep: Option<u8>, key: &[u8], value: Option<&[u8]>, out: &mut S) -> Result<usize, UriBuildError> {
-    write_query_entry_dyn(sep, key, value, &mut crate::sink::DynSinkRef(out))
-}
 #[cold]
 #[inline(never)]
-fn encode_query_component_slow_dyn(input: &[u8], first: usize, out: &mut dyn ByteSink) -> Result<usize, UriBuildError> {
+fn encode_query_component_slow<S: ByteSink + ?Sized>(input: &[u8], first: usize, out: &mut S) -> Result<usize, UriBuildError> {
     if out.is_unbounded() {
         out.reserve(input.len().saturating_add(16));
     }
-    write_atomic(out, |o| crate::sink::write_percent_encoded_from(input, first, o, is_query_ctl, |b| is_encode_safe(b, EncodeSet::Unreserved), UriBuildError::InvalidControlByte))
+    write_atomic(out, |o| crate::sink::write_percent_encoded_from::<true, _, _>(input, first, o, &ENCODE_SAFE_MASK, EncodeSet::Unreserved as u8, UriBuildError::InvalidControlByte))
 }
 #[doc = "Transactionally percent-encodes a single URI query key or value into `out` using RFC 3986 `unreserved` bytes verbatim and uppercase `%XX` for all other non-control bytes.\n\nRejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) with [`UriBuildError::InvalidControlByte`] to prevent request-line or header injection."]
 #[inline]
@@ -2968,11 +2981,12 @@ pub fn encode_query_component<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -
             out.try_extend_from_slice(input)?;
             Ok(input.len())
         }
-        Some(first) => encode_query_component_slow_dyn(input, first, &mut crate::sink::DynSinkRef(out)),
+        Some(first) => encode_query_component_slow(input, first, out),
     }
 }
-#[inline(never)]
-fn encode_query_pairs_dyn(pairs: &[(&[u8], &[u8])], out: &mut dyn ByteSink) -> Result<usize, UriBuildError> {
+#[doc = "Transactionally encodes `(key, value)` pairs as an `&`-delimited RFC 3986 query string (`k1=v1&k2=v2`) into `out`.\n\nRejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) in any key or value with [`UriBuildError::InvalidControlByte`]."]
+#[inline]
+pub fn encode_query_pairs<S: ByteSink + ?Sized>(pairs: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, UriBuildError> {
     if pairs.is_empty() {
         return Ok(0);
     }
@@ -2990,11 +3004,6 @@ fn encode_query_pairs_dyn(pairs: &[(&[u8], &[u8])], out: &mut dyn ByteSink) -> R
         }
         Ok(())
     })
-}
-#[doc = "Transactionally encodes `(key, value)` pairs as an `&`-delimited RFC 3986 query string (`k1=v1&k2=v2`) into `out`.\n\nRejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) in any key or value with [`UriBuildError::InvalidControlByte`]."]
-#[inline(always)]
-pub fn encode_query_pairs<S: ByteSink + ?Sized>(pairs: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, UriBuildError> {
-    encode_query_pairs_dyn(pairs, &mut crate::sink::DynSinkRef(out))
 }
 #[doc = "Canonical zero-allocation streaming RFC 3986 query string encoder writing directly into any [`ByteSink`].\n\nRejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) atomically on every appended parameter. Prefer this type for streaming sink encoding; see `QueryStringBuilder` (requires `alloc`) for owned `String` construction."]
 pub struct QueryEncoder<'a, S: ByteSink + ?Sized> {

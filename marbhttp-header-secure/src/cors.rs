@@ -152,7 +152,7 @@ fn parse_comma_list<'a>(mut rest: &'a [u8], mut on_tok: impl FnMut(&'a [u8]) -> 
     }
 }
 #[inline]
-fn write_comma_list<T>(items: impl IntoIterator<Item = T>, out: &mut dyn ByteSink, mut write_one: impl FnMut(T, &mut dyn ByteSink) -> Result<(), CorsError>) -> Result<usize, CorsError> {
+fn write_comma_list<T, S: ByteSink + ?Sized>(items: impl IntoIterator<Item = T>, out: &mut S, mut write_one: impl FnMut(T, &mut S) -> Result<(), CorsError>) -> Result<usize, CorsError> {
     write_atomic(out, |s| {
         let mut first = true;
         for item in items {
@@ -193,8 +193,8 @@ impl<'a> Origin<'a> {
     pub fn parse(input: &'a [u8]) -> Result<Self, CorsError> {
         Self::parse_trimmed(trim_ows(input))
     }
-    #[inline(never)]
-    fn write_into(&self, s: &mut dyn ByteSink) -> Result<(), CorsError> {
+    #[inline]
+    fn write_into<S: ByteSink + ?Sized>(&self, s: &mut S) -> Result<(), CorsError> {
         match *self {
             Self::Null => Ok(s.try_extend_from_slice(b"null")?),
             Self::Tuple { scheme, host, port, .. } => {
@@ -215,14 +215,10 @@ impl<'a> Origin<'a> {
             }
         }
     }
-    #[inline(never)]
-    fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, CorsError> {
-        write_atomic(out, |s| self.write_into(s))
-    }
     #[doc = "Transactionally serializes this [`Origin`] into `out`."]
-    #[inline(always)]
+    #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> {
-        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
+        write_atomic(out, |s| self.write_into(s))
     }
 }
 #[doc = "Parses an RFC 6454 / Fetch `Origin` header value."]
@@ -244,18 +240,14 @@ impl<'a> AccessControlAllowOrigin<'a> {
             Ok(Self::Origin(Origin::parse_tuple_trimmed(s)?))
         }
     }
-    #[inline(never)]
-    fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, CorsError> {
+    #[doc = "Transactionally serializes this `Access-Control-Allow-Origin` value into `out`."]
+    #[inline]
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> {
         write_atomic(out, |s| match *self {
             Self::Any => Ok(s.try_push(b'*')?),
             Self::Null => Ok(s.try_extend_from_slice(b"null")?),
             Self::Origin(orig) => orig.write_into(s),
         })
-    }
-    #[doc = "Transactionally serializes this `Access-Control-Allow-Origin` value into `out`."]
-    #[inline(always)]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> {
-        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
     }
 }
 #[doc = "Parses an `Access-Control-Allow-Origin` header value."]
@@ -442,8 +434,9 @@ impl<'a> CorsMethods<'a> {
             Self::List { raw, .. } => CorsMethodIter { rest: raw },
         }
     }
-    #[inline(never)]
-    fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, CorsError> {
+    #[doc = "Transactionally encodes this `Access-Control-Allow-Methods` value into `out`."]
+    #[inline]
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> {
         match *self {
             Self::Any => write_atomic(out, |s| Ok(s.try_push(b'*')?)),
             Self::List { raw, .. } => {
@@ -458,19 +451,15 @@ impl<'a> CorsMethods<'a> {
             }
         }
     }
-    #[doc = "Transactionally encodes this `Access-Control-Allow-Methods` value into `out`."]
-    #[inline(always)]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> {
-        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
-    }
 }
 #[doc = "Parses an `Access-Control-Allow-Methods` header value."]
 #[inline]
 pub fn parse_allow_methods(input: &[u8]) -> Result<CorsMethods<'_>, CorsError> {
     CorsMethods::parse(input)
 }
-#[inline(never)]
-fn encode_allow_methods_dyn(methods: &[CorsMethod<'_>], out: &mut dyn ByteSink) -> Result<usize, CorsError> {
+#[doc = "Transactionally encodes a slice of [`CorsMethod`] values for `Access-Control-Allow-Methods`."]
+#[inline]
+pub fn encode_allow_methods<S: ByteSink + ?Sized>(methods: &[CorsMethod<'_>], out: &mut S) -> Result<usize, CorsError> {
     if out.is_unbounded() && !methods.is_empty() {
         out.reserve(methods.iter().map(|m| m.as_bytes().len() + 2).sum());
     }
@@ -479,11 +468,6 @@ fn encode_allow_methods_dyn(methods: &[CorsMethod<'_>], out: &mut dyn ByteSink) 
         m.encode(s)?;
         Ok(())
     })
-}
-#[doc = "Transactionally encodes a slice of [`CorsMethod`] values for `Access-Control-Allow-Methods`."]
-#[inline(always)]
-pub fn encode_allow_methods<S: ByteSink + ?Sized>(methods: &[CorsMethod<'_>], out: &mut S) -> Result<usize, CorsError> {
-    encode_allow_methods_dyn(methods, &mut crate::sink::DynSinkRef(out))
 }
 impl KnownHeaderMask {
     #[doc = "Empty header bitmask."]
@@ -573,17 +557,13 @@ impl<'a> CorsRequestHeaders<'a> {
     pub const fn iter(&self) -> CorsHeaderIter<'a> {
         CorsHeaderIter { rest: self.raw }
     }
-    #[inline(never)]
-    fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, CorsError> {
+    #[doc = "Transactionally serializes this header list into `out`."]
+    #[inline]
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> {
         if out.is_unbounded() {
             out.reserve(self.raw.len());
         }
         write_comma_list(self.iter(), out, |h, s| Ok(s.try_extend_from_slice(h)?))
-    }
-    #[doc = "Transactionally serializes this header list into `out`."]
-    #[inline(always)]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> {
-        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
     }
 }
 #[doc = "Parses an `Access-Control-Request-Headers` header value."]
@@ -649,8 +629,9 @@ pub fn parse_allow_headers(input: &[u8]) -> Result<CorsHeaderList<'_>, CorsError
 pub fn parse_expose_headers(input: &[u8]) -> Result<CorsHeaderList<'_>, CorsError> {
     CorsHeaderList::parse(input)
 }
-#[inline(never)]
-fn encode_header_names_dyn(names: &[&[u8]], out: &mut dyn ByteSink) -> Result<usize, CorsError> {
+#[doc = "Transactionally encodes a slice of header names for `Access-Control-Request-Headers`, `Access-Control-Allow-Headers`, or `Access-Control-Expose-Headers`."]
+#[inline]
+pub fn encode_header_names<S: ByteSink + ?Sized>(names: &[&[u8]], out: &mut S) -> Result<usize, CorsError> {
     if out.is_unbounded() && !names.is_empty() {
         out.reserve(names.iter().map(|n| n.len() + 2).sum());
     }
@@ -658,11 +639,6 @@ fn encode_header_names_dyn(names: &[&[u8]], out: &mut dyn ByteSink) -> Result<us
         ensure!(is_tchar(name) && !(name == b"*" && names.len() > 1), CorsError::InvalidHeaderName);
         Ok(s.try_extend_from_slice(name)?)
     })
-}
-#[doc = "Transactionally encodes a slice of header names for `Access-Control-Request-Headers`, `Access-Control-Allow-Headers`, or `Access-Control-Expose-Headers`."]
-#[inline(always)]
-pub fn encode_header_names<S: ByteSink + ?Sized>(names: &[&[u8]], out: &mut S) -> Result<usize, CorsError> {
-    encode_header_names_dyn(names, &mut crate::sink::DynSinkRef(out))
 }
 
 #[doc = "Origin matching rule for [`CorsPolicy`]."]
@@ -851,31 +827,52 @@ pub struct CorsDecision<'a> {
 }
 static AUTH_HEADER_SLICE: [&[u8]; 1] = [b"Authorization"];
 #[cfg(feature = "alloc")]
-static VARY_LUT: [&[u8]; 16] = [
-    b"",
-    b"Origin",
-    b"Access-Control-Request-Method",
-    b"Origin, Access-Control-Request-Method",
-    b"Access-Control-Request-Headers",
-    b"Origin, Access-Control-Request-Headers",
-    b"Access-Control-Request-Method, Access-Control-Request-Headers",
-    b"Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
-    b"Access-Control-Request-Private-Network",
-    b"Origin, Access-Control-Request-Private-Network",
-    b"Access-Control-Request-Method, Access-Control-Request-Private-Network",
-    b"Origin, Access-Control-Request-Method, Access-Control-Request-Private-Network",
-    b"Access-Control-Request-Headers, Access-Control-Request-Private-Network",
-    b"Origin, Access-Control-Request-Headers, Access-Control-Request-Private-Network",
-    b"Access-Control-Request-Method, Access-Control-Request-Headers, Access-Control-Request-Private-Network",
-    b"Origin, Access-Control-Request-Method, Access-Control-Request-Headers, Access-Control-Request-Private-Network",
-];
+static VARY_PACKED: ([u8; 858], [(u16, u8); 16]) = {
+    const PARTS: [&[u8]; 4] = [b"Origin", b"Access-Control-Request-Method", b"Access-Control-Request-Headers", b"Access-Control-Request-Private-Network"];
+    let mut pool = [0u8; 858];
+    let mut spans = [(0u16, 0u8); 16];
+    let mut pos = 0usize;
+    let mut mask = 0usize;
+    while mask < 16 {
+        let start = pos;
+        let mut first = true;
+        let mut bit = 0usize;
+        while bit < 4 {
+            if (mask & (1 << bit)) != 0 {
+                if !first {
+                    pool[pos] = b',';
+                    pool[pos + 1] = b' ';
+                    pos += 2;
+                }
+                first = false;
+                let p = PARTS[bit];
+                let mut k = 0usize;
+                while k < p.len() {
+                    pool[pos] = p[k];
+                    pos += 1;
+                    k += 1;
+                }
+            }
+            bit += 1;
+        }
+        spans[mask] = (start as u16, (pos - start) as u8);
+        mask += 1;
+    }
+    (pool, spans)
+};
+#[cfg(feature = "alloc")]
+#[inline(always)]
+fn vary_lut_slice(mask: usize) -> &'static [u8] {
+    let (off, len) = VARY_PACKED.1[mask];
+    &VARY_PACKED.0[off as usize..off as usize + len as usize]
+}
 #[cfg(feature = "alloc")]
 fn apply_vary_headers(headers: &mut crate::HeaderMap, vary_mask: usize) -> Result<(), crate::SecureError> {
     if vary_mask == 0 {
         return Ok(());
     }
     if !headers.contains_key(KnownHeader::Vary) {
-        return headers.insert_known_prevalidated_no_compact(KnownHeader::Vary, VARY_LUT[vary_mask], true);
+        return headers.insert_known_prevalidated_no_compact(KnownHeader::Vary, vary_lut_slice(vary_mask), true);
     }
     let mut existing_has_star = false;
     let mut vary_count = 0usize;

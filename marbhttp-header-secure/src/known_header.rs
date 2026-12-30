@@ -11,13 +11,34 @@ use crate::{eq_ascii_ci_fast, impl_default, Header, Span};
 macro_rules! define_known_headers { ($($v:ident => $name:literal),* $(,)?) => {
     #[doc = "Standard RFC 9110 HTTP request and response header names for O(1) indexed lookup via [`HeaderIndex`]."] #[repr(u8)] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub enum KnownHeader { $(#[doc = concat!("The `", $name, "` header.")] $v,)* }
-    const RAW_KNOWN_NAMES: [&str; KnownHeader::COUNT] = [$($name,)*];
-    const KNOWN_PACKED_LEN: usize = { let (mut t, mut i) = (0usize, 0usize); while i < KnownHeader::COUNT { (t, i) = (t + RAW_KNOWN_NAMES[i].len(), i + 1); } t };
+    const KNOWN_NAMES_FLAT: &str = concat!($($name,)*);
+    const KNOWN_PACKED_LEN: usize = KNOWN_NAMES_FLAT.len();
+    const KNOWN_NAME_SPANS: [(u16, u8); KnownHeader::COUNT] = {
+        const LENS: [u8; KnownHeader::COUNT] = [$($name.len() as u8,)*];
+        let mut spans = [(0u16, 0u8); KnownHeader::COUNT];
+        let (mut off, mut i) = (0usize, 0usize);
+        while i < KnownHeader::COUNT {
+            spans[i] = (off as u16, LENS[i]);
+            off += LENS[i] as usize;
+            i += 1;
+        }
+        spans
+    };
+    #[inline(always)]
+    const fn known_name_bytes(id: usize) -> &'static [u8] {
+        let (off, len) = KNOWN_NAME_SPANS[id];
+        KNOWN_NAMES_FLAT.as_bytes().split_at(off as usize).1.split_at(len as usize).0
+    }
+    #[inline(always)]
+    const fn known_name_str(id: usize) -> &'static str {
+        let (off, len) = KNOWN_NAME_SPANS[id];
+        KNOWN_NAMES_FLAT.split_at(off as usize).1.split_at(len as usize).0
+    }
     impl KnownHeader {
         #[doc = "Total number of [`KnownHeader`] variants (`70`)."] pub const COUNT: usize = [$(Self::$v,)*].len();
         #[doc = "All [`KnownHeader`] variants in discriminant order."] pub const ALL: [Self; Self::COUNT] = [$(Self::$v,)*];
-        #[doc = "Returns the canonical lowercase HTTP header name as a byte slice."] #[inline] pub const fn as_bytes(self) -> &'static [u8] { RAW_KNOWN_NAMES[self as usize].as_bytes() }
-        #[doc = "Returns the canonical lowercase HTTP header name as a `&'static str`."] #[inline] pub const fn as_str(self) -> &'static str { RAW_KNOWN_NAMES[self as usize] }
+        #[doc = "Returns the canonical lowercase HTTP header name as a byte slice."] #[inline] pub const fn as_bytes(self) -> &'static [u8] { known_name_bytes(self as usize) }
+        #[doc = "Returns the canonical lowercase HTTP header name as a `&'static str`."] #[inline] pub const fn as_str(self) -> &'static str { known_name_str(self as usize) }
         #[doc = "Returns the compact `0..70` table index for this header."] #[inline(always)] pub const fn index(self) -> usize { self as usize }
         #[doc = "Returns `true` if this header is forbidden in HTTP trailer sections per RFC 9110 §6.5.1."] #[inline(always)] pub const fn is_forbidden_trailer(self) -> bool { crate::validate::is_forbidden_trailer_known(self) } }
     impl core::fmt::Display for KnownHeader { #[inline] fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.write_str(self.as_str()) } }
@@ -87,7 +108,7 @@ struct KnownTable {
 const fn build_known_table() -> KnownTable {
     let (mut phf, mut buf, mut off, mut id) = ([PHF_EMPTY; 256], [0u8; KNOWN_PACKED_LEN], 0usize, 0usize);
     while id < KnownHeader::COUNT {
-        let b = RAW_KNOWN_NAMES[id].as_bytes();
+        let b = known_name_bytes(id);
         let len = b.len();
         assert!(len >= 2 && len <= 32);
         let slot = phf_slot(len, b[0], b[len - 2], b[len - 1]);
@@ -159,7 +180,7 @@ pub(crate) const fn classify_known_header_const(name: &[u8]) -> Option<KnownHead
     }
     let mut id = 0usize;
     while id < KnownHeader::COUNT {
-        let row = RAW_KNOWN_NAMES[id].as_bytes();
+        let row = known_name_bytes(id);
         if row.len() == len {
             let mut i = 0usize;
             let mut matched = true;

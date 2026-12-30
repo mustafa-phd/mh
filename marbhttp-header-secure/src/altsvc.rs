@@ -15,8 +15,8 @@
 //! ```
 
 use crate::{
-    doc_err_enum, ensure, eq_ascii_ci_fast, is_ctl_byte, is_tchar, parse_u64_decimal, scan_quoted_checked, scan_tchar_end, sink::write_atomic, skip_ows, trim_ows, uri::parse_authority_bytes, write_u64_sink, ByteSink,
-    KnownHeader, SinkOverflow, TypedHeader, TypedHeaderName,
+    _swar, doc_err_enum, ensure, eq_ascii_ci_fast, is_ctl_byte, is_tchar, parse_u64_decimal, scan_quoted_checked, scan_tchar_end, sink::write_atomic, skip_ows, trim_ows, uri::parse_authority_bytes, write_u64_sink,
+    ByteSink, KnownHeader, SinkOverflow, TypedHeader, TypedHeaderName,
 };
 
 doc_err_enum! {
@@ -98,6 +98,70 @@ fn scan_alt_entry(s: &[u8], start: usize) -> Result<(AltSvcEntry<'_>, usize), Al
     Ok((AltSvcEntry { protocol_id, authority, host, port, max_age, persist }, i))
 }
 
+#[inline(always)]
+fn parse_u64_trusted(s: &[u8]) -> u64 {
+    let mut acc = 0u64;
+    for &b in s {
+        acc = acc.wrapping_mul(10).wrapping_add((b - b'0') as u64);
+    }
+    acc
+}
+
+/// Fast scanner for [`AltSvcIter`] over input already validated by [`AltSvc::parse`].
+#[inline]
+fn scan_alt_entry_trusted(s: &[u8]) -> Option<(AltSvcEntry<'_>, usize)> {
+    let mut i = skip_ows(s, 0);
+    let eq = _swar::find_byte_from_swar(s, i, b'=')?;
+    let protocol_id = &s[i..eq];
+    let auth_start = eq + 2;
+    let auth_end = _swar::find_byte_from_swar(s, auth_start, b'"')?;
+    let authority = &s[auth_start..auth_end];
+    let colon = authority.iter().rposition(|&b| b == b':')?;
+    let host = (colon > 0).then_some(&authority[..colon]);
+    let port = parse_u64_trusted(&authority[colon + 1..]) as u16;
+    i = skip_ows(s, auth_end + 1);
+
+    let mut max_age = None;
+    let mut persist = false;
+    while i < s.len() && s[i] == b';' {
+        i = skip_ows(s, i + 1);
+        let peq = _swar::find_byte_from_swar(s, i, b'=')?;
+        let pname = &s[i..peq];
+        i = peq + 1;
+        let pval = if s.get(i) == Some(&b'"') {
+            i += 1;
+            let vstart = i;
+            while i < s.len() {
+                if s[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if s[i] == b'"' {
+                    break;
+                }
+                i += 1;
+            }
+            let q = &s[vstart..i];
+            i = (i + 1).min(s.len());
+            q
+        } else {
+            let vstart = i;
+            while i < s.len() && !matches!(s[i], b';' | b',' | b' ' | b'\t') {
+                i += 1;
+            }
+            &s[vstart..i]
+        };
+        if pname.len() == 2 && eq_ascii_ci_fast(pname, b"ma") {
+            max_age = Some(parse_u64_trusted(pval));
+        } else if pname.len() == 7 && eq_ascii_ci_fast(pname, b"persist") && pval == b"1" {
+            persist = true;
+        }
+        i = skip_ows(s, i);
+    }
+
+    Some((AltSvcEntry { protocol_id, authority, host, port, max_age, persist }, i))
+}
+
 /// Single parsed or constructed RFC 7838 alternative service entry (`protocol-id="alt-authority"; ...`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AltSvcEntry<'a> {
@@ -137,7 +201,7 @@ impl<'a> AltSvcEntry<'a> {
     }
 
     #[inline]
-    fn write_into(&self, s: &mut dyn ByteSink) -> Result<(), AltSvcError> {
+    fn write_into<S: ByteSink + ?Sized>(&self, s: &mut S) -> Result<(), AltSvcError> {
         ensure!(is_tchar(self.protocol_id), AltSvcError::InvalidProtocol);
         if let Some(h) = self.host {
             let bare = !h.is_empty() && if h[0] == b'[' { h[h.len() - 1] == b']' } else { !h.contains(&b':') };
@@ -161,15 +225,10 @@ impl<'a> AltSvcEntry<'a> {
         Ok(())
     }
 
-    #[inline(never)]
-    fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, AltSvcError> {
-        write_atomic(out, |s| self.write_into(s))
-    }
-
     /// Transactionally encodes this single `Alt-Svc` entry into `out`.
-    #[inline(always)]
+    #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, AltSvcError> {
-        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
+        write_atomic(out, |s| self.write_into(s))
     }
 }
 
@@ -187,7 +246,7 @@ impl<'a> Iterator for AltSvcIter<'a> {
         if self.rest.is_empty() {
             return None;
         }
-        let Ok((entry, end)) = scan_alt_entry(self.rest, 0) else {
+        let Some((entry, end)) = scan_alt_entry_trusted(self.rest) else {
             self.rest = b"";
             return None;
         };
@@ -280,8 +339,9 @@ impl<'a> TypedHeader<'a> for AltSvc<'a> {
     }
 }
 
-#[inline(never)]
-fn encode_entries_dyn(entries: &[AltSvcEntry<'_>], out: &mut dyn ByteSink) -> Result<usize, AltSvcError> {
+/// Transactionally encodes a non-empty slice of [`AltSvcEntry`] items into `out`.
+#[inline]
+pub fn encode_entries<S: ByteSink + ?Sized>(entries: &[AltSvcEntry<'_>], out: &mut S) -> Result<usize, AltSvcError> {
     ensure!(!entries.is_empty(), AltSvcError::Empty);
     write_atomic(out, |s| {
         for (idx, entry) in entries.iter().enumerate() {
@@ -292,10 +352,4 @@ fn encode_entries_dyn(entries: &[AltSvcEntry<'_>], out: &mut dyn ByteSink) -> Re
         }
         Ok(())
     })
-}
-
-/// Transactionally encodes a non-empty slice of [`AltSvcEntry`] items into `out`.
-#[inline(always)]
-pub fn encode_entries<S: ByteSink + ?Sized>(entries: &[AltSvcEntry<'_>], out: &mut S) -> Result<usize, AltSvcError> {
-    encode_entries_dyn(entries, &mut crate::sink::DynSinkRef(out))
 }

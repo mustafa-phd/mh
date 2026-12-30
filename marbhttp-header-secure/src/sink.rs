@@ -346,37 +346,35 @@ impl<S: ByteSink + ?Sized> ByteSink for DynSinkRef<'_, S> {
         self.0.try_extend_zeros(c)
     }
 }
-enum PercentEncodeErr {
-    Ctl,
-    Overflow,
-}
-crate::impl_from_sink_overflow!(PercentEncodeErr => Overflow);
-#[inline(never)]
-fn write_percent_encoded_core(input: &[u8], start: usize, out: &mut dyn ByteSink, is_ctl: fn(u8) -> bool, is_safe: &dyn Fn(u8) -> bool) -> Result<(), PercentEncodeErr> {
+#[inline]
+pub(crate) fn write_percent_encoded_from<const REJECT_CTL: bool, S: ByteSink + ?Sized, E: From<SinkOverflow>>(input: &[u8], start: usize, out: &mut S, safe_table: &[u8; 256], safe_mask: u8, ctl_err: E) -> Result<(), E> {
     let (len, mut run, mut i) = (input.len(), 0usize, start);
-    let (mut enc_buf, mut enc_len) = ([0u8; 64], 0usize);
+    let mut enc_buf = [0u8; 48];
     while i < len {
-        if enc_len == 0 {
-            while i + 8 <= len {
-                let w = crate::read_le_u64(input, i);
-                let ok = crate::_swar::word_has_mask(w, b'_') | crate::_swar::word_has_mask(w, b'.');
-                if (crate::swar_bad_alnum8(w) & !ok) != 0 {
-                    break;
-                }
-                i += 8;
-            }
-            if i >= len {
+        while i + 8 <= len {
+            let w = crate::read_le_u64(input, i);
+            let ok = crate::_swar::word_has_mask(w, b'_') | crate::_swar::word_has_mask(w, b'.');
+            if (crate::swar_bad_alnum8(w) & !ok) != 0 {
                 break;
             }
+            i += 8;
         }
-        let b = input[i];
-        if is_ctl(b) {
-            return Err(PercentEncodeErr::Ctl);
+        if i >= len {
+            break;
         }
-        if !is_safe(b) {
-            if i > run {
-                out.try_extend_from_slice(&input[run..i])?;
-            }
+        let mut b = input[i];
+        if REJECT_CTL && (b < 0x20 || b == 0x7F) {
+            return Err(ctl_err);
+        }
+        if (safe_table[b as usize] & safe_mask) != 0 {
+            i += 1;
+            continue;
+        }
+        if i > run {
+            out.try_extend_from_slice(&input[run..i])?;
+        }
+        let mut enc_len = 0usize;
+        loop {
             if enc_len + 3 > enc_buf.len() {
                 out.try_extend_from_slice(&enc_buf[..enc_len])?;
                 enc_len = 0;
@@ -386,34 +384,23 @@ fn write_percent_encoded_core(input: &[u8], start: usize, out: &mut dyn ByteSink
             enc_buf[enc_len + 2] = crate::_swar::HEX_UPPER_STATIC[(b & 0x0f) as usize];
             enc_len += 3;
             i += 1;
-            run = i;
-        } else if enc_len > 0 {
-            if enc_len == enc_buf.len() {
-                out.try_extend_from_slice(&enc_buf)?;
-                enc_len = 0;
-            } else {
-                enc_buf[enc_len] = b;
-                enc_len += 1;
-                i += 1;
-                run = i;
-                continue;
+            if i >= len {
+                break;
             }
-            i += 1;
-        } else {
-            i += 1;
+            let next = input[i];
+            if REJECT_CTL && (next < 0x20 || next == 0x7F) {
+                return Err(ctl_err);
+            }
+            if (safe_table[next as usize] & safe_mask) != 0 {
+                break;
+            }
+            b = next;
         }
-    }
-    if enc_len > 0 {
         out.try_extend_from_slice(&enc_buf[..enc_len])?;
-    } else if run < len {
+        run = i;
+    }
+    if run < len {
         out.try_extend_from_slice(&input[run..])?;
     }
     Ok(())
-}
-#[inline(always)]
-pub(crate) fn write_percent_encoded_from<E: From<SinkOverflow>>(input: &[u8], start: usize, out: &mut dyn ByteSink, is_ctl: fn(u8) -> bool, is_safe: impl Fn(u8) -> bool, ctl_err: E) -> Result<(), E> {
-    write_percent_encoded_core(input, start, out, is_ctl, &is_safe).map_err(|e| match e {
-        PercentEncodeErr::Ctl => ctl_err,
-        PercentEncodeErr::Overflow => E::from(SinkOverflow),
-    })
 }

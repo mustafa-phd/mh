@@ -342,9 +342,27 @@ pub mod _swar {
         let z = w ^ (c as u32 * 0x0101_0101);
         !(((z & 0x7f7f_7f7f).wrapping_add(0x7f7f_7f7f)) | z) & 0x8080_8080
     }
-    #[doc = "Returns `true` if `s` contains any ASCII uppercase letter (`A..=Z`) using 8-byte SWAR."]
+    #[inline(always)]
+    fn has_ascii_upper16(c: &[u8; 16]) -> bool {
+        let mut r = [0u8; 16];
+        for i in 0..16 {
+            r[i] = 1u8.saturating_sub(c[i].wrapping_sub(b'A').saturating_sub(25));
+        }
+        super::is_nonzero16(r)
+    }
+    #[doc = "Returns `true` if `s` contains any ASCII uppercase letter (`A..=Z`) using 16-byte SIMD / 8-byte SWAR."]
     #[inline(always)]
     pub fn has_ascii_upper(s: &[u8]) -> bool {
+        let len = s.len();
+        if len >= 16 {
+            let (chunks, rem) = s.as_chunks::<16>();
+            for c in chunks {
+                if has_ascii_upper16(c) {
+                    return true;
+                }
+            }
+            return !rem.is_empty() && has_ascii_upper16(super::chunk16(s, len - 16));
+        }
         let (chunks, rem) = s.as_chunks::<8>();
         for &c in chunks {
             let w = u64::from_ne_bytes(c);
@@ -355,11 +373,20 @@ pub mod _swar {
         }
         rem.iter().any(u8::is_ascii_uppercase)
     }
-    #[doc = "Copies `src` into `dst[..src.len()]`, lowercasing ASCII `A..=Z` using 8-byte SWAR with a `0x7F` lane mask to prevent carry propagation from non-ASCII bytes."]
+    #[doc = "Copies `src` into `dst[..src.len()]`, lowercasing ASCII `A..=Z` using 16-byte SIMD / 8-byte SWAR."]
     #[inline(always)]
     pub fn copy_lower_ascii_swar(dst: &mut [u8], src: &[u8]) {
-        let (dst_chunks, dst_rem) = dst[..src.len()].as_chunks_mut::<8>();
-        let (src_chunks, src_rem) = src.as_chunks::<8>();
+        let (dst_chunks16, dst_tail16) = dst[..src.len()].as_chunks_mut::<16>();
+        let (src_chunks16, src_tail16) = src.as_chunks::<16>();
+        for (dc, &sc) in dst_chunks16.iter_mut().zip(src_chunks16) {
+            for i in 0..16 {
+                let b = sc[i];
+                let is_upper = 1u8.saturating_sub(b.wrapping_sub(b'A').saturating_sub(25));
+                dc[i] = b | (is_upper << 5);
+            }
+        }
+        let (dst_chunks, dst_rem) = dst_tail16.as_chunks_mut::<8>();
+        let (src_chunks, src_rem) = src_tail16.as_chunks::<8>();
         for (dc, &sc) in dst_chunks.iter_mut().zip(src_chunks) {
             let w = u64::from_ne_bytes(sc);
             let lo = w & 0x7f7f_7f7f_7f7f_7f7f;
@@ -998,23 +1025,39 @@ fn eq_ascii_ci_u32<const FORBID_DELIM: bool>(wa: u32, wb: u32) -> bool {
     ((diff << 2) & !((!lc) & (lo + 0x1f1f_1f1f) & !(lo + 0x0505_0505) & 0x8080_8080)) == 0
 }
 #[inline(always)]
+fn eq_ascii_ci_16<const FORBID_DELIM: bool>(a: &[u8; 16], b: &[u8; 16]) -> bool {
+    let mut bad = [0u8; 16];
+    for i in 0..16 {
+        let (ca, cb) = (a[i], b[i]);
+        let diff = ca ^ cb;
+        let lc = ca | 0x20;
+        let not_alpha = lc.wrapping_sub(b'a').saturating_sub(25);
+        let mut lane = (diff & !0x20) | if (diff & 0x20) != 0 { not_alpha } else { 0 };
+        if FORBID_DELIM {
+            lane |= u8::from(ca == b':' || ca == b'\r' || ca == b'\n');
+        }
+        bad[i] = lane;
+    }
+    !is_nonzero16(bad)
+}
+#[inline(always)]
 pub(crate) fn eq_ascii_ci_fast_ex<const FORBID_DELIM: bool>(a: &[u8], b: &[u8]) -> bool {
     let len = a.len();
     if len != b.len() {
         return false;
     }
-    if len >= 8 {
-        if len <= 16 {
-            return eq_ascii_ci_u64::<FORBID_DELIM>(read_le_u64(a, 0), read_le_u64(b, 0)) && eq_ascii_ci_u64::<FORBID_DELIM>(read_le_u64(a, len - 8), read_le_u64(b, len - 8));
-        }
+    if len >= 16 {
         let mut i = 0usize;
-        while i + 8 <= len {
-            if !eq_ascii_ci_u64::<FORBID_DELIM>(read_le_u64(a, i), read_le_u64(b, i)) {
+        while i + 16 <= len {
+            if !eq_ascii_ci_16::<FORBID_DELIM>(chunk16(a, i), chunk16(b, i)) {
                 return false;
             }
-            i += 8;
+            i += 16;
         }
-        return eq_ascii_ci_u64::<FORBID_DELIM>(read_le_u64(a, len - 8), read_le_u64(b, len - 8));
+        return i == len || eq_ascii_ci_16::<FORBID_DELIM>(chunk16(a, len - 16), chunk16(b, len - 16));
+    }
+    if len >= 8 {
+        return eq_ascii_ci_u64::<FORBID_DELIM>(read_le_u64(a, 0), read_le_u64(b, 0)) && eq_ascii_ci_u64::<FORBID_DELIM>(read_le_u64(a, len - 8), read_le_u64(b, len - 8));
     }
     if len >= 4 {
         return eq_ascii_ci_u32::<FORBID_DELIM>(read_le_u32(a, 0), read_le_u32(b, 0)) && eq_ascii_ci_u32::<FORBID_DELIM>(read_le_u32(a, len - 4), read_le_u32(b, len - 4));
@@ -1509,6 +1552,15 @@ pub(crate) fn us16(c: &[u8; 16]) -> [u8; 16] {
     let mut r = [0u8; 16];
     for i in 0..16 {
         r[i] = if c[i] == b'_' { 0xff } else { 0 };
+    }
+    r
+}
+#[inline(always)]
+pub(crate) fn us16_mask16(c: &[u8; 16], mask: &[u8; 16]) -> [u8; 16] {
+    let u = us16(c);
+    let mut r = [0u8; 16];
+    for i in 0..16 {
+        r[i] = u[i] & mask[i];
     }
     r
 }

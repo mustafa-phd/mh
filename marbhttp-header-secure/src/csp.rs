@@ -583,14 +583,34 @@ impl<'a> CspPolicy<'a> {
 
     #[inline]
     fn find_directive(&self, target: &[u8]) -> Option<(&'a [u8], &'a [u8])> {
-        let mut rest = self.raw;
-        while let Some(seg) = split_next_byte(&mut rest, b';') {
-            if let Some((name, value)) = split_directive_seg(seg)
-                && name.len() == target.len()
-                && eq_ascii_ci_fast(name, target)
-            {
-                return Some((name, value));
+        let bytes = self.raw;
+        let len = bytes.len();
+        let target_len = target.len();
+        let mut i = 0usize;
+        while i < len {
+            while i < len && is_csp_ws(bytes[i]) {
+                i += 1;
             }
+            if i >= len {
+                break;
+            }
+            if bytes[i] == b';' {
+                i += 1;
+                continue;
+            }
+            let name_start = i;
+            while i < len && !is_csp_ws(bytes[i]) && bytes[i] != b';' {
+                i += 1;
+            }
+            let name = &bytes[name_start..i];
+            if name.len() == target_len && eq_ascii_ci_fast(name, target) {
+                let seg_end = _swar::find_byte_from_swar(bytes, i, b';').unwrap_or(len);
+                return Some((name, trim_ows(&bytes[i..seg_end])));
+            }
+            let Some(semi) = _swar::find_byte_from_swar(bytes, i, b';') else {
+                break;
+            };
+            i = semi + 1;
         }
         None
     }
@@ -760,8 +780,8 @@ fn write_directive_parts<S: ByteSink + ?Sized>(s: &mut S, need_semi: bool, name:
     Ok(())
 }
 
-#[inline(never)]
-fn write_directive_dyn(out: &mut dyn ByteSink, need_semi: bool, name: &[u8], sources: &[CspSource<'_>], extra: Option<CspSource<'_>>) -> Result<(), CspError> {
+#[inline]
+fn write_directive_inner<S: ByteSink + ?Sized>(out: &mut S, need_semi: bool, name: &[u8], sources: &[CspSource<'_>], extra: Option<CspSource<'_>>) -> Result<(), CspError> {
     let mut total_len = if need_semi { 2 } else { 0 } + name.len();
     for src in sources.iter().copied().chain(extra) {
         total_len += 1 + validate_csp_source(src)?;
@@ -809,7 +829,7 @@ impl<'s, S: ByteSink + ?Sized> CspBuilder<'s, S> {
 
     #[inline(always)]
     fn write_directive(&mut self, name: &[u8], sources: &[CspSource<'_>], extra: Option<CspSource<'_>>) -> Result<&mut Self, CspError> {
-        write_directive_dyn(&mut crate::sink::DynSinkRef(self.out), self.has_directive_in_policy, name, sources, extra)?;
+        write_directive_inner(self.out, self.has_directive_in_policy, name, sources, extra)?;
         self.has_directive_in_policy = true;
         self.has_policy = true;
         Ok(self)
