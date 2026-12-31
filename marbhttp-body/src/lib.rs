@@ -1084,6 +1084,30 @@ pub mod encode {
             }
             Ok(total)
         }
+        #[cfg(feature = "std")]
+        #[inline(always)]
+        pub(crate) fn begin_vectored_chunk(&mut self, payload_len: usize) -> Result<([u8; 18], u8, usize), EE> {
+            bail_if!(self.is_finished(), EE::AlreadyFinished);
+            let (hdr, hdr_start) = format_chunk_header(payload_len);
+            let hdr_len = 18 - usize::from(hdr_start);
+            let wire_len = hdr_len.checked_add(payload_len).and_then(|n| n.checked_add(2)).ok_or(EE::SinkOverflow)?;
+            (self.a, self.b) = (self.a + payload_len as u64, self.b + wire_len as u64);
+            Ok((hdr, hdr_start, wire_len))
+        }
+        #[cfg(feature = "std")]
+        #[inline]
+        pub(crate) fn validate_and_finish_trailers<'a>(&mut self, trailers: &[(&'a [u8], &'a [u8])]) -> Result<usize, EE> {
+            bail_if!(self.is_finished(), EE::AlreadyFinished);
+            bail_if!(self.kind() != BE_CHUNKED, EE::InvalidFraming);
+            let policy = &self.policy;
+            let mut total_bytes = 0usize;
+            for (idx, &(name, value)) in trailers.iter().enumerate() {
+                let _ = validate_outbound_trailer(idx + 1, &mut total_bytes, name, value, &mut |cnt, tb, n, v, has_us| policy.check_trailer(cnt, tb, n, v, has_us))?;
+            }
+            let wire_len = total_bytes.checked_add(5).ok_or(EE::SinkOverflow)?;
+            (self.b, self.state) = (self.b + wire_len as u64, self.state | BE_FINISHED);
+            Ok(wire_len)
+        }
         #[doc = "Creates a new unified body encoder for `framing` and trailer [`EncodePolicy`]."]
         #[inline(always)]
         pub const fn with_policy(framing: Framing, policy: P) -> Self {
