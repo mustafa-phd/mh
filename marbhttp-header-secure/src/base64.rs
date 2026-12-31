@@ -4,7 +4,6 @@
 //! `auth`, `websocket`, `csp`, and `sfv`/`priority`, plus unpadded Base64URL helpers for `h2c`.
 
 use crate::{bad_b64_16, chunk16, is_nonzero16, or16, scan_all_16, CF_SFV_B64, CHAR_FLAGS};
-
 /// Constant-time standard Base64 character decoder returning `(6-bit value, 0x00 if valid else 0xFF)`.
 #[inline(always)]
 pub fn ct_val(b: u8) -> (u8, u8) {
@@ -17,7 +16,6 @@ pub fn ct_val(b: u8) -> (u8, u8) {
     );
     ((m_up & b.wrapping_sub(b'A')) | (m_lo & b.wrapping_sub(b'a' - 26)) | (m_dg & b.wrapping_add(4)) | (m_pl & 62) | (m_sl & 63), !(m_up | m_lo | m_dg | m_pl | m_sl))
 }
-
 /// Constant-time standard Base64 6-bit value encoder.
 #[inline(always)]
 pub fn ct_enc(v: u8) -> u8 {
@@ -28,7 +26,6 @@ pub fn ct_enc(v: u8) -> u8 {
         .wrapping_sub(0u8.wrapping_sub(u8::from(x >= 62)) & 15)
         .wrapping_add(0u8.wrapping_sub(u8::from(x == 63)) & 3)
 }
-
 /// Returns the valid trailing `'='` padding count (`0`, `1`, or `2`) for a non-empty multiple-of-4 Base64 slice.
 #[inline(always)]
 pub fn pad_len(b: &[u8]) -> Option<usize> {
@@ -39,7 +36,6 @@ pub fn pad_len(b: &[u8]) -> Option<usize> {
     let pad = usize::from(b[len - 1] == b'=') + usize::from(b[len - 2] == b'=');
     (!(pad == 1 && b[len - 2] == b'=')).then_some(pad)
 }
-
 /// Returns `true` when canonical non-zero trailing padding bits are clear for a standard Base64 slice with `pad` trailing `'='`.
 #[inline(always)]
 pub fn trailing_bits_ok(b: &[u8], pad: usize) -> bool {
@@ -52,13 +48,11 @@ pub fn trailing_bits_ok(b: &[u8], pad: usize) -> bool {
         true
     }
 }
-
 /// Decodes four 6-bit Base64 values into 3 output bytes.
 #[inline(always)]
 pub fn decode_quad([v0, v1, v2, v3]: [u8; 4], out: &mut [u8]) {
     (out[0], out[1], out[2]) = ((v0 << 2) | (v1 >> 4), (v1 << 4) | (v2 >> 2), (v2 << 6) | v3);
 }
-
 /// Constant-time decodes 16 standard Base64 characters into 12 bytes, accumulating invalid-byte masks into `err_acc`.
 #[inline(always)]
 pub fn decode_16(inp: &[u8; 16], out: &mut [u8; 12], err_acc: &mut [u8; 16]) {
@@ -72,12 +66,10 @@ pub fn decode_16(inp: &[u8; 16], out: &mut [u8; 12], err_acc: &mut [u8; 16]) {
         decode_quad([v[q * 4], v[q * 4 + 1], v[q * 4 + 2], v[q * 4 + 3]], &mut out[q * 3..q * 3 + 3]);
     }
 }
-
 #[inline(always)]
 fn pack_3(b0: u8, b1: u8, b2: u8) -> [u8; 4] {
     [b0 >> 2, ((b0 & 3) << 4) | (b1 >> 4), ((b1 & 0xF) << 2) | (b2 >> 6), b2 & 0x3F]
 }
-
 /// Constant-time encodes 12 bytes into 16 standard Base64 characters.
 #[inline(always)]
 pub fn encode_12(inp: &[u8; 12], out: &mut [u8; 16]) {
@@ -89,7 +81,6 @@ pub fn encode_12(inp: &[u8; 12], out: &mut [u8; 16]) {
         out[i] = ct_enc(idx[i]);
     }
 }
-
 /// Constant-time encodes 3 bytes into 4 standard Base64 characters.
 #[inline(always)]
 pub fn encode_3(inp: &[u8; 3], out: &mut [u8; 4]) {
@@ -98,7 +89,6 @@ pub fn encode_3(inp: &[u8; 3], out: &mut [u8; 4]) {
         out[i] = ct_enc(idx[i]);
     }
 }
-
 /// Constant-time encodes complete 3-byte groups of `src` into `dst`, returning `(remaining_bytes, bytes_written)`.
 #[inline(never)]
 pub fn encode_slice<'a>(src: &'a [u8], mut dst: &mut [u8]) -> (&'a [u8], usize) {
@@ -115,7 +105,6 @@ pub fn encode_slice<'a>(src: &'a [u8], mut dst: &mut [u8]) -> (&'a [u8], usize) 
     }
     (rem3, written)
 }
-
 /// Constant-time encodes a 1- or 2-byte trailing remainder into 4 padded standard Base64 characters in `dst`.
 #[inline(always)]
 pub fn encode_tail(rem: &[u8], dst: &mut [u8]) {
@@ -124,7 +113,6 @@ pub fn encode_tail(rem: &[u8], dst: &mut [u8]) {
         (dst[0], dst[1], dst[2], dst[3]) = (ct_enc(b0 >> 2), ct_enc(((b0 & 3) << 4) | (b1 >> 4)), if rem.len() > 1 { ct_enc((b1 & 0xF) << 2) } else { b'=' }, b'=');
     }
 }
-
 /// Constant-time encodes `src` into `dst` as padded standard Base64, returning bytes written.
 #[inline]
 pub fn encode_standard(src: &[u8], dst: &mut [u8]) -> usize {
@@ -136,7 +124,6 @@ pub fn encode_standard(src: &[u8], dst: &mut [u8]) -> usize {
         wi + 4
     }
 }
-
 /// Constant-time decodes padded standard Base64 `encoded` into `out`, returning `(decoded_len, bad_mask)` or `None` if `encoded` has invalid length/padding or `out` is too small.
 #[inline]
 pub fn decode_standard_ct(encoded: &[u8], out: &mut [u8]) -> Option<(usize, u8)> {
@@ -171,7 +158,6 @@ pub fn decode_standard_ct(encoded: &[u8], out: &mut [u8]) -> Option<(usize, u8)>
     }
     Some((out_len, bad))
 }
-
 /// Returns `true` when every byte in `body` is in the standard Base64 alphabet (`A-Za-z0-9+/`).
 #[inline]
 pub fn is_valid_standard_body(body: &[u8]) -> bool {
@@ -185,7 +171,6 @@ pub fn is_valid_standard_body(body: &[u8]) -> bool {
         body.iter().all(|&c| (CHAR_FLAGS[c as usize] & CF_SFV_B64) != 0)
     }
 }
-
 /// Validates a canonical standard Base64 slice (with optional `allow_empty` for RFC 9651 Byte Sequences).
 #[inline]
 pub fn is_valid_standard(b: &[u8], allow_empty: bool) -> bool {
@@ -195,13 +180,11 @@ pub fn is_valid_standard(b: &[u8], allow_empty: bool) -> bool {
     let Some(pad) = pad_len(b) else { return false };
     is_valid_standard_body(&b[..b.len() - pad]) && trailing_bits_ok(b, pad)
 }
-
 /// Validates a fixed-length canonical standard Base64 token with exact expected padding (`expected_pad`).
 #[inline]
 pub fn is_valid_standard_fixed(s: &[u8], expected_len: usize, expected_pad: usize) -> bool {
     s.len() == expected_len && pad_len(s) == Some(expected_pad) && trailing_bits_ok(s, expected_pad) && is_valid_standard_body(&s[..expected_len - expected_pad])
 }
-
 #[inline(always)]
 fn bad_csp_b64_only_16(c: &[u8; 16]) -> [u8; 16] {
     let mut bad = [0u8; 16];
@@ -211,7 +194,6 @@ fn bad_csp_b64_only_16(c: &[u8; 16]) -> [u8; 16] {
     }
     bad
 }
-
 #[inline(always)]
 fn bad_csp_b64_16(c: &[u8; 16]) -> ([u8; 16], [u8; 16]) {
     let (mut bad, mut url) = ([0u8; 16], [0u8; 16]);
@@ -224,7 +206,6 @@ fn bad_csp_b64_16(c: &[u8; 16]) -> ([u8; 16], [u8; 16]) {
     }
     (bad, url)
 }
-
 /// Validates a CSP Level 3 Base64 / Base64URL nonce or digest token.
 #[inline]
 pub fn is_valid_csp_token(val: &[u8]) -> bool {
@@ -291,7 +272,6 @@ pub fn is_valid_csp_token(val: &[u8]) -> bool {
         url
     }
 }
-
 static B64URL_ENC: crate::Aligned64<[u8; 64]> = crate::Aligned64(*b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_");
 static B64URL_DEC: crate::Aligned64<[u8; 128]> = crate::Aligned64({
     let (mut t, mut i) = ([0xFFu8; 128], 0usize);
@@ -305,19 +285,16 @@ static B64URL_DEC: crate::Aligned64<[u8; 128]> = crate::Aligned64({
     (t[b'-' as usize], t[b'_' as usize]) = (62, 63);
     t
 });
-
 /// Decodes a single Base64URL character (`A-Za-z0-9-_`) to `0..=63`, or `0xFF` if invalid.
 #[inline(always)]
 pub fn url_dec(b: u8) -> u8 {
     B64URL_DEC[(b & 0x7F) as usize] | ((b as i8 >> 7) as u8)
 }
-
 /// Encodes a 6-bit value (`0..=63`) as a Base64URL character.
 #[inline(always)]
 pub fn url_enc(v: u8) -> u8 {
     B64URL_ENC[(v & 0x3F) as usize]
 }
-
 /// Returns the unpadded Base64URL encoded length for `n` raw bytes.
 #[inline(always)]
 pub const fn url_nopad_encoded_len(n: usize) -> usize {
@@ -328,7 +305,6 @@ pub const fn url_nopad_encoded_len(n: usize) -> usize {
             _ => 3,
         }
 }
-
 /// Returns the unpadded Base64URL decoded length for `n` encoded bytes, or `None` if `n % 4 == 1`.
 #[inline(always)]
 pub const fn url_nopad_decoded_len(n: usize) -> Option<usize> {
@@ -339,7 +315,6 @@ pub const fn url_nopad_decoded_len(n: usize) -> Option<usize> {
         Some((n / 4) * 3 + r.saturating_sub(1))
     }
 }
-
 /// Decodes unpadded Base64URL `input` into `out`, rolling back `out` on error.
 #[inline(never)]
 pub fn decode_url_nopad_into_sink<E: From<crate::SinkOverflow>>(input: &[u8], out: &mut dyn crate::ByteSink, invalid_err: E) -> Result<usize, E> {
@@ -363,7 +338,6 @@ pub fn decode_url_nopad_into_sink<E: From<crate::SinkOverflow>>(input: &[u8], ou
     }
     Ok(dl)
 }
-
 /// Encodes `input` as unpadded Base64URL into `out`, rolling back `out` on sink overflow.
 #[inline(never)]
 pub fn encode_url_nopad_into_sink(input: &[u8], out: &mut dyn crate::ByteSink) -> Result<usize, crate::SinkOverflow> {
@@ -382,7 +356,6 @@ pub fn encode_url_nopad_into_sink(input: &[u8], out: &mut dyn crate::ByteSink) -
     }
     Ok(el)
 }
-
 /// Encodes `src` as unpadded Base64URL into `dst`, returning the number of bytes written or `None` if `dst` is too small.
 #[inline]
 pub fn encode_url_nopad_into(src: &[u8], dst: &mut [u8]) -> Option<usize> {
@@ -407,7 +380,6 @@ pub fn encode_url_nopad_into(src: &[u8], dst: &mut [u8]) -> Option<usize> {
     }
     Some(out_len)
 }
-
 /// Decodes unpadded canonical Base64URL `src` into `dst`, returning the decoded length or `None` on invalid alphabet, length, non-canonical trailing bits, or insufficient `dst` capacity.
 #[inline]
 pub fn decode_url_nopad_into(src: &[u8], dst: &mut [u8]) -> Option<usize> {

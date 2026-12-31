@@ -746,3 +746,234 @@ pub fn validate_zlib_header_bytes(cmf: u8, flg: u8) -> Option<u8>
     }
 }
 
+/// Classifies an ASCII case-insensitive HTTP `Content-Encoding` token:
+/// `1 = identity`, `2 = gzip` / `x-gzip`, `3 = deflate`, `4 = zstd`, `5 = br`, `0 = Unsupported`,
+/// matching `marbhttp-body/src/codec.rs::ContentEncoding`.
+#[total]
+pub fn classify_content_encoding_token(buf: &[u8]) -> u8
+    ensures { result ≤ 5 }
+    ensures { length buf.now < 2 → result ≡ 0 }
+    ensures { length buf.now > 8 → result ≡ 0 }
+{
+    let n = buf.len();
+    if n == 2 && (buf[0] | 32) == 98 && (buf[1] | 32) == 114 {
+        5
+    } else if n == 4
+        && (buf[0] | 32) == 103
+        && (buf[1] | 32) == 122
+        && (buf[2] | 32) == 105
+        && (buf[3] | 32) == 112
+    {
+        2
+    } else if n == 4
+        && (buf[0] | 32) == 122
+        && (buf[1] | 32) == 115
+        && (buf[2] | 32) == 116
+        && (buf[3] | 32) == 100
+    {
+        4
+    } else if n == 6
+        && (buf[0] | 32) == 120
+        && buf[1] == 45
+        && (buf[2] | 32) == 103
+        && (buf[3] | 32) == 122
+        && (buf[4] | 32) == 105
+        && (buf[5] | 32) == 112
+    {
+        2
+    } else if n == 7
+        && (buf[0] | 32) == 100
+        && (buf[1] | 32) == 101
+        && (buf[2] | 32) == 102
+        && (buf[3] | 32) == 108
+        && (buf[4] | 32) == 97
+        && (buf[5] | 32) == 116
+        && (buf[6] | 32) == 101
+    {
+        3
+    } else if n == 8
+        && (buf[0] | 32) == 105
+        && (buf[1] | 32) == 100
+        && (buf[2] | 32) == 101
+        && (buf[3] | 32) == 110
+        && (buf[4] | 32) == 116
+        && (buf[5] | 32) == 105
+        && (buf[6] | 32) == 116
+        && (buf[7] | 32) == 121
+    {
+        1
+    } else {
+        0
+    }
+}
+
+/// Models `AllowedEncodings::allows` O(1) bitmask membership check for encoding tag `1..=5`
+/// (`1=Identity`, `2=Gzip`, `3=Deflate`, `4=Zstd`, `5=Br`),
+/// matching `marbhttp-body/src/codec.rs::AllowedEncodings`.
+#[total]
+pub fn allowed_encodings_bitmask_allows(mask: u8, enc_tag: u8) -> bool
+    ensures { enc_tag ≡ 0 → result ≡ false }
+    ensures { enc_tag > 5 → result ≡ false }
+{
+    if enc_tag == 0 || enc_tag > 5 {
+        false
+    } else {
+        let bit: u8 = 1u8 << (enc_tag - 1);
+        (mask & bit) != 0
+    }
+}
+
+/// Computes exact RFC 8878 §3.1.1.1.1 Zstandard Frame Content Size (FCS) field byte length
+/// (`0, 1, 2, 4, 8`) from `(fcs_flag, single_segment)`,
+/// matching `marbhttp-body/src/zstd.rs::parse_frame_header_bytes`.
+#[total]
+pub fn zstd_fcs_field_len(fcs_flag: u8, single_segment: bool) -> usize
+    requires { fcs_flag ≤ 3 }
+    ensures { result ≤ 8 }
+    ensures { fcs_flag ≡ 1 → result ≡ 2 }
+    ensures { fcs_flag ≡ 2 → result ≡ 4 }
+    ensures { fcs_flag ≡ 3 → result ≡ 8 }
+{
+    if fcs_flag == 0 {
+        if single_segment { 1 } else { 0 }
+    } else if fcs_flag == 1 {
+        2
+    } else if fcs_flag == 2 {
+        4
+    } else {
+        8
+    }
+}
+
+/// Computes exact RFC 8878 §3.1.1.1.1 Zstandard Dictionary ID field byte length (`0, 1, 2, 4`),
+/// matching `marbhttp-body/src/zstd.rs::parse_frame_header_bytes`.
+#[total]
+pub fn zstd_did_field_len(did_flag: u8) -> usize
+    requires { did_flag ≤ 3 }
+    ensures { result ≤ 4 }
+    ensures { did_flag ≡ 0 → result ≡ 0 }
+    ensures { did_flag ≡ 3 → result ≡ 4 }
+{
+    if did_flag == 0 {
+        0
+    } else if did_flag == 1 {
+        1
+    } else if did_flag == 2 {
+        2
+    } else {
+        4
+    }
+}
+
+/// Decodes an RFC 8878 §3.1.1.4 2-byte Frame Content Size field (`raw_u16 + 256`),
+/// matching `marbhttp-body/src/zstd.rs::parse_frame_header_bytes`.
+#[total]
+pub fn zstd_fcs_two_byte_value(lo: u8, hi: u8) -> u64
+    ensures { (256 ≤ result) × (result ≤ 65791) }
+{
+    let raw = (lo as u64) + ((hi as u64) * 256);
+    raw + 256
+}
+
+/// Models `XxHash64::fill_pending` 32-byte stripe accumulator transition: returns `(flushed, consumed, next_mem_len)`
+/// guaranteeing `next_mem_len < 32` and `consumed <= input_len`,
+/// matching `marbhttp-body/src/zstd.rs::XxHash64`.
+#[total]
+pub fn zstd_xxh64_stripe_fill_step(mem_len: usize, input_len: usize) -> (bool, usize, usize)
+    requires { mem_len < 32 }
+    ensures { result.2 < 32 }
+    ensures { result.1 ≤ input_len }
+{
+    let need = 32 - mem_len;
+    if input_len < need {
+        (false, input_len, mem_len + input_len)
+    } else {
+        (true, need, 0)
+    }
+}
+
+/// Validates RFC 8878 §3.1.1.3.2.1 Zstandard Literal Length (`<= 35`) and Match Length (`<= 52`)
+/// symbol table indices, matching `marbhttp-body/src/zstd.rs::LL_BASE` and `marbhttp-body/src/zstd.rs::ML_BASE`.
+#[total]
+pub fn zstd_ll_ml_codes_valid(ll_code: u8, ml_code: u8) -> bool
+    ensures { ll_code > 35 → result ≡ false }
+    ensures { ml_code > 52 → result ≡ false }
+{
+    ll_code <= 35 && ml_code <= 52
+}
+
+/// Enforces `DEFAULT_MAX_ZSTD_DICT_BYTES` (`8 MiB = 8_388_608`),
+/// matching `marbhttp-body/src/zstd.rs::DEFAULT_MAX_ZSTD_DICT_BYTES`.
+#[total]
+pub fn zstd_dict_size_within_default(dict_len: usize) -> bool
+    ensures { result ≡ true ↔ dict_len ≤ 8_388_608 }
+{
+    dict_len <= 8_388_608
+}
+
+/// Enforces `BrotliSharedDictionary::with_max_size` (`dict_len <= max_dict_bytes` and
+/// `DEFAULT_MAX_BROTLI_DICT_BYTES = 16 MiB`),
+/// matching `marbhttp-body/src/brotli.rs::BrotliSharedDictionary` and `marbhttp-body/src/brotli.rs::DEFAULT_MAX_BROTLI_DICT_BYTES`.
+#[total]
+pub fn brotli_shared_dict_size_valid(dict_len: usize, max_dict_bytes: usize) -> bool
+    ensures { dict_len > max_dict_bytes → result ≡ false }
+    ensures { dict_len ≤ max_dict_bytes → result ≡ true }
+{
+    dict_len <= max_dict_bytes
+}
+
+/// Validates an RFC 7932 Appendix B Brotli static dictionary transform ID (`< 121`),
+/// matching `marbhttp-body/src/brotli.rs::TRANSFORM_SPEC`.
+#[total]
+pub fn brotli_transform_id_valid(transform_id: usize) -> bool
+    ensures { result ≡ true ↔ transform_id < 121 }
+{
+    transform_id < 121
+}
+
+/// Validates an RFC 7932 Appendix A Brotli static dictionary word length (`4..=24`) and byte range
+/// `[offset, offset + word_len)` within the `122_784`-byte static dictionary,
+/// matching `marbhttp-body/src/brotli.rs::DICT_MIN_LEN` and `marbhttp-body/src/brotli.rs::DICT_MAX_LEN`.
+#[total]
+pub fn brotli_static_dict_slice_valid(offset: usize, word_len: usize) -> bool
+    ensures { word_len < 4 → result ≡ false }
+    ensures { word_len > 24 → result ≡ false }
+{
+    word_len >= 4 && word_len <= 24 && offset <= 122_784 - word_len
+}
+
+/// Validates RFC 1951 §3.2.7 Deflate dynamic Huffman table counts (`hlit in 257..=286`,
+/// `hdist in 1..=30`, `hclen in 4..=19`, `hlit + hdist <= 316`),
+/// matching `marbhttp-body/src/codec.rs::DeflateDecoder`.
+#[total]
+pub fn deflate_hlit_hdist_hclen_bounds(hlit: usize, hdist: usize, hclen: usize) -> bool
+    ensures { hlit < 257 → result ≡ false }
+    ensures { hlit > 286 → result ≡ false }
+    ensures { hdist < 1 → result ≡ false }
+    ensures { hdist > 30 → result ≡ false }
+    ensures { hclen < 4 → result ≡ false }
+    ensures { hclen > 19 → result ≡ false }
+{
+    hlit >= 257 && hlit <= 286 && hdist >= 1 && hdist <= 30 && hclen >= 4 && hclen <= 19
+}
+
+/// Validates RFC 1951 §3.2.6 Deflate fixed/dynamic literal-length (`0..=285`) and distance
+/// (`0..=29`) Huffman symbol indices (rejecting unused codes `286..=287` and `30..=31`),
+/// matching `marbhttp-body/src/codec.rs::DeflateDecoder`.
+#[total]
+pub fn deflate_symbol_codes_valid(litlen_sym: u16, dist_sym: u8) -> bool
+    ensures { litlen_sym > 285 → result ≡ false }
+    ensures { dist_sym > 29 → result ≡ false }
+{
+    litlen_sym <= 285 && dist_sym <= 29
+}
+
+/// Validates RFC 1952 §2.3.1 Gzip trailer `ISIZE` (`total_out mod 2^32 == trailer_isize`),
+/// matching `marbhttp-body/src/codec.rs::GzipDecoder`.
+#[total]
+pub fn gzip_trailer_isize_matches(total_out: u64, trailer_isize: u32) -> bool
+    ensures { (total_out % 4_294_967_296) ≡ trailer_isize → result ≡ true }
+{
+    (total_out as u32) == trailer_isize
+}
+

@@ -293,62 +293,18 @@ fn vectored_frame_segments_wire_equivalence_and_zero_copy() {
 #[cfg(feature = "std")]
 #[test]
 fn vectored_write_all_handles_partial_writes_interrupted_and_write_zero() {
-    struct PartialWriter {
-        out: Vec<u8>,
-        max_step: usize,
-        interrupt_next: bool,
-        force_zero: bool,
-    }
-    impl std::io::Write for PartialWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            if self.force_zero {
-                return Ok(0);
-            }
-            if self.interrupt_next {
-                self.interrupt_next = false;
-                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "EINTR"));
-            }
-            let n = buf.len().min(self.max_step);
-            self.out.extend_from_slice(&buf[..n]);
-            Ok(n)
-        }
-        fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
-            if self.force_zero {
-                return Ok(0);
-            }
-            if self.interrupt_next {
-                self.interrupt_next = false;
-                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "EINTR"));
-            }
-            let mut rem = self.max_step;
-            let mut written = 0usize;
-            for b in bufs {
-                if rem == 0 {
-                    break;
-                }
-                let take = b.len().min(rem);
-                self.out.extend_from_slice(&b[..take]);
-                written += take;
-                rem -= take;
-            }
-            Ok(written)
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     let segs = FrameSegments::encode_data(9, true, b"partial-vectored-payload-0123456789", 6).unwrap();
     let mut expected = Vec::new();
     encode_frame(&Frame::Data { stream_id: 9, end_stream: true, data: b"partial-vectored-payload-0123456789", pad_len: 6 }, &mut expected).unwrap();
 
     for step in [1usize, 2, 3, 7, 13] {
-        let mut w = PartialWriter { out: Vec::new(), max_step: step, interrupt_next: true, force_zero: false };
+        let mut w = super::common::ShortWriter::new(step);
+        w.interrupt_once = true;
         assert_eq!(segs.write_vectored_all(&mut w).unwrap(), expected.len());
         assert_eq!(w.out, expected);
     }
 
-    let mut zero_w = PartialWriter { out: Vec::new(), max_step: 4, interrupt_next: false, force_zero: true };
+    let mut zero_w = super::common::ShortWriter::new(0);
     assert_eq!(segs.write_vectored_all(&mut zero_w).unwrap_err().kind(), std::io::ErrorKind::WriteZero);
 }
 

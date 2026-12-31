@@ -985,12 +985,12 @@ pub(crate) fn eq_ascii_7(s: &[u8], a: &[u8; 4], b: &[u8; 4]) -> bool {
     s.len() == 7 && eq_ascii_4(s, 0, a) && eq_ascii_4(s, 3, b)
 }
 #[inline(always)]
-pub(crate) const fn eq_ascii_lower_const<const N: usize>(a: &[u8], lower: &[u8; N]) -> bool {
-    if a.len() != N {
+pub(crate) const fn eq_ascii_lower_const(a: &[u8], lower: &[u8]) -> bool {
+    if a.len() != lower.len() {
         return false;
     }
     let mut i = 0;
-    while i < N {
+    while i < lower.len() {
         let (c, l) = (a[i], lower[i]);
         if l >= b'a' && l <= b'z' {
             if (c | 0x20) != l {

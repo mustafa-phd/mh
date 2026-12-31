@@ -213,10 +213,7 @@ impl<'a, S: ByteSink + ?Sized> H1Stage<'a, S> {
     #[cold]
     #[inline(never)]
     fn push_slow(&mut self, sl: &[u8]) -> Result<(), SinkOverflow> {
-        if self.pos > 0 {
-            self.out.try_extend_from_slice(&self.buf[..self.pos])?;
-            self.pos = 0;
-        }
+        self.flush()?;
         if sl.len() <= H1_STAGE_CAP {
             codec::copy_short_inline(&mut self.buf[..sl.len()], sl);
             self.pos = sl.len();
@@ -250,27 +247,21 @@ impl<'a, S: ByteSink + ?Sized> H1Stage<'a, S> {
     #[cold]
     #[inline(never)]
     fn push_hdr_slow(&mut self, n: &[u8], v: &[u8], step: usize) -> Result<(), SinkOverflow> {
-        if self.pos > 0 {
-            self.out.try_extend_from_slice(&self.buf[..self.pos])?;
-            self.pos = 0;
-        }
+        self.flush()?;
         if step <= H1_STAGE_CAP {
             write_hdr_to(&mut self.buf, &mut self.pos, n, v);
             return Ok(());
         }
         if n.len() + 2 <= H1_STAGE_CAP {
             codec::copy_short_inline(&mut self.buf[..n.len()], n);
-            self.buf[n.len()] = b':';
-            self.buf[n.len() + 1] = b' ';
+            (self.buf[n.len()], self.buf[n.len() + 1]) = (b':', b' ');
             self.out.try_extend_from_slice(&self.buf[..n.len() + 2])?;
         } else {
             self.out.try_extend_from_slice(n)?;
             self.out.try_extend_from_slice(b": ")?;
         }
         self.out.try_extend_from_slice(v)?;
-        self.buf[0] = b'\r';
-        self.buf[1] = b'\n';
-        self.pos = 2;
+        (self.buf[0], self.buf[1], self.pos) = (b'\r', b'\n', 2);
         Ok(())
     }
     #[inline(always)]
@@ -292,16 +283,10 @@ impl<'a, S: ByteSink + ?Sized> H1Stage<'a, S> {
         if self.pos + tail.len() <= H1_STAGE_CAP {
             codec::copy_short_inline(&mut self.buf[self.pos..self.pos + tail.len()], tail);
             self.pos += tail.len();
-            self.out.try_extend_from_slice(&self.buf[..self.pos])?;
-            self.pos = 0;
-            return Ok(());
+            return self.flush();
         }
         self.push_slow(tail)?;
-        if self.pos > 0 {
-            self.out.try_extend_from_slice(&self.buf[..self.pos])?;
-            self.pos = 0;
-        }
-        Ok(())
+        self.flush()
     }
     #[inline(always)]
     pub(crate) fn push_hdr(&mut self, n: &[u8], v: &[u8], step: usize) -> Result<(), SinkOverflow> {
@@ -358,31 +343,8 @@ fn encode_http1_stream<'a, const PREVALIDATED: bool, I: IntoIterator<Item = (&'a
         }
         return Ok(total);
     }
-    if !out.claim_is_zero_fill() && out.try_claim_slice(0).is_some() {
-        return write_atomic(out, |o| {
-            let mut total = base;
-            let mut fr = if is_req { FramingState::new(cfg) } else { FramingState::new_response(cfg) };
-            let mut host_val = None;
-            let sl_dst = o.try_claim_slice(base - 2).ok_or(Http1EncodeError::BufferTooSmall)?;
-            let mut sl_p = 0usize;
-            for s in start_line {
-                codec::copy_short_inline(&mut sl_dst[sl_p..sl_p + s.len()], s);
-                sl_p += s.len();
-            }
-            for (n, v) in headers {
-                let step = hdr_wire_step(n.len(), v.len()).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
-                total = total.checked_add(step).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
-                ensure!(total <= cfg.max_head, Http1EncodeError::Security(SecureError::TooLarge));
-                validate_one_header::<PREVALIDATED>(n, v, &mut fr, cfg, (is_req, version, may_have_us), &mut host_val)?;
-                let dst = o.try_claim_slice(step).ok_or(Http1EncodeError::BufferTooSmall)?;
-                let mut p = 0usize;
-                write_hdr_to(dst, &mut p, n, v);
-            }
-            o.try_extend_from_slice(b"\r\n")?;
-            finish(&fr, host_val)
-        });
-    }
-    if out.is_unbounded() {
+    let use_claim = !out.claim_is_zero_fill() && out.try_claim_slice(0).is_some();
+    if !use_claim && out.is_unbounded() {
         let hint = known_total.unwrap_or_else(|| base.saturating_add(hdr_count.saturating_mul(32)).min(cfg.max_head));
         out.reserve(hint);
     }
@@ -390,15 +352,30 @@ fn encode_http1_stream<'a, const PREVALIDATED: bool, I: IntoIterator<Item = (&'a
         let mut total = base;
         let mut fr = if is_req { FramingState::new(cfg) } else { FramingState::new_response(cfg) };
         let mut host_val = None;
-        for s in start_line {
-            o.try_extend_from_slice(s)?;
+        if use_claim {
+            let sl_dst = o.try_claim_slice(base - 2).ok_or(Http1EncodeError::BufferTooSmall)?;
+            let mut sl_p = 0usize;
+            for s in start_line {
+                codec::copy_short_inline(&mut sl_dst[sl_p..sl_p + s.len()], s);
+                sl_p += s.len();
+            }
+        } else {
+            for s in start_line {
+                o.try_extend_from_slice(s)?;
+            }
         }
         for (n, v) in headers {
             let step = hdr_wire_step(n.len(), v.len()).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
             total = total.checked_add(step).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
             ensure!(total <= cfg.max_head, Http1EncodeError::Security(SecureError::TooLarge));
             validate_one_header::<PREVALIDATED>(n, v, &mut fr, cfg, (is_req, version, may_have_us), &mut host_val)?;
-            write_hdr_direct(o, n, v)?;
+            if use_claim {
+                let dst = o.try_claim_slice(step).ok_or(Http1EncodeError::BufferTooSmall)?;
+                let mut p = 0usize;
+                write_hdr_to(dst, &mut p, n, v);
+            } else {
+                write_hdr_direct(o, n, v)?;
+            }
         }
         o.try_extend_from_slice(b"\r\n")?;
         finish(&fr, host_val)

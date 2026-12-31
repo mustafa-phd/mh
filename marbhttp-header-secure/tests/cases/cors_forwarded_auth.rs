@@ -1,6 +1,4 @@
-use crate::enc;
-
-use enc::enc_with;
+use crate::common::enc_with;
 use marbhttp_header_secure::{
     auth::{decode_basic_into, encode_basic, encode_bearer, encode_challenge, encode_challenge_token68, is_valid_token68, parse_authorization, parse_challenges, AuthError, AuthPayload, AuthScheme, Credentials},
     classify_known_header,

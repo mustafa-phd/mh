@@ -1,185 +1,9 @@
+use crate::quinn_loopback::{join_driver, make_quinn_pair, spawn_uni, wait_peer_settings, QuinnH3Pair};
 use marbhttp_h3::{
     encode_h3_frame, encode_h3_settings, encode_varint, H3Config, H3Connection, H3Error, H3ErrorCode, H3Frame, H3FrameHeader, H3FrameType, H3Priority, H3Role, H3Setting, H3SettingId, QuinnH3Connection, QuinnH3Error,
     QuinnH3StreamFrame, QuinnH3UniStream, UniStreamType,
 };
-use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use quinn::rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use quinn::rustls::crypto::{CryptoProvider, GetRandomFailed, KeyProvider, SecureRandom, WebPkiSupportedAlgorithms};
-use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
-use quinn::rustls::sign::SigningKey;
-use quinn::rustls::{DigitallySignedStruct, Error as RustlsError, SignatureScheme};
-use quinn::{ClientConfig, Endpoint, ServerConfig, TransportConfig};
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
-
-const TEST_CERT_B64: &str = concat!(
-    "MIIBgjCCASmgAwIBAgIUYaLh6RLDI4oRGSVIzhW9NM2V8PgwCgYIKoZIzj0EAwIw",
-    "FjEUMBIGA1UEAwwLZXhhbXBsZS5jb20wIBcNMjYxMjI2MDMxOTQyWhgPMjEyNjEy",
-    "MDIwMzE5NDJaMBYxFDASBgNVBAMMC2V4YW1wbGUuY29tMFkwEwYHKoZIzj0CAQYI",
-    "KoZIzj0DAQcDQgAEszb9UyjAvp18Jn005tOBaLXREtJoJ1xV8uJ6YyrEUYhXpXLq",
-    "x3yUYPSHBFTFMwOxDz9ICV/0rprET1/VYxQFtaNTMFEwHQYDVR0OBBYEFEbqGiHQ",
-    "My7dLQXvmmDY8mKKjf9WMB8GA1UdIwQYMBaAFEbqGiHQMy7dLQXvmmDY8mKKjf9W",
-    "MA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDRwAwRAIgQh4UYrRqL0nTW0dZ",
-    "j4kLX3Hgomn1hHsxPJCC4DpFgBkCIDo+ruCeC6ylYJFE8ZoX2KayyL48yWroY/65",
-    "jxx1eK6n"
-);
-
-const TEST_KEY_B64: &str =
-    concat!("MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg6r7HVPuKgxlzkTQH", "GBzoBrwFp3QT/y8ldnHhfKPLKMShRANCAASzNv1TKMC+nXwmfTTm04FotdES0mgn", "XFXy4npjKsRRiFelcurHfJRg9IcEVMUzA7EPP0gJX/SumsRPX9VjFAW1");
-
-fn decode_b64(input: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
-    let mut buf = 0u32;
-    let mut bits = 0u8;
-    for b in input.bytes() {
-        let val = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' | b'\n' | b'\r' | b' ' => continue,
-            other => panic!("unexpected base64 byte {other}"),
-        };
-        buf = (buf << 6) | u32::from(val);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buf >> bits) as u8);
-        }
-    }
-    out
-}
-
-#[derive(Debug)]
-struct TestRingProvider;
-
-impl SecureRandom for TestRingProvider {
-    fn fill(&self, buf: &mut [u8]) -> Result<(), GetRandomFailed> {
-        static COUNTER: AtomicU64 = AtomicU64::new(1);
-        for chunk in buf.chunks_mut(8) {
-            let mut h = RandomState::new().build_hasher();
-            h.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
-            let bytes = h.finish().to_ne_bytes();
-            chunk.copy_from_slice(&bytes[..chunk.len()]);
-        }
-        Ok(())
-    }
-}
-
-impl KeyProvider for TestRingProvider {
-    fn load_private_key(&self, key_der: PrivateKeyDer<'static>) -> Result<Arc<dyn SigningKey>, RustlsError> {
-        quinn::rustls::crypto::ring::sign::any_supported_type(&key_der)
-    }
-}
-
-fn test_crypto_provider() -> Arc<CryptoProvider> {
-    Arc::new(CryptoProvider {
-        cipher_suites: quinn::rustls::crypto::ring::DEFAULT_CIPHER_SUITES.to_vec(),
-        kx_groups: quinn::rustls::crypto::ring::DEFAULT_KX_GROUPS.to_vec(),
-        signature_verification_algorithms: WebPkiSupportedAlgorithms { all: &[], mapping: &[] },
-        secure_random: &TestRingProvider,
-        key_provider: &TestRingProvider,
-    })
-}
-
-#[derive(Debug)]
-struct PinnedCertVerifier {
-    expected: Vec<u8>,
-}
-
-impl ServerCertVerifier for PinnedCertVerifier {
-    fn verify_server_cert(&self, end_entity: &CertificateDer<'_>, _intermediates: &[CertificateDer<'_>], _server_name: &ServerName<'_>, _ocsp_response: &[u8], _now: UnixTime) -> Result<ServerCertVerified, RustlsError> {
-        if end_entity.as_ref() == self.expected.as_slice() {
-            Ok(ServerCertVerified::assertion())
-        } else {
-            Err(RustlsError::InvalidCertificate(quinn::rustls::CertificateError::UnknownIssuer))
-        }
-    }
-
-    fn verify_tls12_signature(&self, _message: &[u8], _cert: &CertificateDer<'_>, _dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, RustlsError> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(&self, _message: &[u8], _cert: &CertificateDer<'_>, _dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, RustlsError> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![SignatureScheme::ECDSA_NISTP256_SHA256, SignatureScheme::ECDSA_NISTP384_SHA384, SignatureScheme::ED25519]
-    }
-}
-
-async fn make_quinn_pair(alpn: &[u8], enable_datagrams: bool) -> (Endpoint, Endpoint, quinn::Connection, quinn::Connection) {
-    let provider = test_crypto_provider();
-    let cert_der = decode_b64(TEST_CERT_B64);
-    let key_der = decode_b64(TEST_KEY_B64);
-
-    let mut tls_server = quinn::rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
-        .with_protocol_versions(&[&quinn::rustls::version::TLS13])
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![CertificateDer::from(cert_der.clone())], PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der)))
-        .unwrap();
-    tls_server.alpn_protocols = vec![alpn.to_vec()];
-
-    let mut transport = TransportConfig::default();
-    if enable_datagrams {
-        transport.datagram_receive_buffer_size(Some(65_536));
-        transport.datagram_send_buffer_size(65_536);
-    }
-    let transport = Arc::new(transport);
-
-    let mut server_cfg = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls_server).unwrap()));
-    server_cfg.transport_config(Arc::clone(&transport));
-
-    let mut tls_client = quinn::rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&quinn::rustls::version::TLS13])
-        .unwrap()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(PinnedCertVerifier { expected: cert_der }))
-        .with_no_client_auth();
-    tls_client.alpn_protocols = vec![alpn.to_vec()];
-
-    let mut client_cfg = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls_client).unwrap()));
-    client_cfg.transport_config(transport);
-
-    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-    let server_ep = Endpoint::server(server_cfg, bind_addr).unwrap();
-    let server_addr = server_ep.local_addr().unwrap();
-
-    let mut client_ep = Endpoint::client(bind_addr).unwrap();
-    client_ep.set_default_client_config(client_cfg);
-
-    let connect_fut = async { client_ep.connect(server_addr, "example.com").unwrap().await.unwrap() };
-    let accept_fut = async { server_ep.accept().await.unwrap().await.unwrap() };
-    let (client_conn, server_conn) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(connect_fut, accept_fut) }).await.unwrap();
-    (client_ep, server_ep, client_conn, server_conn)
-}
-
-async fn join_driver(handle: tokio::task::JoinHandle<Result<(), QuinnH3Error>>) {
-    let joined = tokio::time::timeout(Duration::from_secs(2), handle).await.expect("driver task timed out").expect("driver task panicked");
-    assert!(joined.is_ok(), "driver task exited with unexpected error: {joined:?}");
-}
-
-fn spawn_uni(conn: &QuinnH3Connection) -> tokio::task::JoinHandle<Result<(), QuinnH3Error>> {
-    let c = conn.clone();
-    tokio::spawn(async move { c.drive_uni_streams().await })
-}
-
-async fn wait_peer_settings(conns: &[&QuinnH3Connection]) {
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while !conns.iter().all(|c| c.peer_settings_received()) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
-}
 
 #[tokio::test]
 async fn quinn_loopback_h3_request_response_body_trailers_and_1xx() {
@@ -486,16 +310,9 @@ async fn quinn_uni_empty_fin_before_type_does_not_abort_connection() {
 
 #[tokio::test]
 async fn quinn_loopback_webtransport_uni_bidi_and_capsules() {
-    let (_cep, _sep, c_raw, s_raw) = make_quinn_pair(b"h3", true).await;
     let cfg = H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_enable_webtransport(true).with_wt_enabled(true);
-    let client = QuinnH3Connection::new_client(c_raw, cfg).unwrap();
-    let server = QuinnH3Connection::new_server(s_raw, cfg).unwrap();
-
-    client.open_control_streams().await.unwrap();
-    server.open_control_streams().await.unwrap();
-    let c_uni = spawn_uni(&client);
-    let s_uni = spawn_uni(&server);
-    wait_peer_settings(&[&client, &server]).await;
+    let pair = QuinnH3Pair::established(cfg, cfg, true).await;
+    let (client, server) = (&pair.client, &pair.server);
 
     // Establish WebTransport session on stream 0 via Extended CONNECT.
     let mut c_sess = client.open_request_stream().await.unwrap();
@@ -543,24 +360,14 @@ async fn quinn_loopback_webtransport_uni_bidi_and_capsules() {
     let close_caps = tokio::time::timeout(Duration::from_secs(5), c_sess.recv_capsules()).await.unwrap().unwrap().unwrap();
     assert_eq!(close_caps, vec![marbhttp_h3::QuinnH3Capsule::CloseWebTransportSession { error_code: 42, message: b"bye".to_vec() }]);
 
-    client.close(H3ErrorCode::NoError, b"done");
-    join_driver(c_uni).await;
-    join_driver(s_uni).await;
+    pair.close_and_join().await;
 }
 
 #[tokio::test]
 async fn quinn_concurrent_qpack_encoder_inserts_and_goaway_ordering() {
-    let (_cep, _sep, c_raw, s_raw) = make_quinn_pair(b"h3", false).await;
     let cfg = H3Config::new().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(16);
-    let client = QuinnH3Connection::new_client(c_raw, cfg).unwrap();
-    let server = QuinnH3Connection::new_server(s_raw, cfg).unwrap();
-
-    client.open_control_streams().await.unwrap();
-    server.open_control_streams().await.unwrap();
-    let c_uni = spawn_uni(&client);
-    let s_uni = spawn_uni(&server);
-
-    wait_peer_settings(&[&client, &server]).await;
+    let pair = QuinnH3Pair::established(cfg, cfg, false).await;
+    let (client, server) = (&pair.client, &pair.server);
 
     const NUM_REQS: usize = 16;
     let server_task = tokio::spawn({
@@ -631,9 +438,7 @@ async fn quinn_concurrent_qpack_encoder_inserts_and_goaway_ordering() {
     .unwrap();
     assert!(client.quic_connection().close_reason().is_none());
 
-    client.close(H3ErrorCode::NoError, b"done");
-    join_driver(c_uni).await;
-    join_driver(s_uni).await;
+    pair.close_and_join().await;
 }
 
 #[tokio::test]
@@ -1127,7 +932,6 @@ async fn quinn_h3_early_data_425_and_vectored_bytes_data() {
 async fn quinn_h3_webtransport_drain_close_and_piggybacked_stream_payloads() {
     use marbhttp_h3::webtransport::{webtransport_request_headers, webtransport_response_headers};
 
-    let (_c_ep, _s_ep, c_raw, s_raw) = make_quinn_pair(b"h3", true).await;
     let cfg = H3Config::new()
         .with_enable_connect_protocol(true)
         .with_enable_h3_datagram(true)
@@ -1137,15 +941,8 @@ async fn quinn_h3_webtransport_drain_close_and_piggybacked_stream_payloads() {
         .with_wt_initial_max_data(16_384)
         .with_wt_initial_max_streams_uni(8)
         .with_wt_initial_max_streams_bidi(8);
-    let server = QuinnH3Connection::new_server(s_raw, cfg).unwrap();
-    let client = QuinnH3Connection::new_client(c_raw, cfg).unwrap();
-
-    server.open_control_streams().await.unwrap();
-    client.open_control_streams().await.unwrap();
-    let s_uni = spawn_uni(&server);
-    let c_uni = spawn_uni(&client);
-
-    wait_peer_settings(&[&client, &server]).await;
+    let pair = QuinnH3Pair::established(cfg, cfg, true).await;
+    let (client, server) = (&pair.client, &pair.server);
 
     let srv_handle = tokio::spawn({
         let server = server.clone();
@@ -1225,7 +1022,5 @@ async fn quinn_h3_webtransport_drain_close_and_piggybacked_stream_payloads() {
     assert_eq!(got_close, Some((42, b"bye".to_vec())));
 
     srv_handle.await.unwrap();
-    client.close(H3ErrorCode::NoError, b"done");
-    join_driver(s_uni).await;
-    join_driver(c_uni).await;
+    pair.close_and_join().await;
 }

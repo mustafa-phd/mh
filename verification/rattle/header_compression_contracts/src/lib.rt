@@ -1153,4 +1153,290 @@ pub fn qpack_post_base_index_valid(idx: u64, base: u64, ric: u64) -> bool
     base < ric && idx < ric - base
 }
 
+/// Validates a 1-based RFC 7541 Appendix A HPACK static table index (`1..=61`),
+/// matching `marbhttp-h2/src/hpack/decode.rs::HpackDecoder`.
+#[total]
+pub fn hpack_static_index_valid(idx: u64) -> bool
+    ensures { idx ≡ 0 → result ≡ false }
+    ensures { idx > 61 → result ≡ false }
+    ensures { 1 ≤ idx → idx ≤ 61 → result ≡ true }
+{
+    idx >= 1 && idx <= 61
+}
+
+/// Resolves a 1-based HPACK dynamic table index (`idx >= 62`) into a 0-based newest-first slot
+/// `< dyn_len`, matching `marbhttp-h2/src/hpack/table.rs::DynamicTable`.
+#[total]
+pub fn hpack_dynamic_index_resolve(idx: u64, dyn_len: usize) -> Option<usize>
+    ensures { idx < 62 → result ≡ None }
+    ensures { (slot : ℕ) → result ≡ Some slot → (slot < dyn_len) × (slot + 62 ≡ idx) }
+{
+    if idx < 62 {
+        return None;
+    }
+    let off = idx - 62;
+    if off >= dyn_len as u64 {
+        None
+    } else {
+        Some(off as usize)
+    }
+}
+
+/// Models `HeaderBlockScratch::is_never_indexed` inline 64-bit mask lookup (`idx < 64`),
+/// matching `marbhttp-h2/src/hpack/table.rs::HeaderBlockScratch`.
+#[total]
+pub fn hpack_never_indexed_mask_bit(mask: u64, idx: usize) -> bool
+    ensures { idx ≥ 64 → result ≡ false }
+{
+    if idx >= 64 {
+        false
+    } else {
+        ((mask >> (idx as u32)) & 1) != 0
+    }
+}
+
+/// Models HPACK open-addressed dynamic index 75% load-factor rehash trigger
+/// (`used * 4 >= slots_len * 3`), matching `marbhttp-h2/src/hpack/table.rs::probe_insert`.
+#[total]
+pub fn hpack_table_probe_load_exceeded(used: usize, slots_len: usize) -> bool
+    requires { used ≤ slots_len }
+    requires { slots_len ≤ 1_048_576 }
+    ensures { slots_len ≡ 0 → result ≡ true }
+{
+    used * 4 >= slots_len * 3
+}
+
+/// Classifies an RFC 7541 §6 HPACK representation first byte:
+/// `1 = Indexed (1xxxxxxx)`, `2 = Literal Incremental (01xxxxxx)`,
+/// `3 = Dynamic Table Size Update (001xxxxx)`, `4 = Literal Never Indexed (0001xxxx)`,
+/// `5 = Literal Without Indexing (0000xxxx)`,
+/// matching `marbhttp-h2/src/hpack/decode.rs::HpackDecoder`.
+#[total]
+pub fn hpack_literal_indexing_mode(first: u8) -> u8
+    ensures { (1 ≤ result) × (result ≤ 5) }
+{
+    if (first & 128) != 0 {
+        1
+    } else if (first & 64) != 0 {
+        2
+    } else if (first & 32) != 0 {
+        3
+    } else if (first & 16) != 0 {
+        4
+    } else {
+        5
+    }
+}
+
+/// Models `encode_bits_bf64` 64-bit Huffman accumulator push transition: returns `(flushed, next_bits)`
+/// where `next_bits < 64` always holds for any valid Huffman symbol length `5 <= bits <= 30`,
+/// matching `marbhttp-header-secure/src/huffman.rs::encode_bits_bf64`.
+#[total]
+pub fn huffman_bitbuf_push_transition(acc_bits: u32, bits: u32) -> (bool, u32)
+    requires { acc_bits < 64 }
+    requires { (5 ≤ bits) × (bits ≤ 30) }
+    ensures { result.1 < 64 }
+{
+    let next = acc_bits + bits;
+    if next < 64 {
+        (false, next)
+    } else {
+        (true, next - 64)
+    }
+}
+
+/// Verifies 12-bit fast-table Huffman decode step: given `avail_bits >= consumed_bits` and
+/// `consumed_bits <= 12`, returns remaining bit count `avail_bits - consumed_bits`,
+/// matching `marbhttp-header-secure/src/huffman.rs::FAST_BITS`.
+#[total]
+pub fn huffman_fast_decode_step(avail_bits: u32, consumed_bits: u32, sym_count: u8) -> Option<u32>
+    ensures { sym_count ≡ 0 → result ≡ None }
+    ensures { sym_count > 2 → result ≡ None }
+    ensures { (rem : ℕ) → result ≡ Some rem → rem + consumed_bits ≡ avail_bits }
+{
+    if sym_count == 0 || sym_count > 2 || consumed_bits == 0 || consumed_bits > 12 || consumed_bits > avail_bits {
+        None
+    } else {
+        Some(avail_bits - consumed_bits)
+    }
+}
+
+/// Verifies canonical Huffman slow-table lookup index within `[first_code, end_code)` for
+/// code bit-lengths `12..=30`, matching `marbhttp-header-secure/src/huffman.rs::SLOW_MIN_BITS`.
+#[total]
+pub fn huffman_slow_code_offset(bit_len: u32, code: u32, first_code: u32, end_code: u32) -> Option<u32>
+    ensures { bit_len < 12 → result ≡ None }
+    ensures { bit_len > 30 → result ≡ None }
+    ensures { (off : ℕ) → result ≡ Some off → (first_code + off ≡ code) × (code < end_code) }
+{
+    if bit_len < 12 || bit_len > 30 || first_code > end_code || code < first_code || code >= end_code {
+        None
+    } else {
+        Some(code - first_code)
+    }
+}
+
+/// Verifies RFC 7541 §5.2 Huffman trailing padding invariant: padding length must be `< 8` bits
+/// (strictly shorter than an EOS prefix) and all padding bits must be `1`,
+/// matching `marbhttp-header-secure/src/huffman.rs::huffman_decode`.
+#[total]
+pub fn huffman_eos_padding_valid(pad_bits: u32, pad_val: u32) -> bool
+    ensures { pad_bits ≥ 8 → result ≡ false }
+    ensures { pad_bits ≡ 0 → result ≡ true }
+{
+    if pad_bits == 0 {
+        true
+    } else if pad_bits >= 8 {
+        false
+    } else {
+        let mask: u32 = (1u32 << pad_bits) - 1;
+        (pad_val & mask) == mask
+    }
+}
+
+/// Proves RFC 7541 Appendix B Huffman decoded output upper bound: since every valid symbol code
+/// has at least 5 bits, `enc_len` encoded bytes yield at most `(enc_len * 8) / 5` decoded bytes,
+/// matching `marbhttp-header-secure/src/huffman.rs::huffman_encoded_len`.
+#[total]
+pub fn huffman_decoded_len_upper_bound(enc_len: usize) -> usize
+    requires { enc_len ≤ 16_777_216 }
+    ensures { result * 5 ≤ enc_len * 8 }
+{
+    (enc_len * 8) / 5
+}
+
+/// Verifies RFC 9204 §4.5.1.1 QPACK encoded Required Insert Count bound (`enc_ric < 2 * max_entries + 1`),
+/// matching `marbhttp-h3/src/qpack.rs::QpackDecoder`.
+#[total]
+pub fn qpack_encoded_ric_in_range(enc_ric: u64, max_table_cap: u64) -> bool
+    ensures { enc_ric ≡ 0 → result ≡ true }
+    ensures { max_table_cap < 32 → enc_ric > 0 → result ≡ false }
+{
+    if enc_ric == 0 {
+        true
+    } else {
+        let max_entries = max_table_cap / 32;
+        if max_entries == 0 {
+            false
+        } else {
+            enc_ric <= 2 * max_entries
+        }
+    }
+}
+
+/// Verifies RFC 9204 §4.5.1.2 QPACK Base resolution from `(ric, sign, delta_base)` with
+/// overflow/underflow safety, matching `marbhttp-h3/src/qpack.rs::QpackDecoder`.
+#[total]
+pub fn qpack_base_from_delta_checked(ric: u64, sign: bool, delta_base: u64) -> Option<u64>
+    ensures { sign ≡ true → ric ≤ delta_base → result ≡ None }
+    ensures {
+        (b : ℕ) → result ≡ Some b
+        → sign ≡ true → b + delta_base + 1 ≡ ric
+    }
+{
+    if !sign {
+        if delta_base > 4_611_686_018_427_387_903 || ric > 4_611_686_018_427_387_903 - delta_base {
+            None
+        } else {
+            Some(ric + delta_base)
+        }
+    } else if ric <= delta_base {
+        None
+    } else {
+        Some(ric - delta_base - 1)
+    }
+}
+
+/// Checks whether a QPACK static table index (`0..=98`) is a security-sensitive header
+/// (`cookie=5`, `set-cookie=14`, `authorization=84`), matching `marbhttp-h3/src/qpack.rs::STATIC_SENSITIVE_MASK`.
+#[total]
+pub fn qpack_static_index_is_sensitive(idx: u64) -> bool
+    ensures { idx ≥ 99 → result ≡ false }
+    ensures { idx ≡ 5 → result ≡ true }
+    ensures { idx ≡ 14 → result ≡ true }
+    ensures { idx ≡ 84 → result ≡ true }
+{
+    idx == 5 || idx == 14 || idx == 84
+}
+
+/// Validates RFC 9204 §4.3.2 QPACK Insert With Name Reference instruction bounds:
+/// static (`idx < 99`) or dynamic relative (`rel < inserted - dropped`),
+/// matching `marbhttp-h3/src/qpack.rs::QpackDecoder`.
+#[total]
+pub fn qpack_insert_with_name_ref_valid(is_static: bool, idx: u64, dropped: u64, inserted: u64) -> bool
+    requires { dropped ≤ inserted }
+    ensures { is_static ≡ true → result ≡ ltb idx 99 }
+    ensures { is_static ≡ false → result ≡ ltb idx (inserted - dropped) }
+{
+    if is_static {
+        idx < 99
+    } else {
+        idx < inserted - dropped
+    }
+}
+
+/// Validates RFC 9204 §4.3.4 QPACK Duplicate encoder-stream instruction relative index
+/// (`rel < inserted - dropped`) and resolves its absolute index,
+/// matching `marbhttp-h3/src/qpack.rs::QpackDecoder`.
+#[total]
+pub fn qpack_duplicate_resolve_abs(rel: u64, dropped: u64, inserted: u64) -> Option<u64>
+    requires { dropped ≤ inserted }
+    ensures { (abs : ℕ) → result ≡ Some abs → (dropped ≤ abs) × (abs < inserted) }
+{
+    if rel >= inserted - dropped {
+        None
+    } else {
+        Some(inserted - 1 - rel)
+    }
+}
+
+/// Validates RFC 9204 §4.4.3 QPACK Insert Count Increment decoder instruction (`inc > 0` and
+/// `krc + inc <= inserted`), returning updated Known Received Count,
+/// matching `marbhttp-h3/src/qpack.rs::QpackDecoder`.
+#[total]
+pub fn qpack_known_received_count_advance(krc: u64, inc: u64, inserted: u64) -> Option<u64>
+    requires { krc ≤ inserted }
+    ensures { inc ≡ 0 → result ≡ None }
+    ensures { (next_krc : ℕ) → result ≡ Some next_krc → (krc < next_krc) × (next_krc ≤ inserted) }
+{
+    if inc == 0 || inc > inserted - krc {
+        None
+    } else {
+        Some(krc + inc)
+    }
+}
+
+/// Validates RFC 9204 §4.4.2 QPACK Stream Cancellation reference-count decrement without underflow,
+/// matching `marbhttp-h3/src/qpack.rs::QpackDecoder`.
+#[total]
+pub fn qpack_ref_count_release(ref_count: u32, release: u32) -> Option<u32>
+    ensures { release > ref_count → result ≡ None }
+    ensures { (rem : ℕ) → result ≡ Some rem → rem + release ≡ ref_count }
+{
+    if release > ref_count {
+        None
+    } else {
+        Some(ref_count - release)
+    }
+}
+
+/// Computes exact RFC 7541 §4.1 / RFC 9204 §3.2.1 HPACK/QPACK dynamic table entry size
+/// (`name_len + val_len + 32`) with overflow guard against `max_table_cap`,
+/// matching `marbhttp-h3/src/qpack.rs::QPACK_ENTRY_OVERHEAD`.
+#[total]
+pub fn qpack_entry_fits_capacity(name_len: usize, val_len: usize, max_table_cap: usize) -> Option<usize>
+    ensures { max_table_cap < 32 → result ≡ None }
+    ensures { (sz : ℕ) → result ≡ Some sz → (sz ≡ name_len + val_len + 32) × (sz ≤ max_table_cap) }
+{
+    if max_table_cap < 32 {
+        return None;
+    }
+    let avail = max_table_cap - 32;
+    if name_len > avail || val_len > avail - name_len {
+        None
+    } else {
+        Some(name_len + val_len + 32)
+    }
+}
+
 

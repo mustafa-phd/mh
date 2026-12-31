@@ -1,8 +1,6 @@
 //! Integration tests for RFC 3986 URI normalization/percent-decoding, RFC 6265 Cookie/Set-Cookie parsing, and ByteSink behavior.
 
-use crate::enc;
-
-use enc::enc_with;
+use crate::common::enc_with;
 use marbhttp_header_secure::{
     cookie::{parse_cookies, parse_set_cookie, CookieError, SameSite, SetCookie},
     encode_http1_request_head, encode_http1_response_head,

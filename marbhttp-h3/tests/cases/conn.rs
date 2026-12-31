@@ -3789,68 +3789,24 @@ mod api_parity {
 
         #[cfg(feature = "std")]
         {
-            use std::io::{Error, ErrorKind, IoSlice, Result as IoResult, Write};
-
-            struct PartialVectoredWriter {
-                out: Vec<u8>,
-                max_step: usize,
-                calls: usize,
-            }
-            impl Write for PartialVectoredWriter {
-                fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
-                    let take = buf.len().min(self.max_step);
-                    self.out.extend_from_slice(&buf[..take]);
-                    Ok(take)
-                }
-                fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> IoResult<usize> {
-                    self.calls += 1;
-                    if self.calls % 3 == 1 {
-                        return Err(Error::new(ErrorKind::Interrupted, "simulated eintr"));
-                    }
-                    let mut budget = self.max_step;
-                    let mut written = 0usize;
-                    for b in bufs {
-                        if budget == 0 {
-                            break;
-                        }
-                        let take = b.len().min(budget);
-                        self.out.extend_from_slice(&b[..take]);
-                        written += take;
-                        budget -= take;
-                    }
-                    Ok(written)
-                }
-                fn flush(&mut self) -> IoResult<()> {
-                    Ok(())
-                }
-            }
-
-            struct WriteZeroWriter;
-            impl Write for WriteZeroWriter {
-                fn write(&mut self, _buf: &[u8]) -> IoResult<usize> {
-                    Ok(0)
-                }
-                fn write_vectored(&mut self, _bufs: &[IoSlice<'_>]) -> IoResult<usize> {
-                    Ok(0)
-                }
-                fn flush(&mut self) -> IoResult<()> {
-                    Ok(())
-                }
-            }
+            use crate::short_writer::ShortWriter;
+            use std::io::{ErrorKind, IoSlice};
 
             for frame in cases {
                 let mut contiguous = Vec::new();
                 encode_h3_frame(frame, &mut contiguous).unwrap();
-                let mut pw = PartialVectoredWriter { out: Vec::new(), max_step: 3, calls: 0 };
+                let mut pw = ShortWriter::new(3);
+                pw.interrupt_every = 3;
                 let n = write_h3_frame_vectored(frame, &mut pw).unwrap();
                 assert_eq!((n, pw.out), (contiguous.len(), contiguous));
             }
-            assert_eq!(write_h3_frame_vectored(&H3Frame::Data { payload: b"abc" }, &mut WriteZeroWriter).unwrap_err().kind(), ErrorKind::WriteZero);
+            assert_eq!(write_h3_frame_vectored(&H3Frame::Data { payload: b"abc" }, &mut ShortWriter::new(0)).unwrap_err().kind(), ErrorKind::WriteZero);
             assert_eq!(write_h3_frame_vectored(&H3Frame::Unknown { frame_type: 0x06, payload: b"" }, &mut Vec::new()).unwrap_err().kind(), ErrorKind::InvalidInput);
 
             // Multi-chunk DATA frame (<=8 stack fast path and >8 heap fallback path).
             let chunks_small = [IoSlice::new(b"part1-"), IoSlice::new(b""), IoSlice::new(b"part2")];
-            let mut pw_small = PartialVectoredWriter { out: Vec::new(), max_step: 4, calls: 0 };
+            let mut pw_small = ShortWriter::new(4);
+            pw_small.interrupt_every = 3;
             let n_small = write_h3_data_vectored(&chunks_small, &mut pw_small).unwrap();
             let mut exp_small = Vec::new();
             encode_h3_frame(&H3Frame::Data { payload: b"part1-part2" }, &mut exp_small).unwrap();

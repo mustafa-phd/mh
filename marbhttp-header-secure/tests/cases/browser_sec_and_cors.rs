@@ -7,8 +7,7 @@ use marbhttp_header_secure::{
     decode_combined, ByteSink, ExtensiblePriority, Header, HeaderIndex, KnownHeader, SliceSink, Span, TypedHeader,
 };
 
-use crate::enc;
-use enc::enc_with;
+use crate::common::enc_with;
 
 #[test]
 fn browser_security_headers_round_trip_and_errors() {

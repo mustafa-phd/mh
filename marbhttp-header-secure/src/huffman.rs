@@ -610,6 +610,15 @@ fn decode_resume(mut st: ResumeState<'_>, dst: &mut [u8], mut on_flush: Option<F
         }
         *limit = max_chunk.min(st.rem_limit);
     };
+    macro_rules! maybe_flush {
+        ($cond:expr) => {
+            if $cond {
+                let n = out.len();
+                flush_resume(&mut st, dst, n, &mut limit, &mut on_flush);
+                out = &mut dst[..limit];
+            }
+        };
+    }
     loop {
         while let Some(dst4) = out.first_chunk_mut::<4>() {
             if st.br.avail < 2 * FAST_BITS {
@@ -633,28 +642,16 @@ fn decode_resume(mut st: ResumeState<'_>, dst: &mut [u8], mut on_flush: Option<F
                     let (s2, c2) = (e2 & 0x3F, ((e2 >> 6) & 3) as usize);
                     *dst4 = ((e1 >> 16) | ((e2 >> 16) << ((c1 as u32) << 3))).to_le_bytes();
                     (cc_acc, out, st.br.bits, st.br.avail) = (cc_acc | e2, &mut out[(c1 + c2).min(4)..], st.br.bits.wrapping_shl(e2), st.br.avail - s2);
-                    if chunked && out.len() <= 4 {
-                        let out_len = out.len();
-                        flush_resume(&mut st, dst, out_len, &mut limit, &mut on_flush);
-                        out = &mut dst[..limit];
-                    }
+                    maybe_flush!(chunked && out.len() <= 4);
                     continue;
                 }
                 let b1 = ((e1 >> 16) as u16).to_le_bytes();
                 (dst4[0], dst4[1]) = (b1[0], b1[1]);
                 out = &mut out[c1.min(2)..];
-                if chunked && out.len() <= 4 {
-                    let out_len = out.len();
-                    flush_resume(&mut st, dst, out_len, &mut limit, &mut on_flush);
-                    out = &mut dst[..limit];
-                }
+                maybe_flush!(chunked && out.len() <= 4);
             }
             emit_slow_resume(&mut st, &mut out, &mut cc_acc, &mut all_vchar)?;
-            if chunked && out.len() <= 4 {
-                let out_len = out.len();
-                flush_resume(&mut st, dst, out_len, &mut limit, &mut on_flush);
-                out = &mut dst[..limit];
-            }
+            maybe_flush!(chunked && out.len() <= 4);
         }
         if st.has_more() && st.br.avail < 2 * FAST_BITS {
             st.refill();
@@ -663,9 +660,7 @@ fn decode_resume(mut st: ResumeState<'_>, dst: &mut [u8], mut on_flush: Option<F
             }
         }
         if chunked && out.len() < limit && out.len() < 4 {
-            let out_len = out.len();
-            flush_resume(&mut st, dst, out_len, &mut limit, &mut on_flush);
-            out = &mut dst[..limit];
+            maybe_flush!(true);
             if st.br.avail >= 2 * FAST_BITS && out.len() >= 4 {
                 continue;
             }
@@ -685,11 +680,7 @@ fn decode_resume(mut st: ResumeState<'_>, dst: &mut [u8], mut on_flush: Option<F
         } else {
             emit_slow_resume(&mut st, &mut out, &mut cc_acc, &mut all_vchar)?;
         }
-        if chunked && out.len() <= 4 {
-            let out_len = out.len();
-            flush_resume(&mut st, dst, out_len, &mut limit, &mut on_flush);
-            out = &mut dst[..limit];
-        }
+        maybe_flush!(chunked && out.len() <= 4);
         if !st.has_more() && st.br.avail < FAST_BITS {
             break;
         }
@@ -700,11 +691,7 @@ fn decode_resume(mut st: ResumeState<'_>, dst: &mut [u8], mut on_flush: Option<F
             break;
         }
         out = &mut out[step_pos..];
-        if chunked && out.len() <= 4 {
-            let out_len = out.len();
-            flush_resume(&mut st, dst, out_len, &mut limit, &mut on_flush);
-            out = &mut dst[..limit];
-        }
+        maybe_flush!(chunked && out.len() <= 4);
     }
     verify_huffman_padding(st.br.bits, st.br.avail)?;
     let pos = limit - out.len();

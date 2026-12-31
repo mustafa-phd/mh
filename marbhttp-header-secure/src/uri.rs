@@ -63,6 +63,17 @@ fn bad_pchar_byte(b: u8) -> u8 {
 pub(crate) fn bad_pchar(c: &[u8; 16]) -> [u8; 16] {
     crate::map_bytes(c, bad_pchar_byte)
 }
+#[inline(always)]
+fn or32(mut a: [u8; 32], b: [u8; 32]) -> [u8; 32] {
+    for i in 0..32 {
+        a[i] |= b[i];
+    }
+    a
+}
+#[inline(always)]
+fn is_nonzero32(a: [u8; 32]) -> bool {
+    crate::is_nonzero16(crate::or16(*chunk16(&a, 0), *chunk16(&a, 16)))
+}
 #[cfg(target_feature = "avx2")]
 #[inline(always)]
 fn bad_pchar32(c: &[u8; 32]) -> [u8; 32] {
@@ -76,11 +87,6 @@ fn byte_mask_32(c: &[u8; 32], target: u8) -> u32 {
         m |= u32::from(b == target) << i;
     }
     m
-}
-#[cfg(target_feature = "avx2")]
-#[inline(always)]
-fn is_nonzero32(a: [u8; 32]) -> bool {
-    crate::is_nonzero16(crate::or16(*chunk16(&a, 0), *chunk16(&a, 16)))
 }
 #[inline(always)]
 pub(crate) fn parse_port_u16(p: &[u8]) -> Option<u16> {
@@ -746,11 +752,7 @@ fn scan_pq_fast(s: &[u8], base_off: u32) -> Option<PathAndQuery> {
                 let (Some(c0), Some(c1)) = (s.first_chunk::<32>(), s.last_chunk::<32>()) else {
                     return None;
                 };
-                let (mut b0, b1) = (bad_pchar32(c0), bad_pchar32(c1));
-                for i in 0..32 {
-                    b0[i] |= b1[i];
-                }
-                if is_nonzero32(b0) {
+                if is_nonzero32(or32(bad_pchar32(c0), bad_pchar32(c1))) {
                     return None;
                 }
                 pick_q(byte_mask_32(c0, b'?') as u64, || byte_mask_32(c1, b'?') as u64, len - 32, 0)
@@ -802,8 +804,7 @@ fn bad_path32(c: &[u8; 32]) -> [u8; 32] {
 }
 #[inline(always)]
 fn bad_path32_nz(c: &[u8; 32]) -> bool {
-    let r = bad_path32(c);
-    crate::is_nonzero16(crate::or16(*chunk16(&r, 0), *chunk16(&r, 16)))
+    is_nonzero32(bad_path32(c))
 }
 #[cold]
 #[inline(never)]
@@ -839,12 +840,7 @@ pub(crate) fn origin_target_fast(buf: &[u8], off: usize, len: usize) -> bool {
         if len <= 64
             && let (Some(f32), Some(l32)) = (s.first_chunk::<32>(), s.last_chunk::<32>())
         {
-            let mut acc = bad_path32(f32);
-            let r2 = bad_path32(l32);
-            for i in 0..32 {
-                acc[i] |= r2[i];
-            }
-            return !crate::is_nonzero16(crate::or16(*chunk16(&acc, 0), *chunk16(&acc, 16))) || scan_pchar_16_cold(s);
+            return !is_nonzero32(or32(bad_path32(f32), bad_path32(l32))) || scan_pchar_16_cold(s);
         }
         return origin_target_long(s);
     }
@@ -1928,31 +1924,27 @@ fn normalize_main_loop<const CAP: usize>(
 }
 #[cold]
 #[inline(never)]
-fn normalize_resume_deep_prefix(path: &[u8], last_sl: usize, start: usize, mut p: usize, init_segs: &[u32; 64], o: &mut dyn ByteSink) -> Result<(), UriNormalizeError> {
+fn normalize_resume_deep(path: &[u8], init_segs: &[u32; 64], start: usize, mut i: usize, pending: Option<&[u8]>, last_sl: Option<usize>, o: &mut dyn ByteSink) -> Result<(), UriNormalizeError> {
     let (mut seg_starts, mut depth) = ([0u32; MAX_NORMALIZE_DEPTH], 64usize);
     seg_starts[..64].copy_from_slice(init_segs);
-    while p < last_sl {
-        if path[p] == b'/' {
-            bail_if!(depth >= MAX_NORMALIZE_DEPTH, UriNormalizeError::PathTooDeep);
-            (seg_starts[depth], depth) = (u32::try_from(p).map_err(|_| UriNormalizeError::BufferTooSmall)?, depth + 1);
+    let (mut trailing_slash, cur) = if let Some(lsl) = last_sl {
+        while i < lsl {
+            if path[i] == b'/' {
+                bail_if!(depth >= MAX_NORMALIZE_DEPTH, UriNormalizeError::PathTooDeep);
+                (seg_starts[depth], depth) = (u32::try_from(i).map_err(|_| UriNormalizeError::BufferTooSmall)?, depth + 1);
+            }
+            i += 1;
         }
-        p += 1;
-    }
-    o.try_extend_from_slice(&path[..last_sl])?;
-    let (mut i, mut trailing_slash) = (last_sl + 1, true);
-    let cur = next_decoded_byte(path, &mut i)?;
-    let _ = normalize_main_loop::<MAX_NORMALIZE_DEPTH>(path, &mut seg_starts, (&mut depth, start), &mut i, &mut trailing_slash, cur, o)?;
-    Ok(())
-}
-#[cold]
-#[inline(never)]
-fn normalize_resume_deep_loop(path: &[u8], init_segs: &[u32; 64], start: usize, mut i: usize, pending: &[u8], o: &mut dyn ByteSink) -> Result<(), UriNormalizeError> {
-    let (mut seg_starts, mut depth) = ([0u32; MAX_NORMALIZE_DEPTH], 64usize);
-    seg_starts[..64].copy_from_slice(init_segs);
-    let _ = begin_segment(&mut seg_starts, &mut depth, start, o)?;
-    o.try_extend_from_slice(pending)?;
-    let (mut trailing_slash, mut cur) = (false, None);
-    finish_segment_body(path, &mut i, &mut trailing_slash, &mut cur, o)?;
+        o.try_extend_from_slice(&path[..lsl])?;
+        i = lsl + 1;
+        (true, next_decoded_byte(path, &mut i)?)
+    } else {
+        let _ = begin_segment(&mut seg_starts, &mut depth, start, o)?;
+        o.try_extend_from_slice(pending.unwrap_or(b""))?;
+        let (mut ts, mut c) = (false, None);
+        finish_segment_body(path, &mut i, &mut ts, &mut c, o)?;
+        (ts, c)
+    };
     let _ = normalize_main_loop::<MAX_NORMALIZE_DEPTH>(path, &mut seg_starts, (&mut depth, start), &mut i, &mut trailing_slash, cur, o)?;
     Ok(())
 }
@@ -1974,7 +1966,7 @@ fn normalize_path_slow(path: &[u8], dirty: usize, out: &mut dyn ByteSink) -> Res
                     while m != 0 {
                         let sl_off = p + m.trailing_zeros() as usize;
                         if depth >= 64 {
-                            return normalize_resume_deep_prefix(path, last_sl, start, sl_off, &seg_starts, o);
+                            return normalize_resume_deep(path, &seg_starts, start, sl_off, None, Some(last_sl), o);
                         }
                         (seg_starts[depth], depth) = (u32::try_from(sl_off).map_err(|_| UriNormalizeError::BufferTooSmall)?, depth + 1);
                         m &= m - 1;
@@ -1984,7 +1976,7 @@ fn normalize_path_slow(path: &[u8], dirty: usize, out: &mut dyn ByteSink) -> Res
                 while p < last_sl {
                     if path[p] == b'/' {
                         if depth >= 64 {
-                            return normalize_resume_deep_prefix(path, last_sl, start, p, &seg_starts, o);
+                            return normalize_resume_deep(path, &seg_starts, start, p, None, Some(last_sl), o);
                         }
                         (seg_starts[depth], depth) = (u32::try_from(p).map_err(|_| UriNormalizeError::BufferTooSmall)?, depth + 1);
                     }
@@ -2006,7 +1998,7 @@ fn normalize_path_slow(path: &[u8], dirty: usize, out: &mut dyn ByteSink) -> Res
             (idx, ls, c)
         };
         if let Some((buf, len)) = normalize_main_loop::<64>(path, &mut seg_starts, (&mut depth, start), &mut i, &mut trailing_slash, cur, o)? {
-            return normalize_resume_deep_loop(path, &seg_starts, start, i, &buf[..len as usize], o);
+            return normalize_resume_deep(path, &seg_starts, start, i, Some(&buf[..len as usize]), None, o);
         }
         Ok(())
     })
@@ -2282,25 +2274,14 @@ impl<'a> UriBuilder<'a> {
             if let Some(q) = self.query {
                 validate_build_query(q)?;
             }
-            let mut total_len = scheme.len() + 3 + host.len() + if bracket_ipv6 { 2 } else { 0 };
-            if let Some(p) = port {
-                total_len += 1 + crate::_swar::u64_dec_len_rt(p as u64);
-            }
-            if let Some(p) = path {
-                total_len += p.len();
-            }
-            if let Some(q) = self.query {
-                total_len += 1 + q.len();
-            }
+            let total_len =
+                scheme.len() + 3 + host.len() + usize::from(bracket_ipv6) * 2 + port.map_or(0, |p| 1 + crate::_swar::u64_dec_len_rt(p as u64)) + path.map_or(0, <[u8]>::len) + self.query.map_or(0, |q| 1 + q.len());
             return Ok(ValidatedUri { form: TargetForm::Absolute, scheme: Some(scheme), host: Some(host), bracket_ipv6, port, path, query: self.query, total_len });
         }
         if self.host.is_some() || self.authority_raw.is_some() {
             ensure!(self.path.is_none() && self.query.is_none(), UriBuildError::MissingComponent);
             let (host, bracket_ipv6, port) = self.validate_authority(true)?;
-            let mut total_len = host.len() + if bracket_ipv6 { 2 } else { 0 };
-            if let Some(p) = port {
-                total_len += 1 + crate::_swar::u64_dec_len_rt(p as u64);
-            }
+            let total_len = host.len() + usize::from(bracket_ipv6) * 2 + port.map_or(0, |p| 1 + crate::_swar::u64_dec_len_rt(p as u64));
             return Ok(ValidatedUri { form: TargetForm::Authority, scheme: None, host: Some(host), bracket_ipv6, port, path: None, query: None, total_len });
         }
         ensure!(self.port.is_none(), UriBuildError::MissingComponent);
