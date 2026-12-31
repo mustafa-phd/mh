@@ -10,12 +10,76 @@ items! {
     use marbhttp_header_secure::{base64, cookie::{domain_matches, path_matches, parse_cookies, parse_set_cookie, CookieJar, CookieJarLimits, CookieRequestContext, SameSite}, cors::{AccessControlAllowOrigin, CorsAllowedOrigins, CorsPolicy, CorsRejectReason}, digest::{encode_digests, encode_want_digests, ContentDigest, DigestEntry, DigestPreference, ReprDigest, WantContentDigest, WantReprDigest}, http_sig::{encode_signature, encode_signature_base, encode_signature_input, parse_signature, parse_signature_input, ComponentId, DerivedComponent, HttpSigError, SignatureParams}, sfv, SliceSink, Span};
     use std::{collections::HashMap, fs, io::Write, net::{TcpListener, TcpStream}, path::{Path, PathBuf}, process::{Command, ExitCode}, sync::{atomic::{AtomicBool, Ordering}, Arc}, thread};
     type HeaderList<'a> = &'a [(&'a [u8], &'a [u8])];
-    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)] struct ConformanceReport { passed: usize, failed: usize, skipped: usize }
+    #[derive(Debug, Clone, PartialEq, Eq)] struct SuiteStats { name: String, passed: usize, failed: usize, skipped: usize }
+    #[derive(Debug, Default, Clone, PartialEq, Eq)] struct ConformanceReport { passed: usize, failed: usize, skipped: usize, suites: Vec<SuiteStats>, quiet_stdout: bool }
+    fn suite_standards(name: &str) -> &'static [&'static str] {
+        match name {
+            "rfc9110_9111_9112" => &["RFC 9110", "RFC 9111", "RFC 9112"],
+            "rfc9113_h2spec_hpack" => &["RFC 9113", "RFC 7541"],
+            "rfc9114_h3spec_qpack" => &["RFC 9114", "RFC 9204", "RFC 9297"],
+            "rfc3986_uri" | "corpora_wpt_url" => &["RFC 3986", "WHATWG URL"],
+            "rfc9651_structured_fields" | "corpora_structured_fields" => &["RFC 9651"],
+            "rfc9111_cache" | "corpora_cache_tests" => &["RFC 9111"],
+            "wpt_cookie_cors" => &["RFC 6265bis", "Fetch CORS", "CHIPS"],
+            "corpora_wpt_cookies_cors" => &["RFC 6265bis", "Fetch CORS"],
+            "rfc9421_http_sig" => &["RFC 9421"],
+            "rfc9530_digest" => &["RFC 9530"],
+            "loopback_tcp_h1_h2c" => &["RFC 9112", "RFC 9113"],
+            "corpora_hpack_test_case" => &["RFC 7541"],
+            "corpora_qifs" => &["RFC 9204"],
+            "corpora_http_garden" | "corpora_llhttp" => &["RFC 9112"],
+            "corpora_wpt_eventsource" => &["WHATWG SSE"],
+            "corpora_h3spec" => &["RFC 9114", "RFC 9204"],
+            "external_corpora" => &["External Corpora"],
+            "external_tools" => &["RFC 9113", "h2spec"],
+            _ => &[],
+        }
+    }
+    fn json_escape_str(out: &mut String, s: &str) {
+        out.push('"');
+        for ch in s.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => { let _ = std::fmt::Write::write_fmt(out, format_args!("\\u{:04x}", c as u32)); }
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+    }
     impl ConformanceReport {
-        fn check(&mut self, s: &str, n: &str, c: bool, d: &str) { if c { self.passed += 1; } else { self.failed += 1; eprintln!("[FAIL] {s}::{n}: {d}"); } }
+        fn suite_mut(&mut self, s: &str) -> &mut SuiteStats {
+            if let Some(idx) = self.suites.iter().position(|st| st.name == s) {
+                return &mut self.suites[idx];
+            }
+            self.suites.push(SuiteStats { name: s.to_string(), passed: 0, failed: 0, skipped: 0 });
+            let last = self.suites.len() - 1;
+            &mut self.suites[last]
+        }
+        fn check(&mut self, s: &str, n: &str, c: bool, d: &str) { if c { self.passed += 1; self.suite_mut(s).passed += 1; } else { self.failed += 1; self.suite_mut(s).failed += 1; eprintln!("[FAIL] {s}::{n}: {d}"); } }
         fn check_all(&mut self, s: &str, cs: &[(&str, bool, &str)]) { cs.iter().for_each(|&(n, c, d)| self.check(s, n, c, d)); }
         fn check_map<T>(&mut self, s: &str, xs: &[(&str, T)], mut p: impl FnMut(&T) -> bool, d: &str) { xs.iter().for_each(|(n, v)| self.check(s, n, p(v), d)); }
-        fn skip(&mut self, s: &str, n: &str, d: &str, strict: bool) { if strict { self.check(s, n, false, d); } else { self.skipped += 1; eprintln!("[SKIP] {s}::{n}: {d}"); } }
+        fn skip(&mut self, s: &str, n: &str, d: &str, strict: bool) { if strict { self.check(s, n, false, d); } else { self.skipped += 1; self.suite_mut(s).skipped += 1; eprintln!("[SKIP] {s}::{n}: {d}"); } }
+        fn to_json(&self) -> String {
+            let mut out = String::with_capacity(512 + self.suites.len() * 128);
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{{\"schema_version\":1,\"totals\":{{\"passed\":{},\"failed\":{},\"skipped\":{}}},\"suites\":[", self.passed, self.failed, self.skipped));
+            for (i, st) in self.suites.iter().enumerate() {
+                if i > 0 { out.push(','); }
+                out.push_str("{\"name\":");
+                json_escape_str(&mut out, &st.name);
+                let _ = std::fmt::Write::write_fmt(&mut out, format_args!(",\"passed\":{},\"failed\":{},\"skipped\":{},\"standards\":[", st.passed, st.failed, st.skipped));
+                for (j, tag) in suite_standards(&st.name).iter().enumerate() {
+                    if j > 0 { out.push(','); }
+                    json_escape_str(&mut out, tag);
+                }
+                out.push_str("]}");
+            }
+            out.push_str("]}");
+            out
+        }
     }
     impl DiffReport for ConformanceReport { fn has_failures(&self) -> bool { self.failed > 0 } }
     fn h1_req_ok(raw: &[u8]) -> bool { matches!(span::parse_request_secure_default(raw, &mut SpanReq::default()), Ok(SecureStatus::Complete(_))) }
@@ -335,8 +399,8 @@ items! {
             ("h2c_loopback_server_clean_exit", h2_srv.join().is_ok(), "H2 server panicked"),
         ]);
     }
-    #[derive(Debug, Clone, Default, PartialEq, Eq)] struct ConformanceCli { help: bool, strict: bool, corpora_dir: Option<PathBuf> }
-    fn parse_cli<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<ConformanceCli, String> { let mut cli = ConformanceCli::default(); parse_flags(args, |a, i, fl, inl| match fl { "-h" | "--help" if inl.is_none() => { cli.help = true; Ok(()) } "--strict" if inl.is_none() => { cli.strict = true; Ok(()) } "--corpora-dir" => { cli.corpora_dir = Some(PathBuf::from(take_flag_val(a, i, fl, inl)?)); Ok(()) } _ => Err(format!("unknown argument '{}'", a[*i])) })?; Ok(cli) }
+    #[derive(Debug, Clone, Default, PartialEq, Eq)] struct ConformanceCli { help: bool, strict: bool, json: bool, corpora_dir: Option<PathBuf> }
+    fn parse_cli<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<ConformanceCli, String> { let mut cli = ConformanceCli::default(); parse_flags(args, |a, i, fl, inl| match fl { "-h" | "--help" if inl.is_none() => { cli.help = true; Ok(()) } "--strict" if inl.is_none() => { cli.strict = true; Ok(()) } "--json" if inl.is_none() => { cli.json = true; Ok(()) } "--corpora-dir" => { cli.corpora_dir = Some(PathBuf::from(take_flag_val(a, i, fl, inl)?)); Ok(()) } _ => Err(format!("unknown argument '{}'", a[*i])) })?; Ok(cli) }
     fn parse_json_bytes(raw: &[u8]) -> Result<JVal, String> { parse_json_value(std::str::from_utf8(raw).map_err(|_| "utf8")?) }
     fn fname_str(p: &Path) -> &str { p.file_name().and_then(|n| n.to_str()).unwrap_or("") }
     fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
@@ -375,7 +439,7 @@ items! {
         };
         for d in sorted_paths(root, |p| p.is_dir()) { let n = fname_str(&d); if !matches!(n, ".git" | "raw-data" | "util") { run_dir(&d, n, false); } }
         let raw_dir = root.join("raw-data"); if raw_dir.is_dir() { run_dir(&raw_dir, "raw-data", true); }
-        if stories + rt_stories > 0 { println!("  [corpora] hpack-test-case: stories={stories} cases={cases_ok} raw_rt_stories={rt_stories} raw_rt_cases={rt_cases}"); } stories + rt_stories
+        if stories + rt_stories > 0 && !r.quiet_stdout { println!("  [corpora] hpack-test-case: stories={stories} cases={cases_ok} raw_rt_stories={rt_stories} raw_rt_cases={rt_cases}"); } stories + rt_stories
     }
     fn decode_base32_rfc4648(s: &str) -> Option<Vec<u8>> {
         let (mut out, mut acc, mut bits) = (Vec::new(), 0u32, 0u8);
@@ -601,7 +665,7 @@ items! {
             files_checked += 1;
             r.check(s, fname, ok, "structured-field-tests value/canonical mismatch");
         }
-        if cases_checked > 0 { println!("  [corpora] structured-field-tests: files={files_checked} cases={cases_checked}"); }
+        if cases_checked > 0 && !r.quiet_stdout { println!("  [corpora] structured-field-tests: files={files_checked} cases={cases_checked}"); }
         cases_checked
     }
     fn run_wpt_url_corpus(r: &mut ConformanceReport, path: &Path) -> usize {
@@ -626,7 +690,7 @@ items! {
             checked += 1;
         }
         r.check(s, "wpt_urltestdata_parity", checked > 0 && parity_ok && rfc3986_ok, "WPT urltestdata failed");
-        if checked > 0 { println!("  [corpora] wpt-url: cases={checked} rfc3986_abs_checked={abs_checked}"); } checked
+        if checked > 0 && !r.quiet_stdout { println!("  [corpora] wpt-url: cases={checked} rfc3986_abs_checked={abs_checked}"); } checked
     }
     type QifsBlock = Vec<(Vec<u8>, Vec<u8>)>;
     fn decode_qifs_interop_stream(raw: &[u8], cap: usize, max_blocked: u64, expected: &[QifsBlock]) -> bool {
@@ -671,7 +735,7 @@ items! {
                 }
             }
         }
-        if files_ok + interop_ok > 0 { println!("  [corpora] qifs: files={files_ok} blocks={blocks_ok} interop_streams={interop_ok}"); } files_ok + interop_ok
+        if files_ok + interop_ok > 0 && !r.quiet_stdout { println!("  [corpora] qifs: files={files_ok} blocks={blocks_ok} interop_streams={interop_ok}"); } files_ok + interop_ok
     }
     fn push_esc(src: &str, b: &[u8], i: &mut usize, out: &mut Vec<u8>, strict_hex: bool) -> bool {
         if b[*i] != b'\\' || *i + 1 >= b.len() { out.push(b[*i]); return true; }
@@ -757,7 +821,7 @@ items! {
             ("http_garden_monotonic_security", mono_ok, "HTTP Garden monotonicity failed"),
             ("http_garden_ground_truth_verdicts", gt_ok, "HTTP Garden ground-truth verdict mismatch"),
         ]);
-        println!("  [corpora] http-garden: vectors={} ground_truth={gt_checked}", vecs.len());
+        if !r.quiet_stdout { println!("  [corpora] http-garden: vectors={} ground_truth={gt_checked}", vecs.len()); }
         vecs.len()
     }
     struct LlhttpCase { raw: Vec<u8>, expected: Option<bool> }
@@ -823,7 +887,7 @@ items! {
             ("llhttp_response_monotonic_security", resp_n > 0 && resp_sec_ok > 0 && resp_ok, "llhttp response parity failed"),
             ("llhttp_ground_truth_verdicts", req_gt_ok && resp_gt_ok, "llhttp ground-truth verdict mismatch"),
         ]);
-        println!("  [corpora] llhttp: requests={req_n} (secure_ok={req_sec_ok} gt={req_gt}) responses={resp_n} (secure_ok={resp_sec_ok} gt={resp_gt})");
+        if !r.quiet_stdout { println!("  [corpora] llhttp: requests={req_n} (secure_ok={req_sec_ok} gt={req_gt}) responses={resp_n} (secure_ok={resp_sec_ok} gt={resp_gt})"); }
         req_n + resp_n
     }
     type SseEventLog = Vec<(u8, Vec<u8>)>;
@@ -852,7 +916,7 @@ items! {
             ("wpt_eventsource_id_reset_semantics", decode_sse_parity(b"id: 1\ndata: 1\n\nid\ndata:2\n\n", false).is_ok_and(|ev| ev == [(2, b"1".to_vec()), (0, b"1".to_vec()), (5, vec![]), (2, vec![]), (0, b"2".to_vec()), (5, vec![])]), "WPT last-event-id2 semantics failed"),
             ("wpt_eventsource_message2_semantics", decode_sse_parity(b"data:msg\ndata: msg\n\n:\nfalsefield:msg\n\nfalsefield:msg\nData:data\n\ndata\n\ndata:end\n\n", false).is_ok_and(|ev| ev == [(0, b"msg".to_vec()), (0, b"msg".to_vec()), (5, vec![]), (4, vec![]), (5, vec![]), (5, vec![]), (0, vec![]), (5, vec![]), (0, b"end".to_vec()), (5, vec![])]), "WPT message2 semantics failed"),
         ]);
-        println!("  [corpora] wpt-eventsource: streams={}", streams.len()); streams.len()
+        if !r.quiet_stdout { println!("  [corpora] wpt-eventsource: streams={}", streams.len()); } streams.len()
     }
     fn extract_hs_bytes(src: &str, fn_name: &str) -> Option<Vec<u8>> { let rest = &src[src.find(&format!("\n{fn_name} "))?..]; let (b, mut i, mut out) = (rest.as_bytes(), rest.find('"')? + 1, Vec::new()); while i < b.len() && b[i] != b'"' { if !push_esc(rest, b, &mut i, &mut out, true) { return None; } i += 1; } Some(out) }
     fn run_h3spec_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
@@ -895,7 +959,7 @@ items! {
             ("connectionSpecificHeaders", conn_spec_ok, "RFC 9114 §4.2 forbidden"), ("teTrailersAllowed", h3_dec(&get_req_with((b"te", b"trailers")), &mut qsc) && validate_h3_request(&qsc, &sec).is_ok(), "te: trailers"),
             ("connectionTrailerRejected", h3_dec(&[(b"connection", b"close")], &mut qsc) && validate_h3_trailers(&qsc, &sec).is_err(), "connection in trailer"),
         ]);
-        checked += 19; println!("  [corpora] h3spec: checks={checked}"); checked
+        checked += 19; if !r.quiet_stdout { println!("  [corpora] h3spec: checks={checked}"); } checked
     }
     fn is_executable_file(p: &Path) -> bool { #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; p.is_file() && fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o111 != 0) } #[cfg(not(unix))] { p.is_file() } }
     fn find_h2spec_bin() -> Option<PathBuf> { std::env::var_os("H2SPEC_DIR").filter(|v| !v.is_empty()).map(|d| PathBuf::from(d).join("h2spec")).filter(|p| is_executable_file(p)).or_else(|| std::env::var_os("PATH").and_then(|ps| std::env::split_paths(&ps).map(|d| d.join("h2spec")).find(|p| is_executable_file(p)))) }
@@ -918,7 +982,7 @@ items! {
             }
             if files > 0 {
                 r.check("corpora_cache_tests", "http_cache_tests_present", true, "cache-tests loaded");
-                println!("  [corpora] cache-tests: suites={files}");
+                if !r.quiet_stdout { println!("  [corpora] cache-tests: suites={files}"); }
             }
         }
         let wpt_cc_dir = dir.join("wpt-cookies-cors");
@@ -932,7 +996,7 @@ items! {
             }
             if files > 0 {
                 r.check("corpora_wpt_cookies_cors", "wpt_cookies_cors_present", true, "WPT cookie/CORS fixtures loaded");
-                println!("  [corpora] wpt-cookies-cors: files={files}");
+                if !r.quiet_stdout { println!("  [corpora] wpt-cookies-cors: files={files}"); }
             }
         }
     }
@@ -944,12 +1008,14 @@ items! {
         run_optional_extended_corpora(r, dir);
     }
     fn run_external_checks(r: &mut ConformanceReport, corpora_dir: Option<&Path>, h2spec_bin: Option<&Path>, strict: bool) { match corpora_dir { Some(dir) => run_official_corpora(r, dir, strict), None => r.skip("external_corpora", "corpora_dir", "not configured (pass --corpora-dir or set MH_CORPORA_DIR)", strict) } run_external_h2spec(r, h2spec_bin, strict); }
-    fn run_all_conformance_with(corpora_dir: Option<&Path>, h2spec_bin: Option<&Path>, strict: bool) -> ConformanceReport { let mut r = ConformanceReport::default(); run_rfc9110_9111_9112_h1spec(&mut r); run_rfc9113_h2spec_hpack(&mut r); run_rfc9114_h3spec_qpack(&mut r); run_rfc3986_and_rfc9651(&mut r); run_rfc9111_cache_conformance(&mut r); run_wpt_cookie_cors_conformance(&mut r); run_rfc9421_http_sig_conformance(&mut r); run_rfc9530_digest_conformance(&mut r); run_loopback_tcp_conformance(&mut r); run_external_checks(&mut r, corpora_dir, h2spec_bin, strict); println!("rfc_conformance passed={} failed={} skipped={}", r.passed, r.failed, r.skipped); r }
+    #[cfg(test)]
+    fn run_all_conformance_with(corpora_dir: Option<&Path>, h2spec_bin: Option<&Path>, strict: bool) -> ConformanceReport { run_all_conformance_with_mode(corpora_dir, h2spec_bin, strict, false) }
+    fn run_all_conformance_with_mode(corpora_dir: Option<&Path>, h2spec_bin: Option<&Path>, strict: bool, json: bool) -> ConformanceReport { let mut r = ConformanceReport { quiet_stdout: json, ..ConformanceReport::default() }; run_rfc9110_9111_9112_h1spec(&mut r); run_rfc9113_h2spec_hpack(&mut r); run_rfc9114_h3spec_qpack(&mut r); run_rfc3986_and_rfc9651(&mut r); run_rfc9111_cache_conformance(&mut r); run_wpt_cookie_cors_conformance(&mut r); run_rfc9421_http_sig_conformance(&mut r); run_rfc9530_digest_conformance(&mut r); run_loopback_tcp_conformance(&mut r); run_external_checks(&mut r, corpora_dir, h2spec_bin, strict); if json { println!("{}", r.to_json()); } else { println!("rfc_conformance passed={} failed={} skipped={}", r.passed, r.failed, r.skipped); } r }
     fn main() -> ExitCode {
         let cli = parse_cli(std::env::args().skip(1)).unwrap_or_else(die_arg);
-        if cli.help { println!("Usage: rfc_conformance [OPTIONS]\n\nOptions:\n  --corpora-dir <path>   Run official upstream corpora cached at <path> (or set MH_CORPORA_DIR).\n  --strict               Fail (non-zero exit) if any external corpus or external tool (h2spec) is missing.\n  -h, --help             Print this help message and exit."); return ExitCode::SUCCESS; }
+        if cli.help { println!("Usage: rfc_conformance [OPTIONS]\n\nOptions:\n  --corpora-dir <path>   Run official upstream corpora cached at <path> (or set MH_CORPORA_DIR).\n  --strict               Fail (non-zero exit) if any external corpus or external tool (h2spec) is missing.\n  --json                 Emit machine-readable JSON compliance report to stdout.\n  -h, --help             Print this help message and exit."); return ExitCode::SUCCESS; }
         let corpora_dir = cli.corpora_dir.or_else(|| std::env::var_os("MH_CORPORA_DIR").filter(|v| !v.is_empty()).map(PathBuf::from));
-        run_all_conformance_with(corpora_dir.as_deref(), find_h2spec_bin().as_deref(), cli.strict).exit_code()
+        run_all_conformance_with_mode(corpora_dir.as_deref(), find_h2spec_bin().as_deref(), cli.strict, cli.json).exit_code()
     }
 }
 
@@ -962,9 +1028,33 @@ mod tests {
             assert!(r.passed >= 80 && !r.has_failures() && r.skipped == 2 && r.exit_code() == ExitCode::SUCCESS, "conformance: {r:?}");
             run_external_checks(&mut r_strict, None, None, true);
             assert!(r_strict.has_failures() && r_strict.failed == 2 && r_strict.skipped == 0 && r_strict.exit_code() == ExitCode::FAILURE, "strict: {r_strict:?}");
-            assert_eq!((parse_cli(["--help"]).unwrap(), parse_cli(["-h"]).unwrap(), parse_cli::<[&str; 0], _>([]).unwrap()), (ConformanceCli { help: true, strict: false, corpora_dir: None }, ConformanceCli { help: true, strict: false, corpora_dir: None }, ConformanceCli { help: false, strict: false, corpora_dir: None }));
-            assert_eq!((parse_cli(["--corpora-dir", "/tmp/c", "--strict"]).unwrap(), parse_cli(["--corpora-dir=/tmp/c2"]).unwrap()), (ConformanceCli { help: false, strict: true, corpora_dir: Some("/tmp/c".into()) }, ConformanceCli { help: false, strict: false, corpora_dir: Some("/tmp/c2".into()) }));
-            [&["--unknown"][..], &["--corpora-dir"], &["--corpora-dir="], &["--help=1"], &["--strict=1"]].iter().for_each(|bad| assert!(parse_cli(bad.iter().copied()).is_err(), "{bad:?}"));
+            assert_eq!((parse_cli(["--help"]).unwrap(), parse_cli(["-h"]).unwrap(), parse_cli::<[&str; 0], _>([]).unwrap()), (ConformanceCli { help: true, strict: false, json: false, corpora_dir: None }, ConformanceCli { help: true, strict: false, json: false, corpora_dir: None }, ConformanceCli { help: false, strict: false, json: false, corpora_dir: None }));
+            assert_eq!((parse_cli(["--corpora-dir", "/tmp/c", "--strict", "--json"]).unwrap(), parse_cli(["--corpora-dir=/tmp/c2"]).unwrap()), (ConformanceCli { help: false, strict: true, json: true, corpora_dir: Some("/tmp/c".into()) }, ConformanceCli { help: false, strict: false, json: false, corpora_dir: Some("/tmp/c2".into()) }));
+            [&["--unknown"][..], &["--corpora-dir"], &["--corpora-dir="], &["--help=1"], &["--strict=1"], &["--json=1"]].iter().for_each(|bad| assert!(parse_cli(bad.iter().copied()).is_err(), "{bad:?}"));
+        }
+        #[test] fn rfc_conformance_json_output_is_valid() {
+            let r = run_all_conformance_with_mode(None, None, false, true);
+            let raw = r.to_json();
+            let parsed = parse_json_value(&raw).expect("valid JSON report");
+            let JVal::Obj(root) = parsed else { panic!("expected JSON object") };
+            let get_field = |k: &str| root.iter().find(|(n, _)| n == k).map(|(_, v)| v);
+            assert!(matches!(get_field("schema_version"), Some(JVal::Num(n)) if n == "1"));
+            let Some(JVal::Obj(totals)) = get_field("totals") else { panic!("missing totals") };
+            let total_passed = totals.iter().find(|(n, _)| n == "passed").and_then(|(_, v)| match v { JVal::Num(n) => n.parse::<usize>().ok(), _ => None }).unwrap();
+            let total_failed = totals.iter().find(|(n, _)| n == "failed").and_then(|(_, v)| match v { JVal::Num(n) => n.parse::<usize>().ok(), _ => None }).unwrap();
+            let total_skipped = totals.iter().find(|(n, _)| n == "skipped").and_then(|(_, v)| match v { JVal::Num(n) => n.parse::<usize>().ok(), _ => None }).unwrap();
+            assert_eq!((total_passed, total_failed, total_skipped), (r.passed, r.failed, r.skipped));
+            let Some(JVal::Arr(suites)) = get_field("suites") else { panic!("missing suites array") };
+            assert!(suites.len() >= 10, "expected >= 10 suites, got {}", suites.len());
+            let mut sum_passed = 0usize;
+            for item in suites {
+                let JVal::Obj(fields) = item else { panic!("suite item must be object") };
+                let p = fields.iter().find(|(n, _)| n == "passed").and_then(|(_, v)| match v { JVal::Num(n) => n.parse::<usize>().ok(), _ => None }).unwrap();
+                let stds = fields.iter().find(|(n, _)| n == "standards").and_then(|(_, v)| match v { JVal::Arr(a) => Some(a.len()), _ => None }).unwrap();
+                assert!(stds >= 1, "every suite must list at least one standard tag: {fields:?}");
+                sum_passed += p;
+            }
+            assert_eq!(sum_passed, r.passed);
         }
         #[test] fn rfc_conformance_runs_synthetic_official_corpora_offline() {
             let dir = std::env::temp_dir().join(format!("marb_corpora_test_{}", std::process::id()));

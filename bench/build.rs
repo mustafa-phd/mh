@@ -266,11 +266,75 @@ fn is_expr_boundary(s: &str) -> bool {
 /// `.is_multiple_of()`, `.saturating_sub()`, and `Range::contains`) into
 /// clippy-clean Rust without suppressing any lints.
 fn normalize_rattle_for_clippy(src: &str) -> String {
-    let mut cur = src.replace(".len() == 0", ".is_empty()");
+    let mut cur = src.replace(".len() == 0", ".is_empty()").replace("(total_bits + 7) / 8", "total_bits.div_ceil(8)").replace(
+        "else if segment_size == 0 {\n        1\n    } else {\n        let q = total_len / segment_size;\n        let r = total_len % segment_size;\n        if r == 0 { q } else { q + 1 }\n    }",
+        "else if let Some(q) = total_len.checked_div(segment_size) {\n        let r = total_len % segment_size;\n        if r == 0 { q } else { q + 1 }\n    } else {\n        1\n    }",
+    );
     let mut out = String::with_capacity(cur.len());
     let bytes = cur.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
+        // Preserve line comments verbatim so keywords inside comments are untouched.
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            let start = i;
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&cur[start..i]);
+            continue;
+        }
+
+        // 0. `match <expr> { Some(<v>) => <v>, None => return None, }` -> `<expr>?`
+        //    `match <expr> { Some(<v>) => { <lhs> = <v>; } None => return None, }` -> `<lhs> = <expr>?;`
+        if starts_with_kw(bytes, i, b"match") {
+            let after_kw = &cur[i + 5..];
+            if let Some(brace_rel) = after_kw.find('{') {
+                let expr = after_kw[..brace_rel].trim();
+                let b_start = cur.len() - after_kw.len() + brace_rel;
+                let b_end = skip_balanced_braces(bytes, b_start);
+                if b_end > b_start + 1 {
+                    let body = cur[b_start + 1..b_end - 1].trim();
+                    if let Some(after_some) = body.strip_prefix("Some(")
+                        && let Some(close_paren) = after_some.find(')')
+                    {
+                        let var = after_some[..close_paren].trim();
+                        let after_arrow = after_some[close_paren + 1..].trim_start();
+                        if let Some(rhs_all) = after_arrow.strip_prefix("=>") {
+                            let rhs_t = rhs_all.trim_start();
+                            if let Some(after_var) = rhs_t.strip_prefix(var)
+                                && let Some(after_comma) = after_var.trim_start().strip_prefix(',')
+                                && after_comma.trim().trim_end_matches(',').trim() == "None => return None"
+                            {
+                                out.push_str(expr);
+                                out.push('?');
+                                i = b_end;
+                                continue;
+                            }
+                            if rhs_t.starts_with('{') {
+                                let rhs_in_body = body.len() - rhs_t.len();
+                                let arm_end = skip_balanced_braces(body.as_bytes(), rhs_in_body);
+                                if arm_end > rhs_in_body + 1 && arm_end <= body.len() {
+                                    let arm_body = body[rhs_in_body + 1..arm_end - 1].trim();
+                                    let rest_arms = body[arm_end..].trim().trim_start_matches(',').trim().trim_end_matches(',').trim();
+                                    if rest_arms == "None => return None"
+                                        && let Some(assign_lhs) = arm_body.strip_suffix(&format!("= {var};"))
+                                    {
+                                        out.push_str(assign_lhs.trim());
+                                        out.push_str(" = ");
+                                        out.push_str(expr);
+                                        out.push_str("?;");
+                                        i = b_end;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // 1. `if <a> <= <b> { 0 } else { <a> - <b> }` / `if <a> < <b> { 0 } else { <a> - <b> }`
         //    `if <a> >= <b> { <a> - <b> } else { 0 }` / `if <a> > <b> { <a> - <b> } else { 0 }`
         if starts_with_kw(bytes, i, b"if") {
@@ -304,9 +368,16 @@ fn normalize_rattle_for_clippy(src: &str) -> String {
                                 let body1 = cur[b1_start + 1..b1_end - 1].trim();
                                 let body2 = cur[b2_start + 1..b2_end - 1].trim();
                                 let sub_expr = format!("{lhs} - {rhs}");
+                                let sub_expr_rev = format!("{rhs} - {lhs}");
                                 let is_sat_sub = ((op == "<=" || op == "<") && body1 == "0" && body2 == sub_expr) || ((op == ">=" || op == ">") && body1 == sub_expr && body2 == "0");
+                                let is_sat_sub_rev = ((op == ">=" || op == ">") && body1 == "0" && body2 == sub_expr_rev) || ((op == "<=" || op == "<") && body1 == sub_expr_rev && body2 == "0");
                                 if is_sat_sub {
                                     out.push_str(&format!("{lhs}.saturating_sub({rhs})"));
+                                    i = b2_end;
+                                    continue;
+                                }
+                                if is_sat_sub_rev {
+                                    out.push_str(&format!("{rhs}.saturating_sub({lhs})"));
                                     i = b2_end;
                                     continue;
                                 }

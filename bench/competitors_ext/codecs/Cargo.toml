@@ -1,0 +1,27 @@
+[workspace]
+
+[package]
+name = "codecs-ext-bench"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = []
+flate2-rust = ["dep:flate2"]
+flate2-zlib-ng = ["dep:flate2", "flate2/zlib-ng"]
+zstd-ext = ["dep:zstd"]
+brotli-ext = ["dep:brotli"]
+mimalloc = ["dep:mimalloc"]
+all-competitors = ["flate2-rust", "zstd-ext", "brotli-ext"]
+
+[dependencies]
+marbhttp-body = { path = "../../../marbhttp-body" }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"], optional = true }
+zstd = { version = "0.13", optional = true }
+brotli = { version = "7", optional = true }
+mimalloc = { version = "0.1", default-features = false, optional = true }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
