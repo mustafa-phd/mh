@@ -767,20 +767,7 @@ const fn build_header_index(headers: &[&[u8]], seed: u64) -> ([u8; CORS_HEADER_T
     (tab, indexed && has_custom)
 }
 #[cfg(feature = "alloc")]
-fn insert_ci_slot_u32(tab: &mut [u32], list: &[&[u8]], idx: usize, seed: u64) {
-    let a = list[idx];
-    let mask = tab.len() - 1;
-    let mut slot = (crate::hash_bytes_wy::<true>(a, seed) as usize) & mask;
-    while tab[slot] != 0 {
-        if crate::eq_ascii_ci_fast(list[(tab[slot] - 1) as usize], a) {
-            return;
-        }
-        slot = (slot + 1) & mask;
-    }
-    tab[slot] = (idx + 1) as u32;
-}
-#[cfg(feature = "alloc")]
-fn build_dynamic_ci_index(list: &[&[u8]], seed: u64, include: impl Fn(&[u8]) -> bool) -> Option<alloc::boxed::Box<[u32]>> {
+fn build_dynamic_ci_index(list: &[&[u8]], include: impl Fn(&[u8]) -> bool) -> Option<crate::arena::IndexTable> {
     if list.is_empty() || list.len() >= u32::MAX as usize {
         return None;
     }
@@ -789,13 +776,15 @@ fn build_dynamic_ci_index(list: &[&[u8]], seed: u64, include: impl Fn(&[u8]) -> 
         return None;
     }
     let cap = count.checked_mul(2)?.checked_next_power_of_two()?;
-    let mut tab = alloc::vec![0u32; cap];
+    let seed = crate::_swar::next_intmap_seed();
+    let mut tab = crate::arena::IndexTable::with_capacity(cap, seed);
     for (idx, &item) in list.iter().enumerate() {
         if include(item) {
-            insert_ci_slot_u32(&mut tab, list, idx, seed);
+            let h = crate::hash_bytes_wy::<true>(item, seed);
+            let _ = tab.insert(h, idx, |i| crate::eq_ascii_ci_fast(list[i], item));
         }
     }
-    Some(tab.into_boxed_slice())
+    Some(tab)
 }
 #[doc = "Response header directives produced by [`CorsPolicy::evaluate_actual`] or [`CorsPolicy::evaluate_preflight`]."]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -878,40 +867,9 @@ fn vary_cors_bit(tok: &[u8]) -> u8 {
     }
 }
 #[cfg(feature = "alloc")]
-const VARY_HASH_SEED: u64 = 0x517c_c1b7_2722_0a95;
-
-#[cfg(feature = "alloc")]
 enum VaryHeapOutcome {
     Star,
     Merged(alloc::vec::Vec<u8>),
-}
-
-#[cfg(feature = "alloc")]
-fn vary_heap_insert_table(tab: &mut [u32], merged: &[u8], spans: &[(usize, usize)], idx: usize, h: u64) {
-    let mask = tab.len() - 1;
-    let mut slot = (h as usize) & mask;
-    while tab[slot] != 0 {
-        slot = (slot + 1) & mask;
-    }
-    let _ = (merged, spans);
-    tab[slot] = (idx + 1) as u32;
-}
-
-#[cfg(feature = "alloc")]
-fn vary_heap_contains(tab: &[u32], merged: &[u8], spans: &[(usize, usize)], tok: &[u8], h: u64) -> bool {
-    let mask = tab.len() - 1;
-    let mut slot = (h as usize) & mask;
-    loop {
-        let entry = tab[slot];
-        if entry == 0 {
-            return false;
-        }
-        let (s, e) = spans[(entry - 1) as usize];
-        if crate::eq_ascii_ci_fast(&merged[s..e], tok) {
-            return true;
-        }
-        slot = (slot + 1) & mask;
-    }
 }
 
 #[cfg(feature = "alloc")]
@@ -937,8 +895,8 @@ fn collect_vary_heap<'a>(state: VarySpillState<'_>, first_tok: Option<&'a [u8]>,
     for &(s, e) in state.prefix_spans {
         spans.push((s as usize, e as usize));
     }
-    let mut hash_tab: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
-    let push_tok = |tok: &[u8], merged: &mut alloc::vec::Vec<u8>, spans: &mut alloc::vec::Vec<(usize, usize)>, hash_tab: &mut alloc::vec::Vec<u32>, seen_bloom: &mut u64, seen_cors_mask: &mut u8| -> bool {
+    let mut hash_tab = crate::arena::IndexTable::new_seeded(seed);
+    let push_tok = |tok: &[u8], merged: &mut alloc::vec::Vec<u8>, spans: &mut alloc::vec::Vec<(usize, usize)>, hash_tab: &mut crate::arena::IndexTable, seen_bloom: &mut u64, seen_cors_mask: &mut u8| -> bool {
         if tok == b"*" {
             return true;
         }
@@ -947,7 +905,12 @@ fn collect_vary_heap<'a>(state: VarySpillState<'_>, first_tok: Option<&'a [u8]>,
         let dup = if (*seen_bloom & bloom_bits) != bloom_bits {
             false
         } else if !hash_tab.is_empty() {
-            vary_heap_contains(hash_tab, merged, spans, tok, h)
+            hash_tab
+                .find(h, |i| {
+                    let (s, e) = spans[i];
+                    crate::eq_ascii_ci_fast(&merged[s..e], tok)
+                })
+                .is_some()
         } else {
             spans.iter().any(|&(s, e)| crate::eq_ascii_ci_fast(&merged[s..e], tok))
         };
@@ -962,24 +925,19 @@ fn collect_vary_heap<'a>(state: VarySpillState<'_>, first_tok: Option<&'a [u8]>,
             let idx = spans.len();
             spans.push((start, merged.len()));
             if hash_tab.is_empty() && spans.len() >= 16 {
-                let cap = (spans.len() * 2).next_power_of_two();
-                hash_tab.resize(cap, 0);
+                *hash_tab = crate::arena::IndexTable::with_capacity(spans.len() * 2, seed);
                 for (i, &(s, e)) in spans.iter().enumerate() {
                     let hi = crate::_swar::hash_bytes_wy::<true>(&merged[s..e], seed);
-                    vary_heap_insert_table(hash_tab, merged, spans, i, hi);
+                    let _ = hash_tab.insert(hi, i, |j| {
+                        let (sj, ej) = spans[j];
+                        crate::eq_ascii_ci_fast(&merged[sj..ej], &merged[s..e])
+                    });
                 }
             } else if !hash_tab.is_empty() {
-                if spans.len() * 2 > hash_tab.len() {
-                    let new_cap = hash_tab.len().saturating_mul(2);
-                    hash_tab.clear();
-                    hash_tab.resize(new_cap, 0);
-                    for (i, &(s, e)) in spans.iter().enumerate() {
-                        let hi = crate::_swar::hash_bytes_wy::<true>(&merged[s..e], seed);
-                        vary_heap_insert_table(hash_tab, merged, spans, i, hi);
-                    }
-                } else {
-                    vary_heap_insert_table(hash_tab, merged, spans, idx, h);
-                }
+                let _ = hash_tab.insert(h, idx, |j| {
+                    let (sj, ej) = spans[j];
+                    crate::eq_ascii_ci_fast(&merged[sj..ej], tok)
+                });
             }
         }
         false
@@ -1018,7 +976,7 @@ fn apply_vary_headers(headers: &mut crate::HeaderMap, vary_mask: usize) -> Resul
     if !headers.contains_key(KnownHeader::Vary) {
         return headers.insert_known_prevalidated_no_compact(KnownHeader::Vary, vary_lut_slice(vary_mask), true);
     }
-    let seed = VARY_HASH_SEED ^ (headers as *const crate::HeaderMap as usize as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let seed = crate::_swar::next_intmap_seed();
     let mut stack_buf = [0u8; 256];
     let mut stack_len = 0usize;
     let mut stack_spans = [(0u16, 0u16); 16];
@@ -1293,7 +1251,7 @@ enum CorsOriginIndex {
     InlineSmall([u8; CORS_ORIGIN_SMALL_TAB]),
     InlineLarge([u8; CORS_ORIGIN_TAB]),
     #[cfg(feature = "alloc")]
-    Dynamic(alloc::boxed::Box<[u32]>),
+    Dynamic(crate::arena::IndexTable),
 }
 impl CorsOriginIndex {
     #[inline(always)]
@@ -1306,7 +1264,7 @@ enum CorsHeaderIndex {
     None,
     Inline([u8; CORS_HEADER_TAB]),
     #[cfg(feature = "alloc")]
-    Dynamic(alloc::boxed::Box<[u32]>),
+    Dynamic(crate::arena::IndexTable),
 }
 impl CorsHeaderIndex {
     #[inline(always)]
@@ -1463,13 +1421,13 @@ impl<'a> CorsPolicy<'a> {
             if !compiled.origin_index.is_indexed()
                 && let CorsAllowedOrigins::List(l) = self.allowed_origins
                 && l.len() > CORS_ORIGIN_MAX
-                && let Some(tab) = build_dynamic_ci_index(l, self.origin_seed, |_| true)
+                && let Some(tab) = build_dynamic_ci_index(l, |_| true)
             {
                 compiled.origin_index = CorsOriginIndex::Dynamic(tab);
             }
             if self.allowed_has_custom
                 && !compiled.header_index.is_indexed()
-                && let Some(tab) = build_dynamic_ci_index(self.allowed_headers, self.header_seed, |h| classify_known_header(h).is_none())
+                && let Some(tab) = build_dynamic_ci_index(self.allowed_headers, |h| classify_known_header(h).is_none())
             {
                 compiled.header_index = CorsHeaderIndex::Dynamic(tab);
             }
@@ -1650,7 +1608,7 @@ impl<'a> CompiledCorsPolicy<'a> {
             CorsOriginIndex::InlineSmall(tab) => CorsPolicy::probe_ci_table(tab, list, trimmed, self.policy.origin_seed, |v| v as usize),
             CorsOriginIndex::InlineLarge(tab) => CorsPolicy::probe_ci_table(tab, list, trimmed, self.policy.origin_seed, |v| v as usize),
             #[cfg(feature = "alloc")]
-            CorsOriginIndex::Dynamic(tab) => CorsPolicy::probe_ci_table(tab, list, trimmed, self.policy.origin_seed, |v| v as usize),
+            CorsOriginIndex::Dynamic(tab) => tab.find(crate::hash_bytes_wy::<true>(trimmed, tab.seed()), |i| crate::eq_ascii_ci_fast(trimmed, list[i])).is_some(),
             CorsOriginIndex::None => self.policy.origin_list_contains(list, trimmed),
         }
     }
@@ -1659,7 +1617,7 @@ impl<'a> CompiledCorsPolicy<'a> {
         match &self.header_index {
             CorsHeaderIndex::Inline(tab) => CorsPolicy::probe_ci_table(tab, self.policy.allowed_headers, h, self.policy.header_seed, |v| v as usize),
             #[cfg(feature = "alloc")]
-            CorsHeaderIndex::Dynamic(tab) => CorsPolicy::probe_ci_table(tab, self.policy.allowed_headers, h, self.policy.header_seed, |v| v as usize),
+            CorsHeaderIndex::Dynamic(tab) => tab.find(crate::hash_bytes_wy::<true>(h, tab.seed()), |i| crate::eq_ascii_ci_fast(h, self.policy.allowed_headers[i])).is_some(),
             CorsHeaderIndex::None => self.policy.custom_header_allowed(h),
         }
     }

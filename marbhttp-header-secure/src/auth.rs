@@ -183,11 +183,8 @@ pub fn is_valid_token68(s: &[u8]) -> bool {
     body.iter().all(|&b| (CHAR_FLAGS[b as usize] & CF_AUTH_T68) != 0)
 }
 #[inline(always)]
-fn scan_token(s: &[u8], mut i: usize) -> usize {
-    while i < s.len() && (CHAR_FLAGS[s[i] as usize] & CF_AUTH_TCHAR) != 0 {
-        i += 1;
-    }
-    i
+fn scan_token(s: &[u8], i: usize) -> usize {
+    crate::scan_tchar_end(s, i)
 }
 #[inline(always)]
 fn skip_ows_opt(s: &[u8], i: usize) -> usize {

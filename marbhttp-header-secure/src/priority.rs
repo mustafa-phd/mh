@@ -645,37 +645,16 @@ pub mod sfv {
     ) -> Result<(), SfvError> {
         let (seed, mut entries) = (_swar::next_intmap_seed(), alloc::vec::Vec::with_capacity(init.len() * 2));
         entries.extend_from_slice(init);
-        let rebuild = |es: &[(&'a [u8], V)], cap: usize| {
-            let (mut tab, mask) = (alloc::vec![0u32; cap], cap - 1);
-            for (idx, &(ek, _)) in es.iter().enumerate() {
-                let mut s = hash_key(ek, seed) & mask;
-                while tab[s] != 0 {
-                    s = (s + 1) & mask;
-                }
-                tab[s] = (idx + 1) as u32;
-            }
-            (tab, mask)
-        };
-        let (mut tab, mut mask) = rebuild(&entries, 128);
+        let mut tab = crate::arena::IndexTable::with_capacity(128, seed);
+        for (idx, &(ek, _)) in entries.iter().enumerate() {
+            let _ = tab.insert(crate::hash_bytes_wy::<false>(ek, seed), idx, |i| entries[i].0 == ek);
+        }
         for item in rest {
             let (k, v) = item?;
-            if (entries.len() + 1) * 2 > tab.len() {
-                (tab, mask) = rebuild(&entries, tab.len() * 2);
-            }
-            let mut s = hash_key(k, seed) & mask;
-            loop {
-                let e = tab[s];
-                if e == 0 {
-                    tab[s] = (entries.len() + 1) as u32;
-                    entries.push((k, v));
-                    break;
-                }
-                let idx = (e - 1) as usize;
-                if entries[idx].0 == k {
-                    entries[idx].1 = v;
-                    break;
-                }
-                s = (s + 1) & mask;
+            let h = crate::hash_bytes_wy::<false>(k, seed);
+            match tab.insert(h, entries.len(), |idx| entries[idx].0 == k) {
+                Ok(idx) => entries[idx].1 = v,
+                Err(_) => entries.push((k, v)),
             }
         }
         for (idx, &(k, v)) in entries.iter().enumerate() {

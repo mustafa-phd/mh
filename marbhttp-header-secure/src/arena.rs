@@ -774,7 +774,7 @@ impl<M: Copy + Default> DynamicArena<M> {
         (self.count, self.size, self.inserted) = (self.count + 1, self.size + entry_size, abs + 1);
         abs
     }
-    #[inline(always)]
+    #[inline]
     fn prepare_insert(&mut self, name_len: usize, val_len: usize, clear_on_oversize: bool) -> Option<(usize, usize)> {
         let add = name_len.checked_add(val_len)?;
         let entry_size = add.checked_add(DYNAMIC_ENTRY_OVERHEAD)?;
@@ -1024,6 +1024,67 @@ impl<const MIX: bool> KeyTable<MIX> {
     #[inline(always)]
     pub(crate) fn delete_at(&mut self, i: usize, mut on_shift: impl FnMut(usize, usize)) {
         self.delete_at_dyn(i, &mut on_shift);
+    }
+}
+/// Seeded open-addressed index table backed by [`KeyTable<false>`] mapping 64-bit hashes to `u32` entry indices.
+#[derive(Clone, Debug)]
+pub(crate) struct IndexTable {
+    table: KeyTable<false>,
+    indices: Vec<u32>,
+}
+impl IndexTable {
+    #[inline(always)]
+    const fn sanitize_key(h: u64) -> u64 {
+        if h == INTMAP_EMPTY {
+            0
+        } else {
+            h
+        }
+    }
+    #[inline]
+    pub(crate) fn new_seeded(seed: u64) -> Self {
+        Self { table: KeyTable { keys: Vec::new(), len: 0, seed }, indices: Vec::new() }
+    }
+    #[inline]
+    pub(crate) fn with_capacity(min_cap: usize, seed: u64) -> Self {
+        let cap = min_cap.next_power_of_two().max(16);
+        Self { table: KeyTable { keys: vec![INTMAP_EMPTY; cap], len: 0, seed }, indices: vec![0u32; cap] }
+    }
+    #[inline(always)]
+    pub(crate) const fn seed(&self) -> u64 {
+        self.table.seed
+    }
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.table.keys.is_empty()
+    }
+    #[inline]
+    pub(crate) fn find(&self, hash: u64, mut eq: impl FnMut(usize) -> bool) -> Option<usize> {
+        let k = Self::sanitize_key(hash);
+        self.table.find_by(k, |slot| eq(self.indices[slot] as usize)).map(|slot| self.indices[slot] as usize)
+    }
+    #[inline]
+    pub(crate) fn insert(&mut self, hash: u64, idx: usize, mut eq: impl FnMut(usize) -> bool) -> Result<usize, usize> {
+        let k = Self::sanitize_key(hash);
+        let (slot, existed) = match self.table.probe_insert_by(k, |s| eq(self.indices[s] as usize)) {
+            Some(found) => found,
+            None => {
+                let mut next_indices = vec![0u32; (self.table.keys.len() * 2).max(16)];
+                let old_indices = &self.indices;
+                self.table.rehash_keys(|old_i, new_i| next_indices[new_i] = old_indices[old_i]);
+                self.indices = next_indices;
+                let s = find_empty_slot::<false>(&self.table.keys, self.table.seed, k);
+                (s, false)
+            }
+        };
+        if existed {
+            Ok(self.indices[slot] as usize)
+        } else {
+            self.table.keys[slot] = k;
+            self.table.len += 1;
+            self.indices[slot] = idx as u32;
+            Err(idx)
+        }
     }
 }
 macro_rules! impl_key_table_meta {
