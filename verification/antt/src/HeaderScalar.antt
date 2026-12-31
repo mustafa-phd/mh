@@ -102,8 +102,8 @@ pub fold_index_initialized :
     → (idx < p.init) × (idx < p.cap)
 fold_index_initialized p idx hpos heq = (omega, omega p.bounded)
 
--- Theorem 7 (marbhttp-header/src/span.rs::continue_short_sec_req / continue_short_sec_resp):
--- When short-fast initializes `short_cnt <= cap` headers and continuation writes
+-- Theorem 7 (marbhttp-header/src/span.rs::try_secure_req_native / try_secure_resp_native):
+-- When phase-1 native SIMD initializes `short_cnt <= cap` headers and continuation writes
 -- `cont_cnt <= cap - short_cnt` additional headers, `total_cnt = short_cnt + cont_cnt <= cap`.
 pub two_phase_prefix_in_bounds :
     (short_cnt cont_cnt cap : ℕ)
