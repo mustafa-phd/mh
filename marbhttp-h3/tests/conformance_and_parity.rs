@@ -116,7 +116,7 @@ fn wt_independent_flow_control_and_stream_scoped_overrun_and_closed_session_pres
     drv.send_response(&mut tr, 0, &[(b":status", b"200")], None, false).unwrap();
 
     let fc = drv.connection().webtransport_flow_control(0).unwrap();
-    assert!(fc.is_local_data_enforced() && !fc.is_local_streams_bidi_enforced() && !fc.is_local_streams_uni_enforced());
+    assert!(fc.is_local_data_enforced() && fc.is_local_streams_bidi_enforced() && fc.is_local_streams_uni_enforced());
 
     let mut bidi_open = vec![0x80, 0x00, 0x00, 0x41, 0x00];
     bidi_open.extend_from_slice(b"hello");

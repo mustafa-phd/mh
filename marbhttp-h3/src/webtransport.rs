@@ -237,6 +237,62 @@ impl fmt::Debug for OriginPolicy<'_> {
     }
 }
 
+#[doc = "Owned connection-level policy for validating the HTTP `Origin` header on incoming WebTransport Extended CONNECT requests.\n\nDefaults to [`Self::SameOrigin`] to protect against Cross-Site WebTransport Hijacking."]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum H3OriginPolicy {
+    #[doc = "Requires any present `Origin` header to match the request's `(:scheme, :authority)` via [`check_same_origin`] (permits non-browser clients that omit `Origin`)."]
+    #[default]
+    SameOrigin,
+    #[doc = "Requires a present `Origin` header matching one of the allowed serialized origins (e.g. `b\"https://app.example.com\"`), compared by normalized `(scheme, host, effective_port)`."]
+    AllowList(Vec<Vec<u8>>),
+    #[doc = "Accepts any request regardless of `Origin` (use only when authentication is enforced out-of-band)."]
+    AllowAny,
+}
+
+pub(crate) fn validate_wt_origin_header(head: &H3RequestHead, scratch: &QpackScratch, policy: &H3OriginPolicy) -> Result<(), H3Error> {
+    if matches!(policy, H3OriginPolicy::AllowAny) {
+        return Ok(());
+    }
+    let scheme = head.scheme(scratch).filter(|s| !s.is_empty()).ok_or(H3Error::InvalidPseudoHeader)?;
+    let authority = head.authority(scratch).filter(|a| !a.is_empty()).ok_or(H3Error::InvalidPseudoHeader)?;
+    let parsed_auth = parse_authority_bytes(authority).map_err(|_| H3Error::InvalidPseudoHeader)?;
+    let buf = scratch.buffer();
+    let mut origin: Option<&[u8]> = None;
+    for hdr in scratch.headers() {
+        if hdr.name.as_slice(buf) == ORIGIN_HEADER {
+            bail_if!(origin.is_some(), H3Error::InvalidHeaderValue);
+            origin = Some(hdr.value.as_slice(buf));
+        }
+    }
+    match policy {
+        H3OriginPolicy::SameOrigin => {
+            if let Some(raw_origin) = origin {
+                let parsed_origin = parse_origin(raw_origin).map_err(|_| H3Error::InvalidHeaderValue)?;
+                let Origin::Tuple { scheme: orig_scheme, host: orig_host, port: orig_port, .. } = parsed_origin else {
+                    return Err(H3Error::RequestRejected);
+                };
+                bail_if!(!origins_match_tuple(orig_scheme, orig_host, orig_port, scheme, parsed_auth.host_slice(authority), parsed_auth.port()), H3Error::RequestRejected);
+            }
+        }
+        H3OriginPolicy::AllowList(allowed) => {
+            let raw_origin = origin.ok_or(H3Error::RequestRejected)?;
+            let parsed_origin = parse_origin(raw_origin).map_err(|_| H3Error::InvalidHeaderValue)?;
+            let Origin::Tuple { scheme: orig_scheme, host: orig_host, port: orig_port, .. } = parsed_origin else {
+                return Err(H3Error::RequestRejected);
+            };
+            let matched = allowed.iter().any(|cand| {
+                matches!(
+                    parse_origin(cand.as_slice()),
+                    Ok(Origin::Tuple { scheme: cs, host: ch, port: cp, .. }) if origins_match_tuple(orig_scheme, orig_host, orig_port, cs, ch, cp)
+                )
+            });
+            bail_if!(!matched, H3Error::RequestRejected);
+        }
+        H3OriginPolicy::AllowAny => {}
+    }
+    Ok(())
+}
+
 #[doc = "Validated server-side WebTransport over HTTP/3 Extended CONNECT request metadata."]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WebTransportRequest<'a, 'b> {

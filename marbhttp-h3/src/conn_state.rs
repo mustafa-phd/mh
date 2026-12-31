@@ -176,9 +176,12 @@ pub struct WtFlowControlState {
 }
 impl WtFlowControlState {
     #[inline]
-    pub(crate) const fn from_limits(local_max_data: u64, local_max_streams_bidi: u64, local_max_streams_uni: u64, peer_max_data: u64, peer_max_streams_bidi: u64, peer_max_streams_uni: u64) -> Self {
-        let local_mask = ((local_max_data > 0) as u8) | (((local_max_streams_bidi > 0) as u8) << 1) | (((local_max_streams_uni > 0) as u8) << 2);
-        let peer_mask = ((peer_max_data > 0) as u8) | (((peer_max_streams_bidi > 0) as u8) << 1) | (((peer_max_streams_uni > 0) as u8) << 2);
+    pub(crate) const fn from_limits_enforced(
+        (local_enforced, local_max_data, local_max_streams_bidi, local_max_streams_uni): (bool, u64, u64, u64), (peer_enforced, peer_max_data, peer_max_streams_bidi, peer_max_streams_uni): (bool, u64, u64, u64),
+    ) -> Self {
+        let all = WT_FC_DATA | WT_FC_BIDI | WT_FC_UNI;
+        let local_mask = if local_enforced { all } else { ((local_max_data > 0) as u8) | (((local_max_streams_bidi > 0) as u8) << 1) | (((local_max_streams_uni > 0) as u8) << 2) };
+        let peer_mask = if peer_enforced { all } else { ((peer_max_data > 0) as u8) | (((peer_max_streams_bidi > 0) as u8) << 1) | (((peer_max_streams_uni > 0) as u8) << 2) };
         Self {
             local_max_data,
             local_data_recv: 0,
@@ -329,6 +332,8 @@ pub(crate) struct ExtConnState {
     pub(crate) wt_bidi_streams: IntMap<u64>,
     pub(crate) wt_session_children: IntMap<IntMap<()>>,
     pub(crate) wt_aborted_children: Vec<(u64, bool, bool)>,
+    pub(crate) wt_origin_policy: crate::webtransport::H3OriginPolicy,
+    pub(crate) active_datagram_streams: IntSet,
 }
 impl Default for ExtConnState {
     #[inline]
@@ -377,6 +382,8 @@ impl ExtConnState {
             wt_bidi_streams: IntMap::with_seed(seed),
             wt_session_children: IntMap::with_seed(seed),
             wt_aborted_children: Vec::new(),
+            wt_origin_policy: crate::webtransport::H3OriginPolicy::SameOrigin,
+            active_datagram_streams: IntSet::with_seed(seed),
         }
     }
     #[inline(always)]

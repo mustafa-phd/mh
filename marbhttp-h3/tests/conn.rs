@@ -861,7 +861,7 @@ mod suite {
         }
         assert_eq!(got_prio, Some((false, 0, b"u=0, i".to_vec())));
         err_code!(sdrv.connection_mut().feed_control_frame(&mk_prio_req(1, b"u=1")), H3Error::IdError, H3ErrorCode::IdError);
-        err_code!(sdrv.connection_mut().feed_request_frame(0, &mk_prio_req(0, b"u=1"), false), H3Error::FrameUnexpected, H3ErrorCode::FrameUnexpected);
+        err_code!(sdrv.connection_mut().feed_request_frame(4, &mk_prio_req(0, b"u=1"), false), H3Error::FrameUnexpected, H3ErrorCode::FrameUnexpected);
         assert_eq!(encode_h3_settings(&[setting(H3SettingId::H3Datagram, 2)], &mut Vec::new()), Err(H3Error::SettingsError));
         err_code!(srv().feed_control_frame(&mk_frame(H3Frame::Settings { payload: &[0x33, 0x02] })), H3Error::SettingsError, H3ErrorCode::SettingsError);
         let mut dgram = Vec::new();
@@ -1606,7 +1606,8 @@ mod suite {
         err_code!(zcli.restore_zero_rtt_settings(saved), H3Error::SettingsError, H3ErrorCode::SettingsError);
         let (mut dg_wire, mut srv_dg) = (Vec::new(), srv_cfg(H3Config::new().with_enable_h3_datagram(true)));
         encode_h3_datagram(0, b"early-dg", &mut dg_wire).unwrap();
-        assert!(!srv_dg.remote_settings_received() && srv_dg.feed_datagram(&dg_wire).unwrap() == H3Event::Datagram { stream_id: 0, payload: b"early-dg" });
+        assert!(!srv_dg.remote_settings_received());
+        err_code!(srv_dg.feed_datagram(&dg_wire), H3Error::SettingsError, H3ErrorCode::SettingsError);
         srv_dg.feed_control_frame(&mk_settings(&[])).unwrap();
         err_code!(srv_dg.feed_datagram(&dg_wire), H3Error::SettingsError, H3ErrorCode::SettingsError);
         err_code!(srv().feed_datagram(&dg_wire), H3Error::SettingsError, H3ErrorCode::SettingsError);
@@ -1873,6 +1874,7 @@ mod suite {
         assert_eq!(decode_decoder_instruction(&crate::common::uni_bytes(&tr.uni, 11)).unwrap().0, QpackDecoderInstruction::StreamCancellation(8));
         let mut dg_conn = srv_cfg(H3Config::new().with_enable_h3_datagram(true));
         dg_conn.feed_control_frame(&mk_settings(&[setting(H3SettingId::H3Datagram, 1)])).unwrap();
+        dg_conn.feed_request_frame(0, &mk_hdrs(&req4(b"GET", b"dg.example", b"/")), false).unwrap();
         let mut dg_drv = H3TransportDriver::new(dg_conn);
         assert!(dg_drv.send_datagram(&mut tr, 0, &[0u8; 80]) == Err(H3Error::FrameTooLarge) && dg_drv.send_datagram(&mut tr, 0, &[0u8; 16]).is_ok());
     }
@@ -2738,7 +2740,7 @@ mod robustness_guards {
             ),
             (4, 4, 0)
         );
-        let mut server = srv_cfg(H3Config::new().with_enable_webtransport(true));
+        let mut server = srv_cfg(H3Config::new().with_enable_connect_protocol(true).with_enable_webtransport(true));
         let wt_connect = encode_headers_frame(&wt_connect_req(b"wt.example.com", b"/echo"));
         assert!(matches!(server.feed_request_frame(0, &wt_connect, false).unwrap().0, H3Event::RequestHeaders { stream_id: 0, fin: false, .. }) && !server.is_webtransport_session(0));
         server.encode_headers(0, &[(b":status", b"200")], &mut Vec::new(), None).unwrap();
@@ -2753,7 +2755,7 @@ mod robustness_guards {
             b.extend_from_slice(payload);
             b
         };
-        let (mut drv, mut tx) = drv_tr(srv_cfg(H3Config::new().with_enable_webtransport(true)));
+        let (mut drv, mut tx) = drv_tr(srv_cfg(H3Config::new().with_enable_connect_protocol(true).with_enable_webtransport(true)));
         feed_bidi_ok(&mut drv, &mut tx, 0, &encode_headers_frame(&wt_connect_req(b"wt.example.com", b"/echo")), false).unwrap();
         drv.send_response(&mut tx, 0, &[(b":status", b"200")], None, false).unwrap();
         assert!(drv.connection().is_webtransport_session(0));
@@ -2884,14 +2886,13 @@ mod api_parity {
             out.clear();
             assert_eq!(c.encode_headers(12, hdrs, &mut out, None), Err(exp));
         }
-        let wts = mk_settings(&[setting(H3SettingId::EnableWebTransport, 1), setting(H3SettingId::H3Datagram, 1), setting(H3SettingId::WebTransportMaxSessions, 4)]);
+        let wts = mk_settings(&[setting(H3SettingId::EnableConnectProtocol, 1), setting(H3SettingId::EnableWebTransport, 1), setting(H3SettingId::H3Datagram, 1), setting(H3SettingId::WebTransportMaxSessions, 4)]);
         c.feed_control_frame(&wts).unwrap();
         out.clear();
         assert!(c.encode_headers(12, &wt_req, &mut out, None).is_ok());
         for (hdrs, exp) in [
-            (&[(b":method".as_slice(), b"CONNECT".as_slice()), (b":protocol", b"websocket"), (b":scheme", b"https"), (b":authority", b"ws.example"), (b":path", b"/ws")][..], H3Error::InvalidPseudoHeader),
             (
-                &[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/wt"), (b"content-length", b"0")],
+                &[(b":method".as_slice(), b"CONNECT".as_slice()), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/wt"), (b"content-length", b"0")][..],
                 H3Error::HeaderSecurity(SecureError::UnexpectedBody),
             ),
             (

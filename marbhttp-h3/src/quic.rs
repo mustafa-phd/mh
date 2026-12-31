@@ -846,4 +846,276 @@ impl QuicLifecycle {
         let next_pn = if cur_hi == u64::MAX { 0 } else { cur_hi.saturating_add(1) };
         self.on_short_header_with_pn(header, next_pn)
     }
+    #[doc = "Caps a requested UDP GSO batch size in bytes to the remaining RFC 9000 §8.1 anti-amplification budget (`requested_bytes` once address validated)."]
+    #[inline]
+    pub const fn cap_gso_batch_bytes(&self, requested_bytes: usize) -> usize {
+        let rem = self.remaining_amplification_budget();
+        if (requested_bytes as u64) <= rem {
+            requested_bytes
+        } else {
+            rem as usize
+        }
+    }
+    #[doc = "Returns `true` if a packet with `(pkt_level, pkt_key_phase)` may share a UDP GSO batch with packets at `(batch_level, batch_key_phase)` without crossing an encryption-level or 1-RTT key-phase boundary."]
+    #[inline]
+    pub const fn can_coalesce_in_gso_batch(&self, batch_level: EncryptionLevel, batch_key_phase: bool, pkt_level: EncryptionLevel, pkt_key_phase: bool) -> bool {
+        if batch_level as u8 != pkt_level as u8 {
+            return false;
+        }
+        !matches!(batch_level, EncryptionLevel::OneRtt) || batch_key_phase == pkt_key_phase
+    }
+    #[doc = "Accounts for `bytes` flushed in a UDP GSO batch against the RFC 9000 §8.1 anti-amplification budget."]
+    #[inline]
+    pub fn record_gso_batch_sent(&mut self, bytes: usize) -> Result<(), H3Error> {
+        self.record_sent_bytes(bytes)
+    }
+}
+
+#[doc = "Default maximum number of UDP datagram segments per GSO batch (matches Linux `UDP_MAX_SEGMENTS`)."]
+pub const DEFAULT_GSO_MAX_SEGMENTS: usize = 64;
+
+/// A contiguous UDP GSO transmit batch sharing a single segment size, encryption level, and 1-RTT key phase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct QuicGsoSegment<'a> {
+    #[doc = "Contiguous UDP payload containing `packet_count` packets."]
+    pub data: &'a [u8],
+    #[doc = "UDP GSO segment size (`UDP_SEGMENT`) in bytes."]
+    pub segment_size: usize,
+    #[doc = "Number of packets packed in `data`."]
+    pub packet_count: usize,
+    #[doc = "QUIC encryption level shared by all packets in this batch."]
+    pub level: EncryptionLevel,
+    #[doc = "1-RTT key phase shared by all packets in this batch (`false` for non-1-RTT)."]
+    pub key_phase: bool,
+}
+
+/// Result of attempting to append a QUIC packet to a [`QuicGsoBatcher`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum QuicGsoPushOutcome {
+    #[doc = "The packet was appended to the active GSO batch."]
+    Queued,
+    #[doc = "The active GSO batch must be flushed before queueing this packet (segment limit, size mismatch, short tail, encryption/key-phase boundary, or anti-amplification budget)."]
+    FlushRequired,
+}
+
+/// Pure-safe sans-IO UDP GSO batcher for QUIC 0-RTT and 1-RTT packets.
+///
+/// Enforces UDP GSO segmentation invariants (all segments equal to `segment_size` except an
+/// optional shorter final segment), splits automatically on encryption-level or 1-RTT key-phase
+/// boundaries, and respects RFC 9000 §8.1 anti-amplification limits via [`QuicLifecycle`].
+#[derive(Clone, Debug)]
+pub struct QuicGsoBatcher {
+    buf: alloc::vec::Vec<u8>,
+    segment_size: usize,
+    max_segments: usize,
+    packet_count: usize,
+    has_short_tail: bool,
+    level: EncryptionLevel,
+    key_phase: bool,
+}
+impl Default for QuicGsoBatcher {
+    #[inline]
+    fn default() -> Self {
+        Self::new(DEFAULT_GSO_MAX_SEGMENTS)
+    }
+}
+impl QuicGsoBatcher {
+    #[doc = "Creates a new [`QuicGsoBatcher`] allowing up to `max_segments` packets per GSO batch (clamped to at least 1)."]
+    #[inline]
+    pub fn new(max_segments: usize) -> Self {
+        Self { buf: alloc::vec::Vec::new(), segment_size: 0, max_segments: max_segments.max(1), packet_count: 0, has_short_tail: false, level: EncryptionLevel::OneRtt, key_phase: false }
+    }
+    #[doc = "Creates a new [`QuicGsoBatcher`] pre-allocated for `max_segments` segments of `segment_hint` bytes."]
+    #[inline]
+    pub fn with_capacity(max_segments: usize, segment_hint: usize) -> Self {
+        let max_segments = max_segments.max(1);
+        Self { buf: alloc::vec::Vec::with_capacity(max_segments.saturating_mul(segment_hint)), segment_size: 0, max_segments, packet_count: 0, has_short_tail: false, level: EncryptionLevel::OneRtt, key_phase: false }
+    }
+    #[doc = "Returns `true` if no packets are currently queued."]
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.packet_count == 0
+    }
+    #[doc = "Returns the number of packets currently queued in this batch."]
+    #[inline]
+    pub const fn packet_count(&self) -> usize {
+        self.packet_count
+    }
+    #[doc = "Returns the total buffered payload bytes currently queued in this batch."]
+    #[inline]
+    pub fn buffered_bytes(&self) -> usize {
+        self.buf.len()
+    }
+    #[doc = "Returns the active UDP GSO segment size in bytes, or `0` when empty."]
+    #[inline]
+    pub const fn segment_size(&self) -> usize {
+        self.segment_size
+    }
+    #[doc = "Returns the maximum number of segments permitted per batch."]
+    #[inline]
+    pub const fn max_segments(&self) -> usize {
+        self.max_segments
+    }
+    #[doc = "Clears the queued batch while retaining allocated buffer capacity."]
+    #[inline]
+    pub fn clear(&mut self) {
+        self.buf.clear();
+        self.segment_size = 0;
+        self.packet_count = 0;
+        self.has_short_tail = false;
+    }
+    #[doc = "Returns the currently queued GSO batch without clearing it."]
+    #[inline]
+    pub fn peek(&self) -> Option<QuicGsoSegment<'_>> {
+        if self.packet_count == 0 {
+            return None;
+        }
+        Some(QuicGsoSegment { data: &self.buf, segment_size: self.segment_size, packet_count: self.packet_count, level: self.level, key_phase: self.key_phase })
+    }
+    #[doc = "Attempts to append `packet` at `(level, key_phase)` to the active GSO batch, honoring optional `lifecycle` anti-amplification bounds."]
+    pub fn try_push(&mut self, packet: &[u8], level: EncryptionLevel, key_phase: bool, lifecycle: Option<&QuicLifecycle>) -> Result<QuicGsoPushOutcome, H3Error> {
+        bail_if!(packet.is_empty(), H3Error::InvalidQuicPacket);
+        let kp = matches!(level, EncryptionLevel::OneRtt) && key_phase;
+        if let Some(lc) = lifecycle {
+            let next_total = self.buf.len().saturating_add(packet.len());
+            if next_total > lc.cap_gso_batch_bytes(next_total) {
+                return if self.packet_count > 0 { Ok(QuicGsoPushOutcome::FlushRequired) } else { Err(H3Error::AntiAmplificationLimit) };
+            }
+        }
+        if self.packet_count == 0 {
+            self.segment_size = packet.len();
+            self.level = level;
+            self.key_phase = kp;
+            self.has_short_tail = false;
+            self.packet_count = 1;
+            self.buf.extend_from_slice(packet);
+            return Ok(QuicGsoPushOutcome::Queued);
+        }
+        let same_epoch = self.level as u8 == level as u8 && (!matches!(self.level, EncryptionLevel::OneRtt) || self.key_phase == kp);
+        if self.packet_count >= self.max_segments || self.has_short_tail || !same_epoch || packet.len() > self.segment_size {
+            return Ok(QuicGsoPushOutcome::FlushRequired);
+        }
+        self.buf.extend_from_slice(packet);
+        self.packet_count += 1;
+        self.has_short_tail = packet.len() < self.segment_size;
+        Ok(QuicGsoPushOutcome::Queued)
+    }
+    #[doc = "Flushes the queued GSO batch through `send_batch`, recording sent bytes on optional `lifecycle` and clearing the batch on success."]
+    pub fn drain_with<R, F>(&mut self, lifecycle: Option<&mut QuicLifecycle>, send_batch: F) -> Result<Option<R>, H3Error>
+    where
+        F: FnOnce(QuicGsoSegment<'_>) -> Result<R, H3Error>,
+    {
+        let Some(seg) = self.peek() else {
+            return Ok(None);
+        };
+        let bytes = seg.data.len();
+        let out = send_batch(seg)?;
+        if let Some(lc) = lifecycle {
+            lc.record_gso_batch_sent(bytes)?;
+        }
+        self.clear();
+        Ok(Some(out))
+    }
+}
+
+/// Zero-copy iterator splitting a UDP GRO coalesced receive buffer into individual datagrams.
+#[derive(Clone, Debug)]
+pub struct QuicGroIter<'a> {
+    rem: &'a [u8],
+    segment_size: usize,
+}
+impl<'a> Iterator for QuicGroIter<'a> {
+    type Item = &'a [u8];
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.rem.is_empty() {
+            return None;
+        }
+        let take = if self.segment_size == 0 || self.rem.len() <= self.segment_size { self.rem.len() } else { self.segment_size };
+        let (head, tail) = self.rem.split_at(take);
+        self.rem = tail;
+        Some(head)
+    }
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.len();
+        (n, Some(n))
+    }
+}
+impl ExactSizeIterator for QuicGroIter<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        if self.rem.is_empty() {
+            0
+        } else if self.segment_size == 0 {
+            1
+        } else {
+            self.rem.len().div_ceil(self.segment_size)
+        }
+    }
+}
+impl core::iter::FusedIterator for QuicGroIter<'_> {}
+
+#[doc = "Splits a UDP GRO coalesced receive buffer `buf` into individual datagram slices of up to `segment_size` bytes (or one slice if `segment_size == 0`)."]
+#[inline]
+pub const fn split_gro_datagrams(buf: &[u8], segment_size: usize) -> QuicGroIter<'_> {
+    QuicGroIter { rem: buf, segment_size }
+}
+
+/// A single QUIC packet slice extracted from a coalesced UDP datagram (RFC 9000 §12.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CoalescedQuicPacket<'a> {
+    #[doc = "Parsed QUIC Long or Short packet header."]
+    pub header: QuicPacketHeader<'a>,
+    #[doc = "Raw wire bytes of this packet within the coalesced UDP datagram."]
+    pub raw: &'a [u8],
+}
+
+/// Zero-copy iterator over RFC 9000 §12.2 coalesced QUIC packets inside a single UDP datagram.
+#[derive(Clone, Debug)]
+pub struct CoalescedQuicPacketIter<'a> {
+    rem: &'a [u8],
+    short_dcid_len: usize,
+}
+impl<'a> Iterator for CoalescedQuicPacketIter<'a> {
+    type Item = Result<CoalescedQuicPacket<'a>, H3Error>;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.rem.is_empty() {
+            return None;
+        }
+        let rem = self.rem;
+        let (header, hdr_len) = match parse_quic_packet_header(rem, self.short_dcid_len) {
+            Ok(v) => v,
+            Err(e) => {
+                self.rem = &[];
+                return Some(Err(e));
+            }
+        };
+        let pkt_len = match header {
+            QuicPacketHeader::Initial { payload_len, .. } | QuicPacketHeader::ZeroRtt { payload_len, .. } | QuicPacketHeader::Handshake { payload_len, .. } => {
+                let Ok(pl) = usize::try_from(payload_len) else {
+                    self.rem = &[];
+                    return Some(Err(H3Error::InvalidQuicPacket));
+                };
+                match hdr_len.checked_add(pl) {
+                    Some(total) if total <= rem.len() => total,
+                    _ => {
+                        self.rem = &[];
+                        return Some(Err(H3Error::Incomplete));
+                    }
+                }
+            }
+            QuicPacketHeader::ShortOneRtt { .. } | QuicPacketHeader::Retry { .. } | QuicPacketHeader::VersionNegotiation { .. } => rem.len(),
+        };
+        let (raw, tail) = rem.split_at(pkt_len);
+        self.rem = tail;
+        Some(Ok(CoalescedQuicPacket { header, raw }))
+    }
+}
+impl core::iter::FusedIterator for CoalescedQuicPacketIter<'_> {}
+
+#[doc = "Iterates over RFC 9000 §12.2 coalesced QUIC packets inside a single UDP `datagram`."]
+#[inline]
+pub const fn iter_coalesced_quic_packets(datagram: &[u8], short_dcid_len: usize) -> CoalescedQuicPacketIter<'_> {
+    CoalescedQuicPacketIter { rem: datagram, short_dcid_len }
 }
