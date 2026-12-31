@@ -74,34 +74,67 @@ fn swar_hit_pos<const TRACK_ASCII: bool>(base: usize, w: u64, m: u64, hi_acc: u6
 
 #[inline]
 fn scan_delim_fused<const CHECK_CR: bool, const CHECK_RS: bool, const TRACK_ASCII: bool>(bytes: &[u8]) -> (Option<usize>, bool) {
-    let (mut i, mut hi_acc, mut hi32) = (0usize, 0u64, 0u32);
-    let (c32, r32) = bytes.as_chunks::<32>();
-    for ch in c32 {
-        let m = crate::mask32(ch, |b| (b == b'\n') | (CHECK_CR && b == b'\r') | (CHECK_RS && b == RS));
-        if m != 0 {
-            let rel = m.trailing_zeros() as usize;
-            let non_ascii = if TRACK_ASCII {
-                if hi32 != 0 {
-                    true
+    let (mut i, mut hi_acc) = (0usize, 0u64);
+    let rem = if CHECK_CR && CHECK_RS {
+        let mut hi16 = 0u16;
+        let (c16, r16) = bytes.as_chunks::<16>();
+        for ch in c16 {
+            let m = crate::mask16(ch, |b| (b == b'\n') | (b == b'\r') | (b == RS));
+            if m != 0 {
+                let rel = m.trailing_zeros() as usize;
+                let non_ascii = if TRACK_ASCII {
+                    if hi16 != 0 {
+                        true
+                    } else {
+                        let hi_m = crate::mask16(ch, |b| b >= 0x80);
+                        let before_mask = (1u16 << rel).wrapping_sub(1);
+                        (hi_m & before_mask) != 0
+                    }
                 } else {
-                    let hi_m = crate::mask32(ch, |b| b >= 0x80);
-                    let before_mask = (1u32 << rel).wrapping_sub(1);
-                    (hi_m & before_mask) != 0
-                }
-            } else {
-                false
-            };
-            return (Some(i + rel), non_ascii);
+                    false
+                };
+                return (Some(i + rel), non_ascii);
+            }
+            if TRACK_ASCII {
+                hi16 |= crate::mask16(ch, |b| b >= 0x80);
+            }
+            i += 16;
         }
-        if TRACK_ASCII {
-            hi32 |= crate::mask32(ch, |b| b >= 0x80);
+        if TRACK_ASCII && hi16 != 0 {
+            hi_acc |= SWAR_HI;
         }
-        i += 32;
-    }
-    if TRACK_ASCII && hi32 != 0 {
-        hi_acc |= SWAR_HI;
-    }
-    let (c8, _) = r32.as_chunks::<8>();
+        r16
+    } else {
+        let mut hi32 = 0u32;
+        let (c32, r32) = bytes.as_chunks::<32>();
+        for ch in c32 {
+            let m = crate::mask32(ch, |b| (b == b'\n') | (CHECK_CR && b == b'\r') | (CHECK_RS && b == RS));
+            if m != 0 {
+                let rel = m.trailing_zeros() as usize;
+                let non_ascii = if TRACK_ASCII {
+                    if hi32 != 0 {
+                        true
+                    } else {
+                        let hi_m = crate::mask32(ch, |b| b >= 0x80);
+                        let before_mask = (1u32 << rel).wrapping_sub(1);
+                        (hi_m & before_mask) != 0
+                    }
+                } else {
+                    false
+                };
+                return (Some(i + rel), non_ascii);
+            }
+            if TRACK_ASCII {
+                hi32 |= crate::mask32(ch, |b| b >= 0x80);
+            }
+            i += 32;
+        }
+        if TRACK_ASCII && hi32 != 0 {
+            hi_acc |= SWAR_HI;
+        }
+        r32
+    };
+    let (c8, _) = rem.as_chunks::<8>();
     for ch in c8 {
         let w = u64::from_le_bytes(*ch);
         let m = word_delim_mask::<CHECK_CR, CHECK_RS>(w);
@@ -619,7 +652,7 @@ impl<R: std::io::Read, const BUF: usize> NdjsonReader<R, BUF> {
         NdjsonReadError::Ndjson(e)
     }
     #[inline]
-    fn copy_into_sink(out: &mut dyn ByteSink, data: &[u8]) -> Result<(), SinkOverflow> {
+    fn copy_into_sink<S: ByteSink + ?Sized>(out: &mut S, data: &[u8]) -> Result<(), SinkOverflow> {
         out.truncate(0);
         if out.try_extend_from_slice(data).is_err() {
             out.truncate(0);
@@ -627,8 +660,9 @@ impl<R: std::io::Read, const BUF: usize> NdjsonReader<R, BUF> {
         }
         Ok(())
     }
-    #[inline(never)]
-    fn next_record_into_sink_dyn(&mut self, out: &mut dyn ByteSink) -> Result<bool, NdjsonReadError> {
+    #[doc = "Reads the next record into any [`ByteSink`] `out` (clearing and reusing it), returning `Ok(true)` if a record was read or `Ok(false)` at EOF.\n\nIf `out` overflows, returns `Err(NdjsonReadError::Ndjson(NdjsonError::SinkOverflow))` without advancing the stream or corrupting reader state, allowing retry with a larger sink."]
+    #[inline]
+    pub fn next_record_into_sink<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<bool, NdjsonReadError> {
         if let Some(e) = self.latched_err {
             return Err(NdjsonReadError::Ndjson(e));
         }
@@ -668,11 +702,6 @@ impl<R: std::io::Read, const BUF: usize> NdjsonReader<R, BUF> {
                 Err(e) => return Err(Self::latch(&mut self.latched_err, e)),
             }
         }
-    }
-    #[doc = "Reads the next record into any [`ByteSink`] `out` (clearing and reusing it), returning `Ok(true)` if a record was read or `Ok(false)` at EOF.\n\nIf `out` overflows, returns `Err(NdjsonReadError::Ndjson(NdjsonError::SinkOverflow))` without advancing the stream or corrupting reader state, allowing retry with a larger sink."]
-    #[inline(always)]
-    pub fn next_record_into_sink<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<bool, NdjsonReadError> {
-        self.next_record_into_sink_dyn(&mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
     }
     #[doc = "Reads the next record into `out` (clearing and reusing its buffer), returning `Ok(true)` if a record was read or `Ok(false)` at EOF."]
     #[inline]

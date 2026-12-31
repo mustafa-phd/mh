@@ -918,6 +918,59 @@ fn start_form_part_utf8_run_batched_long_overflow_quotes_ctl_and_rollback() {
     assert_eq!((ok_cd.name, ok_cd.filename_ext), (Some(b"field".as_slice()), Some(b"UTF-8''a%20b.txt".as_slice())));
 }
 
+#[cfg(feature = "alloc")]
+#[test]
+fn start_form_part_utf8_sink_parity_and_bounded_vec_overflow_atomicity() {
+    use marbhttp_body::BoundedVecSink;
+
+    let cases = [
+        (b"doc".as_slice(), "café.txt".to_owned(), Some(b"text/plain".as_slice())),
+        (b"img".as_slice(), format!("prefix_é_\"q\"\\s_{}.bin", "a".repeat(32)), None),
+        (b"big".as_slice(), format!("{}_tail.dat", "🚀".repeat(16)), Some(b"application/octet-stream".as_slice())),
+    ];
+    for (name, filename, ct) in cases {
+        let mut slice_buf = [0u8; 2048];
+        let mut slice_sink = SliceSink::new(&mut slice_buf);
+        let mut enc_s = MultipartEncoder::new(b"utf8-parity-bnd").unwrap();
+        let n_s = enc_s.start_form_part_utf8(name, Some(&filename), ct, [], &mut slice_sink).unwrap();
+
+        let mut vec_sink = Vec::new();
+        let mut enc_v = MultipartEncoder::new(b"utf8-parity-bnd").unwrap();
+        let n_v = enc_v.start_form_part_utf8(name, Some(&filename), ct, [], &mut vec_sink).unwrap();
+
+        let mut bvec_buf = Vec::new();
+        let mut bvec_sink = BoundedVecSink::new(&mut bvec_buf, 2048);
+        let mut enc_b = MultipartEncoder::new(b"utf8-parity-bnd").unwrap();
+        let n_b = enc_b.start_form_part_utf8(name, Some(&filename), ct, [], &mut bvec_sink).unwrap();
+
+        let mut dyn_vec = Vec::new();
+        let dyn_sink: &mut dyn ByteSink = &mut dyn_vec;
+        let mut enc_d = MultipartEncoder::new(b"utf8-parity-bnd").unwrap();
+        let n_d = enc_d.start_form_part_utf8(name, Some(&filename), ct, [], dyn_sink).unwrap();
+
+        let expected = slice_sink.as_slice();
+        assert_eq!((n_v, n_b, n_d), (n_s, n_s, n_s));
+        assert_eq!((enc_v.wire_written(), enc_b.wire_written(), enc_d.wire_written()), (enc_s.wire_written(), enc_s.wire_written(), enc_s.wire_written()));
+        assert_eq!(vec_sink.as_slice(), expected);
+        assert_eq!(bvec_buf.as_slice(), expected);
+        assert_eq!(dyn_vec.as_slice(), expected);
+
+        // Overflow atomicity on BoundedVecSink with pre-existing prefix at required - 1 and required bytes.
+        let prefix = b"PRE:";
+        let mut fail_buf = prefix.to_vec();
+        let mut tight_fail = BoundedVecSink::new(&mut fail_buf, prefix.len() + expected.len() - 1);
+        let mut enc_fail = MultipartEncoder::new(b"utf8-parity-bnd").unwrap();
+        assert_eq!(enc_fail.start_form_part_utf8(name, Some(&filename), ct, [], &mut tight_fail), Err(MultipartError::SinkOverflow));
+        assert_eq!((fail_buf.as_slice(), enc_fail.wire_written()), (prefix.as_slice(), 0));
+
+        let mut ok_buf = prefix.to_vec();
+        let mut tight_ok = BoundedVecSink::new(&mut ok_buf, prefix.len() + expected.len());
+        let mut enc_ok = MultipartEncoder::new(b"utf8-parity-bnd").unwrap();
+        assert_eq!(enc_ok.start_form_part_utf8(name, Some(&filename), ct, [], &mut tight_ok), Ok(expected.len()));
+        assert_eq!((&ok_buf[..prefix.len()], &ok_buf[prefix.len()..], enc_ok.wire_written()), (prefix.as_slice(), expected, expected.len() as u64));
+    }
+}
+
 #[test]
 fn multipart_field_rules_single_pass_escaped_long_and_ctl_validation() {
     let run_all = |dec: &mut MultipartDecoder, wire: &[u8]| drive_multipart_dec(dec, wire, usize::MAX, |_, _, _| ()).map(|_| ());

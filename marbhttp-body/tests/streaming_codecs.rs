@@ -172,6 +172,65 @@ fn ndjson_and_json_seq_no_std_streaming_bom_and_all_errors() {
 }
 
 #[test]
+fn json_seq_outbound_mask16_boundaries_and_utf8() {
+    let mut buf = [0u8; 128];
+    let mut rec = [b'a'; 64];
+    for len in [16usize, 24, 31, 32, 48, 64] {
+        for &delim in &[b'\n', b'\r', 0x1E] {
+            for &pos in &[0usize, 1, 15, 16, 17, 23, 24, 25, 31, 32, 33, 47, 48, 63] {
+                if pos >= len {
+                    continue;
+                }
+                rec[..len].fill(b'a');
+                rec[pos] = delim;
+                let mut enc_u = NdjsonEncoder::new(NdjsonFormat::JsonSeq);
+                let mut enc_c = NdjsonEncoder::new(NdjsonConfig::json_seq().with_require_utf8(true));
+                let mut s1 = SliceSink::new(&mut buf);
+                assert_eq!((enc_u.write_record(&rec[..len], &mut s1), s1.as_slice().len()), (Err(NdjsonError::InvalidRecord), 0));
+                let mut s2 = SliceSink::new(&mut buf);
+                assert_eq!((enc_c.write_record(&rec[..len], &mut s2), s2.as_slice().len()), (Err(NdjsonError::InvalidRecord), 0));
+            }
+        }
+    }
+
+    // Valid ASCII and valid UTF-8 across 16/24/32-byte boundaries roundtrip cleanly.
+    for len in [15usize, 16, 17, 23, 24, 25, 31, 32, 33, 48] {
+        rec[..len].fill(b'x');
+        if len >= 2 {
+            rec[len - 2] = 0xC3;
+            rec[len - 1] = 0xA9;
+        }
+        let mut enc = NdjsonEncoder::new(NdjsonConfig::json_seq().with_require_utf8(true));
+        let mut sink = SliceSink::new(&mut buf);
+        let n = enc.write_record(&rec[..len], &mut sink).unwrap();
+        assert_eq!(n, len + 2);
+        let mut dec = NdjsonDecoder::new(NdjsonConfig::json_seq().with_require_utf8(true));
+        assert_eq!(dec.step(sink.as_slice()), Ok(NdjsonStep::Record { data: &rec[..len], consumed: n }));
+    }
+
+    // Invalid UTF-8 across 16/24/32-byte boundaries is caught by checked encoder and ignored by unchecked.
+    for &bad_pos in &[0usize, 15, 16, 17, 23, 24, 31, 32, 47] {
+        rec[..48].fill(b'a');
+        rec[bad_pos] = 0xFF;
+        let mut enc_c = NdjsonEncoder::new(NdjsonConfig::json_seq().with_require_utf8(true));
+        let mut enc_u = NdjsonEncoder::new(NdjsonFormat::JsonSeq);
+        assert_eq!(enc_c.write_record(&rec[..48], &mut SliceSink::new(&mut buf)), Err(NdjsonError::InvalidUtf8));
+        assert_eq!(enc_u.write_record(&rec[..48], &mut SliceSink::new(&mut buf)), Ok(50));
+    }
+
+    // Non-ASCII bytes before or after a delimiter in the same or adjacent 16-byte chunk still report InvalidRecord.
+    for &(delim_pos, bad_pos) in &[(0usize, 5usize), (10, 5), (15, 14), (16, 20), (20, 2), (24, 31)] {
+        for &delim in &[b'\n', b'\r', 0x1E] {
+            rec[..48].fill(b'a');
+            rec[delim_pos] = delim;
+            rec[bad_pos] = 0xFF;
+            let mut enc_c = NdjsonEncoder::new(NdjsonConfig::json_seq().with_require_utf8(true));
+            assert_eq!(enc_c.write_record(&rec[..48], &mut SliceSink::new(&mut buf)), Err(NdjsonError::InvalidRecord));
+        }
+    }
+}
+
+#[test]
 fn multipart_dup_cd_header_into_kmp_fallback_and_rule_cache_aba() {
     let dup = b"--b\r\nContent-Disposition: form-data; name=\"safe\"\r\nContent-Disposition: form-data; name=\"admin\"\r\n\r\nhi\r\n--b--\r\n";
     let mut dec = MultipartDecoder::new(b"b", MultipartConfig::new()).unwrap();

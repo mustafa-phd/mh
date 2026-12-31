@@ -1582,7 +1582,7 @@ pub(crate) fn mask32(c: &[u8; 32], f: impl Fn(u8) -> bool) -> u32 {
     m
 }
 #[inline(always)]
-fn mask16(c: &[u8; 16], f: impl Fn(u8) -> bool) -> u16 {
+pub(crate) fn mask16(c: &[u8; 16], f: impl Fn(u8) -> bool) -> u16 {
     let (mut m, mut i) = (0u16, 0);
     while i < 16 {
         m |= u16::from(f(c[i])) << i;
@@ -4051,6 +4051,7 @@ impl<P: BodyPolicy> BodyDecoder<P> {
             self.core.read = next_read;
             self.core.state = PS::Size;
         }
+        self.core.flush_cached_read();
         if self.core.state == PS::Size {
             let (mb, me, _) = self.config.limits();
             let max_ext_total = self.config.total_budgets().0;
