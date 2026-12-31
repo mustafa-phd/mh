@@ -869,6 +869,14 @@ mod alloc_helpers {
         seed: u64,
     }
 
+    #[inline]
+    fn append_vary_sep(buf: &mut alloc::vec::Vec<u8>, bytes: &[u8]) {
+        if !buf.is_empty() {
+            buf.extend_from_slice(b", ");
+        }
+        buf.extend_from_slice(bytes);
+    }
+
     #[cold]
     #[inline(never)]
     fn collect_vary_heap<'a>(state: VarySpillState<'_>, first_tok: Option<&'a [u8]>, mut current_rest: &'a [u8], mut remaining_headers: impl Iterator<Item = &'a [u8]>) -> VaryHeapOutcome {
@@ -882,21 +890,17 @@ mod alloc_helpers {
                 return true;
             }
             let (h, bloom_bits) = vary_bloom_hash(tok, seed);
-            let dup = if (seen_bloom & bloom_bits) != bloom_bits {
-                false
-            } else if !hash_tab.is_empty() {
-                hash_tab.find(h, |i| crate::eq_ascii_ci_fast(&merged[spans[i].0..spans[i].1], tok)).is_some()
-            } else {
-                spans.iter().any(|&(s, e)| crate::eq_ascii_ci_fast(&merged[s..e], tok))
-            };
+            let dup = (seen_bloom & bloom_bits) == bloom_bits
+                && if !hash_tab.is_empty() {
+                    hash_tab.find(h, |i| crate::eq_ascii_ci_fast(&merged[spans[i].0..spans[i].1], tok)).is_some()
+                } else {
+                    spans.iter().any(|&(s, e)| crate::eq_ascii_ci_fast(&merged[s..e], tok))
+                };
             if !dup {
                 seen_bloom |= bloom_bits;
                 seen_cors_mask |= vary_cors_bit(tok);
-                if !merged.is_empty() {
-                    merged.extend_from_slice(b", ");
-                }
-                let start = merged.len();
-                merged.extend_from_slice(tok);
+                let start = merged.len() + usize::from(!merged.is_empty()) * 2;
+                append_vary_sep(&mut merged, tok);
                 let idx = spans.len();
                 spans.push((start, merged.len()));
                 if hash_tab.is_empty() && spans.len() >= 16 {
@@ -911,9 +915,7 @@ mod alloc_helpers {
             }
             false
         };
-        if let Some(tok) = first_tok
-            && push_tok(tok)
-        {
+        if first_tok.is_some_and(&mut push_tok) {
             return VaryHeapOutcome::Star;
         }
         loop {
@@ -922,17 +924,12 @@ mod alloc_helpers {
                     return VaryHeapOutcome::Star;
                 }
             }
-            let Some(next_raw) = remaining_headers.next() else {
-                break;
-            };
+            let Some(next_raw) = remaining_headers.next() else { break };
             current_rest = next_raw;
         }
         let missing_cors = (state.vary_mask as u8) & !seen_cors_mask;
         if missing_cors != 0 {
-            if !merged.is_empty() {
-                merged.extend_from_slice(b", ");
-            }
-            merged.extend_from_slice(vary_lut_slice(missing_cors as usize));
+            append_vary_sep(&mut merged, vary_lut_slice(missing_cors as usize));
         }
         VaryHeapOutcome::Merged(merged)
     }
@@ -956,11 +953,9 @@ mod alloc_helpers {
             while let Some(raw) = iter.next() {
                 vary_count += 1;
                 if vary_count == 1 {
-                    first_raw = raw;
-                    first_raw_len = raw.len();
+                    (first_raw, first_raw_len) = (raw, raw.len());
                     if trim_ows(raw) == b"*" {
-                        first_raw_exact_star = true;
-                        existing_has_star = true;
+                        (first_raw_exact_star, existing_has_star) = (true, true);
                         break;
                     }
                 }
@@ -971,28 +966,27 @@ mod alloc_helpers {
                         break;
                     }
                     let (_, bloom_bits) = vary_bloom_hash(tok, seed);
-                    let dup = (seen_bloom & bloom_bits) == bloom_bits && stack_spans[..span_len].iter().any(|&(s, e)| crate::eq_ascii_ci_fast(&stack_buf[s as usize..e as usize], tok));
-                    if dup {
+                    if (seen_bloom & bloom_bits) == bloom_bits && stack_spans[..span_len].iter().any(|&(s, e)| crate::eq_ascii_ci_fast(&stack_buf[s as usize..e as usize], tok)) {
                         has_dup = true;
-                    } else {
-                        let sep = usize::from(stack_len > 0) * 2;
-                        if span_len >= stack_spans.len() || stack_len + sep + tok.len() > stack_buf.len() {
-                            let spill = VarySpillState { prefix: &stack_buf[..stack_len], prefix_spans: &stack_spans[..span_len], seen_cors_mask, seen_bloom, vary_mask, seed };
-                            heap_outcome = Some(collect_vary_heap(spill, Some(tok), rest, &mut iter));
-                            break;
-                        }
-                        seen_bloom |= bloom_bits;
-                        seen_cors_mask |= vary_cors_bit(tok);
-                        if sep != 0 {
-                            stack_buf[stack_len..stack_len + 2].copy_from_slice(b", ");
-                            stack_len += 2;
-                        }
-                        let start = stack_len;
-                        stack_buf[start..start + tok.len()].copy_from_slice(tok);
-                        stack_len += tok.len();
-                        stack_spans[span_len] = (start as u16, stack_len as u16);
-                        span_len += 1;
+                        continue;
                     }
+                    let sep = usize::from(stack_len > 0) * 2;
+                    if span_len >= stack_spans.len() || stack_len + sep + tok.len() > stack_buf.len() {
+                        let spill = VarySpillState { prefix: &stack_buf[..stack_len], prefix_spans: &stack_spans[..span_len], seen_cors_mask, seen_bloom, vary_mask, seed };
+                        heap_outcome = Some(collect_vary_heap(spill, Some(tok), rest, &mut iter));
+                        break;
+                    }
+                    seen_bloom |= bloom_bits;
+                    seen_cors_mask |= vary_cors_bit(tok);
+                    if sep != 0 {
+                        stack_buf[stack_len..stack_len + 2].copy_from_slice(b", ");
+                        stack_len += 2;
+                    }
+                    let start = stack_len;
+                    stack_buf[start..start + tok.len()].copy_from_slice(tok);
+                    stack_len += tok.len();
+                    stack_spans[span_len] = (start as u16, stack_len as u16);
+                    span_len += 1;
                 }
                 if existing_has_star || heap_outcome.is_some() {
                     break;
@@ -1028,10 +1022,7 @@ mod alloc_helpers {
         if total > stack_buf.len() {
             let mut merged = alloc::vec::Vec::with_capacity(total);
             merged.extend_from_slice(&stack_buf[..stack_len]);
-            if sep != 0 {
-                merged.extend_from_slice(b", ");
-            }
-            merged.extend_from_slice(extra);
+            append_vary_sep(&mut merged, extra);
             return insert_vary(headers, &merged);
         }
         if sep != 0 {

@@ -33,7 +33,6 @@
 #[cfg(feature = "alloc")]
 use crate::HeaderMap;
 use crate::{doc_err_enum, ensure, eq_ascii_ci_fast, uri, write_atomic, ByteSink, KnownHeader, SinkOverflow};
-
 doc_err_enum! {
     /// Error returned when classifying or sanitizing a redirect between two URIs.
     #[non_exhaustive]
@@ -45,14 +44,12 @@ doc_err_enum! {
         BufferTooSmall => "Destination [`ByteSink`] lacked capacity for formatted redirect header.", "redirect sink buffer too small";
     }
 }
-
 impl From<SinkOverflow> for RedirectError {
     #[inline(always)]
     fn from(_: SinkOverflow) -> Self {
         Self::BufferTooSmall
     }
 }
-
 /// Origin and transport-security relationship between a redirect source and target URI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RedirectRelation {
@@ -63,7 +60,6 @@ pub enum RedirectRelation {
     /// Downgrade from a secure TLS scheme (`https`/`wss`) to any non-TLS scheme (e.g. `http`, `ws`, `ftp`).
     SchemeDowngrade,
 }
-
 impl RedirectRelation {
     /// Returns `true` if sensitive credentials must be stripped for this redirect.
     #[inline(always)]
@@ -71,7 +67,6 @@ impl RedirectRelation {
         !matches!(self, Self::SameOrigin)
     }
 }
-
 /// Result of applying RFC 9110 §15.4 redirect method-rewriting rules for a status code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RedirectMethodRewrite<'a> {
@@ -80,7 +75,6 @@ pub struct RedirectMethodRewrite<'a> {
     /// `true` if the method was rewritten to `GET`, requiring the request body and body-framing headers to be stripped.
     pub strip_body: bool,
 }
-
 /// Parsed normalized origin tuple `(scheme, host, effective_port)` borrowed from a URI byte slice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct UriOrigin<'a> {
@@ -91,7 +85,6 @@ pub struct UriOrigin<'a> {
     /// Explicit or scheme-default port, if known (`80` for `http`/`ws`, `443` for `https`/`wss`).
     pub port: Option<u16>,
 }
-
 /// Policy controlling which headers are stripped on cross-origin or scheme-downgrade redirects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RedirectSanitizeConfig {
@@ -102,26 +95,21 @@ pub struct RedirectSanitizeConfig {
     /// Strip `Referer` when downgrading from a secure TLS scheme (`https`/`wss`) to any non-TLS scheme (default: `true`).
     pub strip_referer_on_downgrade: bool,
 }
-
 crate::impl_default!(RedirectSanitizeConfig => Self::DEFAULT);
-
 impl RedirectSanitizeConfig {
     /// Strict default policy matching `reqwest` and `tower-http` (`strip_credentials`, `strip_sensitive_entries`, and `strip_referer_on_downgrade` all enabled).
     pub const DEFAULT: Self = Self { strip_credentials: true, strip_sensitive_entries: true, strip_referer_on_downgrade: true };
-
     /// Creates a new [`RedirectSanitizeConfig`] with [`Self::DEFAULT`] settings.
     #[inline(always)]
     pub const fn new() -> Self {
         Self::DEFAULT
     }
-
     /// Configures whether `Referer` is stripped on TLS -> non-TLS scheme downgrades.
     #[inline(always)]
     pub const fn with_strip_referer_on_downgrade(mut self, strip: bool) -> Self {
         self.strip_referer_on_downgrade = strip;
         self
     }
-
     /// Configures whether `HeaderMap` entries marked sensitive are stripped on cross-origin/downgrade redirects.
     #[inline(always)]
     pub const fn with_strip_sensitive_entries(mut self, strip: bool) -> Self {
@@ -129,14 +117,12 @@ impl RedirectSanitizeConfig {
         self
     }
 }
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SchemeKind {
     Http,
     Https,
     Other,
 }
-
 impl SchemeKind {
     #[inline(always)]
     fn classify(scheme: &[u8]) -> Self {
@@ -148,7 +134,6 @@ impl SchemeKind {
             _ => Self::Other,
         }
     }
-
     #[inline(always)]
     const fn default_port(self) -> Option<u16> {
         match self {
@@ -157,13 +142,11 @@ impl SchemeKind {
             Self::Other => None,
         }
     }
-
     #[inline(always)]
     const fn is_secure(self) -> bool {
         matches!(self, Self::Https)
     }
 }
-
 fn parse_uri_origin_with_kind(raw: &[u8]) -> Result<(UriOrigin<'_>, SchemeKind), RedirectError> {
     ensure!(!raw.is_empty(), RedirectError::EmptyUri);
     let colon = crate::_swar::find_byte_swar(raw, b':').ok_or(RedirectError::MissingScheme)?;
@@ -190,25 +173,21 @@ fn parse_uri_origin_with_kind(raw: &[u8]) -> Result<(UriOrigin<'_>, SchemeKind),
     let port = auth.port.or_else(|| kind.default_port());
     Ok((UriOrigin { scheme, host, port }, kind))
 }
-
 /// Extracts the normalized [`UriOrigin`] (`scheme`, `host`, effective `port`) from an absolute URI byte slice.
 #[inline]
 pub fn parse_uri_origin(raw: &[u8]) -> Result<UriOrigin<'_>, RedirectError> {
     parse_uri_origin_with_kind(raw).map(|(origin, _)| origin)
 }
-
 /// Returns `true` if `from_uri` and `to_uri` share the exact same RFC 6454 origin (scheme, host, and effective port).
 #[inline]
 pub fn same_origin(from_uri: &[u8], to_uri: &[u8]) -> Result<bool, RedirectError> {
     Ok(classify_redirect(from_uri, to_uri)? == RedirectRelation::SameOrigin)
 }
-
 /// Returns `true` if redirecting from `from_uri` to `to_uri` downgrades from a TLS scheme (`https`/`wss`) to any non-TLS scheme.
 #[inline]
 pub fn is_scheme_downgrade(from_uri: &[u8], to_uri: &[u8]) -> Result<bool, RedirectError> {
     Ok(classify_redirect(from_uri, to_uri)? == RedirectRelation::SchemeDowngrade)
 }
-
 /// Classifies the security relationship between `from_uri` and `to_uri`.
 pub fn classify_redirect(from_uri: &[u8], to_uri: &[u8]) -> Result<RedirectRelation, RedirectError> {
     let (from, from_kind) = parse_uri_origin_with_kind(from_uri)?;
@@ -222,7 +201,6 @@ pub fn classify_redirect(from_uri: &[u8], to_uri: &[u8]) -> Result<RedirectRelat
         Ok(RedirectRelation::CrossOrigin)
     }
 }
-
 /// Applies RFC 9110 §15.4 redirect method-rewriting rules for `status` and `method`.
 ///
 /// - `301` / `302`: rewrites `POST` to `GET` with `strip_body = true`; preserves all other methods.
@@ -236,7 +214,6 @@ pub fn rewrite_redirect_method(status: u16, method: &[u8]) -> RedirectMethodRewr
         _ => RedirectMethodRewrite { method, strip_body: false },
     }
 }
-
 /// Returns `true` if `name` is a request body or representation header that must be stripped when a
 /// redirect rewrites the request method to `GET` and drops the body (`Content-Length`, `Content-Type`,
 /// `Content-Encoding`, `Content-Language`, `Content-Location`, `Content-Digest`, `Repr-Digest`,
@@ -249,14 +226,12 @@ pub fn is_redirect_body_header(name: &[u8]) -> bool {
         None => eq_ascii_ci_fast(name, b"content-digest") || eq_ascii_ci_fast(name, b"repr-digest") || eq_ascii_ci_fast(name, b"content-md5"),
     }
 }
-
 /// Strips request body and representation headers from `headers` in place when a redirect drops the request body.
 #[cfg(feature = "alloc")]
 #[inline]
 pub fn strip_redirect_body_headers(headers: &mut HeaderMap) {
     headers.retain(|name, _| !is_redirect_body_header(name));
 }
-
 /// Formats the RFC 9110 §7.2 `Host` header value for `to_uri` into `out`, omitting default ports
 /// (`80` for `http`/`ws`, `443` for `https`/`wss`).
 pub fn format_host_for_uri<S: ByteSink + ?Sized>(to_uri: &[u8], out: &mut S) -> Result<usize, RedirectError> {
@@ -274,7 +249,6 @@ pub fn format_host_for_uri<S: ByteSink + ?Sized>(to_uri: &[u8], out: &mut S) -> 
         Ok(())
     })
 }
-
 /// Replaces the `Host` header in `headers` with the authority derived from `to_uri` (omitting default ports).
 #[cfg(feature = "alloc")]
 pub fn update_redirect_host_header(headers: &mut HeaderMap, to_uri: &[u8]) -> Result<(), RedirectError> {
@@ -297,7 +271,6 @@ pub fn update_redirect_host_header(headers: &mut HeaderMap, to_uri: &[u8]) -> Re
     }
     Ok(())
 }
-
 /// Returns `true` if `name` is a credential header (`Authorization`, `Proxy-Authorization`, `Cookie`, or `Cookie2`)
 /// that must be stripped on cross-origin or scheme-downgrade redirects.
 #[inline]
@@ -308,7 +281,6 @@ pub fn is_sensitive_redirect_header(name: &[u8]) -> bool {
         None => eq_ascii_ci_fast(name, b"cookie2"),
     }
 }
-
 /// Strips sensitive headers from `headers` in place when redirecting from `from_uri` to `to_uri`
 /// according to [`RedirectSanitizeConfig::DEFAULT`].
 ///
@@ -318,7 +290,6 @@ pub fn is_sensitive_redirect_header(name: &[u8]) -> bool {
 pub fn sanitize_redirect_headers(headers: &mut HeaderMap, from_uri: &[u8], to_uri: &[u8]) -> Result<RedirectRelation, RedirectError> {
     sanitize_redirect_headers_with_config(headers, from_uri, to_uri, &RedirectSanitizeConfig::DEFAULT)
 }
-
 /// Strips sensitive headers from `headers` in place when redirecting from `from_uri` to `to_uri`
 /// according to an explicit [`RedirectSanitizeConfig`].
 ///

@@ -1270,7 +1270,7 @@ pub fn validate_request_headers_strict(buf: &[u8], headers: &[Header], config: &
 pub fn validate_preparsed_request_headers(buf: &[u8], headers: &[Header], config: &SecureConfig, path: Option<Span>, version: u8, method: Option<Span>) -> Result<SecureMetadata, SecureError> {
     validate_entry::<true, false>(buf, headers, config, version, method, path, None)
 }
-#[inline(never)]
+#[inline]
 pub(crate) fn finish_short_secure_headers(buf: &[u8], hdrs: &[Header], host: Option<Span>, code: Option<u16>, g: &SecureConfig) -> Option<SecureMetadata> {
     let (mut cl, mut flags) = (None, 0u32);
     for h in hdrs {

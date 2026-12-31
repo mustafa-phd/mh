@@ -22,13 +22,11 @@
 //! assert_eq!(pool.acquire(&origin, 20), Ok(AcquireOutcome::Reused(7)));
 //! ```
 
+use crate::{altsvc::OriginKey, doc_err_enum};
 use alloc::{
     collections::{BTreeMap, VecDeque},
     vec::Vec,
 };
-
-use crate::{altsvc::OriginKey, doc_err_enum};
-
 /// Selection order when popping an idle connection for reuse from [`ConnectionPool`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ReuseOrder {
@@ -38,7 +36,6 @@ pub enum ReuseOrder {
     /// First-in, first-out (round-robin reuse across idle connections).
     Fifo,
 }
-
 doc_err_enum! {
     /// Error returned by [`ConnectionPool::acquire`].
     #[non_exhaustive]
@@ -48,7 +45,6 @@ doc_err_enum! {
         Draining => "Connection pool is draining and no longer accepts new acquisitions.", "connection pool is draining";
     }
 }
-
 /// Configuration for [`ConnectionPool`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PoolConfig {
@@ -63,16 +59,13 @@ pub struct PoolConfig {
     /// Idle connection reuse order (`Lifo` or `Fifo`; default `Lifo`).
     pub reuse_order: ReuseOrder,
 }
-
 crate::impl_default!(PoolConfig => Self::new());
-
 impl PoolConfig {
     /// Constructs a [`PoolConfig`] with balanced defaults.
     #[inline(always)]
     pub const fn new() -> Self {
         Self { max_idle_per_origin: 8, max_active_per_origin: 32, max_total_idle: 256, idle_timeout_secs: 90, reuse_order: ReuseOrder::Lifo }
     }
-
     crate::const_setters! {
         /// Sets the maximum idle connections retained per origin.
         with_max_idle_per_origin(max: usize) => max_idle_per_origin = max,
@@ -86,7 +79,6 @@ impl PoolConfig {
         with_reuse_order(order: ReuseOrder) => reuse_order = order,
     }
 }
-
 /// Outcome of [`ConnectionPool::acquire`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AcquireOutcome<T> {
@@ -95,7 +87,6 @@ pub enum AcquireOutcome<T> {
     /// No idle connection was available; an active slot has been reserved for the caller to dial a new connection.
     NeedNew,
 }
-
 /// Point-in-time snapshot of [`ConnectionPool`] occupancy and drain state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PoolStats {
@@ -108,32 +99,27 @@ pub struct PoolStats {
     /// Whether graceful draining has started.
     pub draining: bool,
 }
-
 #[derive(Debug)]
 struct IdleEntry<T> {
     conn: T,
     idle_since: u64,
     seq: u64,
 }
-
 #[derive(Debug)]
 struct OriginBucket<T> {
     idle: VecDeque<IdleEntry<T>>,
     active: usize,
 }
-
 impl<T> OriginBucket<T> {
     #[inline]
     const fn new() -> Self {
         Self { idle: VecDeque::new(), active: 0 }
     }
-
     #[inline]
     fn is_empty(&self) -> bool {
         self.active == 0 && self.idle.is_empty()
     }
 }
-
 /// Protocol-agnostic, sans-IO per-origin connection pool and lease manager.
 #[derive(Debug)]
 pub struct ConnectionPool<T> {
@@ -144,45 +130,38 @@ pub struct ConnectionPool<T> {
     draining: bool,
     next_seq: u64,
 }
-
 impl<T> Default for ConnectionPool<T> {
     #[inline]
     fn default() -> Self {
         Self::new(PoolConfig::new())
     }
 }
-
 impl<T> ConnectionPool<T> {
     /// Creates a new [`ConnectionPool`] with the given [`PoolConfig`].
     #[inline]
     pub fn new(config: PoolConfig) -> Self {
         Self { config, buckets: BTreeMap::new(), total_idle: 0, total_active: 0, draining: false, next_seq: 0 }
     }
-
     /// Returns the pool's active [`PoolConfig`].
     #[inline(always)]
     pub const fn config(&self) -> PoolConfig {
         self.config
     }
-
     /// Returns current [`PoolStats`] across all origins.
     #[inline]
     pub fn stats(&self) -> PoolStats {
         PoolStats { origins: self.buckets.len(), total_idle: self.total_idle, total_active: self.total_active, draining: self.draining }
     }
-
     /// Returns `(idle_count, active_count)` for `origin`.
     #[inline]
     pub fn origin_counts(&self, origin: &OriginKey) -> (usize, usize) {
         self.buckets.get(origin).map_or((0, 0), |b| (b.idle.len(), b.active))
     }
-
     /// Returns `true` once [`Self::start_drain`] has been called and all active and idle connections have completed.
     #[inline(always)]
     pub const fn is_drained(&self) -> bool {
         self.draining && self.total_active == 0 && self.total_idle == 0
     }
-
     #[inline]
     fn evict_expired_in_bucket(bucket: &mut OriginBucket<T>, timeout: u64, now_secs: u64, total_idle: &mut usize) {
         let mut evicted = 0usize;
@@ -196,7 +175,6 @@ impl<T> ConnectionPool<T> {
         }
         *total_idle = total_idle.saturating_sub(evicted);
     }
-
     fn evict_globally_oldest_idle(&mut self) -> Option<T> {
         let victim_key = self.buckets.iter().filter_map(|(k, b)| b.idle.front().map(|e| (e.idle_since, e.seq, k))).min_by_key(|&(ts, seq, _)| (ts, seq)).map(|(_, _, k)| k.clone())?;
         let mut removed = None;
@@ -213,7 +191,6 @@ impl<T> ConnectionPool<T> {
         }
         removed
     }
-
     /// Acquires a connection lease for `origin` at monotonic timestamp `now_secs`.
     ///
     /// Evicts any expired idle connections for `origin` first. On `Ok(AcquireOutcome::Reused(conn))`
@@ -250,7 +227,6 @@ impl<T> ConnectionPool<T> {
         self.total_active += 1;
         Ok(AcquireOutcome::NeedNew)
     }
-
     /// Releases a previously leased healthy connection `conn` back into the pool for `origin` at `now_secs`.
     ///
     /// Returns `None` if `conn` was retained in the idle pool without evicting another connection,
@@ -307,7 +283,6 @@ impl<T> ConnectionPool<T> {
         self.total_idle += 1;
         evicted
     }
-
     /// Discards an active lease for `origin` without returning a connection to the idle pool
     /// (e.g. when a dial failed or the connection closed with an error).
     pub fn discard(&mut self, origin: &OriginKey) {
@@ -323,7 +298,6 @@ impl<T> ConnectionPool<T> {
             self.buckets.remove(origin);
         }
     }
-
     /// Evicts all expired idle connections across all origins at `now_secs`, returning them for shutdown.
     pub fn evict_expired(&mut self, now_secs: u64) -> Vec<T> {
         let mut out = Vec::new();
@@ -344,7 +318,6 @@ impl<T> ConnectionPool<T> {
         });
         out
     }
-
     /// Removes and returns all idle connections for `origin` (leaving active leases intact).
     pub fn clear_origin(&mut self, origin: &OriginKey) -> Vec<T> {
         let mut out = Vec::new();
@@ -361,7 +334,6 @@ impl<T> ConnectionPool<T> {
         }
         out
     }
-
     /// Initiates graceful drain: rejects future [`Self::acquire`] calls, drains and returns all
     /// currently idle connections, and causes subsequent [`Self::release`] calls to return their
     /// connection for closure instead of re-pooling.
