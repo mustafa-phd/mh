@@ -67,8 +67,8 @@ const SEC_KV_BYTES: usize = SEC_KV_USABLE;
 const STAGE_BUF_LEN: usize = 512;
 const STAGE_FLUSH_LIM: usize = 448;
 const PREFIX_RESERVE: usize = 24;
-const VAL_WIRE_SETS: usize = 128;
-const VAL_WIRE_WAYS: usize = 2;
+const VAL_WIRE_SETS: usize = 64;
+const VAL_WIRE_WAYS: usize = 4;
 const VAL_WIRE_MAX: usize = 40;
 const VAL_WIRE_ENC_MAX: usize = 42;
 const PLAN_STATIC_BIT: u64 = 1u64 << 60;
@@ -635,6 +635,20 @@ struct EncSecCache {
     last_slot: u8,
     arena: Lru4SectionArena<EncSecSlot, u32, ENC_SEC_SETS, ENC_SEC_SLOTS>,
 }
+#[inline(always)]
+fn probe_lru4_set<S: Lru4ArenaSlot, A: Copy, const SETS: usize, const SLOTS: usize>(arena: &Lru4SectionArena<S, A, SETS, SLOTS>, sig: u64, mut matches: impl FnMut(&S) -> bool) -> Option<(usize, usize, usize)> {
+    let (set, tag) = (Lru4SectionArena::<S, A, SETS, SLOTS>::set_of(sig), Lru4SectionArena::<S, A, SETS, SLOTS>::tag_of(sig));
+    if !arena.has_tag_in_set(set, tag) {
+        return None;
+    }
+    for ord in 0..4 {
+        let idx = arena.slot_idx(set, ord);
+        if arena.tags[idx] == tag && matches(&arena.slots[idx]) {
+            return Some((set, ord, idx));
+        }
+    }
+    None
+}
 impl EncSecCache {
     #[cold]
     #[inline(never)]
@@ -652,28 +666,15 @@ impl EncSecCache {
     }
     #[inline(always)]
     fn probe_set(&self, sig: u64, headers: &[(&[u8], &[u8])], sens_mask: u32, use_huff: bool, require_out_meta: bool) -> Option<(usize, usize, usize)> {
-        let (set, tag) = (Lru4SectionArena::<EncSecSlot, u32, ENC_SEC_SETS, ENC_SEC_SLOTS>::set_of(sig), Lru4SectionArena::<EncSecSlot, u32, ENC_SEC_SETS, ENC_SEC_SLOTS>::tag_of(sig));
-        if !self.arena.has_tag_in_set(set, tag) {
-            return None;
-        }
-        for ord in 0..ENC_SEC_WAYS {
-            let idx = self.arena.slot_idx(set, ord);
-            if self.arena.tags[idx] != tag {
-                continue;
-            }
-            let sec = &self.arena.slots[idx];
-            if sec.valid
+        probe_lru4_set(&self.arena, sig, |sec| {
+            sec.valid
                 && (!require_out_meta || sec.out_meta.valid)
                 && sec.sig == sig
                 && sec.extra.sens_mask == sens_mask
                 && (sec.hdr_len as usize) == headers.len()
                 && sec.extra.use_huff == use_huff
                 && self.arena.kv_matches(sec, headers)
-            {
-                return Some((set, ord, idx));
-            }
-        }
-        None
+        })
     }
     #[cold]
     #[inline(never)]
@@ -829,6 +830,20 @@ impl<T: TemplateSlot> TemplateSet<T> {
     #[inline(always)]
     fn victim(&self) -> usize {
         self.slots.iter().position(|s| !s.valid).unwrap_or(self.lru[TPL_SLOTS - 1] as usize)
+    }
+    #[inline(always)]
+    fn find_and_promote(&mut self, mut matches: impl FnMut(&T) -> bool) -> Option<usize> {
+        let last_i = (self.last as usize) & (TPL_SLOTS - 1);
+        for step in 0..TPL_SLOTS {
+            let ti = if step == 0 { last_i } else { (last_i + step) & (TPL_SLOTS - 1) };
+            if matches(&self.slots[ti]) {
+                if step != 0 {
+                    self.promote(ti);
+                }
+                return Some(ti);
+            }
+        }
+        None
     }
 }
 #[derive(Clone, Copy, Debug)]
@@ -1080,17 +1095,8 @@ impl DynSecCache {
     }
     #[inline(always)]
     fn probe_set(&self, sig: u64, headers: &[(&[u8], &[u8])], (sens_mask, drain_before, max_abs, require_out_meta): (u32, u64, u64, bool)) -> Option<(usize, usize, usize)> {
-        let (set, tag) = (Lru4SectionArena::<DynSecEntry, u32, DYN_ENC_SEC_SETS, DYN_ENC_SEC_SLOTS>::set_of(sig), Lru4SectionArena::<DynSecEntry, u32, DYN_ENC_SEC_SETS, DYN_ENC_SEC_SLOTS>::tag_of(sig));
-        if !self.arena.has_tag_in_set(set, tag) {
-            return None;
-        }
-        for ord in 0..DYN_ENC_SEC_WAYS {
-            let idx = self.arena.slot_idx(set, ord);
-            if self.arena.tags[idx] != tag {
-                continue;
-            }
-            let ds = &self.arena.slots[idx];
-            if ds.valid
+        probe_lru4_set(&self.arena, sig, |ds| {
+            ds.valid
                 && (!require_out_meta || ds.out_meta.valid)
                 && ds.sig == sig
                 && ds.extra.sens_mask == sens_mask
@@ -1098,11 +1104,7 @@ impl DynSecCache {
                 && ds.extra.min_abs() >= drain_before
                 && (ds.extra.ric == 0 || ds.extra.ric <= max_abs)
                 && self.arena.kv_matches(ds, headers)
-            {
-                return Some((set, ord, idx));
-            }
-        }
-        None
+        })
     }
     #[cold]
     #[inline(never)]
@@ -1113,21 +1115,9 @@ impl DynSecCache {
         let Some((need_bytes, hdr, hs)) = validate_enc_sec_kv(headers, wire, DYN_ENC_WIRE_MAX) else {
             return;
         };
-        let (set, tag) = (Lru4SectionArena::<DynSecEntry, u32, DYN_ENC_SEC_SETS, DYN_ENC_SEC_SLOTS>::set_of(sig), Lru4SectionArena::<DynSecEntry, u32, DYN_ENC_SEC_SETS, DYN_ENC_SEC_SLOTS>::tag_of(sig));
-        let mut victim_ord = None;
-        for ord in 0..DYN_ENC_SEC_WAYS {
-            let idx = self.arena.slot_idx(set, ord);
-            if self.arena.tags[idx] != tag {
-                continue;
-            }
-            let e = &self.arena.slots[idx];
-            if e.valid && e.sig == sig && e.extra.sens_mask == sens_mask && (e.hdr_len as usize) == headers.len() && self.arena.kv_matches(e, headers) {
-                victim_ord = Some((ord, idx));
-                break;
-            }
-        }
-        let (victim, existing_ord) = match victim_ord {
-            Some((ord, idx)) => (idx, Some(ord)),
+        let set = Lru4SectionArena::<DynSecEntry, u32, DYN_ENC_SEC_SETS, DYN_ENC_SEC_SLOTS>::set_of(sig);
+        let (victim, existing_ord) = match probe_lru4_set(&self.arena, sig, |e| e.valid && e.sig == sig && e.extra.sens_mask == sens_mask && (e.hdr_len as usize) == headers.len() && self.arena.kv_matches(e, headers)) {
+            Some((_, ord, idx)) => (idx, Some(ord)),
             None => (self.arena.victim_idx(set), None),
         };
         let min_abs_delta = if ric == 0 {
@@ -2278,15 +2268,11 @@ impl QpackEncoder {
             return None;
         }
         let (max_abs, drain_before, dropped) = (self.max_ref_abs(st_max_ric), self.dyn_drain_before(has_enc_stream), self.dynamic.dropped_count());
-        let (matched_step, ti) = {
+        let ti = {
             let ds = self.dyn_sec.as_deref_mut()?;
             let tset = ds.tpl.as_deref_mut()?;
-            let last_i = (tset.last as usize) & (TPL_SLOTS - 1);
-            let mut matched_idx = None;
-            for step in 0..TPL_SLOTS {
-                let ti = if step == 0 { last_i } else { (last_i + step) & (TPL_SLOTS - 1) };
-                let tpl = &tset.slots[ti];
-                if tpl.valid
+            tset.find_and_promote(|tpl| {
+                tpl.valid
                     && tpl.sens_mask == sens_mask
                     && (!require_meta || (tpl.out_meta.valid && tpl.var_kind != TPL_VAR_NONE))
                     && (tpl.pfx_hdr_len as usize) + 1 + (tpl.sfx_hdr_len as usize) == headers.len()
@@ -2295,18 +2281,8 @@ impl QpackEncoder {
                     && tpl.min_ref >= drain_before
                     && (tpl.ric == 0 || tpl.ric <= max_abs)
                     && kv_matches_split(&tpl.kv, &headers[..tpl.pfx_hdr_len as usize], &headers[tpl.pfx_hdr_len as usize + 1..])
-                {
-                    matched_idx = Some((step, ti));
-                    break;
-                }
-            }
-            let (matched_step, ti) = matched_idx?;
-            if matched_step != 0 {
-                tset.promote(ti);
-            }
-            (matched_step, ti)
+            })?
         };
-        let _ = matched_step;
         let ds = self.dyn_sec.as_deref()?;
         let tpl = &ds.tpl.as_deref()?.slots[ti];
         let pn = tpl.pfx_hdr_len as usize;
@@ -3455,24 +3431,14 @@ impl QpackEncoder {
     }
     #[inline(always)]
     fn find_static_tpl(tset: &mut TemplateSet<EncTemplate>, headers: &[(&[u8], &[u8])], sens_mask: u32, use_huff: bool, require_meta: bool) -> Option<usize> {
-        let last_i = (tset.last as usize) & (TPL_SLOTS - 1);
-        for step in 0..TPL_SLOTS {
-            let ti = if step == 0 { last_i } else { (last_i + step) & (TPL_SLOTS - 1) };
-            let tpl = &tset.slots[ti];
-            if tpl.valid
+        tset.find_and_promote(|tpl| {
+            tpl.valid
                 && tpl.use_huff == use_huff
                 && tpl.sens_mask == sens_mask
                 && (!require_meta || (tpl.out_meta.valid && tpl.var_kind != TPL_VAR_NONE))
                 && (tpl.pfx_hdr_len as usize) + 1 + (tpl.sfx_hdr_len as usize) == headers.len()
                 && kv_matches_split(&tpl.kv, &headers[..tpl.pfx_hdr_len as usize], &headers[tpl.pfx_hdr_len as usize + 1..])
-            {
-                if step != 0 {
-                    tset.promote(ti);
-                }
-                return Some(ti);
-            }
-        }
-        None
+        })
     }
     #[inline(never)]
     fn try_encode_static_tpl_core<R>(

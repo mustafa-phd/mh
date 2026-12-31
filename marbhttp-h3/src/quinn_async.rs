@@ -83,6 +83,15 @@ impl ReadCursorBuf {
     }
 
     #[inline]
+    fn from_vec_offset(buf: Vec<u8>, pos: usize) -> Self {
+        if pos >= buf.len() {
+            Self { buf: Vec::new(), pos: 0 }
+        } else {
+            Self { buf, pos }
+        }
+    }
+
+    #[inline]
     fn new() -> Self {
         Self { buf: Vec::new(), pos: 0 }
     }
@@ -1387,8 +1396,7 @@ impl QuinnH3Connection {
                                 if !buffered.is_empty() {
                                     match decode_varint(&buffered) {
                                         Ok((session_id, used)) => {
-                                            buffered.drain(..used);
-                                            return Ok(session_id);
+                                            return Ok((session_id, used));
                                         }
                                         Err(H3Error::Incomplete) if buffered.len() < 8 => {}
                                         Err(err) => return Err(err),
@@ -1404,11 +1412,12 @@ impl QuinnH3Connection {
                         }
                         .await;
                         match session_res {
-                            Ok(session_id) => {
+                            Ok((session_id, used)) => {
                                 let bind_res = conn.shared.lock_h3().bind_webtransport_uni_session(stream_id, session_id);
                                 match bind_res {
                                     Ok(()) => {
-                                        let wt_stream = QuinnH3WebTransportUniStream { shared: Arc::clone(&conn.shared), stream_id, session_id, recv, buf: ReadCursorBuf::from_vec(buffered), released: false };
+                                        let wt_stream =
+                                            QuinnH3WebTransportUniStream { shared: Arc::clone(&conn.shared), stream_id, session_id, recv, buf: ReadCursorBuf::from_vec_offset(buffered, used), released: false };
                                         if let Err(mpsc::error::TrySendError::Full(mut rejected) | mpsc::error::TrySendError::Closed(mut rejected)) = conn.shared.wt_uni_tx.try_send(wt_stream) {
                                             let _ = rejected.recv.stop(QuinnH3Shared::varint(WT_BUFFERED_STREAM_REJECTED));
                                             rejected.release_state();
@@ -1545,7 +1554,6 @@ impl QuinnH3Connection {
                 Err(err) => return Err(QuinnH3Error::Read(err)),
             }
         };
-        buf.drain(..used);
         {
             let mut h3 = self.shared.lock_h3();
             if let Err(err) = h3.bind_webtransport_bidi_session(stream_id, session_id) {
@@ -1555,7 +1563,7 @@ impl QuinnH3Connection {
                 return Err(QuinnH3Error::H3(err));
             }
         }
-        Ok(QuinnH3WebTransportBidiStream { shared: Arc::clone(&self.shared), stream_id, session_id, send, recv, buf: ReadCursorBuf::from_vec(buf) })
+        Ok(QuinnH3WebTransportBidiStream { shared: Arc::clone(&self.shared), stream_id, session_id, send, recv, buf: ReadCursorBuf::from_vec_offset(buf, used) })
     }
 
     /// Returns the maximum RFC 9297 HTTP/3 datagram payload size in bytes currently writable for `quarter_stream_id`,
@@ -1811,6 +1819,16 @@ impl QuinnH3BidiStream {
         self.send.send_capsule(capsule, fin).await
     }
 
+    /// Sends a `DRAIN_WEBTRANSPORT_SESSION` capsule on this WebTransport session stream and marks the local session as draining.
+    pub async fn drain_webtransport_session(&mut self) -> Result<usize, QuinnH3Error> {
+        self.send.drain_webtransport_session().await
+    }
+
+    /// Sends a `CLOSE_WEBTRANSPORT_SESSION` capsule with `FIN` on this WebTransport session stream and closes local session state.
+    pub async fn close_webtransport_session(&mut self, error_code: u32, message: &[u8]) -> Result<usize, QuinnH3Error> {
+        self.send.close_webtransport_session(error_code, message).await
+    }
+
     /// Reads the next HTTP/3 `DATA` frame from this Extended CONNECT stream and decodes its RFC 9297 / WebTransport capsules.
     pub async fn recv_capsules(&mut self) -> Result<Option<Vec<QuinnH3Capsule>>, QuinnH3Error> {
         self.recv.recv_capsules().await
@@ -2004,6 +2022,20 @@ impl QuinnH3SendStream {
             self.flags.fetch_or(STREAM_FLAG_SEND_DONE, Ordering::AcqRel);
         }
         Ok(total)
+    }
+
+    /// Sends a `DRAIN_WEBTRANSPORT_SESSION` capsule on this WebTransport session stream and marks the local session as draining.
+    pub async fn drain_webtransport_session(&mut self) -> Result<usize, QuinnH3Error> {
+        let written = self.send_capsule(&Capsule::DrainWebTransportSession, false).await?;
+        self.shared.lock_h3().drain_webtransport_session(self.stream_id);
+        Ok(written)
+    }
+
+    /// Sends a `CLOSE_WEBTRANSPORT_SESSION` capsule with `FIN` on this WebTransport session stream and closes local session state.
+    pub async fn close_webtransport_session(&mut self, error_code: u32, message: &[u8]) -> Result<usize, QuinnH3Error> {
+        let written = self.send_capsule(&Capsule::CloseWebTransportSession { error_code, message }, true).await?;
+        self.shared.lock_h3().close_webtransport_session(self.stream_id);
+        Ok(written)
     }
 
     /// Finishes the send stream (`FIN`).

@@ -387,6 +387,16 @@ struct DecodePrefixCache {
 }
 impl DecodePrefixCache {
     #[inline(always)]
+    fn matches_static_body(&self, body: &[u8]) -> bool {
+        if !self.valid || self.is_dyn {
+            return false;
+        }
+        let (pwl, swl) = (self.wire_len as usize, self.sfx_wire_len());
+        body.len() >= pwl + swl
+            && FastCacheMeta::eq_wire_eqlen(&body[..pwl], &self.wire[..pwl])
+            && (swl == 0 || self.sfx.as_deref().is_some_and(|s| FastCacheMeta::eq_wire_eqlen(&body[body.len() - swl..], &s.wire[..swl])))
+    }
+    #[inline(always)]
     fn sfx_wire_len(&self) -> usize {
         self.sfx.as_deref().map_or(0, |s| s.wire_len as usize)
     }
@@ -1781,8 +1791,8 @@ impl RicTracker {
     }
 }
 
-const FIELD_SETS: usize = 128;
-const FIELD_WAYS: usize = 2;
+const FIELD_SETS: usize = 64;
+const FIELD_WAYS: usize = 4;
 const FIELD_WIRE_MAX: usize = 48;
 const FIELD_DEC_MAX: usize = 64;
 const DEC_SEC_SETS: usize = 4;
@@ -2709,16 +2719,7 @@ impl QpackDecoder {
     }
     #[inline(always)]
     pub(crate) fn try_decode_static_template_inline(&mut self, body: &[u8], scratch: &mut QpackScratch, max_field_section_size: usize) -> Result<bool, H3Error> {
-        if max_field_section_size >= FAST_STATIC_MIN_BUDGET
-            && let Some(fast) = scratch.fast.as_deref()
-            && fast.pfx.valid
-            && !fast.pfx.is_dyn
-            && let pwl = fast.pfx.wire_len as usize
-            && let swl = fast.pfx.sfx_wire_len()
-            && body.len() >= pwl + swl
-            && FastCacheMeta::eq_wire_eqlen(&body[..pwl], &fast.pfx.wire[..pwl])
-            && (swl == 0 || fast.pfx.sfx.as_deref().is_some_and(|s| FastCacheMeta::eq_wire_eqlen(&body[body.len() - swl..], &s.wire[..swl])))
-        {
+        if max_field_section_size >= FAST_STATIC_MIN_BUDGET && scratch.fast.as_deref().is_some_and(|f| f.pfx.matches_static_body(body)) {
             return match self.decode_template_hit::<false>(body, None, (0, 0, 0), scratch, max_field_section_size) {
                 Ok(Some(_)) => Ok(true),
                 Ok(None) => Ok(false),
@@ -2740,16 +2741,7 @@ impl QpackDecoder {
     }
     #[inline(always)]
     fn decode_static_body_inner(&mut self, body: &[u8], scratch: &mut QpackScratch, max_field_section_size: usize) -> Result<u64, H3Error> {
-        if max_field_section_size >= FAST_STATIC_MIN_BUDGET
-            && let Some(fast) = scratch.fast.as_deref()
-            && fast.pfx.valid
-            && !fast.pfx.is_dyn
-            && let pwl = fast.pfx.wire_len as usize
-            && let swl = fast.pfx.sfx_wire_len()
-            && body.len() >= pwl + swl
-            && FastCacheMeta::eq_wire_eqlen(&body[..pwl], &fast.pfx.wire[..pwl])
-            && (swl == 0 || fast.pfx.sfx.as_deref().is_some_and(|s| FastCacheMeta::eq_wire_eqlen(&body[body.len() - swl..], &s.wire[..swl])))
-        {
+        if max_field_section_size >= FAST_STATIC_MIN_BUDGET && scratch.fast.as_deref().is_some_and(|f| f.pfx.matches_static_body(body)) {
             if let Some(ric) = self.decode_template_hit::<false>(body, None, (0, 0, 0), scratch, max_field_section_size)? {
                 return Ok(ric);
             }
@@ -2926,10 +2918,10 @@ impl QpackDecoder {
             } else {
                 0
             }
-        } else if raw.is_empty() {
+        } else if raw.is_empty() || is_valid_strict_pchar(raw) {
             HF_VAL | HF_PCHAR
         } else if is_valid_strict_header_value(raw) {
-            HF_VAL | if is_valid_strict_pchar(raw) { HF_PCHAR } else { 0 }
+            HF_VAL
         } else {
             0
         }
@@ -3449,7 +3441,18 @@ impl QpackDecoder {
         if *buf_len + nl > FIELD_BLOCK_INLINE_BUF {
             return Ok(None);
         }
-        let (raw_v, v_end, v_huff) = split_prefixed_string(&cur[n1..], 7, 0x80).map_err(|err| map_str_err(err, H3Error::QpackDecompressionFailed))?;
+        let (raw_v, v_end, v_huff) = {
+            let vcur = &cur[n1..];
+            let &vb = vcur.first().ok_or(H3Error::QpackDecompressionFailed)?;
+            let vl = (vb & 0x7f) as usize;
+            if vl < 0x7f {
+                let vend = 1 + vl;
+                bail_if!(vend > vcur.len(), H3Error::QpackDecompressionFailed);
+                (&vcur[1..vend], vend, (vb & 0x80) != 0)
+            } else {
+                split_prefixed_string(vcur, 7, 0x80).map_err(|err| map_str_err(err, H3Error::QpackDecompressionFailed))?
+            }
+        };
         copy_short_padded(parts.buf, *buf_len, dyn_padded, off, nl);
         let Some((vlen, vrf)) = Self::decode_str_into::<false>(raw_v, v_huff, parts.buf, *buf_len + nl)? else {
             return Ok(None);

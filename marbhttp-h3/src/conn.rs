@@ -2310,6 +2310,7 @@ impl H3Connection {
                     return;
                 }
                 self.control_frame_streak = self.control_frame_streak.saturating_add(1);
+                self.fast_flags |= FAST_HAS_STREAK;
                 if self.control_frame_streak > max_ctrl {
                     capsule_flood = true;
                     return;

@@ -2009,5 +2009,19 @@ mod security_dos_and_uni_isolation {
         let partner_hdrs: &[(&[u8], &[u8])] =
             &[(b":method", b"CONNECT"), (b":protocol", PROTOCOL_WEBTRANSPORT), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/session"), (ORIGIN_HEADER, b"https://partner.example:443")];
         assert!(srv_orig.feed_request_frame(8, &mk_hdrs(partner_hdrs), false).is_ok());
+
+        // 7. Capsule streak sets FAST_HAS_STREAK so a subsequent normal request resets the streak.
+        let mut srv_reset = srv_cfg(wt_cfg(4).with_max_control_frames(4));
+        srv_reset.feed_request_frame(0, &wt_req_wire, false).unwrap();
+        srv_reset.encode_headers(0, &[(b":status", b"200")], &mut Vec::new(), None).unwrap();
+        let mut burst3 = Vec::new();
+        for _ in 0..3 {
+            encode_capsule(&Capsule::Unknown { capsule_type: 0x21, value: b"" }, &mut burst3).unwrap();
+        }
+        srv_reset.feed_capsule_data(0, &burst3, false, |_, _| {}).unwrap();
+        // Normal request on stream 4 must clear the capsule streak even when eligible for fast-path decode.
+        let plain_req = mk_hdrs(&req4(b"GET", b"wt.example", b"/ok"));
+        srv_reset.feed_request_frame(4, &plain_req, true).unwrap();
+        srv_reset.feed_capsule_data(0, &burst3, false, |_, _| {}).unwrap();
     }
 }

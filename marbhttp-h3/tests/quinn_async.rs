@@ -1229,3 +1229,122 @@ async fn quinn_h3_early_data_425_and_vectored_bytes_data() {
     join_driver(s_uni).await;
     join_driver(c_uni).await;
 }
+
+#[tokio::test]
+async fn quinn_h3_webtransport_drain_close_and_piggybacked_stream_payloads() {
+    use marbhttp_h3::webtransport::{webtransport_request_headers, webtransport_response_headers};
+
+    let (_c_ep, _s_ep, c_raw, s_raw) = make_quinn_pair(b"h3", true).await;
+    let cfg = H3Config::new()
+        .with_enable_connect_protocol(true)
+        .with_enable_h3_datagram(true)
+        .with_enable_webtransport(true)
+        .with_webtransport_max_sessions(4)
+        .with_wt_enabled(true)
+        .with_wt_initial_max_data(16_384)
+        .with_wt_initial_max_streams_uni(8)
+        .with_wt_initial_max_streams_bidi(8);
+    let server = QuinnH3Connection::new_server(s_raw, cfg).unwrap();
+    let client = QuinnH3Connection::new_client(c_raw, cfg).unwrap();
+
+    server.open_control_streams().await.unwrap();
+    client.open_control_streams().await.unwrap();
+    let s_uni = tokio::spawn({
+        let s = server.clone();
+        async move { s.drive_uni_streams().await }
+    });
+    let c_uni = tokio::spawn({
+        let c = client.clone();
+        async move { c.drive_uni_streams().await }
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !(client.peer_settings_received() && server.peer_settings_received()) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("WT settings negotiation timed out");
+
+    let srv_handle = tokio::spawn({
+        let server = server.clone();
+        async move {
+            let mut sess = server.accept_request_stream().await.unwrap();
+            let sid = sess.stream_id();
+            let Some(QuinnH3StreamFrame::RequestHeaders(_req)) = sess.recv_frame().await.unwrap() else {
+                panic!("expected WT CONNECT request");
+            };
+            sess.send_response(&webtransport_response_headers(), false).await.unwrap();
+
+            // Accept WT uni stream with payload bytes arriving immediately after the session ID header.
+            let mut wt_uni = server.accept_webtransport_uni().await.unwrap().expect("expected WT uni stream");
+            assert_eq!(wt_uni.session_id(), sid);
+            let mut uni_got = Vec::new();
+            let mut buf = [0u8; 64];
+            while let Some(n) = wt_uni.read(&mut buf).await.unwrap() {
+                uni_got.extend_from_slice(&buf[..n]);
+            }
+            assert_eq!(uni_got, b"uni-piggyback-payload");
+
+            // Accept WT bidi stream and echo payload back.
+            let mut wt_bidi = server.accept_webtransport_bidi().await.unwrap();
+            assert_eq!(wt_bidi.session_id(), sid);
+            let mut bidi_got = Vec::new();
+            while let Some(n) = wt_bidi.read(&mut buf).await.unwrap() {
+                bidi_got.extend_from_slice(&buf[..n]);
+            }
+            assert_eq!(bidi_got, b"bidi-piggyback-payload");
+            wt_bidi.write(b"bidi-ack").await.unwrap();
+            wt_bidi.finish().unwrap();
+
+            // Send drain then close via ergonomic session helpers.
+            sess.drain_webtransport_session().await.unwrap();
+            sess.close_webtransport_session(42, b"bye").await.unwrap();
+        }
+    });
+
+    let mut c_sess = client.open_request_stream().await.unwrap();
+    let sid = c_sess.stream_id();
+    c_sess.send_request(&webtransport_request_headers(b"wt.example", b"/ergo"), false).await.unwrap();
+    let Some(QuinnH3StreamFrame::ResponseHeaders(resp)) = c_sess.recv_frame().await.unwrap() else {
+        panic!("expected 200 WT response");
+    };
+    assert_eq!(resp.status, 200);
+
+    let mut wt_uni = client.open_webtransport_uni(sid).await.unwrap();
+    wt_uni.write(b"uni-piggyback-payload").await.unwrap();
+    wt_uni.finish().unwrap();
+
+    let mut wt_bidi = client.open_webtransport_bidi(sid).await.unwrap();
+    wt_bidi.write(b"bidi-piggyback-payload").await.unwrap();
+    wt_bidi.finish().unwrap();
+    let mut ack = Vec::new();
+    let mut buf = [0u8; 64];
+    while let Some(n) = wt_bidi.read(&mut buf).await.unwrap() {
+        ack.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(ack, b"bidi-ack");
+
+    let mut got_drain = false;
+    let mut got_close = None;
+    while let Some(caps) = c_sess.recv_capsules().await.unwrap() {
+        for cap in caps {
+            match cap {
+                marbhttp_h3::QuinnH3Capsule::DrainWebTransportSession => {
+                    got_drain = true;
+                }
+                marbhttp_h3::QuinnH3Capsule::CloseWebTransportSession { error_code, message } => {
+                    got_close = Some((error_code, message));
+                }
+                other => panic!("unexpected capsule {other:?}"),
+            }
+        }
+    }
+    assert!(got_drain);
+    assert_eq!(got_close, Some((42, b"bye".to_vec())));
+
+    srv_handle.await.unwrap();
+    client.close(H3ErrorCode::NoError, b"done");
+    join_driver(s_uni).await;
+    join_driver(c_uni).await;
+}
