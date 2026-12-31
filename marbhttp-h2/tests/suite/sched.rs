@@ -1,11 +1,7 @@
 //! Consolidated O(1) priority scheduler, stream-table compaction, and urgency-bucket queue tests.
 
-use super::common::{data_f, enc_headers, get4, goaway_f, hdr_f, iws_f, open_stream, post4, post5, rst_f, set1, set_f, srv as default_srv, wu_f, STATUS_200};
+use super::common::{data_f, enc_headers, get4, goaway_f, hdr_f, iws_f, open_stream, post4, post5, rst_f, set1, set_f, srv as default_srv, srv_max_streams as srv, wu_f, STATUS_200};
 use marbhttp_h2::{ErrorCode, H2Config, H2Connection, H2Event, PriorityScheduler, Setting, SettingId, StreamPriority, StreamState};
-
-fn srv(max_streams: u32) -> H2Connection {
-    H2Connection::new(H2Config::new().with_max_concurrent_streams(max_streams))
-}
 
 fn open_odd(conn: &mut H2Connection, start: u32, count: u32, path: &[u8]) {
     for i in 0..count {

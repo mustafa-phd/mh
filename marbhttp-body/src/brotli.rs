@@ -1066,25 +1066,29 @@ impl ContextMapParser {
                     *self = Self::ReadImtf;
                 }
                 Self::ReadImtf => {
-                    let imtf = br.read_bits(1)? != 0;
-                    if imtf {
-                        let mut mtf = [0u8; 256];
-                        for (i, slot) in mtf.iter_mut().enumerate() {
-                            *slot = i as u8;
-                        }
-                        for entry in out.iter_mut() {
-                            let idx = usize::from(*entry);
-                            let val = mtf[idx];
-                            *entry = val;
-                            if idx > 0 {
-                                mtf.copy_within(0..idx, 1);
-                                mtf[0] = val;
-                            }
-                        }
+                    if br.read_bits(1)? != 0 {
+                        apply_inverse_mtf(out);
                     }
                     return Ok(());
                 }
             }
+        }
+    }
+}
+
+#[inline]
+fn apply_inverse_mtf(out: &mut [u8]) {
+    let mut mtf = [0u8; 256];
+    for (i, slot) in mtf.iter_mut().enumerate() {
+        *slot = i as u8;
+    }
+    for entry in out.iter_mut() {
+        let idx = usize::from(*entry);
+        let val = mtf[idx];
+        *entry = val;
+        if idx > 0 {
+            mtf.copy_within(0..idx, 1);
+            mtf[0] = val;
         }
     }
 }
@@ -1901,19 +1905,8 @@ impl BrotliDecInner {
                 self.copy_dist = dist;
                 return Ok((BrDecState::CompressedCopy, false));
             } else {
-                let clen = self.copy_len;
-                bail_if!(!(DICT_MIN_LEN..=DICT_MAX_LEN).contains(&clen), CE::InvalidData);
-                let word_id = dist - max_dist - 1;
-                let nbits = DICT_SIZE_BITS[clen];
-                let nwords = 1usize << nbits;
-                let word_idx = word_id & (nwords - 1);
-                let transform_id = word_id >> nbits;
-                bail_if!(transform_id >= TRANSFORMS.len(), CE::InvalidData);
-                let off = DICT_OFFSETS[clen] as usize + word_idx * clen;
-                let word = &DICT_DATA[off..off + clen];
                 let mut tmp = [0u8; 64];
-                let tlen = apply_dict_transform(word, transform_id, &mut tmp)?;
-                bail_if!(tlen > self.meta_rem, CE::InvalidData);
+                let tlen = Self::resolve_dict_word(dist, max_dist, self.copy_len, self.meta_rem, &mut tmp)?;
                 let avail_out = output.len() - *out_pos;
                 if tlen <= avail_out {
                     output[*out_pos..*out_pos + tlen].copy_from_slice(&tmp[..tlen]);
@@ -2133,19 +2126,7 @@ impl BrotliDecInner {
             }
         }
         if br.read_bits(1)? != 0 {
-            let mut mtf = [0u8; 256];
-            for (i, slot) in mtf.iter_mut().enumerate() {
-                *slot = i as u8;
-            }
-            for entry in out.iter_mut() {
-                let idx = usize::from(*entry);
-                let val = mtf[idx];
-                *entry = val;
-                if idx > 0 {
-                    mtf.copy_within(0..idx, 1);
-                    mtf[0] = val;
-                }
-            }
+            apply_inverse_mtf(out);
         }
         Ok(())
     }
@@ -2192,6 +2173,22 @@ impl BrotliDecInner {
             return Err(BrReadErr::Codec(CE::InvalidData));
         }
         Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_dict_word(dist: usize, max_dist: usize, clen: usize, meta_rem: usize, tmp: &mut [u8; 64]) -> Result<usize, CE> {
+        bail_if!(!(DICT_MIN_LEN..=DICT_MAX_LEN).contains(&clen), CE::InvalidData);
+        let word_id = dist - max_dist - 1;
+        let nbits = DICT_SIZE_BITS[clen];
+        let nwords = 1usize << nbits;
+        let word_idx = word_id & (nwords - 1);
+        let transform_id = word_id >> nbits;
+        bail_if!(transform_id >= TRANSFORMS.len(), CE::InvalidData);
+        let off = DICT_OFFSETS[clen] as usize + word_idx * clen;
+        let tlen = apply_dict_transform(&DICT_DATA[off..off + clen], transform_id, tmp)?;
+        bail_if!(tlen > meta_rem, CE::InvalidData);
+        Ok(tlen)
     }
 
     #[inline]
@@ -2331,24 +2328,8 @@ impl BrotliDecInner {
                     meta_rem -= copy_len;
                 }
             } else {
-                if !(DICT_MIN_LEN..=DICT_MAX_LEN).contains(&copy_len) {
-                    return Err(BrReadErr::Codec(CE::InvalidData));
-                }
-                let word_id = dist - max_dist - 1;
-                let nbits = DICT_SIZE_BITS[copy_len];
-                let nwords = 1usize << nbits;
-                let word_idx = word_id & (nwords - 1);
-                let transform_id = word_id >> nbits;
-                if transform_id >= TRANSFORMS.len() {
-                    return Err(BrReadErr::Codec(CE::InvalidData));
-                }
-                let off = DICT_OFFSETS[copy_len] as usize + word_idx * copy_len;
-                let word = &DICT_DATA[off..off + copy_len];
                 let mut tmp = [0u8; 64];
-                let tlen = apply_dict_transform(word, transform_id, &mut tmp)?;
-                if tlen > meta_rem {
-                    return Err(BrReadErr::Codec(CE::InvalidData));
-                }
+                let tlen = Self::resolve_dict_word(dist, max_dist, copy_len, meta_rem, &mut tmp).map_err(BrReadErr::Codec)?;
                 output[op..op + tlen].copy_from_slice(&tmp[..tlen]);
                 op += tlen;
                 meta_rem -= tlen;
@@ -2365,19 +2346,33 @@ impl BrotliDecInner {
         Ok(())
     }
 
+    #[inline(always)]
+    fn finish_oneshot(state: &mut BrDecState, br: &BitReader<'_>) -> Result<bool, BrReadErr> {
+        if br.bytes_unread() > 0 {
+            return Err(BrReadErr::Codec(CE::InvalidData));
+        }
+        *state = BrDecState::Done;
+        Ok(true)
+    }
+
+    #[inline(always)]
+    fn finish_block_drive(&self, state: &mut BrDecState, br: &BitReader<'_>) -> Result<Option<DriveStep>, CE> {
+        if self.is_last {
+            bail_if!(br.bytes_unread() > 0, CE::InvalidData);
+            *state = BrDecState::Done;
+            return Ok(Some(DriveStep::Done));
+        }
+        *state = BrDecState::MetaHeader;
+        Ok(None)
+    }
+
     fn try_decode_oneshot(&mut self, state: &mut BrDecState, br: &mut BitReader<'_>, output: &mut [u8], out_pos: &mut usize, max_window_bytes: usize) -> Result<bool, BrReadErr> {
         self.parse_wbits(br, max_window_bytes)?;
         *state = BrDecState::MetaHeader;
         loop {
             let next = self.parse_meta_header(br)?;
             match next {
-                BrDecState::Done => {
-                    if br.bytes_unread() > 0 {
-                        return Err(BrReadErr::Codec(CE::InvalidData));
-                    }
-                    *state = BrDecState::Done;
-                    return Ok(true);
-                }
+                BrDecState::Done => return Self::finish_oneshot(state, br),
                 BrDecState::MetadataSkip => {
                     br.rewind_unused_bytes();
                     let avail = br.src.len() - br.byte_pos;
@@ -2387,11 +2382,7 @@ impl BrotliDecInner {
                     br.byte_pos += self.skip_rem;
                     self.skip_rem = 0;
                     if self.is_last {
-                        if br.bytes_unread() > 0 {
-                            return Err(BrReadErr::Codec(CE::InvalidData));
-                        }
-                        *state = BrDecState::Done;
-                        return Ok(true);
+                        return Self::finish_oneshot(state, br);
                     }
                 }
                 BrDecState::Uncompressed => {
@@ -2412,11 +2403,7 @@ impl BrotliDecInner {
                     *out_pos += take;
                     self.meta_rem = 0;
                     if self.is_last {
-                        if br.bytes_unread() > 0 {
-                            return Err(BrReadErr::Codec(CE::InvalidData));
-                        }
-                        *state = BrDecState::Done;
-                        return Ok(true);
+                        return Self::finish_oneshot(state, br);
                     }
                 }
                 BrDecState::CompressedHeader => {
@@ -2440,11 +2427,7 @@ impl BrotliDecInner {
                     }
                     if self.is_last {
                         br.align_to_byte_zero()?;
-                        if br.bytes_unread() > 0 {
-                            return Err(BrReadErr::Codec(CE::InvalidData));
-                        }
-                        *state = BrDecState::Done;
-                        return Ok(true);
+                        return Self::finish_oneshot(state, br);
                     }
                 }
                 other => {
@@ -2478,12 +2461,9 @@ impl BrotliDecInner {
                 },
                 BrDecState::MetadataSkip => {
                     if self.skip_rem == 0 {
-                        if self.is_last {
-                            bail_if!(br.bytes_unread() > 0, CE::InvalidData);
-                            *state = BrDecState::Done;
-                            return Ok(DriveStep::Done);
+                        if let Some(done) = self.finish_block_drive(state, br)? {
+                            return Ok(done);
                         }
-                        *state = BrDecState::MetaHeader;
                         continue;
                     }
                     br.rewind_unused_bytes();
@@ -2497,12 +2477,9 @@ impl BrotliDecInner {
                 }
                 BrDecState::Uncompressed => {
                     if self.meta_rem == 0 {
-                        if self.is_last {
-                            bail_if!(br.bytes_unread() > 0, CE::InvalidData);
-                            *state = BrDecState::Done;
-                            return Ok(DriveStep::Done);
+                        if let Some(done) = self.finish_block_drive(state, br)? {
+                            return Ok(done);
                         }
-                        *state = BrDecState::MetaHeader;
                         continue;
                     }
                     let avail_out = output.len() - *out_pos;
@@ -2532,15 +2509,12 @@ impl BrotliDecInner {
                 },
                 BrDecState::CompressedCmd => {
                     if self.meta_rem == 0 {
-                        if self.is_last {
-                            if br.align_to_byte_zero().is_err() {
-                                return Err(CE::InvalidData);
-                            }
-                            bail_if!(br.bytes_unread() > 0, CE::InvalidData);
-                            *state = BrDecState::Done;
-                            return Ok(DriveStep::Done);
+                        if self.is_last && br.align_to_byte_zero().is_err() {
+                            return Err(CE::InvalidData);
                         }
-                        *state = BrDecState::MetaHeader;
+                        if let Some(done) = self.finish_block_drive(state, br)? {
+                            return Ok(done);
+                        }
                         continue;
                     }
                     let (next_state, need_more) = self.run_compressed_loop(br, output, out_pos)?;
@@ -2568,19 +2542,8 @@ impl BrotliDecInner {
                                 self.copy_dist = dist;
                                 *state = BrDecState::CompressedCopy;
                             } else {
-                                let clen = self.copy_len;
-                                bail_if!(!(DICT_MIN_LEN..=DICT_MAX_LEN).contains(&clen), CE::InvalidData);
-                                let word_id = dist - max_dist - 1;
-                                let nbits = DICT_SIZE_BITS[clen];
-                                let nwords = 1usize << nbits;
-                                let word_idx = word_id & (nwords - 1);
-                                let transform_id = word_id >> nbits;
-                                bail_if!(transform_id >= TRANSFORMS.len(), CE::InvalidData);
-                                let off = DICT_OFFSETS[clen] as usize + word_idx * clen;
-                                let word = &DICT_DATA[off..off + clen];
                                 let mut tmp = [0u8; 64];
-                                let tlen = apply_dict_transform(word, transform_id, &mut tmp)?;
-                                bail_if!(tlen > self.meta_rem, CE::InvalidData);
+                                let tlen = Self::resolve_dict_word(dist, max_dist, self.copy_len, self.meta_rem, &mut tmp)?;
                                 self.dict_buf = tmp;
                                 self.dict_pos = 0;
                                 self.dict_len = tlen;
@@ -3151,6 +3114,15 @@ struct BrCmd {
 }
 
 const _: () = assert!(core::mem::size_of::<BrCmd>() == 20);
+
+#[inline(always)]
+fn push_br_match_cmd(cmds: &mut Vec<BrCmd>, anchor: usize, pos: usize, copy_len: usize, dist: usize, last_dist: &mut [usize; 4]) {
+    let ins_len = pos - anchor;
+    let (ins_c, ins_ex, ins_nb) = find_insert_code(ins_len);
+    let (copy_c, copy_ex, copy_nb) = find_copy_code(copy_len);
+    let (iac, dcode, dist_ex, dist_nb) = encode_br_distance_with_ring(dist, ins_c, copy_c, last_dist);
+    cmds.push(BrCmd { lit_start: anchor as u32, ins_len: ins_len as u32, iac, ins_ex: ins_ex as u16, copy_ex: copy_ex as u16, dist_ex, dcode, ins_nb, copy_nb, dist_nb });
+}
 
 /// Single contiguous heap-allocated scratch buffer for Brotli Huffman tree building and context modeling.
 #[derive(Clone, Debug)]
@@ -3920,11 +3892,7 @@ impl BrotliEncInner {
             } else if best_len >= 4 {
                 misses = 0;
                 matched_bytes += best_len;
-                let ins_len = pos - anchor;
-                let (ins_c, ins_ex, ins_nb) = find_insert_code(ins_len);
-                let (copy_c, copy_ex, copy_nb) = find_copy_code(best_len);
-                let (iac, dcode, dist_ex, dist_nb) = encode_br_distance_with_ring(best_dist, ins_c, copy_c, &mut last_dist);
-                self.cmds.push(BrCmd { lit_start: anchor as u32, ins_len: ins_len as u32, iac, ins_ex: ins_ex as u16, copy_ex: copy_ex as u16, dist_ex, dcode, ins_nb, copy_nb, dist_nb });
+                push_br_match_cmd(&mut self.cmds, anchor, pos, best_len, best_dist, &mut last_dist);
 
                 self.hc.insert_intermediate(win, pos, best_len, win_base, use_prev);
                 pos += best_len;
@@ -4121,22 +4089,14 @@ impl BrotliEncoder {
                     inner.cmds.clear();
                     let cmds = &mut inner.cmds;
                     let (a, m) = inner.oneshot_htab.scan::<15, false>(input, 0, |anchor, pos, best_len, best_dist| {
-                        let ins_len = pos - anchor;
-                        let (ins_c, ins_ex, ins_nb) = find_insert_code(ins_len);
-                        let (copy_c, copy_ex, copy_nb) = find_copy_code(best_len);
-                        let (iac, dcode, dist_ex, dist_nb) = encode_br_distance_with_ring(best_dist, ins_c, copy_c, &mut last_dist);
-                        cmds.push(BrCmd { lit_start: anchor as u32, ins_len: ins_len as u32, iac, ins_ex: ins_ex as u16, copy_ex: copy_ex as u16, dist_ex, dcode, ins_nb, copy_nb, dist_nb });
+                        push_br_match_cmd(cmds, anchor, pos, best_len, best_dist, &mut last_dist);
                         0
                     });
                     (a, m, !cmds.is_empty(), cmds.len())
                 }
                 None => {
                     let (a, m) = super::oneshot_lz77_scan::<15, false>(input, 0, |anchor, pos, best_len, best_dist| {
-                        let ins_len = pos - anchor;
-                        let (ins_c, ins_ex, ins_nb) = find_insert_code(ins_len);
-                        let (copy_c, copy_ex, copy_nb) = find_copy_code(best_len);
-                        let (iac, dcode, dist_ex, dist_nb) = encode_br_distance_with_ring(best_dist, ins_c, copy_c, &mut last_dist);
-                        local_cmds.push(BrCmd { lit_start: anchor as u32, ins_len: ins_len as u32, iac, ins_ex: ins_ex as u16, copy_ex: copy_ex as u16, dist_ex, dcode, ins_nb, copy_nb, dist_nb });
+                        push_br_match_cmd(&mut local_cmds, anchor, pos, best_len, best_dist, &mut last_dist);
                         0
                     });
                     (a, m, !local_cmds.is_empty(), local_cmds.len())

@@ -163,16 +163,7 @@ impl fmt::Debug for QlogHook {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct HotStats {
-    pub(crate) frames_sent: u32,
-    pub(crate) frames_recv: u32,
-    pub(crate) headers_bytes_sent: u32,
-    pub(crate) headers_bytes_recv: u32,
-    pub(crate) data_bytes_sent: u32,
-    pub(crate) data_bytes_recv: u32,
-    pub(crate) streams_opened: u32,
-    pub(crate) streams_closed: u32,
-}
+pub(crate) struct HotStats(pub(crate) [u32; 8]);
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ColdStats {

@@ -5,21 +5,12 @@ use crate::quiche_loopback;
 use crate::wt;
 
 use common::{
-    bidi_stream, cli, cli_cfg, drv_tr, feed_bidi, feed_bidi_ok, feed_uni, feed_uni_ok, mk_data, mk_frame, mk_hdrs, mk_hdrs_raw, mk_req, mk_settings, mk_uni, req4, req5, setting, srv, srv_cfg, uni_bytes, MockErr,
-    MockTransport,
+    bidi_stream, cli, cli_cfg, drv_tr, feed_bidi, feed_bidi_ok, feed_uni, feed_uni_ok, flush_all, mk_data, mk_frame, mk_hdrs, mk_hdrs_raw, mk_req, mk_settings, mk_st, mk_uni, req4, req5, setting, srv, srv_cfg,
+    uni_bytes, MockErr, MockTransport,
 };
 use marbhttp_h3::*;
 use qpack_pair::{exchange_ctrl, hdrs_eq, QpackPair};
 use wt::{wt_cfg, wt_req_hdrs as wt_req, wt_settings, DriverPair};
-
-fn mk_st(s: &[u8]) -> Vec<u8> {
-    mk_hdrs(&[(b":status", s)])
-}
-fn flush_all(d: &mut H3TransportDriver, t: &mut MockTransport) {
-    while d.has_pending_writes() {
-        d.flush_pending(t).unwrap();
-    }
-}
 
 #[cfg(feature = "tokio-quiche")]
 struct LoopbackH3 {
@@ -2441,36 +2432,7 @@ fn p1_04844f0a_6b47c0c1_event_driven_stalled_streams_no_requeue_storm_or_leak() 
 
 #[test]
 fn p1_0f139efa_priority_propagates_to_quic_transport() {
-    struct PriorityRecordingTransport {
-        priorities: Vec<(u64, H3Priority)>,
-        bidi: Vec<(u64, Vec<u8>, bool)>,
-        uni: Vec<(u64, Vec<u8>, bool)>,
-    }
-    impl QuicTransport for PriorityRecordingTransport {
-        type Error = ();
-        fn send_uni_stream(&mut self, sid: u64, data: &[u8]) -> Result<usize, ()> {
-            self.uni.push((sid, data.to_vec(), false));
-            Ok(data.len())
-        }
-        fn send_uni_stream_fin(&mut self, sid: u64, data: &[u8], fin: bool) -> Result<usize, ()> {
-            self.uni.push((sid, data.to_vec(), fin));
-            Ok(data.len())
-        }
-        fn send_bidi_stream(&mut self, sid: u64, data: &[u8], fin: bool) -> Result<usize, ()> {
-            self.bidi.push((sid, data.to_vec(), fin));
-            Ok(data.len())
-        }
-        fn close_connection(&mut self, _: H3ErrorCode, _: &[u8]) -> Result<(), ()> {
-            Ok(())
-        }
-        fn set_stream_priority(&mut self, stream_id: u64, priority: H3Priority) -> Result<(), ()> {
-            self.priorities.push((stream_id, priority));
-            Ok(())
-        }
-    }
-
-    let mut srv = H3TransportDriver::new(H3Connection::new_established(H3Config::new()));
-    let mut tr = PriorityRecordingTransport { priorities: Vec::new(), bidi: Vec::new(), uni: Vec::new() };
+    let (mut srv, mut tr) = drv_tr(srv());
     let hi = H3Priority { urgency: 1, incremental: true };
     let lo = H3Priority { urgency: 6, incremental: false };
 

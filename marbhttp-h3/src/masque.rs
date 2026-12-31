@@ -1254,6 +1254,7 @@ const fn map_proxy_status_sfv_err(err: SfvError) -> H3Error {
 }
 
 /// RFC 9209 §2.3 standard `Proxy-Status` `error` parameter tokens and recommended HTTP status mappings.
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ProxyErrorType {
     /// RFC 9209 §2.3.1: `dns_timeout` (recommended HTTP `504`).
@@ -1320,43 +1321,45 @@ pub enum ProxyErrorType {
     ProxyLoopDetected,
 }
 
+const PROXY_ERROR_TABLE: [(&str, u16, ProxyErrorType); 31] = [
+    ("dns_timeout", 504, ProxyErrorType::DnsTimeout),
+    ("dns_error", 502, ProxyErrorType::DnsError),
+    ("destination_not_found", 500, ProxyErrorType::DestinationNotFound),
+    ("destination_unavailable", 503, ProxyErrorType::DestinationUnavailable),
+    ("destination_ip_prohibited", 403, ProxyErrorType::DestinationIpProhibited),
+    ("destination_ip_unroutable", 502, ProxyErrorType::DestinationIpUnroutable),
+    ("connection_refused", 502, ProxyErrorType::ConnectionRefused),
+    ("connection_terminated", 502, ProxyErrorType::ConnectionTerminated),
+    ("connection_timeout", 504, ProxyErrorType::ConnectionTimeout),
+    ("connection_read_timeout", 504, ProxyErrorType::ConnectionReadTimeout),
+    ("connection_write_timeout", 504, ProxyErrorType::ConnectionWriteTimeout),
+    ("connection_limit_reached", 503, ProxyErrorType::ConnectionLimitReached),
+    ("tls_protocol_error", 502, ProxyErrorType::TlsProtocolError),
+    ("tls_certificate_error", 502, ProxyErrorType::TlsCertificateError),
+    ("http_request_denied", 403, ProxyErrorType::HttpRequestDenied),
+    ("http_request_error", 400, ProxyErrorType::HttpRequestError),
+    ("http_response_incomplete", 502, ProxyErrorType::HttpResponseIncomplete),
+    ("http_response_header_section_size", 502, ProxyErrorType::HttpResponseHeaderSectionSize),
+    ("http_response_header_size", 502, ProxyErrorType::HttpResponseHeaderSize),
+    ("http_response_body_size", 502, ProxyErrorType::HttpResponseBodySize),
+    ("http_response_trailer_section_size", 502, ProxyErrorType::HttpResponseTrailerSectionSize),
+    ("http_response_trailer_size", 502, ProxyErrorType::HttpResponseTrailerSize),
+    ("http_response_transfer_coding", 502, ProxyErrorType::HttpResponseTransferCoding),
+    ("http_response_content_coding", 502, ProxyErrorType::HttpResponseContentCoding),
+    ("http_response_timeout", 504, ProxyErrorType::HttpResponseTimeout),
+    ("http_upgrade_failed", 502, ProxyErrorType::HttpUpgradeFailed),
+    ("http_protocol_error", 502, ProxyErrorType::HttpProtocolError),
+    ("proxy_internal_response", 500, ProxyErrorType::ProxyInternalResponse),
+    ("proxy_internal_error", 500, ProxyErrorType::ProxyInternalError),
+    ("proxy_configuration_error", 500, ProxyErrorType::ProxyConfigurationError),
+    ("proxy_loop_detected", 502, ProxyErrorType::ProxyLoopDetected),
+];
+
 impl ProxyErrorType {
     #[doc = "Returns the RFC 9209 §2.3 wire token string for this proxy error type in O(1)."]
     #[inline]
     pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::DnsTimeout => "dns_timeout",
-            Self::DnsError => "dns_error",
-            Self::DestinationNotFound => "destination_not_found",
-            Self::DestinationUnavailable => "destination_unavailable",
-            Self::DestinationIpProhibited => "destination_ip_prohibited",
-            Self::DestinationIpUnroutable => "destination_ip_unroutable",
-            Self::ConnectionRefused => "connection_refused",
-            Self::ConnectionTerminated => "connection_terminated",
-            Self::ConnectionTimeout => "connection_timeout",
-            Self::ConnectionReadTimeout => "connection_read_timeout",
-            Self::ConnectionWriteTimeout => "connection_write_timeout",
-            Self::ConnectionLimitReached => "connection_limit_reached",
-            Self::TlsProtocolError => "tls_protocol_error",
-            Self::TlsCertificateError => "tls_certificate_error",
-            Self::HttpRequestDenied => "http_request_denied",
-            Self::HttpRequestError => "http_request_error",
-            Self::HttpResponseIncomplete => "http_response_incomplete",
-            Self::HttpResponseHeaderSectionSize => "http_response_header_section_size",
-            Self::HttpResponseHeaderSize => "http_response_header_size",
-            Self::HttpResponseBodySize => "http_response_body_size",
-            Self::HttpResponseTrailerSectionSize => "http_response_trailer_section_size",
-            Self::HttpResponseTrailerSize => "http_response_trailer_size",
-            Self::HttpResponseTransferCoding => "http_response_transfer_coding",
-            Self::HttpResponseContentCoding => "http_response_content_coding",
-            Self::HttpResponseTimeout => "http_response_timeout",
-            Self::HttpUpgradeFailed => "http_upgrade_failed",
-            Self::HttpProtocolError => "http_protocol_error",
-            Self::ProxyInternalResponse => "proxy_internal_response",
-            Self::ProxyInternalError => "proxy_internal_error",
-            Self::ProxyConfigurationError => "proxy_configuration_error",
-            Self::ProxyLoopDetected => "proxy_loop_detected",
-        }
+        PROXY_ERROR_TABLE[self as usize].0
     }
 
     #[doc = "Returns the RFC 9209 §2.3 wire token bytes for this proxy error type in O(1)."]
@@ -1368,69 +1371,13 @@ impl ProxyErrorType {
     #[doc = "Parses an RFC 9209 §2.3 wire token into a [`ProxyErrorType`], returning `None` for unknown extension tokens."]
     #[inline]
     pub fn from_token(token: &[u8]) -> Option<Self> {
-        match token {
-            b"dns_timeout" => Some(Self::DnsTimeout),
-            b"dns_error" => Some(Self::DnsError),
-            b"destination_not_found" => Some(Self::DestinationNotFound),
-            b"destination_unavailable" => Some(Self::DestinationUnavailable),
-            b"destination_ip_prohibited" => Some(Self::DestinationIpProhibited),
-            b"destination_ip_unroutable" => Some(Self::DestinationIpUnroutable),
-            b"connection_refused" => Some(Self::ConnectionRefused),
-            b"connection_terminated" => Some(Self::ConnectionTerminated),
-            b"connection_timeout" => Some(Self::ConnectionTimeout),
-            b"connection_read_timeout" => Some(Self::ConnectionReadTimeout),
-            b"connection_write_timeout" => Some(Self::ConnectionWriteTimeout),
-            b"connection_limit_reached" => Some(Self::ConnectionLimitReached),
-            b"tls_protocol_error" => Some(Self::TlsProtocolError),
-            b"tls_certificate_error" => Some(Self::TlsCertificateError),
-            b"http_request_denied" => Some(Self::HttpRequestDenied),
-            b"http_request_error" => Some(Self::HttpRequestError),
-            b"http_response_incomplete" => Some(Self::HttpResponseIncomplete),
-            b"http_response_header_section_size" => Some(Self::HttpResponseHeaderSectionSize),
-            b"http_response_header_size" => Some(Self::HttpResponseHeaderSize),
-            b"http_response_body_size" => Some(Self::HttpResponseBodySize),
-            b"http_response_trailer_section_size" => Some(Self::HttpResponseTrailerSectionSize),
-            b"http_response_trailer_size" => Some(Self::HttpResponseTrailerSize),
-            b"http_response_transfer_coding" => Some(Self::HttpResponseTransferCoding),
-            b"http_response_content_coding" => Some(Self::HttpResponseContentCoding),
-            b"http_response_timeout" => Some(Self::HttpResponseTimeout),
-            b"http_upgrade_failed" => Some(Self::HttpUpgradeFailed),
-            b"http_protocol_error" => Some(Self::HttpProtocolError),
-            b"proxy_internal_response" => Some(Self::ProxyInternalResponse),
-            b"proxy_internal_error" => Some(Self::ProxyInternalError),
-            b"proxy_configuration_error" => Some(Self::ProxyConfigurationError),
-            b"proxy_loop_detected" => Some(Self::ProxyLoopDetected),
-            _ => None,
-        }
+        PROXY_ERROR_TABLE.iter().find(|&&(s, _, _)| s.as_bytes() == token).map(|&(_, _, v)| v)
     }
 
     #[doc = "Returns the RFC 9209 §2.3 recommended HTTP status code (`400`, `403`, `500`, `502`, `503`, or `504`) in O(1)."]
     #[inline]
     pub const fn recommended_status_code(self) -> u16 {
-        match self {
-            Self::HttpRequestError => 400,
-            Self::DestinationIpProhibited | Self::HttpRequestDenied => 403,
-            Self::DestinationNotFound | Self::ProxyInternalResponse | Self::ProxyInternalError | Self::ProxyConfigurationError => 500,
-            Self::DestinationUnavailable | Self::ConnectionLimitReached => 503,
-            Self::DnsTimeout | Self::ConnectionTimeout | Self::ConnectionReadTimeout | Self::ConnectionWriteTimeout | Self::HttpResponseTimeout => 504,
-            Self::DnsError
-            | Self::DestinationIpUnroutable
-            | Self::ConnectionRefused
-            | Self::ConnectionTerminated
-            | Self::TlsProtocolError
-            | Self::TlsCertificateError
-            | Self::HttpResponseIncomplete
-            | Self::HttpResponseHeaderSectionSize
-            | Self::HttpResponseHeaderSize
-            | Self::HttpResponseBodySize
-            | Self::HttpResponseTrailerSectionSize
-            | Self::HttpResponseTrailerSize
-            | Self::HttpResponseTransferCoding
-            | Self::HttpResponseContentCoding
-            | Self::HttpUpgradeFailed
-            | Self::HttpProtocolError
-            | Self::ProxyLoopDetected => 502,
-        }
+        PROXY_ERROR_TABLE[self as usize].1
     }
 
     #[doc = "Returns the RFC 9209 §2.3 recommended HTTP status code as an ASCII byte slice (e.g. `b\"502\"`) in O(1)."]

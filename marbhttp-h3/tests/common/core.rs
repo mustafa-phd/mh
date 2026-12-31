@@ -32,6 +32,14 @@ pub fn req4<'a>(m: &'a [u8], a: &'a [u8], p: &'a [u8]) -> [(&'a [u8], &'a [u8]);
 pub fn mk_req(m: &[u8], a: &[u8], p: &[u8]) -> Vec<u8> {
     mk_hdrs(&req4(m, a, p))
 }
+pub fn mk_st(s: &[u8]) -> Vec<u8> {
+    mk_hdrs(&[(b":status", s)])
+}
+pub fn flush_all(d: &mut H3TransportDriver, t: &mut MockTransport) {
+    while d.has_pending_writes() {
+        d.flush_pending(t).unwrap();
+    }
+}
 pub fn srv() -> H3Connection {
     H3Connection::new_established(H3Config::new())
 }

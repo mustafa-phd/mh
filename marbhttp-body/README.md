@@ -192,6 +192,10 @@ yields).
   - `std`-gated `CodecReader` (`std::io::Read`, with `encode` /
     `encode_with_level`) and `CodecWriter` (`std::io::Write`, with
     `from_encoding` / `from_encoding_with_level`).
+- **Streaming content transcoding (`transcode` module, `alloc`/`std`)**:
+  - `AcceptEncoding`, `TranscodePolicy`, `ContentTranscoder`, and `TranscodeBody`
+    for RFC 9110 / RFC 9842 negotiated streaming transcoding across identity,
+    gzip, deflate, brotli, and zstd encodings.
 - **Streaming `form` (`application/x-www-form-urlencoded`) codec** (`form` module, re-exported at crate root):
   - Zero-allocation `no_std` WHATWG URL §5 pull decoder (`FormDecoder`, `FormConfig`,
     `FormStep`, `FormError`, `FormStreamDecoder`), slice iterator (`FormIter`), stateless decoders
@@ -235,10 +239,14 @@ untrusted bodies.
 
 ## Tests
 
-Integration suites live in `tests/body_trait.rs`, `tests/chunked.rs`,
-`tests/competitor_parity.rs`, `tests/gzip_zstd_brotli.rs`, `tests/multipart.rs`,
-`tests/sse_form.rs`, `tests/streaming_codecs.rs`, and `tests/zstd_conformance.rs`,
-covering: `Body` trait
+Integration suites are consolidated via `tests/integration.rs` across
+`tests/cases/api_coverage.rs`, `tests/cases/body_trait.rs`,
+`tests/cases/brotli_conformance.rs`, `tests/cases/chunked.rs`,
+`tests/cases/codec_parity_transcode.rs`, `tests/cases/competitor_parity.rs`,
+`tests/cases/digest.rs`, `tests/cases/gzip_zstd_brotli.rs`,
+`tests/cases/multipart.rs`, `tests/cases/sse_form.rs`,
+`tests/cases/streaming_codecs.rs`, `tests/cases/zstd_conformance.rs`, and
+`tests/cases/zstd_dict.rs`, covering: `Body` trait
 combinators (`Empty`, `Full`, `Limited`, `MapFrame`, `MapErr`, `Either`,
 `BoxBody`, `Collect`, `BodyWriter::write_body`), CL exact/short/over-limit,
 CL pull slices, chunked simple/extensions/trailers, in-place chunked decoding,

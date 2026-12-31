@@ -623,7 +623,7 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
                 Self::check_field_budget_raw(c, dline, 2, base_wire, &mut fields, &mut ev_bytes, &mut wire)?;
             }
             let total = base_len.checked_add(dline + 2).ok_or(SE::SinkOverflow)?;
-            if out.is_unbounded() {
+            let write_single = |out: &mut S| -> Result<(), SE> {
                 out.reserve(total);
                 Self::write_event_headers(ev, rn, out)?;
                 if ev.data.is_empty() {
@@ -633,6 +633,10 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
                     out.try_extend_from_slice(ev.data)?;
                     out.try_extend_from_slice(b"\n\n")?;
                 }
+                Ok(())
+            };
+            if out.is_unbounded() {
+                write_single(out)?;
                 return Ok(self.record(total));
             }
             if !out.claim_is_zero_fill()
@@ -681,18 +685,7 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
                 dst[p] = b'\n';
                 return Ok(self.record(total));
             }
-            let n = write_atomic(out, |out| -> Result<(), SE> {
-                out.reserve(total);
-                Self::write_event_headers(ev, rn, out)?;
-                if ev.data.is_empty() {
-                    out.try_extend_from_slice(b"data:\n\n")?;
-                } else {
-                    out.try_extend_from_slice(b"data: ")?;
-                    out.try_extend_from_slice(ev.data)?;
-                    out.try_extend_from_slice(b"\n\n")?;
-                }
-                Ok(())
-            })?;
+            let n = write_atomic(out, write_single)?;
             return Ok(self.record(n));
         }
         let n = write_atomic(out, |out| -> Result<(), SE> {

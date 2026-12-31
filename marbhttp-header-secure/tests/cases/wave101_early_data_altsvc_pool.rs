@@ -1,3 +1,4 @@
+use crate::common::CountingSink;
 use marbhttp_header_secure::{
     binary_http::{write_http1_request, write_http1_response},
     decode_combined,
@@ -260,37 +261,6 @@ fn connection_pool_lifo_fifo_limits_ttl_and_graceful_drain() {
 
 #[cfg(feature = "alloc")]
 extern crate alloc;
-
-struct CountingSink<'a> {
-    inner: SliceSink<'a>,
-    writes: usize,
-}
-
-impl<'a> CountingSink<'a> {
-    fn new(buf: &'a mut [u8]) -> Self {
-        Self { inner: SliceSink::new(buf), writes: 0 }
-    }
-}
-
-impl ByteSink for CountingSink<'_> {
-    fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> {
-        self.writes += 1;
-        self.inner.try_push(byte)
-    }
-
-    fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> {
-        self.writes += 1;
-        self.inner.try_extend_from_slice(bytes)
-    }
-
-    fn len(&self) -> usize {
-        self.inner.len()
-    }
-
-    fn truncate(&mut self, len: usize) {
-        self.inner.truncate(len);
-    }
-}
 
 #[test]
 fn binary_http_h1_stage_batches_cookies_and_headers_into_single_sink_write() {
