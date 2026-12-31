@@ -553,7 +553,7 @@ pub fn decode_basic_into<'a>(encoded: &[u8], out: &'a mut [u8]) -> Result<BasicC
         None
     };
     if let Some(e) = err {
-        out[..out_len].fill(0);
+        zeroize_bytes(&mut out[..out_len]);
         return Err(e);
     }
     Ok(BasicCredentials { user_id: &out[..colon_idx], password: &out[colon_idx + 1..out_len] })
@@ -684,34 +684,47 @@ impl core::iter::FusedIterator for ChallengeIter<'_> {}
 pub const fn parse_challenges(input: &[u8]) -> ChallengeIter<'_> {
     ChallengeIter { rest: input, started: false, done: false }
 }
+#[inline(always)]
+fn zeroize_bytes(buf: &mut [u8]) {
+    buf.fill(0);
+    core::hint::black_box(buf);
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+struct ZeroizeBuf<const N: usize>([u8; N]);
+impl<const N: usize> Drop for ZeroizeBuf<N> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
 #[inline(never)]
 fn encode_basic_into(user_id: &[u8], password: &[u8], dst: &mut [u8]) {
     let total = user_id.len() + 1 + password.len();
     if total <= 60 {
-        let mut raw = [0u8; 60];
-        raw[..user_id.len()].copy_from_slice(user_id);
-        raw[user_id.len()] = b':';
-        raw[user_id.len() + 1..total].copy_from_slice(password);
-        base64::encode_standard(&raw[..total], dst);
-        raw[..total].fill(0);
+        let mut raw = ZeroizeBuf([0u8; 60]);
+        raw.0[..user_id.len()].copy_from_slice(user_id);
+        raw.0[user_id.len()] = b':';
+        raw.0[user_id.len() + 1..total].copy_from_slice(password);
+        base64::encode_standard(&raw.0[..total], dst);
         return;
     }
-    let ((u_rem, mut wi), mut bridge) = (base64::encode_slice(user_id, dst), [0u8; 3]);
+    let ((u_rem, mut wi), mut bridge) = (base64::encode_slice(user_id, dst), ZeroizeBuf([0u8; 3]));
     let mut blen = u_rem.len();
-    bridge[..blen].copy_from_slice(u_rem);
-    bridge[blen] = b':';
+    bridge.0[..blen].copy_from_slice(u_rem);
+    bridge.0[blen] = b':';
     blen += 1;
     let take = (3 - blen).min(password.len());
-    bridge[blen..blen + take].copy_from_slice(&password[..take]);
+    bridge.0[blen..blen + take].copy_from_slice(&password[..take]);
     blen += take;
     if blen == 3
         && let Some(out4) = dst[wi..].first_chunk_mut::<4>()
     {
-        base64::encode_3(&bridge, out4);
+        base64::encode_3(&bridge.0, out4);
+        drop(bridge);
         wi += 4;
         base64::encode_standard(&password[take..], &mut dst[wi..]);
     } else {
-        base64::encode_tail(&bridge[..blen], &mut dst[wi..]);
+        base64::encode_tail(&bridge.0[..blen], &mut dst[wi..]);
     }
 }
 #[cold]
@@ -722,29 +735,28 @@ fn encode_basic_sink(user_id: &[u8], password: &[u8], out: &mut dyn ByteSink) ->
     write_atomic(out, |s| {
         s.try_extend_from_slice(b"Basic ")?;
         if enc_len <= 128 {
-            let mut tmp = [0u8; 128];
-            encode_basic_into(user_id, password, &mut tmp[..enc_len]);
-            return Ok(s.try_extend_from_slice(&tmp[..enc_len])?);
+            let mut tmp = ZeroizeBuf([0u8; 128]);
+            encode_basic_into(user_id, password, &mut tmp.0[..enc_len]);
+            return Ok(s.try_extend_from_slice(&tmp.0[..enc_len])?);
         }
-        let (mut in_buf, mut out_buf, mut fill) = ([0u8; 48], [0u8; 64], 0usize);
+        let (mut in_buf, mut out_buf, mut fill) = (ZeroizeBuf([0u8; 48]), ZeroizeBuf([0u8; 64]), 0usize);
         for mut src in [user_id, b":".as_slice(), password] {
             while !src.is_empty() {
                 let n = (48 - fill).min(src.len());
-                in_buf[fill..fill + n].copy_from_slice(&src[..n]);
+                in_buf.0[fill..fill + n].copy_from_slice(&src[..n]);
                 fill += n;
                 src = &src[n..];
                 if fill == 48 {
-                    base64::encode_slice(&in_buf, &mut out_buf);
-                    s.try_extend_from_slice(&out_buf)?;
+                    base64::encode_slice(&in_buf.0, &mut out_buf.0);
+                    s.try_extend_from_slice(&out_buf.0)?;
                     fill = 0;
                 }
             }
         }
         if fill > 0 {
-            let n = base64::encode_standard(&in_buf[..fill], &mut out_buf);
-            s.try_extend_from_slice(&out_buf[..n])?;
+            let n = base64::encode_standard(&in_buf.0[..fill], &mut out_buf.0);
+            s.try_extend_from_slice(&out_buf.0[..n])?;
         }
-        in_buf.fill(0);
         Ok(())
     })
 }
