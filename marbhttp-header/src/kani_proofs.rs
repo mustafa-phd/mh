@@ -8,9 +8,13 @@
 //! - Native AVX2 CTL-first header loop main-window and tail-window pointer/shift bounds
 //! - Native AVX2 header tail name scanner 16-byte window bounds
 //! - Native AVX2 short/medium request fast-path shift and load bounds
+//! - Native AVX2 blank-line search 32-byte alignment advance bounds
 
 #[cfg(target_arch = "x86_64")]
-use super::{avx2_ctl_tail_plan, hdr_tail_window, merge_range_pair, range_dec_shift32, range_dec_shift64, range_ows_span_clean, range_pair_shift, range_tail_shift, shift_range_tail, Avx2CtlTailPlan, MAX_TOTAL};
+use super::{
+    avx2_align32_advance, avx2_ctl_tail_plan, hdr_tail_window, merge_range_pair, range_dec_shift32, range_dec_shift64, range_ows_span_clean, range_pair_shift, range_tail_shift, shift_range_tail, Avx2CtlTailPlan,
+    MAX_TOTAL,
+};
 
 /// Proves that `range_tail_shift` and `shift_range_tail` keep shift counts strictly `< 32`
 /// and tail window loads strictly within `[0..len)` for both 16-byte (SSE2) and 32-byte (AVX2) windows.
@@ -246,6 +250,9 @@ fn kani_avx2_native_short_and_med_bounds() {
     kani::assume(hs < total);
     let rem = total - hs;
 
+    // 16-byte `GET / HTTP/1.x\r\n` fast-path loads at offsets 0 and 8 stay strictly within `0..total`.
+    assert!(total >= 16);
+
     if (11..=32).contains(&rem) {
         assert!(32 - rem < 32);
         assert!(rem - 4 < 32);
@@ -257,7 +264,10 @@ fn kani_avx2_native_short_and_med_bounds() {
         assert!(hs + 32 <= total);
         let b0: usize = kani::any();
         kani::assume(b0 >= 7 && b0 + 18 <= rem);
-        let ls1 = hs + b0 + 2;
+        let eol0 = hs + b0;
+        // 4-byte `e0w` read at `eol0 - 1` covers `[eol0 - 1..eol0 + 3)`.
+        assert!(eol0 >= hs + 7 && eol0 + 3 <= total);
+        let ls1 = eol0 + 2;
         assert!(ls1 + 16 <= total);
     } else if (68..=96).contains(&rem) {
         let tail_rem = rem - 64;
@@ -272,4 +282,22 @@ fn kani_avx2_native_short_and_med_bounds() {
         let ls2 = hs + b1 + 2;
         assert!(ls1 + 16 < ls2 + 16 && ls2 + 16 <= total);
     }
+}
+
+/// Proves that `avx2_align32_advance` advances `bp` by `1..=32` bytes to a 32-byte aligned
+/// address while preserving the 256-byte unrolled loop window bounds under `bp + 2560 <= total`.
+#[cfg(target_arch = "x86_64")]
+#[kani::proof]
+fn kani_avx2_blank_search_align32_bounds() {
+    let addr: usize = kani::any();
+    let total: usize = kani::any();
+    let bp: usize = kani::any();
+    kani::assume((2560..=MAX_TOTAL).contains(&total));
+    kani::assume(bp <= total - 2560);
+
+    let step = avx2_align32_advance(addr, bp);
+    assert!((1..=32).contains(&step));
+    let next_bp = bp + step;
+    assert_eq!(addr.wrapping_add(next_bp) & 31, 0);
+    assert!(next_bp + 256 <= total);
 }

@@ -538,16 +538,26 @@ macro_rules! def_strict_msg {
                 #[inline] fn parse_uninit_cfg(&mut self, buf: &'b [u8], cfg: &span::SpanConfig, h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> { let mut ib = simd::InitBuf::new(h); match self.parse_core::<false>(buf, cfg, &mut ib)? {
                         Status::Complete((pos, _)) => { self.headers = ib.into_init_mut(); Ok(Status::Complete(pos)) } Status::Partial => Ok(Status::Partial), } }
                 #[doc = "Parses an HTTP/1.x message from `buf` using default strict rules."] #[inline] pub fn parse(&mut self, $nb: &'b [u8]) -> Result<usize> {
-                    let $no = core::mem::take(&mut self.headers);
+                    let orig = core::mem::take(&mut self.headers);
                     let $ns = self;
+                    let $no = simd::slice_as_uninit_mut(orig);
                     if let Some((pos, c)) = $native {
-                        $ns.headers = &mut $no[..c];
+                        $ns.headers = &mut orig[..c];
                         return Ok(Status::Complete(pos));
                     }
-                    $ns.headers = $no;
+                    $ns.headers = orig;
                     $ns.parse_cfg($nb, &span::SpanConfig::new())
                 }
-                #[doc = "Parses an HTTP/1.x message into uninitialized header storage using default strict rules."] #[inline] pub fn parse_with_uninit_headers(&mut self, buf: &'b [u8], h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> { self.parse_uninit_cfg(buf, &span::SpanConfig::new(), h) }
+                #[doc = "Parses an HTTP/1.x message into uninitialized header storage using default strict rules."] #[inline] pub fn parse_with_uninit_headers(&mut self, $nb: &'b [u8], $no: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> {
+                    let $ns = self;
+                    if let Some((pos, c)) = $native {
+                        let mut ib = simd::InitBuf::new($no);
+                        ib.set_init(c);
+                        $ns.headers = ib.into_init_mut();
+                        return Ok(Status::Complete(pos));
+                    }
+                    $ns.parse_uninit_cfg($nb, &span::SpanConfig::new(), $no)
+                }
             } }; }
 #[inline(always)]
 fn dispatch_req_compat<'b, const RESTORE_ON_ERR: bool>(b: &'b [u8], h: &mut span::RequestHead, o: &mut simd::InitBuf<'_, Header<'b>>) -> result::Result<(usize, (&'b str, &'b str)), span::Error> {
@@ -559,7 +569,7 @@ fn dispatch_resp_compat<'b, const RESTORE_ON_ERR: bool>(b: &'b [u8], h: &mut spa
 }
 def_strict_msg!( "Parsed HTTP/1.x request referencing slices of the input buffer.", Request, span::RequestHead, dispatch_req_compat, false,
     ("Parsed HTTP request method (e.g. `\"GET\"`).", method: &'buf str, "Parsed HTTP request target/path.", path: &'buf str, "HTTP/1.x minor version (`0` or `1`).", version: u8),
-    |r, b, o| simd::try_parse_request_compat_native(b, simd::slice_as_uninit_mut(o)).map(|(m, p, v, pos, c)| { (r.method, r.path, r.version) = (Some(m), Some(p), Some(v)); (pos, c) }),
+    |r, b, o| simd::try_parse_request_compat_native(b, o).map(|(m, p, v, pos, c)| { (r.method, r.path, r.version) = (Some(m), Some(p), Some(v)); (pos, c) }),
     |r, _b, _c, h, mp| {
         let (method, path) = mp;
         (r.method, r.path, r.version) = (Some(method), Some(path), Some(h.version)); },
@@ -567,7 +577,7 @@ def_strict_msg!( "Parsed HTTP/1.x request referencing slices of the input buffer
 );
 def_strict_msg!( "Parsed HTTP/1.x response referencing slices of the input buffer.", Response, span::ResponseHead, dispatch_resp_compat, true,
         ("HTTP/1.x minor version (`0` or `1`).", version: u8, "Three-digit HTTP status code (e.g. `200`).", code: u16, "ASCII reason phrase (empty if non-ASCII).", reason: &'buf str),
-        |r, b, o| simd::try_parse_response_compat_native(b, simd::slice_as_uninit_mut(o)).map(|(v, code, rs, pos, c)| { (r.version, r.code, r.reason) = (Some(v), Some(code), Some(rs)); (pos, c) }),
+        |r, b, o| simd::try_parse_response_compat_native(b, o).map(|(v, code, rs, pos, c)| { (r.version, r.code, r.reason) = (Some(v), Some(code), Some(rs)); (pos, c) }),
         |r, _b, c, h, reason_in| { let mut reason = reason_in;
             if c.allow_multiple_spaces_in_response_status_delimiters { while let Some(rest) = reason.strip_prefix(' ') { reason = rest; } }
             (r.version, r.code, r.reason) = (Some(h.version), Some(h.code), Some(reason)); },
