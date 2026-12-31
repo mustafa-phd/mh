@@ -740,6 +740,16 @@ pub(crate) fn parse_abs_port_inline(ps: &[u8], i: usize) -> Option<(Option<u16>,
     if i >= len || ps[i] == b'/' || ps[i] == b'?' {
         return Some((None, i));
     }
+    if i + 4 < len {
+        let term = ps[i + 4];
+        if term == b'/' || term == b'?' {
+            let w = u32::from_le_bytes([ps[i], ps[i + 1], ps[i + 2], ps[i + 3]]);
+            let sub = w.wrapping_sub(0x3030_3030);
+            if ((sub | w.wrapping_add(0x4646_4646)) & 0x8080_8080) == 0 {
+                return Some((Some(crate::range::swar_dec4_le(sub) as u16), i + 4));
+            }
+        }
+    }
     let d0 = ps[i].wrapping_sub(b'0');
     if d0 > 9 {
         return None;
