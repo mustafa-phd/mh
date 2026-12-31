@@ -3211,7 +3211,7 @@ impl ZstdEncInner {
         }
     }
 
-    fn try_compress_block(&mut self, level: super::CompressionLevel) -> bool {
+    fn try_compress_block(&mut self, level: super::CompressionLevel, last: bool) -> bool {
         let max_chain = level.max_chain();
         let start = self.block_start;
         let end = self.window.len();
@@ -3311,12 +3311,23 @@ impl ZstdEncInner {
             self.literals.extend_from_slice(&win[anchor..end]);
         }
 
-        Self::emit_compressed_block(&self.literals, &self.seqs, level, &mut self.huff_tmp, &mut self.comp_tmp);
+        let hdr_pos = self.out_buf.len();
+        self.out_buf.reserve(3 + self.literals.len() + self.seqs.len() * 4 + 16);
+        self.out_buf.extend_from_slice(&[0u8; 3]);
+        if !level.zstd_use_adaptive_fse() && self.literals.len() < level.zstd_huff_min_literals() {
+            Self::emit_compressed_block_fast(&self.literals, &self.seqs, &mut self.out_buf);
+        } else {
+            Self::emit_compressed_block(&self.literals, &self.seqs, level, &mut self.huff_tmp, &mut self.out_buf);
+        }
 
-        if self.comp_tmp.len() >= raw_len {
+        let comp_len = self.out_buf.len() - (hdr_pos + 3);
+        if comp_len >= raw_len {
+            self.out_buf.truncate(hdr_pos);
             self.rep_offsets = saved_rep;
             return false;
         }
+        let bh = u32::from(last) | (2u32 << 1) | ((comp_len as u32) << 3);
+        self.out_buf[hdr_pos..hdr_pos + 3].copy_from_slice(&bh.to_le_bytes()[..3]);
         self.rep_offsets = rep;
         true
     }
@@ -3427,18 +3438,34 @@ impl ZstdEncInner {
     #[cold]
     #[inline(never)]
     fn emit_sequences_adaptive<W: super::BitOut>(seqs: &[ZstdSeq], huff_tmp: &mut Vec<u8>, out: &mut W) {
+        #[derive(Clone, Copy)]
+        struct EncSeq {
+            ll_c: u8,
+            ml_c: u8,
+            of_c: u8,
+            ll_nb: u8,
+            ml_nb: u8,
+            of_nb: u8,
+            ll_ex: u16,
+            ml_ex: u16,
+            of_ex: u32,
+        }
         let n_seq = seqs.len();
-        // High/Best path: select Predefined, RLE, or adaptive FSE tables per stream.
+        // High/Best path: encode sequences once while collecting frequencies, then select Predefined, RLE, or adaptive FSE tables.
         let mut ll_freqs = [0u32; 36];
         let mut ml_freqs = [0u32; 53];
         let mut of_freqs = [0u32; 29];
+        let mut enc_seqs = Vec::with_capacity(n_seq);
         for seq in seqs {
-            ll_freqs[usize::from(encode_ll(seq.ll as usize).0)] += 1;
-            ml_freqs[usize::from(encode_ml(seq.ml as usize).0)] += 1;
-            let of_c = usize::from(encode_of(seq.offset_val).0);
-            if of_c < 29 {
-                of_freqs[of_c] += 1;
+            let (ll_c, ll_ex, ll_nb) = encode_ll(seq.ll as usize);
+            let (ml_c, ml_ex, ml_nb) = encode_ml(seq.ml as usize);
+            let (of_c, of_ex, of_nb) = encode_of(seq.offset_val);
+            ll_freqs[usize::from(ll_c)] += 1;
+            ml_freqs[usize::from(ml_c)] += 1;
+            if usize::from(of_c) < 29 {
+                of_freqs[usize::from(of_c)] += 1;
             }
+            enc_seqs.push(EncSeq { ll_c, ml_c, of_c, ll_nb, ml_nb, of_nb, ll_ex: ll_ex as u16, ml_ex: ml_ex as u16, of_ex });
         }
         huff_tmp.clear();
         let ll_mode = select_seq_fse_mode(&ll_freqs, n_seq, &PREDEF_LL_ENC, 6, true, huff_tmp);
@@ -3449,33 +3476,27 @@ impl ZstdEncInner {
         out.push_slice(huff_tmp);
 
         let mut bw = LsbBitWriter::new(out);
-        let last = seqs[n_seq - 1];
-        let (ll_c, ll_ex, ll_nb) = encode_ll(last.ll as usize);
-        let (ml_c, ml_ex, ml_nb) = encode_ml(last.ml as usize);
-        let (of_c, of_ex, of_nb) = encode_of(last.offset_val);
-        let (mut ll_st, ll_log) = ll_mode.init_state(ll_c);
-        let (mut ml_st, ml_log) = ml_mode.init_state(ml_c);
-        let (mut of_st, of_log) = of_mode.init_state(of_c);
-        bw.put_bits_fast(ll_ex, ll_nb);
-        bw.put_bits_fast(ml_ex, ml_nb);
-        bw.put_bits_fast(of_ex, of_nb);
+        let last = enc_seqs[n_seq - 1];
+        let (mut ll_st, ll_log) = ll_mode.init_state(last.ll_c);
+        let (mut ml_st, ml_log) = ml_mode.init_state(last.ml_c);
+        let (mut of_st, of_log) = of_mode.init_state(last.of_c);
+        bw.put_bits_fast(u32::from(last.ll_ex), last.ll_nb);
+        bw.put_bits_fast(u32::from(last.ml_ex), last.ml_nb);
+        bw.put_bits_fast(last.of_ex, last.of_nb);
 
         let mut idx = n_seq - 1;
         while idx > 0 {
             idx -= 1;
-            let seq = seqs[idx];
-            let (ll_c, ll_ex, ll_nb) = encode_ll(seq.ll as usize);
-            let (ml_c, ml_ex, ml_nb) = encode_ml(seq.ml as usize);
-            let (of_c, of_ex, of_nb) = encode_of(seq.offset_val);
-            let (next_ll, ll_bits, ll_b) = ll_mode.prev_state(ll_c, ll_st);
-            let (next_ml, ml_bits, ml_b) = ml_mode.prev_state(ml_c, ml_st);
-            let (next_of, of_bits, of_b) = of_mode.prev_state(of_c, of_st);
+            let seq = enc_seqs[idx];
+            let (next_ll, ll_bits, ll_b) = ll_mode.prev_state(seq.ll_c, ll_st);
+            let (next_ml, ml_bits, ml_b) = ml_mode.prev_state(seq.ml_c, ml_st);
+            let (next_of, of_bits, of_b) = of_mode.prev_state(seq.of_c, of_st);
             (ll_st, ml_st, of_st) = (next_ll, next_ml, next_of);
             let fse_bits = of_bits | (ml_bits << of_b) | (ll_bits << (of_b + ml_b));
             bw.put_bits_fast(fse_bits, of_b + ml_b + ll_b);
-            bw.put_bits_fast(ll_ex, ll_nb);
-            bw.put_bits_fast(ml_ex, ml_nb);
-            bw.put_bits_fast(of_ex, of_nb);
+            bw.put_bits_fast(u32::from(seq.ll_ex), seq.ll_nb);
+            bw.put_bits_fast(u32::from(seq.ml_ex), seq.ml_nb);
+            bw.put_bits_fast(seq.of_ex, seq.of_nb);
         }
         bw.put_bits_fast(ml_st as u32, ml_log);
         bw.put_bits_fast(of_st as u32, of_log);
@@ -3496,9 +3517,8 @@ impl ZstdEncInner {
         {
             Self::push_block_header(&mut self.out_buf, last, 1, raw_len);
             self.out_buf.push(b);
-        } else if max_chain > 0 && self.try_compress_block(level) {
-            Self::push_block_header(&mut self.out_buf, last, 2, self.comp_tmp.len());
-            self.out_buf.extend_from_slice(&self.comp_tmp);
+        } else if max_chain > 0 && self.try_compress_block(level, last) {
+            // Compressed block and its 3-byte header were written directly into `self.out_buf`.
         } else {
             Self::push_block_header(&mut self.out_buf, last, 0, raw_len);
             self.out_buf.extend_from_slice(&self.window[self.block_start..]);
@@ -3875,10 +3895,27 @@ impl ZstdEncoder {
                             sink.pos = hdr_pos + 3 + comp_len;
                             wrote_comp = true;
                         }
+                    } else if !sink.overflow.is_empty() {
+                        let hdr_pos = sink.overflow.len();
+                        sink.overflow.reserve(3 + literals.len() + seqs.len() * 4 + 16);
+                        sink.overflow.extend_from_slice(&[0u8; 3]);
+                        if !level.zstd_use_adaptive_fse() && literals.len() < level.zstd_huff_min_literals() {
+                            ZstdEncInner::emit_compressed_block_fast(literals, seqs, sink.overflow);
+                        } else {
+                            ZstdEncInner::emit_compressed_block(literals, seqs, level, &mut inner.huff_tmp, sink.overflow);
+                        }
+                        let comp_len = sink.overflow.len() - (hdr_pos + 3);
+                        if comp_len < block.len() {
+                            let bh = last_bit | (2u32 << 1) | ((comp_len as u32) << 3);
+                            sink.overflow[hdr_pos..hdr_pos + 3].copy_from_slice(&bh.to_le_bytes()[..3]);
+                            wrote_comp = true;
+                        } else {
+                            sink.overflow.truncate(hdr_pos);
+                        }
                     } else {
                         inner.comp_tmp.clear();
                         inner.comp_tmp.reserve(literals.len() + seqs.len() * 4 + 16);
-                        if literals.len() < level.zstd_huff_min_literals() {
+                        if !level.zstd_use_adaptive_fse() && literals.len() < level.zstd_huff_min_literals() {
                             ZstdEncInner::emit_compressed_block_fast(literals, seqs, &mut inner.comp_tmp);
                         } else {
                             ZstdEncInner::emit_compressed_block(literals, seqs, level, &mut inner.huff_tmp, &mut inner.comp_tmp);

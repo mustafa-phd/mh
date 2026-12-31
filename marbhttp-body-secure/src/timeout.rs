@@ -524,6 +524,11 @@ impl<R: std::io::Read, C: BodyClock> std::io::Read for TimeoutReader<R, C> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.guard.run_guarded(&self.clock, || self.inner.read(buf), |&n| n, timeout_to_io)
     }
+
+    #[inline]
+    fn read_vectored(&mut self, bufs: &mut [std::io::IoSliceMut<'_>]) -> std::io::Result<usize> {
+        self.guard.run_guarded(&self.clock, || self.inner.read_vectored(bufs), |&n| n, timeout_to_io)
+    }
 }
 
 /// Combined [`SecureBodyConfig`] and [`BodyTimeoutConfig`] pairing structural body limits with slow-body timeout enforcement.

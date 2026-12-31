@@ -4182,7 +4182,7 @@ mod inflate {
             let res = self.next_frame_into_slice_fallible(&mut scratch[..out_cap]);
             match res {
                 Ok(Some(BodyFrame::Data(produced))) => {
-                    if self.codec_done {
+                    if self.codec_done || produced >= out_cap / 2 {
                         scratch.truncate(produced);
                         Ok(Some(BodyFrame::Data(scratch)))
                     } else {

@@ -1566,6 +1566,33 @@ impl BrotliDecInner {
 
     fn parse_compressed_header(&mut self, br: &mut BitReader<'_>) -> Result<(), BrReadErr> {
         let start_pos = br.byte_pos;
+        if matches!(self.hdr_parser.phase, CompressedHeaderPhase::BlkL(BlockTrackHeaderParser::NBlTypes)) {
+            br.refill();
+            if br.nbits >= 13 {
+                let bits = br.bits;
+                if (bits & 0x1807) == 0 {
+                    br.bits >>= 13;
+                    br.nbits -= 13;
+                    (self.blk_l.num_types, self.blk_l.cur_type, self.blk_l.prev_type, self.blk_l.rem_len) = (1, 0, 1, 1 << 24);
+                    (self.blk_i.num_types, self.blk_i.cur_type, self.blk_i.prev_type, self.blk_i.rem_len) = (1, 0, 1, 1 << 24);
+                    (self.blk_d.num_types, self.blk_d.cur_type, self.blk_d.prev_type, self.blk_d.rem_len) = (1, 0, 1, 1 << 24);
+                    let npostfix = ((bits >> 3) & 0x3) as u8;
+                    self.npostfix = npostfix;
+                    self.ndirect = (((bits >> 5) & 0xF) as usize) << npostfix;
+                    self.ctx_modes.clear();
+                    self.ctx_modes.push(((bits >> 9) & 0x3) as u8);
+                    self.cmap_l.clear();
+                    self.cmap_l.resize(64, 0);
+                    self.cmap_d.clear();
+                    self.cmap_d.resize(4, 0);
+                    self.trees_l_len = 0;
+                    if self.trees_l.is_empty() {
+                        self.trees_l.push(PrefixTree::empty());
+                    }
+                    self.hdr_parser.phase = CompressedHeaderPhase::TreesL { ntrees_l: 1, ntrees_d: 1, parser: PrefixCodeParser::new(256) };
+                }
+            }
+        }
         let res = (|| -> Result<(), BrReadErr> {
             loop {
                 if self.hdr_parser.bytes_consumed.saturating_add(br.byte_pos.saturating_sub(start_pos)) > MAX_HEADER_BUF {
@@ -4141,64 +4168,49 @@ impl BrotliEncoder {
                     inner.cmds.push(BrCmd { lit_start: anchor as u32, ins_len: ins_len as u32, iac, ins_ex: ins_ex as u16, copy_ex: 0, dist_ex: 0, dcode: NO_DCODE, ins_nb, copy_nb: 0, dist_nb: 0 });
                 }
                 let scratch = ensure_boxed(&mut inner.huff_scratch, BrotliHuffScratch::new);
-                if output.len() >= end + 64 {
-                    struct DirectSliceOut<'a> {
-                        dst: &'a mut [u8],
-                        pos: usize,
-                    }
-                    impl super::BitOut for DirectSliceOut<'_> {
-                        #[inline(always)]
-                        fn push_byte(&mut self, b: u8) {
-                            if let Some(slot) = self.dst.get_mut(self.pos) {
-                                *slot = b;
-                                self.pos += 1;
-                            } else {
-                                self.pos = usize::MAX;
-                            }
-                        }
-                        #[inline(always)]
-                        fn push_slice(&mut self, s: &[u8]) {
-                            let next = self.pos.saturating_add(s.len());
-                            if next <= self.dst.len() {
-                                self.dst[self.pos..next].copy_from_slice(s);
-                                self.pos = next;
-                            } else {
-                                self.pos = usize::MAX;
-                            }
-                        }
-                        #[inline(always)]
-                        fn reserve_extra(&mut self, _extra: usize) {}
-                        #[inline(always)]
-                        fn cur_len(&self) -> usize {
-                            self.pos
-                        }
-                        #[inline(always)]
-                        fn truncate_to(&mut self, len: usize) {
-                            self.pos = len;
+                struct DirectSliceOut<'a> {
+                    dst: &'a mut [u8],
+                    pos: usize,
+                }
+                impl super::BitOut for DirectSliceOut<'_> {
+                    #[inline(always)]
+                    fn push_byte(&mut self, b: u8) {
+                        if let Some(slot) = self.dst.get_mut(self.pos) {
+                            *slot = b;
+                            self.pos += 1;
+                        } else {
+                            self.pos = usize::MAX;
                         }
                     }
-                    let (mut bit_buf, mut bit_len) = (0u64, 0u8);
-                    let mut direct = DirectSliceOut { dst: output, pos: 0 };
-                    let meta_out = BrMetaOut { buf: &mut direct, bit_buf: &mut bit_buf, bit_len: &mut bit_len, header_emitted: false, is_last: true, use_ctx_model: false, block_start: 0, prev1: 0, prev2: 0 };
-                    let ok = emit_compressed_meta_from_cmds(input, end, &inner.cmds, scratch, meta_out);
-                    if ok && direct.pos != usize::MAX {
-                        let produced = direct.pos;
-                        self.state = BrEncState::Done;
-                        return Some(CodecProgress { consumed: end, produced, finished: true });
+                    #[inline(always)]
+                    fn push_slice(&mut self, s: &[u8]) {
+                        let next = self.pos.saturating_add(s.len());
+                        if next <= self.dst.len() {
+                            self.dst[self.pos..next].copy_from_slice(s);
+                            self.pos = next;
+                        } else {
+                            self.pos = usize::MAX;
+                        }
                     }
-                } else {
-                    inner.out_buf.clear();
-                    let (mut bit_buf, mut bit_len) = (0u64, 0u8);
-                    let meta_out = BrMetaOut { buf: &mut inner.out_buf, bit_buf: &mut bit_buf, bit_len: &mut bit_len, header_emitted: false, is_last: true, use_ctx_model: false, block_start: 0, prev1: 0, prev2: 0 };
-                    let ok = emit_compressed_meta_from_cmds(input, end, &inner.cmds, scratch, meta_out);
-                    if ok && inner.out_buf.len() <= output.len() {
-                        let produced = inner.out_buf.len();
-                        output[..produced].copy_from_slice(&inner.out_buf);
-                        inner.out_buf.clear();
-                        self.state = BrEncState::Done;
-                        return Some(CodecProgress { consumed: end, produced, finished: true });
+                    #[inline(always)]
+                    fn reserve_extra(&mut self, _extra: usize) {}
+                    #[inline(always)]
+                    fn cur_len(&self) -> usize {
+                        self.pos
                     }
-                    inner.out_buf.clear();
+                    #[inline(always)]
+                    fn truncate_to(&mut self, len: usize) {
+                        self.pos = len;
+                    }
+                }
+                let (mut bit_buf, mut bit_len) = (0u64, 0u8);
+                let mut direct = DirectSliceOut { dst: output, pos: 0 };
+                let meta_out = BrMetaOut { buf: &mut direct, bit_buf: &mut bit_buf, bit_len: &mut bit_len, header_emitted: false, is_last: true, use_ctx_model: false, block_start: 0, prev1: 0, prev2: 0 };
+                let ok = emit_compressed_meta_from_cmds(input, end, &inner.cmds, scratch, meta_out);
+                if ok && direct.pos != usize::MAX {
+                    let produced = direct.pos;
+                    self.state = BrEncState::Done;
+                    return Some(CodecProgress { consumed: end, produced, finished: true });
                 }
             }
             // Incompressible or didn't shrink: emit uncompressed meta-block directly into output (0 heap allocations if no matches).
