@@ -34,10 +34,10 @@ impl DiffReport for SecDiffReport {
 
 fn sweep_msg<M: HttpMessageOracle>(sample: &[u8], hand: &[(&[u8], bool)], valid: &[&[u8]], trunc_stride: usize, r: &mut SecDiffReport) -> (usize, usize, usize, usize) {
     let (mut tm, mut cm, mut trunc_n) = (0, 0, 0);
-    let record_fail = |kind: HttpOracleFailure, msg: String, ctx: &str, cap: usize, strict_m: &mut usize, r: &mut SecDiffReport| {
+    let record_fail = |kind: HttpOracleFailure, msg: String, ctx_tag: &str, ctx_idx: usize, cap: usize, strict_m: &mut usize, r: &mut SecDiffReport| {
         let slot = match kind {
             HttpOracleFailure::Strict => {
-                record_capped(strict_m, cap, || format!("{ctx} {msg}"));
+                record_capped(strict_m, cap, || format!("{ctx_tag}{ctx_idx} {msg}"));
                 return;
             }
             HttpOracleFailure::Ntex => 2,
@@ -47,12 +47,11 @@ fn sweep_msg<M: HttpMessageOracle>(sample: &[u8], hand: &[(&[u8], bool)], valid:
             HttpOracleFailure::Resume => 8,
             HttpOracleFailure::Framing => 13,
         };
-        record_capped(&mut r.fails[slot], cap, || format!("{ctx} {msg}"));
+        record_capped(&mut r.fails[slot], cap, || format!("{ctx_tag}{ctx_idx} {msg}"));
     };
     for len in (0..sample.len()).step_by(trunc_stride).chain(std::iter::once(sample.len())) {
         trunc_n += 1;
-        let ctx = format!("TRUNC trunc={len}");
-        let (_, sp, sec_ok) = run_http_message_oracle_raw::<M>(&sample[..len], None, false, |k, m| record_fail(k, m, &ctx, 5, &mut tm, r));
+        let (_, sp, sec_ok) = run_http_message_oracle_raw::<M>(&sample[..len], None, false, |k, m| record_fail(k, m, "TRUNC trunc=", len, 5, &mut tm, r));
         if len == sample.len() {
             if sp.is_none() {
                 record_capped(&mut r.fails[5], usize::MAX, || format!("FAST-VS-STRICT-{}-DIFF sample valid case rejected", M::TAG));
@@ -63,8 +62,7 @@ fn sweep_msg<M: HttpMessageOracle>(sample: &[u8], hand: &[(&[u8], bool)], valid:
         }
     }
     for (i, &(buf, exp)) in hand.iter().enumerate() {
-        let ctx = format!("CASE {i}");
-        let (_, sp, sec_ok) = run_http_message_oracle_raw::<M>(buf, Some(i), false, |k, m| record_fail(k, m, &ctx, usize::MAX, &mut cm, r));
+        let (_, sp, sec_ok) = run_http_message_oracle_raw::<M>(buf, Some(i), false, |k, m| record_fail(k, m, "CASE ", i, usize::MAX, &mut cm, r));
         if sec_ok != exp {
             record_capped(&mut r.fails[6], usize::MAX, || format!("SECURE-{}-VERDICT CASE {i} expected_accept={exp} got={sec_ok}", M::TAG));
         }
@@ -73,9 +71,8 @@ fn sweep_msg<M: HttpMessageOracle>(sample: &[u8], hand: &[(&[u8], bool)], valid:
         }
     }
     for (i, &buf) in valid.iter().enumerate() {
-        let ctx = format!("VALID {i}");
         let mut strict_fail = 0usize;
-        let (_, sp, sec_ok) = run_http_message_oracle_raw::<M>(buf, Some(i), false, |k, m| record_fail(k, m, &ctx, usize::MAX, &mut strict_fail, r));
+        let (_, sp, sec_ok) = run_http_message_oracle_raw::<M>(buf, Some(i), false, |k, m| record_fail(k, m, "VALID ", i, usize::MAX, &mut strict_fail, r));
         r.fails[5] += strict_fail;
         if sp.is_none() {
             record_capped(&mut r.fails[5], usize::MAX, || format!("FAST-VS-STRICT-{}-DIFF {i} valid case rejected", M::TAG));

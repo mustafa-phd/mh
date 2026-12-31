@@ -793,44 +793,22 @@ mod alloc_helpers {
         Some(tab)
     }
 
-    static VARY_PACKED: ([u8; 858], [(u16, u8); 16]) = {
-        const PARTS: [&[u8]; 4] = [b"Origin", b"Access-Control-Request-Method", b"Access-Control-Request-Headers", b"Access-Control-Request-Private-Network"];
-        let mut pool = [0u8; 858];
-        let mut spans = [(0u16, 0u8); 16];
-        let mut pos = 0usize;
-        let mut mask = 0usize;
-        while mask < 16 {
-            let start = pos;
-            let mut first = true;
-            let mut bit = 0usize;
-            while bit < 4 {
-                if (mask & (1 << bit)) != 0 {
-                    if !first {
-                        pool[pos] = b',';
-                        pool[pos + 1] = b' ';
-                        pos += 2;
-                    }
-                    first = false;
-                    let p = PARTS[bit];
-                    let mut k = 0usize;
-                    while k < p.len() {
-                        pool[pos] = p[k];
-                        pos += 1;
-                        k += 1;
-                    }
-                }
-                bit += 1;
-            }
-            spans[mask] = (start as u16, (pos - start) as u8);
-            mask += 1;
-        }
-        (pool, spans)
-    };
+    const VARY_PARTS: [&[u8]; 4] = [b"Origin", b"Access-Control-Request-Method", b"Access-Control-Request-Headers", b"Access-Control-Request-Private-Network"];
 
-    #[inline(always)]
-    fn vary_lut_slice(mask: usize) -> &'static [u8] {
-        let (off, len) = VARY_PACKED.1[mask];
-        &VARY_PACKED.0[off as usize..off as usize + len as usize]
+    #[inline]
+    fn format_vary_mask(mask: usize, buf: &mut [u8; 112]) -> &[u8] {
+        let mut pos = 0usize;
+        for (bit, &part) in VARY_PARTS.iter().enumerate() {
+            if (mask & (1 << bit)) != 0 {
+                if pos > 0 {
+                    buf[pos..pos + 2].copy_from_slice(b", ");
+                    pos += 2;
+                }
+                buf[pos..pos + part.len()].copy_from_slice(part);
+                pos += part.len();
+            }
+        }
+        &buf[..pos]
     }
 
     #[inline]
@@ -929,7 +907,8 @@ mod alloc_helpers {
         }
         let missing_cors = (state.vary_mask as u8) & !seen_cors_mask;
         if missing_cors != 0 {
-            append_vary_sep(&mut merged, vary_lut_slice(missing_cors as usize));
+            let mut vary_buf = [0u8; 112];
+            append_vary_sep(&mut merged, format_vary_mask(missing_cors as usize, &mut vary_buf));
         }
         VaryHeapOutcome::Merged(merged)
     }
@@ -939,7 +918,8 @@ mod alloc_helpers {
             return Ok(());
         }
         if !headers.contains_key(KnownHeader::Vary) {
-            return insert_vary(headers, vary_lut_slice(vary_mask));
+            let mut vary_buf = [0u8; 112];
+            return insert_vary(headers, format_vary_mask(vary_mask, &mut vary_buf));
         }
         let seed = crate::_swar::next_intmap_seed();
         let (mut stack_buf, mut stack_len) = ([0u8; 256], 0usize);
@@ -1016,7 +996,8 @@ mod alloc_helpers {
             }
             return insert_vary(headers, &stack_buf[..stack_len]);
         }
-        let extra = vary_lut_slice(missing_cors as usize);
+        let mut vary_buf = [0u8; 112];
+        let extra = format_vary_mask(missing_cors as usize, &mut vary_buf);
         let sep = usize::from(stack_len > 0) * 2;
         let total = stack_len + sep + extra.len();
         if total > stack_buf.len() {

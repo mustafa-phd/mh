@@ -68,7 +68,10 @@ def oha(path_body, duration, rate):
     cmd = ["oha", "--no-tui", "--output-format", "json", "-z", f"{duration}s", "-m", "POST",
            "-H", "Host: httpbin.test", "-T", "application/json", "-D", path_body,
            "-q", str(rate), "-c", "64", f"http://127.0.0.1:{PORT}/post"]
-    r = json.loads(subprocess.run(pinned(LOAD_CPUS, cmd), capture_output=True, text=True).stdout)
+    done = subprocess.run(pinned(LOAD_CPUS, cmd), capture_output=True, text=True)
+    if done.returncode != 0:
+        raise RuntimeError(f"oha failed (exit {done.returncode}): {done.stderr.strip()}")
+    r = json.loads(done.stdout)
     s, pct = r["summary"], r.get("latencyPercentiles", {})
     codes = r.get("statusCodeDistribution", {})
     ms = lambda k: round(pct.get(k, 0) * 1000, 3)
@@ -93,6 +96,8 @@ def run(variant, path_body, duration, rate):
             if subprocess.run(["curl", "-sf", "-o", "/dev/null", f"http://127.0.0.1:{PORT}/get"]).returncode == 0:
                 break
             time.sleep(0.1)
+        else:
+            raise RuntimeError(f"{variant} did not start")
         oha(path_body, 3, max(1, rate // 2))  # warm-up
         mark = trace.tell() if trace else 0
         if trace:
@@ -116,11 +121,24 @@ def run(variant, path_body, duration, rate):
         res["variant"] = variant
         return res
     finally:
-        os.killpg(p.pid, signal.SIGTERM)
-        p.wait(timeout=10)
-        if trace:
-            trace.close()
-            os.unlink(trace.name)
+        try:
+            os.killpg(p.pid, signal.SIGTERM)
+            p.wait(timeout=10)
+        except ProcessLookupError:
+            pass
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            p.wait(timeout=10)
+        finally:
+            if trace:
+                trace.close()
+                try:
+                    os.unlink(trace.name)
+                except FileNotFoundError:
+                    pass
 
 
 def main():

@@ -90,12 +90,6 @@ impl Mt19937 {
         Some(Self::from_key(&limbs))
     }
 
-    /// Seeds from an entropy source (fast non-blocking counter + timestamp mix).
-    pub fn from_entropy() -> Self {
-        let r = next_entropy_u64();
-        Self::from_key(&[r as u32, (r >> 32) as u32])
-    }
-
     #[inline(never)]
     fn twist(&mut self) {
         const MAG01: [u32; 2] = [0, MATRIX_A];
@@ -113,7 +107,7 @@ impl Mt19937 {
     }
 
     #[inline(always)]
-    pub fn next_u32(&mut self) -> u32 {
+    fn next_u32(&mut self) -> u32 {
         if self.index >= N {
             self.twist();
         }
@@ -285,7 +279,6 @@ pub fn append_fast_random_bytes(state: &mut u64, dst: &mut Vec<u8>, len: usize) 
 
 /// Formats an RFC 4122 v4 UUID (36 lowercase ASCII bytes) directly into `out`.
 pub fn generate_uuid_v4(out: &mut [u8; 36]) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut bytes = [0u8; 16];
     let a = next_entropy_u64().to_le_bytes();
     let b = next_entropy_u64().to_le_bytes();
@@ -300,20 +293,15 @@ pub fn generate_uuid_v4(out: &mut [u8; 36]) {
             out[pos] = b'-';
             pos += 1;
         }
-        out[pos] = HEX[(byte >> 4) as usize];
-        out[pos + 1] = HEX[(byte & 0x0f) as usize];
+        out[pos..pos + 2].copy_from_slice(&crate::hex_pair_lower(byte));
         pos += 2;
     }
 }
 
 /// Formats 16 random bytes as 32 lowercase hex characters (used for ETags & Digest nonces).
 pub fn generate_hex32(out: &mut [u8; 32]) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut bytes = [0u8; 16];
     bytes[..8].copy_from_slice(&next_entropy_u64().to_le_bytes());
     bytes[8..].copy_from_slice(&next_entropy_u64().to_le_bytes());
-    for (i, &b) in bytes.iter().enumerate() {
-        out[i * 2] = HEX[(b >> 4) as usize];
-        out[i * 2 + 1] = HEX[(b & 0x0f) as usize];
-    }
+    crate::encode_hex_lower_into(&bytes, out);
 }

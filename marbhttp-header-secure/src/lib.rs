@@ -106,9 +106,14 @@ pub(crate) use http1_encode::http1_status_prefix;
 pub use http1_encode::{canonical_reason, encode_http1_request_head, encode_http1_request_head_version, encode_http1_response_head, encode_http1_response_head_version, Http1EncodeError};
 #[cfg(feature = "alloc")]
 pub use http1_encode::{encode_http1_request_head_map, encode_http1_request_head_map_version, encode_http1_response_head_map, encode_http1_response_head_map_version};
+#[cfg(feature = "std")]
+pub use http1_encode::{
+    write_http1_request_map_vectored, write_http1_request_map_vectored_version, write_http1_request_vectored, write_http1_request_vectored_version, write_http1_response_map_vectored,
+    write_http1_response_map_vectored_version, write_http1_response_vectored, write_http1_response_vectored_version, write_vectored_head_and_body, Http1WriteError,
+};
 pub use known_header::{classify_known_header, is_hop_by_hop_header, is_hop_by_hop_known, is_protected_connection_target, is_protected_forwarding_header, HeaderIndex, IndexedHeaderValuesIter, KnownHeader};
 #[cfg(feature = "alloc")]
-pub use pool::{AcquireOutcome, ConnectionPool, PoolConfig, PoolError, PoolStats, ReuseOrder};
+pub use pool::{AcquireOutcome, AltSvcPoolDecision, ConnectionPool, MuxAcquireOutcome, MuxConnId, MuxConnState, MuxPoolStats, MuxReleaseOutcome, PoolConfig, PoolError, PoolKey, PoolStats, ReuseOrder};
 pub use priority::{sfv, ExtensiblePriority};
 pub use range::{format_content_range, format_unsatisfied_content_range, parse_content_range, ContentRange, RangeError, ResolvedByteRange};
 #[cfg(feature = "alloc")]
@@ -344,7 +349,7 @@ pub mod _swar {
     pub fn next_intmap_seed() -> u64 {
         use core::sync::atomic::Ordering;
         let (call_ctr, prev) = (INTMAP_COUNTER.fetch_add(1, Ordering::Relaxed), INTMAP_SEED.load(Ordering::Relaxed));
-        let (stack_addr, static_addr) = ((&prev as *const u64 as usize) as u64, (&INTMAP_SEED as *const core::sync::atomic::AtomicU64 as usize) as u64);
+        let (stack_addr, static_addr) = (core::ptr::from_ref(&prev).addr() as u64, core::ptr::from_ref(&INTMAP_SEED).addr() as u64);
         if prev == 0 {
             let entropy = splitmix64(0x243f_6a88_85a3_08d3u64 ^ stack_addr) ^ splitmix64(static_addr.rotate_left(17) ^ call_ctr);
             #[cfg(feature = "std")]
@@ -361,14 +366,14 @@ pub mod _swar {
     }
     #[doc = "Lowercase ASCII hexadecimal digit lookup table."]
     pub const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
-    #[doc = "Static lowercase ASCII hexadecimal digit lookup table."]
-    pub static HEX_LOWER_STATIC: [u8; 16] = *HEX_LOWER;
+    #[doc = "Static lowercase ASCII hexadecimal digit lookup table (64-byte aligned)."]
+    pub static HEX_LOWER_STATIC: super::Aligned64<[u8; 16]> = super::Aligned64(*HEX_LOWER);
     #[doc = "Uppercase ASCII hexadecimal digit lookup table."]
     pub const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
-    #[doc = "Static uppercase ASCII hexadecimal digit lookup table."]
-    pub static HEX_UPPER_STATIC: [u8; 16] = *HEX_UPPER;
-    #[doc = "Static two-digit ASCII decimal pair lookup table (`\"00\"..=\"99\"`)."]
-    pub static DEC_PAIRS_STATIC: [u8; 200] = *super::DEC_PAIRS;
+    #[doc = "Static uppercase ASCII hexadecimal digit lookup table (64-byte aligned)."]
+    pub static HEX_UPPER_STATIC: super::Aligned64<[u8; 16]> = super::Aligned64(*HEX_UPPER);
+    #[doc = "Static two-digit ASCII decimal pair lookup table (`\"00\"..=\"99\"`, 64-byte aligned)."]
+    pub static DEC_PAIRS_STATIC: super::Aligned64<[u8; 200]> = super::Aligned64(*super::DEC_PAIRS);
     #[doc = "Shared static FIPS 180-4 SHA-256 round constants."]
     pub use super::sig_crypto::SHA256_K;
     #[doc = "Shared static FIPS 180-4 SHA-512 round constants."]
@@ -773,8 +778,8 @@ pub mod _swar {
     }
     #[doc = "Shared 256-entry character classification bitflags table (low 2 bits encode RFC 3986 pchar class)."]
     pub const CHAR_FLAGS_CONST: [u16; 256] = super::CHAR_FLAGS_CONST;
-    #[doc = "Static 256-entry character classification bitflags table (low 2 bits encode RFC 3986 pchar class)."]
-    pub static CHAR_FLAGS: [u16; 256] = super::CHAR_FLAGS_CONST;
+    #[doc = "Static 256-entry character classification bitflags table (64-byte aligned; low 2 bits encode RFC 3986 pchar class)."]
+    pub static CHAR_FLAGS: super::Aligned64<[u16; 256]> = super::Aligned64(super::CHAR_FLAGS_CONST);
 }
 /// Canonical internal RFC 9112 §7.1 chunk-size and chunk-extension parser shared across workspace crates.
 #[doc(hidden)]
@@ -896,7 +901,7 @@ pub mod _chunk {
     }
 
     /// Parses an RFC 9112 §7.1 chunk-size line (`hex[;ext]\r\n`), returning `Ok(Some((consumed, size)))`, `Ok(None)` if incomplete, or `Err(InvalidChunkSize)` if invalid.
-    #[inline(always)]
+    #[inline]
     pub fn parse_chunk_size(buf: &[u8], max_ext: Option<usize>) -> Result<Option<(usize, u64)>, InvalidChunkSize> {
         let (len, mut pos, mut size) = (buf.len(), 0usize, 0u64);
         while pos < len.min(16) {
@@ -1103,14 +1108,14 @@ pub const TE_TOKEN_CHARS: [bool; 256] = {
     }
     t
 };
-#[doc = "Static reference to the RFC 9110 tchar table, avoiding duplicated `.rodata` for runtime indexing."]
-pub static TE_TOKEN_CHARS_STATIC: [bool; 256] = TE_TOKEN_CHARS;
+#[doc = "Static reference to the RFC 9110 tchar table (64-byte aligned), avoiding duplicated `.rodata` for runtime indexing."]
+pub static TE_TOKEN_CHARS_STATIC: Aligned64<[bool; 256]> = Aligned64(TE_TOKEN_CHARS);
 #[doc = "Shared RFC 9110 tchar lookup table alias for sibling crates."]
 #[doc(hidden)]
 pub use TE_TOKEN_CHARS as TOKEN_MAP;
-#[doc = "Shared static ASCII hexadecimal nibble lookup table (`0..=15`, or `0xFF` for non-hex bytes)."]
+#[doc = "Shared static ASCII hexadecimal nibble lookup table (64-byte aligned; `0..=15`, or `0xFF` for non-hex bytes)."]
 #[doc(hidden)]
-pub static HEX_LUT: [u8; 256] = {
+pub static HEX_LUT: Aligned64<[u8; 256]> = Aligned64({
     let (mut t, mut i) = ([0xFFu8; 256], 0usize);
     while i < 256 {
         (t[i], i) = (
@@ -1124,7 +1129,7 @@ pub static HEX_LUT: [u8; 256] = {
         );
     }
     t
-};
+});
 #[doc = "Static reference to the shared ASCII hexadecimal nibble lookup table (`0..=15`, or `0xFF` for non-hex bytes)."]
 pub use HEX_LUT as HEX_LUT_STATIC;
 #[doc = "Returns `true` if `b` is a valid RFC 9110 token character (`tchar`), backed by the shared static flag table."]
@@ -1243,7 +1248,7 @@ impl Utf8ByteStepper {
     pub const fn new() -> Self {
         Self { need: 0, lo: 0x80, hi: 0xBF }
     }
-    #[inline(always)]
+    #[inline]
     pub fn push(&mut self, b: u8) -> bool {
         if self.need == 0 {
             let Some((n, lo, hi)) = (match b {
@@ -1274,13 +1279,41 @@ impl Utf8ByteStepper {
         self.need == 0
     }
 }
+/// 64-byte cache-line-aligned wrapper for static lookup tables.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C, align(64))]
-pub(crate) struct Aligned64<T>(pub(crate) T);
+pub struct Aligned64<T>(pub T);
 impl<T> core::ops::Deref for Aligned64<T> {
     type Target = T;
     #[inline(always)]
     fn deref(&self) -> &T {
         &self.0
+    }
+}
+impl<T, const N: usize, I: core::slice::SliceIndex<[T]>> core::ops::Index<I> for Aligned64<[T; N]> {
+    type Output = I::Output;
+    #[inline(always)]
+    fn index(&self, index: I) -> &Self::Output {
+        &self.0[index]
+    }
+}
+impl<T, const N: usize> AsRef<[T]> for Aligned64<[T; N]> {
+    #[inline(always)]
+    fn as_ref(&self) -> &[T] {
+        &self.0
+    }
+}
+impl<T: PartialEq, const N: usize> PartialEq<[T; N]> for Aligned64<[T; N]> {
+    #[inline(always)]
+    fn eq(&self, other: &[T; N]) -> bool {
+        self.0 == *other
+    }
+}
+impl<T: PartialEq, const N: usize> PartialEq<&[T; N]> for Aligned64<[T; N]> {
+    #[inline(always)]
+    fn eq(&self, other: &&[T; N]) -> bool {
+        self.0 == **other
     }
 }
 pub(crate) static LEN_MASK: Aligned64<[[u8; 16]; 17]> = Aligned64({
@@ -1351,7 +1384,7 @@ pub fn unescape_quoted_to_sink<S: ByteSink + ?Sized, E: Copy + From<SinkOverflow
 pub(crate) const DEC_PAIRS: &[u8; 200] =
     b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
 pub(crate) use _swar::DEC_PAIRS_STATIC;
-#[inline(always)]
+#[inline]
 pub(crate) fn fmt_u64_back(mut u: u64, buf: &mut [u8]) -> usize {
     let mut i = buf.len();
     while u >= 100 {
@@ -1537,10 +1570,6 @@ impl<'a> StreamCursor<'a> {
             }
         }
     }
-}
-#[inline(always)]
-const fn swar_bad_alnum4(w: u32) -> u32 {
-    (w | (swar_out4(w | 0x2020_2020, b'a', b'z') & swar_out4(w, b'0', b'9') & !_swar::word_has_mask4(w, b'-'))) & 0x8080_8080
 }
 #[inline(always)]
 pub(crate) fn bad_alnum(c: &[u8; 16]) -> [u8; 16] {
@@ -1749,101 +1778,42 @@ pub(crate) fn reject_if_forbidden_underscore(name: &[u8], strict_no_underscores:
     ensure!(!(strict_no_underscores || matches_obfuscated_header(name, OBF_FRAMING)), SecureError::UnderscoreInHeaderName);
     Ok(())
 }
-#[cfg(not(target_feature = "avx2"))]
 #[inline(always)]
-fn max_sub_lo_16<const LO: u8>(mut a: [u8; 16], c: &[u8; 16]) -> [u8; 16] {
-    for i in 0..16 {
-        a[i] = a[i].max(c[i].wrapping_sub(LO));
+const fn swar_bad_ascii_range8<const LO: u8, const SPAN: u8>(w: u64) -> u64 {
+    let lo8 = (LO as u64) * 0x0101_0101_0101_0101;
+    let hi8 = (0x7fu8.wrapping_sub(LO.wrapping_add(SPAN)) as u64) * 0x0101_0101_0101_0101;
+    (w | w.wrapping_sub(lo8) | w.wrapping_add(hi8)) & 0x8080_8080_8080_8080
+}
+#[inline(always)]
+fn chunk32_pair_in_range<const LO: u8, const SPAN: u8>(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut bad = [0u8; 32];
+    for i in 0..32 {
+        bad[i] = a[i].wrapping_sub(LO).max(b[i].wrapping_sub(LO)).saturating_sub(SPAN);
     }
-    a
+    let mut any = 0u8;
+    for &x in &bad {
+        any |= x;
+    }
+    any == 0
 }
 #[inline(never)]
 fn is_all_ascii_range_gt64<const LO: u8, const SPAN: u8>(value: &[u8]) -> bool {
-    #[cfg(target_feature = "avx2")]
-    {
-        #[inline(always)]
-        fn max_sub_lo_32<const LO: u8>(mut a: [u8; 32], c: &[u8; 32]) -> [u8; 32] {
-            for i in 0..32 {
-                a[i] = a[i].max(c[i].wrapping_sub(LO));
-            }
-            a
+    let (chunks, rem) = value.as_chunks::<64>();
+    for ch in chunks {
+        if let (Some(c0), Some(c1)) = (ch.first_chunk::<32>(), ch.last_chunk::<32>())
+            && !chunk32_pair_in_range::<LO, SPAN>(c0, c1)
+        {
+            return false;
         }
-        #[inline(always)]
-        fn is_zero_32(acc: [u8; 32]) -> bool {
-            let mut any = 0u8;
-            for &b in &acc {
-                any |= b;
-            }
-            any == 0
-        }
-        let (mut a0, mut a1, (chunks, rem)) = ([0u8; 32], [0u8; 32], value.as_chunks::<64>());
-        for ch in chunks {
-            if let (Some(c0), Some(c1)) = (ch.first_chunk::<32>(), ch.last_chunk::<32>()) {
-                a0 = max_sub_lo_32::<LO>(a0, c0);
-                a1 = max_sub_lo_32::<LO>(a1, c1);
-            }
-        }
-        if let Some(r0) = rem.first_chunk::<32>() {
-            a0 = max_sub_lo_32::<LO>(a0, r0);
-        }
-        if let Some(tail) = value.last_chunk::<32>() {
-            a1 = max_sub_lo_32::<LO>(a1, tail);
-        }
-        let mut bad = [0u8; 32];
-        for i in 0..32 {
-            bad[i] = a0[i].max(a1[i]).saturating_sub(SPAN);
-        }
-        is_zero_32(bad)
     }
-    #[cfg(not(target_feature = "avx2"))]
-    {
-        let l = value.len();
-        let (mut a0, mut a1, (chunks, rem)) = ([0u8; 16], [0u8; 16], value.as_chunks::<64>());
-        for ch in chunks {
-            a0 = max_sub_lo_16::<LO>(a0, chunk16(ch, 0));
-            a1 = max_sub_lo_16::<LO>(a1, chunk16(ch, 16));
-            a0 = max_sub_lo_16::<LO>(a0, chunk16(ch, 32));
-            a1 = max_sub_lo_16::<LO>(a1, chunk16(ch, 48));
-        }
-        if rem.len() > 32 {
-            a0 = max_sub_lo_16::<LO>(a0, chunk16(rem, 0));
-            a1 = max_sub_lo_16::<LO>(a1, chunk16(rem, 16));
-        }
-        a0 = max_sub_lo_16::<LO>(a0, chunk16(value, l - 32));
-        a1 = max_sub_lo_16::<LO>(a1, chunk16(value, l - 16));
-        let mut bad = [0u8; 16];
-        for i in 0..16 {
-            bad[i] = a0[i].max(a1[i]).saturating_sub(SPAN);
-        }
-        !is_nonzero16(bad)
+    if rem.is_empty() {
+        return true;
     }
-}
-#[inline(always)]
-fn is_all_ascii_range_32_64<const LO: u8, const SPAN: u8>(value: &[u8]) -> bool {
-    #[cfg(target_feature = "avx2")]
-    {
-        if let (Some(f), Some(t)) = (value.first_chunk::<32>(), value.last_chunk::<32>()) {
-            let mut acc = [0u8; 32];
-            for i in 0..32 {
-                acc[i] = f[i].wrapping_sub(LO).max(t[i].wrapping_sub(LO)).saturating_sub(SPAN);
-            }
-            let mut any = 0u8;
-            for &b in &acc {
-                any |= b;
-            }
-            return any == 0;
-        }
-        false
-    }
-    #[cfg(not(target_feature = "avx2"))]
-    {
-        let l = value.len();
-        let (a0, a1, b0, b1) = (chunk16(value, 0), chunk16(value, 16), chunk16(value, l - 32), chunk16(value, l - 16));
-        let mut bad = [0u8; 16];
-        for i in 0..16 {
-            bad[i] = a0[i].wrapping_sub(LO).max(a1[i].wrapping_sub(LO)).max(b0[i].wrapping_sub(LO)).max(b1[i].wrapping_sub(LO)).saturating_sub(SPAN);
-        }
-        !is_nonzero16(bad)
+    let tail = value.last_chunk::<32>();
+    match (rem.first_chunk::<32>(), tail) {
+        (Some(r0), Some(t)) => chunk32_pair_in_range::<LO, SPAN>(r0, t),
+        (None, Some(t)) => chunk32_pair_in_range::<LO, SPAN>(t, t),
+        _ => false,
     }
 }
 #[inline(always)]
@@ -1851,8 +1821,8 @@ pub(crate) fn is_all_ascii_range<const LO: u8, const SPAN: u8>(value: &[u8]) -> 
     let l = value.len();
     if l > 64 {
         is_all_ascii_range_gt64::<LO, SPAN>(value)
-    } else if l >= 32 {
-        is_all_ascii_range_32_64::<LO, SPAN>(value)
+    } else if let (Some(f), Some(t)) = (value.first_chunk::<32>(), value.last_chunk::<32>()) {
+        chunk32_pair_in_range::<LO, SPAN>(f, t)
     } else if l >= 16 {
         let (a, b, mut bad) = (chunk16(value, 0), chunk16(value, l - 16), [0u8; 16]);
         for i in 0..16 {
@@ -1860,13 +1830,12 @@ pub(crate) fn is_all_ascii_range<const LO: u8, const SPAN: u8>(value: &[u8]) -> 
         }
         !is_nonzero16(bad)
     } else if l >= 8 {
-        let lo8 = (LO as u64) * 0x0101_0101_0101_0101;
-        let (w0, w1) = (read_le_u64(value, 0), read_le_u64(value, l - 8));
-        (((w0 | w0.wrapping_sub(lo8) | w0.wrapping_add(0x0101_0101_0101_0101)) | (w1 | w1.wrapping_sub(lo8) | w1.wrapping_add(0x0101_0101_0101_0101))) & 0x8080_8080_8080_8080) == 0
+        (swar_bad_ascii_range8::<LO, SPAN>(read_le_u64(value, 0)) | swar_bad_ascii_range8::<LO, SPAN>(read_le_u64(value, l - 8))) == 0
     } else if l >= 4 {
         let lo4 = (LO as u32) * 0x0101_0101;
+        let hi4 = (0x7fu8.wrapping_sub(LO.wrapping_add(SPAN)) as u32) * 0x0101_0101;
         let (w0, w1) = (read_le_u32(value, 0), read_le_u32(value, l - 4));
-        (((w0 | w0.wrapping_sub(lo4) | w0.wrapping_add(0x0101_0101)) | (w1 | w1.wrapping_sub(lo4) | w1.wrapping_add(0x0101_0101))) & 0x8080_8080) == 0
+        (((w0 | w0.wrapping_sub(lo4) | w0.wrapping_add(hi4)) | (w1 | w1.wrapping_sub(lo4) | w1.wrapping_add(hi4))) & 0x8080_8080) == 0
     } else {
         value.iter().fold(0u8, |a, &b| a | b.wrapping_sub(LO).saturating_sub(SPAN)) == 0
     }
@@ -1895,50 +1864,31 @@ fn value_uri_ref_free_slow(value: &[u8]) -> bool {
 pub(crate) fn value_uri_ref_free(value: &[u8]) -> bool {
     is_all_ascii_range::<0x21, 0x5d>(value) || value_uri_ref_free_slow(value)
 }
-#[inline]
+#[inline(always)]
+fn chunk32_pair_relaxed_free(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut bad = 0u8;
+    for i in 0..32 {
+        let (x, y) = (a[i], b[i]);
+        bad |= u8::from(x == 0 || x == b'\r' || x == b'\n' || y == 0 || y == b'\r' || y == b'\n');
+    }
+    bad == 0
+}
+#[inline(never)]
 fn value_relaxed_free_ge32(value: &[u8]) -> bool {
-    #[cfg(target_feature = "avx2")]
-    {
-        #[inline(always)]
-        fn or_bad_relaxed_32(mut a: [u8; 32], c: &[u8; 32]) -> [u8; 32] {
-            for i in 0..32 {
-                let b = c[i];
-                a[i] |= u8::from(b == 0) | u8::from(b == b'\r') | u8::from(b == b'\n');
-            }
-            a
+    let (chunks, rem) = value.as_chunks::<64>();
+    for ch in chunks {
+        if let (Some(c0), Some(c1)) = (ch.first_chunk::<32>(), ch.last_chunk::<32>())
+            && !chunk32_pair_relaxed_free(c0, c1)
+        {
+            return false;
         }
-        let (mut a0, mut a1, (chunks, rem)) = ([0u8; 32], [0u8; 32], value.as_chunks::<64>());
-        for ch in chunks {
-            if let (Some(c0), Some(c1)) = (ch.first_chunk::<32>(), ch.last_chunk::<32>()) {
-                a0 = or_bad_relaxed_32(a0, c0);
-                a1 = or_bad_relaxed_32(a1, c1);
-            }
-        }
-        if let Some(r0) = rem.first_chunk::<32>() {
-            a0 = or_bad_relaxed_32(a0, r0);
-        }
-        if let Some(tail) = value.last_chunk::<32>() {
-            a1 = or_bad_relaxed_32(a1, tail);
-        }
-        let mut any = 0u8;
-        for i in 0..32 {
-            any |= a0[i] | a1[i];
-        }
-        any == 0
     }
-    #[cfg(not(target_feature = "avx2"))]
+    if !rem.is_empty()
+        && let (Some(a), Some(b)) = (rem.first_chunk::<32>().or_else(|| value.last_chunk::<32>()), value.last_chunk::<32>())
     {
-        let (mut a0, mut a1, (chunks, rem)) = ([0u8; 16], [0u8; 16], value.as_chunks::<32>());
-        for ch in chunks {
-            a0 = or16(a0, bad_relaxed(chunk16(ch, 0)));
-            a1 = or16(a1, bad_relaxed(chunk16(ch, 16)));
-        }
-        if !rem.is_empty() {
-            a0 = or16(a0, bad_relaxed(chunk16(value, value.len() - 32)));
-            a1 = or16(a1, bad_relaxed(chunk16(value, value.len() - 16)));
-        }
-        !is_nonzero16(or16(a0, a1))
+        return chunk32_pair_relaxed_free(a, b);
     }
+    true
 }
 /// True when `value` contains no NUL (`0x00`), CR (`\r`), or LF (`\n`) bytes (SIMD/SWAR).
 #[inline(always)]
@@ -1959,12 +1909,14 @@ pub(crate) fn value_relaxed_free(value: &[u8]) -> bool {
     }
 }
 #[inline(always)]
-const fn swar_bad_lower_alnum8(w: u64) -> u64 {
-    (w | (_swar::swar_out8(w, b'a', b'z') & _swar::swar_out8(w, b'0', b'9') & !_swar::word_has_mask(w, b'-'))) & 0x8080_8080_8080_8080
+const fn swar_bad_alnum8_case<const LOWER_ONLY: bool>(w: u64) -> u64 {
+    let alpha = if LOWER_ONLY { w } else { w | _swar::LOWER };
+    (w | (swar_out8(alpha, b'a', b'z') & swar_out8(w, b'0', b'9') & !_swar::word_has_mask(w, b'-'))) & 0x8080_8080_8080_8080
 }
 #[inline(always)]
-const fn swar_bad_lower_alnum4(w: u32) -> u32 {
-    (w | (swar_out4(w, b'a', b'z') & swar_out4(w, b'0', b'9') & !_swar::word_has_mask4(w, b'-'))) & 0x8080_8080
+const fn swar_bad_alnum4_case<const LOWER_ONLY: bool>(w: u32) -> u32 {
+    let alpha = if LOWER_ONLY { w } else { w | 0x2020_2020 };
+    (w | (swar_out4(alpha, b'a', b'z') & swar_out4(w, b'0', b'9') & !_swar::word_has_mask4(w, b'-'))) & 0x8080_8080
 }
 #[inline(always)]
 fn bad_lower_alnum16(c: &[u8; 16]) -> [u8; 16] {
@@ -1981,30 +1933,16 @@ pub(crate) fn is_alnum_dash_fast<const LOWER_ONLY: bool>(n: &[u8]) -> bool {
     if l >= 16 {
         scan_all_16(n, if LOWER_ONLY { bad_lower_alnum16 } else { bad_alnum })
     } else if l >= 8 {
-        let (a, b) = (read_le_u64(n, 0), read_le_u64(n, l - 8));
-        if LOWER_ONLY {
-            (swar_bad_lower_alnum8(a) | swar_bad_lower_alnum8(b)) == 0
-        } else {
-            (swar_bad_alnum8(a) | swar_bad_alnum8(b)) == 0
-        }
+        (swar_bad_alnum8_case::<LOWER_ONLY>(read_le_u64(n, 0)) | swar_bad_alnum8_case::<LOWER_ONLY>(read_le_u64(n, l - 8))) == 0
     } else if l >= 4 {
-        let (a, b) = (read_le_u32(n, 0), read_le_u32(n, l - 4));
-        if LOWER_ONLY {
-            (swar_bad_lower_alnum4(a) | swar_bad_lower_alnum4(b)) == 0
-        } else {
-            (swar_bad_alnum4(a) | swar_bad_alnum4(b)) == 0
-        }
+        (swar_bad_alnum4_case::<LOWER_ONLY>(read_le_u32(n, 0)) | swar_bad_alnum4_case::<LOWER_ONLY>(read_le_u32(n, l - 4))) == 0
     } else if l > 0 {
         let w = match l {
             1 => (n[0] as u32) | 0x6161_6100,
             2 => (read_le_u16(n, 0) as u32) | 0x6161_0000,
             _ => (read_le_u16(n, 0) as u32) | ((n[2] as u32) << 16) | 0x6100_0000,
         };
-        if LOWER_ONLY {
-            swar_bad_lower_alnum4(w) == 0
-        } else {
-            swar_bad_alnum4(w) == 0
-        }
+        swar_bad_alnum4_case::<LOWER_ONLY>(w) == 0
     } else {
         false
     }

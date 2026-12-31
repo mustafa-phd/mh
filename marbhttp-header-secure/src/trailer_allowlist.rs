@@ -342,7 +342,7 @@ impl<'a> TrailerAllowlist<'a> {
     }
     /// Checks whether `name` is in the custom-name table (ASCII case-insensitive).
     #[doc(hidden)]
-    #[inline(always)]
+    #[inline]
     pub fn _contains_custom(&self, name: &[u8]) -> bool {
         if (self.custom_len_mask & (1u16 << name.len().min(15))) == 0 {
             return false;

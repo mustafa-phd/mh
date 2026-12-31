@@ -206,8 +206,17 @@ def stop(p):
     try:
         os.killpg(p.pid, signal.SIGTERM)
         p.wait(timeout=10)
+    except ProcessLookupError:
+        pass
     except Exception:
-        os.killpg(p.pid, signal.SIGKILL)
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            p.wait(timeout=10)
+        except Exception:
+            pass
 
 
 def oha(method, path, extra, duration, concurrency=None, rate=None):
@@ -218,7 +227,10 @@ def oha(method, path, extra, duration, concurrency=None, rate=None):
     else:
         cmd += ["-c", str(concurrency)]
     cmd.append(f"http://127.0.0.1:{PORT}{path}")
-    r = json.loads(subprocess.run(pinned(LOAD_CPUS, cmd), capture_output=True, text=True).stdout)
+    done = subprocess.run(pinned(LOAD_CPUS, cmd), capture_output=True, text=True)
+    if done.returncode != 0:
+        raise RuntimeError(f"oha failed (exit {done.returncode}): {done.stderr.strip()}")
+    r = json.loads(done.stdout)
     s = r["summary"]
     pct = r.get("latencyPercentiles", {})
     codes = r.get("statusCodeDistribution", {})

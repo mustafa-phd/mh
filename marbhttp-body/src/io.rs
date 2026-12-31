@@ -535,7 +535,7 @@ where
             if !slice.is_empty() {
                 match step_fn(&mut self.decoder, slice, &mut self.trailers).map_err(|e| to_io_err(ErrorKind::InvalidData, e))? {
                     Step::Data { data, consumed } => {
-                        let off = data.as_ptr() as usize - base_ptr;
+                        let off = data.as_ptr().addr() - base_ptr;
                         (self.data_pos, self.data_end) = (off, off + data.len());
                         self.advance(consumed);
                         return Ok(true);
@@ -576,7 +576,7 @@ where
             let (base_ptr, slice) = self.buf.base_and_slice();
             match self.decoder.step_chunked_with_trailers(slice, |tr| self.trailers.push((tr.name.to_vec(), tr.value.to_vec()))).map_err(|e| to_io_err(ErrorKind::InvalidData, e))? {
                 Step::Data { data: more, consumed } => {
-                    let (off, take) = (more.as_ptr() as usize - base_ptr, rem_cap.min(more.len()));
+                    let (off, take) = (more.as_ptr().addr() - base_ptr, rem_cap.min(more.len()));
                     push(&more[..take]);
                     rem_cap -= take;
                     if take < more.len() {
@@ -671,7 +671,7 @@ where
                 Step::Data { data, consumed } => {
                     let n = data.len();
                     if CHECK && (n as u64) > *remaining {
-                        let off = data.as_ptr() as usize - base_ptr;
+                        let off = data.as_ptr().addr() - base_ptr;
                         (self.data_pos, self.data_end) = (off, off + n);
                         self.buf.advance(consumed, false);
                         return Err(LimitedError::LimitExceeded(LengthLimitError { limit: max_bytes }));
@@ -833,6 +833,47 @@ where
         Ok(out)
     }
 }
+impl<R: Read, P: BodyPolicy, const BUF: usize> BodyReader<R, P, BUF>
+where
+    P::Error: core::error::Error + Send + Sync + 'static,
+{
+    #[inline(always)]
+    fn prepare_read_or_direct(&mut self, cap: usize, direct_read: impl FnOnce(&mut R, usize) -> io::Result<usize>) -> io::Result<Option<usize>> {
+        if self.data_pos != self.data_end {
+            return Ok(None);
+        }
+        if self.decoder.is_done() {
+            return Ok(Some(0));
+        }
+        if self.buf.is_empty() {
+            let direct = self.decoder.direct_read_limit();
+            if direct > 0 && (cap >= BUF || direct <= cap) {
+                let n = direct_read(&mut self.inner, direct)?;
+                if n == 0 {
+                    self.finish_eof_io()?;
+                    return Ok(Some(0));
+                }
+                self.decoder.advance_direct(n);
+                return Ok(Some(n));
+            }
+        }
+        Ok((!self.fill_window()?).then_some(0))
+    }
+    #[inline(always)]
+    fn finish_window_read(&mut self, cap: usize, mut copy: impl FnMut(&[u8]) -> usize) -> io::Result<usize> {
+        let mut written = copy(self.data_window());
+        self.data_pos += written;
+        if self.data_pos == self.data_end {
+            self.clear_window();
+            if written < cap && self.decoder.is_chunked_kind() && !self.decoder.is_done() && !self.buf.buffered().is_empty() {
+                self.coalesce_chunked(cap - written, |more| {
+                    written += copy(more);
+                })?;
+            }
+        }
+        Ok(written)
+    }
+}
 impl<R: Read, P: BodyPolicy, const BUF: usize> Read for BodyReader<R, P, BUF>
 where
     P::Error: core::error::Error + Send + Sync + 'static,
@@ -841,100 +882,59 @@ where
         if out.is_empty() {
             return Ok(0);
         }
-        if self.data_pos == self.data_end {
-            if self.decoder.is_done() {
-                return Ok(0);
-            }
-            if self.buf.is_empty() {
-                let direct = self.decoder.direct_read_limit();
-                if direct > 0 && (out.len() >= BUF || direct <= out.len()) {
-                    let cap = out.len().min(direct);
-                    let n = read_no_intr(&mut self.inner, &mut out[..cap])?;
-                    if n == 0 {
-                        self.finish_eof_io()?;
-                        return Ok(0);
-                    }
-                    self.decoder.advance_direct(n);
-                    return Ok(n);
-                }
-            }
-            if !self.fill_window()? {
-                return Ok(0);
-            }
+        let cap = out.len();
+        if let Some(n) = self.prepare_read_or_direct(cap, |inner, direct| read_no_intr(inner, &mut out[..cap.min(direct)]))? {
+            return Ok(n);
         }
-        let rem = self.data_window();
-        let mut written = rem.len().min(out.len());
-        out[..written].copy_from_slice(&rem[..written]);
-        self.data_pos += written;
-        if self.data_pos == self.data_end {
-            self.clear_window();
-            if written < out.len() && self.decoder.is_chunked_kind() && !self.decoder.is_done() && !self.buf.buffered().is_empty() {
-                self.coalesce_chunked(out.len() - written, |more| {
-                    out[written..written + more.len()].copy_from_slice(more);
-                    written += more.len();
-                })?;
-            }
-        }
-        Ok(written)
+        let mut pos = 0usize;
+        self.finish_window_read(cap, |src| {
+            let n = src.len().min(cap - pos);
+            out[pos..pos + n].copy_from_slice(&src[..n]);
+            pos += n;
+            n
+        })
     }
     fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
         let mut total_cap = 0usize;
         let mut first_non_empty = None;
         for (idx, b) in bufs.iter().enumerate() {
             if !b.is_empty() {
-                if first_non_empty.is_none() {
-                    first_non_empty = Some(idx);
-                }
+                first_non_empty.get_or_insert(idx);
                 total_cap = total_cap.saturating_add(b.len());
             }
         }
         let Some(first_idx) = first_non_empty else {
             return Ok(0);
         };
-        if self.data_pos == self.data_end {
-            if self.decoder.is_done() {
-                return Ok(0);
-            }
-            if self.buf.is_empty() {
-                let direct = self.decoder.direct_read_limit();
-                if direct > 0 && (total_cap >= BUF || direct <= total_cap) {
-                    let n = if total_cap <= direct {
-                        read_vectored_no_intr(&mut self.inner, &mut bufs[first_idx..])?
-                    } else if bufs[first_idx].len() >= direct {
-                        read_no_intr(&mut self.inner, &mut bufs[first_idx][..direct])?
-                    } else {
-                        let mut fit_len = 0usize;
-                        let mut fit_end = first_idx;
-                        while fit_end < bufs.len() && fit_len.saturating_add(bufs[fit_end].len()) <= direct {
-                            fit_len += bufs[fit_end].len();
-                            fit_end += 1;
-                        }
-                        read_vectored_no_intr(&mut self.inner, &mut bufs[first_idx..fit_end])?
-                    };
-                    if n == 0 {
-                        self.finish_eof_io()?;
-                        return Ok(0);
+        if let Some(n) = self.prepare_read_or_direct(total_cap, |inner, direct| {
+            if total_cap <= direct {
+                read_vectored_no_intr(inner, &mut bufs[first_idx..])
+            } else if bufs[first_idx].len() >= direct {
+                read_no_intr(inner, &mut bufs[first_idx][..direct])
+            } else {
+                let (mut fit_len, mut fit_end) = (0usize, first_idx);
+                while fit_end < bufs.len() && fit_len.saturating_add(bufs[fit_end].len()) <= direct {
+                    fit_len += bufs[fit_end].len();
+                    fit_end += 1;
+                }
+                let rem = direct - fit_len;
+                if rem > 0 && fit_end < bufs.len() && fit_end - first_idx < 16 {
+                    let (full, tail) = bufs[first_idx..].split_at_mut(fit_end - first_idx);
+                    let (mut iov, mut cnt) = (core::array::from_fn::<_, 16, _>(|_| IoSliceMut::new(&mut [])), 0usize);
+                    for b in full.iter_mut().filter(|b| !b.is_empty()) {
+                        (iov[cnt], cnt) = (IoSliceMut::new(b), cnt + 1);
                     }
-                    self.decoder.advance_direct(n);
-                    return Ok(n);
+                    iov[cnt] = IoSliceMut::new(&mut tail[0][..rem]);
+                    read_vectored_no_intr(inner, &mut iov[..cnt + 1])
+                } else {
+                    read_vectored_no_intr(inner, &mut bufs[first_idx..fit_end])
                 }
             }
-            if !self.fill_window()? {
-                return Ok(0);
-            }
+        })? {
+            return Ok(n);
         }
         let (mut buf_idx, mut buf_off) = (first_idx, 0usize);
-        let mut written = copy_into_io_slices(self.data_window(), bufs, &mut buf_idx, &mut buf_off);
-        self.data_pos += written;
-        if self.data_pos == self.data_end {
-            self.clear_window();
-            if written < total_cap && self.decoder.is_chunked_kind() && !self.decoder.is_done() && !self.buf.buffered().is_empty() {
-                self.coalesce_chunked(total_cap - written, |more| {
-                    written += copy_into_io_slices(more, bufs, &mut buf_idx, &mut buf_off);
-                })?;
-            }
-        }
-        Ok(written)
+        self.finish_window_read(total_cap, |src| copy_into_io_slices(src, bufs, &mut buf_idx, &mut buf_off))
     }
     fn read_to_end(&mut self, buf: &mut std::vec::Vec<u8>) -> io::Result<usize> {
         let start = buf.len();
@@ -1068,7 +1068,7 @@ impl<W: Write, P: EncodePolicy> BodyWriter<W, P> {
         let Some(first) = iter.next() else {
             return self.finish();
         };
-        let mut stack: [(&'a [u8], &'a [u8]); 3] = [(b"", b""); 3];
+        let mut stack: [(&'a [u8], &'a [u8]); 8] = [(b"", b""); 8];
         stack[0] = first;
         let mut stack_len = 1usize;
         let mut extra: Option<std::vec::Vec<(&'a [u8], &'a [u8])>> = None;
@@ -1079,7 +1079,7 @@ impl<W: Write, P: EncodePolicy> BodyWriter<W, P> {
                 stack[stack_len] = pair;
                 stack_len += 1;
             } else {
-                let mut vec = std::vec::Vec::with_capacity(8);
+                let mut vec = std::vec::Vec::with_capacity(16);
                 vec.extend_from_slice(&stack);
                 vec.push(pair);
                 extra = Some(vec);
@@ -1089,42 +1089,35 @@ impl<W: Write, P: EncodePolicy> BodyWriter<W, P> {
             Some(vec) => vec.as_slice(),
             None => &stack[..stack_len],
         };
-        let _wire_len = self.encoder.validate_and_finish_trailers(list).map_err(|e| to_io_err(ErrorKind::InvalidInput, e))?;
-        let mut batch = [0u8; 512];
-        let mut pos = 0usize;
-        #[inline]
-        fn push_batched<W: Write>(w: &mut W, batch: &mut [u8; 512], pos: &mut usize, s: &[u8]) -> io::Result<()> {
-            if s.is_empty() {
-                return Ok(());
+        let wire_len = self.encoder.validate_and_finish_trailers(list).map_err(|e| to_io_err(ErrorKind::InvalidInput, e))?;
+        if wire_len <= 512 {
+            let (mut batch, mut pos) = ([0u8; 512], 3usize);
+            batch[..3].copy_from_slice(b"0\r\n");
+            for &(name, value) in list {
+                for s in [name, b": ", value, b"\r\n"] {
+                    batch[pos..pos + s.len()].copy_from_slice(s);
+                    pos += s.len();
+                }
             }
-            if *pos + s.len() <= batch.len() {
-                batch[*pos..*pos + s.len()].copy_from_slice(s);
-                *pos += s.len();
-                return Ok(());
-            }
-            if *pos > 0 {
-                w.write_all(&batch[..*pos])?;
-                *pos = 0;
-            }
-            if s.len() <= batch.len() {
-                batch[..s.len()].copy_from_slice(s);
-                *pos = s.len();
-            } else {
-                w.write_all(s)?;
-            }
-            Ok(())
+            batch[pos..pos + 2].copy_from_slice(b"\r\n");
+            self.inner.write_all(&batch[..pos + 2])?;
+            return Ok(self.inner);
         }
-        push_batched(&mut self.inner, &mut batch, &mut pos, b"0\r\n")?;
+        let (mut iov, mut cnt) = ([IoSlice::new(b""); 32], 1usize);
+        iov[0] = IoSlice::new(b"0\r\n");
         for &(name, value) in list {
-            push_batched(&mut self.inner, &mut batch, &mut pos, name)?;
-            push_batched(&mut self.inner, &mut batch, &mut pos, b": ")?;
-            push_batched(&mut self.inner, &mut batch, &mut pos, value)?;
-            push_batched(&mut self.inner, &mut batch, &mut pos, b"\r\n")?;
+            if cnt + 4 > iov.len() {
+                write_all_io_slices(&mut self.inner, &iov[..cnt])?;
+                cnt = 0;
+            }
+            (iov[cnt], iov[cnt + 1], iov[cnt + 2], iov[cnt + 3], cnt) = (IoSlice::new(name), IoSlice::new(b": "), IoSlice::new(value), IoSlice::new(b"\r\n"), cnt + 4);
         }
-        push_batched(&mut self.inner, &mut batch, &mut pos, b"\r\n")?;
-        if pos > 0 {
-            self.inner.write_all(&batch[..pos])?;
+        if cnt == iov.len() {
+            write_all_io_slices(&mut self.inner, &iov)?;
+            cnt = 0;
         }
+        iov[cnt] = IoSlice::new(b"\r\n");
+        write_all_io_slices(&mut self.inner, &iov[..cnt + 1])?;
         Ok(self.inner)
     }
     #[inline]
@@ -1236,25 +1229,17 @@ impl<W: Write, P: EncodePolicy> Write for BodyWriter<W, P> {
             write_chunked_stack::<512, _>(&mut self.inner, hdr_slice, bufs)?;
             return Ok(total_len);
         }
-        let mut iov = [IoSlice::new(b""); 16];
+        let mut iov = [IoSlice::new(b""); 32];
         iov[0] = IoSlice::new(hdr_slice);
         let mut cnt = 1usize;
-        for b in bufs {
-            if !b.is_empty() {
-                if cnt == iov.len() {
-                    write_all_io_slices(&mut self.inner, &iov)?;
-                    cnt = 0;
-                }
-                iov[cnt] = IoSlice::new(b);
-                cnt += 1;
+        for s in bufs.iter().map(|b| &**b).filter(|s| !s.is_empty()).chain(core::iter::once(b"\r\n".as_slice())) {
+            if cnt == iov.len() {
+                write_all_io_slices(&mut self.inner, &iov)?;
+                cnt = 0;
             }
+            iov[cnt] = IoSlice::new(s);
+            cnt += 1;
         }
-        if cnt == iov.len() {
-            write_all_io_slices(&mut self.inner, &iov)?;
-            cnt = 0;
-        }
-        iov[cnt] = IoSlice::new(b"\r\n");
-        cnt += 1;
         write_all_io_slices(&mut self.inner, &iov[..cnt])?;
         Ok(total_len)
     }
@@ -1287,21 +1272,7 @@ impl<R, const BUF: usize> ReadBody<R, BUF> {
     pub const fn with_exact_len(inner: R, len: u64) -> Self {
         Self { inner, remaining: Some(len), next_want: 0, eof: false, latched_err: Self::ERR_NONE }
     }
-    #[doc = "Returns a shared reference to the underlying reader."]
-    #[inline(always)]
-    pub const fn get_ref(&self) -> &R {
-        &self.inner
-    }
-    #[doc = "Returns a mutable reference to the underlying reader."]
-    #[inline(always)]
-    pub const fn get_mut(&mut self) -> &mut R {
-        &mut self.inner
-    }
-    #[doc = "Unwraps and returns the underlying reader."]
-    #[inline(always)]
-    pub fn into_inner(self) -> R {
-        self.inner
-    }
+    impl_inner_accessors!(R);
     #[cold]
     #[inline(never)]
     fn latched_io_error(&self) -> io::Error {
@@ -1395,21 +1366,7 @@ impl<B: Body> BodyStreamReader<B> {
     pub const fn new(inner: B) -> Self {
         Self { inner, chunk: None, pos: 0, eof: false, trailers: std::vec::Vec::new() }
     }
-    #[doc = "Returns a shared reference to the underlying [`Body`]."]
-    #[inline(always)]
-    pub const fn get_ref(&self) -> &B {
-        &self.inner
-    }
-    #[doc = "Returns a mutable reference to the underlying [`Body`]."]
-    #[inline(always)]
-    pub const fn get_mut(&mut self) -> &mut B {
-        &mut self.inner
-    }
-    #[doc = "Unwraps and returns the underlying [`Body`]."]
-    #[inline(always)]
-    pub fn into_inner(self) -> B {
-        self.inner
-    }
+    impl_inner_accessors!(B);
     #[doc = "Returns HTTP trailer `(name, value)` pairs captured during streaming."]
     #[inline(always)]
     pub fn trailers(&self) -> &[OwnedTrailer] {

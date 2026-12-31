@@ -1024,3 +1024,88 @@ async fn quinn_h3_webtransport_drain_close_and_piggybacked_stream_payloads() {
     srv_handle.await.unwrap();
     pair.close_and_join().await;
 }
+
+#[tokio::test]
+async fn quinn_wt_stream_credit_replenishment() {
+    use marbhttp_h3::webtransport::{webtransport_request_headers, webtransport_response_headers};
+
+    let wt_cfg = H3Config::new()
+        .with_enable_connect_protocol(true)
+        .with_enable_h3_datagram(true)
+        .with_enable_webtransport(true)
+        .with_webtransport_max_sessions(4)
+        .with_wt_enabled(true)
+        .with_wt_initial_max_data(16_384)
+        .with_wt_initial_max_streams_uni(2)
+        .with_wt_initial_max_streams_bidi(2);
+    let pair = QuinnH3Pair::established(wt_cfg, wt_cfg, true).await;
+    let client = pair.client.clone();
+    let server = pair.server.clone();
+
+    let srv_handle = tokio::spawn(async move {
+        let mut sess = server.accept_request_stream().await.unwrap();
+        match sess.recv_frame().await.unwrap().unwrap() {
+            QuinnH3StreamFrame::RequestHeaders(r) => assert_eq!(r.protocol.as_deref(), Some(b"webtransport".as_slice())),
+            other => panic!("expected WT CONNECT, got {other:?}"),
+        }
+        sess.send_response(&webtransport_response_headers(), false).await.unwrap();
+
+        // Accept 1 peer uni stream and close it (remaining 1 <= 2/2 -> replenishes uni credit to 3).
+        let mut u = server.accept_webtransport_uni().await.unwrap().unwrap();
+        let mut tmp = [0u8; 16];
+        while u.read(&mut tmp).await.unwrap().is_some() {}
+        drop(u);
+
+        // Accept 1 peer bidi stream and finish both halves (remaining 1 <= 2/2 -> replenishes bidi credit to 3).
+        let mut b = server.accept_webtransport_bidi().await.unwrap();
+        while b.read(&mut tmp).await.unwrap().is_some() {}
+        b.finish().unwrap();
+        drop(b);
+
+        assert!(sess.flush_wt_max_data().await.unwrap());
+        // Wait for client's 3rd uni stream (only allowed once WtMaxStreamsUni was received).
+        let mut u2 = server.accept_webtransport_uni().await.unwrap().unwrap();
+        let mut u3 = server.accept_webtransport_uni().await.unwrap().unwrap();
+        while u2.read(&mut tmp).await.unwrap().is_some() {}
+        while u3.read(&mut tmp).await.unwrap().is_some() {}
+        sess.close_webtransport_session(0, b"done").await.unwrap();
+    });
+
+    let mut c_sess = client.open_request_stream().await.unwrap();
+    let sid = c_sess.stream_id();
+    c_sess.send_request(&webtransport_request_headers(b"localhost", b"/wt-fc"), false).await.unwrap();
+    match c_sess.recv_frame().await.unwrap().unwrap() {
+        QuinnH3StreamFrame::ResponseHeaders(r) => assert_eq!(r.status, 200),
+        other => panic!("expected 200, got {other:?}"),
+    }
+
+    let mut u1 = client.open_webtransport_uni(sid).await.unwrap();
+    u1.write(b"u1").await.unwrap();
+    u1.finish().unwrap();
+
+    let mut b1 = client.open_webtransport_bidi(sid).await.unwrap();
+    b1.write(b"b1").await.unwrap();
+    b1.finish().unwrap();
+    let mut tmp = [0u8; 16];
+    while b1.read(&mut tmp).await.unwrap().is_some() {}
+
+    // Receive WT_MAX_STREAMS_UNI and WT_MAX_STREAMS_BIDI replenishment capsules.
+    let (mut got_uni, mut got_bidi) = (false, false);
+    while !(got_uni && got_bidi) {
+        for cap in c_sess.recv_capsules().await.unwrap().unwrap() {
+            match cap {
+                marbhttp_h3::QuinnH3Capsule::WtMaxStreamsUni(max_streams) if max_streams >= 3 => got_uni = true,
+                marbhttp_h3::QuinnH3Capsule::WtMaxStreamsBidi(max_streams) if max_streams >= 3 => got_bidi = true,
+                _ => {}
+            }
+        }
+    }
+    // Now opening 2 more uni streams (total 3 > initial limit 2) must succeed!
+    for msg in [b"u2".as_slice(), b"u3".as_slice()] {
+        let mut u = client.open_webtransport_uni(sid).await.unwrap();
+        u.write(msg).await.unwrap();
+        u.finish().unwrap();
+    }
+    srv_handle.await.unwrap();
+    pair.close_and_join().await;
+}

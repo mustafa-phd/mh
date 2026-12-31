@@ -1,6 +1,6 @@
 use bench::httpbin_mh::serve_listener;
-use bench::loopback::{h2_connect_and_handshake, read_h2_frame, serve_h2_conn};
-use bench::{die_arg, parse_flags, parse_json_value, parse_usize_flag, percentile_us, read_pss_kib, read_rss_kib, take_flag_val, JVal};
+use bench::loopback::{h2_connect_and_handshake, read_h2_frame, serve_h2_conn, serve_tcp_loop};
+use bench::{die_arg, parse_flags, parse_json_value, parse_usize_flag, percentile_us, read_proc_pss_kib, read_proc_rss_kib, read_pss_kib, read_rss_kib, take_flag_val, JVal};
 use marbhttp_h2::H2Event;
 use marbhttp_h3::{
     decode_varint, encode_h3_frame, encode_quic_packet_header, encode_varint_into, parse_quic_packet_header, H3Config, H3Connection, H3Event, H3Frame, QpackDecoder, QpackEncoder, QpackScratch, QuicPacketHeader,
@@ -108,69 +108,6 @@ struct BenchMetric {
     server_pss_kib: u64,
     client_rss_kib: u64,
     client_pss_kib: u64,
-}
-
-fn read_proc_rss_kib(pid: Option<u32>) -> u64 {
-    #[cfg(target_os = "linux")]
-    {
-        if let Some(p) = pid {
-            if let Ok(status) = std::fs::read_to_string(format!("/proc/{p}/status")) {
-                for line in status.lines() {
-                    if let Some(rest) = line.strip_prefix("VmRSS:")
-                        && let Ok(kib) = rest.split_whitespace().next().unwrap_or("0").parse::<u64>()
-                    {
-                        return kib;
-                    }
-                }
-            }
-            0
-        } else {
-            read_rss_kib()
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = pid;
-        read_rss_kib()
-    }
-}
-
-fn read_proc_pss_kib(pid: Option<u32>) -> u64 {
-    #[cfg(target_os = "linux")]
-    {
-        if let Some(p) = pid {
-            if let Ok(rollup) = std::fs::read_to_string(format!("/proc/{p}/smaps_rollup")) {
-                for line in rollup.lines() {
-                    if let Some(rest) = line.strip_prefix("Pss:")
-                        && let Ok(kib) = rest.split_whitespace().next().unwrap_or("0").parse::<u64>()
-                    {
-                        return kib;
-                    }
-                }
-            }
-            if let Ok(smaps) = std::fs::read_to_string(format!("/proc/{p}/smaps")) {
-                let mut sum = 0u64;
-                for line in smaps.lines() {
-                    if let Some(rest) = line.strip_prefix("Pss:")
-                        && let Ok(kib) = rest.split_whitespace().next().unwrap_or("0").parse::<u64>()
-                    {
-                        sum = sum.saturating_add(kib);
-                    }
-                }
-                if sum > 0 {
-                    return sum;
-                }
-            }
-            0
-        } else {
-            read_pss_kib()
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = pid;
-        read_pss_kib()
-    }
 }
 
 struct MetricContext {
@@ -333,57 +270,35 @@ fn spawn_isolated_server(mode: &str) -> Result<(Child, SocketAddr), String> {
 }
 
 fn serve_h1_loop(listener: TcpListener, stop: Option<Arc<AtomicBool>>) {
-    let mut workers = Vec::new();
-    while stop.as_ref().is_none_or(|s| !s.load(Ordering::Acquire)) {
-        let Ok((mut st, _)) = listener.accept() else { break };
-        if stop.as_ref().is_some_and(|s| s.load(Ordering::Acquire)) {
-            break;
-        }
-        let _ = st.set_nodelay(true);
+    serve_tcp_loop(listener, stop, |mut st| {
         let _ = st.set_read_timeout(Some(Duration::from_secs(5)));
-        workers.push(thread::spawn(move || {
-            let mut rbuf = Vec::with_capacity(4096);
-            let mut tmp = [0u8; 4096];
-            let mut req = SpanReq::default();
-            let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+        let mut rbuf = Vec::with_capacity(4096);
+        let mut tmp = [0u8; 4096];
+        let mut req = SpanReq::default();
+        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+        loop {
+            match st.read(&mut tmp) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => rbuf.extend_from_slice(&tmp[..n]),
+            }
             loop {
-                match st.read(&mut tmp) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => rbuf.extend_from_slice(&tmp[..n]),
-                }
-                loop {
-                    match parse_request_secure_default(&rbuf, &mut req) {
-                        Ok(SecureStatus::Complete(out)) => {
-                            rbuf.drain(..out.consumed);
-                            if st.write_all(resp).is_err() {
-                                return;
-                            }
+                match parse_request_secure_default(&rbuf, &mut req) {
+                    Ok(SecureStatus::Complete(out)) => {
+                        rbuf.drain(..out.consumed);
+                        if st.write_all(resp).is_err() {
+                            return;
                         }
-                        Ok(SecureStatus::Partial) => break,
-                        Err(_) => return,
                     }
+                    Ok(SecureStatus::Partial) => break,
+                    Err(_) => return,
                 }
             }
-        }));
-    }
-    for w in workers {
-        let _ = w.join();
-    }
+        }
+    });
 }
 
 fn serve_h2c_loop(listener: TcpListener, stop: Option<Arc<AtomicBool>>) {
-    let mut workers = Vec::new();
-    while stop.as_ref().is_none_or(|s| !s.load(Ordering::Acquire)) {
-        let Ok((st, _)) = listener.accept() else { break };
-        if stop.as_ref().is_some_and(|s| s.load(Ordering::Acquire)) {
-            break;
-        }
-        let _ = st.set_nodelay(true);
-        workers.push(thread::spawn(move || serve_h2_conn(st, b"ok-h2", b"e2e")));
-    }
-    for w in workers {
-        let _ = w.join();
-    }
+    serve_tcp_loop(listener, stop, |st| serve_h2_conn(st, b"ok-h2", b"e2e"));
 }
 
 fn serve_h3_quic_udp_loop(srv_sock: UdpSocket, stop: Option<Arc<AtomicBool>>) {
@@ -413,38 +328,31 @@ fn serve_h3_quic_udp_loop(srv_sock: UdpSocket, stop: Option<Arc<AtomicBool>>) {
     }
 }
 
+fn announce_ready(addr: SocketAddr) {
+    println!("READY {addr}");
+    let _ = std::io::stdout().flush();
+}
+
 fn run_serve_mode(mode: &str) -> ExitCode {
     match mode {
-        "h1" => {
+        "h1" | "h2c" | "httpbin" => {
             let Ok(listener) = TcpListener::bind("127.0.0.1:0") else { return ExitCode::FAILURE };
             let Ok(addr) = listener.local_addr() else { return ExitCode::FAILURE };
-            println!("READY {addr}");
-            let _ = std::io::stdout().flush();
-            serve_h1_loop(listener, None);
-            ExitCode::SUCCESS
-        }
-        "h2c" => {
-            let Ok(listener) = TcpListener::bind("127.0.0.1:0") else { return ExitCode::FAILURE };
-            let Ok(addr) = listener.local_addr() else { return ExitCode::FAILURE };
-            println!("READY {addr}");
-            let _ = std::io::stdout().flush();
-            serve_h2c_loop(listener, None);
+            announce_ready(addr);
+            match mode {
+                "h1" => serve_h1_loop(listener, None),
+                "h2c" => serve_h2c_loop(listener, None),
+                _ => {
+                    let _ = serve_listener(listener, None);
+                }
+            }
             ExitCode::SUCCESS
         }
         "h3-quic-udp" => {
             let Ok(sock) = UdpSocket::bind("127.0.0.1:0") else { return ExitCode::FAILURE };
             let Ok(addr) = sock.local_addr() else { return ExitCode::FAILURE };
-            println!("READY {addr}");
-            let _ = std::io::stdout().flush();
+            announce_ready(addr);
             serve_h3_quic_udp_loop(sock, None);
-            ExitCode::SUCCESS
-        }
-        "httpbin" => {
-            let Ok(listener) = TcpListener::bind("127.0.0.1:0") else { return ExitCode::FAILURE };
-            let Ok(addr) = listener.local_addr() else { return ExitCode::FAILURE };
-            println!("READY {addr}");
-            let _ = std::io::stdout().flush();
-            let _ = serve_listener(listener, None);
             ExitCode::SUCCESS
         }
         other => {

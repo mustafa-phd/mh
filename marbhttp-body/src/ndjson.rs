@@ -227,32 +227,29 @@ impl NdjsonDecoder {
         }
         Ok(())
     }
+    #[inline(always)]
+    fn add_stream_bytes(&mut self, cur: u64, delta: u64) -> Result<u64, NE> {
+        let next = cur.saturating_add(delta);
+        if next > self.config.max_stream_bytes {
+            Err(self.fail(NE::StreamTooLarge))
+        } else {
+            Ok(next)
+        }
+    }
     #[inline]
     fn step_with_sink<'a>(&mut self, buf: &'a [u8], on_record: impl FnMut(&'a [u8]) -> Result<(), SinkOverflow>) -> Result<NS<'a>, NE> {
         if matches!(self.state, NdState::Errored) {
             return Err(self.latched());
         }
-        let mut pos = 0usize;
-        let mut pending_total = self.total_bytes;
-        let mut cur_state = self.state;
-        let mut cur_flags = self.line_flags;
-        let mut cur_scanned = self.scanned;
+        let (mut pos, mut pending_total, mut cur_state, mut cur_flags, mut cur_scanned) = (0usize, self.total_bytes, self.state, self.line_flags, self.scanned);
         if matches!(cur_state, NdState::Start) {
             match crate::check_utf8_bom(buf) {
                 crate::BomCheck::Incomplete => return Ok(NS::Incomplete { consumed: 0 }),
                 crate::BomCheck::Strip => {
-                    let next = pending_total.saturating_add(3);
-                    if next > self.config.max_stream_bytes {
-                        return Err(self.fail(NE::StreamTooLarge));
-                    }
-                    pending_total = next;
-                    pos = 3;
-                    cur_flags |= LINE_SAW_BOM;
-                    cur_state = NdState::Line;
+                    pending_total = self.add_stream_bytes(pending_total, 3)?;
+                    (pos, cur_flags, cur_state) = (3, cur_flags | LINE_SAW_BOM, NdState::Line);
                 }
-                crate::BomCheck::None => {
-                    cur_state = NdState::Line;
-                }
+                crate::BomCheck::None => cur_state = NdState::Line,
             }
         }
         let (is_seq, max_raw, req_utf8) = (matches!(self.config.format, NdjsonFormat::JsonSeq), self.config.max_record_bytes.saturating_add(1), self.config.require_utf8);
@@ -263,8 +260,7 @@ impl NdjsonDecoder {
             }
             let rem = &buf[pos..];
             if cur_scanned > rem.len() {
-                cur_scanned = 0;
-                cur_flags = 0;
+                (cur_scanned, cur_flags) = (0, 0);
             }
             if is_seq && rem[0] != RS {
                 return Err(self.fail(NE::MissingRecordSeparator));
@@ -284,31 +280,18 @@ impl NdjsonDecoder {
             let non_ascii = (cur_flags & LINE_NON_ASCII) != 0 || chunk_non_ascii;
             let saw_rs = (cur_flags & LINE_SAW_RS) != 0 || chunk_saw_rs;
             let had_bom = (cur_flags & LINE_SAW_BOM) != 0;
-            let lf = match lf_opt {
-                Some(rel) => {
-                    let e = scan_start + rel;
-                    cur_scanned = 0;
-                    cur_flags = 0;
-                    e
+            let Some(rel) = lf_opt else {
+                if rem.len() > max_raw {
+                    return Err(self.fail(NE::RecordTooLarge));
                 }
-                None => {
-                    if rem.len() > max_raw {
-                        return Err(self.fail(NE::RecordTooLarge));
-                    } else if pending_total.saturating_add(rem.len() as u64) > self.config.max_stream_bytes {
-                        return Err(self.fail(NE::StreamTooLarge));
-                    }
-                    self.state = cur_state;
-                    self.total_bytes = pending_total;
-                    self.scanned = rem.len();
-                    self.line_flags = (u8::from(non_ascii) * LINE_NON_ASCII) | (u8::from(saw_rs) * LINE_SAW_RS) | (u8::from(had_bom) * LINE_SAW_BOM);
-                    return Ok(NS::Incomplete { consumed: pos });
-                }
+                self.add_stream_bytes(pending_total, rem.len() as u64)?;
+                (self.state, self.total_bytes, self.scanned) = (cur_state, pending_total, rem.len());
+                self.line_flags = (u8::from(non_ascii) * LINE_NON_ASCII) | (u8::from(saw_rs) * LINE_SAW_RS) | (u8::from(had_bom) * LINE_SAW_BOM);
+                return Ok(NS::Incomplete { consumed: pos });
             };
-            let next_total = pending_total.saturating_add((lf + 1) as u64);
-            if next_total > self.config.max_stream_bytes {
-                return Err(self.fail(NE::StreamTooLarge));
-            }
-            pending_total = next_total;
+            let lf = scan_start + rel;
+            (cur_scanned, cur_flags) = (0, 0);
+            pending_total = self.add_stream_bytes(pending_total, (lf + 1) as u64)?;
             pos += lf + 1;
             let payload = if is_seq {
                 if saw_rs {
@@ -347,21 +330,14 @@ impl NdjsonDecoder {
         if matches!(self.state, NdState::Errored) {
             return Err(self.latched());
         }
-        let mut pending_total = self.total_bytes;
-        let mut had_bom = (self.line_flags & LINE_SAW_BOM) != 0;
-        let mut cur_state = self.state;
+        let (mut pending_total, mut had_bom, mut cur_state) = (self.total_bytes, (self.line_flags & LINE_SAW_BOM) != 0, self.state);
         if matches!(cur_state, NdState::Start) {
             if rem.is_empty() {
                 return Ok(None);
             }
-            if rem.starts_with(&[0xEF, 0xBB, 0xBF]) {
-                let next = pending_total.saturating_add(3);
-                if next > self.config.max_stream_bytes {
-                    return Err(self.fail(NE::StreamTooLarge));
-                }
-                pending_total = next;
-                rem = &rem[3..];
-                had_bom = true;
+            if let Some(rest) = rem.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+                pending_total = self.add_stream_bytes(pending_total, 3)?;
+                (rem, had_bom) = (rest, true);
             }
             cur_state = NdState::Line;
         }
@@ -371,10 +347,7 @@ impl NdjsonDecoder {
         } else if matches!(self.config.format, NdjsonFormat::JsonSeq) || !self.config.allow_trailing_without_lf {
             return Err(self.fail(NE::TruncatedRecord));
         }
-        let next_total = pending_total.saturating_add(rem.len() as u64);
-        if next_total > self.config.max_stream_bytes {
-            return Err(self.fail(NE::StreamTooLarge));
-        }
+        let next_total = self.add_stream_bytes(pending_total, rem.len() as u64)?;
         let (has_lf, non_ascii) = if self.config.require_utf8 { scan_delim_fused::<false, false, true>(rem) } else { scan_delim_fused::<false, false, false>(rem) };
         if has_lf.is_some() {
             return Err(self.fail(NE::InvalidRecord));
@@ -436,12 +409,7 @@ pub struct NdjsonEncoder<P = NdjsonFormat> {
     records_written: usize,
     wire_written: u64,
 }
-impl Default for NdjsonEncoder<NdjsonFormat> {
-    #[inline(always)]
-    fn default() -> Self {
-        Self::ndjson()
-    }
-}
+marbhttp_header_secure::impl_default!(NdjsonEncoder<NdjsonFormat> => Self::ndjson());
 impl NdjsonEncoder<NdjsonFormat> {
     #[doc = "Creates a new NDJSON (`application/x-ndjson`) encoder."]
     #[inline(always)]

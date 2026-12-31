@@ -927,27 +927,7 @@ impl<const MIX: bool> KeyTable<MIX> {
         self.seed
     }
     #[inline(always)]
-    pub(crate) fn find_by(&self, key: u64, mut eq: impl FnMut(usize) -> bool) -> Option<usize> {
-        if self.keys.is_empty() {
-            return None;
-        }
-        let (mask, mut i) = (self.keys.len() - 1, int_bucket::<MIX>(key, self.seed, self.keys.len() - 1));
-        loop {
-            let k = self.keys[i];
-            if k == key && eq(i) {
-                return Some(i);
-            } else if k == INTMAP_EMPTY {
-                return None;
-            }
-            i = (i + 1) & mask;
-        }
-    }
-    #[inline(always)]
-    fn find(&self, key: u64) -> Option<usize> {
-        self.find_by(key, |_| true)
-    }
-    #[inline(always)]
-    pub(crate) fn probe_insert_by(&self, key: u64, mut eq: impl FnMut(usize) -> bool) -> Option<(usize, bool)> {
+    fn probe_raw(&self, key: u64, mut eq: impl FnMut(usize) -> bool) -> Option<(usize, bool)> {
         if self.keys.is_empty() {
             return None;
         }
@@ -957,10 +937,22 @@ impl<const MIX: bool> KeyTable<MIX> {
             if k == key && eq(i) {
                 return Some((i, true));
             } else if k == INTMAP_EMPTY {
-                return ((self.len + 1) * 4 <= self.keys.len() * 3).then_some((i, false));
+                return Some((i, false));
             }
             i = (i + 1) & mask;
         }
+    }
+    #[inline(always)]
+    pub(crate) fn find_by(&self, key: u64, eq: impl FnMut(usize) -> bool) -> Option<usize> {
+        self.probe_raw(key, eq).and_then(|(i, hit)| hit.then_some(i))
+    }
+    #[inline(always)]
+    fn find(&self, key: u64) -> Option<usize> {
+        self.find_by(key, |_| true)
+    }
+    #[inline(always)]
+    pub(crate) fn probe_insert_by(&self, key: u64, eq: impl FnMut(usize) -> bool) -> Option<(usize, bool)> {
+        self.probe_raw(key, eq).filter(|&(_, hit)| hit || (self.len + 1) * 4 <= self.keys.len() * 3)
     }
     #[inline(always)]
     fn probe_insert(&self, key: u64) -> Option<(usize, bool)> {
@@ -1090,29 +1082,24 @@ impl<V> KeyValTable<V> {
         self.vals = next;
     }
     #[inline(always)]
-    pub(crate) fn probe_or_grow_fill(&mut self, key: u64, empty: V, mut eq: impl FnMut(&V) -> bool) -> (usize, bool)
+    fn probe_or_grow(&mut self, key: u64, mut eq: impl FnMut(&V) -> bool, grow: impl FnOnce(&mut Self)) -> (usize, bool) {
+        let vals = &self.vals;
+        if let Some(found) = self.table.probe_insert_by(key, |s| eq(&vals[s])) {
+            return found;
+        }
+        grow(self);
+        (find_empty_slot::<false>(&self.table.keys, self.table.seed, key), false)
+    }
+    #[inline(always)]
+    pub(crate) fn probe_or_grow_fill(&mut self, key: u64, empty: V, eq: impl FnMut(&V) -> bool) -> (usize, bool)
     where
         V: Copy,
     {
-        let vals = &self.vals;
-        match self.table.probe_insert_by(key, |s| eq(&vals[s])) {
-            Some(found) => found,
-            None => {
-                self.grow_fill(empty);
-                (find_empty_slot::<false>(&self.table.keys, self.table.seed, key), false)
-            }
-        }
+        self.probe_or_grow(key, eq, |s| s.grow_fill(empty))
     }
     #[inline(always)]
-    pub(crate) fn probe_or_grow_with(&mut self, key: u64, empty: impl FnMut() -> V, move_val: impl FnMut(&mut V, usize, &mut [V]), mut eq: impl FnMut(&V) -> bool) -> (usize, bool) {
-        let vals = &self.vals;
-        match self.table.probe_insert_by(key, |s| eq(&vals[s])) {
-            Some(found) => found,
-            None => {
-                self.grow_with(empty, move_val);
-                (find_empty_slot::<false>(&self.table.keys, self.table.seed, key), false)
-            }
-        }
+    pub(crate) fn probe_or_grow_with(&mut self, key: u64, empty: impl FnMut() -> V, move_val: impl FnMut(&mut V, usize, &mut [V]), eq: impl FnMut(&V) -> bool) -> (usize, bool) {
+        self.probe_or_grow(key, eq, |s| s.grow_with(empty, move_val))
     }
     #[inline(always)]
     pub(crate) fn insert_new_fill(&mut self, key: u64, val: V, empty: V) -> usize
@@ -1262,16 +1249,6 @@ impl<V> IntMap<V> {
     }
     #[cold]
     #[inline(never)]
-    fn get_max(&self) -> Option<&V> {
-        self.max_val.as_deref()
-    }
-    #[cold]
-    #[inline(never)]
-    fn get_mut_max(&mut self) -> Option<&mut V> {
-        self.max_val.as_deref_mut()
-    }
-    #[cold]
-    #[inline(never)]
     fn insert_max(&mut self, value: V) -> Option<V> {
         match &mut self.max_val {
             Some(b) => Some(core::mem::replace(b, value)),
@@ -1296,7 +1273,7 @@ impl<V> IntMap<V> {
         if self.table.len == 0 {
             None
         } else if key == INTMAP_EMPTY {
-            self.get_max()
+            self.max_val.as_deref()
         } else {
             self.table.find(key).and_then(|i| self.vals.get(i)?.as_ref())
         }
@@ -1318,7 +1295,7 @@ impl<V> IntMap<V> {
         if self.table.len == 0 {
             None
         } else if key == INTMAP_EMPTY {
-            self.get_mut_max()
+            self.max_val.as_deref_mut()
         } else {
             let i = self.table.find(key)?;
             self.vals.get_mut(i)?.as_mut()
@@ -1721,7 +1698,7 @@ impl<K: IntrusiveKey> IntrusiveList<K> {
         }
     }
     #[doc = "Unlinks detached `link`, updating neighbors and `head`/`tail`; returns `true` if empty."]
-    #[inline(always)]
+    #[inline]
     pub fn unlink_links<S: ?Sized>(&mut self, link: IntrusiveLink<K>, store: &mut S, mut link_of: impl FnMut(&mut S, K) -> Option<&mut IntrusiveLink<K>>) -> bool {
         if let Some(p) = K::from_link(link.prev) {
             if let Some(pl) = link_of(store, p) {
@@ -2602,7 +2579,7 @@ impl<S: Lru4ArenaSlot, A: Copy, const SETS: usize, const SLOTS: usize> Lru4Secti
         self.tags[idx & (SLOTS - 1)] = Self::tag_of(sig);
     }
     /// Probes the 4-way set for `sig` in MRU order, returning `(set, ord, idx)` on the first matching slot.
-    #[inline(always)]
+    #[inline]
     pub fn probe_set(&self, sig: u64, mut matches: impl FnMut(usize, &S, &[u8], &[A]) -> bool) -> Option<(usize, usize, usize)> {
         let (set, tag) = (Self::set_of(sig), Self::tag_of(sig));
         if !self.has_tag_in_set(set, tag) {
@@ -2620,7 +2597,7 @@ impl<S: Lru4ArenaSlot, A: Copy, const SETS: usize, const SLOTS: usize> Lru4Secti
         None
     }
     /// Probes the 4-way set for `sig`, promoting the matching way to MRU and returning its flat slot index.
-    #[inline(always)]
+    #[inline]
     pub fn probe_set_promote(&mut self, sig: u64, matches: impl FnMut(usize, &S, &[u8], &[A]) -> bool) -> Option<usize> {
         let (set, ord, idx) = self.probe_set(sig, matches)?;
         self.promote(set, ord);

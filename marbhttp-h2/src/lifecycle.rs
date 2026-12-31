@@ -3,7 +3,7 @@
 use crate::{
     conn::{H2Connection, H2Role, StreamState, F_CONN_WIN_ANNOUNCED, GOAWAY_NONE, MAX_PENDING_LOCAL_SETTINGS},
     error::{ErrorCode, H2Error},
-    frame::{encode_frame, encode_settings, Frame, Setting, SettingId, DEFAULT_INITIAL_WINDOW_SIZE, MAX_WINDOW_SIZE, STREAM_ID_MASK},
+    frame::{encode_frame, encode_frame_inner, encode_settings, Frame, Setting, SettingId, DEFAULT_INITIAL_WINDOW_SIZE, MAX_WINDOW_SIZE, STREAM_ID_MASK},
     sched::{next_seed32, StreamTable},
 };
 use marbhttp_header_secure::{
@@ -585,7 +585,7 @@ impl H2Connection {
                 if let Some((_, inc)) = conn_plan
                     && inc > 0
                 {
-                    encode_frame(&Frame::WindowUpdate { stream_id: 0, increment: inc }, out)?;
+                    encode_frame_inner(&Frame::WindowUpdate { stream_id: 0, increment: inc }, out)?;
                 }
                 if let Some(st) = stream_iws {
                     encode_settings(&[Setting { id: SettingId::InitialWindowSize, value: st }], out)?;
@@ -670,10 +670,10 @@ impl H2Connection {
         }
         let written = write_atomic(out, |out| -> Result<(), H2Error> {
             if conn_plan.emit_conn {
-                encode_frame(&Frame::WindowUpdate { stream_id: 0, increment: conn_plan.rep_conn }, out)?;
+                encode_frame_inner(&Frame::WindowUpdate { stream_id: 0, increment: conn_plan.rep_conn }, out)?;
             }
             if emit_s {
-                encode_frame(&Frame::WindowUpdate { stream_id, increment: rep_s }, out)?;
+                encode_frame_inner(&Frame::WindowUpdate { stream_id, increment: rep_s }, out)?;
             }
             Ok(())
         })?;
@@ -707,9 +707,9 @@ impl H2Connection {
     pub(crate) fn emit_rst_and_conn_window_update(&mut self, stream_id: u32, error_code: ErrorCode, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         let conn_plan = self.plan_conn_window_release(0, 0)?;
         let written = write_atomic(out, |out| -> Result<(), H2Error> {
-            encode_frame(&Frame::RstStream { stream_id, error_code }, out)?;
+            encode_frame_inner(&Frame::RstStream { stream_id, error_code }, out)?;
             if conn_plan.emit_conn {
-                encode_frame(&Frame::WindowUpdate { stream_id: 0, increment: conn_plan.rep_conn }, out)?;
+                encode_frame_inner(&Frame::WindowUpdate { stream_id: 0, increment: conn_plan.rep_conn }, out)?;
             }
             Ok(())
         })?;

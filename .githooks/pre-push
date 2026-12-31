@@ -110,6 +110,7 @@ if [ "$competitor_test_count" -eq 0 ]; then
     exit 1
 fi
 run_step python3 -B -m unittest bench/competitors_ext/test_merge_report.py
+run_step python3 -B -m unittest discover -s bench/rattle-benchmark/tools -t bench/rattle-benchmark/tools -p 'test_*.py'
 run_step check_rustfmt_fuzz
 run_step check_build_fuzz
 run_step check_clippy_fuzz

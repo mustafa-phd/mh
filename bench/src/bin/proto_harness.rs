@@ -3,8 +3,8 @@ use bench::items;
 items! {
     use std::{
         fs,
-        io::{Read, Write},
-        net::{TcpListener, TcpStream, UdpSocket},
+        io::Read,
+        net::{TcpListener, UdpSocket},
         path::{Path, PathBuf},
         process::ExitCode,
         sync::{
@@ -15,7 +15,7 @@ items! {
     };
     use bench::{
         httpbin_mh,
-        loopback::{handle_h1_bytes, serve_h1_conn, serve_h2_conn, verify_h1_loopback_suite, verify_h2c_loopback_roundtrip, verify_h3_wt_udp_loopback},
+        loopback::{h1_exchange, handle_h1_bytes, serve_h1_conn, serve_h2_conn, verify_h1_loopback_suite, verify_h2c_loopback_roundtrip, verify_h3_wt_udp_loopback, HttpbinLoopback},
         split_flag,
     };
     use marbhttp_body_secure::{decode_secure_chunked_with, SecureBodyConfig};
@@ -23,7 +23,7 @@ items! {
     use marbhttp_h3::{decode_varint, encode_h3_frame, encode_varint, parse_h3_frame, H3Frame, QpackDecoder, QpackEncoder, QpackScratch};
     use marbhttp_header_secure::uri::parse_target_bytes;
     const SEED_HDRS: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b":authority", b"example.com")];
-    const USAGE: &str = "Usage: proto_harness [OPTIONS]\n\nLightweight stdin, loopback TCP (HTTP/1.1 + h2c + httpbin_mh), live UDP HTTP/3, qlog/qvis trace, and ABNF seed-corpus harness\nfor external coverage-guided, grammar-aware, stateful, and QUIC/H3 fuzzers.\n\nOptions:\n  --self-test                  Run deterministic in-memory + loopback TCP (H1 + h2c + httpbin_mh) + UDP H3 + qlog verification.\n  --stdin <mode>               Read raw bytes from stdin and parse (h1|h2|h3|uri|range|chunked).\n  --tcp-server <addr>          Run loopback HTTP/1.1 stateful TCP server on <addr> (e.g. 127.0.0.1:18080).\n  --h2-tcp-server <addr>       Run loopback HTTP/2 (h2c) TCP server on <addr> (e.g. 127.0.0.1:18082).\n  --h3-udp-server <addr>       Run live UDP HTTP/3 frame/QPACK server on <addr> (e.g. 127.0.0.1:18083).\n  --httpbin-server <addr>      Run live httpbin_mh HTTP/1.1 oracle server on <addr> (e.g. 127.0.0.1:18084).\n  --emit-qlog <path>           Emit a qlog JSON-SEQ trace (compatible with qvis) for an H3/QUIC session.\n  --dump-grammar-seeds <dir>   Export RFC/ABNF seed files into <dir> for external fuzzers.\n  -h, --help                   Show this help message and exit.";
+    const USAGE: &str = "Usage: proto_harness [OPTIONS]\n\nLightweight stdin, loopback TCP (HTTP/1.1 + h2c + httpbin_mh), live UDP/QUIC+TLS HTTP/3, qlog/qvis trace, and ABNF seed-corpus harness\nfor external coverage-guided, grammar-aware, stateful, and QUIC/H3 fuzzers.\n\nOptions:\n  --self-test                  Run deterministic in-memory + loopback TCP (H1 + h2c + httpbin_mh) + UDP/QUIC+TLS H3 + qlog verification.\n  --stdin <mode>               Read raw bytes from stdin and parse (h1|h2|h3|uri|range|chunked).\n  --tcp-server <addr>          Run loopback HTTP/1.1 stateful TCP server on <addr> (e.g. 127.0.0.1:18080).\n  --h2-tcp-server <addr>       Run loopback HTTP/2 (h2c) TCP server on <addr> (e.g. 127.0.0.1:18082).\n  --h3-udp-server <addr>       Run live UDP HTTP/3 frame/QPACK server on <addr> (e.g. 127.0.0.1:18083).\n  --h3-quic-server <addr>      Run real QUIC+TLS 1.3 HTTP/3 server (quinn) on <addr> (e.g. 127.0.0.1:18443; requires --features h3-quic).\n  --httpbin-server <addr>      Run live httpbin_mh HTTP/1.1 oracle server on <addr> (e.g. 127.0.0.1:18084).\n  --emit-qlog <path>           Emit a qlog JSON-SEQ trace (compatible with qvis) for an H3/QUIC session.\n  --dump-grammar-seeds <dir>   Export RFC/ABNF seed files into <dir> for external fuzzers.\n  -h, --help                   Show this help message and exit.";
 
     fn handle_stdin_mode(mode: &str, data: &[u8]) -> Result<usize, &'static str> {
         match mode {
@@ -150,43 +150,30 @@ items! {
         handle.join().map_err(|_| "h3 udp thread panicked".to_string())??;
         Ok(())
     }
-    fn httpbin_roundtrip(addr: std::net::SocketAddr, req: &[u8]) -> Result<Vec<u8>, String> {
-        let mut s = TcpStream::connect(addr).map_err(|e| format!("httpbin connect: {e}"))?;
-        s.set_read_timeout(Some(Duration::from_secs(2))).map_err(|e| e.to_string())?;
-        s.write_all(req).map_err(|e| format!("httpbin write: {e}"))?;
-        let mut out = Vec::new();
-        s.read_to_end(&mut out).map_err(|e| format!("httpbin read: {e}"))?;
-        Ok(out)
-    }
     fn verify_httpbin_loopback() -> Result<(), String> {
-        let l = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("httpbin bind: {e}"))?;
-        let addr = l.local_addr().map_err(|e| e.to_string())?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&stop);
-        let handle = std::thread::spawn(move || httpbin_mh::serve_listener(l, Some(stop_bg)));
-        let r1 = httpbin_roundtrip(addr, b"GET /get?probe=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+        let srv = HttpbinLoopback::spawn()?;
+        let addr = srv.addr;
+        let r1 = h1_exchange(addr, b"GET /get?probe=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
         let r1s = String::from_utf8_lossy(&r1);
         if !r1s.starts_with("HTTP/1.1 200 ") || !r1s.contains("\"probe\": \"1\"") {
             return Err(format!("httpbin /get mismatch: {r1s}"));
         }
-        let r2 = httpbin_roundtrip(addr, b"GET /status/204 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+        let r2 = h1_exchange(addr, b"GET /status/204 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
         if !r2.starts_with(b"HTTP/1.1 204 ") {
             return Err("httpbin /status/204 did not return 204".into());
         }
-        let r3 = httpbin_roundtrip(addr, b"GET /gzip HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+        let r3 = h1_exchange(addr, b"GET /gzip HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
         let sep = r3.windows(4).position(|w| w == b"\r\n\r\n").ok_or("httpbin /gzip missing header terminator")?;
         let r3h = String::from_utf8_lossy(&r3[..sep]).to_ascii_lowercase();
         let r3b = &r3[sep + 4..];
         if !r3h.starts_with("http/1.1 200 ") || !r3h.contains("content-encoding: gzip") || r3b.len() < 2 || r3b[0] != 0x1f || r3b[1] != 0x8b {
             return Err("httpbin /gzip did not return valid gzip response".into());
         }
-        let r4 = httpbin_roundtrip(addr, b"POST /anything HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n")?;
+        let r4 = h1_exchange(addr, b"POST /anything HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n")?;
         if !r4.starts_with(b"HTTP/1.1 400 ") {
             return Err("httpbin did not reject CL+TE smuggling probe with 400".into());
         }
-        stop.store(true, Ordering::Relaxed);
-        handle.join().map_err(|_| "httpbin thread panicked".to_string())?.map_err(|e| e.to_string())?;
-        Ok(())
+        srv.stop()
     }
     fn emit_qlog_trace(path: &Path) -> Result<usize, String> {
         if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) { fs::create_dir_all(p).map_err(|e| format!("create_dir_all: {e}"))?; }
@@ -242,13 +229,16 @@ items! {
         verify_h3_wt_udp_loopback()?;
         verify_httpbin_loopback()?;
         verify_h1_qpack_wire_diff()?;
+        #[cfg(feature = "h3-quic")]
+        h3_quic::verify_h3_quic_loopback()?;
         let tmp = std::env::temp_dir().join(format!("marbhttp_proto_harness_{}", std::process::id())); let _ = fs::remove_dir_all(&tmp);
         let seeds = dump_grammar_seeds(&tmp.join("seeds"))?;
         assert_eq!((handle_stdin_mode("h2", &fs::read(tmp.join("seeds/h2_headers_frame.bin")).map_err(|e| e.to_string())?), handle_stdin_mode("h3", &fs::read(tmp.join("seeds/h3_headers_frame.bin")).map_err(|e| e.to_string())?)), (Ok(4), Ok(4)));
         let qlog_bytes = emit_qlog_trace(&tmp.join("trace.sqlog"))?; assert!(qlog_bytes > 100); let _ = fs::remove_dir_all(&tmp);
-        println!("proto_harness: PASS (stdin=6 modes, loopback_h1=4/4, loopback_h2c=4/4, loopback_h3_udp=2/2, loopback_h3_wt_udp=10/10, loopback_httpbin=4/4, wire_diff=h1+qpack, grammar_seeds={seeds}, qlog_bytes={qlog_bytes})"); Ok(())
+        let h3_quic_tag = if cfg!(feature = "h3-quic") { ", loopback_h3_quic=2/2" } else { "" };
+        println!("proto_harness: PASS (stdin=6 modes, loopback_h1=4/4, loopback_h2c=4/4, loopback_h3_udp=2/2, loopback_h3_wt_udp=10/10{h3_quic_tag}, loopback_httpbin=4/4, wire_diff=h1+qpack, grammar_seeds={seeds}, qlog_bytes={qlog_bytes})"); Ok(())
     }
-    #[derive(Debug, Clone, PartialEq, Eq)] enum ProtoCmd { Help, SelfTest, Stdin(String), TcpServer(String), H2TcpServer(String), H3UdpServer(String), HttpbinServer(String), EmitQlog(PathBuf), DumpGrammarSeeds(PathBuf) }
+    #[derive(Debug, Clone, PartialEq, Eq)] enum ProtoCmd { Help, SelfTest, Stdin(String), TcpServer(String), H2TcpServer(String), H3UdpServer(String), H3QuicServer(String), HttpbinServer(String), EmitQlog(PathBuf), DumpGrammarSeeds(PathBuf) }
     fn parse_cli_args<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<ProtoCmd, String> {
         let args: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
         if args.is_empty() { return Ok(ProtoCmd::Help); }
@@ -265,6 +255,7 @@ items! {
             "--tcp-server" => Ok(ProtoCmd::TcpServer(opt_addr("--tcp-server", "127.0.0.1:18080")?)),
             "--h2-tcp-server" => Ok(ProtoCmd::H2TcpServer(opt_addr("--h2-tcp-server", "127.0.0.1:18082")?)),
             "--h3-udp-server" => Ok(ProtoCmd::H3UdpServer(opt_addr("--h3-udp-server", "127.0.0.1:18083")?)),
+            "--h3-quic-server" => Ok(ProtoCmd::H3QuicServer(opt_addr("--h3-quic-server", "127.0.0.1:18443")?)),
             "--httpbin-server" => Ok(ProtoCmd::HttpbinServer(opt_addr("--httpbin-server", "127.0.0.1:18084")?)),
             "--emit-qlog" => Ok(ProtoCmd::EmitQlog(PathBuf::from(req_val("--emit-qlog", "an output path")?))),
             "--dump-grammar-seeds" => Ok(ProtoCmd::DumpGrammarSeeds(PathBuf::from(req_val("--dump-grammar-seeds", "an output directory")?))),
@@ -282,10 +273,288 @@ items! {
             ProtoCmd::TcpServer(a) => run_res(run_server(&a, "h1", serve_h1_conn)),
             ProtoCmd::H2TcpServer(a) => run_res(run_server(&a, "h2c", |s| serve_h2_conn(s, H2_GET_BODY, b"proto"))),
             ProtoCmd::H3UdpServer(a) => run_res(run_h3_udp_server(&a)),
+            ProtoCmd::H3QuicServer(a) => run_res(h3_quic::run_h3_quic_server(&a)),
             ProtoCmd::HttpbinServer(a) => run_res(run_httpbin_server(&a)),
             ProtoCmd::EmitQlog(p) => run_res(emit_qlog_trace(&p).map(|n| println!("proto_harness: wrote qlog JSON-SEQ ({n} bytes) to {}", p.display()))),
             ProtoCmd::DumpGrammarSeeds(d) => run_res(dump_grammar_seeds(&d).map(|n| println!("proto_harness: wrote {n} grammar seed files to {}", d.display()))),
         }
+    }
+}
+
+#[cfg(feature = "h3-quic")]
+mod h3_quic {
+    use super::H3_GET_BODY;
+    use marbhttp_h3::{H3Config, QuinnH3BidiStream, QuinnH3Connection, QuinnH3StreamFrame};
+    use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+    use quinn::rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use quinn::rustls::crypto::{CryptoProvider, GetRandomFailed, KeyProvider, SecureRandom, WebPkiSupportedAlgorithms};
+    use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+    use quinn::rustls::sign::SigningKey;
+    use quinn::rustls::{DigitallySignedStruct, Error as RustlsError, SignatureScheme};
+    use quinn::{ClientConfig, Endpoint, ServerConfig};
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    const TEST_CERT_B64: &str = concat!(
+        "MIIBgjCCASmgAwIBAgIUYaLh6RLDI4oRGSVIzhW9NM2V8PgwCgYIKoZIzj0EAwIw",
+        "FjEUMBIGA1UEAwwLZXhhbXBsZS5jb20wIBcNMjYxMjI2MDMxOTQyWhgPMjEyNjEy",
+        "MDIwMzE5NDJaMBYxFDASBgNVBAMMC2V4YW1wbGUuY29tMFkwEwYHKoZIzj0CAQYI",
+        "KoZIzj0DAQcDQgAEszb9UyjAvp18Jn005tOBaLXREtJoJ1xV8uJ6YyrEUYhXpXLq",
+        "x3yUYPSHBFTFMwOxDz9ICV/0rprET1/VYxQFtaNTMFEwHQYDVR0OBBYEFEbqGiHQ",
+        "My7dLQXvmmDY8mKKjf9WMB8GA1UdIwQYMBaAFEbqGiHQMy7dLQXvmmDY8mKKjf9W",
+        "MA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDRwAwRAIgQh4UYrRqL0nTW0dZ",
+        "j4kLX3Hgomn1hHsxPJCC4DpFgBkCIDo+ruCeC6ylYJFE8ZoX2KayyL48yWroY/65",
+        "jxx1eK6n"
+    );
+
+    const TEST_KEY_B64: &str =
+        concat!("MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg6r7HVPuKgxlzkTQH", "GBzoBrwFp3QT/y8ldnHhfKPLKMShRANCAASzNv1TKMC+nXwmfTTm04FotdES0mgn", "XFXy4npjKsRRiFelcurHfJRg9IcEVMUzA7EPP0gJX/SumsRPX9VjFAW1");
+
+    fn decode_b64(input: &str) -> Result<Vec<u8>, String> {
+        let cleaned: Vec<u8> = input.bytes().filter(|b| !matches!(b, b'\n' | b'\r' | b' ')).collect();
+        let mut out = vec![0u8; (cleaned.len() / 4) * 3];
+        let (n, bad) = marbhttp_header_secure::base64::decode_standard_ct(&cleaned, &mut out).ok_or_else(|| "invalid base64 length/padding".to_string())?;
+        if bad != 0 {
+            return Err("invalid base64 byte".to_string());
+        }
+        out.truncate(n);
+        Ok(out)
+    }
+
+    #[derive(Debug)]
+    struct HarnessRingProvider;
+
+    impl SecureRandom for HarnessRingProvider {
+        fn fill(&self, buf: &mut [u8]) -> Result<(), GetRandomFailed> {
+            static COUNTER: AtomicU64 = AtomicU64::new(1);
+            for chunk in buf.chunks_mut(8) {
+                let mut h = RandomState::new().build_hasher();
+                h.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+                let bytes = h.finish().to_ne_bytes();
+                chunk.copy_from_slice(&bytes[..chunk.len()]);
+            }
+            Ok(())
+        }
+    }
+
+    impl KeyProvider for HarnessRingProvider {
+        fn load_private_key(&self, key_der: PrivateKeyDer<'static>) -> Result<Arc<dyn SigningKey>, RustlsError> {
+            quinn::rustls::crypto::ring::sign::any_supported_type(&key_der)
+        }
+    }
+
+    fn crypto_provider() -> Arc<CryptoProvider> {
+        Arc::new(CryptoProvider {
+            cipher_suites: quinn::rustls::crypto::ring::DEFAULT_CIPHER_SUITES.to_vec(),
+            kx_groups: quinn::rustls::crypto::ring::DEFAULT_KX_GROUPS.to_vec(),
+            signature_verification_algorithms: WebPkiSupportedAlgorithms { all: &[], mapping: &[] },
+            secure_random: &HarnessRingProvider,
+            key_provider: &HarnessRingProvider,
+        })
+    }
+
+    #[derive(Debug)]
+    struct PinnedCertVerifier {
+        expected: Vec<u8>,
+    }
+
+    impl ServerCertVerifier for PinnedCertVerifier {
+        fn verify_server_cert(
+            &self, end_entity: &CertificateDer<'_>, _intermediates: &[CertificateDer<'_>], _server_name: &ServerName<'_>, _ocsp_response: &[u8], _now: UnixTime,
+        ) -> Result<ServerCertVerified, RustlsError> {
+            if end_entity.as_ref() == self.expected.as_slice() {
+                Ok(ServerCertVerified::assertion())
+            } else {
+                Err(RustlsError::InvalidCertificate(quinn::rustls::CertificateError::UnknownIssuer))
+            }
+        }
+
+        fn verify_tls12_signature(&self, _message: &[u8], _cert: &CertificateDer<'_>, _dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, RustlsError> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(&self, _message: &[u8], _cert: &CertificateDer<'_>, _dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, RustlsError> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            vec![SignatureScheme::ECDSA_NISTP256_SHA256, SignatureScheme::ECDSA_NISTP384_SHA384, SignatureScheme::ED25519]
+        }
+    }
+
+    fn build_server_config() -> Result<(ServerConfig, Vec<u8>), String> {
+        let cert_der = decode_b64(TEST_CERT_B64)?;
+        let key_der = decode_b64(TEST_KEY_B64)?;
+        let mut tls_server = quinn::rustls::ServerConfig::builder_with_provider(crypto_provider())
+            .with_protocol_versions(&[&quinn::rustls::version::TLS13])
+            .map_err(|e| format!("tls13 server config: {e}"))?
+            .with_no_client_auth()
+            .with_single_cert(vec![CertificateDer::from(cert_der.clone())], PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der)))
+            .map_err(|e| format!("tls cert/key: {e}"))?;
+        tls_server.alpn_protocols = vec![b"h3".to_vec()];
+        let quic_srv = QuicServerConfig::try_from(tls_server).map_err(|e| format!("quic server config: {e}"))?;
+        Ok((ServerConfig::with_crypto(Arc::new(quic_srv)), cert_der))
+    }
+
+    async fn handle_request_stream(mut stream: QuinnH3BidiStream) {
+        let mut is_head = false;
+        let mut saw_headers = false;
+        let mut body = Vec::new();
+        while let Ok(Some(frame)) = stream.recv_frame().await {
+            match frame {
+                QuinnH3StreamFrame::RequestHeaders(req) => {
+                    saw_headers = true;
+                    is_head = req.headers.iter().any(|(n, v)| n == b":method" && v == b"HEAD");
+                }
+                QuinnH3StreamFrame::Data { data, .. } => body.extend_from_slice(&data),
+                _ => {}
+            }
+        }
+        if !saw_headers {
+            return;
+        }
+        let resp_body = if is_head {
+            &[][..]
+        } else if !body.is_empty() {
+            &body[..]
+        } else {
+            H3_GET_BODY
+        };
+        let cl = resp_body.len().to_string();
+        let resp_hdrs: [(&[u8], &[u8]); 4] = [(b":status", b"200"), (b"server", b"marbhttp-h3"), (b"content-type", b"text/plain"), (b"content-length", cl.as_bytes())];
+        if resp_body.is_empty() {
+            let _ = stream.send_response(&resp_hdrs, true).await;
+        } else if stream.send_response(&resp_hdrs, false).await.is_ok() {
+            let _ = stream.send_data(resp_body, true).await;
+        }
+    }
+
+    async fn serve_h3_quic_conn(conn: quinn::Connection) {
+        let Ok(h3) = QuinnH3Connection::new_server(conn, H3Config::new()) else {
+            return;
+        };
+        if h3.open_control_streams().await.is_err() {
+            return;
+        }
+        let uni_h3 = h3.clone();
+        let uni_task = tokio::spawn(async move {
+            let _ = uni_h3.drive_uni_streams().await;
+        });
+        while let Ok(stream) = h3.accept_request_stream().await {
+            tokio::spawn(handle_request_stream(stream));
+        }
+        uni_task.abort();
+    }
+
+    pub fn run_h3_quic_server(addr: &str) -> Result<(), String> {
+        let bind_addr: SocketAddr = addr.parse().map_err(|e| format!("invalid --h3-quic-server addr '{addr}': {e}"))?;
+        let (server_cfg, _) = build_server_config()?;
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| format!("tokio runtime: {e}"))?;
+        rt.block_on(async move {
+            let endpoint = Endpoint::server(server_cfg, bind_addr).map_err(|e| format!("bind quic {bind_addr}: {e}"))?;
+            let local = endpoint.local_addr().map_err(|e| e.to_string())?;
+            eprintln!("[proto_harness] h3-quic (TLS 1.3 + ALPN h3) listening on {local}");
+            while let Some(incoming) = endpoint.accept().await {
+                tokio::spawn(async move {
+                    if let Ok(conn) = incoming.await {
+                        serve_h3_quic_conn(conn).await;
+                    }
+                });
+            }
+            Ok(())
+        })
+    }
+
+    pub fn verify_h3_quic_loopback() -> Result<(), String> {
+        let (server_cfg, cert_der) = build_server_config()?;
+        let mut tls_client = quinn::rustls::ClientConfig::builder_with_provider(crypto_provider())
+            .with_protocol_versions(&[&quinn::rustls::version::TLS13])
+            .map_err(|e| format!("tls13 client config: {e}"))?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(PinnedCertVerifier { expected: cert_der }))
+            .with_no_client_auth();
+        tls_client.alpn_protocols = vec![b"h3".to_vec()];
+        let client_cfg = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls_client).map_err(|e| format!("quic client config: {e}"))?));
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| format!("tokio runtime: {e}"))?;
+        rt.block_on(async move {
+            let bind_addr: SocketAddr = "127.0.0.1:0".parse().map_err(|e| format!("addr: {e}"))?;
+            let server_ep = Endpoint::server(server_cfg, bind_addr).map_err(|e| format!("quic server bind: {e}"))?;
+            let server_addr = server_ep.local_addr().map_err(|e| e.to_string())?;
+            let server_task = tokio::spawn({
+                let ep = server_ep.clone();
+                async move {
+                    if let Some(inc) = ep.accept().await
+                        && let Ok(conn) = inc.await
+                    {
+                        serve_h3_quic_conn(conn).await;
+                    }
+                }
+            });
+
+            let mut client_ep = Endpoint::client(bind_addr).map_err(|e| format!("quic client bind: {e}"))?;
+            client_ep.set_default_client_config(client_cfg);
+            let raw_conn = tokio::time::timeout(Duration::from_secs(5), client_ep.connect(server_addr, "example.com").map_err(|e| format!("quic connect: {e}"))?)
+                .await
+                .map_err(|_| "quic connect timed out".to_string())?
+                .map_err(|e| format!("quic handshake: {e}"))?;
+            let client = QuinnH3Connection::new_client(raw_conn, H3Config::new()).map_err(|e| format!("h3 client: {e:?}"))?;
+            client.open_control_streams().await.map_err(|e| format!("client control streams: {e:?}"))?;
+            let cli_uni = {
+                let c = client.clone();
+                tokio::spawn(async move {
+                    let _ = c.drive_uni_streams().await;
+                })
+            };
+
+            // 1. Live QUIC+TLS HTTP/3 GET /
+            let mut s1 = client.open_request_stream().await.map_err(|e| format!("open GET stream: {e:?}"))?;
+            s1.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/")], true).await.map_err(|e| format!("send GET: {e:?}"))?;
+            let (mut got_200, mut body1) = (false, Vec::new());
+            while let Some(frame) = tokio::time::timeout(Duration::from_secs(3), s1.recv_frame()).await.map_err(|_| "GET recv timeout".to_string())?.map_err(|e| format!("GET recv: {e:?}"))? {
+                match frame {
+                    QuinnH3StreamFrame::ResponseHeaders(resp) => got_200 = resp.status == 200,
+                    QuinnH3StreamFrame::Data { data, .. } => body1.extend_from_slice(&data),
+                    _ => {}
+                }
+            }
+            if !got_200 || body1 != H3_GET_BODY {
+                return Err(format!("H3 QUIC GET mismatch: status200={got_200} body={body1:?}"));
+            }
+
+            // 2. Live QUIC+TLS HTTP/3 POST /echo
+            let mut s2 = client.open_request_stream().await.map_err(|e| format!("open POST stream: {e:?}"))?;
+            s2.send_request(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/echo")], false).await.map_err(|e| format!("send POST headers: {e:?}"))?;
+            s2.send_data(b"quic-tls-echo", true).await.map_err(|e| format!("send POST body: {e:?}"))?;
+            let (mut got_200_post, mut body2) = (false, Vec::new());
+            while let Some(frame) = tokio::time::timeout(Duration::from_secs(3), s2.recv_frame()).await.map_err(|_| "POST recv timeout".to_string())?.map_err(|e| format!("POST recv: {e:?}"))? {
+                match frame {
+                    QuinnH3StreamFrame::ResponseHeaders(resp) => got_200_post = resp.status == 200,
+                    QuinnH3StreamFrame::Data { data, .. } => body2.extend_from_slice(&data),
+                    _ => {}
+                }
+            }
+            if !got_200_post || body2 != b"quic-tls-echo" {
+                return Err(format!("H3 QUIC POST mismatch: status200={got_200_post} body={body2:?}"));
+            }
+
+            client.close(marbhttp_h3::H3ErrorCode::NoError, b"done");
+            cli_uni.abort();
+            server_ep.close(0u32.into(), b"done");
+            let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+            Ok(())
+        })
+    }
+}
+
+#[cfg(not(feature = "h3-quic"))]
+mod h3_quic {
+    pub fn run_h3_quic_server(_addr: &str) -> Result<(), String> {
+        Err("proto_harness was built without the 'h3-quic' feature; rebuild with: cargo run --release -p bench --features h3-quic --bin proto_harness -- --h3-quic-server <addr>".into())
     }
 }
 
@@ -294,11 +563,13 @@ mod tests {
     use super::*;
     items! {
         #[test] fn proto_harness_self_test_passes() { run_self_test().unwrap(); }
+        #[cfg(feature = "h3-quic")]
+        #[test] fn proto_harness_h3_quic_loopback_passes() { h3_quic::verify_h3_quic_loopback().unwrap(); }
         #[test] fn proto_harness_cli_supports_inline_and_separate_flags() {
-            for (a, e) in [(&[][..], ProtoCmd::Help), (&["-h"], ProtoCmd::Help), (&["--help"], ProtoCmd::Help), (&["--self-test"], ProtoCmd::SelfTest), (&["--stdin", "h1"], ProtoCmd::Stdin("h1".into())), (&["--stdin=h3"], ProtoCmd::Stdin("h3".into())), (&["--tcp-server"], ProtoCmd::TcpServer("127.0.0.1:18080".into())), (&["--tcp-server", "127.0.0.1:9000"], ProtoCmd::TcpServer("127.0.0.1:9000".into())), (&["--tcp-server=127.0.0.1:9001"], ProtoCmd::TcpServer("127.0.0.1:9001".into())), (&["--h2-tcp-server"], ProtoCmd::H2TcpServer("127.0.0.1:18082".into())), (&["--h2-tcp-server=127.0.0.1:9002"], ProtoCmd::H2TcpServer("127.0.0.1:9002".into())), (&["--h3-udp-server"], ProtoCmd::H3UdpServer("127.0.0.1:18083".into())), (&["--h3-udp-server=127.0.0.1:9003"], ProtoCmd::H3UdpServer("127.0.0.1:9003".into())), (&["--httpbin-server"], ProtoCmd::HttpbinServer("127.0.0.1:18084".into())), (&["--httpbin-server=127.0.0.1:9004"], ProtoCmd::HttpbinServer("127.0.0.1:9004".into())), (&["--emit-qlog=/tmp/a.sqlog"], ProtoCmd::EmitQlog("/tmp/a.sqlog".into())), (&["--dump-grammar-seeds", "/tmp/seeds"], ProtoCmd::DumpGrammarSeeds("/tmp/seeds".into())), (&["--dump-grammar-seeds=/tmp/seeds"], ProtoCmd::DumpGrammarSeeds("/tmp/seeds".into()))] { assert_eq!(parse_cli_args(a.iter().copied()), Ok(e)); }
+            for (a, e) in [(&[][..], ProtoCmd::Help), (&["-h"], ProtoCmd::Help), (&["--help"], ProtoCmd::Help), (&["--self-test"], ProtoCmd::SelfTest), (&["--stdin", "h1"], ProtoCmd::Stdin("h1".into())), (&["--stdin=h3"], ProtoCmd::Stdin("h3".into())), (&["--tcp-server"], ProtoCmd::TcpServer("127.0.0.1:18080".into())), (&["--tcp-server", "127.0.0.1:9000"], ProtoCmd::TcpServer("127.0.0.1:9000".into())), (&["--tcp-server=127.0.0.1:9001"], ProtoCmd::TcpServer("127.0.0.1:9001".into())), (&["--h2-tcp-server"], ProtoCmd::H2TcpServer("127.0.0.1:18082".into())), (&["--h2-tcp-server=127.0.0.1:9002"], ProtoCmd::H2TcpServer("127.0.0.1:9002".into())), (&["--h3-udp-server"], ProtoCmd::H3UdpServer("127.0.0.1:18083".into())), (&["--h3-udp-server=127.0.0.1:9003"], ProtoCmd::H3UdpServer("127.0.0.1:9003".into())), (&["--h3-quic-server"], ProtoCmd::H3QuicServer("127.0.0.1:18443".into())), (&["--h3-quic-server=127.0.0.1:9443"], ProtoCmd::H3QuicServer("127.0.0.1:9443".into())), (&["--httpbin-server"], ProtoCmd::HttpbinServer("127.0.0.1:18084".into())), (&["--httpbin-server=127.0.0.1:9004"], ProtoCmd::HttpbinServer("127.0.0.1:9004".into())), (&["--emit-qlog=/tmp/a.sqlog"], ProtoCmd::EmitQlog("/tmp/a.sqlog".into())), (&["--dump-grammar-seeds", "/tmp/seeds"], ProtoCmd::DumpGrammarSeeds("/tmp/seeds".into())), (&["--dump-grammar-seeds=/tmp/seeds"], ProtoCmd::DumpGrammarSeeds("/tmp/seeds".into()))] { assert_eq!(parse_cli_args(a.iter().copied()), Ok(e)); }
         }
         #[test] fn proto_harness_cli_rejects_unknown_and_trailing_flags() {
-            for b in [&["--unknown"][..], &["--self-test", "--extra"], &["--self-test=1"], &["--help", "--extra"], &["--stdin"], &["--stdin="], &["--stdin=bogus"], &["--stdin", "h1", "--extra"], &["--stdin=h1", "extra"], &["--emit-qlog"], &["--emit-qlog="], &["--emit-qlog", "a.sqlog", "extra"], &["--dump-grammar-seeds"], &["--dump-grammar-seeds="], &["--dump-grammar-seeds=/tmp/s", "--extra"], &["--tcp-server="], &["--tcp-server", "--extra"], &["--h2-tcp-server="], &["--h2-tcp-server", "--extra"], &["--h3-udp-server="], &["--h3-udp-server", "--extra"], &["--httpbin-server="], &["--httpbin-server", "--extra"]] { assert!(parse_cli_args(b.iter().copied()).is_err(), "{b:?}"); }
+            for b in [&["--unknown"][..], &["--self-test", "--extra"], &["--self-test=1"], &["--help", "--extra"], &["--stdin"], &["--stdin="], &["--stdin=bogus"], &["--stdin", "h1", "--extra"], &["--stdin=h1", "extra"], &["--emit-qlog"], &["--emit-qlog="], &["--emit-qlog", "a.sqlog", "extra"], &["--dump-grammar-seeds"], &["--dump-grammar-seeds="], &["--dump-grammar-seeds=/tmp/s", "--extra"], &["--tcp-server="], &["--tcp-server", "--extra"], &["--h2-tcp-server="], &["--h2-tcp-server", "--extra"], &["--h3-udp-server="], &["--h3-udp-server", "--extra"], &["--h3-quic-server="], &["--h3-quic-server", "--extra"], &["--httpbin-server="], &["--httpbin-server", "--extra"]] { assert!(parse_cli_args(b.iter().copied()).is_err(), "{b:?}"); }
         }
         #[test] fn proto_harness_stdin_mode_returns_nonzero_on_invalid_input() {
             for &(m, b, e) in &[("h1", &b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"[..], ExitCode::SUCCESS), ("h1", b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", ExitCode::FAILURE), ("uri", b"http://evil.com\\@good.com/", ExitCode::FAILURE), ("range", b"items=0-1", ExitCode::FAILURE), ("chunked", b"ZZ\r\n", ExitCode::FAILURE), ("bogus", b"", ExitCode::from(2))] { assert_eq!(run_stdin_bytes(m, b), e); }

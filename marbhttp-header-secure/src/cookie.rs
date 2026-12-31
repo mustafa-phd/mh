@@ -656,8 +656,8 @@ const fn same_site_attr(ss: SameSite) -> &'static [u8] {
         SameSite::None => b"; SameSite=None",
     }
 }
-static DAYS_4: [[u8; 4]; 7] = [*b"Sun,", *b"Mon,", *b"Tue,", *b"Wed,", *b"Thu,", *b"Fri,", *b"Sat,"];
-static MONTHS_4: [[u8; 4]; 12] = [*b"Jan ", *b"Feb ", *b"Mar ", *b"Apr ", *b"May ", *b"Jun ", *b"Jul ", *b"Aug ", *b"Sep ", *b"Oct ", *b"Nov ", *b"Dec "];
+static DAYS_4: crate::Aligned64<[[u8; 4]; 7]> = crate::Aligned64([*b"Sun,", *b"Mon,", *b"Tue,", *b"Wed,", *b"Thu,", *b"Fri,", *b"Sat,"]);
+static MONTHS_4: crate::Aligned64<[[u8; 4]; 12]> = crate::Aligned64([*b"Jan ", *b"Feb ", *b"Mar ", *b"Apr ", *b"May ", *b"Jun ", *b"Jul ", *b"Aug ", *b"Sep ", *b"Oct ", *b"Nov ", *b"Dec "]);
 #[inline(always)]
 const fn is_day3(b: &[u8]) -> bool {
     matches!(&[b[0], b[1], b[2]], b"Sun" | b"Mon" | b"Tue" | b"Wed" | b"Thu" | b"Fri" | b"Sat")
@@ -666,7 +666,7 @@ const fn is_day3(b: &[u8]) -> bool {
 const fn parse_month3(b: &[u8]) -> Option<u8> {
     let mut i = 0;
     while i < 12 {
-        let m = MONTHS_4[i];
+        let m = MONTHS_4.0[i];
         if b[0] == m[0] && b[1] == m[1] && b[2] == m[2] {
             return Some((i + 1) as u8);
         }
@@ -825,8 +825,8 @@ impl HttpDate {
         const fn d2(v: u8) -> [u8; 2] {
             [b'0' + (v / 10), b'0' + (v % 10)]
         }
-        let day4 = DAYS_4[((civil_era_doe(self.year, self.month, self.day).1 + 3) % 7) as usize];
-        let mon4 = MONTHS_4[(self.month - 1) as usize];
+        let day4 = DAYS_4.0[((civil_era_doe(self.year, self.month, self.day).1 + 3) % 7) as usize];
+        let mon4 = MONTHS_4.0[(self.month - 1) as usize];
         let (d, y_hi, y_lo, h, m, s) = (d2(self.day), d2((self.year / 100) as u8), d2((self.year % 100) as u8), d2(self.hour), d2(self.minute), d2(self.second));
         Some([
             day4[0], day4[1], day4[2], day4[3], b' ', d[0], d[1], b' ', mon4[0], mon4[1], mon4[2], mon4[3], y_hi[0], y_hi[1], y_lo[0], y_lo[1], b' ', h[0], h[1], b':', m[0], m[1], b':', s[0], s[1], b' ', b'G', b'M',
@@ -1490,7 +1490,7 @@ mod jar {
                 _ => same_site || top_level_safe_navigation,
             }
         }
-        #[inline(always)]
+        #[inline]
         fn as_ref<'a>(self, buf: &'a [u8], partitions: Option<&'a PartitionTable>) -> StoredCookieRef<'a> {
             StoredCookieRef {
                 name: self.name.as_slice(buf),
@@ -1839,7 +1839,7 @@ mod jar {
                 self.secure_bucket_head = bucket as u32;
             }
         }
-        #[inline(always)]
+        #[inline]
         fn dec_bucket_secure(&mut self, bucket: usize) {
             let next_cnt = self.domains.vals[bucket].secure_count.saturating_sub(1);
             self.domains.vals[bucket].secure_count = next_cnt;
@@ -1861,7 +1861,7 @@ mod jar {
                 self.domains.vals[bucket].next_secure = COOKIE_SLOT_NONE;
             }
         }
-        #[inline(always)]
+        #[inline]
         fn delete_empty_domain_bucket(&mut self, bucket: usize) {
             if self.domains.vals[bucket].count == 0 {
                 let chains = &mut self.domains.vals;
@@ -2004,7 +2004,7 @@ mod jar {
             }
             false
         }
-        #[inline(always)]
+        #[inline]
         fn visit_domain_suffix_buckets(&self, host: &[u8], host_is_ip: bool, mut f: impl FnMut(usize, bool, usize) -> bool) -> bool {
             let mut suffix_start = 0usize;
             loop {

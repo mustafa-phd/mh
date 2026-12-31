@@ -12,7 +12,7 @@ use marbhttp_header_secure::cookie::parse_cookies;
 use marbhttp_header_secure::{canonical_reason, SecureOutcome};
 
 use super::assets;
-use super::json::{write_json_str, write_kv_map, write_pretty_json, write_str_map};
+use super::json::{write_json_str, write_kv_map, write_kv_map_opt, write_pretty_json, write_str_map, write_str_map_opt};
 use super::mt19937::{append_fast_random_bytes, append_seeded_py_bytes, append_seeded_py_bytes_slice, generate_hex32, generate_uuid_v4, next_entropy_u64};
 use super::parity::{
     accepts_any_type, caller_may_not_set, contains_header_ctl, content_type_refusal, cookie_attribute_name, cookie_domain_error, cookie_input_error, encode_location_uri, escape_html, format_py_g, format_set_cookie,
@@ -691,9 +691,9 @@ fn handle_stream_json(state: &mut ConnState, ctx: &ReqCtx<'_>, n: usize) -> Disp
         state.json_buf.extend_from_slice(b"{\"url\": ");
         write_json_str(&mut state.json_buf, &url);
         state.json_buf.extend_from_slice(b", \"args\": ");
-        write_compact_kv(&mut state.json_buf, &args);
+        write_kv_map_opt(&mut state.json_buf, &args, None);
         state.json_buf.extend_from_slice(b", \"headers\": ");
-        write_compact_str_map(&mut state.json_buf, &hdrs);
+        write_str_map_opt(&mut state.json_buf, &hdrs, None);
         state.json_buf.extend_from_slice(b", \"origin\": ");
         write_json_str(&mut state.json_buf, &origin);
         let _ = writeln!(state.json_buf, ", \"id\": {i}}}");
@@ -1461,25 +1461,15 @@ fn digest_hash_bytes(alg: &str, data: &[u8]) -> String {
         "SHA-256" => {
             let mut h = Sha256::new();
             h.update(data);
-            hex_encode(&h.finalize())
+            crate::encode_hex_lower(&h.finalize())
         }
         "SHA-512" => {
             let mut h = Sha512::new();
             h.update(data);
-            hex_encode(&h.finalize())
+            crate::encode_hex_lower(&h.finalize())
         }
-        _ => hex_encode(&md5_digest(data)),
+        _ => crate::encode_hex_lower(&md5_digest(data)),
     }
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        s.push(HEX[(b >> 4) as usize] as char);
-        s.push(HEX[(b & 0xf) as usize] as char);
-    }
-    s
 }
 
 /// Pure-Rust RFC 1321 MD5 used solely for `/digest-auth` with `algorithm=MD5`.
@@ -2267,29 +2257,9 @@ fn encode_base64_into(src: &[u8], out: &mut String) {
     if src.is_empty() {
         return;
     }
-    let enc_len = src.len().div_ceil(3) * 4;
-    let mut buf = vec![0u8; enc_len];
-    let (rem, written) = mh_base64::encode_slice(src, &mut buf);
-    if !rem.is_empty() {
-        let mut tail = [0u8; 4];
-        match rem.len() {
-            1 => {
-                tail[0] = mh_base64::ct_enc(rem[0] >> 2);
-                tail[1] = mh_base64::ct_enc((rem[0] & 0x03) << 4);
-                tail[2] = b'=';
-                tail[3] = b'=';
-            }
-            2 => {
-                tail[0] = mh_base64::ct_enc(rem[0] >> 2);
-                tail[1] = mh_base64::ct_enc(((rem[0] & 0x03) << 4) | (rem[1] >> 4));
-                tail[2] = mh_base64::ct_enc((rem[1] & 0x0f) << 2);
-                tail[3] = b'=';
-            }
-            _ => {}
-        }
-        buf[written..written + 4].copy_from_slice(&tail);
-    }
-    if let Ok(s) = std::str::from_utf8(&buf) {
+    let mut buf = vec![0u8; src.len().div_ceil(3) * 4];
+    let n = mh_base64::encode_standard(src, &mut buf);
+    if let Ok(s) = std::str::from_utf8(&buf[..n]) {
         out.push_str(s);
     }
 }
@@ -2309,76 +2279,22 @@ fn decode_base64_urlsafe(input: &[u8]) -> Option<Vec<u8>> {
     if norm.is_empty() {
         return Some(Vec::new());
     }
-    if !norm.len().is_multiple_of(4) {
-        return None;
-    }
     let pad = mh_base64::pad_len(&norm)?;
-    let mut out = Vec::with_capacity((norm.len() / 4) * 3);
-    let n_quads = norm.len() / 4;
-    for q in 0..n_quads {
-        let off = q * 4;
-        let is_last = q + 1 == n_quads;
-        let (v0, e0) = mh_base64::ct_val(norm[off]);
-        let (v1, e1) = mh_base64::ct_val(norm[off + 1]);
-        if (e0 | e1) != 0 {
+    let len = norm.len();
+    if pad > 0 {
+        let idx = len - pad - 1;
+        let (v, e) = mh_base64::ct_val(norm[idx]);
+        if e != 0 {
             return None;
         }
-        if is_last && pad == 2 {
-            out.push((v0 << 2) | (v1 >> 4));
-        } else if is_last && pad == 1 {
-            let (v2, e2) = mh_base64::ct_val(norm[off + 2]);
-            if e2 != 0 {
-                return None;
-            }
-            out.push((v0 << 2) | (v1 >> 4));
-            out.push((v1 << 4) | (v2 >> 2));
-        } else {
-            let (v2, e2) = mh_base64::ct_val(norm[off + 2]);
-            let (v3, e3) = mh_base64::ct_val(norm[off + 3]);
-            if (e2 | e3) != 0 {
-                return None;
-            }
-            let mut triple = [0u8; 3];
-            mh_base64::decode_quad([v0, v1, v2, v3], &mut triple);
-            out.extend_from_slice(&triple);
-        }
+        let mask = if pad == 2 { !0x0F } else { !0x03 };
+        norm[idx] = mh_base64::ct_enc(v & mask);
     }
+    let mut out = vec![0u8; (len / 4) * 3];
+    let (n, bad) = mh_base64::decode_standard_ct(&norm, &mut out)?;
+    if bad != 0 {
+        return None;
+    }
+    out.truncate(n);
     Some(out)
-}
-
-fn write_compact_kv(out: &mut Vec<u8>, pairs: &[(String, Vec<String>)]) {
-    out.push(b'{');
-    for (idx, (k, vals)) in pairs.iter().enumerate() {
-        if idx > 0 {
-            out.extend_from_slice(b", ");
-        }
-        write_json_str(out, k);
-        out.extend_from_slice(b": ");
-        if vals.len() == 1 {
-            write_json_str(out, &vals[0]);
-        } else {
-            out.push(b'[');
-            for (vi, v) in vals.iter().enumerate() {
-                if vi > 0 {
-                    out.extend_from_slice(b", ");
-                }
-                write_json_str(out, v);
-            }
-            out.push(b']');
-        }
-    }
-    out.push(b'}');
-}
-
-fn write_compact_str_map(out: &mut Vec<u8>, pairs: &[(String, String)]) {
-    out.push(b'{');
-    for (idx, (k, v)) in pairs.iter().enumerate() {
-        if idx > 0 {
-            out.extend_from_slice(b", ");
-        }
-        write_json_str(out, k);
-        out.extend_from_slice(b": ");
-        write_json_str(out, v);
-    }
-    out.push(b'}');
 }

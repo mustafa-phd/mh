@@ -84,11 +84,15 @@ ae_flag_fns!(
         DEFLATE = 1 << 3, "Bitmask flag for `deflate`."; deflate, "Returns `true` if `deflate` was explicitly accepted (`q > 0`) and not rejected.";
         IDENTITY = 1 << 4, "Bitmask flag for `identity`."; identity, "Returns `true` if `identity` was explicitly listed with `q > 0` and not rejected.";
         WILDCARD = 1 << 5, "Bitmask flag for `*` (wildcard)."; wildcard, "Returns `true` if `*` was listed with `q > 0` and not rejected."; );
-static CODING_BYTES: &[u8; 26] = b"gzipbrzstddeflateidentity*";
-static CODING_OFFS: [u8; 7] = [0, 4, 6, 10, 17, 25, 26];
+#[repr(C, align(64))]
+struct CodingTable {
+    bytes: [u8; 26],
+    offs: [u8; 7],
+}
+static CODING_TABLE: CodingTable = CodingTable { bytes: *b"gzipbrzstddeflateidentity*", offs: [0, 4, 6, 10, 17, 25, 26] };
 #[inline(always)]
 fn coding_name(idx: usize) -> &'static [u8] {
-    &CODING_BYTES[CODING_OFFS[idx] as usize..CODING_OFFS[idx + 1] as usize]
+    &CODING_TABLE.bytes[CODING_TABLE.offs[idx] as usize..CODING_TABLE.offs[idx + 1] as usize]
 }
 impl AcceptEncoding {
     #[doc = "Encodes this `Accept-Encoding` header value into `out` without allocation."]

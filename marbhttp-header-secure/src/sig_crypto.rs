@@ -29,8 +29,8 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 // SHA-256 (FIPS 180-4) & HMAC-SHA256 (RFC 2104)
 // ============================================================================
 
-/// FIPS 180-4 SHA-256 round constants.
-pub static SHA256_K: [u32; 64] = [
+/// FIPS 180-4 SHA-256 round constants (64-byte aligned).
+pub static SHA256_K: crate::Aligned64<[u32; 64]> = crate::Aligned64([
     0x428a_2f98,
     0x7137_4491,
     0xb5c0_fbcf,
@@ -95,7 +95,7 @@ pub static SHA256_K: [u32; 64] = [
     0xa450_6ceb,
     0xbef9_a3f7,
     0xc671_78f2,
-];
+]);
 macro_rules! def_sha2_hmac {
     (
         struct $name:ident, word = $word:ty, word_bytes = $wb:literal,
@@ -244,8 +244,8 @@ def_sha2_hmac! {
 // SHA-512 (FIPS 180-4) & HMAC-SHA512 (RFC 2104)
 // ============================================================================
 
-/// FIPS 180-4 SHA-512 round constants.
-pub static SHA512_K: [u64; 80] = [
+/// FIPS 180-4 SHA-512 round constants (64-byte aligned).
+pub static SHA512_K: crate::Aligned64<[u64; 80]> = crate::Aligned64([
     0x428a_2f98_d728_ae22,
     0x7137_4491_23ef_65cd,
     0xb5c0_fbcf_ec4d_3b2f,
@@ -326,7 +326,7 @@ pub static SHA512_K: [u64; 80] = [
     0x597f_299c_fc65_7e2a,
     0x5fcb_6fab_3ad6_faec,
     0x6c44_198c_4a47_5817,
-];
+]);
 def_sha2_hmac! {
     struct Sha512, word = u64, word_bytes = 8,
     block = 128, pad_lim = 112, digest = 64, rounds = 80, len_ty = u128, k = SHA512_K,
@@ -370,7 +370,7 @@ impl Fe {
         h[4] &= MASK51;
         Self(h)
     }
-    #[inline(always)]
+    #[inline]
     fn reduce_u128([mut t0, mut t1, mut t2, mut t3, mut t4]: [u128; 5]) -> Self {
         let mut r0 = (t0 as u64) & MASK51;
         t1 += t0 >> 51;
@@ -661,7 +661,7 @@ impl Point {
     }
 }
 /// Group order `L = 2^252 + 27742317777372353535851937790883648493` in 4 little-endian `u64` limbs.
-static SCALAR_L: [u64; 4] = [0x5812_631a_5cf5_d3ed, 0x14de_f9de_a2f7_9cd6, 0x0000_0000_0000_0000, 0x1000_0000_0000_0000];
+static SCALAR_L: crate::Aligned64<[u64; 4]> = crate::Aligned64([0x5812_631a_5cf5_d3ed, 0x14de_f9de_a2f7_9cd6, 0x0000_0000_0000_0000, 0x1000_0000_0000_0000]);
 /// Decodes a 32-byte little-endian integer into 4 `u64` limbs.
 #[inline]
 fn bytes32_to_limbs4(s: &[u8; 32]) -> [u64; 4] {

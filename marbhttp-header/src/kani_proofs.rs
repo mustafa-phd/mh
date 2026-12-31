@@ -15,6 +15,10 @@ use super::{
     avx2_align32_advance, avx2_ctl_tail_plan, hdr_tail_window, merge_range_pair, range_dec_shift32, range_dec_shift64, range_ows_span_clean, range_pair_shift, range_tail_shift, shift_range_tail, Avx2CtlTailPlan,
     MAX_TOTAL,
 };
+#[cfg(all(target_arch = "x86_64", any(feature = "simd-tier-override", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")))))]
+use super::{pack_secure_req_native, pack_secure_resp_native, MAX_SECURE_NATIVE_TOTAL};
+#[cfg(all(target_arch = "x86_64", any(feature = "simd-tier-override", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")))))]
+use crate::span::Span;
 
 /// Proves that `range_tail_shift` and `shift_range_tail` keep shift counts strictly `< 32`
 /// and tail window loads strictly within `[0..len)` for both 16-byte (SSE2) and 32-byte (AVX2) windows.
@@ -153,7 +157,9 @@ fn kani_range_ows_span_and_chunk_shifts_in_bounds() {
 
 /// Proves the native AVX2 CTL-first header loop main-window pointer invariants:
 /// under `32 <= total <= MAX_TOTAL`, `chunk_base + 64 <= total.saturating_sub(20)`, `bit < 64`,
-/// and `line_start <= chunk_base + bit`, every unaligned/SIMD read in the main loop stays strictly within `0..total`.
+/// and `line_start <= chunk_base + bit`, every unaligned/SIMD read in the main loop (both the
+/// 16-byte `alnum_dash_mask_16` fast path and the guarded `line_start + 36 <= total` second stage)
+/// stays strictly within `0..total`.
 #[cfg(target_arch = "x86_64")]
 #[kani::proof]
 fn kani_avx2_ctl_main_loop_pointer_bounds() {
@@ -176,19 +182,21 @@ fn kani_avx2_ctl_main_loop_pointer_bounds() {
     assert!(at + 2 <= total);
     assert!(line_start + 16 <= total);
 
-    // If the first 16 bytes contained no non-alnum-dash (and `\r` is non-alnum-dash), `line_start + 16 <= at`,
-    // so the 16-byte extension load at `line_start + 16` stays strictly within `0..total`.
-    if line_start + 16 <= at {
+    // Stage 1: `1 <= nlen <= 15` -> 4-byte `: ` check at `line_start + nlen` is in bounds.
+    if (1..=15).contains(&nlen) {
+        let cp = line_start + nlen;
+        if cp <= at && at > line_start {
+            assert!(cp + 4 <= total);
+            assert!(at - 1 >= line_start && at - 1 < total);
+        }
+    } else if (16..=31).contains(&nlen) && line_start + 36 <= total {
+        // Stage 2: guarded by `line_start + 36 <= total` -> 16B load at `line_start + 16` and `u32` at `cp` are in bounds.
         assert!(line_start + 32 <= total);
-    }
-
-    // For any matched name length `1 <= nlen <= 31` with `cp = line_start + nlen <= at`:
-    // 4-byte `: ` + next-byte check at `cp` and trailing-space check at `at - 1` stay strictly within `0..total`.
-    kani::assume((1..=31).contains(&nlen));
-    let cp = line_start + nlen;
-    if cp <= at && at > line_start {
-        assert!(cp + 4 <= total);
-        assert!(at - 1 >= line_start && at - 1 < total);
+        let cp = line_start + nlen;
+        if cp <= at && at > line_start {
+            assert!(cp + 4 <= total);
+            assert!(at - 1 >= line_start && at - 1 < total);
+        }
     }
 }
 
@@ -300,4 +308,86 @@ fn kani_avx2_blank_search_align32_bounds() {
     let next_bp = bp + step;
     assert_eq!(addr.wrapping_add(next_bp) & 31, 0);
     assert!(next_bp + 256 <= total);
+}
+
+/// Proves that `pack_secure_req_native` and the unpacker in `span::try_secure_req_native`
+/// round-trip losslessly with zero bit-field overflow for all lengths up to `MAX_SECURE_NATIVE_TOTAL`.
+#[cfg(all(target_arch = "x86_64", any(feature = "simd-tier-override", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")))))]
+#[kani::proof]
+fn kani_pack_secure_req_native_roundtrip() {
+    let total: usize = kani::any();
+    let end: usize = kani::any();
+    let cnt: usize = kani::any();
+    let mlen: usize = kani::any();
+    let pe: usize = kani::any();
+    let ver: u8 = kani::any();
+    kani::assume((32..=MAX_SECURE_NATIVE_TOTAL).contains(&total));
+    kani::assume(end <= total);
+    kani::assume(cnt <= 64);
+    kani::assume((3..=7).contains(&mlen));
+    kani::assume(pe > mlen + 1 && pe + 11 < total);
+    kani::assume(ver <= 1);
+
+    let packed = pack_secure_req_native(end, cnt, mlen, pe, ver);
+    assert_eq!((packed & 0x1_ffff) as usize, end);
+    assert_eq!(((packed >> 17) & 0xff) as usize, cnt);
+    assert_eq!(((packed >> 25) & 7) as usize, mlen);
+    assert_eq!(((packed >> 28) & 0xffff) as usize, pe);
+    assert_eq!(((packed >> 44) & 1) as u8, ver);
+    assert!(pe >= mlen + 1);
+}
+
+/// Proves that `pack_secure_resp_native` and the unpacker in `span::try_secure_resp_native`
+/// round-trip losslessly with zero bit-field overflow for all lengths up to `MAX_SECURE_NATIVE_TOTAL`.
+#[cfg(all(target_arch = "x86_64", any(feature = "simd-tier-override", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")))))]
+#[kani::proof]
+fn kani_pack_secure_resp_native_roundtrip() {
+    let total: usize = kani::any();
+    let end: usize = kani::any();
+    let cnt: usize = kani::any();
+    let code: u16 = kani::any();
+    let ver: u8 = kani::any();
+    let roff: u32 = kani::any();
+    let rlen: u32 = kani::any();
+    kani::assume((32..=MAX_SECURE_NATIVE_TOTAL).contains(&total));
+    kani::assume(end <= total);
+    kani::assume(cnt <= 64);
+    kani::assume((100..=599).contains(&code));
+    kani::assume(ver <= 1);
+    kani::assume(roff <= 31);
+    kani::assume((roff as usize) + (rlen as usize) <= total);
+
+    let reason = Span { off: roff, len: rlen };
+    let packed = pack_secure_resp_native(end, cnt, code, ver, reason);
+    assert_eq!((packed & 0x1_ffff) as usize, end);
+    assert_eq!(((packed >> 17) & 0xff) as usize, cnt);
+    assert_eq!(((packed >> 25) & 0x3ff) as u16, code);
+    assert_eq!(((packed >> 35) & 1) as u8, ver);
+    assert_eq!(((packed >> 36) & 0x1f) as u32, roff);
+    assert_eq!(((packed >> 41) & 0xffff) as u32, rlen);
+}
+
+/// Proves shift and load window bounds for the single-chunk AVX2 range fast path (`16 <= len <= 38`).
+#[cfg(target_arch = "x86_64")]
+#[kani::proof]
+fn kani_range_single_avx2_shift_and_window_bounds() {
+    let len: usize = kani::any();
+    kani::assume((16..=38).contains(&len));
+    let rem = len - 6;
+    assert!((10..=32).contains(&rem));
+
+    if len >= 32 {
+        assert!(len - 32 + 32 == len);
+        let r = range_tail_shift(32, rem);
+        assert!(r < 32 && r as usize == 32 - rem);
+    } else if rem > 16 {
+        assert!(6 + 16 <= len);
+        assert!(len - 16 >= 6 && len - 16 + 16 == len);
+        let sh = range_pair_shift(16, rem);
+        assert!((1..16).contains(&sh) && sh as usize == rem - 16);
+    } else {
+        assert!(6 + rem >= 16);
+        let r = range_tail_shift(16, rem);
+        assert!(r < 16 && r as usize == 16 - rem);
+    }
 }

@@ -420,16 +420,38 @@ impl<'a> CspDirectiveEntry<'a> {
 pub struct CspSourceIter<'a> {
     rest: &'a [u8],
 }
+#[inline(always)]
+fn find_csp_ws(s: &[u8]) -> usize {
+    let mut i = 0usize;
+    while i + 8 <= s.len() {
+        let w = read_le_u64(s, i);
+        let m = _swar::word_has_mask(w, b' ') | _swar::word_has_mask(w, b'\t');
+        if m != 0 {
+            return i + (m.trailing_zeros() >> 3) as usize;
+        }
+        i += 8;
+    }
+    while i < s.len() && !is_csp_ws(s[i]) {
+        i += 1;
+    }
+    i
+}
 impl<'a> Iterator for CspSourceIter<'a> {
     type Item = &'a [u8];
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let s = trim_ows(self.rest);
+        let mut s = self.rest;
+        while let Some((&b, r)) = s.split_first() {
+            if !is_csp_ws(b) {
+                break;
+            }
+            s = r;
+        }
         if s.is_empty() {
             self.rest = b"";
             return None;
         }
-        let end = s.iter().position(|&b| is_csp_ws(b)).unwrap_or(s.len());
+        let end = find_csp_ws(s);
         self.rest = &s[end..];
         Some(&s[..end])
     }
@@ -446,7 +468,7 @@ fn split_directive_seg(seg: &[u8]) -> Option<(&[u8], &[u8])> {
     if trimmed.is_empty() {
         return None;
     }
-    let name_end = trimmed.iter().position(|&b| is_csp_ws(b)).unwrap_or(trimmed.len());
+    let name_end = find_csp_ws(trimmed);
     Some((&trimmed[..name_end], trim_ows(&trimmed[name_end..])))
 }
 impl<'a> Iterator for CspDirectiveIter<'a> {
@@ -483,6 +505,10 @@ impl<'a> CspPolicy<'a> {
         let bytes = self.raw;
         let len = bytes.len();
         let target_len = target.len();
+        if target_len == 0 {
+            return None;
+        }
+        let t0 = target[0] | 0x20;
         let mut i = 0usize;
         while i < len {
             while i < len && is_csp_ws(bytes[i]) {
@@ -495,16 +521,12 @@ impl<'a> CspPolicy<'a> {
                 i += 1;
                 continue;
             }
-            let name_start = i;
-            while i < len && !is_csp_ws(bytes[i]) && bytes[i] != b';' {
-                i += 1;
+            let after_name = i + target_len;
+            if after_name <= len && (bytes[i] | 0x20) == t0 && (after_name == len || is_csp_ws(bytes[after_name]) || bytes[after_name] == b';') && eq_ascii_ci_fast(&bytes[i..after_name], target) {
+                let seg_end = _swar::find_byte_from_swar(bytes, after_name, b';').unwrap_or(len);
+                return Some((&bytes[i..after_name], trim_ows(&bytes[after_name..seg_end])));
             }
-            let name = &bytes[name_start..i];
-            if name.len() == target_len && eq_ascii_ci_fast(name, target) {
-                let seg_end = _swar::find_byte_from_swar(bytes, i, b';').unwrap_or(len);
-                return Some((name, trim_ows(&bytes[i..seg_end])));
-            }
-            let Some(semi) = _swar::find_byte_from_swar(bytes, i, b';') else {
+            let Some(semi) = _swar::find_byte_from_swar(bytes, i + 1, b';') else {
                 break;
             };
             i = semi + 1;

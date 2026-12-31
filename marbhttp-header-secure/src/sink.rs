@@ -568,7 +568,7 @@ impl<'a, const N: usize> StageSink<'a, N> {
     }
     #[cold]
     #[inline(never)]
-    fn flush_inner(&mut self) -> Result<(), SinkOverflow> {
+    pub(crate) fn flush(&mut self) -> Result<(), SinkOverflow> {
         if self.pos > 0 {
             self.inner.try_extend_from_slice(&self.buf[..self.pos])?;
             self.pos = 0;
@@ -581,6 +581,58 @@ impl<'a, const N: usize> StageSink<'a, N> {
             self.inner.try_extend_from_slice(&self.buf[..self.pos])?;
         }
         Ok(())
+    }
+    #[inline(always)]
+    pub(crate) fn finish_with(mut self, tail: &[u8]) -> Result<(), SinkOverflow> {
+        self.try_extend_from_slice(tail)?;
+        self.finish()
+    }
+    #[inline(always)]
+    pub(crate) fn push_prefixed(&mut self, prefix: &[u8], val: &[u8]) -> Result<(), SinkOverflow> {
+        if self.pos + prefix.len().saturating_add(val.len()) <= N {
+            codec::copy_short_inline(&mut self.buf[self.pos..self.pos + prefix.len()], prefix);
+            self.pos += prefix.len();
+            codec::copy_short_inline(&mut self.buf[self.pos..self.pos + val.len()], val);
+            self.pos += val.len();
+            return Ok(());
+        }
+        self.try_extend_from_slice(prefix)?;
+        self.try_extend_from_slice(val)
+    }
+    #[inline(always)]
+    pub(crate) fn push_slices_known(&mut self, slices: &[&[u8]], total_len: usize) -> Result<(), SinkOverflow> {
+        if self.pos + total_len <= N {
+            for s in slices {
+                codec::copy_short_inline(&mut self.buf[self.pos..self.pos + s.len()], s);
+                self.pos += s.len();
+            }
+            return Ok(());
+        }
+        for s in slices {
+            self.try_extend_from_slice(s)?;
+        }
+        Ok(())
+    }
+    #[cold]
+    #[inline(never)]
+    fn push_hdr_slow(&mut self, n: &[u8], v: &[u8], step: usize) -> Result<(), SinkOverflow> {
+        self.flush()?;
+        if step <= N {
+            crate::http1_encode::write_hdr_to(&mut self.buf, &mut self.pos, n, v);
+            return Ok(());
+        }
+        self.try_extend_from_slice(n)?;
+        self.try_extend_from_slice(b": ")?;
+        self.try_extend_from_slice(v)?;
+        self.try_extend_from_slice(b"\r\n")
+    }
+    #[inline(always)]
+    pub(crate) fn push_hdr(&mut self, n: &[u8], v: &[u8], step: usize) -> Result<(), SinkOverflow> {
+        if self.pos + step <= N {
+            crate::http1_encode::write_hdr_to(&mut self.buf, &mut self.pos, n, v);
+            return Ok(());
+        }
+        self.push_hdr_slow(n, v, step)
     }
 }
 #[inline]
@@ -660,7 +712,7 @@ impl<const N: usize> ByteSink for StageSink<'_, N> {
     #[inline(always)]
     fn try_push(&mut self, b: u8) -> Result<(), SinkOverflow> {
         if self.pos == N {
-            self.flush_inner()?;
+            self.flush()?;
         }
         self.buf[self.pos] = b;
         self.pos += 1;
@@ -674,7 +726,7 @@ impl<const N: usize> ByteSink for StageSink<'_, N> {
             self.pos += len;
             return Ok(());
         }
-        self.flush_inner()?;
+        self.flush()?;
         if len <= N {
             codec::copy_short_inline(&mut self.buf[..len], bytes);
             self.pos = len;

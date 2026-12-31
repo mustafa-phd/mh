@@ -592,7 +592,7 @@ fn validate_connect_request((scheme, authority, path, protocol): PseudoParts<'_>
     }
     Ok(())
 }
-#[inline(always)]
+#[inline]
 fn validate_request_pseudos_final(
     method_sl: &[u8], pseudos: PseudoParts<'_>, has_host: bool, content_length: Option<u64>, (path_pchar_clean, check_path_value, allow_options_star_no_host): (bool, bool, bool), cfg: &SecureConfig,
 ) -> Result<(), BinaryHttpError> {
@@ -648,7 +648,7 @@ fn validate_host_header(buf: &[u8], value: &[u8], h_val: Span, is_sv: bool, auth
     st.host = Some(h_val);
     Ok(())
 }
-#[inline(always)]
+#[inline]
 fn walk_reg_slow(
     headers: &[Header], buf: &[u8], prov: ValidationProvenance, static_masks: bool, shift: usize, cfg: &SecureConfig, mut on_hdr: impl FnMut(&[u8], &[u8], Span, bool, bool) -> Result<(), BinaryHttpError>,
 ) -> Result<(), BinaryHttpError> {
@@ -734,7 +734,7 @@ fn check_host_auth_mismatch(a: &[u8], h: &[u8]) -> Result<(), BinaryHttpError> {
     bail_if!(!eq_ascii_ci_fast(a, h), BinaryHttpError::HeaderSecurity(SecureError::HostAuthorityMismatch));
     Ok(())
 }
-#[inline(always)]
+#[inline]
 fn walk_clean_fast(headers: &[Header], buf: &[u8], cfg: &SecureConfig, len_mask: u32, mut on_match: impl FnMut(&[u8], &[u8], Span) -> Result<(), BinaryHttpError>) -> Result<bool, BinaryHttpError> {
     let (blen, mn, mv, mut bad) = (buf.len() as u64, cfg.max_name as u64, cfg.max_value as u64, false);
     for &h in headers {
@@ -879,11 +879,8 @@ pub fn validate_request<const STATIC_MASKS: bool, const CHECK_PATH_VALUE: bool>(
 ) -> Result<BinaryRequestHead, BinaryHttpError> {
     validate_request_ex::<STATIC_MASKS, CHECK_PATH_VALUE, false>(headers, buf, provenance, cfg)
 }
-#[cold]
-#[inline(never)]
-fn validate_response_status_slow(h0: Header, buf: &[u8], cfg: &SecureConfig) -> Result<u16, BinaryHttpError> {
-    let (name, value) = (span_bytes(buf, h0.name)?, span_bytes(buf, h0.value)?);
-    bail_if!(name != b":status", BinaryHttpError::InvalidPseudoHeader);
+#[inline]
+fn validate_status_value(value: &[u8], cfg: &SecureConfig) -> Result<u16, BinaryHttpError> {
     if let Some(c) = parse_status(value)
         && 3 <= cfg.max_value
     {
@@ -891,6 +888,13 @@ fn validate_response_status_slow(h0: Header, buf: &[u8], cfg: &SecureConfig) -> 
     }
     validate_value(value, cfg)?;
     Err(BinaryHttpError::InvalidPseudoHeader)
+}
+#[cold]
+#[inline(never)]
+fn validate_response_status_slow(h0: Header, buf: &[u8], cfg: &SecureConfig) -> Result<u16, BinaryHttpError> {
+    let (name, value) = (span_bytes(buf, h0.name)?, span_bytes(buf, h0.value)?);
+    bail_if!(name != b":status", BinaryHttpError::InvalidPseudoHeader);
+    validate_status_value(value, cfg)
 }
 #[inline(never)]
 fn validate_response_core(
@@ -1265,15 +1269,8 @@ impl<'a> OutboundHeaderValidator<'a> {
             }
             OutboundMode::Response => {
                 bail_if!(name != b":status" || self.status.is_some(), BinaryHttpError::InvalidPseudoHeader);
-                if let Some(c) = parse_status(value)
-                    && 3 <= cfg.max_value
-                {
-                    self.status = Some(c);
-                    Ok(())
-                } else {
-                    validate_value(value, cfg)?;
-                    Err(BinaryHttpError::InvalidPseudoHeader)
-                }
+                self.status = Some(validate_status_value(value, cfg)?);
+                Ok(())
             }
             OutboundMode::Trailers => Err(BinaryHttpError::InvalidPseudoHeader),
         }
@@ -1447,7 +1444,7 @@ pub fn http1_target_to_path(target: &[u8]) -> (&[u8], &[u8]) {
 }
 #[cold]
 #[inline(never)]
-fn write_cookie_overflow(headers: &[Header], buf: &[u8], start_idx: usize, st: &mut crate::http1_encode::H1Stage<'_, dyn ByteSink + '_>) -> Result<(), BinaryHttpError> {
+fn write_cookie_overflow(headers: &[Header], buf: &[u8], start_idx: usize, st: &mut crate::sink::StageSink<'_, 512>) -> Result<(), BinaryHttpError> {
     for h in &headers[start_idx..] {
         if h.name.as_slice(buf) == b"cookie" {
             st.push_prefixed(b"; ", h.value.as_slice(buf))?;
@@ -1483,7 +1480,7 @@ fn write_http1_block<const TRUSTED: bool>(
     }
     let mut meta = H1BlockMeta { exact_total: 0, emitted_count: 0, content_length: None, host_span: None, expect_100: false };
     write_atomic(out, |o| {
-        let mut st = crate::http1_encode::H1Stage::new(o);
+        let mut st = crate::sink::StageSink::<512>::new(o);
         st.push_slices_known(prefix, prefix_len)?;
         let (mut nc_total, mut cookies, mut cookie_vlen, mut first_cookie, mut second_cookie_idx, mut hosts, mut cl_val, mut host_pos, mut expect_100) =
             (prefix_len, 0usize, 0usize, Span::default(), usize::MAX, 0usize, None::<u64>, None::<(usize, usize)>, false);
@@ -1561,9 +1558,9 @@ fn write_http1_block<const TRUSTED: bool>(
             if second_cookie_idx != usize::MAX {
                 write_cookie_overflow(headers, buf, second_cookie_idx, &mut st)?;
             }
-            st.finish(b"\r\n\r\n")?;
+            st.finish_with(b"\r\n\r\n")?;
         } else {
-            st.finish(b"\r\n")?;
+            st.finish_with(b"\r\n")?;
         }
         meta = H1BlockMeta { exact_total, emitted_count, content_length: cl_val, host_span: synth_host.or_else(|| host_pos.map(|(off, len)| Span { off: off as u32, len: len as u32 })), expect_100 };
         Ok(())
@@ -1798,7 +1795,7 @@ impl FastReqCache {
         Self { method: z, scheme: z, authority: z, path: z, cl_val: 0, max_name_len: 0, max_val_bound, regular_start: 0, has_cl: false, is_head: false }
     }
     /// Converts this cached request into a [`BinaryRequestHead`] if within `cfg` limits.
-    #[inline(always)]
+    #[inline]
     pub fn to_head(self, hdr_len: usize, cfg: &SecureConfig) -> Option<BinaryRequestHead> {
         if (hdr_len > cfg.max_headers)
             | ((self.max_name_len as usize) > cfg.max_name)

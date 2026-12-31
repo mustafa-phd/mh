@@ -353,3 +353,51 @@ fn hardened_h2_config_secure_defaults_and_opt_in_regression() {
     assert_eq!(timed.poll_timers(0, &mut out), Ok(0));
     assert_eq!(timed.poll_timers(sec.settings_ack_timeout_us, &mut out), Err(H2Error::SettingsTimeout));
 }
+
+#[test]
+fn webtransport_closed_peer_stream_cannot_resurrect_and_capsules_strictly_validated() {
+    let cfg = WebTransportConfig::new().with_initial_max_stream_data_uni(16).with_initial_max_stream_data_bidi(16).with_initial_max_streams_uni(16).with_initial_max_streams_bidi(16);
+    let mut srv = WebTransportSession::new(H2Role::Server, cfg);
+
+    // 1. Peer opens uni stream 2, sends FIN, stream is reclaimed -> cannot resurrect with fresh flow control.
+    srv.on_capsule(&WtCapsule::Stream { stream_id: 2, data: b"0123456789abcdef", fin: true }).unwrap();
+    assert_eq!(srv.tracked_stream_count(), 0);
+    assert_eq!(srv.on_capsule(&WtCapsule::Stream { stream_id: 2, data: b"again", fin: false }), Err(H2Error::StreamClosed));
+
+    // 2. Out-of-order peer uni closes advance watermark cleanly and still reject resurrection.
+    srv.on_capsule(&WtCapsule::Stream { stream_id: 10, data: b"hi", fin: true }).unwrap(); // seq 2
+    srv.on_capsule(&WtCapsule::Stream { stream_id: 6, data: b"hi", fin: true }).unwrap(); // seq 1 -> watermark advances past 0,1,2
+    assert_eq!(srv.on_capsule(&WtCapsule::Stream { stream_id: 10, data: b"resurrect", fin: false }), Err(H2Error::StreamClosed));
+    assert_eq!(srv.on_capsule(&WtCapsule::Stream { stream_id: 6, data: b"resurrect", fin: false }), Err(H2Error::StreamClosed));
+
+    // 3. Peer ResetStream on untracked peer uni stream permanently closes it.
+    srv.on_capsule(&WtCapsule::ResetStream { stream_id: 14, error_code: 1 }).unwrap(); // seq 3
+    assert_eq!(srv.on_capsule(&WtCapsule::Stream { stream_id: 14, data: b"after-rst", fin: false }), Err(H2Error::StreamClosed));
+
+    // 4. Peer bidi stream 0 closed on both sides cannot resurrect.
+    srv.on_capsule(&WtCapsule::Stream { stream_id: 0, data: b"req", fin: true }).unwrap();
+    let mut out = Vec::new();
+    srv.send_stream_capsule(0, b"resp", true, &mut out).unwrap();
+    assert_eq!(srv.tracked_stream_count(), 0);
+    assert_eq!(srv.on_capsule(&WtCapsule::Stream { stream_id: 0, data: b"resurrect", fin: false }), Err(H2Error::StreamClosed));
+    assert_eq!(srv.send_stream_capsule(0, b"late", false, &mut out), Err(H2Error::StreamClosed));
+
+    // 5. StreamDataBlocked enforces stream ID bounds (seq >= local_max_streams rejected).
+    let oob_uni = (16u64 << 2) | 2;
+    assert_eq!(srv.on_capsule(&WtCapsule::StreamDataBlocked { stream_id: oob_uni, max_stream_data: 16 }), Err(H2Error::MaxConcurrentStreamsExceeded));
+}
+
+#[test]
+fn h2c_101_upgrade_response_rejects_forbidden_headers_and_multi_protocol_upgrade() {
+    use marbhttp_h2::validate_h2c_upgrade_response;
+    let cfg = marbhttp_header_secure::SecureConfig::default();
+
+    // Valid 101 Switching Protocols response
+    assert!(validate_h2c_upgrade_response(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n", &cfg).is_ok());
+    // Forbidden HTTP2-Settings in 101 response (RFC 7540 §3.2.1)
+    assert_eq!(validate_h2c_upgrade_response(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n", &cfg), Err(H2Error::InvalidH2cUpgrade));
+    // Multi-protocol Upgrade in 101 response (RFC 9110 §15.2.2)
+    assert_eq!(validate_h2c_upgrade_response(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c, websocket\r\n\r\n", &cfg), Err(H2Error::InvalidH2cUpgrade));
+    // Duplicate Upgrade headers in 101 response
+    assert_eq!(validate_h2c_upgrade_response(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\nUpgrade: h2c\r\n\r\n", &cfg), Err(H2Error::InvalidH2cUpgrade));
+}

@@ -24,7 +24,7 @@
 use crate::{
     base64, doc_err_enum, ensure,
     sfv::{self, BareItem, InnerList, InnerListIter, SfvError},
-    sink::{write_atomic, write_atomic_slice, write_separated, write_wrapped_slice},
+    sink::{stage_atomic, write_atomic_slice, write_wrapped_slice},
     trim_ows, ByteSink, TypedHeaderName,
 };
 
@@ -156,28 +156,27 @@ impl<'a> UseAsDictionary<'a> {
         if let Some(id) = self.id {
             ensure!(id.len() <= MAX_DICTIONARY_ID_LEN, CompressionDictError::IdTooLong);
         }
-        if out.is_unbounded() {
-            let est = self.match_pattern.len().saturating_add(self.id.map_or(0, <[u8]>::len)).saturating_add(48);
-            out.reserve(est);
-        }
-        write_atomic(out, |s| {
+        let est = self.match_pattern.len().saturating_add(self.id.map_or(0, <[u8]>::len)).saturating_add(48);
+        stage_atomic::<128, _>(out, est, |s| {
             s.try_extend_from_slice(b"match=")?;
-            let _ = sfv::encode_item(BareItem::String(self.match_pattern), &[], s)?;
+            sfv::write_bare_item(BareItem::String(self.match_pattern), s)?;
             if let Some(list) = self.match_dest {
                 s.try_extend_from_slice(b", match-dest=(")?;
-                write_separated(s, list.iter(), b" ", |item, dst| {
-                    let _ = item.encode_parsed(dst)?;
-                    Ok::<(), CompressionDictError>(())
-                })?;
+                for (i, item) in list.iter().enumerate() {
+                    if i > 0 {
+                        s.try_push(b' ')?;
+                    }
+                    sfv::write_parsed_item(&item, s)?;
+                }
                 s.try_push(b')')?;
             }
             if let Some(id) = self.id {
                 s.try_extend_from_slice(b", id=")?;
-                let _ = sfv::encode_item(BareItem::String(id), &[], s)?;
+                sfv::write_bare_item(BareItem::String(id), s)?;
             }
             if let Some(t) = self.dict_type {
                 s.try_extend_from_slice(b", type=")?;
-                let _ = sfv::encode_item(BareItem::Token(t), &[], s)?;
+                sfv::write_bare_item(BareItem::Token(t), s)?;
             }
             Ok(())
         })
@@ -265,13 +264,7 @@ impl<'a> DictionaryId<'a> {
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CompressionDictError> {
         ensure!(self.id.len() <= MAX_DICTIONARY_ID_LEN, CompressionDictError::IdTooLong);
-        if out.is_unbounded() {
-            out.reserve(self.id.len().saturating_add(2));
-        }
-        write_atomic(out, |s| {
-            let _ = sfv::encode_item(BareItem::String(self.id), &[], s)?;
-            Ok(())
-        })
+        stage_atomic::<128, _>(&mut crate::sink::DynSinkRef(out), self.id.len().saturating_add(2), |s| Ok(sfv::write_bare_item(BareItem::String(self.id), s)?))
     }
 }
 

@@ -1672,8 +1672,7 @@ mod security_dos_and_uni_isolation {
             None,
         )
         .unwrap();
-        let (H3Event::RequestHeaders { head, .. }, _) = srv.feed_request_frame(20, &wire, false).unwrap() else { panic!("expected RequestHeaders") };
-        assert_eq!(parse_webtransport_request(&head, srv.header_scratch(), OriginPolicy::SameOrigin, &[]), Err(H3Error::InvalidHeaderValue));
+        assert_eq!(srv.feed_request_frame(20, &wire, false), Err(H3Error::InvalidHeaderValue));
 
         // 6. Malformed Origin rejected with InvalidHeaderValue under both SameOrigin and AllowList.
         for (idx, bad_origin) in [b"not-a-valid-origin".as_slice(), b"://missing-scheme", b"https://"].into_iter().enumerate() {
@@ -2022,5 +2021,50 @@ mod security_dos_and_uni_isolation {
         let plain_req = mk_hdrs(&req4(b"GET", b"wt.example", b"/ok"));
         srv_reset.feed_request_frame(4, &plain_req, true).unwrap();
         srv_reset.feed_capsule_data(0, &burst3, false, |_, _| {}).unwrap();
+    }
+
+    #[test]
+    fn p1_webtransport_origin_disabled_and_zero_rtt_hardening() {
+        use marbhttp_h3::quic::{QuicPacketHeader, ZeroRttPolicy, QUIC_VERSION_1};
+
+        // 1. Even under AllowAny, non-https scheme and duplicate Origin must be rejected.
+        let mut srv = srv_cfg(wt_cfg(4));
+        srv.set_wt_origin_policy(H3OriginPolicy::AllowAny);
+        let http_scheme_wt =
+            mk_hdrs(&[(b":method", b"CONNECT"), (b":protocol", PROTOCOL_WEBTRANSPORT), (b":scheme", b"http"), (b":authority", b"wt.example"), (b":path", b"/session"), (ORIGIN_HEADER, b"https://wt.example")]);
+        assert_eq!(srv.feed_request_frame(0, &http_scheme_wt, false), Err(H3Error::InvalidPseudoHeader));
+        let dup_origin_wt = mk_hdrs(&[
+            (b":method", b"CONNECT"),
+            (b":protocol", PROTOCOL_WEBTRANSPORT),
+            (b":scheme", b"https"),
+            (b":authority", b"wt.example"),
+            (b":path", b"/session"),
+            (ORIGIN_HEADER, b"https://wt.example"),
+            (ORIGIN_HEADER, b"https://other.example"),
+        ]);
+        assert_eq!(srv.feed_request_frame(4, &dup_origin_wt, false), Err(H3Error::InvalidHeaderValue));
+
+        // 2. Disabled WebTransport must NOT fall through to a capsule stream when :protocol=webtransport.
+        let mut srv_no_wt = srv_cfg(H3Config::new().with_enable_connect_protocol(true).with_enable_webtransport(false));
+        let wt_req = mk_hdrs(&[(b":method", b"CONNECT"), (b":protocol", PROTOCOL_WEBTRANSPORT), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/session"), (b"capsule-protocol", b"?1")]);
+        srv_no_wt.feed_request_frame(0, &wt_req, false).unwrap();
+        assert!(!srv_no_wt.is_webtransport_session(0));
+        srv_no_wt.encode_headers(0, &[(b":status", b"200")], &mut Vec::new(), None).unwrap();
+        assert!(!srv_no_wt.is_webtransport_session(0));
+        let mut cap = Vec::new();
+        encode_capsule(&Capsule::Datagram { payload: b"hi" }, &mut cap).unwrap();
+        assert!(srv_no_wt.feed_capsule_data(0, &cap, false, |_, _| {}).is_err());
+
+        // 3. 0-RTT is rejected on datagrams and WT uni/bidi streams under Disabled and RejectNonIdempotent.
+        for policy in [ZeroRttPolicy::Disabled, ZeroRttPolicy::RejectNonIdempotent] {
+            let mut c = H3Connection::new(wt_cfg(4).with_role(H3Role::Server).with_zero_rtt_policy(policy));
+            c.lifecycle_mut().on_handshake_alpn(b"h3").unwrap();
+            if policy != ZeroRttPolicy::Disabled {
+                c.lifecycle_mut().on_zero_rtt_packet(&QuicPacketHeader::ZeroRtt { version: QUIC_VERSION_1, dcid: b"\x01\x02", scid: b"\x03", payload_len: 4, pn_len: 1 }).unwrap();
+                assert_eq!(c.feed_datagram(&[0x00, 0xaa]), Err(H3Error::ZeroRttReplayRejected));
+                assert_eq!(c.bind_webtransport_uni_stream(2, &[0x00]), Err(H3Error::ZeroRttReplayRejected));
+                assert_eq!(c.feed_webtransport_bidi_header(4, &[0x41, 0x00]), Err(H3Error::ZeroRttReplayRejected));
+            }
+        }
     }
 }

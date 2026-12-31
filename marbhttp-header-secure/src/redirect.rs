@@ -149,27 +149,46 @@ impl SchemeKind {
 }
 fn parse_uri_origin_with_kind(raw: &[u8]) -> Result<(UriOrigin<'_>, SchemeKind), RedirectError> {
     ensure!(!raw.is_empty(), RedirectError::EmptyUri);
-    let colon = crate::_swar::find_byte_swar(raw, b':').ok_or(RedirectError::MissingScheme)?;
-    let scheme = &raw[..colon];
-    ensure!(uri::scheme_valid(scheme), RedirectError::InvalidUri);
-    ensure!(raw.get(colon + 1..colon + 3) == Some(b"//"), RedirectError::MissingScheme);
-    let after = &raw[colon + 3..];
-    let mut auth_end = after.len();
-    for (i, &b) in after.iter().enumerate() {
-        if matches!(b, b'/' | b'?' | b'#') {
-            auth_end = i;
+    let (scheme, kind, after) = if let Some(sl) = uri::fast_http_scheme_len(raw) {
+        (&raw[..sl], if sl == 5 { SchemeKind::Https } else { SchemeKind::Http }, &raw[sl + 3..])
+    } else {
+        let colon = crate::_swar::find_byte_swar(raw, b':').ok_or(RedirectError::MissingScheme)?;
+        let scheme = &raw[..colon];
+        ensure!(uri::scheme_valid(scheme), RedirectError::InvalidUri);
+        ensure!(raw.get(colon + 1..colon + 3) == Some(b"//"), RedirectError::MissingScheme);
+        (scheme, SchemeKind::classify(scheme), &raw[colon + 3..])
+    };
+    let mut i = 0usize;
+    while i + 8 <= after.len() {
+        let w = crate::read_le_u64(after, i);
+        let m = crate::_swar::word_has_mask(w, b'/') | crate::_swar::word_has_mask(w, b'?') | crate::_swar::word_has_mask(w, b'#') | crate::_swar::word_has_mask(w, b'@');
+        if m != 0 {
+            i += (m.trailing_zeros() >> 3) as usize;
+            ensure!(after[i] != b'@', RedirectError::InvalidUri);
             break;
         }
-        // Reject userinfo (`user:pass@host`) in redirect origin comparison in the same pass.
-        ensure!(b != b'@', RedirectError::InvalidUri);
+        i += 8;
     }
+    let auth_end = if i < after.len() && matches!(after[i], b'/' | b'?' | b'#') {
+        i
+    } else {
+        while i < after.len() {
+            let b = after[i];
+            if matches!(b, b'/' | b'?' | b'#') {
+                break;
+            }
+            // Reject userinfo (`user:pass@host`) in redirect origin comparison in the same pass.
+            ensure!(b != b'@', RedirectError::InvalidUri);
+            i += 1;
+        }
+        i
+    };
     let auth_raw = &after[..auth_end];
     ensure!(!auth_raw.is_empty(), RedirectError::InvalidUri);
     // Reject control bytes (including CR, LF, NUL, DEL) and ASCII space in the URI tail (path/query/fragment).
     ensure!(crate::value_uri_ref_free(&after[auth_end..]), RedirectError::InvalidUri);
     let auth = uri::parse_authority_bytes(auth_raw).map_err(|_| RedirectError::InvalidUri)?;
     let host = auth.host.as_slice(auth_raw);
-    let kind = SchemeKind::classify(scheme);
     let port = auth.port.or_else(|| kind.default_port());
     Ok((UriOrigin { scheme, host, port }, kind))
 }

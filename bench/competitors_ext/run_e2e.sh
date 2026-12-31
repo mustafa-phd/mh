@@ -16,6 +16,7 @@ bench/competitors_ext/.
 Options:
   --iters <N>         Requests per worker (default: 200)
   --concurrency <N>   Concurrent workers (default: 4)
+  --target-rps <N>    Enable open-loop pacing at positive target RPS (forwarded to e2e_bench & e2e_servers)
   --features <LIST>   Comma-separated Cargo features for e2e_servers (e.g. axum,xitca-web,pingora)
   --rattle-benchmark  Also replay bench/rattle-benchmark/corpus.jsonl against httpbin_mh
   --uwebsockets       Also run C++ uWebSockets benchmark if cached/installed
@@ -32,6 +33,7 @@ source "${REPO_ROOT}/scripts/_bench_gate_common.sh"
 run_e2e_main() {
     local iters="200"
     local concurrency="4"
+    local target_rps=""
     local features=""
     local json_flag=""
     local self_test_flag=""
@@ -43,6 +45,18 @@ run_e2e_main() {
         case "$1" in
             --iters) iters="${2:?missing value for --iters}"; shift 2 ;;
             --concurrency) concurrency="${2:?missing value for --concurrency}"; shift 2 ;;
+            --target-rps)
+                if [[ $# -lt 2 || -z "${2:-}" ]]; then
+                    echo "error: --target-rps requires a positive integer" >&2
+                    return 2
+                fi
+                target_rps="$2"
+                shift 2
+                ;;
+            --target-rps=*)
+                target_rps="${1#--target-rps=}"
+                shift
+                ;;
             --features) features="${2:?missing value for --features}"; shift 2 ;;
             --rattle-benchmark) rattle_flag="--rattle-corpus"; shift ;;
             --uwebsockets) run_uws=1; shift ;;
@@ -54,7 +68,13 @@ run_e2e_main() {
         esac
     done
 
+    if [[ -n "${target_rps}" && ! "${target_rps}" =~ ^[1-9][0-9]*$ ]]; then
+        echo "error: --target-rps must be a positive integer, got '${target_rps}'" >&2
+        return 2
+    fi
+
     local mh_args=(--iters "${iters}" --concurrency "${concurrency}")
+    [[ -n "${target_rps}" ]] && mh_args+=(--target-rps "${target_rps}")
     [[ -n "${json_flag}" ]] && mh_args+=("${json_flag}")
     [[ -n "${self_test_flag}" ]] && mh_args+=("${self_test_flag}")
     [[ -n "${rattle_flag}" ]] && mh_args+=("${rattle_flag}")
@@ -66,6 +86,7 @@ run_e2e_main() {
 
     if [[ -n "${features}" ]]; then
         local ext_args=(--iters "${iters}" --concurrency "${concurrency}")
+        [[ -n "${target_rps}" ]] && ext_args+=(--target-rps "${target_rps}")
         [[ -n "${json_flag}" ]] && ext_args+=("${json_flag}")
         (cd "${E2E_EXT_DIR}" && RUSTFLAGS="${rustflags}" cargo run --release --features "${features}" -- "${ext_args[@]}")
     fi

@@ -163,11 +163,16 @@ fn eq_chunks_diff<const N: usize>(a: &[u8], b: &[u8]) -> u64 {
     diff
 }
 
+#[inline(never)]
+fn eq_chunks_diff_128(a: &[u8], b: &[u8]) -> u64 {
+    eq_chunks_diff::<128>(a, b)
+}
+
 #[inline(always)]
 pub(super) fn eq_bounded_diff<const MIN: usize, const MAX: usize>(a: &[u8], b: &[u8]) -> u64 {
     let n = a.len();
-    if MAX > 64 && MAX <= 128 && n >= 64 {
-        return eq_chunks_diff::<64>(a, b);
+    if MAX > 64 && MAX <= 256 && n >= 64 {
+        return if MAX <= 128 || n <= 128 { eq_chunks_diff::<64>(a, b) } else { eq_chunks_diff_128(a, b) };
     }
     if MAX <= 16 || n <= 16 {
         if MIN >= 8 || n >= 8 {
@@ -184,10 +189,12 @@ pub(super) fn eq_bounded_diff<const MIN: usize, const MAX: usize>(a: &[u8], b: &
         }
     } else if MAX <= 32 || n <= 32 {
         eq_chunks_diff::<16>(a, b)
-    } else if MAX <= 64 || n <= 64 {
+    } else if MAX <= 256 || n <= 64 {
         eq_chunks_diff::<32>(a, b)
-    } else if MAX <= 128 || n <= 128 {
+    } else if n <= 128 {
         eq_chunks_diff::<64>(a, b)
+    } else if n <= 256 {
+        eq_chunks_diff_128(a, b)
     } else {
         u64::from(!eq_bytes_swar(a, b))
     }

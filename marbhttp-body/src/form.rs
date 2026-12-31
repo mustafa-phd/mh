@@ -793,18 +793,23 @@ impl<P: FormEncodePolicy> FormEncoder<P> {
         } else {
             u64::MAX
         };
+        #[inline(always)]
+        fn write_raw_field<S2: ByteSink + ?Sized>(need_amp: bool, name: &[u8], value: &[u8], total: usize, out: &mut S2) -> Result<(), FE> {
+            out.reserve(total);
+            if need_amp {
+                out.try_push(b'&')?;
+            }
+            out.try_extend_from_slice(name)?;
+            out.try_push(b'=')?;
+            out.try_extend_from_slice(value)?;
+            Ok(())
+        }
         let ((reject_nul, require_utf8), (nf, vf)) = (cfg.map_or((false, false), |c| (c.reject_nul, c.require_utf8)), (find_form_unsafe(name), find_form_unsafe(value)));
         if nf == name.len() && vf == value.len() {
             let total = base.checked_add(name.len()).and_then(|n| n.checked_add(value.len())).ok_or(FE::SinkOverflow)?;
             bail_if!(CHECK && (total as u64) > rem_budget, FE::TotalBytesTooLarge);
             if out.is_unbounded() {
-                out.reserve(total);
-                if need_amp {
-                    out.try_push(b'&')?;
-                }
-                out.try_extend_from_slice(name)?;
-                out.try_push(b'=')?;
-                out.try_extend_from_slice(value)?;
+                write_raw_field(need_amp, name, value, total, out)?;
                 (self.fields_written, self.wire_written) = (self.fields_written + 1, self.wire_written.saturating_add(total as u64));
                 return Ok(total);
             }
@@ -825,14 +830,7 @@ impl<P: FormEncodePolicy> FormEncoder<P> {
         }
         let n = write_atomic(out, |out| -> Result<(), FE> {
             if nf == name.len() && vf == value.len() {
-                out.reserve(base + name.len() + value.len());
-                if need_amp {
-                    out.try_push(b'&')?;
-                }
-                out.try_extend_from_slice(name)?;
-                out.try_push(b'=')?;
-                out.try_extend_from_slice(value)?;
-                return Ok(());
+                return write_raw_field(need_amp, name, value, base + name.len() + value.len(), out);
             }
             let (start, est) = (out.len(), base.saturating_add(name.len()).saturating_add(value.len()).saturating_add((name.len() - nf).saturating_add(value.len() - vf).saturating_mul(2).min(4096)));
             out.reserve(if CHECK { est.min(rem_budget.min(usize::MAX as u64) as usize) } else { est });

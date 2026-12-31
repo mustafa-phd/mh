@@ -310,7 +310,7 @@ fn hash_component_id(c: &ComponentId<'_>, seed: u64) -> u64 {
     }
     h
 }
-#[inline(always)]
+#[inline]
 fn hash_sig_params(p: &SignatureParams<'_>) -> u64 {
     const SEED: u64 = 0x243f_6a88_85a3_08d3;
     let mut h = SEED;
@@ -822,7 +822,7 @@ pub const fn parse_signature_input(input: &[u8]) -> SignatureInputIter<'_> {
 }
 #[inline(always)]
 const fn parse_signature_input_validated(input: &[u8]) -> SignatureInputIter<'_> {
-    SignatureInputIter { inner: sfv::parse_dict(input), validated: true }
+    SignatureInputIter { inner: sfv::parse_dict_trusted(input), validated: true }
 }
 macro_rules! define_sig_dict_header {
     (
@@ -867,13 +867,7 @@ macro_rules! define_sig_dict_header {
             #[doc = concat!("Looks up the last [`", $entry_doc, "`] matching `label` (RFC 9651 §4.2.2 last-wins semantics).")]
             #[inline]
             pub fn get(&self, label: &[u8]) -> Option<$entry<'a>> {
-                let mut last: Option<(&'a [u8], ListMember<'a>)> = None;
-                for (k, m) in sfv::parse_dict(self.raw).flatten() {
-                    if k == label {
-                        last = Some((k, m));
-                    }
-                }
-                let (k, m) = last?;
+                let (k, m) = sfv::find_dict_member_trusted(self.raw, label)?;
                 $from_member(k, m).ok()
             }
             #[doc = concat!("Transactionally encodes this validated `", $header_doc, "` header into `out`.")]
@@ -1051,6 +1045,10 @@ impl core::iter::FusedIterator for SignatureIter<'_> {}
 pub const fn parse_signature(input: &[u8]) -> SignatureIter<'_> {
     SignatureIter { inner: sfv::parse_dict(input) }
 }
+#[inline(always)]
+const fn parse_signature_validated(input: &[u8]) -> SignatureIter<'_> {
+    SignatureIter { inner: sfv::parse_dict_trusted(input) }
+}
 define_sig_dict_header! {
     /// Zero-copy validated RFC 9421 §4.2 `Signature` header wrapper implementing [`TypedHeader`].
     Signature,
@@ -1060,7 +1058,7 @@ define_sig_dict_header! {
     iter: SignatureIter,
     entry: SignatureEntry,
     entry_doc: "SignatureEntry",
-    iter_fn: parse_signature,
+    iter_fn: parse_signature_validated,
     from_member: SignatureEntry::from_dict_entry,
 }
 impl<'a> Signature<'a> {
