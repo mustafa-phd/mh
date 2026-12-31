@@ -228,7 +228,7 @@ impl NdjsonDecoder {
         Ok(())
     }
     #[inline]
-    fn step_with_sink<'a>(&mut self, buf: &'a [u8], mut on_record: impl FnMut(&'a [u8]) -> Result<(), SinkOverflow>) -> Result<NS<'a>, NE> {
+    fn step_with_sink<'a>(&mut self, buf: &'a [u8], on_record: impl FnMut(&'a [u8]) -> Result<(), SinkOverflow>) -> Result<NS<'a>, NE> {
         if matches!(self.state, NdState::Errored) {
             return Err(self.latched());
         }
@@ -322,16 +322,21 @@ impl NdjsonDecoder {
                 }
                 line
             };
-            if let Err(e) = self.check_record_valid(payload, non_ascii) {
-                return Err(self.fail(e));
-            }
-            if on_record(payload).is_err() {
-                return Err(NE::SinkOverflow);
-            }
-            (self.state, self.total_bytes, self.line_flags, self.scanned) = (cur_state, pending_total, 0, 0);
-            self.record_count += 1;
+            self.commit_record(cur_state, pending_total, payload, non_ascii, on_record)?;
             return Ok(NS::Record { data: payload, consumed: pos });
         }
+    }
+    #[inline(always)]
+    fn commit_record<'a>(&mut self, cur_state: NdState, next_total: u64, payload: &'a [u8], non_ascii: bool, on_record: impl FnOnce(&'a [u8]) -> Result<(), SinkOverflow>) -> Result<(), NE> {
+        if let Err(e) = self.check_record_valid(payload, non_ascii) {
+            return Err(self.fail(e));
+        }
+        if on_record(payload).is_err() {
+            return Err(NE::SinkOverflow);
+        }
+        (self.state, self.total_bytes, self.line_flags, self.scanned) = (cur_state, next_total, 0, 0);
+        self.record_count += 1;
+        Ok(())
     }
     #[doc = "Advances decoding on `buf`, yielding the next [`NdjsonStep`] and exact wire bytes consumed."]
     pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<NS<'a>, NE> {
@@ -379,14 +384,7 @@ impl NdjsonDecoder {
             (self.state, self.total_bytes, self.line_flags, self.scanned) = (cur_state, next_total, 0, 0);
             return Ok(None);
         }
-        if let Err(e) = self.check_record_valid(line, non_ascii) {
-            return Err(self.fail(e));
-        }
-        if on_record(line).is_err() {
-            return Err(NE::SinkOverflow);
-        }
-        (self.state, self.total_bytes, self.line_flags, self.scanned) = (cur_state, next_total, 0, 0);
-        self.record_count += 1;
+        self.commit_record(cur_state, next_total, line, non_ascii, on_record)?;
         Ok(Some(line))
     }
     #[doc = "Finalizes decoding at EOF given any unconsumed trailing bytes `rem`, returning an optional final NDJSON record when `allow_trailing_without_lf` is enabled."]
@@ -500,28 +498,25 @@ impl<P: NdjsonEncodePolicy> NdjsonEncoder<P> {
     pub fn config(&self) -> NdjsonConfig {
         self.policy.limits().unwrap_or_else(|| NdjsonConfig::new().with_format(self.policy.format()))
     }
+    #[inline(always)]
+    fn write_framed_record<S: ByteSink + ?Sized>(record: &[u8], is_seq: bool, total: usize, out: &mut S) -> Result<(), NE> {
+        out.reserve(total);
+        if is_seq {
+            out.try_push(RS)?;
+        }
+        out.try_extend_from_slice(record)?;
+        out.try_push(b'\n')?;
+        Ok(())
+    }
     #[cold]
     #[inline(never)]
     fn write_record_fallback<S: ByteSink + ?Sized>(record: &[u8], is_seq: bool, total: usize, out: &mut S) -> Result<usize, NE> {
-        write_atomic(out, |out| -> Result<(), NE> {
-            out.reserve(total);
-            if is_seq {
-                out.try_push(RS)?;
-            }
-            out.try_extend_from_slice(record)?;
-            out.try_push(b'\n')?;
-            Ok(())
-        })
+        write_atomic(out, |out| Self::write_framed_record(record, is_seq, total, out))
     }
     #[inline]
     fn write_record_raw<S: ByteSink + ?Sized>(&mut self, record: &[u8], is_seq: bool, total: usize, out: &mut S) -> Result<usize, NE> {
         let n = if out.is_unbounded() {
-            out.reserve(total);
-            if is_seq {
-                out.try_push(RS)?;
-            }
-            out.try_extend_from_slice(record)?;
-            out.try_push(b'\n')?;
+            Self::write_framed_record(record, is_seq, total, out)?;
             total
         } else if !out.claim_is_zero_fill()
             && let Some(dst) = out.try_claim_slice(total)

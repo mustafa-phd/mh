@@ -2178,11 +2178,6 @@ mod inflate {
         }
 
         #[inline(always)]
-        fn decode_fast(&self, bits: u64) -> Result<u32, CE> {
-            self.decode_fast_with_mask(bits, self.fast_mask)
-        }
-
-        #[inline(always)]
         fn fill_fast(fast: &mut [u32], sym: usize, l: usize, rev: u16) {
             let (entry, step, mut p) = (pack_entry::<KIND>(sym, l), 1usize << l, rev as usize);
             let len = fast.len();
@@ -2706,9 +2701,20 @@ mod inflate {
                                 }
                             }
                         } else {
-                            while op <= out_fast_end && ip <= in_fast_end {
+                            while op <= out_fast_end {
                                 if nbits < 48 {
-                                    let _ = Self::refill_fast64(input, &mut ip, &mut bits, &mut nbits);
+                                    if ip <= in_fast_end {
+                                        let _ = Self::refill_fast64(input, &mut ip, &mut bits, &mut nbits);
+                                    } else {
+                                        while ip < in_len && nbits <= 56 {
+                                            bits |= u64::from(input[ip]) << nbits;
+                                            nbits += 8;
+                                            ip += 1;
+                                        }
+                                        if nbits < 48 {
+                                            break;
+                                        }
+                                    }
                                 }
                                 let entry = if FIXED {
                                     FIXED_LIT_FAST.0[(bits & FIXED_LIT_MASK) as usize]
@@ -2787,86 +2793,6 @@ mod inflate {
                                     return Err(CE::InvalidData);
                                 }
                             }
-                        }
-                    }
-
-                    // Near-end-of-input fast loop (last <8 bytes of input with >=258 bytes output space).
-                    while op <= out_fast_end {
-                        while ip < in_len && nbits <= 56 {
-                            bits |= u64::from(input[ip]) << nbits;
-                            nbits += 8;
-                            ip += 1;
-                        }
-                        let (saved_bits, saved_nbits) = (bits, nbits);
-                        let entry = if FIXED {
-                            FIXED_LIT_FAST.0[(bits & FIXED_LIT_MASK) as usize]
-                        } else if let Some(t) = dt {
-                            t.lit.decode_fast(bits)?
-                        } else {
-                            return Err(CE::InvalidData);
-                        };
-                        let bu = (entry & 0xFF) as u8;
-                        if nbits < bu {
-                            break;
-                        }
-                        bits >>= bu;
-                        nbits -= bu;
-                        if entry < TAG_EOB {
-                            output[op] = (entry >> 16) as u8;
-                            op += 1;
-                        } else if (entry & TAG_MASK) == TAG_EOB {
-                            self.state = if self.bfinal { InfState::Done } else { InfState::BlockHeader };
-                            return Ok(true);
-                        } else if (entry & TAG_MASK) == TAG_LEN {
-                            let mut mlen = ((entry >> 16) & 0x1FF) as usize;
-                            let le = ((entry >> 8) & 0xFF) as u8;
-                            if le > 0 {
-                                if nbits < le {
-                                    (bits, nbits) = (saved_bits, saved_nbits);
-                                    break;
-                                }
-                                mlen += (bits & ((1u64 << le) - 1)) as usize;
-                                bits >>= le;
-                                nbits -= le;
-                            }
-                            let dentry = if FIXED {
-                                FIXED_DIST_FAST.0[(bits & 31) as usize]
-                            } else if let Some(t) = dt {
-                                t.dist.decode_fast(bits)?
-                            } else {
-                                return Err(CE::InvalidData);
-                            };
-                            let dbu = (dentry & 0xFF) as u8;
-                            if nbits < dbu {
-                                (bits, nbits) = (saved_bits, saved_nbits);
-                                break;
-                            }
-                            bail_if!((dentry & DIST_INV_FLAG) != 0, CE::InvalidData);
-                            bits >>= dbu;
-                            nbits -= dbu;
-                            let de = ((dentry >> 8) & 0xFF) as u8;
-                            let db = (dentry >> 16) as usize;
-                            let dist = if de == 0 {
-                                db
-                            } else {
-                                if nbits < de {
-                                    (bits, nbits) = (saved_bits, saved_nbits);
-                                    break;
-                                }
-                                let v = (bits & ((1u64 << de) - 1)) as usize;
-                                bits >>= de;
-                                nbits -= de;
-                                db + v
-                            };
-                            bail_if!(dist > win_filled.saturating_add(op), CE::InvalidData);
-                            if dist <= op {
-                                Self::copy_match_in_output(output, op, dist, mlen);
-                                op += mlen;
-                            } else {
-                                self.copy_match(mlen, dist, output, &mut op);
-                            }
-                        } else {
-                            return Err(CE::InvalidData);
                         }
                     }
                 }
@@ -5635,6 +5561,13 @@ mod deflate {
             true
         }
 
+        #[inline]
+        fn emit_stored_block_to<W: super::BitOut>(out_buf: &mut W, bit_buf: &mut u64, bit_len: &mut u8, raw: &[u8], is_final: bool) {
+            put_bits(out_buf, bit_buf, bit_len, u32::from(is_final), 3);
+            flush_bit_buf(out_buf, bit_buf, bit_len);
+            push_stored_payload(out_buf, raw);
+        }
+
         fn write_block<W: super::BitOut>(out_buf: &mut W, bit_buf: &mut u64, bit_len: &mut u8, tokens: &[u16], raw: &[u8], freqs: &BlockFreqsBuf, is_final: bool) {
             let (lit_freq, extra_bits, match_count) = (&freqs.lit, freqs.extra_bits, freqs.match_count);
             let raw_len = raw.len();
@@ -5655,15 +5588,12 @@ mod deflate {
 
             let best_bits = stored_bits.min(fixed_bits);
             out_buf.reserve_extra((best_bits as usize / 8) + 16);
-            let fin_bit = u32::from(is_final);
 
             if stored_bits <= fixed_bits {
-                put_bits(out_buf, bit_buf, bit_len, fin_bit, 3);
-                flush_bit_buf(out_buf, bit_buf, bit_len);
-                push_stored_payload(out_buf, raw);
+                Self::emit_stored_block_to(out_buf, bit_buf, bit_len, raw, is_final);
             } else {
                 let mut bw = LsbBitWriter::from_parts(out_buf, *bit_buf, *bit_len);
-                bw.put_bits_fast(fin_bit | 0b010, 3);
+                bw.put_bits_fast(u32::from(is_final) | 0b010, 3);
                 Self::emit_tokens::<false, _>(&mut bw, tokens, (&FIXED_LITLEN.0, &FIXED_LITLEN.1), (&[0u16; 30], &[5u8; 30]));
                 (*bit_buf, *bit_len) = bw.into_parts();
             }
@@ -5765,9 +5695,7 @@ mod deflate {
                 if Self::is_incompressible_block(&input[block_start..raw_limit]) {
                     let is_final = raw_limit == end;
                     super::BitOut::reserve_extra(&mut sink, (raw_limit - block_start) + 8);
-                    put_bits(&mut sink, &mut self.bit_buf, &mut self.bit_len, u32::from(is_final), 3);
-                    flush_bit_buf(&mut sink, &mut self.bit_buf, &mut self.bit_len);
-                    push_stored_payload(&mut sink, &input[block_start..raw_limit]);
+                    Self::emit_stored_block_to(&mut sink, &mut self.bit_buf, &mut self.bit_len, &input[block_start..raw_limit], is_final);
                     pos = raw_limit;
                     if is_final {
                         self.finished_encoding = true;
@@ -5809,9 +5737,7 @@ mod deflate {
                 };
                 let is_final = pos == end;
                 if is_fast && freqs.match_count == 0 && (pos - block_start) >= 128 && (pos - block_start) <= MAX_STORED_BLOCK {
-                    put_bits(&mut sink, &mut self.bit_buf, &mut self.bit_len, u32::from(is_final), 3);
-                    flush_bit_buf(&mut sink, &mut self.bit_buf, &mut self.bit_len);
-                    push_stored_payload(&mut sink, &input[block_start..pos]);
+                    Self::emit_stored_block_to(&mut sink, &mut self.bit_buf, &mut self.bit_len, &input[block_start..pos], is_final);
                 } else {
                     freqs.lit[256] = 1;
                     Self::write_block(&mut sink, &mut self.bit_buf, &mut self.bit_len, &tokens[..tok_len], &input[block_start..pos], freqs, is_final);

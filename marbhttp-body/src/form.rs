@@ -146,28 +146,30 @@ fn decode_esc_byte(raw: &[u8], i: &mut usize, strict: bool) -> Result<u8, FE> {
     *i += 1;
     Ok(b'%')
 }
+#[inline(always)]
+fn form_decode_into_sink<S: ByteSink + ?Sized>(raw: &[u8], mut i: usize, s: &mut S, strict_percent: bool) -> Result<(), FE> {
+    if i > 0 {
+        s.try_extend_from_slice(&raw[..i])?;
+    }
+    while i < raw.len() {
+        if raw[i] == b'+' || raw[i] == b'%' {
+            let b = decode_esc_byte(raw, &mut i, strict_percent)?;
+            s.try_push(b)?;
+        } else {
+            let start = i;
+            i = next_form_run(raw, i);
+            s.try_extend_from_slice(&raw[start..i])?;
+        }
+    }
+    Ok(())
+}
 #[cold]
 #[inline(never)]
-fn form_decode_into_fallback(raw: &[u8], mut i: usize, out: &mut dyn ByteSink, strict_percent: bool) -> Result<usize, FE> {
+fn form_decode_into_fallback(raw: &[u8], i: usize, out: &mut dyn ByteSink, strict_percent: bool) -> Result<usize, FE> {
     if out.is_unbounded() {
         out.reserve(raw.len());
     }
-    write_atomic(out, |s| {
-        if i > 0 {
-            s.try_extend_from_slice(&raw[..i])?;
-        }
-        while i < raw.len() {
-            if raw[i] == b'+' || raw[i] == b'%' {
-                let b = decode_esc_byte(raw, &mut i, strict_percent)?;
-                s.try_push(b)?;
-            } else {
-                let start = i;
-                i = next_form_run(raw, i);
-                s.try_extend_from_slice(&raw[start..i])?;
-            }
-        }
-        Ok(())
-    })
+    write_atomic(out, |s| form_decode_into_sink(raw, i, s, strict_percent))
 }
 #[doc = "Decodes one `application/x-www-form-urlencoded` field component (`+` -> `0x20`, `%XX` via O(1) LUT) into `out`, returning bytes written."]
 #[inline]
@@ -212,25 +214,9 @@ pub fn form_decode_into<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S, strict_pe
     }
     if out.is_unbounded() {
         out.reserve(raw.len());
-        if i > 0 {
-            out.try_extend_from_slice(&raw[..i])?;
-        }
-        while i < raw.len() {
-            if raw[i] == b'+' || raw[i] == b'%' {
-                match decode_esc_byte(raw, &mut i, strict_percent) {
-                    Ok(b) => {
-                        out.try_push(b)?;
-                    }
-                    Err(e) => {
-                        out.truncate(base);
-                        return Err(e);
-                    }
-                }
-            } else {
-                let start = i;
-                i = next_form_run(raw, i);
-                out.try_extend_from_slice(&raw[start..i])?;
-            }
+        if let Err(e) = form_decode_into_sink(raw, i, out, strict_percent) {
+            out.truncate(base);
+            return Err(e);
         }
         return Ok(out.len() - base);
     }

@@ -1866,44 +1866,7 @@ impl BrotliDecInner {
         {
             let tree = &self.trees_l[0];
             if tree.sub.is_empty() && !tree.fast.is_empty() {
-                let fast = tree.fast.as_slice();
-                let fast_mask = tree.fast_mask;
-                let mut bits = br.bits;
-                let mut nbits = br.nbits;
-                while produced_run + 4 <= max_run {
-                    if nbits < 36 {
-                        br.bits = bits;
-                        br.nbits = nbits;
-                        br.refill();
-                        bits = br.bits;
-                        nbits = br.nbits;
-                        if nbits < 36 {
-                            break;
-                        }
-                    }
-                    let bits0 = bits;
-                    let e0 = fast[(bits as usize) & fast_mask];
-                    let l0 = (e0 >> 11) as u8;
-                    bits >>= l0;
-                    let e1 = fast[(bits as usize) & fast_mask];
-                    let l1 = (e1 >> 11) as u8;
-                    bits >>= l1;
-                    let e2 = fast[(bits as usize) & fast_mask];
-                    let l2 = (e2 >> 11) as u8;
-                    bits >>= l2;
-                    let e3 = fast[(bits as usize) & fast_mask];
-                    let l3 = (e3 >> 11) as u8;
-                    bits >>= l3;
-                    if l0 == 0 || l1 == 0 || l2 == 0 || l3 == 0 {
-                        bits = bits0;
-                        break;
-                    }
-                    nbits -= l0 + l1 + l2 + l3;
-                    dst[produced_run..produced_run + 4].copy_from_slice(&[e0 as u8, e1 as u8, e2 as u8, e3 as u8]);
-                    produced_run += 4;
-                }
-                br.bits = bits;
-                br.nbits = nbits;
+                produced_run = Self::decode_fast_literals_4x(br, tree.fast.as_slice(), tree.fast_mask, &mut dst[..max_run]);
             }
             while produced_run < max_run {
                 match tree.decode(br) {
@@ -2131,6 +2094,48 @@ impl BrotliDecInner {
         Ok(tlen)
     }
 
+    #[inline(always)]
+    fn decode_fast_literals_4x(br: &mut BitReader<'_>, fast: &[u16], fast_mask: usize, dst: &mut [u8]) -> usize {
+        let mut p = 0usize;
+        let mut bits = br.bits;
+        let mut nbits = br.nbits;
+        while p + 4 <= dst.len() {
+            if nbits < 36 {
+                br.bits = bits;
+                br.nbits = nbits;
+                br.refill();
+                bits = br.bits;
+                nbits = br.nbits;
+                if nbits < 36 {
+                    break;
+                }
+            }
+            let bits0 = bits;
+            let e0 = fast[(bits as usize) & fast_mask];
+            let l0 = (e0 >> 11) as u8;
+            bits >>= l0;
+            let e1 = fast[(bits as usize) & fast_mask];
+            let l1 = (e1 >> 11) as u8;
+            bits >>= l1;
+            let e2 = fast[(bits as usize) & fast_mask];
+            let l2 = (e2 >> 11) as u8;
+            bits >>= l2;
+            let e3 = fast[(bits as usize) & fast_mask];
+            let l3 = (e3 >> 11) as u8;
+            bits >>= l3;
+            if l0 == 0 || l1 == 0 || l2 == 0 || l3 == 0 {
+                bits = bits0;
+                break;
+            }
+            nbits -= l0 + l1 + l2 + l3;
+            dst[p..p + 4].copy_from_slice(&[e0 as u8, e1 as u8, e2 as u8, e3 as u8]);
+            p += 4;
+        }
+        br.bits = bits;
+        br.nbits = nbits;
+        p
+    }
+
     #[inline]
     fn run_compressed_oneshot_single(&mut self, br: &mut BitReader<'_>, output: &mut [u8], out_pos: &mut usize) -> Result<(), BrReadErr> {
         let mut op = *out_pos;
@@ -2171,45 +2176,7 @@ impl BrotliDecInner {
                 if let Some(sym) = l_single {
                     dst.fill(sym as u8);
                 } else {
-                    let mut p = 0usize;
-                    if l_fast_only {
-                        let mut bits = br.bits;
-                        let mut nbits = br.nbits;
-                        while p + 4 <= ins_len {
-                            if nbits < 36 {
-                                br.bits = bits;
-                                br.nbits = nbits;
-                                br.refill();
-                                bits = br.bits;
-                                nbits = br.nbits;
-                                if nbits < 36 {
-                                    break;
-                                }
-                            }
-                            let bits0 = bits;
-                            let e0 = l_fast[(bits as usize) & l_fast_mask];
-                            let l0 = (e0 >> 11) as u8;
-                            bits >>= l0;
-                            let e1 = l_fast[(bits as usize) & l_fast_mask];
-                            let l1 = (e1 >> 11) as u8;
-                            bits >>= l1;
-                            let e2 = l_fast[(bits as usize) & l_fast_mask];
-                            let l2 = (e2 >> 11) as u8;
-                            bits >>= l2;
-                            let e3 = l_fast[(bits as usize) & l_fast_mask];
-                            let l3 = (e3 >> 11) as u8;
-                            bits >>= l3;
-                            if l0 == 0 || l1 == 0 || l2 == 0 || l3 == 0 {
-                                bits = bits0;
-                                break;
-                            }
-                            nbits -= l0 + l1 + l2 + l3;
-                            dst[p..p + 4].copy_from_slice(&[e0 as u8, e1 as u8, e2 as u8, e3 as u8]);
-                            p += 4;
-                        }
-                        br.bits = bits;
-                        br.nbits = nbits;
-                    }
+                    let mut p = if l_fast_only { Self::decode_fast_literals_4x(br, l_fast, l_fast_mask, dst) } else { 0 };
                     while p < ins_len {
                         dst[p] = tree_l.decode(br)? as u8;
                         p += 1;

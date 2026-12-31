@@ -1460,6 +1460,12 @@ impl<P: MultipartPolicy> MultipartDecoder<P> {
         bail_if!(self.part_phase_bytes.saturating_add(est as u64) > base.max_header_bytes_per_part as u64 || (self.total_header_bytes as usize).saturating_add(est) > base.max_total_header_bytes, ME::HeaderBytesTooLarge);
         Ok(())
     }
+    #[inline]
+    fn incomplete_header<'a>(&mut self, next_pos: usize, buf: &[u8]) -> Result<MS<'a>, ME> {
+        self.phase_bytes = u32::try_from(next_pos).map_err(|_| ME::HeaderLineTooLong)?;
+        self.check_header_budget(buf)?;
+        Ok(MS::Incomplete { consumed: 0 })
+    }
     #[cold]
     #[inline(never)]
     fn apply_field_rules<M: MultipartRuleMatcher + ?Sized>(&mut self, val: &[u8], rules: &M) -> Result<(), ME> {
@@ -1551,9 +1557,7 @@ impl<P: MultipartPolicy> MultipartDecoder<P> {
             if self.hdr_colon == HDR_COLON_NONE {
                 bail_if!(buf.len() > max_line && name_lim > max_line, ME::HeaderLineTooLong);
                 bail_if!(name_lim > max_name, ME::ForbiddenHeader);
-                self.phase_bytes = u32::try_from(name_lim).map_err(|_| ME::HeaderLineTooLong)?;
-                self.check_header_budget(buf)?;
-                return Ok(MS::Incomplete { consumed: 0 });
+                return self.incomplete_header(name_lim, buf);
             }
         }
         let col = self.hdr_colon as usize;
@@ -1563,9 +1567,7 @@ impl<P: MultipartPolicy> MultipartDecoder<P> {
                 let after = if buf[eol] == b'\r' {
                     if eol + 1 >= buf.len() {
                         bail_if!(eol > max_line, ME::HeaderLineTooLong);
-                        self.phase_bytes = u32::try_from(eol).map_err(|_| ME::HeaderLineTooLong)?;
-                        self.check_header_budget(buf)?;
-                        return Ok(MS::Incomplete { consumed: 0 });
+                        return self.incomplete_header(eol, buf);
                     }
                     bail_if!(buf[eol + 1] != b'\n', ME::MalformedHeader);
                     eol + 2
@@ -1579,9 +1581,7 @@ impl<P: MultipartPolicy> MultipartDecoder<P> {
             }
             Ok(None) => {
                 bail_if!(lim > max_line, ME::HeaderLineTooLong);
-                self.phase_bytes = u32::try_from(lim).map_err(|_| ME::HeaderLineTooLong)?;
-                self.check_header_budget(buf)?;
-                Ok(MS::Incomplete { consumed: 0 })
+                self.incomplete_header(lim, buf)
             }
             Err(_) => Err(ME::MalformedHeader),
         }
@@ -2018,24 +2018,22 @@ impl<'a> BatchSink<'a> {
     }
 }
 #[inline(always)]
-fn copy_segments(dst: &mut [u8], segs: &[&[u8]]) {
-    let mut p = 0;
-    for s in segs {
+fn copy_segs(dst: &mut [u8], p: &mut usize, segs: &[&[u8]]) {
+    for &s in segs {
         if !s.is_empty() {
-            dst[p..p + s.len()].copy_from_slice(s);
-            p += s.len();
+            dst[*p..*p + s.len()].copy_from_slice(s);
+            *p += s.len();
         }
     }
+}
+#[inline(always)]
+fn copy_segments(dst: &mut [u8], segs: &[&[u8]]) {
+    let mut p = 0;
+    copy_segs(dst, &mut p, segs);
 }
 #[cold]
 #[inline(never)]
 fn write_segments_dyn(out: &mut dyn ByteSink, segs: &[&[u8]], total: usize) -> Result<usize, ME> {
-    if !out.claim_is_zero_fill()
-        && let Some(dst) = out.try_claim_slice(total)
-    {
-        copy_segments(dst, segs);
-        return Ok(total);
-    }
     if total <= 256 {
         let mut scratch = [0u8; 256];
         copy_segments(&mut scratch[..total], segs);
@@ -2443,12 +2441,7 @@ impl<P: MultipartEncodePolicy> MultipartEncoder<P> {
     }
     #[inline(always)]
     fn copy_segs(dst: &mut [u8], p: &mut usize, segs: &[&[u8]]) {
-        for &s in segs {
-            if !s.is_empty() {
-                dst[*p..*p + s.len()].copy_from_slice(s);
-                *p += s.len();
-            }
-        }
+        copy_segs(dst, p, segs);
     }
     #[inline]
     fn escaped_quoted_len(s: &[u8], mut i: usize) -> Result<usize, ME> {
@@ -2480,6 +2473,10 @@ impl<P: MultipartEncodePolicy> MultipartEncoder<P> {
             }
         }
     }
+    #[inline(always)]
+    fn checked_sum(parts: &[usize]) -> Result<usize, ME> {
+        parts.iter().try_fold(0usize, |acc, &x| acc.checked_add(x)).ok_or(ME::SinkOverflow)
+    }
     #[inline]
     fn try_emit_form_part_escaped_fast<S: ByteSink + ?Sized>(&mut self, name: &[u8], name_clean: usize, filename: Option<(&[u8], usize)>, content_type: Option<&[u8]>, out: &mut S) -> Result<Option<usize>, ME> {
         self.policy.check_boundary()?;
@@ -2494,15 +2491,7 @@ impl<P: MultipartEncodePolicy> MultipartEncoder<P> {
         let budget = self.charge_synthetic_cd_ct(cd_len, content_type)?;
         let (delim, bnd) = (self.delim_prefix(), self.boundary());
         let (ct_pre, ct_val) = Self::ct_segments(content_type);
-        let total = delim
-            .len()
-            .checked_add(bnd.len())
-            .and_then(|n| n.checked_add(40 + 1 + 4))
-            .and_then(|n| n.checked_add(name_esc))
-            .and_then(|n| n.checked_add(fn_total))
-            .and_then(|n| n.checked_add(ct_pre.len()))
-            .and_then(|n| n.checked_add(ct_val.len()))
-            .ok_or(ME::SinkOverflow)?;
+        let total = Self::checked_sum(&[delim.len(), bnd.len(), 45, name_esc, fn_total, ct_pre.len(), ct_val.len()])?;
         let Some(dst) = out.try_claim_slice(total) else {
             return Ok(None);
         };
@@ -2539,16 +2528,7 @@ impl<P: MultipartEncodePolicy> MultipartEncoder<P> {
         let budget = self.charge_synthetic_cd_ct(cd_len, content_type)?;
         let (delim, bnd) = (self.delim_prefix(), self.boundary());
         let (ct_pre, ct_val) = Self::ct_segments(content_type);
-        let total = delim
-            .len()
-            .checked_add(bnd.len())
-            .and_then(|n| n.checked_add(40 + 13 + 20 + 4))
-            .and_then(|n| n.checked_add(name.len()))
-            .and_then(|n| n.checked_add(fb.len()))
-            .and_then(|n| n.checked_add(ext_len))
-            .and_then(|n| n.checked_add(ct_pre.len()))
-            .and_then(|n| n.checked_add(ct_val.len()))
-            .ok_or(ME::SinkOverflow)?;
+        let total = Self::checked_sum(&[delim.len(), bnd.len(), 77, name.len(), fb.len(), ext_len, ct_pre.len(), ct_val.len()])?;
         let Some(dst) = out.try_claim_slice(total) else {
             return Ok(None);
         };
@@ -2727,9 +2707,7 @@ impl<P: MultipartEncodePolicy> MultipartEncoder<P> {
         }
         copy_at(&mut tail, &mut p, b"\r\n\r\n");
         let n = write_segments(out, &[self.delim_prefix(), self.boundary(), b"\r\nContent-Type: ", content_type, b"\r\nContent-Range: bytes ", &tail[..p]])?;
-        self.commit_part_base(n)?;
-        self.policy.commit_part(budget);
-        Ok(n)
+        self.finish_part(n, budget)
     }
     #[doc = "Writes part payload bytes directly into `out`."]
     #[inline]
