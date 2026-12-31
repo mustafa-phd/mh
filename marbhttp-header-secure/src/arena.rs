@@ -583,35 +583,13 @@ impl<M: Copy + Default> DynamicArena<M> {
     pub const fn new(capacity: usize) -> Self {
         Self { buf: Vec::new(), data_len: 0, entries: Vec::new(), head: 0, count: 0, size: 0, capacity, inserted: 0, dropped: 0 }
     }
-    #[doc = "Returns the current byte size of resident entries (including 32-byte RFC overhead each)."]
-    #[inline(always)]
-    pub const fn size(&self) -> usize {
-        self.size
-    }
-    #[doc = "Returns the active capacity in bytes."]
-    #[inline(always)]
-    pub const fn capacity(&self) -> usize {
-        self.capacity
-    }
-    #[doc = "Returns the number of resident entries."]
-    #[inline(always)]
-    pub const fn len(&self) -> usize {
-        self.count
-    }
-    #[doc = "Returns `true` if no entries are resident."]
-    #[inline(always)]
-    pub const fn is_empty(&self) -> bool {
-        self.count == 0
-    }
-    #[doc = "Returns the total number of entries ever inserted."]
-    #[inline(always)]
-    pub const fn insert_count(&self) -> u64 {
-        self.inserted
-    }
-    #[doc = "Returns the total number of entries evicted."]
-    #[inline(always)]
-    pub const fn dropped_count(&self) -> u64 {
-        self.dropped
+    crate::pub_getters! {
+        "Returns the current byte size of resident entries (including 32-byte RFC overhead each)." => pub const fn size(&self) -> usize { self.size };
+        "Returns the active capacity in bytes." => pub const fn capacity(&self) -> usize { self.capacity };
+        "Returns the number of resident entries." => pub const fn len(&self) -> usize { self.count };
+        "Returns `true` if no entries are resident." => pub const fn is_empty(&self) -> bool { self.count == 0 };
+        "Returns the total number of entries ever inserted." => pub const fn insert_count(&self) -> u64 { self.inserted };
+        "Returns the total number of entries evicted." => pub const fn dropped_count(&self) -> u64 { self.dropped };
     }
     #[doc = "Returns the active backing byte arena (excluding readable tail padding)."]
     #[inline(always)]
@@ -1542,20 +1520,10 @@ impl BoundedIdSet {
     pub const fn with_seed(seed: u64) -> Self {
         Self { contiguous_below: 0, queue: VecDeque::new(), set: IntSet::with_seed(seed) }
     }
-    #[doc = "Returns the number of explicitly tracked IDs above the contiguous watermark."]
-    #[inline(always)]
-    pub const fn len(&self) -> usize {
-        self.set.len()
-    }
-    #[doc = "Returns `true` if no IDs are explicitly tracked above the contiguous watermark."]
-    #[inline(always)]
-    pub const fn is_empty(&self) -> bool {
-        self.set.is_empty()
-    }
-    #[doc = "Returns the exclusive monotonic watermark below which all IDs are compacted."]
-    #[inline(always)]
-    pub const fn contiguous_below(&self) -> u64 {
-        self.contiguous_below
+    crate::pub_getters! {
+        "Returns the number of explicitly tracked IDs above the contiguous watermark." => pub const fn len(&self) -> usize { self.set.len() };
+        "Returns `true` if no IDs are explicitly tracked above the contiguous watermark." => pub const fn is_empty(&self) -> bool { self.set.is_empty() };
+        "Returns the exclusive monotonic watermark below which all IDs are compacted." => pub const fn contiguous_below(&self) -> u64 { self.contiguous_below };
     }
     #[doc = "Returns `true` if `id` is present in this set (either below the watermark or explicitly stored)."]
     #[inline(always)]
