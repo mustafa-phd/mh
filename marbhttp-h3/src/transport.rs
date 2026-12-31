@@ -4116,14 +4116,21 @@ impl QuicTransport for QuinnProtoTransport<'_> {
     #[inline]
     fn set_stream_priority(&mut self, sid: u64, priority: H3Priority) -> Result<(), QuinnProtoError> {
         let id = Self::stream_id(sid)?;
-        let quinn_prio = i32::from(7u8.saturating_sub(priority.urgency.min(7)));
-        let _ = self.conn.send_stream(id).set_priority(quinn_prio);
+        let _ = self.conn.send_stream(id).set_priority(h3_priority_to_quinn(priority));
         Ok(())
     }
     #[inline]
     fn max_gso_segments(&self) -> usize {
         crate::quic::DEFAULT_GSO_MAX_SEGMENTS
     }
+}
+
+/// Maps RFC 9218 urgency (`0..=7`) to `quinn` stream priority (`7` highest .. `0` lowest).
+#[cfg(any(feature = "quinn-proto", feature = "quinn"))]
+#[inline]
+pub(crate) const fn h3_priority_to_quinn(priority: H3Priority) -> i32 {
+    let urgency = if priority.urgency > 7 { 7 } else { priority.urgency };
+    (7 - urgency) as i32
 }
 
 #[cfg(any(feature = "quinn-proto", feature = "quinn"))]
