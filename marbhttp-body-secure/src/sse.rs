@@ -102,48 +102,7 @@ impl SecureSseEncoder {
 }
 marbhttp_header_secure::impl_default!(SecureSseEncoder => Self::new(SecureSseConfig::new()));
 crate::impl_newtype_deref!(SecureSseEncoder => SseEncoder<SecureSseEncodePolicy>);
-impl SseStreamEncoder for SecureSseEncoder {
-    #[inline(always)]
-    fn data<S: marbhttp_body::ByteSink + ?Sized>(&mut self, payload: &[u8], out: &mut S) -> Result<usize, SseError> {
-        self.0.data(payload, out)
-    }
-    #[inline(always)]
-    fn event<S: marbhttp_body::ByteSink + ?Sized>(&mut self, name: &[u8], out: &mut S) -> Result<usize, SseError> {
-        self.0.event(name, out)
-    }
-    #[inline(always)]
-    fn id<S: marbhttp_body::ByteSink + ?Sized>(&mut self, id: &[u8], out: &mut S) -> Result<usize, SseError> {
-        self.0.id(id, out)
-    }
-    #[inline(always)]
-    fn retry<S: marbhttp_body::ByteSink + ?Sized>(&mut self, ms: u64, out: &mut S) -> Result<usize, SseError> {
-        self.0.retry(ms, out)
-    }
-    #[inline(always)]
-    fn comment<S: marbhttp_body::ByteSink + ?Sized>(&mut self, text: &[u8], out: &mut S) -> Result<usize, SseError> {
-        self.0.comment(text, out)
-    }
-    #[inline(always)]
-    fn keep_alive<S: marbhttp_body::ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SseError> {
-        self.0.keep_alive(out)
-    }
-    #[inline(always)]
-    fn end_event<S: marbhttp_body::ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SseError> {
-        self.0.end_event(out)
-    }
-    #[inline(always)]
-    fn encode_event<S: marbhttp_body::ByteSink + ?Sized>(&mut self, event: &SseEvent<'_>, out: &mut S) -> Result<usize, SseError> {
-        self.0.encode_event(event, out)
-    }
-    #[inline(always)]
-    fn wire_written(&self) -> u64 {
-        self.0.wire_written()
-    }
-    #[inline(always)]
-    fn reset(&mut self) {
-        self.0.reset();
-    }
-}
+marbhttp_body::impl_sse_stream_encoder!(impl for SecureSseEncoder => |s| s.0);
 #[cfg(feature = "std")]
 #[doc = "Streaming `std::io::Read` SSE reader backed by [`SecureSseEventDecoder`]."]
 pub type SecureSseReader<R, const BUF: usize = 4096> = SseReader<R, SecureSseEventDecoder, BUF>;

@@ -20,9 +20,11 @@
 use core::fmt;
 use core::time::Duration;
 
-use marbhttp_body::{Body, BodyFrame, SizeHint};
+use marbhttp_body::{Body, BodyFrame, Framing, SizeHint};
 
-use crate::SecureBodyConfig;
+#[cfg(feature = "std")]
+use crate::SecureBodyReader;
+use crate::{SecureBodyConfig, SecureBodyDecoder, SecureBodyError};
 
 /// Monotonic clock source for [`BodyTimeoutGuard`] and [`TimeoutBody`].
 ///
@@ -558,6 +560,26 @@ impl SecureTimeoutConfig {
     #[inline(always)]
     pub const fn wrap_reader_with_clock<R, C>(&self, reader: R, clock: C) -> TimeoutReader<R, C> {
         TimeoutReader::with_clock(reader, self.timeout, clock)
+    }
+
+    /// Creates a [`SecureBodyDecoder`] for `framing` enforcing `self.body`.
+    #[inline]
+    pub fn body_decoder(&self, framing: Framing) -> Result<SecureBodyDecoder, SecureBodyError> {
+        SecureBodyDecoder::new(framing, self.body)
+    }
+
+    /// Wraps `reader` in a [`SecureBodyReader`] backed by [`TimeoutReader`] enforcing both `self.body` and `self.timeout` with [`StdMonotonicClock`].
+    #[cfg(feature = "std")]
+    #[inline]
+    pub fn body_reader<R>(&self, reader: R, framing: Framing) -> Result<SecureBodyReader<TimeoutReader<R, StdMonotonicClock>>, SecureBodyError> {
+        Ok(SecureBodyReader::new(self.wrap_reader(reader), self.body_decoder(framing)?))
+    }
+
+    /// Wraps `reader` in a [`SecureBodyReader`] backed by [`TimeoutReader`] enforcing both `self.body` and `self.timeout` with an injectable `clock`.
+    #[cfg(feature = "std")]
+    #[inline]
+    pub fn body_reader_with_clock<R, C>(&self, reader: R, framing: Framing, clock: C) -> Result<SecureBodyReader<TimeoutReader<R, C>>, SecureBodyError> {
+        Ok(SecureBodyReader::new(self.wrap_reader_with_clock(reader, clock), self.body_decoder(framing)?))
     }
 }
 
