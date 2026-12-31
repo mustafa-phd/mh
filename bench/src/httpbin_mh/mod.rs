@@ -836,6 +836,9 @@ mod epoll_sys {
 
     impl Epoll {
         pub fn new() -> io::Result<Self> {
+            // SAFETY: `epoll_create1(EPOLL_CLOEXEC)` is a Linux syscall taking only an integer
+            // flags bitmask with no pointer arguments; a non-negative return value is a newly
+            // allocated, uniquely owned epoll fd that `Epoll::drop` will close.
             let fd = unsafe { epoll_create1(EPOLL_CLOEXEC) };
             if fd < 0 {
                 Err(io::Error::last_os_error())
@@ -846,6 +849,9 @@ mod epoll_sys {
 
         pub fn add(&self, target: RawFd, events: u32, token: u64) -> io::Result<()> {
             let mut ev = EpollEvent { events, data: token };
+            // SAFETY: `self.fd` is a valid owned epoll fd; `&mut ev` points to a fully
+            // initialized, ABI-compatible `EpollEvent` (matching Linux `struct epoll_event`)
+            // valid for the duration of `epoll_ctl(EPOLL_CTL_ADD)`, and the kernel validates `target`.
             let rc = unsafe { epoll_ctl(self.fd, EPOLL_CTL_ADD, target, &mut ev) };
             if rc < 0 {
                 Err(io::Error::last_os_error())
@@ -856,6 +862,9 @@ mod epoll_sys {
 
         pub fn modify(&self, target: RawFd, events: u32, token: u64) -> io::Result<()> {
             let mut ev = EpollEvent { events, data: token };
+            // SAFETY: `self.fd` is a valid owned epoll fd; `&mut ev` points to a fully
+            // initialized, ABI-compatible `EpollEvent` (matching Linux `struct epoll_event`)
+            // valid for the duration of `epoll_ctl(EPOLL_CTL_MOD)`, and the kernel validates `target`.
             let rc = unsafe { epoll_ctl(self.fd, EPOLL_CTL_MOD, target, &mut ev) };
             if rc < 0 {
                 Err(io::Error::last_os_error())
@@ -865,10 +874,17 @@ mod epoll_sys {
         }
 
         pub fn del(&self, target: RawFd) {
+            // SAFETY: `self.fd` is a valid owned epoll fd; Linux 2.6.9+ ignores the `event`
+            // pointer for `EPOLL_CTL_DEL`, so passing a null pointer is valid, and the kernel
+            // validates `target`.
             let _ = unsafe { epoll_ctl(self.fd, EPOLL_CTL_DEL, target, std::ptr::null_mut()) };
         }
 
         pub fn wait(&self, events: &mut [EpollEvent], timeout_ms: i32) -> io::Result<usize> {
+            // SAFETY: `self.fd` is a valid owned epoll fd; `events` is a uniquely borrowed,
+            // initialized `&mut [EpollEvent]` slice so `events.as_mut_ptr()` is non-null and
+            // writable for `events.len()` entries (callers pass a bounded 256-element buffer
+            // within `i32::MAX`), and `epoll_wait` writes at most `maxevents` initialized items.
             let rc = unsafe { epoll_wait(self.fd, events.as_mut_ptr(), events.len() as i32, timeout_ms) };
             if rc < 0 {
                 let err = io::Error::last_os_error();
@@ -885,6 +901,8 @@ mod epoll_sys {
 
     impl Drop for Epoll {
         fn drop(&mut self) {
+            // SAFETY: `self.fd` is a valid epoll fd uniquely owned by `self` (created by
+            // `epoll_create1` in `Epoll::new`) and is closed exactly once here during `Drop`.
             let _ = unsafe { close(self.fd) };
         }
     }
