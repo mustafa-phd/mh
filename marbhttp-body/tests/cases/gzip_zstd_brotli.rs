@@ -312,59 +312,7 @@ mod alloc_tests {
         assert_eq!(codec_driver::codec_all(ce_dec, &br_wire).unwrap(), plain);
     }
 
-    struct TestBitWriter {
-        out: Vec<u8>,
-        acc: u64,
-        bits: u32,
-    }
-    impl TestBitWriter {
-        fn new() -> Self {
-            Self { out: Vec::new(), acc: 0, bits: 0 }
-        }
-        fn put(&mut self, val: u64, n: u32) {
-            if n == 0 {
-                return;
-            }
-            self.acc |= (val & ((1u64 << n) - 1)) << self.bits;
-            self.bits += n;
-            while self.bits >= 8 {
-                self.out.push(self.acc as u8);
-                self.acc >>= 8;
-                self.bits -= 8;
-            }
-        }
-        fn put_varlen_u8(&mut self, v: usize) {
-            // Decodes to v + 1 in Brotli (so pass num_types - 1).
-            if v == 0 {
-                self.put(0, 1);
-            } else {
-                self.put(1, 1);
-                let nbits = usize::BITS - v.leading_zeros() - 1;
-                self.put(nbits as u64, 3);
-                self.put((v - (1usize << nbits)) as u64, nbits);
-            }
-        }
-        fn align_zero(&mut self) {
-            if self.bits > 0 {
-                self.out.push(self.acc as u8);
-                self.acc = 0;
-                self.bits = 0;
-            }
-        }
-        fn push_bytes(&mut self, bytes: &[u8]) {
-            self.align_zero();
-            self.out.extend_from_slice(bytes);
-        }
-        fn put_simple_1sym(&mut self, sym: u64, sym_bits: u32) {
-            self.put(1, 2); // HSkip = 1 (simple)
-            self.put(0, 2); // NSYM - 1 = 0
-            self.put(sym, sym_bits);
-        }
-        fn finish(mut self) -> Vec<u8> {
-            self.align_zero();
-            self.out
-        }
-    }
+    use crate::bit_writer::LsbBitWriter as TestBitWriter;
 
     fn build_large_brotli_header_stream(num_lit_bt: usize, use_rlemax: bool, use_imtf: bool) -> Vec<u8> {
         let mut bw = TestBitWriter::new();

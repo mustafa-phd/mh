@@ -1,4 +1,6 @@
+mod counting_sink;
 mod no_claim;
+pub use counting_sink::CountingSink;
 pub use no_claim::NoClaimSink;
 
 use marbhttp_header_secure::{Header, SliceSink, Span};

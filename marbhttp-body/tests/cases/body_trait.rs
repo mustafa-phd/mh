@@ -768,37 +768,8 @@ fn body_writer_and_reader_vectored_io_and_direct_next_frame_edges() {
     use marbhttp_body::{BodyConfig, BodyDecoder, BodyEncoder, BodyError, BodyReader, BodyWriter, Framing, ReadBody};
     use std::io::{Cursor, ErrorKind, IoSlice, IoSliceMut, Read, Write};
 
-    struct PartialSink {
-        out: Vec<u8>,
-        max_write: usize,
-    }
-    impl Write for PartialSink {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            let n = buf.len().min(self.max_write);
-            self.out.extend_from_slice(&buf[..n]);
-            Ok(n)
-        }
-        fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> std::io::Result<usize> {
-            let mut rem = self.max_write;
-            let mut total = 0usize;
-            for b in bufs {
-                if rem == 0 {
-                    break;
-                }
-                let take = b.len().min(rem);
-                self.out.extend_from_slice(&b[..take]);
-                total += take;
-                rem -= take;
-            }
-            Ok(total)
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     // 1. BodyWriter::write_vectored on Chunked (including empty leading slices & short-write sink) + finish_with_trailers.
-    let mut w = BodyWriter::new(PartialSink { out: Vec::new(), max_write: 5 }, BodyEncoder::new(Framing::Chunked));
+    let mut w = BodyWriter::new(crate::short_writer::ShortWriter::new(5), BodyEncoder::new(Framing::Chunked));
     let bufs = [IoSlice::new(b""), IoSlice::new(b"hello "), IoSlice::new(b""), IoSlice::new(b"vectored"), IoSlice::new(b" world!")];
     let n = w.write_vectored(&bufs).unwrap();
     assert_eq!(n, b"hello vectored world!".len());
@@ -866,24 +837,9 @@ fn body_writer_and_reader_vectored_io_and_direct_next_frame_edges() {
     assert_eq!(err.get_ref().and_then(|e| e.downcast_ref::<BodyError>()), Some(&BodyError::BodyTooLarge));
 
     // ReadBody::next_frame direct-to-Vec with Interrupted retry and exact_len.
-    struct FlakyReader<'a> {
-        data: &'a [u8],
-        pos: usize,
-        interrupted_once: bool,
-    }
-    impl Read for FlakyReader<'_> {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            if !self.interrupted_once {
-                self.interrupted_once = true;
-                return Err(std::io::Error::new(ErrorKind::Interrupted, "retry"));
-            }
-            let take = (self.data.len() - self.pos).min(buf.len()).min(5);
-            buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
-            self.pos += take;
-            Ok(take)
-        }
-    }
-    let mut rb = ReadBody::<_, 8>::with_exact_len(FlakyReader { data: b"direct-read-body!", pos: 0, interrupted_once: false }, 17);
+    let mut steps = vec![Err(std::io::Error::new(ErrorKind::Interrupted, "retry"))];
+    steps.extend(b"direct-read-body!".chunks(5).map(|c| Ok(c.to_vec())));
+    let mut rb = ReadBody::<_, 8>::with_exact_len(scripted_reader::ScriptedReader::new(steps), 17);
     let mut rb_out = Vec::new();
     while let Some(frame) = rb.next_frame().unwrap() {
         rb_out.extend_from_slice(frame.data_ref().unwrap());

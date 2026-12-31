@@ -237,22 +237,9 @@ fn set_cookie_response_header_parsing_and_rejection() {
 }
 #[test]
 fn byte_sink_slice_and_vec_no_zero_fill() {
-    struct CustomBoundedSink;
-    impl ByteSink for CustomBoundedSink {
-        fn try_push(&mut self, _: u8) -> Result<(), marbhttp_header_secure::SinkOverflow> {
-            Err(marbhttp_header_secure::SinkOverflow)
-        }
-        fn try_extend_from_slice(&mut self, _: &[u8]) -> Result<(), marbhttp_header_secure::SinkOverflow> {
-            Err(marbhttp_header_secure::SinkOverflow)
-        }
-        fn len(&self) -> usize {
-            0
-        }
-        fn truncate(&mut self, _: usize) {}
-    }
     let (mut backing, cfg) = ([0u8; 128], SecureConfig::default());
     let mut slice_sink = SliceSink::new(&mut backing);
-    assert!(!CustomBoundedSink.is_unbounded() && !slice_sink.is_unbounded() && slice_sink.try_claim_slice(8).is_some() && slice_sink.len() == 8 && slice_sink.try_claim_slice(200).is_none());
+    assert!(!crate::common::NoClaimSink::new(0).is_unbounded() && !slice_sink.is_unbounded() && slice_sink.try_claim_slice(8).is_some() && slice_sink.len() == 8 && slice_sink.try_claim_slice(200).is_none());
     slice_sink.clear();
     let n_s = encode_http1_request_head(b"GET", b"/ok", &[(b"Host", b"ex.com")], &cfg, &mut slice_sink).unwrap();
     assert_eq!((n_s, slice_sink.as_slice()), (slice_sink.len(), b"GET /ok HTTP/1.1\r\nHost: ex.com\r\n\r\n".as_slice()));
