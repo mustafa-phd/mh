@@ -230,9 +230,9 @@ pub mod validate {
 pub use conn::{ActiveStreams, FeedError, FeedOutcome, H2Config, H2Connection, H2ConnectionStats, H2Event, H2PaddingPolicy, H2Role, PriorityScheduler, RemoteExtensionSettings, StreamState};
 pub use error::{ErrorCode, ErrorScope, H2Error, StreamErrorContext};
 pub use frame::{
-    decode_capsule, encode_capsule, encode_data_segments, encode_frame, encode_headers_segments, encode_settings, parse_frame, verify_preface, write_client_preface, Capsule, CapsuleReader, Frame, FrameFlags,
-    FrameHeader, FrameSegments, FrameType, OriginIter, PrioritySpec, Setting, SettingId, SettingsIter, StreamPriority, CAPSULE_TYPE_DATAGRAM, CLIENT_PREFACE, DEFAULT_INITIAL_WINDOW_SIZE, FRAME_HEADER_LEN,
-    MAX_MAX_FRAME_SIZE, MAX_WINDOW_SIZE, MIN_MAX_FRAME_SIZE,
+    decode_capsule, decode_frames_batch, encode_capsule, encode_data_segments, encode_frame, encode_frames_batch, encode_headers_segments, encode_settings, parse_frame, verify_preface, write_client_preface, Capsule,
+    CapsuleReader, Frame, FrameFlags, FrameHeader, FrameSegments, FrameType, OriginIter, PrioritySpec, Setting, SettingId, SettingsIter, StreamPriority, CAPSULE_TYPE_DATAGRAM, CLIENT_PREFACE,
+    DEFAULT_INITIAL_WINDOW_SIZE, FRAME_HEADER_LEN, MAX_MAX_FRAME_SIZE, MAX_WINDOW_SIZE, MIN_MAX_FRAME_SIZE,
 };
 pub use h2c::{
     decode_base64url_no_pad, decode_base64url_no_pad_into, decode_http2_settings, decode_http2_settings_into, detect_cleartext_protocol, encode_base64url_no_pad, encode_base64url_no_pad_into,

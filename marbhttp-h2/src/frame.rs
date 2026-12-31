@@ -652,6 +652,66 @@ pub fn encode_frame(frame: &Frame<'_>, out: &mut (impl ByteSink + ?Sized)) -> Re
     encode_frame_dyn(frame, &mut as_dyn_sink(out))
 }
 
+#[inline(never)]
+fn encode_frames_batch_dyn(frames: &[Frame<'_>], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
+    if frames.is_empty() {
+        return Ok(0);
+    }
+    let mut est = 0usize;
+    for f in frames {
+        let plen = match *f {
+            Frame::Data { data, pad_len, .. } => data.len() + if pad_len > 0 { 1 + pad_len as usize } else { 0 },
+            Frame::Headers { header_block, priority, pad_len, .. } => header_block.len() + if priority.is_some() { 5 } else { 0 } + if pad_len > 0 { 1 + pad_len as usize } else { 0 },
+            Frame::Priority { .. } => 5,
+            Frame::RstStream { .. } | Frame::WindowUpdate { .. } => 4,
+            Frame::Settings { payload, .. } | Frame::Origin { payload } | Frame::Unknown { payload, .. } => payload.len(),
+            Frame::PushPromise { header_block, pad_len, .. } => 4 + header_block.len() + if pad_len > 0 { 1 + pad_len as usize } else { 0 },
+            Frame::Ping { .. } => 8,
+            Frame::GoAway { debug_data, .. } => 8 + debug_data.len(),
+            Frame::Continuation { header_block, .. } => header_block.len(),
+            Frame::AltSvc { origin, field_value, .. } => 2 + origin.len() + field_value.len(),
+            Frame::PriorityUpdate { priority_field_value, .. } => 4 + priority_field_value.len(),
+        };
+        est = est.saturating_add(FRAME_HEADER_LEN).saturating_add(plen);
+    }
+    out.reserve(est);
+    write_atomic(out, |out| {
+        for f in frames {
+            encode_frame_dyn(f, out)?;
+        }
+        Ok(())
+    })
+}
+
+/// Transactionally encodes a batch of [`Frame`]s into any [`ByteSink`] with a single upfront capacity reservation, returning total bytes written.
+#[inline(always)]
+pub fn encode_frames_batch(frames: &[Frame<'_>], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+    encode_frames_batch_dyn(frames, &mut as_dyn_sink(out))
+}
+
+/// Decodes all complete HTTP/2 frames from `buf` in a single tight pass, invoking `on_frame` for each decoded [`Frame`] and returning `(frames_decoded, bytes_consumed)`.
+///
+/// Stops cleanly when a partial trailing frame remains (`H2Error::Incomplete`), returning the count and bytes consumed for all complete frames decoded so far.
+#[inline]
+pub fn decode_frames_batch<'a>(buf: &'a [u8], max_frame_size: u32, mut on_frame: impl FnMut(Frame<'a>) -> Result<(), H2Error>) -> Result<(usize, usize), H2Error> {
+    let (mut pos, mut count) = (0usize, 0usize);
+    while let Some((hdr, rest)) = buf[pos..].split_first_chunk::<FRAME_HEADER_LEN>() {
+        let raw = decode_raw_header(hdr);
+        let (frame, consumed) = match parse_frame_fast::<true>(raw, rest, max_frame_size) {
+            Some(v) => v,
+            None => match parse_frame_slow_raw(raw, rest, max_frame_size, true) {
+                Ok(v) => v,
+                Err(H2Error::Incomplete) => break,
+                Err(e) => return Err(e),
+            },
+        };
+        on_frame(frame)?;
+        pos += consumed;
+        count += 1;
+    }
+    Ok((count, pos))
+}
+
 static ZERO_PAD: [u8; 255] = [0u8; 255];
 
 /// Zero-copy vectored representation of an encoded HTTP/2 frame (`DATA`, `HEADERS`, or `CONTINUATION`).

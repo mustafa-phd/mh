@@ -112,3 +112,31 @@ fn rfc9218_repeated_priority_headers_merge_symmetrically_outbound_and_inbound() 
     s.feed_frame(&wire).unwrap();
     assert_eq!(s.stream_priority(sid), StreamPriority::new(2, true));
 }
+
+#[test]
+fn rfc9218_continuation_fragmented_repeated_priority_headers_merge_symmetrically() {
+    use marbhttp_h2::{encode_frame, StreamPriority};
+    let mut s = srv();
+    let req = [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"prio-cont.example"), (b":path", b"/frag"), (b"priority", b"u=6"), (b"priority", b"i"), (b"priority", b"u=1")];
+    let block = enc_headers(&req, 4096);
+    assert!(block.len() >= 12);
+    // Split HPACK block across HEADERS + multiple CONTINUATION frames at small boundaries.
+    let mut wire = Vec::new();
+    wire.extend_from_slice(&hdr_f(1, true, false, &block[..4]));
+    let mid = block.len() / 2;
+    encode_frame(&Frame::Continuation { stream_id: 1, end_headers: false, header_block: &block[4..mid] }, &mut wire).unwrap();
+    encode_frame(&Frame::Continuation { stream_id: 1, end_headers: true, header_block: &block[mid..] }, &mut wire).unwrap();
+
+    let mut pos = 0usize;
+    let mut got_req = false;
+    while pos < wire.len() {
+        let (ev, used) = s.feed_frame(&wire[pos..]).unwrap();
+        pos += used;
+        if let H2Event::RequestHeaders { stream_id, .. } = ev {
+            assert_eq!(stream_id, 1);
+            got_req = true;
+        }
+    }
+    assert!(got_req);
+    assert_eq!(s.stream_priority(1), StreamPriority::new(1, true));
+}

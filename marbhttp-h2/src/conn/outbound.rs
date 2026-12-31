@@ -1036,6 +1036,30 @@ impl H2Connection {
     pub fn send_data_vectored(&mut self, stream_id: u32, chunks: &[&[u8]], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
         self.send_data_vectored_dyn(stream_id, chunks, end_stream, &mut as_dyn_sink(out))
     }
+
+    /// Coalesced multistream `DATA` batch writer: pre-reserves `out` once and writes `(stream_id, data, end_stream)` items across multiple streams in a single pass, returning total wire bytes written. Each item is written transactionally via `send_data`; on error, earlier committed items remain written.
+    #[inline(always)]
+    pub fn send_data_batch(&mut self, items: &[(u32, &[u8], bool)], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+        self.send_data_batch_dyn(items, &mut as_dyn_sink(out))
+    }
+    #[inline(never)]
+    fn send_data_batch_dyn(&mut self, items: &[(u32, &[u8], bool)], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let max_f = self.effective_max_send_frame_size() as usize;
+        let mut est = 0usize;
+        for &(_, data, _) in items {
+            let frames = if data.is_empty() { 1 } else { data.len().div_ceil(max_f) };
+            est = est.saturating_add(frames.saturating_mul(FRAME_HEADER_LEN)).saturating_add(data.len());
+        }
+        out.reserve(est);
+        let mut written = 0usize;
+        for &(stream_id, data, end_stream) in items {
+            written += self.send_data_dyn(stream_id, data, end_stream, out)?;
+        }
+        Ok(written)
+    }
     #[inline(never)]
     fn send_data_vectored_dyn(&mut self, stream_id: u32, chunks: &[&[u8]], end_stream: bool, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         let total = Self::checked_chunks_len(chunks)?;

@@ -140,6 +140,10 @@ impl PriorityScheduler {
         if self.inner.blocked_len() > 0 && epoch != self.last_window_epoch {
             self.sync_unblocked(conn);
         }
+        self.pop_next_synced(conn, epoch, requeue_if_incremental)
+    }
+    #[inline]
+    fn pop_next_synced(&mut self, conn: &H2Connection, epoch: u64, requeue_if_incremental: bool) -> Option<u32> {
         loop {
             let mut reprio = None;
             let picked = self.inner.pop_or_rotate_next(requeue_if_incremental, |sid, stored_prio| match conn.stream_sched_info(sid) {
@@ -170,6 +174,26 @@ impl PriorityScheduler {
             }
             return Some(sid);
         }
+    }
+    #[doc = "Pops up to `out.len()` writable streams in RFC 9218 priority order in a single call, amortizing connection window and unblock-epoch synchronization across the entire batch."]
+    #[inline]
+    pub fn next_streams_batch(&mut self, conn: &H2Connection, requeue_if_incremental: bool, out: &mut [u32]) -> usize {
+        if out.is_empty() || conn.conn_send_window() <= 0 {
+            return 0;
+        }
+        let epoch = conn.window_epoch();
+        if self.inner.blocked_len() > 0 && epoch != self.last_window_epoch {
+            self.sync_unblocked(conn);
+        }
+        let mut count = 0usize;
+        while count < out.len() {
+            let Some(sid) = self.pop_next_synced(conn, epoch, requeue_if_incremental) else {
+                break;
+            };
+            out[count] = sid;
+            count += 1;
+        }
+        count
     }
 }
 
