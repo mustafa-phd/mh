@@ -228,7 +228,7 @@ impl BodyTimeoutGuard {
         Ok(total_elapsed)
     }
 
-    #[inline]
+    #[inline(always)]
     fn record_progress_unchecked(&mut self, bytes: usize, now: Duration) -> Result<(), BodyTimeoutError> {
         let (now_s, now_ns) = (now.as_secs(), now.subsec_nanos());
         let total_elapsed = self.check_deadlines(now_s, now_ns)?;
@@ -238,6 +238,12 @@ impl BodyTimeoutGuard {
             self.last_progress_subsec_ns = now_ns;
         }
         if self.config.min_bytes_per_sec > 0 && exceeds_duration(total_elapsed.0, total_elapsed.1, self.config.throughput_grace) {
+            let ceil_s = total_elapsed.0.checked_add(u64::from(total_elapsed.1 > 0));
+            if let Some(upper) = ceil_s.and_then(|s| s.checked_mul(self.config.min_bytes_per_sec))
+                && self.bytes_received >= upper
+            {
+                return Ok(());
+            }
             return self.check_throughput_u128(total_elapsed.0, total_elapsed.1);
         }
         Ok(())
