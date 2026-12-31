@@ -1397,18 +1397,16 @@ impl H3Connection {
         }
     }
     #[inline(always)]
-    fn record_fast_rx_stats(&mut self, stream_slot: u8, byte_slot: u8, bytes: usize) {
-        let (f, c1) = self.stats.0[1].overflowing_add(1);
+    fn record_fast_rx_stats<const STREAM_SLOT: usize, const BYTE_SLOT: usize>(&mut self, bytes: usize) {
+        let f = self.stats.0[1].wrapping_add(1);
         self.stats.0[1] = f;
-        let ss = (stream_slot as usize) & 7;
-        let (s, c2) = self.stats.0[ss].overflowing_add(1);
-        self.stats.0[ss] = s;
-        let bs = (byte_slot as usize) & 7;
-        let (b, c3) = self.stats.0[bs].overflowing_add(bytes as u32);
-        self.stats.0[bs] = b;
-        let byte_hi = ((bytes as u64) >> 32) + u64::from(c3);
-        if ((c1 as u64) | (c2 as u64) | byte_hi) != 0 {
-            self.add_stat_hi_pair_cold(c1, c2, stream_slot, byte_slot, byte_hi as u32);
+        let s = self.stats.0[STREAM_SLOT].wrapping_add(1);
+        self.stats.0[STREAM_SLOT] = s;
+        let (b, c3) = self.stats.0[BYTE_SLOT].overflowing_add(bytes as u32);
+        self.stats.0[BYTE_SLOT] = b;
+        if (f == 0) | (s == 0) | c3 | (bytes > u32::MAX as usize) {
+            let byte_hi = ((bytes as u64) >> 32) + u64::from(c3);
+            self.add_stat_hi_pair_cold(f == 0, s == 0, STREAM_SLOT as u8, BYTE_SLOT as u8, byte_hi as u32);
         }
     }
     #[doc = "Returns a compact O(1) [`H3ConnectionStats`] snapshot of frames, bytes, QPACK streams, active/opened/closed streams, extensions, and errors."]
@@ -3530,8 +3528,8 @@ impl H3Connection {
                 };
                 if plen2 <= max_p && hlen2 + plen2 == rest.len() && (plen2 as u64) <= self.config.max_body {
                     let hdr_sec = &data[hlen1..end1];
-                    let fast_head = if let Some((cl_opt, head)) = self.scratch.try_cached_conn_request(hdr_sec) {
-                        cl_opt.is_none_or(|cl| cl <= self.config.max_body && cl == plen2 as u64).then(|| H3RequestHead::from(head))
+                    let fast_head = if let Some(cl_opt) = self.scratch.try_cached_conn_request_cl::<false>(hdr_sec) {
+                        cl_opt.is_none_or(|cl| cl <= self.config.max_body && cl == plen2 as u64).then(|| H3RequestHead::from(self.scratch.cached_conn_request_head(cl_opt)))
                     } else if hdr_sec.len() >= 2
                         && (hdr_sec[0] | hdr_sec[1]) == 0
                         && matches!(self.qpack.try_decode_static_template_inline(&hdr_sec[2..], &mut self.scratch, self.config.max_field_section_size), Ok(true))
@@ -3586,8 +3584,7 @@ impl H3Connection {
         let level = if self.lifecycle.is_one_rtt_open() {
             bail_if!((stream_id & 0xc000_0000_0000_0003) != 0, H3Error::IdError);
             if let Some(&c3) = buf.first_chunk::<3>()
-                && c3[0] <= 1
-                && c3[1] < 0x80
+                && ((c3[0] <= 1) & (c3[1] < 0x80))
             {
                 let (hlen, plen) = if c3[1] < 0x40 { (2usize, c3[1] as usize) } else { (3usize, (((c3[1] & 0x3f) as usize) << 8) | (c3[2] as usize)) };
                 if plen <= self.config.max_frame_payload_size {
@@ -3600,7 +3597,7 @@ impl H3Connection {
                         self.handle_request_data(stream_id, payload, is_last)?;
                         return Ok((H3Event::Data { stream_id, data: payload, fin: is_last }, consumed));
                     }
-                    return Ok((self.handle_request_headers(stream_id, payload, is_last, EncryptionLevel::OneRtt)?, consumed));
+                    return Ok((self.handle_request_headers::<true>(stream_id, payload, is_last, EncryptionLevel::OneRtt)?, consumed));
                 }
             }
             EncryptionLevel::OneRtt
@@ -3612,7 +3609,7 @@ impl H3Connection {
     #[inline]
     fn dispatch_request_frame<'a>(&mut self, stream_id: u64, frame_type: H3FrameType, payload: &'a [u8], is_last: bool, level: EncryptionLevel) -> Result<H3Event<'a>, H3Error> {
         match frame_type {
-            H3FrameType::Headers => self.handle_request_headers(stream_id, payload, is_last, level),
+            H3FrameType::Headers => self.handle_request_headers::<false>(stream_id, payload, is_last, level),
             H3FrameType::Data => {
                 self.handle_request_data(stream_id, payload, is_last)?;
                 Ok(H3Event::Data { stream_id, data: payload, fin: is_last })
@@ -3843,7 +3840,7 @@ impl H3Connection {
     fn register_method_cold(&mut self, stream_id: u64, method: RequestMethod) {
         self.register_request_method(stream_id, method);
     }
-    #[inline(always)]
+    #[inline(never)]
     fn try_accept_fast_request(&mut self, stream_id: u64, content_length: Option<u64>, fin: bool, hdr_bytes: usize) -> Option<Result<(), H3Error>> {
         if fin {
             if !self.streams.is_idle() {
@@ -3857,7 +3854,7 @@ impl H3Connection {
             return Some(Err(e));
         }
         self.note_accepted_request_fast(stream_id);
-        self.record_fast_rx_stats(6, 3, hdr_bytes);
+        self.record_fast_rx_stats::<6, 3>(hdr_bytes);
         Some(Ok(()))
     }
     #[cold]
@@ -3893,13 +3890,9 @@ impl H3Connection {
         Ok(ev)
     }
     #[inline(never)]
-    fn handle_request_headers_slow<'a>(&mut self, stream_id: u64, encoded_field_section: &[u8], fin: bool, level: EncryptionLevel) -> Result<H3Event<'a>, H3Error> {
+    fn handle_request_headers_slow<'a>(&mut self, stream_id: u64, encoded_field_section: &[u8], fin: bool, level: EncryptionLevel, fast_ok: bool) -> Result<H3Event<'a>, H3Error> {
         let is_idle = self.streams.is_idle();
-        if (self.fast_flags & (FAST_CFG_SERVER | FAST_HAS_GOAWAY | FAST_HAS_QLOG | FAST_HAS_STREAK | FAST_H3_DATAGRAM)) == FAST_CFG_SERVER
-            && level == EncryptionLevel::OneRtt
-            && encoded_field_section.len() >= 2
-            && (encoded_field_section[0] | encoded_field_section[1]) == 0
-        {
+        if fast_ok && encoded_field_section.len() >= 2 && (encoded_field_section[0] | encoded_field_section[1]) == 0 {
             let prepared = self.streams.try_prepare_new_fast(stream_id, self.config.max_concurrent_streams as usize);
             let can_fast = is_idle
                 || prepared.is_some()
@@ -3921,7 +3914,12 @@ impl H3Connection {
                     return Err(e);
                 }
                 if let Some((h, false)) = self.scratch.try_fast_request(&self.config.header_security) {
-                    if fin {
+                    if !fin
+                        && h.content_length.is_none_or(|cl| cl <= self.config.max_body)
+                        && let Some(slot) = prepared
+                    {
+                        self.streams.insert_prepared_fast(stream_id, slot, RequestStreamState::from_prechecked(h.content_length, self.config.max_body));
+                    } else if fin {
                         RequestStreamState::new(h.content_length, self.config.max_body, 0, 0).and_then(|s| s.finish_body())?;
                         self.inc_stat_1(7);
                     } else if is_idle {
@@ -3935,7 +3933,7 @@ impl H3Connection {
                         }
                     }
                     self.note_accepted_request_fast(stream_id);
-                    self.record_fast_rx_stats(6, 3, encoded_field_section.len());
+                    self.record_fast_rx_stats::<6, 3>(encoded_field_section.len());
                     if !tpl_hit {
                         self.scratch.mark_conn_request_ok();
                     }
@@ -3954,23 +3952,23 @@ impl H3Connection {
         self.max_received_stream_id_plus1 = self.max_received_stream_id_plus1.max(stream_id + 1);
     }
     #[inline(always)]
-    fn handle_request_headers<'a>(&mut self, stream_id: u64, encoded_field_section: &[u8], fin: bool, level: EncryptionLevel) -> Result<H3Event<'a>, H3Error> {
-        if (self.fast_flags & (FAST_CFG_SERVER | FAST_HAS_GOAWAY | FAST_HAS_QLOG | FAST_HAS_STREAK | FAST_H3_DATAGRAM)) == FAST_CFG_SERVER
-            && level == EncryptionLevel::OneRtt
-            && let Some((cl_opt, head)) = self.scratch.try_cached_conn_request(encoded_field_section)
-        {
+    fn handle_request_headers<'a, const KNOWN_ONE_RTT: bool>(&mut self, stream_id: u64, encoded_field_section: &[u8], fin: bool, level: EncryptionLevel) -> Result<H3Event<'a>, H3Error> {
+        let fast_ok = (self.fast_flags & (FAST_CFG_SERVER | FAST_HAS_GOAWAY | FAST_HAS_QLOG | FAST_HAS_STREAK | FAST_H3_DATAGRAM)) == FAST_CFG_SERVER && (KNOWN_ONE_RTT || level == EncryptionLevel::OneRtt);
+        if fast_ok && let Some(cl_opt) = self.scratch.try_cached_conn_request_cl::<true>(encoded_field_section) {
             if !fin {
                 if self.streams.try_insert_new_prechecked(stream_id, self.config.max_concurrent_streams as usize, cl_opt, self.config.max_body).is_some() {
                     self.note_accepted_request_fast(stream_id);
-                    self.record_fast_rx_stats(6, 3, encoded_field_section.len());
+                    self.record_fast_rx_stats::<6, 3>(encoded_field_section.len());
+                    let head = self.scratch.cached_conn_request_head(cl_opt);
                     return Ok(H3Event::RequestHeaders { stream_id, head: H3RequestHead::from(head), fin: false, level });
                 }
             } else if let Some(res) = self.try_accept_fast_request(stream_id, cl_opt, true, encoded_field_section.len()) {
                 res?;
+                let head = self.scratch.cached_conn_request_head(cl_opt);
                 return Ok(H3Event::RequestHeaders { stream_id, head: H3RequestHead::from(head), fin: true, level });
             }
         }
-        self.handle_request_headers_slow(stream_id, encoded_field_section, fin, level)
+        self.handle_request_headers_slow(stream_id, encoded_field_section, fin, level, fast_ok)
     }
     #[cold]
     #[inline(never)]
@@ -4114,7 +4112,7 @@ impl H3Connection {
             && let Some(res) = self.streams.finish_fast_data_server(stream_id, data.len())
         {
             if res.is_ok() {
-                self.record_fast_rx_stats(7, 5, data.len());
+                self.record_fast_rx_stats::<7, 5>(data.len());
             } else {
                 self.inc_stat_1(7);
             }

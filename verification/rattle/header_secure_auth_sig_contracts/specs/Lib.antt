@@ -136,5 +136,13 @@ abbrev pub is_valid_sig_keyid_spec : List ℕ → Bool
 is_valid_sig_keyid_spec [] = false
 is_valid_sig_keyid_spec (b ∷ rest) = cond (is_sig_keyid_byte_spec b) (all_sig_keyid_bytes rest) false
 
+abbrev pub all_hex_bytes : List ℕ → Bool
+all_hex_bytes [] = true
+all_hex_bytes (b ∷ rest) = cond (is_hex_byte b) (all_hex_bytes rest) false
+
+abbrev pub is_valid_hex_token_spec : List ℕ → Bool
+is_valid_hex_token_spec [] = false
+is_valid_hex_token_spec (b ∷ rest) = cond (is_hex_byte b) (all_hex_bytes rest) false
+
 
 

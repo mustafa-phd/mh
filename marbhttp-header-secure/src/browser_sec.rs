@@ -288,20 +288,8 @@ impl core::fmt::Display for ClearSiteData {
     }
 }
 
-impl<'a> TypedHeader<'a> for ClearSiteData {
-    type DecodeError = BrowserSecError;
-    type EncodeError = BrowserSecError;
-    const NAME: TypedHeaderName = TypedHeaderName::Custom(b"clear-site-data");
-
-    #[inline]
-    fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> {
-        Self::parse(value)
-    }
-
-    #[inline]
-    fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> {
-        Self::encode(*self, out)
-    }
+crate::typed::impl_typed_headers! {
+    ClearSiteData => (TypedHeaderName::Custom(b"clear-site-data"), BrowserSecError, BrowserSecError, ClearSiteData::parse, |this: &Self, out| Self::encode(*this, out));
 }
 
 #[inline]
@@ -378,20 +366,8 @@ impl core::fmt::Display for PermissionsPolicy<'_> {
     }
 }
 
-impl<'a> TypedHeader<'a> for PermissionsPolicy<'a> {
-    type DecodeError = BrowserSecError;
-    type EncodeError = SinkOverflow;
-    const NAME: TypedHeaderName = TypedHeaderName::Custom(b"permissions-policy");
-
-    #[inline]
-    fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> {
-        Self::parse(value)
-    }
-
-    #[inline]
-    fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> {
-        Self::encode(self, out)
-    }
+crate::typed::impl_typed_headers! {
+    PermissionsPolicy<'a> => (TypedHeaderName::Custom(b"permissions-policy"), BrowserSecError, SinkOverflow, PermissionsPolicy::parse, PermissionsPolicy::encode);
 }
 
 /// Allowlist specification for a single `Permissions-Policy` feature directive.
@@ -621,19 +597,6 @@ impl Default for HardenedResponseHeaders<'_> {
     }
 }
 
-macro_rules! def_hardened_opt_setters {
-    ($( $(#[$m:meta])* $fn_name:ident ($field:ident : $ty:ty) ),+ $(,)?) => {
-        $(
-            $(#[$m])*
-            #[inline(always)]
-            pub const fn $fn_name(mut self, value: Option<$ty>) -> Self {
-                self.$field = value;
-                self
-            }
-        )+
-    };
-}
-
 impl<'a> HardenedResponseHeaders<'a> {
     /// Returns the Helmet-compatible hardened response header defaults.
     #[inline]
@@ -653,29 +616,29 @@ impl<'a> HardenedResponseHeaders<'a> {
         }
     }
 
-    def_hardened_opt_setters! {
+    crate::const_setters! {
         /// Sets or clears `Cross-Origin-Opener-Policy`.
-        with_coop(coop: CrossOriginOpenerPolicy),
+        with_coop(value: Option<CrossOriginOpenerPolicy>) => coop = value,
         /// Sets or clears `Cross-Origin-Embedder-Policy`.
-        with_coep(coep: CrossOriginEmbedderPolicy),
+        with_coep(value: Option<CrossOriginEmbedderPolicy>) => coep = value,
         /// Sets or clears `Cross-Origin-Resource-Policy`.
-        with_corp(corp: CrossOriginResourcePolicy),
+        with_corp(value: Option<CrossOriginResourcePolicy>) => corp = value,
         /// Sets or clears `Origin-Agent-Cluster`.
-        with_origin_agent_cluster(origin_agent_cluster: OriginAgentCluster),
+        with_origin_agent_cluster(value: Option<OriginAgentCluster>) => origin_agent_cluster = value,
         /// Sets or clears `Referrer-Policy`.
-        with_referrer_policy(referrer_policy: ReferrerPolicy),
+        with_referrer_policy(value: Option<ReferrerPolicy>) => referrer_policy = value,
         /// Sets or clears `X-Content-Type-Options`.
-        with_x_content_type_options(x_content_type_options: XContentTypeOptions),
+        with_x_content_type_options(value: Option<XContentTypeOptions>) => x_content_type_options = value,
         /// Sets or clears `X-Frame-Options`.
-        with_x_frame_options(x_frame_options: XFrameOptions),
+        with_x_frame_options(value: Option<XFrameOptions>) => x_frame_options = value,
         /// Sets or clears `X-DNS-Prefetch-Control`.
-        with_x_dns_prefetch_control(x_dns_prefetch_control: XDnsPrefetchControl),
+        with_x_dns_prefetch_control(value: Option<XDnsPrefetchControl>) => x_dns_prefetch_control = value,
         /// Sets or clears `X-Permitted-Cross-Domain-Policies`.
-        with_x_permitted_cross_domain_policies(x_permitted_cross_domain_policies: XPermittedCrossDomainPolicies),
+        with_x_permitted_cross_domain_policies(value: Option<XPermittedCrossDomainPolicies>) => x_permitted_cross_domain_policies = value,
         /// Sets or clears `Permissions-Policy`.
-        with_permissions_policy(permissions_policy: PermissionsPolicy<'a>),
+        with_permissions_policy(value: Option<PermissionsPolicy<'a>>) => permissions_policy = value,
         /// Sets or clears `Clear-Site-Data`.
-        with_clear_site_data(clear_site_data: ClearSiteData),
+        with_clear_site_data(value: Option<ClearSiteData>) => clear_site_data = value,
     }
 
     #[inline]

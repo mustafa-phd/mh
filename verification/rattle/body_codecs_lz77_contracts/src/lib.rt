@@ -515,3 +515,234 @@ pub fn gzip_header_skip_bounds(buf: &[u8]) -> Option<usize>
     Some(pos)
 }
 
+/// Classifies a 4-byte little-endian RFC 8878 Zstd magic prefix:
+/// `1 = ZSTD_MAGIC (0xFD2FB528)`, `2 = SKIPPABLE (0x184D2A50..=0x184D2A5F)`,
+/// `3 = ZSTD_DICT_MAGIC (0xEC30A437)`, `0 = Invalid`,
+/// matching `marbhttp-body/src/zstd.rs::ZSTD_MAGIC`.
+#[total]
+pub fn decode_zstd_magic_kind(buf: &[u8]) -> u8
+    ensures { length buf.now < 4 → result ≡ 0 }
+    ensures { result ≤ 3 }
+{
+    if buf.len() < 4 {
+        return 0;
+    }
+    let m: u32 = (buf[0] as u32)
+        | ((buf[1] as u32) << 8)
+        | ((buf[2] as u32) << 16)
+        | ((buf[3] as u32) << 24);
+    if m == 0xFD2F_B528 {
+        1
+    } else if (m & 0xFFFF_FFF0) == 0x184D_2A50 {
+        2
+    } else if m == 0xEC30_A437 {
+        3
+    } else {
+        0
+    }
+}
+
+/// Validates an RFC 8878 §3.1.2 Zstd skippable frame `(magic + 4-byte LE frame_size + payload)`
+/// and returns total frame byte length `8 + frame_size`,
+/// matching `marbhttp-body/src/zstd.rs::SKIPPABLE_MAGIC_BASE`.
+#[total]
+pub fn zstd_skippable_frame_bounds(buf: &[u8]) -> Option<usize>
+    ensures { length buf.now < 8 → result ≡ None }
+    ensures { (tot : ℕ) → result ≡ Some tot → (8 ≤ tot) × (tot ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n < 8 || decode_zstd_magic_kind(buf) != 2 {
+        return None;
+    }
+    let sz: u32 = (buf[4] as u32)
+        | ((buf[5] as u32) << 8)
+        | ((buf[6] as u32) << 16)
+        | ((buf[7] as u32) << 24);
+    let sz_us = sz as usize;
+    if sz_us > n - 8 {
+        None
+    } else {
+        Some(8 + sz_us)
+    }
+}
+
+/// Decodes an RFC 8878 §3.1.1.3.1 Raw (`0`) or RLE (`1`) Zstd literals section header
+/// `(lit_type, hdr_len, regen_size)` verifying payload bounds in `buf`,
+/// matching `marbhttp-body/src/zstd.rs::ZstdDecoder`.
+#[total]
+pub fn zstd_literals_header_bounds(buf: &[u8]) -> Option<(u8, usize, usize)>
+    ensures { length buf.now ≡ 0 → result ≡ None }
+    ensures {
+        (lt hdr regen : ℕ) → result ≡ Some (lt, hdr, regen)
+        → (lt ≤ 1) × (1 ≤ hdr) × (hdr ≤ 3) × (hdr ≤ length buf.now)
+    }
+{
+    let n = buf.len();
+    if n == 0 {
+        return None;
+    }
+    let b0 = buf[0];
+    let lit_type = b0 & 3;
+    if lit_type > 1 {
+        return None;
+    }
+    let size_fmt = (b0 >> 2) & 3;
+    let (hdr_len, regen): (usize, usize) = if size_fmt == 0 || size_fmt == 2 {
+        (1, (b0 >> 3) as usize)
+    } else if size_fmt == 1 {
+        if n < 2 {
+            return None;
+        }
+        let r = ((b0 >> 4) as usize) | ((buf[1] as usize) << 4);
+        (2, r)
+    } else {
+        if n < 3 {
+            return None;
+        }
+        let r = ((b0 >> 4) as usize) | ((buf[1] as usize) << 4) | ((buf[2] as usize) << 12);
+        (3, r)
+    };
+    let wire_payload = if lit_type == 1 { 1 } else { regen };
+    if wire_payload > n - hdr_len {
+        None
+    } else {
+        Some((lit_type, hdr_len, regen))
+    }
+}
+
+/// Validates RFC 8878 §4.1.1 FSE probability distribution remaining sum against `1 << table_log`
+/// for `table_log` in `5..=9`, matching `marbhttp-body/src/zstd.rs::ZstdDecoder`.
+#[total]
+pub fn zstd_fse_header_state_valid(table_log: u8, remaining: usize) -> bool
+    ensures { table_log < 5 → result ≡ false }
+    ensures { table_log > 9 → result ≡ false }
+{
+    if table_log < 5 || table_log > 9 {
+        return false;
+    }
+    let cap: usize = 1usize << (table_log as u32);
+    remaining <= cap
+}
+
+/// Models `marbhttp-body/src/brotli.rs::BitReader` refill step: computes how many whole bytes
+/// (0..=8) can be shifted into the 64-bit bit accumulator while `nbits <= 56` and `byte_pos < src_len`.
+#[total]
+pub fn brotli_bitreader_refill_bytes(byte_pos: usize, src_len: usize, nbits: u8) -> usize
+    requires { byte_pos ≤ src_len }
+    requires { nbits ≤ 64 }
+    ensures { result ≤ 8 }
+    ensures { result ≤ src_len - byte_pos }
+    ensures { nbits + result * 8 ≤ 64 }
+{
+    let mut pos = byte_pos;
+    let mut bits = nbits;
+    let mut loaded: usize = 0;
+    while bits <= 56 && pos < src_len {
+        bits += 8;
+        pos += 1;
+        loaded += 1;
+    }
+    loaded
+}
+
+/// Models `marbhttp-body/src/brotli.rs::BitReader` bit consumption: validates `need <= 56` and
+/// `need <= nbits`, returning remaining `Some(nbits - need)`.
+#[total]
+pub fn brotli_bitreader_consume_ok(nbits: u8, need: u8) -> Option<u8>
+    requires { nbits ≤ 64 }
+    ensures { need > 56 → result ≡ None }
+    ensures { nbits < need → result ≡ None }
+    ensures { need ≤ 56 → need ≤ nbits → result ≡ Some (nbits - need) }
+{
+    if need > 56 || need > nbits {
+        None
+    } else {
+        Some(nbits - need)
+    }
+}
+
+/// Models `marbhttp-body/src/brotli.rs::BitReader::rewind_unused_bytes`: rewinds `nbits / 8`
+/// whole unread bytes back into `byte_pos`, returning `Some((new_pos, rem_bits))` with `rem_bits < 8`.
+#[total]
+pub fn brotli_bitreader_rewind_bytes(byte_pos: usize, nbits: u8) -> Option<(usize, u8)>
+    requires { nbits ≤ 64 }
+    ensures {
+        (np rb : ℕ) → result ≡ Some (np, rb)
+        → (np ≤ byte_pos) × (rb < 8) × (np + (nbits / 8) ≡ byte_pos)
+    }
+{
+    let whole = (nbits / 8) as usize;
+    if whole > byte_pos {
+        None
+    } else {
+        Some((byte_pos - whole, nbits % 8))
+    }
+}
+
+/// Validates an RFC 7932 §8 Brotli static dictionary lookup (`4 <= word_len <= 24` and
+/// `word_idx < (1 << DICT_SIZE_BITS[word_len])`),
+/// matching `marbhttp-body/src/brotli.rs::DICT_SIZE_BITS`.
+#[total]
+pub fn brotli_dict_word_bounds(word_len: usize, word_idx: usize) -> bool
+    ensures { word_len < 4 → result ≡ false }
+    ensures { word_len > 24 → result ≡ false }
+{
+    if word_len < 4 || word_len > 24 {
+        return false;
+    }
+    let bits: u32 = if word_len == 4 || word_len == 5 || (word_len >= 8 && word_len <= 12) {
+        10
+    } else if word_len == 6 || word_len == 7 {
+        11
+    } else if word_len == 13 || word_len == 14 {
+        9
+    } else if word_len == 15 || word_len == 18 {
+        8
+    } else if word_len == 16 || word_len == 17 || word_len == 19 || word_len == 20 {
+        7
+    } else if word_len == 21 || word_len == 22 {
+        6
+    } else {
+        5
+    };
+    word_idx < (1usize << bits)
+}
+
+/// Computes the RFC 7932 §7.1 Brotli literal context index (`0..64`) for LSB6 (`mode == 0`)
+/// and MSB6 (`mode == 1`), matching `marbhttp-body/src/brotli.rs::lit_context`.
+#[total]
+pub fn brotli_lit_context_index(mode: u8, p1: u8) -> Option<usize>
+    ensures { mode > 1 → result ≡ None }
+    ensures { (ctx : ℕ) → result ≡ Some ctx → ctx < 64 }
+{
+    if mode == 0 {
+        Some((p1 & 63) as usize)
+    } else if mode == 1 {
+        Some((p1 >> 2) as usize)
+    } else {
+        None
+    }
+}
+
+/// Validates an RFC 1950 §2.2 Zlib 2-byte header `(cmf, flg)`: `CM == 8` (Deflate),
+/// `CINFO <= 7` (max 32 KiB window), and `(cmf * 256 + flg) % 31 == 0`, returning `Some(cinfo)`,
+/// matching `marbhttp-body/src/codec.rs::DecompressionGuard`.
+#[total]
+pub fn validate_zlib_header_bytes(cmf: u8, flg: u8) -> Option<u8>
+    ensures { cmf % 16 ≢ 8 → result ≡ None }
+    ensures { (cmf / 16) > 7 → result ≡ None }
+    ensures { (ci : ℕ) → result ≡ Some ci → ci ≤ 7 }
+{
+    let cm = cmf & 15;
+    let cinfo = cmf >> 4;
+    if cm != 8 || cinfo > 7 {
+        return None;
+    }
+    let check: u16 = ((cmf as u16) << 8) | (flg as u16);
+    if (check % 31) != 0 {
+        None
+    } else {
+        Some(cinfo)
+    }
+}
+

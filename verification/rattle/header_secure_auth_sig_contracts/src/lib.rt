@@ -1182,4 +1182,307 @@ pub fn validate_http_sig_keyid_slice(buf: &[u8]) -> bool
     true
 }
 
+/// Decodes a single RFC 4648 §4 standard Base64 ASCII byte into its 6-bit sextet (`0..=63`),
+/// returning `None` for any non-Base64 byte, matching `marbhttp-header-secure/src/auth.rs::decode_basic_into`.
+#[total]
+pub fn decode_base64_sextet(b: u8) -> Option<u8>
+    ensures { (v : ℕ) → result ≡ Some v → v < 64 }
+    ensures { 65 ≤ b → b ≤ 90 → result ≡ Some (b - 65) }
+    ensures { 97 ≤ b → b ≤ 122 → result ≡ Some (b - 71) }
+    ensures { 48 ≤ b → b ≤ 57 → result ≡ Some (b + 4) }
+    ensures { b ≡ 43 → result ≡ Some 62 }
+    ensures { b ≡ 47 → result ≡ Some 63 }
+{
+    if b >= 65 && b <= 90 {
+        Some(b - 65)
+    } else if b >= 97 && b <= 122 {
+        Some(b - 71)
+    } else if b >= 48 && b <= 57 {
+        Some(b + 4)
+    } else if b == 43 {
+        Some(62)
+    } else if b == 47 {
+        Some(63)
+    } else {
+        None
+    }
+}
+
+/// Validates a non-empty RFC 7616 Digest hex slice (`response` / `cnonce`),
+/// matching `marbhttp-header-secure/src/auth.rs::AuthParam`.
+#[total]
+pub fn validate_digest_hex_slice(buf: &[u8]) -> bool
+    ensures exact { result ≡ specs.is_valid_hex_token_spec buf.now }
+    ensures empty_rejected { length buf.now ≡ 0 → result ≡ false }
+    ensures all_hex {
+        result ≡ true → (j : ℕ) → j < length buf.now
+        → (b : ℕ) → item_at buf.now j ≡ Some b → specs.is_hex_byte b ≡ true
+    }
+{
+    let n = buf.len();
+    if n == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n {
+        if !is_ascii_hex_byte(buf[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Validates an RFC 7616 §3.4 `nc` (nonce-count) field: exact length 8 and all ASCII hex digits,
+/// matching `marbhttp-header-secure/src/auth.rs::AuthParam`.
+#[total]
+pub fn validate_digest_nc_slice(buf: &[u8]) -> bool
+    ensures len_exact { length buf.now ≢ 8 → result ≡ false }
+    ensures exact { length buf.now ≡ 8 → result ≡ specs.is_valid_hex_token_spec buf.now }
+{
+    buf.len() == 8 && validate_digest_hex_slice(buf)
+}
+
+/// Scans an unquoted RFC 9110 §11.2 `auth-param` token value (`*tchar`) starting at `start`,
+/// returning the first non-tchar index (`start..=buf.len()`),
+/// matching `marbhttp-header-secure/src/auth.rs::parse_param_val_end`.
+#[total]
+pub fn scan_auth_token_end(buf: &[u8], start: usize) -> usize
+    requires { start ≤ length buf.now }
+    ensures exact { result ≡ specs.scan_tchar_end_spec buf.now start }
+    ensures bounded { (start ≤ result) × (result ≤ length buf.now) }
+{
+    let n = buf.len();
+    let mut i = start;
+    while i < n {
+        let b = buf[i];
+        let is_tchar = (b >= 48 && b <= 57)
+            || (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122)
+            || b == 33
+            || b == 35
+            || b == 36
+            || b == 37
+            || b == 38
+            || b == 39
+            || b == 42
+            || b == 43
+            || b == 45
+            || b == 46
+            || b == 94
+            || b == 95
+            || b == 96
+            || b == 124
+            || b == 126;
+        if !is_tchar {
+            return i;
+        }
+        i += 1;
+    }
+    n
+}
+
+/// Classifies an RFC 7616 §3.3 Digest `algorithm` token (case-insensitive):
+/// `1 = MD5`, `2 = SHA-256`, `3 = SHA-512-256`, `0 = Unsupported`,
+/// matching `marbhttp-header-secure/src/auth.rs::AuthParam`.
+#[total]
+pub fn validate_digest_algorithm_tag(buf: &[u8]) -> u8
+    ensures { result ≤ 3 }
+    ensures { length buf.now ≢ 3 → length buf.now ≢ 7 → length buf.now ≢ 11 → result ≡ 0 }
+{
+    let n = buf.len();
+    if n == 3 && (buf[0] | 32) == 109 && (buf[1] | 32) == 100 && buf[2] == 53 {
+        1
+    } else if n == 7
+        && (buf[0] | 32) == 115
+        && (buf[1] | 32) == 104
+        && (buf[2] | 32) == 97
+        && buf[3] == 45
+        && buf[4] == 50
+        && buf[5] == 53
+        && buf[6] == 54
+    {
+        2
+    } else if n == 11
+        && (buf[0] | 32) == 115
+        && (buf[1] | 32) == 104
+        && (buf[2] | 32) == 97
+        && buf[3] == 45
+        && buf[4] == 53
+        && buf[5] == 49
+        && buf[6] == 50
+        && buf[7] == 45
+        && buf[8] == 50
+        && buf[9] == 53
+        && buf[10] == 54
+    {
+        3
+    } else {
+        0
+    }
+}
+
+/// Parses an RFC 7617 `Authorization: Basic <token68>` value into `(payload_start, payload_end)`
+/// verifying the `"Basic"` scheme (case-insensitive), OWS separator, and non-empty `token68` payload,
+/// matching `marbhttp-header-secure/src/auth.rs::parse_authorization`.
+#[total]
+pub fn parse_basic_authorization_bounds(buf: &[u8]) -> Option<(usize, usize)>
+    ensures { length buf.now < 7 → result ≡ None }
+    ensures {
+        (ps pe : ℕ) → result ≡ Some (ps, pe)
+        → (6 ≤ ps) × (ps < pe) × (pe ≤ length buf.now)
+    }
+{
+    let n = buf.len();
+    if n < 7 {
+        return None;
+    }
+    let (se, ps) = match parse_authorization_scheme_split(buf) {
+        Some(pair) => pair,
+        None => return None,
+    };
+    if classify_auth_scheme_tag(&buf[0..se]) != 1 || ps >= n {
+        return None;
+    }
+    let mut pe = n;
+    while pe > ps && (buf[pe - 1] == 32 || buf[pe - 1] == 9) {
+        pe -= 1;
+    }
+    if pe <= ps || !is_valid_token68_slice(&buf[ps..pe]) {
+        None
+    } else {
+        Some((ps, pe))
+    }
+}
+
+/// Classifies an RFC 9421 §3.3 HTTP Message Signatures `alg` identifier:
+/// `1 = hmac-sha256`, `2 = ed25519`, `3 = ecdsa-p256-sha256`, `0 = Other/Unknown`,
+/// matching `marbhttp-header-secure/src/http_sig.rs::SignatureParams`.
+#[total]
+pub fn validate_http_sig_alg_tag(buf: &[u8]) -> u8
+    ensures { result ≤ 3 }
+    ensures { length buf.now ≢ 11 → length buf.now ≢ 7 → length buf.now ≢ 17 → result ≡ 0 }
+{
+    let n = buf.len();
+    if n == 11
+        && buf[0] == 104
+        && buf[1] == 109
+        && buf[2] == 97
+        && buf[3] == 99
+        && buf[4] == 45
+        && buf[5] == 115
+        && buf[6] == 104
+        && buf[7] == 97
+        && buf[8] == 50
+        && buf[9] == 53
+        && buf[10] == 54
+    {
+        1
+    } else if n == 7
+        && buf[0] == 101
+        && buf[1] == 100
+        && buf[2] == 50
+        && buf[3] == 53
+        && buf[4] == 53
+        && buf[5] == 49
+        && buf[6] == 57
+    {
+        2
+    } else if n == 17
+        && buf[0] == 101
+        && buf[1] == 99
+        && buf[2] == 100
+        && buf[3] == 115
+        && buf[4] == 97
+        && buf[5] == 45
+        && buf[6] == 112
+        && buf[7] == 50
+        && buf[8] == 53
+        && buf[9] == 54
+        && buf[10] == 45
+        && buf[11] == 115
+        && buf[12] == 104
+        && buf[13] == 97
+        && buf[14] == 50
+        && buf[15] == 53
+        && buf[16] == 54
+    {
+        3
+    } else {
+        0
+    }
+}
+
+/// Classifies an RFC 9421 §2.1/§2.2 covered-component parameter key:
+/// `1 = sf`, `2 = bs`, `3 = req`, `4 = tr`, `5 = key`, `6 = name`, `0 = Unknown`,
+/// matching `marbhttp-header-secure/src/http_sig.rs::ComponentId`.
+#[total]
+pub fn validate_http_sig_component_param_key(buf: &[u8]) -> u8
+    ensures { result ≤ 6 }
+    ensures { length buf.now < 2 → result ≡ 0 }
+    ensures { length buf.now > 4 → result ≡ 0 }
+{
+    let n = buf.len();
+    if n == 2 && buf[0] == 115 && buf[1] == 102 {
+        1
+    } else if n == 2 && buf[0] == 98 && buf[1] == 115 {
+        2
+    } else if n == 3 && buf[0] == 114 && buf[1] == 101 && buf[2] == 113 {
+        3
+    } else if n == 2 && buf[0] == 116 && buf[1] == 114 {
+        4
+    } else if n == 3 && buf[0] == 107 && buf[1] == 101 && buf[2] == 121 {
+        5
+    } else if n == 4 && buf[0] == 110 && buf[1] == 97 && buf[2] == 109 && buf[3] == 101 {
+        6
+    } else {
+        0
+    }
+}
+
+/// Parses an RFC 9421 §4.1 `Signature-Input` dictionary entry prefix `<label>=(` starting at
+/// `start`, returning `Some((label_end, open_paren_pos))` with `start < label_end < open_paren_pos < buf.len()`,
+/// matching `marbhttp-header-secure/src/http_sig.rs::parse_signature_input`.
+#[total]
+pub fn parse_http_sig_entry_prefix(buf: &[u8], start: usize) -> Option<(usize, usize)>
+    requires { start ≤ length buf.now }
+    ensures {
+        (le op : ℕ) → result ≡ Some (le, op)
+        → (start < le) × (le + 1 ≡ op) × (op < length buf.now)
+    }
+{
+    let n = buf.len();
+    let le = match scan_http_sig_label_end(buf, start) {
+        Some(end) => end,
+        None => return None,
+    };
+    if le + 1 >= n || buf[le] != 61 || buf[le + 1] != 40 {
+        None
+    } else {
+        Some((le, le + 1))
+    }
+}
+
+/// Validates an RFC 9421 `tag` parameter string slice (printable ASCII `0x20..=0x7e` excluding
+/// unescaped `'"'` and `'\\'`), matching `marbhttp-header-secure/src/http_sig.rs::SignatureParams`.
+#[total]
+pub fn validate_http_sig_tag_slice(buf: &[u8]) -> bool
+    ensures exact { result ≡ specs.all_sig_keyid_bytes buf.now }
+    ensures clean {
+        result ≡ true → (j : ℕ) → j < length buf.now
+        → (b : ℕ) → item_at buf.now j ≡ Some b → specs.is_sig_keyid_byte_spec b ≡ true
+    }
+{
+    let n = buf.len();
+    let mut i: usize = 0;
+    while i < n {
+        let b = buf[i];
+        if b < 32 || b > 126 || b == 34 || b == 92 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 

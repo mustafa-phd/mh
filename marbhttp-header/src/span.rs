@@ -1522,9 +1522,33 @@ fn fast_connection_signal(pre_n: &[u8], init: &[Header], ci: usize) -> Option<Co
         Some(ConnectionSignals::_from_bits(1))
     } else if cv.len() == 5 && marbhttp_header_secure::_swar::eq_ascii_4(cv, 0, b"clos") && (cv[4] | 0x20) == b'e' {
         Some(ConnectionSignals::_from_bits(2))
+    } else if cv.len() == 7 && marbhttp_header_secure::_swar::eq_ascii_4(cv, 0, b"upgr") && marbhttp_header_secure::_swar::eq_ascii_4(cv, 3, b"rade") {
+        Some(ConnectionSignals::_from_bits(4))
     } else {
         None
     }
+}
+#[inline(always)]
+fn fast_parse_transfer_encoding_chunked(pre_n: &[u8], init: &[Header], tei: usize, ver: u8) -> bool {
+    if ver != 1 {
+        return false;
+    }
+    let Some(ht) = init.get(tei) else {
+        return false;
+    };
+    if ht.name.len != 17 {
+        return false;
+    }
+    let Some(tn) = ht.name.get(pre_n) else {
+        return false;
+    };
+    if !marbhttp_header_secure::_swar::is_transfer_encoding_17(tn) {
+        return false;
+    }
+    let Some(tv) = ht.value.get(pre_n) else {
+        return false;
+    };
+    tv.len() == 7 && marbhttp_header_secure::_swar::eq_ascii_4(tv, 0, b"chun") && marbhttp_header_secure::_swar::eq_ascii_4(tv, 3, b"nked")
 }
 #[inline(never)]
 fn finish_secure_req_scan_meta(b: &[u8], pre: &[u8], pre_n: &[u8], init: &[Header], sec_mask: u64, (ver, strict_crlf): (u8, bool), g: &SecureConfig) -> Option<Result<SecureMetadata, SecureError>> {
@@ -1589,17 +1613,24 @@ fn finish_secure_req_fast_meta(b: &[u8], pre: &[u8], pre_n: &[u8], init: &[Heade
                 }
                 return Some(Ok(SecureMetadata::_new(Some(cl), false, Some(h0.value), None, false, ConnectionSignals::default())));
             }
+            if fast_parse_transfer_encoding_chunked(pre_n, init, ci, ver) {
+                if !crate::simd::host_valid_fast(pre, h0.value) {
+                    return Some(Err(SecureError::MalformedHost));
+                }
+                return Some(Ok(SecureMetadata::_new(None, true, Some(h0.value), None, false, ConnectionSignals::default())));
+            }
         } else {
             let r1 = sec_mask & (sec_mask - 1);
             let r2 = r1 & (r1.wrapping_sub(1));
             if r2 != 0 && (r2 & (r2 - 1)) == 0 {
                 let (s0, s1, s2) = (sec_mask.trailing_zeros() as usize, r1.trailing_zeros() as usize, r2.trailing_zeros() as usize);
-                let (mut hi, mut cli, mut ci) = (usize::MAX, usize::MAX, usize::MAX);
+                let (mut hi, mut cli, mut tei, mut ci) = (usize::MAX, usize::MAX, usize::MAX, usize::MAX);
                 let mut ok = true;
                 for s in [s0, s1, s2] {
                     match init.get(s).map(|h| h.name.len) {
                         Some(4) if hi == usize::MAX => hi = s,
-                        Some(14) if cli == usize::MAX => cli = s,
+                        Some(14) if cli == usize::MAX && tei == usize::MAX => cli = s,
+                        Some(17) if tei == usize::MAX && cli == usize::MAX => tei = s,
                         Some(10) if ci == usize::MAX => ci = s,
                         _ => {
                             ok = false;
@@ -1611,13 +1642,22 @@ fn finish_secure_req_fast_meta(b: &[u8], pre: &[u8], pre_n: &[u8], init: &[Heade
                     && let Some(h0) = init.get(hi)
                     && (h0.name.off as usize) + 4 <= pre_n.len()
                     && marbhttp_header_secure::_swar::is_host_w4(crate::simd::read_le_u32(pre_n, h0.name.off as usize) | 0x2020_2020)
-                    && let Some(cl) = fast_parse_content_length(pre_n, init, cli, g.max_content_length)
                     && let Some(conn) = fast_connection_signal(pre_n, init, ci)
                 {
-                    if !crate::simd::host_valid_fast(pre, h0.value) {
-                        return Some(Err(SecureError::MalformedHost));
+                    if cli != usize::MAX
+                        && let Some(cl) = fast_parse_content_length(pre_n, init, cli, g.max_content_length)
+                    {
+                        if !crate::simd::host_valid_fast(pre, h0.value) {
+                            return Some(Err(SecureError::MalformedHost));
+                        }
+                        return Some(Ok(SecureMetadata::_new(Some(cl), false, Some(h0.value), None, false, conn)));
                     }
-                    return Some(Ok(SecureMetadata::_new(Some(cl), false, Some(h0.value), None, false, conn)));
+                    if tei != usize::MAX && fast_parse_transfer_encoding_chunked(pre_n, init, tei, ver) {
+                        if !crate::simd::host_valid_fast(pre, h0.value) {
+                            return Some(Err(SecureError::MalformedHost));
+                        }
+                        return Some(Ok(SecureMetadata::_new(None, true, Some(h0.value), None, false, conn)));
+                    }
                 }
             }
         }
@@ -1629,12 +1669,26 @@ fn finish_secure_resp_fast_meta(b: &[u8], pre: &[u8], pre_n: &[u8], init: &[Head
     if sec_mask == 0 {
         return Some(Ok(SecureMetadata::_new(None, false, None, None, false, ConnectionSignals::default())));
     }
+    if (sec_mask & (sec_mask - 1)) == 0 {
+        let s0 = sec_mask.trailing_zeros() as usize;
+        if let Some(conn) = fast_connection_signal(pre_n, init, s0) {
+            return Some(Ok(SecureMetadata::_new(None, false, None, None, false, conn)));
+        }
+    }
     if code >= 200 && code != 204 {
         let (cli, ci) = split_two_sec_slots(sec_mask, init, 14);
         if let Some(cl) = fast_parse_content_length(pre_n, init, cli, g.max_content_length)
             && let Some(conn) = fast_connection_signal(pre_n, init, ci)
         {
             return Some(Ok(SecureMetadata::_new(Some(cl), false, None, None, false, conn)));
+        }
+        if code != 304 {
+            let (tei, ci) = split_two_sec_slots(sec_mask, init, 17);
+            if fast_parse_transfer_encoding_chunked(pre_n, init, tei, ver)
+                && let Some(conn) = fast_connection_signal(pre_n, init, ci)
+            {
+                return Some(Ok(SecureMetadata::_new(None, true, None, None, false, conn)));
+            }
         }
     }
     let scan = FramingState::_scan_fused_masked::<true>(pre_n, init, sec_mask, ver, code, g)?;
@@ -2039,9 +2093,7 @@ macro_rules! define_msg_pipeline { (@short_fast , $b:ident, $o:ident, $rc:ident)
         }};
         (@parse_body $len:ident, $b:ident, $o:ident, $H:ty, $rh:ident, $rc:ident, $d:path) => {{
             #[cfg(target_arch = "x86_64")]
-            if $b.len() > 80
-                && let Some(r) = crate::simd::try_parse_response_native($b, $o)
-            {
+            if let Some(r) = crate::simd::try_parse_response_native($b, $o) {
                 return r;
             }
             define_msg_pipeline!(@short_fast $len, $b, $o, $rc);

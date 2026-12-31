@@ -10,6 +10,7 @@ from Rattle.header_secure_auth_sig_contracts.crate.needs use
     find_basic_colon-returns-clause-exact-goal,
     find_basic_colon-returns-clause-miss_clean-goal,
     scan_auth_scheme_end-returns-clause-exact-goal,
+    scan_auth_token_end-returns-clause-exact-goal,
     skip_auth_ows-returns-clause-exact-goal,
     skip_auth_ows_comma-returns-clause-exact-goal,
     validate_auth_param_name_slice-returns-clause-all_tchar-goal,
@@ -18,13 +19,18 @@ from Rattle.header_secure_auth_sig_contracts.crate.needs use
     validate_basic_no_ctl_slice-returns-clause-exact-goal,
     validate_basic_user_no_colon-returns-clause-clean-goal,
     validate_basic_user_no_colon-returns-clause-exact-goal,
+    validate_digest_hex_slice-returns-clause-all_hex-goal,
+    validate_digest_hex_slice-returns-clause-exact-goal,
     validate_http_sig_covered_ids-returns-clause-distinct-goal,
     validate_http_sig_covered_ids-returns-clause-exact-goal,
     validate_http_sig_keyid_slice-returns-clause-clean-goal,
     validate_http_sig_keyid_slice-returns-clause-exact-goal,
+    validate_http_sig_tag_slice-returns-clause-clean-goal,
+    validate_http_sig_tag_slice-returns-clause-exact-goal,
     validate_percent_encoding_slice-returns-clause-exact-goal
 from Rattle.header_secure_auth_sig_contracts.specs use
     all_distinct_spec,
+    all_hex_bytes,
     all_non_ctl_bytes,
     all_sig_keyid_bytes,
     all_tchar_bytes,
@@ -207,13 +213,30 @@ pub sig_keyid_step_bad :
     → all_sig_keyid_bytes (drop i xs) ≡ false
 sig_keyid_step_bad xs i b hlt hget hbad = grind (drop_next xs i b hget, hbad)
 
+pub hex_step_ok :
+    (xs : List ℕ) (i b : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some b
+    → is_hex_byte b ≡ true
+    → all_hex_bytes (drop i xs) ≡ all_hex_bytes (drop (suc i) xs)
+hex_step_ok xs i b hlt hget hok = grind (drop_next xs i b hget, hok)
+
+pub hex_step_bad :
+    (xs : List ℕ) (i b : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some b
+    → is_hex_byte b ≡ false
+    → all_hex_bytes (drop i xs) ≡ false
+hex_step_bad xs i b hlt hget hbad = grind (drop_next xs i b hget, hbad)
+
 pub ruleset default_tactic = (
     auto, with_elements, with_lists, bit_laws, digit_laws, elements, lengths, at_bound, drop_next, has_some,
     percent_step_plain, percent_step_hex_ok, elem_not_in_step_ne, elem_not_in_step_eq,
     non_ctl_step_ok, non_ctl_step_bad, scan_tchar_step_ok, scan_tchar_step_stop,
     skip_ows_step_ok, skip_ows_comma_step_ok, find_colon_step_ne, find_colon_step_eq,
     xor_or_fold_step, basic_user_step_ok, basic_user_step_bad,
-    tchar_step_ok, tchar_step_bad, sig_keyid_step_ok, sig_keyid_step_bad
+    tchar_step_ok, tchar_step_bad, sig_keyid_step_ok, sig_keyid_step_bad,
+    hex_step_ok, hex_step_bad
 )
 
 pub validate_percent_encoding_slice-returns-clause-exact {𝓁} :
@@ -305,3 +328,28 @@ pub validate_http_sig_keyid_slice-returns-clause-clean {𝓁} :
     validate_http_sig_keyid_slice-returns-clause-clean-goal {𝓁}
 validate_http_sig_keyid_slice-returns-clause-clean known _ j hlt b hget =
   grind (elements, lengths, known.loop-i.invariant.4 j hlt b hget)
+
+pub validate_digest_hex_slice-returns-clause-exact {𝓁} :
+    validate_digest_hex_slice-returns-clause-exact-goal {𝓁}
+validate_digest_hex_slice-returns-clause-exact known =
+  grind (default_tactic, known.loop-i.invariant)
+
+pub validate_digest_hex_slice-returns-clause-all_hex {𝓁} :
+    validate_digest_hex_slice-returns-clause-all_hex-goal {𝓁}
+validate_digest_hex_slice-returns-clause-all_hex known _ j hlt b hget =
+  grind (elements, lengths, known.loop-i.invariant.4 j hlt b hget)
+
+pub scan_auth_token_end-returns-clause-exact {𝓁} :
+    scan_auth_token_end-returns-clause-exact-goal {𝓁}
+scan_auth_token_end-returns-clause-exact known =
+  grind (default_tactic, known.loop-i.invariant)
+
+pub validate_http_sig_tag_slice-returns-clause-exact {𝓁} :
+    validate_http_sig_tag_slice-returns-clause-exact-goal {𝓁}
+validate_http_sig_tag_slice-returns-clause-exact known =
+  grind (default_tactic, known.loop-i.invariant)
+
+pub validate_http_sig_tag_slice-returns-clause-clean {𝓁} :
+    validate_http_sig_tag_slice-returns-clause-clean-goal {𝓁}
+validate_http_sig_tag_slice-returns-clause-clean known _ j hlt b hget =
+  grind (elements, lengths, known.loop-i.invariant.3 j hlt b hget)

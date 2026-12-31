@@ -959,25 +959,24 @@ impl H2Connection {
         self.finalize_decoded_header_block(stream_id, end_stream, kind)
     }
 
-    fn finalize_decoded_header_block<'a>(&mut self, stream_id: u32, end_stream: bool, kind: HeaderBlockKind) -> Result<H2Event<'a>, H2Error> {
-        if self.config.recombine_cookies && matches!(kind, HeaderBlockKind::Request | HeaderBlockKind::Response | HeaderBlockKind::Trailers | HeaderBlockKind::PushPromise { .. }) && self.scratch.has_multiple_cookies() {
-            let pre_err = if self.scratch.len() > self.config.header_security.max_headers {
-                Some(H2Error::HeaderSecurity(SecureError::TooLarge))
-            } else if self.scratch.iter().any(|(n, v)| n == b"cookie" && !super::is_valid_h2_field_value(v)) {
-                Some(H2Error::InvalidHeaderValue)
-            } else {
-                None
-            };
-            if let Some(err) = pre_err {
-                match kind {
-                    HeaderBlockKind::Response | HeaderBlockKind::Trailers => self.fail_stream(stream_id, Err(err))?,
-                    HeaderBlockKind::PushPromise { promised_stream_id } => {
-                        return Err(if err.is_stream_error() { self.record_stream_error(promised_stream_id, err) } else { err });
-                    }
-                    _ => return Err(err),
+    #[cold]
+    #[inline(never)]
+    fn try_recombine_cookies_cold(&mut self, stream_id: u32, kind: HeaderBlockKind) -> Result<(), H2Error> {
+        if let Err(err) = self.scratch.recombine_cookies_validated(self.config.header_security.max_headers, super::is_valid_h2_field_value) {
+            match kind {
+                HeaderBlockKind::Response | HeaderBlockKind::Trailers => self.fail_stream(stream_id, Err(err))?,
+                HeaderBlockKind::PushPromise { promised_stream_id } => {
+                    return Err(if err.is_stream_error() { self.record_stream_error(promised_stream_id, err) } else { err });
                 }
+                _ => return Err(err),
             }
-            self.scratch.recombine_cookies();
+        }
+        Ok(())
+    }
+
+    fn finalize_decoded_header_block<'a>(&mut self, stream_id: u32, end_stream: bool, kind: HeaderBlockKind) -> Result<H2Event<'a>, H2Error> {
+        if self.config.recombine_cookies && matches!(kind, HeaderBlockKind::Request | HeaderBlockKind::Response | HeaderBlockKind::Trailers | HeaderBlockKind::PushPromise { .. }) {
+            self.try_recombine_cookies_cold(stream_id, kind)?;
         }
         match kind {
             HeaderBlockKind::Ignored => {

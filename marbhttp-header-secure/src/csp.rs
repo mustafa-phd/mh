@@ -19,9 +19,7 @@
 
 use core::fmt;
 
-use crate::{
-    _swar, base64, doc_err_enum, ensure, eq_ascii_ci_fast, impl_from_sink_overflow, read_le_u64, sink::write_atomic, swar_bad_alnum8, swar_bad_vchar8, trim_ows, ByteSink, SinkOverflow, TypedHeader, TypedHeaderName,
-};
+use crate::{_swar, base64, doc_err_enum, ensure, eq_ascii_ci_fast, impl_from_sink_overflow, read_le_u64, sink::write_atomic, swar_bad_alnum8, swar_bad_vchar8, trim_ows, ByteSink, SinkOverflow, TypedHeaderName};
 
 doc_err_enum! {
     /// Error returned when parsing or building a W3C CSP Level 3 header value.
@@ -679,20 +677,8 @@ macro_rules! def_csp_header {
             }
         }
 
-        impl<'a> TypedHeader<'a> for $ty<'a> {
-            type DecodeError = CspError;
-            type EncodeError = SinkOverflow;
-            const NAME: TypedHeaderName = TypedHeaderName::Custom($hdr_name);
-
-            #[inline]
-            fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> {
-                Self::parse(value)
-            }
-
-            #[inline]
-            fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> {
-                Self::encode(self, out)
-            }
+        crate::typed::impl_typed_headers! {
+            $ty<'a> => (TypedHeaderName::Custom($hdr_name), CspError, SinkOverflow, Self::parse, Self::encode);
         }
     };
 }

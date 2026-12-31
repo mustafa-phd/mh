@@ -84,13 +84,20 @@ pub(crate) fn unpack_parse_res_ascii(v: u64) -> Result<(usize, bool), Error> {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", any(feature = "simd-tier-override", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")))))]
 #[inline(always)]
 pub(crate) fn pack_compat_err(e: Error, written: usize) -> u64 {
     pack_fused_err(e) | ((written as u64) << 16)
 }
 
-#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2", not(feature = "simd-tier-override"))))]
+#[cfg(not(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "bmi1",
+    target_feature = "bmi2",
+    not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")),
+    not(feature = "simd-tier-override")
+)))]
 #[inline(always)]
 pub(crate) const fn pack_lazy_head_ok(m: Span, p: Span, ver: u8, hs: usize, end: usize, consumed: usize) -> (u64, u64) {
     let crlf_end = (consumed - end - 1) as u64;
@@ -98,7 +105,14 @@ pub(crate) const fn pack_lazy_head_ok(m: Span, p: Span, ver: u8, hs: usize, end:
     let w1 = (p.off as u64) | ((p.len as u64) << 21) | ((m.off as u64) << 42);
     (w0, w1)
 }
-#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2", not(feature = "simd-tier-override"))))]
+#[cfg(not(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "bmi1",
+    target_feature = "bmi2",
+    not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")),
+    not(feature = "simd-tier-override")
+)))]
 #[inline(always)]
 pub(crate) const fn pack_lazy_head_err(e: Error) -> (u64, u64) {
     let st: u64 = match e {
@@ -739,6 +753,16 @@ pub(crate) fn parse_abs_port_inline(ps: &[u8], i: usize) -> Option<(Option<u16>,
     let len = ps.len();
     if i >= len || ps[i] == b'/' || ps[i] == b'?' {
         return Some((None, i));
+    }
+    if i + 4 < len {
+        let term = ps[i + 4];
+        if term == b'/' || term == b'?' {
+            let w = u32::from_le_bytes([ps[i], ps[i + 1], ps[i + 2], ps[i + 3]]);
+            let sub = w.wrapping_sub(0x3030_3030);
+            if ((sub | w.wrapping_add(0x4646_4646)) & 0x8080_8080) == 0 {
+                return Some((Some(crate::range::swar_dec4_le(sub) as u16), i + 4));
+            }
+        }
     }
     let d0 = ps[i].wrapping_sub(b'0');
     if d0 > 9 {

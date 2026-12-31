@@ -18,7 +18,7 @@
 --       * RequestN<N> / MaybeUninit<Header> initialized-prefix capacity & monotonicity (`written <= max_headers`)
 
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
-from mh_verify.Prelude use inl, inr, refl, ◌≡◌, ◌⊎◌
+from mh_verify.Prelude use inl, inr, max_nat, min_nat, refl, ◌≡◌, ◌⊎◌
 
 -- ---------------------------------------------------------------------------
 -- 1. Remaining-Length (`rem`) Window Preconditions for 16B/32B/64B/128B Loads
@@ -464,3 +464,292 @@ pub avx2_range_dec4_shift_and_load_safe :
     → ((4 - n) + (4 - n) + (4 - n) + (4 - n) + (4 - n) + (4 - n) + (4 - n) + (4 - n) ≤ 24)
       × (4 ≤ base + d1)
 avx2_range_dec4_shift_and_load_safe base d1 n hb hn1 hn4 hd1 = (omega, omega)
+
+-- ---------------------------------------------------------------------------
+-- 7. AVX2/SSE2 CTL-First Header-Loop & Two-Stage Tail Window Invariants
+--    (`marbhttp-header/src/simd.rs::hdr_tail_window`,
+--     `marbhttp-header/src/simd.rs::avx2_ctl_tail_plan`,
+--     `marbhttp-header/src/simd.rs::parse_headers_avx2_ctl_core`,
+--     `marbhttp-header/src/simd.rs::parse_hdr_tail`)
+-- ---------------------------------------------------------------------------
+
+-- Theorem 26 (`marbhttp-header/src/simd.rs::hdr_tail_window`):
+-- Given `16 <= total` and `pos < total`, defining `shift = (pos + 16) - total`
+-- (saturating at 0) and `off = pos - shift` guarantees:
+--   1. `shift < 16` (so `shift & 15 == shift` with no shift truncation on `u32`).
+--   2. `off + 16 <= total` (the 16-byte SSE2 load at `off` is strictly in bounds).
+--   3. `off + shift == pos` (shifted bit 0 aligns exactly with buffer offset `pos`).
+pub hdr_tail_window_in_bounds :
+    (total pos : ℕ)
+    → 16 ≤ total
+    → pos < total
+    → ((pos + 16) - total < 16)
+      × ((pos - ((pos + 16) - total)) + 16 ≤ total)
+      × ((pos - ((pos + 16) - total)) + ((pos + 16) - total) ≡ pos)
+hdr_tail_window_in_bounds total pos h16 hpos = (omega, omega, omega)
+
+-- Theorem 27 (`marbhttp-header/src/simd.rs::avx2_ctl_tail_plan`):
+-- Given `32 <= total`, `chunk_base < total`, and `rem = total - chunk_base`:
+--   1. Full64 (`64 <= rem`): both 32B loads at `chunk_base` and `chunk_base + 32` fit in `total`.
+--   2. Tail32 (`rem <= 32`): clamped 32B load at `total - 32` fits in `total`,
+--      `rshift = 32 - rem < 32`, and `(total - 32) + rshift == chunk_base`.
+--   3. Overlap64 (`32 < rem < 64`): both 32B loads at `chunk_base` and `total - 32` fit in `total`,
+--      `1 <= lshift = rem - 32 < 32`, and `chunk_base + lshift == total - 32`.
+pub avx2_ctl_tail_plan_safe :
+    (total chunk_base : ℕ)
+    → 32 ≤ total
+    → chunk_base < total
+    → (64 ≤ total - chunk_base → (chunk_base + 32) + 32 ≤ total)
+      × (total - chunk_base ≤ 32
+         → ((total - 32) + 32 ≤ total)
+           × (32 - (total - chunk_base) < 32)
+           × ((total - 32) + (32 - (total - chunk_base)) ≡ chunk_base))
+      × (32 < total - chunk_base → total - chunk_base < 64
+         → (chunk_base + 32 ≤ total)
+           × ((total - 32) + 32 ≤ total)
+           × (1 ≤ (total - chunk_base) - 32)
+           × ((total - chunk_base) - 32 < 32)
+           × (chunk_base + ((total - chunk_base) - 32) ≡ total - 32))
+avx2_ctl_tail_plan_safe total chunk_base h32 hcb =
+  ( λ h64. omega
+  , λ hle. (omega, omega, omega)
+  , λ hgt hlt. (omega, omega, omega, omega, omega)
+  )
+
+-- Theorem 28 (`marbhttp-header/src/simd.rs::parse_headers_avx2_ctl_core`):
+-- In the main 64B CTL-first loop (`20 <= total`, `chunk_base + 64 <= total - 20`),
+-- for any hit `at = chunk_base + bit` (`bit < 64`) with `line_start < at` and
+-- `1 <= nlen <= 15`:
+--   1. The 16B header-name load at `line_start` satisfies `line_start + 16 <= total`.
+--   2. The `u32` colon+space+next-byte load at `cp = line_start + nlen` satisfies `cp + 4 <= total`.
+--   3. The `u16` CRLF load at `at` satisfies `at + 2 <= total` and trailing-space read `1 <= at`.
+--   4. Advancing `line_start' = at + 2` makes strict progress `line_start < at + 2 <= total`.
+pub avx2_ctl_core_main_loop_loads_safe :
+    (chunk_base bit line_start nlen total : ℕ)
+    → 20 ≤ total
+    → chunk_base + 64 ≤ total - 20
+    → bit < 64
+    → line_start < chunk_base + bit
+    → 1 ≤ nlen
+    → nlen ≤ 15
+    → (line_start + 16 ≤ total)
+      × ((line_start + nlen) + 4 ≤ total)
+      × ((chunk_base + bit) + 2 ≤ total)
+      × (1 ≤ chunk_base + bit)
+      × (line_start < (chunk_base + bit) + 2)
+avx2_ctl_core_main_loop_loads_safe chunk_base bit line_start nlen total h20 hloop hbit hls hn1 hn15 =
+  (omega, omega, omega, omega, omega)
+
+-- Theorem 29 (`marbhttp-header/src/simd.rs::parse_hdr_tail`):
+-- For the two-stage 16B header-name scan (`16 <= total`, `line_start < at < total`):
+--   1. If stage 2 runs (`line_start + 16 < at`), then `line_start + 16 < total` so the
+--      second `hdr_tail_window(total, line_start + 16)` call satisfies its precondition.
+--   2. Once `1 <= nlen` and `vs = line_start + nlen + 2 < at`, the `u16` colon+space load
+--      at `cp = line_start + nlen`, byte load at `vs`, and byte load at `at - 1` are all in bounds,
+--      and `line_start < cp < vs < at < total`.
+pub parse_hdr_tail_two_stage_safe :
+    (total line_start at nlen : ℕ)
+    → 16 ≤ total
+    → line_start < at
+    → at < total
+    → (line_start + 16 < at → line_start + 16 < total)
+      × (1 ≤ nlen → line_start + nlen + 2 < at
+         → ((line_start + nlen) + 2 ≤ total)
+           × (line_start + nlen + 2 < total)
+           × (1 ≤ at)
+           × (line_start < line_start + nlen))
+parse_hdr_tail_two_stage_safe total line_start at nlen h16 hls hat =
+  (λ h2. omega, λ hn hvs. (omega, omega, omega, omega))
+
+-- ---------------------------------------------------------------------------
+-- 8. SSE2/AVX2 Byte-Range Shift, Mask, & Chunk-Loop Invariants
+--    (`marbhttp-header/src/simd.rs::load_range_masks_sse2`,
+--     `marbhttp-header/src/simd.rs::load_range_masks_avx2`,
+--     `marbhttp-header/src/simd.rs::range_ows_span_clean`,
+--     `marbhttp-header/src/simd.rs::parse_byte_ranges_avx2_single`,
+--     `marbhttp-header/src/simd.rs::decode_range_chunk_inline`,
+--     `marbhttp-header/src/simd.rs::parse_byte_ranges_sse2`)
+-- ---------------------------------------------------------------------------
+
+-- Theorem 30 (`marbhttp-header/src/simd.rs::load_range_masks_sse2`):
+-- Given `1 <= rem <= 32` and `16 <= base + rem <= len`:
+--   - If `16 < rem`: both 16B loads `[base, base+16)` and `[base+rem-16, base+rem)` are in bounds,
+--     merge left-shift `sh = rem - 16` satisfies `1 <= sh <= 16 < 64`, and `base + sh == base + rem - 16`.
+--   - If `rem <= 16`: tail 16B load `[base+rem-16, base+rem)` is in bounds,
+--     right-shift `r = 16 - rem` satisfies `r < 16`, and `(base + rem - 16) + r == base`.
+pub sse2_range_masks_load_and_shift_safe :
+    (base rem len : ℕ)
+    → 1 ≤ rem
+    → rem ≤ 32
+    → 16 ≤ base + rem
+    → base + rem ≤ len
+    → (16 < rem
+       → (base + 16 ≤ len)
+         × ((base + rem - 16) + 16 ≤ len)
+         × (1 ≤ rem - 16)
+         × (rem - 16 ≤ 16)
+         × (base + (rem - 16) ≡ base + rem - 16))
+      × (rem ≤ 16
+         → ((base + rem - 16) + 16 ≤ len)
+           × (16 - rem < 16)
+           × ((base + rem - 16) + (16 - rem) ≡ base))
+sse2_range_masks_load_and_shift_safe base rem len hlo hhi h16 hlen =
+  (λ hgt. (omega, omega, omega, omega, omega), λ hle. (omega, omega, omega))
+
+-- Theorem 31 (`marbhttp-header/src/simd.rs::load_range_masks_avx2`):
+-- Given `1 <= rem <= 63` and `16 <= base + rem <= len`, all three dispatch arms are safe:
+--   1. `32 < rem`: pair of 32B loads at `base` and `base + rem - 32` in bounds, shift `1 <= rem - 32 <= 31`.
+--   2. `rem <= 32` and `32 <= base + rem`: tail 32B load at `base + rem - 32` in bounds, shift `32 - rem < 32`.
+--   3. `rem <= 32` and `base + rem < 32`: delegates to SSE2 with `1 <= rem <= 31` and `16 <= base + rem`.
+pub avx2_range_masks_dispatch_safe :
+    (base rem len : ℕ)
+    → 1 ≤ rem
+    → rem ≤ 63
+    → 16 ≤ base + rem
+    → base + rem ≤ len
+    → (32 < rem
+       → (base + 32 ≤ len)
+         × ((base + rem - 32) + 32 ≤ len)
+         × (1 ≤ rem - 32)
+         × (rem - 32 ≤ 31))
+      × (rem ≤ 32 → 32 ≤ base + rem
+         → ((base + rem - 32) + 32 ≤ len)
+           × (32 - rem < 32))
+      × (rem ≤ 32 → base + rem < 32
+         → (rem ≤ 31) × (16 ≤ base + rem))
+avx2_range_masks_dispatch_safe base rem len hlo hhi h16 hlen =
+  ( λ hgt. (omega, omega, omega, omega)
+  , λ hle h32. (omega, omega)
+  , λ hle hlt32. (omega, h16)
+  )
+
+-- Theorem 32 (`marbhttp-header/src/simd.rs::range_ows_span_clean`):
+-- For `p0 <= end <= 63`, both `u64` shift amounts `p0` and `end - p0` are strictly `< 64`,
+-- so `(ows >> p0) & ((1u64 << (end - p0)) - 1)` never overflows or masks off bits.
+pub range_ows_span_shifts_safe :
+    (p0 end : ℕ)
+    → p0 ≤ end
+    → end ≤ 63
+    → (p0 < 64) × (end - p0 < 64)
+range_ows_span_shifts_safe p0 end hle h63 = (omega, omega)
+
+-- Theorem 33 (`marbhttp-header/src/simd.rs::parse_byte_ranges_avx2_single`):
+-- For single-chunk Range headers (`16 <= len <= 38`, `rem = len - 6`):
+--   1. `10 <= rem <= 32`.
+--   2. When `32 <= len`: 32B load at `len - 32` fits in `len` and shift `32 - rem < 32`.
+--   3. When `len < 32` and `16 < rem`: dual 16B loads at `6` and `len - 16` fit in `len`
+--      and merge shift `sh = rem - 16` satisfies `1 <= sh <= 9 < 64`.
+pub avx2_range_single_chunk_loads_safe :
+    (len : ℕ)
+    → 16 ≤ len
+    → len ≤ 38
+    → (10 ≤ len - 6)
+      × (len - 6 ≤ 32)
+      × (32 ≤ len → ((len - 32) + 32 ≡ len) × (32 - (len - 6) < 32))
+      × (len < 32 → 16 < len - 6
+         → (6 + 16 ≤ len)
+           × ((len - 16) + 16 ≡ len)
+           × (1 ≤ (len - 6) - 16)
+           × ((len - 6) - 16 ≤ 9))
+avx2_range_single_chunk_loads_safe len h16 h38 =
+  (omega, omega, λ h32. (omega, omega), λ hlt hgt. (omega, omega, omega, omega))
+
+-- Theorem 34 (`marbhttp-header/src/simd.rs::decode_range_chunk_inline`):
+-- For each range spec in a chunk (`1 <= rem <= 63`, `base + rem <= len`,
+-- `pos <= d1 < after <= rem`), digit counts `n1 = d1 - pos` and `n2 = after - d1 - 1`
+-- satisfy `n1 <= d1`, `n2 <= after`, `base + d1 < len`, and `base + after <= len`.
+pub decode_range_chunk_spec_bounds :
+    (base rem len pos d1 after : ℕ)
+    → 1 ≤ rem
+    → rem ≤ 63
+    → base + rem ≤ len
+    → pos ≤ d1
+    → d1 < after
+    → after ≤ rem
+    → (d1 - pos ≤ d1)
+      × (after - d1 - 1 ≤ after)
+      × (base + d1 < len)
+      × (base + after ≤ len)
+decode_range_chunk_spec_bounds base rem len pos d1 after h1 h63 hlen hpos hd1 hafter =
+  (omega, omega, omega, omega)
+
+-- Theorem 35 (`marbhttp-header/src/simd.rs::parse_byte_ranges_sse2` / `parse_byte_ranges_avx2`):
+-- When advancing to the next non-final chunk (`base < len`, `end_bit < rem <= len - base`),
+-- `next_base = base + end_bit + 1` makes strict progress `base < next_base <= len`,
+-- ensuring the chunk loop terminates in at most `len` steps.
+pub range_chunk_loop_strict_progress :
+    (base end_bit rem len : ℕ)
+    → base < len
+    → rem ≤ len - base
+    → end_bit < rem
+    → (base < base + end_bit + 1) × (base + end_bit + 1 ≤ len)
+range_chunk_loop_strict_progress base end_bit rem len hbase hrem hend = (omega, omega)
+
+-- ---------------------------------------------------------------------------
+-- 9. Compat Pointer-Arithmetic & `MaybeUninit<Header>` Restoration Invariants
+--    (`marbhttp-header/src/simd.rs::parse_request_compat_native_avx2_inner`,
+--     `marbhttp-header/src/simd.rs::parse_response_compat_native_avx2_inner`,
+--     `marbhttp-header/src/simd.rs::restore_compat_count`,
+--     `marbhttp-header/src/simd.rs::restore_compat_written`,
+--     `marbhttp-header/src/simd.rs::parse_headers_avx2_ctl_core`)
+-- ---------------------------------------------------------------------------
+
+-- Theorem 36 (`marbhttp-header/src/simd.rs::parse_request_compat_native_avx2_inner`):
+-- Given `32 <= total`, `ps = mlen + 1`, `ps <= pe`, `hs = pe + 11`, and `hs <= total`:
+--   1. Method slice `[0, mlen)` is strictly within `[0, total)`.
+--   2. Path slice `[ps, pe)` is strictly within `[0, total)` (`ps + (pe - ps) <= total`).
+--   3. Method and path spans are strictly disjoint (`mlen < ps`).
+pub compat_request_line_slices_in_bounds :
+    (mlen pe total : ℕ)
+    → 32 ≤ total
+    → mlen + 1 ≤ pe
+    → pe + 11 ≤ total
+    → (mlen < total)
+      × ((mlen + 1) + (pe - (mlen + 1)) ≤ total)
+      × (mlen < mlen + 1)
+compat_request_line_slices_in_bounds mlen pe total h32 hpe hhs =
+  (omega, omega, omega)
+
+-- Theorem 37 (`marbhttp-header/src/simd.rs::parse_response_compat_native_avx2_inner`):
+-- Given `32 <= total`, `hs < total`, and `reason_off + reason_len <= hs`,
+-- the compat reason-phrase slice `[reason_off, reason_off + reason_len)` is strictly
+-- within `[0, total)`.
+pub compat_response_reason_slice_in_bounds :
+    (reason_off reason_len hs total : ℕ)
+    → 32 ≤ total
+    → hs < total
+    → reason_off + reason_len ≤ hs
+    → reason_off + reason_len < total
+compat_response_reason_slice_in_bounds reason_off reason_len hs total h32 hhs hreason =
+  omega
+
+-- Theorem 38 (`marbhttp-header/src/simd.rs::restore_compat_count` & `restore_compat_written`):
+-- Clamping `lim = min_nat (max_nat packed extra) cap` guarantees `lim <= cap` (safe slice
+-- `headers[..lim]`), and whenever `packed <= cap` and `extra <= cap` it covers every
+-- previously initialized slot (`packed <= lim` and `extra <= lim`).
+pub restore_compat_count_bounds :
+    (packed extra cap : ℕ)
+    → (min_nat (max_nat packed extra) cap ≤ cap)
+      × (packed ≤ cap → extra ≤ cap
+         → (packed ≤ min_nat (max_nat packed extra) cap)
+           × (extra ≤ min_nat (max_nat packed extra) cap))
+restore_compat_count_bounds packed extra cap =
+  (omega, λ hp he. (omega, omega))
+
+-- Theorem 39 (`marbhttp-header/src/simd.rs::parse_headers_avx2_ctl_core` pointer monotonicity):
+-- Modeling raw header output pointers as offsets `hstart <= hcur <= hend` with `hend = hstart + cap`:
+-- before writing when `hcur < hend`, the slot index `hcur - hstart` is strictly `< cap`,
+-- and stepping `hcur' = hcur + 1` preserves `hstart <= hcur' <= hend` and exact count
+-- `hcur' - hstart == (hcur - hstart) + 1 <= cap`.
+pub compat_header_ptr_step_safe :
+    (hstart hcur hend cap : ℕ)
+    → hend ≡ hstart + cap
+    → hstart ≤ hcur
+    → hcur < hend
+    → (hcur - hstart < cap)
+      × (hstart ≤ hcur + 1)
+      × (hcur + 1 ≤ hend)
+      × ((hcur + 1) - hstart ≡ (hcur - hstart) + 1)
+      × ((hcur + 1) - hstart ≤ cap)
+compat_header_ptr_step_safe hstart hcur hend cap hcap hlo hlt =
+  (omega, omega, omega, omega, omega)

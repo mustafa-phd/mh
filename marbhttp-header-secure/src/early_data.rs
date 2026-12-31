@@ -31,7 +31,7 @@
 //! assert_eq!(sink.as_slice(), b"HTTP/1.1 425 Too Early\r\ncontent-length: 0\r\n\r\n");
 //! ```
 
-use crate::{doc_err_enum, ensure, eq_ascii_ci_fast, sink::write_atomic, trim_ows, ByteSink, CombinableTypedHeader, SinkOverflow, TypedHeader, TypedHeaderName};
+use crate::{doc_err_enum, ensure, eq_ascii_ci_fast, sink::write_atomic, trim_ows, ByteSink, CombinableTypedHeader, SinkOverflow, TypedHeaderName};
 
 /// Canonical lowercase RFC 8470 `Early-Data` header name bytes.
 pub const EARLY_DATA_HEADER_NAME: &[u8] = b"early-data";
@@ -88,20 +88,8 @@ impl EarlyData {
     }
 }
 
-impl<'a> TypedHeader<'a> for EarlyData {
-    type DecodeError = EarlyDataError;
-    type EncodeError = SinkOverflow;
-    const NAME: TypedHeaderName = TypedHeaderName::Custom(EARLY_DATA_HEADER_NAME);
-
-    #[inline]
-    fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> {
-        Self::parse(value)
-    }
-
-    #[inline]
-    fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> {
-        Self::encode(self, out)
-    }
+crate::typed::impl_typed_headers! {
+    EarlyData => (TypedHeaderName::Custom(EARLY_DATA_HEADER_NAME), EarlyDataError, SinkOverflow, EarlyData::parse, EarlyData::encode);
 }
 
 impl<'a> CombinableTypedHeader<'a> for EarlyData {
@@ -223,25 +211,13 @@ impl<'a> EarlyDataRequest<'a> {
         Self { method, target, received_in_early_data: false, has_early_data_header: false, has_credentials: false }
     }
 
-    /// Sets whether the request was received in transport-layer 0-RTT early data.
-    #[inline(always)]
-    pub const fn with_received_in_early_data(mut self, received: bool) -> Self {
-        self.received_in_early_data = received;
-        self
-    }
-
-    /// Sets whether an `Early-Data: 1` header was present in the request.
-    #[inline(always)]
-    pub const fn with_has_early_data_header(mut self, present: bool) -> Self {
-        self.has_early_data_header = present;
-        self
-    }
-
-    /// Sets whether the request carries authentication credentials or cookies.
-    #[inline(always)]
-    pub const fn with_has_credentials(mut self, has_credentials: bool) -> Self {
-        self.has_credentials = has_credentials;
-        self
+    crate::const_setters! {
+        /// Sets whether the request was received in transport-layer 0-RTT early data.
+        with_received_in_early_data(received: bool) => received_in_early_data = received,
+        /// Sets whether an `Early-Data: 1` header was present in the request.
+        with_has_early_data_header(present: bool) => has_early_data_header = present,
+        /// Sets whether the request carries authentication credentials or cookies.
+        with_has_credentials(has_credentials: bool) => has_credentials = has_credentials,
     }
 
     /// Returns `true` if the request is considered early data (either via transport 0-RTT or `Early-Data: 1`).
@@ -297,32 +273,15 @@ impl EarlyDataPolicy {
         Self { allow_safe_methods: false, allow_idempotent_methods: false, allow_query_string: false, allow_authenticated: false }
     }
 
-    /// Configures whether RFC 9110 safe methods are permitted in early data.
-    #[inline(always)]
-    pub const fn with_allow_safe_methods(mut self, allow: bool) -> Self {
-        self.allow_safe_methods = allow;
-        self
-    }
-
-    /// Configures whether non-safe idempotent methods (`PUT`, `DELETE`) are permitted in early data.
-    #[inline(always)]
-    pub const fn with_allow_idempotent_methods(mut self, allow: bool) -> Self {
-        self.allow_idempotent_methods = allow;
-        self
-    }
-
-    /// Configures whether request targets containing `?` query strings are permitted in early data.
-    #[inline(always)]
-    pub const fn with_allow_query_string(mut self, allow: bool) -> Self {
-        self.allow_query_string = allow;
-        self
-    }
-
-    /// Configures whether authenticated/cookie-bearing requests are permitted in early data.
-    #[inline(always)]
-    pub const fn with_allow_authenticated(mut self, allow: bool) -> Self {
-        self.allow_authenticated = allow;
-        self
+    crate::const_setters! {
+        /// Configures whether RFC 9110 safe methods are permitted in early data.
+        with_allow_safe_methods(allow: bool) => allow_safe_methods = allow,
+        /// Configures whether non-safe idempotent methods (`PUT`, `DELETE`) are permitted in early data.
+        with_allow_idempotent_methods(allow: bool) => allow_idempotent_methods = allow,
+        /// Configures whether request targets containing `?` query strings are permitted in early data.
+        with_allow_query_string(allow: bool) => allow_query_string = allow,
+        /// Configures whether authenticated/cookie-bearing requests are permitted in early data.
+        with_allow_authenticated(allow: bool) => allow_authenticated = allow,
     }
 
     /// Evaluates `req` against this policy and returns an [`EarlyDataDecision`].

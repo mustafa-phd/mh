@@ -122,7 +122,7 @@ impl PrioOutQueue for TransportBidiState {
     }
 }
 fn flush_all_bidi<T: QuicTransport + ?Sized>(tb: &mut TransportBidiState, transport: &mut T, conn: &mut H3Connection, allow_requeue: bool) -> Result<usize, H3Error> {
-    flush_prio_queue::<false, T, _, _>(
+    flush_priority_queue::<false, T, _, _>(
         tb,
         transport,
         conn,
@@ -141,7 +141,7 @@ fn flush_all_bidi<T: QuicTransport + ?Sized>(tb: &mut TransportBidiState, transp
         },
     )
 }
-fn flush_prio_queue<const IS_UNI: bool, T: QuicTransport + ?Sized, Q: PrioOutQueue, C>(
+fn flush_priority_queue<const IS_UNI: bool, T: QuicTransport + ?Sized, Q: PrioOutQueue, C>(
     q: &mut Q, transport: &mut T, ctx: &mut C, allow_requeue: bool, mut get_prio: impl FnMut(&C, u64) -> Option<H3Priority>, mut on_fin: impl FnMut(&mut C, u64), mut on_drop: impl FnMut(&mut C, u64),
 ) -> Result<usize, H3Error> {
     if !q.prepare_flush(allow_requeue) {
@@ -268,7 +268,7 @@ impl OutStreamQueue {
         self.stalled_buf.mark_writable(sid, Some(&mut self.sched), &mut self.entries, IntMap::get_mut);
     }
     #[inline]
-    fn map_tx_err<T: QuicTransport + ?Sized>(transport: &T, e: T::Error) -> H3Error {
+    fn map_transmit_error<T: QuicTransport + ?Sized>(transport: &T, e: T::Error) -> H3Error {
         if transport.is_stream_error(&e) {
             H3Error::StreamStopped
         } else {
@@ -288,7 +288,7 @@ impl OutStreamQueue {
                         Ok((0, true))
                     }
                     Ok(false) => Ok((0, false)),
-                    Err(e) => Err(Self::map_tx_err(transport, e)),
+                    Err(e) => Err(Self::map_transmit_error(transport, e)),
                 }
             };
         }
@@ -302,7 +302,7 @@ impl OutStreamQueue {
                 buf.consume(adv);
                 Ok((adv, true))
             }
-            Err(e) => Err(Self::map_tx_err(transport, e)),
+            Err(e) => Err(Self::map_transmit_error(transport, e)),
         }
     }
     fn flush_entry<const IS_UNI: bool, T: QuicTransport + ?Sized>(transport: &mut T, sid: u64, buf: &mut CursorBuf, pending_fin: &mut bool) -> Result<usize, H3Error> {
@@ -1380,7 +1380,7 @@ impl H3TransportDriver {
     #[inline]
     fn on_bidi_stream_stopped<T: QuicTransport + ?Sized>(&mut self, transport: &mut T, sid: u64) {
         if let Some(tb) = self.conn.transport_bidi_opt_mut() {
-            tb.remove_out_state(sid);
+            tb.remove_outbound_state(sid);
         }
         self.conn.clear_stream_priority(sid);
         if self.conn.is_webtransport_session(sid) {
@@ -1474,7 +1474,7 @@ impl H3TransportDriver {
                         off += a;
                         sent += a;
                     }
-                    Err(e) => return (sent, Some((&part[off..], if i == 0 { tail } else { &[] }, Some(OutStreamQueue::map_tx_err(transport, e))))),
+                    Err(e) => return (sent, Some((&part[off..], if i == 0 { tail } else { &[] }, Some(OutStreamQueue::map_transmit_error(transport, e))))),
                 }
             }
         }
@@ -1498,7 +1498,7 @@ impl H3TransportDriver {
                     Ok(0)
                 }
                 Err(e) => {
-                    let err = OutStreamQueue::map_tx_err(transport, e);
+                    let err = OutStreamQueue::map_transmit_error(transport, e);
                     Err(self.handle_clean_bidi_tx_err(transport, sid, err, 0, cancel_untransmitted, (&[], &[], true)))
                 }
             };
@@ -1610,7 +1610,7 @@ impl H3TransportDriver {
                     Ok(prior)
                 }
                 Err(e) => {
-                    let err = OutStreamQueue::map_tx_err(transport, e);
+                    let err = OutStreamQueue::map_transmit_error(transport, e);
                     on_err(self, transport, err, prior == 0);
                     Err((err, false))
                 }
@@ -1736,7 +1736,7 @@ impl H3TransportDriver {
         let (drv, Some(q)) = guard.parts_mut() else {
             return Ok(0);
         };
-        flush_prio_queue::<true, T, _, _>(
+        flush_priority_queue::<true, T, _, _>(
             q,
             transport,
             drv,
@@ -3021,7 +3021,7 @@ impl H3TransportDriver {
             let cap = self.conn.metadata_cap();
             if st.phase() == OUT_PHASE_FINISHED {
                 if let Some(tb) = self.conn.transport_bidi_opt_mut() {
-                    tb.remove_out_state(sid);
+                    tb.remove_outbound_state(sid);
                 }
                 self.record_finished_bidi_out(sid, cap);
             } else {
@@ -3184,7 +3184,7 @@ impl H3TransportDriver {
                 send_err.map_or(Ok(sent), Err)
             }
             Err(e) => {
-                let err = OutStreamQueue::map_tx_err(transport, e);
+                let err = OutStreamQueue::map_transmit_error(transport, e);
                 let (e, committed) = self.with_tx_wire(|this, wire| this.handle_clean_bidi_tx_err(transport, sid, err, 0, fin, (&wire[..total], &[], fin)));
                 if committed {
                     commit(self);

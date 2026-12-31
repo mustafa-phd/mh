@@ -27,7 +27,14 @@ pub struct LazyHead {
     #[doc = "Byte offset where the terminating blank line starts."]
     pub headers_end: u32,
 }
-#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2", not(feature = "simd-tier-override"))))]
+#[cfg(not(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "bmi1",
+    target_feature = "bmi2",
+    not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")),
+    not(feature = "simd-tier-override")
+)))]
 #[cold]
 #[inline(never)]
 fn parse_head_err_code(status: u64, over: bool) -> Error {
@@ -42,11 +49,25 @@ fn parse_head_err_code(status: u64, over: bool) -> Error {
 #[inline(always)]
 pub fn parse_head(buf: &[u8]) -> Result<(LazyHead, usize), Error> {
     let head = if buf.len() > crate::simd::MAX_TOTAL { &buf[..crate::simd::MAX_TOTAL] } else { buf };
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2", not(feature = "simd-tier-override")))]
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "bmi1",
+        target_feature = "bmi2",
+        not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")),
+        not(feature = "simd-tier-override")
+    ))]
     {
         crate::simd::parse_lazy_head_native(head).map_err(|e| if e == Error::Incomplete && buf.len() > crate::simd::MAX_TOTAL { Error::Invalid } else { e })
     }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2", not(feature = "simd-tier-override"))))]
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "bmi1",
+        target_feature = "bmi2",
+        not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")),
+        not(feature = "simd-tier-override")
+    )))]
     {
         let (w0, w1) = crate::simd::parse_lazy_head(head);
         let status = w1 >> 62;

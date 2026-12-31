@@ -15,7 +15,6 @@ mod table;
 pub use self::decode::HpackDecoder;
 pub(crate) use self::decode::HpackStreamState;
 pub use self::encode::HpackEncoder;
-pub(crate) use self::encode::{OutboundCacheMatch, ENC_SEC_HDR_MAX};
 pub use self::table::{DynamicTable, HeaderBlockScratch};
 pub use marbhttp_header_secure::binary_http::IndexingMode;
 
@@ -161,10 +160,10 @@ fn eq_chunks_diff<const N: usize>(a: &[u8], b: &[u8]) -> u64 {
         return 1;
     };
     let mut diff = 0u64;
-    for (ca, cb) in fa.as_chunks::<8>().0.iter().zip(fb.as_chunks::<8>().0) {
+    for (ca, cb) in la.as_chunks::<8>().0.iter().zip(lb.as_chunks::<8>().0) {
         diff |= u64::from_ne_bytes(*ca) ^ u64::from_ne_bytes(*cb);
     }
-    for (ca, cb) in la.as_chunks::<8>().0.iter().zip(lb.as_chunks::<8>().0) {
+    for (ca, cb) in fa.as_chunks::<8>().0.iter().zip(fb.as_chunks::<8>().0) {
         diff |= u64::from_ne_bytes(*ca) ^ u64::from_ne_bytes(*cb);
     }
     diff
@@ -427,27 +426,20 @@ pub(super) fn check_or_insert_recent(table: &mut [u16; CACHE_RECENT_LEN], sig: u
 
 #[inline]
 pub(super) fn admit_or_init_sig<C>(
-    cache: &mut Option<alloc::boxed::Box<C>>, last_sig: &mut u64, sig: u64, shape_sig: u64, alloc_cache: impl FnOnce(&mut Option<alloc::boxed::Box<C>>) -> &mut C,
-    recent_parts: impl FnOnce(&mut C) -> (&mut [u16; CACHE_RECENT_LEN], &mut [u16; CACHE_RECENT_LEN]),
+    cache: &mut Option<alloc::boxed::Box<C>>, last_sig: &mut u64, sig: u64, alloc_cache: impl FnOnce(&mut Option<alloc::boxed::Box<C>>) -> &mut C, recent_part: impl FnOnce(&mut C) -> &mut [u16; CACHE_RECENT_LEN],
 ) -> bool {
     if let Some(c) = cache.as_deref_mut() {
-        let (recent_exact, recent_shape) = recent_parts(c);
-        let exact_hit = check_or_insert_recent(recent_exact, sig);
-        let shape_hit = shape_sig != 0 && check_or_insert_recent(recent_shape, shape_sig);
-        exact_hit || shape_hit
+        check_or_insert_recent(recent_part(c), sig)
     } else if *last_sig == 0 {
         *last_sig = sig;
         false
-    } else if *last_sig == sig || (shape_sig != 0 && *last_sig == shape_sig) {
+    } else if *last_sig == sig {
         true
     } else {
         let prev = *last_sig;
-        let (recent_exact, recent_shape) = recent_parts(alloc_cache(cache));
-        let _ = check_or_insert_recent(recent_exact, prev);
-        let _ = check_or_insert_recent(recent_exact, sig);
-        if shape_sig != 0 {
-            let _ = check_or_insert_recent(recent_shape, shape_sig);
-        }
+        let recent = recent_part(alloc_cache(cache));
+        let _ = check_or_insert_recent(recent, prev);
+        let _ = check_or_insert_recent(recent, sig);
         false
     }
 }

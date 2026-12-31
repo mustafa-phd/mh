@@ -604,9 +604,9 @@ fn write_padded(frame_type: FrameType, flags: u8, sid: u32, prefix: &[u8], body:
     hdr.copy_from_slice(&hp[..FRAME_HEADER_LEN]);
     write_frame_parts(&hdr, &hp[FRAME_HEADER_LEN..n], body, pad_len as usize, out)
 }
-#[inline(never)]
-fn encode_frame_dyn(frame: &Frame<'_>, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
-    write_atomic(out, |out| match *frame {
+#[inline]
+fn encode_frame_inner(frame: &Frame<'_>, out: &mut dyn ByteSink) -> Result<(), H2Error> {
+    match *frame {
         Frame::Data { stream_id, end_stream, data, pad_len } => {
             check_sid!(stream_id);
             write_padded(FrameType::Data, flag_if!(end_stream, FrameFlags::END_STREAM), stream_id, &[], data, pad_len, out)
@@ -686,7 +686,11 @@ fn encode_frame_dyn(frame: &Frame<'_>, out: &mut dyn ByteSink) -> Result<usize, 
             ensure!(header.length as usize == payload.len(), H2Error::FrameSizeError);
             write_padded(header.frame_type, header.flags, header.stream_id, &[], payload, 0, out)
         }
-    })
+    }
+}
+#[inline(never)]
+fn encode_frame_dyn(frame: &Frame<'_>, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
+    write_atomic(out, |out| encode_frame_inner(frame, out))
 }
 #[doc = "Encodes a [`Frame`] onto any [`ByteSink`], returning the number of bytes written."]
 #[inline(always)]
@@ -719,7 +723,7 @@ fn encode_frames_batch_dyn(frames: &[Frame<'_>], out: &mut dyn ByteSink) -> Resu
     out.reserve(est);
     write_atomic(out, |out| {
         for f in frames {
-            encode_frame_dyn(f, out)?;
+            encode_frame_inner(f, out)?;
         }
         Ok(())
     })

@@ -18,7 +18,8 @@ from Rattle.header_compression_contracts.crate.given use
     qpack_compute_ric_from_refs-given,
     qpack_evict_unreferenced_prefix-given,
     qpack_unblock_streams_count-given,
-    qpack_validate_abs_refs_window-given
+    qpack_validate_abs_refs_window-given,
+    scan_hpack_field_block_count-given
 from Rattle.header_compression_contracts.specs use
     all_hpack_idx_valid,
     all_in_qpack_window,
@@ -200,4 +201,14 @@ hpack_table_evict_for_insert = record {
     × (now.target ≡ now.max_size - now.new_entry_size)
     × (now.size ≤ now.current_size);
   loop-i-measure = λ now. length now.entry_sizes - now.i;
+}
+
+abbrev pub scan_hpack_field_block_count {𝓁} : scan_hpack_field_block_count-given {𝓁, _}
+scan_hpack_field_block_count = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.fields ≤ now.max_headers)
+    × (now.fields ≤ now.pos);
+  loop-pos-measure = λ now. length now.buf - now.pos;
 }
