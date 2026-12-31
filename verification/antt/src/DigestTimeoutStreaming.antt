@@ -16,7 +16,7 @@
 --   - marbhttp-body/src/ndjson.rs:
 --       * NdjsonDecoder (NDJSON & RFC 7464 JSON-SEQ) state machine, record/byte caps
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 
 infix 4 ◌≡◌
 abbrev pub ◌≡◌ {ℓ} : {A : Type ℓ} → A → A → Type ℓ

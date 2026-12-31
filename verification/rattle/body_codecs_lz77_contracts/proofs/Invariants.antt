@@ -1,0 +1,16 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.body_codecs_lz77_contracts.crate.given use find_multipart_dash_dash-given
+from Rattle.body_codecs_lz77_contracts.specs use find_dash_dash_go, find_dash_dash_spec
+from RattleGenerated.Prelude use drop, length, ◌-◌, ◌≡◌, ◌≤◌
+
+abbrev pub find_multipart_dash_dash {𝓁} : find_multipart_dash_dash-given {𝓁, _}
+find_multipart_dash_dash = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.start ≤ now.i)
+    × (now.i ≤ now.n)
+    × (find_dash_dash_go now.i (drop now.i now.buf.now) ≡ find_dash_dash_spec now.buf.now now.start);
+  loop-i-measure = λ now. length now.buf - now.i;
+}

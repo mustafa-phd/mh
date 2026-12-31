@@ -86,6 +86,7 @@ pub fn validate_h2c_settings_len(allow_h2c: bool, raw_len: usize, max_entries: u
 #[total]
 pub fn apply_window_updates_batch(initial_cur: u32, incs: &[u32]) -> Option<u32>
     requires { initial_cur ≤ 2147483647 }
+    ensures exact { result ≡ specs.apply_window_updates_spec initial_cur incs.now }
     ensures bounded { (w : ℕ) → result ≡ Some w → (initial_cur ≤ w) × (w ≤ 2147483647) }
 {
     let mut i = 0;

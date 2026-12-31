@@ -8,10 +8,13 @@ filegroup(
     name = "all_contracts",
     srcs = [
         "//anti_smuggling_contracts:anti_smuggling_contracts",
+        "//body_codecs_lz77_contracts:body_codecs_lz77_contracts",
         "//body_decompression_contracts:body_decompression_contracts",
         "//chunked_body_contracts:chunked_body_contracts",
+        "//h3_transport_quic_contracts:h3_transport_quic_contracts",
         "//header_compression_contracts:header_compression_contracts",
         "//header_contracts:header_contracts",
+        "//header_secure_auth_sig_contracts:header_secure_auth_sig_contracts",
         "//http2_contracts:http2_contracts",
         "//http3_quic_contracts:http3_quic_contracts",
         "//multipart_contracts:multipart_contracts",

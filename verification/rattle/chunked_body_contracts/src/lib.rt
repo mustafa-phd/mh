@@ -91,6 +91,7 @@ pub fn check_budget_addition(used: usize, add: usize, limit: usize) -> Option<us
 /// rejecting empty slices, non-hex bytes, and `u64` overflow.
 #[total]
 pub fn parse_chunk_size_slice(buf: &[u8], max_chunk_size: u64) -> Option<u64>
+    ensures exact { result ≡ specs.parse_chunk_hex_spec buf.now max_chunk_size }
     ensures empty_rejected { length buf.now ≡ 0 → result ≡ None }
     ensures bounded { (sz : ℕ) → result ≡ Some sz → sz ≤ max_chunk_size }
 {

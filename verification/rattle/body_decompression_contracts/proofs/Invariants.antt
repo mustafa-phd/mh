@@ -2,12 +2,15 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.body_decompression_contracts.crate.given use validate_decompressed_chunk_stream-given
-from RattleGenerated.Prelude use length, ◌-◌, ◌≤◌
+from Rattle.body_decompression_contracts.specs use sum_chunks_bounded, sum_chunks_go
+from RattleGenerated.Prelude use drop, length, ◌-◌, ◌≡◌, ◌≤◌
 
 abbrev pub validate_decompressed_chunk_stream {𝓁} : validate_decompressed_chunk_stream-given {𝓁, _}
 validate_decompressed_chunk_stream = record {
   loop-i = λ now.
     (now.i ≤ length now.chunks.now)
-    × (now.total ≤ now.max_output_bytes);
+    × (now.total ≤ now.max_output_bytes)
+    × (sum_chunks_go (drop now.i now.chunks.now) now.total now.max_output_bytes
+        ≡ sum_chunks_bounded now.chunks.now now.max_output_bytes);
   loop-i-measure = λ now. length now.chunks - now.i;
 }

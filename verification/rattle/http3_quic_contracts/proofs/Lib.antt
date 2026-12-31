@@ -1,8 +1,57 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+from Prim.Native.Nat use suc
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
-from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some
-from native.List use elements, lengths
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, has_some
+from Rattle.http3_quic_contracts.crate.needs use
+    validate_goaway_sequence-returns-clause-exact-goal,
+    validate_goaway_sequence-returns-clause-monotone-goal,
+    validate_goaway_sequence-returns-clause-rejected_witness-goal
+from Rattle.http3_quic_contracts.specs use is_monotone_noninc_from
+from RattleGenerated.Prelude use List, Some, drop, false, length, true, ℕ, ◌<◌, ◌>◌, ◌≡◌, ◌≤◌
+from native.List use elements, get_elem?, lengths
 
-pub ruleset default_tactic = (auto, with_elements, with_lists, elements, lengths, at_bound, has_some)
+pub monotone_step_ok :
+    (xs : List ℕ) (i prev cur : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some cur
+    → cur ≤ prev
+    → is_monotone_noninc_from prev (drop i xs) ≡ is_monotone_noninc_from cur (drop (suc i) xs)
+monotone_step_ok xs i prev cur hlt hget hle =
+  grind (drop_next xs i cur hget, hle)
+
+pub monotone_step_fail :
+    (xs : List ℕ) (i prev cur : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some cur
+    → cur > prev
+    → is_monotone_noninc_from prev (drop i xs) ≡ false
+monotone_step_fail xs i prev cur hlt hget hgt =
+  grind (drop_next xs i cur hget, hgt)
+
+pub monotone_done :
+    (xs : List ℕ) (i prev : ℕ)
+    → length xs ≤ i
+    → is_monotone_noninc_from prev (drop i xs) ≡ true
+monotone_done xs i prev hge = grind (lengths, hge)
+
+pub ruleset default_tactic = (
+    auto, with_elements, with_lists, elements, lengths, at_bound, drop_next, has_some,
+    monotone_step_ok, monotone_step_fail, monotone_done
+)
+
+pub validate_goaway_sequence-returns-clause-monotone {𝓁} :
+    validate_goaway_sequence-returns-clause-monotone-goal {𝓁}
+validate_goaway_sequence-returns-clause-monotone known _ j hlt a b ha hb =
+  grind (elements, lengths, known.loop-i.invariant.3 j hlt a b ha hb)
+
+pub validate_goaway_sequence-returns-clause-rejected_witness {𝓁} :
+    validate_goaway_sequence-returns-clause-rejected_witness-goal {𝓁}
+validate_goaway_sequence-returns-clause-rejected_witness known _ =
+  grind (elements, lengths, known.loop-i.invariant)
+
+pub validate_goaway_sequence-returns-clause-exact {𝓁} :
+    validate_goaway_sequence-returns-clause-exact-goal {𝓁}
+validate_goaway_sequence-returns-clause-exact known =
+  grind (default_tactic, known.loop-i.invariant)

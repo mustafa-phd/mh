@@ -1,8 +1,57 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+from Prim.Native.Nat use suc
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists, with_powers
-from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some
-from native.List use elements, lengths
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, has_some
+from Rattle.simd_header_contracts.crate.needs use
+    find_colon_or_eol-returns-clause-exact-goal,
+    find_colon_or_eol-returns-clause-no_earlier_delim-goal,
+    find_colon_or_eol-returns-clause-stop_or_end-goal
+from Rattle.simd_header_contracts.specs use find_colon_or_eol_go, is_colon_or_eol_spec
+from RattleGenerated.Prelude use List, Some, drop, false, length, true, ℕ, ◌<◌, ◌≡◌, ◌≤◌
+from native.List use elements, get_elem?, lengths
 
-pub ruleset default_tactic = (auto, with_elements, with_lists, with_powers, elements, lengths, at_bound, has_some)
+pub find_colon_step_stop :
+    (xs : List ℕ) (i b : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some b
+    → is_colon_or_eol_spec b ≡ true
+    → find_colon_or_eol_go i (drop i xs) ≡ i
+find_colon_step_stop xs i b hlt hget hstop =
+  grind (drop_next xs i b hget, hstop)
+
+pub find_colon_step_cont :
+    (xs : List ℕ) (i b : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some b
+    → is_colon_or_eol_spec b ≡ false
+    → find_colon_or_eol_go i (drop i xs) ≡ find_colon_or_eol_go (suc i) (drop (suc i) xs)
+find_colon_step_cont xs i b hlt hget hcont =
+  grind (drop_next xs i b hget, hcont)
+
+pub find_colon_done :
+    (xs : List ℕ) (i : ℕ)
+    → length xs ≤ i
+    → find_colon_or_eol_go i (drop i xs) ≡ i
+find_colon_done xs i hge = grind (lengths, hge)
+
+pub ruleset default_tactic = (
+    auto, with_elements, with_lists, with_powers, elements, lengths, at_bound, drop_next, has_some,
+    find_colon_step_stop, find_colon_step_cont, find_colon_done
+)
+
+pub find_colon_or_eol-returns-clause-no_earlier_delim {𝓁} :
+    find_colon_or_eol-returns-clause-no_earlier_delim-goal {𝓁}
+find_colon_or_eol-returns-clause-no_earlier_delim known j hlo hhi =
+  grind (elements, lengths, known.loop-i.invariant.3 j hlo hhi)
+
+pub find_colon_or_eol-returns-clause-stop_or_end {𝓁} :
+    find_colon_or_eol-returns-clause-stop_or_end-goal {𝓁}
+find_colon_or_eol-returns-clause-stop_or_end known =
+  grind (elements, lengths, known.loop-i.invariant)
+
+pub find_colon_or_eol-returns-clause-exact {𝓁} :
+    find_colon_or_eol-returns-clause-exact-goal {𝓁}
+find_colon_or_eol-returns-clause-exact known =
+  grind (default_tactic, known.loop-i.invariant)

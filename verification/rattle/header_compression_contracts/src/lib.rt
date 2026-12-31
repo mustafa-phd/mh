@@ -108,6 +108,7 @@ pub fn qpack_entry_evictable(ref_count: u32) -> bool
 /// starting at offset `1`, enforcing the 10-continuation-byte cap (`shift < 64`).
 #[total]
 pub fn count_prefixed_int_continuations(buf: &[u8]) -> Option<usize>
+    ensures exact { result ≡ specs.count_prefixed_int_continuations_spec buf.now }
     ensures empty_rejected { length buf.now ≡ 0 → result ≡ None }
     ensures bounded { (n : ℕ) → result ≡ Some n → (1 ≤ n) × (n ≤ length buf.now) × (n ≤ 11) }
 {

@@ -270,7 +270,7 @@ for root, dirs, files in os.walk("."):
                         f"found Rust operator `{bad.group(0)}` in AnTT clause `{m.group(0).strip()}`"
                     )
 
-# 5. Staged Rattle crate Bazel & proofs/Lib.antt wiring sweep
+# 5. Staged Rattle crate Bazel, specs/Lib.antt, proofs/Invariants.antt & proofs/Lib.antt wiring sweep
 rattle_root = "verification/rattle"
 if os.path.isdir(rattle_root):
     root_build_path = os.path.join(rattle_root, "BUILD.bazel")
@@ -287,6 +287,8 @@ if os.path.isdir(rattle_root):
             continue
         rattle_crates_checked += 1
         crate_build = os.path.join(crate_dir, "BUILD.bazel")
+        specs_lib = os.path.join(crate_dir, "specs", "Lib.antt")
+        invariants_lib = os.path.join(crate_dir, "proofs", "Invariants.antt")
         proofs_lib = os.path.join(crate_dir, "proofs", "Lib.antt")
         if not os.path.isfile(crate_build):
             errors.append(f"rattle-missing-crate-build: {crate_build}")
@@ -295,12 +297,61 @@ if os.path.isdir(rattle_root):
                 btext = fh.read()
             if "rattle_library(" not in btext:
                 errors.append(f"rattle-missing-library-rule: {crate_build} does not declare rattle_library(...)")
+        if not os.path.isfile(specs_lib):
+            errors.append(f"rattle-missing-specs-lib: {specs_lib}")
+        if not os.path.isfile(invariants_lib):
+            errors.append(f"rattle-missing-invariants-lib: {invariants_lib}")
         if not os.path.isfile(proofs_lib):
             errors.append(f"rattle-missing-proofs-lib: {proofs_lib}")
         if f"//{entry}:{entry}" not in root_build_text:
             errors.append(
                 f"rattle-unwired-crate: verification/rattle/BUILD.bazel does not reference //{entry}:{entry}"
             )
+
+# 6. Rust symbol-citation drift sweep across verification/ (.antt and .rt)
+rust_cite_re = re.compile(r'(marbhttp-[a-z0-9-]+/src/[A-Za-z0-9_./]+\.rs)(?:::([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*))?')
+rust_file_cache = {}
+citations_checked = 0
+
+def rust_file_has_symbol(rs_path, sym_leaf):
+    text = rust_file_cache.get(rs_path)
+    if text is None:
+        with open(rs_path, "r", encoding="utf-8") as rfh:
+            text = rfh.read()
+        rust_file_cache[rs_path] = text
+    esc = re.escape(sym_leaf)
+    decl_pat = re.compile(
+        r'\b(?:fn|struct|enum|trait|type|const|static|mod|macro_rules!)\s+' + esc + r'\b'
+        r'|\bpub\s+use\b[^;]*\b' + esc + r'\b'
+        r'|\bdef_msg_types!\([^;]*\b' + esc + r'\b'
+        r'|\bdoc_struct(?:_enum)?!\([^;]*\b' + esc + r'\b'
+        r'|\bdefine_config_builders!\([^{]*\b' + esc + r'\b'
+    )
+    return bool(decl_pat.search(text))
+
+if os.path.isdir("verification"):
+    for root, dirs, files in os.walk("verification"):
+        dirs[:] = sorted(d for d in dirs if not d.startswith("bazel-"))
+        for fn in sorted(files):
+            if not fn.endswith((".antt", ".rt")):
+                continue
+            full_path = os.path.join(root, fn)
+            rel = os.path.relpath(full_path, ".").replace("\\", "/")
+            with open(full_path, "r", encoding="utf-8") as fh:
+                for lineno, line in enumerate(fh, 1):
+                    for m in rust_cite_re.finditer(line):
+                        rs_path, sym = m.group(1), m.group(2)
+                        citations_checked += 1
+                        if not os.path.isfile(rs_path):
+                            errors.append(f"stale-rust-file-citation: {rel}:{lineno}: `{rs_path}` does not exist")
+                            continue
+                        if sym:
+                            leaf = sym.split("::")[-1]
+                            if not rust_file_has_symbol(rs_path, leaf):
+                                errors.append(
+                                    f"stale-rust-symbol-citation: {rel}:{lineno}: `{rs_path}::{sym}` "
+                                    f"(leaf `{leaf}`) not found in `{rs_path}`"
+                                )
 
 if errors:
     sys.stderr.write(f"[guardrails] FAILED: {len(errors)} violation(s) found:\n")
@@ -310,7 +361,8 @@ if errors:
 
 print(
     f"[guardrails] OK: {files_scanned} Rust files scanned ({lib_src_scanned} library src files), "
-    f"{verification_files_scanned} verification files scanned ({rattle_crates_checked} Rattle crates wired); "
+    f"{verification_files_scanned} verification files scanned ({rattle_crates_checked} Rattle crates wired, "
+    f"{citations_checked} Rust symbol citations verified); "
     f"0 forbidden attributes, 0 inline #[cfg(test)], 0 hot-path/unaudited panic ops, "
     f"0 proof shortcuts/holes, 0 invalid Rattle contracts."
 )

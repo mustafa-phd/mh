@@ -1,0 +1,6 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "body_codecs_lz77_contracts",
+    visibility = ["//visibility:public"],
+)

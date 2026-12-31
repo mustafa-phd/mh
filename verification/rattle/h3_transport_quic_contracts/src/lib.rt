@@ -1,0 +1,146 @@
+// Stage 2 Rattle specification & contract module for H2/H3/QUIC transport invariants:
+// QUIC RFC 9000 §16 varint & H3 frame header decoding, HPACK dynamic-table indexing,
+// QPACK encoder/decoder blocked-stream bounds, and H3 transport `reset_stream_dyn`
+// ownership & `drain_bidi_state` split-header consumption
+// (`marbhttp-h3/src/quic.rs::parse_quic_packet_header`,
+// `marbhttp-h3/src/transport.rs::reset_stream_dyn`,
+// `marbhttp-h3/src/transport.rs::drain_bidi_state`,
+// `marbhttp-h2/src/hpack/table.rs::DynamicTable`,
+// `marbhttp-h3/src/qpack.rs::QpackDecoder`).
+//
+// Zero proof shortcuts; every function declares complete `requires` and `ensures` contracts.
+
+#![targets("x86_64-linux")]
+
+ghost { from native.List use get_elem? as item_at };
+
+/// Enforces `marbhttp-h3/src/transport.rs::reset_stream_dyn` stream ID ownership &
+/// critical unidirectional stream prohibition.
+#[total]
+pub fn reset_stream_ownership_allowed(
+    sid: u64,
+    is_local_critical: bool,
+    local_is_server: bool,
+) -> bool
+    ensures { sid > 4611686018427387903 → result ≡ false }
+    ensures { sid ≤ 4611686018427387903 → (sid % 4 < 2) → result ≡ true }
+    ensures { sid ≤ 4611686018427387903 → (2 ≤ sid % 4) → is_local_critical ≡ true → result ≡ false }
+    ensures {
+        sid ≤ 4611686018427387903 → (2 ≤ sid % 4) → is_local_critical ≡ false → local_is_server ≡ false
+        → result ≡ eqb (sid % 2) 0
+    }
+    ensures {
+        sid ≤ 4611686018427387903 → (2 ≤ sid % 4) → is_local_critical ≡ false → local_is_server ≡ true
+        → result ≡ eqb (sid % 2) 1
+    }
+{
+    if sid > 4611686018427387903 {
+        false
+    } else if (sid % 4) < 2 {
+        true
+    } else if is_local_critical {
+        false
+    } else if local_is_server {
+        (sid % 2) == 1
+    } else {
+        (sid % 2) == 0
+    }
+}
+
+/// Computes exact `(buf_consume, data_consume)` byte counts for
+/// `marbhttp-h3/src/transport.rs::drain_bidi_state` split DATA frame header consumption,
+/// conserving `buf_consume + data_consume == hdr_len` in both `hdr_len <= prev_len` and
+/// `prev_len < hdr_len <= prev_len + take` branches.
+#[total]
+pub fn split_header_consume(prev_len: usize, take: usize, hdr_len: usize) -> (usize, usize)
+    requires { hdr_len ≤ prev_len + take }
+    ensures { result.0 + result.1 ≡ hdr_len }
+    ensures { result.0 ≤ prev_len }
+    ensures { result.1 ≤ take }
+    ensures { hdr_len ≤ prev_len → (result.0 ≡ hdr_len) × (result.1 ≡ 0) }
+    ensures { prev_len < hdr_len → (result.0 ≡ prev_len) × (result.1 ≡ hdr_len - prev_len) }
+{
+    if hdr_len <= prev_len {
+        (hdr_len, 0)
+    } else {
+        (prev_len, hdr_len - prev_len)
+    }
+}
+
+/// Resolves an RFC 7541 HPACK index (`1..=61` static, `62..=61+dyn_len` dynamic) into
+/// `Some(dyn_offset)` for dynamic entries or `None` for invalid/static indices.
+#[total]
+pub fn hpack_dynamic_offset(idx: usize, dyn_len: usize) -> Option<usize>
+    requires { dyn_len ≤ 1048576 }
+    ensures { idx < 62 → result ≡ None }
+    ensures { 61 + dyn_len < idx → result ≡ None }
+    ensures { 62 ≤ idx → idx ≤ 61 + dyn_len → result ≡ Some (idx - 62) }
+{
+    if idx < 62 || idx > 61 + dyn_len {
+        None
+    } else {
+        Some(idx - 62)
+    }
+}
+
+/// Enforces QPACK blocked-stream admission (`blocked_count < max_blocked_streams`)
+/// when `required_insert_count > known_received_count`.
+#[total]
+pub fn qpack_admit_blocked_stream(
+    req_insert_count: u64,
+    known_received_count: u64,
+    blocked_count: usize,
+    max_blocked_streams: usize,
+) -> Option<usize>
+    requires { blocked_count ≤ max_blocked_streams }
+    ensures { req_insert_count ≤ known_received_count → result ≡ Some blocked_count }
+    ensures { known_received_count < req_insert_count → blocked_count ≡ max_blocked_streams → result ≡ None }
+    ensures { known_received_count < req_insert_count → blocked_count < max_blocked_streams → result ≡ Some (blocked_count + 1) }
+{
+    if req_insert_count <= known_received_count {
+        Some(blocked_count)
+    } else if blocked_count == max_blocked_streams {
+        None
+    } else {
+        Some(blocked_count + 1)
+    }
+}
+
+/// Decodes an RFC 9000 §16 QUIC variable-length integer from `buf`, returning
+/// `Some((value, consumed_len))` with `consumed_len` in `{1, 2, 4, 8}` and
+/// `value <= 2^62 - 1`, or `None` if truncated.
+#[total]
+pub fn decode_quic_varint_slice(buf: &[u8]) -> Option<(u64, usize)>
+    ensures exact { result ≡ specs.decode_quic_varint_spec buf.now }
+    ensures empty_rejected { length buf.now ≡ 0 → result ≡ None }
+    ensures bounded {
+        (v len : ℕ) → result ≡ Some (v, len)
+        → (1 ≤ len) × (len ≤ 8) × (len ≤ length buf.now) × (v ≤ 4611686018427387903)
+    }
+{
+    let n = buf.len();
+    if n == 0 {
+        return None;
+    }
+    let b0 = buf[0];
+    let tag = b0 >> 6;
+    let need: usize = if tag == 0 {
+        1
+    } else if tag == 1 {
+        2
+    } else if tag == 2 {
+        4
+    } else {
+        8
+    };
+    if n < need {
+        return None;
+    }
+    let mut acc: u64 = (b0 & 63) as u64;
+    let mut i: usize = 1;
+    while i < need {
+        acc = (acc << 8) | (buf[i] as u64);
+        i += 1;
+    }
+    Some((acc, need))
+}

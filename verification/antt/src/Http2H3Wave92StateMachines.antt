@@ -125,18 +125,18 @@ hpack_stream_list_size_preserved decoded entry_sz max_sz hd he = omega
 -- Models `effective_local_goaway_last_stream_id`: taking the minimum of sent GOAWAY ID
 -- and any queued PendingReply GOAWAY ID ensures monotonic non-increasing local GOAWAY.
 abbrev pub min_goaway : ℕ → ℕ → ℕ
-min_goaway a b = a
+min_goaway a b = a - (a - b)
 
--- Theorem 3 (`marbhttp-h2/src/conn/mod.rs::effective_local_goaway_last_stream_id`):
--- If a sent GOAWAY has `sent_id` and a queued GOAWAY has `queued_id <= sent_id`,
--- then any stream `sid > queued_id` is rejected as exceeding the effective local GOAWAY,
--- and recording a tighter GOAWAY preserves `effective <= sent_id`.
+-- Theorem 3 (`marbhttp-h2/src/conn/inbound.rs::effective_local_goaway_last_stream_id`):
+-- Taking `min_goaway sent_id queued_id` is bounded above by both `sent_id` and `queued_id`,
+-- so any stream `sid > queued_id` strictly exceeds the effective local GOAWAY ID.
 pub queued_goaway_monotonic_clamp :
     (sent_id queued_id sid : ℕ)
-    → queued_id ≤ sent_id
     → queued_id < sid
-    → (queued_id ≤ sent_id) × (queued_id < sid)
-queued_goaway_monotonic_clamp sent_id queued_id sid hq hsid = (hq, hsid)
+    → (min_goaway sent_id queued_id ≤ sent_id)
+      × (min_goaway sent_id queued_id ≤ queued_id)
+      × (min_goaway sent_id queued_id < sid)
+queued_goaway_monotonic_clamp sent_id queued_id sid hsid = (omega, omega, omega)
 
 -- Theorem 4 (`marbhttp-h2/src/conn/mod.rs::effective_max_send_frame_size`):
 -- Clamping outbound frame payload size to `min(peer_max, local_cap)` (with both `>= 16384`)
@@ -198,7 +198,7 @@ pub inline_slot_index_in_bounds :
     (idx : ℕ) → idx < INLINE_STREAM_SLOTS → idx < 16
 inline_slot_index_in_bounds idx h = h
 
--- Theorem 8 (`marbhttp-h3/src/qpack_enc.rs::DynIndexPair::grow_index_cold`):
+-- Theorem 8 (`marbhttp-h3/src/qpack.rs::DynIndexPair::grow_index_cold`):
 -- Doubling `sets` while `sets * 2 <= DYN_INDEX_MAX_SETS` strictly increases capacity
 -- (for `sets > 0`) and never exceeds `1 << 20`.
 pub dyn_index_grow_bounded :

@@ -2,12 +2,16 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.chunked_body_contracts.crate.given use parse_chunk_size_slice-given
-from RattleGenerated.Prelude use length, ◌-◌, ◌≤◌
+from Rattle.chunked_body_contracts.specs use parse_chunk_hex_go, parse_chunk_hex_spec
+from RattleGenerated.Prelude use drop, length, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
 
 abbrev pub parse_chunk_size_slice {𝓁} : parse_chunk_size_slice-given {𝓁, _}
 parse_chunk_size_slice = record {
   loop-i = λ now.
-    (now.i ≤ length now.buf.now)
-    × (now.acc ≤ now.max_chunk_size);
+    (0 < length now.buf.now)
+    × (now.i ≤ length now.buf.now)
+    × (now.acc ≤ now.max_chunk_size)
+    × (parse_chunk_hex_go (drop now.i now.buf.now) now.acc now.max_chunk_size
+        ≡ parse_chunk_hex_spec now.buf.now now.max_chunk_size);
   loop-i-measure = λ now. length now.buf - now.i;
 }

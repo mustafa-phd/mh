@@ -1,0 +1,53 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc
+from Rattle.body_codecs_lz77_contracts.crate.needs use
+    find_multipart_dash_dash-returns-clause-exact-goal,
+    find_multipart_dash_dash-returns-clause-stop_or_end-goal
+from Rattle.body_codecs_lz77_contracts.specs use find_dash_dash_go
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, has_some
+from RattleGenerated.Prelude use List, Some, drop, length, ℕ, ◌+◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use elements, get_elem?, lengths
+
+pub find_dash_dash_step_hit :
+    (xs : List ℕ) (i : ℕ)
+    → i + 1 < length xs
+    → get_elem? xs i ≡ Some 45
+    → get_elem? xs (i + 1) ≡ Some 45
+    → find_dash_dash_go i (drop i xs) ≡ i
+find_dash_dash_step_hit xs i hlt h0 h1 =
+  grind (drop_next xs i 45 h0, drop_next xs (suc i) 45 h1)
+
+pub find_dash_dash_step_miss :
+    (xs : List ℕ) (i a b : ℕ)
+    → i + 1 < length xs
+    → get_elem? xs i ≡ Some a
+    → get_elem? xs (i + 1) ≡ Some b
+    → ((a ≢ 45) ⊎ (b ≢ 45))
+    → find_dash_dash_go i (drop i xs) ≡ find_dash_dash_go (suc i) (drop (suc i) xs)
+find_dash_dash_step_miss xs i a b hlt h0 h1 hmiss =
+  grind (drop_next xs i a h0, drop_next xs (suc i) b h1, hmiss)
+
+pub find_dash_dash_done :
+    (xs : List ℕ) (i : ℕ)
+    → i ≤ length xs
+    → length xs ≤ i + 1
+    → find_dash_dash_go i (drop i xs) ≡ length xs
+find_dash_dash_done xs i hle hge = grind (lengths, hle, hge)
+
+pub ruleset default_tactic = (
+    auto, with_elements, with_lists, elements, lengths, at_bound, drop_next, has_some,
+    find_dash_dash_step_hit, find_dash_dash_step_miss, find_dash_dash_done
+)
+
+pub find_multipart_dash_dash-returns-clause-stop_or_end {𝓁} :
+    find_multipart_dash_dash-returns-clause-stop_or_end-goal {𝓁}
+find_multipart_dash_dash-returns-clause-stop_or_end known =
+  grind (elements, lengths, known.loop-i.invariant)
+
+pub find_multipart_dash_dash-returns-clause-exact {𝓁} :
+    find_multipart_dash_dash-returns-clause-exact-goal {𝓁}
+find_multipart_dash_dash-returns-clause-exact known =
+  grind (default_tactic, known.loop-i.invariant)

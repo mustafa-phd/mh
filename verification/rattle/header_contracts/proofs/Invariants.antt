@@ -2,7 +2,8 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.header_contracts.crate.given use scan_path_end_scalar-given
-from RattleGenerated.Prelude use Some, length, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from Rattle.header_contracts.specs use scan_path_end_go, scan_path_end_spec
+from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
 from native.List use get_elem?
 
 abbrev pub scan_path_end_scalar {𝓁} : scan_path_end_scalar-given {𝓁, _}
@@ -10,6 +11,7 @@ scan_path_end_scalar = record {
   loop-i = λ now.
     (now.start ≤ now.i)
     × (now.i ≤ length now.buf.now)
+    × (scan_path_end_go now.i (drop now.i now.buf.now) ≡ scan_path_end_spec now.buf.now now.start)
     × ((j : ℕ) → now.start ≤ j → j < now.i →
         (b : ℕ) → get_elem? now.buf.now j ≡ Some b → (33 ≤ b) × (b < 127));
   loop-i-measure = λ now. length now.buf - now.i;

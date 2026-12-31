@@ -1,0 +1,17 @@
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, drop, eqb, false, true, ℕ, ◌∷◌
+
+abbrev pub find_dash_dash_go : ℕ → List ℕ → ℕ
+find_dash_dash_go idx [] = idx
+find_dash_dash_go idx [ _ ] = suc idx
+find_dash_dash_go idx (a ∷ b ∷ rest) =
+  cond (eqb a 45 && eqb b 45) idx (find_dash_dash_go (suc idx) (b ∷ rest))
+  where
+    infixl 35 ◌&&◌
+    ◌&&◌ : Bool → Bool → Bool
+    true && y = y
+    false && _ = false
+
+abbrev pub find_dash_dash_spec : List ℕ → ℕ → ℕ
+find_dash_dash_spec xs start = find_dash_dash_go start (drop start xs)

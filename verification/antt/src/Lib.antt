@@ -3,12 +3,15 @@
 -- parity requires Stage 2 verified .rt compilation under verification/rattle/.
 
 pub mod AntiSmuggling
+pub mod BodyCodecsLz77
 pub mod BodyDecompression
 pub mod ChunkedBody
 pub mod CookieBinaryHttpArena
 pub mod DigestTimeoutStreaming
+pub mod H3TransportQuic
 pub mod HeaderCompression
 pub mod HeaderScalar
+pub mod HeaderSecureAuthSig
 pub mod HeaderSimd
 pub mod Http1Framing
 pub mod Http2H3Wave92StateMachines

@@ -163,6 +163,7 @@ pub fn advance_range_cursor(pos: usize, step: usize, len: usize) -> Option<usize
 /// without overflow, matching `marbhttp-header-secure/src/uri.rs::parse_port_u16`.
 #[total]
 pub fn parse_port_slice(buf: &[u8]) -> Option<u16>
+    ensures exact { result ≡ specs.parse_port_spec buf.now }
     ensures empty_rejected { length buf.now ≡ 0 → result ≡ None }
     ensures long_rejected { length buf.now > 5 → result ≡ None }
     ensures bounded { (p : ℕ) → result ≡ Some p → p ≤ 65535 }

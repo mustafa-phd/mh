@@ -1,8 +1,47 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+from Prim.Native.Nat use suc
+from Rattle.chunked_body_contracts.crate.needs use
+    parse_chunk_size_slice-returns-clause-exact-goal
+from Rattle.chunked_body_contracts.specs use hex_nibble_spec, parse_chunk_hex_go
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
-from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some
-from native.List use elements, lengths
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, has_some
+from RattleGenerated.Prelude use List, None, Some, drop, length, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌
+from native.List use elements, get_elem?, lengths
 
-pub ruleset default_tactic = (auto, with_elements, with_lists, elements, lengths, at_bound, has_some)
+pub parse_chunk_hex_step_ok :
+    (xs : List ℕ) (i b acc cap : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some b
+    → hex_nibble_spec b < 16
+    → acc < 1152921504606846976
+    → acc * 16 + hex_nibble_spec b ≤ cap
+    → parse_chunk_hex_go (drop i xs) acc cap
+        ≡ parse_chunk_hex_go (drop (suc i) xs) (acc * 16 + hex_nibble_spec b) cap
+parse_chunk_hex_step_ok xs i b acc cap hlt hget hnib hacc hcap =
+  grind (drop_next xs i b hget, hnib, hacc, hcap)
+
+pub parse_chunk_hex_step_bad :
+    (xs : List ℕ) (i b acc cap : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some b
+    → 16 ≤ hex_nibble_spec b
+    → parse_chunk_hex_go (drop i xs) acc cap ≡ None
+parse_chunk_hex_step_bad xs i b acc cap hlt hget hbad =
+  grind (drop_next xs i b hget, hbad)
+
+pub parse_chunk_hex_done :
+    (xs : List ℕ) (i acc cap : ℕ)
+    → length xs ≤ i
+    → parse_chunk_hex_go (drop i xs) acc cap ≡ Some acc
+parse_chunk_hex_done xs i acc cap hge = grind (lengths, hge)
+
+pub ruleset default_tactic = (
+    auto, with_elements, with_lists, elements, lengths, at_bound, drop_next, has_some,
+    parse_chunk_hex_step_ok, parse_chunk_hex_step_bad, parse_chunk_hex_done
+)
+
+pub parse_chunk_size_slice-returns-clause-exact {𝓁} : parse_chunk_size_slice-returns-clause-exact-goal {𝓁}
+parse_chunk_size_slice-returns-clause-exact known =
+  grind (default_tactic, known.loop-i.invariant)

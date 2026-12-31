@@ -1,0 +1,75 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, has_some
+from Rattle.header_secure_auth_sig_contracts.crate.needs use
+    validate_http_sig_covered_ids-returns-clause-distinct-goal,
+    validate_http_sig_covered_ids-returns-clause-exact-goal,
+    validate_percent_encoding_slice-returns-clause-exact-goal
+from Rattle.header_secure_auth_sig_contracts.specs use
+    all_distinct_spec,
+    elem_not_in,
+    is_hex_byte,
+    valid_percent_encoding_spec
+from RattleGenerated.Prelude use List, Some, drop, false, length, true, ℕ, ◌+◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
+from native.List use elements, get_elem?, lengths
+
+pub percent_step_plain :
+    (xs : List ℕ) (i b : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some b
+    → b ≢ 37
+    → valid_percent_encoding_spec (drop i xs) ≡ valid_percent_encoding_spec (drop (suc i) xs)
+percent_step_plain xs i b hlt hget hne =
+  grind (drop_next xs i b hget, hne)
+
+pub percent_step_hex_ok :
+    (xs : List ℕ) (i h1 h2 : ℕ)
+    → i + 2 < length xs
+    → get_elem? xs i ≡ Some 37
+    → get_elem? xs (i + 1) ≡ Some h1
+    → get_elem? xs (i + 2) ≡ Some h2
+    → is_hex_byte h1 ≡ true
+    → is_hex_byte h2 ≡ true
+    → valid_percent_encoding_spec (drop i xs) ≡ valid_percent_encoding_spec (drop (i + 3) xs)
+percent_step_hex_ok xs i h1 h2 hlt h0 h1g h2g hh1 hh2 =
+  grind (drop_next xs i 37 h0, drop_next xs (suc i) h1 h1g, drop_next xs (suc (suc i)) h2 h2g, hh1, hh2)
+
+pub elem_not_in_step_ne :
+    (xs : List ℕ) (j cur v : ℕ)
+    → j < length xs
+    → get_elem? xs j ≡ Some v
+    → v ≢ cur
+    → elem_not_in cur (drop j xs) ≡ elem_not_in cur (drop (suc j) xs)
+elem_not_in_step_ne xs j cur v hlt hget hne =
+  grind (drop_next xs j v hget, hne)
+
+pub elem_not_in_step_eq :
+    (xs : List ℕ) (j cur : ℕ)
+    → j < length xs
+    → get_elem? xs j ≡ Some cur
+    → elem_not_in cur (drop j xs) ≡ false
+elem_not_in_step_eq xs j cur hlt hget =
+  grind (drop_next xs j cur hget)
+
+pub ruleset default_tactic = (
+    auto, with_elements, with_lists, elements, lengths, at_bound, drop_next, has_some,
+    percent_step_plain, percent_step_hex_ok, elem_not_in_step_ne, elem_not_in_step_eq
+)
+
+pub validate_percent_encoding_slice-returns-clause-exact {𝓁} :
+    validate_percent_encoding_slice-returns-clause-exact-goal {𝓁}
+validate_percent_encoding_slice-returns-clause-exact known =
+  grind (default_tactic, known.loop-i.invariant)
+
+pub validate_http_sig_covered_ids-returns-clause-distinct {𝓁} :
+    validate_http_sig_covered_ids-returns-clause-distinct-goal {𝓁}
+validate_http_sig_covered_ids-returns-clause-distinct known _ i j hlt hhi =
+  grind (elements, lengths, known.loop-i.invariant.4 i j hlt hlt hhi)
+
+pub validate_http_sig_covered_ids-returns-clause-exact {𝓁} :
+    validate_http_sig_covered_ids-returns-clause-exact-goal {𝓁}
+validate_http_sig_covered_ids-returns-clause-exact known =
+  grind (default_tactic, known.loop-i.invariant)

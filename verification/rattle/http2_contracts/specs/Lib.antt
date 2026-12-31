@@ -1,0 +1,9 @@
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], cond, leb, ltb, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌∷◌
+
+abbrev pub apply_window_updates_spec : ℕ → List ℕ → Option ℕ
+apply_window_updates_spec cur [] = Some cur
+apply_window_updates_spec cur (inc ∷ rest) =
+  cond (ltb 0 inc && leb inc (2147483647 - cur))
+    (apply_window_updates_spec (cur + inc) rest)
+    None

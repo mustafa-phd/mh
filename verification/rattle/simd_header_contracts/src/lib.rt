@@ -128,12 +128,45 @@ pub fn push_header_prefix(written: usize, max_headers: usize) -> Option<usize>
     }
 }
 
+/// Validates `marbhttp-header/src/simd.rs::scan_abs_http_avx2` trailing-dot short-circuit bounds:
+/// when `avail > 0`, `auth_start + avail <= len`, and the trailing-dot guard
+/// (`(dots & (1 << (avail - 1))) == 0`) holds before dereferencing `ptr.add(auth_start + last_ls)`,
+/// `last_ls < avail` guarantees `auth_start + last_ls < len` (strictly in-bounds).
+#[total]
+pub fn scan_abs_http_trailing_dot_bounds(
+    auth_start: usize,
+    avail: usize,
+    last_ls: usize,
+    len: usize,
+    has_trailing_dot: bool,
+) -> bool
+    requires { 1 ≤ avail }
+    requires { auth_start + avail ≤ len }
+    requires { has_trailing_dot ≡ false → last_ls < avail }
+    requires { has_trailing_dot ≡ true → last_ls ≡ avail }
+    ensures { has_trailing_dot ≡ true → result ≡ false }
+    ensures { has_trailing_dot ≡ false → result ≡ true }
+    ensures { result ≡ true → auth_start + last_ls < len }
+{
+    if has_trailing_dot {
+        false
+    } else {
+        auth_start + last_ls < len
+    }
+}
+
 /// Finds the first colon (`0x3a`) or line-ending (`0x0d` / `0x0a`) in a header slice
 /// starting at `start`, matching `marbhttp-header/src/simd.rs::find_colon_or_eol_swar_slice`.
 #[total]
 pub fn find_colon_or_eol(buf: &[u8], start: usize) -> usize
     requires { start ≤ length buf.now }
+    ensures exact { result ≡ specs.find_colon_or_eol_spec buf.now start }
     ensures bounds { (start ≤ result) × (result ≤ length buf.now) }
+    ensures stop_or_end {
+        (result ≡ length buf.now)
+        ⊎ ((item_at buf.now result ≡ Some 58)
+            ⊎ ((item_at buf.now result ≡ Some 13) ⊎ (item_at buf.now result ≡ Some 10)))
+    }
     ensures no_earlier_delim {
         (j : ℕ) → start ≤ j → j < result
         → (item_at buf.now j ≢ Some 58) × (item_at buf.now j ≢ Some 13) × (item_at buf.now j ≢ Some 10)

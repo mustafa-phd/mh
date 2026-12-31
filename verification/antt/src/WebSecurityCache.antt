@@ -130,11 +130,11 @@ pub data CspByteVerdict : Type 0 where
 -- Theorem 4 (`marbhttp-header-secure/src/csp.rs::is_csp_allowed_wire_byte`):
 -- CR (13), LF (10), and NUL (0) are all `< 32` and strictly distinct from HTAB (9).
 pub csp_crlf_and_nul_are_forbidden_ctls :
-    ((13 < 32) × (13 ≡ 9 → ⊥))
-    × ((10 < 32) × (10 ≡ 9 → ⊥))
-    × ((0 < 32) × (0 ≡ 9 → ⊥))
+    ((13 < 32) × (◌≡◌ {A = ℕ} 13 9 → ⊥))
+    × ((10 < 32) × (◌≡◌ {A = ℕ} 10 9 → ⊥))
+    × ((0 < 32) × (◌≡◌ {A = ℕ} 0 9 → ⊥))
 csp_crlf_and_nul_are_forbidden_ctls =
-  ((omega, λ _. absurd omega), (omega, λ _. absurd omega), (omega, λ _. absurd omega))
+  ((omega, λ h. absurd (omega h)), (omega, λ h. absurd (omega h)), (omega, λ h. absurd (omega h)))
 
 -- CSP3 §6.6.1.1: `'unsafe-inline'` is ignored when any nonce or hash source is present
 -- in the same directive, and `'none'` disables all execution.

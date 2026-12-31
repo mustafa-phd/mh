@@ -60,7 +60,7 @@ pub shift_span_preserves_len :
     (s : Span) (d : ℕ) → (shift_span s d).len ≡ s.len
 shift_span_preserves_len s d = refl
 
--- Theorem 3 (marbhttp-header/src/span.rs::Span::as_slice / simd.rs::span_str_unchecked):
+-- Theorem 3 (marbhttp-header-secure/src/types.rs::Span::as_slice / simd.rs::span_str_unchecked):
 -- An in-bounds span defines ordered slice endpoints `off <= off + len <= buf_len`.
 pub span_slice_endpoints :
     (s : Span) (buf_len : ℕ)
@@ -143,13 +143,13 @@ pub ascii_is_utf8_single_byte :
     (b : ℕ) → is_ascii_byte b → is_utf8_single_byte b
 ascii_is_utf8_single_byte b h = omega
 
--- Theorem 9 (marbhttp-header/src/lib.rs::Response fast-path reason phrase):
+-- Theorem 9 (marbhttp-header/src/span.rs::Response fast-path reason phrase):
 -- Every byte in `0x20..=0x7e` (`VCHAR` or `SP`) is strictly 7-bit ASCII, hence valid UTF-8.
 pub vchar_or_sp_is_ascii :
     (b : ℕ) → is_vchar_or_sp b → is_ascii_byte b
 vchar_or_sp_is_ascii b h = omega h.1
 
--- Theorem 10 (marbhttp-header/src/lib.rs::Request fast-path method & path):
+-- Theorem 10 (marbhttp-header/src/span.rs::Request fast-path method & path):
 -- Every byte in `0x21..=0x7e` (token/target printable range) is strictly 7-bit ASCII.
 pub tchar_range_is_ascii :
     (b : ℕ) → is_tchar_range b → is_ascii_byte b

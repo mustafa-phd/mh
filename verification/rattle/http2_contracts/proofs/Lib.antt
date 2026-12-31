@@ -1,8 +1,46 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+from Prim.Native.Nat use suc
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
-from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some
-from native.List use elements, lengths
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, has_some
+from Rattle.http2_contracts.crate.needs use apply_window_updates_batch-returns-clause-exact-goal
+from Rattle.http2_contracts.specs use apply_window_updates_spec
+from RattleGenerated.Prelude use List, None, Some, drop, length, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌>◌, ◌≡◌, ◌≤◌
+from native.List use elements, get_elem?, lengths
 
-pub ruleset default_tactic = (auto, with_elements, with_lists, elements, lengths, at_bound, has_some)
+pub window_updates_step_ok :
+    (xs : List ℕ) (i cur inc : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some inc
+    → 0 < inc
+    → inc ≤ 2147483647 - cur
+    → apply_window_updates_spec cur (drop i xs)
+        ≡ apply_window_updates_spec (cur + inc) (drop (suc i) xs)
+window_updates_step_ok xs i cur inc hlt hget hpos hle =
+  grind (drop_next xs i inc hget, hpos, hle)
+
+pub window_updates_step_bad :
+    (xs : List ℕ) (i cur inc : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some inc
+    → (inc ≡ 0 → apply_window_updates_spec cur (drop i xs) ≡ None)
+      × (inc > 2147483647 - cur → apply_window_updates_spec cur (drop i xs) ≡ None)
+window_updates_step_bad xs i cur inc hlt hget =
+  (λ hz. grind (drop_next xs i inc hget, hz), λ hgt. grind (drop_next xs i inc hget, hgt))
+
+pub window_updates_done :
+    (xs : List ℕ) (i cur : ℕ)
+    → length xs ≤ i
+    → apply_window_updates_spec cur (drop i xs) ≡ Some cur
+window_updates_done xs i cur hge = grind (lengths, hge)
+
+pub ruleset default_tactic = (
+    auto, with_elements, with_lists, elements, lengths, at_bound, drop_next, has_some,
+    window_updates_step_ok, window_updates_step_bad, window_updates_done
+)
+
+pub apply_window_updates_batch-returns-clause-exact {𝓁} :
+    apply_window_updates_batch-returns-clause-exact-goal {𝓁}
+apply_window_updates_batch-returns-clause-exact known =
+  grind (default_tactic, known.loop-i.invariant)

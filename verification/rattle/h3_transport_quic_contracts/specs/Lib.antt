@@ -1,0 +1,23 @@
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], cond, drop, leb, length, ltb, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌/◌, ◌∷◌
+
+abbrev pub quic_varint_len_from_byte : ℕ → ℕ
+quic_varint_len_from_byte b =
+  cond (ltb (b / 64) 1) 1
+    (cond (ltb (b / 64) 2) 2
+      (cond (ltb (b / 64) 3) 4 8))
+
+abbrev pub decode_varint_bytes_go : ℕ → List ℕ → ℕ → ℕ
+decode_varint_bytes_go _ [] acc = acc
+decode_varint_bytes_go rem (b ∷ rest) acc =
+  cond (ltb 0 rem) (decode_varint_bytes_go (rem - 1) rest (acc * 256 + b)) acc
+
+abbrev pub decode_quic_varint_spec : List ℕ → Option (ℕ × ℕ)
+decode_quic_varint_spec [] = None
+decode_quic_varint_spec (b0 ∷ rest) =
+  let need = quic_varint_len_from_byte b0 in
+  let first_val = b0 - (b0 / 64) * 64 in
+  cond (leb need (suc (length rest)))
+    (Some (decode_varint_bytes_go (need - 1) rest first_val, need))
+    None

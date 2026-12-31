@@ -1,0 +1,28 @@
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, eqb, false, leb, length, not, true, ℕ, ◌&&◌, ◌||◌, ◌∷◌
+
+abbrev pub is_hex_byte : ℕ → Bool
+is_hex_byte b =
+  (leb 48 b && leb b 57) || (leb 65 b && leb b 70) || (leb 97 b && leb b 102)
+
+abbrev pub valid_percent_encoding_spec : List ℕ → Bool
+valid_percent_encoding_spec [] = true
+valid_percent_encoding_spec (b ∷ rest) =
+  cond (eqb b 37)
+    (elim rest [
+      [] ↦ false
+    | _ ∷ [] ↦ false
+    | h1 ∷ h2 ∷ tail ↦ cond (is_hex_byte h1 && is_hex_byte h2) (valid_percent_encoding_spec tail) false
+    ])
+    (valid_percent_encoding_spec rest)
+
+abbrev pub elem_not_in : ℕ → List ℕ → Bool
+elem_not_in _ [] = true
+elem_not_in x (y ∷ rest) = cond (eqb x y) false (elem_not_in x rest)
+
+abbrev pub all_distinct_spec : List ℕ → Bool
+all_distinct_spec [] = true
+all_distinct_spec (x ∷ rest) = elem_not_in x rest && all_distinct_spec rest
+
+abbrev pub valid_http_sig_ids_spec : List ℕ → Bool
+valid_http_sig_ids_spec xs = leb (length xs) 64 && all_distinct_spec xs

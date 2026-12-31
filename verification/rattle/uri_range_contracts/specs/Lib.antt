@@ -1,0 +1,13 @@
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], cond, leb, length, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌∷◌
+
+abbrev pub parse_port_go : List ℕ → ℕ → Option ℕ
+parse_port_go [] acc = Some acc
+parse_port_go (b ∷ rest) acc =
+  cond (leb 48 b && leb b 57 && leb (acc * 10 + (b - 48)) 65535)
+    (parse_port_go rest (acc * 10 + (b - 48)))
+    None
+
+abbrev pub parse_port_spec : List ℕ → Option ℕ
+parse_port_spec xs =
+  cond (leb 1 (length xs) && leb (length xs) 5) (parse_port_go xs 0) None

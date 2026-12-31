@@ -1,0 +1,46 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.header_secure_auth_sig_contracts.crate.given use
+    validate_http_sig_covered_ids-given,
+    validate_percent_encoding_slice-given
+from Rattle.header_secure_auth_sig_contracts.specs use
+    all_distinct_spec,
+    elem_not_in,
+    valid_http_sig_ids_spec,
+    valid_percent_encoding_spec
+from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
+from native.List use get_elem?
+
+abbrev pub validate_percent_encoding_slice {𝓁} : validate_percent_encoding_slice-given {𝓁, _}
+validate_percent_encoding_slice = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.n)
+    × (valid_percent_encoding_spec (drop now.i now.buf.now)
+        ≡ valid_percent_encoding_spec now.buf.now);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub validate_http_sig_covered_ids {𝓁} : validate_http_sig_covered_ids-given {𝓁, _}
+validate_http_sig_covered_ids = record {
+  loop-i = λ now.
+    (now.n ≡ length now.ids.now)
+    × (now.n ≤ 64)
+    × (now.i ≤ now.n)
+    × (all_distinct_spec (drop now.i now.ids.now) ≡ valid_http_sig_ids_spec now.ids.now)
+    × ((a b : ℕ) → a < now.i → a < b → b < now.n →
+        get_elem? now.ids.now a ≢ get_elem? now.ids.now b);
+  loop-i-measure = λ now. length now.ids - now.i;
+  loop-j = λ now.
+    (now.n ≡ length now.ids.now)
+    × (now.n ≤ 64)
+    × (now.i < now.n)
+    × (now.i + 1 ≤ now.j)
+    × (now.j ≤ now.n)
+    × (get_elem? now.ids.now now.i ≡ Some now.cur)
+    × ((elem_not_in now.cur (drop now.j now.ids.now) && all_distinct_spec (drop (now.i + 1) now.ids.now))
+        ≡ valid_http_sig_ids_spec now.ids.now)
+    × ((k : ℕ) → now.i < k → k < now.j → get_elem? now.ids.now now.i ≢ get_elem? now.ids.now k);
+  loop-j-measure = λ now. length now.ids - now.j;
+}

@@ -279,7 +279,7 @@ pub rapid_reset_threshold_trips :
     → max_resets < suc resets
 rapid_reset_threshold_trips resets max_resets h = omega
 
--- Theorem 12 (marbhttp-h2/src/conn/mod.rs::BoundedIdSet::insert):
+-- Theorem 12 (marbhttp-header-secure/src/arena.rs::BoundedIdSet::insert):
 -- Inserting into a bounded grace-window set of capacity `cap > 0` (evicting one entry if full)
 -- always maintains `len <= cap`.
 pub bounded_id_set_preserves_cap :

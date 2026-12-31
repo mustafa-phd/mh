@@ -1,0 +1,14 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, ℕ, ◌+◌, ◌||◌, ◌∷◌
+
+abbrev pub is_crlf_or_nul : ℕ → Bool
+is_crlf_or_nul b = eqb b 0 || eqb b 10 || eqb b 13
+
+abbrev pub scan_crlf_nul_go : ℕ → List ℕ → Option ℕ
+scan_crlf_nul_go _ [] = None
+scan_crlf_nul_go idx (b ∷ rest) =
+  cond (is_crlf_or_nul b) (Some idx) (scan_crlf_nul_go (suc idx) rest)
+
+abbrev pub scan_crlf_nul_spec : List ℕ → Option ℕ
+scan_crlf_nul_spec xs = scan_crlf_nul_go 0 xs
