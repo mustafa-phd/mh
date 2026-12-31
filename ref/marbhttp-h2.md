@@ -21,17 +21,17 @@ marbhttp-h2/
 │   ├── lib.rs            (260 lines) # ErrorCode, ErrorScope, StreamErrorContext, huffman, validate, module tree
 │   ├── frame.rs          (730 lines) # RFC 9113 9-byte frame header/payload codec, SettingsIter, OriginIter, capsules
 │   ├── hpack/
-│   │   ├── mod.rs        (431 lines) # 61-entry RFC 7541 STATIC_TABLE, STATIC_NAME_HASH, prefixed int re-exports
-│   │   ├── table.rs      (464 lines) # DynamicTable, HeaderBlockScratch, Cookie recombination, HeaderMap bridge
-│   │   ├── decode.rs   (2,052 lines) # HpackDecoder, HpackStreamState, incremental CONTINUATION + block cache
-│   │   └── encode.rs   (2,756 lines) # HpackEncoder, outbound wire cache, deferred tx log, sensitive/volatile masks
+│   │   ├── mod.rs        (443 lines) # 61-entry RFC 7541 STATIC_TABLE, STATIC_NAME_HASH, prefixed int re-exports
+│   │   ├── table.rs      (490 lines) # DynamicTable, HeaderBlockScratch, zero-alloc Cookie crumbling/recombination
+│   │   ├── decode.rs   (2,055 lines) # HpackDecoder, HpackStreamState, incremental CONTINUATION + block cache
+│   │   └── encode.rs   (3,005 lines) # HpackEncoder, mru4 HPACK splice, outbound wire cache, deferred tx log
 │   ├── conn/
-│   │   ├── mod.rs      (1,602 lines) # H2Connection, H2Config, H2Role, StreamState, H2Event, FeedOutcome, ColdQueues
-│   │   ├── inbound.rs  (1,197 lines) # feed_preface, feed_frame, feed_frame_into, feed_capsule_data, CONTINUATION
-│   │   ├── outbound.rs (1,125 lines) # send_request/response/trailers/data/vectored/ping/goaway/rst/priority/capsule
-│   │   └── settings.rs   (454 lines) # RemoteSettingsState, local settings collection, SETTINGS ACK tracking
-│   ├── sched.rs        (1,201 lines) # PriorityScheduler (RFC 9218), StreamTable (inline+hash), StreamEntry
-│   ├── lifecycle.rs      (712 lines) # Graceful GOAWAY, BDP ping/window auto-tuning, timers, rapid-reset token bucket
+│   │   ├── mod.rs      (1,724 lines) # H2Connection, H2Config, H2Role, StreamState, H2Event, FeedOutcome, ColdQueues
+│   │   ├── inbound.rs  (1,211 lines) # feed_preface, feed_frame, feed_frame_into, feed_capsule_data, CONTINUATION
+│   │   ├── outbound.rs (1,063 lines) # send_request/response/trailers/data/vectored/ping/goaway/rst/priority/capsule
+│   │   └── settings.rs   (470 lines) # RemoteSettingsState, local settings collection, SETTINGS ACK tracking
+│   ├── sched.rs        (1,252 lines) # PriorityScheduler (RFC 9218), 4-slot inline StreamTable, StreamEntry
+│   ├── lifecycle.rs      (720 lines) # Graceful GOAWAY, BDP ping/window auto-tuning, timers, rapid-reset token bucket
 │   ├── outbound.rs       (200 lines) # OutboundPriority, H2OutboundValidator, HEADERS/CONTINUATION frame writer
 │   └── h2c.rs            (952 lines) # CleartextProtocol detection, HTTP2-Settings base64url, h2c upgrade parser
 └── tests/suite/
@@ -63,35 +63,35 @@ marbhttp-header-secure
 - **Constants**: `STREAM_ID_MASK` (`0x7FFF_FFFF`), `STREAM_FRAME_MASK`, `CONN_FRAME_MASK`.
 - **Functions**: `verify_preface`, `write_client_preface`, `parse_frame`, `encode_frame`, `encode_settings`, `decode_capsule` (via `define_capsule_reader!`). Enforces stream-0 vs non-zero-stream framing rules and `SETTINGS_MAX_FRAME_SIZE` bounds.
 
-### 3. `src/hpack/` (4 files, 5,703 lines) — RFC 7541 HPACK Codec
-- **`hpack/mod.rs` (431 lines)**: 61-entry `STATIC_TABLE` (`STATIC_RAW`), compile-time `STATIC_NAME_HASH` table, and `decode_int`/`encode_int`/`encode_int_into` delegating to `marbhttp_header_secure::codec::prefixed_int`.
-- **`hpack/table.rs` (464 lines)**:
+### 3. `src/hpack/` (4 files, 5,993 lines) — RFC 7541 HPACK Codec
+- **`hpack/mod.rs` (443 lines)**: 61-entry `STATIC_TABLE` (`STATIC_RAW`), compile-time `STATIC_NAME_HASH` table, and `decode_int`/`encode_int`/`encode_int_into` delegating to `marbhttp_header_secure::codec::prefixed_int`.
+- **`hpack/table.rs` (490 lines)**:
   - `DynamicTable` (`new`, `set_max_size`, `insert`, `get`) enforcing RFC 7541 §4.1 32-byte per-entry overhead and FIFO eviction.
-  - `HeaderBlockScratch`: Reusable arena-backed decode scratch buffer (`populate_header_map`, `to_header_map`, `recombine_cookies` per RFC 9113 §8.2.3, `is_never_indexed`, `validation_provenance`).
-- **`hpack/decode.rs` (2,052 lines)**:
+  - `HeaderBlockScratch`: Reusable arena-backed decode scratch buffer (`populate_header_map`, `to_header_map`, zero-alloc cookie crumbling & recombination per RFC 9113 §8.2.3 (PR `#783`), `is_never_indexed`, `validation_provenance`).
+- **`hpack/decode.rs` (2,055 lines)**:
   - `HpackDecoder` (`new`, `with_seed`, `set_protocol_max_table_size`, `decode_into`, `decode_for_conn`, `decode_stream_fragment`, `finish_stream`).
   - Enforces RFC 7541 §4.2 dynamic table size updates only at the start of a header block, rejects integer overflow, invalid indices, and oversized decoded header lists (`BLOCK_WIRE_MAX`, `BLOCK_DEC_MAX`).
-- **`hpack/encode.rs` (2,756 lines)**:
+- **`hpack/encode.rs` (3,005 lines)**:
   - `HpackEncoder` (`new`, `with_seed`, `set_use_huffman`, `set_max_table_size`, `encode_into`, `encode_into_sink`, `encode_header_with_mode*`, `encode_never_indexed*`, `encode_header_map*`).
-  - Automatically never-indexes sensitive headers (`SENSITIVE_STATIC_MASK`, e.g., `authorization`, `cookie`, `set-cookie`) and avoids polluting the dynamic table with high-entropy headers (`VOLATILE_STATIC_MASK`). Uses transactional `TxPendingLog` so failed sink writes never corrupt encoder dynamic table state.
+  - Implements `mru4` HPACK wire-cache splicing and trimmed cache footprint (PR `#783`), automatically never-indexes sensitive headers (`SENSITIVE_STATIC_MASK`, e.g., `authorization`, `cookie`, `set-cookie`), and avoids polluting the dynamic table with high-entropy headers (`VOLATILE_STATIC_MASK`). Uses transactional `TxPendingLog` so failed sink writes never corrupt encoder dynamic table state.
 
-### 4. `src/conn/` (4 files, 4,378 lines) — `H2Connection` State Machine
-- **`conn/mod.rs` (1,602 lines)**:
+### 4. `src/conn/` (4 files, 4,468 lines) — `H2Connection` State Machine
+- **`conn/mod.rs` (1,724 lines)**:
   - `H2Role` (`Server` / `Client`), `H2PaddingPolicy`, `H2Config` (`new`, `strict`), `StreamState` (`Idle`, `ReservedLocal`, `ReservedRemote`, `Open`, `HalfClosedLocal`, `HalfClosedRemote`, `Closed`), `H2Event<'a>`, `FeedOutcome<'a>`, `FeedError`, `H2ConnectionStats`, `ActiveStreams<'a>`, `RemoteExtensionSettings<'a>`.
   - `H2Connection`: Sans-IO connection state machine (`new`, `with_seed`, `new_client`, `with_role`, `effective_max_send_frame_size`, `ColdQueues`).
-- **`conn/inbound.rs` (1,197 lines)**:
+- **`conn/inbound.rs` (1,211 lines)**:
   - `feed_preface`, `feed_frame`, `feed_frame_with_consumed`, `feed_frame_into`, `feed_capsule_data`, `drain_pending_into`.
   - Enforces strict `CONTINUATION` interleaving ban (no other frame types or stream IDs while a header block is in flight), stream state transitions, `CONTENT-LENGTH` body-byte accounting, and `PRIORITY_UPDATE` length caps (`MAX_PRIORITY_FIELD_VALUE_LEN`).
-- **`conn/outbound.rs` (1,125 lines)**:
+- **`conn/outbound.rs` (1,063 lines)**:
   - `write_client_preface`, `send_request`, `send_request_head`, `send_extended_connect_head`, `send_push_promise`, `send_informational_response`, `send_response`, `send_response_head`, `send_trailers`, `send_trailers_map`, `send_data`, `send_data_partial`, `send_data_vectored`, `send_data_vectored_partial`, `send_ping`, `send_window_update`, `send_rst_stream`, `send_goaway`, `send_priority_update`, `send_push_priority_update`, `send_altsvc`, `send_origin`, `send_extension_frame`, `send_capsule`.
-- **`conn/settings.rs` (454 lines)**:
+- **`conn/settings.rs` (470 lines)**:
   - `RemoteSettingsState`, `send_settings`, `send_settings_ack`, `send_local_settings`, `send_local_settings_with_extensions`. Enforces `MAX_PENDING_LOCAL_SETTINGS` and `MAX_SETTINGS_ENTRIES_LIMIT` to bound unacked SETTINGS flood memory.
 
-### 5. `src/sched.rs` (1,201 lines) — `StreamTable` & RFC 9218 `PriorityScheduler`
-- **`StreamTable`** (`sched.rs:474`): Hybrid inline (`INLINE_SLOTS`) + keyed hash table storing compact `StreamEntry` records (flags `FLAG_HEADERS_RECV`, `FLAG_LOCAL_HDRS_SENT`, `FLAG_WRITABLE_LINKED`, `FLAG_DATA_READY`, `FLAG_EXT_CONNECT`, `FLAG_PUSHED`, send/recv windows, `BodyTracker`).
-- **`PriorityScheduler`** (`sched.rs:43`): O(1) RFC 9218 urgency (`0..=7`) + incremental round-robin scheduler (`push`, `remove`, `reprioritize`, `on_stream_blocked`, `on_window_update`, `next_stream`).
+### 5. `src/sched.rs` (1,252 lines) — `StreamTable` & RFC 9218 `PriorityScheduler`
+- **`StreamTable`**: Hybrid 4-slot inline (`INLINE_SLOTS = 4`, `FULL_INLINE_MASK`, PR `#783`) + overflow keyed hash table storing compact `StreamEntry` records (flags `FLAG_HEADERS_RECV`, `FLAG_LOCAL_HDRS_SENT`, `FLAG_WRITABLE_LINKED`, `FLAG_DATA_READY`, `FLAG_EXT_CONNECT`, `FLAG_PUSHED`, send/recv windows, `BodyTracker`) without heap allocation for low-concurrency connections.
+- **`PriorityScheduler`**: O(1) RFC 9218 urgency (`0..=7`) + incremental round-robin scheduler (`push`, `remove`, `reprioritize`, `on_stream_blocked`, `on_window_update`, `next_stream`).
 
-### 6. `src/lifecycle.rs` (712 lines) — Flow Control, Timers & DoS Mitigations
+### 6. `src/lifecycle.rs` (720 lines) — Flow Control, Timers & DoS Mitigations
 - **Rapid-Reset (CVE-2023-44487) & Flood Mitigations**:
   - Token-bucket RST rate limiter (`refill_rst_bucket`, `record_rst_event`, `RST_DECAY_CLEAN_STREAMS`).
   - Tiny-DATA-frame overhead budget (`DATA_FRAME_OVERHEAD_THRESHOLD`, `DEFAULT_MIN_DATA_FRAME_BUDGET`, `effective_data_frame_budget`, `replenish_data_frame_overhead`) mitigating empty/1-byte DATA frame floods.

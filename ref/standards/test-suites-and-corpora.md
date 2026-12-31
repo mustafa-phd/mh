@@ -6,9 +6,35 @@ Code-grounded catalog of ready-made official upstream HTTP test suites, referenc
 
 ---
 
-## 1. Already Integrated in `bench/` (Verified Inventory)
+## 1. Unified Official Test Suites & Oracles Status Matrix
 
-### 1.1 Built-in Conformance, Differential & Loopback Binaries (`bench/src/bin/`)
+Status legend: **`VERIFIED`** (automated and passing in local workspace/corpora), **`PARTIAL`** (corpus vectors or subset verified; live runner or full matrix pending), **`GAP`** (not yet wired).
+
+| Suite / Oracle | Status | Exact Crate / Module / Test Symbols | Exact Local Command |
+|---|---|---|---|
+| **`h2spec`** (`summerwind/h2spec`) | **`VERIFIED`** | `bench/src/bin/proto_harness.rs` (`--h2-tcp-server`), `bench/src/bin/rfc_conformance.rs` (`run_external_h2spec`), `bench/verify/run_security_verify.sh`, `marbhttp-h2` | `cargo run --release -p bench --bin rfc_conformance -- --require-h2spec` (or `bench/verify/run_security_verify.sh`) |
+| **`h3spec`** (`kazu-yamamoto/h3spec`) | **`PARTIAL`** | Static corpus wired in `bench/src/bin/rfc_conformance.rs` (`run_h3spec_corpus`), `marbhttp-h3/tests/conformance_and_parity.rs`; live UDP/QUIC runner pending | `bench/verify/fetch_official_corpora.sh --dir /tmp/mh_corpora && cargo run --release -p bench --bin rfc_conformance -- --corpora-dir /tmp/mh_corpora --strict` |
+| **`h3i`** (`cloudflare/quiche` `h3i` interactive H3 probe) | **`GAP`** | Not yet wired into `bench/verify/run_security_verify.sh` or `proto_harness` | N/A (planned against `marbhttp-h3 --features quinn` / `tokio-quiche` loopback endpoint) |
+| **`h1spec`** (RFC 9112 live TCP probe) | **`PARTIAL`** | Static RFC 9110/9111/9112 subset in `bench/src/bin/rfc_conformance.rs` (`run_rfc9110_9111_9112_h1spec`, `run_loopback_tcp_conformance`); live `h1spec` TCP runner pending | `cargo run --release -p bench --bin rfc_conformance` |
+| **`httpbin`** (`postmanlabs/httpbin` parity) | **`VERIFIED`** | `bench/src/bin/httpbin_mh.rs`, `bench/src/httpbin_mh/{mod.rs, handlers.rs, json.rs, assets.rs, mt19937.rs}`, `bench/tests/httpbin_mh_smoke.rs` (PR `#785`) | `cargo test --release -p bench --test httpbin_mh_smoke` (server: `BIND=127.0.0.1:8080 cargo run --release -p bench --bin httpbin_mh`) |
+| **`hpack-test-case`** (`http2jp/hpack-test-case`) | **`VERIFIED`** | `bench/src/bin/rfc_conformance.rs` (`run_hpack_test_case_corpus`), `marbhttp-h2/src/hpack/{decode.rs, encode.rs, table.rs}` | `cargo run --release -p bench --bin rfc_conformance -- --corpora-dir /tmp/mh_corpora --strict` |
+| **`structured-field-tests`** (`httpwg/structured-field-tests`) | **`VERIFIED`** | `bench/src/bin/rfc_conformance.rs` (`run_structured_fields_corpus`), `marbhttp-header-secure/src/priority.rs` (`sfv`, `ExtensiblePriority`) | `cargo run --release -p bench --bin rfc_conformance -- --corpora-dir /tmp/mh_corpora --strict` |
+| **`qifs`** (`qpackers/qifs`) | **`VERIFIED`** | `bench/src/bin/rfc_conformance.rs` (`run_qifs_corpus`), `marbhttp-h3/src/{qpack.rs, qpack_enc.rs}` | `cargo run --release -p bench --bin rfc_conformance -- --corpora-dir /tmp/mh_corpora --strict` |
+| **`wpt-url`** (WPT `urltestdata.json`) | **`VERIFIED`** | `bench/src/bin/rfc_conformance.rs` (`run_wpt_url_corpus`), `marbhttp-header-secure/src/uri.rs`, `marbhttp-header/src/lib.rs` (`uri`) | `cargo run --release -p bench --bin rfc_conformance -- --corpora-dir /tmp/mh_corpora --strict` |
+| **`llhttp`** (`nodejs/llhttp` fixtures) | **`VERIFIED`** | `bench/src/bin/rfc_conformance.rs` (`run_llhttp_corpus`), `marbhttp-header`, `marbhttp-header-secure`, `marbhttp-body-secure` | `cargo run --release -p bench --bin rfc_conformance -- --corpora-dir /tmp/mh_corpora --strict` |
+| **`http-garden`** (`narfindustries/http-garden`) | **`VERIFIED`** | `bench/src/bin/rfc_conformance.rs` (`run_http_garden_corpus`), `bench/src/bin/sec_diff.rs` | `cargo run --release -p bench --bin rfc_conformance -- --corpora-dir /tmp/mh_corpora --strict` |
+| **`wpt-eventsource`** (WPT `eventsource/resources/`) | **`VERIFIED`** | `bench/src/bin/rfc_conformance.rs` (`run_wpt_eventsource_corpus`), `marbhttp-body/src/sse.rs`, `marbhttp-body-secure/src/sse.rs` | `cargo run --release -p bench --bin rfc_conformance -- --corpora-dir /tmp/mh_corpora --strict` |
+| **`rfc9421` / `rfc9530`** (HTTP Signatures & Digest Fields) | **`VERIFIED`** | `marbhttp-header-secure/src/{http_sig.rs, digest.rs}`, `marbhttp-body/src/digest.rs`, `marbhttp-body-secure/src/digest.rs`, `marbhttp-header-secure/tests/hardening_perf_rfcs.rs`, `marbhttp-body/tests/digest.rs`, `marbhttp-body-secure/tests/digest_verify.rs` | `cargo test --release -p marbhttp-header-secure --test hardening_perf_rfcs && cargo test --release -p marbhttp-body --test digest && cargo test --release -p marbhttp-body-secure --test digest_verify` |
+| **HTTP Cache Tests** (RFC 9111 / RFC 9213) | **`VERIFIED`** | `marbhttp-header/src/cache.rs`, `marbhttp-header/tests/{cache_policy.rs, cache_policy_alloc.rs}`, `marbhttp-header-secure/src/cdn_cache.rs` | `cargo test --release -p marbhttp-header --test cache_policy --test cache_policy_alloc` |
+| **Miri Strict Provenance** (`-Zmiri-strict-provenance`) | **`VERIFIED`** | `scripts/miri_verify.sh`, `marbhttp-header` (`unsafe` scalar/SWAR paths) + all 5 `#![forbid(unsafe_code)]` crates | `bash scripts/miri_verify.sh --check-targets` (and `--quick` / `--full` with nightly Miri) |
+| **Kani Bounded Model Checking** | **`VERIFIED`** | `bench/src/kani_proofs.rs` (`55` audited harnesses, also replayed in standard Rust via `fuzz_all`) | `cargo kani -p bench` (or standard Rust replay: `cargo run --release -p bench --bin fuzz_all -- --iters 500`) |
+| **Rattle / AnTT Formal Verification** | **`VERIFIED`** (Stage 1 + Differential) / **`PARTIAL`** (Stage 2 Bazel host-gated) | `verification/antt/src/` (`21` `.antt` modules), `verification/rattle/` (`18` crates, `210` `.rt` kernels), `bench/build.rs`, `bench/tests/rattle_differential.rs` | `bash scripts/verify_guardrails.sh` / `antt check --no-cache verification/antt/src` / `cargo test --release -p bench --test rattle_differential` |
+
+---
+
+## 2. Already Integrated in `bench/` (Verified Inventory)
+
+### 2.1 Built-in Conformance, Differential & Loopback Binaries (`bench/src/bin/`)
 
 | Binary / Script | Exact File Path | Scope & Verified Coverage |
 |---|---|---|
@@ -19,7 +45,7 @@ Code-grounded catalog of ready-made official upstream HTTP test suites, referenc
 | `proto_harness` | `bench/src/bin/proto_harness.rs` (`157` lines) | Exposes `--self-test`, `--stdin`, `--tcp-server` (H1), `--h2-tcp-server` (h2c, targeted by `h2spec`), `--emit-qlog` (qlog/qvis JSON-seq), and `--dump-grammar-seeds`. |
 | `run_security_verify.sh` | `bench/verify/run_security_verify.sh` (`602` lines) | Orchestrates all built-in gates, optional `--fetch-corpora`, `h2spec` live execution against `proto_harness --h2-tcp-server`, `libFuzzer` + ASan (`marbhttp-header/fuzz/fuzz_targets/fuzz_all.rs`), Valgrind, Miri (`scripts/miri_verify.sh --full`), Kani (`cargo kani -p bench`), CBMC (`bench/verify/c_abi_oracle.c`), and Stage 1 AnTT (`verify_guardrails.sh --verify-antt`). |
 
-### 1.2 Eight Pinned Official Upstream Corpora (Already Wired)
+### 2.2 Eight Pinned Official Upstream Corpora (Already Wired)
 
 Fetched and cryptographically verified (pinned commit SHA or SHA-256) by `bench/verify/fetch_official_corpora.sh` and executed by `bench/src/bin/rfc_conformance.rs --corpora-dir <dir> --strict`:
 
@@ -34,34 +60,34 @@ Fetched and cryptographically verified (pinned commit SHA or SHA-256) by `bench/
 | 7 | **WPT `eventsource/resources/`** (WHATWG Server-Sent Events fixtures) | `078ddfbdf50e1444e3de9f3f47de93bee84e28c0` (sparse checkout) | `run_wpt_eventsource_corpus` (L471) | `marbhttp-body` (`sse`), `marbhttp-body-secure` (`sse`) |
 | 8 | **`kazu-yamamoto/h3spec`** (RFC 9114 / RFC 9204 HTTP/3 conformance vectors) | `45444f7cb9b4bbe7a9a7295144352ab16c3064ed` | `run_h3spec_corpus` (L484) | `marbhttp-h3` (`H3Connection`, `QpackDecoder`) |
 
-### 1.3 Live External Conformance Tool Already Wired
+### 2.3 Live External Conformance Tool Already Wired
 
 | Tool | Upstream Repository | Current Wiring in `mustafa-phd/mh` |
 |---|---|---|
 | **`summerwind/h2spec`** | `https://github.com/summerwind/h2spec` | **Wired for live TCP execution** in both `bench/src/bin/rfc_conformance.rs` (`run_external_h2spec`, L528) and `bench/verify/run_security_verify.sh` (L420–449): spawns `proto_harness --h2-tcp-server 127.0.0.1:<port>` and runs `h2spec -h 127.0.0.1 -p <port> -o 2`. Fails hard when `--require-h2spec` or `--strict` is passed and `h2spec` is missing. |
 
-### 1.4 External Competitor & Interop Reference Sources Already Tracked (`bench/competitors_ext/`)
+### 2.4 External Competitor & Interop Reference Sources Already Tracked (`bench/competitors_ext/`)
 
 `bench/competitors_ext/` already contains harness subdirectories and pinned build/test scripts for **`ls-qpack`**, **`ls-hpack`**, **`h2o`**, **`h2o-h3`**, **`nghttp2`**, **`nghttp3`**, **`ngtcp2`**, **`quiche`**, **`quinn`**, **`llhttp`**, **`picohttpparser`**, **`lsquic`**, **`msquic`**, **`quicly`**, **`s2n-quic`**, **`hyperium-h2`**, **`hyperium-h3`**, **`ntex-h2`**, **`h3`**, **`uWebSockets`**, **`xitca-web`**, **`faf`**, and **`hparse`** — currently used for throughput/latency benchmarking (`run_all.sh`, `run_h2_h3.sh`, `merge_report.py`), NOT yet wired as wire-level differential interop oracles.
 
 ---
 
-## 2. Official Upstream Suites NOT Yet Wired (Catalog & Gap Analysis)
+## 3. Official Upstream Suites NOT Yet Wired (Catalog & Gap Analysis)
 
 | Suite / Corpus | Upstream Source | Current Status in `mh` | What It Adds Over Current Coverage |
 |---|---|---|---|
-| **`postmanlabs/httpbin`** (`bench/src/bin/httpbin_mh.rs` parity) | `https://github.com/postmanlabs/httpbin` | **Not Yet Wired** (`bench/src/bin/httpbin_mh.rs` does not exist in `bench/src/bin/`) | End-to-end HTTP/1.1 + HTTP/2 + HTTP/3 semantic parity server covering `/get`, `/post`, `/headers`, `/status/:code`, `/redirect/:n`, `/cookies/*`, `/basic-auth/*`, `/bearer`, `/cache`, `/etag/*`, `/gzip`, `/brotli`, `/deflate`, `/range/:n`, `/stream/:n`, `/drip`, `/bytes/:n`, `/response-headers` — lets `curl`, `pytest` (`test_httpbin.py`), and browser clients exercise all 6 `marbhttp-*` crates end-to-end. |
-| **WPT `fetch/` & `cors/`** | `https://github.com/web-platform-tests/wpt` (`fetch/`, `cors/`) | **Not Yet Wired** (not in `fetch_official_corpora.sh`) | Official browser-interop CORS preflight, `Access-Control-*`, `Vary: Origin`, credentialed-origin rejection, and Fetch header validation vectors for `marbhttp-header-secure/src/{cors.rs, origin.rs}`. |
-| **WPT `cookies/`** | `https://github.com/web-platform-tests/wpt` (`cookies/`) | **Not Yet Wired** (not in `fetch_official_corpora.sh`) | Official RFC 6265 / 6265bis `Set-Cookie`, `SameSite`, `__Host-`/`__Secure-` prefix, `Partitioned` (CHIPS), and `CookieJar` domain/path/expiry test vectors for `marbhttp-header-secure/src/cookie.rs`. |
-| **`h1spec` (live TCP runner)** | `h1spec` / RFC 9112 live server probes | **Inventory-only** in `run_security_verify.sh` (L452; static subset in `rfc_conformance::run_rfc9110_9111_9112_h1spec`) | Live wire-level TCP conformance probe against `proto_harness --tcp-server` exercising fragmented writes, pipelining, keep-alive closure, and `100-continue`. |
-| **`kazu-yamamoto/h3spec` (live UDP/QUIC runner)** | `https://github.com/kazu-yamamoto/h3spec` | **Corpus vectors wired** in `rfc_conformance`, but **live QUIC/UDP execution** is inventory-only (`run_security_verify.sh` L454) | Live over-the-wire QUIC + HTTP/3 conformance test against `marbhttp-h3` (`quinn` / `tokio-quiche` adapter) catching real transport-stream interactions. |
-| **`quic-interop/quic-interop-runner`** | `https://github.com/quic-interop/quic-interop-runner` | **Inventory-only** (`run_security_verify.sh` L411) | Standard IETF QUIC/HTTP3 interoperability matrix (handshake, 0-RTT, retry, key update, HTTP/3 transfer, connection migration, ECN) against reference peers (`quiche`, `ngtcp2`/`nghttp3`, `h2o`, `quinn`, `lsquic`). |
-| **`ls-qpack` differential QIFS interop** | `https://github.com/litespeedtech/ls-qpack` | **Cached in `bench/competitors_ext/ls-qpack`** for benchmarks; **not executed as differential conformance oracle** (`run_security_verify.sh` L458–463) | Cross-encoder/cross-decoder QPACK dynamic-table wire interop (`marbhttp-h3` encoder → `ls-qpack` decoder and vice versa) across QIFS stories. |
-| **`h2o` / `nghttp2` / `nghttp3` / `quiche` interop vectors** | `bench/competitors_ext/{h2o, nghttp2, nghttp3, quiche}` | **Benchmarked only**; **not wired for differential conformance** | Direct wire-format cross-checking for HPACK/QPACK dynamic tables, H2 `PRIORITY_UPDATE` / Extended CONNECT / Capsules, and H3 frames against production C/Rust implementations. |
+| **WPT `fetch/` & `cors/`** | `https://github.com/web-platform-tests/wpt` (`fetch/`, `cors/`) | **`GAP`** (not in `fetch_official_corpora.sh`) | Official browser-interop CORS preflight, `Access-Control-*`, `Vary: Origin`, credentialed-origin rejection, and Fetch header validation vectors for `marbhttp-header-secure/src/{cors.rs, origin.rs}`. |
+| **WPT `cookies/`** | `https://github.com/web-platform-tests/wpt` (`cookies/`) | **`GAP`** (not in `fetch_official_corpora.sh`) | Official RFC 6265 / 6265bis `Set-Cookie`, `SameSite`, `__Host-`/`__Secure-` prefix, `Partitioned` (CHIPS), and `CookieJar` domain/path/expiry test vectors for `marbhttp-header-secure/src/cookie.rs`. |
+| **`h1spec` (live TCP runner)** | `h1spec` / RFC 9112 live server probes | **`PARTIAL`** (static subset in `rfc_conformance::run_rfc9110_9111_9112_h1spec`; live runner inventory-only) | Live wire-level TCP conformance probe against `proto_harness --tcp-server` exercising fragmented writes, pipelining, keep-alive closure, and `100-continue`. |
+| **`kazu-yamamoto/h3spec` (live UDP/QUIC runner)** | `https://github.com/kazu-yamamoto/h3spec` | **`PARTIAL`** (corpus vectors wired in `rfc_conformance`; live QUIC/UDP execution pending) | Live over-the-wire QUIC + HTTP/3 conformance test against `marbhttp-h3` (`quinn` / `tokio-quiche` adapter) catching real transport-stream interactions. |
+| **`h3i`** (`cloudflare/quiche`) | `https://github.com/cloudflare/quiche/tree/master/h3i` | **`GAP`** | Interactive HTTP/3 frame-injection & negative-conformance client for adversarial stream/QPACK/control-frame testing against live `marbhttp-h3` endpoints. |
+| **`quic-interop/quic-interop-runner`** | `https://github.com/quic-interop/quic-interop-runner` | **`GAP`** (inventory-only in `run_security_verify.sh`) | Standard IETF QUIC/HTTP3 interoperability matrix (handshake, 0-RTT, retry, key update, HTTP/3 transfer, connection migration, ECN) against reference peers (`quiche`, `ngtcp2`/`nghttp3`, `h2o`, `quinn`, `lsquic`). |
+| **`ls-qpack` differential QIFS interop** | `https://github.com/litespeedtech/ls-qpack` | **`GAP`** (cached in `bench/competitors_ext/ls-qpack` for benchmarks only) | Cross-encoder/cross-decoder QPACK dynamic-table wire interop (`marbhttp-h3` encoder -> `ls-qpack` decoder and vice versa) across QIFS stories. |
+| **`h2o` / `nghttp2` / `nghttp3` / `quiche` interop vectors** | `bench/competitors_ext/{h2o, nghttp2, nghttp3, quiche}` | **`GAP`** (benchmarked only; not wired for differential conformance) | Direct wire-format cross-checking for HPACK/QPACK dynamic tables, H2 `PRIORITY_UPDATE` / Extended CONNECT / Capsules, and H3 frames against production C/Rust implementations. |
 
 ---
 
-## 3. Prioritized, Actionable Adoption Checklist
+## 4. Prioritized, Actionable Adoption Checklist
 
 Ordered by **highest defect-detection ROI per engineering effort**, preserving the zero-dirty-tree rule (`fetch_official_corpora.sh` cache + `bench/` harnesses only):
 
@@ -71,9 +97,9 @@ Ordered by **highest defect-detection ROI per engineering effort**, preserving t
 - [ ] **P1.3 — `rfc_conformance` `http-garden` / `llhttp` expansion**: Verify all newly added RFC 9112/9110 framing vectors in pinned `narfindustries/http-garden` and `nodejs/llhttp` fixtures run in `--strict` mode with zero silent skips.
 
 ### Priority 2 — End-to-End Parity Server & Live Protocol Spec Runners
-- [ ] **P2.1 — `bench/src/bin/httpbin_mh.rs` (`postmanlabs/httpbin` parity)**: Implement a lightweight local `httpbin`-compatible test server binary in `bench/src/bin/httpbin_mh.rs` powered by `marbhttp-header`, `marbhttp-header-secure`, `marbhttp-body-secure`, `marbhttp-h2`, and (optionally) `marbhttp-h3` (`quinn`), and validate it against upstream `postmanlabs/httpbin` endpoint expectations (`/get`, `/post`, `/headers`, `/status/:code`, `/cookies`, `/redirect/:n`, `/gzip`, `/brotli`, `/deflate`, `/range/:n`, `/etag/:etag`, `/cache`, `/basic-auth`, `/stream/:n`).
-- [ ] **P2.2 — Live `h1spec` execution in `run_security_verify.sh`**: Wire `proto_harness --tcp-server` against `h1spec` (matching the existing `h2spec` pattern in `run_security_verify.sh` L420–449) with a `--require-h1spec` / `--strict` gate.
-- [ ] **P2.3 — Live `h3spec` UDP/QUIC execution**: Add a `--h3-udp-server` mode to `proto_harness` (gated on `marbhttp-h3/quinn`) and wire `kazu-yamamoto/h3spec` live execution in `run_security_verify.sh`.
+- [x] **P2.1 — `bench/src/bin/httpbin_mh.rs` (`postmanlabs/httpbin` parity)**: Implemented full-parity `marbhttp`-backed `httpbin` HTTP/1.1 server in `bench/src/bin/httpbin_mh.rs` + `bench/src/httpbin_mh/` (PR `#785`), verified by `bench/tests/httpbin_mh_smoke.rs`.
+- [ ] **P2.2 — Live `h1spec` execution in `run_security_verify.sh`**: Wire `proto_harness --tcp-server` against `h1spec` (matching the existing `h2spec` pattern in `run_security_verify.sh`) with a `--require-h1spec` / `--strict` gate.
+- [ ] **P2.3 — Live `h3spec` & `h3i` UDP/QUIC execution**: Add a `--h3-udp-server` mode to `proto_harness` (gated on `marbhttp-h3/quinn`) and wire `kazu-yamamoto/h3spec` & `h3i` live execution in `run_security_verify.sh`.
 
 ### Priority 3 — Cross-Implementation Wire Interop (`ls-qpack`, `nghttp2`, `nghttp3`, `quiche`, `h2o`, `quic-interop-runner`)
 - [ ] **P3.1 — `ls-qpack` QIFS differential test**: Reuse the already-pinned `bench/competitors_ext/ls-qpack` build to cross-check `marbhttp-h3::QpackEncoder` output with `ls-qpack` decoder (and `ls-qpack` encoder with `marbhttp-h3::QpackDecoder`) across `qpackers/qifs`.
@@ -82,7 +108,7 @@ Ordered by **highest defect-detection ROI per engineering effort**, preserving t
 
 ---
 
-## 4. Quick-Reference Commands (Already Working Today)
+## 5. Quick-Reference Commands (Already Working Today)
 
 ```bash
 # 1. Fetch & cryptographically verify all 8 pinned official upstream corpora

@@ -1,6 +1,6 @@
 # `marbhttp-header-secure` (Core 14 Modules) — Technical Reference
 
-`marbhttp-header-secure` is the zero-dependency, `#![forbid(unsafe_code)]`, `#![no_std]`-capable security and protocol foundation shared by all other crates in `mustafa-phd/mh`. This document covers its **14 core modules** (strict RFC 9110/9112 head validation, anti-smuggling, O(1) header dispatch, `HeaderMap`/arena, `RequestHead`/`ResponseHead`, `ByteSink`, `TypedHeader`, `uri`, `http1_encode`, `trailer_allowlist`, and `range`). For the remaining 24 security, extension, and codec modules, see [`ref/marbhttp-header-secure-ext.md`](./marbhttp-header-secure-ext.md).
+`marbhttp-header-secure` is the zero-dependency, `#![forbid(unsafe_code)]`, `#![no_std]`-capable security and protocol foundation shared by all other crates in `mustafa-phd/mh`. See [`ref/marbhttp-header-secure.md`](./marbhttp-header-secure.md) for the crate-wide overview and Wave 99-3 consolidations. This document covers its **14 core modules** (strict RFC 9110/9112 head validation, anti-smuggling, O(1) header dispatch, `HeaderMap`/arena, `RequestHead`/`ResponseHead`, `ByteSink`/`StackSpillBuf`/`OffsetVecSink`, `TypedHeader`, `uri`, `http1_encode`, `trailer_allowlist`, and `range`). For the remaining 24 security, extension, and codec modules, see [`ref/marbhttp-header-secure-ext.md`](./marbhttp-header-secure-ext.md).
 
 - **Crate root**: `marbhttp-header-secure/src/lib.rs`
 - **Safety & Attributes**: `#![cfg_attr(not(feature = "std"), no_std)]`, `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`
@@ -15,18 +15,18 @@
 
 | # | File | Lines | Feature Gate | Responsibility |
 |---|---|---|---|---|
-| 1 | `src/lib.rs` | 1,970 | core | Root re-exports, `_swar` bit-parallel helpers, `CHAR_FLAGS` / `TE_TOKEN_CHARS` LUTs, shared macros (`ensure!`, `bail_if!`, `define_capsule_reader!`), `parse_content_length`, `host_valid`, `te_chunked`, `trim_ows`, `value_control_free` |
+| 1 | `src/lib.rs` | 2,012 | core | Root re-exports, `_swar` bit-parallel helpers, `CHAR_FLAGS` / `TE_TOKEN_CHARS` LUTs, shared macros (`ensure!`, `bail_if!`, `define_capsule_reader!`), `parse_content_length`, `host_valid`, `te_chunked`, `trim_ows`, `value_control_free` |
 | 2 | `src/types.rs` | 304 | core | `Span`, `Header`, `HeadMeta`, `SecureConfig`, `SecureError`, `SecureMetadata`, `SecureOutcome`, `SecureResponseOutcome`, `ResponseFraming`, `ConnectionSignals`, `ParseError` |
 | 3 | `src/validate.rs` | 1,471 | core | `FramingState`, `FusedScan`, `validate_request_headers_strict`, `validate_response_headers`, `validate_preparsed_*`, `validate_method`, `is_forbidden_trailer_*`, `matches_obfuscated_header` |
-| 4 | `src/known_header.rs` | 416 | core | 70-variant `KnownHeader`, compile-time PHF `classify_known_header`, stack-allocated `HeaderIndex`, hop-by-hop & protected forwarding classification |
-| 5 | `src/header_map.rs` | 1,996 | `alloc` | Keyed hash-flood-resistant `HeaderMap`, `HeaderKey`, `Entry`/`OccupiedEntry`/`VacantEntry`, indexing/sensitive flags, iterators |
-| 6 | `src/arena.rs` | 2,511 | `alloc` | Compact inline-or-heap byte arena (`FieldBlock`, `ArenaEntry`, `FieldBlockInlineParts`, keyed `INTMAP` tables) backing `HeaderMap`, HPACK/QPACK |
-| 7 | `src/head.rs` | 617 | `alloc` | `RequestHead`, `ResponseHead`, `sanitize_hop_by_hop`, typed-header & `Extensions` accessors |
-| 8 | `src/extensions.rs` | 428 | `alloc` | Type-erased `Extensions` map (`SMALL_CAP` inline fast path + keyed lookup) |
-| 9 | `src/sink.rs` | 406 | core (+`alloc`) | `ByteSink`, `SliceSink`, `BoundedVecSink`, `SinkOverflow`, `DynSinkRef`, `write_atomic`, percent-encoding helper |
+| 4 | `src/known_header.rs` | 417 | core | 70-variant `KnownHeader`, compile-time PHF `classify_known_header`, stack-allocated `HeaderIndex`, hop-by-hop & protected forwarding classification |
+| 5 | `src/header_map.rs` | 2,100 | `alloc` | Keyed hash-flood-resistant `HeaderMap` (backed by `KeyValTable<(u32, u32)>`), `HeaderKey`, `Entry`/`OccupiedEntry`/`VacantEntry`, indexing/sensitive flags, iterators |
+| 6 | `src/arena.rs` | 2,707 | `alloc` | Compact inline-or-heap byte arena (`FieldBlock`, `ArenaEntry`, `FieldBlockInlineParts`, unified `KeyValTable<V>` & `IntMap` keyed tables) backing `HeaderMap`, `Extensions`, `CookieJar`, HPACK/QPACK |
+| 7 | `src/head.rs` | 472 | `alloc` | `RequestHead`, `ResponseHead` (using `sink::StackSpillBuf`), `sanitize_hop_by_hop`, typed-header & `Extensions` accessors |
+| 8 | `src/extensions.rs` | 408 | `alloc` | Type-erased `Extensions` map (`SMALL_CAP` inline fast path + `KeyValTable<ExtSlot>` keyed lookup) |
+| 9 | `src/sink.rs` | 617 | core (+`alloc`) | `ByteSink`, `SliceSink`, `BoundedVecSink`, `OffsetVecSink`, `StackSpillBuf<N>`, `SinkOverflow`, `DynSinkRef`, `write_atomic`, percent-encoding helper |
 | 10 | `src/typed.rs` | 521 | core | `TypedHeader`, `CombinableTypedHeader`, `TypedHeaderName`, `TypedInsertError`, `decode_combined`, standard typed headers (`Host`, `ContentLength`, `TransferEncoding`, `Connection`, etc.) |
-| 11 | `src/uri.rs` | 3,190 | core (+`alloc`) | RFC 3986 target/authority/host/IPv4/IPv6/port/path/query parser, percent-decoding (`Decoded`), path normalization (`MAX_NORMALIZE_DEPTH`), `UriBuilder` |
-| 12 | `src/http1_encode.rs` | 544 | core (+`alloc`) | Safe HTTP/1.1 head encoder (`encode_http1_*`), `canonical_reason`, CRLF-injection prevention, `H1Stage` stack staging buffer |
+| 11 | `src/uri.rs` | 3,148 | core (+`alloc`) | RFC 3986 target/authority/host/IPv4/IPv6/port/path/query parser, percent-decoding (`Decoded`), path normalization (`MAX_NORMALIZE_DEPTH`), `UriBuilder` |
+| 12 | `src/http1_encode.rs` | 547 | core (+`alloc`) | Safe HTTP/1.1 head encoder (`encode_http1_*`), `canonical_reason`, CRLF-injection prevention, `H1Stage` stack staging buffer |
 | 13 | `src/trailer_allowlist.rs` | 428 | core | `TrailerAllowlist` (`MAX_CUSTOM_ALLOWLIST`), `KnownHeader` bitmask + inline custom hash slots, `from_trailer_header` |
 | 14 | `src/range.rs` | 256 | core | `ContentRange`, `ResolvedByteRange`, `RangeError`, `parse_content_range`, `format_content_range`, SWAR decimal helpers |
 
@@ -96,28 +96,28 @@ marbhttp-header-secure (core)
 - **`HeaderIndex`** (`known_header.rs:81–85`): Stack-allocated, `Copy` (`79`-byte) index (`slots: [u8; 70]`, `multi_lo: u64`, `multi_hi: u8`, `INDEX_EMPTY = 0xFF`, `INDEX_OVERFLOW = 0xFE`). Supports `get`, `get_span`, `get_all` (`IndexedHeaderValuesIter`), `typed_get`, `typed_try_get`, `typed_get_all`, `typed_get_combined`.
 - **Hop-by-hop & forwarding helpers**: `HOP_BY_HOP_KNOWN_MASK: u64`, `is_hop_by_hop_known`, `is_hop_by_hop_header`, `is_protected_forwarding_header`, `is_protected_connection_target`.
 
-### 5. `src/header_map.rs` (1,996 lines, `alloc`) — Keyed `HeaderMap`
-- **`HeaderKey` trait** (`header_map.rs:27`): Implemented for `KnownHeader`, `&[u8]`, `&str`, etc., enabling zero-allocation O(1) lookup for known headers and keyed-hash lookup for custom headers.
-- **`HeaderMap`** (`header_map.rs:239`): Preserves insertion order (`ORDER_NONE`, `SLOT_NONE`), tracks per-entry `SENSITIVE_BIT` (never-index flag for HPACK/QPACK) and `HEAD_BIT` + `KNOWN_MASK` (`KNOWN_NONE`), backed by `arena::FieldBlock` + keyed custom index (`with_seed` / `with_capacity_and_seed`).
+### 5. `src/header_map.rs` (2,100 lines, `alloc`) — Keyed `HeaderMap`
+- **`HeaderKey` trait** (`header_map.rs:28`): Implemented for `KnownHeader`, `&[u8]`, `&str`, etc., enabling zero-allocation O(1) lookup for known headers and keyed-hash lookup for custom headers.
+- **`HeaderMap`** (`header_map.rs:182`): Preserves insertion order (`ORDER_NONE`, `SLOT_NONE`), tracks per-entry `SENSITIVE_BIT` (never-index flag for HPACK/QPACK) and `HEAD_BIT` + `KNOWN_MASK` (`KNOWN_NONE`), backed by `arena::FieldBlock` + unified `KeyValTable<(u32, u32)>` (`with_seed` / `with_capacity_and_seed`) and `OffsetVecSink` for zero-temp typed-header encoding.
 - **Entry & iteration API**: `Entry` (`OccupiedEntry` / `VacantEntry`), `HeaderMapIter`, `HeaderMapFlagsIter`, `HeaderMapIndexingIter`, `HeaderMapOutboundIter`, `HeaderMapValues`, `HeaderMapStrValues`, `HeaderMapAllValues`, `HeaderMapKeys`, `HeaderMapDrain`, `HeaderMapIntoIter`, plus prevalidated fast-ingest helpers (`_push_prevalidated`, `_extend_from_prevalidated_spans`, `_populate_from_decoded_spans`) used by H2/H3 decoders.
 
-### 6. `src/arena.rs` (2,511 lines, `alloc`) — Compact Byte Arena & Keyed Tables
+### 6. `src/arena.rs` (2,707 lines, `alloc`) — Compact Byte Arena & Unified `KeyValTable<V>`
 - **`FieldBlock`** (`arena.rs:48`): Hybrid inline-buffer / heap-`Vec<u8>` storage for `(name, value)` pairs + per-entry metadata (`ArenaEntry<M>`) and validation provenance/static masks (`static_masks`, `validation_provenance`, `is_never_indexed`).
 - **Zero-copy fast paths**: `inline_parts_mut`, `try_inline_parts_mut`, `promote_inline_to_heap`, `push_packed_pair`, `push_packed_pair_indexed`, `push_packed_pair_padded`.
-- **Internal keyed integer/slice maps** (`INTMAP_EMPTY`): Pure-safe open-addressed hash tables used internally by `HeaderMap`, `Extensions`, and HPACK/QPACK dynamic tables.
+- **Unified `KeyValTable<V>` (`arena.rs:1031`, `INTMAP_EMPTY`)**: Pure-safe keyed open-addressed hash table shared across `HeaderMap`, `Extensions`, `CookieJar`, and `IntMap` (HPACK/QPACK dynamic tables), consolidating probing and rehashing logic into one implementation (PR `#786`).
 
-### 7. `src/head.rs` (617 lines, `alloc`) — `RequestHead` & `ResponseHead`
-- **`RequestHead`** (`head.rs:431`) & **`ResponseHead`**: Owned HTTP message head combining method/target (or status/reason), HTTP version, `HeaderMap`, and `Extensions`.
+### 7. `src/head.rs` (472 lines, `alloc`) — `RequestHead` & `ResponseHead`
+- **`RequestHead`** & **`ResponseHead`**: Owned HTTP message head combining method/target (or status/reason, backed by `sink::StackSpillBuf<N>`), HTTP version, `HeaderMap`, and `Extensions`.
 - **Unified builder/accessor surface**: `header`, `append_header`, `sensitive_header`, `typed_header`, `get_header`, `get_header_str`, `get_all_headers`, `typed_get`, `typed_get_combined`, `extension`.
-- **`sanitize_hop_by_hop`** (`head.rs:223`): Strips all RFC 9110 §7.6.1 hop-by-hop headers (`OTHER_HOP`) plus every header nominated in `Connection` (while protecting forwarding/framing targets).
+- **`sanitize_hop_by_hop`**: Strips all RFC 9110 §7.6.1 hop-by-hop headers (`OTHER_HOP`) plus every header nominated in `Connection` (while protecting forwarding/framing targets).
 
-### 8. `src/extensions.rs` (428 lines, `alloc`) — Type-Map `Extensions`
-- **`Extensions`** (`extensions.rs:327`): `Clone + Send + Sync + 'static` type-keyed extension map with inline small-buffer optimization (`SMALL_CAP`) before spilling to a keyed map (`with_seed`).
+### 8. `src/extensions.rs` (408 lines, `alloc`) — Type-Map `Extensions`
+- **`Extensions`**: `Clone + Send + Sync + 'static` type-keyed extension map with inline small-buffer optimization (`SMALL_CAP`) before spilling to `KeyValTable<ExtSlot>` (`with_seed`).
 
-### 9. `src/sink.rs` (406 lines) — Zero-Alloc `ByteSink` Abstraction
-- **`ByteSink` trait** (`sink.rs:20`): Unified write sink (`try_push`, `try_extend_from_slice`, `len`, `truncate`) implemented for `SliceSink<'a>`, `BoundedVecSink<'a>` (`alloc`), `Vec<u8>` (`alloc`), and `DynSinkRef<'a, S>` (`as_dyn_sink`).
+### 9. `src/sink.rs` (617 lines) — Zero-Alloc `ByteSink`, `StackSpillBuf` & `OffsetVecSink`
+- **`ByteSink` trait** (`sink.rs:20`): Unified write sink (`try_push`, `try_extend_from_slice`, `len`, `truncate`) implemented for `SliceSink<'a>`, `BoundedVecSink<'a>` (`alloc`), `Vec<u8>` (`alloc`), `OffsetVecSink<'a>` (`sink.rs:282`, writes relative to a `base` offset in a backing `Vec<u8>`), `StackSpillBuf<const N: usize>` (`sink.rs:327`, inline stack buffer spilling to heap `Vec<u8>`), and `DynSinkRef<'a, S>` (`sink.rs:505`, `as_dyn_sink`).
 - **`SinkOverflow`** (`sink.rs:7`): Zero-sized overflow error returned when a fixed or bounded buffer is full.
-- **`write_atomic`** (`sink.rs:283`): Rolls back partial writes via `truncate(start)` if an encoder closure fails mid-write, guaranteeing atomic encoding without extra scratch buffers.
+- **`write_atomic`** (`sink.rs:494`): Rolls back partial writes via `truncate(start)` if an encoder closure fails mid-write, guaranteeing atomic encoding without extra scratch buffers.
 
 ### 10. `src/typed.rs` (521 lines) — `TypedHeader` & Standard Typed Headers
 - **`TypedHeader<'a>`** (`typed.rs:79`) & **`CombinableTypedHeader<'a>`** (`typed.rs:92`): Traits binding header types to `TypedHeaderName` (`Known(KnownHeader)` or custom `&'static [u8]`) with `decode` and `encode<S: ByteSink + ?Sized>`.
