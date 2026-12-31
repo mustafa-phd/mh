@@ -1228,22 +1228,14 @@ impl<W: Write, P: EncodePolicy> Write for BodyWriter<W, P> {
         let mut iov = [IoSlice::new(b""); 16];
         iov[0] = IoSlice::new(hdr_slice);
         let mut cnt = 1usize;
-        for b in bufs {
-            if !b.is_empty() {
-                if cnt == iov.len() {
-                    write_all_io_slices(&mut self.inner, &iov)?;
-                    cnt = 0;
-                }
-                iov[cnt] = IoSlice::new(b);
-                cnt += 1;
+        for s in bufs.iter().map(|b| &**b).filter(|s| !s.is_empty()).chain(core::iter::once(b"\r\n".as_slice())) {
+            if cnt == iov.len() {
+                write_all_io_slices(&mut self.inner, &iov)?;
+                cnt = 0;
             }
+            iov[cnt] = IoSlice::new(s);
+            cnt += 1;
         }
-        if cnt == iov.len() {
-            write_all_io_slices(&mut self.inner, &iov)?;
-            cnt = 0;
-        }
-        iov[cnt] = IoSlice::new(b"\r\n");
-        cnt += 1;
         write_all_io_slices(&mut self.inner, &iov[..cnt])?;
         Ok(total_len)
     }
