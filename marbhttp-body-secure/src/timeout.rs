@@ -327,6 +327,20 @@ impl<E> From<BodyTimeoutError> for TimeoutBodyError<E> {
     }
 }
 
+impl<E> marbhttp_body::codec::CodecBodyErrorMap for TimeoutBodyError<E> {
+    type Error = marbhttp_body::codec::CodecBodyError<Self>;
+
+    #[inline(always)]
+    fn from_inner(err: Self) -> Self::Error {
+        marbhttp_body::codec::CodecBodyError::Inner(err)
+    }
+
+    #[inline(always)]
+    fn from_codec(err: marbhttp_body::codec::CodecError) -> Self::Error {
+        marbhttp_body::codec::CodecBodyError::Codec(err)
+    }
+}
+
 /// Streaming [`Body`] adapter enforcing [`BodyTimeoutConfig`] using an injectable [`BodyClock`].
 ///
 /// ```rust
@@ -509,6 +523,11 @@ impl<R: std::io::Read, C: BodyClock> std::io::Read for TimeoutReader<R, C> {
     #[inline]
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.guard.run_guarded(&self.clock, || self.inner.read(buf), |&n| n, timeout_to_io)
+    }
+
+    #[inline]
+    fn read_vectored(&mut self, bufs: &mut [std::io::IoSliceMut<'_>]) -> std::io::Result<usize> {
+        self.guard.run_guarded(&self.clock, || self.inner.read_vectored(bufs), |&n| n, timeout_to_io)
     }
 }
 

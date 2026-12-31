@@ -5119,6 +5119,11 @@ cfg_tier!(avx2 macro_rules! avx2_scan_128 { ($ptr:expr, $start:expr, $end:expr, 
         }}; });
 cfg_tier!(avx2 macro_rules! avx2_blank_hit32 { ($ptr:expr, $lf:expr, $v14:expr, $o:expr) => { _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_loadu_si256($ptr.add($o - 1).cast()), $lf), _mm256_cmpgt_epi8($v14, _mm256_loadu_si256($ptr.add($o).cast()))) }; });
 cfg_tier!(avx2 macro_rules! avx2_blank_check { ($ptr:expr, $tot:expr, $at:expr, |$e:ident, $c:ident| $on:expr) => {{ if $at + 1 < $tot && core::ptr::read_unaligned($ptr.add($at) as *const u16).to_le() == u16::from_le_bytes(*b"\r\n") { let ($e, $c) = ($at, $at + 2); $on; } else if *$ptr.add($at) == b'\n' { let ($e, $c) = ($at, $at + 1); $on; } }}; });
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", kani))]
+#[inline(always)]
+const fn avx2_align32_advance(addr: usize, bp: usize) -> usize {
+    32 - (addr.wrapping_add(bp) & 31)
+}
 cfg_tier!(avx2 macro_rules! blank_search_avx2_body { ($buf:expr, $hs:expr, $tot:expr) => {{
     let (lf, v14, v23, ptr, mut found) = (_mm256_set1_epi8(10), _mm256_set1_epi8(14), _mm256_set1_epi8(23), $buf.as_ptr(), None);
     macro_rules! pair_score { ($o:expr) => {{ let a = _mm256_loadu_si256(ptr.add($o - 1).cast()); _mm256_adds_epu8(a, _mm256_avg_epu8(a, _mm256_loadu_si256(ptr.add($o).cast()))) }}; }
@@ -5126,7 +5131,7 @@ cfg_tier!(avx2 macro_rules! blank_search_avx2_body { ($buf:expr, $hs:expr, $tot:
     if bp + 2560 <= $tot {
         let hit0 = _mm256_subs_epu8(v23, pair_score!(bp));
         if _mm256_testz_si256(hit0, hit0) != 0 {
-            bp += 32 - (((ptr as usize).wrapping_add(bp)) & 31);
+            bp += avx2_align32_advance(ptr.addr(), bp);
         }
     }
     while bp + 256 <= $tot {

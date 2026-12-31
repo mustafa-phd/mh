@@ -76,7 +76,7 @@ fn decode_incremental<D: StreamCodec>(dec: &mut D, input: &[u8], is_eof: bool) -
 }
 
 #[cfg(feature = "alloc")]
-fn assert_send<T: Send>() {}
+use crate::body_drain::assert_send;
 
 #[cfg(feature = "alloc")]
 fn drain_enc_step(out_step: usize, mut f: impl FnMut(&mut [u8]) -> marbhttp_body::codec::CodecProgress) -> alloc::vec::Vec<u8> {
@@ -583,21 +583,6 @@ fn brotli_shared_dictionary_and_rfc9842_dcb_dcz() {
         parse_dcb_header, parse_dcz_header, BrotliDecoder, BrotliEncoder, BrotliSharedDictionary, CodecError, CompressionLevel, DcbDecoder, DcbEncoder, DczDecoder, DczEncoder, StreamCodec, DCB_MAGIC, DCZ_MAGIC,
     };
 
-    fn run_ref<C: StreamCodec>(codec: &mut C, input: &[u8]) -> Result<alloc::vec::Vec<u8>, CodecError> {
-        let mut out = alloc::vec::Vec::new();
-        let mut scratch = [0u8; 4096];
-        let mut pos = 0;
-        loop {
-            let p = codec.process(&input[pos..], &mut scratch, true)?;
-            pos += p.consumed;
-            out.extend_from_slice(&scratch[..p.produced]);
-            if p.finished {
-                return Ok(out);
-            }
-            assert!(p.consumed > 0 || p.produced > 0);
-        }
-    }
-
     let dict_bytes = br#"{"service":"marbhttp","region":"us-west-2","headers":{"content-type":"application/json","cache-control":"public, max-age=3600"},"status":"healthy","version":"2026.12"}"#.repeat(8);
     let payload = br#"{"service":"marbhttp","region":"us-west-2","headers":{"content-type":"application/json","cache-control":"public, max-age=3600"},"status":"healthy","version":"2026.12","request_id":42}"#;
 
@@ -607,7 +592,7 @@ fn brotli_shared_dictionary_and_rfc9842_dcb_dcz() {
     let plain_br = codec_driver::codec_all(BrotliEncoder::with_level(CompressionLevel::Default), payload).unwrap();
     let mut br_enc = BrotliEncoder::with_level(CompressionLevel::Default).with_dictionary(br_dict.clone());
     assert!(br_enc.dictionary().is_some());
-    let dict_br = run_ref(&mut br_enc, payload).unwrap();
+    let dict_br = codec_driver::run_codec_chunked(&mut br_enc, payload, payload.len().max(1), 4096).unwrap();
     assert!(dict_br.len() < plain_br.len(), "shared dictionary should shrink brotli output ({} vs {})", dict_br.len(), plain_br.len());
 
     let mut br_dec = BrotliDecoder::new().with_dictionary(br_dict.clone());
@@ -634,15 +619,15 @@ fn brotli_shared_dictionary_and_rfc9842_dcb_dcz() {
 
     // 2. RFC 9842 dcb (Dictionary-Compressed Brotli).
     let mut dcb_enc = DcbEncoder::new(br_dict.clone());
-    let dcb_wire = run_ref(&mut dcb_enc, payload).unwrap();
+    let dcb_wire = codec_driver::run_codec_chunked(&mut dcb_enc, payload, payload.len().max(1), 4096).unwrap();
     assert_eq!(&dcb_wire[..4], &DCB_MAGIC);
     let dcb_hash = parse_dcb_header(&dcb_wire).unwrap();
     assert_eq!(dcb_hash, br_dict.sha256());
 
     let mut dcb_dec = DcbDecoder::new(br_dict.clone());
-    assert_eq!(run_ref(&mut dcb_dec, &dcb_wire).unwrap(), payload);
+    assert_eq!(codec_driver::run_codec_chunked(&mut dcb_dec, &dcb_wire, dcb_wire.len().max(1), 4096).unwrap(), payload);
     dcb_dec.reset();
-    assert_eq!(run_ref(&mut dcb_dec, &dcb_wire).unwrap(), payload);
+    assert_eq!(codec_driver::run_codec_chunked(&mut dcb_dec, &dcb_wire, dcb_wire.len().max(1), 4096).unwrap(), payload);
 
     // Wrong dictionary hash must be rejected.
     let wrong_dict = BrotliSharedDictionary::new(b"different dictionary contents").unwrap();
@@ -650,15 +635,15 @@ fn brotli_shared_dictionary_and_rfc9842_dcb_dcz() {
 
     // 3. RFC 9842 dcz (Dictionary-Compressed Zstandard).
     let mut dcz_enc = DczEncoder::new(&dict_bytes).unwrap();
-    let dcz_wire = run_ref(&mut dcz_enc, payload).unwrap();
+    let dcz_wire = codec_driver::run_codec_chunked(&mut dcz_enc, payload, payload.len().max(1), 4096).unwrap();
     assert_eq!(&dcz_wire[..8], &DCZ_MAGIC);
     let dcz_hash = parse_dcz_header(&dcz_wire).unwrap();
     assert_eq!(dcz_hash, dcz_enc.dict_sha256());
 
     let mut dcz_dec = DczDecoder::new(&dict_bytes).unwrap();
-    assert_eq!(run_ref(&mut dcz_dec, &dcz_wire).unwrap(), payload);
+    assert_eq!(codec_driver::run_codec_chunked(&mut dcz_dec, &dcz_wire, dcz_wire.len().max(1), 4096).unwrap(), payload);
     dcz_dec.reset();
-    assert_eq!(run_ref(&mut dcz_dec, &dcz_wire).unwrap(), payload);
+    assert_eq!(codec_driver::run_codec_chunked(&mut dcz_dec, &dcz_wire, dcz_wire.len().max(1), 4096).unwrap(), payload);
 
     assert_eq!(codec_driver::codec_all(DczDecoder::new(b"wrong zstd dict").unwrap(), &dcz_wire).unwrap_err(), CodecError::InvalidData);
 }

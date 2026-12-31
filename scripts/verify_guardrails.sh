@@ -621,6 +621,102 @@ else:
             f"and {proof_attr_count} kani::proof attributes"
         )
 
+# 8. Standards documentation guardrail (ref/standards/): verify core docs exist,
+# backticked source/test/fuzz/bench/script/verification/ref file references (including
+# brace-expanded lists and `::symbol`-suffixed paths) resolve on disk, and cited
+# `cargo test -p <crate> --test <target>` integration targets exist.
+standards_docs_checked = 0
+standards_refs_verified = 0
+standards_test_targets_verified = 0
+standards_dir = "ref/standards"
+if os.path.isdir(standards_dir):
+    required_standards_docs = [
+        "ref/standards/README.md",
+        "ref/standards/certifications-and-security.md",
+        "ref/standards/perf-and-simd-tech.md",
+        "ref/standards/test-suites-and-corpora.md",
+    ]
+    for req_doc in required_standards_docs:
+        if not os.path.isfile(req_doc) or os.path.getsize(req_doc) == 0:
+            errors.append(f"standards-doc-missing: required doc missing or empty: {req_doc}")
+    standards_ref_re = re.compile(
+        r'`((?:marbhttp-[a-z0-9-]+/(?:src|tests|fuzz)|bench|scripts|verification|ref)/[A-Za-z0-9_./-]+\.(?:rs|sh|py|c|rt|antt|md|toml|json))(?:::[A-Za-z0-9_:{} ,]+)?`'
+    )
+    standards_brace_re = re.compile(
+        r'`((?:marbhttp-[a-z0-9-]+/(?:src|tests|fuzz)|bench|scripts|verification|ref)/[^`\s]*\{[^`]+\}[^`\s]*)`'
+    )
+    standards_test_dir_re = re.compile(
+        r'`((?:marbhttp-[a-z0-9-]+|bench)/tests/(?:[A-Za-z0-9_./-]+/)?)`'
+    )
+    cargo_test_cmd_re = re.compile(r'cargo\s+test\b[^\n`;&|]*')
+    cargo_pkg_re = re.compile(r'(?:-p|--package)\s+([A-Za-z0-9_-]+)')
+    cargo_test_target_re = re.compile(r'--test\s+([A-Za-z0-9_-]+)')
+
+    def is_test_path(p):
+        return "/tests/" in p or p.endswith("/tests/") or "/fuzz/" in p
+
+    for fname in sorted(os.listdir(standards_dir)):
+        if not fname.endswith(".md"):
+            continue
+        doc_path = os.path.join(standards_dir, fname)
+        standards_docs_checked += 1
+        with open(doc_path, "r", encoding="utf-8") as fh:
+            doc_text = fh.read()
+        for m in standards_ref_re.finditer(doc_text):
+            ref_path = m.group(1)
+            standards_refs_verified += 1
+            if is_test_path(ref_path):
+                standards_test_targets_verified += 1
+            if not os.path.exists(ref_path):
+                errors.append(f"standards-doc-dead-ref: {doc_path} references missing path `{ref_path}`")
+        for m in standards_brace_re.finditer(doc_text):
+            raw_ref = m.group(1)
+            bm = re.match(r'^([^{]*)\{([^}]+)\}(.*)$', raw_ref)
+            if not bm:
+                continue
+            pre, mid, suf = bm.group(1), bm.group(2), bm.group(3)
+            if pre.endswith("::"):
+                file_part = pre[:-2]
+                standards_refs_verified += 1
+                if is_test_path(file_part):
+                    standards_test_targets_verified += 1
+                if not os.path.exists(file_part):
+                    errors.append(f"standards-doc-dead-ref: {doc_path} references missing path `{file_part}`")
+                continue
+            for item in (part.strip() for part in mid.split(",")):
+                if not item:
+                    continue
+                expanded = pre + item + suf
+                standards_refs_verified += 1
+                if is_test_path(expanded):
+                    standards_test_targets_verified += 1
+                if not os.path.exists(expanded):
+                    errors.append(
+                        f"standards-doc-dead-ref: {doc_path} references missing path `{expanded}` (from `{raw_ref}`)"
+                    )
+        for m in standards_test_dir_re.finditer(doc_text):
+            tdir = m.group(1)
+            standards_refs_verified += 1
+            standards_test_targets_verified += 1
+            if not os.path.isdir(tdir):
+                errors.append(f"standards-doc-dead-test-dir: {doc_path} references missing test dir `{tdir}`")
+        for m in cargo_test_cmd_re.finditer(doc_text):
+            cmd_seg = m.group(0)
+            pkg_m = cargo_pkg_re.search(cmd_seg)
+            if not pkg_m:
+                continue
+            pkg = pkg_m.group(1)
+            for tm in cargo_test_target_re.finditer(cmd_seg):
+                target_name = tm.group(1)
+                target_rs = os.path.join(pkg, "tests", f"{target_name}.rs")
+                target_main = os.path.join(pkg, "tests", target_name, "main.rs")
+                standards_test_targets_verified += 1
+                if not (os.path.isfile(target_rs) or os.path.isfile(target_main)):
+                    errors.append(
+                        f"standards-doc-dead-test-target: {doc_path} cites `-p {pkg} --test {target_name}` "
+                        f"but neither `{target_rs}` nor `{target_main}` exists"
+                    )
+
 if strict_provenance_mode in ("1", "zero") and unapproved_ptr_casts:
     errors.extend(unapproved_ptr_casts)
 
@@ -632,6 +728,9 @@ static_payload = {
         "rattle_crates_checked": rattle_crates_checked,
         "rust_symbol_citations_verified": citations_checked,
         "kani_harnesses_audited": kani_harnesses_audited,
+        "standards_docs_checked": standards_docs_checked,
+        "standards_refs_verified": standards_refs_verified,
+        "standards_test_targets_verified": standards_test_targets_verified,
         "forbidden_attributes": forbidden_attr_count,
         "inline_cfg_test": inline_cfg_test_count,
         "panic_violations": panic_violation_count,
@@ -662,7 +761,8 @@ if audited_legacy_ptr_casts:
 out_stream.write(
     f"[guardrails] OK: {files_scanned} Rust files scanned ({lib_src_scanned} library src files), "
     f"{verification_files_scanned} verification files scanned ({rattle_crates_checked} Rattle crates wired, "
-    f"{citations_checked} Rust symbol citations verified), {kani_harnesses_audited} Kani harnesses audited; "
+    f"{citations_checked} Rust symbol citations verified), {kani_harnesses_audited} Kani harnesses audited, "
+    f"{standards_docs_checked} standards docs checked ({standards_refs_verified} path refs, {standards_test_targets_verified} test targets verified); "
     f"0 forbidden attributes, 0 inline #[cfg(test)], 0 hot-path/unaudited panic ops, "
     f"0 proof shortcuts/holes, 0 invalid Rattle contracts, "
     f"{len(unapproved_ptr_casts)} unapproved ptr-to-int cast(s) ({audited_legacy_ptr_casts} audited legacy).\n"
@@ -816,7 +916,7 @@ if [ "$RUN_OFFLINE_TESTS" -eq 1 ]; then
     record_check "kani_offline_smoke" "pass" "kani_proof_helpers_smoke_test passed" "$KANI_SMOKE_PASSED"
 
     log_msg "[guardrails] Running offline shell syntax & perf/PGO gate self-tests..."
-    run_cmd_logged sh -n .githooks/pre-commit .githooks/pre-push
+    run_cmd_logged sh -n .githooks/pre-commit .githooks/pre-push scripts/_compliance_common.sh
     for d in scripts bench/competitors_ext bench/verify verification/antt verification/rattle; do
         if [ -d "$d" ]; then
             for s in "$d"/*.sh; do

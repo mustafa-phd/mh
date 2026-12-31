@@ -1,3 +1,4 @@
+use crate::codec_driver::run_codec_chunked;
 use marbhttp_body::body::{Body, BodyFrame, Full, IterBody, WithTrailers};
 use marbhttp_body::codec::{
     is_compressible_content_type, negotiate_transcoding, AcceptEncoding, AllowedEncodings, BrotliDecoder, BrotliEncoder, CodecBody, CodecError, CompressionLevel, ContentEncoding, ContentEncodingDecoder,
@@ -5,26 +6,6 @@ use marbhttp_body::codec::{
     ZlibDecoder, ZlibEncoder, ZstdDecoder, ZstdEncoder, DEFAULT_ENCODING_PREFERENCE,
 };
 use marbhttp_body::{collect_multipart_bounded, MultipartConfig, MultipartDecoder, MultipartEncoder};
-
-fn run_codec_chunked<C: StreamCodec>(codec: &mut C, input: &[u8], in_chunk: usize, out_chunk: usize) -> Result<Vec<u8>, CodecError> {
-    let mut out = Vec::new();
-    let mut buf = vec![0u8; out_chunk.max(1)];
-    let mut pos = 0usize;
-    let mut guard = 0usize;
-    while !codec.is_finished() {
-        guard += 1;
-        assert!(guard < 2_000_000, "codec loop did not terminate");
-        let end = (pos + in_chunk.max(1)).min(input.len());
-        let is_eof = end == input.len();
-        let p = codec.process(&input[pos..end], &mut buf, is_eof)?;
-        pos += p.consumed;
-        out.extend_from_slice(&buf[..p.produced]);
-        if p.finished {
-            break;
-        }
-    }
-    Ok(out)
-}
 
 fn sample_html_payload(repeats: usize) -> Vec<u8> {
     let mut out = Vec::new();

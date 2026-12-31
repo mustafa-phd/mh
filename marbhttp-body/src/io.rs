@@ -51,110 +51,29 @@ fn read_vectored_no_intr<R: Read>(r: &mut R, bufs: &mut [IoSliceMut<'_>]) -> io:
     }
 }
 #[inline]
-fn write_all_vectored_slices<W: Write>(writer: &mut W, parts: &[&[u8]], total_len: usize) -> io::Result<()> {
-    if total_len == 0 {
-        return Ok(());
+fn write_all_io_slices<W: Write>(writer: &mut W, iov: &[IoSlice<'_>]) -> io::Result<()> {
+    let mut cur = 0usize;
+    while cur < iov.len() && iov[cur].is_empty() {
+        cur += 1;
     }
-    if parts.len() <= 16 {
-        let mut iov = [IoSlice::new(b""); 16];
-        let mut cnt = 0usize;
-        for &p in parts {
-            if !p.is_empty() {
-                iov[cnt] = IoSlice::new(p);
-                cnt += 1;
-            }
-        }
-        loop {
-            match writer.write_vectored(&iov[..cnt]) {
-                Ok(n) if n == total_len => return Ok(()),
-                Ok(0) => return Err(io::Error::new(ErrorKind::WriteZero, "failed to write vectored body slices")),
-                Ok(n) => return write_all_vectored_tail(writer, parts, n),
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
-        }
-    }
-    let mut iov = std::vec::Vec::with_capacity(parts.len());
-    for &p in parts {
-        if !p.is_empty() {
-            iov.push(IoSlice::new(p));
-        }
-    }
-    loop {
-        match writer.write_vectored(&iov) {
-            Ok(n) if n == total_len => return Ok(()),
+    while cur < iov.len() {
+        match writer.write_vectored(&iov[cur..]) {
             Ok(0) => return Err(io::Error::new(ErrorKind::WriteZero, "failed to write vectored body slices")),
-            Ok(n) => return write_all_vectored_tail(writer, parts, n),
+            Ok(mut n) => {
+                while cur < iov.len() && n >= iov[cur].len() {
+                    n -= iov[cur].len();
+                    cur += 1;
+                }
+                if cur < iov.len() && n > 0 {
+                    writer.write_all(&iov[cur][n..])?;
+                    cur += 1;
+                }
+                while cur < iov.len() && iov[cur].is_empty() {
+                    cur += 1;
+                }
+            }
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
-        }
-    }
-}
-#[cold]
-#[inline(never)]
-fn write_all_vectored_tail<W: Write>(writer: &mut W, parts: &[&[u8]], mut skip: usize) -> io::Result<()> {
-    let mut idx = 0usize;
-    while idx < parts.len() && skip >= parts[idx].len() {
-        skip -= parts[idx].len();
-        idx += 1;
-    }
-    if idx < parts.len() && skip > 0 {
-        writer.write_all(&parts[idx][skip..])?;
-        idx += 1;
-    }
-    while idx < parts.len() {
-        let mut iov = [IoSlice::new(b""); 16];
-        let mut cnt = 0usize;
-        let start = idx;
-        let mut batch_len = 0usize;
-        while idx < parts.len() && cnt < 16 {
-            let p = parts[idx];
-            idx += 1;
-            if !p.is_empty() {
-                iov[cnt] = IoSlice::new(p);
-                cnt += 1;
-                batch_len += p.len();
-            }
-        }
-        if cnt == 0 {
-            continue;
-        }
-        let mut written = 0usize;
-        while written < batch_len {
-            let res = if written == 0 {
-                writer.write_vectored(&iov[..cnt])
-            } else {
-                let mut cur_skip = written;
-                let mut j = start;
-                while j < idx && cur_skip >= parts[j].len() {
-                    cur_skip -= parts[j].len();
-                    j += 1;
-                }
-                let mut tail_iov = [IoSlice::new(b""); 16];
-                let mut tail_cnt = 0usize;
-                if j < idx {
-                    let first = &parts[j][cur_skip..];
-                    if !first.is_empty() {
-                        tail_iov[tail_cnt] = IoSlice::new(first);
-                        tail_cnt += 1;
-                    }
-                    j += 1;
-                }
-                while j < idx {
-                    if !parts[j].is_empty() {
-                        tail_iov[tail_cnt] = IoSlice::new(parts[j]);
-                        tail_cnt += 1;
-                    }
-                    j += 1;
-                }
-                writer.write_vectored(&tail_iov[..tail_cnt])
-            };
-            match res {
-                Ok(0) => return Err(io::Error::new(ErrorKind::WriteZero, "failed to write vectored body slices")),
-                Ok(n) => written += n,
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
         }
     }
     Ok(())
@@ -1170,39 +1089,41 @@ impl<W: Write, P: EncodePolicy> BodyWriter<W, P> {
             Some(vec) => vec.as_slice(),
             None => &stack[..stack_len],
         };
-        let wire_len = self.encoder.validate_and_finish_trailers(list).map_err(|e| to_io_err(ErrorKind::InvalidInput, e))?;
-        if list.len() <= 3 {
-            let mut parts: [&[u8]; 14] = [b""; 14];
-            let mut cnt = 0usize;
-            parts[cnt] = b"0\r\n";
-            cnt += 1;
-            for &(name, value) in list {
-                parts[cnt] = name;
-                parts[cnt + 1] = b": ";
-                cnt += 2;
-                if !value.is_empty() {
-                    parts[cnt] = value;
-                    cnt += 1;
-                }
-                parts[cnt] = b"\r\n";
-                cnt += 1;
+        let _wire_len = self.encoder.validate_and_finish_trailers(list).map_err(|e| to_io_err(ErrorKind::InvalidInput, e))?;
+        let mut batch = [0u8; 512];
+        let mut pos = 0usize;
+        #[inline]
+        fn push_batched<W: Write>(w: &mut W, batch: &mut [u8; 512], pos: &mut usize, s: &[u8]) -> io::Result<()> {
+            if s.is_empty() {
+                return Ok(());
             }
-            parts[cnt] = b"\r\n";
-            cnt += 1;
-            write_all_vectored_slices(&mut self.inner, &parts[..cnt], wire_len)?;
-        } else {
-            let mut parts = std::vec::Vec::with_capacity(list.len() * 4 + 2);
-            parts.push(&b"0\r\n"[..]);
-            for &(name, value) in list {
-                parts.push(name);
-                parts.push(&b": "[..]);
-                if !value.is_empty() {
-                    parts.push(value);
-                }
-                parts.push(&b"\r\n"[..]);
+            if *pos + s.len() <= batch.len() {
+                batch[*pos..*pos + s.len()].copy_from_slice(s);
+                *pos += s.len();
+                return Ok(());
             }
-            parts.push(&b"\r\n"[..]);
-            write_all_vectored_slices(&mut self.inner, &parts, wire_len)?;
+            if *pos > 0 {
+                w.write_all(&batch[..*pos])?;
+                *pos = 0;
+            }
+            if s.len() <= batch.len() {
+                batch[..s.len()].copy_from_slice(s);
+                *pos = s.len();
+            } else {
+                w.write_all(s)?;
+            }
+            Ok(())
+        }
+        push_batched(&mut self.inner, &mut batch, &mut pos, b"0\r\n")?;
+        for &(name, value) in list {
+            push_batched(&mut self.inner, &mut batch, &mut pos, name)?;
+            push_batched(&mut self.inner, &mut batch, &mut pos, b": ")?;
+            push_batched(&mut self.inner, &mut batch, &mut pos, value)?;
+            push_batched(&mut self.inner, &mut batch, &mut pos, b"\r\n")?;
+        }
+        push_batched(&mut self.inner, &mut batch, &mut pos, b"\r\n")?;
+        if pos > 0 {
+            self.inner.write_all(&batch[..pos])?;
         }
         Ok(self.inner)
     }
@@ -1277,11 +1198,9 @@ impl<W: Write, P: EncodePolicy> Write for BodyWriter<W, P> {
     }
     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
         let mut total_len = 0usize;
-        let mut non_empty = 0usize;
         for b in bufs {
             if !b.is_empty() {
                 total_len = total_len.checked_add(b.len()).ok_or_else(|| to_io_err(ErrorKind::InvalidInput, crate::EncodeError::SinkOverflow))?;
-                non_empty += 1;
             }
         }
         if total_len == 0 {
@@ -1289,32 +1208,15 @@ impl<W: Write, P: EncodePolicy> Write for BodyWriter<W, P> {
         }
         if !self.encoder.is_chunked() {
             self.encoder.check_raw_write(total_len).map_err(|e| to_io_err(ErrorKind::InvalidInput, e))?;
-            if non_empty <= 16 {
-                let mut parts: [&[u8]; 16] = [b""; 16];
-                let mut cnt = 0usize;
-                for b in bufs {
-                    if !b.is_empty() {
-                        parts[cnt] = b;
-                        cnt += 1;
-                    }
-                }
-                write_all_vectored_slices(&mut self.inner, &parts[..cnt], total_len)?;
-            } else {
-                let mut parts = std::vec::Vec::with_capacity(non_empty);
-                for b in bufs {
-                    if !b.is_empty() {
-                        parts.push(&**b);
-                    }
-                }
-                write_all_vectored_slices(&mut self.inner, &parts, total_len)?;
-            }
+            write_all_io_slices(&mut self.inner, bufs)?;
             self.encoder.account_raw_write(total_len);
             return Ok(total_len);
         }
-        let (hdr, hdr_start, wire_len) = self.encoder.begin_vectored_chunk(total_len).map_err(|e| to_io_err(ErrorKind::InvalidInput, e))?;
+        let (hdr, hdr_start, _wire_len) = self.encoder.begin_vectored_chunk(total_len).map_err(|e| to_io_err(ErrorKind::InvalidInput, e))?;
         let hdr_slice = &hdr[usize::from(hdr_start)..];
-        if total_len <= 116 {
-            let mut tmp = [0u8; 128];
+        #[inline(always)]
+        fn write_chunked_stack<const N: usize, W: Write>(w: &mut W, hdr_slice: &[u8], bufs: &[IoSlice<'_>]) -> io::Result<()> {
+            let mut tmp = [0u8; N];
             let mut pos = hdr_slice.len();
             tmp[..pos].copy_from_slice(hdr_slice);
             for b in bufs {
@@ -1325,47 +1227,35 @@ impl<W: Write, P: EncodePolicy> Write for BodyWriter<W, P> {
             }
             tmp[pos] = b'\r';
             tmp[pos + 1] = b'\n';
-            self.inner.write_all(&tmp[..pos + 2])?;
+            w.write_all(&tmp[..pos + 2])
+        }
+        if total_len <= 116 {
+            write_chunked_stack::<128, _>(&mut self.inner, hdr_slice, bufs)?;
             return Ok(total_len);
         } else if total_len <= 500 {
-            let mut tmp = [0u8; 512];
-            let mut pos = hdr_slice.len();
-            tmp[..pos].copy_from_slice(hdr_slice);
-            for b in bufs {
-                if !b.is_empty() {
-                    tmp[pos..pos + b.len()].copy_from_slice(b);
-                    pos += b.len();
-                }
-            }
-            tmp[pos] = b'\r';
-            tmp[pos + 1] = b'\n';
-            self.inner.write_all(&tmp[..pos + 2])?;
+            write_chunked_stack::<512, _>(&mut self.inner, hdr_slice, bufs)?;
             return Ok(total_len);
         }
-        if non_empty <= 14 {
-            let mut parts: [&[u8]; 16] = [b""; 16];
-            parts[0] = hdr_slice;
-            let mut cnt = 1usize;
-            for b in bufs {
-                if !b.is_empty() {
-                    parts[cnt] = b;
-                    cnt += 1;
+        let mut iov = [IoSlice::new(b""); 16];
+        iov[0] = IoSlice::new(hdr_slice);
+        let mut cnt = 1usize;
+        for b in bufs {
+            if !b.is_empty() {
+                if cnt == iov.len() {
+                    write_all_io_slices(&mut self.inner, &iov)?;
+                    cnt = 0;
                 }
+                iov[cnt] = IoSlice::new(b);
+                cnt += 1;
             }
-            parts[cnt] = b"\r\n";
-            cnt += 1;
-            write_all_vectored_slices(&mut self.inner, &parts[..cnt], wire_len)?;
-        } else {
-            let mut parts = std::vec::Vec::with_capacity(non_empty + 2);
-            parts.push(hdr_slice);
-            for b in bufs {
-                if !b.is_empty() {
-                    parts.push(&**b);
-                }
-            }
-            parts.push(&b"\r\n"[..]);
-            write_all_vectored_slices(&mut self.inner, &parts, wire_len)?;
         }
+        if cnt == iov.len() {
+            write_all_io_slices(&mut self.inner, &iov)?;
+            cnt = 0;
+        }
+        iov[cnt] = IoSlice::new(b"\r\n");
+        cnt += 1;
+        write_all_io_slices(&mut self.inner, &iov[..cnt])?;
         Ok(total_len)
     }
     #[inline]
@@ -1579,6 +1469,19 @@ where
         }
         let n = buf.len().min(out.len());
         out[..n].copy_from_slice(&buf[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
+        let Some(first_idx) = bufs.iter().position(|b| !b.is_empty()) else {
+            return Ok(0);
+        };
+        let buf = self.fill_buf()?;
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let (mut idx, mut off) = (first_idx, 0usize);
+        let n = copy_into_io_slices(buf, bufs, &mut idx, &mut off);
         self.consume(n);
         Ok(n)
     }

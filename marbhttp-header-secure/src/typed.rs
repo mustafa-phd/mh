@@ -109,12 +109,13 @@ pub fn decode_combined<'a, H: CombinableTypedHeader<'a>>(mut values: impl Iterat
 }
 
 macro_rules! impl_typed_headers { ($($ty:ty => ($name:expr, $de:ty, $ee:ty, $dec:expr, $enc:expr);)+) => { $(
-        impl<'a> TypedHeader<'a> for $ty {
-            type DecodeError = $de; type EncodeError = $ee; const NAME: TypedHeaderName = $name;
+        impl<'a> $crate::TypedHeader<'a> for $ty {
+            type DecodeError = $de; type EncodeError = $ee; const NAME: $crate::TypedHeaderName = $name;
             #[inline] fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> { ($dec)(value) }
-            #[inline] fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> { ($enc)(self, out) }
+            #[inline] fn encode<S: $crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> { ($enc)(self, out) }
         }
     )+ }; }
+pub(crate) use impl_typed_headers;
 impl_typed_headers! {
     StrictTransportSecurity => (TypedHeaderName::Known(KnownHeader::StrictTransportSecurity), HstsError, SinkOverflow, Self::parse, Self::encode);
     ExtensiblePriority => (TypedHeaderName::Custom(b"priority"), SfvError, SinkOverflow, |v| Self::parse(v).ok_or(SfvError::InvalidSyntax), |s: &Self, o| Self::encode(*s, o));

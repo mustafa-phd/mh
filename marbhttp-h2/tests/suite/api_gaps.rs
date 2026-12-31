@@ -126,25 +126,8 @@ fn api_symmetry_bytesink_and_seeded_constructors() {
     assert_eq!((decode_base64url_no_pad_into(b"!!!!", &mut b64_sink), b64_sink.as_slice()), (Err(H2Error::InvalidH2cUpgrade), b"pre:hello".as_slice()));
     assert_sink_too_small(4, |s| decode_base64url_no_pad_into(b"aGVsbG8", s));
 
-    struct NoClaimSink(Vec<u8>);
-    impl ByteSink for NoClaimSink {
-        fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> {
-            self.0.push(byte);
-            Ok(())
-        }
-        fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> {
-            self.0.extend_from_slice(bytes);
-            Ok(())
-        }
-        fn len(&self) -> usize {
-            self.0.len()
-        }
-        fn truncate(&mut self, len: usize) {
-            self.0.truncate(len);
-        }
-    }
-    let mut custom = NoClaimSink(Vec::new());
-    assert_eq!((decode_base64url_no_pad_into(b"aGVsbG8", &mut custom).unwrap(), custom.0.as_slice()), (5, b"hello".as_slice()));
+    let mut custom = super::common::NoClaimSink::new(usize::MAX);
+    assert_eq!((decode_base64url_no_pad_into(b"aGVsbG8", &mut custom).unwrap(), custom.buf.as_slice()), (5, b"hello".as_slice()));
 
     let mut sbuf = [0u8; 16];
     let mut ssink = SliceSink::new(&mut sbuf);

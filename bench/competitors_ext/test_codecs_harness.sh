@@ -26,12 +26,57 @@ if grep -rnE '#!?\[(allow|ignore|rustfmt::skip)' "${CODECS_DIR}/src"; then
 fi
 pass "codecs harness has zero forbidden attributes"
 
-# 3. Verify run_codecs.sh syntax and --help output
-bash -n "${SCRIPT_DIR}/run_codecs.sh" || fail "bash -n failed for run_codecs.sh"
-bash "${SCRIPT_DIR}/run_codecs.sh" --help | grep -q 'mimalloc' || fail "run_codecs.sh --help missing mimalloc"
-pass "run_codecs.sh syntax and --help verified"
+# 3. Verify run_codecs.sh syntax, --help output, and shared gate_native_rustflags() SIMD contract
+bash -n "${REPO_ROOT}/scripts/_bench_gate_common.sh" "${SCRIPT_DIR}/common.sh" "${SCRIPT_DIR}/run_codecs.sh" || fail "bash -n failed for gate/common/run_codecs.sh"
+grep -q '_bench_gate_common\.sh' "${SCRIPT_DIR}/run_codecs.sh" || fail "run_codecs.sh must source scripts/_bench_gate_common.sh"
+grep -q 'gate_native_rustflags' "${SCRIPT_DIR}/run_codecs.sh" || fail "run_codecs.sh must reuse gate_native_rustflags"
+help_out="$(bash "${SCRIPT_DIR}/run_codecs.sh" --help)"
+for token in mimalloc --corpus --c-zlib-ng --c-brotli; do
+    echo "${help_out}" | grep -q -- "${token}" || fail "run_codecs.sh --help missing ${token}"
+done
+(
+    source "${SCRIPT_DIR}/run_codecs.sh"
+    [[ "$(gate_native_rustflags "")" == "-C target-cpu=native" ]] || fail "gate_native_rustflags('') mismatch"
+    [[ "$(gate_native_rustflags "-D warnings")" == "-D warnings -C target-cpu=native" ]] || fail "gate_native_rustflags('-D warnings') mismatch"
+    [[ "$(gate_native_rustflags "-C target-cpu=x86-64-v3")" == "-C target-cpu=x86-64-v3" ]] || fail "gate_native_rustflags target-cpu override mismatch"
+    [[ "$(gate_native_rustflags "-C target-feature=+avx2")" == "-C target-feature=+avx2" ]] || fail "gate_native_rustflags target-feature override mismatch"
+) || fail "run_codecs.sh gate_native_rustflags contract check failed"
+pass "run_codecs.sh syntax, --help, and gate_native_rustflags() verified"
 
-# 4. Offline compile and smoke run against local marbhttp-body crate (zero crates.io access needed)
+# 4. Offline stub-cargo RUSTFLAGS propagation test for run_codecs.sh
+TMP_WORK="$(mktemp -d /tmp/codecs_harness_test_XXXXXX)"
+TMP_BIN="${TMP_WORK}/codecs_ext_bench"
+cleanup_all() { rm -rf "${TMP_WORK}"; }
+trap cleanup_all EXIT
+
+mkdir -p "${TMP_WORK}/bin"
+cat > "${TMP_WORK}/bin/cargo" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\t%s\t%s\n' "$PWD" "${RUSTFLAGS:-}" "$*" >> "${STUB_CARGO_LOG}"
+EOF
+chmod +x "${TMP_WORK}/bin/cargo"
+
+check_codecs_rustflags() {
+    local in_rf="$1" expected_rf="$2"
+    local log_file="${TMP_WORK}/cargo.log"
+    : > "${log_file}"
+    STUB_CARGO_LOG="${log_file}" PATH="${TMP_WORK}/bin:${PATH}" RUSTFLAGS="${in_rf}" \
+        bash "${SCRIPT_DIR}/run_codecs.sh" --iters 2 --self-test --json >/dev/null
+    local line_count
+    line_count="$(wc -l < "${log_file}" | tr -d '[:space:]')"
+    [[ "${line_count}" == "1" ]] || fail "expected 1 stub cargo call for run_codecs.sh, got ${line_count}"
+    local line1
+    line1="$(sed -n '1p' "${log_file}")"
+    [[ "${line1}" == "${CODECS_DIR}"$'\t'"${expected_rf}"$'\t'*"run --release -- --iters 2 --corpus json --json --self-test" ]] || fail "run_codecs.sh RUSTFLAGS mismatch: got '${line1}', expected '${expected_rf}'"
+}
+
+check_codecs_rustflags "" "-C target-cpu=native"
+check_codecs_rustflags "-D warnings" "-D warnings -C target-cpu=native"
+check_codecs_rustflags "-C target-cpu=x86-64-v3" "-C target-cpu=x86-64-v3"
+check_codecs_rustflags "-C target-feature=+avx2" "-C target-feature=+avx2"
+pass "run_codecs.sh offline stub-cargo RUSTFLAGS propagation verified"
+
+# 5. Offline compile and smoke run against local marbhttp-body crate (zero crates.io access needed)
 BUILD_META="$(cd "${REPO_ROOT}" && cargo build --offline -p marbhttp-body --message-format=json 2>/dev/null | python3 -B -c '
 import json, os, sys
 rlib = ""
@@ -62,8 +107,6 @@ while IFS= read -r dir; do
     [[ -n "${dir}" ]] && LINK_ARGS+=(-L "dependency=${dir}")
 done < <(echo "${BUILD_META}" | tail -n +2)
 
-TMP_BIN="$(mktemp /tmp/codecs_ext_bench_XXXXXX)"
-trap 'rm -f "${TMP_BIN}"' EXIT
 rustc --edition 2024 -O "${CODECS_DIR}/src/main.rs" \
     --extern "marbhttp_body=${MARB_RLIB}" \
     "${LINK_ARGS[@]}" \
@@ -92,4 +135,12 @@ assert len(lines) == 21, f"expected header + 20 TSV rows, got {len(lines)}"
 assert lines[0].startswith("allocator\tcodec\tengine\t")
 ' || fail "codecs offline TSV smoke run failed"
 
-pass "codecs offline build & 20-row JSON/TSV smoke run verified"
+"${TMP_BIN}" --self-test --corpus web --json | python3 -B -c '
+import json, sys
+doc = json.load(sys.stdin)
+assert doc["schema_version"] == 1
+assert doc["corpus"] == "web"
+assert len(doc["results"]) == 20
+' || fail "codecs offline web corpus JSON smoke run failed"
+
+pass "codecs offline build & 20-row JSON/TSV + web corpus smoke run verified"

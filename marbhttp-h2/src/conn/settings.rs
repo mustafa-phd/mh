@@ -9,8 +9,8 @@ use crate::{
     frame::{encode_frame, encode_settings_pair_unchecked, encode_settings_unchecked, encode_settings_with_dyn, Frame, Setting, SettingId, DEFAULT_INITIAL_WINDOW_SIZE, MAX_WINDOW_SIZE, MIN_MAX_FRAME_SIZE},
     hpack::DEFAULT_HEADER_TABLE_SIZE,
     lifecycle::PendingLocalSettings,
+    sched::SmallBuf,
 };
-use alloc::vec::Vec;
 use marbhttp_header_secure::{
     binary_http::{as_dyn_sink, write_atomic},
     ByteSink,
@@ -412,7 +412,7 @@ impl H2Connection {
             hts_final: None,
             hts_shrunk: false,
         };
-        let (mut ext_buf, mut ext_n, mut ext_spill) = ([(0u16, 0u32); DEFAULT_MAX_SETTINGS_ENTRIES], 0usize, Vec::new());
+        let mut ext = SmallBuf::<(u16, u32), DEFAULT_MAX_SETTINGS_ENTRIES>::new((0, 0));
         for c in payload.as_chunks::<6>().0 {
             let s = Setting::from_bytes(c);
             if let Err(e) = s.validate() {
@@ -420,12 +420,7 @@ impl H2Connection {
                 return Err(e);
             }
             if let SettingId::Unknown(id) = s.id {
-                if ext_n < ext_buf.len() {
-                    ext_buf[ext_n] = (id, s.value);
-                    ext_n += 1;
-                } else {
-                    ext_spill.push((id, s.value));
-                }
+                ext.push((id, s.value));
                 continue;
             }
             st.apply_setting(s, eff_enc_hts, is_client)?;
@@ -438,14 +433,9 @@ impl H2Connection {
             self.check_stream_windows(min_delta, max_delta, false)?;
         }
         self.commit_remote_settings(st);
-        if ext_n > 0 {
+        if !ext.is_empty() {
             let c = self.cold_mut();
-            for &(id, val) in &ext_buf[..ext_n] {
-                c.record_remote_ext_setting(id, val);
-            }
-            for (id, val) in ext_spill {
-                c.record_remote_ext_setting(id, val);
-            }
+            ext.for_each(|(id, val)| c.record_remote_ext_setting(id, val));
         }
         if seen_iws && final_delta != 0 && !self.streams.is_empty() {
             let (cap, seed) = (self.streams.len().saturating_mul(2).max(256), self.stream_hash_seed());

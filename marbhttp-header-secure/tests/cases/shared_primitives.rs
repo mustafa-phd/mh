@@ -1,3 +1,4 @@
+use crate::common::with_sink;
 use marbhttp_header_secure::{
     _swar, as_dyn_sink,
     binary_http::{
@@ -13,13 +14,6 @@ use marbhttp_header_secure::{
 };
 #[cfg(feature = "alloc")]
 use marbhttp_header_secure::{uri::percent_encode_cow, HeaderMap};
-
-fn with_sink<const N: usize, R>(f: impl FnOnce(&mut SliceSink<'_>) -> R) -> (R, Vec<u8>) {
-    let mut buf = [0u8; N];
-    let mut sink = SliceSink::new(&mut buf);
-    let r = f(&mut sink);
-    (r, sink.as_slice().to_vec())
-}
 
 #[test]
 fn swar_eq_ascii_ci_no_delim_all_lengths() {

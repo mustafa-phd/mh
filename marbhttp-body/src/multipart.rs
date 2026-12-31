@@ -2349,10 +2349,16 @@ impl<P: MultipartEncodePolicy> MultipartEncoder<P> {
             b.push(b"\r\n")
         };
         let n = write_atomic(out, |out| -> Result<(), ME> {
-            let mut scratch = [0u8; 256];
-            let mut b = BatchSink::new(out, &mut scratch);
-            run(&mut b)?;
-            b.flush()
+            if out.is_unbounded() {
+                let mut b = BatchSink::new(out, &mut []);
+                run(&mut b)?;
+                b.flush()
+            } else {
+                let mut scratch = [0u8; 256];
+                let mut b = BatchSink::new(out, &mut scratch);
+                run(&mut b)?;
+                b.flush()
+            }
         })?;
         self.commit_part_base(n)
     }
@@ -2398,48 +2404,144 @@ impl<P: MultipartEncodePolicy> MultipartEncoder<P> {
         self.policy.commit_part(budget);
         Ok(n)
     }
-    #[inline]
-    fn write_segments_generic<S: ByteSink + ?Sized>(out: &mut S, segs: &[&[u8]]) -> Result<usize, ME> {
-        write_segments(out, segs)
+    #[inline(always)]
+    fn ct_segments(content_type: Option<&[u8]>) -> (&'static [u8], &[u8]) {
+        match content_type {
+            Some(ct) => (b"\r\nContent-Type: ", ct),
+            None => (b"", b""),
+        }
+    }
+    #[inline(always)]
+    fn charge_synthetic_cd_ct(&self, cd_len: usize, content_type: Option<&[u8]>) -> Result<P::PartBudget, ME> {
+        let mut budget = self.policy.begin_part(self.parts_started)?;
+        if P::CHARGE_SYNTHETIC_HEADERS {
+            self.policy.check_header(&mut budget, b"Content-Disposition", cd_len, Some(false), true)?;
+            if let Some(ct) = content_type {
+                self.policy.check_header(&mut budget, b"Content-Type", ct.len(), Some(false), true)?;
+            }
+        }
+        Ok(budget)
+    }
+    #[inline(always)]
+    fn finish_part(&mut self, n: usize, budget: P::PartBudget) -> Result<usize, ME> {
+        self.commit_part_base(n)?;
+        self.policy.commit_part(budget);
+        Ok(n)
     }
     #[inline]
     fn emit_form_part_fast<S: ByteSink + ?Sized>(&mut self, name: &[u8], filename: Option<&[u8]>, utf8_ext: bool, content_type: Option<&[u8]>, out: &mut S) -> Result<usize, ME> {
         self.policy.check_boundary()?;
         bail_if!(self.is_finished(), ME::AlreadyFinished);
-        let policy = self.policy;
-        let mut budget = policy.begin_part(self.parts_started)?;
-        if P::CHARGE_SYNTHETIC_HEADERS {
-            let cd_len = if utf8_ext {
-                let fb_len = filename.map_or(0, <[u8]>::len);
-                18usize.saturating_add(name.len()).saturating_add(32).saturating_add(fb_len.saturating_mul(2))
-            } else {
-                let mut len = 18usize.saturating_add(name.len());
-                if let Some(f) = filename {
-                    len = len.saturating_add(13).saturating_add(f.len());
-                }
-                len
-            };
-            policy.check_header(&mut budget, b"Content-Disposition", cd_len, Some(false), true)?;
-            if let Some(ct) = content_type {
-                policy.check_header(&mut budget, b"Content-Type", ct.len(), Some(false), true)?;
-            }
-        }
+        let cd_len = if utf8_ext {
+            50usize.saturating_add(name.len()).saturating_add(filename.map_or(0, <[u8]>::len).saturating_mul(2))
+        } else {
+            18usize.saturating_add(name.len()).saturating_add(filename.map_or(0, |f| 13usize.saturating_add(f.len())))
+        };
+        let budget = self.charge_synthetic_cd_ct(cd_len, content_type)?;
         let (fn_pre, fn_val, fn_ext_pre, fn_ext_val, fn_suf) = match (filename, utf8_ext) {
             (Some(f), true) => (b"; filename=\"".as_slice(), f, b"\"; filename*=UTF-8''".as_slice(), f, b"".as_slice()),
             (Some(f), false) => (b"; filename=\"".as_slice(), f, b"".as_slice(), b"".as_slice(), b"\"".as_slice()),
             (None, _) => (b"".as_slice(), b"".as_slice(), b"".as_slice(), b"".as_slice(), b"".as_slice()),
         };
-        let (ct_pre, ct_val) = match content_type {
-            Some(ct) => (b"\r\nContent-Type: ".as_slice(), ct),
-            None => (b"".as_slice(), b"".as_slice()),
+        let (ct_pre, ct_val) = Self::ct_segments(content_type);
+        let n = write_segments(out, &[self.delim_prefix(), self.boundary(), b"\r\nContent-Disposition: form-data; name=\"", name, b"\"", fn_pre, fn_val, fn_ext_pre, fn_ext_val, fn_suf, ct_pre, ct_val, b"\r\n\r\n"])?;
+        self.finish_part(n, budget)
+    }
+    #[inline]
+    fn escaped_quoted_len(s: &[u8], mut i: usize) -> Result<usize, ME> {
+        let mut extra = 0usize;
+        while i < s.len() {
+            bail_if!(is_strict_ctl(s[i]), ME::InvalidField);
+            extra = extra.checked_add(1).ok_or(ME::SinkOverflow)?;
+            i += 1;
+            i += scan_param_clean_swar(&s[i..]);
+        }
+        s.len().checked_add(extra).ok_or(ME::SinkOverflow)
+    }
+    #[inline]
+    fn write_escaped_quoted_to(dst: &mut [u8], p: &mut usize, s: &[u8], mut i: usize) {
+        if i > 0 {
+            dst[*p..*p + i].copy_from_slice(&s[..i]);
+            *p += i;
+        }
+        while i < s.len() {
+            dst[*p] = b'\\';
+            dst[*p + 1] = s[i];
+            *p += 2;
+            i += 1;
+            let run = scan_param_clean_swar(&s[i..]);
+            if run > 0 {
+                dst[*p..*p + run].copy_from_slice(&s[i..i + run]);
+                *p += run;
+                i += run;
+            }
+        }
+    }
+    #[inline]
+    fn emit_form_part_escaped_fast<S: ByteSink + ?Sized>(&mut self, name: &[u8], name_clean: usize, filename: Option<(&[u8], usize)>, content_type: Option<&[u8]>, out: &mut S) -> Result<usize, ME> {
+        self.policy.check_boundary()?;
+        bail_if!(self.is_finished(), ME::AlreadyFinished);
+        let name_esc = Self::escaped_quoted_len(name, name_clean)?;
+        let fn_esc = match filename {
+            Some((f, c)) => Some(Self::escaped_quoted_len(f, c)?),
+            None => None,
         };
-        let n = Self::write_segments_generic(
-            out,
-            &[self.delim_prefix(), self.boundary(), b"\r\nContent-Disposition: form-data; name=\"", name, b"\"", fn_pre, fn_val, fn_ext_pre, fn_ext_val, fn_suf, ct_pre, ct_val, b"\r\n\r\n"],
-        )?;
-        self.commit_part_base(n)?;
-        self.policy.commit_part(budget);
-        Ok(n)
+        let cd_len = 18usize.saturating_add(name_esc).saturating_add(fn_esc.map_or(0, |fl| 13usize.saturating_add(fl)));
+        let budget = self.charge_synthetic_cd_ct(cd_len, content_type)?;
+        let (delim, bnd) = (self.delim_prefix(), self.boundary());
+        let (ct_pre, ct_val) = Self::ct_segments(content_type);
+        let fn_total = fn_esc.map_or(0, |fl| 13usize.saturating_add(fl));
+        let total = delim
+            .len()
+            .checked_add(bnd.len())
+            .and_then(|n| n.checked_add(40 + 1 + 4))
+            .and_then(|n| n.checked_add(name_esc))
+            .and_then(|n| n.checked_add(fn_total))
+            .and_then(|n| n.checked_add(ct_pre.len()))
+            .and_then(|n| n.checked_add(ct_val.len()))
+            .ok_or(ME::SinkOverflow)?;
+        if let Some(dst) = out.try_claim_slice(total) {
+            let mut p = 0usize;
+            for s in [delim, bnd, b"\r\nContent-Disposition: form-data; name=\""] {
+                if !s.is_empty() {
+                    dst[p..p + s.len()].copy_from_slice(s);
+                    p += s.len();
+                }
+            }
+            Self::write_escaped_quoted_to(dst, &mut p, name, name_clean);
+            dst[p] = b'"';
+            p += 1;
+            if let Some((f, c)) = filename {
+                dst[p..p + 12].copy_from_slice(b"; filename=\"");
+                p += 12;
+                Self::write_escaped_quoted_to(dst, &mut p, f, c);
+                dst[p] = b'"';
+                p += 1;
+            }
+            for s in [ct_pre, ct_val, b"\r\n\r\n".as_slice()] {
+                if !s.is_empty() {
+                    dst[p..p + s.len()].copy_from_slice(s);
+                    p += s.len();
+                }
+            }
+            return self.finish_part(total, budget);
+        }
+        let n = write_atomic(out, |out| -> Result<(), ME> {
+            out.reserve(total);
+            let mut dyn_out = marbhttp_header_secure::binary_http::as_dyn_sink(out);
+            let mut b = BatchSink::new(&mut dyn_out, &mut []);
+            b.put(&[delim, bnd, b"\r\nContent-Disposition: form-data; name=\""])?;
+            push_escaped_quoted_from(name, name_clean, &mut b)?;
+            b.push(b"\"")?;
+            if let Some((f, c)) = filename {
+                b.push(b"; filename=\"")?;
+                push_escaped_quoted_from(f, c, &mut b)?;
+                b.push(b"\"")?;
+            }
+            b.put(&[ct_pre, ct_val, b"\r\n\r\n"])?;
+            b.flush()
+        })?;
+        self.finish_part(n, budget)
     }
     #[inline]
     fn encode_utf8_suffix_stack<const N: usize, const M: usize>(suf: &[u8], fb_buf: &mut [u8; N], ext_buf: &mut [u8; M]) -> Result<usize, ME> {
@@ -2461,55 +2563,13 @@ impl<P: MultipartEncodePolicy> MultipartEncoder<P> {
     }
     #[inline]
     fn emit_form_part_utf8_fast<S: ByteSink + ?Sized>(&mut self, name: &[u8], fb: &[u8], pref: usize, content_type: Option<&[u8]>, out: &mut S) -> Result<usize, ME> {
-        const STACK_SUF_MAX: usize = 256;
         self.policy.check_boundary()?;
         bail_if!(self.is_finished(), ME::AlreadyFinished);
         bail_if!(!is_safe_quoted_param(name), ME::InvalidField);
         bail_if!(content_type.is_some_and(|ct| ct.is_empty() || !value_control_free(ct)), ME::InvalidField);
-        let suf = &fb[pref..];
-        if suf.len() > STACK_SUF_MAX {
-            return self.emit_form_part_utf8_long(name, fb, pref, content_type, out);
-        }
-        let (mut fb_buf, mut ext_buf) = ([0u8; STACK_SUF_MAX], [0u8; STACK_SUF_MAX * 3]);
-        let ext_pos = Self::encode_utf8_suffix_stack(suf, &mut fb_buf, &mut ext_buf)?;
-        let ext_len = pref.checked_add(ext_pos).ok_or(ME::SinkOverflow)?;
-        let policy = self.policy;
-        let mut budget = policy.begin_part(self.parts_started)?;
-        if P::CHARGE_SYNTHETIC_HEADERS {
-            let cd_len = 50usize.saturating_add(name.len()).saturating_add(fb.len()).saturating_add(ext_len);
-            policy.check_header(&mut budget, b"Content-Disposition", cd_len, Some(false), true)?;
-            if let Some(ct) = content_type {
-                policy.check_header(&mut budget, b"Content-Type", ct.len(), Some(false), true)?;
-            }
-        }
-        let (ct_pre, ct_val) = match content_type {
-            Some(ct) => (b"\r\nContent-Type: ".as_slice(), ct),
-            None => (b"".as_slice(), b"".as_slice()),
-        };
-        let n = Self::write_segments_generic(
-            out,
-            &[
-                self.delim_prefix(),
-                self.boundary(),
-                b"\r\nContent-Disposition: form-data; name=\"",
-                name,
-                b"\"; filename=\"",
-                &fb[..pref],
-                &fb_buf[..suf.len()],
-                b"\"; filename*=UTF-8''",
-                &fb[..pref],
-                &ext_buf[..ext_pos],
-                ct_pre,
-                ct_val,
-                b"\r\n\r\n",
-            ],
-        )?;
-        self.commit_part_base(n)?;
-        self.policy.commit_part(budget);
-        Ok(n)
+        self.emit_form_part_utf8_long(name, fb, pref, content_type, out)
     }
-    #[cold]
-    #[inline(never)]
+    #[inline]
     fn emit_form_part_utf8_long<S: ByteSink + ?Sized>(&mut self, name: &[u8], fb: &[u8], pref: usize, content_type: Option<&[u8]>, out: &mut S) -> Result<usize, ME> {
         let suf = &fb[pref..];
         let mut ext_extra = 0usize;
@@ -2520,20 +2580,10 @@ impl<P: MultipartEncodePolicy> MultipartEncoder<P> {
             }
         }
         let ext_len = fb.len().checked_add(ext_extra).ok_or(ME::SinkOverflow)?;
-        let policy = self.policy;
-        let mut budget = policy.begin_part(self.parts_started)?;
-        if P::CHARGE_SYNTHETIC_HEADERS {
-            let cd_len = 50usize.saturating_add(name.len()).saturating_add(fb.len()).saturating_add(ext_len);
-            policy.check_header(&mut budget, b"Content-Disposition", cd_len, Some(false), true)?;
-            if let Some(ct) = content_type {
-                policy.check_header(&mut budget, b"Content-Type", ct.len(), Some(false), true)?;
-            }
-        }
+        let cd_len = 50usize.saturating_add(name.len()).saturating_add(fb.len()).saturating_add(ext_len);
+        let budget = self.charge_synthetic_cd_ct(cd_len, content_type)?;
         let (delim, bnd) = (self.delim_prefix(), self.boundary());
-        let (ct_pre, ct_val) = match content_type {
-            Some(ct) => (b"\r\nContent-Type: ".as_slice(), ct),
-            None => (b"".as_slice(), b"".as_slice()),
-        };
+        let (ct_pre, ct_val) = Self::ct_segments(content_type);
         let total = delim
             .len()
             .checked_add(bnd.len())
@@ -2580,9 +2630,7 @@ impl<P: MultipartEncodePolicy> MultipartEncoder<P> {
                     p += s.len();
                 }
             }
-            self.commit_part_base(total)?;
-            self.policy.commit_part(budget);
-            return Ok(total);
+            return self.finish_part(total, budget);
         }
         let n = write_atomic(out, |out| -> Result<(), ME> {
             out.reserve(total);
@@ -2604,9 +2652,7 @@ impl<P: MultipartEncodePolicy> MultipartEncoder<P> {
             }
             Ok(())
         })?;
-        self.commit_part_base(n)?;
-        self.policy.commit_part(budget);
-        Ok(n)
+        self.finish_part(n, budget)
     }
     #[inline]
     fn write_safe_q_escaped<const CHECK_CTL: bool>(fb: &[u8], pref: usize, mut push_slice: impl FnMut(&[u8]) -> Result<(), ME>) -> Result<(), ME> {
@@ -2652,7 +2698,7 @@ impl<P: MultipartEncodePolicy> MultipartEncoder<P> {
             return b.put(&[b"; filename=\"", fb, b"\"; filename*=UTF-8''", fb]);
         }
         let suf = &fb[pref..];
-        if suf.len() <= STACK_SUF_MAX {
+        if !b.buf.is_empty() && suf.len() <= STACK_SUF_MAX {
             let (mut fb_buf, mut ext_buf) = ([0u8; STACK_SUF_MAX], [0u8; STACK_SUF_MAX * 3]);
             let ext_pos = Self::encode_utf8_suffix_stack(suf, &mut fb_buf, &mut ext_buf)?;
             return b.put(&[b"; filename=\"", &fb[..pref], &fb_buf[..suf.len()], b"\"; filename*=UTF-8''", &fb[..pref], &ext_buf[..ext_pos]]);
@@ -2810,9 +2856,12 @@ impl<P: MultipartEncodePolicy> MultipartEncoder<P> {
         let first_extra = extra.next();
         let name_clean = scan_param_clean_swar(name);
         let fn_clean = filename.map(scan_param_clean_swar);
-        if first_extra.is_none() && name_clean == name.len() && filename.zip(fn_clean).is_none_or(|(f, c)| c == f.len()) {
+        if first_extra.is_none() {
             bail_if!(content_type.is_some_and(|ct| ct.is_empty() || !value_control_free(ct)), ME::InvalidField);
-            return self.emit_form_part_fast(name, filename, false, content_type, out);
+            if name_clean == name.len() && filename.zip(fn_clean).is_none_or(|(f, c)| c == f.len()) {
+                return self.emit_form_part_fast(name, filename, false, content_type, out);
+            }
+            return self.emit_form_part_escaped_fast(name, name_clean, filename.zip(fn_clean), content_type, out);
         }
         let mut sink = marbhttp_header_secure::binary_http::as_dyn_sink(out);
         self.emit_form_part_dyn(content_type, first_extra.into_iter().chain(extra), &mut sink, |b| {

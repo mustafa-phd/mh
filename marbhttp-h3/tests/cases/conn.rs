@@ -16,20 +16,13 @@ use wt::{wt_cfg, wt_req_hdrs as wt_connect_req, wt_settings};
 mod suite {
 
     use super::req5;
-    use crate::common::{self, cli, cli_cfg, drv_tr, feed_bidi, feed_bidi_ok, feed_uni, feed_uni_ok, mk_data, mk_hdr_frame, mk_hdrs, mk_hdrs_raw, mk_req, mk_settings, mk_uni, req4, setting, srv, srv_cfg, MockTransport};
+    use crate::common::{
+        self, cli, cli_cfg, drv_tr, feed_bidi, feed_bidi_ok, feed_uni, feed_uni_ok, flush_all, mk_data, mk_hdr_frame, mk_hdrs, mk_hdrs_raw, mk_req, mk_settings, mk_st, mk_uni, req4, setting, srv, srv_cfg, MockTransport,
+    };
     use crate::qpack_pair::{exchange_ctrl, hdrs_eq, QpackPair};
     use crate::wt::setup_driver_pair;
     use marbhttp_h3::*;
     use marbhttp_header_secure::{SecureConfig, SecureError};
-
-    fn flush_all(d: &mut H3TransportDriver, t: &mut MockTransport) {
-        while d.has_pending_writes() {
-            d.flush_pending(t).unwrap();
-        }
-    }
-    fn mk_st(s: &[u8]) -> Vec<u8> {
-        mk_hdrs(&[(b":status", s)])
-    }
 
     fn enc_dinst(inst: QpackDecoderInstruction) -> Vec<u8> {
         let mut o = Vec::new();

@@ -615,26 +615,13 @@ mod alloc_transcode {
                         }
                         return Ok(CodecProgress { consumed: 0, produced: 0, finished: true });
                     }
-                    if mid.buf.len() < 8192 {
-                        mid.buf.resize(8192, 0);
-                    }
                     let (mut in_pos, mut out_pos) = (0usize, 0usize);
                     loop {
                         // 1. Drain any decoded bytes from `mid` into `enc` -> `output`.
-                        if !mid.is_empty() || *dec_done {
-                            let ep = match enc.process(mid.buffered(), &mut output[out_pos..], *dec_done) {
-                                Ok(p) => p,
-                                Err(e) => {
-                                    *err = Some(e);
-                                    return Err(e);
-                                }
-                            };
-                            mid.pos += ep.consumed;
+                        while !mid.is_empty() || *dec_done {
+                            let ep = enc.process(mid.readable(), &mut output[out_pos..], *dec_done).inspect_err(|&e| *err = Some(e))?;
+                            mid.consume(ep.consumed);
                             out_pos += ep.produced;
-                            if mid.pos == mid.filled {
-                                mid.pos = 0;
-                                mid.filled = 0;
-                            }
                             if ep.finished {
                                 if in_pos < input.len() {
                                     *err = Some(CE::InvalidData);
@@ -642,43 +629,19 @@ mod alloc_transcode {
                                 }
                                 return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: true });
                             }
-                            if out_pos == output.len() {
+                            if out_pos == output.len() || (ep.consumed == 0 && ep.produced == 0) {
                                 return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: false });
-                            }
-                            if !mid.is_empty() && ep.consumed == 0 && ep.produced == 0 {
-                                return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: false });
-                            }
-                            if *dec_done {
-                                if ep.consumed == 0 && ep.produced == 0 {
-                                    return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: false });
-                                }
-                                continue;
                             }
                         }
 
                         // 2. Decode more bytes from `input` into `mid`.
-                        if mid.pos > 0 && mid.pos < mid.filled {
-                            let rem = mid.filled - mid.pos;
-                            mid.buf.copy_within(mid.pos..mid.filled, 0);
-                            mid.pos = 0;
-                            mid.filled = rem;
-                        } else if mid.pos == mid.filled {
-                            mid.pos = 0;
-                            mid.filled = 0;
-                        }
-                        let dst = &mut mid.buf[mid.filled..];
+                        let dst = mid.writable();
                         if dst.is_empty() {
                             return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: false });
                         }
-                        let dp = match dec.process(&input[in_pos..], dst, is_eof) {
-                            Ok(p) => p,
-                            Err(e) => {
-                                *err = Some(e);
-                                return Err(e);
-                            }
-                        };
+                        let dp = dec.process(&input[in_pos..], dst, is_eof).inspect_err(|&e| *err = Some(e))?;
                         in_pos += dp.consumed;
-                        mid.filled += dp.produced;
+                        mid.commit(dp.produced);
                         if dp.finished {
                             *dec_done = true;
                             continue;
@@ -705,30 +668,14 @@ mod alloc_transcode {
                     }
                     let mut out_pos = 0usize;
                     if !mid.is_empty() {
-                        let ep = match enc.process(mid.buffered(), output, false) {
-                            Ok(p) => p,
-                            Err(e) => {
-                                *err = Some(e);
-                                return Err(e);
-                            }
-                        };
-                        mid.pos += ep.consumed;
+                        let ep = enc.process(mid.readable(), output, false).inspect_err(|&e| *err = Some(e))?;
+                        mid.consume(ep.consumed);
                         out_pos += ep.produced;
-                        if mid.pos == mid.filled {
-                            mid.pos = 0;
-                            mid.filled = 0;
-                        }
                         if !mid.is_empty() {
                             return Ok(CodecProgress { consumed: 0, produced: out_pos, finished: false });
                         }
                     }
-                    let fp = match enc.sync_flush(&mut output[out_pos..]) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            *err = Some(e);
-                            return Err(e);
-                        }
-                    };
+                    let fp = enc.sync_flush(&mut output[out_pos..]).inspect_err(|&e| *err = Some(e))?;
                     Ok(CodecProgress { consumed: 0, produced: out_pos + fp.produced, finished: fp.finished })
                 }
             }
@@ -752,8 +699,7 @@ mod alloc_transcode {
                 TranscoderMode::Pipeline { dec, enc, mid, dec_done, err } => {
                     dec.reset();
                     enc.reset();
-                    mid.pos = 0;
-                    mid.filled = 0;
+                    mid.reset();
                     *dec_done = false;
                     *err = None;
                 }
@@ -814,6 +760,8 @@ mod alloc_transcode {
         }
     }
 
+    type TranscodeFrameRes<B> = Result<Option<BodyFrame<TranscodeData<<B as Body>::Data>, <B as Body>::Trailers>>, crate::codec::CodecBodyError<<B as Body>::Error>>;
+
     impl<B: Body, C, const OUT: usize> TranscodeBody<B, C, OUT> {
         /// Wraps `inner` in zero-copy pass-through mode.
         #[inline(always)]
@@ -831,6 +779,34 @@ mod alloc_transcode {
         #[inline(always)]
         pub const fn is_pass_through(&self) -> bool {
             matches!(self.inner, TranscodeBodyInner::PassThrough(_))
+        }
+
+        /// Wraps this [`TranscodeBody`] in [`FallibleTranscodeBody`] so any fallible inner body error
+        /// `B::Error` is preserved as [`crate::codec::CodecBodyError<B::Error>`] without requiring a
+        /// [`crate::codec::CodecBodyErrorMap`] impl.
+        #[inline(always)]
+        pub const fn into_fallible(self) -> FallibleTranscodeBody<B, C, OUT> {
+            FallibleTranscodeBody(self)
+        }
+
+        /// Pulls the next frame, preserving any fallible inner body error as [`crate::codec::CodecBodyError<B::Error>`].
+        pub fn next_frame_fallible(&mut self) -> TranscodeFrameRes<B>
+        where
+            B::Data: AsRef<[u8]>,
+            C: StreamCodec,
+        {
+            match &mut self.inner {
+                TranscodeBodyInner::PassThrough(b) => match b.next_frame().map_err(crate::codec::CodecBodyError::Inner)? {
+                    Some(BodyFrame::Data(d)) => Ok(Some(BodyFrame::Data(TranscodeData::PassThrough(d)))),
+                    Some(BodyFrame::Trailers(t)) => Ok(Some(BodyFrame::Trailers(t))),
+                    None => Ok(None),
+                },
+                TranscodeBodyInner::Coded(cb) => match cb.next_frame_fallible()? {
+                    Some(BodyFrame::Data(v)) => Ok(Some(BodyFrame::Data(TranscodeData::Transcoded(v)))),
+                    Some(BodyFrame::Trailers(t)) => Ok(Some(BodyFrame::Trailers(t))),
+                    None => Ok(None),
+                },
+            }
         }
     }
 
@@ -855,26 +831,18 @@ mod alloc_transcode {
     where
         B: Body,
         B::Data: AsRef<[u8]>,
-        B::Error: Into<CE>,
+        B::Error: crate::codec::CodecBodyErrorMap,
         C: StreamCodec,
     {
         type Data = TranscodeData<B::Data>;
         type Trailers = B::Trailers;
-        type Error = CE;
+        type Error = <B::Error as crate::codec::CodecBodyErrorMap>::Error;
 
         fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
-            match &mut self.inner {
-                TranscodeBodyInner::PassThrough(b) => match b.next_frame().map_err(Into::into)? {
-                    Some(BodyFrame::Data(d)) => Ok(Some(BodyFrame::Data(TranscodeData::PassThrough(d)))),
-                    Some(BodyFrame::Trailers(t)) => Ok(Some(BodyFrame::Trailers(t))),
-                    None => Ok(None),
-                },
-                TranscodeBodyInner::Coded(cb) => match cb.next_frame()? {
-                    Some(BodyFrame::Data(v)) => Ok(Some(BodyFrame::Data(TranscodeData::Transcoded(v)))),
-                    Some(BodyFrame::Trailers(t)) => Ok(Some(BodyFrame::Trailers(t))),
-                    None => Ok(None),
-                },
-            }
+            self.next_frame_fallible().map_err(|err| match err {
+                crate::codec::CodecBodyError::Inner(e) => <B::Error as crate::codec::CodecBodyErrorMap>::from_inner(e),
+                crate::codec::CodecBodyError::Codec(e) => <B::Error as crate::codec::CodecBodyErrorMap>::from_codec(e),
+            })
         }
 
         #[inline(always)]
@@ -893,7 +861,81 @@ mod alloc_transcode {
             }
         }
     }
+
+    /// Zero-cost wrapper around [`TranscodeBody`] that implements [`Body`] with
+    /// [`crate::codec::CodecBodyError<B::Error>`] for any inner body error type `B::Error`.
+    pub struct FallibleTranscodeBody<B: Body, C = ContentTranscoder, const OUT: usize = 8192>(TranscodeBody<B, C, OUT>);
+
+    impl<B, C, const OUT: usize> core::fmt::Debug for FallibleTranscodeBody<B, C, OUT>
+    where
+        B: Body + core::fmt::Debug,
+        B::Data: core::fmt::Debug,
+        B::Trailers: core::fmt::Debug,
+        C: core::fmt::Debug,
+    {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_tuple("FallibleTranscodeBody").field(&self.0).finish()
+        }
+    }
+
+    impl<B: Body, C, const OUT: usize> FallibleTranscodeBody<B, C, OUT> {
+        /// Returns a shared reference to the underlying [`TranscodeBody`].
+        #[inline(always)]
+        pub const fn get_ref(&self) -> &TranscodeBody<B, C, OUT> {
+            &self.0
+        }
+
+        /// Returns a mutable reference to the underlying [`TranscodeBody`].
+        #[inline(always)]
+        pub const fn get_mut(&mut self) -> &mut TranscodeBody<B, C, OUT> {
+            &mut self.0
+        }
+
+        /// Unwraps and returns the underlying [`TranscodeBody`].
+        #[inline]
+        pub fn into_inner(self) -> TranscodeBody<B, C, OUT> {
+            self.0
+        }
+    }
+
+    impl<B, C, const OUT: usize> Body for FallibleTranscodeBody<B, C, OUT>
+    where
+        B: Body,
+        B::Data: AsRef<[u8]>,
+        C: StreamCodec,
+    {
+        type Data = TranscodeData<B::Data>;
+        type Trailers = B::Trailers;
+        type Error = crate::codec::CodecBodyError<B::Error>;
+
+        #[inline]
+        fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
+            self.0.next_frame_fallible()
+        }
+
+        #[inline(always)]
+        fn is_end_stream(&self) -> bool {
+            match &self.0.inner {
+                TranscodeBodyInner::PassThrough(b) => b.is_end_stream(),
+                TranscodeBodyInner::Coded(cb) => cb.is_done(),
+            }
+        }
+
+        #[inline(always)]
+        fn size_hint(&self) -> SizeHint {
+            match &self.0.inner {
+                TranscodeBodyInner::PassThrough(b) => b.size_hint(),
+                TranscodeBodyInner::Coded(cb) => {
+                    if cb.is_done() {
+                        SizeHint::with_exact(0)
+                    } else {
+                        SizeHint::default()
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(feature = "alloc")]
-pub use alloc_transcode::{ContentTranscoder, TranscodeBody, TranscodeData};
+pub use alloc_transcode::{ContentTranscoder, FallibleTranscodeBody, TranscodeBody, TranscodeData};

@@ -39,15 +39,15 @@ pub use crate::body::{
 #[cfg(feature = "alloc")]
 pub use crate::body::{BoxBody, Collect, IntoCollectedTrailers, LocalBoxBody, ReplayBody, SyncBoxBody};
 pub use crate::codec::{
-    adler32_update, crc32_update, is_compressible_content_type, negotiate_transcoding, parse_dcb_header, parse_dcz_header, AcceptEncoding, AllowedEncodings, BoundedDecoder, CodecError, CodecProgress, ContentEncoding,
-    DecompressionGuard, DecompressionGuardConfig, HeaderUpdates, IdentityCodec, StreamCodec, TranscodeAction, TranscodePlan, TranscodePolicy, DCB_MAGIC, DCZ_MAGIC, DEFAULT_ENCODING_PREFERENCE,
-    DEFAULT_MAX_BROTLI_WINDOW_BYTES, DEFAULT_MAX_ENCODING_DEPTH, DEFAULT_MAX_GZIP_HEADER_BYTES, DEFAULT_MAX_ZSTD_WINDOW_BYTES, DEFAULT_MIN_COMPRESS_BYTES,
+    adler32_update, crc32_update, is_compressible_content_type, negotiate_transcoding, parse_dcb_header, parse_dcz_header, AcceptEncoding, AllowedEncodings, BoundedDecoder, CodecBodyError, CodecBodyErrorMap, CodecError,
+    CodecProgress, ContentEncoding, DecompressionGuard, DecompressionGuardConfig, HeaderUpdates, IdentityCodec, StreamCodec, TranscodeAction, TranscodePlan, TranscodePolicy, DCB_MAGIC, DCZ_MAGIC,
+    DEFAULT_ENCODING_PREFERENCE, DEFAULT_MAX_BROTLI_WINDOW_BYTES, DEFAULT_MAX_ENCODING_DEPTH, DEFAULT_MAX_GZIP_HEADER_BYTES, DEFAULT_MAX_ZSTD_WINDOW_BYTES, DEFAULT_MIN_COMPRESS_BYTES,
 };
 #[cfg(feature = "alloc")]
 pub use crate::codec::{
     parse_content_encoding, BrotliDecoder, BrotliEncoder, BrotliSharedDictionary, CodecBody, CompressionLevel, ContentEncodingDecoder, ContentEncodingEncoder, ContentTranscoder, DcbDecoder, DcbEncoder, DczDecoder,
-    DczEncoder, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, GzipHeader, GzipHeaderBuilder, TranscodeBody, TranscodeData, ZlibDecoder, ZlibEncoder, ZstdDecoder, ZstdDecoderDictionary, ZstdEncoder,
-    ZstdEncoderDictionary, DEFAULT_MAX_BROTLI_DICT_BYTES, DEFAULT_MAX_ZSTD_DICT_BYTES,
+    DczEncoder, DeflateDecoder, DeflateEncoder, FallibleCodecBody, FallibleTranscodeBody, GzipDecoder, GzipEncoder, GzipHeader, GzipHeaderBuilder, TranscodeBody, TranscodeData, ZlibDecoder, ZlibEncoder, ZstdDecoder,
+    ZstdDecoderDictionary, ZstdEncoder, ZstdEncoderDictionary, DEFAULT_MAX_BROTLI_DICT_BYTES, DEFAULT_MAX_ZSTD_DICT_BYTES,
 };
 #[cfg(feature = "std")]
 pub use crate::codec::{CodecReader, CodecWriter};
@@ -1875,13 +1875,10 @@ fn scan_short_trailer_line<const CHECK_CTL: bool>(lim: &[u8]) -> Option<(usize, 
 pub fn scan_trailer_line_fast<const CHECK_CTL: bool>(rem: &[u8], max_line: usize, max_name: usize, strict_crlf: bool) -> Option<(usize, usize, usize)> {
     let lim = if rem.len() <= max_line { rem } else { &rem[..max_line + 1] };
     let (col, eol) = if let (Some(c0), Some(c_last)) = (lim.first_chunk::<32>(), lim.last_chunk::<32>()) {
-        let m0 = mask_eol32::<CHECK_CTL>(c0);
-        let eol = if m0 != 0 {
-            m0.trailing_zeros() as usize
-        } else if let Some(c1) = lim[32..].first_chunk::<32>() {
-            let m1 = mask_eol32::<CHECK_CTL>(c1);
-            if m1 != 0 {
-                32 + m1.trailing_zeros() as usize
+        let eol = if let Some(c1) = lim[32..].first_chunk::<32>() {
+            let m64 = u64::from(mask_eol32::<CHECK_CTL>(c0)) | (u64::from(mask_eol32::<CHECK_CTL>(c1)) << 32);
+            if m64 != 0 {
+                m64.trailing_zeros() as usize
             } else if let Some(c2) = lim[64..].first_chunk::<32>() {
                 let m2 = mask_eol32::<CHECK_CTL>(c2);
                 if m2 != 0 {
@@ -1901,11 +1898,16 @@ pub fn scan_trailer_line_fast<const CHECK_CTL: bool>(rem: &[u8], max_line: usize
                 lim.len() - 32 + m1.trailing_zeros() as usize
             }
         } else {
-            let m1 = mask_eol32::<CHECK_CTL>(c_last);
-            if m1 == 0 {
-                return None;
+            let m0 = mask_eol32::<CHECK_CTL>(c0);
+            if m0 != 0 {
+                m0.trailing_zeros() as usize
+            } else {
+                let m1 = mask_eol32::<CHECK_CTL>(c_last);
+                if m1 == 0 {
+                    return None;
+                }
+                lim.len() - 32 + m1.trailing_zeros() as usize
             }
-            lim.len() - 32 + m1.trailing_zeros() as usize
         };
         let col = if CHECK_CTL {
             let (chunks16, _) = c0.as_chunks::<16>();
@@ -2467,6 +2469,18 @@ enum SlowChunkEnd {
 fn noop_trailer(_: Trailer<'_>) {}
 
 #[cold]
+#[inline(always)]
+fn parse_chunk_size_fallback(rem: &[u8], eff_me: usize, st: bool) -> R<(u64, &[u8], usize)> {
+    if rem.len() >= 3 && rem[0] == b'0' && starts_with_crlf(&rem[1..]) {
+        return Ok((0, &rem[3..], 0));
+    }
+    if maybe_long_chunk_hdr(rem)
+        && let Some((sz, hdr, ext)) = parse_chunk_hdr_long(rem, eff_me)
+    {
+        return Ok((sz, &rem[hdr..], ext));
+    }
+    parse_chunk_size_slow_ext(rem, eff_me, st)
+}
 #[inline(never)]
 fn decode_chunked_slow_core<'a>(
     chk: bool, buf: &'a [u8], mut rem: &'a [u8], (mb, me, mut rem_max, mut rem_ext_total, st, no_limit): (u64, usize, u64, usize, bool, bool), on_data: &mut dyn FnMut(&'a [u8]),
@@ -2481,9 +2495,6 @@ fn decode_chunked_slow_core<'a>(
             let end = buf.len() - rem.len() + 5;
             return if chk && overhead_exceeded(end as u64, dec) { Err(BE::OverheadTooLarge) } else { Ok(SlowChunkEnd::Empty(end)) };
         }
-        if rem.len() >= 3 && rem[0] == b'0' && starts_with_crlf(&rem[1..]) {
-            return Ok(SlowChunkEnd::Trailers(buf.len() - rem.len() + 3, dec));
-        }
         if let Some((sz, hdr, _, ext_used)) = parse_chunk_hdr_fast(rem, me.min(rem_ext_total)) {
             let (end, step) = (hdr + sz, hdr + sz + 2);
             if (no_limit || (sz as u64) <= rem_max) && step <= rem.len() && u16::from_le_bytes([rem[end], rem[end + 1]]) == CRLF_U16 {
@@ -2494,7 +2505,7 @@ fn decode_chunked_slow_core<'a>(
                 continue;
             }
         }
-        let (sz, after, ext_used) = match parse_chunk_size_slow_ext(rem, me.min(rem_ext_total), st) {
+        let (sz, after, ext_used) = match parse_chunk_size_fallback(rem, me.min(rem_ext_total), st) {
             Ok(v) => v,
             Err(BE::Incomplete) => return Err(inc_err(buf.len() as u64, dec)),
             Err(e) => return Err(e),
@@ -2579,9 +2590,13 @@ impl UniformChunkMatcher {
         (hdr_xor0(c.0, ch) | hdr_xor0(c.1, ch)) | (hdr_xor0(c.2, ch) | hdr_xor0(c.3, ch))
     }
     #[inline(always)]
+    fn valid_step(self, sz: usize) -> bool {
+        (9..=0x10010).contains(&self.step) && self.p0 <= 8 && self.p0 + sz == self.step
+    }
+    #[inline(always)]
     fn scan_uniform_run<'a, const TRACK_MAX: bool, const CHECK_LIMIT: bool>(self, mut rem: &'a [u8], sz: usize, rem_max: &mut u64, mut on_chunk: impl FnMut(&'a [u8])) -> &'a [u8] {
         let (ch, cmask, p0, step) = (self.ch, self.cmask, self.p0, self.step);
-        if !(9..=0x10010).contains(&step) || p0 > 8 || p0 + sz != step {
+        if !self.valid_step(sz) {
             return rem;
         }
         let (step2, step4, step8) = (step * 2, step * 4, step * 8);
@@ -2644,16 +2659,16 @@ impl UniformChunkMatcher {
         }
         rem
     }
-    #[inline]
-    fn scan_uniform_run_in_place(self, buf: &mut [u8], mut de: usize, mut w: usize, sz: usize, rem_max: &mut u64) -> (usize, usize) {
+    #[inline(always)]
+    fn scan_uniform_run_in_place<const CHECK_LIMIT: bool>(self, buf: &mut [u8], mut de: usize, mut w: usize, sz: usize, rem_max: &mut u64) -> (usize, usize) {
         let (ch, cmask, p0, step) = (self.ch, self.cmask, self.p0, self.step);
-        if !(9..=0x10010).contains(&step) || p0 > 8 || p0 + sz != step {
+        if !self.valid_step(sz) {
             return (de, w);
         }
         let len = buf.len();
         let (step2, step4, step8) = (step * 2, step * 4, step * 8);
         let sz64 = sz as u64;
-        while len - de >= step8 + 2 && sz64 * 8 <= *rem_max {
+        while len - de >= step8 + 2 && (!CHECK_LIMIT || sz64 * 8 <= *rem_max) {
             let (lo, hi) = buf[de..de + step8].split_at(step4);
             let (a, b) = (Self::split4(lo, step), Self::split4(hi, step));
             if ((Self::xor4_chunks(a, ch) | Self::xor4_chunks(b, ch)) & cmask) != 0 {
@@ -2666,7 +2681,7 @@ impl UniformChunkMatcher {
                 de += step;
             }
         }
-        if len - de >= step4 + 2 && sz64 * 4 <= *rem_max {
+        if len - de >= step4 + 2 && (!CHECK_LIMIT || sz64 * 4 <= *rem_max) {
             let a = Self::split4(&buf[de..de + step4], step);
             if (Self::xor4_chunks(a, ch) & cmask) == 0 {
                 *rem_max -= sz64 * 4;
@@ -2677,7 +2692,7 @@ impl UniformChunkMatcher {
                 }
             }
         }
-        if len - de >= step2 + 2 && sz64 * 2 <= *rem_max {
+        if len - de >= step2 + 2 && (!CHECK_LIMIT || sz64 * 2 <= *rem_max) {
             let (c0, c1) = buf[de..de + step2].split_at(step);
             if ((hdr_xor0(c0, ch) | hdr_xor0(c1, ch)) & cmask) == 0 {
                 *rem_max -= sz64 * 2;
@@ -2688,7 +2703,7 @@ impl UniformChunkMatcher {
                 }
             }
         }
-        if len - de >= step + 2 && sz64 <= *rem_max && (hdr_xor0(&buf[de..de + step], ch) & cmask) == 0 {
+        if len - de >= step + 2 && (!CHECK_LIMIT || sz64 <= *rem_max) && (hdr_xor0(&buf[de..de + step], ch) & cmask) == 0 {
             *rem_max -= sz64;
             buf.copy_within(de + p0..de + step, w);
             w += sz;
@@ -2911,13 +2926,45 @@ impl ChunkedPullCore {
         })
     }
     #[inline(always)]
+    fn step_fast_data<'a>(&mut self, buf: &'a [u8]) -> Option<Step<'a>> {
+        let (total, read) = (self.total, self.read);
+        if read - total >= 102_390 {
+            return None;
+        }
+        let len = buf.len();
+        if len == 0 {
+            return Some(Step::Incomplete { consumed: 0 });
+        }
+        let want = self.remaining;
+        if (len as u64) < want {
+            self.remaining = want - len as u64;
+            self.total = total + len as u64;
+            self.read = read + len as u64;
+            return Some(Step::Data { data: buf, consumed: len });
+        }
+        let w = want as usize;
+        let (data, rest) = buf.split_at(w);
+        let crlf = starts_with_crlf(rest);
+        let consumed = w + usize::from(crlf) * 2;
+        self.remaining = 0;
+        self.total = total + want;
+        self.read = read + consumed as u64;
+        self.state = if crlf { PS::Size } else { PS::DataCrlf };
+        Some(Step::Data { data, consumed })
+    }
+    #[inline(always)]
     fn step_with<'a, P: BodyPolicy>(&mut self, buf: &'a [u8], policy: &P) -> Result<Step<'a>, P::Error> {
         if self.state == PS::SizeCached
             && let Some((data, consumed)) = self.step_fast_cached(buf, policy.max_body())
         {
             return Ok(Step::Data { data, consumed });
         }
-        self.step_slow_inner::<false, P, _>(buf, policy, noop_trailer)
+        if self.state == PS::Data
+            && let Some(step) = self.step_fast_data(buf)
+        {
+            return Ok(step);
+        }
+        self.step_slow_size::<false, P, _>(buf, policy, noop_trailer)
     }
     #[inline(always)]
     fn step_with_trailers<'a, P: BodyPolicy, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], policy: &P, mut on_trailer: F) -> Result<Step<'a>, P::Error> {
@@ -2925,10 +2972,14 @@ impl ChunkedPullCore {
             && let Some((data, consumed)) = self.step_fast_cached(buf, policy.max_body())
         {
             Ok(Step::Data { data, consumed })
+        } else if self.state == PS::Data
+            && let Some(step) = self.step_fast_data(buf)
+        {
+            Ok(step)
         } else if self.state == PS::Trailers {
             self.pull_trailers_inner::<true, P, _>(policy, buf, 0, &mut on_trailer as &mut dyn FnMut(Trailer<'a>))
         } else {
-            self.step_slow_inner::<true, P, _>(buf, policy, &mut on_trailer as &mut dyn FnMut(Trailer<'a>))
+            self.step_slow_size::<true, P, _>(buf, policy, &mut on_trailer as &mut dyn FnMut(Trailer<'a>))
         }
     }
     #[inline(always)]
@@ -2937,24 +2988,7 @@ impl ChunkedPullCore {
             return Err(BE::Incomplete);
         }
         let eff_me = me.min(max_ext_total.saturating_sub(self.budget_bytes as usize));
-        if let Some((sz, hdr, _, ext)) = parse_chunk_hdr_fast(rem, eff_me) {
-            if ext != 0 {
-                self.budget_bytes = self.budget_bytes.saturating_add(ext.min(u32::MAX as usize) as u32);
-            }
-            return Ok((sz as u64, &rem[hdr..]));
-        }
-        if rem.len() >= 3 && rem[0] == b'0' && starts_with_crlf(&rem[1..]) {
-            return Ok((0, &rem[3..]));
-        }
-        if maybe_long_chunk_hdr(rem)
-            && let Some((sz, hdr, ext)) = parse_chunk_hdr_long(rem, eff_me)
-        {
-            if ext != 0 {
-                self.budget_bytes = self.budget_bytes.saturating_add(ext.min(u32::MAX as usize) as u32);
-            }
-            return Ok((sz, &rem[hdr..]));
-        }
-        let (sz, rest, ext) = parse_chunk_size_slow_ext(rem, eff_me, st)?;
+        let (sz, rest, ext) = if let Some((sz, hdr, _, ext)) = parse_chunk_hdr_fast(rem, eff_me) { (sz as u64, &rem[hdr..], ext) } else { parse_chunk_size_fallback(rem, eff_me, st)? };
         if ext != 0 {
             self.budget_bytes = self.budget_bytes.saturating_add(ext.min(u32::MAX as usize) as u32);
         }
@@ -3166,28 +3200,6 @@ impl ChunkedPullCore {
             Some(Step::Incomplete { consumed: buf.len() })
         }
     }
-    #[cold]
-    #[inline(never)]
-    fn step_slow_inner<'a, const STREAM: bool, P: BodyPolicy, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], policy: &P, on_trailer: F) -> Result<Step<'a>, P::Error> {
-        if self.state == PS::Data {
-            let (total, read) = (self.total, self.read);
-            if read - total < 102_390 {
-                if buf.is_empty() {
-                    return Ok(Step::Incomplete { consumed: 0 });
-                }
-                let want = self.remaining;
-                let (data, consumed, ns, rem_want) = if let Some((d, rest)) = usize::try_from(want).ok().and_then(|w| buf.split_at_checked(w)) {
-                    let crlf = starts_with_crlf(rest);
-                    (d, d.len() + usize::from(crlf) * 2, if crlf { PS::Size } else { PS::DataCrlf }, 0)
-                } else {
-                    (buf, buf.len(), PS::Data, want - buf.len() as u64)
-                };
-                (self.remaining, self.total, self.read, self.state) = (rem_want, total + data.len() as u64, read + consumed as u64, ns);
-                return Ok(Step::Data { data, consumed });
-            }
-        }
-        self.step_slow_size::<STREAM, P, F>(buf, policy, on_trailer)
-    }
     #[inline(never)]
     fn step_slow_size<'a, const STREAM: bool, P: BodyPolicy, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], policy: &P, on_trailer: F) -> Result<Step<'a>, P::Error> {
         self.flush_cached_read();
@@ -3200,6 +3212,12 @@ impl ChunkedPullCore {
                 PS::Size => (0usize, buf),
                 PS::DataCrlf => {
                     if let [b'\r', b'\n', rest @ ..] = buf {
+                        if rest.is_empty() {
+                            self.state = PS::Size;
+                            self.trailer_cursor = 0;
+                            self.read = read + 2;
+                            return Ok(Step::Incomplete { consumed: 2 });
+                        }
                         (2, rest)
                     } else {
                         return self.step_slow_rare::<STREAM, P, F>(buf, policy, on_trailer);
@@ -3362,20 +3380,10 @@ impl ChunkedPullCore {
                 return Ok(InPlaceLoopOut::Step(InPlaceStep::End { written: w, consumed: end, trailers_start: ds, trailers_end: ds }));
             } else {
                 let parsed = if ONESHOT {
-                    let eff_me = me.min(rem_ext_total);
-                    if rem.len() >= 3 && rem[0] == b'0' && starts_with_crlf(&rem[1..]) {
-                        Ok((0, &buf[read + 3..]))
-                    } else if maybe_long_chunk_hdr(rem)
-                        && let Some((sz, hdr, ext)) = parse_chunk_hdr_long(rem, eff_me)
-                    {
-                        rem_ext_total -= ext;
-                        Ok((sz, &buf[read + hdr..]))
-                    } else {
-                        parse_chunk_size_slow_ext(rem, eff_me, st).map(|(sz, a, ext)| {
-                            rem_ext_total = rem_ext_total.saturating_sub(ext);
-                            (sz, a)
-                        })
-                    }
+                    parse_chunk_size_fallback(rem, me.min(rem_ext_total), st).map(|(sz, a, ext)| {
+                        rem_ext_total = rem_ext_total.saturating_sub(ext);
+                        (sz, a)
+                    })
                 } else {
                     let r = self.parse_streaming_size(rem, me, max_ext_total, st);
                     rem_ext_total = max_ext_total.saturating_sub(self.budget_bytes as usize);
@@ -3430,7 +3438,7 @@ impl ChunkedPullCore {
             }
             (w, rem_max) = (w + szu, rem_max - sz);
             if let Some(m) = fast_u {
-                (de, w) = m.scan_uniform_run_in_place(buf, de, w, szu, &mut rem_max);
+                (de, w) = if ((len - de) as u64) <= rem_max { m.scan_uniform_run_in_place::<false>(buf, de, w, szu, &mut rem_max) } else { m.scan_uniform_run_in_place::<true>(buf, de, w, szu, &mut rem_max) };
                 if UniformChunkMatcher::match_crlf_zero_end::<CHK, P::Error>(&buf[de..], base + de as u64, mb - rem_max)? {
                     let (ts, end, tot) = (de + 5, de + 7, mb - rem_max);
                     set!(read = base + end as u64, total = tot, budget_bytes = 0, state = PS::Done);
@@ -3936,7 +3944,7 @@ impl<P: BodyPolicy> BodyDecoder<P> {
             return Ok(Step::End { trailers: &[], consumed: 0 });
         }
         match self.kind() {
-            BD_CHUNKED => self.core.step_slow_inner::<false, P, _>(buf, &self.config, noop_trailer),
+            BD_CHUNKED => self.core.step_with(buf, &self.config),
             BD_NO_BODY => Ok(Step::End { trailers: &[], consumed: 0 }),
             _ => self.step_fixed(buf),
         }
@@ -3952,7 +3960,7 @@ impl<P: BodyPolicy> BodyDecoder<P> {
                 if self.core.state == PS::Trailers {
                     self.core.pull_trailers_inner::<true, P, _>(&self.config, buf, 0, on_trailer)
                 } else {
-                    self.core.step_slow_inner::<true, P, _>(buf, &self.config, on_trailer)
+                    self.core.step_with_trailers(buf, &self.config, on_trailer)
                 }
             }
             BD_NO_BODY => Ok(Step::End { trailers: &[], consumed: 0 }),

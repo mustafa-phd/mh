@@ -195,12 +195,20 @@ its spans to it.)
   `ServerTimingMetric`, `ServerTimingIter`, `parse_server_timing`,
   `encode_server_timing`, `TimingAllowOrigin`, `encode_timing_allow_origin`,
   `ServerTimingError`).
-- **`http_sig`**: Zero-copy, allocation-free RFC 9421 HTTP Message Signatures
-  (`Signature-Input`, `Signature`, and §2.5 signature-base canonicalization)
-  built on `sfv` (`SignatureInput`, `SignatureInputEntry`, `Signature`,
-  `SignatureEntry`, `ComponentId`, `DerivedComponent`, `SignatureParams`,
-  `encode_signature_input`, `encode_signature`, `encode_signature_base`,
-  `encode_signature_base_with`, `HttpSigError`).
+- **`http_sig` & `sig_crypto`**: Zero-copy, allocation-free RFC 9421 HTTP Message
+  Signatures (`Signature-Input`, `Signature`, and §2.5 signature-base
+  canonicalization) built on `sfv` (`SignatureInput`, `SignatureInputEntry`,
+  `Signature`, `SignatureEntry`, `ComponentId`, `DerivedComponent`,
+  `SignatureParams`, `encode_signature_input`, `encode_signature`,
+  `encode_signature_base`, `encode_signature_base_with`, `HttpSigError`), paired
+  with `sig_crypto` pure-Rust RFC 9421 HMAC-SHA256 and Ed25519 signing/verification.
+- **`compression_dict`**: Zero-copy, allocation-free RFC 9842 Compression Dictionary
+  Transport header codecs (`Use-As-Dictionary`, `Available-Dictionary`,
+  `Dictionary-ID`) and dictionary match evaluation.
+- **`early_data`**: Zero-copy, allocation-free RFC 8470 `Early-Data: 1` and
+  `425 Too Early` replay-safety evaluation helpers.
+- **`pool`** (`alloc`/`std`): Reusable `BufferPool` for bounded scratch buffer
+  recycling without repeated heap allocations.
 - **`origin`**: Shared RFC 8336 (HTTP/2) and RFC 9412 (HTTP/3) `ORIGIN` frame
   payload length validation and `ByteSink` / slice encoders (`payload_len`,
   `write_payload_into_slice`, `encode_payload_into`, `OriginEncodeError`).
@@ -291,14 +299,17 @@ decode, or validate the body: that is `marbhttp-body-secure`.
 
 ## Tests
 
-Integration suites live in `tests/suite.rs`, `tests/compact_framing_validator.rs`,
-`tests/cors_forwarded_auth.rs`, `tests/browser_sec_and_cors.rs`,
-`tests/cookie_jar.rs`, `tests/coverage_and_contracts.rs`, `tests/csp_and_codecs.rs`,
-`tests/foundations_q01.rs`, `tests/hardening_perf_rfcs.rs`,
-`tests/header_map_and_sfv.rs`, `tests/header_map_retain.rs`,
-`tests/hot_paths_and_avx2.rs`, `tests/parity_codecs.rs`,
-`tests/security_and_unwind_regressions.rs`, `tests/shared_primitives.rs`,
-`tests/uri_cookie_sink.rs`, and `tests/competitor_parity.rs`, covering: duplicates, duplicate TE, CL+TE, TE policy,
+Integration suites are consolidated via `tests/integration.rs` across
+`tests/cases/suite.rs`, `tests/cases/compact_framing_validator.rs`,
+`tests/cases/cors_forwarded_auth.rs`, `tests/cases/browser_sec_and_cors.rs`,
+`tests/cases/cookie_jar.rs`, `tests/cases/coverage_and_contracts.rs`,
+`tests/cases/csp_and_codecs.rs`, `tests/cases/foundations_q01.rs`,
+`tests/cases/hardening_perf_rfcs.rs`, `tests/cases/header_map_and_sfv.rs`,
+`tests/cases/header_map_retain.rs`, `tests/cases/hot_paths_and_avx2.rs`,
+`tests/cases/parity_codecs.rs`, `tests/cases/security_and_unwind_regressions.rs`,
+`tests/cases/shared_primitives.rs`, `tests/cases/uri_cookie_sink.rs`,
+`tests/cases/competitor_parity.rs`, `tests/cases/wave100_rfc_and_perf.rs`, and
+`tests/cases/wave101_early_data_altsvc_pool.rs`, covering: duplicates, duplicate TE, CL+TE, TE policy,
 Host rules, obscured names, tchar, value control, malformed CL/Host, metadata,
 response rules, forged version, limits, CONNECT, the Connection-header vector
 (legal tokens like keep-alive pass; only framing-header nominations are rejected),

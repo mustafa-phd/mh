@@ -457,6 +457,12 @@ assert sep and hdr.lower().startswith(b"http/1.1 200 ") and b"content-encoding: 
 r4 = roundtrip(b"POST /anything HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n")
 assert r4.startswith(b"HTTP/1.1 400 "), f"CL+TE smuggling probe not rejected with 400: {r4[:120]!r}"
 PY
+httpbin_py_note=""
+if [ "$httpbin_rc" -eq 0 ] && [ -f bench/rattle-benchmark/tools/run_tests.py ] && python3 -B -c "import requests, werkzeug" >/dev/null 2>&1; then
+    printf '  [run] test_httpbin.py compatibility suite against httpbin_mh on 127.0.0.1:%s\n' "$HTTPBIN_PORT"
+    python3 -B bench/rattle-benchmark/tools/run_tests.py --target "http://127.0.0.1:${HTTPBIN_PORT}" --label httpbin_mh --no-log || httpbin_rc=$?
+    httpbin_py_note=" + test_httpbin.py"
+fi
 kill "$HTTPBIN_SRV_PID" 2>/dev/null || true
 wait "$HTTPBIN_SRV_PID" 2>/dev/null || true
 HTTPBIN_SRV_PID=""
@@ -464,7 +470,7 @@ if [ "$httpbin_rc" -ne 0 ]; then
     echo "error: live httpbin_mh HTTP/1.1 oracle failed (exit $httpbin_rc)" >&2
     exit "$httpbin_rc"
 fi
-record_result "RFC/Conformance" "httpbin_mh (live H1 oracle)" "PASS" "4/4 live HTTP/1.1 probes passed (/get, /status/204, /gzip, CL+TE 400) on port ${HTTPBIN_PORT}"
+record_result "RFC/Conformance" "httpbin_mh (live H1 oracle)" "PASS" "4/4 live HTTP/1.1 probes${httpbin_py_note} passed (/get, /status/204, /gzip, CL+TE 400) on port ${HTTPBIN_PORT}"
 
 H2SPEC_BIN=""
 if command -v h2spec >/dev/null 2>&1; then

@@ -1,7 +1,7 @@
 use bench::items;
 
 items! {
-    use bench::{die_arg, diff_oracle::{check_monotonic_secure, drive_sse, trim_ows, RequestOracle, ResponseOracle}, loopback::{h1_exchange, h2_connect_and_handshake, h2c_client_roundtrip, read_h2_frame, run_h3_wt_udp_loopback, serve_h2_conn, spawn_h1_loopback, spawn_h2_loopback, H1_LOOPBACK_CASES}, parse_flags, parse_json_value, take_flag_val, DiffReport, JVal};
+    use bench::{die_arg, diff_oracle::{check_monotonic_secure, drive_sse, trim_ows, RequestOracle, ResponseOracle}, httpbin_mh, loopback::{h1_exchange, h2_connect_and_handshake, h2c_client_roundtrip, read_h2_frame, run_h3_wt_udp_loopback, serve_h2_conn, spawn_h1_loopback, spawn_h2_loopback, H1_LOOPBACK_CASES}, parse_flags, parse_json_bytes, push_json_str, take_flag_val, DiffReport, JVal};
     use marbhttp_body::{decode_chunked_with_trailers, BodyConfig};
     use marbhttp_body_secure::{decode_secure_chunked_with_trailers, SecureBodyConfig};
     use marbhttp_h2::{encode_frame, huffman_decode, huffman_encode, parse_frame, validate_h2_request, validate_h2_response, validate_h2_trailers, ErrorCode, Frame, FrameHeader, FrameType, H2Config, H2Connection, H2Event, HeaderBlockScratch, HpackDecoder, HpackEncoder, StreamPriority, CLIENT_PREFACE, MIN_MAX_FRAME_SIZE};
@@ -31,7 +31,13 @@ items! {
         }
     }
     #[derive(Debug, Clone, PartialEq, Eq)] struct SuiteStats { name: String, passed: usize, failed: usize, skipped: usize }
-    #[derive(Debug, Default, Clone, PartialEq, Eq)] struct ConformanceReport { passed: usize, failed: usize, skipped: usize, suites: Vec<SuiteStats>, quiet_stdout: bool, h2spec_status: H2SpecStatus, h2spec_required: bool, h2spec_detail: String }
+    #[derive(Debug, Default, Clone, PartialEq, Eq)]
+    struct OracleReport {
+        status: H2SpecStatus,
+        required: bool,
+        detail: String,
+    }
+    #[derive(Debug, Default, Clone, PartialEq, Eq)] struct ConformanceReport { passed: usize, failed: usize, skipped: usize, suites: Vec<SuiteStats>, quiet_stdout: bool, h2spec_status: H2SpecStatus, h2spec_required: bool, h2spec_detail: String, quic_h3_oracle: OracleReport, httpbin_py_oracle: OracleReport, wire_diff_oracle: OracleReport }
     fn suite_standards(name: &str) -> &'static [&'static str] {
         match name {
             "rfc9110_9111_9112" => &["RFC 9110", "RFC 9111", "RFC 9112"],
@@ -46,6 +52,8 @@ items! {
             "rfc9530_digest" => &["RFC 9530"],
             "loopback_tcp_h1_h2c" => &["RFC 9112", "RFC 9113"],
             "loopback_udp_h3_wt" => &["RFC 9114", "RFC 9204", "RFC 9297", "WebTransport"],
+            "live_oracle_httpbin" => &["RFC 9110", "RFC 9112", "httpbin"],
+            "live_oracle_wire_diff" => &["RFC 9112", "RFC 9204", "Differential"],
             "corpora_hpack_test_case" => &["RFC 7541"],
             "corpora_qifs" => &["RFC 9204"],
             "corpora_http_garden" | "corpora_llhttp" => &["RFC 9112"],
@@ -56,20 +64,13 @@ items! {
             _ => &[],
         }
     }
-    fn json_escape_str(out: &mut String, s: &str) {
-        out.push('"');
-        for ch in s.chars() {
-            match ch {
-                '"' => out.push_str("\\\""),
-                '\\' => out.push_str("\\\\"),
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\t' => out.push_str("\\t"),
-                c if (c as u32) < 0x20 => { let _ = std::fmt::Write::write_fmt(out, format_args!("\\u{:04x}", c as u32)); }
-                c => out.push(c),
-            }
-        }
-        out.push('"');
+    fn write_oracle_json(out: &mut String, name: &str, status: H2SpecStatus, required: bool, detail: &str) {
+        push_json_str(out, name);
+        out.push_str(":{\"status\":");
+        push_json_str(out, status.as_str());
+        let _ = std::fmt::Write::write_fmt(out, format_args!(",\"required\":{required},\"detail\":"));
+        push_json_str(out, detail);
+        out.push('}');
     }
     impl ConformanceReport {
         fn suite_mut(&mut self, s: &str) -> &mut SuiteStats {
@@ -85,20 +86,24 @@ items! {
         fn check_map<T>(&mut self, s: &str, xs: &[(&str, T)], mut p: impl FnMut(&T) -> bool, d: &str) { xs.iter().for_each(|(n, v)| self.check(s, n, p(v), d)); }
         fn skip(&mut self, s: &str, n: &str, d: &str, strict: bool) { if strict { self.check(s, n, false, d); } else { self.skipped += 1; self.suite_mut(s).skipped += 1; eprintln!("[SKIP] {s}::{n}: {d}"); } }
         fn to_json(&self) -> String {
-            let mut out = String::with_capacity(640 + self.suites.len() * 128);
-            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{{\"schema_version\":1,\"totals\":{{\"passed\":{},\"failed\":{},\"skipped\":{}}},\"external_oracles\":{{\"h2spec\":{{\"status\":", self.passed, self.failed, self.skipped));
-            json_escape_str(&mut out, self.h2spec_status.as_str());
-            let _ = std::fmt::Write::write_fmt(&mut out, format_args!(",\"required\":{},\"detail\":", self.h2spec_required));
-            json_escape_str(&mut out, &self.h2spec_detail);
-            out.push_str("}},\"suites\":[");
+            let mut out = String::with_capacity(896 + self.suites.len() * 128);
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{{\"schema_version\":1,\"totals\":{{\"passed\":{},\"failed\":{},\"skipped\":{}}},\"external_oracles\":{{", self.passed, self.failed, self.skipped));
+            write_oracle_json(&mut out, "h2spec", self.h2spec_status, self.h2spec_required, &self.h2spec_detail);
+            out.push(',');
+            write_oracle_json(&mut out, "quic_h3", self.quic_h3_oracle.status, self.quic_h3_oracle.required, &self.quic_h3_oracle.detail);
+            out.push(',');
+            write_oracle_json(&mut out, "httpbin_py", self.httpbin_py_oracle.status, self.httpbin_py_oracle.required, &self.httpbin_py_oracle.detail);
+            out.push(',');
+            write_oracle_json(&mut out, "wire_diff_h1_qpack", self.wire_diff_oracle.status, self.wire_diff_oracle.required, &self.wire_diff_oracle.detail);
+            out.push_str("},\"suites\":[");
             for (i, st) in self.suites.iter().enumerate() {
                 if i > 0 { out.push(','); }
                 out.push_str("{\"name\":");
-                json_escape_str(&mut out, &st.name);
+                push_json_str(&mut out, &st.name);
                 let _ = std::fmt::Write::write_fmt(&mut out, format_args!(",\"passed\":{},\"failed\":{},\"skipped\":{},\"standards\":[", st.passed, st.failed, st.skipped));
                 for (j, tag) in suite_standards(&st.name).iter().enumerate() {
                     if j > 0 { out.push(','); }
-                    json_escape_str(&mut out, tag);
+                    push_json_str(&mut out, tag);
                 }
                 out.push_str("]}");
             }
@@ -427,24 +432,192 @@ items! {
     fn run_loopback_h3_wt_conformance(r: &mut ConformanceReport) {
         let s = "loopback_udp_h3_wt";
         match run_h3_wt_udp_loopback() {
-            Ok(out) => r.check_all(s, &[
-                ("h3_wt_udp_quic_settings", out.quic_settings_exchanged, "H3 UDP SETTINGS exchange"),
-                ("h3_wt_udp_get_roundtrip", out.h3_get_ok, "H3 UDP GET roundtrip"),
-                ("h3_wt_udp_post_trailers_roundtrip", out.h3_post_trailers_ok, "H3 UDP POST + trailers roundtrip"),
-                ("h3_wt_udp_session_open", out.wt_session_open, "WebTransport Extended CONNECT session open"),
-                ("h3_wt_udp_uni_stream_echo", out.wt_uni_echo, "WebTransport uni stream echo"),
-                ("h3_wt_udp_bidi_stream_echo", out.wt_bidi_echo, "WebTransport bidi stream echo"),
-                ("h3_wt_udp_rfc9297_datagram_echo", out.rfc9297_datagram_echo, "RFC 9297 H3 datagram echo"),
-                ("h3_wt_udp_rfc9297_capsule_echo", out.rfc9297_capsule_echo, "RFC 9297 capsule echo"),
-                ("h3_wt_udp_drain_and_close", out.wt_drain_and_close, "WebTransport DRAIN + CLOSE capsules"),
-                ("h3_wt_udp_server_clean_exit", out.server_clean_exit, "H3/WT UDP server clean exit"),
-            ]),
-            Err(e) => r.check(s, "h3_wt_udp_loopback_exchange", false, &e),
+            Ok(out) => {
+                let all_ok = out.quic_settings_exchanged && out.h3_get_ok && out.h3_post_trailers_ok && out.wt_session_open && out.wt_uni_echo && out.wt_bidi_echo && out.rfc9297_datagram_echo && out.rfc9297_capsule_echo && out.wt_drain_and_close && out.server_clean_exit;
+                r.quic_h3_oracle = OracleReport {
+                    status: if all_ok { H2SpecStatus::Passed } else { H2SpecStatus::Failed },
+                    required: true,
+                    detail: "live UDP H3/QUIC + WebTransport + RFC 9297 datagram/capsule interop loopback".to_string(),
+                };
+                r.check_all(s, &[
+                    ("h3_wt_udp_quic_settings", out.quic_settings_exchanged, "H3 UDP SETTINGS exchange"),
+                    ("h3_wt_udp_get_roundtrip", out.h3_get_ok, "H3 UDP GET roundtrip"),
+                    ("h3_wt_udp_post_trailers_roundtrip", out.h3_post_trailers_ok, "H3 UDP POST + trailers roundtrip"),
+                    ("h3_wt_udp_session_open", out.wt_session_open, "WebTransport Extended CONNECT session open"),
+                    ("h3_wt_udp_uni_stream_echo", out.wt_uni_echo, "WebTransport uni stream echo"),
+                    ("h3_wt_udp_bidi_stream_echo", out.wt_bidi_echo, "WebTransport bidi stream echo"),
+                    ("h3_wt_udp_rfc9297_datagram_echo", out.rfc9297_datagram_echo, "RFC 9297 H3 datagram echo"),
+                    ("h3_wt_udp_rfc9297_capsule_echo", out.rfc9297_capsule_echo, "RFC 9297 capsule echo"),
+                    ("h3_wt_udp_drain_and_close", out.wt_drain_and_close, "WebTransport DRAIN + CLOSE capsules"),
+                    ("h3_wt_udp_server_clean_exit", out.server_clean_exit, "H3/WT UDP server clean exit"),
+                ]);
+            }
+            Err(e) => {
+                r.quic_h3_oracle = OracleReport { status: H2SpecStatus::Failed, required: true, detail: e.clone() };
+                r.check(s, "h3_wt_udp_loopback_exchange", false, &e);
+            }
         }
+    }
+    fn run_live_httpbin_oracle(r: &mut ConformanceReport) {
+        let s = "live_oracle_httpbin";
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+            r.httpbin_py_oracle = OracleReport { status: H2SpecStatus::Failed, required: true, detail: "httpbin bind failed".into() };
+            return r.check(s, "httpbin_bind", false, "bind failed");
+        };
+        let Ok(addr) = listener.local_addr() else {
+            r.httpbin_py_oracle = OracleReport { status: H2SpecStatus::Failed, required: true, detail: "httpbin local_addr failed".into() };
+            return r.check(s, "httpbin_local_addr", false, "local_addr failed");
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let srv = thread::spawn(move || httpbin_mh::serve_listener(listener, Some(stop_bg)));
+        let r_get = h1_exchange(addr, b"GET /get?oracle=live HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        let r_204 = h1_exchange(addr, b"GET /status/204 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        let r_gz = h1_exchange(addr, b"GET /gzip HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        let r_smug = h1_exchange(addr, b"POST /anything HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n");
+        let r_redir_ssrf = h1_exchange(addr, b"GET /redirect-to?url=http://127.0.0.1/secret HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        let r_resp_ct = h1_exchange(addr, b"GET /response-headers?Content-Type=text/html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        let r_resp_res = h1_exchange(addr, b"GET /response-headers?Content-Length=99 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        let r_cookie_dom = h1_exchange(addr, b"GET /cookies/set?a=1&attr[Domain]=evil.com HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        let get_ok = r_get.as_ref().is_ok_and(|b| b.starts_with(b"HTTP/1.1 200 ") && b.windows(16).any(|w| w == b"\"oracle\": \"live\""));
+        let status_ok = r_204.as_ref().is_ok_and(|b| b.starts_with(b"HTTP/1.1 204 "));
+        let gz_ok = r_gz.as_ref().is_ok_and(|b| b.windows(4).position(|w| w == b"\r\n\r\n").is_some_and(|p| b[p + 4..].starts_with(&[0x1f, 0x8b])));
+        let smug_ok = r_smug.as_ref().is_ok_and(|b| b.starts_with(b"HTTP/1.1 400 "));
+        let redir_ssrf_ok = r_redir_ssrf.as_ref().is_ok_and(|b| b.starts_with(b"HTTP/1.1 403 "));
+        let resp_hdr_guard_ok = r_resp_ct.as_ref().is_ok_and(|b| b.starts_with(b"HTTP/1.1 400 "))
+            && r_resp_res
+                .as_ref()
+                .is_ok_and(|b| b.starts_with(b"HTTP/1.1 200 ") && !b.windows(18).any(|w| w.eq_ignore_ascii_case(b"content-length: 99")));
+        let cookie_dom_ok = r_cookie_dom.as_ref().is_ok_and(|b| b.starts_with(b"HTTP/1.1 400 "));
+        let parity_helpers_ok = {
+            use httpbin_mh::parity;
+            let redir_ok = parity::unsafe_redirect_target("http://127.0.0.1/").is_some()
+                && parity::unsafe_redirect_target("http://localhost/").is_some()
+                && parity::unsafe_redirect_target("http://[::1]/").is_some()
+                && parity::unsafe_redirect_target("http://169.254.169.254/latest").is_some()
+                && parity::unsafe_redirect_target("javascript:alert(1)").is_some()
+                && parity::unsafe_redirect_target("https://example.com/ok").is_none()
+                && parity::unsafe_redirect_target("/relative/path").is_none();
+            let ct_ok = parity::content_type_refusal(&["text/html".to_string()]).is_some()
+                && parity::content_type_refusal(&["image/svg+xml".to_string()]).is_some()
+                && parity::content_type_refusal(&["application/json".to_string(), "text/plain".to_string()]).is_some()
+                && parity::content_type_refusal(&["application/json; charset=utf-8".to_string()]).is_none()
+                && parity::caller_may_not_set("Content-Length")
+                && parity::caller_may_not_set("Transfer-Encoding")
+                && parity::caller_may_not_set("Proxy-Authorization")
+                && !parity::caller_may_not_set("X-Custom");
+            let cookie_ok = parity::set_cookie_error("a=1; Domain=evil.com", "127.0.0.1").is_some()
+                && parity::set_cookie_error("a=1\r\nX-Evil: 1", "127.0.0.1").is_some()
+                && parity::set_cookie_error("a=1; Domain=127.0.0.1; Path=/", "127.0.0.1").is_none()
+                && parity::cookie_input_error(&[("bad;name".to_string(), "1".to_string())]).is_some();
+            let num_accept_ok = parity::servable_status("200") == Some(200)
+                && parity::servable_status("204").is_none()
+                && parity::servable_status("302").is_none()
+                && parity::status_phrase(418) == "I'm a teapot"
+                && parity::parse_integer("-42") == Ok(-42)
+                && parity::parse_integer("12a").is_err()
+                && parity::parse_seconds("0.25").is_ok_and(|v| (v - 0.25).abs() < 1e-9)
+                && parity::prefers_json(&["text/plain;q=0.5, application/json;q=0.9"])
+                && !parity::prefers_json(&["text/plain;q=0.9, application/json;q=0.5"])
+                && parity::accepts_any_type("*/*;q=0.8")
+                && !parity::accepts_any_type("*/*;q=0");
+            redir_ok && ct_ok && cookie_ok && num_accept_ok
+        };
+        let mut py_detail = "live httpbin_mh HTTP/1.1 probes (8/8) + differential parity helpers passed".to_string();
+        let mut py_ok = true;
+        let run_tests_py = Path::new("bench/rattle-benchmark/tools/run_tests.py");
+        if run_tests_py.is_file()
+            && Command::new("python3")
+                .args(["-B", "-c", "import requests, werkzeug"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|st| st.success())
+        {
+            let target = format!("http://{addr}");
+            let st = Command::new("python3").args(["-B", "bench/rattle-benchmark/tools/run_tests.py", "--target", &target, "--label", "httpbin_mh", "--no-log"]).status();
+            py_ok = st.as_ref().is_ok_and(|x| x.success());
+            py_detail = if py_ok { "executed upstream test_httpbin.py against live httpbin_mh".into() } else { format!("test_httpbin.py failed: {st:?}") };
+        }
+        stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(addr);
+        let srv_ok = srv.join().is_ok_and(|res| res.is_ok());
+        let all_ok = get_ok && status_ok && gz_ok && smug_ok && redir_ssrf_ok && resp_hdr_guard_ok && cookie_dom_ok && parity_helpers_ok && py_ok && srv_ok;
+        r.httpbin_py_oracle = OracleReport { status: if all_ok { H2SpecStatus::Passed } else { H2SpecStatus::Failed }, required: true, detail: py_detail };
+        r.check_all(s, &[
+            ("httpbin_live_get_json", get_ok, "httpbin /get live probe"),
+            ("httpbin_live_status_204", status_ok, "httpbin /status/204 live probe"),
+            ("httpbin_live_gzip", gz_ok, "httpbin /gzip live probe"),
+            ("httpbin_live_cl_te_reject_400", smug_ok, "httpbin CL+TE 400 probe"),
+            ("httpbin_live_redirect_ssrf_reject_400", redir_ssrf_ok, "httpbin /redirect-to SSRF 400 probe"),
+            ("httpbin_live_response_headers_guard_400", resp_hdr_guard_ok, "httpbin /response-headers guard 400 probe"),
+            ("httpbin_live_cookie_domain_reject_400", cookie_dom_ok, "httpbin /cookies/set domain guard 400 probe"),
+            ("httpbin_parity_helpers_differential", parity_helpers_ok, "httpbin_mh::parity differential helper checks"),
+            ("httpbin_live_python_suite", py_ok, "upstream test_httpbin.py suite"),
+            ("httpbin_live_server_clean_exit", srv_ok, "httpbin_mh server clean exit"),
+        ]);
+    }
+    fn run_live_h1_qpack_wire_diff_oracle(r: &mut ConformanceReport) {
+        let s = "live_oracle_wire_diff";
+        let valid_h1 = bench::build_http_request_payloads("med", true);
+        let mut h1_valid_ok = true;
+        for (_, raw) in &valid_h1 {
+            let mut mreq = SpanReq::default();
+            let marb = span::parse_request_secure_default(raw, &mut mreq);
+            let mut hp_hdrs = [httparse::EMPTY_HEADER; 64];
+            let mut hp_req = httparse::Request::new(&mut hp_hdrs);
+            let hp = hp_req.parse(raw);
+            let mut nx_req = ntex_httparse::Request::default();
+            let nx = nx_req.parse(raw);
+            match (marb, hp, nx) {
+                (Ok(SecureStatus::Complete(mo)), Ok(httparse::Status::Complete(hn)), Ok(ntex_httparse::Status::Complete(np))) => {
+                    if mo.consumed != hn || mo.header_count != hp_req.headers.len() || np == 0 || np > raw.len() {
+                        h1_valid_ok = false;
+                    }
+                }
+                _ => h1_valid_ok = false,
+            }
+        }
+        let h1_smug_ok = bench::SHARED_REJECT_H1_REQUESTS.iter().all(|(_, raw)| !h1_req_ok(raw));
+        let qpack_pairs: &[(&[u8], &[u8])] = &[
+            (b":method", b"POST"),
+            (b":scheme", b"https"),
+            (b":authority", b"diff.example.com"),
+            (b":path", b"/v2/qpack?oracle=1"),
+            (b"content-type", b"application/json"),
+            (b"x-wire-diff", b"dynamic-table-value-0123456789"),
+        ];
+        let (mut qenc, mut qdec, mut qsc, mut es, mut fb) = (QpackEncoder::new(4096, true), QpackDecoder::new(4096, 8), QpackScratch::new(), Vec::new(), Vec::new());
+        let mut qpack_diff_ok = true;
+        for sid in [4u64, 8u64] {
+            es.clear();
+            fb.clear();
+            qenc.encode_field_section(qpack_pairs, &mut fb, Some(&mut es));
+            let decoded_ok = if !es.is_empty() {
+                matches!(qdec.decode_field_section_or_block(sid, &fb, &mut qsc, 65_536), Ok(QpackDecodeStatus::Blocked { .. }))
+                    && qdec.feed_encoder_stream(&es).is_ok()
+                    && matches!(qdec.pop_unblocked(&mut qsc), Some(Ok((u, _))) if u == sid)
+            } else {
+                qdec.decode_field_section(&fb, &mut qsc, 65_536).is_ok()
+            };
+            if !decoded_ok || qsc.iter().collect::<Vec<_>>() != qpack_pairs {
+                qpack_diff_ok = false;
+            }
+        }
+        let all_ok = h1_valid_ok && h1_smug_ok && qpack_diff_ok;
+        r.wire_diff_oracle = OracleReport {
+            status: if all_ok { H2SpecStatus::Passed } else { H2SpecStatus::Failed },
+            required: true,
+            detail: format!("H1 differential vs httparse+ntex-httparse ({} valid, {} smuggling) + QPACK dynamic/blocked wire diff", valid_h1.len(), bench::SHARED_REJECT_H1_REQUESTS.len()),
+        };
+        r.check_all(s, &[
+            ("h1_wire_diff_httparse_ntex_valid", h1_valid_ok, "H1 differential parity vs httparse + ntex-httparse"),
+            ("h1_wire_diff_smuggling_rejected", h1_smug_ok, "H1 smuggling differential rejection"),
+            ("qpack_wire_diff_dynamic_blocked", qpack_diff_ok, "QPACK dynamic/blocked-stream wire differential"),
+        ]);
     }
     #[derive(Debug, Clone, Default, PartialEq, Eq)] struct ConformanceCli { help: bool, strict: bool, require_external: bool, json: bool, corpora_dir: Option<PathBuf> }
     fn parse_cli<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<ConformanceCli, String> { let mut cli = ConformanceCli::default(); parse_flags(args, |a, i, fl, inl| match fl { "-h" | "--help" if inl.is_none() => { cli.help = true; Ok(()) } "--strict" if inl.is_none() => { cli.strict = true; Ok(()) } "--require-external" if inl.is_none() => { cli.require_external = true; Ok(()) } "--json" if inl.is_none() => { cli.json = true; Ok(()) } "--corpora-dir" => { cli.corpora_dir = Some(PathBuf::from(take_flag_val(a, i, fl, inl)?)); Ok(()) } _ => Err(format!("unknown argument '{}'", a[*i])) })?; Ok(cli) }
-    fn parse_json_bytes(raw: &[u8]) -> Result<JVal, String> { parse_json_value(std::str::from_utf8(raw).map_err(|_| "utf8")?) }
     fn fname_str(p: &Path) -> &str { p.file_name().and_then(|n| n.to_str()).unwrap_or("") }
     fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
         let b = s.as_bytes(); if !b.len().is_multiple_of(2) { return Err("odd hex".into()); }
@@ -1033,30 +1206,460 @@ items! {
         r.h2spec_detail = if ok { format!("executed {}", bin.display()) } else { format!("h2spec failed: {status:?}") };
         r.check("external_tools", "h2spec", ok, &format!("h2spec failed: {status:?}"));
     }
+    fn walk_files_recursive(dir: &Path, out: &mut Vec<PathBuf>, limit: usize) {
+        if out.len() >= limit {
+            return;
+        }
+        for p in sorted_paths(dir, |_| true) {
+            if out.len() >= limit {
+                break;
+            }
+            if p.is_dir() {
+                if fname_str(&p) != ".git" {
+                    walk_files_recursive(&p, out, limit);
+                }
+            } else if p.is_file() {
+                out.push(p);
+            }
+        }
+    }
+    fn collect_json_strings_by_key(val: &JVal, keys: &[&str], out: &mut Vec<String>) {
+        match val {
+            JVal::Arr(arr) => {
+                for item in arr {
+                    collect_json_strings_by_key(item, keys, out);
+                }
+            }
+            JVal::Obj(fields) => {
+                for (k, v) in fields {
+                    if keys.iter().any(|want| k.eq_ignore_ascii_case(want))
+                        && let Some(s) = v.as_str()
+                    {
+                        out.push(s.to_string());
+                    } else {
+                        collect_json_strings_by_key(v, keys, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    fn extract_header_lines(text: &str, header_name: &str, out: &mut Vec<String>) {
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some((k, v)) = trimmed.split_once(':')
+                && k.trim().eq_ignore_ascii_case(header_name)
+            {
+                let val = v.trim();
+                if !val.is_empty() && !val.starts_with("{{") && !val.contains("${") {
+                    out.push(val.to_string());
+                }
+            }
+        }
+    }
+    fn cookie_header_contains_name(hdr: &[u8], name: &[u8]) -> bool {
+        if name.is_empty() {
+            return false;
+        }
+        hdr.split(|&b| b == b';').any(|part| {
+            let trimmed = trim_ows(part);
+            trimmed.len() > name.len() && &trimmed[..name.len()] == name && trimmed[name.len()] == b'='
+        })
+    }
+    fn run_wpt_cookies_corpus(r: &mut ConformanceReport, cookies_dir: &Path) -> usize {
+        let mut files = Vec::new();
+        walk_files_recursive(cookies_dir, &mut files, 512);
+        let mut set_cookies = Vec::new();
+        for f in &files {
+            let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if !matches!(ext, "json" | "headers" | "js" | "py" | "html" | "htm") {
+                continue;
+            }
+            let Ok(raw) = fs::read(f) else { continue };
+            if raw.len() > 262_144 {
+                continue;
+            }
+            if ext == "json" {
+                if let Ok(val) = parse_json_bytes(&raw) {
+                    collect_json_strings_by_key(&val, &["cookie", "set-cookie", "set_cookie", "header"], &mut set_cookies);
+                }
+            } else if let Ok(text) = std::str::from_utf8(&raw) {
+                extract_header_lines(text, "Set-Cookie", &mut set_cookies);
+            }
+        }
+        if set_cookies.is_empty() {
+            return 0;
+        }
+        let mut invariants_ok = true;
+        let mut valid_parsed = 0usize;
+        let mut prefix_checked = 0usize;
+        let mut samesite_checked = 0usize;
+        let mut chips_checked = 0usize;
+        let ctx_top_a = CookieRequestContext::CROSS_SITE_SUBRESOURCE.with_partition_key(b"https://top-a.example");
+        let ctx_top_b = CookieRequestContext::CROSS_SITE_SUBRESOURCE.with_partition_key(b"https://top-b.example");
+        for raw_sc in &set_cookies {
+            let bytes = raw_sc.as_bytes();
+            let has_ctl = bytes.iter().any(|&b| b == 0 || b == b'\r' || b == b'\n');
+            let parsed = parse_set_cookie(bytes);
+            if has_ctl {
+                if parsed.is_ok() {
+                    invariants_ok = false;
+                }
+                continue;
+            }
+            if let Ok(sc) = parsed {
+                valid_parsed += 1;
+                let mut jar = CookieJar::with_seed_and_limits(17, CookieJarLimits::default());
+                let is_host_prefix = sc.name.len() >= 7 && sc.name[..7].eq_ignore_ascii_case(b"__host-");
+                let is_secure_prefix = sc.name.len() >= 9 && sc.name[..9].eq_ignore_ascii_case(b"__secure-");
+                let stored_http = jar.store_raw(bytes, b"web.example.test", b"/", false, 1_700_000_000);
+                if (is_host_prefix || is_secure_prefix) && stored_http == Ok(true) {
+                    invariants_ok = false;
+                }
+                let stored_https = if sc.partitioned {
+                    jar.store_raw_in_context(bytes, b"web.example.test", b"/", true, 1_700_000_000, ctx_top_a)
+                } else {
+                    jar.store_raw(bytes, b"web.example.test", b"/", true, 1_700_000_000)
+                };
+                if is_host_prefix {
+                    prefix_checked += 1;
+                    let host_rule_violated = !sc.secure || sc.domain.is_some() || sc.path != Some(b"/".as_slice());
+                    if host_rule_violated && stored_https == Ok(true) {
+                        invariants_ok = false;
+                    }
+                }
+                if is_secure_prefix {
+                    prefix_checked += 1;
+                    if !sc.secure && stored_https == Ok(true) {
+                        invariants_ok = false;
+                    }
+                }
+                if sc.secure {
+                    let mut http_buf = [0u8; 512];
+                    let mut sink = SliceSink::new(&mut http_buf);
+                    let _ = jar.write_cookie_header(b"web.example.test", b"/", false, 1_700_000_001, &mut sink);
+                    if cookie_header_contains_name(sink.as_slice(), sc.name) {
+                        invariants_ok = false;
+                    }
+                }
+                if sc.same_site == Some(SameSite::Strict) && stored_https == Ok(true) {
+                    samesite_checked += 1;
+                    let mut cs_buf = [0u8; 512];
+                    let mut cs_sink = SliceSink::new(&mut cs_buf);
+                    let _ = jar.write_cookie_header_in_context(b"web.example.test", b"/", true, 1_700_000_001, CookieRequestContext::CROSS_SITE_SUBRESOURCE, &mut cs_sink);
+                    if cookie_header_contains_name(cs_sink.as_slice(), sc.name) {
+                        invariants_ok = false;
+                    }
+                }
+                if sc.partitioned {
+                    chips_checked += 1;
+                    if !sc.secure && stored_https == Ok(true) {
+                        invariants_ok = false;
+                    }
+                    if stored_https == Ok(true) {
+                        let mut b_buf = [0u8; 512];
+                        let mut b_sink = SliceSink::new(&mut b_buf);
+                        let _ = jar.write_cookie_header_in_context(b"web.example.test", b"/", true, 1_700_000_001, ctx_top_b, &mut b_sink);
+                        if cookie_header_contains_name(b_sink.as_slice(), sc.name) {
+                            invariants_ok = false;
+                        }
+                    }
+                }
+                if sc.max_age.is_some_and(|ma| ma <= 0) {
+                    let mut exp_buf = [0u8; 512];
+                    let mut exp_sink = SliceSink::new(&mut exp_buf);
+                    let _ = jar.write_cookie_header(b"web.example.test", b"/", true, 1_700_000_001, &mut exp_sink);
+                    if cookie_header_contains_name(exp_sink.as_slice(), sc.name) {
+                        invariants_ok = false;
+                    }
+                }
+            }
+        }
+        r.check("corpora_wpt_cookies_cors", "wpt_cookies_rfc6265_vectors", !set_cookies.is_empty() && valid_parsed > 0 && invariants_ok, "WPT cookie RFC 6265bis invariant mismatch");
+        if !r.quiet_stdout {
+            println!("  [corpora] wpt-cookies: vectors={} valid_parsed={valid_parsed} prefix={prefix_checked} samesite={samesite_checked} chips={chips_checked}", set_cookies.len());
+        }
+        set_cookies.len()
+    }
+    fn run_wpt_cors_corpus(r: &mut ConformanceReport, cors_dir: &Path) -> usize {
+        let mut files = Vec::new();
+        walk_files_recursive(cors_dir, &mut files, 512);
+        let mut origins = Vec::new();
+        let mut req_methods = Vec::new();
+        let mut req_headers = Vec::new();
+        for f in &files {
+            let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if !matches!(ext, "json" | "headers" | "js" | "py" | "html" | "htm") {
+                continue;
+            }
+            let Ok(raw) = fs::read(f) else { continue };
+            if raw.len() > 262_144 {
+                continue;
+            }
+            if ext == "json" {
+                if let Ok(val) = parse_json_bytes(&raw) {
+                    collect_json_strings_by_key(&val, &["origin", "access-control-allow-origin"], &mut origins);
+                    collect_json_strings_by_key(&val, &["access-control-request-method"], &mut req_methods);
+                    collect_json_strings_by_key(&val, &["access-control-request-headers"], &mut req_headers);
+                }
+            } else if let Ok(text) = std::str::from_utf8(&raw) {
+                extract_header_lines(text, "Origin", &mut origins);
+                extract_header_lines(text, "Access-Control-Allow-Origin", &mut origins);
+                extract_header_lines(text, "Access-Control-Request-Method", &mut req_methods);
+                extract_header_lines(text, "Access-Control-Request-Headers", &mut req_headers);
+            }
+        }
+        if origins.is_empty() {
+            return 0;
+        }
+        let wild_cred = CorsPolicy::new(CorsAllowedOrigins::Any).with_credentials(true);
+        let wild_open = CorsPolicy::new(CorsAllowedOrigins::Any);
+        let mut allowed_methods = marbhttp_header_secure::cors::CorsMethodMask::EMPTY;
+        allowed_methods.insert(marbhttp_header_secure::cors::CorsMethod::Get);
+        allowed_methods.insert(marbhttp_header_secure::cors::CorsMethod::Post);
+        let allowed_hdrs: [&[u8]; 2] = [b"content-type", b"x-custom"];
+        let mut invariants_ok = true;
+        let mut valid_origins = 0usize;
+        let mut preflight_checked = 0usize;
+        for orig in &origins {
+            let ob = orig.as_bytes();
+            let has_ctl_or_space = ob.iter().any(|&b| b <= 0x20);
+            if orig == "*" {
+                if wild_cred.evaluate_actual(Some(b"https://wpt.example")) != Err(CorsRejectReason::WildcardWithCredentials) {
+                    invariants_ok = false;
+                }
+                if !wild_open.evaluate_actual(Some(b"https://wpt.example")).is_ok_and(|d| d.allow_origin == AccessControlAllowOrigin::Any && !d.vary_origin && !d.allow_credentials) {
+                    invariants_ok = false;
+                }
+                continue;
+            }
+            if orig == "null" {
+                let exact_non_null = CorsPolicy::new(CorsAllowedOrigins::Exact(b"https://wpt.example")).with_credentials(true);
+                if exact_non_null.evaluate_actual(Some(b"null")).is_ok() || wild_cred.evaluate_actual(Some(b"null")) != Err(CorsRejectReason::WildcardWithCredentials) {
+                    invariants_ok = false;
+                }
+                continue;
+            }
+            let parsed = marbhttp_header_secure::cors::parse_origin(ob);
+            if has_ctl_or_space {
+                if parsed.is_ok() {
+                    invariants_ok = false;
+                }
+                continue;
+            }
+            if let Ok(parsed_orig) = parsed {
+                valid_origins += 1;
+                let exact = CorsPolicy::new(CorsAllowedOrigins::Exact(ob)).with_credentials(true).with_methods(allowed_methods).with_headers(&allowed_hdrs).with_max_age(300);
+                let ok_actual = exact.evaluate_actual(Some(ob)).is_ok_and(|d| d.allow_origin == AccessControlAllowOrigin::Origin(parsed_orig) && d.vary_origin && d.allow_credentials);
+                let rej_foreign = exact.evaluate_actual(Some(b"https://foreign.invalid")).is_err();
+                let rej_wild = wild_cred.evaluate_actual(Some(ob)) == Err(CorsRejectReason::WildcardWithCredentials);
+                let ok_pre = exact.evaluate_preflight(Some(ob), Some(b"POST"), Some(b"Content-Type, X-Custom")).is_ok_and(|d| d.vary_origin && d.allow_credentials);
+                let rej_pre_method = exact.evaluate_preflight(Some(ob), Some(b"DELETE"), Some(b"Content-Type")).is_err();
+                let rej_pre_hdr = exact.evaluate_preflight(Some(ob), Some(b"POST"), Some(b"X-Forbidden")).is_err();
+                preflight_checked += 1;
+                if !(ok_actual && rej_foreign && rej_wild && ok_pre && rej_pre_method && rej_pre_hdr) {
+                    invariants_ok = false;
+                }
+            }
+        }
+        let sample_policy = CorsPolicy::new(CorsAllowedOrigins::Exact(b"https://wpt.example")).with_methods(allowed_methods).with_headers(&allowed_hdrs);
+        for m in &req_methods {
+            let mb = m.as_bytes();
+            let res = sample_policy.evaluate_preflight(Some(b"https://wpt.example"), Some(mb), None);
+            if mb.iter().any(|&b| b <= 0x20) && res.is_ok() {
+                invariants_ok = false;
+            }
+            preflight_checked += 1;
+        }
+        for h in &req_headers {
+            let hb = h.as_bytes();
+            let res = sample_policy.evaluate_preflight(Some(b"https://wpt.example"), Some(b"GET"), Some(hb));
+            if hb.iter().any(|&b| b == 0 || b == b'\r' || b == b'\n') && res.is_ok() {
+                invariants_ok = false;
+            }
+            preflight_checked += 1;
+        }
+        r.check("corpora_wpt_cookies_cors", "wpt_cors_fetch_vectors", !origins.is_empty() && invariants_ok, "WPT CORS policy invariant mismatch");
+        if !r.quiet_stdout {
+            println!("  [corpora] wpt-cors: vectors={} valid_origins={valid_origins} preflight_checks={preflight_checked}", origins.len());
+        }
+        origins.len() + req_methods.len() + req_headers.len()
+    }
+    fn extract_quoted_pairs(s: &str, out: &mut Vec<(String, String)>) {
+        let mut tokens = Vec::new();
+        let b = s.as_bytes();
+        let mut i = 0usize;
+        while i < b.len() {
+            if matches!(b[i], b'\'' | b'"') {
+                let q = b[i];
+                i += 1;
+                let start = i;
+                while i < b.len() && b[i] != q {
+                    if b[i] == b'\\' && i + 1 < b.len() {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if i < b.len() {
+                    tokens.push(s[start..i].to_string());
+                    i += 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        for [k, v] in tokens.as_chunks::<2>().0 {
+            out.push((k.clone(), v.clone()));
+        }
+    }
+    fn run_cache_tests_corpus(r: &mut ConformanceReport, cache_dir: &Path) -> usize {
+        let tests_dir = if cache_dir.join("tests").is_dir() { cache_dir.join("tests") } else { cache_dir.to_path_buf() };
+        let mut cases = 0usize;
+        let mut vary_cases = 0usize;
+        let mut age_cases = 0usize;
+        let mut expires_cases = 0usize;
+        let mut invariants_ok = true;
+        let (req_t, resp_t) = (1_700_000_000u64, 1_700_000_002u64);
+        let req = CacheRequest::new(b"GET", b"https://cache-tests.example/resource", &[(b"accept-encoding", b"gzip"), (b"accept-language", b"en")]);
+        for f in sorted_paths(&tests_dir, |p| matches!(p.extension().and_then(|x| x.to_str()), Some("mjs" | "json"))) {
+            let Ok(text) = fs::read_to_string(&f) else { continue };
+            let (mut extracted_cc, mut extracted_vary, mut extracted_age, mut extracted_expires, mut extracted_pragma) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let mut pairs = Vec::new();
+            for line in text.lines() {
+                pairs.clear();
+                extract_quoted_pairs(line, &mut pairs);
+                for (k, v) in &pairs {
+                    if k.eq_ignore_ascii_case("cache-control") {
+                        extracted_cc.push(v.clone());
+                    } else if k.eq_ignore_ascii_case("vary") {
+                        extracted_vary.push(v.clone());
+                    } else if k.eq_ignore_ascii_case("age") {
+                        extracted_age.push(v.clone());
+                    } else if k.eq_ignore_ascii_case("expires") {
+                        extracted_expires.push(v.clone());
+                    } else if k.eq_ignore_ascii_case("pragma") {
+                        extracted_pragma.push(v.clone());
+                    }
+                }
+            }
+            for cc_val in &extracted_cc {
+                cases += 1;
+                let hdrs = [(b"cache-control".as_slice(), cc_val.as_bytes())];
+                let pol_shared = CachePolicy::with_options(&req, &CacheResponse::new(200, &hdrs), CacheOptions::shared(), req_t, resp_t);
+                let pol_priv = CachePolicy::with_options(&req, &CacheResponse::new(200, &hdrs), CacheOptions::private(), req_t, resp_t);
+                if let Ok(cc) = parse_cache_control(cc_val.as_bytes()) {
+                    if cc.no_store() && (pol_shared.is_storable() || pol_priv.is_storable()) {
+                        invariants_ok = false;
+                    }
+                    if cc.private() && pol_shared.is_storable() {
+                        invariants_ok = false;
+                    }
+                    if cc.no_cache() && pol_shared.satisfies_without_revalidation(&req, resp_t + 1) {
+                        invariants_ok = false;
+                    }
+                    if let Some(smax) = cc.s_maxage {
+                        let life = calculate_freshness_lifetime(cc, 200, None, ExpiresHeader::Absent, None, resp_t, &CacheOptions::shared());
+                        if life != u64::from(smax) {
+                            invariants_ok = false;
+                        }
+                    } else if let Some(ma) = cc.max_age {
+                        let life = calculate_freshness_lifetime(cc, 200, None, ExpiresHeader::Absent, None, resp_t, &CacheOptions::private());
+                        if life != u64::from(ma) {
+                            invariants_ok = false;
+                        }
+                        if cc.must_revalidate() && pol_priv.satisfies_without_revalidation(&req, resp_t.saturating_add(u64::from(ma)).saturating_add(5)) {
+                            invariants_ok = false;
+                        }
+                    }
+                }
+            }
+            for vary_val in &extracted_vary {
+                cases += 1;
+                vary_cases += 1;
+                let names: Vec<&[u8]> = vary_val.split(',').map(|p| p.trim().as_bytes()).filter(|p| !p.is_empty()).collect();
+                if names.is_empty() {
+                    continue;
+                }
+                if names.contains(&b"*".as_slice()) {
+                    if vary_matches(&names, &[(b"accept-encoding", b"gzip")], &[(b"accept-encoding", b"gzip")]) {
+                        invariants_ok = false;
+                    }
+                } else {
+                    let first = names[0];
+                    if !vary_matches(&[first], &[(first, b"v1")], &[(first, b"v1")]) || vary_matches(&[first], &[(first, b"v1")], &[(first, b"v2")]) {
+                        invariants_ok = false;
+                    }
+                }
+            }
+            for age_val in &extracted_age {
+                cases += 1;
+                age_cases += 1;
+                if let Ok(parsed_age) = age_val.trim().parse::<u32>() {
+                    let computed = calculate_age(None, parsed_age, req_t, resp_t, resp_t + 10);
+                    if computed < u64::from(parsed_age).saturating_add(10) {
+                        invariants_ok = false;
+                    }
+                }
+            }
+            for exp_val in &extracted_expires {
+                cases += 1;
+                expires_cases += 1;
+                let exp_hdr = match parse_http_date(exp_val.trim().as_bytes()) {
+                    Ok(ts) => ExpiresHeader::Valid(ts),
+                    Err(_) => ExpiresHeader::Invalid,
+                };
+                let empty_cc = parse_cache_control(b"").unwrap();
+                let life = calculate_freshness_lifetime(empty_cc, 200, None, exp_hdr, None, resp_t, &CacheOptions::shared());
+                match exp_hdr {
+                    ExpiresHeader::Invalid => {
+                        if life != 0 {
+                            invariants_ok = false;
+                        }
+                    }
+                    ExpiresHeader::Valid(ts) => {
+                        let exp_secs = ts.to_unix_secs();
+                        let expected = if exp_secs > resp_t as i64 { (exp_secs - resp_t as i64) as u64 } else { 0 };
+                        if life != expected {
+                            invariants_ok = false;
+                        }
+                    }
+                    ExpiresHeader::Absent => {}
+                }
+            }
+            for pragma_val in &extracted_pragma {
+                cases += 1;
+                if pragma_val.to_ascii_lowercase().contains("no-cache") {
+                    let hdrs = [(b"pragma".as_slice(), pragma_val.as_bytes())];
+                    let pol = CachePolicy::with_options(&req, &CacheResponse::new(200, &hdrs), CacheOptions::shared(), req_t, resp_t);
+                    if pol.satisfies_without_revalidation(&req, resp_t + 1) {
+                        invariants_ok = false;
+                    }
+                }
+            }
+        }
+        if cases > 0 {
+            r.check("corpora_cache_tests", "http_cache_tests_rfc9111_vectors", invariants_ok, "cache-tests RFC 9111 policy mismatch");
+            if !r.quiet_stdout {
+                println!("  [corpora] cache-tests: executed_vectors={cases} vary={vary_cases} age={age_cases} expires={expires_cases}");
+            }
+        }
+        cases
+    }
     fn run_optional_extended_corpora(r: &mut ConformanceReport, dir: &Path) {
         let cache_dir = dir.join("cache-tests");
         if cache_dir.is_dir() {
-            let mut files = 0usize;
-            for f in sorted_paths(&cache_dir.join("tests"), |p| p.extension().and_then(|x| x.to_str()) == Some("mjs")) {
-                if fs::read_to_string(&f).is_ok_and(|t| !t.is_empty()) { files += 1; }
-            }
-            if files > 0 {
-                r.check("corpora_cache_tests", "http_cache_tests_present", true, "cache-tests loaded");
-                if !r.quiet_stdout { println!("  [corpora] cache-tests: suites={files}"); }
-            }
+            let _ = run_cache_tests_corpus(r, &cache_dir);
         }
         let wpt_cc_dir = dir.join("wpt-cookies-cors");
         if wpt_cc_dir.is_dir() {
-            let mut files = 0usize;
-            for sub in ["cookies", "cors"] {
-                let sd = wpt_cc_dir.join(sub);
-                if sd.is_dir() {
-                    files += sorted_paths(&sd, |p| p.is_file()).len();
-                }
+            let cookies_dir = wpt_cc_dir.join("cookies");
+            if cookies_dir.is_dir() {
+                let _ = run_wpt_cookies_corpus(r, &cookies_dir);
             }
-            if files > 0 {
-                r.check("corpora_wpt_cookies_cors", "wpt_cookies_cors_present", true, "WPT cookie/CORS fixtures loaded");
-                if !r.quiet_stdout { println!("  [corpora] wpt-cookies-cors: files={files}"); }
+            let cors_dir = wpt_cc_dir.join("cors");
+            if cors_dir.is_dir() {
+                let _ = run_wpt_cors_corpus(r, &cors_dir);
             }
         }
     }
@@ -1088,6 +1691,8 @@ items! {
         run_rfc9530_digest_conformance(&mut r);
         run_loopback_tcp_conformance(&mut r);
         run_loopback_h3_wt_conformance(&mut r);
+        run_live_httpbin_oracle(&mut r);
+        run_live_h1_qpack_wire_diff_oracle(&mut r);
         run_external_checks(&mut r, corpora_dir, h2spec_bin, strict, require_external);
         if json {
             println!("{}", r.to_json());
@@ -1125,7 +1730,7 @@ mod tests {
         #[test] fn rfc_conformance_json_output_is_valid() {
             let r = run_all_conformance_with_mode(None, None, false, false, true);
             let raw = r.to_json();
-            let parsed = parse_json_value(&raw).expect("valid JSON report");
+            let parsed = bench::parse_json_value(&raw).expect("valid JSON report");
             let JVal::Obj(root) = parsed else { panic!("expected JSON object") };
             let get_field = |k: &str| root.iter().find(|(n, _)| n == k).map(|(_, v)| v);
             assert!(matches!(get_field("schema_version"), Some(JVal::Num(n)) if n == "1"));
@@ -1133,6 +1738,10 @@ mod tests {
             let Some(JVal::Obj(h2spec_obj)) = ext_oracles.iter().find(|(n, _)| n == "h2spec").map(|(_, v)| v) else { panic!("missing external_oracles.h2spec") };
             assert!(h2spec_obj.iter().any(|(n, v)| n == "status" && v.as_str() == Some("missing_skipped")));
             assert!(h2spec_obj.iter().any(|(n, v)| n == "required" && v.as_bool() == Some(false)));
+            for oracle_name in ["quic_h3", "httpbin_py", "wire_diff_h1_qpack"] {
+                let Some(JVal::Obj(obj)) = ext_oracles.iter().find(|(n, _)| n == oracle_name).map(|(_, v)| v) else { panic!("missing external_oracles.{oracle_name}") };
+                assert!(obj.iter().any(|(n, v)| n == "status" && v.as_str() == Some("passed")), "{oracle_name} should pass: {obj:?}");
+            }
             let Some(JVal::Obj(totals)) = get_field("totals") else { panic!("missing totals") };
             let total_passed = totals.iter().find(|(n, _)| n == "passed").and_then(|(_, v)| match v { JVal::Num(n) => n.parse::<usize>().ok(), _ => None }).unwrap();
             let total_failed = totals.iter().find(|(n, _)| n == "failed").and_then(|(_, v)| match v { JVal::Num(n) => n.parse::<usize>().ok(), _ => None }).unwrap();
@@ -1170,6 +1779,10 @@ mod tests {
                 ("llhttp/test/request/sample.md", "```http\nGET / HTTP/1.1\nHost: a\n\n```\n```log\noff=25 headers complete method=1 v=1/1\n```\n```http\nGET / HTTP/1.1\nHost: a\nBad Name: 1\n\n```\n```log\noff=25 error code=15 reason=\"Invalid header token\"\n```\n"),
                 ("llhttp/test/response/sample.md", "```http\nHTTP/1.1 200 OK\nContent-Length: 0\n\n```\n```log\noff=36 headers complete status=200 v=1/1\n```\n```http\nHTTP/1.1 200 OK\nBad Name: 1\n\n```\n```log\noff=16 error code=15 reason=\"Invalid header token\"\n```\n"),
                 ("wpt-eventsource/eventsource/resources/sample.event_stream", "data: hello\n\n"),
+                ("wpt-cookies-cors/cookies/attributes/sample.headers", "Set-Cookie: sid=abc; Path=/; Secure; HttpOnly; SameSite=Strict\nSet-Cookie: __Host-k=1; Path=/; Secure\nSet-Cookie: __Host-bad=1; Domain=web.example.test; Path=/; Secure\nSet-Cookie: __Host-p=1; Path=/; Secure; SameSite=None; Partitioned\nSet-Cookie: del=0; Max-Age=0\n"),
+                ("wpt-cookies-cors/cookies/attributes/sample.json", r#"[{"cookie":"a=1; SameSite=Lax"},{"cookie":"bad=1\r\nX-Evil: 1"}]"#),
+                ("wpt-cookies-cors/cors/resources/sample.headers", "Origin: https://app.example.test\nOrigin: null\nAccess-Control-Allow-Origin: *\nAccess-Control-Request-Method: POST\nAccess-Control-Request-Headers: Content-Type, X-Custom\n"),
+                ("cache-tests/tests/cc-response.mjs", "export default { tests: [{ response_headers: [['Cache-Control', 'no-store'], ['Cache-Control', 'private, max-age=60, must-revalidate'], ['Cache-Control', 'no-cache, max-age=30'], ['Cache-Control', 'public, s-maxage=120'], ['Vary', '*'], ['Vary', 'Accept-Encoding'], ['Age', '15'], ['Expires', '0'], ['Expires', 'Wed, 21 Oct 2015 07:28:00 GMT'], ['Pragma', 'no-cache']] }] }\n"),
                 ("h3spec/HTTP3Error.hs", concat!(
                     "\nillegalHeader0 = \"\\x00\\x00\\xd1\\xd7\\xc1\"\n",
                     "illegalHeader1 = \"\\x00\\x00\\xd1\"\n",

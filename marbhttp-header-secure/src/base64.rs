@@ -292,8 +292,8 @@ pub fn is_valid_csp_token(val: &[u8]) -> bool {
     }
 }
 
-static B64URL_ENC: [u8; 64] = *b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-static B64URL_DEC: [u8; 128] = {
+static B64URL_ENC: crate::Aligned64<[u8; 64]> = crate::Aligned64(*b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_");
+static B64URL_DEC: crate::Aligned64<[u8; 128]> = crate::Aligned64({
     let (mut t, mut i) = ([0xFFu8; 128], 0usize);
     while i < 26 {
         (t[b'A' as usize + i], t[b'a' as usize + i]) = (i as u8, (i + 26) as u8);
@@ -304,7 +304,7 @@ static B64URL_DEC: [u8; 128] = {
     }
     (t[b'-' as usize], t[b'_' as usize]) = (62, 63);
     t
-};
+});
 
 /// Decodes a single Base64URL character (`A-Za-z0-9-_`) to `0..=63`, or `0xFF` if invalid.
 #[inline(always)]

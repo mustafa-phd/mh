@@ -1223,6 +1223,23 @@ impl<R: std::io::Read> std::io::Read for DigestReader<R> {
         }
         Ok(n)
     }
+
+    #[inline]
+    fn read_vectored(&mut self, bufs: &mut [std::io::IoSliceMut<'_>]) -> std::io::Result<usize> {
+        let n = self.inner.read_vectored(bufs)?;
+        let mut rem = n;
+        for b in bufs.iter() {
+            if rem == 0 {
+                break;
+            }
+            let take = rem.min(b.len());
+            if take > 0 {
+                self.hasher.update(&b[..take]);
+                rem -= take;
+            }
+        }
+        Ok(n)
+    }
 }
 
 /// Streaming `std::io::Write` adapter computing RFC 9530 digests in a single pass as bytes are written.
@@ -1291,6 +1308,23 @@ impl<W: std::io::Write> std::io::Write for DigestWriter<W> {
         let n = self.inner.write(buf)?;
         if n > 0 {
             self.hasher.update(&buf[..n]);
+        }
+        Ok(n)
+    }
+
+    #[inline]
+    fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+        let n = self.inner.write_vectored(bufs)?;
+        let mut rem = n;
+        for b in bufs.iter() {
+            if rem == 0 {
+                break;
+            }
+            let take = rem.min(b.len());
+            if take > 0 {
+                self.hasher.update(&b[..take]);
+                rem -= take;
+            }
         }
         Ok(n)
     }

@@ -858,7 +858,7 @@ pub(crate) fn validate_method_slice(m: &[u8], config: &SecureConfig) -> Result<(
 pub fn validate_method(buf: &[u8], method: Span, config: &SecureConfig) -> Result<(), SecureError> {
     validate_method_slice(span_bytes(buf, method)?, config)
 }
-static SEC_FIRST_BITS_REQ: [u32; 17] = {
+static SEC_FIRST_BITS_REQ: crate::Aligned64<[u32; 17]> = crate::Aligned64({
     let mut t = [0u32; 17];
     t[4] = 1 << (b'h' & 31);
     t[6] = 1 << (b'e' & 31);
@@ -866,14 +866,14 @@ static SEC_FIRST_BITS_REQ: [u32; 17] = {
     t[10] = 1 << (b'c' & 31);
     t[14] = (1 << (b'c' & 31)) | (1 << (b'h' & 31));
     t
-};
-static SEC_FIRST_BITS_RESP: [u32; 17] = {
+});
+static SEC_FIRST_BITS_RESP: crate::Aligned64<[u32; 17]> = crate::Aligned64({
     let mut t = [0u32; 17];
     t[7] = 1 << (b'u' & 31);
     t[10] = 1 << (b'c' & 31);
     t[14] = 1 << (b'c' & 31);
     t
-};
+});
 #[cold]
 #[inline(never)]
 fn scan_fast_sec_other<const RESP: bool>(buf: &[u8], (no, nl, vo, ve): (usize, usize, usize, usize), b0: u8, max_cl: u64, flags: u32) -> Option<(u32, u64)> {
@@ -1403,7 +1403,7 @@ static FORBIDDEN_LEN_MASKS: ([u32; 32], [u32; 32]) = {
     }
     (f, l)
 };
-static OBF_IDX: [u8; 256] = {
+static OBF_IDX: crate::Aligned64<[u8; 256]> = crate::Aligned64({
     let (mut idx, mut i) = ([0xFFu8; 256], 0usize);
     while i < FORBIDDEN_COUNT {
         let (s, mut h, mut j) = (FORBIDDEN_TRAILERS_DATA[i].0, 0u8, 0usize);
@@ -1417,7 +1417,7 @@ static OBF_IDX: [u8; 256] = {
         (idx[h as usize], i) = (i as u8, i + 1);
     }
     idx
-};
+});
 #[inline(always)]
 const fn trailer_phf_key(s: &[u8]) -> u32 {
     (s.len() as u32) | (((s[0] | 0x20) as u32) << 6) | (((s[1] | 0x20) as u32) << 14) | (((s[s.len() - 1] | 0x20) as u32) << 22)
@@ -1442,7 +1442,7 @@ const TRAILER_PHF_PAIR: (u32, [u8; 128]) = {
     }
 };
 const TRAILER_PHF_MUL: u32 = TRAILER_PHF_PAIR.0;
-static TRAILER_PHF: [u8; 128] = TRAILER_PHF_PAIR.1;
+static TRAILER_PHF: crate::Aligned64<[u8; 128]> = crate::Aligned64(TRAILER_PHF_PAIR.1);
 #[cold]
 #[inline(never)]
 fn is_forbidden_trailer_match(name: &[u8]) -> bool {

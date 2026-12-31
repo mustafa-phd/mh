@@ -385,46 +385,8 @@ pub fn verify_http1_request_head(raw: &[u8], cfg: &SecureConfig) -> Result<Secur
     Ok(SecureOutcome::_from_meta(pos, method, path, ver, count, framing.finish(head, Some(method), Some(path), ver, None)?))
 }
 #[inline(always)]
-const fn swar_lower_name8(w: u64) -> bool {
-    (w & 0x8080_8080_8080_8080) == 0
-        && (((w.wrapping_add(0x1f1f_1f1f_1f1f_1f1f) & !w.wrapping_add(0x0505_0505_0505_0505))
-            | (w.wrapping_add(0x5050_5050_5050_5050) & !w.wrapping_add(0x4646_4646_4646_4646))
-            | !(w ^ 0x2d2d_2d2d_2d2d_2d2d).wrapping_add(0x7f7f_7f7f_7f7f_7f7f))
-            & 0x8080_8080_8080_8080)
-            == 0x8080_8080_8080_8080
-}
-#[inline(always)]
-const fn swar_lower_name4(w: u32) -> bool {
-    (w & 0x8080_8080) == 0
-        && (((w.wrapping_add(0x1f1f_1f1f) & !w.wrapping_add(0x0505_0505)) | (w.wrapping_add(0x5050_5050) & !w.wrapping_add(0x4646_4646)) | !(w ^ 0x2d2d_2d2d).wrapping_add(0x7f7f_7f7f)) & 0x8080_8080) == 0x8080_8080
-}
-#[inline(always)]
-fn bad_lower_name16(c: &[u8; 16]) -> bool {
-    let mut acc = 0u8;
-    for &b in c {
-        acc |= b.wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'0').saturating_sub(9)).min(b ^ b'-');
-    }
-    acc != 0
-}
-#[inline(always)]
-const fn is_lower_alpha_dash(b: u8) -> bool {
-    b.wrapping_sub(b'a') <= 25 || b.wrapping_sub(b'0') <= 9 || b == b'-'
-}
-#[inline(always)]
 fn lower_name_fast_ok(name: &[u8]) -> bool {
-    let len = name.len();
-    if len >= 16 {
-        let (chunks, rem) = name.as_chunks::<16>();
-        chunks.iter().all(|c| !bad_lower_name16(c)) && (rem.is_empty() || name.last_chunk::<16>().is_some_and(|c| !bad_lower_name16(c)))
-    } else if len >= 8 {
-        name.first_chunk::<8>().zip(name.last_chunk::<8>()).is_some_and(|(&a, &b)| swar_lower_name8(u64::from_ne_bytes(a)) && swar_lower_name8(u64::from_ne_bytes(b)))
-    } else if len >= 4 {
-        name.first_chunk::<4>().zip(name.last_chunk::<4>()).is_some_and(|(&a, &b)| swar_lower_name4(u32::from_ne_bytes(a)) && swar_lower_name4(u32::from_ne_bytes(b)))
-    } else if len > 0 {
-        is_lower_alpha_dash(name[0]) && is_lower_alpha_dash(name[len >> 1]) && is_lower_alpha_dash(name[len - 1])
-    } else {
-        false
-    }
+    crate::is_alnum_dash_fast::<true>(name)
 }
 #[doc = "Returns `true` when `name` is a non-empty lowercase RFC 9110 `tchar` header name without `'_'`."]
 #[inline]
@@ -1014,53 +976,28 @@ pub fn validate_trailers<const STATIC_MASKS: bool>(headers: &[Header], buf: &[u8
     validate_trailers_core(headers, buf, provenance.into(), STATIC_MASKS, cfg)
 }
 const TRAILER_ALLOW_STACK_CAP: usize = 32;
-trait TrailerTabIdx: Copy {
-    fn to_usize(self) -> usize;
-    fn from_usize(v: usize) -> Self;
-}
-impl TrailerTabIdx for u16 {
-    #[inline(always)]
-    fn to_usize(self) -> usize {
-        self as usize
-    }
-    #[inline(always)]
-    fn from_usize(v: usize) -> Self {
-        v as u16
-    }
-}
-#[cfg(feature = "alloc")]
-impl TrailerTabIdx for usize {
-    #[inline(always)]
-    fn to_usize(self) -> usize {
-        self
-    }
-    #[inline(always)]
-    fn from_usize(v: usize) -> Self {
-        v
-    }
-}
 #[inline]
-fn build_trailer_allow_table<I: TrailerTabIdx>(allowed: &[&[u8]], seed: u64, tab: &mut [I]) {
+fn build_trailer_allow_table(allowed: &[&[u8]], seed: u64, tab: &mut [u16]) {
     let mask = tab.len() - 1;
     for (i, &name) in allowed.iter().enumerate() {
         let mut slot = (_swar::hash_bytes_wy::<true>(name, seed) as usize) & mask;
-        while tab[slot].to_usize() != 0 {
-            if eq_ascii_ci_fast(allowed[tab[slot].to_usize() - 1], name) {
+        while tab[slot] != 0 {
+            if eq_ascii_ci_fast(allowed[tab[slot] as usize - 1], name) {
                 break;
             }
             slot = (slot + 1) & mask;
         }
-        if tab[slot].to_usize() == 0 {
-            tab[slot] = I::from_usize(i + 1);
+        if tab[slot] == 0 {
+            tab[slot] = (i + 1) as u16;
         }
     }
 }
 #[inline]
-fn trailer_allow_table_contains<I: TrailerTabIdx>(allowed: &[&[u8]], seed: u64, tab: &[I], name: &[u8]) -> bool {
+fn trailer_allow_table_contains(allowed: &[&[u8]], seed: u64, tab: &[u16], name: &[u8]) -> bool {
     let mask = tab.len() - 1;
     let mut slot = (_swar::hash_bytes_wy::<true>(name, seed) as usize) & mask;
     loop {
-        let entry = tab[slot].to_usize();
+        let entry = tab[slot] as usize;
         if entry == 0 {
             return false;
         }
@@ -1071,9 +1008,7 @@ fn trailer_allow_table_contains<I: TrailerTabIdx>(allowed: &[&[u8]], seed: u64, 
     }
 }
 #[inline]
-fn check_trailer_allow_table<'a, I: TrailerTabIdx>(
-    first: &'a [u8], allowed: &[&[u8]], seed: u64, tab: &[I], tail: &[&[u8]], next_name: &mut dyn FnMut() -> Result<Option<&'a [u8]>, BinaryHttpError>,
-) -> Result<(), BinaryHttpError> {
+fn check_trailer_allow_table<'a>(first: &'a [u8], allowed: &[&[u8]], seed: u64, tab: &[u16], tail: &[&[u8]], next_name: &mut dyn FnMut() -> Result<Option<&'a [u8]>, BinaryHttpError>) -> Result<(), BinaryHttpError> {
     let mut cur = first;
     loop {
         let hit = trailer_allow_table_contains(allowed, seed, tab, cur) || (!tail.is_empty() && tail.iter().any(|&a| eq_ascii_ci_fast(cur, a)));
@@ -1593,19 +1528,17 @@ fn write_http1_block<const TRUSTED: bool>(
                 bail_if!(is_forbidden_regular(name, val), BinaryHttpError::ForbiddenHeader);
                 validate_value_syntax(val)?;
             }
-            let mut is_cookie = false;
-            if TRUSTED {
-                if name.len() == 6 && name == b"cookie" {
-                    is_cookie = true;
-                    if cookies == 0 {
-                        first_cookie = h.value;
-                    } else if second_cookie_idx == usize::MAX {
-                        second_cookie_idx = idx;
-                    }
-                    cookies += 1;
-                    cookie_vlen = cookie_vlen.checked_add(val.len()).ok_or(BinaryHttpError::BufferTooSmall)?;
+            if name.len() == 6 && name == b"cookie" {
+                if cookies == 0 {
+                    first_cookie = h.value;
+                } else if second_cookie_idx == usize::MAX {
+                    second_cookie_idx = idx;
                 }
-            } else {
+                cookies += 1;
+                cookie_vlen = cookie_vlen.checked_add(val.len()).ok_or(BinaryHttpError::BufferTooSmall)?;
+                continue;
+            }
+            if !TRUSTED {
                 match (name.len(), name[0]) {
                     (4, b'h') if name == b"host" => {
                         hosts += 1;
@@ -1617,16 +1550,6 @@ fn write_http1_block<const TRUSTED: bool>(
                             }
                         }
                         host_pos = Some((nc_total + 6, val.len()));
-                    }
-                    (6, b'c') if name == b"cookie" => {
-                        is_cookie = true;
-                        if cookies == 0 {
-                            first_cookie = h.value;
-                        } else if second_cookie_idx == usize::MAX {
-                            second_cookie_idx = idx;
-                        }
-                        cookies += 1;
-                        cookie_vlen = cookie_vlen.checked_add(val.len()).ok_or(BinaryHttpError::BufferTooSmall)?;
                     }
                     (6, b'e') if name == b"expect" => {
                         if eq_ascii_ci_fast(val, b"100-continue") {
@@ -1645,14 +1568,12 @@ fn write_http1_block<const TRUSTED: bool>(
                     _ => {}
                 }
             }
-            if !is_cookie {
-                let step = crate::http1_encode::hdr_wire_step(name.len(), val.len()).ok_or(BinaryHttpError::BufferTooSmall)?;
-                nc_total = nc_total.checked_add(step).ok_or(BinaryHttpError::BufferTooSmall)?;
-                if !TRUSTED && let Some(c) = cfg {
-                    bail_if!(nc_total.saturating_add(2) > c.max_head, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
-                }
-                st.push_hdr(name, val, step)?;
+            let step = crate::http1_encode::hdr_wire_step(name.len(), val.len()).ok_or(BinaryHttpError::BufferTooSmall)?;
+            nc_total = nc_total.checked_add(step).ok_or(BinaryHttpError::BufferTooSmall)?;
+            if !TRUSTED && let Some(c) = cfg {
+                bail_if!(nc_total.saturating_add(2) > c.max_head, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
             }
+            st.push_hdr(name, val, step)?;
         }
         if !TRUSTED {
             bail_if!(expect_host.is_some() && hosts == 0, BinaryHttpError::HeaderSecurity(SecureError::MissingHost));
@@ -1794,19 +1715,21 @@ pub fn write_http1_request_head<S: ByteSink + ?Sized>(head: &BinaryRequestHead, 
     bail_if!(head.protocol.is_some(), BinaryHttpError::InvalidPseudoHeader);
     write_http1_request(head.method, head.authority, head.path, head.host, regular, buf, out)
 }
+#[inline(always)]
+fn write_http1_response_inner<const TRUSTED: bool, S: ByteSink + ?Sized>(status: u16, regular: &[Header], buf: &[u8], out: &mut S) -> Result<(), BinaryHttpError> {
+    bail_if!(!(100..=599).contains(&status) || status == 101, BinaryHttpError::InvalidPseudoHeader);
+    let head = http1_status_prefix(status);
+    write_http1_block::<TRUSTED>((&[head.as_slice(), b"\r\n"], head.len() + 2), regular, buf, (status < 200 || status == 204, None), (usize::MAX, None), None, &mut crate::sink::DynSinkRef(out)).map(|_| ())
+}
 #[doc = "Serializes a validated binary HTTP response head into an HTTP/1.1 response wire block."]
 #[inline(always)]
 pub fn write_http1_response<S: ByteSink + ?Sized>(status: u16, regular: &[Header], buf: &[u8], out: &mut S) -> Result<(), BinaryHttpError> {
-    bail_if!(!(100..=599).contains(&status) || status == 101, BinaryHttpError::InvalidPseudoHeader);
-    let head = http1_status_prefix(status);
-    write_http1_block::<false>((&[head.as_slice(), b"\r\n"], head.len() + 2), regular, buf, (status < 200 || status == 204, None), (usize::MAX, None), None, &mut crate::sink::DynSinkRef(out)).map(|_| ())
+    write_http1_response_inner::<false, _>(status, regular, buf, out)
 }
 #[doc(hidden)]
 #[inline(always)]
 pub fn _write_http1_response_trusted<S: ByteSink + ?Sized>(status: u16, regular: &[Header], buf: &[u8], out: &mut S) -> Result<(), BinaryHttpError> {
-    bail_if!(!(100..=599).contains(&status) || status == 101, BinaryHttpError::InvalidPseudoHeader);
-    let head = http1_status_prefix(status);
-    write_http1_block::<true>((&[head.as_slice(), b"\r\n"], head.len() + 2), regular, buf, (status < 200 || status == 204, None), (usize::MAX, None), None, &mut crate::sink::DynSinkRef(out)).map(|_| ())
+    write_http1_response_inner::<true, _>(status, regular, buf, out)
 }
 
 /// Regular-header flag bit in static table metadata.
