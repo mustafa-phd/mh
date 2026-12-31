@@ -1112,13 +1112,6 @@ impl TransportBidiState {
         Some(prev)
     }
     #[inline]
-    pub(crate) fn get_in_mut(&mut self, sid: u64) -> Option<&mut BidiStreamState> {
-        if self.in_count == 0 {
-            return None;
-        }
-        self.streams.get_mut(sid).and_then(|e| e.in_state.as_mut())
-    }
-    #[inline]
     fn get_out_entry(streams: &mut IntMap<BidiStreamEntry>, sid: u64) -> Option<&mut PendingOutEntry> {
         streams.get_mut(sid).and_then(|e| e.out_queue.as_mut())
     }
