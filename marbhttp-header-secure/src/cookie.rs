@@ -2483,8 +2483,8 @@ impl CookieJar {
             ensure!(is_valid_cookie_value(set_cookie.value), CookieError::InvalidValue);
         }
         set_cookie.validate_security()?;
-        if has_secure_or_host_prefix(set_cookie.name) {
-            ensure!(is_secure, CookieError::InsecurePrefix);
+        if !is_secure && has_secure_or_host_prefix(set_cookie.name) {
+            return Err(CookieError::InsecurePrefix);
         }
         // RFC 6265bis §5.7 step 12: reject creating a Secure cookie from a non-secure origin.
         if set_cookie.secure && !is_secure {
@@ -2512,7 +2512,7 @@ impl CookieJar {
         let (cookie_domain, host_only) = match set_cookie.domain {
             Some(raw_dom) => {
                 let stripped = raw_dom.strip_prefix(b".").unwrap_or(raw_dom);
-                if !is_valid_host_bytes(stripped) || stripped.starts_with(b".") || stripped.ends_with(b".") {
+                if stripped.starts_with(b".") || stripped.ends_with(b".") || (stripped != request_host && !is_valid_host_bytes(stripped)) {
                     return Ok(false);
                 }
                 let req_ip = is_ip_literal(request_host);
@@ -2877,9 +2877,6 @@ impl CookieJar {
     }
 
     fn collect_matching_slots(&self, q: &MatchQuery<'_>, out: &mut SlotStage) {
-        if self.len == 0 || !is_valid_host_bytes(q.request_host) {
-            return;
-        }
         let req_path = if q.request_path.is_empty() { b"/".as_slice() } else { q.request_path };
         let target_pid = q.ctx.and_then(|c| c.partition_key).and_then(|pk| self.find_partition_id(pk));
         self.visit_domain_suffix_buckets(q.request_host, is_ip_literal(q.request_host), |bucket, exact, _| {
@@ -2970,8 +2967,8 @@ impl CookieJar {
         self.matching_cookies(request_host, request_path, is_secure, is_http_api, now.to_unix_secs())
     }
 
-    #[inline]
-    fn write_cookie_header_inner<S: ByteSink + ?Sized>(&self, q: &MatchQuery<'_>, out: &mut S) -> Result<usize, SinkOverflow> {
+    #[inline(never)]
+    fn write_cookie_header_dyn(&self, q: &MatchQuery<'_>, out: &mut dyn ByteSink) -> Result<usize, SinkOverflow> {
         if self.len == 0 || !is_valid_host_bytes(q.request_host) {
             return Ok(0);
         }
@@ -2994,6 +2991,11 @@ impl CookieJar {
             }),
             out,
         )
+    }
+
+    #[inline(always)]
+    fn write_cookie_header_inner<S: ByteSink + ?Sized>(&self, q: &MatchQuery<'_>, out: &mut S) -> Result<usize, SinkOverflow> {
+        self.write_cookie_header_dyn(q, &mut crate::sink::DynSinkRef(out))
     }
 
     /// Transactionally formats matching cookies into an RFC 6265 §5.4 `Cookie` header value in `out`

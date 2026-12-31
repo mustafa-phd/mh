@@ -685,12 +685,12 @@ pub const fn parse_challenges(input: &[u8]) -> ChallengeIter<'_> {
     ChallengeIter { rest: input, started: false, done: false }
 }
 #[inline(always)]
-fn zeroize_bytes(buf: &mut [u8]) {
+pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
     buf.fill(0);
     core::hint::black_box(buf);
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
-struct ZeroizeBuf<const N: usize>([u8; N]);
+pub(crate) struct ZeroizeBuf<const N: usize>(pub(crate) [u8; N]);
 impl<const N: usize> Drop for ZeroizeBuf<N> {
     #[inline(always)]
     fn drop(&mut self) {
@@ -732,12 +732,14 @@ fn encode_basic_into(user_id: &[u8], password: &[u8], dst: &mut [u8]) {
 fn encode_basic_sink(user_id: &[u8], password: &[u8], out: &mut dyn ByteSink) -> Result<usize, AuthError> {
     let enc_len = (user_id.len() + 1 + password.len()).div_ceil(3) * 4;
     out.reserve(6 + enc_len);
-    write_atomic(out, |s| {
-        s.try_extend_from_slice(b"Basic ")?;
+    let start = out.len();
+    let res = (|| -> Result<usize, AuthError> {
+        out.try_extend_from_slice(b"Basic ")?;
         if enc_len <= 128 {
             let mut tmp = ZeroizeBuf([0u8; 128]);
             encode_basic_into(user_id, password, &mut tmp.0[..enc_len]);
-            return Ok(s.try_extend_from_slice(&tmp.0[..enc_len])?);
+            out.try_extend_from_slice(&tmp.0[..enc_len])?;
+            return Ok(out.len() - start);
         }
         let (mut in_buf, mut out_buf, mut fill) = (ZeroizeBuf([0u8; 48]), ZeroizeBuf([0u8; 64]), 0usize);
         for mut src in [user_id, b":".as_slice(), password] {
@@ -748,17 +750,28 @@ fn encode_basic_sink(user_id: &[u8], password: &[u8], out: &mut dyn ByteSink) ->
                 src = &src[n..];
                 if fill == 48 {
                     base64::encode_slice(&in_buf.0, &mut out_buf.0);
-                    s.try_extend_from_slice(&out_buf.0)?;
+                    out.try_extend_from_slice(&out_buf.0)?;
                     fill = 0;
                 }
             }
         }
         if fill > 0 {
             let n = base64::encode_standard(&in_buf.0[..fill], &mut out_buf.0);
-            s.try_extend_from_slice(&out_buf.0[..n])?;
+            out.try_extend_from_slice(&out_buf.0[..n])?;
         }
-        Ok(())
-    })
+        Ok(out.len() - start)
+    })();
+    if res.is_err() {
+        let written = out.len().saturating_sub(start);
+        out.truncate(start);
+        if written > 0
+            && let Some(stale) = out.try_claim_slice(written)
+        {
+            zeroize_bytes(stale);
+            out.truncate(start);
+        }
+    }
+    res
 }
 #[inline(always)]
 fn check_basic_user(s: &[u8]) -> Result<(), AuthError> {

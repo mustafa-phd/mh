@@ -585,6 +585,18 @@ impl<'a, const N: usize> StageSink<'a, N> {
         Ok(())
     }
 }
+#[inline]
+pub(crate) fn stage_atomic<const N: usize, E: From<SinkOverflow>>(out: &mut dyn ByteSink, reserve_hint: usize, f: impl FnOnce(&mut StageSink<'_, N>) -> Result<(), E>) -> Result<usize, E> {
+    if reserve_hint > 0 && out.is_unbounded() {
+        out.reserve(reserve_hint);
+    }
+    write_atomic(out, |s| {
+        let mut st = StageSink::<N>::new(s);
+        f(&mut st)?;
+        st.finish()?;
+        Ok(())
+    })
+}
 impl<const N: usize> ByteSink for StageSink<'_, N> {
     #[inline(always)]
     fn try_push(&mut self, b: u8) -> Result<(), SinkOverflow> {

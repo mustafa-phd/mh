@@ -610,7 +610,7 @@ pub mod sfv {
         Ok(())
     }
     #[inline(always)]
-    fn write_bare_item(bare: BareItem<'_>, out: &mut dyn ByteSink) -> Result<(), SfvError> {
+    pub(crate) fn write_bare_item(bare: BareItem<'_>, out: &mut dyn ByteSink) -> Result<(), SfvError> {
         write_bare_item_impl::<false>(bare, out)
     }
     #[inline]

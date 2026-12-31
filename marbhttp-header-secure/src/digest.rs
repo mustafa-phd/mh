@@ -225,105 +225,111 @@ fn scan_sfv_key_eq(input: &[u8], i: usize) -> Option<usize> {
 }
 
 #[inline]
-fn validate_digest_dict_fast<const STRICT: bool>(input: &[u8]) -> bool {
+fn validate_digest_dict_fast<const STRICT: bool>(input: &[u8]) -> Option<Result<(), DigestError>> {
     let len = input.len();
     let mut i = 0usize;
     while i < len && input[i] == b' ' {
         i += 1;
     }
     if i >= len {
-        return false;
+        return None;
     }
+    let mut deprecated = false;
     loop {
-        let Some(eq) = scan_sfv_key_eq(input, i) else {
-            return false;
-        };
-        if STRICT && is_deprecated_algorithm(&input[i..eq]) {
-            return false;
+        let eq = scan_sfv_key_eq(input, i)?;
+        if STRICT && !deprecated && is_deprecated_algorithm(&input[i..eq]) {
+            deprecated = true;
         }
         if input.get(eq + 1) != Some(&b':') {
-            return false;
+            return None;
         }
         let vstart = eq + 2;
-        let Some(vend) = _swar::find_byte_from_swar(input, vstart, b':') else {
-            return false;
-        };
+        let vend = _swar::find_byte_from_swar(input, vstart, b':')?;
         if !base64::is_valid_standard(&input[vstart..vend], true) {
-            return false;
+            return None;
         }
         i = vend + 1;
         if i == len {
-            return true;
+            return Some(if deprecated { Err(DigestError::DeprecatedAlgorithm) } else { Ok(()) });
         }
         if input[i] != b',' {
-            return false;
+            while i < len && input[i] == b' ' {
+                i += 1;
+            }
+            if i == len {
+                return Some(if deprecated { Err(DigestError::DeprecatedAlgorithm) } else { Ok(()) });
+            }
+            return None;
         }
         i = skip_ows(input, i + 1);
         if i >= len {
-            return false;
+            return None;
         }
     }
 }
 
 #[inline]
-fn validate_want_digest_dict_fast<const STRICT: bool>(input: &[u8]) -> bool {
+fn validate_want_digest_dict_fast<const STRICT: bool>(input: &[u8]) -> Option<Result<(), DigestError>> {
     let len = input.len();
     let mut i = 0usize;
     while i < len && input[i] == b' ' {
         i += 1;
     }
     if i >= len {
-        return false;
+        return None;
     }
+    let mut deprecated = false;
     loop {
         let key_start = i;
-        let Some(eq) = scan_sfv_key_eq(input, key_start) else {
-            return false;
-        };
+        let eq = scan_sfv_key_eq(input, key_start)?;
         let p = eq + 1;
-        let Some(&d0) = input.get(p) else {
-            return false;
-        };
+        let &d0 = input.get(p)?;
         if !d0.is_ascii_digit() {
-            return false;
+            return None;
         }
         let mut is_zero = d0 == b'0';
         i = p + 1;
         if i < len && input[i].is_ascii_digit() {
             if d0 != b'1' || input[i] != b'0' {
-                return false;
+                return None;
             }
             is_zero = false;
             i += 1;
         }
-        if STRICT && !is_zero && is_deprecated_algorithm(&input[key_start..eq]) {
-            return false;
+        if STRICT && !deprecated && !is_zero && is_deprecated_algorithm(&input[key_start..eq]) {
+            deprecated = true;
         }
         if i == len {
-            return true;
+            return Some(if deprecated { Err(DigestError::DeprecatedAlgorithm) } else { Ok(()) });
         }
         if input[i] != b',' {
-            return false;
+            while i < len && input[i] == b' ' {
+                i += 1;
+            }
+            if i == len {
+                return Some(if deprecated { Err(DigestError::DeprecatedAlgorithm) } else { Ok(()) });
+            }
+            return None;
         }
         i = skip_ows(input, i + 1);
         if i >= len {
-            return false;
+            return None;
         }
     }
 }
 
 #[inline]
 fn validate_digest_dict<const STRICT: bool>(input: &[u8]) -> Result<(), DigestError> {
-    if validate_digest_dict_fast::<STRICT>(input) {
-        return Ok(());
+    if let Some(res) = validate_digest_dict_fast::<STRICT>(input) {
+        return res;
     }
     validate_dict_with::<STRICT>(input, |b| matches!(b, BareItem::ByteSequence(_)), |k, _| !is_deprecated_algorithm(k), DigestError::InvalidDigestValue)
 }
 
 #[inline]
 fn validate_want_digest_dict<const STRICT: bool>(input: &[u8]) -> Result<(), DigestError> {
-    if validate_want_digest_dict_fast::<STRICT>(input) {
-        return Ok(());
+    if let Some(res) = validate_want_digest_dict_fast::<STRICT>(input) {
+        return res;
     }
     validate_dict_with::<STRICT>(input, |b| matches!(b, BareItem::Integer(w) if (0..=10).contains(&w)), |k, b| matches!(b, BareItem::Integer(0)) || !is_deprecated_algorithm(k), DigestError::InvalidPreference)
 }

@@ -71,6 +71,12 @@ impl Default for PoolConfig {
     }
 }
 
+macro_rules! pool_setters {
+    ($($(#[$doc:meta])* $fn_name:ident($arg:ident: $ty:ty) => $field:ident;)*) => {
+        $($(#[$doc])* #[inline(always)] pub const fn $fn_name(mut self, $arg: $ty) -> Self { self.$field = $arg; self })*
+    };
+}
+
 impl PoolConfig {
     /// Constructs a [`PoolConfig`] with balanced defaults.
     #[inline(always)]
@@ -78,39 +84,17 @@ impl PoolConfig {
         Self { max_idle_per_origin: 8, max_active_per_origin: 32, max_total_idle: 256, idle_timeout_secs: 90, reuse_order: ReuseOrder::Lifo }
     }
 
-    /// Sets the maximum idle connections retained per origin.
-    #[inline(always)]
-    pub const fn with_max_idle_per_origin(mut self, max: usize) -> Self {
-        self.max_idle_per_origin = max;
-        self
-    }
-
-    /// Sets the maximum concurrent active (leased) connections per origin.
-    #[inline(always)]
-    pub const fn with_max_active_per_origin(mut self, max: usize) -> Self {
-        self.max_active_per_origin = max;
-        self
-    }
-
-    /// Sets the global cap on idle connections across all origins.
-    #[inline(always)]
-    pub const fn with_max_total_idle(mut self, max: usize) -> Self {
-        self.max_total_idle = max;
-        self
-    }
-
-    /// Sets the idle connection TTL in monotonic seconds.
-    #[inline(always)]
-    pub const fn with_idle_timeout_secs(mut self, secs: u64) -> Self {
-        self.idle_timeout_secs = secs;
-        self
-    }
-
-    /// Sets the idle reuse order ([`ReuseOrder::Lifo`] or [`ReuseOrder::Fifo`]).
-    #[inline(always)]
-    pub const fn with_reuse_order(mut self, order: ReuseOrder) -> Self {
-        self.reuse_order = order;
-        self
+    pool_setters! {
+        /// Sets the maximum idle connections retained per origin.
+        with_max_idle_per_origin(max: usize) => max_idle_per_origin;
+        /// Sets the maximum concurrent active (leased) connections per origin.
+        with_max_active_per_origin(max: usize) => max_active_per_origin;
+        /// Sets the global cap on idle connections across all origins.
+        with_max_total_idle(max: usize) => max_total_idle;
+        /// Sets the idle connection TTL in monotonic seconds.
+        with_idle_timeout_secs(secs: u64) => idle_timeout_secs;
+        /// Sets the idle reuse order ([`ReuseOrder::Lifo`] or [`ReuseOrder::Fifo`]).
+        with_reuse_order(order: ReuseOrder) => reuse_order;
     }
 }
 
@@ -210,20 +194,18 @@ impl<T> ConnectionPool<T> {
         self.draining && self.total_active == 0 && self.total_idle == 0
     }
 
-    fn evict_bucket_expired(&mut self, origin: &OriginKey, now_secs: u64) {
-        let timeout = self.config.idle_timeout_secs;
+    #[inline]
+    fn evict_expired_in_bucket(bucket: &mut OriginBucket<T>, timeout: u64, now_secs: u64, total_idle: &mut usize) {
         let mut evicted = 0usize;
-        if let Some(bucket) = self.buckets.get_mut(origin) {
-            while let Some(front) = bucket.idle.front() {
-                if timeout == 0 || now_secs.saturating_sub(front.idle_since) >= timeout {
-                    bucket.idle.pop_front();
-                    evicted += 1;
-                } else {
-                    break;
-                }
+        while let Some(front) = bucket.idle.front() {
+            if timeout == 0 || now_secs.saturating_sub(front.idle_since) >= timeout {
+                bucket.idle.pop_front();
+                evicted += 1;
+            } else {
+                break;
             }
         }
-        self.total_idle = self.total_idle.saturating_sub(evicted);
+        *total_idle = total_idle.saturating_sub(evicted);
     }
 
     fn evict_globally_oldest_idle(&mut self) -> Option<T> {
@@ -252,24 +234,32 @@ impl<T> ConnectionPool<T> {
         if self.draining {
             return Err(PoolError::Draining);
         }
-        self.evict_bucket_expired(origin, now_secs);
-        let current_active = self.buckets.get(origin).map_or(0, |b| b.active);
-        if current_active >= self.config.max_active_per_origin {
+        if let Some(bucket) = self.buckets.get_mut(origin) {
+            Self::evict_expired_in_bucket(bucket, self.config.idle_timeout_secs, now_secs, &mut self.total_idle);
+            if bucket.active >= self.config.max_active_per_origin {
+                return Err(PoolError::OriginLimitReached);
+            }
+            let popped = match self.config.reuse_order {
+                ReuseOrder::Lifo => bucket.idle.pop_back(),
+                ReuseOrder::Fifo => bucket.idle.pop_front(),
+            };
+            bucket.active += 1;
+            self.total_active += 1;
+            return if let Some(entry) = popped {
+                self.total_idle = self.total_idle.saturating_sub(1);
+                Ok(AcquireOutcome::Reused(entry.conn))
+            } else {
+                Ok(AcquireOutcome::NeedNew)
+            };
+        }
+        if self.config.max_active_per_origin == 0 {
             return Err(PoolError::OriginLimitReached);
         }
-        let bucket = self.buckets.entry(origin.clone()).or_insert_with(OriginBucket::new);
-        let popped = match self.config.reuse_order {
-            ReuseOrder::Lifo => bucket.idle.pop_back(),
-            ReuseOrder::Fifo => bucket.idle.pop_front(),
-        };
-        bucket.active += 1;
+        let mut bucket = OriginBucket::new();
+        bucket.active = 1;
+        self.buckets.insert(origin.clone(), bucket);
         self.total_active += 1;
-        if let Some(entry) = popped {
-            self.total_idle = self.total_idle.saturating_sub(1);
-            Ok(AcquireOutcome::Reused(entry.conn))
-        } else {
-            Ok(AcquireOutcome::NeedNew)
-        }
+        Ok(AcquireOutcome::NeedNew)
     }
 
     /// Releases a previously leased healthy connection `conn` back into the pool for `origin` at `now_secs`.
@@ -279,28 +269,35 @@ impl<T> ConnectionPool<T> {
     /// itself when draining or idle caching is disabled, or the oldest evicted idle connection when
     /// a capacity bound is reached).
     pub fn release(&mut self, origin: &OriginKey, conn: T, now_secs: u64) -> Option<T> {
-        let mut remove_empty = false;
+        let can_pool = !(self.draining || self.config.max_idle_per_origin == 0 || self.config.max_total_idle == 0 || self.config.idle_timeout_secs == 0);
+        let mut evicted = None;
         if let Some(bucket) = self.buckets.get_mut(origin) {
             if bucket.active > 0 {
                 bucket.active -= 1;
                 self.total_active = self.total_active.saturating_sub(1);
             }
-            remove_empty = bucket.is_empty();
-        }
-        if self.draining || self.config.max_idle_per_origin == 0 || self.config.max_total_idle == 0 || self.config.idle_timeout_secs == 0 {
-            if remove_empty {
-                self.buckets.remove(origin);
+            if !can_pool {
+                if bucket.is_empty() {
+                    self.buckets.remove(origin);
+                }
+                return Some(conn);
             }
+            Self::evict_expired_in_bucket(bucket, self.config.idle_timeout_secs, now_secs, &mut self.total_idle);
+            if bucket.idle.len() >= self.config.max_idle_per_origin
+                && let Some(old) = bucket.idle.pop_front()
+            {
+                self.total_idle = self.total_idle.saturating_sub(1);
+                evicted = Some(old.conn);
+            }
+            if self.total_idle < self.config.max_total_idle {
+                let seq = self.next_seq;
+                self.next_seq = self.next_seq.wrapping_add(1);
+                bucket.idle.push_back(IdleEntry { conn, idle_since: now_secs, seq });
+                self.total_idle += 1;
+                return evicted;
+            }
+        } else if !can_pool {
             return Some(conn);
-        }
-        self.evict_bucket_expired(origin, now_secs);
-        let mut evicted = None;
-        let bucket = self.buckets.entry(origin.clone()).or_insert_with(OriginBucket::new);
-        if bucket.idle.len() >= self.config.max_idle_per_origin
-            && let Some(old) = bucket.idle.pop_front()
-        {
-            self.total_idle = self.total_idle.saturating_sub(1);
-            evicted = Some(old.conn);
         }
         if self.total_idle >= self.config.max_total_idle
             && let Some(global_old) = self.evict_globally_oldest_idle()
@@ -310,8 +307,14 @@ impl<T> ConnectionPool<T> {
         }
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
-        let bucket = self.buckets.entry(origin.clone()).or_insert_with(OriginBucket::new);
-        bucket.idle.push_back(IdleEntry { conn, idle_since: now_secs, seq });
+        let entry = IdleEntry { conn, idle_since: now_secs, seq };
+        if let Some(bucket) = self.buckets.get_mut(origin) {
+            bucket.idle.push_back(entry);
+        } else {
+            let mut bucket = OriginBucket::new();
+            bucket.idle.push_back(entry);
+            self.buckets.insert(origin.clone(), bucket);
+        }
         self.total_idle += 1;
         evicted
     }
@@ -336,25 +339,20 @@ impl<T> ConnectionPool<T> {
     pub fn evict_expired(&mut self, now_secs: u64) -> Vec<T> {
         let mut out = Vec::new();
         let timeout = self.config.idle_timeout_secs;
-        let mut empty_keys = Vec::new();
-        for (key, bucket) in &mut self.buckets {
+        let total_idle = &mut self.total_idle;
+        self.buckets.retain(|_, bucket| {
             while let Some(front) = bucket.idle.front() {
                 if timeout == 0 || now_secs.saturating_sub(front.idle_since) >= timeout {
                     if let Some(entry) = bucket.idle.pop_front() {
-                        self.total_idle = self.total_idle.saturating_sub(1);
+                        *total_idle = total_idle.saturating_sub(1);
                         out.push(entry.conn);
                     }
                 } else {
                     break;
                 }
             }
-            if bucket.is_empty() {
-                empty_keys.push(key.clone());
-            }
-        }
-        for key in empty_keys {
-            self.buckets.remove(&key);
-        }
+            !bucket.is_empty()
+        });
         out
     }
 
@@ -381,19 +379,14 @@ impl<T> ConnectionPool<T> {
     pub fn start_drain(&mut self) -> Vec<T> {
         self.draining = true;
         let mut out = Vec::with_capacity(self.total_idle);
-        let mut empty_keys = Vec::new();
-        for (key, bucket) in &mut self.buckets {
+        let total_idle = &mut self.total_idle;
+        self.buckets.retain(|_, bucket| {
             while let Some(entry) = bucket.idle.pop_front() {
-                self.total_idle = self.total_idle.saturating_sub(1);
+                *total_idle = total_idle.saturating_sub(1);
                 out.push(entry.conn);
             }
-            if bucket.is_empty() {
-                empty_keys.push(key.clone());
-            }
-        }
-        for key in empty_keys {
-            self.buckets.remove(&key);
-        }
+            !bucket.is_empty()
+        });
         out
     }
 }
