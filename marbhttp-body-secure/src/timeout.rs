@@ -17,7 +17,6 @@
 //! assert_eq!(guard.check(Duration::from_secs(10)), Err(BodyTimeoutError::IdleTimeout));
 //! ```
 
-use core::fmt;
 use core::time::Duration;
 
 use marbhttp_body::{Body, BodyFrame, Framing, SizeHint};
@@ -58,12 +57,7 @@ impl StdMonotonicClock {
 }
 
 #[cfg(feature = "std")]
-impl Default for StdMonotonicClock {
-    #[inline]
-    fn default() -> Self {
-        Self::new()
-    }
-}
+marbhttp_header_secure::impl_default!(StdMonotonicClock => Self::new());
 
 #[cfg(feature = "std")]
 impl BodyClock for StdMonotonicClock {
@@ -302,44 +296,8 @@ pub enum TimeoutBodyError<E> {
     Timeout(BodyTimeoutError),
 }
 
-impl<E: fmt::Display> fmt::Display for TimeoutBodyError<E> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Body(e) => fmt::Display::fmt(e, f),
-            Self::Timeout(e) => fmt::Display::fmt(e, f),
-        }
-    }
-}
-
-impl<E: core::error::Error + 'static> core::error::Error for TimeoutBodyError<E> {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        match self {
-            Self::Body(e) => Some(e),
-            Self::Timeout(e) => Some(e),
-        }
-    }
-}
-
-impl<E> From<BodyTimeoutError> for TimeoutBodyError<E> {
-    #[inline(always)]
-    fn from(err: BodyTimeoutError) -> Self {
-        Self::Timeout(err)
-    }
-}
-
-impl<E> marbhttp_body::codec::CodecBodyErrorMap for TimeoutBodyError<E> {
-    type Error = marbhttp_body::codec::CodecBodyError<Self>;
-
-    #[inline(always)]
-    fn from_inner(err: Self) -> Self::Error {
-        marbhttp_body::codec::CodecBodyError::Inner(err)
-    }
-
-    #[inline(always)]
-    fn from_codec(err: marbhttp_body::codec::CodecError) -> Self::Error {
-        marbhttp_body::codec::CodecBodyError::Codec(err)
-    }
-}
+marbhttp_body::impl_two_variant_error!(TimeoutBodyError, Body, Timeout(BodyTimeoutError));
+marbhttp_body::impl_fallible_codec_body_err!(<E> TimeoutBodyError<E>);
 
 /// Streaming [`Body`] adapter enforcing [`BodyTimeoutConfig`] using an injectable [`BodyClock`].
 ///
@@ -369,6 +327,40 @@ pub struct TimeoutBody<B, C> {
     clock: C,
 }
 
+macro_rules! impl_timeout_accessors {
+    ($inner_ty:ident, $ref_fn:ident, $mut_fn:ident, $noun:literal) => {
+        #[doc = concat!("Returns a shared reference to the wrapped ", $noun, ".")]
+        #[inline(always)]
+        pub const fn $ref_fn(&self) -> &$inner_ty {
+            &self.inner
+        }
+
+        #[doc = concat!("Returns a mutable reference to the wrapped ", $noun, ".")]
+        #[inline(always)]
+        pub const fn $mut_fn(&mut self) -> &mut $inner_ty {
+            &mut self.inner
+        }
+
+        /// Returns a shared reference to the [`BodyTimeoutGuard`].
+        #[inline(always)]
+        pub const fn guard(&self) -> &BodyTimeoutGuard {
+            &self.guard
+        }
+
+        /// Returns a shared reference to the [`BodyClock`].
+        #[inline(always)]
+        pub const fn clock(&self) -> &C {
+            &self.clock
+        }
+
+        #[doc = concat!("Consumes this adapter and returns the wrapped ", $noun, ".")]
+        #[inline]
+        pub fn into_inner(self) -> $inner_ty {
+            self.inner
+        }
+    };
+}
+
 impl<B, C> TimeoutBody<B, C> {
     /// Wraps `inner` with a [`BodyTimeoutGuard`] driven by `clock`.
     #[inline(always)]
@@ -376,35 +368,7 @@ impl<B, C> TimeoutBody<B, C> {
         Self { inner, guard: BodyTimeoutGuard::new(config), clock }
     }
 
-    /// Returns a shared reference to the wrapped body.
-    #[inline(always)]
-    pub const fn inner(&self) -> &B {
-        &self.inner
-    }
-
-    /// Returns a mutable reference to the wrapped body.
-    #[inline(always)]
-    pub const fn inner_mut(&mut self) -> &mut B {
-        &mut self.inner
-    }
-
-    /// Returns a shared reference to the [`BodyTimeoutGuard`].
-    #[inline(always)]
-    pub const fn guard(&self) -> &BodyTimeoutGuard {
-        &self.guard
-    }
-
-    /// Returns a shared reference to the [`BodyClock`].
-    #[inline(always)]
-    pub const fn clock(&self) -> &C {
-        &self.clock
-    }
-
-    /// Consumes this adapter and returns the wrapped body.
-    #[inline]
-    pub fn into_inner(self) -> B {
-        self.inner
-    }
+    impl_timeout_accessors!(B, inner, inner_mut, "body");
 }
 
 #[cfg(feature = "std")]
@@ -480,35 +444,7 @@ impl<R, C> TimeoutReader<R, C> {
         Self { inner, guard: BodyTimeoutGuard::new(config), clock }
     }
 
-    /// Returns a shared reference to the wrapped reader.
-    #[inline(always)]
-    pub const fn get_ref(&self) -> &R {
-        &self.inner
-    }
-
-    /// Returns a mutable reference to the wrapped reader.
-    #[inline(always)]
-    pub const fn get_mut(&mut self) -> &mut R {
-        &mut self.inner
-    }
-
-    /// Returns a shared reference to the [`BodyTimeoutGuard`].
-    #[inline(always)]
-    pub const fn guard(&self) -> &BodyTimeoutGuard {
-        &self.guard
-    }
-
-    /// Returns a shared reference to the [`BodyClock`].
-    #[inline(always)]
-    pub const fn clock(&self) -> &C {
-        &self.clock
-    }
-
-    /// Consumes this adapter and returns the wrapped reader.
-    #[inline]
-    pub fn into_inner(self) -> R {
-        self.inner
-    }
+    impl_timeout_accessors!(R, get_ref, get_mut, "reader");
 }
 
 #[cfg(feature = "std")]
@@ -602,12 +538,7 @@ impl SecureTimeoutConfig {
     }
 }
 
-impl Default for SecureTimeoutConfig {
-    #[inline(always)]
-    fn default() -> Self {
-        Self::new(SecureBodyConfig::new(), BodyTimeoutConfig::new())
-    }
-}
+marbhttp_header_secure::impl_default!(SecureTimeoutConfig => Self::new(SecureBodyConfig::new(), BodyTimeoutConfig::new()));
 
 impl SecureBodyConfig {
     /// Pairs this [`SecureBodyConfig`] with a slow-body / trickle-read [`BodyTimeoutConfig`].

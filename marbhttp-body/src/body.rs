@@ -376,25 +376,6 @@ impl<E: core::error::Error + 'static> core::error::Error for LimitedError<E> {
         }
     }
 }
-macro_rules! impl_inner_accessors {
-    ($T:ident) => {
-        #[doc = "Returns a shared reference to the inner body."]
-        #[inline(always)]
-        pub const fn get_ref(&self) -> &$T {
-            &self.inner
-        }
-        #[doc = "Returns a mutable reference to the inner body."]
-        #[inline(always)]
-        pub const fn get_mut(&mut self) -> &mut $T {
-            &mut self.inner
-        }
-        #[doc = "Unwraps and returns the inner body."]
-        #[inline(always)]
-        pub fn into_inner(self) -> $T {
-            self.inner
-        }
-    };
-}
 const LIM_ACTIVE: u8 = 0;
 const LIM_EOF: u8 = 1;
 const LIM_EXCEEDED: u8 = 2;
@@ -681,6 +662,35 @@ impl<B, T> WithTrailers<B, T> {
     }
     impl_inner_accessors!(B);
 }
+#[inline(always)]
+fn poll_with_extra_trailers<B: Body, S, T>(
+    inner: &mut B, inner_done: &mut bool, extra_state: &mut S, mut on_data: impl FnMut(&mut S, &B::Data), mut take_extra: impl FnMut(&mut S) -> Option<T>, mut on_err: impl FnMut(&mut S),
+) -> NextFrame<B::Data, <B::Trailers as MergeTrailers<T>>::Output, B::Error>
+where
+    B::Trailers: MergeTrailers<T>,
+{
+    while !*inner_done {
+        match inner.next_frame() {
+            Ok(Some(BodyFrame::Data(d))) => {
+                on_data(extra_state, &d);
+                return Ok(Some(BodyFrame::Data(d)));
+            }
+            Ok(Some(BodyFrame::Trailers(t))) => {
+                if let Some(extra) = take_extra(extra_state) {
+                    return Ok(Some(BodyFrame::Trailers(t.merge_trailers(extra))));
+                } else if let Some(out) = t.into_output() {
+                    return Ok(Some(BodyFrame::Trailers(out)));
+                }
+            }
+            Ok(None) => *inner_done = true,
+            Err(e) => {
+                on_err(extra_state);
+                return Err(e);
+            }
+        }
+    }
+    Ok(take_extra(extra_state).map(|t| BodyFrame::Trailers(B::Trailers::from_extra(t))))
+}
 impl<B: Body, T> Body for WithTrailers<B, T>
 where
     B::Trailers: MergeTrailers<T>,
@@ -690,20 +700,7 @@ where
     type Error = B::Error;
     #[inline]
     fn next_frame(&mut self) -> NextFrame<Self::Data, Self::Trailers, Self::Error> {
-        while !self.inner_done {
-            match self.inner.next_frame()? {
-                Some(BodyFrame::Data(d)) => return Ok(Some(BodyFrame::Data(d))),
-                Some(BodyFrame::Trailers(t)) => {
-                    if let Some(extra) = self.trailers.take() {
-                        return Ok(Some(BodyFrame::Trailers(t.merge_trailers(extra))));
-                    } else if let Some(out) = t.into_output() {
-                        return Ok(Some(BodyFrame::Trailers(out)));
-                    }
-                }
-                None => self.inner_done = true,
-            }
-        }
-        Ok(self.trailers.take().map(|t| BodyFrame::Trailers(B::Trailers::from_extra(t))))
+        poll_with_extra_trailers(&mut self.inner, &mut self.inner_done, &mut self.trailers, |_, _| {}, Option::take, |_| {})
     }
     #[inline(always)]
     fn is_end_stream(&self) -> bool {
@@ -747,32 +744,19 @@ where
     type Error = B::Error;
     #[inline]
     fn next_frame(&mut self) -> NextFrame<Self::Data, Self::Trailers, Self::Error> {
-        while !self.inner_done {
-            match self.inner.next_frame() {
-                Ok(Some(BodyFrame::Data(d))) => {
-                    if let Some((ref mut state, _)) = self.deferred {
-                        (self.on_data)(state, d.as_ref());
-                    }
-                    return Ok(Some(BodyFrame::Data(d)));
+        let on_data = &mut self.on_data;
+        poll_with_extra_trailers(
+            &mut self.inner,
+            &mut self.inner_done,
+            &mut self.deferred,
+            |deferred, d| {
+                if let Some((ref mut state, _)) = *deferred {
+                    on_data(state, d.as_ref());
                 }
-                Ok(Some(BodyFrame::Trailers(t))) => {
-                    if let Some((state, finish)) = self.deferred.take()
-                        && let Some(extra) = finish(state)
-                    {
-                        return Ok(Some(BodyFrame::Trailers(t.merge_trailers(extra))));
-                    }
-                    if let Some(out) = t.into_output() {
-                        return Ok(Some(BodyFrame::Trailers(out)));
-                    }
-                }
-                Ok(None) => self.inner_done = true,
-                Err(e) => {
-                    self.deferred = None;
-                    return Err(e);
-                }
-            }
-        }
-        Ok(self.deferred.take().and_then(|(state, finish)| finish(state)).map(|t| BodyFrame::Trailers(B::Trailers::from_extra(t))))
+            },
+            |deferred| deferred.take().and_then(|(state, finish)| finish(state)),
+            |deferred| *deferred = None,
+        )
     }
     #[inline(always)]
     fn is_end_stream(&self) -> bool {
@@ -1337,10 +1321,10 @@ impl<B: Body> BodyPullBuf<B> {
     #[inline(always)]
     pub(crate) fn base_and_buffered(&self) -> (usize, &[u8]) {
         if self.pos < self.buf.len() {
-            (self.buf.as_ptr() as usize, &self.buf[self.pos..])
+            (self.buf.as_ptr().addr(), &self.buf[self.pos..])
         } else if let Some(ref cur) = self.current {
             let s = cur.as_ref();
-            (s.as_ptr() as usize, &s[self.cur_pos..])
+            (s.as_ptr().addr(), &s[self.cur_pos..])
         } else {
             (0, &[])
         }
