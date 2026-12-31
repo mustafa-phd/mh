@@ -11,12 +11,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use bench::httpbin_mh::handlers::{self, DispatchAction};
+use bench::httpbin_mh::mt19937::Mt19937;
 use bench::httpbin_mh::parity::{contains_header_ctl, is_valid_cookie_name, is_valid_header_name, is_valid_uri_scheme, set_cookie_error};
 use bench::httpbin_mh::{serve_listener, ConnState, ConnStatePool};
 use bench::{parse_json_value, JVal};
 use marbhttp_body::codec::{BrotliDecoder, GzipDecoder, StreamCodec, ZlibDecoder, ZstdDecoder};
 use marbhttp_body::digest::{Sha256, Sha512};
 use marbhttp_header::span::{parse_request_secure, SecureStatus};
+use marbhttp_header_secure::base64 as mh_base64;
 use marbhttp_header_secure::SecureConfig;
 
 struct TestServer {
@@ -646,11 +648,375 @@ fn is_inf_delay_path(path: &str) -> bool {
     }
 }
 
+fn decode_corpus_base64(input: &str) -> Vec<u8> {
+    if input.is_empty() {
+        return Vec::new();
+    }
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    assert!(clean.len().is_multiple_of(4), "corpus base64 length not multiple of 4: {}", clean.len());
+    let pad = mh_base64::pad_len(&clean).expect("valid corpus base64 padding");
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    let mut off = 0usize;
+    while off < clean.len() {
+        let is_last = off + 4 == clean.len();
+        let (v0, e0) = mh_base64::ct_val(clean[off]);
+        let (v1, e1) = mh_base64::ct_val(clean[off + 1]);
+        assert!(e0 == 0 && e1 == 0, "invalid corpus base64 byte");
+        let (v2, v3, n_out) = if is_last && pad == 2 {
+            (0, 0, 1)
+        } else if is_last && pad == 1 {
+            let (v2, e2) = mh_base64::ct_val(clean[off + 2]);
+            assert!(e2 == 0, "invalid corpus base64 byte");
+            (v2, 0, 2)
+        } else {
+            let (v2, e2) = mh_base64::ct_val(clean[off + 2]);
+            let (v3, e3) = mh_base64::ct_val(clean[off + 3]);
+            assert!(e2 == 0 && e3 == 0, "invalid corpus base64 byte");
+            (v2, v3, 3)
+        };
+        let mut triple = [0u8; 3];
+        mh_base64::decode_quad([v0, v1, v2, v3], &mut triple);
+        out.extend_from_slice(&triple[..n_out]);
+        off += 4;
+    }
+    out
+}
+
+fn jval_field<'a>(val: &'a JVal, key: &str) -> Option<&'a JVal> {
+    if let JVal::Obj(entries) = val {
+        entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    } else {
+        None
+    }
+}
+
+fn query_param<'a>(path: &'a str, key: &str) -> Option<&'a str> {
+    let q = path.split_once('?')?.1;
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k.eq_ignore_ascii_case(key)
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn req_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+}
+
+fn assert_json_keys(val: &JVal, keys: &[&str], ctx: &str) {
+    for &k in keys {
+        assert!(jval_field(val, k).is_some(), "{ctx}: missing JSON key {k:?}");
+    }
+}
+
+fn is_uuid_v4_str(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b[8] == b'-'
+        && b[13] == b'-'
+        && b[18] == b'-'
+        && b[23] == b'-'
+        && b[14] == b'4'
+        && matches!(b[19], b'8' | b'9' | b'a' | b'b')
+        && b.iter().enumerate().all(|(i, &c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
+}
+
+fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpResp) {
+    let ctx = format!("{rel} row {} [{}] ({} {})", row.id, row.family, row.method, row.path);
+
+    // No CRLF injection in any header name or value
+    for (hk, hv) in &resp.headers {
+        assert!(!hk.contains('\r') && !hk.contains('\n') && !hv.contains('\r') && !hv.contains('\n'), "{ctx}: CRLF in header {hk}: {hv}");
+    }
+    // Every non-parser-error response includes X-Content-Type-Options: nosniff
+    if resp.status != 400 || resp.hdr("server") == Some("mh-httpbin") {
+        assert_eq!(resp.hdr("x-content-type-options"), Some("nosniff"), "{ctx}: missing nosniff");
+    }
+    if row.method == "HEAD" {
+        assert!(resp.body.is_empty(), "{ctx}: HEAD response must have empty body");
+        assert!((200..=599).contains(&resp.status), "{ctx}: invalid HEAD status {}", resp.status);
+        return;
+    }
+    if row.method == "OPTIONS" && row.family != "status" && row.family != "not-found" && row.family != "dump" {
+        assert_eq!(resp.status, 200, "{ctx}: OPTIONS should return 200");
+        assert!(resp.hdr("allow").is_some(), "{ctx}: OPTIONS missing Allow header");
+        return;
+    }
+
+    match row.family.as_str() {
+        "get" => {
+            if row.method != "GET" {
+                assert_eq!(resp.status, 405, "{ctx}: disallowed method on /get should return 405");
+                assert!(resp.hdr("allow").is_some(), "{ctx}: 405 missing Allow header");
+                return;
+            }
+            assert_eq!(resp.status, 200, "{ctx}");
+            assert_eq!(resp.hdr("content-type"), Some("application/json"), "{ctx}");
+            let j = parse_json_value(&resp.text()).unwrap_or_else(|e| panic!("{ctx}: invalid JSON: {e}"));
+            assert_json_keys(&j, &["args", "headers", "origin", "url"], &ctx);
+            if let Some(xff) = req_header(&row.headers, "x-forwarded-for") {
+                assert_eq!(jval_field(&j, "origin").and_then(JVal::as_str), Some(xff), "{ctx}: origin mismatch");
+            }
+        }
+        "post" | "put" | "patch" | "delete" | "anything" => {
+            if row.family != "anything" && !row.method.eq_ignore_ascii_case(&row.family) {
+                assert_eq!(resp.status, 405, "{ctx}: disallowed method on /{} should return 405", row.family);
+                assert!(resp.hdr("allow").is_some(), "{ctx}: 405 missing Allow header");
+                return;
+            }
+            assert_eq!(resp.status, 200, "{ctx}");
+            assert_eq!(resp.hdr("content-type"), Some("application/json"), "{ctx}");
+            let j = parse_json_value(&resp.text()).unwrap_or_else(|e| panic!("{ctx}: invalid JSON: {e}"));
+            assert_json_keys(&j, &["args", "data", "files", "form", "headers", "json", "origin", "url"], &ctx);
+            if row.family == "anything" {
+                assert_eq!(jval_field(&j, "method").and_then(JVal::as_str), Some(row.method.as_str()), "{ctx}: method mismatch");
+            }
+            if !body_bytes.is_empty() {
+                let ct = req_header(&row.headers, "content-type").unwrap_or("").to_ascii_lowercase();
+                if ct.starts_with("application/json") && std::str::from_utf8(body_bytes).ok().is_some_and(|s| parse_json_value(s).is_ok()) {
+                    assert!(!matches!(jval_field(&j, "json"), Some(JVal::Null) | None), "{ctx}: valid JSON body should populate json field");
+                } else if ct.starts_with("application/x-www-form-urlencoded") {
+                    if let Some(JVal::Obj(entries)) = jval_field(&j, "form") {
+                        assert!(!entries.is_empty(), "{ctx}: form-urlencoded body should populate form");
+                    } else {
+                        panic!("{ctx}: form should be object");
+                    }
+                } else if ct.starts_with("multipart/form-data") {
+                    let has_form = matches!(jval_field(&j, "form"), Some(JVal::Obj(e)) if !e.is_empty());
+                    let has_files = matches!(jval_field(&j, "files"), Some(JVal::Obj(e)) if !e.is_empty());
+                    assert!(has_form || has_files, "{ctx}: multipart body should populate form or files");
+                } else if std::str::from_utf8(body_bytes).is_err() {
+                    let data_s = jval_field(&j, "data").and_then(JVal::as_str).unwrap_or("");
+                    assert!(data_s.starts_with("data:application/octet-stream;base64,"), "{ctx}: binary body should be base64 data URI, got {data_s:?}");
+                }
+            }
+        }
+        "headers" => {
+            assert_eq!(resp.status, 200, "{ctx}");
+            let j = parse_json_value(&resp.text()).unwrap_or_else(|e| panic!("{ctx}: invalid JSON: {e}"));
+            assert!(matches!(jval_field(&j, "headers"), Some(JVal::Obj(_))), "{ctx}: missing headers object");
+        }
+        "ip" => {
+            assert_eq!(resp.status, 200, "{ctx}");
+            let j = parse_json_value(&resp.text()).unwrap_or_else(|e| panic!("{ctx}: invalid JSON: {e}"));
+            assert!(jval_field(&j, "origin").and_then(JVal::as_str).is_some_and(|s| !s.is_empty()), "{ctx}: missing origin");
+        }
+        "user-agent" => {
+            assert_eq!(resp.status, 200, "{ctx}");
+            let j = parse_json_value(&resp.text()).unwrap_or_else(|e| panic!("{ctx}: invalid JSON: {e}"));
+            assert!(jval_field(&j, "user-agent").is_some(), "{ctx}: missing user-agent");
+        }
+        "uuid" => {
+            assert_eq!(resp.status, 200, "{ctx}");
+            let j = parse_json_value(&resp.text()).unwrap_or_else(|e| panic!("{ctx}: invalid JSON: {e}"));
+            let u = jval_field(&j, "uuid").and_then(JVal::as_str).unwrap_or("");
+            assert!(is_uuid_v4_str(u), "{ctx}: invalid UUID v4: {u:?}");
+        }
+        "cookies" => {
+            assert_eq!(resp.status, 200, "{ctx}");
+            let j = parse_json_value(&resp.text()).unwrap_or_else(|e| panic!("{ctx}: invalid JSON: {e}"));
+            assert!(matches!(jval_field(&j, "cookies"), Some(JVal::Obj(_))), "{ctx}: missing cookies object");
+        }
+        "cookies-set" | "cookies-delete" => {
+            assert!(matches!(resp.status, 302 | 400), "{ctx}: unexpected status {}", resp.status);
+            if resp.status == 302 {
+                assert_eq!(resp.hdr("location"), Some("/cookies"), "{ctx}: expected redirect to /cookies");
+            }
+        }
+        "gzip" | "deflate" | "brotli" | "zstd" => {
+            assert_eq!(resp.status, 200, "{ctx}");
+            let (exp_enc, exp_flag) = match row.family.as_str() {
+                "gzip" => ("gzip", "gzipped"),
+                "deflate" => ("deflate", "deflated"),
+                "brotli" => ("br", "brotli"),
+                _ => ("zstd", "zstd"),
+            };
+            assert_eq!(resp.hdr("content-encoding"), Some(exp_enc), "{ctx}");
+            let dec = match exp_enc {
+                "gzip" => decompress_all(GzipDecoder::new(), &resp.body),
+                "deflate" => decompress_all(ZlibDecoder::new(), &resp.body),
+                "br" => decompress_all(BrotliDecoder::new(), &resp.body),
+                _ => decompress_all(ZstdDecoder::new(), &resp.body),
+            };
+            let j = parse_json_value(&String::from_utf8_lossy(&dec)).unwrap_or_else(|e| panic!("{ctx}: invalid decompressed JSON: {e}"));
+            assert!(matches!(jval_field(&j, exp_flag), Some(JVal::Bool(true))), "{ctx}: missing {exp_flag}=true");
+            assert_json_keys(&j, &["headers", "method", "origin"], &ctx);
+        }
+        "bytes" | "stream-bytes" => {
+            assert_eq!(resp.status, 200, "{ctx}");
+            assert_eq!(resp.hdr("content-type"), Some("application/octet-stream"), "{ctx}");
+            let path_only = row.path.split('?').next().unwrap_or(&row.path);
+            let n_str = path_only.rsplit('/').next().unwrap_or("0");
+            let expected_len = n_str.parse::<usize>().unwrap_or(0).min(100 * 1024);
+            assert_eq!(resp.body.len(), expected_len, "{ctx}: byte length mismatch");
+            if let Some(seed) = query_param(&row.path, "seed")
+                && let Some(mut rng) = Mt19937::from_decimal_seed(seed)
+            {
+                let mut want = vec![0u8; expected_len];
+                rng.fill_py_bytes(&mut want);
+                assert_eq!(resp.body, want, "{ctx}: seeded MT19937 mismatch for seed={seed}");
+            }
+        }
+        "range" => {
+            assert!(matches!(resp.status, 200 | 206 | 404 | 416), "{ctx}: unexpected range status {}", resp.status);
+            if matches!(resp.status, 206 | 416) {
+                assert!(resp.hdr("content-range").is_some(), "{ctx}: missing Content-Range");
+            }
+            if resp.status == 200 {
+                for (i, &b) in resp.body.iter().enumerate() {
+                    assert_eq!(b, b'a' + (i % 26) as u8, "{ctx}: range byte mismatch at {i}");
+                }
+            }
+        }
+        "drip" => {
+            assert!(matches!(resp.status, 200 | 201 | 400 | 404 | 500), "{ctx}: unexpected drip status {}", resp.status);
+            if matches!(resp.status, 200 | 201 | 404) && resp.hdr("server-timing").is_some() {
+                assert!(resp.body.iter().all(|&b| b == b'*'), "{ctx}: drip body must be all '*'");
+            }
+        }
+        "delay" => {
+            assert!(matches!(resp.status, 200 | 400), "{ctx}: unexpected delay status {}", resp.status);
+            if resp.status == 200 {
+                assert!(resp.hdr("server-timing").is_some(), "{ctx}: missing Server-Timing");
+                let j = parse_json_value(&resp.text()).unwrap_or_else(|e| panic!("{ctx}: invalid delay JSON: {e}"));
+                assert_json_keys(&j, &["args", "headers", "origin", "url"], &ctx);
+            }
+        }
+        "stream" => {
+            assert_eq!(resp.status, 200, "{ctx}");
+            let path_only = row.path.split('?').next().unwrap_or(&row.path);
+            let expected_lines = path_only.rsplit('/').next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0).min(100);
+            let text = resp.text();
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(lines.len(), expected_lines, "{ctx}: stream line count mismatch");
+            for (i, line) in lines.iter().enumerate() {
+                let j = parse_json_value(line).unwrap_or_else(|e| panic!("{ctx}: stream line {i} invalid JSON: {e}"));
+                assert_eq!(jval_field(&j, "id").and_then(|v| if let JVal::Num(n) = v { n.parse::<usize>().ok() } else { None }), Some(i), "{ctx}: stream id mismatch");
+            }
+        }
+        "dump" => {
+            assert_eq!(resp.status, 200, "{ctx}");
+            assert!(resp.body.starts_with(format!("{} {} HTTP/1.1\r\n", row.method, row.path).as_bytes()), "{ctx}: dump prefix mismatch");
+            assert!(resp.body.ends_with(body_bytes), "{ctx}: dump decoded body suffix mismatch");
+        }
+        "base64" => {
+            if row.path == "/base64/" {
+                assert_eq!(resp.status, 404, "{ctx}: empty /base64/ should 404");
+            } else {
+                assert_eq!(resp.status, 200, "{ctx}");
+                assert!(matches!(resp.hdr("content-type"), Some("text/html; charset=utf-8" | "text/plain; charset=utf-8")), "{ctx}: unexpected base64 content-type: {:?}", resp.hdr("content-type"));
+            }
+        }
+        "links" => {
+            assert!(matches!(resp.status, 200 | 302), "{ctx}: unexpected links status {}", resp.status);
+            if resp.status == 302 {
+                assert!(resp.hdr("location").is_some(), "{ctx}: missing Location");
+            } else {
+                assert!(resp.text().contains("<html>"), "{ctx}: expected HTML links page");
+            }
+        }
+        "redirect" | "relative-redirect" | "absolute-redirect" => {
+            if row.method != "GET" {
+                assert_eq!(resp.status, 405, "{ctx}: non-GET redirect should return 405");
+                assert!(resp.hdr("allow").is_some(), "{ctx}: 405 missing Allow");
+                return;
+            }
+            assert!(matches!(resp.status, 302 | 500), "{ctx}: unexpected redirect status {}", resp.status);
+            if resp.status == 302 {
+                assert!(resp.hdr("location").is_some(), "{ctx}: missing Location");
+            }
+        }
+        "redirect-to" => {
+            assert!(matches!(resp.status, 300..=399 | 400 | 403), "{ctx}: unexpected redirect-to status {}", resp.status);
+            if (300..=399).contains(&resp.status) {
+                assert!(resp.hdr("location").is_some(), "{ctx}: missing Location");
+            }
+        }
+        "basic-auth" | "bearer" | "digest-auth" => {
+            assert!(matches!(resp.status, 200 | 401 | 404), "{ctx}: unexpected auth status {}", resp.status);
+            if resp.status == 401 {
+                assert!(resp.hdr("www-authenticate").is_some(), "{ctx}: missing WWW-Authenticate");
+            } else if resp.status == 200 {
+                let j = parse_json_value(&resp.text()).unwrap_or_else(|e| panic!("{ctx}: invalid auth JSON: {e}"));
+                assert!(matches!(jval_field(&j, "authenticated"), Some(JVal::Bool(true))), "{ctx}: expected authenticated=true");
+            }
+        }
+        "hidden-basic-auth" => {
+            assert!(matches!(resp.status, 200 | 404), "{ctx}: unexpected hidden-basic-auth status {}", resp.status);
+        }
+        "cache" => {
+            assert!(matches!(resp.status, 200 | 304), "{ctx}: unexpected cache status {}", resp.status);
+            if resp.status == 200 {
+                assert!(resp.hdr("etag").is_some() && resp.hdr("last-modified").is_some(), "{ctx}: missing cache validators");
+            }
+        }
+        "cache-n" => {
+            let seg = row.path.split('?').next().unwrap_or(&row.path).strip_prefix("/cache/").unwrap_or("");
+            if seg.parse::<u64>().is_ok() {
+                assert_eq!(resp.status, 200, "{ctx}");
+                assert!(resp.hdr("cache-control").is_some_and(|v| v.starts_with("public, max-age=")), "{ctx}: missing Cache-Control");
+            } else {
+                assert_eq!(resp.status, 404, "{ctx}: invalid /cache/<n> should 404");
+            }
+        }
+        "etag" => {
+            assert!(matches!(resp.status, 200 | 304 | 412), "{ctx}: unexpected etag status {}", resp.status);
+        }
+        "response-headers" => {
+            assert!(matches!(resp.status, 200..=599), "{ctx}: unexpected status {}", resp.status);
+            if resp.status == 200 && resp.hdr("content-type") == Some("application/json") {
+                assert!(parse_json_value(&resp.text()).is_ok(), "{ctx}: invalid JSON");
+            }
+        }
+        "status" => {
+            assert!((100..=999).contains(&resp.status), "{ctx}: invalid status {}", resp.status);
+            let path_only = row.path.split('?').next().unwrap_or(&row.path);
+            if let Some(code_seg) = path_only.strip_prefix("/status/").and_then(|s| s.split('/').next())
+                && let Ok(expected_code) = code_seg.parse::<u16>()
+                && (100..=999).contains(&expected_code)
+            {
+                assert_eq!(resp.status, expected_code, "{ctx}: expected exact status {expected_code}");
+            }
+        }
+        "formats" | "docs" => {
+            assert!(matches!(resp.status, 200..=599), "{ctx}: unexpected status {}", resp.status);
+            if resp.status == 200 {
+                assert!(!resp.body.is_empty(), "{ctx}: empty body");
+            }
+        }
+        "image" => {
+            assert!(matches!(resp.status, 200..=599), "{ctx}: unexpected image status {}", resp.status);
+            if resp.status == 200 {
+                assert!(resp.hdr("content-type").is_some_and(|ct| ct.starts_with("image/")), "{ctx}: expected image/* Content-Type");
+                assert!(!resp.body.is_empty(), "{ctx}: empty image body");
+            }
+        }
+        "head" => {
+            assert!(resp.body.is_empty(), "{ctx}: HEAD response must have empty body");
+        }
+        "options" => {
+            assert_eq!(resp.status, 200, "{ctx}");
+            assert!(resp.hdr("allow").is_some(), "{ctx}: OPTIONS missing Allow header");
+        }
+        "method" => {
+            assert_eq!(resp.status, 405, "{ctx}: expected 405 Method Not Allowed");
+        }
+        "not-found" => {
+            assert_eq!(resp.status, 404, "{ctx}: expected 404 Not Found");
+        }
+        other => panic!("{ctx}: unhandled corpus family {other:?}"),
+    }
+}
+
 fn verify_corpus_file(srv: &TestServer, rel: &str, expected_count: usize) {
     let rows = load_corpus(rel);
     assert_eq!(rows.len(), expected_count, "expected {expected_count} rows in {rel}");
 
     let mut families: HashMap<String, usize> = HashMap::new();
+    let mut decoded_nonempty_bodies = 0usize;
     let mut state = ConnState::new();
     let sec_cfg = SecureConfig::new().with_max_headers(64).with_max_head(65_536).with_max_content_length(64 * 1024 * 1024).with_allow_any_method(true).with_allow_browser_target(true).with_strict_no_underscores(false);
 
@@ -672,48 +1038,17 @@ fn verify_corpus_file(srv: &TestServer, rel: &str, expected_count: usize) {
             continue;
         }
 
+        let body_bytes = decode_corpus_base64(&row.body);
+        if !body_bytes.is_empty() {
+            decoded_nonempty_bodies += 1;
+        }
         let hdr_refs: Vec<(&str, &str)> = row.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        let resp = srv.request(&row.method, &row.path, &hdr_refs, row.body.as_bytes());
-
-        assert!((100..=999).contains(&resp.status), "{rel} row {} ({} {}) invalid status {}", row.id, row.method, row.path, resp.status);
-        // No CRLF injection in any header value
-        for (hk, hv) in &resp.headers {
-            assert!(!hk.contains('\r') && !hk.contains('\n') && !hv.contains('\r') && !hv.contains('\n'), "{rel} row {} CRLF in header {hk}: {hv}", row.id);
-        }
-        // Every non-1xx/non-400-parser-error response includes X-Content-Type-Options: nosniff
-        if resp.status != 400 || resp.hdr("server") == Some("mh-httpbin") {
-            assert_eq!(resp.hdr("x-content-type-options"), Some("nosniff"), "{rel} row {} ({} {}) missing nosniff", row.id, row.method, row.path);
-        }
-        // Validate compressed responses decompress cleanly on compression endpoint families
-        if resp.status == 200 && row.method != "HEAD" {
-            let is_comp_family = matches!(row.family.as_str(), "gzip" | "deflate" | "brotli" | "zstd");
-            match resp.hdr("content-encoding") {
-                Some("gzip") if is_comp_family => {
-                    let dec = decompress_all(GzipDecoder::new(), &resp.body);
-                    assert!(parse_json_value(&String::from_utf8_lossy(&dec)).is_ok(), "{rel} row {} invalid gzip JSON", row.id);
-                }
-                Some("deflate") if is_comp_family => {
-                    let dec = decompress_all(ZlibDecoder::new(), &resp.body);
-                    assert!(parse_json_value(&String::from_utf8_lossy(&dec)).is_ok(), "{rel} row {} invalid deflate JSON", row.id);
-                }
-                Some("br") if is_comp_family => {
-                    let dec = decompress_all(BrotliDecoder::new(), &resp.body);
-                    assert!(parse_json_value(&String::from_utf8_lossy(&dec)).is_ok(), "{rel} row {} invalid brotli JSON", row.id);
-                }
-                Some("zstd") if is_comp_family => {
-                    let dec = decompress_all(ZstdDecoder::new(), &resp.body);
-                    assert!(parse_json_value(&String::from_utf8_lossy(&dec)).is_ok(), "{rel} row {} invalid zstd JSON", row.id);
-                }
-                _ => {
-                    if resp.hdr("content-type") == Some("application/json") && !resp.body.is_empty() && row.family != "stream" {
-                        assert!(parse_json_value(&resp.text()).is_ok(), "{rel} row {} ({} {}) invalid JSON: {}", row.id, row.method, row.path, resp.text());
-                    }
-                }
-            }
-        }
+        let resp = srv.request(&row.method, &row.path, &hdr_refs, &body_bytes);
+        verify_corpus_row(rel, row, &body_bytes, &resp);
     }
 
     assert_eq!(families.len(), 46, "{rel} expected all 46 endpoint families, got {}", families.len());
+    assert!(decoded_nonempty_bodies > 50, "{rel} expected decoded non-empty corpus bodies, got {decoded_nonempty_bodies}");
 }
 
 #[test]

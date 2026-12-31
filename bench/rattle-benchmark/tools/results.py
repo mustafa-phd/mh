@@ -29,16 +29,33 @@ def main():
     for name in dict.fromkeys(r["variant"] for r in bench.get("runs", [])):
         runs = [r for r in bench["runs"] if r["variant"] == name]
         med = lambda f: median(f(r) for r in runs)
-        servers[name] = {
+        idle_pss_vals = [r["idle"]["pss_mb"] for r in runs if r["idle"].get("pss_mb") is not None]
+        peak_pss_vals = [r["peak"]["pss_mb"] for r in runs if r.get("peak", {}).get("pss_mb") is not None]
+        get_open = [r["workloads"]["get"]["open"] for r in runs if "get" in r.get("workloads", {})]
+        entry = {
             "rounds": len(runs),
             "idle_mb": round(med(lambda r: r["idle"]["footprint_mb"]), 2),
+            "idle_pss_mb": round(median(idle_pss_vals), 2) if idle_pss_vals else round(med(lambda r: r["idle"]["footprint_mb"]), 2),
+            "peak_pss_mb": round(median(peak_pss_vals), 2) if peak_pss_vals else round(med(lambda r: r.get("peak", {}).get("footprint_mb", 0.0)), 2),
             "max_rps": {w: round(med(lambda r: r["workloads"][w]["closed"]["rps"])) for w in runs[0]["workloads"]},
             "rps_range": {w: [round(f(r["workloads"][w]["closed"]["rps"] for r in runs)) for f in (min, max)] for w in runs[0]["workloads"]},
             "cpu_ms_per_request_get_400rps": round(med(lambda r: r["workloads"]["get"]["open"]["cpu_s_per_1k"]), 3),
         }
+        if get_open:
+            entry["get_open_latency_ms"] = {
+                k: round(median(o[k] for o in get_open if k in o), 3)
+                for k in ("p50_ms", "p95_ms", "p99_ms")
+                if any(k in o for o in get_open)
+            }
+        servers[name] = entry
     for name in dict.fromkeys(r["variant"] for r in tail.get("runs", [])):
         runs = [r for r in tail["runs"] if r["variant"] == name]
-        latency[name] = {"rounds": len(runs), **{k: round(median(r[k] for r in runs), 2) for k in ("p50_ms", "p99_ms", "p999_ms")}}
+        lat_keys = [k for k in ("p50_ms", "p95_ms", "p99_ms", "p999_ms") if all(k in r for r in runs)]
+        lat_entry = {"rounds": len(runs), **{k: round(median(r[k] for r in runs), 2) for k in lat_keys}}
+        pss_vals = [r["pss_mb_after"] for r in runs if r.get("pss_mb_after") is not None]
+        if pss_vals:
+            lat_entry["pss_mb_after"] = round(median(pss_vals), 2)
+        latency[name] = lat_entry
 
     ratios = {}
     rps = lambda v, w="get": servers[v]["max_rps"][w]

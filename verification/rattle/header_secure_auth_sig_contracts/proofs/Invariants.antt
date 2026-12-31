@@ -9,9 +9,11 @@ from Rattle.header_secure_auth_sig_contracts.crate.given use
     find_basic_colon-given,
     http_sig_base_total_len-given,
     is_valid_token68_slice-given,
+    parse_basic_authorization_bounds-given,
     scan_auth_param_name_eq-given,
     scan_auth_quoted_string_end-given,
     scan_auth_scheme_end-given,
+    scan_auth_token_end-given,
     scan_http_sig_component_name-given,
     scan_http_sig_label_end-given,
     scan_http_sig_param_keys-given,
@@ -21,13 +23,16 @@ from Rattle.header_secure_auth_sig_contracts.crate.given use
     validate_base64_alphabet_slice-given,
     validate_basic_no_ctl_slice-given,
     validate_basic_user_no_colon-given,
+    validate_digest_hex_slice-given,
     validate_http_sig_base_lines-given,
     validate_http_sig_covered_ids-given,
     validate_http_sig_derived_component-given,
     validate_http_sig_keyid_slice-given,
+    validate_http_sig_tag_slice-given,
     validate_percent_encoding_slice-given
 from Rattle.header_secure_auth_sig_contracts.specs use
     all_distinct_spec,
+    all_hex_bytes,
     all_non_ctl_bytes,
     all_sig_keyid_bytes,
     all_t68_body,
@@ -36,8 +41,10 @@ from Rattle.header_secure_auth_sig_contracts.specs use
     elem_not_in,
     find_colon_go,
     find_colon_spec,
+    is_hex_byte,
     is_sig_keyid_byte_spec,
     is_tchar_spec,
+    is_valid_hex_token_spec,
     is_valid_sig_keyid_spec,
     is_valid_tchar_token_spec,
     is_valid_token68_spec,
@@ -325,6 +332,46 @@ validate_http_sig_keyid_slice = record {
     × (1 ≤ now.n)
     × (now.i ≤ now.n)
     × (all_sig_keyid_bytes (drop now.i now.buf.now) ≡ is_valid_sig_keyid_spec now.buf.now)
+    × ((j : ℕ) → j < now.i → (b : ℕ) → get_elem? now.buf.now j ≡ Some b → is_sig_keyid_byte_spec b ≡ true);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub validate_digest_hex_slice {𝓁} : validate_digest_hex_slice-given {𝓁, _}
+validate_digest_hex_slice = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (1 ≤ now.n)
+    × (now.i ≤ now.n)
+    × (all_hex_bytes (drop now.i now.buf.now) ≡ is_valid_hex_token_spec now.buf.now)
+    × ((j : ℕ) → j < now.i → (b : ℕ) → get_elem? now.buf.now j ≡ Some b → is_hex_byte b ≡ true);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub scan_auth_token_end {𝓁} : scan_auth_token_end-given {𝓁, _}
+scan_auth_token_end = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.start ≤ now.i)
+    × (now.i ≤ now.n)
+    × (scan_tchar_end_go now.i (drop now.i now.buf.now) ≡ scan_tchar_end_spec now.buf.now now.start);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub parse_basic_authorization_bounds {𝓁} : parse_basic_authorization_bounds-given {𝓁, _}
+parse_basic_authorization_bounds = record {
+  loop-pe = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.ps ≤ now.pe)
+    × (now.pe ≤ now.n);
+  loop-pe-measure = λ now. now.pe;
+}
+
+abbrev pub validate_http_sig_tag_slice {𝓁} : validate_http_sig_tag_slice-given {𝓁, _}
+validate_http_sig_tag_slice = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.n)
+    × (all_sig_keyid_bytes (drop now.i now.buf.now) ≡ all_sig_keyid_bytes now.buf.now)
     × ((j : ℕ) → j < now.i → (b : ℕ) → get_elem? now.buf.now j ≡ Some b → is_sig_keyid_byte_spec b ≡ true);
   loop-i-measure = λ now. length now.buf - now.i;
 }
