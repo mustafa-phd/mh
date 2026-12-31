@@ -1889,7 +1889,7 @@ macro_rules! define_msg_pipeline { (@short_fast , $b:ident, $o:ident, $rc:ident)
         (@apply_short_fields $len:ident, $dst:expr, $a:ident, $b:ident, $v:ident, $c:ident) => { ($dst.code, $dst.reason, $dst.version, $dst.count) = ($a, $b, $v, $c); };
         (@native_secure_inline , $b:ident, $o:ident, $g:ident) => {
             #[cfg(target_arch = "x86_64")]
-            if $b.len() > 80 {
+            if $b.len() >= 32 {
                 if let Some(r) = try_secure_req_native($b, $o, $g) {
                     return r;
                 }
@@ -1897,7 +1897,7 @@ macro_rules! define_msg_pipeline { (@short_fast , $b:ident, $o:ident, $rc:ident)
         };
         (@native_secure_inline $len:ident, $b:ident, $o:ident, $g:ident) => {
             #[cfg(target_arch = "x86_64")]
-            if $b.len() > 80 {
+            if $b.len() >= 32 {
                 if let Some(r) = try_secure_resp_native($b, $o, $g) {
                     return r;
                 }
@@ -2051,7 +2051,13 @@ macro_rules! define_msg_pipeline { (@short_fast , $b:ident, $o:ident, $rc:ident)
                     define_msg_pipeline!(@finish_secure_fused $($len)?, b, pre, h, init, packed, sec_mask, mh, g)
                 } else { map_secure_err(crate::simd::unpack_fused_err(packed), b.len(), mh, $St::Partial) } }
             #[inline(never)] fn $sraw(b: &[u8], h: &mut $H, hs: &mut crate::simd::InitBuf<'_, Header>, g: &SecureConfig) -> Result<$St, SecureError> { $sraw_impl(b, h, hs, g) }
-            #[inline(never)] fn $sraw_def<const N: usize>(b: &[u8], o: &mut $C<N>) -> Result<$St, SecureError> { let g = &const { SecureConfig::new().with_max_headers(N) }; let mut h = <$H>::default(); let r = $sraw_impl(b, &mut h, &mut crate::simd::InitBuf::from_slice(&mut o.headers), g); if r.is_err() { $rc(o); } else { o.apply_head_clear(h); } r }
+            #[inline(never)] fn $sraw_def<const N: usize>(b: &[u8], o: &mut $C<N>) -> Result<$St, SecureError> {
+                let g = &const { SecureConfig::new().with_max_headers(N) };
+                #[cfg(target_arch = "x86_64")] { let prev = o.count.min(o.headers.len()); define_msg_pipeline!(@short_fast_sec_core $($len)?, b, &mut crate::simd::InitBuf::from_slice(&mut o.headers), g,
+                        |cnt, st, a, bp, ver| { define_msg_pipeline!(@apply_short_fields $($len)?, o, a, bp, ver, cnt); clear_tail_if(&mut o.headers, cnt, prev); return Ok(st); },
+                        |res, hd, w| { if matches!(res, Ok($St::Complete(_))) { o.apply_head_clear(hd); clear_tail_if(&mut o.headers, hd.count, prev); } else { o.count = w.max(prev); $rc(o); } return res; }); }
+                let mut h = <$H>::default(); let r = $sraw_impl(b, &mut h, &mut crate::simd::InitBuf::from_slice(&mut o.headers), g); if r.is_err() { $rc(o); } else { o.apply_head_clear(h); } r
+            }
             #[doc = "Parses and security-validates an HTTP/1.x message head into inline storage `o`."] #[inline] pub fn $sec<const N: usize>(b: &[u8], o: &mut $C<N>, g: &SecureConfig) -> Result<$St, SecureError> { define_msg_pipeline!(@short_fast_secure_inline $($len)?, b, o, g, $H, $St, $rc); let mut h = <$H>::default(); let r = $sraw(b, &mut h, &mut crate::simd::InitBuf::from_slice(&mut o.headers), g); if r.is_err() { $rc(o); } else { o.apply_head_clear(h); } r }
             #[doc = "Parses and security-validates an HTTP/1.x message head into `h` and `hs`."] #[inline(never)] pub fn $swh(b: &[u8], h: &mut $H, hs: &mut [Header], g: &SecureConfig) -> Result<$St, SecureError> { let mut u = crate::simd::InitBuf::from_slice(hs); define_msg_pipeline!(@short_fast_secure_raw $($len)?, b, h, u, g, $St, $rh); let r = $sraw(b, h, &mut u, g); if !matches!(r, Ok($St::Complete(_))) { $rh(h); } r }
             #[doc = "Parses and security-validates an HTTP/1.x message head into `h` and uninitialized `hs`."] #[inline] pub fn $swu<'h>(b: &[u8], h: &mut $H, hs: &'h mut [MaybeUninit<Header>], g: &SecureConfig) -> Result<($St, &'h [Header]), SecureError> {
@@ -2059,7 +2065,7 @@ macro_rules! define_msg_pipeline { (@short_fast , $b:ident, $o:ident, $rc:ident)
                 let st = (|| { define_msg_pipeline!(@short_fast_secure_raw $($len)?, b, h, u, g, $St, $rh); let r = $sraw(b, h, &mut u, g); if !matches!(r, Ok($St::Complete(_))) { $rh(h); u.clear(); } r })()?;
                 if !matches!(st, $St::Complete(_)) { u.clear(); }
                 Ok((st, u.into_init())) }
-            #[doc = "Parses and security-validates an HTTP/1.x message head using default `SecureConfig` settings."] #[inline] pub fn $sdef<const N: usize>(b: &[u8], o: &mut $C<N>) -> Result<$St, SecureError> { let g = &const { SecureConfig::new().with_max_headers(N) }; define_msg_pipeline!(@short_fast_secure_inline $($len)?, b, o, g, $H, $St, $rc); $sraw_def(b, o) }
+            #[doc = "Parses and security-validates an HTTP/1.x message head using default `SecureConfig` settings."] #[inline(always)] pub fn $sdef<const N: usize>(b: &[u8], o: &mut $C<N>) -> Result<$St, SecureError> { #[cfg(target_arch = "x86_64")] { let g = &const { SecureConfig::new().with_max_headers(N) }; define_msg_pipeline!(@native_secure_inline $($len)?, b, o, g); } $sraw_def(b, o) }
             #[inline(never)] fn $srwh_in(b: &[u8], h: &mut $H, hs: &mut [Header], c: &mut ParseCursor, g: &SecureConfig) -> Result<$St, SecureError> {
                 let res = (|| {
                     let (pre, mh) = if c.offset == 0 { let (p, m, _, _) = prepare_secure_prefix(b, g)?; (p, m) } else { let m = g.max_head.min(crate::simd::MAX_TOTAL); (&b[..if b.len() > m { (m + 1).min(crate::simd::MAX_TOTAL) } else { b.len() }], m) }; $( if g.has_response_leniency() { return $len(b, pre, h, &mut crate::simd::InitBuf::from_slice(hs), Some(c), g, mh); } )?
