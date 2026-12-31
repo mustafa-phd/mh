@@ -1629,6 +1629,7 @@ impl StreamRegistry {
             self.single_state = state;
         }
         self.active_count = 1;
+        self.mark_meta_active(id);
         Ok(())
     }
     #[inline(always)]

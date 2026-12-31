@@ -2611,10 +2611,9 @@ impl H3TransportDriver {
     fn handle_bidi_data<T: QuicTransport, F: FnMut(H3Event<'_>, &H3Connection)>(&mut self, transport: &mut T, sid: u64, data: &[u8], fin: bool, on_event: &mut F) -> Result<(), H3Error> {
         bail_if!(sid > MAX_VARINT, H3Error::IdError);
         if self.bidi_in_empty() && self.ext.is_none() && !self.conn.has_ext() && !self.conn.is_stream_blocked(sid) && !data.is_empty() && !self.needs_capsule_budget() {
-            if fin && self.conn.try_feed_request_headers_data_fin(sid, data, on_event) {
-                return Ok(());
+            if !(fin && self.conn.try_feed_request_headers_data_fin(sid, data, on_event)) {
+                self.drain_bidi_frames_fast(sid, data, fin, on_event)?;
             }
-            self.drain_bidi_frames_fast(sid, data, fin, on_event)?;
         } else {
             self.handle_bidi_data_slow(transport, sid, data, fin, on_event)?;
         }
