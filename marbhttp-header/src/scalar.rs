@@ -96,9 +96,7 @@ pub(crate) fn pack_compat_err(e: Error, written: usize) -> u64 {
 #[inline(always)]
 pub(crate) const fn pack_lazy_head_ok(m: Span, p: Span, ver: u8, hs: usize, end: usize, consumed: usize) -> (u64, u64) {
     let crlf_end = (consumed - end - 1) as u64;
-    let w0 = (hs as u64) | ((end as u64) << 21) | ((m.len as u64) << 42) | ((ver as u64) << 62) | (crlf_end << 63);
-    let w1 = (p.off as u64) | ((p.len as u64) << 21) | ((m.off as u64) << 42);
-    (w0, w1)
+    ((hs as u64) | ((end as u64) << 21) | ((m.len as u64) << 42) | ((ver as u64) << 62) | (crlf_end << 63), (p.off as u64) | ((p.len as u64) << 21) | ((m.off as u64) << 42))
 }
 #[cfg(not(all(
     target_arch = "x86_64",
@@ -604,47 +602,7 @@ pub(crate) fn host_valid_cold(buf: &[u8], hs: Span) -> bool {
 #[cold]
 #[inline(never)]
 pub(crate) fn fast_ipv4_inline(s: &[u8]) -> bool {
-    let mut i = 0usize;
-    let len = s.len();
-    let mut octets = 0u8;
-    while octets < 4 {
-        if i >= len {
-            return false;
-        }
-        let d0 = s[i].wrapping_sub(b'0');
-        if d0 > 9 {
-            return false;
-        }
-        i += 1;
-        let mut val = d0 as u16;
-        if d0 != 0 && i < len && s[i] != b'.' {
-            let d1 = s[i].wrapping_sub(b'0');
-            if d1 > 9 {
-                return false;
-            }
-            val = val * 10 + d1 as u16;
-            i += 1;
-            if i < len && s[i] != b'.' {
-                let d2 = s[i].wrapping_sub(b'0');
-                if d2 > 9 {
-                    return false;
-                }
-                val = val * 10 + d2 as u16;
-                i += 1;
-            }
-        }
-        if val > 255 {
-            return false;
-        }
-        octets += 1;
-        if octets < 4 {
-            if i >= len || s[i] != b'.' {
-                return false;
-            }
-            i += 1;
-        }
-    }
-    i == len
+    core::str::from_utf8(s).ok().and_then(|t| t.parse::<core::net::Ipv4Addr>().ok()).is_some()
 }
 #[inline(always)]
 pub(crate) fn is_ascii_hex_pair(b1: u8, b2: u8) -> bool {
@@ -786,25 +744,20 @@ pub(crate) fn scan_abs_http_short(ps: &[u8], base_off: u32) -> Option<marbhttp_h
     }
     let (host_len, kind) = if ps[auth_start] == b'[' {
         let s_off = auth_start + 1;
-        let max_end = len.min(s_off + 40);
         let (mut i, mut col, mut rb) = (s_off, 0u64, None);
-        while i < max_end {
-            let b = ps[i];
-            if b == b']' {
-                rb = Some(i - s_off);
-                break;
-            }
-            if b == b':' {
-                col |= 1u64 << (i - s_off);
-            } else if !(b.wrapping_sub(b'0') <= 9 || (b | 0x20).wrapping_sub(b'a') <= 5) {
-                return None;
+        while i < len.min(s_off + 40) {
+            match ps[i] {
+                b']' => {
+                    rb = Some(i - s_off);
+                    break;
+                }
+                b':' => col |= 1u64 << (i - s_off),
+                b if b.is_ascii_hexdigit() => {}
+                _ => return None,
             }
             i += 1;
         }
-        let n = rb?;
-        if !(2..=39).contains(&n) || !ipv6_struct_valid(col, n) {
-            return None;
-        }
+        let n = rb.filter(|&n| (2..=39).contains(&n) && ipv6_struct_valid(col, n))?;
         (n + 2, HostKind::Ipv6)
     } else {
         if ps[auth_start] == b'.' {
@@ -836,19 +789,15 @@ pub(crate) fn scan_abs_http_short(ps: &[u8], base_off: u32) -> Option<marbhttp_h
         (hlen, HostKind::RegName)
     };
     let end = auth_start + host_len;
-    let (port, a_end) = if end == len || ps[end] == b'/' || ps[end] == b'?' {
-        (None, end)
-    } else if ps[end] == b':' {
-        parse_abs_port_inline(ps, end + 1)?
-    } else {
-        return None;
+    let (port, a_end) = match ps.get(end).copied() {
+        None | Some(b'/' | b'?') => (None, end),
+        Some(b':') => parse_abs_port_inline(ps, end + 1)?,
+        _ => return None,
     };
-    let pq = if a_end == len {
-        None
-    } else if ps[a_end] == b'/' || ps[a_end] == b'?' {
-        Some(crate::simd::scan_uri_pq_fast(&ps[a_end..], base_off + a_end as u32)?)
-    } else {
-        return None;
+    let pq = match ps.get(a_end).copied() {
+        None => None,
+        Some(b'/' | b'?') => Some(crate::simd::scan_uri_pq_fast(&ps[a_end..], base_off + a_end as u32)?),
+        _ => return None,
     };
     Some(ParsedTarget {
         form: TargetForm::Absolute,
