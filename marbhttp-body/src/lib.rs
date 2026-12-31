@@ -2619,6 +2619,58 @@ impl UniformChunkMatcher {
         }
         rem
     }
+    #[inline]
+    fn scan_uniform_run_in_place(self, buf: &mut [u8], mut de: usize, mut w: usize, sz: usize, rem_max: &mut u64) -> (usize, usize) {
+        let (ch, cmask, p0, step) = (self.ch, self.cmask, self.p0, self.step);
+        if !(9..=0x10010).contains(&step) || p0 > 8 || p0 + sz != step {
+            return (de, w);
+        }
+        let len = buf.len();
+        let (step2, step4, step8) = (step * 2, step * 4, step * 8);
+        let sz64 = sz as u64;
+        while len - de >= step8 + 2 && sz64 * 8 <= *rem_max {
+            let (lo, hi) = buf[de..de + step8].split_at(step4);
+            let (a, b) = (Self::split4(lo, step), Self::split4(hi, step));
+            if ((Self::xor4_chunks(a, ch) | Self::xor4_chunks(b, ch)) & cmask) != 0 {
+                break;
+            }
+            *rem_max -= sz64 * 8;
+            for _ in 0..8 {
+                buf.copy_within(de + p0..de + step, w);
+                w += sz;
+                de += step;
+            }
+        }
+        if len - de >= step4 + 2 && sz64 * 4 <= *rem_max {
+            let a = Self::split4(&buf[de..de + step4], step);
+            if (Self::xor4_chunks(a, ch) & cmask) == 0 {
+                *rem_max -= sz64 * 4;
+                for _ in 0..4 {
+                    buf.copy_within(de + p0..de + step, w);
+                    w += sz;
+                    de += step;
+                }
+            }
+        }
+        if len - de >= step2 + 2 && sz64 * 2 <= *rem_max {
+            let (c0, c1) = buf[de..de + step2].split_at(step);
+            if ((hdr_xor0(c0, ch) | hdr_xor0(c1, ch)) & cmask) == 0 {
+                *rem_max -= sz64 * 2;
+                for _ in 0..2 {
+                    buf.copy_within(de + p0..de + step, w);
+                    w += sz;
+                    de += step;
+                }
+            }
+        }
+        if len - de >= step + 2 && sz64 <= *rem_max && (hdr_xor0(&buf[de..de + step], ch) & cmask) == 0 {
+            *rem_max -= sz64;
+            buf.copy_within(de + p0..de + step, w);
+            w += sz;
+            de += step;
+        }
+        (de, w)
+    }
 }
 #[cold]
 #[inline(never)]
@@ -3353,13 +3405,7 @@ impl ChunkedPullCore {
             }
             (w, rem_max) = (w + szu, rem_max - sz);
             if let Some(m) = fast_u {
-                let tail_len = m.scan_uniform_run::<true, true>(&buf[de..len], szu, &mut rem_max, |_| {}).len();
-                let run_end = len - tail_len;
-                while de < run_end {
-                    buf.copy_within(de + m.p0..de + m.step, w);
-                    w += szu;
-                    de += m.step;
-                }
+                (de, w) = m.scan_uniform_run_in_place(buf, de, w, szu, &mut rem_max);
                 if UniformChunkMatcher::match_crlf_zero_end::<CHK, P::Error>(&buf[de..], base + de as u64, mb - rem_max)? {
                     let (ts, end, tot) = (de + 5, de + 7, mb - rem_max);
                     set!(read = base + end as u64, total = tot, budget_bytes = 0, state = PS::Done);

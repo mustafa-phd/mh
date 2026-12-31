@@ -31,9 +31,11 @@ use crate::body::{Body, MergeTrailers, NextFrame, WithDeferredTrailers};
 #[cfg(feature = "alloc")]
 use crate::SizeHint;
 
+use crate::codec::Aligned64;
+
 const SHA256_INIT: [u32; 8] = [0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19];
 
-static SHA256_K: [u32; 64] = [
+static SHA256_K: Aligned64<[u32; 64]> = Aligned64([
     0x428a_2f98,
     0x7137_4491,
     0xb5c0_fbcf,
@@ -98,11 +100,11 @@ static SHA256_K: [u32; 64] = [
     0xa450_6ceb,
     0xbef9_a3f7,
     0xc671_78f2,
-];
+]);
 
 const SHA512_INIT: [u64; 8] = [0x6a09_e667_f3bc_c908, 0xbb67_ae85_84ca_a73b, 0x3c6e_f372_fe94_f82b, 0xa54f_f53a_5f1d_36f1, 0x510e_527f_ade6_82d1, 0x9b05_688c_2b3e_6c1f, 0x1f83_d9ab_fb41_bd6b, 0x5be0_cd19_137e_2179];
 
-static SHA512_K: [u64; 80] = [
+static SHA512_K: Aligned64<[u64; 80]> = Aligned64([
     0x428a_2f98_d728_ae22,
     0x7137_4491_23ef_65cd,
     0xb5c0_fbcf_ec4d_3b2f,
@@ -183,7 +185,7 @@ static SHA512_K: [u64; 80] = [
     0x597f_299c_fc65_7e2a,
     0x5fcb_6fab_3ad6_faec,
     0x6c44_198c_4a47_5817,
-];
+]);
 
 #[inline]
 fn update_blocks<const B: usize>(block: &mut [u8; B], block_len: &mut usize, mut data: &[u8], mut compress: impl FnMut(&[u8; B])) {
@@ -318,7 +320,7 @@ impl Sha256 {
             i += 4;
         }
         let mut wk = [0u32; 64];
-        for ((dst, &wi), &ki) in wk.iter_mut().zip(&w).zip(&SHA256_K) {
+        for ((dst, &wi), &ki) in wk.iter_mut().zip(&w).zip(&SHA256_K.0) {
             *dst = wi.wrapping_add(ki);
         }
 
@@ -486,7 +488,7 @@ impl Sha512 {
             ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $idx:expr) => {{
                 let s1 = $e.rotate_right(14) ^ $e.rotate_right(18) ^ $e.rotate_right(41);
                 let ch = ($e & $f) ^ ((!$e) & $g);
-                let t1 = $h.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA512_K[$idx]).wrapping_add(w[$idx]);
+                let t1 = $h.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA512_K.0[$idx]).wrapping_add(w[$idx]);
                 let s0 = $a.rotate_right(28) ^ $a.rotate_right(34) ^ $a.rotate_right(39);
                 let maj = ($a & $b) ^ ($a & $c) ^ ($b & $c);
                 $d = $d.wrapping_add(t1);
