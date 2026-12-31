@@ -9,6 +9,8 @@ from Rattle.header_secure_auth_sig_contracts.crate.needs use
     constant_time_eq_prefix_diff-returns-clause-zero_iff_eq-goal,
     find_basic_colon-returns-clause-exact-goal,
     find_basic_colon-returns-clause-miss_clean-goal,
+    http_sig_value_no_crlf_slice-returns-clause-clean-goal,
+    http_sig_value_no_crlf_slice-returns-clause-exact-goal,
     scan_auth_scheme_end-returns-clause-exact-goal,
     scan_auth_token_end-returns-clause-exact-goal,
     skip_auth_ows-returns-clause-exact-goal,
@@ -23,6 +25,8 @@ from Rattle.header_secure_auth_sig_contracts.crate.needs use
     validate_digest_hex_slice-returns-clause-exact-goal,
     validate_http_sig_covered_ids-returns-clause-distinct-goal,
     validate_http_sig_covered_ids-returns-clause-exact-goal,
+    validate_http_sig_field_name_slice-returns-clause-clean-goal,
+    validate_http_sig_field_name_slice-returns-clause-exact-goal,
     validate_http_sig_keyid_slice-returns-clause-clean-goal,
     validate_http_sig_keyid_slice-returns-clause-exact-goal,
     validate_http_sig_tag_slice-returns-clause-clean-goal,
@@ -31,6 +35,8 @@ from Rattle.header_secure_auth_sig_contracts.crate.needs use
 from Rattle.header_secure_auth_sig_contracts.specs use
     all_distinct_spec,
     all_hex_bytes,
+    all_lower_tchar_bytes,
+    all_no_crlf_bytes,
     all_non_ctl_bytes,
     all_sig_keyid_bytes,
     all_tchar_bytes,
@@ -39,6 +45,8 @@ from Rattle.header_secure_auth_sig_contracts.specs use
     find_colon_go,
     is_ctl_byte_spec,
     is_hex_byte,
+    is_lower_tchar_spec,
+    is_not_crlf_spec,
     is_ows_comma_spec,
     is_ows_spec,
     is_sig_keyid_byte_spec,
@@ -229,6 +237,38 @@ pub hex_step_bad :
     → all_hex_bytes (drop i xs) ≡ false
 hex_step_bad xs i b hlt hget hbad = grind (drop_next xs i b hget, hbad)
 
+pub lower_tchar_step_ok :
+    (xs : List ℕ) (i b : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some b
+    → is_lower_tchar_spec b ≡ true
+    → all_lower_tchar_bytes (drop i xs) ≡ all_lower_tchar_bytes (drop (suc i) xs)
+lower_tchar_step_ok xs i b hlt hget hok = grind (drop_next xs i b hget, hok)
+
+pub lower_tchar_step_bad :
+    (xs : List ℕ) (i b : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some b
+    → is_lower_tchar_spec b ≡ false
+    → all_lower_tchar_bytes (drop i xs) ≡ false
+lower_tchar_step_bad xs i b hlt hget hbad = grind (drop_next xs i b hget, hbad)
+
+pub no_crlf_step_ok :
+    (xs : List ℕ) (i b : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some b
+    → is_not_crlf_spec b ≡ true
+    → all_no_crlf_bytes (drop i xs) ≡ all_no_crlf_bytes (drop (suc i) xs)
+no_crlf_step_ok xs i b hlt hget hok = grind (drop_next xs i b hget, hok)
+
+pub no_crlf_step_bad :
+    (xs : List ℕ) (i b : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some b
+    → is_not_crlf_spec b ≡ false
+    → all_no_crlf_bytes (drop i xs) ≡ false
+no_crlf_step_bad xs i b hlt hget hbad = grind (drop_next xs i b hget, hbad)
+
 pub ruleset default_tactic = (
     auto, with_elements, with_lists, bit_laws, digit_laws, elements, lengths, at_bound, drop_next, has_some,
     percent_step_plain, percent_step_hex_ok, elem_not_in_step_ne, elem_not_in_step_eq,
@@ -236,7 +276,8 @@ pub ruleset default_tactic = (
     skip_ows_step_ok, skip_ows_comma_step_ok, find_colon_step_ne, find_colon_step_eq,
     xor_or_fold_step, basic_user_step_ok, basic_user_step_bad,
     tchar_step_ok, tchar_step_bad, sig_keyid_step_ok, sig_keyid_step_bad,
-    hex_step_ok, hex_step_bad
+    hex_step_ok, hex_step_bad, lower_tchar_step_ok, lower_tchar_step_bad,
+    no_crlf_step_ok, no_crlf_step_bad
 )
 
 pub validate_percent_encoding_slice-returns-clause-exact {𝓁} :
@@ -352,4 +393,24 @@ validate_http_sig_tag_slice-returns-clause-exact known =
 pub validate_http_sig_tag_slice-returns-clause-clean {𝓁} :
     validate_http_sig_tag_slice-returns-clause-clean-goal {𝓁}
 validate_http_sig_tag_slice-returns-clause-clean known _ j hlt b hget =
+  grind (elements, lengths, known.loop-i.invariant.3 j hlt b hget)
+
+pub validate_http_sig_field_name_slice-returns-clause-exact {𝓁} :
+    validate_http_sig_field_name_slice-returns-clause-exact-goal {𝓁}
+validate_http_sig_field_name_slice-returns-clause-exact known =
+  grind (default_tactic, known.loop-i.invariant)
+
+pub validate_http_sig_field_name_slice-returns-clause-clean {𝓁} :
+    validate_http_sig_field_name_slice-returns-clause-clean-goal {𝓁}
+validate_http_sig_field_name_slice-returns-clause-clean known _ j hlt b hget =
+  grind (elements, lengths, known.loop-i.invariant.4 j hlt b hget)
+
+pub http_sig_value_no_crlf_slice-returns-clause-exact {𝓁} :
+    http_sig_value_no_crlf_slice-returns-clause-exact-goal {𝓁}
+http_sig_value_no_crlf_slice-returns-clause-exact known =
+  grind (default_tactic, known.loop-i.invariant)
+
+pub http_sig_value_no_crlf_slice-returns-clause-clean {𝓁} :
+    http_sig_value_no_crlf_slice-returns-clause-clean-goal {𝓁}
+http_sig_value_no_crlf_slice-returns-clause-clean known _ j hlt b hget =
   grind (elements, lengths, known.loop-i.invariant.3 j hlt b hget)

@@ -500,4 +500,103 @@ pub fn h3_settings_pair_stream_valid(buf: &[u8], max_pairs: usize) -> Option<usi
     Some(count)
 }
 
+/// Checks whether an HTTP/3 `SETTINGS` identifier is a forbidden HTTP/2 setting (`0x02..=0x05`)
+/// per RFC 9114 §7.2.4.1, matching `marbhttp-h3/src/conn.rs::H3Connection`.
+#[total]
+pub fn h3_settings_id_is_forbidden_h2(id: u64) -> bool
+    ensures { id < 2 → result ≡ false }
+    ensures { id > 5 → result ≡ false }
+    ensures { 2 ≤ id → id ≤ 5 → result ≡ true }
+{
+    id >= 2 && id <= 5
+}
+
+/// Classifies an RFC 9114 §6.2 / RFC 9297 HTTP/3 unidirectional stream type varint:
+/// `1 = Control (0x00)`, `2 = Push (0x01)`, `3 = QpackEncoder (0x02)`,
+/// `4 = QpackDecoder (0x03)`, `5 = WebTransportUni (0x54)`, `6 = Grease (0x1f*N + 0x21)`,
+/// `0 = Unknown`, matching `marbhttp-h3/src/lib.rs::UniStreamType`.
+#[total]
+pub fn h3_uni_stream_type_classify(stream_type: u64) -> u8
+    ensures { result ≤ 6 }
+    ensures { stream_type ≡ 0 → result ≡ 1 }
+    ensures { stream_type ≡ 1 → result ≡ 2 }
+    ensures { stream_type ≡ 2 → result ≡ 3 }
+    ensures { stream_type ≡ 3 → result ≡ 4 }
+    ensures { stream_type ≡ 84 → result ≡ 5 }
+{
+    if stream_type == 0 {
+        1
+    } else if stream_type == 1 {
+        2
+    } else if stream_type == 2 {
+        3
+    } else if stream_type == 3 {
+        4
+    } else if stream_type == 84 {
+        5
+    } else if stream_type >= 33 {
+        let delta = stream_type - 33;
+        if (delta % 31) == 0 {
+            6
+        } else {
+            0
+        }
+    } else {
+        0
+    }
+}
+
+/// Validates RFC 9218 §4 HTTP/3 extensible priority urgency value (`0..=7`),
+/// matching `marbhttp-h3/src/conn_state.rs::H3PriorityScheduler`.
+#[total]
+pub fn h3_priority_urgency_valid(urgency: u8) -> bool
+    ensures { result ≡ true ↔ urgency ≤ 7 }
+{
+    urgency <= 7
+}
+
+/// Models `H3TransportDriver` outbound transient-error retry decision against
+/// `MAX_OUT_ERR_RETRIES = 2`: returns `true` iff the stream should stall and retry rather than drop,
+/// matching `marbhttp-h3/src/transport.rs::MAX_OUT_ERR_RETRIES`.
+#[total]
+pub fn h3_out_err_retry_allowed(is_stream_err: bool, has_remaining: bool, retries_after: u8) -> bool
+    ensures { is_stream_err ≡ true → result ≡ false }
+    ensures { has_remaining ≡ false → result ≡ false }
+    ensures { retries_after ≥ 2 → result ≡ false }
+{
+    !is_stream_err && has_remaining && retries_after < 2
+}
+
+/// Validates an HTTP/3 bidirectional stream ID for a given initiator (`is_client: true => id % 4 == 0`,
+/// `is_client: false => id % 4 == 1`) within QUIC 62-bit varint range,
+/// matching `marbhttp-h3/src/conn.rs::H3Connection`.
+#[total]
+pub fn h3_bidi_stream_id_valid(stream_id: u64, is_client: bool) -> bool
+    ensures { stream_id > 4_611_686_018_427_387_903 → result ≡ false }
+{
+    if stream_id > 4_611_686_018_427_387_903 {
+        return false;
+    }
+    let low2 = stream_id & 3;
+    if is_client {
+        low2 == 0
+    } else {
+        low2 == 1
+    }
+}
+
+/// Checks whether a trimmed `Capsule-Protocol` structured-field boolean value starts with `?1`
+/// (exact `?1` or `?1;...`), matching `marbhttp-h3/src/qpack.rs::is_capsule_protocol_true`.
+#[total]
+pub fn h3_capsule_protocol_true_trimmed(buf: &[u8]) -> bool
+    ensures { length buf.now < 2 → result ≡ false }
+{
+    let n = buf.len();
+    if n < 2 || buf[0] != 63 || buf[1] != 49 {
+        false
+    } else {
+        n == 2 || buf[2] == 59
+    }
+}
+
 
