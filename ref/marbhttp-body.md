@@ -5,34 +5,39 @@
 - **Crate root**: `marbhttp-body/src/lib.rs`
 - **Safety & Attributes**: `#![cfg_attr(not(feature = "std"), no_std)]`, `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`
 - **Dependencies**: `marbhttp-header-secure` (`default-features = false`) only.
-- **Features**: `default = ["std"]`, `alloc` (`marbhttp-header-secure/alloc`), `std` (`alloc`, `marbhttp-header-secure/std`).
+- **Features**: `default = ["std"]`, `alloc` (enables `alloc` on `marbhttp-header-secure`), `std` (`alloc`, enables `std` on `marbhttp-header-secure`).
 
 ---
 
 ## Part 1: Structure, Module Hierarchy & Cross-Crate Communication
 
-### Directory & File Tree
+### Directory & File Tree (12 source modules, 32,668 LOC)
 
 ```text
 marbhttp-body/
 ├── Cargo.toml
 ├── examples/chunked_roundtrip.rs
 ├── src/
-│   ├── lib.rs          (4,422 lines) # Chunked (pull/buffered/in-place), CL, CloseDelimited, BodyDecoder,
+│   ├── lib.rs          (4,447 lines) # Chunked (pull/buffered/in-place), CL, CloseDelimited, BodyDecoder,
 │   │                                 # ChunkedEncoder, BodyEncoder, VectoredChunk, encode mod, CollectedBody
 │   ├── body.rs         (1,476 lines) # Body trait, BodyFrame, Empty, Full, Limited, Either, WithTrailers, IterBody
-│   ├── codec.rs        (6,204 lines) # StreamCodec trait, DecompressionGuard, BoundedDecoder, CRC32/Adler32,
+│   ├── codec.rs        (6,438 lines) # StreamCodec trait, DecompressionGuard, BoundedDecoder, CRC32/Adler32,
 │   │                                 # GzipHeader, Deflate/Zlib/Gzip streaming & oneshot codecs, RFC 9842 dcb/dcz
-│   ├── brotli.rs       (3,170 lines) # RFC 7932 BrotliDecoder, BrotliEncoder, BrotliSharedDictionary
+│   ├── brotli.rs       (4,260 lines) # RFC 7932 BrotliDecoder, BrotliEncoder, BrotliSharedDictionary
 │   ├── brotli_dict.bin               # Embedded RFC 7932 static dictionary (122,784 bytes)
-│   ├── zstd.rs         (3,294 lines) # RFC 8878 ZstdDecoder, ZstdEncoder, ZstdDecoderDictionary/EncoderDictionary
-│   ├── multipart.rs    (4,713 lines) # Multipart streaming decoder/encoder (single-pass UTF-8 filenames), builders
+│   ├── zstd.rs         (3,956 lines) # RFC 8878 ZstdDecoder, ZstdEncoder, ZstdDecoderDictionary/EncoderDictionary
+│   ├── multipart.rs    (4,726 lines) # Multipart streaming decoder/encoder (single-pass UTF-8 filenames), builders
 │   ├── form.rs         (1,113 lines) # application/x-www-form-urlencoded decoder/encoder, FormIter, FormWriter
 │   ├── sse.rs          (1,589 lines) # WHATWG Server-Sent Events SseDecoder/SseEncoder/SseEvent
 │   ├── ndjson.rs         (758 lines) # NDJSON & RFC 7464 application/json-seq decoder/encoder/reader/writer
 │   ├── digest.rs       (1,302 lines) # Pure-Rust SHA-256 & SHA-512 (4-wide vectorized schedule), RFC 9530 negotiation
-│   └── io.rs           (1,434 lines) # std::io BodyReader/BodyWriter, BufferedReaderCore/BufferedWriterCore, VecFlushSink
-└── tests/ (11 integration test files + common/ + mp_common/)
+│   ├── io.rs           (1,704 lines) # std::io BodyReader/BodyWriter, BufferedReaderCore/BufferedWriterCore, VecFlushSink
+│   └── transcode.rs      (899 lines) # Streaming Content-Encoding negotiation, ContentTranscoder, TranscodeBody (PR #811)
+└── tests/
+    ├── integration.rs                # Consolidated integration test binary (PR #818)
+    ├── cases/ (13 case modules)      # chunked, codecs, digest, encode, form, gzip_extra, io_adapters, multipart,
+    │                                 # ndjson, prop_and_fuzz, sse, transcode, zstd_brotli_dicts
+    ├── common/ & mp_common/
 ```
 
 ### Policy-Parameterized Architecture (Shared with `marbhttp-body-secure`)
@@ -47,32 +52,32 @@ Rather than duplicating parser state machines, `marbhttp-body` parameterizes its
 marbhttp-header-secure (ByteSink, Span, KnownHeader, TrailerAllowlist, ResponseFraming)
           │
           ▼
-    marbhttp-body (core state machines + codecs + Body trait + std::io adapters)
+    marbhttp-body (core state machines + codecs + transcode + Body trait + std::io adapters)
           │
           ▼
-  marbhttp-body-secure (fail-closed policies, bomb guards, timeout guards, digest verification)
+  marbhttp-body-secure (fail-closed policies, bomb guards, secure transcoding, timeout guards, digest verification)
 ```
 
 ---
 
 ## Part 2: Module-by-Module Deep Reference
 
-### 1. `src/lib.rs` (4,376 lines) — HTTP/1.1 Body Framing & Encoding
+### 1. `src/lib.rs` (4,447 lines) — HTTP/1.1 Body Framing & Encoding
 - **Decoders**:
-  - `ClDecoder<P>` (`lib.rs:3587`): Exact `Content-Length` byte counter.
-  - `CloseDelimitedDecoder<P>` (`lib.rs:3682`): EOF-delimited HTTP/1.x body decoder.
-  - `ChunkedDecoder<P>` & `InPlaceChunkedDecoder<P>`: Pull, buffered, and zero-copy in-place chunked transfer-encoding decoders using SWAR line/hex scanning (`SWAR_LO`, `SWAR_LT_0E`, `SWAR_HI`, `SWAR_0X60`, `CRLF_U16` at `lib.rs:1365–1369`). Supports chunk extensions and trailer sections.
-  - `BodyDecoder<P>` (`lib.rs:3762`): Unified enum/state machine dispatching `NoBody`, `ContentLength`, `Chunked`, or `CloseDelimited` framing.
-  - `CollectedBody` (`lib.rs:4348`, `alloc`): Bounded body + trailers collection result.
-- **Encoders (`pub mod encode`, `lib.rs:274+`)**:
-  - `ChunkedEncoder<P>` (`lib.rs:830`) & `BodyEncoder<P>` (`lib.rs:1004`): `ByteSink`-backed streaming encoders (`frame_chunk`, `frame_final_chunk`, `finish_with_trailers`, `chunk_encoded_len`, `outbound_request_framing`, `outbound_response_framing`).
-  - `VectoredChunk<'a>` (`lib.rs:367`): Zero-copy scatter-gather framing (`prefix`, `payload`, `suffix`, `slices`, `io_slices`, `advance`, `frame_chunk_vectored`, `frame_final_chunk_vectored`) avoiding payload copies into a staging buffer.
+  - `ClDecoder<P>`: Exact `Content-Length` byte counter.
+  - `CloseDelimitedDecoder<P>`: EOF-delimited HTTP/1.x body decoder.
+  - `ChunkedDecoder<P>` & `InPlaceChunkedDecoder<P>`: Pull, buffered, and zero-copy in-place chunked transfer-encoding decoders using SWAR line/hex scanning (`SWAR_LO`, `SWAR_LT_0E`, `SWAR_HI`, `SWAR_0X60`, `CRLF_U16`). Supports chunk extensions and trailer sections.
+  - `BodyDecoder<P>`: Unified enum/state machine dispatching `NoBody`, `ContentLength`, `Chunked`, or `CloseDelimited` framing.
+  - `CollectedBody` (`alloc`): Bounded body + trailers collection result.
+- **Encoders (`pub mod encode`)**:
+  - `ChunkedEncoder<P>` & `BodyEncoder<P>`: `ByteSink`-backed streaming encoders (`frame_chunk`, `frame_final_chunk`, `finish_with_trailers`, `chunk_encoded_len`, `outbound_request_framing`, `outbound_response_framing`).
+  - `VectoredChunk<'a>`: Zero-copy scatter-gather framing (`prefix`, `payload`, `suffix`, `slices`, `io_slices`, `advance`, `frame_chunk_vectored`, `frame_final_chunk_vectored`) avoiding payload copies into a staging buffer.
 
 ### 2. `src/body.rs` (1,476 lines) — Composable `Body` Trait & Combinators
-- **`Body` trait** (`body.rs:87`): Pull-based `no_std` body abstraction yielding `NextFrame<D, T, E>` (`BodyFrame::Data(D)` or `BodyFrame::Trailers(T)`).
+- **`Body` trait**: Pull-based `no_std` body abstraction yielding `NextFrame<D, T, E>` (`BodyFrame::Data(D)` or `BodyFrame::Trailers(T)`).
 - **Combinators**: `Empty`, `Full`, `Limited<B>` (with `LengthLimitError`, `LimitedError<E>`, latched states `LIM_ACTIVE`/`LIM_EOF`/`LIM_EXCEEDED`), `Either<L, R>`, `MergeTrailers`, `WithTrailers<B, T>`, `WithDeferredTrailers`, `IterBody<I>`.
 
-### 3. `src/codec.rs` (6,204 lines) — Streaming & Oneshot Deflate/Zlib/Gzip + RFC 9842 `dcb`/`dcz` + Guards
+### 3. `src/codec.rs` (6,438 lines) — Streaming & Oneshot Deflate/Zlib/Gzip + RFC 9842 `dcb`/`dcz` + Guards
 - **Defaults & Constants**:
   - `DEFAULT_MAX_ENCODING_DEPTH` (chained `Content-Encoding` depth cap)
   - `DEFAULT_MAX_ZSTD_WINDOW_BYTES`, `DEFAULT_MAX_BROTLI_WINDOW_BYTES`, `DEFAULT_MAX_GZIP_HEADER_BYTES`
@@ -80,39 +85,53 @@ marbhttp-header-secure (ByteSink, Span, KnownHeader, TrailerAllowlist, ResponseF
   - `StreamCodec` trait returning `CodecProgress`.
   - `ContentEncoding` (`Identity`, `Gzip`, `Deflate`, `Zstd`, `Br`), `AllowedEncodings` bitmask (`IDENTITY_BIT..BR_BIT`), `IdentityCodec`.
   - `DecompressionGuard` & `BoundedDecoder<C>`: Enforces max output bytes and max expansion ratio, latching errors permanently (`latched_error`).
-- **Checksums & Codecs (PR `#778`)**:
+- **Checksums & Codecs**:
   - 4-way interleaved slice-by-8 CRC32 (`CRC32_TABLES`, `crc32_fold_512`, `crc32_update`) and Adler-32 (`ADLER_W64`, `MOD = 65521`, `adler32_update`).
-  - `DeflateDecoder`, `ZlibDecoder`, `GzipDecoder` (RFC 1952 `GzipHeader` metadata with header-size cap), `DeflateEncoder`, `ZlibEncoder`, `GzipEncoder` (with `u16`-guarded one-shot LZ77 scan, PR `#768`, `#778`).
+  - `DeflateDecoder`, `ZlibDecoder`, `GzipDecoder` (RFC 1952 `GzipHeader` metadata with header-size cap), `DeflateEncoder`, `ZlibEncoder`, `GzipEncoder` (with `u16`-guarded one-shot LZ77 scan).
   - RFC 9842 Compression Dictionary Transport wire framing: `DcbEncoder`, `DcbDecoder`, `DczEncoder`, `DczDecoder`, `parse_dcb_header`, `parse_dcz_header`.
 
-### 4. `src/brotli.rs` (3,170 lines) — Pure-Safe RFC 7932 Brotli
+### 4. `src/brotli.rs` (4,260 lines) — Pure-Safe RFC 7932 Brotli
 - **Embedded Static Dictionary**: `DICT_DATA` (`include_bytes!("brotli_dict.bin")`), `DICT_SIZE_BITS`, `DICT_OFFSETS`, 121 RFC 7932 word transforms (`TRANSFORM_SPEC`, `TRANSFORM_BYTES`, `TRANSFORMS`), context LUTs (`CTX_LUT0..2`), and insert/copy length tables (`INSERT_BASE`, `COPY_BASE`, `BLEN_BASE`).
 - **Shared Dictionaries (RFC 9842)**: `BrotliSharedDictionary` (bounded by `DEFAULT_MAX_BROTLI_DICT_BYTES`, `.sha256()`).
-- **Streaming Codec**: `BrotliDecoder` (configurable `max_window_bytes` and optional dictionary) and `BrotliEncoder` (configurable compression `level`, one-shot encoder reuse, and dictionary; PR `#767`, `#778`), both implementing `StreamCodec`.
+- **Streaming & Oneshot Codec**: `BrotliDecoder` (configurable `max_window_bytes` and optional dictionary) and `BrotliEncoder` (configurable compression `level`, one-shot encoder reuse, and dictionary), both implementing `StreamCodec`.
 
-### 5. `src/zstd.rs` (3,294 lines) — Pure-Safe RFC 8878 Zstandard
+### 5. `src/zstd.rs` (3,956 lines) — Pure-Safe RFC 8878 Zstandard
 - **Wire Constants & Tables**: `ZSTD_MAGIC`, `ZSTD_DICT_MAGIC`, `SKIPPABLE_MAGIC_MASK`/`BASE`, `MAX_BLOCK_SIZE` (`128 KiB`), `MAX_HUFF_BITS`, `MAX_LL_LOG`/`MAX_OF_LOG`/`MAX_ML_LOG`/`MAX_WEIGHT_FSE_LOG`, predefined FSE distributions (`PREDEF_LL_DIST`, `PREDEF_ML_DIST`, `PREDEF_OF_DIST`), and XXHash64 primes (`PRIME64_1`, `PRIME64_2`) for content checksums.
 - **Dictionaries**: `ZstdDecoderDictionary` and `ZstdEncoderDictionary`, supporting both raw prefix and formatted dictionaries with `DEFAULT_MAX_ZSTD_DICT_BYTES`.
-- **Streaming Codec**: `ZstdDecoder` (enforces `max_window_bytes` to prevent window-size memory bombs) and `ZstdEncoder` (configurable `level`, `checksum`, `content_size`, `dictionary`, optimized one-shot encoder; PR `#763`, `#778`), implementing `StreamCodec`.
+- **Streaming & Oneshot Codec**: `ZstdDecoder` (enforces `max_window_bytes` to prevent window-size memory bombs) and `ZstdEncoder` (configurable `level`, `checksum`, `content_size`, `dictionary`, optimized one-shot encoder), implementing `StreamCodec`.
 
-### 6. `src/multipart.rs` (4,713 lines) — RFC 7578 / RFC 2046 Multipart
+### 6. `src/multipart.rs` (4,726 lines) — RFC 7578 / RFC 2046 Multipart
 - **Boundary & Rules**: `MAX_BOUNDARY_LEN` (`70`), `validate_boundary`, `FieldRule<'a>`, `MultipartFieldRules<'a>` (inline open-addressed slots `MAX_INLINE_FIELD_RULES` / `INLINE_RULE_SLOTS` with `DEFAULT_FIELD_RULE_SEED`), `MultipartConstraints` (`alloc`, allowlist + per-field max body size).
-- **Streaming Decoder & Single-Pass Encoder (PR `#787`)**: `MultipartDecoder<P>` (`MultipartPolicy`, `MultipartRuleSession`), `MultipartEncoder<P>` (single-pass UTF-8 filename encoding directly into `ByteSink` without temporary allocations, deduplicated pull-stream/encoder logic), `MultipartBodyBuilder`. Tracks per-part headers (`MP_FLG_US`, `MP_FLG_ALLOWED`, `MP_FLG_SEEN_CD`, etc.).
+- **Streaming Decoder & Single-Pass Encoder**: `MultipartDecoder<P>` (`MultipartPolicy`, `MultipartRuleSession`), `MultipartEncoder<P>` (single-pass UTF-8 filename encoding directly into `ByteSink` without temporary allocations, deduplicated pull-stream/encoder logic), `MultipartBodyBuilder`. Tracks per-part headers (`MP_FLG_US`, `MP_FLG_ALLOWED`, `MP_FLG_SEEN_CD`, etc.).
 
 ### 7. `src/form.rs` (1,113 lines) — `application/x-www-form-urlencoded`
 - **Core**: `FORM_SAFE_LO`/`FORM_SAFE_HI` bitmasks, `form_decode_into<S: ByteSink + ?Sized>`, `form_decode_slice`, `FormIter<'a>`.
 - **Streaming**: `FormDecoder<P>` (`FormPolicy`), `FormEncoder<P>` (`FormEncodePolicy`), `FormStreamDecoder`, `FormStreamEncoder`, `collect_form_bounded`, `FormWriter<W, E>` (`std`).
 
 ### 8. `src/sse.rs` (1,589 lines) — Server-Sent Events (WHATWG)
-- **Streaming**: `SseDecoder<P>` (`SsePolicy`, `step`, `finish_eof`, `into_event_decoder`), `SseEvent<'a>` (`data`, `event`, `id`, `retry`, `comment`), `SseEncoder<P>` (`SseEncodePolicy`, `keep_alive`, `end_event`, `encode_event`; deduplicated in PR `#787`).
+- **Streaming**: `SseDecoder<P>` (`SsePolicy`, `step`, `finish_eof`, `into_event_decoder`), `SseEvent<'a>` (`data`, `event`, `id`, `retry`, `comment`), `SseEncoder<P>` (`SseEncodePolicy`, `keep_alive`, `end_event`, `encode_event`).
 
 ### 9. `src/ndjson.rs` (758 lines) — NDJSON & RFC 7464 JSON Text Sequences
 - **Types**: `NdjsonFormat` (NDJSON vs `json_seq` with `RS = 0x1E`), `NdjsonDecoder` (SWAR line scan tracking `LINE_NON_ASCII`, `LINE_SAW_RS`, `LINE_SAW_BOM`), `NdjsonEncoder<P>`, `NdjsonReader<R>`, `NdjsonWriter<W, E>`.
 
 ### 10. `src/digest.rs` (1,302 lines) — Pure-Rust SHA-256 / SHA-512 & RFC 9530
-- **Hashers**: `Sha256` (`DIGEST_LEN = 32`, `BLOCK_LEN = 64`) and `Sha512` (`DIGEST_LEN = 64`, `BLOCK_LEN = 128`) — zero-dependency, `#![forbid(unsafe_code)]`, `no_std`, with 4-wide vectorized message schedules and direct one-shot digest paths (PR `#764`).
+- **Hashers**: `Sha256` (`DIGEST_LEN = 32`, `BLOCK_LEN = 64`) and `Sha512` (`DIGEST_LEN = 64`, `BLOCK_LEN = 128`) — zero-dependency, `#![forbid(unsafe_code)]`, `no_std`, with 4-wide vectorized message schedules and direct one-shot digest paths.
 - **RFC 9530 Helpers**: `DigestAlgorithm`, `DigestAlgorithms` bitmask, `DigestHeaderKind`, `negotiate_want_content_digest`, `negotiate_want_repr_digest`, `MAX_SFV_LEN`.
 
-### 11. `src/io.rs` (1,434 lines, `std`) — `std::io` Streaming Adapters
+### 11. `src/io.rs` (1,704 lines, `std`) — `std::io` Streaming Adapters
 - **Shared Core**: `BufferedReaderCore<R, const BUF: usize>`, `BufferedWriterCore<W>`, `VecFlushSink<'a, W>` (with `RETAINED_CAP` / `MAX_RETAINED_CAP` buffer reuse), `read_no_intr` (`EINTR` retry loop).
 - **Adapters**: `BodyReader<R, const BUF: usize = 4096>`, `BodyWriter<W>`, `OwnedTrailer`, plus multipart/form/SSE/NDJSON `std::io` wrappers.
+
+### 12. `src/transcode.rs` (899 lines) — Streaming `Content-Encoding` Negotiation & Transcoding (PR `#811`)
+- **Negotiation & Policy**:
+  - `AcceptEncoding` (parses RFC 9110 §12.5.3 `Accept-Encoding` quality values and `*` wildcard), `TranscodePolicy` (with `DEFAULT_ENCODING_PREFERENCE` and `DEFAULT_MIN_COMPRESS_BYTES` to skip compressing tiny or already-compressed media types), `TranscodeAction` (`PassThrough`, `Encode`, `Decode`, `Transcode`), `HeaderUpdates` (`Content-Encoding`, `Vary`, `ETag` weakening, `Content-Length` stripping), `TranscodePlan`, `negotiate_transcoding`.
+- **Streaming Pipeline**:
+  - `ContentTranscoder` (implements `StreamCodec`, supports guarded decode via `from_plan_with_guard` and `from_guarded_decoder` so `marbhttp-body-secure` can inject full bomb protection).
+  - `TranscodeData` & `TranscodeBody<B, C>`: Zero-copy pass-through when `plan.is_pass_through()` and bounded streaming transcode otherwise.
+
+---
+
+## Bloat & Duplication Audit
+- **Policy parameterization**: Zero parser state-machine duplication between `marbhttp-body` and `marbhttp-body-secure`.
+- **Consolidated test binary**: PR `#818` consolidated 13 separate integration test executables into a single `tests/integration.rs` harness with `tests/cases/*.rs`, reducing link overhead.
+- **Large codec files**: `codec.rs` (6,438L), `multipart.rs` (4,726L), `lib.rs` (4,447L), `brotli.rs` (4,260L), and `zstd.rs` (3,956L) remain substantial due to pure-Rust LZ77/FSE/Huffman/Brotli encoders+decoders; all share `StreamCodec`, `DecompressionGuard`, and `ByteSink` without external dependencies.

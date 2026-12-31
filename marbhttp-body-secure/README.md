@@ -162,6 +162,9 @@ models).
     enforcing conservative output (`8` MiB), expansion-ratio (`50x` after `8` KiB
     grace), encoding-stack depth (`4`), RFC 8878 Zstandard window (`8` MiB), and
     RFC 7932 Brotli window (`16` MiB) caps around streaming compression codecs.
+  - `SecureTranscodeConfig` and `SecureContentTranscoder` (`alloc`/`std`):
+    compression-bomb-safe streaming content transcoding pairing
+    `SecureDecompressionConfig` limits with `marbhttp_body::transcode`.
 - **Secure outbound encoders, `std::io` adapters, & bounded `alloc` collection**:
   - Compact encoders (recommended for default/hot-path usage, `<= 96B` chunked / `<= 104B` body / `<= 192B` resumable trailers): construct directly from `SecureBodyConfig` (`chunked_encoder`, `body_encoder`, `for_response`, `for_request`, `resumable_trailers`, and `std` `body_writer`) or with a borrowed O(1) `TrailerAllowlist` via `SecureAllowlistEncodePolicy` (`CompactSecureChunkedEncoder`, `CompactSecureBodyEncoder`, `CompactSecureBodyWriter` with `write_body`).
   - Owned-allowlist compatibility encoders: `SecureBodyEncoder` (`BodyEncoder`), `SecureChunkedEncoder` (`ChunkedEncoder`), `SecureEncodePolicy`, and `std`-gated `SecureBodyWriter` (`BodyWriter<W, SecureEncodePolicy>`, supporting `write_body`).
@@ -190,10 +193,12 @@ with identical security verdicts.
 
 ## Tests
 
-Integration suites live in `tests/body_trait.rs`, `tests/chunked.rs`,
-`tests/competitor_parity.rs`, `tests/decompression_policy.rs`,
-`tests/digest_verify.rs`, `tests/multipart.rs`, `tests/sse_form.rs`, and
-`tests/streaming_secure.rs`, covering: `Body` trait
+Integration suites are consolidated via `tests/integration.rs` across
+`tests/cases/api_coverage.rs`, `tests/cases/body_trait.rs`,
+`tests/cases/chunked.rs`, `tests/cases/competitor_parity.rs`,
+`tests/cases/decompression_policy.rs`, `tests/cases/digest_verify.rs`,
+`tests/cases/multipart.rs`, `tests/cases/secure_transcode.rs`,
+`tests/cases/sse_form.rs`, and `tests/cases/streaming_secure.rs`, covering: `Body` trait
 integration and `write_body`, secure CL exact/short/over-limit, unified
 `SecureBodyDecoder` + `reset`, in-place secure chunked decoding,
 `SecureTrailerIter` parity, trailer CL/TE/Host rejection, obscured framing
