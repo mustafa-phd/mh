@@ -333,3 +333,67 @@ fn header_block_bailout_resumption_preserves_headers_and_index() {
         assert_eq!(err.1, marbhttp_header::HeaderIndex::empty(), "HeaderIndex must be cleared on error");
     }
 }
+
+#[test]
+fn uri_abs_http_31_to_42_trailing_dot_and_edge_endings_no_oob() {
+    for scheme in [b"http://".as_slice(), b"https://".as_slice()] {
+        for total_len in 31usize..=42 {
+            let host_len = total_len - scheme.len();
+            // Trailing dot at exact buffer end (exercises 32..=40B AVX2 `avail0 == rem_auth` boundary).
+            let mut trailing_dot = Vec::with_capacity(total_len);
+            trailing_dot.extend_from_slice(scheme);
+            trailing_dot.extend(core::iter::repeat_n(b'a', host_len - 1));
+            trailing_dot.push(b'.');
+            let trailing_dot: Box<[u8]> = trailing_dot.into_boxed_slice();
+            assert_eq!(trailing_dot.len(), total_len);
+            assert_uri_parity(&trailing_dot);
+
+            // Multi-label host ending with trailing dot at exact buffer end.
+            let mut multi_trailing_dot = Vec::with_capacity(total_len);
+            multi_trailing_dot.extend_from_slice(scheme);
+            multi_trailing_dot.extend_from_slice(b"sub.");
+            multi_trailing_dot.extend(core::iter::repeat_n(b'b', host_len - 5));
+            multi_trailing_dot.push(b'.');
+            let multi_trailing_dot: Box<[u8]> = multi_trailing_dot.into_boxed_slice();
+            assert_eq!(multi_trailing_dot.len(), total_len);
+            assert_uri_parity(&multi_trailing_dot);
+
+            // Double dot at buffer end.
+            let mut double_dot = Vec::with_capacity(total_len);
+            double_dot.extend_from_slice(scheme);
+            double_dot.extend(core::iter::repeat_n(b'a', host_len - 2));
+            double_dot.extend_from_slice(b"..");
+            let double_dot: Box<[u8]> = double_dot.into_boxed_slice();
+            assert_uri_parity(&double_dot);
+
+            // Normal valid domain of exact total_len (with no path).
+            let mut valid_host = Vec::with_capacity(total_len);
+            valid_host.extend_from_slice(scheme);
+            valid_host.extend(core::iter::repeat_n(b'a', host_len - 4));
+            valid_host.extend_from_slice(b".com");
+            let valid_host: Box<[u8]> = valid_host.into_boxed_slice();
+            assert_eq!(valid_host.len(), total_len);
+            assert_uri_parity(&valid_host);
+            assert!(uri::parse_target_bytes(&valid_host).is_ok());
+
+            // Numeric final label (exercises last-label digit check across AVX2 and scalar).
+            let mut num_tld = Vec::with_capacity(total_len);
+            num_tld.extend_from_slice(scheme);
+            num_tld.extend(core::iter::repeat_n(b'a', host_len - 4));
+            num_tld.extend_from_slice(b".123");
+            let num_tld: Box<[u8]> = num_tld.into_boxed_slice();
+            assert_uri_parity(&num_tld);
+
+            // Edge endings with trailing dot before delimiter (`nh0 != 0` branch): `/`, `:80`, `?a=1`.
+            for suffix in [b"./".as_slice(), b".:80".as_slice(), b".?a=1".as_slice()] {
+                let mut edge = Vec::with_capacity(total_len);
+                edge.extend_from_slice(scheme);
+                edge.extend(core::iter::repeat_n(b'a', host_len - suffix.len()));
+                edge.extend_from_slice(suffix);
+                let edge: Box<[u8]> = edge.into_boxed_slice();
+                assert_eq!(edge.len(), total_len);
+                assert_uri_parity(&edge);
+            }
+        }
+    }
+}
