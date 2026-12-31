@@ -39,14 +39,15 @@ pub use crate::body::{
 #[cfg(feature = "alloc")]
 pub use crate::body::{BoxBody, Collect, IntoCollectedTrailers, LocalBoxBody, ReplayBody, SyncBoxBody};
 pub use crate::codec::{
-    adler32_update, crc32_update, parse_dcb_header, parse_dcz_header, AllowedEncodings, BoundedDecoder, CodecError, CodecProgress, ContentEncoding, DecompressionGuard, DecompressionGuardConfig, IdentityCodec,
-    StreamCodec, DCB_MAGIC, DCZ_MAGIC, DEFAULT_MAX_BROTLI_WINDOW_BYTES, DEFAULT_MAX_ENCODING_DEPTH, DEFAULT_MAX_GZIP_HEADER_BYTES, DEFAULT_MAX_ZSTD_WINDOW_BYTES,
+    adler32_update, crc32_update, is_compressible_content_type, negotiate_transcoding, parse_dcb_header, parse_dcz_header, AcceptEncoding, AllowedEncodings, BoundedDecoder, CodecError, CodecProgress, ContentEncoding,
+    DecompressionGuard, DecompressionGuardConfig, HeaderUpdates, IdentityCodec, StreamCodec, TranscodeAction, TranscodePlan, TranscodePolicy, DCB_MAGIC, DCZ_MAGIC, DEFAULT_ENCODING_PREFERENCE,
+    DEFAULT_MAX_BROTLI_WINDOW_BYTES, DEFAULT_MAX_ENCODING_DEPTH, DEFAULT_MAX_GZIP_HEADER_BYTES, DEFAULT_MAX_ZSTD_WINDOW_BYTES, DEFAULT_MIN_COMPRESS_BYTES,
 };
 #[cfg(feature = "alloc")]
 pub use crate::codec::{
-    parse_content_encoding, BrotliDecoder, BrotliEncoder, BrotliSharedDictionary, CodecBody, CompressionLevel, ContentEncodingDecoder, ContentEncodingEncoder, DcbDecoder, DcbEncoder, DczDecoder, DczEncoder,
-    DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, GzipHeader, GzipHeaderBuilder, ZlibDecoder, ZlibEncoder, ZstdDecoder, ZstdDecoderDictionary, ZstdEncoder, ZstdEncoderDictionary,
-    DEFAULT_MAX_BROTLI_DICT_BYTES, DEFAULT_MAX_ZSTD_DICT_BYTES,
+    parse_content_encoding, BrotliDecoder, BrotliEncoder, BrotliSharedDictionary, CodecBody, CompressionLevel, ContentEncodingDecoder, ContentEncodingEncoder, ContentTranscoder, DcbDecoder, DcbEncoder, DczDecoder,
+    DczEncoder, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, GzipHeader, GzipHeaderBuilder, TranscodeBody, TranscodeData, ZlibDecoder, ZlibEncoder, ZstdDecoder, ZstdDecoderDictionary, ZstdEncoder,
+    ZstdEncoderDictionary, DEFAULT_MAX_BROTLI_DICT_BYTES, DEFAULT_MAX_ZSTD_DICT_BYTES,
 };
 #[cfg(feature = "std")]
 pub use crate::codec::{CodecReader, CodecWriter};

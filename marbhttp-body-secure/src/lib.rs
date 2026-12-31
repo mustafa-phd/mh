@@ -46,13 +46,14 @@ pub use crate::timeout::{BodyClock, BodyTimeoutConfig, BodyTimeoutError, BodyTim
 #[cfg(feature = "std")]
 pub use crate::timeout::{StdMonotonicClock, TimeoutReader};
 pub use marbhttp_body::{
-    body, chunk_encoded_len, codec, encode_chunk, encode_chunk_end, frame_chunk_vectored, frame_final_chunk_vectored, ndjson, outbound_request_framing, outbound_response_framing, AllowedEncodings, Body, BodyDataIter,
-    BodyDigestHasher, BodyFrame, BodyFrames, BodyPolicy, ByteSink, Chain, ClEncoder, ComputedDigests, DecodedChunked, DigestAlgorithm, DigestAlgorithms, DigestHeaderKind, DrainStep, Either, Empty, EncodeError, Framing,
-    Full, Fuse, InPlaceDecoded, InPlaceStep, InspectErr, InspectFrame, IntoHeaderPair, IterBody, LengthLimitError, Limited, LimitedError, MapErr, MapFrame, MergeTrailers, RangeBody, RangeChunk, RequestMethod,
-    ResumableTrailerEncoder, Sha256, Sha512, SinkOverflow, SizeHint, SliceSink, Step, Trailer, VectoredChunk, VectoredTrailer, WithDeferredTrailers, WithTrailers, DEFAULT_MAX_GZIP_HEADER_BYTES,
+    body, chunk_encoded_len, codec, encode_chunk, encode_chunk_end, frame_chunk_vectored, frame_final_chunk_vectored, is_compressible_content_type, ndjson, negotiate_transcoding, outbound_request_framing,
+    outbound_response_framing, AcceptEncoding, AllowedEncodings, Body, BodyDataIter, BodyDigestHasher, BodyFrame, BodyFrames, BodyPolicy, ByteSink, Chain, ClEncoder, ComputedDigests, DecodedChunked, DigestAlgorithm,
+    DigestAlgorithms, DigestHeaderKind, DrainStep, Either, Empty, EncodeError, Framing, Full, Fuse, HeaderUpdates, InPlaceDecoded, InPlaceStep, InspectErr, InspectFrame, IntoHeaderPair, IterBody, LengthLimitError,
+    Limited, LimitedError, MapErr, MapFrame, MergeTrailers, RangeBody, RangeChunk, RequestMethod, ResumableTrailerEncoder, Sha256, Sha512, SinkOverflow, SizeHint, SliceSink, Step, Trailer, TranscodeAction,
+    TranscodePlan, TranscodePolicy, VectoredChunk, VectoredTrailer, WithDeferredTrailers, WithTrailers, DEFAULT_ENCODING_PREFERENCE, DEFAULT_MAX_GZIP_HEADER_BYTES, DEFAULT_MIN_COMPRESS_BYTES,
 };
 #[cfg(feature = "alloc")]
-pub use marbhttp_body::{collect_body_bounded, BoundedVecSink, BoxBody, Collect, CollectedBody, DigestBody, IntoCollectedTrailers, LocalBoxBody, ReplayBody, SyncBoxBody};
+pub use marbhttp_body::{collect_body_bounded, BoundedVecSink, BoxBody, Collect, CollectedBody, ContentTranscoder, DigestBody, IntoCollectedTrailers, LocalBoxBody, ReplayBody, SyncBoxBody, TranscodeBody, TranscodeData};
 use marbhttp_body::{
     decide_framing, decide_response_framing, decode_chunked_in_place_policy, decode_chunked_with_policy, decode_chunked_with_trailer_cb_policy, decode_chunked_with_trailers_policy, find_colon_swar,
     scan_standalone_trailers_fast, scan_trailer_line_checked, scan_trailer_line_fast, scan_val_ctl_or_eol, validate_token_name, wrap_response_framing_ka, BodyError as BE, FramingAccum,
@@ -1150,5 +1151,140 @@ impl SecureDecompressionConfig {
     #[inline]
     pub fn br_reader<R>(self, reader: R) -> marbhttp_body::codec::CodecReader<R, marbhttp_body::codec::BoundedDecoder<marbhttp_body::codec::BrotliDecoder>> {
         marbhttp_body::codec::CodecReader::new(reader, self.wrap(marbhttp_body::codec::BrotliDecoder::with_max_window_bytes(self.max_brotli_window_bytes)))
+    }
+}
+
+/// Hardened policy configuration for streaming `Content-Encoding` negotiation and transcoding.
+///
+/// Combines [`SecureDecompressionConfig`] (enforcing decompression-bomb byte ceilings, expansion ratios,
+/// window caps, header caps, and encoding allowlists on the decode stage) with [`TranscodePolicy`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SecureTranscodeConfig {
+    /// Decompression security limits applied to the decode stage of `Decode` and `Transcode` actions.
+    pub decompression: SecureDecompressionConfig,
+    /// Negotiation and pass-through policy.
+    pub policy: TranscodePolicy,
+}
+
+impl Default for SecureTranscodeConfig {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SecureTranscodeConfig {
+    /// Creates a hardened transcoding configuration with [`SecureDecompressionConfig::new`] and [`TranscodePolicy::new`].
+    #[inline(always)]
+    pub const fn new() -> Self {
+        Self { decompression: SecureDecompressionConfig::new(), policy: TranscodePolicy::new() }
+    }
+
+    /// Replaces the [`SecureDecompressionConfig`] limits.
+    #[inline(always)]
+    pub const fn with_decompression(mut self, decompression: SecureDecompressionConfig) -> Self {
+        self.decompression = decompression;
+        self
+    }
+
+    /// Replaces the [`TranscodePolicy`].
+    #[inline(always)]
+    pub const fn with_policy(mut self, policy: TranscodePolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// Negotiates a [`TranscodePlan`] while enforcing `self.decompression.allowed_encodings` on non-identity origin encodings.
+    pub fn negotiate(
+        &self, origin: marbhttp_body::codec::ContentEncoding, accept_encoding: Option<&[u8]>, content_type: Option<&[u8]>, content_length: Option<u64>,
+    ) -> Result<TranscodePlan, marbhttp_body::codec::CodecError> {
+        if origin != marbhttp_body::codec::ContentEncoding::Identity && !self.decompression.allowed_encodings.allows(origin) {
+            return Err(marbhttp_body::codec::CodecError::UnsupportedEncoding);
+        }
+        negotiate_transcoding(origin, accept_encoding, content_type, content_length, &self.policy)
+    }
+
+    #[cfg(feature = "alloc")]
+    /// Builds a policy-enforced [`SecureContentTranscoder`] for `plan` at `level`.
+    pub fn transcoder_for_plan(&self, plan: &TranscodePlan, level: marbhttp_body::codec::CompressionLevel) -> Result<SecureContentTranscoder, marbhttp_body::codec::CodecError> {
+        SecureContentTranscoder::from_plan(plan, level, *self)
+    }
+
+    #[cfg(feature = "alloc")]
+    /// Wraps `body` in a [`TranscodeBody`] using zero-copy pass-through or a hardened [`SecureContentTranscoder`].
+    pub fn body_for_plan<B: Body>(&self, body: B, plan: &TranscodePlan, level: marbhttp_body::codec::CompressionLevel) -> Result<TranscodeBody<B, SecureContentTranscoder>, marbhttp_body::codec::CodecError> {
+        if plan.is_pass_through() {
+            return Ok(TranscodeBody::pass_through(body));
+        }
+        Ok(TranscodeBody::with_codec(body, self.transcoder_for_plan(plan, level)?))
+    }
+}
+
+#[cfg(feature = "alloc")]
+/// Policy-enforced streaming `Content-Encoding` transcoder enforcing [`SecureDecompressionConfig`] caps
+/// on the decode stage of `Decode` and `Transcode` pipelines.
+#[derive(Clone, Debug)]
+pub struct SecureContentTranscoder {
+    inner: ContentTranscoder,
+}
+
+#[cfg(feature = "alloc")]
+impl SecureContentTranscoder {
+    /// Builds a [`SecureContentTranscoder`] from a negotiated [`TranscodePlan`] and [`SecureTranscodeConfig`].
+    pub fn from_plan(plan: &TranscodePlan, level: marbhttp_body::codec::CompressionLevel, config: SecureTranscodeConfig) -> Result<Self, marbhttp_body::codec::CodecError> {
+        let inner = match plan.action {
+            TranscodeAction::PassThrough(_) | TranscodeAction::Encode(_) => ContentTranscoder::from_plan_with_guard(plan, level, config.decompression.inner)?,
+            TranscodeAction::Decode(from) => {
+                let dec = config.decompression.decoder_for_encoding(from.as_str().as_bytes())?;
+                ContentTranscoder::from_guarded_decoder(from, dec, marbhttp_body::codec::ContentEncoding::Identity, level)
+            }
+            TranscodeAction::Transcode { from, to } => {
+                let dec = config.decompression.decoder_for_encoding(from.as_str().as_bytes())?;
+                ContentTranscoder::from_guarded_decoder(from, dec, to, level)
+            }
+            _ => return Err(marbhttp_body::codec::CodecError::UnsupportedEncoding),
+        };
+        Ok(Self { inner })
+    }
+
+    /// Returns `true` if this transcoder operates in pass-through mode.
+    #[inline(always)]
+    pub const fn is_pass_through(&self) -> bool {
+        self.inner.is_pass_through()
+    }
+
+    /// Returns the origin [`marbhttp_body::codec::ContentEncoding`].
+    #[inline(always)]
+    pub const fn origin(&self) -> marbhttp_body::codec::ContentEncoding {
+        self.inner.origin()
+    }
+
+    /// Returns the target [`marbhttp_body::codec::ContentEncoding`].
+    #[inline(always)]
+    pub const fn target(&self) -> marbhttp_body::codec::ContentEncoding {
+        self.inner.target()
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl marbhttp_body::codec::StreamCodec for SecureContentTranscoder {
+    #[inline]
+    fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<marbhttp_body::codec::CodecProgress, marbhttp_body::codec::CodecError> {
+        self.inner.process(input, output, is_eof)
+    }
+
+    #[inline]
+    fn sync_flush(&mut self, output: &mut [u8]) -> Result<marbhttp_body::codec::CodecProgress, marbhttp_body::codec::CodecError> {
+        self.inner.sync_flush(output)
+    }
+
+    #[inline(always)]
+    fn is_finished(&self) -> bool {
+        self.inner.is_finished()
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.inner.reset();
     }
 }

@@ -3497,20 +3497,13 @@ mod inflate {
             self.done = true;
             Ok(None)
         }
-    }
-
-    impl<B, C, const OUT: usize> Body for CodecBody<B, C, OUT>
-    where
-        B: Body,
-        B::Data: AsRef<[u8]>,
-        B::Error: Into<CE>,
-        C: StreamCodec,
-    {
-        type Data = Vec<u8>;
-        type Trailers = B::Trailers;
-        type Error = CE;
-
-        fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
+        /// Pulls the next frame directly into caller-owned `out` (reusing its capacity with zero per-frame
+        /// heap allocation once warm), returning `Some(BodyFrame::Data(n))` with `out[..n]` populated,
+        /// `Some(BodyFrame::Trailers(t))`, or `None` at end-of-stream.
+        pub fn next_frame_into(&mut self, out: &mut Vec<u8>) -> Result<Option<BodyFrame<usize, B::Trailers>>, CE>
+        where
+            C: StreamCodec,
+        {
             if let Some(e) = self.latched_err {
                 return Err(e);
             }
@@ -3521,17 +3514,18 @@ mod inflate {
                 return Ok(self.poll_trailers_after_codec_eof()?.map(BodyFrame::Trailers));
             }
             let out_cap = OUT.max(64);
-            if self.scratch.len() != out_cap {
-                self.scratch.resize(out_cap, 0);
+            if out.len() < out_cap {
+                out.resize(out_cap, 0);
             }
             loop {
                 if self.flush_pending {
-                    let fp = self.codec.sync_flush(&mut self.scratch).map_err(|e| self.fail(e))?;
+                    let fp = self.codec.sync_flush(&mut out[..out_cap]).map_err(|e| self.fail(e))?;
                     if fp.finished {
                         self.flush_pending = false;
                     }
                     if fp.produced > 0 {
-                        return Ok(Some(BodyFrame::Data(self.scratch[..fp.produced].to_vec())));
+                        out.truncate(fp.produced);
+                        return Ok(Some(BodyFrame::Data(fp.produced)));
                     }
                     if !fp.finished {
                         return Err(self.fail(CE::UnexpectedEof));
@@ -3549,7 +3543,7 @@ mod inflate {
                 } else {
                     (false, &[][..])
                 };
-                let p = self.codec.process(slice, &mut self.scratch, self.inner_eof).map_err(|e| self.fail(e))?;
+                let p = self.codec.process(slice, &mut out[..out_cap], self.inner_eof).map_err(|e| self.fail(e))?;
                 if from_pending {
                     self.in_pos += p.consumed;
                     if self.in_pos >= self.pending_in.len() {
@@ -3569,23 +3563,18 @@ mod inflate {
                 }
                 let mut produced = p.produced;
                 if self.sync_flush && !self.codec_done && !self.inner_eof && !self.has_unconsumed_input() {
-                    let fp = self.codec.sync_flush(&mut self.scratch[produced..]).map_err(|e| self.fail(e))?;
+                    let fp = self.codec.sync_flush(&mut out[produced..out_cap]).map_err(|e| self.fail(e))?;
                     produced += fp.produced;
                     self.flush_pending = !fp.finished;
                 }
                 if produced > 0 {
-                    let data = if self.codec_done && produced >= out_cap / 2 {
-                        let mut buf = core::mem::take(&mut self.scratch);
-                        buf.truncate(produced);
-                        buf
-                    } else {
-                        self.scratch[..produced].to_vec()
-                    };
+                    out.truncate(produced);
                     if self.codec_done && self.inner_eof && self.pending_trailers.is_none() && !self.has_unconsumed_input() {
                         self.done = true;
                     }
-                    return Ok(Some(BodyFrame::Data(data)));
+                    return Ok(Some(BodyFrame::Data(produced)));
                 } else if self.codec_done {
+                    out.clear();
                     return Ok(self.poll_trailers_after_codec_eof()?.map(BodyFrame::Trailers));
                 } else if self.flush_pending {
                     continue;
@@ -3594,6 +3583,46 @@ mod inflate {
                         return Err(self.fail(CE::UnexpectedEof));
                     }
                     self.pull_next_input(true)?;
+                }
+            }
+        }
+    }
+
+    impl<B, C, const OUT: usize> Body for CodecBody<B, C, OUT>
+    where
+        B: Body,
+        B::Data: AsRef<[u8]>,
+        B::Error: Into<CE>,
+        C: StreamCodec,
+    {
+        type Data = Vec<u8>;
+        type Trailers = B::Trailers;
+        type Error = CE;
+
+        fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
+            let mut scratch = core::mem::take(&mut self.scratch);
+            let res = self.next_frame_into(&mut scratch);
+            match res {
+                Ok(Some(BodyFrame::Data(produced))) => {
+                    if self.codec_done {
+                        Ok(Some(BodyFrame::Data(scratch)))
+                    } else {
+                        let data = scratch[..produced].to_vec();
+                        self.scratch = scratch;
+                        Ok(Some(BodyFrame::Data(data)))
+                    }
+                }
+                Ok(Some(BodyFrame::Trailers(t))) => {
+                    self.scratch = scratch;
+                    Ok(Some(BodyFrame::Trailers(t)))
+                }
+                Ok(None) => {
+                    self.scratch = scratch;
+                    Ok(None)
+                }
+                Err(e) => {
+                    self.scratch = scratch;
+                    Err(e)
                 }
             }
         }
@@ -4303,61 +4332,159 @@ mod deflate {
         out.push_slice(raw);
     }
 
-    /// Compression level for [`DeflateEncoder`], [`ZlibEncoder`], and [`GzipEncoder`].
+    /// Compression level for [`DeflateEncoder`], [`ZlibEncoder`], [`GzipEncoder`],
+    /// [`ZstdEncoder`](super::ZstdEncoder), and [`BrotliEncoder`](super::BrotliEncoder).
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
     pub enum CompressionLevel {
-        /// No compression (RFC 1951 stored blocks, fastest possible framing).
+        /// No compression (stored/uncompressed blocks, fastest possible framing; numeric level `0`).
         None,
-        /// Fast LZ77 + optimal dynamic/fixed Huffman compression with shallow hash-chain search.
+        /// Fast LZ77 + entropy compression with shallow hash-chain search (numeric level `1`).
         Fast,
-        /// Balanced LZ77 + optimal dynamic/fixed Huffman compression (default).
+        /// Balanced LZ77 + entropy compression (default; numeric level `5`).
         #[default]
         Default,
+        /// High-ratio LZ77 + entropy/dictionary/context compression (numeric level `9`).
+        Best,
+        /// Fine-grained numeric compression level (`0` = none, `1..=3` = fast, `4..=6` = balanced, `7..=11` = high/best).
+        Level(u8),
     }
 
     impl CompressionLevel {
+        /// Maximum supported numeric compression level (`11`).
+        pub const MAX_LEVEL: u8 = 11;
+
+        /// Creates a [`CompressionLevel`] from a numeric level (`0..=11`, clamped to [`Self::MAX_LEVEL`]).
         #[inline(always)]
-        pub(super) const fn max_chain(self) -> usize {
+        pub const fn level(level: u8) -> Self {
+            match level {
+                0 => Self::None,
+                1 => Self::Fast,
+                5 => Self::Default,
+                9 => Self::Best,
+                n if n > Self::MAX_LEVEL => Self::Level(Self::MAX_LEVEL),
+                n => Self::Level(n),
+            }
+        }
+
+        /// Alias for [`Self::level`], converting a numeric compression level (`0..=11`, clamped) into a [`CompressionLevel`].
+        #[inline(always)]
+        pub const fn from_level(level: u8) -> Self {
+            Self::level(level)
+        }
+
+        /// Returns the normalized numeric compression level in `0..=11`.
+        #[inline(always)]
+        pub const fn as_level(self) -> u8 {
             match self {
                 Self::None => 0,
                 Self::Fast => 1,
-                Self::Default => 4,
+                Self::Default => 5,
+                Self::Best => 9,
+                Self::Level(n) => {
+                    if n > Self::MAX_LEVEL {
+                        Self::MAX_LEVEL
+                    } else {
+                        n
+                    }
+                }
+            }
+        }
+
+        /// Returns `true` if compression is disabled (numeric level `0`).
+        #[inline(always)]
+        pub const fn is_none(self) -> bool {
+            self.as_level() == 0
+        }
+
+        /// Returns `true` if this level uses the fast single-probe tier (`1..=3`).
+        #[inline(always)]
+        pub const fn is_fast(self) -> bool {
+            let l = self.as_level();
+            l >= 1 && l <= 3
+        }
+
+        #[inline(always)]
+        pub(super) const fn max_chain(self) -> usize {
+            match self.as_level() {
+                0 => 0,
+                1 => 1,
+                2 => 2,
+                3 => 3,
+                4 | 5 => 4,
+                6 => 8,
+                7 => 12,
+                8 => 16,
+                9 => 24,
+                10 => 32,
+                _ => 48,
             }
         }
 
         #[inline(always)]
         const fn nice_match(self) -> usize {
-            match self {
-                Self::None => 0,
-                Self::Fast => 32,
-                Self::Default => 32,
+            match self.as_level() {
+                0 => 0,
+                1..=5 => 32,
+                6..=7 => 64,
+                8..=9 => 128,
+                _ => 258,
             }
         }
 
         #[inline(always)]
         const fn max_insert(self) -> usize {
-            match self {
-                Self::None => 0,
-                Self::Fast => 1,
-                Self::Default => 3,
+            match self.as_level() {
+                0 => 0,
+                1 => 1,
+                2..=3 => 2,
+                4..=5 => 3,
+                6..=7 => 6,
+                8..=9 => 12,
+                _ => 24,
             }
         }
 
         #[inline(always)]
         const fn zlib_flg(self) -> u8 {
-            match self {
-                Self::None => 0x01,
-                Self::Fast => 0x5E,
-                Self::Default => 0x9C,
+            match self.as_level() {
+                0 => 0x01,
+                1..=3 => 0x5E,
+                4..=6 => 0x9C,
+                _ => 0xDA,
             }
         }
 
         #[inline(always)]
         const fn gzip_xfl(self) -> u8 {
-            match self {
-                Self::Fast => 4,
-                Self::None | Self::Default => 0,
+            match self.as_level() {
+                1..=3 => 4,
+                7..=11 => 2,
+                _ => 0,
             }
+        }
+
+        #[inline(always)]
+        pub(super) const fn zstd_huff_min_literals(self) -> usize {
+            match self.as_level() {
+                0..=3 => usize::MAX,
+                4..=6 => 256,
+                _ => 32,
+            }
+        }
+
+        #[inline(always)]
+        pub(super) const fn zstd_use_adaptive_fse(self) -> bool {
+            self.as_level() >= 7
+        }
+
+        #[inline(always)]
+        pub(super) const fn brotli_use_static_dict(self) -> bool {
+            self.as_level() >= 6
+        }
+
+        #[inline(always)]
+        pub(super) const fn brotli_use_context_model(self) -> bool {
+            self.as_level() >= 7
         }
     }
 
@@ -4628,7 +4755,7 @@ mod deflate {
             if self.head.len() < HASH_SIZE {
                 self.head.resize(HASH_SIZE, 0);
             }
-            if self.level != CompressionLevel::Fast && self.prev.len() < WIN_SIZE {
+            if self.level.max_chain() > 1 && self.prev.len() < WIN_SIZE {
                 self.prev.resize(WIN_SIZE, 0);
             }
             if self.hash_dirty || self.win_base > u32::MAX - (WIN_BUF_LEN as u32 + 16) {
@@ -4922,7 +5049,7 @@ mod deflate {
                 _ => HASH_BITS as u32,
             };
             let hash_size = 1usize << hash_bits;
-            let is_fast = self.level == CompressionLevel::Fast;
+            let is_fast = self.level.max_chain() <= 1;
             let use_hash4 = is_fast || end > 8192;
             let prev_len = if is_fast { 0 } else { end.min(WIN_SIZE).next_power_of_two() };
             let params = Lz77Params {
@@ -5030,10 +5157,10 @@ mod deflate {
 
                 let freqs = super::ensure_boxed(&mut self.freqs, BlockFreqsBuf::new);
                 let head = &mut self.head[..HASH_SIZE];
-                let prev = if self.level == CompressionLevel::Fast { &mut [][..] } else { &mut self.prev[..WIN_SIZE] };
+                let prev = if self.level.max_chain() <= 1 { &mut [][..] } else { &mut self.prev[..WIN_SIZE] };
                 let tokens = &mut self.tokens[..TOK_CAP];
                 let raw_limit = (self.block_raw_start + MAX_STORED_BLOCK - MAX_MATCH).min(SLIDE_TRIGGER);
-                (self.pos, self.tok_len) = if self.level == CompressionLevel::Fast {
+                (self.pos, self.tok_len) = if self.level.max_chain() <= 1 {
                     lz77_scan_block::<true, true>(&self.win, (self.pos, self.end, min_lookahead, raw_limit, self.win_base), (head, prev), (tokens, self.tok_len), freqs, params, &mut self.misses)
                 } else {
                     lz77_scan_block::<true, false>(&self.win, (self.pos, self.end, min_lookahead, raw_limit, self.win_base), (head, prev), (tokens, self.tok_len), freqs, params, &mut self.misses)
@@ -5069,7 +5196,7 @@ mod deflate {
             }
 
             let mut in_pos = 0usize;
-            if self.level == CompressionLevel::None {
+            if self.level.is_none() {
                 if self.win.is_empty() && self.out_buf.is_empty() {
                     while in_pos < input.len() {
                         let rem = input.len() - in_pos;
@@ -5175,7 +5302,7 @@ mod deflate {
             }
             if !self.finished_encoding && !self.sync_flushing {
                 if !self.win.is_empty() {
-                    if self.level == CompressionLevel::None {
+                    if self.level.is_none() {
                         self.emit_stored_block(false);
                     } else {
                         if self.pos < self.end {
@@ -5204,7 +5331,7 @@ mod deflate {
         }
 
         fn reset(&mut self) {
-            if self.level == CompressionLevel::None {
+            if self.level.is_none() {
                 self.win.clear();
                 self.win_base = 0;
             } else if !self.head.is_empty() && self.end > 0 {
@@ -6303,3 +6430,9 @@ mod rfc9842 {
 
 #[cfg(feature = "alloc")]
 pub use rfc9842::{DcbDecoder, DcbEncoder, DczDecoder, DczEncoder};
+
+#[path = "transcode.rs"]
+mod transcode;
+pub use transcode::{is_compressible_content_type, negotiate_transcoding, AcceptEncoding, HeaderUpdates, TranscodeAction, TranscodePlan, TranscodePolicy, DEFAULT_ENCODING_PREFERENCE, DEFAULT_MIN_COMPRESS_BYTES};
+#[cfg(feature = "alloc")]
+pub use transcode::{ContentTranscoder, TranscodeBody, TranscodeData};
