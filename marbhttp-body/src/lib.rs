@@ -2975,13 +2975,13 @@ impl ChunkedPullCore {
     }
     #[inline(always)]
     fn step_fast_data<'a>(&mut self, buf: &'a [u8]) -> Option<Step<'a>> {
-        let (total, read) = (self.total, self.read);
-        if read - total >= 102_390 {
-            return None;
-        }
         let len = buf.len();
         if len == 0 {
             return Some(Step::Incomplete { consumed: 0 });
+        }
+        let (total, read) = (self.total, self.read);
+        if read - total >= 102_390 {
+            return None;
         }
         let want = self.remaining;
         if (len as u64) < want {
@@ -3251,7 +3251,9 @@ impl ChunkedPullCore {
     #[cold]
     #[inline(never)]
     fn step_slow_size<'a, const STREAM: bool, P: BodyPolicy, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], policy: &P, on_trailer: F) -> Result<Step<'a>, P::Error> {
-        self.flush_cached_read();
+        if self.state == PS::SizeCached {
+            self.flush_cached_read();
+        }
         let (total, read) = (self.total, self.read);
         if read - total < 102_390 {
             if buf.is_empty() && matches!(self.state, PS::Size | PS::DataCrlf) {

@@ -1097,6 +1097,23 @@ impl SecureDecompressionConfig {
         Ok(self.wrap(dec))
     }
     #[cfg(feature = "alloc")]
+    #[doc = "Builds a decompression-bomb-guarded [`marbhttp_body::codec::ContentEncodingDecoder`] directly from a typed [`marbhttp_body::codec::ContentEncoding`] without header reparsing."]
+    #[inline]
+    pub fn decoder_for_typed_encoding(
+        self, encoding: marbhttp_body::codec::ContentEncoding,
+    ) -> Result<marbhttp_body::codec::BoundedDecoder<marbhttp_body::codec::ContentEncodingDecoder>, marbhttp_body::codec::CodecError> {
+        let dec = marbhttp_body::codec::ContentEncodingDecoder::from_encoding_outer_guarded_with_policy(
+            encoding,
+            self.max_encoding_depth,
+            self.inner,
+            self.allowed_encodings,
+            self.max_gzip_header_bytes,
+            self.max_zstd_window_bytes,
+            self.max_brotli_window_bytes,
+        )?;
+        Ok(self.wrap(dec))
+    }
+    #[cfg(feature = "alloc")]
     #[doc = "Wraps `body` in a decompression-bomb-guarded [`marbhttp_body::codec::CodecBody`] dispatched from `content_encoding`."]
     #[inline]
     pub fn body_for_encoding<B: Body>(
@@ -1222,7 +1239,7 @@ impl SecureContentTranscoder {
                     TranscodeAction::Transcode { to, .. } => to,
                     _ => marbhttp_body::codec::ContentEncoding::Identity,
                 };
-                let dec = config.decompression.decoder_for_encoding(from.as_str().as_bytes())?;
+                let dec = config.decompression.decoder_for_typed_encoding(from)?;
                 ContentTranscoder::from_guarded_decoder(from, dec, to, level)
             }
             _ => return Err(marbhttp_body::codec::CodecError::UnsupportedEncoding),

@@ -448,9 +448,7 @@ impl BitBuf {
 
     fn reset(&mut self) {
         self.buf.clear();
-        self.byte_pos = 0;
-        self.bits = 0;
-        self.nbits = 0;
+        (self.byte_pos, self.bits, self.nbits) = (0, 0, 0);
     }
 }
 
@@ -612,12 +610,26 @@ impl PrefixTree {
         }
     }
 
+    #[inline(always)]
+    fn fill_fast(fast: &mut [u16], entry: u16, l: usize, rev: u16) {
+        let (step, mut p, len) = (1usize << l, usize::from(rev), fast.len());
+        let step4 = step << 2;
+        while p + step4 <= len {
+            (fast[p], fast[p + step], fast[p + step * 2], fast[p + step * 3]) = (entry, entry, entry, entry);
+            p += step4;
+        }
+        while p < len {
+            fast[p] = entry;
+            p += step;
+        }
+    }
+
     fn build_from_lengths_into(&mut self, lengths: &[u8]) -> Result<(), CE> {
         let mut counts = [0u16; 16];
         let mut max_bits = 0u8;
         let mut non_zero = 0usize;
         let mut last_sym = 0u16;
-        let mut nz_packed = [0u16; 64];
+        let mut nz_packed = [0u16; 128];
         super::for_each_nonzero_len(lengths, |sym, l| {
             bail_if!(l > 15, CE::InvalidData);
             counts[usize::from(l)] += 1;
@@ -659,22 +671,23 @@ impl PrefixTree {
         self.sub.clear();
         self.single_sym = None;
 
-        if usize::from(max_bits) <= BR_FAST_BITS && non_zero <= nz_packed.len() {
+        if usize::from(max_bits) <= BR_FAST_BITS {
             // Complete prefix code (`left == 0`) with max_bits <= BR_FAST_BITS overwrites every slot in `0..fast_size`.
             let fast = &mut self.fast[..fast_size];
-            for &pk in &nz_packed[..non_zero] {
-                let sym = pk >> 4;
-                let len = (pk & 0xF) as u8;
-                let l = usize::from(len);
-                let rev = bit_rev_u16(next_code[l], len);
-                next_code[l] += 1;
-                let entry = (u16::from(len) << 11) | sym;
-                let step = 1usize << l;
-                let mut p = usize::from(rev);
-                while p < fast_size {
-                    fast[p] = entry;
-                    p += step;
+            if non_zero <= nz_packed.len() {
+                for &pk in &nz_packed[..non_zero] {
+                    let (sym, len) = (pk >> 4, (pk & 0xF) as u8);
+                    let (l, rev) = (usize::from(len), bit_rev_u16(next_code[usize::from(len)], len));
+                    next_code[l] += 1;
+                    Self::fill_fast(fast, (u16::from(len) << 11) | sym, l, rev);
                 }
+            } else {
+                let _ = super::for_each_nonzero_len(lengths, |sym, len| {
+                    let (l, rev) = (usize::from(len), bit_rev_u16(next_code[usize::from(len)], len));
+                    next_code[l] += 1;
+                    Self::fill_fast(fast, (u16::from(len) << 11) | (sym as u16), l, rev);
+                    Ok(())
+                });
             }
             return Ok(());
         }
@@ -686,13 +699,7 @@ impl PrefixTree {
             let rev = bit_rev_u16(next_code[l], len);
             next_code[l] += 1;
             if l <= BR_FAST_BITS {
-                let entry = (u16::from(len) << 11) | (sym as u16);
-                let step = 1usize << l;
-                let mut p = usize::from(rev);
-                while p < fast_size {
-                    self.fast[p] = entry;
-                    p += step;
-                }
+                Self::fill_fast(&mut self.fast[..fast_size], (u16::from(len) << 11) | (sym as u16), l, rev);
             } else {
                 let p = usize::from(rev) & BR_FAST_MASK;
                 self.fast[p] = self.fast[p].max(u16::from(len - BR_FAST_BITS as u8));
@@ -1359,21 +1366,8 @@ impl BrotliDecInner {
     fn reset(&mut self) {
         self.br.reset();
         self.ring.reset(0);
-        self.window_size = 0;
-        self.is_last = false;
-        self.meta_rem = 0;
-        self.skip_rem = 0;
-        self.dist_ring = [16, 15, 11, 4];
-        self.dist_idx = 3;
-        self.prev1 = 0;
-        self.prev2 = 0;
-        self.hdr_parser = CompressedHeaderParser::new();
-        self.insert_rem = 0;
-        self.copy_len = 0;
-        self.use_dist0 = false;
-        self.copy_dist = 0;
-        self.dict_pos = 0;
-        self.dict_len = 0;
+        (self.window_size, self.is_last, self.meta_rem, self.skip_rem, self.dist_ring, self.dist_idx, self.prev1, self.prev2) = (0, false, 0, 0, [16, 15, 11, 4], 3, 0, 0);
+        (self.hdr_parser, self.insert_rem, self.copy_len, self.use_dist0, self.copy_dist, self.dict_pos, self.dict_len) = (CompressedHeaderParser::new(), 0, 0, false, 0, 0, 0);
     }
 
     fn start_compressed_header(&mut self) {
@@ -2017,7 +2011,7 @@ impl BrotliDecInner {
             let e3 = fast[(bits as usize) & fast_mask];
             let l3 = (e3 >> 11) as u8;
             bits >>= l3;
-            if l0 == 0 || l1 == 0 || l2 == 0 || l3 == 0 {
+            if ((e0 | e1 | e2 | e3) & BR_SUB_FLAG) != 0 || l0 == 0 || l1 == 0 || l2 == 0 || l3 == 0 {
                 bits = bits0;
                 break;
             }
@@ -2043,7 +2037,7 @@ impl BrotliDecInner {
         let tree_l = &self.trees_l[0];
         let tree_d = &self.trees_d[0];
         let l_single = tree_l.single_sym;
-        let l_fast_only = tree_l.sub.is_empty() && !tree_l.fast.is_empty();
+        let l_has_fast = !tree_l.fast.is_empty();
         let l_fast = tree_l.fast.as_slice();
         let l_fast_mask = tree_l.fast_mask;
 
@@ -2070,8 +2064,15 @@ impl BrotliDecInner {
                 if let Some(sym) = l_single {
                     dst.fill(sym as u8);
                 } else {
-                    let mut p = if l_fast_only { Self::decode_fast_literals_4x(br, l_fast, l_fast_mask, dst) } else { 0 };
+                    let mut p = 0usize;
                     while p < ins_len {
+                        if l_has_fast && ins_len - p >= 4 {
+                            let adv = Self::decode_fast_literals_4x(br, l_fast, l_fast_mask, &mut dst[p..]);
+                            p += adv;
+                            if p >= ins_len {
+                                break;
+                            }
+                        }
                         dst[p] = tree_l.decode(br)? as u8;
                         p += 1;
                     }
@@ -2687,33 +2688,33 @@ fn write_prefix_code<W: super::BitOut>(bw: &mut LsbBitWriter<'_, W>, lens: &[u8]
     while trim_len > 0 && lens[trim_len - 1] == 0 {
         trim_len -= 1;
     }
-    // Simple RLE encoding of code lengths using symbols 0..=15 and 17 (zeros).
-    // RFC 7932 §3.5: consecutive symbol 17 tokens accumulate into a larger repeat count,
-    // so emit a literal 0 after each 17 token before starting another 17 run.
+    // RFC 7932 §3.5 multi-token symbol-17 zero-run RLE (`r = 8*(r_prev - 2) + extra + 3`).
     let mut n_tokens = 0usize;
     let mut i = 0usize;
-    let mut prev_was_17 = false;
     let mut cl_freqs = [0u32; 18];
     while i < trim_len {
         let l = lens[i];
-        if l == 0 && !prev_was_17 {
+        if l == 0 {
             let mut run = 1usize;
-            while i + run < trim_len && lens[i + run] == 0 && run < 10 {
+            while i + run < trim_len && lens[i + run] == 0 {
                 run += 1;
             }
             if run >= 3 {
-                tokens[n_tokens] = (17, (run - 3) as u8, 3);
-                cl_freqs[17] += 1;
-                n_tokens += 1;
+                let (mut r, mut digs, mut nd) = (run, [0u8; 4], 0usize);
+                while r > 10 {
+                    (digs[nd], r, nd) = (((r - 3) & 7) as u8, ((r - 3) >> 3) + 2, nd + 1);
+                }
+                (digs[nd], nd) = ((r - 3) as u8, nd + 1);
+                for d in (0..nd).rev() {
+                    (tokens[n_tokens], cl_freqs[17], n_tokens) = ((17, digs[d], 3), cl_freqs[17] + 1, n_tokens + 1);
+                }
                 i += run;
-                prev_was_17 = true;
                 continue;
             }
         }
         tokens[n_tokens] = (l, 0, 0);
         cl_freqs[usize::from(l)] += 1;
         n_tokens += 1;
-        prev_was_17 = false;
         i += 1;
     }
     let mut cl_lens = [0u8; 18];
@@ -2741,8 +2742,8 @@ fn write_prefix_code<W: super::BitOut>(bw: &mut LsbBitWriter<'_, W>, lens: &[u8]
     if cl_nz > 1 {
         for &(sym, extra, nb) in &tokens[..n_tokens] {
             let s = usize::from(sym);
-            bw.put_bits_fast(u32::from(cl_codes[s]), cl_lens[s]);
-            bw.put_bits_fast(u32::from(extra), nb);
+            let cl = cl_lens[s];
+            bw.put_bits_fast(u32::from(cl_codes[s]) | (u32::from(extra) << cl), cl + nb);
         }
     } else {
         for &(_, extra, nb) in &tokens[..n_tokens] {
@@ -3304,7 +3305,7 @@ fn emit_compressed_meta_from_cmds<W: super::BitOut>(win: &[u8], raw_len: usize, 
     let lit_bound = if total_lits > 0 { max_lit + 1 } else { 0 };
     let lit_info = build_prefix_for_stream(
         if total_lits == 0 { 0 } else { lit_nz_cnt },
-        None,
+        Some(min_lit as u16),
         &scratch.lit_freqs[..lit_bound],
         &mut scratch.lit_lens[..lit_bound],
         &mut scratch.lit_codes[..lit_bound],
@@ -3730,6 +3731,14 @@ impl BrotliEncInner {
                 pos += tlen;
                 anchor = pos;
             } else if best_len >= 4 {
+                let (mut best_len, mut best_dist) = (best_len, best_dist);
+                if level.as_level() >= 7 && best_len < 32 && pos + 5 <= end {
+                    let next_cand = self.hc.insert(win, pos + 1, win_base, use_prev);
+                    let next_best = self.hc.probe(win, pos + 1, win_base, next_cand, max_chain >> 1, (best_len + 1, 0));
+                    if next_best.0 >= best_len + 2 {
+                        (pos, best_len, best_dist) = (pos + 1, next_best.0, next_best.1);
+                    }
+                }
                 misses = 0;
                 matched_bytes += best_len;
                 push_br_match_cmd(&mut self.cmds, anchor, pos, best_len, best_dist, &mut last_dist);
