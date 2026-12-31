@@ -162,6 +162,24 @@ its spans to it.)
 - **`altsvc`**: Zero-copy, allocation-free RFC 7838 `Alt-Svc` header parser,
   iterator, and `ByteSink` encoders (`AltSvc`, `AltSvcEntry`, `AltSvcIter`,
   `encode_entries`, `AltSvcError`).
+- **`baggage`**: Zero-copy, allocation-free W3C Baggage (`baggage`) parser,
+  property lookup, and `ByteSink` encoder (`Baggage`, `BaggageMember`,
+  `BaggageProperty`, `BaggagePropertyIter`, `parse_baggage`, `find_baggage`,
+  `BaggageError`).
+- **`cdn_cache`**: Zero-copy, allocation-free RFC 9213 `CDN-Cache-Control` and
+  RFC 9211 `Cache-Status` Structured Field codecs (`CdnCacheControl`,
+  `CacheStatus`, `CacheStatusEntry`, `CacheIdentifier`, `CacheStatusForward`,
+  `parse_cache_status`, `encode_cache_status`, `CdnCacheError`).
+- **`redirect`**: Cross-origin and TLS scheme-downgrade redirect origin parser,
+  method rewriter, `Host` updater, and credential-stripping header sanitizer
+  (`parse_uri_origin`, `classify_redirect`, `same_origin`, `is_scheme_downgrade`,
+  `rewrite_redirect_method`, `format_host_for_uri`, `sanitize_redirect_headers`,
+  `sanitize_redirect_headers_with_config`, `RedirectSanitizeConfig`,
+  `RedirectRelation`, `RedirectError`).
+- **Compiled O(1) `TrailerAllowlist` (re-exported at crate root)**:
+  zero-allocation RFC 9110 §6.5.1 trailer allowlist (`TrailerAllowlist`,
+  `TrailerAllowlistError`, `MAX_CUSTOM_ALLOWLIST`) shared with
+  `marbhttp-body-secure` and `marbhttp-h2`.
 - **`digest`**: Zero-copy, allocation-free RFC 9530 HTTP Digest header parsers
   and `ByteSink` encoders built on `sfv` (`ContentDigest`, `ReprDigest`,
   `WantContentDigest`, `WantReprDigest`, `DigestEntry`, `DigestPreference`,
@@ -274,10 +292,12 @@ decode, or validate the body: that is `marbhttp-body-secure`.
 
 Integration suites live in `tests/suite.rs`, `tests/compact_framing_validator.rs`,
 `tests/cors_forwarded_auth.rs`, `tests/browser_sec_and_cors.rs`,
-`tests/cookie_jar.rs`, `tests/csp_and_codecs.rs`,
-`tests/header_map_and_sfv.rs`, `tests/security_and_unwind_regressions.rs`,
-`tests/shared_primitives.rs`, `tests/uri_cookie_sink.rs`, and
-`tests/competitor_parity.rs`, covering: duplicates, duplicate TE, CL+TE, TE policy,
+`tests/cookie_jar.rs`, `tests/coverage_and_contracts.rs`, `tests/csp_and_codecs.rs`,
+`tests/foundations_q01.rs`, `tests/hardening_perf_rfcs.rs`,
+`tests/header_map_and_sfv.rs`, `tests/header_map_retain.rs`,
+`tests/hot_paths_and_avx2.rs`, `tests/parity_codecs.rs`,
+`tests/security_and_unwind_regressions.rs`, `tests/shared_primitives.rs`,
+`tests/uri_cookie_sink.rs`, and `tests/competitor_parity.rs`, covering: duplicates, duplicate TE, CL+TE, TE policy,
 Host rules, obscured names, tchar, value control, malformed CL/Host, metadata,
 response rules, forged version, limits, CONNECT, the Connection-header vector
 (legal tokens like keep-alive pass; only framing-header nominations are rejected),

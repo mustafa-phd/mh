@@ -232,6 +232,28 @@ doc_struct! {
 
 doc_struct! {
     /// Point-in-time O(1) observability snapshot of an [`H2Connection`]'s stream counts, DoS guard counters, and HPACK dynamic table sizes.
+    ///
+    /// ```
+    /// use marbhttp_h2::{H2Config, H2Connection, H2ConnectionStats};
+    ///
+    /// let mut client = H2Connection::new_client(H2Config::new());
+    /// let initial: H2ConnectionStats = client.stats();
+    /// assert_eq!(initial.active_streams, 0);
+    /// assert_eq!(initial.local_open_streams, 0);
+    /// assert_eq!(initial.hpack_encoder_table_size, 0);
+    ///
+    /// let mut wire = Vec::new();
+    /// client.send_local_settings(&mut wire).unwrap();
+    /// let _sid = client
+    ///     .send_request(
+    ///         &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/")],
+    ///         false,
+    ///         &mut wire,
+    ///     )
+    ///     .unwrap();
+    /// let after = client.stats();
+    /// assert_eq!((after.active_streams, after.local_open_streams, after.pending_settings_acks), (1, 1, 1));
+    /// ```
     #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
     pub struct H2ConnectionStats {
         active_streams: usize => "Total currently active (non-closed) streams.";
@@ -1252,6 +1274,14 @@ impl H2Connection {
     }
 
     /// Returns an O(1) point-in-time [`H2ConnectionStats`] snapshot without mutating or forcing lazy allocation of internal queues or the outbound HPACK encoder.
+    ///
+    /// ```
+    /// use marbhttp_h2::{H2Config, H2Connection};
+    ///
+    /// let conn = H2Connection::new(H2Config::new());
+    /// let stats = conn.stats();
+    /// assert_eq!((stats.active_streams, stats.rst_stream_count, stats.hpack_decoder_table_size), (0, 0, 0));
+    /// ```
     #[inline]
     pub fn stats(&self) -> H2ConnectionStats {
         let (reserved_local_streams, reserved_remote_streams, control_frame_streak, data_frame_overhead, pending_settings_acks) = match self.cold.as_deref() {

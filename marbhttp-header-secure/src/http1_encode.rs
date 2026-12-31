@@ -166,18 +166,12 @@ fn http1_req_version_bytes(version: u8) -> Result<&'static [u8], Http1EncodeErro
         _ => Err(Http1EncodeError::Security(SecureError::Parse(ParseError::Invalid))),
     }
 }
-#[cfg(feature = "alloc")]
-#[inline]
-fn write_http1_head_extend<'a, S: ByteSink + ?Sized, I: IntoIterator<Item = (&'a [u8], &'a [u8])>>(start_line: &[&[u8]], headers: I, out: &mut S) -> Result<(), SinkOverflow> {
-    write_atomic(out, |o| {
-        let mut st = H1Stage::new(o);
-        st.push_slices(start_line)?;
-        for (n, v) in headers {
-            st.push_hdr(n, v, n.len() + v.len() + 4)?;
-        }
-        st.finish(b"\r\n")
-    })?;
-    Ok(())
+#[inline(always)]
+fn write_hdr_direct<S: ByteSink + ?Sized>(out: &mut S, n: &[u8], v: &[u8]) -> Result<(), SinkOverflow> {
+    out.try_extend_from_slice(n)?;
+    out.try_extend_from_slice(b": ")?;
+    out.try_extend_from_slice(v)?;
+    out.try_extend_from_slice(b"\r\n")
 }
 #[inline(always)]
 pub(crate) const fn hdr_wire_step(name_len: usize, val_len: usize) -> Option<usize> {
@@ -198,8 +192,6 @@ pub(crate) fn write_hdr_to(dst: &mut [u8], p: &mut usize, n: &[u8], v: &[u8]) {
     *p += 2;
 }
 const H1_STAGE_CAP: usize = 256;
-#[cfg(feature = "alloc")]
-const H1_MAP_STAGE_CAP: usize = 1024;
 pub(crate) struct H1Stage<'a, S: ByteSink + ?Sized> {
     buf: [u8; H1_STAGE_CAP],
     pos: usize,
@@ -303,13 +295,12 @@ fn finish_req_checks(method: &[u8], target: &[u8], host_val: Option<&[u8]>, vers
 }
 #[inline]
 fn encode_http1_stream<'a, const PREVALIDATED: bool, S: ByteSink + ?Sized, I: IntoIterator<Item = (&'a [u8], &'a [u8])>>(
-    (start_line, base, known_total): (&[&[u8]], usize, Option<usize>), headers: I, cfg: &SecureConfig, (is_req, version, may_have_us): (bool, u8, bool), out: &mut S,
+    (start_line, base, known_total, hdr_count): (&[&[u8]], usize, Option<usize>, usize), headers: I, cfg: &SecureConfig, (is_req, version, may_have_us): (bool, u8, bool), out: &mut S,
     finish: impl FnOnce(&FramingState, Option<&'a [u8]>) -> Result<(), Http1EncodeError>,
 ) -> Result<usize, Http1EncodeError> {
     ensure!(base <= cfg.max_head, Http1EncodeError::Security(SecureError::TooLarge));
     let start = out.len();
     if let Some(total) = known_total
-        && !out.claim_is_zero_fill()
         && let Some(dst) = out.try_claim_slice(total)
     {
         let (mut p, mut fr, mut host_val) = (0usize, if is_req { FramingState::new(cfg) } else { FramingState::new_response(cfg) }, None);
@@ -331,23 +322,49 @@ fn encode_http1_stream<'a, const PREVALIDATED: bool, S: ByteSink + ?Sized, I: In
         }
         return Ok(total);
     }
+    if !out.claim_is_zero_fill() && out.try_claim_slice(0).is_some() {
+        return write_atomic(out, |o| {
+            let mut total = base;
+            let mut fr = if is_req { FramingState::new(cfg) } else { FramingState::new_response(cfg) };
+            let mut host_val = None;
+            let sl_dst = o.try_claim_slice(base - 2).ok_or(Http1EncodeError::BufferTooSmall)?;
+            let mut sl_p = 0usize;
+            for s in start_line {
+                codec::copy_short_inline(&mut sl_dst[sl_p..sl_p + s.len()], s);
+                sl_p += s.len();
+            }
+            for (n, v) in headers {
+                let step = hdr_wire_step(n.len(), v.len()).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
+                total = total.checked_add(step).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
+                ensure!(total <= cfg.max_head, Http1EncodeError::Security(SecureError::TooLarge));
+                validate_one_header::<PREVALIDATED>(n, v, &mut fr, cfg, (is_req, version, may_have_us), &mut host_val)?;
+                let dst = o.try_claim_slice(step).ok_or(Http1EncodeError::BufferTooSmall)?;
+                let mut p = 0usize;
+                write_hdr_to(dst, &mut p, n, v);
+            }
+            o.try_extend_from_slice(b"\r\n")?;
+            finish(&fr, host_val)
+        });
+    }
     if out.is_unbounded() {
-        out.reserve(known_total.unwrap_or_else(|| base.saturating_add(256).min(cfg.max_head)));
+        let hint = known_total.unwrap_or_else(|| base.saturating_add(hdr_count.saturating_mul(32)).min(cfg.max_head));
+        out.reserve(hint);
     }
     write_atomic(out, |o| {
         let mut total = base;
         let mut fr = if is_req { FramingState::new(cfg) } else { FramingState::new_response(cfg) };
         let mut host_val = None;
-        let mut st = H1Stage::new(o);
-        st.push_slices(start_line)?;
+        for s in start_line {
+            o.try_extend_from_slice(s)?;
+        }
         for (n, v) in headers {
             let step = hdr_wire_step(n.len(), v.len()).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
             total = total.checked_add(step).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
             ensure!(total <= cfg.max_head, Http1EncodeError::Security(SecureError::TooLarge));
             validate_one_header::<PREVALIDATED>(n, v, &mut fr, cfg, (is_req, version, may_have_us), &mut host_val)?;
-            st.push_hdr(n, v, step)?;
+            write_hdr_direct(o, n, v)?;
         }
-        st.finish(b"\r\n")?;
+        o.try_extend_from_slice(b"\r\n")?;
         finish(&fr, host_val)
     })
 }
@@ -416,26 +433,23 @@ fn write_head_map_into(start_line: &[&[u8]], headers: &crate::HeaderMap, dst: &m
     (dst[p], dst[p + 1]) = (b'\r', b'\n');
 }
 #[cfg(feature = "alloc")]
-#[inline(never)]
-fn write_http1_head_map_staged<S: ByteSink + ?Sized>(start_line: &[&[u8]], total: usize, headers: &crate::HeaderMap, out: &mut S) -> Result<(), SinkOverflow> {
-    let mut tmp = [0u8; H1_MAP_STAGE_CAP];
-    write_head_map_into(start_line, headers, &mut tmp[..total]);
-    out.try_extend_from_slice(&tmp[..total])
-}
-#[cfg(feature = "alloc")]
 #[inline]
 fn write_http1_head_map<S: ByteSink + ?Sized>(start_line: &[&[u8]], total: usize, headers: &crate::HeaderMap, out: &mut S) -> Result<(), SinkOverflow> {
-    if !out.claim_is_zero_fill()
-        && let Some(dst) = out.try_claim_slice(total)
-    {
+    if let Some(dst) = out.try_claim_slice(total) {
         write_head_map_into(start_line, headers, dst);
         return Ok(());
     }
-    if total <= H1_MAP_STAGE_CAP {
-        return write_http1_head_map_staged(start_line, total, headers, out);
-    }
     out.reserve(total);
-    write_http1_head_extend(start_line, headers.iter(), out)
+    write_atomic(out, |o| {
+        for s in start_line {
+            o.try_extend_from_slice(s)?;
+        }
+        for (n, v) in headers.iter() {
+            write_hdr_direct(o, n, v)?;
+        }
+        o.try_extend_from_slice(b"\r\n")
+    })?;
+    Ok(())
 }
 #[inline(always)]
 fn prepare_req_head(method: &[u8], target: &[u8], version: u8, hdr_count: usize, cfg: &SecureConfig) -> Result<(&'static [u8], usize), Http1EncodeError> {
@@ -453,22 +467,11 @@ fn prepare_resp_head(version: u8, status: u16, hdr_count: usize, cfg: &SecureCon
     let base = prefix.len().checked_add(reason.len()).and_then(|n| n.checked_add(4)).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
     Ok((prefix, reason, base))
 }
-#[inline]
-fn sum_headers_total(base: usize, headers: &[(&[u8], &[u8])], max_head: usize) -> Result<usize, Http1EncodeError> {
-    let mut total = base;
-    for &(n, v) in headers {
-        let step = hdr_wire_step(n.len(), v.len()).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
-        total = total.checked_add(step).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
-        ensure!(total <= max_head, Http1EncodeError::Security(SecureError::TooLarge));
-    }
-    Ok(total)
-}
 #[doc = "Validates and encodes an outbound HTTP/1.0 (`version = 0`) or HTTP/1.1 (`version = 1`) request head into `out` in a single pass with atomic rollback on error."]
 #[inline]
 pub fn encode_http1_request_head_version<S: ByteSink + ?Sized>(method: &[u8], target: &[u8], version: u8, headers: &[(&[u8], &[u8])], cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> {
     let (vb, base) = prepare_req_head(method, target, version, headers.len(), cfg)?;
-    let known_total = if !out.claim_is_zero_fill() && out.try_claim_slice(0).is_some() { Some(sum_headers_total(base, headers, cfg.max_head)?) } else { None };
-    encode_http1_stream::<false, _, _>((&[method, b" ", target, vb], base, known_total), headers.iter().copied(), cfg, (true, version, true), out, |fr, hv| {
+    encode_http1_stream::<false, _, _>((&[method, b" ", target, vb], base, None, headers.len()), headers.iter().copied(), cfg, (true, version, true), out, |fr, hv| {
         let (cl, te) = fr.finish_framing(version, None)?;
         finish_req_checks(method, target, hv, version, cl, te, cfg)
     })
@@ -482,8 +485,7 @@ pub fn encode_http1_request_head<S: ByteSink + ?Sized>(method: &[u8], target: &[
 #[inline]
 pub fn encode_http1_response_head_version<S: ByteSink + ?Sized>(version: u8, status: u16, headers: &[(&[u8], &[u8])], cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> {
     let (prefix, reason, base) = prepare_resp_head(version, status, headers.len(), cfg)?;
-    let known_total = if !out.claim_is_zero_fill() && out.try_claim_slice(0).is_some() { Some(sum_headers_total(base, headers, cfg.max_head)?) } else { None };
-    encode_http1_stream::<false, _, _>((&[prefix.as_slice(), reason, b"\r\n"], base, known_total), headers.iter().copied(), cfg, (false, version, true), out, |fr, _| {
+    encode_http1_stream::<false, _, _>((&[prefix.as_slice(), reason, b"\r\n"], base, None, headers.len()), headers.iter().copied(), cfg, (false, version, true), out, |fr, _| {
         fr.finish_framing(version, Some(status))?;
         Ok(())
     })
@@ -506,7 +508,7 @@ pub fn encode_http1_request_head_map_version<S: ByteSink + ?Sized>(method: &[u8]
         write_http1_head_map(&sl, total, headers, out)?;
         return Ok(total);
     }
-    encode_http1_stream::<true, _, _>((&sl, base, Some(total)), headers.iter(), cfg, (true, version, headers.may_have_underscore()), out, |fr, hv| {
+    encode_http1_stream::<true, _, _>((&sl, base, Some(total), headers.len()), headers.iter(), cfg, (true, version, headers.may_have_underscore()), out, |fr, hv| {
         let (cl, te) = fr.finish_framing(version, None)?;
         finish_req_checks(method, target, hv, version, cl, te, cfg)
     })
@@ -529,7 +531,7 @@ pub fn encode_http1_response_head_map_version<S: ByteSink + ?Sized>(version: u8,
         write_http1_head_map(&sl, total, headers, out)?;
         return Ok(total);
     }
-    encode_http1_stream::<true, _, _>((&sl, base, Some(total)), headers.iter(), cfg, (false, version, headers.may_have_underscore()), out, |fr, _| {
+    encode_http1_stream::<true, _, _>((&sl, base, Some(total), headers.len()), headers.iter(), cfg, (false, version, headers.may_have_underscore()), out, |fr, _| {
         fr.finish_framing(version, Some(status))?;
         Ok(())
     })

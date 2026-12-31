@@ -415,3 +415,38 @@ fn bytesink_generalized_h2c_and_huffman_decoders() {
     small_sink.try_extend_from_slice(b"ok").unwrap();
     assert_eq!((huffman_decode(&enc, &mut small_sink, 64), small_sink.as_slice()), (Err(H2Error::HeaderListTooLarge), b"ok".as_slice()));
 }
+
+#[test]
+fn validate_h2_trailers_with_compiled_allowlist() {
+    use marbhttp_h2::{validate_h2_trailers_with_allowlist, HeaderBlockScratch, SecureConfig, TrailerAllowlist, MAX_CUSTOM_ALLOWLIST};
+
+    let cfg = SecureConfig::new();
+    let allowlist = TrailerAllowlist::try_from_slice(&[b"ETag", b"X-Custom-Digest"]).unwrap();
+    let mut sc = HeaderBlockScratch::new();
+    sc.push_raw(b"etag", b"\"v1\"").unwrap();
+    sc.push_raw(b"x-custom-digest", b"sha256=abc").unwrap();
+    assert_eq!(validate_h2_trailers_with_allowlist(&sc, &cfg, &allowlist), Ok(()));
+
+    sc.clear();
+    sc.push_raw(b"x-unlisted", b"1").unwrap();
+    assert!(validate_h2_trailers_with_allowlist(&sc, &cfg, &allowlist).is_err());
+
+    let mut names = [[0u8; 6]; MAX_CUSTOM_ALLOWLIST + 1];
+    for (i, slot) in names.iter_mut().enumerate() {
+        *slot = *b"x-c-00";
+        slot[4] = b'0' + ((i / 10) as u8);
+        slot[5] = b'0' + ((i % 10) as u8);
+    }
+    let mut overflow = TrailerAllowlist::empty();
+    for (idx, name) in names.iter().enumerate() {
+        let res = overflow.extend_from_trailer_header(name);
+        if idx < MAX_CUSTOM_ALLOWLIST {
+            assert_eq!(res, Ok(()));
+        } else {
+            assert_eq!(res, Err(marbhttp_h2::TrailerAllowlistError::Overflow));
+        }
+    }
+    sc.clear();
+    sc.push_raw(b"x-c-00", b"1").unwrap();
+    assert!(validate_h2_trailers_with_allowlist(&sc, &cfg, &overflow).is_err());
+}

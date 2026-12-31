@@ -16,7 +16,8 @@ with `marbhttp-header-secure`.
   `huffman_encode_into` / `ByteSink`-generic `huffman_decode`).
 - **`validate`**: Strict `marbhttp-header-secure`-aligned HTTP/2 request,
   response, and trailer validation (`validate_h2_request`, `validate_h2_response`,
-  `validate_h2_trailers`) and HTTP/1.1 wire translation (`write_http1`,
+  `validate_h2_trailers`, `validate_h2_trailers_allowlist`,
+  `validate_h2_trailers_with_allowlist` with precompiled O(1) `TrailerAllowlist`) and HTTP/1.1 wire translation (`write_http1`,
   `to_verified_http1`), including RFC 3986 `:path` checks, underscore-obscured
   security header rejection, `CONNECT` port enforcement, RFC 8441 `:protocol`
   validation, and RFC 9113 §8.2.3 `cookie` folding.

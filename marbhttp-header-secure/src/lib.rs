@@ -70,6 +70,7 @@ pub mod redirect;
 pub mod server_timing;
 mod sink;
 pub mod trace_context;
+mod trailer_allowlist;
 mod typed;
 mod types;
 pub mod uri;
@@ -105,6 +106,7 @@ pub use sink::write_atomic;
 #[cfg(feature = "alloc")]
 pub use sink::BoundedVecSink;
 pub use sink::{as_dyn_sink, ByteSink, DynSinkRef, SinkOverflow, SliceSink};
+pub use trailer_allowlist::{TrailerAllowlist, TrailerAllowlistError, MAX_CUSTOM_ALLOWLIST};
 pub use typed::{
     decode_combined, AcceptRanges, AccessControlAllowCredentials, AccessControlExposeHeaders, AccessControlMaxAge, CombinableTypedHeader, Connection, ContentLength, Expires, Host, IfModifiedSince, IfUnmodifiedSince,
     LastModified, Location, MaxForwards, ProxyAuthorization, Referer, Server, TransferEncoding, TypedHeader, TypedHeaderName, TypedInsertError, UserAgent,

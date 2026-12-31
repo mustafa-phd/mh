@@ -797,7 +797,7 @@ pub mod sfv {
         Ok(())
     }
     #[inline]
-    fn write_dedup_iter<'a, V: Copy, S: ByteSink + ?Sized>(
+    pub(crate) fn write_dedup_iter<'a, V: Copy, S: ByteSink + ?Sized>(
         mut iter: impl Iterator<Item = Result<(&'a [u8], V), SfvError>>, default_v: V, mut emit: impl FnMut(usize, &'a [u8], V, &mut S) -> Result<(), SfvError>, out: &mut S,
     ) -> Result<(), SfvError> {
         let Some(e0) = iter.next().transpose()? else {

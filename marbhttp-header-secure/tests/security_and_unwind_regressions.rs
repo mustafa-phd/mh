@@ -319,3 +319,101 @@ fn slab_priority_scheduler_drain_pending_recheck_is_unwind_safe() {
     assert!(sched2.mark_unblocked(11));
     assert_eq!(drain_all(&mut sched2), vec![13]);
 }
+
+#[test]
+fn bhttp_strict_no_underscores_not_bypassed_by_valid_name_provenance() {
+    use marbhttp_header_secure::{
+        binary_http::{validate_request, validate_response, validate_trailers, BinaryHttpError, ValidationProvenance},
+        Header, SecureConfig, SecureError, Span,
+    };
+
+    let pack = |pairs: &[(&[u8], &[u8])]| -> (Vec<Header>, Vec<u8>) {
+        let mut buf = Vec::new();
+        let mut headers = Vec::new();
+        for &(n, v) in pairs {
+            let noff = buf.len() as u32;
+            buf.extend_from_slice(n);
+            let voff = buf.len() as u32;
+            buf.extend_from_slice(v);
+            headers.push(Header { name: Span { off: noff, len: n.len() as u32 }, value: Span { off: voff, len: v.len() as u32 } });
+        }
+        (headers, buf)
+    };
+
+    let (req_h, req_b) = pack(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/"), (b"x_custom", b"val")]);
+    let (resp_h, resp_b) = pack(&[(b":status", b"200"), (b"x_custom", b"val")]);
+    let (trl_h, trl_b) = pack(&[(b"x_custom", b"val")]);
+
+    let all_clean_prov = ValidationProvenance { valid_name: u64::MAX, valid_value: u64::MAX, non_forbidden: u64::MAX, valid_pchar: u64::MAX };
+    // Partial provenance (valid_name set, valid_value cleared) exercises walk_reg_slow directly.
+    let slow_valid_name_prov = ValidationProvenance { valid_name: u64::MAX, valid_value: 0, non_forbidden: u64::MAX, valid_pchar: u64::MAX };
+
+    let strict_cfg = SecureConfig::new(); // strict_no_underscores = true
+    let mut relaxed_cfg = SecureConfig::new();
+    relaxed_cfg.strict_no_underscores = false;
+
+    for prov in [all_clean_prov, slow_valid_name_prov] {
+        // Strict mode must reject underscored header names even when provenance claims valid_name=true.
+        assert_eq!(validate_request::<true, true>(&req_h, &req_b, prov, &strict_cfg), Err(BinaryHttpError::HeaderSecurity(SecureError::UnderscoreInHeaderName)));
+        assert_eq!(validate_response::<true>(&resp_h, &resp_b, prov, &strict_cfg), Err(BinaryHttpError::HeaderSecurity(SecureError::UnderscoreInHeaderName)));
+        assert_eq!(validate_trailers::<true>(&trl_h, &trl_b, prov, &strict_cfg), Err(BinaryHttpError::HeaderSecurity(SecureError::UnderscoreInHeaderName)));
+
+        // Relaxed mode accepts non-forbidden underscored names.
+        assert!(validate_request::<true, true>(&req_h, &req_b, prov, &relaxed_cfg).is_ok());
+        assert!(validate_response::<true>(&resp_h, &resp_b, prov, &relaxed_cfg).is_ok());
+        assert!(validate_trailers::<true>(&trl_h, &trl_b, prov, &relaxed_cfg).is_ok());
+    }
+
+    // Even in relaxed mode, forbidden underscore-smuggled framing headers (e.g. content_length) remain rejected.
+    let (smug_h, smug_b) = pack(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/"), (b"content_length", b"5")]);
+    assert_eq!(validate_request::<true, true>(&smug_h, &smug_b, all_clean_prov, &relaxed_cfg), Err(BinaryHttpError::HeaderSecurity(SecureError::UnderscoreInHeaderName)));
+    assert_eq!(validate_request::<true, true>(&smug_h, &smug_b, slow_valid_name_prov, &relaxed_cfg), Err(BinaryHttpError::HeaderSecurity(SecureError::UnderscoreInHeaderName)));
+}
+
+#[test]
+fn compiled_trailer_allowlist_in_header_secure() {
+    use marbhttp_header_secure::{
+        binary_http::{validate_trailer_allowlist_compiled, validate_trailers_allowlist_compiled, BinaryHttpError},
+        Header, Span, TrailerAllowlist, TrailerAllowlistError, MAX_CUSTOM_ALLOWLIST,
+    };
+
+    let list = TrailerAllowlist::try_from_slice(&[b"ETag", b"X-Checksum"]).unwrap();
+    assert!(list.contains(b"etag"));
+    assert!(list.contains(b"x-checksum"));
+    assert!(!list.contains(b"x-other"));
+
+    let mut buf = Vec::new();
+    let mut headers = Vec::new();
+    for &(n, v) in &[(b"etag".as_slice(), b"\"v1\"".as_slice()), (b"x-checksum".as_slice(), b"abc".as_slice())] {
+        let noff = buf.len() as u32;
+        buf.extend_from_slice(n);
+        let voff = buf.len() as u32;
+        buf.extend_from_slice(v);
+        headers.push(Header { name: Span { off: noff, len: n.len() as u32 }, value: Span { off: voff, len: v.len() as u32 } });
+    }
+    assert_eq!(validate_trailers_allowlist_compiled(&headers, &buf, &list), Ok(()));
+    assert_eq!(validate_trailer_allowlist_compiled([b"x-other".as_slice()], &list), Err(BinaryHttpError::ForbiddenHeader));
+
+    // Framing headers are rejected when parsing a Trailer header.
+    assert_eq!(TrailerAllowlist::from_trailer_header(b"content-length"), Err(TrailerAllowlistError::ForbiddenTrailer));
+
+    // Overflowing custom capacity fails closed.
+    let mut names = [[0u8; 6]; MAX_CUSTOM_ALLOWLIST + 1];
+    for (i, slot) in names.iter_mut().enumerate() {
+        *slot = *b"x-c-00";
+        slot[4] = b'0' + ((i / 10) as u8);
+        slot[5] = b'0' + ((i % 10) as u8);
+    }
+    let mut overflow = TrailerAllowlist::empty();
+    for (idx, name) in names.iter().enumerate() {
+        let res = overflow.extend_from_trailer_header(name);
+        if idx < MAX_CUSTOM_ALLOWLIST {
+            assert_eq!(res, Ok(()));
+        } else {
+            assert_eq!(res, Err(TrailerAllowlistError::Overflow));
+        }
+    }
+    assert!(overflow.is_overflowed());
+    assert!(!overflow.contains(b"x-c-00"));
+    assert_eq!(validate_trailer_allowlist_compiled([b"x-c-00".as_slice()], &overflow), Err(BinaryHttpError::ForbiddenHeader));
+}

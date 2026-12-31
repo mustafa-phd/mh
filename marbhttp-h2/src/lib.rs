@@ -216,6 +216,13 @@ pub mod validate {
         validate_h2_trailers(sc, cfg)?;
         marbhttp_header_secure::binary_http::validate_trailers_allowlist(sc.headers(), sc.buffer(), allowed_names).map_err(map_err)
     }
+    #[doc = "Validates a decoded HTTP/2 trailing header block against a precompiled O(1) [`marbhttp_header_secure::TrailerAllowlist`] without per-call hash table rebuilds or heap allocations."]
+    pub fn validate_h2_trailers_with_allowlist(
+        sc: &crate::hpack::HeaderBlockScratch, cfg: &marbhttp_header_secure::SecureConfig, allowlist: &marbhttp_header_secure::TrailerAllowlist<'_>,
+    ) -> Result<(), crate::error::H2Error> {
+        validate_h2_trailers(sc, cfg)?;
+        marbhttp_header_secure::binary_http::validate_trailers_allowlist_compiled(sc.headers(), sc.buffer(), allowlist).map_err(map_err)
+    }
 }
 pub use conn::{ActiveStreams, FeedError, FeedOutcome, H2Config, H2Connection, H2ConnectionStats, H2Event, H2PaddingPolicy, H2Role, PriorityScheduler, RemoteExtensionSettings, StreamState};
 pub use error::{ErrorCode, ErrorScope, H2Error, StreamErrorContext};
@@ -229,8 +236,11 @@ pub use h2c::{
 };
 pub use hpack::{decode_int, encode_int, encode_int_into, DynamicTable, HeaderBlockScratch, HpackDecoder, HpackEncoder, IndexingMode, DEFAULT_HEADER_TABLE_SIZE, HPACK_ENTRY_OVERHEAD, STATIC_TABLE};
 pub use huffman::{huffman_decode, huffman_encode, huffman_encode_into, huffman_encoded_len};
-pub use marbhttp_header_secure::{is_forbidden_trailer_name, BoundedVecSink, ByteSink, ExtensiblePriority, Header, HeaderMap, RequestHead, ResponseHead, SecureConfig, SecureError, SinkOverflow, SliceSink, Span};
-pub use validate::{validate_h2_request, validate_h2_response, validate_h2_trailers, validate_h2_trailers_allowlist, Framing, H2RequestHead, H2ResponseHead, RequestMethod};
+pub use marbhttp_header_secure::{
+    is_forbidden_trailer_name, BoundedVecSink, ByteSink, ExtensiblePriority, Header, HeaderMap, RequestHead, ResponseHead, SecureConfig, SecureError, SinkOverflow, SliceSink, Span, TrailerAllowlist,
+    TrailerAllowlistError, MAX_CUSTOM_ALLOWLIST,
+};
+pub use validate::{validate_h2_request, validate_h2_response, validate_h2_trailers, validate_h2_trailers_allowlist, validate_h2_trailers_with_allowlist, Framing, H2RequestHead, H2ResponseHead, RequestMethod};
 
 #[inline(never)]
 pub(crate) fn copy_lower_ascii_outlined(dst: &mut [u8], src: &[u8]) {
