@@ -3,6 +3,10 @@
 /marbhttp-header/fuzz/corpus/
 /marbhttp-header/fuzz/artifacts/
 /marbhttp-header/fuzz/coverage/
+/bench/competitors_ext/codecs/target/
+/bench/competitors_ext/codecs/Cargo.lock
+/bench/competitors_ext/e2e_servers/target/
+/bench/competitors_ext/e2e_servers/Cargo.lock
 **/__pycache__/
 *.py[cod]
 **/*.rs.bk
