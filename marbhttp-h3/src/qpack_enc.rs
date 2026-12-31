@@ -597,7 +597,7 @@ fn probe_lru4_set<S: Lru4ArenaSlot, A: Copy, const SETS: usize, const SLOTS: usi
     None
 }
 impl EncSecCache {
-    #[inline(never)]
+    #[inline(always)]
     fn lookup_mru<const FRAMED: bool, const REQUIRE_META: bool>(&self, headers: &[(&[u8], &[u8])], sens_mask: u32, use_huff: bool) -> Option<(&[u8], &OutboundMeta)> {
         let sec = &self.arena.slots[(self.last_slot as usize) & (ENC_SEC_SLOTS - 1)];
         if sec.valid && (!REQUIRE_META || sec.out_meta.valid) && sec.extra.sens_mask == sens_mask && (sec.hdr_len as usize) == headers.len() && sec.extra.use_huff == use_huff && self.arena.kv_matches(sec, headers) {
