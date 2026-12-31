@@ -75,22 +75,16 @@ impl DynIndex {
 
     #[cold]
     #[inline(never)]
-    fn init(&mut self, cap: usize) {
-        self.slots.resize(cap.max(HASH_INIT_CAP).next_power_of_two(), (0, 0));
-        self.used = 0;
-    }
-
-    #[cold]
-    #[inline(never)]
     pub(super) fn reset(&mut self, count: usize) {
         self.slots.clear();
-        self.init((count * 4).max(HASH_INIT_CAP).next_power_of_two());
+        self.slots.resize((count * 4).max(HASH_INIT_CAP).next_power_of_two(), (0, 0));
+        self.used = 0;
     }
 
     #[inline(always)]
     pub(super) fn insert(&mut self, hash: usize, val: (u32, u32), dropped: u32, count: u32) -> bool {
         if self.slots.is_empty() {
-            self.init(HASH_INIT_CAP);
+            self.reset(0);
         }
         probe_insert(&mut self.slots, &mut self.used, hash, val, dropped, count)
     }
@@ -154,8 +148,7 @@ pub struct HeaderBlockScratch {
     pub(super) static_key: u64,
     pub(super) fast_req: FastReqCache,
     pub(super) never_indexed_mask: u64,
-    pub(super) priority_off: u32,
-    pub(super) priority_len: u16,
+    pub(super) priority_val: Span,
     pub(super) priority_multi: bool,
     pub(super) fast_req_valid: bool,
     pub(super) slow_dirty: bool,
@@ -174,57 +167,22 @@ impl HeaderBlockScratch {
     /// Creates an empty scratch buffer backed purely by inline storage.
     #[inline]
     pub const fn new() -> Self {
-        Self {
-            block: FieldBlock::new(),
-            block_stamp: 0,
-            static_key: 0,
-            fast_req: EMPTY_FAST_REQ,
-            never_indexed_mask: 0,
-            priority_off: u32::MAX,
-            priority_len: 0,
-            priority_multi: false,
-            fast_req_valid: false,
-            slow_dirty: false,
-        }
-    }
-
-    #[inline(always)]
-    pub(super) const fn priority_span(&self) -> Span {
-        Span { off: self.priority_off, len: self.priority_len as u32 }
-    }
-
-    #[inline(always)]
-    pub(super) fn set_priority_span(&mut self, sp: Span, multi: bool) {
-        self.priority_multi = multi;
-        if sp.off == u32::MAX || sp.len > u16::MAX as u32 {
-            self.priority_off = u32::MAX;
-            self.priority_len = 0;
-        } else {
-            self.priority_off = sp.off;
-            self.priority_len = sp.len as u16;
-        }
+        Self { block: FieldBlock::new(), block_stamp: 0, static_key: 0, fast_req: EMPTY_FAST_REQ, never_indexed_mask: 0, priority_val: SPAN_NONE, priority_multi: false, fast_req_valid: false, slow_dirty: false }
     }
 
     #[inline(always)]
     pub(super) fn record_priority_span(&mut self, sp: Span) {
-        if self.priority_off == u32::MAX && sp.len <= u16::MAX as u32 {
-            self.priority_off = sp.off;
-            self.priority_len = sp.len as u16;
+        if self.priority_val.off == u32::MAX {
+            self.priority_val = sp;
         } else {
             self.priority_multi = true;
         }
     }
 
-    #[inline(always)]
-    pub(super) fn reset_fast_meta(&mut self) {
-        self.fast_req_valid = false;
-    }
-
     /// Clears decoded headers while preserving allocated capacity.
     #[inline(always)]
     pub fn clear(&mut self) {
-        (self.block_stamp, self.static_key, self.priority_off, self.priority_len, self.priority_multi, self.never_indexed_mask, self.slow_dirty) = (0, 0, u32::MAX, 0, false, 0, false);
-        self.reset_fast_meta();
+        (self.block_stamp, self.static_key, self.priority_val, self.priority_multi, self.never_indexed_mask, self.fast_req_valid, self.slow_dirty) = (0, 0, SPAN_NONE, false, 0, false, false);
         self.block.clear();
     }
 
@@ -236,9 +194,7 @@ impl HeaderBlockScratch {
         if n == 0 {
             return;
         }
-        (self.block_stamp, self.static_key, self.never_indexed_mask, self.slow_dirty) = (0, 0, 0, false);
-        self.reset_fast_meta();
-        self.block.clear();
+        self.clear();
         let raw = key.to_le_bytes();
         for &b in &raw[..n] {
             let m = STATIC_META_U32[(b & 0x7F) as usize];
@@ -338,61 +294,44 @@ impl HeaderBlockScratch {
     #[cold]
     #[inline(never)]
     fn recombine_cookies_inner(&mut self, max_headers: Option<usize>, validator: Option<fn(&[u8]) -> bool>) -> Result<bool, H2Error> {
-        let mut cookie_count = 0usize;
-        let mut combined_len = 0usize;
-        let mut cookie_ni = false;
+        let (mut cookie_count, mut cookie_ni, mut first_cookie, mut combined) = (0usize, false, None::<&[u8]>, Vec::new());
         for (i, (name, value)) in self.iter().enumerate() {
             if name == b"cookie" {
                 cookie_count += 1;
                 cookie_ni |= self.is_never_indexed(i);
-                combined_len = combined_len.saturating_add(value.len());
+                if cookie_count == 1 {
+                    first_cookie = Some(value);
+                } else {
+                    if cookie_count == 2 {
+                        ensure!(max_headers.is_none_or(|m| self.len() <= m), H2Error::HeaderSecurity(marbhttp_header_secure::SecureError::TooLarge));
+                        if let Some(first) = first_cookie {
+                            ensure!(validator.is_none_or(|check| check(first)), H2Error::InvalidHeaderValue);
+                            combined.extend_from_slice(first);
+                        }
+                    }
+                    ensure!(validator.is_none_or(|check| check(value)), H2Error::InvalidHeaderValue);
+                    combined.extend_from_slice(b"; ");
+                    combined.extend_from_slice(value);
+                }
             }
         }
         if cookie_count < 2 {
             return Ok(false);
         }
-        if let Some(max_h) = max_headers
-            && self.len() > max_h
-        {
-            return Err(H2Error::HeaderSecurity(marbhttp_header_secure::SecureError::TooLarge));
-        }
-        combined_len = combined_len.saturating_add((cookie_count - 1) * 2);
-        let mut combined = Vec::with_capacity(combined_len);
-        let mut seen_cookie = false;
-        for (name, value) in self.iter() {
-            if name == b"cookie" {
-                if let Some(check) = validator
-                    && !check(value)
-                {
-                    return Err(H2Error::InvalidHeaderValue);
-                }
-                if seen_cookie {
-                    combined.extend_from_slice(b"; ");
-                }
-                seen_cookie = true;
-                combined.extend_from_slice(value);
-            }
-        }
         if self.static_key != 0 {
             self.materialize_static();
         }
-        let mut new_block = FieldBlock::new();
-        let (mut new_ni_mask, mut new_prio, mut new_prio_multi, mut out_idx, mut emitted_cookie) = (0u64, SPAN_NONE, false, 0usize, false);
-        let old_buf = self.buffer();
-        for (i, h) in self.headers().iter().enumerate() {
-            let (name, val) = (h.name.as_slice(old_buf), h.value.as_slice(old_buf));
-            if name == b"cookie" {
-                if !emitted_cookie {
-                    emitted_cookie = true;
-                    new_block.push_with_flags(b"cookie", &combined, false, false, cookie_ni);
-                    if cookie_ni && out_idx < BLOCK_HDR_MAX {
-                        new_ni_mask |= 1u64 << out_idx;
-                    }
-                    out_idx += 1;
+        let (mut new_block, mut new_ni_mask, mut new_prio, mut new_prio_multi, mut out_idx, mut emitted_cookie) = (FieldBlock::new(), 0u64, SPAN_NONE, false, 0usize, false);
+        for (i, (name, val)) in self.iter().enumerate() {
+            let (val, ni) = if name == b"cookie" {
+                if emitted_cookie {
+                    continue;
                 }
-                continue;
-            }
-            let ni = self.is_never_indexed(i);
+                emitted_cookie = true;
+                (combined.as_slice(), cookie_ni)
+            } else {
+                (val, self.is_never_indexed(i))
+            };
             let ns = new_block.append_bytes(name);
             let vs = new_block.append_bytes(val);
             new_block.push_span_header(SpanHeader { name: ns, value: vs }, false, false, ni);
@@ -409,9 +348,7 @@ impl HeaderBlockScratch {
             out_idx += 1;
         }
         self.block = new_block;
-        (self.block_stamp, self.static_key, self.never_indexed_mask, self.slow_dirty) = (0, 0, new_ni_mask, true);
-        self.set_priority_span(new_prio, new_prio_multi);
-        self.reset_fast_meta();
+        (self.block_stamp, self.static_key, self.never_indexed_mask, self.priority_val, self.priority_multi, self.fast_req_valid, self.slow_dirty) = (0, 0, new_ni_mask, new_prio, new_prio_multi, false, true);
         Ok(true)
     }
 
@@ -434,22 +371,13 @@ impl HeaderBlockScratch {
             return None;
         }
         let mut head = self.fast_req.to_head(self.block.len(), cfg)?;
-        head.priority = self.priority_value();
+        head.priority = (self.priority_val.off != u32::MAX).then_some(self.priority_val);
         Some(head)
     }
 
     #[inline(always)]
-    pub(crate) const fn priority_value(&self) -> Option<Span> {
-        if self.priority_off == u32::MAX {
-            None
-        } else {
-            Some(Span { off: self.priority_off, len: self.priority_len as u32 })
-        }
-    }
-
-    #[inline(always)]
     pub(crate) const fn has_priority(&self) -> bool {
-        self.priority_off != u32::MAX || self.priority_multi
+        self.priority_val.off != u32::MAX || self.priority_multi
     }
 
     #[inline]
@@ -458,7 +386,7 @@ impl HeaderBlockScratch {
             return None;
         }
         if !self.priority_multi {
-            return Some(crate::StreamPriority::parse_or_default(self.priority_span().as_slice(self.buffer())));
+            return Some(crate::StreamPriority::parse_or_default(self.priority_val.as_slice(self.buffer())));
         }
         Some(self.resolve_priority_multi())
     }
@@ -467,29 +395,21 @@ impl HeaderBlockScratch {
     #[inline(never)]
     fn resolve_priority_multi(&self) -> crate::StreamPriority {
         let mut out = crate::outbound::OutboundPriority::EMPTY;
-        let buf = self.buffer();
-        for h in self.headers() {
-            if h.name.as_slice(buf) == b"priority" {
-                out.merge_field(h.value.as_slice(buf));
+        for (name, value) in self.iter() {
+            if name == b"priority" {
+                out.merge_field(value);
             }
         }
         out.apply(crate::StreamPriority::DEFAULT)
     }
 
-    #[inline(always)]
-    fn prep_push_raw(&mut self, add_len: usize) -> Result<(), H2Error> {
+    #[inline]
+    pub(crate) fn push_raw_prefixed(&mut self, name: &[u8], val_prefix: &[u8], value: &[u8]) -> Result<SpanHeader, H2Error> {
         if self.static_key != 0 {
             self.materialize_static();
         }
-        self.block_stamp = 0;
-        self.reset_fast_meta();
-        ensure!(self.block.buffer().len().saturating_add(add_len) <= u32::MAX as usize, H2Error::HeaderListTooLarge);
-        Ok(())
-    }
-
-    #[inline]
-    pub(crate) fn push_raw_prefixed(&mut self, name: &[u8], val_prefix: &[u8], value: &[u8]) -> Result<SpanHeader, H2Error> {
-        self.prep_push_raw(name.len().saturating_add(val_prefix.len()).saturating_add(value.len()))?;
+        (self.block_stamp, self.fast_req_valid) = (0, false);
+        ensure!(self.block.buffer().len().saturating_add(name.len()).saturating_add(val_prefix.len()).saturating_add(value.len()) <= u32::MAX as usize, H2Error::HeaderListTooLarge);
         Ok(self.block.push_prefixed(name, val_prefix, value))
     }
 
@@ -514,7 +434,7 @@ impl HeaderBlockScratch {
         }
         let parts = self.block.inline_parts_mut()?;
         (*parts.buf_len, *parts.hdr_len, *parts.prov_packed) = (0, 0, 0);
-        (self.block_stamp, self.priority_off, self.priority_len, self.priority_multi, self.never_indexed_mask, self.fast_req_valid) = (0, u32::MAX, 0, false, 0, false);
+        (self.block_stamp, self.priority_val, self.priority_multi, self.never_indexed_mask, self.fast_req_valid) = (0, SPAN_NONE, false, 0, false);
         Some(parts)
     }
 

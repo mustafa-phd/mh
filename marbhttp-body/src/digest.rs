@@ -271,17 +271,10 @@ impl Sha256 {
         for chunk in chunks {
             Self::compress(&mut state, chunk);
         }
-
-        let mut block = [0u8; 64];
-        block[..rem.len()].copy_from_slice(rem);
-        block[rem.len()] = 0x80;
-        if rem.len() >= 56 {
-            Self::compress(&mut state, &block);
-            block = [0u8; 64];
-        }
-        block[56..64].copy_from_slice(&(data.len() as u64).wrapping_mul(8).to_be_bytes());
-        Self::compress(&mut state, &block);
-
+        let (mut block, mut block_len) = ([0u8; 64], rem.len());
+        block[..block_len].copy_from_slice(rem);
+        let len_be = (data.len() as u64).wrapping_mul(8).to_be_bytes();
+        finalize_blocks::<64, 56>(&mut block, &mut block_len, &len_be, |blk| Self::compress(&mut state, blk));
         let mut out = [0u8; 32];
         for (dst, &word) in out.as_chunks_mut::<4>().0.iter_mut().zip(&state) {
             *dst = word.to_be_bytes();
@@ -434,17 +427,10 @@ impl Sha512 {
         for chunk in chunks {
             Self::compress(&mut state, chunk);
         }
-
-        let mut block = [0u8; 128];
-        block[..rem.len()].copy_from_slice(rem);
-        block[rem.len()] = 0x80;
-        if rem.len() >= 112 {
-            Self::compress(&mut state, &block);
-            block = [0u8; 128];
-        }
-        block[112..128].copy_from_slice(&(data.len() as u128).wrapping_mul(8).to_be_bytes());
-        Self::compress(&mut state, &block);
-
+        let (mut block, mut block_len) = ([0u8; 128], rem.len());
+        block[..block_len].copy_from_slice(rem);
+        let len_be = (data.len() as u128).wrapping_mul(8).to_be_bytes();
+        finalize_blocks::<128, 112>(&mut block, &mut block_len, &len_be, |blk| Self::compress(&mut state, blk));
         let mut out = [0u8; 64];
         for (dst, &word) in out.as_chunks_mut::<8>().0.iter_mut().zip(&state) {
             *dst = word.to_be_bytes();
@@ -1214,6 +1200,22 @@ impl<R> DigestReader<R> {
 }
 
 #[cfg(feature = "std")]
+#[inline]
+fn update_io_slices<B: core::ops::Deref<Target = [u8]>>(hasher: &mut BodyDigestHasher, bufs: &[B], mut rem: usize) {
+    for b in bufs {
+        if rem == 0 {
+            break;
+        }
+        let slice: &[u8] = b;
+        let take = rem.min(slice.len());
+        if take > 0 {
+            hasher.update(&slice[..take]);
+            rem -= take;
+        }
+    }
+}
+
+#[cfg(feature = "std")]
 impl<R: std::io::Read> std::io::Read for DigestReader<R> {
     #[inline]
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -1227,17 +1229,7 @@ impl<R: std::io::Read> std::io::Read for DigestReader<R> {
     #[inline]
     fn read_vectored(&mut self, bufs: &mut [std::io::IoSliceMut<'_>]) -> std::io::Result<usize> {
         let n = self.inner.read_vectored(bufs)?;
-        let mut rem = n;
-        for b in bufs.iter() {
-            if rem == 0 {
-                break;
-            }
-            let take = rem.min(b.len());
-            if take > 0 {
-                self.hasher.update(&b[..take]);
-                rem -= take;
-            }
-        }
+        update_io_slices(&mut self.hasher, bufs, n);
         Ok(n)
     }
 }
@@ -1315,17 +1307,7 @@ impl<W: std::io::Write> std::io::Write for DigestWriter<W> {
     #[inline]
     fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
         let n = self.inner.write_vectored(bufs)?;
-        let mut rem = n;
-        for b in bufs.iter() {
-            if rem == 0 {
-                break;
-            }
-            let take = rem.min(b.len());
-            if take > 0 {
-                self.hasher.update(&b[..take]);
-                rem -= take;
-            }
-        }
+        update_io_slices(&mut self.hasher, bufs, n);
         Ok(n)
     }
 

@@ -226,6 +226,24 @@ pub mod validate {
         validate_h2_trailers(sc, cfg)?;
         marbhttp_header_secure::binary_http::validate_trailers_allowlist_compiled(sc.headers(), sc.buffer(), allowlist).map_err(map_err)
     }
+    #[doc = "Evaluates a validated HTTP/2 request against an RFC 8470 [`marbhttp_header_secure::early_data::EarlyDataPolicy`], inspecting `Early-Data: 1` and credential headers (`authorization`, `proxy-authorization`, `cookie`)."]
+    pub fn evaluate_h2_early_data(
+        head: &H2RequestHead, sc: &crate::hpack::HeaderBlockScratch, received_in_early_data: bool, policy: &marbhttp_header_secure::early_data::EarlyDataPolicy,
+    ) -> marbhttp_header_secure::early_data::EarlyDataDecision {
+        let (mut has_hdr, mut has_creds) = (false, false);
+        for (name, value) in sc.iter() {
+            if name == marbhttp_header_secure::early_data::EARLY_DATA_HEADER_NAME && marbhttp_header_secure::early_data::EarlyData::parse(value).is_ok() {
+                has_hdr = true;
+            } else if matches!(name, b"authorization" | b"proxy-authorization" | b"cookie") {
+                has_creds = true;
+            }
+        }
+        let req = marbhttp_header_secure::early_data::EarlyDataRequest::new(head.method(sc), head.path(sc).unwrap_or(b""))
+            .with_received_in_early_data(received_in_early_data)
+            .with_has_early_data_header(has_hdr)
+            .with_has_credentials(has_creds);
+        policy.evaluate(&req)
+    }
 }
 pub use conn::{ActiveStreams, FeedError, FeedOutcome, H2Config, H2Connection, H2ConnectionStats, H2Event, H2PaddingPolicy, H2Role, PriorityScheduler, RemoteExtensionSettings, StreamState};
 pub use error::{ErrorCode, ErrorScope, H2Error, StreamErrorContext};
@@ -240,11 +258,17 @@ pub use h2c::{
 };
 pub use hpack::{decode_int, encode_int, encode_int_into, DynamicTable, HeaderBlockScratch, HpackDecoder, HpackEncoder, IndexingMode, DEFAULT_HEADER_TABLE_SIZE, HPACK_ENTRY_OVERHEAD, STATIC_TABLE};
 pub use huffman::{huffman_decode, huffman_encode, huffman_encode_into, huffman_encoded_len};
+pub use marbhttp_header_secure::early_data::{
+    can_retry_after_425, has_early_data_header, is_idempotent_method, is_safe_method, EarlyData, EarlyDataDecision, EarlyDataError, EarlyDataPolicy, EarlyDataRequest, TooEarlyReason, EARLY_DATA_HEADER_NAME,
+    TOO_EARLY_H2_H3_HEADERS, TOO_EARLY_STATUS,
+};
 pub use marbhttp_header_secure::{
     is_forbidden_trailer_name, BoundedVecSink, ByteSink, ExtensiblePriority, Header, HeaderMap, RequestHead, ResponseHead, SecureConfig, SecureError, SinkOverflow, SliceSink, Span, TrailerAllowlist,
     TrailerAllowlistError, MAX_CUSTOM_ALLOWLIST,
 };
-pub use validate::{validate_h2_request, validate_h2_response, validate_h2_trailers, validate_h2_trailers_allowlist, validate_h2_trailers_with_allowlist, Framing, H2RequestHead, H2ResponseHead, RequestMethod};
+pub use validate::{
+    evaluate_h2_early_data, validate_h2_request, validate_h2_response, validate_h2_trailers, validate_h2_trailers_allowlist, validate_h2_trailers_with_allowlist, Framing, H2RequestHead, H2ResponseHead, RequestMethod,
+};
 pub use webtransport::{
     check_same_origin, decode_wt_capsule, decode_wt_capsule_wire, decode_wt_protocol, encode_wt_available_protocols, encode_wt_capsule, encode_wt_protocol, negotiate_wt_protocol, parse_webtransport_request,
     parse_wt_available_protocols, webtransport_request_headers, webtransport_request_headers_with_protocols, webtransport_response_headers, webtransport_response_headers_with_protocol, OriginPolicy, WebTransportConfig,
