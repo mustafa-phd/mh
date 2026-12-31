@@ -1206,6 +1206,16 @@ impl H3Connection {
             }
         }
     }
+    #[cfg(feature = "quinn")]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn release_wt_bidi_stream(&mut self, stream_id: u64) {
+        if let Some(ext) = self.ext.as_deref_mut()
+            && let Some(v) = ext.wt_bidi_streams.remove(stream_id)
+        {
+            ext.remove_wt_child(v & MAX_VARINT, stream_id);
+        }
+    }
     #[doc = "Adds a custom outbound HTTP/3 `SETTINGS` parameter (bounded to 16 entries, rejecting reserved/known/duplicate IDs)."]
     pub fn add_custom_setting(&mut self, id: u64, value: u64) -> Result<(), H3Error> {
         bail_if!(id > MAX_VARINT || value > MAX_VARINT, H3Error::VarIntOverflow);
@@ -1892,7 +1902,7 @@ impl H3Connection {
         }
     }
     #[inline]
-    fn clear_active_datagram_stream(&mut self, stream_id: u64) {
+    pub(crate) fn clear_active_datagram_stream(&mut self, stream_id: u64) {
         if let Some(ext) = self.ext.as_deref_mut() {
             ext.active_datagram_streams.remove(stream_id);
         }
@@ -2142,6 +2152,21 @@ impl H3Connection {
             self.update_wt_max(session_id, true, metric, val);
         }
     }
+    #[inline]
+    pub(crate) fn on_outbound_capsule(&mut self, stream_id: u64, capsule: &Capsule<'_>) -> bool {
+        match *capsule {
+            Capsule::DrainWebTransportSession => self.drain_webtransport_session(stream_id),
+            Capsule::CloseWebTransportSession { .. } => {
+                self.close_webtransport_session(stream_id);
+                return true;
+            }
+            Capsule::WtMaxData { max_data } => self.update_wt_local_max(stream_id, WtFcMetric::Data, max_data),
+            Capsule::WtMaxStreamsBidi { max_streams } => self.update_wt_local_max(stream_id, WtFcMetric::Bidi, max_streams),
+            Capsule::WtMaxStreamsUni { max_streams } => self.update_wt_local_max(stream_id, WtFcMetric::Uni, max_streams),
+            _ => {}
+        }
+        false
+    }
     #[cold]
     #[inline(never)]
     fn check_client_ext_connect(&self, stream_id: u64, proto: Option<&[u8]>, has_capsule_hdr: bool) -> Result<(bool, bool), H3Error> {
@@ -2281,11 +2306,23 @@ impl H3Connection {
                     }
                     return;
                 }
-                self.control_frame_streak = self.control_frame_streak.saturating_add(1);
-                self.fast_flags |= FAST_HAS_STREAK;
-                if self.control_frame_streak > max_ctrl {
-                    capsule_flood = true;
-                    return;
+                if let Capsule::Datagram { payload } = cap
+                    && !payload.is_empty()
+                {
+                    if self.control_frame_streak > 0 {
+                        let decay = (payload.len() >> 6).max(1).min(u32::MAX as usize) as u32;
+                        self.control_frame_streak = self.control_frame_streak.saturating_sub(decay);
+                        if self.control_frame_streak == 0 {
+                            self.fast_flags &= !FAST_HAS_STREAK;
+                        }
+                    }
+                } else {
+                    self.control_frame_streak = self.control_frame_streak.saturating_add(1);
+                    self.fast_flags |= FAST_HAS_STREAK;
+                    if self.control_frame_streak > max_ctrl {
+                        capsule_flood = true;
+                        return;
+                    }
                 }
                 match cap {
                     Capsule::DrainWebTransportSession if is_wt => {
@@ -2879,10 +2916,10 @@ impl H3Connection {
     }
     #[inline(always)]
     fn apply_outbound_post_state(&mut self, stream_id: u64, checked: OutboundChecked<'_>, is_trailers: bool, fin: bool) {
-        if (self.fast_flags & FAST_H3_DATAGRAM) != 0 && !is_trailers {
-            if self.config.role == H3Role::Client {
+        if (self.fast_flags & FAST_H3_DATAGRAM) != 0 {
+            if self.config.role == H3Role::Client && !is_trailers {
                 self.note_active_datagram_stream_cold(stream_id);
-            } else if !checked.is_info && fin {
+            } else if self.config.role == H3Role::Server && (is_trailers || (!checked.is_info && fin)) {
                 self.clear_active_datagram_stream(stream_id);
             }
         }

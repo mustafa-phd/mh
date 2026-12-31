@@ -1009,6 +1009,10 @@ impl QuicGsoBatcher {
             return Ok(None);
         };
         let bytes = seg.data.len();
+        if let Some(lc) = lifecycle.as_deref() {
+            lc.ensure_open()?;
+            bail_if!(!lc.can_send_bytes(bytes), H3Error::AntiAmplificationLimit);
+        }
         let out = send_batch(seg)?;
         if let Some(lc) = lifecycle {
             lc.record_gso_batch_sent(bytes)?;

@@ -857,16 +857,29 @@ struct ValWireSlot {
 impl ValWireSlot {
     const EMPTY: Self = Self { val_len: 0, wire_len: 0, flags: 0, val: [0; VAL_WIRE_MAX], wire: [0; VAL_WIRE_ENC_MAX] };
 }
-type ValWireTable = Box<[ValWireSlot]>;
+#[derive(Clone, Debug)]
+struct ValWireSet {
+    tags: u64,
+    slots: [ValWireSlot; VAL_WIRE_WAYS],
+}
+impl ValWireSet {
+    const EMPTY: Self = Self { tags: 0, slots: [ValWireSlot::EMPTY; VAL_WIRE_WAYS] };
+}
+type ValWireTable = Box<[ValWireSet]>;
 struct ValWireCache;
 impl ValWireCache {
-    #[inline(always)]
+    #[cold]
+    #[inline(never)]
     fn alloc_boxed() -> ValWireTable {
-        crate::alloc_boxed_slice_cold(ValWireSlot::EMPTY, VAL_WIRE_SETS * VAL_WIRE_WAYS)
+        crate::alloc_boxed_slice_cold(ValWireSet::EMPTY, VAL_WIRE_SETS)
     }
     #[inline(always)]
     fn set_idx_hashed(val_hash: u64, use_huff: bool) -> usize {
         ((val_hash ^ (u64::from(use_huff) << 63)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - VAL_WIRE_SETS.trailing_zeros())) as usize
+    }
+    #[inline(always)]
+    fn val_tag(vl: usize, val_hash: u64, use_huff: bool) -> u16 {
+        ((vl as u16) << 8) | ((val_hash as u16) & 0xfe) | u16::from(use_huff)
     }
     #[cold]
     #[inline(never)]
@@ -877,8 +890,9 @@ impl ValWireCache {
         }
         let (vl, wl) = (value.len(), *pos - start);
         if wl <= VAL_WIRE_ENC_MAX {
-            let sbase = Self::set_idx_hashed(val_hash, use_huff) * VAL_WIRE_WAYS;
-            let set = &mut cache.get_or_insert_with(Self::alloc_boxed)[sbase..sbase + VAL_WIRE_WAYS];
+            let set_idx = Self::set_idx_hashed(val_hash, use_huff);
+            let ws = &mut cache.get_or_insert_with(Self::alloc_boxed)[set_idx];
+            let set = &mut ws.slots;
             let victim = set.iter().position(|s| s.wire_len == 0).or_else(|| set.iter().position(|s| (s.flags & 2) == 0)).unwrap_or_else(|| {
                 set.iter_mut().for_each(|s| s.flags &= !2);
                 0
@@ -887,6 +901,7 @@ impl ValWireCache {
             (s.val_len, s.wire_len, s.flags) = (vl as u8, wl as u8, u8::from(use_huff));
             s.val[..vl].copy_from_slice(value);
             s.wire[..wl].copy_from_slice(&buf[start..*pos]);
+            crate::swar_set_u16x4(&mut ws.tags, victim, Self::val_tag(vl, val_hash, use_huff));
         }
         true
     }
@@ -895,11 +910,14 @@ impl ValWireCache {
         let vl = value.len();
         if vl.wrapping_sub(1) < VAL_WIRE_MAX {
             if let Some(c) = cache.as_deref_mut() {
-                let hbit = u8::from(use_huff);
-                let sbase = Self::set_idx_hashed(val_hash, use_huff) * VAL_WIRE_WAYS;
-                let set = &mut c[sbase..sbase + VAL_WIRE_WAYS];
-                for s in set.iter_mut() {
-                    if s.wire_len != 0 && (s.val_len as usize) == vl && (s.flags & 1) == hbit && eq_bytes_eqlen(&s.val[..vl], value) {
+                let ws = &mut c[Self::set_idx_hashed(val_hash, use_huff)];
+                let tag = Self::val_tag(vl, val_hash, use_huff);
+                let mut m = crate::swar_match_u16x4(ws.tags, tag);
+                while m != 0 {
+                    let way = (m.trailing_zeros() >> 4) as usize;
+                    m &= m - 1;
+                    let s = &mut ws.slots[way];
+                    if eq_bytes_eqlen(&s.val[..vl], value) {
                         if (s.flags & 2) == 0 {
                             s.flags |= 2;
                         }

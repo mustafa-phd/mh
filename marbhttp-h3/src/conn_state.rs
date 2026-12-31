@@ -728,7 +728,8 @@ pub(crate) type PriorityTable = InactiveLruTable<H3Priority>;
 pub(crate) type MethodTable = InactiveLruTable<RequestMethod>;
 
 const FAST_STREAMS: usize = 64;
-const PROBE_LEN: usize = 4;
+const PROBE_LEN: usize = 8;
+const DISPLACED_PROBE_MASK: u64 = (1u64 << PROBE_LEN) - 2;
 const NO_SINGLE_ID: u64 = u64::MAX;
 const SLOW_STREAMS: u8 = 1;
 const SLOW_BLOCKED: u8 = 2;
@@ -1392,7 +1393,7 @@ impl StreamRegistry {
         if (mask & (1u64 << base)) != 0 && fast.slots[base].0 == id {
             return Some(base);
         }
-        if (self.slow_flags & SLOW_DISPLACED) != 0 && (mask & 0x0eu64.rotate_left(base as u32)) != 0 {
+        if (self.slow_flags & SLOW_DISPLACED) != 0 && (mask & DISPLACED_PROBE_MASK.rotate_left(base as u32)) != 0 {
             for d in 1..PROBE_LEN {
                 let i = (base + d) & (FAST_STREAMS - 1);
                 if (mask & (1u64 << i)) != 0 && fast.slots[i].0 == id {
@@ -1635,7 +1636,7 @@ impl StreamRegistry {
         let base = Self::slot_idx_mul(id, fast.slot_mul, self.hash_seed);
         let bit = 1u64 << base;
         if (self.active_mask & bit) == 0 {
-            if (self.slow_flags & SLOW_DISPLACED) != 0 && (self.active_mask & 0x0eu64.rotate_left(base as u32)) != 0 {
+            if (self.slow_flags & SLOW_DISPLACED) != 0 && (self.active_mask & DISPLACED_PROBE_MASK.rotate_left(base as u32)) != 0 {
                 for d in 1..PROBE_LEN {
                     let i = (base + d) & (FAST_STREAMS - 1);
                     if (self.active_mask & (1u64 << i)) != 0 && fast.slots[i].0 == id {
@@ -1865,6 +1866,26 @@ impl StreamRegistry {
                         self.active_mask &= !bit;
                         self.active_count -= 1;
                         return Some(Self::check_fin_body(st, data_len));
+                    }
+                }
+                if (self.slow_flags & SLOW_DISPLACED) != 0 && (self.active_mask & DISPLACED_PROBE_MASK.rotate_left(base as u32)) != 0 {
+                    for d in 1..PROBE_LEN {
+                        let i = (base + d) & (FAST_STREAMS - 1);
+                        if (self.active_mask & (1u64 << i)) != 0 {
+                            let (sid, st) = fast.slots[i];
+                            if sid == id {
+                                if (st.flags & !ST_HAS_CL) != 0 {
+                                    return None;
+                                }
+                                self.active_mask &= !(1u64 << i);
+                                self.active_count -= 1;
+                                self.displaced_count = self.displaced_count.saturating_sub(1);
+                                if self.displaced_count == 0 {
+                                    self.slow_flags &= !SLOW_DISPLACED;
+                                }
+                                return Some(Self::check_fin_body(st, data_len));
+                            }
+                        }
                     }
                 }
             }

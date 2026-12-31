@@ -97,8 +97,17 @@ const fn build_static_blob() -> [u8; STATIC_BLOB_LEN + FIELD_BLOCK_INLINE_PAD] {
     }
     blob
 }
-const STATIC_BLOB_CONST: &[u8; STATIC_BLOB_LEN + FIELD_BLOCK_INLINE_PAD] = &build_static_blob();
-static STATIC_BLOB: [u8; STATIC_BLOB_LEN + FIELD_BLOCK_INLINE_PAD] = build_static_blob();
+#[repr(C, align(64))]
+struct AlignedStaticBlob([u8; STATIC_BLOB_LEN + FIELD_BLOCK_INLINE_PAD]);
+impl core::ops::Deref for AlignedStaticBlob {
+    type Target = [u8];
+    #[inline(always)]
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+const STATIC_BLOB_CONST: &AlignedStaticBlob = &AlignedStaticBlob(build_static_blob());
+static STATIC_BLOB: AlignedStaticBlob = AlignedStaticBlob(build_static_blob());
 const QPACK_STATIC_LEN: usize = STATIC_RAW.len();
 pub(crate) const STATIC_SENSITIVE_MASK: u128 = {
     let (mut m, mut i) = (0u128, 0usize);
@@ -116,7 +125,7 @@ pub const QPACK_STATIC_TABLE: [(&[u8], &[u8]); 99] = {
     while i < 99 {
         let (n, v) = STATIC_RAW[i];
         let (nl, vl) = (n.len(), v.len());
-        t[i] = (STATIC_BLOB_CONST.split_at(off).1.split_at(nl).0, STATIC_BLOB_CONST.split_at(off + nl).1.split_at(vl).0);
+        t[i] = (STATIC_BLOB_CONST.0.split_at(off).1.split_at(nl).0, STATIC_BLOB_CONST.0.split_at(off + nl).1.split_at(vl).0);
         off += nl + vl;
         i += 1;
     }
@@ -165,7 +174,7 @@ const fn unpack_static_hdr(p: u32) -> SpanHeader {
 #[inline(always)]
 fn static_pair(idx: usize) -> (&'static [u8], &'static [u8]) {
     let (off, nl, vl) = unpack_static_span(STATIC.spans[idx]);
-    (&STATIC_BLOB[off..off + nl], &STATIC_BLOB[off + nl..off + nl + vl])
+    (&STATIC_BLOB.0[off..off + nl], &STATIC_BLOB.0[off + nl..off + nl + vl])
 }
 #[inline(always)]
 const fn const_eq(a: &[u8], b: &[u8]) -> bool {
