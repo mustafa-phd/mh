@@ -564,8 +564,15 @@ if [ "$REQUIRE_KANI" -eq 1 ]; then
     printf '[guardrails] OK: Kani verification passed.\n'
 fi
 
-# 6e. Offline syntax & contract self-tests for perf/PGO benchmark gate scripts
-bash -n scripts/_bench_gate_common.sh scripts/perf_stat_gate.sh scripts/pgo_bolt_gate.sh
+# 6e. Offline shell syntax & contract self-tests for hooks, scripts, and perf/PGO benchmark gates
+sh -n .githooks/pre-commit .githooks/pre-push scripts/_hook_common.sh
+for d in scripts bench/competitors_ext bench/verify verification/antt verification/rattle; do
+    if [ -d "$d" ]; then
+        for s in "$d"/*.sh; do
+            [ -f "$s" ] && bash -n "$s"
+        done
+    fi
+done
 bash scripts/perf_stat_gate.sh --self-test
 bash scripts/pgo_bolt_gate.sh --self-test
 
