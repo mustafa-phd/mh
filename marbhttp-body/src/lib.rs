@@ -1875,13 +1875,10 @@ fn scan_short_trailer_line<const CHECK_CTL: bool>(lim: &[u8]) -> Option<(usize, 
 pub fn scan_trailer_line_fast<const CHECK_CTL: bool>(rem: &[u8], max_line: usize, max_name: usize, strict_crlf: bool) -> Option<(usize, usize, usize)> {
     let lim = if rem.len() <= max_line { rem } else { &rem[..max_line + 1] };
     let (col, eol) = if let (Some(c0), Some(c_last)) = (lim.first_chunk::<32>(), lim.last_chunk::<32>()) {
-        let m0 = mask_eol32::<CHECK_CTL>(c0);
-        let eol = if m0 != 0 {
-            m0.trailing_zeros() as usize
-        } else if let Some(c1) = lim[32..].first_chunk::<32>() {
-            let m1 = mask_eol32::<CHECK_CTL>(c1);
-            if m1 != 0 {
-                32 + m1.trailing_zeros() as usize
+        let eol = if let Some(c1) = lim[32..].first_chunk::<32>() {
+            let m64 = u64::from(mask_eol32::<CHECK_CTL>(c0)) | (u64::from(mask_eol32::<CHECK_CTL>(c1)) << 32);
+            if m64 != 0 {
+                m64.trailing_zeros() as usize
             } else if let Some(c2) = lim[64..].first_chunk::<32>() {
                 let m2 = mask_eol32::<CHECK_CTL>(c2);
                 if m2 != 0 {
@@ -1901,11 +1898,16 @@ pub fn scan_trailer_line_fast<const CHECK_CTL: bool>(rem: &[u8], max_line: usize
                 lim.len() - 32 + m1.trailing_zeros() as usize
             }
         } else {
-            let m1 = mask_eol32::<CHECK_CTL>(c_last);
-            if m1 == 0 {
-                return None;
+            let m0 = mask_eol32::<CHECK_CTL>(c0);
+            if m0 != 0 {
+                m0.trailing_zeros() as usize
+            } else {
+                let m1 = mask_eol32::<CHECK_CTL>(c_last);
+                if m1 == 0 {
+                    return None;
+                }
+                lim.len() - 32 + m1.trailing_zeros() as usize
             }
-            lim.len() - 32 + m1.trailing_zeros() as usize
         };
         let col = if CHECK_CTL {
             let (chunks16, _) = c0.as_chunks::<16>();

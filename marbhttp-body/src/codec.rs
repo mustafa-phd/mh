@@ -741,30 +741,54 @@ fn crc32_step4(c: u32, ch: [u8; 4]) -> u32 {
 }
 
 #[inline(always)]
-fn crc32_step8(c: u32, ch: [u8; 8]) -> u32 {
+fn crc32_step8_u32(c: u32, lo_raw: u32, hi: u32) -> u32 {
     let t = &CRC32_TABLES.0;
-    let lo = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) ^ c;
-    let hi = u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]);
+    let lo = lo_raw ^ c;
     ((t[7][(lo & 0xFF) as usize] ^ t[6][((lo >> 8) & 0xFF) as usize]) ^ (t[5][((lo >> 16) & 0xFF) as usize] ^ t[4][(lo >> 24) as usize]))
         ^ ((t[3][(hi & 0xFF) as usize] ^ t[2][((hi >> 8) & 0xFF) as usize]) ^ (t[1][((hi >> 16) & 0xFF) as usize] ^ t[0][(hi >> 24) as usize]))
+}
+
+#[inline(always)]
+fn crc32_step8(c: u32, ch: [u8; 8]) -> u32 {
+    crc32_step8_u32(c, u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]), u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]))
 }
 
 /// Updates a running ISO 3309 / RFC 1952 IEEE CRC-32 checksum (pass `0` initially) using 4-way parallel slicing-by-8 lookup with O(1) GF(2) folding.
 #[inline]
 pub fn crc32_update(crc: u32, data: &[u8]) -> u32 {
     let mut c = !crc;
-    let (blocks, rem) = data.as_chunks::<2048>();
-    for blk in blocks {
-        let (w0, _) = blk[..512].as_chunks::<8>();
-        let (w1, _) = blk[512..1024].as_chunks::<8>();
-        let (w2, _) = blk[1024..1536].as_chunks::<8>();
-        let (w3, _) = blk[1536..2048].as_chunks::<8>();
+    let (blocks4k, rem2k) = data.as_chunks::<4096>();
+    for blk in blocks4k {
+        let (lanes, _) = blk.as_chunks::<1024>();
+        let (w0, _) = lanes[0].as_chunks::<4>();
+        let (w1, _) = lanes[1].as_chunks::<4>();
+        let (w2, _) = lanes[2].as_chunks::<4>();
+        let (w3, _) = lanes[3].as_chunks::<4>();
         let (mut c0, mut c1, mut c2, mut c3) = (c, 0u32, 0u32, 0u32);
-        for (((&a, &b), &d), &e) in w0.iter().zip(w1).zip(w2).zip(w3) {
-            c0 = crc32_step8(c0, a);
-            c1 = crc32_step8(c1, b);
-            c2 = crc32_step8(c2, d);
-            c3 = crc32_step8(c3, e);
+        for i in 0..128 {
+            let j = i * 2;
+            c0 = crc32_step8_u32(c0, u32::from_le_bytes(w0[j]), u32::from_le_bytes(w0[j + 1]));
+            c1 = crc32_step8_u32(c1, u32::from_le_bytes(w1[j]), u32::from_le_bytes(w1[j + 1]));
+            c2 = crc32_step8_u32(c2, u32::from_le_bytes(w2[j]), u32::from_le_bytes(w2[j + 1]));
+            c3 = crc32_step8_u32(c3, u32::from_le_bytes(w3[j]), u32::from_le_bytes(w3[j + 1]));
+        }
+        let fold1k = |v| crc32_fold_512(crc32_fold_512(v));
+        c = fold1k(fold1k(fold1k(c0) ^ c1) ^ c2) ^ c3;
+    }
+    let (blocks, rem) = rem2k.as_chunks::<2048>();
+    for blk in blocks {
+        let (lanes, _) = blk.as_chunks::<512>();
+        let (w0, _) = lanes[0].as_chunks::<4>();
+        let (w1, _) = lanes[1].as_chunks::<4>();
+        let (w2, _) = lanes[2].as_chunks::<4>();
+        let (w3, _) = lanes[3].as_chunks::<4>();
+        let (mut c0, mut c1, mut c2, mut c3) = (c, 0u32, 0u32, 0u32);
+        for i in 0..64 {
+            let j = i * 2;
+            c0 = crc32_step8_u32(c0, u32::from_le_bytes(w0[j]), u32::from_le_bytes(w0[j + 1]));
+            c1 = crc32_step8_u32(c1, u32::from_le_bytes(w1[j]), u32::from_le_bytes(w1[j + 1]));
+            c2 = crc32_step8_u32(c2, u32::from_le_bytes(w2[j]), u32::from_le_bytes(w2[j + 1]));
+            c3 = crc32_step8_u32(c3, u32::from_le_bytes(w3[j]), u32::from_le_bytes(w3[j + 1]));
         }
         c = crc32_fold_512(crc32_fold_512(crc32_fold_512(c0) ^ c1) ^ c2) ^ c3;
     }
@@ -1114,7 +1138,7 @@ fn match_len_u64(buf: &[u8], a: usize, b: usize, initial: usize, max_len: usize)
     let mut mlen = initial;
     let sa = &buf[a..a + max_len];
     let sb = &buf[b..b + max_len];
-    for (ca, cb) in sa[initial..].as_chunks::<8>().0.iter().zip(sb[initial..].as_chunks::<8>().0) {
+    for (ca, cb) in sa[mlen..].as_chunks::<8>().0.iter().zip(sb[mlen..].as_chunks::<8>().0) {
         let diff = u64::from_le_bytes(*ca) ^ u64::from_le_bytes(*cb);
         if diff != 0 {
             return mlen + (diff.trailing_zeros() >> 3) as usize;
@@ -1146,7 +1170,7 @@ fn oneshot_lz77_scan_window<const MAX_MISS_SHIFT: usize, const CHECK_REP0: bool,
     let end = input.len();
     let (mut pos, mut anchor, mut r0, mut matched_bytes, mut misses) = (st.pos, st.anchor, st.r0, st.matched_bytes, 0usize);
     while (ZERO_BASE || pos < scan_end) && pos + 4 <= end {
-        let v = u32::from_le_bytes([input[pos], input[pos + 1], input[pos + 2], input[pos + 3]]);
+        let v = le_u32(input, pos);
         let h = (v.wrapping_mul(0x1e35_a7bd) >> 22) as usize;
         let prev_slot = htab[h];
         let rel = if ZERO_BASE { pos as u16 } else { (pos - base) as u16 };
@@ -1155,13 +1179,13 @@ fn oneshot_lz77_scan_window<const MAX_MISS_SHIFT: usize, const CHECK_REP0: bool,
         let mut best = (0usize, 0usize);
         if CHECK_REP0 && r0 > 0 && pos >= r0 {
             let rp = pos - r0;
-            if input[rp] == input[pos] && input[rp + 1] == input[pos + 1] && input[rp + 2] == input[pos + 2] {
+            if ((le_u32(input, rp) ^ v) & 0x00FF_FFFF) == 0 {
                 best = (match_len_u64(input, rp, pos, 3, end - pos), r0);
             }
         }
         if best.0 < 32 {
             let cp = if ZERO_BASE { usize::from(prev_slot.wrapping_sub(gen_base)) } else { base.wrapping_add(usize::from(prev_slot.wrapping_sub(gen_base))) };
-            if cp < pos && input[cp] == input[pos] && input[cp + 1] == input[pos + 1] && input[cp + 2] == input[pos + 2] && input[cp + 3] == input[pos + 3] {
+            if cp < pos && le_u32(input, cp) == v {
                 let ml = match_len_u64(input, cp, pos, 4, end - pos);
                 if ml > best.0 {
                     best = (ml, pos - cp);
@@ -1174,7 +1198,7 @@ fn oneshot_lz77_scan_window<const MAX_MISS_SHIFT: usize, const CHECK_REP0: bool,
             matched_bytes += best_len;
             r0 = on_match(anchor, pos, best_len, best_dist);
             if pos + 2 + 4 <= end {
-                let v1 = u32::from_le_bytes([input[pos + 1], input[pos + 2], input[pos + 3], input[pos + 4]]);
+                let v1 = le_u32(input, pos + 1);
                 htab[(v1.wrapping_mul(0x1e35_a7bd) >> 22) as usize] = gen_base + rel + 1;
             }
             pos += best_len;
@@ -1479,6 +1503,10 @@ trait BitOut {
     fn push_byte(&mut self, b: u8);
     fn push_slice(&mut self, s: &[u8]);
     fn reserve_extra(&mut self, extra: usize);
+    fn cur_len(&self) -> usize {
+        0
+    }
+    fn truncate_to(&mut self, _len: usize) {}
 }
 
 #[cfg(feature = "alloc")]
@@ -1494,6 +1522,14 @@ impl BitOut for alloc::vec::Vec<u8> {
     #[inline(always)]
     fn reserve_extra(&mut self, extra: usize) {
         self.reserve(extra);
+    }
+    #[inline(always)]
+    fn cur_len(&self) -> usize {
+        self.len()
+    }
+    #[inline(always)]
+    fn truncate_to(&mut self, len: usize) {
+        self.truncate(len);
     }
 }
 
@@ -1797,7 +1833,19 @@ fn build_huff_lengths_with_scratch(freqs: &[u32], max_bits: u8, lens: &mut [u8],
         lens[(a[0] & 0x3FF) as usize] = 1;
         return;
     }
-    a[..n].sort_unstable();
+    if n <= 48 {
+        for i in 1..n {
+            let key = a[i];
+            let mut j = i;
+            while j > 0 && a[j - 1] > key {
+                a[j] = a[j - 1];
+                j -= 1;
+            }
+            a[j] = key;
+        }
+    } else {
+        a[..n].sort_unstable();
+    }
     for i in 0..n {
         sym_ids[i] = (a[i] & 0x3FF) as u16;
         a[i] >>= 10;
@@ -1901,9 +1949,34 @@ fn build_huff_lengths<const N: usize>(freqs: &[u32], max_bits: u8, lens: &mut [u
 #[cfg(feature = "alloc")]
 fn build_canonical_codes(lens: &[u8], codes: &mut [u16]) {
     let mut bl_count = [0u16; 16];
-    for &l in lens {
+    let mut nz = [0u16; 64];
+    let mut nz_cnt = 0usize;
+    let (chunks, rem) = lens.as_chunks::<8>();
+    for (ci, ch) in chunks.iter().enumerate() {
+        let mut w = u64::from_le_bytes(*ch);
+        if w == 0 {
+            continue;
+        }
+        let base = ci << 3;
+        while w != 0 {
+            let tz = (w.trailing_zeros() >> 3) as usize;
+            let l = ch[tz];
+            bl_count[usize::from(l)] += 1;
+            if nz_cnt < 64 {
+                nz[nz_cnt] = (((base + tz) as u16) << 4) | u16::from(l);
+            }
+            nz_cnt += 1;
+            w &= !(0xFFu64 << (tz << 3));
+        }
+    }
+    let rem_base = chunks.len() << 3;
+    for (i, &l) in rem.iter().enumerate() {
         if l > 0 {
             bl_count[usize::from(l)] += 1;
+            if nz_cnt < 64 {
+                nz[nz_cnt] = (((rem_base + i) as u16) << 4) | u16::from(l);
+            }
+            nz_cnt += 1;
         }
     }
     let mut next_code = [0u16; 16];
@@ -1912,13 +1985,23 @@ fn build_canonical_codes(lens: &[u8], codes: &mut [u16]) {
         code = code.wrapping_add(bl_count[b - 1]) << 1;
         next_code[b] = code;
     }
-    for (i, &l) in lens.iter().enumerate() {
-        if l > 0 {
+    if nz_cnt <= 64 {
+        for &p in &nz[..nz_cnt] {
+            let sym = (p >> 4) as usize;
+            let l = (p & 0x0F) as u8;
             let c = next_code[usize::from(l)];
             next_code[usize::from(l)] += 1;
-            codes[i] = bit_rev_u16(c, l);
-        } else {
-            codes[i] = 0;
+            codes[sym] = bit_rev_u16(c, l);
+        }
+    } else {
+        for (i, &l) in lens.iter().enumerate() {
+            if l > 0 {
+                let c = next_code[usize::from(l)];
+                next_code[usize::from(l)] += 1;
+                codes[i] = bit_rev_u16(c, l);
+            } else {
+                codes[i] = 0;
+            }
         }
     }
 }
@@ -2102,7 +2185,20 @@ mod inflate {
         #[inline(always)]
         fn fill_fast(fast: &mut [u32], sym: usize, l: usize, rev: u16) {
             let (entry, step, mut p) = (pack_entry::<KIND>(sym, l), 1usize << l, rev as usize);
-            while p < fast.len() {
+            let len = fast.len();
+            if p + step >= len {
+                fast[p] = entry;
+                return;
+            }
+            let step4 = step << 2;
+            while p + step4 <= len {
+                fast[p] = entry;
+                fast[p + step] = entry;
+                fast[p + step * 2] = entry;
+                fast[p + step * 3] = entry;
+                p += step4;
+            }
+            while p < len {
                 fast[p] = entry;
                 p += step;
             }
@@ -2181,10 +2277,16 @@ mod inflate {
         fn build(&mut self, lengths: &[u8], allow_single: bool) -> Result<(), CE> {
             let (mut counts, mut max_bits) = ([0u16; 16], 0u8);
             bail_if!(lengths.len() > MAX_SYMS, CE::InvalidData);
-            Self::for_each_nonzero_len(lengths, |_, l| {
+            let mut nz = [0u16; 64];
+            let mut nz_cnt = 0usize;
+            Self::for_each_nonzero_len(lengths, |sym, l| {
                 bail_if!(l > 15, CE::InvalidData);
                 counts[l as usize] += 1;
                 max_bits = max_bits.max(l);
+                if nz_cnt < 64 {
+                    nz[nz_cnt] = ((sym as u16) << 4) | u16::from(l);
+                }
+                nz_cnt += 1;
                 Ok(())
             })?;
             self.max_bits = max_bits;
@@ -2214,13 +2316,25 @@ mod inflate {
                 return self.build_with_long(lengths, &mut next_code, table_size);
             }
             let fast = &mut self.fast[..table_size];
-            Self::for_each_nonzero_len(lengths, |sym, len| {
-                let l = len as usize;
-                let rev = bit_rev_u16(next_code[l], len);
-                next_code[l] += 1;
-                Self::fill_fast(fast, sym, l, rev);
+            if nz_cnt <= 64 {
+                for &p in &nz[..nz_cnt] {
+                    let sym = (p >> 4) as usize;
+                    let len = (p & 0x0F) as u8;
+                    let l = len as usize;
+                    let rev = bit_rev_u16(next_code[l], len);
+                    next_code[l] += 1;
+                    Self::fill_fast(fast, sym, l, rev);
+                }
                 Ok(())
-            })
+            } else {
+                Self::for_each_nonzero_len(lengths, |sym, len| {
+                    let l = len as usize;
+                    let rev = bit_rev_u16(next_code[l], len);
+                    next_code[l] += 1;
+                    Self::fill_fast(fast, sym, l, rev);
+                    Ok(())
+                })
+            }
         }
     }
 
@@ -2304,10 +2418,6 @@ mod inflate {
                 window: Vec::new(),
                 dyn_tables: None,
             }
-        }
-
-        fn ensure_dyn_tables(&mut self) -> &mut DynTables {
-            super::ensure_boxed(&mut self.dyn_tables, DynTables::new)
         }
 
         #[inline(always)]
@@ -2519,86 +2629,163 @@ mod inflate {
 
                     // Hot guaranteed-avail path: refill_fast64 guarantees nbits >= 56 >= 48 (15+5+15+13 max per match).
                     if in_len >= 8 {
-                        while op <= out_fast_end && ip <= in_fast_end {
-                            if nbits < 48 {
-                                let _ = Self::refill_fast64(input, &mut ip, &mut bits, &mut nbits);
-                            }
-                            let entry = if FIXED {
-                                FIXED_LIT_FAST.0[(bits & FIXED_LIT_MASK) as usize]
-                            } else if let Some(t) = dt {
-                                t.lit.decode_fast_with_mask(bits, lit_mask)?
-                            } else {
-                                return Err(CE::InvalidData);
-                            };
-                            let bu = (entry & 0xFF) as u8;
-                            bits >>= bu;
-                            nbits -= bu;
-                            if entry < TAG_EOB {
-                                output[op] = (entry >> 16) as u8;
-                                op += 1;
-                                // Decode up to 2 more fast literals directly from the remaining bits in register.
-                                for _ in 0..2 {
-                                    if op > out_fast_end || nbits < LIT_FAST_BITS as u8 {
-                                        break;
-                                    }
-                                    let e2 = if FIXED {
-                                        FIXED_LIT_FAST.0[(bits & FIXED_LIT_MASK) as usize]
-                                    } else if let Some(t) = dt {
-                                        t.lit.fast[((bits & lit_mask) as usize) & (LIT_FAST_SIZE - 1)]
+                        if !FIXED
+                            && let Some(t) = dt
+                            && usize::from(t.lit.max_bits) <= LIT_FAST_BITS
+                            && usize::from(t.dist.max_bits) <= DIST_FAST_BITS
+                        {
+                            let lit_fast = &t.lit.fast;
+                            let dist_fast = &t.dist.fast;
+                            let lit_m = (lit_mask as usize) & (LIT_FAST_SIZE - 1);
+                            let dist_m = (dist_mask as usize) & (DIST_FAST_SIZE - 1);
+                            while op <= out_fast_end {
+                                if nbits < 48 {
+                                    if ip <= in_fast_end {
+                                        let _ = Self::refill_fast64(input, &mut ip, &mut bits, &mut nbits);
                                     } else {
-                                        0
-                                    };
-                                    if e2.wrapping_sub(1) < TAG_EOB - 1 {
-                                        let l2 = (e2 & 0xFF) as u8;
-                                        bits >>= l2;
-                                        nbits -= l2;
-                                        output[op] = (e2 >> 16) as u8;
-                                        op += 1;
-                                    } else {
-                                        break;
+                                        while ip < in_len && nbits <= 56 {
+                                            bits |= u64::from(input[ip]) << nbits;
+                                            nbits += 8;
+                                            ip += 1;
+                                        }
+                                        if nbits < 48 {
+                                            break;
+                                        }
                                     }
                                 }
-                            } else if (entry & TAG_MASK) == TAG_EOB {
-                                self.state = if self.bfinal { InfState::Done } else { InfState::BlockHeader };
-                                return Ok(true);
-                            } else if (entry & TAG_MASK) == TAG_LEN {
-                                let mut mlen = ((entry >> 16) & 0x1FF) as usize;
-                                let le = ((entry >> 8) & 0xFF) as u8;
-                                if le > 0 {
+                                let entry = lit_fast[(bits as usize) & lit_m];
+                                let bu = (entry & 0xFF) as u8;
+                                bits >>= bu;
+                                nbits -= bu;
+                                if entry < TAG_EOB {
+                                    output[op] = (entry >> 16) as u8;
+                                    op += 1;
+                                    for _ in 0..3 {
+                                        if op > out_fast_end || nbits < LIT_FAST_BITS as u8 {
+                                            break;
+                                        }
+                                        let e2 = lit_fast[(bits as usize) & lit_m];
+                                        if e2 < TAG_EOB {
+                                            let l2 = (e2 & 0xFF) as u8;
+                                            bits >>= l2;
+                                            nbits -= l2;
+                                            output[op] = (e2 >> 16) as u8;
+                                            op += 1;
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                } else if (entry & TAG_MASK) == TAG_EOB {
+                                    self.state = if self.bfinal { InfState::Done } else { InfState::BlockHeader };
+                                    return Ok(true);
+                                } else if (entry & TAG_MASK) == TAG_LEN {
+                                    let mut mlen = ((entry >> 16) & 0x1FF) as usize;
+                                    let le = ((entry >> 8) & 0xFF) as u8;
                                     mlen += (bits & ((1u64 << le) - 1)) as usize;
                                     bits >>= le;
                                     nbits -= le;
+                                    let dentry = dist_fast[(bits as usize) & dist_m];
+                                    bail_if!(dentry == 0 || (dentry & DIST_INV_FLAG) != 0, CE::InvalidData);
+                                    let dbu = (dentry & 0xFF) as u8;
+                                    bits >>= dbu;
+                                    nbits -= dbu;
+                                    let de = ((dentry >> 8) & 0xFF) as u8;
+                                    let db = (dentry >> 16) as usize;
+                                    let dist = db + (bits & ((1u64 << de) - 1)) as usize;
+                                    bits >>= de;
+                                    nbits -= de;
+                                    if dist <= op {
+                                        Self::copy_match_in_output(output, op, dist, mlen);
+                                        op += mlen;
+                                    } else {
+                                        bail_if!(dist > win_filled.saturating_add(op), CE::InvalidData);
+                                        self.copy_match(mlen, dist, output, &mut op);
+                                    }
+                                } else {
+                                    return Err(CE::InvalidData);
                                 }
-                                let dentry = if FIXED {
-                                    FIXED_DIST_FAST.0[(bits & 31) as usize]
+                            }
+                        } else {
+                            while op <= out_fast_end && ip <= in_fast_end {
+                                if nbits < 48 {
+                                    let _ = Self::refill_fast64(input, &mut ip, &mut bits, &mut nbits);
+                                }
+                                let entry = if FIXED {
+                                    FIXED_LIT_FAST.0[(bits & FIXED_LIT_MASK) as usize]
                                 } else if let Some(t) = dt {
-                                    t.dist.decode_fast_with_mask(bits, dist_mask)?
+                                    t.lit.decode_fast_with_mask(bits, lit_mask)?
                                 } else {
                                     return Err(CE::InvalidData);
                                 };
-                                bail_if!((dentry & DIST_INV_FLAG) != 0, CE::InvalidData);
-                                let dbu = (dentry & 0xFF) as u8;
-                                bits >>= dbu;
-                                nbits -= dbu;
-                                let de = ((dentry >> 8) & 0xFF) as u8;
-                                let db = (dentry >> 16) as usize;
-                                let dist = if de == 0 {
-                                    db
+                                let bu = (entry & 0xFF) as u8;
+                                bits >>= bu;
+                                nbits -= bu;
+                                if entry < TAG_EOB {
+                                    output[op] = (entry >> 16) as u8;
+                                    op += 1;
+                                    for _ in 0..2 {
+                                        if op > out_fast_end || nbits < LIT_FAST_BITS as u8 {
+                                            break;
+                                        }
+                                        let e2 = if FIXED {
+                                            FIXED_LIT_FAST.0[(bits & FIXED_LIT_MASK) as usize]
+                                        } else if let Some(t) = dt {
+                                            t.lit.fast[((bits & lit_mask) as usize) & (LIT_FAST_SIZE - 1)]
+                                        } else {
+                                            0
+                                        };
+                                        if e2.wrapping_sub(1) < TAG_EOB - 1 {
+                                            let l2 = (e2 & 0xFF) as u8;
+                                            bits >>= l2;
+                                            nbits -= l2;
+                                            output[op] = (e2 >> 16) as u8;
+                                            op += 1;
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                } else if (entry & TAG_MASK) == TAG_EOB {
+                                    self.state = if self.bfinal { InfState::Done } else { InfState::BlockHeader };
+                                    return Ok(true);
+                                } else if (entry & TAG_MASK) == TAG_LEN {
+                                    let mut mlen = ((entry >> 16) & 0x1FF) as usize;
+                                    let le = ((entry >> 8) & 0xFF) as u8;
+                                    if le > 0 {
+                                        mlen += (bits & ((1u64 << le) - 1)) as usize;
+                                        bits >>= le;
+                                        nbits -= le;
+                                    }
+                                    let dentry = if FIXED {
+                                        FIXED_DIST_FAST.0[(bits & 31) as usize]
+                                    } else if let Some(t) = dt {
+                                        t.dist.decode_fast_with_mask(bits, dist_mask)?
+                                    } else {
+                                        return Err(CE::InvalidData);
+                                    };
+                                    bail_if!((dentry & DIST_INV_FLAG) != 0, CE::InvalidData);
+                                    let dbu = (dentry & 0xFF) as u8;
+                                    bits >>= dbu;
+                                    nbits -= dbu;
+                                    let de = ((dentry >> 8) & 0xFF) as u8;
+                                    let db = (dentry >> 16) as usize;
+                                    let dist = if de == 0 {
+                                        db
+                                    } else {
+                                        let v = (bits & ((1u64 << de) - 1)) as usize;
+                                        bits >>= de;
+                                        nbits -= de;
+                                        db + v
+                                    };
+                                    if dist <= op {
+                                        Self::copy_match_in_output(output, op, dist, mlen);
+                                        op += mlen;
+                                    } else {
+                                        bail_if!(dist > win_filled.saturating_add(op), CE::InvalidData);
+                                        self.copy_match(mlen, dist, output, &mut op);
+                                    }
                                 } else {
-                                    let v = (bits & ((1u64 << de) - 1)) as usize;
-                                    bits >>= de;
-                                    nbits -= de;
-                                    db + v
-                                };
-                                bail_if!(dist > win_filled.saturating_add(op), CE::InvalidData);
-                                if dist <= op {
-                                    Self::copy_match_in_output(output, op, dist, mlen);
-                                    op += mlen;
-                                } else {
-                                    self.copy_match(mlen, dist, output, &mut op);
+                                    return Err(CE::InvalidData);
                                 }
-                            } else {
-                                return Err(CE::InvalidData);
                             }
                         }
                     }
@@ -2841,13 +3028,26 @@ mod inflate {
                 let hclen = ((v >> 10) & 0x0F) as u8 + 4;
                 bail_if!(hlit > 286 || hdist > 30, CE::InvalidData);
                 (self.hlit, self.hdist, self.hclen, self.cl_idx) = (hlit, hdist, hclen, 0);
-                self.ensure_dyn_tables().cl_lens = [0; 19];
                 self.state = InfState::DynCodeLens;
             }
             let dt = super::ensure_boxed(&mut self.dyn_tables, DynTables::new);
             if matches!(self.state, InfState::DynCodeLens) {
                 let hclen = usize::from(self.hclen);
                 let mut cl_idx = usize::from(self.cl_idx);
+                if cl_idx == 0 {
+                    dt.cl_lens = [0; 19];
+                    if nbits < 57 {
+                        refill_local!();
+                    }
+                    if usize::from(nbits) >= hclen * 3 {
+                        while cl_idx < hclen {
+                            dt.cl_lens[usize::from(CL_ORDER[cl_idx])] = (bits & 7) as u8;
+                            bits >>= 3;
+                            nbits -= 3;
+                            cl_idx += 1;
+                        }
+                    }
+                }
                 while cl_idx < hclen {
                     if nbits < 3 {
                         refill_local!();
@@ -2868,6 +3068,39 @@ mod inflate {
             let total = usize::from(self.hlit) + usize::from(self.hdist);
             let mut cur = usize::from(self.cl_idx);
             let cl_mask = dt.cl.fast_mask & 127;
+            let in_fast_end = in_len.saturating_sub(8);
+            if in_len >= 8 {
+                while cur < total && ip <= in_fast_end {
+                    if nbits < 15 {
+                        let _ = Self::refill_fast64(input, &mut ip, &mut bits, &mut nbits);
+                    }
+                    let entry = dt.cl.fast[((bits & cl_mask) as usize) & 127];
+                    bail_if!(entry == 0, CE::InvalidData);
+                    let (sym, bu) = (entry & 0x1FF, (entry >> 9) as u8);
+                    bits >>= bu;
+                    nbits -= bu;
+                    if sym <= 15 {
+                        dt.code_lens[cur] = sym as u8;
+                        cur += 1;
+                    } else {
+                        let (eb, base, val) = match sym {
+                            16 => {
+                                bail_if!(cur == 0, CE::InvalidData);
+                                (2u8, 3usize, dt.code_lens[cur - 1])
+                            }
+                            17 => (3, 3, 0),
+                            18 => (7, 11, 0),
+                            _ => return Err(CE::InvalidData),
+                        };
+                        let rep = base + (bits & ((1u64 << eb) - 1)) as usize;
+                        bits >>= eb;
+                        nbits -= eb;
+                        bail_if!(cur + rep > total, CE::InvalidData);
+                        dt.code_lens[cur..cur + rep].fill(val);
+                        cur += rep;
+                    }
+                }
+            }
             while cur < total {
                 if nbits < 15 {
                     refill_local!();
@@ -2985,6 +3218,35 @@ mod inflate {
                 return Err(e);
             } else if matches!(self.state, InfState::Done) {
                 return check_done(input);
+            }
+            if matches!(self.state, InfState::BlockHeader) && self.nbits == 0 && self.win_filled == 0 && is_eof && input.len() >= 8 && output.len() >= 258 && (input[0] & 7) == 5 {
+                let mut in_pos = 8usize;
+                let mut out_pos = 0usize;
+                self.bfinal = true;
+                self.use_fixed = false;
+                self.bits = u64::from_le_bytes([input[0], input[1], input[2], input[3], input[4], input[5], input[6], input[7]]) >> 3;
+                self.nbits = 61;
+                self.state = InfState::DynHeader;
+                let res = (|| -> Result<bool, CE> {
+                    if !self.process_dyn_tables(input, &mut in_pos)? {
+                        return Ok(false);
+                    }
+                    if !self.inflate_huff_loop::<false>(input, &mut in_pos, output, &mut out_pos)? {
+                        return Ok(false);
+                    }
+                    if matches!(self.state, InfState::Done) {
+                        self.rewind_unused_bytes(&mut in_pos);
+                        return Ok(true);
+                    }
+                    Ok(false)
+                })();
+                if let Ok(true) = res {
+                    return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: true });
+                }
+                if out_pos > 0 && res.is_ok() {
+                    self.push_slice_to_window(&output[..out_pos]);
+                }
+                return finish_step(res, is_eof, in_pos, input.len(), out_pos, output.len(), |e| self.state = InfState::Errored(e));
             }
             let (mut in_pos, mut out_pos) = (0usize, 0usize);
             let res: Result<bool, CE> = (|| loop {
@@ -3117,6 +3379,43 @@ mod inflate {
                 return Err(e);
             } else if matches!(self.state, ZlibState::Done) {
                 return check_done(input);
+            }
+            if matches!(self.state, ZlibState::Header) && self.buf_len == 0 && is_eof && input.len() >= 6 {
+                let (cmf, flg) = (input[0], input[1]);
+                if (cmf & 0x0F) == 8 && (cmf >> 4) <= 7 && (flg & 0x20) == 0 && (u16::from(cmf) * 256 + u16::from(flg)) % 31 == 0 {
+                    self.state = ZlibState::Body;
+                    let p = match self.deflate.process(&input[2..], output, true) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            self.state = ZlibState::Errored(e);
+                            return Err(e);
+                        }
+                    };
+                    let mut in_pos = 2 + p.consumed;
+                    let out_pos = p.produced;
+                    if out_pos > 0 {
+                        self.adler = adler32_update(self.adler, &output[..out_pos]);
+                    }
+                    if p.finished {
+                        let unused = self.deflate.drain_unused_bytes(&mut self.buf);
+                        let rem = input.len() - in_pos;
+                        if unused + rem >= 4 && !self.deflate.has_unused_bytes() {
+                            let need = 4 - unused;
+                            self.buf[unused..4].copy_from_slice(&input[in_pos..in_pos + need]);
+                            in_pos += need;
+                            if u32::from_be_bytes(self.buf) != self.adler {
+                                self.state = ZlibState::Errored(CE::ChecksumMismatch);
+                                return Err(CE::ChecksumMismatch);
+                            }
+                            self.state = ZlibState::Done;
+                            return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: true });
+                        }
+                        self.buf_len = unused as u8;
+                        self.state = ZlibState::Trailer;
+                        return finish_step(Ok(false), true, in_pos, input.len(), out_pos, output.len(), |e| self.state = ZlibState::Errored(e));
+                    }
+                    return finish_step(Ok(false), true, in_pos, input.len(), out_pos, output.len(), |e| self.state = ZlibState::Errored(e));
+                }
             }
             let (mut in_pos, mut out_pos) = (0usize, 0usize);
             let res: Result<bool, CE> = (|| loop {
@@ -3394,6 +3693,65 @@ mod inflate {
                 return Err(e);
             } else if matches!(self.state, GzipState::Done) {
                 return check_done(input);
+            }
+            if matches!(self.state, GzipState::Header)
+                && self.buf_len == 0
+                && is_eof
+                && input.len() >= 18
+                && input[0] == 0x1F
+                && input[1] == 0x8B
+                && input[2] == 8
+                && input[3] == 0
+                && input[4..10] == [0, 0, 0, 0, 0, 255]
+                && self.header_bytes.saturating_add(10) <= self.max_header_bytes
+            {
+                self.header_bytes += 10;
+                self.flg = 0;
+                self.hdr_crc = 0;
+                self.header_is_default = true;
+                self.header_ready = true;
+                self.state = GzipState::Body;
+                let p = match self.deflate.process(&input[10..], output, true) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.state = GzipState::Errored(e);
+                        return Err(e);
+                    }
+                };
+                let mut in_pos = 10 + p.consumed;
+                let out_pos = p.produced;
+                if out_pos > 0 {
+                    self.crc = crc32_update(self.crc, &output[..out_pos]);
+                    self.isize_mod = self.isize_mod.wrapping_add(out_pos as u32);
+                }
+                if p.finished {
+                    let unused = self.deflate.drain_unused_bytes(&mut self.buf[..8]);
+                    let rem = input.len() - in_pos;
+                    if unused + rem == 8 {
+                        let need = 8 - unused;
+                        self.buf[unused..8].copy_from_slice(&input[in_pos..in_pos + need]);
+                        in_pos += need;
+                        if u32::from_le_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]) != self.crc {
+                            self.state = GzipState::Errored(CE::ChecksumMismatch);
+                            return Err(CE::ChecksumMismatch);
+                        }
+                        if u32::from_le_bytes([self.buf[4], self.buf[5], self.buf[6], self.buf[7]]) != self.isize_mod {
+                            self.state = GzipState::Errored(CE::LengthMismatch);
+                            return Err(CE::LengthMismatch);
+                        }
+                        self.state = GzipState::Done;
+                        return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: true });
+                    }
+                    self.buf_len = unused as u8;
+                    self.state = GzipState::Trailer;
+                    if in_pos < input.len() {
+                        // Fall through to handle multi-member or remaining trailer bytes.
+                        let rest = self.process(&input[in_pos..], &mut output[out_pos..], true)?;
+                        return Ok(CodecProgress { consumed: in_pos + rest.consumed, produced: out_pos + rest.produced, finished: rest.finished });
+                    }
+                    return finish_step(Ok(false), true, in_pos, input.len(), out_pos, output.len(), |e| self.state = GzipState::Errored(e));
+                }
+                return finish_step(Ok(false), true, in_pos, input.len(), out_pos, output.len(), |e| self.state = GzipState::Errored(e));
             }
             let (mut in_pos, mut out_pos) = (0usize, 0usize);
             let res: Result<bool, CE> = (|| loop {
