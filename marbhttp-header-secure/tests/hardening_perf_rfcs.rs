@@ -1,3 +1,7 @@
+#[path = "common/no_claim.rs"]
+mod no_claim;
+use no_claim::NoClaimSink;
+
 use marbhttp_header_secure::{
     auth::{encode_basic, encode_bearer, encode_challenge_token68, AuthScheme},
     baggage::{encode_baggage, encode_baggage_member_with_properties, is_valid_baggage_value, BaggageMember, BaggageProperty},
@@ -796,26 +800,7 @@ fn server_timing_quoted_desc_round_trip_no_double_escape() {
 
 #[test]
 fn single_pass_validation_and_fallback_sink_paths() {
-    use marbhttp_header_secure::{baggage::BaggageError, link::LinkError, ByteSink, SinkOverflow};
-
-    struct NoClaimSink<'a> {
-        inner: SliceSink<'a>,
-    }
-
-    impl ByteSink for NoClaimSink<'_> {
-        fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> {
-            self.inner.try_push(byte)
-        }
-        fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> {
-            self.inner.try_extend_from_slice(bytes)
-        }
-        fn len(&self) -> usize {
-            self.inner.len()
-        }
-        fn truncate(&mut self, len: usize) {
-            self.inner.truncate(len)
-        }
-    }
+    use marbhttp_header_secure::{baggage::BaggageError, link::LinkError};
 
     // parse_duration_micros single-pass edge cases
     assert_eq!(parse_duration_micros(b""), None);
@@ -831,53 +816,202 @@ fn single_pass_validation_and_fallback_sink_paths() {
     assert_eq!(parse_duration_micros(b"18446744073709551.616"), None);
 
     // BaggageMember::encode & encode_baggage via fallback sink and with properties
-    let mut buf = [0u8; 128];
-    let mut sink = NoClaimSink { inner: SliceSink::new(&mut buf) };
+    let mut sink = NoClaimSink { buf: Vec::new(), cap: 128 };
     let parsed_with_props = BaggageMember::parse(b"k1=v1; p1 = a ; flag ; p2=b").unwrap();
     parsed_with_props.encode(&mut sink).unwrap();
-    assert_eq!(sink.inner.as_slice(), b"k1=v1;p1=a;flag;p2=b");
+    assert_eq!(sink.buf.as_slice(), b"k1=v1;p1=a;flag;p2=b");
 
-    sink.inner.clear();
+    sink.buf.clear();
     let plain = BaggageMember::new(b"k2", b"v2");
     plain.encode(&mut sink).unwrap();
-    assert_eq!(sink.inner.as_slice(), b"k2=v2");
+    assert_eq!(sink.buf.as_slice(), b"k2=v2");
 
-    sink.inner.clear();
+    sink.buf.clear();
     assert_eq!(BaggageMember::new(b"bad key", b"v").encode(&mut sink), Err(BaggageError::InvalidKey));
     assert_eq!(BaggageMember::new(b"k", b"bad,val").encode(&mut sink), Err(BaggageError::InvalidValue));
-    assert!(sink.inner.as_slice().is_empty());
+    assert!(sink.buf.is_empty());
 
     encode_baggage(&[parsed_with_props, plain], &mut sink).unwrap();
-    assert_eq!(sink.inner.as_slice(), b"k1=v1;p1=a;flag;p2=b, k2=v2");
+    assert_eq!(sink.buf.as_slice(), b"k1=v1;p1=a;flag;p2=b, k2=v2");
 
-    sink.inner.clear();
+    sink.buf.clear();
     assert_eq!(encode_baggage(&[parsed_with_props, BaggageMember::new(b"", b"v")], &mut sink), Err(BaggageError::InvalidKey));
-    assert!(sink.inner.as_slice().is_empty());
+    assert!(sink.buf.is_empty());
 
     // ServerTimingMetric::encode via fallback sink
-    sink.inner.clear();
+    sink.buf.clear();
     ServerTimingMetric::new(b"db").with_dur(b"12.5").encode(&mut sink).unwrap();
-    assert_eq!(sink.inner.as_slice(), b"db;dur=12.5");
-    sink.inner.clear();
+    assert_eq!(sink.buf.as_slice(), b"db;dur=12.5");
+    sink.buf.clear();
     assert_eq!(ServerTimingMetric::new(b"db").with_dur(b"12.5x").encode(&mut sink), Err(ServerTimingError::InvalidDuration));
-    assert!(sink.inner.as_slice().is_empty());
+    assert!(sink.buf.is_empty());
 
     // LinkValue::encode & encode_link_value via fallback sink
-    sink.inner.clear();
+    sink.buf.clear();
     LinkValue::new(b"/next").encode(&mut sink).unwrap();
-    assert_eq!(sink.inner.as_slice(), b"</next>");
-    sink.inner.clear();
+    assert_eq!(sink.buf.as_slice(), b"</next>");
+    sink.buf.clear();
     encode_link_value(b"/style.css", &[], &mut sink).unwrap();
-    assert_eq!(sink.inner.as_slice(), b"</style.css>");
-    sink.inner.clear();
+    assert_eq!(sink.buf.as_slice(), b"</style.css>");
+    sink.buf.clear();
     assert_eq!(LinkValue::new(b"/bad>target").encode(&mut sink), Err(LinkError::InvalidTarget));
     assert_eq!(encode_link_value(b"/bad<target", &[], &mut sink), Err(LinkError::InvalidTarget));
-    assert!(sink.inner.as_slice().is_empty());
+    assert!(sink.buf.is_empty());
 
     // http_sig key & component validation
-    sink.inner.clear();
+    sink.buf.clear();
     assert_eq!(encode_signature_input(b"BadLabel", &[ComponentId::field(b"host")], &SignatureParams::new(), &mut sink), Err(HttpSigError::InvalidLabel));
     assert_eq!(encode_signature_input(b"sig1", &[ComponentId::field(b"Bad-Host")], &SignatureParams::new(), &mut sink), Err(HttpSigError::InvalidComponent));
     assert_eq!(encode_signature(b"BadLabel", b"\x01", &mut sink), Err(HttpSigError::InvalidLabel));
-    assert!(sink.inner.as_slice().is_empty());
+    assert!(sink.buf.is_empty());
+}
+
+#[test]
+fn rfc9421_large_multi_label_and_mutation_regression() {
+    // 1) 8-component Signature-Input parse + lookup + encode_signature_base_with
+    let sig8 = br#"sig1=("@method" "@target-uri" "@authority" "host" "date" "content-type" "content-digest" "x-req-id");created=1700000000;keyid="k8";alg="ed25519""#;
+    let parsed8 = SignatureInput::parse(sig8).unwrap();
+    let entry8 = parsed8.get(b"sig1").unwrap();
+    assert_eq!(entry8.components().count(), 8);
+    let mut base8_buf = [0u8; 1024];
+    let mut base8 = SliceSink::new(&mut base8_buf);
+    entry8
+        .encode_signature_base_with(
+            |comp, sink| {
+                sink.try_extend_from_slice(comp.name)?;
+                Ok(())
+            },
+            &mut base8,
+        )
+        .unwrap();
+    assert!(base8.as_slice().starts_with(b"\"@method\": @method\n"));
+    assert!(base8
+        .as_slice()
+        .ends_with(b"\"@signature-params\": (\"@method\" \"@target-uri\" \"@authority\" \"host\" \"date\" \"content-type\" \"content-digest\" \"x-req-id\");created=1700000000;keyid=\"k8\";alg=\"ed25519\""));
+
+    // 2) 8-label / 60-component Signature-Input parse + get + base encode
+    let mut multi = Vec::new();
+    for lbl in 0..8usize {
+        if lbl > 0 {
+            multi.extend_from_slice(b", ");
+        }
+        multi.extend_from_slice(format!("s{lbl}=(").as_bytes());
+        for c in 0..60usize {
+            if c > 0 {
+                multi.push(b' ');
+            }
+            multi.extend_from_slice(format!("\"x-h-{c}\"").as_bytes());
+        }
+        multi.extend_from_slice(format!(");created={};keyid=\"k{lbl}\"", 1_700_000_000 + lbl).as_bytes());
+    }
+    let parsed_multi = SignatureInput::parse(&multi).unwrap();
+    let e7 = parsed_multi.get(b"s7").unwrap();
+    assert_eq!(e7.components().count(), 60);
+    assert_eq!(e7.params.keyid, Some(b"k7".as_slice()));
+    let mut base60_buf = [0u8; 4096];
+    let mut base60 = SliceSink::new(&mut base60_buf);
+    e7.encode_signature_base_with(
+        |comp, sink| {
+            sink.try_extend_from_slice(comp.name)?;
+            Ok(())
+        },
+        &mut base60,
+    )
+    .unwrap();
+    assert!(base60.as_slice().starts_with(b"\"x-h-0\": x-h-0\n"));
+
+    // 3) >8-component duplicate detection in both parse and encode
+    let mut dup_wire = b"s1=(".to_vec();
+    for c in 0..12usize {
+        if c > 0 {
+            dup_wire.push(b' ');
+        }
+        dup_wire.extend_from_slice(format!("\"x-c-{c}\"").as_bytes());
+    }
+    dup_wire.extend_from_slice(b" \"x-c-0\");created=1");
+    assert_eq!(SignatureInput::parse(&dup_wire), Err(HttpSigError::DuplicateComponent));
+
+    let names: Vec<String> = (0..12).map(|i| format!("x-c-{i}")).collect();
+    let mut comps: Vec<ComponentId<'_>> = names.iter().map(|s| ComponentId::field(s.as_bytes())).collect();
+    comps.push(ComponentId::field(names[10].as_bytes()));
+    let mut dup_out_buf = [0u8; 512];
+    assert_eq!(encode_signature_input(b"s1", &comps, &SignatureParams::new(), &mut SliceSink::new(&mut dup_out_buf)), Err(HttpSigError::DuplicateComponent));
+
+    // 4) Direct field mutation invalidates raw pass-through
+    let mut mutated_entry = entry8;
+    mutated_entry.params.created = Some(1_800_000_000);
+    let mut mutated_buf = [0u8; 1024];
+    let mut mutated_base = SliceSink::new(&mut mutated_buf);
+    mutated_entry
+        .encode_signature_base_with(
+            |comp, sink| {
+                sink.try_extend_from_slice(comp.name)?;
+                Ok(())
+            },
+            &mut mutated_base,
+        )
+        .unwrap();
+    assert!(mutated_base.as_slice().windows(18).any(|w| w == b"created=1800000000"));
+    assert!(!mutated_base.as_slice().windows(18).any(|w| w == b"created=1700000000"));
+
+    let mut comp = entry8.components().nth(3).unwrap().unwrap();
+    comp.bs = true;
+    let mut comp_buf = [0u8; 128];
+    let mut comp_out = SliceSink::new(&mut comp_buf);
+    encode_signature_input(b"sig1", &[comp], &SignatureParams::new(), &mut comp_out).unwrap();
+    assert_eq!(comp_out.as_slice(), b"sig1=(\"host\";bs)");
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn header_map_lazy_known_table_and_fused_extend_regression() {
+    use marbhttp_header_secure::{encode_http1_request_head_map, Header, HeaderMap, KnownHeader, Span};
+
+    // Small HeaderMap (<= 16 entries, lazy known-header index)
+    let mut small = HeaderMap::new();
+    small.insert(KnownHeader::Host, b"example.com").unwrap();
+    small.append(KnownHeader::SetCookie, b"a=1").unwrap();
+    small.append(KnownHeader::SetCookie, b"b=2").unwrap();
+    small.insert(KnownHeader::ContentType, b"application/json").unwrap();
+    assert_eq!(small.get(KnownHeader::Host), Some(b"example.com".as_slice()));
+    assert_eq!(small.get_all(KnownHeader::SetCookie).collect::<Vec<_>>(), vec![b"a=1".as_slice(), b"b=2".as_slice()]);
+    assert_eq!(small.take_first(KnownHeader::SetCookie), Some(b"a=1".to_vec()));
+    assert_eq!(small.get_all(KnownHeader::SetCookie).collect::<Vec<_>>(), vec![b"b=2".as_slice()]);
+
+    // Materialize a second map (> 16 entries), then shrink back to match `small` and test PartialEq
+    let mut materialized = HeaderMap::new();
+    materialized.insert(KnownHeader::Host, b"example.com").unwrap();
+    materialized.append(KnownHeader::SetCookie, b"b=2").unwrap();
+    materialized.insert(KnownHeader::ContentType, b"application/json").unwrap();
+    for i in 0..20usize {
+        materialized.append(KnownHeader::Vary, format!("x-v-{i}").as_bytes()).unwrap();
+    }
+    assert_eq!(materialized.get_all(KnownHeader::Vary).count(), 20);
+    materialized.remove(KnownHeader::Vary);
+    assert_eq!(small, materialized);
+    assert_eq!(materialized, small);
+
+    // Fused extend_from_headers: contiguous packed buffer vs non-contiguous buffer with uppercase + underscore
+    let packed = b"hostexample.comX-Custom_Oneval1x-lowerval2";
+    let packed_hdrs = [
+        Header { name: Span { off: 0, len: 4 }, value: Span { off: 4, len: 11 } },
+        Header { name: Span { off: 15, len: 12 }, value: Span { off: 27, len: 4 } },
+        Header { name: Span { off: 31, len: 7 }, value: Span { off: 38, len: 4 } },
+    ];
+    let m_packed = HeaderMap::from_headers(packed, &packed_hdrs).unwrap();
+    assert_eq!(m_packed.get(KnownHeader::Host), Some(b"example.com".as_slice()));
+    assert_eq!(m_packed.get(b"x-custom_one"), Some(b"val1".as_slice()));
+    assert_eq!(m_packed.get(b"x-lower"), Some(b"val2".as_slice()));
+    let mut strict_cfg = SecureConfig::default();
+    strict_cfg.strict_no_underscores = true;
+    assert!(encode_http1_request_head_map(b"GET", b"/", &m_packed, &strict_cfg, &mut Vec::new()).is_err());
+
+    let non_contig = b"host: example.com\r\nX-Custom_One: val1\r\nx-lower: val2\r\n";
+    let non_contig_hdrs = [
+        Header { name: Span { off: 0, len: 4 }, value: Span { off: 6, len: 11 } },
+        Header { name: Span { off: 19, len: 12 }, value: Span { off: 33, len: 4 } },
+        Header { name: Span { off: 39, len: 7 }, value: Span { off: 48, len: 4 } },
+    ];
+    let m_non_contig = HeaderMap::from_headers(non_contig, &non_contig_hdrs).unwrap();
+    assert_eq!(m_packed, m_non_contig);
 }

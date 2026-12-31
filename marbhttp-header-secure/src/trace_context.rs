@@ -232,18 +232,16 @@ impl<'a> Tracestate<'a> {
     fn append_header_inner(&mut self, input: &'a [u8]) -> Result<(), TraceContextError> {
         const SEEN_EMPTY: u8 = 0xFF;
         #[inline(always)]
-        fn hash_key(k: &[u8]) -> usize {
-            let mut h = 0xcbf2_9ce4_8422_2325u64;
-            for &b in k {
-                h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
-            }
-            ((h ^ (h >> 32)) as usize) & 63
+        fn hash_key(k: &[u8], seed: u64) -> usize {
+            (crate::hash_bytes_wy::<false>(k, seed) as usize) & 63
         }
+        let mut seed = 0u64;
         let mut seen_tab: Option<[u8; 64]> = None;
         if self.len >= 4 {
+            seed = crate::_swar::next_intmap_seed();
             let mut tab = [SEEN_EMPTY; 64];
             for (idx, &(k, _)) in self.as_slice().iter().enumerate() {
-                let mut slot = hash_key(k);
+                let mut slot = hash_key(k, seed);
                 while tab[slot] != SEEN_EMPTY {
                     slot = (slot + 1) & 63;
                 }
@@ -325,7 +323,7 @@ impl<'a> Tracestate<'a> {
             let val = &input[val_start..val_end];
             let n = self.len as usize;
             if let Some(seen) = seen_tab.as_mut() {
-                let mut slot = hash_key(key);
+                let mut slot = hash_key(key, seed);
                 while seen[slot] != SEEN_EMPTY {
                     ensure!(self.entries[seen[slot] as usize].0 != key, TraceContextError::DuplicateKey);
                     slot = (slot + 1) & 63;
@@ -338,15 +336,16 @@ impl<'a> Tracestate<'a> {
                 }
                 ensure!(n < MAX_TRACESTATE_MEMBERS, TraceContextError::TooManyMembers);
                 if n + 1 >= 4 {
+                    seed = crate::_swar::next_intmap_seed();
                     let mut tab = [SEEN_EMPTY; 64];
                     for (idx, &(k, _)) in self.entries[..n].iter().enumerate() {
-                        let mut slot = hash_key(k);
+                        let mut slot = hash_key(k, seed);
                         while tab[slot] != SEEN_EMPTY {
                             slot = (slot + 1) & 63;
                         }
                         tab[slot] = idx as u8;
                     }
-                    let mut slot = hash_key(key);
+                    let mut slot = hash_key(key, seed);
                     while tab[slot] != SEEN_EMPTY {
                         slot = (slot + 1) & 63;
                     }

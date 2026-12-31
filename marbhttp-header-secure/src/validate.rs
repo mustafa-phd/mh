@@ -453,7 +453,7 @@ impl FramingState {
         }
         Some(rem)
     }
-    #[inline(always)]
+    #[inline]
     fn scan_fused_sec_hdr<const IS_RESP: bool>(pre: &[u8], hdr: Header, idx: usize, (ver, code, max_cl, allow_te): (u8, u16, u64, bool), mut scan: FusedScan) -> Option<FusedScan> {
         let (no, nl) = (hdr.name.off as usize, hdr.name.len as usize);
         match nl {

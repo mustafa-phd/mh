@@ -101,6 +101,7 @@ pub struct IndexedHeaderValuesIter<'a> {
 const fn phf_slot(len: usize, b0: u8, bm2: u8, bm1: u8) -> usize {
     (((len as u32) | (((b0 | 0x20) as u32) << 8) | (((bm2 | 0x20) as u32) << 16) | (((bm1 | 0x20) as u32) << 24)).wrapping_mul(PHF_MUL) >> 24) as usize
 }
+#[repr(align(64))]
 struct KnownTable {
     phf: [PhfSlot; 256],
     buf: [u8; KNOWN_PACKED_LEN],

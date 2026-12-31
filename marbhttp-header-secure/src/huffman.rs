@@ -92,13 +92,13 @@ macro_rules! encode_bits_bf64_exact {
     }};
 }
 impl_error_display!(HuffmanError { InvalidCode => "invalid Huffman code or padding", OutputTooLarge => "Huffman decoded output exceeded maximum length" });
-static HUFFMAN_ENC: [u64; 256] = {
+static HUFFMAN_ENC: crate::Aligned64<[u64; 256]> = crate::Aligned64({
     let (mut t, mut i) = ([0u64; 256], 0);
     while i < 256 {
         (t[i], i) = (((HUFFMAN_CODES[i] as u64) << 8) | (HUFFMAN_LENS[i] as u64), i + 1);
     }
     t
-};
+});
 const FAST_BITS: u32 = 12;
 const FAST_SINGLE_MAX_BITS: u32 = 11;
 const FAST_SIZE: usize = 1 << FAST_BITS;
@@ -125,6 +125,7 @@ const SLOW_SYMS_COUNT: usize = {
     }
     c
 };
+#[repr(align(64))]
 struct HuffmanTables {
     fast: [u32; FAST_SIZE],
     first_code: [u32; SLOW_LENS],

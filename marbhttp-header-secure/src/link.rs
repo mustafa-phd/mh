@@ -139,16 +139,8 @@ fn is_valid_target(t: &[u8]) -> bool {
     true
 }
 #[inline(always)]
-fn scan_link_token_end_trusted(b: &[u8], mut i: usize) -> usize {
-    let len = b.len();
-    while i < len && !matches!(b[i], b'=' | b';' | b',' | b' ' | b'\t') {
-        i += 1;
-    }
-    i
-}
-#[inline(always)]
 fn scan_link_param<const VALIDATE: bool>(b: &[u8], start: usize) -> Result<(LinkParam<'_>, usize), LinkError> {
-    let ne = if VALIDATE { scan_tchar_end(b, start) } else { scan_link_token_end_trusted(b, start) };
+    let ne = if VALIDATE { scan_tchar_end(b, start) } else { crate::scan_param_token_end_trusted(b, start) };
     ensure!(ne > start, LinkError::InvalidParameter);
     let name = &b[start..ne];
     let mut i = skip_ows(b, ne);
@@ -169,7 +161,7 @@ fn scan_link_param<const VALIDATE: bool>(b: &[u8], start: usize) -> Result<(Link
             Ok((LinkParam { name, value: &b[i + 1..end], quoted: true }, skip_ows(b, end + 1)))
         }
     } else {
-        let ve = if VALIDATE { scan_tchar_end(b, i) } else { scan_link_token_end_trusted(b, i) };
+        let ve = if VALIDATE { scan_tchar_end(b, i) } else { crate::scan_param_token_end_trusted(b, i) };
         ensure!(ve > i, LinkError::InvalidParameter);
         let value = &b[i..ve];
         i = skip_ows(b, ve);
