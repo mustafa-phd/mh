@@ -655,3 +655,32 @@ fn sse_body_and_body_sse_compose_with_codec_body_and_digest_body() {
     assert_eq!((events[1].event.as_slice(), events[1].data.as_slice(), events[1].last_event_id.as_slice(), events[1].retry), (b"message".as_slice(), b"second".as_slice(), b"42".as_slice(), None));
     assert_eq!((body_sse.last_event_id(), body_sse.retry()), (b"42".as_slice(), Some(1500)));
 }
+
+#[cfg(feature = "alloc")]
+#[test]
+fn body_sse_refill_drains_current_spillover_before_eof_and_next_chunk() {
+    extern crate alloc;
+    use alloc::vec::Vec;
+    use marbhttp_body::{BodyFrame, BodySse, IterBody};
+
+    // max_line_bytes = 16 -> BodySse::refill cap = 20 bytes.
+    let cfg = SseConfig::new().with_max_line_bytes(16);
+
+    // (a) Oversized spillover chunk followed by EOF:
+    // Chunk 1 seeds a partial line into `self.buf` (9 bytes), then Chunk 2 (> room = 11 bytes)
+    // fills `self.buf` to `cap` (leaving a partial line `"data: "` in `self.buf` after dispatching
+    // event 1) and stashes trailing events in `self.current` across multiple refills before EOF.
+    let chunks_eof = [Ok::<_, ()>(BodyFrame::<&[u8], ()>::Data(b"data: abc")), Ok(BodyFrame::Data(b"def\n\ndata: second\n\ndata: third\n\ndata: fourth\n\n"))];
+    let events_eof: Vec<_> = BodySse::with_config(IterBody::new(chunks_eof.into_iter()), cfg).collect::<Result<Vec<_>, _>>().unwrap();
+    let payloads_eof: Vec<&[u8]> = events_eof.iter().map(|e| e.data.as_slice()).collect();
+    assert_eq!(payloads_eof, [b"abcdef".as_slice(), b"second", b"third", b"fourth"]);
+
+    // (b) Multiple chunks where a spillover chunk into `self.current` is followed by another chunk:
+    // Chunk 2 spills `"second\n\ndata: third\n\ndata: fi"` into `self.current` while `"data: "` stays
+    // in `self.buf`. Chunk 3 completes `"fifth"` and adds `"sixth"`. Spillover bytes must be drained
+    // in exact stream order before Chunk 3 is polled (never spliced out of order or overwritten).
+    let chunks_multi = [Ok::<_, ()>(BodyFrame::<&[u8], ()>::Data(b"data: abc")), Ok(BodyFrame::Data(b"def\n\ndata: second\n\ndata: third\n\ndata: fi")), Ok(BodyFrame::Data(b"fth\n\ndata: sixth\n\ndata: seventh\n\n"))];
+    let events_multi: Vec<_> = BodySse::with_config(IterBody::new(chunks_multi.into_iter()), cfg).collect::<Result<Vec<_>, _>>().unwrap();
+    let payloads_multi: Vec<&[u8]> = events_multi.iter().map(|e| e.data.as_slice()).collect();
+    assert_eq!(payloads_multi, [b"abcdef".as_slice(), b"second", b"third", b"fifth", b"sixth", b"seventh"]);
+}
