@@ -753,42 +753,86 @@ pub mod range {
         rest: &'a [u8],
         done: bool,
     }
+    #[inline(always)]
+    fn scan_u64_fast(b: &[u8], i: &mut usize) -> Option<u64> {
+        let len = b.len();
+        let start = *i;
+        let rem = len - start;
+        if rem == 0 {
+            return None;
+        }
+        if rem >= 8 {
+            let w = crate::simd::read_le_u64(b, start);
+            let d = w.wrapping_sub(0x3030_3030_3030_3030);
+            let bad = (d | d.wrapping_add(0x0606_0606_0606_0606)) & 0xF0F0_F0F0_F0F0_F0F0;
+            if bad != 0 {
+                let n = (bad.trailing_zeros() >> 3) as usize;
+                if n == 0 {
+                    return None;
+                }
+                *i = start + n;
+                return Some(if n <= 4 { swar_dec4_le((d as u32) << ((4 - n) << 3)) } else { swar_dec8_le(d << ((8 - n) << 3)) });
+            }
+            let mut v = swar_dec8_le(d);
+            let mut p = start + 8;
+            let lim = len.min(start + 18);
+            if p + 8 <= lim {
+                let w2 = crate::simd::read_le_u64(b, p);
+                let d2 = w2.wrapping_sub(0x3030_3030_3030_3030);
+                let bad2 = (d2 | d2.wrapping_add(0x0606_0606_0606_0606)) & 0xF0F0_F0F0_F0F0_F0F0;
+                if bad2 == 0 {
+                    v = v * 100_000_000 + swar_dec8_le(d2);
+                    p += 8;
+                }
+            }
+            while p < lim {
+                let dg = b[p].wrapping_sub(b'0');
+                if dg > 9 {
+                    break;
+                }
+                v = v * 10 + dg as u64;
+                p += 1;
+            }
+            if p == lim && p < len && b[p].is_ascii_digit() {
+                return None;
+            }
+            *i = p;
+            return Some(v);
+        }
+        let d0 = b[start].wrapping_sub(b'0');
+        if d0 > 9 {
+            return None;
+        }
+        let (mut v, mut p) = (d0 as u64, start + 1);
+        while p < len {
+            let dg = b[p].wrapping_sub(b'0');
+            if dg > 9 {
+                break;
+            }
+            v = v * 10 + dg as u64;
+            p += 1;
+        }
+        *i = p;
+        Some(v)
+    }
     #[inline]
     fn parse_one_spec_fast(b: &[u8], mut i: usize) -> Option<(ByteRangeSpec, usize)> {
         let len = b.len();
         if i >= len {
             return None;
         }
-        macro_rules! scan_u {
-            ($v:ident) => {{
-                let (s, lim) = (i, len.min(i + 18));
-                while i < lim {
-                    let d = b[i].wrapping_sub(b'0');
-                    if d > 9 {
-                        break;
-                    }
-                    $v = $v * 10 + d as u64;
-                    i += 1;
-                }
-                if i == lim && i < len && b[i].is_ascii_digit() {
-                    return None;
-                }
-                i > s
-            }};
-        }
-        let (mut a, mut z) = (0u64, 0u64);
         let spec = if b[i] == b'-' {
             i += 1;
-            if !scan_u!(z) {
-                return None;
-            }
+            let z = scan_u64_fast(b, &mut i)?;
             ByteRangeSpec::Suffix(z)
         } else {
-            if !scan_u!(a) || i >= len || b[i] != b'-' {
+            let a = scan_u64_fast(b, &mut i)?;
+            if i >= len || b[i] != b'-' {
                 return None;
             }
             i += 1;
-            if scan_u!(z) {
+            if i < len && b[i].is_ascii_digit() {
+                let z = scan_u64_fast(b, &mut i)?;
                 if a > z {
                     return None;
                 }
@@ -802,13 +846,22 @@ pub mod range {
     #[inline(always)]
     fn parse_one_fast(b: &[u8]) -> Option<(ByteRangeSpec, Option<usize>)> {
         let (spec, mut i) = parse_one_spec_fast(b, 0)?;
+        if i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
+            i = skip_ows(b, i + 1);
+        }
         if i == b.len() {
             return Some((spec, None));
         }
         if b[i] != b',' {
             return None;
         }
-        i = skip_ows(b, i + 1);
+        i += 1;
+        if i < b.len() && b[i] == b' ' {
+            i += 1;
+        }
+        if i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
+            i = skip_ows(b, i + 1);
+        }
         Some((spec, Some(i)))
     }
     impl Iterator for ByteRangeIter<'_> {
@@ -842,6 +895,12 @@ pub mod range {
     #[doc = "Parses a `Range` header value (`bytes=...`) into a zero-allocation iterator of specs."]
     #[inline(always)]
     pub fn parse_range_header(input: &[u8]) -> Result<ByteRangeIter<'_>, RangeError> {
+        if input.len() >= 8 && ((crate::simd::read_le_u64(input, 0) & 0x0000_FFFF_FFFF_FFFF) | 0x0000_0020_2020_2020) == u64::from_le_bytes(*b"bytes=\0\0") {
+            let start = if input[6] == b' ' || input[6] == b'\t' { skip_ows(input, 7) } else { 6 };
+            if start < input.len() {
+                return Ok(ByteRangeIter { rest: &input[start..], done: false });
+            }
+        }
         Ok(ByteRangeIter { rest: &input[parse_prefix(input)?..], done: false })
     }
     #[cold]
@@ -862,6 +921,9 @@ pub mod range {
     #[inline]
     fn parse_byte_ranges_short(b: &[u8], out: &mut [ByteRangeSpec]) -> Option<usize> {
         let (len, mut i, mut cnt) = (b.len(), 6usize, 0usize);
+        if i < len && (b[i] == b' ' || b[i] == b'\t') {
+            i = skip_ows(b, i + 1);
+        }
         if i >= len || out.is_empty() {
             return None;
         }
@@ -873,6 +935,9 @@ pub mod range {
             out[cnt] = spec;
             cnt += 1;
             i = next_i;
+            if i < len && (b[i] == b' ' || b[i] == b'\t') {
+                i = skip_ows(b, i + 1);
+            }
             if i == len {
                 return Some(cnt);
             }
@@ -883,6 +948,9 @@ pub mod range {
             if i < len && b[i] == b' ' {
                 i += 1;
             }
+            if i < len && (b[i] == b' ' || b[i] == b'\t') {
+                i = skip_ows(b, i + 1);
+            }
         }
     }
     #[doc = "Parses a `Range` header value into `out`, returning the number of specs written."]
@@ -890,7 +958,7 @@ pub mod range {
     pub fn parse_byte_ranges_into(input: &[u8], out: &mut [ByteRangeSpec]) -> Result<usize, RangeError> {
         if input.len() >= 8 && ((crate::simd::read_le_u64(input, 0) & 0x0000_FFFF_FFFF_FFFF) | 0x0000_0020_2020_2020) == u64::from_le_bytes(*b"bytes=\0\0") {
             #[cfg(target_arch = "x86_64")]
-            if input.len() >= 20 {
+            if input.len() >= 16 {
                 return match crate::simd::parse_byte_ranges_fast_x86(input, out) {
                     Ok(n) => Ok(n),
                     Err((at, cnt)) => parse_byte_ranges_slow(input, at, cnt, out),
