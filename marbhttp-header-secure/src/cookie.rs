@@ -20,6 +20,9 @@ use crate::{
 #[cfg(feature = "alloc")]
 use alloc::{boxed::Box, vec, vec::Vec};
 
+/// Maximum cookie lifetime in seconds enforced by RFC 6265bis (400 days = 34,560,000 seconds).
+pub const MAX_COOKIE_LIFETIME_SECS: i64 = 400 * 86_400;
+
 doc_enum! { /// Error returned when parsing, validating, or encoding a `Cookie` or `Set-Cookie` header fails RFC 6265 / RFC 6265bis checks.
 #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum CookieError {
     EmptyName => "Cookie name was empty."; InvalidName => "Cookie name contained a byte outside RFC 9110 `tchar` (including CTLs, whitespace, `=`, `;`).";
@@ -383,12 +386,15 @@ impl<'a> SetCookie<'a> {
         /// Sets the `Partitioned` (CHIPS) attribute.
         with_partitioned(partitioned: bool) => partitioned,
     }
-    #[doc = "Validates RFC 6265bis and CHIPS security invariants (`__Secure-`, `__Host-`, `SameSite=None`, and `Partitioned`)."]
+    #[doc = "Validates RFC 6265bis and CHIPS security invariants (`__Secure-`, `__Host-`, `__Http-`, `__Host-Http-`, `SameSite=None`, and `Partitioned`)."]
     #[inline]
     pub fn validate_security(&self) -> Result<(), CookieError> {
         if self.name.len() >= 7 && self.name[0] == b'_' && self.name[1] == b'_' {
             if self.name[6] == b'-' && eq_ascii_4(self.name, 2, b"host") {
-                ensure!(self.secure && self.domain.is_none() && self.path == Some(b"/".as_slice()), CookieError::InsecurePrefix);
+                let is_host_http = self.name.len() >= 12 && self.name[11] == b'-' && eq_ascii_4(self.name, 7, b"http");
+                ensure!(self.secure && self.domain.is_none() && self.path == Some(b"/".as_slice()) && (!is_host_http || self.http_only), CookieError::InsecurePrefix);
+            } else if self.name[6] == b'-' && eq_ascii_4(self.name, 2, b"http") {
+                ensure!(self.secure && self.http_only, CookieError::InsecurePrefix);
             } else if self.name.len() >= 9 && self.name[8] == b'-' && eq_ascii_4(self.name, 2, b"secu") && eq_ascii_4(self.name, 4, b"cure") {
                 ensure!(self.secure, CookieError::InsecurePrefix);
             }
@@ -1160,7 +1166,10 @@ fn is_valid_host_bytes(host: &[u8]) -> bool {
 #[cfg(feature = "alloc")]
 #[inline]
 fn has_secure_or_host_prefix(name: &[u8]) -> bool {
-    name.len() >= 7 && name[0] == b'_' && name[1] == b'_' && ((name[6] == b'-' && eq_ascii_4(name, 2, b"host")) || (name.len() >= 9 && name[8] == b'-' && eq_ascii_4(name, 2, b"secu") && eq_ascii_4(name, 4, b"cure")))
+    name.len() >= 7
+        && name[0] == b'_'
+        && name[1] == b'_'
+        && ((name[6] == b'-' && (eq_ascii_4(name, 2, b"host") || eq_ascii_4(name, 2, b"http"))) || (name.len() >= 9 && name[8] == b'-' && eq_ascii_4(name, 2, b"secu") && eq_ascii_4(name, 4, b"cure")))
 }
 
 #[cfg(feature = "alloc")]
@@ -2619,6 +2628,7 @@ impl CookieJar {
             }
         }
 
+        let max_exp = now_secs.saturating_add(MAX_COOKIE_LIFETIME_SECS);
         let (persistent, has_expires, expires_at) = if let Some(max_age) = set_cookie.max_age {
             if max_age <= 0 {
                 if let Some(pid) = existing_pid {
@@ -2626,7 +2636,7 @@ impl CookieJar {
                 }
                 return Ok(false);
             }
-            (true, true, now_secs.saturating_add(max_age))
+            (true, true, now_secs.saturating_add(max_age.min(MAX_COOKIE_LIFETIME_SECS)))
         } else if let Some(raw_exp) = set_cookie.expires {
             match HttpDate::parse(raw_exp) {
                 Ok(dt) => {
@@ -2637,7 +2647,7 @@ impl CookieJar {
                         }
                         return Ok(false);
                     }
-                    (true, true, exp)
+                    (true, true, exp.min(max_exp))
                 }
                 Err(_) => (false, false, 0),
             }

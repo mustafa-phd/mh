@@ -201,7 +201,11 @@ impl<'a> AltSvcEntry<'a> {
     }
 
     #[inline]
-    fn write_into<S: ByteSink + ?Sized>(&self, s: &mut S) -> Result<(), AltSvcError> {
+    fn estimated_len(&self) -> usize {
+        self.protocol_id.len() + self.host.map_or(0, <[u8]>::len) + 10 + usize::from(self.max_age.is_some()) * 16 + usize::from(self.persist) * 11
+    }
+
+    fn write_into(&self, s: &mut dyn ByteSink) -> Result<(), AltSvcError> {
         ensure!(is_tchar(self.protocol_id), AltSvcError::InvalidProtocol);
         if let Some(h) = self.host {
             let bare = !h.is_empty() && if h[0] == b'[' { h[h.len() - 1] == b']' } else { !h.contains(&b':') };
@@ -212,9 +216,12 @@ impl<'a> AltSvcEntry<'a> {
         if let Some(h) = self.host {
             s.try_extend_from_slice(h)?;
         }
-        s.try_push(b':')?;
-        write_u64_sink(self.port as u64, s)?;
-        s.try_push(b'"')?;
+        let mut port_buf = [0u8; 8];
+        let mut p_start = crate::fmt_u64_back(u64::from(self.port), &mut port_buf[..7]);
+        p_start -= 1;
+        port_buf[p_start] = b':';
+        port_buf[7] = b'"';
+        s.try_extend_from_slice(&port_buf[p_start..])?;
         if let Some(ma) = self.max_age {
             s.try_extend_from_slice(b"; ma=")?;
             write_u64_sink(ma, s)?;
@@ -225,10 +232,18 @@ impl<'a> AltSvcEntry<'a> {
         Ok(())
     }
 
+    #[inline(never)]
+    fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, AltSvcError> {
+        if out.is_unbounded() {
+            out.reserve(self.estimated_len());
+        }
+        write_atomic(out, |s| self.write_into(s))
+    }
+
     /// Transactionally encodes this single `Alt-Svc` entry into `out`.
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, AltSvcError> {
-        write_atomic(out, |s| self.write_into(s))
+        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
     }
 }
 
@@ -339,10 +354,13 @@ impl<'a> TypedHeader<'a> for AltSvc<'a> {
     }
 }
 
-/// Transactionally encodes a non-empty slice of [`AltSvcEntry`] items into `out`.
-#[inline]
-pub fn encode_entries<S: ByteSink + ?Sized>(entries: &[AltSvcEntry<'_>], out: &mut S) -> Result<usize, AltSvcError> {
+#[inline(never)]
+fn encode_entries_dyn(entries: &[AltSvcEntry<'_>], out: &mut dyn ByteSink) -> Result<usize, AltSvcError> {
     ensure!(!entries.is_empty(), AltSvcError::Empty);
+    if out.is_unbounded() {
+        let est: usize = entries.iter().map(|e| e.estimated_len() + 2).sum();
+        out.reserve(est);
+    }
     write_atomic(out, |s| {
         for (idx, entry) in entries.iter().enumerate() {
             if idx > 0 {
@@ -352,4 +370,10 @@ pub fn encode_entries<S: ByteSink + ?Sized>(entries: &[AltSvcEntry<'_>], out: &m
         }
         Ok(())
     })
+}
+
+/// Transactionally encodes a non-empty slice of [`AltSvcEntry`] items into `out`.
+#[inline]
+pub fn encode_entries<S: ByteSink + ?Sized>(entries: &[AltSvcEntry<'_>], out: &mut S) -> Result<usize, AltSvcError> {
+    encode_entries_dyn(entries, &mut crate::sink::DynSinkRef(out))
 }
