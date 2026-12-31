@@ -1377,45 +1377,32 @@ impl<B: Body> BodyPullBuf<B> {
             }
             self.pos = 0;
         }
-        // If buf is empty and current still has unread bytes, spill current into buf (enforcing max_buf BEFORE copying).
-        if self.buf.is_empty()
-            && let Some(cur) = self.current.take()
-        {
+        // Spill unread bytes from `current` into `buf` (enforcing `max_buf` before copying).
+        if let Some(cur) = self.current.take() {
             let rem = &cur.as_ref()[self.cur_pos..];
             if !rem.is_empty() {
-                if rem.len() >= max_buf {
+                let was_empty = self.buf.is_empty();
+                if (was_empty && rem.len() >= max_buf) || self.buf.len() >= max_buf {
                     self.current = Some(cur);
                     return Err(PullRefillError::BufferFull);
                 }
-                if self.buf.capacity() == 0 && prealloc_hint > 0 {
+                if was_empty && self.buf.capacity() == 0 && prealloc_hint > 0 {
                     self.buf.reserve(prealloc_hint.min(max_buf).max(rem.len()));
                 }
-                self.buf.extend_from_slice(rem);
-            }
-            self.cur_pos = 0;
-        }
-        // If buf is non-empty and current has leftover bytes from a previous capped spill, drain them before polling body.
-        if !self.buf.is_empty()
-            && let Some(cur) = self.current.take()
-        {
-            let rem = &cur.as_ref()[self.cur_pos..];
-            if !rem.is_empty() {
-                if self.buf.len() >= max_buf {
+                let take = rem.len().min(max_buf - self.buf.len());
+                self.buf.extend_from_slice(&rem[..take]);
+                if take < rem.len() {
+                    self.cur_pos += take;
                     self.current = Some(cur);
-                    return Err(PullRefillError::BufferFull);
-                }
-                let room = max_buf - self.buf.len();
-                if rem.len() <= room {
-                    self.buf.extend_from_slice(rem);
-                    self.cur_pos = 0;
                 } else {
-                    self.buf.extend_from_slice(&rem[..room]);
-                    self.cur_pos += room;
-                    self.current = Some(cur);
+                    self.cur_pos = 0;
                 }
-                return Ok(true);
+                if !was_empty {
+                    return Ok(true);
+                }
+            } else {
+                self.cur_pos = 0;
             }
-            self.cur_pos = 0;
         }
         if self.buf.len() >= max_buf {
             return Err(PullRefillError::BufferFull);
