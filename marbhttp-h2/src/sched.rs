@@ -271,6 +271,11 @@ impl StreamEntry {
         state: StreamState::Idle,
         flags: FLAG_UNBOUNDED_IN_BODY,
     };
+    #[cold]
+    #[inline(never)]
+    fn pack_in_body_large(expected: Option<u64>, eff_max: u64) -> Result<(u32, u16, Option<BodyTracker>), H2Error> {
+        Ok((0, FLAG_LARGE_IN_BODY, Some(BodyTracker::new(expected, eff_max)?)))
+    }
     #[inline(always)]
     fn pack_in_body(expected: Option<u64>, eff_max: u64) -> Result<(u32, u16, Option<BodyTracker>), H2Error> {
         match expected {
@@ -281,7 +286,7 @@ impl StreamEntry {
                 if cl <= u32::MAX as u64 {
                     Ok((cl as u32, FLAG_HAS_IN_CL, None))
                 } else {
-                    Ok((0, FLAG_LARGE_IN_BODY, Some(BodyTracker::new(Some(cl), eff_max)?)))
+                    Self::pack_in_body_large(Some(cl), eff_max)
                 }
             }
             None => {
@@ -290,7 +295,7 @@ impl StreamEntry {
                 } else if eff_max <= u32::MAX as u64 {
                     Ok((eff_max as u32, 0, None))
                 } else {
-                    Ok((0, FLAG_LARGE_IN_BODY, Some(BodyTracker::new(None, eff_max)?)))
+                    Self::pack_in_body_large(None, eff_max)
                 }
             }
         }
@@ -565,21 +570,25 @@ impl StreamTable {
         self.count == 0
     }
     #[inline(always)]
-    fn find_inline_slot(&self, sid: u32) -> Option<u32> {
-        if self.inline_mask == 0 {
+    fn find_inline_slot_in(inline: &[StreamEntry; INLINE_SLOTS], inline_mask: u16, sid: u32) -> Option<u32> {
+        if inline_mask == 0 {
             return None;
         }
-        if self.inline[0].sid == sid {
+        if inline[0].sid == sid {
             return Some(0);
         }
-        if INLINE_SLOTS > 1 && self.inline_mask > 1 {
-            for (i, e) in self.inline.iter().enumerate().skip(1) {
+        if INLINE_SLOTS > 1 && inline_mask > 1 {
+            for (i, e) in inline.iter().enumerate().skip(1) {
                 if e.sid == sid {
                     return Some(i as u32);
                 }
             }
         }
         None
+    }
+    #[inline(always)]
+    fn find_inline_slot(&self, sid: u32) -> Option<u32> {
+        Self::find_inline_slot_in(&self.inline, self.inline_mask, sid)
     }
     #[inline(always)]
     pub(crate) fn active_head(&self) -> Option<u32> {
@@ -699,20 +708,18 @@ impl StreamTable {
     }
     #[inline(always)]
     pub(crate) fn get_mut_with_slot_nonzero(&mut self, sid: u32) -> Option<(u32, &mut StreamEntry)> {
-        if self.overflow.is_none() {
-            let s = self.find_inline_slot(sid)?;
+        let Some(ov) = self.overflow.as_deref_mut() else {
+            let s = Self::find_inline_slot_in(&self.inline, self.inline_mask, sid)?;
             return Some((s, &mut self.inline[s as usize]));
-        }
-        if self.overflow.as_deref().is_some_and(|ov| sid <= ov.inline_max_sid)
-            && let Some(s) = self.find_inline_slot(sid)
-        {
-            return Some((s, &mut self.inline[s as usize]));
-        }
-        let count = self.count;
-        let ov = self.overflow.as_deref_mut()?;
+        };
         if ov.last_sid == sid {
             let s = ov.last_slot;
             return Some((s, &mut ov.entries[(s as usize) - INLINE_SLOTS]));
+        }
+        if sid <= ov.inline_max_sid
+            && let Some(s) = Self::find_inline_slot_in(&self.inline, self.inline_mask, sid)
+        {
+            return Some((s, &mut self.inline[s as usize]));
         }
         if ov.fast_append {
             let idx = Self::sorted_entry_idx(ov, sid)?;
@@ -721,7 +728,7 @@ impl StreamTable {
             return Some((s, &mut ov.entries[idx]));
         }
         let hash_seed = ov.hash_seed;
-        Self::get_mut_overflow_slow(ov, count, hash_seed, sid)
+        Self::get_mut_overflow_slow(ov, self.count, hash_seed, sid)
     }
     #[inline(always)]
     pub(crate) fn get_mut(&mut self, sid: u32) -> Option<&mut StreamEntry> {
@@ -1066,15 +1073,20 @@ impl StreamQueues {
     pub(crate) fn slot_has_next<const Q: usize>(&self, slot: u32) -> bool {
         self.inner.as_deref().and_then(|i| i.links.get(slot as usize)).is_some_and(|l| l[Q].next != SLOT_NONE)
     }
+    #[cold]
+    #[inline(never)]
+    fn after_insert_slow(&mut self, table: &mut StreamTable, slot: u32, writable: bool, u: usize) {
+        let _ = self.ensure_inner(table);
+        if writable {
+            self.link_slot::<QUEUE_WRITABLE>(table, slot, u);
+        }
+    }
     #[inline(always)]
     fn after_insert(&mut self, table: &mut StreamTable, slot: u32, writable: bool, u: usize) {
         if self.inner.is_none() && writable && u == 3 {
             return;
         }
-        let _ = self.ensure_inner(table);
-        if writable {
-            self.link_slot::<QUEUE_WRITABLE>(table, slot, u);
-        }
+        self.after_insert_slow(table, slot, writable, u);
     }
     #[inline(always)]
     pub(crate) fn insert_first(&mut self, table: &mut StreamTable, entry: StreamEntry) {
