@@ -815,11 +815,18 @@ if [ "$RUN_OFFLINE_TESTS" -eq 1 ]; then
     log_msg "[guardrails] OK: Offline Kani smoke test passed (${KANI_SMOKE_PASSED} test(s))."
     record_check "kani_offline_smoke" "pass" "kani_proof_helpers_smoke_test passed" "$KANI_SMOKE_PASSED"
 
-    log_msg "[guardrails] Running offline perf/PGO gate script syntax & self-tests..."
-    run_cmd_logged bash -n scripts/_bench_gate_common.sh scripts/perf_stat_gate.sh scripts/pgo_bolt_gate.sh
+    log_msg "[guardrails] Running offline shell syntax & perf/PGO gate self-tests..."
+    run_cmd_logged sh -n .githooks/pre-commit .githooks/pre-push
+    for d in scripts bench/competitors_ext bench/verify verification/antt verification/rattle; do
+        if [ -d "$d" ]; then
+            for s in "$d"/*.sh; do
+                [ -f "$s" ] && run_cmd_logged bash -n "$s"
+            done
+        fi
+    done
     run_cmd_logged bash scripts/perf_stat_gate.sh --self-test
     run_cmd_logged bash scripts/pgo_bolt_gate.sh --self-test
-    record_check "perf_pgo_gate_self_tests" "pass" "perf_stat_gate.sh and pgo_bolt_gate.sh syntax + --self-test passed"
+    record_check "perf_pgo_gate_self_tests" "pass" "hooks/scripts shell syntax and perf/PGO gate --self-test passed"
 
     log_msg "[guardrails] Running offline rfc_conformance unit self-tests (cargo test -p bench --bin rfc_conformance)..."
     RFC_CONF_OUT="$(cargo test -p bench --bin rfc_conformance)"
@@ -856,11 +863,6 @@ if [ "$RUN_PRE_COMMIT" -eq 1 ]; then
     log_msg "[guardrails] OK: pre-commit lockfile, rustfmt, and clippy feature-matrix gates passed."
     record_check "pre_commit_gates" "pass" "locked metadata, rustfmt, and 7-target clippy feature matrix passed"
 fi
-
-# 6e. Offline syntax & contract self-tests for perf/PGO benchmark gate scripts
-bash -n scripts/_bench_gate_common.sh scripts/perf_stat_gate.sh scripts/pgo_bolt_gate.sh
-bash scripts/perf_stat_gate.sh --self-test
-bash scripts/pgo_bolt_gate.sh --self-test
 
 if [ "$RUN_FEATURE_MATRIX" -eq 1 ]; then
     log_msg "[guardrails] Running feature matrix (--no-default-features, --alloc, --all-features)..."

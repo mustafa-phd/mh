@@ -5,13 +5,15 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
 MODE="full"
+STRICT_PROVENANCE="${STRICT_PROVENANCE:-1}"
 
 usage() {
     cat <<'EOF'
 Usage: scripts/miri_verify.sh [--quick | --full | --check-targets]
 
 Runs Miri undefined-behavior verification across the marbhttp workspace crates
-with strict pointer provenance (-Zmiri-strict-provenance) enforced by default.
+with strict pointer provenance (-Zmiri-strict-provenance) enforced by default
+(set STRICT_PROVENANCE=0 to disable for debugging).
 Never silently discards errors and fails if any Miri invocation executes 0 tests.
 
 Options:
@@ -52,11 +54,21 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-case " ${MIRIFLAGS:-} " in
-    *" -Zmiri-strict-provenance "*) ;;
-    *) MIRIFLAGS="${MIRIFLAGS:+${MIRIFLAGS} }-Zmiri-strict-provenance" ;;
+case "$STRICT_PROVENANCE" in
+    1)
+        case " ${MIRIFLAGS:-} " in
+            *" -Zmiri-strict-provenance "*) ;;
+            *) MIRIFLAGS="${MIRIFLAGS:+${MIRIFLAGS} }-Zmiri-strict-provenance" ;;
+        esac
+        export MIRIFLAGS
+        ;;
+    0)
+        ;;
+    *)
+        printf '[miri] ERROR: STRICT_PROVENANCE must be 0 or 1 (got: %s)\n' "$STRICT_PROVENANCE" >&2
+        exit 2
+        ;;
 esac
-export MIRIFLAGS
 
 if [ "$MODE" != "check-targets" ]; then
     if ! rustup toolchain list 2>/dev/null | grep -q '^nightly'; then
@@ -69,7 +81,11 @@ if [ "$MODE" != "check-targets" ]; then
         exit 1
     fi
 
-    printf '[miri] Enforcing strict provenance: MIRIFLAGS="%s"\n' "$MIRIFLAGS"
+    if [ "$STRICT_PROVENANCE" = "1" ]; then
+        printf '[miri] Enforcing strict provenance: MIRIFLAGS="%s"\n' "${MIRIFLAGS:-}"
+    else
+        printf '[miri] Strict provenance disabled via STRICT_PROVENANCE=0: MIRIFLAGS="%s"\n' "${MIRIFLAGS:-}"
+    fi
 fi
 
 TOTAL_PASSED=0
@@ -337,10 +353,16 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
         hpack::dynamic_table_set_max_size_and_decoder_protocol_max_table_size \
         hpack::hpack_decode_mixed_literal_before_dynamic_indexed \
         hpack::hpack_encode_never_indexed_flushes_pending_dynamic_table_size_updates \
+        hpack::hpack_encoder_dynamic_table_reset_clears_miss_and_cache_state \
         hpack::hpack_inline_provenance_poisoning_blocked_across_static_and_large_blocks \
+        hpack::hpack_large_varied_outbound_block_vec_fallback \
+        hpack::hpack_opt4_connection_size_and_heap_direct_cache_invariants \
         hpack::hpack_stale_lazy_flags_reset_across_all_decode_paths \
         hpack::hpack_tx_pending_wraparound_clears_real_table_and_rolls_back_atomically \
         hpack::wave91d_sensitive_headers_never_cached_and_tail_provenance_and_dyn_bloom
+    run_miri "marbhttp-h2/hardening_and_rfc_quick" --no-default-features -p marbhttp-h2 --test suite -- \
+        hardening_and_rfc::hpack_two_varying_headers_cache_roundtrip_and_path_two_hit_admission \
+        hardening_and_rfc::streaming_continuation_compressed_wire_budget_and_split_large_literal
     run_miri "marbhttp-h2/h2c_quick" --no-default-features -p marbhttp-h2 --test suite -- \
         h2c::static_table_single_rodata_buffer_and_fused_h2c_settings
     run_miri "marbhttp-h2/suite_quick" --no-default-features -p marbhttp-h2 --test suite -- \
