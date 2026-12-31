@@ -390,8 +390,7 @@ impl<'a> ComponentId<'a> {
         Ok(comp)
     }
 
-    fn encode_into(&self, s: &mut dyn ByteSink) -> Result<(), HttpSigError> {
-        self.validate()?;
+    fn encode_into_validated(&self, s: &mut dyn ByteSink) -> Result<(), HttpSigError> {
         let _ = sfv::encode_item(BareItem::String(self.name), &[], s)?;
         let parsed_orig = self.raw_params.and_then(|raw| Self::from_sfv_item(sfv::Item { bare: BareItem::String(self.name), params: raw }).ok());
         if let (Some(raw), Some(orig)) = (self.raw_params, parsed_orig)
@@ -426,7 +425,8 @@ impl<'a> ComponentId<'a> {
     /// Transactionally validates and serializes this [`ComponentId`] into `out`.
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, HttpSigError> {
-        write_atomic(&mut crate::sink::DynSinkRef(out), |s| self.encode_into(s))
+        self.validate()?;
+        write_atomic(&mut crate::sink::DynSinkRef(out), |s| self.encode_into_validated(s))
     }
 }
 
@@ -731,99 +731,113 @@ pub const fn parse_signature_input(input: &[u8]) -> SignatureInputIter<'_> {
     SignatureInputIter { inner: sfv::parse_dict(input) }
 }
 
-/// Zero-copy validated RFC 9421 §4.1 `Signature-Input` header wrapper implementing [`TypedHeader`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct SignatureInput<'a> {
-    raw: &'a [u8],
-    count: usize,
-}
-
-impl<'a> SignatureInput<'a> {
-    /// Validates a complete `Signature-Input` header value in a single zero-allocation pass.
-    pub fn parse(input: &'a [u8]) -> Result<Self, HttpSigError> {
-        let s = trim_ows(input);
-        ensure!(!s.is_empty(), HttpSigError::Empty);
-        let mut count = 0usize;
-        for res in parse_signature_input(s) {
-            let _ = res?;
-            count += 1;
+macro_rules! define_sig_dict_header {
+    (
+        $(#[$meta:meta])*
+        $name:ident,
+        header_doc: $header_doc:literal,
+        header_name: $header_name:expr,
+        len_doc: $len_doc:literal,
+        iter: $iter:ident,
+        entry: $entry:ident,
+        entry_doc: $entry_doc:literal,
+        parse_fn: $parse_fn:ident,
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub struct $name<'a> {
+            raw: &'a [u8],
+            count: usize,
         }
-        ensure!(count > 0, HttpSigError::Empty);
-        Ok(Self { raw: s, count })
-    }
 
-    /// Returns the number of labeled signature inputs in this header.
-    #[inline(always)]
-    pub const fn len(&self) -> usize {
-        self.count
-    }
+        impl<'a> $name<'a> {
+            #[doc = concat!("Validates a complete `", $header_doc, "` header value in a single zero-allocation pass.")]
+            pub fn parse(input: &'a [u8]) -> Result<Self, HttpSigError> {
+                let s = trim_ows(input);
+                ensure!(!s.is_empty(), HttpSigError::Empty);
+                let mut count = 0usize;
+                for res in $parse_fn(s) {
+                    let _ = res?;
+                    count += 1;
+                }
+                ensure!(count > 0, HttpSigError::Empty);
+                Ok(Self { raw: s, count })
+            }
 
-    /// Returns `true` if this header contains zero entries.
-    #[inline(always)]
-    pub const fn is_empty(&self) -> bool {
-        self.count == 0
-    }
+            #[doc = $len_doc]
+            #[inline(always)]
+            pub const fn len(&self) -> usize {
+                self.count
+            }
 
-    /// Returns the validated raw header bytes.
-    #[inline(always)]
-    pub const fn as_bytes(&self) -> &'a [u8] {
-        self.raw
-    }
+            /// Returns `true` if this header contains zero entries.
+            #[inline(always)]
+            pub const fn is_empty(&self) -> bool {
+                self.count == 0
+            }
 
-    /// Returns a zero-copy iterator over all validated [`SignatureInputEntry`] items.
-    #[inline(always)]
-    pub const fn iter(&self) -> SignatureInputIter<'a> {
-        parse_signature_input(self.raw)
-    }
+            /// Returns the validated raw header bytes.
+            #[inline(always)]
+            pub const fn as_bytes(&self) -> &'a [u8] {
+                self.raw
+            }
 
-    /// Looks up the last [`SignatureInputEntry`] matching `label` (RFC 9651 §4.2.2 last-wins semantics).
-    #[inline]
-    pub fn get(&self, label: &[u8]) -> Option<SignatureInputEntry<'a>> {
-        self.iter().flatten().filter(|e| e.label == label).last()
-    }
+            #[doc = concat!("Returns a zero-copy iterator over all validated [`", $entry_doc, "`] items.")]
+            #[inline(always)]
+            pub const fn iter(&self) -> $iter<'a> {
+                $parse_fn(self.raw)
+            }
 
-    /// Transactionally encodes this validated `Signature-Input` header into `out`.
-    #[inline]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, HttpSigError> {
-        write_atomic(out, |s| Ok(s.try_extend_from_slice(self.raw)?))
-    }
-}
+            #[doc = concat!("Looks up the last [`", $entry_doc, "`] matching `label` (RFC 9651 §4.2.2 last-wins semantics).")]
+            #[inline]
+            pub fn get(&self, label: &[u8]) -> Option<$entry<'a>> {
+                self.iter().flatten().filter(|e| e.label == label).last()
+            }
 
-impl<'a> TypedHeader<'a> for SignatureInput<'a> {
-    type DecodeError = HttpSigError;
-    type EncodeError = HttpSigError;
-    const NAME: TypedHeaderName = TypedHeaderName::Custom(b"signature-input");
+            #[doc = concat!("Transactionally encodes this validated `", $header_doc, "` header into `out`.")]
+            #[inline]
+            pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, HttpSigError> {
+                write_atomic(out, |s| Ok(s.try_extend_from_slice(self.raw)?))
+            }
+        }
 
-    #[inline]
-    fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> {
-        Self::parse(value)
-    }
+        impl<'a> TypedHeader<'a> for $name<'a> {
+            type DecodeError = HttpSigError;
+            type EncodeError = HttpSigError;
+            const NAME: TypedHeaderName = TypedHeaderName::Custom($header_name);
 
-    #[inline]
-    fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> {
-        Self::encode(self, out)
-    }
-}
+            #[inline]
+            fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> {
+                Self::parse(value)
+            }
 
-#[inline]
-fn is_valid_sfv_key(k: &[u8]) -> bool {
-    let Some(&first) = k.first() else {
-        return false;
+            #[inline]
+            fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> {
+                Self::encode(self, out)
+            }
+        }
     };
-    if !(first.is_ascii_lowercase() || first == b'*') {
-        return false;
-    }
-    k[1..].iter().all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b'*'))
+}
+
+define_sig_dict_header! {
+    /// Zero-copy validated RFC 9421 §4.1 `Signature-Input` header wrapper implementing [`TypedHeader`].
+    SignatureInput,
+    header_doc: "Signature-Input",
+    header_name: b"signature-input",
+    len_doc: "Returns the number of labeled signature inputs in this header.",
+    iter: SignatureInputIter,
+    entry: SignatureInputEntry,
+    entry_doc: "SignatureInputEntry",
+    parse_fn: parse_signature_input,
 }
 
 fn write_sig_params_value(components: &[ComponentId<'_>], params: &SignatureParams<'_>, s: &mut dyn ByteSink) -> Result<(), HttpSigError> {
-    ensure!(components.len() <= MAX_COVERED_COMPONENTS, HttpSigError::InvalidComponent);
     s.try_push(b'(')?;
     for (i, c) in components.iter().enumerate() {
         if i > 0 {
             s.try_push(b' ')?;
         }
-        c.encode_into(s)?;
+        c.encode_into_validated(s)?;
     }
     s.try_push(b')')?;
     params.encode_into(s)
@@ -831,7 +845,11 @@ fn write_sig_params_value(components: &[ComponentId<'_>], params: &SignaturePara
 
 #[inline(never)]
 fn encode_signature_input_dyn(label: &[u8], components: &[ComponentId<'_>], params: &SignatureParams<'_>, out: &mut dyn ByteSink) -> Result<usize, HttpSigError> {
-    ensure!(is_valid_sfv_key(label), HttpSigError::InvalidLabel);
+    ensure!(crate::sfv::is_valid_key(label), HttpSigError::InvalidLabel);
+    ensure!(components.len() <= MAX_COVERED_COMPONENTS, HttpSigError::InvalidComponent);
+    for c in components {
+        c.validate()?;
+    }
     write_atomic(out, |s| {
         s.try_extend_from_slice(label)?;
         s.try_push(b'=')?;
@@ -902,83 +920,21 @@ pub const fn parse_signature(input: &[u8]) -> SignatureIter<'_> {
     SignatureIter { inner: sfv::parse_dict(input) }
 }
 
-/// Zero-copy validated RFC 9421 §4.2 `Signature` header wrapper implementing [`TypedHeader`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Signature<'a> {
-    raw: &'a [u8],
-    count: usize,
-}
-
-impl<'a> Signature<'a> {
-    /// Validates a complete `Signature` header value in a single zero-allocation pass.
-    pub fn parse(input: &'a [u8]) -> Result<Self, HttpSigError> {
-        let s = trim_ows(input);
-        ensure!(!s.is_empty(), HttpSigError::Empty);
-        let mut count = 0usize;
-        for res in parse_signature(s) {
-            let _ = res?;
-            count += 1;
-        }
-        ensure!(count > 0, HttpSigError::Empty);
-        Ok(Self { raw: s, count })
-    }
-
-    /// Returns the number of labeled signatures in this header.
-    #[inline(always)]
-    pub const fn len(&self) -> usize {
-        self.count
-    }
-
-    /// Returns `true` if this header contains zero entries.
-    #[inline(always)]
-    pub const fn is_empty(&self) -> bool {
-        self.count == 0
-    }
-
-    /// Returns the validated raw header bytes.
-    #[inline(always)]
-    pub const fn as_bytes(&self) -> &'a [u8] {
-        self.raw
-    }
-
-    /// Returns a zero-copy iterator over all validated [`SignatureEntry`] items.
-    #[inline(always)]
-    pub const fn iter(&self) -> SignatureIter<'a> {
-        parse_signature(self.raw)
-    }
-
-    /// Looks up the last [`SignatureEntry`] matching `label` (RFC 9651 §4.2.2 last-wins semantics).
-    #[inline]
-    pub fn get(&self, label: &[u8]) -> Option<SignatureEntry<'a>> {
-        self.iter().flatten().filter(|e| e.label == label).last()
-    }
-
-    /// Transactionally encodes this validated `Signature` header into `out`.
-    #[inline]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, HttpSigError> {
-        write_atomic(out, |s| Ok(s.try_extend_from_slice(self.raw)?))
-    }
-}
-
-impl<'a> TypedHeader<'a> for Signature<'a> {
-    type DecodeError = HttpSigError;
-    type EncodeError = HttpSigError;
-    const NAME: TypedHeaderName = TypedHeaderName::Custom(b"signature");
-
-    #[inline]
-    fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> {
-        Self::parse(value)
-    }
-
-    #[inline]
-    fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> {
-        Self::encode(self, out)
-    }
+define_sig_dict_header! {
+    /// Zero-copy validated RFC 9421 §4.2 `Signature` header wrapper implementing [`TypedHeader`].
+    Signature,
+    header_doc: "Signature",
+    header_name: b"signature",
+    len_doc: "Returns the number of labeled signatures in this header.",
+    iter: SignatureIter,
+    entry: SignatureEntry,
+    entry_doc: "SignatureEntry",
+    parse_fn: parse_signature,
 }
 
 #[inline(never)]
 fn encode_signature_b64_dyn(label: &[u8], b64: &[u8], out: &mut dyn ByteSink) -> Result<usize, HttpSigError> {
-    ensure!(is_valid_sfv_key(label), HttpSigError::InvalidLabel);
+    ensure!(crate::sfv::is_valid_key(label), HttpSigError::InvalidLabel);
     ensure!(base64::is_valid_standard(b64, true), HttpSigError::InvalidSignature);
     write_atomic(out, |s| {
         s.try_extend_from_slice(label)?;
@@ -997,7 +953,7 @@ pub fn encode_signature_b64<S: ByteSink + ?Sized>(label: &[u8], b64: &[u8], out:
 
 #[inline(never)]
 fn encode_signature_dyn(label: &[u8], raw_sig: &[u8], out: &mut dyn ByteSink) -> Result<usize, HttpSigError> {
-    ensure!(is_valid_sfv_key(label), HttpSigError::InvalidLabel);
+    ensure!(crate::sfv::is_valid_key(label), HttpSigError::InvalidLabel);
     let b64_len = raw_sig.len().div_ceil(3).checked_mul(4).ok_or(HttpSigError::Overflow)?;
     let total = label.len().checked_add(3).and_then(|n| n.checked_add(b64_len)).ok_or(HttpSigError::Overflow)?;
     if !out.claim_is_zero_fill()
@@ -1055,7 +1011,7 @@ where
     }
     write_atomic(&mut crate::sink::DynSinkRef(out), |s| {
         for c in components {
-            c.encode_into(s)?;
+            c.encode_into_validated(s)?;
             s.try_extend_from_slice(b": ")?;
             let mut guarded = NoCrLfSink { inner: s, saw_crlf: false };
             let res = resolve_into(c, &mut guarded);

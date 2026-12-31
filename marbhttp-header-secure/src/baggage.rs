@@ -191,19 +191,38 @@ impl<'a> BaggageMember<'a> {
 
     #[inline(never)]
     fn encode_into(&self, s: &mut dyn ByteSink) -> Result<(), BaggageError> {
-        ensure!(!self.key.is_empty() && is_tchar(self.key), BaggageError::InvalidKey);
-        ensure!(is_valid_baggage_value(self.value), BaggageError::InvalidValue);
         s.try_extend_from_slice(self.key)?;
         s.try_push(b'=')?;
         s.try_extend_from_slice(self.value)?;
         if !self.raw_properties.is_empty() {
-            validate_properties(self.raw_properties)?;
-            for prop in self.properties() {
-                s.try_push(b';')?;
-                s.try_extend_from_slice(prop.key)?;
-                if let Some(v) = prop.value {
-                    s.try_push(b'=')?;
-                    s.try_extend_from_slice(v)?;
+            let mut rem = self.raw_properties;
+            loop {
+                let (seg, rest) = split_byte_swar(rem, b';');
+                let prop = trim_ows(seg);
+                ensure!(!prop.is_empty(), BaggageError::InvalidProperty);
+                match split_byte_swar(prop, b'=') {
+                    (k, Some(v)) => {
+                        let key = trim_ows(k);
+                        let val = trim_ows(v);
+                        ensure!(!key.is_empty() && is_tchar(key), BaggageError::InvalidProperty);
+                        ensure!(is_valid_baggage_value(val), BaggageError::InvalidProperty);
+                        s.try_push(b';')?;
+                        s.try_extend_from_slice(key)?;
+                        s.try_push(b'=')?;
+                        s.try_extend_from_slice(val)?;
+                    }
+                    (k, None) => {
+                        ensure!(!k.is_empty() && is_tchar(k), BaggageError::InvalidProperty);
+                        s.try_push(b';')?;
+                        s.try_extend_from_slice(k)?;
+                    }
+                }
+                match rest {
+                    Some(r) => {
+                        bail_if!(r.is_empty(), BaggageError::InvalidProperty);
+                        rem = r;
+                    }
+                    None => break,
                 }
             }
         }
@@ -213,9 +232,9 @@ impl<'a> BaggageMember<'a> {
     /// Validates and transactionally encodes this [`BaggageMember`] into `out`.
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, BaggageError> {
+        ensure!(!self.key.is_empty() && is_tchar(self.key), BaggageError::InvalidKey);
+        ensure!(is_valid_baggage_value(self.value), BaggageError::InvalidValue);
         if self.raw_properties.is_empty() && !out.claim_is_zero_fill() {
-            ensure!(!self.key.is_empty() && is_tchar(self.key), BaggageError::InvalidKey);
-            ensure!(is_valid_baggage_value(self.value), BaggageError::InvalidValue);
             let total = self.key.len().checked_add(1).and_then(|n| n.checked_add(self.value.len())).ok_or(BaggageError::Overflow)?;
             if let Some(dst) = out.try_claim_slice(total) {
                 let kl = self.key.len();
@@ -296,7 +315,6 @@ pub fn find_baggage<'a>(input: &'a [u8], key: &[u8]) -> Result<Option<BaggageMem
 #[cold]
 #[inline(never)]
 fn encode_baggage_dyn(members: &[BaggageMember<'_>], out: &mut dyn ByteSink) -> Result<usize, BaggageError> {
-    ensure!(!members.is_empty(), BaggageError::Empty);
     write_atomic(out, |s| {
         for (i, m) in members.iter().enumerate() {
             if i > 0 {
@@ -312,31 +330,39 @@ fn encode_baggage_dyn(members: &[BaggageMember<'_>], out: &mut dyn ByteSink) -> 
 #[inline]
 pub fn encode_baggage<S: ByteSink + ?Sized>(members: &[BaggageMember<'_>], out: &mut S) -> Result<usize, BaggageError> {
     ensure!(!members.is_empty(), BaggageError::Empty);
-    if !out.claim_is_zero_fill() && members.iter().all(|m| m.raw_properties.is_empty()) {
-        let mut total = 0usize;
-        for (i, m) in members.iter().enumerate() {
-            ensure!(!m.key.is_empty() && is_tchar(m.key), BaggageError::InvalidKey);
-            ensure!(is_valid_baggage_value(m.value), BaggageError::InvalidValue);
-            let add = usize::from(i > 0) * 2 + 1;
-            total = total.checked_add(add).and_then(|n| n.checked_add(m.key.len())).and_then(|n| n.checked_add(m.value.len())).ok_or(BaggageError::Overflow)?;
-        }
-        if let Some(dst) = out.try_claim_slice(total) {
-            let mut pos = 0usize;
-            for (i, m) in members.iter().enumerate() {
-                if i > 0 {
-                    dst[pos] = b',';
-                    dst[pos + 1] = b' ';
-                    pos += 2;
-                }
-                dst[pos..pos + m.key.len()].copy_from_slice(m.key);
-                pos += m.key.len();
-                dst[pos] = b'=';
-                pos += 1;
-                dst[pos..pos + m.value.len()].copy_from_slice(m.value);
-                pos += m.value.len();
+    let mut all_no_props = true;
+    let mut total = 0usize;
+    for (i, m) in members.iter().enumerate() {
+        ensure!(!m.key.is_empty() && is_tchar(m.key), BaggageError::InvalidKey);
+        ensure!(is_valid_baggage_value(m.value), BaggageError::InvalidValue);
+        if m.raw_properties.is_empty() {
+            if all_no_props {
+                let add = usize::from(i > 0) * 2 + 1;
+                total = total.checked_add(add).and_then(|n| n.checked_add(m.key.len())).and_then(|n| n.checked_add(m.value.len())).ok_or(BaggageError::Overflow)?;
             }
-            return Ok(total);
+        } else {
+            all_no_props = false;
         }
+    }
+    if all_no_props
+        && !out.claim_is_zero_fill()
+        && let Some(dst) = out.try_claim_slice(total)
+    {
+        let mut pos = 0usize;
+        for (i, m) in members.iter().enumerate() {
+            if i > 0 {
+                dst[pos] = b',';
+                dst[pos + 1] = b' ';
+                pos += 2;
+            }
+            dst[pos..pos + m.key.len()].copy_from_slice(m.key);
+            pos += m.key.len();
+            dst[pos] = b'=';
+            pos += 1;
+            dst[pos..pos + m.value.len()].copy_from_slice(m.value);
+            pos += m.value.len();
+        }
+        return Ok(total);
     }
     encode_baggage_dyn(members, &mut crate::sink::DynSinkRef(out))
 }
