@@ -323,3 +323,91 @@ fn httpbin_mh_auth_cookies_range_redirects_and_security() {
     let (st, _, _) = srv.send_raw(b"POST /post HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n");
     assert_eq!(st, 400);
 }
+
+#[test]
+fn httpbin_mh_http10_rfc9112_compliance() {
+    let srv = TestServer::start();
+
+    // 1. HTTP/1.0 without Host header succeeds, emits Connection: close, and closes TCP connection.
+    {
+        let mut stream = TcpStream::connect(srv.addr).expect("connect http10 no-host");
+        stream.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+        stream.write_all(b"GET /get?k=v HTTP/1.0\r\n\r\n").expect("write http10");
+        let (st, hdrs, body) = read_http_response(&mut stream);
+        assert_eq!(st, 200);
+        assert_eq!(get_hdr(&hdrs, "connection"), Some("close"));
+        assert!(get_hdr(&hdrs, "transfer-encoding").is_none());
+        let text = String::from_utf8(body).expect("utf8");
+        assert!(text.contains("\"k\": \"v\""), "body={text}");
+        // Server must close the connection after HTTP/1.0 response without keep-alive.
+        let mut eof = [0u8; 16];
+        let n = stream.read(&mut eof).expect("read eof");
+        assert_eq!(n, 0, "expected TCP EOF after default HTTP/1.0 close");
+    }
+
+    // 2. HTTP/1.1 without Host header is still rejected with 400 Bad Request.
+    let (st, _, _) = srv.send_raw(b"GET /get HTTP/1.1\r\nConnection: close\r\n\r\n");
+    assert_eq!(st, 400);
+
+    // 3. HTTP/1.0 with explicit Connection: keep-alive keeps the TCP connection open for reuse,
+    //    and a subsequent HTTP/1.0 request without Connection: keep-alive closes it.
+    {
+        let mut stream = TcpStream::connect(srv.addr).expect("connect http10 ka");
+        stream.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+        stream.write_all(b"GET /ip HTTP/1.0\r\nConnection: keep-alive\r\n\r\n").expect("req1");
+        let (st1, hdrs1, _) = read_http_response(&mut stream);
+        assert_eq!(st1, 200);
+        assert_eq!(get_hdr(&hdrs1, "connection"), Some("keep-alive"));
+
+        stream.write_all(b"GET /uuid HTTP/1.0\r\n\r\n").expect("req2");
+        let (st2, hdrs2, _) = read_http_response(&mut stream);
+        assert_eq!(st2, 200);
+        assert_eq!(get_hdr(&hdrs2, "connection"), Some("close"));
+
+        let mut eof = [0u8; 16];
+        let n = stream.read(&mut eof).expect("read eof after second req");
+        assert_eq!(n, 0, "expected TCP EOF after HTTP/1.0 request without keep-alive");
+    }
+
+    // 4. HTTP/1.1 with Connection: close always closes the TCP connection after response.
+    {
+        let mut stream = TcpStream::connect(srv.addr).expect("connect http11 close");
+        stream.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+        stream.write_all(b"GET /ip HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").expect("req");
+        let (st, hdrs, _) = read_http_response(&mut stream);
+        assert_eq!(st, 200);
+        assert_eq!(get_hdr(&hdrs, "connection"), Some("close"));
+        let mut eof = [0u8; 16];
+        let n = stream.read(&mut eof).expect("read eof http11 close");
+        assert_eq!(n, 0, "expected TCP EOF after HTTP/1.1 Connection: close");
+    }
+
+    // 5. Reject Transfer-Encoding: chunked on HTTP/1.0 requests with 400 Bad Request (CWE-444 / RFC 9112 §6.1).
+    let (st, _, _) = srv.send_raw(b"POST /post HTTP/1.0\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
+    assert_eq!(st, 400);
+
+    // 6. Never emit Transfer-Encoding: chunked responses to HTTP/1.0 clients (/stream-bytes and /drip?chunked=1).
+    {
+        let mut stream = TcpStream::connect(srv.addr).expect("connect http10 stream");
+        stream.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+        stream.write_all(b"GET /stream-bytes/64?seed=42&chunk_size=16 HTTP/1.0\r\nConnection: keep-alive\r\n\r\n").expect("req stream-bytes");
+        let (st1, hdrs1, body1) = read_http_response(&mut stream);
+        assert_eq!(st1, 200);
+        assert!(get_hdr(&hdrs1, "transfer-encoding").is_none(), "HTTP/1.0 must not receive Transfer-Encoding: chunked");
+        assert_eq!(get_hdr(&hdrs1, "content-length"), Some("64"));
+        assert_eq!(body1.len(), 64);
+        assert_eq!(&body1[..16], &[57, 12, 140, 125, 114, 71, 52, 44, 216, 16, 15, 47, 111, 119, 13, 101]);
+
+        stream.write_all(b"GET /drip?numbytes=5&duration=0&chunked=1 HTTP/1.0\r\n\r\n").expect("req drip");
+        let (st2, hdrs2, body2) = read_http_response(&mut stream);
+        assert_eq!(st2, 200);
+        assert!(get_hdr(&hdrs2, "transfer-encoding").is_none(), "HTTP/1.0 /drip must not receive Transfer-Encoding: chunked");
+        assert_eq!(get_hdr(&hdrs2, "content-length"), Some("5"));
+        assert_eq!(body2, b"*****");
+    }
+
+    // 7. HTTP/1.0 with Expect: 100-continue does not receive a 100 Continue interim response (RFC 9110 §10.1.1).
+    let (st, _, body) = srv.send_raw(b"POST /post HTTP/1.0\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\nhello");
+    assert_eq!(st, 200);
+    assert!(String::from_utf8_lossy(&body).contains("\"data\": \"hello\""));
+}
