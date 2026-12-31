@@ -2,6 +2,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.body_codecs_lz77_contracts.crate.given use
+    brotli_bitreader_refill_bytes-given,
     brotli_metablock_window_advance-given,
     find_multipart_dash_dash-given,
     gzip_header_skip_bounds-given,
@@ -9,7 +10,7 @@ from Rattle.body_codecs_lz77_contracts.crate.given use
     scan_zstd_blocks_in_window-given,
     validate_lz77_backref_sequence-given
 from Rattle.body_codecs_lz77_contracts.specs use find_dash_dash_go, find_dash_dash_spec
-from RattleGenerated.Prelude use drop, length, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use drop, length, ◌*◌, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌
 
 abbrev pub find_multipart_dash_dash {𝓁} : find_multipart_dash_dash-given {𝓁, _}
 find_multipart_dash_dash = record {
@@ -74,4 +75,15 @@ gzip_header_skip_bounds = record {
     × (now.pos ≤ now.fc_i)
     × (now.fc_i ≤ now.n);
   loop-fc_i-measure = λ now. length now.buf - now.fc_i;
+}
+
+abbrev pub brotli_bitreader_refill_bytes {𝓁} : brotli_bitreader_refill_bytes-given {𝓁, _}
+brotli_bitreader_refill_bytes = record {
+  loop-bits = λ now.
+    (now.byte_pos + now.loaded ≡ now.pos)
+    × (now.pos ≤ now.src_len)
+    × (now.nbits + now.loaded * 8 ≡ now.bits)
+    × (now.bits ≤ 64)
+    × (now.loaded ≤ 8);
+  loop-bits-measure = λ now. 8 - now.loaded;
 }

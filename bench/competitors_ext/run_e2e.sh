@@ -71,8 +71,8 @@ run_e2e_main() {
     fi
 
     if [[ "${run_uws}" -eq 1 ]]; then
-        if [[ -x "${SCRIPT_DIR}/run_c_competitors.sh" ]]; then
-            bash "${SCRIPT_DIR}/run_c_competitors.sh" --only uWebSockets
+        if [[ -x "${SCRIPT_DIR}/run_all.sh" ]]; then
+            bash "${SCRIPT_DIR}/run_all.sh" --only uWebSockets
         else
             echo "[SKIP] uWebSockets runner not available" >&2
         fi

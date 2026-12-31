@@ -453,3 +453,156 @@ pub fn multipart_content_disposition_param_end(buf: &[u8], start: usize) -> Opti
     None
 }
 
+/// Exact RFC 5987 §3.2.1 `attr-char` predicate matching `marbhttp-body/src/multipart.rs::is_attr_char`.
+#[total]
+pub fn is_multipart_attr_char(b: u8) -> bool
+    ensures { b < 33 → result ≡ false }
+    ensures { 127 ≤ b → result ≡ false }
+{
+    (b >= 48 && b <= 57)
+        || (b >= 65 && b <= 90)
+        || (b >= 97 && b <= 122)
+        || b == 33
+        || b == 35
+        || b == 36
+        || b == 38
+        || b == 43
+        || b == 45
+        || b == 46
+        || b == 94
+        || b == 95
+        || b == 96
+        || b == 124
+        || b == 126
+}
+
+/// Stateful check determining whether a multipart boundary requires RFC 2046 quoted-string
+/// framing in `Content-Type: multipart/form-data; boundary=...`,
+/// matching `marbhttp-body/src/multipart.rs::boundary_needs_quotes`.
+#[total]
+pub fn multipart_boundary_needs_quotes(buf: &[u8]) -> bool
+    ensures { length buf.now ≡ 0 → result ≡ false }
+{
+    let n = buf.len();
+    let mut i: usize = 0;
+    while i < n {
+        let b = buf[i];
+        let is_token = (b >= 48 && b <= 57)
+            || (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122)
+            || b == 33
+            || b == 35
+            || b == 36
+            || b == 37
+            || b == 38
+            || b == 39
+            || b == 42
+            || b == 43
+            || b == 45
+            || b == 46
+            || b == 94
+            || b == 95
+            || b == 96
+            || b == 124
+            || b == 126;
+        if !is_token {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Locates the first RFC 2046 §5.1.1 multipart boundary in `buf`: either `--<boundary>` at
+/// offset 0 (no preamble) or `\r\n--<boundary>` after a preamble, returning the offset
+/// immediately following `<boundary>`, matching `marbhttp-body/src/multipart.rs::MultipartDecoder`.
+#[total]
+pub fn find_multipart_first_boundary(buf: &[u8], boundary: &[u8]) -> Option<usize>
+    requires { 1 ≤ length boundary.now }
+    requires { length boundary.now ≤ 70 }
+    ensures { (end : ℕ) → result ≡ Some end → (length boundary.now + 2 ≤ end) × (end ≤ length buf.now) }
+{
+    let n = buf.len();
+    let blen = boundary.len();
+    if n >= blen + 2 && buf[0] == 45 && buf[1] == 45 && match_boundary_at(buf, 2, boundary) {
+        return Some(blen + 2);
+    }
+    let pos = find_multipart_boundary_pos(buf, boundary, 0);
+    if pos < n {
+        Some(pos + blen + 4)
+    } else {
+        None
+    }
+}
+
+/// Stateful RFC 2046 / RFC 7578 single part-header line scanner starting at `start`,
+/// finding `:` and `\r\n` while rejecting bare CR/LF/NUL, returning
+/// `Some((colon_pos, line_end, next_line_start))` with `start < colon_pos < line_end < next_line_start <= buf.len()`,
+/// matching `marbhttp-body/src/multipart.rs::MultipartDecoder`.
+#[total]
+pub fn parse_multipart_header_line_bounds(
+    buf: &[u8],
+    start: usize,
+) -> Option<(usize, usize, usize)>
+    requires { start ≤ length buf.now }
+    ensures {
+        (cp le next : ℕ) → result ≡ Some (cp, le, next)
+        → (start < cp) × (cp < le) × (le + 2 ≡ next) × (next ≤ length buf.now)
+    }
+{
+    let n = buf.len();
+    let mut i = start;
+    let mut colon: usize = n;
+    while i < n {
+        let b = buf[i];
+        if b == 0 {
+            return None;
+        }
+        if b == 13 {
+            if i + 1 >= n || buf[i + 1] != 10 {
+                return None;
+            }
+            if colon < i && start < colon {
+                return Some((colon, i, i + 2));
+            }
+            return None;
+        }
+        if b == 10 {
+            return None;
+        }
+        if b == 58 && colon == n {
+            colon = i;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Enforces per-part header count budget (`headers_seen < max_headers`),
+/// matching `marbhttp-body/src/multipart.rs::MultipartDecoder`.
+#[total]
+pub fn validate_multipart_part_header_count(headers_seen: usize, max_headers: usize) -> bool
+    ensures { max_headers ≤ headers_seen → result ≡ false }
+    ensures { headers_seen < max_headers → result ≡ true }
+{
+    headers_seen < max_headers
+}
+
+/// Computes exact `(emit_len, keep_len)` byte conservation for streaming multipart body
+/// holdback (`holdback = boundary_len + 4`), guaranteeing `emit_len + keep_len == avail`,
+/// matching `marbhttp-body/src/multipart.rs::MultipartDecoder`.
+#[total]
+pub fn multipart_streaming_holdback_split(avail: usize, boundary_len: usize) -> (usize, usize)
+    requires { boundary_len ≤ 70 }
+    ensures { result.0 + result.1 ≡ avail }
+    ensures { result.1 ≤ boundary_len + 4 }
+    ensures { avail ≤ boundary_len + 4 → (result.0 ≡ 0) × (result.1 ≡ avail) }
+{
+    let holdback = boundary_len + 4;
+    if avail <= holdback {
+        (0, avail)
+    } else {
+        (avail - holdback, holdback)
+    }
+}
+
