@@ -47,6 +47,7 @@ struct ReqCtx<'a> {
     keep_alive: bool,
     is_head: bool,
     is_chunked: bool,
+    http_version: u8,
 }
 
 impl ReqCtx<'_> {
@@ -77,6 +78,10 @@ impl ReqCtx<'_> {
     fn origin_hdr<'b>(&self, raw: &'b [u8]) -> Option<&'b str> {
         self.origin_hdr.and_then(|(s, e)| std::str::from_utf8(&raw[s..e]).ok())
     }
+    #[inline]
+    fn is_http10(&self) -> bool {
+        self.http_version == 0
+    }
 }
 
 /// Dispatches a parsed & validated HTTP/1.x request to the matching `httpbin` route.
@@ -94,7 +99,20 @@ pub fn dispatch(stream: &mut TcpStream, state: &mut ConnState, outcome: &SecureO
     let origin_hdr = state.req.headers_slice().iter().find(|h| h.name.get(raw).is_some_and(|n| n.eq_ignore_ascii_case(b"Origin"))).map(|h| (h.value.off as usize, (h.value.off + h.value.len) as usize));
     let is_head = &raw[m_r.clone()] == b"HEAD";
 
-    let ctx = ReqCtx { head_len, method: (m_r.start, m_r.end), raw_target: (t_r.start, t_r.end), path_end, query_start, host, origin_hdr, peer_ip, keep_alive, is_head, is_chunked: outcome.is_chunked };
+    let ctx = ReqCtx {
+        head_len,
+        method: (m_r.start, m_r.end),
+        raw_target: (t_r.start, t_r.end),
+        path_end,
+        query_start,
+        host,
+        origin_hdr,
+        peer_ip,
+        keep_alive,
+        is_head,
+        is_chunked: outcome.is_chunked,
+        http_version: outcome.version,
+    };
 
     // /dump/request answers EVERY HTTP method (including OPTIONS, MKCOL, etc.)
     if ctx.path(&state.read_buf) == "/dump/request" {
@@ -285,7 +303,7 @@ fn handle_dump_request(stream: &mut TcpStream, state: &mut ConnState, ctx: &ReqC
     let raw = &state.read_buf[..ctx.head_len];
     let method = ctx.method(raw).to_owned();
     let uri = ctx.raw_target(raw).to_owned();
-    let host = ctx.host(raw).to_owned();
+    let explicit_host = ctx.host.and_then(|(s, e)| std::str::from_utf8(&raw[s..e]).ok()).map(str::to_owned);
 
     let mut hdrs: Vec<(String, String)> = Vec::with_capacity(state.req.count);
     for (name_b, val_b) in state.req.headers_iter(raw) {
@@ -304,7 +322,11 @@ fn handle_dump_request(stream: &mut TcpStream, state: &mut ConnState, ctx: &ReqC
     hdrs.sort_by(|a, b| a.0.cmp(&b.0));
 
     state.json_buf.clear();
-    let _ = write!(state.json_buf, "{method} {uri} HTTP/1.1\r\nHost: {host}\r\n");
+    let ver_str = if ctx.is_http10() { "HTTP/1.0" } else { "HTTP/1.1" };
+    let _ = write!(state.json_buf, "{method} {uri} {ver_str}\r\n");
+    if let Some(ref host) = explicit_host {
+        let _ = write!(state.json_buf, "Host: {host}\r\n");
+    }
     if ctx.is_chunked {
         state.json_buf.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
     }
@@ -586,6 +608,17 @@ fn handle_stream_bytes(stream: &mut TcpStream, state: &mut ConnState, ctx: &ReqC
         None => Mt19937::from_entropy(),
     };
 
+    if ctx.is_http10() {
+        // RFC 9112 §6.1: never emit Transfer-Encoding: chunked to HTTP/1.0 clients.
+        write_response_head(state, ctx, 200, "application/octet-stream", Some(total), &[]);
+        if !ctx.is_head && total > 0 {
+            let start = state.resp_buf.len();
+            state.resp_buf.resize(start + total, 0);
+            rng.fill_py_bytes(&mut state.resp_buf[start..]);
+        }
+        return flush_resp(stream, state, ctx.keep_alive);
+    }
+
     write_response_head(state, ctx, 200, "application/octet-stream", None, &[("Transfer-Encoding", "chunked")]);
     if !ctx.is_head {
         let mut remaining = total;
@@ -659,7 +692,8 @@ fn handle_drip(stream: &mut TcpStream, state: &mut ConnState, ctx: &ReqCtx<'_>) 
         },
         None => 0.0,
     };
-    let chunked = query_param_first_ci(q, "chunked").is_some_and(|v| is_true_param(&v));
+    // RFC 9112 §6.1: never emit Transfer-Encoding: chunked to HTTP/1.0 clients.
+    let chunked = !ctx.is_http10() && query_param_first_ci(q, "chunked").is_some_and(|v| is_true_param(&v));
 
     let delay = whole_milliseconds(raw_delay);
     let duration = whole_milliseconds(raw_duration);

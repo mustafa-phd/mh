@@ -1,4 +1,4 @@
-//! Ultra-fast, full-parity `marbhttp`-backed `httpbin` HTTP/1.1 server.
+//! Ultra-fast, full-parity `marbhttp`-backed `httpbin` HTTP/1.x (HTTP/1.0 & HTTP/1.1) server.
 
 pub mod assets;
 pub mod handlers;
@@ -233,10 +233,15 @@ fn handle_connection(mut stream: TcpStream, peer: SocketAddr) {
         };
 
         let head_len = outcome.consumed;
+        // Defense-in-depth for RFC 9112 §6.1 / CWE-444: reject Transfer-Encoding on HTTP/1.0.
+        if outcome.version == 0 && outcome.is_chunked {
+            write_error_response(&mut stream, &mut state, 400, "Bad Request");
+            return;
+        }
         let keep_alive = outcome.should_keep_alive();
 
-        // Handle Expect: 100-continue before reading request body
-        if outcome.has_expect_100_continue() && stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() {
+        // Handle Expect: 100-continue before reading request body (RFC 9110 §10.1.1: never send 100 Continue to HTTP/1.0)
+        if outcome.version >= 1 && outcome.has_expect_100_continue() && stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() {
             return;
         }
 
