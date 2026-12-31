@@ -631,11 +631,13 @@ fn proto_preference_rank(preferred: &[&[u8]], alpn: Option<&[u8]>) -> Option<usi
     preferred.iter().position(|&p| p == proto)
 }
 
-/// Parses an RFC 8336 / RFC 9412 ASCII origin serialization (`scheme://host[:port]`) into an [`OriginKey`].
+/// Parses an RFC 8336 / RFC 9412 ASCII `https` origin serialization (`https://host[:port]`) into an [`OriginKey`].
+///
+/// Non-`https` schemes are rejected per RFC 8336 §2.1.
 fn parse_ascii_origin(raw: &[u8]) -> Option<OriginKey> {
     let sep = raw.windows(3).position(|w| w == b"://")?;
     let scheme = &raw[..sep];
-    if scheme.is_empty() || !scheme.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
+    if !scheme.eq_ignore_ascii_case(b"https") {
         return None;
     }
     let rest = &raw[sep + 3..];
@@ -647,18 +649,7 @@ fn parse_ascii_origin(raw: &[u8]) -> Option<OriginKey> {
     if host.is_empty() {
         return None;
     }
-    let port = match auth.port {
-        Some(p) => p,
-        None => {
-            if scheme.eq_ignore_ascii_case(b"https") {
-                443
-            } else if scheme.eq_ignore_ascii_case(b"http") {
-                80
-            } else {
-                return None;
-            }
-        }
-    };
+    let port = auth.port.unwrap_or(443);
     Some(OriginKey::new(scheme, host, port))
 }
 
@@ -1213,16 +1204,23 @@ impl<T> ConnectionPool<T> {
         best.map(|(id, _)| id)
     }
 
-    /// Finds an existing non-draining multiplexed connection with available stream capacity that
-    /// advertised `key.origin()` via RFC 8336 / RFC 9412 `ORIGIN`, strictly enforcing matching
-    /// `tls_context_id`, `proxy`, (when specified) `alpn`, and RFC 8336 origin-set authority.
+    /// Finds an existing non-draining HTTPS multiplexed connection with available stream capacity that
+    /// advertised `key.origin()` via RFC 8336 / RFC 9412 `ORIGIN`, strictly enforcing `https`-only
+    /// same-scheme coalescing, matching `tls_context_id`, `proxy`, (when specified) `alpn`, and
+    /// RFC 8336 origin-set authority.
     pub fn find_coalesced_mux(&self, key: &PoolKey) -> Option<MuxConnId> {
+        if key.origin().scheme() != b"https" {
+            return None;
+        }
         let candidates = self.coalesce_index.get(key.origin())?;
         let mut best: Option<(MuxConnId, usize)> = None;
         for &id in candidates {
             let Some(entry) = self.mux_conns.get(&id) else {
                 continue;
             };
+            if entry.key.0.origin().scheme() != key.origin().scheme() {
+                continue;
+            }
             if entry.state != MuxConnState::Active || entry.active_streams >= entry.max_streams || !entry.is_authoritative_for(key.origin()) {
                 continue;
             }
@@ -1300,9 +1298,11 @@ impl<T> ConnectionPool<T> {
     /// Registers a newly established multiplexed H2/H3 connection `conn` under `key` with negotiated
     /// `max_streams` and `initial_streams` in-flight streams (typically `1` after [`MuxAcquireOutcome::NeedNew`]).
     ///
-    /// Automatically enforces [`PoolConfig::max_total_mux`] via O(1) idle multiplexed eviction and
-    /// converts one pending dial slot for `key` if present. Returns `Err(conn)` if the pool is
-    /// draining or at its global multiplexed capacity with no idle multiplexed connection to evict.
+    /// Automatically enforces [`PoolConfig::max_active_per_origin`] (when no prior pending dial slot
+    /// was reserved) and [`PoolConfig::max_total_mux`] via O(1) idle multiplexed eviction, converting
+    /// one pending dial slot for `key` if present. Returns `Err(conn)` if the pool is draining,
+    /// `key` is at its per-origin active limit without a prior reservation, or the pool is at its
+    /// global multiplexed capacity with no idle multiplexed connection to evict.
     #[inline]
     pub fn register_mux_conn(&mut self, key: &PoolKey, conn: T, max_streams: usize, initial_streams: usize, now_secs: u64) -> Result<MuxConnId, T> {
         self.register_mux_conn_evicting(key, conn, max_streams, initial_streams, now_secs).map(|(id, _)| id)
@@ -1311,10 +1311,20 @@ impl<T> ConnectionPool<T> {
     /// Registers a newly established multiplexed H2/H3 connection `conn` under `key`, returning both
     /// its [`MuxConnId`] and any oldest idle multiplexed connection evicted in O(1) to satisfy
     /// [`PoolConfig::max_total_mux`].
+    ///
+    /// Enforces [`PoolConfig::max_active_per_origin`] when no prior pending dial reservation exists
+    /// for `key`, returning `Err(conn)` without evicting other origins' idle connections.
     pub fn register_mux_conn_evicting(&mut self, key: &PoolKey, conn: T, max_streams: usize, initial_streams: usize, now_secs: u64) -> Result<(MuxConnId, Option<T>), T> {
         if self.draining || self.config.max_total_mux == 0 {
             self.discard_mux_dial(key);
             return Err(conn);
+        }
+        let has_pending_dial = self.buckets.get(&key.as_ref_key() as &dyn PoolKeyLike).is_some_and(|b| b.pending_mux_dials > 0);
+        if !has_pending_dial {
+            let at_origin_limit = self.config.max_active_per_origin == 0 || self.buckets.get(&key.as_ref_key() as &dyn PoolKeyLike).is_some_and(|b| b.total_active_slots() >= self.config.max_active_per_origin);
+            if at_origin_limit {
+                return Err(conn);
+            }
         }
         let mut evicted_idle = None;
         if self.mux_conns.len() >= self.config.max_total_mux {
@@ -1510,15 +1520,22 @@ impl<T> ConnectionPool<T> {
     // ORIGIN coalescing & AltSvcCache integration
     // ------------------------------------------------------------------------
 
-    /// Registers additional authoritative origins that multiplexed connection `id` may serve
-    /// (e.g. from TLS SAN + DNS or an RFC 8336 / RFC 9412 `ORIGIN` frame).
+    /// Registers additional authoritative `https` origins that an HTTPS multiplexed connection `id`
+    /// may serve (e.g. from TLS SAN + DNS or an RFC 8336 / RFC 9412 `ORIGIN` frame).
     ///
-    /// Returns `false` if `id` is not found in the pool.
+    /// Non-`https` origins are ignored, and non-`https` connections cannot participate in coalescing.
+    /// Returns `false` if `id` is not found in the pool or is not an `https` connection.
     pub fn register_coalesced_origins(&mut self, id: MuxConnId, origins: &[OriginKey]) -> bool {
         let Some(entry) = self.mux_conns.get_mut(&id) else {
             return false;
         };
+        if entry.key.0.origin().scheme() != b"https" {
+            return false;
+        }
         for origin in origins {
+            if origin.scheme() != b"https" {
+                continue;
+            }
             if !entry.coalesced_origins.contains(origin) {
                 entry.coalesced_origins.push(origin.clone());
                 self.coalesce_index.entry(origin.clone()).or_default().insert(id);
@@ -1528,17 +1545,25 @@ impl<T> ConnectionPool<T> {
     }
 
     /// Parses an RFC 8336 (HTTP/2) or RFC 9412 (HTTP/3) `ORIGIN` frame payload and updates the
-    /// Origin Set for multiplexed connection `id`.
+    /// Origin Set for HTTPS multiplexed connection `id`.
     ///
-    /// Per RFC 8336 §2.3-2.4:
-    /// - Receiving an `ORIGIN` frame (even with an empty payload) initializes the connection's
-    ///   Origin Set, suppressing implicit authority for the connection's default origin unless
-    ///   explicitly listed in an `ORIGIN` frame.
-    /// - Individual unparseable or unknown-scheme origin entries are ignored.
+    /// Per RFC 8336 §2.1, §2.3-2.4:
+    /// - Unknown connection IDs and non-`https` (cleartext) connections are ignored immediately
+    ///   without parsing or allocating, and cleartext connections never participate in coalescing.
+    /// - Receiving an `ORIGIN` frame on an `https` connection (even with an empty payload)
+    ///   initializes the connection's Origin Set, suppressing implicit authority for the
+    ///   connection's default origin unless explicitly listed in an `ORIGIN` frame.
+    /// - Individual unparseable or non-`https` origin entries are ignored.
     ///
-    /// Returns the number of newly registered origins, or [`OriginPayloadError::Truncated`] if the
-    /// length-prefixed frame payload is truncated.
+    /// Returns the number of newly registered `https` origins, or [`OriginPayloadError::Truncated`]
+    /// if the length-prefixed frame payload on a tracked `https` connection is truncated.
     pub fn register_coalesced_origin_frame(&mut self, id: MuxConnId, origin_frame_payload: &[u8]) -> Result<usize, OriginPayloadError> {
+        let Some(entry) = self.mux_conns.get(&id) else {
+            return Ok(0);
+        };
+        if entry.key.0.origin().scheme() != b"https" {
+            return Ok(0);
+        }
         let mut parsed = Vec::new();
         for item in OriginPayloadIter::new(origin_frame_payload) {
             let raw = item?;
