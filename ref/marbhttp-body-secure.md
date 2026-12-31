@@ -19,11 +19,11 @@ marbhttp-body-secure/
 ├── src/
 │   ├── lib.rs       (1,154 lines) # SecureBodyConfig, SecureAllowlistConfig, TrailerAllowlist wrapper,
 │   │                              # SecureDecompressionConfig, Secure*Decoder/Encoder/Reader/Writer aliases
-│   ├── multipart.rs   (367 lines) # SecureMultipartConfig, SecureMultipartEncodePolicy, random boundary gen
-│   ├── form.rs        (110 lines) # SecureFormConfig, SecureFormDecoder/Encoder/Reader/Writer
-│   ├── sse.rs         (160 lines) # SecureSseConfig, SecureSseEncodePolicy, SecureSseDecoder/Encoder/Reader/Writer
-│   ├── timeout.rs     (577 lines) # BodyClock, StdMonotonicClock, BodyTimeoutGuard, TimeoutBody, TimeoutReader
-│   └── digest.rs      (409 lines) # constant_time_eq, DigestVerifier, VerifyDigestBody, VerifyDigestReader
+│   ├── multipart.rs   (312 lines) # SecureMultipartConfig, SecureMultipartEncodePolicy, random boundary gen
+│   ├── form.rs         (93 lines) # SecureFormConfig, SecureFormDecoder/Encoder/Reader/Writer
+│   ├── sse.rs         (119 lines) # SecureSseConfig, SecureSseEncodePolicy, SecureSseDecoder/Encoder/Reader/Writer
+│   ├── timeout.rs     (599 lines) # BodyClock, StdMonotonicClock, BodyTimeoutGuard (inline u64 fast path), TimeoutBody/Reader
+│   └── digest.rs      (390 lines) # constant_time_eq, DigestVerifier, VerifyDigestBody, VerifyDigestReader
 └── tests/ (7 integration test files + common/ + mp_common/)
 ```
 
@@ -60,31 +60,31 @@ marbhttp-body-secure/
     - Bounded `max_encoding_depth` (prevents nested `gzip, gzip, gzip, ...` chains).
     - Explicit `AllowedEncodings` bitmask.
 
-### 2. `src/multipart.rs` (367 lines) — Hardened Multipart Decoding & Encoding
-- **`SecureMultipartConfig`** (`multipart.rs:27`): Fail-closed limits (`with_limits`, `with_strict_no_underscores`, `with_max_header_name`) plugged into `SecureMultipartDecoder`.
-- **`SecureMultipartEncodePolicy`** (`multipart.rs:113`, `CHARGE_SYNTHETIC_HEADERS`): Enforces header/part/body bounds and CRLF-injection checks on outbound multipart streams.
-- **`SecureMultipartEncoder`** (`multipart.rs:215`): Supports deterministic or CSPRNG boundaries (`from_random_bytes`, `try_from_random_bytes`, `with_random_boundary`, `try_with_random_boundary`), wire-length precomputation (`form_data_wire_len`, `byteranges_wire_len`), and `std::io` conversion (`into_writer`).
+### 2. `src/multipart.rs` (312 lines) — Hardened Multipart Decoding & Encoding
+- **`SecureMultipartConfig`**: Fail-closed limits (`with_limits`, `with_strict_no_underscores`, `with_max_header_name`) plugged into `SecureMultipartDecoder`.
+- **`SecureMultipartEncodePolicy`** (`CHARGE_SYNTHETIC_HEADERS`): Enforces header/part/body bounds and CRLF-injection checks on outbound multipart streams (deduplicated with `marbhttp-body` pull-stream/encoder helpers in PR `#787`).
+- **`SecureMultipartEncoder`**: Supports deterministic or CSPRNG boundaries (`from_random_bytes`, `try_from_random_bytes`, `with_random_boundary`, `try_with_random_boundary`), wire-length precomputation (`form_data_wire_len`, `byteranges_wire_len`), and `std::io` conversion (`into_writer`).
 - **Adapters**: `SecureMultipartReader`, `SecureMultipartField`, `SecureMultipartWriter`, `SecureMultipartPartWriter`, `MultipartBody`, `SecureMultipartBodyBuilder`, `SecureBodyMultipart`, `SecureBodyMultipartField`.
 
-### 3. `src/form.rs` (110 lines) — Hardened URL-Encoded Forms
-- **`SecureFormConfig`** (`form.rs:22`): Fail-closed field count, key/value byte length, and total body limits (`new`, `with_limits`).
+### 3. `src/form.rs` (93 lines) — Hardened URL-Encoded Forms
+- **`SecureFormConfig`**: Fail-closed field count, key/value byte length, and total body limits (`new`, `with_limits`).
 - **Types**: `SecureFormDecoder`, `SecureFormEncoder` (`into_inner`, `into_writer`), `SecureFormReader<R, const BUF: usize = 4096>`, `SecureFormWriter<W>`.
 
-### 4. `src/sse.rs` (160 lines) — Hardened Server-Sent Events
-- **`SecureSseConfig`** (`sse.rs:22`): Bounds line length, event byte size, field count, and total stream bytes (`new`, `with_limits`).
-- **`SecureSseEncodePolicy`** (`sse.rs:53`) & **`SecureSseEncoder`** (`sse.rs:84`): Rejects embedded CR/LF/NUL injection in SSE `event:` / `id:` fields.
+### 4. `src/sse.rs` (119 lines) — Hardened Server-Sent Events
+- **`SecureSseConfig`**: Bounds line length, event byte size, field count, and total stream bytes (`new`, `with_limits`).
+- **`SecureSseEncodePolicy`** & **`SecureSseEncoder`**: Rejects embedded CR/LF/NUL injection in SSE `event:` / `id:` fields.
 - **Types**: `SecureSseDecoder`, `SecureSseEventDecoder`, `SecureSseReader`, `SecureBodySse`, `SecureSseBody`, `SecureSseWriter`.
 
-### 5. `src/timeout.rs` (577 lines) — Slow-Body DoS Protection
+### 5. `src/timeout.rs` (599 lines) — Slow-Body DoS Protection
 - **Clock Abstraction (`no_std` compatible)**:
-  - `BodyClock` trait (`timeout.rs:30`) returning monotonic elapsed timestamps.
-  - `StdMonotonicClock` (`timeout.rs:45`, `std`): Backed by `std::time::Instant`.
+  - `BodyClock` trait returning monotonic elapsed timestamps.
+  - `StdMonotonicClock` (`std`): Backed by `std::time::Instant`.
 - **State Machine**:
-  - `BodyTimeoutGuard` (`timeout.rs:140`, `UNINIT_SUBSEC` sentinel): Tracks total elapsed time, per-read idle duration, and rolling minimum throughput (`check`, `record_progress`, `bytes_received`, `latched_error`, `reset`). Latches timeout errors permanently once triggered.
-  - `SecureTimeoutConfig` (`timeout.rs:516`): Factory (`guard`, `wrap_body`, `wrap_body_std`, `wrap_reader`).
+  - `BodyTimeoutGuard` (`UNINIT_SUBSEC` sentinel): Tracks total elapsed time, per-read idle duration, and rolling minimum throughput with an inline `u64` throughput fast path (PR `#762`) (`check`, `record_progress`, `bytes_received`, `latched_error`, `reset`). Latches timeout errors permanently once triggered.
+  - `SecureTimeoutConfig`: Factory (`guard`, `wrap_body`, `wrap_body_std`, `wrap_reader`).
 - **Wrappers**: `TimeoutBody<B, C>` (`TimeoutBodyError<E>`) and `TimeoutReader<R, C = StdMonotonicClock>`.
 
-### 6. `src/digest.rs` (409 lines) — Constant-Time RFC 9530 Digest Verification
+### 6. `src/digest.rs` (390 lines) — Constant-Time RFC 9530 Digest Verification
 - **`constant_time_eq(a: &[u8], b: &[u8]) -> bool`** (`digest.rs:61`): Pure-safe bitwise XOR accumulator preventing timing side-channels when comparing SHA-256 / SHA-512 digests.
 - **`DigestVerifier`** (`digest.rs:101`): Constructed via `from_content_digest`, `from_repr_digest`, or `from_entries`; streams bytes through `update` and validates all expected digests on `verify` (`DigestVerifyError`).
 - **Streaming Wrappers**: `VerifyDigestBody<B>` (`VerifyDigestBodyError<E>`) and `VerifyDigestReader<R>` (`std`) verify integrity automatically on EOF before returning completion.
