@@ -741,6 +741,12 @@ impl WebTransportSession {
     }
 
     #[inline(always)]
+    const fn ensure_stream_dir(&self, stream_id: u64, allowed: bool) -> Result<(), H2Error> {
+        ensure!(stream_id <= MAX_VARINT && allowed, H2Error::StreamProtocolError);
+        Ok(())
+    }
+
+    #[inline(always)]
     const fn local_opened_seq(&self, stream_id: u64) -> u64 {
         if wt_stream_is_bidi(stream_id) {
             self.next_local_bidi_seq
@@ -768,6 +774,25 @@ impl WebTransportSession {
         if self.streams.get(stream_id).is_some_and(|e| e.is_closed()) {
             self.streams.remove(stream_id);
         }
+    }
+
+    #[inline]
+    fn close_session_state(&mut self, error_code: u32) {
+        self.state = WebTransportSessionState::Closed;
+        self.close_error_code = Some(error_code);
+        self.streams.clear();
+    }
+
+    #[inline]
+    fn update_tracked_stream(&mut self, stream_id: u64, reclaim: bool, f: impl FnOnce(&mut WtStreamEntry)) -> Result<(), H2Error> {
+        self.check_stream_id_bounds(stream_id)?;
+        if let Some(entry) = self.streams.get_mut(stream_id) {
+            f(entry);
+            if reclaim {
+                self.reclaim_if_closed(stream_id);
+            }
+        }
+        Ok(())
     }
 
     fn ensure_recv_stream_entry(&mut self, stream_id: u64) -> Result<&mut WtStreamEntry, H2Error> {
@@ -817,7 +842,7 @@ impl WebTransportSession {
                 Ok(())
             }
             WtCapsule::Stream { stream_id, data, fin } => {
-                ensure!(stream_id <= MAX_VARINT && self.can_receive_on(stream_id), H2Error::StreamProtocolError);
+                self.ensure_stream_dir(stream_id, self.can_receive_on(stream_id))?;
                 let data_len = data.len() as u64;
                 let next_session_recv = self.session_recv_bytes.checked_add(data_len).ok_or(H2Error::FlowControlError)?;
                 ensure!(next_session_recv <= self.local_max_data, H2Error::FlowControlError);
@@ -826,9 +851,7 @@ impl WebTransportSession {
                 let next_stream_recv = entry.recv_bytes.checked_add(data_len).ok_or(H2Error::StreamFlowControlError)?;
                 ensure!(next_stream_recv <= entry.recv_max_data, H2Error::StreamFlowControlError);
                 entry.recv_bytes = next_stream_recv;
-                if fin {
-                    entry.recv_fin = true;
-                }
+                entry.recv_fin |= fin;
                 self.session_recv_bytes = next_session_recv;
                 if fin {
                     self.reclaim_if_closed(stream_id);
@@ -836,27 +859,21 @@ impl WebTransportSession {
                 Ok(())
             }
             WtCapsule::ResetStream { stream_id, error_code } => {
-                ensure!(stream_id <= MAX_VARINT && self.can_receive_on(stream_id), H2Error::StreamProtocolError);
-                self.check_stream_id_bounds(stream_id)?;
-                if let Some(entry) = self.streams.get_mut(stream_id) {
+                self.ensure_stream_dir(stream_id, self.can_receive_on(stream_id))?;
+                self.update_tracked_stream(stream_id, true, |entry| {
                     if entry.recv_reset.is_none() {
                         entry.recv_reset = Some(error_code);
                         entry.recv_fin = true;
                     }
-                    self.reclaim_if_closed(stream_id);
-                }
-                Ok(())
+                })
             }
             WtCapsule::StopSending { stream_id, error_code } => {
-                ensure!(stream_id <= MAX_VARINT && self.can_send_on(stream_id), H2Error::StreamProtocolError);
-                self.check_stream_id_bounds(stream_id)?;
-                if let Some(entry) = self.streams.get_mut(stream_id) {
+                self.ensure_stream_dir(stream_id, self.can_send_on(stream_id))?;
+                self.update_tracked_stream(stream_id, true, |entry| {
                     if entry.send_stopped.is_none() {
                         entry.send_stopped = Some(error_code);
                     }
-                    self.reclaim_if_closed(stream_id);
-                }
-                Ok(())
+                })
             }
             WtCapsule::MaxData { max_data } => {
                 ensure!(max_data <= MAX_VARINT, H2Error::CapsuleError);
@@ -864,12 +881,8 @@ impl WebTransportSession {
                 Ok(())
             }
             WtCapsule::MaxStreamData { stream_id, max_stream_data } => {
-                ensure!(stream_id <= MAX_VARINT && max_stream_data <= MAX_VARINT && self.can_send_on(stream_id), H2Error::StreamProtocolError);
-                self.check_stream_id_bounds(stream_id)?;
-                if let Some(entry) = self.streams.get_mut(stream_id) {
-                    entry.send_max_data = entry.send_max_data.max(max_stream_data);
-                }
-                Ok(())
+                self.ensure_stream_dir(stream_id, max_stream_data <= MAX_VARINT && self.can_send_on(stream_id))?;
+                self.update_tracked_stream(stream_id, false, |entry| entry.send_max_data = entry.send_max_data.max(max_stream_data))
             }
             WtCapsule::MaxStreams { bidi, max_streams } => {
                 ensure!(max_streams <= WT_MAX_STREAMS_LIMIT, H2Error::CapsuleError);
@@ -884,19 +897,14 @@ impl WebTransportSession {
                 ensure!(max_data <= MAX_VARINT, H2Error::CapsuleError);
                 Ok(())
             }
-            WtCapsule::StreamDataBlocked { stream_id, max_stream_data } => {
-                ensure!(stream_id <= MAX_VARINT && max_stream_data <= MAX_VARINT && self.can_receive_on(stream_id), H2Error::StreamProtocolError);
-                Ok(())
-            }
+            WtCapsule::StreamDataBlocked { stream_id, max_stream_data } => self.ensure_stream_dir(stream_id, max_stream_data <= MAX_VARINT && self.can_receive_on(stream_id)),
             WtCapsule::StreamsBlocked { max_streams, .. } => {
                 ensure!(max_streams <= WT_MAX_STREAMS_LIMIT, H2Error::CapsuleError);
                 Ok(())
             }
             WtCapsule::CloseSession { error_code, message } => {
                 validate_close_message(message)?;
-                self.state = WebTransportSessionState::Closed;
-                self.close_error_code = Some(error_code);
-                self.streams.clear();
+                self.close_session_state(error_code);
                 Ok(())
             }
             WtCapsule::DrainSession {} => {
@@ -920,26 +928,19 @@ impl WebTransportSession {
     /// Transactionally validates flow-control windows, encodes a `WT_STREAM` capsule into `out`, and commits send counters.
     pub fn send_stream_capsule<S: ByteSink + ?Sized>(&mut self, stream_id: u64, data: &[u8], fin: bool, out: &mut S) -> Result<usize, H2Error> {
         self.ensure_open()?;
-        ensure!(stream_id <= MAX_VARINT && self.can_send_on(stream_id), H2Error::StreamProtocolError);
+        self.ensure_stream_dir(stream_id, self.can_send_on(stream_id))?;
         let data_len = data.len() as u64;
         let next_session_send = self.session_send_bytes.checked_add(data_len).ok_or(H2Error::FlowControlError)?;
         ensure!(next_session_send <= self.peer_max_data, H2Error::FlowControlError);
-        let entry = match self.streams.get(stream_id).copied() {
-            Some(entry) => entry,
-            None => {
-                let err = if self.is_local_stream(stream_id) && (stream_id >> 2) < self.local_opened_seq(stream_id) { H2Error::StreamClosed } else { H2Error::InvalidStreamId };
-                return Err(err);
-            }
-        };
+        let entry =
+            self.streams.get(stream_id).copied().ok_or_else(|| if self.is_local_stream(stream_id) && (stream_id >> 2) < self.local_opened_seq(stream_id) { H2Error::StreamClosed } else { H2Error::InvalidStreamId })?;
         ensure!(!entry.send_fin && entry.send_stopped.is_none(), H2Error::StreamClosed);
         let next_stream_send = entry.send_bytes.checked_add(data_len).ok_or(H2Error::StreamFlowControlError)?;
         ensure!(next_stream_send <= entry.send_max_data, H2Error::StreamFlowControlError);
         let w = encode_wt_capsule(&WtCapsule::Stream { stream_id, data, fin }, out)?;
         if let Some(e) = self.streams.get_mut(stream_id) {
             e.send_bytes = next_stream_send;
-            if fin {
-                e.send_fin = true;
-            }
+            e.send_fin |= fin;
         }
         self.session_send_bytes = next_session_send;
         if fin {
@@ -951,7 +952,7 @@ impl WebTransportSession {
     /// Transactionally encodes a `WT_RESET_STREAM` capsule into `out` and marks the local send side closed.
     pub fn send_reset_stream_capsule<S: ByteSink + ?Sized>(&mut self, stream_id: u64, error_code: u64, out: &mut S) -> Result<usize, H2Error> {
         self.ensure_open()?;
-        ensure!(stream_id <= MAX_VARINT && self.can_send_on(stream_id), H2Error::StreamProtocolError);
+        self.ensure_stream_dir(stream_id, self.can_send_on(stream_id))?;
         let w = encode_wt_capsule(&WtCapsule::ResetStream { stream_id, error_code }, out)?;
         if let Some(e) = self.streams.get_mut(stream_id) {
             e.send_fin = true;
@@ -963,7 +964,7 @@ impl WebTransportSession {
     /// Transactionally encodes a `WT_STOP_SENDING` capsule into `out`.
     pub fn send_stop_sending_capsule<S: ByteSink + ?Sized>(&mut self, stream_id: u64, error_code: u64, out: &mut S) -> Result<usize, H2Error> {
         self.ensure_open()?;
-        ensure!(stream_id <= MAX_VARINT && self.can_receive_on(stream_id), H2Error::StreamProtocolError);
+        self.ensure_stream_dir(stream_id, self.can_receive_on(stream_id))?;
         encode_wt_capsule(&WtCapsule::StopSending { stream_id, error_code }, out)
     }
 
@@ -1019,9 +1020,7 @@ impl WebTransportSession {
     pub fn send_close_session<S: ByteSink + ?Sized>(&mut self, error_code: u32, message: &[u8], out: &mut S) -> Result<usize, H2Error> {
         self.ensure_open()?;
         let w = encode_wt_capsule(&WtCapsule::CloseSession { error_code, message }, out)?;
-        self.state = WebTransportSessionState::Closed;
-        self.close_error_code = Some(error_code);
-        self.streams.clear();
+        self.close_session_state(error_code);
         Ok(w)
     }
 }

@@ -28,6 +28,40 @@ fn rotate_bucket<S: ?Sized>(b: &mut UrgencyBuckets<u32>, u: usize, slot: u32, st
     }
 }
 
+pub(crate) struct SmallBuf<T: Copy, const N: usize> {
+    inline: [T; N],
+    len: usize,
+    spill: Vec<T>,
+}
+impl<T: Copy, const N: usize> SmallBuf<T, N> {
+    #[inline(always)]
+    pub(crate) const fn new(init: T) -> Self {
+        Self { inline: [init; N], len: 0, spill: Vec::new() }
+    }
+    #[inline(always)]
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    #[inline(always)]
+    pub(crate) fn push(&mut self, item: T) {
+        if self.len < N {
+            self.inline[self.len] = item;
+            self.len += 1;
+        } else {
+            self.spill.push(item);
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn for_each(self, mut f: impl FnMut(T)) {
+        for &item in &self.inline[..self.len] {
+            f(item);
+        }
+        for item in self.spill {
+            f(item);
+        }
+    }
+}
+
 /// Bounded O(1) writable-only RFC 9218 §9 priority scheduler using a reusable slab, intrusive urgency buckets (`0..=7`), and O(1) blocked-stream unlinking.
 ///
 /// ```
@@ -97,29 +131,19 @@ impl PriorityScheduler {
                 let _ = self.inner.reprioritize(sid, conn.stream_priority(sid));
             }
         }) {
-            let mut stack = [(0u32, StreamPriority::DEFAULT); 64];
-            let mut stack_len = 0usize;
-            let mut spill = Vec::new();
+            let mut reprio = SmallBuf::<_, 64>::new((0u32, StreamPriority::DEFAULT));
             self.inner.move_blocked_to_pending_recheck();
             self.inner.drain_pending_recheck(|sid| match conn.stream_sched_info(sid) {
                 Some((StreamState::Open | StreamState::HalfClosedRemote, prio, send_win)) if send_win > 0 => {
-                    if stack_len < stack.len() {
-                        stack[stack_len] = (sid, prio);
-                        stack_len += 1;
-                    } else {
-                        spill.push((sid, prio));
-                    }
+                    reprio.push((sid, prio));
                     PendingRecheckAction::Unblock
                 }
                 Some((StreamState::Open | StreamState::HalfClosedRemote, _, _)) => PendingRecheckAction::KeepBlocked,
                 _ => PendingRecheckAction::Remove,
             });
-            for &(sid, prio) in &stack[..stack_len] {
+            reprio.for_each(|(sid, prio)| {
                 let _ = self.inner.reprioritize(sid, prio);
-            }
-            for (sid, prio) in spill {
-                let _ = self.inner.reprioritize(sid, prio);
-            }
+            });
         }
         self.last_window_epoch = epoch;
     }
@@ -127,28 +151,16 @@ impl PriorityScheduler {
     #[inline(never)]
     fn restore_non_incremental_head(&mut self, sid: u32, prio: StreamPriority) {
         let _ = self.inner.reprioritize(sid, prio);
-        let mut stack = [(0u32, StreamPriority::DEFAULT); 32];
-        let mut stack_len = 0usize;
-        let mut spill = Vec::new();
+        let mut peers = SmallBuf::<_, 32>::new((0u32, StreamPriority::DEFAULT));
         while let Some(head) = self.inner.peek_next() {
             if head == sid {
                 break;
             }
-            if let Some((k, p)) = self.inner.pop_or_rotate_next(false, |_, _| StreamSelectAction::Select) {
-                if stack_len < stack.len() {
-                    stack[stack_len] = (k, p);
-                    stack_len += 1;
-                } else {
-                    spill.push((k, p));
-                }
+            if let Some(item) = self.inner.pop_or_rotate_next(false, |_, _| StreamSelectAction::Select) {
+                peers.push(item);
             }
         }
-        for &(k, p) in &stack[..stack_len] {
-            self.inner.push(k, p);
-        }
-        for (k, p) in spill {
-            self.inner.push(k, p);
-        }
+        peers.for_each(|(k, p)| self.inner.push(k, p));
     }
     #[doc = "Pops the next highest-priority writable stream in O(1) amortized using writable-only urgency queues with immediate unlinking of flow-control-blocked streams."]
     #[inline]
@@ -574,6 +586,52 @@ impl StreamOverflow {
         self.entries.reserve_exact(next - self.entries.len());
     }
     #[inline(always)]
+    fn pop_free_slot(&mut self, entry: StreamEntry) -> u32 {
+        let s = self.free_head;
+        let idx = (s as usize) - INLINE_SLOTS;
+        self.free_head = self.entries[idx].in_body_received;
+        self.entries[idx] = entry;
+        s
+    }
+    #[inline(always)]
+    fn append_monotonic(&mut self, sid: u32, entry: StreamEntry) -> u32 {
+        if self.entries.len() == self.head_idx {
+            self.first_sid = sid;
+            self.contiguous = true;
+        } else if sid != self.max_sid + 2 {
+            self.contiguous = false;
+        }
+        let slot = (INLINE_SLOTS + self.entries.len()) as u32;
+        self.entries.push(entry);
+        self.max_sid = sid;
+        slot
+    }
+    #[inline(always)]
+    fn try_insert_dir_fast(&mut self, sid: u32, entry: StreamEntry, count: u32) -> Option<u32> {
+        if !self.dir.is_allocated() || ((count as usize) + 1) >= self.dir.dir.len() {
+            return None;
+        }
+        let slot = if self.free_head != SLOT_NONE {
+            self.pop_free_slot(entry)
+        } else if self.entries.len() < self.entries.capacity() {
+            let s = (INLINE_SLOTS + self.entries.len()) as u32;
+            self.entries.push(entry);
+            s
+        } else {
+            return None;
+        };
+        if !self.active_links.is_empty() {
+            self.link_active(slot);
+        }
+        if sid > self.max_sid {
+            self.max_sid = sid;
+        }
+        let hash_seed = self.hash_seed;
+        self.record_dir(sid, slot, hash_seed);
+        (self.last_sid, self.last_slot) = (sid, slot);
+        Some(slot)
+    }
+    #[inline(always)]
     fn lookup_dir_or_index(&self, sid: u32) -> Option<u32> {
         self.dir.lookup(sid, |s| self.entries[(s as usize) - INLINE_SLOTS].sid)
     }
@@ -840,44 +898,12 @@ impl StreamTable {
         if self.inline_mask == FULL_INLINE_MASK {
             if let Some(ov) = self.overflow.as_deref_mut() {
                 if ov.fast_append && ov.entries.len() < ov.entries.capacity() && sid > ov.max_sid {
-                    if ov.max_sid == 0 || sid != ov.max_sid + 2 {
-                        if ov.entries.len() == ov.head_idx {
-                            ov.first_sid = sid;
-                            ov.contiguous = true;
-                        } else {
-                            ov.contiguous = false;
-                        }
-                    }
-                    let slot = (INLINE_SLOTS + ov.entries.len()) as u32;
-                    ov.entries.push(entry);
+                    let slot = ov.append_monotonic(sid, entry);
                     self.count += 1;
-                    ov.max_sid = sid;
                     return slot;
                 }
-                if ov.dir.is_allocated() && ((self.count as usize) + 1) < ov.dir.dir.len() {
-                    let slot = if ov.free_head != SLOT_NONE {
-                        let s = ov.free_head;
-                        let idx = (s as usize) - INLINE_SLOTS;
-                        ov.free_head = ov.entries[idx].in_body_received;
-                        ov.entries[idx] = entry;
-                        s
-                    } else if ov.entries.len() < ov.entries.capacity() {
-                        let s = (INLINE_SLOTS + ov.entries.len()) as u32;
-                        ov.entries.push(entry);
-                        s
-                    } else {
-                        return self.insert_new_request_slow(sid, entry, seed_hint);
-                    };
-                    if !ov.active_links.is_empty() {
-                        ov.link_active(slot);
-                    }
+                if let Some(slot) = ov.try_insert_dir_fast(sid, entry, self.count) {
                     self.count += 1;
-                    if sid > ov.max_sid {
-                        ov.max_sid = sid;
-                    }
-                    let hash_seed = ov.hash_seed;
-                    ov.record_dir(sid, slot, hash_seed);
-                    (ov.last_sid, ov.last_slot) = (sid, slot);
                     return slot;
                 }
             }
@@ -919,30 +945,8 @@ impl StreamTable {
             return s as u32;
         }
         if let Some(ov) = self.overflow.as_deref_mut() {
-            if ov.dir.is_allocated() && ((self.count as usize) + 1) < ov.dir.dir.len() {
-                let slot = if ov.free_head != SLOT_NONE {
-                    let s = ov.free_head;
-                    let idx = (s as usize) - INLINE_SLOTS;
-                    ov.free_head = ov.entries[idx].in_body_received;
-                    ov.entries[idx] = entry;
-                    s
-                } else if ov.entries.len() < ov.entries.capacity() {
-                    let s = (INLINE_SLOTS + ov.entries.len()) as u32;
-                    ov.entries.push(entry);
-                    s
-                } else {
-                    return self.insert_overflow(sid, entry, seed_hint);
-                };
-                if !ov.active_links.is_empty() {
-                    ov.link_active(slot);
-                }
+            if let Some(slot) = ov.try_insert_dir_fast(sid, entry, self.count) {
                 self.count += 1;
-                if sid > ov.max_sid {
-                    ov.max_sid = sid;
-                }
-                let hash_seed = ov.hash_seed;
-                ov.record_dir(sid, slot, hash_seed);
-                (ov.last_sid, ov.last_slot) = (sid, slot);
                 return slot;
             }
             if ov.free_head == SLOT_NONE
@@ -952,16 +956,8 @@ impl StreamTable {
                 && sid > ov.max_sid
                 && (ov.contiguous || ov.entries.len() == ov.head_idx || sid == ov.max_sid + 2)
             {
-                if ov.entries.len() == ov.head_idx {
-                    ov.first_sid = sid;
-                    ov.contiguous = true;
-                } else if sid != ov.max_sid + 2 {
-                    ov.contiguous = false;
-                }
-                let slot = (INLINE_SLOTS + ov.entries.len()) as u32;
-                ov.entries.push(entry);
+                let slot = ov.append_monotonic(sid, entry);
                 self.count += 1;
-                ov.max_sid = sid;
                 (ov.last_sid, ov.last_slot) = (sid, slot);
                 return slot;
             }
@@ -988,14 +984,8 @@ impl StreamTable {
             }
         }
         let slot = if ov.free_head != SLOT_NONE {
-            ov.sorted = false;
-            ov.contiguous = false;
-            ov.fast_append = false;
-            let s = ov.free_head;
-            let idx = (s as usize) - INLINE_SLOTS;
-            ov.free_head = ov.entries[idx].in_body_received;
-            ov.entries[idx] = entry;
-            s
+            (ov.sorted, ov.contiguous, ov.fast_append) = (false, false, false);
+            ov.pop_free_slot(entry)
         } else {
             if ov.entries.len() == ov.entries.capacity() {
                 ov.grow_entries();
