@@ -385,46 +385,8 @@ pub fn verify_http1_request_head(raw: &[u8], cfg: &SecureConfig) -> Result<Secur
     Ok(SecureOutcome::_from_meta(pos, method, path, ver, count, framing.finish(head, Some(method), Some(path), ver, None)?))
 }
 #[inline(always)]
-const fn swar_lower_name8(w: u64) -> bool {
-    (w & 0x8080_8080_8080_8080) == 0
-        && (((w.wrapping_add(0x1f1f_1f1f_1f1f_1f1f) & !w.wrapping_add(0x0505_0505_0505_0505))
-            | (w.wrapping_add(0x5050_5050_5050_5050) & !w.wrapping_add(0x4646_4646_4646_4646))
-            | !(w ^ 0x2d2d_2d2d_2d2d_2d2d).wrapping_add(0x7f7f_7f7f_7f7f_7f7f))
-            & 0x8080_8080_8080_8080)
-            == 0x8080_8080_8080_8080
-}
-#[inline(always)]
-const fn swar_lower_name4(w: u32) -> bool {
-    (w & 0x8080_8080) == 0
-        && (((w.wrapping_add(0x1f1f_1f1f) & !w.wrapping_add(0x0505_0505)) | (w.wrapping_add(0x5050_5050) & !w.wrapping_add(0x4646_4646)) | !(w ^ 0x2d2d_2d2d).wrapping_add(0x7f7f_7f7f)) & 0x8080_8080) == 0x8080_8080
-}
-#[inline(always)]
-fn bad_lower_name16(c: &[u8; 16]) -> bool {
-    let mut acc = 0u8;
-    for &b in c {
-        acc |= b.wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'0').saturating_sub(9)).min(b ^ b'-');
-    }
-    acc != 0
-}
-#[inline(always)]
-const fn is_lower_alpha_dash(b: u8) -> bool {
-    b.wrapping_sub(b'a') <= 25 || b.wrapping_sub(b'0') <= 9 || b == b'-'
-}
-#[inline(always)]
 fn lower_name_fast_ok(name: &[u8]) -> bool {
-    let len = name.len();
-    if len >= 16 {
-        let (chunks, rem) = name.as_chunks::<16>();
-        chunks.iter().all(|c| !bad_lower_name16(c)) && (rem.is_empty() || name.last_chunk::<16>().is_some_and(|c| !bad_lower_name16(c)))
-    } else if len >= 8 {
-        name.first_chunk::<8>().zip(name.last_chunk::<8>()).is_some_and(|(&a, &b)| swar_lower_name8(u64::from_ne_bytes(a)) && swar_lower_name8(u64::from_ne_bytes(b)))
-    } else if len >= 4 {
-        name.first_chunk::<4>().zip(name.last_chunk::<4>()).is_some_and(|(&a, &b)| swar_lower_name4(u32::from_ne_bytes(a)) && swar_lower_name4(u32::from_ne_bytes(b)))
-    } else if len > 0 {
-        is_lower_alpha_dash(name[0]) && is_lower_alpha_dash(name[len >> 1]) && is_lower_alpha_dash(name[len - 1])
-    } else {
-        false
-    }
+    crate::is_alnum_dash_fast::<true>(name)
 }
 #[doc = "Returns `true` when `name` is a non-empty lowercase RFC 9110 `tchar` header name without `'_'`."]
 #[inline]

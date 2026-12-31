@@ -129,26 +129,13 @@ fn scan_alt_entry_trusted(s: &[u8]) -> Option<(AltSvcEntry<'_>, usize)> {
         let pname = &s[i..peq];
         i = peq + 1;
         let pval = if s.get(i) == Some(&b'"') {
-            i += 1;
-            let vstart = i;
-            while i < s.len() {
-                if s[i] == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if s[i] == b'"' {
-                    break;
-                }
-                i += 1;
-            }
-            let q = &s[vstart..i];
-            i = (i + 1).min(s.len());
+            let end = _swar::scan_quoted_end(s, i + 1)?;
+            let q = &s[i + 1..end];
+            i = end + 1;
             q
         } else {
             let vstart = i;
-            while i < s.len() && !matches!(s[i], b';' | b',' | b' ' | b'\t') {
-                i += 1;
-            }
+            i = crate::scan_param_token_end_trusted(s, i);
             &s[vstart..i]
         };
         if pname.len() == 2 && eq_ascii_ci_fast(pname, b"ma") {
