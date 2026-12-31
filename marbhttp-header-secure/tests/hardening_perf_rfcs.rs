@@ -623,6 +623,138 @@ fn http_sig_rejects_crlf_injection_in_resolved_values() {
 }
 
 #[test]
+fn http_sig_param_mutation_invalidates_raw_params_and_serializes_canonically() {
+    let raw_inp = br#"sig1=("@query-param";name="a\"b\\c" "example-dict";req;key="k\"1\\2");keyid="kid\"1\\2";ext="v\"x\\y";created=1618884473;custom=42;flag;nonce="n\"1";alg="ed\"25519";tag="t\\1""#;
+    let parsed = SignatureInput::parse(raw_inp).unwrap();
+    let entry = parsed.get(b"sig1").unwrap();
+    assert!(entry.params.raw_params().is_some(), "unmodified parsed SignatureParams must retain raw_params");
+
+    // Direct field mutation must immediately invalidate raw_params() and drop stale extension params.
+    let mut field_mut = entry.params;
+    field_mut.created = Some(1_700_000_000);
+    assert!(field_mut.raw_params().is_none(), "direct field mutation must invalidate raw_params()");
+
+    let mut cleared_mut = entry.params;
+    cleared_mut.created = None;
+    assert!(cleared_mut.raw_params().is_none(), "clearing a field must invalidate raw_params()");
+
+    // Builder mutation (even with the same value) must invalidate raw_params() and emit canonical RFC 9421 order
+    // without resurrecting stale extension params or double-escaping untouched parsed string fields.
+    let same_val_builder = entry.params.with_created(1_618_884_473);
+    assert!(same_val_builder.raw_params().is_none(), "with_* builder must invalidate raw_params() even on same value");
+    let mut buf = [0u8; 512];
+    let mut sink = SliceSink::new(&mut buf);
+    encode_signature_input(b"sig1", &[ComponentId::derived(DerivedComponent::Method)], &same_val_builder, &mut sink).unwrap();
+    assert_eq!(sink.as_slice(), br#"sig1=("@method");created=1618884473;nonce="n\"1";alg="ed\"25519";keyid="kid\"1\\2";tag="t\\1""#);
+
+    let builder_mut = entry.params.with_created(1_700_000_000).with_tag(br#"fresh"tag"#);
+    assert!(builder_mut.raw_params().is_none());
+    sink.clear();
+    encode_signature_input(b"sig1", &[ComponentId::derived(DerivedComponent::Method)], &builder_mut, &mut sink).unwrap();
+    assert_eq!(sink.as_slice(), br#"sig1=("@method");created=1700000000;nonce="n\"1";alg="ed\"25519";keyid="kid\"1\\2";tag="fresh\"tag""#);
+
+    // ComponentId builder mutation must invalidate stale raw_params and emit canonical parameter order
+    // without double-escaping untouched parsed string fields.
+    let comps: Vec<_> = entry.components().collect::<Result<Vec<_>, _>>().unwrap();
+    let comp_mut_same_req = comps[1].with_req(true);
+    sink.clear();
+    comp_mut_same_req.encode(&mut sink).unwrap();
+    assert_eq!(sink.as_slice(), br#""example-dict";key="k\"1\\2";req"#);
+
+    let comp_mut_key = comps[1].with_key(br#"new"key"#);
+    sink.clear();
+    comp_mut_key.encode(&mut sink).unwrap();
+    assert_eq!(sink.as_slice(), br#""example-dict";key="new\"key";req"#);
+
+    // Mutating entry.params on a parsed SignatureInputEntry must be reflected in both
+    // encode_signature_params and encode_signature_base / encode_signature_base_with.
+    let mut mutated_entry = entry;
+    mutated_entry.params = mutated_entry.params.with_created(1_700_000_000).with_tag(br#"fresh"tag"#);
+    let expected_mut_params = br#"("@query-param";name="a\"b\\c" "example-dict";req;key="k\"1\\2");created=1700000000;nonce="n\"1";alg="ed\"25519";keyid="kid\"1\\2";tag="fresh\"tag""#;
+
+    sink.clear();
+    mutated_entry.encode_signature_params(&mut sink).unwrap();
+    assert_eq!(sink.as_slice(), expected_mut_params);
+
+    let mut base_buf = [0u8; 512];
+    let mut base_sink = SliceSink::new(&mut base_buf);
+    mutated_entry
+        .encode_signature_base(
+            |c| match c.name {
+                b"@query-param" => Some(b"val1".as_slice()),
+                b"example-dict" => Some(b"val2".as_slice()),
+                _ => None,
+            },
+            &mut base_sink,
+        )
+        .unwrap();
+    let expected_mut_base = br#""@query-param";name="a\"b\\c": val1
+"example-dict";req;key="k\"1\\2": val2
+"@signature-params": ("@query-param";name="a\"b\\c" "example-dict";req;key="k\"1\\2");created=1700000000;nonce="n\"1";alg="ed\"25519";keyid="kid\"1\\2";tag="fresh\"tag""#;
+    assert_eq!(base_sink.as_slice(), expected_mut_base);
+
+    // Invalid mutated parameter on entry must fail closed and roll back the sink atomically.
+    mutated_entry.params.created = Some(i64::MAX);
+    sink.clear();
+    assert_eq!(mutated_entry.encode_signature_params(&mut sink), Err(HttpSigError::InvalidParam));
+    assert!(sink.as_slice().is_empty());
+}
+
+#[test]
+fn http_sig_parse_rejects_duplicate_and_excessive_covered_components() {
+    use marbhttp_header_secure::http_sig::MAX_COVERED_COMPONENTS;
+
+    // Duplicate covered components must be rejected immediately by SignatureInput::parse and parse_signature_input.
+    for dup_raw in [
+        br#"sig1=("host" "host");created=100"#.as_slice(),
+        br#"sig1=("@method" "@method")"#.as_slice(),
+        br#"sig1=("example-dict";req;key="a" "example-dict";key="a";req)"#.as_slice(),
+        br#"sig1=("host"), sig2=("@method" "content-type" "@method")"#.as_slice(),
+    ] {
+        assert_eq!(SignatureInput::parse(dup_raw), Err(HttpSigError::DuplicateComponent), "expected DuplicateComponent for {:?}", core::str::from_utf8(dup_raw));
+        let mut saw_dup = false;
+        for item in parse_signature_input(dup_raw) {
+            if item == Err(HttpSigError::DuplicateComponent) {
+                saw_dup = true;
+                break;
+            }
+        }
+        assert!(saw_dup, "parse_signature_input must surface DuplicateComponent");
+    }
+
+    // Distinct components across separate labels or with distinct parameters remain valid.
+    assert!(SignatureInput::parse(br#"sig1=("host"), sig2=("host")"#).is_ok());
+    assert!(SignatureInput::parse(br#"sig1=("example-dict";key="a" "example-dict";key="b")"#).is_ok());
+
+    // encode_signature_input must also reject duplicate covered components.
+    let mut enc_buf = [0u8; 128];
+    let mut enc_sink = SliceSink::new(&mut enc_buf);
+    assert_eq!(encode_signature_input(b"sig1", &[ComponentId::field(b"host"), ComponentId::field(b"host")], &SignatureParams::new(), &mut enc_sink), Err(HttpSigError::DuplicateComponent));
+    assert!(enc_sink.as_slice().is_empty());
+
+    // Exactly MAX_COVERED_COMPONENTS distinct components must succeed; MAX_COVERED_COMPONENTS + 1 must be rejected immediately.
+    let build_header = |n: usize| {
+        let mut out = String::from("sig1=(");
+        for i in 0..n {
+            if i > 0 {
+                out.push(' ');
+            }
+            out.push_str(&format!("\"x-h{i}\""));
+        }
+        out.push_str(");created=100");
+        out.into_bytes()
+    };
+
+    let at_limit = build_header(MAX_COVERED_COMPONENTS);
+    let parsed_at_limit = SignatureInput::parse(&at_limit).unwrap();
+    assert_eq!(parsed_at_limit.get(b"sig1").unwrap().components().count(), MAX_COVERED_COMPONENTS);
+
+    let over_limit = build_header(MAX_COVERED_COMPONENTS + 1);
+    assert_eq!(SignatureInput::parse(&over_limit), Err(HttpSigError::InvalidComponent));
+    assert_eq!(parse_signature_input(&over_limit).next().unwrap(), Err(HttpSigError::InvalidComponent));
+}
+
+#[test]
 fn server_timing_quoted_desc_round_trip_no_double_escape() {
     // Parsed quoted desc containing escaped quotes and backslashes must round-trip identically without double-escaping.
     for wire in [br#"db;desc="cache \"miss\"""#.as_slice(), br#"db;dur=12.5;desc="a\\b \"c\"""#.as_slice(), br#"db;desc="token""#.as_slice(), br#"db;desc="""#.as_slice()] {

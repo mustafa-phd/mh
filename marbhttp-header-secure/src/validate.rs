@@ -1231,25 +1231,32 @@ pub fn validate_preparsed_request_headers(buf: &[u8], headers: &[Header], config
 pub(crate) fn finish_short_secure_headers(buf: &[u8], hdrs: &[Header], host: Option<Span>, code: Option<u16>, g: &SecureConfig) -> Option<SecureMetadata> {
     let (mut cl, mut flags) = (None, 0u32);
     for h in hdrs {
-        let (no, nl, val) = (h.name.off as usize, h.name.len as usize, h.value.as_slice(buf));
-        if nl == 10 && is_connection_name_10(buf, no) {
-            let b = match_conn_fast(val);
-            if (b & (FS_KA | FS_CLOSE)) == 0 {
-                return None;
+        let nl = h.name.len as usize;
+        match nl {
+            10 => {
+                let no = h.name.off as usize;
+                if is_connection_name_10(buf, no) {
+                    let b = match_conn_fast(h.value.as_slice(buf));
+                    if (b & (FS_KA | FS_CLOSE)) == 0 {
+                        return None;
+                    }
+                    flags |= b;
+                }
             }
-            flags |= b;
-        } else if nl == 14 {
-            let name = &buf[no..no + 14];
-            if _swar::is_content_length_14(name) {
-                if cl.is_some() || code.is_some_and(|c| c < 200 || c == 204) {
+            14 => {
+                let no = h.name.off as usize;
+                let name = &buf[no..no + 14];
+                if _swar::is_content_length_14(name) {
+                    if cl.is_some() || code.is_some_and(|c| c < 200 || c == 204) {
+                        return None;
+                    }
+                    cl = Some(parse_cl_fast(h.value.as_slice(buf), g.max_content_length)?);
+                } else if (name[0] | 0x20) == b'h' {
                     return None;
                 }
-                cl = Some(parse_cl_fast(val, g.max_content_length)?);
-            } else if (name[0] | 0x20) == b'h' {
-                return None;
             }
-        } else if matches!(nl, 6 | 7 | 17) && _swar::maybe_security_header_first(nl, buf[no]) {
-            return None;
+            6 | 7 | 17 if _swar::maybe_security_header_first(nl, buf[h.name.off as usize]) => return None,
+            _ => {}
         }
     }
     Some(SecureMetadata::_new(cl, false, host, None, false, ConnectionSignals(((flags >> 13) & 0x7) as u8)))
