@@ -666,7 +666,7 @@ impl H2Connection {
             ensure!(entry.state != StreamState::ReservedRemote, H2Error::ProtocolError);
             let is_reserved_local = entry.state == StreamState::ReservedLocal;
             let eff_send = if is_reserved_local { (entry.send_window as i64) + ((remote_iws as i64) - (entry.recv_window as i64)) } else { entry.send_window as i64 };
-            let (was_blocked, u, ready, next) = (eff_send <= 0, entry.priority.urgency.min(7) as usize, entry.is_data_ready(), eff_send + (increment as i64));
+            let (was_blocked, u, ready, next) = (eff_send <= 0, entry.urgency(), entry.is_data_ready(), eff_send + (increment as i64));
             if next > MAX_WINDOW_SIZE as i64 {
                 self.remove_stream_slot(slot);
                 return Err(H2Error::StreamFlowControlError);
@@ -773,20 +773,11 @@ impl H2Connection {
         self.cold_mut().large_in_bodies.insert(stream_id as u64, bt);
     }
 
-    #[inline(always)]
-    fn finish_request_headers<'a>(&mut self, stream_id: u32, end_stream: bool) -> Result<H2Event<'a>, H2Error> {
-        let cold_none = self.cold.is_none();
-        self.finish_request_headers_fast(stream_id, end_stream, cold_none)
-    }
-
-    #[inline(always)]
-    fn finish_request_headers_fast<'a>(&mut self, stream_id: u32, end_stream: bool, cold_none: bool) -> Result<H2Event<'a>, H2Error> {
-        let (head, method, is_ext_connect) = if let Some(h) = self.scratch.try_fast_request(&self.config.header_security) {
-            (h.into(), RequestMethod::Other, false)
-        } else {
-            let h = validate_req_cold(&self.scratch, &self.config.header_security)?;
-            (h, h.request_method(&self.scratch), h.protocol.is_some())
-        };
+    #[cold]
+    #[inline(never)]
+    fn finish_request_headers_slow<'a>(&mut self, stream_id: u32, end_stream: bool, cold_none: bool) -> Result<H2Event<'a>, H2Error> {
+        let head = validate_req_cold(&self.scratch, &self.config.header_security)?;
+        let (method, is_ext_connect) = (head.request_method(&self.scratch), head.protocol.is_some());
         if let Some(cl) = head.content_length {
             ensure!(cl <= self.config.max_body, H2Error::BodyTooLarge);
             if end_stream {
@@ -814,6 +805,33 @@ impl H2Connection {
     }
 
     #[inline(always)]
+    fn finish_request_headers<'a>(&mut self, stream_id: u32, end_stream: bool) -> Result<H2Event<'a>, H2Error> {
+        let cold_none = self.cold.is_none();
+        self.finish_request_headers_fast(stream_id, end_stream, cold_none)
+    }
+
+    #[inline(always)]
+    fn finish_request_headers_fast<'a>(&mut self, stream_id: u32, end_stream: bool, cold_none: bool) -> Result<H2Event<'a>, H2Error> {
+        let Some((hdr_len, cl)) = self.scratch.fast_request_meta_if_valid(&self.config.header_security) else {
+            return self.finish_request_headers_slow(stream_id, end_stream, cold_none);
+        };
+        if let Some(cl) = cl {
+            ensure!(cl <= self.config.max_body, H2Error::BodyTooLarge);
+            if end_stream {
+                ensure!(cl == 0, H2Error::ContentLengthMismatch);
+            }
+        }
+        let prio = if cold_none && !self.scratch.has_priority() { StreamPriority::DEFAULT } else { self.on_request_headers_cold(stream_id) };
+        let active_iws = if cold_none { self.config.initial_window_size } else { self.active_initial_window_size() };
+        let large = self.queues.insert_request_stream(&mut self.streams, stream_id, (active_iws, self.remote_initial_window_size), (self.config.max_body, cl), (end_stream, RequestMethod::Other, prio), 0);
+        if let Some(bt) = large {
+            self.insert_large_in_body_cold(stream_id, bt);
+        }
+        self.remote_open_streams += 1;
+        Ok(H2Event::RequestHeaders { stream_id, head: self.scratch.build_fast_request_head(hdr_len).into(), end_stream })
+    }
+
+    #[inline(always)]
     fn handle_headers_fast<'a>(&mut self, stream_id: u32, end_stream: bool, end_headers: bool, header_block: &[u8], cold_none: bool) -> Result<H2Event<'a>, H2Error> {
         let (ga, max_conc) = if cold_none { (self.local_goaway_last_stream_id, self.config.max_concurrent_streams) } else { (self.effective_local_goaway_encoded(), self.active_max_concurrent_streams()) };
         if (self.flags & (F_SERVER | F_RECOMBINE_COOKIES)) == F_SERVER && end_headers && (stream_id & 1) == 1 && stream_id > self.last_remote_stream_id && ga == GOAWAY_NONE && self.remote_open_streams < max_conc {
@@ -822,7 +840,7 @@ impl H2Connection {
             } else {
                 self.advance_last_remote_stream_id(stream_id, false);
             }
-            let max_list = if cold_none { self.config.max_header_list_size.min(u32::MAX as usize) } else { self.active_max_header_list_size() as usize };
+            let max_list = if cold_none { self.config.max_header_list_size } else { self.active_max_header_list_size() as usize };
             self.hpack.decode_for_conn(header_block, &mut self.scratch, max_list)?;
             return self.finish_request_headers_fast(stream_id, end_stream, cold_none);
         }
@@ -1194,10 +1212,14 @@ impl H2Connection {
 
     #[cold]
     #[inline(never)]
-    fn push_large_in_body_data_cold(&mut self, slot: u32, stream_id: u32, len: usize, end_stream: bool) -> Result<bool, H2Error> {
-        self.push_stream_in_body(slot, stream_id, len)?;
+    fn push_large_or_unbounded_data_cold(&mut self, slot: u32, stream_id: u32, len: usize, end_stream: bool) -> Result<bool, H2Error> {
+        if self.streams.get_slot(slot).is_large_in_body() {
+            self.push_stream_in_body(slot, stream_id, len)?;
+            if end_stream {
+                self.finish_stream_in_body(slot, stream_id)?;
+            }
+        }
         if end_stream {
-            self.finish_stream_in_body(slot, stream_id)?;
             let e = self.streams.get_slot_mut(slot);
             if e.state == StreamState::HalfClosedLocal {
                 return Ok(true);
@@ -1215,8 +1237,8 @@ impl H2Connection {
                 return Err(self.handle_data_guard_err(slot, conn_win, flow_len));
             }
             entry.recv_window -= flow_len;
-            let remove_slot = if !entry.is_large_in_body() {
-                if let Err(e) = entry.push_and_maybe_finish_inline(data.len(), end_stream) {
+            let remove_slot = if entry.is_inline_bounded_body() {
+                if let Err(e) = entry.push_bounded_inline(data.len(), end_stream) {
                     return Err(self.reject_data_slot(slot, conn_win, flow_len, e));
                 }
                 if end_stream {
@@ -1230,7 +1252,7 @@ impl H2Connection {
                     false
                 }
             } else {
-                match self.push_large_in_body_data_cold(slot, stream_id, data.len(), end_stream) {
+                match self.push_large_or_unbounded_data_cold(slot, stream_id, data.len(), end_stream) {
                     Ok(rm) => rm,
                     Err(e) => return Err(self.reject_data_slot(slot, conn_win, flow_len, e)),
                 }

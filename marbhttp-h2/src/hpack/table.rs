@@ -365,14 +365,39 @@ impl HeaderBlockScratch {
         self.recombine_cookies_inner(None, None).unwrap_or(false)
     }
 
-    #[inline]
-    pub(crate) fn try_fast_request(&self, cfg: &SecureConfig) -> Option<BinaryRequestHead> {
+    #[inline(always)]
+    pub(crate) fn fast_request_meta_if_valid(&self, cfg: &SecureConfig) -> Option<(usize, Option<u64>)> {
         if !self.fast_req_valid {
             return None;
         }
-        let mut head = self.fast_req.to_head(self.block.len(), cfg)?;
-        head.priority = (self.priority_val.off != u32::MAX).then_some(self.priority_val);
-        Some(head)
+        let hdr_len = self.block.len();
+        let r = &self.fast_req;
+        if (hdr_len > cfg.max_headers) | ((r.max_name_len as usize) > cfg.max_name) | ((r.max_val_bound as usize) > cfg.max_value) | ((r.path.len as usize) > cfg.max_target) | (r.cl_val > cfg.max_content_length) {
+            return None;
+        }
+        Some((hdr_len, r.has_cl.then_some(r.cl_val)))
+    }
+
+    #[inline(always)]
+    pub(crate) fn build_fast_request_head(&self, hdr_len: usize) -> BinaryRequestHead {
+        let r = self.fast_req;
+        BinaryRequestHead {
+            method: r.method,
+            scheme: Some(r.scheme),
+            authority: Some(r.authority),
+            path: Some(r.path),
+            protocol: None,
+            host: None,
+            priority: (self.priority_val.off != u32::MAX).then_some(self.priority_val),
+            content_length: r.has_cl.then_some(r.cl_val),
+            regular_start: r.regular_start as usize,
+            header_count: hdr_len,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn try_fast_request(&self, cfg: &SecureConfig) -> Option<BinaryRequestHead> {
+        self.fast_request_meta_if_valid(cfg).map(|(hdr_len, _)| self.build_fast_request_head(hdr_len))
     }
 
     #[inline(always)]
