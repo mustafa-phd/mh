@@ -741,6 +741,22 @@ fn find_single_vary_header(field: &[u8], headers: &[(&[u8], &[u8])]) -> (usize, 
     (first, multi)
 }
 
+#[inline]
+fn vary_match_single(field: &[u8], stored_req_headers: &[(&[u8], &[u8])], incoming_req_headers: &[(&[u8], &[u8])]) -> bool {
+    let (a_first, a_multi) = find_single_vary_header(field, stored_req_headers);
+    let (b_first, b_multi) = find_single_vary_header(field, incoming_req_headers);
+    if (a_first == usize::MAX) != (b_first == usize::MAX) {
+        return false;
+    }
+    if a_first == usize::MAX {
+        return true;
+    }
+    if !a_multi && !b_multi {
+        return eq_normalized_pair(stored_req_headers[a_first].1, incoming_req_headers[b_first].1);
+    }
+    eq_normalized_multi_pair(field, &stored_req_headers[a_first..], &incoming_req_headers[b_first..])
+}
+
 /// Evaluates RFC 9111 §4.1 `Vary` header matching between stored and incoming request headers
 /// without allocation.
 ///
@@ -755,21 +771,7 @@ pub fn vary_matches(vary_headers: &[&[u8]], stored_req_headers: &[(&[u8], &[u8])
     if vary_headers.len() == 1
         && let Some(opt_field) = try_single_vary_token(vary_headers[0])
     {
-        let Some(field) = opt_field else {
-            return false;
-        };
-        let (a_first, a_multi) = find_single_vary_header(field, stored_req_headers);
-        let (b_first, b_multi) = find_single_vary_header(field, incoming_req_headers);
-        if (a_first == usize::MAX) != (b_first == usize::MAX) {
-            return false;
-        }
-        if a_first == usize::MAX {
-            return true;
-        }
-        if !a_multi && !b_multi {
-            return eq_normalized_pair(stored_req_headers[a_first].1, incoming_req_headers[b_first].1);
-        }
-        return eq_normalized_multi_pair(field, &stored_req_headers[a_first..], &incoming_req_headers[b_first..]);
+        return opt_field.is_some_and(|field| vary_match_single(field, stored_req_headers, incoming_req_headers));
     }
 
     let mut seen: [&[u8]; MAX_VARY_FIELDS] = [b""; MAX_VARY_FIELDS];
@@ -786,19 +788,7 @@ pub fn vary_matches(vary_headers: &[&[u8]], stored_req_headers: &[(&[u8], &[u8])
         return true;
     }
     if seen_len == 1 {
-        let field = seen[0];
-        let (a_first, a_multi) = find_single_vary_header(field, stored_req_headers);
-        let (b_first, b_multi) = find_single_vary_header(field, incoming_req_headers);
-        if (a_first == usize::MAX) != (b_first == usize::MAX) {
-            return false;
-        }
-        if a_first == usize::MAX {
-            return true;
-        }
-        if !a_multi && !b_multi {
-            return eq_normalized_pair(stored_req_headers[a_first].1, incoming_req_headers[b_first].1);
-        }
-        return eq_normalized_multi_pair(field, &stored_req_headers[a_first..], &incoming_req_headers[b_first..]);
+        return vary_match_single(seen[0], stored_req_headers, incoming_req_headers);
     }
 
     let fields = &seen[..seen_len];
@@ -1802,22 +1792,8 @@ impl CachePolicy {
                     }
                 }
             }
-            if !self.host_matches(sreq.host) {
+            if !self.host_matches(sreq.host) || !self.vary_entry_matches(entry, vname, req.headers, first_i, multi) {
                 return None;
-            }
-            let present = first_i != usize::MAX;
-            if present != entry.is_present() {
-                return None;
-            }
-            if present {
-                let expected = entry.value.get(&self.buf);
-                if !multi {
-                    if !eq_normalized_single(req.headers[first_i].1, expected) {
-                        return None;
-                    }
-                } else if !eq_normalized_multi(vname, &req.headers[first_i..], expected) {
-                    return None;
-                }
             }
         } else {
             let mut first_idx = [u32::MAX; MAX_VARY_FIELDS];
@@ -1854,21 +1830,10 @@ impl CachePolicy {
             if !self.host_matches(sreq.host) {
                 return None;
             }
-            for k in 0..vary_count {
+            for (k, &fi_raw) in first_idx.iter().enumerate().take(vary_count) {
                 let entry = read_vary_entry(&self.buf, k);
-                let present = first_idx[k] != u32::MAX;
-                if present != entry.is_present() {
-                    return None;
-                }
-                if !present {
-                    continue;
-                }
-                let expected = entry.value.get(&self.buf);
-                if (multi_mask & (1u16 << k)) == 0 {
-                    if !eq_normalized_single(req.headers[first_idx[k] as usize].1, expected) {
-                        return None;
-                    }
-                } else if !eq_normalized_multi(entry.name.get(&self.buf), &req.headers[first_idx[k] as usize..], expected) {
+                let fi = if fi_raw == u32::MAX { usize::MAX } else { fi_raw as usize };
+                if !self.vary_entry_matches(entry, entry.name.get(&self.buf), req.headers, fi, (multi_mask & (1u16 << k)) != 0) {
                     return None;
                 }
             }
@@ -1877,6 +1842,23 @@ impl CachePolicy {
             sreq.finalize_cc();
         }
         Some(sreq.cc)
+    }
+
+    #[inline(always)]
+    fn vary_entry_matches(&self, entry: VaryEntry, vname: &[u8], headers: &[(&[u8], &[u8])], first_i: usize, multi: bool) -> bool {
+        let present = first_i != usize::MAX;
+        if present != entry.is_present() {
+            return false;
+        }
+        if !present {
+            return true;
+        }
+        let expected = entry.value.get(&self.buf);
+        if !multi {
+            eq_normalized_single(headers[first_i].1, expected)
+        } else {
+            eq_normalized_multi(vname, &headers[first_i..], expected)
+        }
     }
 
     #[inline]

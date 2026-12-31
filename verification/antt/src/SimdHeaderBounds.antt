@@ -346,7 +346,7 @@ abs_http_uri_scheme_and_authority_bounds scheme_len slash_pos len hs hlo hhi =
   | inr h8 ↦ (omega, omega, omega)
   ]
 
--- Theorem 18 (`marbhttp-header/src/simd.rs::parse_short_headers_loop`):
+-- Theorem 18 (`marbhttp-header/src/simd.rs::parse_headers_avx2_ctl_core`):
 -- With 64-byte mask base `MASK_BASE <= pos` and bit index `bit < 64` within the
 -- 64-byte window `MASK_BASE + bit < total`, the decoded offset `MASK_BASE + bit`
 -- is strictly in bounds and advancing past CRLF (`+ 2`) stays `<= total` when `bit + 2 <= total - MASK_BASE`.

@@ -633,7 +633,7 @@ impl H2Connection {
             self.close_stream_side_slot(slot, StreamState::HalfClosedRemote, StreamState::HalfClosedLocal);
         }
         if !end_stream && !meta.priority.is_empty() {
-            let prio = meta.priority.apply(self.streams.get_slot(slot).priority);
+            let prio = meta.priority.apply(self.streams.get_slot(slot).priority());
             self.set_stream_priority(stream_id, prio);
         }
         Ok(w)
@@ -654,7 +654,7 @@ impl H2Connection {
             self.conn_send_window -= flow;
             let e = self.streams.get_slot_mut(slot);
             e.send_window -= flow;
-            let (sid, u, dep, inc) = (e.sid, e.priority.urgency.min(7) as usize, e.send_window <= 0, e.priority.incremental);
+            let (sid, u, dep, inc) = (e.sid, e.urgency(), e.send_window <= 0, e.priority().incremental);
             if body_len > 0 {
                 self.advance_stream_out_body(slot, sid, body_len);
             }

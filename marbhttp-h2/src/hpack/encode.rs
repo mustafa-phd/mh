@@ -497,9 +497,14 @@ impl HpackEncoder {
 
     #[inline(always)]
     fn enc_sec_check_tail<const NMIN: usize, const NMAX: usize, const VMAX: usize>(sec: &EncSecSlot, rest: &[u8], (lk, lv): (&[u8], &[u8]), (nl, vl, n): (usize, usize, usize)) -> EncHit {
-        if nl + vl == rest.len() && lk.len() == nl && eq_bounded::<NMIN, NMAX>(&rest[..nl], lk) {
-            let val = &rest[nl..];
-            if lv.len() == vl && (vl == 0 || lv[vl - 1] == val[vl - 1]) && eq_bounded::<0, VMAX>(val, lv) {
+        let kn = lk.len();
+        if kn == nl
+            && kn + vl == rest.len()
+            && let Some((rk, val)) = rest.split_at_checked(kn)
+            && eq_bounded::<NMIN, NMAX>(rk, lk)
+        {
+            let vn = lv.len();
+            if vn == val.len() && (vn == 0 || lv[vn - 1] == val[vn - 1]) && eq_bounded::<0, VMAX>(val, lv) {
                 return EncHit::Exact;
             }
             if sec.tail_val_start > sec.tail_woff {
@@ -551,8 +556,8 @@ impl HpackEncoder {
         }
         let (prefix_n, mut diff) = (n - 1, 0u64);
         for (&(k, v), &lnv) in headers[..prefix_n].iter().zip(&sec.nl_vl_12) {
-            let (nl, vl) = ((lnv & 0xFF) as usize, (lnv >> 8) as usize);
-            if k.len() != nl || v.len() != vl {
+            let (nl, vl) = (k.len(), v.len());
+            if nl != (lnv & 0xFF) as usize || vl != (lnv >> 8) as usize {
                 return EncHit::Miss;
             }
             let Some((rk, r1)) = rest.split_at_checked(nl) else { return EncHit::Miss };

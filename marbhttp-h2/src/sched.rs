@@ -401,18 +401,27 @@ impl PriorityScheduler {
 
 pub(crate) const QUEUE_WRITABLE: usize = 0;
 pub(crate) const QUEUE_READY: usize = 1;
-const FLAG_HAS_IN_CL: u16 = 1 << 0;
-const FLAG_HEADERS_RECV: u16 = 1 << 1;
-const FLAG_LOCAL_HDRS_SENT: u16 = 1 << 2;
+const BODY_MODE_MASK: u16 = 3;
+const BODY_HAS_CL: u16 = 1;
+const BODY_LARGE: u16 = 2;
+const BODY_UNBOUNDED: u16 = 3;
+const FLAG_HEADERS_RECV: u16 = 1 << 2;
 const FLAG_METHOD_SHIFT: u16 = 3;
-pub(crate) const FLAG_WRITABLE_LINKED: u16 = 1 << 5;
-pub(crate) const FLAG_DATA_READY: u16 = 1 << 6;
-pub(crate) const FLAG_READY_LINKED: u16 = 1 << 7;
-pub(crate) const FLAG_HAS_OUT_CL: u16 = 1 << 8;
-const FLAG_EXT_CONNECT: u16 = 1 << 9;
-const FLAG_PUSHED: u16 = 1 << 10;
-pub(crate) const FLAG_LARGE_IN_BODY: u16 = 1 << 11;
-const FLAG_UNBOUNDED_IN_BODY: u16 = 1 << 12;
+const FLAG_LOCAL_HDRS_SENT: u16 = 1 << 5;
+pub(crate) const FLAG_WRITABLE_LINKED: u16 = 1 << 6;
+pub(crate) const FLAG_DATA_READY: u16 = 1 << 7;
+pub(crate) const FLAG_READY_LINKED: u16 = 1 << 8;
+pub(crate) const FLAG_HAS_OUT_CL: u16 = 1 << 9;
+const FLAG_EXT_CONNECT: u16 = 1 << 10;
+const FLAG_PUSHED: u16 = 1 << 11;
+const PRIORITY_URGENCY_SHIFT: u16 = 12;
+const PRIORITY_INCREMENTAL_BIT: u16 = 1 << 15;
+const PRIORITY_MASK: u16 = 0xF000;
+#[inline(always)]
+const fn pack_priority(p: StreamPriority) -> u16 {
+    let u = if p.urgency > 7 { 7 } else { p.urgency } as u16;
+    (u << PRIORITY_URGENCY_SHIFT) | if p.incremental { PRIORITY_INCREMENTAL_BIT } else { 0 }
+}
 #[inline(always)]
 const fn linked_flag(q: usize) -> u16 {
     if q == QUEUE_WRITABLE {
@@ -446,11 +455,10 @@ pub(crate) struct StreamEntry {
     in_body_received: u32,
     in_body_limit: u32,
     pub(crate) flags: u16,
-    pub(crate) priority: StreamPriority,
     pub(crate) state: StreamState,
     pub(crate) informational_count: u8,
 }
-const _: () = assert!(core::mem::size_of::<StreamEntry>() <= 28);
+const _: () = assert!(core::mem::size_of::<StreamEntry>() <= 24);
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct StreamInit {
     pub(crate) state: StreamState,
@@ -462,21 +470,11 @@ pub(crate) struct StreamInit {
     pub(crate) priority: StreamPriority,
 }
 impl StreamEntry {
-    pub(crate) const EMPTY: Self = Self {
-        sid: 0,
-        recv_window: 0,
-        send_window: 0,
-        in_body_received: 0,
-        in_body_limit: 0,
-        informational_count: 0,
-        priority: StreamPriority { urgency: 0, incremental: false },
-        state: StreamState::Idle,
-        flags: FLAG_UNBOUNDED_IN_BODY,
-    };
+    pub(crate) const EMPTY: Self = Self { sid: 0, recv_window: 0, send_window: 0, in_body_received: 0, in_body_limit: 0, informational_count: 0, state: StreamState::Idle, flags: BODY_UNBOUNDED };
     #[cold]
     #[inline(never)]
     fn pack_in_body_large(expected: Option<u64>, eff_max: u64) -> Result<(u32, u16, Option<BodyTracker>), H2Error> {
-        Ok((0, FLAG_LARGE_IN_BODY, Some(BodyTracker::new(expected, eff_max)?)))
+        Ok((0, BODY_LARGE, Some(BodyTracker::new(expected, eff_max)?)))
     }
     #[inline(always)]
     fn pack_in_body(expected: Option<u64>, eff_max: u64) -> Result<(u32, u16, Option<BodyTracker>), H2Error> {
@@ -486,14 +484,14 @@ impl StreamEntry {
                     return Err(H2Error::BodyTooLarge);
                 }
                 if cl <= u32::MAX as u64 {
-                    Ok((cl as u32, FLAG_HAS_IN_CL, None))
+                    Ok((cl as u32, BODY_HAS_CL, None))
                 } else {
                     Self::pack_in_body_large(Some(cl), eff_max)
                 }
             }
             None => {
                 if eff_max == u64::MAX {
-                    Ok((0, FLAG_UNBOUNDED_IN_BODY, None))
+                    Ok((0, BODY_UNBOUNDED, None))
                 } else if eff_max <= u32::MAX as u64 {
                     Ok((eff_max as u32, 0, None))
                 } else {
@@ -502,24 +500,36 @@ impl StreamEntry {
             }
         }
     }
-    #[inline]
+    #[inline(always)]
     const fn from_parts(sid: u32, recv_window: u32, send_window: u32, in_body_limit: u32, body_flags: u16, init: StreamInit) -> Self {
-        let has_out_cl = if init.out_expected.is_some() { FLAG_HAS_OUT_CL } else { 0 };
-        let flags = body_flags | has_out_cl | if init.headers_received { FLAG_HEADERS_RECV } else { 0 } | if init.local_headers_sent { FLAG_LOCAL_HDRS_SENT } else { 0 } | (pack_method(init.method) << FLAG_METHOD_SHIFT);
-        Self { sid, recv_window: recv_window as i32, send_window: send_window as i32, in_body_received: 0, in_body_limit, informational_count: 0, priority: init.priority, state: init.state, flags }
+        let base = body_flags | if init.out_expected.is_some() { FLAG_HAS_OUT_CL } else { 0 } | pack_priority(init.priority);
+        let flags = base | if init.headers_received { FLAG_HEADERS_RECV } else { 0 } | if init.local_headers_sent { FLAG_LOCAL_HDRS_SENT } else { 0 } | (pack_method(init.method) << FLAG_METHOD_SHIFT);
+        Self { sid, recv_window: recv_window as i32, send_window: send_window as i32, in_body_received: 0, in_body_limit, informational_count: 0, state: init.state, flags }
     }
     #[inline(always)]
     pub(crate) fn new_fast(sid: u32, recv_window: u32, send_window: u32, eff_max: u64, init: StreamInit) -> (Self, Option<BodyTracker>) {
         let (limit, bflags, large) = match init.expected {
-            Some(cl) if cl <= u32::MAX as u64 => (cl as u32, FLAG_HAS_IN_CL, None),
+            Some(cl) if cl <= u32::MAX as u64 => (cl as u32, BODY_HAS_CL, None),
             None if eff_max <= u32::MAX as u64 => (eff_max as u32, 0, None),
-            None if eff_max == u64::MAX => (0, FLAG_UNBOUNDED_IN_BODY, None),
+            None if eff_max == u64::MAX => (0, BODY_UNBOUNDED, None),
             other => match Self::pack_in_body_large(other, eff_max) {
                 Ok(v) => v,
-                Err(_) => (0, FLAG_UNBOUNDED_IN_BODY, None),
+                Err(_) => (0, BODY_UNBOUNDED, None),
             },
         };
         (Self::from_parts(sid, recv_window, send_window, limit, bflags, init), large)
+    }
+    #[inline(always)]
+    pub(crate) const fn urgency(&self) -> usize {
+        ((self.flags >> PRIORITY_URGENCY_SHIFT) & 7) as usize
+    }
+    #[inline(always)]
+    pub(crate) const fn priority(&self) -> StreamPriority {
+        StreamPriority { urgency: ((self.flags >> PRIORITY_URGENCY_SHIFT) & 7) as u8, incremental: (self.flags & PRIORITY_INCREMENTAL_BIT) != 0 }
+    }
+    #[inline(always)]
+    pub(crate) fn set_priority(&mut self, p: StreamPriority) {
+        self.flags = (self.flags & !PRIORITY_MASK) | pack_priority(p);
     }
     #[inline(always)]
     pub(crate) fn new(sid: u32, recv_window: u32, send_window: u32, max_body: u64, init: StreamInit) -> Result<(Self, Option<BodyTracker>), H2Error> {
@@ -581,7 +591,11 @@ impl StreamEntry {
     }
     #[inline(always)]
     pub(crate) const fn is_large_in_body(&self) -> bool {
-        (self.flags & FLAG_LARGE_IN_BODY) != 0
+        (self.flags & BODY_MODE_MASK) == BODY_LARGE
+    }
+    #[inline(always)]
+    pub(crate) const fn is_inline_bounded_body(&self) -> bool {
+        (self.flags & 2) == 0
     }
     #[inline(always)]
     pub(crate) const fn has_out_cl(&self) -> bool {
@@ -596,20 +610,19 @@ impl StreamEntry {
         let (limit, bflags, large) = Self::pack_in_body(expected, max_body)?;
         self.in_body_received = 0;
         self.in_body_limit = limit;
-        self.flags = (self.flags & !(FLAG_HAS_IN_CL | FLAG_LARGE_IN_BODY | FLAG_UNBOUNDED_IN_BODY)) | bflags;
+        self.flags = (self.flags & !BODY_MODE_MASK) | bflags;
         Ok(large)
     }
     #[inline(always)]
     pub(crate) fn push_body_inline(&mut self, len: usize) -> Result<(), H2Error> {
-        self.push_and_maybe_finish_inline(len, false)
-    }
-    #[inline(always)]
-    pub(crate) fn push_and_maybe_finish_inline(&mut self, len: usize, end_stream: bool) -> Result<(), H2Error> {
-        let flags = self.flags;
-        if (flags & FLAG_UNBOUNDED_IN_BODY) != 0 {
+        if (self.flags & BODY_MODE_MASK) == BODY_UNBOUNDED {
             return Ok(());
         }
-        let has_cl = (flags & FLAG_HAS_IN_CL) != 0;
+        self.push_bounded_inline(len, false)
+    }
+    #[inline(always)]
+    pub(crate) fn push_bounded_inline(&mut self, len: usize, end_stream: bool) -> Result<(), H2Error> {
+        let has_cl = (self.flags & BODY_HAS_CL) != 0;
         let err = if has_cl { H2Error::ContentLengthMismatch } else { H2Error::BodyTooLarge };
         let Ok(add) = u32::try_from(len) else { return Err(err) };
         let Some(next) = self.in_body_received.checked_add(add) else { return Err(err) };
@@ -623,28 +636,29 @@ impl StreamEntry {
     }
     #[inline(always)]
     pub(crate) const fn finish_body_inline(&self) -> Result<(), H2Error> {
-        ensure!((self.flags & FLAG_HAS_IN_CL) == 0 || self.in_body_received == self.in_body_limit, H2Error::ContentLengthMismatch);
+        ensure!((self.flags & BODY_MODE_MASK) != BODY_HAS_CL || self.in_body_received == self.in_body_limit, H2Error::ContentLengthMismatch);
         Ok(())
     }
 }
 
+#[repr(C)]
 #[derive(Clone, Debug)]
 struct StreamOverflow {
     entries: Vec<StreamEntry>,
-    dir: SeededDirectDir,
-    hash_seed: u64,
-    active: IntrusiveList<u32>,
-    active_links: Vec<IntrusiveLink<u32>>,
     head_idx: usize,
-    free_head: u32,
-    last_sid: u32,
-    last_slot: u32,
     first_sid: u32,
     max_sid: u32,
     inline_max_sid: u32,
-    sorted: bool,
-    contiguous: bool,
+    last_sid: u32,
+    last_slot: u32,
     fast_append: bool,
+    contiguous: bool,
+    sorted: bool,
+    free_head: u32,
+    hash_seed: u64,
+    active: IntrusiveList<u32>,
+    active_links: Vec<IntrusiveLink<u32>>,
+    dir: SeededDirectDir,
 }
 impl StreamOverflow {
     #[inline]
@@ -757,13 +771,14 @@ impl StreamOverflow {
     }
     #[inline(always)]
     fn append_monotonic(&mut self, sid: u32, entry: StreamEntry) -> u32 {
-        if self.entries.len() == self.head_idx {
+        let len = self.entries.len();
+        if len != self.head_idx {
+            self.contiguous &= sid == self.max_sid + 2;
+        } else {
             self.first_sid = sid;
             self.contiguous = true;
-        } else if sid != self.max_sid + 2 {
-            self.contiguous = false;
         }
-        let slot = (INLINE_SLOTS + self.entries.len()) as u32;
+        let slot = (INLINE_SLOTS + len) as u32;
         self.entries.push(entry);
         self.max_sid = sid;
         slot
@@ -969,7 +984,17 @@ impl StreamTable {
     }
     #[cold]
     #[inline(never)]
-    fn get_mut_overflow_slow(ov: &mut StreamOverflow, count: u32, hash_seed: u64, sid: u32) -> Option<(u32, &mut StreamEntry)> {
+    fn get_mut_overflow_slow<'a>(inline: &'a mut [StreamEntry; INLINE_SLOTS], inline_mask: u16, ov: &'a mut StreamOverflow, count: u32, sid: u32) -> Option<(u32, &'a mut StreamEntry)> {
+        if ov.last_sid == sid {
+            let s = ov.last_slot;
+            return Some((s, &mut ov.entries[(s as usize) - INLINE_SLOTS]));
+        }
+        if sid <= ov.inline_max_sid
+            && let Some(s) = Self::find_inline_slot_in(inline, inline_mask, sid)
+        {
+            return Some((s, &mut inline[s as usize]));
+        }
+        let hash_seed = ov.hash_seed;
         if !ov.dir.is_allocated() {
             if ov.sorted {
                 let idx = Self::sorted_entry_idx(ov, sid)?;
@@ -1008,26 +1033,11 @@ impl StreamTable {
         };
         if ov.fast_append {
             if let Some(idx) = Self::fast_append_idx(ov, sid) {
-                return Some(((INLINE_SLOTS + idx) as u32, &mut ov.entries[idx]));
+                return ov.entries.get_mut(idx).map(|e| ((INLINE_SLOTS + idx) as u32, e));
             }
             return Self::get_mut_fast_append_miss(&mut self.inline, self.inline_mask, ov, sid);
         }
-        if ov.last_sid == sid {
-            let s = ov.last_slot;
-            return Some((s, &mut ov.entries[(s as usize) - INLINE_SLOTS]));
-        }
-        if sid <= ov.inline_max_sid
-            && let Some(s) = Self::find_inline_slot_in(&self.inline, self.inline_mask, sid)
-        {
-            return Some((s, &mut self.inline[s as usize]));
-        }
-        if ov.dir.is_allocated() {
-            let s = ov.lookup_dir_or_index(sid)?;
-            (ov.last_sid, ov.last_slot) = (sid, s);
-            return Some((s, &mut ov.entries[(s as usize) - INLINE_SLOTS]));
-        }
-        let hash_seed = ov.hash_seed;
-        Self::get_mut_overflow_slow(ov, self.count, hash_seed, sid)
+        Self::get_mut_overflow_slow(&mut self.inline, self.inline_mask, ov, self.count, sid)
     }
     #[inline(always)]
     pub(crate) fn get_mut(&mut self, sid: u32) -> Option<&mut StreamEntry> {
@@ -1069,16 +1079,14 @@ impl StreamTable {
     #[inline(always)]
     pub(crate) fn insert_new_request_slot(&mut self, sid: u32, entry: StreamEntry, seed_hint: u64) -> u32 {
         if self.inline_mask == FULL_INLINE_MASK {
-            if let Some(ov) = self.overflow.as_deref_mut() {
-                if ov.fast_append && ov.entries.len() < ov.entries.capacity() && sid > ov.max_sid {
-                    let slot = ov.append_monotonic(sid, entry);
-                    self.count += 1;
-                    return slot;
-                }
-                if let Some(slot) = ov.try_insert_dir_fast(sid, entry, self.count) {
-                    self.count += 1;
-                    return slot;
-                }
+            if let Some(ov) = self.overflow.as_deref_mut()
+                && ov.fast_append
+                && ov.entries.len() < ov.entries.capacity()
+                && sid > ov.max_sid
+            {
+                let slot = ov.append_monotonic(sid, entry);
+                self.count += 1;
+                return slot;
             }
             return self.insert_new_request_slow(sid, entry, seed_hint);
         }
@@ -1355,7 +1363,7 @@ impl StreamQueues {
     }
     #[inline(always)]
     pub(crate) fn insert_first(&mut self, table: &mut StreamTable, entry: StreamEntry) {
-        let (writable, u) = (entry.is_writable(), entry.priority.urgency.min(7) as usize);
+        let (writable, u) = (entry.is_writable(), entry.urgency());
         table.insert_first(entry);
         self.after_insert(table, 0, writable, u);
     }
@@ -1369,7 +1377,7 @@ impl StreamQueues {
             cur = table.next_active(slot);
             let e = table.get_slot(slot);
             if e.is_writable() {
-                let u = e.priority.urgency.min(7) as usize;
+                let u = e.urgency();
                 inner.ensure_slot(slot);
                 let l = inner.buckets[QUEUE_WRITABLE].link_tail(u, slot, inner.links.as_mut_slice(), StreamQueuesInner::link_mut::<QUEUE_WRITABLE>);
                 inner.links[slot as usize][QUEUE_WRITABLE] = l;
@@ -1448,7 +1456,7 @@ impl StreamQueues {
     }
     #[inline(always)]
     pub(crate) fn insert_stream(&mut self, table: &mut StreamTable, sid: u32, entry: StreamEntry, seed_hint: u64) {
-        let (u, writable) = (entry.priority.urgency.min(7) as usize, entry.is_writable());
+        let (u, writable) = (entry.urgency(), entry.is_writable());
         let slot = table.insert_slot(sid, entry, seed_hint);
         self.after_insert(table, slot, writable, u);
     }
@@ -1456,7 +1464,7 @@ impl StreamQueues {
     fn unlink_if_linked(&mut self, table: &mut StreamTable, slot: u32) {
         let e = table.get_slot(slot);
         if (e.flags & (FLAG_WRITABLE_LINKED | FLAG_READY_LINKED)) != 0 {
-            self.unlink_both_slots(table, slot, e.priority.urgency.min(7) as usize);
+            self.unlink_both_slots(table, slot, e.urgency());
         }
     }
     #[inline(always)]
@@ -1477,15 +1485,15 @@ impl StreamQueues {
     pub(crate) fn set_priority(&mut self, table: &mut StreamTable, sid: u32, priority: StreamPriority) -> bool {
         let (new_prio, Some(slot)) = (StreamPriority::new(priority.urgency, priority.incremental), table.slot_of(sid)) else { return false };
         let e = table.get_slot_mut(slot);
-        let (old_u, new_u) = (e.priority.urgency.min(7) as usize, new_prio.urgency as usize);
+        let (old_u, new_u) = (e.urgency(), new_prio.urgency as usize);
         if old_u == new_u {
-            e.priority = new_prio;
+            e.set_priority(new_prio);
             return true;
         }
         let _ = self.ensure_inner(table);
         self.unlink_both_slots(table, slot, old_u);
         let e = table.get_slot_mut(slot);
-        e.priority = new_prio;
+        e.set_priority(new_prio);
         if e.is_writable() {
             let r = e.is_data_ready();
             self.on_window_opened_slot(table, slot, new_u, r);
@@ -1502,7 +1510,7 @@ impl StreamQueues {
             } else {
                 e.flags &= !FLAG_DATA_READY;
             }
-            (e.is_writable(), e.priority.urgency.min(7) as usize)
+            (e.is_writable(), e.urgency())
         };
         if ready {
             if writable {
@@ -1523,7 +1531,7 @@ impl StreamQueues {
     #[inline]
     pub(crate) fn on_reserved_local_opened_slot(&mut self, table: &mut StreamTable, slot: u32) {
         let e = table.get_slot(slot);
-        let (writable, u, ready) = (e.is_writable(), e.priority.urgency.min(7) as usize, e.is_data_ready());
+        let (writable, u, ready) = (e.is_writable(), e.urgency(), e.is_data_ready());
         if writable {
             if self.inner.is_none() && u == 3 {
                 return;
@@ -1568,7 +1576,7 @@ impl StreamQueues {
             if self.inner.is_none() {
                 any_blocked |= !now;
             } else if was != now {
-                let (u, ready) = (e.priority.urgency.min(7) as usize, e.is_data_ready());
+                let (u, ready) = (e.urgency(), e.is_data_ready());
                 if now {
                     self.on_window_opened_slot(table, slot, u, ready);
                 } else {
