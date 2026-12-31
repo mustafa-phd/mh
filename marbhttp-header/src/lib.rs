@@ -35,6 +35,7 @@ use core::{fmt, mem::MaybeUninit, result, str};
 pub mod cache;
 pub mod lazy;
 pub mod media;
+mod scalar;
 mod simd;
 pub mod span;
 use marbhttp_header_secure::_swar::{eq_ascii_4, eq_ascii_8};
@@ -64,8 +65,29 @@ pub fn __set_simd_tier_cap(mask: u8) -> u8 {
 pub(crate) use marbhttp_header_secure::ensure;
 
 macro_rules! def_err_enum { ($(#[$meta:meta])* $v:vis enum $n:ident { $($k:ident => $m:literal),* $(,)? }) => { $(#[$meta])* #[non_exhaustive] #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)] $v enum $n { $(#[doc = $m] $k,)* }
-            impl fmt::Display for $n { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str([$($m,)*][*self as usize]) } } impl core::error::Error for $n {} }; }
+            impl fmt::Display for $n { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { static MSGS: &[&str] = &[$($m,)*]; f.write_str(MSGS[*self as usize]) } } impl core::error::Error for $n {} }; }
 pub(crate) use def_err_enum;
+macro_rules! for_each_compat_leniency_flag {
+    ($cb:ident) => {
+        $cb!(
+            "Allow spaces/tabs between a response header name and `:`.",
+            allow_spaces_after_header_name_in_responses / with_allow_spaces_after_header_name_in_responses / spaces_after_header_name_in_responses_are_allowed,
+            "Allow obsolete multiline (`obs-fold`) continuation headers in responses.",
+            allow_obsolete_multiline_headers_in_responses / with_allow_obsolete_multiline_headers_in_responses / obsolete_multiline_headers_in_responses_are_allowed,
+            "Allow multiple spaces between request-line delimiters.",
+            allow_multiple_spaces_in_request_line_delimiters / with_allow_multiple_spaces_in_request_line_delimiters / multiple_spaces_in_request_line_delimiters_are_allowed,
+            "Allow multiple spaces between response status-line delimiters.",
+            allow_multiple_spaces_in_response_status_delimiters / with_allow_multiple_spaces_in_response_status_delimiters / multiple_spaces_in_response_status_delimiters_are_allowed,
+            "Allow leading whitespace before the first header name.",
+            allow_space_before_first_header_name / with_allow_space_before_first_header_name / space_before_first_header_name_is_allowed,
+            "Skip malformed header lines in responses instead of failing.",
+            ignore_invalid_headers_in_responses / with_ignore_invalid_headers_in_responses / invalid_headers_in_responses_are_ignored,
+            "Skip malformed header lines in requests instead of failing.",
+            ignore_invalid_headers_in_requests / with_ignore_invalid_headers_in_requests / invalid_headers_in_requests_are_ignored
+        );
+    };
+}
+pub(crate) use for_each_compat_leniency_flag;
 macro_rules! impl_req_target_methods {
     () => {
         #[doc = "Returns the typed HTTP [`Method`](crate::Method) if `self.method` is a standard HTTP method."]
@@ -467,17 +489,18 @@ impl<T> Status<T> {
         }
     }
 }
-struct CompatSliceSink<'a, 'b>(&'a mut [MaybeUninit<Header<'b>>]);
-impl<'b> HeaderSink<'b> for CompatSliceSink<'_, 'b> {
+struct CompatSliceSink<'a, 'h, 'b>(&'a mut simd::InitBuf<'h, Header<'b>>);
+impl<'b> HeaderSink<'b> for CompatSliceSink<'_, '_, 'b> {
     fn cap(&self) -> usize {
-        self.0.len()
+        self.0.cap()
     }
     fn push(&mut self, buf: &'b [u8], idx: usize, n: span::Span, v: span::Span) {
-        self.0[idx].write(Header { name: simd::ascii_or_empty(n.as_slice(buf)), value: v.as_slice(buf) });
+        self.0.push(idx, Header { name: simd::ascii_or_empty(n.as_slice(buf)), value: v.as_slice(buf) });
     }
     fn fold(&mut self, buf: &'b [u8], idx: usize, mut pos: usize, vend: usize) {
-        // SAFETY: `idx < cnt <= self.0.len()` was previously initialized by `push`.
-        let prev = &mut unsafe { self.0[idx].assume_init_mut() }.value;
+        let Some(prev) = self.0.get_mut(idx).map(|h| &mut h.value) else {
+            return;
+        };
         if prev.is_empty() {
             pos = skip_ows(&buf[..vend], pos);
             *prev = &buf[pos..vend];
@@ -489,7 +512,7 @@ impl<'b> HeaderSink<'b> for CompatSliceSink<'_, 'b> {
         }
     }
 }
-macro_rules! def_parser_config { ($($s:ident / $w:ident / $g:ident),* $(,)?) => {
+macro_rules! def_parser_config { ($($doc:literal, $s:ident / $w:ident / $g:ident),* $(,)?) => {
             #[doc = "Configuration for opt-in HTTP/1.x leniency in the compatibility parser APIs."] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)] pub struct ParserConfig { $(pub(crate) $s: bool,)* } impl ParserConfig {
                 #[doc = "Creates a strict `ParserConfig` with all leniency options disabled."] #[inline(always)] pub const fn new() -> Self { Self { $($s: false,)* } }
                 $(#[doc = "Sets the corresponding parser leniency option in place."] pub fn $s(&mut self, value: bool) -> &mut Self { self.$s = value; self }
@@ -500,29 +523,20 @@ macro_rules! def_parser_config { ($($s:ident / $w:ident / $g:ident),* $(,)?) => 
                 #[doc = "Parses an HTTP/1.x response using this configuration."] pub fn parse_response<'b>(&self, resp: &mut Response<'_, 'b>, buf: &'b [u8]) -> Result<usize> { resp.parse_cfg(buf, &span::SpanConfig::from(self)) }
                 #[doc = "Parses an HTTP/1.x response into uninitialized header storage using this configuration."] pub fn parse_response_with_uninit_headers<'h, 'b>(&self, resp: &mut Response<'h, 'b>, buf: &'b [u8], h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> { resp.parse_uninit_cfg(buf, &span::SpanConfig::from(self), h) }
             } }; }
-def_parser_config!(
-    allow_spaces_after_header_name_in_responses / with_allow_spaces_after_header_name_in_responses / spaces_after_header_name_in_responses_are_allowed,
-    allow_obsolete_multiline_headers_in_responses / with_allow_obsolete_multiline_headers_in_responses / obsolete_multiline_headers_in_responses_are_allowed,
-    allow_multiple_spaces_in_request_line_delimiters / with_allow_multiple_spaces_in_request_line_delimiters / multiple_spaces_in_request_line_delimiters_are_allowed,
-    allow_multiple_spaces_in_response_status_delimiters / with_allow_multiple_spaces_in_response_status_delimiters / multiple_spaces_in_response_status_delimiters_are_allowed,
-    allow_space_before_first_header_name / with_allow_space_before_first_header_name / space_before_first_header_name_is_allowed,
-    ignore_invalid_headers_in_responses / with_ignore_invalid_headers_in_responses / invalid_headers_in_responses_are_ignored,
-    ignore_invalid_headers_in_requests / with_ignore_invalid_headers_in_requests / invalid_headers_in_requests_are_ignored,
-);
+for_each_compat_leniency_flag!(def_parser_config);
 macro_rules! def_strict_msg {
         ($doc:literal, $ty:ident, $Head:ty, $disp:ident, $is_resp:expr, ($($fdoc:literal, $f:ident : $ft:ty),*), |$ns:ident, $nb:ident, $no:ident| $native:expr, |$fs:ident, $fb:ident, $fc:ident, $fh:ident, $fa:ident| $fast:expr, |$s:ident, $b:ident, $c:ident| $line:expr) => {
             #[doc = $doc] #[derive(Debug, Eq, PartialEq)] pub struct $ty<'headers, 'buf> { $(#[doc = $fdoc] pub $f: Option<$ft>,)* #[doc = "Slice of parsed headers referencing `buf`."] pub headers: &'headers mut [Header<'buf>] } impl<'h, 'b> $ty<'h, 'b> {
                 #[doc = "Creates a new message backed by `headers`."] #[inline] pub fn new(headers: &'h mut [Header<'b>]) -> Self { Self { $($f: None,)* headers } }
-                #[cold] #[inline(never)] fn parse_core_slow(&mut self, $b: &'b [u8], $c: &span::SpanConfig, dst: &mut [MaybeUninit<Header<'b>>]) -> Result<(usize, usize)> { $(self.$f = None;)* let ($s, mut sink) = (self, CompatSliceSink(dst));
+                #[cold] #[inline(never)] fn parse_core_slow(&mut self, $b: &'b [u8], $c: &span::SpanConfig, dst: &mut simd::InitBuf<'_, Header<'b>>) -> Result<(usize, usize)> { $(self.$f = None;)* dst.clear(); let ($s, mut sink) = (self, CompatSliceSink(dst));
                     DiagOutcome::into_compat($line.and_then(|pos| scalar_headers($b, (pos, 0), &mut sink, $c, $is_resp, None))) }
-                #[inline(always)] fn parse_core<const RESTORE_ON_ERR: bool>(&mut self, $fb: &'b [u8], $fc: &span::SpanConfig, out: &mut [MaybeUninit<Header<'b>>]) -> Result<(usize, usize)> { if $fb.len() <= simd::MAX_TOTAL {
+                #[inline(always)] fn parse_core<const RESTORE_ON_ERR: bool>(&mut self, $fb: &'b [u8], $fc: &span::SpanConfig, out: &mut simd::InitBuf<'_, Header<'b>>) -> Result<(usize, usize)> { if $fb.len() <= simd::MAX_TOTAL {
                         let mut $fh = <$Head>::default(); match $disp::<RESTORE_ON_ERR>($fb, &mut $fh, out) { Ok((pos, $fa)) => { let $fs = self; $fast; return Ok(Status::Complete((pos, $fh.count))); }
                             Err(span::Error::Incomplete) => { $(self.$f = None;)* return Ok(Status::Partial); } Err(_) => {} } } self.parse_core_slow($fb, $fc, out) }
-                #[inline(always)] fn parse_cfg(&mut self, buf: &'b [u8], cfg: &span::SpanConfig) -> Result<usize> { let o = core::mem::take(&mut self.headers); match self.parse_core::<true>(buf, cfg, simd::slice_as_uninit_mut(o)) {
+                #[inline(always)] fn parse_cfg(&mut self, buf: &'b [u8], cfg: &span::SpanConfig) -> Result<usize> { let o = core::mem::take(&mut self.headers); let mut ib = simd::InitBuf::from_slice(o); match self.parse_core::<true>(buf, cfg, &mut ib) {
                         Ok(Status::Complete((pos, c))) => { self.headers = &mut o[..c]; Ok(Status::Complete(pos)) } r => { self.headers = o; r.map(|_| Status::Partial) } } }
-                #[inline] fn parse_uninit_cfg(&mut self, buf: &'b [u8], cfg: &span::SpanConfig, h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> { match self.parse_core::<false>(buf, cfg, h)? {
-                        // SAFETY: `c <= h.len()` elements were initialized by `parse_core`.
-                        Status::Complete((pos, c)) => { self.headers = unsafe { simd::assume_init_slice_mut(h, c) }; Ok(Status::Complete(pos)) } Status::Partial => Ok(Status::Partial), } }
+                #[inline] fn parse_uninit_cfg(&mut self, buf: &'b [u8], cfg: &span::SpanConfig, h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> { let mut ib = simd::InitBuf::new(h); match self.parse_core::<false>(buf, cfg, &mut ib)? {
+                        Status::Complete((pos, _)) => { self.headers = ib.into_init_mut(); Ok(Status::Complete(pos)) } Status::Partial => Ok(Status::Partial), } }
                 #[doc = "Parses an HTTP/1.x message from `buf` using default strict rules."] #[inline] pub fn parse(&mut self, $nb: &'b [u8]) -> Result<usize> {
                     let $no = core::mem::take(&mut self.headers);
                     let $ns = self;
@@ -536,34 +550,27 @@ macro_rules! def_strict_msg {
                 #[doc = "Parses an HTTP/1.x message into uninitialized header storage using default strict rules."] #[inline] pub fn parse_with_uninit_headers(&mut self, buf: &'b [u8], h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> { self.parse_uninit_cfg(buf, &span::SpanConfig::new(), h) }
             } }; }
 #[inline(always)]
-fn dispatch_req_compat<'b, const RESTORE_ON_ERR: bool>(b: &'b [u8], h: &mut span::RequestHead, o: &mut [MaybeUninit<Header<'b>>]) -> result::Result<(usize, bool), span::Error> {
-    simd::dispatch_parse_compat::<RESTORE_ON_ERR>(b, h, o).map(|p| (p, true))
+fn dispatch_req_compat<'b, const RESTORE_ON_ERR: bool>(b: &'b [u8], h: &mut span::RequestHead, o: &mut simd::InitBuf<'_, Header<'b>>) -> result::Result<(usize, (&'b str, &'b str)), span::Error> {
+    simd::dispatch_parse_compat::<RESTORE_ON_ERR>(b, h, o).map(|(p, m, path)| (p, (m, path)))
 }
 #[inline(always)]
-fn dispatch_resp_compat<'b, const RESTORE_ON_ERR: bool>(b: &'b [u8], h: &mut span::ResponseHead, o: &mut [MaybeUninit<Header<'b>>]) -> result::Result<(usize, bool), span::Error> {
-    simd::dispatch_parse_response_compat_ascii::<RESTORE_ON_ERR>(b, h, o)
+fn dispatch_resp_compat<'b, const RESTORE_ON_ERR: bool>(b: &'b [u8], h: &mut span::ResponseHead, o: &mut simd::InitBuf<'_, Header<'b>>) -> result::Result<(usize, &'b str), span::Error> {
+    simd::dispatch_parse_response_compat::<RESTORE_ON_ERR>(b, h, o)
 }
 def_strict_msg!( "Parsed HTTP/1.x request referencing slices of the input buffer.", Request, span::RequestHead, dispatch_req_compat, false,
     ("Parsed HTTP request method (e.g. `\"GET\"`).", method: &'buf str, "Parsed HTTP request target/path.", path: &'buf str, "HTTP/1.x minor version (`0` or `1`).", version: u8),
     |r, b, o| simd::try_parse_request_compat_native(b, simd::slice_as_uninit_mut(o)).map(|(m, p, v, pos, c)| { (r.method, r.path, r.version) = (Some(m), Some(p), Some(v)); (pos, c) }),
-    |r, b, _c, h, _ascii| {
-        // SAFETY: `$disp` validated `h.method` and `h.path` as in-bounds ASCII spans within `b`.
-        let (method, path) = unsafe { (simd::span_str_unchecked(b, h.method), simd::span_str_unchecked(b, h.path)) };
+    |r, _b, _c, h, mp| {
+        let (method, path) = mp;
         (r.method, r.path, r.version) = (Some(method), Some(path), Some(h.version)); },
     |r, b, c| scalar_req_line(b, c.allow_multiple_spaces_in_request_line_delimiters, true).map(|(ms, ps, v, p)| { (r.method, r.path, r.version) = (Some(simd::ascii_or_empty(ms.as_slice(b))), Some(str::from_utf8(ps.as_slice(b)).unwrap_or("")), Some(v)); p })
 );
-#[cold]
-#[inline(never)]
-fn reason_non_ascii_fallback(sl: &[u8]) -> &str {
-    simd::ascii_or_empty(sl)
-}
 def_strict_msg!( "Parsed HTTP/1.x response referencing slices of the input buffer.", Response, span::ResponseHead, dispatch_resp_compat, true,
         ("HTTP/1.x minor version (`0` or `1`).", version: u8, "Three-digit HTTP status code (e.g. `200`).", code: u16, "ASCII reason phrase (empty if non-ASCII).", reason: &'buf str),
         |r, b, o| simd::try_parse_response_compat_native(b, simd::slice_as_uninit_mut(o)).map(|(v, code, rs, pos, c)| { (r.version, r.code, r.reason) = (Some(v), Some(code), Some(rs)); (pos, c) }),
-        |r, b, c, h, ascii| { let mut sl = h.reason.as_slice(b);
-            if c.allow_multiple_spaces_in_response_status_delimiters { while let Some(rest) = sl.strip_prefix(b" ") { sl = rest; } }
-            // SAFETY: `ascii` is `true` only when SIMD scanning proved every byte of `h.reason` is in `0x20..=0x7e`; stripping leading ASCII spaces preserves ASCII validity.
-            let reason = if ascii { unsafe { simd::ascii_str_unchecked(sl) } } else { reason_non_ascii_fallback(sl) }; (r.version, r.code, r.reason) = (Some(h.version), Some(h.code), Some(reason)); },
+        |r, _b, c, h, reason_in| { let mut reason = reason_in;
+            if c.allow_multiple_spaces_in_response_status_delimiters { while let Some(rest) = reason.strip_prefix(' ') { reason = rest; } }
+            (r.version, r.code, r.reason) = (Some(h.version), Some(h.code), Some(reason)); },
         |r, b, c| scalar_resp_line(b, c.allow_multiple_spaces_in_response_status_delimiters, false, false).map(|(v, co, rs, p)| { (r.version, r.code, r.reason) = (Some(v), Some(co), Some(simd::ascii_or_empty(rs.as_slice(b)))); p }) );
 #[doc = "A single parsed HTTP header name and raw value slice."]
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -589,9 +596,10 @@ pub const EMPTY_HEADER: Header<'static> = Header { name: "", value: b"" };
 #[cold]
 #[inline(never)]
 fn parse_headers_slow<'b: 'h, 'h>(src: &'b [u8], dst: &'h mut [Header<'b>]) -> Result<(usize, &'h [Header<'b>])> {
-    let mut sink = CompatSliceSink(simd::slice_as_uninit_mut(dst));
+    let mut u = simd::InitBuf::from_slice(dst);
+    let mut sink = CompatSliceSink(&mut u);
     match DiagOutcome::into_compat(scalar_headers(src, (0, 0), &mut sink, &span::SpanConfig::new(), false, None))? {
-        Status::Complete((pos, count)) => Ok(Status::Complete((pos, &dst[..count]))),
+        Status::Complete((pos, _count)) => Ok(Status::Complete((pos, u.into_init()))),
         Status::Partial => Ok(Status::Partial),
     }
 }
@@ -632,6 +640,7 @@ pub fn parse_chunk_size_with_max_ext(buf: &[u8], max_ext: usize) -> result::Resu
 /// let n = parse_byte_ranges_into(b"bytes=0-9, -5", &mut specs).unwrap();
 /// assert_eq!((resolve_byte_ranges(&specs[..n], 100, &mut out).unwrap(), out[0], out[1]), (2, ResolvedByteRange { start: 0, end: 9 }, ResolvedByteRange { start: 95, end: 99 }));
 /// ```
+#[forbid(unsafe_code)]
 pub mod range {
     pub use marbhttp_header_secure::range::{format_content_range, format_unsatisfied_content_range, parse_content_range, ContentRange, RangeError, ResolvedByteRange};
     use marbhttp_header_secure::trim_ows;
@@ -1053,6 +1062,7 @@ pub mod range {
 /// let cc = parse_cache_control(b"public, max-age=3600, stale-while-revalidate=60").unwrap();
 /// assert_eq!((cc.public(), cc.max_age, cc.stale_while_revalidate), (true, Some(3600), Some(60)));
 /// ```
+#[forbid(unsafe_code)]
 pub mod cond {
     use crate::ensure;
     use core::fmt;
@@ -1454,9 +1464,8 @@ pub mod cond {
         #[doc = "`stale-if-error=<delta-seconds>` directive (RFC 5861)."]
         pub stale_if_error: Option<u32>,
     }
-    const CC_FLAG_BYTES: &[u8] = b"publicprivateno-cacheno-storeno-transformonly-if-cachedmust-revalidateproxy-revalidateimmutablemust-understand";
-    const CC_FLAG_OFFS: [u8; 11] = [0, 6, 13, 21, 29, 41, 55, 70, 86, 95, 110];
-    const _: () = assert!(CC_FLAG_BYTES.len() == CC_FLAG_OFFS[10] as usize);
+    static CC_FLAG_BYTES: &[u8; 110] = b"publicprivateno-cacheno-storeno-transformonly-if-cachedmust-revalidateproxy-revalidateimmutablemust-understand";
+    static CC_FLAG_OFFS: [u8; 11] = [0, 6, 13, 21, 29, 41, 55, 70, 86, 95, 110];
     #[inline(always)]
     fn cc_flag_name(idx: usize) -> &'static [u8] {
         &CC_FLAG_BYTES[CC_FLAG_OFFS[idx] as usize..CC_FLAG_OFFS[idx + 1] as usize]
@@ -1684,6 +1693,7 @@ pub mod cond {
 /// parsed.filename_ext.unwrap().decode(&mut sink).unwrap();
 /// assert_eq!(sink.as_slice(), "résumé.pdf".as_bytes());
 /// ```
+#[forbid(unsafe_code)]
 pub mod content_disposition {
     pub use marbhttp_header_secure::content_disposition::*;
     use marbhttp_header_secure::{ByteSink, SliceSink};
@@ -1820,6 +1830,7 @@ pub mod content_disposition {
 /// let n = qb.finish();
 /// assert_eq!(&buf[..n], b"?q=a%26b%3Dc&page=2");
 /// ```
+#[forbid(unsafe_code)]
 pub mod uri {
     use core::fmt;
     pub use marbhttp_header_secure::uri::{

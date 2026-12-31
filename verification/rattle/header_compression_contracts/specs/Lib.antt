@@ -1,6 +1,6 @@
 from Prim.Native.Nat use suc
 from RattleGenerated.Prelude use
-    List, None, Option, Some, [], bit_and, cond, eqb, ltb, ℕ, ◌+◌, ◌∷◌
+    Bool, List, None, Option, Some, [], bit_and, cond, eqb, false, leb, length, ltb, true, ℕ, ◌&&◌, ◌+◌, ◌∷◌
 
 abbrev pub count_cont_go : ℕ → ℕ → List ℕ → Option ℕ
 count_cont_go _ _ [] = None
@@ -12,3 +12,30 @@ count_cont_go idx shift (b ∷ rest) =
 abbrev pub count_prefixed_int_continuations_spec : List ℕ → Option ℕ
 count_prefixed_int_continuations_spec [] = None
 count_prefixed_int_continuations_spec (_ ∷ rest) = count_cont_go 1 0 rest
+
+abbrev pub all_ones_bits : List ℕ → Bool
+all_ones_bits [] = true
+all_ones_bits (b ∷ rest) = cond (eqb b 1) (all_ones_bits rest) false
+
+abbrev pub huffman_pad_bits_spec : List ℕ → Bool
+huffman_pad_bits_spec xs = leb (length xs) 7 && all_ones_bits xs
+
+abbrev pub all_hpack_idx_valid : List ℕ → ℕ → Bool
+all_hpack_idx_valid [] _ = true
+all_hpack_idx_valid (idx ∷ rest) dyn_len =
+  cond (leb 1 idx && leb idx (61 + dyn_len)) (all_hpack_idx_valid rest dyn_len) false
+
+abbrev pub all_in_qpack_window : List ℕ → ℕ → ℕ → Bool
+all_in_qpack_window [] _ _ = true
+all_in_qpack_window (idx ∷ rest) dropped ins =
+  cond (leb dropped idx && ltb idx ins) (all_in_qpack_window rest dropped ins) false
+
+abbrev pub count_unblocked_spec : List ℕ → ℕ → ℕ
+count_unblocked_spec [] _ = 0
+count_unblocked_spec (ric ∷ rest) krc =
+  cond (leb ric krc) (suc (count_unblocked_spec rest krc)) (count_unblocked_spec rest krc)
+
+abbrev pub count_blocked_spec : List ℕ → ℕ → ℕ
+count_blocked_spec [] _ = 0
+count_blocked_spec (ric ∷ rest) krc =
+  cond (ltb krc ric) (suc (count_blocked_spec rest krc)) (count_blocked_spec rest krc)

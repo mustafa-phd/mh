@@ -1540,11 +1540,10 @@ pub fn http1_target_to_path(target: &[u8]) -> (&[u8], &[u8]) {
 }
 #[cold]
 #[inline(never)]
-fn write_cookie_overflow(headers: &[Header], buf: &[u8], start_idx: usize, out: &mut dyn ByteSink) -> Result<(), BinaryHttpError> {
+fn write_cookie_overflow(headers: &[Header], buf: &[u8], start_idx: usize, st: &mut crate::http1_encode::H1Stage<'_, dyn ByteSink + '_>) -> Result<(), BinaryHttpError> {
     for h in &headers[start_idx..] {
         if h.name.as_slice(buf) == b"cookie" {
-            out.try_extend_from_slice(b"; ")?;
-            out.try_extend_from_slice(h.value.as_slice(buf))?;
+            st.push_prefixed(b"; ", h.value.as_slice(buf))?;
         }
     }
     Ok(())
@@ -1578,7 +1577,7 @@ fn write_http1_block<const TRUSTED: bool>(
     let mut meta = H1BlockMeta { exact_total: 0, emitted_count: 0, content_length: None, host_span: None, expect_100: false };
     write_atomic(out, |o| {
         let mut st = crate::http1_encode::H1Stage::new(o);
-        st.push_slices(prefix)?;
+        st.push_slices_known(prefix, prefix_len)?;
         let (mut nc_total, mut cookies, mut cookie_vlen, mut first_cookie, mut second_cookie_idx, mut hosts, mut cl_val, mut host_pos, mut expect_100) =
             (prefix_len, 0usize, 0usize, Span::default(), usize::MAX, 0usize, None::<u64>, None::<(usize, usize)>, false);
         for (idx, h) in headers.iter().enumerate() {
@@ -1665,11 +1664,9 @@ fn write_http1_block<const TRUSTED: bool>(
             bail_if!(emitted_count > c.max_headers || exact_total > c.max_head || (cookies > 1 && joined_cookie_val > c.max_value), BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
         }
         if cookies > 0 {
-            st.push(b"cookie: ")?;
-            st.push(first_cookie.as_slice(buf))?;
+            st.push_prefixed(b"cookie: ", first_cookie.as_slice(buf))?;
             if second_cookie_idx != usize::MAX {
-                st.flush()?;
-                write_cookie_overflow(headers, buf, second_cookie_idx, st.out)?;
+                write_cookie_overflow(headers, buf, second_cookie_idx, &mut st)?;
             }
             st.finish(b"\r\n\r\n")?;
         } else {

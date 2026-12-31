@@ -64,8 +64,19 @@ fn push_slot_wire_fast(ec: &EncCache, sec: &EncSecSlot, len: usize, out: &mut Ve
 #[inline(never)]
 fn encode_str_hpack_vec_fast(input: &[u8], use_huffman: bool, out: &mut Vec<u8>) {
     let len = input.len();
-    if len < 127 {
+    if len < 32 {
         if use_huffman && len > 2 {
+            let mut buf = [0u8; 32];
+            if let Some(hlen) = marbhttp_header_secure::huffman::huffman_encode_into_slice(input, &mut buf[1..len]) {
+                buf[0] = 0x80 | (hlen as u8);
+                out.extend_from_slice(&buf[..1 + hlen]);
+                return;
+            }
+        }
+        out.push(len as u8);
+        out.extend_from_slice(input);
+    } else if len < 127 {
+        if use_huffman {
             let mut buf = [0u8; 128];
             if let Some(hlen) = marbhttp_header_secure::huffman::huffman_encode_into_slice(input, &mut buf[1..len]) {
                 buf[0] = 0x80 | (hlen as u8);
@@ -913,8 +924,13 @@ impl HpackEncoder {
         self.name_slots.clear();
         self.has_dyn_path = false;
         self.last_path_miss_fp = 0;
+        self.last_dyn_name_miss_fp = 0;
+        self.last_enc_sig = 0;
         if let Some(b) = self.dyn_val_bloom.as_deref_mut() {
             *b = DynValBloom::empty();
+        }
+        if let Some(c) = self.enc_cache.as_deref_mut() {
+            c.clear(true);
         }
     }
 
@@ -964,6 +980,17 @@ impl HpackEncoder {
         }
     }
 
+    #[inline(always)]
+    fn enc_sec_check_one(ent: EncHdrEntry, k: &[u8], v: &[u8], rest: &mut &[u8]) -> i8 {
+        let (nl, vl) = (k.len(), v.len());
+        if ((nl as u32) | ((vl as u32) << 16)) != ent.nl_vl {
+            return 0;
+        }
+        let Some((kv, tail)) = rest.split_at_checked(nl + vl) else { return -1 };
+        *rest = tail;
+        i8::from(eq_same_len_short(&kv[..nl], k) & eq_same_len_short(&kv[nl..], v))
+    }
+
     #[inline]
     fn enc_sec_check(ec: &EncCache, sec: &EncSecSlot, headers: &[(&[u8], &[u8])], want_meta: u16, dyn_gen: u64) -> EncHit {
         if sec.meta != want_meta || ((sec.dyn_gen ^ dyn_gen) & sec.dyn_gen_mask) != 0 {
@@ -974,16 +1001,34 @@ impl HpackEncoder {
         let buf = ec.slot_buf(sec);
         let Some(mut rest) = buf.get(..sec.wire_off as usize) else { return EncHit::Miss };
         let prefix_n = n - 1;
-        for (i, (&ent, &(k, v))) in entries[..prefix_n].iter().zip(&headers[..prefix_n]).enumerate() {
-            let (nl, vl) = (k.len(), v.len());
-            if ((nl as u32) | ((vl as u32) << 16)) != ent.nl_vl {
-                return Self::enc_sec_check_prefix_mismatch(ec, sec, buf, headers, i);
+        let mut i = 0usize;
+        if prefix_n >= 8 {
+            let (e8, h8) = (&entries[..8], &headers[..8]);
+            macro_rules! step {
+                ($idx:expr) => {
+                    let r = Self::enc_sec_check_one(e8[$idx], h8[$idx].0, h8[$idx].1, &mut rest);
+                    if r <= 0 {
+                        return if r < 0 { EncHit::Miss } else { Self::enc_sec_check_prefix_mismatch(ec, sec, buf, headers, $idx) };
+                    }
+                };
             }
-            let Some((kv, tail)) = rest.split_at_checked(nl + vl) else { return EncHit::Miss };
-            rest = tail;
-            if !(eq_same_len_short(&kv[..nl], k) & eq_same_len_short(&kv[nl..], v)) {
-                return Self::enc_sec_check_prefix_mismatch(ec, sec, buf, headers, i);
+            step!(0);
+            step!(1);
+            step!(2);
+            step!(3);
+            step!(4);
+            step!(5);
+            step!(6);
+            step!(7);
+            i = 8;
+        }
+        while i < prefix_n {
+            let (k, v) = headers[i];
+            let r = Self::enc_sec_check_one(entries[i], k, v, &mut rest);
+            if r <= 0 {
+                return if r < 0 { EncHit::Miss } else { Self::enc_sec_check_prefix_mismatch(ec, sec, buf, headers, i) };
             }
+            i += 1;
         }
         let ((lk, lv), lnv) = (headers[prefix_n], entries[prefix_n].nl_vl);
         let (nl, vl) = ((lnv & 0xFFFF) as usize, (lnv >> 16) as usize);

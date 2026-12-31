@@ -10,7 +10,7 @@
 //! assert_eq!(out, b"hello");
 //! ```
 
-use std::io::{self, BufRead, ErrorKind, Read, Write};
+use std::io::{self, BufRead, ErrorKind, IoSlice, IoSliceMut, Read, Write};
 use std::sync::mpsc::{self, SendError, TrySendError};
 
 use crate::{
@@ -40,6 +40,146 @@ pub(crate) fn read_no_intr<R: Read>(r: &mut R, dst: &mut [u8]) -> io::Result<usi
             res => return res,
         }
     }
+}
+#[inline]
+fn read_vectored_no_intr<R: Read>(r: &mut R, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
+    loop {
+        match r.read_vectored(bufs) {
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            res => return res,
+        }
+    }
+}
+#[inline]
+fn write_all_vectored_slices<W: Write>(writer: &mut W, parts: &[&[u8]], total_len: usize) -> io::Result<()> {
+    if total_len == 0 {
+        return Ok(());
+    }
+    if parts.len() <= 16 {
+        let mut iov = [IoSlice::new(b""); 16];
+        let mut cnt = 0usize;
+        for &p in parts {
+            if !p.is_empty() {
+                iov[cnt] = IoSlice::new(p);
+                cnt += 1;
+            }
+        }
+        loop {
+            match writer.write_vectored(&iov[..cnt]) {
+                Ok(n) if n == total_len => return Ok(()),
+                Ok(0) => return Err(io::Error::new(ErrorKind::WriteZero, "failed to write vectored body slices")),
+                Ok(n) => return write_all_vectored_tail(writer, parts, n),
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    let mut iov = std::vec::Vec::with_capacity(parts.len());
+    for &p in parts {
+        if !p.is_empty() {
+            iov.push(IoSlice::new(p));
+        }
+    }
+    loop {
+        match writer.write_vectored(&iov) {
+            Ok(n) if n == total_len => return Ok(()),
+            Ok(0) => return Err(io::Error::new(ErrorKind::WriteZero, "failed to write vectored body slices")),
+            Ok(n) => return write_all_vectored_tail(writer, parts, n),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+#[cold]
+#[inline(never)]
+fn write_all_vectored_tail<W: Write>(writer: &mut W, parts: &[&[u8]], mut skip: usize) -> io::Result<()> {
+    let mut idx = 0usize;
+    while idx < parts.len() && skip >= parts[idx].len() {
+        skip -= parts[idx].len();
+        idx += 1;
+    }
+    if idx < parts.len() && skip > 0 {
+        writer.write_all(&parts[idx][skip..])?;
+        idx += 1;
+    }
+    while idx < parts.len() {
+        let mut iov = [IoSlice::new(b""); 16];
+        let mut cnt = 0usize;
+        let start = idx;
+        let mut batch_len = 0usize;
+        while idx < parts.len() && cnt < 16 {
+            let p = parts[idx];
+            idx += 1;
+            if !p.is_empty() {
+                iov[cnt] = IoSlice::new(p);
+                cnt += 1;
+                batch_len += p.len();
+            }
+        }
+        if cnt == 0 {
+            continue;
+        }
+        let mut written = 0usize;
+        while written < batch_len {
+            let res = if written == 0 {
+                writer.write_vectored(&iov[..cnt])
+            } else {
+                let mut cur_skip = written;
+                let mut j = start;
+                while j < idx && cur_skip >= parts[j].len() {
+                    cur_skip -= parts[j].len();
+                    j += 1;
+                }
+                let mut tail_iov = [IoSlice::new(b""); 16];
+                let mut tail_cnt = 0usize;
+                if j < idx {
+                    let first = &parts[j][cur_skip..];
+                    if !first.is_empty() {
+                        tail_iov[tail_cnt] = IoSlice::new(first);
+                        tail_cnt += 1;
+                    }
+                    j += 1;
+                }
+                while j < idx {
+                    if !parts[j].is_empty() {
+                        tail_iov[tail_cnt] = IoSlice::new(parts[j]);
+                        tail_cnt += 1;
+                    }
+                    j += 1;
+                }
+                writer.write_vectored(&tail_iov[..tail_cnt])
+            };
+            match res {
+                Ok(0) => return Err(io::Error::new(ErrorKind::WriteZero, "failed to write vectored body slices")),
+                Ok(n) => written += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(())
+}
+#[inline]
+fn copy_into_io_slices(mut src: &[u8], bufs: &mut [IoSliceMut<'_>], buf_idx: &mut usize, buf_off: &mut usize) -> usize {
+    let mut copied = 0usize;
+    while !src.is_empty() && *buf_idx < bufs.len() {
+        let dst = &mut bufs[*buf_idx][*buf_off..];
+        if dst.is_empty() {
+            *buf_idx += 1;
+            *buf_off = 0;
+            continue;
+        }
+        let take = src.len().min(dst.len());
+        dst[..take].copy_from_slice(&src[..take]);
+        src = &src[take..];
+        copied += take;
+        *buf_off += take;
+        if *buf_off == bufs[*buf_idx].len() {
+            *buf_idx += 1;
+            *buf_off = 0;
+        }
+    }
+    copied
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Refill {
@@ -363,89 +503,6 @@ impl<W: Write> ByteSink for DirectWriteSink<'_, W> {
             return Err(SinkOverflow);
         }
         self.written += bytes.len();
-        Ok(())
-    }
-}
-struct StackSpillSink<const N: usize> {
-    buf: [u8; N],
-    pos: usize,
-    spill: Option<std::vec::Vec<u8>>,
-}
-impl<const N: usize> StackSpillSink<N> {
-    #[inline(always)]
-    const fn new() -> Self {
-        Self { buf: [0u8; N], pos: 0, spill: None }
-    }
-    #[inline(always)]
-    fn as_slice(&self) -> &[u8] {
-        match &self.spill {
-            Some(v) => v.as_slice(),
-            None => &self.buf[..self.pos],
-        }
-    }
-    #[cold]
-    #[inline(never)]
-    fn spill_with(&mut self, extra: usize) -> &mut std::vec::Vec<u8> {
-        self.spill.get_or_insert_with(|| {
-            let mut v = std::vec::Vec::with_capacity(self.pos.saturating_add(extra).max(N.saturating_mul(2)));
-            v.extend_from_slice(&self.buf[..self.pos]);
-            v
-        })
-    }
-}
-impl<const N: usize> ByteSink for StackSpillSink<N> {
-    #[inline(always)]
-    fn is_unbounded(&self) -> bool {
-        true
-    }
-    #[inline(always)]
-    fn len(&self) -> usize {
-        match &self.spill {
-            Some(v) => v.len(),
-            None => self.pos,
-        }
-    }
-    #[inline(always)]
-    fn truncate(&mut self, len: usize) {
-        match &mut self.spill {
-            Some(v) => v.truncate(len),
-            None => self.pos = self.pos.min(len),
-        }
-    }
-    #[inline(always)]
-    fn reserve(&mut self, additional: usize) {
-        if let Some(v) = &mut self.spill {
-            v.reserve(additional);
-        }
-    }
-    #[inline(always)]
-    fn try_claim_slice(&mut self, len: usize) -> Option<&mut [u8]> {
-        if self.spill.is_none() && len <= N - self.pos {
-            let s = self.pos;
-            self.pos += len;
-            Some(&mut self.buf[s..self.pos])
-        } else {
-            None
-        }
-    }
-    #[inline]
-    fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> {
-        if self.spill.is_none() && self.pos < N {
-            self.buf[self.pos] = byte;
-            self.pos += 1;
-        } else {
-            self.spill_with(1).push(byte);
-        }
-        Ok(())
-    }
-    #[inline]
-    fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> {
-        if self.spill.is_none() && bytes.len() <= N - self.pos {
-            self.buf[self.pos..self.pos + bytes.len()].copy_from_slice(bytes);
-            self.pos += bytes.len();
-        } else {
-            self.spill_with(bytes.len()).extend_from_slice(bytes);
-        }
         Ok(())
     }
 }
@@ -901,6 +958,65 @@ where
         }
         Ok(written)
     }
+    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
+        let mut total_cap = 0usize;
+        let mut first_non_empty = None;
+        for (idx, b) in bufs.iter().enumerate() {
+            if !b.is_empty() {
+                if first_non_empty.is_none() {
+                    first_non_empty = Some(idx);
+                }
+                total_cap = total_cap.saturating_add(b.len());
+            }
+        }
+        let Some(first_idx) = first_non_empty else {
+            return Ok(0);
+        };
+        if self.data_pos == self.data_end {
+            if self.decoder.is_done() {
+                return Ok(0);
+            }
+            if self.buf.is_empty() {
+                let direct = self.decoder.direct_read_limit();
+                if direct > 0 && (total_cap >= BUF || direct <= total_cap) {
+                    let n = if total_cap <= direct {
+                        read_vectored_no_intr(&mut self.inner, &mut bufs[first_idx..])?
+                    } else if bufs[first_idx].len() >= direct {
+                        read_no_intr(&mut self.inner, &mut bufs[first_idx][..direct])?
+                    } else {
+                        let mut fit_len = 0usize;
+                        let mut fit_end = first_idx;
+                        while fit_end < bufs.len() && fit_len.saturating_add(bufs[fit_end].len()) <= direct {
+                            fit_len += bufs[fit_end].len();
+                            fit_end += 1;
+                        }
+                        read_vectored_no_intr(&mut self.inner, &mut bufs[first_idx..fit_end])?
+                    };
+                    if n == 0 {
+                        self.finish_eof_io()?;
+                        return Ok(0);
+                    }
+                    self.decoder.advance_direct(n);
+                    return Ok(n);
+                }
+            }
+            if !self.fill_window()? {
+                return Ok(0);
+            }
+        }
+        let (mut buf_idx, mut buf_off) = (first_idx, 0usize);
+        let mut written = copy_into_io_slices(self.data_window(), bufs, &mut buf_idx, &mut buf_off);
+        self.data_pos += written;
+        if self.data_pos == self.data_end {
+            self.clear_window();
+            if written < total_cap && self.decoder.is_chunked_kind() && !self.decoder.is_done() && !self.buf.buffered().is_empty() {
+                self.coalesce_chunked(total_cap - written, |more| {
+                    written += copy_into_io_slices(more, bufs, &mut buf_idx, &mut buf_off);
+                })?;
+            }
+        }
+        Ok(written)
+    }
     fn read_to_end(&mut self, buf: &mut std::vec::Vec<u8>) -> io::Result<usize> {
         let start = buf.len();
         match self.read_into_bounded::<false>(buf, u64::MAX) {
@@ -935,6 +1051,24 @@ where
     type Trailers = std::vec::Vec<OwnedTrailer>;
     type Error = io::Error;
     fn next_frame(&mut self) -> io::Result<Option<BodyFrame<Self::Data, Self::Trailers>>> {
+        if self.data_pos == self.data_end && self.buf.is_empty() {
+            if self.decoder.is_done() {
+                return Ok((!self.trailers.is_empty()).then(|| BodyFrame::Trailers(self.take_trailers())));
+            }
+            let direct = self.decoder.direct_read_limit();
+            let want = BUF.max(1);
+            if direct >= want {
+                let mut data = std::vec![0u8; want];
+                let n = read_no_intr(&mut self.inner, &mut data)?;
+                if n == 0 {
+                    self.finish_eof_io()?;
+                    return Ok((!self.trailers.is_empty()).then(|| BodyFrame::Trailers(self.take_trailers())));
+                }
+                self.decoder.advance_direct(n);
+                data.truncate(n);
+                return Ok(Some(BodyFrame::Data(data)));
+            }
+        }
         let chunk_len = {
             let chunk = self.fill_buf()?;
             if chunk.is_empty() {
@@ -1015,10 +1149,60 @@ impl<W: Write, P: EncodePolicy> BodyWriter<W, P> {
         let Some(first) = iter.next() else {
             return self.finish();
         };
-        let mut sink = StackSpillSink::<256>::new();
-        self.encoder.finish_with_trailers(core::iter::once(first).chain(iter), &mut sink).map_err(|e| to_io_err(ErrorKind::InvalidInput, e))?;
-        if !sink.as_slice().is_empty() {
-            self.inner.write_all(sink.as_slice())?;
+        let mut stack: [(&'a [u8], &'a [u8]); 3] = [(b"", b""); 3];
+        stack[0] = first;
+        let mut stack_len = 1usize;
+        let mut extra: Option<std::vec::Vec<(&'a [u8], &'a [u8])>> = None;
+        for pair in iter {
+            if let Some(vec) = &mut extra {
+                vec.push(pair);
+            } else if stack_len < stack.len() {
+                stack[stack_len] = pair;
+                stack_len += 1;
+            } else {
+                let mut vec = std::vec::Vec::with_capacity(8);
+                vec.extend_from_slice(&stack);
+                vec.push(pair);
+                extra = Some(vec);
+            }
+        }
+        let list: &[(&'a [u8], &'a [u8])] = match &extra {
+            Some(vec) => vec.as_slice(),
+            None => &stack[..stack_len],
+        };
+        let wire_len = self.encoder.validate_and_finish_trailers(list).map_err(|e| to_io_err(ErrorKind::InvalidInput, e))?;
+        if list.len() <= 3 {
+            let mut parts: [&[u8]; 14] = [b""; 14];
+            let mut cnt = 0usize;
+            parts[cnt] = b"0\r\n";
+            cnt += 1;
+            for &(name, value) in list {
+                parts[cnt] = name;
+                parts[cnt + 1] = b": ";
+                cnt += 2;
+                if !value.is_empty() {
+                    parts[cnt] = value;
+                    cnt += 1;
+                }
+                parts[cnt] = b"\r\n";
+                cnt += 1;
+            }
+            parts[cnt] = b"\r\n";
+            cnt += 1;
+            write_all_vectored_slices(&mut self.inner, &parts[..cnt], wire_len)?;
+        } else {
+            let mut parts = std::vec::Vec::with_capacity(list.len() * 4 + 2);
+            parts.push(&b"0\r\n"[..]);
+            for &(name, value) in list {
+                parts.push(name);
+                parts.push(&b": "[..]);
+                if !value.is_empty() {
+                    parts.push(value);
+                }
+                parts.push(&b"\r\n"[..]);
+            }
+            parts.push(&b"\r\n"[..]);
+            write_all_vectored_slices(&mut self.inner, &parts, wire_len)?;
         }
         Ok(self.inner)
     }
@@ -1091,6 +1275,99 @@ impl<W: Write, P: EncodePolicy> Write for BodyWriter<W, P> {
         self.write_chunked_buf(buf, false)?;
         Ok(buf.len())
     }
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        let mut total_len = 0usize;
+        let mut non_empty = 0usize;
+        for b in bufs {
+            if !b.is_empty() {
+                total_len = total_len.checked_add(b.len()).ok_or_else(|| to_io_err(ErrorKind::InvalidInput, crate::EncodeError::SinkOverflow))?;
+                non_empty += 1;
+            }
+        }
+        if total_len == 0 {
+            return Ok(0);
+        }
+        if !self.encoder.is_chunked() {
+            self.encoder.check_raw_write(total_len).map_err(|e| to_io_err(ErrorKind::InvalidInput, e))?;
+            if non_empty <= 16 {
+                let mut parts: [&[u8]; 16] = [b""; 16];
+                let mut cnt = 0usize;
+                for b in bufs {
+                    if !b.is_empty() {
+                        parts[cnt] = b;
+                        cnt += 1;
+                    }
+                }
+                write_all_vectored_slices(&mut self.inner, &parts[..cnt], total_len)?;
+            } else {
+                let mut parts = std::vec::Vec::with_capacity(non_empty);
+                for b in bufs {
+                    if !b.is_empty() {
+                        parts.push(&**b);
+                    }
+                }
+                write_all_vectored_slices(&mut self.inner, &parts, total_len)?;
+            }
+            self.encoder.account_raw_write(total_len);
+            return Ok(total_len);
+        }
+        let (hdr, hdr_start, wire_len) = self.encoder.begin_vectored_chunk(total_len).map_err(|e| to_io_err(ErrorKind::InvalidInput, e))?;
+        let hdr_slice = &hdr[usize::from(hdr_start)..];
+        if total_len <= 116 {
+            let mut tmp = [0u8; 128];
+            let mut pos = hdr_slice.len();
+            tmp[..pos].copy_from_slice(hdr_slice);
+            for b in bufs {
+                if !b.is_empty() {
+                    tmp[pos..pos + b.len()].copy_from_slice(b);
+                    pos += b.len();
+                }
+            }
+            tmp[pos] = b'\r';
+            tmp[pos + 1] = b'\n';
+            self.inner.write_all(&tmp[..pos + 2])?;
+            return Ok(total_len);
+        } else if total_len <= 500 {
+            let mut tmp = [0u8; 512];
+            let mut pos = hdr_slice.len();
+            tmp[..pos].copy_from_slice(hdr_slice);
+            for b in bufs {
+                if !b.is_empty() {
+                    tmp[pos..pos + b.len()].copy_from_slice(b);
+                    pos += b.len();
+                }
+            }
+            tmp[pos] = b'\r';
+            tmp[pos + 1] = b'\n';
+            self.inner.write_all(&tmp[..pos + 2])?;
+            return Ok(total_len);
+        }
+        if non_empty <= 14 {
+            let mut parts: [&[u8]; 16] = [b""; 16];
+            parts[0] = hdr_slice;
+            let mut cnt = 1usize;
+            for b in bufs {
+                if !b.is_empty() {
+                    parts[cnt] = b;
+                    cnt += 1;
+                }
+            }
+            parts[cnt] = b"\r\n";
+            cnt += 1;
+            write_all_vectored_slices(&mut self.inner, &parts[..cnt], wire_len)?;
+        } else {
+            let mut parts = std::vec::Vec::with_capacity(non_empty + 2);
+            parts.push(hdr_slice);
+            for b in bufs {
+                if !b.is_empty() {
+                    parts.push(&**b);
+                }
+            }
+            parts.push(&b"\r\n"[..]);
+            write_all_vectored_slices(&mut self.inner, &parts, wire_len)?;
+        }
+        Ok(total_len)
+    }
     #[inline]
     fn flush(&mut self) -> io::Result<()> {
         self.inner.flush()
@@ -1101,7 +1378,6 @@ impl<W: Write, P: EncodePolicy> Write for BodyWriter<W, P> {
 pub struct ReadBody<R, const BUF: usize = 8192> {
     inner: R,
     remaining: Option<u64>,
-    scratch: std::vec::Vec<u8>,
     next_want: usize,
     eof: bool,
     latched_err: u8,
@@ -1114,12 +1390,12 @@ impl<R, const BUF: usize> ReadBody<R, BUF> {
     #[doc = "Wraps `inner` into a streaming [`Body`] with unbounded [`SizeHint`]."]
     #[inline(always)]
     pub const fn new(inner: R) -> Self {
-        Self { inner, remaining: None, scratch: std::vec::Vec::new(), next_want: 0, eof: false, latched_err: Self::ERR_NONE }
+        Self { inner, remaining: None, next_want: 0, eof: false, latched_err: Self::ERR_NONE }
     }
     #[doc = "Wraps `inner` into a streaming [`Body`] enforcing an exact `len`-byte payload with an exact [`SizeHint`] (returning an error on premature EOF or excess trailing bytes)."]
     #[inline(always)]
     pub const fn with_exact_len(inner: R, len: u64) -> Self {
-        Self { inner, remaining: Some(len), scratch: std::vec::Vec::new(), next_want: 0, eof: false, latched_err: Self::ERR_NONE }
+        Self { inner, remaining: Some(len), next_want: 0, eof: false, latched_err: Self::ERR_NONE }
     }
     #[doc = "Returns a shared reference to the underlying reader."]
     #[inline(always)]
@@ -1178,10 +1454,8 @@ impl<R: Read, const BUF: usize> Body for ReadBody<R, BUF> {
         } else {
             self.next_want.min(max_read)
         };
-        if self.scratch.len() < want {
-            self.scratch.resize(want, 0);
-        }
-        let n = read_no_intr(&mut self.inner, &mut self.scratch[..want])?;
+        let mut out = std::vec![0u8; want];
+        let n = read_no_intr(&mut self.inner, &mut out)?;
         if n == 0 {
             self.eof = true;
             if let Some(rem) = self.remaining {
@@ -1198,12 +1472,8 @@ impl<R: Read, const BUF: usize> Body for ReadBody<R, BUF> {
         } else if n == want && want < max_read {
             self.next_want = want.saturating_mul(4).min(max_read);
         }
-        if self.remaining == Some(0) {
-            let mut out = core::mem::take(&mut self.scratch);
-            out.truncate(n);
-            return Ok(Some(BodyFrame::Data(out)));
-        }
-        Ok(Some(BodyFrame::Data(self.scratch[..n].to_vec())))
+        out.truncate(n);
+        Ok(Some(BodyFrame::Data(out)))
     }
     #[inline(always)]
     fn is_end_stream(&self) -> bool {

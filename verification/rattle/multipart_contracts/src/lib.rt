@@ -157,3 +157,143 @@ pub fn validate_boundary_slice(boundary: &[u8]) -> bool
     }
     true
 }
+
+/// Byte-by-byte multipart boundary matcher checking `buf[pos..pos + boundary.len()] == boundary`
+/// with strict slice-bounds safety, matching `marbhttp-body/src/multipart.rs::MultipartDecoder`.
+#[total]
+pub fn match_boundary_at(buf: &[u8], pos: usize, boundary: &[u8]) -> bool
+    requires { pos ≤ length buf.now }
+    ensures { length buf.now - pos < length boundary.now → result ≡ false }
+    ensures match_exact {
+        result ≡ true → (j : ℕ) → j < length boundary.now
+        → item_at buf.now (pos + j) ≡ item_at boundary.now j
+    }
+{
+    let blen = boundary.len();
+    if buf.len() - pos < blen {
+        return false;
+    }
+    let mut j: usize = 0;
+    while j < blen {
+        if buf[pos + j] != boundary[j] {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+/// Stateful RFC 2046 §5.1.1 multipart boundary scanner locating the first `\r\n--<boundary>`
+/// occurrence at or after `start`, returning its index or `buf.len()` if absent,
+/// matching `marbhttp-body/src/multipart.rs::MultipartDecoder`.
+#[total]
+pub fn find_multipart_boundary_pos(buf: &[u8], boundary: &[u8], start: usize) -> usize
+    requires { start ≤ length buf.now }
+    requires { 1 ≤ length boundary.now }
+    requires { length boundary.now ≤ 70 }
+    ensures { (start ≤ result) × (result ≤ length buf.now) }
+{
+    let n = buf.len();
+    let blen = boundary.len();
+    let needle_len = blen + 4;
+    if n < needle_len || start > n - needle_len {
+        return n;
+    }
+    let limit = n - needle_len;
+    let mut i = start;
+    while i <= limit {
+        if buf[i] == 13
+            && buf[i + 1] == 10
+            && buf[i + 2] == 45
+            && buf[i + 3] == 45
+            && match_boundary_at(buf, i + 4, boundary)
+        {
+            return i;
+        }
+        i += 1;
+    }
+    n
+}
+
+/// Stateful RFC 2046 §5.1.1 transport-padding scanner skipping `SP`/`HTAB` up to
+/// `MAX_TRANSPORT_PAD = 64` bytes starting at `start` before the delimiter `\r\n`,
+/// returning `Some(next_pos_after_crlf)` or `None` on overflow/malformed tail,
+/// matching `marbhttp-body/src/multipart.rs::MultipartDecoder`.
+#[total]
+pub fn skip_multipart_transport_padding(buf: &[u8], start: usize) -> Option<usize>
+    requires { start ≤ length buf.now }
+    ensures { (end : ℕ) → result ≡ Some end → (start + 2 ≤ end) × (end ≤ start + 66) × (end ≤ length buf.now) }
+{
+    let n = buf.len();
+    let mut i = start;
+    let mut pad: usize = 0;
+    while i < n && (buf[i] == 32 || buf[i] == 9) {
+        if pad >= 64 {
+            return None;
+        }
+        pad += 1;
+        i += 1;
+    }
+    if i + 1 < n && buf[i] == 13 && buf[i + 1] == 10 {
+        Some(i + 2)
+    } else {
+        None
+    }
+}
+
+/// Classifies the post-boundary delimiter tail starting at `after_boundary`:
+/// `1 = next part ([OWS]\r\n)`, `2 = closing delimiter (--[OWS](\r\n|EOF))`, `0 = invalid`,
+/// matching `marbhttp-body/src/multipart.rs::MultipartDecoder`.
+#[total]
+pub fn classify_multipart_delimiter_tail(buf: &[u8], after_boundary: usize) -> u8
+    requires { after_boundary ≤ length buf.now }
+    ensures { result ≤ 2 }
+{
+    let n = buf.len();
+    if after_boundary + 1 < n && buf[after_boundary] == 45 && buf[after_boundary + 1] == 45 {
+        let mut i = after_boundary + 2;
+        let mut pad: usize = 0;
+        while i < n && (buf[i] == 32 || buf[i] == 9) {
+            if pad >= 64 {
+                return 0;
+            }
+            pad += 1;
+            i += 1;
+        }
+        if i == n || (i + 1 < n && buf[i] == 13 && buf[i + 1] == 10) {
+            2
+        } else {
+            0
+        }
+    } else if skip_multipart_transport_padding(buf, after_boundary).is_some() {
+        1
+    } else {
+        0
+    }
+}
+
+/// Stateful loop counting non-overlapping `--<boundary>` occurrences across `buf`,
+/// matching `marbhttp-body/src/multipart.rs::MultipartDecoder`.
+#[total]
+pub fn count_multipart_boundaries(buf: &[u8], boundary: &[u8]) -> usize
+    requires { 1 ≤ length boundary.now }
+    requires { length boundary.now ≤ 70 }
+    ensures { result ≤ length buf.now }
+{
+    let n = buf.len();
+    let step = boundary.len() + 2;
+    if n < step {
+        return 0;
+    }
+    let mut i: usize = 0;
+    let mut count: usize = 0;
+    while i <= n - step {
+        if buf[i] == 45 && buf[i + 1] == 45 && match_boundary_at(buf, i + 2, boundary) {
+            count += 1;
+            i += step;
+        } else {
+            i += 1;
+        }
+    }
+    count
+}

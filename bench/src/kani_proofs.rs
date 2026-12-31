@@ -1089,6 +1089,49 @@ pub fn run_smoke_checks() {
     ] {
         check_wave90_94_redirect_cdn_baggage_digest_bounds(s);
     }
+    for s in [
+        &b""[..],
+        b"GET /v1/items?a=1 HTTP/1.1\r\nHost: example.com:8080\r\nX-A: 1\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Type: text/plain\r\n\r\nhello",
+        b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
+        b"HTTP/1.1 204 No Content\r\nContent-Length: 1\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n",
+    ] {
+        check_h1_request_response_simd_parsers(s);
+    }
+    for s in [
+        &b""[..],
+        b"bytes=0-499, -200, 9000-",
+        b"bytes=10-5",
+        b"https://api.example.com:8443/v1?x=1",
+        b"[2001:db8::1]:443",
+        b"multipart/form-data; boundary=\"--abc\"; charset=utf-8",
+        b"zstd, br;q=0.9, gzip;q=0",
+        b"bad\x00\r\n",
+    ] {
+        check_byte_ranges_uri_media_scanners(s, 1024);
+    }
+    for s in [
+        &b""[..],
+        b"5\r\nhello\r\n0\r\n\r\n",
+        b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+        b"\x78\x9c\x03\x00\x00\x00\x00\x01",
+        b"\x03\x00",
+        z_raw.as_slice(),
+        b"\x06",
+        b"\xff\xff\xff\xff",
+    ] {
+        check_untrusted_chunked_and_compression_headers(s);
+    }
+    for s in [&b""[..], b"sha-256=:X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=:", b"sha-512=10, sha-256=3", b"a=1, b=(2 3);c=?1", b"\"hello\";k=42", b"bad\x00"] {
+        check_untrusted_digest_and_sfv_codecs(s);
+    }
+    for s in [&b""[..], &[0u8, 0, 1, 0, 0, 0, 0, 0, 1, b'a'][..], &[0u8, 0, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0, 1][..], b"\x82\x86\x84", b"\x1f\x9a\x0a", b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01"] {
+        check_untrusted_h2_frame_and_hpack_varint(s, 16_384);
+    }
+    for s in [&b""[..], b"\x00\x02hi", b"\x01\x04\x00\x00\xd1\xd7", b"\x04\x00", b"\x40\x00", b"\x3f\xe1\x1f", b"\xff\xff\xff\xff\xff\xff\xff\xff"] {
+        check_untrusted_h3_frame_and_qpack_varint(s, 65_536);
+    }
 }
 
 fn check_anti_smuggling_framing_state(cl: &[u8], te: &[u8], host: &[u8], ver: u8, status: u16, is_resp: bool) {
@@ -1368,6 +1411,193 @@ fn check_wave90_94_redirect_cdn_baggage_digest_bounds(s: &[u8]) {
     }
 }
 
+fn check_h1_request_response_simd_parsers(s: &[u8]) {
+    use marbhttp_header::{
+        lazy,
+        span::{parse_request, parse_response, parse_response_secure_default, Response, SecureResponseStatus, SecureStatus},
+    };
+    let mut req = Request::default();
+    if let Ok(consumed) = parse_request(s, &mut req) {
+        assert!(consumed <= s.len() && req.count <= req.headers.len());
+        let head = &s[..consumed];
+        assert!(req.method.get(head).is_some() && req.path.get(head).is_some());
+        for i in 0..req.count {
+            assert!(req.header_slice_checked(head, i).is_some());
+        }
+        if let Some(Ok(auth)) = req.parse_host(head) {
+            assert!(auth.host_unbracketed(head).len() <= head.len());
+        }
+    }
+    let mut sreq = Request::default();
+    if let Ok(SecureStatus::Complete(out)) = parse_request_secure_default(s, &mut sreq) {
+        assert!(out.consumed <= s.len() && sreq.count <= sreq.headers.len());
+        let mut norm = Request::default();
+        assert!(parse_request(s, &mut norm).is_ok());
+    }
+    let mut resp = Response::default();
+    if let Ok(consumed) = parse_response(s, &mut resp) {
+        assert!(consumed <= s.len() && resp.count <= resp.headers.len());
+        let head = &s[..consumed];
+        assert!(resp.reason.get(head).is_some());
+        for i in 0..resp.count {
+            assert!(resp.header_slice_checked(head, i).is_some());
+        }
+    }
+    let mut sresp = Response::default();
+    if let Ok(SecureResponseStatus::Complete(out)) = parse_response_secure_default(s, &mut sresp) {
+        assert!(out.consumed <= s.len() && sresp.count <= sresp.headers.len());
+        let mut norm = Response::default();
+        assert!(parse_response(s, &mut norm).is_ok());
+    }
+    if let Ok((lhead, consumed)) = lazy::parse_head(s) {
+        assert!(consumed <= s.len() && (lhead.headers_end as usize) <= consumed);
+        let _ = lazy::get_header(&s[..consumed], &lhead, b"Host");
+    }
+}
+
+fn check_byte_ranges_uri_media_scanners(s: &[u8], rl: u64) {
+    use marbhttp_header::{
+        media::{parse_accept_encoding, parse_media_type},
+        range::parse_byte_ranges_into,
+        uri::{parse_authority_bytes, parse_target_bytes},
+    };
+    let mut specs = [ByteRangeSpec::From(0); 8];
+    if let Ok(n) = parse_byte_ranges_into(s, &mut specs) {
+        assert!(n >= 1 && n <= specs.len());
+        let mut resolved = [ResolvedByteRange { start: 0, end: 0 }; 8];
+        if let Ok(rc) = resolve_byte_ranges(&specs[..n], rl, &mut resolved) {
+            assert!(rc <= n);
+            for r in &resolved[..rc] {
+                assert!(rl > 0 && r.start <= r.end && r.end < rl);
+            }
+        }
+    }
+    if let Ok(target) = parse_target_bytes(s) {
+        if let Some(p) = target.path_slice(s) {
+            assert!(p.len() <= s.len());
+        }
+        if let Some(q) = target.query_slice(s) {
+            assert!(q.len() <= s.len());
+        }
+    }
+    if let Ok(auth) = parse_authority_bytes(s) {
+        assert!(auth.host_unbracketed(s).len() <= s.len());
+    }
+    if let Ok(mt) = parse_media_type(s) {
+        assert!(!mt.ty.is_empty() && !mt.subtype.is_empty());
+    }
+    let _ = parse_accept_encoding(s);
+}
+
+fn check_untrusted_chunked_and_compression_headers(s: &[u8]) {
+    use marbhttp_body::{
+        codec::{BrotliDecoder, DeflateDecoder, GzipDecoder, StreamCodec as _, ZlibDecoder, ZstdDecoder},
+        ChunkedDecoder, Step as BodyStep,
+    };
+    let mut cdec = ChunkedDecoder::new(BodyConfig::default());
+    if let Ok(step) = cdec.step(s) {
+        match step {
+            BodyStep::Data { data, consumed } => assert!(consumed <= s.len() && data.len() <= consumed),
+            BodyStep::End { consumed, .. } | BodyStep::Incomplete { consumed } => assert!(consumed <= s.len()),
+        }
+    }
+    let mut out = [0u8; 32];
+    macro_rules! check_codec {
+        ($dec:expr) => {{
+            let mut d = $dec;
+            match d.process(s, &mut out, true) {
+                Ok(p) => assert!(p.consumed <= s.len() && p.produced <= out.len()),
+                Err(e) => assert_eq!(d.process(b"", &mut out, true), Err(e)),
+            }
+        }};
+    }
+    check_codec!(DeflateDecoder::new());
+    check_codec!(ZlibDecoder::new());
+    check_codec!(GzipDecoder::new());
+    check_codec!(ZstdDecoder::with_max_window_bytes(1024));
+    check_codec!(BrotliDecoder::with_max_window_bytes(1024));
+}
+
+fn check_untrusted_digest_and_sfv_codecs(s: &[u8]) {
+    use marbhttp_header_secure::{
+        digest::{ContentDigest, ReprDigest, WantContentDigest, WantReprDigest},
+        sfv,
+    };
+    if let Ok(cd) = ContentDigest::parse(s) {
+        assert!(cd.iter().take(8).all(|e| !e.algorithm.is_empty()));
+        with_sink::<128, _>(|sink| {
+            if cd.encode(sink).is_ok() {
+                assert!(ContentDigest::parse(sink.as_slice()).is_ok());
+            }
+        });
+    }
+    if let Ok(rd) = ReprDigest::parse(s) {
+        assert!(rd.iter().take(8).all(|e| !e.algorithm.is_empty()));
+    }
+    if let Ok(wcd) = WantContentDigest::parse(s) {
+        assert!(wcd.iter().take(8).all(|p| !p.algorithm.is_empty() && p.weight <= 10));
+    }
+    if let Ok(wrd) = WantReprDigest::parse(s) {
+        assert!(wrd.iter().take(8).all(|p| !p.algorithm.is_empty() && p.weight <= 10));
+    }
+    if let Ok(it) = sfv::parse_item(s) {
+        with_sink::<128, _>(|sink| {
+            if it.encode_parsed(sink).is_ok() {
+                assert!(sfv::parse_item(sink.as_slice()).is_ok());
+            }
+        });
+    }
+    for m in sfv::parse_list(s).take(8).flatten() {
+        with_sink::<128, _>(|sink| {
+            let _ = m.encode(sink);
+        });
+    }
+    for (k, m) in sfv::parse_dict(s).take(8).flatten() {
+        assert!(!k.is_empty());
+        with_sink::<128, _>(|sink| {
+            let _ = m.encode(sink);
+        });
+    }
+}
+
+fn check_untrusted_h2_frame_and_hpack_varint(s: &[u8], max_frame: u32) {
+    let lim = max_frame.clamp(marbhttp_h2::MIN_MAX_FRAME_SIZE, MAX_MAX_FRAME_SIZE);
+    if let Ok((_frame, consumed)) = marbhttp_h2::parse_frame(s, lim) {
+        assert!(consumed >= 9 && consumed <= s.len());
+    }
+    let mut hdec = HpackDecoder::new(512);
+    let mut hsc = HeaderBlockScratch::new();
+    if hdec.decode_into(s, &mut hsc, 4096).is_ok() {
+        assert_eq!(hsc.iter().count(), hsc.len());
+    }
+    for pb in 1u8..=8 {
+        if let Ok((_v, c)) = prefixed_int::decode(s, pb) {
+            assert!(c >= 1 && c <= s.len());
+        }
+    }
+}
+
+fn check_untrusted_h3_frame_and_qpack_varint(s: &[u8], max_frame: u64) {
+    let lim = usize::try_from(max_frame).unwrap_or(65_536).clamp(16, 65_536);
+    if let Ok((_frame, consumed)) = marbhttp_h3::parse_h3_frame(s, lim) {
+        assert!(consumed >= 2 && consumed <= s.len());
+    }
+    if let Ok((val, c)) = decode_varint(s) {
+        assert!(matches!(c, 1 | 2 | 4 | 8) && c <= s.len() && val <= MAX_VARINT);
+    }
+    if let Ok((val, c)) = decode_varint_minimal(s) {
+        assert!(matches!(c, 1 | 2 | 4 | 8) && c <= s.len() && Some(c) == varint_len(val));
+    }
+    let mut qdec = QpackDecoder::new(512, 4);
+    if let Ok(c) = qdec.feed_encoder_stream(s) {
+        assert!(c <= s.len());
+    }
+    let mut qsc = QpackScratch::new();
+    if qdec.decode_field_section(s, &mut qsc, 4096).is_ok() {
+        assert_eq!(qsc.iter().count(), qsc.len());
+    }
+}
+
 #[cfg(not(kani))]
 mod kani {
     pub(super) trait Arbitrary {
@@ -1434,7 +1664,7 @@ pub mod kani_harnesses {
             }
         };
     }
-    kani_harness!(kani_content_length_bounds_and_no_panic, unwind = 10, buf = 8, |s| check_content_length_bounds(s));
+    kani_harness!(kani_content_length_bounds_and_no_panic, unwind = 26, buf = 24, |s| check_content_length_bounds(s));
     kani_harness!(kani_content_length_u64_overflow_boundary, unwind = 22, check_content_length_u64_overflow_boundary(kani::any()));
     kani_harness!(kani_byte_range_resolve_bounds_arbitrary_u64, {
         let (kind, a, b, rl): (u8, u64, u64, u64) = (kani::any(), kani::any(), kani::any(), kani::any());
@@ -1453,7 +1683,7 @@ pub mod kani_harnesses {
         kani::assume(pb == 0 || pb > 8);
         check_prefixed_int_invalid_prefix(&buf, pb, kani::any(), kani::any());
     });
-    kani_harness!(kani_prefixed_int_decode_bounds_and_roundtrip, unwind = 6, buf = 4, |s| {
+    kani_harness!(kani_prefixed_int_decode_bounds_and_roundtrip, unwind = 13, buf = 11, |s| {
         let pb: u8 = kani::any();
         kani::assume((1..=8).contains(&pb));
         check_prefixed_int_decode_bounds(s, pb);
@@ -1471,7 +1701,7 @@ pub mod kani_harnesses {
     kani_harness!(kani_h3_frame_header_decode_and_roundtrip, unwind = 18, buf = 16, |s| check_h3_frame_header_decode_bounds(s));
     kani_harness!(kani_h3_uni_stream_type_decode_and_roundtrip, unwind = 10, buf = 8, |s| check_h3_uni_stream_type_decode_bounds(s));
     kani_harness!(kani_chunk_size_hex_overflow_boundary, unwind = 20, check_chunk_size_hex_overflow_boundary(kani::any()));
-    kani_harness!(kani_secure_cl_decoder_bounds_and_no_panic, buf = 8, |s| check_secure_cl_decoder_bounds(s, kani::any()));
+    kani_harness!(kani_secure_cl_decoder_bounds_and_no_panic, buf = 16, |s| check_secure_cl_decoder_bounds(s, kani::any()));
     kani_harness!(kani_header_span_max_total_no_overflow, check_header_span_max_total(kani::any(), kani::any()));
     kani_harness!(kani_header_span_as_slice_non_panicking, buf = 16, |s| {
         let (off, len): (u32, u32) = (kani::any(), kani::any());
@@ -1498,7 +1728,7 @@ pub mod kani_harnesses {
     });
     kani_harness!(kani_webtransport_and_capsule_bounds, unwind = 16, buf = 12, |s| check_webtransport_and_capsule_bounds(s, kani::any()));
     kani_harness!(kani_typed_header_bounds, unwind = 36, buf = 32, |s| check_typed_header_bounds(s, kani::any(), kani::any::<u8>() & 1 != 0, kani::any::<u8>() & 2 != 0));
-    kani_harness!(kani_h2_capsule_bounds, unwind = 14, buf = 12, |s| check_h2_capsule_bounds(s));
+    kani_harness!(kani_h2_capsule_bounds, unwind = 26, buf = 24, |s| check_h2_capsule_bounds(s));
     kani_harness!(kani_wave36a_body_and_compact_secure_bounds, unwind = 24, buf = 20, |s| check_wave36a_body_and_compact_secure_bounds(s));
     kani_harness!(kani_h2_bdp_window_bounds, unwind = 10, check_h2_bdp_window_bounds(kani::any(), kani::any(), kani::any(), kani::any()));
     kani_harness!(kani_body_combinators_and_multipart_bounds, unwind = 12, buf = 8, |s| check_body_combinators_and_multipart_bounds(s, kani::any()));
@@ -1510,8 +1740,8 @@ pub mod kani_harnesses {
     kani_harness!(kani_uri_builder_resolver_and_encoding_bounds, unwind = 16, buf = 12, |s| check_uri_builder_resolver_and_encoding_bounds(s));
     kani_harness!(kani_streaming_codec_and_ndjson_bounds, unwind = 18, buf = 16, |s| check_streaming_codec_and_ndjson_bounds(s, kani::any()));
     kani_harness!(kani_decompression_guard_bounds, check_decompression_guard_bounds(kani::any(), kani::any(), kani::any(), kani::any(), kani::any(), kani::any(), kani::any()));
-    kani_harness!(kani_stateful_hpack_bounds, unwind = 16, buf = 8, |s| check_stateful_hpack_bounds(s, kani::any()));
-    kani_harness!(kani_stateful_qpack_bounds, unwind = 16, buf = 8, |s| check_stateful_qpack_bounds(s, kani::any()));
+    kani_harness!(kani_stateful_hpack_bounds, unwind = 24, buf = 16, |s| check_stateful_hpack_bounds(s, kani::any()));
+    kani_harness!(kani_stateful_qpack_bounds, unwind = 24, buf = 16, |s| check_stateful_qpack_bounds(s, kani::any()));
     kani_harness!(kani_body_timeout_guard_bounds, check_body_timeout_guard_bounds(kani::any(), kani::any(), kani::any(), kani::any(), kani::any(), kani::any(), kani::any()));
     kani_harness!(kani_header_map_retain_bounds, unwind = 14, buf = 8, |s| check_header_map_retain_bounds(s, kani::any()));
     kani_harness!(kani_content_encoding_decoder_bounds, unwind = 24, buf = 20, |s| check_content_encoding_decoder_bounds(s, kani::any()));
@@ -1538,9 +1768,15 @@ pub mod kani_harnesses {
         kani::assume((1..=8).contains(&pb));
         check_prefixed_int_11byte_overflow_bounds(s, pb);
     });
-    kani_harness!(kani_huffman_decode_and_roundtrip_bounds, unwind = 34, buf = 8, |s| check_huffman_decode_and_roundtrip_bounds(s));
-    kani_harness!(kani_adversarial_hpack_qpack_wire_bounds, unwind = 18, buf = 12, |s| check_adversarial_hpack_qpack_wire_bounds(s, kani::any()));
+    kani_harness!(kani_huffman_decode_and_roundtrip_bounds, unwind = 40, buf = 16, |s| check_huffman_decode_and_roundtrip_bounds(s));
+    kani_harness!(kani_adversarial_hpack_qpack_wire_bounds, unwind = 30, buf = 24, |s| check_adversarial_hpack_qpack_wire_bounds(s, kani::any()));
     kani_harness!(kani_wave90_94_redirect_cdn_baggage_digest_bounds, unwind = 64, buf = 60, |s| check_wave90_94_redirect_cdn_baggage_digest_bounds(s));
+    kani_harness!(kani_h1_request_response_simd_parsers, unwind = 68, buf = 64, |s| check_h1_request_response_simd_parsers(s));
+    kani_harness!(kani_byte_ranges_uri_media_scanners, unwind = 52, buf = 48, |s| check_byte_ranges_uri_media_scanners(s, kani::any()));
+    kani_harness!(kani_untrusted_chunked_and_compression_headers, unwind = 36, buf = 32, |s| check_untrusted_chunked_and_compression_headers(s));
+    kani_harness!(kani_untrusted_digest_and_sfv_codecs, unwind = 52, buf = 48, |s| check_untrusted_digest_and_sfv_codecs(s));
+    kani_harness!(kani_untrusted_h2_frame_and_hpack_varint, unwind = 36, buf = 32, |s| check_untrusted_h2_frame_and_hpack_varint(s, kani::any()));
+    kani_harness!(kani_untrusted_h3_frame_and_qpack_varint, unwind = 36, buf = 32, |s| check_untrusted_h3_frame_and_qpack_varint(s, kani::any()));
 }
 
 #[cfg(test)]

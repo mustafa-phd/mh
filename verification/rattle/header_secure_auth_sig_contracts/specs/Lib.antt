@@ -1,5 +1,6 @@
+from Prim.Native.Nat use suc
 from RattleGenerated.Prelude use
-    Bool, List, [], cond, eqb, false, leb, length, ltb, not, true, ℕ, ◌&&◌, ◌||◌, ◌∷◌
+    Bool, List, None, Option, Some, [], bit_or, bit_xor, cond, drop, eqb, false, leb, length, ltb, not, true, ℕ, ◌&&◌, ◌||◌, ◌∷◌
 from std.List use reverse
 
 abbrev pub is_hex_byte : ℕ → Bool
@@ -59,4 +60,53 @@ is_ctl_byte_spec b = ltb b 32 || eqb b 127
 abbrev pub all_non_ctl_bytes : List ℕ → Bool
 all_non_ctl_bytes [] = true
 all_non_ctl_bytes (b ∷ rest) = cond (is_ctl_byte_spec b) false (all_non_ctl_bytes rest)
+
+abbrev pub is_tchar_spec : ℕ → Bool
+is_tchar_spec b =
+  (leb 48 b && leb b 57)
+    || (leb 65 b && leb b 90)
+    || (leb 97 b && leb b 122)
+    || eqb b 33 || eqb b 35 || eqb b 36 || eqb b 37 || eqb b 38 || eqb b 39
+    || eqb b 42 || eqb b 43 || eqb b 45 || eqb b 46
+    || eqb b 94 || eqb b 95 || eqb b 96 || eqb b 124 || eqb b 126
+
+abbrev pub scan_tchar_end_go : ℕ → List ℕ → ℕ
+scan_tchar_end_go idx [] = idx
+scan_tchar_end_go idx (b ∷ rest) = cond (is_tchar_spec b) (scan_tchar_end_go (suc idx) rest) idx
+
+abbrev pub scan_tchar_end_spec : List ℕ → ℕ → ℕ
+scan_tchar_end_spec xs start = scan_tchar_end_go start (drop start xs)
+
+abbrev pub is_ows_spec : ℕ → Bool
+is_ows_spec b = eqb b 32 || eqb b 9
+
+abbrev pub skip_ows_go : ℕ → List ℕ → ℕ
+skip_ows_go idx [] = idx
+skip_ows_go idx (b ∷ rest) = cond (is_ows_spec b) (skip_ows_go (suc idx) rest) idx
+
+abbrev pub skip_ows_spec : List ℕ → ℕ → ℕ
+skip_ows_spec xs start = skip_ows_go start (drop start xs)
+
+abbrev pub is_ows_comma_spec : ℕ → Bool
+is_ows_comma_spec b = eqb b 32 || eqb b 9 || eqb b 44
+
+abbrev pub skip_ows_comma_go : ℕ → List ℕ → ℕ
+skip_ows_comma_go idx [] = idx
+skip_ows_comma_go idx (b ∷ rest) = cond (is_ows_comma_spec b) (skip_ows_comma_go (suc idx) rest) idx
+
+abbrev pub skip_ows_comma_spec : List ℕ → ℕ → ℕ
+skip_ows_comma_spec xs start = skip_ows_comma_go start (drop start xs)
+
+abbrev pub find_colon_go : ℕ → List ℕ → Option ℕ
+find_colon_go _ [] = None
+find_colon_go idx (b ∷ rest) = cond (eqb b 58) (Some idx) (find_colon_go (suc idx) rest)
+
+abbrev pub find_colon_spec : List ℕ → ℕ → Option ℕ
+find_colon_spec xs start = find_colon_go start (drop start xs)
+
+abbrev pub xor_or_fold_spec : List ℕ → List ℕ → ℕ
+xor_or_fold_spec [] _ = 0
+xor_or_fold_spec _ [] = 0
+xor_or_fold_spec (x ∷ xs) (y ∷ ys) = bit_or (bit_xor x y) (xor_or_fold_spec xs ys)
+
 

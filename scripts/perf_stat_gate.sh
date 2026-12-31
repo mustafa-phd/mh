@@ -14,8 +14,10 @@ MAX_CYCLES_REG_PCT="5.0"
 MAX_MISS_REG_PCT="10.0"
 MIN_IPC_DROP_PCT="5.0"
 REPEAT=1
+ITERS=10000
 STRICT=0
 CHECK_ONLY=0
+SELF_TEST=0
 TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 EVENTS="cycles,instructions,L1-dcache-load-misses,branch-misses,LLC-load-misses"
 
@@ -24,25 +26,33 @@ usage() {
 Usage: scripts/perf_stat_gate.sh [options]
 
 Runs local Linux `perf stat` hardware-counter regression checks across hot
-marbhttp benchmark binaries (`allbench`, `bodybench`, `h2bench`, `h3bench`).
+marbhttp benchmark binaries (`allbench`, `bodybench`, `h2bench`, `h3bench`)
+using deterministic fixed-iteration workloads (`--iters N`) and normalizes
+counters per operation (`cycles_per_op`, `instructions_per_op`, misses/op).
+
+Builds with `-C target-cpu=native` unless `RUSTFLAGS` already specifies
+`target-cpu=` or `target-feature=`.
 
 Counters collected:
   cycles, instructions, derived IPC (instructions / cycles),
-  L1-dcache-load-misses, branch-misses, LLC-load-misses
+  L1-dcache-load-misses, branch-misses, LLC-load-misses (raw + per-op)
 
 Options:
   --bins <csv>                      Comma-separated subset of allbench,bodybench,h2bench,h3bench
                                     (default: allbench,bodybench,h2bench,h3bench).
+  --iters <N>                       Fixed iterations per workload passed to each binary (default: 10000).
   --save-baseline <path>            Write measured hardware counters as deterministic JSON.
-  --compare-baseline <path>         Compare measured counters against JSON baseline at <path>.
+  --compare-baseline <path>         Compare measured per-op counters against JSON baseline at <path>.
                                     Exits 1 on regression beyond thresholds.
-  --max-cycles-regression-pct <f>   Max allowed cycles increase % (default: 5.0).
-  --max-miss-regression-pct <f>     Max allowed cache/branch miss increase % (default: 10.0).
+  --max-cycles-regression-pct <f>   Max allowed cycles/op increase % (default: 5.0).
+  --max-miss-regression-pct <f>     Max allowed cache/branch miss/op increase % (default: 10.0).
   --min-ipc-drop-pct <f>            Max allowed IPC drop % (default: 5.0).
   --repeat <N>                      Number of `perf stat -r` repetitions per binary (default: 1).
   --strict                          Fail non-zero if `perf` or PMU counters are unavailable
                                     (default: degrade gracefully with diagnostic and exit 0).
   --check, --dry-run                Probe `perf` / PMU availability and validate targets only.
+  --self-test                       Run offline contract test (RUSTFLAGS, CSV parsing, per-op normalization,
+                                    and regression detection) without requiring `perf` or building binaries.
   -h, --help                        Show this help message and exit.
 EOF
 }
@@ -56,6 +66,15 @@ while [ "$#" -gt 0 ]; do
             ;;
         --bins=*)
             BINS_CSV="${1#*=}"
+            shift
+            ;;
+        --iters)
+            gate_require_val "perf-stat" "$1" "${2:-}"
+            ITERS="$2"
+            shift 2
+            ;;
+        --iters=*)
+            ITERS="${1#*=}"
             shift
             ;;
         --save-baseline)
@@ -120,6 +139,10 @@ while [ "$#" -gt 0 ]; do
             CHECK_ONLY=1
             shift
             ;;
+        --self-test)
+            SELF_TEST=1
+            shift
+            ;;
         -h|--help)
             usage
             exit 0
@@ -134,9 +157,217 @@ done
 
 gate_parse_bins "perf-stat" "$BINS_CSV"
 
+if ! [[ "$ITERS" =~ ^[1-9][0-9]*$ ]]; then
+    printf '[perf-stat] ERROR: --iters expects a positive integer >= 1, got: %s\n' "$ITERS" >&2
+    exit 2
+fi
+
 if [ -n "$COMPARE_BASELINE" ] && [ ! -f "$COMPARE_BASELINE" ]; then
     printf '[perf-stat] ERROR: baseline file not found: %s\n' "$COMPARE_BASELINE" >&2
     exit 2
+fi
+
+analyze_perf_results() {
+    local tmp_dir="$1"
+    local bins_csv="$2"
+    local iters="$3"
+    local save_path="$4"
+    local compare_path="$5"
+    local max_cycles_pct="$6"
+    local max_miss_pct="$7"
+    local min_ipc_drop_pct="$8"
+
+    python3 -B - "$tmp_dir" "$bins_csv" "$iters" "$save_path" "$compare_path" \
+        "$max_cycles_pct" "$max_miss_pct" "$min_ipc_drop_pct" <<'PY'
+import json
+import os
+import sys
+
+tmp_dir = sys.argv[1]
+bins = sys.argv[2].split(",")
+iters = int(sys.argv[3])
+save_path = sys.argv[4]
+compare_path = sys.argv[5]
+max_cycles_pct = float(sys.argv[6])
+max_miss_pct = float(sys.argv[7])
+min_ipc_drop_pct = float(sys.argv[8])
+
+def parse_perf_csv(path, workloads, fixed_iters):
+    metrics = {}
+    with open(path, "r", encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split(",")
+            if len(parts) < 3:
+                continue
+            val_s, _unit, event = parts[0].strip(), parts[1].strip(), parts[2].strip()
+            # Normalize hybrid/qualifier event names like cpu_core/cycles/ or cycles:u
+            ev_key = event.split(":")[0]
+            if "/" in ev_key:
+                ev_key = ev_key.strip("/").split("/")[-1]
+            if val_s in ("<not supported>", "<not counted>", ""):
+                metrics[ev_key] = None
+            else:
+                try:
+                    metrics[ev_key] = float(val_s)
+                except ValueError:
+                    metrics[ev_key] = None
+    total_ops = max(1, workloads) * max(1, fixed_iters)
+    cycles = metrics.get("cycles")
+    instr = metrics.get("instructions")
+    ipc = (instr / cycles) if (cycles and instr and cycles > 0) else None
+    metrics["ipc"] = ipc
+    metrics["workloads"] = workloads
+    metrics["iters"] = fixed_iters
+    metrics["total_ops"] = total_ops
+    for raw_k, per_op_k in [
+        ("cycles", "cycles_per_op"),
+        ("instructions", "instructions_per_op"),
+        ("L1-dcache-load-misses", "l1_dcache_load_misses_per_op"),
+        ("branch-misses", "branch_misses_per_op"),
+        ("LLC-load-misses", "llc_load_misses_per_op"),
+    ]:
+        v = metrics.get(raw_k)
+        metrics[per_op_k] = (v / total_ops) if (v is not None and total_ops > 0) else None
+    return metrics
+
+def load_workloads(json_path):
+    if not os.path.isfile(json_path):
+        return 1
+    try:
+        with open(json_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return max(1, len(data.get("results", [])))
+    except Exception:
+        return 1
+
+report = {
+    "schema_version": 2,
+    "tool": "perf_stat_gate",
+    "iters": iters,
+    "benchmarks": {},
+}
+
+print(f"{'binary':<12} {'ops':>10} {'cyc/op':>10} {'ins/op':>10} {'IPC':>7} {'L1m/op':>10} {'brm/op':>10} {'LLCm/op':>10}")
+print("-" * 86)
+for b in bins:
+    w = load_workloads(os.path.join(tmp_dir, f"{b}.json"))
+    m = parse_perf_csv(os.path.join(tmp_dir, f"{b}.csv"), w, iters)
+    report["benchmarks"][b] = m
+    def fmt_num(v, prec=2):
+        if v is None:
+            return "n/a"
+        return f"{v:,.{prec}f}"
+    print(
+        f"{b:<12} {m['total_ops']:>10} {fmt_num(m.get('cycles_per_op')):>10} "
+        f"{fmt_num(m.get('instructions_per_op')):>10} {fmt_num(m.get('ipc')):>7} "
+        f"{fmt_num(m.get('l1_dcache_load_misses_per_op'), 4):>10} "
+        f"{fmt_num(m.get('branch_misses_per_op'), 4):>10} "
+        f"{fmt_num(m.get('llc_load_misses_per_op'), 4):>10}"
+    )
+
+if save_path:
+    parent = os.path.dirname(save_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(save_path, "w", encoding="utf-8") as fh:
+        json.dump(report, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    print(f"[perf-stat] Saved baseline to {save_path}")
+
+if compare_path:
+    with open(compare_path, "r", encoding="utf-8") as fh:
+        base = json.load(fh)
+    base_benches = base.get("benchmarks", {})
+    regressions = []
+    print("\nBaseline comparison (per-op normalized):")
+    for b in bins:
+        cur = report["benchmarks"][b]
+        prev = base_benches.get(b)
+        if not prev:
+            print(f"  {b}: no baseline entry (skipping)")
+            continue
+        def pct(old, new):
+            if old is None or new is None or old <= 0:
+                return None
+            return ((new - old) / old) * 100.0
+        def metric_pair(per_op_key, legacy_key):
+            if prev.get(per_op_key) is not None and cur.get(per_op_key) is not None:
+                return prev.get(per_op_key), cur.get(per_op_key)
+            return prev.get(legacy_key), cur.get(legacy_key)
+        c_pct = pct(*metric_pair("cycles_per_op", "cycles"))
+        i_pct = pct(prev.get("ipc"), cur.get("ipc"))
+        l1_pct = pct(*metric_pair("l1_dcache_load_misses_per_op", "L1-dcache-load-misses"))
+        br_pct = pct(*metric_pair("branch_misses_per_op", "branch-misses"))
+        llc_pct = pct(*metric_pair("llc_load_misses_per_op", "LLC-load-misses"))
+        def fdelta(p):
+            return "n/a" if p is None else f"{p:+.2f}%"
+        print(f"  {b:<12} cyc/op={fdelta(c_pct)} ipc={fdelta(i_pct)} L1/op={fdelta(l1_pct)} br/op={fdelta(br_pct)} LLC/op={fdelta(llc_pct)}")
+        if c_pct is not None and c_pct > max_cycles_pct:
+            regressions.append(f"{b} cycles/op regressed {c_pct:+.2f}% (> {max_cycles_pct:.2f}%)")
+        if i_pct is not None and (-i_pct) > min_ipc_drop_pct:
+            regressions.append(f"{b} IPC dropped {i_pct:+.2f}% (> -{min_ipc_drop_pct:.2f}%)")
+        for label, delta in [("L1-dcache-load-misses/op", l1_pct), ("branch-misses/op", br_pct), ("LLC-load-misses/op", llc_pct)]:
+            if delta is not None and delta > max_miss_pct:
+                regressions.append(f"{b} {label} regressed {delta:+.2f}% (> {max_miss_pct:.2f}%)")
+    if regressions:
+        sys.stderr.write("[perf-stat] FAILED: hardware counter regression(s) detected:\n")
+        for r in regressions:
+            sys.stderr.write(f"  - {r}\n")
+        sys.exit(1)
+    print("[perf-stat] OK: all hardware counters within regression thresholds.")
+PY
+}
+
+run_self_test() {
+    local rf_default rf_override rf_feat
+    rf_default="$(gate_native_rustflags "")"
+    [ "$rf_default" = "-C target-cpu=native" ] || { echo "[perf-stat] SELF-TEST FAIL: default RUSTFLAGS='$rf_default'" >&2; exit 1; }
+    rf_override="$(gate_native_rustflags "-C target-cpu=x86-64-v3")"
+    [ "$rf_override" = "-C target-cpu=x86-64-v3" ] || { echo "[perf-stat] SELF-TEST FAIL: override RUSTFLAGS='$rf_override'" >&2; exit 1; }
+    rf_feat="$(gate_native_rustflags "-C target-feature=+avx2")"
+    [ "$rf_feat" = "-C target-feature=+avx2" ] || { echo "[perf-stat] SELF-TEST FAIL: target-feature RUSTFLAGS='$rf_feat'" >&2; exit 1; }
+
+    local st_dir
+    st_dir="$(mktemp -d "${TMPDIR:-/tmp}/mh_perf_stat_selftest.XXXXXX")"
+    trap 'rm -rf "$st_dir"' RETURN
+    cat > "${st_dir}/allbench.json" <<'EOF'
+{"binary":"allbench","schema_version":1,"results":[{"key":"a","payload_bytes":10,"ns_per_iter":10.0,"role":"gated"},{"key":"b","payload_bytes":20,"ns_per_iter":20.0,"role":"gated"}]}
+EOF
+    cat > "${st_dir}/allbench.csv" <<'EOF'
+2000000,,cycles:u,1000000,100.00
+4000000,,instructions:u,1000000,100.00
+2000,,L1-dcache-load-misses,1000000,100.00
+1000,,branch-misses,1000000,100.00
+200,,LLC-load-misses,1000000,100.00
+EOF
+    analyze_perf_results "$st_dir" "allbench" "1000" "${st_dir}/base.json" "" "5.0" "10.0" "5.0" >/dev/null
+    python3 -B - "${st_dir}/base.json" <<'PY'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    d = json.load(fh)
+assert d["schema_version"] == 2
+b = d["benchmarks"]["allbench"]
+assert b["workloads"] == 2 and b["iters"] == 1000 and b["total_ops"] == 2000
+assert abs(b["cycles_per_op"] - 1000.0) < 1e-6
+assert abs(b["instructions_per_op"] - 2000.0) < 1e-6
+assert abs(b["ipc"] - 2.0) < 1e-6
+PY
+    analyze_perf_results "$st_dir" "allbench" "1000" "" "${st_dir}/base.json" "5.0" "10.0" "5.0" >/dev/null
+    # Now inject a 20% cycles/op regression and verify non-zero exit.
+    sed -i 's/^2000000,,cycles:u/2400000,,cycles:u/' "${st_dir}/allbench.csv"
+    if analyze_perf_results "$st_dir" "allbench" "1000" "" "${st_dir}/base.json" "5.0" "10.0" "5.0" >/dev/null 2>&1; then
+        echo "[perf-stat] SELF-TEST FAIL: expected regression failure was not triggered" >&2
+        exit 1
+    fi
+    printf '[perf-stat] SELF-TEST PASS: native RUSTFLAGS, per-op normalization (schema v2), and regression detection verified.\n'
+}
+
+if [ "$SELF_TEST" -eq 1 ]; then
+    run_self_test
+    exit 0
 fi
 
 degrade_or_fail() {
@@ -169,7 +400,7 @@ if printf '%s\n' "$PROBE_OUT" | grep -qiE 'not supported|not counted|permission|
 fi
 
 if [ "$CHECK_ONLY" -eq 1 ]; then
-    printf '[perf-stat] OK: perf available (perf_event_paranoid=%s), targets=%s\n' "$PARANOID" "$BINS_CSV"
+    printf '[perf-stat] OK: perf available (perf_event_paranoid=%s), targets=%s, iters=%s\n' "$PARANOID" "$BINS_CSV" "$ITERS"
     exit 0
 fi
 
@@ -177,8 +408,9 @@ BUILD_ARGS=(build --release -p bench --target-dir "$TARGET_DIR")
 for b in "${BINS[@]}"; do
     BUILD_ARGS+=(--bin "$b")
 done
-printf '[perf-stat] Building release benchmark binaries (%s)...\n' "$BINS_CSV"
-cargo "${BUILD_ARGS[@]}"
+NATIVE_RUSTFLAGS="$(gate_native_rustflags "${RUSTFLAGS:-}")"
+printf '[perf-stat] Building release benchmark binaries (%s, RUSTFLAGS="%s")...\n' "$BINS_CSV" "$NATIVE_RUSTFLAGS"
+RUSTFLAGS="$NATIVE_RUSTFLAGS" cargo "${BUILD_ARGS[@]}"
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mh_perf_stat.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -190,117 +422,10 @@ for b in "${BINS[@]}"; do
         exit 1
     fi
     CSV_OUT="${TMP_DIR}/${b}.csv"
-    printf '[perf-stat] Measuring %s (repeat=%s, events=%s)...\n' "$b" "$REPEAT" "$EVENTS"
-    perf stat -r "$REPEAT" -x , -e "$EVENTS" -o "$CSV_OUT" -- "$BIN_PATH" --json >/dev/null
+    JSON_OUT="${TMP_DIR}/${b}.json"
+    printf '[perf-stat] Measuring %s (iters=%s, repeat=%s, events=%s)...\n' "$b" "$ITERS" "$REPEAT" "$EVENTS"
+    perf stat -r "$REPEAT" -x , -e "$EVENTS" -o "$CSV_OUT" -- "$BIN_PATH" --json --iters "$ITERS" > "$JSON_OUT"
 done
 
-python3 -B - "$TMP_DIR" "$BINS_CSV" "$SAVE_BASELINE" "$COMPARE_BASELINE" \
-    "$MAX_CYCLES_REG_PCT" "$MAX_MISS_REG_PCT" "$MIN_IPC_DROP_PCT" <<'PY'
-import json
-import os
-import sys
-
-tmp_dir = sys.argv[1]
-bins = sys.argv[2].split(",")
-save_path = sys.argv[3]
-compare_path = sys.argv[4]
-max_cycles_pct = float(sys.argv[5])
-max_miss_pct = float(sys.argv[6])
-min_ipc_drop_pct = float(sys.argv[7])
-
-def parse_perf_csv(path):
-    metrics = {}
-    with open(path, "r", encoding="utf-8") as fh:
-        for raw in fh:
-            line = raw.strip()
-            if not line or line.startswith("#"):
-                continue
-            parts = line.split(",")
-            if len(parts) < 3:
-                continue
-            val_s, _unit, event = parts[0].strip(), parts[1].strip(), parts[2].strip()
-            # Normalize hybrid/qualifier event names like cpu_core/cycles/ or cycles:u
-            ev_key = event.split(":")[0]
-            if "/" in ev_key:
-                ev_key = ev_key.strip("/").split("/")[-1]
-            if val_s in ("<not supported>", "<not counted>", ""):
-                metrics[ev_key] = None
-            else:
-                try:
-                    metrics[ev_key] = float(val_s)
-                except ValueError:
-                    metrics[ev_key] = None
-    cycles = metrics.get("cycles")
-    instr = metrics.get("instructions")
-    ipc = (instr / cycles) if (cycles and instr and cycles > 0) else None
-    metrics["ipc"] = ipc
-    return metrics
-
-report = {
-    "schema_version": 1,
-    "tool": "perf_stat_gate",
-    "benchmarks": {},
-}
-
-print(f"{'binary':<12} {'cycles':>14} {'instructions':>14} {'IPC':>7} {'L1-d-miss':>12} {'br-miss':>12} {'LLC-miss':>12}")
-print("-" * 89)
-for b in bins:
-    m = parse_perf_csv(os.path.join(tmp_dir, f"{b}.csv"))
-    report["benchmarks"][b] = m
-    def fmt_num(v, prec=0):
-        if v is None:
-            return "n/a"
-        return f"{v:,.{prec}f}" if prec == 0 else f"{v:.{prec}f}"
-    print(
-        f"{b:<12} {fmt_num(m.get('cycles')):>14} {fmt_num(m.get('instructions')):>14} "
-        f"{fmt_num(m.get('ipc'), 2):>7} {fmt_num(m.get('L1-dcache-load-misses')):>12} "
-        f"{fmt_num(m.get('branch-misses')):>12} {fmt_num(m.get('LLC-load-misses')):>12}"
-    )
-
-if save_path:
-    parent = os.path.dirname(save_path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    with open(save_path, "w", encoding="utf-8") as fh:
-        json.dump(report, fh, indent=2, sort_keys=True)
-        fh.write("\n")
-    print(f"[perf-stat] Saved baseline to {save_path}")
-
-if compare_path:
-    with open(compare_path, "r", encoding="utf-8") as fh:
-        base = json.load(fh)
-    base_benches = base.get("benchmarks", {})
-    regressions = []
-    print("\nBaseline comparison:")
-    for b in bins:
-        cur = report["benchmarks"][b]
-        prev = base_benches.get(b)
-        if not prev:
-            print(f"  {b}: no baseline entry (skipping)")
-            continue
-        def pct(old, new):
-            if old is None or new is None or old <= 0:
-                return None
-            return ((new - old) / old) * 100.0
-        c_pct = pct(prev.get("cycles"), cur.get("cycles"))
-        i_pct = pct(prev.get("ipc"), cur.get("ipc"))
-        l1_pct = pct(prev.get("L1-dcache-load-misses"), cur.get("L1-dcache-load-misses"))
-        br_pct = pct(prev.get("branch-misses"), cur.get("branch-misses"))
-        llc_pct = pct(prev.get("LLC-load-misses"), cur.get("LLC-load-misses"))
-        def fdelta(p):
-            return "n/a" if p is None else f"{p:+.2f}%"
-        print(f"  {b:<12} cycles={fdelta(c_pct)} ipc={fdelta(i_pct)} L1={fdelta(l1_pct)} br={fdelta(br_pct)} LLC={fdelta(llc_pct)}")
-        if c_pct is not None and c_pct > max_cycles_pct:
-            regressions.append(f"{b} cycles regressed {c_pct:+.2f}% (> {max_cycles_pct:.2f}%)")
-        if i_pct is not None and (-i_pct) > min_ipc_drop_pct:
-            regressions.append(f"{b} IPC dropped {i_pct:+.2f}% (> -{min_ipc_drop_pct:.2f}%)")
-        for label, delta in [("L1-dcache-load-misses", l1_pct), ("branch-misses", br_pct), ("LLC-load-misses", llc_pct)]:
-            if delta is not None and delta > max_miss_pct:
-                regressions.append(f"{b} {label} regressed {delta:+.2f}% (> {max_miss_pct:.2f}%)")
-    if regressions:
-        sys.stderr.write("[perf-stat] FAILED: hardware counter regression(s) detected:\n")
-        for r in regressions:
-            sys.stderr.write(f"  - {r}\n")
-        sys.exit(1)
-    print("[perf-stat] OK: all hardware counters within regression thresholds.")
-PY
+analyze_perf_results "$TMP_DIR" "$BINS_CSV" "$ITERS" "$SAVE_BASELINE" "$COMPARE_BASELINE" \
+    "$MAX_CYCLES_REG_PCT" "$MAX_MISS_REG_PCT" "$MIN_IPC_DROP_PCT"

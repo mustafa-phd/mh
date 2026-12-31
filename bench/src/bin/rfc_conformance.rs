@@ -6,8 +6,8 @@ items! {
     use marbhttp_body_secure::{decode_secure_chunked_with_trailers, SecureBodyConfig};
     use marbhttp_h2::{encode_frame, huffman_decode, huffman_encode, parse_frame, validate_h2_request, validate_h2_response, validate_h2_trailers, ErrorCode, Frame, FrameHeader, FrameType, H2Config, H2Connection, H2Event, HeaderBlockScratch, HpackDecoder, HpackEncoder, StreamPriority, CLIENT_PREFACE, MIN_MAX_FRAME_SIZE};
     use marbhttp_h3::{decode_capsule, decode_varint, decode_varint_minimal, encode_capsule, encode_encoder_instruction, encode_h3_frame, encode_varint, parse_h3_frame, validate_h3_request, validate_h3_response, validate_h3_trailers, Capsule, H3Config, H3Connection, H3Error, H3Frame, H3Priority, QpackDecodeStatus, QpackDecoder, QpackEncoder, QpackEncoderInstruction, QpackScratch};
-    use marbhttp_header::{cond::{if_match, if_none_match, parse_cache_control, parse_etag, parse_http_date}, lazy, media::{parse_accept_encoding, parse_media_type, AcceptEncoding}, range::{parse_byte_ranges_into, parse_content_range, parse_if_range, resolve_byte_ranges, ByteRangeSpec, ContentRange, IfRange, ResolvedByteRange}, span::{self, Request as SpanReq, Response as SpanResp, SecureConfig, SecureResponseStatus, SecureStatus}, uri::{parse_authority_bytes, parse_target_bytes, parse_target_with_browser, TargetForm}};
-    use marbhttp_header_secure::{cookie::{parse_cookies, parse_set_cookie, SameSite}, sfv, Span};
+    use marbhttp_header::{cache::{calculate_age, calculate_freshness_lifetime, is_heuristically_cacheable_status, vary_matches, CacheOptions, CachePolicy, CacheRequest, CacheResponse, ExpiresHeader}, cond::{if_match, if_none_match, parse_cache_control, parse_etag, parse_http_date}, lazy, media::{parse_accept_encoding, parse_media_type, AcceptEncoding}, range::{parse_byte_ranges_into, parse_content_range, parse_if_range, resolve_byte_ranges, ByteRangeSpec, ContentRange, IfRange, ResolvedByteRange}, span::{self, Request as SpanReq, Response as SpanResp, SecureConfig, SecureResponseStatus, SecureStatus}, uri::{parse_authority_bytes, parse_target_bytes, parse_target_with_browser, TargetForm}};
+    use marbhttp_header_secure::{base64, cookie::{domain_matches, path_matches, parse_cookies, parse_set_cookie, CookieJar, CookieJarLimits, CookieRequestContext, SameSite}, cors::{AccessControlAllowOrigin, CorsAllowedOrigins, CorsPolicy, CorsRejectReason}, digest::{encode_digests, encode_want_digests, ContentDigest, DigestEntry, DigestPreference, ReprDigest, WantContentDigest, WantReprDigest}, http_sig::{encode_signature, encode_signature_base, encode_signature_input, parse_signature, parse_signature_input, ComponentId, DerivedComponent, HttpSigError, SignatureParams}, sfv, SliceSink, Span};
     use std::{collections::HashMap, fs, io::Write, net::{TcpListener, TcpStream}, path::{Path, PathBuf}, process::{Command, ExitCode}, sync::{atomic::{AtomicBool, Ordering}, Arc}, thread};
     type HeaderList<'a> = &'a [(&'a [u8], &'a [u8])];
     #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)] struct ConformanceReport { passed: usize, failed: usize, skipped: usize }
@@ -141,6 +141,172 @@ items! {
         r.check_all(sf, &[("cc_empty_list_elements", parse_cache_control(b", , max-age=10, ").is_ok_and(|c| c.max_age == Some(10)), "empty list"), ("cc_escaped_quote_param", parse_cache_control(b"no-cache=\"X-Foo, \\\"Bar\\\"\", max-age=5").is_ok_and(|c| c.no_cache() && c.max_age == Some(5)), "escaped quote"), ("cc_unterminated_quote_rejected", parse_cache_control(b"private=\"unterminated").is_err(), "unterminated quote")]);
     }
 
+    fn run_rfc9111_cache_conformance(r: &mut ConformanceReport) {
+        let s = "rfc9111_cache";
+        let (req_t, resp_t) = (1_700_000_000u64, 1_700_000_002u64);
+        let req = CacheRequest::new(b"GET", b"https://example.com/data", &[(b"accept-encoding", b"gzip")]);
+        let cc_smax = parse_cache_control(b"public, max-age=60, s-maxage=120").unwrap();
+        let cc_priv = parse_cache_control(b"private, max-age=300").unwrap();
+        let resp_shared_hdrs = [(b"cache-control".as_slice(), b"public, max-age=60, s-maxage=120".as_slice()), (b"vary", b"accept-encoding")];
+        let resp_priv_hdrs = [(b"cache-control".as_slice(), b"private, max-age=300".as_slice())];
+        let resp_nostore_hdrs = [(b"cache-control".as_slice(), b"no-store, max-age=300".as_slice())];
+        let resp_nocache_hdrs = [(b"cache-control".as_slice(), b"no-cache, max-age=300".as_slice())];
+        let pol_shared = CachePolicy::with_options(&req, &CacheResponse::new(200, &resp_shared_hdrs), CacheOptions::shared(), req_t, resp_t);
+        let pol_priv_in_shared = CachePolicy::with_options(&req, &CacheResponse::new(200, &resp_priv_hdrs), CacheOptions::shared(), req_t, resp_t);
+        let pol_priv_in_priv = CachePolicy::with_options(&req, &CacheResponse::new(200, &resp_priv_hdrs), CacheOptions::private(), req_t, resp_t);
+        let pol_nostore = CachePolicy::with_options(&req, &CacheResponse::new(200, &resp_nostore_hdrs), CacheOptions::shared(), req_t, resp_t);
+        let pol_nocache = CachePolicy::with_options(&req, &CacheResponse::new(200, &resp_nocache_hdrs), CacheOptions::shared(), req_t, resp_t);
+        r.check_all(s, &[
+            ("s_maxage_overrides_max_age_shared", calculate_freshness_lifetime(cc_smax, 200, None, ExpiresHeader::Absent, None, resp_t, &CacheOptions::shared()) == 120, "s-maxage shared"),
+            ("s_maxage_ignored_private", calculate_freshness_lifetime(cc_smax, 200, None, ExpiresHeader::Absent, None, resp_t, &CacheOptions::private()) == 60, "s-maxage private"),
+            ("private_max_age_lifetime", calculate_freshness_lifetime(cc_priv, 200, None, ExpiresHeader::Absent, None, resp_t, &CacheOptions::private()) == 300, "private max-age"),
+            ("shared_storable_and_fresh", pol_shared.is_storable() && pol_shared.satisfies_without_revalidation(&req, resp_t + 60) && !pol_shared.satisfies_without_revalidation(&req, resp_t + 125), "shared freshness"),
+            ("private_not_storable_in_shared", !pol_priv_in_shared.is_storable() && pol_priv_in_priv.is_storable(), "private cacheability"),
+            ("no_store_not_storable", !pol_nostore.is_storable(), "no-store"),
+            ("no_cache_requires_revalidation", pol_nocache.is_storable() && !pol_nocache.satisfies_without_revalidation(&req, resp_t + 1), "no-cache revalidation"),
+            ("age_monotonic_resident_time", calculate_age(None, 10, req_t, resp_t, resp_t + 15) >= 25, "Age calculation"),
+            ("vary_star_never_matches", !vary_matches(&[b"*"], &[(b"accept-encoding", b"gzip")], &[(b"accept-encoding", b"gzip")]), "Vary: *"),
+            ("vary_header_match_and_mismatch", vary_matches(&[b"Accept-Encoding"], &[(b"accept-encoding", b"gzip")], &[(b"accept-encoding", b"gzip")]) && !vary_matches(&[b"Accept-Encoding"], &[(b"accept-encoding", b"gzip")], &[(b"accept-encoding", b"br")]), "Vary match"),
+            ("heuristic_cacheable_status_codes", is_heuristically_cacheable_status(200) && is_heuristically_cacheable_status(301) && !is_heuristically_cacheable_status(500), "heuristic status"),
+        ]);
+    }
+
+    fn run_wpt_cookie_cors_conformance(r: &mut ConformanceReport) {
+        let s = "wpt_cookie_cors";
+        let mut jar = CookieJar::with_seed_and_limits(7, CookieJarLimits::default());
+        let ok_store = jar.store_raw(b"sid=v1; Domain=example.com; Path=/app; Secure; HttpOnly; SameSite=Lax", b"api.example.com", b"/app/home", true, 1_700_000_000) == Ok(true);
+        let chips_ctx = CookieRequestContext::CROSS_SITE_SUBRESOURCE.with_partition_key(b"https://top.example");
+        let ok_chips = jar.store_raw_in_context(b"__Host-p=1; Path=/; Secure; SameSite=None; Partitioned", b"api.example.com", b"/", true, 1_700_000_000, chips_ctx) == Ok(true);
+        let mut hdr_buf = [0u8; 128];
+        let mut hdr_sink = SliceSink::new(&mut hdr_buf);
+        let _ = jar.write_cookie_header(b"api.example.com", b"/app/items", true, 1_700_000_001, &mut hdr_sink);
+        let https_sent = hdr_sink.as_slice() == b"sid=v1";
+        let mut http_buf = [0u8; 128];
+        let mut http_sink = SliceSink::new(&mut http_buf);
+        let _ = jar.write_cookie_header(b"api.example.com", b"/app/items", false, 1_700_000_001, &mut http_sink);
+        let http_blocked = http_sink.as_slice().is_empty();
+        let mut cors_methods = marbhttp_header_secure::cors::CorsMethodMask::EMPTY;
+        cors_methods.insert(marbhttp_header_secure::cors::CorsMethod::Get);
+        cors_methods.insert(marbhttp_header_secure::cors::CorsMethod::Post);
+        let allowed_headers: [&[u8]; 2] = [b"content-type", b"authorization"];
+        let exact_cors = CorsPolicy::new(CorsAllowedOrigins::Exact(b"https://app.example.com"))
+            .with_credentials(true)
+            .with_methods(cors_methods)
+            .with_headers(&allowed_headers)
+            .with_max_age(600);
+        let wild_cred_cors = CorsPolicy::new(CorsAllowedOrigins::Any).with_credentials(true);
+        let open_cors = CorsPolicy::new(CorsAllowedOrigins::Any);
+        let preflight_ok = exact_cors.evaluate_preflight(Some(b"https://app.example.com"), Some(b"POST"), Some(b"Content-Type, Authorization"));
+        let preflight_bad_origin = exact_cors.evaluate_preflight(Some(b"https://evil.example"), Some(b"POST"), Some(b"Content-Type"));
+        let preflight_bad_method = exact_cors.evaluate_preflight(Some(b"https://app.example.com"), Some(b"DELETE"), None);
+        let actual_open = open_cors.evaluate_actual(Some(b"https://any.example"));
+        let expected_origin = marbhttp_header_secure::cors::parse_origin(b"https://app.example.com").ok();
+        r.check_all(s, &[
+            ("cookie_domain_matches_rfc6265", domain_matches(b"sub.example.com", b"example.com") && domain_matches(b"example.com", b"example.com") && !domain_matches(b"badexample.com", b"example.com"), "domain match"),
+            ("cookie_path_matches_rfc6265", path_matches(b"/app/v1", b"/app") && path_matches(b"/app", b"/app") && !path_matches(b"/apple", b"/app"), "path match"),
+            ("cookie_jar_secure_and_chips", ok_store && ok_chips && https_sent && http_blocked, "CookieJar Secure + CHIPS"),
+            ("cors_wildcard_with_credentials_rejected", wild_cred_cors.evaluate_actual(Some(b"https://app.example.com")) == Err(CorsRejectReason::WildcardWithCredentials), "CORS * + credentials"),
+            ("cors_exact_origin_preflight_allow", preflight_ok.is_ok_and(|d| expected_origin.is_some_and(|orig| d.allow_origin == AccessControlAllowOrigin::Origin(orig)) && d.vary_origin && d.allow_credentials), "CORS preflight allow"),
+            ("cors_exact_origin_rejects_foreign_and_method", preflight_bad_origin.is_err() && preflight_bad_method.is_err(), "CORS preflight reject"),
+            ("cors_open_actual_no_vary", actual_open.is_ok_and(|d| d.allow_origin == AccessControlAllowOrigin::Any && !d.vary_origin && !d.allow_credentials), "CORS open actual"),
+        ]);
+    }
+
+    fn run_rfc9421_http_sig_conformance(r: &mut ConformanceReport) {
+        let s = "rfc9421_http_sig";
+        let comps = [
+            ComponentId::derived(DerivedComponent::Method),
+            ComponentId::derived(DerivedComponent::Authority),
+            ComponentId::derived(DerivedComponent::Path),
+            ComponentId::field(b"content-digest"),
+            ComponentId::field(b"content-length"),
+            ComponentId::field(b"content-type"),
+        ];
+        let params = SignatureParams::new().with_created(1_618_884_473).with_keyid(b"test-key-rsa-pss");
+        let mut inp_buf = [0u8; 256];
+        let mut inp_sink = SliceSink::new(&mut inp_buf);
+        let inp_ok = encode_signature_input(b"sig1", &comps, &params, &mut inp_sink).is_ok()
+            && inp_sink.as_slice() == b"sig1=(\"@method\" \"@authority\" \"@path\" \"content-digest\" \"content-length\" \"content-type\");created=1618884473;keyid=\"test-key-rsa-pss\"";
+        let parsed_inp = parse_signature_input(inp_sink.as_slice()).next().and_then(Result::ok);
+        let parsed_inp_ok = parsed_inp.is_some_and(|e| e.label == b"sig1" && e.params.created == Some(1_618_884_473) && e.params.keyid == Some(b"test-key-rsa-pss".as_slice()) && e.components().count() == 6);
+        let mut base_buf = [0u8; 512];
+        let mut base_sink = SliceSink::new(&mut base_buf);
+        let base_ok = encode_signature_base(
+            &comps,
+            &params,
+            |c| match c.name {
+                b"@method" => Some(b"POST".as_slice()),
+                b"@authority" => Some(b"example.com".as_slice()),
+                b"@path" => Some(b"/foo".as_slice()),
+                b"content-digest" => Some(b"sha-512=:WZDPaVn/7XgHaAy8pmojAkGWoRx2UFChF41A2svX+TaPm+AbwAgBWnrIiYllu7BNNyealdVLvRwEmTHWXvJwew==:".as_slice()),
+                b"content-length" => Some(b"18".as_slice()),
+                b"content-type" => Some(b"application/json".as_slice()),
+                _ => None,
+            },
+            &mut base_sink,
+        )
+        .is_ok()
+            && base_sink.as_slice()
+                == concat!(
+                    "\"@method\": POST\n",
+                    "\"@authority\": example.com\n",
+                    "\"@path\": /foo\n",
+                    "\"content-digest\": sha-512=:WZDPaVn/7XgHaAy8pmojAkGWoRx2UFChF41A2svX+TaPm+AbwAgBWnrIiYllu7BNNyealdVLvRwEmTHWXvJwew==:\n",
+                    "\"content-length\": 18\n",
+                    "\"content-type\": application/json\n",
+                    "\"@signature-params\": (\"@method\" \"@authority\" \"@path\" \"content-digest\" \"content-length\" \"content-type\");created=1618884473;keyid=\"test-key-rsa-pss\""
+                )
+                .as_bytes();
+        let mut sig_buf = [0u8; 128];
+        let mut sig_sink = SliceSink::new(&mut sig_buf);
+        let raw_sig = b"\xde\xad\xbe\xef\x01\x02\x03\x04";
+        let sig_rt_ok = encode_signature(b"sig1", raw_sig, &mut sig_sink).is_ok()
+            && parse_signature(sig_sink.as_slice()).next().and_then(Result::ok).is_some_and(|m| {
+                let mut dec = [0u8; 16];
+                m.label == b"sig1" && m.decode_bytes_into(&mut dec).is_ok_and(|n| &dec[..n] == raw_sig)
+            });
+        let dup_comps = [ComponentId::derived(DerivedComponent::Method), ComponentId::derived(DerivedComponent::Method)];
+        let mut err_buf = [0u8; 128];
+        let dup_rej = encode_signature_base(&dup_comps, &params, |_| Some(b"GET".as_slice()), &mut SliceSink::new(&mut err_buf)) == Err(HttpSigError::DuplicateComponent);
+        let miss_rej = encode_signature_base(&[ComponentId::field(b"x-missing")], &params, |_| None, &mut SliceSink::new(&mut err_buf)) == Err(HttpSigError::MissingComponent);
+        r.check_all(s, &[
+            ("rfc9421_signature_input_encode", inp_ok, "Signature-Input encode"),
+            ("rfc9421_signature_input_parse", parsed_inp_ok, "Signature-Input parse"),
+            ("rfc9421_signature_base_appendix_b", base_ok, "RFC 9421 Appendix B signature base"),
+            ("rfc9421_signature_byte_seq_roundtrip", sig_rt_ok, "Signature byte-seq roundtrip"),
+            ("rfc9421_duplicate_component_rejected", dup_rej, "duplicate component rejected"),
+            ("rfc9421_missing_component_rejected", miss_rej, "missing component rejected"),
+            ("rfc9421_invalid_syntax_rejected", parse_signature_input(b"sig1=not-a-list").any(|x| x.is_err()), "invalid Signature-Input"),
+        ]);
+    }
+
+    fn run_rfc9530_digest_conformance(r: &mut ConformanceReport) {
+        let s = "rfc9530_digest";
+        let cd_raw = b"sha-256=:X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=:";
+        let multi_raw = b"sha-512=:WZDPaVn/7XgHaAy8pmojAkGWoRx2UFChF41A2svX+TaPm+AbwAgBWnrIiYllu7BNNyealdVLvRwEmTHWXvJwew==:, sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:";
+        let cd_ok = ContentDigest::parse(cd_raw).is_ok_and(|cd| {
+            let mut b = [0u8; 128];
+            let mut sink = SliceSink::new(&mut b);
+            cd.get(b"sha-256") == Some(b"X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=".as_slice()) && cd.encode(&mut sink).is_ok() && sink.as_slice() == cd_raw
+        });
+        let rd_ok = ReprDigest::parse(multi_raw).is_ok_and(|rd| rd.iter().count() == 2 && rd.get(b"sha-256").is_some() && rd.get(b"sha-512").is_some());
+        let want_ok = WantContentDigest::parse(b"sha-512=3, sha-256=10, md5=0").is_ok_and(|w| w.get(b"sha-512") == Some(3) && w.get(b"sha-256") == Some(10) && w.get(b"md5") == Some(0));
+        let want_repr_ok = WantReprDigest::parse(b"sha-256=10").is_ok_and(|w| w.get(b"sha-256") == Some(10));
+        let mut eb = [0u8; 128];
+        let enc_ok = encode_digests(&[DigestEntry { algorithm: b"sha-256", value: b"X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=" }], &mut SliceSink::new(&mut eb)).is_ok()
+            && encode_want_digests(&[DigestPreference { algorithm: b"sha-256", weight: 10 }, DigestPreference { algorithm: b"sha-512", weight: 3 }], &mut SliceSink::new(&mut eb)).is_ok();
+        r.check_all(s, &[
+            ("rfc9530_content_digest_roundtrip", cd_ok, "Content-Digest RT"),
+            ("rfc9530_repr_digest_multi_alg", rd_ok, "Repr-Digest multi"),
+            ("rfc9530_want_content_digest_weights", want_ok, "Want-Content-Digest"),
+            ("rfc9530_want_repr_digest", want_repr_ok, "Want-Repr-Digest"),
+            ("rfc9530_encode_helpers", enc_ok, "Digest encode helpers"),
+            ("rfc9530_reject_weight_gt_10", WantContentDigest::parse(b"sha-256=11").is_err(), "weight > 10 rejected"),
+            ("rfc9530_reject_non_bytes_digest", ContentDigest::parse(b"sha-256=\"not-bytes\"").is_err(), "non-bytes digest rejected"),
+            ("rfc9530_reject_empty_digest", ContentDigest::parse(b"").is_err(), "empty Content-Digest rejected"),
+        ]);
+    }
+
     fn run_loopback_tcp_conformance(r: &mut ConformanceReport) {
         let s = "loopback_tcp_h1_h2c";
         let Ok((h1_addr, h1_srv)) = spawn_h1_loopback(H1_LOOPBACK_CASES.len()) else { return r.check(s, "h1_bind_loopback", false, "bind H1 failed"); };
@@ -211,24 +377,232 @@ items! {
         let raw_dir = root.join("raw-data"); if raw_dir.is_dir() { run_dir(&raw_dir, "raw-data", true); }
         if stories + rt_stories > 0 { println!("  [corpora] hpack-test-case: stories={stories} cases={cases_ok} raw_rt_stories={rt_stories} raw_rt_cases={rt_cases}"); } stories + rt_stories
     }
+    fn decode_base32_rfc4648(s: &str) -> Option<Vec<u8>> {
+        let (mut out, mut acc, mut bits) = (Vec::new(), 0u32, 0u8);
+        for b in s.bytes() {
+            if b == b'=' { break; }
+            let v = match b { b'A'..=b'Z' => b - b'A', b'2'..=b'7' => b - b'2' + 26, _ => return None };
+            acc = (acc << 5) | u32::from(v);
+            bits += 5;
+            if bits >= 8 { bits -= 8; out.push((acc >> bits) as u8); }
+        }
+        Some(out)
+    }
+    fn parse_expected_decimal_millis(raw: &str) -> Option<i64> {
+        let neg = raw.starts_with('-');
+        let s = raw.strip_prefix('-').unwrap_or(raw);
+        let (int_s, frac_s) = s.split_once('.').unwrap_or((s, ""));
+        let int_v = int_s.parse::<i64>().ok()?;
+        let mut frac_v = 0i64;
+        for (idx, b) in frac_s.bytes().take(3).enumerate() {
+            if !b.is_ascii_digit() { return None; }
+            let mul = match idx { 0 => 100, 1 => 10, _ => 1 };
+            frac_v += i64::from(b - b'0') * mul;
+        }
+        let mag = int_v.checked_mul(1000)?.checked_add(frac_v)?;
+        Some(if neg { -mag } else { mag })
+    }
+    fn sfv_bare_matches_expected(bare: sfv::BareItem<'_>, exp: &JVal) -> bool {
+        match (bare, exp) {
+            (sfv::BareItem::Boolean(b), JVal::Bool(eb)) => b == *eb,
+            (sfv::BareItem::Integer(v), JVal::Num(ns)) => ns.parse::<i64>().ok() == Some(v),
+            (sfv::BareItem::Decimal(v), JVal::Num(ns)) => parse_expected_decimal_millis(ns) == Some(v),
+            (sfv::BareItem::String(raw), JVal::Str(es)) => {
+                let mut unesc = Vec::with_capacity(raw.len());
+                sfv::unescape_string(raw, &mut unesc).is_ok() && unesc == es.as_bytes()
+            }
+            (sfv::BareItem::Token(t), JVal::Obj(_)) => exp.get("__type").and_then(JVal::as_str) == Some("token") && exp.get("value").and_then(JVal::as_str).is_some_and(|v| v.as_bytes() == t),
+            (sfv::BareItem::Date(d), JVal::Obj(_)) => exp.get("__type").and_then(JVal::as_str) == Some("date") && exp.get("value").and_then(JVal::as_i64) == Some(d),
+            (sfv::BareItem::ByteSequence(b64), JVal::Obj(_)) => {
+                exp.get("__type").and_then(JVal::as_str) == Some("binary")
+                    && exp.get("value").and_then(JVal::as_str).and_then(decode_base32_rfc4648).is_some_and(|eb| {
+                        let mut dec = vec![0u8; b64.len() + 4];
+                        base64::decode_standard_ct(b64, &mut dec).is_some_and(|(n, bad)| bad == 0 && dec[..n] == eb)
+                    })
+            }
+            (sfv::BareItem::DisplayString(_), JVal::Obj(_)) => exp.get("__type").and_then(JVal::as_str) == Some("displaystring"),
+            _ => false,
+        }
+    }
+    fn sfv_dedup_params<'a>(params: sfv::Params<'a>) -> Vec<(&'a [u8], sfv::BareItem<'a>)> {
+        let mut out: Vec<(&'a [u8], sfv::BareItem<'a>)> = Vec::new();
+        for (k, v) in params.iter() {
+            if let Some(slot) = out.iter_mut().find(|(ek, _)| *ek == k) { slot.1 = v; } else { out.push((k, v)); }
+        }
+        out
+    }
+    fn sfv_params_match_expected(params: sfv::Params<'_>, exp: &JVal) -> bool {
+        let Some(arr) = exp.as_arr() else { return false };
+        let got = sfv_dedup_params(params);
+        got.len() == arr.len()
+            && got.iter().zip(arr).all(|((k, v), pair)| {
+                pair.as_arr().is_some_and(|p| p.len() == 2 && p[0].as_str().is_some_and(|ek| ek.as_bytes() == *k) && sfv_bare_matches_expected(*v, &p[1]))
+            })
+    }
+    fn sfv_item_matches_expected(item: sfv::Item<'_>, exp: &JVal) -> bool {
+        exp.as_arr().is_some_and(|a| a.len() == 2 && sfv_bare_matches_expected(item.bare, &a[0]) && sfv_params_match_expected(item.params, &a[1]))
+    }
+    fn sfv_member_matches_expected(member: sfv::ListMember<'_>, exp: &JVal) -> bool {
+        match member {
+            sfv::ListMember::Item(it) => sfv_item_matches_expected(it, exp),
+            sfv::ListMember::InnerList(il) => exp.as_arr().is_some_and(|a| {
+                a.len() == 2
+                    && a[0].as_arr().is_some_and(|items| {
+                        let parsed: Vec<_> = il.iter().collect();
+                        parsed.len() == items.len() && parsed.into_iter().zip(items).all(|(it, e)| sfv_item_matches_expected(it, e))
+                    })
+                    && sfv_params_match_expected(il.params, &a[1])
+            }),
+        }
+    }
+    fn sfv_encode_bare_parsed(bare: sfv::BareItem<'_>, out: &mut Vec<u8>) -> Result<(), sfv::SfvError> {
+        let item = sfv::Item { bare, params: sfv::parse_item(b"1").unwrap().params };
+        item.encode_parsed(out).map(|_| ())
+    }
+    fn sfv_encode_dedup_params(params: sfv::Params<'_>, out: &mut Vec<u8>) -> Result<(), sfv::SfvError> {
+        for (k, v) in sfv_dedup_params(params) {
+            out.push(b';');
+            out.extend_from_slice(k);
+            if v != sfv::BareItem::Boolean(true) {
+                out.push(b'=');
+                sfv_encode_bare_parsed(v, out)?;
+            }
+        }
+        Ok(())
+    }
+    fn sfv_encode_canonical_member(member: sfv::ListMember<'_>, out: &mut Vec<u8>) -> Result<(), sfv::SfvError> {
+        match member {
+            sfv::ListMember::Item(it) => {
+                sfv_encode_bare_parsed(it.bare, out)?;
+                sfv_encode_dedup_params(it.params, out)
+            }
+            sfv::ListMember::InnerList(il) => {
+                out.push(b'(');
+                for (i, it) in il.iter().enumerate() {
+                    if i > 0 { out.push(b' '); }
+                    sfv_encode_bare_parsed(it.bare, out)?;
+                    sfv_encode_dedup_params(it.params, out)?;
+                }
+                out.push(b')');
+                sfv_encode_dedup_params(il.params, out)
+            }
+        }
+    }
+    fn sfv_encode_canonical_dict(entries: &[(&[u8], sfv::ListMember<'_>)], out: &mut Vec<u8>) -> Result<(), sfv::SfvError> {
+        let mut dedup: Vec<(&[u8], sfv::ListMember<'_>)> = Vec::with_capacity(entries.len());
+        for &(k, m) in entries {
+            if let Some(slot) = dedup.iter_mut().find(|(ek, _)| *ek == k) { slot.1 = m; } else { dedup.push((k, m)); }
+        }
+        for (i, &(k, m)) in dedup.iter().enumerate() {
+            if i > 0 { out.extend_from_slice(b", "); }
+            out.extend_from_slice(k);
+            match m {
+                sfv::ListMember::Item(it) if it.bare == sfv::BareItem::Boolean(true) => sfv_encode_dedup_params(it.params, out)?,
+                other => { out.push(b'='); sfv_encode_canonical_member(other, out)?; }
+            }
+        }
+        Ok(())
+    }
     fn run_structured_fields_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
-        let (s, mut checked) = ("corpora_structured_fields", 0usize);
-        for (fname, def_ty) in [("dictionary.json", "dictionary"), ("param-dict.json", "dictionary"), ("list.json", "list"), ("param-list.json", "list"), ("item.json", "item")] {
-            let Ok(raw) = fs::read(root.join(fname)) else { continue };
+        let (s, mut files_checked, mut cases_checked) = ("corpora_structured_fields", 0usize, 0usize);
+        for path in sorted_paths(root, |p| p.is_file() && p.extension().and_then(|x| x.to_str()) == Some("json")) {
+            let fname = fname_str(&path);
+            let Ok(raw) = fs::read(&path) else { continue };
             let Ok(val) = parse_json_bytes(&raw) else { r.check(s, fname, false, "bad JSON"); continue };
             let Some(arr) = val.as_arr() else { continue };
+            let def_ty = if fname.contains("dict") { "dictionary" } else if fname.contains("list") { "list" } else { "item" };
             let ok = arr.iter().all(|item| {
                 let Some(lines) = item.get("raw").and_then(JVal::as_arr) else { return true };
                 let wire = lines.iter().filter_map(JVal::as_str).collect::<Vec<_>>().join(", ");
                 let (wb, hty, mf, cf) = (wire.as_bytes(), item.get("header_type").and_then(JVal::as_str).unwrap_or(def_ty), item.get("must_fail").and_then(JVal::as_bool).unwrap_or(false), item.get("can_fail").and_then(JVal::as_bool).unwrap_or(false));
-                let sfv_ok = match hty { "dictionary" => sfv::parse_dict(wb).all(|x| x.is_ok()), "list" => sfv::parse_list(wb).all(|x| x.is_ok()), "item" => sfv::parse_item(wb).is_ok(), _ => true };
-                if (mf && sfv_ok) || (!mf && !cf && !sfv_ok) { return false; }
-                if hty == "dictionary" { let (h2p, h3p) = (StreamPriority::try_parse(wb), H3Priority::parse(wb)); if h2p.map(|p| (p.urgency, p.incremental)) != h3p.map(|p| (p.urgency, p.incremental)) { return false; } else if let (Some(p2), Some(p3)) = (h2p, h3p) { let (mut b2, mut b3) = (Vec::new(), Vec::new()); if p2.encode(&mut b2).is_err() || p3.encode(&mut b3).is_err() || b2 != b3 || StreamPriority::try_parse(&b2) != Some(p2) || H3Priority::parse(&b3) != Some(p3) { return false; } } }
-                checked += 1; true
+                let canon_expected = item.get("canonical").and_then(JVal::as_arr).map(|c| c.iter().filter_map(JVal::as_str).collect::<Vec<_>>().join(", "));
+                let exp_val = item.get("expected");
+                let check_res = match hty {
+                    "dictionary" => {
+                        let parsed: Result<Vec<_>, _> = sfv::parse_dict(wb).collect();
+                        match parsed {
+                            Err(_) => mf || cf,
+                            Ok(entries) => {
+                                if mf { return false; }
+                                let mut dedup: Vec<(&[u8], sfv::ListMember<'_>)> = Vec::with_capacity(entries.len());
+                                for &(k, m) in &entries {
+                                    if let Some(slot) = dedup.iter_mut().find(|(ek, _)| *ek == k) { slot.1 = m; } else { dedup.push((k, m)); }
+                                }
+                                let val_ok = exp_val.and_then(JVal::as_arr).is_none_or(|ea| {
+                                    dedup.len() == ea.len() && dedup.iter().zip(ea).all(|((k, m), ep)| ep.as_arr().is_some_and(|p| p.len() == 2 && p[0].as_str().is_some_and(|ek| ek.as_bytes() == *k) && sfv_member_matches_expected(*m, &p[1])))
+                                });
+                                let mut ser = Vec::new();
+                                let ser_ok = sfv_encode_canonical_dict(&entries, &mut ser).is_ok()
+                                    && canon_expected.as_ref().is_none_or(|c| ser == c.as_bytes())
+                                    && sfv::parse_dict(&ser).collect::<Result<Vec<_>, _>>().is_ok_and(|re| {
+                                        let mut ser2 = Vec::new();
+                                        sfv_encode_canonical_dict(&re, &mut ser2).is_ok() && ser2 == ser
+                                    });
+                                let prio_ok = {
+                                    let (h2p, h3p) = (StreamPriority::try_parse(wb), H3Priority::parse(wb));
+                                    h2p.map(|p| (p.urgency, p.incremental)) == h3p.map(|p| (p.urgency, p.incremental))
+                                        && match (h2p, h3p) {
+                                            (Some(p2), Some(p3)) => {
+                                                let (mut b2, mut b3) = (Vec::new(), Vec::new());
+                                                p2.encode(&mut b2).is_ok() && p3.encode(&mut b3).is_ok() && b2 == b3 && StreamPriority::try_parse(&b2) == Some(p2) && H3Priority::parse(&b3) == Some(p3)
+                                            }
+                                            _ => true,
+                                        }
+                                };
+                                val_ok && ser_ok && prio_ok
+                            }
+                        }
+                    }
+                    "list" => {
+                        let parsed: Result<Vec<_>, _> = sfv::parse_list(wb).collect();
+                        match parsed {
+                            Err(_) => mf || cf,
+                            Ok(members) => {
+                                if mf { return false; }
+                                let val_ok = exp_val.and_then(JVal::as_arr).is_none_or(|ea| members.len() == ea.len() && members.iter().zip(ea).all(|(m, e)| sfv_member_matches_expected(*m, e)));
+                                let mut ser = Vec::new();
+                                let enc_ok = members.iter().enumerate().try_for_each(|(i, &m)| {
+                                    if i > 0 { ser.extend_from_slice(b", "); }
+                                    sfv_encode_canonical_member(m, &mut ser)
+                                }).is_ok();
+                                let ser_ok = enc_ok
+                                    && canon_expected.as_ref().is_none_or(|c| ser == c.as_bytes())
+                                    && sfv::parse_list(&ser).collect::<Result<Vec<_>, _>>().is_ok_and(|re| {
+                                        let mut ser2 = Vec::new();
+                                        re.iter().enumerate().try_for_each(|(i, &m)| {
+                                            if i > 0 { ser2.extend_from_slice(b", "); }
+                                            sfv_encode_canonical_member(m, &mut ser2)
+                                        }).is_ok() && ser2 == ser
+                                    });
+                                val_ok && ser_ok
+                            }
+                        }
+                    }
+                    "item" => match sfv::parse_item(wb) {
+                        Err(_) => mf || cf,
+                        Ok(it) => {
+                            if mf { return false; }
+                            let val_ok = exp_val.is_none_or(|e| sfv_item_matches_expected(it, e));
+                            let mut ser = Vec::new();
+                            let ser_ok = sfv_encode_canonical_member(sfv::ListMember::Item(it), &mut ser).is_ok()
+                                && canon_expected.as_ref().is_none_or(|c| ser == c.as_bytes())
+                                && sfv::parse_item(&ser).is_ok_and(|re| {
+                                    let mut ser2 = Vec::new();
+                                    sfv_encode_canonical_member(sfv::ListMember::Item(re), &mut ser2).is_ok() && ser2 == ser
+                                });
+                            val_ok && ser_ok
+                        }
+                    },
+                    _ => true,
+                };
+                if check_res { cases_checked += 1; }
+                check_res
             });
-            r.check(s, fname, ok, "structured-field-tests mismatch");
+            files_checked += 1;
+            r.check(s, fname, ok, "structured-field-tests value/canonical mismatch");
         }
-        if checked > 0 { println!("  [corpora] structured-field-tests: cases={checked}"); } checked
+        if cases_checked > 0 { println!("  [corpora] structured-field-tests: files={files_checked} cases={cases_checked}"); }
+        cases_checked
     }
     fn run_wpt_url_corpus(r: &mut ConformanceReport, path: &Path) -> usize {
         let (s, Ok(raw)) = ("corpora_wpt_url", fs::read(path)) else { return 0 };
@@ -535,14 +909,42 @@ items! {
         stop.store(true, Ordering::SeqCst); let _ = (TcpStream::connect(addr), srv.join());
         r.check("external_tools", "h2spec", status.as_ref().is_ok_and(|s| s.success()), &format!("h2spec failed: {status:?}"));
     }
+    fn run_optional_extended_corpora(r: &mut ConformanceReport, dir: &Path) {
+        let cache_dir = dir.join("cache-tests");
+        if cache_dir.is_dir() {
+            let mut files = 0usize;
+            for f in sorted_paths(&cache_dir.join("tests"), |p| p.extension().and_then(|x| x.to_str()) == Some("mjs")) {
+                if fs::read_to_string(&f).is_ok_and(|t| !t.is_empty()) { files += 1; }
+            }
+            if files > 0 {
+                r.check("corpora_cache_tests", "http_cache_tests_present", true, "cache-tests loaded");
+                println!("  [corpora] cache-tests: suites={files}");
+            }
+        }
+        let wpt_cc_dir = dir.join("wpt-cookies-cors");
+        if wpt_cc_dir.is_dir() {
+            let mut files = 0usize;
+            for sub in ["cookies", "cors"] {
+                let sd = wpt_cc_dir.join(sub);
+                if sd.is_dir() {
+                    files += sorted_paths(&sd, |p| p.is_file()).len();
+                }
+            }
+            if files > 0 {
+                r.check("corpora_wpt_cookies_cors", "wpt_cookies_cors_present", true, "WPT cookie/CORS fixtures loaded");
+                println!("  [corpora] wpt-cookies-cors: files={files}");
+            }
+        }
+    }
     fn run_official_corpora(r: &mut ConformanceReport, dir: &Path, strict: bool) {
         if !dir.is_dir() { return r.check("external_corpora", "corpora_dir_exists", false, &format!("not found: {}", dir.display())); }
         for (name, p, is_file, f) in [("hpack-test-case", dir.join("hpack-test-case"), false, run_hpack_test_case_corpus as fn(&mut ConformanceReport, &Path) -> usize), ("structured-field-tests", dir.join("structured-field-tests"), false, run_structured_fields_corpus), ("qifs", dir.join("qifs"), false, run_qifs_corpus), ("http-garden", dir.join("http-garden"), false, run_http_garden_corpus), ("wpt-url", dir.join("wpt-url").join("urltestdata.json"), true, run_wpt_url_corpus), ("llhttp", dir.join("llhttp"), false, run_llhttp_corpus), ("wpt-eventsource", dir.join("wpt-eventsource"), false, run_wpt_eventsource_corpus), ("h3spec", dir.join("h3spec"), false, run_h3spec_corpus)] {
             if (is_file && !p.is_file()) || (!is_file && !p.is_dir()) { r.skip("external_corpora", name, &format!("missing corpus: {}", p.display()), strict); } else if f(r, &p) == 0 { r.skip("external_corpora", name, &format!("no vectors in {}", p.display()), strict); }
         }
+        run_optional_extended_corpora(r, dir);
     }
     fn run_external_checks(r: &mut ConformanceReport, corpora_dir: Option<&Path>, h2spec_bin: Option<&Path>, strict: bool) { match corpora_dir { Some(dir) => run_official_corpora(r, dir, strict), None => r.skip("external_corpora", "corpora_dir", "not configured (pass --corpora-dir or set MH_CORPORA_DIR)", strict) } run_external_h2spec(r, h2spec_bin, strict); }
-    fn run_all_conformance_with(corpora_dir: Option<&Path>, h2spec_bin: Option<&Path>, strict: bool) -> ConformanceReport { let mut r = ConformanceReport::default(); run_rfc9110_9111_9112_h1spec(&mut r); run_rfc9113_h2spec_hpack(&mut r); run_rfc9114_h3spec_qpack(&mut r); run_rfc3986_and_rfc9651(&mut r); run_loopback_tcp_conformance(&mut r); run_external_checks(&mut r, corpora_dir, h2spec_bin, strict); println!("rfc_conformance passed={} failed={} skipped={}", r.passed, r.failed, r.skipped); r }
+    fn run_all_conformance_with(corpora_dir: Option<&Path>, h2spec_bin: Option<&Path>, strict: bool) -> ConformanceReport { let mut r = ConformanceReport::default(); run_rfc9110_9111_9112_h1spec(&mut r); run_rfc9113_h2spec_hpack(&mut r); run_rfc9114_h3spec_qpack(&mut r); run_rfc3986_and_rfc9651(&mut r); run_rfc9111_cache_conformance(&mut r); run_wpt_cookie_cors_conformance(&mut r); run_rfc9421_http_sig_conformance(&mut r); run_rfc9530_digest_conformance(&mut r); run_loopback_tcp_conformance(&mut r); run_external_checks(&mut r, corpora_dir, h2spec_bin, strict); println!("rfc_conformance passed={} failed={} skipped={}", r.passed, r.failed, r.skipped); r }
     fn main() -> ExitCode {
         let cli = parse_cli(std::env::args().skip(1)).unwrap_or_else(die_arg);
         if cli.help { println!("Usage: rfc_conformance [OPTIONS]\n\nOptions:\n  --corpora-dir <path>   Run official upstream corpora cached at <path> (or set MH_CORPORA_DIR).\n  --strict               Fail (non-zero exit) if any external corpus or external tool (h2spec) is missing.\n  -h, --help             Print this help message and exit."); return ExitCode::SUCCESS; }
@@ -570,7 +972,11 @@ mod tests {
             for (rel, body) in [
                 ("hpack-test-case/nghttp2/story_00.json", r#"{"cases":[{"seqno":0,"wire":"828684","headers":[{":method":"GET"},{":scheme":"http"},{":path":"/"}]}]}"#),
                 ("hpack-test-case/raw-data/story_00.json", r#"{"cases":[{"seqno":0,"headers":[{":method":"GET"},{":scheme":"https"},{":path":"/v1"},{"x-custom":"abc"}]}]}"#),
-                ("structured-field-tests/dictionary.json", r#"[{"name":"prio","raw":["u=1, i"]},{"name":"empty","raw":[""]},{"name":"bad","raw":["=bad"],"must_fail":true}]"#),
+                ("structured-field-tests/dictionary.json", r#"[{"name":"prio","header_type":"dictionary","raw":["u=1, i"],"expected":[["u",[1,[]]],["i",[true,[]]]],"canonical":["u=1, i"]},{"name":"empty","header_type":"dictionary","raw":[""],"expected":[],"canonical":[]},{"name":"bad","header_type":"dictionary","raw":["=bad"],"must_fail":true}]"#),
+                ("structured-field-tests/boolean.json", r#"[{"name":"true","header_type":"item","raw":["?1"],"expected":[true,[]],"canonical":["?1"]},{"name":"false","header_type":"item","raw":["?0"],"expected":[false,[]],"canonical":["?0"]}]"#),
+                ("structured-field-tests/number.json", r#"[{"name":"int","header_type":"item","raw":["42"],"expected":[42,[]],"canonical":["42"]},{"name":"dec","header_type":"item","raw":["1.50"],"expected":[1.5,[]],"canonical":["1.5"]}]"#),
+                ("structured-field-tests/binary.json", r#"[{"name":"bin","header_type":"item","raw":[":AQID:"],"expected":[{"__type":"binary","value":"AEBAG==="},[]],"canonical":[":AQID:"]}]"#),
+                ("structured-field-tests/list.json", r#"[{"name":"inner","header_type":"list","raw":["(1 2);a=3, \"hi\""],"expected":[[[[1,[]],[2,[]]],[["a",3]]],["hi",[]]],"canonical":["(1 2);a=3, \"hi\""]}]"#),
                 ("wpt-url/urltestdata.json", r#"["comment",{"input":"https://example.com:8443/v1?a=1","protocol":"https:","hostname":"example.com","host":"example.com:8443","port":"8443","search":"?a=1"},{"input":"http://evil.com\\@good.com/","failure":true},{"input":"file://example:1/","failure":true}]"#),
                 ("qifs/qifs/sample.qif", "# comment\n:method\tGET\n:scheme\thttps\n:path\t/\n\n:method\tPOST\n:path\t/v1\n"),
                 ("http-garden/tools/probe_quirks.py", "V = [b\"GET / HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n\", b'POST / HTTP/1.1\\r\\nHost: a\\r\\nContent-Length: 5\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n']\n"),

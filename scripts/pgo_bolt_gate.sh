@@ -13,6 +13,7 @@ BOLT_MODE="auto"
 STRICT=0
 STRICT_BOLT=0
 CHECK_ONLY=0
+SELF_TEST=0
 OUT_JSON=""
 MAX_REG_PCT="5.0"
 MIN_DELTA_NS="1.5"
@@ -43,7 +44,9 @@ Options:
   --min-delta-ns <f64>         Min absolute ns floor for regressions (default: 1.5).
   --strict                     Fail non-zero if `llvm-profdata` is unavailable.
   --strict-bolt                Fail non-zero if `llvm-bolt` / `perf` are unavailable.
-  --check                      Check PGO/BOLT toolchain availability and exit without building.
+  --check, --dry-run           Check PGO/BOLT toolchain availability and exit without building.
+  --self-test                  Run offline contract test (RUSTFLAGS, comparison, regression gate)
+                               without requiring LLVM PGO/BOLT tools or building binaries.
   -h, --help                   Show this help message and exit.
 EOF
 }
@@ -112,8 +115,12 @@ while [ "$#" -gt 0 ]; do
             BOLT_MODE="on"
             shift
             ;;
-        --check)
+        --check|--dry-run)
             CHECK_ONLY=1
+            shift
+            ;;
+        --self-test)
+            SELF_TEST=1
             shift
             ;;
         -h|--help)
@@ -129,6 +136,132 @@ while [ "$#" -gt 0 ]; do
 done
 
 gate_parse_bins "pgo-bolt" "$BINS_CSV"
+
+compare_pgo_results() {
+    local res_dir="$1"
+    local bins_csv="$2"
+    local max_reg_pct="$3"
+    local min_delta_ns="$4"
+    local out_json="$5"
+
+    python3 -B - "$res_dir" "$bins_csv" "$max_reg_pct" "$min_delta_ns" "$out_json" <<'PY'
+import json
+import math
+import os
+import sys
+
+res_dir = sys.argv[1]
+bins = sys.argv[2].split(",")
+max_reg_pct = float(sys.argv[3])
+min_delta_ns = float(sys.argv[4])
+out_json = sys.argv[5]
+
+def load_map(path):
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    return {e["key"]: e for e in data.get("results", [])}
+
+summary = {"schema_version": 1, "tool": "pgo_bolt_gate", "benchmarks": {}}
+regressions = []
+
+print(f"\n{'binary':<10} {'stage':<6} {'workloads':>9} {'geomean_speedup':>16} {'median_delta%':>14} {'regressions':>12}")
+print("-" * 74)
+
+for b in bins:
+    base = load_map(os.path.join(res_dir, f"{b}.base.json"))
+    summary["benchmarks"][b] = {}
+    for stage in ("pgo", "bolt"):
+        p = os.path.join(res_dir, f"{b}.{stage}.json")
+        if not os.path.isfile(p):
+            continue
+        cur = load_map(p)
+        ratios = []
+        deltas = []
+        stage_regs = []
+        for k, be in base.items():
+            if be.get("role") != "gated":
+                continue
+            ce = cur.get(k)
+            if not ce:
+                continue
+            b_ns = float(be["ns_per_iter"])
+            c_ns = float(ce["ns_per_iter"])
+            if b_ns > 0 and c_ns > 0:
+                ratios.append(b_ns / c_ns)
+                d_ns = c_ns - b_ns
+                d_pct = (d_ns / b_ns) * 100.0
+                deltas.append(d_pct)
+                if d_pct > max_reg_pct and d_ns > min_delta_ns:
+                    stage_regs.append({"key": k, "base_ns": b_ns, "opt_ns": c_ns, "delta_pct": round(d_pct, 2)})
+        geomean = math.exp(sum(math.log(r) for r in ratios) / len(ratios)) if ratios else 1.0
+        deltas.sort()
+        med = deltas[len(deltas) // 2] if deltas else 0.0
+        summary["benchmarks"][b][stage] = {
+            "workloads": len(ratios),
+            "geomean_speedup": round(geomean, 4),
+            "median_delta_pct": round(med, 2),
+            "regressions": stage_regs,
+        }
+        print(f"{b:<10} {stage:<6} {len(ratios):>9} {geomean:>15.3f}x {med:>+13.2f}% {len(stage_regs):>12}")
+        for r in stage_regs:
+            regressions.append(f"{b}/{stage}::{r['key']} regressed {r['delta_pct']:+.2f}% ({r['base_ns']:.2f} -> {r['opt_ns']:.2f} ns)")
+
+if out_json:
+    parent = os.path.dirname(out_json)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(out_json, "w", encoding="utf-8") as fh:
+        json.dump(summary, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    print(f"[pgo-bolt] Saved summary to {out_json}")
+
+if regressions:
+    sys.stderr.write("[pgo-bolt] FAILED: PGO/BOLT regression(s) exceeded threshold:\n")
+    for r in regressions:
+        sys.stderr.write(f"  - {r}\n")
+    sys.exit(1)
+print("[pgo-bolt] OK: PGO/BOLT build and comparison gate passed.")
+PY
+}
+
+run_self_test() {
+    local rf_default rf_override
+    rf_default="$(gate_native_rustflags "")"
+    [ "$rf_default" = "-C target-cpu=native" ] || { echo "[pgo-bolt] SELF-TEST FAIL: default RUSTFLAGS='$rf_default'" >&2; exit 1; }
+    rf_override="$(gate_native_rustflags "-C target-cpu=x86-64-v3")"
+    [ "$rf_override" = "-C target-cpu=x86-64-v3" ] || { echo "[pgo-bolt] SELF-TEST FAIL: override RUSTFLAGS='$rf_override'" >&2; exit 1; }
+
+    local st_dir
+    st_dir="$(mktemp -d "${TMPDIR:-/tmp}/mh_pgo_bolt_selftest.XXXXXX")"
+    trap 'rm -rf "$st_dir"' RETURN
+    cat > "${st_dir}/allbench.base.json" <<'EOF'
+{"binary":"allbench","schema_version":1,"results":[{"key":"w1","payload_bytes":100,"ns_per_iter":100.0,"role":"gated"},{"key":"w2","payload_bytes":200,"ns_per_iter":50.0,"role":"gated"}]}
+EOF
+    cat > "${st_dir}/allbench.pgo.json" <<'EOF'
+{"binary":"allbench","schema_version":1,"results":[{"key":"w1","payload_bytes":100,"ns_per_iter":90.0,"role":"gated"},{"key":"w2","payload_bytes":200,"ns_per_iter":45.0,"role":"gated"}]}
+EOF
+    compare_pgo_results "$st_dir" "allbench" "5.0" "1.5" "${st_dir}/summary.json" >/dev/null
+    python3 -B - "${st_dir}/summary.json" <<'PY'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    d = json.load(fh)
+s = d["benchmarks"]["allbench"]["pgo"]
+assert s["workloads"] == 2 and s["geomean_speedup"] > 1.10 and len(s["regressions"]) == 0
+PY
+    cat > "${st_dir}/allbench.pgo.json" <<'EOF'
+{"binary":"allbench","schema_version":1,"results":[{"key":"w1","payload_bytes":100,"ns_per_iter":120.0,"role":"gated"},{"key":"w2","payload_bytes":200,"ns_per_iter":50.0,"role":"gated"}]}
+EOF
+    if compare_pgo_results "$st_dir" "allbench" "5.0" "1.5" "" >/dev/null 2>&1; then
+        echo "[pgo-bolt] SELF-TEST FAIL: expected regression failure was not triggered" >&2
+        exit 1
+    fi
+    printf '[pgo-bolt] SELF-TEST PASS: native RUSTFLAGS, geomean speedup summary, and regression detection verified.\n'
+}
+
+if [ "$SELF_TEST" -eq 1 ]; then
+    run_self_test
+    exit 0
+fi
 
 resolve_llvm_profdata() {
     if [ -n "${LLVM_PROFDATA:-}" ] && [ -x "$LLVM_PROFDATA" ]; then
@@ -213,14 +346,17 @@ for b in "${BINS[@]}"; do
     BIN_ARGS+=(--bin "$b")
 done
 
-printf '[pgo-bolt] [1/5] Building baseline release binaries (%s)...\n' "$BINS_CSV"
-cargo build --release -p bench "${BIN_ARGS[@]}" --target-dir "$BASE_TARGET"
+BASE_RUSTFLAGS="$(gate_native_rustflags "${RUSTFLAGS:-}")"
+
+printf '[pgo-bolt] [1/5] Building baseline release binaries (%s, RUSTFLAGS="%s")...\n' "$BINS_CSV" "$BASE_RUSTFLAGS"
+RUSTFLAGS="$BASE_RUSTFLAGS" \
+    cargo build --release -p bench "${BIN_ARGS[@]}" --target-dir "$BASE_TARGET"
 for b in "${BINS[@]}"; do
     "${BASE_TARGET}/release/${b}" --save-baseline "${RES_DIR}/${b}.base.json" >/dev/null
 done
 
 printf '[pgo-bolt] [2/5] Building instrumented binaries (-Cprofile-generate)...\n'
-RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-Cprofile-generate=${PROF_DIR}" \
+RUSTFLAGS="${BASE_RUSTFLAGS} -Cprofile-generate=${PROF_DIR}" \
     cargo build --release -p bench "${BIN_ARGS[@]}" --target-dir "$GEN_TARGET"
 
 printf '[pgo-bolt] [3/5] Running training workloads across %s...\n' "$BINS_CSV"
@@ -232,7 +368,7 @@ done
 printf '[pgo-bolt] [4/5] Merging profiles via %s...\n' "$LLVM_PROFDATA_BIN"
 "$LLVM_PROFDATA_BIN" merge -o "$MERGED_PROF" "$PROF_DIR"/*.profraw
 
-PGO_RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-Cprofile-use=${MERGED_PROF} -Cllvm-args=-pgo-warn-missing-function"
+PGO_RUSTFLAGS="${BASE_RUSTFLAGS} -Cprofile-use=${MERGED_PROF} -Cllvm-args=-pgo-warn-missing-function"
 if [ "$BOLT_AVAILABLE" -eq 1 ]; then
     PGO_RUSTFLAGS="${PGO_RUSTFLAGS} -Clink-arg=-Wl,--emit-relocs"
 fi
@@ -263,81 +399,4 @@ elif [ "$BOLT_MODE" != "off" ]; then
     printf '[pgo-bolt] SKIP: optional BOLT stage (llvm-bolt/perf2bolt/perf not available or perf record blocked).\n'
 fi
 
-python3 -B - "$RES_DIR" "$BINS_CSV" "$MAX_REG_PCT" "$MIN_DELTA_NS" "$OUT_JSON" <<'PY'
-import json
-import math
-import os
-import sys
-
-res_dir = sys.argv[1]
-bins = sys.argv[2].split(",")
-max_reg_pct = float(sys.argv[3])
-min_delta_ns = float(sys.argv[4])
-out_json = sys.argv[5]
-
-def load_map(path):
-    with open(path, "r", encoding="utf-8") as fh:
-        data = json.load(fh)
-    return {e["key"]: e for e in data.get("results", [])}
-
-summary = {"schema_version": 1, "tool": "pgo_bolt_gate", "benchmarks": {}}
-regressions = []
-
-print(f"\n{'binary':<10} {'stage':<6} {'workloads':>9} {'geomean_speedup':>16} {'median_delta%':>14} {'regressions':>12}")
-print("-" * 74)
-
-for b in bins:
-    base = load_map(os.path.join(res_dir, f"{b}.base.json"))
-    summary["benchmarks"][b] = {}
-    for stage in ("pgo", "bolt"):
-        p = os.path.join(res_dir, f"{b}.{stage}.json")
-        if not os.path.isfile(p):
-            continue
-        cur = load_map(p)
-        ratios = []
-        deltas = []
-        stage_regs = []
-        for k, be in base.items():
-            if be.get("role") != "gated":
-                continue
-            ce = cur.get(k)
-            if not ce:
-                continue
-            b_ns = float(be["ns_per_iter"])
-            c_ns = float(ce["ns_per_iter"])
-            if b_ns > 0 and c_ns > 0:
-                ratios.append(b_ns / c_ns)
-                d_ns = c_ns - b_ns
-                d_pct = (d_ns / b_ns) * 100.0
-                deltas.append(d_pct)
-                if d_pct > max_reg_pct and d_ns > min_delta_ns:
-                    stage_regs.append({"key": k, "base_ns": b_ns, "opt_ns": c_ns, "delta_pct": round(d_pct, 2)})
-        geomean = math.exp(sum(math.log(r) for r in ratios) / len(ratios)) if ratios else 1.0
-        deltas.sort()
-        med = deltas[len(deltas) // 2] if deltas else 0.0
-        summary["benchmarks"][b][stage] = {
-            "workloads": len(ratios),
-            "geomean_speedup": round(geomean, 4),
-            "median_delta_pct": round(med, 2),
-            "regressions": stage_regs,
-        }
-        print(f"{b:<10} {stage:<6} {len(ratios):>9} {geomean:>15.3f}x {med:>+13.2f}% {len(stage_regs):>12}")
-        for r in stage_regs:
-            regressions.append(f"{b}/{stage}::{r['key']} regressed {r['delta_pct']:+.2f}% ({r['base_ns']:.2f} -> {r['opt_ns']:.2f} ns)")
-
-if out_json:
-    parent = os.path.dirname(out_json)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    with open(out_json, "w", encoding="utf-8") as fh:
-        json.dump(summary, fh, indent=2, sort_keys=True)
-        fh.write("\n")
-    print(f"[pgo-bolt] Saved summary to {out_json}")
-
-if regressions:
-    sys.stderr.write("[pgo-bolt] FAILED: PGO/BOLT regression(s) exceeded threshold:\n")
-    for r in regressions:
-        sys.stderr.write(f"  - {r}\n")
-    sys.exit(1)
-print("[pgo-bolt] OK: PGO/BOLT build and comparison gate passed.")
-PY
+compare_pgo_results "$RES_DIR" "$BINS_CSV" "$MAX_REG_PCT" "$MIN_DELTA_NS" "$OUT_JSON"

@@ -184,3 +184,172 @@ pub fn lz77_match_len_bound(cp: usize, pos: usize, ml: usize, end: usize) -> boo
 {
     ml <= end - pos
 }
+
+/// Decodes an RFC 1951 §3.2.3 3-bit Deflate block header `(bfinal, btype)` from byte `b0`,
+/// rejecting the reserved `btype == 3`,
+/// matching `marbhttp-body/src/codec.rs::DecompressionGuard`.
+#[total]
+pub fn decode_deflate_block_header(b0: u8) -> Option<(bool, u8)>
+    ensures { (b0 / 2) % 4 ≡ 3 → result ≡ None }
+    ensures { (b0 / 2) % 4 < 3 → (bf bt : _) → result ≡ Some (bf, bt) → bt < 3 }
+{
+    let bfinal = (b0 & 1) != 0;
+    let btype = (b0 >> 1) & 3;
+    if btype == 3 {
+        None
+    } else {
+        Some((bfinal, btype))
+    }
+}
+
+/// Decodes an RFC 8878 §3.1.1.2 3-byte little-endian Zstd block header
+/// `(last_block, block_type, block_size)` from `buf`, rejecting truncated headers and
+/// reserved `block_type == 3`, matching `marbhttp-body/src/zstd.rs::ZstdDecoder`.
+#[total]
+pub fn decode_zstd_block_header_slice(buf: &[u8]) -> Option<(bool, u8, usize)>
+    ensures { length buf.now < 3 → result ≡ None }
+    ensures { (last ty sz : _) → result ≡ Some (last, ty, sz) → (ty < 3) × (sz < 2097152) }
+{
+    if buf.len() < 3 {
+        return None;
+    }
+    let raw: u32 = (buf[0] as u32) | ((buf[1] as u32) << 8) | ((buf[2] as u32) << 16);
+    let last_block = (raw & 1) != 0;
+    let block_type = ((raw >> 1) & 3) as u8;
+    if block_type == 3 {
+        return None;
+    }
+    let block_size = (raw >> 3) as usize;
+    Some((last_block, block_type, block_size))
+}
+
+/// Stateful RFC 8878 §3.1.1.2 Zstd block-stream scanner loop stepping through consecutive
+/// Zstd blocks in `buf`, validating each block header, `block_size <= min(window_size, 131072)`,
+/// and remaining payload bounds until a `last_block` is reached,
+/// matching `marbhttp-body/src/zstd.rs::ZstdDecoder`.
+#[total]
+pub fn scan_zstd_blocks_in_window(buf: &[u8], window_size: usize) -> Option<usize>
+    ensures { (cnt : ℕ) → result ≡ Some cnt → cnt ≤ length buf.now }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut blocks: usize = 0;
+    while pos < n {
+        let (last, btype, bsize) = match decode_zstd_block_header_slice(&buf[pos..n]) {
+            Some(triple) => triple,
+            None => return None,
+        };
+        if !zstd_block_size_valid(bsize, window_size) {
+            return None;
+        }
+        let wire_len: usize = if btype == 1 { 1 } else { bsize };
+        if 3 + wire_len > n - pos {
+            return None;
+        }
+        pos += 3 + wire_len;
+        blocks += 1;
+        if last {
+            return Some(blocks);
+        }
+    }
+    None
+}
+
+/// Stateful LZ77 back-reference replay validator loop checking every `(dist, len)` pair
+/// against `1 <= dist <= min(cur_out, window_size)` and `cur_out + len <= max_out`,
+/// returning `Some(final_out)` without overflow,
+/// matching `marbhttp-body/src/codec.rs::oneshot_lz77_scan`.
+#[total]
+pub fn validate_lz77_backref_sequence(
+    dists: &[usize],
+    lens: &[usize],
+    initial_out: usize,
+    window_size: usize,
+    max_out: usize,
+) -> Option<usize>
+    requires { length dists.now ≡ length lens.now }
+    requires { initial_out ≤ max_out }
+    ensures { (out : ℕ) → result ≡ Some out → (initial_out ≤ out) × (out ≤ max_out) }
+{
+    let n = dists.len();
+    let mut i: usize = 0;
+    let mut cur_out = initial_out;
+    while i < n {
+        if !brotli_backref_valid(dists[i], cur_out, window_size) {
+            return None;
+        }
+        let ml = lens[i];
+        if ml == 0 || ml > max_out - cur_out {
+            return None;
+        }
+        cur_out += ml;
+        i += 1;
+    }
+    Some(cur_out)
+}
+
+/// Stateful LZ77 match-extension loop comparing `buf[cp + k] == buf[pos + k]` up to
+/// `min(max_match, buf.len() - pos)`, guaranteeing `pos + result <= buf.len()`,
+/// matching `marbhttp-body/src/codec.rs::oneshot_lz77_scan`.
+#[total]
+pub fn lz77_match_extend_len(buf: &[u8], cp: usize, pos: usize, max_match: usize) -> usize
+    requires { cp < pos }
+    requires { pos ≤ length buf.now }
+    ensures { result ≤ max_match }
+    ensures { pos + result ≤ length buf.now }
+{
+    let rem = buf.len() - pos;
+    let cap = if max_match < rem { max_match } else { rem };
+    let mut k: usize = 0;
+    while k < cap && buf[cp + k] == buf[pos + k] {
+        k += 1;
+    }
+    k
+}
+
+/// Stateful RFC 7932 Brotli metablock output accumulation loop summing command output lengths
+/// up to `max_out` and clamping active window occupancy to `window_size`,
+/// matching `marbhttp-body/src/brotli.rs::BrotliDecoder`.
+#[total]
+pub fn brotli_metablock_window_advance(
+    cmd_lens: &[usize],
+    window_size: usize,
+    max_out: usize,
+) -> Option<usize>
+    ensures { (win_used : ℕ) → result ≡ Some win_used → (win_used ≤ window_size) × (win_used ≤ max_out) }
+{
+    let n = cmd_lens.len();
+    let mut i: usize = 0;
+    let mut total_out: usize = 0;
+    while i < n {
+        let add = cmd_lens[i];
+        if add > max_out - total_out {
+            return None;
+        }
+        total_out += add;
+        i += 1;
+    }
+    if total_out < window_size {
+        Some(total_out)
+    } else {
+        Some(window_size)
+    }
+}
+
+/// Validates RFC 1951 §3.2.4 Deflate stored block header (`len ^ nlen == 0xFFFF` and
+/// `len <= rem_in`), returning `Some(len)` on success,
+/// matching `marbhttp-body/src/codec.rs::DecompressionGuard`.
+#[total]
+pub fn deflate_stored_block_header_valid(len: u16, nlen: u16, rem_in: usize) -> Option<usize>
+    ensures { (sz : ℕ) → result ≡ Some sz → (sz ≡ len) × (sz ≤ rem_in) }
+{
+    if (len ^ nlen) != 65535 {
+        return None;
+    }
+    let sz = len as usize;
+    if sz > rem_in {
+        None
+    } else {
+        Some(sz)
+    }
+}

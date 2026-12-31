@@ -1,9 +1,14 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.h3_transport_quic_contracts.crate.given use decode_quic_varint_slice-given
+from Rattle.h3_transport_quic_contracts.crate.given use
+    decode_quic_varint_slice-given,
+    decode_quic_varint_stream_count-given,
+    quic_gro_drain_segments-given,
+    quic_gso_batch_queue_loop-given,
+    slice_coalesced_quic_packets_count-given
 from Rattle.h3_transport_quic_contracts.specs use decode_quic_varint_spec, decode_varint_bytes_go
-from RattleGenerated.Prelude use Some, drop, length, ◌-◌, ◌^◌, ◌*◌, ◌<◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use Some, drop, length, ◌+◌, ◌-◌, ◌^◌, ◌*◌, ◌<◌, ◌≡◌, ◌≤◌
 
 abbrev pub decode_quic_varint_slice {𝓁} : decode_quic_varint_slice-given {𝓁, _}
 decode_quic_varint_slice = record {
@@ -18,4 +23,41 @@ decode_quic_varint_slice = record {
     × (Some (decode_varint_bytes_go (now.need - now.i) (drop now.i now.buf.now) now.acc, now.need)
         ≡ decode_quic_varint_spec now.buf.now);
   loop-i-measure = λ now. now.need - now.i;
+}
+
+abbrev pub decode_quic_varint_stream_count {𝓁} : decode_quic_varint_stream_count-given {𝓁, _}
+decode_quic_varint_stream_count = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.count ≤ now.pos);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub slice_coalesced_quic_packets_count {𝓁} : slice_coalesced_quic_packets_count-given {𝓁, _}
+slice_coalesced_quic_packets_count = record {
+  loop-i = λ now.
+    (now.n ≡ length now.pkt_lens.now)
+    × (now.i ≤ now.n)
+    × (now.offset ≤ now.total_len);
+  loop-i-measure = λ now. length now.pkt_lens - now.i;
+}
+
+abbrev pub quic_gro_drain_segments {𝓁} : quic_gro_drain_segments-given {𝓁, _}
+quic_gro_drain_segments = record {
+  loop-rem = λ now.
+    (0 < now.segment_size)
+    × (now.drained + now.rem ≡ now.total_len);
+  loop-rem-measure = λ now. now.rem;
+}
+
+abbrev pub quic_gso_batch_queue_loop {𝓁} : quic_gso_batch_queue_loop-given {𝓁, _}
+quic_gso_batch_queue_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.pkt_lens.now)
+    × (now.i ≤ now.n)
+    × (now.queued ≤ now.i)
+    × (now.queued ≤ now.max_segments)
+    × (now.total_bytes ≤ now.amp_budget);
+  loop-i-measure = λ now. length now.pkt_lens - now.i;
 }

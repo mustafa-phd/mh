@@ -11,7 +11,7 @@
 --   - marbhttp-h2/src/hpack/table.rs::DynamicTable
 --   - marbhttp-h3/src/qpack.rs::QpackDecoder
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
 from mh_verify.Prelude use Bool, false, not, refl, true, ◌&&◌, ◌||◌, ◌≡◌
 
 abbrev pub MAX_VARINT : ℕ
@@ -124,3 +124,48 @@ pub qpack_blocked_stream_cap_preserved :
     → req_ic ≤ known_rc
     → (suc blocked ≤ max_blocked) × (req_ic - known_rc ≡ 0)
 qpack_blocked_stream_cap_preserved blocked max_blocked req_ic known_rc hb hr = (omega, omega)
+
+-- ---------------------------------------------------------------------------
+-- 5. Coalesced QUIC Framing, 3x Anti-Amplification, GRO Drain, & Stream-Cap Admission
+-- ---------------------------------------------------------------------------
+
+-- Theorem 6 (`marbhttp-h3/src/quic.rs::parse_quic_packet_header`):
+-- A coalesced QUIC long-header packet with header length `hdr_len >= 1` and payload `pkt_len`
+-- fitting within `rem_len` strictly advances the cursor (`rem_len - (hdr_len + pkt_len) < rem_len`).
+pub quic_coalesced_packet_progress :
+    (hdr_len pkt_len rem_len : ℕ)
+    → 1 ≤ hdr_len
+    → hdr_len + pkt_len ≤ rem_len
+    → (1 ≤ hdr_len + pkt_len) × (rem_len - (hdr_len + pkt_len) < rem_len)
+quic_coalesced_packet_progress hdr_len pkt_len rem_len h1 hfit = (omega, omega)
+
+-- Theorem 7 (`marbhttp-h3/src/quic.rs::parse_quic_packet_header`):
+-- RFC 9000 §8.1 3x anti-amplification budget: if `tx <= 3 * rx` and a GSO batch of size
+-- `batch <= 3 * rx - tx` is admitted, then total transmitted bytes `tx + batch <= 3 * rx`.
+pub quic_anti_amplification_gso_budget :
+    (rx tx batch : ℕ)
+    → tx ≤ 3 * rx
+    → batch ≤ 3 * rx - tx
+    → tx + batch ≤ 3 * rx
+quic_anti_amplification_gso_budget rx tx batch htx hb = omega
+
+-- Theorem 8 (`marbhttp-h3/src/quic.rs::parse_quic_packet_header`):
+-- Draining one GRO segment of size `seg >= 1` with `seg <= rem` conserves total bytes
+-- `drained + seg + (rem - seg) == drained + rem` and strictly decreases `rem`.
+pub quic_gro_drain_step_conserved :
+    (drained seg rem : ℕ)
+    → 1 ≤ seg
+    → seg ≤ rem
+    → (drained + seg + (rem - seg) ≡ drained + rem) × (rem - seg < rem)
+quic_gro_drain_step_conserved drained seg rem h1 hle = (omega, omega)
+
+-- Theorem 9 (`marbhttp-h3/src/transport.rs::drain_bidi_state`):
+-- Batch stream-cap admission: if `active <= max_streams` and `admitted <= max_streams - active`,
+-- then `active + admitted <= max_streams`.
+pub wt_stream_cap_batch_preserved :
+    (active admitted max_streams : ℕ)
+    → active ≤ max_streams
+    → admitted ≤ max_streams - active
+    → active + admitted ≤ max_streams
+wt_stream_cap_batch_preserved active admitted max_streams ha had = omega
+

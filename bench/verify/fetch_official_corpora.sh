@@ -2,6 +2,7 @@
 set -euo pipefail
 
 CORPORA_DIR="${MH_CORPORA_DIR:-}"
+CACHE_TESTS_SHA="${MH_CACHE_TESTS_SHA:-}"
 REFRESH=0
 STAGE_DIR=""
 FETCHED=0
@@ -26,11 +27,18 @@ Fetched corpora (pinned to verified commit SHAs / SHA-256 digests):
   6. nodejs/llhttp                 (HTTP/1.1 request & response parser fixtures)
   7. WPT eventsource/resources     (WHATWG Server-Sent Events test fixtures)
   8. kazu-yamamoto/h3spec          (RFC 9114 / RFC 9204 HTTP/3 conformance vectors)
+  9. WPT cookies/ & cors/          (WPT RFC 6265bis Cookie & Fetch CORS fixtures)
+ 10. http-tests/cache-tests        (RFC 9111 HTTP cache suite; optional via --cache-tests-sha or MH_CACHE_TESTS_SHA)
+
+Note: Built-in offline vectors for RFC 9111 Cache, WPT Cookie/CORS, RFC 9421
+HTTP Message Signatures, and RFC 9530 Digest always run inside rfc_conformance
+without requiring network access.
 
 Options:
-  --dir <path>   Destination cache directory (default: $MH_CORPORA_DIR or ${XDG_CACHE_HOME:-$HOME/.cache}/mh_corpora).
-  --refresh      Re-fetch corpora even if already cached.
-  -h, --help     Show this help message and exit.
+  --dir <path>             Destination cache directory (default: $MH_CORPORA_DIR or ${XDG_CACHE_HOME:-$HOME/.cache}/mh_corpora).
+  --cache-tests-sha <sha>  Optional pinned 40-hex commit SHA for http-tests/cache-tests (or set MH_CACHE_TESTS_SHA).
+  --refresh                Re-fetch corpora even if already cached.
+  -h, --help               Show this help message and exit.
 EOF
 }
 
@@ -190,9 +198,14 @@ fetch_git_repo() {
             return 1
         fi
         verify_git_checkout_sha "$dest" "$expected_sha" || return 1
-        if [[ -n "$sparse_path" && ! -d "$dest/$sparse_path" ]]; then
-            echo "[corpora] [ERROR] $name: cached sparse path '$dest/$sparse_path' is missing (pass --refresh to re-fetch)" >&2
-            return 1
+        if [[ -n "$sparse_path" ]]; then
+            local sp
+            for sp in $sparse_path; do
+                if [[ ! -d "$dest/$sp" ]]; then
+                    echo "[corpora] [ERROR] $name: cached sparse path '$dest/$sp' is missing (pass --refresh to re-fetch)" >&2
+                    return 1
+                fi
+            done
         fi
         printf '[corpora] [CACHED] %s @ %s -> %s\n' "$name" "${expected_sha:0:12}" "$dest"
         CACHED=$((CACHED + 1))
@@ -215,7 +228,7 @@ fetch_git_repo() {
         if git -C "$tmp_dest" init -q \
             && git -C "$tmp_dest" remote add origin "$url" \
             && git -C "$tmp_dest" config core.sparseCheckout true \
-            && printf '%s\n' "$sparse_path" > "$tmp_dest/.git/info/sparse-checkout" \
+            && printf '%s\n' $sparse_path > "$tmp_dest/.git/info/sparse-checkout" \
             && git -C "$tmp_dest" fetch --depth 1 --filter=blob:none -q origin "$expected_sha" 2>/dev/null \
             && git -C "$tmp_dest" checkout -q FETCH_HEAD 2>/dev/null; then
             fetch_ok=1
@@ -317,6 +330,16 @@ main() {
                 [[ -n "$CORPORA_DIR" ]] || { echo "error: --dir cannot be empty" >&2; exit 2; }
                 shift
                 ;;
+            --cache-tests-sha)
+                [[ $# -ge 2 && -n "$2" ]] || { echo "error: --cache-tests-sha requires a 40-hex commit SHA" >&2; exit 2; }
+                CACHE_TESTS_SHA="$2"
+                shift 2
+                ;;
+            --cache-tests-sha=*)
+                CACHE_TESTS_SHA="${1#--cache-tests-sha=}"
+                [[ -n "$CACHE_TESTS_SHA" ]] || { echo "error: --cache-tests-sha cannot be empty" >&2; exit 2; }
+                shift
+                ;;
             --refresh)
                 REFRESH=1
                 shift
@@ -365,6 +388,15 @@ main() {
     fetch_git_repo "h3spec" \
         "https://github.com/kazu-yamamoto/h3spec.git" \
         "45444f7cb9b4bbe7a9a7295144352ab16c3064ed"
+    fetch_git_repo "wpt-cookies-cors" \
+        "https://github.com/web-platform-tests/wpt.git" \
+        "078ddfbdf50e1444e3de9f3f47de93bee84e28c0" \
+        "cookies/ cors/"
+    if [[ -n "$CACHE_TESTS_SHA" ]]; then
+        fetch_git_repo "cache-tests" \
+            "https://github.com/http-tests/cache-tests.git" \
+            "$CACHE_TESTS_SHA"
+    fi
 
     printf '[corpora] Summary: dir=%s fetched=%d cached=%d failed=%d\n' "$CORPORA_DIR" "$FETCHED" "$CACHED" "$FAILED"
     printf '[corpora] Run with: cargo run --release -p bench --bin rfc_conformance -- --corpora-dir %s\n' "$CORPORA_DIR"

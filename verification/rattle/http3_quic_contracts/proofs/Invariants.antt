@@ -1,9 +1,16 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.http3_quic_contracts.crate.given use validate_goaway_sequence-given
+from Rattle.http3_quic_contracts.crate.given use
+    decode_capsule_header_slice-given,
+    h3_datagram_batch_admit-given,
+    masque_validate_ip_capsule_entries-given,
+    scan_capsule_stream_count-given,
+    validate_goaway_sequence-given,
+    wt_flow_control_drain_credits-given,
+    wt_stream_cap_batch_admit-given
 from Rattle.http3_quic_contracts.specs use is_monotone_noninc_from, is_monotone_noninc_spec
-from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
 from native.List use get_elem?
 
 abbrev pub validate_goaway_sequence {𝓁} : validate_goaway_sequence-given {𝓁, _}
@@ -16,4 +23,76 @@ validate_goaway_sequence = record {
     × ((j : ℕ) → j + 1 < now.i →
         (a b : ℕ) → get_elem? now.ids.now j ≡ Some a → get_elem? now.ids.now (j + 1) ≡ Some b → b ≤ a);
   loop-i-measure = λ now. length now.ids - now.i;
+}
+
+abbrev pub decode_capsule_header_slice {𝓁} : decode_capsule_header_slice-given {𝓁, _}
+decode_capsule_header_slice = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (1 ≤ now.len0)
+    × (now.len0 ≤ 8)
+    × (now.len0 < now.n)
+    × (1 ≤ now.i)
+    × (now.i ≤ now.len0)
+    × (now.ty < 64 * (256 ^ (now.i - 1)));
+  loop-i-measure = λ now. now.len0 - now.i;
+  loop-j = λ now.
+    (now.n ≡ length now.buf.now)
+    × (1 ≤ now.len0)
+    × (now.len0 ≤ 8)
+    × (1 ≤ now.len1)
+    × (now.len1 ≤ 8)
+    × (now.len0 + now.len1 ≤ now.n)
+    × (1 ≤ now.j)
+    × (now.j ≤ now.len1)
+    × (now.plen_u64 < 64 * (256 ^ (now.j - 1)));
+  loop-j-measure = λ now. now.len1 - now.j;
+}
+
+abbrev pub scan_capsule_stream_count {𝓁} : scan_capsule_stream_count-given {𝓁, _}
+scan_capsule_stream_count = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.count ≤ now.pos);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub wt_stream_cap_batch_admit {𝓁} : wt_stream_cap_batch_admit-given {𝓁, _}
+wt_stream_cap_batch_admit = record {
+  loop-i = λ now.
+    (now.n ≡ length now.requests.now)
+    × (now.i ≤ now.n)
+    × (now.active ≤ now.cur)
+    × (now.cur ≤ now.max_streams);
+  loop-i-measure = λ now. length now.requests - now.i;
+}
+
+abbrev pub wt_flow_control_drain_credits {𝓁} : wt_flow_control_drain_credits-given {𝓁, _}
+wt_flow_control_drain_credits = record {
+  loop-i = λ now.
+    (now.n ≡ length now.chunks.now)
+    × (now.i ≤ now.n)
+    × (now.used ≤ now.cur)
+    × (now.cur ≤ now.peer_max);
+  loop-i-measure = λ now. length now.chunks - now.i;
+}
+
+abbrev pub masque_validate_ip_capsule_entries {𝓁} : masque_validate_ip_capsule_entries-given {𝓁, _}
+masque_validate_ip_capsule_entries = record {
+  loop-i = λ now.
+    (now.n ≡ length now.prefix_lens.now)
+    × (now.n ≡ length now.is_ipv6_flags.now)
+    × (now.n ≤ now.max_entries)
+    × (now.i ≤ now.n);
+  loop-i-measure = λ now. length now.prefix_lens - now.i;
+}
+
+abbrev pub h3_datagram_batch_admit {𝓁} : h3_datagram_batch_admit-given {𝓁, _}
+h3_datagram_batch_admit = record {
+  loop-i = λ now.
+    (now.n ≡ length now.payload_lens.now)
+    × (now.i ≤ now.n)
+    × (now.ok_count ≤ now.i);
+  loop-i-measure = λ now. length now.payload_lens - now.i;
 }

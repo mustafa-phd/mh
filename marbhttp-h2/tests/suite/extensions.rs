@@ -78,3 +78,37 @@ fn extension_frame_enforces_continuation_interleaving_and_flood_limits() {
     srv2.feed_frame(&hdr_f(1, true, false, &blk[..2])).unwrap();
     assert_eq!(srv2.feed_frame(&ext), Err(H2Error::ContinuationRequired));
 }
+
+#[test]
+fn rfc9218_repeated_priority_headers_merge_symmetrically_outbound_and_inbound() {
+    use marbhttp_h2::StreamPriority;
+    let (mut c, mut s) = (cli(), srv());
+    // 1. Separate urgency and incremental headers, repeated across multiple streams (exercising HPACK decode cache hits).
+    let req1 = [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"prio.example"), (b":path", b"/a"), (b"priority", b"u=1"), (b"priority", b"i")];
+    for expected_sid in [1u32, 3, 5] {
+        let mut wire = Vec::new();
+        let sid = c.send_request(&req1, false, &mut wire).unwrap();
+        assert_eq!(sid, expected_sid);
+        assert_eq!(c.stream_priority(sid), StreamPriority::new(1, true));
+        s.feed_frame(&wire).unwrap();
+        assert_eq!(s.stream_priority(sid), StreamPriority::new(1, true));
+    }
+
+    // 2. Later urgency overrides earlier urgency while preserving incremental; invalid trailing header is ignored.
+    let req2 = [
+        (b":method".as_slice(), b"GET".as_slice()),
+        (b":scheme", b"https"),
+        (b":authority", b"prio.example"),
+        (b":path", b"/b"),
+        (b"priority", b"u=5, i"),
+        (b"priority", b"u=2"),
+        (b"priority", b"u=99"),
+        (b"cookie", b"a=1"),
+        (b"cookie", b"b=2"),
+    ];
+    let mut wire = Vec::new();
+    let sid = c.send_request(&req2, false, &mut wire).unwrap();
+    assert_eq!(c.stream_priority(sid), StreamPriority::new(2, true));
+    s.feed_frame(&wire).unwrap();
+    assert_eq!(s.stream_priority(sid), StreamPriority::new(2, true));
+}

@@ -402,4 +402,50 @@ mod alloc_brotli_tests {
             assert_eq!(got, expected, "multi-metablock prev1/prev2 in={in_chunk}, out={out_chunk}");
         }
     }
+
+    #[test]
+    fn brotli_3_and_4_symbol_simple_prefix_codes_and_oneshot_decoder_parity() {
+        // 3-symbol alphabet (triggers RFC 7932 3-symbol simple prefix code)
+        let mut p3 = Vec::with_capacity(1024);
+        for _ in 0..128 {
+            p3.extend_from_slice(b"aabacaba");
+        }
+        // 4-symbol balanced alphabet (triggers 4-symbol tree_select = 0)
+        let mut p4_bal = Vec::with_capacity(1024);
+        for _ in 0..128 {
+            p4_bal.extend_from_slice(b"abcdacbd");
+        }
+        // 4-symbol skewed alphabet (triggers 4-symbol tree_select = 1: lens [1,2,3,3])
+        let mut p4_skew = Vec::with_capacity(1024);
+        for _ in 0..64 {
+            p4_skew.extend_from_slice(b"aaaaaaaaaabbbbcde");
+        }
+        p4_skew.retain(|&b| b != b'e');
+
+        let mut enc = BrotliEncoder::with_level(CompressionLevel::Default);
+        let mut dec = BrotliDecoder::new();
+        for (label, payload) in [("3-sym", p3.as_slice()), ("4-sym-bal", p4_bal.as_slice()), ("4-sym-skew", p4_skew.as_slice())] {
+            enc.reset();
+            let mut wire = vec![0u8; payload.len() + 256];
+            let ep = enc.process(payload, &mut wire, true).unwrap();
+            assert!(ep.finished && ep.consumed == payload.len(), "{label}");
+            let wire = &wire[..ep.produced];
+            assert!(wire.len() < payload.len() / 2, "{label} should compress well");
+
+            // Oneshot decoder fast path
+            dec.reset();
+            let mut out = vec![0u8; payload.len() + 16];
+            let dp = dec.process(wire, &mut out, true).unwrap();
+            assert!(dp.finished && dp.consumed == wire.len(), "{label} oneshot");
+            assert_eq!(&out[..dp.produced], payload, "{label} oneshot parity");
+
+            // Small output buffer falls back cleanly from oneshot to streaming drive()
+            let got_small = codec_driver::run_codec_chunked(&mut BrotliDecoder::new(), wire, wire.len(), 32).unwrap();
+            assert_eq!(got_small.as_slice(), payload, "{label} small-out fallback");
+
+            // 1-byte streaming parity
+            let got_1b = codec_driver::run_codec_chunked(&mut BrotliDecoder::new(), wire, 1, 7).unwrap();
+            assert_eq!(got_1b.as_slice(), payload, "{label} 1-byte streaming");
+        }
+    }
 }

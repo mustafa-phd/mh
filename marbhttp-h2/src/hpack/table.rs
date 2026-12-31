@@ -156,6 +156,7 @@ pub struct HeaderBlockScratch {
     pub(super) never_indexed_mask: u64,
     pub(super) priority_off: u32,
     pub(super) priority_len: u16,
+    pub(super) priority_multi: bool,
     pub(super) fast_req_valid: bool,
     pub(super) slow_dirty: bool,
 }
@@ -173,7 +174,18 @@ impl HeaderBlockScratch {
     /// Creates an empty scratch buffer backed purely by inline storage.
     #[inline]
     pub const fn new() -> Self {
-        Self { block: FieldBlock::new(), block_stamp: 0, static_key: 0, fast_req: EMPTY_FAST_REQ, never_indexed_mask: 0, priority_off: u32::MAX, priority_len: 0, fast_req_valid: false, slow_dirty: false }
+        Self {
+            block: FieldBlock::new(),
+            block_stamp: 0,
+            static_key: 0,
+            fast_req: EMPTY_FAST_REQ,
+            never_indexed_mask: 0,
+            priority_off: u32::MAX,
+            priority_len: 0,
+            priority_multi: false,
+            fast_req_valid: false,
+            slow_dirty: false,
+        }
     }
 
     #[inline(always)]
@@ -182,7 +194,8 @@ impl HeaderBlockScratch {
     }
 
     #[inline(always)]
-    pub(super) fn set_priority_span(&mut self, sp: Span) {
+    pub(super) fn set_priority_span(&mut self, sp: Span, multi: bool) {
+        self.priority_multi = multi;
         if sp.off == u32::MAX || sp.len > u16::MAX as u32 {
             self.priority_off = u32::MAX;
             self.priority_len = 0;
@@ -197,6 +210,8 @@ impl HeaderBlockScratch {
         if self.priority_off == u32::MAX && sp.len <= u16::MAX as u32 {
             self.priority_off = sp.off;
             self.priority_len = sp.len as u16;
+        } else {
+            self.priority_multi = true;
         }
     }
 
@@ -208,7 +223,7 @@ impl HeaderBlockScratch {
     /// Clears decoded headers while preserving allocated capacity.
     #[inline(always)]
     pub fn clear(&mut self) {
-        (self.block_stamp, self.static_key, self.priority_off, self.priority_len, self.never_indexed_mask, self.slow_dirty) = (0, 0, u32::MAX, 0, 0, false);
+        (self.block_stamp, self.static_key, self.priority_off, self.priority_len, self.priority_multi, self.never_indexed_mask, self.slow_dirty) = (0, 0, u32::MAX, 0, false, 0, false);
         self.reset_fast_meta();
         self.block.clear();
     }
@@ -227,7 +242,7 @@ impl HeaderBlockScratch {
         let raw = key.to_le_bytes();
         for &b in &raw[..n] {
             let m = STATIC_META_U32[(b & 0x7F) as usize];
-            self.block.push_packed_pair_padded(STATIC_PACKED_BUF, (m & 0xFFF) as usize, ((m >> 18) & 0x3F) as usize, ((m >> 12) & 0x3F) as usize, ((m >> 24) as u8) & 0x0F);
+            self.block.push_packed_pair_padded(&STATIC_PACKED_BUF[..], (m & 0xFFF) as usize, ((m >> 18) & 0x3F) as usize, ((m >> 12) & 0x3F) as usize, ((m >> 24) as u8) & 0x0F);
         }
     }
 
@@ -376,7 +391,7 @@ impl HeaderBlockScratch {
             }
         }
         let mut new_block = FieldBlock::new();
-        let (mut new_ni_mask, mut new_prio, mut out_idx, mut emitted_cookie) = (0u64, SPAN_NONE, 0usize, false);
+        let (mut new_ni_mask, mut new_prio, mut new_prio_multi, mut out_idx, mut emitted_cookie) = (0u64, SPAN_NONE, false, 0usize, false);
         let old_buf = self.buffer();
         for (i, h) in self.headers().iter().enumerate() {
             let (name, val) = (h.name.as_slice(old_buf), h.value.as_slice(old_buf));
@@ -398,14 +413,18 @@ impl HeaderBlockScratch {
             if ni && out_idx < BLOCK_HDR_MAX {
                 new_ni_mask |= 1u64 << out_idx;
             }
-            if name == b"priority" && new_prio.off == u32::MAX {
-                new_prio = vs;
+            if name == b"priority" {
+                if new_prio.off == u32::MAX {
+                    new_prio = vs;
+                } else {
+                    new_prio_multi = true;
+                }
             }
             out_idx += 1;
         }
         self.block = new_block;
         (self.block_stamp, self.static_key, self.never_indexed_mask, self.slow_dirty) = (0, 0, new_ni_mask, true);
-        self.set_priority_span(new_prio);
+        self.set_priority_span(new_prio, new_prio_multi);
         self.reset_fast_meta();
         true
     }
@@ -427,6 +446,35 @@ impl HeaderBlockScratch {
         } else {
             Some(Span { off: self.priority_off, len: self.priority_len as u32 })
         }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn has_priority(&self) -> bool {
+        self.priority_off != u32::MAX || self.priority_multi
+    }
+
+    #[inline]
+    pub(crate) fn resolve_priority(&self) -> Option<crate::StreamPriority> {
+        if !self.has_priority() {
+            return None;
+        }
+        if !self.priority_multi {
+            return Some(crate::StreamPriority::parse_or_default(self.priority_span().as_slice(self.buffer())));
+        }
+        Some(self.resolve_priority_multi())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_priority_multi(&self) -> crate::StreamPriority {
+        let mut out = crate::outbound::OutboundPriority::EMPTY;
+        let buf = self.buffer();
+        for h in self.headers() {
+            if h.name.as_slice(buf) == b"priority" {
+                out.merge_field(h.value.as_slice(buf));
+            }
+        }
+        out.apply(crate::StreamPriority::DEFAULT)
     }
 
     #[inline(always)]
@@ -467,7 +515,7 @@ impl HeaderBlockScratch {
         }
         let parts = self.block.inline_parts_mut()?;
         (*parts.buf_len, *parts.hdr_len, *parts.prov_packed) = (0, 0, 0);
-        (self.block_stamp, self.priority_off, self.priority_len, self.never_indexed_mask, self.fast_req_valid) = (0, u32::MAX, 0, 0, false);
+        (self.block_stamp, self.priority_off, self.priority_len, self.priority_multi, self.never_indexed_mask, self.fast_req_valid) = (0, u32::MAX, 0, false, 0, false);
         Some(parts)
     }
 

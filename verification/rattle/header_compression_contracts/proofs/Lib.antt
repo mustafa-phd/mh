@@ -5,9 +5,24 @@ from Prim.Native.Nat use suc
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists, with_powers
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, has_some
 from Rattle.header_compression_contracts.crate.needs use
-    count_prefixed_int_continuations-returns-clause-exact-goal
-from Rattle.header_compression_contracts.specs use count_cont_go
-from RattleGenerated.Prelude use List, None, Some, bit_and, drop, length, ℕ, ◌+◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
+    count_prefixed_int_continuations-returns-clause-exact-goal,
+    hpack_lookup_bounds_batch-returns-clause-exact-goal,
+    hpack_lookup_bounds_batch-returns-clause-valid_all-goal,
+    huffman_pad_bits_all_ones_slice-returns-clause-all_ones-goal,
+    huffman_pad_bits_all_ones_slice-returns-clause-exact-goal,
+    qpack_blocked_streams_remaining-returns-clause-exact-goal,
+    qpack_compute_ric_from_refs-returns-clause-dominates-goal,
+    qpack_unblock_streams_count-returns-clause-exact-goal,
+    qpack_validate_abs_refs_window-returns-clause-exact-goal,
+    qpack_validate_abs_refs_window-returns-clause-valid_all-goal
+from Rattle.header_compression_contracts.specs use
+    all_hpack_idx_valid,
+    all_in_qpack_window,
+    all_ones_bits,
+    count_blocked_spec,
+    count_cont_go,
+    count_unblocked_spec
+from RattleGenerated.Prelude use List, None, Some, bit_and, drop, false, length, true, ℕ, ◌+◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
 from native.Bits use bit_laws, digit_laws
 from native.List use elements, get_elem?, lengths
 
@@ -37,13 +52,124 @@ pub count_cont_eof :
     → count_cont_go i shift (drop i xs) ≡ None
 count_cont_eof xs i shift hge = grind (lengths, hge)
 
+pub all_ones_step_ok :
+    (xs : List ℕ) (i : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some 1
+    → all_ones_bits (drop i xs) ≡ all_ones_bits (drop (suc i) xs)
+all_ones_step_ok xs i hlt hget = grind (drop_next xs i 1 hget)
+
+pub all_hpack_idx_step_ok :
+    (xs : List ℕ) (i idx dyn_len : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some idx
+    → 1 ≤ idx
+    → idx ≤ 61 + dyn_len
+    → all_hpack_idx_valid (drop i xs) dyn_len ≡ all_hpack_idx_valid (drop (suc i) xs) dyn_len
+all_hpack_idx_step_ok xs i idx dyn_len hlt hget hlo hhi =
+  grind (drop_next xs i idx hget, hlo, hhi)
+
+pub all_qpack_win_step_ok :
+    (xs : List ℕ) (i idx dropped ins : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some idx
+    → dropped ≤ idx
+    → idx < ins
+    → all_in_qpack_window (drop i xs) dropped ins ≡ all_in_qpack_window (drop (suc i) xs) dropped ins
+all_qpack_win_step_ok xs i idx dropped ins hlt hget hlo hhi =
+  grind (drop_next xs i idx hget, hlo, hhi)
+
+pub count_unblocked_step_yes :
+    (xs : List ℕ) (i ric krc : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some ric
+    → ric ≤ krc
+    → count_unblocked_spec (drop i xs) krc ≡ suc (count_unblocked_spec (drop (suc i) xs) krc)
+count_unblocked_step_yes xs i ric krc hlt hget hle =
+  grind (drop_next xs i ric hget, hle)
+
+pub count_unblocked_step_no :
+    (xs : List ℕ) (i ric krc : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some ric
+    → krc < ric
+    → count_unblocked_spec (drop i xs) krc ≡ count_unblocked_spec (drop (suc i) xs) krc
+count_unblocked_step_no xs i ric krc hlt hget hgt =
+  grind (drop_next xs i ric hget, hgt)
+
+pub count_blocked_step_yes :
+    (xs : List ℕ) (i ric krc : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some ric
+    → krc < ric
+    → count_blocked_spec (drop i xs) krc ≡ suc (count_blocked_spec (drop (suc i) xs) krc)
+count_blocked_step_yes xs i ric krc hlt hget hgt =
+  grind (drop_next xs i ric hget, hgt)
+
+pub count_blocked_step_no :
+    (xs : List ℕ) (i ric krc : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some ric
+    → ric ≤ krc
+    → count_blocked_spec (drop i xs) krc ≡ count_blocked_spec (drop (suc i) xs) krc
+count_blocked_step_no xs i ric krc hlt hget hle =
+  grind (drop_next xs i ric hget, hle)
+
 pub ruleset default_tactic = (
     auto, with_elements, with_lists, with_powers, bit_laws, digit_laws,
     elements, lengths, at_bound, drop_next, has_some,
-    count_cont_step_done, count_cont_step_next, count_cont_eof
+    count_cont_step_done, count_cont_step_next, count_cont_eof,
+    all_ones_step_ok, all_hpack_idx_step_ok, all_qpack_win_step_ok,
+    count_unblocked_step_yes, count_unblocked_step_no,
+    count_blocked_step_yes, count_blocked_step_no
 )
 
 pub count_prefixed_int_continuations-returns-clause-exact {𝓁} :
     count_prefixed_int_continuations-returns-clause-exact-goal {𝓁}
 count_prefixed_int_continuations-returns-clause-exact known =
+  grind (default_tactic, known.loop-i.invariant)
+
+pub huffman_pad_bits_all_ones_slice-returns-clause-exact {𝓁} :
+    huffman_pad_bits_all_ones_slice-returns-clause-exact-goal {𝓁}
+huffman_pad_bits_all_ones_slice-returns-clause-exact known =
+  grind (default_tactic, known.loop-i.invariant)
+
+pub huffman_pad_bits_all_ones_slice-returns-clause-all_ones {𝓁} :
+    huffman_pad_bits_all_ones_slice-returns-clause-all_ones-goal {𝓁}
+huffman_pad_bits_all_ones_slice-returns-clause-all_ones known _ j hlt =
+  grind (elements, lengths, known.loop-i.invariant.4 j hlt)
+
+pub hpack_lookup_bounds_batch-returns-clause-exact {𝓁} :
+    hpack_lookup_bounds_batch-returns-clause-exact-goal {𝓁}
+hpack_lookup_bounds_batch-returns-clause-exact known =
+  grind (default_tactic, known.loop-i.invariant)
+
+pub hpack_lookup_bounds_batch-returns-clause-valid_all {𝓁} :
+    hpack_lookup_bounds_batch-returns-clause-valid_all-goal {𝓁}
+hpack_lookup_bounds_batch-returns-clause-valid_all known _ j hlt idx hget =
+  grind (elements, lengths, known.loop-i.invariant.4 j hlt idx hget)
+
+pub qpack_compute_ric_from_refs-returns-clause-dominates {𝓁} :
+    qpack_compute_ric_from_refs-returns-clause-dominates-goal {𝓁}
+qpack_compute_ric_from_refs-returns-clause-dominates known j hlt v hget =
+  grind (elements, lengths, known.loop-i.invariant.2 j hlt v hget)
+
+pub qpack_validate_abs_refs_window-returns-clause-exact {𝓁} :
+    qpack_validate_abs_refs_window-returns-clause-exact-goal {𝓁}
+qpack_validate_abs_refs_window-returns-clause-exact known =
+  grind (default_tactic, known.loop-i.invariant)
+
+pub qpack_validate_abs_refs_window-returns-clause-valid_all {𝓁} :
+    qpack_validate_abs_refs_window-returns-clause-valid_all-goal {𝓁}
+qpack_validate_abs_refs_window-returns-clause-valid_all known _ j hlt idx hget =
+  grind (elements, lengths, known.loop-i.invariant.3 j hlt idx hget)
+
+pub qpack_unblock_streams_count-returns-clause-exact {𝓁} :
+    qpack_unblock_streams_count-returns-clause-exact-goal {𝓁}
+qpack_unblock_streams_count-returns-clause-exact known =
+  grind (default_tactic, known.loop-i.invariant)
+
+pub qpack_blocked_streams_remaining-returns-clause-exact {𝓁} :
+    qpack_blocked_streams_remaining-returns-clause-exact-goal {𝓁}
+qpack_blocked_streams_remaining-returns-clause-exact known =
   grind (default_tactic, known.loop-i.invariant)

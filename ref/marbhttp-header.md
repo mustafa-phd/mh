@@ -20,12 +20,12 @@ marbhttp-header/
 ├── docs/security-audit.md
 ├── examples/parse_request.rs
 ├── src/
-│   ├── lib.rs   (2,055 lines) # Crate root, Request/Response compat API, ParserConfig, Method, StatusCode,
+│   ├── lib.rs   (2,054 lines) # Crate root, Request/Response compat API, ParserConfig, Method, StatusCode,
 │   │                          # Allow, parse_chunk_size, inline mods: range, cond, content_disposition, uri
-│   ├── span.rs  (2,039 lines) # Offset-based zero-copy parser, RequestN/ResponseN, ParseCursor, SpanConfig,
+│   ├── span.rs  (2,132 lines) # Offset-based zero-copy parser, RequestN/ResponseN, ParseCursor, SpanConfig,
 │   │                          # fused secure parsing, diagnostic module, define_msg_pipeline! macro
-│   ├── simd.rs  (5,532 lines) # AVX-512 / AVX2+BMI / SSE4.2 / SSE2 / NEON / SWAR kernels & runtime dispatch
-│   ├── lazy.rs    (217 lines) # On-demand LazyHead parser, get_header/get_header_checked, HeaderIndex builders
+│   ├── simd.rs  (5,662 lines) # AVX-512 / AVX2+BMI (single-mask CTL core) / SSE4.2 / SSE2 / NEON / SWAR kernels
+│   ├── lazy.rs    (216 lines) # On-demand LazyHead parser, get_header/get_header_checked, HeaderIndex builders
 │   ├── cache.rs (2,014 lines) # RFC 9111 HTTP cache policy evaluator (CachePolicyMeta + alloc CachePolicy)
 │   └── media.rs (2,086 lines) # ContentCoding, AcceptEncoding, MediaType, Accept/AcceptLanguage negotiation
 ├── fuzz/
@@ -108,7 +108,7 @@ raw &[u8] ──► lib.rs (Request/Response) ──► simd.rs (parse_compat_in
 
 ---
 
-### 3. `src/simd.rs` (5,532 lines) — Multi-Tier SIMD & SWAR Backend
+### 3. `src/simd.rs` (5,662 lines) — Multi-Tier SIMD & SWAR Backend
 
 #### Constants & Lookup Tables
 | Symbol | Location | Purpose |
@@ -129,12 +129,12 @@ Compile-time `target_feature` gates eliminate runtime branches when built with `
 5. **AArch64 NEON**: 16-byte `vqtbl1q_u8` / `vceqq_u8` kernels.
 6. **Portable SWAR / scalar**: 8-byte `u64` bit-hacks (`path_stop_mask`, `find_etag_stop`, `marbhttp_header_secure::_swar`).
 
-#### `unsafe` Safety Invariants (210 `unsafe` sites in `simd.rs`, 4 in `lib.rs`, 7 in `span.rs`)
-Every `unsafe` block is guarded by `#![deny(unsafe_op_in_unsafe_fn)]` and adheres to four invariants:
-1. **Target-feature soundness**: Functions with `#[target_feature(enable = "...")]` are only called after compile-time `#[cfg(target_feature = "...")]` or runtime `feature_bits()` verification (`def_avx2_fn!`, `def_sse42_fn!`).
-2. **In-bounds vector loads**: Every `_mm_loadu_si128` / `_mm256_loadu_si256` / `_mm512_loadu_si512` is preceded by explicit remaining-length checks (`off + 16/32/64 <= len`), with scalar/SWAR tail loops handling the final bytes. No out-of-bounds page-crossing loads.
-3. **In-place `Header` expansion (`parse_compat_in_place`, `simd.rs:188–220`)**: Compile-time `const { assert!(size_of::<crate::Header>() >= size_of::<span::Header>() && align_of::<crate::Header>() >= align_of::<span::Header>()) }`; expands `span::Header` (`16` bytes) into `crate::Header<'b>` (`32` bytes on 64-bit) **backwards** from `count - 1` down to `0` so writes never overwrite unread spans.
-4. **Validated UTF-8/ASCII**: `ascii_str_unchecked` / `span_str_unchecked` are only invoked after SIMD/SWAR proved every byte in the span is ASCII (`<= 0x7e`).
+#### `unsafe` Safety Invariants (225 `unsafe` occurrences in `simd.rs`, 9 in `span.rs`, 5 in `lib.rs`)
+Every `unsafe` block is guarded by `#![deny(unsafe_op_in_unsafe_fn)]`, verified under Miri with `-Zmiri-strict-provenance` (PR `#784`), and adheres to four invariants:
+1. **Target-feature soundness**: Functions with `#[target_feature(enable = "...")]` are only called after compile-time `#[cfg(target_feature = "...")]` or runtime `feature_bits()` verification (`def_avx2_fn!`, `def_sse42_fn!`, `simd_cfg_dispatch!`).
+2. **In-bounds vector loads & strict provenance**: Every `_mm_loadu_si128` / `_mm256_loadu_si256` / `_mm512_loadu_si512` is preceded by explicit remaining-length checks (`off + 16/32/64 <= len`), with scalar/SWAR tail loops handling the final bytes and `.addr()` used where pointer addresses are inspected. No out-of-bounds page-crossing loads (PR `#772`, `#784`).
+3. **Single-mask CTL core & deduplicated scanners (PR `#784`)**: Secure AVX2 request/response header scanning routes through a unified single-mask CTL/delimiter core (`simd.rs`), eliminating duplicated scanner loops across normal vs secure tiers while preserving identical rejection semantics.
+4. **In-place `Header` expansion (`parse_compat_in_place`) & Validated UTF-8/ASCII**: Compile-time `const { assert!(size_of::<crate::Header>() >= size_of::<span::Header>() && align_of::<crate::Header>() >= align_of::<span::Header>()) }` expands `span::Header` (`16` bytes) into `crate::Header<'b>` (`32` bytes on 64-bit) **backwards** from `count - 1` down to `0`; `ascii_str_unchecked` / `span_str_unchecked` are only invoked after SIMD/SWAR proved every byte in the span is ASCII (`<= 0x7e`).
 
 ---
 
@@ -170,5 +170,5 @@ Every `unsafe` block is guarded by `#![deny(unsafe_op_in_unsafe_fn)]` and adhere
 ---
 
 ### Audit & Maintenance Notes
-- `simd.rs` (5,532 lines) concentrates all 6 ISA tiers (AVX-512, AVX2+BMI, SSE4.2, SSE2, NEON, SWAR) in a single file; macro-generated tier kernels keep behavior aligned across tiers, verified by `tests/simd_parity.rs` and `tests/simd_cliffs_regression.rs` across all 5 x86-64 target feature combinations in `.githooks/pre-push`.
+- `simd.rs` (5,662 lines) concentrates all 6 ISA tiers (AVX-512, AVX2+BMI, SSE4.2, SSE2, NEON, SWAR) in a single file; macro-generated tier kernels and the PR `#784` unified single-mask CTL core keep behavior aligned across tiers, verified by `tests/simd_parity.rs` and `tests/simd_cliffs_regression.rs` across all 5 x86-64 target feature combinations in `.githooks/pre-push`.
 - `marbhttp-header/fuzz/fuzz_targets/fuzz_all.rs` is maintained as a standalone Cargo package (locked `Cargo.lock`) and checked by `.githooks/pre-commit` and `.githooks/pre-push`.
