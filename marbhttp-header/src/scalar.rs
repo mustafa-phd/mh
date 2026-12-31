@@ -62,11 +62,6 @@ pub(crate) const fn unpack_fused(v: u64) -> (usize, usize, bool, HeadMeta) {
     ((v & FUSED_END_MASK) as usize, ((v >> FUSED_US_SHIFT) & FUSED_US_MASK) as usize, ((v >> 40) & 1) != 0, HeadMeta::new(((v >> 42) & 0xf) as u8, ((v >> FUSED_CRLF_SHIFT) & 1) != 0, 0))
 }
 
-#[cfg(target_arch = "x86_64")]
-pub(crate) const SHORT_OK_BIT: u64 = 1u64 << 63;
-#[cfg(target_arch = "x86_64")]
-pub(crate) const SHORT_PARTIAL_BIT: u64 = 1u64 << 62;
-
 #[inline(always)]
 pub(crate) fn unpack_parse_res(v: u64) -> Result<usize, Error> {
     if (v & FUSED_ERR_BIT) == 0 {
@@ -454,8 +449,8 @@ pub(crate) fn build_header_index_swar(buf: &[u8], mut pos: usize, he: usize, mut
 }
 #[cold]
 #[inline(never)]
-pub(crate) fn parse_header_block_swar(sl: &[u8], hs: usize, out: &mut [Header], idx: &mut marbhttp_header_secure::HeaderIndex) -> Result<usize, Error> {
-    let mut slot = 0usize;
+pub(crate) fn parse_header_block_swar(sl: &[u8], hs: usize, start_slot: usize, out: &mut [Header], idx: &mut marbhttp_header_secure::HeaderIndex) -> Result<usize, Error> {
+    let mut slot = start_slot;
     for_each_checked_header_swar(sl, hs, |name, value| {
         ensure!(slot < out.len(), Error::TooManyHeaders);
         out[slot] = Header { name, value };
@@ -599,11 +594,6 @@ pub(crate) fn port_valid_fast(p: &[u8]) -> bool {
         v = v * 10 + d as u32;
     }
     v <= 65_535
-}
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-pub(crate) fn host_short_check(b: &[u8], off: usize, len: usize, bh: u32, dm: u32) -> bool {
-    bh == 0 && ((dm & 1) | (dm & (dm >> 1)) | (dm >> (len - 1))) == 0 && b.get(off + if dm == 0 { 0 } else { 32 - dm.leading_zeros() as usize }).is_some_and(|&c| !c.is_ascii_digit())
 }
 #[cold]
 #[inline(never)]
@@ -784,19 +774,6 @@ pub(crate) fn parse_abs_port_inline(ps: &[u8], i: usize) -> Option<(Option<u16>,
         return None;
     }
     Some((Some(p as u16), k))
-}
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-pub(crate) fn check_host_dots_u32(mut d: u32, off: usize, mut last_ls: usize) -> Option<usize> {
-    while d != 0 {
-        let dp = off + d.trailing_zeros() as usize;
-        if dp - last_ls > 63 {
-            return None;
-        }
-        last_ls = dp + 1;
-        d &= d.wrapping_sub(1);
-    }
-    Some(last_ls)
 }
 #[inline(never)]
 pub(crate) fn scan_abs_http_short(ps: &[u8], base_off: u32) -> Option<marbhttp_header_secure::uri::ParsedTarget> {
