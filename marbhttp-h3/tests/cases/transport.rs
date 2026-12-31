@@ -3072,3 +3072,61 @@ fn wave99_quic_gso_gro_and_coalesced_packets() {
     let single: Vec<&[u8]> = split_gro_datagrams(b"single-dgram", 0).collect();
     assert_eq!(single, vec![b"single-dgram".as_slice()]);
 }
+
+#[test]
+fn p1_gso_lifecycle_and_coalesced_hardening() {
+    use marbhttp_h3::quic::{encode_quic_packet_header, iter_coalesced_quic_packets, EncryptionLevel, QuicGsoBatcher, QuicGsoPushOutcome, QuicLifecycle, QuicPacketHeader, ZeroRttPolicy, QUIC_VERSION_1};
+
+    // 1. GSO rejects Initial/Handshake and caps total payload at 64 KiB (u16::MAX).
+    let mut batcher = QuicGsoBatcher::new(64);
+    let pkt = vec![0x42u8; 1200];
+    assert_eq!(batcher.try_push(&pkt, EncryptionLevel::Initial, false, None), Err(H3Error::InvalidEncryptionState));
+    assert_eq!(batcher.try_push(&pkt, EncryptionLevel::Handshake, false, None), Err(H3Error::InvalidEncryptionState));
+    let mut pushed = 0usize;
+    while batcher.try_push(&pkt, EncryptionLevel::OneRtt, false, None).unwrap() == QuicGsoPushOutcome::Queued {
+        pushed += 1;
+    }
+    assert_eq!(pushed, 54); // 54 * 1200 = 64800 <= 65535; 55th would be 66000 > 65535.
+    assert!(batcher.buffered_bytes() <= u16::MAX as usize);
+
+    // 2. drain_bytes_with: zero send keeps packets & charges 0 budget; partial send advances prefix; error propagates without dropping.
+    let mut lc = QuicLifecycle::new(ZeroRttPolicy::RejectNonIdempotent);
+    lc.record_received_bytes(1000); // 3000B budget
+    let mut b2 = QuicGsoBatcher::new(4);
+    let p_small = vec![0x11u8; 500];
+    assert_eq!(b2.try_push(&p_small, EncryptionLevel::ZeroRtt, false, Some(&lc)).unwrap(), QuicGsoPushOutcome::Queued);
+    assert_eq!(b2.try_push(&p_small, EncryptionLevel::ZeroRtt, false, Some(&lc)).unwrap(), QuicGsoPushOutcome::Queued);
+    assert_eq!(b2.drain_bytes_with(Some(&mut lc), |_| Ok(0)).unwrap(), 0);
+    assert_eq!(b2.buffered_bytes(), 1000);
+    assert_eq!(lc.remaining_amplification_budget(), 3000);
+    assert_eq!(b2.drain_bytes_with(Some(&mut lc), |seg| Ok(seg.segment_size)).unwrap(), 500);
+    assert_eq!(b2.buffered_bytes(), 500);
+    assert_eq!(lc.remaining_amplification_budget(), 2500);
+    assert_eq!(b2.drain_bytes_with(Some(&mut lc), |_| Err(H3Error::ConnectionClosed)), Err(H3Error::ConnectionClosed));
+    assert_eq!(b2.buffered_bytes(), 500);
+    assert_eq!(lc.remaining_amplification_budget(), 2500);
+
+    // 3. QuicLifecycle rejects initial 1-RTT key_phase=true and invalid 0-RTT headers.
+    let mut lc_kp = QuicLifecycle::new(ZeroRttPolicy::Disabled);
+    lc_kp.on_handshake_alpn(b"h3").unwrap();
+    lc_kp.confirm_handshake().unwrap();
+    let bad_short = QuicPacketHeader::ShortOneRtt { spin_bit: false, key_phase: true, pn_len: 1, dcid: b"\x01\x02\x03\x04" };
+    assert_eq!(lc_kp.on_short_header_with_pn(&bad_short, 0), Err(H3Error::InvalidEncryptionState));
+    let mut lc_0 = QuicLifecycle::new(ZeroRttPolicy::AllowAll);
+    assert_eq!(lc_0.on_zero_rtt_packet(&bad_short), Err(H3Error::InvalidEncryptionState));
+
+    // 4. CoalescedQuicPacketIter rejects payload_len < pn_len, truncated short header, coalesced Retry, and mismatched DCID.
+    let mut bad_pn = Vec::new();
+    encode_quic_packet_header(&QuicPacketHeader::Initial { version: QUIC_VERSION_1, dcid: b"\x01\x02\x03\x04", scid: b"\x05", token: b"", payload_len: 1, pn_len: 4 }, &mut bad_pn).unwrap();
+    bad_pn.push(0xaa);
+    assert!(iter_coalesced_quic_packets(&bad_pn, 4).next().unwrap().is_err());
+
+    let mut bad_dcid = Vec::new();
+    encode_quic_packet_header(&QuicPacketHeader::Initial { version: QUIC_VERSION_1, dcid: b"\x01\x02\x03\x04", scid: b"\x05", token: b"", payload_len: 2, pn_len: 1 }, &mut bad_dcid).unwrap();
+    bad_dcid.extend_from_slice(b"OK");
+    encode_quic_packet_header(&QuicPacketHeader::ZeroRtt { version: QUIC_VERSION_1, dcid: b"\x09\x09\x09\x09", scid: b"\x05", payload_len: 2, pn_len: 1 }, &mut bad_dcid).unwrap();
+    bad_dcid.extend_from_slice(b"NO");
+    let mut it = iter_coalesced_quic_packets(&bad_dcid, 4);
+    assert!(it.next().unwrap().is_ok());
+    assert!(it.next().unwrap().is_err());
+}

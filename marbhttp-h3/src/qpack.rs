@@ -324,6 +324,7 @@ struct DecodePrefixCache {
     is_dyn: bool,
     has_cap: bool,
     req_fin_valid: bool,
+    ric_ok: bool,
     hdr_len: u8,
     pfx_len: u8,
     pfx_b0: u8,
@@ -367,8 +368,25 @@ impl DecodePrefixCache {
         let mut rfin = req;
         let fin_ready = (acc.state & 0x4f) == 0x4f && ((acc.state & (1 << 4)) == 0 || (acc.state & (1 << 5)) != 0) && ((acc.state >> 8) as u8) != 0xff;
         let req_fin_valid = fin_ready && acc.finish(&mut rfin, &[], hdr_len);
-        (self.valid, self.is_dyn, self.has_cap, self.req_fin_valid, self.hdr_len, self.wire_len, self.buf_len, self.prov, self.dyn_sig, self.dyn_base, self.dyn_ric, self.min_idx, self.acc, self.req, self.req_fin) =
-            (true, is_dyn, has_cap, req_fin_valid, hdr_len as u8, pwl as u16, buf_len as u16, prov, dyn_sig, dyn_base, dyn_ric, min_idx, acc, req, rfin);
+        let ric_ok = !is_dyn || (if min_idx == u64::MAX { 0 } else { dyn_base - min_idx } == dyn_ric);
+        (
+            self.valid,
+            self.is_dyn,
+            self.has_cap,
+            self.req_fin_valid,
+            self.ric_ok,
+            self.hdr_len,
+            self.wire_len,
+            self.buf_len,
+            self.prov,
+            self.dyn_sig,
+            self.dyn_base,
+            self.dyn_ric,
+            self.min_idx,
+            self.acc,
+            self.req,
+            self.req_fin,
+        ) = (true, is_dyn, has_cap, req_fin_valid, ric_ok, hdr_len as u8, pwl as u16, buf_len as u16, prov, dyn_sig, dyn_base, dyn_ric, min_idx, acc, req, rfin);
         self.wire[..pwl].copy_from_slice(&body[..pwl]);
         if let Some(fw) = full_wire
             && fw.len() == body.len() + 2
@@ -439,11 +457,12 @@ impl FastCacheMeta {
         };
         let (mut acc0, mut acc1) = Self::xor64(la, lb);
         if n <= 192 {
-            let (Some(fa), Some(fb), Some(ma), Some(mb)) = (a.first_chunk::<64>(), b.first_chunk::<64>(), a[64..].first_chunk::<64>(), b[64..].first_chunk::<64>()) else {
+            let (Some(fa), Some(fb)) = (a.first_chunk::<128>(), b.first_chunk::<128>()) else {
                 return false;
             };
-            let ((f0, f1), (m0, m1)) = (Self::xor64(fa, fb), Self::xor64(ma, mb));
-            return Self::or32(Self::or32(Self::or32(f0, m0), acc0), Self::or32(Self::or32(f1, m1), acc1)) == [0u8; 32];
+            let ((a64, _), (b64, _)) = (fa.as_chunks::<64>(), fb.as_chunks::<64>());
+            let ((f0, f1), (m0, m1)) = (Self::xor64(&a64[0], &b64[0]), Self::xor64(&a64[1], &b64[1]));
+            return Self::or32(Self::or32(Self::or32(f0, f1), Self::or32(m0, m1)), Self::or32(acc0, acc1)) == [0u8; 32];
         }
         for (x, y) in a.as_chunks::<64>().0.iter().zip(b.as_chunks::<64>().0) {
             let (x0, x1) = Self::xor64(x, y);
@@ -503,6 +522,7 @@ impl FastCacheMeta {
                 is_dyn: false,
                 has_cap: false,
                 req_fin_valid: false,
+                ric_ok: false,
                 hdr_len: 0,
                 pfx_len: 0,
                 pfx_b0: 0,
@@ -760,7 +780,7 @@ impl QpackScratch {
         let fast = if self.fast_req_valid { self.fast.as_deref()? } else { return None };
         let r = fast.req;
         let hdr_len = self.fast_hdr_len as usize;
-        if hdr_len > cfg.max_headers || (r.max_name_len as usize) > cfg.max_name || (r.max_val_bound as usize) > cfg.max_value || (r.path.len as usize) > cfg.max_target || r.cl_val > cfg.max_content_length {
+        if (hdr_len > cfg.max_headers) | ((r.max_name_len as usize) > cfg.max_name) | ((r.max_val_bound as usize) > cfg.max_value) | ((r.path.len as usize) > cfg.max_target) | (r.cl_val > cfg.max_content_length) {
             return None;
         }
         Some((Self::fast_req_to_head(r, r.has_cl.then_some(r.cl_val), hdr_len), r.is_head))
@@ -782,6 +802,10 @@ impl QpackScratch {
     pub(crate) fn cached_conn_request_head(&self, cl: Option<u64>) -> marbhttp_header_secure::binary_http::BinaryRequestHead {
         let r = self.fast.as_deref().map_or(FAST_REQ_EMPTY, |f| f.req);
         Self::fast_req_to_head(r, cl, self.fast_hdr_len as usize)
+    }
+    #[inline]
+    fn has_any_never_indexed(&self) -> bool {
+        self.inline_ni_mask != 0 || self.block.as_deref().is_some_and(|b| (0..b.len()).any(|i| b.is_never_indexed(i)))
     }
     #[inline(always)]
     pub(crate) fn mark_conn_request_ok(&mut self) {
@@ -938,41 +962,20 @@ pub struct QpackDynamicTable {
     sig: u128,
 }
 
+macro_rules! qpack_getters {
+    ($($doc:literal $name:ident -> $ret:ty = |$s:ident| $body:expr;)*) => {$(
+        #[doc = $doc] #[inline] pub const fn $name(&self) -> $ret { let $s = self; $body }
+    )*};
+}
 impl QpackDynamicTable {
-    #[doc = "Returns the current byte size of entries in the dynamic table."]
-    #[inline]
-    pub const fn size(&self) -> usize {
-        self.arena.size()
-    }
-    #[doc = "Returns the active table capacity in bytes."]
-    #[inline]
-    pub const fn capacity(&self) -> usize {
-        self.arena.capacity()
-    }
-    #[doc = "Returns the configured maximum table capacity (`SETTINGS_QPACK_MAX_TABLE_CAPACITY`)."]
-    #[inline]
-    pub const fn max_capacity(&self) -> usize {
-        self.max_capacity
-    }
-    #[doc = "Returns the total number of entries ever inserted (`Insert Count`)."]
-    #[inline]
-    pub const fn insert_count(&self) -> u64 {
-        self.arena.insert_count()
-    }
-    #[doc = "Returns the total number of evicted entries (`Dropped Count`)."]
-    #[inline]
-    pub const fn dropped_count(&self) -> u64 {
-        self.arena.dropped_count()
-    }
-    #[doc = "Returns the number of currently resident entries."]
-    #[inline]
-    pub const fn len(&self) -> usize {
-        self.arena.len()
-    }
-    #[doc = "Returns `true` if the dynamic table has no entries."]
-    #[inline]
-    pub const fn is_empty(&self) -> bool {
-        self.arena.is_empty()
+    qpack_getters! {
+        "Returns the current byte size of entries in the dynamic table." size -> usize = |s| s.arena.size();
+        "Returns the active table capacity in bytes." capacity -> usize = |s| s.arena.capacity();
+        "Returns the configured maximum table capacity (`SETTINGS_QPACK_MAX_TABLE_CAPACITY`)." max_capacity -> usize = |s| s.max_capacity;
+        "Returns the total number of entries ever inserted (`Insert Count`)." insert_count -> u64 = |s| s.arena.insert_count();
+        "Returns the total number of evicted entries (`Dropped Count`)." dropped_count -> u64 = |s| s.arena.dropped_count();
+        "Returns the number of currently resident entries." len -> usize = |s| s.arena.len();
+        "Returns `true` if the dynamic table has no entries." is_empty -> bool = |s| s.arena.is_empty();
     }
     #[doc = "Retrieves an entry by absolute index (`dropped_count <= abs_idx < insert_count`)."]
     #[inline]
@@ -1151,6 +1154,8 @@ impl QpackDynamicTable {
     }
     #[inline]
     fn insert_with_meta<const INDEXED: bool>(&mut self, name: &[u8], value: &[u8], meta: u32, pair_hash: u64, name_hash: u64) -> Result<u64, H3Error> {
+        let esz = name.len().saturating_add(value.len()).saturating_add(QPACK_ENTRY_OVERHEAD);
+        bail_if!(self.total_refs > 0 && self.would_evict(esz, u64::MAX), H3Error::QpackEncoderStreamError);
         let abs = self.arena.insert(name, value, meta, false).ok_or(H3Error::QpackEncoderStreamError)?;
         self.index_hashed::<INDEXED>(abs, pair_hash, name_hash);
         Ok(abs)
@@ -1209,16 +1214,15 @@ impl QpackDynamicTable {
         self.insert_with_meta::<true>(name, value, 0, pair_hash, name_hash)
     }
     fn insert_from_self_inner<const INDEXED: bool>(&mut self, rel_idx: u64, override_val: Option<&[u8]>) -> Result<u64, H3Error> {
-        let src_entry = self.insert_count().checked_sub(rel_idx.checked_add(1).ok_or(H3Error::QpackEncoderStreamError)?).and_then(|a| self.arena.get_absolute_meta(a));
-        let src_meta = src_entry.map_or(0, |e| e.meta & SAFE_META_MASK);
+        let src_abs = self.insert_count().checked_sub(rel_idx.checked_add(1).ok_or(H3Error::QpackEncoderStreamError)?).ok_or(H3Error::QpackEncoderStreamError)?;
+        let src_entry = self.arena.get_absolute_meta(src_abs).ok_or(H3Error::QpackEncoderStreamError)?;
+        let esz = (src_entry.name_len as usize).saturating_add(override_val.map_or(src_entry.val_len as usize, <[u8]>::len)).saturating_add(QPACK_ENTRY_OVERHEAD);
+        bail_if!(self.total_refs > 0 && self.would_evict(esz, src_abs), H3Error::QpackEncoderStreamError);
+        let src_meta = src_entry.meta & SAFE_META_MASK;
         let meta = match override_val {
             Some(v) => {
-                if let Some(e) = src_entry {
-                    let nm = &self.arena.buffer()[e.off as usize..e.off as usize + e.name_len as usize];
-                    Self::dyn_kind_meta(nm, v, (src_meta & (SAFE_STATIC_NAME_BIT | SAFE_NON_FORBIDDEN_BIT)) | Self::val_meta(nm == b":path", v))
-                } else {
-                    0
-                }
+                let nm = &self.arena.buffer()[src_entry.off as usize..src_entry.off as usize + src_entry.name_len as usize];
+                Self::dyn_kind_meta(nm, v, (src_meta & (SAFE_STATIC_NAME_BIT | SAFE_NON_FORBIDDEN_BIT)) | Self::val_meta(nm == b":path", v))
             }
             None => src_meta,
         };
@@ -1755,40 +1759,14 @@ impl Default for QpackEncoder {
 }
 
 impl QpackDecoder {
-    #[doc = "Returns a reference to the underlying [`QpackDynamicTable`]."]
-    #[inline]
-    pub const fn dynamic_table(&self) -> &QpackDynamicTable {
-        &self.dynamic
-    }
-    #[doc = "Returns the configured `SETTINGS_QPACK_BLOCKED_STREAMS` limit."]
-    #[inline]
-    pub const fn max_blocked_streams(&self) -> u64 {
-        self.max_blocked_streams
-    }
-    #[doc = "Returns the total number of bytes currently buffered across blocked streams."]
-    #[inline]
-    pub const fn blocked_bytes(&self) -> usize {
-        self.blocked_bytes
-    }
-    #[doc = "Returns the configured total byte cap across blocked streams."]
-    #[inline]
-    pub const fn max_blocked_bytes(&self) -> usize {
-        self.max_blocked_bytes
-    }
-    #[doc = "Returns the number of distinct streams currently buffered awaiting dynamic table inserts."]
-    #[inline]
-    pub const fn blocked_stream_count(&self) -> usize {
-        self.blocked_stream_count as usize
-    }
-    #[doc = "Returns `true` if at least one buffered blocked header block can now be decoded."]
-    #[inline]
-    pub const fn has_unblocked(&self) -> bool {
-        self.ready_count > 0
-    }
-    #[doc = "Returns the highest dynamic table `Insert Count` acknowledged to the peer so far."]
-    #[inline]
-    pub const fn acknowledged_insert_count(&self) -> u64 {
-        self.acknowledged_insert_count
+    qpack_getters! {
+        "Returns a reference to the underlying [`QpackDynamicTable`]." dynamic_table -> &QpackDynamicTable = |s| &s.dynamic;
+        "Returns the configured `SETTINGS_QPACK_BLOCKED_STREAMS` limit." max_blocked_streams -> u64 = |s| s.max_blocked_streams;
+        "Returns the total number of bytes currently buffered across blocked streams." blocked_bytes -> usize = |s| s.blocked_bytes;
+        "Returns the configured total byte cap across blocked streams." max_blocked_bytes -> usize = |s| s.max_blocked_bytes;
+        "Returns the number of distinct streams currently buffered awaiting dynamic table inserts." blocked_stream_count -> usize = |s| s.blocked_stream_count as usize;
+        "Returns `true` if at least one buffered blocked header block can now be decoded." has_unblocked -> bool = |s| s.ready_count > 0;
+        "Returns the highest dynamic table `Insert Count` acknowledged to the peer so far." acknowledged_insert_count -> u64 = |s| s.acknowledged_insert_count;
     }
     #[doc = "Returns `true` if `stream_id` currently has a buffered blocked field section."]
     #[inline]
@@ -2125,7 +2103,10 @@ impl QpackDecoder {
     #[doc = "Decodes a QPACK field section for `stream_id`, buffering it if blocked and enforcing blocked-stream caps in O(1)."]
     #[inline]
     pub fn decode_field_section_or_block(&mut self, stream_id: u64, block: &[u8], scratch: &mut QpackScratch, max_field_section_size: usize) -> Result<QpackDecodeStatus, H3Error> {
-        bail_if!(block.len() < 2, H3Error::QpackDecompressionFailed);
+        if block.len() < 2 {
+            scratch.abort_decode();
+            return Err(H3Error::QpackDecompressionFailed);
+        }
         if self.blocked_stream_count == 0
             && let Some(ric) = self.try_decode_field_section_fast_hit(block, scratch, max_field_section_size)
         {
@@ -2314,6 +2295,7 @@ impl QpackDecoder {
         let tracker = if IS_DYN { RicTracker { ric, max_ref: if min_idx == u64::MAX { 0 } else { base - min_idx } } } else { RicTracker::new(0) };
         let (res, final_sz) = self.decode_general(tail_rem, (if IS_DYN { base } else { 0 }, tracker, section_size), scratch, max_field_section_size)?;
         if IS_DYN
+            && !scratch.has_any_never_indexed()
             && let Some(fw) = full_wire
             && Self::admit_dyn_wire_into_fast(scratch.fast_mut(), Some(fw), final_sz, sig, res)
         {
@@ -2324,17 +2306,23 @@ impl QpackDecoder {
     #[inline(always)]
     fn try_decode_field_section_fast_hit(&mut self, block: &[u8], scratch: &mut QpackScratch, max_field_section_size: usize) -> Option<u64> {
         let len = block.len();
-        if len != 0 {
-            let is_static = scratch.fast_static_wire_len as usize == len;
-            if (is_static || scratch.fast_dyn_wire_len as usize == len)
-                && let Some(fast) = scratch.fast.as_deref()
-                && max_field_section_size >= fast.last_section_size
-                && (is_static || fast.last_dyn_sig == self.dynamic.sig())
-                && fast.last_wire_eq_mode::<false>(block)
-            {
-                return Some(if is_static { 0 } else { fast.last_dyn_ric });
-            }
-            if len == 8
+        if len >= 2 {
+            if scratch.fast_static_wire_len as usize == len {
+                if let Some(fast) = scratch.fast.as_deref()
+                    && max_field_section_size >= fast.last_section_size
+                    && fast.last_wire_eq_mode::<false>(block)
+                {
+                    return Some(0);
+                }
+            } else if scratch.fast_dyn_wire_len as usize == len {
+                if let Some(fast) = scratch.fast.as_deref()
+                    && max_field_section_size >= fast.last_section_size
+                    && fast.last_dyn_sig == self.dynamic.sig()
+                    && fast.last_wire_eq_mode::<false>(block)
+                {
+                    return Some(fast.last_dyn_ric);
+                }
+            } else if len == 8
                 && scratch.static_len == 6
                 && let Some(&b8) = block.first_chunk::<8>()
                 && scratch.static_block8 == u64::from_ne_bytes(b8)
@@ -2706,7 +2694,7 @@ impl QpackDecoder {
     #[cold]
     #[inline(never)]
     fn cache_general_static_section(&mut self, body: &[u8], final_sz: usize, scratch: &mut QpackScratch) {
-        if body.len() < 8 || body.len() > DEC_SEC_WIRE_MAX || scratch.is_empty() {
+        if body.len() < 8 || body.len() > DEC_SEC_WIRE_MAX || scratch.is_empty() || scratch.has_any_never_indexed() {
             return;
         }
         let fast = scratch.fast_mut();
@@ -2747,7 +2735,7 @@ impl QpackDecoder {
             let sec_sz = dl + hl_usize * QPACK_ENTRY_OVERHEAD;
             bail_if!(sec_sz > max_size, H3Error::FieldSectionTooLarge);
             let hl = hl_usize as u8;
-            let swl = if body.len() <= DEC_SEC_WIRE_MAX && hl_usize <= INLINE_FAST_MAX_HDRS {
+            let swl = if ni_mask == 0 && body.len() <= DEC_SEC_WIRE_MAX && hl_usize <= INLINE_FAST_MAX_HDRS {
                 fast.set_last_static_wire(body, sec_sz);
                 if body.len() > 8 && hl != 0 {
                     (body.len() + 2) as u16
@@ -2898,7 +2886,7 @@ impl QpackDecoder {
                     buf_len += dtotal;
                     merge_prov16(&mut prov, pack_prov(pflags), hdr_i);
                     hdr_i += 1;
-                    if IS_DYN && if fast.pfx.min_idx == u64::MAX { 0 } else { base - fast.pfx.min_idx } != ric {
+                    if IS_DYN && !fast.pfx.ric_ok {
                         fast.pfx.valid = false;
                         return Err(H3Error::QpackDecompressionFailed);
                     }
@@ -3002,7 +2990,10 @@ impl QpackDecoder {
                     if hdr_i >= 3 && ni_mask == 0 && prev.0 != usize::MAX {
                         fast.pfx.save_tail((tail, full_wire, prev.0), parts.buf, (true, prev.3, hdr_i - 1, prev.1, prev.2), (sig, base, ric, prev.4), prev.5, prev.6);
                     }
-                    let is_dyn_cached = Self::admit_dyn_wire_into_fast(fast, full_wire, section_size, sig, ric);
+                    let is_dyn_cached = ni_mask == 0 && Self::admit_dyn_wire_into_fast(fast, full_wire, section_size, sig, ric);
+                    if ni_mask != 0 {
+                        fast.last_wire_len = INVALID_WIRE_LEN;
+                    }
                     let cached_len = if hdr_i != 0 && is_dyn_cached { fast.last_wire_len } else { 0 };
                     scratch.block_prov = unpack_prov16(prov);
                     (scratch.fast_dyn_wire_len, scratch.fast_hdr_len, scratch.fast_req_valid, scratch.has_capsule_protocol, scratch.inline_ni_mask) = (cached_len, hdr_i as u8, valid, has_cap, ni_mask);
@@ -3017,6 +3008,7 @@ impl QpackDecoder {
         let (res, final_sz) = self.decode_general(tail, (base, RicTracker::new(ric), 0), scratch, max_field_section_size)?;
         if let Some(fw) = full_wire
             && !scratch.is_empty()
+            && !scratch.has_any_never_indexed()
             && Self::admit_dyn_wire_into_fast(scratch.fast_mut(), Some(fw), final_sz, sig, res)
         {
             scratch.fast_dyn_wire_len = fw.len() as u16;

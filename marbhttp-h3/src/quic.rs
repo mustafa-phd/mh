@@ -700,7 +700,9 @@ impl QuicLifecycle {
     #[inline]
     pub fn on_zero_rtt_packet(&mut self, header: &QuicPacketHeader<'_>) -> Result<(), H3Error> {
         self.ensure_open()?;
-        bail_if!(!matches!(header, QuicPacketHeader::ZeroRtt { .. }) || self.level == EncryptionLevel::OneRtt, H3Error::InvalidEncryptionState);
+        let QuicPacketHeader::ZeroRtt { version, dcid, scid, pn_len, .. } = *header else { return Err(H3Error::InvalidEncryptionState) };
+        bail_if!(version == 0 || dcid.len() > MAX_CID_LEN || scid.len() > MAX_CID_LEN || !(1..=4).contains(&pn_len), H3Error::InvalidQuicPacket);
+        bail_if!(self.level == EncryptionLevel::OneRtt, H3Error::InvalidEncryptionState);
         bail_if!(self.zero_rtt_policy == ZeroRttPolicy::Disabled, H3Error::ZeroRttReplayRejected);
         self.zero_rtt_accepted = true;
         if self.level == EncryptionLevel::Initial {
@@ -776,7 +778,8 @@ impl QuicLifecycle {
         bail_if!(packet_number > MAX_VARINT, H3Error::InvalidQuicPacket);
         let (cur, next) = (usize::from(self.key_phase), usize::from(key_phase));
         let cur_hi = self.highest_pn_by_phase[cur];
-        let flipped = key_phase != self.key_phase && (cur_hi == u64::MAX || packet_number > cur_hi);
+        bail_if!(key_phase != self.key_phase && cur_hi == u64::MAX, H3Error::InvalidEncryptionState);
+        let flipped = key_phase != self.key_phase && packet_number > cur_hi;
         let next_hi = self.highest_pn_by_phase[next];
         self.highest_pn_by_phase[next] = if next_hi == u64::MAX { packet_number } else { next_hi.max(packet_number) };
         if flipped {
@@ -819,6 +822,8 @@ const fn same_gso_epoch(batch_level: EncryptionLevel, batch_key_phase: bool, pkt
 
 #[doc = "Default maximum number of UDP datagram segments per GSO batch (matches Linux `UDP_MAX_SEGMENTS`)."]
 pub const DEFAULT_GSO_MAX_SEGMENTS: usize = 64;
+#[doc = "Maximum UDP GSO payload size in bytes (matches Linux `UDP_SEGMENT` / IPv4 UDP 64 KiB cap)."]
+pub const MAX_GSO_PAYLOAD_BYTES: usize = u16::MAX as usize;
 
 /// A contiguous UDP GSO transmit batch sharing a single segment size, encryption level, and 1-RTT key phase.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -907,11 +912,18 @@ impl QuicGsoBatcher {
         }
         Some(QuicGsoSegment { data: &self.buf, segment_size: self.segment_size, packet_count: self.packet_count, level: self.level, key_phase: self.key_phase })
     }
-    #[doc = "Attempts to append `packet` at `(level, key_phase)` to the active GSO batch, honoring optional `lifecycle` anti-amplification bounds."]
+    #[doc = "Attempts to append `packet` at `(level, key_phase)` to the active GSO batch, honoring optional `lifecycle` encryption-level and anti-amplification bounds."]
     pub fn try_push(&mut self, packet: &[u8], level: EncryptionLevel, key_phase: bool, lifecycle: Option<&QuicLifecycle>) -> Result<QuicGsoPushOutcome, H3Error> {
-        bail_if!(packet.is_empty(), H3Error::InvalidQuicPacket);
+        bail_if!(packet.is_empty() || packet.len() > MAX_GSO_PAYLOAD_BYTES, H3Error::InvalidQuicPacket);
+        bail_if!(!matches!(level, EncryptionLevel::ZeroRtt | EncryptionLevel::OneRtt), H3Error::InvalidEncryptionState);
         let kp = matches!(level, EncryptionLevel::OneRtt) && key_phase;
         if let Some(lc) = lifecycle {
+            lc.ensure_open()?;
+            match level {
+                EncryptionLevel::ZeroRtt => bail_if!(lc.zero_rtt_policy() == ZeroRttPolicy::Disabled || lc.level() == EncryptionLevel::OneRtt, H3Error::InvalidEncryptionState),
+                EncryptionLevel::OneRtt => bail_if!(lc.level() != EncryptionLevel::OneRtt, H3Error::InvalidEncryptionState),
+                _ => return Err(H3Error::InvalidEncryptionState),
+            }
             let next_total = self.buf.len().saturating_add(packet.len());
             if next_total > lc.cap_gso_batch_bytes(next_total) {
                 return if self.packet_count > 0 { Ok(QuicGsoPushOutcome::FlushRequired) } else { Err(H3Error::AntiAmplificationLimit) };
@@ -927,13 +939,49 @@ impl QuicGsoBatcher {
             return Ok(QuicGsoPushOutcome::Queued);
         }
         let same_epoch = same_gso_epoch(self.level, self.key_phase, level, kp);
-        if self.packet_count >= self.max_segments || self.has_short_tail || !same_epoch || packet.len() > self.segment_size {
+        if self.packet_count >= self.max_segments || self.has_short_tail || !same_epoch || packet.len() > self.segment_size || self.buf.len().saturating_add(packet.len()) > MAX_GSO_PAYLOAD_BYTES {
             return Ok(QuicGsoPushOutcome::FlushRequired);
         }
         self.buf.extend_from_slice(packet);
         self.packet_count += 1;
         self.has_short_tail = packet.len() < self.segment_size;
         Ok(QuicGsoPushOutcome::Queued)
+    }
+    #[doc = "Flushes the queued GSO batch through `send_batch`, charging anti-amplification budget only for bytes actually transmitted and retaining unsent packets on zero or partial sends."]
+    pub fn drain_bytes_with<F>(&mut self, lifecycle: Option<&mut QuicLifecycle>, send_batch: F) -> Result<usize, H3Error>
+    where
+        F: FnOnce(QuicGsoSegment<'_>) -> Result<usize, H3Error>,
+    {
+        let Some(seg) = self.peek() else {
+            return Ok(0);
+        };
+        let bytes = seg.data.len();
+        if let Some(lc) = lifecycle.as_deref() {
+            lc.ensure_open()?;
+            bail_if!(!lc.can_send_bytes(bytes), H3Error::AntiAmplificationLimit);
+        }
+        let sent = send_batch(seg)?.min(bytes);
+        if sent == 0 {
+            return Ok(0);
+        }
+        if let Some(lc) = lifecycle {
+            lc.record_gso_batch_sent(sent)?;
+        }
+        if sent >= bytes {
+            self.clear();
+        } else {
+            self.buf.drain(..sent);
+            let rem = self.buf.len();
+            if rem <= self.segment_size {
+                self.segment_size = rem;
+                self.packet_count = 1;
+                self.has_short_tail = false;
+            } else {
+                self.packet_count = rem.div_ceil(self.segment_size);
+                self.has_short_tail = !rem.is_multiple_of(self.segment_size);
+            }
+        }
+        Ok(sent)
     }
     #[doc = "Flushes the queued GSO batch through `send_batch`, enforcing RFC 9000 §8.1 anti-amplification limits on optional `lifecycle` before invoking `send_batch` and clearing the batch on success."]
     pub fn drain_with<R, F>(&mut self, lifecycle: Option<&mut QuicLifecycle>, send_batch: F) -> Result<Option<R>, H3Error>
@@ -1015,19 +1063,31 @@ pub struct CoalescedQuicPacket<'a> {
 pub struct CoalescedQuicPacketIter<'a> {
     rem: &'a [u8],
     short_dcid_len: usize,
+    expected_dcid: Option<&'a [u8]>,
 }
 impl<'a> CoalescedQuicPacketIter<'a> {
-    fn parse_next_packet(rem: &'a [u8], short_dcid_len: usize) -> Result<(CoalescedQuicPacket<'a>, &'a [u8]), H3Error> {
+    fn parse_next_packet(rem: &'a [u8], short_dcid_len: usize, expected_dcid: Option<&'a [u8]>) -> Result<(CoalescedQuicPacket<'a>, &'a [u8], &'a [u8]), H3Error> {
         let (header, hdr_len) = parse_quic_packet_header(rem, short_dcid_len)?;
-        let pkt_len = match header {
-            QuicPacketHeader::Initial { payload_len, .. } | QuicPacketHeader::ZeroRtt { payload_len, .. } | QuicPacketHeader::Handshake { payload_len, .. } => {
+        let (pkt_len, dcid) = match header {
+            QuicPacketHeader::Initial { payload_len, pn_len, dcid, .. } | QuicPacketHeader::ZeroRtt { payload_len, pn_len, dcid, .. } | QuicPacketHeader::Handshake { payload_len, pn_len, dcid, .. } => {
+                bail_if!(payload_len < pn_len as u64, H3Error::InvalidQuicPacket);
                 let pl = usize::try_from(payload_len).map_err(|_| H3Error::InvalidQuicPacket)?;
-                hdr_len.checked_add(pl).filter(|&total| total <= rem.len()).ok_or(H3Error::Incomplete)?
+                (hdr_len.checked_add(pl).filter(|&total| total <= rem.len()).ok_or(H3Error::Incomplete)?, dcid)
             }
-            QuicPacketHeader::ShortOneRtt { .. } | QuicPacketHeader::Retry { .. } | QuicPacketHeader::VersionNegotiation { .. } => rem.len(),
+            QuicPacketHeader::ShortOneRtt { pn_len, dcid, .. } => {
+                bail_if!(rem.len() < hdr_len.saturating_add(pn_len as usize), H3Error::Incomplete);
+                (rem.len(), dcid)
+            }
+            QuicPacketHeader::Retry { dcid, .. } | QuicPacketHeader::VersionNegotiation { dcid, .. } => {
+                bail_if!(expected_dcid.is_some(), H3Error::InvalidQuicPacket);
+                (rem.len(), dcid)
+            }
         };
+        if let Some(exp) = expected_dcid {
+            bail_if!(dcid != exp, H3Error::InvalidQuicPacket);
+        }
         let (raw, tail) = rem.split_at(pkt_len);
-        Ok((CoalescedQuicPacket { header, raw }, tail))
+        Ok((CoalescedQuicPacket { header, raw }, tail, dcid))
     }
 }
 impl<'a> Iterator for CoalescedQuicPacketIter<'a> {
@@ -1036,9 +1096,10 @@ impl<'a> Iterator for CoalescedQuicPacketIter<'a> {
         if self.rem.is_empty() {
             return None;
         }
-        match Self::parse_next_packet(self.rem, self.short_dcid_len) {
-            Ok((packet, tail)) => {
+        match Self::parse_next_packet(self.rem, self.short_dcid_len, self.expected_dcid) {
+            Ok((packet, tail, dcid)) => {
                 self.rem = tail;
+                self.expected_dcid = Some(dcid);
                 Some(Ok(packet))
             }
             Err(err) => {
@@ -1053,5 +1114,5 @@ impl core::iter::FusedIterator for CoalescedQuicPacketIter<'_> {}
 #[doc = "Iterates over RFC 9000 §12.2 coalesced QUIC packets inside a single UDP `datagram`."]
 #[inline]
 pub const fn iter_coalesced_quic_packets(datagram: &[u8], short_dcid_len: usize) -> CoalescedQuicPacketIter<'_> {
-    CoalescedQuicPacketIter { rem: datagram, short_dcid_len }
+    CoalescedQuicPacketIter { rem: datagram, short_dcid_len, expected_dcid: None }
 }
