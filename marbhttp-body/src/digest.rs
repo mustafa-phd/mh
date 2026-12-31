@@ -264,9 +264,27 @@ impl Sha256 {
     /// Computes the SHA-256 digest of `data` in one shot.
     #[inline]
     pub fn digest(data: &[u8]) -> [u8; 32] {
-        let mut h = Self::new();
-        h.update(data);
-        h.finalize()
+        let mut state = SHA256_INIT;
+        let (chunks, rem) = data.as_chunks::<64>();
+        for chunk in chunks {
+            Self::compress(&mut state, chunk);
+        }
+
+        let mut block = [0u8; 64];
+        block[..rem.len()].copy_from_slice(rem);
+        block[rem.len()] = 0x80;
+        if rem.len() >= 56 {
+            Self::compress(&mut state, &block);
+            block = [0u8; 64];
+        }
+        block[56..64].copy_from_slice(&(data.len() as u64).wrapping_mul(8).to_be_bytes());
+        Self::compress(&mut state, &block);
+
+        let mut out = [0u8; 32];
+        for (dst, &word) in out.as_chunks_mut::<4>().0.iter_mut().zip(&state) {
+            *dst = word.to_be_bytes();
+        }
+        out
     }
 
     #[inline]
@@ -275,10 +293,33 @@ impl Sha256 {
         for (slot, chunk) in w[..16].iter_mut().zip(block.as_chunks::<4>().0) {
             *slot = u32::from_be_bytes(*chunk);
         }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        let mut i = 16usize;
+        while i < 64 {
+            let mut t = [0u32; 4];
+            for (j, slot) in t.iter_mut().enumerate() {
+                let x = w[i + j - 15];
+                let s0 = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
+                *slot = w[i + j - 16].wrapping_add(s0).wrapping_add(w[i + j - 7]);
+            }
+            let x0 = w[i - 2];
+            let s1_0 = x0.rotate_right(17) ^ x0.rotate_right(19) ^ (x0 >> 10);
+            let w0 = t[0].wrapping_add(s1_0);
+            let x1 = w[i - 1];
+            let s1_1 = x1.rotate_right(17) ^ x1.rotate_right(19) ^ (x1 >> 10);
+            let w1 = t[1].wrapping_add(s1_1);
+            let s1_2 = w0.rotate_right(17) ^ w0.rotate_right(19) ^ (w0 >> 10);
+            let w2 = t[2].wrapping_add(s1_2);
+            let s1_3 = w1.rotate_right(17) ^ w1.rotate_right(19) ^ (w1 >> 10);
+            let w3 = t[3].wrapping_add(s1_3);
+            w[i] = w0;
+            w[i + 1] = w1;
+            w[i + 2] = w2;
+            w[i + 3] = w3;
+            i += 4;
+        }
+        let mut wk = [0u32; 64];
+        for ((dst, &wi), &ki) in wk.iter_mut().zip(&w).zip(&SHA256_K) {
+            *dst = wi.wrapping_add(ki);
         }
 
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
@@ -286,7 +327,7 @@ impl Sha256 {
             ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $idx:expr) => {{
                 let s1 = $e.rotate_right(6) ^ $e.rotate_right(11) ^ $e.rotate_right(25);
                 let ch = ($e & $f) ^ ((!$e) & $g);
-                let t1 = $h.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K[$idx]).wrapping_add(w[$idx]);
+                let t1 = $h.wrapping_add(s1).wrapping_add(ch).wrapping_add(wk[$idx]);
                 let s0 = $a.rotate_right(2) ^ $a.rotate_right(13) ^ $a.rotate_right(22);
                 let maj = ($a & $b) ^ ($a & $c) ^ ($b & $c);
                 $d = $d.wrapping_add(t1);
@@ -386,9 +427,27 @@ impl Sha512 {
     /// Computes the SHA-512 digest of `data` in one shot.
     #[inline]
     pub fn digest(data: &[u8]) -> [u8; 64] {
-        let mut h = Self::new();
-        h.update(data);
-        h.finalize()
+        let mut state = SHA512_INIT;
+        let (chunks, rem) = data.as_chunks::<128>();
+        for chunk in chunks {
+            Self::compress(&mut state, chunk);
+        }
+
+        let mut block = [0u8; 128];
+        block[..rem.len()].copy_from_slice(rem);
+        block[rem.len()] = 0x80;
+        if rem.len() >= 112 {
+            Self::compress(&mut state, &block);
+            block = [0u8; 128];
+        }
+        block[112..128].copy_from_slice(&(data.len() as u128).wrapping_mul(8).to_be_bytes());
+        Self::compress(&mut state, &block);
+
+        let mut out = [0u8; 64];
+        for (dst, &word) in out.as_chunks_mut::<8>().0.iter_mut().zip(&state) {
+            *dst = word.to_be_bytes();
+        }
+        out
     }
 
     #[inline]
@@ -397,10 +456,29 @@ impl Sha512 {
         for (slot, chunk) in w[..16].iter_mut().zip(block.as_chunks::<8>().0) {
             *slot = u64::from_be_bytes(*chunk);
         }
-        for i in 16..80 {
-            let s0 = w[i - 15].rotate_right(1) ^ w[i - 15].rotate_right(8) ^ (w[i - 15] >> 7);
-            let s1 = w[i - 2].rotate_right(19) ^ w[i - 2].rotate_right(61) ^ (w[i - 2] >> 6);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        let mut i = 16usize;
+        while i < 80 {
+            let mut t = [0u64; 4];
+            for (j, slot) in t.iter_mut().enumerate() {
+                let x = w[i + j - 15];
+                let s0 = x.rotate_right(1) ^ x.rotate_right(8) ^ (x >> 7);
+                *slot = w[i + j - 16].wrapping_add(s0).wrapping_add(w[i + j - 7]);
+            }
+            let x0 = w[i - 2];
+            let s1_0 = x0.rotate_right(19) ^ x0.rotate_right(61) ^ (x0 >> 6);
+            let w0 = t[0].wrapping_add(s1_0);
+            let x1 = w[i - 1];
+            let s1_1 = x1.rotate_right(19) ^ x1.rotate_right(61) ^ (x1 >> 6);
+            let w1 = t[1].wrapping_add(s1_1);
+            let s1_2 = w0.rotate_right(19) ^ w0.rotate_right(61) ^ (w0 >> 6);
+            let w2 = t[2].wrapping_add(s1_2);
+            let s1_3 = w1.rotate_right(19) ^ w1.rotate_right(61) ^ (w1 >> 6);
+            let w3 = t[3].wrapping_add(s1_3);
+            w[i] = w0;
+            w[i + 1] = w1;
+            w[i + 2] = w2;
+            w[i + 3] = w3;
+            i += 4;
         }
 
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
