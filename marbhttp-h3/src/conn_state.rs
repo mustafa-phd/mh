@@ -255,6 +255,20 @@ impl WtFlowControlState {
         *cur = Self::check_limit((*mask & bit) != 0, *cur, add, *max, err)?;
         Ok(())
     }
+    #[cfg(feature = "quinn")]
+    #[inline]
+    pub(crate) const fn peer_available(&self, metric: WtFcMetric) -> Option<u64> {
+        let (enforced, cur, max) = match metric {
+            WtFcMetric::Data => (self.is_peer_data_enforced(), self.peer_data_sent, self.peer_max_data),
+            WtFcMetric::Bidi => (self.is_peer_streams_bidi_enforced(), self.peer_streams_bidi_sent, self.peer_max_streams_bidi),
+            WtFcMetric::Uni => (self.is_peer_streams_uni_enforced(), self.peer_streams_uni_sent, self.peer_max_streams_uni),
+        };
+        if enforced {
+            Some(max.saturating_sub(cur))
+        } else {
+            None
+        }
+    }
 }
 
 pub(crate) const WT_ST_ACTIVE: u8 = 1;

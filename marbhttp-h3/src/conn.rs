@@ -251,6 +251,11 @@ pub enum H3Event<'a> {
         #[doc = "Datagram payload bytes."]
         payload: &'a [u8],
     },
+    #[doc = "RFC 9297 §2.1 HTTP/3 Datagram silently dropped because its associated request stream is inactive, closed, or unknown."]
+    DatagramDropped {
+        #[doc = "Associated bidirectional stream ID (`quarter_stream_id * 4`)."]
+        stream_id: u64,
+    },
     #[doc = "Validated HTTP/3 request head decoded from a `HEADERS` frame (spans index into [`H3Connection::header_scratch`])."]
     RequestHeaders {
         #[doc = "QUIC bidirectional stream ID."]
@@ -422,6 +427,7 @@ impl H3Event<'_> {
             | Self::WebTransportUniData { stream_id, .. }
             | Self::WebTransportBidiData { stream_id, .. }
             | Self::Datagram { stream_id, .. }
+            | Self::DatagramDropped { stream_id }
             | Self::RequestHeaders { stream_id, .. }
             | Self::InformationalResponse { stream_id, .. }
             | Self::Response { stream_id, .. }
@@ -1557,13 +1563,15 @@ impl H3Connection {
         bail_if!(self.lifecycle.app_data_level() == Some(EncryptionLevel::ZeroRtt) && self.lifecycle.zero_rtt_policy() != ZeroRttPolicy::AllowAll, H3Error::ZeroRttReplayRejected);
         Ok(())
     }
-    #[doc = "Decodes an incoming RFC 9297 HTTP/3 Datagram, returning [`H3Event::Datagram`]."]
+    #[doc = "Decodes an incoming RFC 9297 HTTP/3 Datagram, returning [`H3Event::Datagram`] for active request streams or [`H3Event::DatagramDropped`] per RFC 9297 §2.1 when the target stream is inactive, closed, or unknown."]
     pub fn feed_datagram<'a>(&self, buf: &'a [u8]) -> Result<H3Event<'a>, H3Error> {
         self.ensure_app_data()?;
         self.ensure_no_unsafe_zero_rtt()?;
         bail_if!(!self.h3_datagram_enabled(), H3Error::SettingsError);
         let (stream_id, payload) = decode_h3_datagram(buf)?;
-        bail_if!(!self.is_active_datagram_stream(stream_id), H3Error::RequestRejected);
+        if !self.is_active_datagram_stream(stream_id) {
+            return Ok(H3Event::DatagramDropped { stream_id });
+        }
         Ok(H3Event::Datagram { stream_id, payload })
     }
     #[inline(never)]
@@ -1752,6 +1760,16 @@ impl H3Connection {
         }
         self.decay_control_streak(len);
         Ok(())
+    }
+    #[cfg(feature = "quinn")]
+    #[inline]
+    pub(crate) fn wt_peer_available_fc(&self, session_id: u64, metric: WtFcMetric) -> Option<u64> {
+        self.ext.as_deref()?.wt_flow_control.get(session_id)?.peer_available(metric)
+    }
+    #[cfg(feature = "quinn")]
+    pub(crate) fn reset_local_critical_for_0rtt_rejection(&mut self) {
+        self.encoder = None;
+        let _ = self.take_decoder_stream_bytes();
     }
     #[cfg(feature = "quinn")]
     #[inline]
