@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     error::H2Error,
-    frame::{encode_frame, encode_settings_pair_unchecked, encode_settings_unchecked, encode_settings_with_dyn, Frame, Setting, SettingId, DEFAULT_INITIAL_WINDOW_SIZE, MAX_WINDOW_SIZE, MIN_MAX_FRAME_SIZE},
+    frame::{encode_frame, encode_settings_parts_with_dyn, Frame, Setting, SettingId, DEFAULT_INITIAL_WINDOW_SIZE, MAX_WINDOW_SIZE, MIN_MAX_FRAME_SIZE},
     hpack::DEFAULT_HEADER_TABLE_SIZE,
     lifecycle::PendingLocalSettings,
     sched::SmallBuf,
@@ -142,7 +142,7 @@ impl H2Connection {
         ensure!(settings.len().checked_mul(6).is_some_and(|l| l <= self.effective_max_send_frame_size() as usize), H2Error::FrameSizeError);
         ensure!(settings.len() <= self.config.max_settings_entries, H2Error::ControlFrameLimitExceeded);
         let (role, mut enable_connect, mut no_prio, mut pending) = (self.config.role, self.config.enable_connect_protocol, self.opt_bool_flag(F_LOC_NO_PRIO_SET, F_LOC_NO_PRIO_VAL), PendingLocalSettings::default());
-        let written = encode_settings_with_dyn(settings, out, &mut |s| {
+        let written = encode_settings_parts_with_dyn(settings, &[], out, &mut |s| {
             s.validate()?;
             match s.id {
                 SettingId::EnablePush => {
@@ -202,7 +202,7 @@ impl H2Connection {
         if self.has_flag(F_LOC_SETTINGS_SENT) {
             ensure!(extensions.len() <= max_entries, H2Error::ControlFrameLimitExceeded);
             ensure!(extensions.len().checked_mul(6).is_some_and(|l| l <= self.effective_max_send_frame_size() as usize), H2Error::FrameSizeError);
-            let w = encode_settings_unchecked(extensions, out)?;
+            let w = encode_settings_parts_with_dyn(extensions, &[], out, &mut |_| Ok(()))?;
             self.push_pending_local_settings(PendingLocalSettings::default());
             return Ok(w);
         }
@@ -212,7 +212,7 @@ impl H2Connection {
         ensure!(total <= max_entries, H2Error::ControlFrameLimitExceeded);
         ensure!(total.checked_mul(6).is_some_and(|l| l <= self.effective_max_send_frame_size() as usize), H2Error::FrameSizeError);
         let written = write_atomic(out, |out| -> Result<(), H2Error> {
-            encode_settings_pair_unchecked(&local[..n], extensions, out)?;
+            encode_settings_parts_with_dyn(&local[..n], extensions, out, &mut |_| Ok(()))?;
             let d = self.config.initial_connection_window_size - DEFAULT_INITIAL_WINDOW_SIZE;
             if !self.has_flag(F_CONN_WIN_ANNOUNCED) && d > 0 {
                 encode_frame(&Frame::WindowUpdate { stream_id: 0, increment: d }, out)?;
@@ -276,22 +276,9 @@ impl H2Connection {
 
     fn pending_maxima(&self) -> (usize, u32, u32, usize) {
         let Some(c) = self.cold.as_deref() else { return (0, 0, 0, 0) };
-        let (mut hts, mut mfs, mut mcs, mut mhls) = (0usize, 0u32, 0u32, 0usize);
-        for p in &c.pending_local_settings {
-            if let Some(v) = p.header_table_size {
-                hts = hts.max(v);
-            }
-            if let Some(v) = p.max_frame_size {
-                mfs = mfs.max(v);
-            }
-            if let Some(v) = p.max_concurrent_streams {
-                mcs = mcs.max(v);
-            }
-            if let Some(v) = p.max_header_list_size {
-                mhls = mhls.max(v);
-            }
-        }
-        (hts, mfs, mcs, mhls)
+        c.pending_local_settings.iter().fold((0, 0, 0, 0), |(hts, mfs, mcs, mhls), p| {
+            (hts.max(p.header_table_size.unwrap_or(0)), mfs.max(p.max_frame_size.unwrap_or(0)), mcs.max(p.max_concurrent_streams.unwrap_or(0)), mhls.max(p.max_header_list_size.unwrap_or(0)))
+        })
     }
 
     pub(super) fn check_stream_windows(&self, d_lo: i64, d_hi: i64, recv: bool) -> Result<(), H2Error> {
@@ -406,11 +393,8 @@ impl H2Connection {
             mhls: self.has_flag(F_HAS_REM_MAX_HDR_LIST).then_some(self.remote_max_header_list_size),
             ecp: self.has_flag(F_REM_EXT_CONNECT),
             nrp: self.opt_bool_flag(F_REM_NO_PRIO_SET, F_REM_NO_PRIO_VAL),
-            enable_push: None,
             peer_hts: self.cold.as_deref().and_then(|c| c.peer_header_table_size).map_or(DEFAULT_HEADER_TABLE_SIZE, |v| v as usize),
-            hts_min: None,
-            hts_final: None,
-            hts_shrunk: false,
+            ..RemoteSettingsState::default_initial()
         };
         let mut ext = SmallBuf::<(u16, u32), DEFAULT_MAX_SETTINGS_ENTRIES>::new((0, 0));
         for c in payload.as_chunks::<6>().0 {

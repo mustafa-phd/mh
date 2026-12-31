@@ -55,10 +55,6 @@ impl BdpState {
         }
     }
     #[inline]
-    pub(crate) const fn is_in_flight(&self) -> bool {
-        self.ping_in_flight
-    }
-    #[inline]
     pub(crate) fn record_rtt(&mut self, now: Option<u64>, sent: Option<u64>) -> Option<u64> {
         let rtt = now?.saturating_sub(sent?).max(1);
         self.last_rtt_us = Some(rtt);
@@ -252,19 +248,21 @@ impl H2Connection {
                 t.settings_deadline_us = None;
             }
         }
-        let ka_ping_dl = self.timers().and_then(|t| t.keep_alive_ping_deadline_us);
+        let t_ref = self.timers();
+        let ka_ping_dl = t_ref.and_then(|t| t.keep_alive_ping_deadline_us);
         ensure!(ka_ping_dl.is_none_or(|dl| now < dl), H2Error::KeepAliveTimeout);
         if self.is_drained() {
             if let Some(t) = self.timers_mut_existing() {
                 t.max_age_grace_deadline_us = None;
             }
         } else {
-            ensure!(self.timers().and_then(|t| t.max_age_grace_deadline_us).is_none_or(|dl| now < dl), H2Error::ConnectionAgeGraceExpired);
+            ensure!(t_ref.and_then(|t| t.max_age_grace_deadline_us).is_none_or(|dl| now < dl), H2Error::ConnectionAgeGraceExpired);
         }
         let no_ga = self.effective_local_goaway_encoded() == GOAWAY_NONE;
-        let do_shutdown = self.timers().and_then(|t| t.graceful_shutdown_deadline_us).is_some_and(|dl| now >= dl);
-        let do_max_age = !do_shutdown && no_ga && self.timers().and_then(|t| t.max_age_deadline_us).is_some_and(|dl| now >= dl);
-        let do_idle = !do_shutdown && !do_max_age && no_ga && self.active_stream_count() == 0 && self.timers().and_then(|t| t.idle_deadline_us).is_some_and(|dl| now >= dl);
+        let t_ref = self.timers();
+        let do_shutdown = t_ref.and_then(|t| t.graceful_shutdown_deadline_us).is_some_and(|dl| now >= dl);
+        let do_max_age = !do_shutdown && no_ga && t_ref.and_then(|t| t.max_age_deadline_us).is_some_and(|dl| now >= dl);
+        let do_idle = !do_shutdown && !do_max_age && no_ga && self.active_stream_count() == 0 && t_ref.and_then(|t| t.idle_deadline_us).is_some_and(|dl| now >= dl);
         let ka_probe = if ka_ping_dl.is_none() && self.keep_alive_probing_enabled() {
             let probe_at = *self.timers_mut().keep_alive_next_probe_us.get_or_insert_with(|| now.saturating_add(ka_int));
             (now >= probe_at).then(|| {
@@ -324,6 +322,11 @@ impl H2Connection {
     #[cold]
     #[inline(never)]
     pub(crate) fn on_streams_empty_cold(&mut self) {
+        if let Some(c) = self.cold.as_deref_mut()
+            && !c.stream_pending_release.is_empty()
+        {
+            c.stream_pending_release.clear();
+        }
         let (is_drained, set_idle, idle_us) =
             (self.is_drained(), self.config.role == H2Role::Server && self.config.max_connection_idle_us > 0 && self.effective_local_goaway_encoded() == GOAWAY_NONE, self.config.max_connection_idle_us);
         if let Some(t) = self.timers_mut_existing() {
@@ -687,12 +690,8 @@ impl H2Connection {
         if can_recv && let Some(e) = self.streams.get_mut(stream_id) {
             if emit_s {
                 e.recv_window += rep_s as i32;
-                if let Some(c) = self.cold.as_deref_mut()
-                    && !c.stream_pending_release.is_empty()
-                {
-                    c.stream_pending_release.remove(stream_id as u64);
-                }
-            } else if rep_s > 0 {
+            }
+            if !emit_s && rep_s > 0 {
                 self.cold_mut().stream_pending_release.insert(stream_id as u64, rep_s);
             } else if let Some(c) = self.cold.as_deref_mut()
                 && !c.stream_pending_release.is_empty()
@@ -713,7 +712,7 @@ impl H2Connection {
             }
             Ok(())
         })?;
-        self.record_local_reset(stream_id);
+        self.record_reset(stream_id, true);
         self.commit_conn_window_release(conn_plan);
         Ok(written)
     }

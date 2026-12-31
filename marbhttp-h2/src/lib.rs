@@ -277,7 +277,9 @@ pub use webtransport::{
 
 #[inline(never)]
 pub(crate) fn copy_lower_ascii_outlined(dst: &mut [u8], src: &[u8]) {
-    marbhttp_header_secure::binary_http::copy_lower_ascii_swar(dst, src);
+    for (d, &b) in dst.iter_mut().zip(src) {
+        *d = b.to_ascii_lowercase();
+    }
 }
 
 macro_rules! pub_aliases { ($($doc:literal => $a:ident $(<$lt:lifetime>)? = $t:ty;)*) => { $(#[doc = $doc] pub type $a $(<$lt>)? = $t;)* }; }
