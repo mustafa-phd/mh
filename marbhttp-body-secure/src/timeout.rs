@@ -327,6 +327,20 @@ impl<E> From<BodyTimeoutError> for TimeoutBodyError<E> {
     }
 }
 
+impl<E> marbhttp_body::codec::CodecBodyErrorMap for TimeoutBodyError<E> {
+    type Error = marbhttp_body::codec::CodecBodyError<Self>;
+
+    #[inline(always)]
+    fn from_inner(err: Self) -> Self::Error {
+        marbhttp_body::codec::CodecBodyError::Inner(err)
+    }
+
+    #[inline(always)]
+    fn from_codec(err: marbhttp_body::codec::CodecError) -> Self::Error {
+        marbhttp_body::codec::CodecBodyError::Codec(err)
+    }
+}
+
 /// Streaming [`Body`] adapter enforcing [`BodyTimeoutConfig`] using an injectable [`BodyClock`].
 ///
 /// ```rust

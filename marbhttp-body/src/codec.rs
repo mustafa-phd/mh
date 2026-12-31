@@ -204,6 +204,203 @@ impl From<core::convert::Infallible> for CodecError {
     }
 }
 
+/// Error yielded when streaming a fallible inner [`crate::Body`] through `CodecBody` or `TranscodeBody`.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CodecBodyError<E> {
+    /// Error produced by the wrapped inner [`crate::Body`].
+    Inner(E),
+    /// Compression or decompression error reported by the [`StreamCodec`].
+    Codec(CodecError),
+}
+
+impl<E> CodecBodyError<E> {
+    /// Returns `true` if this error originated from the wrapped inner body.
+    #[inline(always)]
+    pub const fn is_inner(&self) -> bool {
+        matches!(self, Self::Inner(_))
+    }
+
+    /// Returns `true` if this error originated from the streaming codec.
+    #[inline(always)]
+    pub const fn is_codec(&self) -> bool {
+        matches!(self, Self::Codec(_))
+    }
+
+    /// Returns a reference to the inner body error if this is [`Self::Inner`].
+    #[inline(always)]
+    pub const fn inner_err(&self) -> Option<&E> {
+        match self {
+            Self::Inner(e) => Some(e),
+            Self::Codec(_) => None,
+        }
+    }
+
+    /// Returns the [`CodecError`] if this is [`Self::Codec`].
+    #[inline(always)]
+    pub const fn codec_err(&self) -> Option<CodecError> {
+        match self {
+            Self::Inner(_) => None,
+            Self::Codec(e) => Some(*e),
+        }
+    }
+
+    /// Unwraps the inner body error if this is [`Self::Inner`].
+    #[inline(always)]
+    pub fn into_inner_err(self) -> Option<E> {
+        match self {
+            Self::Inner(e) => Some(e),
+            Self::Codec(_) => None,
+        }
+    }
+
+    /// Unwraps the [`CodecError`] if this is [`Self::Codec`].
+    #[inline(always)]
+    pub fn into_codec_err(self) -> Option<CodecError> {
+        match self {
+            Self::Inner(_) => None,
+            Self::Codec(e) => Some(e),
+        }
+    }
+}
+
+impl<E: core::fmt::Display> core::fmt::Display for CodecBodyError<E> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Inner(e) => core::fmt::Display::fmt(e, f),
+            Self::Codec(e) => core::fmt::Display::fmt(e, f),
+        }
+    }
+}
+
+impl<E: core::error::Error + 'static> core::error::Error for CodecBodyError<E> {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Inner(e) => Some(e),
+            Self::Codec(e) => Some(e),
+        }
+    }
+}
+
+impl<E> From<CodecError> for CodecBodyError<E> {
+    #[inline(always)]
+    fn from(err: CodecError) -> Self {
+        Self::Codec(err)
+    }
+}
+
+/// Maps an inner [`crate::Body::Error`] type to the error type yielded by `CodecBody` and `TranscodeBody`.
+///
+/// - Infallible bodies (`core::convert::Infallible`) and [`CodecError`]-yielding bodies map directly to
+///   [`CodecError`] with zero wrapping overhead.
+/// - Fallible inner bodies map to [`CodecBodyError<Self>`] (flattening nested [`CodecBodyError`] wrappers).
+pub trait CodecBodyErrorMap: Sized {
+    /// Output error type yielded by `CodecBody` and `TranscodeBody`.
+    type Error;
+
+    /// Converts an inner body error into [`Self::Error`].
+    fn from_inner(err: Self) -> Self::Error;
+
+    /// Converts a [`CodecError`] into [`Self::Error`].
+    fn from_codec(err: CodecError) -> Self::Error;
+}
+
+impl CodecBodyErrorMap for core::convert::Infallible {
+    type Error = CodecError;
+
+    #[inline(always)]
+    fn from_inner(err: Self) -> Self::Error {
+        match err {}
+    }
+
+    #[inline(always)]
+    fn from_codec(err: CodecError) -> Self::Error {
+        err
+    }
+}
+
+impl CodecBodyErrorMap for CodecError {
+    type Error = CodecError;
+
+    #[inline(always)]
+    fn from_inner(err: Self) -> Self::Error {
+        err
+    }
+
+    #[inline(always)]
+    fn from_codec(err: CodecError) -> Self::Error {
+        err
+    }
+}
+
+impl<E> CodecBodyErrorMap for CodecBodyError<E> {
+    type Error = CodecBodyError<E>;
+
+    #[inline(always)]
+    fn from_inner(err: Self) -> Self::Error {
+        err
+    }
+
+    #[inline(always)]
+    fn from_codec(err: CodecError) -> Self::Error {
+        CodecBodyError::Codec(err)
+    }
+}
+
+macro_rules! impl_fallible_codec_body_err {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl CodecBodyErrorMap for $ty {
+                type Error = CodecBodyError<Self>;
+
+                #[inline(always)]
+                fn from_inner(err: Self) -> Self::Error {
+                    CodecBodyError::Inner(err)
+                }
+
+                #[inline(always)]
+                fn from_codec(err: CodecError) -> Self::Error {
+                    CodecBodyError::Codec(err)
+                }
+            }
+        )*
+    };
+}
+
+impl_fallible_codec_body_err!(crate::BodyError, crate::MultipartError, crate::SseError, crate::FormError, crate::NdjsonError,);
+
+#[cfg(feature = "std")]
+impl_fallible_codec_body_err!(std::io::Error);
+
+impl<E> CodecBodyErrorMap for crate::LimitedError<E> {
+    type Error = CodecBodyError<Self>;
+
+    #[inline(always)]
+    fn from_inner(err: Self) -> Self::Error {
+        CodecBodyError::Inner(err)
+    }
+
+    #[inline(always)]
+    fn from_codec(err: CodecError) -> Self::Error {
+        CodecBodyError::Codec(err)
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl<E> CodecBodyErrorMap for crate::MultipartBodyError<E> {
+    type Error = CodecBodyError<Self>;
+
+    #[inline(always)]
+    fn from_inner(err: Self) -> Self::Error {
+        CodecBodyError::Inner(err)
+    }
+
+    #[inline(always)]
+    fn from_codec(err: CodecError) -> Self::Error {
+        CodecBodyError::Codec(err)
+    }
+}
+
 /// Progress returned by a single [`StreamCodec::process`] call.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct CodecProgress {
@@ -3306,6 +3503,8 @@ mod inflate {
         latched_err: Option<CE>,
     }
 
+    type CodecFrameRes<D, T, E> = Result<Option<BodyFrame<D, T>>, E>;
+
     impl<B: Body, C, const OUT: usize> CodecBody<B, C, OUT> {
         /// Wraps `inner` and `codec` into a streaming [`Body`] adapter.
         #[inline]
@@ -3365,6 +3564,13 @@ mod inflate {
         pub fn into_parts(self) -> (B, C) {
             (self.inner, self.codec)
         }
+
+        /// Wraps this [`CodecBody`] in [`FallibleCodecBody`] so any fallible inner body error `B::Error`
+        /// is preserved as [`super::CodecBodyError<B::Error>`] without requiring a [`super::CodecBodyErrorMap`] impl.
+        #[inline(always)]
+        pub const fn into_fallible(self) -> FallibleCodecBody<B, C, OUT> {
+            FallibleCodecBody(self)
+        }
     }
 
     macro_rules! impl_ce_decoder_ctors {
@@ -3392,7 +3598,6 @@ mod inflate {
     where
         B: Body,
         B::Data: AsRef<[u8]>,
-        B::Error: Into<CE>,
     {
         fn compact_pending(&mut self) {
             if self.in_pos >= self.pending_in.len() {
@@ -3414,7 +3619,14 @@ mod inflate {
             e
         }
 
-        fn pull_next_input(&mut self, append_to_pending: bool) -> Result<(), CE> {
+        #[cold]
+        #[inline(never)]
+        fn fail_inner(&mut self, e: B::Error) -> super::CodecBodyError<B::Error> {
+            self.done = true;
+            super::CodecBodyError::Inner(e)
+        }
+
+        fn pull_next_input_fallible(&mut self, append_to_pending: bool) -> Result<(), super::CodecBodyError<B::Error>> {
             if append_to_pending {
                 self.compact_pending();
                 if let Some(cur) = self.current_in.take() {
@@ -3434,7 +3646,7 @@ mod inflate {
                         }
                         if append_to_pending || !self.pending_in.is_empty() {
                             if self.pending_in.len().saturating_sub(self.in_pos).saturating_add(s.len()) > MAX_PENDING_IN_STALL.max(OUT) {
-                                return Err(self.fail(CE::InvalidData));
+                                return Err(super::CodecBodyError::Codec(self.fail(CE::InvalidData)));
                             }
                             self.pending_in.extend_from_slice(s);
                         } else {
@@ -3453,7 +3665,7 @@ mod inflate {
                         return Ok(());
                     }
                     Err(e) => {
-                        return Err(self.fail(e.into()));
+                        return Err(self.fail_inner(e));
                     }
                 }
             }
@@ -3464,9 +3676,9 @@ mod inflate {
             self.in_pos < self.pending_in.len() || self.current_in.as_ref().is_some_and(|d| self.cur_pos < d.as_ref().len())
         }
 
-        fn poll_trailers_after_codec_eof(&mut self) -> Result<Option<B::Trailers>, CE> {
+        fn poll_trailers_after_codec_eof_fallible(&mut self) -> Result<Option<B::Trailers>, super::CodecBodyError<B::Error>> {
             if self.has_unconsumed_input() {
-                return Err(self.fail(CE::InvalidData));
+                return Err(super::CodecBodyError::Codec(self.fail(CE::InvalidData)));
             }
             if let Some(t) = self.pending_trailers.take() {
                 if self.inner_eof {
@@ -3481,7 +3693,7 @@ mod inflate {
                     }
                     Ok(Some(BodyFrame::Data(d))) => {
                         if !d.as_ref().is_empty() {
-                            return Err(self.fail(CE::InvalidData));
+                            return Err(super::CodecBodyError::Codec(self.fail(CE::InvalidData)));
                         }
                     }
                     Ok(None) => {
@@ -3490,51 +3702,46 @@ mod inflate {
                         return Ok(None);
                     }
                     Err(e) => {
-                        return Err(self.fail(e.into()));
+                        return Err(self.fail_inner(e));
                     }
                 }
             }
             self.done = true;
             Ok(None)
         }
-        /// Pulls the next frame directly into caller-owned `out` (reusing its capacity with zero per-frame
-        /// heap allocation once warm), returning `Some(BodyFrame::Data(n))` with `out[..n]` populated,
-        /// `Some(BodyFrame::Trailers(t))`, or `None` at end-of-stream.
-        pub fn next_frame_into(&mut self, out: &mut Vec<u8>) -> Result<Option<BodyFrame<usize, B::Trailers>>, CE>
+
+        #[inline]
+        fn next_frame_into_slice_fallible(&mut self, dst: &mut [u8]) -> CodecFrameRes<usize, B::Trailers, super::CodecBodyError<B::Error>>
         where
             C: StreamCodec,
         {
             if let Some(e) = self.latched_err {
-                return Err(e);
+                return Err(super::CodecBodyError::Codec(e));
             }
             if self.done {
                 return Ok(None);
             }
             if self.codec_done {
-                return Ok(self.poll_trailers_after_codec_eof()?.map(BodyFrame::Trailers));
+                return Ok(self.poll_trailers_after_codec_eof_fallible()?.map(BodyFrame::Trailers));
             }
-            let out_cap = OUT.max(64);
-            if out.len() < out_cap {
-                out.resize(out_cap, 0);
-            }
+            let out_cap = dst.len();
             loop {
                 if self.flush_pending {
-                    let fp = self.codec.sync_flush(&mut out[..out_cap]).map_err(|e| self.fail(e))?;
+                    let fp = self.codec.sync_flush(&mut dst[..out_cap]).map_err(|e| super::CodecBodyError::Codec(self.fail(e)))?;
                     if fp.finished {
                         self.flush_pending = false;
                     }
                     if fp.produced > 0 {
-                        out.truncate(fp.produced);
                         return Ok(Some(BodyFrame::Data(fp.produced)));
                     }
                     if !fp.finished {
-                        return Err(self.fail(CE::UnexpectedEof));
+                        return Err(super::CodecBodyError::Codec(self.fail(CE::UnexpectedEof)));
                     }
                 }
                 if !self.has_unconsumed_input() && !self.inner_eof {
                     self.pending_in.clear();
                     (self.in_pos, self.current_in, self.cur_pos) = (0, None, 0);
-                    self.pull_next_input(false)?;
+                    self.pull_next_input_fallible(false)?;
                 }
                 let (from_pending, slice) = if self.in_pos < self.pending_in.len() {
                     (true, &self.pending_in[self.in_pos..])
@@ -3543,7 +3750,7 @@ mod inflate {
                 } else {
                     (false, &[][..])
                 };
-                let p = self.codec.process(slice, &mut out[..out_cap], self.inner_eof).map_err(|e| self.fail(e))?;
+                let p = self.codec.process(slice, &mut dst[..out_cap], self.inner_eof).map_err(|e| super::CodecBodyError::Codec(self.fail(e)))?;
                 if from_pending {
                     self.in_pos += p.consumed;
                     if self.in_pos >= self.pending_in.len() {
@@ -3563,48 +3770,62 @@ mod inflate {
                 }
                 let mut produced = p.produced;
                 if self.sync_flush && !self.codec_done && !self.inner_eof && !self.has_unconsumed_input() {
-                    let fp = self.codec.sync_flush(&mut out[produced..out_cap]).map_err(|e| self.fail(e))?;
+                    let fp = self.codec.sync_flush(&mut dst[produced..out_cap]).map_err(|e| super::CodecBodyError::Codec(self.fail(e)))?;
                     produced += fp.produced;
                     self.flush_pending = !fp.finished;
                 }
                 if produced > 0 {
-                    out.truncate(produced);
                     if self.codec_done && self.inner_eof && self.pending_trailers.is_none() && !self.has_unconsumed_input() {
                         self.done = true;
                     }
                     return Ok(Some(BodyFrame::Data(produced)));
                 } else if self.codec_done {
-                    out.clear();
-                    return Ok(self.poll_trailers_after_codec_eof()?.map(BodyFrame::Trailers));
+                    return Ok(self.poll_trailers_after_codec_eof_fallible()?.map(BodyFrame::Trailers));
                 } else if self.flush_pending {
                     continue;
                 } else if p.consumed == 0 {
                     if self.inner_eof {
-                        return Err(self.fail(CE::UnexpectedEof));
+                        return Err(super::CodecBodyError::Codec(self.fail(CE::UnexpectedEof)));
                     }
-                    self.pull_next_input(true)?;
+                    self.pull_next_input_fallible(true)?;
                 }
             }
         }
-    }
 
-    impl<B, C, const OUT: usize> Body for CodecBody<B, C, OUT>
-    where
-        B: Body,
-        B::Data: AsRef<[u8]>,
-        B::Error: Into<CE>,
-        C: StreamCodec,
-    {
-        type Data = Vec<u8>;
-        type Trailers = B::Trailers;
-        type Error = CE;
+        /// Pulls the next frame directly into caller-owned `out`, preserving any fallible inner body error
+        /// as [`super::CodecBodyError<B::Error>`].
+        pub fn next_frame_into_fallible(&mut self, out: &mut Vec<u8>) -> CodecFrameRes<usize, B::Trailers, super::CodecBodyError<B::Error>>
+        where
+            C: StreamCodec,
+        {
+            let out_cap = OUT.max(64);
+            if out.len() < out_cap {
+                out.resize(out_cap, 0);
+            }
+            let res = self.next_frame_into_slice_fallible(&mut out[..out_cap]);
+            match &res {
+                Ok(Some(BodyFrame::Data(produced))) => out.truncate(*produced),
+                Ok(Some(BodyFrame::Trailers(_))) | Ok(None) => out.clear(),
+                Err(_) => {}
+            }
+            res
+        }
 
-        fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
+        /// Pulls the next frame, preserving any fallible inner body error as [`super::CodecBodyError<B::Error>`].
+        pub fn next_frame_fallible(&mut self) -> CodecFrameRes<Vec<u8>, B::Trailers, super::CodecBodyError<B::Error>>
+        where
+            C: StreamCodec,
+        {
+            let out_cap = OUT.max(64);
             let mut scratch = core::mem::take(&mut self.scratch);
-            let res = self.next_frame_into(&mut scratch);
+            if scratch.len() < out_cap {
+                scratch.resize(out_cap, 0);
+            }
+            let res = self.next_frame_into_slice_fallible(&mut scratch[..out_cap]);
             match res {
                 Ok(Some(BodyFrame::Data(produced))) => {
                     if self.codec_done {
+                        scratch.truncate(produced);
                         Ok(Some(BodyFrame::Data(scratch)))
                     } else {
                         let data = scratch[..produced].to_vec();
@@ -3628,6 +3849,41 @@ mod inflate {
         }
 
         #[inline(always)]
+        fn map_body_err<M: super::CodecBodyErrorMap>(err: super::CodecBodyError<M>) -> M::Error {
+            match err {
+                super::CodecBodyError::Inner(e) => M::from_inner(e),
+                super::CodecBodyError::Codec(e) => M::from_codec(e),
+            }
+        }
+
+        /// Pulls the next frame directly into caller-owned `out` (reusing its capacity with zero per-frame
+        /// heap allocation once warm), returning `Some(BodyFrame::Data(n))` with `out[..n]` populated,
+        /// `Some(BodyFrame::Trailers(t))`, or `None` at end-of-stream.
+        pub fn next_frame_into(&mut self, out: &mut Vec<u8>) -> CodecFrameRes<usize, B::Trailers, <B::Error as super::CodecBodyErrorMap>::Error>
+        where
+            B::Error: super::CodecBodyErrorMap,
+            C: StreamCodec,
+        {
+            self.next_frame_into_fallible(out).map_err(Self::map_body_err)
+        }
+    }
+
+    impl<B, C, const OUT: usize> Body for CodecBody<B, C, OUT>
+    where
+        B: Body,
+        B::Data: AsRef<[u8]>,
+        B::Error: super::CodecBodyErrorMap,
+        C: StreamCodec,
+    {
+        type Data = Vec<u8>;
+        type Trailers = B::Trailers;
+        type Error = <B::Error as super::CodecBodyErrorMap>::Error;
+
+        fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
+            self.next_frame_fallible().map_err(Self::map_body_err)
+        }
+
+        #[inline(always)]
         fn is_end_stream(&self) -> bool {
             self.done
         }
@@ -3635,6 +3891,85 @@ mod inflate {
         #[inline(always)]
         fn size_hint(&self) -> SizeHint {
             if self.done {
+                SizeHint::with_exact(0)
+            } else {
+                SizeHint::default()
+            }
+        }
+    }
+
+    impl<B: Body, C, const OUT: usize> CodecBody<B, C, OUT> {
+        #[inline(always)]
+        pub(crate) const fn is_done(&self) -> bool {
+            self.done
+        }
+    }
+
+    /// Zero-cost wrapper around [`CodecBody`] that implements [`Body`] with [`super::CodecBodyError<B::Error>`]
+    /// for any inner body error type `B::Error` (even custom error types without [`super::CodecBodyErrorMap`]).
+    pub struct FallibleCodecBody<B: Body, C, const OUT: usize = 8192>(CodecBody<B, C, OUT>);
+
+    impl<B, C, const OUT: usize> core::fmt::Debug for FallibleCodecBody<B, C, OUT>
+    where
+        B: Body + core::fmt::Debug,
+        B::Data: core::fmt::Debug,
+        B::Trailers: core::fmt::Debug,
+        C: core::fmt::Debug,
+    {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_tuple("FallibleCodecBody").field(&self.0).finish()
+        }
+    }
+
+    impl<B: Body, C, const OUT: usize> FallibleCodecBody<B, C, OUT> {
+        /// Wraps `inner` and `codec` into a fallible streaming [`Body`] adapter.
+        #[inline]
+        pub fn new(inner: B, codec: C) -> Self {
+            Self(CodecBody::new(inner, codec))
+        }
+
+        /// Returns a shared reference to the underlying [`CodecBody`].
+        #[inline(always)]
+        pub const fn get_ref(&self) -> &CodecBody<B, C, OUT> {
+            &self.0
+        }
+
+        /// Returns a mutable reference to the underlying [`CodecBody`].
+        #[inline(always)]
+        pub const fn get_mut(&mut self) -> &mut CodecBody<B, C, OUT> {
+            &mut self.0
+        }
+
+        /// Unwraps and returns the underlying [`CodecBody`].
+        #[inline]
+        pub fn into_inner(self) -> CodecBody<B, C, OUT> {
+            self.0
+        }
+    }
+
+    impl<B, C, const OUT: usize> Body for FallibleCodecBody<B, C, OUT>
+    where
+        B: Body,
+        B::Data: AsRef<[u8]>,
+        C: StreamCodec,
+    {
+        type Data = Vec<u8>;
+        type Trailers = B::Trailers;
+        type Error = super::CodecBodyError<B::Error>;
+
+        #[inline]
+        fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
+            self.0.next_frame_fallible()
+        }
+
+        #[inline(always)]
+        fn is_end_stream(&self) -> bool {
+            self.0.done
+        }
+
+        #[inline(always)]
+        fn size_hint(&self) -> SizeHint {
+            if self.0.done {
                 SizeHint::with_exact(0)
             } else {
                 SizeHint::default()
@@ -3843,12 +4178,12 @@ mod inflate {
         }
 
         #[inline(always)]
-        fn readable(&self) -> &[u8] {
+        pub(crate) fn readable(&self) -> &[u8] {
             self.buffered()
         }
 
         #[inline(always)]
-        fn consume(&mut self, n: usize) {
+        pub(crate) fn consume(&mut self, n: usize) {
             self.pos += n;
             if self.pos == self.filled {
                 (self.pos, self.filled) = (0, 0);
@@ -3856,7 +4191,7 @@ mod inflate {
         }
 
         #[inline]
-        fn writable(&mut self) -> &mut [u8] {
+        pub(crate) fn writable(&mut self) -> &mut [u8] {
             if self.buf.is_empty() {
                 self.buf.resize(BUF.max(1), 0);
             } else if self.pos > 0 && self.filled == self.buf.len() {
@@ -3868,12 +4203,12 @@ mod inflate {
         }
 
         #[inline(always)]
-        fn commit(&mut self, n: usize) {
+        pub(crate) fn commit(&mut self, n: usize) {
             self.filled += n;
         }
 
         #[inline(always)]
-        fn reset(&mut self) {
+        pub(crate) fn reset(&mut self) {
             (self.pos, self.filled) = (0, 0);
         }
     }
@@ -4150,7 +4485,7 @@ pub use brotli::{BrotliDecoder, BrotliEncoder, BrotliSharedDictionary, DEFAULT_M
 #[cfg(feature = "std")]
 pub(crate) use inflate::SpillBuf;
 #[cfg(feature = "alloc")]
-pub use inflate::{parse_content_encoding, CodecBody, ContentEncodingDecoder, DeflateDecoder, GzipDecoder, ZlibDecoder};
+pub use inflate::{parse_content_encoding, CodecBody, ContentEncodingDecoder, DeflateDecoder, FallibleCodecBody, GzipDecoder, ZlibDecoder};
 #[cfg(feature = "alloc")]
 pub use zstd::{ZstdDecoder, ZstdDecoderDictionary, ZstdEncoder, ZstdEncoderDictionary, DEFAULT_MAX_ZSTD_DICT_BYTES};
 
@@ -4248,7 +4583,7 @@ mod deflate {
 
     #[inline(always)]
     fn hash3_bits(win: &[u8], idx: usize, shift: u32, mask: usize) -> usize {
-        let v = if idx + 4 <= win.len() { u32::from_be_bytes([win[idx], win[idx + 1], win[idx + 2], win[idx + 3]]) >> 8 } else { (u32::from(win[idx]) << 16) | (u32::from(win[idx + 1]) << 8) | u32::from(win[idx + 2]) };
+        let v = if idx + 4 <= win.len() { le_u32(win, idx) & 0x00FF_FFFF } else { u32::from(win[idx]) | (u32::from(win[idx + 1]) << 8) | (u32::from(win[idx + 2]) << 16) };
         (v.wrapping_mul(0x1E35_A7BD) >> shift) as usize & mask
     }
 
@@ -4559,7 +4894,8 @@ mod deflate {
         let max_len = avail.min(MAX_MATCH);
         let cur_s = &buf[pos..pos + max_len];
         let mut steps = p.max_chain;
-        let cur_u32 = if HASH4 { le_u32(cur_s, 0) } else { 0 };
+        let cur_u32 = if max_len >= 4 { le_u32(cur_s, 0) } else { 0 };
+        let cur_u24 = cur_u32 & 0x00FF_FFFF;
         let (b0, b1, b2) = (cur_s[0], cur_s[1], cur_s[2]);
         let (mut best_len, mut best_dist) = (0usize, 0usize);
 
@@ -4572,6 +4908,8 @@ mod deflate {
             let cand_s = &buf[cpos..cpos + max_len];
             let prefix_ok = if HASH4 {
                 (best_len < 4 || cand_s[best_len] == cur_s[best_len]) && le_u32(cand_s, 0) == cur_u32
+            } else if max_len >= 4 {
+                (best_len < MIN_MATCH || cand_s[best_len] == cur_s[best_len]) && (le_u32(cand_s, 0) & 0x00FF_FFFF) == cur_u24
             } else {
                 (best_len < MIN_MATCH || cand_s[best_len] == cur_s[best_len]) && cand_s[0] == b0 && cand_s[1] == b1 && cand_s[2] == b2
             };
@@ -4814,7 +5152,7 @@ mod deflate {
             }
         }
 
-        fn emit_tokens<W: super::BitOut>(bw: &mut LsbBitWriter<'_, W>, tokens: &[u16], (lit_codes, lit_lens): (&[u16; 286], &[u8; 286]), dist_table: Option<(&[u16; 30], &[u8; 30])>) {
+        fn emit_tokens<const IS_DYN: bool, W: super::BitOut>(bw: &mut LsbBitWriter<'_, W>, tokens: &[u16], (lit_codes, lit_lens): (&[u16; 286], &[u8; 286]), (dist_codes, dist_lens): (&[u16; 30], &[u8; 30])) {
             let mut i = 0usize;
             while i < tokens.len() {
                 let t = tokens[i];
@@ -4833,10 +5171,7 @@ mod deflate {
                     let lbits = u32::from(lit_codes[lsym]) | (((len - usize::from(LEN_BASE[lidx])) as u32) << llen);
                     bw.put_bits_fast(lbits, llen + lextra);
                     let didx = dist_code_index(dist);
-                    let (dcode, dlen) = match dist_table {
-                        Some((dist_codes, dist_lens)) => (u32::from(dist_codes[didx]), dist_lens[didx]),
-                        None => (u32::from(FIXED_DIST_LUT.0[didx]), 5),
-                    };
+                    let (dcode, dlen) = if IS_DYN { (u32::from(dist_codes[didx]), dist_lens[didx]) } else { (u32::from(FIXED_DIST_LUT.0[didx]), 5) };
                     let dextra = DIST_EXTRA[didx];
                     let dbits = dcode | (((dist - usize::from(DIST_BASE[didx])) as u32) << dlen);
                     bw.put_bits_fast(dbits, dlen + dextra);
@@ -4937,7 +5272,7 @@ mod deflate {
                 }
             }
             let lit_lens_arr: &[u8; 286] = (&lens[..286]).try_into().unwrap_or(&FIXED_LITLEN.1);
-            Self::emit_tokens(&mut bw, tokens, (&lit_codes, lit_lens_arr), Some((&dist_codes, &dist_lens)));
+            Self::emit_tokens::<true, _>(&mut bw, tokens, (&lit_codes, lit_lens_arr), (&dist_codes, &dist_lens));
             (*bit_buf, *bit_len) = bw.into_parts();
             true
         }
@@ -4971,7 +5306,7 @@ mod deflate {
             } else {
                 let mut bw = LsbBitWriter::from_parts(out_buf, *bit_buf, *bit_len);
                 bw.put_bits_fast(fin_bit | 0b010, 3);
-                Self::emit_tokens(&mut bw, tokens, (&FIXED_LITLEN.0, &FIXED_LITLEN.1), None);
+                Self::emit_tokens::<false, _>(&mut bw, tokens, (&FIXED_LITLEN.0, &FIXED_LITLEN.1), (&[0u16; 30], &[5u8; 30]));
                 (*bit_buf, *bit_len) = bw.into_parts();
             }
         }
@@ -6083,20 +6418,22 @@ mod std_io {
             }
             const CHUNK: usize = 8192;
             let start = out.len();
+            let mut written = start;
             loop {
-                let cur = out.len();
-                let target = cur.saturating_add(CHUNK);
-                out.resize(target, 0);
-                match self.step_read(&mut out[cur..target]) {
+                if written == out.len() {
+                    out.resize(written.saturating_add(CHUNK), 0);
+                }
+                match self.step_read(&mut out[written..]) {
                     Ok((produced, finished)) => {
-                        out.truncate(cur + produced);
+                        written += produced;
                         if finished {
+                            out.truncate(written);
                             self.check_trailing_eof()?;
-                            return Ok(out.len() - start);
+                            return Ok(written - start);
                         }
                     }
                     Err(e) => {
-                        out.truncate(cur);
+                        out.truncate(written);
                         return Err(e);
                     }
                 }
@@ -6435,4 +6772,4 @@ pub use rfc9842::{DcbDecoder, DcbEncoder, DczDecoder, DczEncoder};
 mod transcode;
 pub use transcode::{is_compressible_content_type, negotiate_transcoding, AcceptEncoding, HeaderUpdates, TranscodeAction, TranscodePlan, TranscodePolicy, DEFAULT_ENCODING_PREFERENCE, DEFAULT_MIN_COMPRESS_BYTES};
 #[cfg(feature = "alloc")]
-pub use transcode::{ContentTranscoder, TranscodeBody, TranscodeData};
+pub use transcode::{ContentTranscoder, FallibleTranscodeBody, TranscodeBody, TranscodeData};

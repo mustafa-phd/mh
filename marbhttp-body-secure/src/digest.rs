@@ -198,6 +198,20 @@ impl<E> From<DigestVerifyError> for VerifyDigestBodyError<E> {
     }
 }
 
+impl<E> marbhttp_body::codec::CodecBodyErrorMap for VerifyDigestBodyError<E> {
+    type Error = marbhttp_body::codec::CodecBodyError<Self>;
+
+    #[inline(always)]
+    fn from_inner(err: Self) -> Self::Error {
+        marbhttp_body::codec::CodecBodyError::Inner(err)
+    }
+
+    #[inline(always)]
+    fn from_codec(err: marbhttp_body::codec::CodecError) -> Self::Error {
+        marbhttp_body::codec::CodecBodyError::Codec(err)
+    }
+}
+
 /// Streaming, `no_std` [`Body`] combinator verifying streamed data chunks in constant time against
 /// an RFC 9530 `Content-Digest` or `Repr-Digest` header at EOF.
 #[derive(Clone, Debug)]
