@@ -1,0 +1,83 @@
+-- Shared Stage 1 AnTT Prelude for mustafa-phd/mh formal protocol models.
+--
+-- Keeps `verification/antt/` 100% self-contained with zero external mounts while
+-- eliminating repeated propositional equality, boolean, option, list, and arithmetic
+-- boilerplate across all protocol verification modules.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+
+infix 4 ◌≡◌
+abbrev pub ◌≡◌ {ℓ} : {A : Type ℓ} → A → A → Type ℓ
+◌≡◌ {A = A} a b = (i : 𝕀) → A [ i = 0 ↦ a | i = 1 ↦ b ]
+
+abbrev pub refl {ℓ} : {A : Type ℓ} {a : A} → a ≡ a
+refl {a = a} = λ _. a
+
+infixr 20 ◌⊎◌
+pub data ◌⊎◌ {ℓ} (A B : Type ℓ) : Type ℓ where
+  inl : A → A ⊎ B
+  inr : B → A ⊎ B
+
+pub data Bool : Type 0 where
+  false true : Bool
+
+abbrev pub not : Bool → Bool
+not true = false
+not false = true
+
+infixl 35 ◌&&◌
+abbrev pub ◌&&◌ : Bool → Bool → Bool
+true && b = b
+false && _ = false
+
+infixl 30 ◌||◌
+abbrev pub ◌||◌ : Bool → Bool → Bool
+true || _ = true
+false || b = b
+
+abbrev pub cond {ℓ} : {A : Type ℓ} → Bool → A → A → A
+cond true x _ = x
+cond false _ y = y
+
+pub data Option (A : Type 0) : Type 0 where
+  none : Option A
+  some : A → Option A
+
+pub data List (A : Type 0) : Type 0 where
+  nil : List A
+  cons : A → List A → List A
+
+abbrev pub append : {A : Type 0} → List A → List A → List A
+append nil ys = ys
+append (cons x xs) ys = cons x (append xs ys)
+
+abbrev pub min_nat : ℕ → ℕ → ℕ
+min_nat a b = a - (a - b)
+
+abbrev pub max_nat : ℕ → ℕ → ℕ
+max_nat a b = a + (b - a)
+
+pub min_nat_bounds : (a b : ℕ) → (min_nat a b ≤ a) × (min_nat a b ≤ b)
+min_nat_bounds a b = (omega, omega)
+
+pub min_nat_left : (a b : ℕ) → a ≤ b → min_nat a b ≡ a
+min_nat_left a b h = omega
+
+pub min_nat_right : (a b : ℕ) → b ≤ a → min_nat a b ≡ b
+min_nat_right a b h = omega
+
+pub max_nat_bounds : (a b : ℕ) → (a ≤ max_nat a b) × (b ≤ max_nat a b)
+max_nat_bounds a b = (omega, omega)
+
+abbrev pub is_zero : ℕ → Bool
+is_zero zero = true
+is_zero (suc _) = false
+
+abbrev pub leb : ℕ → ℕ → Bool
+leb a b = is_zero (a - b)
+
+abbrev pub ltb : ℕ → ℕ → Bool
+ltb a b = leb (suc a) b
+
+abbrev pub eqb : ℕ → ℕ → Bool
+eqb a b = leb a b && leb b a

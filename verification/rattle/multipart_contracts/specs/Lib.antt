@@ -1,11 +1,23 @@
 from RattleGenerated.Prelude use
-    Bool, List, Some, [], cond, eqb, false, leb, length, not, true, ℕ, ◌&&◌, ◌-◌, ◌∷◌
+    Bool, List, Some, [], cond, eqb, false, leb, length, not, true, ℕ, ◌&&◌, ◌-◌, ◌||◌, ◌∷◌
 from native.List use get_elem?
 
-abbrev pub all_printable_ascii : List ℕ → Bool
-all_printable_ascii [] = true
-all_printable_ascii (b ∷ rest) =
-  cond (leb 32 b && leb b 126) (all_printable_ascii rest) false
+abbrev pub is_bchar_spec : ℕ → Bool
+is_bchar_spec b =
+  (leb 48 b && leb b 57)
+    || (leb 65 b && leb b 90)
+    || (leb 97 b && leb b 122)
+    || (leb 39 b && leb b 41)
+    || (leb 43 b && leb b 47)
+    || eqb b 32
+    || eqb b 58
+    || eqb b 61
+    || eqb b 63
+    || eqb b 95
+
+abbrev pub all_bchars : List ℕ → Bool
+all_bchars [] = true
+all_bchars (b ∷ rest) = cond (is_bchar_spec b) (all_bchars rest) false
 
 abbrev pub last_not_space : List ℕ → Bool
 last_not_space xs =
@@ -16,4 +28,4 @@ last_not_space xs =
 
 abbrev pub is_valid_boundary_spec : List ℕ → Bool
 is_valid_boundary_spec xs =
-  leb 1 (length xs) && leb (length xs) 70 && last_not_space xs && all_printable_ascii xs
+  leb 1 (length xs) && leb (length xs) 70 && last_not_space xs && all_bchars xs

@@ -1,0 +1,18 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.http2_h3_wave92_contracts.crate.given use effective_goaway_min_id-given
+from Rattle.http2_h3_wave92_contracts.specs use min_list_spec
+from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?
+
+abbrev pub effective_goaway_min_id {𝓁} : effective_goaway_min_id-given {𝓁, _}
+effective_goaway_min_id = record {
+  loop-i = λ now.
+    (now.n ≡ length now.queued_ids.now)
+    × (now.i ≤ now.n)
+    × (now.best ≤ now.initial_id)
+    × (min_list_spec now.best (drop now.i now.queued_ids.now) ≡ min_list_spec now.initial_id now.queued_ids.now)
+    × ((j : ℕ) → j < now.i → (v : ℕ) → get_elem? now.queued_ids.now j ≡ Some v → now.best ≤ v);
+  loop-i-measure = λ now. length now.queued_ids - now.i;
+}

@@ -1,7 +1,9 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.header_compression_contracts.crate.given use count_prefixed_int_continuations-given
+from Rattle.header_compression_contracts.crate.given use
+    count_prefixed_int_continuations-given,
+    decode_prefixed_int_slice-given
 from Rattle.header_compression_contracts.specs use count_cont_go, count_prefixed_int_continuations_spec
 from RattleGenerated.Prelude use drop, length, ◌*◌, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌
 
@@ -15,4 +17,14 @@ count_prefixed_int_continuations = record {
     × (count_cont_go now.i now.shift (drop now.i now.buf.now)
         ≡ count_prefixed_int_continuations_spec now.buf.now);
   loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub decode_prefixed_int_slice {𝓁} : decode_prefixed_int_slice-given {𝓁, _}
+decode_prefixed_int_slice = record {
+  loop-pos = λ now.
+    (1 ≤ now.pos)
+    × (now.pos ≤ length now.buf.now)
+    × (now.shift ≡ (now.pos - 1) * 7)
+    × (now.pos ≤ 11);
+  loop-pos-measure = λ now. length now.buf - now.pos;
 }

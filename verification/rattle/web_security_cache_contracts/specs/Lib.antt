@@ -1,0 +1,8 @@
+from RattleGenerated.Prelude use Bool, List, [], cond, eqb, false, leb, true, ℕ, ◌&&◌, ◌||◌, ◌∷◌
+
+abbrev pub is_csp_wire_byte : ℕ → Bool
+is_csp_wire_byte b = (leb 32 b && leb b 126) || eqb b 9
+
+abbrev pub all_csp_wire_bytes : List ℕ → Bool
+all_csp_wire_bytes [] = true
+all_csp_wire_bytes (b ∷ rest) = cond (is_csp_wire_byte b) (all_csp_wire_bytes rest) false

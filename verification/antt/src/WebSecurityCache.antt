@@ -16,34 +16,7 @@
 --       * CacheOptions, calculate_age, calculate_freshness_lifetime, is_cacheable_method
 
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
-
-infix 4 ◌≡◌
-abbrev pub ◌≡◌ {ℓ} : {A : Type ℓ} → A → A → Type ℓ
-◌≡◌ {A = A} a b = (i : 𝕀) → A [ i = 0 ↦ a | i = 1 ↦ b ]
-
-abbrev pub refl {ℓ} : {A : Type ℓ} {a : A} → a ≡ a
-refl {a = a} = λ _. a
-
-pub data Bool : Type 0 where
-  false true : Bool
-
-abbrev pub not : Bool → Bool
-not true = false
-not false = true
-
-infixl 35 ◌&&◌
-abbrev pub ◌&&◌ : Bool → Bool → Bool
-true && b = b
-false && b = false
-
-infixl 30 ◌||◌
-abbrev pub ◌||◌ : Bool → Bool → Bool
-true || b = true
-false || b = b
-
-abbrev pub cond {ℓ} : {A : Type ℓ} → Bool → A → A → A
-cond true x y = x
-cond false x y = y
+from mh_verify.Prelude use Bool, false, not, refl, true, ◌&&◌, ◌≡◌
 
 -- ---------------------------------------------------------------------------
 -- 1. CORS Policy Invariants (`marbhttp-header-secure/src/cors.rs`)

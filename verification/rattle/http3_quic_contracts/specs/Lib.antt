@@ -1,5 +1,5 @@
 from RattleGenerated.Prelude use
-    Bool, List, [], cond, false, leb, true, ℕ, ◌&&◌, ◌∷◌
+    Bool, List, [], cond, false, leb, true, ℕ, ◌∷◌
 
 abbrev pub is_monotone_noninc_from : ℕ → List ℕ → Bool
 is_monotone_noninc_from _ [] = true
