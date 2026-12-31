@@ -1,6 +1,6 @@
 use bench::httpbin_mh::serve_listener;
 use bench::loopback::{h2_connect_and_handshake, read_h2_frame, serve_h2_conn, serve_tcp_loop};
-use bench::{die_arg, parse_flags, parse_json_value, parse_usize_flag, percentile_us, read_pss_kib, read_rss_kib, take_flag_val, JVal};
+use bench::{die_arg, parse_flags, parse_json_value, parse_usize_flag, percentile_us, read_proc_pss_kib, read_proc_rss_kib, read_pss_kib, read_rss_kib, take_flag_val, JVal};
 use marbhttp_h2::H2Event;
 use marbhttp_h3::{
     decode_varint, encode_h3_frame, encode_quic_packet_header, encode_varint_into, parse_quic_packet_header, H3Config, H3Connection, H3Event, H3Frame, QpackDecoder, QpackEncoder, QpackScratch, QuicPacketHeader,
@@ -108,69 +108,6 @@ struct BenchMetric {
     server_pss_kib: u64,
     client_rss_kib: u64,
     client_pss_kib: u64,
-}
-
-fn read_proc_rss_kib(pid: Option<u32>) -> u64 {
-    #[cfg(target_os = "linux")]
-    {
-        if let Some(p) = pid {
-            if let Ok(status) = std::fs::read_to_string(format!("/proc/{p}/status")) {
-                for line in status.lines() {
-                    if let Some(rest) = line.strip_prefix("VmRSS:")
-                        && let Ok(kib) = rest.split_whitespace().next().unwrap_or("0").parse::<u64>()
-                    {
-                        return kib;
-                    }
-                }
-            }
-            0
-        } else {
-            read_rss_kib()
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = pid;
-        read_rss_kib()
-    }
-}
-
-fn read_proc_pss_kib(pid: Option<u32>) -> u64 {
-    #[cfg(target_os = "linux")]
-    {
-        if let Some(p) = pid {
-            if let Ok(rollup) = std::fs::read_to_string(format!("/proc/{p}/smaps_rollup")) {
-                for line in rollup.lines() {
-                    if let Some(rest) = line.strip_prefix("Pss:")
-                        && let Ok(kib) = rest.split_whitespace().next().unwrap_or("0").parse::<u64>()
-                    {
-                        return kib;
-                    }
-                }
-            }
-            if let Ok(smaps) = std::fs::read_to_string(format!("/proc/{p}/smaps")) {
-                let mut sum = 0u64;
-                for line in smaps.lines() {
-                    if let Some(rest) = line.strip_prefix("Pss:")
-                        && let Ok(kib) = rest.split_whitespace().next().unwrap_or("0").parse::<u64>()
-                    {
-                        sum = sum.saturating_add(kib);
-                    }
-                }
-                if sum > 0 {
-                    return sum;
-                }
-            }
-            0
-        } else {
-            read_pss_kib()
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = pid;
-        read_pss_kib()
-    }
 }
 
 struct MetricContext {
