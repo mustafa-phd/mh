@@ -122,7 +122,7 @@ pub const fn canonical_reason(status: u16) -> &'static str {
         _ => canonical_reason_rest(status),
     }
 }
-#[inline(always)]
+#[inline]
 fn validate_one_header<'a, const PREVALIDATED: bool>(
     name: &'a [u8], value: &'a [u8], fr: &mut FramingState, cfg: &SecureConfig, (is_req, version, may_have_us): (bool, u8, bool), host_val: &mut Option<&'a [u8]>,
 ) -> Result<(), SecureError> {

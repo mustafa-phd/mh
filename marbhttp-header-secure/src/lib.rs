@@ -346,10 +346,18 @@ pub mod _swar {
     }
     #[doc = "Lowercase ASCII hexadecimal digit lookup table."]
     pub const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+    #[doc = "Static lowercase ASCII hexadecimal digit lookup table."]
+    pub static HEX_LOWER_STATIC: [u8; 16] = *HEX_LOWER;
     #[doc = "Uppercase ASCII hexadecimal digit lookup table."]
     pub const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
     #[doc = "Static uppercase ASCII hexadecimal digit lookup table."]
     pub static HEX_UPPER_STATIC: [u8; 16] = *HEX_UPPER;
+    #[doc = "Static two-digit ASCII decimal pair lookup table (`\"00\"..=\"99\"`)."]
+    pub static DEC_PAIRS_STATIC: [u8; 200] = *super::DEC_PAIRS;
+    #[doc = "Shared static FIPS 180-4 SHA-256 round constants."]
+    pub use super::sig_crypto::SHA256_K;
+    #[doc = "Shared static FIPS 180-4 SHA-512 round constants."]
+    pub use super::sig_crypto::SHA512_K;
     #[doc = "Returns a SWAR bitmask with bit 7 set in each lane of `w` equal to `c`."]
     #[inline(always)]
     pub const fn word_has_mask(w: u64, c: u8) -> u64 {
@@ -632,7 +640,7 @@ pub mod _swar {
         scan_quoted_checked(s, i, is_ctl_byte, (), ()).ok().map(|(_, e, _)| e - 1)
     }
     #[doc = "Scans from `start` to the next unquoted `,` or end of `s`, skipping RFC 9110 quoted-strings."]
-    #[inline(always)]
+    #[inline]
     pub(crate) fn scan_comma_outside_quotes(s: &[u8], mut i: usize) -> Option<usize> {
         let len = s.len();
         while i < len {
@@ -684,7 +692,7 @@ pub mod _swar {
         }
     }
     #[doc = "Scans an RFC 9110 quoted-string body starting at `start` (after opening `\"`), returning `(inner, next_pos, had_escapes)`."]
-    #[inline(always)]
+    #[inline]
     pub fn scan_quoted_checked<E: Copy>(s: &[u8], start: usize, bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E) -> Result<(&[u8], usize, bool), E> {
         let (mut i, mut esc) = (start, false);
         loop {
@@ -1291,7 +1299,7 @@ pub(crate) fn scan_tchar_end(s: &[u8], i: usize) -> usize {
     _swar::scan_token_end(s, i)
 }
 #[doc(hidden)]
-#[inline(always)]
+#[inline]
 pub fn walk_quoted_chunks<'a, const UNESCAPE: bool, E: Copy>(raw: &'a [u8], bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E, mut on_slice: impl FnMut(&'a [u8]) -> Result<(), E>) -> Result<(), E> {
     let mut i = 0usize;
     while i < raw.len() {
@@ -1319,7 +1327,7 @@ pub fn walk_quoted_chunks<'a, const UNESCAPE: bool, E: Copy>(raw: &'a [u8], bad:
     Ok(())
 }
 #[doc(hidden)]
-#[inline(always)]
+#[inline]
 pub fn unescape_quoted_to_sink<S: ByteSink + ?Sized, E: Copy + From<SinkOverflow>>(raw: &[u8], bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E, out: &mut S) -> Result<usize, E> {
     if out.is_unbounded() {
         out.reserve(raw.len());
@@ -1328,7 +1336,7 @@ pub fn unescape_quoted_to_sink<S: ByteSink + ?Sized, E: Copy + From<SinkOverflow
 }
 pub(crate) const DEC_PAIRS: &[u8; 200] =
     b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
-pub(crate) static DEC_PAIRS_STATIC: [u8; 200] = *DEC_PAIRS;
+pub(crate) use _swar::DEC_PAIRS_STATIC;
 #[inline(always)]
 pub(crate) fn fmt_u64_back(mut u: u64, buf: &mut [u8]) -> usize {
     let mut i = buf.len();
@@ -1430,7 +1438,7 @@ pub(crate) fn parse_u64_decimal<E: Copy>(b: &[u8], bad_digit: E, overflow: E) ->
     }
     Ok(v)
 }
-#[inline(always)]
+#[inline]
 pub(crate) fn write_raw_quoted<S: ByteSink + ?Sized, E: Copy + From<SinkOverflow>>(val: &[u8], bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E, out: &mut S) -> Result<(), E> {
     out.try_push(b'"')?;
     walk_quoted_chunks::<false, _>(val, bad, ctl_err, syn_err, |seg| Ok(out.try_extend_from_slice(seg)?))?;
@@ -1474,7 +1482,7 @@ impl<'a> StreamCursor<'a> {
     pub const fn new(rest: &'a [u8]) -> Self {
         Self { rest, started: false, done: false }
     }
-    #[inline(always)]
+    #[inline]
     pub fn step<T, E>(&mut self, empty_err: Option<E>, f: impl FnOnce(&'a [u8]) -> Result<(T, Option<&'a [u8]>), E>) -> Option<Result<T, E>> {
         if self.done {
             return None;

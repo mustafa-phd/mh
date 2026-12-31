@@ -29,7 +29,8 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 // SHA-256 (FIPS 180-4) & HMAC-SHA256 (RFC 2104)
 // ============================================================================
 
-const SHA256_K: [u32; 64] = [
+/// FIPS 180-4 SHA-256 round constants.
+pub static SHA256_K: [u32; 64] = [
     0x428a_2f98,
     0x7137_4491,
     0xb5c0_fbcf,
@@ -243,7 +244,8 @@ pub fn verify_hmac_sha256(key: &[u8], msg: &[u8], mac: &[u8]) -> bool {
 // SHA-512 (FIPS 180-4) & HMAC-SHA512 (RFC 2104)
 // ============================================================================
 
-const SHA512_K: [u64; 80] = [
+/// FIPS 180-4 SHA-512 round constants.
+pub static SHA512_K: [u64; 80] = [
     0x428a_2f98_d728_ae22,
     0x7137_4491_23ef_65cd,
     0xb5c0_fbcf_ec4d_3b2f,
@@ -771,7 +773,7 @@ impl Point {
 }
 
 /// Group order `L = 2^252 + 27742317777372353535851937790883648493` in 4 little-endian `u64` limbs.
-const SCALAR_L: [u64; 4] = [0x5812_631a_5cf5_d3ed, 0x14de_f9de_a2f7_9cd6, 0x0000_0000_0000_0000, 0x1000_0000_0000_0000];
+static SCALAR_L: [u64; 4] = [0x5812_631a_5cf5_d3ed, 0x14de_f9de_a2f7_9cd6, 0x0000_0000_0000_0000, 0x1000_0000_0000_0000];
 
 /// Returns `true` iff the 256-bit little-endian scalar is strictly less than `L`.
 fn scalar_is_canonical(s: &[u8; 32]) -> bool {
