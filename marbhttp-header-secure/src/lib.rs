@@ -84,7 +84,7 @@ pub mod uri;
 mod validate;
 pub mod websocket;
 #[cfg(feature = "alloc")]
-pub use altsvc::{AltSvcCache, AltSvcCacheConfig, CachedAltSvc, OriginKey};
+pub use altsvc::{AltSvcCache, AltSvcCacheConfig, CachedAltSvc, OriginKey, OriginKeyRef};
 pub use binary_http::RequestMethod;
 pub use codec::{capsule, prefixed_int, varint, IndexingMode};
 pub use early_data::{EarlyData, EarlyDataDecision, EarlyDataError, EarlyDataPolicy, EarlyDataRequest, TooEarlyReason};
@@ -113,7 +113,10 @@ pub use http1_encode::{
 };
 pub use known_header::{classify_known_header, is_hop_by_hop_header, is_hop_by_hop_known, is_protected_connection_target, is_protected_forwarding_header, HeaderIndex, IndexedHeaderValuesIter, KnownHeader};
 #[cfg(feature = "alloc")]
-pub use pool::{AcquireOutcome, AltSvcPoolDecision, ConnectionPool, MuxAcquireOutcome, MuxConnId, MuxConnState, MuxPoolStats, MuxReleaseOutcome, PoolConfig, PoolError, PoolKey, PoolStats, ReuseOrder};
+pub use pool::{
+    AcquireOutcome, AltSvcPoolDecision, ConnectionPool, DialFinishOutcome, DialOutcome, MuxAcquireOutcome, MuxConnId, MuxConnState, MuxPoolStats, MuxReleaseOutcome, PoolConfig, PoolError, PoolKey, PoolKeyRef, PoolStats,
+    ReuseOrder,
+};
 pub use priority::{sfv, ExtensiblePriority};
 pub use range::{format_content_range, format_unsatisfied_content_range, parse_content_range, ContentRange, RangeError, ResolvedByteRange};
 #[cfg(feature = "alloc")]
