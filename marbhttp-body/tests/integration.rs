@@ -39,6 +39,9 @@ mod scripted_reader;
 #[cfg(feature = "std")]
 #[path = "common/short_writer.rs"]
 mod short_writer;
+#[cfg(feature = "std")]
+#[path = "common/std_helpers.rs"]
+mod std_helpers;
 #[path = "common/test_sink.rs"]
 mod test_sink;
 

@@ -32,7 +32,7 @@ use {
 };
 
 #[cfg(feature = "alloc")]
-fn assert_send<T: Send>() {}
+use crate::body_drain::assert_send;
 
 #[cfg(feature = "alloc")]
 fn compress_deflate_gzip(data: &[u8]) -> alloc::vec::Vec<u8> {

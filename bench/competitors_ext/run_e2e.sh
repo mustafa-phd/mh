@@ -26,21 +26,8 @@ Options:
 EOF
 }
 
-native_rustflags() {
-    local base="${1:-}"
-    case " ${base} " in
-        *"target-cpu="*|*"target-feature="*)
-            printf '%s' "${base}"
-            ;;
-        *)
-            if [[ -n "${base}" ]]; then
-                printf '%s -C target-cpu=native' "${base}"
-            else
-                printf '%s' "-C target-cpu=native"
-            fi
-            ;;
-    esac
-}
+# shellcheck source=bench/competitors_ext/common.sh
+source "${SCRIPT_DIR}/common.sh"
 
 run_e2e_main() {
     local iters="200"
