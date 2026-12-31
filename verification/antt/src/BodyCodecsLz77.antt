@@ -10,16 +10,7 @@
 --   - marbhttp-body/src/multipart.rs::MultipartDecoder
 
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
-
-infix 4 ◌≡◌
-abbrev pub ◌≡◌ {ℓ} : {A : Type ℓ} → A → A → Type ℓ
-◌≡◌ {A = A} a b = (i : 𝕀) → A [ i = 0 ↦ a | i = 1 ↦ b ]
-
-abbrev pub refl {ℓ} : {A : Type ℓ} {a : A} → a ≡ a
-refl {a = a} = λ _. a
-
-abbrev pub min_nat : ℕ → ℕ → ℕ
-min_nat a b = a - (a - b)
+from mh_verify.Prelude use min_nat, refl, ◌≡◌
 
 -- ---------------------------------------------------------------------------
 -- 1. RFC 8878 Zstd Frame & Block Decoding Bounds (`marbhttp-body/src/zstd.rs::ZstdDecoder`)
@@ -122,3 +113,25 @@ pub multipart_tail_holdback_progress :
     → boundary_len + 4 < avail
     → (1 ≤ avail - (boundary_len + 4)) × (avail - (boundary_len + 4) < avail)
 multipart_tail_holdback_progress avail boundary_len h = (omega, omega)
+
+-- Theorem 7 (`marbhttp-body/src/codec.rs::oneshot_lz77_scan_chunked`):
+-- Clamping each chunked LZ77 window to `scan_end = min_nat (base + 65534) end` guarantees
+-- `base <= scan_end <= end` and every relative slot `(pos - base) + 1 <= 65535` fits in `u16`.
+pub oneshot_lz77_chunked_window_u16_safe :
+    (base pos end : ℕ)
+    → base ≤ pos
+    → pos < min_nat (base + 65534) end
+    → (pos < end) × ((pos - base) + 1 ≤ 65535)
+oneshot_lz77_chunked_window_u16_safe base pos end hbp hpe = (omega, omega)
+
+-- Theorem 8 (`marbhttp-body/src/zstd.rs::MAX_HUFF_BITS` & `marbhttp-body/src/brotli.rs::BrotliDecoder`):
+-- Valid Zstd Huffman bit lengths (`1 <= bits <= 11`) and Brotli `WBITS` (`10 <= wbits <= 24`)
+-- stay strictly below shift overflow thresholds (`< 32`).
+pub zstd_brotli_bit_widths_safe :
+    (huff_bits wbits : ℕ)
+    → 1 ≤ huff_bits
+    → huff_bits ≤ 11
+    → 10 ≤ wbits
+    → wbits ≤ 24
+    → (huff_bits < 32) × (wbits < 32)
+zstd_brotli_bit_widths_safe huff_bits wbits h1 h11 w10 w24 = (omega, omega)

@@ -1,0 +1,114 @@
+// Stage 2 Rattle specification & contract module for Waves 92-94 HTTP/2 & HTTP/3
+// state machines: HpackStreamState streaming CONTINUATION decoder, PendingReply
+// GOAWAY/RST tracking, QPACK InlineStreamSlot & DynIndexPair scaling cap,
+// stalled-stream O(1) swap-remove, and large DATA frame chunking
+// (`marbhttp-h2/src/hpack/decode.rs::HpackStreamState`,
+// `marbhttp-h2/src/conn/inbound.rs`,
+// `marbhttp-h3/src/qpack_enc.rs`,
+// `marbhttp-h3/src/transport.rs`).
+//
+// Zero proof shortcuts; every function declares complete `requires` and `ensures` contracts.
+
+#![targets("x86_64-linux")]
+
+ghost { from native.List use get_elem? as item_at };
+
+/// Models `HpackStreamState::finish_stream`: rejects any non-empty unconsumed tail.
+#[total]
+pub fn hpack_stream_finish_ok(tail_len: usize) -> bool
+    ensures { tail_len ≡ 0 → result ≡ true }
+    ensures { 0 < tail_len → result ≡ false }
+{
+    tail_len == 0
+}
+
+/// Models `HpackStreamState::decode_stream_fragment` incremental header list size accounting.
+#[total]
+pub fn hpack_stream_account_entry(
+    decoded_list_size: usize,
+    name_len: usize,
+    val_len: usize,
+    max_list_size: usize,
+) -> Option<usize>
+    requires { decoded_list_size ≤ max_list_size }
+    requires { name_len ≤ 1048576 }
+    requires { val_len ≤ 1048576 }
+    ensures { name_len + val_len + 32 > max_list_size - decoded_list_size → result ≡ None }
+    ensures { name_len + val_len + 32 ≤ max_list_size - decoded_list_size → result ≡ Some (decoded_list_size + name_len + val_len + 32) }
+{
+    let entry_sz = name_len + val_len + 32;
+    if entry_sz > max_list_size - decoded_list_size {
+        None
+    } else {
+        Some(decoded_list_size + entry_sz)
+    }
+}
+
+/// Models `DynIndexPair::grow_index_cold` power-of-two scaling cap (`<= 1 << 20` sets).
+#[total]
+pub fn qpack_dyn_index_next_sets(cur_sets: usize) -> Option<usize>
+    requires { 8 ≤ cur_sets }
+    requires { cur_sets ≤ 1048576 }
+    ensures { cur_sets > 524288 → result ≡ None }
+    ensures { cur_sets ≤ 524288 → result ≡ Some (cur_sets * 2) }
+{
+    if cur_sets > 524288 {
+        None
+    } else {
+        Some(cur_sets * 2)
+    }
+}
+
+/// Models `marbhttp-h3/src/transport.rs` stalled-stream O(1) swap-remove index validity:
+/// given `idx < len`, removing `idx` shrinks length to `len - 1` and moves `len - 1` into `idx`
+/// when `idx + 1 < len`.
+#[total]
+pub fn stalled_swap_remove_len(idx: usize, len: usize) -> Option<usize>
+    ensures { len ≤ idx → result ≡ None }
+    ensures { idx < len → result ≡ Some (len - 1) }
+{
+    if idx >= len {
+        None
+    } else {
+        Some(len - 1)
+    }
+}
+
+/// Models `marbhttp-h3/src/conn.rs` large DATA frame chunking against `max_frame_payload_size`.
+#[total]
+pub fn h3_data_chunk_size(remaining: usize, max_frame_payload: usize) -> usize
+    requires { 1 ≤ max_frame_payload }
+    ensures { result ≤ remaining }
+    ensures { result ≤ max_frame_payload }
+    ensures { 0 < remaining → 1 ≤ result }
+{
+    if remaining <= max_frame_payload {
+        remaining
+    } else {
+        max_frame_payload
+    }
+}
+
+/// Computes the minimum GOAWAY `last_stream_id` across a slice of queued `PendingReply`
+/// GOAWAY frames, guaranteeing the effective ID is `<=` every queued ID.
+#[total]
+pub fn effective_goaway_min_id(initial_id: u32, queued_ids: &[u32]) -> u32
+    ensures exact { result ≡ specs.min_list_spec initial_id queued_ids.now }
+    ensures le_initial { result ≤ initial_id }
+    ensures le_all {
+        (j : ℕ) → j < length queued_ids.now
+        → (v : ℕ) → item_at queued_ids.now j ≡ Some v → result ≤ v
+    }
+{
+    let n = queued_ids.len();
+    let mut best = initial_id;
+    let mut i: usize = 0;
+    while i < n {
+        let cur = queued_ids[i];
+        if cur < best {
+            best = cur;
+        }
+        i += 1;
+    }
+    best
+}

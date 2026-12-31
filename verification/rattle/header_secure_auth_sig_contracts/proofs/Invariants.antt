@@ -2,14 +2,17 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.header_secure_auth_sig_contracts.crate.given use
+    is_valid_token68_slice-given,
     validate_http_sig_covered_ids-given,
     validate_percent_encoding_slice-given
 from Rattle.header_secure_auth_sig_contracts.specs use
     all_distinct_spec,
+    all_t68_body,
     elem_not_in,
+    is_valid_token68_spec,
     valid_http_sig_ids_spec,
     valid_percent_encoding_spec
-from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
+from RattleGenerated.Prelude use Some, drop, length, take, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
 from native.List use get_elem?
 
 abbrev pub validate_percent_encoding_slice {𝓁} : validate_percent_encoding_slice-given {𝓁, _}
@@ -43,4 +46,18 @@ validate_http_sig_covered_ids = record {
         ≡ valid_http_sig_ids_spec now.ids.now)
     × ((k : ℕ) → now.i < k → k < now.j → get_elem? now.ids.now now.i ≢ get_elem? now.ids.now k);
   loop-j-measure = λ now. length now.ids - now.j;
+}
+
+abbrev pub is_valid_token68_slice {𝓁} : is_valid_token68_slice-given {𝓁, _}
+is_valid_token68_slice = record {
+  loop-n = λ now.
+    (now.n ≤ length now.buf.now)
+    × ((k : ℕ) → now.n ≤ k → k < length now.buf.now → get_elem? now.buf.now k ≡ Some 61);
+  loop-n-measure = λ now. now.n;
+  loop-i = λ now.
+    (1 ≤ now.n)
+    × (now.n ≤ length now.buf.now)
+    × (now.i ≤ now.n)
+    × (all_t68_body (drop now.i (take now.n now.buf.now)) ≡ is_valid_token68_spec now.buf.now);
+  loop-i-measure = λ now. now.n - now.i;
 }

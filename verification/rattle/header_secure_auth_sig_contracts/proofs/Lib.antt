@@ -67,7 +67,7 @@ validate_percent_encoding_slice-returns-clause-exact known =
 pub validate_http_sig_covered_ids-returns-clause-distinct {𝓁} :
     validate_http_sig_covered_ids-returns-clause-distinct-goal {𝓁}
 validate_http_sig_covered_ids-returns-clause-distinct known _ i j hlt hhi =
-  grind (elements, lengths, known.loop-i.invariant.4 i j hlt hlt hhi)
+  grind (elements, lengths, known.loop-i.invariant.4 i j omega hlt hhi)
 
 pub validate_http_sig_covered_ids-returns-clause-exact {𝓁} :
     validate_http_sig_covered_ids-returns-clause-exact-goal {𝓁}

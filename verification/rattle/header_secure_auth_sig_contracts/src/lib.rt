@@ -148,3 +148,160 @@ pub fn validate_http_sig_covered_ids(ids: &[u64]) -> bool
     }
     true
 }
+
+/// Exact RFC 9110 §11.2 `token68` body byte predicate (`ALPHA / DIGIT / "-" / "." / "_" / "~" / "+" / "/"`)
+/// matching `marbhttp-header-secure/src/auth.rs::is_valid_token68`.
+#[total]
+pub fn is_token68_body_byte(b: u8) -> bool
+    ensures { result ≡ specs.is_t68_body_spec b }
+{
+    (b >= 48 && b <= 57)
+        || (b >= 65 && b <= 90)
+        || (b >= 97 && b <= 122)
+        || b == 45
+        || b == 46
+        || b == 95
+        || b == 126
+        || b == 43
+        || b == 47
+}
+
+/// Validates RFC 9110 §11.2 `token68 = 1*(t68-body) *"="` matching
+/// `marbhttp-header-secure/src/auth.rs::is_valid_token68`.
+#[total]
+pub fn is_valid_token68_slice(buf: &[u8]) -> bool
+    ensures exact { result ≡ specs.is_valid_token68_spec buf.now }
+    ensures empty_rejected { length buf.now ≡ 0 → result ≡ false }
+{
+    let mut n = buf.len();
+    while n > 0 && buf[n - 1] == 61 {
+        n -= 1;
+    }
+    if n == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n {
+        if !is_token68_body_byte(buf[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Validates standard Base64 input length and trailing `'='` padding count (`0`, `1`, or `2`),
+/// matching `marbhttp-header-secure/src/base64.rs::pad_len`.
+#[total]
+pub fn base64_pad_len(buf: &[u8]) -> Option<usize>
+    ensures { length buf.now ≡ 0 → result ≡ None }
+    ensures { length buf.now % 4 ≢ 0 → result ≡ None }
+    ensures { (p : ℕ) → result ≡ Some p → p ≤ 2 }
+{
+    let len = buf.len();
+    if len == 0 || (len % 4) != 0 {
+        return None;
+    }
+    let last_eq: usize = if buf[len - 1] == 61 { 1 } else { 0 };
+    let prev_eq: usize = if buf[len - 2] == 61 { 1 } else { 0 };
+    let pad = last_eq + prev_eq;
+    if pad == 1 && prev_eq == 1 {
+        None
+    } else {
+        Some(pad)
+    }
+}
+
+/// Computes exact decoded byte length `(encoded_len / 4) * 3 - pad` for standard Base64
+/// matching `marbhttp-header-secure/src/auth.rs::decode_basic_into`.
+#[total]
+pub fn base64_decoded_len(encoded_len: usize, pad: usize) -> Option<usize>
+    requires { pad ≤ 2 }
+    ensures { encoded_len ≡ 0 → result ≡ None }
+    ensures { encoded_len % 4 ≢ 0 → result ≡ None }
+    ensures { 0 < encoded_len → encoded_len % 4 ≡ 0 → result ≡ Some ((encoded_len / 4) * 3 - pad) }
+{
+    if encoded_len == 0 || (encoded_len % 4) != 0 {
+        None
+    } else {
+        Some((encoded_len / 4) * 3 - pad)
+    }
+}
+
+/// Validates canonical zero trailing bits for Base64 padding (`pad == 2`: low 4 bits zero;
+/// `pad == 1`: low 2 bits zero), matching `marbhttp-header-secure/src/base64.rs::trailing_bits_ok`.
+#[total]
+pub fn base64_trailing_bits_ok(sextet: u8, pad: usize) -> bool
+    requires { sextet < 64 }
+    requires { pad ≤ 2 }
+    ensures { pad ≡ 0 → result ≡ true }
+    ensures { pad ≡ 1 → result ≡ eqb (bit_and sextet 3) 0 }
+    ensures { pad ≡ 2 → result ≡ eqb (bit_and sextet 15) 0 }
+{
+    if pad == 2 {
+        (sextet & 15) == 0
+    } else if pad == 1 {
+        (sextet & 3) == 0
+    } else {
+        true
+    }
+}
+
+/// Validates RFC 7617 Basic credential `user_id:password` colon split bounds and
+/// error-path zeroize slice length `out[..out_len]` matching
+/// `marbhttp-header-secure/src/auth.rs::decode_basic_into`.
+#[total]
+pub fn basic_cred_split_bounds(colon_idx: usize, out_len: usize, buf_cap: usize) -> bool
+    requires { out_len ≤ buf_cap }
+    ensures { out_len ≤ colon_idx → result ≡ false }
+    ensures { colon_idx < out_len → result ≡ true }
+    ensures { result ≡ true → (colon_idx + 1 ≤ out_len) × (out_len ≤ buf_cap) }
+{
+    colon_idx < out_len
+}
+
+/// Validates `auth.rs::encode_basic_into` stack-buffer zeroize bound (`user_len + 1 + pass_len <= 60`).
+#[total]
+pub fn basic_encode_stack_zeroize_bound(user_len: usize, pass_len: usize) -> bool
+    requires { user_len ≤ 1048576 }
+    requires { pass_len ≤ 1048576 }
+    ensures { user_len + 1 + pass_len ≤ 60 → result ≡ true }
+    ensures { 60 < user_len + 1 + pass_len → result ≡ false }
+{
+    user_len + 1 + pass_len <= 60
+}
+
+/// Validates RFC 9421 HTTP-Sig signature timestamp window (`created <= expires` when both present),
+/// matching `marbhttp-header-secure/src/http_sig.rs::SignatureParams`.
+#[total]
+pub fn http_sig_created_expires_valid(has_created: bool, created: u64, has_expires: bool, expires: u64) -> bool
+    ensures { has_created ≡ true → has_expires ≡ true → expires < created → result ≡ false }
+    ensures { has_created ≡ true → has_expires ≡ true → created ≤ expires → result ≡ true }
+    ensures { has_created ≡ false → result ≡ true }
+    ensures { has_expires ≡ false → result ≡ true }
+{
+    !(has_created && has_expires) || created <= expires
+}
+
+/// Bounds RFC 9421 canonical signature-base line length (`name_len + 5 + val_len <= max_out`)
+/// for `"<component>": <value>\n` formatting in `marbhttp-header-secure/src/http_sig.rs`.
+#[total]
+pub fn http_sig_canonical_line_fits(
+    used: usize,
+    name_len: usize,
+    val_len: usize,
+    max_out: usize,
+) -> Option<usize>
+    requires { used ≤ max_out }
+    requires { name_len ≤ 65536 }
+    requires { val_len ≤ 65536 }
+    ensures { name_len + val_len + 5 > max_out - used → result ≡ None }
+    ensures { name_len + val_len + 5 ≤ max_out - used → result ≡ Some (used + name_len + val_len + 5) }
+{
+    let need = name_len + val_len + 5;
+    if need > max_out - used {
+        None
+    } else {
+        Some(used + need)
+    }
+}

@@ -5,46 +5,45 @@ from Prim.Native.Nat use suc
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, has_some
 from Rattle.multipart_contracts.crate.needs use
+    validate_boundary_slice-returns-clause-bchars_only-goal,
     validate_boundary_slice-returns-clause-exact-goal,
-    validate_boundary_slice-returns-clause-no_trailing_space-goal,
-    validate_boundary_slice-returns-clause-printable-goal
-from Rattle.multipart_contracts.specs use all_printable_ascii
+    validate_boundary_slice-returns-clause-no_trailing_space-goal
+from Rattle.multipart_contracts.specs use all_bchars, is_bchar_spec
 from RattleGenerated.Prelude use List, Some, drop, false, length, true, ℕ, ◌<◌, ◌≡◌, ◌≤◌
 from native.List use elements, get_elem?, lengths
 
-pub all_printable_step_ok :
+pub all_bchars_step_ok :
     (xs : List ℕ) (i b : ℕ)
     → i < length xs
     → get_elem? xs i ≡ Some b
-    → 32 ≤ b
-    → b ≤ 126
-    → all_printable_ascii (drop i xs) ≡ all_printable_ascii (drop (suc i) xs)
-all_printable_step_ok xs i b hlt hget hlo hhi =
-  grind (drop_next xs i b hget, hlo, hhi)
+    → is_bchar_spec b ≡ true
+    → all_bchars (drop i xs) ≡ all_bchars (drop (suc i) xs)
+all_bchars_step_ok xs i b hlt hget hok =
+  grind (drop_next xs i b hget, hok)
 
-pub all_printable_step_bad :
+pub all_bchars_step_bad :
     (xs : List ℕ) (i b : ℕ)
     → i < length xs
     → get_elem? xs i ≡ Some b
-    → (b < 32 → all_printable_ascii (drop i xs) ≡ false)
-      × (126 < b → all_printable_ascii (drop i xs) ≡ false)
-all_printable_step_bad xs i b hlt hget =
-  (λ hlo. grind (drop_next xs i b hget, hlo), λ hhi. grind (drop_next xs i b hget, hhi))
+    → is_bchar_spec b ≡ false
+    → all_bchars (drop i xs) ≡ false
+all_bchars_step_bad xs i b hlt hget hbad =
+  grind (drop_next xs i b hget, hbad)
 
-pub all_printable_done :
+pub all_bchars_done :
     (xs : List ℕ) (i : ℕ)
     → length xs ≤ i
-    → all_printable_ascii (drop i xs) ≡ true
-all_printable_done xs i hge = grind (lengths, hge)
+    → all_bchars (drop i xs) ≡ true
+all_bchars_done xs i hge = grind (lengths, hge)
 
 pub ruleset default_tactic = (
     auto, with_elements, with_lists, elements, lengths, at_bound, drop_next, has_some,
-    all_printable_step_ok, all_printable_step_bad, all_printable_done
+    all_bchars_step_ok, all_bchars_step_bad, all_bchars_done
 )
 
-pub validate_boundary_slice-returns-clause-printable {𝓁} :
-    validate_boundary_slice-returns-clause-printable-goal {𝓁}
-validate_boundary_slice-returns-clause-printable known _ j hlt b hget =
+pub validate_boundary_slice-returns-clause-bchars_only {𝓁} :
+    validate_boundary_slice-returns-clause-bchars_only-goal {𝓁}
+validate_boundary_slice-returns-clause-bchars_only known _ j hlt b hget =
   grind (elements, lengths, known.loop-i.invariant.6 j hlt b hget)
 
 pub validate_boundary_slice-returns-clause-no_trailing_space {𝓁} :

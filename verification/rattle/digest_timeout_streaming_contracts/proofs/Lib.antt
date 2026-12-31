@@ -1,0 +1,42 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, has_some
+from Rattle.digest_timeout_streaming_contracts.crate.needs use
+    find_line_feed_slice-returns-clause-exact-goal,
+    find_line_feed_slice-returns-clause-stop_or_end-goal
+from Rattle.digest_timeout_streaming_contracts.specs use find_lf_go
+from RattleGenerated.Prelude use List, Some, drop, length, ℕ, ◌<◌, ◌≡◌, ◌≢◌
+from native.List use elements, get_elem?, lengths
+
+pub find_lf_step_hit :
+    (xs : List ℕ) (i : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some 10
+    → find_lf_go i (drop i xs) ≡ i
+find_lf_step_hit xs i hlt hget = grind (drop_next xs i 10 hget)
+
+pub find_lf_step_miss :
+    (xs : List ℕ) (i b : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some b
+    → b ≢ 10
+    → find_lf_go i (drop i xs) ≡ find_lf_go (suc i) (drop (suc i) xs)
+find_lf_step_miss xs i b hlt hget hne = grind (drop_next xs i b hget, hne)
+
+pub ruleset default_tactic = (
+    auto, with_elements, with_lists, elements, lengths, at_bound, drop_next, has_some,
+    find_lf_step_hit, find_lf_step_miss
+)
+
+pub find_line_feed_slice-returns-clause-stop_or_end {𝓁} :
+    find_line_feed_slice-returns-clause-stop_or_end-goal {𝓁}
+find_line_feed_slice-returns-clause-stop_or_end known =
+  grind (elements, lengths, known.loop-i.invariant)
+
+pub find_line_feed_slice-returns-clause-exact {𝓁} :
+    find_line_feed_slice-returns-clause-exact-goal {𝓁}
+find_line_feed_slice-returns-clause-exact known =
+  grind (default_tactic, known.loop-i.invariant)

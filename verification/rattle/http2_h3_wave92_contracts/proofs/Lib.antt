@@ -1,0 +1,34 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, has_some
+from Rattle.http2_h3_wave92_contracts.crate.needs use
+    effective_goaway_min_id-returns-clause-exact-goal,
+    effective_goaway_min_id-returns-clause-le_all-goal
+from Rattle.http2_h3_wave92_contracts.specs use min_list_spec
+from RattleGenerated.Prelude use List, Some, drop, length, min, ℕ, ◌<◌, ◌≡◌
+from native.List use elements, get_elem?, lengths
+
+pub min_list_step :
+    (xs : List ℕ) (i acc v : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some v
+    → min_list_spec acc (drop i xs) ≡ min_list_spec (min acc v) (drop (suc i) xs)
+min_list_step xs i acc v hlt hget = grind (drop_next xs i v hget)
+
+pub ruleset default_tactic = (
+    auto, with_elements, with_lists, elements, lengths, at_bound, drop_next, has_some,
+    min_list_step
+)
+
+pub effective_goaway_min_id-returns-clause-le_all {𝓁} :
+    effective_goaway_min_id-returns-clause-le_all-goal {𝓁}
+effective_goaway_min_id-returns-clause-le_all known j hlt v hget =
+  grind (elements, lengths, known.loop-i.invariant.4 j hlt v hget)
+
+pub effective_goaway_min_id-returns-clause-exact {𝓁} :
+    effective_goaway_min_id-returns-clause-exact-goal {𝓁}
+effective_goaway_min_id-returns-clause-exact known =
+  grind (default_tactic, known.loop-i.invariant)

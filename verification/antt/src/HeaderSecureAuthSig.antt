@@ -14,25 +14,7 @@
 --   - marbhttp-header-secure/src/http_sig.rs::SignatureInputEntry
 
 from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
-
-infix 4 ◌≡◌
-abbrev pub ◌≡◌ {ℓ} : {A : Type ℓ} → A → A → Type ℓ
-◌≡◌ {A = A} a b = (i : 𝕀) → A [ i = 0 ↦ a | i = 1 ↦ b ]
-
-abbrev pub refl {ℓ} : {A : Type ℓ} {a : A} → a ≡ a
-refl {a = a} = λ _. a
-
-pub data Bool : Type 0 where
-  false true : Bool
-
-abbrev pub not : Bool → Bool
-not true = false
-not false = true
-
-infixl 35 ◌&&◌
-abbrev pub ◌&&◌ : Bool → Bool → Bool
-true && b = b
-false && b = false
+from mh_verify.Prelude use Bool, false, not, refl, true, ◌&&◌, ◌||◌, ◌≡◌
 
 -- ---------------------------------------------------------------------------
 -- 1. RFC 3986 IPv4, IPv6, and Percent-Decoding Bounds
@@ -138,3 +120,34 @@ pub http_sig_covered_component_cap :
     → count < MAX_COVERED_COMPONENTS
     → suc count ≤ 64
 http_sig_covered_component_cap count h = omega
+
+-- Theorem 8 (`marbhttp-header-secure/src/auth.rs::decode_basic_into`):
+-- Standard Base64 decoding of `4 * q` bytes (`q >= 1`) with `pad <= 2` produces
+-- `expected_len = 3 * q - pad` satisfying `1 <= expected_len <= 3 * q` and fitting
+-- inside any caller buffer `out_cap >= expected_len` (zeroizing `out[..out_len]` on error).
+pub basic_base64_decoded_len_bounds :
+    (q pad out_cap : ℕ)
+    → 1 ≤ q
+    → pad ≤ 2
+    → 3 * q - pad ≤ out_cap
+    → (1 ≤ 3 * q - pad) × (3 * q - pad ≤ 3 * q) × (3 * q - pad ≤ out_cap)
+basic_base64_decoded_len_bounds q pad out_cap hq hpad hcap = (omega, omega, hcap)
+
+-- Theorem 9 (`marbhttp-header-secure/src/auth.rs::encode_basic_into`):
+-- When `user_len + 1 + pass_len <= 60`, the stack buffer `[0u8; 60]` holds both
+-- `user_id`, `':'`, and `password` strictly in bounds with `user_len < total <= 60`.
+pub basic_encode_stack_zeroize_bounds :
+    (user_len pass_len : ℕ)
+    → user_len + 1 + pass_len ≤ 60
+    → (user_len < user_len + 1 + pass_len) × (user_len + 1 + pass_len ≤ 60)
+basic_encode_stack_zeroize_bounds user_len pass_len h = (omega, h)
+
+-- Theorem 10 (`marbhttp-header-secure/src/http_sig.rs::SignatureParams`):
+-- Appending a canonical signature-base line `"<name>": <val>\n` of length `name_len + val_len + 5`
+-- preserves the output buffer bound `used + need <= max_out`.
+pub http_sig_canonical_line_bound :
+    (used name_len val_len max_out : ℕ)
+    → used ≤ max_out
+    → name_len + val_len + 5 ≤ max_out - used
+    → used + (name_len + val_len + 5) ≤ max_out
+http_sig_canonical_line_bound used name_len val_len max_out hu hn = omega

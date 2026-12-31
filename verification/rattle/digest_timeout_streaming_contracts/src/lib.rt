@@ -1,0 +1,99 @@
+// Stage 2 Rattle specification & contract module for RFC 9530 Digest verification,
+// TimeoutBody deadline enforcement, and SSE / NDJSON / Form streaming limits
+// (`marbhttp-body-secure/src/digest.rs::VerifyDigestBody`,
+// `marbhttp-body-secure/src/timeout.rs`,
+// `marbhttp-body/src/sse.rs`,
+// `marbhttp-body/src/ndjson.rs`,
+// `marbhttp-body/src/form.rs`).
+//
+// Zero proof shortcuts; every function declares complete `requires` and `ensures` contracts.
+
+#![targets("x86_64-linux")]
+
+ghost { from native.List use get_elem? as item_at };
+
+/// Returns the fixed digest output byte length for RFC 9530 algorithms:
+/// `0 = SHA-256` (32 bytes), `1 = SHA-512` (64 bytes).
+#[total]
+pub fn digest_alg_output_len(alg: u8) -> Option<usize>
+    ensures { alg ≡ 0 → result ≡ Some 32 }
+    ensures { alg ≡ 1 → result ≡ Some 64 }
+    ensures { 2 ≤ alg → result ≡ None }
+{
+    if alg == 0 {
+        Some(32)
+    } else if alg == 1 {
+        Some(64)
+    } else {
+        None
+    }
+}
+
+/// Models `VerifyDigestBody` sticky terminal state transitions:
+/// `0 = Active`, `1 = Verified`, `2 = Mismatch`, `3 = InnerErr`.
+/// Events: `0 = Chunk`, `1 = EofMatch`, `2 = EofMismatch`, `3 = InnerErr`.
+#[total]
+pub fn verify_digest_step(state: u8, event: u8) -> u8
+    requires { state ≤ 3 }
+    requires { event ≤ 3 }
+    ensures { state ≡ 1 → result ≡ 1 }
+    ensures { state ≡ 2 → result ≡ 2 }
+    ensures { state ≡ 3 → result ≡ 3 }
+    ensures { state ≡ 0 → event ≡ 0 → result ≡ 0 }
+    ensures { state ≡ 0 → event ≡ 1 → result ≡ 1 }
+    ensures { state ≡ 0 → event ≡ 2 → result ≡ 2 }
+    ensures { state ≡ 0 → event ≡ 3 → result ≡ 3 }
+{
+    if state != 0 {
+        state
+    } else {
+        event
+    }
+}
+
+/// Enforces `TimeoutBody` total and idle deadline checks without underflow:
+/// returns `false` if either `now_ms > total_deadline_ms` or `now_ms > idle_deadline_ms`.
+#[total]
+pub fn timeout_within_deadlines(now_ms: u64, total_deadline_ms: u64, idle_deadline_ms: u64) -> bool
+    ensures { total_deadline_ms < now_ms → result ≡ false }
+    ensures { idle_deadline_ms < now_ms → result ≡ false }
+    ensures { now_ms ≤ total_deadline_ms → now_ms ≤ idle_deadline_ms → result ≡ true }
+{
+    now_ms <= total_deadline_ms && now_ms <= idle_deadline_ms
+}
+
+/// Enforces SSE / NDJSON / Form cumulative line or field byte budgets.
+#[total]
+pub fn streaming_budget_consume(used: usize, add: usize, max_bytes: usize) -> Option<usize>
+    requires { used ≤ max_bytes }
+    ensures { add > max_bytes - used → result ≡ None }
+    ensures { add ≤ max_bytes - used → result ≡ Some (used + add) }
+{
+    if add > max_bytes - used {
+        None
+    } else {
+        Some(used + add)
+    }
+}
+
+/// Scans an SSE / NDJSON slice starting at `start` for the first LF (`0x0a`) newline delimiter,
+/// returning its index or `buf.len()` if none occurs.
+#[total]
+pub fn find_line_feed_slice(buf: &[u8], start: usize) -> usize
+    requires { start ≤ length buf.now }
+    ensures exact { result ≡ specs.find_lf_spec buf.now start }
+    ensures bounds { (start ≤ result) × (result ≤ length buf.now) }
+    ensures stop_or_end {
+        (result ≡ length buf.now) ⊎ (item_at buf.now result ≡ Some 10)
+    }
+{
+    let n = buf.len();
+    let mut i = start;
+    while i < n {
+        if buf[i] == 10 {
+            return i;
+        }
+        i += 1;
+    }
+    n
+}

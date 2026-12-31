@@ -15,41 +15,8 @@
 --       * SecureMultipartConfig (strict_crlf, strict_no_underscores, max_header_name, part/body caps)
 
 from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
-
-infix 4 ◌≡◌
-abbrev pub ◌≡◌ {ℓ} : {A : Type ℓ} → A → A → Type ℓ
-◌≡◌ {A = A} a b = (i : 𝕀) → A [ i = 0 ↦ a | i = 1 ↦ b ]
-
-abbrev pub refl {ℓ} : {A : Type ℓ} {a : A} → a ≡ a
-refl {a = a} = λ _. a
-
-pub data Bool : Type 0 where
-  false true : Bool
-
-abbrev pub not : Bool → Bool
-not true = false
-not false = true
-
-infixl 35 ◌&&◌
-abbrev pub ◌&&◌ : Bool → Bool → Bool
-true && b = b
-false && b = false
-
-abbrev pub cond {ℓ} : {A : Type ℓ} → Bool → A → A → A
-cond true x y = x
-cond false x y = y
-
-pub data Option (A : Type 0) : Type 0 where
-  none : Option A
-  some : A → Option A
-
-pub data List (A : Type 0) : Type 0 where
-  nil : List A
-  cons : A → List A → List A
-
-abbrev pub append : {A : Type 0} → List A → List A → List A
-append nil ys = ys
-append (cons x xs) ys = cons x (append xs ys)
+from mh_verify.Prelude use
+    Bool, List, Option, append, cons, false, min_nat, nil, none, not, refl, some, true, ◌&&◌, ◌≡◌
 
 -- ---------------------------------------------------------------------------
 -- 1. RFC 2046 §5.1.1 Boundary Validation & Needle Length Bounds
@@ -236,10 +203,14 @@ pub data FieldVerdict : Type 0 where
 -- `allowlist_only`: reject unlisted fields
 -- `rule_cap`: `some cap` if field matched a rule with cap, `none` if unlisted
 -- `default_cap`: decoder's `config.max_part_body`
+-- Clamps per-field limits against `default_cap` via `min_nat rule_cap default_cap`.
+abbrev pub clamp_field_limit : ℕ → ℕ → ℕ
+clamp_field_limit rule_cap config_cap = min_nat rule_cap config_cap
+
 abbrev pub eval_field_policy : Bool → Option ℕ → ℕ → FieldVerdict
 eval_field_policy true none _ = fvRejectUnlisted
 eval_field_policy false none default_cap = fvAccept default_cap
-eval_field_policy _ (some rule_cap) default_cap = fvAccept rule_cap
+eval_field_policy _ (some rule_cap) default_cap = fvAccept (clamp_field_limit rule_cap default_cap)
 
 -- Theorem 6 (marbhttp-body/src/multipart.rs::MultipartFieldRules::allowlist):
 -- When `allowlist_only = true`, any unlisted field name is unconditionally rejected.
@@ -248,23 +219,49 @@ pub allowlist_rejects_unlisted :
 allowlist_rejects_unlisted default_cap = refl
 
 -- Theorem 7 (marbhttp-body/src/multipart.rs::MultipartConstraints::with_field_limit):
--- Clamping a per-field limit against `config.max_part_body` never exceeds `config.max_part_body`.
-pub field_limit_clamp_safe :
+-- Clamping a per-field limit against `config.max_part_body` never exceeds either
+-- `config_cap` or `rule_cap`, and preserves tighter limits exactly.
+pub field_limit_clamp_bounds :
     (rule_cap config_cap : ℕ)
-    → (rule_cap ≤ config_cap → rule_cap ≤ config_cap)
-      × (config_cap ≤ rule_cap → config_cap ≤ config_cap)
-field_limit_clamp_safe rule_cap config_cap = (λ h. h, λ _. omega)
+    → (clamp_field_limit rule_cap config_cap ≤ config_cap)
+      × (clamp_field_limit rule_cap config_cap ≤ rule_cap)
+field_limit_clamp_bounds rule_cap config_cap = (omega, omega)
+
+pub field_limit_clamp_tighter_preserved :
+    (rule_cap config_cap : ℕ)
+    → rule_cap ≤ config_cap
+    → clamp_field_limit rule_cap config_cap ≡ rule_cap
+field_limit_clamp_tighter_preserved rule_cap config_cap hle = omega
+
+pub field_limit_clamp_looser_capped :
+    (rule_cap config_cap : ℕ)
+    → config_cap ≤ rule_cap
+    → clamp_field_limit rule_cap config_cap ≡ config_cap
+field_limit_clamp_looser_capped rule_cap config_cap hge = omega
 
 -- Theorem 8 (marbhttp-body-secure/src/multipart.rs::SecureMultipartConfig):
--- Cumulative part count, per-part body, and total body budgets are preserved across each chunk.
+-- Effective boundary cap is `min_nat max_len 70`, and a valid boundary with `len <= cap`
+-- always yields a delimiter needle `"\r\n--" ++ boundary` fitting in the 74-byte buffer.
+pub effective_boundary_cap_bounded :
+    (max_len len : ℕ)
+    → 1 ≤ len
+    → len ≤ min_nat max_len MAX_BOUNDARY_LEN
+    → (len ≤ max_len) × (len ≤ MAX_BOUNDARY_LEN) × (len + 4 ≤ 74)
+effective_boundary_cap_bounded max_len len h1 hle = (omega, omega, omega)
+
+-- Cumulative part count, per-part body, and total body budgets remain bounded when
+-- stepping a chunk against a clamped per-field limit.
 pub multipart_budgets_preserved :
-    (parts max_parts part_body chunk part_cap total_body total_cap : ℕ)
+    (parts max_parts part_body chunk rule_cap config_cap total_body total_cap : ℕ)
     → parts < max_parts
-    → part_body + chunk ≤ part_cap
+    → part_body + chunk ≤ clamp_field_limit rule_cap config_cap
     → total_body + chunk ≤ total_cap
-    → (suc parts ≤ max_parts) × (part_body + chunk ≤ part_cap) × (total_body + chunk ≤ total_cap)
-multipart_budgets_preserved parts max_parts part_body chunk part_cap total_body total_cap hp hpb htb =
-  (omega, hpb, htb)
+    → (suc parts ≤ max_parts)
+      × (part_body + chunk ≤ config_cap)
+      × (part_body + chunk ≤ rule_cap)
+      × (total_body + chunk ≤ total_cap)
+multipart_budgets_preserved parts max_parts part_body chunk rule_cap config_cap total_body total_cap hp hpb htb =
+  (omega, omega, omega, htb)
 
 -- Theorem 9 (marbhttp-body-secure/src/multipart.rs::check_part_policy):
 -- Under `strict_no_underscores = true`, any part header name containing `_` is rejected.

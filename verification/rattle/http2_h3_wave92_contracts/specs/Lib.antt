@@ -1,0 +1,5 @@
+from RattleGenerated.Prelude use List, [], min, ℕ, ◌∷◌
+
+abbrev pub min_list_spec : ℕ → List ℕ → ℕ
+min_list_spec acc [] = acc
+min_list_spec acc (x ∷ rest) = min_list_spec (min acc x) rest

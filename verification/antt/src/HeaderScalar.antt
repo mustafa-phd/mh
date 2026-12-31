@@ -22,13 +22,7 @@
 --   - [ ] Bind parse_compat_in_place backward expansion to verification/rattle/header_contracts/
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
-
-infix 4 ◌≡◌
-abbrev pub ◌≡◌ {ℓ} : {A : Type ℓ} → A → A → Type ℓ
-◌≡◌ {A = A} a b = (i : 𝕀) → A [ i = 0 ↦ a | i = 1 ↦ b ]
-
-abbrev pub refl {ℓ} : {A : Type ℓ} {a : A} → a ≡ a
-refl {a = a} = λ _. a
+from mh_verify.Prelude use refl, ◌≡◌
 
 -- ---------------------------------------------------------------------------
 -- 1. Span bounds and slice-offset safety

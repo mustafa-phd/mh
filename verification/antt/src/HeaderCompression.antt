@@ -27,46 +27,7 @@
 --   - [ ] Bind DynamicArena eviction, compaction, and QPACK RIC wrap-around to verification/rattle/header_compression_contracts/
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
-
-infix 4 ◌≡◌
-abbrev pub ◌≡◌ {ℓ} : {A : Type ℓ} → A → A → Type ℓ
-◌≡◌ {A = A} a b = (i : 𝕀) → A [ i = 0 ↦ a | i = 1 ↦ b ]
-
-abbrev pub refl {ℓ} : {A : Type ℓ} {a : A} → a ≡ a
-refl {a = a} = λ _. a
-
-pub data Bool : Type 0 where
-  false true : Bool
-
-abbrev pub not : Bool → Bool
-not true = false
-not false = true
-
-infixl 35 ◌&&◌
-abbrev pub ◌&&◌ : Bool → Bool → Bool
-true && b = b
-false && b = false
-
-infixl 30 ◌||◌
-abbrev pub ◌||◌ : Bool → Bool → Bool
-true || b = true
-false || b = b
-
-abbrev pub cond {ℓ} : {A : Type ℓ} → Bool → A → A → A
-cond true x y = x
-cond false x y = y
-
-pub data Option (A : Type 0) : Type 0 where
-  none : Option A
-  some : A → Option A
-
-pub data List (A : Type 0) : Type 0 where
-  nil : List A
-  cons : A → List A → List A
-
-abbrev pub append : {A : Type 0} → List A → List A → List A
-append nil ys = ys
-append (cons x xs) ys = cons x (append xs ys)
+from mh_verify.Prelude use Bool, List, Option, cond, cons, false, nil, none, refl, some, true, ◌≡◌
 
 -- ---------------------------------------------------------------------------
 -- 1. RFC 7541 §5.1 / RFC 9204 §4.1.1 Prefixed Integer (`prefixed_int`)
