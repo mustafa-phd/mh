@@ -482,7 +482,7 @@ impl<'b> HeaderSink<'b> for CompatSliceSink<'_, 'b> {
             pos = skip_ows(&buf[..vend], pos);
             *prev = &buf[pos..vend];
         } else {
-            let off = prev.as_ptr() as usize - buf.as_ptr() as usize;
+            let off = prev.as_ptr().addr() - buf.as_ptr().addr();
             if vend > off {
                 *prev = &buf[off..vend];
             }
@@ -753,7 +753,7 @@ pub mod range {
         rest: &'a [u8],
         done: bool,
     }
-    #[inline(always)]
+    #[inline]
     fn scan_u64_fast(b: &[u8], i: &mut usize) -> Option<u64> {
         let len = b.len();
         let start = *i;
