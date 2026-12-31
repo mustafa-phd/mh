@@ -8,7 +8,7 @@ use crate::{
 use alloc::{boxed::Box, vec::Vec};
 pub(crate) use marbhttp_header_secure::binary_http::normalize_stream_seed;
 use marbhttp_header_secure::{
-    binary_http::{next_intmap_seed, BodyTracker, IntrusiveKey, IntrusiveLink, IntrusiveList, PendingRecheckAction, RequestMethod, SeededDirectDir, SlabPriorityScheduler, UrgencyBuckets},
+    binary_http::{next_intmap_seed, BodyTracker, IntrusiveKey, IntrusiveLink, IntrusiveList, PendingRecheckAction, RequestMethod, SeededDirectDir, SlabPriorityScheduler, StreamSelectAction, UrgencyBuckets},
     impl_default,
 };
 
@@ -97,14 +97,38 @@ impl PriorityScheduler {
                 let _ = self.inner.reprioritize(sid, conn.stream_priority(sid));
             }
         }) {
+            let mut reprio = Vec::new();
             self.inner.move_blocked_to_pending_recheck();
             self.inner.drain_pending_recheck(|sid| match conn.stream_sched_info(sid) {
-                Some((StreamState::Open | StreamState::HalfClosedRemote, _, send_win)) if send_win > 0 => PendingRecheckAction::Unblock,
+                Some((StreamState::Open | StreamState::HalfClosedRemote, prio, send_win)) if send_win > 0 => {
+                    reprio.push((sid, prio));
+                    PendingRecheckAction::Unblock
+                }
                 Some((StreamState::Open | StreamState::HalfClosedRemote, _, _)) => PendingRecheckAction::KeepBlocked,
                 _ => PendingRecheckAction::Remove,
             });
+            for (sid, prio) in reprio {
+                let _ = self.inner.reprioritize(sid, prio);
+            }
         }
         self.last_window_epoch = epoch;
+    }
+    #[cold]
+    #[inline(never)]
+    fn restore_non_incremental_head(&mut self, sid: u32, prio: StreamPriority) {
+        let _ = self.inner.reprioritize(sid, prio);
+        let mut peers = Vec::new();
+        while let Some(head) = self.inner.peek_next() {
+            if head == sid {
+                break;
+            }
+            if let Some((k, p)) = self.inner.pop_or_rotate_next(false, |_, _| StreamSelectAction::Select) {
+                peers.push((k, p));
+            }
+        }
+        for (k, p) in peers {
+            self.inner.push(k, p);
+        }
     }
     #[doc = "Pops the next highest-priority writable stream in O(1) amortized using writable-only urgency queues with immediate unlinking of flow-control-blocked streams."]
     #[inline]
@@ -117,29 +141,34 @@ impl PriorityScheduler {
             self.sync_unblocked(conn);
         }
         loop {
-            let sid = self.inner.peek_next()?;
-            match conn.stream_sched_info(sid) {
+            let mut reprio = None;
+            let picked = self.inner.pop_or_rotate_next(requeue_if_incremental, |sid, stored_prio| match conn.stream_sched_info(sid) {
                 Some((StreamState::Open | StreamState::HalfClosedRemote, prio, send_win)) => {
                     if send_win <= 0 {
-                        let _ = self.inner.mark_blocked(sid);
                         self.last_window_epoch = epoch;
-                        continue;
-                    }
-                    let _ = self.inner.reprioritize(sid, prio);
-                    if self.inner.peek_next() != Some(sid) {
-                        continue;
-                    }
-                    if requeue_if_incremental {
-                        let _ = self.inner.next_stream();
+                        StreamSelectAction::Block
                     } else {
-                        let _ = self.inner.remove(sid);
+                        if stored_prio != prio {
+                            reprio = Some((sid, stored_prio, prio));
+                        }
+                        StreamSelectAction::Select
                     }
+                }
+                _ => StreamSelectAction::Remove,
+            });
+            let (sid, _) = picked?;
+            if let Some((rsid, old_prio, new_prio)) = reprio {
+                if !requeue_if_incremental && old_prio.urgency == new_prio.urgency {
                     return Some(sid);
                 }
-                _ => {
-                    let _ = self.inner.remove(sid);
+                if requeue_if_incremental && old_prio.urgency == new_prio.urgency && old_prio.incremental && !new_prio.incremental {
+                    self.restore_non_incremental_head(rsid, new_prio);
+                    return Some(sid);
                 }
+                self.inner.push(rsid, new_prio);
+                continue;
             }
+            return Some(sid);
         }
     }
 }

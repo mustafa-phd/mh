@@ -645,14 +645,20 @@ impl H2Connection {
         }
         let closed = self.is_known_closed(stream_id) || self.is_goaway_refused(stream_id);
         if let Some(slot) = self.streams.slot_of(stream_id) {
+            let remote_iws = self.remote_initial_window_size;
             let entry = self.streams.get_slot_mut(slot);
             ensure!(entry.state != StreamState::ReservedRemote, H2Error::ProtocolError);
-            let (was_blocked, u, ready, next) = (entry.send_window <= 0, entry.priority.urgency.min(7) as usize, entry.is_data_ready(), (entry.send_window as i64) + (increment as i64));
+            let is_reserved_local = entry.state == StreamState::ReservedLocal;
+            let eff_send = if is_reserved_local { (entry.send_window as i64) + ((remote_iws as i64) - (entry.recv_window as i64)) } else { entry.send_window as i64 };
+            let (was_blocked, u, ready, next) = (eff_send <= 0, entry.priority.urgency.min(7) as usize, entry.is_data_ready(), eff_send + (increment as i64));
             if next > MAX_WINDOW_SIZE as i64 {
                 self.remove_stream_slot(slot);
                 return Err(H2Error::StreamFlowControlError);
             }
             entry.send_window = next as i32;
+            if is_reserved_local {
+                entry.recv_window = remote_iws as i32;
+            }
             if was_blocked && entry.send_window > 0 && matches!(entry.state, StreamState::Open | StreamState::HalfClosedRemote) {
                 self.queues.on_window_opened_slot(&mut self.streams, slot, u, ready);
                 self.record_window_unblocked(stream_id);
@@ -723,7 +729,7 @@ impl H2Connection {
                 return p;
             }
         }
-        self.scratch.priority_value().map_or(StreamPriority::DEFAULT, |v| StreamPriority::parse_or_default(v.as_slice(self.scratch.buffer())))
+        self.scratch.resolve_priority().unwrap_or(StreamPriority::DEFAULT)
     }
 
     #[cold]
@@ -759,7 +765,7 @@ impl H2Connection {
                 ensure!(cl == 0, H2Error::ContentLengthMismatch);
             }
         }
-        let prio = if self.cold.is_none() && self.scratch.priority_value().is_none() { StreamPriority::DEFAULT } else { self.on_request_headers_cold(stream_id) };
+        let prio = if self.cold.is_none() && !self.scratch.has_priority() { StreamPriority::DEFAULT } else { self.on_request_headers_cold(stream_id) };
         let active_iws = self.active_initial_window_size();
         let large = self.queues.insert_request_stream(
             &mut self.streams,
@@ -904,7 +910,7 @@ impl H2Connection {
             return Err(self.record_stream_error(promised_stream_id, H2Error::StreamProtocolError));
         }
         let method = if method_bytes == b"HEAD" { RequestMethod::Head } else { RequestMethod::Other };
-        let prio = if self.cold.is_none() && self.scratch.priority_value().is_none() { StreamPriority::DEFAULT } else { self.resolve_request_priority(promised_stream_id) };
+        let prio = if self.cold.is_none() && !self.scratch.has_priority() { StreamPriority::DEFAULT } else { self.resolve_request_priority(promised_stream_id) };
         self.insert_stream(promised_stream_id, StreamInit { state: StreamState::ReservedRemote, expected: None, out_expected: None, headers_received: false, local_headers_sent: true, method, priority: prio })?;
         let base_local_iws = self.active_initial_window_size() as i32;
         if let Some(e) = self.streams.get_mut(promised_stream_id) {

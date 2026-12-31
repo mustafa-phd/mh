@@ -595,3 +595,33 @@ fn stream_table_four_inline_streams_no_overflow_and_fifth_overflows() {
         assert!(matches!(ev, H2Event::Data { stream_id, data: b"ok", end_stream: true } if stream_id == sid));
     }
 }
+
+#[test]
+fn priority_scheduler_settings_iws_unblocks_over_64_streams_and_respects_reprioritization() {
+    let mut client = H2Connection::new_client(H2Config::new().with_max_local_concurrent_streams(256));
+    client.feed_frame(&set_f(&[Setting { id: SettingId::MaxConcurrentStreams, value: 256 }, Setting { id: SettingId::InitialWindowSize, value: 0 }])).unwrap();
+    let (mut sched, mut out, mut sids) = (PriorityScheduler::new(), Vec::new(), Vec::with_capacity(96));
+    let req = post4(b"example.com", b"/bulk-unblock");
+    for i in 0..96u32 {
+        out.clear();
+        let sid = client.send_request(&req, false, &mut out).unwrap();
+        let prio = StreamPriority::new((i % 8) as u8, (i & 1) != 0);
+        assert!(client.set_stream_priority(sid, prio));
+        sched.push(sid, prio);
+        sids.push(sid);
+    }
+    // All 96 streams have send_window == 0 and are marked blocked on first poll.
+    assert_eq!(sched.next_stream(&client, false), None);
+
+    // Reprioritize one stream directly on the connection while blocked, then unblock all 96 via SETTINGS_INITIAL_WINDOW_SIZE (>64).
+    let boosted = sids[95];
+    assert!(client.set_stream_priority(boosted, StreamPriority::new(0, false)));
+    client.feed_frame(&iws_f(16_384)).unwrap();
+
+    let drained = drain_urgency_ordered(&mut sched, &client);
+    assert_eq!(drained.len(), 96);
+    assert!(drained.contains(&boosted));
+    let mut sorted = drained;
+    sorted.sort_unstable();
+    assert_eq!(sorted, sids);
+}

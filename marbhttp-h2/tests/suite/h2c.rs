@@ -754,3 +754,21 @@ fn pooled_h2c_upgrade_resets_hpack_state_when_dynamic_table_is_empty() {
     assert!(matches!(ev_cli, H2Event::Response { stream_id: 1, head, end_stream: true } if head.status == 200));
     assert_eq!(hdr_val(cli_conn.header_scratch(), b":status"), Some(b"200".as_slice()));
 }
+
+#[test]
+fn h2c_upgrade_merges_repeated_priority_headers_with_and_without_extra_hops() {
+    use marbhttp_h2::StreamPriority;
+    let req1 = upg_req("GET", "/p1", "prio.example", "AAMAAABk", "Priority: u=1\r\nPriority: i\r\nPriority: u=99\r\n");
+    let (conn1, _, _) = upg_ok_def(&req1);
+    assert_eq!(conn1.stream_priority(1), StreamPriority::new(1, true));
+
+    // With extra hop-by-hop headers in Connection (triggers compact_extra_hops).
+    let req2 = b"GET /p2 HTTP/1.1\r\nHost: prio.example\r\nConnection: Upgrade, HTTP2-Settings, X-Drop\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\nX-Drop: bye\r\nPriority: u=6, i\r\nPriority: u=2\r\n\r\n";
+    let (conn2, _, _) = upg_ok_def(req2);
+    assert_eq!(conn2.stream_priority(1), StreamPriority::new(2, true));
+
+    // If Priority itself is listed in Connection as hop-by-hop, it must be stripped and default priority used.
+    let req3 = b"GET /p3 HTTP/1.1\r\nHost: prio.example\r\nConnection: Upgrade, HTTP2-Settings, Priority\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\nPriority: u=0, i\r\n\r\n";
+    let (conn3, _, _) = upg_ok_def(req3);
+    assert_eq!(conn3.stream_priority(1), StreamPriority::DEFAULT);
+}

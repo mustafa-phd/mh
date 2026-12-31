@@ -207,14 +207,27 @@ impl H2Connection {
                 c.pending_conn_release = c.pending_conn_release.saturating_sub(increment);
                 c.active_conn_recv_window = cur_active.max(new_win);
             }
-        } else if let Some(e) = self.streams.get_mut(stream_id) {
-            e.recv_window += increment as i32;
-            if let Some(pr) = self.cold.as_deref_mut().and_then(|c| c.stream_pending_release.get_mut(stream_id as u64)) {
-                *pr = pr.saturating_sub(increment);
-            }
-            let new_win = e.recv_window.max(0) as u32;
-            if let Some(w) = self.cold.as_deref_mut().and_then(|c| c.stream_recv_windows.get_mut(stream_id as u64)) {
-                w.active = w.active.max(new_win);
+        } else {
+            let local_iws = self.active_initial_window_size();
+            if let Some(e) = self.streams.get_mut(stream_id) {
+                let mut delta = 0i64;
+                if e.state == StreamState::ReservedRemote {
+                    delta = (local_iws as i64) - (e.send_window as i64);
+                    e.recv_window = ((e.recv_window as i64) + delta + (increment as i64)) as i32;
+                    e.send_window = local_iws as i32;
+                } else {
+                    e.recv_window += increment as i32;
+                }
+                if let Some(pr) = self.cold.as_deref_mut().and_then(|c| c.stream_pending_release.get_mut(stream_id as u64)) {
+                    *pr = pr.saturating_sub(increment);
+                }
+                let new_win = e.recv_window.max(0) as u32;
+                if let Some(w) = self.cold.as_deref_mut().and_then(|c| c.stream_recv_windows.get_mut(stream_id as u64)) {
+                    if delta != 0 {
+                        w.active = ((w.active as i64) + delta).clamp(0, MAX_WINDOW_SIZE as i64) as u32;
+                    }
+                    w.active = w.active.max(new_win);
+                }
             }
         }
     }
@@ -225,9 +238,16 @@ impl H2Connection {
         let cur = if stream_id == 0 {
             self.conn_recv_window
         } else {
+            let local_iws = self.active_initial_window_size();
             let e = self.active_stream_mut(stream_id)?;
             ensure!(e.state != StreamState::ReservedLocal, H2Error::ProtocolError);
-            e.recv_window
+            if e.state == StreamState::ReservedRemote {
+                let eff = (e.recv_window as i64) + ((local_iws as i64) - (e.send_window as i64));
+                ensure!((i32::MIN as i64..=MAX_WINDOW_SIZE as i64).contains(&eff), H2Error::WindowOverflow);
+                eff as i32
+            } else {
+                e.recv_window
+            }
         };
         crate::lifecycle::validate_window_inc(cur, increment)
     }

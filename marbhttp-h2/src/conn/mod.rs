@@ -445,7 +445,7 @@ pub(crate) struct ColdQueues {
 }
 impl ColdQueues {
     #[inline]
-    fn new_with_seed(seed: u64) -> Self {
+    pub(super) fn new_with_seed(seed: u64) -> Self {
         if seed == 0 {
             return Self::default();
         }
@@ -492,6 +492,19 @@ impl ColdQueues {
     #[inline]
     pub(super) fn take_pending_eof_capsule(&mut self, sid: u32) -> bool {
         self.capsules.as_deref_mut().is_some_and(|cap| cap.take_pending_eof(sid))
+    }
+    #[inline]
+    pub(super) fn record_window_unblocked(&mut self, sid: u32, cap: usize) {
+        if self.window_epoch <= 1 {
+            self.window_epoch = ((next_seed32() as u64) << 32) | 1;
+        }
+        self.window_epoch = self.window_epoch.wrapping_add(1);
+        if sid == 0 {
+            self.unblocked_log.clear();
+        } else if self.unblocked_log.len() >= cap {
+            self.unblocked_log.pop_front();
+        }
+        self.unblocked_log.push_back((self.window_epoch, sid));
     }
 }
 
@@ -1349,6 +1362,23 @@ impl H2Connection {
         Ok(())
     }
 
+    #[inline]
+    pub(super) fn effective_stream_send_window(&self, e: &StreamEntry) -> i64 {
+        match e.state {
+            StreamState::ReservedLocal => (e.send_window as i64) + ((self.remote_initial_window_size as i64) - (e.recv_window as i64)),
+            StreamState::ReservedRemote => self.remote_initial_window_size as i64,
+            _ => e.send_window as i64,
+        }
+    }
+    #[inline]
+    pub(super) fn effective_stream_recv_window(&self, e: &StreamEntry) -> i64 {
+        match e.state {
+            StreamState::ReservedRemote => (e.recv_window as i64) + ((self.active_initial_window_size() as i64) - (e.send_window as i64)),
+            StreamState::ReservedLocal => self.active_initial_window_size() as i64,
+            _ => e.recv_window as i64,
+        }
+    }
+
     pub_getters! {
         #[inline] const config(&self) -> &H2Config => &self.config, "Returns the active [`H2Config`].";
         #[inline] const role(&self) -> H2Role => self.config.role, "Returns the endpoint [`H2Role`].";
@@ -1371,9 +1401,9 @@ impl H2Connection {
         #[inline] const active_stream_count(&self) -> usize => self.streams.len(), "Returns the number of currently active (non-closed) streams.";
         #[inline] has_active_stream(&self, stream_id: u32) -> bool => self.streams.get(stream_id).is_some(), "Returns `true` if `stream_id` is currently tracked as an active stream (matching `marbhttp-h3::H3Connection::has_active_stream`).";
         #[inline] is_pushed_stream(&self, stream_id: u32) -> bool => self.streams.get(stream_id).is_some_and(StreamEntry::is_pushed), "Returns `true` if `stream_id` is an active server-pushed stream.";
-        #[inline] stream_recv_window(&self, stream_id: u32) -> Option<i64> => self.streams.get(stream_id).map(|e| e.recv_window as i64), "Returns the current receive flow-control window of active `stream_id`.";
-        #[inline] stream_send_window(&self, stream_id: u32) -> Option<i64> => self.streams.get(stream_id).map(|e| e.send_window as i64), "Returns the current send flow-control window of active `stream_id`.";
-        #[inline] available_send_window(&self, stream_id: u32) -> Option<usize> => self.streams.get(stream_id).map(|e| self.conn_send_window.min(e.send_window).max(0) as usize), "Returns the minimum of connection and stream send windows for active `stream_id`.";
+        #[inline] stream_recv_window(&self, stream_id: u32) -> Option<i64> => self.streams.get(stream_id).map(|e| self.effective_stream_recv_window(e)), "Returns the current receive flow-control window of active `stream_id`.";
+        #[inline] stream_send_window(&self, stream_id: u32) -> Option<i64> => self.streams.get(stream_id).map(|e| self.effective_stream_send_window(e)), "Returns the current send flow-control window of active `stream_id`.";
+        #[inline] available_send_window(&self, stream_id: u32) -> Option<usize> => self.streams.get(stream_id).map(|e| (self.conn_send_window as i64).min(self.effective_stream_send_window(e)).max(0) as usize), "Returns the minimum of connection and stream send windows for active `stream_id`.";
         stream_state(&self, stream_id: u32) -> StreamState => self.streams.get(stream_id).map_or_else(|| if self.is_known_closed(stream_id) { StreamState::Closed } else { StreamState::Idle }, |e| e.state), "Returns the current [`StreamState`] of `stream_id`.";
         #[inline] has_stream_overflow(&self) -> bool => self.streams.has_overflow(), "Returns `true` if the internal stream table currently holds a heap-allocated multi-stream overflow buffer.";
         #[inline] stream_priority(&self, stream_id: u32) -> StreamPriority => self.streams.get(stream_id).map(|e| e.priority).or_else(|| self.cold.as_ref()?.pending_priorities.get(stream_id as u64).copied()).unwrap_or_default(), "Returns the RFC 9218 [`StreamPriority`] of `stream_id` (active, pending idle, or default).";
@@ -1446,17 +1476,8 @@ impl H2Connection {
     #[cold]
     #[inline(never)]
     pub(super) fn record_window_unblocked(&mut self, sid: u32) {
-        let (cap, c) = (self.streams.len().saturating_mul(2).max(256), self.cold_mut());
-        if c.window_epoch <= 1 {
-            c.window_epoch = ((next_seed32() as u64) << 32) | 1;
-        }
-        c.window_epoch = c.window_epoch.wrapping_add(1);
-        if sid == 0 {
-            c.unblocked_log.clear();
-        } else if c.unblocked_log.len() >= cap {
-            c.unblocked_log.pop_front();
-        }
-        c.unblocked_log.push_back((c.window_epoch, sid));
+        let cap = self.streams.len().saturating_mul(2).max(256);
+        self.cold_mut().record_window_unblocked(sid, cap);
     }
     #[inline]
     pub(crate) fn for_each_unblocked_since(&self, since: u64, mut f: impl FnMut(u32)) -> bool {
