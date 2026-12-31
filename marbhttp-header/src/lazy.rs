@@ -64,6 +64,12 @@ pub fn parse_head(buf: &[u8]) -> Result<(LazyHead, usize), Error> {
         Ok((LazyHead { method: Span { off: moff, len: mlen }, path: Span { off: poff, len: plen }, version, headers_start: hs, headers_end: end }, consumed))
     }
 }
+#[doc = "Parses a contiguous buffer of pipelined HTTP/1.x request heads lazily into `out`, returning `(parsed_count, bytes_consumed)`."]
+#[doc = "Stops cleanly on an incomplete trailing head and hoists runtime SIMD dispatch once across the entire batch."]
+#[inline]
+pub fn parse_heads_batch(buf: &[u8], out: &mut [LazyHead]) -> Result<(usize, usize), Error> {
+    crate::simd::parse_lazy_heads_batch_simd(buf, out)
+}
 #[doc = "Returns `true` if the raw header block contains an obsolete folded (`obs-fold`) line or invalid bounds."]
 pub fn has_folded_line(buf: &[u8], head: &LazyHead) -> bool {
     crate::simd::has_folded_line_simd(buf, head.headers_start as usize, head.headers_end as usize)

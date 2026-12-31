@@ -737,24 +737,23 @@ pub(crate) fn ipv6_struct_valid(col: u64, n: usize) -> bool {
 #[inline(always)]
 pub(crate) fn parse_abs_port_inline(ps: &[u8], i: usize) -> Option<(Option<u16>, usize)> {
     let len = ps.len();
-    if i == len {
+    if i >= len || ps[i] == b'/' || ps[i] == b'?' {
         return Some((None, i));
     }
-    let b0 = ps[i];
-    if b0 == b'/' || b0 == b'?' {
-        return Some((None, i));
-    }
-    let d0 = b0.wrapping_sub(b'0');
+    let d0 = ps[i].wrapping_sub(b'0');
     if d0 > 9 {
         return None;
     }
     let (mut p, mut k, lim) = (d0 as u32, i + 1, len.min(i + 5));
     while k < lim {
-        let d = ps[k].wrapping_sub(b'0');
+        let b = ps[k];
+        let d = b.wrapping_sub(b'0');
         if d <= 9 {
             (p, k) = (p * 10 + d as u32, k + 1);
+        } else if b == b'/' || b == b'?' {
+            return (p <= 65_535).then_some((Some(p as u16), k));
         } else {
-            break;
+            return None;
         }
     }
     if (k < len && ps[k] != b'/' && ps[k] != b'?') || p > 65_535 {
@@ -775,7 +774,7 @@ pub(crate) fn check_host_dots_u32(mut d: u32, off: usize, mut last_ls: usize) ->
     }
     Some(last_ls)
 }
-#[inline]
+#[inline(never)]
 pub(crate) fn scan_abs_http_short(ps: &[u8], base_off: u32) -> Option<marbhttp_header_secure::uri::ParsedTarget> {
     use marbhttp_header_secure::uri::{Authority, HostKind, ParsedTarget, TargetForm};
     let len = ps.len();
