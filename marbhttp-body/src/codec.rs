@@ -4565,7 +4565,29 @@ mod deflate {
             }
             let mut dist_lens = [0u8; 30];
             if freqs.match_count > 0 {
-                build_huff_lengths::<30>(dist_freq, 15, &mut dist_lens);
+                let (mut active, mut first, mut second) = (0u8, 0usize, 0usize);
+                for (sym, &f) in dist_freq.iter().enumerate() {
+                    if f > 0 {
+                        if active == 0 {
+                            first = sym;
+                        } else if active == 1 {
+                            second = sym;
+                        }
+                        active += 1;
+                        if active >= 3 {
+                            break;
+                        }
+                    }
+                }
+                match active {
+                    0 => {}
+                    1 => dist_lens[first] = 1,
+                    2 => {
+                        dist_lens[first] = 1;
+                        dist_lens[second] = 1;
+                    }
+                    _ => build_huff_lengths::<30>(dist_freq, 15, &mut dist_lens),
+                }
             }
             let mut hdist = 30usize;
             while hdist > 1 && dist_lens[hdist - 1] == 0 {
@@ -4640,7 +4662,7 @@ mod deflate {
 
             let skip_dyn = (128..=MAX_STORED_BLOCK).contains(&raw_len)
                 && ((match_count == 0 && lit_freq[..256].iter().filter(|&&f| f > 0).count() >= 220) || (match_count * 32 < raw_len && fixed_bits > stored_bits + (stored_bits >> 3)));
-            if tokens.len() >= 96 && !skip_dyn && Self::try_write_dynamic_block(out_buf, bit_buf, bit_len, tokens, freqs, stored_bits.min(fixed_bits), is_final) {
+            if tokens.len() >= 192 && !skip_dyn && Self::try_write_dynamic_block(out_buf, bit_buf, bit_len, tokens, freqs, stored_bits.min(fixed_bits), is_final) {
                 return;
             }
 
@@ -4680,8 +4702,18 @@ mod deflate {
                 return false;
             }
             let mut seen = [0u64; 4];
+            for &b in &block[..128] {
+                seen[usize::from(b >> 6)] |= 1u64 << (b & 63);
+            }
+            let prefix_distinct = seen[0].count_ones() + seen[1].count_ones() + seen[2].count_ones() + seen[3].count_ones();
+            if prefix_distinct < 72 {
+                return false;
+            }
+            for &b in &block[128..256] {
+                seen[usize::from(b >> 6)] |= 1u64 << (b & 63);
+            }
             let step = block.len() / 3;
-            for base in [0, step, step * 2] {
+            for base in [step, step * 2] {
                 for &b in &block[base..base + 256] {
                     seen[usize::from(b >> 6)] |= 1u64 << (b & 63);
                 }

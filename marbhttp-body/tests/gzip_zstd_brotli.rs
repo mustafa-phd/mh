@@ -679,6 +679,75 @@ mod alloc_tests {
         let dp = def_dec.process(&wire[..ep.produced], &mut plain, true).unwrap();
         assert!(dp.finished && &plain[..dp.produced] == incompressible.as_slice());
     }
+
+    #[test]
+    fn zstd_oneshot_reuse_reset_streaming_transitions_and_small_output_fallback() {
+        let small_4k = b"{\"status\":\"ok\",\"msg\":\"reusable zstd oneshot scratch vectors\"}\n".repeat(66);
+        let small_16k = b"{\"id\":42,\"kind\":\"oneshot-16k\",\"tags\":[\"a\",\"b\",\"c\"]}\n".repeat(300);
+        let large_32k = b"{\"stream\":\"large-payload-beyond-16k-oneshot-limit\",\"n\":12345}\n".repeat(540);
+        let rle_4k = vec![b'Q'; 4096];
+        let (mut incomp_4k, mut seed) = (Vec::with_capacity(4096), 0xA5A5_5A5A_1234_5678u64);
+        push_lcg(&mut incomp_4k, &mut seed, 4096, 40);
+        assert!(small_4k.len() <= 16_384 && small_16k.len() <= 16_384 && large_32k.len() > 16_384);
+
+        // 1. Repeated reset() cycles across small compressible (<= 16 KiB), RLE, raw, and incompressible payloads.
+        let mut enc = ZstdEncoder::new().with_checksum(true);
+        let mut dec = ZstdDecoder::new();
+        let mut wire = vec![0u8; 20_480];
+        let cycle_payloads: [(&[u8], bool); 7] = [(&small_4k, true), (&small_16k, true), (&incomp_4k, false), (&rle_4k, true), (b"tiny", false), (b"", false), (&small_4k, true)];
+        for &(payload, expect_shrink) in &cycle_payloads {
+            let p = enc.process(payload, &mut wire, true).unwrap();
+            assert!(p.finished && enc.is_finished() && p.consumed == payload.len());
+            if expect_shrink {
+                assert!(p.produced < payload.len(), "expected shrinkage for len={}", payload.len());
+            }
+            dec.reset();
+            assert_eq!(codec_driver::run_codec_chunked(&mut dec, &wire[..p.produced], 64, 64).unwrap(), payload);
+            enc.reset();
+            assert!(!enc.is_finished());
+        }
+
+        // 2. Transitions: large streaming encode (> 16 KiB) -> reset -> small one-shot (4 KiB & 16 KiB) -> reset -> large streaming.
+        let streamed1 = codec_driver::run_codec_chunked(&mut enc, &large_32k, 4096, 4096).unwrap();
+        dec.reset();
+        assert_eq!(codec_driver::run_codec_chunked(&mut dec, &streamed1, 4096, 4096).unwrap(), large_32k);
+
+        for payload in [&small_4k, &small_16k] {
+            enc.reset();
+            let p = enc.process(payload, &mut wire, true).unwrap();
+            assert!(p.finished && p.consumed == payload.len() && p.produced < payload.len());
+            dec.reset();
+            assert_eq!(codec_driver::run_codec_chunked(&mut dec, &wire[..p.produced], 128, 128).unwrap(), payload.as_slice());
+        }
+
+        enc.reset();
+        let streamed2 = codec_driver::run_codec_chunked(&mut enc, &large_32k, 2048, 2048).unwrap();
+        dec.reset();
+        assert_eq!(codec_driver::run_codec_chunked(&mut dec, &streamed2, 4096, 4096).unwrap(), large_32k);
+
+        // 3. Fallback to streaming when output buffer is smaller than total_out (both fresh and after reset).
+        for fresh in [true, false] {
+            if fresh {
+                enc = ZstdEncoder::new().with_checksum(true);
+            } else {
+                enc.reset();
+            }
+            let mut out = Vec::new();
+            let mut tiny_buf = [0u8; 16];
+            let mut pos = 0usize;
+            loop {
+                let p = enc.process(&small_4k[pos..], &mut tiny_buf, true).unwrap();
+                pos += p.consumed;
+                out.extend_from_slice(&tiny_buf[..p.produced]);
+                if p.finished {
+                    break;
+                }
+            }
+            assert_eq!(pos, small_4k.len());
+            dec.reset();
+            assert_eq!(codec_driver::run_codec_chunked(&mut dec, &out, 64, 64).unwrap(), small_4k);
+        }
+    }
 }
 
 #[cfg(feature = "std")]

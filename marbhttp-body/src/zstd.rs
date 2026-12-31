@@ -2913,7 +2913,7 @@ impl ZstdEncoder {
         }
         let is_rle = !input.is_empty() && input.iter().all(|&b| b == input[0]);
         let is_raw = input.is_empty() || self.level == super::CompressionLevel::None || input.len() < 16;
-        let try_small_compress = !is_rle && !is_raw && self.inner.is_none() && input.len() <= 16_384;
+        let try_small_compress = !is_rle && !is_raw && input.len() <= 16_384;
         if !is_rle && !is_raw && !try_small_compress {
             return None;
         }
@@ -2926,13 +2926,15 @@ impl ZstdEncoder {
             (2, 4)
         };
         let checksum_len = usize::from(self.checksum) * 4;
-        let mut comp_tmp = Vec::new();
         let mut use_compressed = false;
         if try_small_compress {
+            let inner = ensure_boxed(&mut self.inner, ZstdEncInner::new);
+            inner.literals.clear();
+            inner.seqs.clear();
+            inner.comp_tmp.clear();
             let mut rep = [1usize, 4, 8];
-            let mut literals = Vec::new();
-            let mut seqs = Vec::new();
             let end = input.len();
+            let (literals, seqs) = (&mut inner.literals, &mut inner.seqs);
             let (anchor, matched_bytes) = super::oneshot_lz77_scan::<31, true>(input, rep[0], |anchor, pos, best_len, best_dist| {
                 let ll = pos - anchor;
                 if ll > 0 {
@@ -2946,17 +2948,18 @@ impl ZstdEncoder {
                 if anchor < end {
                     literals.extend_from_slice(&input[anchor..end]);
                 }
-                comp_tmp.reserve(literals.len() + seqs.len() * 4 + 16);
-                ZstdEncInner::emit_compressed_block(&literals, &seqs, &mut comp_tmp);
-                if comp_tmp.len() < input.len() {
+                inner.comp_tmp.reserve(literals.len() + seqs.len() * 4 + 16);
+                ZstdEncInner::emit_compressed_block(literals, seqs, &mut inner.comp_tmp);
+                if inner.comp_tmp.len() < input.len() {
                     use_compressed = true;
                 }
             }
         }
+        let comp_slice: &[u8] = if use_compressed { self.inner.as_deref().map_or(&[], |i| i.comp_tmp.as_slice()) } else { &[] };
         let payload_len = if is_rle {
             1
         } else if use_compressed {
-            comp_tmp.len()
+            comp_slice.len()
         } else {
             input.len()
         };
@@ -2984,7 +2987,7 @@ impl ZstdEncoder {
         let (block_type, block_size) = if is_rle {
             (1u32, input.len())
         } else if use_compressed {
-            (2u32, comp_tmp.len())
+            (2u32, comp_slice.len())
         } else {
             (0u32, input.len())
         };
@@ -2995,8 +2998,8 @@ impl ZstdEncoder {
             output[p] = input[0];
             p += 1;
         } else if use_compressed {
-            output[p..p + comp_tmp.len()].copy_from_slice(&comp_tmp);
-            p += comp_tmp.len();
+            output[p..p + comp_slice.len()].copy_from_slice(comp_slice);
+            p += comp_slice.len();
         } else {
             output[p..p + input.len()].copy_from_slice(input);
             p += input.len();
