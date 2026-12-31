@@ -1,0 +1,399 @@
+use super::common::{assert_sink_too_small, enc_headers, ext_connect_pair, hdr_f, open_ext_connect, set_f, upg_req};
+use marbhttp_h2::{
+    webtransport::{
+        check_same_origin, decode_wt_capsule, decode_wt_capsule_wire, decode_wt_protocol, encode_wt_available_protocols, encode_wt_capsule, encode_wt_protocol, negotiate_wt_protocol, parse_webtransport_request,
+        parse_wt_available_protocols, webtransport_request_headers, webtransport_request_headers_with_protocols, webtransport_response_headers, webtransport_response_headers_with_protocol, wt_stream_dir,
+        wt_stream_is_bidi, wt_stream_is_client, OriginPolicy, WebTransportConfig, WebTransportSession, WebTransportSessionState, WebTransportStreamDir, WtCapsule, CAPSULE_TYPE_WT_CLOSE_SESSION,
+        CAPSULE_TYPE_WT_DATA_BLOCKED, CAPSULE_TYPE_WT_DRAIN_SESSION, CAPSULE_TYPE_WT_MAX_DATA, CAPSULE_TYPE_WT_MAX_STREAMS_BIDI, CAPSULE_TYPE_WT_MAX_STREAMS_UNI, CAPSULE_TYPE_WT_MAX_STREAM_DATA,
+        CAPSULE_TYPE_WT_RESET_STREAM, CAPSULE_TYPE_WT_STOP_SENDING, CAPSULE_TYPE_WT_STREAM, CAPSULE_TYPE_WT_STREAMS_BLOCKED_BIDI, CAPSULE_TYPE_WT_STREAMS_BLOCKED_UNI, CAPSULE_TYPE_WT_STREAM_DATA_BLOCKED,
+        CAPSULE_TYPE_WT_STREAM_FIN, PROTOCOL_WEBTRANSPORT, WT_CLOSE_MESSAGE_MAX_LEN, WT_MAX_STREAMS_LIMIT,
+    },
+    *,
+};
+use marbhttp_header_secure::SecureError;
+
+#[test]
+fn wt_handshake_subprotocols_and_origin_validation() {
+    let mut offered = Vec::new();
+    encode_wt_available_protocols(&[b"chat-v2", b"chat-v1", br#"esc\"proto"#], &mut offered).unwrap();
+    assert_eq!(parse_wt_available_protocols(&offered).unwrap(), vec![b"chat-v2".to_vec(), b"chat-v1".to_vec(), br#"esc\"proto"#.to_vec()]);
+    assert_eq!(negotiate_wt_protocol(&offered, &[b"chat-v1", b"chat-v2"]).unwrap(), Some(b"chat-v2".as_slice()));
+    assert_eq!(negotiate_wt_protocol(&offered, &[b"other"]).unwrap(), None);
+    assert_eq!(encode_wt_available_protocols(&[], &mut Vec::new()), Err(H2Error::InvalidHeaderValue));
+    assert_eq!(parse_wt_available_protocols(b""), Err(H2Error::InvalidHeaderValue));
+    assert_eq!(parse_wt_available_protocols(b"123"), Err(H2Error::InvalidHeaderValue));
+
+    let mut selected = Vec::new();
+    encode_wt_protocol(b"chat-v2", &mut selected).unwrap();
+    assert_eq!(decode_wt_protocol(&selected).unwrap(), b"chat-v2");
+    assert_eq!(decode_wt_protocol(b"token"), Err(H2Error::InvalidHeaderValue));
+
+    assert!(check_same_origin(b"https://wt.example", b"https", b"wt.example:443"));
+    assert!(check_same_origin(b"HTTPS://WT.EXAMPLE:443", b"https", b"wt.example"));
+    assert!(!check_same_origin(b"http://wt.example", b"https", b"wt.example"));
+    assert!(!check_same_origin(b"null", b"https", b"wt.example"));
+
+    let (mut srv, mut cli) = ext_connect_pair(H2Config::new());
+    let mut wire = Vec::new();
+    let base = webtransport_request_headers_with_protocols(b"wt.example", b"/wt/chat", &offered);
+    let mut req = base.to_vec();
+    req.push((b"origin", b"https://wt.example"));
+    let sid = cli.send_request(&req, false, &mut wire).unwrap();
+    let (H2Event::RequestHeaders { stream_id, head, end_stream }, _) = srv.feed_frame(&wire).unwrap() else { panic!("expected RequestHeaders") };
+    assert_eq!((stream_id, end_stream), (sid, false));
+
+    let wt_req = parse_webtransport_request(&head, srv.header_scratch(), OriginPolicy::SameOrigin, &[b"chat-v1", b"chat-v2"]).unwrap();
+    assert_eq!(wt_req.scheme, b"https");
+    assert_eq!(wt_req.authority, b"wt.example");
+    assert_eq!(wt_req.path, b"/wt/chat");
+    assert_eq!(wt_req.origin, Some(b"https://wt.example".as_slice()));
+    assert_eq!(wt_req.negotiated_protocol, Some(b"chat-v2".as_slice()));
+
+    let allowed = [b"https://app.example".as_slice()];
+    assert_eq!(parse_webtransport_request(&head, srv.header_scratch(), OriginPolicy::AllowList(&allowed), &[b"chat-v2"]), Err(H2Error::StreamProtocolError));
+    assert!(parse_webtransport_request(&head, srv.header_scratch(), OriginPolicy::AllowList(&[b"https://wt.example:443"]), &[]).is_ok());
+    assert!(parse_webtransport_request(&head, srv.header_scratch(), OriginPolicy::Custom(&|o| o == Some(b"https://wt.example".as_slice())), &[]).is_ok());
+    assert!(parse_webtransport_request(&head, srv.header_scratch(), OriginPolicy::AllowAny, &[]).is_ok());
+
+    let mut resp_wire = Vec::new();
+    let resp_hdrs = webtransport_response_headers_with_protocol(&selected);
+    srv.send_response(sid, &resp_hdrs, false, &mut resp_wire).unwrap();
+    let (H2Event::Response { head: rhead, .. }, _) = cli.feed_frame(&resp_wire).unwrap() else { panic!("expected Response") };
+    assert_eq!(rhead.status, 200);
+    assert_eq!(webtransport_request_headers(b"wt.example", b"/").len(), 5);
+    assert_eq!(webtransport_response_headers(), [(b":status".as_slice(), b"200".as_slice())]);
+
+    // Reject duplicate Origin header on an incoming Extended CONNECT request.
+    assert_eq!(PROTOCOL_WEBTRANSPORT, b"webtransport");
+    let mut dup_wire = Vec::new();
+    let mut dup_req = webtransport_request_headers(b"wt.example", b"/dup").to_vec();
+    dup_req.push((b"origin", b"https://wt.example"));
+    dup_req.push((b"origin", b"https://wt.example"));
+    cli.send_request(&dup_req, false, &mut dup_wire).unwrap();
+    let (H2Event::RequestHeaders { head: dup_head, .. }, _) = srv.feed_frame(&dup_wire).unwrap() else { panic!("expected RequestHeaders") };
+    assert_eq!(parse_webtransport_request(&dup_head, srv.header_scratch(), OriginPolicy::SameOrigin, &[]), Err(H2Error::InvalidHeaderValue));
+
+    // Reject non-webtransport Extended CONNECT protocol (e.g. websocket).
+    let mut ws_wire = Vec::new();
+    cli.send_request(&[(b":method", b"CONNECT"), (b":protocol", b"websocket"), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/ws")], false, &mut ws_wire).unwrap();
+    let (H2Event::RequestHeaders { head: ws_head, .. }, _) = srv.feed_frame(&ws_wire).unwrap() else { panic!("expected RequestHeaders") };
+    assert_eq!(parse_webtransport_request(&ws_head, srv.header_scratch(), OriginPolicy::SameOrigin, &[]), Err(H2Error::InvalidPseudoHeader));
+}
+
+#[test]
+fn wt_capsule_codecs_all_types_roundtrip_and_errors() {
+    let cases = [
+        (WtCapsule::Datagram { payload: b"dg-payload" }, CAPSULE_TYPE_DATAGRAM),
+        (WtCapsule::Stream { stream_id: 0, data: b"hello", fin: false }, CAPSULE_TYPE_WT_STREAM),
+        (WtCapsule::Stream { stream_id: 4, data: b"world", fin: true }, CAPSULE_TYPE_WT_STREAM_FIN),
+        (WtCapsule::ResetStream { stream_id: 2, error_code: 42 }, CAPSULE_TYPE_WT_RESET_STREAM),
+        (WtCapsule::StopSending { stream_id: 1, error_code: 7 }, CAPSULE_TYPE_WT_STOP_SENDING),
+        (WtCapsule::MaxData { max_data: 1_048_576 }, CAPSULE_TYPE_WT_MAX_DATA),
+        (WtCapsule::MaxStreamData { stream_id: 8, max_stream_data: 65_536 }, CAPSULE_TYPE_WT_MAX_STREAM_DATA),
+        (WtCapsule::MaxStreams { bidi: true, max_streams: 128 }, CAPSULE_TYPE_WT_MAX_STREAMS_BIDI),
+        (WtCapsule::MaxStreams { bidi: false, max_streams: 64 }, CAPSULE_TYPE_WT_MAX_STREAMS_UNI),
+        (WtCapsule::DataBlocked { max_data: 1_048_576 }, CAPSULE_TYPE_WT_DATA_BLOCKED),
+        (WtCapsule::StreamDataBlocked { stream_id: 8, max_stream_data: 65_536 }, CAPSULE_TYPE_WT_STREAM_DATA_BLOCKED),
+        (WtCapsule::StreamsBlocked { bidi: true, max_streams: 128 }, CAPSULE_TYPE_WT_STREAMS_BLOCKED_BIDI),
+        (WtCapsule::StreamsBlocked { bidi: false, max_streams: 64 }, CAPSULE_TYPE_WT_STREAMS_BLOCKED_UNI),
+        (WtCapsule::CloseSession { error_code: 0x0102_0304, message: b"goodbye" }, CAPSULE_TYPE_WT_CLOSE_SESSION),
+        (WtCapsule::DrainSession {}, CAPSULE_TYPE_WT_DRAIN_SESSION),
+        (WtCapsule::Unknown { capsule_type: 0x3344, value: b"ext" }, 0x3344),
+    ];
+    for (cap, expected_ty) in cases {
+        assert_eq!(cap.capsule_type(), expected_ty);
+        let mut wire = Vec::new();
+        let written = encode_wt_capsule(&cap, &mut wire).unwrap();
+        assert_eq!(written, wire.len());
+        let (decoded, used) = decode_wt_capsule_wire(&wire, 65_536).unwrap();
+        assert_eq!((decoded, used), (cap, wire.len()));
+        let (raw_cap, raw_used) = decode_capsule(&wire, 65_536).unwrap();
+        assert_eq!((decode_wt_capsule(&raw_cap).unwrap(), raw_used), (cap, wire.len()));
+        assert_sink_too_small(2, |s| encode_wt_capsule(&cap, s));
+    }
+
+    // Malformed capsules: non-empty DRAIN_SESSION, invalid UTF-8 / oversize CLOSE_SESSION, stream limit > 2^60, trailing bytes.
+    assert_eq!(decode_wt_capsule(&Capsule::Unknown { capsule_type: CAPSULE_TYPE_WT_DRAIN_SESSION, value: b"x" }), Err(H2Error::CapsuleError));
+    assert_eq!(decode_wt_capsule(&Capsule::Unknown { capsule_type: CAPSULE_TYPE_WT_CLOSE_SESSION, value: b"\x00\x01" }), Err(H2Error::CapsuleError));
+    assert_eq!(encode_wt_capsule(&WtCapsule::CloseSession { error_code: 1, message: &[0xFF] }, &mut Vec::new()), Err(H2Error::CapsuleError));
+    assert_eq!(encode_wt_capsule(&WtCapsule::CloseSession { error_code: 1, message: &[b'a'; WT_CLOSE_MESSAGE_MAX_LEN + 1] }, &mut Vec::new()), Err(H2Error::CapsuleError));
+    assert_eq!(encode_wt_capsule(&WtCapsule::MaxStreams { bidi: true, max_streams: WT_MAX_STREAMS_LIMIT + 1 }, &mut Vec::new()), Err(H2Error::CapsuleError));
+    assert_eq!(encode_wt_capsule(&WtCapsule::StreamsBlocked { bidi: false, max_streams: WT_MAX_STREAMS_LIMIT + 1 }, &mut Vec::new()), Err(H2Error::CapsuleError));
+    assert_eq!(decode_wt_capsule(&Capsule::Unknown { capsule_type: CAPSULE_TYPE_WT_MAX_DATA, value: &[0x01, 0x02] }), Err(H2Error::CapsuleError));
+}
+
+#[test]
+fn wt_session_multiplexing_flow_control_and_anti_dos_over_h2() {
+    let wt_cfg = WebTransportConfig::new()
+        .with_initial_max_data(16)
+        .with_initial_max_stream_data_bidi(10)
+        .with_initial_max_stream_data_uni(8)
+        .with_initial_max_streams_bidi(2)
+        .with_initial_max_streams_uni(1)
+        .with_peer_initial_max_data(16)
+        .with_peer_initial_max_stream_data_bidi(10)
+        .with_peer_initial_max_stream_data_uni(8)
+        .with_peer_initial_max_streams_bidi(2)
+        .with_peer_initial_max_streams_uni(1)
+        .with_max_datagram_len(12)
+        .with_max_tracked_streams(3);
+
+    let mut cli_wt = WebTransportSession::with_seed(H2Role::Client, wt_cfg, 0x1111);
+    let mut srv_wt = WebTransportSession::with_seed(H2Role::Server, wt_cfg, 0x2222);
+
+    // Client stream ID parity: bidi = 0, 4, ...; uni = 2, 6, ...
+    let c_bidi0 = cli_wt.open_stream(WebTransportStreamDir::Bidi).unwrap();
+    let c_uni0 = cli_wt.open_stream(WebTransportStreamDir::Uni).unwrap();
+    assert_eq!((c_bidi0, c_uni0), (0, 2));
+    assert!(wt_stream_is_client(c_bidi0) && wt_stream_is_bidi(c_bidi0) && wt_stream_dir(c_bidi0) == WebTransportStreamDir::Bidi);
+    assert!(wt_stream_is_client(c_uni0) && !wt_stream_is_bidi(c_uni0) && wt_stream_dir(c_uni0) == WebTransportStreamDir::Uni);
+    // Second client uni stream exceeds peer_initial_max_streams_uni (1).
+    assert_eq!(cli_wt.open_stream(WebTransportStreamDir::Uni), Err(H2Error::MaxConcurrentStreamsExceeded));
+
+    // Pipe WebTransport capsules through a live H2Connection Extended CONNECT stream!
+    let (mut h2_srv, mut h2_cli) = ext_connect_pair(H2Config::new());
+    let h2_sid = open_ext_connect(&mut h2_cli, &mut h2_srv, b"/wt");
+
+    let mut cap_wire = Vec::new();
+    cli_wt.send_stream_capsule(c_bidi0, b"1234567890", false, &mut cap_wire).unwrap();
+    // Next byte exceeds per-stream bidi send window (10).
+    assert_eq!(cli_wt.send_stream_capsule(c_bidi0, b"x", false, &mut cap_wire), Err(H2Error::StreamFlowControlError));
+    cli_wt.send_datagram_capsule(b"dgram-ok", &mut cap_wire).unwrap();
+    // Oversize datagram rejected.
+    assert_eq!(cli_wt.send_datagram_capsule(b"0123456789abc", &mut cap_wire), Err(H2Error::CapsuleError));
+
+    let mut h2_wire = Vec::new();
+    h2_cli.send_data(h2_sid, &cap_wire, false, &mut h2_wire).unwrap();
+    let (H2Event::Data { data, end_stream, .. }, _) = h2_srv.feed_frame(&h2_wire).unwrap() else { panic!("expected Data") };
+    let mut got_caps = Vec::new();
+    h2_srv
+        .feed_capsule_data(h2_sid, data, end_stream, |ev, _| {
+            if let H2Event::Capsule { capsule, .. } = ev {
+                let decoded = srv_wt.feed_h2_capsule(&capsule).unwrap();
+                got_caps.push(decoded.capsule_type());
+            }
+        })
+        .unwrap();
+    assert_eq!(got_caps, vec![CAPSULE_TYPE_WT_STREAM, CAPSULE_TYPE_DATAGRAM]);
+    assert_eq!(srv_wt.stream_recv_window(c_bidi0), Some((10, 10)));
+    assert_eq!(srv_wt.session_recv_bytes(), 10);
+
+    // Server grants more stream & session data window; client receives and sends FIN.
+    let mut grant_wire = Vec::new();
+    srv_wt.grant_max_stream_data(c_bidi0, 20, &mut grant_wire).unwrap();
+    srv_wt.grant_max_data(32, &mut grant_wire).unwrap();
+    srv_wt.grant_max_streams(WebTransportStreamDir::Uni, 2, &mut grant_wire).unwrap();
+    let mut pos = 0;
+    while pos < grant_wire.len() {
+        let (cap, n) = decode_wt_capsule_wire(&grant_wire[pos..], 65_536).unwrap();
+        cli_wt.on_capsule(&cap).unwrap();
+        pos += n;
+    }
+    assert_eq!((cli_wt.peer_max_data(), cli_wt.peer_max_streams(WebTransportStreamDir::Uni)), (32, 2));
+
+    let mut fin_wire = Vec::new();
+    cli_wt.send_stream_capsule(c_bidi0, b"done", true, &mut fin_wire).unwrap();
+    let (fin_cap, _) = decode_wt_capsule_wire(&fin_wire, 65_536).unwrap();
+    srv_wt.on_capsule(&fin_cap).unwrap();
+    // Further data after FIN is rejected.
+    assert_eq!(srv_wt.on_capsule(&WtCapsule::Stream { stream_id: c_bidi0, data: b"late", fin: false }), Err(H2Error::StreamClosed));
+
+    // Reject inbound stream data on a locally-initiated unidirectional stream (server cannot receive on server-uni stream 3).
+    let s_uni0 = srv_wt.open_stream(WebTransportStreamDir::Uni).unwrap();
+    assert_eq!(s_uni0, 3);
+    assert_eq!(srv_wt.on_capsule(&WtCapsule::Stream { stream_id: s_uni0, data: b"bad", fin: false }), Err(H2Error::StreamProtocolError));
+
+    // Drain & Close lifecycle.
+    let mut drain_wire = Vec::new();
+    srv_wt.send_drain_session(&mut drain_wire).unwrap();
+    assert_eq!(srv_wt.state(), WebTransportSessionState::Draining);
+    assert_eq!(srv_wt.open_stream(WebTransportStreamDir::Bidi), Err(H2Error::RefusedStream));
+    let (drain_cap, _) = decode_wt_capsule_wire(&drain_wire, 65_536).unwrap();
+    cli_wt.on_capsule(&drain_cap).unwrap();
+    assert_eq!(cli_wt.state(), WebTransportSessionState::Draining);
+
+    let mut close_wire = Vec::new();
+    cli_wt.send_close_session(0x99, b"done", &mut close_wire).unwrap();
+    assert_eq!((cli_wt.state(), cli_wt.close_error_code()), (WebTransportSessionState::Closed, Some(0x99)));
+    let (close_cap, _) = decode_wt_capsule_wire(&close_wire, 65_536).unwrap();
+    srv_wt.on_capsule(&close_cap).unwrap();
+    assert_eq!((srv_wt.state(), srv_wt.close_error_code()), (WebTransportSessionState::Closed, Some(0x99)));
+    assert_eq!(srv_wt.on_capsule(&WtCapsule::Datagram { payload: b"after-close" }), Err(H2Error::CapsuleError));
+}
+
+#[test]
+fn vectored_frame_segments_wire_equivalence_and_zero_copy() {
+    let payload_large = vec![0xAB; 4_096];
+    let data_cases: &[(u32, bool, &[u8], u8)] = &[(1, false, b"", 0), (1, true, b"hello vectored", 0), (3, false, b"padded payload", 11), (5, true, b"", 7), (7, false, &payload_large, 32)];
+    for &(sid, end_stream, data, pad_len) in data_cases {
+        let segs = encode_data_segments(sid, end_stream, data, pad_len).unwrap();
+        // Verify zero-copy borrowing of payload slice.
+        assert_eq!(segs.payload_segment().as_ptr(), data.as_ptr());
+
+        let mut contiguous = Vec::new();
+        encode_frame(&Frame::Data { stream_id: sid, end_stream, data, pad_len }, &mut contiguous).unwrap();
+        assert_eq!(segs.wire_len(), contiguous.len());
+
+        // Check no_std slice iteration & ByteSink output.
+        let mut from_slices = Vec::new();
+        segs.for_each_slice(|s| from_slices.extend_from_slice(s));
+        assert_eq!(from_slices, contiguous);
+
+        let mut from_sink = Vec::new();
+        assert_eq!(segs.write_to_sink(&mut from_sink).unwrap(), contiguous.len());
+        assert_eq!(from_sink, contiguous);
+
+        // Check std IoSlice vectored output.
+        #[cfg(feature = "std")]
+        {
+            let (io_slices, count) = segs.as_io_slices();
+            let mut from_io = Vec::new();
+            for s in &io_slices[..count] {
+                from_io.extend_from_slice(s);
+            }
+            assert_eq!(from_io, contiguous);
+
+            let mut vec_out = Vec::new();
+            assert_eq!(segs.write_vectored_all(&mut vec_out).unwrap(), contiguous.len());
+            assert_eq!(vec_out, contiguous);
+        }
+    }
+
+    let hdr_block = enc_headers(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/vectored")], 0);
+    let prio = PrioritySpec { exclusive: true, dependency: 3, weight: 42 };
+    for &(end_stream, end_headers, priority, pad_len) in &[(false, true, None, 0u8), (true, false, Some(prio), 0), (true, true, Some(prio), 13), (false, true, None, 5)] {
+        let segs = encode_headers_segments(1, end_stream, end_headers, priority, &hdr_block, pad_len).unwrap();
+        assert_eq!(segs.payload_segment().as_ptr(), hdr_block.as_ptr());
+        let mut contiguous = Vec::new();
+        encode_frame(&Frame::Headers { stream_id: 1, end_stream, end_headers, priority, header_block: &hdr_block, pad_len }, &mut contiguous).unwrap();
+        let mut from_sink = Vec::new();
+        segs.write_to_sink(&mut from_sink).unwrap();
+        assert_eq!(from_sink, contiguous);
+        #[cfg(feature = "std")]
+        {
+            let mut vec_out = Vec::new();
+            segs.write_vectored_all(&mut vec_out).unwrap();
+            assert_eq!(vec_out, contiguous);
+        }
+    }
+
+    let cont_segs = FrameSegments::encode_continuation(1, true, &hdr_block).unwrap();
+    let mut cont_contig = Vec::new();
+    encode_frame(&Frame::Continuation { stream_id: 1, end_headers: true, header_block: &hdr_block }, &mut cont_contig).unwrap();
+    let mut cont_sink = Vec::new();
+    cont_segs.write_to_sink(&mut cont_sink).unwrap();
+    assert_eq!(cont_sink, cont_contig);
+
+    // Validation parity and SliceSink rollback.
+    assert_eq!(FrameSegments::encode_data(0, false, b"x", 0), Err(H2Error::InvalidStreamId));
+    assert_eq!(FrameSegments::encode_headers(3, false, true, Some(PrioritySpec { exclusive: false, dependency: 3, weight: 1 }), b"x", 0), Err(H2Error::ProtocolError));
+    assert_sink_too_small(5, |s| cont_segs.write_to_sink(s));
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn vectored_write_all_handles_partial_writes_interrupted_and_write_zero() {
+    struct PartialWriter {
+        out: Vec<u8>,
+        max_step: usize,
+        interrupt_next: bool,
+        force_zero: bool,
+    }
+    impl std::io::Write for PartialWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.force_zero {
+                return Ok(0);
+            }
+            if self.interrupt_next {
+                self.interrupt_next = false;
+                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "EINTR"));
+            }
+            let n = buf.len().min(self.max_step);
+            self.out.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+        fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+            if self.force_zero {
+                return Ok(0);
+            }
+            if self.interrupt_next {
+                self.interrupt_next = false;
+                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "EINTR"));
+            }
+            let mut rem = self.max_step;
+            let mut written = 0usize;
+            for b in bufs {
+                if rem == 0 {
+                    break;
+                }
+                let take = b.len().min(rem);
+                self.out.extend_from_slice(&b[..take]);
+                written += take;
+                rem -= take;
+            }
+            Ok(written)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let segs = FrameSegments::encode_data(9, true, b"partial-vectored-payload-0123456789", 6).unwrap();
+    let mut expected = Vec::new();
+    encode_frame(&Frame::Data { stream_id: 9, end_stream: true, data: b"partial-vectored-payload-0123456789", pad_len: 6 }, &mut expected).unwrap();
+
+    for step in [1usize, 2, 3, 7, 13] {
+        let mut w = PartialWriter { out: Vec::new(), max_step: step, interrupt_next: true, force_zero: false };
+        assert_eq!(segs.write_vectored_all(&mut w).unwrap(), expected.len());
+        assert_eq!(w.out, expected);
+    }
+
+    let mut zero_w = PartialWriter { out: Vec::new(), max_step: 4, interrupt_next: false, force_zero: true };
+    assert_eq!(segs.write_vectored_all(&mut zero_w).unwrap_err().kind(), std::io::ErrorKind::WriteZero);
+}
+
+#[test]
+fn hardened_h2_config_secure_defaults_and_opt_in_regression() {
+    let sec = H2Config::secure();
+    assert_eq!(sec, H2Config::strict());
+    assert!(sec.require_preface);
+    assert!(sec.header_security.require_authority_or_host);
+    assert!(!sec.allow_h2c_upgrade);
+    assert!(!sec.enable_push);
+    assert!(sec.settings_ack_timeout_us > 0);
+    assert!(sec.keep_alive_min_ping_interval_us > 0);
+    assert!(sec.graceful_shutdown_timeout_us > 0);
+    assert!(sec.max_connection_idle_us > 0);
+
+    // 1. Missing preface and missing initial SETTINGS rejected.
+    let mut srv = H2Connection::new(sec);
+    let good_req = hdr_f(1, true, true, &enc_headers(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/")], 0));
+    assert_eq!(srv.feed_frame(&good_req), Err(H2Error::InvalidPreface));
+    srv.feed_preface(CLIENT_PREFACE).unwrap();
+    assert_eq!(srv.feed_frame(&good_req), Err(H2Error::ProtocolError));
+    srv.feed_frame(&set_f(&[])).unwrap();
+    assert!(matches!(srv.feed_frame(&good_req), Ok((H2Event::RequestHeaders { stream_id: 1, .. }, _))));
+
+    // 2. Missing :authority and malformed :authority rejected under hardened defaults.
+    let no_auth = hdr_f(3, true, true, &enc_headers(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/")], 0));
+    assert_eq!(srv.feed_frame(&no_auth), Err(H2Error::HeaderSecurity(SecureError::MissingHost)));
+    let bad_auth = hdr_f(5, true, true, &enc_headers(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"bad host:99999"), (b":path", b"/")], 0));
+    assert_eq!(srv.feed_frame(&bad_auth), Err(H2Error::HeaderSecurity(SecureError::MalformedHost)));
+
+    // 3. Unrequested cleartext h2c upgrade rejected by default; explicit opt-in succeeds.
+    let upg = upg_req("GET", "/health", "api.example.com", "AAMAAABk", "");
+    assert_eq!(H2Connection::from_h2c_upgrade(sec, &upg).unwrap_err(), H2Error::H2cUpgradeDisabled);
+    assert!(H2Connection::from_h2c_upgrade(sec.with_h2c_upgrade(true), &upg).is_ok());
+
+    // 4. Explicit lenient preface opt-out works for test/cleartext harnesses.
+    let mut lenient = H2Connection::new(sec.with_lenient_preface());
+    assert!(matches!(lenient.feed_frame(&good_req), Ok((H2Event::RequestHeaders { stream_id: 1, .. }, _))));
+
+    // 5. Timeout guards fire under poll_timers on H2Config::secure().
+    let mut timed = H2Connection::new(sec);
+    let mut out = Vec::new();
+    timed.send_local_settings(&mut out).unwrap();
+    out.clear();
+    assert_eq!(timed.poll_timers(0, &mut out), Ok(0));
+    assert_eq!(timed.poll_timers(sec.settings_ack_timeout_us, &mut out), Err(H2Error::SettingsTimeout));
+}
