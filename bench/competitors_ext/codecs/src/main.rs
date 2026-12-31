@@ -27,13 +27,33 @@ struct Row {
     mib_per_s: f64,
 }
 
-fn make_payload(target_len: usize) -> Vec<u8> {
-    const SAMPLE: &[u8] = br#"{"id":1042,"method":"GET","path":"/api/v2/items","status":200,"headers":{"content-type":"application/json","cache-control":"public, max-age=3600","etag":"\"v1-9f8e7d6c\""},"items":[{"sku":"MH-001","qty":3,"price_cents":1999,"tags":["http","fast","zero-alloc"]},{"sku":"MH-002","qty":1,"price_cents":499,"tags":["zstd","brotli","gzip"]}]}\n"#;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CorpusKind {
+    Json,
+    Web,
+}
+
+impl CorpusKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Json => "json",
+            Self::Web => "web",
+        }
+    }
+}
+
+fn make_payload(target_len: usize, corpus: CorpusKind) -> Vec<u8> {
+    const JSON_SAMPLE: &[u8] = br#"{"id":1042,"method":"GET","path":"/api/v2/items","status":200,"headers":{"content-type":"application/json","cache-control":"public, max-age=3600","etag":"\"v1-9f8e7d6c\""},"items":[{"sku":"MH-001","qty":3,"price_cents":1999,"tags":["http","fast","zero-alloc"]},{"sku":"MH-002","qty":1,"price_cents":499,"tags":["zstd","brotli","gzip"]}]}\n"#;
+    const WEB_SAMPLE: &[u8] = br#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>marbhttp web response</title><style>:root{--fg:#111;--bg:#fff}body{color:var(--fg);background:var(--bg);font:16px/1.5 system-ui}.grid{display:grid;gap:12px}</style></head><body><section class="grid"><article data-id="1042"><h2>HTTP Content-Encoding Benchmark</h2><p>Mixed HTML markup, inline CSS rules, script metadata, and JSON API payloads representative of real web traffic.</p><script type="application/json">{"status":200,"cache":"public, max-age=3600","codecs":["gzip","br","zstd"]}</script></article></section></body></html>\n"#;
+    let sample = match corpus {
+        CorpusKind::Json => JSON_SAMPLE,
+        CorpusKind::Web => WEB_SAMPLE,
+    };
     let mut out = Vec::with_capacity(target_len);
     let mut idx = 0usize;
     while out.len() < target_len {
-        let take = (target_len - out.len()).min(SAMPLE.len());
-        out.extend_from_slice(&SAMPLE[..take]);
+        let take = (target_len - out.len()).min(sample.len());
+        out.extend_from_slice(&sample[..take]);
         if out.len() + 8 <= target_len {
             let tag = format!("{idx:08}");
             out.extend_from_slice(tag.as_bytes());
@@ -196,9 +216,9 @@ fn bench_brotli_ext(payload: &[u8], iters: usize, rows: &mut Vec<Row>) {
     rows.push(Row { codec: "brotli", engine: "brotli-rs", direction: "decode", size_bytes: payload.len(), compressed_bytes: clen, ns_per_iter: dns, mib_per_s: dmib });
 }
 
-fn format_json(iters: usize, rows: &[Row]) -> String {
+fn format_json(iters: usize, corpus: CorpusKind, rows: &[Row]) -> String {
     let mut out = String::with_capacity(2048);
-    let _ = write!(out, "{{\"schema_version\":1,\"allocator\":\"{ALLOCATOR_NAME}\",\"iters\":{iters},\"results\":[");
+    let _ = write!(out, "{{\"schema_version\":1,\"allocator\":\"{ALLOCATOR_NAME}\",\"corpus\":\"{}\",\"iters\":{iters},\"results\":[", corpus.as_str());
     for (i, r) in rows.iter().enumerate() {
         if i > 0 {
             out.push(',');
@@ -217,6 +237,7 @@ fn format_json(iters: usize, rows: &[Row]) -> String {
 fn main() -> ExitCode {
     let mut iters = 100usize;
     let mut fmt = OutputFmt::Table;
+    let mut corpus = CorpusKind::Json;
     let mut self_test = false;
     let mut iters_set = false;
     let mut args = std::env::args().skip(1);
@@ -225,6 +246,14 @@ fn main() -> ExitCode {
             "--json" => fmt = OutputFmt::Json,
             "--tsv" => fmt = OutputFmt::Tsv,
             "--self-test" => self_test = true,
+            "--corpus" => match args.next().as_deref() {
+                Some("json") => corpus = CorpusKind::Json,
+                Some("web") => corpus = CorpusKind::Web,
+                other => {
+                    eprintln!("invalid --corpus value: {other:?} (expected json|web)");
+                    return ExitCode::FAILURE;
+                }
+            },
             "--iters" => {
                 if let Some(v) = args.next().and_then(|s| s.parse::<usize>().ok()) {
                     iters = v.max(1);
@@ -235,7 +264,7 @@ fn main() -> ExitCode {
                 }
             }
             "-h" | "--help" => {
-                println!("Usage: codecs-ext-bench [--iters N] [--self-test] [--json | --tsv]");
+                println!("Usage: codecs-ext-bench [--iters N] [--corpus json|web] [--self-test] [--json | --tsv]");
                 return ExitCode::SUCCESS;
             }
             other => {
@@ -250,7 +279,7 @@ fn main() -> ExitCode {
 
     let mut rows = Vec::new();
     for &size in &[4096usize, 65_536usize] {
-        let payload = make_payload(size);
+        let payload = make_payload(size, corpus);
         bench_marb_pair("deflate", &payload, iters, DeflateEncoder::new(), DeflateDecoder::new(), &mut rows);
         bench_marb_pair("zlib", &payload, iters, ZlibEncoder::new(), ZlibDecoder::new(), &mut rows);
         bench_marb_pair("gzip", &payload, iters, GzipEncoder::new(), GzipDecoder::new(), &mut rows);
@@ -266,7 +295,7 @@ fn main() -> ExitCode {
     }
 
     match fmt {
-        OutputFmt::Json => println!("{}", format_json(iters, &rows)),
+        OutputFmt::Json => println!("{}", format_json(iters, corpus, &rows)),
         OutputFmt::Tsv => {
             println!("allocator\tcodec\tengine\tdirection\tsize_bytes\tcompressed_bytes\tratio\tns_per_iter\tmib_per_s");
             for r in &rows {
@@ -275,7 +304,7 @@ fn main() -> ExitCode {
             }
         }
         OutputFmt::Table => {
-            println!("allocator={ALLOCATOR_NAME} iters={iters}");
+            println!("allocator={ALLOCATOR_NAME} corpus={} iters={iters}", corpus.as_str());
             println!("{:<8} {:<15} {:<7} {:>7} {:>9} {:>7} {:>11} {:>10}", "codec", "engine", "dir", "size", "comp", "ratio", "ns/iter", "MiB/s");
             for r in &rows {
                 let ratio = (r.compressed_bytes as f64) / (r.size_bytes.max(1) as f64);

@@ -1,12 +1,13 @@
 use bench::httpbin_mh::serve_listener;
 use bench::loopback::{h2_connect_and_handshake, read_h2_frame, serve_h2_conn};
-use bench::{die_arg, parse_flags, take_flag_val};
+use bench::{die_arg, parse_flags, parse_json_value, parse_usize_flag, percentile_us, read_pss_kib, read_rss_kib, JVal};
 use marbhttp_h2::H2Event;
 use marbhttp_h3::{encode_h3_frame, H3Config, H3Connection, H3Event, H3Frame, QpackDecoder, QpackEncoder, QpackScratch};
 use marbhttp_header::span::{parse_request_secure_default, Request as SpanReq, SecureStatus};
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -18,13 +19,14 @@ struct E2eCli {
     help: bool,
     json: bool,
     self_test: bool,
+    rattle_corpus: bool,
     iters: usize,
     concurrency: usize,
 }
 
 impl Default for E2eCli {
     fn default() -> Self {
-        Self { help: false, json: false, self_test: false, iters: 200, concurrency: 4 }
+        Self { help: false, json: false, self_test: false, rattle_corpus: false, iters: 200, concurrency: 4 }
     }
 }
 
@@ -45,23 +47,17 @@ fn parse_cli<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<E2eCli
             cli.self_test = true;
             Ok(())
         }
+        "--rattle-corpus" if inl.is_none() => {
+            cli.rattle_corpus = true;
+            Ok(())
+        }
         "--iters" => {
-            let v = take_flag_val(a, i, fl, inl)?;
-            let n = v.parse::<usize>().map_err(|_| format!("invalid --iters value '{v}'"))?;
-            if n == 0 {
-                return Err("--iters must be >= 1".into());
-            }
-            cli.iters = n;
+            cli.iters = parse_usize_flag(a, i, fl, inl, 1)?;
             iters_set = true;
             Ok(())
         }
         "--concurrency" => {
-            let v = take_flag_val(a, i, fl, inl)?;
-            let n = v.parse::<usize>().map_err(|_| format!("invalid --concurrency value '{v}'"))?;
-            if n == 0 {
-                return Err("--concurrency must be >= 1".into());
-            }
-            cli.concurrency = n;
+            cli.concurrency = parse_usize_flag(a, i, fl, inl, 1)?;
             conc_set = true;
             Ok(())
         }
@@ -88,36 +84,10 @@ struct BenchMetric {
     p50_us: f64,
     p95_us: f64,
     p99_us: f64,
+    p999_us: f64,
+    max_us: f64,
     rss_kib: u64,
-}
-
-fn read_rss_kib() -> u64 {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-            for line in status.lines() {
-                if let Some(rest) = line.strip_prefix("VmRSS:") {
-                    let num = rest.split_whitespace().next().unwrap_or("0");
-                    if let Ok(kib) = num.parse::<u64>() {
-                        return kib;
-                    }
-                }
-            }
-        }
-        0
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        0
-    }
-}
-
-fn percentile_us(sorted_ns: &[u64], pct: f64) -> f64 {
-    if sorted_ns.is_empty() {
-        return 0.0;
-    }
-    let idx = (((sorted_ns.len() - 1) as f64) * pct).round() as usize;
-    sorted_ns[idx.min(sorted_ns.len() - 1)] as f64 / 1_000.0
+    pss_kib: u64,
 }
 
 fn summarize(name: &'static str, protocol: &'static str, mut samples_ns: Vec<u64>, wall: Duration) -> BenchMetric {
@@ -133,7 +103,10 @@ fn summarize(name: &'static str, protocol: &'static str, mut samples_ns: Vec<u64
         p50_us: percentile_us(&samples_ns, 0.50),
         p95_us: percentile_us(&samples_ns, 0.95),
         p99_us: percentile_us(&samples_ns, 0.99),
+        p999_us: percentile_us(&samples_ns, 0.999),
+        max_us: samples_ns.last().copied().unwrap_or(0) as f64 / 1_000.0,
         rss_kib: read_rss_kib(),
+        pss_kib: read_pss_kib(),
     }
 }
 
@@ -410,8 +383,74 @@ fn run_httpbin_case(addr: SocketAddr, name: &'static str, req: &'static [u8], it
     Ok(summarize(name, "httpbin_mh", all_samples, wall))
 }
 
-fn run_all(iters: usize, concurrency: usize) -> Result<Vec<BenchMetric>, String> {
-    let mut metrics = Vec::with_capacity(7);
+fn load_rattle_corpus_requests(corpus_path: &Path, limit: usize) -> Vec<Vec<u8>> {
+    let Ok(raw) = std::fs::read_to_string(corpus_path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        if out.len() >= limit {
+            break;
+        }
+        let Ok(JVal::Obj(fields)) = parse_json_value(line) else {
+            continue;
+        };
+        let get_str = |k: &str| fields.iter().find(|(fk, _)| fk == k).and_then(|(_, v)| v.as_str());
+        let method = get_str("method").unwrap_or("GET");
+        let path = get_str("path").unwrap_or("/get");
+        let body = get_str("body").unwrap_or("");
+        if !matches!(method, "GET" | "POST" | "PUT" | "DELETE" | "PATCH") || !path.starts_with('/') {
+            continue;
+        }
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n");
+        if !body.is_empty() {
+            let _ = write!(req, "Content-Length: {}\r\nContent-Type: text/plain\r\n", body.len());
+        }
+        req.push_str("\r\n");
+        req.push_str(body);
+        out.push(req.into_bytes());
+    }
+    out
+}
+
+fn run_rattle_corpus_case(addr: SocketAddr, iters: usize, concurrency: usize) -> Result<BenchMetric, String> {
+    let corpus_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("rattle-benchmark").join("corpus.jsonl");
+    let mut reqs = load_rattle_corpus_requests(&corpus_path, 32);
+    if reqs.is_empty() {
+        reqs.push(b"GET /get?rattle=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n".to_vec());
+    }
+    let reqs = Arc::new(reqs);
+    let start = Instant::now();
+    let mut handles = Vec::with_capacity(concurrency);
+    for worker_id in 0..concurrency {
+        let reqs_w = Arc::clone(&reqs);
+        handles.push(thread::spawn(move || -> Result<Vec<u64>, String> {
+            let mut st = TcpStream::connect(addr).map_err(|e| format!("rattle connect: {e}"))?;
+            let _ = st.set_nodelay(true);
+            let _ = st.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut rbuf = Vec::with_capacity(8192);
+            let mut samples = Vec::with_capacity(iters);
+            for i in 0..iters {
+                let req = &reqs_w[(worker_id + i) % reqs_w.len()];
+                let t0 = Instant::now();
+                st.write_all(req).map_err(|e| e.to_string())?;
+                read_http1_response(&mut st, &mut rbuf)?;
+                samples.push(t0.elapsed().as_nanos() as u64);
+            }
+            Ok(samples)
+        }));
+    }
+    let mut all_samples = Vec::with_capacity(iters * concurrency);
+    for h in handles {
+        let s = h.join().map_err(|_| "rattle worker panicked".to_string())??;
+        all_samples.extend_from_slice(&s);
+    }
+    let wall = start.elapsed();
+    Ok(summarize("rattle_corpus_httpbin", "httpbin_mh", all_samples, wall))
+}
+
+fn run_all(iters: usize, concurrency: usize, rattle_corpus: bool) -> Result<Vec<BenchMetric>, String> {
+    let mut metrics = Vec::with_capacity(8);
     metrics.push(run_h1_keepalive_bench(iters, concurrency)?);
     metrics.push(run_h2c_bench(iters, concurrency)?);
     metrics.push(run_h3_udp_bench(iters, concurrency)?);
@@ -433,6 +472,9 @@ fn run_all(iters: usize, concurrency: usize) -> Result<Vec<BenchMetric>, String>
     )?);
     metrics.push(run_httpbin_case(addr, "httpbin_mh_gzip", b"GET /gzip HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n", iters, concurrency)?);
     metrics.push(run_httpbin_case(addr, "httpbin_mh_bytes_4k", b"GET /bytes/4096 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n", iters, concurrency)?);
+    if rattle_corpus {
+        metrics.push(run_rattle_corpus_case(addr, iters, concurrency)?);
+    }
     stop.store(true, Ordering::Release);
     let _ = TcpStream::connect(addr);
     let _ = srv.join();
@@ -441,15 +483,15 @@ fn run_all(iters: usize, concurrency: usize) -> Result<Vec<BenchMetric>, String>
 
 fn format_json(cli: &E2eCli, metrics: &[BenchMetric]) -> String {
     let mut out = String::with_capacity(1024);
-    let _ = write!(out, "{{\"schema_version\":1,\"iters\":{},\"concurrency\":{},\"rss_kib\":{},\"benchmarks\":[", cli.iters, cli.concurrency, read_rss_kib());
+    let _ = write!(out, "{{\"schema_version\":1,\"iters\":{},\"concurrency\":{},\"rss_kib\":{},\"pss_kib\":{},\"benchmarks\":[", cli.iters, cli.concurrency, read_rss_kib(), read_pss_kib());
     for (i, m) in metrics.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
         let _ = write!(
             out,
-            "{{\"name\":\"{}\",\"protocol\":\"{}\",\"requests\":{},\"elapsed_ms\":{:.3},\"rps\":{:.1},\"p50_us\":{:.2},\"p95_us\":{:.2},\"p99_us\":{:.2},\"rss_kib\":{}}}",
-            m.name, m.protocol, m.requests, m.elapsed_ms, m.rps, m.p50_us, m.p95_us, m.p99_us, m.rss_kib
+            "{{\"name\":\"{}\",\"protocol\":\"{}\",\"requests\":{},\"elapsed_ms\":{:.3},\"rps\":{:.1},\"p50_us\":{:.2},\"p95_us\":{:.2},\"p99_us\":{:.2},\"p999_us\":{:.2},\"max_us\":{:.2},\"rss_kib\":{},\"pss_kib\":{}}}",
+            m.name, m.protocol, m.requests, m.elapsed_ms, m.rps, m.p50_us, m.p95_us, m.p99_us, m.p999_us, m.max_us, m.rss_kib, m.pss_kib
         );
     }
     out.push_str("]}");
@@ -460,18 +502,21 @@ fn main() -> ExitCode {
     let cli = parse_cli(std::env::args().skip(1)).unwrap_or_else(die_arg);
     if cli.help {
         println!(
-            "Usage: e2e_bench [OPTIONS]\n\nOptions:\n  --iters <N>         Requests per worker (default: 200; 32 with --self-test).\n  --concurrency <N>   Concurrent client workers (default: 4; 2 with --self-test).\n  --self-test         Fast deterministic smoke run verifying all E2E loops.\n  --json              Emit machine-readable JSON report to stdout.\n  -h, --help          Print this help message and exit."
+            "Usage: e2e_bench [OPTIONS]\n\nOptions:\n  --iters <N>         Requests per worker (default: 200; 32 with --self-test).\n  --concurrency <N>   Concurrent client workers (default: 4; 2 with --self-test).\n  --rattle-corpus     Also replay bench/rattle-benchmark/corpus.jsonl against httpbin_mh.\n  --self-test         Fast deterministic smoke run verifying all E2E loops.\n  --json              Emit machine-readable JSON report to stdout.\n  -h, --help          Print this help message and exit."
         );
         return ExitCode::SUCCESS;
     }
-    match run_all(cli.iters, cli.concurrency) {
+    match run_all(cli.iters, cli.concurrency, cli.rattle_corpus) {
         Ok(metrics) => {
             if cli.json {
                 println!("{}", format_json(&cli, &metrics));
             } else {
-                println!("{:<24} {:<11} {:>8} {:>11} {:>9} {:>9} {:>9} {:>9}", "benchmark", "protocol", "reqs", "rps", "p50_us", "p95_us", "p99_us", "rss_kib");
+                println!("{:<24} {:<11} {:>8} {:>11} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9}", "benchmark", "protocol", "reqs", "rps", "p50_us", "p95_us", "p99_us", "p999_us", "max_us", "rss_kib", "pss_kib");
                 for m in &metrics {
-                    println!("{:<24} {:<11} {:>8} {:>11.1} {:>9.2} {:>9.2} {:>9.2} {:>9}", m.name, m.protocol, m.requests, m.rps, m.p50_us, m.p95_us, m.p99_us, m.rss_kib);
+                    println!(
+                        "{:<24} {:<11} {:>8} {:>11.1} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9} {:>9}",
+                        m.name, m.protocol, m.requests, m.rps, m.p50_us, m.p95_us, m.p99_us, m.p999_us, m.max_us, m.rss_kib, m.pss_kib
+                    );
                 }
             }
             ExitCode::SUCCESS
@@ -486,13 +531,12 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bench::{parse_json_value, JVal};
 
     #[test]
     fn e2e_cli_parsing_and_percentiles() {
         assert_eq!(parse_cli::<[&str; 0], _>([]).unwrap(), E2eCli::default());
-        assert_eq!(parse_cli(["--self-test", "--json"]).unwrap(), E2eCli { help: false, json: true, self_test: true, iters: 32, concurrency: 2 });
-        assert_eq!(parse_cli(["--iters", "50", "--concurrency=3"]).unwrap(), E2eCli { help: false, json: false, self_test: false, iters: 50, concurrency: 3 });
+        assert_eq!(parse_cli(["--self-test", "--json", "--rattle-corpus"]).unwrap(), E2eCli { help: false, json: true, self_test: true, rattle_corpus: true, iters: 32, concurrency: 2 });
+        assert_eq!(parse_cli(["--iters", "50", "--concurrency=3"]).unwrap(), E2eCli { help: false, json: false, self_test: false, rattle_corpus: false, iters: 50, concurrency: 3 });
         assert!(parse_cli(["--iters", "0"]).is_err());
         assert!(parse_cli(["--concurrency", "0"]).is_err());
         assert!(parse_cli(["--unknown"]).is_err());
@@ -501,17 +545,19 @@ mod tests {
 
     #[test]
     fn e2e_self_test_emits_valid_json() {
-        let cli = parse_cli(["--self-test", "--json", "--iters", "8", "--concurrency", "2"]).unwrap();
-        let metrics = run_all(cli.iters, cli.concurrency).expect("e2e self-test should pass");
-        assert_eq!(metrics.len(), 7);
+        let cli = parse_cli(["--self-test", "--json", "--rattle-corpus", "--iters", "8", "--concurrency", "2"]).unwrap();
+        let metrics = run_all(cli.iters, cli.concurrency, cli.rattle_corpus).expect("e2e self-test should pass");
+        assert_eq!(metrics.len(), 8);
         for m in &metrics {
             assert_eq!(m.requests, 16);
             assert!(m.rps > 0.0, "expected positive rps for {}", m.name);
+            assert!(m.max_us >= m.p999_us && m.p999_us >= m.p99_us);
         }
         let json = format_json(&cli, &metrics);
         let parsed = parse_json_value(&json).expect("valid JSON");
         let JVal::Obj(root) = parsed else { panic!("expected JSON object") };
+        assert!(root.iter().any(|(k, _)| k == "pss_kib"));
         let benches = root.iter().find(|(k, _)| k == "benchmarks").map(|(_, v)| v);
-        assert!(matches!(benches, Some(JVal::Arr(arr)) if arr.len() == 7));
+        assert!(matches!(benches, Some(JVal::Arr(arr)) if arr.len() == 8));
     }
 }

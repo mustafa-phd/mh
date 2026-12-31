@@ -621,6 +621,37 @@ else:
             f"and {proof_attr_count} kani::proof attributes"
         )
 
+# 8. Standards documentation guardrail (ref/standards/): verify core docs exist and
+# backticked source/bench/script/verification/ref file references resolve on disk.
+standards_docs_checked = 0
+standards_refs_verified = 0
+standards_dir = "ref/standards"
+if os.path.isdir(standards_dir):
+    required_standards_docs = [
+        "ref/standards/README.md",
+        "ref/standards/certifications-and-security.md",
+        "ref/standards/perf-and-simd-tech.md",
+        "ref/standards/test-suites-and-corpora.md",
+    ]
+    for req_doc in required_standards_docs:
+        if not os.path.isfile(req_doc) or os.path.getsize(req_doc) == 0:
+            errors.append(f"standards-doc-missing: required doc missing or empty: {req_doc}")
+    standards_ref_re = re.compile(
+        r'`((?:marbhttp-[a-z0-9-]+/src|bench|scripts|verification|ref)/[A-Za-z0-9_./-]+\.(?:rs|sh|py|c|rt|antt|md|toml|json))`'
+    )
+    for fname in sorted(os.listdir(standards_dir)):
+        if not fname.endswith(".md"):
+            continue
+        doc_path = os.path.join(standards_dir, fname)
+        standards_docs_checked += 1
+        with open(doc_path, "r", encoding="utf-8") as fh:
+            doc_text = fh.read()
+        for m in standards_ref_re.finditer(doc_text):
+            ref_path = m.group(1)
+            standards_refs_verified += 1
+            if not os.path.exists(ref_path):
+                errors.append(f"standards-doc-dead-ref: {doc_path} references missing path `{ref_path}`")
+
 if strict_provenance_mode in ("1", "zero") and unapproved_ptr_casts:
     errors.extend(unapproved_ptr_casts)
 
@@ -632,6 +663,8 @@ static_payload = {
         "rattle_crates_checked": rattle_crates_checked,
         "rust_symbol_citations_verified": citations_checked,
         "kani_harnesses_audited": kani_harnesses_audited,
+        "standards_docs_checked": standards_docs_checked,
+        "standards_refs_verified": standards_refs_verified,
         "forbidden_attributes": forbidden_attr_count,
         "inline_cfg_test": inline_cfg_test_count,
         "panic_violations": panic_violation_count,
@@ -662,7 +695,8 @@ if audited_legacy_ptr_casts:
 out_stream.write(
     f"[guardrails] OK: {files_scanned} Rust files scanned ({lib_src_scanned} library src files), "
     f"{verification_files_scanned} verification files scanned ({rattle_crates_checked} Rattle crates wired, "
-    f"{citations_checked} Rust symbol citations verified), {kani_harnesses_audited} Kani harnesses audited; "
+    f"{citations_checked} Rust symbol citations verified), {kani_harnesses_audited} Kani harnesses audited, "
+    f"{standards_docs_checked} standards docs checked ({standards_refs_verified} path refs verified); "
     f"0 forbidden attributes, 0 inline #[cfg(test)], 0 hot-path/unaudited panic ops, "
     f"0 proof shortcuts/holes, 0 invalid Rattle contracts, "
     f"{len(unapproved_ptr_casts)} unapproved ptr-to-int cast(s) ({audited_legacy_ptr_casts} audited legacy).\n"

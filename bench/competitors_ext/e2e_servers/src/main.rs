@@ -15,7 +15,10 @@ struct BenchResult {
     p50_us: f64,
     p95_us: f64,
     p99_us: f64,
+    p999_us: f64,
+    max_us: f64,
     rss_kib: u64,
+    pss_kib: u64,
 }
 
 fn read_rss_kib() -> u64 {
@@ -28,6 +31,39 @@ fn read_rss_kib() -> u64 {
                         return kib;
                     }
                 }
+            }
+        }
+        0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+fn read_pss_kib() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(rollup) = std::fs::read_to_string("/proc/self/smaps_rollup") {
+            for line in rollup.lines() {
+                if let Some(rest) = line.strip_prefix("Pss:") {
+                    if let Ok(kib) = rest.split_whitespace().next().unwrap_or("0").parse::<u64>() {
+                        return kib;
+                    }
+                }
+            }
+        }
+        if let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps") {
+            let mut sum = 0u64;
+            for line in smaps.lines() {
+                if let Some(rest) = line.strip_prefix("Pss:") {
+                    if let Ok(kib) = rest.split_whitespace().next().unwrap_or("0").parse::<u64>() {
+                        sum = sum.saturating_add(kib);
+                    }
+                }
+            }
+            if sum > 0 {
+                return sum;
             }
         }
         0
@@ -115,7 +151,10 @@ fn drive_load(addr: SocketAddr, stack: &'static str, iters: usize, concurrency: 
         p50_us: percentile_us(&all, 0.50),
         p95_us: percentile_us(&all, 0.95),
         p99_us: percentile_us(&all, 0.99),
+        p999_us: percentile_us(&all, 0.999),
+        max_us: all.last().copied().unwrap_or(0) as f64 / 1_000.0,
         rss_kib: read_rss_kib(),
+        pss_kib: read_pss_kib(),
     })
 }
 
@@ -198,23 +237,21 @@ fn bench_xitca(iters: usize, concurrency: usize) -> Result<BenchResult, String> 
 #[cfg(feature = "pingora")]
 fn bench_pingora(iters: usize, concurrency: usize) -> Result<BenchResult, String> {
     use async_trait::async_trait;
-    use bytes::Bytes;
+    use http::{header::CONTENT_LENGTH, Response, StatusCode};
     use pingora_core::apps::http_app::ServeHttp;
     use pingora_core::protocols::http::ServerSession;
     use pingora_core::server::Server;
     use pingora_core::services::listening::Service;
-    use pingora_http::ResponseHeader;
 
     struct HealthApp;
     #[async_trait]
     impl ServeHttp for HealthApp {
-        async fn response(&self, _session: &mut ServerSession) -> pingora_http::ResponseHeader {
-            let mut header = ResponseHeader::build(200, Some(2)).expect("pingora header");
-            let _ = header.insert_header("Content-Length", "2");
-            header
-        }
-        async fn response_body(&self, _session: &mut ServerSession) -> Option<Bytes> {
-            Some(Bytes::from_static(b"ok"))
+        async fn response(&self, _session: &mut ServerSession) -> Response<Vec<u8>> {
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_LENGTH, "2")
+                .body(b"ok".to_vec())
+                .expect("pingora response")
         }
     }
 
@@ -244,8 +281,8 @@ fn format_json(results: &[BenchResult]) -> String {
         }
         let _ = write!(
             out,
-            "{{\"stack\":\"{}\",\"requests\":{},\"elapsed_ms\":{:.3},\"rps\":{:.1},\"p50_us\":{:.2},\"p95_us\":{:.2},\"p99_us\":{:.2},\"rss_kib\":{}}}",
-            r.stack, r.requests, r.elapsed_ms, r.rps, r.p50_us, r.p95_us, r.p99_us, r.rss_kib
+            "{{\"stack\":\"{}\",\"requests\":{},\"elapsed_ms\":{:.3},\"rps\":{:.1},\"p50_us\":{:.2},\"p95_us\":{:.2},\"p99_us\":{:.2},\"p999_us\":{:.2},\"max_us\":{:.2},\"rss_kib\":{},\"pss_kib\":{}}}",
+            r.stack, r.requests, r.elapsed_ms, r.rps, r.p50_us, r.p95_us, r.p99_us, r.p999_us, r.max_us, r.rss_kib, r.pss_kib
         );
     }
     out.push_str("]}");
@@ -307,9 +344,9 @@ fn main() -> ExitCode {
     if json {
         println!("{}", format_json(&results));
     } else {
-        println!("{:<20} {:>8} {:>11} {:>9} {:>9} {:>9} {:>9}", "stack", "reqs", "rps", "p50_us", "p95_us", "p99_us", "rss_kib");
+        println!("{:<20} {:>8} {:>11} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9}", "stack", "reqs", "rps", "p50_us", "p95_us", "p99_us", "p999_us", "max_us", "rss_kib", "pss_kib");
         for r in &results {
-            println!("{:<20} {:>8} {:>11.1} {:>9.2} {:>9.2} {:>9.2} {:>9}", r.stack, r.requests, r.rps, r.p50_us, r.p95_us, r.p99_us, r.rss_kib);
+            println!("{:<20} {:>8} {:>11.1} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9} {:>9}", r.stack, r.requests, r.rps, r.p50_us, r.p95_us, r.p99_us, r.p999_us, r.max_us, r.rss_kib, r.pss_kib);
         }
     }
     ExitCode::SUCCESS
