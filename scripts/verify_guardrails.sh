@@ -5,6 +5,7 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
 RUN_FEATURE_MATRIX=0
+RUN_RATTLE_DIFF=1
 REQUIRE_ANTT=0
 REQUIRE_RATTLE=0
 STRICT_PROVENANCE="${STRICT_PROVENANCE:-0}"
@@ -36,11 +37,13 @@ Runs automated static guardrails and formal verification checks across the marbh
   7. Static Kani harness wiring & proof-shortcut audit (`bench/src/kani_proofs.rs`):
      - Verifies `kani_proofs` is wired into `bench/src/lib.rs`, declares non-zero harnesses,
        and contains zero `kani::assume(false)` or empty harness stubs.
-  8. Formal toolchain verification:
+  8. Formal toolchain & Rattle differential verification:
+     - Runs `cargo test -p bench --test rattle_differential` by default so drift between
+       `verification/rattle/*/src/lib.rt` models and `marbhttp-*` Rust crates is caught automatically.
      - Automatically runs `antt check --no-cache verification/antt/src` whenever `antt` is
        configured (`ANTT_BIN`, PATH, or `~/.local/bin/antt`) or `--verify-antt` is passed.
-     - Automatically runs Rattle Bazel verification whenever `MH_RATTLE_DIR` is set or
-       `--verify-rattle` is passed. Never silently exits 0 on a missing/broken toolchain.
+     - Automatically runs Rattle Bazel verification whenever Bazel + pre-built Rattle are
+       available (or fails non-zero when `MH_RATTLE_DIR` / `--verify-rattle` is set and broken).
      - Runs `cargo kani -p bench` when `--verify-kani` or `STRICT_KANI=1` is set.
 
 Options:
@@ -48,6 +51,7 @@ Options:
                        (HTTP/1.x + H3), `--all-features` (HTTP/1.x + H2, plus H3
                        `--features std,quinn-proto,quinn-proto-ring,quinn`) debug tests, and on x86_64 an
                        `+avx2,+bmi1,+bmi2` compile check for header crates.
+  --skip-rattle-diff   Skip `cargo test -p bench --test rattle_differential` (static checks only).
   --strict-provenance  Fail non-zero if any raw pointer-to-integer cast exists in marbhttp-*/src/
                        (or set STRICT_PROVENANCE=1).
   --verify-kani        Require `cargo-kani` and run `cargo kani -p bench`, failing non-zero if
@@ -64,6 +68,10 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --feature-matrix)
             RUN_FEATURE_MATRIX=1
+            shift
+            ;;
+        --skip-rattle-diff)
+            RUN_RATTLE_DIFF=0
             shift
             ;;
         --strict-provenance)
@@ -166,7 +174,6 @@ hot_parser_files = {
     "marbhttp-header-secure/src/priority.rs",
     "marbhttp-header-secure/src/range.rs",
     "marbhttp-header-secure/src/redirect.rs",
-    "marbhttp-header-secure/src/sfv.rs",
     "marbhttp-header-secure/src/trace_context.rs",
     "marbhttp-header-secure/src/uri.rs",
     "marbhttp-header-secure/src/validate.rs",
@@ -211,6 +218,11 @@ lib_src_scanned = 0
 verification_files_scanned = 0
 rattle_crates_checked = 0
 kani_harnesses_audited = 0
+
+# Self-check: ensure every hardcoded file path in guardrail allowlists/hot-lists exists on disk.
+for tracked_path in sorted(hot_parser_files | set(audited_cold_panic_caps.keys())):
+    if not os.path.isfile(tracked_path):
+        errors.append(f"stale-guardrail-path: scripts/verify_guardrails.sh references nonexistent file `{tracked_path}`")
 
 def walk_rs(base_dir):
     for root, dirs, files in os.walk(base_dir):
@@ -499,29 +511,49 @@ if [ -d verification/antt/src ]; then
     fi
 fi
 
-# 6b. Stage 2 Rattle Bazel verification (run whenever MH_RATTLE_DIR is set or --verify-rattle is passed)
-if [ "$REQUIRE_RATTLE" -eq 1 ] || [ -n "${MH_RATTLE_DIR:-}" ]; then
+# 6b. Stage 2 Rattle Bazel verification (auto-detected when installed, or mandatory with --verify-rattle / MH_RATTLE_DIR)
+if [ -f verification/rattle/MODULE.bazel ] && find verification/rattle -name '*.rt' -print -quit 2>/dev/null | grep -q .; then
+    RATTLE_EXPLICIT=0
+    if [ "$REQUIRE_RATTLE" -eq 1 ] || [ -n "${MH_RATTLE_DIR:-}" ]; then
+        RATTLE_EXPLICIT=1
+    fi
     RATTLE_CANDIDATE="${MH_RATTLE_DIR:-${MH_RATTLE_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME}/.cache}/mh-rattle}}"
     BAZEL_BIN=""
     if command -v bazelisk >/dev/null 2>&1; then
         BAZEL_BIN="$(command -v bazelisk)"
     elif command -v bazel >/dev/null 2>&1; then
         BAZEL_BIN="$(command -v bazel)"
-    else
-        printf '[guardrails] ERROR: Rattle verification requires bazelisk or bazel on PATH.\n' >&2
-        exit 1
     fi
     RATTLE_MOD_DIR=""
-    if ! RATTLE_MOD_DIR="$(resolve_rattle_module_dir "$RATTLE_CANDIDATE")"; then
-        printf '[guardrails] ERROR: pre-built Rattle compiler not found under %s (expected build/rattle + MODULE.bazel).\n' "$RATTLE_CANDIDATE" >&2
+    RATTLE_MOD_DIR="$(resolve_rattle_module_dir "$RATTLE_CANDIDATE" 2>/dev/null || true)"
+    if [ -n "$BAZEL_BIN" ] && [ -n "$RATTLE_MOD_DIR" ]; then
+        printf '[guardrails] Running Stage 2 Rattle Bazel build (%s build --override_module=rattle=%s //...)...\n' "$BAZEL_BIN" "$RATTLE_MOD_DIR"
+        (cd verification/rattle && "$BAZEL_BIN" build --override_module=rattle="$RATTLE_MOD_DIR" //...)
+        printf '[guardrails] OK: Stage 2 Rattle Bazel verification passed.\n'
+    elif [ "$RATTLE_EXPLICIT" -eq 1 ]; then
+        if [ -z "$BAZEL_BIN" ]; then
+            printf '[guardrails] ERROR: Rattle verification requires bazelisk or bazel on PATH.\n' >&2
+        else
+            printf '[guardrails] ERROR: pre-built Rattle compiler not found under %s (expected build/rattle + MODULE.bazel).\n' "$RATTLE_CANDIDATE" >&2
+        fi
         exit 1
     fi
-    printf '[guardrails] Running Stage 2 Rattle Bazel build (%s build --override_module=rattle=%s //...)...\n' "$BAZEL_BIN" "$RATTLE_MOD_DIR"
-    (cd verification/rattle && "$BAZEL_BIN" build --override_module=rattle="$RATTLE_MOD_DIR" //...)
-    printf '[guardrails] OK: Stage 2 Rattle Bazel verification passed.\n'
 fi
 
-# 6c. Local Kani formal verification (mandatory when --verify-kani or STRICT_KANI=1 is set)
+# 6c. Rattle-vs-Rust differential parity test suite (enabled by default; catches model/crate drift)
+if [ "$RUN_RATTLE_DIFF" -eq 1 ] && [ -f bench/tests/rattle_differential.rs ]; then
+    printf '[guardrails] Running Rattle-vs-Rust differential suite (cargo test -p bench --test rattle_differential)...\n'
+    RATTLE_DIFF_OUT="$(cargo test -p bench --test rattle_differential)"
+    printf '%s\n' "$RATTLE_DIFF_OUT"
+    RATTLE_DIFF_PASSED="$(printf '%s\n' "$RATTLE_DIFF_OUT" | sed -nE 's/^test result: ok\. ([0-9]+) passed;.*/\1/p' | awk '{s+=$1} END {print s+0}')"
+    if [ "${RATTLE_DIFF_PASSED:-0}" -le 0 ]; then
+        printf '[guardrails] ERROR: rattle_differential executed 0 tests; refusing hollow pass.\n' >&2
+        exit 1
+    fi
+    printf '[guardrails] OK: Rattle-vs-Rust differential suite passed (%d test(s)).\n' "$RATTLE_DIFF_PASSED"
+fi
+
+# 6d. Local Kani formal verification (mandatory when --verify-kani or STRICT_KANI=1 is set)
 if [ "$REQUIRE_KANI" -eq 1 ]; then
     if ! cargo kani --version >/dev/null 2>&1; then
         printf '[guardrails] ERROR: --verify-kani requested but `cargo-kani` is not installed (run: cargo install --locked kani-verifier && cargo kani setup)\n' >&2
