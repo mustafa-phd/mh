@@ -18,7 +18,7 @@ use core::fmt;
 use crate::{
     _swar, base64, ensure,
     sfv::{self, BareItem, ListMember, SfvError},
-    sink::write_atomic,
+    sink::{write_atomic, write_atomic_slice, write_separated},
     skip_ows, ByteSink, SinkOverflow, TypedHeader, TypedHeaderName,
 };
 
@@ -340,7 +340,7 @@ macro_rules! def_digest_dict_header {
             /// Transactionally encodes the validated wire bytes into `out`.
             #[inline]
             pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
-                write_atomic(out, |s| s.try_extend_from_slice(self.raw))
+                write_atomic_slice(out, self.raw)
             }
         }
 
@@ -412,20 +412,12 @@ def_digest_dict_header! {
 }
 
 #[inline]
-fn encode_digest_list_dyn<T>(items: &[T], est: impl Fn(&T) -> usize, mut emit: impl FnMut(&T, &mut dyn ByteSink) -> Result<(), DigestError>, out: &mut dyn ByteSink) -> Result<usize, DigestError> {
+fn encode_digest_list_dyn<T>(items: &[T], est: impl Fn(&T) -> usize, emit: impl FnMut(&T, &mut dyn ByteSink) -> Result<(), DigestError>, out: &mut dyn ByteSink) -> Result<usize, DigestError> {
     ensure!(!items.is_empty(), DigestError::Empty);
     if out.is_unbounded() {
         out.reserve(items.iter().map(est).sum());
     }
-    write_atomic(out, |s| {
-        for (idx, item) in items.iter().enumerate() {
-            if idx > 0 {
-                s.try_extend_from_slice(b", ")?;
-            }
-            emit(item, s)?;
-        }
-        Ok(())
-    })
+    write_atomic(out, |s| write_separated(s, items, b", ", emit))
 }
 
 #[inline(never)]

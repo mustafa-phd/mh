@@ -47,7 +47,7 @@ pub use crate::sig_crypto::{ct_eq, ed25519_public_key, ed25519_sign, ed25519_ver
 use crate::{
     base64, doc_err_enum, ensure,
     sfv::{self, BareItem, InnerList, ListMember, SfvError},
-    sink::{stage_atomic, write_atomic},
+    sink::{stage_atomic, write_atomic, write_atomic_slice, write_separated},
     trim_ows, write_i64_sink, ByteSink, SinkOverflow, TypedHeader, TypedHeaderName,
 };
 
@@ -617,35 +617,18 @@ impl<'a> SignatureParams<'a> {
 
     fn from_sfv_params_inner<const COMPUTE_HASH: bool>(params: sfv::Params<'a>) -> Result<Self, HttpSigError> {
         let mut out = Self::new();
+        let bad = HttpSigError::InvalidParam;
         for (pk, pv) in params.iter() {
             let Some(&b0) = pk.first() else {
                 continue;
             };
             match (pk.len(), b0) {
-                (3, b'a') if pk == b"alg" => match pv {
-                    BareItem::String(s) => out.alg = Some(s),
-                    _ => return Err(HttpSigError::InvalidParam),
-                },
-                (3, b't') if pk == b"tag" => match pv {
-                    BareItem::String(s) => out.tag = Some(s),
-                    _ => return Err(HttpSigError::InvalidParam),
-                },
-                (5, b'n') if pk == b"nonce" => match pv {
-                    BareItem::String(s) => out.nonce = Some(s),
-                    _ => return Err(HttpSigError::InvalidParam),
-                },
-                (5, b'k') if pk == b"keyid" => match pv {
-                    BareItem::String(s) => out.keyid = Some(s),
-                    _ => return Err(HttpSigError::InvalidParam),
-                },
-                (7, b'c') if pk == b"created" => match pv {
-                    BareItem::Integer(v) => out.created = Some(v),
-                    _ => return Err(HttpSigError::InvalidParam),
-                },
-                (7, b'e') if pk == b"expires" => match pv {
-                    BareItem::Integer(v) => out.expires = Some(v),
-                    _ => return Err(HttpSigError::InvalidParam),
-                },
+                (3, b'a') if pk == b"alg" => out.alg = Some(pv.as_string().ok_or(bad)?),
+                (3, b't') if pk == b"tag" => out.tag = Some(pv.as_string().ok_or(bad)?),
+                (5, b'n') if pk == b"nonce" => out.nonce = Some(pv.as_string().ok_or(bad)?),
+                (5, b'k') if pk == b"keyid" => out.keyid = Some(pv.as_string().ok_or(bad)?),
+                (7, b'c') if pk == b"created" => out.created = Some(pv.as_int().ok_or(bad)?),
+                (7, b'e') if pk == b"expires" => out.expires = Some(pv.as_int().ok_or(bad)?),
                 _ => {}
             }
         }
@@ -755,12 +738,7 @@ impl<'a> SignatureInputEntry<'a> {
 
     fn encode_signature_params_into(&self, s: &mut dyn ByteSink) -> Result<(), HttpSigError> {
         s.try_push(b'(')?;
-        for (idx, item) in self.list.iter().enumerate() {
-            if idx > 0 {
-                s.try_push(b' ')?;
-            }
-            write_parsed_comp_id(item, s)?;
-        }
+        write_separated(s, self.list.iter(), b" ", write_parsed_comp_id)?;
         s.try_push(b')')?;
         if self.params.raw_params() == Some(self.list.params) {
             if !self.list.params.is_empty() {
@@ -817,9 +795,7 @@ impl<'a> SignatureInputEntry<'a> {
     }
 
     fn from_validated_dict_entry(label: &'a [u8], member: ListMember<'a>) -> Result<Self, HttpSigError> {
-        let ListMember::InnerList(list) = member else {
-            return Err(HttpSigError::InvalidSyntax);
-        };
+        let list = member.as_inner_list().ok_or(HttpSigError::InvalidSyntax)?;
         let params = SignatureParams::from_sfv_params(list.params)?;
         Ok(Self { label, list, params })
     }
@@ -851,9 +827,7 @@ impl<'a> SignatureInputEntry<'a> {
     }
 
     fn from_dict_entry(label: &'a [u8], member: ListMember<'a>) -> Result<Self, HttpSigError> {
-        let ListMember::InnerList(list) = member else {
-            return Err(HttpSigError::InvalidSyntax);
-        };
+        let list = member.as_inner_list().ok_or(HttpSigError::InvalidSyntax)?;
         Self::validate_components_list(list)?;
         let params = SignatureParams::from_sfv_params(list.params)?;
         Ok(Self { label, list, params })
@@ -1009,7 +983,7 @@ macro_rules! define_sig_dict_header {
             #[doc = concat!("Transactionally encodes this validated `", $header_doc, "` header into `out`.")]
             #[inline]
             pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, HttpSigError> {
-                write_atomic(out, |s| Ok(s.try_extend_from_slice(self.raw)?))
+                write_atomic_slice(out, self.raw)
             }
         }
 
@@ -1127,12 +1101,7 @@ fn write_resolved_slice(val: Option<&[u8]>, s: &mut dyn ByteSink) -> Result<(), 
 
 fn write_sig_params_value(components: &[ComponentId<'_>], params: &SignatureParams<'_>, s: &mut dyn ByteSink) -> Result<(), HttpSigError> {
     s.try_push(b'(')?;
-    for (i, c) in components.iter().enumerate() {
-        if i > 0 {
-            s.try_push(b' ')?;
-        }
-        c.encode_into_validated(s)?;
-    }
+    write_separated(s, components, b" ", |c, dst| c.encode_into_validated(dst))?;
     s.try_push(b')')?;
     params.encode_into(s)
 }
@@ -1178,12 +1147,7 @@ impl<'a> SignatureEntry<'a> {
         Ok(out_len)
     }
     fn from_dict_entry(label: &'a [u8], member: ListMember<'a>) -> Result<Self, HttpSigError> {
-        let ListMember::Item(item) = member else {
-            return Err(HttpSigError::InvalidSignature);
-        };
-        let BareItem::ByteSequence(value_b64) = item.bare else {
-            return Err(HttpSigError::InvalidSignature);
-        };
+        let value_b64 = member.as_bare().and_then(BareItem::as_byte_seq).ok_or(HttpSigError::InvalidSignature)?;
         Ok(SignatureEntry { label, value_b64 })
     }
 }

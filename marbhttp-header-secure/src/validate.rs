@@ -1449,27 +1449,13 @@ fn is_forbidden_trailer_match(name: &[u8]) -> bool {
     let idx = TRAILER_PHF[(trailer_phf_key(name).wrapping_mul(TRAILER_PHF_MUL) >> 25) as usize] as usize;
     idx < FORBIDDEN_COUNT && eq_ascii_ci_fast(FORBIDDEN_TRAILERS.entry(idx).0, name)
 }
-#[inline(always)]
-const fn bytes_eq_const(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < a.len() {
-        if a[i] != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
 const FORBIDDEN_TRAILER_KNOWN_MASK: u128 = {
     assert!(crate::KnownHeader::COUNT <= 128);
     let (mut mask, mut i) = (0u128, 0usize);
     while i < crate::KnownHeader::COUNT {
         let (name, mut j) = (crate::KnownHeader::ALL[i].as_bytes(), 0usize);
         while j < FORBIDDEN_COUNT {
-            if bytes_eq_const(name, FORBIDDEN_TRAILERS_DATA[j].0) {
+            if crate::eq_ascii_lower_const(name, FORBIDDEN_TRAILERS_DATA[j].0) {
                 mask |= 1u128 << i;
                 break;
             }

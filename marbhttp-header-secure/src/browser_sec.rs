@@ -451,11 +451,6 @@ fn encode_permissions_policy_dyn(directives: &[(&[u8], PermissionsAllowlist<'_>)
     })
 }
 
-#[inline]
-fn encode_permissions_policy<S: ByteSink + ?Sized>(directives: &[(&[u8], PermissionsAllowlist<'_>)], out: &mut S) -> Result<usize, BrowserSecError> {
-    encode_permissions_policy_dyn(directives, &mut crate::sink::DynSinkRef(out))
-}
-
 /// Zero-allocation, `no_std`-compatible builder for W3C `Permissions-Policy` headers backed by [`crate::sfv::encode_dict_members`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PermissionsPolicyBuilder<'a, const N: usize = 16> {
@@ -531,7 +526,7 @@ impl<'a, const N: usize> PermissionsPolicyBuilder<'a, N> {
     /// Validates and transactionally encodes all directives into `out` via [`crate::sfv::encode_dict_members`].
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, BrowserSecError> {
-        encode_permissions_policy(&self.directives[..self.len], out)
+        encode_permissions_policy_dyn(&self.directives[..self.len], &mut crate::sink::DynSinkRef(out))
     }
 
     /// Validates and encodes all directives into an owned `Vec<u8>`.
@@ -590,12 +585,7 @@ pub struct HardenedResponseHeaders<'a> {
     pub clear_site_data: Option<ClearSiteData>,
 }
 
-impl Default for HardenedResponseHeaders<'_> {
-    #[inline]
-    fn default() -> Self {
-        Self::helmet_defaults()
-    }
-}
+crate::impl_default!(HardenedResponseHeaders<'_> => Self::helmet_defaults());
 
 impl<'a> HardenedResponseHeaders<'a> {
     /// Returns the Helmet-compatible hardened response header defaults.

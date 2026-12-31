@@ -22,7 +22,11 @@
 //! assert_eq!(sink.as_slice(), b"k1=v1;p=1, k2=v2");
 //! ```
 
-use crate::{bail_if, doc_err_enum, ensure, is_tchar, sink::write_atomic, split_byte_swar, trim_ows, ByteSink, StreamCursor, TypedHeaderName};
+use crate::{
+    bail_if, doc_err_enum, ensure, is_tchar,
+    sink::{write_atomic_slice, write_separated},
+    split_byte_swar, trim_ows, ByteSink, StreamCursor, TypedHeaderName,
+};
 
 doc_err_enum! {
     /// Error returned when parsing or encoding a W3C `baggage` header.
@@ -273,15 +277,7 @@ fn encode_baggage_dyn(members: &[BaggageMember<'_>], out: &mut dyn ByteSink) -> 
     for m in members {
         est = est.saturating_add(m.key.len() + 1 + m.value.len() + m.raw_properties.len() + usize::from(!m.raw_properties.is_empty()));
     }
-    crate::sink::stage_atomic::<256, _>(out, est, |st| {
-        for (i, m) in members.iter().enumerate() {
-            if i > 0 {
-                st.try_extend_from_slice(b", ")?;
-            }
-            m.encode_into(st)?;
-        }
-        Ok(())
-    })
+    crate::sink::stage_atomic::<256, _>(out, est, |st| write_separated(st, members, b", ", |m, s| m.encode_into(s)))
 }
 
 /// Transactionally validates and encodes a slice of [`BaggageMember`] entries into `out` as a comma-separated W3C `baggage` header value.
@@ -444,7 +440,7 @@ impl<'a> Baggage<'a> {
     /// Transactionally encodes this validated `baggage` header into `out`.
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, BaggageError> {
-        write_atomic(out, |s| Ok(s.try_extend_from_slice(self.raw)?))
+        write_atomic_slice(out, self.raw)
     }
 }
 

@@ -15,8 +15,11 @@
 //! ```
 
 use crate::{
-    _swar, doc_err_enum, ensure, eq_ascii_ci_fast, is_ctl_byte, is_tchar, parse_u64_decimal, scan_quoted_checked, scan_tchar_end, sink::write_atomic, skip_ows, trim_ows, uri::parse_authority_bytes, write_u64_sink,
-    ByteSink, KnownHeader, SinkOverflow, TypedHeaderName,
+    _swar, doc_err_enum, ensure, eq_ascii_ci_fast, is_ctl_byte, is_tchar, parse_u64_decimal, scan_quoted_checked, scan_tchar_end,
+    sink::{write_atomic_slice, write_separated},
+    skip_ows, trim_ows,
+    uri::parse_authority_bytes,
+    write_u64_sink, ByteSink, KnownHeader, SinkOverflow, TypedHeaderName,
 };
 
 doc_err_enum! {
@@ -51,53 +54,6 @@ fn parse_alt_authority(raw: &[u8]) -> Result<(Option<&[u8]>, u16), AltSvcError> 
     Ok((Some(host), port))
 }
 
-#[inline]
-fn scan_alt_entry(s: &[u8], start: usize) -> Result<(AltSvcEntry<'_>, usize), AltSvcError> {
-    let mut i = skip_ows(s, start);
-    let proto_start = i;
-    i = scan_tchar_end(s, i);
-    ensure!(i > proto_start, AltSvcError::InvalidProtocol);
-    let protocol_id = &s[proto_start..i];
-    ensure!(s.get(i) == Some(&b'='), AltSvcError::InvalidSyntax);
-    i += 1;
-    ensure!(s.get(i) == Some(&b'"'), AltSvcError::InvalidAuthority);
-    let (authority, next_i, escaped) = scan_quoted_checked(s, i + 1, is_ctl_byte, AltSvcError::InvalidAuthority, AltSvcError::InvalidAuthority)?;
-    ensure!(!escaped, AltSvcError::InvalidAuthority);
-    let (host, port) = parse_alt_authority(authority)?;
-    i = skip_ows(s, next_i);
-
-    let mut max_age = None;
-    let mut persist = false;
-    while i < s.len() && s[i] == b';' {
-        i = skip_ows(s, i + 1);
-        let pname_start = i;
-        i = scan_tchar_end(s, i);
-        ensure!(i > pname_start, AltSvcError::InvalidParameter);
-        let pname = &s[pname_start..i];
-        ensure!(s.get(i) == Some(&b'='), AltSvcError::InvalidParameter);
-        i += 1;
-        let pval = if s.get(i) == Some(&b'"') {
-            let (q, ni, _) = scan_quoted_checked(s, i + 1, is_ctl_byte, AltSvcError::InvalidParameter, AltSvcError::InvalidParameter)?;
-            i = ni;
-            q
-        } else {
-            let vstart = i;
-            i = scan_tchar_end(s, i);
-            ensure!(i > vstart, AltSvcError::InvalidParameter);
-            &s[vstart..i]
-        };
-        if eq_ascii_ci_fast(pname, b"ma") {
-            let secs = parse_u64_decimal(pval, AltSvcError::InvalidParameter, AltSvcError::InvalidParameter)?;
-            max_age = Some(secs);
-        } else if eq_ascii_ci_fast(pname, b"persist") && pval == b"1" {
-            persist = true;
-        }
-        i = skip_ows(s, i);
-    }
-
-    Ok((AltSvcEntry { protocol_id, authority, host, port, max_age, persist }, i))
-}
-
 #[inline(always)]
 fn parse_u64_trusted(s: &[u8]) -> u64 {
     let mut acc = 0u64;
@@ -107,46 +63,81 @@ fn parse_u64_trusted(s: &[u8]) -> u64 {
     acc
 }
 
-/// Fast scanner for [`AltSvcIter`] over input already validated by [`AltSvc::parse`].
 #[inline]
-fn scan_alt_entry_trusted(s: &[u8]) -> Option<(AltSvcEntry<'_>, usize)> {
-    let mut i = skip_ows(s, 0);
-    let eq = _swar::find_byte_from_swar(s, i, b'=')?;
-    let protocol_id = &s[i..eq];
-    let auth_start = eq + 2;
-    let auth_end = _swar::find_byte_from_swar(s, auth_start, b'"')?;
-    let authority = &s[auth_start..auth_end];
-    let colon = authority.iter().rposition(|&b| b == b':')?;
-    let host = (colon > 0).then_some(&authority[..colon]);
-    let port = parse_u64_trusted(&authority[colon + 1..]) as u16;
-    i = skip_ows(s, auth_end + 1);
+fn scan_alt_entry_inner<const VALIDATE: bool>(s: &[u8], start: usize) -> Result<(AltSvcEntry<'_>, usize), AltSvcError> {
+    let mut i = skip_ows(s, start);
+    let (protocol_id, authority, host, port) = if VALIDATE {
+        let proto_start = i;
+        i = scan_tchar_end(s, i);
+        ensure!(i > proto_start, AltSvcError::InvalidProtocol);
+        let protocol_id = &s[proto_start..i];
+        ensure!(s.get(i) == Some(&b'='), AltSvcError::InvalidSyntax);
+        i += 1;
+        ensure!(s.get(i) == Some(&b'"'), AltSvcError::InvalidAuthority);
+        let (authority, next_i, escaped) = scan_quoted_checked(s, i + 1, is_ctl_byte, AltSvcError::InvalidAuthority, AltSvcError::InvalidAuthority)?;
+        ensure!(!escaped, AltSvcError::InvalidAuthority);
+        let (host, port) = parse_alt_authority(authority)?;
+        i = skip_ows(s, next_i);
+        (protocol_id, authority, host, port)
+    } else {
+        let eq = _swar::find_byte_from_swar(s, i, b'=').ok_or(AltSvcError::InvalidSyntax)?;
+        let protocol_id = &s[i..eq];
+        let auth_start = eq + 2;
+        let auth_end = _swar::find_byte_from_swar(s, auth_start, b'"').ok_or(AltSvcError::InvalidAuthority)?;
+        let authority = &s[auth_start..auth_end];
+        let colon = authority.iter().rposition(|&b| b == b':').ok_or(AltSvcError::InvalidAuthority)?;
+        let host = (colon > 0).then_some(&authority[..colon]);
+        let port = parse_u64_trusted(&authority[colon + 1..]) as u16;
+        i = skip_ows(s, auth_end + 1);
+        (protocol_id, authority, host, port)
+    };
 
-    let mut max_age = None;
-    let mut persist = false;
+    let (mut max_age, mut persist) = (None, false);
     while i < s.len() && s[i] == b';' {
         i = skip_ows(s, i + 1);
-        let peq = _swar::find_byte_from_swar(s, i, b'=')?;
-        let pname = &s[i..peq];
-        i = peq + 1;
-        let pval = if s.get(i) == Some(&b'"') {
-            let end = _swar::scan_quoted_end(s, i + 1)?;
-            let q = &s[i + 1..end];
-            i = end + 1;
-            q
+        let (pname, pval) = if VALIDATE {
+            let pname_start = i;
+            i = scan_tchar_end(s, i);
+            ensure!(i > pname_start, AltSvcError::InvalidParameter);
+            let pname = &s[pname_start..i];
+            ensure!(s.get(i) == Some(&b'='), AltSvcError::InvalidParameter);
+            i += 1;
+            let pval = if s.get(i) == Some(&b'"') {
+                let (q, ni, _) = scan_quoted_checked(s, i + 1, is_ctl_byte, AltSvcError::InvalidParameter, AltSvcError::InvalidParameter)?;
+                i = ni;
+                q
+            } else {
+                let vstart = i;
+                i = scan_tchar_end(s, i);
+                ensure!(i > vstart, AltSvcError::InvalidParameter);
+                &s[vstart..i]
+            };
+            (pname, pval)
         } else {
-            let vstart = i;
-            i = crate::scan_param_token_end_trusted(s, i);
-            &s[vstart..i]
+            let peq = _swar::find_byte_from_swar(s, i, b'=').ok_or(AltSvcError::InvalidParameter)?;
+            let pname = &s[i..peq];
+            i = peq + 1;
+            let pval = if s.get(i) == Some(&b'"') {
+                let end = _swar::scan_quoted_end(s, i + 1).ok_or(AltSvcError::InvalidParameter)?;
+                let q = &s[i + 1..end];
+                i = end + 1;
+                q
+            } else {
+                let vstart = i;
+                i = crate::scan_param_token_end_trusted(s, i);
+                &s[vstart..i]
+            };
+            (pname, pval)
         };
         if pname.len() == 2 && eq_ascii_ci_fast(pname, b"ma") {
-            max_age = Some(parse_u64_trusted(pval));
+            let secs = if VALIDATE { parse_u64_decimal(pval, AltSvcError::InvalidParameter, AltSvcError::InvalidParameter)? } else { parse_u64_trusted(pval) };
+            max_age = Some(secs);
         } else if pname.len() == 7 && eq_ascii_ci_fast(pname, b"persist") && pval == b"1" {
             persist = true;
         }
         i = skip_ows(s, i);
     }
-
-    Some((AltSvcEntry { protocol_id, authority, host, port, max_age, persist }, i))
+    Ok((AltSvcEntry { protocol_id, authority, host, port, max_age, persist }, i))
 }
 
 /// Single parsed or constructed RFC 7838 alternative service entry (`protocol-id="alt-authority"; ...`).
@@ -238,7 +229,7 @@ impl<'a> Iterator for AltSvcIter<'a> {
         if self.rest.is_empty() {
             return None;
         }
-        let Some((entry, end)) = scan_alt_entry_trusted(self.rest) else {
+        let Ok((entry, end)) = scan_alt_entry_inner::<false>(self.rest, 0) else {
             self.rest = b"";
             return None;
         };
@@ -277,7 +268,7 @@ impl<'a> AltSvc<'a> {
         let mut i = 0usize;
         let mut count = 0usize;
         loop {
-            let (_, next_i) = scan_alt_entry(s, i)?;
+            let (_, next_i) = scan_alt_entry_inner::<true>(s, i)?;
             count += 1;
             if next_i >= s.len() {
                 break;
@@ -311,7 +302,7 @@ impl<'a> AltSvc<'a> {
     /// Transactionally encodes the validated `Alt-Svc` wire bytes into `out`.
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
-        write_atomic(out, |s| s.try_extend_from_slice(self.raw))
+        write_atomic_slice(out, self.raw)
     }
 }
 
@@ -323,15 +314,7 @@ crate::typed::impl_typed_headers! {
 fn encode_entries_dyn(entries: &[AltSvcEntry<'_>], out: &mut dyn ByteSink) -> Result<usize, AltSvcError> {
     ensure!(!entries.is_empty(), AltSvcError::Empty);
     let est: usize = entries.iter().map(|e| e.estimated_len() + 2).sum();
-    crate::sink::stage_atomic::<256, AltSvcError>(out, est, |st| {
-        for (idx, entry) in entries.iter().enumerate() {
-            if idx > 0 {
-                st.try_extend_from_slice(b", ")?;
-            }
-            entry.write_into(st)?;
-        }
-        Ok(())
-    })
+    crate::sink::stage_atomic::<256, AltSvcError>(out, est, |st| write_separated(st, entries, b", ", |entry, s| entry.write_into(s)))
 }
 
 /// Transactionally encodes a non-empty slice of [`AltSvcEntry`] items into `out`.
@@ -419,12 +402,7 @@ mod cache {
         pub max_broken_backoff_secs: u64,
     }
 
-    impl Default for AltSvcCacheConfig {
-        #[inline(always)]
-        fn default() -> Self {
-            Self::new()
-        }
-    }
+    crate::impl_default!(AltSvcCacheConfig => Self::new());
 
     impl AltSvcCacheConfig {
         /// Constructs an [`AltSvcCacheConfig`] with RFC 7838 defaults.
@@ -574,12 +552,7 @@ mod cache {
         next_seq: u64,
     }
 
-    impl Default for AltSvcCache {
-        #[inline]
-        fn default() -> Self {
-            Self::new(AltSvcCacheConfig::new())
-        }
-    }
+    crate::impl_default!(AltSvcCache => Self::new(AltSvcCacheConfig::new()));
 
     impl AltSvcCache {
         /// Creates a new [`AltSvcCache`] with the given [`AltSvcCacheConfig`].

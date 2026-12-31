@@ -64,12 +64,7 @@ pub struct PoolConfig {
     pub reuse_order: ReuseOrder,
 }
 
-impl Default for PoolConfig {
-    #[inline(always)]
-    fn default() -> Self {
-        Self::new()
-    }
-}
+crate::impl_default!(PoolConfig => Self::new());
 
 impl PoolConfig {
     /// Constructs a [`PoolConfig`] with balanced defaults.

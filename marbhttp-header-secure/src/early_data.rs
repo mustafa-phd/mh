@@ -246,12 +246,7 @@ pub struct EarlyDataPolicy {
     pub allow_authenticated: bool,
 }
 
-impl Default for EarlyDataPolicy {
-    #[inline(always)]
-    fn default() -> Self {
-        Self::new()
-    }
-}
+crate::impl_default!(EarlyDataPolicy => Self::new());
 
 impl EarlyDataPolicy {
     /// Default RFC 8470 policy: allows safe methods (`GET`, `HEAD`, `OPTIONS`, `TRACE`),

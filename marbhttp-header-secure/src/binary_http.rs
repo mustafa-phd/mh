@@ -22,7 +22,7 @@ pub use crate::{TrailerAllowlist, TrailerAllowlistError, MAX_CUSTOM_ALLOWLIST};
 use crate::{
     _swar, bad_val_fast, bail_if, chunk16, doc_enum, doc_struct, eq_ascii_ci_fast, eq_ascii_lower_const, host_valid, http1_status_prefix, impl_error_display, is_all_vchar_sp, is_connect_2xx, is_ctl_byte,
     is_no_body_response, is_nonzero16, is_standard_method, is_tchar_byte, parse_content_length, read_le_u64, reject_if_forbidden_underscore, scan_all_16, span_bytes, swar_bad_alnum8,
-    uri::{bad_pchar, pchar_valid, swar_bad_path_fast4, swar_bad_path_fast8},
+    uri::{bad_pchar, has_non_empty_port, pchar_valid, scheme_valid, swar_bad_path_fast4, swar_bad_path_fast8},
     validate_method, ByteSink, FramingState, Header, ParseError, SecureConfig, SecureError, SecureOutcome, Span, CF_CC_NOT_LOWER_TCHAR, CF_CC_UNDERSCORE, CF_PCHAR_MASK, CHAR_FLAGS,
 };
 
@@ -500,14 +500,6 @@ fn is_forbidden_regular(name: &[u8], value: &[u8]) -> bool {
     (name == b"te" && value != b"trailers") || is_forbidden_header_name(name)
 }
 #[inline(always)]
-fn scheme_valid(s: &[u8]) -> bool {
-    crate::uri::scheme_valid(s)
-}
-#[inline]
-fn has_non_empty_port(auth: &[u8]) -> bool {
-    crate::uri::has_non_empty_port(auth)
-}
-#[inline(always)]
 fn validate_regular_val(name: &[u8], value: &[u8], static_val: bool, non_forbidden: bool, cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
     if !non_forbidden {
         bail_if!(is_forbidden_regular(name, value), BinaryHttpError::ForbiddenHeader);
@@ -755,7 +747,7 @@ fn walk_clean_fast(headers: &[Header], buf: &[u8], cfg: &SecureConfig, len_mask:
         if _swar::find_byte_swar(name, b'_').is_some() {
             return Ok(false);
         }
-        if nl <= 14 && ((len_mask >> nl) & 1) != 0 {
+        if len_mask == u32::MAX || (nl <= 14 && ((len_mask >> nl) & 1) != 0) {
             let (vo, vl) = (h.value.off as usize, h.value.len as usize);
             on_match(name, &buf[vo..vo + vl], h.value)?;
         }
@@ -950,23 +942,14 @@ pub fn validate_response<const STATIC_MASKS: bool>(headers: &[Header], buf: &[u8
 #[inline(never)]
 fn validate_trailers_core(headers: &[Header], buf: &[u8], prov: ValidationProvenance, static_masks: bool, cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
     bail_if!(headers.len() > cfg.max_headers, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
-    if static_masks && all_prov_clean(prov, 0, headers.len()) {
-        let (blen, mn, mv, mut bad) = (buf.len() as u64, cfg.max_name as u64, cfg.max_value as u64, false);
-        for &h in headers {
-            if span_hdr_bad(h, blen, mn, mv) {
-                bad = true;
-                break;
-            }
-            let name = &buf[h.name.off as usize..h.name.off as usize + h.name.len as usize];
-            if _swar::find_byte_swar(name, b'_').is_some() {
-                bad = true;
-                break;
-            }
+    if static_masks
+        && all_prov_clean(prov, 0, headers.len())
+        && walk_clean_fast(headers, buf, cfg, u32::MAX, |name, _, _| {
             bail_if!(crate::is_forbidden_trailer_name(name), BinaryHttpError::ForbiddenHeader);
-        }
-        if !bad {
-            return Ok(());
-        }
+            Ok(())
+        })?
+    {
+        return Ok(());
     }
     validate_trailers_slow(headers, buf, prov, static_masks, cfg)
 }
@@ -1008,16 +991,19 @@ fn trailer_allow_table_contains(allowed: &[&[u8]], seed: u64, tab: &[u16], name:
     }
 }
 #[inline]
-fn check_trailer_allow_table<'a>(first: &'a [u8], allowed: &[&[u8]], seed: u64, tab: &[u16], tail: &[&[u8]], next_name: &mut dyn FnMut() -> Result<Option<&'a [u8]>, BinaryHttpError>) -> Result<(), BinaryHttpError> {
+fn check_trailer_names<'a>(first: &'a [u8], next_name: &mut dyn FnMut() -> Result<Option<&'a [u8]>, BinaryHttpError>, mut is_allowed: impl FnMut(&[u8]) -> bool) -> Result<(), BinaryHttpError> {
     let mut cur = first;
     loop {
-        let hit = trailer_allow_table_contains(allowed, seed, tab, cur) || (!tail.is_empty() && tail.iter().any(|&a| eq_ascii_ci_fast(cur, a)));
-        bail_if!(!hit, BinaryHttpError::ForbiddenHeader);
+        bail_if!(!is_allowed(cur), BinaryHttpError::ForbiddenHeader);
         let Some(next) = next_name()? else {
             return Ok(());
         };
         cur = next;
     }
+}
+#[inline]
+fn check_trailer_allow_table<'a>(first: &'a [u8], allowed: &[&[u8]], seed: u64, tab: &[u16], tail: &[&[u8]], next_name: &mut dyn FnMut() -> Result<Option<&'a [u8]>, BinaryHttpError>) -> Result<(), BinaryHttpError> {
+    check_trailer_names(first, next_name, |cur| trailer_allow_table_contains(allowed, seed, tab, cur) || (!tail.is_empty() && tail.iter().any(|&a| eq_ascii_ci_fast(cur, a))))
 }
 #[cold]
 #[inline(never)]
@@ -1031,15 +1017,7 @@ fn validate_trailer_allowlist_large<'a>(first: &'a [u8], allowed: &[&[u8]], next
             let h = _swar::hash_bytes_wy::<true>(name, seed);
             let _ = tab.insert(h, i, |idx| eq_ascii_ci_fast(allowed[idx], name));
         }
-        let mut cur = first;
-        loop {
-            let h = _swar::hash_bytes_wy::<true>(cur, seed);
-            bail_if!(tab.find(h, |idx| eq_ascii_ci_fast(allowed[idx], cur)).is_none(), BinaryHttpError::ForbiddenHeader);
-            let Some(next) = next_name()? else {
-                return Ok(());
-            };
-            cur = next;
-        }
+        check_trailer_names(first, next_name, |cur| tab.find(_swar::hash_bytes_wy::<true>(cur, seed), |idx| eq_ascii_ci_fast(allowed[idx], cur)).is_some())
     }
     #[cfg(not(feature = "alloc"))]
     {
@@ -1063,14 +1041,7 @@ fn validate_trailer_allowlist_core<'a>(allowed: &[&[u8]], next_name: &mut dyn Fn
         return Err(BinaryHttpError::ForbiddenHeader);
     }
     if allowed.len() <= 8 {
-        let mut cur = first;
-        loop {
-            bail_if!(!allowed.iter().any(|&a| eq_ascii_ci_fast(cur, a)), BinaryHttpError::ForbiddenHeader);
-            let Some(next) = next_name()? else {
-                return Ok(());
-            };
-            cur = next;
-        }
+        return check_trailer_names(first, next_name, |cur| allowed.iter().any(|&a| eq_ascii_ci_fast(cur, a)));
     }
     if allowed.len() <= 16 {
         let seed = _swar::next_intmap_seed();
@@ -1967,12 +1938,7 @@ impl FastReqAcc {
         valid
     }
 }
-impl Default for FastReqAcc {
-    #[inline(always)]
-    fn default() -> Self {
-        Self::new()
-    }
-}
+crate::impl_default!(FastReqAcc => Self::new());
 
 /// Returns `true` if a `HeaderMap` entry should be skipped when encoding outbound H2/H3 headers
 /// because `:authority` (replacing `Host`) or `:protocol` was already emitted in the pseudo-header prefix.

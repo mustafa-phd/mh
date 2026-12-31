@@ -990,12 +990,81 @@ pub mod sfv {
         }
     }
     impl core::iter::FusedIterator for InnerListIter<'_> {}
-    impl BareItem<'_> {
+    impl<'a> BareItem<'a> {
         #[doc = "Transactionally serializes this [`BareItem`] into `out`."]
         #[inline]
         pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SfvError> {
             write_atomic(&mut crate::sink::DynSinkRef(out), |s| write_bare_item(*self, s))
         }
+        #[inline(always)]
+        pub(crate) const fn as_bool(self) -> Option<bool> {
+            match self {
+                Self::Boolean(b) => Some(b),
+                _ => None,
+            }
+        }
+        #[inline(always)]
+        pub(crate) const fn as_int(self) -> Option<i64> {
+            match self {
+                Self::Integer(v) => Some(v),
+                _ => None,
+            }
+        }
+        #[inline(always)]
+        pub(crate) const fn as_nonneg_int(self) -> Option<i64> {
+            match self {
+                Self::Integer(v) if v >= 0 => Some(v),
+                _ => None,
+            }
+        }
+        #[inline(always)]
+        pub(crate) const fn as_string(self) -> Option<&'a [u8]> {
+            match self {
+                Self::String(s) => Some(s),
+                _ => None,
+            }
+        }
+        #[inline(always)]
+        pub(crate) const fn as_token(self) -> Option<&'a [u8]> {
+            match self {
+                Self::Token(t) => Some(t),
+                _ => None,
+            }
+        }
+        #[inline(always)]
+        pub(crate) const fn as_byte_seq(self) -> Option<&'a [u8]> {
+            match self {
+                Self::ByteSequence(b) => Some(b),
+                _ => None,
+            }
+        }
+    }
+    impl<'a> ListMember<'a> {
+        #[inline(always)]
+        pub(crate) const fn as_item(self) -> Option<Item<'a>> {
+            match self {
+                Self::Item(it) => Some(it),
+                Self::InnerList(_) => None,
+            }
+        }
+        #[inline(always)]
+        pub(crate) const fn as_inner_list(self) -> Option<InnerList<'a>> {
+            match self {
+                Self::InnerList(il) => Some(il),
+                Self::Item(_) => None,
+            }
+        }
+        #[inline(always)]
+        pub(crate) const fn as_bare(self) -> Option<BareItem<'a>> {
+            match self {
+                Self::Item(it) => Some(it.bare),
+                Self::InnerList(_) => None,
+            }
+        }
+    }
+    #[inline]
+    pub(crate) fn is_string_inner_list(list: InnerList<'_>) -> bool {
+        list.iter().all(|item| matches!(item.bare, BareItem::String(_)))
     }
     impl<'a> Item<'a> {
         #[doc = "Parses an RFC 9651 §4.2.3 Structured Field Item."]
