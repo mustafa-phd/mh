@@ -34,7 +34,13 @@ impl SecureSseConfig {
     pub const fn with_limits(mut self, limits: SseConfig) -> Self {
         (self.inner = limits, self).1
     }
-    crate::delegate_inner_builders!(with_max_line_bytes(usize) : "Configures the maximum byte length of a single SSE line."; with_max_fields_per_event(usize) : "Configures the maximum number of field lines per SSE event."; with_max_event_bytes(usize) : "Configures the maximum cumulative field bytes per SSE event."; with_max_comment_bytes(usize) : "Configures the maximum cumulative comment bytes between dispatches."; with_max_stream_bytes(u64) : "Configures the maximum cumulative wire bytes across the entire SSE stream.";);
+    crate::delegate_inner_builders!(
+        with_max_line_bytes(usize) : "Configures the maximum byte length of a single SSE line.";
+        with_max_fields_per_event(usize) : "Configures the maximum number of field lines per SSE event.";
+        with_max_event_bytes(usize) : "Configures the maximum cumulative field bytes per SSE event.";
+        with_max_comment_bytes(usize) : "Configures the maximum cumulative comment bytes between dispatches.";
+        with_max_stream_bytes(u64) : "Configures the maximum cumulative wire bytes across the entire SSE stream.";
+    );
 }
 marbhttp_header_secure::impl_default!(SecureSseConfig => Self::new());
 impl marbhttp_body::sse::SsePolicy for SecureSseConfig {

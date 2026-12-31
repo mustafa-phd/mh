@@ -18,7 +18,18 @@ use marbhttp_header_secure::{
 
 use crate::{find_byte_simd, find_eol_simd, find_simd_swar};
 
-define_body_error!(#[doc = "Errors returned by Server-Sent Events (`text/event-stream`) decoders and encoders."] SseError { LineTooLong => "SSE line exceeds maximum byte length", TooManyFields => "SSE event exceeds maximum field count", EventTooLarge => "SSE event exceeds maximum byte budget", CommentTooLarge => "SSE comment exceeds maximum byte budget", StreamTooLarge => "SSE stream exceeds maximum total byte budget", InvalidField => "invalid character in SSE field", SinkOverflow => "destination byte sink overflow" });
+define_body_error!(
+    /// Errors returned by Server-Sent Events (`text/event-stream`) decoders and encoders.
+    SseError {
+        LineTooLong => "SSE line exceeds maximum byte length",
+        TooManyFields => "SSE event exceeds maximum field count",
+        EventTooLarge => "SSE event exceeds maximum byte budget",
+        CommentTooLarge => "SSE comment exceeds maximum byte budget",
+        StreamTooLarge => "SSE stream exceeds maximum total byte budget",
+        InvalidField => "invalid character in SSE field",
+        SinkOverflow => "destination byte sink overflow",
+    }
+);
 define_config_builders!(#[doc = "Limits for streaming Server-Sent Events (`text/event-stream`) decoding."] SseConfig {
     max_line_bytes: usize = 64 * 1024 => with_max_line_bytes : "Maximum byte length of a single SSE line excluding line terminator (default: 64 KiB).",
     max_fields_per_event: usize = 256 => with_max_fields_per_event : "Maximum number of field lines per SSE event (default: 256).",

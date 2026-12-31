@@ -68,7 +68,6 @@ use marbhttp_header_secure::{
     bail_if, classify_known_header, host_valid, impl_default, is_forbidden_trailer_name as is_forbidden_trailer_fast, matches_obfuscated_header as matches_obfuscated, trim_ows, value_control_free, SecureOutcome as SO,
     SecureResponseOutcome as SRO, OBF_CONN, OBF_FRAMING, OBF_TRAILER,
 };
-
 use {Framing as SF, RequestMethod as RM, SecureBodyConfig as SC, SecureBodyError as SE};
 type R<T> = Result<T, SE>;
 macro_rules! delegate_inner_builders {
@@ -108,7 +107,6 @@ marbhttp_body::define_config_builders!(#[doc = "Secure-by-default body decoding 
     allow_te_list: bool = false => with_allow_te_list : "Accept RFC 9112 stacked `Transfer-Encoding` lists ending in a single `chunked` (default: `false`).",
 });
 marbhttp_body::impl_fallible_codec_body_err!(SecureBodyError);
-
 impl From<BE> for SecureBodyError {
     #[inline(always)]
     fn from(e: BE) -> Self {
@@ -350,7 +348,6 @@ pub fn validate_trailers_with_allowlist(rem: &[u8], c: &SC, allowlist: &TrailerA
 }
 pub use marbhttp_header_secure::MAX_CUSTOM_ALLOWLIST;
 use marbhttp_header_secure::{TrailerAllowlist as CoreTrailerAllowlist, TrailerAllowlistError as CoreTrailerAllowlistError};
-
 #[inline(always)]
 const fn map_allowlist_err(err: CoreTrailerAllowlistError) -> SE {
     match err {
@@ -359,35 +356,30 @@ const fn map_allowlist_err(err: CoreTrailerAllowlistError) -> SE {
         _ => SE::MalformedTrailer,
     }
 }
-
 #[doc = "Compiled O(1) trailer allowlist using a 128-bit [`KnownHeader`] bitmask plus up to [`MAX_CUSTOM_ALLOWLIST`] (16) custom names indexed by a seeded 24-slot tagged open-addressed hash table."]
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TrailerAllowlist<'a>(CoreTrailerAllowlist<'a>);
 const _: () = assert!(core::mem::size_of::<TrailerAllowlist<'_>>() <= 304);
 const _: () = assert!(core::mem::align_of::<TrailerAllowlist<'_>>() == core::mem::align_of::<u64>());
-
 impl<'a> From<CoreTrailerAllowlist<'a>> for TrailerAllowlist<'a> {
     #[inline(always)]
     fn from(inner: CoreTrailerAllowlist<'a>) -> Self {
         Self(inner)
     }
 }
-
 impl<'a> From<TrailerAllowlist<'a>> for CoreTrailerAllowlist<'a> {
     #[inline(always)]
     fn from(allow: TrailerAllowlist<'a>) -> Self {
         allow.0
     }
 }
-
 impl<'a> AsRef<CoreTrailerAllowlist<'a>> for TrailerAllowlist<'a> {
     #[inline(always)]
     fn as_ref(&self) -> &CoreTrailerAllowlist<'a> {
         &self.0
     }
 }
-
 impl<'a> TrailerAllowlist<'a> {
     #[doc = "Creates an empty allowlist rejecting all trailer names until entries are added."]
     #[inline(always)]
@@ -765,7 +757,7 @@ impl marbhttp_body::EncodePolicy for SecureEncodePolicy {
         check_outbound_trailer(count, total_bytes, name, value, has_us, self.limits, self.allowlist_ref())
     }
 }
-impl_default!(SecureAllowlistEncodePolicy<'_> => Self::new(SC::new(), None); SecureEncodePolicy => Self::new(SC::new()); ChunkedEncoder => Self::new(); SecureNdjsonConfig => Self::new(); SecureDecompressionConfig => Self::new(); SecureTranscodeConfig => Self::new(););
+impl_default!(SecureAllowlistEncodePolicy<'_> => Self::new(SC::new(), None); SecureEncodePolicy => Self::new(SC::new()); ChunkedEncoder => Self::new(); SecureNdjsonConfig => Self::new(););
 #[cold]
 #[inline(never)]
 fn validate_large_allowlist(allowlist: &[&[u8]]) -> Result<(), EncodeError> {
@@ -777,7 +769,6 @@ fn check_small_slice_allowlist(name: &[u8], slice_allow: &[&[u8]]) -> Result<(),
     Ok(())
 }
 const ALLOWLIST_INLINE_MAX: usize = 4;
-
 #[inline]
 fn finish_with_slice_allowlist<'a, C, I>(
     ctx: C, trailers: I, allowlist: &[&[u8]], on_empty: impl FnOnce(C) -> Result<usize, EncodeError>,
@@ -801,36 +792,87 @@ where
     let compiled = TrailerAllowlist::try_from_slice(allowlist)?;
     on_compiled(ctx, chained, &compiled)
 }
-macro_rules! pub_fns { ($($name:ident $([$($g:tt)*])? ($($p:ident: $pt:ty),*) -> $ret:ty : $doc:literal => $body:expr;)*) => { $(#[doc = $doc] #[inline] pub fn $name $(<$($g)*>)? ($($p: $pt),*) -> $ret { $body })* }; }
+macro_rules! pub_fns {
+    ($($name:ident $([$($g:tt)*])? ($($p:ident: $pt:ty),*) -> $ret:ty : $doc:literal => $body:expr;)*) => {
+        $(
+            #[doc = $doc]
+            #[inline]
+            pub fn $name $(<$($g)*>)? ($($p: $pt),*) -> $ret {
+                $body
+            }
+        )*
+    };
+}
 pub_fns!(
-    parse_trailer_header['a](value: &'a [u8]) -> R<TrailerAllowlist<'a>> : "Parses an RFC 9110 `Trailer` header value (`#field-name`) into an O(1) [`TrailerAllowlist`]." => TrailerAllowlist::from_trailer_header(value);
-    framing_from_secure_outcome(o: &SO) -> R<SF> : "Decides secure request body framing from a validated [`SecureOutcome`](marbhttp_header_secure::SecureOutcome)." => decide_framing(o.content_length, o.is_chunked, SF::NoBody);
-    framing_from_secure_response(cl: Option<u64>, ch: bool, st: u16, m: RM) -> R<SF> : "Decides secure response body framing from Content-Length, chunked flag, status code, and originating [`RequestMethod`]." => decide_response_framing(cl, ch, st, m);
-    framing_from_secure_response_outcome(o: &SRO, m: RM) -> R<SF> : "Decides secure response body framing from a validated [`SecureResponseOutcome`](marbhttp_header_secure::SecureResponseOutcome) and originating [`RequestMethod`]." => framing_from_secure_response(o.content_length, o.is_chunked, o.code, m);
-    framing_from_secure_headers['a](headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8, default: SF, cfg: &SC) -> R<SF> : "Decides secure body framing from header pairs under `cfg`." => framing_ka_expect_from_secure_pairs(headers, version, None, false, default, cfg.max_body, cfg).map(|(f, _, _)| f);
-    framing_from_secure_request_headers['a](headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8, cfg: &SC) -> R<SF> : "Decides secure request body framing from header pairs under `cfg`." => framing_ka_expect_from_secure_pairs(headers, version, None, true, SF::NoBody, cfg.max_body, cfg).map(|(f, _, _)| f);
-    framing_from_secure_response_headers['a](headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8, code: u16, method: RM, cfg: &SC) -> R<SF> : "Decides secure response body framing from header pairs under `cfg`." => wrap_response_framing_ka(code, method, cfg.max_body, |lim| framing_ka_expect_from_secure_pairs(headers, version, Some(code), false, SF::CloseDelimited, lim, cfg).map(|(f, ka, _)| (f, ka))).map(|(f, _)| f);
-    encode_chunk_end_with_trailers['a, S: ByteSink + ?Sized](trailers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, EncodeError> : "Writes the terminating chunk (`0\\r\\n`), RFC 9110 §6.5.1-checked trailer lines, and final `\\r\\n` into `out`." => encode_chunk_end_with_trailers_config(trailers, &SC::new(), None, out);
-    encode_chunk_end_with_trailers_config['a, S: ByteSink + ?Sized](trailers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, cfg: &SC, allowlist: Option<&[&[u8]]>, out: &mut S) -> Result<usize, EncodeError> : "Writes the terminating chunk and trailer lines checked against `cfg` (RFC 9110 §6.5.1) and optional `allowlist`." => {
-        let lim = OutboundTrailerLimits::from_config(*cfg);
-        match allowlist {
-            None => marbhttp_body::encode::encode_chunk_end_with_trailers_checked(trailers, out, |n, tb, name, val, has_us| check_outbound_trailer(n, tb, name, val, has_us, lim, None)),
-            Some(a) => finish_with_slice_allowlist(
-                out,
-                trailers,
-                a,
-                |out| marbhttp_body::encode::encode_chunk_end(out),
-                |out, it, small| marbhttp_body::encode::encode_chunk_end_with_trailers_checked(it, out, |n, tb, name, val, has_us| check_outbound_trailer(n, tb, name, val, has_us, lim, None).and_then(|()| check_small_slice_allowlist(name, small))),
-                |out, it, compiled| marbhttp_body::encode::encode_chunk_end_with_trailers_checked(it, out, |n, tb, name, val, has_us| check_outbound_trailer(n, tb, name, val, has_us, lim, Some(compiled))),
-            ),
-        }
-    };
-    encode_chunk_end_with_compiled_allowlist['a, S: ByteSink + ?Sized](trailers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, cfg: &SC, allowlist: &TrailerAllowlist<'_>, out: &mut S) -> Result<usize, EncodeError> : "Writes the terminating chunk and trailer lines checked against `cfg` (RFC 9110 §6.5.1) and a precompiled O(1) [`TrailerAllowlist`]." => {
-        let lim = OutboundTrailerLimits::from_config(*cfg);
-        marbhttp_body::encode::encode_chunk_end_with_trailers_checked(trailers, out, |n, tb, name, val, has_us| check_outbound_trailer(n, tb, name, val, has_us, lim, Some(allowlist)))
-    };
+    parse_trailer_header['a](value: &'a [u8]) -> R<TrailerAllowlist<'a>>
+        : "Parses an RFC 9110 `Trailer` header value (`#field-name`) into an O(1) [`TrailerAllowlist`]."
+        => TrailerAllowlist::from_trailer_header(value);
+    framing_from_secure_outcome(o: &SO) -> R<SF>
+        : "Decides secure request body framing from a validated [`SecureOutcome`](marbhttp_header_secure::SecureOutcome)."
+        => decide_framing(o.content_length, o.is_chunked, SF::NoBody);
+    framing_from_secure_response(cl: Option<u64>, ch: bool, st: u16, m: RM) -> R<SF>
+        : "Decides secure response body framing from Content-Length, chunked flag, status code, and originating [`RequestMethod`]."
+        => decide_response_framing(cl, ch, st, m);
+    framing_from_secure_response_outcome(o: &SRO, m: RM) -> R<SF>
+        : "Decides secure response body framing from a validated [`SecureResponseOutcome`](marbhttp_header_secure::SecureResponseOutcome) and originating [`RequestMethod`]."
+        => framing_from_secure_response(o.content_length, o.is_chunked, o.code, m);
+    framing_from_secure_headers['a](headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8, default: SF, cfg: &SC) -> R<SF>
+        : "Decides secure body framing from header pairs under `cfg`."
+        => framing_ka_expect_from_secure_pairs(headers, version, None, false, default, cfg.max_body, cfg).map(|(f, _, _)| f);
+    framing_from_secure_request_headers['a](headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8, cfg: &SC) -> R<SF>
+        : "Decides secure request body framing from header pairs under `cfg`."
+        => framing_ka_expect_from_secure_pairs(headers, version, None, true, SF::NoBody, cfg.max_body, cfg).map(|(f, _, _)| f);
+    framing_from_secure_response_headers['a](headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8, code: u16, method: RM, cfg: &SC) -> R<SF>
+        : "Decides secure response body framing from header pairs under `cfg`."
+        => wrap_response_framing_ka(code, method, cfg.max_body, |lim| {
+            framing_ka_expect_from_secure_pairs(headers, version, Some(code), false, SF::CloseDelimited, lim, cfg).map(|(f, ka, _)| (f, ka))
+        }).map(|(f, _)| f);
+    encode_chunk_end_with_trailers['a, S: ByteSink + ?Sized](trailers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, EncodeError>
+        : "Writes the terminating chunk (`0\\r\\n`), RFC 9110 §6.5.1-checked trailer lines, and final `\\r\\n` into `out`."
+        => encode_chunk_end_with_trailers_config(trailers, &SC::new(), None, out);
+    encode_chunk_end_with_trailers_config['a, S: ByteSink + ?Sized](trailers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, cfg: &SC, allowlist: Option<&[&[u8]]>, out: &mut S) -> Result<usize, EncodeError>
+        : "Writes the terminating chunk and trailer lines checked against `cfg` (RFC 9110 §6.5.1) and optional `allowlist`."
+        => {
+            let lim = OutboundTrailerLimits::from_config(*cfg);
+            match allowlist {
+                None => marbhttp_body::encode::encode_chunk_end_with_trailers_checked(trailers, out, |n, tb, name, val, has_us| check_outbound_trailer(n, tb, name, val, has_us, lim, None)),
+                Some(a) => finish_with_slice_allowlist(
+                    out,
+                    trailers,
+                    a,
+                    |out| marbhttp_body::encode::encode_chunk_end(out),
+                    |out, it, small| {
+                        marbhttp_body::encode::encode_chunk_end_with_trailers_checked(it, out, |n, tb, name, val, has_us| {
+                            check_outbound_trailer(n, tb, name, val, has_us, lim, None).and_then(|()| check_small_slice_allowlist(name, small))
+                        })
+                    },
+                    |out, it, compiled| {
+                        marbhttp_body::encode::encode_chunk_end_with_trailers_checked(it, out, |n, tb, name, val, has_us| check_outbound_trailer(n, tb, name, val, has_us, lim, Some(compiled)))
+                    },
+                ),
+            }
+        };
+    encode_chunk_end_with_compiled_allowlist['a, S: ByteSink + ?Sized](trailers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, cfg: &SC, allowlist: &TrailerAllowlist<'_>, out: &mut S) -> Result<usize, EncodeError>
+        : "Writes the terminating chunk and trailer lines checked against `cfg` (RFC 9110 §6.5.1) and a precompiled O(1) [`TrailerAllowlist`]."
+        => {
+            let lim = OutboundTrailerLimits::from_config(*cfg);
+            marbhttp_body::encode::encode_chunk_end_with_trailers_checked(trailers, out, |n, tb, name, val, has_us| check_outbound_trailer(n, tb, name, val, has_us, lim, Some(allowlist)))
+        };
 );
-marbhttp_body::impl_body_policy!(SecureBodyConfig, SecureBodyError, |s| s, |s, b, p, nc| scan_trl_opt(b, p, nc, s, None), |s, b, p, eol, nc| validate_secure_trailer_with_eol(b, p, eol, nc, s, None), |_s, name| secure_trailer_name_fast_no_allow(name), |s, headers, version| framing_ka_expect_from_secure_pairs(headers, version, None, true, SF::NoBody, s.max_body, s), |s, headers, version, code, method| wrap_response_framing_ka(code, method, s.max_body, |lim| framing_ka_expect_from_secure_pairs(headers, version, Some(code), false, SF::CloseDelimited, lim, s).map(|(f, ka, _)| (f, ka))), max_name: |s| s.max_trailer_name, ctl: true);
+marbhttp_body::impl_body_policy!(
+    SecureBodyConfig,
+    SecureBodyError,
+    |s| s,
+    |s, b, p, nc| scan_trl_opt(b, p, nc, s, None),
+    |s, b, p, eol, nc| validate_secure_trailer_with_eol(b, p, eol, nc, s, None),
+    |_s, name| secure_trailer_name_fast_no_allow(name),
+    |s, headers, version| framing_ka_expect_from_secure_pairs(headers, version, None, true, SF::NoBody, s.max_body, s),
+    |s, headers, version, code, method| wrap_response_framing_ka(code, method, s.max_body, |lim| {
+        framing_ka_expect_from_secure_pairs(headers, version, Some(code), false, SF::CloseDelimited, lim, s).map(|(f, ka, _)| (f, ka))
+    }),
+    max_name: |s| s.max_trailer_name,
+    ctl: true
+);
 #[cfg(feature = "alloc")]
 #[doc = "Decodes and collects an HTTP body and validated secure trailers from `buf` into a bounded [`CollectedBody`], returning `(collected, consumed)`."]
 #[inline]
@@ -865,23 +907,42 @@ impl SecureOutboundPolicy for SecureEncodePolicy {
         check_outbound_trailer_dual(count, total_bytes, name, value, has_us, self.limits, [Some(allowlist), self.allowlist_ref()])
     }
 }
-macro_rules! impl_secure_encoder { ($name:ident, $alias:ident, $doc:literal, const_fns: [ $($cf:ident($($cp:ident: $ct:ty),*) -> $cr:ty : $cdoc:literal => $cb:expr;)* ] methods: [ $($mf:ident $([$($mg:tt)*])? (&mut $ms:ident $(, $mp:ident: $mt:ty)*) -> $mr:ty : $mdoc:literal => $mb:expr;)* ] $(extra: { $($extra:tt)* })?) => {
-        #[doc = $doc] #[repr(transparent)] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct $name<P = SC>(marbhttp_body::$name<P>); #[doc = "Alias for [`Self`]."] pub type $alias<P = SC> = $name<P>;
+macro_rules! impl_secure_encoder {
+    (
+        $name:ident,
+        $alias:ident,
+        $doc:literal,
+        const_fns: [ $($cf:ident($($cp:ident: $ct:ty),*) -> $cr:ty : $cdoc:literal => $cb:expr;)* ]
+        methods: [ $($mf:ident $([$($mg:tt)*])? (&mut $ms:ident $(, $mp:ident: $mt:ty)*) -> $mr:ty : $mdoc:literal => $mb:expr;)* ]
+        $(extra: { $($extra:tt)* })?
+    ) => {
+        #[doc = $doc]
+        #[repr(transparent)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub struct $name<P = SC>(marbhttp_body::$name<P>);
+        /// Alias for [`Self`].
+        pub type $alias<P = SC> = $name<P>;
         impl $name<SC> {
-            $(#[doc = $cdoc] #[inline(always)] pub const fn $cf($($cp: $ct),*) -> $cr { $cb })*
-            #[doc = "Restricts emitted trailer names (case-insensitively) to `allowlist`, returning `Err(EncodeError::ForbiddenTrailer)` if more than [`MAX_CUSTOM_ALLOWLIST`] (16) custom names are supplied."]
+            $(
+                #[doc = $cdoc]
+                #[inline(always)]
+                pub const fn $cf($($cp: $ct),*) -> $cr {
+                    $cb
+                }
+            )*
+            /// Restricts emitted trailer names (case-insensitively) to `allowlist`, returning `Err(EncodeError::ForbiddenTrailer)` if more than [`MAX_CUSTOM_ALLOWLIST`] (16) custom names are supplied.
             #[inline(always)]
             pub fn try_with_trailer_allowlist(self, allowlist: &'static [&'static [u8]]) -> Result<$name<SecureEncodePolicy>, EncodeError> {
                 let pol = SecureEncodePolicy::new(self.0.policy()).try_with_trailer_allowlist(allowlist)?;
                 Ok($name(self.0.swap_policy(pol).0))
             }
-            #[doc = "Restricts emitted trailer names (case-insensitively) to `allowlist` (fails closed if more than [`MAX_CUSTOM_ALLOWLIST`] (16) custom names are supplied; prefer [`Self::try_with_trailer_allowlist`] for eager error reporting)."]
+            /// Restricts emitted trailer names (case-insensitively) to `allowlist` (fails closed if more than [`MAX_CUSTOM_ALLOWLIST`] (16) custom names are supplied; prefer [`Self::try_with_trailer_allowlist`] for eager error reporting).
             #[inline(always)]
             pub fn with_trailer_allowlist(self, allowlist: &'static [&'static [u8]]) -> $name<SecureEncodePolicy> {
                 let pol = SecureEncodePolicy::new(self.0.policy()).with_trailer_allowlist(allowlist);
                 $name(self.0.swap_policy(pol).0)
             }
-            #[doc = "Restricts emitted trailer names to a precompiled O(1) [`TrailerAllowlist`]."]
+            /// Restricts emitted trailer names to a precompiled O(1) [`TrailerAllowlist`].
             #[inline(always)]
             pub const fn with_compiled_allowlist(self, allowlist: TrailerAllowlist<'static>) -> $name<SecureEncodePolicy> {
                 let pol = SecureEncodePolicy::new(self.0.policy()).with_compiled_allowlist(allowlist);
@@ -889,37 +950,173 @@ macro_rules! impl_secure_encoder { ($name:ident, $alias:ident, $doc:literal, con
             }
         }
         impl $name<SecureEncodePolicy> {
-            #[doc = "Restricts emitted trailer names (case-insensitively) to `allowlist`, returning `Err(EncodeError::ForbiddenTrailer)` if more than [`MAX_CUSTOM_ALLOWLIST`] (16) custom names are supplied."] #[inline(always)] pub fn try_with_trailer_allowlist(mut self, allowlist: &'static [&'static [u8]]) -> Result<Self, EncodeError> { self.0.policy_mut().set_try_trailer_allowlist(allowlist)?; Ok(self) } #[doc = "Restricts emitted trailer names (case-insensitively) to `allowlist` (fails closed if more than [`MAX_CUSTOM_ALLOWLIST`] (16) custom names are supplied; prefer [`Self::try_with_trailer_allowlist`] for eager error reporting)."] #[inline(always)] pub fn with_trailer_allowlist(mut self, allowlist: &'static [&'static [u8]]) -> Self { self.0.policy_mut().set_trailer_allowlist(allowlist); self } #[doc = "Restricts emitted trailer names to a precompiled O(1) [`TrailerAllowlist`]."] #[inline(always)] pub const fn with_compiled_allowlist(mut self, allowlist: TrailerAllowlist<'static>) -> Self { self.0.policy_mut().set_compiled_allowlist(allowlist); self }
+            /// Restricts emitted trailer names (case-insensitively) to `allowlist`, returning `Err(EncodeError::ForbiddenTrailer)` if more than [`MAX_CUSTOM_ALLOWLIST`] (16) custom names are supplied.
+            #[inline(always)]
+            pub fn try_with_trailer_allowlist(mut self, allowlist: &'static [&'static [u8]]) -> Result<Self, EncodeError> {
+                self.0.policy_mut().set_try_trailer_allowlist(allowlist)?;
+                Ok(self)
+            }
+            /// Restricts emitted trailer names (case-insensitively) to `allowlist` (fails closed if more than [`MAX_CUSTOM_ALLOWLIST`] (16) custom names are supplied; prefer [`Self::try_with_trailer_allowlist`] for eager error reporting).
+            #[inline(always)]
+            pub fn with_trailer_allowlist(mut self, allowlist: &'static [&'static [u8]]) -> Self {
+                self.0.policy_mut().set_trailer_allowlist(allowlist);
+                self
+            }
+            /// Restricts emitted trailer names to a precompiled O(1) [`TrailerAllowlist`].
+            #[inline(always)]
+            pub const fn with_compiled_allowlist(mut self, allowlist: TrailerAllowlist<'static>) -> Self {
+                self.0.policy_mut().set_compiled_allowlist(allowlist);
+                self
+            }
         }
         impl<P: SecureOutboundPolicy> $name<P> {
-            #[doc = "Returns total unframed payload bytes written so far."] #[inline(always)] pub const fn total_payload(&self) -> u64 { self.0.total_payload() } #[doc = "Returns total wire bytes written so far (including chunked framing overhead)."] #[inline(always)] pub const fn wire_written(&self) -> u64 { self.0.wire_written() } #[doc = "Returns `true` when the outbound body is complete."] #[inline(always)] pub const fn is_finished(&self) -> bool { self.0.is_finished() } #[doc = "Returns remaining payload size bounds."] #[inline(always)] pub const fn size_hint(&self) -> SizeHint { self.0.size_hint() }
-            #[doc = "Frames `payload` as a zero-copy [`VectoredChunk`] without copying payload bytes."] #[inline] pub fn frame_chunk<'a>(&mut self, payload: &'a [u8]) -> Result<VectoredChunk<'a>, EncodeError> { self.0.frame_chunk(payload) } #[doc = "Frames the final `payload` coalesced with `0\\r\\n\\r\\n` (when chunked) as a zero-copy [`VectoredChunk`], marking the encoder finished."] #[inline] pub fn frame_final_chunk<'a>(&mut self, payload: &'a [u8]) -> Result<VectoredChunk<'a>, EncodeError> { self.0.frame_final_chunk(payload) }
-            #[doc = "Finishes the body (writing `0\\r\\n\\r\\n` for chunked, or checking `Content-Length` completion)."] #[inline] pub fn finish<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, EncodeError> { self.0.finish(out) } #[doc = "Finishes with RFC 9110 §6.5.1-checked trailer lines into `out`."] #[inline] pub fn finish_with_trailers<'a, S: ByteSink + ?Sized>(&mut self, trailers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, EncodeError> { self.0.finish_with_trailers(trailers, out) }
-            #[doc = "Finishes with trailer lines checked against RFC 9110 §6.5.1, any configured encoder allowlist, and runtime `allowlist` (intersection semantics; fails closed if the configured allowlist overflowed)."] #[inline] pub fn finish_with_allowed_trailers<'a, S: ByteSink + ?Sized>(&mut self, trailers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, allowlist: &[&[u8]], out: &mut S) -> Result<usize, EncodeError> {
+            /// Returns total unframed payload bytes written so far.
+            #[inline(always)]
+            pub const fn total_payload(&self) -> u64 {
+                self.0.total_payload()
+            }
+            /// Returns total wire bytes written so far (including chunked framing overhead).
+            #[inline(always)]
+            pub const fn wire_written(&self) -> u64 {
+                self.0.wire_written()
+            }
+            /// Returns `true` when the outbound body is complete.
+            #[inline(always)]
+            pub const fn is_finished(&self) -> bool {
+                self.0.is_finished()
+            }
+            /// Returns remaining payload size bounds.
+            #[inline(always)]
+            pub const fn size_hint(&self) -> SizeHint {
+                self.0.size_hint()
+            }
+            /// Frames `payload` as a zero-copy [`VectoredChunk`] without copying payload bytes.
+            #[inline]
+            pub fn frame_chunk<'a>(&mut self, payload: &'a [u8]) -> Result<VectoredChunk<'a>, EncodeError> {
+                self.0.frame_chunk(payload)
+            }
+            /// Frames the final `payload` coalesced with `0\r\n\r\n` (when chunked) as a zero-copy [`VectoredChunk`], marking the encoder finished.
+            #[inline]
+            pub fn frame_final_chunk<'a>(&mut self, payload: &'a [u8]) -> Result<VectoredChunk<'a>, EncodeError> {
+                self.0.frame_final_chunk(payload)
+            }
+            /// Finishes the body (writing `0\r\n\r\n` for chunked, or checking `Content-Length` completion).
+            #[inline]
+            pub fn finish<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, EncodeError> {
+                self.0.finish(out)
+            }
+            /// Finishes with RFC 9110 §6.5.1-checked trailer lines into `out`.
+            #[inline]
+            pub fn finish_with_trailers<'a, S: ByteSink + ?Sized>(&mut self, trailers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, EncodeError> {
+                self.0.finish_with_trailers(trailers, out)
+            }
+            /// Finishes with trailer lines checked against RFC 9110 §6.5.1, any configured encoder allowlist, and runtime `allowlist` (intersection semantics; fails closed if the configured allowlist overflowed).
+            #[inline]
+            pub fn finish_with_allowed_trailers<'a, S: ByteSink + ?Sized>(
+                &mut self,
+                trailers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
+                allowlist: &[&[u8]],
+                out: &mut S,
+            ) -> Result<usize, EncodeError> {
                 finish_with_slice_allowlist(
                     (&mut self.0, out),
                     trailers,
                     allowlist,
                     |(enc, out)| enc.finish(out),
-                    |(enc, out), it, small| enc.finish_with_trailers_with_policy(it, out, |policy, n, tb, name, val, has_us| policy.check_with_slice_allowlist(n, tb, name, val, has_us, small)),
-                    |(enc, out), it, compiled| enc.finish_with_trailers_with_policy(it, out, |policy, n, tb, name, val, has_us| policy.check_with_compiled_allowlist(n, tb, name, val, has_us, compiled)),
+                    |(enc, out), it, small| {
+                        enc.finish_with_trailers_with_policy(it, out, |policy, n, tb, name, val, has_us| policy.check_with_slice_allowlist(n, tb, name, val, has_us, small))
+                    },
+                    |(enc, out), it, compiled| {
+                        enc.finish_with_trailers_with_policy(it, out, |policy, n, tb, name, val, has_us| policy.check_with_compiled_allowlist(n, tb, name, val, has_us, compiled))
+                    },
                 )
             }
-            #[doc = "Finishes with trailer lines checked against RFC 9110 §6.5.1, any configured encoder allowlist, and a precompiled O(1) [`TrailerAllowlist`] (intersection semantics)."] #[inline] pub fn finish_with_compiled_allowlist<'a, S: ByteSink + ?Sized>(&mut self, trailers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, allowlist: &TrailerAllowlist<'_>, out: &mut S) -> Result<usize, EncodeError> {
+            /// Finishes with trailer lines checked against RFC 9110 §6.5.1, any configured encoder allowlist, and a precompiled O(1) [`TrailerAllowlist`] (intersection semantics).
+            #[inline]
+            pub fn finish_with_compiled_allowlist<'a, S: ByteSink + ?Sized>(
+                &mut self,
+                trailers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
+                allowlist: &TrailerAllowlist<'_>,
+                out: &mut S,
+            ) -> Result<usize, EncodeError> {
                 self.0.finish_with_trailers_with_policy(trailers, out, |policy, n, tb, name, val, has_us| policy.check_with_compiled_allowlist(n, tb, name, val, has_us, allowlist))
             }
-            #[doc = "Transitions this encoder into finished state and returns a policy-enforcing [`ResumableTrailerEncoder`]."] #[inline] pub fn resumable_trailers<'a>(&mut self, trailers: &'a [(&'a [u8], &'a [u8])]) -> Result<ResumableTrailerEncoder<'a, P>, EncodeError> { self.0.resumable_trailers(trailers) }
-            $(#[doc = $mdoc] #[inline] pub fn $mf $(<$($mg)*>)? (&mut $ms $(, $mp: $mt)*) -> $mr { $mb })* $($($extra)*)? } }; }
-impl_secure_encoder!(ChunkedEncoder, SecureChunkedEncoder, "Stateful, zero-allocation secure HTTP/1.1 chunked encoder enforcing RFC 9110 §6.5.1 forbidden trailer checks and optional allowlist.",
-        const_fns: [ new() -> Self : "Creates a new secure chunked encoder with default [`SecureBodyConfig`]." => Self::with_config(SC::new()); with_config(config: SC) -> Self : "Creates a new secure chunked encoder enforcing `config`." => Self(marbhttp_body::ChunkedEncoder::with_policy(config)); ]
-        methods: [ reset(&mut self) -> () : "Resets the encoder for reuse on a new message while preserving config and allowlist." => self.0.reset(); write_chunk[S: ByteSink + ?Sized](&mut self, data: &[u8], out: &mut S) -> Result<usize, EncodeError> : "Encodes `data` as one chunk frame into `out`, returning wire bytes written." => self.0.write_chunk(data, out); ]);
-impl_secure_encoder!(BodyEncoder, SecureBodyEncoder, "Unified, stack-allocated secure outbound HTTP/1.1 body encoder enforcing RFC 9110 §6.5.1 trailer policy and optional allowlist.",
-        const_fns: [
-            new(framing: Framing) -> Self : "Creates a new unified secure body encoder for `framing` with default [`SecureBodyConfig`]." => Self::with_config(framing, SC::new()); with_config(framing: Framing, config: SC) -> Self : "Creates a new unified secure body encoder for `framing` enforcing `config`." => Self(marbhttp_body::BodyEncoder::with_policy(framing, config));
-            for_response(version: u8, status: u16, method: RequestMethod, content_length: Option<u64>) -> Result<Self, EncodeError> : "Derives RFC 9112 outbound response framing and constructs a secure [`BodyEncoder`] with default config." => Self::for_response_with_config(version, status, method, content_length, SC::new()); for_response_with_config(version: u8, status: u16, method: RequestMethod, content_length: Option<u64>, config: SC) -> Result<Self, EncodeError> : "Derives RFC 9112 outbound response framing and constructs a secure [`BodyEncoder`] enforcing `config`." => match marbhttp_body::BodyEncoder::for_response_with_policy(version, status, method, content_length, config) { Ok(enc) => Ok(Self(enc)), Err(e) => Err(e) };
-            for_request(version: u8, content_length: Option<u64>, chunked: bool) -> Result<Self, EncodeError> : "Derives RFC 9112 outbound request framing and constructs a secure [`BodyEncoder`] with default config." => Self::for_request_with_config(version, content_length, chunked, SC::new()); for_request_with_config(version: u8, content_length: Option<u64>, chunked: bool, config: SC) -> Result<Self, EncodeError> : "Derives RFC 9112 outbound request framing and constructs a secure [`BodyEncoder`] enforcing `config`." => match marbhttp_body::BodyEncoder::for_request_with_policy(version, content_length, chunked, config) { Ok(enc) => Ok(Self(enc)), Err(e) => Err(e) }; ]
-        methods: [ reset(&mut self, framing: Framing) -> () : "Resets the encoder for a new `framing` mode while preserving config and allowlist." => self.0.reset(framing); write[S: ByteSink + ?Sized](&mut self, data: &[u8], out: &mut S) -> Result<usize, EncodeError> : "Writes `data` into `out` according to the active [`Framing`] mode, returning wire bytes written." => self.0.write(data, out); ]
-        extra: { #[doc = "Returns the active [`Framing`] mode of this encoder."] #[inline(always)] pub const fn framing(&self) -> Framing { self.0.framing() } #[doc = "Consumes this wrapper and returns the underlying policy-parameterized [`marbhttp_body::BodyEncoder`]."] #[inline(always)] pub const fn into_inner(self) -> marbhttp_body::BodyEncoder<P> { self.0 } #[cfg(feature = "std")] #[doc = "Wraps `out` and this encoder in a streaming [`SecureBodyWriter`]."] #[inline(always)] pub const fn into_writer<W>(self, out: W) -> SecureBodyWriter<W, P> { marbhttp_body::BodyWriter::new(out, self.0) } });
+            /// Transitions this encoder into finished state and returns a policy-enforcing [`ResumableTrailerEncoder`].
+            #[inline]
+            pub fn resumable_trailers<'a>(&mut self, trailers: &'a [(&'a [u8], &'a [u8])]) -> Result<ResumableTrailerEncoder<'a, P>, EncodeError> {
+                self.0.resumable_trailers(trailers)
+            }
+            $(
+                #[doc = $mdoc]
+                #[inline]
+                pub fn $mf $(<$($mg)*>)? (&mut $ms $(, $mp: $mt)*) -> $mr {
+                    $mb
+                }
+            )*
+            $($($extra)*)?
+        }
+    };
+}
+impl_secure_encoder!(
+    ChunkedEncoder,
+    SecureChunkedEncoder,
+    "Stateful, zero-allocation secure HTTP/1.1 chunked encoder enforcing RFC 9110 §6.5.1 forbidden trailer checks and optional allowlist.",
+    const_fns: [
+        new() -> Self : "Creates a new secure chunked encoder with default [`SecureBodyConfig`]." => Self::with_config(SC::new());
+        with_config(config: SC) -> Self : "Creates a new secure chunked encoder enforcing `config`." => Self(marbhttp_body::ChunkedEncoder::with_policy(config));
+    ]
+    methods: [
+        reset(&mut self) -> () : "Resets the encoder for reuse on a new message while preserving config and allowlist." => self.0.reset();
+        write_chunk[S: ByteSink + ?Sized](&mut self, data: &[u8], out: &mut S) -> Result<usize, EncodeError>
+            : "Encodes `data` as one chunk frame into `out`, returning wire bytes written."
+            => self.0.write_chunk(data, out);
+    ]
+);
+impl_secure_encoder!(
+    BodyEncoder,
+    SecureBodyEncoder,
+    "Unified, stack-allocated secure outbound HTTP/1.1 body encoder enforcing RFC 9110 §6.5.1 trailer policy and optional allowlist.",
+    const_fns: [
+        new(framing: Framing) -> Self : "Creates a new unified secure body encoder for `framing` with default [`SecureBodyConfig`]." => Self::with_config(framing, SC::new());
+        with_config(framing: Framing, config: SC) -> Self : "Creates a new unified secure body encoder for `framing` enforcing `config`." => Self(marbhttp_body::BodyEncoder::with_policy(framing, config));
+        for_response(version: u8, status: u16, method: RequestMethod, content_length: Option<u64>) -> Result<Self, EncodeError>
+            : "Derives RFC 9112 outbound response framing and constructs a secure [`BodyEncoder`] with default config."
+            => Self::for_response_with_config(version, status, method, content_length, SC::new());
+        for_response_with_config(version: u8, status: u16, method: RequestMethod, content_length: Option<u64>, config: SC) -> Result<Self, EncodeError>
+            : "Derives RFC 9112 outbound response framing and constructs a secure [`BodyEncoder`] enforcing `config`."
+            => match marbhttp_body::BodyEncoder::for_response_with_policy(version, status, method, content_length, config) { Ok(enc) => Ok(Self(enc)), Err(e) => Err(e) };
+        for_request(version: u8, content_length: Option<u64>, chunked: bool) -> Result<Self, EncodeError>
+            : "Derives RFC 9112 outbound request framing and constructs a secure [`BodyEncoder`] with default config."
+            => Self::for_request_with_config(version, content_length, chunked, SC::new());
+        for_request_with_config(version: u8, content_length: Option<u64>, chunked: bool, config: SC) -> Result<Self, EncodeError>
+            : "Derives RFC 9112 outbound request framing and constructs a secure [`BodyEncoder`] enforcing `config`."
+            => match marbhttp_body::BodyEncoder::for_request_with_policy(version, content_length, chunked, config) { Ok(enc) => Ok(Self(enc)), Err(e) => Err(e) };
+    ]
+    methods: [
+        reset(&mut self, framing: Framing) -> () : "Resets the encoder for a new `framing` mode while preserving config and allowlist." => self.0.reset(framing);
+        write[S: ByteSink + ?Sized](&mut self, data: &[u8], out: &mut S) -> Result<usize, EncodeError>
+            : "Writes `data` into `out` according to the active [`Framing`] mode, returning wire bytes written."
+            => self.0.write(data, out);
+    ]
+    extra: {
+        /// Returns the active [`Framing`] mode of this encoder.
+        #[inline(always)]
+        pub const fn framing(&self) -> Framing {
+            self.0.framing()
+        }
+        /// Consumes this wrapper and returns the underlying policy-parameterized [`marbhttp_body::BodyEncoder`].
+        #[inline(always)]
+        pub const fn into_inner(self) -> marbhttp_body::BodyEncoder<P> {
+            self.0
+        }
+        #[cfg(feature = "std")]
+        /// Wraps `out` and this encoder in a streaming [`SecureBodyWriter`].
+        #[inline(always)]
+        pub const fn into_writer<W>(self, out: W) -> SecureBodyWriter<W, P> {
+            marbhttp_body::BodyWriter::new(out, self.0)
+        }
+    }
+);
 const _: () = assert!(core::mem::size_of::<ChunkedEncoder>() <= 96);
 const _: () = assert!(core::mem::size_of::<BodyEncoder>() <= 96);
 impl marbhttp_body::ndjson::NdjsonEncodePolicy for SecureNdjsonConfig {
@@ -937,7 +1134,6 @@ pub type SecureNdjsonEncoder = marbhttp_body::ndjson::NdjsonEncoder<SecureNdjson
 #[cfg(feature = "std")]
 #[doc = "Streaming `std::io::Write` NDJSON / RFC 7464 JSON-seq writer enforcing [`SecureNdjsonConfig`] DoS caps."]
 pub type SecureNdjsonWriter<W> = marbhttp_body::ndjson::NdjsonWriter<W, SecureNdjsonEncoder>;
-
 #[doc = "Hardened NDJSON / RFC 7464 JSON-seq decoding and encoding configuration with conservative DoS caps and strict UTF-8 / LF enforcement."]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1004,51 +1200,19 @@ impl SecureNdjsonConfig {
         marbhttp_body::ndjson::NdjsonWriter::new(writer, self.encoder())
     }
 }
-#[doc = "Hardened streaming decompression-bomb guard configuration with conservative output, expansion-ratio, encoding allowlist, gzip header, zstd/brotli window, and encoding-stack depth caps."]
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct SecureDecompressionConfig {
-    #[doc = "Underlying decompression guard limits."]
-    pub inner: marbhttp_body::codec::DecompressionGuardConfig,
-    #[doc = "Maximum number of stacked non-identity `Content-Encoding` layers allowed (default: `4`)."]
-    pub max_encoding_depth: usize,
-    #[doc = "Bitmask of permitted `Content-Encoding` algorithms (default: all built-in encodings)."]
-    pub allowed_encodings: marbhttp_body::codec::AllowedEncodings,
-    #[doc = "Maximum cumulative RFC 1952 gzip header metadata bytes allowed (default: `64` KiB)."]
-    pub max_gzip_header_bytes: usize,
-    #[doc = "Maximum RFC 8878 Zstandard history window size in bytes allowed per `zstd` layer (default: `8` MiB)."]
-    pub max_zstd_window_bytes: usize,
-    #[doc = "Maximum RFC 7932 Brotli history window size in bytes allowed per `br` layer (default: `16` MiB)."]
-    pub max_brotli_window_bytes: usize,
-}
+use marbhttp_body::codec as bcodec;
+marbhttp_body::define_config_builders!(
+    #[doc = "Hardened streaming decompression-bomb guard configuration with conservative output, expansion-ratio, encoding allowlist, gzip header, zstd/brotli window, and encoding-stack depth caps."]
+    SecureDecompressionConfig {
+        inner: bcodec::DecompressionGuardConfig = bcodec::DecompressionGuardConfig::new().with_max_output_bytes(8 * 1024 * 1024).with_max_expansion_ratio(50).with_ratio_grace_bytes(8 * 1024) => with_limits : "Underlying decompression guard limits.",
+        max_encoding_depth: usize = bcodec::DEFAULT_MAX_ENCODING_DEPTH => with_max_encoding_depth : "Maximum number of stacked non-identity `Content-Encoding` layers allowed (default: `4`).",
+        allowed_encodings: bcodec::AllowedEncodings = bcodec::AllowedEncodings::all() => with_allowed_encodings : "Bitmask of permitted `Content-Encoding` algorithms (default: all built-in encodings).",
+        max_gzip_header_bytes: usize = bcodec::DEFAULT_MAX_GZIP_HEADER_BYTES => with_max_gzip_header_bytes : "Maximum cumulative RFC 1952 gzip header metadata bytes allowed (default: `64` KiB).",
+        max_zstd_window_bytes: usize = bcodec::DEFAULT_MAX_ZSTD_WINDOW_BYTES => with_max_zstd_window_bytes : "Maximum RFC 8878 Zstandard history window size in bytes allowed per `zstd` layer (default: `8` MiB).",
+        max_brotli_window_bytes: usize = bcodec::DEFAULT_MAX_BROTLI_WINDOW_BYTES => with_max_brotli_window_bytes : "Maximum RFC 7932 Brotli history window size in bytes allowed per `br` layer (default: `16` MiB).",
+    }
+);
 impl SecureDecompressionConfig {
-    #[doc = "Creates a hardened decompression config (`8` MiB max output, `50x` max expansion ratio, `8` KiB grace bytes, max encoding stack depth `4`, all built-in encodings allowed, `64` KiB max gzip header bytes, `8` MiB max zstd window, `16` MiB max brotli window)."]
-    #[inline(always)]
-    pub const fn new() -> Self {
-        Self {
-            inner: marbhttp_body::codec::DecompressionGuardConfig::new().with_max_output_bytes(8 * 1024 * 1024).with_max_expansion_ratio(50).with_ratio_grace_bytes(8 * 1024),
-            max_encoding_depth: marbhttp_body::codec::DEFAULT_MAX_ENCODING_DEPTH,
-            allowed_encodings: marbhttp_body::codec::AllowedEncodings::all(),
-            max_gzip_header_bytes: marbhttp_body::codec::DEFAULT_MAX_GZIP_HEADER_BYTES,
-            max_zstd_window_bytes: marbhttp_body::codec::DEFAULT_MAX_ZSTD_WINDOW_BYTES,
-            max_brotli_window_bytes: marbhttp_body::codec::DEFAULT_MAX_BROTLI_WINDOW_BYTES,
-        }
-    }
-    #[doc = "Replaces the underlying [`marbhttp_body::codec::DecompressionGuardConfig`] limits."]
-    #[inline(always)]
-    pub const fn with_limits(mut self, limits: marbhttp_body::codec::DecompressionGuardConfig) -> Self {
-        (self.inner = limits, self).1
-    }
-    #[doc = "Sets the maximum number of stacked non-identity `Content-Encoding` layers allowed."]
-    #[inline(always)]
-    pub const fn with_max_encoding_depth(mut self, max_encoding_depth: usize) -> Self {
-        (self.max_encoding_depth = max_encoding_depth, self).1
-    }
-    #[doc = "Replaces the bitmask of permitted `Content-Encoding` algorithms."]
-    #[inline(always)]
-    pub const fn with_allowed_encodings(mut self, allowed_encodings: marbhttp_body::codec::AllowedEncodings) -> Self {
-        (self.allowed_encodings = allowed_encodings, self).1
-    }
     delegate_inner_builders!(allowed_encodings:
         with_identity(bool) : "Enables or disables `identity` in the decompression encoding allowlist.";
         with_gzip(bool) : "Enables or disables `gzip` (and `x-gzip`) in the decompression encoding allowlist.";
@@ -1056,21 +1220,6 @@ impl SecureDecompressionConfig {
         with_zstd(bool) : "Enables or disables `zstd` in the decompression encoding allowlist.";
         with_br(bool) : "Enables or disables `br` in the decompression encoding allowlist.";
     );
-    #[doc = "Sets the maximum cumulative RFC 1952 gzip header metadata bytes allowed."]
-    #[inline(always)]
-    pub const fn with_max_gzip_header_bytes(mut self, max_gzip_header_bytes: usize) -> Self {
-        (self.max_gzip_header_bytes = max_gzip_header_bytes, self).1
-    }
-    #[doc = "Sets the maximum RFC 8878 Zstandard history window size in bytes allowed per `zstd` layer."]
-    #[inline(always)]
-    pub const fn with_max_zstd_window_bytes(mut self, max_zstd_window_bytes: usize) -> Self {
-        (self.max_zstd_window_bytes = max_zstd_window_bytes, self).1
-    }
-    #[doc = "Sets the maximum RFC 7932 Brotli history window size in bytes allowed per `br` layer."]
-    #[inline(always)]
-    pub const fn with_max_brotli_window_bytes(mut self, max_brotli_window_bytes: usize) -> Self {
-        (self.max_brotli_window_bytes = max_brotli_window_bytes, self).1
-    }
     delegate_inner_builders!(
         with_max_output_bytes(u64) : "Sets the maximum total decompressed output bytes allowed before aborting.";
         with_max_expansion_ratio(u32) : "Sets the maximum allowed expansion ratio (`output / input`) once past the grace window.";
@@ -1078,19 +1227,19 @@ impl SecureDecompressionConfig {
     );
     #[doc = "Wraps any [`marbhttp_body::codec::StreamCodec`] in a [`marbhttp_body::codec::BoundedDecoder`] enforcing this configuration."]
     #[inline(always)]
-    pub const fn wrap<C>(self, codec: C) -> marbhttp_body::codec::BoundedDecoder<C> {
-        marbhttp_body::codec::BoundedDecoder::new(codec, self.inner)
+    pub const fn wrap<C>(self, codec: C) -> bcodec::BoundedDecoder<C> {
+        bcodec::BoundedDecoder::new(codec, self.inner)
     }
     #[cfg(feature = "std")]
     #[inline(always)]
-    fn wrap_reader<R, C>(self, reader: R, codec: C) -> marbhttp_body::codec::CodecReader<R, marbhttp_body::codec::BoundedDecoder<C>> {
-        marbhttp_body::codec::CodecReader::new(reader, self.wrap(codec))
+    fn wrap_reader<R, C>(self, reader: R, codec: C) -> bcodec::CodecReader<R, bcodec::BoundedDecoder<C>> {
+        bcodec::CodecReader::new(reader, self.wrap(codec))
     }
     #[cfg(feature = "alloc")]
     #[doc = "Parses `content_encoding` and builds a decompression-bomb-guarded [`marbhttp_body::codec::ContentEncodingDecoder`] enforcing `self.allowed_encodings`, `self.max_encoding_depth`, `self.max_gzip_header_bytes`, `self.max_zstd_window_bytes`, `self.max_brotli_window_bytes`, and `self.inner` across both individual layers and the full stacked chain."]
     #[inline]
-    pub fn decoder_for_encoding(self, content_encoding: &[u8]) -> Result<marbhttp_body::codec::BoundedDecoder<marbhttp_body::codec::ContentEncodingDecoder>, marbhttp_body::codec::CodecError> {
-        Ok(self.wrap(marbhttp_body::codec::ContentEncodingDecoder::from_header_outer_guarded_with_policy(
+    pub fn decoder_for_encoding(self, content_encoding: &[u8]) -> Result<bcodec::BoundedDecoder<bcodec::ContentEncodingDecoder>, bcodec::CodecError> {
+        Ok(self.wrap(bcodec::ContentEncodingDecoder::from_header_outer_guarded_with_policy(
             content_encoding,
             self.max_encoding_depth,
             self.inner,
@@ -1103,10 +1252,8 @@ impl SecureDecompressionConfig {
     #[cfg(feature = "alloc")]
     #[doc = "Builds a decompression-bomb-guarded [`marbhttp_body::codec::ContentEncodingDecoder`] directly from a typed [`marbhttp_body::codec::ContentEncoding`] without header reparsing."]
     #[inline]
-    pub fn decoder_for_typed_encoding(
-        self, encoding: marbhttp_body::codec::ContentEncoding,
-    ) -> Result<marbhttp_body::codec::BoundedDecoder<marbhttp_body::codec::ContentEncodingDecoder>, marbhttp_body::codec::CodecError> {
-        Ok(self.wrap(marbhttp_body::codec::ContentEncodingDecoder::from_encoding_outer_guarded_with_policy(
+    pub fn decoder_for_typed_encoding(self, encoding: bcodec::ContentEncoding) -> Result<bcodec::BoundedDecoder<bcodec::ContentEncodingDecoder>, bcodec::CodecError> {
+        Ok(self.wrap(bcodec::ContentEncodingDecoder::from_encoding_outer_guarded_with_policy(
             encoding,
             self.max_encoding_depth,
             self.inner,
@@ -1119,110 +1266,76 @@ impl SecureDecompressionConfig {
     #[cfg(feature = "alloc")]
     #[doc = "Wraps `body` in a decompression-bomb-guarded [`marbhttp_body::codec::CodecBody`] dispatched from `content_encoding`."]
     #[inline]
-    pub fn body_for_encoding<B: Body>(
-        self, body: B, content_encoding: &[u8],
-    ) -> Result<marbhttp_body::codec::CodecBody<B, marbhttp_body::codec::BoundedDecoder<marbhttp_body::codec::ContentEncodingDecoder>>, marbhttp_body::codec::CodecError> {
-        Ok(marbhttp_body::codec::CodecBody::new(body, self.decoder_for_encoding(content_encoding)?))
+    pub fn body_for_encoding<B: Body>(self, body: B, content_encoding: &[u8]) -> Result<bcodec::CodecBody<B, bcodec::BoundedDecoder<bcodec::ContentEncodingDecoder>>, bcodec::CodecError> {
+        Ok(bcodec::CodecBody::new(body, self.decoder_for_encoding(content_encoding)?))
     }
     #[cfg(feature = "std")]
     #[doc = "Wraps `reader` in a decompression-bomb-guarded [`marbhttp_body::codec::CodecReader`] dispatched from `content_encoding`."]
     #[inline]
-    pub fn reader_for_encoding<R>(
-        self, reader: R, content_encoding: &[u8],
-    ) -> Result<marbhttp_body::codec::CodecReader<R, marbhttp_body::codec::BoundedDecoder<marbhttp_body::codec::ContentEncodingDecoder>>, marbhttp_body::codec::CodecError> {
-        Ok(marbhttp_body::codec::CodecReader::new(reader, self.decoder_for_encoding(content_encoding)?))
+    pub fn reader_for_encoding<R>(self, reader: R, content_encoding: &[u8]) -> Result<bcodec::CodecReader<R, bcodec::BoundedDecoder<bcodec::ContentEncodingDecoder>>, bcodec::CodecError> {
+        Ok(bcodec::CodecReader::new(reader, self.decoder_for_encoding(content_encoding)?))
     }
     #[cfg(feature = "std")]
     #[doc = "Wraps `reader` in a decompression-bomb-guarded gzip [`marbhttp_body::codec::CodecReader`] enforcing `self.max_gzip_header_bytes` and `self.inner`."]
     #[inline]
-    pub fn gzip_reader<R>(self, reader: R) -> marbhttp_body::codec::CodecReader<R, marbhttp_body::codec::BoundedDecoder<marbhttp_body::codec::GzipDecoder>> {
-        self.wrap_reader(reader, marbhttp_body::codec::GzipDecoder::new().with_max_header_bytes(self.max_gzip_header_bytes))
+    pub fn gzip_reader<R>(self, reader: R) -> bcodec::CodecReader<R, bcodec::BoundedDecoder<bcodec::GzipDecoder>> {
+        self.wrap_reader(reader, bcodec::GzipDecoder::new().with_max_header_bytes(self.max_gzip_header_bytes))
     }
     #[cfg(feature = "std")]
     #[doc = "Wraps `reader` in a decompression-bomb-guarded zlib [`marbhttp_body::codec::CodecReader`]."]
     #[inline]
-    pub fn zlib_reader<R>(self, reader: R) -> marbhttp_body::codec::CodecReader<R, marbhttp_body::codec::BoundedDecoder<marbhttp_body::codec::ZlibDecoder>> {
-        self.wrap_reader(reader, marbhttp_body::codec::ZlibDecoder::new())
+    pub fn zlib_reader<R>(self, reader: R) -> bcodec::CodecReader<R, bcodec::BoundedDecoder<bcodec::ZlibDecoder>> {
+        self.wrap_reader(reader, bcodec::ZlibDecoder::new())
     }
     #[cfg(feature = "std")]
     #[doc = "Wraps `reader` in a decompression-bomb-guarded raw deflate [`marbhttp_body::codec::CodecReader`]."]
     #[inline]
-    pub fn deflate_reader<R>(self, reader: R) -> marbhttp_body::codec::CodecReader<R, marbhttp_body::codec::BoundedDecoder<marbhttp_body::codec::DeflateDecoder>> {
-        self.wrap_reader(reader, marbhttp_body::codec::DeflateDecoder::new())
+    pub fn deflate_reader<R>(self, reader: R) -> bcodec::CodecReader<R, bcodec::BoundedDecoder<bcodec::DeflateDecoder>> {
+        self.wrap_reader(reader, bcodec::DeflateDecoder::new())
     }
     #[cfg(feature = "std")]
     #[doc = "Wraps `reader` in a decompression-bomb-guarded RFC 8878 Zstandard [`marbhttp_body::codec::CodecReader`] enforcing `self.max_zstd_window_bytes` and `self.inner`."]
     #[inline]
-    pub fn zstd_reader<R>(self, reader: R) -> marbhttp_body::codec::CodecReader<R, marbhttp_body::codec::BoundedDecoder<marbhttp_body::codec::ZstdDecoder>> {
-        self.wrap_reader(reader, marbhttp_body::codec::ZstdDecoder::with_max_window_bytes(self.max_zstd_window_bytes))
+    pub fn zstd_reader<R>(self, reader: R) -> bcodec::CodecReader<R, bcodec::BoundedDecoder<bcodec::ZstdDecoder>> {
+        self.wrap_reader(reader, bcodec::ZstdDecoder::with_max_window_bytes(self.max_zstd_window_bytes))
     }
     #[cfg(feature = "std")]
     #[doc = "Wraps `reader` in a decompression-bomb-guarded RFC 7932 Brotli [`marbhttp_body::codec::CodecReader`] enforcing `self.max_brotli_window_bytes` and `self.inner`."]
     #[inline]
-    pub fn br_reader<R>(self, reader: R) -> marbhttp_body::codec::CodecReader<R, marbhttp_body::codec::BoundedDecoder<marbhttp_body::codec::BrotliDecoder>> {
-        self.wrap_reader(reader, marbhttp_body::codec::BrotliDecoder::with_max_window_bytes(self.max_brotli_window_bytes))
+    pub fn br_reader<R>(self, reader: R) -> bcodec::CodecReader<R, bcodec::BoundedDecoder<bcodec::BrotliDecoder>> {
+        self.wrap_reader(reader, bcodec::BrotliDecoder::with_max_window_bytes(self.max_brotli_window_bytes))
     }
 }
-
-/// Hardened policy configuration for streaming `Content-Encoding` negotiation and transcoding.
-///
-/// Combines [`SecureDecompressionConfig`] (enforcing decompression-bomb byte ceilings, expansion ratios,
-/// window caps, header caps, and encoding allowlists on the decode stage) with [`TranscodePolicy`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct SecureTranscodeConfig {
-    /// Decompression security limits applied to the decode stage of `Decode` and `Transcode` actions.
-    pub decompression: SecureDecompressionConfig,
-    /// Negotiation and pass-through policy.
-    pub policy: TranscodePolicy,
-}
-
+marbhttp_body::define_config_builders!(
+    /// Hardened policy configuration for streaming `Content-Encoding` negotiation and transcoding.
+    ///
+    /// Combines [`SecureDecompressionConfig`] (enforcing decompression-bomb byte ceilings, expansion ratios,
+    /// window caps, header caps, and encoding allowlists on the decode stage) with [`TranscodePolicy`].
+    SecureTranscodeConfig {
+        decompression: SecureDecompressionConfig = SecureDecompressionConfig::new() => with_decompression : "Decompression security limits applied to the decode stage of `Decode` and `Transcode` actions.",
+        policy: TranscodePolicy = TranscodePolicy::new() => with_policy : "Negotiation and pass-through policy.",
+    }
+);
 impl SecureTranscodeConfig {
-    /// Creates a hardened transcoding configuration with [`SecureDecompressionConfig::new`] and [`TranscodePolicy::new`].
-    #[inline(always)]
-    pub const fn new() -> Self {
-        Self { decompression: SecureDecompressionConfig::new(), policy: TranscodePolicy::new() }
-    }
-
-    /// Replaces the [`SecureDecompressionConfig`] limits.
-    #[inline(always)]
-    pub const fn with_decompression(mut self, decompression: SecureDecompressionConfig) -> Self {
-        self.decompression = decompression;
-        self
-    }
-
-    /// Replaces the [`TranscodePolicy`].
-    #[inline(always)]
-    pub const fn with_policy(mut self, policy: TranscodePolicy) -> Self {
-        self.policy = policy;
-        self
-    }
-
     /// Negotiates a [`TranscodePlan`] while enforcing `self.decompression.allowed_encodings` on non-identity origin encodings.
-    pub fn negotiate(
-        &self, origin: marbhttp_body::codec::ContentEncoding, accept_encoding: Option<&[u8]>, content_type: Option<&[u8]>, content_length: Option<u64>,
-    ) -> Result<TranscodePlan, marbhttp_body::codec::CodecError> {
-        if origin != marbhttp_body::codec::ContentEncoding::Identity && !self.decompression.allowed_encodings.allows(origin) {
-            return Err(marbhttp_body::codec::CodecError::UnsupportedEncoding);
-        }
+    pub fn negotiate(&self, origin: bcodec::ContentEncoding, accept_encoding: Option<&[u8]>, content_type: Option<&[u8]>, content_length: Option<u64>) -> Result<TranscodePlan, bcodec::CodecError> {
+        bail_if!(origin != bcodec::ContentEncoding::Identity && !self.decompression.allowed_encodings.allows(origin), bcodec::CodecError::UnsupportedEncoding);
         negotiate_transcoding(origin, accept_encoding, content_type, content_length, &self.policy)
     }
-
     #[cfg(feature = "alloc")]
     /// Builds a policy-enforced [`SecureContentTranscoder`] for `plan` at `level`.
-    pub fn transcoder_for_plan(&self, plan: &TranscodePlan, level: marbhttp_body::codec::CompressionLevel) -> Result<SecureContentTranscoder, marbhttp_body::codec::CodecError> {
+    pub fn transcoder_for_plan(&self, plan: &TranscodePlan, level: bcodec::CompressionLevel) -> Result<SecureContentTranscoder, bcodec::CodecError> {
         SecureContentTranscoder::from_plan(plan, level, *self)
     }
-
     #[cfg(feature = "alloc")]
     /// Wraps `body` in a [`TranscodeBody`] using zero-copy pass-through or a hardened [`SecureContentTranscoder`].
-    pub fn body_for_plan<B: Body>(&self, body: B, plan: &TranscodePlan, level: marbhttp_body::codec::CompressionLevel) -> Result<TranscodeBody<B, SecureContentTranscoder>, marbhttp_body::codec::CodecError> {
+    pub fn body_for_plan<B: Body>(&self, body: B, plan: &TranscodePlan, level: bcodec::CompressionLevel) -> Result<TranscodeBody<B, SecureContentTranscoder>, bcodec::CodecError> {
         if plan.is_pass_through() {
             return Ok(TranscodeBody::pass_through(body));
         }
         Ok(TranscodeBody::with_codec(body, self.transcoder_for_plan(plan, level)?))
     }
 }
-
 #[cfg(feature = "alloc")]
 /// Policy-enforced streaming `Content-Encoding` transcoder enforcing [`SecureDecompressionConfig`] caps
 /// on the decode stage of `Decode` and `Transcode` pipelines.
@@ -1230,44 +1343,39 @@ impl SecureTranscodeConfig {
 pub struct SecureContentTranscoder {
     inner: ContentTranscoder,
 }
-
 #[cfg(feature = "alloc")]
 impl SecureContentTranscoder {
     /// Builds a [`SecureContentTranscoder`] from a negotiated [`TranscodePlan`] and [`SecureTranscodeConfig`].
-    pub fn from_plan(plan: &TranscodePlan, level: marbhttp_body::codec::CompressionLevel, config: SecureTranscodeConfig) -> Result<Self, marbhttp_body::codec::CodecError> {
+    pub fn from_plan(plan: &TranscodePlan, level: bcodec::CompressionLevel, config: SecureTranscodeConfig) -> Result<Self, bcodec::CodecError> {
         let inner = match plan.action {
             TranscodeAction::PassThrough(_) | TranscodeAction::Encode(_) => ContentTranscoder::from_plan_with_guard(plan, level, config.decompression.inner)?,
             TranscodeAction::Decode(from) | TranscodeAction::Transcode { from, .. } => {
                 let to = match plan.action {
                     TranscodeAction::Transcode { to, .. } => to,
-                    _ => marbhttp_body::codec::ContentEncoding::Identity,
+                    _ => bcodec::ContentEncoding::Identity,
                 };
                 let dec = config.decompression.decoder_for_typed_encoding(from)?;
                 ContentTranscoder::from_guarded_decoder(from, dec, to, level)
             }
-            _ => return Err(marbhttp_body::codec::CodecError::UnsupportedEncoding),
+            _ => return Err(bcodec::CodecError::UnsupportedEncoding),
         };
         Ok(Self { inner })
     }
-
     /// Returns `true` if this transcoder operates in pass-through mode.
     #[inline(always)]
     pub const fn is_pass_through(&self) -> bool {
         self.inner.is_pass_through()
     }
-
     /// Returns the origin [`marbhttp_body::codec::ContentEncoding`].
     #[inline(always)]
-    pub const fn origin(&self) -> marbhttp_body::codec::ContentEncoding {
+    pub const fn origin(&self) -> bcodec::ContentEncoding {
         self.inner.origin()
     }
-
     /// Returns the target [`marbhttp_body::codec::ContentEncoding`].
     #[inline(always)]
-    pub const fn target(&self) -> marbhttp_body::codec::ContentEncoding {
+    pub const fn target(&self) -> bcodec::ContentEncoding {
         self.inner.target()
     }
 }
-
 #[cfg(feature = "alloc")]
 marbhttp_body::impl_delegate_stream_codec!(SecureContentTranscoder, sync_flush);
