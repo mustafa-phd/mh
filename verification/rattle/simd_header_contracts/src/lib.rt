@@ -277,7 +277,7 @@ pub fn avx2_range_sentinel_shift_safe(rem: usize) -> bool
     rem <= 63
 }
 
-/// Models `marbhttp-header/src/simd.rs::consume_eol`:
+/// Models `marbhttp-header/src/scalar.rs::consume_eol`:
 /// advances past LF (`eol + 1`) or CRLF (`eol + 2`), rejecting lone CR or truncated CR at EOF.
 #[total]
 pub fn consume_eol_advance(eol: usize, cr: bool, has_lf: bool, len: usize) -> Option<usize>
@@ -296,7 +296,7 @@ pub fn consume_eol_advance(eol: usize, cr: bool, has_lf: bool, len: usize) -> Op
     }
 }
 
-/// Models `marbhttp-header/src/simd.rs::trim_ows`:
+/// Models `marbhttp-header/src/scalar.rs::trim_ows`:
 /// trimming `lead` leading and `trail` trailing OWS bytes from `[s..e]` preserves `s <= ns <= ne <= e <= len`.
 #[total]
 pub fn trim_ows_bounds(s: usize, e: usize, lead: usize, trail: usize, len: usize) -> (usize, usize)
@@ -314,7 +314,7 @@ pub fn trim_ows_bounds(s: usize, e: usize, lead: usize, trail: usize, len: usize
     (s + lead, e - trail)
 }
 
-/// Models `marbhttp-header/src/simd.rs::finish_value_span`:
+/// Models `marbhttp-header/src/scalar.rs::finish_value_span`:
 /// computes the trimmed header value span length `ve - vs` with `vs + result <= len`.
 #[total]
 pub fn finish_value_span_len(vs: usize, ve: usize, len: usize) -> usize
@@ -326,7 +326,7 @@ pub fn finish_value_span_len(vs: usize, ve: usize, len: usize) -> usize
     ve - vs
 }
 
-/// Models `marbhttp-header/src/simd.rs::check_host_dots_u32`:
+/// Models `marbhttp-header/src/scalar.rs::check_host_dots_u32`:
 /// enforces RFC 1035 DNS label length `dp - last_ls <= 63` and advances `last_ls = dp + 1`.
 #[total]
 pub fn host_dot_label_len_ok(dp: usize, last_ls: usize, len: usize) -> Option<usize>
