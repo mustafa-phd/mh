@@ -606,6 +606,10 @@ impl EncSecCache {
             None
         }
     }
+    #[inline(never)]
+    fn lookup_mru_raw(&self, headers: &[(&[u8], &[u8])], sens_mask: u32, use_huff: bool) -> Option<&[u8]> {
+        self.lookup_mru::<false, false>(headers, sens_mask, use_huff).map(|(w, _)| w)
+    }
     #[inline(always)]
     fn probe_set(&self, sig: u64, headers: &[(&[u8], &[u8])], sens_mask: u32, use_huff: bool, require_out_meta: bool) -> Option<(usize, usize, usize)> {
         probe_lru4_set(&self.arena, sig, |sec| {
@@ -822,7 +826,7 @@ impl ValWireTable {
         }
         true
     }
-    #[inline]
+    #[inline(always)]
     fn push_val_hashed(cache: &mut Option<Box<Self>>, val_hash: u64, buf: &mut [u8], pos: &mut usize, value: &[u8], use_huff: bool) -> bool {
         let vl = value.len();
         if vl.wrapping_sub(1) < VAL_WIRE_MAX {
@@ -1351,65 +1355,26 @@ impl QpackEncoder {
         dyn_sec: None,
         dyn_state: None,
     };
-    #[doc = "Returns a reference to the encoder's [`QpackDynamicTable`]."]
-    #[inline]
-    pub const fn dynamic_table(&self) -> &QpackDynamicTable {
-        &self.dynamic
+    define_methods! {
+        @const
+        "Returns a reference to the encoder's [`QpackDynamicTable`]." => dynamic_table(s) -> &QpackDynamicTable = &s.dynamic;
+        "Returns the peer decoder's advertised `SETTINGS_QPACK_MAX_TABLE_CAPACITY` used for RFC 9204 §4.5.1.1 RIC encoding." => peer_max_table_capacity(s) -> usize = s.peer_max_table_capacity;
+        "Returns the peer's Known Received Count (RFC 9204 §2.1.4)." => known_received_count(s) -> u64 = s.known_received_count;
+        "Returns the configured peer `SETTINGS_QPACK_BLOCKED_STREAMS` limit." => max_blocked_streams(s) -> u64 = s.max_blocked_streams;
+        "Returns the configured maximum total unacknowledged sections tracked across streams." => max_tracked_sections(s) -> usize = s.max_tracked_sections;
+        "Returns the total number of unacknowledged field sections currently tracked across all streams." => unacked_section_count(s) -> usize = s.total_unacked_sections;
+        "Returns `true` if any unacknowledged field sections are currently tracked." => has_tracked_sections(s) -> bool = s.total_unacked_sections > 0;
+        "Returns the number of tracked streams currently referencing entries above `known_received_count` in O(1)." => potentially_blocked_stream_count(s) -> u64 = s.blocked_streams_count;
     }
-    #[doc = "Returns the peer decoder's advertised `SETTINGS_QPACK_MAX_TABLE_CAPACITY` used for RFC 9204 §4.5.1.1 RIC encoding."]
-    #[inline]
-    pub const fn peer_max_table_capacity(&self) -> usize {
-        self.peer_max_table_capacity
-    }
-    #[doc = "Returns the peer's Known Received Count (RFC 9204 §2.1.4)."]
-    #[inline]
-    pub const fn known_received_count(&self) -> u64 {
-        self.known_received_count
-    }
-    #[doc = "Returns the configured peer `SETTINGS_QPACK_BLOCKED_STREAMS` limit."]
-    #[inline]
-    pub const fn max_blocked_streams(&self) -> u64 {
-        self.max_blocked_streams
-    }
-    #[doc = "Returns the configured maximum total unacknowledged sections tracked across streams."]
-    #[inline]
-    pub const fn max_tracked_sections(&self) -> usize {
-        self.max_tracked_sections
-    }
-    #[doc = "Returns the total number of unacknowledged field sections currently tracked across all streams."]
-    #[inline]
-    pub const fn unacked_section_count(&self) -> usize {
-        self.total_unacked_sections
-    }
-    #[doc = "Returns `true` if any unacknowledged field sections are currently tracked."]
-    #[inline]
-    pub const fn has_tracked_sections(&self) -> bool {
-        self.total_unacked_sections > 0
-    }
-    #[doc = "Returns the number of tracked streams currently referencing entries above `known_received_count` in O(1)."]
-    #[inline]
-    pub const fn potentially_blocked_stream_count(&self) -> u64 {
-        self.blocked_streams_count
-    }
-    #[doc = "Encodes `headers` into `field_section_out`, optionally appending dynamic-table insertions to `encoder_stream_out`."]
-    #[inline]
-    pub fn encode_field_section(&mut self, headers: &[(&[u8], &[u8])], field_section_out: &mut Vec<u8>, encoder_stream_out: Option<&mut Vec<u8>>) {
-        let _ = self.encode_field_section_into(headers, field_section_out, encoder_stream_out);
-    }
-    #[doc = "Encodes `headers` for `stream_id` with dynamic-table reference tracking."]
-    #[inline]
-    pub fn encode_field_section_for_stream(&mut self, stream_id: u64, headers: &[(&[u8], &[u8])], field_section_out: &mut Vec<u8>, encoder_stream_out: Option<&mut Vec<u8>>) {
-        let _ = self.encode_field_section_for_stream_into(stream_id, headers, field_section_out, encoder_stream_out);
-    }
-    #[doc = "Encodes `headers` with per-header [`IndexingMode`] controls (including `NeverIndexed` `N = 1`)."]
-    #[inline]
-    pub fn encode_field_section_with_modes(&mut self, headers: &[(&[u8], &[u8], IndexingMode)], field_section_out: &mut Vec<u8>, encoder_stream_out: Option<&mut Vec<u8>>) {
-        let _ = self.encode_field_section_with_modes_into(headers, field_section_out, encoder_stream_out);
-    }
-    #[doc = "Encodes `headers` for `stream_id` with both per-header [`IndexingMode`] and dynamic-table reference tracking."]
-    #[inline]
-    pub fn encode_field_section_for_stream_with_modes(&mut self, stream_id: u64, headers: &[(&[u8], &[u8], IndexingMode)], field_section_out: &mut Vec<u8>, encoder_stream_out: Option<&mut Vec<u8>>) {
-        let _ = self.encode_field_section_for_stream_with_modes_into(stream_id, headers, field_section_out, encoder_stream_out);
+    define_methods! {
+        @mut
+        "Encodes `headers` into `field_section_out`, optionally appending dynamic-table insertions to `encoder_stream_out`." => encode_field_section(s, headers: &[(&[u8], &[u8])], field_section_out: &mut Vec<u8>, encoder_stream_out: Option<&mut Vec<u8>>) -> () = { let _ = s.encode_field_section_into(headers, field_section_out, encoder_stream_out); };
+        "Encodes `headers` for `stream_id` with dynamic-table reference tracking." => encode_field_section_for_stream(s, stream_id: u64, headers: &[(&[u8], &[u8])], field_section_out: &mut Vec<u8>, encoder_stream_out: Option<&mut Vec<u8>>) -> () = { let _ = s.encode_field_section_for_stream_into(stream_id, headers, field_section_out, encoder_stream_out); };
+        "Encodes `headers` with per-header [`IndexingMode`] controls (including `NeverIndexed` `N = 1`)." => encode_field_section_with_modes(s, headers: &[(&[u8], &[u8], IndexingMode)], field_section_out: &mut Vec<u8>, encoder_stream_out: Option<&mut Vec<u8>>) -> () = { let _ = s.encode_field_section_with_modes_into(headers, field_section_out, encoder_stream_out); };
+        "Encodes `headers` for `stream_id` with both per-header [`IndexingMode`] and dynamic-table reference tracking." => encode_field_section_for_stream_with_modes(s, stream_id: u64, headers: &[(&[u8], &[u8], IndexingMode)], field_section_out: &mut Vec<u8>, encoder_stream_out: Option<&mut Vec<u8>>) -> () = { let _ = s.encode_field_section_for_stream_with_modes_into(stream_id, headers, field_section_out, encoder_stream_out); };
+        "Configures the peer decoder's advertised `SETTINGS_QPACK_MAX_TABLE_CAPACITY` for RFC 9204 §4.5.1.1 RIC encoding without raising the local usable table cap." => set_peer_max_table_capacity(s, peer_max_capacity: usize) -> () = { s.peer_max_table_capacity = peer_max_capacity; s.invalidate_dyn_sec(); };
+        "Configures the peer's `SETTINGS_QPACK_BLOCKED_STREAMS` limit for RFC 9204 §2.1.2 KRC gating." => set_max_blocked_streams(s, max_blocked_streams: u64) -> () = { s.max_blocked_streams = max_blocked_streams; s.invalidate_dyn_sec(); };
+        "Configures the maximum total unacknowledged field sections tracked in `stream_refs` before falling back to `RIC = 0`." => set_max_tracked_sections(s, max_tracked_sections: usize) -> () = { s.max_tracked_sections = max_tracked_sections; };
     }
     #[doc = "Creates a new [`QpackEncoder`] with `max_table_capacity` (`0` for static+literal only) and optional Huffman."]
     #[inline]
@@ -1571,23 +1536,6 @@ impl QpackEncoder {
                 let _ = self.ensure_capacity_announced(&mut as_dyn_sink(out));
             }
         }
-    }
-    #[doc = "Configures the peer decoder's advertised `SETTINGS_QPACK_MAX_TABLE_CAPACITY` for RFC 9204 §4.5.1.1 RIC encoding without raising the local usable table cap."]
-    #[inline]
-    pub fn set_peer_max_table_capacity(&mut self, peer_max_capacity: usize) {
-        self.peer_max_table_capacity = peer_max_capacity;
-        self.invalidate_dyn_sec();
-    }
-    #[doc = "Configures the peer's `SETTINGS_QPACK_BLOCKED_STREAMS` limit for RFC 9204 §2.1.2 KRC gating."]
-    #[inline]
-    pub fn set_max_blocked_streams(&mut self, max_blocked_streams: u64) {
-        self.max_blocked_streams = max_blocked_streams;
-        self.invalidate_dyn_sec();
-    }
-    #[doc = "Configures the maximum total unacknowledged field sections tracked in `stream_refs` before falling back to `RIC = 0`."]
-    #[inline]
-    pub fn set_max_tracked_sections(&mut self, max_tracked_sections: usize) {
-        self.max_tracked_sections = max_tracked_sections;
     }
     #[doc = "Emits an RFC 9204 §4.3.4 `Duplicate` instruction for an existing dynamic table entry at `abs_idx` into any [`ByteSink`]."]
     #[inline(always)]
@@ -2753,6 +2701,13 @@ impl QpackEncoder {
         }
         h | 1
     }
+    #[cold]
+    #[inline(never)]
+    fn promote_tpl_to_sec(cache: &mut EncodeLitCache, headers: &[(&[u8], &[u8])], sens_mask: u32, use_huff: bool, wire_end: usize) {
+        let sig = Self::enc_sec_sig64(cache.seed, headers, sens_mask, use_huff);
+        cache.sections.store(sig, headers, sens_mask, use_huff, &cache.stage[..wire_end], OutboundMeta::NONE);
+        set_tpl_mask(&mut cache.tpl_shape_mask, headers, false);
+    }
     #[inline(never)]
     fn try_encode_static_tpl_core<const ALREADY_PREFERRED: bool, S: ByteSink + ?Sized, R>(
         &mut self, (framed, sens_mask): (bool, u32), headers: &[(&[u8], &[u8])], out: &mut S, check_var: impl FnOnce(u8, &[u8], &[u8], u64, u16, OutboundMeta) -> Result<Option<R>, H3Error>,
@@ -2836,9 +2791,7 @@ impl QpackEncoder {
                 set_tpl_mask(&mut cache.tpl_shape_mask, headers, true);
             }
             if promote {
-                let sig = Self::enc_sec_sig64(cache.seed, headers, sens_mask, use_huff);
-                cache.sections.store(sig, headers, sens_mask, use_huff, &cache.stage[..pos], OutboundMeta::NONE);
-                set_tpl_mask(&mut cache.tpl_shape_mask, headers, false);
+                Self::promote_tpl_to_sec(cache, headers, sens_mask, use_huff, pos);
             }
             return Ok(Some((written, checked)));
         }
@@ -2896,7 +2849,7 @@ impl QpackEncoder {
             && let Some(cache) = self.lit_cache.as_deref()
         {
             if !has_tpl_mask(cache.tpl_shape_mask, headers) {
-                if let Some((wire, _)) = cache.sections.lookup_mru::<false, false>(headers, sens_mask, self.use_huffman) {
+                if let Some(wire) = cache.sections.lookup_mru_raw(headers, sens_mask, self.use_huffman) {
                     field_section_out.try_extend_from_slice(wire).map_err(H3Error::from)?;
                     return Ok(wire.len());
                 }

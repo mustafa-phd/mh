@@ -231,6 +231,21 @@ fn check_allowlist_origin<'a>(origin: Option<&[u8]>, mut allowed: impl Iterator<
     Ok(())
 }
 
+fn extract_wt_origin<'a>(scratch: &'a QpackScratch, mut on_proto: impl FnMut(&[u8]) -> Result<(), H3Error>) -> Result<Option<&'a [u8]>, H3Error> {
+    let buf = scratch.buffer();
+    let mut origin: Option<&'a [u8]> = None;
+    for hdr in scratch.headers() {
+        let name = hdr.name.as_slice(buf);
+        if name == ORIGIN_HEADER {
+            bail_if!(origin.is_some(), H3Error::InvalidHeaderValue);
+            origin = Some(hdr.value.as_slice(buf));
+        } else if name == WT_AVAILABLE_PROTOCOLS_HEADER {
+            on_proto(hdr.value.as_slice(buf))?;
+        }
+    }
+    Ok(origin)
+}
+
 pub(crate) fn validate_wt_origin_header(head: &H3RequestHead, scratch: &QpackScratch, policy: &H3OriginPolicy) -> Result<(), H3Error> {
     if matches!(policy, H3OriginPolicy::AllowAny) {
         return Ok(());
@@ -238,14 +253,7 @@ pub(crate) fn validate_wt_origin_header(head: &H3RequestHead, scratch: &QpackScr
     let scheme = head.scheme(scratch).filter(|s| !s.is_empty()).ok_or(H3Error::InvalidPseudoHeader)?;
     let authority = head.authority(scratch).filter(|a| !a.is_empty()).ok_or(H3Error::InvalidPseudoHeader)?;
     let parsed_auth = parse_authority_bytes(authority).map_err(|_| H3Error::InvalidPseudoHeader)?;
-    let buf = scratch.buffer();
-    let mut origin: Option<&[u8]> = None;
-    for hdr in scratch.headers() {
-        if hdr.name.as_slice(buf) == ORIGIN_HEADER {
-            bail_if!(origin.is_some(), H3Error::InvalidHeaderValue);
-            origin = Some(hdr.value.as_slice(buf));
-        }
-    }
+    let origin = extract_wt_origin(scratch, |_| Ok(()))?;
     match policy {
         H3OriginPolicy::SameOrigin => check_same_origin_opt(origin, scheme, parsed_auth.host_slice(authority), parsed_auth.port()),
         H3OriginPolicy::AllowList(allowed) => check_allowlist_origin(origin, allowed.iter().map(Vec::as_slice)),
@@ -253,19 +261,16 @@ pub(crate) fn validate_wt_origin_header(head: &H3RequestHead, scratch: &QpackScr
     }
 }
 
-#[doc = "Validated server-side WebTransport over HTTP/3 Extended CONNECT request metadata."]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WebTransportRequest<'a, 'b> {
-    #[doc = "Validated `:scheme` pseudo-header value."]
-    pub scheme: &'a [u8],
-    #[doc = "Validated `:authority` pseudo-header value."]
-    pub authority: &'a [u8],
-    #[doc = "Validated `:path` pseudo-header value."]
-    pub path: &'a [u8],
-    #[doc = "Validated `Origin` header value, if present on the request."]
-    pub origin: Option<&'a [u8]>,
-    #[doc = "First client-offered subprotocol from `WT-Available-Protocols` matching `supported_protocols`, if any."]
-    pub negotiated_protocol: Option<&'b [u8]>,
+define_doc_struct! {
+    /// Validated server-side WebTransport over HTTP/3 Extended CONNECT request metadata.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct WebTransportRequest<'a, 'b> {
+        "Validated `:scheme` pseudo-header value." => pub scheme: &'a [u8];
+        "Validated `:authority` pseudo-header value." => pub authority: &'a [u8];
+        "Validated `:path` pseudo-header value." => pub path: &'a [u8];
+        "Validated `Origin` header value, if present on the request." => pub origin: Option<&'a [u8]>;
+        "First client-offered subprotocol from `WT-Available-Protocols` matching `supported_protocols`, if any." => pub negotiated_protocol: Option<&'b [u8]>;
+    }
 }
 
 #[doc = "Server-side WebTransport over HTTP/3 Extended CONNECT request validator.\n\nValidates `:method = CONNECT`, `:protocol = webtransport`, non-empty `:scheme`, valid non-empty `:authority`, and non-empty `:path`, enforces `origin_policy` against the `Origin` header (rejecting duplicate `Origin` headers with [`H3Error::InvalidHeaderValue`] and disallowed origins with [`H3Error::RequestRejected`]), and negotiates an optional subprotocol from `WT-Available-Protocols` via [`negotiate_wt_protocol`]."]
@@ -275,21 +280,14 @@ pub fn parse_webtransport_request<'a, 'b>(head: &H3RequestHead, scratch: &'a Qpa
     let authority = head.authority(scratch).filter(|a| !a.is_empty()).ok_or(H3Error::InvalidPseudoHeader)?;
     let path = head.path(scratch).filter(|p| !p.is_empty()).ok_or(H3Error::InvalidPseudoHeader)?;
     let parsed_auth = parse_authority_bytes(authority).map_err(|_| H3Error::InvalidPseudoHeader)?;
-    let buf = scratch.buffer();
-    let mut origin: Option<&'a [u8]> = None;
     let mut negotiated_protocol: Option<&'b [u8]> = None;
-    for hdr in scratch.headers() {
-        let name = hdr.name.as_slice(buf);
-        if name == ORIGIN_HEADER {
-            bail_if!(origin.is_some(), H3Error::InvalidHeaderValue);
-            origin = Some(hdr.value.as_slice(buf));
-        } else if name == WT_AVAILABLE_PROTOCOLS_HEADER {
-            let matched = negotiate_wt_protocol(hdr.value.as_slice(buf), supported_protocols)?;
-            if negotiated_protocol.is_none() {
-                negotiated_protocol = matched;
-            }
+    let origin = extract_wt_origin(scratch, |val| {
+        let matched = negotiate_wt_protocol(val, supported_protocols)?;
+        if negotiated_protocol.is_none() {
+            negotiated_protocol = matched;
         }
-    }
+        Ok(())
+    })?;
     match origin_policy {
         OriginPolicy::SameOrigin => check_same_origin_opt(origin, scheme, parsed_auth.host_slice(authority), parsed_auth.port())?,
         OriginPolicy::AllowList(allowed) => check_allowlist_origin(origin, allowed.iter().copied())?,

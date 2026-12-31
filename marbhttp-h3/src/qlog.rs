@@ -27,121 +27,52 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use core::fmt;
 
-/// Compact snapshot of HTTP/3 connection counters exposed by [`crate::H3Connection::stats`]
-/// and [`crate::H3TransportDriver::stats`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct H3ConnectionStats {
-    #[doc = "Total HTTP/3 frames encoded or sent."]
-    pub frames_sent: u64,
-    #[doc = "Total HTTP/3 frames parsed and processed from the peer."]
-    pub frames_recv: u64,
-    #[doc = "Total encoded `HEADERS` / `PUSH_PROMISE` field-section payload bytes sent."]
-    pub headers_bytes_sent: u64,
-    #[doc = "Total `HEADERS` / `PUSH_PROMISE` field-section payload bytes received."]
-    pub headers_bytes_recv: u64,
-    #[doc = "Total `DATA` frame payload bytes sent."]
-    pub data_bytes_sent: u64,
-    #[doc = "Total `DATA` frame payload bytes received."]
-    pub data_bytes_recv: u64,
-    #[doc = "Total QPACK encoder stream bytes sent."]
-    pub qpack_encoder_bytes_sent: u64,
-    #[doc = "Total QPACK encoder stream bytes received."]
-    pub qpack_encoder_bytes_recv: u64,
-    #[doc = "Total QPACK decoder stream bytes sent."]
-    pub qpack_decoder_bytes_sent: u64,
-    #[doc = "Total QPACK decoder stream bytes received."]
-    pub qpack_decoder_bytes_recv: u64,
-    #[doc = "Number of currently active bidirectional request streams."]
-    pub active_streams: usize,
-    #[doc = "Cumulative bidirectional request streams opened."]
-    pub streams_opened: u64,
-    #[doc = "Cumulative bidirectional request streams closed or reset."]
-    pub streams_closed: u64,
-    #[doc = "Total opt-in extension frames encoded or sent."]
-    pub extension_frames_sent: u64,
-    #[doc = "Total registered opt-in extension frames received."]
-    pub extension_frames_recv: u64,
-    #[doc = "Total registered custom/extension unidirectional streams opened (inbound and outbound)."]
-    pub extension_uni_streams_opened: u64,
-    #[doc = "Total HTTP/3 protocol, QPACK, or stream errors observed."]
-    pub errors: u64,
+define_doc_struct! {
+    /// Compact snapshot of HTTP/3 connection counters exposed by [`crate::H3Connection::stats`]
+    /// and [`crate::H3TransportDriver::stats`].
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub struct H3ConnectionStats {
+        "Total HTTP/3 frames encoded or sent." => pub frames_sent: u64;
+        "Total HTTP/3 frames parsed and processed from the peer." => pub frames_recv: u64;
+        "Total encoded `HEADERS` / `PUSH_PROMISE` field-section payload bytes sent." => pub headers_bytes_sent: u64;
+        "Total `HEADERS` / `PUSH_PROMISE` field-section payload bytes received." => pub headers_bytes_recv: u64;
+        "Total `DATA` frame payload bytes sent." => pub data_bytes_sent: u64;
+        "Total `DATA` frame payload bytes received." => pub data_bytes_recv: u64;
+        "Total QPACK encoder stream bytes sent." => pub qpack_encoder_bytes_sent: u64;
+        "Total QPACK encoder stream bytes received." => pub qpack_encoder_bytes_recv: u64;
+        "Total QPACK decoder stream bytes sent." => pub qpack_decoder_bytes_sent: u64;
+        "Total QPACK decoder stream bytes received." => pub qpack_decoder_bytes_recv: u64;
+        "Number of currently active bidirectional request streams." => pub active_streams: usize;
+        "Cumulative bidirectional request streams opened." => pub streams_opened: u64;
+        "Cumulative bidirectional request streams closed or reset." => pub streams_closed: u64;
+        "Total opt-in extension frames encoded or sent." => pub extension_frames_sent: u64;
+        "Total registered opt-in extension frames received." => pub extension_frames_recv: u64;
+        "Total registered custom/extension unidirectional streams opened (inbound and outbound)." => pub extension_uni_streams_opened: u64;
+        "Total HTTP/3 protocol, QPACK, or stream errors observed." => pub errors: u64;
+    }
 }
 
-/// Endpoint perspective for IETF `http3-16` qlog events.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum H3QlogOwner {
-    #[doc = "Event originated from the local HTTP/3 endpoint."]
-    Local,
-    #[doc = "Event originated from the remote peer."]
-    Remote,
+define_doc_enum! {
+    /// Endpoint perspective for IETF `http3-16` qlog events.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum H3QlogOwner {
+        "Event originated from the local HTTP/3 endpoint." => Local;
+        "Event originated from the remote peer." => Remote;
+    }
 }
 
-/// Structured HTTP/3 qlog event following IETF `http3-16` (`draft-ietf-quic-qlog-h3-events`) semantics.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum H3QlogEvent {
-    #[doc = "HTTP/3 `SETTINGS` parameters applied or advertised (`http3:parameters_set`)."]
-    ParametersSet {
-        #[doc = "Whether these parameters are local or peer-advertised."]
-        owner: H3QlogOwner,
-        #[doc = "`SETTINGS_MAX_FIELD_SECTION_SIZE`, if set."]
-        max_field_section_size: Option<u64>,
-        #[doc = "`SETTINGS_QPACK_MAX_TABLE_CAPACITY`."]
-        qpack_max_table_capacity: u64,
-        #[doc = "`SETTINGS_QPACK_BLOCKED_STREAMS`."]
-        qpack_blocked_streams: u64,
-        #[doc = "Whether `SETTINGS_ENABLE_CONNECT_PROTOCOL` is enabled."]
-        enable_connect_protocol: bool,
-        #[doc = "Whether `SETTINGS_H3_DATAGRAM` is enabled."]
-        h3_datagram: bool,
-    },
-    #[doc = "Unidirectional stream type assigned or decoded (`http3:stream_type_set`)."]
-    StreamTypeSet {
-        #[doc = "Whether this stream was opened locally or by the remote peer."]
-        owner: H3QlogOwner,
-        #[doc = "QUIC unidirectional stream ID."]
-        stream_id: u64,
-        #[doc = "Wire HTTP/3 unidirectional stream type identifier."]
-        stream_type: u64,
-    },
-    #[doc = "HTTP/3 frame encoded for transmission (`http3:frame_created`)."]
-    FrameCreated {
-        #[doc = "QUIC stream ID carrying the frame."]
-        stream_id: u64,
-        #[doc = "Wire HTTP/3 frame type identifier."]
-        frame_type: u64,
-        #[doc = "Frame payload length in bytes."]
-        length: u64,
-    },
-    #[doc = "HTTP/3 frame parsed from wire bytes (`http3:frame_parsed`)."]
-    FrameParsed {
-        #[doc = "QUIC stream ID carrying the frame."]
-        stream_id: u64,
-        #[doc = "Wire HTTP/3 frame type identifier."]
-        frame_type: u64,
-        #[doc = "Frame payload length in bytes."]
-        length: u64,
-    },
-    #[doc = "QPACK encoder or decoder unidirectional stream state updated (`qpack:state_updated`)."]
-    QpackStreamStateUpdated {
-        #[doc = "Whether the update reflects local outbound or remote inbound QPACK stream bytes."]
-        owner: H3QlogOwner,
-        #[doc = "`true` for QPACK encoder stream (`0x02`), `false` for QPACK decoder stream (`0x03`)."]
-        is_encoder: bool,
-        #[doc = "Number of QPACK stream bytes processed or flushed."]
-        bytes: usize,
-        #[doc = "Current QPACK dynamic table insert count."]
-        insert_count: u64,
-        #[doc = "Current QPACK known received / acknowledged insert count."]
-        known_received_count: u64,
-    },
-    #[doc = "HTTP/3 or QPACK error observed on the connection or a stream."]
-    Error {
-        #[doc = "Mapped RFC 9114 / RFC 9204 HTTP/3 error code."]
-        code: H3ErrorCode,
-        #[doc = "Associated QUIC stream ID, if stream-scoped."]
-        stream_id: Option<u64>,
-    },
+define_doc_enum! {
+    /// Structured HTTP/3 qlog event following IETF `http3-16` (`draft-ietf-quic-qlog-h3-events`) semantics.
+    #[non_exhaustive]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum H3QlogEvent {
+        "HTTP/3 `SETTINGS` parameters applied or advertised (`http3:parameters_set`)." => ParametersSet { "Whether these parameters are local or peer-advertised." => owner: H3QlogOwner, "`SETTINGS_MAX_FIELD_SECTION_SIZE`, if set." => max_field_section_size: Option<u64>, "`SETTINGS_QPACK_MAX_TABLE_CAPACITY`." => qpack_max_table_capacity: u64, "`SETTINGS_QPACK_BLOCKED_STREAMS`." => qpack_blocked_streams: u64, "Whether `SETTINGS_ENABLE_CONNECT_PROTOCOL` is enabled." => enable_connect_protocol: bool, "Whether `SETTINGS_H3_DATAGRAM` is enabled." => h3_datagram: bool };
+        "Unidirectional stream type assigned or decoded (`http3:stream_type_set`)." => StreamTypeSet { "Whether this stream was opened locally or by the remote peer." => owner: H3QlogOwner, "QUIC unidirectional stream ID." => stream_id: u64, "Wire HTTP/3 unidirectional stream type identifier." => stream_type: u64 };
+        "HTTP/3 frame encoded for transmission (`http3:frame_created`)." => FrameCreated { "QUIC stream ID carrying the frame." => stream_id: u64, "Wire HTTP/3 frame type identifier." => frame_type: u64, "Frame payload length in bytes." => length: u64 };
+        "HTTP/3 frame parsed from wire bytes (`http3:frame_parsed`)." => FrameParsed { "QUIC stream ID carrying the frame." => stream_id: u64, "Wire HTTP/3 frame type identifier." => frame_type: u64, "Frame payload length in bytes." => length: u64 };
+        "QPACK encoder or decoder unidirectional stream state updated (`qpack:state_updated`)." => QpackStreamStateUpdated { "Whether the update reflects local outbound or remote inbound QPACK stream bytes." => owner: H3QlogOwner, "`true` for QPACK encoder stream (`0x02`), `false` for QPACK decoder stream (`0x03`)." => is_encoder: bool, "Number of QPACK stream bytes processed or flushed." => bytes: usize, "Current QPACK dynamic table insert count." => insert_count: u64, "Current QPACK known received / acknowledged insert count." => known_received_count: u64 };
+        "HTTP/3 or QPACK error observed on the connection or a stream." => Error { "Mapped RFC 9114 / RFC 9204 HTTP/3 error code." => code: H3ErrorCode, "Associated QUIC stream ID, if stream-scoped." => stream_id: Option<u64> };
+    }
 }
 
 /// Opt-in structured qlog observer callback for [`crate::H3Connection`] and [`crate::H3TransportDriver`].
