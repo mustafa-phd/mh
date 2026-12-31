@@ -267,69 +267,11 @@ pub fn encode_string_prefixed<S: ByteSink + ?Sized>(input: &[u8], prefix_bits: u
     }
     encode_string_prefixed_dyn(input, prefix_bits, h_bit_mask, first_byte_prefix, use_huffman, &mut crate::sink::DynSinkRef(out))
 }
-#[cold]
-#[inline(never)]
-#[cfg(feature = "alloc")]
-fn encode_string_prefixed_vec_long(input: &[u8], prefix_bits: u8, h_bit_mask: u8, first_byte_prefix: u8, use_huffman: bool, out: &mut Vec<u8>) {
-    let len = input.len();
-    if use_huffman && len > 2 {
-        let max_huff = len - 1;
-        let max_int_len = prefixed_int::encoded_len(max_huff as u64, prefix_bits);
-        let start = out.len();
-        out.resize(start + max_int_len + max_huff, 0);
-        if let Some(hlen) = huffman::huffman_encode_into_slice(input, &mut out[start + max_int_len..]) {
-            let int_len = prefixed_int::encoded_len(hlen as u64, prefix_bits);
-            let _ = prefixed_int::encode_into(hlen as u64, prefix_bits, first_byte_prefix | h_bit_mask, &mut SliceSink::new(&mut out[start..start + int_len]));
-            if int_len < max_int_len {
-                out.copy_within(start + max_int_len..start + max_int_len + hlen, start + int_len);
-            }
-            out.truncate(start + int_len + hlen);
-            return;
-        }
-        out.truncate(start);
-    }
-    let int_len = prefixed_int::encoded_len(len as u64, prefix_bits);
-    out.reserve(int_len + len);
-    prefixed_int::encode(len as u64, prefix_bits, first_byte_prefix, out);
-    out.extend_from_slice(input);
-}
 #[doc = "Encodes an RFC 7541/9204 prefixed string directly into `Vec<u8>` in a single pass."]
 #[cfg(feature = "alloc")]
 #[inline]
 pub fn encode_string_prefixed_vec(input: &[u8], prefix_bits: u8, h_bit_mask: u8, first_byte_prefix: u8, use_huffman: bool, out: &mut Vec<u8>) {
-    if prefix_bits == 0 || prefix_bits > 8 {
-        return;
-    }
-    let (max_1b, len) = (((1u16 << prefix_bits) - 1) as usize, input.len());
-    let hi_raw = first_byte_prefix & !(max_1b as u8);
-    if use_huffman && len > 2 {
-        let max_huff = len - 1;
-        if max_huff < max_1b {
-            let start = out.len();
-            out.resize(start + 1 + len, 0);
-            if let Some(hlen) = huffman::huffman_encode_into_slice(input, &mut out[start + 1..start + 1 + max_huff]) {
-                out[start] = ((first_byte_prefix | h_bit_mask) & !(max_1b as u8)) | (hlen as u8);
-                out.truncate(start + 1 + hlen);
-                return;
-            }
-            if len < max_1b {
-                out[start] = hi_raw | (len as u8);
-                out[start + 1..start + 1 + len].copy_from_slice(input);
-                return;
-            }
-            out.truncate(start);
-        } else {
-            encode_string_prefixed_vec_long(input, prefix_bits, h_bit_mask, first_byte_prefix, true, out);
-            return;
-        }
-    }
-    if len < max_1b {
-        out.reserve(1 + len);
-        out.push(hi_raw | (len as u8));
-        out.extend_from_slice(input);
-    } else {
-        encode_string_prefixed_vec_long(input, prefix_bits, h_bit_mask, first_byte_prefix, false, out);
-    }
+    let _ = encode_string_prefixed(input, prefix_bits, h_bit_mask, first_byte_prefix, use_huffman, out);
 }
 #[doc = "Encodes a short RFC 7541/9204 prefixed string into a fixed stack slice `buf` at `*pos`, returning `false` if it does not fit."]
 #[doc(hidden)]

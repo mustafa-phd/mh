@@ -726,8 +726,8 @@ fn validate_csp_source(src: CspSource<'_>) -> Result<usize, CspError> {
     }
 }
 
-#[inline(always)]
-fn write_csp_source_validated<S: ByteSink + ?Sized>(src: CspSource<'_>, out: &mut S) -> Result<(), SinkOverflow> {
+#[inline]
+fn write_csp_source_validated(src: CspSource<'_>, out: &mut dyn ByteSink) -> Result<(), SinkOverflow> {
     let (prefix, val) = match src {
         CspSource::Keyword(kw) => return out.try_extend_from_slice(kw.as_bytes()),
         CspSource::Raw(raw) => return out.try_extend_from_slice(raw),
@@ -739,8 +739,8 @@ fn write_csp_source_validated<S: ByteSink + ?Sized>(src: CspSource<'_>, out: &mu
     out.try_push(b'\'')
 }
 
-#[inline(always)]
-fn write_directive_parts<S: ByteSink + ?Sized>(s: &mut S, need_semi: bool, name: &[u8], sources: &[CspSource<'_>], extra: Option<CspSource<'_>>) -> Result<(), SinkOverflow> {
+#[inline]
+fn write_directive_parts(s: &mut dyn ByteSink, need_semi: bool, name: &[u8], sources: &[CspSource<'_>], extra: Option<CspSource<'_>>) -> Result<(), SinkOverflow> {
     if need_semi {
         s.try_extend_from_slice(b"; ")?;
     }
@@ -752,8 +752,8 @@ fn write_directive_parts<S: ByteSink + ?Sized>(s: &mut S, need_semi: bool, name:
     Ok(())
 }
 
-#[inline]
-fn write_directive_inner<S: ByteSink + ?Sized>(out: &mut S, need_semi: bool, name: &[u8], sources: &[CspSource<'_>], extra: Option<CspSource<'_>>) -> Result<(), CspError> {
+#[inline(never)]
+fn write_directive_dyn(out: &mut dyn ByteSink, need_semi: bool, name: &[u8], sources: &[CspSource<'_>], extra: Option<CspSource<'_>>) -> Result<(), CspError> {
     let mut total_len = if need_semi { 2 } else { 0 } + name.len();
     for src in sources.iter().copied().chain(extra) {
         total_len += 1 + validate_csp_source(src)?;
@@ -769,6 +769,11 @@ fn write_directive_inner<S: ByteSink + ?Sized>(out: &mut S, need_semi: bool, nam
     }
     write_atomic(out, |s| write_directive_parts(s, need_semi, name, sources, extra))?;
     Ok(())
+}
+
+#[inline]
+fn write_directive_inner<S: ByteSink + ?Sized>(out: &mut S, need_semi: bool, name: &[u8], sources: &[CspSource<'_>], extra: Option<CspSource<'_>>) -> Result<(), CspError> {
+    write_directive_dyn(&mut crate::sink::DynSinkRef(out), need_semi, name, sources, extra)
 }
 
 /// Injection-safe streaming W3C CSP Level 3 header builder writing atomically into any [`ByteSink`].

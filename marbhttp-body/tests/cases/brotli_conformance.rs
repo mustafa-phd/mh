@@ -17,36 +17,7 @@ mod alloc_brotli_tests {
     use alloc::vec::Vec;
     use marbhttp_body::codec::{BrotliDecoder, BrotliEncoder, CodecError, CompressionLevel, StreamCodec};
 
-    struct BitWriter {
-        out: Vec<u8>,
-        bits: u64,
-        nbits: u8,
-    }
-
-    impl BitWriter {
-        fn new() -> Self {
-            Self { out: Vec::new(), bits: 0, nbits: 0 }
-        }
-
-        fn put(&mut self, val: u32, n: u8) {
-            self.bits |= u64::from(val) << self.nbits;
-            self.nbits += n;
-            while self.nbits >= 8 {
-                self.out.push(self.bits as u8);
-                self.bits >>= 8;
-                self.nbits -= 8;
-            }
-        }
-
-        fn finish(mut self) -> Vec<u8> {
-            if self.nbits > 0 {
-                self.out.push(self.bits as u8);
-                self.bits = 0;
-                self.nbits = 0;
-            }
-            self.out
-        }
-    }
+    use crate::bit_writer::LsbBitWriter as BitWriter;
 
     fn lcg_bytes(seed_init: u64, len: usize) -> Vec<u8> {
         let mut seed = seed_init;
@@ -219,17 +190,11 @@ mod alloc_brotli_tests {
         bw.put(0, 8); // NPOSTFIX=0, NDIRECT=0, CMODE0=0
         bw.put(0, 2); // NTREESL=1, NTREESD=1
                       // Literal tree: simple 1-sym 'Z'
-        bw.put(1, 2);
-        bw.put(0, 2);
-        bw.put(u32::from(b'Z'), 8);
+        bw.put_simple_1sym(u64::from(b'Z'), 8);
         // IAC tree: simple 1-sym 456 (ins_code=17: base 194 + 7 extra bits; copy_code=0: base 2 + 0 extra bits)
-        bw.put(1, 2);
-        bw.put(0, 2);
-        bw.put(456, 10);
+        bw.put_simple_1sym(456, 10);
         // Dist tree: simple 1-sym 0 (alphabet size = 16 + 0 + 48 = 64 => 6 bits)
-        bw.put(1, 2);
-        bw.put(0, 2);
-        bw.put(0, 6);
+        bw.put_simple_1sym(0, 6);
         // Command: ins_extra = 6 (7 bits) -> ins_len = 194 + 6 = 200; meta_rem hits 0 right after literals.
         bw.put(6, 7);
         let single_sym_wire = bw.finish();
@@ -314,10 +279,10 @@ mod alloc_brotli_tests {
         //   Wait: in `build_simple_into` tree_select=0: fast=[s0, s2, s1, s3], so bits 00->s0='E', 01->s2='G', 10->s1='F', 11->s3='H').
         bw.put(1, 2); // hskip = 1 (simple)
         bw.put(3, 2); // nsym = 4
-        bw.put(u32::from(b'E'), 8);
-        bw.put(u32::from(b'F'), 8);
-        bw.put(u32::from(b'G'), 8);
-        bw.put(u32::from(b'H'), 8);
+        bw.put(u64::from(b'E'), 8);
+        bw.put(u64::from(b'F'), 8);
+        bw.put(u64::from(b'G'), 8);
+        bw.put(u64::from(b'H'), 8);
         bw.put(0, 1); // tree_select = 0 (all 2-bit codes)
 
         // IAC tree: simple 1-sym for ins=8, copy=4 with explicit distance:
@@ -364,30 +329,22 @@ mod alloc_brotli_tests {
         bw.put(1, 1); // sym 1
                       // 64 entries: entry 8 = 1 (for prev1='H', 0x48 & 63 == 8), all others = 0
         for ctx in 0..64u32 {
-            bw.put(u32::from(ctx == 8), 1);
+            bw.put(u64::from(ctx == 8), 1);
         }
         bw.put(0, 1); // imtf = 0
                       // NTREESD = 1
         bw.put(0, 1);
 
         // Literal tree 0: simple 1-sym 'Y'
-        bw.put(1, 2);
-        bw.put(0, 2);
-        bw.put(u32::from(b'Y'), 8);
+        bw.put_simple_1sym(u64::from(b'Y'), 8);
         // Literal tree 1: simple 1-sym 'X'
-        bw.put(1, 2);
-        bw.put(0, 2);
-        bw.put(u32::from(b'X'), 8);
+        bw.put_simple_1sym(u64::from(b'X'), 8);
 
         // IAC tree: simple 1-sym for ins=2, copy=2: group=2, ins_code=2, copy_code=0 => (2<<6)|(2<<3)|0 = 144
-        bw.put(1, 2);
-        bw.put(0, 2);
-        bw.put(144, 10);
+        bw.put_simple_1sym(144, 10);
 
         // Dist tree: simple 1-sym 0
-        bw.put(1, 2);
-        bw.put(0, 2);
-        bw.put(0, 6);
+        bw.put_simple_1sym(0, 6);
         // No extra bits needed; 2 literals consume meta_rem=2 and finish the stream!
 
         let wire = bw.finish();

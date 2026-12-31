@@ -29,13 +29,20 @@ if grep -rnE '#!?\[(allow|ignore|rustfmt::skip)' "${E2E_DIR}/src"; then
 fi
 pass "e2e_servers has zero forbidden attributes"
 
-# 3. Verify run_e2e.sh syntax and --help output
-bash -n "${SCRIPT_DIR}/run_e2e.sh" || fail "bash -n failed for run_e2e.sh"
+# 3. Verify run_e2e.sh syntax, --help output, and shared native_rustflags() SIMD contract
+bash -n "${SCRIPT_DIR}/common.sh" "${SCRIPT_DIR}/run_e2e.sh" || fail "bash -n failed for common.sh/run_e2e.sh"
 help_out="$(bash "${SCRIPT_DIR}/run_e2e.sh" --help)"
 for token in e2e_bench --rattle-benchmark --uwebsockets --quiche; do
     echo "${help_out}" | grep -q -- "${token}" || fail "run_e2e.sh --help missing ${token}"
 done
-pass "run_e2e.sh syntax and --help verified"
+(
+    source "${SCRIPT_DIR}/run_e2e.sh"
+    [[ "$(native_rustflags "")" == "-C target-cpu=native" ]] || fail "native_rustflags('') mismatch"
+    [[ "$(native_rustflags "-D warnings")" == "-D warnings -C target-cpu=native" ]] || fail "native_rustflags('-D warnings') mismatch"
+    [[ "$(native_rustflags "-C target-cpu=x86-64-v3")" == "-C target-cpu=x86-64-v3" ]] || fail "native_rustflags target-cpu override mismatch"
+    [[ "$(native_rustflags "-C target-feature=+avx2")" == "-C target-feature=+avx2" ]] || fail "native_rustflags target-feature override mismatch"
+) || fail "run_e2e.sh native_rustflags contract check failed"
+pass "run_e2e.sh syntax, --help, and native_rustflags() verified"
 
 # 4. Offline compile and smoke run of default std-tcp-baseline target (zero external crates needed)
 TMP_BIN="$(mktemp /tmp/e2e_servers_ext_XXXXXX)"

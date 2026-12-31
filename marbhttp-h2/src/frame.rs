@@ -335,7 +335,7 @@ fn parse_frame_fast<const VALIDATE_SETTINGS: bool>(raw: RawHeader, rest: &[u8], 
                 }
                 return Some((Frame::Data { stream_id: raw.sid, end_stream: (raw.flags & FrameFlags::END_STREAM) != 0, data: payload, pad_len: 0 }, end));
             }
-        } else if raw.w0 == 0x0000_0c04 && (raw.flags & FrameFlags::ACK) == 0 && raw.sid == 0 && (!VALIDATE_SETTINGS || payload.first_chunk::<12>().is_some_and(setting_ok_12)) {
+        } else if raw.w0 == 0x0000_0c04 && (((raw.flags & FrameFlags::ACK) as u32) | raw.sid) == 0 && (!VALIDATE_SETTINGS || payload.first_chunk::<12>().is_some_and(setting_ok_12)) {
             return Some((Frame::Settings { ack: false, payload }, FRAME_HEADER_LEN + 12));
         } else if raw.w0 == 0x0000_0408
             && let Some(&b) = payload.first_chunk::<4>()
@@ -353,10 +353,40 @@ fn parse_frame_fast<const VALIDATE_SETTINGS: bool>(raw: RawHeader, rest: &[u8], 
 #[doc = "Parses a single HTTP/2 frame from `buf`, enforcing `max_frame_size` and RFC 9113 / RFC 9218 framing rules."]
 #[inline(always)]
 pub fn parse_frame(buf: &[u8], max_frame_size: u32) -> Result<(Frame<'_>, usize), H2Error> {
-    if let Some((hdr, rest)) = buf.split_first_chunk::<FRAME_HEADER_LEN>()
-        && let Some(v) = parse_frame_fast::<true>(decode_raw_header(hdr), rest, max_frame_size)
-    {
-        return Ok(v);
+    if let Some(hdr) = buf.first_chunk::<FRAME_HEADER_LEN>() {
+        let raw = decode_raw_header(hdr);
+        let (length, ty) = (raw.length(), raw.ty());
+        let end = FRAME_HEADER_LEN + (length as usize);
+        if length <= max_frame_size && end <= buf.len() {
+            let payload = &buf[FRAME_HEADER_LEN..end];
+            if ty <= 1 {
+                if raw.sid != 0 && (raw.flags & (FrameFlags::PADDED | (ty << 5))) == 0 {
+                    if ty == 1 {
+                        return Ok((
+                            Frame::Headers {
+                                stream_id: raw.sid,
+                                end_stream: (raw.flags & FrameFlags::END_STREAM) != 0,
+                                end_headers: (raw.flags & FrameFlags::END_HEADERS) != 0,
+                                priority: None,
+                                header_block: payload,
+                                pad_len: 0,
+                            },
+                            end,
+                        ));
+                    }
+                    return Ok((Frame::Data { stream_id: raw.sid, end_stream: (raw.flags & FrameFlags::END_STREAM) != 0, data: payload, pad_len: 0 }, end));
+                }
+            } else if raw.w0 == 0x0000_0c04 && (((raw.flags & FrameFlags::ACK) as u32) | raw.sid) == 0 && payload.first_chunk::<12>().is_some_and(setting_ok_12) {
+                return Ok((Frame::Settings { ack: false, payload }, FRAME_HEADER_LEN + 12));
+            } else if raw.w0 == 0x0000_0408
+                && let Some(&b) = payload.first_chunk::<4>()
+            {
+                let inc = u32::from_be_bytes(b) & STREAM_ID_MASK;
+                if inc != 0 {
+                    return Ok((Frame::WindowUpdate { stream_id: raw.sid, increment: inc }, FRAME_HEADER_LEN + 4));
+                }
+            }
+        }
     }
     parse_frame_slow(buf, max_frame_size, true)
 }

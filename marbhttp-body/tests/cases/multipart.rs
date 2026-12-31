@@ -1,5 +1,9 @@
 #[cfg(feature = "std")]
 use crate::counting_writer;
+#[cfg(feature = "std")]
+use crate::fail_reader::FailReader;
+#[cfg(feature = "std")]
+use crate::fail_writer::FailOnceWriter;
 use crate::hash_util;
 use crate::mp_common;
 use crate::test_sink;
@@ -13,7 +17,7 @@ use marbhttp_body::multipart::{
 use marbhttp_body::multipart::{collect_multipart_bounded, collect_multipart_bounded_with_rules, CollectedPart, ContentRange, MultipartConstraints};
 #[cfg(feature = "std")]
 use marbhttp_body::multipart::{MultipartReadError, MultipartReader, MultipartWriteError, MultipartWriter};
-use marbhttp_body::{ByteSink, SinkOverflow, SliceSink};
+use marbhttp_body::{ByteSink, SliceSink};
 use mp_common::{drive_multipart, drive_multipart_dec, drive_multipart_hdrs, drive_multipart_with_rules};
 #[cfg(feature = "std")]
 use std::io::{self, Cursor, ErrorKind, Read, Write};
@@ -188,26 +192,7 @@ fn adversarial_repeated_prefix_bmh_linear() {
     assert_eq!((parts.len(), parts[0].1.len()), (1, 65_536));
 }
 
-struct CountingSink<'a> {
-    inner: SliceSink<'a>,
-    writes: usize,
-}
-impl ByteSink for CountingSink<'_> {
-    fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> {
-        self.writes += 1;
-        self.inner.try_push(byte)
-    }
-    fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> {
-        self.writes += 1;
-        self.inner.try_extend_from_slice(bytes)
-    }
-    fn len(&self) -> usize {
-        self.inner.len()
-    }
-    fn truncate(&mut self, len: usize) {
-        self.inner.truncate(len)
-    }
-}
+use crate::counting_sink::CountingSink;
 
 #[test]
 fn fragmented_one_byte_header_upload_linear_and_exact() {
@@ -266,7 +251,7 @@ fn content_disposition_filename_ext_rfc5987_validation() {
 #[test]
 fn multipart_encoder_batched_writes_and_decoder_roundtrip() {
     let (boundary, mut buf, big_val) = (b"batch-bnd-42", [0u8; 2048], vec![b'x'; 700]);
-    let (mut enc, mut sink) = (MultipartEncoder::new(boundary).unwrap(), CountingSink { inner: SliceSink::new(&mut buf), writes: 0 });
+    let (mut enc, mut sink) = (MultipartEncoder::new(boundary).unwrap(), CountingSink::new(&mut buf));
     enc.start_form_part(b"field", Some(b"note.txt"), Some(b"text/plain"), [(b"X-Extra".as_slice(), b"val".as_slice())], &mut sink).unwrap();
     assert_eq!(sink.writes, 1);
     enc.write_body(b"hello batched multipart", &mut sink).unwrap();
@@ -861,27 +846,8 @@ fn multipart_reader_collect_all_total_body_epilogue_io_and_field_apis() {
         assert_eq!(f.bytes_bounded(8).unwrap(), b"{\"ok\":1}");
     }
     assert!(r_stream2.next_field().unwrap().is_none() && r_stream2.remaining_buffered() == b"PIPELINED");
-    let io_err = MultipartReader::<_, _, 64>::from_boundary(BrokenIo, b"b", cfg).unwrap().next_field().unwrap_err();
+    let io_err = MultipartReader::<_, _, 64>::from_boundary(FailReader::new(ErrorKind::BrokenPipe, "pipe broken"), b"b", cfg).unwrap().next_field().unwrap_err();
     assert!(matches!(&io_err, MultipartReadError::Io(e) if e.kind() == ErrorKind::BrokenPipe) && io_err.source().is_some() && io_err.to_string().contains("pipe broken"));
-}
-
-#[cfg(feature = "std")]
-#[derive(Debug)]
-struct BrokenIo;
-#[cfg(feature = "std")]
-impl Read for BrokenIo {
-    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-        Err(io::Error::new(ErrorKind::BrokenPipe, "pipe broken"))
-    }
-}
-#[cfg(feature = "std")]
-impl Write for BrokenIo {
-    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-        Err(io::Error::new(ErrorKind::BrokenPipe, "broken"))
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 #[test]
@@ -1048,7 +1014,7 @@ fn multipart_field_next_chunk_writer_from_encoder_and_write_error_source() {
 
     let mp_err = MultipartWriteError::Multipart(MultipartError::InvalidField);
     assert!(mp_err.source().and_then(|e| e.downcast_ref::<MultipartError>()) == Some(&MultipartError::InvalidField) && !format!("{mp_err}").is_empty());
-    let io_err = MultipartWriter::from_encoder(BrokenIo, MultipartEncoder::new(b"err-bnd").unwrap()).write_form_field(b"a", b"b").unwrap_err();
+    let io_err = MultipartWriter::from_encoder(FailOnceWriter::new(ErrorKind::BrokenPipe, "broken"), MultipartEncoder::new(b"err-bnd").unwrap()).write_form_field(b"a", b"b").unwrap_err();
     assert!(matches!(io_err, MultipartWriteError::Io(ref e) if e.kind() == ErrorKind::BrokenPipe));
     assert!(io_err.source().and_then(|e| e.downcast_ref::<io::Error>()).is_some_and(|e| e.kind() == ErrorKind::BrokenPipe) && !format!("{io_err}").is_empty());
 }

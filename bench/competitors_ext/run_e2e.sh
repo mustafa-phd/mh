@@ -26,6 +26,9 @@ Options:
 EOF
 }
 
+# shellcheck source=bench/competitors_ext/common.sh
+source "${SCRIPT_DIR}/common.sh"
+
 run_e2e_main() {
     local iters="200"
     local concurrency="4"
@@ -56,12 +59,15 @@ run_e2e_main() {
     [[ -n "${self_test_flag}" ]] && mh_args+=("${self_test_flag}")
     [[ -n "${rattle_flag}" ]] && mh_args+=("${rattle_flag}")
 
-    (cd "${REPO_ROOT}" && cargo run --release -p bench --bin e2e_bench -- "${mh_args[@]}")
+    local rustflags
+    rustflags="$(native_rustflags "${RUSTFLAGS:-}")"
+
+    (cd "${REPO_ROOT}" && RUSTFLAGS="${rustflags}" cargo run --release -p bench --bin e2e_bench -- "${mh_args[@]}")
 
     if [[ -n "${features}" ]]; then
         local ext_args=(--iters "${iters}" --concurrency "${concurrency}")
         [[ -n "${json_flag}" ]] && ext_args+=("${json_flag}")
-        (cd "${E2E_EXT_DIR}" && cargo run --release --features "${features}" -- "${ext_args[@]}")
+        (cd "${E2E_EXT_DIR}" && RUSTFLAGS="${rustflags}" cargo run --release --features "${features}" -- "${ext_args[@]}")
     fi
 
     if [[ "${run_uws}" -eq 1 ]]; then
