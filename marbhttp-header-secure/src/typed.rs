@@ -13,7 +13,6 @@ use crate::{
     websocket::{SecWebSocketAccept, SecWebSocketExtensions, SecWebSocketKey, SecWebSocketProtocol, SecWebSocketVersion, Upgrade, WebSocketError},
     ByteSink, KnownHeader, SecureError, SinkOverflow,
 };
-
 #[doc = "Canonical header name for a [`TypedHeader`] implementation."]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TypedHeaderName {
@@ -107,7 +106,6 @@ pub fn decode_combined<'a, H: CombinableTypedHeader<'a>>(mut values: impl Iterat
     }
     Some(Ok(acc))
 }
-
 macro_rules! impl_typed_headers { ($($ty:ty => ($name:expr, $de:ty, $ee:ty, $dec:expr, $enc:expr);)+) => { $(
         impl<'a> $crate::TypedHeader<'a> for $ty {
             type DecodeError = $de; type EncodeError = $ee; const NAME: $crate::TypedHeaderName = $name;
@@ -158,7 +156,6 @@ impl<'a> CombinableTypedHeader<'a> for crate::cookie::Cookies<'a> {
         self.combine(value)
     }
 }
-
 macro_rules! def_known_newtype {
     (
         $(#[$m:meta])*
@@ -168,27 +165,23 @@ macro_rules! def_known_newtype {
         #[repr(transparent)]
         #[derive(Clone, Copy, Debug, PartialEq, Eq $($(, $extra)+)?)]
         pub struct $ty $(<$lt>)? (pub $inner);
-
         impl $(<$lt>)? $ty $(<$lt>)? {
             /// Parses a raw header value into `Self`.
             #[inline]
             pub fn parse(value: &$($lt)? [u8]) -> Result<Self, $de> {
                 ($dec)(value).map(Self)
             }
-
             /// Transactionally encodes `self` into `out`.
             #[inline]
             pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, $ee> {
                 ($enc)(&self.0, out)
             }
         }
-
         impl_typed_headers! {
             $ty $(<$lt>)? => (TypedHeaderName::Known(KnownHeader::$kh), $de, $ee, Self::parse, Self::encode);
         }
     };
 }
-
 macro_rules! def_date_headers {
     ($( $(#[$m:meta])* pub struct $ty:ident => $kh:ident; )+) => {
         $(
@@ -201,7 +194,6 @@ macro_rules! def_date_headers {
         )+
     };
 }
-
 macro_rules! def_validated_slice_header {
     (
         $(#[$m:meta])*
@@ -211,7 +203,6 @@ macro_rules! def_validated_slice_header {
         #[repr(transparent)]
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub struct $ty<'a>(&'a [u8]);
-
         impl<'a> $ty<'a> {
             /// Parses and validates a raw header value into `Self` (trimming HTTP OWS).
             #[inline]
@@ -220,55 +211,46 @@ macro_rules! def_validated_slice_header {
                 ($validate)(s)?;
                 Ok(Self(s))
             }
-
             /// Returns the validated, OWS-trimmed wire byte slice.
             #[inline(always)]
             pub const fn as_bytes(&self) -> &'a [u8] {
                 self.0
             }
-
             /// Transactionally encodes the validated wire bytes into `out`.
             #[inline]
             pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
-                crate::sink::write_atomic(out, |s| s.try_extend_from_slice(self.0))
+                crate::sink::write_atomic_slice(out, self.0)
             }
         }
-
         impl_typed_headers! {
             $ty<'a> => (TypedHeaderName::Known(KnownHeader::$kh), SecureError, SinkOverflow, Self::parse, Self::encode);
         }
     };
 }
-
 #[inline]
 fn validate_uri_ref_header(s: &[u8]) -> Result<(), SecureError> {
     crate::ensure!(!s.is_empty() && crate::value_uri_ref_free(s), SecureError::MalformedHeaderValue);
     Ok(())
 }
-
 #[inline]
 fn validate_text_header(s: &[u8]) -> Result<(), SecureError> {
     crate::ensure!(!s.is_empty() && crate::value_control_free(s), SecureError::MalformedHeaderValue);
     Ok(())
 }
-
 #[inline]
 fn validate_tchar_header(s: &[u8]) -> Result<(), SecureError> {
     crate::ensure!(crate::is_tchar(s), SecureError::MalformedHeaderValue);
     Ok(())
 }
-
 #[inline]
 fn validate_host_header(s: &[u8]) -> Result<(), SecureError> {
     let _ = crate::uri::parse_authority_bytes(s)?;
     Ok(())
 }
-
 def_validated_slice_header! {
     /// Typed RFC 9110 §7.2 `Host` header (`host[:port]` or `[IPv6][:port]`).
     pub struct Host => Host, validate_host_header;
 }
-
 impl<'a> Host<'a> {
     /// Parses the validated `Host` header into its [`crate::uri::Authority`] components.
     #[inline]
@@ -276,14 +258,12 @@ impl<'a> Host<'a> {
         crate::uri::parse_authority_bytes(self.0)
     }
 }
-
 def_known_newtype! {
     /// Typed RFC 9110 §8.6 `Content-Length` header.
     pub struct ContentLength(u64) [Hash] => ContentLength, SecureError, SinkOverflow,
         |v: &[u8]| crate::parse_content_length(crate::trim_ows(v)).ok_or(SecureError::MalformedContentLength),
         |n: &u64, out: &mut S| crate::sink::write_atomic(out, |s| crate::write_u64_sink(*n, s));
 }
-
 def_date_headers! {
     /// Typed RFC 9110 §8.8.2 `Last-Modified` header.
     pub struct LastModified => LastModified;
@@ -294,75 +274,62 @@ def_date_headers! {
     /// Typed RFC 9110 §13.1.4 `If-Unmodified-Since` header.
     pub struct IfUnmodifiedSince => IfUnmodifiedSince;
 }
-
 def_known_newtype! {
     /// Typed RFC 9110 §11.7.2 `Proxy-Authorization` header.
     pub struct ProxyAuthorization<'a>(Credentials<'a>) => ProxyAuthorization, AuthError, AuthError,
         parse_authorization,
         |c: &Credentials<'a>, out: &mut S| c.encode(out);
 }
-
 def_known_newtype! {
     /// Typed Fetch `Access-Control-Allow-Credentials` header (`true`).
     pub struct AccessControlAllowCredentials(bool) [Hash] => AccessControlAllowCredentials, CorsError, CorsError,
         crate::cors::parse_allow_credentials,
         |b: &bool, out: &mut S| crate::cors::encode_allow_credentials(*b, out);
 }
-
 def_known_newtype! {
     /// Typed Fetch `Access-Control-Max-Age` header (seconds).
     pub struct AccessControlMaxAge(u64) [Hash] => AccessControlMaxAge, CorsError, CorsError,
         crate::cors::parse_max_age,
         |secs: &u64, out: &mut S| crate::cors::encode_max_age(*secs, out);
 }
-
 def_known_newtype! {
     /// Typed Fetch `Access-Control-Expose-Headers` header.
     pub struct AccessControlExposeHeaders<'a>(CorsHeaderList<'a>) => AccessControlExposeHeaders, CorsError, CorsError,
         crate::cors::parse_expose_headers,
         |list: &CorsHeaderList<'a>, out: &mut S| list.encode(out);
 }
-
 def_validated_slice_header! {
     /// Typed RFC 9110 §14.3 `Accept-Ranges` header (`bytes`, `none`, or valid range-unit token).
     pub struct AcceptRanges => AcceptRanges, validate_tchar_header;
 }
-
 def_validated_slice_header! {
     /// Typed RFC 9110 §10.2.2 `Location` URI-reference header.
     pub struct Location => Location, validate_uri_ref_header;
 }
-
 def_validated_slice_header! {
     /// Typed RFC 9110 §10.1.3 `Referer` URI-reference header.
     pub struct Referer => Referer, validate_uri_ref_header;
 }
-
 def_validated_slice_header! {
     /// Typed RFC 9110 §10.1.5 `User-Agent` header.
     pub struct UserAgent => UserAgent, validate_text_header;
 }
-
 def_validated_slice_header! {
     /// Typed RFC 9110 §10.2.4 `Server` header.
     pub struct Server => Server, validate_text_header;
 }
-
 def_known_newtype! {
     /// Typed RFC 9110 §7.6.2 `Max-Forwards` header.
     pub struct MaxForwards(u64) [Hash] => MaxForwards, SecureError, SinkOverflow,
         |v: &[u8]| crate::parse_u64_decimal(crate::trim_ows(v), SecureError::MalformedHeaderValue, SecureError::MalformedHeaderValue),
         |n: &u64, out: &mut S| crate::sink::write_atomic(out, |s| crate::write_u64_sink(*n, s));
 }
-
 const MAX_COMBINED_LINES: usize = 8;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct CombinedLines<'a> {
     lines: [&'a [u8]; MAX_COMBINED_LINES],
     len: u8,
 }
-
 impl<'a> CombinedLines<'a> {
     #[inline]
     fn single(first: &'a [u8]) -> Self {
@@ -370,12 +337,10 @@ impl<'a> CombinedLines<'a> {
         lines[0] = first;
         Self { lines, len: 1 }
     }
-
     #[inline(always)]
     fn as_slice(&self) -> &[&'a [u8]] {
         &self.lines[..self.len as usize]
     }
-
     #[inline]
     fn push(&mut self, line: &'a [u8]) -> Result<(), SecureError> {
         let n = self.len as usize;
@@ -384,7 +349,6 @@ impl<'a> CombinedLines<'a> {
         self.len = (n + 1) as u8;
         Ok(())
     }
-
     #[inline]
     fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
         crate::sink::write_atomic(out, |s| {
@@ -398,7 +362,6 @@ impl<'a> CombinedLines<'a> {
         })
     }
 }
-
 #[inline]
 fn validate_connection_line(raw: &[u8]) -> Result<&[u8], SecureError> {
     let s = crate::trim_ows(raw);
@@ -415,69 +378,58 @@ fn validate_connection_line(raw: &[u8]) -> Result<&[u8], SecureError> {
     crate::ensure!(count > 0, SecureError::MalformedHeaderValue);
     Ok(s)
 }
-
 /// Typed RFC 9110 §7.6.1 `Connection` header supporting RFC 9110 §5.3 multi-line combination without allocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Connection<'a>(CombinedLines<'a>);
-
 impl<'a> Connection<'a> {
     /// Parses and validates a single `Connection` header field value.
     #[inline]
     pub fn parse(value: &'a [u8]) -> Result<Self, SecureError> {
         Ok(Self(CombinedLines::single(validate_connection_line(value)?)))
     }
-
     /// Returns the validated header line slices combined in this `Connection` header.
     #[inline(always)]
     pub fn lines(&self) -> &[&'a [u8]] {
         self.0.as_slice()
     }
-
     /// Returns `true` if any combined `Connection` option matches `token` ASCII case-insensitively.
     #[inline]
     pub fn contains(&self, token: &[u8]) -> bool {
         self.lines().iter().flat_map(|line| line.split(|&b| b == b',')).map(crate::trim_ows).any(|tok| !tok.is_empty() && crate::eq_ascii_ci_fast(tok, token))
     }
-
     /// Returns `true` if `close` is present in the combined `Connection` options.
     #[inline]
     pub fn has_close(&self) -> bool {
         self.contains(b"close")
     }
-
     /// Returns `true` if `keep-alive` is present in the combined `Connection` options.
     #[inline]
     pub fn has_keep_alive(&self) -> bool {
         self.contains(b"keep-alive")
     }
-
     /// Returns `true` if `upgrade` is present in the combined `Connection` options.
     #[inline]
     pub fn has_upgrade(&self) -> bool {
         self.contains(b"upgrade")
     }
-
     /// Transactionally encodes the combined `Connection` header value into `out`.
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
         self.0.encode(out)
     }
 }
-
 impl<'a> CombinableTypedHeader<'a> for Connection<'a> {
     #[inline]
     fn combine_value(&mut self, value: &'a [u8]) -> Result<(), Self::DecodeError> {
         self.0.push(validate_connection_line(value)?)
     }
 }
-
 /// Typed RFC 9112 §6.1 `Transfer-Encoding` header supporting RFC 9110 §5.3 multi-line combination without allocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TransferEncoding<'a> {
     lines: CombinedLines<'a>,
     chunked: bool,
 }
-
 impl<'a> TransferEncoding<'a> {
     /// Parses and validates a single `Transfer-Encoding` header field value using [`crate::te_chunked`].
     #[inline]
@@ -485,31 +437,26 @@ impl<'a> TransferEncoding<'a> {
         let chunked = crate::te_list_line(value).ok_or(SecureError::MalformedTransferEncoding)?;
         Ok(Self { lines: CombinedLines::single(crate::trim_ows(value)), chunked })
     }
-
     /// Returns `true` if `chunked` is the final transfer coding.
     #[inline(always)]
     pub const fn is_chunked(&self) -> bool {
         self.chunked
     }
-
     /// Returns the validated header line slices combined in this `Transfer-Encoding` header.
     #[inline(always)]
     pub fn lines(&self) -> &[&'a [u8]] {
         self.lines.as_slice()
     }
-
     /// Transactionally encodes the combined `Transfer-Encoding` header value into `out`.
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
         self.lines.encode(out)
     }
 }
-
 impl_typed_headers! {
     Connection<'a> => (TypedHeaderName::Known(KnownHeader::Connection), SecureError, SinkOverflow, Self::parse, Self::encode);
     TransferEncoding<'a> => (TypedHeaderName::Known(KnownHeader::TransferEncoding), SecureError, SinkOverflow, Self::parse, Self::encode);
 }
-
 impl<'a> CombinableTypedHeader<'a> for TransferEncoding<'a> {
     #[inline]
     fn combine_value(&mut self, value: &'a [u8]) -> Result<(), Self::DecodeError> {

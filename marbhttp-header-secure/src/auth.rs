@@ -150,12 +150,7 @@ impl fmt::Debug for BasicCredentials<'_> {
 }
 #[inline(always)]
 fn bad_token68_body(c: &[u8; 16]) -> [u8; 16] {
-    let mut r = [0u8; 16];
-    for i in 0..16 {
-        let b = c[i];
-        r[i] = (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'-').saturating_sub(12)).min(b ^ b'+').min(b ^ b'_').min(b ^ b'~');
-    }
-    r
+    crate::map_bytes(c, |b| (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'-').saturating_sub(12)).min(b ^ b'+').min(b ^ b'_').min(b ^ b'~'))
 }
 #[cold]
 #[inline(never)]
@@ -509,13 +504,7 @@ fn ct_track_basic(b: u8, pos: usize, ctl: &mut u8, colon_idx: &mut usize, found_
 #[inline(always)]
 fn has_basic_ctl(s: &[u8]) -> bool {
     if s.len() >= 16 {
-        return !scan_all_16(s, |c| {
-            let mut r = [0u8; 16];
-            for i in 0..16 {
-                r[i] = u8::from(c[i] < 0x20 || c[i] == 0x7F);
-            }
-            r
-        });
+        return !scan_all_16(s, |c| crate::map_bytes(c, |b| u8::from(b < 0x20 || b == 0x7F)));
     }
     s.iter().any(|&b| b < 0x20 || b == 0x7F)
 }

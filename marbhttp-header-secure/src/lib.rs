@@ -387,11 +387,7 @@ pub mod _swar {
     }
     #[inline(always)]
     fn has_ascii_upper16(c: &[u8; 16]) -> bool {
-        let mut r = [0u8; 16];
-        for i in 0..16 {
-            r[i] = 1u8.saturating_sub(c[i].wrapping_sub(b'A').saturating_sub(25));
-        }
-        super::is_nonzero16(r)
+        super::is_nonzero16(super::map_bytes(c, |b| 1u8.saturating_sub(b.wrapping_sub(b'A').saturating_sub(25))))
     }
     #[doc = "Returns `true` if `s` contains any ASCII uppercase letter (`A..=Z`) using 16-byte SIMD / 8-byte SWAR."]
     #[inline(always)]
@@ -949,13 +945,16 @@ pub(crate) fn read_le_u64(s: &[u8], off: usize) -> u64 {
     s.get(off..).and_then(<[u8]>::first_chunk::<8>).map_or(0, |&c| u64::from_le_bytes(c))
 }
 #[inline(always)]
-pub(crate) fn bad_b64_16(c: &[u8; 16]) -> [u8; 16] {
-    let mut r = [0u8; 16];
-    for i in 0..16 {
-        let b = c[i];
-        r[i] = (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'0').saturating_sub(9)).min(b ^ b'+').min(b ^ b'/');
+pub(crate) fn map_bytes<const N: usize>(chunk: &[u8; N], f: impl Fn(u8) -> u8) -> [u8; N] {
+    let mut out = [0u8; N];
+    for i in 0..N {
+        out[i] = f(chunk[i]);
     }
-    r
+    out
+}
+#[inline(always)]
+pub(crate) fn bad_b64_16(c: &[u8; 16]) -> [u8; 16] {
+    map_bytes(c, |b| (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'0').saturating_sub(9)).min(b ^ b'+').min(b ^ b'/'))
 }
 #[inline(always)]
 pub(crate) fn chunk16(s: &[u8], off: usize) -> &[u8; 16] {
@@ -966,32 +965,32 @@ pub(crate) fn is_nonzero16(a: [u8; 16]) -> bool {
     u128::from_ne_bytes(a) != 0
 }
 #[inline(always)]
-pub(crate) fn or16(a: [u8; 16], b: [u8; 16]) -> [u8; 16] {
-    let mut r = [0u8; 16];
+pub(crate) fn zip_bytes16(a: [u8; 16], b: [u8; 16], f: impl Fn(u8, u8) -> u8) -> [u8; 16] {
+    let mut out = [0u8; 16];
     for i in 0..16 {
-        r[i] = a[i] | b[i];
+        out[i] = f(a[i], b[i]);
     }
-    r
+    out
+}
+#[inline(always)]
+pub(crate) fn or16(a: [u8; 16], b: [u8; 16]) -> [u8; 16] {
+    zip_bytes16(a, b, |x, y| x | y)
 }
 #[inline(always)]
 pub(crate) fn masked_nonzero16(a: [u8; 16], len: usize) -> bool {
-    let (mask, mut r) = (LEN_MASK[len], [0u8; 16]);
-    for i in 0..16 {
-        r[i] = a[i] & mask[i];
-    }
-    is_nonzero16(r)
+    is_nonzero16(zip_bytes16(a, LEN_MASK[len], |x, y| x & y))
 }
 #[inline(always)]
 pub(crate) fn eq_ascii_7(s: &[u8], a: &[u8; 4], b: &[u8; 4]) -> bool {
     s.len() == 7 && eq_ascii_4(s, 0, a) && eq_ascii_4(s, 3, b)
 }
 #[inline(always)]
-pub(crate) const fn eq_ascii_lower_const<const N: usize>(a: &[u8], lower: &[u8; N]) -> bool {
-    if a.len() != N {
+pub(crate) const fn eq_ascii_lower_const(a: &[u8], lower: &[u8]) -> bool {
+    if a.len() != lower.len() {
         return false;
     }
     let mut i = 0;
-    while i < N {
+    while i < lower.len() {
         let (c, l) = (a[i], lower[i]);
         if l >= b'a' && l <= b'z' {
             if (c | 0x20) != l {
@@ -1545,11 +1544,7 @@ const fn swar_bad_alnum4(w: u32) -> u32 {
 }
 #[inline(always)]
 pub(crate) fn bad_alnum(c: &[u8; 16]) -> [u8; 16] {
-    let mut r = [0u8; 16];
-    for i in 0..16 {
-        r[i] = (c[i] | 0x20).wrapping_sub(b'a').saturating_sub(25).min(c[i].wrapping_sub(b'0').saturating_sub(9)).min(c[i] ^ b'-');
-    }
-    r
+    map_bytes(c, |b| (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'0').saturating_sub(9)).min(b ^ b'-'))
 }
 #[inline(always)]
 pub(crate) const fn swar_bad_vchar8(w: u64) -> u64 {
@@ -1561,45 +1556,23 @@ fn bad_val_byte(b: u8) -> u8 {
 }
 #[inline(always)]
 pub(crate) fn bad_val(c: &[u8; 16]) -> [u8; 16] {
-    let mut r = [0u8; 16];
-    for i in 0..16 {
-        r[i] = bad_val_byte(c[i]);
-    }
-    r
+    map_bytes(c, bad_val_byte)
 }
 #[inline(always)]
 pub(crate) fn bad_relaxed(c: &[u8; 16]) -> [u8; 16] {
-    let mut r = [0u8; 16];
-    for i in 0..16 {
-        let b = c[i];
-        r[i] = u8::from(b == 0) | u8::from(b == b'\r') | u8::from(b == b'\n');
-    }
-    r
+    map_bytes(c, |b| u8::from(b == 0) | u8::from(b == b'\r') | u8::from(b == b'\n'))
 }
 #[inline(always)]
 pub(crate) fn bad_val_fast(c: &[u8; 16]) -> [u8; 16] {
-    let mut r = [0u8; 16];
-    for i in 0..16 {
-        r[i] = c[i].wrapping_sub(0x20).saturating_sub(0x5e);
-    }
-    r
+    map_bytes(c, |b| b.wrapping_sub(0x20).saturating_sub(0x5e))
 }
 #[inline(always)]
 pub(crate) fn bad_alnum_mask16(c: &[u8; 16], mask: &[u8; 16]) -> [u8; 16] {
-    let b = bad_alnum(c);
-    let mut r = [0u8; 16];
-    for i in 0..16 {
-        r[i] = b[i] & mask[i];
-    }
-    r
+    zip_bytes16(bad_alnum(c), *mask, |x, y| x & y)
 }
 #[inline(always)]
 pub(crate) fn us16(c: &[u8; 16]) -> [u8; 16] {
-    let mut r = [0u8; 16];
-    for i in 0..16 {
-        r[i] = if c[i] == b'_' { 0xff } else { 0 };
-    }
-    r
+    map_bytes(c, |b| if b == b'_' { 0xff } else { 0 })
 }
 #[inline(always)]
 pub(crate) fn has_us_le16(c: &[u8; 16], nl: usize) -> bool {
@@ -1995,11 +1968,7 @@ const fn swar_bad_lower_alnum4(w: u32) -> u32 {
 }
 #[inline(always)]
 fn bad_lower_alnum16(c: &[u8; 16]) -> [u8; 16] {
-    let mut r = [0u8; 16];
-    for i in 0..16 {
-        r[i] = c[i].wrapping_sub(b'a').saturating_sub(25).min(c[i].wrapping_sub(b'0').saturating_sub(9)).min(c[i] ^ b'-');
-    }
-    r
+    map_bytes(c, |b| b.wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'0').saturating_sub(9)).min(b ^ b'-'))
 }
 #[cold]
 #[inline(never)]

@@ -31,3 +31,25 @@ pub fn with_sink<const N: usize, R>(f: impl FnOnce(&mut SliceSink<'_>) -> R) -> 
     let r = f(&mut s);
     (r, s.as_slice().to_vec())
 }
+
+pub fn enc_with<T, E: core::fmt::Debug>(cap: usize, f: impl FnOnce(&mut SliceSink<'_>) -> Result<T, E>) -> Vec<u8> {
+    let mut buf = vec![0u8; cap];
+    let mut sink = SliceSink::new(&mut buf);
+    f(&mut sink).expect("encode should succeed");
+    sink.as_slice().to_vec()
+}
+
+pub fn assert_enc_err<T: PartialEq + core::fmt::Debug, E: PartialEq + core::fmt::Debug>(cap: usize, expected: E, f: impl FnOnce(&mut SliceSink<'_>) -> Result<T, E>) {
+    let mut buf = vec![0u8; cap];
+    let mut sink = SliceSink::new(&mut buf);
+    assert_eq!((f(&mut sink), sink.as_slice().is_empty()), (Err(expected), true));
+}
+
+#[cfg(feature = "alloc")]
+pub fn mk_map(entries: &[(&[u8], &[u8])]) -> marbhttp_header_secure::HeaderMap {
+    let mut m = marbhttp_header_secure::HeaderMap::new();
+    for &(k, v) in entries {
+        m.append(k, v).unwrap();
+    }
+    m
+}

@@ -2,14 +2,18 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.header_secure_auth_sig_contracts.crate.given use
+    auth_param_value_quoted_wire_len-given,
+    auth_quoted_unescaped_len-given,
     constant_time_eq_prefix_diff-given,
     count_auth_challenges-given,
     count_digest_auth_params-given,
     count_http_sig_inner_list_components-given,
     find_basic_colon-given,
     http_sig_base_total_len-given,
+    http_sig_value_no_crlf_slice-given,
     is_valid_token68_slice-given,
     parse_basic_authorization_bounds-given,
+    parse_http_sig_byte_seq_bounds-given,
     scan_auth_param_name_eq-given,
     scan_auth_quoted_string_end-given,
     scan_auth_scheme_end-given,
@@ -27,12 +31,15 @@ from Rattle.header_secure_auth_sig_contracts.crate.given use
     validate_http_sig_base_lines-given,
     validate_http_sig_covered_ids-given,
     validate_http_sig_derived_component-given,
+    validate_http_sig_field_name_slice-given,
     validate_http_sig_keyid_slice-given,
     validate_http_sig_tag_slice-given,
     validate_percent_encoding_slice-given
 from Rattle.header_secure_auth_sig_contracts.specs use
     all_distinct_spec,
     all_hex_bytes,
+    all_lower_tchar_bytes,
+    all_no_crlf_bytes,
     all_non_ctl_bytes,
     all_sig_keyid_bytes,
     all_t68_body,
@@ -42,9 +49,12 @@ from Rattle.header_secure_auth_sig_contracts.specs use
     find_colon_go,
     find_colon_spec,
     is_hex_byte,
+    is_lower_tchar_spec,
+    is_not_crlf_spec,
     is_sig_keyid_byte_spec,
     is_tchar_spec,
     is_valid_hex_token_spec,
+    is_valid_lower_tchar_spec,
     is_valid_sig_keyid_spec,
     is_valid_tchar_token_spec,
     is_valid_token68_spec,
@@ -373,5 +383,55 @@ validate_http_sig_tag_slice = record {
     × (now.i ≤ now.n)
     × (all_sig_keyid_bytes (drop now.i now.buf.now) ≡ all_sig_keyid_bytes now.buf.now)
     × ((j : ℕ) → j < now.i → (b : ℕ) → get_elem? now.buf.now j ≡ Some b → is_sig_keyid_byte_spec b ≡ true);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub auth_quoted_unescaped_len {𝓁} : auth_quoted_unescaped_len-given {𝓁, _}
+auth_quoted_unescaped_len = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.n)
+    × (now.out_len ≤ now.i);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub auth_param_value_quoted_wire_len {𝓁} : auth_param_value_quoted_wire_len-given {𝓁, _}
+auth_param_value_quoted_wire_len = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.n ≤ 1_048_576)
+    × (now.i ≤ now.n)
+    × (now.extra ≤ now.i);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub validate_http_sig_field_name_slice {𝓁} : validate_http_sig_field_name_slice-given {𝓁, _}
+validate_http_sig_field_name_slice = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (1 ≤ now.n)
+    × (now.i ≤ now.n)
+    × (all_lower_tchar_bytes (drop now.i now.buf.now) ≡ is_valid_lower_tchar_spec now.buf.now)
+    × ((j : ℕ) → j < now.i → (b : ℕ) → get_elem? now.buf.now j ≡ Some b → is_lower_tchar_spec b ≡ true);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub http_sig_value_no_crlf_slice {𝓁} : http_sig_value_no_crlf_slice-given {𝓁, _}
+http_sig_value_no_crlf_slice = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.n)
+    × (all_no_crlf_bytes (drop now.i now.buf.now) ≡ all_no_crlf_bytes now.buf.now)
+    × ((j : ℕ) → j < now.i → (b : ℕ) → get_elem? now.buf.now j ≡ Some b → (b ≢ 13) × (b ≢ 10));
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub parse_http_sig_byte_seq_bounds {𝓁} : parse_http_sig_byte_seq_bounds-given {𝓁, _}
+parse_http_sig_byte_seq_bounds = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.bs ≡ now.start + 1)
+    × (now.bs ≤ now.i)
+    × (now.i ≤ now.n);
   loop-i-measure = λ now. length now.buf - now.i;
 }

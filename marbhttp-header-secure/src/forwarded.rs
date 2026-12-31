@@ -665,6 +665,31 @@ pub fn resolve_x_forwarded_for_client(input: &[u8], trusted_proxies: usize) -> R
     }
 }
 
+#[inline]
+fn resolve_rightmost_untrusted<'a, T, Elem, Iter>(
+    headers: impl IntoIterator<Item = &'a [u8]>, mut parse_header: impl FnMut(&'a [u8]) -> Iter, mut extract: impl FnMut(Elem) -> Option<T>, mut is_trusted: impl FnMut(&T) -> bool,
+) -> Result<Option<T>, ForwardedError>
+where
+    Iter: Iterator<Item = Result<Elem, ForwardedError>>,
+{
+    let (mut last_untrusted, mut saw_any) = (None, false);
+    for header in headers {
+        let trimmed = trim_ows(header);
+        ensure!(!trimmed.is_empty(), ForwardedError::Empty);
+        for item in parse_header(trimmed) {
+            let elem = item?;
+            saw_any = true;
+            if let Some(candidate) = extract(elem)
+                && !is_trusted(&candidate)
+            {
+                last_untrusted = Some(candidate);
+            }
+        }
+    }
+    ensure!(saw_any, ForwardedError::Empty);
+    Ok(last_untrusted)
+}
+
 /// Validates all hops across multiple `X-Forwarded-For` header values in a single zero-allocation pass
 /// and returns the rightmost IP hop for which `is_trusted(ip)` returns `false`.
 ///
@@ -674,21 +699,7 @@ pub fn resolve_x_forwarded_for_client_by<'a, I>(headers: I, mut is_trusted: impl
 where
     I: IntoIterator<Item = &'a [u8]>,
 {
-    let mut last_untrusted: Option<&'a [u8]> = None;
-    let mut saw_any = false;
-    for header in headers {
-        let trimmed = trim_ows(header);
-        ensure!(!trimmed.is_empty(), ForwardedError::Empty);
-        for hop in parse_x_forwarded_for(trimmed) {
-            let ip = hop?;
-            saw_any = true;
-            if !is_trusted(ip) {
-                last_untrusted = Some(ip);
-            }
-        }
-    }
-    ensure!(saw_any, ForwardedError::Empty);
-    Ok(last_untrusted)
+    resolve_rightmost_untrusted(headers, parse_x_forwarded_for, Some, |ip| is_trusted(ip))
 }
 
 /// Validates all hops across multiple `X-Forwarded-For` header values in a single zero-allocation pass
@@ -802,23 +813,7 @@ pub fn resolve_forwarded_client_by<'a, I>(headers: I, mut is_trusted: impl FnMut
 where
     I: IntoIterator<Item = &'a [u8]>,
 {
-    let mut last_untrusted: Option<NodeId<'a>> = None;
-    let mut saw_any = false;
-    for header in headers {
-        let trimmed = trim_ows(header);
-        ensure!(!trimmed.is_empty(), ForwardedError::Empty);
-        for elem in parse_forwarded(trimmed) {
-            let el = elem?;
-            saw_any = true;
-            if let Some(node) = el.for_node
-                && !is_trusted(node.id)
-            {
-                last_untrusted = Some(node.id);
-            }
-        }
-    }
-    ensure!(saw_any, ForwardedError::Empty);
-    Ok(last_untrusted)
+    resolve_rightmost_untrusted(headers, parse_forwarded, |el| el.for_node.map(|n| n.id), |id| is_trusted(*id))
 }
 
 /// Validates all elements across multiple RFC 7239 `Forwarded` header values in a single zero-allocation pass
@@ -897,8 +892,7 @@ pub fn parse_x_forwarded_proto(input: &[u8]) -> Result<&[u8], ForwardedError> {
 #[doc = "Transactionally encodes an `X-Forwarded-Proto` scheme into `out`."]
 #[inline]
 pub fn encode_x_forwarded_proto<S: ByteSink + ?Sized>(proto: &[u8], out: &mut S) -> Result<usize, ForwardedError> {
-    let p = parse_x_forwarded_proto(proto)?;
-    write_atomic(out, |s| Ok(s.try_extend_from_slice(p)?))
+    crate::sink::write_atomic_slice(out, parse_x_forwarded_proto(proto)?)
 }
 #[doc = "Parses and validates an `X-Forwarded-Host` RFC 3986 authority (rejecting empty ports), returning an [`Authority`] whose span offsets are anchored to `input`."]
 #[inline]
@@ -916,7 +910,7 @@ pub fn encode_x_forwarded_host<S: ByteSink + ?Sized>(host: &[u8], out: &mut S) -
     let s = trim_ows(host);
     ensure!(!s.is_empty(), ForwardedError::Empty);
     ensure!(is_valid_host(s), ForwardedError::InvalidHost);
-    write_atomic(out, |o| Ok(o.try_extend_from_slice(s)?))
+    crate::sink::write_atomic_slice(out, s)
 }
 #[inline(always)]
 fn scan_clean_comment(s: &[u8], i: usize) -> usize {

@@ -28,7 +28,7 @@ with `marbhttp-header-secure`.
   **`H2Role::Client`** (`H2Connection::new_client` / `with_role`):
   - Full client/server outbound framing (`write_client_preface`, `send_request`,
     `send_push_promise`, `send_push_promise_with_modes`, `send_informational_response`,
-    `send_response`, `send_data`, `send_data_partial`, `send_trailers`,
+    `send_response`, `send_too_early`, `send_data`, `send_data_partial`, `send_trailers`,
     `send_trailers_map` / `encode_trailers_map`, `send_local_settings`,
     `send_settings_ack`, `send_window_update`, `send_ping`, `send_rst_stream`,
     `send_goaway`, `send_priority_update`, `send_push_priority_update`, `send_altsvc`, `send_origin`) generic
@@ -77,6 +77,10 @@ with `marbhttp-header-secure`.
   - **`1xx` informational responses** (`send_informational_response` on server,
     `H2Event::InformationalResponse` on client) without prematurely closing
     streams or consuming final response state.
+  - **RFC 8470 Early-Data (0-RTT)**: re-exports `EarlyData`, `EarlyDataDecision`,
+    `EarlyDataError`, `EarlyDataPolicy`, `EARLY_DATA_HEADER_NAME`, and `TOO_EARLY_STATUS`
+    from `marbhttp-header-secure`, paired with `evaluate_h2_early_data` and
+    `H2Connection::send_too_early` (`425 Too Early`).
   - **Extended CONNECT (RFC 8441)**: opt-in via
     `H2Config::new().with_enable_connect_protocol(true)` advertising
     `SETTINGS_ENABLE_CONNECT_PROTOCOL` (`0x08`) and enforcing `:protocol`
@@ -87,7 +91,7 @@ with `marbhttp-header-secure`.
     per-frame `SETTINGS` / `HTTP2-Settings` parameter limits (`max_settings_entries`),
     and leak-free rejected-stream handling.
 - **`webtransport`**: `draft-ietf-webtrans-http2` WebTransport over HTTP/2 session,
-  stream, capsule, and flow-control state machine.
+  stream (with closed/reset sub-stream reclamation), capsule, and flow-control state machine.
 - **`h2c`**: Cleartext `h2c` prior-knowledge detection (`detect_cleartext_protocol`),
   `ByteSink`-generic `encode_base64url_no_pad_into` / `decode_base64url_no_pad` /
   `decode_base64url_no_pad_into` / `encode_http2_settings` /

@@ -17,11 +17,14 @@
 //! assert_eq!(ts.get(b"rojo"), Some(b"00f067aa0ba902b7".as_slice()));
 //! ```
 
-use crate::{_swar::HEX_LOWER, doc_err_enum, ensure, lower_hex_byte, read_le_u64, sink::write_atomic, swar_out8, trim_ows, ByteSink, CombinableTypedHeader};
-
+use crate::{
+    _swar::HEX_LOWER,
+    doc_err_enum, ensure, lower_hex_byte, read_le_u64,
+    sink::{write_atomic, write_atomic_slice, write_separated},
+    swar_out8, trim_ows, ByteSink, CombinableTypedHeader,
+};
 /// Maximum number of list members permitted in a W3C `tracestate` header (32).
 pub const MAX_TRACESTATE_MEMBERS: usize = 32;
-
 doc_err_enum! {
     /// Error returned when parsing or encoding W3C Trace Context (`traceparent` / `tracestate`) headers.
     #[non_exhaustive]
@@ -41,27 +44,22 @@ doc_err_enum! {
         Overflow => "Destination [`ByteSink`] overflowed.", "Trace Context sink overflow";
     }
 }
-
 crate::impl_from_sink_overflow!(TraceContextError => Overflow);
-
 #[inline(always)]
 const fn swar_bad_lhex8(w: u64) -> u64 {
     (w | (swar_out8(w, b'0', b'9') & swar_out8(w, b'a', b'f'))) & 0x8080_8080_8080_8080
 }
-
 #[inline(always)]
 const fn decode_lhex8_unchecked(w: u64) -> [u8; 4] {
     let n = (w & 0x0f0f_0f0f_0f0f_0f0f) + (((w & 0x4040_4040_4040_4040) >> 6) * 9);
     let b = n.to_le_bytes();
     [(b[0] << 4) | b[1], (b[2] << 4) | b[3], (b[4] << 4) | b[5], (b[6] << 4) | b[7]]
 }
-
 #[inline(always)]
 const fn write_hex_byte(dst: &mut [u8; 55], off: usize, v: u8) {
     dst[off] = HEX_LOWER[(v >> 4) as usize];
     dst[off + 1] = HEX_LOWER[(v & 0x0f) as usize];
 }
-
 /// Parsed W3C Trace Context `traceparent` header (`version-trace_id-parent_id-trace_flags`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Traceparent {
@@ -74,7 +72,6 @@ pub struct Traceparent {
     /// 8-bit trace flags (bit 0 = sampled).
     pub trace_flags: u8,
 }
-
 impl Traceparent {
     /// Parses and validates a W3C `traceparent` header value in a single pass using SWAR lowercase-hex checks.
     pub fn parse(input: &[u8]) -> Result<Self, TraceContextError> {
@@ -82,7 +79,6 @@ impl Traceparent {
         ensure!(!s.is_empty(), TraceContextError::Empty);
         ensure!(s.len() >= 55, TraceContextError::InvalidLength);
         ensure!(s[2] == b'-' && s[35] == b'-' && s[52] == b'-', TraceContextError::InvalidDelimiter);
-
         let version = lower_hex_byte(s[0], s[1]).ok_or(TraceContextError::InvalidHex)?;
         ensure!(version != 0xff, TraceContextError::UnsupportedVersion);
         if version == 0x00 {
@@ -91,7 +87,6 @@ impl Traceparent {
             ensure!(s[55] == b'-' && s.len() > 56 && s[s.len() - 1] != b'-', TraceContextError::InvalidLength);
             ensure!(s[56..].iter().all(|&b| b >= 0x20 && b != 0x7f), TraceContextError::InvalidValue);
         }
-
         // Branchless combined SWAR lowercase-hex validation across all 6 words, then unchecked nibble decoding.
         let (w0, w1, w2, w3, w4, w5) = (read_le_u64(s, 3), read_le_u64(s, 11), read_le_u64(s, 19), read_le_u64(s, 27), read_le_u64(s, 36), read_le_u64(s, 44));
         let bad = swar_bad_lhex8(w0) | swar_bad_lhex8(w1) | swar_bad_lhex8(w2) | swar_bad_lhex8(w3) | swar_bad_lhex8(w4) | swar_bad_lhex8(w5);
@@ -99,29 +94,23 @@ impl Traceparent {
         let trace_flags = lower_hex_byte(s[53], s[54]).ok_or(TraceContextError::InvalidHex)?;
         let (t0, t1, t2, t3) = (decode_lhex8_unchecked(w0), decode_lhex8_unchecked(w1), decode_lhex8_unchecked(w2), decode_lhex8_unchecked(w3));
         let (p0, p1) = (decode_lhex8_unchecked(w4), decode_lhex8_unchecked(w5));
-
         let trace_id = [t0[0], t0[1], t0[2], t0[3], t1[0], t1[1], t1[2], t1[3], t2[0], t2[1], t2[2], t2[3], t3[0], t3[1], t3[2], t3[3]];
         ensure!(u128::from_ne_bytes(trace_id) != 0, TraceContextError::ZeroTraceId);
-
         let parent_id = [p0[0], p0[1], p0[2], p0[3], p1[0], p1[1], p1[2], p1[3]];
         ensure!(u64::from_ne_bytes(parent_id) != 0, TraceContextError::ZeroParentId);
-
         Ok(Self { version, trace_id, parent_id, trace_flags })
     }
-
     /// Returns `true` when the W3C `sampled` bit (`0x01`) is set in `trace_flags`.
     #[inline(always)]
     pub const fn is_sampled(&self) -> bool {
         (self.trace_flags & 0x01) != 0
     }
-
     /// Returns a copy of this `traceparent` with an updated `parent_id`.
     #[inline(always)]
     pub const fn with_parent_id(mut self, parent_id: [u8; 8]) -> Self {
         self.parent_id = parent_id;
         self
     }
-
     /// Returns a copy of this `traceparent` with the `sampled` flag bit set or cleared.
     #[inline(always)]
     pub const fn with_sampled(mut self, sampled: bool) -> Self {
@@ -132,7 +121,6 @@ impl Traceparent {
         }
         self
     }
-
     /// Formats this `traceparent` into a caller-supplied 55-byte buffer without allocation.
     #[inline]
     pub const fn format_into<'b>(&self, buf: &'b mut [u8; 55]) -> &'b [u8] {
@@ -153,7 +141,6 @@ impl Traceparent {
         write_hex_byte(buf, 53, self.trace_flags);
         buf.as_slice()
     }
-
     /// Validates invariants and transactionally encodes this `traceparent` into `out`.
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, TraceContextError> {
@@ -161,15 +148,12 @@ impl Traceparent {
         ensure!(self.trace_id != [0u8; 16], TraceContextError::ZeroTraceId);
         ensure!(self.parent_id != [0u8; 8], TraceContextError::ZeroParentId);
         let mut buf = [0u8; 55];
-        let formatted = self.format_into(&mut buf);
-        write_atomic(out, |s| Ok(s.try_extend_from_slice(formatted)?))
+        write_atomic_slice(out, self.format_into(&mut buf))
     }
 }
-
 crate::typed::impl_typed_headers! {
     Traceparent => (crate::TypedHeaderName::Custom(b"traceparent"), TraceContextError, TraceContextError, Traceparent::parse, Traceparent::encode);
 }
-
 #[cold]
 #[inline(never)]
 fn classify_key_scan_err(input: &[u8], i: usize) -> TraceContextError {
@@ -183,21 +167,18 @@ fn classify_key_scan_err(input: &[u8], i: usize) -> TraceContextError {
     }
     TraceContextError::InvalidValue
 }
-
 /// Zero-copy, allocation-free W3C Trace Context `tracestate` list (at most 32 vendor members).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Tracestate<'a> {
     entries: [(&'a [u8], &'a [u8]); MAX_TRACESTATE_MEMBERS],
     len: u8,
 }
-
 impl<'a> Tracestate<'a> {
     /// Creates an empty [`Tracestate`].
     #[inline(always)]
     pub const fn empty() -> Self {
         Self { entries: [(b"", b""); MAX_TRACESTATE_MEMBERS], len: 0 }
     }
-
     /// Parses and validates a W3C `tracestate` header value in a single pass.
     #[inline]
     pub fn parse(input: &'a [u8]) -> Result<Self, TraceContextError> {
@@ -205,7 +186,6 @@ impl<'a> Tracestate<'a> {
         state.append_header(input)?;
         Ok(state)
     }
-
     /// Parses and appends members from an additional `tracestate` header value in header order, enforcing the 32-member cap and rejecting duplicates.
     pub fn append_header(&mut self, input: &'a [u8]) -> Result<(), TraceContextError> {
         let saved_len = self.len;
@@ -216,7 +196,6 @@ impl<'a> Tracestate<'a> {
         }
         res
     }
-
     fn append_header_inner(&mut self, input: &'a [u8]) -> Result<(), TraceContextError> {
         const SEEN_EMPTY: u8 = 0xFF;
         #[inline(always)]
@@ -225,20 +204,13 @@ impl<'a> Tracestate<'a> {
         }
         #[inline]
         fn build_seen_tab(entries: &[(&[u8], &[u8])], extra_key: Option<&[u8]>) -> (u64, [u8; 64]) {
-            let seed = crate::_swar::next_intmap_seed();
-            let mut tab = [SEEN_EMPTY; 64];
-            let mut insert = |k: &[u8], idx: usize| {
+            let (seed, mut tab) = (crate::_swar::next_intmap_seed(), [SEEN_EMPTY; 64]);
+            for (idx, k) in entries.iter().map(|&(k, _)| k).chain(extra_key).enumerate() {
                 let mut slot = hash_key(k, seed);
                 while tab[slot] != SEEN_EMPTY {
                     slot = (slot + 1) & 63;
                 }
                 tab[slot] = idx as u8;
-            };
-            for (idx, &(k, _)) in entries.iter().enumerate() {
-                insert(k, idx);
-            }
-            if let Some(k) = extra_key {
-                insert(k, entries.len());
             }
             (seed, tab)
         }
@@ -261,31 +233,24 @@ impl<'a> Tracestate<'a> {
                 let b = input[i];
                 if (crate::CHAR_FLAGS[b as usize] & crate::CF_TRACESTATE_KEY_TAIL) != 0 {
                     i += 1;
-                    continue;
-                }
-                if b == b'=' {
+                } else if b == b'=' {
                     break;
+                } else if b == b'@' && at_pos == usize::MAX {
+                    (at_pos, i) = (i, i + 1);
+                } else {
+                    return Err(classify_key_scan_err(input, i));
                 }
-                if b == b'@' && at_pos == usize::MAX {
-                    at_pos = i;
-                    i += 1;
-                    continue;
-                }
-                return Err(classify_key_scan_err(input, i));
             }
             ensure!(i < len, TraceContextError::InvalidValue);
             let key = &input[key_start..i];
             if at_pos != usize::MAX {
                 let (t_len, s_start) = (at_pos - key_start, at_pos + 1);
-                let s_len = i - s_start;
-                ensure!((1..=241).contains(&t_len) && (1..=14).contains(&s_len), TraceContextError::InvalidKey);
-                let t0 = input[key_start];
-                ensure!(t0.is_ascii_lowercase() || t0.is_ascii_digit(), TraceContextError::InvalidKey);
-                ensure!(input[s_start].is_ascii_lowercase(), TraceContextError::InvalidKey);
+                ensure!(
+                    (1..=241).contains(&t_len) && (1..=14).contains(&(i - s_start)) && (input[key_start].is_ascii_lowercase() || input[key_start].is_ascii_digit()) && input[s_start].is_ascii_lowercase(),
+                    TraceContextError::InvalidKey
+                );
             } else {
-                let k_len = i - key_start;
-                ensure!((1..=256).contains(&k_len), TraceContextError::InvalidKey);
-                ensure!(input[key_start].is_ascii_lowercase(), TraceContextError::InvalidKey);
+                ensure!((1..=256).contains(&(i - key_start)) && input[key_start].is_ascii_lowercase(), TraceContextError::InvalidKey);
             }
             i += 1;
             let val_start = i;
@@ -298,28 +263,22 @@ impl<'a> Tracestate<'a> {
                 }
                 i += 8;
             }
-            while i < len {
-                let b = input[i];
-                if b.wrapping_sub(0x20) > 0x5e || b == b',' || b == b'=' {
-                    break;
-                }
+            while i < len && input[i].wrapping_sub(0x20) <= 0x5e && input[i] != b',' && input[i] != b'=' {
                 i += 1;
             }
             let mut val_end = i;
-            if i < len && input[i] == b'\t' {
-                while i < len && matches!(input[i], b' ' | b'\t') {
-                    i += 1;
+            if i < len {
+                if input[i] == b'\t' {
+                    while i < len && matches!(input[i], b' ' | b'\t') {
+                        i += 1;
+                    }
                 }
                 ensure!(i == len || input[i] == b',', TraceContextError::InvalidValue);
-            } else if i < len {
-                ensure!(input[i] == b',', TraceContextError::InvalidValue);
             }
             while val_end > val_start && input[val_end - 1] == b' ' {
                 val_end -= 1;
             }
-            let val_len = val_end - val_start;
-            ensure!((1..=256).contains(&val_len), TraceContextError::InvalidValue);
-            let val = &input[val_start..val_end];
+            ensure!((1..=256).contains(&(val_end - val_start)), TraceContextError::InvalidValue);
             let n = self.len as usize;
             if let Some(seen) = seen_tab.as_mut() {
                 let mut slot = hash_key(key, seed);
@@ -330,55 +289,44 @@ impl<'a> Tracestate<'a> {
                 ensure!(n < MAX_TRACESTATE_MEMBERS, TraceContextError::TooManyMembers);
                 seen[slot] = n as u8;
             } else {
-                for &(existing_k, _) in &self.entries[..n] {
-                    ensure!(existing_k != key, TraceContextError::DuplicateKey);
-                }
+                ensure!(self.entries[..n].iter().all(|&(existing_k, _)| existing_k != key), TraceContextError::DuplicateKey);
                 ensure!(n < MAX_TRACESTATE_MEMBERS, TraceContextError::TooManyMembers);
                 if n + 1 >= 4 {
                     let (s, t) = build_seen_tab(&self.entries[..n], Some(key));
-                    seed = s;
-                    seen_tab = Some(t);
+                    (seed, seen_tab) = (s, Some(t));
                 }
             }
-            self.entries[n] = (key, val);
+            self.entries[n] = (key, &input[val_start..val_end]);
             self.len = (n + 1) as u8;
-            if i < len {
-                i += 1;
-            }
+            i += usize::from(i < len);
         }
         Ok(())
     }
-
     /// Returns the number of vendor list members.
     #[inline(always)]
     pub const fn len(&self) -> usize {
         self.len as usize
     }
-
     /// Returns `true` when this `tracestate` has no list members.
     #[inline(always)]
     pub const fn is_empty(&self) -> bool {
         self.len == 0
     }
-
     /// Returns the validated `(key, value)` members as a slice.
     #[inline(always)]
     pub fn as_slice(&self) -> &[(&'a [u8], &'a [u8])] {
         &self.entries[..self.len as usize]
     }
-
     /// Returns an iterator over `(key, value)` members in list order.
     #[inline(always)]
     pub fn iter(&self) -> core::slice::Iter<'_, (&'a [u8], &'a [u8])> {
         self.as_slice().iter()
     }
-
     /// Looks up the value for vendor `key`.
     #[inline]
     pub fn get(&self, key: &[u8]) -> Option<&'a [u8]> {
         self.as_slice().iter().find(|&&(k, _)| k == key).map(|&(_, v)| v)
     }
-
     #[cold]
     #[inline(never)]
     fn encode_dyn(&self, total: usize, out: &mut dyn ByteSink) -> Result<usize, TraceContextError> {
@@ -386,18 +334,13 @@ impl<'a> Tracestate<'a> {
             out.reserve(total);
         }
         write_atomic(out, |s| {
-            for (idx, &(k, v)) in self.as_slice().iter().enumerate() {
-                if idx > 0 {
-                    s.try_push(b',')?;
-                }
-                s.try_extend_from_slice(k)?;
-                s.try_push(b'=')?;
-                s.try_extend_from_slice(v)?;
-            }
-            Ok(())
+            write_separated(s, self.as_slice().iter().copied(), b",", |(k, v), dst| {
+                dst.try_extend_from_slice(k)?;
+                dst.try_push(b'=')?;
+                Ok::<(), TraceContextError>(dst.try_extend_from_slice(v)?)
+            })
         })
     }
-
     /// Transactionally encodes this `tracestate` list into `out`.
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, TraceContextError> {
@@ -430,11 +373,9 @@ impl<'a> Tracestate<'a> {
         self.encode_dyn(total, &mut crate::sink::DynSinkRef(out))
     }
 }
-
 crate::typed::impl_typed_headers! {
     Tracestate<'a> => (crate::TypedHeaderName::Custom(b"tracestate"), TraceContextError, TraceContextError, Tracestate::parse, Tracestate::encode);
 }
-
 impl<'a> CombinableTypedHeader<'a> for Tracestate<'a> {
     #[inline]
     fn combine_value(&mut self, value: &'a [u8]) -> Result<(), Self::DecodeError> {

@@ -1,9 +1,7 @@
 //! Integration tests for static LUTs, compact stack containers, single-pass RFC codecs,
 //! resumable framing, unified HTTP/1.1 encoding, strict RequestHead, and OutboundHeaderValidator.
 
-use crate::enc;
-
-use enc::enc_with;
+use crate::common::enc_with;
 use marbhttp_header_secure::auth::{parse_authorization, parse_challenges, AuthPayload, AuthScheme, Credentials};
 use marbhttp_header_secure::binary_http::{write_http1_request, BinaryHttpError, OutboundHeaderValidator, OutboundMode, RequestMethod};
 use marbhttp_header_secure::sfv::Item;

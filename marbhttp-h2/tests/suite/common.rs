@@ -1,6 +1,11 @@
 #[path = "../../../marbhttp-header-secure/tests/common/no_claim.rs"]
 mod no_claim;
 pub use no_claim::NoClaimSink;
+#[cfg(feature = "std")]
+#[path = "../../../marbhttp-body/tests/common/short_writer.rs"]
+mod short_writer;
+#[cfg(feature = "std")]
+pub use short_writer::ShortWriter;
 
 use marbhttp_h2::*;
 

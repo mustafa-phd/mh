@@ -1,9 +1,8 @@
 //! HeaderMap and RFC 9651 Structured Field Values integration tests.
 
-use crate::common::mk_pairs as pack_hdrs;
-use crate::enc;
-
-use enc::enc_with;
+#[cfg(feature = "alloc")]
+use crate::common::mk_map;
+use crate::common::{assert_enc_err, enc_with, mk_pairs as pack_hdrs};
 
 type ReqSpans = (marbhttp_header_secure::Span, Option<marbhttp_header_secure::Span>, Option<marbhttp_header_secure::Span>, Option<marbhttp_header_secure::Span>);
 
@@ -17,21 +16,6 @@ fn pack_req_spans(method: &[u8], auth: Option<&[u8]>, path: Option<&[u8]>, pairs
     let host = pairs.iter().zip(&hs).find(|((k, _), _)| k.eq_ignore_ascii_case(b"host")).map(|(_, h)| h.value);
     let spans = (push(method), auth.map(&mut push), path.map(&mut push), host);
     (raw, spans, hs)
-}
-
-fn assert_enc_err<T: PartialEq + core::fmt::Debug, E: PartialEq + core::fmt::Debug>(cap: usize, expected: E, f: impl FnOnce(&mut marbhttp_header_secure::SliceSink<'_>) -> Result<T, E>) {
-    let mut buf = vec![0u8; cap];
-    let mut sink = marbhttp_header_secure::SliceSink::new(&mut buf);
-    assert_eq!((f(&mut sink), sink.as_slice().is_empty()), (Err(expected), true));
-}
-
-#[cfg(feature = "alloc")]
-fn mk_map(entries: &[(&[u8], &[u8])]) -> marbhttp_header_secure::HeaderMap {
-    let mut m = marbhttp_header_secure::HeaderMap::new();
-    for &(k, v) in entries {
-        m.append(k, v).unwrap();
-    }
-    m
 }
 
 #[cfg(feature = "alloc")]

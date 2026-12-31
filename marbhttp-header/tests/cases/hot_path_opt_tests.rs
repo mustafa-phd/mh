@@ -55,9 +55,9 @@ fn accept_language_8_range_and_offered_ows() {
 fn accept_encoding_and_media_type_staged_encoders() {
     let ae = parse_accept_encoding(b"gzip;q=1, br;q=0.9, zstd;q=0.75, deflate;q=0.125, identity;q=0, *;q=0.5").unwrap();
     let mut out = [0u8; 128];
-    let n = ae.encode(&mut SliceSink::new(&mut out)).unwrap();
-    assert_eq!((&out[..n], ae.encode(&mut SliceSink::new(&mut [0u8; 8]))), (b"gzip, br;q=0.9, zstd;q=0.75, deflate;q=0.125, identity;q=0, *;q=0.5".as_slice(), Err(SinkOverflow)));
-    assert_eq!(AcceptEncoding::default().encode(&mut SliceSink::new(&mut out)).unwrap(), 0);
+    assert_eq!(crate::common::enc_ok::<128, _>(|s| ae.encode(s)), b"gzip, br;q=0.9, zstd;q=0.75, deflate;q=0.125, identity;q=0, *;q=0.5");
+    assert_eq!(crate::common::with_sink::<8, _>(|s| ae.encode(s)).0, Err(SinkOverflow));
+    assert!(crate::common::enc_ok::<128, _>(|s| AcceptEncoding::default().encode(s)).is_empty());
 
     let mt_semi = parse_media_type(b"text/plain; ; ; ").unwrap();
     let mn = mt_semi.format_into(&mut out).unwrap();

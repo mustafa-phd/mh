@@ -1,6 +1,6 @@
 # `marbhttp-h2` — Technical Reference
 
-`marbhttp-h2` is a pure-safe (`#![forbid(unsafe_code)]`), `no_std + alloc` HTTP/2 (RFC 9113), HPACK (RFC 7541), `h2c` upgrade, Extended CONNECT (RFC 8441), Extensible Priorities (RFC 9218), Capsule Protocol (RFC 9297), and WebTransport over HTTP/2 (`draft-ietf-webtrans-http2`) sans-IO codec and connection state machine with zero external runtime dependencies beyond `marbhttp-header-secure`.
+`marbhttp-h2` is a pure-safe (`#![forbid(unsafe_code)]`), `no_std + alloc` HTTP/2 (RFC 9113), HPACK (RFC 7541), `h2c` upgrade, Extended CONNECT (RFC 8441), RFC 8470 Early-Data, Extensible Priorities (RFC 9218), Capsule Protocol (RFC 9297), and WebTransport over HTTP/2 (`draft-ietf-webtrans-http2`) sans-IO codec and connection state machine with zero external runtime dependencies beyond `marbhttp-header-secure`.
 
 - **Crate root**: `marbhttp-h2/src/lib.rs`
 - **Safety & Attributes**: `#![cfg_attr(not(feature = "std"), no_std)]`, `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`
@@ -11,30 +11,30 @@
 
 ## Part 1: Structure, Module Hierarchy & Cross-Crate Communication
 
-### Directory & File Tree (15 source files, 16,099 LOC)
+### Directory & File Tree (15 source files, 13,264 LOC)
 
 ```text
 marbhttp-h2/
 ├── Cargo.toml
 ├── examples/h2_roundtrip.rs
 ├── src/
-│   ├── lib.rs            (269 lines) # ErrorCode, ErrorScope, StreamErrorContext, huffman, validate, module tree
-│   ├── frame.rs          (977 lines) # RFC 9113 9-byte frame codec, FrameSegments (IoSlice), batch encode/decode, capsules
+│   ├── lib.rs            (293 lines) # ErrorCode, ErrorScope, StreamErrorContext, huffman, validate, RFC 8470 early_data
+│   ├── frame.rs        (1,011 lines) # RFC 9113 9-byte frame codec, FrameSegments (IoSlice), batch encode/decode, capsules
 │   ├── hpack/
-│   │   ├── mod.rs        (443 lines) # 61-entry RFC 7541 STATIC_TABLE, STATIC_NAME_HASH, prefixed int re-exports
-│   │   ├── table.rs      (527 lines) # DynamicTable, HeaderBlockScratch, zero-alloc Cookie crumbling/recombination
-│   │   ├── decode.rs   (2,085 lines) # HpackDecoder, HpackStreamState, incremental CONTINUATION + block cache
-│   │   └── encode.rs   (3,050 lines) # HpackEncoder, mru4 HPACK splice, outbound wire cache, deferred tx log
+│   │   ├── mod.rs        (383 lines) # 61-entry RFC 7541 STATIC_TABLE, STATIC_NAME_HASH, prefixed int re-exports
+│   │   ├── table.rs      (452 lines) # DynamicTable, HeaderBlockScratch, zero-alloc Cookie crumbling/recombination
+│   │   ├── decode.rs   (1,114 lines) # HpackDecoder, HpackStreamState, incremental CONTINUATION (compacted PR #845)
+│   │   └── encode.rs   (1,279 lines) # HpackEncoder, transactional tx log, batch encode (compacted PR #845)
 │   ├── conn/
-│   │   ├── mod.rs      (1,769 lines) # H2Connection, H2Config (new/strict/secure), H2Role, StreamState, H2Event, ColdQueues
-│   │   ├── inbound.rs  (1,269 lines) # feed_preface, feed_frame, feed_frame_into, feed_capsule_data, CONTINUATION
-│   │   ├── outbound.rs (1,107 lines) # send_request/response/trailers/data/vectored/ping/goaway/rst/priority/capsule
-│   │   └── settings.rs   (459 lines) # RemoteSettingsState, local settings collection, SETTINGS ACK tracking
-│   ├── sched.rs        (1,317 lines) # PriorityScheduler (RFC 9218), 4-slot inline StreamTable, StreamEntry
+│   │   ├── mod.rs      (1,779 lines) # H2Connection, H2Config (new/strict/secure), H2Role, StreamState, H2Event, ColdQueues
+│   │   ├── inbound.rs  (1,268 lines) # feed_preface, feed_frame, feed_frame_into, feed_capsule_data, CONTINUATION
+│   │   ├── outbound.rs   (951 lines) # send_request/response/trailers/data/vectored/ping/goaway/rst/too_early/capsule
+│   │   └── settings.rs   (449 lines) # RemoteSettingsState, local settings collection, SETTINGS ACK tracking
+│   ├── sched.rs        (1,415 lines) # PriorityScheduler (O(1) RFC 9218), 4-slot inline StreamTable, StreamEntry
 │   ├── lifecycle.rs      (720 lines) # Graceful GOAWAY, BDP ping/window auto-tuning, timers, rapid-reset token bucket
-│   ├── outbound.rs       (200 lines) # OutboundPriority, H2OutboundValidator, HEADERS/CONTINUATION frame writer
+│   ├── outbound.rs       (177 lines) # OutboundPriority, H2OutboundValidator, HEADERS/CONTINUATION frame writer
 │   ├── h2c.rs            (947 lines) # CleartextProtocol detection, HTTP2-Settings base64url, h2c upgrade parser
-│   └── webtransport.rs   (960 lines) # WebTransport over HTTP/2 sessions, WtCapsule, flow control, OriginPolicy (PR #802/#820)
+│   └── webtransport.rs (1,026 lines) # WebTransport over HTTP/2 sessions, WtCapsule, stream reclamation, OriginPolicy
 └── tests/suite/ (14 test modules)
 ```
 
@@ -54,12 +54,13 @@ marbhttp-header-secure
 
 ## Part 2: Module-by-Module Deep Reference
 
-### 1. `src/lib.rs` (269 lines) — Errors, Huffman & Validation Bridge
+### 1. `src/lib.rs` (293 lines) — Errors, Huffman, Validation Bridge & RFC 8470 Early-Data
 - **`pub mod error`**: `ErrorCode` (RFC 9113 §7 `NO_ERROR`..`HTTP_1_1_REQUIRED`), `ErrorScope` (`Connection` vs `Stream`), `StreamErrorContext`.
 - **`pub mod huffman`**: Thin wrapper over `marbhttp_header_secure::huffman` (`huffman_decode<S: ByteSink + ?Sized>`).
 - **`pub mod validate`**: Delegates HTTP/2 semantic validation (`validate_h2_request`, `validate_h2_trailers_allowlist`, `validate_h2_trailers_with_allowlist`) to `marbhttp_header_secure::binary_http`.
+- **RFC 8470 Early-Data (PR `#853`)**: Re-exports `marbhttp_header_secure::early_data::{EarlyData, EarlyDataDecision, EarlyDataError, EarlyDataPolicy, EARLY_DATA_HEADER_NAME, TOO_EARLY_STATUS}` and provides `evaluate_h2_early_data` for fail-closed 0-RTT request evaluation.
 
-### 2. `src/frame.rs` (977 lines) — RFC 9113 Frame Codec, Vectored `IoSlice` & Batching
+### 2. `src/frame.rs` (1,011 lines) — RFC 9113 Frame Codec, Vectored `IoSlice` & Batching
 - **Types**: `FrameType`, `FrameFlags`, `FrameHeader`, `PrioritySpec` / `StreamPriority`, `SettingId`, `Setting`, `Frame<'a>`, `SettingsIter<'a>`, `OriginIter<'a>`.
 - **Constants**: `STREAM_ID_MASK` (`0x7FFF_FFFF`), `STREAM_FRAME_MASK`, `CONN_FRAME_MASK`.
 - **Single-Frame & Capsule Functions**: `verify_preface`, `write_client_preface`, `parse_frame`, `encode_frame`, `encode_settings`, `decode_capsule` (via `define_capsule_reader!`). Enforces stream-0 vs non-zero-stream framing rules and `SETTINGS_MAX_FRAME_SIZE` bounds.
@@ -67,31 +68,31 @@ marbhttp-header-secure
   - `FrameSegments<'a>`: Stack-allocated 9-byte header + borrowed payload segments with `encode_data_segments`, `encode_headers_segments`, `as_io_slices` (`std::io::IoSlice`), and `write_vectored_all` avoiding payload copies into a staging buffer.
   - `encode_frames_batch` & `decode_frames_batch`: High-throughput multi-frame encode/decode loops reducing per-frame overhead.
 
-### 3. `src/hpack/` (4 files, 6,105 lines) — RFC 7541 HPACK Codec
-- **`hpack/mod.rs` (443 lines)**: 61-entry `STATIC_TABLE` (`STATIC_RAW`), compile-time `STATIC_NAME_HASH` table, and `decode_int`/`encode_int`/`encode_int_into` delegating to `marbhttp_header_secure::codec::prefixed_int`.
-- **`hpack/table.rs` (527 lines)**:
+### 3. `src/hpack/` (4 files, 3,228 lines) — RFC 7541 HPACK Codec
+- **`hpack/mod.rs` (383 lines)**: 61-entry `STATIC_TABLE` (`STATIC_RAW`), compile-time `STATIC_NAME_HASH` table, and `decode_int`/`encode_int`/`encode_int_into` delegating to `marbhttp_header_secure::codec::prefixed_int`.
+- **`hpack/table.rs` (452 lines)**:
   - `DynamicTable` (`new`, `set_max_size`, `insert`, `get`) enforcing RFC 7541 §4.1 32-byte per-entry overhead and FIFO eviction.
   - `HeaderBlockScratch`: Reusable arena-backed decode scratch buffer (`populate_header_map`, `to_header_map`, zero-alloc cookie crumbling & recombination per RFC 9113 §8.2.3, `is_never_indexed`, `validation_provenance`).
-- **`hpack/decode.rs` (2,085 lines)**:
+- **`hpack/decode.rs` (1,114 lines)**:
   - `HpackDecoder` (`new`, `with_seed`, `set_protocol_max_table_size`, `decode_into`, `decode_for_conn`, `decode_stream_fragment`, `finish_stream`).
-  - Enforces RFC 7541 §4.2 dynamic table size updates only at the start of a header block, rejects integer overflow, invalid indices, and oversized decoded header lists (`BLOCK_WIRE_MAX`, `BLOCK_DEC_MAX`).
-- **`hpack/encode.rs` (3,050 lines)**:
+  - Enforces RFC 7541 §4.2 dynamic table size updates only at the start of a header block, rejects integer overflow, invalid indices, and oversized decoded header lists (`BLOCK_WIRE_MAX`, `BLOCK_DEC_MAX`). Compacted in PR `#845` to keep total HPACK codec LOC (`decode.rs` + `encode.rs` = `2,393`L) below `ls-hpack`.
+- **`hpack/encode.rs` (1,279 lines)**:
   - `HpackEncoder` (`new`, `with_seed`, `set_use_huffman`, `set_max_table_size`, `encode_into`, `encode_into_sink`, `encode_header_with_mode*`, `encode_never_indexed*`, `encode_header_map*`).
-  - Implements `mru4` HPACK wire-cache splicing and trimmed cache footprint, automatically never-indexes sensitive headers (`SENSITIVE_STATIC_MASK`, e.g., `authorization`, `cookie`, `set-cookie`), and avoids polluting the dynamic table with high-entropy headers (`VOLATILE_STATIC_MASK`). Uses transactional `TxPendingLog` so failed sink writes never corrupt encoder dynamic table state.
+  - Automatically never-indexes sensitive headers (`SENSITIVE_STATIC_MASK`, e.g., `authorization`, `cookie`, `set-cookie`), avoids polluting the dynamic table with high-entropy headers (`VOLATILE_STATIC_MASK`), and uses transactional `TxPendingLog` so failed sink writes never corrupt encoder dynamic table state.
 
-### 4. `src/conn/` (4 files, 4,604 lines) — `H2Connection` State Machine
-- **`conn/mod.rs` (1,769 lines)**:
+### 4. `src/conn/` (4 files, 4,447 lines) — `H2Connection` State Machine
+- **`conn/mod.rs` (1,779 lines)**:
   - `H2Role` (`Server` / `Client`), `H2PaddingPolicy`, `H2Config` (`new`, `strict`, `secure` — fail-closed hardened preset), `StreamState` (`Idle`, `ReservedLocal`, `ReservedRemote`, `Open`, `HalfClosedLocal`, `HalfClosedRemote`, `Closed`), `H2Event<'a>`, `FeedOutcome<'a>`, `FeedError`, `H2ConnectionStats`, `ActiveStreams<'a>`, `RemoteExtensionSettings<'a>`.
   - `H2Connection`: Sans-IO connection state machine (`new`, `with_seed`, `new_client`, `with_role`, `effective_max_send_frame_size`, `ColdQueues`).
-- **`conn/inbound.rs` (1,269 lines)**:
+- **`conn/inbound.rs` (1,268 lines)**:
   - `feed_preface`, `feed_frame`, `feed_frame_with_consumed`, `feed_frame_into`, `feed_capsule_data`, `drain_pending_into`.
   - Enforces strict `CONTINUATION` interleaving ban (no other frame types or stream IDs while a header block is in flight), stream state transitions, `CONTENT-LENGTH` body-byte accounting, and `PRIORITY_UPDATE` length caps (`MAX_PRIORITY_FIELD_VALUE_LEN`).
-- **`conn/outbound.rs` (1,107 lines)**:
-  - `write_client_preface`, `send_request`, `send_request_head`, `send_extended_connect_head`, `send_push_promise`, `send_informational_response`, `send_response`, `send_response_head`, `send_trailers`, `send_trailers_map`, `send_data`, `send_data_partial`, `send_data_vectored`, `send_data_vectored_partial`, `send_ping`, `send_window_update`, `send_rst_stream`, `send_goaway`, `send_priority_update`, `send_push_priority_update`, `send_altsvc`, `send_origin`, `send_extension_frame`, `send_capsule`.
-- **`conn/settings.rs` (459 lines)**:
+- **`conn/outbound.rs` (951 lines)**:
+  - `write_client_preface`, `send_request`, `send_request_head`, `send_extended_connect_head`, `send_push_promise`, `send_informational_response`, `send_response`, `send_response_head`, `send_too_early` (`conn/outbound.rs:131`, RFC 8470 `425 Too Early`, PR `#853`), `send_trailers`, `send_trailers_map`, `send_data`, `send_data_partial`, `send_data_vectored`, `send_data_vectored_partial`, `send_ping`, `send_window_update`, `send_rst_stream`, `send_goaway`, `send_priority_update`, `send_push_priority_update`, `send_altsvc`, `send_origin`, `send_extension_frame`, `send_capsule`.
+- **`conn/settings.rs` (449 lines)**:
   - `RemoteSettingsState`, `send_settings`, `send_settings_ack`, `send_local_settings`, `send_local_settings_with_extensions`. Enforces `MAX_PENDING_LOCAL_SETTINGS` and `MAX_SETTINGS_ENTRIES_LIMIT` to bound unacked SETTINGS flood memory.
 
-### 5. `src/sched.rs` (1,317 lines) — `StreamTable` & RFC 9218 `PriorityScheduler`
+### 5. `src/sched.rs` (1,415 lines) — `StreamTable` & RFC 9218 `PriorityScheduler`
 - **`StreamTable`**: Hybrid 4-slot inline (`INLINE_SLOTS = 4`, `FULL_INLINE_MASK`) + overflow keyed hash table storing compact `StreamEntry` records (flags `FLAG_HEADERS_RECV`, `FLAG_LOCAL_HDRS_SENT`, `FLAG_WRITABLE_LINKED`, `FLAG_DATA_READY`, `FLAG_EXT_CONNECT`, `FLAG_PUSHED`, send/recv windows, `BodyTracker`) without heap allocation for low-concurrency connections.
 - **`PriorityScheduler`**: O(1) RFC 9218 urgency (`0..=7`) + incremental round-robin scheduler (`push`, `remove`, `reprioritize`, `on_stream_blocked`, `on_window_update`, `next_stream`).
 
@@ -103,7 +104,7 @@ marbhttp-header-secure
 - **Graceful Shutdown & Timers**: `begin_graceful_shutdown` (2-phase GOAWAY with `2^31-1` then last-processed stream ID), `finish_graceful_shutdown`, `next_timeout_us`, `record_activity`, `poll_timers`.
 - **Flow Control & BDP Auto-Tuning**: `BdpState` (`send_bdp_ping`, `on_bdp_ping_ack`), `set_stream_recv_window_target`, `set_conn_recv_window_target`, `replenish_recv_window`, `release_capacity`, `flush_window_updates`.
 
-### 7. `src/outbound.rs` (200 lines) — Outbound Header Validation & Fragmentation
+### 7. `src/outbound.rs` (177 lines) — Outbound Header Validation & Fragmentation
 - `OutboundPriority`, `H2OutboundValidator` (wraps `marbhttp_header_secure::binary_http::OutboundHeaderValidator`), `write_header_frames`, `write_push_promise_frames` (auto-splits oversized header blocks into `HEADERS` + `CONTINUATION` frames respecting peer `MAX_FRAME_SIZE`).
 
 ### 8. `src/h2c.rs` (947 lines) — Cleartext HTTP/2 Upgrade (`h2c`)
@@ -111,13 +112,13 @@ marbhttp-header-secure
 - `HTTP2-Settings` base64url no-pad codec (`encode_http2_settings`, `encode_config_http2_settings`, `decode_http2_settings`, `decode_http2_settings_into`).
 - `H2C_UPGRADE_RESPONSE`, `precheck_h2c_upgrade`, `parse_h2c_upgrade_into_scratch`, `validate_h2c_upgrade_response`.
 
-### 9. `src/webtransport.rs` (960 lines) — WebTransport over HTTP/2 (`draft-ietf-webtrans-http2`, PR `#802`, compacted PR `#820`)
+### 9. `src/webtransport.rs` (1,026 lines) — WebTransport over HTTP/2 (`draft-ietf-webtrans-http2`, PR `#802`/`#838`)
 - **Capsule Codec**: `WtCapsule` (stream data, `WT_RESET_STREAM`, `WT_STOP_SENDING`, `WT_MAX_DATA`, `WT_MAX_STREAM_DATA`, `WT_MAX_STREAMS`, `WT_DATA_BLOCKED`, `WT_STREAM_DATA_BLOCKED`, `WT_STREAMS_BLOCKED`, `DATAGRAM`, `DRAIN_WEBTRANSPORT_SESSION`, `CLOSE_WEBTRANSPORT_SESSION`), `encode_wt_capsule`, `decode_wt_capsule`.
-- **Session & Origin Policy**: `WebTransportConfig`, `OriginPolicy`, `parse_webtransport_request`, `WebTransportSession` (`send_stream_capsule`, `send_drain_session`, `send_close_session`) managing bidirectional/unidirectional sub-streams, per-stream and session-level credit flow control, and graceful session drain/close over HTTP/2 Extended CONNECT streams.
+- **Session & Origin Policy**: `WebTransportConfig`, `OriginPolicy`, `parse_webtransport_request`, `WebTransportSession` (`send_stream_capsule`, `send_drain_session`, `send_close_session`) managing bidirectional/unidirectional sub-streams, sub-stream state reclamation on close/reset (PR `#838`), per-stream and session-level credit flow control, and graceful session drain/close over HTTP/2 Extended CONNECT streams.
 
 ---
 
 ## Bloat & Duplication Audit
-- **Shared primitives**: Huffman coding, prefixed integers, capsules, RFC 9218 priority parsing, ORIGIN encoding, and HTTP semantic validation all delegate directly to `marbhttp-header-secure`.
-- **Compaction**: PR `#820` deduplicated `webtransport.rs` (1,049L -> 960L) and PR `#813` optimized hot-path frame/HPACK paths without adding unsafe code.
+- **Shared primitives**: Huffman coding, prefixed integers, capsules, RFC 9218 priority parsing, ORIGIN encoding, RFC 8470 Early-Data policy, and HTTP semantic validation all delegate directly to `marbhttp-header-secure`.
+- **Waves 105–106 compaction (`#835`, `#838`, `#845`, `#853`)**: Reduced total `marbhttp-h2` LOC from `16,099` to `13,264` (`-2,835` LOC) by simplifying HPACK (`decode.rs` + `encode.rs` compacted to `2,393`L, below `ls-hpack`), deduplicating outbound frame helpers, and tightening `PriorityScheduler` O(1) operations while adding WebTransport stream reclamation and RFC 8470 Early-Data (`evaluate_h2_early_data`, `send_too_early`).
 - **Test organization**: Integration tests are structured under `tests/suite/` (14 modules) with zero external runtime dependencies.

@@ -11,7 +11,6 @@
 //! ```
 
 use crate::{doc_err_enum, ensure, sfv, sink::write_atomic, trim_ows, ByteSink, SinkOverflow, TypedHeader, TypedHeaderName};
-
 doc_err_enum! { /// Error returned when parsing or encoding a browser security or Fetch Metadata header.
 #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum BrowserSecError {
     Empty => "Header value was empty or whitespace-only.", "empty browser security header value";
@@ -49,45 +48,30 @@ macro_rules! def_browser_sec_header {
             }
         };
         (@parse $s:ident, true, $($var:ident => $wire:literal),+) => {{ $(if $s.eq_ignore_ascii_case($wire) { return Ok(Self::$var); })+ Err(BrowserSecError::InvalidValue) }};
-        (@parse $s:ident, referrer, $($var:ident => $wire:literal),+) => { def_browser_sec_header!(@parse_referrer $s) };
-        (@parse_referrer $s:ident) => {{
-            let candidate = match $s.len() {
-                6 => Some((Self::Origin, b"origin".as_slice())),
-                10 => Some((Self::UnsafeUrl, b"unsafe-url".as_slice())),
-                11 => match $s[0] | 0x20 {
-                    b'n' => Some((Self::NoReferrer, b"no-referrer".as_slice())),
-                    b's' => Some((Self::SameOrigin, b"same-origin".as_slice())),
-                    _ => None,
-                },
-                13 => Some((Self::StrictOrigin, b"strict-origin".as_slice())),
-                24 => Some((Self::OriginWhenCrossOrigin, b"origin-when-cross-origin".as_slice())),
-                26 => Some((Self::NoReferrerWhenDowngrade, b"no-referrer-when-downgrade".as_slice())),
-                31 => Some((Self::StrictOriginWhenCrossOrigin, b"strict-origin-when-cross-origin".as_slice())),
+        (@parse $s:ident, referrer, $($var:ident => $wire:literal),+) => {{
+            let c = match ($s.len(), $s[0] | 0x20) {
+                (6, _) => Some(Self::Origin),
+                (10, _) => Some(Self::UnsafeUrl),
+                (11, b'n') => Some(Self::NoReferrer),
+                (11, b's') => Some(Self::SameOrigin),
+                (13, _) => Some(Self::StrictOrigin),
+                (24, _) => Some(Self::OriginWhenCrossOrigin),
+                (26, _) => Some(Self::NoReferrerWhenDowngrade),
+                (31, _) => Some(Self::StrictOriginWhenCrossOrigin),
                 _ => None,
             };
-            match candidate {
-                Some((variant, wire)) if $s.eq_ignore_ascii_case(wire) => Ok(variant),
-                _ => Err(BrowserSecError::InvalidValue),
-            }
+            c.filter(|v| $s.eq_ignore_ascii_case(v.as_bytes())).ok_or(BrowserSecError::InvalidValue)
         }};
-        (@parse $s:ident, cross_domain, $($var:ident => $wire:literal),+) => { def_browser_sec_header!(@parse_cross_domain $s) };
-        (@parse_cross_domain $s:ident) => {{
-            let candidate = match $s.len() {
-                3 => Some((Self::All, b"all".as_slice())),
-                4 => Some((Self::None, b"none".as_slice())),
-                11 => Some((Self::MasterOnly, b"master-only".as_slice())),
-                15 => match $s[3] | 0x20 {
-                    b'c' => Some((Self::ByContentType, b"by-content-type".as_slice())),
-                    b'f' => Some((Self::ByFtpFilename, b"by-ftp-filename".as_slice())),
-                    _ => None,
-                },
-                18 => Some((Self::NoneThisResponse, b"none-this-response".as_slice())),
+        (@parse $s:ident, cross_domain, $($var:ident => $wire:literal),+) => {{
+            let c = match $s.len() {
+                3 => Some(Self::All),
+                4 => Some(Self::None),
+                11 => Some(Self::MasterOnly),
+                15 => match $s[3] | 0x20 { b'c' => Some(Self::ByContentType), b'f' => Some(Self::ByFtpFilename), _ => None },
+                18 => Some(Self::NoneThisResponse),
                 _ => None,
             };
-            match candidate {
-                Some((variant, wire)) if $s.eq_ignore_ascii_case(wire) => Ok(variant),
-                _ => Err(BrowserSecError::InvalidValue),
-            }
+            c.filter(|v| $s.eq_ignore_ascii_case(v.as_bytes())).ok_or(BrowserSecError::InvalidValue)
         }};
         ($(#[$m:meta])* pub enum $ty:ident ($hdr_name:literal, $ci:tt) { $($var:ident => ($wire:literal, $doc:literal)),+ $(,)? }) => {
             $(#[$m])* #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum $ty { $(#[doc = $doc] $var,)+ }
@@ -104,7 +88,6 @@ macro_rules! def_browser_sec_header {
                 #[inline] fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> { Self::parse(value) }
                 #[inline] fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> { Self::encode(*self, out) }
             } }; }
-
 def_browser_sec_header! { /// W3C Fetch Metadata `Sec-Fetch-Site` request header value.
 pub enum SecFetchSite (b"sec-fetch-site", false) { CrossSite => (b"cross-site", "`cross-site`"), SameOrigin => (b"same-origin", "`same-origin`"), SameSite => (b"same-site", "`same-site`"), None => (b"none", "`none` (user-initiated navigation)") } }
 def_browser_sec_header! { /// W3C Fetch Metadata `Sec-Fetch-Mode` request header value.
@@ -151,14 +134,12 @@ pub enum XPermittedCrossDomainPolicies (b"x-permitted-cross-domain-policies", cr
     All => (b"all", "`all`"),
     NoneThisResponse => (b"none-this-response", "`none-this-response`"),
 } }
-
 /// W3C `Clear-Site-Data` response header directive bitmask.
 ///
 /// Represents one or more quoted directives (`"cache"`, `"cookies"`, `"storage"`,
 /// `"executionContexts"`, `"clientHints"`, or wildcard `"*"`) in a `Copy` 1-byte mask.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ClearSiteData(u8);
-
 impl ClearSiteData {
     /// Empty directive set (invalid on the wire).
     pub const EMPTY: Self = Self(0);
@@ -174,31 +155,26 @@ impl ClearSiteData {
     pub const CLIENT_HINTS: Self = Self(1 << 4);
     /// Wildcard `"*"` directive (clears all supported data types).
     pub const ALL: Self = Self(1 << 5);
-
     /// Returns the raw underlying bitmask.
     #[inline(always)]
     pub const fn bits(self) -> u8 {
         self.0
     }
-
     /// Returns `true` if no directives are set.
     #[inline(always)]
     pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
-
     /// Returns the bitwise union of `self` and `other`.
     #[inline(always)]
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
-
     /// Returns `true` if all bits in `other` are set in `self`.
     #[inline(always)]
     pub const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
     }
-
     /// Parses a comma-separated `Clear-Site-Data` header value in a single pass.
     ///
     /// Rejects empty values, unquoted tokens, unknown directives, trailing commas, and control bytes.
@@ -227,7 +203,6 @@ impl ClearSiteData {
         ensure!(mask != 0, BrowserSecError::Empty);
         Ok(Self(mask))
     }
-
     #[inline]
     fn format_into_buf(self, buf: &mut [u8; 80]) -> Result<usize, BrowserSecError> {
         ensure!(!self.is_empty(), BrowserSecError::Empty);
@@ -252,7 +227,6 @@ impl ClearSiteData {
         }
         Ok(pos)
     }
-
     /// Transactionally encodes this `Clear-Site-Data` value into `out`.
     ///
     /// When [`Self::ALL`] is set, emits canonical `"*"` without duplicate directives.
@@ -264,7 +238,6 @@ impl ClearSiteData {
         Ok(n)
     }
 }
-
 impl core::ops::BitOr for ClearSiteData {
     type Output = Self;
     #[inline(always)]
@@ -272,14 +245,12 @@ impl core::ops::BitOr for ClearSiteData {
         self.union(rhs)
     }
 }
-
 impl core::ops::BitOrAssign for ClearSiteData {
     #[inline(always)]
     fn bitor_assign(&mut self, rhs: Self) {
         self.0 |= rhs.0;
     }
 }
-
 impl core::fmt::Display for ClearSiteData {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let mut buf = [0u8; 80];
@@ -287,11 +258,9 @@ impl core::fmt::Display for ClearSiteData {
         f.write_str(core::str::from_utf8(&buf[..n]).map_err(|_| core::fmt::Error)?)
     }
 }
-
 crate::typed::impl_typed_headers! {
     ClearSiteData => (TypedHeaderName::Custom(b"clear-site-data"), BrowserSecError, BrowserSecError, ClearSiteData::parse, |this: &Self, out| Self::encode(*this, out));
 }
-
 #[inline]
 fn is_valid_permissions_origin(origin: &[u8]) -> bool {
     if origin.is_empty() || matches!(origin[0], b' ' | b'\t') || matches!(origin[origin.len() - 1], b' ' | b'\t') {
@@ -299,13 +268,11 @@ fn is_valid_permissions_origin(origin: &[u8]) -> bool {
     }
     matches!(crate::cors::parse_origin(origin), Ok(crate::cors::Origin::Tuple { .. }))
 }
-
 /// Validated zero-copy W3C `Permissions-Policy` response header (RFC 9651 Structured Field Dictionary).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PermissionsPolicy<'a> {
     raw: &'a [u8],
 }
-
 impl<'a> PermissionsPolicy<'a> {
     /// Validates and wraps a `Permissions-Policy` header value in a single pass using [`crate::sfv::parse_dict`].
     ///
@@ -339,19 +306,16 @@ impl<'a> PermissionsPolicy<'a> {
         ensure!(count > 0, BrowserSecError::Empty);
         Ok(Self { raw: s })
     }
-
     /// Returns the validated raw `Permissions-Policy` header bytes.
     #[inline(always)]
     pub const fn as_bytes(&self) -> &'a [u8] {
         self.raw
     }
-
     /// Returns a zero-copy [`crate::sfv::DictIter`] over the validated `(feature, allowlist)` directives.
     #[inline]
     pub const fn iter(&self) -> sfv::DictIter<'a> {
         sfv::parse_dict(self.raw)
     }
-
     /// Transactionally encodes this `Permissions-Policy` header value into `out`.
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
@@ -359,17 +323,14 @@ impl<'a> PermissionsPolicy<'a> {
         Ok(self.raw.len())
     }
 }
-
 impl core::fmt::Display for PermissionsPolicy<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(core::str::from_utf8(self.raw).map_err(|_| core::fmt::Error)?)
     }
 }
-
 crate::typed::impl_typed_headers! {
     PermissionsPolicy<'a> => (TypedHeaderName::Custom(b"permissions-policy"), BrowserSecError, SinkOverflow, PermissionsPolicy::parse, PermissionsPolicy::encode);
 }
-
 /// Allowlist specification for a single `Permissions-Policy` feature directive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PermissionsAllowlist<'a> {
@@ -384,7 +345,6 @@ pub enum PermissionsAllowlist<'a> {
     /// Allow the feature only for the given RFC 6454 origin strings (`("https://...")`).
     Origins(&'a [&'a [u8]]),
 }
-
 #[inline]
 fn write_permissions_directive(s: &mut dyn ByteSink, emitted: bool, feat: &[u8], allowlist: PermissionsAllowlist<'_>) -> Result<(), BrowserSecError> {
     if emitted {
@@ -411,7 +371,6 @@ fn write_permissions_directive(s: &mut dyn ByteSink, emitted: bool, feat: &[u8],
     }
     Ok(())
 }
-
 #[inline]
 fn validate_permissions_directive(feat: &[u8], allowlist: PermissionsAllowlist<'_>) -> Result<(), sfv::SfvError> {
     ensure!(sfv::is_valid_key(feat), sfv::SfvError::InvalidValue);
@@ -425,7 +384,6 @@ fn validate_permissions_directive(feat: &[u8], allowlist: PermissionsAllowlist<'
     }
     Ok(())
 }
-
 #[inline(never)]
 fn encode_permissions_policy_dyn(directives: &[(&[u8], PermissionsAllowlist<'_>)], out: &mut dyn ByteSink) -> Result<usize, BrowserSecError> {
     ensure!(!directives.is_empty(), BrowserSecError::Empty);
@@ -450,45 +408,34 @@ fn encode_permissions_policy_dyn(directives: &[(&[u8], PermissionsAllowlist<'_>)
         })
     })
 }
-
-#[inline]
-fn encode_permissions_policy<S: ByteSink + ?Sized>(directives: &[(&[u8], PermissionsAllowlist<'_>)], out: &mut S) -> Result<usize, BrowserSecError> {
-    encode_permissions_policy_dyn(directives, &mut crate::sink::DynSinkRef(out))
-}
-
 /// Zero-allocation, `no_std`-compatible builder for W3C `Permissions-Policy` headers backed by [`crate::sfv::encode_dict_members`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PermissionsPolicyBuilder<'a, const N: usize = 16> {
     directives: [(&'a [u8], PermissionsAllowlist<'a>); N],
     len: usize,
 }
-
 impl<'a, const N: usize> Default for PermissionsPolicyBuilder<'a, N> {
     #[inline]
     fn default() -> Self {
         Self::new()
     }
 }
-
 impl<'a, const N: usize> PermissionsPolicyBuilder<'a, N> {
     /// Creates an empty [`PermissionsPolicyBuilder`].
     #[inline]
     pub const fn new() -> Self {
         Self { directives: [(b"", PermissionsAllowlist::None); N], len: 0 }
     }
-
     /// Returns the number of configured directives.
     #[inline(always)]
     pub const fn len(&self) -> usize {
         self.len
     }
-
     /// Returns `true` if no directives have been added.
     #[inline(always)]
     pub const fn is_empty(&self) -> bool {
         self.len == 0
     }
-
     /// Appends a `(feature, allowlist)` directive, returning [`BrowserSecError::Overflow`] if capacity `N` is exceeded.
     #[inline]
     pub fn directive(mut self, feature: &'a [u8], allowlist: PermissionsAllowlist<'a>) -> Result<Self, BrowserSecError> {
@@ -497,43 +444,36 @@ impl<'a, const N: usize> PermissionsPolicyBuilder<'a, N> {
         self.len += 1;
         Ok(self)
     }
-
     /// Disallows `feature` for all origins (`feature=()`).
     #[inline]
     pub fn disallow(self, feature: &'a [u8]) -> Result<Self, BrowserSecError> {
         self.directive(feature, PermissionsAllowlist::None)
     }
-
     /// Allows `feature` only for `self` (`feature=(self)`).
     #[inline]
     pub fn allow_self(self, feature: &'a [u8]) -> Result<Self, BrowserSecError> {
         self.directive(feature, PermissionsAllowlist::SelfOnly)
     }
-
     /// Allows `feature` for all origins (`feature=*`).
     #[inline]
     pub fn allow_all(self, feature: &'a [u8]) -> Result<Self, BrowserSecError> {
         self.directive(feature, PermissionsAllowlist::All)
     }
-
     /// Allows `feature` for `self` plus `origins` (`feature=(self "https://...")`).
     #[inline]
     pub fn allow_self_and(self, feature: &'a [u8], origins: &'a [&'a [u8]]) -> Result<Self, BrowserSecError> {
         self.directive(feature, PermissionsAllowlist::SelfAndOrigins(origins))
     }
-
     /// Allows `feature` only for `origins` (`feature=("https://...")`).
     #[inline]
     pub fn allow_origins(self, feature: &'a [u8], origins: &'a [&'a [u8]]) -> Result<Self, BrowserSecError> {
         self.directive(feature, PermissionsAllowlist::Origins(origins))
     }
-
     /// Validates and transactionally encodes all directives into `out` via [`crate::sfv::encode_dict_members`].
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, BrowserSecError> {
-        encode_permissions_policy(&self.directives[..self.len], out)
+        encode_permissions_policy_dyn(&self.directives[..self.len], &mut crate::sink::DynSinkRef(out))
     }
-
     /// Validates and encodes all directives into an owned `Vec<u8>`.
     #[cfg(feature = "alloc")]
     #[inline]
@@ -543,7 +483,6 @@ impl<'a, const N: usize> PermissionsPolicyBuilder<'a, N> {
         Ok(out)
     }
 }
-
 /// Hardened HTTP response security header bundle with Helmet-compatible defaults.
 ///
 /// Use [`HardenedResponseHeaders::helmet_defaults`] for a one-call baseline matching Helmet defaults
@@ -589,14 +528,7 @@ pub struct HardenedResponseHeaders<'a> {
     /// Optional `Clear-Site-Data` header value (skipped if [`ClearSiteData::EMPTY`]).
     pub clear_site_data: Option<ClearSiteData>,
 }
-
-impl Default for HardenedResponseHeaders<'_> {
-    #[inline]
-    fn default() -> Self {
-        Self::helmet_defaults()
-    }
-}
-
+crate::impl_default!(HardenedResponseHeaders<'_> => Self::helmet_defaults());
 impl<'a> HardenedResponseHeaders<'a> {
     /// Returns the Helmet-compatible hardened response header defaults.
     #[inline]
@@ -615,7 +547,6 @@ impl<'a> HardenedResponseHeaders<'a> {
             clear_site_data: None,
         }
     }
-
     crate::const_setters! {
         /// Sets or clears `Cross-Origin-Opener-Policy`.
         with_coop(value: Option<CrossOriginOpenerPolicy>) => coop = value,
@@ -640,7 +571,6 @@ impl<'a> HardenedResponseHeaders<'a> {
         /// Sets or clears `Clear-Site-Data`.
         with_clear_site_data(value: Option<ClearSiteData>) => clear_site_data = value,
     }
-
     #[inline]
     fn visit_headers_with_csd<E>(&self, csd: &[u8], mut emit: impl FnMut(&'static [u8], &[u8]) -> Result<(), E>) -> Result<(), E> {
         let fields: [(&'static [u8], Option<&[u8]>); 10] = [
@@ -665,7 +595,6 @@ impl<'a> HardenedResponseHeaders<'a> {
         }
         Ok(())
     }
-
     #[inline]
     fn format_csd(&self, csd_buf: &mut [u8; 80]) -> usize {
         if let Some(v) = self.clear_site_data
@@ -676,14 +605,12 @@ impl<'a> HardenedResponseHeaders<'a> {
             0
         }
     }
-
     /// Invokes `emit(name, value)` for each configured header in deterministic order without heap allocation.
     pub fn visit_headers<E>(&self, emit: impl FnMut(&'static [u8], &[u8]) -> Result<(), E>) -> Result<(), E> {
         let mut csd_buf = [0u8; 80];
         let csd_len = self.format_csd(&mut csd_buf);
         self.visit_headers_with_csd(&csd_buf[..csd_len], emit)
     }
-
     #[inline]
     fn write_into_slice(&self, dst: &mut [u8], csd: &[u8]) {
         let mut p = 0usize;
@@ -692,7 +619,6 @@ impl<'a> HardenedResponseHeaders<'a> {
             Ok(())
         });
     }
-
     /// Transactionally writes all configured headers as HTTP/1.x `name: value\r\n` lines into `out` without heap allocation.
     #[inline]
     pub fn write_http1_headers<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
@@ -726,7 +652,6 @@ impl<'a> HardenedResponseHeaders<'a> {
             st.flush()
         })
     }
-
     /// Inserts or replaces all configured security headers into `headers` using [`crate::HeaderMap::insert`].
     #[cfg(feature = "alloc")]
     pub fn apply_to_header_map(&self, headers: &mut crate::HeaderMap) -> Result<(), crate::SecureError> {
