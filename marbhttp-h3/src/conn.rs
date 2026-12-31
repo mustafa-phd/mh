@@ -1206,6 +1206,16 @@ impl H3Connection {
             }
         }
     }
+    #[cfg(feature = "quinn")]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn release_wt_bidi_stream(&mut self, stream_id: u64) {
+        if let Some(ext) = self.ext.as_deref_mut()
+            && let Some(v) = ext.wt_bidi_streams.remove(stream_id)
+        {
+            ext.remove_wt_child(v & MAX_VARINT, stream_id);
+        }
+    }
     #[doc = "Adds a custom outbound HTTP/3 `SETTINGS` parameter (bounded to 16 entries, rejecting reserved/known/duplicate IDs)."]
     pub fn add_custom_setting(&mut self, id: u64, value: u64) -> Result<(), H3Error> {
         bail_if!(id > MAX_VARINT || value > MAX_VARINT, H3Error::VarIntOverflow);
@@ -1892,7 +1902,7 @@ impl H3Connection {
         }
     }
     #[inline]
-    fn clear_active_datagram_stream(&mut self, stream_id: u64) {
+    pub(crate) fn clear_active_datagram_stream(&mut self, stream_id: u64) {
         if let Some(ext) = self.ext.as_deref_mut() {
             ext.active_datagram_streams.remove(stream_id);
         }
@@ -2126,7 +2136,34 @@ impl H3Connection {
             self.reset_request_stream(session_id);
             return Err(e);
         }
+        if len >= 64 && self.control_frame_streak > 0 {
+            self.control_frame_streak = self.control_frame_streak.saturating_sub((len >> 6).min(u32::MAX as usize) as u32);
+            if self.control_frame_streak == 0 {
+                self.fast_flags &= !FAST_HAS_STREAK;
+            }
+        }
         Ok(())
+    }
+    #[cfg(feature = "quinn")]
+    #[inline]
+    pub(crate) fn maybe_replenish_wt_local_data(&mut self, session_id: u64) -> Option<u64> {
+        let window = self.config.wt_initial_max_data;
+        if window == 0 {
+            return None;
+        }
+        let fc = self.ext.as_deref_mut()?.wt_flow_control.get_mut(session_id)?;
+        if !fc.is_local_data_enforced() {
+            return None;
+        }
+        let remaining = fc.local_max_data.saturating_sub(fc.local_data_recv);
+        if remaining <= window / 2 {
+            let next = fc.local_data_recv.saturating_add(window).min(MAX_VARINT);
+            if next > fc.local_max_data {
+                fc.local_max_data = next;
+                return Some(next);
+            }
+        }
+        None
     }
     #[inline]
     pub(crate) fn check_wt_peer_fc(&self, session_id: u64, metric: WtFcMetric, add: u64) -> Result<(), H3Error> {
@@ -2279,6 +2316,18 @@ impl H3Connection {
                     if closed_wt {
                         post_close = true;
                     }
+                    return;
+                }
+                if let Capsule::Datagram { payload } = cap
+                    && !payload.is_empty()
+                {
+                    if self.control_frame_streak > 0 && payload.len() >= 64 {
+                        self.control_frame_streak = self.control_frame_streak.saturating_sub((payload.len() >> 6).min(u32::MAX as usize) as u32);
+                        if self.control_frame_streak == 0 {
+                            self.fast_flags &= !FAST_HAS_STREAK;
+                        }
+                    }
+                    on_event(H3Event::Capsule { stream_id, capsule: Capsule::Datagram { payload } }, self);
                     return;
                 }
                 self.control_frame_streak = self.control_frame_streak.saturating_add(1);
@@ -2879,10 +2928,10 @@ impl H3Connection {
     }
     #[inline(always)]
     fn apply_outbound_post_state(&mut self, stream_id: u64, checked: OutboundChecked<'_>, is_trailers: bool, fin: bool) {
-        if (self.fast_flags & FAST_H3_DATAGRAM) != 0 && !is_trailers {
-            if self.config.role == H3Role::Client {
+        if (self.fast_flags & FAST_H3_DATAGRAM) != 0 {
+            if !is_trailers && self.config.role == H3Role::Client {
                 self.note_active_datagram_stream_cold(stream_id);
-            } else if !checked.is_info && fin {
+            } else if self.config.role == H3Role::Server && fin && (is_trailers || !checked.is_info) {
                 self.clear_active_datagram_stream(stream_id);
             }
         }
@@ -2969,7 +3018,7 @@ impl H3Connection {
         self.record_outbound_hdr_stats(stream_id, res.0);
         Ok(res)
     }
-    #[inline]
+    #[inline(always)]
     pub(crate) fn try_encode_headers_cached_into_slice(
         &mut self, stream_id: u64, headers: &[(&[u8], &[u8])], (body_len, fin, track_prio, merge_prio): (usize, bool, bool, bool), dst: &mut [u8],
     ) -> Result<Option<(usize, Option<u64>, bool)>, H3Error> {
@@ -3510,7 +3559,7 @@ impl H3Connection {
         };
         Ok((ev, consumed))
     }
-    #[inline]
+    #[inline(always)]
     pub(crate) fn try_feed_request_headers_data_fin<'a, F: FnMut(H3Event<'a>, &Self)>(&mut self, stream_id: u64, data: &'a [u8], on_event: &mut F) -> bool {
         if self.lifecycle.is_one_rtt_open()
             && (stream_id & 0xc000_0000_0000_0003) == 0
@@ -3553,11 +3602,20 @@ impl H3Connection {
                     };
                     if let Some(head) = fast_head {
                         self.note_accepted_request_fast(stream_id);
-                        self.add_stat_u64(1, 2);
-                        self.add_stat_bytes(3, hdr_sec.len());
-                        self.add_stat_bytes(5, plen2);
-                        self.inc_stat_1(6);
-                        self.inc_stat_1(7);
+                        let (f, c1) = self.stats.0[1].overflowing_add(2);
+                        let (b3, c3) = self.stats.0[3].overflowing_add(hdr_sec.len() as u32);
+                        let (b5, c5) = self.stats.0[5].overflowing_add(plen2 as u32);
+                        let (s6, c6) = self.stats.0[6].overflowing_add(1);
+                        let (s7, c7) = self.stats.0[7].overflowing_add(1);
+                        (self.stats.0[1], self.stats.0[3], self.stats.0[5], self.stats.0[6], self.stats.0[7]) = (f, b3, b5, s6, s7);
+                        let hi3 = ((hdr_sec.len() as u64) >> 32) + u64::from(c3);
+                        let hi5 = ((plen2 as u64) >> 32) + u64::from(c5);
+                        if ((c1 as u64) | (c6 as u64) | (c7 as u64) | hi3 | hi5) != 0 {
+                            self.add_stat_hi_pair_cold(c1, c6, 6, 3, hi3 as u32);
+                            if c7 || hi5 != 0 {
+                                self.add_stat_hi_pair_cold(false, c7, 7, 5, hi5 as u32);
+                            }
+                        }
                         on_event(H3Event::RequestHeaders { stream_id, head, fin: false, level: EncryptionLevel::OneRtt }, self);
                         on_event(H3Event::Data { stream_id, data: &rest[hlen2..], fin: true }, self);
                         return true;
