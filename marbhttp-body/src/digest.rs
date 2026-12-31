@@ -783,36 +783,6 @@ pub fn negotiate_want_repr_digests(want: &WantReprDigest<'_>) -> DigestAlgorithm
     negotiate_all_from_weights(p256, p512)
 }
 
-static B64_STD_ENC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-#[inline(always)]
-fn encode_b64_fast_standard(src: &[u8], dst: &mut [u8]) {
-    let (chunks, rem) = src.as_chunks::<3>();
-    let mut wi = 0usize;
-    for &[b0, b1, b2] in chunks {
-        dst[wi] = B64_STD_ENC[(b0 >> 2) as usize];
-        dst[wi + 1] = B64_STD_ENC[(((b0 & 3) << 4) | (b1 >> 4)) as usize];
-        dst[wi + 2] = B64_STD_ENC[(((b1 & 0xF) << 2) | (b2 >> 6)) as usize];
-        dst[wi + 3] = B64_STD_ENC[(b2 & 0x3F) as usize];
-        wi += 4;
-    }
-    match rem {
-        [b0] => {
-            dst[wi] = B64_STD_ENC[(b0 >> 2) as usize];
-            dst[wi + 1] = B64_STD_ENC[((b0 & 3) << 4) as usize];
-            dst[wi + 2] = b'=';
-            dst[wi + 3] = b'=';
-        }
-        [b0, b1] => {
-            dst[wi] = B64_STD_ENC[(b0 >> 2) as usize];
-            dst[wi + 1] = B64_STD_ENC[(((b0 & 3) << 4) | (b1 >> 4)) as usize];
-            dst[wi + 2] = B64_STD_ENC[((b1 & 0xF) << 2) as usize];
-            dst[wi + 3] = b'=';
-        }
-        _ => {}
-    }
-}
-
 /// Constant-time encodes a raw 32-byte SHA-256 digest into 44 padded standard Base64 bytes.
 #[inline]
 pub fn encode_sha256_base64(digest: &[u8; 32]) -> [u8; 44] {
@@ -832,7 +802,7 @@ pub fn encode_sha512_base64(digest: &[u8; 64]) -> [u8; 88] {
 #[inline(always)]
 fn write_sha256_sfv_into(digest: &[u8; 32], dst: &mut [u8]) -> usize {
     dst[..9].copy_from_slice(b"sha-256=:");
-    encode_b64_fast_standard(digest, &mut dst[9..53]);
+    let _ = base64::encode_standard(digest, &mut dst[9..53]);
     dst[53] = b':';
     54
 }
@@ -840,7 +810,7 @@ fn write_sha256_sfv_into(digest: &[u8; 32], dst: &mut [u8]) -> usize {
 #[inline(always)]
 fn write_sha512_sfv_into(digest: &[u8; 64], dst: &mut [u8]) -> usize {
     dst[..9].copy_from_slice(b"sha-512=:");
-    encode_b64_fast_standard(digest, &mut dst[9..97]);
+    let _ = base64::encode_standard(digest, &mut dst[9..97]);
     dst[97] = b':';
     98
 }

@@ -84,24 +84,7 @@ impl SecureFormEncoder {
 }
 marbhttp_header_secure::impl_default!(SecureFormEncoder => Self::new(SecureFormConfig::new()));
 crate::impl_newtype_deref!(SecureFormEncoder => FormEncoder<SecureFormConfig>);
-impl FormStreamEncoder for SecureFormEncoder {
-    #[inline(always)]
-    fn field<S: marbhttp_body::ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], out: &mut S) -> Result<usize, FormError> {
-        self.0.field(name, value, out)
-    }
-    #[inline(always)]
-    fn fields_written(&self) -> usize {
-        self.0.fields_written()
-    }
-    #[inline(always)]
-    fn wire_written(&self) -> u64 {
-        self.0.wire_written()
-    }
-    #[inline(always)]
-    fn reset(&mut self) {
-        self.0.reset();
-    }
-}
+marbhttp_body::impl_form_stream_encoder!(impl for SecureFormEncoder => |s| s.0);
 #[cfg(feature = "std")]
 #[doc = "Streaming `std::io::Read` form field reader backed by [`SecureFormDecoder`]."]
 pub type SecureFormReader<R, const BUF: usize = 4096> = FormReader<R, SecureFormDecoder, BUF>;

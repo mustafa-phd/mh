@@ -892,24 +892,23 @@ pub trait FormStreamEncoder {
     #[doc = "Resets the encoder for a new form payload."]
     fn reset(&mut self);
 }
-impl<P: FormEncodePolicy> FormStreamEncoder for FormEncoder<P> {
-    #[inline]
-    fn field<S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], out: &mut S) -> Result<usize, FE> {
-        FormEncoder::field(self, name, value, out)
-    }
-    #[inline(always)]
-    fn fields_written(&self) -> usize {
-        FormEncoder::fields_written(self)
-    }
-    #[inline(always)]
-    fn wire_written(&self) -> u64 {
-        FormEncoder::wire_written(self)
-    }
-    #[inline(always)]
-    fn reset(&mut self) {
-        FormEncoder::reset(self)
-    }
+#[doc(hidden)]
+#[macro_export]
+macro_rules! impl_form_stream_encoder {
+    (impl $(<$($g:ident $(: $b:path)?),*>)? for $ty:ty => |$s:ident| $target:expr) => {
+        impl $(<$($g $(: $b)?),*>)? $crate::form::FormStreamEncoder for $ty {
+            #[inline(always)]
+            fn field<S: $crate::ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], out: &mut S) -> Result<usize, $crate::form::FormError> { let $s = self; $target.field(name, value, out) }
+            #[inline(always)]
+            fn fields_written(&self) -> usize { let $s = self; $target.fields_written() }
+            #[inline(always)]
+            fn wire_written(&self) -> u64 { let $s = self; $target.wire_written() }
+            #[inline(always)]
+            fn reset(&mut self) { let $s = self; $target.reset() }
+        }
+    };
 }
+impl_form_stream_encoder!(impl<P: FormEncodePolicy> for FormEncoder<P> => |s| s);
 #[doc = "Streaming `application/x-www-form-urlencoded` decoder interface shared by [`FormDecoder`] and hardened wrappers (such as `SecureFormDecoder`)."]
 pub trait FormStreamDecoder {
     #[doc = "Advances form decoding on `buf`, yielding the next [`FormStep`] and exact wire bytes consumed."]

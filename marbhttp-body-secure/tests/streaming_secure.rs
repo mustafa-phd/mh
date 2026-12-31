@@ -469,4 +469,57 @@ mod std_secure_tests {
         check_codec_err(cap_cfg.br_reader(Cursor::new(&b_bomb)), CodecError::DecompressedTooLarge);
         assert_eq!(super::body_drain::drain_body_data(cap_cfg.body_for_encoding(Full::new(b_bomb.as_slice()), b"br").unwrap()), Err(CodecError::DecompressedTooLarge));
     }
+
+    #[test]
+    fn secure_timeout_config_enforces_body_and_timeout_limits() {
+        use marbhttp_body_secure::{BodyClock, BodyTimeoutConfig, BodyTimeoutError, Framing, SecureBodyConfig, SecureBodyError, SecureTimeoutConfig};
+        use std::cell::Cell;
+        use std::io::Read;
+        use std::rc::Rc;
+        use std::time::Duration;
+
+        #[derive(Clone)]
+        struct StepClock(Rc<Cell<u64>>);
+        impl BodyClock for StepClock {
+            fn now(&self) -> Duration {
+                Duration::from_millis(self.0.get())
+            }
+        }
+
+        let cfg = SecureTimeoutConfig::new(SecureBodyConfig::new().with_max_body(8), BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_millis(50))).with_total_deadline(Some(Duration::from_millis(100))));
+
+        // 1. body_decoder enforces self.body max_body.
+        let err = cfg.body_decoder(Framing::ContentLength(16));
+        assert_eq!(err.unwrap_err(), SecureBodyError::BodyTooLarge);
+        assert!(cfg.body_decoder(Framing::ContentLength(8)).is_ok());
+
+        // 2. body_reader_with_clock enforces self.body max_body.
+        let clock = StepClock(Rc::new(Cell::new(0)));
+        let mut r = cfg.body_reader_with_clock(Cursor::new(b"0123456789abcdef"), Framing::CloseDelimited, clock).unwrap();
+        let mut buf = Vec::new();
+        let err = r.read_to_end(&mut buf).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert_eq!(err.get_ref().and_then(|e| e.downcast_ref::<SecureBodyError>()), Some(&SecureBodyError::BodyTooLarge));
+
+        // 3. body_reader_with_clock enforces self.timeout idle timeout via the clock.
+        struct OneByteReader<'a>(&'a [u8]);
+        impl Read for OneByteReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0.is_empty() || buf.is_empty() {
+                    return Ok(0);
+                }
+                buf[0] = self.0[0];
+                self.0 = &self.0[1..];
+                Ok(1)
+            }
+        }
+        let now = Rc::new(Cell::new(0u64));
+        let mut r = cfg.body_reader_with_clock(OneByteReader(b"abcd"), Framing::ContentLength(4), StepClock(now.clone())).unwrap();
+        let mut one = [0u8; 1];
+        assert_eq!(r.read(&mut one).unwrap(), 1);
+        now.set(60);
+        let err = r.read(&mut one).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+        assert_eq!(err.get_ref().and_then(|e| e.downcast_ref::<BodyTimeoutError>()), Some(&BodyTimeoutError::IdleTimeout));
+    }
 }

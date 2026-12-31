@@ -275,62 +275,7 @@ impl SecureMultipartEncoder {
     }
 }
 crate::impl_newtype_deref!(SecureMultipartEncoder => MultipartEncoder<SecureMultipartEncodePolicy>);
-impl MultipartStreamEncoder for SecureMultipartEncoder {
-    #[inline(always)]
-    fn boundary(&self) -> &[u8] {
-        self.0.boundary()
-    }
-    #[inline(always)]
-    fn is_finished(&self) -> bool {
-        self.0.is_finished()
-    }
-    #[inline(always)]
-    fn wire_written(&self) -> u64 {
-        self.0.wire_written()
-    }
-    #[inline(always)]
-    fn content_type_len(&self) -> usize {
-        self.0.content_type_len()
-    }
-    #[inline(always)]
-    fn write_content_type<S: marbhttp_body::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, MultipartError> {
-        self.0.write_content_type(out)
-    }
-    #[inline(always)]
-    fn start_part<'a, S: marbhttp_body::ByteSink + ?Sized>(&mut self, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, MultipartError> {
-        self.0.start_part(headers, out)
-    }
-    #[inline(always)]
-    fn start_form_part<'a, S: marbhttp_body::ByteSink + ?Sized>(
-        &mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S,
-    ) -> Result<usize, MultipartError> {
-        self.0.start_form_part(name, filename, content_type, extra_headers, out)
-    }
-    #[inline(always)]
-    fn start_form_part_escaped<'a, S: marbhttp_body::ByteSink + ?Sized>(
-        &mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S,
-    ) -> Result<usize, MultipartError> {
-        self.0.start_form_part_escaped(name, filename, content_type, extra_headers, out)
-    }
-    #[inline(always)]
-    fn start_form_part_utf8<'a, S: marbhttp_body::ByteSink + ?Sized>(
-        &mut self, name: &[u8], filename_utf8: Option<&str>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S,
-    ) -> Result<usize, MultipartError> {
-        self.0.start_form_part_utf8(name, filename_utf8, content_type, extra_headers, out)
-    }
-    #[inline(always)]
-    fn start_byterange_part<S: marbhttp_body::ByteSink + ?Sized>(&mut self, content_type: &[u8], start: u64, end: u64, total: u64, out: &mut S) -> Result<usize, MultipartError> {
-        self.0.start_byterange_part(content_type, start, end, total, out)
-    }
-    #[inline(always)]
-    fn write_body<S: marbhttp_body::ByteSink + ?Sized>(&mut self, data: &[u8], out: &mut S) -> Result<usize, MultipartError> {
-        self.0.write_body(data, out)
-    }
-    #[inline(always)]
-    fn finish<S: marbhttp_body::ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, MultipartError> {
-        self.0.finish(out)
-    }
-}
+marbhttp_body::impl_multipart_stream_encoder!(impl for SecureMultipartEncoder => |s| s.0);
 #[cfg(feature = "std")]
 impl RandomBoundaryEncoder for SecureMultipartEncoder {
     #[inline]
