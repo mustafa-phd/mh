@@ -890,7 +890,7 @@ impl QpackScratch {
         fast.req.to_head(self.fast_hdr_len as usize, cfg).map(|h| (h, fast.req.is_head))
     }
     #[inline(always)]
-    pub(crate) fn try_cached_conn_request_cl(&self, block: &[u8]) -> Option<Option<u64>> {
+    pub(crate) fn try_cached_conn_request(&self, block: &[u8]) -> Option<(Option<u64>, marbhttp_header_secure::binary_http::BinaryRequestHead)> {
         let swl = self.fast_static_wire_len as usize;
         if swl != 0
             && swl == block.len()
@@ -898,25 +898,25 @@ impl QpackScratch {
             && fast.conn_req_ok
             && fast.last_wire_eq(block)
         {
-            return Some(fast.req.has_cl.then_some(fast.req.cl_val));
+            let r = fast.req;
+            let cl = r.has_cl.then_some(r.cl_val);
+            return Some((
+                cl,
+                marbhttp_header_secure::binary_http::BinaryRequestHead {
+                    method: r.method,
+                    scheme: Some(r.scheme),
+                    authority: Some(r.authority),
+                    path: Some(r.path),
+                    protocol: None,
+                    host: None,
+                    priority: None,
+                    content_length: cl,
+                    regular_start: r.regular_start as usize,
+                    header_count: self.fast_hdr_len as usize,
+                },
+            ));
         }
         None
-    }
-    #[inline(always)]
-    pub(crate) fn cached_conn_request_head(&self) -> marbhttp_header_secure::binary_http::BinaryRequestHead {
-        let r = self.fast.as_deref().map_or(FAST_REQ_EMPTY, |f| f.req);
-        marbhttp_header_secure::binary_http::BinaryRequestHead {
-            method: r.method,
-            scheme: Some(r.scheme),
-            authority: Some(r.authority),
-            path: Some(r.path),
-            protocol: None,
-            host: None,
-            priority: None,
-            content_length: r.has_cl.then_some(r.cl_val),
-            regular_start: r.regular_start as usize,
-            header_count: self.fast_hdr_len as usize,
-        }
     }
     #[inline(always)]
     pub(crate) fn mark_conn_request_ok(&mut self) {
@@ -1989,6 +1989,7 @@ impl DecSecCache {
 #[derive(Clone, Debug)]
 struct FieldCache {
     seed: u64,
+    tags: [u64; FIELD_SETS],
     slots: [FieldSlot; FIELD_SETS * FIELD_WAYS],
     name_slots: Option<Box<[DecNameSlot]>>,
     sections: Option<Box<DecSecCache>>,
@@ -1998,7 +1999,7 @@ impl FieldCache {
     const EMPTY_NAME: DecNameSlot = DecNameSlot { wire_len: 0, dec_len: 0, kind: 0, is_cap: false, flags: 0, wire: [0; DEC_NAME_WIRE_MAX], dec: [0; DEC_NAME_DEC_MAX] };
     #[inline(always)]
     fn alloc_boxed(seed: u64) -> Box<Self> {
-        crate::alloc_boxed_cold(|| Self { seed, slots: [Self::EMPTY_SLOT; FIELD_SETS * FIELD_WAYS], name_slots: None, sections: None })
+        crate::alloc_boxed_cold(|| Self { seed, tags: [0; FIELD_SETS], slots: [Self::EMPTY_SLOT; FIELD_SETS * FIELD_WAYS], name_slots: None, sections: None })
     }
     #[inline(always)]
     fn slots_mut(&mut self) -> &mut [FieldSlot; FIELD_SETS * FIELD_WAYS] {
@@ -2014,8 +2015,9 @@ impl FieldCache {
     }
 }
 #[inline(always)]
-fn field_set_idx(seed: u64, f8: u64, l8: u64, wlen: usize) -> usize {
-    (((f8 ^ l8.rotate_left(19) ^ seed ^ (wlen as u64)).wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> (64 - FIELD_SETS.trailing_zeros())) as usize
+fn field_set_and_tag(seed: u64, f8: u64, l8: u64, wlen: usize) -> (usize, u16) {
+    let h = (f8 ^ l8.rotate_left(19) ^ seed ^ (wlen as u64)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    ((h >> (64 - FIELD_SETS.trailing_zeros())) as usize, ((h >> 16) as u16) | 1)
 }
 #[inline(always)]
 fn literal_wire_len_fast(cur: &[u8]) -> Option<usize> {
@@ -3096,7 +3098,8 @@ impl QpackDecoder {
         {
             let wire = &cur[..wlen];
             let (f8, l8) = (read_u64_ne(wire), read_u64_ne(&wire[wlen - 8..]));
-            let sbase = field_set_idx(c.seed, f8, l8, wlen) * FIELD_WAYS;
+            let (set_idx, tag) = field_set_and_tag(c.seed, f8, l8, wlen);
+            let sbase = set_idx * FIELD_WAYS;
             let set = &mut c.slots_mut()[sbase..sbase + FIELD_WAYS];
             let victim = if let Some(i) = set.iter().position(|s| s.wire_len == 0) {
                 i
@@ -3117,34 +3120,47 @@ impl QpackDecoder {
                 }
             }
             s.dec[..dtotal].copy_from_slice(&dst[buf_len..buf_len + dtotal]);
+            crate::swar_set_u16x4(&mut c.tags[set_idx], victim, tag);
         }
         Ok(Some((SpanHeader { name: name_span, value: Span { off: dec_start as u32, len: vlen as u32 } }, wlen, dtotal, flags_k, pflags, never_indexed)))
     }
     #[inline(always)]
-    fn decode_literal_cached(mut cache: Option<&mut FieldCache>, cur: &[u8], dst: &mut [u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD], buf_len: usize) -> Result<Option<DecodedLit>, H3Error> {
-        if let Some(c) = cache.as_deref_mut()
-            && let Some(wlen) = literal_wire_len_fast(cur)
-        {
-            let (f8, l8) = (read_u64_ne(cur), read_u64_ne(&cur[wlen - 8..]));
-            let sbase = field_set_idx(c.seed, f8, l8, wlen) * FIELD_WAYS;
-            let set = &mut c.slots[sbase..sbase + FIELD_WAYS];
-            for s in set.iter_mut() {
-                if (s.wire_len as usize) == wlen && s.last8 == l8 && s.first8 == f8 && (wlen <= 16 || Self::wire_mid_eq(&s.mid, &cur[..wlen])) {
+    fn probe_field_cache_len(c: &mut FieldCache, cur: &[u8], wlen: usize, dst: &mut [u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD], buf_len: usize) -> Option<DecodedLit> {
+        let (f8, l8) = (read_u64_ne(cur), read_u64_ne(&cur[wlen - 8..]));
+        let (set_idx, tag) = field_set_and_tag(c.seed, f8, l8, wlen);
+        let mut m = crate::swar_match_u16x4(c.tags[set_idx], tag);
+        if m != 0 {
+            let sbase = set_idx * FIELD_WAYS;
+            while m != 0 {
+                let way = (m.trailing_zeros() >> 4) as usize;
+                m &= m - 1;
+                let s = &mut c.slots[sbase + way];
+                if ((s.first8 ^ f8) | (s.last8 ^ l8) | ((s.wire_len as usize ^ wlen) as u64)) == 0 && (wlen <= 16 || Self::wire_mid_eq(&s.mid, &cur[..wlen])) {
                     if (s.flags & FL_HOT) == 0 {
                         s.flags |= FL_HOT;
                     }
                     let (nl, vl, dlen, fl, pflags) = (s.name_len as u32, s.val_len as u32, s.dec_len as usize, s.flags, s.prov_flags);
                     if buf_len > FIELD_BLOCK_INLINE_BUF - 64 {
-                        return Ok(None);
+                        return None;
                     }
                     dst[buf_len..buf_len + 32].copy_from_slice(&s.dec[..32]);
                     if dlen > 32 {
                         dst[buf_len + 32..buf_len + 64].copy_from_slice(&s.dec[32..64]);
                     }
                     let bl = buf_len as u32;
-                    return Ok(Some((SpanHeader { name: Span { off: bl, len: nl }, value: Span { off: bl + nl, len: vl } }, wlen, dlen, fl, pflags, false)));
+                    return Some((SpanHeader { name: Span { off: bl, len: nl }, value: Span { off: bl + nl, len: vl } }, wlen, dlen, fl, pflags, false));
                 }
             }
+        }
+        None
+    }
+    #[inline(always)]
+    fn decode_literal_cached(mut cache: Option<&mut FieldCache>, cur: &[u8], dst: &mut [u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD], buf_len: usize) -> Result<Option<DecodedLit>, H3Error> {
+        if let Some(c) = cache.as_deref_mut()
+            && let Some(wlen) = literal_wire_len_fast(cur)
+            && let Some(hit) = Self::probe_field_cache_len(c, cur, wlen, dst, buf_len)
+        {
+            return Ok(Some(hit));
         }
         Self::decode_literal_miss(cache, cur, dst, buf_len)
     }
@@ -3585,7 +3601,14 @@ impl QpackDecoder {
                         self.field_cache.insert(FieldCache::alloc_boxed(seed))
                     }
                 };
-                if let Some((hdr, wlen, dtotal, fl, pflags, never_idx)) = Self::decode_literal_cached(Some(cache), cur, parts.buf, buf_len)? {
+                let lit_hit = if (8..=FIELD_WIRE_MAX).contains(&cur.len())
+                    && let Some(hit) = Self::probe_field_cache_len(cache, cur, cur.len(), parts.buf, buf_len)
+                {
+                    Some(hit)
+                } else {
+                    Self::decode_literal_cached(Some(cache), cur, parts.buf, buf_len)?
+                };
+                if let Some((hdr, wlen, dtotal, fl, pflags, never_idx)) = lit_hit {
                     if never_idx {
                         ni_mask |= 1u64 << hdr_i;
                     }
