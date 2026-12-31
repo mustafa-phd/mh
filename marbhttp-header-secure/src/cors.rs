@@ -615,13 +615,10 @@ impl<'a> CorsHeaderList<'a> {
     #[doc = "Transactionally serializes this header list into `out`."]
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> {
-        write_atomic(out, |s| match *self {
-            Self::Any => Ok(s.try_push(b'*')?),
-            Self::List(ref l) => {
-                l.encode(s)?;
-                Ok(())
-            }
-        })
+        match *self {
+            Self::Any => write_atomic(out, |s| Ok(s.try_push(b'*')?)),
+            Self::List(ref l) => l.encode(out),
+        }
     }
 }
 #[doc = "Parses an `Access-Control-Allow-Headers` header value."]
@@ -772,25 +769,318 @@ const fn build_header_index(headers: &[&[u8]], seed: u64) -> ([u8; CORS_HEADER_T
     (tab, indexed && has_custom)
 }
 #[cfg(feature = "alloc")]
-fn build_dynamic_ci_index(list: &[&[u8]], include: impl Fn(&[u8]) -> bool) -> Option<crate::arena::IndexTable> {
-    if list.is_empty() || list.len() >= u32::MAX as usize {
-        return None;
+mod alloc_helpers {
+    use super::{next_comma_tok, trim_ows, KnownHeader};
+    use crate::{ensure, is_tchar};
+
+    pub(super) fn build_dynamic_ci_index(list: &[&[u8]], include: impl Fn(&[u8]) -> bool) -> Option<crate::arena::IndexTable> {
+        if list.is_empty() || list.len() >= u32::MAX as usize {
+            return None;
+        }
+        let count = list.iter().filter(|&&item| include(item)).count();
+        if count == 0 {
+            return None;
+        }
+        let cap = count.checked_mul(2)?.checked_next_power_of_two()?;
+        let seed = crate::_swar::next_intmap_seed();
+        let mut tab = crate::arena::IndexTable::with_capacity(cap, seed);
+        for (idx, &item) in list.iter().enumerate() {
+            if include(item) {
+                let h = crate::hash_bytes_wy::<true>(item, seed);
+                let _ = tab.insert(h, idx, |i| crate::eq_ascii_ci_fast(list[i], item));
+            }
+        }
+        Some(tab)
     }
-    let count = list.iter().filter(|&&item| include(item)).count();
-    if count == 0 {
-        return None;
+
+    static VARY_PACKED: ([u8; 858], [(u16, u8); 16]) = {
+        const PARTS: [&[u8]; 4] = [b"Origin", b"Access-Control-Request-Method", b"Access-Control-Request-Headers", b"Access-Control-Request-Private-Network"];
+        let mut pool = [0u8; 858];
+        let mut spans = [(0u16, 0u8); 16];
+        let mut pos = 0usize;
+        let mut mask = 0usize;
+        while mask < 16 {
+            let start = pos;
+            let mut first = true;
+            let mut bit = 0usize;
+            while bit < 4 {
+                if (mask & (1 << bit)) != 0 {
+                    if !first {
+                        pool[pos] = b',';
+                        pool[pos + 1] = b' ';
+                        pos += 2;
+                    }
+                    first = false;
+                    let p = PARTS[bit];
+                    let mut k = 0usize;
+                    while k < p.len() {
+                        pool[pos] = p[k];
+                        pos += 1;
+                        k += 1;
+                    }
+                }
+                bit += 1;
+            }
+            spans[mask] = (start as u16, (pos - start) as u8);
+            mask += 1;
+        }
+        (pool, spans)
+    };
+
+    #[inline(always)]
+    fn vary_lut_slice(mask: usize) -> &'static [u8] {
+        let (off, len) = VARY_PACKED.1[mask];
+        &VARY_PACKED.0[off as usize..off as usize + len as usize]
     }
-    let cap = count.checked_mul(2)?.checked_next_power_of_two()?;
-    let seed = crate::_swar::next_intmap_seed();
-    let mut tab = crate::arena::IndexTable::with_capacity(cap, seed);
-    for (idx, &item) in list.iter().enumerate() {
-        if include(item) {
-            let h = crate::hash_bytes_wy::<true>(item, seed);
-            let _ = tab.insert(h, idx, |i| crate::eq_ascii_ci_fast(list[i], item));
+
+    #[inline]
+    fn vary_cors_bit(tok: &[u8]) -> u8 {
+        match tok.len() {
+            6 if crate::eq_ascii_ci_fast(tok, b"Origin") => 1 << 0,
+            29 if crate::eq_ascii_ci_fast(tok, b"Access-Control-Request-Method") => 1 << 1,
+            30 if crate::eq_ascii_ci_fast(tok, b"Access-Control-Request-Headers") => 1 << 2,
+            38 if crate::eq_ascii_ci_fast(tok, b"Access-Control-Request-Private-Network") => 1 << 3,
+            _ => 0,
         }
     }
-    Some(tab)
+
+    #[inline(always)]
+    fn vary_bloom_hash(tok: &[u8], seed: u64) -> (u64, u64) {
+        let hash = crate::_swar::hash_bytes_wy::<true>(tok, seed);
+        (hash, (1u64 << (hash & 63)) | (1u64 << ((hash >> 6) & 63)))
+    }
+
+    #[inline(always)]
+    fn insert_vary(headers: &mut crate::HeaderMap, value: &[u8]) -> Result<(), crate::SecureError> {
+        headers.insert_known_prevalidated_no_compact(KnownHeader::Vary, value, true)
+    }
+
+    enum VaryHeapOutcome {
+        Star,
+        Merged(alloc::vec::Vec<u8>),
+    }
+
+    struct VarySpillState<'s> {
+        prefix: &'s [u8],
+        prefix_spans: &'s [(u16, u16)],
+        seen_cors_mask: u8,
+        seen_bloom: u64,
+        vary_mask: usize,
+        seed: u64,
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn collect_vary_heap<'a>(state: VarySpillState<'_>, first_tok: Option<&'a [u8]>, mut current_rest: &'a [u8], mut remaining_headers: impl Iterator<Item = &'a [u8]>) -> VaryHeapOutcome {
+        let (mut seen_cors_mask, mut seen_bloom, seed) = (state.seen_cors_mask, state.seen_bloom, state.seed);
+        let mut merged = alloc::vec::Vec::with_capacity(state.prefix.len().saturating_add(128));
+        merged.extend_from_slice(state.prefix);
+        let mut spans: alloc::vec::Vec<(usize, usize)> = state.prefix_spans.iter().map(|&(s, e)| (s as usize, e as usize)).collect();
+        let mut hash_tab = crate::arena::IndexTable::new_seeded(seed);
+        let mut push_tok = |tok: &[u8]| -> bool {
+            if tok == b"*" {
+                return true;
+            }
+            let (h, bloom_bits) = vary_bloom_hash(tok, seed);
+            let dup = if (seen_bloom & bloom_bits) != bloom_bits {
+                false
+            } else if !hash_tab.is_empty() {
+                hash_tab.find(h, |i| crate::eq_ascii_ci_fast(&merged[spans[i].0..spans[i].1], tok)).is_some()
+            } else {
+                spans.iter().any(|&(s, e)| crate::eq_ascii_ci_fast(&merged[s..e], tok))
+            };
+            if !dup {
+                seen_bloom |= bloom_bits;
+                seen_cors_mask |= vary_cors_bit(tok);
+                if !merged.is_empty() {
+                    merged.extend_from_slice(b", ");
+                }
+                let start = merged.len();
+                merged.extend_from_slice(tok);
+                let idx = spans.len();
+                spans.push((start, merged.len()));
+                if hash_tab.is_empty() && spans.len() >= 16 {
+                    hash_tab = crate::arena::IndexTable::with_capacity(spans.len() * 2, seed);
+                    for (i, &(s, e)) in spans.iter().enumerate() {
+                        let hi = crate::_swar::hash_bytes_wy::<true>(&merged[s..e], seed);
+                        let _ = hash_tab.insert(hi, i, |j| crate::eq_ascii_ci_fast(&merged[spans[j].0..spans[j].1], &merged[s..e]));
+                    }
+                } else if !hash_tab.is_empty() {
+                    let _ = hash_tab.insert(h, idx, |j| crate::eq_ascii_ci_fast(&merged[spans[j].0..spans[j].1], tok));
+                }
+            }
+            false
+        };
+        if let Some(tok) = first_tok
+            && push_tok(tok)
+        {
+            return VaryHeapOutcome::Star;
+        }
+        loop {
+            while let Some(tok) = next_comma_tok(&mut current_rest) {
+                if push_tok(tok) {
+                    return VaryHeapOutcome::Star;
+                }
+            }
+            let Some(next_raw) = remaining_headers.next() else {
+                break;
+            };
+            current_rest = next_raw;
+        }
+        let missing_cors = (state.vary_mask as u8) & !seen_cors_mask;
+        if missing_cors != 0 {
+            if !merged.is_empty() {
+                merged.extend_from_slice(b", ");
+            }
+            merged.extend_from_slice(vary_lut_slice(missing_cors as usize));
+        }
+        VaryHeapOutcome::Merged(merged)
+    }
+
+    pub(super) fn apply_vary_headers(headers: &mut crate::HeaderMap, vary_mask: usize) -> Result<(), crate::SecureError> {
+        if vary_mask == 0 {
+            return Ok(());
+        }
+        if !headers.contains_key(KnownHeader::Vary) {
+            return insert_vary(headers, vary_lut_slice(vary_mask));
+        }
+        let seed = crate::_swar::next_intmap_seed();
+        let (mut stack_buf, mut stack_len) = ([0u8; 256], 0usize);
+        let (mut stack_spans, mut span_len) = ([(0u16, 0u16); 16], 0usize);
+        let (mut vary_count, mut first_raw_exact_star, mut first_raw_len, mut first_raw_eq_stack) = (0usize, false, 0usize, false);
+        let (mut seen_cors_mask, mut seen_bloom, mut existing_has_star, mut has_dup) = (0u8, 0u64, false, false);
+        let mut heap_outcome: Option<VaryHeapOutcome> = None;
+        {
+            let mut iter = headers.get_all(KnownHeader::Vary);
+            let mut first_raw: &[u8] = b"";
+            while let Some(raw) = iter.next() {
+                vary_count += 1;
+                if vary_count == 1 {
+                    first_raw = raw;
+                    first_raw_len = raw.len();
+                    if trim_ows(raw) == b"*" {
+                        first_raw_exact_star = true;
+                        existing_has_star = true;
+                        break;
+                    }
+                }
+                let mut rest = raw;
+                while let Some(tok) = next_comma_tok(&mut rest) {
+                    if tok == b"*" {
+                        existing_has_star = true;
+                        break;
+                    }
+                    let (_, bloom_bits) = vary_bloom_hash(tok, seed);
+                    let dup = (seen_bloom & bloom_bits) == bloom_bits && stack_spans[..span_len].iter().any(|&(s, e)| crate::eq_ascii_ci_fast(&stack_buf[s as usize..e as usize], tok));
+                    if dup {
+                        has_dup = true;
+                    } else {
+                        let sep = usize::from(stack_len > 0) * 2;
+                        if span_len >= stack_spans.len() || stack_len + sep + tok.len() > stack_buf.len() {
+                            let spill = VarySpillState { prefix: &stack_buf[..stack_len], prefix_spans: &stack_spans[..span_len], seen_cors_mask, seen_bloom, vary_mask, seed };
+                            heap_outcome = Some(collect_vary_heap(spill, Some(tok), rest, &mut iter));
+                            break;
+                        }
+                        seen_bloom |= bloom_bits;
+                        seen_cors_mask |= vary_cors_bit(tok);
+                        if sep != 0 {
+                            stack_buf[stack_len..stack_len + 2].copy_from_slice(b", ");
+                            stack_len += 2;
+                        }
+                        let start = stack_len;
+                        stack_buf[start..start + tok.len()].copy_from_slice(tok);
+                        stack_len += tok.len();
+                        stack_spans[span_len] = (start as u16, stack_len as u16);
+                        span_len += 1;
+                    }
+                }
+                if existing_has_star || heap_outcome.is_some() {
+                    break;
+                }
+            }
+            if !existing_has_star && heap_outcome.is_none() && vary_count == 1 && !has_dup && first_raw_len == stack_len {
+                first_raw_eq_stack = first_raw == &stack_buf[..stack_len];
+            }
+        }
+        if let Some(outcome) = heap_outcome {
+            return match outcome {
+                VaryHeapOutcome::Star => insert_vary(headers, b"*"),
+                VaryHeapOutcome::Merged(merged) if merged.is_empty() => Ok(()),
+                VaryHeapOutcome::Merged(merged) => insert_vary(headers, &merged),
+            };
+        }
+        if existing_has_star {
+            if vary_count == 1 && first_raw_exact_star && headers.get_all(KnownHeader::Vary).nth(1).is_none() {
+                return Ok(());
+            }
+            return insert_vary(headers, b"*");
+        }
+        let missing_cors = (vary_mask as u8) & !seen_cors_mask;
+        if missing_cors == 0 {
+            if stack_len == 0 || (vary_count == 1 && !has_dup && first_raw_eq_stack) {
+                return Ok(());
+            }
+            return insert_vary(headers, &stack_buf[..stack_len]);
+        }
+        let extra = vary_lut_slice(missing_cors as usize);
+        let sep = usize::from(stack_len > 0) * 2;
+        let total = stack_len + sep + extra.len();
+        if total > stack_buf.len() {
+            let mut merged = alloc::vec::Vec::with_capacity(total);
+            merged.extend_from_slice(&stack_buf[..stack_len]);
+            if sep != 0 {
+                merged.extend_from_slice(b", ");
+            }
+            merged.extend_from_slice(extra);
+            return insert_vary(headers, &merged);
+        }
+        if sep != 0 {
+            stack_buf[stack_len..stack_len + 2].copy_from_slice(b", ");
+            stack_len += 2;
+        }
+        stack_buf[stack_len..total].copy_from_slice(extra);
+        insert_vary(headers, &stack_buf[..total])
+    }
+
+    #[derive(Clone, Copy)]
+    pub(super) enum StagedCorsVal {
+        Static(&'static [u8]),
+        Span(crate::Span),
+    }
+
+    #[inline]
+    pub(super) fn stage_header_list(prefix: Option<&[u8]>, names: &[&[u8]], allow_wildcard_prefix: bool, buf: &mut alloc::vec::Vec<u8>) -> Result<crate::Span, crate::SecureError> {
+        let off = buf.len();
+        let mut first = true;
+        if let Some(p) = prefix {
+            buf.extend_from_slice(p);
+            first = false;
+        }
+        for &name in names {
+            if !is_tchar(name) || (name == b"*" && (allow_wildcard_prefix || names.len() > 1)) {
+                return Err(crate::SecureError::MalformedHeaderValue);
+            }
+            if !first {
+                buf.extend_from_slice(b", ");
+            }
+            first = false;
+            buf.extend_from_slice(name);
+        }
+        let len = buf.len() - off;
+        ensure!(off <= u32::MAX as usize && len <= u32::MAX as usize, crate::SecureError::TooLarge);
+        Ok(crate::Span { off: off as u32, len: len as u32 })
+    }
+
+    #[inline]
+    pub(super) fn insert_staged_cors_val(headers: &mut crate::HeaderMap, key: KnownHeader, val: StagedCorsVal) -> Result<(), crate::SecureError> {
+        match val {
+            StagedCorsVal::Static(bytes) => headers.insert_known_prevalidated_no_compact(key, bytes, true),
+            StagedCorsVal::Span(span) => headers.insert_known_staged_no_compact(key, span, true),
+        }
+    }
 }
+#[cfg(feature = "alloc")]
+use alloc_helpers::{apply_vary_headers, build_dynamic_ci_index, insert_staged_cors_val, stage_header_list, StagedCorsVal};
 #[doc = "Response header directives produced by [`CorsPolicy::evaluate_actual`] or [`CorsPolicy::evaluate_preflight`]."]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CorsDecision<'a> {
@@ -820,312 +1110,6 @@ pub struct CorsDecision<'a> {
     pub vary_request_private_network: bool,
 }
 static AUTH_HEADER_SLICE: [&[u8]; 1] = [b"Authorization"];
-#[cfg(feature = "alloc")]
-static VARY_PACKED: ([u8; 858], [(u16, u8); 16]) = {
-    const PARTS: [&[u8]; 4] = [b"Origin", b"Access-Control-Request-Method", b"Access-Control-Request-Headers", b"Access-Control-Request-Private-Network"];
-    let mut pool = [0u8; 858];
-    let mut spans = [(0u16, 0u8); 16];
-    let mut pos = 0usize;
-    let mut mask = 0usize;
-    while mask < 16 {
-        let start = pos;
-        let mut first = true;
-        let mut bit = 0usize;
-        while bit < 4 {
-            if (mask & (1 << bit)) != 0 {
-                if !first {
-                    pool[pos] = b',';
-                    pool[pos + 1] = b' ';
-                    pos += 2;
-                }
-                first = false;
-                let p = PARTS[bit];
-                let mut k = 0usize;
-                while k < p.len() {
-                    pool[pos] = p[k];
-                    pos += 1;
-                    k += 1;
-                }
-            }
-            bit += 1;
-        }
-        spans[mask] = (start as u16, (pos - start) as u8);
-        mask += 1;
-    }
-    (pool, spans)
-};
-#[cfg(feature = "alloc")]
-#[inline(always)]
-fn vary_lut_slice(mask: usize) -> &'static [u8] {
-    let (off, len) = VARY_PACKED.1[mask];
-    &VARY_PACKED.0[off as usize..off as usize + len as usize]
-}
-#[cfg(feature = "alloc")]
-#[inline]
-fn vary_cors_bit(tok: &[u8]) -> u8 {
-    match tok.len() {
-        6 if crate::eq_ascii_ci_fast(tok, b"Origin") => 1 << 0,
-        29 if crate::eq_ascii_ci_fast(tok, b"Access-Control-Request-Method") => 1 << 1,
-        30 if crate::eq_ascii_ci_fast(tok, b"Access-Control-Request-Headers") => 1 << 2,
-        38 if crate::eq_ascii_ci_fast(tok, b"Access-Control-Request-Private-Network") => 1 << 3,
-        _ => 0,
-    }
-}
-#[cfg(feature = "alloc")]
-enum VaryHeapOutcome {
-    Star,
-    Merged(alloc::vec::Vec<u8>),
-}
-
-#[cfg(feature = "alloc")]
-struct VarySpillState<'s> {
-    prefix: &'s [u8],
-    prefix_spans: &'s [(u16, u16)],
-    seen_cors_mask: u8,
-    seen_bloom: u64,
-    vary_mask: usize,
-    seed: u64,
-}
-
-#[cfg(feature = "alloc")]
-#[cold]
-#[inline(never)]
-fn collect_vary_heap<'a>(state: VarySpillState<'_>, first_tok: Option<&'a [u8]>, mut current_rest: &'a [u8], mut remaining_headers: impl Iterator<Item = &'a [u8]>) -> VaryHeapOutcome {
-    let mut seen_cors_mask = state.seen_cors_mask;
-    let mut seen_bloom = state.seen_bloom;
-    let seed = state.seed;
-    let mut merged = alloc::vec::Vec::with_capacity(state.prefix.len().saturating_add(128));
-    merged.extend_from_slice(state.prefix);
-    let mut spans: alloc::vec::Vec<(usize, usize)> = alloc::vec::Vec::with_capacity(state.prefix_spans.len().saturating_add(16));
-    for &(s, e) in state.prefix_spans {
-        spans.push((s as usize, e as usize));
-    }
-    let mut hash_tab = crate::arena::IndexTable::new_seeded(seed);
-    let push_tok = |tok: &[u8], merged: &mut alloc::vec::Vec<u8>, spans: &mut alloc::vec::Vec<(usize, usize)>, hash_tab: &mut crate::arena::IndexTable, seen_bloom: &mut u64, seen_cors_mask: &mut u8| -> bool {
-        if tok == b"*" {
-            return true;
-        }
-        let h = crate::_swar::hash_bytes_wy::<true>(tok, seed);
-        let bloom_bits = (1u64 << (h & 63)) | (1u64 << ((h >> 6) & 63));
-        let dup = if (*seen_bloom & bloom_bits) != bloom_bits {
-            false
-        } else if !hash_tab.is_empty() {
-            hash_tab
-                .find(h, |i| {
-                    let (s, e) = spans[i];
-                    crate::eq_ascii_ci_fast(&merged[s..e], tok)
-                })
-                .is_some()
-        } else {
-            spans.iter().any(|&(s, e)| crate::eq_ascii_ci_fast(&merged[s..e], tok))
-        };
-        if !dup {
-            *seen_bloom |= bloom_bits;
-            *seen_cors_mask |= vary_cors_bit(tok);
-            if !merged.is_empty() {
-                merged.extend_from_slice(b", ");
-            }
-            let start = merged.len();
-            merged.extend_from_slice(tok);
-            let idx = spans.len();
-            spans.push((start, merged.len()));
-            if hash_tab.is_empty() && spans.len() >= 16 {
-                *hash_tab = crate::arena::IndexTable::with_capacity(spans.len() * 2, seed);
-                for (i, &(s, e)) in spans.iter().enumerate() {
-                    let hi = crate::_swar::hash_bytes_wy::<true>(&merged[s..e], seed);
-                    let _ = hash_tab.insert(hi, i, |j| {
-                        let (sj, ej) = spans[j];
-                        crate::eq_ascii_ci_fast(&merged[sj..ej], &merged[s..e])
-                    });
-                }
-            } else if !hash_tab.is_empty() {
-                let _ = hash_tab.insert(h, idx, |j| {
-                    let (sj, ej) = spans[j];
-                    crate::eq_ascii_ci_fast(&merged[sj..ej], tok)
-                });
-            }
-        }
-        false
-    };
-    if let Some(tok) = first_tok
-        && push_tok(tok, &mut merged, &mut spans, &mut hash_tab, &mut seen_bloom, &mut seen_cors_mask)
-    {
-        return VaryHeapOutcome::Star;
-    }
-    loop {
-        while let Some(tok) = next_comma_tok(&mut current_rest) {
-            if push_tok(tok, &mut merged, &mut spans, &mut hash_tab, &mut seen_bloom, &mut seen_cors_mask) {
-                return VaryHeapOutcome::Star;
-            }
-        }
-        let Some(next_raw) = remaining_headers.next() else {
-            break;
-        };
-        current_rest = next_raw;
-    }
-    let missing_cors = (state.vary_mask as u8) & !seen_cors_mask;
-    if missing_cors != 0 {
-        if !merged.is_empty() {
-            merged.extend_from_slice(b", ");
-        }
-        merged.extend_from_slice(vary_lut_slice(missing_cors as usize));
-    }
-    VaryHeapOutcome::Merged(merged)
-}
-
-#[cfg(feature = "alloc")]
-fn apply_vary_headers(headers: &mut crate::HeaderMap, vary_mask: usize) -> Result<(), crate::SecureError> {
-    if vary_mask == 0 {
-        return Ok(());
-    }
-    if !headers.contains_key(KnownHeader::Vary) {
-        return headers.insert_known_prevalidated_no_compact(KnownHeader::Vary, vary_lut_slice(vary_mask), true);
-    }
-    let seed = crate::_swar::next_intmap_seed();
-    let mut stack_buf = [0u8; 256];
-    let mut stack_len = 0usize;
-    let mut stack_spans = [(0u16, 0u16); 16];
-    let mut span_len = 0usize;
-    let mut vary_count = 0usize;
-    let mut first_raw_exact_star = false;
-    let mut first_raw_len = 0usize;
-    let mut first_raw_eq_stack = false;
-    let mut seen_cors_mask = 0u8;
-    let mut seen_bloom = 0u64;
-    let mut existing_has_star = false;
-    let mut has_dup = false;
-    let mut heap_outcome: Option<VaryHeapOutcome> = None;
-    {
-        let mut iter = headers.get_all(KnownHeader::Vary);
-        let mut first_raw: &[u8] = b"";
-        while let Some(raw) = iter.next() {
-            vary_count += 1;
-            if vary_count == 1 {
-                first_raw = raw;
-                first_raw_len = raw.len();
-                if trim_ows(raw) == b"*" {
-                    first_raw_exact_star = true;
-                    existing_has_star = true;
-                    break;
-                }
-            }
-            let mut rest = raw;
-            while let Some(tok) = next_comma_tok(&mut rest) {
-                if tok == b"*" {
-                    existing_has_star = true;
-                    break;
-                }
-                let h = crate::_swar::hash_bytes_wy::<true>(tok, seed);
-                let bloom_bits = (1u64 << (h & 63)) | (1u64 << ((h >> 6) & 63));
-                let dup = (seen_bloom & bloom_bits) == bloom_bits && stack_spans[..span_len].iter().any(|&(s, e)| crate::eq_ascii_ci_fast(&stack_buf[s as usize..e as usize], tok));
-                if dup {
-                    has_dup = true;
-                } else {
-                    let sep = usize::from(stack_len > 0) * 2;
-                    if span_len >= stack_spans.len() || stack_len + sep + tok.len() > stack_buf.len() {
-                        let spill = VarySpillState { prefix: &stack_buf[..stack_len], prefix_spans: &stack_spans[..span_len], seen_cors_mask, seen_bloom, vary_mask, seed };
-                        heap_outcome = Some(collect_vary_heap(spill, Some(tok), rest, &mut iter));
-                        break;
-                    }
-                    seen_bloom |= bloom_bits;
-                    seen_cors_mask |= vary_cors_bit(tok);
-                    if sep != 0 {
-                        stack_buf[stack_len] = b',';
-                        stack_buf[stack_len + 1] = b' ';
-                        stack_len += 2;
-                    }
-                    let start = stack_len;
-                    stack_buf[start..start + tok.len()].copy_from_slice(tok);
-                    stack_len += tok.len();
-                    stack_spans[span_len] = (start as u16, stack_len as u16);
-                    span_len += 1;
-                }
-            }
-            if existing_has_star || heap_outcome.is_some() {
-                break;
-            }
-        }
-        if !existing_has_star && heap_outcome.is_none() && vary_count == 1 && !has_dup && first_raw_len == stack_len {
-            first_raw_eq_stack = first_raw == &stack_buf[..stack_len];
-        }
-    }
-    if let Some(outcome) = heap_outcome {
-        return match outcome {
-            VaryHeapOutcome::Star => headers.insert_known_prevalidated_no_compact(KnownHeader::Vary, b"*", true),
-            VaryHeapOutcome::Merged(merged) if merged.is_empty() => Ok(()),
-            VaryHeapOutcome::Merged(merged) => headers.insert_known_prevalidated_no_compact(KnownHeader::Vary, &merged, true),
-        };
-    }
-    if existing_has_star {
-        if vary_count == 1 && first_raw_exact_star && headers.get_all(KnownHeader::Vary).nth(1).is_none() {
-            return Ok(());
-        }
-        return headers.insert_known_prevalidated_no_compact(KnownHeader::Vary, b"*", true);
-    }
-    let missing_cors = (vary_mask as u8) & !seen_cors_mask;
-    if missing_cors == 0 {
-        if stack_len == 0 || (vary_count == 1 && !has_dup && first_raw_eq_stack) {
-            return Ok(());
-        }
-        return headers.insert_known_prevalidated_no_compact(KnownHeader::Vary, &stack_buf[..stack_len], true);
-    }
-    let extra = vary_lut_slice(missing_cors as usize);
-    let sep = usize::from(stack_len > 0) * 2;
-    if stack_len + sep + extra.len() > stack_buf.len() {
-        let mut merged = alloc::vec::Vec::with_capacity(stack_len + sep + extra.len());
-        merged.extend_from_slice(&stack_buf[..stack_len]);
-        if sep != 0 {
-            merged.extend_from_slice(b", ");
-        }
-        merged.extend_from_slice(extra);
-        return headers.insert_known_prevalidated_no_compact(KnownHeader::Vary, &merged, true);
-    }
-    if sep != 0 {
-        stack_buf[stack_len] = b',';
-        stack_buf[stack_len + 1] = b' ';
-        stack_len += 2;
-    }
-    stack_buf[stack_len..stack_len + extra.len()].copy_from_slice(extra);
-    stack_len += extra.len();
-    headers.insert_known_prevalidated_no_compact(KnownHeader::Vary, &stack_buf[..stack_len], true)
-}
-#[cfg(feature = "alloc")]
-#[derive(Clone, Copy)]
-enum StagedCorsVal {
-    Static(&'static [u8]),
-    Span(crate::Span),
-}
-#[cfg(feature = "alloc")]
-#[inline]
-fn stage_header_list(prefix: Option<&[u8]>, names: &[&[u8]], allow_wildcard_prefix: bool, buf: &mut alloc::vec::Vec<u8>) -> Result<crate::Span, crate::SecureError> {
-    let off = buf.len();
-    let mut first = true;
-    if let Some(p) = prefix {
-        buf.extend_from_slice(p);
-        first = false;
-    }
-    for &name in names {
-        if !is_tchar(name) || (name == b"*" && (allow_wildcard_prefix || names.len() > 1)) {
-            return Err(crate::SecureError::MalformedHeaderValue);
-        }
-        if !first {
-            buf.extend_from_slice(b", ");
-        }
-        first = false;
-        buf.extend_from_slice(name);
-    }
-    let len = buf.len() - off;
-    ensure!(off <= u32::MAX as usize && len <= u32::MAX as usize, crate::SecureError::TooLarge);
-    Ok(crate::Span { off: off as u32, len: len as u32 })
-}
-#[cfg(feature = "alloc")]
-#[inline]
-fn insert_staged_cors_val(headers: &mut crate::HeaderMap, key: KnownHeader, val: StagedCorsVal) -> Result<(), crate::SecureError> {
-    match val {
-        StagedCorsVal::Static(bytes) => headers.insert_known_prevalidated_no_compact(key, bytes, true),
-        StagedCorsVal::Span(span) => headers.insert_known_staged_no_compact(key, span, true),
-    }
-}
 impl CorsDecision<'_> {
     #[doc = "Writes all CORS response headers (`Access-Control-*` and `Vary`) represented by this decision into `headers`."]
     #[cfg(feature = "alloc")]
@@ -1573,7 +1557,7 @@ impl<'a> CorsPolicy<'a> {
     where
         'a: 'b,
     {
-        self.evaluate_preflight_with(origin, req_method, req_headers, None, |l, t| self.origin_list_contains(l, t), |h| self.custom_header_allowed(h))
+        self.evaluate_preflight_with_pna(origin, req_method, req_headers, None)
     }
     #[doc = "Evaluates a CORS `OPTIONS` preflight request including an optional `Access-Control-Request-Private-Network` header."]
     #[inline]
@@ -1614,7 +1598,7 @@ impl<'a> CompiledCorsPolicy<'a> {
     where
         'a: 'b,
     {
-        self.policy.evaluate_preflight_with(origin, req_method, req_headers, None, |l, t| self.origin_list_contains(l, t), |h| self.custom_header_allowed(h))
+        self.evaluate_preflight_with_pna(origin, req_method, req_headers, None)
     }
     #[doc = "Evaluates a CORS `OPTIONS` preflight request including `Access-Control-Request-Private-Network` using the pre-compiled lookup tables."]
     #[inline]

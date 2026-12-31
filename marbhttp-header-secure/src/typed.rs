@@ -230,7 +230,7 @@ macro_rules! def_validated_slice_header {
             /// Transactionally encodes the validated wire bytes into `out`.
             #[inline]
             pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
-                crate::sink::write_atomic(out, |s| s.try_extend_from_slice(self.0))
+                crate::sink::write_atomic_slice(out, self.0)
             }
         }
 

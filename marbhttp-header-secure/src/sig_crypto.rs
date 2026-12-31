@@ -381,22 +381,32 @@ impl Fe {
 
     #[inline]
     const fn carry(mut h: [u64; 5]) -> Self {
-        let mut c = h[0] >> 51;
-        h[0] &= MASK51;
-        h[1] += c;
-        c = h[1] >> 51;
-        h[1] &= MASK51;
-        h[2] += c;
-        c = h[2] >> 51;
-        h[2] &= MASK51;
-        h[3] += c;
-        c = h[3] >> 51;
-        h[3] &= MASK51;
-        h[4] += c;
-        c = h[4] >> 51;
+        let mut i = 0usize;
+        while i < 4 {
+            h[i + 1] += h[i] >> 51;
+            h[i] &= MASK51;
+            i += 1;
+        }
+        h[0] += (h[4] >> 51) * 19;
         h[4] &= MASK51;
-        h[0] += c * 19;
         Self(h)
+    }
+
+    #[inline(always)]
+    fn reduce_u128([mut t0, mut t1, mut t2, mut t3, mut t4]: [u128; 5]) -> Self {
+        let mut r0 = (t0 as u64) & MASK51;
+        t1 += t0 >> 51;
+        let mut r1 = (t1 as u64) & MASK51;
+        t2 += t1 >> 51;
+        let r2 = (t2 as u64) & MASK51;
+        t3 += t2 >> 51;
+        let r3 = (t3 as u64) & MASK51;
+        t4 += t3 >> 51;
+        let r4 = (t4 as u64) & MASK51;
+        t0 = (r0 as u128) + (t4 >> 51) * 19;
+        r0 = (t0 as u64) & MASK51;
+        r1 += (t0 >> 51) as u64;
+        Self([r0, r1, r2, r3, r4])
     }
 
     #[inline]
@@ -420,25 +430,13 @@ impl Fe {
         let [b0, b1, b2, b3, b4] = [rhs.0[0] as u128, rhs.0[1] as u128, rhs.0[2] as u128, rhs.0[3] as u128, rhs.0[4] as u128];
         let [b1_19, b2_19, b3_19, b4_19] = [b1 * 19, b2 * 19, b3 * 19, b4 * 19];
 
-        let mut t0 = a0 * b0 + a1 * b4_19 + a2 * b3_19 + a3 * b2_19 + a4 * b1_19;
-        let mut t1 = a0 * b1 + a1 * b0 + a2 * b4_19 + a3 * b3_19 + a4 * b2_19;
-        let mut t2 = a0 * b2 + a1 * b1 + a2 * b0 + a3 * b4_19 + a4 * b3_19;
-        let mut t3 = a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0 + a4 * b4_19;
-        let mut t4 = a0 * b4 + a1 * b3 + a2 * b2 + a3 * b1 + a4 * b0;
-
-        let mut r0 = (t0 as u64) & MASK51;
-        t1 += t0 >> 51;
-        let mut r1 = (t1 as u64) & MASK51;
-        t2 += t1 >> 51;
-        let r2 = (t2 as u64) & MASK51;
-        t3 += t2 >> 51;
-        let r3 = (t3 as u64) & MASK51;
-        t4 += t3 >> 51;
-        let r4 = (t4 as u64) & MASK51;
-        t0 = (r0 as u128) + (t4 >> 51) * 19;
-        r0 = (t0 as u64) & MASK51;
-        r1 += (t0 >> 51) as u64;
-        Self([r0, r1, r2, r3, r4])
+        Self::reduce_u128([
+            a0 * b0 + a1 * b4_19 + a2 * b3_19 + a3 * b2_19 + a4 * b1_19,
+            a0 * b1 + a1 * b0 + a2 * b4_19 + a3 * b3_19 + a4 * b2_19,
+            a0 * b2 + a1 * b1 + a2 * b0 + a3 * b4_19 + a4 * b3_19,
+            a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0 + a4 * b4_19,
+            a0 * b4 + a1 * b3 + a2 * b2 + a3 * b1 + a4 * b0,
+        ])
     }
 
     #[inline]
@@ -447,25 +445,7 @@ impl Fe {
         let [a0_2, a1_2, a3_19, a4_19] = [a0 * 2, a1 * 2, a3 * 19, a4 * 19];
         let [a3_38, a4_38] = [a3_19 * 2, a4_19 * 2];
 
-        let mut t0 = a0 * a0 + a1 * a4_38 + a2 * a3_38;
-        let mut t1 = a0_2 * a1 + a2 * a4_38 + a3 * a3_19;
-        let mut t2 = a0_2 * a2 + a1 * a1 + a3 * a4_38;
-        let mut t3 = a0_2 * a3 + a1_2 * a2 + a4 * a4_19;
-        let mut t4 = a0_2 * a4 + a1_2 * a3 + a2 * a2;
-
-        let mut r0 = (t0 as u64) & MASK51;
-        t1 += t0 >> 51;
-        let mut r1 = (t1 as u64) & MASK51;
-        t2 += t1 >> 51;
-        let r2 = (t2 as u64) & MASK51;
-        t3 += t2 >> 51;
-        let r3 = (t3 as u64) & MASK51;
-        t4 += t3 >> 51;
-        let r4 = (t4 as u64) & MASK51;
-        t0 = (r0 as u128) + (t4 >> 51) * 19;
-        r0 = (t0 as u64) & MASK51;
-        r1 += (t0 >> 51) as u64;
-        Self([r0, r1, r2, r3, r4])
+        Self::reduce_u128([a0 * a0 + a1 * a4_38 + a2 * a3_38, a0_2 * a1 + a2 * a4_38 + a3 * a3_19, a0_2 * a2 + a1 * a1 + a3 * a4_38, a0_2 * a3 + a1_2 * a2 + a4 * a4_19, a0_2 * a4 + a1_2 * a3 + a2 * a2])
     }
 
     fn sq_n(mut self, n: usize) -> Self {
@@ -512,29 +492,17 @@ impl Fe {
         q = (h[4] + q) >> 51;
 
         h[0] += 19 * q;
-        let mut c = h[0] >> 51;
-        h[0] &= MASK51;
-        h[1] += c;
-        c = h[1] >> 51;
-        h[1] &= MASK51;
-        h[2] += c;
-        c = h[2] >> 51;
-        h[2] &= MASK51;
-        h[3] += c;
-        c = h[3] >> 51;
-        h[3] &= MASK51;
-        h[4] += c;
+        for i in 0..4 {
+            h[i + 1] += h[i] >> 51;
+            h[i] &= MASK51;
+        }
         h[4] &= MASK51;
 
         let mut out = [0u8; 32];
-        let w0 = h[0] | (h[1] << 51);
-        let w1 = (h[1] >> 13) | (h[2] << 38);
-        let w2 = (h[2] >> 26) | (h[3] << 25);
-        let w3 = (h[3] >> 39) | (h[4] << 12);
-        out[0..8].copy_from_slice(&w0.to_le_bytes());
-        out[8..16].copy_from_slice(&w1.to_le_bytes());
-        out[16..24].copy_from_slice(&w2.to_le_bytes());
-        out[24..32].copy_from_slice(&w3.to_le_bytes());
+        let words = [h[0] | (h[1] << 51), (h[1] >> 13) | (h[2] << 38), (h[2] >> 26) | (h[3] << 25), (h[3] >> 39) | (h[4] << 12)];
+        for (i, w) in words.iter().enumerate() {
+            out[i * 8..(i + 1) * 8].copy_from_slice(&w.to_le_bytes());
+        }
         out
     }
 
@@ -544,10 +512,7 @@ impl Fe {
         let sign = bytes[31] >> 7;
         let mut b = *bytes;
         b[31] &= 0x7f;
-        let w0 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-        let w1 = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
-        let w2 = u64::from_le_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]);
-        let w3 = u64::from_le_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]);
+        let [w0, w1, w2, w3] = bytes32_to_limbs4(&b);
 
         let h0 = w0 & MASK51;
         let h1 = ((w0 >> 51) | (w1 << 13)) & MASK51;

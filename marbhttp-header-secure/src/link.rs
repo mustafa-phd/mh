@@ -341,10 +341,7 @@ impl<'a> Link<'a> {
     #[doc = "Transactionally encodes this [`Link`] header value into `out`."]
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, LinkError> {
-        write_atomic(out, |s| {
-            s.try_extend_from_slice(self.raw)?;
-            Ok(())
-        })
+        crate::sink::write_atomic_slice(out, self.raw)
     }
 }
 

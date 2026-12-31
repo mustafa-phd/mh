@@ -673,7 +673,7 @@ macro_rules! def_csp_header {
             /// Transactionally encodes the validated CSP wire bytes into `out`.
             #[inline]
             pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
-                write_atomic(out, |s| s.try_extend_from_slice(self.raw))
+                crate::sink::write_atomic_slice(out, self.raw)
             }
         }
 
@@ -757,11 +757,6 @@ fn write_directive_dyn(out: &mut dyn ByteSink, need_semi: bool, name: &[u8], sou
     Ok(())
 }
 
-#[inline]
-fn write_directive_inner<S: ByteSink + ?Sized>(out: &mut S, need_semi: bool, name: &[u8], sources: &[CspSource<'_>], extra: Option<CspSource<'_>>) -> Result<(), CspError> {
-    write_directive_dyn(&mut crate::sink::DynSinkRef(out), need_semi, name, sources, extra)
-}
-
 /// Injection-safe streaming W3C CSP Level 3 header builder writing atomically into any [`ByteSink`].
 pub struct CspBuilder<'s, S: ByteSink + ?Sized> {
     out: &'s mut S,
@@ -792,7 +787,7 @@ impl<'s, S: ByteSink + ?Sized> CspBuilder<'s, S> {
 
     #[inline(always)]
     fn write_directive(&mut self, name: &[u8], sources: &[CspSource<'_>], extra: Option<CspSource<'_>>) -> Result<&mut Self, CspError> {
-        write_directive_inner(self.out, self.has_directive_in_policy, name, sources, extra)?;
+        write_directive_dyn(&mut crate::sink::DynSinkRef(self.out), self.has_directive_in_policy, name, sources, extra)?;
         self.has_directive_in_policy = true;
         self.has_policy = true;
         Ok(self)
@@ -856,5 +851,5 @@ pub const DEFAULT_STRICT_POLICY: &[u8] =
 /// Transactionally writes the `helmet`-compatible strict default CSP baseline policy into `out`.
 #[inline]
 pub fn encode_default_policy<S: ByteSink + ?Sized>(out: &mut S) -> Result<usize, CspError> {
-    write_atomic(out, |s| Ok(s.try_extend_from_slice(DEFAULT_STRICT_POLICY)?))
+    crate::sink::write_atomic_slice(out, DEFAULT_STRICT_POLICY)
 }

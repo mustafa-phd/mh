@@ -17,7 +17,12 @@
 //! assert_eq!(ts.get(b"rojo"), Some(b"00f067aa0ba902b7".as_slice()));
 //! ```
 
-use crate::{_swar::HEX_LOWER, doc_err_enum, ensure, lower_hex_byte, read_le_u64, sink::write_atomic, swar_out8, trim_ows, ByteSink, CombinableTypedHeader};
+use crate::{
+    _swar::HEX_LOWER,
+    doc_err_enum, ensure, lower_hex_byte, read_le_u64,
+    sink::{write_atomic, write_atomic_slice, write_separated},
+    swar_out8, trim_ows, ByteSink, CombinableTypedHeader,
+};
 
 /// Maximum number of list members permitted in a W3C `tracestate` header (32).
 pub const MAX_TRACESTATE_MEMBERS: usize = 32;
@@ -161,8 +166,7 @@ impl Traceparent {
         ensure!(self.trace_id != [0u8; 16], TraceContextError::ZeroTraceId);
         ensure!(self.parent_id != [0u8; 8], TraceContextError::ZeroParentId);
         let mut buf = [0u8; 55];
-        let formatted = self.format_into(&mut buf);
-        write_atomic(out, |s| Ok(s.try_extend_from_slice(formatted)?))
+        write_atomic_slice(out, self.format_into(&mut buf))
     }
 }
 
@@ -386,15 +390,11 @@ impl<'a> Tracestate<'a> {
             out.reserve(total);
         }
         write_atomic(out, |s| {
-            for (idx, &(k, v)) in self.as_slice().iter().enumerate() {
-                if idx > 0 {
-                    s.try_push(b',')?;
-                }
-                s.try_extend_from_slice(k)?;
-                s.try_push(b'=')?;
-                s.try_extend_from_slice(v)?;
-            }
-            Ok(())
+            write_separated(s, self.as_slice().iter().copied(), b",", |(k, v), dst| {
+                dst.try_extend_from_slice(k)?;
+                dst.try_push(b'=')?;
+                Ok::<(), TraceContextError>(dst.try_extend_from_slice(v)?)
+            })
         })
     }
 

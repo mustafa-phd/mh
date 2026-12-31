@@ -103,12 +103,7 @@ pub struct RedirectSanitizeConfig {
     pub strip_referer_on_downgrade: bool,
 }
 
-impl Default for RedirectSanitizeConfig {
-    #[inline]
-    fn default() -> Self {
-        Self::DEFAULT
-    }
-}
+crate::impl_default!(RedirectSanitizeConfig => Self::DEFAULT);
 
 impl RedirectSanitizeConfig {
     /// Strict default policy matching `reqwest` and `tower-http` (`strip_credentials`, `strip_sensitive_entries`, and `strip_referer_on_downgrade` all enabled).

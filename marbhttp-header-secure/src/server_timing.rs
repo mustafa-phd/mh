@@ -28,8 +28,10 @@
 //! ```
 
 use crate::{
-    cors::parse_origin, doc_err_enum, ensure, eq_ascii_ci_fast, is_ctl_byte, is_tchar, scan_quoted_checked, sink::write_atomic, skip_ows, split_byte_swar, trim_ows, write_quoted_escaped, write_raw_quoted, ByteSink,
-    TypedHeaderName,
+    cors::parse_origin,
+    doc_err_enum, ensure, eq_ascii_ci_fast, is_ctl_byte, is_tchar, scan_quoted_checked,
+    sink::{write_atomic, write_atomic_slice, write_separated},
+    skip_ows, split_byte_swar, trim_ows, write_quoted_escaped, write_raw_quoted, ByteSink, TypedHeaderName,
 };
 
 doc_err_enum! {
@@ -328,14 +330,10 @@ fn encode_server_timing_dyn(metrics: &[ServerTimingMetric<'_>], out: &mut dyn By
     ensure!(!metrics.is_empty(), ServerTimingError::Empty);
     let est: usize = metrics.iter().map(|m| m.name.len() + m.dur.map_or(0, |d| d.len() + 5) + m.desc.map_or(0, |d| d.len() + 8) + 2).sum();
     crate::sink::stage_atomic::<256, _>(out, est, |st| {
-        for (idx, m) in metrics.iter().enumerate() {
+        write_separated(st, metrics, b", ", |m, s| {
             m.validate_head()?;
-            if idx > 0 {
-                st.try_extend_from_slice(b", ")?;
-            }
-            m.write_validated(st)?;
-        }
-        Ok(())
+            m.write_validated(s)
+        })
     })
 }
 
@@ -399,7 +397,7 @@ impl<'a> ServerTiming<'a> {
     /// Transactionally encodes this validated `Server-Timing` header into `out`.
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, ServerTimingError> {
-        write_atomic(out, |s| Ok(s.try_extend_from_slice(self.raw)?))
+        write_atomic_slice(out, self.raw)
     }
 }
 
@@ -495,7 +493,7 @@ impl<'a> TimingAllowOrigin<'a> {
             Self::Any => b"*".as_slice(),
             Self::Origins(raw) => raw,
         };
-        write_atomic(out, |s| Ok(s.try_extend_from_slice(wire)?))
+        write_atomic_slice(out, wire)
     }
 }
 
@@ -512,16 +510,12 @@ fn encode_timing_allow_origin_dyn(origins: &[&[u8]], out: &mut dyn ByteSink) -> 
         out.reserve(est);
     }
     write_atomic(out, |s| {
-        for (i, &orig) in origins.iter().enumerate() {
+        write_separated(s, origins.iter().copied(), b", ", |orig, dst| {
             if orig != b"*" {
                 parse_origin(orig).map_err(|_| ServerTimingError::InvalidOrigin)?;
             }
-            if i > 0 {
-                s.try_extend_from_slice(b", ")?;
-            }
-            s.try_extend_from_slice(orig)?;
-        }
-        Ok(())
+            Ok(dst.try_extend_from_slice(orig)?)
+        })
     })
 }
 

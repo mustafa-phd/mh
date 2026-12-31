@@ -1011,12 +1011,7 @@ pub struct CookieRequestContext<'a> {
     pub partition_key: Option<&'a [u8]>,
 }
 
-impl Default for CookieRequestContext<'_> {
-    #[inline]
-    fn default() -> Self {
-        Self::SAME_SITE
-    }
-}
+crate::impl_default!(CookieRequestContext<'_> => Self::SAME_SITE);
 
 impl<'a> CookieRequestContext<'a> {
     /// Same-site HTTP request context without a CHIPS partition key.
@@ -1228,12 +1223,7 @@ mod jar {
         pub max_bytes: usize,
     }
 
-    impl Default for CookieJarLimits {
-        #[inline]
-        fn default() -> Self {
-            Self::DEFAULT
-        }
-    }
+    crate::impl_default!(CookieJarLimits => Self::DEFAULT);
 
     impl CookieJarLimits {
         /// Default RFC 6265 §6.1-inspired limits (`3000` total cookies, `50` per domain, `1 MiB` live bytes).
@@ -1722,12 +1712,7 @@ mod jar {
 
     const _: () = assert!(core::mem::size_of::<CookieJar>() <= 192);
 
-    impl Default for CookieJar {
-        #[inline]
-        fn default() -> Self {
-            Self::new()
-        }
-    }
+    crate::impl_default!(CookieJar => Self::new());
 
     type PublicSuffixFn<'a> = &'a mut dyn FnMut(&[u8]) -> bool;
 
@@ -2310,6 +2295,27 @@ mod jar {
         }
 
         #[inline]
+        fn compact_if_slack_exceeded(&mut self, extra: usize) {
+            if self.dead_bytes > 0 && self.buf.len().saturating_add(extra) > self.compaction_slack_cap() {
+                self.compact_arena();
+            }
+        }
+
+        #[inline]
+        fn evict_for_budget(&mut self, extra_bytes: usize, check_count: bool, now_secs: i64, exclude_slot: Option<u32>) -> bool {
+            let over = |s: &Self| (check_count && (s.len as usize) >= s.limits.max_cookies) || (s.live_bytes as usize).saturating_add(extra_bytes) > s.limits.max_bytes;
+            if over(self) {
+                self.purge_expired_except(now_secs, exclude_slot);
+                while over(self) {
+                    if !self.evict_oldest_global(exclude_slot) {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+
+        #[inline]
         fn append_bytes(&mut self, bytes: &[u8]) -> Result<Span, CookieError> {
             let off = u32::try_from(self.buf.len()).map_err(|_| CookieError::Overflow)?;
             let len = u32::try_from(bytes.len()).map_err(|_| CookieError::Overflow)?;
@@ -2421,30 +2427,24 @@ mod jar {
             }
 
             let max_exp = now_secs.saturating_add(MAX_COOKIE_LIFETIME_SECS);
-            let (persistent, has_expires, expires_at) = if let Some(max_age) = set_cookie.max_age {
-                if max_age <= 0 {
-                    if let Some(pid) = existing_pid {
-                        self.remove_matching(cookie_domain.as_slice(), set_cookie.name, cookie_path, pid);
-                    }
-                    return Ok(false);
-                }
-                (true, true, now_secs.saturating_add(max_age.min(MAX_COOKIE_LIFETIME_SECS)))
+            let expiry = if let Some(max_age) = set_cookie.max_age {
+                (max_age > 0).then(|| (true, true, now_secs.saturating_add(max_age.min(MAX_COOKIE_LIFETIME_SECS))))
             } else if let Some(raw_exp) = set_cookie.expires {
                 match HttpDate::parse(raw_exp) {
                     Ok(dt) => {
                         let exp = dt.to_unix_secs();
-                        if exp <= now_secs {
-                            if let Some(pid) = existing_pid {
-                                self.remove_matching(cookie_domain.as_slice(), set_cookie.name, cookie_path, pid);
-                            }
-                            return Ok(false);
-                        }
-                        (true, true, exp.min(max_exp))
+                        (exp > now_secs).then(|| (true, true, exp.min(max_exp)))
                     }
-                    Err(_) => (false, false, 0),
+                    Err(_) => Some((false, false, 0)),
                 }
             } else {
-                (false, false, 0)
+                Some((false, false, 0))
+            };
+            let Some((persistent, has_expires, expires_at)) = expiry else {
+                if let Some(pid) = existing_pid {
+                    self.remove_matching(cookie_domain.as_slice(), set_cookie.name, cookie_path, pid);
+                }
+                return Ok(false);
             };
 
             let cookie_bytes = set_cookie.name.len().saturating_add(set_cookie.value.len()).saturating_add(cookie_domain.as_slice().len()).saturating_add(cookie_path.len());
@@ -2474,11 +2474,8 @@ mod jar {
                         let growth = new_val_len - old_val_len;
                         if (self.live_bytes as usize).saturating_add(growth) > self.limits.max_bytes {
                             bucket_may_have_shifted = true;
-                            self.purge_expired_except(now_secs, Some(cur));
-                            while (self.live_bytes as usize).saturating_add(growth) > self.limits.max_bytes {
-                                if !self.evict_oldest_global(Some(cur)) {
-                                    return Ok(false);
-                                }
+                            if !self.evict_for_budget(growth, false, now_secs, Some(cur)) {
+                                return Ok(false);
                             }
                         }
                     }
@@ -2488,9 +2485,7 @@ mod jar {
                         self.slots[cur as usize].value.len = new_val_len as u32;
                         self.dead_bytes = self.dead_bytes.saturating_add((old_val_len - new_val_len) as u32);
                     } else {
-                        if self.dead_bytes > 0 && self.buf.len().saturating_add(new_val_len) > self.compaction_slack_cap() {
-                            self.compact_arena();
-                        }
+                        self.compact_if_slack_exceeded(new_val_len);
                         let new_span = self.append_bytes(set_cookie.value)?;
                         self.slots[cur as usize].value = new_span;
                         self.dead_bytes = self.dead_bytes.saturating_add(old_val_len as u32);
@@ -2538,18 +2533,10 @@ mod jar {
             }
 
             // Enforce global count and byte limits.
-            if (self.len as usize) >= self.limits.max_cookies || (self.live_bytes as usize).saturating_add(cookie_bytes) > self.limits.max_bytes {
-                self.purge_expired(now_secs);
-                while (self.len as usize) >= self.limits.max_cookies || (self.live_bytes as usize).saturating_add(cookie_bytes) > self.limits.max_bytes {
-                    if !self.evict_oldest_global(None) {
-                        return Ok(false);
-                    }
-                }
+            if !self.evict_for_budget(cookie_bytes, true, now_secs, None) {
+                return Ok(false);
             }
-
-            if self.dead_bytes > 0 && self.buf.len().saturating_add(cookie_bytes) > self.compaction_slack_cap() {
-                self.compact_arena();
-            }
+            self.compact_if_slack_exceeded(cookie_bytes);
 
             // Pre-validate arena and slot bounds before interning a CHIPS partition key so a failed insert
             // can never leak a partition refcount.

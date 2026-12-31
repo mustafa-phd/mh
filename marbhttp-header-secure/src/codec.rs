@@ -872,55 +872,27 @@ pub mod capsule {
         let total_len = (prefix.len() as u64).checked_add(payload.len() as u64).ok_or(CapsuleCodecError::VarIntOverflow)?;
         let hdr_len = encode_raw_capsule_header(capsule_type, total_len, &mut hdr)?;
         let total = hdr_len.checked_add(prefix.len()).and_then(|n| n.checked_add(payload.len())).ok_or(CapsuleCodecError::TooLarge)?;
-        if !out.claim_is_zero_fill()
-            && let Some(dst) = out.try_claim_slice(total)
-        {
-            dst[..hdr_len].copy_from_slice(&hdr[..hdr_len]);
-            let mut pos = hdr_len;
-            if !prefix.is_empty() {
-                dst[pos..pos + prefix.len()].copy_from_slice(prefix);
-                pos += prefix.len();
-            }
-            if !payload.is_empty() {
-                dst[pos..pos + payload.len()].copy_from_slice(payload);
-            }
-            return Ok(total);
-        }
-        if out.is_unbounded() {
-            out.reserve(total);
-        }
-        write_atomic(out, |o| -> Result<(), CapsuleCodecError> {
-            o.try_extend_from_slice(&hdr[..hdr_len])?;
-            if !prefix.is_empty() {
-                o.try_extend_from_slice(prefix)?;
-            }
-            if !payload.is_empty() {
-                o.try_extend_from_slice(payload)?;
-            }
-            Ok(())
-        })
+        write_atomic(out, |o| crate::sink::write_slices::<128>(o, &[&hdr[..hdr_len], prefix, payload]))?;
+        Ok(total)
     }
     #[doc = "Encodes an RFC 9297 §3.2 capsule header plus optional `prefix` and `payload` slices atomically into any [`ByteSink`]."]
     #[inline]
     pub fn encode_raw_capsule_parts<S: ByteSink + ?Sized>(capsule_type: u64, prefix: &[u8], payload: &[u8], out: &mut S) -> Result<usize, CapsuleCodecError> {
         if capsule_type <= 63 && prefix.is_empty() && payload.len() <= 62 {
             let plen = payload.len();
+            let total = 2 + plen;
             if !out.claim_is_zero_fill()
-                && let Some(dst) = out.try_claim_slice(2 + plen)
+                && let Some(dst) = out.try_claim_slice(total)
             {
                 (dst[0], dst[1]) = (capsule_type as u8, plen as u8);
-                if plen > 0 {
-                    dst[2..2 + plen].copy_from_slice(payload);
-                }
-                return Ok(2 + plen);
+                dst[2..total].copy_from_slice(payload);
+                return Ok(total);
             }
             let mut buf = [0u8; 64];
             (buf[0], buf[1]) = (capsule_type as u8, plen as u8);
-            if plen > 0 {
-                buf[2..2 + plen].copy_from_slice(payload);
-            }
-            out.try_extend_from_slice(&buf[..2 + plen])?;
-            return Ok(2 + plen);
+            buf[2..total].copy_from_slice(payload);
+            out.try_extend_from_slice(&buf[..total])?;
+            return Ok(total);
         }
         encode_raw_capsule_parts_dyn(capsule_type, prefix, payload, &mut crate::sink::DynSinkRef(out))
     }
