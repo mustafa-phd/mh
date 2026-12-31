@@ -48,19 +48,22 @@ Runs automated static guardrails and formal verification checks across the marbh
      - Every `.rt` crate under `verification/rattle/` must have a `BUILD.bazel` with
        `rattle_library(` and a `proofs/Lib.antt` file, and be wired in `verification/rattle/BUILD.bazel`.
      - Zero Rust-only operators (`==>`, `==`, `!=`, `<=`, `>=`) inside `.rt` `requires`/`ensures` clauses.
-  7. Static Kani harness wiring & proof-shortcut audit (`bench/src/kani_proofs.rs`):
-     - Verifies `kani_proofs` is wired into `bench/src/lib.rs`, declares non-zero harnesses,
-       and contains zero `kani::assume(false)` or empty harness stubs.
+  7. Static Kani harness wiring & proof-shortcut audit (`bench/src/kani_proofs.rs` and
+     `marbhttp-header/src/kani_proofs.rs`):
+     - Verifies `kani_proofs` is wired into `bench/src/lib.rs` and `marbhttp-header/src/simd.rs`,
+       declares non-zero harnesses in each crate, and contains zero `kani::assume(false)`,
+       vacuous `kani::assert(true)`, or empty harness stubs.
   8. Formal toolchain, Rattle differential, & offline self-test verification:
      - Runs `cargo test -p bench --test rattle_differential` by default so drift between
        `verification/rattle/*/src/lib.rt` models and `marbhttp-*` Rust crates is caught automatically.
      - Runs offline self-tests by default: Kani smoke test (`kani_proof_helpers_smoke_test`),
-       `perf_stat_gate.sh --self-test`, `pgo_bolt_gate.sh --self-test`, and `rfc_conformance` unit tests.
+       `perf_stat_gate.sh --self-test`, `pgo_bolt_gate.sh --self-test`,
+       `bench/verify/run_security_verify.sh --self-test`, and `rfc_conformance` unit tests.
      - Automatically runs `antt check --no-cache verification/antt/src` whenever `antt` is
        configured (`ANTT_BIN`, PATH, or `~/.local/bin/antt`) or `--verify-antt` is passed.
      - Automatically runs Rattle Bazel verification whenever Bazel + pre-built Rattle are
        available (or fails non-zero when `MH_RATTLE_DIR` / `--verify-rattle` is set and broken).
-     - Runs `cargo kani -p bench` when `--verify-kani` or `STRICT_KANI=1` is set.
+     - Runs `cargo kani -p bench` and `cargo kani -p marbhttp-header` when `--verify-kani` or `STRICT_KANI=1` is set.
 
 Options:
   --pre-commit             Run full pre-commit gates (guardrails + locked metadata + rustfmt +
@@ -74,8 +77,9 @@ Options:
   --strict-provenance      Enforce strict provenance in marbhttp-*/src/ (default: STRICT_PROVENANCE=1).
   --strict-provenance-zero Enforce 0 raw pointer-to-integer casts even in audited legacy files.
   --no-strict-provenance   Downgrade pointer-to-integer cast enforcement to informational reporting.
-  --verify-kani            Require `cargo-kani` and run `cargo kani -p bench`, failing non-zero if
-                           unavailable or if any harness fails (or set STRICT_KANI=1).
+  --verify-kani            Require `cargo-kani` and run `cargo kani -p bench` and
+                           `cargo kani -p marbhttp-header`, failing non-zero if unavailable or
+                           if any harness fails (or set STRICT_KANI=1).
   --verify-antt            Require `antt` and fail non-zero if unavailable or if any proof fails.
   --verify-rattle          Require Bazel + pre-built Rattle (`MH_RATTLE_DIR`) and fail non-zero if
                            unavailable or if `bazel build //...` fails.
@@ -579,17 +583,22 @@ if os.path.isdir("verification"):
                                     f"(leaf `{leaf}`) not found in `{rs_path}`"
                                 )
 
-# 7. Static Kani harness wiring & proof-shortcut audit (`bench/src/kani_proofs.rs`)
-kani_file = "bench/src/kani_proofs.rs"
-bench_lib = "bench/src/lib.rs"
-if not os.path.isfile(kani_file):
-    errors.append(f"kani-missing-file: {kani_file} not found")
-else:
-    if os.path.isfile(bench_lib):
-        with open(bench_lib, "r", encoding="utf-8") as fh:
-            bench_lib_text = fh.read()
-        if not re.search(r'\b(?:pub\s+)?mod\s+kani_proofs\s*;', bench_lib_text):
-            errors.append(f"kani-unwired-module: {bench_lib} does not declare `mod kani_proofs;`")
+# 7. Static Kani harness wiring & proof-shortcut audit (`bench/src/kani_proofs.rs` & `marbhttp-header/src/kani_proofs.rs`)
+kani_targets = [
+    ("bench/src/kani_proofs.rs", "bench/src/lib.rs", True),
+    ("marbhttp-header/src/kani_proofs.rs", "marbhttp-header/src/simd.rs", False),
+]
+for kani_file, parent_mod_file, uses_macro in kani_targets:
+    if not os.path.isfile(kani_file):
+        errors.append(f"kani-missing-file: {kani_file} not found")
+        continue
+    if not os.path.isfile(parent_mod_file):
+        errors.append(f"kani-missing-parent-module: {parent_mod_file} not found")
+    else:
+        with open(parent_mod_file, "r", encoding="utf-8") as fh:
+            parent_text = fh.read()
+        if not re.search(r'\b(?:pub\s+)?mod\s+kani_proofs\s*;', parent_text):
+            errors.append(f"kani-unwired-module: {parent_mod_file} does not declare `mod kani_proofs;`")
     with open(kani_file, "r", encoding="utf-8") as fh:
         kani_text = fh.read()
     for lineno, line in enumerate(kani_text.splitlines(), 1):
@@ -606,12 +615,20 @@ else:
         errors.append(f"kani-empty-fn-stub: {kani_file}:{lineno}: empty #[kani::proof] function")
     harness_names = kani_harness_decl_re.findall(kani_text)
     proof_attr_count = len(kani_proof_attr_re.findall(kani_text))
-    kani_harnesses_audited = len(harness_names)
-    if kani_harnesses_audited == 0 or proof_attr_count == 0:
-        errors.append(
-            f"kani-zero-harnesses: {kani_file} declares {kani_harnesses_audited} kani_harness!() "
-            f"and {proof_attr_count} kani::proof attributes"
-        )
+    if uses_macro:
+        file_harnesses = len(harness_names)
+        if file_harnesses == 0 or proof_attr_count == 0:
+            errors.append(
+                f"kani-zero-harnesses: {kani_file} declares {file_harnesses} kani_harness!() "
+                f"and {proof_attr_count} kani::proof attributes"
+            )
+    else:
+        file_harnesses = proof_attr_count
+        if file_harnesses == 0:
+            errors.append(
+                f"kani-zero-harnesses: {kani_file} declares 0 #[kani::proof] harnesses"
+            )
+    kani_harnesses_audited += file_harnesses
 
 # 8. Standards documentation guardrail (ref/standards/): verify core docs exist,
 # backticked source/test/fuzz/bench/script/verification/ref file references (including
@@ -885,10 +902,11 @@ if [ "$REQUIRE_KANI" -eq 1 ]; then
         record_check "kani_formal" "fail" "cargo-kani not installed"
         exit 1
     fi
-    log_msg "[guardrails] Running Kani formal verification (cargo kani -p bench)..."
+    log_msg "[guardrails] Running Kani formal verification (cargo kani -p bench && cargo kani -p marbhttp-header)..."
     run_cmd_logged cargo kani -p bench
-    log_msg "[guardrails] OK: Kani verification passed."
-    record_check "kani_formal" "pass" "cargo kani -p bench passed"
+    run_cmd_logged cargo kani -p marbhttp-header
+    log_msg "[guardrails] OK: Kani verification passed for bench and marbhttp-header."
+    record_check "kani_formal" "pass" "cargo kani -p bench and cargo kani -p marbhttp-header passed"
 else
     record_check "kani_formal" "skip" "optional formal Kani run not requested"
 fi
@@ -918,7 +936,8 @@ if [ "$RUN_OFFLINE_TESTS" -eq 1 ]; then
     done
     run_cmd_logged bash scripts/perf_stat_gate.sh --self-test
     run_cmd_logged bash scripts/pgo_bolt_gate.sh --self-test
-    record_check "perf_pgo_gate_self_tests" "pass" "hooks/scripts shell syntax and perf/PGO gate --self-test passed"
+    run_cmd_logged bash bench/verify/run_security_verify.sh --self-test
+    record_check "perf_pgo_gate_self_tests" "pass" "hooks/scripts shell syntax and perf/PGO/security-verify gate --self-test passed"
 
     log_msg "[guardrails] Running offline rfc_conformance unit self-tests (cargo test -p bench --bin rfc_conformance)..."
     RFC_CONF_OUT="$(cargo test -p bench --bin rfc_conformance)"

@@ -211,6 +211,13 @@ fuzz fuzz_stateful_wt
 EOF
 }
 
+list_kani_packages() {
+    cat <<'EOF'
+bench
+marbhttp-header
+EOF
+}
+
 run_self_test() {
     local st_tmp
     st_tmp="$(mktemp -d "${TMPDIR:-/tmp}/mh_sec_verify_selftest.XXXXXX")"
@@ -256,9 +263,22 @@ EOF
         fi
     done
 
+    local kani_pkg_count
+    kani_pkg_count="$(list_kani_packages | wc -l | tr -d '[:space:]')"
+    if [ "$kani_pkg_count" -ne 2 ]; then
+        echo "error: self-test failed: expected 2 Kani packages (bench + marbhttp-header), got $kani_pkg_count" >&2
+        return 1
+    fi
+    for expected_kani in bench marbhttp-header; do
+        if ! list_kani_packages | grep -qx "$expected_kani"; then
+            echo "error: self-test failed: missing Kani package '$expected_kani'" >&2
+            return 1
+        fi
+    done
+
     cargo metadata --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --format-version 1 >/dev/null
     cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 >/dev/null
-    echo "[verify] --self-test PASSED (strict rfc_conformance gating + 6 libFuzzer targets across marbhttp-header/fuzz & fuzz)"
+    echo "[verify] --self-test PASSED (strict rfc_conformance gating + 6 libFuzzer targets + 2 Kani packages)"
 }
 
 if [ "$SELF_TEST" -eq 1 ]; then
@@ -790,19 +810,25 @@ else
 fi
 
 if cargo kani --version >/dev/null 2>&1; then
-    echo "  [kani] running cargo kani -p bench"
-    kani_out="$(cargo kani -p bench)"
-    printf '%s\n' "$kani_out"
-    kani_verified="$(printf '%s\n' "$kani_out" | sed -nE 's/^Complete - ([0-9]+) successfully verified harnesses,.*/\1/p' | tail -n 1)"
-    if [ -z "$kani_verified" ]; then
-        kani_verified="$(printf '%s\n' "$kani_out" | grep -c 'VERIFICATION:- SUCCESSFUL' || true)"
-    fi
-    if [ "${kani_verified:-0}" -ge 1 ]; then
-        record_result "Rust/Formal" "Kani (cargo kani)" "PASS" "${kani_verified} proof harness(es) verified in bench"
-    else
-        echo "error: Kani verified 0 proof harnesses in bench; refusing hollow PASS" >&2
-        exit 1
-    fi
+    kani_total=0
+    kani_summary=""
+    while read -r kani_pkg; do
+        [ -n "$kani_pkg" ] || continue
+        echo "  [kani] running cargo kani -p ${kani_pkg}"
+        kani_out="$(cargo kani -p "$kani_pkg")"
+        printf '%s\n' "$kani_out"
+        kani_verified="$(printf '%s\n' "$kani_out" | sed -nE 's/^Complete - ([0-9]+) successfully verified harnesses,.*/\1/p' | tail -n 1)"
+        if [ -z "$kani_verified" ]; then
+            kani_verified="$(printf '%s\n' "$kani_out" | grep -c 'VERIFICATION:- SUCCESSFUL' || true)"
+        fi
+        if [ "${kani_verified:-0}" -lt 1 ]; then
+            echo "error: Kani verified 0 proof harnesses in ${kani_pkg}; refusing hollow PASS" >&2
+            exit 1
+        fi
+        kani_total=$((kani_total + kani_verified))
+        kani_summary="${kani_summary:+${kani_summary}, }${kani_verified} in ${kani_pkg}"
+    done < <(list_kani_packages)
+    record_result "Rust/Formal" "Kani (cargo kani)" "PASS" "${kani_total} proof harness(es) verified (${kani_summary})"
 else
     echo "  [SKIP: install cargo install --locked kani-verifier && cargo kani setup] Kani not installed."
     record_result "Rust/Formal" "Kani (cargo kani)" "SKIP" "install: cargo install --locked kani-verifier && cargo kani setup"
