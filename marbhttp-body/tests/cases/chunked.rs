@@ -67,7 +67,7 @@ fn read_all(r: &mut dyn Read, buf: &mut [u8]) -> Vec<u8> {
 }
 #[cfg(feature = "std")]
 fn drip_reader(data: &[u8], step: usize) -> ScriptedReader {
-    ScriptedReader::new(data.chunks(step).map(|c| Ok(c.to_vec())).collect::<Vec<_>>())
+    ScriptedReader::drip(data, step)
 }
 #[cfg(feature = "std")]
 fn flaky_reader(data: &[u8], chunk_size: usize) -> ScriptedReader {
@@ -77,22 +77,6 @@ fn flaky_reader(data: &[u8], chunk_size: usize) -> ScriptedReader {
         steps.push(Ok(c.to_vec()));
     }
     ScriptedReader::new(steps)
-}
-#[cfg(feature = "std")]
-struct ShortWriter {
-    out: Vec<u8>,
-    max_write: usize,
-}
-#[cfg(feature = "std")]
-impl Write for ShortWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let n = buf.len().min(self.max_write);
-        self.out.extend_from_slice(&buf[..n]);
-        Ok(n)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 fn parse_raw_http_head(raw: &[u8]) -> (u8, u16, Vec<SpanHeader>, usize) {
@@ -974,7 +958,7 @@ fn body_reader_chunked_cl_close_delimited_pipelining_and_tiny_reads() {
 #[cfg(feature = "std")]
 #[test]
 fn body_writer_chunked_cl_short_writes_and_trailers() {
-    let mut w = bw(ShortWriter { out: Vec::new(), max_write: 3 }, F::Chunked);
+    let mut w = bw(crate::short_writer::ShortWriter::new(3), F::Chunked);
     w.write_all(b"hello").unwrap();
     w.write_all(b" world").unwrap();
     w.flush().unwrap();

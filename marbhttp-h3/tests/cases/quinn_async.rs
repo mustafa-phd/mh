@@ -166,6 +166,21 @@ async fn join_driver(handle: tokio::task::JoinHandle<Result<(), QuinnH3Error>>) 
     assert!(joined.is_ok(), "driver task exited with unexpected error: {joined:?}");
 }
 
+fn spawn_uni(conn: &QuinnH3Connection) -> tokio::task::JoinHandle<Result<(), QuinnH3Error>> {
+    let c = conn.clone();
+    tokio::spawn(async move { c.drive_uni_streams().await })
+}
+
+async fn wait_peer_settings(conns: &[&QuinnH3Connection]) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !conns.iter().all(|c| c.peer_settings_received()) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn quinn_loopback_h3_request_response_body_trailers_and_1xx() {
     let (_cep, _sep, c_raw, s_raw) = make_quinn_pair(b"h3", false).await;
@@ -178,14 +193,8 @@ async fn quinn_loopback_h3_request_response_body_trailers_and_1xx() {
     assert_eq!(c_ctrl & 0x03, 0x02);
     assert_eq!(s_ctrl & 0x03, 0x03);
 
-    let c_uni = tokio::spawn({
-        let c = client.clone();
-        async move { c.drive_uni_streams().await }
-    });
-    let s_uni = tokio::spawn({
-        let s = server.clone();
-        async move { s.drive_uni_streams().await }
-    });
+    let c_uni = spawn_uni(&client);
+    let s_uni = spawn_uni(&server);
 
     let server_task = tokio::spawn({
         let s = server.clone();
@@ -255,13 +264,7 @@ async fn quinn_loopback_h3_request_response_body_trailers_and_1xx() {
     server_task.await.unwrap();
 
     // Wait briefly for SETTINGS exchange if not yet observed on both sides.
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !client.peer_settings_received() || !server.peer_settings_received() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_peer_settings(&[&client, &server]).await;
     assert!(client.stats().frames_recv > 0);
     assert!(server.stats().frames_recv > 0);
 
@@ -286,21 +289,9 @@ async fn quinn_loopback_h3_datagram_roundtrip() {
 
     client.open_control_streams().await.unwrap();
     server.open_control_streams().await.unwrap();
-    let c_uni = tokio::spawn({
-        let c = client.clone();
-        async move { c.drive_uni_streams().await }
-    });
-    let s_uni = tokio::spawn({
-        let s = server.clone();
-        async move { s.drive_uni_streams().await }
-    });
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !(client.peer_settings_received() && server.peer_settings_received()) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let c_uni = spawn_uni(&client);
+    let s_uni = spawn_uni(&server);
+    wait_peer_settings(&[&client, &server]).await;
 
     // Inactive stream IDs must be rejected with RequestRejected.
     assert!(matches!(client.send_datagram(0, b"no-stream"), Err(QuinnH3Error::H3(H3Error::RequestRejected))));
@@ -348,14 +339,8 @@ async fn quinn_loopback_graceful_shutdown_and_close() {
     client.open_control_streams().await.unwrap();
     server.open_control_streams().await.unwrap();
 
-    let c_uni = tokio::spawn({
-        let c = client.clone();
-        async move { c.drive_uni_streams().await }
-    });
-    let s_uni = tokio::spawn({
-        let s = server.clone();
-        async move { s.drive_uni_streams().await }
-    });
+    let c_uni = spawn_uni(&client);
+    let s_uni = spawn_uni(&server);
 
     server.begin_graceful_shutdown().await.unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -442,10 +427,7 @@ async fn send_client_control_settings(c_raw: &quinn::Connection) -> quinn::SendS
 async fn quinn_uni_stalled_stream_does_not_block_control_stream() {
     let (_cep, _sep, c_raw, s_raw) = make_quinn_pair(b"h3", false).await;
     let server = QuinnH3Connection::new_server(s_raw, H3Config::new()).unwrap();
-    let s_uni = tokio::spawn({
-        let s = server.clone();
-        async move { s.drive_uni_streams().await }
-    });
+    let s_uni = spawn_uni(&server);
 
     // Unauthenticated peer opens a stalled uni stream with a partial 2-byte varint and never finishes it.
     let mut stalled = c_raw.open_uni().await.unwrap();
@@ -453,13 +435,7 @@ async fn quinn_uni_stalled_stream_does_not_block_control_stream() {
 
     // Legitimate Control stream opened afterward must still be accepted and processed immediately.
     let _ctrl = send_client_control_settings(&c_raw).await;
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !server.peer_settings_received() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_peer_settings(&[&server]).await;
     assert_eq!(server.peer_settings().max_field_section_size, Some(65_536));
     assert!(!s_uni.is_finished());
 
@@ -471,10 +447,7 @@ async fn quinn_uni_stalled_stream_does_not_block_control_stream() {
 async fn quinn_uni_reset_before_type_does_not_exit_drive_loop() {
     let (_cep, _sep, c_raw, s_raw) = make_quinn_pair(b"h3", false).await;
     let server = QuinnH3Connection::new_server(s_raw, H3Config::new()).unwrap();
-    let s_uni = tokio::spawn({
-        let s = server.clone();
-        async move { s.drive_uni_streams().await }
-    });
+    let s_uni = spawn_uni(&server);
 
     // Peer opens an unclassified uni stream and immediately resets it with RESET_STREAM.
     let mut reset_uni = c_raw.open_uni().await.unwrap();
@@ -482,13 +455,7 @@ async fn quinn_uni_reset_before_type_does_not_exit_drive_loop() {
 
     // drive_uni_streams must treat the per-stream reset as non-fatal and continue accepting Control.
     let _ctrl = send_client_control_settings(&c_raw).await;
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !server.peer_settings_received() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_peer_settings(&[&server]).await;
     assert_eq!(server.peer_settings().max_field_section_size, Some(65_536));
     assert!(!s_uni.is_finished());
 
@@ -500,10 +467,7 @@ async fn quinn_uni_reset_before_type_does_not_exit_drive_loop() {
 async fn quinn_uni_empty_fin_before_type_does_not_abort_connection() {
     let (_cep, _sep, c_raw, s_raw) = make_quinn_pair(b"h3", false).await;
     let server = QuinnH3Connection::new_server(s_raw, H3Config::new()).unwrap();
-    let s_uni = tokio::spawn({
-        let s = server.clone();
-        async move { s.drive_uni_streams().await }
-    });
+    let s_uni = spawn_uni(&server);
 
     // Peer opens an unclassified uni stream and immediately closes it with FIN (0 bytes) per RFC 9114 §6.2.
     let mut empty_uni = c_raw.open_uni().await.unwrap();
@@ -511,13 +475,7 @@ async fn quinn_uni_empty_fin_before_type_does_not_abort_connection() {
 
     // Connection must remain open and process the subsequent Control stream cleanly.
     let _ctrl = send_client_control_settings(&c_raw).await;
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !server.peer_settings_received() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_peer_settings(&[&server]).await;
     assert_eq!(server.peer_settings().max_field_section_size, Some(65_536));
     assert!(c_raw.close_reason().is_none());
     assert!(!s_uni.is_finished());
@@ -535,21 +493,9 @@ async fn quinn_loopback_webtransport_uni_bidi_and_capsules() {
 
     client.open_control_streams().await.unwrap();
     server.open_control_streams().await.unwrap();
-    let c_uni = tokio::spawn({
-        let c = client.clone();
-        async move { c.drive_uni_streams().await }
-    });
-    let s_uni = tokio::spawn({
-        let s = server.clone();
-        async move { s.drive_uni_streams().await }
-    });
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !(client.peer_settings_received() && server.peer_settings_received()) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let c_uni = spawn_uni(&client);
+    let s_uni = spawn_uni(&server);
+    wait_peer_settings(&[&client, &server]).await;
 
     // Establish WebTransport session on stream 0 via Extended CONNECT.
     let mut c_sess = client.open_request_stream().await.unwrap();
@@ -611,22 +557,10 @@ async fn quinn_concurrent_qpack_encoder_inserts_and_goaway_ordering() {
 
     client.open_control_streams().await.unwrap();
     server.open_control_streams().await.unwrap();
-    let c_uni = tokio::spawn({
-        let c = client.clone();
-        async move { c.drive_uni_streams().await }
-    });
-    let s_uni = tokio::spawn({
-        let s = server.clone();
-        async move { s.drive_uni_streams().await }
-    });
+    let c_uni = spawn_uni(&client);
+    let s_uni = spawn_uni(&server);
 
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !(client.peer_settings_received() && server.peer_settings_received()) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_peer_settings(&[&client, &server]).await;
 
     const NUM_REQS: usize = 16;
     let server_task = tokio::spawn({
@@ -711,23 +645,11 @@ async fn quinn_pre_init_qpack_encoder_bytes_buffered_and_flushed_on_open() {
 
     // Server opens control streams and starts driving uni streams.
     server.open_control_streams().await.unwrap();
-    let c_uni = tokio::spawn({
-        let c = client.clone();
-        async move { c.drive_uni_streams().await }
-    });
-    let s_uni = tokio::spawn({
-        let s = server.clone();
-        async move { s.drive_uni_streams().await }
-    });
+    let c_uni = spawn_uni(&client);
+    let s_uni = spawn_uni(&server);
 
     // Wait for client to learn server's dynamic QPACK settings before client calls open_control_streams().
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !client.peer_settings_received() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_peer_settings(&[&client]).await;
 
     // Send a request with dynamic-table headers BEFORE client.open_control_streams().
     let mut c_stream = client.open_request_stream().await.unwrap();
@@ -762,10 +684,7 @@ async fn quinn_dynamic_qpack_blocked_request_wakes_on_encoder_stream() {
     let cfg = H3Config::new().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(8);
     let server = QuinnH3Connection::new_server(s_raw, cfg).unwrap();
     server.open_control_streams().await.unwrap();
-    let s_uni = tokio::spawn({
-        let s = server.clone();
-        async move { s.drive_uni_streams().await }
-    });
+    let s_uni = spawn_uni(&server);
 
     // Build a raw client H3Connection that knows server's QPACK capacity/blocked settings so it emits
     // dynamic-table-referencing HEADERS + encoder stream instructions separately.
@@ -847,14 +766,8 @@ async fn quinn_125_reset_aborted_and_early_dropped_streams_do_not_exhaust_slots(
 
     client.open_control_streams().await.unwrap();
     server.open_control_streams().await.unwrap();
-    let c_uni = tokio::spawn({
-        let c = client.clone();
-        async move { c.drive_uni_streams().await }
-    });
-    let s_uni = tokio::spawn({
-        let s = server.clone();
-        async move { s.drive_uni_streams().await }
-    });
+    let c_uni = spawn_uni(&client);
+    let s_uni = spawn_uni(&server);
 
     const TOTAL_ABORTS: usize = 130;
     let (hdr_ack_tx, mut hdr_ack_rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
@@ -948,10 +861,7 @@ async fn quinn_24_unhandled_extension_uni_streams_do_not_exhaust_uni_limit() {
     s_h3.register_extension_uni_stream_type(0x42).unwrap();
     let server = QuinnH3Connection::from_parts(s_raw, s_h3);
 
-    let s_uni = tokio::spawn({
-        let s = server.clone();
-        async move { s.drive_uni_streams().await }
-    });
+    let s_uni = spawn_uni(&server);
 
     // Open 24 registered-but-unhandled extension uni-streams (exceeding default 16 max_uni_streams limit).
     let mut type_buf = [0u8; 8];
@@ -964,13 +874,7 @@ async fn quinn_24_unhandled_extension_uni_streams_do_not_exhaust_uni_limit() {
 
     // Connection must remain healthy and still accept Control SETTINGS afterward.
     let _ctrl = send_client_control_settings(&c_raw).await;
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !server.peer_settings_received() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_peer_settings(&[&server]).await;
     assert!(c_raw.close_reason().is_none());
     assert!(!s_uni.is_finished());
 
@@ -1038,10 +942,7 @@ async fn quinn_large_data_frame_streams_without_spurious_rejection_and_detects_t
     let cfg = H3Config::new().with_max_frame_payload_size(64 * 1024);
     let server = QuinnH3Connection::new_server(s_raw, cfg).unwrap();
     server.open_control_streams().await.unwrap();
-    let s_uni = tokio::spawn({
-        let s = server.clone();
-        async move { s.drive_uni_streams().await }
-    });
+    let s_uni = spawn_uni(&server);
 
     let _c_ctrl = send_client_control_settings(&c_raw).await;
 
@@ -1139,14 +1040,8 @@ async fn quinn_h3_early_data_425_and_vectored_bytes_data() {
 
     server.open_control_streams().await.unwrap();
     client.open_control_streams().await.unwrap();
-    let s_uni = tokio::spawn({
-        let s = server.clone();
-        async move { s.drive_uni_streams().await }
-    });
-    let c_uni = tokio::spawn({
-        let c = client.clone();
-        async move { c.drive_uni_streams().await }
-    });
+    let s_uni = spawn_uni(&server);
+    let c_uni = spawn_uni(&client);
 
     let large_body: Vec<u8> = (0..10_000).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
     let expected_body = large_body.clone();
@@ -1247,22 +1142,10 @@ async fn quinn_h3_webtransport_drain_close_and_piggybacked_stream_payloads() {
 
     server.open_control_streams().await.unwrap();
     client.open_control_streams().await.unwrap();
-    let s_uni = tokio::spawn({
-        let s = server.clone();
-        async move { s.drive_uni_streams().await }
-    });
-    let c_uni = tokio::spawn({
-        let c = client.clone();
-        async move { c.drive_uni_streams().await }
-    });
+    let s_uni = spawn_uni(&server);
+    let c_uni = spawn_uni(&client);
 
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while !(client.peer_settings_received() && server.peer_settings_received()) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("WT settings negotiation timed out");
+    wait_peer_settings(&[&client, &server]).await;
 
     let srv_handle = tokio::spawn({
         let server = server.clone();

@@ -13,7 +13,7 @@ use marbhttp_body::multipart::{
 use marbhttp_body::multipart::{collect_multipart_bounded, collect_multipart_bounded_with_rules, CollectedPart, ContentRange, MultipartConstraints};
 #[cfg(feature = "std")]
 use marbhttp_body::multipart::{MultipartReadError, MultipartReader, MultipartWriteError, MultipartWriter};
-use marbhttp_body::{ByteSink, SinkOverflow, SliceSink};
+use marbhttp_body::{ByteSink, SliceSink};
 use mp_common::{drive_multipart, drive_multipart_dec, drive_multipart_hdrs, drive_multipart_with_rules};
 #[cfg(feature = "std")]
 use std::io::{self, Cursor, ErrorKind, Read, Write};
@@ -188,26 +188,7 @@ fn adversarial_repeated_prefix_bmh_linear() {
     assert_eq!((parts.len(), parts[0].1.len()), (1, 65_536));
 }
 
-struct CountingSink<'a> {
-    inner: SliceSink<'a>,
-    writes: usize,
-}
-impl ByteSink for CountingSink<'_> {
-    fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> {
-        self.writes += 1;
-        self.inner.try_push(byte)
-    }
-    fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> {
-        self.writes += 1;
-        self.inner.try_extend_from_slice(bytes)
-    }
-    fn len(&self) -> usize {
-        self.inner.len()
-    }
-    fn truncate(&mut self, len: usize) {
-        self.inner.truncate(len)
-    }
-}
+use crate::counting_sink::CountingSink;
 
 #[test]
 fn fragmented_one_byte_header_upload_linear_and_exact() {
@@ -266,7 +247,7 @@ fn content_disposition_filename_ext_rfc5987_validation() {
 #[test]
 fn multipart_encoder_batched_writes_and_decoder_roundtrip() {
     let (boundary, mut buf, big_val) = (b"batch-bnd-42", [0u8; 2048], vec![b'x'; 700]);
-    let (mut enc, mut sink) = (MultipartEncoder::new(boundary).unwrap(), CountingSink { inner: SliceSink::new(&mut buf), writes: 0 });
+    let (mut enc, mut sink) = (MultipartEncoder::new(boundary).unwrap(), CountingSink::new(&mut buf));
     enc.start_form_part(b"field", Some(b"note.txt"), Some(b"text/plain"), [(b"X-Extra".as_slice(), b"val".as_slice())], &mut sink).unwrap();
     assert_eq!(sink.writes, 1);
     enc.write_body(b"hello batched multipart", &mut sink).unwrap();
