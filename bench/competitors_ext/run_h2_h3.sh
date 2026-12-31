@@ -44,22 +44,6 @@ EOF
 # shellcheck source=bench/competitors_ext/common.sh
 source "${SCRIPT_DIR}/common.sh"
 
-native_rustflags() {
-    local base="${1:-}"
-    case " ${base} " in
-        *"target-cpu="*|*"target-feature="*)
-            printf '%s' "${base}"
-            ;;
-        *)
-            if [[ -n "${base}" ]]; then
-                printf '%s -C target-cpu=native' "${base}"
-            else
-                printf '%s' "-C target-cpu=native"
-            fi
-            ;;
-    esac
-}
-
 competitor_protocol() {
     case "$1" in
         nghttp2|ls-hpack|h2o|hyperium-h2|ntex-h2|xitca-web) echo "h2" ;;

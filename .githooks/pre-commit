@@ -20,8 +20,6 @@ check_standards_docs() {
 check_standards_docs
 bash scripts/verify_guardrails.sh --pre-commit --strict-provenance "$@"
 
-if [ -f fuzz/Cargo.toml ]; then
-    cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 >/dev/null
-    rustfmt --config-path rustfmt.toml --edition 2024 --check fuzz/fuzz_targets/*.rs
-    cargo clippy --no-deps --locked --manifest-path fuzz/Cargo.toml --target-dir "${TARGET_DIR}/fuzz" --all-targets -- -D warnings
-fi
+cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 >/dev/null
+rustfmt --config-path rustfmt.toml --edition 2024 --check fuzz/fuzz_targets/*.rs
+cargo clippy --no-deps --locked --manifest-path fuzz/Cargo.toml --target-dir "${TARGET_DIR}/fuzz" --all-targets -- -D warnings

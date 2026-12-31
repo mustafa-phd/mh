@@ -17,9 +17,7 @@ run_step() {
 check_lockfile() {
     cargo metadata --locked --format-version 1 >/dev/null
     cargo metadata --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --format-version 1 >/dev/null
-    if [ -f fuzz/Cargo.toml ]; then
-        cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 >/dev/null
-    fi
+    cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 >/dev/null
 }
 
 check_standards_compliance() {
@@ -39,23 +37,17 @@ check_standards_compliance() {
 
 check_rustfmt_fuzz() {
     rustfmt --config-path rustfmt.toml --check marbhttp-header/fuzz/fuzz_targets/*.rs
-    if [ -f fuzz/Cargo.toml ]; then
-        rustfmt --config-path rustfmt.toml --edition 2024 --check fuzz/fuzz_targets/*.rs
-    fi
+    rustfmt --config-path rustfmt.toml --edition 2024 --check fuzz/fuzz_targets/*.rs
 }
 
 check_build_fuzz() {
     cargo check --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --target-dir "${TARGET_DIR}/fuzz" --all-targets
-    if [ -f fuzz/Cargo.toml ]; then
-        cargo check --manifest-path fuzz/Cargo.toml --locked --target-dir "${TARGET_DIR}/fuzz" --all-targets
-    fi
+    cargo check --manifest-path fuzz/Cargo.toml --locked --target-dir "${TARGET_DIR}/fuzz" --all-targets
 }
 
 check_clippy_fuzz() {
     cargo clippy --no-deps --locked --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir "${TARGET_DIR}/fuzz" --all-targets -- -D warnings
-    if [ -f fuzz/Cargo.toml ]; then
-        cargo clippy --no-deps --locked --manifest-path fuzz/Cargo.toml --target-dir "${TARGET_DIR}/fuzz" --all-targets -- -D warnings
-    fi
+    cargo clippy --no-deps --locked --manifest-path fuzz/Cargo.toml --target-dir "${TARGET_DIR}/fuzz" --all-targets -- -D warnings
 }
 
 run_step check_lockfile
@@ -63,7 +55,11 @@ run_step check_standards_compliance
 run_step cargo test --workspace --lib --tests --bins
 run_step bash scripts/test_debug_fast.sh --doc-only
 run_step cargo test --release --workspace --lib --tests --bins
-if [ -n "${MH_CORPORA_DIR:-}" ] && [ -d "${MH_CORPORA_DIR}" ]; then
+if [ -n "${MH_CORPORA_DIR:-}" ]; then
+    if [ ! -d "${MH_CORPORA_DIR}" ]; then
+        printf '[pre-push] FAILED: MH_CORPORA_DIR=%s does not exist\n' "${MH_CORPORA_DIR}" >&2
+        exit 1
+    fi
     run_step cargo run --release -p bench --bin rfc_conformance -- --corpora-dir "${MH_CORPORA_DIR}" --strict
 else
     run_step cargo run --release -p bench --bin rfc_conformance
