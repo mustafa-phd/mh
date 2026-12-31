@@ -1699,19 +1699,29 @@ impl H2Connection {
     pub fn from_h2c_upgrade_with_seed(config: H2Config, raw: &[u8], seed: u64) -> Result<(Self, H2RequestHead, usize), H2Error> {
         Self::from_h2c_upgrade_new(config, raw, Some(seed))
     }
-    #[inline(never)]
-    fn from_client_h2c_upgrade_inner(config: H2Config, method: RequestMethod, seed: Option<u64>, out: &mut dyn ByteSink) -> Result<(Self, usize), H2Error> {
+    #[inline]
+    fn validate_client_h2c_upgrade(config: &H2Config, method: RequestMethod) -> Result<(), H2Error> {
         ensure!(config.allow_h2c_upgrade, H2Error::H2cUpgradeDisabled);
         ensure!(method != RequestMethod::Connect, H2Error::InvalidH2cUpgrade);
         ensure!(config.max_local_concurrent_streams > 0, H2Error::MaxConcurrentStreamsExceeded);
-        let mut conn = Self::new_maybe_seeded(config.with_role(H2Role::Client), seed);
+        Ok(())
+    }
+    #[inline]
+    fn finish_client_h2c_upgrade(&mut self, method: RequestMethod, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         let written = marbhttp_header_secure::binary_http::write_atomic(out, |out| -> Result<(), H2Error> {
-            conn.write_client_preface(out)?;
-            conn.send_local_settings(out)?;
+            self.write_client_preface(out)?;
+            self.send_local_settings(out)?;
             Ok(())
         })?;
-        conn.last_local_stream_id = 1;
-        conn.insert_stream(1, StreamInit { state: StreamState::HalfClosedLocal, expected: None, out_expected: None, headers_received: false, local_headers_sent: true, method, priority: StreamPriority::DEFAULT })?;
+        self.last_local_stream_id = 1;
+        self.insert_stream(1, StreamInit { state: StreamState::HalfClosedLocal, expected: None, out_expected: None, headers_received: false, local_headers_sent: true, method, priority: StreamPriority::DEFAULT })?;
+        Ok(written)
+    }
+    #[inline(never)]
+    fn from_client_h2c_upgrade_inner(config: H2Config, method: RequestMethod, seed: Option<u64>, out: &mut dyn ByteSink) -> Result<(Self, usize), H2Error> {
+        Self::validate_client_h2c_upgrade(&config, method)?;
+        let mut conn = Self::new_maybe_seeded(config.with_role(H2Role::Client), seed);
+        let written = conn.finish_client_h2c_upgrade(method, out)?;
         Ok((conn, written))
     }
     /// Completes a client-side cleartext HTTP/1.1 `Upgrade: h2c` handshake after receiving `101 Switching Protocols` (RFC 7540 §3.2): atomically writes the 24-byte client connection preface and initial local `SETTINGS` into `out`, seeds stream 1 as [`StreamState::HalfClosedLocal`], and advances the next client stream ID to `3`.
@@ -1736,22 +1746,14 @@ impl H2Connection {
     }
     #[inline(never)]
     fn reset_client_h2c_upgrade_into(&mut self, config: H2Config, method: RequestMethod, raw_response: Option<&[u8]>, out: &mut dyn ByteSink) -> Result<(usize, usize), H2Error> {
-        ensure!(config.allow_h2c_upgrade, H2Error::H2cUpgradeDisabled);
-        ensure!(method != RequestMethod::Connect, H2Error::InvalidH2cUpgrade);
-        ensure!(config.max_local_concurrent_streams > 0, H2Error::MaxConcurrentStreamsExceeded);
+        Self::validate_client_h2c_upgrade(&config, method)?;
         let consumed = match raw_response {
             Some(raw) => crate::h2c::validate_h2c_upgrade_response(raw, &config.header_security)?,
             None => 0,
         };
         let cli_cfg = config.with_role(H2Role::Client);
         self.reset_for_upgrade(&cli_cfg, true);
-        let written = marbhttp_header_secure::binary_http::write_atomic(out, |out| -> Result<(), H2Error> {
-            self.write_client_preface(out)?;
-            self.send_local_settings(out)?;
-            Ok(())
-        })?;
-        self.last_local_stream_id = 1;
-        self.insert_stream(1, StreamInit { state: StreamState::HalfClosedLocal, expected: None, out_expected: None, headers_received: false, local_headers_sent: true, method, priority: StreamPriority::DEFAULT })?;
+        let written = self.finish_client_h2c_upgrade(method, out)?;
         Ok((consumed, written))
     }
     /// Completes a client-side cleartext HTTP/1.1 `Upgrade: h2c` handshake into an existing pooled [`H2Connection`], reusing its retained capacity without heap allocation.

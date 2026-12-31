@@ -771,6 +771,12 @@ impl H2Connection {
         self.resolve_request_priority(stream_id)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn insert_large_in_body_cold(&mut self, stream_id: u32, bt: marbhttp_header_secure::binary_http::BodyTracker) {
+        self.cold_mut().large_in_bodies.insert(stream_id as u64, bt);
+    }
+
     #[inline(always)]
     fn finish_request_headers<'a>(&mut self, stream_id: u32, end_stream: bool) -> Result<H2Event<'a>, H2Error> {
         let (head, method, is_ext_connect) = if let Some(h) = self.scratch.try_fast_request(&self.config.header_security) {
@@ -796,7 +802,7 @@ impl H2Connection {
             0,
         );
         if let Some(bt) = large {
-            self.cold_mut().large_in_bodies.insert(stream_id as u64, bt);
+            self.insert_large_in_body_cold(stream_id, bt);
         }
         self.remote_open_streams += 1;
         if is_ext_connect {
@@ -1178,6 +1184,29 @@ impl H2Connection {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn record_pad_release_cold(&mut self, stream_id: u32, pad_bytes: u32) {
+        let c = self.cold_mut();
+        let next = c.stream_pending_release.get(stream_id as u64).copied().unwrap_or(0).saturating_add(pad_bytes);
+        c.stream_pending_release.insert(stream_id as u64, next);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_large_in_body_data_cold(&mut self, slot: u32, stream_id: u32, len: usize, end_stream: bool) -> Result<bool, H2Error> {
+        self.push_stream_in_body(slot, stream_id, len)?;
+        if end_stream {
+            self.finish_stream_in_body(slot, stream_id)?;
+            let e = self.streams.get_slot_mut(slot);
+            if e.state == StreamState::HalfClosedLocal {
+                return Ok(true);
+            }
+            e.state = StreamState::HalfClosedRemote;
+        }
+        Ok(false)
+    }
+
     #[inline(always)]
     fn handle_data<'a>(&mut self, stream_id: u32, end_stream: bool, data: &'a [u8], flow_len: i32, pad_bytes: u32) -> Result<H2Event<'a>, H2Error> {
         let conn_win = self.conn_recv_window;
@@ -1186,32 +1215,35 @@ impl H2Connection {
                 return Err(self.handle_data_guard_err(slot, conn_win, flow_len));
             }
             entry.recv_window -= flow_len;
-            let body_res = if !entry.is_large_in_body() {
-                entry.push_body_inline(data.len()).and_then(|()| if end_stream { entry.finish_body_inline() } else { Ok(()) })
-            } else {
-                self.push_stream_in_body(slot, stream_id, data.len()).and_then(|()| if end_stream { self.finish_stream_in_body(slot, stream_id) } else { Ok(()) })
-            };
-            if let Err(e) = body_res {
-                return Err(self.reject_data_slot(slot, conn_win, flow_len, e));
-            }
-            if pad_bytes != 0 {
-                let c = self.cold_mut();
-                let next = c.stream_pending_release.get(stream_id as u64).copied().unwrap_or(0).saturating_add(pad_bytes);
-                c.stream_pending_release.insert(stream_id as u64, next);
-            }
-            if end_stream {
-                if self.streams.get_slot(slot).state == StreamState::HalfClosedLocal {
-                    self.consume_conn_recv_window(conn_win, flow_len, pad_bytes);
-                    self.finish_data_remove(slot);
+            let remove_slot = if !entry.is_large_in_body() {
+                let res = entry.push_body_inline(data.len()).and_then(|()| if end_stream { entry.finish_body_inline() } else { Ok(()) });
+                if let Err(e) = res {
+                    return Err(self.reject_data_slot(slot, conn_win, flow_len, e));
+                }
+                if end_stream {
+                    if entry.state == StreamState::HalfClosedLocal {
+                        true
+                    } else {
+                        entry.state = StreamState::HalfClosedRemote;
+                        false
+                    }
                 } else {
-                    self.streams.get_slot_mut(slot).state = StreamState::HalfClosedRemote;
-                    self.consume_conn_recv_window(conn_win, flow_len, pad_bytes);
+                    false
                 }
             } else {
-                self.consume_conn_recv_window(conn_win, flow_len, pad_bytes);
-                if data.len() < super::DATA_FRAME_OVERHEAD_THRESHOLD {
-                    self.record_short_data_frame(data.len())?;
+                match self.push_large_in_body_data_cold(slot, stream_id, data.len(), end_stream) {
+                    Ok(rm) => rm,
+                    Err(e) => return Err(self.reject_data_slot(slot, conn_win, flow_len, e)),
                 }
+            };
+            if pad_bytes != 0 {
+                self.record_pad_release_cold(stream_id, pad_bytes);
+            }
+            self.consume_conn_recv_window(conn_win, flow_len, pad_bytes);
+            if remove_slot {
+                self.finish_data_remove(slot);
+            } else if !end_stream && data.len() < super::DATA_FRAME_OVERHEAD_THRESHOLD {
+                self.record_short_data_frame(data.len())?;
             }
             if self.cold.is_some() {
                 self.on_data_cold(data.len());
