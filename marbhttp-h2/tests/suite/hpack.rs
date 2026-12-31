@@ -2396,3 +2396,46 @@ fn hpack_encoder_mru4_multishape_exact_and_varied_splice_roundtrip() {
         }
     }
 }
+
+#[test]
+fn hpack_encoder_dynamic_table_reset_clears_miss_and_cache_state() {
+    let (mut enc, mut dec, mut sc) = enc_dec_sc(4096);
+    // Warm up dynamic table + varied miss fingerprint + encoder cache.
+    let base = get5(b"reset.example", b"/v1", b"x-req", b"val-001");
+    for _ in 0..3 {
+        rt_check(&mut enc, &mut dec, &mut sc, &base);
+    }
+    let varied = get5(b"reset.example", b"/v1", b"x-req", b"val-002");
+    rt_check(&mut enc, &mut dec, &mut sc, &varied);
+
+    // Reset dynamic table to 0 then restore to 4096: stale miss fingerprint & cache must be cleared.
+    enc.set_max_table_size(0);
+    enc.set_max_table_size(4096);
+    let mut wire = Vec::new();
+    enc.encode_into(&varied, &mut wire);
+    dec.decode_into(&wire, &mut sc, 16_384).unwrap();
+    assert_scratch_eq(&sc, &varied);
+
+    // Subsequent identical block must encode cleanly without stale dynamic table indices or cache corruption.
+    rt_check(&mut enc, &mut dec, &mut sc, &base);
+    rt_check(&mut enc, &mut dec, &mut sc, &varied);
+}
+
+#[test]
+fn hpack_fragmented_non_huffman_oversized_header_fails_fast() {
+    let mut srv = H2Connection::new(H2Config::new().with_require_preface(false).with_max_header_list_size(128));
+    // Literal without indexing, new name (0x00), non-Huffman name length 100 (> remaining budget 128 - 32 = 96),
+    // fragmented across CONTINUATION so only the length prefix + 4 bytes arrive in HEADERS.
+    let frag = [0x00u8, 100, b'x', b'-', b'a', b'b'];
+    let err = srv.feed_frame(&hdr_f(1, false, false, &frag)).unwrap_err();
+    assert_eq!(err, H2Error::HeaderListTooLarge);
+
+    // Non-Huffman name (len 60) + non-Huffman value (len 40) = 100 + 32 = 132 > 128 must also fail on length prefix.
+    let mut srv2 = H2Connection::new(H2Config::new().with_require_preface(false).with_max_header_list_size(128));
+    let mut frag2 = vec![0x00u8, 60];
+    frag2.extend_from_slice(&[b'a'; 60]);
+    frag2.push(40); // non-Huffman value length 40 > remaining 96 - 60 = 36
+    frag2.extend_from_slice(b"val");
+    let err2 = srv2.feed_frame(&hdr_f(1, false, false, &frag2)).unwrap_err();
+    assert_eq!(err2, H2Error::HeaderListTooLarge);
+}

@@ -643,11 +643,6 @@ fn handle_h2c_underscore_hdr(
 }
 #[cold]
 #[inline(never)]
-fn parse_h2c_priority_cold(v: &[u8]) -> StreamPriority {
-    StreamPriority::parse_or_default(v)
-}
-#[cold]
-#[inline(never)]
 fn finish_h2c_framing_slow<'a>(
     framing: &mut Option<alloc::boxed::Box<FramingState>>, cfg: &SecureConfig, raw: &'a [u8], host_pair: Option<(Span, Span)>, pre: H2cPreLine,
 ) -> Result<(&'a [u8], Option<u64>, bool), H2Error> {
@@ -659,7 +654,7 @@ fn finish_h2c_framing_slow<'a>(
 }
 #[cold]
 #[inline(never)]
-fn compact_extra_hops(buf: &[u8], headers: &mut [SpanHeader], hi: usize, extra_hops: &CaseInsensitiveNameSet<'_>, prio: &mut Option<StreamPriority>) -> (usize, usize) {
+fn compact_extra_hops(buf: &[u8], headers: &mut [SpanHeader], hi: usize, extra_hops: &CaseInsensitiveNameSet<'_>, prio: &mut crate::outbound::OutboundPriority) -> (usize, usize) {
     let (mut kept_bytes, mut w) = (0usize, 4usize);
     for r in 4..hi {
         let h = headers[r];
@@ -667,8 +662,8 @@ fn compact_extra_hops(buf: &[u8], headers: &mut [SpanHeader], hi: usize, extra_h
         if extra_hops.contains(name) {
             continue;
         }
-        if prio.is_none() && is_priority_8(name) {
-            *prio = Some(StreamPriority::parse_or_default(h.value.as_slice(buf)));
+        if is_priority_8(name) {
+            prio.merge_field(h.value.as_slice(buf));
         }
         kept_bytes = kept_bytes.saturating_add(h.name.len as usize + h.value.len as usize);
         headers[w] = h;
@@ -720,8 +715,8 @@ pub(crate) fn parse_h2c_upgrade_into_scratch<'a>(raw: &'a [u8], config: &H2Confi
     let (buf, truncated, version, method, raw_target) = (pre.buf(raw), pre.truncated(), pre.version(), pre.method(raw), pre.raw_target(raw));
     let headers_start = pre.line_end as usize + 2;
     let (mut framing, mut host_pair, mut count, mut kept_bytes, mut pos) = (None::<alloc::boxed::Box<FramingState>>, None::<(Span, Span)>, 0usize, 0usize, headers_start);
-    let (mut has_conn_upgrade, mut has_conn_settings, mut has_upgrade_h2c, mut http2_settings, mut priority_val, mut extra_hops) =
-        (false, false, false, None::<&'a [u8]>, None::<&'a [u8]>, None::<alloc::boxed::Box<CaseInsensitiveNameSet<'a>>>);
+    let (mut has_conn_upgrade, mut has_conn_settings, mut has_upgrade_h2c, mut http2_settings, mut priority_acc, mut extra_hops) =
+        (false, false, false, None::<&'a [u8]>, crate::outbound::OutboundPriority::EMPTY, None::<alloc::boxed::Box<CaseInsensitiveNameSet<'a>>>);
     let mut inline_parts = scratch.begin_h2c_inline();
     let mut spilled = inline_parts.is_none();
     let (mut bp, mut hi) = (0usize, 4usize);
@@ -812,8 +807,8 @@ pub(crate) fn parse_h2c_upgrade_into_scratch<'a>(raw: &'a [u8], config: &H2Confi
                 H2cHdr::ContentLength => feed_framing = true,
                 H2cHdr::TransferEncoding => (keep, feed_framing) = (false, true),
                 H2cHdr::Keep => {
-                    if priority_val.is_none() && is_priority_8(name) {
-                        priority_val = Some(value);
+                    if is_priority_8(name) {
+                        priority_acc.merge_field(value);
                     }
                 }
             }
@@ -862,7 +857,7 @@ pub(crate) fn parse_h2c_upgrade_into_scratch<'a>(raw: &'a [u8], config: &H2Confi
     let settings_raw = http2_settings.ok_or(H2Error::InvalidH2cUpgrade)?;
     let (path_pre, path_tail) = if fast_origin { (b"".as_slice(), raw_target) } else { resolve_slow_path(raw_target, method, cfg)? };
     let pseudo_bytes = method.len() + 4 + host.len() + path_pre.len() + path_tail.len() + 29;
-    let mut prio = if extra_hops.is_none() { priority_val.map(parse_h2c_priority_cold) } else { None };
+    let mut prio = if extra_hops.is_none() { priority_acc } else { crate::outbound::OutboundPriority::EMPTY };
     let head = if let Some(parts) = inline_parts {
         if let Some(eh) = extra_hops.as_ref() {
             (hi, kept_bytes) = compact_extra_hops(parts.buf, parts.headers, hi, eh, &mut prio);
@@ -886,7 +881,7 @@ pub(crate) fn parse_h2c_upgrade_into_scratch<'a>(raw: &'a [u8], config: &H2Confi
         let _ = bp.checked_add(pseudo_bytes).filter(|&e| e <= u32::MAX as usize).ok_or(H2Error::HeaderListTooLarge)?;
         finish_h2c_pseudos_heap(scratch, spilled, (bp, hi, pseudo_bytes), (method, host, path_pre, path_tail), content_length)
     };
-    Ok(H2cParsedMeta { head, priority: prio.unwrap_or(StreamPriority::DEFAULT), settings_raw, is_head: method == b"HEAD", consumed: pos })
+    Ok(H2cParsedMeta { head, priority: prio.apply(StreamPriority::DEFAULT), settings_raw, is_head: method == b"HEAD", consumed: pos })
 }
 
 /// Validates a raw HTTP/1.1 `101 Switching Protocols` server response for a client-side `Upgrade: h2c` handshake (RFC 7540 §3.2 / RFC 9110 §15.2.2), returning the number of bytes consumed through `\r\n\r\n`.

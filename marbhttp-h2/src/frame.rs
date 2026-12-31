@@ -525,10 +525,16 @@ pub(crate) fn write_frame_parts(hdr: &[u8; FRAME_HEADER_LEN], p0: &[u8], p1: &[u
 fn write_small<const N: usize>(frame_type: FrameType, flags: u8, sid: u32, body: &[u8; N], out: &mut dyn ByteSink) -> Result<(), H2Error> {
     let mut hdr = [0u8; FRAME_HEADER_LEN];
     FrameHeader { length: N as u32, frame_type, flags, stream_id: sid }.encode(&mut hdr)?;
+    let total = FRAME_HEADER_LEN + N;
+    if let Some(dst) = out.try_claim_slice(total) {
+        dst[..FRAME_HEADER_LEN].copy_from_slice(&hdr);
+        dst[FRAME_HEADER_LEN..total].copy_from_slice(body);
+        return Ok(());
+    }
     let mut buf = [0u8; 17];
     buf[..FRAME_HEADER_LEN].copy_from_slice(&hdr);
-    buf[FRAME_HEADER_LEN..FRAME_HEADER_LEN + N].copy_from_slice(body);
-    out.try_extend_from_slice(&buf[..FRAME_HEADER_LEN + N])?;
+    buf[FRAME_HEADER_LEN..total].copy_from_slice(body);
+    out.try_extend_from_slice(&buf[..total])?;
     Ok(())
 }
 #[inline]

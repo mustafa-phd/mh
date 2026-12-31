@@ -509,3 +509,45 @@ fn server_push_interleaved_window_update_preserves_overflow_lookup() {
     send_resp_feed(&mut srv, &mut cli, p2, STATUS_200, true);
     assert_eq!((cli.stream_state(p2), srv.stream_state(p2)), (StreamState::Closed, StreamState::Closed));
 }
+
+#[test]
+fn server_push_reserved_window_update_reconciles_positive_and_negative_iws_deltas() {
+    let max_win: u32 = (1u32 << 31) - 1;
+    let (mut cli, mut srv) = handshake_push_enabled();
+    let sid = open_get_request(&mut cli, &mut srv, b"reconcile.example", b"/");
+    let p2 = push_and_feed(&mut srv, &mut cli, sid, b"reconcile.example", b"/pos");
+    let p4 = push_and_feed(&mut srv, &mut cli, sid, b"reconcile.example", b"/neg");
+    assert_eq!((srv.stream_state(p2), cli.stream_state(p2)), (StreamState::ReservedLocal, StreamState::ReservedRemote));
+
+    // Positive SETTINGS_INITIAL_WINDOW_SIZE delta before WINDOW_UPDATE.
+    exchange_iws(&mut cli, &mut srv, 80_000);
+    assert_eq!((srv.stream_send_window(p2), cli.stream_recv_window(p2)), (Some(80_000), Some(80_000)));
+    assert_eq!((srv.stream_recv_window(p2), cli.stream_send_window(p2)), (Some(65_535), Some(65_535)));
+    assert_eq!(srv.available_send_window(p2), Some(65_535)); // min(conn_send=65_535, stream_send=80_000)
+
+    // Outbound client WINDOW_UPDATE overflowing effective 80_000 window must fail without emitting wire bytes.
+    let overflow_inc = max_win - 70_000;
+    let mut wire = Vec::new();
+    assert_eq!(cli.send_window_update(p2, overflow_inc, &mut wire), Err(H2Error::WindowOverflow));
+    assert!(wire.is_empty());
+    // Inbound server WINDOW_UPDATE overflowing effective 80_000 window must fail with StreamFlowControlError.
+    assert_eq!(srv.feed_frame(&wu_f(p2, overflow_inc)), Err(H2Error::StreamFlowControlError));
+    assert_eq!(srv.stream_state(p2), StreamState::Closed);
+
+    // Negative SETTINGS_INITIAL_WINDOW_SIZE delta before WINDOW_UPDATE on p4.
+    exchange_iws(&mut cli, &mut srv, 10_000);
+    assert_eq!((srv.stream_send_window(p4), cli.stream_recv_window(p4)), (Some(10_000), Some(10_000)));
+    assert_eq!(srv.available_send_window(p4), Some(10_000));
+
+    // Incrementing up to MAX_WINDOW_SIZE relative to reduced 10_000 window must succeed on both sides.
+    let valid_inc = max_win - 10_000;
+    send_wu_feed(&mut cli, &mut srv, p4, valid_inc);
+    assert_eq!((srv.stream_send_window(p4), cli.stream_recv_window(p4)), (Some(max_win as i64), Some(max_win as i64)));
+
+    // Subsequent negative delta after WINDOW_UPDATE must apply cleanly without double-counting prior deltas.
+    exchange_iws(&mut cli, &mut srv, 5_000);
+    let expected = (max_win - 5_000) as i64;
+    assert_eq!((srv.stream_send_window(p4), cli.stream_recv_window(p4)), (Some(expected), Some(expected)));
+    send_resp_feed(&mut srv, &mut cli, p4, STATUS_200, false);
+    assert_eq!((srv.stream_send_window(p4), cli.stream_recv_window(p4)), (Some(expected), Some(expected)));
+}

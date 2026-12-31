@@ -82,8 +82,8 @@ impl<T> core::ops::Deref for Aligned64<T> {
     }
 }
 
-const STATIC_PACKED_ALIGNED: Aligned64<[u8; STATIC_ARENA_LEN + FIELD_BLOCK_INLINE_PAD]> = Aligned64(build_static_packed_buf());
-pub(super) const STATIC_PACKED_BUF: &[u8; STATIC_ARENA_LEN + FIELD_BLOCK_INLINE_PAD] = &STATIC_PACKED_ALIGNED.0;
+const STATIC_PACKED_CONST: [u8; STATIC_ARENA_LEN + FIELD_BLOCK_INLINE_PAD] = build_static_packed_buf();
+pub(super) static STATIC_PACKED_BUF: Aligned64<[u8; STATIC_ARENA_LEN + FIELD_BLOCK_INLINE_PAD]> = Aligned64(STATIC_PACKED_CONST);
 pub(super) static STATIC_META_U32: Aligned64<[u32; 64]> = Aligned64({
     let (mut m, mut off, mut i) = ([0u32; 64], 0usize, 1usize);
     while i <= STATIC_RAW.len() {
@@ -111,7 +111,7 @@ pub const STATIC_TABLE: [(&[u8], &[u8]); 61] = {
     while i < 61 {
         let (k, v) = STATIC_RAW[i];
         let (nl, vl) = (k.len(), v.len());
-        t[i] = (STATIC_PACKED_BUF.split_at(off).1.split_at(nl).0, STATIC_PACKED_BUF.split_at(off + nl).1.split_at(vl).0);
+        t[i] = (STATIC_PACKED_CONST.split_at(off).1.split_at(nl).0, STATIC_PACKED_CONST.split_at(off + nl).1.split_at(vl).0);
         off += nl + vl;
         i += 1;
     }

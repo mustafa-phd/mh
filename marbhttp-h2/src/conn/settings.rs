@@ -448,22 +448,11 @@ impl H2Connection {
             }
         }
         if seen_iws && final_delta != 0 && !self.streams.is_empty() {
-            let (mut unblocked, mut unblocked_n, mut overflow) = ([0u32; 64], 0usize, false);
-            self.queues.apply_send_window_delta(&mut self.streams, final_delta, |sid| {
-                if unblocked_n < unblocked.len() {
-                    unblocked[unblocked_n] = sid;
-                    unblocked_n += 1;
-                } else {
-                    overflow = true;
-                }
+            let (cap, seed) = (self.streams.len().saturating_mul(2).max(256), self.stream_hash_seed());
+            let (queues, streams, cold) = (&mut self.queues, &mut self.streams, &mut self.cold);
+            queues.apply_send_window_delta(streams, final_delta, |sid| {
+                crate::get_or_alloc_boxed(cold, || super::ColdQueues::new_with_seed(seed)).record_window_unblocked(sid, cap);
             });
-            if overflow {
-                self.record_window_unblocked(0);
-            } else {
-                for &sid in &unblocked[..unblocked_n] {
-                    self.record_window_unblocked(sid);
-                }
-            }
         }
         Ok(())
     }
