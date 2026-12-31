@@ -15,6 +15,8 @@ SHOW_INVENTORY=0
 STRICT_MODE=0
 REQUIRE_H2SPEC=0
 SELF_TEST=0
+EMIT_JSON=0
+REPORT_JSON_PATH=""
 CORPORA_DIR="${MH_CORPORA_DIR:-}"
 EXPLICIT_CORPORA_DIR=0
 if [ -n "$CORPORA_DIR" ]; then
@@ -23,6 +25,7 @@ fi
 FETCH_CORPORA=0
 ORACLE_TMP_DIR=""
 ORACLE_BIN=""
+RESULTS_JSONL=""
 H1_SRV_PID=""
 H2_SRV_PID=""
 H3_QUIC_SRV_PID=""
@@ -43,6 +46,9 @@ cleanup() {
     fi
     if [ -n "${ORACLE_TMP_DIR:-}" ] && [ -d "$ORACLE_TMP_DIR" ]; then
         rm -rf "$ORACLE_TMP_DIR"
+    fi
+    if [ -n "${RESULTS_JSONL:-}" ] && [ -f "$RESULTS_JSONL" ]; then
+        rm -f "$RESULTS_JSONL"
     fi
 }
 trap cleanup EXIT
@@ -69,7 +75,9 @@ Options:
   --strict             Fail non-zero if any executable verification gate (e.g. h2spec, corpora, Miri, Kani, Valgrind, CBMC, tokio-quiche) is skipped.
   --require-h2spec     Fail non-zero if h2spec is not installed locally (instead of skipping).
   --inventory          Also probe and report unexecuted external tool inventory.
-  --self-test          Run offline contract checks (strict gating + fuzz crate targets) and exit.
+  --json               Emit machine-readable JSON verification & compliance traceability report to stdout.
+  --report-json <path> Write machine-readable JSON verification & compliance traceability report to <path>.
+  --self-test          Run offline contract checks (strict gating + wire-oracle fallback + compliance JSON + fuzz crate targets) and exit.
   -h, --help           Show this help message and exit.
 EOF
 }
@@ -127,6 +135,20 @@ while [ "$#" -gt 0 ]; do
             SHOW_INVENTORY=1
             shift
             ;;
+        --json)
+            EMIT_JSON=1
+            shift
+            ;;
+        --report-json)
+            [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "error: --report-json requires a file path" >&2; exit 2; }
+            REPORT_JSON_PATH="$2"
+            shift 2
+            ;;
+        --report-json=*)
+            REPORT_JSON_PATH="${1#--report-json=}"
+            [ -n "$REPORT_JSON_PATH" ] || { echo "error: --report-json cannot be empty" >&2; exit 2; }
+            shift
+            ;;
         --self-test)
             SELF_TEST=1
             shift
@@ -146,6 +168,7 @@ SUMMARY_ROWS=""
 PASS_COUNT=0
 DETECTED_COUNT=0
 SKIP_COUNT=0
+RESULTS_JSONL="$(mktemp "${TMPDIR:-/tmp}/mh_sec_verify_results.XXXXXX")"
 
 record_result() {
     cat_name="$1"
@@ -159,6 +182,9 @@ record_result() {
         SUMMARY_ROWS="${SUMMARY_ROWS}
 ${row}"
     fi
+    if [ -n "${RESULTS_JSONL:-}" ]; then
+        printf '%s\t%s\t%s\t%s\n' "$cat_name" "$tool_name" "$status" "$note" >> "$RESULTS_JSONL"
+    fi
     if [ "$status" = "PASS" ]; then
         PASS_COUNT=$((PASS_COUNT + 1))
     elif [ "$status" = "DETECTED" ]; then
@@ -166,6 +192,118 @@ ${row}"
     else
         SKIP_COUNT=$((SKIP_COUNT + 1))
     fi
+}
+
+record_missing_wire_oracle() {
+    tool_name="$1"
+    fallback_note="$2"
+    install_hint="$3"
+    if [ "$STRICT_MODE" -eq 1 ]; then
+        printf '  [SKIP: strict mode requires external %s; install: %s] refusing built-in fallback PASS.\n' "$tool_name" "$install_hint" >&2
+        record_result "RFC/Conformance" "$tool_name" "SKIP" "missing external oracle (strict mode refuses built-in fallback; install: ${install_hint})"
+    else
+        printf '  [SKIP: install %s] external %s not installed (%s).\n' "$install_hint" "$tool_name" "$fallback_note"
+        record_result "RFC/Conformance" "$tool_name" "SKIP" "not installed (${fallback_note}; install: ${install_hint})"
+    fi
+}
+
+emit_json_report() {
+    out_path="$1"
+    emit_stdout="$2"
+    python3 -B - "$RESULTS_JSONL" "$STRICT_MODE" "$PASS_COUNT" "$DETECTED_COUNT" "$SKIP_COUNT" "$out_path" "$emit_stdout" <<'PY'
+import datetime
+import json
+import os
+import sys
+
+results_path, strict_s, pass_s, det_s, skip_s, out_path, emit_stdout = sys.argv[1:8]
+
+CATEGORY_COMPLIANCE = {
+    "Core": {
+        "rfcs": ["RFC 9110 §5.5", "RFC 9112 §6.3", "RFC 9113 §4.1", "RFC 9114 §4.1"],
+        "cwes": ["CWE-20", "CWE-400", "CWE-444", "CWE-755"],
+        "owasp_asvs_5": ["V5.1.1", "V11.1.4", "V14.5.1"],
+        "nist_800_53": ["SI-10", "SC-5", "SI-16"],
+        "nist_ssdf": ["PW.4", "PW.6", "PW.8"],
+    },
+    "RFC/Conformance": {
+        "rfcs": ["RFC 9110 §5.5", "RFC 9111 §4.2", "RFC 9112 §6.3", "RFC 9113 §8.2", "RFC 9114 §4.2", "RFC 9204 §4.5", "RFC 9651 §3.3", "RFC 3986 §3.2", "RFC 6265bis §5.4", "RFC 9421 §2.5", "RFC 9530 §2"],
+        "cwes": ["CWE-444", "CWE-113", "CWE-20", "CWE-400", "CWE-770"],
+        "owasp_asvs_5": ["V5.1.1", "V3.4.1", "V14.4.1", "V14.5.1"],
+        "nist_800_53": ["SI-10", "SC-5", "CA-2"],
+        "nist_ssdf": ["PW.6", "PW.8", "RV.1"],
+    },
+    "Diff/Smuggling": {
+        "rfcs": ["RFC 9112 §6.3", "RFC 9112 §7.1", "RFC 9113 §8.2", "RFC 9114 §4.2"],
+        "cwes": ["CWE-444", "CWE-113", "CWE-20"],
+        "owasp_asvs_5": ["V5.1.1", "V14.5.1"],
+        "nist_800_53": ["SI-10", "SI-7"],
+        "nist_ssdf": ["PW.8", "RV.1"],
+    },
+    "Fuzz/Sanitizers": {
+        "rfcs": ["RFC 9110 §5.5", "RFC 9112 §3", "RFC 9113 §4.1", "RFC 9114 §7.2"],
+        "cwes": ["CWE-20", "CWE-119", "CWE-400", "CWE-755"],
+        "owasp_asvs_5": ["V5.1.1", "V11.1.4"],
+        "nist_800_53": ["SI-10", "SI-16", "SC-5"],
+        "nist_ssdf": ["PW.7", "PW.8"],
+    },
+    "Rust/Formal": {
+        "rfcs": ["RFC 9000 §16", "RFC 9112 §6.3", "RFC 9113 §6.5", "RFC 9114 §4.1"],
+        "cwes": ["CWE-119", "CWE-190", "CWE-444", "CWE-755"],
+        "owasp_asvs_5": ["V5.1.1", "V14.2.1"],
+        "nist_800_53": ["SI-16", "SI-10", "SA-11"],
+        "nist_ssdf": ["PW.4", "PW.6", "PW.8"],
+    },
+}
+
+results = []
+agg = {k: [] for k in ("rfcs", "cwes", "owasp_asvs_5", "nist_800_53", "nist_ssdf")}
+if os.path.isfile(results_path):
+    with open(results_path, "r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.rstrip("\n")
+            if not line:
+                continue
+            parts = line.split("\t", 3)
+            if len(parts) != 4:
+                continue
+            cat, tool, status, note = parts
+            comp = CATEGORY_COMPLIANCE.get(cat, CATEGORY_COMPLIANCE["Core"])
+            for k in agg:
+                for item in comp[k]:
+                    if item not in agg[k]:
+                        agg[k].append(item)
+            results.append({
+                "category": cat,
+                "tool": tool,
+                "status": status,
+                "details": note,
+                "compliance": comp,
+            })
+
+report = {
+    "schema_version": 1,
+    "tool": "bench/verify/run_security_verify.sh",
+    "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "strict_mode": strict_s == "1",
+    "totals": {
+        "passed": int(pass_s),
+        "detected": int(det_s),
+        "skipped": int(skip_s),
+    },
+    "compliance_summary": agg,
+    "results": results,
+}
+rendered = json.dumps(report, indent=2) + "\n"
+if out_path:
+    parent = os.path.dirname(os.path.abspath(out_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as fh:
+        fh.write(rendered)
+if emit_stdout == "1":
+    sys.stdout.write(rendered)
+PY
 }
 
 step() {
@@ -278,7 +416,43 @@ EOF
 
     cargo metadata --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --format-version 1 >/dev/null
     cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 >/dev/null
-    echo "[verify] --self-test PASSED (strict rfc_conformance gating + 6 libFuzzer targets + 2 Kani packages)"
+
+    # Strict mode must never record PASS from built-in fallbacks when external wire oracles are absent
+    local st_jsonl="$st_tmp/results.jsonl"
+    local st_json="$st_tmp/report.json"
+    (
+        STRICT_MODE=1
+        PASS_COUNT=0
+        DETECTED_COUNT=0
+        SKIP_COUNT=0
+        SUMMARY_ROWS=""
+        RESULTS_JSONL="$st_jsonl"
+        record_missing_wire_oracle "h1spec (external H1 wire oracle)" "built-in H1 diff in rfc_conformance" "h1spec" 2>/dev/null
+        record_missing_wire_oracle "ls-qpack (external QPACK wire oracle)" "built-in QPACK diff in rfc_conformance" "ls-qpack" 2>/dev/null
+        if [ "$PASS_COUNT" -ne 0 ] || [ "$SKIP_COUNT" -ne 2 ]; then
+            echo "error: self-test failed: strict wire-oracle fallback recorded PASS=$PASS_COUNT SKIP=$SKIP_COUNT (expected 0/2)" >&2
+            exit 1
+        fi
+        emit_json_report "$st_json" 0
+    ) || return 1
+
+    python3 -B - "$st_json" <<'PY' || return 1
+import json, sys
+doc = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+assert doc["schema_version"] == 1
+assert doc["strict_mode"] is True
+assert doc["totals"] == {"passed": 0, "detected": 0, "skipped": 2}
+cs = doc["compliance_summary"]
+for k in ("rfcs", "cwes", "owasp_asvs_5", "nist_800_53", "nist_ssdf"):
+    assert len(cs[k]) >= 1, f"missing compliance_summary.{k}"
+assert len(doc["results"]) == 2
+for r in doc["results"]:
+    assert r["status"] == "SKIP", f"expected SKIP for missing external wire oracle, got {r}"
+    for k in ("rfcs", "cwes", "owasp_asvs_5", "nist_800_53", "nist_ssdf"):
+        assert len(r["compliance"][k]) >= 1, f"missing result compliance.{k}"
+PY
+
+    echo "[verify] --self-test PASSED (strict rfc_conformance & wire-oracle gating + compliance JSON + 6 libFuzzer targets + 2 Kani packages)"
 }
 
 if [ "$SELF_TEST" -eq 1 ]; then
@@ -406,20 +580,20 @@ fi
 
 if [ -n "$CORPORA_DIR" ] && [ -d "$CORPORA_DIR" ]; then
     if should_use_strict_rfc_conformance; then
-        printf '  [run] rfc_conformance --corpora-dir %s --strict (RFC 9110/9111/9112/9113/9114/9651/3986 + 8 official corpora)\n' "$CORPORA_DIR"
+        printf '  [run] rfc_conformance --corpora-dir %s --strict (RFC 9110/9111/9112/9113/9114/9651/3986 + 12 official corpora)\n' "$CORPORA_DIR"
         cargo run --release -p bench --bin rfc_conformance -- --corpora-dir "$CORPORA_DIR" --strict
-        record_result "RFC/Conformance" "rfc_conformance" "PASS" "strict built-in RFC suite + 8 official corpora (${CORPORA_DIR})"
+        record_result "RFC/Conformance" "rfc_conformance" "PASS" "strict built-in RFC suite + 12 official corpora (${CORPORA_DIR})"
     else
-        printf '  [run] rfc_conformance --corpora-dir %s (RFC 9110/9111/9112/9113/9114/9651/3986 + 8 official corpora; non-strict without h2spec)\n' "$CORPORA_DIR"
+        printf '  [run] rfc_conformance --corpora-dir %s (RFC 9110/9111/9112/9113/9114/9651/3986 + 12 official corpora; non-strict without h2spec)\n' "$CORPORA_DIR"
         cargo run --release -p bench --bin rfc_conformance -- --corpora-dir "$CORPORA_DIR"
-        record_result "RFC/Conformance" "rfc_conformance" "PASS" "built-in RFC suite + 8 official corpora (${CORPORA_DIR}; h2spec optional)"
+        record_result "RFC/Conformance" "rfc_conformance" "PASS" "built-in RFC suite + 12 official corpora (${CORPORA_DIR}; h2spec optional)"
     fi
 else
     printf '  [run] rfc_conformance (RFC 9110/9111/9112/9113/9114/9651/3986)\n'
     cargo run --release -p bench --bin rfc_conformance
     record_result "RFC/Conformance" "rfc_conformance" "PASS" "built-in RFC 9110/9111/9112/9113/9114/9651/3986 suite"
-    echo "  [SKIP: pass --fetch-corpora or --corpora-dir <dir>] Official 8 upstream corpora not cached."
-    record_result "RFC/Conformance" "official corpora (8 suites)" "SKIP" "pass --fetch-corpora or --corpora-dir <dir>"
+    echo "  [SKIP: pass --fetch-corpora or --corpora-dir <dir>] Official 12 upstream corpora not cached."
+    record_result "RFC/Conformance" "official corpora (12 suites)" "SKIP" "pass --fetch-corpora or --corpora-dir <dir>"
 fi
 
 printf '  [run] sec_diff (HTTP smuggling & desync differential corpus)\n'
@@ -728,7 +902,7 @@ if [ -n "$H1SPEC_BIN" ]; then
     fi
     record_result "RFC/Conformance" "h1spec (H1 wire diff)" "PASS" "executed against proto_harness --tcp-server (port ${H1_PORT}) + rfc_conformance"
 else
-    record_result "RFC/Conformance" "H1 wire diff (built-in)" "PASS" "rfc_conformance + proto_harness H1 diff vs httparse/ntex-httparse (h1spec not installed)"
+    record_missing_wire_oracle "h1spec (external H1 wire oracle)" "built-in H1 diff vs httparse/ntex-httparse covered by rfc_conformance" "h1spec"
 fi
 
 LS_QPACK_BIN=""
@@ -744,7 +918,7 @@ if [ -n "$LS_QPACK_BIN" ]; then
     fi
     record_result "RFC/Conformance" "ls-qpack (QPACK wire diff)" "PASS" "executed ls-qpack + built-in rfc_conformance QPACK dynamic/blocked wire diff"
 else
-    record_result "RFC/Conformance" "QPACK wire diff (built-in)" "PASS" "rfc_conformance + proto_harness QPACK dynamic/blocked wire diff (ls-qpack not built)"
+    record_missing_wire_oracle "ls-qpack (external QPACK wire oracle)" "built-in QPACK dynamic/blocked diff covered by rfc_conformance" "bash bench/competitors_ext/run_h2_h3.sh --only ls-qpack"
 fi
 
 if [ "$SHOW_INVENTORY" -eq 1 ]; then
@@ -886,6 +1060,10 @@ printf '| %-16s | %-30s | %-10s | %s\n' "Category" "Tool" "Status" "Details"
 printf '|------------------|--------------------------------|------------|----------------------------------------------\n'
 printf '%s\n' "$SUMMARY_ROWS"
 printf '====================================================================================================\n'
+printf 'Compliance Traceability: RFC 9110/9111/9112/9113/9114/9204/9651/3986/6265bis/9421/9530 | CWE-20/113/119/190/400/444/755/770 | OWASP ASVS 5.0 V3.4/V5.1/V11.1/V14.4/V14.5 | NIST SP 800-53 SI-10/SC-5/SI-16/SA-11 | SSDF PW.4/PW.6/PW.7/PW.8/RV.1\n'
+if [ "$EMIT_JSON" -eq 1 ] || [ -n "$REPORT_JSON_PATH" ]; then
+    emit_json_report "$REPORT_JSON_PATH" "$EMIT_JSON"
+fi
 if [ "$STRICT_MODE" -eq 1 ] && [ "$SKIP_COUNT" -gt 0 ]; then
     printf '[verify] FAILED (strict mode): %d PASSED, %d DETECTED, %d SKIPPED (refusing exit 0 with skipped gates).\n' "$PASS_COUNT" "$DETECTED_COUNT" "$SKIP_COUNT" >&2
     exit 1

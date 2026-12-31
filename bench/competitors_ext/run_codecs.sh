@@ -116,6 +116,7 @@ run_codecs_main() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --iters) iters="${2:?missing value for --iters}"; iters_set="1"; shift 2 ;;
+            --iters=*) iters="${1#--iters=}"; iters_set="1"; shift ;;
             --corpus) corpus="${2:?missing value for --corpus}"; shift 2 ;;
             --features) features="${2:?missing value for --features}"; shift 2 ;;
             --c-zlib-ng) c_zlib_ng="1"; shift ;;
@@ -147,7 +148,11 @@ run_codecs_main() {
 
     local cargo_args=(run --release)
     [[ -n "${features}" ]] && cargo_args+=(--features "${features}")
-    cargo_args+=(-- --iters "${iters}" --corpus "${corpus}")
+    cargo_args+=(--)
+    if [[ -z "${self_test_flag}" || "${iters_set}" == "1" ]]; then
+        cargo_args+=(--iters "${iters}")
+    fi
+    cargo_args+=(--corpus "${corpus}")
     [[ -n "${out_flag}" ]] && cargo_args+=("${out_flag}")
     [[ -n "${self_test_flag}" ]] && cargo_args+=("${self_test_flag}")
 

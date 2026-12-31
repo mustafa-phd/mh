@@ -32,7 +32,9 @@ source "${REPO_ROOT}/scripts/_bench_gate_common.sh"
 
 run_e2e_main() {
     local iters="200"
+    local iters_set="0"
     local concurrency="4"
+    local concurrency_set="0"
     local target_rps=""
     local features=""
     local json_flag=""
@@ -43,8 +45,10 @@ run_e2e_main() {
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --iters) iters="${2:?missing value for --iters}"; shift 2 ;;
-            --concurrency) concurrency="${2:?missing value for --concurrency}"; shift 2 ;;
+            --iters) iters="${2:?missing value for --iters}"; iters_set="1"; shift 2 ;;
+            --iters=*) iters="${1#--iters=}"; iters_set="1"; shift ;;
+            --concurrency) concurrency="${2:?missing value for --concurrency}"; concurrency_set="1"; shift 2 ;;
+            --concurrency=*) concurrency="${1#--concurrency=}"; concurrency_set="1"; shift ;;
             --target-rps)
                 if [[ $# -lt 2 || -z "${2:-}" ]]; then
                     echo "error: --target-rps requires a positive integer" >&2
@@ -73,7 +77,13 @@ run_e2e_main() {
         return 2
     fi
 
-    local mh_args=(--iters "${iters}" --concurrency "${concurrency}")
+    local mh_args=()
+    if [[ -z "${self_test_flag}" || "${iters_set}" == "1" ]]; then
+        mh_args+=(--iters "${iters}")
+    fi
+    if [[ -z "${self_test_flag}" || "${concurrency_set}" == "1" ]]; then
+        mh_args+=(--concurrency "${concurrency}")
+    fi
     [[ -n "${target_rps}" ]] && mh_args+=(--target-rps "${target_rps}")
     [[ -n "${json_flag}" ]] && mh_args+=("${json_flag}")
     [[ -n "${self_test_flag}" ]] && mh_args+=("${self_test_flag}")
@@ -85,7 +95,15 @@ run_e2e_main() {
     (cd "${REPO_ROOT}" && RUSTFLAGS="${rustflags}" cargo run --release -p bench --bin e2e_bench -- "${mh_args[@]}")
 
     if [[ -n "${features}" ]]; then
-        local ext_args=(--iters "${iters}" --concurrency "${concurrency}")
+        local ext_iters="${iters}"
+        local ext_concurrency="${concurrency}"
+        if [[ -n "${self_test_flag}" && "${iters_set}" == "0" ]]; then
+            ext_iters="32"
+        fi
+        if [[ -n "${self_test_flag}" && "${concurrency_set}" == "0" ]]; then
+            ext_concurrency="2"
+        fi
+        local ext_args=(--iters "${ext_iters}" --concurrency "${ext_concurrency}")
         [[ -n "${target_rps}" ]] && ext_args+=(--target-rps "${target_rps}")
         [[ -n "${json_flag}" ]] && ext_args+=("${json_flag}")
         (cd "${E2E_EXT_DIR}" && RUSTFLAGS="${rustflags}" cargo run --release --features "${features}" -- "${ext_args[@]}")

@@ -134,6 +134,31 @@ PATH="${TMP_WORK}/bin:${PATH}" bash "${SCRIPT_DIR}/run_e2e.sh" --target-rps >/de
 [[ "${rc}" -eq 2 ]] || fail "expected exit 2 for missing --target-rps value, got ${rc}"
 pass "run_e2e.sh offline stub-cargo RUSTFLAGS and --target-rps forwarding/validation verified"
 
+# 4c. Verify --self-test does NOT forward full-run default --iters 200 / --concurrency 4 unless explicitly passed
+st_log="${TMP_WORK}/selftest_cargo.log"
+: > "${st_log}"
+STUB_CARGO_LOG="${st_log}" PATH="${TMP_WORK}/bin:${PATH}" \
+    bash "${SCRIPT_DIR}/run_e2e.sh" --self-test --features pingora >/dev/null
+st_line1="$(sed -n '1p' "${st_log}")"
+st_line2="$(sed -n '2p' "${st_log}")"
+[[ "${st_line1}" == *"--self-test"* ]] || fail "run_e2e.sh --self-test did not forward --self-test to e2e_bench: ${st_line1}"
+[[ "${st_line1}" != *"--iters"* ]] || fail "run_e2e.sh --self-test must not forward default --iters to e2e_bench: ${st_line1}"
+[[ "${st_line1}" != *"--concurrency"* ]] || fail "run_e2e.sh --self-test must not forward default --concurrency to e2e_bench: ${st_line1}"
+[[ "${st_line2}" == *"--iters 32 --concurrency 2"* ]] || fail "run_e2e.sh --self-test must use fast 32x2 defaults for e2e_servers: ${st_line2}"
+
+: > "${st_log}"
+STUB_CARGO_LOG="${st_log}" PATH="${TMP_WORK}/bin:${PATH}" \
+    bash "${SCRIPT_DIR}/run_e2e.sh" --self-test --iters 8 --concurrency 1 >/dev/null
+st_override="$(sed -n '1p' "${st_log}")"
+[[ "${st_override}" == *"--iters 8 --concurrency 1 --self-test"* ]] || fail "run_e2e.sh --self-test explicit overrides not forwarded: ${st_override}"
+
+: > "${st_log}"
+STUB_CARGO_LOG="${st_log}" PATH="${TMP_WORK}/bin:${PATH}" \
+    bash "${SCRIPT_DIR}/run_e2e.sh" >/dev/null
+st_full="$(sed -n '1p' "${st_log}")"
+[[ "${st_full}" == *"--iters 200 --concurrency 4"* ]] || fail "run_e2e.sh full-run defaults mismatch: ${st_full}"
+pass "run_e2e.sh --self-test fast-iteration default contract verified"
+
 # 5. Offline compile, unit tests, and smoke run of default std-tcp-baseline target (zero external crates needed)
 TMP_TEST_BIN="${TMP_WORK}/e2e_servers_tests"
 rustc --edition 2024 --test "${E2E_DIR}/src/main.rs" -o "${TMP_TEST_BIN}" || fail "rustc offline --test compile failed for e2e_servers/src/main.rs"
