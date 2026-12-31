@@ -1065,7 +1065,11 @@ impl HeaderMap {
     }
     #[inline]
     fn prune_chain(entries: &mut [Slot], free_head: &mut u32, order_head: u32, chain: &mut (u32, u32)) -> bool {
-        let (mut new_head, mut new_tail, mut cur) = (SLOT_NONE, SLOT_NONE, chain.0);
+        let head = chain.0;
+        if head != SLOT_NONE && entries[head as usize].next_same() == SLOT_NONE && (entries[head as usize].order != IntrusiveLink::EMPTY || head == order_head) {
+            return false;
+        }
+        let (mut new_head, mut new_tail, mut cur) = (SLOT_NONE, SLOT_NONE, head);
         while cur != SLOT_NONE {
             let next = entries[cur as usize].next_same();
             if entries[cur as usize].order != IntrusiveLink::EMPTY || cur == order_head {
@@ -1095,21 +1099,14 @@ impl HeaderMap {
     #[inline]
     fn rebuild_chains_after_retain(&mut self) {
         let order_head = self.order.head().unwrap_or(ORDER_NONE);
-        if self.known.is_some() || (self.known_mask[0] | self.known_mask[1]) != 0 {
+        if let Some(known) = self.known.as_deref_mut() {
             for word_idx in 0..2 {
                 let mut bits = self.known_mask[word_idx];
                 while bits != 0 {
                     let tz = bits.trailing_zeros() as usize;
                     bits &= bits - 1;
                     let ki = (word_idx << 6) | tz;
-                    let empty = if let Some(known) = self.known.as_deref_mut() {
-                        Self::prune_chain(&mut self.entries, &mut self.free_head, order_head, &mut known[ki])
-                    } else {
-                        let head = Self::scan_known_head(&self.entries, ki);
-                        let mut chain = (head, SLOT_NONE);
-                        head == SLOT_NONE || Self::prune_chain(&mut self.entries, &mut self.free_head, order_head, &mut chain)
-                    };
-                    if empty {
+                    if Self::prune_chain(&mut self.entries, &mut self.free_head, order_head, &mut known[ki]) {
                         self.known_mask[word_idx] &= !(1u64 << tz);
                         if ki < 7 {
                             self.sec_mask &= !(1u8 << ki);
@@ -1117,6 +1114,30 @@ impl HeaderMap {
                     }
                 }
             }
+        } else if (self.known_mask[0] | self.known_mask[1]) != 0 {
+            let mut tails = [SLOT_NONE; KnownHeader::COUNT];
+            let (mut new_mask, mut new_sec, mut cur) = ([0u64; 2], 0u8, order_head);
+            while cur != ORDER_NONE {
+                let e = self.entries[cur as usize];
+                let kid = e.known_id() as usize;
+                if kid < KnownHeader::COUNT {
+                    new_mask[kid >> 6] |= 1u64 << (kid & 63);
+                    if kid < 7 {
+                        new_sec |= 1u8 << kid;
+                    }
+                    let prev = tails[kid];
+                    if prev == SLOT_NONE {
+                        self.entries[cur as usize].set_head(true);
+                    } else {
+                        self.entries[cur as usize].set_head(false);
+                        self.entries[prev as usize].set_next_same(cur);
+                    }
+                    self.entries[cur as usize].set_next_same(SLOT_NONE);
+                    tails[kid] = cur;
+                }
+                cur = e.order.next;
+            }
+            (self.known_mask, self.sec_mask) = (new_mask, new_sec);
         }
         let mut i = 0;
         while i < self.custom.table.keys.len() && self.custom.len() > 0 {
@@ -1167,6 +1188,10 @@ impl HeaderMap {
             if !f(e.name.as_slice(&guard.map.buf), e.value.as_slice(&guard.map.buf), e.is_sensitive()) {
                 guard.map.order.unlink_links(e.order, &mut guard.map.entries, Self::order_link);
                 guard.map.entries[cur as usize].order = IntrusiveLink::EMPTY;
+                if guard.map.known.is_none() && (e.known_id() as usize) < KnownHeader::COUNT {
+                    guard.map.entries[cur as usize].next_same = guard.map.free_head;
+                    guard.map.free_head = cur;
+                }
                 guard.map.wire_bytes -= e.name.len as usize + e.value.len as usize + 4;
                 guard.map.len -= 1;
                 guard.map.contiguous = false;
