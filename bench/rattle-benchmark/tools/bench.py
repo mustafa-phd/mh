@@ -1,0 +1,341 @@
+"""Measures httpbin_mh and other httpbin server variants under the same load.
+
+Variants:
+  httpbin_mh   mustafa-phd/mh marbhttp-backed Rust server (target/release/httpbin_mh)
+  httpbin_mh-mi  same binary as httpbin_mh with mimalloc preloaded
+  py-original  the Dockerfile's production config: gunicorn, gevent worker, 1 worker
+  py-tuned     same Python code, server tuned: gunicorn, gevent, one worker per core
+  rust         port A: the agent ported Python, Werkzeug and gunicorn byte for byte, with a
+               hand-written HTTP/1.1 server on tokio (release build)
+  rust-cached  port A after one performance round: regexes compiled once instead of per request
+  rust-axum    port B: an idiomatic axum rewrite guided by the source and the tests (release)
+  go-v2        the Go port as it passed the judge: an idiomatic net/http rewrite with the same brief as port B
+  go           the Go port after one performance round: compressors reused with sync.Pool
+  go-gogc      same binary as go, with GOGC=400 (the GC runs when the heap grows 400% instead of 100%)
+  rattle       the Rattle port, std only (rattle build --unproved -O3)
+  rattle-src-rustc     the same source as rattle compiled by rustc, fat LTO, codegen-units 1
+  rattle-src-rustc-mi  the same binary with mimalloc preloaded, since Rattle's allocator is modelled on mimalloc
+  rust-axum-mi         the same binary as rust-axum with mimalloc preloaded
+
+For each run: start the server, warm it up, then for each workload
+  1) closed loop: oha with fixed concurrency for a fixed time -> max throughput
+  2) open loop: oha at a fixed request rate every variant can sustain -> latency
+     p50/p99 at equal load, and CPU seconds per 1000 requests (CPU time of the
+     whole server process tree, measured with psutil, divided by requests)
+Memory: sum of RSS (counts shared fork pages more than once) and of physical footprint (`footprint`, what Activity
+Monitor shows) of the server's process tree, idle after warm-up and the peak
+under load. Runs are interleaved (round-robin over variants) and repeated.
+
+Usage:
+  uv run --with psutil python3 bench/rattle-benchmark/tools/bench.py --variants httpbin_mh --rounds 3 --duration 10
+  uv run --with psutil python3 bench/rattle-benchmark/tools/bench.py --variants httpbin_mh --dry
+Writes bench/rattle-benchmark/results/bench.json (every run kept) and bench/rattle-benchmark/results/bench-log.txt.
+"""
+
+import argparse
+import datetime
+import json
+import os
+import platform
+import re
+import signal
+import subprocess
+import time
+from pathlib import Path
+
+import psutil
+
+ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = ROOT.parent.parent
+MH = REPO_ROOT / "target" / "release" / "httpbin_mh"
+PY = ROOT / "httpbin-py"
+RS = ROOT / "httpbin-rs" / "target" / "release" / "httpbin-rs"
+RS_PERF = ROOT / "httpbin-rs" / "target-perf" / "release" / "httpbin-rs"
+RS_AXUM = ROOT / "httpbin-rs-axum" / "target" / "release" / "httpbin-rs-axum"
+GO = ROOT / "httpbin-go" / "httpbin-go"
+GO_V2 = ROOT / "httpbin-go-v2.bin"
+RATTLE = ROOT / "httpbin-rattle" / "httpbin-rattle"
+RATTLE_RUSTC = ROOT / "httpbin-rattle-rustc" / "httpbin-rattle-rustc"
+OUT = ROOT / "results" / "bench.json"
+LOG = ROOT / "results" / "bench-log.txt"
+PORT = 18100
+LINUX = platform.system() == "Linux"
+TOTAL_CPUS = os.cpu_count() or 1
+# On a 16-vCPU Linux machine the server and load generator get separate physical cores
+# (vCPU n and n+8 are the two threads of core n). On smaller machines or macOS, no pinning.
+SERVER_CPUS = "0-3,8-11" if (LINUX and TOTAL_CPUS >= 16) else None
+LOAD_CPUS = "4-7,12-15" if (LINUX and TOTAL_CPUS >= 16) else None
+CORES = 8 if (LINUX and TOTAL_CPUS >= 16) else TOTAL_CPUS
+
+
+def pinned(cpus, cmd):
+    return ["taskset", "-c", cpus, *cmd] if cpus else cmd
+
+
+VARIANTS = {
+    "httpbin_mh": [str(MH)],
+    "httpbin_mh-mi": [str(MH)],
+    "py-original": [str(PY / ".venv/bin/gunicorn"), "-b", f"127.0.0.1:{PORT}", "--no-control-socket",
+                    "httpbin:app", "-k", "gevent"],
+    "py-tuned": [str(PY / ".venv/bin/gunicorn"), "-b", f"127.0.0.1:{PORT}", "--no-control-socket",
+                 "httpbin:app", "-k", "gevent", "-w", str(CORES)],
+    "rust": [str(RS)],
+    "rust-cached": [str(RS_PERF)],
+    "rust-axum": [str(RS_AXUM)],
+    "go-v2": [str(GO_V2)],
+    "go": [str(GO)],
+    "go-gogc": [str(GO)],
+    "rust-axum-mi": [str(RS_AXUM)],
+    "rattle": [str(RATTLE)],
+    "rattle-src-rustc": [str(RATTLE_RUSTC)],
+    "rattle-src-rustc-mi": [str(RATTLE_RUSTC)],
+}
+# extra environment per variant (everything else is the same binary/flags)
+MIMALLOC_SO = "/usr/lib/x86_64-linux-gnu/libmimalloc.so.3"
+VARIANT_ENV = {
+    "httpbin_mh-mi": {"LD_PRELOAD": MIMALLOC_SO},
+    "go-gogc": {"GOGC": "400"},
+    "rust-axum-mi": {"LD_PRELOAD": MIMALLOC_SO},
+    "rattle-src-rustc-mi": {"LD_PRELOAD": MIMALLOC_SO},
+}
+
+# (name, method, path, extra oha args) - a mix of what httpbin is used for
+WORKLOADS = [
+    ("get", "GET", "/get?a=1&b=dos", []),
+    ("post-json", "POST", "/post", ["-T", "application/json", "-d", json.dumps(
+        {"user": "ana", "items": [1, 2, 3], "note": "hola mundo", "nested": {"k": True}})]),
+    ("headers", "GET", "/headers", ["-H", "X-Custom: valor", "-H", "Accept-Language: es-CO"]),
+    ("gzip", "GET", "/gzip", []),
+    ("bytes", "GET", "/bytes/4096?seed=42", []),
+]
+
+
+def log(msg):
+    line = f"[{datetime.datetime.now().isoformat(timespec='seconds')}] {msg}"
+    print(line, flush=True)
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    with LOG.open("a") as f:
+        f.write(line + "\n")
+
+
+def tree(proc):
+    try:
+        return [proc] + proc.children(recursive=True)
+    except psutil.NoSuchProcess:
+        return []
+
+
+def cpu_seconds(proc):
+    total = 0.0
+    for p in tree(proc):
+        try:
+            t = p.cpu_times()
+            total += t.user + t.system
+        except psutil.NoSuchProcess:
+            pass
+    return total
+
+
+def footprint_mb(pid):
+    if LINUX:  # closest Linux equivalent: PSS, which splits shared pages between the processes that share them
+        try:
+            m = re.search(r"^Pss:\s+(\d+) kB", Path(f"/proc/{pid}/smaps_rollup").read_text(), re.M)
+        except OSError:
+            return None
+        return int(m.group(1)) / 1024 if m else None
+    out = subprocess.run(["footprint", "-p", str(pid)], capture_output=True, text=True).stdout
+    m = re.search(r"Footprint:\s+([\d.]+)\s*([KMG]B)", out)
+    if not m:
+        return None
+    v, unit = float(m.group(1)), m.group(2)
+    return v / 1024 if unit == "KB" else v * 1024 if unit == "GB" else v
+
+
+def memory(proc):
+    rss = 0.0
+    fp = 0.0
+    procs = tree(proc)
+    for p in procs:
+        try:
+            rss += p.memory_info().rss / 2**20
+            fp += footprint_mb(p.pid) or 0.0
+        except psutil.NoSuchProcess:
+            pass
+    return {"rss_mb": round(rss, 2), "footprint_mb": round(fp, 2), "processes": len(procs)}
+
+
+def start(variant):
+    # gunicorn reads these from the environment: drop them so only the flags above set the workers
+    env = {k: v for k, v in os.environ.items() if k not in ("WEB_CONCURRENCY", "GUNICORN_CMD_ARGS")}
+    env["BIND"] = f"127.0.0.1:{PORT}"
+    env.update(VARIANT_ENV.get(variant, {}))
+    cwd = (
+        REPO_ROOT if variant.startswith("httpbin_mh") else
+        PY if variant.startswith("py") else
+        RS_AXUM.parents[2] if variant.startswith("rust-axum") else
+        GO.parent if variant.startswith("go") else
+        RATTLE.parent if variant.startswith("rattle") else None
+    )
+    p = subprocess.Popen(pinned(SERVER_CPUS, VARIANTS[variant]), cwd=cwd, env=env,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    proc = psutil.Process(p.pid)
+    for _ in range(100):
+        try:
+            subprocess.run(["curl", "-sf", "-o", "/dev/null", f"http://127.0.0.1:{PORT}/get"], check=True)
+            break
+        except subprocess.CalledProcessError:
+            time.sleep(0.1)
+    else:
+        raise RuntimeError(f"{variant} did not start")
+    return p, proc
+
+
+def stop(p):
+    try:
+        os.killpg(p.pid, signal.SIGTERM)
+        p.wait(timeout=10)
+    except Exception:
+        os.killpg(p.pid, signal.SIGKILL)
+
+
+def oha(method, path, extra, duration, concurrency=None, rate=None):
+    cmd = ["oha", "--no-tui", "--output-format", "json", "-z", f"{duration}s", "-m", method,
+           "-H", "Host: httpbin.test", *extra]
+    if rate:
+        cmd += ["-q", str(rate), "-c", "64"]
+    else:
+        cmd += ["-c", str(concurrency)]
+    cmd.append(f"http://127.0.0.1:{PORT}{path}")
+    r = json.loads(subprocess.run(pinned(LOAD_CPUS, cmd), capture_output=True, text=True).stdout)
+    s = r["summary"]
+    pct = r.get("latencyPercentiles", {})
+    codes = r.get("statusCodeDistribution", {})
+    return {
+        "requests": sum(int(v) for v in codes.values()),
+        "status_codes": codes,
+        "rps": round(s["requestsPerSec"], 1),
+        "p50_ms": round(pct.get("p50", 0) * 1000, 3),
+        "p99_ms": round(pct.get("p99", 0) * 1000, 3),
+        "p999_ms": round(pct.get("p99.9", 0) * 1000, 3),
+        "max_ms": round(s.get("slowest", 0) * 1000, 3),
+        "success_rate": s["successRate"],
+        "errors": r.get("errorDistribution", {}),
+    }
+
+
+def wait_for_quiet(max_load, timeout=600):
+    """Waits (up to timeout s) until the 1-minute load average is below max_load."""
+    t0 = time.time()
+    while os.getloadavg()[0] > max_load and time.time() - t0 < timeout:
+        time.sleep(5)
+    return round(os.getloadavg()[0], 2)
+
+
+def version(cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True).stdout.strip()
+    except OSError:
+        return None
+
+
+def measure(variant, duration, rate, concurrency):
+    p, proc = start(variant)
+    try:
+        for name, method, path, extra in WORKLOADS:  # warm-up
+            oha(method, path, extra, 1, concurrency=8)
+        time.sleep(1)
+        result = {"variant": variant, "idle": memory(proc), "workloads": {}}
+        peak = {"rss_mb": 0, "footprint_mb": 0}
+        for name, method, path, extra in WORKLOADS:
+            c0 = cpu_seconds(proc)
+            closed = oha(method, path, extra, duration, concurrency=concurrency)
+            closed["cpu_s_per_1k"] = round((cpu_seconds(proc) - c0) / max(closed["requests"], 1) * 1000, 4)
+            m = memory(proc)
+            peak = {k: max(peak[k], m[k]) for k in peak}
+            c0 = cpu_seconds(proc)
+            opened = oha(method, path, extra, duration, rate=rate)
+            opened["cpu_s_per_1k"] = round((cpu_seconds(proc) - c0) / max(opened["requests"], 1) * 1000, 4)
+            m = memory(proc)
+            peak = {k: max(peak[k], m[k]) for k in peak}
+            result["workloads"][name] = {"closed": closed, "open": opened}
+            log(f"{variant:12s} {name:10s} max {closed['rps']:>9} rps | at {rate} rps p50 "
+                f"{opened['p50_ms']} ms p99 {opened['p99_ms']} ms cpu/1k {opened['cpu_s_per_1k']} s")
+        result["peak"] = peak
+        return result
+    finally:
+        stop(p)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--rounds", type=int, default=5)
+    ap.add_argument("--duration", type=int, default=15)
+    ap.add_argument("--rate", type=int, default=400, help="open-loop requests per second")
+    ap.add_argument("--concurrency", type=int, default=32)
+    ap.add_argument("--variants", nargs="*", default=["httpbin_mh"])
+    ap.add_argument("--max-load", type=float, default=2.5, help="wait for the load average to drop below this")
+    ap.add_argument("--dry", action="store_true")
+    ap.add_argument("--out", default=str(OUT))
+    args = ap.parse_args()
+    if args.dry:
+        args.rounds, args.duration, args.rate = 1, 2, 100
+
+    load = os.getloadavg()
+    meta = {
+        "date": datetime.datetime.now().isoformat(timespec="seconds"),
+        "machine": (re.search(r"model name\s*: (.+)", Path("/proc/cpuinfo").read_text()).group(1) if LINUX
+                    else version(["sysctl", "-n", "machdep.cpu.brand_string"])),
+        "memory_gb": (os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") // 2**30 if LINUX
+                      else int(version(["sysctl", "-n", "hw.memsize"]) or 0) // 2**30),
+        "rustc": version(["rustc", "-V"]),
+        "go": version(["go", "version"]),
+        "python": version([str(PY / ".venv/bin/python"), "-V"]),
+        "gunicorn": version([str(PY / ".venv/bin/gunicorn"), "--version"]),
+        "build_profiles": {
+            "httpbin_mh": "cargo build --release -p bench --bin httpbin_mh (marbhttp-header/body zero-dep)",
+            "httpbin_mh-mi": "same binary as httpbin_mh, LD_PRELOAD libmimalloc",
+            "rust": "opt-level 3, flate2 with system zlib (agent's choice)",
+            "rust-cached": "same as rust",
+            "rust-axum": "opt-level 3, lto thin, codegen-units 1, flate2 default backend (agent's choice)",
+            "go-v2": "go build with default flags (GOGC=100, GOMAXPROCS=cores)",
+            "go": "go build with default flags (GOGC=100)", "go-gogc": "same binary as go, env GOGC=400",
+            "rattle": "rattle build --unproved -O3, library at O3",
+            "rattle-src-rustc": "same source, rustc -C opt-level=3 -C codegen-units=1 -C lto=fat",
+            "rattle-src-rustc-mi": "same binary, LD_PRELOAD libmimalloc 3.2.8",
+        },
+        "order": "rotated every round",
+        "macos": platform.mac_ver()[0],
+        "platform": platform.platform(),
+        "server_cpus": SERVER_CPUS, "load_cpus": LOAD_CPUS,
+        "footprint_is": "PSS (smaps_rollup)" if LINUX else "macOS physical footprint",
+        "cores": CORES,
+        "load_before": [round(x, 2) for x in load],
+        "rounds": args.rounds, "duration_s": args.duration, "open_rate_rps": args.rate,
+        "closed_concurrency": args.concurrency,
+        "variants": {k: " ".join(v).replace(str(REPO_ROOT) + "/", "") for k, v in VARIANTS.items() if k in args.variants},
+        "workloads": [w[0] + " " + w[1] + " " + w[2] for w in WORKLOADS],
+        "load_generator": version(["oha", "--version"]),
+    }
+    log(f"start {meta}")
+    runs = []
+    for r in range(args.rounds):
+        # rotate the order every round so no variant always runs first or last
+        order = args.variants[r % len(args.variants):] + args.variants[:r % len(args.variants)]
+        for v in order:
+            load = wait_for_quiet(args.max_load)
+            res = measure(v, args.duration, args.rate, args.concurrency)
+            res["round"] = r
+            res["load_at_start"] = load
+            runs.append(res)
+    out = {"meta": meta, "runs": runs}
+    if not args.dry:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(out, indent=2))
+        log(f"wrote {args.out}")
+    else:
+        print(json.dumps(runs[0]["idle"]), json.dumps(runs[0]["peak"]))
+
+
+if __name__ == "__main__":
+    main()

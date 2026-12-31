@@ -4,6 +4,7 @@ pub mod assets;
 pub mod handlers;
 pub mod json;
 pub mod mt19937;
+pub mod parity;
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
