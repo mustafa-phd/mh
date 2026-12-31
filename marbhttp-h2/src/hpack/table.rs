@@ -261,16 +261,14 @@ impl HeaderBlockScratch {
     #[inline]
     pub fn to_header_map(&self) -> Result<marbhttp_header_secure::HeaderMap, H2Error> {
         let mut m = marbhttp_header_secure::HeaderMap::new();
-        self.populate_header_map(&mut m)?;
-        Ok(m)
+        self.populate_header_map(&mut m).map(|()| m)
     }
 
     /// Converts all non-pseudo regular headers in this scratch buffer into a new [`marbhttp_header_secure::HeaderMap`] seeded with `seed`.
     #[inline]
     pub fn to_header_map_with_seed(&self, seed: u64) -> Result<marbhttp_header_secure::HeaderMap, H2Error> {
         let mut m = marbhttp_header_secure::HeaderMap::with_seed(seed);
-        self.populate_header_map(&mut m)?;
-        Ok(m)
+        self.populate_header_map(&mut m).map(|()| m)
     }
 
     /// Writes all RFC 9113 §8.2.3 `cookie` header values in this scratch buffer joined by `"; "` into `out`, returning `Ok(None)` if no `cookie` header is present.

@@ -928,6 +928,7 @@ pub mod range {
         }
     }
     impl core::iter::FusedIterator for ByteRangeIter<'_> {}
+    /// Returns `true` if `input` has at least 8 bytes and starts with an ASCII case-insensitive `"bytes="` prefix.
     #[inline(always)]
     fn has_bytes_eq_fast(input: &[u8]) -> bool {
         input.len() >= 8 && ((crate::simd::read_le_u64(input, 0) & 0x0000_FFFF_FFFF_FFFF) | 0x0000_0020_2020_2020) == u64::from_le_bytes(*b"bytes=\0\0")
@@ -964,17 +965,17 @@ pub mod range {
         if i >= b.len() || out.is_empty() {
             return None;
         }
-        let mut cnt = 0usize;
+        let mut count = 0usize;
         loop {
-            if cnt >= out.len() {
+            if count >= out.len() {
                 return None;
             }
             let (spec, next) = parse_one_fast(&b[i..])?;
-            out[cnt] = spec;
-            cnt += 1;
+            out[count] = spec;
+            count += 1;
             match next {
-                Some(rel) => i += rel,
-                None => return Some(cnt),
+                Some(next_offset) => i += next_offset,
+                None => return Some(count),
             }
         }
     }

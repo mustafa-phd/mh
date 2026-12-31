@@ -769,3 +769,61 @@ fn priority_scheduler_separates_non_incremental_and_incremental_and_sends_vector
     let (frame2, _) = marbhttp_h2::parse_frame(&wire, 16_384).unwrap();
     assert_eq!(frame2, marbhttp_h2::Frame::Data { stream_id: 1, end_stream: true, data: b"fin", pad_len: 0 });
 }
+
+#[test]
+fn stream_queues_rfc9218_non_incremental_before_incremental_and_out_of_order_stream_table() {
+    let mut conn = srv(256);
+    // 1. Open an incremental urgency-3 stream BEFORE a default (u=3, i=false) stream.
+    let mut h_inc = Vec::new();
+    let mut enc = marbhttp_h2::HpackEncoder::new(0);
+    enc.encode_into(&[(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/inc"), (b"priority", b"u=3, i")], &mut h_inc);
+    conn.feed_frame(&hdr_f(1, true, true, &h_inc)).unwrap();
+
+    let mut h_def = Vec::new();
+    enc.encode_into(&[(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/def")], &mut h_def);
+    conn.feed_frame(&hdr_f(3, true, true, &h_def)).unwrap();
+
+    // Non-incremental stream 3 MUST precede incremental stream 1 at the same urgency (u=3).
+    assert_eq!(conn.next_writable_stream(), Some(3));
+    assert!(conn.set_stream_data_ready(1, true));
+    assert!(conn.set_stream_data_ready(3, true));
+    assert_eq!(conn.next_ready_writable_stream(), Some(3));
+
+    // Flip stream 3 to incremental=true and stream 1 to incremental=false at the same urgency (u=3).
+    assert!(conn.set_stream_priority(3, StreamPriority::new(3, true)));
+    assert!(conn.set_stream_priority(1, StreamPriority::new(3, false)));
+    assert_eq!(conn.next_writable_stream(), Some(1));
+    assert_eq!(conn.next_ready_writable_stream(), Some(1));
+
+    // Close both streams cleanly.
+    let mut out = Vec::new();
+    conn.send_response(1, STATUS_200, true, &mut out).unwrap();
+    conn.send_response(3, STATUS_200, true, &mut out).unwrap();
+    assert_eq!(conn.active_stream_count(), 0);
+
+    // 2. Open 128 concurrent streams and close half out of order (even indices, middle, tail).
+    let mut sids = Vec::with_capacity(128);
+    for i in 0..128u32 {
+        let sid = 5 + i * 2;
+        conn.feed_frame(&hdr_f(sid, true, true, &h_def)).unwrap();
+        sids.push(sid);
+    }
+    assert_eq!(conn.active_stream_count(), 128);
+
+    // Close out-of-order: reverse even indices first.
+    for &sid in sids.iter().step_by(2).rev() {
+        out.clear();
+        conn.send_response(sid, STATUS_200, true, &mut out).unwrap();
+        assert_eq!(conn.stream_state(sid), StreamState::Closed);
+    }
+    assert_eq!(conn.active_stream_count(), 64);
+
+    // All remaining 64 odd-indexed streams must remain open, lookup-accessible, and cleanly closable.
+    for &sid in sids.iter().skip(1).step_by(2) {
+        assert_eq!(conn.stream_state(sid), StreamState::HalfClosedRemote);
+        out.clear();
+        conn.send_response(sid, STATUS_200, true, &mut out).unwrap();
+        assert_eq!(conn.stream_state(sid), StreamState::Closed);
+    }
+    assert_eq!(conn.active_stream_count(), 0);
+}

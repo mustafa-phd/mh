@@ -506,7 +506,7 @@ impl<'a> ParsedTwoVarTemplate<'a> {
         Ok(out)
     }
     fn extract<'b>(&self, request_target: &'b str) -> Result<(Option<&'b str>, Option<&'b str>), H3Error> {
-        bail_if!(request_target.is_empty() || has_invalid_uri_or_dot_segment(request_target), H3Error::InvalidPseudoHeader);
+        bail_if!(request_target.is_empty() || has_invalid_uri_chars(request_target) || has_dot_segments(request_target), H3Error::InvalidPseudoHeader);
         match self.var_count {
             0 => {
                 bail_if!(request_target != self.lit0, H3Error::InvalidPseudoHeader);
@@ -542,10 +542,6 @@ fn validate_connect_path<'a>(head: &H3RequestHead, scratch: &'a QpackScratch, pr
     core::str::from_utf8(path).map_err(|_| H3Error::InvalidPseudoHeader)
 }
 #[inline]
-fn parse_udp_template(template: &str) -> Result<ParsedTwoVarTemplate<'_>, H3Error> {
-    parse_two_var_template(template, "target_host", "target_port", true)
-}
-#[inline]
 fn format_u64_stack(value: u64, buf: &mut [u8]) -> Result<&str, H3Error> {
     let len = write_u64_slice(value, buf).unwrap_or(0);
     core::str::from_utf8(&buf[..len]).map_err(|_| H3Error::InvalidPseudoHeader)
@@ -555,7 +551,7 @@ pub fn expand_connect_udp_template(template: &str, target_host: &str, target_por
     bail_if!(target_host.is_empty() || target_port == 0, H3Error::InvalidPseudoHeader);
     let host = target_host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(target_host);
     bail_if!(host.is_empty() || host.as_bytes().iter().any(|&b| (MASQUE_BYTE_FLAGS.0[b as usize] & BF_BRACKET) != 0) || is_dot_segment(host.as_bytes()), H3Error::InvalidPseudoHeader);
-    let parts = parse_udp_template(template)?;
+    let parts = parse_two_var_template(template, "target_host", "target_port", true)?;
     let enc_host = percent_encode_cow(host.as_bytes(), EncodeSet::Unreserved);
     let enc_host = core::str::from_utf8(&enc_host).map_err(|_| H3Error::InvalidPseudoHeader)?;
     let mut port_buf = [0u8; 5];
@@ -590,10 +586,6 @@ fn has_invalid_uri_chars(s: &str) -> bool {
 #[inline]
 fn has_dot_segments(s: &str) -> bool {
     s.split(['?', '#']).next().unwrap_or(s).as_bytes().split(|&b| b == b'/').any(is_dot_segment)
-}
-#[inline]
-fn has_invalid_uri_or_dot_segment(s: &str) -> bool {
-    has_invalid_uri_chars(s) || has_dot_segments(s)
 }
 fn parse_connect_udp_port(raw: &str) -> Result<u16, H3Error> {
     let b = raw.as_bytes();
@@ -653,7 +645,7 @@ fn validate_connect_udp_host(host: &str) -> Result<&str, H3Error> {
 }
 #[doc = "Server-side RFC 9298 §3 `CONNECT-UDP` URI-template parser extracting and validating `(target_host, target_port)` from `request_target`.\n\nMatches `template` literals strictly, percent-decodes `target_host`, normalizes bracketed IPv6 literals to canonical unbracketed form, and rejects path traversal (`.` / `..` / `%2e`), path/query smuggling delimiters, duplicate or missing template variables, invalid ports (`0`, `> 65535`, leading zeros, non-digits), invalid percent-encoding, and non-IPv4/IPv6/DNS hosts (including `host:port` smuggling)."]
 pub fn parse_connect_udp_template(template: &str, request_target: &str) -> Result<ConnectUdpTarget, H3Error> {
-    let tpl = parse_udp_template(template)?;
+    let tpl = parse_two_var_template(template, "target_host", "target_port", true)?;
     let (Some(raw_host), Some(raw_port)) = tpl.extract(request_target)? else {
         return Err(H3Error::InvalidPseudoHeader);
     };
@@ -703,12 +695,6 @@ fn parse_strict_u8(raw: &str) -> Result<u8, H3Error> {
     }
     bail_if!(val > 255, H3Error::InvalidPseudoHeader);
     Ok(val as u8)
-}
-fn parse_connect_ip_proto(raw: &str) -> Result<Option<u8>, H3Error> {
-    if raw == "*" {
-        return Ok(None);
-    }
-    parse_strict_u8(raw).map(Some)
 }
 fn validate_connect_ip_target(raw: &str) -> Result<Option<alloc::borrow::Cow<'_, str>>, H3Error> {
     bail_if!(raw.is_empty() || has_invalid_uri_chars(raw) || is_dot_segment(raw.as_bytes()), H3Error::InvalidPseudoHeader);
@@ -770,7 +756,7 @@ pub fn parse_connect_ip_template(template: &str, request_target: &str) -> Result
     } else {
         None
     };
-    let ip_protocol = raw_proto.map(parse_connect_ip_proto).transpose()?.flatten();
+    let ip_protocol = raw_proto.filter(|&p| p != "*").map(parse_strict_u8).transpose()?;
     Ok(ConnectIpTarget { target, ip_protocol })
 }
 
@@ -887,10 +873,6 @@ fn icmpv6_pseudo_sum(src: Ipv6Addr, dst: Ipv6Addr, payload_len: usize) -> u32 {
 #[inline]
 pub fn icmpv6_checksum(src: Ipv6Addr, dst: Ipv6Addr, icmpv6_packet: &[u8]) -> u16 {
     fold_ones_complement(ones_complement_sum(icmpv6_pseudo_sum(src, dst, icmpv6_packet.len()), icmpv6_packet))
-}
-#[inline]
-fn verify_ipv4_checksum(header: &[u8]) -> bool {
-    ipv4_checksum(header) == 0
 }
 
 /// RFC 792 / RFC 1191 / RFC 9484 ICMPv4 error message parameters.
@@ -1081,7 +1063,7 @@ fn parse_ip_header_inner(packet: &[u8], require_full_len: bool) -> Result<IpPack
             bail_if!(ihl < 5 || header_len > packet.len(), IpPacketError::InvalidHeaderLength);
             let total_len = u16::from_be_bytes([packet[2], packet[3]]) as usize;
             bail_if!(total_len < header_len || (require_full_len && total_len != packet.len()), IpPacketError::LengthMismatch);
-            bail_if!(!verify_ipv4_checksum(&packet[..header_len]), IpPacketError::InvalidChecksum);
+            bail_if!(ipv4_checksum(&packet[..header_len]) != 0, IpPacketError::InvalidChecksum);
             let src = IpAddr::V4(Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]));
             let dst = IpAddr::V4(Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]));
             Ok(IpPacketInfo { version: 4, header_len, total_len, src, dst, ip_protocol: packet[9], ttl: packet[8] })
@@ -1097,12 +1079,6 @@ fn parse_ip_header_inner(packet: &[u8], require_full_len: bool) -> Result<IpPack
         }
         _ => Err(IpPacketError::UnsupportedVersion),
     }
-}
-
-fn parse_invoking_ip_header(expected_version: u8, embedded: &[u8]) -> Result<IpPacketInfo, IpPacketError> {
-    let info = parse_ip_header_inner(embedded, false).map_err(|_| IpPacketError::InvalidInvokingPacket)?;
-    bail_if!(info.version != expected_version, IpPacketError::InvalidInvokingPacket);
-    Ok(info)
 }
 
 #[doc = "Validates an ICMPv4 or ICMPv6 error packet (outer IP header, ICMP checksum, ICMP error type, and embedded invoking IP header) in a single zero-allocation pass."]
@@ -1127,7 +1103,8 @@ pub fn parse_icmp_error_packet(packet: &[u8]) -> Result<IcmpErrorInfo, IpPacketE
         }
         _ => return Err(IpPacketError::NotIcmpError),
     }
-    let invoking = parse_invoking_ip_header(outer.version, embedded)?;
+    let invoking = parse_ip_header_inner(embedded, false).map_err(|_| IpPacketError::InvalidInvokingPacket)?;
+    bail_if!(invoking.version != outer.version, IpPacketError::InvalidInvokingPacket);
     Ok(IcmpErrorInfo { version: outer.version, icmp_type, icmp_code, rest_of_header, outer, invoking, invoking_len: embedded.len() })
 }
 
@@ -1401,15 +1378,10 @@ fn encode_proxy_status_entry_into(entry: &ProxyStatusEntry<'_>, sink: &mut dyn B
     Ok(())
 }
 
-#[inline(never)]
-fn encode_proxy_status_entry_dyn(entry: &ProxyStatusEntry<'_>, out: &mut dyn ByteSink) -> Result<usize, H3Error> {
-    write_atomic(out, |sink| encode_proxy_status_entry_into(entry, sink))
-}
-
 #[doc = "Transactionally encodes a single [`ProxyStatusEntry`] as an RFC 9209 / RFC 9651 Structured Field Item into `out`."]
 #[inline(always)]
 pub fn encode_proxy_status_entry<S: ByteSink + ?Sized>(entry: &ProxyStatusEntry<'_>, out: &mut S) -> Result<usize, H3Error> {
-    encode_proxy_status_entry_dyn(entry, &mut as_dyn_sink(out))
+    encode_proxy_status_dyn(core::slice::from_ref(entry), &mut as_dyn_sink(out))
 }
 
 #[inline(never)]
@@ -1436,21 +1408,15 @@ fn unescape_sfv_str<'a>(raw: &'a [u8]) -> Result<Cow<'a, str>, H3Error> {
     if raw.contains(&b'\\') {
         let mut buf = Vec::with_capacity(raw.len());
         sfv::unescape_string(raw, &mut buf).map_err(map_proxy_status_sfv_err)?;
-        let s = String::from_utf8(buf).map_err(|_| H3Error::InvalidHeaderValue)?;
-        Ok(Cow::Owned(s))
+        Ok(Cow::Owned(String::from_utf8(buf).map_err(|_| H3Error::InvalidHeaderValue)?))
     } else {
-        let s = core::str::from_utf8(raw).map_err(|_| H3Error::InvalidHeaderValue)?;
-        Ok(Cow::Borrowed(s))
+        Ok(Cow::Borrowed(core::str::from_utf8(raw).map_err(|_| H3Error::InvalidHeaderValue)?))
     }
-}
-
-fn decode_sfv_token_str(raw: &[u8]) -> Result<Cow<'_, str>, H3Error> {
-    core::str::from_utf8(raw).map(Cow::Borrowed).map_err(|_| H3Error::InvalidHeaderValue)
 }
 
 fn decode_sfv_token_or_string(item: BareItem<'_>) -> Result<(bool, Cow<'_, str>), H3Error> {
     match item {
-        BareItem::Token(raw) => Ok((true, decode_sfv_token_str(raw)?)),
+        BareItem::Token(raw) => Ok((true, Cow::Borrowed(core::str::from_utf8(raw).map_err(|_| H3Error::InvalidHeaderValue)?))),
         BareItem::String(raw) => Ok((false, unescape_sfv_str(raw)?)),
         _ => Err(H3Error::InvalidHeaderValue),
     }

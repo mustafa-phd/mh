@@ -2078,57 +2078,76 @@ fn pack_secure_req_native(end: usize, cnt: usize, mlen: usize, pe: usize, ver: u
     debug_assert!(end <= MAX_SECURE_NATIVE_TOTAL && cnt <= 64 && mlen <= 7 && pe <= MAX_SECURE_NATIVE_TOTAL && ver <= 1);
     (end as u64) | ((cnt as u64) << 17) | ((mlen as u64) << 25) | ((pe as u64) << 28) | ((ver as u64) << 44) | (u64::from(host0_valid) << 45)
 }
-#[cfg(all(target_arch = "x86_64", any(feature = "simd-tier-override", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")))))]
-macro_rules! host_masks_128 {
-    ($hd:expr) => {{
-        let hd = $hd;
-        let bad_a = _mm_cmpgt_epi8(_mm_add_epi8(_mm_or_si128(hd, _mm_set1_epi8(0x20)), _mm_set1_epi8(31)), _mm_set1_epi8(-103));
-        let bad_n = _mm_or_si128(_mm_cmpgt_epi8(_mm_add_epi8(hd, _mm_set1_epi8(83)), _mm_set1_epi8(-116)), _mm_cmpeq_epi8(hd, _mm_set1_epi8(b'/' as i8)));
-        (_mm_movemask_epi8(_mm_and_si128(bad_a, bad_n)) as u32, _mm_movemask_epi8(_mm_cmpeq_epi8(hd, _mm_set1_epi8(b'.' as i8))) as u32)
-    }};
-}
-#[cfg(all(target_arch = "x86_64", any(feature = "simd-tier-override", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")))))]
-macro_rules! host_masks_256 {
-    ($hd:expr) => {{
-        let hd = $hd;
-        let bad_a = _mm256_cmpgt_epi8(_mm256_add_epi8(_mm256_or_si256(hd, _mm256_set1_epi8(0x20)), _mm256_set1_epi8(31)), _mm256_set1_epi8(-103));
-        let bad_n = _mm256_or_si256(_mm256_cmpgt_epi8(_mm256_add_epi8(hd, _mm256_set1_epi8(83)), _mm256_set1_epi8(-116)), _mm256_cmpeq_epi8(hd, _mm256_set1_epi8(b'/' as i8)));
-        (_mm256_movemask_epi8(_mm256_and_si256(bad_a, bad_n)) as u32, _mm256_movemask_epi8(_mm256_cmpeq_epi8(hd, _mm256_set1_epi8(b'.' as i8))) as u32)
-    }};
-}
+/// Classifies 16 bytes of a `Host` header value into `(bad_mask, dot_mask)`.
+///
+/// A bit is cleared in `bad_mask` iff the byte is an ASCII letter (`a..=z` / `A..=Z`),
+/// digit (`0..=9`), `'-'`, or `'.'`:
+/// - `(b | 0x20).wrapping_add(31) as i8 <= -103` holds iff `b` is in `A..=Z` or `a..=z`.
+/// - `b.wrapping_add(83) as i8 <= -116` holds iff `b` is in `b'-'..=b'9'`, excluding `b'/'`.
 #[cfg(all(target_arch = "x86_64", any(feature = "simd-tier-override", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")))))]
 #[inline(always)]
-unsafe fn host_valid_simple_masks(ptr: *const u8, off: usize, hlen: usize, bh: u32, dm: u32) -> bool {
-    if bh != 0 || hlen == 0 || ((dm & 1) | (dm & (dm >> 1)) | (dm >> (hlen - 1))) != 0 {
+unsafe fn host_char_masks_128(bytes: __m128i) -> (u32, u32) {
+    // SAFETY: SSE2 is baseline on x86_64.
+    unsafe {
+        let lower = _mm_or_si128(bytes, _mm_set1_epi8(0x20));
+        let not_alpha = _mm_cmpgt_epi8(_mm_add_epi8(lower, _mm_set1_epi8(31)), _mm_set1_epi8(-103));
+        let not_num_dot_dash = _mm_or_si128(_mm_cmpgt_epi8(_mm_add_epi8(bytes, _mm_set1_epi8(83)), _mm_set1_epi8(-116)), _mm_cmpeq_epi8(bytes, _mm_set1_epi8(b'/' as i8)));
+        let bad_mask = _mm_movemask_epi8(_mm_and_si128(not_alpha, not_num_dot_dash)) as u32;
+        let dot_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(bytes, _mm_set1_epi8(b'.' as i8))) as u32;
+        (bad_mask, dot_mask)
+    }
+}
+/// Classifies 32 bytes of a `Host` header value into `(bad_mask, dot_mask)` using AVX2.
+///
+/// Uses the same signed-byte range predicates as `host_char_masks_128`.
+#[cfg(all(target_arch = "x86_64", any(feature = "simd-tier-override", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")))))]
+#[inline(always)]
+unsafe fn host_char_masks_256(bytes: __m256i) -> (u32, u32) {
+    // SAFETY: Caller guarantees AVX2 is enabled.
+    unsafe {
+        let lower = _mm256_or_si256(bytes, _mm256_set1_epi8(0x20));
+        let not_alpha = _mm256_cmpgt_epi8(_mm256_add_epi8(lower, _mm256_set1_epi8(31)), _mm256_set1_epi8(-103));
+        let not_num_dot_dash = _mm256_or_si256(_mm256_cmpgt_epi8(_mm256_add_epi8(bytes, _mm256_set1_epi8(83)), _mm256_set1_epi8(-116)), _mm256_cmpeq_epi8(bytes, _mm256_set1_epi8(b'/' as i8)));
+        let bad_mask = _mm256_movemask_epi8(_mm256_and_si256(not_alpha, not_num_dot_dash)) as u32;
+        let dot_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(bytes, _mm256_set1_epi8(b'.' as i8))) as u32;
+        (bad_mask, dot_mask)
+    }
+}
+/// Fast-path validation for a port-less, non-IPv4 reg-name `Host` using precomputed character masks.
+#[cfg(all(target_arch = "x86_64", any(feature = "simd-tier-override", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")))))]
+#[inline(always)]
+unsafe fn host_valid_simple_masks(ptr: *const u8, off: usize, host_len: usize, bad_mask: u32, dot_mask: u32) -> bool {
+    if bad_mask != 0 || host_len == 0 || ((dot_mask & 1) | (dot_mask & (dot_mask >> 1)) | (dot_mask >> (host_len - 1))) != 0 {
         return false;
     }
-    let last_off = if dm == 0 { 0 } else { 32 - dm.leading_zeros() as usize };
-    // SAFETY: `dm >> (hlen - 1) == 0` ensures `last_off < hlen`, so `ptr.add(off + last_off)` is in bounds.
-    !unsafe { *ptr.add(off + last_off) }.is_ascii_digit()
+    let last_label_off = if dot_mask == 0 { 0 } else { 32 - dot_mask.leading_zeros() as usize };
+    // SAFETY: `dot_mask >> (host_len - 1) == 0` ensures `last_label_off < host_len`, so `ptr.add(off + last_label_off)` is in bounds.
+    !unsafe { *ptr.add(off + last_label_off) }.is_ascii_digit()
 }
+/// Cold fallback validation for `Host` values containing a `:port`, trailing dot, or IPv4 literal.
 #[cfg(all(target_arch = "x86_64", any(feature = "simd-tier-override", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")))))]
 #[cold]
 #[inline(never)]
-fn host_valid_masks_slow(buf: &[u8], off: usize, len: usize, bh: u32, mut dm: u32) -> bool {
-    let mut hlen = len;
-    if bh != 0 {
-        let cp = bh.trailing_zeros() as usize;
-        if cp == 0 || cp >= len || buf[off + cp] != b':' || !port_valid_fast(&buf[off + cp + 1..off + len]) {
+fn host_valid_masks_slow(buf: &[u8], off: usize, len: usize, bad_mask: u32, mut dot_mask: u32) -> bool {
+    let mut host_len = len;
+    if bad_mask != 0 {
+        let colon_pos = bad_mask.trailing_zeros() as usize;
+        if colon_pos == 0 || colon_pos >= len || buf[off + colon_pos] != b':' || !port_valid_fast(&buf[off + colon_pos + 1..off + len]) {
             return false;
         }
-        hlen = cp;
-        dm &= (1u32 << hlen) - 1;
+        host_len = colon_pos;
+        dot_mask &= (1u32 << host_len) - 1;
     }
-    let had_tdot = hlen > 1 && buf[off + hlen - 1] == b'.';
-    let rlen = hlen - usize::from(had_tdot);
-    if had_tdot {
-        dm &= (1u32 << rlen) - 1;
+    let has_trailing_dot = host_len > 1 && buf[off + host_len - 1] == b'.';
+    let reg_len = host_len - usize::from(has_trailing_dot);
+    if has_trailing_dot {
+        dot_mask &= (1u32 << reg_len) - 1;
     }
-    if ((dm & 1) | (dm & (dm >> 1)) | (dm >> (rlen - 1))) != 0 {
+    if ((dot_mask & 1) | (dot_mask & (dot_mask >> 1)) | (dot_mask >> (reg_len - 1))) != 0 {
         return false;
     }
-    let last_off = if dm == 0 { 0 } else { 32 - dm.leading_zeros() as usize };
-    !buf[off + last_off].is_ascii_digit() || (!had_tdot && rlen <= 15 && dm.count_ones() == 3 && buf[off].is_ascii_digit() && fast_ipv4_inline(&buf[off..off + rlen]))
+    let last_label_off = if dot_mask == 0 { 0 } else { 32 - dot_mask.leading_zeros() as usize };
+    !buf[off + last_label_off].is_ascii_digit() || (!has_trailing_dot && reg_len <= 15 && dot_mask.count_ones() == 3 && buf[off].is_ascii_digit() && fast_ipv4_inline(&buf[off..off + reg_len]))
 }
 #[cfg(all(target_arch = "x86_64", any(feature = "simd-tier-override", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")))))]
 #[inline(always)]
@@ -2240,19 +2259,19 @@ unsafe fn parse_request_secure_native_long<const N: usize>(pre: &[u8], o: &mut c
                 let v0 = _mm256_loadu_si256(ptr.add(hs).cast());
                 let b0 = ctl_mask_256!(v0, v1, v33).trailing_zeros() as usize;
                 if (7..=29).contains(&b0) && read_unaligned_ptr::<u16>(ptr, hs + b0).to_le() == u16::from_le_bytes(*b"\r\n") {
-                    let hlen = b0 - 6;
-                    let (b, dm) = host_masks_256!(v0);
-                    let m = (1u32 << hlen) - 1;
-                    let (bh, d) = ((b >> 6) & m, (dm >> 6) & m);
-                    if host_valid_simple_masks(ptr, hs + 6, hlen, bh, d) {
-                        write_header_len(hstart, hs, 4, hs + 6, hlen);
+                    let host_len = b0 - 6;
+                    let (raw_bad, raw_dots) = host_char_masks_256(v0);
+                    let len_mask = (1u32 << host_len) - 1;
+                    let (bad_mask, dot_mask) = ((raw_bad >> 6) & len_mask, (raw_dots >> 6) & len_mask);
+                    if host_valid_simple_masks(ptr, hs + 6, host_len, bad_mask, dot_mask) {
+                        write_header_len(hstart, hs, 4, hs + 6, host_len);
                         host0_valid = true;
                         scan_hs = hs + b0 + 2;
                         hcur = hstart.add(1);
                         init_sec = 1u64;
                     } else if ((hw >> 48) as u8) != b' ' && *ptr.add(hs + b0 - 1) != b' ' {
-                        write_header_len(hstart, hs, 4, hs + 6, hlen);
-                        host0_valid = host_valid_masks_slow(pre, hs + 6, hlen, bh, d);
+                        write_header_len(hstart, hs, 4, hs + 6, host_len);
+                        host0_valid = host_valid_masks_slow(pre, hs + 6, host_len, bad_mask, dot_mask);
                         scan_hs = hs + b0 + 2;
                         hcur = hstart.add(1);
                         init_sec = 1u64;
@@ -2285,22 +2304,22 @@ unsafe fn try_parse_req_1hdr_avx2<'b, H: HeaderOut<'b>, const SECURE: bool>(ptr:
     unsafe {
         let rem = total - hs;
         let hw = read_unaligned_ptr::<u64>(ptr, hs).to_le();
-        let hlen = rem - 10;
+        let host_len = rem - 10;
         if SECURE {
             let tail4 = read_unaligned_ptr::<u32>(ptr, total - 4).to_le();
             if ((hw & 0x0000_ffff_ffff_ffff) ^ u64::from_le_bytes(*b"Host: \0\0")) | u64::from(tail4 ^ u32::from_le_bytes(*b"\r\n\r\n")) != 0 {
                 return false;
             }
-            let (bh, dm) = if rem <= 26 {
-                let (b, d) = host_masks_128!(_mm_loadu_si128(ptr.add(total - 20).cast()));
-                let sh = 16 - hlen;
-                (b >> sh, d >> sh)
+            let (bad_mask, dot_mask) = if rem <= 26 {
+                let (raw_bad, raw_dots) = host_char_masks_128(_mm_loadu_si128(ptr.add(total - 20).cast()));
+                let shift = 16 - host_len;
+                (raw_bad >> shift, raw_dots >> shift)
             } else {
-                let (b, d) = host_masks_256!(_mm256_loadu_si256(ptr.add(total - 32).cast()));
-                let (sh, m) = (38 - rem, (1u32 << hlen) - 1);
-                ((b >> sh) & m, (d >> sh) & m)
+                let (raw_bad, raw_dots) = host_char_masks_256(_mm256_loadu_si256(ptr.add(total - 32).cast()));
+                let (shift, len_mask) = (38 - rem, (1u32 << host_len) - 1);
+                ((raw_bad >> shift) & len_mask, (raw_dots >> shift) & len_mask)
             };
-            if host_valid_simple_masks(ptr, hs + 6, hlen, bh, dm) {
+            if host_valid_simple_masks(ptr, hs + 6, host_len, bad_mask, dot_mask) {
                 H::write_at(hstart, ptr, hs, hs + 4, hs + 6, total - 4);
                 return true;
             }
@@ -2364,10 +2383,11 @@ unsafe fn try_parse_req_2hdr_avx2<'b, H: HeaderOut<'b>, const SECURE: bool>(ptr:
                     H::write_at(hstart.add(1), ptr, ls1, cp, cp + 2, eol1);
                     H::write_at(hstart, ptr, hs, hs + 4, hs + 6, eol0);
                     let (sec_mask, host_valid) = if SECURE {
-                        let hlen = b0 - 6;
-                        let (b, dm) = host_masks_256!(v0);
-                        let m = (1u32 << hlen) - 1;
-                        (1u64 | (u64::from(sec_first_hit::<false>(n1, _mm_cvtsi128_si32(d16) as u8)) << 1), host_valid_simple_masks(ptr, hs + 6, hlen, (b >> 6) & m, (dm >> 6) & m))
+                        let host_len = b0 - 6;
+                        let (raw_bad, raw_dots) = host_char_masks_256(v0);
+                        let len_mask = (1u32 << host_len) - 1;
+                        let host_valid = host_valid_simple_masks(ptr, hs + 6, host_len, (raw_bad >> 6) & len_mask, (raw_dots >> 6) & len_mask);
+                        (1u64 | (u64::from(sec_first_hit::<false>(n1, _mm_cvtsi128_si32(d16) as u8)) << 1), host_valid)
                     } else {
                         (0, false)
                     };
@@ -2413,17 +2433,17 @@ unsafe fn try_parse_req_3hdr_med_avx2<const SECURE: bool>(ptr: *const u8, total:
                 let (n1, n2) = (nm.trailing_zeros() as usize, (nm >> 16).trailing_zeros() as usize);
                 if n1.wrapping_sub(1) < 15 && n2.wrapping_sub(1) < 15 {
                     if finish_hdr_fast::<true>(ptr, ls1, eol1, n1, hstart.add(1)) && finish_hdr_fast::<false>(ptr, ls2, eol2, n2, hstart.add(2)) {
-                        let hlen = b0 - 6;
-                        write_header_len(hstart, hs, 4, hs + 6, hlen);
+                        let host_len = b0 - 6;
+                        write_header_len(hstart, hs, 4, hs + 6, host_len);
                         let (sec_mask, host_valid) = if SECURE {
-                            let hv = if b0 < 32 {
-                                let (b, dm) = host_masks_256!(v0);
-                                let m = (1u32 << hlen) - 1;
-                                host_valid_simple_masks(ptr, hs + 6, hlen, (b >> 6) & m, (dm >> 6) & m)
+                            let host_valid = if b0 < 32 {
+                                let (raw_bad, raw_dots) = host_char_masks_256(v0);
+                                let len_mask = (1u32 << host_len) - 1;
+                                host_valid_simple_masks(ptr, hs + 6, host_len, (raw_bad >> 6) & len_mask, (raw_dots >> 6) & len_mask)
                             } else {
                                 false
                             };
-                            (1u64 | (u64::from(sec_first_hit::<false>(n1, *ptr.add(ls1))) << 1) | (u64::from(sec_first_hit::<false>(n2, *ptr.add(ls2))) << 2), hv)
+                            (1u64 | (u64::from(sec_first_hit::<false>(n1, *ptr.add(ls1))) << 1) | (u64::from(sec_first_hit::<false>(n2, *ptr.add(ls2))) << 2), host_valid)
                         } else {
                             (0, false)
                         };
