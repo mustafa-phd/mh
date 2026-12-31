@@ -71,7 +71,10 @@ use marbhttp_header_secure::{
 
 use {Framing as SF, RequestMethod as RM, SecureBodyConfig as SC, SecureBodyError as SE};
 type R<T> = Result<T, SE>;
-macro_rules! delegate_inner_builders { ($($fn:ident($ty:ty) : $doc:literal;)*) => { $(#[doc = $doc] #[inline(always)] pub const fn $fn(mut self, v: $ty) -> Self { (self.inner = self.inner.$fn(v), self).1 })* }; }
+macro_rules! delegate_inner_builders {
+    ($field:ident : $($fn:ident($ty:ty) : $doc:literal;)*) => { $(#[doc = $doc] #[inline(always)] pub const fn $fn(mut self, v: $ty) -> Self { (self.$field = self.$field.$fn(v), self).1 })* };
+    ($($fn:ident($ty:ty) : $doc:literal;)*) => { crate::delegate_inner_builders!(inner: $($fn($ty) : $doc;)*); };
+}
 pub(crate) use delegate_inner_builders;
 macro_rules! impl_newtype_deref {
     ($ty:ty => $target:ty) => {
@@ -104,19 +107,7 @@ marbhttp_body::define_config_builders!(#[doc = "Secure-by-default body decoding 
     max_trailer_name: usize = 256 => with_max_trailer_name : "Maximum byte length of a single trailer or raw header name (default: 256).",
     allow_te_list: bool = false => with_allow_te_list : "Accept RFC 9112 stacked `Transfer-Encoding` lists ending in a single `chunked` (default: `false`).",
 });
-impl marbhttp_body::codec::CodecBodyErrorMap for SecureBodyError {
-    type Error = marbhttp_body::codec::CodecBodyError<Self>;
-
-    #[inline(always)]
-    fn from_inner(err: Self) -> Self::Error {
-        marbhttp_body::codec::CodecBodyError::Inner(err)
-    }
-
-    #[inline(always)]
-    fn from_codec(err: marbhttp_body::codec::CodecError) -> Self::Error {
-        marbhttp_body::codec::CodecBodyError::Codec(err)
-    }
-}
+marbhttp_body::impl_fallible_codec_body_err!(SecureBodyError);
 
 impl From<BE> for SecureBodyError {
     #[inline(always)]
@@ -774,7 +765,7 @@ impl marbhttp_body::EncodePolicy for SecureEncodePolicy {
         check_outbound_trailer(count, total_bytes, name, value, has_us, self.limits, self.allowlist_ref())
     }
 }
-impl_default!(SecureAllowlistEncodePolicy<'_> => Self::new(SC::new(), None); SecureEncodePolicy => Self::new(SC::new()); ChunkedEncoder => Self::new(); SecureNdjsonConfig => Self::new(); SecureDecompressionConfig => Self::new(););
+impl_default!(SecureAllowlistEncodePolicy<'_> => Self::new(SC::new(), None); SecureEncodePolicy => Self::new(SC::new()); ChunkedEncoder => Self::new(); SecureNdjsonConfig => Self::new(); SecureDecompressionConfig => Self::new(); SecureTranscodeConfig => Self::new(););
 #[cold]
 #[inline(never)]
 fn validate_large_allowlist(allowlist: &[&[u8]]) -> Result<(), EncodeError> {
@@ -1058,31 +1049,13 @@ impl SecureDecompressionConfig {
     pub const fn with_allowed_encodings(mut self, allowed_encodings: marbhttp_body::codec::AllowedEncodings) -> Self {
         (self.allowed_encodings = allowed_encodings, self).1
     }
-    #[doc = "Enables or disables `identity` in the decompression encoding allowlist."]
-    #[inline(always)]
-    pub const fn with_identity(mut self, allow: bool) -> Self {
-        (self.allowed_encodings = self.allowed_encodings.with_identity(allow), self).1
-    }
-    #[doc = "Enables or disables `gzip` (and `x-gzip`) in the decompression encoding allowlist."]
-    #[inline(always)]
-    pub const fn with_gzip(mut self, allow: bool) -> Self {
-        (self.allowed_encodings = self.allowed_encodings.with_gzip(allow), self).1
-    }
-    #[doc = "Enables or disables `deflate` in the decompression encoding allowlist."]
-    #[inline(always)]
-    pub const fn with_deflate(mut self, allow: bool) -> Self {
-        (self.allowed_encodings = self.allowed_encodings.with_deflate(allow), self).1
-    }
-    #[doc = "Enables or disables `zstd` in the decompression encoding allowlist."]
-    #[inline(always)]
-    pub const fn with_zstd(mut self, allow: bool) -> Self {
-        (self.allowed_encodings = self.allowed_encodings.with_zstd(allow), self).1
-    }
-    #[doc = "Enables or disables `br` in the decompression encoding allowlist."]
-    #[inline(always)]
-    pub const fn with_br(mut self, allow: bool) -> Self {
-        (self.allowed_encodings = self.allowed_encodings.with_br(allow), self).1
-    }
+    delegate_inner_builders!(allowed_encodings:
+        with_identity(bool) : "Enables or disables `identity` in the decompression encoding allowlist.";
+        with_gzip(bool) : "Enables or disables `gzip` (and `x-gzip`) in the decompression encoding allowlist.";
+        with_deflate(bool) : "Enables or disables `deflate` in the decompression encoding allowlist.";
+        with_zstd(bool) : "Enables or disables `zstd` in the decompression encoding allowlist.";
+        with_br(bool) : "Enables or disables `br` in the decompression encoding allowlist.";
+    );
     #[doc = "Sets the maximum cumulative RFC 1952 gzip header metadata bytes allowed."]
     #[inline(always)]
     pub const fn with_max_gzip_header_bytes(mut self, max_gzip_header_bytes: usize) -> Self {
@@ -1183,13 +1156,6 @@ pub struct SecureTranscodeConfig {
     pub policy: TranscodePolicy,
 }
 
-impl Default for SecureTranscodeConfig {
-    #[inline(always)]
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl SecureTranscodeConfig {
     /// Creates a hardened transcoding configuration with [`SecureDecompressionConfig::new`] and [`TranscodePolicy::new`].
     #[inline(always)]
@@ -1251,11 +1217,11 @@ impl SecureContentTranscoder {
     pub fn from_plan(plan: &TranscodePlan, level: marbhttp_body::codec::CompressionLevel, config: SecureTranscodeConfig) -> Result<Self, marbhttp_body::codec::CodecError> {
         let inner = match plan.action {
             TranscodeAction::PassThrough(_) | TranscodeAction::Encode(_) => ContentTranscoder::from_plan_with_guard(plan, level, config.decompression.inner)?,
-            TranscodeAction::Decode(from) => {
-                let dec = config.decompression.decoder_for_encoding(from.as_str().as_bytes())?;
-                ContentTranscoder::from_guarded_decoder(from, dec, marbhttp_body::codec::ContentEncoding::Identity, level)
-            }
-            TranscodeAction::Transcode { from, to } => {
+            TranscodeAction::Decode(from) | TranscodeAction::Transcode { from, .. } => {
+                let to = match plan.action {
+                    TranscodeAction::Transcode { to, .. } => to,
+                    _ => marbhttp_body::codec::ContentEncoding::Identity,
+                };
                 let dec = config.decompression.decoder_for_encoding(from.as_str().as_bytes())?;
                 ContentTranscoder::from_guarded_decoder(from, dec, to, level)
             }
@@ -1284,24 +1250,4 @@ impl SecureContentTranscoder {
 }
 
 #[cfg(feature = "alloc")]
-impl marbhttp_body::codec::StreamCodec for SecureContentTranscoder {
-    #[inline]
-    fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<marbhttp_body::codec::CodecProgress, marbhttp_body::codec::CodecError> {
-        self.inner.process(input, output, is_eof)
-    }
-
-    #[inline]
-    fn sync_flush(&mut self, output: &mut [u8]) -> Result<marbhttp_body::codec::CodecProgress, marbhttp_body::codec::CodecError> {
-        self.inner.sync_flush(output)
-    }
-
-    #[inline(always)]
-    fn is_finished(&self) -> bool {
-        self.inner.is_finished()
-    }
-
-    #[inline]
-    fn reset(&mut self) {
-        self.inner.reset();
-    }
-}
+marbhttp_body::impl_delegate_stream_codec!(SecureContentTranscoder, sync_flush);

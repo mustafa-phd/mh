@@ -436,12 +436,7 @@ pub struct NdjsonEncoder<P = NdjsonFormat> {
     records_written: usize,
     wire_written: u64,
 }
-impl Default for NdjsonEncoder<NdjsonFormat> {
-    #[inline(always)]
-    fn default() -> Self {
-        Self::ndjson()
-    }
-}
+marbhttp_header_secure::impl_default!(NdjsonEncoder<NdjsonFormat> => Self::ndjson());
 impl NdjsonEncoder<NdjsonFormat> {
     #[doc = "Creates a new NDJSON (`application/x-ndjson`) encoder."]
     #[inline(always)]

@@ -342,15 +342,7 @@ impl MultipartRuleMatcher for MultipartFieldRules<'_> {
         if (self.len_mask & (1u32 << 31)) == 0 {
             return None;
         }
-        #[cfg(feature = "alloc")]
-        {
-            let unescaped = unescape_param_vec(raw_name).ok()?;
-            (unescaped.len() > min_len).then(|| self.match_field(&unescaped)).flatten()
-        }
-        #[cfg(not(feature = "alloc"))]
-        {
-            self.rules.iter().find(|r| r.name.len() > min_len && r.name.len() <= raw_name.len() && unescaped_name_eq(raw_name, r.name).unwrap_or(false)).map(|r| r.max_body)
-        }
+        match_escaped_long_slice(self.rules, raw_name, min_len, |u| self.match_field(u))
     }
     #[inline]
     fn step_decoder<'a, D: MultipartStreamDecoder + ?Sized>(&self, dec: &mut D, buf: &'a [u8]) -> Result<MS<'a>, ME> {
@@ -635,12 +627,7 @@ impl MultipartConstraints {
     }
 }
 #[cfg(feature = "alloc")]
-impl Default for MultipartConstraints {
-    #[inline]
-    fn default() -> Self {
-        Self::new()
-    }
-}
+marbhttp_header_secure::impl_default!(MultipartConstraints => Self::new());
 #[cfg(feature = "alloc")]
 impl PartialEq for MultipartConstraints {
     fn eq(&self, other: &Self) -> bool {
@@ -752,7 +739,7 @@ impl CdSpan {
         let Some(s) = sub else {
             return Some(Self::NONE);
         };
-        Some(Self { off: u32::try_from(s.as_ptr() as usize - base.as_ptr() as usize).ok()?, len: u32::try_from(s.len()).ok()? })
+        Some(Self { off: u32::try_from(s.as_ptr().addr() - base.as_ptr().addr()).ok()?, len: u32::try_from(s.len()).ok()? })
     }
     #[inline(always)]
     fn get(self, base: &[u8]) -> Option<&[u8]> {
@@ -891,11 +878,11 @@ impl RuleIndex {
             }
             slots.insert_if_absent(h, idx, |existing| rules[existing].name == r.name);
         }
-        Self { rules_ptr: rules.as_ptr() as usize, rules_len: rules.len(), seed, fingerprint, is_static_stored, slots }
+        Self { rules_ptr: rules.as_ptr().addr(), rules_len: rules.len(), seed, fingerprint, is_static_stored, slots }
     }
     #[inline(always)]
     fn matches_ptr_len(&self, rules: &[FieldRule<'_>], is_static_stored: bool) -> bool {
-        self.is_static_stored == is_static_stored && self.rules_ptr == (rules.as_ptr() as usize) && self.rules_len == rules.len()
+        self.is_static_stored == is_static_stored && self.rules_ptr == rules.as_ptr().addr() && self.rules_len == rules.len()
     }
     #[inline]
     fn matches_slice(&self, rules: &[FieldRule<'_>]) -> bool {
@@ -906,6 +893,20 @@ impl RuleIndex {
         let h = hash_bytes_wy::<false>(name, self.seed);
         let idx = self.slots.find(h, |slot| rules[slot].name == name)?;
         Some(rules[idx].max_body)
+    }
+}
+#[inline]
+fn match_escaped_long_slice(rules: &[FieldRule<'_>], raw_name: &[u8], min_len: usize, lookup: impl FnOnce(&[u8]) -> Option<Option<u64>>) -> Option<Option<u64>> {
+    #[cfg(feature = "alloc")]
+    {
+        let _ = rules;
+        let unescaped = unescape_param_vec(raw_name).ok()?;
+        (unescaped.len() > min_len).then(|| lookup(&unescaped)).flatten()
+    }
+    #[cfg(not(feature = "alloc"))]
+    {
+        let _ = lookup;
+        rules.iter().find(|r| r.name.len() > min_len && r.name.len() <= raw_name.len() && unescaped_name_eq(raw_name, r.name).unwrap_or(false)).map(|r| r.max_body)
     }
 }
 struct StoredSliceRules<'a> {
@@ -923,15 +924,7 @@ impl MultipartRuleMatcher for StoredSliceRules<'_> {
     }
     #[inline]
     fn match_escaped_long(&self, raw_name: &[u8], min_len: usize) -> Option<Option<u64>> {
-        #[cfg(feature = "alloc")]
-        {
-            let unescaped = unescape_param_vec(raw_name).ok()?;
-            (unescaped.len() > min_len).then(|| self.match_field(&unescaped)).flatten()
-        }
-        #[cfg(not(feature = "alloc"))]
-        {
-            self.rules.iter().find(|r| r.name.len() > min_len && r.name.len() <= raw_name.len() && unescaped_name_eq(raw_name, r.name).unwrap_or(false)).map(|r| r.max_body)
-        }
+        match_escaped_long_slice(self.rules, raw_name, min_len, |u| self.match_field(u))
     }
 }
 #[cfg(feature = "alloc")]
@@ -1113,25 +1106,21 @@ impl<P: MultipartPolicy> MultipartDecoder<P> {
     #[doc = "Configures optional per-field size limits and field-name allowlist (zero-cost when unset)."]
     #[inline(always)]
     pub const fn with_field_rules(mut self, rules: MultipartFieldRules<'static>) -> Self {
+        self.store_field_rules(rules);
+        self
+    }
+    #[inline(always)]
+    const fn store_field_rules(&mut self, rules: MultipartFieldRules<'static>) {
         self.field_rules = rules.rules;
         self.flags |= MP_FLG_HAS_RULES;
         self.needle_len = (self.needle_len & NEEDLE_LEN_MASK) | if rules.allowlist_only { NEEDLE_FLG_ALLOWLIST } else { 0 };
-        self
     }
     #[doc = "Replaces or clears optional per-field size limits and field-name allowlist."]
     #[inline(always)]
     pub fn set_field_rules(&mut self, rules: Option<MultipartFieldRules<'static>>) {
         match rules {
-            Some(r) => {
-                self.field_rules = r.rules;
-                self.flags |= MP_FLG_HAS_RULES;
-                self.needle_len = (self.needle_len & NEEDLE_LEN_MASK) | if r.allowlist_only { NEEDLE_FLG_ALLOWLIST } else { 0 };
-            }
-            None => {
-                self.field_rules = &[];
-                self.flags &= !MP_FLG_HAS_RULES;
-                self.needle_len &= NEEDLE_LEN_MASK;
-            }
+            Some(r) => self.store_field_rules(r),
+            None => (self.field_rules, self.flags, self.needle_len) = (&[], self.flags & !MP_FLG_HAS_RULES, self.needle_len & NEEDLE_LEN_MASK),
         }
         #[cfg(feature = "alloc")]
         {
@@ -1214,11 +1203,7 @@ impl<P: MultipartPolicy> MultipartDecoder<P> {
     pub fn finish_eof(&mut self) -> Result<(), ME> {
         match self.state {
             DecState::Done => Ok(()),
-            DecState::CloseEol => {
-                (self.state, self.phase_bytes) = (DecState::Done, 0);
-                Ok(())
-            }
-            DecState::CloseCr if !self.config.config().strict_crlf => {
+            DecState::CloseEol | DecState::CloseCr if self.state == DecState::CloseEol || !self.config.config().strict_crlf => {
                 (self.state, self.phase_bytes) = (DecState::Done, 0);
                 Ok(())
             }
@@ -2991,21 +2976,21 @@ pub struct CollectedPart {
 }
 #[cfg(feature = "alloc")]
 macro_rules! impl_part_utf8_accessors {
-    () => {
+    ($($prefix:ident.)?) => {
         #[doc = "Returns the parsed `Content-Disposition` `name` parameter as UTF-8, if present and valid UTF-8."]
         #[inline]
         pub fn name_str(&self) -> Option<&str> {
-            self.name.as_deref().and_then(|b| core::str::from_utf8(b).ok())
+            self.$($prefix.)?name.as_deref().and_then(|b| core::str::from_utf8(b).ok())
         }
         #[doc = "Returns the resolved `Content-Disposition` filename as UTF-8, if present and valid UTF-8."]
         #[inline]
         pub fn filename_str(&self) -> Option<&str> {
-            self.filename.as_deref().and_then(|b| core::str::from_utf8(b).ok())
+            self.$($prefix.)?filename.as_deref().and_then(|b| core::str::from_utf8(b).ok())
         }
         #[doc = "Returns the part `Content-Type` header value as UTF-8, if present and valid UTF-8."]
         #[inline]
         pub fn content_type_str(&self) -> Option<&str> {
-            self.content_type.as_deref().and_then(|b| core::str::from_utf8(b).ok())
+            self.$($prefix.)?content_type.as_deref().and_then(|b| core::str::from_utf8(b).ok())
         }
     };
 }
@@ -3147,6 +3132,7 @@ impl<E> From<core::str::Utf8Error> for BodyMultipartError<E> {
     }
 }
 #[cfg(feature = "alloc")]
+#[derive(Debug)]
 struct ParsedFieldMeta {
     name: Option<alloc::vec::Vec<u8>>,
     filename: Option<alloc::vec::Vec<u8>>,
@@ -3248,7 +3234,7 @@ fn mp_pull_chunk_range<S: MultipartPullSource, D: MultipartStreamDecoder>(src: &
         let (base_ptr, slice) = src.base_and_buffered();
         match decoder.step(slice)? {
             MS::Body { data, consumed } => {
-                let (start, len) = (data.as_ptr() as usize - base_ptr, data.len());
+                let (start, len) = (data.as_ptr().addr() - base_ptr, data.len());
                 src.advance(consumed, false);
                 return Ok(Some((start, start + len)));
             }
@@ -3355,31 +3341,31 @@ macro_rules! impl_multipart_reader_common {
 #[cfg(feature = "alloc")]
 macro_rules! impl_multipart_field_meta {
     () => {
-        impl_part_utf8_accessors!();
+        impl_part_utf8_accessors!(meta.);
         #[doc = "Returns the parsed `Content-Disposition` `name` parameter bytes, if present."]
         #[inline]
         pub fn name(&self) -> Option<&[u8]> {
-            self.name.as_deref()
+            self.meta.name.as_deref()
         }
         #[doc = "Returns the resolved `Content-Disposition` filename bytes, if present."]
         #[inline]
         pub fn filename(&self) -> Option<&[u8]> {
-            self.filename.as_deref()
+            self.meta.filename.as_deref()
         }
         #[doc = "Returns the part `Content-Type` header value bytes, if present."]
         #[inline]
         pub fn content_type(&self) -> Option<&[u8]> {
-            self.content_type.as_deref()
+            self.meta.content_type.as_deref()
         }
         #[doc = "Returns the parsed `Content-Range` header value, if present."]
         #[inline(always)]
         pub const fn content_range(&self) -> Option<ContentRange> {
-            self.content_range
+            self.meta.content_range
         }
         #[doc = "Returns all validated part headers `(name, value)` in wire order."]
         #[inline]
         pub fn headers(&self) -> &[(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)] {
-            &self.headers
+            &self.meta.headers
         }
         #[doc = "Returns `true` once this part's body has been completely consumed."]
         #[inline(always)]
@@ -3527,7 +3513,7 @@ where
         let Some(meta) = mp_next_field_meta(&mut self.src, &mut self.decoder, self.constraints.as_ref(), &mut self.in_part, &mut self.done)? else {
             return Ok(None);
         };
-        Ok(Some(BodyMultipartField { reader: self, name: meta.name, filename: meta.filename, content_type: meta.content_type, content_range: meta.content_range, headers: meta.headers, finished: false }))
+        Ok(Some(BodyMultipartField { reader: self, meta, finished: false }))
     }
     #[doc = "Collects all remaining parts from the stream into [`CollectedPart`] entries while enforcing `max_total_bytes` on cumulative collected payload bytes and draining trailing epilogue bytes through the decoder (enforcing `max_epilogue_bytes` like [`collect_multipart_bounded`])."]
     pub fn collect_all(&mut self, max_total_bytes: usize) -> Result<alloc::vec::Vec<CollectedPart>, BodyMultipartError<B::Error>> {
@@ -3539,11 +3525,7 @@ where
 #[derive(Debug)]
 pub struct BodyMultipartField<'a, B: crate::Body, D = MultipartDecoder, const BUF: usize = 8192> {
     reader: &'a mut BodyMultipart<B, D, BUF>,
-    name: Option<alloc::vec::Vec<u8>>,
-    filename: Option<alloc::vec::Vec<u8>>,
-    content_type: Option<alloc::vec::Vec<u8>>,
-    content_range: Option<ContentRange>,
-    headers: alloc::vec::Vec<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)>,
+    meta: ParsedFieldMeta,
     finished: bool,
 }
 #[cfg(feature = "alloc")]
@@ -3641,17 +3623,7 @@ impl<R: std::io::Read, D: MultipartStreamDecoder, const BUF: usize> MultipartRea
         let Some(meta) = mp_next_field_meta(&mut self.io, &mut self.decoder, self.constraints.as_ref(), &mut self.in_part, &mut self.done)? else {
             return Ok(None);
         };
-        Ok(Some(MultipartField {
-            reader: self,
-            name: meta.name,
-            filename: meta.filename,
-            content_type: meta.content_type,
-            content_range: meta.content_range,
-            headers: meta.headers,
-            pending_start: 0,
-            pending_end: 0,
-            finished: false,
-        }))
+        Ok(Some(MultipartField { reader: self, meta, pending_start: 0, pending_end: 0, finished: false }))
     }
     #[doc = "Collects all remaining parts from the stream into [`CollectedPart`] entries while enforcing `max_total_bytes` on cumulative collected payload bytes and draining trailing epilogue bytes through the decoder (enforcing `max_epilogue_bytes` like [`collect_multipart_bounded`])."]
     pub fn collect_all(&mut self, max_total_bytes: usize) -> Result<alloc::vec::Vec<CollectedPart>, MultipartReadError> {
@@ -3663,11 +3635,7 @@ impl<R: std::io::Read, D: MultipartStreamDecoder, const BUF: usize> MultipartRea
 #[derive(Debug)]
 pub struct MultipartField<'a, R, D = MultipartDecoder, const BUF: usize = 4096> {
     reader: &'a mut MultipartReader<R, D, BUF>,
-    name: Option<alloc::vec::Vec<u8>>,
-    filename: Option<alloc::vec::Vec<u8>>,
-    content_type: Option<alloc::vec::Vec<u8>>,
-    content_range: Option<ContentRange>,
-    headers: alloc::vec::Vec<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)>,
+    meta: ParsedFieldMeta,
     pending_start: usize,
     pending_end: usize,
     finished: bool,
@@ -4075,30 +4043,7 @@ mod body_builder {
         Multipart(ME),
     }
 
-    impl<E: fmt::Display> fmt::Display for MultipartBodyError<E> {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            match self {
-                Self::Stream(e) => fmt::Display::fmt(e, f),
-                Self::Multipart(e) => fmt::Display::fmt(e, f),
-            }
-        }
-    }
-
-    impl<E: core::error::Error + 'static> core::error::Error for MultipartBodyError<E> {
-        fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-            match self {
-                Self::Stream(e) => Some(e),
-                Self::Multipart(e) => Some(e),
-            }
-        }
-    }
-
-    impl<E> From<ME> for MultipartBodyError<E> {
-        #[inline(always)]
-        fn from(e: ME) -> Self {
-            Self::Multipart(e)
-        }
-    }
+    crate::impl_two_variant_error!(MultipartBodyError, Stream, Multipart(ME));
 
     struct StreamPartState<E> {
         body: Box<dyn ErasedPartBody<E> + Send>,
@@ -4180,44 +4125,55 @@ mod body_builder {
         r
     }
 
+    macro_rules! impl_mp_builder_default_ctors {
+        ($new_fn:ident, $rand_bytes_fn:ident, $rand_fn:ident, $kind:expr, $media:literal) => {
+            #[doc = concat!("Creates a new `", $media, "` body builder after validating `boundary` per RFC 2046.")]
+            #[inline]
+            pub fn $new_fn(boundary: &[u8]) -> Result<Self, ME> {
+                Ok(Self::with_encoder(MultipartEncoder::with_policy(boundary, super::MAX_BOUNDARY_LEN, P::default())?, $kind))
+            }
+
+            #[doc = concat!("Creates a new `", $media, "` body builder with a 60-character lowercase hex boundary derived from 30 caller-supplied CSPRNG bytes.")]
+            #[inline]
+            pub fn $rand_bytes_fn(bytes: [u8; 30]) -> Self {
+                Self::with_encoder(MultipartEncoder::from_random_bytes_with_policy(bytes, P::default()), $kind)
+            }
+
+            #[doc = concat!("Creates a new `", $media, "` body builder with a random 60-character lowercase hex boundary.")]
+            #[cfg(feature = "std")]
+            #[inline]
+            pub fn $rand_fn() -> Self {
+                Self::with_encoder(MultipartEncoder::with_random_boundary_and_policy(P::default()), $kind)
+            }
+        };
+    }
+
+    macro_rules! impl_mp_builder_policy_ctors {
+        ($policy_fn:ident, $rand_bytes_fn:ident, $rand_fn:ident, $kind:expr, $media:literal) => {
+            #[doc = concat!("Creates a new `", $media, "` body builder enforcing `policy` after validating `boundary` against `max_len`.")]
+            #[inline]
+            pub fn $policy_fn(boundary: &[u8], max_len: usize, policy: P) -> Result<Self, ME> {
+                Ok(Self::with_encoder(MultipartEncoder::with_policy(boundary, max_len, policy)?, $kind))
+            }
+
+            #[doc = concat!("Creates a new `", $media, "` body builder with a 60-character lowercase hex boundary derived from 30 CSPRNG bytes and `policy`.")]
+            #[inline]
+            pub const fn $rand_bytes_fn(bytes: [u8; 30], policy: P) -> Self {
+                Self::with_encoder(MultipartEncoder::from_random_bytes_with_policy(bytes, policy), $kind)
+            }
+
+            #[doc = concat!("Creates a new `", $media, "` body builder with a random 60-character lowercase hex boundary enforcing `policy`.")]
+            #[cfg(feature = "std")]
+            #[inline]
+            pub fn $rand_fn(policy: P) -> Self {
+                Self::with_encoder(MultipartEncoder::with_random_boundary_and_policy(policy), $kind)
+            }
+        };
+    }
+
     impl<E, P: super::MultipartEncodePolicy + Default> MultipartBodyBuilder<E, P> {
-        /// Creates a new `multipart/form-data` body builder after validating `boundary` per RFC 2046.
-        #[inline]
-        pub fn new(boundary: &[u8]) -> Result<Self, ME> {
-            Ok(Self::with_encoder(MultipartEncoder::with_policy(boundary, super::MAX_BOUNDARY_LEN, P::default())?, MultipartKind::FormData))
-        }
-
-        /// Creates a new `multipart/form-data` body builder with a 60-character lowercase hex boundary derived from 30 caller-supplied CSPRNG bytes.
-        #[inline]
-        pub fn from_random_bytes(bytes: [u8; 30]) -> Self {
-            Self::with_encoder(MultipartEncoder::from_random_bytes_with_policy(bytes, P::default()), MultipartKind::FormData)
-        }
-
-        /// Creates a new `multipart/form-data` body builder with a random 60-character lowercase hex boundary.
-        #[cfg(feature = "std")]
-        #[inline]
-        pub fn with_random_boundary() -> Self {
-            Self::with_encoder(MultipartEncoder::with_random_boundary_and_policy(P::default()), MultipartKind::FormData)
-        }
-
-        /// Creates a new `multipart/byteranges` body builder after validating `boundary` per RFC 2046.
-        #[inline]
-        pub fn byteranges(boundary: &[u8]) -> Result<Self, ME> {
-            Ok(Self::with_encoder(MultipartEncoder::with_policy(boundary, super::MAX_BOUNDARY_LEN, P::default())?, MultipartKind::ByteRanges))
-        }
-
-        /// Creates a new `multipart/byteranges` body builder with a 60-character lowercase hex boundary derived from 30 caller-supplied CSPRNG bytes.
-        #[inline]
-        pub fn byteranges_from_random_bytes(bytes: [u8; 30]) -> Self {
-            Self::with_encoder(MultipartEncoder::from_random_bytes_with_policy(bytes, P::default()), MultipartKind::ByteRanges)
-        }
-
-        /// Creates a new `multipart/byteranges` body builder with a random 60-character lowercase hex boundary.
-        #[cfg(feature = "std")]
-        #[inline]
-        pub fn byteranges_with_random_boundary() -> Self {
-            Self::with_encoder(MultipartEncoder::with_random_boundary_and_policy(P::default()), MultipartKind::ByteRanges)
-        }
+        impl_mp_builder_default_ctors!(new, from_random_bytes, with_random_boundary, MultipartKind::FormData, "multipart/form-data");
+        impl_mp_builder_default_ctors!(byteranges, byteranges_from_random_bytes, byteranges_with_random_boundary, MultipartKind::ByteRanges, "multipart/byteranges");
     }
 
     impl<E, P: super::MultipartPolicyConfig> MultipartBodyBuilder<E, P> {
@@ -4267,43 +4223,8 @@ mod body_builder {
             Self { encoder, kind, items: VecDeque::new(), lower: 0, upper: Some(0) }
         }
 
-        /// Creates a new `multipart/form-data` body builder enforcing `policy` after validating `boundary` against `max_len`.
-        #[inline]
-        pub fn with_policy(boundary: &[u8], max_len: usize, policy: P) -> Result<Self, ME> {
-            Ok(Self::with_encoder(MultipartEncoder::with_policy(boundary, max_len, policy)?, MultipartKind::FormData))
-        }
-
-        /// Creates a new `multipart/form-data` body builder with a 60-character lowercase hex boundary derived from 30 CSPRNG bytes and `policy`.
-        #[inline]
-        pub const fn from_random_bytes_with_policy(bytes: [u8; 30], policy: P) -> Self {
-            Self::with_encoder(MultipartEncoder::from_random_bytes_with_policy(bytes, policy), MultipartKind::FormData)
-        }
-
-        /// Creates a new `multipart/form-data` body builder with a random 60-character lowercase hex boundary enforcing `policy`.
-        #[cfg(feature = "std")]
-        #[inline]
-        pub fn with_random_boundary_and_policy(policy: P) -> Self {
-            Self::with_encoder(MultipartEncoder::with_random_boundary_and_policy(policy), MultipartKind::FormData)
-        }
-
-        /// Creates a new `multipart/byteranges` body builder enforcing `policy` after validating `boundary` against `max_len`.
-        #[inline]
-        pub fn byteranges_with_policy(boundary: &[u8], max_len: usize, policy: P) -> Result<Self, ME> {
-            Ok(Self::with_encoder(MultipartEncoder::with_policy(boundary, max_len, policy)?, MultipartKind::ByteRanges))
-        }
-
-        /// Creates a new `multipart/byteranges` body builder with a 60-character lowercase hex boundary derived from 30 CSPRNG bytes and `policy`.
-        #[inline]
-        pub const fn byteranges_from_random_bytes_with_policy(bytes: [u8; 30], policy: P) -> Self {
-            Self::with_encoder(MultipartEncoder::from_random_bytes_with_policy(bytes, policy), MultipartKind::ByteRanges)
-        }
-
-        /// Creates a new `multipart/byteranges` body builder with a random 60-character lowercase hex boundary enforcing `policy`.
-        #[cfg(feature = "std")]
-        #[inline]
-        pub fn byteranges_with_random_boundary_and_policy(policy: P) -> Self {
-            Self::with_encoder(MultipartEncoder::with_random_boundary_and_policy(policy), MultipartKind::ByteRanges)
-        }
+        impl_mp_builder_policy_ctors!(with_policy, from_random_bytes_with_policy, with_random_boundary_and_policy, MultipartKind::FormData, "multipart/form-data");
+        impl_mp_builder_policy_ctors!(byteranges_with_policy, byteranges_from_random_bytes_with_policy, byteranges_with_random_boundary_and_policy, MultipartKind::ByteRanges, "multipart/byteranges");
 
         /// Returns a reference to the active encoding policy.
         #[inline(always)]
@@ -4326,18 +4247,8 @@ mod body_builder {
 
     impl<E, P: super::MultipartEncodePolicy> MultipartBodyBuilder<E, P> {
         #[inline(always)]
-        fn require_form_data(&self) -> Result<(), ME> {
-            if self.kind != MultipartKind::FormData {
-                return Err(ME::InvalidField);
-            }
-            Ok(())
-        }
-
-        #[inline(always)]
         fn check_byterange(&self, start: u64, end: u64, total: u64) -> Result<u64, ME> {
-            if self.kind != MultipartKind::ByteRanges || start > end || end >= total {
-                return Err(ME::InvalidRange);
-            }
+            marbhttp_header_secure::bail_if!(self.kind != MultipartKind::ByteRanges || start > end || end >= total, ME::InvalidRange);
             Ok(end - start + 1)
         }
 
@@ -4372,10 +4283,7 @@ mod body_builder {
             let body_budget = self.encoder.policy.check_body(min_body_bytes)?;
             self.encoder.policy.commit_body(body_budget);
             add_hint(&mut self.lower, &mut self.upper, SizeHint::with_exact(hdr_len as u64));
-            let body_hint = match expected_exact {
-                Some(exp) => SizeHint::with_exact(exp),
-                None => body.size_hint(),
-            };
+            let body_hint = expected_exact.map_or_else(|| body.size_hint(), SizeHint::with_exact);
             add_hint(&mut self.lower, &mut self.upper, body_hint);
             self.items.push_back(QueueItem::Stream(StreamPartState { body: Box::new(PartBodyAdapter(body)), reserved: min_body_bytes, yielded: 0, expected_exact }));
             Ok(())
@@ -4390,25 +4298,21 @@ mod body_builder {
             }
         }
 
-        #[inline]
-        fn push_part_bytes<'a, 'b>(&mut self, spec: PartHeaderSpec<'a>, headers: impl IntoIterator<Item = (&'b [u8], &'b [u8])>, data: Vec<u8>) -> Result<(), ME> {
-            if !matches!(spec, PartHeaderSpec::Raw) {
-                self.require_form_data()?;
-            }
-            self.push_in_memory(data, |enc, buf| Self::write_part_header(enc, spec, headers, buf))
+        fn with_part_bytes<'a>(mut self, spec: PartHeaderSpec<'_>, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, data: impl Into<Vec<u8>>) -> Result<Self, ME> {
+            marbhttp_header_secure::bail_if!(!matches!(spec, PartHeaderSpec::Raw) && self.kind != MultipartKind::FormData, ME::InvalidField);
+            self.push_in_memory(data.into(), |enc, buf| Self::write_part_header(enc, spec, headers, buf))?;
+            Ok(self)
         }
 
-        #[inline]
-        fn push_part_stream<'a, 'b, B>(&mut self, spec: PartHeaderSpec<'a>, headers: impl IntoIterator<Item = (&'b [u8], &'b [u8])>, body: B) -> Result<(), ME>
+        fn with_part_stream<'a, B>(mut self, spec: PartHeaderSpec<'_>, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, body: B) -> Result<Self, ME>
         where
             B: Body<Error = E> + Send + 'static,
             B::Data: Into<Vec<u8>>,
         {
-            if !matches!(spec, PartHeaderSpec::Raw) {
-                self.require_form_data()?;
-            }
+            marbhttp_header_secure::bail_if!(!matches!(spec, PartHeaderSpec::Raw) && self.kind != MultipartKind::FormData, ME::InvalidField);
             let min_bytes = body.size_hint().lower();
-            self.push_stream(body, min_bytes, None, |enc, buf| Self::write_part_header(enc, spec, headers, buf))
+            self.push_stream(body, min_bytes, None, |enc, buf| Self::write_part_header(enc, spec, headers, buf))?;
+            Ok(self)
         }
 
         /// Adds an in-memory `multipart/form-data` field part (`name` and `value`).
@@ -4417,9 +4321,8 @@ mod body_builder {
         }
 
         /// Adds an in-memory `multipart/form-data` field part with additional per-part headers.
-        pub fn field_with_headers<'a>(mut self, name: &[u8], value: impl Into<Vec<u8>>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>) -> Result<Self, ME> {
-            self.push_part_bytes(PartHeaderSpec::Form { name, filename: None, content_type: None }, extra_headers, value.into())?;
-            Ok(self)
+        pub fn field_with_headers<'a>(self, name: &[u8], value: impl Into<Vec<u8>>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>) -> Result<Self, ME> {
+            self.with_part_bytes(PartHeaderSpec::Form { name, filename: None, content_type: None }, extra_headers, value)
         }
 
         /// Adds an in-memory `multipart/form-data` file part with ASCII `filename` and optional `content_type`.
@@ -4428,9 +4331,8 @@ mod body_builder {
         }
 
         /// Adds an in-memory `multipart/form-data` file part with ASCII `filename`, optional `content_type`, and additional per-part headers.
-        pub fn file_with_headers<'a>(mut self, name: &[u8], filename: &[u8], content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, data: impl Into<Vec<u8>>) -> Result<Self, ME> {
-            self.push_part_bytes(PartHeaderSpec::Form { name, filename: Some(filename), content_type }, extra_headers, data.into())?;
-            Ok(self)
+        pub fn file_with_headers<'a>(self, name: &[u8], filename: &[u8], content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, data: impl Into<Vec<u8>>) -> Result<Self, ME> {
+            self.with_part_bytes(PartHeaderSpec::Form { name, filename: Some(filename), content_type }, extra_headers, data)
         }
 
         /// Adds an in-memory `multipart/form-data` file part with RFC 8187 UTF-8 `filename*` and optional `content_type`.
@@ -4440,10 +4342,9 @@ mod body_builder {
 
         /// Adds an in-memory `multipart/form-data` file part with RFC 8187 UTF-8 `filename*`, optional `content_type`, and additional per-part headers.
         pub fn file_utf8_with_headers<'a>(
-            mut self, name: &[u8], filename_utf8: &str, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, data: impl Into<Vec<u8>>,
+            self, name: &[u8], filename_utf8: &str, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, data: impl Into<Vec<u8>>,
         ) -> Result<Self, ME> {
-            self.push_part_bytes(PartHeaderSpec::FormUtf8 { name, filename_utf8: Some(filename_utf8), content_type }, extra_headers, data.into())?;
-            Ok(self)
+            self.with_part_bytes(PartHeaderSpec::FormUtf8 { name, filename_utf8: Some(filename_utf8), content_type }, extra_headers, data)
         }
 
         /// Adds a pull-based streaming `multipart/form-data` part backed by any `Send` [`Body`].
@@ -4456,13 +4357,12 @@ mod body_builder {
         }
 
         /// Adds a pull-based streaming `multipart/form-data` part with additional per-part headers backed by any `Send` [`Body`].
-        pub fn stream_part_with_headers<'a, B>(mut self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, body: B) -> Result<Self, ME>
+        pub fn stream_part_with_headers<'a, B>(self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, body: B) -> Result<Self, ME>
         where
             B: Body<Error = E> + Send + 'static,
             B::Data: Into<Vec<u8>>,
         {
-            self.push_part_stream(PartHeaderSpec::Form { name, filename, content_type }, extra_headers, body)?;
-            Ok(self)
+            self.with_part_stream(PartHeaderSpec::Form { name, filename, content_type }, extra_headers, body)
         }
 
         /// Adds a pull-based streaming `multipart/form-data` part with RFC 8187 UTF-8 `filename*` backed by any `Send` [`Body`].
@@ -4475,31 +4375,26 @@ mod body_builder {
         }
 
         /// Adds a pull-based streaming `multipart/form-data` part with RFC 8187 UTF-8 `filename*` and additional per-part headers backed by any `Send` [`Body`].
-        pub fn stream_part_utf8_with_headers<'a, B>(
-            mut self, name: &[u8], filename_utf8: Option<&str>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, body: B,
-        ) -> Result<Self, ME>
+        pub fn stream_part_utf8_with_headers<'a, B>(self, name: &[u8], filename_utf8: Option<&str>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, body: B) -> Result<Self, ME>
         where
             B: Body<Error = E> + Send + 'static,
             B::Data: Into<Vec<u8>>,
         {
-            self.push_part_stream(PartHeaderSpec::FormUtf8 { name, filename_utf8, content_type }, extra_headers, body)?;
-            Ok(self)
+            self.with_part_stream(PartHeaderSpec::FormUtf8 { name, filename_utf8, content_type }, extra_headers, body)
         }
 
         /// Adds a generic in-memory multipart part with caller-specified `headers` and payload `data`.
-        pub fn part_with_headers<'a>(mut self, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, data: impl Into<Vec<u8>>) -> Result<Self, ME> {
-            self.push_part_bytes(PartHeaderSpec::Raw, headers, data.into())?;
-            Ok(self)
+        pub fn part_with_headers<'a>(self, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, data: impl Into<Vec<u8>>) -> Result<Self, ME> {
+            self.with_part_bytes(PartHeaderSpec::Raw, headers, data)
         }
 
         /// Adds a generic pull-based streaming multipart part with caller-specified `headers` backed by any `Send` [`Body`].
-        pub fn stream_with_headers<'a, B>(mut self, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, body: B) -> Result<Self, ME>
+        pub fn stream_with_headers<'a, B>(self, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, body: B) -> Result<Self, ME>
         where
             B: Body<Error = E> + Send + 'static,
             B::Data: Into<Vec<u8>>,
         {
-            self.push_part_stream(PartHeaderSpec::Raw, headers, body)?;
-            Ok(self)
+            self.with_part_stream(PartHeaderSpec::Raw, headers, body)
         }
 
         /// Adds an in-memory `multipart/byteranges` part with `Content-Type` and `Content-Range: bytes start-end/total`.

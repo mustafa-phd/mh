@@ -92,12 +92,60 @@ pub use crate::sse::{SseReadError, SseReader, SseWriteError, SseWriter};
 pub use marbhttp_header_secure::BoundedVecSink;
 pub use marbhttp_header_secure::{ByteSink, RequestMethod, ResponseFraming as Framing, SinkOverflow, SliceSink};
 
+macro_rules! impl_inner_accessors {
+    ($T:ident) => {
+        #[doc = "Returns a shared reference to the inner value."]
+        #[inline(always)]
+        pub const fn get_ref(&self) -> &$T {
+            &self.inner
+        }
+        #[doc = "Returns a mutable reference to the inner value."]
+        #[inline(always)]
+        pub const fn get_mut(&mut self) -> &mut $T {
+            &mut self.inner
+        }
+        #[doc = "Unwraps and returns the inner value."]
+        #[inline(always)]
+        pub fn into_inner(self) -> $T {
+            self.inner
+        }
+    };
+}
+
 #[doc(hidden)]
 #[macro_export]
 macro_rules! define_body_error { ($($(#[$em:meta])* $name:ident { $($v:ident => $msg:literal),* $(,)? })*) => { $($(#[$em])* #[repr(u8)] #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum $name { $(#[doc = $msg] $v),* } impl $name { #[doc(hidden)] #[inline(always)] pub const fn _to_u8(self) -> u8 { self as u8 } #[doc(hidden)] #[inline(always)] pub const fn _from_u8(v: u8) -> Option<Self> { const T: &[$name] = &[$($name::$v),*]; if (v as usize) < T.len() { Some(T[v as usize]) } else { None } } } impl core::fmt::Display for $name { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.write_str(match *self { $(Self::$v => $msg),* }) } } impl core::error::Error for $name {})* }; }
 #[doc(hidden)]
 #[macro_export]
 macro_rules! define_io_codec_error { ($(#[$em:meta])* $name:ident, $var:ident($err:ty) => $vdoc:literal) => { #[cfg(feature = "std")] $(#[$em])* #[non_exhaustive] #[derive(Debug)] pub enum $name { #[doc = "Underlying I/O error."] Io(std::io::Error), #[doc = $vdoc] $var($err) } #[cfg(feature = "std")] impl core::fmt::Display for $name { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { match self { Self::Io(e) => core::fmt::Display::fmt(e, f), Self::$var(e) => core::fmt::Display::fmt(e, f) } } } #[cfg(feature = "std")] impl core::error::Error for $name { fn source(&self) -> Option<&(dyn core::error::Error + 'static)> { match self { Self::Io(e) => Some(e), Self::$var(e) => Some(e) } } } #[cfg(feature = "std")] impl From<std::io::Error> for $name { #[inline(always)] fn from(e: std::io::Error) -> Self { Self::Io(e) } } #[cfg(feature = "std")] impl From<$err> for $name { #[inline(always)] fn from(e: $err) -> Self { Self::$var(e) } } }; }
+#[doc(hidden)]
+#[macro_export]
+macro_rules! impl_two_variant_error {
+    ($name:ident, $v1:ident, $v2:ident($err:ty)) => {
+        impl<E: core::fmt::Display> core::fmt::Display for $name<E> {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                match self {
+                    Self::$v1(e) => core::fmt::Display::fmt(e, f),
+                    Self::$v2(e) => core::fmt::Display::fmt(e, f),
+                }
+            }
+        }
+        impl<E: core::error::Error + 'static> core::error::Error for $name<E> {
+            fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+                match self {
+                    Self::$v1(e) => Some(e),
+                    Self::$v2(e) => Some(e),
+                }
+            }
+        }
+        impl<E> From<$err> for $name<E> {
+            #[inline(always)]
+            fn from(e: $err) -> Self {
+                Self::$v2(e)
+            }
+        }
+    };
+}
 #[doc(hidden)]
 #[macro_export]
 macro_rules! define_config_builders { ($(#[$sm:meta])* $name:ident { $($f:ident : $t:ty = $d:expr => $w:ident : $doc:literal),* $(,)? }) => { $(#[$sm])* #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct $name { $(#[doc = $doc] pub $f: $t),* } impl $name { #[doc = "Creates a new configuration with secure defaults."] #[inline(always)] pub const fn new() -> Self { Self { $($f: $d),* } } $(#[doc = $doc] #[inline(always)] pub const fn $w(mut self, $f: $t) -> Self { self.$f = $f; self })* } impl Default for $name { #[inline(always)] fn default() -> Self { Self::new() } } }; }
