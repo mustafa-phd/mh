@@ -2,7 +2,7 @@
 //! state-machine layer (RFC 9000 / RFC 9001) with zero external runtime dependencies,
 //! `no_std` support, and integration with `marbhttp-header-secure`.
 //!
-//! Enable the optional `tokio-quiche` feature for `TokioQuicheTransport` or the optional pure-Rust `quinn-proto` feature for `QuinnProtoTransport` with [`H3TransportDriver`].
+//! Enable the optional `tokio-quiche` feature for `TokioQuicheTransport`, the optional pure-Rust `quinn-proto` feature for `QuinnProtoTransport` with [`H3TransportDriver`], or the optional async `quinn` feature for `QuinnH3Connection` in `quinn_async`.
 //!
 //! # Quickstart: End-to-End 1-RTT HTTP/3 Request + `DATA` Verification
 //! ```
@@ -45,6 +45,8 @@ pub mod qlog;
 pub mod qpack;
 mod qpack_enc;
 pub mod quic;
+#[cfg(feature = "quinn")]
+pub mod quinn_async;
 pub mod transport;
 pub mod webtransport;
 
@@ -1222,6 +1224,8 @@ pub use masque::*;
 pub use qlog::*;
 pub use qpack::*;
 pub use quic::*;
+#[cfg(feature = "quinn")]
+pub use quinn_async::{QuinnH3BidiStream, QuinnH3Connection, QuinnH3Error, QuinnH3RecvStream, QuinnH3RequestHeaders, QuinnH3ResponseHeaders, QuinnH3SendStream, QuinnH3StreamFrame, QuinnH3UniStream};
 #[cfg(feature = "tokio-quiche")]
 pub use transport::TokioQuicheTransport;
 pub use transport::{H3TransportDriver, QuicTransport, TransportEvent};

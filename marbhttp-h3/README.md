@@ -1,6 +1,6 @@
 # `marbhttp-h3`
 
-Zero-external-runtime-dependency, `#![no_std]` (+ `alloc`), `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]` HTTP/3 (RFC 9114) framing, QPACK (RFC 9204), Extended CONNECT (RFC 9220), and QUIC packet-header & encryption-level state-machine crate with optional `tokio-quiche` and pure-Rust `quinn-proto` transport adapters (not a full standalone QUIC transport/TLS stack), integrated with `marbhttp-header-secure`.
+Zero-external-runtime-dependency, `#![no_std]` (+ `alloc`), `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]` HTTP/3 (RFC 9114) framing, QPACK (RFC 9204), Extended CONNECT (RFC 9220), and QUIC packet-header & encryption-level state-machine crate with optional `tokio-quiche`, pure-Rust `quinn-proto`, and async `quinn` transport adapters (not a full standalone QUIC transport/TLS stack), integrated with `marbhttp-header-secure`.
 
 ## Architecture
 
@@ -27,6 +27,7 @@ Zero-external-runtime-dependency, `#![no_std]` (+ `alloc`), `#![forbid(unsafe_co
 - `tokio-quiche`: Opt-in `TokioQuicheTransport` adapter wrapping `&mut tokio_quiche::quic::QuicheConnection` (enables `std`; requires BoringSSL build tools `cmake`, `clang`, `perl`, `go`).
 - `quinn-proto`: Opt-in pure-Rust sans-IO `QuinnProtoTransport` adapter (and `QuinnProtoError`) wrapping `&mut quinn_proto::Connection` (enables `std`; no C/C++ or TLS crypto crate dependencies).
 - `quinn-proto-ring`: Enables `quinn-proto` plus `quinn-proto/rustls-ring` for automatic `quinn_proto::crypto::rustls::HandshakeData` ALPN extraction.
+- `quinn`: Opt-in async `quinn` adapter (`QuinnH3Connection`, `QuinnH3BidiStream`, `QuinnH3SendStream`, `QuinnH3RecvStream` in `quinn_async`) wrapping `quinn::Connection` with `tokio` and `rustls-ring` (enables `std`; zero C/C++ or BoringSSL dependencies).
 
 ## Quickstart
 
@@ -123,6 +124,19 @@ Then wrap your `&mut tokio_quiche::quic::QuicheConnection` in `TokioQuicheTransp
 
 For a pure-Rust sans-IO QUIC transport with no C/C++ toolchain dependencies, enable `features = ["quinn-proto"]` and wrap `&mut quinn_proto::Connection` in `QuinnProtoTransport::new(conn, now)` (or `QuinnProtoTransport::with_seed(conn, now, seed)` for deterministic HashDoS seeding; `marbhttp_h3::transport::QuinnProtoTransport`).
 
+For an ergonomic async `tokio` + `quinn` integration with no C/C++ toolchain dependencies, enable `features = ["quinn"]`:
+
+```toml
+[dependencies]
+marbhttp-h3 = { version = "0.1", features = ["quinn"] }
+```
+
+Then wrap an established `quinn::Connection` with `QuinnH3Connection::new_server(conn, H3Config::new())` or `QuinnH3Connection::new_client(conn, H3Config::new())` (re-exported at the crate root and `marbhttp_h3::quinn_async`):
+
+1. Call `h3.open_control_streams().await?` to open the local Control and QPACK encoder/decoder unidirectional streams and send initial `SETTINGS`.
+2. Spawn `h3.drive_uni_streams()` (or manually drive `h3.accept_uni().await?`) to process peer Control/QPACK streams and enforce RFC 9114 §6.2.1 critical stream closure rules.
+3. Open or accept bidirectional request streams via `h3.open_request_stream().await?` / `h3.accept_request_stream().await?`, exchange frames via `send_request` / `send_response` / `send_data` / `send_trailers` / `recv_frame`, exchange RFC 9297 HTTP/3 datagrams via `send_datagram` / `recv_datagram`, and shut down gracefully via `begin_graceful_shutdown` / `finish_graceful_shutdown` / `close`.
+
 ## Verification
 
 Integration suites live in `tests/conn.rs`, `tests/conformance_and_parity.rs`, `tests/ext_uni_qlog_stats.rs`, `tests/masque.rs`, `tests/perf_and_compaction.rs`, `tests/push_wt_capsules.rs`, `tests/qpack.rs`, and `tests/transport.rs`:
@@ -133,6 +147,7 @@ cargo test --no-default-features -p marbhttp-h3
 cargo test --no-default-features --features alloc -p marbhttp-h3
 cargo test --features quinn-proto -p marbhttp-h3
 cargo test --features quinn-proto-ring -p marbhttp-h3
+cargo test --features quinn -p marbhttp-h3
 cargo test --features tokio-quiche -p marbhttp-h3
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p marbhttp-h3
 RUSTFLAGS="-C target-cpu=native" cargo test --release -p marbhttp-h3
