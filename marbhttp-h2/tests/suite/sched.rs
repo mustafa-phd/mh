@@ -488,7 +488,8 @@ fn stream_table_pinned_open_stream_with_10k_churn_stays_bounded_and_o_active() {
     let mut conn = H2Connection::new(H2Config::new().with_require_preface(false).with_max_concurrent_streams(256));
     open_stream(&mut conn, 1, b"POST", b"/pinned", false);
     let mut next_sid = 3u32;
-    for _batch in 0..400u32 {
+    let batches = if cfg!(debug_assertions) { 32u32 } else { 400u32 };
+    for _batch in 0..batches {
         let start = next_sid;
         for _ in 0..32u32 {
             open_stream(&mut conn, next_sid, b"GET", b"/short", true);
@@ -519,7 +520,8 @@ fn stream_table_pinned_open_stream_with_10k_churn_stays_bounded_and_o_active() {
     assert_eq!(conn2.active_stream_count(), 2);
 
     let mut sid = 37u32;
-    for _ in 0..10_000u32 {
+    let churn = if cfg!(debug_assertions) { 512u32 } else { 10_000u32 };
+    for _ in 0..churn {
         open_stream(&mut conn2, sid, b"GET", b"/churn", true);
         assert_eq!(conn2.stream_state(sid), StreamState::HalfClosedRemote);
         conn2.close_local(sid);
@@ -544,7 +546,8 @@ fn stream_table_four_concurrent_middle_close_churn_stays_bounded() {
     assert_eq!(conn.active_stream_count(), 4);
 
     let mut next_sid = 9u32;
-    for step in 0..10_000u32 {
+    let churn = if cfg!(debug_assertions) { 512u32 } else { 10_000u32 };
+    for step in 0..churn {
         // Repeatedly close a middle slot (index 1 or 2) and open a fresh stream while holding 4 concurrent streams.
         let victim_idx = 1 + ((step as usize) & 1);
         let victim = active_sids[victim_idx];

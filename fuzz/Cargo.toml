@@ -14,12 +14,6 @@ libfuzzer-sys = "0.4"
 [dependencies.bench]
 path = "../bench"
 
-[dependencies.marbhttp-h2]
-path = "../marbhttp-h2"
-
-[dependencies.marbhttp-h3]
-path = "../marbhttp-h3"
-
 [workspace]
 members = ["."]
 

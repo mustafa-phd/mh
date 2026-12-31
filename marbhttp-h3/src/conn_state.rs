@@ -1380,7 +1380,7 @@ impl StreamRegistry {
     #[inline(always)]
     const fn slot_idx_mul(id: u64, mul: u64, seed: u64) -> usize {
         let x = id >> 2;
-        (((x ^ seed).wrapping_mul(mul)) >> (64 - 6)) as usize
+        (((x ^ (x >> 6) ^ (x >> 7) ^ seed).wrapping_mul(mul)) & (FAST_STREAMS as u64 - 1)) as usize
     }
     #[inline(always)]
     fn find_slot(&self, id: u64) -> Option<usize> {
@@ -1486,7 +1486,11 @@ impl StreamRegistry {
             self.slow.as_deref().map_or(RequestMethod::Other, |s| s.request_methods.get_or(id, RequestMethod::Other))
         }
     }
-    #[inline]
+    #[inline(always)]
+    pub(crate) const fn has_slow_priorities(&self) -> bool {
+        (self.slow_flags & SLOW_PRIOS) != 0
+    }
+    #[inline(always)]
     pub(crate) fn stream_priority(&self, id: u64) -> H3Priority {
         if (self.slow_flags & SLOW_PRIOS) == 0 {
             H3Priority::DEFAULT
@@ -1629,6 +1633,7 @@ impl StreamRegistry {
             self.single_state = state;
         }
         self.active_count = 1;
+        self.mark_meta_active(id);
         Ok(())
     }
     #[inline(never)]

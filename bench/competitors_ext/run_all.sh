@@ -38,22 +38,6 @@ EOF
 # shellcheck source=bench/competitors_ext/common.sh
 source "${SCRIPT_DIR}/common.sh"
 
-native_rustflags() {
-    local base="${1:-}"
-    case " ${base} " in
-        *"target-cpu="*|*"target-feature="*)
-            printf '%s' "${base}"
-            ;;
-        *)
-            if [[ -n "${base}" ]]; then
-                printf '%s -C target-cpu=native' "${base}"
-            else
-                printf '%s' "-C target-cpu=native"
-            fi
-            ;;
-    esac
-}
-
 main() {
     local MERGE_ARGS=() CONSUMED_SHIFT=0 ONLY_CSV=""
     while [[ $# -gt 0 ]]; do

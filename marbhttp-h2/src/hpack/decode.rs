@@ -1,7 +1,7 @@
 //! RFC 7541 HPACK decoder with HPACK-bomb defense, prefix/tail block caching, and inline-first scratch decoding.
 
 use super::{
-    decode_int, decode_int_fast, eq_same_len_block, next_seed64, split_hpack_str_at, static_entry_meta, static_span_header,
+    decode_int, decode_int_fast, eq_le128, next_seed64, split_hpack_str_at, static_entry_meta, static_span_header,
     table::{DynamicTable, HeaderBlockScratch, EMPTY_FAST_REQ},
     BLOCK_HDR_MAX, CACHE_RECENT_LEN, CACHE_WAYS, DEC_CACHE_SETS, DEC_CACHE_SLOTS, DEFAULT_HEADER_TABLE_SIZE, DYN_META_IS_PRIORITY, HPACK_ENTRY_OVERHEAD, NO_REQ_TABLE_SIZE_UPDATE, RK_AUTH, RK_CL, RK_METHOD, RK_OTHER,
     RK_PATH, RK_REG, RK_SCHEME, SPAN_NONE, STATIC_FAST_CAP, STATIC_LEN, STATIC_META_U32, STATIC_PACKED_BUF,
@@ -228,7 +228,7 @@ impl DecHdrMeta {
     const EMPTY: Self = Self { wire_off: 0, name_wlen: 0, meta: 0, _pad: 0 };
 }
 
-const WIRE_INLINE_MAX: usize = 192;
+const WIRE_INLINE_MAX: usize = 128;
 
 #[cold]
 #[inline(never)]
@@ -339,7 +339,8 @@ struct MruHdr {
 }
 
 impl MruHdr {
-    const EMPTY: Self = Self { stamp: 0, dyn_gen: 0, dyn_gen_mask: 0, ins_replay_mask: 0, list_size: 0, inline_wire_len: 0, tail_vpos: 0, tail_vstart: 0, max_val_bound: 0, slot_idx: 0, hdr_len: 0, flags: 0, _pad: 0 };
+    const EMPTY: Self =
+        Self { stamp: 0, dyn_gen: 0, dyn_gen_mask: 0, ins_replay_mask: 0, list_size: 0, inline_wire_len: u16::MAX, tail_vpos: 0, tail_vstart: 0, max_val_bound: 0, slot_idx: 0, hdr_len: 0, flags: 0, _pad: 0 };
 }
 
 #[derive(Clone, Debug)]
@@ -353,7 +354,6 @@ struct DecCache {
     seed: u32,
     arena: Lru4SectionArena<BlockSlot, DecAuxEntry, DEC_CACHE_SETS, DEC_CACHE_SLOTS>,
     tail4_idx: [u8; DEC_CACHE_SLOTS],
-    pfx16_idx: [u8; DEC_CACHE_SLOTS],
     pfx8_idx: [u8; DEC_CACHE_SLOTS],
     recent_exact: [u16; CACHE_RECENT_LEN],
     recent_shape: [u16; CACHE_RECENT_LEN],
@@ -371,7 +371,6 @@ impl DecCache {
             seed,
             arena: Lru4SectionArena::new(),
             tail4_idx: [0; DEC_CACHE_SLOTS],
-            pfx16_idx: [0; DEC_CACHE_SLOTS],
             pfx8_idx: [0; DEC_CACHE_SLOTS],
             recent_exact: [0; CACHE_RECENT_LEN],
             recent_shape: [0; CACHE_RECENT_LEN],
@@ -388,7 +387,7 @@ impl DecCache {
             dyn_gen_mask: slot.dyn_gen_mask,
             ins_replay_mask: 0u64.wrapping_sub(u64::from(slot.ins_mask != 0)),
             list_size: slot.list_size,
-            inline_wire_len: if wl.wrapping_sub(1) < WIRE_INLINE_MAX { slot.wire_len } else { 0 },
+            inline_wire_len: if wl.wrapping_sub(1) < WIRE_INLINE_MAX { slot.wire_len } else { u16::MAX },
             tail_vpos: if wl <= WIRE_INLINE_MAX { slot.tail_vpos } else { 0 },
             tail_vstart: slot.tail_vstart,
             max_val_bound: slot.fast_req.max_val_bound,
@@ -433,7 +432,6 @@ impl DecCache {
         self.arena.clear_all(reset_meta);
         self.varied_slots = 0;
         self.tail4_idx.fill(0);
-        self.pfx16_idx.fill(0);
         self.pfx8_idx.fill(0);
         self.mru = MruHdr::EMPTY;
         if reset_meta {
@@ -789,26 +787,31 @@ impl HpackDecoder {
         false
     }
 
+    #[cold]
+    #[inline(never)]
+    fn decode_static_miss_cold(&mut self, block: &[u8], key: u64, max_list: usize, scratch: &mut HeaderBlockScratch) -> Result<(), H2Error> {
+        if Self::decode_static_populate(block, key, scratch) {
+            return Ok(());
+        }
+        self.decode_loop_outlined(block, max_list, scratch)
+    }
+
     /// Decodes an HPACK header block into `scratch` without per-header heap allocations.
     #[inline(always)]
     pub fn decode_into(&mut self, block: &[u8], scratch: &mut HeaderBlockScratch, max_header_list_size: usize) -> Result<(), H2Error> {
         let len = block.len();
-        if let Some(cache) = self.cache.as_deref() {
-            let m = &cache.mru;
-            if len != 0 && (m.inline_wire_len as usize) == len && ((m.dyn_gen ^ self.dyn_gen) & m.dyn_gen_mask) == 0 && max_header_list_size >= (m.list_size as usize) && Self::eq_wire_inline(&cache.mru_wire, block, len)
-            {
-                let need_copy = scratch.block_stamp ^ m.stamp;
-                let need_replay = ((cache.last_replace_gen ^ self.dyn_gen) | (cache.last_replace_key ^ m.stamp)) & m.ins_replay_mask;
-                if (need_copy | need_replay) != 0 {
-                    self.finish_mru_cold(scratch, need_copy != 0, need_replay != 0);
-                }
+        if self.cache.is_some() {
+            if self.try_mru_decode(block, max_header_list_size, scratch) {
                 return Ok(());
             }
-        } else if len.wrapping_sub(1) < STATIC_FAST_CAP && self.required_table_size_update == NO_REQ_TABLE_SIZE_UPDATE && max_header_list_size >= STATIC_FAST_CAP * 60 {
+            return self.decode_loop_outlined(block, max_header_list_size.min(u32::MAX as usize), scratch);
+        }
+        if len.wrapping_sub(1) < STATIC_FAST_CAP && self.required_table_size_update == NO_REQ_TABLE_SIZE_UPDATE && max_header_list_size >= STATIC_FAST_CAP * 60 {
             let key = Self::pack_static_key(block);
-            if scratch.static_key == key || Self::decode_static_populate(block, key, scratch) {
+            if scratch.static_key == key {
                 return Ok(());
             }
+            return self.decode_static_miss_cold(block, key, max_header_list_size.min(u32::MAX as usize), scratch);
         }
         self.decode_loop_outlined(block, max_header_list_size.min(u32::MAX as usize), scratch)
     }
@@ -1606,9 +1609,6 @@ impl HpackDecoder {
                     }
                 };
                 push_cand(cache.tail4_idx[tail4_bucket(btail4, seed)]);
-                if len >= 16 {
-                    push_cand(cache.pfx16_idx[pfx_bucket(&block[..16], seed)]);
-                }
                 if len >= 8 {
                     push_cand(cache.pfx8_idx[pfx_bucket(&block[..8], seed)]);
                 }
@@ -1647,7 +1647,7 @@ impl HpackDecoder {
 
     #[inline(always)]
     fn eq_wire_inline(wire_inline: &[u8; WIRE_INLINE_MAX], block: &[u8], len: usize) -> bool {
-        eq_same_len_block(&wire_inline[..len], &block[..len])
+        eq_le128(&wire_inline[..len], &block[..len])
     }
 
     #[cold]
@@ -1661,6 +1661,14 @@ impl HpackDecoder {
         if need_replay {
             self.replay_block_slot(mru_idx, stamp);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn try_decode_mru_tail_fallback(cache: &DecCache, m: &MruHdr, block: &[u8], tv: usize, max_list: usize, scratch: &mut HeaderBlockScratch) -> Result<bool, H2Error> {
+        let mru_idx = (m.slot_idx as usize) & (DEC_CACHE_SLOTS - 1);
+        let slot = &cache.arena.slots[mru_idx];
+        Self::try_decode_varied_at(cache, slot, block, (slot.hdr_len - 1) as usize, tv, max_list, scratch)
     }
 
     #[inline(always)]
@@ -1693,9 +1701,7 @@ impl HpackDecoder {
                 }
             }
         }
-        let mru_idx = (m.slot_idx as usize) & (DEC_CACHE_SLOTS - 1);
-        let slot = &cache.arena.slots[mru_idx];
-        Self::try_decode_varied_at(cache, slot, block, (slot.hdr_len - 1) as usize, tv, max_list, scratch)
+        Self::try_decode_mru_tail_fallback(cache, m, block, tv, max_list, scratch)
     }
 
     #[inline(never)]
@@ -1724,18 +1730,30 @@ impl HpackDecoder {
     }
 
     #[inline(always)]
-    fn decode_loop_inline(&mut self, block: &[u8], max_list: usize, scratch: &mut HeaderBlockScratch) -> Result<(), H2Error> {
+    fn try_mru_decode(&mut self, block: &[u8], max_list: usize, scratch: &mut HeaderBlockScratch) -> bool {
+        let Some(cache) = self.cache.as_deref() else { return false };
         let len = block.len();
-        if let Some(cache) = self.cache.as_deref() {
-            let m = &cache.mru;
-            if len != 0 && (m.inline_wire_len as usize) == len && ((m.dyn_gen ^ self.dyn_gen) & m.dyn_gen_mask) == 0 && max_list >= (m.list_size as usize) && Self::eq_wire_inline(&cache.mru_wire, block, len) {
-                let need_copy = scratch.block_stamp ^ m.stamp;
-                let need_replay = ((cache.last_replace_gen ^ self.dyn_gen) | (cache.last_replace_key ^ m.stamp)) & m.ins_replay_mask;
-                if (need_copy | need_replay) != 0 {
-                    self.finish_mru_cold(scratch, need_copy != 0, need_replay != 0);
-                }
-                return Ok(());
+        let m = &cache.mru;
+        if (m.inline_wire_len as usize) == len
+            && let Some(w) = cache.mru_wire.get(..len)
+            && ((m.dyn_gen ^ self.dyn_gen) & m.dyn_gen_mask) == 0
+            && max_list >= (m.list_size as usize)
+            && eq_le128(w, block)
+        {
+            let need_copy = scratch.block_stamp != m.stamp;
+            let need_replay = (((cache.last_replace_gen ^ self.dyn_gen) | (cache.last_replace_key ^ m.stamp)) & m.ins_replay_mask) != 0;
+            if need_copy || need_replay {
+                self.finish_mru_cold(scratch, need_copy, need_replay);
             }
+            return true;
+        }
+        false
+    }
+
+    #[inline(always)]
+    fn decode_loop_inline(&mut self, block: &[u8], max_list: usize, scratch: &mut HeaderBlockScratch) -> Result<(), H2Error> {
+        if self.try_mru_decode(block, max_list, scratch) {
+            return Ok(());
         }
         self.decode_loop_outlined(block, max_list, scratch)
     }
@@ -1823,9 +1841,6 @@ impl HpackDecoder {
             dc.varied_slots |= 1u64 << victim;
             let v1 = (victim + 1) as u8;
             dc.tail4_idx[tail4_bucket(tail4, seed)] = v1;
-            if (tail_vpos as usize) >= 16 && block.len() >= 16 {
-                dc.pfx16_idx[pfx_bucket(&block[..16], seed)] = v1;
-            }
             if (tail_vpos as usize) >= 8 && block.len() >= 8 {
                 dc.pfx8_idx[pfx_bucket(&block[..8], seed)] = v1;
             }

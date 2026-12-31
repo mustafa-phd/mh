@@ -1,6 +1,10 @@
 #!/bin/sh
 set -eu
 
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+# shellcheck source=scripts/_compliance_common.sh
+. "${SCRIPT_DIR}/../scripts/_compliance_common.sh"
+
 TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 H1_PKG_FLAGS="-p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure"
 H23_PKG_FLAGS="-p marbhttp-h2 -p marbhttp-h3"
@@ -17,57 +21,36 @@ run_step() {
 check_lockfile() {
     cargo metadata --locked --format-version 1 >/dev/null
     cargo metadata --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --format-version 1 >/dev/null
-    if [ -f fuzz/Cargo.toml ]; then
-        cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 >/dev/null
-    fi
+    cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 >/dev/null
 }
 
 check_standards_compliance() {
-    for doc in \
-        ref/standards/README.md \
-        ref/standards/certifications-and-security.md \
-        ref/standards/perf-and-simd-tech.md \
-        ref/standards/test-suites-and-corpora.md
-    do
-        if [ ! -s "$doc" ]; then
-            printf '[pre-push] FAILED: required standards compliance doc missing or empty: %s\n' "$doc" >&2
-            return 1
-        fi
-    done
+    mh_check_standards_docs pre-push
     bash scripts/verify_guardrails.sh --strict-provenance
 }
 
 check_rustfmt_fuzz() {
     rustfmt --config-path rustfmt.toml --check marbhttp-header/fuzz/fuzz_targets/*.rs
-    if [ -f fuzz/Cargo.toml ]; then
-        rustfmt --config-path rustfmt.toml --edition 2024 --check fuzz/fuzz_targets/*.rs
-    fi
+    rustfmt --config-path rustfmt.toml --edition 2024 --check fuzz/fuzz_targets/*.rs
 }
 
 check_build_fuzz() {
     cargo check --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --target-dir "${TARGET_DIR}/fuzz" --all-targets
-    if [ -f fuzz/Cargo.toml ]; then
-        cargo check --manifest-path fuzz/Cargo.toml --locked --target-dir "${TARGET_DIR}/fuzz" --all-targets
-    fi
+    cargo check --manifest-path fuzz/Cargo.toml --locked --target-dir "${TARGET_DIR}/fuzz" --all-targets
 }
 
 check_clippy_fuzz() {
     cargo clippy --no-deps --locked --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir "${TARGET_DIR}/fuzz" --all-targets -- -D warnings
-    if [ -f fuzz/Cargo.toml ]; then
-        cargo clippy --no-deps --locked --manifest-path fuzz/Cargo.toml --target-dir "${TARGET_DIR}/fuzz" --all-targets -- -D warnings
-    fi
+    cargo clippy --no-deps --locked --manifest-path fuzz/Cargo.toml --target-dir "${TARGET_DIR}/fuzz" --all-targets -- -D warnings
 }
 
 run_step check_lockfile
 run_step check_standards_compliance
-run_step cargo test --workspace --lib --tests --bins
-run_step bash scripts/test_debug_fast.sh --doc-only
+run_step bash scripts/test_debug_fast.sh
 run_step cargo test --release --workspace --lib --tests --bins
-if [ -n "${MH_CORPORA_DIR:-}" ] && [ -d "${MH_CORPORA_DIR}" ]; then
-    run_step cargo run --release -p bench --bin rfc_conformance -- --corpora-dir "${MH_CORPORA_DIR}" --strict
-else
-    run_step cargo run --release -p bench --bin rfc_conformance
-fi
+run_step mh_run_rfc_conformance pre-push
+run_step mh_run_httpbin_mh_tests pre-push
+run_step mh_run_bytesink_bloat_gate pre-push
 run_step cargo run --release -p bench --bin sec_diff
 run_step cargo run --release -p bench --bin difffuzz -- --iters 2000
 run_step cargo run --release -p bench --bin fuzz_all -- --iters 500

@@ -1,5 +1,13 @@
 #!/usr/bin/env bash
-# Shared helper functions for bench/competitors_ext/run_all.sh, run_h2_h3.sh, and offline tests.
+# Shared helper functions for bench/competitors_ext/run_*.sh and offline tests.
+
+_COMMON_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/_bench_gate_common.sh
+source "${_COMMON_DIR}/../../scripts/_bench_gate_common.sh"
+
+native_rustflags() {
+    printf '%s' "$(gate_native_rustflags "${1:-}")"
+}
 
 normalize_sha256() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 

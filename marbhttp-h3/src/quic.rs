@@ -663,7 +663,7 @@ impl QuicLifecycle {
         self.one_rtt_open
     }
     #[inline]
-    const fn ensure_open(&self) -> Result<(), H3Error> {
+    pub(crate) const fn ensure_open(&self) -> Result<(), H3Error> {
         if self.closed {
             Err(H3Error::ConnectionClosed)
         } else {
@@ -956,6 +956,11 @@ impl QuicGsoBatcher {
     pub const fn max_segments(&self) -> usize {
         self.max_segments
     }
+    #[doc = "Updates the maximum number of segments permitted per batch (clamped to at least 1)."]
+    #[inline]
+    pub fn set_max_segments(&mut self, max_segments: usize) {
+        self.max_segments = max_segments.max(1);
+    }
     #[doc = "Clears the queued batch while retaining allocated buffer capacity."]
     #[inline]
     pub fn clear(&mut self) {
@@ -1000,7 +1005,7 @@ impl QuicGsoBatcher {
         self.has_short_tail = packet.len() < self.segment_size;
         Ok(QuicGsoPushOutcome::Queued)
     }
-    #[doc = "Flushes the queued GSO batch through `send_batch`, recording sent bytes on optional `lifecycle` and clearing the batch on success."]
+    #[doc = "Flushes the queued GSO batch through `send_batch`, enforcing RFC 9000 §8.1 anti-amplification limits on optional `lifecycle` before invoking `send_batch` and clearing the batch on success."]
     pub fn drain_with<R, F>(&mut self, lifecycle: Option<&mut QuicLifecycle>, send_batch: F) -> Result<Option<R>, H3Error>
     where
         F: FnOnce(QuicGsoSegment<'_>) -> Result<R, H3Error>,

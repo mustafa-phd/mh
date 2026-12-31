@@ -1,5 +1,9 @@
 #[cfg(feature = "std")]
 use crate::counting_writer;
+#[cfg(feature = "std")]
+use crate::fail_reader::FailReader;
+#[cfg(feature = "std")]
+use crate::fail_writer::FailOnceWriter;
 use crate::hash_util;
 use crate::mp_common;
 use crate::test_sink;
@@ -842,27 +846,8 @@ fn multipart_reader_collect_all_total_body_epilogue_io_and_field_apis() {
         assert_eq!(f.bytes_bounded(8).unwrap(), b"{\"ok\":1}");
     }
     assert!(r_stream2.next_field().unwrap().is_none() && r_stream2.remaining_buffered() == b"PIPELINED");
-    let io_err = MultipartReader::<_, _, 64>::from_boundary(BrokenIo, b"b", cfg).unwrap().next_field().unwrap_err();
+    let io_err = MultipartReader::<_, _, 64>::from_boundary(FailReader::new(ErrorKind::BrokenPipe, "pipe broken"), b"b", cfg).unwrap().next_field().unwrap_err();
     assert!(matches!(&io_err, MultipartReadError::Io(e) if e.kind() == ErrorKind::BrokenPipe) && io_err.source().is_some() && io_err.to_string().contains("pipe broken"));
-}
-
-#[cfg(feature = "std")]
-#[derive(Debug)]
-struct BrokenIo;
-#[cfg(feature = "std")]
-impl Read for BrokenIo {
-    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-        Err(io::Error::new(ErrorKind::BrokenPipe, "pipe broken"))
-    }
-}
-#[cfg(feature = "std")]
-impl Write for BrokenIo {
-    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-        Err(io::Error::new(ErrorKind::BrokenPipe, "broken"))
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 #[test]
@@ -1029,7 +1014,7 @@ fn multipart_field_next_chunk_writer_from_encoder_and_write_error_source() {
 
     let mp_err = MultipartWriteError::Multipart(MultipartError::InvalidField);
     assert!(mp_err.source().and_then(|e| e.downcast_ref::<MultipartError>()) == Some(&MultipartError::InvalidField) && !format!("{mp_err}").is_empty());
-    let io_err = MultipartWriter::from_encoder(BrokenIo, MultipartEncoder::new(b"err-bnd").unwrap()).write_form_field(b"a", b"b").unwrap_err();
+    let io_err = MultipartWriter::from_encoder(FailOnceWriter::new(ErrorKind::BrokenPipe, "broken"), MultipartEncoder::new(b"err-bnd").unwrap()).write_form_field(b"a", b"b").unwrap_err();
     assert!(matches!(io_err, MultipartWriteError::Io(ref e) if e.kind() == ErrorKind::BrokenPipe));
     assert!(io_err.source().and_then(|e| e.downcast_ref::<io::Error>()).is_some_and(|e| e.kind() == ErrorKind::BrokenPipe) && !format!("{io_err}").is_empty());
 }

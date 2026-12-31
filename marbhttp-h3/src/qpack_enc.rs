@@ -69,8 +69,8 @@ const STAGE_FLUSH_LIM: usize = 448;
 const PREFIX_RESERVE: usize = 24;
 const VAL_WIRE_SETS: usize = 64;
 const VAL_WIRE_WAYS: usize = 4;
-const VAL_WIRE_MAX: usize = 40;
-const VAL_WIRE_ENC_MAX: usize = 42;
+const VAL_WIRE_MAX: usize = 30;
+const VAL_WIRE_ENC_MAX: usize = 31;
 const PLAN_STATIC_BIT: u64 = 1u64 << 60;
 const PLAN_VAL_MASK: u64 = (1u64 << 59) - 1;
 type DynTplOutcome<R> = Option<Result<Result<(usize, R), H3Error>, ()>>;
@@ -867,6 +867,7 @@ impl<T: TemplateSlot> TemplateSet<T> {
         self.find_and_promote_rest(last_i, matches)
     }
 }
+#[repr(C, align(64))]
 #[derive(Clone, Copy, Debug)]
 struct ValWireSlot {
     val_len: u8,
@@ -875,6 +876,7 @@ struct ValWireSlot {
     val: [u8; VAL_WIRE_MAX],
     wire: [u8; VAL_WIRE_ENC_MAX],
 }
+const _: () = assert!(core::mem::size_of::<ValWireSlot>() == 64);
 impl ValWireSlot {
     const EMPTY: Self = Self { val_len: 0, wire_len: 0, flags: 0, val: [0; VAL_WIRE_MAX], wire: [0; VAL_WIRE_ENC_MAX] };
 }
@@ -896,7 +898,7 @@ impl ValWireCache {
     }
     #[inline(always)]
     fn set_idx_hashed(val_hash: u64, use_huff: bool) -> usize {
-        ((val_hash ^ (u64::from(use_huff) << 63)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - VAL_WIRE_SETS.trailing_zeros())) as usize
+        ((val_hash ^ u64::from(use_huff)) & (VAL_WIRE_SETS as u64 - 1)) as usize
     }
     #[inline(always)]
     fn val_tag(vl: usize, val_hash: u64, use_huff: bool) -> u16 {
@@ -919,7 +921,7 @@ impl ValWireCache {
                 0
             });
             let s = &mut set[victim];
-            (s.val_len, s.wire_len, s.flags) = (vl as u8, wl as u8, u8::from(use_huff));
+            (s.val_len, s.wire_len, s.flags) = (vl as u8, wl as u8, u8::from(use_huff) | (((val_hash >> 32) as u8) & 0xfc));
             s.val[..vl].copy_from_slice(value);
             s.wire[..wl].copy_from_slice(&buf[start..*pos]);
             crate::swar_set_u16x4(&mut ws.tags, victim, Self::val_tag(vl, val_hash, use_huff));
@@ -1209,7 +1211,7 @@ fn kv_diff_one(kv: &SecKv, meta: (u16, u8, u8), (name, value): (&[u8], &[u8])) -
     let (sn, sv) = pair.split_at(nlu);
     eq_diff_eqlen::<false>(sn, name) | eq_diff_eqlen::<true>(sv, value)
 }
-#[inline(never)]
+#[inline(always)]
 fn kv_matches_at(kv: &SecKv, start_idx: usize, headers: &[(&[u8], &[u8])]) -> bool {
     let Some(metas) = kv.meta.get(start_idx..start_idx + headers.len()) else {
         return false;
@@ -2298,7 +2300,7 @@ impl QpackEncoder {
         }
         res
     }
-    #[inline(never)]
+    #[inline]
     fn try_encode_dyn_tpl_core<S: ByteSink + ?Sized, R>(
         &mut self, (framed, stream_id, sens_mask, require_meta): (bool, Option<u64>, u32, bool), headers: &[(&[u8], &[u8])], field_section_out: &mut S, has_enc_stream: bool,
         check_var: impl FnOnce(u8, &[u8], &[u8], u64, u16, OutboundMeta) -> Result<Option<R>, H3Error>,
@@ -2383,11 +2385,18 @@ impl QpackEncoder {
                     return None;
                 }
                 matched_slot = true;
-            } else if has_enc_stream && Self::should_fallback_for_insert_parts(&mut self.dynamic, d, Some(ds), (name, value), (cur_size, cap), min_ref, Some(pair_hash)) {
-                if let Some(ds_mut) = self.dyn_sec.as_deref_mut() {
-                    ds_mut.set_prefer_tpl(headers, false);
+            } else if has_enc_stream {
+                let esz = name.len().saturating_add(value.len()).saturating_add(QPACK_ENTRY_OVERHEAD);
+                if cap > 0
+                    && esz.saturating_mul(2) <= cap
+                    && (cur_size.saturating_add(esz).saturating_mul(4) < cap.saturating_mul(3) || d.check_admit(pair_hash))
+                    && Self::should_fallback_for_insert_parts(&mut self.dynamic, d, Some(ds), (name, value), (cur_size, cap), min_ref, Some(pair_hash))
+                {
+                    if let Some(ds_mut) = self.dyn_sec.as_deref_mut() {
+                        ds_mut.set_prefer_tpl(headers, false);
+                    }
+                    return Some(Err(()));
                 }
-                return Some(Err(()));
             }
         }
         if !matched_slot {
@@ -3239,7 +3248,8 @@ impl QpackEncoder {
         }
         Some((res, did_cache))
     }
-    #[inline]
+    #[cold]
+    #[inline(never)]
     fn should_fallback_for_insert_parts(
         dynamic: &mut QpackDynamicTable, d: &mut EncoderDynState, ds: Option<&DynSecCache>, (name, value): (&[u8], &[u8]), (cur_size, cap): (usize, usize), min_ref: u64, pair_hash: Option<u64>,
     ) -> bool {

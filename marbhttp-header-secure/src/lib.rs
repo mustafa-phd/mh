@@ -43,6 +43,7 @@ pub mod base64;
 pub mod binary_http;
 pub mod browser_sec;
 pub mod cdn_cache;
+pub mod client_cert;
 mod codec;
 pub mod compression_dict;
 pub mod content_disposition;
@@ -76,6 +77,7 @@ mod sig_crypto;
 mod sink;
 pub mod trace_context;
 mod trailer_allowlist;
+pub mod transcode;
 mod typed;
 mod types;
 pub mod uri;
@@ -147,6 +149,19 @@ macro_rules! impl_from_sink_overflow {
     };
 }
 pub(crate) use impl_from_sink_overflow;
+macro_rules! const_setters {
+    ($( $(#[$m:meta])* $fn_name:ident ($arg:ident : $ty:ty) => $field:ident = $val:expr ),+ $(,)?) => {
+        $(
+            $(#[$m])*
+            #[inline]
+            pub const fn $fn_name(mut self, $arg: $ty) -> Self {
+                self.$field = $val;
+                self
+            }
+        )+
+    };
+}
+pub(crate) use const_setters;
 
 #[doc(hidden)]
 #[macro_export]
@@ -564,7 +579,7 @@ pub mod _swar {
             super::tchar_name_valid_no_us(name).ok()
         }
     }
-    static P10: [u64; 20] = [
+    static P10: super::Aligned64<[u64; 20]> = super::Aligned64([
         0,
         10,
         100,
@@ -585,7 +600,7 @@ pub mod _swar {
         100_000_000_000_000_000,
         1_000_000_000_000_000_000,
         10_000_000_000_000_000_000,
-    ];
+    ]);
     #[inline(always)]
     const fn pow10_const(t: usize) -> u64 {
         if t == 0 {
@@ -1281,7 +1296,7 @@ pub(crate) static LEN_MASK: Aligned64<[[u8; 16]; 17]> = Aligned64({
     }
     t
 });
-pub(crate) static SEC_FIRST_BYTE_STATIC: [u8; 18] = [0, 0, 0, 0, b'h', 0, b'e', b'u', 0, 0, b'c', 0, 0, 0, b'c', 0, 0, b't'];
+pub(crate) static SEC_FIRST_BYTE_STATIC: Aligned64<[u8; 18]> = Aligned64([0, 0, 0, 0, b'h', 0, b'e', b'u', 0, 0, b'c', 0, 0, 0, b'c', 0, 0, b't']);
 #[inline(always)]
 pub(crate) fn maybe_security_header_first_rt(len: usize, first_byte: u8) -> bool {
     if len > 17 {

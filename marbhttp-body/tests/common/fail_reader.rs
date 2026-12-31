@@ -1,5 +1,6 @@
 use std::io::{self, ErrorKind, Read};
 
+#[derive(Debug)]
 pub struct FailReader {
     kind: ErrorKind,
     msg: &'static str,
