@@ -44,6 +44,22 @@ EOF
 # shellcheck source=bench/competitors_ext/common.sh
 source "${SCRIPT_DIR}/common.sh"
 
+native_rustflags() {
+    local base="${1:-}"
+    case " ${base} " in
+        *"target-cpu="*|*"target-feature="*)
+            printf '%s' "${base}"
+            ;;
+        *)
+            if [[ -n "${base}" ]]; then
+                printf '%s -C target-cpu=native' "${base}"
+            else
+                printf '%s' "-C target-cpu=native"
+            fi
+            ;;
+    esac
+}
+
 competitor_protocol() {
     case "$1" in
         nghttp2|ls-hpack|h2o|hyperium-h2|ntex-h2|xitca-web) echo "h2" ;;
@@ -142,8 +158,10 @@ PY
 run_marb_proto_baseline() {
     local proto="$1" bin_name="$2" parser="$3" out_tsv="$4"
     local pdir="${PAYLOAD_DIR}/${proto}" out_json="${RESULT_DIR}/${bin_name}.json" native_target="${BUILD_DIR}/marb-native-target"
+    local native_rf
+    native_rf="$(native_rustflags "${RUSTFLAGS:-}")"
     echo "[step] Building and running ${bin_name} (-C target-cpu=native) and exporting ${proto^^} payloads..." >&2
-    CARGO_TARGET_DIR="${native_target}" RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C target-cpu=native" \
+    CARGO_TARGET_DIR="${native_target}" RUSTFLAGS="${native_rf}" \
         cargo build "${CARGO_FLAGS[@]}" --bin "${bin_name}" >&2
     "${native_target}/release/${bin_name}" --export-payloads "${pdir}" --json > "${out_json}"
     convert_marb_proto_json "${proto}" "${parser}" "${out_json}" "${pdir}/manifest.tsv" "${out_tsv}"
@@ -711,8 +729,9 @@ PY
     esac
 
     echo "[build] ${comp} (standalone Rust crate -C target-cpu=native)..." >&2
-    local build_log="${BUILD_DIR}/${comp}-build.log" build_rc=0
-    CARGO_TARGET_DIR="${target_dir}" RUSTFLAGS="-C target-cpu=native -A warnings" \
+    local build_log="${BUILD_DIR}/${comp}-build.log" build_rc=0 native_rf
+    native_rf="$(native_rustflags "${RUSTFLAGS:-}")"
+    CARGO_TARGET_DIR="${target_dir}" RUSTFLAGS="${native_rf} -A warnings" \
         cargo build --release "${cargo_extra[@]}" --manifest-path "${proj}/Cargo.toml" >"${build_log}" 2>&1 || build_rc=$?
     cat "${build_log}" >&2
     if [[ ${build_rc} -ne 0 ]]; then

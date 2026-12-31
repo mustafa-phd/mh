@@ -310,15 +310,8 @@ impl<'a> LinkValue<'a> {
     #[doc = "Transactionally validates and encodes this [`LinkValue`] into `out`."]
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, LinkError> {
-        ensure!(is_valid_target(self.target), LinkError::InvalidTarget);
-        if self.params.is_empty() && !out.claim_is_zero_fill() {
-            let total = self.target.len().checked_add(2).ok_or(LinkError::Overflow)?;
-            if let Some(dst) = out.try_claim_slice(total) {
-                dst[0] = b'<';
-                dst[1..1 + self.target.len()].copy_from_slice(self.target);
-                dst[1 + self.target.len()] = b'>';
-                return Ok(total);
-            }
+        if let Some(n) = try_encode_bare_target(self.target, self.params.is_empty(), out)? {
+            return Ok(n);
         }
         self.encode_dyn(&mut crate::sink::DynSinkRef(out))
     }
@@ -416,18 +409,25 @@ fn encode_link_value_dyn(target: &[u8], params: &[(&[u8], &[u8])], out: &mut dyn
         Ok(())
     })
 }
-#[doc = "Transactionally validates and encodes a single RFC 8288 `link-value` (`<target>; k=v...`) into `out`."]
 #[inline]
-pub fn encode_link_value<S: ByteSink + ?Sized>(target: &[u8], params: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, LinkError> {
+fn try_encode_bare_target<S: ByteSink + ?Sized>(target: &[u8], no_params: bool, out: &mut S) -> Result<Option<usize>, LinkError> {
     ensure!(is_valid_target(target), LinkError::InvalidTarget);
-    if params.is_empty() && !out.claim_is_zero_fill() {
+    if no_params && !out.claim_is_zero_fill() {
         let total = target.len().checked_add(2).ok_or(LinkError::Overflow)?;
         if let Some(dst) = out.try_claim_slice(total) {
             dst[0] = b'<';
             dst[1..1 + target.len()].copy_from_slice(target);
             dst[1 + target.len()] = b'>';
-            return Ok(total);
+            return Ok(Some(total));
         }
+    }
+    Ok(None)
+}
+#[doc = "Transactionally validates and encodes a single RFC 8288 `link-value` (`<target>; k=v...`) into `out`."]
+#[inline]
+pub fn encode_link_value<S: ByteSink + ?Sized>(target: &[u8], params: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, LinkError> {
+    if let Some(n) = try_encode_bare_target(target, params.is_empty(), out)? {
+        return Ok(n);
     }
     encode_link_value_dyn(target, params, &mut crate::sink::DynSinkRef(out))
 }

@@ -1,4 +1,27 @@
 #!/bin/sh
 set -eu
 
-exec bash scripts/verify_guardrails.sh --pre-commit "$@"
+TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+
+check_standards_docs() {
+    for doc in \
+        ref/standards/README.md \
+        ref/standards/certifications-and-security.md \
+        ref/standards/perf-and-simd-tech.md \
+        ref/standards/test-suites-and-corpora.md
+    do
+        if [ ! -s "$doc" ]; then
+            printf '[pre-commit] FAILED: required standards compliance doc missing or empty: %s\n' "$doc" >&2
+            exit 1
+        fi
+    done
+}
+
+check_standards_docs
+bash scripts/verify_guardrails.sh --pre-commit --strict-provenance "$@"
+
+if [ -f fuzz/Cargo.toml ]; then
+    cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 >/dev/null
+    rustfmt --config-path rustfmt.toml --edition 2024 --check fuzz/fuzz_targets/*.rs
+    cargo clippy --no-deps --locked --manifest-path fuzz/Cargo.toml --target-dir "${TARGET_DIR}/fuzz" --all-targets -- -D warnings
+fi

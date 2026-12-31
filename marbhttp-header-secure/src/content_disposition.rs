@@ -17,8 +17,8 @@
 //! ```
 
 use crate::{
-    _swar, bail_if, doc_enum, ensure, eq_ascii_4, eq_ascii_8, impl_error_display, is_ctl_byte, is_tchar_byte, read_le_u16, read_le_u64, scan_quoted_checked, scan_tchar_end, sink::write_atomic, skip_ows, swar_bad_alnum8,
-    swar_bad_vchar8, unescape_quoted_to_sink, write_quoted_escaped, write_raw_quoted, ByteSink, HEX_LUT_STATIC,
+    _swar, bail_if, doc_enum, ensure, eq_ascii_4, eq_ascii_8, impl_error_display, is_ctl_byte, is_tchar_byte, read_le_u16, read_le_u64, scan_clean_vchar_sp_3, scan_quoted_checked, scan_tchar_end, sink::write_atomic,
+    skip_ows, swar_bad_alnum8, unescape_quoted_to_sink, write_quoted_escaped, write_raw_quoted, ByteSink, HEX_LUT_STATIC,
 };
 #[cfg(feature = "alloc")]
 use alloc::{string::String, vec::Vec};
@@ -166,34 +166,8 @@ pub fn _parse_ext_value(raw: &[u8]) -> Result<ExtValue<'_>, DispositionError> {
     parse_ext_value_impl::<false, false>(raw, &mut 0).map(|(_, ev)| ev)
 }
 #[inline(always)]
-fn scan_clean_ext_ascii(val: &[u8], mut i: usize) -> usize {
-    while i + 16 <= val.len() {
-        let c = crate::chunk16(val, i);
-        let mut m = 0u16;
-        for (k, &b) in c.iter().enumerate() {
-            m |= u16::from(b.wrapping_sub(0x20) > 0x5e || b == b'%') << k;
-        }
-        if m != 0 {
-            return i + m.trailing_zeros() as usize;
-        }
-        i += 16;
-    }
-    if i + 8 <= val.len() {
-        let w = read_le_u64(val, i);
-        let m = swar_bad_vchar8(w) | _swar::word_has_mask(w, b'%');
-        if m != 0 {
-            return i + (m.trailing_zeros() >> 3) as usize;
-        }
-        i += 8;
-    }
-    while i < val.len() {
-        let b = val[i];
-        if b.wrapping_sub(0x20) > 0x5e || b == b'%' {
-            break;
-        }
-        i += 1;
-    }
-    i
+fn scan_clean_ext_ascii(val: &[u8], i: usize) -> usize {
+    scan_clean_vchar_sp_3::<b'%', b'%', b'%'>(val, i)
 }
 impl<'a> ExtValue<'a> {
     #[inline(never)]
