@@ -154,14 +154,26 @@ def footprint_mb(pid):
 def memory(proc):
     rss = 0.0
     fp = 0.0
+    pss = 0.0
+    pss_seen = False
     procs = tree(proc)
     for p in procs:
         try:
             rss += p.memory_info().rss / 2**20
-            fp += footprint_mb(p.pid) or 0.0
+            m_fp = footprint_mb(p.pid)
+            if m_fp is not None:
+                fp += m_fp
+                if LINUX:
+                    pss += m_fp
+                    pss_seen = True
         except psutil.NoSuchProcess:
             pass
-    return {"rss_mb": round(rss, 2), "footprint_mb": round(fp, 2), "processes": len(procs)}
+    return {
+        "rss_mb": round(rss, 2),
+        "pss_mb": round(pss, 2) if pss_seen else None,
+        "footprint_mb": round(fp, 2),
+        "processes": len(procs),
+    }
 
 
 def start(variant):
@@ -215,6 +227,7 @@ def oha(method, path, extra, duration, concurrency=None, rate=None):
         "status_codes": codes,
         "rps": round(s["requestsPerSec"], 1),
         "p50_ms": round(pct.get("p50", 0) * 1000, 3),
+        "p95_ms": round(pct.get("p95", 0) * 1000, 3),
         "p99_ms": round(pct.get("p99", 0) * 1000, 3),
         "p999_ms": round(pct.get("p99.9", 0) * 1000, 3),
         "max_ms": round(s.get("slowest", 0) * 1000, 3),
@@ -245,21 +258,22 @@ def measure(variant, duration, rate, concurrency):
             oha(method, path, extra, 1, concurrency=8)
         time.sleep(1)
         result = {"variant": variant, "idle": memory(proc), "workloads": {}}
-        peak = {"rss_mb": 0, "footprint_mb": 0}
+        peak = {"rss_mb": 0.0, "pss_mb": 0.0, "footprint_mb": 0.0}
         for name, method, path, extra in WORKLOADS:
             c0 = cpu_seconds(proc)
             closed = oha(method, path, extra, duration, concurrency=concurrency)
             closed["cpu_s_per_1k"] = round((cpu_seconds(proc) - c0) / max(closed["requests"], 1) * 1000, 4)
             m = memory(proc)
-            peak = {k: max(peak[k], m[k]) for k in peak}
+            peak = {k: max(peak[k], m[k] or 0.0) for k in peak}
             c0 = cpu_seconds(proc)
             opened = oha(method, path, extra, duration, rate=rate)
             opened["cpu_s_per_1k"] = round((cpu_seconds(proc) - c0) / max(opened["requests"], 1) * 1000, 4)
             m = memory(proc)
-            peak = {k: max(peak[k], m[k]) for k in peak}
+            peak = {k: max(peak[k], m[k] or 0.0) for k in peak}
             result["workloads"][name] = {"closed": closed, "open": opened}
             log(f"{variant:12s} {name:10s} max {closed['rps']:>9} rps | at {rate} rps p50 "
-                f"{opened['p50_ms']} ms p99 {opened['p99_ms']} ms cpu/1k {opened['cpu_s_per_1k']} s")
+                f"{opened['p50_ms']} ms p95 {opened['p95_ms']} ms p99 {opened['p99_ms']} ms "
+                f"cpu/1k {opened['cpu_s_per_1k']} s pss {peak['pss_mb']} MB")
         result["peak"] = peak
         return result
     finally:

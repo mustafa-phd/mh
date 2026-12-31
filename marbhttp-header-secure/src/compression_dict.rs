@@ -100,18 +100,11 @@ impl<'a> UseAsDictionary<'a> {
         Self { match_pattern, match_dest: None, id: None, dict_type: None }
     }
 
-    /// Sets the optional `id` member.
-    #[inline(always)]
-    pub const fn with_id(mut self, id: &'a [u8]) -> Self {
-        self.id = Some(id);
-        self
-    }
-
-    /// Sets the optional `type` token member (e.g. `b"raw"`).
-    #[inline(always)]
-    pub const fn with_type(mut self, dict_type: &'a [u8]) -> Self {
-        self.dict_type = Some(dict_type);
-        self
+    crate::const_setters! {
+        /// Sets the optional `id` member.
+        with_id(id: &'a [u8]) => id = Some(id),
+        /// Sets the optional `type` token member (e.g. `b"raw"`).
+        with_type(dict_type: &'a [u8]) => dict_type = Some(dict_type),
     }
 
     /// Returns a zero-copy iterator over the `match-dest` destination strings (empty if unset).
@@ -129,10 +122,7 @@ impl<'a> UseAsDictionary<'a> {
     pub fn parse(input: &'a [u8]) -> Result<Self, CompressionDictError> {
         let s = trim_ows(input);
         ensure!(!s.is_empty(), CompressionDictError::Empty);
-        let mut match_pattern: Option<&'a [u8]> = None;
-        let mut match_dest: Option<InnerList<'a>> = None;
-        let mut id: Option<&'a [u8]> = None;
-        let mut dict_type: Option<&'a [u8]> = None;
+        let (mut match_pattern, mut match_dest, mut id, mut dict_type) = (None, None, None, None);
 
         for entry in sfv::parse_dict(s) {
             let (key, member) = entry?;
@@ -140,42 +130,35 @@ impl<'a> UseAsDictionary<'a> {
                 continue;
             };
             match (key.len(), first) {
-                (2, b'i') if key == b"id" => match member {
-                    ListMember::Item(item) => match item.bare {
-                        BareItem::String(v) => {
-                            ensure!(v.len() <= MAX_DICTIONARY_ID_LEN, CompressionDictError::IdTooLong);
-                            id = Some(v);
-                        }
-                        _ => return Err(CompressionDictError::InvalidValue),
-                    },
-                    ListMember::InnerList(_) => return Err(CompressionDictError::InvalidValue),
-                },
-                (4, b't') if key == b"type" => match member {
-                    ListMember::Item(item) => match item.bare {
-                        BareItem::Token(t) => dict_type = Some(t),
-                        _ => return Err(CompressionDictError::InvalidValue),
-                    },
-                    ListMember::InnerList(_) => return Err(CompressionDictError::InvalidValue),
-                },
-                (5, b'm') if key == b"match" => match member {
-                    ListMember::Item(item) => match item.bare {
-                        BareItem::String(v) => {
-                            ensure!(!v.is_empty(), CompressionDictError::InvalidValue);
-                            match_pattern = Some(v);
-                        }
-                        _ => return Err(CompressionDictError::InvalidValue),
-                    },
-                    ListMember::InnerList(_) => return Err(CompressionDictError::InvalidValue),
-                },
-                (10, b'm') if key == b"match-dest" => match member {
-                    ListMember::InnerList(list) => {
-                        for item in list.iter() {
-                            ensure!(matches!(item.bare, BareItem::String(_)), CompressionDictError::InvalidValue);
-                        }
-                        match_dest = Some(list);
+                (2, b'i') if key == b"id" => {
+                    let ListMember::Item(sfv::Item { bare: BareItem::String(v), .. }) = member else {
+                        return Err(CompressionDictError::InvalidValue);
+                    };
+                    ensure!(v.len() <= MAX_DICTIONARY_ID_LEN, CompressionDictError::IdTooLong);
+                    id = Some(v);
+                }
+                (4, b't') if key == b"type" => {
+                    let ListMember::Item(sfv::Item { bare: BareItem::Token(t), .. }) = member else {
+                        return Err(CompressionDictError::InvalidValue);
+                    };
+                    dict_type = Some(t);
+                }
+                (5, b'm') if key == b"match" => {
+                    let ListMember::Item(sfv::Item { bare: BareItem::String(v), .. }) = member else {
+                        return Err(CompressionDictError::InvalidValue);
+                    };
+                    ensure!(!v.is_empty(), CompressionDictError::InvalidValue);
+                    match_pattern = Some(v);
+                }
+                (10, b'm') if key == b"match-dest" => {
+                    let ListMember::InnerList(list) = member else {
+                        return Err(CompressionDictError::InvalidValue);
+                    };
+                    for item in list.iter() {
+                        ensure!(matches!(item.bare, BareItem::String(_)), CompressionDictError::InvalidValue);
                     }
-                    ListMember::Item(_) => return Err(CompressionDictError::InvalidValue),
-                },
+                    match_dest = Some(list);
+                }
                 _ => {}
             }
         }

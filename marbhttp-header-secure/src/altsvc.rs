@@ -173,18 +173,11 @@ impl<'a> AltSvcEntry<'a> {
         Self { protocol_id, authority: b"", host, port, max_age: None, persist: false }
     }
 
-    /// Sets the `ma` freshness lifetime parameter in seconds.
-    #[inline(always)]
-    pub const fn with_max_age(mut self, seconds: u64) -> Self {
-        self.max_age = Some(seconds);
-        self
-    }
-
-    /// Sets whether `persist=1` should be emitted.
-    #[inline(always)]
-    pub const fn with_persist(mut self, persist: bool) -> Self {
-        self.persist = persist;
-        self
+    crate::const_setters! {
+        /// Sets the `ma` freshness lifetime parameter in seconds.
+        with_max_age(seconds: u64) => max_age = Some(seconds),
+        /// Sets whether `persist=1` should be emitted.
+        with_persist(persist: bool) => persist = persist,
     }
 
     #[inline]
@@ -221,15 +214,7 @@ impl<'a> AltSvcEntry<'a> {
 
     #[inline(never)]
     fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, AltSvcError> {
-        if out.is_unbounded() {
-            out.reserve(self.estimated_len());
-        }
-        write_atomic(out, |s| {
-            let mut st = crate::sink::StageSink::<256>::new(s);
-            self.write_into(&mut st)?;
-            st.finish()?;
-            Ok(())
-        })
+        crate::sink::stage_atomic::<256, AltSvcError>(out, self.estimated_len(), |st| self.write_into(st))
     }
 
     /// Transactionally encodes this single `Alt-Svc` entry into `out`.
@@ -337,19 +322,14 @@ crate::typed::impl_typed_headers! {
 #[inline(never)]
 fn encode_entries_dyn(entries: &[AltSvcEntry<'_>], out: &mut dyn ByteSink) -> Result<usize, AltSvcError> {
     ensure!(!entries.is_empty(), AltSvcError::Empty);
-    if out.is_unbounded() {
-        let est: usize = entries.iter().map(|e| e.estimated_len() + 2).sum();
-        out.reserve(est);
-    }
-    write_atomic(out, |s| {
-        let mut st = crate::sink::StageSink::<256>::new(s);
+    let est: usize = entries.iter().map(|e| e.estimated_len() + 2).sum();
+    crate::sink::stage_atomic::<256, AltSvcError>(out, est, |st| {
         for (idx, entry) in entries.iter().enumerate() {
             if idx > 0 {
                 st.try_extend_from_slice(b", ")?;
             }
-            entry.write_into(&mut st)?;
+            entry.write_into(st)?;
         }
-        st.finish()?;
         Ok(())
     })
 }
@@ -453,46 +433,19 @@ mod cache {
             Self { max_origins: 256, max_alternatives_per_origin: 8, default_max_age_secs: 86_400, max_max_age_secs: 2_592_000, initial_broken_backoff_secs: 60, max_broken_backoff_secs: 3_600 }
         }
 
-        /// Sets the maximum number of cached origins.
-        #[inline(always)]
-        pub const fn with_max_origins(mut self, max: usize) -> Self {
-            self.max_origins = max;
-            self
-        }
-
-        /// Sets the maximum number of cached alternatives per origin.
-        #[inline(always)]
-        pub const fn with_max_alternatives_per_origin(mut self, max: usize) -> Self {
-            self.max_alternatives_per_origin = max;
-            self
-        }
-
-        /// Sets the default `ma` lifetime in seconds when omitted by the server.
-        #[inline(always)]
-        pub const fn with_default_max_age_secs(mut self, secs: u64) -> Self {
-            self.default_max_age_secs = secs;
-            self
-        }
-
-        /// Sets the maximum permitted `ma` lifetime cap in seconds.
-        #[inline(always)]
-        pub const fn with_max_max_age_secs(mut self, secs: u64) -> Self {
-            self.max_max_age_secs = secs;
-            self
-        }
-
-        /// Sets the initial broken-alternative exponential backoff duration in seconds.
-        #[inline(always)]
-        pub const fn with_initial_broken_backoff_secs(mut self, secs: u64) -> Self {
-            self.initial_broken_backoff_secs = secs;
-            self
-        }
-
-        /// Sets the maximum broken-alternative exponential backoff cap in seconds.
-        #[inline(always)]
-        pub const fn with_max_broken_backoff_secs(mut self, secs: u64) -> Self {
-            self.max_broken_backoff_secs = secs;
-            self
+        crate::const_setters! {
+            /// Sets the maximum number of cached origins.
+            with_max_origins(max: usize) => max_origins = max,
+            /// Sets the maximum number of cached alternatives per origin.
+            with_max_alternatives_per_origin(max: usize) => max_alternatives_per_origin = max,
+            /// Sets the default `ma` lifetime in seconds when omitted by the server.
+            with_default_max_age_secs(secs: u64) => default_max_age_secs = secs,
+            /// Sets the maximum permitted `ma` lifetime cap in seconds.
+            with_max_max_age_secs(secs: u64) => max_max_age_secs = secs,
+            /// Sets the initial broken-alternative exponential backoff duration in seconds.
+            with_initial_broken_backoff_secs(secs: u64) => initial_broken_backoff_secs = secs,
+            /// Sets the maximum broken-alternative exponential backoff cap in seconds.
+            with_max_broken_backoff_secs(secs: u64) => max_broken_backoff_secs = secs,
         }
     }
 
@@ -745,20 +698,29 @@ mod cache {
             None
         }
 
-        /// Marks a specific alternative `(protocol_id, host, port)` for `origin` as broken at `now_secs`,
-        /// applying exponential backoff cooldown. Returns the monotonic timestamp until which it is cooled down.
-        pub fn mark_broken(&mut self, origin: &OriginKey, protocol_id: &[u8], host: Option<&[u8]>, port: u16, now_secs: u64) -> u64 {
-            let (cfg, eff_host) = (self.config, host.unwrap_or(origin.host()));
-            let key_ref = BrokenKeyRef { origin, protocol_id, host: eff_host, port };
-            if let Some(st) = self.broken_alts.get_mut(&key_ref as &dyn BrokenKeyLike) {
+        fn bump_broken<K: Ord + core::borrow::Borrow<Q>, Q: Ord + ?Sized>(map: &mut BTreeMap<K, BrokenState>, key_ref: &Q, make_key: impl FnOnce() -> K, cfg: AltSvcCacheConfig, now_secs: u64) -> u64 {
+            if let Some(st) = map.get_mut(key_ref) {
                 st.failures = st.failures.saturating_add(1);
                 st.broken_until = now_secs.saturating_add(Self::backoff_secs(cfg, st.failures));
                 return st.broken_until;
             }
             let until = now_secs.saturating_add(Self::backoff_secs(cfg, 1));
-            let key = BrokenKey { origin: origin.clone(), protocol_id: Box::from(protocol_id), host: to_ascii_lower_box(eff_host), port };
-            self.broken_alts.insert(key, BrokenState { failures: 1, broken_until: until });
+            map.insert(make_key(), BrokenState { failures: 1, broken_until: until });
             until
+        }
+
+        /// Marks a specific alternative `(protocol_id, host, port)` for `origin` as broken at `now_secs`,
+        /// applying exponential backoff cooldown. Returns the monotonic timestamp until which it is cooled down.
+        pub fn mark_broken(&mut self, origin: &OriginKey, protocol_id: &[u8], host: Option<&[u8]>, port: u16, now_secs: u64) -> u64 {
+            let eff_host = host.unwrap_or(origin.host());
+            let key_ref = BrokenKeyRef { origin, protocol_id, host: eff_host, port };
+            Self::bump_broken(
+                &mut self.broken_alts,
+                &key_ref as &dyn BrokenKeyLike,
+                || BrokenKey { origin: origin.clone(), protocol_id: Box::from(protocol_id), host: to_ascii_lower_box(eff_host), port },
+                self.config,
+                now_secs,
+            )
         }
 
         /// Marks a specific alternative for `origin` as healthy, clearing any broken backoff state.
@@ -777,15 +739,7 @@ mod cache {
         /// Marks HTTP/3 as broken for `origin` at `now_secs` with exponential backoff cooldown,
         /// causing all `h3` / `h3-*` alternatives for `origin` to be skipped until cooldown expires.
         pub fn mark_h3_broken(&mut self, origin: &OriginKey, now_secs: u64) -> u64 {
-            let cfg = self.config;
-            if let Some(st) = self.broken_h3_origins.get_mut(origin) {
-                st.failures = st.failures.saturating_add(1);
-                st.broken_until = now_secs.saturating_add(Self::backoff_secs(cfg, st.failures));
-                return st.broken_until;
-            }
-            let until = now_secs.saturating_add(Self::backoff_secs(cfg, 1));
-            self.broken_h3_origins.insert(origin.clone(), BrokenState { failures: 1, broken_until: until });
-            until
+            Self::bump_broken(&mut self.broken_h3_origins, origin, || origin.clone(), self.config, now_secs)
         }
 
         /// Clears broken-H3 backoff state for `origin` (e.g. after a successful H3 handshake).

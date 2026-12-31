@@ -160,16 +160,8 @@ impl<'a> BaggageMember<'a> {
     #[cold]
     #[inline(never)]
     fn encode_into_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, BaggageError> {
-        if out.is_unbounded() {
-            let est = self.key.len().saturating_add(1).saturating_add(self.value.len()).saturating_add(self.raw_properties.len()).saturating_add(usize::from(!self.raw_properties.is_empty()));
-            out.reserve(est);
-        }
-        write_atomic(out, |s| {
-            let mut st = crate::sink::StageSink::<256>::new(s);
-            self.encode_into(&mut st)?;
-            st.finish()?;
-            Ok(())
-        })
+        let est = self.key.len().saturating_add(1).saturating_add(self.value.len()).saturating_add(self.raw_properties.len()).saturating_add(usize::from(!self.raw_properties.is_empty()));
+        crate::sink::stage_atomic::<256, _>(out, est, |st| self.encode_into(st))
     }
 
     #[inline(never)]
@@ -196,15 +188,10 @@ impl<'a> BaggageMember<'a> {
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, BaggageError> {
         ensure!(!self.key.is_empty() && is_tchar(self.key), BaggageError::InvalidKey);
         ensure!(is_valid_baggage_value(self.value), BaggageError::InvalidValue);
-        if self.raw_properties.is_empty() && !out.claim_is_zero_fill() {
+        if self.raw_properties.is_empty() {
             let total = self.key.len().checked_add(1).and_then(|n| n.checked_add(self.value.len())).ok_or(BaggageError::Overflow)?;
-            if let Some(dst) = out.try_claim_slice(total) {
-                let kl = self.key.len();
-                dst[..kl].copy_from_slice(self.key);
-                dst[kl] = b'=';
-                dst[kl + 1..].copy_from_slice(self.value);
-                return Ok(total);
-            }
+            crate::sink::write_slices::<128>(&mut crate::sink::DynSinkRef(out), &[self.key, b"=", self.value])?;
+            return Ok(total);
         }
         self.encode_into_dyn(&mut crate::sink::DynSinkRef(out))
     }
@@ -282,22 +269,17 @@ pub fn find_baggage<'a>(input: &'a [u8], key: &[u8]) -> Result<Option<BaggageMem
 #[cold]
 #[inline(never)]
 fn encode_baggage_dyn(members: &[BaggageMember<'_>], out: &mut dyn ByteSink) -> Result<usize, BaggageError> {
-    if out.is_unbounded() {
-        let mut est = members.len().saturating_sub(1).saturating_mul(2);
-        for m in members {
-            est = est.saturating_add(m.key.len() + 1 + m.value.len() + m.raw_properties.len() + usize::from(!m.raw_properties.is_empty()));
-        }
-        out.reserve(est);
+    let mut est = members.len().saturating_sub(1).saturating_mul(2);
+    for m in members {
+        est = est.saturating_add(m.key.len() + 1 + m.value.len() + m.raw_properties.len() + usize::from(!m.raw_properties.is_empty()));
     }
-    write_atomic(out, |s| {
-        let mut st = crate::sink::StageSink::<256>::new(s);
+    crate::sink::stage_atomic::<256, _>(out, est, |st| {
         for (i, m) in members.iter().enumerate() {
             if i > 0 {
                 st.try_extend_from_slice(b", ")?;
             }
-            m.encode_into(&mut st)?;
+            m.encode_into(st)?;
         }
-        st.finish()?;
         Ok(())
     })
 }
@@ -346,11 +328,7 @@ pub fn encode_baggage<S: ByteSink + ?Sized>(members: &[BaggageMember<'_>], out: 
 #[cold]
 #[inline(never)]
 fn encode_member_with_props_dyn(key: &[u8], value: &[u8], properties: &[BaggageProperty<'_>], total: usize, out: &mut dyn ByteSink) -> Result<usize, BaggageError> {
-    if out.is_unbounded() {
-        out.reserve(total);
-    }
-    write_atomic(out, |s| {
-        let mut st = crate::sink::StageSink::<256>::new(s);
+    crate::sink::stage_atomic::<256, _>(out, total, |st| {
         st.try_extend_from_slice(key)?;
         st.try_push(b'=')?;
         st.try_extend_from_slice(value)?;
@@ -362,7 +340,6 @@ fn encode_member_with_props_dyn(key: &[u8], value: &[u8], properties: &[BaggageP
                 st.try_extend_from_slice(v)?;
             }
         }
-        st.finish()?;
         Ok(())
     })
 }

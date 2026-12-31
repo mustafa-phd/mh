@@ -150,12 +150,7 @@ impl fmt::Debug for BasicCredentials<'_> {
 }
 #[inline(always)]
 fn bad_token68_body(c: &[u8; 16]) -> [u8; 16] {
-    let mut r = [0u8; 16];
-    for i in 0..16 {
-        let b = c[i];
-        r[i] = (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'-').saturating_sub(12)).min(b ^ b'+').min(b ^ b'_').min(b ^ b'~');
-    }
-    r
+    crate::map_bytes(c, |b| (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'-').saturating_sub(12)).min(b ^ b'+').min(b ^ b'_').min(b ^ b'~'))
 }
 #[cold]
 #[inline(never)]
@@ -509,13 +504,7 @@ fn ct_track_basic(b: u8, pos: usize, ctl: &mut u8, colon_idx: &mut usize, found_
 #[inline(always)]
 fn has_basic_ctl(s: &[u8]) -> bool {
     if s.len() >= 16 {
-        return !scan_all_16(s, |c| {
-            let mut r = [0u8; 16];
-            for i in 0..16 {
-                r[i] = u8::from(c[i] < 0x20 || c[i] == 0x7F);
-            }
-            r
-        });
+        return !scan_all_16(s, |c| crate::map_bytes(c, |b| u8::from(b < 0x20 || b == 0x7F)));
     }
     s.iter().any(|&b| b < 0x20 || b == 0x7F)
 }
@@ -799,30 +788,10 @@ pub fn encode_basic<S: ByteSink + ?Sized>(user_id: &[u8], password: &[u8], out: 
     }
     encode_basic_sink(user_id, password, &mut crate::sink::DynSinkRef(out))
 }
-#[inline(never)]
-fn encode_bearer_dyn(token: &[u8], out: &mut dyn ByteSink) -> Result<usize, AuthError> {
-    if !is_valid_token68(token) {
-        return Err(ctl_or(token, AuthError::InvalidToken68));
-    }
-    let out_len = 7usize.checked_add(token.len()).ok_or(AuthError::BufferTooSmall)?;
-    if !out.claim_is_zero_fill()
-        && let Some(dst) = out.try_claim_slice(out_len)
-    {
-        dst[..7].copy_from_slice(b"Bearer ");
-        dst[7..].copy_from_slice(token);
-        return Ok(out_len);
-    }
-    out.reserve(out_len);
-    write_atomic(out, |s| {
-        s.try_extend_from_slice(b"Bearer ")?;
-        s.try_extend_from_slice(token)?;
-        Ok(())
-    })
-}
 #[doc = "Transactionally encodes a `Bearer` `Authorization` header value (`Bearer <token>`)."]
 #[inline(always)]
 pub fn encode_bearer<S: ByteSink + ?Sized>(token: &[u8], out: &mut S) -> Result<usize, AuthError> {
-    encode_bearer_dyn(token, &mut crate::sink::DynSinkRef(out))
+    encode_challenge_token68_dyn(AuthScheme::Bearer, token, &mut crate::sink::DynSinkRef(out))
 }
 #[inline]
 fn write_challenge(scheme: AuthScheme<'_>, out: &mut dyn ByteSink, body: impl FnOnce(&mut dyn ByteSink) -> Result<(), AuthError>) -> Result<usize, AuthError> {
@@ -865,23 +834,8 @@ fn encode_challenge_token68_dyn(scheme: AuthScheme<'_>, token68: &[u8], out: &mu
         return Err(ctl_or(token68, AuthError::InvalidToken68));
     }
     let sb = scheme.as_bytes();
-    let total = sb.len().checked_add(1).and_then(|n| n.checked_add(token68.len())).ok_or(AuthError::BufferTooSmall)?;
-    if !out.claim_is_zero_fill()
-        && let Some(dst) = out.try_claim_slice(total)
-    {
-        dst[..sb.len()].copy_from_slice(sb);
-        dst[sb.len()] = b' ';
-        dst[sb.len() + 1..].copy_from_slice(token68);
-        return Ok(total);
-    }
-    if out.is_unbounded() {
-        out.reserve(total);
-    }
-    write_atomic(out, |s| {
-        s.try_extend_from_slice(sb)?;
-        s.try_push(b' ')?;
-        Ok(s.try_extend_from_slice(token68)?)
-    })
+    let _ = sb.len().checked_add(1).and_then(|n| n.checked_add(token68.len())).ok_or(AuthError::BufferTooSmall)?;
+    write_atomic(out, |s| Ok(crate::sink::write_slices::<128>(s, &[sb, b" ", token68])?))
 }
 #[doc = "Transactionally encodes an RFC 9110 challenge carrying a `token68` payload."]
 #[inline(always)]

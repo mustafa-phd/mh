@@ -25,7 +25,7 @@ from pathlib import Path
 
 import psutil
 
-from bench import LOAD_CPUS, SERVER_CPUS, pinned
+from bench import LINUX, LOAD_CPUS, SERVER_CPUS, footprint_mb, pinned
 
 ROOT = Path(__file__).resolve().parent.parent
 REPO_ROOT = ROOT.parent.parent
@@ -74,7 +74,7 @@ def oha(path_body, duration, rate):
     ms = lambda k: round(pct.get(k, 0) * 1000, 3)
     return {"requests": sum(int(v) for v in codes.values()), "status_codes": codes,
             "rps": round(s["requestsPerSec"], 1), "p50_ms": ms("p50"), "p90_ms": ms("p90"),
-            "p99_ms": ms("p99"), "p999_ms": ms("p99.9"), "p9999_ms": ms("p99.99"),
+            "p95_ms": ms("p95"), "p99_ms": ms("p99"), "p999_ms": ms("p99.9"), "p9999_ms": ms("p99.99"),
             "max_ms": round(s.get("slowest", 0) * 1000, 3), "errors": r.get("errorDistribution", {})}
 
 
@@ -102,6 +102,8 @@ def run(variant, path_body, duration, rate):
         res = oha(path_body, duration, rate)
         res["cpu_s_per_1k"] = round((sum(proc.cpu_times()[:2]) - c0) / max(res["requests"], 1) * 1000, 4)
         res["rss_mb_after"] = round(proc.memory_info().rss / 2**20, 2)
+        fp_after = footprint_mb(proc.pid)
+        res["pss_mb_after"] = round(fp_after, 2) if (LINUX and fp_after is not None) else None
         if trace:
             trace.flush()
             with open(trace.name) as f:
@@ -156,7 +158,7 @@ def main():
             res["round"] = r
             res["load_at_start"] = load
             runs.append(res)
-            print(json.dumps({k: res.get(k) for k in ("variant", "rps", "p50_ms", "p99_ms", "p999_ms", "max_ms", "gc")}), flush=True)
+            print(json.dumps({k: res.get(k) for k in ("variant", "rps", "p50_ms", "p95_ms", "p99_ms", "p999_ms", "max_ms", "pss_mb_after", "gc")}), flush=True)
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps({"meta": meta, "runs": runs}, indent=2))

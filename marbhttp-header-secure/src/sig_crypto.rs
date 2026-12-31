@@ -97,147 +97,164 @@ pub static SHA256_K: [u32; 64] = [
     0xc671_78f2,
 ];
 
-#[derive(Clone)]
-struct Sha256 {
-    state: [u32; 8],
-    buf: [u8; 64],
-    buf_len: usize,
-    total_bytes: u64,
-}
-
-impl Sha256 {
-    const fn new() -> Self {
-        Self { state: [0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19], buf: [0u8; 64], buf_len: 0, total_bytes: 0 }
-    }
-
-    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
-        let mut w = [0u32; 64];
-        let mut i = 0usize;
-        while i < 16 {
-            let o = i * 4;
-            w[i] = u32::from_be_bytes([block[o], block[o + 1], block[o + 2], block[o + 3]]);
-            i += 1;
+macro_rules! def_sha2_hmac {
+    (
+        struct $name:ident, word = $word:ty, word_bytes = $wb:literal,
+        block = $blk:literal, pad_lim = $pad:literal, digest = $dig:literal,
+        rounds = $rnd:literal, len_ty = $lty:ty, k = $k:ident,
+        iv = [$($iv:expr),+ $(,)?],
+        s0_w = ($w0a:literal, $w0b:literal, $w0c:literal),
+        s1_w = ($w1a:literal, $w1b:literal, $w1c:literal),
+        s0_r = ($r0a:literal, $r0b:literal, $r0c:literal),
+        s1_r = ($r1a:literal, $r1b:literal, $r1c:literal),
+        hmac = $hmac_fn:ident, hmac_doc = $hmac_doc:literal,
+        verify = $ver_fn:ident, verify_doc = $ver_doc:literal
+    ) => {
+        #[derive(Clone)]
+        struct $name {
+            state: [$word; 8],
+            buf: [u8; $blk],
+            buf_len: usize,
+            total_bytes: $lty,
         }
-        while i < 64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
-            i += 1;
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-        i = 0;
-        while i < 64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K[i]).wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-            i += 1;
-        }
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
-        state[5] = state[5].wrapping_add(f);
-        state[6] = state[6].wrapping_add(g);
-        state[7] = state[7].wrapping_add(h);
-    }
 
-    fn update(&mut self, mut data: &[u8]) {
-        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
-        if self.buf_len > 0 {
-            let take = (64 - self.buf_len).min(data.len());
-            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
-            self.buf_len += take;
-            data = &data[take..];
-            if self.buf_len == 64 {
+        impl $name {
+            const fn new() -> Self {
+                Self { state: [$($iv),+], buf: [0u8; $blk], buf_len: 0, total_bytes: 0 }
+            }
+
+            fn compress(state: &mut [$word; 8], block: &[u8; $blk]) {
+                let mut w = [0 as $word; $rnd];
+                let mut i = 0usize;
+                while i < 16 {
+                    let mut bytes = [0u8; $wb];
+                    bytes.copy_from_slice(&block[i * $wb..(i + 1) * $wb]);
+                    w[i] = <$word>::from_be_bytes(bytes);
+                    i += 1;
+                }
+                while i < $rnd {
+                    let s0 = w[i - 15].rotate_right($w0a) ^ w[i - 15].rotate_right($w0b) ^ (w[i - 15] >> $w0c);
+                    let s1 = w[i - 2].rotate_right($w1a) ^ w[i - 2].rotate_right($w1b) ^ (w[i - 2] >> $w1c);
+                    w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+                    i += 1;
+                }
+                let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+                i = 0;
+                while i < $rnd {
+                    let s1 = e.rotate_right($r1a) ^ e.rotate_right($r1b) ^ e.rotate_right($r1c);
+                    let ch = (e & f) ^ ((!e) & g);
+                    let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add($k[i]).wrapping_add(w[i]);
+                    let s0 = a.rotate_right($r0a) ^ a.rotate_right($r0b) ^ a.rotate_right($r0c);
+                    let maj = (a & b) ^ (a & c) ^ (b & c);
+                    let t2 = s0.wrapping_add(maj);
+                    h = g;
+                    g = f;
+                    f = e;
+                    e = d.wrapping_add(t1);
+                    d = c;
+                    c = b;
+                    b = a;
+                    a = t1.wrapping_add(t2);
+                    i += 1;
+                }
+                for (dst, add) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+                    *dst = dst.wrapping_add(add);
+                }
+            }
+
+            fn update(&mut self, mut data: &[u8]) {
+                self.total_bytes = self.total_bytes.wrapping_add(data.len() as $lty);
+                if self.buf_len > 0 {
+                    let take = ($blk - self.buf_len).min(data.len());
+                    self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+                    self.buf_len += take;
+                    data = &data[take..];
+                    if self.buf_len == $blk {
+                        let block = self.buf;
+                        Self::compress(&mut self.state, &block);
+                        self.buf_len = 0;
+                    }
+                }
+                while let Some((chunk, rest)) = data.split_first_chunk::<$blk>() {
+                    Self::compress(&mut self.state, chunk);
+                    data = rest;
+                }
+                if !data.is_empty() {
+                    self.buf[..data.len()].copy_from_slice(data);
+                    self.buf_len = data.len();
+                }
+            }
+
+            fn finalize(mut self) -> [u8; $dig] {
+                let bit_len = self.total_bytes.wrapping_mul(8);
+                self.buf[self.buf_len] = 0x80;
+                self.buf_len += 1;
+                if self.buf_len > $pad {
+                    self.buf[self.buf_len..$blk].fill(0);
+                    let block = self.buf;
+                    Self::compress(&mut self.state, &block);
+                    self.buf_len = 0;
+                }
+                self.buf[self.buf_len..$pad].fill(0);
+                self.buf[$pad..$blk].copy_from_slice(&bit_len.to_be_bytes());
                 let block = self.buf;
                 Self::compress(&mut self.state, &block);
-                self.buf_len = 0;
+                let mut out = [0u8; $dig];
+                for i in 0..8 {
+                    out[i * $wb..(i + 1) * $wb].copy_from_slice(&self.state[i].to_be_bytes());
+                }
+                out
+            }
+
+            fn digest(data: &[u8]) -> [u8; $dig] {
+                let mut h = Self::new();
+                h.update(data);
+                h.finalize()
             }
         }
-        while let Some((chunk, rest)) = data.split_first_chunk::<64>() {
-            Self::compress(&mut self.state, chunk);
-            data = rest;
-        }
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
-        }
-    }
 
-    fn finalize(mut self) -> [u8; 32] {
-        let bit_len = self.total_bytes.wrapping_mul(8);
-        self.buf[self.buf_len] = 0x80;
-        self.buf_len += 1;
-        if self.buf_len > 56 {
-            self.buf[self.buf_len..64].fill(0);
-            let block = self.buf;
-            Self::compress(&mut self.state, &block);
-            self.buf_len = 0;
-        }
-        self.buf[self.buf_len..56].fill(0);
-        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
-        let block = self.buf;
-        Self::compress(&mut self.state, &block);
-        let mut out = [0u8; 32];
-        let mut i = 0usize;
-        while i < 8 {
-            out[i * 4..i * 4 + 4].copy_from_slice(&self.state[i].to_be_bytes());
-            i += 1;
-        }
-        out
-    }
+        #[doc = $hmac_doc]
+        pub fn $hmac_fn(key: &[u8], msg: &[u8]) -> [u8; $dig] {
+            let mut k_block = crate::auth::ZeroizeBuf([0u8; $blk]);
+            if key.len() > $blk {
+                k_block.0[..$dig].copy_from_slice(&$name::digest(key));
+            } else {
+                k_block.0[..key.len()].copy_from_slice(key);
+            }
+            let mut ipad = crate::auth::ZeroizeBuf([0x36u8; $blk]);
+            let mut opad = crate::auth::ZeroizeBuf([0x5cu8; $blk]);
+            for i in 0..$blk {
+                ipad.0[i] ^= k_block.0[i];
+                opad.0[i] ^= k_block.0[i];
+            }
+            let mut inner = $name::new();
+            inner.update(&ipad.0);
+            inner.update(msg);
+            let inner_hash = inner.finalize();
 
-    fn digest(data: &[u8]) -> [u8; 32] {
-        let mut h = Self::new();
-        h.update(data);
-        h.finalize()
-    }
+            let mut outer = $name::new();
+            outer.update(&opad.0);
+            outer.update(&inner_hash);
+            outer.finalize()
+        }
+
+        #[doc = $ver_doc]
+        #[inline]
+        pub fn $ver_fn(key: &[u8], msg: &[u8], mac: &[u8]) -> bool {
+            let expected = $hmac_fn(key, msg);
+            ct_eq(&expected, mac)
+        }
+    };
 }
 
-/// Computes an RFC 2104 HMAC-SHA256 authentication tag over `msg` using `key`.
-pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
-    let mut k_block = [0u8; 64];
-    if key.len() > 64 {
-        k_block[..32].copy_from_slice(&Sha256::digest(key));
-    } else {
-        k_block[..key.len()].copy_from_slice(key);
-    }
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    let mut i = 0usize;
-    while i < 64 {
-        ipad[i] ^= k_block[i];
-        opad[i] ^= k_block[i];
-        i += 1;
-    }
-    let mut inner = Sha256::new();
-    inner.update(&ipad);
-    inner.update(msg);
-    let inner_hash = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(&opad);
-    outer.update(&inner_hash);
-    outer.finalize()
-}
-
-/// Verifies an RFC 2104 HMAC-SHA256 tag in constant time.
-#[inline]
-pub fn verify_hmac_sha256(key: &[u8], msg: &[u8], mac: &[u8]) -> bool {
-    let expected = hmac_sha256(key, msg);
-    ct_eq(&expected, mac)
+def_sha2_hmac! {
+    struct Sha256, word = u32, word_bytes = 4,
+    block = 64, pad_lim = 56, digest = 32, rounds = 64, len_ty = u64, k = SHA256_K,
+    iv = [0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19],
+    s0_w = (7, 18, 3), s1_w = (17, 19, 10),
+    s0_r = (2, 13, 22), s1_r = (6, 11, 25),
+    hmac = hmac_sha256, hmac_doc = "Computes an RFC 2104 HMAC-SHA256 authentication tag over `msg` using `key`.",
+    verify = verify_hmac_sha256, verify_doc = "Verifies an RFC 2104 HMAC-SHA256 tag in constant time."
 }
 
 // ============================================================================
@@ -328,152 +345,14 @@ pub static SHA512_K: [u64; 80] = [
     0x6c44_198c_4a47_5817,
 ];
 
-#[derive(Clone)]
-struct Sha512 {
-    state: [u64; 8],
-    buf: [u8; 128],
-    buf_len: usize,
-    total_bytes: u128,
-}
-
-impl Sha512 {
-    const fn new() -> Self {
-        Self {
-            state: [0x6a09_e667_f3bc_c908, 0xbb67_ae85_84ca_a73b, 0x3c6e_f372_fe94_f82b, 0xa54f_f53a_5f1d_36f1, 0x510e_527f_ade6_82d1, 0x9b05_688c_2b3e_6c1f, 0x1f83_d9ab_fb41_bd6b, 0x5be0_cd19_137e_2179],
-            buf: [0u8; 128],
-            buf_len: 0,
-            total_bytes: 0,
-        }
-    }
-
-    fn compress(state: &mut [u64; 8], block: &[u8; 128]) {
-        let mut w = [0u64; 80];
-        let mut i = 0usize;
-        while i < 16 {
-            let o = i * 8;
-            w[i] = u64::from_be_bytes([block[o], block[o + 1], block[o + 2], block[o + 3], block[o + 4], block[o + 5], block[o + 6], block[o + 7]]);
-            i += 1;
-        }
-        while i < 80 {
-            let s0 = w[i - 15].rotate_right(1) ^ w[i - 15].rotate_right(8) ^ (w[i - 15] >> 7);
-            let s1 = w[i - 2].rotate_right(19) ^ w[i - 2].rotate_right(61) ^ (w[i - 2] >> 6);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
-            i += 1;
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-        i = 0;
-        while i < 80 {
-            let s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA512_K[i]).wrapping_add(w[i]);
-            let s0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-            i += 1;
-        }
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
-        state[5] = state[5].wrapping_add(f);
-        state[6] = state[6].wrapping_add(g);
-        state[7] = state[7].wrapping_add(h);
-    }
-
-    fn update(&mut self, mut data: &[u8]) {
-        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u128);
-        if self.buf_len > 0 {
-            let take = (128 - self.buf_len).min(data.len());
-            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
-            self.buf_len += take;
-            data = &data[take..];
-            if self.buf_len == 128 {
-                let block = self.buf;
-                Self::compress(&mut self.state, &block);
-                self.buf_len = 0;
-            }
-        }
-        while let Some((chunk, rest)) = data.split_first_chunk::<128>() {
-            Self::compress(&mut self.state, chunk);
-            data = rest;
-        }
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
-        }
-    }
-
-    fn finalize(mut self) -> [u8; 64] {
-        let bit_len = self.total_bytes.wrapping_mul(8);
-        self.buf[self.buf_len] = 0x80;
-        self.buf_len += 1;
-        if self.buf_len > 112 {
-            self.buf[self.buf_len..128].fill(0);
-            let block = self.buf;
-            Self::compress(&mut self.state, &block);
-            self.buf_len = 0;
-        }
-        self.buf[self.buf_len..112].fill(0);
-        self.buf[112..128].copy_from_slice(&bit_len.to_be_bytes());
-        let block = self.buf;
-        Self::compress(&mut self.state, &block);
-        let mut out = [0u8; 64];
-        let mut i = 0usize;
-        while i < 8 {
-            out[i * 8..i * 8 + 8].copy_from_slice(&self.state[i].to_be_bytes());
-            i += 1;
-        }
-        out
-    }
-
-    fn digest(data: &[u8]) -> [u8; 64] {
-        let mut h = Self::new();
-        h.update(data);
-        h.finalize()
-    }
-}
-
-/// Computes an RFC 2104 HMAC-SHA512 authentication tag over `msg` using `key`.
-pub fn hmac_sha512(key: &[u8], msg: &[u8]) -> [u8; 64] {
-    let mut k_block = [0u8; 128];
-    if key.len() > 128 {
-        k_block[..64].copy_from_slice(&Sha512::digest(key));
-    } else {
-        k_block[..key.len()].copy_from_slice(key);
-    }
-    let mut ipad = [0x36u8; 128];
-    let mut opad = [0x5cu8; 128];
-    let mut i = 0usize;
-    while i < 128 {
-        ipad[i] ^= k_block[i];
-        opad[i] ^= k_block[i];
-        i += 1;
-    }
-    let mut inner = Sha512::new();
-    inner.update(&ipad);
-    inner.update(msg);
-    let inner_hash = inner.finalize();
-
-    let mut outer = Sha512::new();
-    outer.update(&opad);
-    outer.update(&inner_hash);
-    outer.finalize()
-}
-
-/// Verifies an RFC 2104 HMAC-SHA512 tag in constant time.
-#[inline]
-pub fn verify_hmac_sha512(key: &[u8], msg: &[u8], mac: &[u8]) -> bool {
-    let expected = hmac_sha512(key, msg);
-    ct_eq(&expected, mac)
+def_sha2_hmac! {
+    struct Sha512, word = u64, word_bytes = 8,
+    block = 128, pad_lim = 112, digest = 64, rounds = 80, len_ty = u128, k = SHA512_K,
+    iv = [0x6a09_e667_f3bc_c908, 0xbb67_ae85_84ca_a73b, 0x3c6e_f372_fe94_f82b, 0xa54f_f53a_5f1d_36f1, 0x510e_527f_ade6_82d1, 0x9b05_688c_2b3e_6c1f, 0x1f83_d9ab_fb41_bd6b, 0x5be0_cd19_137e_2179],
+    s0_w = (1, 8, 7), s1_w = (19, 61, 6),
+    s0_r = (28, 34, 39), s1_r = (14, 18, 41),
+    hmac = hmac_sha512, hmac_doc = "Computes an RFC 2104 HMAC-SHA512 authentication tag over `msg` using `key`.",
+    verify = verify_hmac_sha512, verify_doc = "Verifies an RFC 2104 HMAC-SHA512 tag in constant time."
 }
 
 // ============================================================================

@@ -7,7 +7,9 @@ from Rattle.multipart_contracts.crate.given use
     find_multipart_boundary_pos-given,
     find_multipart_part_headers_end-given,
     match_boundary_at-given,
+    multipart_boundary_needs_quotes-given,
     multipart_content_disposition_param_end-given,
+    parse_multipart_header_line_bounds-given,
     scan_multipart_parts_bounds-given,
     skip_multipart_transport_padding-given,
     validate_boundary_slice-given
@@ -108,5 +110,23 @@ multipart_content_disposition_param_end = record {
     (now.n ≡ length now.buf.now)
     × (now.start + 1 ≤ now.i)
     × (now.i ≤ now.n);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub multipart_boundary_needs_quotes {𝓁} : multipart_boundary_needs_quotes-given {𝓁, _}
+multipart_boundary_needs_quotes = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.n);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub parse_multipart_header_line_bounds {𝓁} : parse_multipart_header_line_bounds-given {𝓁, _}
+parse_multipart_header_line_bounds = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.start ≤ now.i)
+    × (now.i ≤ now.n)
+    × (now.colon ≤ now.n);
   loop-i-measure = λ now. length now.buf - now.i;
 }
