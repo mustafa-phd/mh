@@ -81,24 +81,46 @@ pub fn is_valid_duration(s: &[u8]) -> bool {
 /// Converts a validated decimal millisecond slice (e.g. `b"47.25"`) into integer microseconds (`47_250`), rounding down sub-microsecond digits.
 #[inline]
 pub fn parse_duration_micros(s: &[u8]) -> Option<u64> {
-    if !is_valid_duration(s) {
+    if s.is_empty() {
         return None;
     }
     let mut ms: u64 = 0;
     let mut i = 0usize;
-    while i < s.len() && s[i] != b'.' {
-        ms = ms.checked_mul(10)?.checked_add(u64::from(s[i] - b'0'))?;
-        i += 1;
+    while i < s.len() {
+        let d = s[i].wrapping_sub(b'0');
+        if d <= 9 {
+            ms = ms.checked_mul(10)?.checked_add(u64::from(d))?;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if i == 0 {
+        return None;
     }
     let mut micros = ms.checked_mul(1000)?;
-    if i < s.len() {
-        i += 1;
-        let mut scale = 100u64;
-        while i < s.len() && scale > 0 {
-            micros = micros.checked_add(u64::from(s[i] - b'0') * scale)?;
-            scale /= 10;
-            i += 1;
+    if i == s.len() {
+        return Some(micros);
+    }
+    if s[i] != b'.' {
+        return None;
+    }
+    i += 1;
+    let frac_start = i;
+    let mut scale = 100u64;
+    while i < s.len() {
+        let d = s[i].wrapping_sub(b'0');
+        if d > 9 {
+            return None;
         }
+        if scale > 0 {
+            micros = micros.checked_add(u64::from(d) * scale)?;
+            scale /= 10;
+        }
+        i += 1;
+    }
+    if i == frac_start {
+        return None;
     }
     Some(micros)
 }
@@ -144,43 +166,48 @@ impl<'a> ServerTimingMetric<'a> {
         self.dur.and_then(parse_duration_micros)
     }
 
-    #[cold]
-    #[inline(never)]
-    fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, ServerTimingError> {
+    #[inline]
+    fn validate_head(&self) -> Result<(), ServerTimingError> {
         ensure!(!self.name.is_empty() && is_tchar(self.name), ServerTimingError::InvalidName);
         if let Some(d) = self.dur {
             ensure!(is_valid_duration(d), ServerTimingError::InvalidDuration);
         }
-        write_atomic(out, |s| {
-            s.try_extend_from_slice(self.name)?;
-            if let Some(d) = self.dur {
-                s.try_extend_from_slice(b";dur=")?;
-                s.try_extend_from_slice(d)?;
+        Ok(())
+    }
+
+    #[inline]
+    fn write_validated(&self, s: &mut dyn ByteSink) -> Result<(), ServerTimingError> {
+        s.try_extend_from_slice(self.name)?;
+        if let Some(d) = self.dur {
+            s.try_extend_from_slice(b";dur=")?;
+            s.try_extend_from_slice(d)?;
+        }
+        if let Some(desc) = self.desc {
+            s.try_extend_from_slice(b";desc=")?;
+            if !desc.is_empty() && is_tchar(desc) && !self.desc_quoted {
+                s.try_extend_from_slice(desc)?;
+            } else if self.desc_quoted {
+                write_raw_quoted(desc, is_ctl_byte, ServerTimingError::InvalidParam, ServerTimingError::InvalidParam, s)?;
+            } else {
+                write_quoted_escaped(desc, is_ctl_byte, ServerTimingError::InvalidParam, s)?;
             }
-            if let Some(desc) = self.desc {
-                s.try_extend_from_slice(b";desc=")?;
-                if !desc.is_empty() && is_tchar(desc) && !self.desc_quoted {
-                    s.try_extend_from_slice(desc)?;
-                } else if self.desc_quoted {
-                    write_raw_quoted(desc, is_ctl_byte, ServerTimingError::InvalidParam, ServerTimingError::InvalidParam, s)?;
-                } else {
-                    write_quoted_escaped(desc, is_ctl_byte, ServerTimingError::InvalidParam, s)?;
-                }
-            }
-            Ok(())
-        })
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, ServerTimingError> {
+        write_atomic(out, |s| self.write_validated(s))
     }
 
     /// Validates and transactionally encodes this [`ServerTimingMetric`] into `out`.
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, ServerTimingError> {
+        self.validate_head()?;
         if self.desc.is_none() && !out.claim_is_zero_fill() {
-            ensure!(!self.name.is_empty() && is_tchar(self.name), ServerTimingError::InvalidName);
             let dur_extra = match self.dur {
-                Some(d) => {
-                    ensure!(is_valid_duration(d), ServerTimingError::InvalidDuration);
-                    5usize.checked_add(d.len()).ok_or(ServerTimingError::Overflow)?
-                }
+                Some(d) => 5usize.checked_add(d.len()).ok_or(ServerTimingError::Overflow)?,
                 None => 0,
             };
             let total = self.name.len().checked_add(dur_extra).ok_or(ServerTimingError::Overflow)?;
@@ -313,10 +340,11 @@ fn encode_server_timing_dyn(metrics: &[ServerTimingMetric<'_>], out: &mut dyn By
     ensure!(!metrics.is_empty(), ServerTimingError::Empty);
     write_atomic(out, |s| {
         for (idx, m) in metrics.iter().enumerate() {
+            m.validate_head()?;
             if idx > 0 {
                 s.try_extend_from_slice(b", ")?;
             }
-            let _ = m.encode_dyn(s)?;
+            m.write_validated(s)?;
         }
         Ok(())
     })

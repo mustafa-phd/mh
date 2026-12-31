@@ -661,3 +661,91 @@ fn server_timing_quoted_desc_round_trip_no_double_escape() {
     assert_eq!(bad.encode(&mut sink3), Err(ServerTimingError::InvalidParam));
     assert!(sink3.as_slice().is_empty());
 }
+
+#[test]
+fn single_pass_validation_and_fallback_sink_paths() {
+    use marbhttp_header_secure::{baggage::BaggageError, link::LinkError, ByteSink, SinkOverflow};
+
+    struct NoClaimSink<'a> {
+        inner: SliceSink<'a>,
+    }
+
+    impl ByteSink for NoClaimSink<'_> {
+        fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> {
+            self.inner.try_push(byte)
+        }
+        fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> {
+            self.inner.try_extend_from_slice(bytes)
+        }
+        fn len(&self) -> usize {
+            self.inner.len()
+        }
+        fn truncate(&mut self, len: usize) {
+            self.inner.truncate(len)
+        }
+    }
+
+    // parse_duration_micros single-pass edge cases
+    assert_eq!(parse_duration_micros(b""), None);
+    assert_eq!(parse_duration_micros(b"."), None);
+    assert_eq!(parse_duration_micros(b".5"), None);
+    assert_eq!(parse_duration_micros(b"5."), None);
+    assert_eq!(parse_duration_micros(b"0"), Some(0));
+    assert_eq!(parse_duration_micros(b"47.2569"), Some(47_256));
+    assert_eq!(parse_duration_micros(b"47.256x"), None);
+    assert_eq!(parse_duration_micros(b"47.2.3"), None);
+    assert_eq!(parse_duration_micros(b"1a"), None);
+    assert_eq!(parse_duration_micros(b"18446744073709551.615"), Some(u64::MAX));
+    assert_eq!(parse_duration_micros(b"18446744073709551.616"), None);
+
+    // BaggageMember::encode & encode_baggage via fallback sink and with properties
+    let mut buf = [0u8; 128];
+    let mut sink = NoClaimSink { inner: SliceSink::new(&mut buf) };
+    let parsed_with_props = BaggageMember::parse(b"k1=v1; p1 = a ; flag ; p2=b").unwrap();
+    parsed_with_props.encode(&mut sink).unwrap();
+    assert_eq!(sink.inner.as_slice(), b"k1=v1;p1=a;flag;p2=b");
+
+    sink.inner.clear();
+    let plain = BaggageMember::new(b"k2", b"v2");
+    plain.encode(&mut sink).unwrap();
+    assert_eq!(sink.inner.as_slice(), b"k2=v2");
+
+    sink.inner.clear();
+    assert_eq!(BaggageMember::new(b"bad key", b"v").encode(&mut sink), Err(BaggageError::InvalidKey));
+    assert_eq!(BaggageMember::new(b"k", b"bad,val").encode(&mut sink), Err(BaggageError::InvalidValue));
+    assert!(sink.inner.as_slice().is_empty());
+
+    encode_baggage(&[parsed_with_props, plain], &mut sink).unwrap();
+    assert_eq!(sink.inner.as_slice(), b"k1=v1;p1=a;flag;p2=b, k2=v2");
+
+    sink.inner.clear();
+    assert_eq!(encode_baggage(&[parsed_with_props, BaggageMember::new(b"", b"v")], &mut sink), Err(BaggageError::InvalidKey));
+    assert!(sink.inner.as_slice().is_empty());
+
+    // ServerTimingMetric::encode via fallback sink
+    sink.inner.clear();
+    ServerTimingMetric::new(b"db").with_dur(b"12.5").encode(&mut sink).unwrap();
+    assert_eq!(sink.inner.as_slice(), b"db;dur=12.5");
+    sink.inner.clear();
+    assert_eq!(ServerTimingMetric::new(b"db").with_dur(b"12.5x").encode(&mut sink), Err(ServerTimingError::InvalidDuration));
+    assert!(sink.inner.as_slice().is_empty());
+
+    // LinkValue::encode & encode_link_value via fallback sink
+    sink.inner.clear();
+    LinkValue::new(b"/next").encode(&mut sink).unwrap();
+    assert_eq!(sink.inner.as_slice(), b"</next>");
+    sink.inner.clear();
+    encode_link_value(b"/style.css", &[], &mut sink).unwrap();
+    assert_eq!(sink.inner.as_slice(), b"</style.css>");
+    sink.inner.clear();
+    assert_eq!(LinkValue::new(b"/bad>target").encode(&mut sink), Err(LinkError::InvalidTarget));
+    assert_eq!(encode_link_value(b"/bad<target", &[], &mut sink), Err(LinkError::InvalidTarget));
+    assert!(sink.inner.as_slice().is_empty());
+
+    // http_sig key & component validation
+    sink.inner.clear();
+    assert_eq!(encode_signature_input(b"BadLabel", &[ComponentId::field(b"host")], &SignatureParams::new(), &mut sink), Err(HttpSigError::InvalidLabel));
+    assert_eq!(encode_signature_input(b"sig1", &[ComponentId::field(b"Bad-Host")], &SignatureParams::new(), &mut sink), Err(HttpSigError::InvalidComponent));
+    assert_eq!(encode_signature(b"BadLabel", b"\x01", &mut sink), Err(HttpSigError::InvalidLabel));
+    assert!(sink.inner.as_slice().is_empty());
+}

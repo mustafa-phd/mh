@@ -290,7 +290,6 @@ impl<'a> LinkValue<'a> {
     }
     #[inline(never)]
     fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, LinkError> {
-        ensure!(is_valid_target(self.target), LinkError::InvalidTarget);
         if out.is_unbounded() {
             out.reserve(self.target.len() + self.params.len() + 2);
         }
@@ -319,8 +318,8 @@ impl<'a> LinkValue<'a> {
     #[doc = "Transactionally validates and encodes this [`LinkValue`] into `out`."]
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, LinkError> {
+        ensure!(is_valid_target(self.target), LinkError::InvalidTarget);
         if self.params.is_empty() && !out.claim_is_zero_fill() {
-            ensure!(is_valid_target(self.target), LinkError::InvalidTarget);
             let total = self.target.len().checked_add(2).ok_or(LinkError::Overflow)?;
             if let Some(dst) = out.try_claim_slice(total) {
                 dst[0] = b'<';
@@ -411,7 +410,6 @@ pub fn parse_link(input: &[u8]) -> Result<Link<'_>, LinkError> {
 
 #[inline(never)]
 fn encode_link_value_dyn(target: &[u8], params: &[(&[u8], &[u8])], out: &mut dyn ByteSink) -> Result<usize, LinkError> {
-    ensure!(is_valid_target(target), LinkError::InvalidTarget);
     if out.is_unbounded() {
         let cap = target.len() + 2 + params.iter().map(|(k, v)| k.len() + v.len() + 5).sum::<usize>();
         out.reserve(cap);
@@ -429,8 +427,8 @@ fn encode_link_value_dyn(target: &[u8], params: &[(&[u8], &[u8])], out: &mut dyn
 #[doc = "Transactionally validates and encodes a single RFC 8288 `link-value` (`<target>; k=v...`) into `out`."]
 #[inline]
 pub fn encode_link_value<S: ByteSink + ?Sized>(target: &[u8], params: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, LinkError> {
+    ensure!(is_valid_target(target), LinkError::InvalidTarget);
     if params.is_empty() && !out.claim_is_zero_fill() {
-        ensure!(is_valid_target(target), LinkError::InvalidTarget);
         let total = target.len().checked_add(2).ok_or(LinkError::Overflow)?;
         if let Some(dst) = out.try_claim_slice(total) {
             dst[0] = b'<';
