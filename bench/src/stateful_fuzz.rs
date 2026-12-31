@@ -5,8 +5,8 @@ use marbhttp_h3::{
     encode_h3_settings, encode_quic_packet_header, encode_varint, iter_coalesced_quic_packets, parse_connection_close, parse_quic_packet_header,
     qpack::{encode_decoder_instruction_into, QpackDecoderInstruction},
     transport::{H3TransportDriver, QuicTransport, TransportEvent},
-    Capsule, CapsuleReader, ConnectionCloseFrame, EncryptionLevel, H3Config, H3Connection, H3Error, H3ErrorCode, H3Frame, H3Role, H3Setting, H3SettingId, QpackEncoder, QuicGsoBatcher, QuicLifecycle, QuicPacketHeader,
-    UniStreamType, ZeroRttPolicy, MAX_VARINT,
+    Capsule, CapsuleReader, ConnectionCloseFrame, EncryptionLevel, H3Config, H3Connection, H3Error, H3ErrorCode, H3ErrorScope, H3Frame, H3Role, H3Setting, H3SettingId, QpackEncoder, QuicGsoBatcher, QuicLifecycle,
+    QuicPacketHeader, UniStreamType, ZeroRttPolicy, MAX_VARINT,
 };
 
 pub const STATEFUL_MODE_COUNT: usize = 4;
@@ -111,20 +111,20 @@ fn check_h2_conn_invariants(tag: &str, conn: &H2Connection, max_streams: u32, pr
     Ok(())
 }
 
-fn new_h2_stateful_pair() -> (H2Config, H2Connection, H2Connection) {
+fn new_h2_stateful_pair() -> Result<(H2Config, H2Connection, H2Connection), String> {
     let cfg = H2Config::new().with_max_concurrent_streams(8).with_enable_connect_protocol(true).with_enable_push(true).with_max_continuation_frames(8).with_max_control_frames(64);
     let mut srv = H2Connection::new(cfg);
     let mut cli = H2Connection::new_client(cfg);
     let mut wire = Vec::with_capacity(64);
-    let _ = srv.feed_preface(CLIENT_PREFACE);
-    let _ = encode_frame(&Frame::Settings { ack: false, payload: &[] }, &mut wire);
-    let _ = srv.feed_frame(&wire);
-    let _ = cli.feed_frame(&wire);
-    (cfg, srv, cli)
+    srv.feed_preface(CLIENT_PREFACE).map_err(|e| format!("h2 setup preface: {e:?}"))?;
+    encode_frame(&Frame::Settings { ack: false, payload: &[] }, &mut wire).map_err(|e| format!("h2 setup settings encode: {e:?}"))?;
+    srv.feed_frame(&wire).map_err(|e| format!("h2 setup srv settings: {e:?}"))?;
+    cli.feed_frame(&wire).map_err(|e| format!("h2 setup cli settings: {e:?}"))?;
+    Ok((cfg, srv, cli))
 }
 
 fn fuzz_h2_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bool) -> Result<(), String> {
-    let (cfg, mut srv, mut cli) = new_h2_stateful_pair();
+    let (cfg, mut srv, mut cli) = new_h2_stateful_pair()?;
     let mut srv_enc = HpackEncoder::new(4096);
     let mut cli_enc = HpackEncoder::new(4096);
     let (mut next_client_sid, mut next_push_sid) = (1u32, 2u32);
@@ -132,7 +132,7 @@ fn fuzz_h2_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
     let mut prev_cli_goaway = None;
     let mut srv_open_streams: Vec<u32> = Vec::new();
     let mut cli_open_streams: Vec<u32> = Vec::new();
-    let (mut wire, mut hblk, mut sbuf, mut tmp_out) = (Vec::with_capacity(256), Vec::with_capacity(128), Vec::with_capacity(64), Vec::with_capacity(128));
+    let (mut wire, mut hblk, mut tmp_out) = (Vec::with_capacity(256), Vec::with_capacity(128), Vec::with_capacity(128));
     let mut ok_frames = 0usize;
 
     for step in 0..max_steps {
@@ -141,7 +141,6 @@ fn fuzz_h2_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
         }
         wire.clear();
         hblk.clear();
-        sbuf.clear();
         let to_client = src.below(4) == 0;
         let op = if force_init_ops && step < 10 { step } else { src.below(11) };
 
@@ -156,7 +155,7 @@ fn fuzz_h2_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
             0 => {
                 // SETTINGS (ACK or valid/adversarial parameter updates)
                 if src.below(3) == 0 {
-                    let _ = encode_frame(&Frame::Settings { ack: true, payload: &[] }, &mut wire);
+                    encode_frame(&Frame::Settings { ack: true, payload: &[] }, &mut wire).map_err(|e| format!("h2 encode settings ack: {e:?}"))?;
                 } else {
                     let win = match src.below(4) {
                         0 => 0,
@@ -170,8 +169,7 @@ fn fuzz_h2_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                         Setting { id: SettingId::HeaderTableSize, value: 2048 },
                         Setting { id: SettingId::EnablePush, value: u32::from(src.below(2) == 0) },
                     ];
-                    let _ = encode_settings(&settings, &mut sbuf);
-                    let _ = encode_frame(&Frame::Settings { ack: false, payload: &sbuf }, &mut wire);
+                    encode_settings(&settings, &mut wire).map_err(|e| format!("h2 encode settings frame: {e:?}"))?;
                 }
             }
             1 => {
@@ -198,7 +196,7 @@ fn fuzz_h2_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                     }
                     s
                 };
-                let _ = encode_frame(&Frame::Headers { stream_id: sid, end_stream, end_headers: true, priority: None, header_block: &hblk, pad_len: 0 }, &mut wire);
+                encode_frame(&Frame::Headers { stream_id: sid, end_stream, end_headers: true, priority: None, header_block: &hblk, pad_len: 0 }, &mut wire).map_err(|e| format!("h2 encode headers: {e:?}"))?;
             }
             2 => {
                 // HEADERS + CONTINUATION sequence (and occasional illegal interleaving)
@@ -223,12 +221,13 @@ fn fuzz_h2_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                     s
                 };
                 let split = (hblk.len() / 2).max(1).min(hblk.len());
-                let _ = encode_frame(&Frame::Headers { stream_id: sid, end_stream: false, end_headers: false, priority: None, header_block: &hblk[..split], pad_len: 0 }, &mut wire);
+                encode_frame(&Frame::Headers { stream_id: sid, end_stream: false, end_headers: false, priority: None, header_block: &hblk[..split], pad_len: 0 }, &mut wire)
+                    .map_err(|e| format!("h2 encode cont headers: {e:?}"))?;
                 if interleave {
                     // Interleave PING inside CONTINUATION (must error cleanly, no panic)
-                    let _ = encode_frame(&Frame::Ping { ack: false, opaque_data: *b"interlve" }, &mut wire);
+                    encode_frame(&Frame::Ping { ack: false, opaque_data: *b"interlve" }, &mut wire).map_err(|e| format!("h2 encode interleave ping: {e:?}"))?;
                 } else {
-                    let _ = encode_frame(&Frame::Continuation { stream_id: sid, end_headers: true, header_block: &hblk[split..] }, &mut wire);
+                    encode_frame(&Frame::Continuation { stream_id: sid, end_headers: true, header_block: &hblk[split..] }, &mut wire).map_err(|e| format!("h2 encode continuation: {e:?}"))?;
                 }
             }
             3 => {
@@ -245,7 +244,7 @@ fn fuzz_h2_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                         srv_open_streams.retain(|&id| id != sid);
                     }
                 }
-                let _ = encode_frame(&Frame::Data { stream_id: sid, end_stream, data: &payload, pad_len }, &mut wire);
+                encode_frame(&Frame::Data { stream_id: sid, end_stream, data: &payload, pad_len }, &mut wire).map_err(|e| format!("h2 encode data: {e:?}"))?;
             }
             4 => {
                 // WINDOW_UPDATE (connection or stream, small or overflow)
@@ -262,7 +261,14 @@ fn fuzz_h2_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                     2 => 4096,
                     _ => MAX_WINDOW_SIZE,
                 };
-                let _ = encode_frame(&Frame::WindowUpdate { stream_id: sid, increment: inc }, &mut wire);
+                if inc == 0 {
+                    let mut fh = [0u8; 9];
+                    FrameHeader { length: 4, frame_type: FrameType::WindowUpdate, flags: 0, stream_id: sid }.encode(&mut fh).map_err(|e| format!("h2 encode raw zero window_update: {e:?}"))?;
+                    wire.extend_from_slice(&fh);
+                    wire.extend_from_slice(&0u32.to_be_bytes());
+                } else {
+                    encode_frame(&Frame::WindowUpdate { stream_id: sid, increment: inc }, &mut wire).map_err(|e| format!("h2 encode window_update: {e:?}"))?;
+                }
             }
             5 => {
                 // PRIORITY_UPDATE (RFC 9218)
@@ -273,23 +279,23 @@ fn fuzz_h2_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                     2 => b"u=3, i=?0",
                     _ => b"u=99, bad\x00",
                 };
-                let _ = encode_frame(&Frame::PriorityUpdate { push: false, prioritized_element_id: sid, priority_field_value: pval }, &mut wire);
+                encode_frame(&Frame::PriorityUpdate { push: false, prioritized_element_id: sid, priority_field_value: pval }, &mut wire).map_err(|e| format!("h2 encode priority_update: {e:?}"))?;
             }
             6 => {
                 // RST_STREAM
                 let sid = if to_client { cli_open_streams.pop().unwrap_or(1) } else { srv_open_streams.pop().unwrap_or_else(|| next_client_sid.saturating_sub(2).max(1)) };
                 let code = if src.below(2) == 0 { ErrorCode::Cancel } else { ErrorCode::NoError };
-                let _ = encode_frame(&Frame::RstStream { stream_id: sid, error_code: code }, &mut wire);
+                encode_frame(&Frame::RstStream { stream_id: sid, error_code: code }, &mut wire).map_err(|e| format!("h2 encode rst_stream: {e:?}"))?;
             }
             7 => {
                 // GOAWAY
                 let last_id = if to_client { cli_open_streams.last().copied().unwrap_or(0) } else { next_client_sid.saturating_sub(2) };
-                let _ = encode_frame(&Frame::GoAway { last_stream_id: last_id, error_code: ErrorCode::NoError, debug_data: b"drain" }, &mut wire);
+                encode_frame(&Frame::GoAway { last_stream_id: last_id, error_code: ErrorCode::NoError, debug_data: b"drain" }, &mut wire).map_err(|e| format!("h2 encode goaway: {e:?}"))?;
             }
             8 => {
                 // PING
                 let ack = src.below(2) == 0;
-                let _ = encode_frame(&Frame::Ping { ack, opaque_data: (step as u64).to_be_bytes() }, &mut wire);
+                encode_frame(&Frame::Ping { ack, opaque_data: (step as u64).to_be_bytes() }, &mut wire).map_err(|e| format!("h2 encode ping: {e:?}"))?;
             }
             9 => {
                 // PUSH_PROMISE (valid on client or illegal on server without desyncing srv_enc)
@@ -303,12 +309,13 @@ fn fuzz_h2_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                     HpackEncoder::new(0).encode_into(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"fuzz.local"), (b":path", b"/pushed")], &mut hblk);
                     next_push_sid
                 };
-                let _ = encode_frame(&Frame::PushPromise { stream_id: assoc, end_headers: true, promised_stream_id: promised, header_block: &hblk, pad_len: 0 }, &mut wire);
+                encode_frame(&Frame::PushPromise { stream_id: assoc, end_headers: true, promised_stream_id: promised, header_block: &hblk, pad_len: 0 }, &mut wire)
+                    .map_err(|e| format!("h2 encode push_promise: {e:?}"))?;
             }
             _ => {
                 // Unexpected CONTINUATION or raw mutated frame header
                 let mut fh = [0u8; 9];
-                let _ = FrameHeader { length: 1, frame_type: FrameType::Continuation, flags: 0x04, stream_id: 1 }.encode(&mut fh);
+                FrameHeader { length: 1, frame_type: FrameType::Continuation, flags: 0x04, stream_id: 1 }.encode(&mut fh).map_err(|e| format!("h2 encode raw frame header: {e:?}"))?;
                 wire.extend_from_slice(&fh);
                 wire.push(0x82);
             }
@@ -336,7 +343,7 @@ fn fuzz_h2_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
         }
         check_h2_conn_invariants(label, conn, cfg.max_concurrent_streams, prev_ga)?;
         if reset_needed {
-            let (_, fresh_srv, fresh_cli) = new_h2_stateful_pair();
+            let (_, fresh_srv, fresh_cli) = new_h2_stateful_pair()?;
             if to_client {
                 cli = fresh_cli;
                 cli_enc = HpackEncoder::new(4096);
@@ -397,14 +404,27 @@ fn check_h3_conn_invariants(tag: &str, conn: &H3Connection, cfg: &H3Config) -> R
     Ok(())
 }
 
-fn new_h3_stateful_pair() -> (H3Config, H3Config, H3Connection, H3Connection) {
+fn classify_h3_err(ctx: &str, err: H3Error, reset: &mut bool) -> Result<(), String> {
+    if err == H3Error::BufferTooSmall {
+        return Err(format!("{ctx}: unexpected BufferTooSmall with growable buffer"));
+    }
+    match err.scope() {
+        H3ErrorScope::Connection => {
+            *reset = true;
+            Ok(())
+        }
+        H3ErrorScope::Stream | H3ErrorScope::Local => Ok(()),
+    }
+}
+
+fn new_h3_stateful_pair() -> Result<(H3Config, H3Config, H3Connection, H3Connection), String> {
     let srv_cfg = h3_stateful_cfg(H3Role::Server);
     let cli_cfg = h3_stateful_cfg(H3Role::Client);
     let mut srv = H3Connection::new_established(srv_cfg);
     let mut cli = H3Connection::new_client_established(cli_cfg);
     let mut ctrl = Vec::new();
-    let _ = UniStreamType::Control.encode(&mut ctrl);
-    let _ = encode_h3_settings(
+    UniStreamType::Control.encode(&mut ctrl).map_err(|e| format!("h3 setup uni ctrl encode: {e:?}"))?;
+    encode_h3_settings(
         &[
             H3Setting { id: H3SettingId::QpackMaxTableCapacity, value: 4096 },
             H3Setting { id: H3SettingId::QpackBlockedStreams, value: 4 },
@@ -413,18 +433,17 @@ fn new_h3_stateful_pair() -> (H3Config, H3Config, H3Connection, H3Connection) {
             H3Setting { id: H3SettingId::EnableWebTransport, value: 1 },
         ],
         &mut ctrl,
-    );
-    if let Ok((_, n)) = srv.open_uni_stream(2, &ctrl) {
-        let _ = srv.feed_control_frame(&ctrl[n..]);
-    }
-    if let Ok((_, n)) = cli.open_uni_stream(3, &ctrl) {
-        let _ = cli.feed_control_frame(&ctrl[n..]);
-    }
-    (srv_cfg, cli_cfg, srv, cli)
+    )
+    .map_err(|e| format!("h3 setup settings encode: {e:?}"))?;
+    let (_, srv_n) = srv.open_uni_stream(2, &ctrl).map_err(|e| format!("h3 setup srv open ctrl: {e:?}"))?;
+    srv.feed_control_frame(&ctrl[srv_n..]).map_err(|e| format!("h3 setup srv settings: {e:?}"))?;
+    let (_, cli_n) = cli.open_uni_stream(3, &ctrl).map_err(|e| format!("h3 setup cli open ctrl: {e:?}"))?;
+    cli.feed_control_frame(&ctrl[cli_n..]).map_err(|e| format!("h3 setup cli settings: {e:?}"))?;
+    Ok((srv_cfg, cli_cfg, srv, cli))
 }
 
 fn fuzz_h3_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bool) -> Result<(), String> {
-    let (srv_cfg, cli_cfg, mut srv, mut cli) = new_h3_stateful_pair();
+    let (srv_cfg, cli_cfg, mut srv, mut cli) = new_h3_stateful_pair()?;
     let mut qenc = QpackEncoder::new(4096, true);
     let (mut next_req_sid, mut next_push_id, mut next_push_sid) = (0u64, 0u64, 15u64);
     let mut pending_qpack_es = Vec::with_capacity(128);
@@ -454,20 +473,17 @@ fn fuzz_h3_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                     3 => H3Frame::Unknown { frame_type: 0x21, payload: b"grease" },
                     _ => H3Frame::Data { payload: b"bad-on-ctrl" },
                 };
-                let _ = encode_h3_frame(&frame, &mut wire);
+                encode_h3_frame(&frame, &mut wire).map_err(|e| format!("h3 encode ctrl frame: {e:?}"))?;
                 match srv.feed_control_frame(&wire) {
                     Ok(_) => ok_ops += 1,
-                    Err(e) if e.is_connection_error() => reset_srv = true,
-                    Err(_) => {}
+                    Err(e) => classify_h3_err("h3_ctrl", e, &mut reset_srv)?,
                 }
             }
             1 => {
                 // QPACK encoder stream updates + dynamic-table request HEADERS (with delayed/blocked delivery, never dropped)
                 if !pending_qpack_es.is_empty() {
-                    if let Err(e) = srv.feed_qpack_encoder_stream(&pending_qpack_es)
-                        && e.is_connection_error()
-                    {
-                        reset_srv = true;
+                    if let Err(e) = srv.feed_qpack_encoder_stream(&pending_qpack_es) {
+                        classify_h3_err("h3_pending_qpack_es", e, &mut reset_srv)?;
                     }
                     pending_qpack_es.clear();
                 }
@@ -480,16 +496,14 @@ fn fuzz_h3_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                     if !es.is_empty() && !delay_es {
                         match srv.feed_qpack_encoder_stream(&es) {
                             Ok(_) => ok_ops += 1,
-                            Err(e) if e.is_connection_error() => reset_srv = true,
-                            Err(_) => {}
+                            Err(e) => classify_h3_err("h3_qpack_es", e, &mut reset_srv)?,
                         }
                     }
                     if !reset_srv {
-                        let _ = encode_h3_frame(&H3Frame::Headers { encoded_field_section: &fsec }, &mut wire);
+                        encode_h3_frame(&H3Frame::Headers { encoded_field_section: &fsec }, &mut wire).map_err(|e| format!("h3 encode req headers: {e:?}"))?;
                         match srv.feed_request_frame(sid, &wire, src.below(2) == 0) {
                             Ok(_) => ok_ops += 1,
-                            Err(e) if e.is_connection_error() => reset_srv = true,
-                            Err(_) => {}
+                            Err(e) => classify_h3_err("h3_req_headers", e, &mut reset_srv)?,
                         }
                     }
                     if !reset_srv && delay_es && !es.is_empty() {
@@ -504,31 +518,28 @@ fn fuzz_h3_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                     1 => QpackDecoderInstruction::StreamCancellation(next_req_sid.saturating_sub(4)),
                     _ => QpackDecoderInstruction::InsertCountIncrement(src.below(3) as u64),
                 };
-                let _ = encode_decoder_instruction_into(inst, &mut dec_inst);
+                encode_decoder_instruction_into(inst, &mut dec_inst).map_err(|e| format!("h3 encode qpack dec inst: {e:?}"))?;
                 match srv.feed_qpack_decoder_stream(&dec_inst) {
                     Ok(_) => ok_ops += 1,
-                    Err(e) if e.is_connection_error() => reset_srv = true,
-                    Err(_) => {}
+                    Err(e) => classify_h3_err("h3_qpack_dec", e, &mut reset_srv)?,
                 }
             }
             3 => {
                 // Request DATA + trailers on active request stream
                 let sid = next_req_sid.saturating_sub(4);
                 let payload = b"h3-data-chunk";
-                let _ = encode_h3_frame(&H3Frame::Data { payload }, &mut wire);
+                encode_h3_frame(&H3Frame::Data { payload }, &mut wire).map_err(|e| format!("h3 encode req data: {e:?}"))?;
                 match srv.feed_request_frame(sid, &wire, false) {
                     Ok(_) => ok_ops += 1,
-                    Err(e) if e.is_connection_error() => reset_srv = true,
-                    Err(_) => {}
+                    Err(e) => classify_h3_err("h3_req_data", e, &mut reset_srv)?,
                 }
                 if !reset_srv {
                     wire.clear();
                     QpackEncoder::new(0, false).encode_field_section(&[(b"x-trl", b"ok")], &mut fsec, None);
-                    let _ = encode_h3_frame(&H3Frame::Headers { encoded_field_section: &fsec }, &mut wire);
+                    encode_h3_frame(&H3Frame::Headers { encoded_field_section: &fsec }, &mut wire).map_err(|e| format!("h3 encode req trailers: {e:?}"))?;
                     match srv.feed_request_frame(sid, &wire, true) {
                         Ok(_) => ok_ops += 1,
-                        Err(e) if e.is_connection_error() => reset_srv = true,
-                        Err(_) => {}
+                        Err(e) => classify_h3_err("h3_req_trailers", e, &mut reset_srv)?,
                     }
                 }
             }
@@ -539,41 +550,35 @@ fn fuzz_h3_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                 let psid = next_push_sid;
                 next_push_sid = next_push_sid.saturating_add(4);
                 let mut hdr = Vec::new();
-                let _ = UniStreamType::Push.encode(&mut hdr);
+                UniStreamType::Push.encode(&mut hdr).map_err(|e| format!("h3 encode push uni type: {e:?}"))?;
                 let mut pid_buf = [0u8; 8];
-                if let Ok(n) = encode_varint(pid, &mut pid_buf) {
-                    hdr.extend_from_slice(&pid_buf[..n]);
-                }
+                let pid_n = encode_varint(pid, &mut pid_buf).map_err(|e| format!("h3 encode push id: {e:?}"))?;
+                hdr.extend_from_slice(&pid_buf[..pid_n]);
                 match cli.open_uni_stream(psid, &hdr) {
                     Ok((_, off)) => {
                         ok_ops += 1;
-                        if let Err(e) = cli.bind_push_stream(psid, &hdr[off..])
-                            && e.is_connection_error()
-                        {
-                            reset_cli = true;
+                        if let Err(e) = cli.bind_push_stream(psid, &hdr[off..]) {
+                            classify_h3_err("h3_bind_push", e, &mut reset_cli)?;
                         }
                     }
-                    Err(e) if e.is_connection_error() => reset_cli = true,
-                    Err(_) => {}
+                    Err(e) => classify_h3_err("h3_open_push", e, &mut reset_cli)?,
                 }
                 if !reset_cli {
                     QpackEncoder::new(0, false).encode_field_section(&[(b":status", b"200")], &mut fsec, None);
-                    let _ = encode_h3_frame(&H3Frame::Headers { encoded_field_section: &fsec }, &mut wire);
-                    if let Err(e) = cli.feed_push_frame(psid, &wire, false)
-                        && e.is_connection_error()
-                    {
-                        reset_cli = true;
+                    encode_h3_frame(&H3Frame::Headers { encoded_field_section: &fsec }, &mut wire).map_err(|e| format!("h3 encode push headers: {e:?}"))?;
+                    if let Err(e) = cli.feed_push_frame(psid, &wire, false) {
+                        classify_h3_err("h3_push_headers", e, &mut reset_cli)?;
                     }
                 }
                 if !reset_cli {
                     wire.clear();
-                    let _ = encode_h3_frame(&H3Frame::Data { payload: b"push-body" }, &mut wire);
-                    if let Err(e) = cli.feed_push_frame(psid, &wire, true)
-                        && e.is_connection_error()
-                    {
-                        reset_cli = true;
+                    encode_h3_frame(&H3Frame::Data { payload: b"push-body" }, &mut wire).map_err(|e| format!("h3 encode push data: {e:?}"))?;
+                    if let Err(e) = cli.feed_push_frame(psid, &wire, true) {
+                        classify_h3_err("h3_push_data", e, &mut reset_cli)?;
                     }
-                    let _ = cli.finish_push_stream(psid);
+                }
+                if !reset_cli && let Err(e) = cli.finish_push_stream(psid) {
+                    classify_h3_err("h3_finish_push", e, &mut reset_cli)?;
                 }
             }
             5 => {
@@ -581,14 +586,15 @@ fn fuzz_h3_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                 let sid = next_req_sid;
                 next_req_sid = next_req_sid.saturating_add(4);
                 QpackEncoder::new(0, false).encode_field_section(&[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"h3.local"), (b":path", b"/wt")], &mut fsec, None);
-                let _ = encode_h3_frame(&H3Frame::Headers { encoded_field_section: &fsec }, &mut wire);
+                encode_h3_frame(&H3Frame::Headers { encoded_field_section: &fsec }, &mut wire).map_err(|e| format!("h3 encode wt connect: {e:?}"))?;
                 match srv.feed_request_frame(sid, &wire, false) {
                     Ok(_) => {
                         ok_ops += 1;
-                        let _ = srv.register_webtransport_session(sid);
+                        if let Err(e) = srv.register_webtransport_session(sid) {
+                            classify_h3_err("h3_register_wt", e, &mut reset_srv)?;
+                        }
                     }
-                    Err(e) if e.is_connection_error() => reset_srv = true,
-                    Err(_) => {}
+                    Err(e) => classify_h3_err("h3_wt_connect", e, &mut reset_srv)?,
                 }
             }
             6 => {
@@ -600,44 +606,35 @@ fn fuzz_h3_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                     2 => Capsule::DrainWebTransportSession,
                     _ => Capsule::Unknown { capsule_type: 0x21, value: b"ext" },
                 };
-                let _ = encode_capsule(&cap, &mut wire);
+                encode_capsule(&cap, &mut wire).map_err(|e| format!("h3 encode capsule: {e:?}"))?;
                 let split = (wire.len() / 2).max(1).min(wire.len());
-                if let Err(e) = srv.feed_capsule_data(sid, &wire[..split], false, |_, _| {})
-                    && e.is_connection_error()
-                {
-                    reset_srv = true;
+                if let Err(e) = srv.feed_capsule_data(sid, &wire[..split], false, |_, _| {}) {
+                    classify_h3_err("h3_capsule_part1", e, &mut reset_srv)?;
                 }
-                if !reset_srv
-                    && let Err(e) = srv.feed_capsule_data(sid, &wire[split..], false, |_, _| {})
-                    && e.is_connection_error()
-                {
-                    reset_srv = true;
+                if !reset_srv && let Err(e) = srv.feed_capsule_data(sid, &wire[split..], false, |_, _| {}) {
+                    classify_h3_err("h3_capsule_part2", e, &mut reset_srv)?;
                 }
             }
             7 => {
                 // RFC 9297 HTTP/3 datagram encode/decode + feed_datagram
                 let sid = next_req_sid.saturating_sub(4);
                 let payload = b"h3-dgram-payload";
-                if encode_h3_datagram(sid, payload, &mut dgram).is_ok() {
-                    let (dsid, dpl) = decode_h3_datagram(&dgram).map_err(|e| format!("h3 dgram rt decode: {e:?}"))?;
-                    if dsid != sid || dpl != payload {
-                        return Err(format!("h3 dgram rt mismatch: ({dsid}, {dpl:?})"));
-                    }
-                    match srv.feed_datagram(&dgram) {
-                        Ok(_) => ok_ops += 1,
-                        Err(e) if e.is_connection_error() => reset_srv = true,
-                        Err(_) => {}
-                    }
+                encode_h3_datagram(sid, payload, &mut dgram).map_err(|e| format!("h3 encode dgram: {e:?}"))?;
+                let (dsid, dpl) = decode_h3_datagram(&dgram).map_err(|e| format!("h3 dgram rt decode: {e:?}"))?;
+                if dsid != sid || dpl != payload {
+                    return Err(format!("h3 dgram rt mismatch: ({dsid}, {dpl:?})"));
+                }
+                match srv.feed_datagram(&dgram) {
+                    Ok(_) => ok_ops += 1,
+                    Err(e) => classify_h3_err("h3_dgram", e, &mut reset_srv)?,
                 }
             }
             _ => {
                 // Adversarial mutated control/request bytes
                 let len = 1 + src.below(24);
                 wire.extend((0..len).map(|_| src.next_u8()));
-                if let Err(e) = srv.feed_request_frame(next_req_sid, &wire, src.below(2) == 0)
-                    && e.is_connection_error()
-                {
-                    reset_srv = true;
+                if let Err(e) = srv.feed_request_frame(next_req_sid, &wire, src.below(2) == 0) {
+                    classify_h3_err("h3_mutated_req", e, &mut reset_srv)?;
                 }
             }
         }
@@ -645,14 +642,14 @@ fn fuzz_h3_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
         check_h3_conn_invariants("h3_srv", &srv, &srv_cfg)?;
         check_h3_conn_invariants("h3_cli", &cli, &cli_cfg)?;
         if reset_srv {
-            let (_, _, fresh_srv, _) = new_h3_stateful_pair();
+            let (_, _, fresh_srv, _) = new_h3_stateful_pair()?;
             srv = fresh_srv;
             qenc = QpackEncoder::new(4096, true);
             next_req_sid = 0;
             pending_qpack_es.clear();
         }
         if reset_cli {
-            let (_, _, _, fresh_cli) = new_h3_stateful_pair();
+            let (_, _, _, fresh_cli) = new_h3_stateful_pair()?;
             cli = fresh_cli;
             next_push_id = 0;
             next_push_sid = 15;
@@ -879,31 +876,40 @@ impl WtMemTransport {
         self.uni.is_empty() && self.bidi.is_empty() && self.dgrams.is_empty()
     }
 
-    fn drain_to(&mut self, dst: &mut H3TransportDriver, dst_tx: &mut Self) {
+    fn drain_to(&mut self, ctx: &str, dst: &mut H3TransportDriver, dst_tx: &mut Self) -> Result<(), String> {
+        let mut dummy_reset = false;
         for (sid, data, fin) in std::mem::take(&mut self.uni) {
-            let _ = dst.process_event(dst_tx, TransportEvent::UniStreamData { stream_id: sid, data: &data, fin }, |_, _| {});
+            if let Err(e) = dst.process_event(dst_tx, TransportEvent::UniStreamData { stream_id: sid, data: &data, fin }, |_, _| {}) {
+                classify_h3_err(ctx, e, &mut dummy_reset)?;
+            }
         }
         for (sid, data, fin) in std::mem::take(&mut self.bidi) {
-            let _ = dst.process_event(dst_tx, TransportEvent::BidiStreamData { stream_id: sid, data: &data, fin }, |_, _| {});
+            if let Err(e) = dst.process_event(dst_tx, TransportEvent::BidiStreamData { stream_id: sid, data: &data, fin }, |_, _| {}) {
+                classify_h3_err(ctx, e, &mut dummy_reset)?;
+            }
         }
         for dg in std::mem::take(&mut self.dgrams) {
-            let _ = dst.process_event(dst_tx, TransportEvent::Datagram { data: &dg }, |_, _| {});
+            if let Err(e) = dst.process_event(dst_tx, TransportEvent::Datagram { data: &dg }, |_, _| {}) {
+                classify_h3_err(ctx, e, &mut dummy_reset)?;
+            }
         }
+        Ok(())
     }
 }
 
-fn drain_wt_pair(cli: &mut H3TransportDriver, cli_tx: &mut WtMemTransport, srv: &mut H3TransportDriver, srv_tx: &mut WtMemTransport) {
+fn drain_wt_pair(cli: &mut H3TransportDriver, cli_tx: &mut WtMemTransport, srv: &mut H3TransportDriver, srv_tx: &mut WtMemTransport) -> Result<(), String> {
     for _ in 0..8 {
         if cli_tx.is_empty() && srv_tx.is_empty() {
             break;
         }
         if !cli_tx.is_empty() {
-            cli_tx.drain_to(srv, srv_tx);
+            cli_tx.drain_to("wt_cli_to_srv", srv, srv_tx)?;
         }
         if !srv_tx.is_empty() {
-            srv_tx.drain_to(cli, cli_tx);
+            srv_tx.drain_to("wt_srv_to_cli", cli, cli_tx)?;
         }
     }
+    Ok(())
 }
 
 impl QuicTransport for WtMemTransport {
@@ -982,16 +988,17 @@ fn fuzz_wt_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
     let (mut cli_tx, mut srv_tx) = (WtMemTransport::default(), WtMemTransport::default());
 
     for (d, tx) in [(&mut cli, &mut cli_tx), (&mut srv, &mut srv_tx)] {
-        let _ = d.process_event(tx, TransportEvent::HandshakeAlpn { alpn: b"h3" }, |_, _| {});
-        let _ = d.process_event(tx, TransportEvent::HandshakeConfirmed, |_, _| {});
+        d.process_event(tx, TransportEvent::HandshakeAlpn { alpn: b"h3" }, |_, _| {}).map_err(|e| format!("wt setup alpn: {e:?}"))?;
+        d.process_event(tx, TransportEvent::HandshakeConfirmed, |_, _| {}).map_err(|e| format!("wt setup confirm: {e:?}"))?;
     }
-    let _ = cli.open_local_control_stream(&mut cli_tx, 2);
-    let _ = srv.open_local_control_stream(&mut srv_tx, 3);
-    drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx);
+    cli.open_local_control_stream(&mut cli_tx, 2).map_err(|e| format!("wt setup cli ctrl: {e:?}"))?;
+    srv.open_local_control_stream(&mut srv_tx, 3).map_err(|e| format!("wt setup srv ctrl: {e:?}"))?;
+    drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx)?;
 
     let mut sessions = Vec::new();
     let (mut next_bidi_sid, mut next_uni_sid) = (0u64, 6u64);
     let mut cap_wire = Vec::with_capacity(128);
+    let mut wt_reset_flag = false;
 
     for step in 0..max_steps {
         if !src.has_more() {
@@ -1004,12 +1011,18 @@ fn fuzz_wt_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                 let sid = next_bidi_sid;
                 next_bidi_sid = next_bidi_sid.saturating_add(4);
                 let wt_req: &[(&[u8], &[u8])] = &[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"wt.local"), (b":path", b"/session")];
-                if cli.send_request(&mut cli_tx, sid, wt_req, None, false).is_ok() {
-                    drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx);
-                    if srv.send_response(&mut srv_tx, sid, &[(b":status", b"200")], None, false).is_ok() {
-                        drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx);
-                        sessions.push(sid);
+                match cli.send_request(&mut cli_tx, sid, wt_req, None, false) {
+                    Ok(_) => {
+                        drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx)?;
+                        match srv.send_response(&mut srv_tx, sid, &[(b":status", b"200")], None, false) {
+                            Ok(_) => {
+                                drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx)?;
+                                sessions.push(sid);
+                            }
+                            Err(e) => classify_h3_err("wt_send_resp", e, &mut wt_reset_flag)?,
+                        }
                     }
+                    Err(e) => classify_h3_err("wt_send_req", e, &mut wt_reset_flag)?,
                 }
             }
             1 => {
@@ -1017,11 +1030,15 @@ fn fuzz_wt_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                 if let Some(&sess) = sessions.last() {
                     let usid = next_uni_sid;
                     next_uni_sid = next_uni_sid.saturating_add(4);
-                    let _ = cli.open_webtransport_uni_stream(&mut cli_tx, usid, sess);
+                    if let Err(e) = cli.open_webtransport_uni_stream(&mut cli_tx, usid, sess) {
+                        classify_h3_err("wt_open_uni", e, &mut wt_reset_flag)?;
+                    }
                     let chunk_len = 8 + src.below(48);
                     let payload = vec![b'u'; chunk_len];
-                    let _ = cli.send_webtransport_uni_data(&mut cli_tx, usid, &payload, src.below(2) == 0);
-                    drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx);
+                    if let Err(e) = cli.send_webtransport_uni_data(&mut cli_tx, usid, &payload, src.below(2) == 0) {
+                        classify_h3_err("wt_send_uni", e, &mut wt_reset_flag)?;
+                    }
+                    drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx)?;
                 }
             }
             2 => {
@@ -1029,11 +1046,15 @@ fn fuzz_wt_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                 if let Some(&sess) = sessions.last() {
                     let bsid = next_bidi_sid;
                     next_bidi_sid = next_bidi_sid.saturating_add(4);
-                    let _ = cli.open_webtransport_bidi_stream(&mut cli_tx, bsid, sess);
+                    if let Err(e) = cli.open_webtransport_bidi_stream(&mut cli_tx, bsid, sess) {
+                        classify_h3_err("wt_open_bidi", e, &mut wt_reset_flag)?;
+                    }
                     let chunk_len = 8 + src.below(48);
                     let payload = vec![b'b'; chunk_len];
-                    let _ = cli.send_webtransport_bidi_data(&mut cli_tx, bsid, &payload, src.below(2) == 0);
-                    drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx);
+                    if let Err(e) = cli.send_webtransport_bidi_data(&mut cli_tx, bsid, &payload, src.below(2) == 0) {
+                        classify_h3_err("wt_send_bidi", e, &mut wt_reset_flag)?;
+                    }
+                    drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx)?;
                 }
             }
             3 => {
@@ -1062,10 +1083,15 @@ fn fuzz_wt_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                     return Err(format!("wt capsule 1-byte split expected 1 capsule, got {split_count}"));
                 }
                 if let Some(&sess) = sessions.last() {
-                    let _ = cli.send_capsule(&mut cli_tx, sess, &cap, false);
-                    drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx);
+                    if let Err(e) = cli.send_capsule(&mut cli_tx, sess, &cap, false) {
+                        classify_h3_err("wt_send_capsule", e, &mut wt_reset_flag)?;
+                    }
+                    drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx)?;
                     if let Capsule::Datagram { .. } = cap {
-                        let _ = decode_capsule(&cap_wire, 65_536);
+                        let (std_cap, std_n) = decode_capsule(&cap_wire, 65_536).map_err(|e| format!("wt std decode capsule: {e:?}"))?;
+                        if std_cap != cap || std_n != cap_wire.len() {
+                            return Err(format!("wt std capsule mismatch: {std_cap:?} vs {cap:?}"));
+                        }
                     }
                 }
             }
@@ -1076,46 +1102,52 @@ fn fuzz_wt_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                 next_uni_sid = next_uni_sid.saturating_add(4);
                 let mut raw_hdr = Vec::with_capacity(24);
                 let mut vbuf = [0u8; 8];
-                if let Ok(n) = encode_varint(0x54, &mut vbuf) {
-                    raw_hdr.extend_from_slice(&vbuf[..n]);
-                }
-                if let Ok(n) = encode_varint(future_sess, &mut vbuf) {
-                    raw_hdr.extend_from_slice(&vbuf[..n]);
-                }
+                let n1 = encode_varint(0x54, &mut vbuf).map_err(|e| format!("wt early uni type encode: {e:?}"))?;
+                raw_hdr.extend_from_slice(&vbuf[..n1]);
+                let n2 = encode_varint(future_sess, &mut vbuf).map_err(|e| format!("wt early sess id encode: {e:?}"))?;
+                raw_hdr.extend_from_slice(&vbuf[..n2]);
                 raw_hdr.extend_from_slice(b"early");
-                let _ = cli_tx.send_uni_stream(usid, &raw_hdr);
-                drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx);
+                cli_tx.send_uni_stream(usid, &raw_hdr).map_err(|()| "wt mem transport send_uni failed".to_string())?;
+                drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx)?;
             }
             5 => {
                 // RFC 9297 datagram over WebTransport session
                 if let Some(&sess) = sessions.last() {
-                    let _ = cli.send_datagram(&mut cli_tx, sess, b"wt-dgram");
-                    drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx);
+                    if let Err(e) = cli.send_datagram(&mut cli_tx, sess, b"wt-dgram") {
+                        classify_h3_err("wt_send_dgram", e, &mut wt_reset_flag)?;
+                    }
+                    drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx)?;
                 }
             }
             6 => {
                 // Drain WebTransport session
                 if let Some(&sess) = sessions.first() {
-                    let _ = srv.drain_webtransport_session(&mut srv_tx, sess);
-                    drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx);
+                    if let Err(e) = srv.drain_webtransport_session(&mut srv_tx, sess) {
+                        classify_h3_err("wt_drain_sess", e, &mut wt_reset_flag)?;
+                    }
+                    drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx)?;
                 }
             }
             7 => {
                 // Close WebTransport session cleanly
                 if let Some(sess) = sessions.first().copied() {
-                    let _ = cli.close_webtransport_session_with_error(&mut cli_tx, sess, (step as u32) & 0xff, b"close");
-                    drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx);
+                    if let Err(e) = cli.close_webtransport_session_with_error(&mut cli_tx, sess, (step as u32) & 0xff, b"close") {
+                        classify_h3_err("wt_close_with_err", e, &mut wt_reset_flag)?;
+                    }
+                    drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx)?;
                     cli.close_webtransport_session(&mut cli_tx, sess);
                     srv.close_webtransport_session(&mut srv_tx, sess);
-                    drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx);
+                    drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx)?;
                     sessions.remove(0);
                 }
             }
             _ => {
                 // Send flow-control credit update from server to client
                 if let Some(&sess) = sessions.last() {
-                    let _ = srv.send_capsule(&mut srv_tx, sess, &Capsule::WtMaxData { max_data: 1024 }, false);
-                    drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx);
+                    if let Err(e) = srv.send_capsule(&mut srv_tx, sess, &Capsule::WtMaxData { max_data: 1024 }, false) {
+                        classify_h3_err("wt_srv_credit", e, &mut wt_reset_flag)?;
+                    }
+                    drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx)?;
                 }
             }
         }
