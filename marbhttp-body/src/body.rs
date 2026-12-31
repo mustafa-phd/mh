@@ -1269,3 +1269,208 @@ impl<B: Body> Body for ReplayBody<B> {
         self.inner.size_hint()
     }
 }
+
+#[cfg(feature = "alloc")]
+pub(crate) enum PullRefillError<E> {
+    Body(E),
+    BufferFull,
+}
+
+#[cfg(feature = "alloc")]
+pub(crate) struct BodyPullBuf<B: Body> {
+    body: B,
+    current: Option<B::Data>,
+    cur_pos: usize,
+    buf: alloc::vec::Vec<u8>,
+    pos: usize,
+    eof: bool,
+}
+
+#[cfg(feature = "alloc")]
+impl<B: Body> BodyPullBuf<B> {
+    #[inline(always)]
+    pub(crate) const fn new(body: B) -> Self {
+        Self { body, current: None, cur_pos: 0, buf: alloc::vec::Vec::new(), pos: 0, eof: false }
+    }
+    #[inline(always)]
+    pub(crate) const fn body(&self) -> &B {
+        &self.body
+    }
+    #[inline(always)]
+    pub(crate) const fn body_mut(&mut self) -> &mut B {
+        &mut self.body
+    }
+    #[inline(always)]
+    pub(crate) fn into_body(self) -> B {
+        self.body
+    }
+    #[inline(always)]
+    pub(crate) const fn has_current(&self) -> bool {
+        self.current.is_some()
+    }
+    #[inline(always)]
+    pub(crate) const fn cur_pos(&self) -> usize {
+        self.cur_pos
+    }
+    #[inline(always)]
+    pub(crate) fn buf_len(&self) -> usize {
+        self.buf.len()
+    }
+    #[inline(always)]
+    pub(crate) const fn pos(&self) -> usize {
+        self.pos
+    }
+    #[inline(always)]
+    pub(crate) const fn is_eof(&self) -> bool {
+        self.eof
+    }
+    #[inline(always)]
+    pub(crate) fn active_slice(&self) -> &[u8] {
+        if self.pos < self.buf.len() {
+            &self.buf[self.pos..]
+        } else if let Some(ref cur) = self.current {
+            &cur.as_ref()[self.cur_pos..]
+        } else {
+            &[]
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn base_and_buffered(&self) -> (usize, &[u8]) {
+        if self.pos < self.buf.len() {
+            (self.buf.as_ptr() as usize, &self.buf[self.pos..])
+        } else if let Some(ref cur) = self.current {
+            let s = cur.as_ref();
+            (s.as_ptr() as usize, &s[self.cur_pos..])
+        } else {
+            (0, &[])
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn slice_range(&self, start: usize, end: usize) -> &[u8] {
+        if !self.buf.is_empty() {
+            &self.buf[start..end]
+        } else if let Some(ref cur) = self.current {
+            &cur.as_ref()[start..end]
+        } else {
+            &[]
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn clear_if_empty(&mut self) {
+        if self.pos >= self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        }
+        if let Some(ref cur) = self.current
+            && self.cur_pos >= cur.as_ref().len()
+        {
+            self.current = None;
+            self.cur_pos = 0;
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn advance(&mut self, n: usize, compact: bool) {
+        if self.pos < self.buf.len() {
+            self.pos += n;
+            if compact && self.pos >= self.buf.len() {
+                self.buf.clear();
+                self.pos = 0;
+            }
+        } else if self.current.is_some() {
+            self.cur_pos += n;
+            if compact {
+                self.clear_if_empty();
+            }
+        }
+    }
+    pub(crate) fn refill(&mut self, max_buf: usize, prealloc_hint: usize) -> Result<bool, PullRefillError<B::Error>> {
+        if self.pos > 0 {
+            if self.pos >= self.buf.len() {
+                self.buf.clear();
+            } else {
+                self.buf.copy_within(self.pos.., 0);
+                self.buf.truncate(self.buf.len() - self.pos);
+            }
+            self.pos = 0;
+        }
+        // If buf is empty and current still has unread bytes, spill current into buf (enforcing max_buf BEFORE copying).
+        if self.buf.is_empty()
+            && let Some(cur) = self.current.take()
+        {
+            let rem = &cur.as_ref()[self.cur_pos..];
+            if !rem.is_empty() {
+                if rem.len() >= max_buf {
+                    self.current = Some(cur);
+                    return Err(PullRefillError::BufferFull);
+                }
+                if self.buf.capacity() == 0 && prealloc_hint > 0 {
+                    self.buf.reserve(prealloc_hint.min(max_buf).max(rem.len()));
+                }
+                self.buf.extend_from_slice(rem);
+            }
+            self.cur_pos = 0;
+        }
+        // If buf is non-empty and current has leftover bytes from a previous capped spill, drain them before polling body.
+        if !self.buf.is_empty()
+            && let Some(cur) = self.current.take()
+        {
+            let rem = &cur.as_ref()[self.cur_pos..];
+            if !rem.is_empty() {
+                if self.buf.len() >= max_buf {
+                    self.current = Some(cur);
+                    return Err(PullRefillError::BufferFull);
+                }
+                let room = max_buf - self.buf.len();
+                if rem.len() <= room {
+                    self.buf.extend_from_slice(rem);
+                    self.cur_pos = 0;
+                } else {
+                    self.buf.extend_from_slice(&rem[..room]);
+                    self.cur_pos += room;
+                    self.current = Some(cur);
+                }
+                return Ok(true);
+            }
+            self.cur_pos = 0;
+        }
+        if self.buf.len() >= max_buf {
+            return Err(PullRefillError::BufferFull);
+        }
+        if self.eof {
+            return Ok(false);
+        }
+        loop {
+            match self.body.next_frame().map_err(PullRefillError::Body)? {
+                Some(BodyFrame::Data(chunk)) => {
+                    let s = chunk.as_ref();
+                    if s.is_empty() {
+                        continue;
+                    }
+                    if self.buf.is_empty() {
+                        // Zero-copy fast path: hold chunk directly without copying into heap Vec.
+                        self.current = Some(chunk);
+                        self.cur_pos = 0;
+                        return Ok(true);
+                    }
+                    let room = max_buf - self.buf.len();
+                    if self.buf.capacity() == 0 && prealloc_hint > 0 {
+                        self.buf.reserve(prealloc_hint.min(max_buf).max(s.len().min(room)));
+                    }
+                    if s.len() <= room {
+                        self.buf.extend_from_slice(s);
+                    } else {
+                        self.buf.extend_from_slice(&s[..room]);
+                        self.current = Some(chunk);
+                        self.cur_pos = room;
+                    }
+                    return Ok(true);
+                }
+                Some(BodyFrame::Trailers(_)) => {}
+                None => {
+                    self.eof = true;
+                    return Ok(false);
+                }
+            }
+        }
+    }
+}

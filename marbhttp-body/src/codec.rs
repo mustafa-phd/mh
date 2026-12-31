@@ -925,6 +925,56 @@ fn match_len_u64(buf: &[u8], a: usize, b: usize, initial: usize, max_len: usize)
 
 #[cfg(feature = "alloc")]
 #[inline(always)]
+pub(crate) fn oneshot_lz77_scan<const MAX_MISS_SHIFT: usize, const CHECK_REP0: bool>(input: &[u8], initial_rep0: usize, mut on_match: impl FnMut(usize, usize, usize, usize) -> usize) -> (usize, usize) {
+    // Compact 2 KiB stack hash table avoids allocating large streaming hash chains on fresh oneshot calls.
+    let mut htab = [0u16; 1024];
+    let (mut pos, mut anchor, mut misses, mut matched_bytes) = (0usize, 0usize, 0usize, 0usize);
+    let mut r0 = initial_rep0;
+    let end = input.len();
+    while pos + 4 <= end {
+        let v = u32::from_le_bytes([input[pos], input[pos + 1], input[pos + 2], input[pos + 3]]);
+        let h = (v.wrapping_mul(0x1e35_a7bd) >> 22) as usize;
+        let prev_slot = htab[h];
+        htab[h] = (pos + 1) as u16;
+
+        let mut best = (0usize, 0usize);
+        if CHECK_REP0 && r0 > 0 && pos >= r0 {
+            let rp = pos - r0;
+            if input[rp] == input[pos] && input[rp + 1] == input[pos + 1] && input[rp + 2] == input[pos + 2] {
+                best = (match_len_u64(input, rp, pos, 3, end - pos), r0);
+            }
+        }
+        if best.0 < 32 && prev_slot != 0 {
+            let cp = usize::from(prev_slot - 1);
+            let dist = pos - cp;
+            if dist > 0 && input[cp] == input[pos] && input[cp + 1] == input[pos + 1] && input[cp + 2] == input[pos + 2] && input[cp + 3] == input[pos + 3] {
+                let ml = match_len_u64(input, cp, pos, 4, end - pos);
+                if ml > best.0 {
+                    best = (ml, dist);
+                }
+            }
+        }
+        let (best_len, best_dist) = best;
+        if best_len >= 4 || (CHECK_REP0 && best_len >= 3 && best_dist == r0) {
+            misses = 0;
+            matched_bytes += best_len;
+            r0 = on_match(anchor, pos, best_len, best_dist);
+            if pos + 2 + 4 <= end {
+                let v1 = u32::from_le_bytes([input[pos + 1], input[pos + 2], input[pos + 3], input[pos + 4]]);
+                htab[(v1.wrapping_mul(0x1e35_a7bd) >> 22) as usize] = (pos + 2) as u16;
+            }
+            pos += best_len;
+            anchor = pos;
+        } else {
+            misses += 1;
+            pos += 1 + (misses >> 5).min(MAX_MISS_SHIFT);
+        }
+    }
+    (anchor, matched_bytes)
+}
+
+#[cfg(feature = "alloc")]
+#[inline(always)]
 fn fill_fixed(buf: &mut [u8], buf_len: &mut u8, target: usize, input: &[u8], in_pos: &mut usize) -> bool {
     let len = *buf_len as usize;
     if len >= target {

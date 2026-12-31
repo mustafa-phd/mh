@@ -1343,19 +1343,14 @@ impl<E> From<SE> for BodySseError<E> {
 ///
 /// Composes directly with `CodecBody`, `TimeoutBody`, `VerifyDigestBody`, and `RangeBody`.
 pub struct BodySse<B: crate::Body, D = SseEventDecoder> {
-    body: B,
+    pull: crate::body::BodyPullBuf<B>,
     decoder: D,
-    current: Option<B::Data>,
-    cur_pos: usize,
-    buf: alloc::vec::Vec<u8>,
-    pos: usize,
-    eof: bool,
     done: bool,
 }
 #[cfg(feature = "alloc")]
 impl<B: crate::Body + core::fmt::Debug, D: core::fmt::Debug> core::fmt::Debug for BodySse<B, D> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("BodySse").field("body", &self.body).field("decoder", &self.decoder).field("has_current", &self.current.is_some()).field("buf_len", &self.buf.len()).field("done", &self.done).finish()
+        f.debug_struct("BodySse").field("body", self.pull.body()).field("decoder", &self.decoder).field("has_current", &self.pull.has_current()).field("buf_len", &self.pull.buf_len()).field("done", &self.done).finish()
     }
 }
 #[cfg(feature = "alloc")]
@@ -1371,22 +1366,22 @@ impl<B: crate::Body, D> BodySse<B, D> {
     /// Wraps `body` and `decoder` into a streaming `Body`-backed SSE event decoder.
     #[inline]
     pub const fn new(body: B, decoder: D) -> Self {
-        Self { body, decoder, current: None, cur_pos: 0, buf: alloc::vec::Vec::new(), pos: 0, eof: false, done: false }
+        Self { pull: crate::body::BodyPullBuf::new(body), decoder, done: false }
     }
     /// Returns a shared reference to the underlying [`crate::Body`].
     #[inline(always)]
     pub const fn inner(&self) -> &B {
-        &self.body
+        self.pull.body()
     }
     /// Returns a mutable reference to the underlying [`crate::Body`].
     #[inline(always)]
     pub const fn inner_mut(&mut self) -> &mut B {
-        &mut self.body
+        self.pull.body_mut()
     }
     /// Consumes the reader and returns the underlying [`crate::Body`].
     #[inline(always)]
     pub fn into_inner(self) -> B {
-        self.body
+        self.pull.into_body()
     }
     /// Returns a shared reference to the underlying SSE decoder.
     #[inline(always)]
@@ -1412,102 +1407,12 @@ impl<B: crate::Body, D: SseStreamDecoder> BodySse<B, D> {
         self.decoder.retry()
     }
     #[inline]
-    fn advance(&mut self, n: usize) {
-        if self.pos < self.buf.len() {
-            self.pos += n;
-            if self.pos >= self.buf.len() {
-                self.buf.clear();
-                self.pos = 0;
-            }
-        } else if let Some(ref cur) = self.current {
-            self.cur_pos += n;
-            if self.cur_pos >= cur.as_ref().len() {
-                self.current = None;
-                self.cur_pos = 0;
-            }
-        }
-    }
     fn refill(&mut self) -> Result<bool, BodySseError<B::Error>> {
         let cap = self.decoder.config().max_line_bytes.saturating_add(4);
-        if self.pos > 0 {
-            if self.pos >= self.buf.len() {
-                self.buf.clear();
-            } else {
-                self.buf.copy_within(self.pos.., 0);
-                self.buf.truncate(self.buf.len() - self.pos);
-            }
-            self.pos = 0;
-        }
-        if self.buf.is_empty()
-            && let Some(cur) = self.current.take()
-        {
-            let rem = &cur.as_ref()[self.cur_pos..];
-            if !rem.is_empty() {
-                if rem.len() > cap {
-                    self.current = Some(cur);
-                    return Err(BodySseError::Sse(SE::LineTooLong));
-                }
-                self.buf.extend_from_slice(rem);
-            }
-            self.cur_pos = 0;
-        }
-        if !self.buf.is_empty()
-            && let Some(cur) = self.current.take()
-        {
-            let rem = &cur.as_ref()[self.cur_pos..];
-            if !rem.is_empty() {
-                if self.buf.len() >= cap {
-                    self.current = Some(cur);
-                    return Err(BodySseError::Sse(SE::LineTooLong));
-                }
-                let room = cap - self.buf.len();
-                if rem.len() <= room {
-                    self.buf.extend_from_slice(rem);
-                    self.cur_pos = 0;
-                } else {
-                    self.buf.extend_from_slice(&rem[..room]);
-                    self.cur_pos += room;
-                    self.current = Some(cur);
-                }
-                return Ok(true);
-            }
-            self.cur_pos = 0;
-        }
-        if self.buf.len() >= cap {
-            return Err(BodySseError::Sse(SE::LineTooLong));
-        }
-        if self.eof {
-            return Ok(false);
-        }
-        loop {
-            match self.body.next_frame().map_err(BodySseError::Body)? {
-                Some(crate::BodyFrame::Data(chunk)) => {
-                    let s = chunk.as_ref();
-                    if s.is_empty() {
-                        continue;
-                    }
-                    if self.buf.is_empty() {
-                        self.current = Some(chunk);
-                        self.cur_pos = 0;
-                        return Ok(true);
-                    }
-                    let room = cap - self.buf.len();
-                    if s.len() <= room {
-                        self.buf.extend_from_slice(s);
-                    } else {
-                        self.buf.extend_from_slice(&s[..room]);
-                        self.current = Some(chunk);
-                        self.cur_pos = room;
-                    }
-                    return Ok(true);
-                }
-                Some(crate::BodyFrame::Trailers(_)) => {}
-                None => {
-                    self.eof = true;
-                    return Ok(false);
-                }
-            }
-        }
+        self.pull.refill(cap, 0).map_err(|e| match e {
+            crate::body::PullRefillError::Body(e) => BodySseError::Body(e),
+            crate::body::PullRefillError::BufferFull => BodySseError::Sse(SE::LineTooLong),
+        })
     }
     /// Reads and returns the next complete WHATWG §9.2 [`OwnedSseEvent`], or `Ok(None)` on EOF.
     pub fn next_event(&mut self) -> Result<Option<OwnedSseEvent>, BodySseError<B::Error>> {
@@ -1520,15 +1425,8 @@ impl<B: crate::Body, D: SseStreamDecoder> BodySse<B, D> {
             return Ok(false);
         }
         loop {
-            let slice = if self.pos < self.buf.len() {
-                &self.buf[self.pos..]
-            } else if let Some(ref cur) = self.current {
-                &cur.as_ref()[self.cur_pos..]
-            } else {
-                &[]
-            };
-            let (dispatched, consumed) = self.decoder.step_into(slice, out)?;
-            self.advance(consumed);
+            let (dispatched, consumed) = self.decoder.step_into(self.pull.active_slice(), out)?;
+            self.pull.advance(consumed, true);
             if dispatched {
                 return Ok(true);
             }
