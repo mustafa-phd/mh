@@ -7,7 +7,7 @@ items! {
     use marbhttp_h2::{encode_frame, huffman_decode, huffman_encode, parse_frame, validate_h2_request, validate_h2_response, validate_h2_trailers, ErrorCode, Frame, FrameHeader, FrameType, H2Config, H2Connection, H2Event, HeaderBlockScratch, HpackDecoder, HpackEncoder, StreamPriority, CLIENT_PREFACE, MIN_MAX_FRAME_SIZE};
     use marbhttp_h3::{decode_capsule, decode_varint, decode_varint_minimal, encode_capsule, encode_encoder_instruction, encode_h3_frame, encode_varint, parse_h3_frame, validate_h3_request, validate_h3_response, validate_h3_trailers, Capsule, H3Config, H3Connection, H3Error, H3Frame, H3Priority, QpackDecodeStatus, QpackDecoder, QpackEncoder, QpackEncoderInstruction, QpackScratch};
     use marbhttp_header::{cache::{calculate_age, calculate_freshness_lifetime, is_heuristically_cacheable_status, vary_matches, CacheOptions, CachePolicy, CacheRequest, CacheResponse, ExpiresHeader}, cond::{if_match, if_none_match, parse_cache_control, parse_etag, parse_http_date}, lazy, media::{parse_accept_encoding, parse_media_type, AcceptEncoding}, range::{parse_byte_ranges_into, parse_content_range, parse_if_range, resolve_byte_ranges, ByteRangeSpec, ContentRange, IfRange, ResolvedByteRange}, span::{self, Request as SpanReq, Response as SpanResp, SecureConfig, SecureResponseStatus, SecureStatus}, uri::{parse_authority_bytes, parse_target_bytes, parse_target_with_browser, TargetForm}};
-    use marbhttp_header_secure::{base64, cookie::{domain_matches, path_matches, parse_cookies, parse_set_cookie, CookieJar, CookieJarLimits, CookieRequestContext, SameSite}, cors::{AccessControlAllowOrigin, CorsAllowedOrigins, CorsPolicy, CorsRejectReason}, digest::{encode_digests, encode_want_digests, ContentDigest, DigestEntry, DigestPreference, ReprDigest, WantContentDigest, WantReprDigest}, http_sig::{encode_signature, encode_signature_base, encode_signature_input, parse_signature, parse_signature_input, ComponentId, DerivedComponent, HttpSigError, SignatureParams}, sfv, SliceSink, Span};
+    use marbhttp_header_secure::{base64, cdn_cache::{CacheStatus, CdnCacheControl, NoVarySearch}, cookie::{domain_matches, path_matches, parse_cookies, parse_set_cookie, CookieJar, CookieJarLimits, CookieRequestContext, SameSite}, cors::{AccessControlAllowOrigin, CompiledCorsPolicy, CorsAllowedOrigins, CorsPolicy, CorsRejectReason}, digest::{encode_digests, encode_want_digests, ContentDigest, DigestEntry, DigestPreference, ReprDigest, WantContentDigest, WantReprDigest}, http_sig::{encode_signature, encode_signature_base, encode_signature_input, parse_signature, parse_signature_input, ComponentId, DerivedComponent, HttpSigError, SignatureParams}, sfv, SliceSink, Span};
     use std::{collections::HashMap, fs, io::Write, net::{TcpListener, TcpStream}, path::{Path, PathBuf}, process::{Command, ExitCode}, sync::{atomic::{AtomicBool, Ordering}, Arc}, thread};
     type HeaderList<'a> = &'a [(&'a [u8], &'a [u8])];
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -250,6 +250,14 @@ items! {
         let pol_priv_in_priv = CachePolicy::with_options(&req, &CacheResponse::new(200, &resp_priv_hdrs), CacheOptions::private(), req_t, resp_t);
         let pol_nostore = CachePolicy::with_options(&req, &CacheResponse::new(200, &resp_nostore_hdrs), CacheOptions::shared(), req_t, resp_t);
         let pol_nocache = CachePolicy::with_options(&req, &CacheResponse::new(200, &resp_nocache_hdrs), CacheOptions::shared(), req_t, resp_t);
+        let cdn_cc = CdnCacheControl::parse(b"max-age=600, stale-while-revalidate=30, must-revalidate").ok();
+        let mut cdn_buf = [0u8; 128];
+        let cdn_rt_ok = cdn_cc.is_some_and(|cc| {
+            let mut sink = SliceSink::new(&mut cdn_buf);
+            cc.max_age == Some(600) && cc.must_revalidate && cc.encode(&mut sink).is_ok() && CdnCacheControl::parse(sink.as_slice()) == Ok(cc)
+        });
+        let cs_ok = CacheStatus::parse(b"OriginCache; hit; ttl=45, \"CDN Edge\"; fwd=miss; fwd-status=200; stored").is_ok();
+        let nvs_ok = NoVarySearch::parse(b"params=(\"utm_source\")").is_ok_and(|nvs| nvs.ignores_param(b"utm_source") && !nvs.ignores_param(b"id"));
         r.check_all(s, &[
             ("s_maxage_overrides_max_age_shared", calculate_freshness_lifetime(cc_smax, 200, None, ExpiresHeader::Absent, None, resp_t, &CacheOptions::shared()) == 120, "s-maxage shared"),
             ("s_maxage_ignored_private", calculate_freshness_lifetime(cc_smax, 200, None, ExpiresHeader::Absent, None, resp_t, &CacheOptions::private()) == 60, "s-maxage private"),
@@ -262,6 +270,9 @@ items! {
             ("vary_star_never_matches", !vary_matches(&[b"*"], &[(b"accept-encoding", b"gzip")], &[(b"accept-encoding", b"gzip")]), "Vary: *"),
             ("vary_header_match_and_mismatch", vary_matches(&[b"Accept-Encoding"], &[(b"accept-encoding", b"gzip")], &[(b"accept-encoding", b"gzip")]) && !vary_matches(&[b"Accept-Encoding"], &[(b"accept-encoding", b"gzip")], &[(b"accept-encoding", b"br")]), "Vary match"),
             ("heuristic_cacheable_status_codes", is_heuristically_cacheable_status(200) && is_heuristically_cacheable_status(301) && !is_heuristically_cacheable_status(500), "heuristic status"),
+            ("rfc9213_cdn_cache_control_rt", cdn_rt_ok, "CDN-Cache-Control RT"),
+            ("rfc9211_cache_status_parse", cs_ok, "Cache-Status parse"),
+            ("no_vary_search_param_match", nvs_ok, "No-Vary-Search match"),
         ]);
     }
 
@@ -290,10 +301,18 @@ items! {
             .with_max_age(600);
         let wild_cred_cors = CorsPolicy::new(CorsAllowedOrigins::Any).with_credentials(true);
         let open_cors = CorsPolicy::new(CorsAllowedOrigins::Any);
+        let exact_compiled: CompiledCorsPolicy<'_> = exact_cors.compile();
+        let wild_cred_compiled: CompiledCorsPolicy<'_> = wild_cred_cors.compile();
+        let open_compiled: CompiledCorsPolicy<'_> = open_cors.compile();
         let preflight_ok = exact_cors.evaluate_preflight(Some(b"https://app.example.com"), Some(b"POST"), Some(b"Content-Type, Authorization"));
         let preflight_bad_origin = exact_cors.evaluate_preflight(Some(b"https://evil.example"), Some(b"POST"), Some(b"Content-Type"));
         let preflight_bad_method = exact_cors.evaluate_preflight(Some(b"https://app.example.com"), Some(b"DELETE"), None);
         let actual_open = open_cors.evaluate_actual(Some(b"https://any.example"));
+        let compiled_parity_ok = exact_compiled.evaluate_preflight(Some(b"https://app.example.com"), Some(b"POST"), Some(b"Content-Type, Authorization")) == preflight_ok
+            && exact_compiled.evaluate_preflight(Some(b"https://evil.example"), Some(b"POST"), Some(b"Content-Type")) == preflight_bad_origin
+            && exact_compiled.evaluate_preflight(Some(b"https://app.example.com"), Some(b"DELETE"), None) == preflight_bad_method
+            && wild_cred_compiled.evaluate_actual(Some(b"https://app.example.com")) == Err(CorsRejectReason::WildcardWithCredentials)
+            && open_compiled.evaluate_actual(Some(b"https://any.example")) == actual_open;
         let expected_origin = marbhttp_header_secure::cors::parse_origin(b"https://app.example.com").ok();
         r.check_all(s, &[
             ("cookie_domain_matches_rfc6265", domain_matches(b"sub.example.com", b"example.com") && domain_matches(b"example.com", b"example.com") && !domain_matches(b"badexample.com", b"example.com"), "domain match"),
@@ -303,6 +322,7 @@ items! {
             ("cors_exact_origin_preflight_allow", preflight_ok.is_ok_and(|d| expected_origin.is_some_and(|orig| d.allow_origin == AccessControlAllowOrigin::Origin(orig)) && d.vary_origin && d.allow_credentials), "CORS preflight allow"),
             ("cors_exact_origin_rejects_foreign_and_method", preflight_bad_origin.is_err() && preflight_bad_method.is_err(), "CORS preflight reject"),
             ("cors_open_actual_no_vary", actual_open.is_ok_and(|d| d.allow_origin == AccessControlAllowOrigin::Any && !d.vary_origin && !d.allow_credentials), "CORS open actual"),
+            ("cors_compiled_policy_parity", compiled_parity_ok, "CompiledCorsPolicy parity"),
         ]);
     }
 
@@ -1413,7 +1433,9 @@ items! {
             return 0;
         }
         let wild_cred = CorsPolicy::new(CorsAllowedOrigins::Any).with_credentials(true);
+        let wild_cred_compiled = wild_cred.compile();
         let wild_open = CorsPolicy::new(CorsAllowedOrigins::Any);
+        let wild_open_compiled = wild_open.compile();
         let mut allowed_methods = marbhttp_header_secure::cors::CorsMethodMask::EMPTY;
         allowed_methods.insert(marbhttp_header_secure::cors::CorsMethod::Get);
         allowed_methods.insert(marbhttp_header_secure::cors::CorsMethod::Post);
@@ -1425,17 +1447,27 @@ items! {
             let ob = orig.as_bytes();
             let has_ctl_or_space = ob.iter().any(|&b| b <= 0x20);
             if orig == "*" {
-                if wild_cred.evaluate_actual(Some(b"https://wpt.example")) != Err(CorsRejectReason::WildcardWithCredentials) {
+                if wild_cred.evaluate_actual(Some(b"https://wpt.example")) != Err(CorsRejectReason::WildcardWithCredentials)
+                    || wild_cred_compiled.evaluate_actual(Some(b"https://wpt.example")) != Err(CorsRejectReason::WildcardWithCredentials)
+                {
                     invariants_ok = false;
                 }
-                if !wild_open.evaluate_actual(Some(b"https://wpt.example")).is_ok_and(|d| d.allow_origin == AccessControlAllowOrigin::Any && !d.vary_origin && !d.allow_credentials) {
+                let open_dec = wild_open.evaluate_actual(Some(b"https://wpt.example"));
+                if !open_dec.is_ok_and(|d| d.allow_origin == AccessControlAllowOrigin::Any && !d.vary_origin && !d.allow_credentials)
+                    || wild_open_compiled.evaluate_actual(Some(b"https://wpt.example")) != open_dec
+                {
                     invariants_ok = false;
                 }
                 continue;
             }
             if orig == "null" {
                 let exact_non_null = CorsPolicy::new(CorsAllowedOrigins::Exact(b"https://wpt.example")).with_credentials(true);
-                if exact_non_null.evaluate_actual(Some(b"null")).is_ok() || wild_cred.evaluate_actual(Some(b"null")) != Err(CorsRejectReason::WildcardWithCredentials) {
+                let exact_non_null_compiled = exact_non_null.compile();
+                if exact_non_null.evaluate_actual(Some(b"null")).is_ok()
+                    || exact_non_null_compiled.evaluate_actual(Some(b"null")).is_ok()
+                    || wild_cred.evaluate_actual(Some(b"null")) != Err(CorsRejectReason::WildcardWithCredentials)
+                    || wild_cred_compiled.evaluate_actual(Some(b"null")) != Err(CorsRejectReason::WildcardWithCredentials)
+                {
                     invariants_ok = false;
                 }
                 continue;
@@ -1450,12 +1482,20 @@ items! {
             if let Ok(parsed_orig) = parsed {
                 valid_origins += 1;
                 let exact = CorsPolicy::new(CorsAllowedOrigins::Exact(ob)).with_credentials(true).with_methods(allowed_methods).with_headers(&allowed_hdrs).with_max_age(300);
-                let ok_actual = exact.evaluate_actual(Some(ob)).is_ok_and(|d| d.allow_origin == AccessControlAllowOrigin::Origin(parsed_orig) && d.vary_origin && d.allow_credentials);
-                let rej_foreign = exact.evaluate_actual(Some(b"https://foreign.invalid")).is_err();
-                let rej_wild = wild_cred.evaluate_actual(Some(ob)) == Err(CorsRejectReason::WildcardWithCredentials);
-                let ok_pre = exact.evaluate_preflight(Some(ob), Some(b"POST"), Some(b"Content-Type, X-Custom")).is_ok_and(|d| d.vary_origin && d.allow_credentials);
-                let rej_pre_method = exact.evaluate_preflight(Some(ob), Some(b"DELETE"), Some(b"Content-Type")).is_err();
-                let rej_pre_hdr = exact.evaluate_preflight(Some(ob), Some(b"POST"), Some(b"X-Forbidden")).is_err();
+                let exact_compiled = exact.compile();
+                let dec_actual = exact.evaluate_actual(Some(ob));
+                let ok_actual = dec_actual.is_ok_and(|d| d.allow_origin == AccessControlAllowOrigin::Origin(parsed_orig) && d.vary_origin && d.allow_credentials)
+                    && exact_compiled.evaluate_actual(Some(ob)) == dec_actual;
+                let rej_foreign = exact.evaluate_actual(Some(b"https://foreign.invalid")).is_err() && exact_compiled.evaluate_actual(Some(b"https://foreign.invalid")).is_err();
+                let rej_wild = wild_cred.evaluate_actual(Some(ob)) == Err(CorsRejectReason::WildcardWithCredentials)
+                    && wild_cred_compiled.evaluate_actual(Some(ob)) == Err(CorsRejectReason::WildcardWithCredentials);
+                let dec_pre = exact.evaluate_preflight(Some(ob), Some(b"POST"), Some(b"Content-Type, X-Custom"));
+                let ok_pre = dec_pre.is_ok_and(|d| d.vary_origin && d.allow_credentials)
+                    && exact_compiled.evaluate_preflight(Some(ob), Some(b"POST"), Some(b"Content-Type, X-Custom")) == dec_pre;
+                let rej_pre_method = exact.evaluate_preflight(Some(ob), Some(b"DELETE"), Some(b"Content-Type")).is_err()
+                    && exact_compiled.evaluate_preflight(Some(ob), Some(b"DELETE"), Some(b"Content-Type")).is_err();
+                let rej_pre_hdr = exact.evaluate_preflight(Some(ob), Some(b"POST"), Some(b"X-Forbidden")).is_err()
+                    && exact_compiled.evaluate_preflight(Some(ob), Some(b"POST"), Some(b"X-Forbidden")).is_err();
                 preflight_checked += 1;
                 if !(ok_actual && rej_foreign && rej_wild && ok_pre && rej_pre_method && rej_pre_hdr) {
                     invariants_ok = false;
@@ -1463,10 +1503,11 @@ items! {
             }
         }
         let sample_policy = CorsPolicy::new(CorsAllowedOrigins::Exact(b"https://wpt.example")).with_methods(allowed_methods).with_headers(&allowed_hdrs);
+        let sample_compiled = sample_policy.compile();
         for m in &req_methods {
             let mb = m.as_bytes();
             let res = sample_policy.evaluate_preflight(Some(b"https://wpt.example"), Some(mb), None);
-            if mb.iter().any(|&b| b <= 0x20) && res.is_ok() {
+            if res != sample_compiled.evaluate_preflight(Some(b"https://wpt.example"), Some(mb), None) || (mb.iter().any(|&b| b <= 0x20) && res.is_ok()) {
                 invariants_ok = false;
             }
             preflight_checked += 1;
@@ -1474,7 +1515,7 @@ items! {
         for h in &req_headers {
             let hb = h.as_bytes();
             let res = sample_policy.evaluate_preflight(Some(b"https://wpt.example"), Some(b"GET"), Some(hb));
-            if hb.iter().any(|&b| b == 0 || b == b'\r' || b == b'\n') && res.is_ok() {
+            if res != sample_compiled.evaluate_preflight(Some(b"https://wpt.example"), Some(b"GET"), Some(hb)) || (hb.iter().any(|&b| b == 0 || b == b'\r' || b == b'\n') && res.is_ok()) {
                 invariants_ok = false;
             }
             preflight_checked += 1;
@@ -1519,12 +1560,14 @@ items! {
         let mut vary_cases = 0usize;
         let mut age_cases = 0usize;
         let mut expires_cases = 0usize;
+        let mut cdn_cases = 0usize;
         let mut invariants_ok = true;
         let (req_t, resp_t) = (1_700_000_000u64, 1_700_000_002u64);
         let req = CacheRequest::new(b"GET", b"https://cache-tests.example/resource", &[(b"accept-encoding", b"gzip"), (b"accept-language", b"en")]);
         for f in sorted_paths(&tests_dir, |p| matches!(p.extension().and_then(|x| x.to_str()), Some("mjs" | "json"))) {
             let Ok(text) = fs::read_to_string(&f) else { continue };
             let (mut extracted_cc, mut extracted_vary, mut extracted_age, mut extracted_expires, mut extracted_pragma) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let (mut extracted_cdn_cc, mut extracted_cache_status, mut extracted_nvs) = (Vec::new(), Vec::new(), Vec::new());
             let mut pairs = Vec::new();
             for line in text.lines() {
                 pairs.clear();
@@ -1532,6 +1575,12 @@ items! {
                 for (k, v) in &pairs {
                     if k.eq_ignore_ascii_case("cache-control") {
                         extracted_cc.push(v.clone());
+                    } else if k.eq_ignore_ascii_case("cdn-cache-control") {
+                        extracted_cdn_cc.push(v.clone());
+                    } else if k.eq_ignore_ascii_case("cache-status") {
+                        extracted_cache_status.push(v.clone());
+                    } else if k.eq_ignore_ascii_case("no-vary-search") {
+                        extracted_nvs.push(v.clone());
                     } else if k.eq_ignore_ascii_case("vary") {
                         extracted_vary.push(v.clone());
                     } else if k.eq_ignore_ascii_case("age") {
@@ -1637,11 +1686,44 @@ items! {
                     }
                 }
             }
+            for cdn_val in &extracted_cdn_cc {
+                cases += 1;
+                cdn_cases += 1;
+                if let Ok(cdn_cc) = CdnCacheControl::parse(cdn_val.as_bytes()) {
+                    let mut buf = [0u8; 256];
+                    let mut sink = SliceSink::new(&mut buf);
+                    if cdn_cc.encode(&mut sink).is_ok() && CdnCacheControl::parse(sink.as_slice()) != Ok(cdn_cc) {
+                        invariants_ok = false;
+                    }
+                }
+            }
+            for cs_val in &extracted_cache_status {
+                cases += 1;
+                cdn_cases += 1;
+                if let Ok(cs) = CacheStatus::parse(cs_val.as_bytes()) {
+                    let mut buf = [0u8; 256];
+                    let mut sink = SliceSink::new(&mut buf);
+                    if cs.encode(&mut sink).is_ok() && CacheStatus::parse(sink.as_slice()).is_err() {
+                        invariants_ok = false;
+                    }
+                }
+            }
+            for nvs_val in &extracted_nvs {
+                cases += 1;
+                cdn_cases += 1;
+                if let Ok(nvs) = NoVarySearch::parse(nvs_val.as_bytes()) {
+                    let mut buf = [0u8; 256];
+                    let mut sink = SliceSink::new(&mut buf);
+                    if nvs.encode(&mut sink).is_ok() && NoVarySearch::parse(sink.as_slice()).is_err() {
+                        invariants_ok = false;
+                    }
+                }
+            }
         }
         if cases > 0 {
             r.check("corpora_cache_tests", "http_cache_tests_rfc9111_vectors", invariants_ok, "cache-tests RFC 9111 policy mismatch");
             if !r.quiet_stdout {
-                println!("  [corpora] cache-tests: executed_vectors={cases} vary={vary_cases} age={age_cases} expires={expires_cases}");
+                println!("  [corpora] cache-tests: executed_vectors={cases} vary={vary_cases} age={age_cases} expires={expires_cases} cdn={cdn_cases}");
             }
         }
         cases
@@ -1654,12 +1736,16 @@ items! {
         let wpt_cc_dir = dir.join("wpt-cookies-cors");
         if wpt_cc_dir.is_dir() {
             let cookies_dir = wpt_cc_dir.join("cookies");
+            let cors_dir = wpt_cc_dir.join("cors");
             if cookies_dir.is_dir() {
                 let _ = run_wpt_cookies_corpus(r, &cookies_dir);
+            } else {
+                let _ = run_wpt_cookies_corpus(r, &wpt_cc_dir);
             }
-            let cors_dir = wpt_cc_dir.join("cors");
             if cors_dir.is_dir() {
                 let _ = run_wpt_cors_corpus(r, &cors_dir);
+            } else {
+                let _ = run_wpt_cors_corpus(r, &wpt_cc_dir);
             }
         }
     }
@@ -1782,7 +1868,7 @@ mod tests {
                 ("wpt-cookies-cors/cookies/attributes/sample.headers", "Set-Cookie: sid=abc; Path=/; Secure; HttpOnly; SameSite=Strict\nSet-Cookie: __Host-k=1; Path=/; Secure\nSet-Cookie: __Host-bad=1; Domain=web.example.test; Path=/; Secure\nSet-Cookie: __Host-p=1; Path=/; Secure; SameSite=None; Partitioned\nSet-Cookie: del=0; Max-Age=0\n"),
                 ("wpt-cookies-cors/cookies/attributes/sample.json", r#"[{"cookie":"a=1; SameSite=Lax"},{"cookie":"bad=1\r\nX-Evil: 1"}]"#),
                 ("wpt-cookies-cors/cors/resources/sample.headers", "Origin: https://app.example.test\nOrigin: null\nAccess-Control-Allow-Origin: *\nAccess-Control-Request-Method: POST\nAccess-Control-Request-Headers: Content-Type, X-Custom\n"),
-                ("cache-tests/tests/cc-response.mjs", "export default { tests: [{ response_headers: [['Cache-Control', 'no-store'], ['Cache-Control', 'private, max-age=60, must-revalidate'], ['Cache-Control', 'no-cache, max-age=30'], ['Cache-Control', 'public, s-maxage=120'], ['Vary', '*'], ['Vary', 'Accept-Encoding'], ['Age', '15'], ['Expires', '0'], ['Expires', 'Wed, 21 Oct 2015 07:28:00 GMT'], ['Pragma', 'no-cache']] }] }\n"),
+                ("cache-tests/tests/cc-response.mjs", "export default { tests: [{ response_headers: [['Cache-Control', 'no-store'], ['Cache-Control', 'private, max-age=60, must-revalidate'], ['Cache-Control', 'no-cache, max-age=30'], ['Cache-Control', 'public, s-maxage=120'], ['CDN-Cache-Control', 'max-age=300, must-revalidate'], ['Cache-Status', 'OriginCache; hit; ttl=45'], ['No-Vary-Search', 'params=(\"utm_source\")'], ['Vary', '*'], ['Vary', 'Accept-Encoding'], ['Age', '15'], ['Expires', '0'], ['Expires', 'Wed, 21 Oct 2015 07:28:00 GMT'], ['Pragma', 'no-cache']] }] }\n"),
                 ("h3spec/HTTP3Error.hs", concat!(
                     "\nillegalHeader0 = \"\\x00\\x00\\xd1\\xd7\\xc1\"\n",
                     "illegalHeader1 = \"\\x00\\x00\\xd1\"\n",
