@@ -3761,6 +3761,7 @@ pub fn verify_static_protocol_invariants() -> Result<(), String> {
     let init_hdr = QuicPacketHeader::Initial { version: QUIC_VERSION_1, dcid: &dcid, scid: &scid, token: &[], payload_len: 120, pn_len: 1 };
     let z_hdr = QuicPacketHeader::ZeroRtt { version: QUIC_VERSION_1, dcid: &dcid, scid: &scid, payload_len: 32, pn_len: 1 };
     let hs_hdr = QuicPacketHeader::Handshake { version: QUIC_VERSION_1, dcid: &dcid, scid: &scid, payload_len: 32, pn_len: 1 };
+    let sh_hdr0 = QuicPacketHeader::ShortOneRtt { spin_bit: false, key_phase: false, pn_len: 1, dcid: &dcid };
     let sh_hdr = QuicPacketHeader::ShortOneRtt { spin_bit: false, key_phase: true, pn_len: 1, dcid: &dcid };
     for policy in [ZeroRttPolicy::RejectNonIdempotent, ZeroRttPolicy::AllowAll, ZeroRttPolicy::Disabled] {
         let mut ql = QuicLifecycle::new(policy);
@@ -3784,6 +3785,8 @@ pub fn verify_static_protocol_invariants() -> Result<(), String> {
         dbg_ctx("ql hs", ql.on_client_handshake(&hs_hdr))?;
         dbg_ctx("ql confirm", ql.confirm_handshake())?;
         ensure!(ql.level() == EncryptionLevel::OneRtt && ql.handshake_confirmed() && ql.address_validated() && ql.remaining_amplification_budget() == u64::MAX && ql.check_method_allowed(b"POST").is_ok(), "ql 1rtt");
+        ceq("ql short early flip", &ql.on_short_header(&sh_hdr), &Err(H3Error::InvalidEncryptionState))?;
+        ensure!(!dbg_ctx("ql short0", ql.on_short_header(&sh_hdr0))? && ql.key_updates() == 0, "ql initial 1rtt phase 0");
         ensure!(dbg_ctx("ql short", ql.on_short_header(&sh_hdr))? && ql.key_updates() == 1, "ql key phase flip");
         dbg_ctx("ql path chal", ql.on_path_challenge())?;
         dbg_ctx("ql path resp", ql.on_path_response_migrated())?;
