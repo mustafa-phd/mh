@@ -31,7 +31,7 @@ use crate::{
 pub use crate::{h2c, sched::PriorityScheduler};
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 use marbhttp_header_secure::{
-    binary_http::{next_intmap_seed, BoundedIdSet, IntMap, IntSet},
+    binary_http::{next_intmap_seed, BodyTracker, BoundedIdSet, IntMap, IntSet},
     ByteSink, SecureConfig,
 };
 
@@ -407,6 +407,9 @@ pub(crate) struct ColdQueues {
     pub(super) pending_priorities: IntMap<StreamPriority>,
     pub(super) pending_priority_min_sid: u32,
     pub(crate) stream_recv_windows: IntMap<StreamRecvWindow>,
+    pub(crate) stream_pending_release: IntMap<u32>,
+    pub(super) out_body_remaining: IntMap<u64>,
+    pub(super) large_in_bodies: IntMap<BodyTracker>,
     pub(crate) pending_local_settings: VecDeque<PendingLocalSettings>,
     pub(super) local_reset_streams: BoundedIdSet,
     pub(super) peer_reset_streams: BoundedIdSet,
@@ -419,6 +422,11 @@ pub(crate) struct ColdQueues {
     pub(super) queued_goaway_last_stream_id: u32,
     pub(super) local_goaway_fatal: bool,
     pub(super) queued_goaway_fatal: bool,
+    pub(super) local_open_streams: u32,
+    pub(super) active_max_frame_size: Option<u32>,
+    pub(super) active_max_concurrent_streams: Option<u32>,
+    pub(super) active_max_header_list_size: Option<u32>,
+    pub(crate) active_initial_window_size: Option<u32>,
     window_epoch: u64,
     pub(crate) active_conn_recv_window: u32,
     pub(crate) pending_conn_release: u32,
@@ -444,6 +452,9 @@ impl ColdQueues {
         Self {
             pending_priorities: IntMap::with_seed(seed),
             stream_recv_windows: IntMap::with_seed(seed),
+            stream_pending_release: IntMap::with_seed(seed),
+            out_body_remaining: IntMap::with_seed(seed),
+            large_in_bodies: IntMap::with_seed(seed),
             local_reset_streams: BoundedIdSet::with_seed(seed),
             peer_reset_streams: BoundedIdSet::with_seed(seed),
             hash_seed: seed,
@@ -645,7 +656,6 @@ pub struct H2Connection {
     pub(crate) cold: Option<Box<ColdQueues>>,
     pub(crate) last_remote_stream_id: u32,
     pub(super) last_local_stream_id: u32,
-    pub(super) local_open_streams: u32,
     pub(super) remote_open_streams: u32,
     pub(crate) conn_recv_window: i32,
     pub(super) conn_send_window: i32,
@@ -654,10 +664,6 @@ pub struct H2Connection {
     pub(super) remote_initial_window_size: u32,
     pub(super) remote_max_frame_size: u32,
     pub(super) remote_max_header_list_size: u32,
-    pub(super) active_max_frame_size: u32,
-    pub(super) active_max_concurrent_streams: u32,
-    pub(super) active_max_header_list_size: u32,
-    pub(crate) active_initial_window_size: u32,
     pub(super) remote_header_table_size: u32,
     pub(super) remote_max_concurrent_streams: u32,
     pub(crate) local_goaway_last_stream_id: u32,
@@ -765,7 +771,7 @@ impl H2Connection {
     #[cold]
     #[inline(never)]
     fn next_padding_rand(&mut self) -> u64 {
-        let seed = self.streams.hash_seed();
+        let seed = self.stream_hash_seed();
         let c = self.cold_mut();
         if c.padding_rng_state == 0 {
             let init = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -859,7 +865,6 @@ impl H2Connection {
         }
         self.last_remote_stream_id = 0;
         self.last_local_stream_id = 0;
-        self.local_open_streams = 0;
         self.remote_open_streams = 0;
         self.conn_recv_window = self.config.initial_connection_window_size as i32;
         self.conn_send_window = DEFAULT_INITIAL_WINDOW_SIZE as i32;
@@ -868,10 +873,6 @@ impl H2Connection {
         self.remote_initial_window_size = DEFAULT_INITIAL_WINDOW_SIZE;
         self.remote_max_frame_size = MIN_MAX_FRAME_SIZE;
         self.remote_max_header_list_size = 0;
-        self.active_max_frame_size = self.config.max_frame_size;
-        self.active_max_concurrent_streams = self.config.max_concurrent_streams;
-        self.active_max_header_list_size = self.config.max_header_list_size.min(u32::MAX as usize) as u32;
-        self.active_initial_window_size = self.config.initial_window_size;
         self.remote_header_table_size = DEFAULT_HEADER_TABLE_SIZE.min(enc_cap) as u32;
         self.remote_max_concurrent_streams = 0;
         self.local_goaway_last_stream_id = GOAWAY_NONE;
@@ -881,9 +882,9 @@ impl H2Connection {
         self.flags = flags;
     }
     #[inline]
-    fn new_inner(config: H2Config, streams: StreamTable, hpack: HpackDecoder) -> Self {
+    fn new_inner(config: H2Config, hpack: HpackDecoder) -> Self {
         let (config, enc_cap, flags) = Self::normalize_config(config);
-        let mut streams = streams;
+        let mut streams = StreamTable::new();
         streams.set_retain_cap(config.max_concurrent_streams);
         Self {
             hpack,
@@ -894,7 +895,6 @@ impl H2Connection {
             cold: None,
             last_remote_stream_id: 0,
             last_local_stream_id: 0,
-            local_open_streams: 0,
             remote_open_streams: 0,
             conn_recv_window: config.initial_connection_window_size as i32,
             conn_send_window: DEFAULT_INITIAL_WINDOW_SIZE as i32,
@@ -903,10 +903,6 @@ impl H2Connection {
             remote_initial_window_size: DEFAULT_INITIAL_WINDOW_SIZE,
             remote_max_frame_size: MIN_MAX_FRAME_SIZE,
             remote_max_header_list_size: 0,
-            active_max_frame_size: config.max_frame_size,
-            active_max_concurrent_streams: config.max_concurrent_streams,
-            active_max_header_list_size: config.max_header_list_size.min(u32::MAX as usize) as u32,
-            active_initial_window_size: config.initial_window_size,
             remote_header_table_size: DEFAULT_HEADER_TABLE_SIZE.min(enc_cap) as u32,
             remote_max_concurrent_streams: 0,
             local_goaway_last_stream_id: GOAWAY_NONE,
@@ -922,14 +918,13 @@ impl H2Connection {
     pub fn new(config: H2Config) -> Self {
         let seed = next_intmap_seed();
         let hpack = HpackDecoder::with_seed(config.header_table_size, seed);
-        let stream_seed = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x517C_C1B7_2722_0A95;
-        Self::new_inner(config, StreamTable::with_hash_seed(stream_seed), hpack)
+        Self::new_inner(config, hpack)
     }
     /// Creates a new [`H2Connection`] with an explicit `no_std` CSPRNG hash seed for HashDoS resistance parity with [`marbhttp_header_secure::HeaderMap::with_seed`].
     #[inline]
     pub fn with_seed(config: H2Config, seed: u64) -> Self {
         let hpack = HpackDecoder::with_seed(config.header_table_size, seed);
-        Self::new_inner(config, StreamTable::with_hash_seed(seed), hpack)
+        Self::new_inner(config, hpack)
     }
     /// Creates a new client-role [`H2Connection`].
     pub fn new_client(config: H2Config) -> Self {
@@ -1059,6 +1054,15 @@ impl H2Connection {
             if !c.stream_recv_windows.is_empty() {
                 c.stream_recv_windows.remove(sid as u64);
             }
+            if !c.stream_pending_release.is_empty() {
+                c.stream_pending_release.remove(sid as u64);
+            }
+            if !c.out_body_remaining.is_empty() {
+                c.out_body_remaining.remove(sid as u64);
+            }
+            if !c.large_in_bodies.is_empty() {
+                c.large_in_bodies.remove(sid as u64);
+            }
             if let Some(cap) = c.capsules.as_deref_mut() {
                 if !cap.capsule_readers.is_empty()
                     && let Some(r) = cap.capsule_readers.remove(sid as u64)
@@ -1072,19 +1076,48 @@ impl H2Connection {
         }
     }
     #[inline(always)]
+    pub(crate) fn active_max_frame_size(&self) -> u32 {
+        self.cold.as_deref().and_then(|c| c.active_max_frame_size).unwrap_or(self.config.max_frame_size)
+    }
+    #[inline(always)]
+    pub(crate) fn active_max_concurrent_streams(&self) -> u32 {
+        self.cold.as_deref().and_then(|c| c.active_max_concurrent_streams).unwrap_or(self.config.max_concurrent_streams)
+    }
+    #[inline(always)]
+    pub(crate) fn active_max_header_list_size(&self) -> u32 {
+        self.cold.as_deref().and_then(|c| c.active_max_header_list_size).unwrap_or_else(|| self.config.max_header_list_size.min(u32::MAX as usize) as u32)
+    }
+    #[inline(always)]
+    pub(crate) fn active_initial_window_size(&self) -> u32 {
+        self.cold.as_deref().and_then(|c| c.active_initial_window_size).unwrap_or(self.config.initial_window_size)
+    }
+    #[inline(always)]
+    pub(super) fn local_open_streams(&self) -> u32 {
+        self.cold.as_deref().map_or(0, |c| c.local_open_streams)
+    }
+    #[inline(always)]
+    pub(crate) fn stream_hash_seed(&self) -> u64 {
+        let s = self.hpack.hash_seed();
+        if s == 0 {
+            0
+        } else {
+            s.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x517C_C1B7_2722_0A95
+        }
+    }
+    #[inline(always)]
     pub(super) fn inc_open_stream(&mut self, sid: u32) {
         if self.is_peer_initiated(sid) {
             self.remote_open_streams += 1;
         } else {
-            self.local_open_streams += 1;
+            self.cold_mut().local_open_streams += 1;
         }
     }
     #[inline(always)]
     pub(super) fn dec_open_stream(&mut self, sid: u32) {
         if self.is_peer_initiated(sid) {
             self.remote_open_streams -= 1;
-        } else {
-            self.local_open_streams -= 1;
+        } else if let Some(c) = self.cold.as_deref_mut() {
+            c.local_open_streams = c.local_open_streams.saturating_sub(1);
         }
     }
     #[inline(always)]
@@ -1108,8 +1141,8 @@ impl H2Connection {
         }
     }
     #[inline(always)]
-    pub(super) const fn max_reserved_remote_streams(&self) -> u32 {
-        match self.active_max_concurrent_streams {
+    pub(super) fn max_reserved_remote_streams(&self) -> u32 {
+        match self.active_max_concurrent_streams() {
             0 => 0,
             1..=7 => 8,
             1_025.. => 1_024,
@@ -1155,8 +1188,90 @@ impl H2Connection {
     #[cold]
     #[inline(never)]
     pub(crate) fn cold_mut(&mut self) -> &mut ColdQueues {
-        let seed = self.streams.hash_seed();
+        let seed = self.stream_hash_seed();
         crate::get_or_alloc_boxed(&mut self.cold, || ColdQueues::new_with_seed(seed))
+    }
+    #[inline(always)]
+    pub(super) fn set_stream_out_body_expected(&mut self, slot: u32, sid: u32, expected: Option<u64>) {
+        self.streams.get_slot_mut(slot).set_out_cl_flag(expected.is_some());
+        if let Some(cl) = expected {
+            self.cold_mut().out_body_remaining.insert(sid as u64, cl);
+        } else if let Some(c) = self.cold.as_deref_mut()
+            && !c.out_body_remaining.is_empty()
+        {
+            c.out_body_remaining.remove(sid as u64);
+        }
+    }
+    #[inline(always)]
+    pub(super) fn check_stream_out_body(&self, slot: u32, sid: u32, len: usize, end_stream: bool) -> Result<(), H2Error> {
+        if self.streams.get_slot(slot).has_out_cl() {
+            let rem = self.cold.as_deref().and_then(|c| c.out_body_remaining.get(sid as u64).copied()).unwrap_or(0);
+            let n = len as u64;
+            ensure!(n <= rem, H2Error::ContentLengthMismatch);
+            ensure!(!end_stream || n == rem, H2Error::ContentLengthMismatch);
+        }
+        Ok(())
+    }
+    #[inline(always)]
+    pub(super) fn advance_stream_out_body(&mut self, slot: u32, sid: u32, len: usize) {
+        if self.streams.get_slot(slot).has_out_cl()
+            && let Some(rem) = self.cold.as_deref_mut().and_then(|c| c.out_body_remaining.get_mut(sid as u64))
+        {
+            *rem -= len as u64;
+        }
+    }
+    #[inline(always)]
+    pub(super) fn finish_stream_out_body(&self, slot: u32, sid: u32) -> Result<(), H2Error> {
+        if self.streams.get_slot(slot).has_out_cl() {
+            let rem = self.cold.as_deref().and_then(|c| c.out_body_remaining.get(sid as u64).copied()).unwrap_or(0);
+            ensure!(rem == 0, H2Error::ContentLengthMismatch);
+        }
+        Ok(())
+    }
+    #[inline(always)]
+    pub(super) fn push_stream_in_body(&mut self, slot: u32, sid: u32, len: usize) -> Result<(), H2Error> {
+        let e = self.streams.get_slot_mut(slot);
+        if !e.is_large_in_body() {
+            return e.push_body_inline(len);
+        }
+        self.push_stream_in_body_cold(sid, len)
+    }
+    #[cold]
+    #[inline(never)]
+    fn push_stream_in_body_cold(&mut self, sid: u32, len: usize) -> Result<(), H2Error> {
+        if let Some(bt) = self.cold.as_deref_mut().and_then(|c| c.large_in_bodies.get_mut(sid as u64)) {
+            bt.push(len).map_err(H2Error::from)
+        } else {
+            Ok(())
+        }
+    }
+    #[inline(always)]
+    pub(super) fn finish_stream_in_body(&self, slot: u32, sid: u32) -> Result<(), H2Error> {
+        let e = self.streams.get_slot(slot);
+        if !e.is_large_in_body() {
+            return e.finish_body_inline();
+        }
+        if let Some(bt) = self.cold.as_deref().and_then(|c| c.large_in_bodies.get(sid as u64)) {
+            if bt.finish().is_ok() {
+                Ok(())
+            } else {
+                Err(H2Error::ContentLengthMismatch)
+            }
+        } else {
+            Ok(())
+        }
+    }
+    #[inline(always)]
+    pub(super) fn set_stream_in_body_expected(&mut self, slot: u32, sid: u32, expected: Option<u64>, max_body: u64) -> Result<(), H2Error> {
+        let large = self.streams.get_slot_mut(slot).set_body_expected_inline(expected, max_body)?;
+        if let Some(bt) = large {
+            self.cold_mut().large_in_bodies.insert(sid as u64, bt);
+        } else if let Some(c) = self.cold.as_deref_mut()
+            && !c.large_in_bodies.is_empty()
+        {
+            c.large_in_bodies.remove(sid as u64);
+        }
+        Ok(())
     }
     #[inline(always)]
     pub(crate) fn timers(&self) -> Option<&TimerState> {
@@ -1288,7 +1403,7 @@ impl H2Connection {
         };
         H2ConnectionStats {
             active_streams: self.streams.len(),
-            local_open_streams: self.local_open_streams,
+            local_open_streams: self.local_open_streams(),
             remote_open_streams: self.remote_open_streams,
             reserved_local_streams,
             reserved_remote_streams,
@@ -1425,8 +1540,15 @@ impl H2Connection {
     #[inline]
     pub(super) fn insert_stream(&mut self, stream_id: u32, init: StreamInit) -> Result<(), H2Error> {
         let counted = init.state.is_counted_active();
-        let e = StreamEntry::new(stream_id, self.active_initial_window_size, self.remote_initial_window_size, if init.method == RequestMethod::Connect { u64::MAX } else { self.config.max_body }, init)?;
-        self.queues.insert_stream(&mut self.streams, stream_id, e);
+        let (e, large) = StreamEntry::new(stream_id, self.active_initial_window_size(), self.remote_initial_window_size, if init.method == RequestMethod::Connect { u64::MAX } else { self.config.max_body }, init)?;
+        let seed = self.stream_hash_seed();
+        self.queues.insert_stream(&mut self.streams, stream_id, e, seed);
+        if let Some(bt) = large {
+            self.cold_mut().large_in_bodies.insert(stream_id as u64, bt);
+        }
+        if let Some(cl) = init.out_expected {
+            self.cold_mut().out_body_remaining.insert(stream_id as u64, cl);
+        }
         if counted {
             self.inc_open_stream(stream_id);
         }
@@ -1471,23 +1593,23 @@ impl H2Connection {
     fn finish_h2c_upgrade_prechecked(&mut self, raw: &[u8], pre: H2cPreLine) -> Result<(H2RequestHead, usize), H2Error> {
         let eff_enc_hts = self.config.encoder_header_table_size.unwrap_or(self.config.header_table_size);
         let parsed = parse_h2c_upgrade_into_scratch(raw, &self.config, self.hpack.hash_seed(), &mut self.scratch, pre)?;
-        let st = decode_h2c_settings_state(parsed.settings_raw, self.active_max_frame_size, self.config.max_settings_entries, eff_enc_hts, |id, val| self.record_remote_ext_setting_cold(id, val))?;
+        let st = decode_h2c_settings_state(parsed.settings_raw, self.active_max_frame_size(), self.config.max_settings_entries, eff_enc_hts, |id, val| self.record_remote_ext_setting_cold(id, val))?;
         self.last_remote_stream_id = 1;
         let iws = st.iws;
         self.commit_remote_settings(st);
         let method = if parsed.is_head { RequestMethod::Head } else { RequestMethod::Other };
         self.remote_open_streams = 1;
-        self.local_open_streams = 0;
-        self.queues.insert_first(
-            &mut self.streams,
-            StreamEntry::new_fast(
-                1,
-                self.active_initial_window_size,
-                iws,
-                self.config.max_body,
-                StreamInit { state: StreamState::HalfClosedRemote, expected: parsed.head.content_length, out_expected: None, headers_received: true, local_headers_sent: false, method, priority: parsed.priority },
-            ),
+        let (entry, large) = StreamEntry::new_fast(
+            1,
+            self.active_initial_window_size(),
+            iws,
+            self.config.max_body,
+            StreamInit { state: StreamState::HalfClosedRemote, expected: parsed.head.content_length, out_expected: None, headers_received: true, local_headers_sent: false, method, priority: parsed.priority },
         );
+        self.queues.insert_first(&mut self.streams, entry);
+        if let Some(bt) = large {
+            self.cold_mut().large_in_bodies.insert(1, bt);
+        }
         Ok((parsed.head, parsed.consumed))
     }
     #[cold]

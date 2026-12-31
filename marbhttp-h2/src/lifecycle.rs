@@ -193,7 +193,7 @@ impl H2Connection {
         #[inline] is_drained(&self) -> bool => { let ga = self.effective_local_goaway_encoded(); ga != GOAWAY_NONE && (ga - 1) < STREAM_ID_MASK && self.active_stream_count() == 0 }, "Returns `true` when a final `GOAWAY` has been sent and all active streams have drained.";
         #[inline] last_rtt_us(&self) -> Option<u64> => self.timers().and_then(|t| t.bdp.last_rtt_us), "Returns the most recent PING-RTT sample in microseconds recorded by [`Self::on_bdp_ping_ack`].";
         #[inline] smoothed_rtt_us(&self) -> Option<u64> => self.timers().and_then(|t| t.bdp.srtt_us), "Returns the EWMA smoothed PING-RTT in microseconds (α = 1/8) recorded by [`Self::on_bdp_ping_ack`].";
-        #[inline] stream_recv_window_target(&self, stream_id: u32) -> Option<u32> => { self.streams.get(stream_id)?; Some(self.cold.as_deref().and_then(|c| c.stream_recv_windows.get(stream_id as u64).map(|w| w.target)).unwrap_or(self.active_initial_window_size)) }, "Returns the active receive-window target for `stream_id` (per-stream override if set, otherwise active `SETTINGS_INITIAL_WINDOW_SIZE`), or `None` if not active.";
+        #[inline] stream_recv_window_target(&self, stream_id: u32) -> Option<u32> => { self.streams.get(stream_id)?; Some(self.cold.as_deref().and_then(|c| c.stream_recv_windows.get(stream_id as u64).map(|w| w.target)).unwrap_or_else(|| self.active_initial_window_size())) }, "Returns the active receive-window target for `stream_id` (per-stream override if set, otherwise active `SETTINGS_INITIAL_WINDOW_SIZE`), or `None` if not active.";
     }
     #[inline(always)]
     fn keep_alive_probing_enabled(&self) -> bool {
@@ -345,7 +345,7 @@ impl H2Connection {
             self.config.max_connection_age_jitter_pct.min(50),
             self.active_stream_count(),
             self.effective_local_goaway_encoded() == GOAWAY_NONE,
-            self.streams.hash_seed(),
+            self.stream_hash_seed(),
         );
         let c = self.cold_mut();
         let has_pending_settings = !c.pending_local_settings.is_empty();
@@ -441,7 +441,7 @@ impl H2Connection {
     }
     #[inline]
     fn effective_stream_initial_window_size(&self) -> u32 {
-        self.cold.as_deref().and_then(|c| c.pending_local_settings.iter().rev().find_map(|p| p.initial_window_size.map(|(_, _, f)| f))).unwrap_or(self.active_initial_window_size)
+        self.cold.as_deref().and_then(|c| c.pending_local_settings.iter().rev().find_map(|p| p.initial_window_size.map(|(_, _, f)| f))).unwrap_or_else(|| self.active_initial_window_size())
     }
     #[doc = "Resizes local `SETTINGS_INITIAL_WINDOW_SIZE` safely within RFC 9113 §6.9.2 bounds, emitting a `SETTINGS` frame when changed."]
     #[inline(always)]
@@ -451,7 +451,7 @@ impl H2Connection {
     #[inline(never)]
     fn set_stream_recv_window_target_dyn(&mut self, target: u32, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         let base = self.effective_stream_initial_window_size();
-        let safe = clamp_stream_window_target(target, base, self.active_initial_window_size, &self.streams);
+        let safe = clamp_stream_window_target(target, base, self.active_initial_window_size(), &self.streams);
         if safe == base {
             Ok(0)
         } else {
@@ -471,9 +471,9 @@ impl H2Connection {
             (e.recv_window, matches!(e.state, StreamState::Open | StreamState::HalfClosedLocal))
         };
         let clamped = target.min(MAX_WINDOW_SIZE);
-        let active = self.cold.as_deref().and_then(|c| c.stream_recv_windows.get(stream_id as u64).map(|w| w.active)).unwrap_or(self.active_initial_window_size);
-        let pending_peak =
-            self.cold.as_deref().and_then(|c| c.pending_local_settings.iter().filter_map(|p| p.initial_window_size.map(|(_, hi, _)| (hi as i64) - (self.active_initial_window_size as i64))).max()).unwrap_or(0).max(0);
+        let cur_iws = self.active_initial_window_size();
+        let active = self.cold.as_deref().and_then(|c| c.stream_recv_windows.get(stream_id as u64).map(|w| w.active)).unwrap_or(cur_iws);
+        let pending_peak = self.cold.as_deref().and_then(|c| c.pending_local_settings.iter().filter_map(|p| p.initial_window_size.map(|(_, hi, _)| (hi as i64) - (cur_iws as i64))).max()).unwrap_or(0).max(0);
         let max_inc = ((MAX_WINDOW_SIZE as i64) - ((recv_window as i64) + pending_peak)).clamp(0, MAX_WINDOW_SIZE as i64) as u32;
         let inc = if can_recv && clamped > active { (clamped - active).min(max_inc) } else { 0 };
         let written = if inc > 0 { encode_frame(&Frame::WindowUpdate { stream_id, increment: inc }, out)? } else { 0 };
@@ -566,7 +566,7 @@ impl H2Connection {
         let stream_iws = (bw_allows_growth && self.config.bdp_auto_tune_stream_window)
             .then(|| {
                 let b = self.effective_stream_initial_window_size();
-                let safe = clamp_stream_window_target(compute_bdp_target(bytes, b, cap)?, b, self.active_initial_window_size, &self.streams);
+                let safe = clamp_stream_window_target(compute_bdp_target(bytes, b, cap)?, b, self.active_initial_window_size(), &self.streams);
                 (safe > b).then_some(safe)
             })
             .flatten();
@@ -656,14 +656,13 @@ impl H2Connection {
     #[inline(never)]
     pub(crate) fn release_capacity_inner(&mut self, stream_id: u32, consumed: u32, threshold: u32, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         let conn_plan = self.plan_conn_window_release(consumed, threshold)?;
+        let cur_pending = self.cold.as_deref().and_then(|c| c.stream_pending_release.get(stream_id as u64).copied()).unwrap_or(0);
         let (can_recv, tot_s, s_win) = self.streams.get(stream_id).filter(|_| stream_id != 0).map_or((false, 0, 0), |e| {
             let ok = matches!(e.state, StreamState::Open | StreamState::HalfClosedLocal);
-            (ok, if ok { e.pending_release.saturating_add(consumed) } else { 0 }, e.recv_window)
+            (ok, if ok { cur_pending.saturating_add(consumed) } else { 0 }, e.recv_window)
         });
-        let (s_tgt, s_act) = can_recv
-            .then(|| self.cold.as_deref().and_then(|c| c.stream_recv_windows.get(stream_id as u64).map(|w| (w.target, w.active))))
-            .flatten()
-            .unwrap_or((self.active_initial_window_size, self.active_initial_window_size));
+        let cur_iws = self.active_initial_window_size();
+        let (s_tgt, s_act) = can_recv.then(|| self.cold.as_deref().and_then(|c| c.stream_recv_windows.get(stream_id as u64).map(|w| (w.target, w.active)))).flatten().unwrap_or((cur_iws, cur_iws));
         let (s_absorb, rep_s, want_s) = plan_window_release(tot_s, s_act, s_tgt, threshold);
         let emit_s = can_recv && want_s;
         if emit_s {
@@ -687,9 +686,18 @@ impl H2Connection {
         }
         if can_recv && let Some(e) = self.streams.get_mut(stream_id) {
             if emit_s {
-                (e.recv_window, e.pending_release) = (e.recv_window + rep_s as i32, 0);
-            } else {
-                e.pending_release = rep_s;
+                e.recv_window += rep_s as i32;
+                if let Some(c) = self.cold.as_deref_mut()
+                    && !c.stream_pending_release.is_empty()
+                {
+                    c.stream_pending_release.remove(stream_id as u64);
+                }
+            } else if rep_s > 0 {
+                self.cold_mut().stream_pending_release.insert(stream_id as u64, rep_s);
+            } else if let Some(c) = self.cold.as_deref_mut()
+                && !c.stream_pending_release.is_empty()
+            {
+                c.stream_pending_release.remove(stream_id as u64);
             }
         }
         Ok(written)
