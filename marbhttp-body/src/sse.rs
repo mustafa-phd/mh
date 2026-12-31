@@ -371,14 +371,8 @@ fn write_retry_line<S: ByteSink + ?Sized>(millis: u64, n: usize, out: &mut S) ->
 #[inline(always)]
 fn write_prefixed_line<S: ByteSink + ?Sized>(prefix: &[u8], val: &[u8], out: &mut S) -> Result<(), SE> {
     let total = prefix.len().checked_add(val.len()).and_then(|n| n.checked_add(1)).ok_or(SE::SinkOverflow)?;
-    if out.is_unbounded() {
-        out.reserve(total);
-        out.try_extend_from_slice(prefix)?;
-        out.try_extend_from_slice(val)?;
-        out.try_push(b'\n')?;
-        return Ok(());
-    }
-    if !out.claim_is_zero_fill()
+    if !out.is_unbounded()
+        && !out.claim_is_zero_fill()
         && let Some(dst) = out.try_claim_slice(total)
     {
         dst[..prefix.len()].copy_from_slice(prefix);
@@ -464,12 +458,9 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
     fn write_single<S: ByteSink + ?Sized>(&mut self, prefix: &[u8], val: &[u8], out: &mut S) -> Result<usize, SE> {
         bail_if!(has_cr_lf_or_nul(val), SE::InvalidField);
         let n = if out.is_unbounded() {
-            let total = prefix.len().checked_add(val.len()).and_then(|n| n.checked_add(1)).ok_or(SE::SinkOverflow)?;
-            out.reserve(total);
-            out.try_extend_from_slice(prefix)?;
-            out.try_extend_from_slice(val)?;
-            out.try_push(b'\n')?;
-            total
+            let before = out.len();
+            write_prefixed_line(prefix, val, out)?;
+            out.len() - before
         } else {
             write_atomic(out, |out| write_prefixed_line(prefix, val, out))?
         };
@@ -524,26 +515,10 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
                 out.try_extend_from_slice(b"data:\n")?;
                 6
             } else if out.is_unbounded() {
-                out.reserve(total);
-                out.try_extend_from_slice(b"data: ")?;
-                out.try_extend_from_slice(data)?;
-                out.try_push(b'\n')?;
-                total
-            } else if !out.claim_is_zero_fill()
-                && let Some(dst) = out.try_claim_slice(total)
-            {
-                dst[..6].copy_from_slice(b"data: ");
-                dst[6..6 + data.len()].copy_from_slice(data);
-                dst[total - 1] = b'\n';
+                write_prefixed_line(b"data: ", data, out)?;
                 total
             } else {
-                write_atomic(out, |out| -> Result<(), SE> {
-                    out.reserve(total);
-                    out.try_extend_from_slice(b"data: ")?;
-                    out.try_extend_from_slice(data)?;
-                    out.try_push(b'\n')?;
-                    Ok(())
-                })?
+                write_atomic(out, |out| write_prefixed_line(b"data: ", data, out))?
             }
         } else {
             write_atomic(out, |out| Self::write_data_raw::<CHECK, _>(self.wire_written, data, first_eol, cfg, (&mut f, &mut b, &mut w), out))?
@@ -623,9 +598,9 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
                 Self::check_field_budget_raw(c, dline, 2, base_wire, &mut fields, &mut ev_bytes, &mut wire)?;
             }
             let total = base_len.checked_add(dline + 2).ok_or(SE::SinkOverflow)?;
-            let write_single = |out: &mut S| -> Result<(), SE> {
+            fn write_single_event<S2: ByteSink + ?Sized>(ev: &SseEvent<'_>, rn: usize, total: usize, out: &mut S2) -> Result<(), SE> {
                 out.reserve(total);
-                Self::write_event_headers(ev, rn, out)?;
+                SseEncoder::<()>::write_event_headers(ev, rn, out)?;
                 if ev.data.is_empty() {
                     out.try_extend_from_slice(b"data:\n\n")?;
                 } else {
@@ -634,58 +609,18 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
                     out.try_extend_from_slice(b"\n\n")?;
                 }
                 Ok(())
-            };
+            }
             if out.is_unbounded() {
-                write_single(out)?;
+                write_single_event(ev, rn, total, out)?;
                 return Ok(self.record(total));
             }
             if !out.claim_is_zero_fill()
                 && let Some(dst) = out.try_claim_slice(total)
             {
-                let mut p = 0usize;
-                macro_rules! put_line {
-                    ($pre:expr, $val:expr) => {{
-                        let pl = $pre.len();
-                        dst[p..p + pl].copy_from_slice($pre);
-                        p += pl;
-                        dst[p..p + $val.len()].copy_from_slice($val);
-                        p += $val.len();
-                        dst[p] = b'\n';
-                        p += 1;
-                    }};
-                }
-                if let Some(t) = ev.comment {
-                    if t.is_empty() {
-                        dst[p..p + 2].copy_from_slice(b":\n");
-                        p += 2;
-                    } else {
-                        put_line!(b": ", t);
-                    }
-                }
-                if let Some(t) = ev.event {
-                    put_line!(b"event: ", t);
-                }
-                if let Some(id) = ev.id {
-                    put_line!(b"id: ", id);
-                }
-                if let Some(ms) = ev.retry {
-                    dst[p..p + 7].copy_from_slice(b"retry: ");
-                    p += 7;
-                    let _ = marbhttp_header_secure::_swar::write_u64_slice(ms, &mut dst[p..p + rn]);
-                    p += rn;
-                    dst[p] = b'\n';
-                    p += 1;
-                }
-                if ev.data.is_empty() {
-                    dst[p..p + 6].copy_from_slice(b"data:\n");
-                    p += 6;
-                } else {
-                    put_line!(b"data: ", ev.data);
-                }
-                dst[p] = b'\n';
+                write_single_event(ev, rn, total, &mut marbhttp_header_secure::SliceSink::new(dst))?;
                 return Ok(self.record(total));
             }
-            let n = write_atomic(out, write_single)?;
+            let n = write_atomic(out, |out| write_single_event(ev, rn, total, out))?;
             return Ok(self.record(n));
         }
         let n = write_atomic(out, |out| -> Result<(), SE> {

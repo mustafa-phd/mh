@@ -369,15 +369,9 @@ impl<R> VerifyDigestReader<R> {
 }
 
 #[cfg(feature = "std")]
-impl<R: std::io::Read> std::io::Read for VerifyDigestReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if let Some(e) = self.latched_err {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e));
-        }
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        let n = match self.inner.read(buf) {
+impl<R: std::io::Read> VerifyDigestReader<R> {
+    fn finish_read(&mut self, res: std::io::Result<usize>, feed: impl FnOnce(&mut DigestVerifier, usize)) -> std::io::Result<usize> {
+        let n = match res {
             Ok(n) => n,
             Err(e) => {
                 if !matches!(e.kind(), std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock) {
@@ -389,7 +383,7 @@ impl<R: std::io::Read> std::io::Read for VerifyDigestReader<R> {
         };
         if n > 0 {
             if let Some(ref mut v) = self.verifier {
-                v.update(&buf[..n]);
+                feed(v, n);
             }
             return Ok(n);
         }
@@ -401,6 +395,20 @@ impl<R: std::io::Read> std::io::Read for VerifyDigestReader<R> {
         }
         Ok(0)
     }
+}
+
+#[cfg(feature = "std")]
+impl<R: std::io::Read> std::io::Read for VerifyDigestReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(e) = self.latched_err {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e));
+        }
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let res = self.inner.read(buf);
+        self.finish_read(res, |v, n| v.update(&buf[..n]))
+    }
 
     fn read_vectored(&mut self, bufs: &mut [std::io::IoSliceMut<'_>]) -> std::io::Result<usize> {
         if let Some(e) = self.latched_err {
@@ -409,38 +417,18 @@ impl<R: std::io::Read> std::io::Read for VerifyDigestReader<R> {
         if bufs.iter().all(|b| b.is_empty()) {
             return Ok(0);
         }
-        let n = match self.inner.read_vectored(bufs) {
-            Ok(n) => n,
-            Err(e) => {
-                if !matches!(e.kind(), std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock) {
-                    self.verifier = None;
-                    self.latched_err = Some(DigestVerifyError::StreamAborted);
+        let res = self.inner.read_vectored(bufs);
+        self.finish_read(res, |v, mut rem| {
+            for b in bufs.iter() {
+                if rem == 0 {
+                    break;
                 }
-                return Err(e);
-            }
-        };
-        if n > 0 {
-            if let Some(ref mut v) = self.verifier {
-                let mut rem = n;
-                for b in bufs.iter() {
-                    if rem == 0 {
-                        break;
-                    }
-                    let take = rem.min(b.len());
-                    if take > 0 {
-                        v.update(&b[..take]);
-                        rem -= take;
-                    }
+                let take = rem.min(b.len());
+                if take > 0 {
+                    v.update(&b[..take]);
+                    rem -= take;
                 }
             }
-            return Ok(n);
-        }
-        if let Some(v) = self.verifier.take()
-            && let Err(e) = v.verify()
-        {
-            self.latched_err = Some(e);
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e));
-        }
-        Ok(0)
+        })
     }
 }
