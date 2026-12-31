@@ -576,7 +576,7 @@ pub(crate) fn get_header_scalar_tail(buf: &[u8], hs: usize, he: usize, name: &[u
 
 // --- Pure-safe host, IPv4, port & URI grammar helpers ---
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline(always)]
 pub(crate) fn port_valid_fast(p: &[u8]) -> bool {
     let n = p.len();
@@ -598,7 +598,7 @@ pub(crate) fn port_valid_fast(p: &[u8]) -> bool {
 pub(crate) fn host_valid_cold(buf: &[u8], hs: Span) -> bool {
     marbhttp_header_secure::host_valid(hs.as_slice(buf))
 }
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[cold]
 #[inline(never)]
 pub(crate) fn fast_ipv4_inline(s: &[u8]) -> bool {

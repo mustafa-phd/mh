@@ -989,6 +989,13 @@ pub mod range {
                     Err((at, cnt)) => parse_byte_ranges_slow(input, at, cnt, out),
                 };
             }
+            #[cfg(target_arch = "aarch64")]
+            if input.len() >= 16 {
+                return match crate::simd::parse_byte_ranges_fast_neon(input, out) {
+                    Ok(n) => Ok(n),
+                    Err((at, cnt)) => parse_byte_ranges_slow(input, at, cnt, out),
+                };
+            }
             return match parse_byte_ranges_short(input, out) {
                 Some(n) => Ok(n),
                 None => parse_byte_ranges_slow(input, 0, 0, out),
