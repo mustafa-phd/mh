@@ -96,7 +96,9 @@ pub(crate) fn pack_compat_err(e: Error, written: usize) -> u64 {
 #[inline(always)]
 pub(crate) const fn pack_lazy_head_ok(m: Span, p: Span, ver: u8, hs: usize, end: usize, consumed: usize) -> (u64, u64) {
     let crlf_end = (consumed - end - 1) as u64;
-    ((hs as u64) | ((end as u64) << 21) | ((m.len as u64) << 42) | ((ver as u64) << 62) | (crlf_end << 63), (p.off as u64) | ((p.len as u64) << 21) | ((m.off as u64) << 42))
+    let w0 = (hs as u64) | ((end as u64) << 21) | ((m.len as u64) << 42) | ((ver as u64) << 62) | (crlf_end << 63);
+    let w1 = (p.off as u64) | ((p.len as u64) << 21) | ((m.off as u64) << 42);
+    (w0, w1)
 }
 #[cfg(not(all(
     target_arch = "x86_64",
@@ -599,10 +601,42 @@ pub(crate) fn host_valid_cold(buf: &[u8], hs: Span) -> bool {
     marbhttp_header_secure::host_valid(hs.as_slice(buf))
 }
 #[cfg(target_arch = "x86_64")]
+/// Validates a dotted-quad IPv4 literal (`0.0.0.0`..`255.255.255.255`) with no leading zeros.
 #[cold]
 #[inline(never)]
 pub(crate) fn fast_ipv4_inline(s: &[u8]) -> bool {
-    core::str::from_utf8(s).ok().and_then(|t| t.parse::<core::net::Ipv4Addr>().ok()).is_some()
+    let (mut i, len) = (0usize, s.len());
+    for octet in 0..4 {
+        if i >= len {
+            return false;
+        }
+        let d0 = s[i].wrapping_sub(b'0');
+        if d0 > 9 {
+            return false;
+        }
+        let mut val = u16::from(d0);
+        i += 1;
+        if d0 != 0 {
+            while i < len && s[i] != b'.' {
+                let d = s[i].wrapping_sub(b'0');
+                if d > 9 || val > 25 {
+                    return false;
+                }
+                val = val * 10 + u16::from(d);
+                i += 1;
+            }
+            if val > 255 {
+                return false;
+            }
+        }
+        if octet < 3 {
+            if i >= len || s[i] != b'.' {
+                return false;
+            }
+            i += 1;
+        }
+    }
+    i == len
 }
 #[inline(always)]
 pub(crate) fn is_ascii_hex_pair(b1: u8, b2: u8) -> bool {
@@ -744,21 +778,22 @@ pub(crate) fn scan_abs_http_short(ps: &[u8], base_off: u32) -> Option<marbhttp_h
     }
     let (host_len, kind) = if ps[auth_start] == b'[' {
         let s_off = auth_start + 1;
-        let (mut i, mut col, mut rb) = (s_off, 0u64, None);
-        while i < len.min(s_off + 40) {
+        let max_end = len.min(s_off + 40);
+        let (mut i, mut colon_mask, mut close_bracket) = (s_off, 0u64, None);
+        while i < max_end {
             match ps[i] {
                 b']' => {
-                    rb = Some(i - s_off);
+                    close_bracket = Some(i - s_off);
                     break;
                 }
-                b':' => col |= 1u64 << (i - s_off),
+                b':' => colon_mask |= 1u64 << (i - s_off),
                 b if b.is_ascii_hexdigit() => {}
                 _ => return None,
             }
             i += 1;
         }
-        let n = rb.filter(|&n| (2..=39).contains(&n) && ipv6_struct_valid(col, n))?;
-        (n + 2, HostKind::Ipv6)
+        let addr_len = close_bracket.filter(|&n| (2..=39).contains(&n) && ipv6_struct_valid(colon_mask, n))?;
+        (addr_len + 2, HostKind::Ipv6)
     } else {
         if ps[auth_start] == b'.' {
             return None;
