@@ -1631,23 +1631,16 @@ impl StreamRegistry {
         self.active_count = 1;
         Ok(())
     }
-    #[inline(always)]
-    fn find_fast_insert_slot(&self, fast: &FastStreamSlots, id: u64) -> Option<(usize, usize)> {
-        let base = Self::slot_idx_mul(id, fast.slot_mul, self.hash_seed);
-        let bit = 1u64 << base;
-        if (self.active_mask & bit) == 0 {
-            if (self.slow_flags & SLOW_DISPLACED) != 0 && (self.active_mask & DISPLACED_PROBE_MASK.rotate_left(base as u32)) != 0 {
-                for d in 1..PROBE_LEN {
-                    let i = (base + d) & (FAST_STREAMS - 1);
-                    if (self.active_mask & (1u64 << i)) != 0 && fast.slots[i].0 == id {
-                        return None;
-                    }
+    #[inline(never)]
+    fn find_fast_insert_slot_displaced(&self, fast: &FastStreamSlots, base: usize, id: u64, base_empty: bool) -> Option<(usize, usize)> {
+        if base_empty {
+            for d in 1..PROBE_LEN {
+                let i = (base + d) & (FAST_STREAMS - 1);
+                if (self.active_mask & (1u64 << i)) != 0 && fast.slots[i].0 == id {
+                    return None;
                 }
             }
             return Some((base, base));
-        }
-        if fast.slots[base].0 == id {
-            return None;
         }
         let mut free = usize::MAX;
         for d in 1..PROBE_LEN {
@@ -1661,6 +1654,21 @@ impl StreamRegistry {
             }
         }
         (free != usize::MAX).then_some((base, free))
+    }
+    #[inline(always)]
+    fn find_fast_insert_slot(&self, fast: &FastStreamSlots, id: u64) -> Option<(usize, usize)> {
+        let base = Self::slot_idx_mul(id, fast.slot_mul, self.hash_seed);
+        let bit = 1u64 << base;
+        if (self.active_mask & bit) == 0 {
+            if (self.slow_flags & SLOW_DISPLACED) != 0 && (self.active_mask & DISPLACED_PROBE_MASK.rotate_left(base as u32)) != 0 {
+                return self.find_fast_insert_slot_displaced(fast, base, id, true);
+            }
+            return Some((base, base));
+        }
+        if fast.slots[base].0 == id {
+            return None;
+        }
+        self.find_fast_insert_slot_displaced(fast, base, id, false)
     }
     #[inline(always)]
     pub(crate) fn try_prepare_new_fast(&self, id: u64, max_concurrent: usize) -> Option<(usize, usize)> {
@@ -1704,7 +1712,7 @@ impl StreamRegistry {
     }
     #[inline(always)]
     pub(crate) fn try_insert_new_prechecked(&mut self, id: u64, max_concurrent: usize, expected_body: Option<u64>, max_body: u64) -> Option<()> {
-        if self.active_count == 0 && (self.slow_flags & !SLOW_DISPLACED) == 0 && self.fast.is_none() && max_concurrent > 0 {
+        if (self.active_count | (self.slow_flags & !SLOW_DISPLACED)) == 0 && self.fast.is_none() && max_concurrent > 0 {
             self.single_id = id;
             self.single_state = RequestStreamState::from_prechecked(expected_body, max_body);
             self.active_count = 1;
@@ -1840,18 +1848,41 @@ impl StreamRegistry {
         self.finish_server_meta(id, res.is_err());
         Some(res)
     }
+    #[inline(never)]
+    fn finish_fast_data_displaced(&mut self, base: usize, id: u64, data_len: usize) -> Option<Result<(), H3Error>> {
+        let fast = self.fast.as_deref()?;
+        for d in 1..PROBE_LEN {
+            let i = (base + d) & (FAST_STREAMS - 1);
+            if (self.active_mask & (1u64 << i)) != 0 {
+                let (sid, st) = fast.slots[i];
+                if sid == id {
+                    if (st.flags & !ST_HAS_CL) != 0 {
+                        return None;
+                    }
+                    self.active_mask &= !(1u64 << i);
+                    self.active_count -= 1;
+                    self.displaced_count = self.displaced_count.saturating_sub(1);
+                    if self.displaced_count == 0 {
+                        self.slow_flags &= !SLOW_DISPLACED;
+                    }
+                    return Some(Self::check_fin_body(st, data_len));
+                }
+            }
+        }
+        None
+    }
     #[inline(always)]
     pub(crate) fn finish_fast_data_server(&mut self, id: u64, data_len: usize) -> Option<Result<(), H3Error>> {
-        if (self.slow_flags & (SLOW_PRIOS | SLOW_METHODS)) == 0 {
-            if self.single_id == id {
-                let st = self.single_state;
-                if (st.flags & !ST_HAS_CL) != 0 {
-                    return None;
-                }
+        if self.single_id == id {
+            let st = self.single_state;
+            if ((self.slow_flags & (SLOW_PRIOS | SLOW_METHODS)) | (st.flags & !ST_HAS_CL)) == 0 {
                 self.single_id = NO_SINGLE_ID;
                 self.active_count = 0;
                 return Some(Self::check_fin_body(st, data_len));
             }
+            return self.finish_fast_data_server_slow(id, data_len);
+        }
+        if (self.slow_flags & (SLOW_PRIOS | SLOW_METHODS)) == 0 {
             if let Some(fast) = self.fast.as_deref()
                 && self.active_mask != 0
             {
@@ -1868,25 +1899,11 @@ impl StreamRegistry {
                         return Some(Self::check_fin_body(st, data_len));
                     }
                 }
-                if (self.slow_flags & SLOW_DISPLACED) != 0 && (self.active_mask & DISPLACED_PROBE_MASK.rotate_left(base as u32)) != 0 {
-                    for d in 1..PROBE_LEN {
-                        let i = (base + d) & (FAST_STREAMS - 1);
-                        if (self.active_mask & (1u64 << i)) != 0 {
-                            let (sid, st) = fast.slots[i];
-                            if sid == id {
-                                if (st.flags & !ST_HAS_CL) != 0 {
-                                    return None;
-                                }
-                                self.active_mask &= !(1u64 << i);
-                                self.active_count -= 1;
-                                self.displaced_count = self.displaced_count.saturating_sub(1);
-                                if self.displaced_count == 0 {
-                                    self.slow_flags &= !SLOW_DISPLACED;
-                                }
-                                return Some(Self::check_fin_body(st, data_len));
-                            }
-                        }
-                    }
+                if (self.slow_flags & SLOW_DISPLACED) != 0
+                    && (self.active_mask & DISPLACED_PROBE_MASK.rotate_left(base as u32)) != 0
+                    && let Some(res) = self.finish_fast_data_displaced(base, id, data_len)
+                {
+                    return Some(res);
                 }
             }
             if self.slow_flags == 0 {

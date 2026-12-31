@@ -509,22 +509,37 @@ impl<E: EncSlotExtra> EncSecSlot<E> {
 }
 #[inline(always)]
 fn pooled_kv_matches(buf: &[u8], kv_meta: &[u32], (kv_off, wire_off, meta_off): (usize, usize, usize), headers: &[(&[u8], &[u8])]) -> bool {
-    let Some(kv_buf) = buf.get(kv_off..wire_off) else {
+    let Some(mut rest) = buf.get(kv_off..wire_off) else {
         return false;
     };
     let Some(metas) = kv_meta.get(meta_off..meta_off + headers.len()) else {
         return false;
     };
-    for (&m, &hdr) in metas.iter().zip(headers).rev() {
-        let (o, nlu, vlu) = ((m >> 20) as usize, ((m >> 12) & 0xff) as usize, (m & 0xfff) as usize);
-        if ((hdr.0.len() ^ nlu) | (hdr.1.len() ^ vlu)) != 0 {
+    if let (Some(&lm), Some(&(ln, lv))) = (metas.last(), headers.last()) {
+        let (lo, lnlu, lvlu) = ((lm >> 20) as usize, ((lm >> 12) & 0xff) as usize, (lm & 0xfff) as usize);
+        if ((ln.len() ^ lnlu) | (lv.len() ^ lvlu)) != 0 {
             return false;
         }
-        let Some(pair) = kv_buf.get(o..o + nlu + vlu) else {
+        let Some(lpair) = rest.get(lo..lo + lnlu + lvlu) else {
             return false;
         };
+        let (lsn, lsv) = lpair.split_at(lnlu);
+        if (eq_diff_eqlen::<false>(lsn, ln) | eq_diff_eqlen::<true>(lsv, lv)) != 0 {
+            return false;
+        }
+        rest = &rest[..lo];
+    }
+    for (&m, &(name, val)) in metas[..metas.len().saturating_sub(1)].iter().zip(headers) {
+        let (nlu, vlu) = (((m >> 12) & 0xff) as usize, (m & 0xfff) as usize);
+        if ((name.len() ^ nlu) | (val.len() ^ vlu)) != 0 {
+            return false;
+        }
+        let Some((pair, next)) = rest.split_at_checked(nlu + vlu) else {
+            return false;
+        };
+        rest = next;
         let (sn, sv) = pair.split_at(nlu);
-        if (eq_diff_eqlen::<false>(sn, hdr.0) | eq_diff_eqlen::<true>(sv, hdr.1)) != 0 {
+        if (eq_diff_eqlen::<false>(sn, name) | eq_diff_eqlen::<true>(sv, val)) != 0 {
             return false;
         }
     }
@@ -831,19 +846,25 @@ impl<T: TemplateSlot> TemplateSet<T> {
     fn victim(&self) -> usize {
         self.slots.iter().position(|s| !s.valid).unwrap_or(self.lru[TPL_SLOTS - 1] as usize)
     }
-    #[inline(always)]
-    fn find_and_promote(&mut self, mut matches: impl FnMut(&T) -> bool) -> Option<usize> {
-        let last_i = (self.last as usize) & (TPL_SLOTS - 1);
-        for step in 0..TPL_SLOTS {
-            let ti = if step == 0 { last_i } else { (last_i + step) & (TPL_SLOTS - 1) };
+    #[cold]
+    #[inline(never)]
+    fn find_and_promote_rest(&mut self, last_i: usize, mut matches: impl FnMut(&T) -> bool) -> Option<usize> {
+        for step in 1..TPL_SLOTS {
+            let ti = (last_i + step) & (TPL_SLOTS - 1);
             if matches(&self.slots[ti]) {
-                if step != 0 {
-                    self.promote(ti);
-                }
+                self.promote(ti);
                 return Some(ti);
             }
         }
         None
+    }
+    #[inline(always)]
+    fn find_and_promote(&mut self, mut matches: impl FnMut(&T) -> bool) -> Option<usize> {
+        let last_i = (self.last as usize) & (TPL_SLOTS - 1);
+        if matches(&self.slots[last_i]) {
+            return Some(last_i);
+        }
+        self.find_and_promote_rest(last_i, matches)
     }
 }
 #[derive(Clone, Copy, Debug)]
@@ -925,7 +946,11 @@ impl ValWireCache {
                         if *pos + wl > buf.len() {
                             return false;
                         }
-                        copy_short_inline(&mut buf[*pos..*pos + wl], &s.wire[..wl]);
+                        if wl <= 32 && *pos + 32 <= buf.len() {
+                            buf[*pos..*pos + 32].copy_from_slice(&s.wire[..32]);
+                        } else {
+                            copy_short_inline(&mut buf[*pos..*pos + wl], &s.wire[..wl]);
+                        }
                         *pos += wl;
                         return true;
                     }
@@ -3459,8 +3484,8 @@ impl QpackEncoder {
         })
     }
     #[inline(never)]
-    fn try_encode_static_tpl_core<R>(
-        &mut self, (framed, sens_mask): (bool, u32), headers: &[(&[u8], &[u8])], out: &mut dyn ByteSink, check_var: impl FnOnce(u8, &[u8], &[u8], u64, u16, OutboundMeta) -> Result<Option<R>, H3Error>,
+    fn try_encode_static_tpl_core<const ALREADY_PREFERRED: bool, S: ByteSink + ?Sized, R>(
+        &mut self, (framed, sens_mask): (bool, u32), headers: &[(&[u8], &[u8])], out: &mut S, check_var: impl FnOnce(u8, &[u8], &[u8], u64, u16, OutboundMeta) -> Result<Option<R>, H3Error>,
     ) -> Result<Option<(usize, R)>, H3Error> {
         let (use_huff, cacheable) = (self.use_huffman, (1..=ENC_SEC_HDR_MAX).contains(&headers.len()));
         if headers.len() < 2 || headers.len() > SEC_KV_HDR_MAX + 1 || (framed && self.needs_capacity_announcement()) {
@@ -3494,7 +3519,11 @@ impl QpackEncoder {
         }
         if fast_fit {
             let mut pos = base_off + pwl;
-            let vh = hash_bytes_wy::<false>(value, cache.seed);
+            let vh = if let (Some(&f8), Some(&l8)) = (value.first_chunk::<8>(), value.last_chunk::<8>()) {
+                (u64::from_ne_bytes(f8) ^ u64::from_ne_bytes(l8).rotate_left(19) ^ cache.seed ^ (value.len() as u64)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            } else {
+                hash_bytes_wy::<false>(value, cache.seed)
+            };
             let encoded_var = if (var_flags & TPL_VAR_STATIC_EXACT) != 0
                 && value.len() <= 47
                 && let Some((s_idx, true)) = static_lookup(name, value)
@@ -3514,11 +3543,23 @@ impl QpackEncoder {
                 let fstart = if framed { prepend_headers_prefix(&mut cache.stage, 3, pos - 3) } else { 0 };
                 let written = pos - fstart;
                 out.try_extend_from_slice(&cache.stage[fstart..pos]).map_err(H3Error::from)?;
-                if !cache.prefer_tpl(headers) {
+                let promote = if !framed && cacheable && pos <= ENC_SEC_WIRE_MAX {
+                    let vh_nz = vh | 1;
+                    let slot = &mut tset.slots[ti];
+                    if slot.last_var_hash == vh_nz {
+                        true
+                    } else {
+                        slot.last_var_hash = vh_nz;
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !ALREADY_PREFERRED && !cache.prefer_tpl(headers) {
                     cache.set_prefer_tpl(headers, true);
                 }
-                if !framed && cacheable && pos <= ENC_SEC_WIRE_MAX {
-                    Self::maybe_promote_tpl_hashed(cache, ti, headers, (sens_mask, vh, use_huff), (0, pos), OutboundMeta::NONE);
+                if promote {
+                    Self::promote_tpl_to_sec(cache, headers, sens_mask, use_huff, (0, pos), OutboundMeta::NONE);
                 }
                 return Ok(Some((written, checked)));
             }
@@ -3526,12 +3567,12 @@ impl QpackEncoder {
         if framed {
             return Ok(None);
         }
-        let written = Self::try_encode_static_tpl_slow(cache, ti, headers, (name, value, raw_mode_for(sens_mask, pn)), (pwl, swl), (sens_mask, use_huff, cacheable), out)?;
+        let written = Self::try_encode_static_tpl_slow(cache, ti, headers, (name, value, raw_mode_for(sens_mask, pn)), (pwl, swl), (sens_mask, use_huff, cacheable), &mut as_dyn_sink(out))?;
         Ok(Some((written, checked)))
     }
     #[inline(always)]
-    fn try_encode_static_tpl(&mut self, headers: &[(&[u8], &[u8])], sens_mask: u32, field_section_out: &mut dyn ByteSink) -> Option<Result<usize, H3Error>> {
-        match self.try_encode_static_tpl_core((false, sens_mask), headers, field_section_out, |_, _, _, _, _, _| Ok(Some(()))) {
+    fn try_encode_static_tpl<const ALREADY_PREFERRED: bool, S: ByteSink + ?Sized>(&mut self, headers: &[(&[u8], &[u8])], sens_mask: u32, field_section_out: &mut S) -> Option<Result<usize, H3Error>> {
+        match self.try_encode_static_tpl_core::<ALREADY_PREFERRED, S, ()>((false, sens_mask), headers, field_section_out, |_, _, _, _, _, _| Ok(Some(()))) {
             Ok(Some((w, ()))) => Some(Ok(w)),
             Ok(None) => None,
             Err(e) => Some(Err(e)),
@@ -3545,12 +3586,12 @@ impl QpackEncoder {
     pub(crate) fn try_encode_framed_static_tpl<R>(
         &mut self, headers: &[(&[u8], &[u8])], sens_mask: u32, out: &mut dyn ByteSink, check_var: impl FnOnce(u8, &[u8], &[u8], u64, u16, OutboundMeta) -> Result<Option<R>, H3Error>,
     ) -> Result<Option<(usize, R)>, H3Error> {
-        self.try_encode_static_tpl_core((true, sens_mask), headers, out, check_var)
+        self.try_encode_static_tpl_core::<false, dyn ByteSink, R>((true, sens_mask), headers, out, check_var)
     }
     #[inline(never)]
     fn encode_static_only_pairs_miss(&mut self, headers: &[(&[u8], &[u8])], sens_mask: u32, field_section_out: &mut dyn ByteSink, tpl_checked: bool) -> Result<usize, H3Error> {
         let (use_huff, cacheable) = (self.use_huffman, (1..=ENC_SEC_HDR_MAX).contains(&headers.len()));
-        if !tpl_checked && let Some(res) = self.try_encode_static_tpl(headers, sens_mask, field_section_out) {
+        if !tpl_checked && let Some(res) = self.try_encode_static_tpl::<false, dyn ByteSink>(headers, sens_mask, field_section_out) {
             return res;
         }
         let sig = if cacheable { Self::enc_sec_sig64(self.dynamic.hash_seed(), headers, sens_mask, use_huff) } else { 0 };
@@ -3594,7 +3635,7 @@ impl QpackEncoder {
                     return Ok(wire.len());
                 }
             } else {
-                if let Some(res) = self.try_encode_static_tpl(headers, sens_mask, &mut as_dyn_sink(field_section_out)) {
+                if let Some(res) = self.try_encode_static_tpl::<true, S>(headers, sens_mask, field_section_out) {
                     return res;
                 }
                 tpl_checked = true;
