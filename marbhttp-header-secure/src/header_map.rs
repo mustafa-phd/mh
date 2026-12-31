@@ -11,10 +11,10 @@
 
 use crate::{
     _swar::has_ascii_upper,
-    arena::{find_empty_slot, IntrusiveLink, IntrusiveList, KeyTable, INTMAP_EMPTY},
+    arena::{find_empty_slot, IntrusiveLink, IntrusiveList, KeyValTable, INTMAP_EMPTY},
     classify_known_header, ensure, eq_ascii_ci_fast, impl_default, tchar_name_valid_flags, value_control_free, Header, KnownHeader, ParseError, SecureError, Span,
 };
-use alloc::{boxed::Box, vec, vec::Vec};
+use alloc::{boxed::Box, vec::Vec};
 
 const ORDER_NONE: u32 = u32::MAX;
 const SLOT_NONE: u32 = 0x007F_FFFF;
@@ -168,70 +168,12 @@ struct ExtendSnap {
     max_name_len: u32,
     max_val_len: u32,
 }
-struct AppendOnlyVecSink<'a> {
-    buf: &'a mut Vec<u8>,
-    base: usize,
-}
-impl crate::ByteSink for AppendOnlyVecSink<'_> {
-    #[inline(always)]
-    fn try_push(&mut self, byte: u8) -> Result<(), crate::SinkOverflow> {
-        self.buf.push(byte);
-        Ok(())
-    }
-    #[inline(always)]
-    fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), crate::SinkOverflow> {
-        self.buf.extend_from_slice(bytes);
-        Ok(())
-    }
-    #[inline(always)]
-    fn try_extend_zeros(&mut self, count: usize) -> Result<(), crate::SinkOverflow> {
-        self.buf.resize(self.buf.len() + count, 0);
-        Ok(())
-    }
-    #[inline(always)]
-    fn try_claim_slice(&mut self, len: usize) -> Option<&mut [u8]> {
-        self.buf.try_claim_slice(len)
-    }
-    #[inline(always)]
-    fn claim_is_zero_fill(&self) -> bool {
-        true
-    }
-    #[inline(always)]
-    fn reserve(&mut self, additional: usize) {
-        self.buf.reserve(additional);
-    }
-    #[inline(always)]
-    fn is_unbounded(&self) -> bool {
-        true
-    }
-    #[inline(always)]
-    fn len(&self) -> usize {
-        self.buf.len() - self.base
-    }
-    #[inline(always)]
-    fn truncate(&mut self, len: usize) {
-        self.buf.truncate(self.base.saturating_add(len));
-    }
-}
-#[cold]
-#[inline(never)]
-fn grow_custom(table: &mut KeyTable<false>, chains: &mut Vec<(u32, u32)>) {
-    let mut next_chains = vec![(SLOT_NONE, SLOT_NONE); (table.keys.len() * 2).max(16)];
-    table.rehash_keys(|old_i, new_i| next_chains[new_i] = chains[old_i]);
-    *chains = next_chains;
-}
 #[inline]
-fn insert_custom_key(table: &mut KeyTable<false>, chains: &mut Vec<(u32, u32)>, name: &[u8], entries: &[Slot], buf: &[u8]) -> (usize, bool) {
-    let h = hash_name_ci(name, table.ensure_seed());
-    let (slot, ex) = match table.probe_insert_by(h, |s| eq_ascii_ci_fast(entries[chains[s].0 as usize].name.as_slice(buf), name)) {
-        Some(found) => found,
-        None => {
-            grow_custom(table, chains);
-            (find_empty_slot::<false>(&table.keys, table.seed, h), false)
-        }
-    };
+fn insert_custom_key(custom: &mut KeyValTable<(u32, u32)>, name: &[u8], entries: &[Slot], buf: &[u8]) -> (usize, bool) {
+    let h = hash_name_ci(name, custom.ensure_seed());
+    let (slot, ex) = custom.probe_or_grow_fill(h, (SLOT_NONE, SLOT_NONE), |c| eq_ascii_ci_fast(entries[c.0 as usize].name.as_slice(buf), name));
     if !ex {
-        (table.keys[slot], table.len) = (h, table.len + 1);
+        (custom.table.keys[slot], custom.table.len) = (h, custom.table.len + 1);
     }
     (slot, ex)
 }
@@ -246,8 +188,7 @@ pub struct HeaderMap {
     wire_bytes: usize,
     known: Option<Box<[(u32, u32); KnownHeader::COUNT]>>,
     known_mask: [u64; 2],
-    custom_table: KeyTable<false>,
-    custom_chains: Vec<(u32, u32)>,
+    custom: KeyValTable<(u32, u32)>,
     may_have_underscore: bool,
     may_have_custom_uppercase: bool,
     contiguous: bool,
@@ -362,7 +303,7 @@ pub struct VacantEntry<'a, K> {
 type ValidatedHdr<'a> = (&'a [u8], &'a [u8], Option<KnownHeader>, bool, bool);
 impl HeaderMap {
     #[inline]
-    const fn from_table(custom_table: KeyTable<false>) -> Self {
+    const fn from_table(custom: KeyValTable<(u32, u32)>) -> Self {
         Self {
             buf: Vec::new(),
             entries: Vec::new(),
@@ -372,8 +313,7 @@ impl HeaderMap {
             wire_bytes: 0,
             known: None,
             known_mask: [0; 2],
-            custom_table,
-            custom_chains: Vec::new(),
+            custom,
             may_have_underscore: false,
             may_have_custom_uppercase: false,
             contiguous: true,
@@ -385,12 +325,12 @@ impl HeaderMap {
     #[doc = "Creates an empty [`HeaderMap`] without allocating on the heap."]
     #[inline]
     pub const fn new() -> Self {
-        Self::from_table(KeyTable::new())
+        Self::from_table(KeyValTable::new())
     }
     #[doc = "Creates an empty [`HeaderMap`] without allocating on the heap, seeded explicitly with `seed` for custom-header hashing.\n\nIn `no_std` deployments without ASLR handling untrusted input, pass a CSPRNG-derived `seed` to prevent hash-flooding DoS on custom header names."]
     #[inline]
     pub const fn with_seed(seed: u64) -> Self {
-        Self::from_table(KeyTable::with_seed(seed))
+        Self::from_table(KeyValTable::with_seed(seed))
     }
     #[inline]
     fn with_cap_inner(mut self, capacity: usize) -> Self {
@@ -493,9 +433,9 @@ impl HeaderMap {
         if let Some(k) = self.known.as_deref_mut() {
             k.fill((SLOT_NONE, SLOT_NONE));
         }
-        if self.custom_table.len > 0 {
-            self.custom_table.keys.fill(INTMAP_EMPTY);
-            self.custom_table.len = 0;
+        if self.custom.len() > 0 {
+            self.custom.table.keys.fill(INTMAP_EMPTY);
+            self.custom.table.len = 0;
         }
     }
     #[inline(always)]
@@ -549,13 +489,13 @@ impl HeaderMap {
                 let n = e.name.as_slice(&self.buf);
                 has_us |= n.contains(&b'_');
                 has_up |= has_ascii_upper(n);
-                let (slot, ex) = insert_custom_key(&mut self.custom_table, &mut self.custom_chains, n, &self.entries, &self.buf);
+                let (slot, ex) = insert_custom_key(&mut self.custom, n, &self.entries, &self.buf);
                 (EntryLoc::Custom(slot), ex)
             };
             let tail = if existed {
                 match loc {
                     EntryLoc::Known(kh) => self.known_chain(kh.index()).1,
-                    EntryLoc::Custom(s) => self.custom_chains[s].1,
+                    EntryLoc::Custom(s) => self.custom.vals[s].1,
                 }
             } else {
                 SLOT_NONE
@@ -673,13 +613,13 @@ impl HeaderMap {
                         let (l, ex) = map.register_known(ki, &mut sec_mask);
                         (l, ex, ki as u8)
                     } else {
-                        let (slot, ex) = insert_custom_key(&mut map.custom_table, &mut map.custom_chains, n, &map.entries, &map.buf);
+                        let (slot, ex) = insert_custom_key(&mut map.custom, n, &map.entries, &map.buf);
                         (EntryLoc::Custom(slot), ex, KNOWN_NONE)
                     };
                     Self::push_contiguous_slot(
                         &mut map.entries,
                         &mut map.known,
-                        &mut map.custom_chains,
+                        &mut map.custom.vals,
                         loc,
                         (Span { off: noff, len: n.len() as u32 }, Span { off: voff, len: v.len() as u32 }),
                         (headers.len(), existed, known_id, sens),
@@ -706,13 +646,13 @@ impl HeaderMap {
                         let (l, ex) = map.register_known(ki, &mut sec_mask);
                         (l, ex, ki as u8)
                     } else {
-                        let (slot, ex) = insert_custom_key(&mut map.custom_table, &mut map.custom_chains, n, &map.entries, &map.buf);
+                        let (slot, ex) = insert_custom_key(&mut map.custom, n, &map.entries, &map.buf);
                         (EntryLoc::Custom(slot), ex, KNOWN_NONE)
                     };
                     Self::push_contiguous_slot(
                         &mut map.entries,
                         &mut map.known,
-                        &mut map.custom_chains,
+                        &mut map.custom.vals,
                         loc,
                         (Span { off: noff, len: n.len() as u32 }, Span { off: voff, len: v.len() as u32 }),
                         (headers.len(), existed, known_id, sens),
@@ -886,12 +826,12 @@ impl HeaderMap {
         if self.len == 0 || self.known_mask == [0, 0] {
             self.known = None;
         }
-        if self.len == 0 || self.custom_table.len == 0 {
-            self.custom_table.keys.clear();
-            self.custom_chains.clear();
+        if self.len == 0 || self.custom.len() == 0 {
+            self.custom.table.keys.clear();
+            self.custom.vals.clear();
         }
-        self.custom_table.keys.shrink_to_fit();
-        self.custom_chains.shrink_to_fit();
+        self.custom.table.keys.shrink_to_fit();
+        self.custom.vals.shrink_to_fit();
     }
     #[inline(always)]
     pub(crate) const fn may_have_underscore(&self) -> bool {
@@ -911,7 +851,7 @@ impl HeaderMap {
     }
     #[inline(always)]
     pub(crate) const fn has_custom(&self) -> bool {
-        self.custom_table.len != 0
+        self.custom.len() != 0
     }
     #[inline(always)]
     pub(crate) const fn max_name_len(&self) -> usize {
@@ -994,17 +934,17 @@ impl HeaderMap {
     }
     #[inline(always)]
     fn find_custom_slot(&self, name: &[u8]) -> Option<usize> {
-        if self.custom_table.len == 0 {
+        if self.custom.len() == 0 {
             return None;
         }
-        self.custom_table.find_by(hash_name_ci(name, self.custom_table.seed), |slot| eq_ascii_ci_fast(self.entries[self.custom_chains[slot].0 as usize].name.as_slice(&self.buf), name))
+        self.custom.find_by(hash_name_ci(name, self.custom.seed()), |c| eq_ascii_ci_fast(self.entries[c.0 as usize].name.as_slice(&self.buf), name))
     }
     #[inline(always)]
     fn head_for<K: HeaderKey>(&self, key: K) -> u32 {
         if let Some(kh) = key.known() {
             self.known_head(kh.index())
         } else {
-            self.find_custom_slot(key.as_bytes()).map_or(SLOT_NONE, |s| self.custom_chains[s].0)
+            self.find_custom_slot(key.as_bytes()).map_or(SLOT_NONE, |s| self.custom.vals[s].0)
         }
     }
     #[doc = "Returns `true` if at least one entry exists for `key` (ASCII case-insensitive)."]
@@ -1040,7 +980,7 @@ impl HeaderMap {
     #[doc = "Returns the number of distinct header names (ASCII case-insensitively) currently stored in this map in O(1) time."]
     #[inline(always)]
     pub const fn keys_len(&self) -> usize {
-        (self.known_mask[0].count_ones() + self.known_mask[1].count_ones()) as usize + self.custom_table.len
+        (self.known_mask[0].count_ones() + self.known_mask[1].count_ones()) as usize + self.custom.len()
     }
     #[doc = "Returns an iterator over all `(name, value)` pairs in insertion order, preserving original name casing."]
     #[inline]
@@ -1125,7 +1065,7 @@ impl HeaderMap {
     fn chain_head(&self, loc: EntryLoc) -> u32 {
         match loc {
             EntryLoc::Known(kh) => self.known_head(kh.index()),
-            EntryLoc::Custom(s) => self.custom_chains[s].0,
+            EntryLoc::Custom(s) => self.custom.vals[s].0,
         }
     }
     #[inline]
@@ -1194,14 +1134,13 @@ impl HeaderMap {
             }
         }
         let mut i = 0;
-        while i < self.custom_table.keys.len() && self.custom_table.len > 0 {
-            if self.custom_table.keys[i] == INTMAP_EMPTY {
+        while i < self.custom.table.keys.len() && self.custom.len() > 0 {
+            if self.custom.table.keys[i] == INTMAP_EMPTY {
                 i += 1;
                 continue;
             }
-            if Self::prune_chain(&mut self.entries, &mut self.free_head, order_head, &mut self.custom_chains[i]) {
-                let chains = &mut self.custom_chains;
-                self.custom_table.delete_at(i, |dst, src| chains[dst] = chains[src]);
+            if Self::prune_chain(&mut self.entries, &mut self.free_head, order_head, &mut self.custom.vals[i]) {
+                self.custom.delete_at_copy(i);
             } else {
                 i += 1;
             }
@@ -1277,13 +1216,13 @@ impl HeaderMap {
             return Entry::Vacant(VacantEntry { map: self, key, loc: VacantLoc::Known(kh) });
         }
         let name = key.as_bytes();
-        if self.custom_table.len == 0 {
-            let h = if self.custom_table.seed != 0 { hash_name_ci(name, self.custom_table.seed) } else { 0 };
-            let slot = (!self.custom_table.keys.is_empty()).then(|| find_empty_slot::<false>(&self.custom_table.keys, self.custom_table.seed, h));
+        if self.custom.len() == 0 {
+            let h = if self.custom.seed() != 0 { hash_name_ci(name, self.custom.seed()) } else { 0 };
+            let slot = (!self.custom.is_unallocated()).then(|| find_empty_slot::<false>(&self.custom.table.keys, self.custom.seed(), h));
             return Entry::Vacant(VacantEntry { map: self, key, loc: VacantLoc::Custom(h, slot) });
         }
-        let h = hash_name_ci(name, self.custom_table.seed);
-        match self.custom_table.probe_insert_by(h, |s| eq_ascii_ci_fast(self.entries[self.custom_chains[s].0 as usize].name.as_slice(&self.buf), name)) {
+        let h = hash_name_ci(name, self.custom.seed());
+        match self.custom.table.probe_insert_by(h, |s| eq_ascii_ci_fast(self.entries[self.custom.vals[s].0 as usize].name.as_slice(&self.buf), name)) {
             Some((slot, true)) => Entry::Occupied(OccupiedEntry { map: self, loc: EntryLoc::Custom(slot) }),
             Some((slot, false)) => Entry::Vacant(VacantEntry { map: self, key, loc: VacantLoc::Custom(h, Some(slot)) }),
             None => Entry::Vacant(VacantEntry { map: self, key, loc: VacantLoc::Custom(h, None) }),
@@ -1355,10 +1294,10 @@ impl HeaderMap {
             }
             EntryLoc::Custom(s) => {
                 if replace {
-                    self.custom_chains[s] = (idx, idx);
+                    self.custom.vals[s] = (idx, idx);
                 } else {
                     self.entries[tail as usize].set_next_same(idx);
-                    self.custom_chains[s].1 = idx;
+                    self.custom.vals[s].1 = idx;
                 }
             }
         }
@@ -1371,13 +1310,13 @@ impl HeaderMap {
             self.sec_mask = sm;
             (l, ex, ki as u8)
         } else {
-            let (slot, ex) = insert_custom_key(&mut self.custom_table, &mut self.custom_chains, name, &self.entries, &self.buf);
+            let (slot, ex) = insert_custom_key(&mut self.custom, name, &self.entries, &self.buf);
             (EntryLoc::Custom(slot), ex, KNOWN_NONE)
         };
         let tail = if existed {
             let (head, tail) = match loc {
                 EntryLoc::Known(kh) => self.known_chain(kh.index()),
-                EntryLoc::Custom(s) => self.custom_chains[s],
+                EntryLoc::Custom(s) => self.custom.vals[s],
             };
             if replace {
                 self.unlink_chain(head);
@@ -1460,13 +1399,13 @@ impl HeaderMap {
             } else {
                 has_us |= n.contains(&b'_');
                 has_up |= has_ascii_upper(n);
-                let (slot, ex) = insert_custom_key(&mut self.custom_table, &mut self.custom_chains, n, &new_entries, &new_buf);
+                let (slot, ex) = insert_custom_key(&mut self.custom, n, &new_entries, &new_buf);
                 if track_custom_head == Some(cur) {
                     tracked = Some(slot);
                 }
                 (EntryLoc::Custom(slot), ex)
             };
-            Self::push_contiguous_slot(&mut new_entries, &mut self.known, &mut self.custom_chains, loc, (ns, vs), (self.len, existed, kid_u8, e.is_sensitive()));
+            Self::push_contiguous_slot(&mut new_entries, &mut self.known, &mut self.custom.vals, loc, (ns, vs), (self.len, existed, kid_u8, e.is_sensitive()));
             cur = e.order.next;
         }
         let new_order = if new_entries.is_empty() { IntrusiveList::EMPTY } else { IntrusiveList::from_raw(0, (new_entries.len() - 1) as u32) };
@@ -1602,7 +1541,7 @@ impl HeaderMap {
         let buf_start = self.buf.len();
         self.buf.extend_from_slice(raw_name);
         let val_start = self.buf.len();
-        if let Err(e) = value.encode(&mut AppendOnlyVecSink { buf: &mut self.buf, base: val_start }) {
+        if let Err(e) = value.encode(&mut crate::sink::OffsetVecSink { buf: &mut self.buf, base: val_start }) {
             self.buf.truncate(buf_start);
             return Err(crate::TypedInsertError::Encode(e));
         }
@@ -1666,8 +1605,8 @@ impl HeaderMap {
                 head
             }
             EntryLoc::Custom(slot) => {
-                let (head, chains) = (self.custom_chains[slot].0, &mut self.custom_chains);
-                self.custom_table.delete_at(slot, |dst, src| chains[dst] = chains[src]);
+                let head = self.custom.vals[slot].0;
+                self.custom.delete_at_copy(slot);
                 head
             }
         };
@@ -1770,7 +1709,7 @@ impl HeaderMap {
                     known[kh.index()].0 = next;
                 }
             }
-            EntryLoc::Custom(s) => self.custom_chains[s].0 = next,
+            EntryLoc::Custom(s) => self.custom.vals[s].0 = next,
         }
         self.maybe_compact();
         Some(val)
@@ -1830,7 +1769,7 @@ impl<'a> OccupiedEntry<'a> {
     fn chain(&self) -> (u32, u32) {
         match self.loc {
             EntryLoc::Known(kh) => self.map.known_chain(kh.index()),
-            EntryLoc::Custom(s) => self.map.custom_chains[s],
+            EntryLoc::Custom(s) => self.map.custom.vals[s],
         }
     }
     #[inline(always)]
@@ -1945,18 +1884,18 @@ impl<'a, K: HeaderKey> VacantEntry<'a, K> {
                 (l, ki as u8)
             }
             VacantLoc::Custom(h, Some(slot)) if !compacted => {
-                (self.map.custom_table.keys[slot], self.map.custom_table.len) = (h, self.map.custom_table.len + 1);
+                (self.map.custom.table.keys[slot], self.map.custom.table.len) = (h, self.map.custom.table.len + 1);
                 (EntryLoc::Custom(slot), KNOWN_NONE)
             }
             VacantLoc::Custom(h, _) => {
-                let h = if self.map.custom_table.seed != 0 && h != 0 { h } else { hash_name_ci(raw_name, self.map.custom_table.ensure_seed()) };
-                let slot = if !compacted && !self.map.custom_table.keys.is_empty() && (self.map.custom_table.len + 1) * 4 <= self.map.custom_table.keys.len() * 3 {
-                    find_empty_slot::<false>(&self.map.custom_table.keys, self.map.custom_table.seed, h)
+                let h = if self.map.custom.seed() != 0 && h != 0 { h } else { hash_name_ci(raw_name, self.map.custom.ensure_seed()) };
+                let slot = if !compacted && !self.map.custom.is_unallocated() && (self.map.custom.len() + 1) * 4 <= self.map.custom.table.keys.len() * 3 {
+                    find_empty_slot::<false>(&self.map.custom.table.keys, self.map.custom.seed(), h)
                 } else {
-                    grow_custom(&mut self.map.custom_table, &mut self.map.custom_chains);
-                    find_empty_slot::<false>(&self.map.custom_table.keys, self.map.custom_table.seed, h)
+                    self.map.custom.grow_fill((SLOT_NONE, SLOT_NONE));
+                    find_empty_slot::<false>(&self.map.custom.table.keys, self.map.custom.seed(), h)
                 };
-                (self.map.custom_table.keys[slot], self.map.custom_table.len) = (h, self.map.custom_table.len + 1);
+                (self.map.custom.table.keys[slot], self.map.custom.table.len) = (h, self.map.custom.table.len + 1);
                 (EntryLoc::Custom(slot), KNOWN_NONE)
             }
         };
@@ -2117,20 +2056,20 @@ impl PartialEq for HeaderMap {
                 }
             }
         }
-        if self.custom_table.len != 0 {
-            let mut remaining = self.custom_table.len;
-            let same_seed = self.custom_table.seed == other.custom_table.seed;
-            for (&k, &ch) in self.custom_table.keys.iter().zip(self.custom_chains.iter()) {
+        if self.custom.len() != 0 {
+            let mut remaining = self.custom.len();
+            let same_seed = self.custom.seed() == other.custom.seed();
+            for (&k, &ch) in self.custom.table.keys.iter().zip(self.custom.vals.iter()) {
                 if k == INTMAP_EMPTY {
                     continue;
                 }
                 let name = self.entries[ch.0 as usize].name.as_slice(&self.buf);
-                let oslot = if same_seed { other.custom_table.find_by(k, |s| eq_ascii_ci_fast(other.entries[other.custom_chains[s].0 as usize].name.as_slice(&other.buf), name)) } else { other.find_custom_slot(name) };
+                let oslot = if same_seed { other.custom.find_by(k, |c| eq_ascii_ci_fast(other.entries[c.0 as usize].name.as_slice(&other.buf), name)) } else { other.find_custom_slot(name) };
                 let Some(oslot) = oslot else {
                     return false;
                 };
                 let a = HeaderMapValues { map: self, cur: ch.0 };
-                let b = HeaderMapValues { map: other, cur: other.custom_chains[oslot].0 };
+                let b = HeaderMapValues { map: other, cur: other.custom.vals[oslot].0 };
                 if !a.eq(b) {
                     return false;
                 }

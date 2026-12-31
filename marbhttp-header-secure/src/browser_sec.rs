@@ -22,7 +22,8 @@ crate::impl_from_sink_overflow!(BrowserSecError => Overflow);
 macro_rules! def_browser_sec_header {
         (@parse $s:ident, false, $($var:ident => $wire:literal),+) => { match $s { $($wire => Ok(Self::$var),)+ _ => Err(BrowserSecError::InvalidValue) } };
         (@parse $s:ident, true, $($var:ident => $wire:literal),+) => {{ $(if $s.eq_ignore_ascii_case($wire) { return Ok(Self::$var); })+ Err(BrowserSecError::InvalidValue) }};
-        (@parse $s:ident, referrer, $($var:ident => $wire:literal),+) => {{
+        (@parse $s:ident, referrer, $($var:ident => $wire:literal),+) => { def_browser_sec_header!(@parse_referrer $s) };
+        (@parse_referrer $s:ident) => {{
             let candidate = match $s.len() {
                 6 => Some((Self::Origin, b"origin".as_slice())),
                 10 => Some((Self::UnsafeUrl, b"unsafe-url".as_slice())),
@@ -42,7 +43,8 @@ macro_rules! def_browser_sec_header {
                 _ => Err(BrowserSecError::InvalidValue),
             }
         }};
-        (@parse $s:ident, cross_domain, $($var:ident => $wire:literal),+) => {{
+        (@parse $s:ident, cross_domain, $($var:ident => $wire:literal),+) => { def_browser_sec_header!(@parse_cross_domain $s) };
+        (@parse_cross_domain $s:ident) => {{
             let candidate = match $s.len() {
                 3 => Some((Self::All, b"all".as_slice())),
                 4 => Some((Self::None, b"none".as_slice())),
@@ -206,8 +208,8 @@ impl ClearSiteData {
             buf[..3].copy_from_slice(b"\"*\"");
             return Ok(3);
         }
-        const DIRECTIVE_BYTES: &[u8] = b"\"cache\"\"cookies\"\"storage\"\"executionContexts\"\"clientHints\"";
-        const DIRECTIVE_SPANS: [(ClearSiteData, u8, u8); 5] =
+        static DIRECTIVE_BYTES: &[u8] = b"\"cache\"\"cookies\"\"storage\"\"executionContexts\"\"clientHints\"";
+        static DIRECTIVE_SPANS: [(ClearSiteData, u8, u8); 5] =
             [(ClearSiteData::CACHE, 0, 7), (ClearSiteData::COOKIES, 7, 9), (ClearSiteData::STORAGE, 16, 9), (ClearSiteData::EXECUTION_CONTEXTS, 25, 19), (ClearSiteData::CLIENT_HINTS, 44, 13)];
         let mut pos = 0usize;
         for &(flag, off, len) in &DIRECTIVE_SPANS {
@@ -408,16 +410,13 @@ fn write_permissions_directive<S: ByteSink + ?Sized>(s: &mut S, emitted: bool, f
 }
 
 #[inline]
-fn validate_permissions_directives(directives: &[(&[u8], PermissionsAllowlist<'_>)]) -> Result<(), BrowserSecError> {
-    ensure!(!directives.is_empty(), BrowserSecError::Empty);
-    for &(feat, allowlist) in directives {
-        ensure!(sfv::is_valid_key(feat), BrowserSecError::InvalidValue);
-        match allowlist {
-            PermissionsAllowlist::None | PermissionsAllowlist::All | PermissionsAllowlist::SelfOnly => {}
-            PermissionsAllowlist::SelfAndOrigins(origins) | PermissionsAllowlist::Origins(origins) => {
-                for &orig in origins {
-                    ensure!(is_valid_permissions_origin(orig), BrowserSecError::InvalidValue);
-                }
+fn validate_permissions_directive(feat: &[u8], allowlist: PermissionsAllowlist<'_>) -> Result<(), sfv::SfvError> {
+    ensure!(sfv::is_valid_key(feat), sfv::SfvError::InvalidValue);
+    match allowlist {
+        PermissionsAllowlist::None | PermissionsAllowlist::All | PermissionsAllowlist::SelfOnly => {}
+        PermissionsAllowlist::SelfAndOrigins(origins) | PermissionsAllowlist::Origins(origins) => {
+            for &orig in origins {
+                ensure!(is_valid_permissions_origin(orig), sfv::SfvError::InvalidValue);
             }
         }
     }
@@ -426,10 +425,13 @@ fn validate_permissions_directives(directives: &[(&[u8], PermissionsAllowlist<'_
 
 #[inline]
 fn encode_permissions_policy<S: ByteSink + ?Sized>(directives: &[(&[u8], PermissionsAllowlist<'_>)], out: &mut S) -> Result<usize, BrowserSecError> {
-    validate_permissions_directives(directives)?;
+    ensure!(!directives.is_empty(), BrowserSecError::Empty);
     write_atomic(out, |s| {
         sfv::write_dedup_iter(
-            directives.iter().map(|&(feat, allowlist)| Ok((feat, allowlist))),
+            directives.iter().map(|&(feat, allowlist)| {
+                validate_permissions_directive(feat, allowlist)?;
+                Ok((feat, allowlist))
+            }),
             PermissionsAllowlist::None,
             |idx, feat, allowlist, dst| {
                 write_permissions_directive(dst, idx > 0, feat, allowlist).map_err(|e| match e {
@@ -644,112 +646,88 @@ impl<'a> HardenedResponseHeaders<'a> {
         with_clear_site_data(clear_site_data: ClearSiteData),
     }
 
-    /// Invokes `emit(name, value)` for each configured header in deterministic order without heap allocation.
-    pub fn visit_headers<E>(&self, mut emit: impl FnMut(&'static [u8], &[u8]) -> Result<(), E>) -> Result<(), E> {
-        macro_rules! emit_opt {
-            ($opt:expr, $ty:ty) => {
-                if let Some(ref v) = $opt {
-                    emit(<$ty>::NAME.as_bytes(), v.as_bytes())?;
-                }
-            };
-        }
-        emit_opt!(self.coop, CrossOriginOpenerPolicy);
-        emit_opt!(self.coep, CrossOriginEmbedderPolicy);
-        emit_opt!(self.corp, CrossOriginResourcePolicy);
-        emit_opt!(self.origin_agent_cluster, OriginAgentCluster);
-        emit_opt!(self.referrer_policy, ReferrerPolicy);
-        emit_opt!(self.x_content_type_options, XContentTypeOptions);
-        emit_opt!(self.x_frame_options, XFrameOptions);
-        emit_opt!(self.x_dns_prefetch_control, XDnsPrefetchControl);
-        emit_opt!(self.x_permitted_cross_domain_policies, XPermittedCrossDomainPolicies);
-        emit_opt!(self.permissions_policy, PermissionsPolicy<'_>);
-        if let Some(v) = self.clear_site_data
-            && !v.is_empty()
-        {
-            let mut csd_buf = [0u8; 80];
-            if let Ok(n) = v.format_into_buf(&mut csd_buf) {
-                emit(ClearSiteData::NAME.as_bytes(), &csd_buf[..n])?;
+    #[inline]
+    fn visit_headers_with_csd<E>(&self, csd: &[u8], mut emit: impl FnMut(&'static [u8], &[u8]) -> Result<(), E>) -> Result<(), E> {
+        let fields: [(&'static [u8], Option<&[u8]>); 10] = [
+            (CrossOriginOpenerPolicy::NAME.as_bytes(), self.coop.map(CrossOriginOpenerPolicy::as_bytes)),
+            (CrossOriginEmbedderPolicy::NAME.as_bytes(), self.coep.map(CrossOriginEmbedderPolicy::as_bytes)),
+            (CrossOriginResourcePolicy::NAME.as_bytes(), self.corp.map(CrossOriginResourcePolicy::as_bytes)),
+            (OriginAgentCluster::NAME.as_bytes(), self.origin_agent_cluster.map(OriginAgentCluster::as_bytes)),
+            (ReferrerPolicy::NAME.as_bytes(), self.referrer_policy.map(ReferrerPolicy::as_bytes)),
+            (XContentTypeOptions::NAME.as_bytes(), self.x_content_type_options.map(XContentTypeOptions::as_bytes)),
+            (XFrameOptions::NAME.as_bytes(), self.x_frame_options.map(XFrameOptions::as_bytes)),
+            (XDnsPrefetchControl::NAME.as_bytes(), self.x_dns_prefetch_control.map(XDnsPrefetchControl::as_bytes)),
+            (XPermittedCrossDomainPolicies::NAME.as_bytes(), self.x_permitted_cross_domain_policies.map(XPermittedCrossDomainPolicies::as_bytes)),
+            (PermissionsPolicy::NAME.as_bytes(), self.permissions_policy.as_ref().map(PermissionsPolicy::as_bytes)),
+        ];
+        for (name, val) in fields {
+            if let Some(v) = val {
+                emit(name, v)?;
             }
+        }
+        if !csd.is_empty() {
+            emit(ClearSiteData::NAME.as_bytes(), csd)?;
         }
         Ok(())
     }
 
     #[inline]
+    fn format_csd(&self, csd_buf: &mut [u8; 80]) -> usize {
+        if let Some(v) = self.clear_site_data
+            && !v.is_empty()
+        {
+            v.format_into_buf(csd_buf).unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
+    /// Invokes `emit(name, value)` for each configured header in deterministic order without heap allocation.
+    pub fn visit_headers<E>(&self, emit: impl FnMut(&'static [u8], &[u8]) -> Result<(), E>) -> Result<(), E> {
+        let mut csd_buf = [0u8; 80];
+        let csd_len = self.format_csd(&mut csd_buf);
+        self.visit_headers_with_csd(&csd_buf[..csd_len], emit)
+    }
+
+    #[inline]
     fn write_into_slice(&self, dst: &mut [u8], csd: &[u8]) {
         let mut p = 0usize;
-        macro_rules! put_opt {
-            ($opt:expr, $ty:ty) => {
-                if let Some(ref v) = $opt {
-                    crate::http1_encode::write_hdr_to(dst, &mut p, <$ty>::NAME.as_bytes(), v.as_bytes());
-                }
-            };
-        }
-        put_opt!(self.coop, CrossOriginOpenerPolicy);
-        put_opt!(self.coep, CrossOriginEmbedderPolicy);
-        put_opt!(self.corp, CrossOriginResourcePolicy);
-        put_opt!(self.origin_agent_cluster, OriginAgentCluster);
-        put_opt!(self.referrer_policy, ReferrerPolicy);
-        put_opt!(self.x_content_type_options, XContentTypeOptions);
-        put_opt!(self.x_frame_options, XFrameOptions);
-        put_opt!(self.x_dns_prefetch_control, XDnsPrefetchControl);
-        put_opt!(self.x_permitted_cross_domain_policies, XPermittedCrossDomainPolicies);
-        put_opt!(self.permissions_policy, PermissionsPolicy<'_>);
-        if !csd.is_empty() {
-            crate::http1_encode::write_hdr_to(dst, &mut p, ClearSiteData::NAME.as_bytes(), csd);
-        }
+        let _ = self.visit_headers_with_csd::<core::convert::Infallible>(csd, |name, val| {
+            crate::http1_encode::write_hdr_to(dst, &mut p, name, val);
+            Ok(())
+        });
     }
 
     /// Transactionally writes all configured headers as HTTP/1.x `name: value\r\n` lines into `out` without heap allocation.
     #[inline]
     pub fn write_http1_headers<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
         let mut csd_buf = [0u8; 80];
-        let csd_len = if let Some(v) = self.clear_site_data
-            && !v.is_empty()
-        {
-            v.format_into_buf(&mut csd_buf).unwrap_or(0)
-        } else {
-            0
-        };
+        let csd_len = self.format_csd(&mut csd_buf);
+        let csd = &csd_buf[..csd_len];
         let mut total = 0usize;
-        macro_rules! add_opt {
-            ($opt:expr, $ty:ty) => {
-                if let Some(ref v) = $opt {
-                    total += <$ty>::NAME.as_bytes().len() + v.as_bytes().len() + 4;
-                }
-            };
-        }
-        add_opt!(self.coop, CrossOriginOpenerPolicy);
-        add_opt!(self.coep, CrossOriginEmbedderPolicy);
-        add_opt!(self.corp, CrossOriginResourcePolicy);
-        add_opt!(self.origin_agent_cluster, OriginAgentCluster);
-        add_opt!(self.referrer_policy, ReferrerPolicy);
-        add_opt!(self.x_content_type_options, XContentTypeOptions);
-        add_opt!(self.x_frame_options, XFrameOptions);
-        add_opt!(self.x_dns_prefetch_control, XDnsPrefetchControl);
-        add_opt!(self.x_permitted_cross_domain_policies, XPermittedCrossDomainPolicies);
-        add_opt!(self.permissions_policy, PermissionsPolicy<'_>);
-        if csd_len > 0 {
-            total += ClearSiteData::NAME.as_bytes().len() + csd_len + 4;
-        }
+        let _ = self.visit_headers_with_csd::<core::convert::Infallible>(csd, |name, val| {
+            total += name.len() + val.len() + 4;
+            Ok(())
+        });
         if total == 0 {
             return Ok(0);
         }
         if !out.claim_is_zero_fill()
             && let Some(dst) = out.try_claim_slice(total)
         {
-            self.write_into_slice(dst, &csd_buf[..csd_len]);
+            self.write_into_slice(dst, csd);
             return Ok(total);
         }
         if total <= 512 {
             let mut stage = [0u8; 512];
-            self.write_into_slice(&mut stage[..total], &csd_buf[..csd_len]);
+            self.write_into_slice(&mut stage[..total], csd);
             out.try_extend_from_slice(&stage[..total])?;
             return Ok(total);
         }
         out.reserve(total);
         write_atomic(out, |s| {
             let mut st = crate::http1_encode::H1Stage::new(s);
-            self.visit_headers(|name, val| st.push_hdr(name, val, name.len() + val.len() + 4))?;
+            self.visit_headers_with_csd(csd, |name, val| st.push_hdr(name, val, name.len() + val.len() + 4))?;
             st.flush()
         })
     }

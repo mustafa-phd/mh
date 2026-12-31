@@ -644,40 +644,6 @@ pub mod _swar {
         }
         Some(i)
     }
-    #[doc = "Formats `v` as ASCII decimal into an uninitialized slice `dst` without `unsafe`, returning bytes written or `None` if `dst` is too small."]
-    #[inline(always)]
-    pub fn write_u64_uninit(mut v: u64, dst: &mut [core::mem::MaybeUninit<u8>]) -> Option<usize> {
-        if v < 10 {
-            dst.first_mut()?.write(b'0' + v as u8);
-            return Some(1);
-        }
-        if v < 100 {
-            let (i, out) = ((v as usize) * 2, dst.get_mut(..2)?);
-            out[0].write(super::DEC_PAIRS_STATIC[i]);
-            out[1].write(super::DEC_PAIRS_STATIC[i + 1]);
-            return Some(2);
-        }
-        let (mut tmp, mut p) = ([core::mem::MaybeUninit::<u8>::uninit(); 20], 20usize);
-        while v >= 100 {
-            let rem = (v % 100) as usize * 2;
-            v /= 100;
-            p -= 2;
-            tmp[p].write(super::DEC_PAIRS_STATIC[rem]);
-            tmp[p + 1].write(super::DEC_PAIRS_STATIC[rem + 1]);
-        }
-        if v >= 10 {
-            let rem = (v as usize) * 2;
-            p -= 2;
-            tmp[p].write(super::DEC_PAIRS_STATIC[rem]);
-            tmp[p + 1].write(super::DEC_PAIRS_STATIC[rem + 1]);
-        } else {
-            p -= 1;
-            tmp[p].write(b'0' + v as u8);
-        }
-        let n = 20 - p;
-        dst.get_mut(..n)?.copy_from_slice(&tmp[p..20]);
-        Some(n)
-    }
     #[doc = "Formats `v` as ASCII decimal into `out`."]
     #[inline(always)]
     pub fn write_u64_sink<S: super::ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<(), super::SinkOverflow> {
