@@ -411,3 +411,52 @@ fn httpbin_mh_http10_rfc9112_compliance() {
     assert_eq!(st, 200);
     assert!(String::from_utf8_lossy(&body).contains("\"data\": \"hello\""));
 }
+
+#[test]
+fn httpbin_mh_large_json_post_and_pipelining() {
+    let srv = TestServer::start();
+
+    // 1. Large (~64 KB) JSON POST with unsorted keys, duplicate keys (last wins), escapes, and non-ASCII UTF-8
+    let mut payload = String::with_capacity(68 * 1024);
+    payload.push_str("{\"z_dup\":1,\"z_dup\":2,\"emoji\":\"caf\\u00e9 \u{1F600}\",\"esc\":\"a\\\"b\\\\c\\nd\",\"items\":[");
+    for i in 0..900 {
+        if i > 0 {
+            payload.push(',');
+        }
+        use std::fmt::Write as _;
+        let _ = write!(payload, "{{\"id\":{i},\"name\":\"item-{i}\",\"tags\":[\"a\",\"b\",\"c\"],\"price\":{}.5,\"ok\":{}}}", i, i % 2 == 0);
+    }
+    payload.push_str("]}");
+    assert!(payload.len() > 64 * 1024);
+
+    let req = format!("POST /post HTTP/1.1\r\nHost: httpbin.test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{payload}", payload.len());
+    let mut stream = TcpStream::connect(srv.addr).expect("connect large post");
+    stream.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+    stream.write_all(req.as_bytes()).expect("write large post");
+    let (st, hdrs, body) = read_http_response(&mut stream);
+    assert_eq!(st, 200);
+    assert_eq!(get_hdr(&hdrs, "content-type"), Some("application/json"));
+    let text = String::from_utf8(body).expect("utf8 resp");
+    // Verify sorted keys & Python ensure_ascii=True escaping & last-wins duplicate key
+    assert!(text.contains("\"emoji\": \"caf\\u00e9 \\ud83d\\ude00\""), "emoji mismatch");
+    assert!(text.contains("\"esc\": \"a\\\"b\\\\c\\nd\""), "escape mismatch");
+    assert!(text.contains("\"z_dup\": 2"), "duplicate key last-wins mismatch");
+    assert!(!text.contains("\"z_dup\": 1"), "duplicate key should be overwritten");
+    // Verify item keys are sorted alphabetically (id, name, ok, price, tags)
+    let id_pos = text.find("\"id\": 0").expect("id 0");
+    let name_pos = text[id_pos..].find("\"name\": \"item-0\"").expect("name 0");
+    let ok_pos = text[id_pos..].find("\"ok\": true").expect("ok 0");
+    let price_pos = text[id_pos..].find("\"price\": 0.5").expect("price 0");
+    let tags_pos = text[id_pos..].find("\"tags\": [").expect("tags 0");
+    assert!(name_pos < ok_pos && ok_pos < price_pos && price_pos < tags_pos, "item keys must be sorted");
+
+    // 2. Pipelined Content-Length POST followed immediately by GET /ip on the same keep-alive connection
+    let pipelined = b"POST /post HTTP/1.1\r\nHost: httpbin.test\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n{\"b\":1,\"a\":2}GET /ip HTTP/1.1\r\nHost: httpbin.test\r\nConnection: close\r\n\r\n";
+    stream.write_all(pipelined).expect("write pipelined");
+    let mut both = Vec::new();
+    stream.read_to_end(&mut both).expect("read both pipelined responses");
+    let both_str = String::from_utf8(both).expect("utf8 pipelined");
+    assert_eq!(both_str.matches("HTTP/1.1 200 OK\r\n").count(), 2, "expected 2 HTTP 200 responses, got: {both_str}");
+    assert!(both_str.contains("\"a\": 2,\n    \"b\": 1"), "both={both_str}");
+    assert!(both_str.contains("\"origin\": \"127.0.0.1\""), "both={both_str}");
+}
