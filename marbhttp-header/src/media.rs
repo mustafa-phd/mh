@@ -1115,12 +1115,12 @@ impl MediaCandSpan {
     const EMPTY: Self = Self { ty_off: 0, ty_len: 0, sub_len: 0, params_off: 0, params_len: 0 };
     #[inline(always)]
     fn from_cand(raw: &[u8], c: &MediaCand<'_>) -> Option<Self> {
-        let base = raw.as_ptr() as usize;
+        let base = raw.as_ptr().addr();
         Some(Self {
-            ty_off: u16::try_from(c.ty.as_ptr() as usize - base).ok()?,
+            ty_off: u16::try_from(c.ty.as_ptr().addr() - base).ok()?,
             ty_len: u16::try_from(c.ty.len()).ok()?,
             sub_len: u16::try_from(c.subtype.len()).ok()?,
-            params_off: if c.params.is_empty() { 0 } else { u16::try_from(c.params.as_ptr() as usize - base).ok()? },
+            params_off: if c.params.is_empty() { 0 } else { u16::try_from(c.params.as_ptr().addr() - base).ok()? },
             params_len: u16::try_from(c.params.len()).ok()?,
         })
     }
@@ -1204,7 +1204,7 @@ impl<'a> OfferedLanguages<'a> {
             if len == 32 {
                 break;
             } else if let Some(t) = valid_offered_lang(c) {
-                let lead = t.as_ptr() as usize - c.as_ptr() as usize;
+                let lead = t.as_ptr().addr() - c.as_ptr().addr();
                 let trail = c.len() - lead - t.len();
                 let packed = if lead < 15 && trail < 15 { ((lead as u8) << 4) | (trail as u8) } else { 0xFF };
                 raw[len] = c;
@@ -1511,7 +1511,7 @@ impl MediaRangeSpan {
     const EMPTY: Self = Self { w0: 0, w1: 0, w2: 0 };
     #[inline]
     fn from_range(base: usize, r: &MediaRange<'_>) -> Option<Self> {
-        let ty_off = r.ty.as_ptr() as usize - base;
+        let ty_off = r.ty.as_ptr().addr() - base;
         let ty_len = r.ty.len();
         let sub_len = r.subtype.len();
         let base_spec = (r.specificity >> 8) as usize;
@@ -1521,7 +1521,7 @@ impl MediaRangeSpan {
             0usize
         } else {
             let sub_end = ty_off + ty_len + 1 + sub_len;
-            let p_off = r.params.as_ptr() as usize - base;
+            let p_off = r.params.as_ptr().addr() - base;
             let d = p_off.checked_sub(sub_end)?;
             if !(1..=8).contains(&d) {
                 return None;
@@ -1564,7 +1564,7 @@ impl LangRangeSpan {
     const EMPTY: Self = Self(0);
     #[inline(always)]
     fn from_range(base: usize, r: &LanguageRange<'_>) -> Option<Self> {
-        let off = r.tag.as_ptr() as usize - base;
+        let off = r.tag.as_ptr().addr() - base;
         let len = r.tag.len();
         if off >= 32_768 || len >= 128 || r.q > 1000 {
             return None;
@@ -1706,7 +1706,7 @@ macro_rules! def_negotiated_header {
         });
         #[doc = $pfdoc]
         pub fn $parse_fn(input: &[u8]) -> Result<$ty<'_>, MediaError> {
-            let (len, mut i, base, mut spans, mut cached_len, mut tail_off) = (input.len(), 0usize, input.as_ptr() as usize, [$span::EMPTY; $inline_cap], 0u8, input.len());
+            let (len, mut i, base, mut spans, mut cached_len, mut tail_off) = (input.len(), 0usize, input.as_ptr().addr(), [$span::EMPTY; $inline_cap], 0u8, input.len());
             while i < len {
                 i = skip_ows_sep(input, i, b',');
                 if i >= len {
