@@ -514,69 +514,16 @@ impl H2Connection {
         }
     }
 
-    #[cold]
     #[inline(never)]
-    fn validate_and_write_headers_crumbled<'a>(
+    fn validate_and_write_headers<'a>(
         &mut self, stream_id: u32, end_stream: bool, kind: H2OutboundKind, headers: OutboundHeaders<'a>, precond: OutboundPrecond, out: &mut dyn ByteSink,
     ) -> Result<(H2OutboundMeta, Option<u64>, usize), H2Error> {
-        let needs_crumble = match headers {
-            OutboundHeaders::Pairs(pairs) => pairs.iter().any(|&(n, v)| n == b"cookie" && v.contains(&b';')),
-            OutboundHeaders::Modes(modes) => modes.iter().any(|&(n, v, _)| n == b"cookie" && v.contains(&b';')),
-            OutboundHeaders::Head { headers: hm, .. } => hm._iter_outbound().any(|(k, v, _, _)| k.eq_ignore_ascii_case(b"cookie") && v.contains(&b';')),
-        };
-        if !needs_crumble {
-            return self.validate_and_write_headers_inner(stream_id, end_stream, kind, headers, precond, out);
-        }
-        let (max_f, max_list, sec_cfg) = (self.effective_max_send_frame_size(), self.has_flag(F_HAS_REM_MAX_HDR_LIST).then_some(self.remote_max_header_list_size), self.config.header_security);
-        let (had_outbound, (saved_min, saved_fin), saved_rng) =
-            (self.outbound.is_some(), self.cold.as_deref().map_or((None, None), |c| (c.outbound_pending_min, c.outbound_pending_final)), self.cold.as_deref().map(|c| c.padding_rng_state));
-        let mut val = H2OutboundValidator::new(kind, max_list, &sec_cfg);
-        let ob = self.ensure_outbound();
-        ob.buf.clear();
-        ob.buf.extend_from_slice(&[0u8; FRAME_HEADER_LEN]);
-        let res = ob.hpack.encode_validated_deferred(headers, &mut val, true, &mut ob.buf).and_then(|log| {
-            let meta = val.finish()?;
-            let extra = self.check_outbound_precond(precond, meta)?;
-            let plen = self.outbound.as_deref().map_or(0, |o| o.buf.len() - FRAME_HEADER_LEN);
-            let fixed_prefix = if matches!(precond, OutboundPrecond::PushPromise { .. }) { 4 } else { 0 };
-            let pad_len = self.header_pad_len(plen, fixed_prefix, max_f);
-            let w = if let OutboundPrecond::PushPromise { assoc_sid, promised_sid } = precond {
-                write_push_promise_frames(assoc_sid, promised_sid, &self.ensure_outbound().buf[FRAME_HEADER_LEN..], max_f, pad_len, out)?
-            } else {
-                self.write_buf_headers_frame(stream_id, end_stream, plen, pad_len, max_f, out)?
+        let crumble = self.config.crumble_cookies
+            && match headers {
+                OutboundHeaders::Pairs(pairs) => pairs.iter().any(|&(n, v)| n == b"cookie" && v.contains(&b';')),
+                OutboundHeaders::Modes(modes) => modes.iter().any(|&(n, v, _)| n == b"cookie" && v.contains(&b';')),
+                OutboundHeaders::Head { headers: hm, .. } => hm._iter_outbound().any(|(k, v, _, _)| k.eq_ignore_ascii_case(b"cookie") && v.contains(&b';')),
             };
-            let ob = self.ensure_outbound();
-            ob.hpack.commit_tx_log(&log);
-            ob.hpack.commit_pending_size_updates();
-            self.mark_ping_strikes_reset();
-            Ok((meta, extra, w))
-        });
-        if res.is_err() {
-            if !had_outbound {
-                self.outbound = None;
-            }
-            if let Some(c) = self.cold.as_deref_mut() {
-                (c.outbound_pending_min, c.outbound_pending_final) = (saved_min, saved_fin);
-            }
-            self.restore_padding_rng(saved_rng);
-        }
-        res
-    }
-
-    #[inline]
-    fn validate_and_write_headers(
-        &mut self, stream_id: u32, end_stream: bool, kind: H2OutboundKind, headers: OutboundHeaders<'_>, precond: OutboundPrecond, out: &mut dyn ByteSink,
-    ) -> Result<(H2OutboundMeta, Option<u64>, usize), H2Error> {
-        if self.config.crumble_cookies {
-            return self.validate_and_write_headers_crumbled(stream_id, end_stream, kind, headers, precond, out);
-        }
-        self.validate_and_write_headers_inner(stream_id, end_stream, kind, headers, precond, out)
-    }
-
-    #[inline(never)]
-    fn validate_and_write_headers_inner<'a>(
-        &mut self, stream_id: u32, end_stream: bool, kind: H2OutboundKind, headers: OutboundHeaders<'a>, precond: OutboundPrecond, out: &mut dyn ByteSink,
-    ) -> Result<(H2OutboundMeta, Option<u64>, usize), H2Error> {
         let (max_f, max_list, sec_cfg) = (self.effective_max_send_frame_size(), self.has_flag(F_HAS_REM_MAX_HDR_LIST).then_some(self.remote_max_header_list_size), self.config.header_security);
         let (had_outbound, (saved_min, saved_fin), saved_rng) =
             (self.outbound.is_some(), self.cold.as_deref().map_or((None, None), |c| (c.outbound_pending_min, c.outbound_pending_final)), self.cold.as_deref().map(|c| c.padding_rng_state));
@@ -584,7 +531,7 @@ impl H2Connection {
         let ob = self.ensure_outbound();
         ob.buf.clear();
         ob.buf.extend_from_slice(&[0u8; FRAME_HEADER_LEN]);
-        let res = ob.hpack.encode_validated_deferred(headers, &mut val, false, &mut ob.buf).and_then(|log| {
+        let res = ob.hpack.encode_validated_deferred(headers, &mut val, crumble, &mut ob.buf).and_then(|log| {
             let meta = val.finish()?;
             let extra = self.check_outbound_precond(precond, meta)?;
             let plen = self.outbound.as_deref().map_or(0, |o| o.buf.len() - FRAME_HEADER_LEN);
