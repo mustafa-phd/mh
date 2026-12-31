@@ -543,7 +543,9 @@ fn span_secure_request_rules_hosts_limits_and_precedence() {
     for h in "legit.com:|[::1]:8080|example.com:80|example.com.|[::]|[::1]|[1::]|[1::2]|[2001:db8::1]|[1::2:3:4:5:6:7]|[1:2:3:4:5:6:7:8]|[::ffff:192.0.2.1]|[1:2:3:4:5:6:192.0.2.1]|a%20b.example".split('|') {
         assert!(sec_ok(format!("GET / HTTP/1.1\r\nHost: {h}\r\n\r\n").as_bytes()), "{h}");
     }
-    for ok in "GET /path?q=1 HTTP/1.1\r\nHost: a\r\n\r\n|GET http://a.example/path HTTP/1.1\r\nHost: a.example\r\n\r\n|OPTIONS * HTTP/1.1\r\nHost: a.example\r\n\r\n|CONNECT Example.COM:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n|\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n".split('|') { assert!(sec_ok(ok.as_bytes())); }
+    for ok in "GET /path?q=1 HTTP/1.1\r\nHost: a\r\n\r\n|GET http://a.example/path HTTP/1.1\r\nHost: a.example\r\n\r\n|OPTIONS * HTTP/1.1\r\nHost: a.example\r\n\r\n|CONNECT Example.COM:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n".split('|') { assert!(sec_ok(ok.as_bytes())); }
+    assert_eq!(sec_err(b"\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n"), SE::TooManyLeadingEmptyLines);
+    assert!(sec_c_ok(b"\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n", &def.with_allow_leading_empty_crlf(true)));
     let (us, lead) = (def.with_strict_no_underscores(false), def.with_max_leading_empty_lines(4));
     assert!(sec_c_ok(&g("X_Foo: v\r\n"), &us));
     for nm in ["H_ost", "_Host", "Host_", "Content_Length"] {
@@ -603,11 +605,17 @@ fn span_resume_request_response_and_headers() {
         let mut c = z;
         assert_eq!((span::parse_headers(b, &mut [SHeader::default(); 8]), span::parse_headers_resume(b, &mut [SHeader::default(); 8], &mut c), c), (Err(SErr::Invalid), Err(SErr::Invalid), z));
     }
+    let rfc_resp_cfg = SecureConfig::default().with_allow_leading_empty_crlf(true).with_allow_missing_reason_sp(true);
     for s in RESP_VALID.split('|') {
         let (b, mut r1, mut r2, mut o, mut c) = (s.as_bytes(), SResponse::default(), SResponse::default(), SResponse::default(), z);
-        let (sn, sst) = (span::parse_response(b, &mut r1).unwrap(), span::parse_response_secure(b, &mut r2, &cfg).unwrap());
+        let (sn, sst) = (span::parse_response(b, &mut r1).unwrap(), span::parse_response_secure(b, &mut r2, &rfc_resp_cfg).unwrap());
         assert_eq!((tr_err(b, |x| span::parse_response_resume(x, &mut o, &mut c)), &o, c), (Ok(sn), &r1, z));
-        assert_eq!((trickle(b, |x| done_resp(span::parse_response_secure_default_resume(x, &mut o, &mut c))), &o, c), (Ok(sst), &r2, z));
+        assert_eq!((trickle(b, |x| done_resp(span::parse_response_secure_resume(x, &mut o, &mut c, &rfc_resp_cfg))), &o, c), (Ok(sst), &r2, z));
+        if !b.starts_with(b"\r\n") && b.get(12) == Some(&b' ') {
+            assert_eq!((trickle(b, |x| done_resp(span::parse_response_secure_default_resume(x, &mut o, &mut c))), &o, c), (Ok(sst), &r2, z));
+        } else {
+            assert!(trickle(b, |x| done_resp(span::parse_response_secure_default_resume(x, &mut o, &mut c))).is_err());
+        }
     }
     for &(e, cases) in RESP_ERR {
         for s in cases.split('|') {
@@ -615,7 +623,7 @@ fn span_resume_request_response_and_headers() {
             assert_eq!((trickle(s.as_bytes(), |x| done_resp(span::parse_response_secure_resume(x, &mut o, &mut c, &cfg))), o.count, o.code, c), (Err(e), 0, 0, z));
         }
     }
-    let len_cfg = SecureConfig::new().with_strict_crlf(false);
+    let len_cfg = SecureConfig::new().with_strict_crlf(false).with_allow_leading_empty_crlf(true).with_allow_missing_reason_sp(true);
     for s in "\nHTTP/1.1 200 OK\r\n\r\n|HTTP/1.1 200 OK\n\r\n|HTTP/1.1 200\n\r\n|HTTP/1.1 200 \n\r\n|HTTP/1.1 200 OK\r\nX-A: 1\n\r\n|HTTP/1.1 200 OK\r\nX-A: 1   \n\r\n|HTTP/1.1 200 OK\r\nX-A: 1\r\n\n|HTTP/1.1 200 OK\r\n\n|HTTP/1.1 200 OK\nX-A: 1\n\n".split('|') { let (mut o, mut c) = (SResponse::default(), z); assert!(span::parse_response_secure_resume(s.as_bytes(), &mut o, &mut c, &cfg) == Err(SE::BareLineEnding) && matches!(span::parse_response_secure_resume(s.as_bytes(), &mut o, &mut c, &len_cfg), Ok(SecureResponseStatus::Complete(_)))); }
 }
 #[test]
@@ -1416,8 +1424,9 @@ fn fused_secure_headmeta_and_resume_parity() {
             let (buf, lead) = (s.as_bytes(), s.as_bytes().iter().take_while(|&&b| b == b'\r' || b == b'\n').filter(|&&b| b == b'\n').count());
             for cfg in &cfgs {
                 let fused = sec_c(buf, cfg);
-                if lead > cfg.max_leading_empty_lines {
-                    assert_eq!(fused, Err(SE::TooManyLeadingEmptyLines));
+                if lead > cfg.effective_max_leading_empty_lines() {
+                    let exp = if cfg.strict_crlf && buf[0] == b'\n' { SE::BareLineEnding } else { SE::TooManyLeadingEmptyLines };
+                    assert_eq!(fused, Err(exp));
                     continue;
                 }
                 let mut r_pre = SRequest::default();

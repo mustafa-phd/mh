@@ -326,10 +326,19 @@ fn non_200_response_status_lines_and_headers() {
         let scons = span::parse_response(raw, &mut sresp).unwrap();
         assert_eq!((sresp.code, sresp.reason_slice(raw), sresp.count, scons), (code, reason.as_bytes(), nhdr, consumed));
         let mut sec_resp = SpanResponse::default();
-        let Ok(SecureResponseStatus::Complete(sec)) = span::parse_response_secure(raw, &mut sec_resp, &cfg) else {
-            panic!("expected Complete");
-        };
-        assert_eq!((sec_resp.code, sec.consumed), (code, consumed));
+        if raw.get(12) == Some(&b' ') {
+            let Ok(SecureResponseStatus::Complete(sec)) = span::parse_response_secure(raw, &mut sec_resp, &cfg) else {
+                panic!("expected Complete");
+            };
+            assert_eq!((sec_resp.code, sec.consumed), (code, consumed));
+        } else {
+            assert_eq!(span::parse_response_secure(raw, &mut sec_resp, &cfg), Err(SecureError::Parse(marbhttp_header::span::ParseError::Invalid)));
+            let opt_cfg = cfg.with_allow_missing_reason_sp(true);
+            let Ok(SecureResponseStatus::Complete(sec)) = span::parse_response_secure(raw, &mut sec_resp, &opt_cfg) else {
+                panic!("expected Complete with allow_missing_reason_sp");
+            };
+            assert_eq!((sec_resp.code, sec.consumed), (code, consumed));
+        }
     }
     for bad in [b"HTTP/1.1 99 Too Short\r\n\r\n".as_slice(), b"HTTP/1.1 abc Bad\r\n\r\n", b"HTTP/1.1 2000 Too Long\r\n\r\n"] {
         let mut hdrs = [EMPTY_HEADER; 8];
@@ -791,5 +800,68 @@ mod avx2_compaction_guards {
         assert_eq!(acc_miss.negotiate(&[&cand]), None);
         let acc_tail_miss = parse_accept(b"application/vnd.test; p39=wrong; q=0.9").unwrap();
         assert_eq!(acc_tail_miss.negotiate(&[&cand]), None);
+    }
+    #[test]
+    fn secure_opt_in_leading_empty_crlf_and_missing_reason_sp() {
+        use marbhttp_header::span::{
+            parse_request_secure, parse_request_secure_default, parse_request_secure_default_resume, parse_request_secure_resume, parse_response_secure, parse_response_secure_default,
+            parse_response_secure_default_resume, parse_response_secure_resume, ParseCursor, ParseError, Request, Response, SecureConfig, SecureError, SecureResponseStatus, SecureStatus,
+        };
+        let (def, opt_crlf, opt_sp) = (SecureConfig::default(), SecureConfig::default().with_allow_leading_empty_crlf(true), SecureConfig::default().with_allow_missing_reason_sp(true));
+        // 1. Leading empty CRLF before request-line (RFC 9112 §2.2): rejected by default, opt-in via allow_leading_empty_crlf.
+        let req_1 = b"\r\nGET /index HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let req_2 = b"\r\n\r\nGET /index HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let req_lf = b"\nGET /index HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        assert_eq!(parse_request_secure_default(req_1, &mut Request::default()), Err(SecureError::TooManyLeadingEmptyLines));
+        assert_eq!(parse_request_secure(req_1, &mut Request::default(), &def), Err(SecureError::TooManyLeadingEmptyLines));
+        assert_eq!(parse_request_secure_default_resume(req_1, &mut Request::default(), &mut ParseCursor::new()), Err(SecureError::TooManyLeadingEmptyLines));
+        assert_eq!(parse_request_secure(req_2, &mut Request::default(), &opt_crlf), Err(SecureError::TooManyLeadingEmptyLines));
+        assert_eq!(parse_request_secure(req_lf, &mut Request::default(), &def), Err(SecureError::BareLineEnding));
+        assert_eq!(parse_request_secure(req_lf, &mut Request::default(), &opt_crlf), Err(SecureError::BareLineEnding));
+        let mut r = Request::default();
+        let Ok(SecureStatus::Complete(o)) = parse_request_secure(req_1, &mut r, &opt_crlf) else {
+            panic!("expected Complete with allow_leading_empty_crlf");
+        };
+        assert_eq!((o.consumed, r.method_slice(req_1), r.path_slice(req_1)), (req_1.len(), b"GET".as_slice(), b"/index".as_slice()));
+        let (mut rr, mut rcur) = (Request::default(), ParseCursor::new());
+        for split in 1..req_1.len() {
+            assert_eq!(parse_request_secure_resume(&req_1[..split], &mut rr, &mut rcur, &opt_crlf), Ok(SecureStatus::Partial));
+            assert!(matches!(parse_request_secure_resume(req_1, &mut rr, &mut rcur, &opt_crlf), Ok(SecureStatus::Complete(out)) if out.consumed == req_1.len()));
+            (rr, rcur) = (Request::default(), ParseCursor::new());
+        }
+        // 2. Response status-line without SP after status code (RFC 9112 §4): rejected by default, opt-in via allow_missing_reason_sp.
+        let resp_short = b"HTTP/1.1 200\r\nX-A: 1\r\n\r\n";
+        let resp_long = b"HTTP/1.1 200\r\nServer: marbhttp/1.0\r\nContent-Length: 0\r\nX-Long-Padding: 0123456789abcdef0123456789abcdef\r\n\r\n";
+        let resp_sp_empty = b"HTTP/1.1 200 \r\nX-A: 1\r\n\r\n";
+        let resp_ok = b"HTTP/1.1 200 OK\r\nX-A: 1\r\n\r\n";
+        assert!(matches!(parse_response_secure_default(resp_sp_empty, &mut Response::default()), Ok(SecureResponseStatus::Complete(o)) if o.code == 200 && o.reason.is_empty()));
+        assert!(matches!(parse_response_secure_default(resp_ok, &mut Response::default()), Ok(SecureResponseStatus::Complete(o)) if o.code == 200));
+        for raw in [resp_short.as_slice(), resp_long.as_slice()] {
+            assert_eq!(parse_response_secure_default(raw, &mut Response::default()), Err(SecureError::Parse(ParseError::Invalid)));
+            assert_eq!(parse_response_secure(raw, &mut Response::default(), &def), Err(SecureError::Parse(ParseError::Invalid)));
+            assert_eq!(parse_response_secure_default_resume(raw, &mut Response::default(), &mut ParseCursor::new()), Err(SecureError::Parse(ParseError::Invalid)));
+            // Also rejected when other response leniency flags are enabled without allow_missing_reason_sp.
+            let other_lenient = def.with_allow_multiple_spaces_in_response_status_delimiters(true);
+            assert_eq!(parse_response_secure(raw, &mut Response::default(), &other_lenient), Err(SecureError::Parse(ParseError::Invalid)));
+            // Accepted when allow_missing_reason_sp is explicitly enabled (one-shot and byte-by-byte resume).
+            let mut resp = Response::default();
+            let Ok(SecureResponseStatus::Complete(out)) = parse_response_secure(raw, &mut resp, &opt_sp) else {
+                panic!("expected Complete with allow_missing_reason_sp");
+            };
+            assert_eq!((out.consumed, out.code, resp.reason_slice(raw)), (raw.len(), 200, b"".as_slice()));
+            let (mut rres, mut cur) = (Response::default(), ParseCursor::new());
+            for split in [1usize, 12, 13, 14, raw.len() - 1] {
+                assert_eq!(parse_response_secure_resume(&raw[..split], &mut rres, &mut cur, &opt_sp), Ok(SecureResponseStatus::Partial));
+                assert!(matches!(parse_response_secure_resume(raw, &mut rres, &mut cur, &opt_sp), Ok(SecureResponseStatus::Complete(o)) if o.consumed == raw.len() && o.code == 200));
+                (rres, cur) = (Response::default(), ParseCursor::new());
+            }
+        }
+        // Combined opt-in: leading CRLF + missing reason SP.
+        let resp_both = b"\r\nHTTP/1.1 204\r\n\r\n";
+        assert_eq!(parse_response_secure_default(resp_both, &mut Response::default()), Err(SecureError::TooManyLeadingEmptyLines));
+        assert_eq!(parse_response_secure(resp_both, &mut Response::default(), &opt_crlf), Err(SecureError::Parse(ParseError::Invalid)));
+        assert_eq!(parse_response_secure(resp_both, &mut Response::default(), &opt_sp), Err(SecureError::TooManyLeadingEmptyLines));
+        let opt_both = opt_crlf.with_allow_missing_reason_sp(true);
+        assert!(matches!(parse_response_secure(resp_both, &mut Response::default(), &opt_both), Ok(SecureResponseStatus::Complete(o)) if o.consumed == resp_both.len() && o.code == 204));
     }
 }

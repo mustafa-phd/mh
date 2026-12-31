@@ -166,7 +166,7 @@ fn run_sec_diff_with_stride(trunc_stride: usize) -> SecDiffReport {
         (b"HTTP/1.1 204 No Content\r\n\r\n", true),
         (b"HTTP/1.0 200 OK\r\nServer: a\r\n\r\n", true),
         (b"HTTP/1.1 200 \r\nX: 1\r\n\r\n", true),
-        (b"HTTP/1.1 200\r\nX: 1\r\n\r\n", true),
+        (b"HTTP/1.1 200\r\nX: 1\r\n\r\n", false),
         (b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", false),
         (b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 9\r\n\r\n", false),
         (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n\r\n", false),

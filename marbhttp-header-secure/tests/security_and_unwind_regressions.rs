@@ -197,17 +197,52 @@ fn extensions_small_to_map_and_unwind_safety() {
 #[test]
 fn unified_leading_empty_lines_and_strict_crlf_parity() {
     let (raw_1, raw_2, raw_lf) = (b"\r\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n", b"\r\n\r\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n", b"\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n");
-    let (cfg_def, cfg_2, cfg_lax) = (SecureConfig::default(), SecureConfig::default().with_max_leading_empty_lines(2), SecureConfig::default().with_strict_crlf(false).with_max_leading_empty_lines(1));
-    for (raw, cfg, exp_err) in
-        [(raw_1.as_slice(), &cfg_def, None), (raw_2, &cfg_def, Some(SecureError::TooManyLeadingEmptyLines)), (raw_lf, &cfg_def, Some(SecureError::BareLineEnding)), (raw_2, &cfg_2, None), (raw_lf, &cfg_lax, None)]
-    {
+    let (cfg_def, cfg_opt, cfg_2, cfg_lax) = (
+        SecureConfig::default(),
+        SecureConfig::default().with_allow_leading_empty_crlf(true),
+        SecureConfig::default().with_max_leading_empty_lines(2),
+        SecureConfig::default().with_strict_crlf(false).with_max_leading_empty_lines(1),
+    );
+    assert_eq!((cfg_def.max_leading_empty_lines, cfg_def.allow_leading_empty_crlf, cfg_def.allow_missing_reason_sp), (0, false, false));
+    assert_eq!((cfg_def.effective_max_leading_empty_lines(), cfg_opt.effective_max_leading_empty_lines(), cfg_2.effective_max_leading_empty_lines()), (0, 1, 2));
+    for (raw, cfg, exp_err) in [
+        (raw_1.as_slice(), &cfg_def, Some(SecureError::TooManyLeadingEmptyLines)),
+        (raw_1.as_slice(), &cfg_opt, None),
+        (raw_2.as_slice(), &cfg_def, Some(SecureError::TooManyLeadingEmptyLines)),
+        (raw_2.as_slice(), &cfg_opt, Some(SecureError::TooManyLeadingEmptyLines)),
+        (raw_lf.as_slice(), &cfg_def, Some(SecureError::BareLineEnding)),
+        (raw_lf.as_slice(), &cfg_opt, Some(SecureError::BareLineEnding)),
+        (raw_2.as_slice(), &cfg_2, None),
+        (raw_lf.as_slice(), &cfg_lax, None),
+    ] {
         assert_eq!(verify_http1_request_head(raw, cfg).err(), exp_err);
     }
 
-    // validate_request_headers_strict also enforces max_leading_empty_lines.
-    let hs = [Header { name: Span { off: 20, len: 4 }, value: Span { off: 26, len: 11 } }];
-    assert_eq!(marbhttp_header_secure::validate_request_headers_strict(raw_2, &hs, &cfg_def, Some(Span { off: 8, len: 1 }), 1, Some(Span { off: 4, len: 3 })), Err(SecureError::TooManyLeadingEmptyLines));
-    assert!(marbhttp_header_secure::validate_request_headers_strict(raw_2, &hs, &cfg_2, Some(Span { off: 8, len: 1 }), 1, Some(Span { off: 4, len: 3 })).is_ok());
+    // validate_request_headers_strict also enforces effective_max_leading_empty_lines.
+    let hs1 = [Header { name: Span { off: 18, len: 4 }, value: Span { off: 24, len: 11 } }];
+    assert_eq!(marbhttp_header_secure::validate_request_headers_strict(raw_1, &hs1, &cfg_def, Some(Span { off: 6, len: 1 }), 1, Some(Span { off: 2, len: 3 })), Err(SecureError::TooManyLeadingEmptyLines));
+    assert!(marbhttp_header_secure::validate_request_headers_strict(raw_1, &hs1, &cfg_opt, Some(Span { off: 6, len: 1 }), 1, Some(Span { off: 2, len: 3 })).is_ok());
+    let hs2 = [Header { name: Span { off: 20, len: 4 }, value: Span { off: 26, len: 11 } }];
+    assert_eq!(marbhttp_header_secure::validate_request_headers_strict(raw_2, &hs2, &cfg_def, Some(Span { off: 8, len: 1 }), 1, Some(Span { off: 4, len: 3 })), Err(SecureError::TooManyLeadingEmptyLines));
+    assert_eq!(marbhttp_header_secure::validate_request_headers_strict(raw_2, &hs2, &cfg_opt, Some(Span { off: 8, len: 1 }), 1, Some(Span { off: 4, len: 3 })), Err(SecureError::TooManyLeadingEmptyLines));
+    assert!(marbhttp_header_secure::validate_request_headers_strict(raw_2, &hs2, &cfg_2, Some(Span { off: 8, len: 1 }), 1, Some(Span { off: 4, len: 3 })).is_ok());
+
+    // Response status-line without SP after status code is rejected by default and accepted when opted in.
+    let resp_no_sp = b"HTTP/1.1 200\r\nContent-Length: 0\r\n\r\n";
+    let resp_sp_empty = b"HTTP/1.1 200 \r\nContent-Length: 0\r\n\r\n";
+    let resp_ok = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    let resp_no_sp_hdrs = [Header { name: Span { off: 14, len: 14 }, value: Span { off: 30, len: 1 } }];
+    let resp_sp_hdrs = [Header { name: Span { off: 15, len: 14 }, value: Span { off: 31, len: 1 } }];
+    let resp_ok_hdrs = [Header { name: Span { off: 17, len: 14 }, value: Span { off: 33, len: 1 } }];
+    let cfg_sp = SecureConfig::default().with_allow_missing_reason_sp(true);
+    assert_eq!(marbhttp_header_secure::validate_response_headers(resp_no_sp, &resp_no_sp_hdrs, &cfg_def, 1, Some(200)), Err(SecureError::Parse(marbhttp_header_secure::ParseError::Invalid)));
+    assert_eq!(marbhttp_header_secure::validate_preparsed_response_headers(resp_no_sp, &resp_no_sp_hdrs, &cfg_def, 1, Some(200)), Err(SecureError::Parse(marbhttp_header_secure::ParseError::Invalid)));
+    assert!(marbhttp_header_secure::validate_response_headers(resp_no_sp, &resp_no_sp_hdrs, &cfg_sp, 1, Some(200)).is_ok());
+    assert!(marbhttp_header_secure::validate_preparsed_response_headers(resp_no_sp, &resp_no_sp_hdrs, &cfg_sp, 1, Some(200)).is_ok());
+    assert!(marbhttp_header_secure::validate_response_headers(resp_sp_empty, &resp_sp_hdrs, &cfg_def, 1, Some(200)).is_ok());
+    assert!(marbhttp_header_secure::validate_response_headers(resp_ok, &resp_ok_hdrs, &cfg_def, 1, Some(200)).is_ok());
+    assert_eq!(marbhttp_header_secure::validate_response_headers(b"HTTP/1.1 204\r\n\r\n", &[], &cfg_def, 1, Some(204)), Err(SecureError::Parse(marbhttp_header_secure::ParseError::Invalid)));
+    assert!(marbhttp_header_secure::validate_response_headers(b"HTTP/1.1 204\r\n\r\n", &[], &cfg_sp, 1, Some(204)).is_ok());
 }
 
 #[cfg(feature = "alloc")]

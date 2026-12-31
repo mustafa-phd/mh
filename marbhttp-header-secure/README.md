@@ -63,7 +63,8 @@ its spans to it.)
   `Default::default()` plus `const fn with_*` fluent builders) defaults:
   `max_head` 65536, `max_headers` 48, `max_name` 256, `max_value` 65536,
   `strict_no_underscores` true, `allow_te_list` false, `strict_crlf` true,
-  `max_leading_empty_lines` 1, `max_content_length` 2^63 - 1,
+  `max_leading_empty_lines` 0, `allow_leading_empty_crlf` false,
+  `allow_missing_reason_sp` false, `max_content_length` 2^63 - 1,
   `allow_any_method` false, `max_target` 65536, `allow_browser_target` false,
   plus opt-in response leniency flags aligned with `SpanConfig`
   (`allow_spaces_after_header_name_in_responses`,

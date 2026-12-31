@@ -895,7 +895,7 @@ items! {
                 } else if !lenient && !has_err && has_hdrs_done {
                     let has_end = cur.windows(4).any(|w| w == b"\r\n\r\n");
                     let clean_req = !is_resp && has_end && cur.starts_with(b"GET ") && cur.windows(10).any(|w| w == b"HTTP/1.1\r\n") && cur.windows(6).any(|w| w.eq_ignore_ascii_case(b"\r\nhost")) && !cur.contains(&b'_');
-                    let clean_resp = is_resp && has_end && cur.starts_with(b"HTTP/1.1 ") && !cur.contains(&b'_');
+                    let clean_resp = is_resp && has_end && cur.starts_with(b"HTTP/1.1 ") && cur.get(12) == Some(&b' ') && !cur.contains(&b'_');
                     (clean_req || clean_resp).then_some(true)
                 } else {
                     None

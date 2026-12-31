@@ -7,6 +7,7 @@ macro_rules! define_secure_config { ($($field:ident: $ty:ty = $def:expr, $with:i
     impl SecureConfig {
         #[doc = "Creates a fail-closed configuration with default security limits."] pub const fn new() -> Self { Self { $($field: $def,)* } }
         #[doc = "Returns `true` if any response leniency option is enabled."] pub const fn has_response_leniency(&self) -> bool { self.allow_spaces_after_header_name_in_responses || self.allow_multiple_spaces_in_response_status_delimiters || self.allow_relaxed_header_values }
+        #[doc = "Returns the effective maximum number of leading empty lines permitted before the start line."] pub const fn effective_max_leading_empty_lines(&self) -> usize { if self.allow_leading_empty_crlf && self.max_leading_empty_lines == 0 { 1 } else { self.max_leading_empty_lines } }
         $(#[doc = $doc] pub const fn $with(mut self, $field: $ty) -> Self { self.$field = $field; self })*
     } impl_default!(SecureConfig => Self::new()); }; }
 macro_rules! define_secure_error { ($($var:ident => $doc:literal, $msg:literal;)*) => {
@@ -282,7 +283,8 @@ define_secure_config! {
     max_head: usize = 65_536, with_max_head => "Maximum consumed header length in bytes (default 65,536)."; max_headers: usize = 48, with_max_headers => "Maximum header count (default 48).";
     max_name: usize = 256, with_max_name => "Maximum header-name length in bytes (default 256)."; max_value: usize = 65_536, with_max_value => "Maximum header-value length in bytes (default 65,536).";
     strict_no_underscores: bool = true, with_strict_no_underscores => "Reject any header name containing `_` (default true)."; allow_te_list: bool = false, with_allow_te_list => "Accept single- or multi-line Transfer-Encoding lists ending in a single `chunked` (default false).";
-    strict_crlf: bool = true, with_strict_crlf => "Reject bare LF/CR line endings (default true)."; max_leading_empty_lines: usize = 1, with_max_leading_empty_lines => "Maximum leading empty lines before the request line (default 1).";
+    strict_crlf: bool = true, with_strict_crlf => "Reject bare LF/CR line endings (default true)."; max_leading_empty_lines: usize = 0, with_max_leading_empty_lines => "Maximum leading empty lines before the start line (default 0; set `allow_leading_empty_crlf` or a non-zero cap to opt in).";
+    allow_leading_empty_crlf: bool = false, with_allow_leading_empty_crlf => "Accept a leading empty CRLF line before the start line per RFC 9112 §2.2 (default false)."; allow_missing_reason_sp: bool = false, with_allow_missing_reason_sp => "Accept response status-lines omitting SP after the 3-digit status code per RFC 9112 §4 (default false).";
     max_content_length: u64 = i64::MAX as u64, with_max_content_length => "Maximum Content-Length value (default 2^63 - 1)."; allow_any_method: bool = false, with_allow_any_method => "Accept any token method instead of the nine known methods (default false).";
     max_target: usize = 65_536, with_max_target => "Maximum request-target length in bytes (default 65,536)."; allow_browser_target: bool = false, with_allow_browser_target => "Accept extra unencoded printable browser target chars (default false).";
     allow_spaces_after_header_name_in_responses: bool = false, with_allow_spaces_after_header_name_in_responses => "Accept spaces/tabs before `:` in responses (default false)."; allow_multiple_spaces_in_response_status_delimiters: bool = false, with_allow_multiple_spaces_in_response_status_delimiters => "Accept multiple SP in response status lines (default false).";
