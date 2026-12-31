@@ -323,6 +323,14 @@ impl SectionRef {
         }
     }
     #[inline(always)]
+    fn from_refs(ric: u64, refs: impl IntoIterator<Item = u64>) -> Self {
+        let mut sec = Self::new(ric);
+        for abs in refs {
+            sec.push(abs);
+        }
+        sec
+    }
+    #[inline(always)]
     fn add_all_refs(&self, d: &mut QpackDynamicTable) {
         for &a in &self.inline_refs[..self.inline_len as usize] {
             d.add_ref(a);
@@ -1369,6 +1377,20 @@ struct EncoderDynState {
     dyn_admit: Option<Box<([u32; 16], u8)>>,
     tpl_buf: [u8; DYN_TPL_BUF_LEN],
 }
+#[derive(Clone, Copy)]
+enum InlineRefSpec<'a> {
+    Eager(&'a [u64]),
+    Lazy { refs_len: usize, lazy_slot: u8, lazy_extra_ref: u64 },
+}
+impl InlineRefSpec<'_> {
+    #[inline(always)]
+    fn refs_len(self) -> usize {
+        match self {
+            Self::Eager(refs) => refs.len(),
+            Self::Lazy { refs_len, .. } => refs_len,
+        }
+    }
+}
 impl EncoderDynState {
     #[inline(never)]
     fn find_inline_multi(&self, sid: u64) -> Option<usize> {
@@ -1835,6 +1857,7 @@ impl QpackEncoder {
     #[cold]
     #[inline(never)]
     fn record_section_refs_slow(&mut self, sid: u64, ric: u64, sec: SectionRef) {
+        sec.add_all_refs(&mut self.dynamic);
         self.materialize_inline_lazy();
         let (krc, seed) = (self.known_received_count, self.dynamic.hash_seed());
         let d = self.dyn_state.get_or_insert_with(EncoderDynState::alloc_boxed);
@@ -1874,146 +1897,128 @@ impl QpackEncoder {
         }
         self.total_unacked_sections += 1;
     }
-    #[inline(never)]
-    fn try_record_inline(&mut self, sid: u64, ric: u64, refs: &[u64]) -> u8 {
-        if sid == u64::MAX || refs.len() > INLINE_SECTION_REFS {
-            return 0;
-        }
+    #[inline(always)]
+    fn insert_inline_slot(&mut self, idx: usize, sid: u64, ric: u64, spec: InlineRefSpec<'_>) {
         let krc = self.known_received_count;
-        if self.total_unacked_sections == 0 {
-            let d = self.dyn_state.get_or_insert_with(EncoderDynState::alloc_boxed);
-            d.set_inline_slot(0, sid, ric, refs.len() as u8, u8::MAX, u64::MAX);
-            d.inline_slots[0].refs[..refs.len()].copy_from_slice(refs);
-            self.total_unacked_sections = 1;
-            if ric > krc {
-                self.blocked_streams_count = 1;
+        let d = self.dyn_state.get_or_insert_with(EncoderDynState::alloc_boxed);
+        match spec {
+            InlineRefSpec::Eager(refs) => {
+                d.set_inline_slot(idx, sid, ric, refs.len() as u8, u8::MAX, u64::MAX);
+                d.inline_slots[idx].refs[..refs.len()].copy_from_slice(refs);
             }
-            return 1;
+            InlineRefSpec::Lazy { refs_len, lazy_slot, lazy_extra_ref } => {
+                d.set_inline_slot(idx, sid, ric, refs_len as u8, lazy_slot, lazy_extra_ref);
+            }
         }
+        self.total_unacked_sections += 1;
+        if ric > krc {
+            self.blocked_streams_count += 1;
+        }
+    }
+    #[inline(always)]
+    fn bump_inline_slot(d: &mut EncoderDynState, total_unacked: &mut usize, idx: usize) {
+        d.inline_slots[idx].count += 1;
+        d.inline_uncommitted_mask |= 1u16 << idx;
+        *total_unacked += 1;
+    }
+    #[inline(never)]
+    fn try_record_inline_multi(&mut self, sid: u64, ric: u64, spec: InlineRefSpec<'_>) -> bool {
+        let refs_len = spec.refs_len();
         let ds = self.dyn_sec.as_deref();
         let d = self.dyn_state.get_or_insert_with(EncoderDynState::alloc_boxed);
         if let Some(idx) = d.find_inline(sid) {
             let bit = 1u16 << idx;
-            if (d.inline_lazy_mask & bit) != 0 {
-                d.inline_lazy_mask &= !bit;
-                d.inline_slots[idx].materialize_from(ds);
+            let matched = match spec {
+                InlineRefSpec::Eager(refs) => {
+                    if (d.inline_lazy_mask & bit) != 0 {
+                        d.inline_lazy_mask &= !bit;
+                        d.inline_slots[idx].materialize_from(ds);
+                    }
+                    let s = &d.inline_slots[idx];
+                    (s.count as usize) < MAX_TRACKED_SECTIONS_PER_STREAM && s.ric == ric && (s.refs_len as usize) == refs_len && s.refs[..refs_len] == *refs
+                }
+                InlineRefSpec::Lazy { lazy_slot, lazy_extra_ref, .. } => {
+                    let s = &mut d.inline_slots[idx];
+                    if (s.count as usize) < MAX_TRACKED_SECTIONS_PER_STREAM && s.ric == ric && (s.refs_len as usize) == refs_len {
+                        if s.lazy_slot == lazy_slot && s.lazy_extra_ref == lazy_extra_ref {
+                            true
+                        } else if s.lazy_slot == u8::MAX
+                            && (lazy_slot as usize) < DYN_ENC_SEC_SLOTS
+                            && let Some(slot_refs) = ds.and_then(|c| c.refs.get(lazy_slot as usize)).map(|r| &r.ref_abs[..refs_len])
+                            && s.refs[..refs_len] == *slot_refs
+                        {
+                            s.lazy_slot = lazy_slot;
+                            s.lazy_extra_ref = lazy_extra_ref;
+                            d.inline_lazy_mask |= bit;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+            };
+            if matched {
+                Self::bump_inline_slot(d, &mut self.total_unacked_sections, idx);
             }
-            let s = &mut d.inline_slots[idx];
-            if (s.count as usize) < MAX_TRACKED_SECTIONS_PER_STREAM && s.ric == ric && (s.refs_len as usize) == refs.len() && s.refs[..refs.len()].iter().zip(refs).all(|(&a, &b)| a == b) {
-                s.count += 1;
-                d.inline_uncommitted_mask |= bit;
-                self.total_unacked_sections += 1;
-                return 2;
-            }
-            return 0;
+            return matched;
         }
         if d.inline_mask != u16::MAX && d.refs.as_deref().is_none_or(|r| !r.stream_refs.contains_key(sid)) {
             let idx = (!d.inline_mask).trailing_zeros() as usize;
-            d.set_inline_slot(idx, sid, ric, refs.len() as u8, u8::MAX, u64::MAX);
-            d.inline_slots[idx].refs[..refs.len()].copy_from_slice(refs);
-            self.total_unacked_sections += 1;
-            if ric > krc {
-                self.blocked_streams_count += 1;
-            }
-            return 1;
-        }
-        0
-    }
-    #[inline(never)]
-    fn try_record_inline_lazy_multi(&mut self, sid: u64, ric: u64, refs_len: usize, lazy_slot: u8, lazy_extra_ref: u64) -> bool {
-        let krc = self.known_received_count;
-        let ds = self.dyn_sec.as_deref();
-        let d = self.dyn_state.get_or_insert_with(EncoderDynState::alloc_boxed);
-        if let Some(idx) = d.find_inline(sid) {
-            let s = &mut d.inline_slots[idx];
-            if (s.count as usize) < MAX_TRACKED_SECTIONS_PER_STREAM && s.ric == ric && (s.refs_len as usize) == refs_len {
-                if s.lazy_slot == lazy_slot && s.lazy_extra_ref == lazy_extra_ref {
-                    s.count += 1;
-                    d.inline_uncommitted_mask |= 1u16 << idx;
-                    self.total_unacked_sections += 1;
-                    return true;
-                }
-                if s.lazy_slot == u8::MAX
-                    && (lazy_slot as usize) < DYN_ENC_SEC_SLOTS
-                    && let Some(slot_refs) = ds.and_then(|c| c.refs.get(lazy_slot as usize)).map(|r| &r.ref_abs[..refs_len])
-                    && s.refs[..refs_len] == *slot_refs
-                {
-                    s.lazy_slot = lazy_slot;
-                    s.lazy_extra_ref = lazy_extra_ref;
-                    d.inline_lazy_mask |= 1u16 << idx;
-                    d.inline_uncommitted_mask |= 1u16 << idx;
-                    s.count += 1;
-                    self.total_unacked_sections += 1;
-                    return true;
-                }
-            }
-            return false;
-        }
-        if d.inline_mask != u16::MAX && d.refs.as_deref().is_none_or(|r| !r.stream_refs.contains_key(sid)) {
-            let idx = (!d.inline_mask).trailing_zeros() as usize;
-            d.set_inline_slot(idx, sid, ric, refs_len as u8, lazy_slot, lazy_extra_ref);
-            self.total_unacked_sections += 1;
-            if ric > krc {
-                self.blocked_streams_count += 1;
-            }
+            self.insert_inline_slot(idx, sid, ric, spec);
             return true;
         }
         false
     }
     #[inline(always)]
-    fn try_record_inline_lazy(&mut self, sid: u64, ric: u64, refs_len: usize, lazy_slot: u8, lazy_extra_ref: u64) -> bool {
+    fn try_record_inline_spec(&mut self, sid: u64, ric: u64, spec: InlineRefSpec<'_>) -> bool {
+        let refs_len = spec.refs_len();
         if sid == u64::MAX || refs_len > INLINE_SECTION_REFS {
             return false;
         }
         if self.total_unacked_sections == 0 {
-            let krc = self.known_received_count;
-            let d = self.dyn_state.get_or_insert_with(EncoderDynState::alloc_boxed);
-            d.set_inline_slot(0, sid, ric, refs_len as u8, lazy_slot, lazy_extra_ref);
-            self.total_unacked_sections = 1;
-            if ric > krc {
-                self.blocked_streams_count = 1;
-            }
+            self.insert_inline_slot(0, sid, ric, spec);
             return true;
         }
-        if let Some(d) = self.dyn_state.as_deref_mut()
+        if let InlineRefSpec::Lazy { lazy_slot, lazy_extra_ref, .. } = spec
+            && let Some(d) = self.dyn_state.as_deref_mut()
             && (d.inline_mask & 1) != 0
             && d.inline_slots[0].sid == sid
         {
-            let s = &mut d.inline_slots[0];
+            let s = &d.inline_slots[0];
             if (s.count as usize) < MAX_TRACKED_SECTIONS_PER_STREAM && s.ric == ric && s.lazy_slot == lazy_slot && s.lazy_extra_ref == lazy_extra_ref && (s.refs_len as usize) == refs_len {
-                s.count += 1;
-                d.inline_uncommitted_mask |= 1;
-                self.total_unacked_sections += 1;
+                Self::bump_inline_slot(d, &mut self.total_unacked_sections, 0);
                 return true;
             }
         }
-        self.try_record_inline_lazy_multi(sid, ric, refs_len, lazy_slot, lazy_extra_ref)
+        self.try_record_inline_multi(sid, ric, spec)
+    }
+    #[inline(never)]
+    fn try_record_inline(&mut self, sid: u64, ric: u64, refs: &[u64]) -> bool {
+        self.try_record_inline_spec(sid, ric, InlineRefSpec::Eager(refs))
+    }
+    #[inline(always)]
+    fn try_record_inline_lazy(&mut self, sid: u64, ric: u64, refs_len: usize, lazy_slot: u8, lazy_extra_ref: u64) -> bool {
+        self.try_record_inline_spec(sid, ric, InlineRefSpec::Lazy { refs_len, lazy_slot, lazy_extra_ref })
     }
     #[inline(always)]
     fn record_section_refs(&mut self, sid: u64, ric: u64, sec: SectionRef) {
-        if sec.extra_refs.is_empty() && self.try_record_inline(sid, ric, &sec.inline_refs[..sec.inline_len as usize]) != 0 {
+        if sec.extra_refs.is_empty() && self.try_record_inline(sid, ric, &sec.inline_refs[..sec.inline_len as usize]) {
             self.flush_inline_refs();
             return;
         }
-        sec.add_all_refs(&mut self.dynamic);
         self.record_section_refs_slow(sid, ric, sec);
     }
     #[cold]
     #[inline(never)]
-    fn record_dyn_sec_refs_slow(&mut self, sid: u64, ric: u64, ref_rels: &[u8], refs_len: usize) {
-        let mut sec = SectionRef::new(ric);
-        for &rel in &ref_rels[..refs_len] {
-            sec.push(ric - 1 - (rel as u64));
-        }
-        sec.add_all_refs(&mut self.dynamic);
-        self.record_section_refs_slow(sid, ric, sec);
-    }
-    #[inline(always)]
-    fn record_dyn_sec_refs(&mut self, sid: u64, ric: u64, ref_abs: &[u64; INLINE_SECTION_REFS], ref_rels: &[u8], refs_len: usize) {
-        if sid != u64::MAX && refs_len <= INLINE_SECTION_REFS && self.try_record_inline(sid, ric, &ref_abs[..refs_len]) != 0 {
+    fn record_refs_or_slow(&mut self, sid: u64, ric: u64, inline_refs: Option<&[u64]>, fallback: impl FnOnce() -> SectionRef) {
+        if let Some(refs) = inline_refs
+            && self.try_record_inline(sid, ric, refs)
+        {
             return;
         }
-        self.record_dyn_sec_refs_slow(sid, ric, ref_rels, refs_len);
+        self.record_section_refs_slow(sid, ric, fallback());
     }
     #[cold]
     #[inline(never)]
@@ -2064,18 +2069,7 @@ impl QpackEncoder {
                 d.inline_uncommitted_mask &= !(1u16 << idx);
             }
         } else {
-            if ccnt > 0 {
-                self.release_inline_refs_at_cold(idx, n, ccnt);
-                if let Some(d2) = self.dyn_state.as_deref_mut() {
-                    d2.clear_inline_slot(idx);
-                }
-            } else {
-                d.clear_inline_slot(idx);
-            }
-            self.total_unacked_sections = self.total_unacked_sections.saturating_sub(1);
-            if ric > self.known_received_count {
-                self.blocked_streams_count = self.blocked_streams_count.saturating_sub(1);
-            }
+            self.clear_inline_slot_at(idx);
         }
         if ric > self.known_received_count {
             self.advance_krc(ric);
@@ -2383,7 +2377,7 @@ impl QpackEncoder {
                 if let Some(a) = extra_ref {
                     all_refs[rlen] = a;
                 }
-                self.record_inline_section_refs(sid, ric, &all_refs[..total_refs]);
+                self.record_refs_or_slow(sid, ric, Some(&all_refs[..total_refs]), || SectionRef::from_refs(ric, all_refs[..total_refs].iter().copied()));
             }
             return Some(Ok(Ok((written, checked_out))));
         }
@@ -2620,20 +2614,6 @@ impl QpackEncoder {
         self.finish_fixed_dyn_buf(framed, stream_id, (buf, body_start, pos), (base, ric, &mut sec), field_section_out).map(Ok)
     }
     #[inline(always)]
-    fn record_inline_section_refs(&mut self, sid: u64, ric: u64, rslice: &[u64]) {
-        if self.try_record_inline(sid, ric, rslice) != 0 {
-            return;
-        }
-        for &a in rslice {
-            self.dynamic.add_ref(a);
-        }
-        let mut sec = SectionRef::new(ric);
-        for &a in rslice {
-            sec.push(a);
-        }
-        self.record_section_refs_slow(sid, ric, sec);
-    }
-    #[inline(always)]
     fn write_fixed_dyn_wire_parts<S: ByteSink + ?Sized>(
         peer_max_table_capacity: usize, framed: bool, (buf, body_start, pos): (&mut [u8], usize, usize), (base, ric): (u64, u64), out: &mut S,
     ) -> Option<Result<usize, H3Error>> {
@@ -2684,7 +2664,8 @@ impl QpackEncoder {
         let Some((extra, refs)) = self.dyn_sec.as_deref().and_then(|c| Some((c.arena.slots.get(slot_idx)?.extra, *c.refs.get(slot_idx)?))) else {
             return;
         };
-        self.record_dyn_sec_refs(sid, extra.ric, &refs.ref_abs, &refs.ref_rels, extra.refs_len as usize);
+        let (ric, refs_len) = (extra.ric, extra.refs_len as usize);
+        self.record_refs_or_slow(sid, ric, (refs_len <= INLINE_SECTION_REFS).then(|| &refs.ref_abs[..refs_len]), || SectionRef::from_refs(ric, refs.ref_rels[..refs_len].iter().map(|&rel| ric - 1 - (rel as u64))));
     }
     #[inline(always)]
     fn record_dyn_mru_hit_lazy(&mut self, sid: u64, ric: u64, refs_len: usize, slot_idx: usize) {
