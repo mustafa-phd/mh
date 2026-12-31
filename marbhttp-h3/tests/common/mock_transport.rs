@@ -41,9 +41,14 @@ pub struct MockTransport {
     pub fail_uni_err: Option<(u64, MockErr)>,
     pub fail_bidi_err: Option<(u64, MockErr)>,
     pub fail_bidi_after_calls: Option<(usize, MockErr)>,
+    pub discard: bool,
 }
 
 impl MockTransport {
+    pub fn discard() -> Self {
+        Self { discard: true, ..Self::default() }
+    }
+
     fn take_len(&mut self, len: usize, cap: Option<usize>) -> usize {
         let mut n = cap.map_or(len, |m| len.min(m));
         if let Some(b) = &mut self.budget {
@@ -63,6 +68,9 @@ impl QuicTransport for MockTransport {
         self.send_uni_stream_fin(id, data, false)
     }
     fn send_uni_stream_fin(&mut self, id: u64, data: &[u8], fin: bool) -> Result<usize, MockErr> {
+        if self.discard {
+            return Ok(data.len());
+        }
         if self.fail_uni {
             return Err(MockErr::Conn);
         }
@@ -110,6 +118,9 @@ impl QuicTransport for MockTransport {
         Ok(true)
     }
     fn send_bidi_stream(&mut self, id: u64, data: &[u8], fin: bool) -> Result<usize, MockErr> {
+        if self.discard {
+            return Ok(data.len());
+        }
         self.bidi_calls += 1;
         *self.bidi_send_calls.entry(id).or_insert(0) += 1;
         if self.panic_on_bidi {

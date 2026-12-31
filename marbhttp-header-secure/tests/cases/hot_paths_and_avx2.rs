@@ -1,6 +1,4 @@
-use crate::enc;
-
-use enc::enc_with;
+use crate::common::enc_with;
 use marbhttp_header_secure::{
     binary_http::{validate_trailer_allowlist, BinaryHttpError},
     capsule::{decode_raw_capsule, encode_raw_capsule_parts, CapsuleCodecError},
