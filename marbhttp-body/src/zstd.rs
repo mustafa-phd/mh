@@ -2546,6 +2546,496 @@ impl ZstdEncoderDictionary {
     }
 }
 
+fn write_fse_header(out: &mut Vec<u8>, acc_log: u8, probs: &[i16]) {
+    let mut bw = LsbBitWriter::new(out);
+    bw.put_bits(u32::from(acc_log - 5), 4);
+    let mut remaining = (1i32 << acc_log) + 1;
+    let mut threshold = 1i32 << acc_log;
+    let mut nb_bits = acc_log + 1;
+    let mut symbol = 0usize;
+    let mut prev_zero = false;
+    while remaining > 1 && symbol < probs.len() {
+        if prev_zero {
+            let mut z = 0usize;
+            while symbol < probs.len() && probs[symbol] == 0 {
+                z += 1;
+                symbol += 1;
+            }
+            while z >= 3 {
+                bw.put_bits(3, 2);
+                z -= 3;
+            }
+            bw.put_bits(z as u32, 2);
+            if symbol >= probs.len() {
+                break;
+            }
+        }
+        let prob = i32::from(probs[symbol]);
+        let count = (prob + 1) as u32;
+        let max_small = (2 * threshold - 1 - remaining) as u32;
+        let small_bits = nb_bits - 1;
+        if count < max_small {
+            bw.put_bits(count, small_bits);
+        } else if count < threshold as u32 {
+            bw.put_bits(count, nb_bits);
+        } else {
+            bw.put_bits(count + max_small, nb_bits);
+        }
+        remaining -= if prob < 0 { 1 } else { prob };
+        symbol += 1;
+        prev_zero = prob == 0;
+        while remaining < threshold {
+            nb_bits -= 1;
+            threshold >>= 1;
+        }
+    }
+    bw.align_zero();
+}
+
+fn normalize_fse_counts(freqs: &[u32], total: u32, acc_log: u8, probs: &mut [i16]) -> bool {
+    let table_size = 1i32 << acc_log;
+    if total == 0 || freqs.len() > probs.len() {
+        return false;
+    }
+    probs[..freqs.len()].fill(0);
+    let mut sum = 0i32;
+    let mut nz = 0usize;
+    let mut max_sym = 0usize;
+    let mut max_p = 0i32;
+    for (s, &f) in freqs.iter().enumerate() {
+        if f == 0 {
+            continue;
+        }
+        nz += 1;
+        let mut p = ((u64::from(f) * (table_size as u64) + (u64::from(total) >> 1)) / u64::from(total)) as i32;
+        if p == 0 {
+            p = -1;
+            sum += 1;
+        } else {
+            sum += p;
+            if p > max_p {
+                max_p = p;
+                max_sym = s;
+            }
+        }
+        probs[s] = p as i16;
+    }
+    if nz < 2 || nz > (table_size as usize) {
+        return false;
+    }
+    let mut diff = table_size - sum;
+    if diff > 0 {
+        if max_p > 0 {
+            probs[max_sym] = (i32::from(probs[max_sym]) + diff) as i16;
+        } else {
+            // All non-zero symbols had prob -1; promote the highest-frequency one.
+            let mut best_s = 0usize;
+            let mut best_f = 0u32;
+            for (s, &f) in freqs.iter().enumerate() {
+                if f > best_f {
+                    best_f = f;
+                    best_s = s;
+                }
+            }
+            probs[best_s] = (1 + diff) as i16;
+        }
+    } else if diff < 0 {
+        while diff < 0 {
+            let mut best_s = usize::MAX;
+            let mut best_p = 1i16;
+            for (s, &p) in probs[..freqs.len()].iter().enumerate() {
+                if p > best_p {
+                    best_p = p;
+                    best_s = s;
+                }
+            }
+            if best_s == usize::MAX {
+                return false;
+            }
+            let take = (i32::from(best_p) - 1).min(-diff);
+            probs[best_s] = (i32::from(best_p) - take) as i16;
+            diff += take;
+        }
+    }
+    // Ensure no single symbol consumes the entire table (which would yield num_bits == 0).
+    for &p in &probs[..freqs.len()] {
+        if i32::from(p) >= table_size {
+            return false;
+        }
+    }
+    true
+}
+
+fn build_fse_enc_runtime<const SYMS: usize, const SIZE: usize>(acc_log: u8, probs: &[i16], table: &mut FseEncTable<SYMS, SIZE>) -> bool {
+    let table_size = 1usize << acc_log;
+    if table_size > SIZE {
+        return false;
+    }
+    let mut dec = [EMPTY_FSE_ENTRY; SIZE];
+    if build_fse_into(&mut dec[..table_size], acc_log, probs).is_err() {
+        return false;
+    }
+    let mut counts = [0u8; SYMS];
+    for e in &dec[..table_size] {
+        let s = usize::from(e.symbol);
+        if s >= SYMS {
+            return false;
+        }
+        counts[s] += 1;
+    }
+    let mut cursor = [0u8; SYMS];
+    let mut off = 0u8;
+    for s in 0..SYMS {
+        let p = usize::from(counts[s]);
+        cursor[s] = off;
+        if p > 0 {
+            let hb = (usize::BITS - 1 - p.leading_zeros()) as u8;
+            let nb_hi = acc_log - hb;
+            let (nb_lo, split) = if p == (1usize << hb) {
+                (nb_hi, 0u8)
+            } else {
+                let lo = nb_hi - 1;
+                (lo, (((2 * p) - (1usize << (hb + 1))) << lo) as u8)
+            };
+            table.syms[s] = FseSymEnc { base_offset: off, p: p as u8, split, nb_lo, nb_hi };
+        } else {
+            table.syms[s] = EMPTY_FSE_SYM_ENC;
+        }
+        off = off.wrapping_add(counts[s]);
+    }
+    for (st, e) in dec[..table_size].iter().enumerate() {
+        let sym = usize::from(e.symbol);
+        let idx = usize::from(cursor[sym]);
+        table.states[idx] = st as u8;
+        cursor[sym] += 1;
+    }
+    true
+}
+
+#[inline(always)]
+fn fse_prev_state_sized<const SYMS: usize, const SIZE: usize>(enc: &FseEncTable<SYMS, SIZE>, table_size: usize, sym: u8, cur_state: usize) -> (usize, u32, u8) {
+    let meta = enc.syms[usize::from(sym)];
+    let nb = if cur_state < usize::from(meta.split) { meta.nb_lo } else { meta.nb_hi };
+    let bits = (cur_state as u32) & ((1u32 << nb) - 1);
+    let next_st = (cur_state + table_size) >> nb;
+    let prev = usize::from(enc.states[usize::from(meta.base_offset) + (next_st - usize::from(meta.p))]);
+    (prev, bits, nb)
+}
+
+fn encode_huff_weights_fse(weights: &[u8], out: &mut Vec<u8>) -> bool {
+    let n = weights.len();
+    if !(2..=255).contains(&n) {
+        return false;
+    }
+    let mut freqs = [0u32; 12];
+    let mut max_w = 0usize;
+    for &w in weights {
+        let wu = usize::from(w);
+        if wu >= 12 {
+            return false;
+        }
+        freqs[wu] += 1;
+        if wu > max_w {
+            max_w = wu;
+        }
+    }
+    let acc_log = 6u8;
+    let mut probs = [0i16; 12];
+    if !normalize_fse_counts(&freqs[..=max_w], n as u32, acc_log, &mut probs) {
+        return false;
+    }
+    let mut enc = FseEncTable { states: [0u8; 64], syms: [EMPTY_FSE_SYM_ENC; 12] };
+    if !build_fse_enc_runtime::<12, 64>(acc_log, &probs[..=max_w], &mut enc) {
+        return false;
+    }
+    let start = out.len();
+    out.push(0); // placeholder for header_byte = comp_len (< 128)
+    write_fse_header(out, acc_log, &probs[..=max_w]);
+    let mut bw = LsbBitWriter::new(out);
+    let mut states = [0usize; 2];
+    states[(n - 2) & 1] = fse_init_state(&enc, weights[n - 2]);
+    states[(n - 1) & 1] = fse_init_state(&enc, weights[n - 1]);
+    let mut i = n - 2;
+    while i > 0 {
+        i -= 1;
+        let cur = i & 1;
+        let (prev, bits, nb) = fse_prev_state_sized(&enc, 1usize << acc_log, weights[i], states[cur]);
+        states[cur] = prev;
+        bw.put_bits_fast(bits, nb);
+    }
+    bw.put_bits_fast(states[1] as u32, acc_log);
+    bw.put_bits_fast(states[0] as u32, acc_log);
+    bw.finish_with_sentinel();
+    let comp_len = out.len() - start - 1;
+    if comp_len == 0 || comp_len >= 128 {
+        out.truncate(start);
+        return false;
+    }
+    out[start] = comp_len as u8;
+    true
+}
+
+fn encode_huff_stream(data: &[u8], codes: &[u16; 256], bits: &[u8; 256], out: &mut Vec<u8>) {
+    let mut bw = LsbBitWriter::new(out);
+    let mut i = data.len();
+    while i > 0 {
+        i -= 1;
+        let s = usize::from(data[i]);
+        bw.put_bits_fast(u32::from(codes[s]), bits[s]);
+    }
+    bw.finish_with_sentinel();
+}
+
+fn try_build_huff_literals(literals: &[u8], huff_buf: &mut Vec<u8>) -> bool {
+    let regen_size = literals.len();
+    if !(32..=MAX_BLOCK_SIZE).contains(&regen_size) {
+        return false;
+    }
+    let mut freqs = [0u32; 256];
+    let mut last_sym = 0usize;
+    let mut nz = 0usize;
+    for &b in literals {
+        let s = usize::from(b);
+        if freqs[s] == 0 {
+            nz += 1;
+            if s > last_sym {
+                last_sym = s;
+            }
+        }
+        freqs[s] += 1;
+    }
+    if nz < 2 {
+        return false;
+    }
+    let alpha = last_sym + 1;
+    let mut lens = [0u8; 256];
+    let mut huff_a = [0u32; 256];
+    let mut huff_syms = [0u16; 256];
+    super::build_huff_lengths_with_scratch(&freqs[..alpha], MAX_HUFF_BITS, &mut lens[..alpha], &mut huff_a[..alpha], &mut huff_syms[..alpha]);
+
+    let mut max_bits = 0u8;
+    let mut total_bits = 0usize;
+    for s in 0..alpha {
+        let l = lens[s];
+        if l > max_bits {
+            max_bits = l;
+        }
+        total_bits += (freqs[s] as usize) * usize::from(l);
+    }
+    if max_bits == 0 || max_bits > MAX_HUFF_BITS {
+        return false;
+    }
+    // Quick bailout if Huffman payload + tree cannot beat raw literals.
+    let raw_hdr_len = if regen_size < 32 {
+        1
+    } else if regen_size < 4096 {
+        2
+    } else {
+        3
+    };
+    let raw_total = raw_hdr_len + regen_size;
+    if total_bits / 8 + 16 >= raw_total {
+        return false;
+    }
+
+    let mut weights = [0u8; 256];
+    let mut rank_count = [0usize; 13];
+    for s in 0..alpha {
+        if lens[s] > 0 {
+            let w = max_bits + 1 - lens[s];
+            weights[s] = w;
+            rank_count[usize::from(w)] += 1;
+        }
+    }
+    let mut rank_idx = [0usize; 13];
+    let mut acc = 0usize;
+    for w in 1..=usize::from(max_bits) {
+        rank_idx[w] = acc;
+        acc += rank_count[w] << (w - 1);
+    }
+    if acc != (1usize << max_bits) {
+        return false;
+    }
+    let mut codes = [0u16; 256];
+    for s in 0..alpha {
+        let w = weights[s];
+        if w > 0 {
+            let wu = usize::from(w);
+            let start = rank_idx[wu];
+            rank_idx[wu] = start + (1usize << (wu - 1));
+            codes[s] = (start >> (wu - 1)) as u16;
+        }
+    }
+
+    // Reserve 5 bytes at front for literals section header (we will slice to exact header size).
+    huff_buf.clear();
+    huff_buf.resize(5, 0);
+    let tree_start = huff_buf.len();
+    let num_weights = last_sym;
+    if num_weights <= 128 {
+        huff_buf.push((127 + num_weights) as u8);
+        let mut i = 0usize;
+        while i < num_weights {
+            let hi = weights[i] << 4;
+            let lo = if i + 1 < num_weights { weights[i + 1] } else { 0 };
+            huff_buf.push(hi | lo);
+            i += 2;
+        }
+    } else if !encode_huff_weights_fse(&weights[..num_weights], huff_buf) {
+        return false;
+    }
+
+    let use_four = regen_size >= 256 || (total_bits / 8 + (huff_buf.len() - tree_start) + 4) >= 1024;
+    if !use_four {
+        encode_huff_stream(literals, &codes, &lens, huff_buf);
+    } else {
+        let q = regen_size.div_ceil(4);
+        let jt_pos = huff_buf.len();
+        huff_buf.extend_from_slice(&[0u8; 6]);
+        let s1_start = huff_buf.len();
+        encode_huff_stream(&literals[..q], &codes, &lens, huff_buf);
+        let s1_len = huff_buf.len() - s1_start;
+        let s2_start = huff_buf.len();
+        encode_huff_stream(&literals[q..2 * q], &codes, &lens, huff_buf);
+        let s2_len = huff_buf.len() - s2_start;
+        let s3_start = huff_buf.len();
+        encode_huff_stream(&literals[2 * q..3 * q], &codes, &lens, huff_buf);
+        let s3_len = huff_buf.len() - s3_start;
+        encode_huff_stream(&literals[3 * q..], &codes, &lens, huff_buf);
+        if s1_len > usize::from(u16::MAX) || s2_len > usize::from(u16::MAX) || s3_len > usize::from(u16::MAX) {
+            return false;
+        }
+        huff_buf[jt_pos..jt_pos + 2].copy_from_slice(&(s1_len as u16).to_le_bytes());
+        huff_buf[jt_pos + 2..jt_pos + 4].copy_from_slice(&(s2_len as u16).to_le_bytes());
+        huff_buf[jt_pos + 4..jt_pos + 6].copy_from_slice(&(s3_len as u16).to_le_bytes());
+    }
+
+    let comp_size = huff_buf.len() - tree_start;
+    let (hdr_len, size_fmt) = if !use_four && regen_size < 1024 && comp_size < 1024 {
+        (3usize, 0u8)
+    } else if use_four && regen_size < 1024 && comp_size < 1024 {
+        (3usize, 1u8)
+    } else if use_four && regen_size < 16_384 && comp_size < 16_384 {
+        (4usize, 2u8)
+    } else if use_four && regen_size < 262_144 && comp_size < 262_144 {
+        (5usize, 3u8)
+    } else {
+        return false;
+    };
+    if hdr_len + comp_size >= raw_total {
+        return false;
+    }
+    let hdr_start = 5 - hdr_len;
+    match size_fmt {
+        0 | 1 => {
+            let v = 2u32 | (u32::from(size_fmt) << 2) | ((regen_size as u32) << 4) | ((comp_size as u32) << 14);
+            let b = v.to_le_bytes();
+            huff_buf[hdr_start..hdr_start + 3].copy_from_slice(&b[..3]);
+        }
+        2 => {
+            let v = 2u32 | (2u32 << 2) | ((regen_size as u32) << 4) | ((comp_size as u32) << 18);
+            huff_buf[hdr_start..hdr_start + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        _ => {
+            let v = 2u64 | (3u64 << 2) | ((regen_size as u64) << 4) | ((comp_size as u64) << 22);
+            let b = v.to_le_bytes();
+            huff_buf[hdr_start..hdr_start + 5].copy_from_slice(&b[..5]);
+        }
+    }
+    if hdr_start > 0 {
+        huff_buf.copy_within(hdr_start.., 0);
+        huff_buf.truncate(hdr_len + comp_size);
+    }
+    true
+}
+
+#[derive(Clone, Copy)]
+enum SeqTableMode<const SYMS: usize, const SIZE: usize> {
+    Predef(&'static FseEncTable<SYMS, SIZE>, u8),
+    Rle,
+    Custom(FseEncTable<SYMS, SIZE>, u8),
+}
+
+impl<const SYMS: usize, const SIZE: usize> SeqTableMode<SYMS, SIZE> {
+    #[inline(always)]
+    fn mode_bits(&self) -> u8 {
+        match self {
+            Self::Predef(_, _) => 0,
+            Self::Rle => 1,
+            Self::Custom(_, _) => 2,
+        }
+    }
+
+    #[inline(always)]
+    fn init_state(&self, sym: u8) -> (usize, u8) {
+        match self {
+            Self::Predef(t, log) => (fse_init_state(t, sym), *log),
+            Self::Rle => (0, 0),
+            Self::Custom(t, log) => (fse_init_state(t, sym), *log),
+        }
+    }
+
+    #[inline(always)]
+    fn prev_state(&self, sym: u8, cur_state: usize) -> (usize, u32, u8) {
+        match self {
+            Self::Predef(t, _) => fse_prev_state(t, sym, cur_state),
+            Self::Rle => (0, 0, 0),
+            Self::Custom(t, log) => fse_prev_state_sized(t, 1usize << *log, sym, cur_state),
+        }
+    }
+}
+
+fn select_seq_fse_mode<const SYMS: usize, const SIZE: usize>(
+    freqs: &[u32; SYMS], n_seq: usize, predef: &'static FseEncTable<SYMS, SIZE>, predef_log: u8, try_adaptive: bool, hdr_out: &mut Vec<u8>,
+) -> SeqTableMode<SYMS, SIZE> {
+    let mut nz = 0usize;
+    let mut single_sym = 0u8;
+    let mut max_sym = 0usize;
+    for (s, &f) in freqs.iter().enumerate() {
+        if f > 0 {
+            nz += 1;
+            single_sym = s as u8;
+            max_sym = s;
+        }
+    }
+    if nz == 1 && n_seq >= 2 {
+        hdr_out.push(single_sym);
+        return SeqTableMode::Rle;
+    }
+    if !try_adaptive || n_seq < 64 {
+        return SeqTableMode::Predef(predef, predef_log);
+    }
+    let mut probs = [0i16; SYMS];
+    if !normalize_fse_counts(&freqs[..=max_sym], n_seq as u32, predef_log, &mut probs) {
+        return SeqTableMode::Predef(predef, predef_log);
+    }
+    // Estimate bit cost of predefined vs custom FSE table (sum of f * (acc_log - log2(p))).
+    let mut predef_bits = 0u64;
+    let mut custom_bits = 0u64;
+    let mut custom = FseEncTable { states: [0u8; SIZE], syms: [EMPTY_FSE_SYM_ENC; SYMS] };
+    if !build_fse_enc_runtime::<SYMS, SIZE>(predef_log, &probs[..=max_sym], &mut custom) {
+        return SeqTableMode::Predef(predef, predef_log);
+    }
+    for (s, &f) in freqs[..=max_sym].iter().enumerate() {
+        if f == 0 {
+            continue;
+        }
+        let p_pre = predef.syms[s].nb_hi;
+        let p_cus = custom.syms[s].nb_hi;
+        predef_bits += u64::from(f) * u64::from(p_pre);
+        custom_bits += u64::from(f) * u64::from(p_cus);
+    }
+    let start = hdr_out.len();
+    write_fse_header(hdr_out, predef_log, &probs[..=max_sym]);
+    let hdr_bits = ((hdr_out.len() - start) as u64) * 8;
+    if custom_bits + hdr_bits + 16 < predef_bits {
+        SeqTableMode::Custom(custom, predef_log)
+    } else {
+        hdr_out.truncate(start);
+        SeqTableMode::Predef(predef, predef_log)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ZstdEncInner {
     window: Vec<u8>,
@@ -2558,6 +3048,7 @@ struct ZstdEncInner {
     literals: Vec<u8>,
     seqs: Vec<ZstdSeq>,
     comp_tmp: Vec<u8>,
+    huff_tmp: Vec<u8>,
     rep_offsets: [usize; 3],
     hasher: XxHash64,
     total_in: u64,
@@ -2578,6 +3069,7 @@ impl ZstdEncInner {
             literals: Vec::new(),
             seqs: Vec::new(),
             comp_tmp: Vec::new(),
+            huff_tmp: Vec::new(),
             rep_offsets: [1, 4, 8],
             hasher: XxHash64::new(),
             total_in: 0,
@@ -2604,6 +3096,7 @@ impl ZstdEncInner {
         self.literals.clear();
         self.seqs.clear();
         self.comp_tmp.clear();
+        self.huff_tmp.clear();
         self.rep_offsets = [1, 4, 8];
         self.hasher.reset();
         self.total_in = 0;
@@ -2689,7 +3182,8 @@ impl ZstdEncInner {
         }
     }
 
-    fn try_compress_block(&mut self, max_chain: usize) -> bool {
+    fn try_compress_block(&mut self, level: super::CompressionLevel) -> bool {
+        let max_chain = level.max_chain();
         let start = self.block_start;
         let end = self.window.len();
         let raw_len = end - start;
@@ -2774,15 +3268,21 @@ impl ZstdEncInner {
             }
         }
 
-        if self.seqs.is_empty() || matched_bytes <= self.seqs.len() * 2 + 8 {
-            self.rep_offsets = saved_rep;
-            return false;
-        }
-        if anchor < end {
+        let lz_ok = !self.seqs.is_empty() && matched_bytes > self.seqs.len() * 2 + 8;
+        if !lz_ok {
+            if raw_len < level.zstd_huff_min_literals() {
+                self.rep_offsets = saved_rep;
+                return false;
+            }
+            self.seqs.clear();
+            self.literals.clear();
+            self.literals.extend_from_slice(&win[start..end]);
+            rep = saved_rep;
+        } else if anchor < end {
             self.literals.extend_from_slice(&win[anchor..end]);
         }
 
-        Self::emit_compressed_block(&self.literals, &self.seqs, &mut self.comp_tmp);
+        Self::emit_compressed_block(&self.literals, &self.seqs, level, &mut self.huff_tmp, &mut self.comp_tmp);
 
         if self.comp_tmp.len() >= raw_len {
             self.rep_offsets = saved_rep;
@@ -2792,21 +3292,8 @@ impl ZstdEncInner {
         true
     }
 
-    #[inline(never)]
-    fn emit_compressed_block<W: super::BitOut>(literals: &[u8], seqs: &[ZstdSeq], out: &mut W) {
-        // 1. Literals section (RLE if all identical and >= 4 bytes, else Raw)
-        if literals.len() >= 4
-            && let Some(b) = Self::is_all_same(literals)
-        {
-            Self::push_literals_header(out, 1, literals.len());
-            out.push_byte(b);
-        } else {
-            Self::push_literals_header(out, 0, literals.len());
-            out.push_slice(literals);
-        }
-
-        // 2. Sequences section header
-        let n_seq = seqs.len();
+    #[inline(always)]
+    fn push_seq_count<W: super::BitOut>(out: &mut W, n_seq: usize) {
         if n_seq < 128 {
             out.push_byte(n_seq as u8);
         } else if n_seq < 0x7F00 {
@@ -2818,10 +3305,20 @@ impl ZstdEncInner {
             out.push_byte((adj & 0xFF) as u8);
             out.push_byte((adj >> 8) as u8);
         }
-        // Symbol_Compression_Modes: Predefined for LL (0), OF (0), ML (0).
+    }
+
+    #[inline(always)]
+    fn emit_sequences_predefined<W: super::BitOut>(seqs: &[ZstdSeq], out: &mut W) {
+        let n_seq = seqs.len();
+        if n_seq == 0 {
+            out.push_byte(0);
+            return;
+        }
+        Self::push_seq_count(out, n_seq);
+        // Predefined FSE tables for LL (0), OF (0), ML (0).
         out.push_byte(0x00);
 
-        // 3. Sequences bitstream (written forward in reverse sequence order for RevBitReader)
+        // Sequences bitstream (written forward in reverse sequence order for RevBitReader)
         let mut bw = LsbBitWriter::new(out);
         let last = seqs[n_seq - 1];
         let (ll_c, ll_ex, ll_nb) = encode_ll(last.ll as usize);
@@ -2855,6 +3352,108 @@ impl ZstdEncInner {
         bw.finish_with_sentinel();
     }
 
+    #[inline(never)]
+    fn emit_compressed_block_fast<W: super::BitOut>(literals: &[u8], seqs: &[ZstdSeq], out: &mut W) {
+        if literals.len() >= 4
+            && let Some(b) = Self::is_all_same(literals)
+        {
+            Self::push_literals_header(out, 1, literals.len());
+            out.push_byte(b);
+        } else {
+            Self::push_literals_header(out, 0, literals.len());
+            out.push_slice(literals);
+        }
+        Self::emit_sequences_predefined(seqs, out);
+    }
+
+    #[inline(never)]
+    fn emit_compressed_block<W: super::BitOut>(literals: &[u8], seqs: &[ZstdSeq], level: super::CompressionLevel, huff_tmp: &mut Vec<u8>, out: &mut W) {
+        // 1. Literals section (RLE if all identical and >= 4 bytes, Huffman if profitable, else Raw)
+        if literals.len() >= 4
+            && let Some(b) = Self::is_all_same(literals)
+        {
+            Self::push_literals_header(out, 1, literals.len());
+            out.push_byte(b);
+        } else if literals.len() >= level.zstd_huff_min_literals() && try_build_huff_literals(literals, huff_tmp) {
+            out.push_slice(huff_tmp);
+        } else {
+            Self::push_literals_header(out, 0, literals.len());
+            out.push_slice(literals);
+        }
+
+        // 2. Sequences section
+        if !level.zstd_use_adaptive_fse() {
+            Self::emit_sequences_predefined(seqs, out);
+            return;
+        }
+        let n_seq = seqs.len();
+        if n_seq == 0 {
+            out.push_byte(0);
+            return;
+        }
+        Self::push_seq_count(out, n_seq);
+        Self::emit_sequences_adaptive(seqs, huff_tmp, out);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn emit_sequences_adaptive<W: super::BitOut>(seqs: &[ZstdSeq], huff_tmp: &mut Vec<u8>, out: &mut W) {
+        let n_seq = seqs.len();
+        // High/Best path: select Predefined, RLE, or adaptive FSE tables per stream.
+        let mut ll_freqs = [0u32; 36];
+        let mut ml_freqs = [0u32; 53];
+        let mut of_freqs = [0u32; 29];
+        for seq in seqs {
+            ll_freqs[usize::from(encode_ll(seq.ll as usize).0)] += 1;
+            ml_freqs[usize::from(encode_ml(seq.ml as usize).0)] += 1;
+            let of_c = usize::from(encode_of(seq.offset_val).0);
+            if of_c < 29 {
+                of_freqs[of_c] += 1;
+            }
+        }
+        huff_tmp.clear();
+        let ll_mode = select_seq_fse_mode(&ll_freqs, n_seq, &PREDEF_LL_ENC, 6, true, huff_tmp);
+        let of_mode = select_seq_fse_mode(&of_freqs, n_seq, &PREDEF_OF_ENC, 5, true, huff_tmp);
+        let ml_mode = select_seq_fse_mode(&ml_freqs, n_seq, &PREDEF_ML_ENC, 6, true, huff_tmp);
+        let modes_byte = (ll_mode.mode_bits() << 6) | (of_mode.mode_bits() << 4) | (ml_mode.mode_bits() << 2);
+        out.push_byte(modes_byte);
+        out.push_slice(huff_tmp);
+
+        let mut bw = LsbBitWriter::new(out);
+        let last = seqs[n_seq - 1];
+        let (ll_c, ll_ex, ll_nb) = encode_ll(last.ll as usize);
+        let (ml_c, ml_ex, ml_nb) = encode_ml(last.ml as usize);
+        let (of_c, of_ex, of_nb) = encode_of(last.offset_val);
+        let (mut ll_st, ll_log) = ll_mode.init_state(ll_c);
+        let (mut ml_st, ml_log) = ml_mode.init_state(ml_c);
+        let (mut of_st, of_log) = of_mode.init_state(of_c);
+        bw.put_bits_fast(ll_ex, ll_nb);
+        bw.put_bits_fast(ml_ex, ml_nb);
+        bw.put_bits_fast(of_ex, of_nb);
+
+        let mut idx = n_seq - 1;
+        while idx > 0 {
+            idx -= 1;
+            let seq = seqs[idx];
+            let (ll_c, ll_ex, ll_nb) = encode_ll(seq.ll as usize);
+            let (ml_c, ml_ex, ml_nb) = encode_ml(seq.ml as usize);
+            let (of_c, of_ex, of_nb) = encode_of(seq.offset_val);
+            let (next_ll, ll_bits, ll_b) = ll_mode.prev_state(ll_c, ll_st);
+            let (next_ml, ml_bits, ml_b) = ml_mode.prev_state(ml_c, ml_st);
+            let (next_of, of_bits, of_b) = of_mode.prev_state(of_c, of_st);
+            (ll_st, ml_st, of_st) = (next_ll, next_ml, next_of);
+            let fse_bits = of_bits | (ml_bits << of_b) | (ll_bits << (of_b + ml_b));
+            bw.put_bits_fast(fse_bits, of_b + ml_b + ll_b);
+            bw.put_bits_fast(ll_ex, ll_nb);
+            bw.put_bits_fast(ml_ex, ml_nb);
+            bw.put_bits_fast(of_ex, of_nb);
+        }
+        bw.put_bits_fast(ml_st as u32, ml_log);
+        bw.put_bits_fast(of_st as u32, of_log);
+        bw.put_bits_fast(ll_st as u32, ll_log);
+        bw.finish_with_sentinel();
+    }
+
     fn flush_block(&mut self, level: super::CompressionLevel, last: bool) {
         let raw_len = self.window.len() - self.block_start;
         if raw_len == 0 {
@@ -2868,7 +3467,7 @@ impl ZstdEncInner {
         {
             Self::push_block_header(&mut self.out_buf, last, 1, raw_len);
             self.out_buf.push(b);
-        } else if max_chain > 0 && self.try_compress_block(max_chain) {
+        } else if max_chain > 0 && self.try_compress_block(level) {
             Self::push_block_header(&mut self.out_buf, last, 2, self.comp_tmp.len());
             self.out_buf.extend_from_slice(&self.comp_tmp);
         } else {
@@ -3057,7 +3656,7 @@ impl ZstdEncoder {
         // Ultra-fast single-block Raw/RLE path without allocating ZstdEncInner.
         if single_seg {
             let is_rle = !input.is_empty() && input.iter().all(|&b| b == input[0]);
-            let is_raw = input.is_empty() || self.level == super::CompressionLevel::None || input.len() < 16;
+            let is_raw = input.is_empty() || self.level.is_none() || input.len() < 16;
             if is_rle || is_raw {
                 let payload_len = if is_rle { 1 } else { input.len() };
                 let total_out = 5 + fcs_len + 3 + payload_len + checksum_len;
@@ -3102,6 +3701,10 @@ impl ZstdEncoder {
                 return Some(Ok(CodecProgress { consumed: input.len(), produced: p, finished: true }));
             }
         }
+        // High/best levels use full multi-chain ZstdHashChain + adaptive FSE in the streaming path.
+        if self.level.as_level() >= 7 {
+            return None;
+        }
 
         // Single- or multi-block compressed oneshot directly from `input` into `output` (spilling overflow to `inner.out_buf`
         // so compression work is never discarded on small output buffers).
@@ -3133,14 +3736,14 @@ impl ZstdEncoder {
             let is_last = block_end == input.len();
             let last_bit = u32::from(is_last);
 
-            if level != super::CompressionLevel::None
+            if !level.is_none()
                 && block.len() >= 4
                 && let Some(b) = ZstdEncInner::is_all_same(block)
             {
                 let bh = last_bit | (1u32 << 1) | ((block.len() as u32) << 3);
                 sink.push_slice(&bh.to_le_bytes()[..3]);
                 sink.push_byte(b);
-            } else if level != super::CompressionLevel::None && block.len() >= 16 {
+            } else if !level.is_none() && block.len() >= 16 {
                 inner.literals.clear();
                 inner.seqs.clear();
                 let saved_rep = rep;
@@ -3163,7 +3766,11 @@ impl ZstdEncoder {
                     if sink.overflow.is_empty() && sink.dst.len() - sink.pos >= 3 + max_comp {
                         let hdr_pos = sink.pos;
                         let mut direct = SliceOut::new(&mut sink.dst[hdr_pos + 3..]);
-                        ZstdEncInner::emit_compressed_block(literals, seqs, &mut direct);
+                        if literals.len() < level.zstd_huff_min_literals() {
+                            ZstdEncInner::emit_compressed_block_fast(literals, seqs, &mut direct);
+                        } else {
+                            ZstdEncInner::emit_compressed_block(literals, seqs, level, &mut inner.huff_tmp, &mut direct);
+                        }
                         let comp_len = direct.pos;
                         if comp_len < block.len() {
                             let bh = last_bit | (2u32 << 1) | ((comp_len as u32) << 3);
@@ -3174,7 +3781,11 @@ impl ZstdEncoder {
                     } else {
                         inner.comp_tmp.clear();
                         inner.comp_tmp.reserve(literals.len() + seqs.len() * 4 + 16);
-                        ZstdEncInner::emit_compressed_block(literals, seqs, &mut inner.comp_tmp);
+                        if literals.len() < level.zstd_huff_min_literals() {
+                            ZstdEncInner::emit_compressed_block_fast(literals, seqs, &mut inner.comp_tmp);
+                        } else {
+                            ZstdEncInner::emit_compressed_block(literals, seqs, level, &mut inner.huff_tmp, &mut inner.comp_tmp);
+                        }
                         if inner.comp_tmp.len() < block.len() {
                             let bh = last_bit | (2u32 << 1) | ((inner.comp_tmp.len() as u32) << 3);
                             sink.push_slice(&bh.to_le_bytes()[..3]);
@@ -3182,6 +3793,14 @@ impl ZstdEncoder {
                             wrote_comp = true;
                         }
                     }
+                } else if block.len() >= level.zstd_huff_min_literals() && try_build_huff_literals(block, &mut inner.huff_tmp) && inner.huff_tmp.len() + 1 < block.len() {
+                    rep = saved_rep;
+                    let comp_len = inner.huff_tmp.len() + 1;
+                    let bh = last_bit | (2u32 << 1) | ((comp_len as u32) << 3);
+                    sink.push_slice(&bh.to_le_bytes()[..3]);
+                    sink.push_slice(&inner.huff_tmp);
+                    sink.push_byte(0);
+                    wrote_comp = true;
                 }
                 if !wrote_comp {
                     rep = saved_rep;

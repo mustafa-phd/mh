@@ -2442,17 +2442,8 @@ impl<P: MultipartEncodePolicy> MultipartEncoder<P> {
         Ok(n)
     }
     #[inline]
-    fn emit_form_part_utf8_fast<S: ByteSink + ?Sized>(&mut self, name: &[u8], fb: &[u8], pref: usize, content_type: Option<&[u8]>, out: &mut S) -> Result<usize, ME> {
-        const STACK_SUF_MAX: usize = 256;
-        self.policy.check_boundary()?;
-        bail_if!(self.is_finished(), ME::AlreadyFinished);
-        bail_if!(!is_safe_quoted_param(name), ME::InvalidField);
-        bail_if!(content_type.is_some_and(|ct| ct.is_empty() || !value_control_free(ct)), ME::InvalidField);
-        let suf = &fb[pref..];
-        if suf.len() > STACK_SUF_MAX {
-            return self.emit_form_part_utf8_long(name, fb, pref, content_type, out);
-        }
-        let (mut fb_buf, mut ext_buf, mut ext_pos) = ([0u8; STACK_SUF_MAX], [0u8; STACK_SUF_MAX * 3], 0usize);
+    fn encode_utf8_suffix_stack<const N: usize, const M: usize>(suf: &[u8], fb_buf: &mut [u8; N], ext_buf: &mut [u8; M]) -> Result<usize, ME> {
+        let mut ext_pos = 0usize;
         for (i, &c) in suf.iter().enumerate() {
             bail_if!(is_strict_ctl(c), ME::InvalidField);
             fb_buf[i] = if is_safe_q(c) { c } else { b'_' };
@@ -2466,6 +2457,21 @@ impl<P: MultipartEncodePolicy> MultipartEncoder<P> {
                 ext_pos += 3;
             }
         }
+        Ok(ext_pos)
+    }
+    #[inline]
+    fn emit_form_part_utf8_fast<S: ByteSink + ?Sized>(&mut self, name: &[u8], fb: &[u8], pref: usize, content_type: Option<&[u8]>, out: &mut S) -> Result<usize, ME> {
+        const STACK_SUF_MAX: usize = 256;
+        self.policy.check_boundary()?;
+        bail_if!(self.is_finished(), ME::AlreadyFinished);
+        bail_if!(!is_safe_quoted_param(name), ME::InvalidField);
+        bail_if!(content_type.is_some_and(|ct| ct.is_empty() || !value_control_free(ct)), ME::InvalidField);
+        let suf = &fb[pref..];
+        if suf.len() > STACK_SUF_MAX {
+            return self.emit_form_part_utf8_long(name, fb, pref, content_type, out);
+        }
+        let (mut fb_buf, mut ext_buf) = ([0u8; STACK_SUF_MAX], [0u8; STACK_SUF_MAX * 3]);
+        let ext_pos = Self::encode_utf8_suffix_stack(suf, &mut fb_buf, &mut ext_buf)?;
         let ext_len = pref.checked_add(ext_pos).ok_or(ME::SinkOverflow)?;
         let policy = self.policy;
         let mut budget = policy.begin_part(self.parts_started)?;
@@ -2641,8 +2647,15 @@ impl<P: MultipartEncodePolicy> MultipartEncoder<P> {
     }
     #[inline]
     fn write_utf8_filename_params(fb: &[u8], pref: usize, b: &mut BatchSink<'_>) -> Result<(), ME> {
+        const STACK_SUF_MAX: usize = 256;
         if pref == fb.len() {
             return b.put(&[b"; filename=\"", fb, b"\"; filename*=UTF-8''", fb]);
+        }
+        let suf = &fb[pref..];
+        if suf.len() <= STACK_SUF_MAX {
+            let (mut fb_buf, mut ext_buf) = ([0u8; STACK_SUF_MAX], [0u8; STACK_SUF_MAX * 3]);
+            let ext_pos = Self::encode_utf8_suffix_stack(suf, &mut fb_buf, &mut ext_buf)?;
+            return b.put(&[b"; filename=\"", &fb[..pref], &fb_buf[..suf.len()], b"\"; filename*=UTF-8''", &fb[..pref], &ext_buf[..ext_pos]]);
         }
         b.reserve(64usize.saturating_add(fb.len().saturating_mul(4)));
         b.put(&[b"; filename=\"", &fb[..pref]])?;
