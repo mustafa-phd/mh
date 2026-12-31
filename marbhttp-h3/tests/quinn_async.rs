@@ -374,3 +374,100 @@ async fn quinn_loopback_closed_critical_stream_closes_connection() {
         other => panic!("expected ApplicationClosed(ClosedCriticalStream), got {other:?}"),
     }
 }
+
+async fn send_client_control_settings(c_raw: &quinn::Connection) -> quinn::SendStream {
+    let mut ctrl = c_raw.open_uni().await.unwrap();
+    let mut wire = Vec::new();
+    UniStreamType::Control.encode(&mut wire).unwrap();
+    encode_h3_settings(&[H3Setting { id: H3SettingId::MaxFieldSectionSize, value: 65_536 }], &mut wire).unwrap();
+    ctrl.write_all(&wire).await.unwrap();
+    ctrl
+}
+
+#[tokio::test]
+async fn quinn_uni_stalled_stream_does_not_block_control_stream() {
+    let (_cep, _sep, c_raw, s_raw) = make_quinn_pair(b"h3", false).await;
+    let server = QuinnH3Connection::new_server(s_raw, H3Config::new()).unwrap();
+    let s_uni = tokio::spawn({
+        let s = server.clone();
+        async move { s.drive_uni_streams().await }
+    });
+
+    // Unauthenticated peer opens a stalled uni stream with a partial 2-byte varint and never finishes it.
+    let mut stalled = c_raw.open_uni().await.unwrap();
+    stalled.write_all(&[0x40]).await.unwrap();
+
+    // Legitimate Control stream opened afterward must still be accepted and processed immediately.
+    let _ctrl = send_client_control_settings(&c_raw).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !server.peer_settings_received() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(server.peer_settings().max_field_section_size, Some(65_536));
+    assert!(!s_uni.is_finished());
+
+    server.close(H3ErrorCode::NoError, b"done");
+    let _ = tokio::time::timeout(Duration::from_secs(2), s_uni).await;
+}
+
+#[tokio::test]
+async fn quinn_uni_reset_before_type_does_not_exit_drive_loop() {
+    let (_cep, _sep, c_raw, s_raw) = make_quinn_pair(b"h3", false).await;
+    let server = QuinnH3Connection::new_server(s_raw, H3Config::new()).unwrap();
+    let s_uni = tokio::spawn({
+        let s = server.clone();
+        async move { s.drive_uni_streams().await }
+    });
+
+    // Peer opens an unclassified uni stream and immediately resets it with RESET_STREAM.
+    let mut reset_uni = c_raw.open_uni().await.unwrap();
+    reset_uni.reset(quinn::VarInt::from_u32(0x0100)).unwrap();
+
+    // drive_uni_streams must treat the per-stream reset as non-fatal and continue accepting Control.
+    let _ctrl = send_client_control_settings(&c_raw).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !server.peer_settings_received() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(server.peer_settings().max_field_section_size, Some(65_536));
+    assert!(!s_uni.is_finished());
+
+    server.close(H3ErrorCode::NoError, b"done");
+    let _ = tokio::time::timeout(Duration::from_secs(2), s_uni).await;
+}
+
+#[tokio::test]
+async fn quinn_uni_empty_fin_before_type_does_not_abort_connection() {
+    let (_cep, _sep, c_raw, s_raw) = make_quinn_pair(b"h3", false).await;
+    let server = QuinnH3Connection::new_server(s_raw, H3Config::new()).unwrap();
+    let s_uni = tokio::spawn({
+        let s = server.clone();
+        async move { s.drive_uni_streams().await }
+    });
+
+    // Peer opens an unclassified uni stream and immediately closes it with FIN (0 bytes) per RFC 9114 §6.2.
+    let mut empty_uni = c_raw.open_uni().await.unwrap();
+    empty_uni.finish().unwrap();
+
+    // Connection must remain open and process the subsequent Control stream cleanly.
+    let _ctrl = send_client_control_settings(&c_raw).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !server.peer_settings_received() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(server.peer_settings().max_field_section_size, Some(65_536));
+    assert!(c_raw.close_reason().is_none());
+    assert!(!s_uni.is_finished());
+
+    server.close(H3ErrorCode::NoError, b"done");
+    let _ = tokio::time::timeout(Duration::from_secs(2), s_uni).await;
+}
