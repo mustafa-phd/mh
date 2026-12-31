@@ -1,8 +1,8 @@
 //! Inbound HTTP/2 frame dispatch, header-block assembly, Server Push reception, flow-control enforcement, RFC 9297 capsule decoding, and transactional auto-replies.
 
 use super::{
-    add_window_i32, sink_has_capacity, ContinuationState, FeedError, FeedOutcome, H2Connection, H2Event, H2Role, HeaderBlockKind, StreamState, FLAG_METHOD_MASK, F_FAST_READY, F_LOC_PUSH_DISABLED, F_PREFACE_RECV,
-    F_RECOMBINE_COOKIES, F_REM_SETTINGS_RECV, F_SERVER, GOAWAY_NONE, IDLE_MIN_PING_INTERVAL_US, MAX_PENDING_PRIORITIES,
+    add_window_i32, sink_has_capacity, BatchFeedError, ContinuationState, FeedError, FeedOutcome, H2Connection, H2Event, H2Role, HeaderBlockKind, StreamState, FLAG_METHOD_MASK, F_FAST_READY, F_LOC_PUSH_DISABLED,
+    F_PREFACE_RECV, F_RECOMBINE_COOKIES, F_REM_SETTINGS_RECV, F_SERVER, GOAWAY_NONE, IDLE_MIN_PING_INTERVAL_US, MAX_PENDING_PRIORITIES,
 };
 use crate::{
     error::{ErrorCode, H2Error},
@@ -159,22 +159,35 @@ impl H2Connection {
 
     /// Parses and processes all complete HTTP/2 frames in `buf` in a single tight loop, invoking `on_event` for each event and returning `(events_emitted, bytes_consumed)`.
     ///
-    /// Stops cleanly when a partial trailing frame remains (`H2Error::Incomplete`), returning the events emitted and bytes consumed for all complete frames processed so far.
+    /// Stops cleanly when a partial trailing frame remains (`H2Error::Incomplete`). On any other error from frame parsing or `on_event`, returns [`BatchFeedError`] preserving both `frames_consumed` and `bytes_consumed` (including any frame whose state was already committed or skipped on a stream-scoped error) so callers can advance `buf` safely.
     #[inline]
-    pub fn feed_frames_batch<'a>(&mut self, buf: &'a [u8], mut on_event: impl FnMut(H2Event<'a>, &H2Connection) -> Result<(), H2Error>) -> Result<(usize, usize), H2Error> {
+    pub fn feed_frames_batch_progress<'a>(&mut self, buf: &'a [u8], mut on_event: impl FnMut(H2Event<'a>, &H2Connection) -> Result<(), H2Error>) -> Result<(usize, usize), BatchFeedError> {
         let (mut pos, mut count) = (0usize, 0usize);
         while pos < buf.len() {
             match self.feed_frame(&buf[pos..]) {
                 Ok((ev, n)) => {
-                    on_event(ev, self)?;
                     pos += n;
                     count += 1;
+                    if let Err(error) = on_event(ev, self) {
+                        return Err(BatchFeedError { error, frames_consumed: count, bytes_consumed: pos });
+                    }
                 }
                 Err(H2Error::Incomplete) => break,
-                Err(e) => return Err(e),
+                Err(error) => {
+                    pos += self.last_consumed_frame_len as usize;
+                    return Err(BatchFeedError { error, frames_consumed: count, bytes_consumed: pos });
+                }
             }
         }
         Ok((count, pos))
+    }
+
+    /// Parses and processes all complete HTTP/2 frames in `buf` in a single tight loop, invoking `on_event` for each event and returning `(events_emitted, bytes_consumed)`.
+    ///
+    /// Stops cleanly when a partial trailing frame remains (`H2Error::Incomplete`), returning the events emitted and bytes consumed for all complete frames processed so far. Use [`Self::feed_frames_batch_progress`] to preserve partial progress when an error occurs mid-batch.
+    #[inline]
+    pub fn feed_frames_batch<'a>(&mut self, buf: &'a [u8], on_event: impl FnMut(H2Event<'a>, &H2Connection) -> Result<(), H2Error>) -> Result<(usize, usize), H2Error> {
+        self.feed_frames_batch_progress(buf, on_event).map_err(|e| e.error)
     }
 
     #[cold]

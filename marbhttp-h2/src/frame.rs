@@ -753,6 +753,18 @@ pub struct FrameSegments<'a> {
 }
 
 impl<'a> FrameSegments<'a> {
+    /// Returns an empty [`FrameSegments`] carrying zero wire bytes (used for zero-window backpressure in [`crate::H2Connection::send_data_segments_partial`]).
+    #[inline(always)]
+    pub const fn empty() -> Self {
+        Self { header_and_prefix: [0u8; 18], header_len: 0, payload: &[], pad_len: 0 }
+    }
+
+    /// Returns `true` if this [`FrameSegments`] contains no wire bytes (e.g. from [`Self::empty`]).
+    #[inline(always)]
+    pub const fn is_empty(&self) -> bool {
+        self.wire_len() == 0
+    }
+
     #[inline]
     fn build(frame_type: FrameType, flags: u8, stream_id: u32, prefix: &[u8], payload: &'a [u8], pad_len: u8) -> Result<Self, H2Error> {
         let (header_and_prefix, header_len) = build_padded_header(frame_type, flags, stream_id, prefix, payload.len(), pad_len)?;
@@ -789,12 +801,15 @@ impl<'a> FrameSegments<'a> {
         #[inline(always)] padding_segment(&self) -> &'static [u8] => &ZERO_PAD[..self.pad_len as usize], "Returns the trailing zero-padding slice (empty when `pad_len == 0`).";
     }
 
-    /// Returns up to 3 non-empty wire segments and the active segment count (`1..=3`) for `#![no_std]` vectored output.
+    /// Returns up to 3 non-empty wire segments and the active segment count (`0..=3`) for `#![no_std]` vectored output.
     #[inline]
     pub fn as_slices(&self) -> ([&[u8]; 3], usize) {
         let mut out: [&[u8]; 3] = [&[]; 3];
-        out[0] = self.header_segment();
-        let mut count = 1usize;
+        let mut count = 0usize;
+        if self.header_len > 0 {
+            out[count] = self.header_segment();
+            count += 1;
+        }
         if !self.payload.is_empty() {
             out[count] = self.payload;
             count += 1;
@@ -827,7 +842,7 @@ impl<'a> FrameSegments<'a> {
         })
     }
 
-    /// Returns up to 3 [`std::io::IoSlice`] entries and the active count (`1..=3`) for scatter-gather writes.
+    /// Returns up to 3 [`std::io::IoSlice`] entries and the active count (`0..=3`) for scatter-gather writes.
     #[cfg(feature = "std")]
     #[inline]
     pub fn as_io_slices(&self) -> ([std::io::IoSlice<'_>; 3], usize) {
