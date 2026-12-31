@@ -1474,11 +1474,16 @@ pub mod cond {
         #[doc = "`stale-if-error=<delta-seconds>` directive (RFC 5861)."]
         pub stale_if_error: Option<u32>,
     }
-    static CC_FLAG_BYTES: &[u8; 110] = b"publicprivateno-cacheno-storeno-transformonly-if-cachedmust-revalidateproxy-revalidateimmutablemust-understand";
-    static CC_FLAG_OFFS: [u8; 11] = [0, 6, 13, 21, 29, 41, 55, 70, 86, 95, 110];
+    #[repr(C, align(64))]
+    struct CcFlagTable {
+        bytes: [u8; 110],
+        offs: [u8; 11],
+    }
+    static CC_FLAGS: CcFlagTable =
+        CcFlagTable { bytes: *b"publicprivateno-cacheno-storeno-transformonly-if-cachedmust-revalidateproxy-revalidateimmutablemust-understand", offs: [0, 6, 13, 21, 29, 41, 55, 70, 86, 95, 110] };
     #[inline(always)]
     fn cc_flag_name(idx: usize) -> &'static [u8] {
-        &CC_FLAG_BYTES[CC_FLAG_OFFS[idx] as usize..CC_FLAG_OFFS[idx + 1] as usize]
+        &CC_FLAGS.bytes[CC_FLAGS.offs[idx] as usize..CC_FLAGS.offs[idx + 1] as usize]
     }
     macro_rules! cc_flag_fns { ($($doc:literal, $fn:ident / $with:ident => $bit:ident = $val:expr),* $(,)?) => { $(const $bit: u16 = $val;)* impl CacheControl {
                 #[doc = "Parses an RFC 9111 §5.2 `Cache-Control` header value."] #[inline] pub fn parse(input: &[u8]) -> Result<Self, CondError> { parse_cache_control(input) }
