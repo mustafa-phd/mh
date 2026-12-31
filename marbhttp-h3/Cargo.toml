@@ -5,7 +5,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/mustafa-phd/mh"
 documentation = "https://docs.rs/marbhttp-h3"
 readme = "README.md"
-description = "marbhttp-h3: HTTP/3 (RFC 9114) framing, QPACK (RFC 9204), MASQUE CONNECT-UDP/CONNECT-IP + RFC 9484 ICMP, custom extension uni-streams, stats/qlog, and QUIC lifecycle state-machine crate with zero external runtime dependencies, no_std/alloc support, and optional tokio-quiche / quinn-proto adapters."
+description = "marbhttp-h3: HTTP/3 (RFC 9114) framing, QPACK (RFC 9204), MASQUE CONNECT-UDP/CONNECT-IP + RFC 9484 ICMP, custom extension uni-streams, stats/qlog, and QUIC lifecycle state-machine crate with zero external runtime dependencies, no_std/alloc support, and optional tokio-quiche / quinn-proto / quinn adapters."
 keywords = ["http3", "quic", "qpack", "no_std", "security"]
 categories = ["network-programming", "no-std", "parser-implementations", "web-programming"]
 edition = "2024"
@@ -38,11 +38,20 @@ quinn-proto-ring = [
     "quinn-proto",
     "quinn-proto/rustls-ring",
 ]
+# Opt-in async `quinn` adapter (`QuinnH3Connection` in `quinn_async`) backed by `tokio` and `rustls-ring`.
+quinn = [
+    "std",
+    "dep:quinn",
+    "dep:tokio",
+    "dep:bytes",
+]
 
 [dependencies]
 marbhttp-header-secure = { path = "../marbhttp-header-secure", version = "0.1", default-features = false, features = ["alloc"] }
 tokio-quiche = { version = "0.23", optional = true, default-features = false }
 quinn-proto = { version = "0.11", optional = true, default-features = false }
+quinn = { version = "0.11", optional = true, default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+tokio = { version = "1", optional = true, default-features = false, features = ["rt", "sync", "time", "macros"] }
 bytes = { version = "1", optional = true, default-features = false }
 
 [lib]
