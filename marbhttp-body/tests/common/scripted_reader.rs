@@ -10,6 +10,10 @@ impl ScriptedReader {
     pub fn new(steps: impl Into<VecDeque<io::Result<Vec<u8>>>>) -> Self {
         Self { steps: steps.into(), calls: 0 }
     }
+
+    pub fn drip(data: &[u8], step: usize) -> Self {
+        Self::new(data.chunks(step).map(|c| Ok(c.to_vec())).collect::<Vec<_>>())
+    }
 }
 
 impl Read for ScriptedReader {

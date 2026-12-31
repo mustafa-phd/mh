@@ -159,6 +159,32 @@ pub fn next_entropy_u64() -> u64 {
     z ^ (z >> 31)
 }
 
+/// Fills `dst` with high-throughput pseudo-random bytes using a per-connection `splitmix64`
+/// state (8 bytes per step) for unseeded `/bytes/<n>` and `/stream-bytes/<n>` routes.
+#[inline]
+pub fn fill_fast_random_bytes(state: &mut u64, dst: &mut [u8]) {
+    let mut s = *state;
+    let (chunks, rem) = dst.as_chunks_mut::<8>();
+    for chunk in chunks {
+        s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = s;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        *chunk = z.to_ne_bytes();
+    }
+    if !rem.is_empty() {
+        s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = s;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        let tail = z.to_ne_bytes();
+        rem.copy_from_slice(&tail[..rem.len()]);
+    }
+    *state = s;
+}
+
 /// Formats an RFC 4122 v4 UUID (36 lowercase ASCII bytes) directly into `out`.
 pub fn generate_uuid_v4(out: &mut [u8; 36]) {
     const HEX: &[u8; 16] = b"0123456789abcdef";

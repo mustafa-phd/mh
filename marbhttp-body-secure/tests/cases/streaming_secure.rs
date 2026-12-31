@@ -391,11 +391,7 @@ mod std_secure_tests {
         }
     }
 
-    fn read_ok(mut r: impl Read) -> Vec<u8> {
-        let mut out = Vec::new();
-        r.read_to_end(&mut out).unwrap();
-        out
-    }
+    use super::io_err::read_to_vec as read_ok;
 
     fn check_codec_err(mut r: impl Read, exp: marbhttp_body_secure::codec::CodecError) {
         super::io_err::assert_io_err(&r.read_to_end(&mut Vec::new()).unwrap_err(), ErrorKind::InvalidData, &exp);
@@ -467,19 +463,11 @@ mod std_secure_tests {
 
     #[test]
     fn secure_timeout_config_enforces_body_and_timeout_limits() {
-        use marbhttp_body_secure::{BodyClock, BodyTimeoutConfig, BodyTimeoutError, Framing, SecureBodyConfig, SecureBodyError, SecureTimeoutConfig};
-        use std::cell::Cell;
+        use crate::clock::CountingClock;
+        use crate::scripted_reader::ScriptedReader;
+        use marbhttp_body_secure::{BodyTimeoutConfig, BodyTimeoutError, Framing, SecureBodyConfig, SecureBodyError, SecureTimeoutConfig};
         use std::io::Read;
-        use std::rc::Rc;
         use std::time::Duration;
-
-        #[derive(Clone)]
-        struct StepClock(Rc<Cell<u64>>);
-        impl BodyClock for StepClock {
-            fn now(&self) -> Duration {
-                Duration::from_millis(self.0.get())
-            }
-        }
 
         let cfg = SecureTimeoutConfig::new(SecureBodyConfig::new().with_max_body(8), BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_millis(50))).with_total_deadline(Some(Duration::from_millis(100))));
 
@@ -489,30 +477,19 @@ mod std_secure_tests {
         assert!(cfg.body_decoder(Framing::ContentLength(8)).is_ok());
 
         // 2. body_reader_with_clock enforces self.body max_body.
-        let clock = StepClock(Rc::new(Cell::new(0)));
-        let mut r = cfg.body_reader_with_clock(Cursor::new(b"0123456789abcdef"), Framing::CloseDelimited, clock).unwrap();
+        let clock = CountingClock::new(0);
+        let mut r = cfg.body_reader_with_clock(Cursor::new(b"0123456789abcdef"), Framing::CloseDelimited, &clock).unwrap();
         let mut buf = Vec::new();
         let err = r.read_to_end(&mut buf).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidData);
         assert_eq!(err.get_ref().and_then(|e| e.downcast_ref::<SecureBodyError>()), Some(&SecureBodyError::BodyTooLarge));
 
         // 3. body_reader_with_clock enforces self.timeout idle timeout via the clock.
-        struct OneByteReader<'a>(&'a [u8]);
-        impl Read for OneByteReader<'_> {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                if self.0.is_empty() || buf.is_empty() {
-                    return Ok(0);
-                }
-                buf[0] = self.0[0];
-                self.0 = &self.0[1..];
-                Ok(1)
-            }
-        }
-        let now = Rc::new(Cell::new(0u64));
-        let mut r = cfg.body_reader_with_clock(OneByteReader(b"abcd"), Framing::ContentLength(4), StepClock(now.clone())).unwrap();
+        let clk2 = CountingClock::new(0);
+        let mut r = cfg.body_reader_with_clock(ScriptedReader::drip(b"abcd", 1), Framing::ContentLength(4), &clk2).unwrap();
         let mut one = [0u8; 1];
         assert_eq!(r.read(&mut one).unwrap(), 1);
-        now.set(60);
+        clk2.advance(Duration::from_millis(60));
         let err = r.read(&mut one).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::TimedOut);
         assert_eq!(err.get_ref().and_then(|e| e.downcast_ref::<BodyTimeoutError>()), Some(&BodyTimeoutError::IdleTimeout));

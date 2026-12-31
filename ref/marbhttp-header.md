@@ -5,7 +5,7 @@
 - **Crate root**: `marbhttp-header/src/lib.rs`
 - **Safety**: `#![cfg_attr(not(feature = "std"), no_std)]`, `#![deny(unsafe_op_in_unsafe_fn)]`, `#![deny(missing_docs)]` (the **only** workspace library crate containing `unsafe`, isolated to SIMD kernels, uninitialized slice initialization, and validated ASCII `&str` conversion).
 - **Dependencies**: `marbhttp-header-secure` (`default-features = false`) only. Zero external runtime crates.
-- **Features**: `default = ["std"]`, `alloc` (`marbhttp-header-secure/alloc`), `std` (`alloc`, `marbhttp-header-secure/std`), `simd-tier-override` (enables `__set_simd_tier_cap` for runtime tier testing).
+- **Features**: `default = ["std"]`, `alloc` (enables `marbhttp-header-secure`'s `alloc`), `std` (`alloc`, enables `marbhttp-header-secure`'s `std`), `simd-tier-override` (enables `__set_simd_tier_cap` for runtime tier testing).
 
 ---
 
@@ -19,19 +19,28 @@ marbhttp-header/
 ├── README.md / SECURITY.md / VERIFICATION.md
 ├── docs/security-audit.md
 ├── examples/parse_request.rs
-├── src/
-│   ├── lib.rs   (2,054 lines) # Crate root, Request/Response compat API, ParserConfig, Method, StatusCode,
-│   │                          # Allow, parse_chunk_size, inline mods: range, cond, content_disposition, uri
-│   ├── span.rs  (2,132 lines) # Offset-based zero-copy parser, RequestN/ResponseN, ParseCursor, SpanConfig,
-│   │                          # fused secure parsing, diagnostic module, define_msg_pipeline! macro
-│   ├── simd.rs  (5,662 lines) # AVX-512 / AVX2+BMI (single-mask CTL core) / SSE4.2 / SSE2 / NEON / SWAR kernels
-│   ├── lazy.rs    (216 lines) # On-demand LazyHead parser, get_header/get_header_checked, HeaderIndex builders
-│   ├── cache.rs (2,014 lines) # RFC 9111 HTTP cache policy evaluator (CachePolicyMeta + alloc CachePolicy)
-│   └── media.rs (2,086 lines) # ContentCoding, AcceptEncoding, MediaType, Accept/AcceptLanguage negotiation
+├── src/ (8 files, 15,871 LOC)
+│   ├── lib.rs        (2,065 lines) # Crate root, Request/Response compat API, ParserConfig, Method, StatusCode,
+│   │                               # Allow, parse_chunk_size, inline mods: range, cond, content_disposition, uri
+│   ├── span.rs       (2,161 lines) # Offset-based zero-copy parser, RequestN/ResponseN, ParseCursor, SpanConfig,
+│   │                               # fused secure parsing, batch parse APIs (PR #814), diagnostic module
+│   ├── simd.rs       (6,189 lines) # AVX-512 / AVX2+BMI (native fused secure kernel, PR #806; deduplicated range SIMD
+│   │                               # & shift guards, PR #817) / SSE4.2 / SSE2 / NEON / SWAR kernels
+│   ├── scalar.rs       (858 lines) # Portable SWAR & scalar header/path/EOL/ETag/token/quoted-string scanners,
+│   │                               # bit-packed fused/lazy/compat result codecs, HeaderIndex SWAR builder
+│   ├── lazy.rs         (223 lines) # On-demand LazyHead parser, get_header/get_header_checked, HeaderIndex builders
+│   ├── cache.rs      (2,014 lines) # RFC 9111 HTTP cache policy evaluator (CachePolicyMeta + alloc CachePolicy)
+│   ├── media.rs      (2,086 lines) # ContentCoding, AcceptEncoding, MediaType, Accept/AcceptLanguage negotiation
+│   └── kani_proofs.rs  (275 lines) # 8 #[cfg(kani)] bounded proofs for range SIMD shifts & AVX2 pointer/window bounds (PR #817)
 ├── fuzz/
 │   ├── Cargo.toml / Cargo.lock
 │   └── fuzz_targets/fuzz_all.rs
-└── tests/ (12 integration test files + common/)
+└── tests/
+    ├── integration.rs              # Consolidated integration test binary (PR #818)
+    ├── common/ (mod.rs, tiers.rs)
+    └── cases/ (14 test modules: api_and_perf, avx2_uri_range_security_parity, batch_and_simd_opt, builders,
+                cache_policy, cache_policy_alloc, content_and_preconditions, fused_secure_and_errors_parity,
+                hot_path_opt_tests, parsers_uri_resume, perf_security_opt, simd_cliffs_regression, simd_parity, suite)
 ```
 
 ### Module Hierarchy & Re-exports
@@ -42,7 +51,9 @@ marbhttp_header
 ├── pub mod lazy         (lazy.rs)
 ├── pub mod cache        (cache.rs)
 ├── pub mod media        (media.rs)
-├── mod simd             (simd.rs)  [crate-private SIMD/SWAR backend]
+├── mod simd             (simd.rs)        [crate-private SIMD backend]
+├── mod scalar           (scalar.rs)      [crate-private SWAR & scalar core]
+├── #[cfg(kani)] mod kani_proofs (kani_proofs.rs, included inside simd.rs)
 ├── pub mod range        (inline in lib.rs:635–1055)
 ├── pub mod cond         (inline in lib.rs:1056–1686)
 ├── pub mod content_disposition (inline in lib.rs:1687–1822)
@@ -68,7 +79,7 @@ raw &[u8] ──► lib.rs (Request/Response) ──► simd.rs (parse_compat_in
 
 ## Part 2: Module-by-Module Deep Reference
 
-### 1. `src/lib.rs` (2,055 lines) — Compat API, Core Types & Inline Codecs
+### 1. `src/lib.rs` (2,065 lines) — Compat API, Core Types & Inline Codecs
 
 #### Top-Level Types & Functions
 - **`Error`** (`lib.rs:103`): Compatibility syntax error enum (`HeaderName`, `HeaderValue`, `NewLine`, `Status`, `Token`, `TooManyHeaders`, `Version`).
@@ -90,7 +101,7 @@ raw &[u8] ──► lib.rs (Request/Response) ──► simd.rs (parse_compat_in
 
 ---
 
-### 2. `src/span.rs` (2,039 lines) — Zero-Copy Offset Parser & Secure Pipeline
+### 2. `src/span.rs` (2,161 lines) — Zero-Copy Offset Parser & Secure Pipeline
 
 - **Core types** (re-exported from `marbhttp_header_secure`): `Span { off: u32, len: u32 }`, `Header { name: Span, value: Span }`, `HeadMeta`, `SecureConfig`, `SecureError`, `SecureStatus`, `SecureOutcome`, `SecureResponseStatus`, `SecureResponseOutcome`.
 - **Inline fixed-capacity containers**: `RequestHead`, `ResponseHead`, `RequestN<const N: usize>`, `ResponseN<const N: usize>` (default `MAX_HEADERS = 48`).
@@ -108,37 +119,60 @@ raw &[u8] ──► lib.rs (Request/Response) ──► simd.rs (parse_compat_in
 
 ---
 
-### 3. `src/simd.rs` (5,662 lines) — Multi-Tier SIMD & SWAR Backend
+### 3. `src/simd.rs` (6,189 lines) — Multi-Tier SIMD Backend (AVX-512 / AVX2 / SSE4.2 / SSE2 / NEON)
 
 #### Constants & Lookup Tables
 | Symbol | Location | Purpose |
 |---|---|---|
-| `MAX_TOTAL` | `simd.rs:16` | `1_048_576` (1 MiB) upper bound for SIMD fast-path head parsing (prevents `u32` span overflow & DoS) |
-| `TCHAR_A`, `TCHAR_A_NO_US`, `TCHAR_B` | `simd.rs:18–22` | 16-byte nibble-shuffle (`pshufb`/`vqtbl1q_u8`) LUTs classifying RFC 9110 `tchar` (with and without underscore `_` for header-name smuggling detection) |
-| `FUSED_ERR_BIT`, `FUSED_SEC_MASK_BIT`, `FUSED_END_MASK`, `FUSED_US_SHIFT`, `FUSED_CRLF_SHIFT` | `simd.rs:614–620` | Bit-packed return word encoding `(end_offset, underscore_idx, path_ok, HeadMeta)` in a single `u64` register |
-| `FEAT_SSE42`, `FEAT_AVX2`, `FEAT_AVX512`, `SIMD_TIER_CAP`, `CACHED` | `simd.rs:1074–1090` | Cached runtime CPU feature bitmask (`is_x86_feature_detected!` under `std`, compile-time `target_feature` under `no_std`) |
-| `SHORT_OK_BIT`, `SHORT_PARTIAL_BIT` | `simd.rs:1182–1184` | Bit-packed return word for `16..=80`-byte short request/response fast paths |
-| `PCHAR_LO_T`, `HOST_LO_T`, `HEX_COL_LO_T` | `simd.rs:5030, 5183, 5185` | 16-byte nibble LUTs for SIMD RFC 3986 path/query (`scan_uri_pq_fast`) and absolute-URI host/IPv6 (`scan_abs_http_uri_fast`) scanning |
+| `MAX_TOTAL` | `scalar.rs:11` (re-exported in `simd.rs`) | `1_048_576` (1 MiB) upper bound for SIMD fast-path head parsing (prevents `u32` span overflow & DoS) |
+| `TCHAR_A`, `TCHAR_A_NO_US`, `TCHAR_B` | `simd.rs` | 16-byte nibble-shuffle (`pshufb`/`vqtbl1q_u8`) LUTs classifying RFC 9110 `tchar` (with and without underscore `_` for header-name smuggling detection) |
+| `FUSED_ERR_BIT`, `FUSED_SEC_MASK_BIT`, `FUSED_END_MASK`, `FUSED_US_SHIFT`, `FUSED_CRLF_SHIFT` | `scalar.rs:31–37` | Bit-packed return word encoding `(end_offset, underscore_idx, path_ok, HeadMeta)` in a single `u64` register |
+| `FEAT_SSE42`, `FEAT_AVX2`, `FEAT_AVX512`, `SIMD_TIER_CAP`, `CACHED` | `simd.rs` | Cached runtime CPU feature bitmask (`is_x86_feature_detected!` under `std`, compile-time `target_feature` under `no_std`) |
+| `SHORT_OK_BIT`, `SHORT_PARTIAL_BIT` | `scalar.rs:66–68` | Bit-packed return word for `16..=80`-byte short request/response fast paths |
+| `PCHAR_LO_T`, `HOST_LO_T`, `HEX_COL_LO_T` | `simd.rs` | 16-byte nibble LUTs for SIMD RFC 3986 path/query (`scan_uri_pq_fast`) and absolute-URI host/IPv6 (`scan_abs_http_uri_fast`) scanning |
 
 #### Tier Dispatch Hierarchy
 Compile-time `target_feature` gates eliminate runtime branches when built with `-C target-cpu=native` (or `x86-64-v2`/`x86-64-v3`), while default x86-64 builds cache CPUID in `CACHED: AtomicU8`:
-1. **x86-64 AVX-512** (`avx512f` + `avx512bw` + `avx512vl` + `avx2` + `bmi1` + `bmi2`): 64-byte masked vector loads/compares (`_mm512_cmpeq_epu8_mask`, etc. — reason for MSRV 1.89).
-2. **x86-64 / x86 AVX2 + BMI1 + BMI2**: 32-byte (`__m256i`) and unrolled 64-byte (`HeaderIndexAvx2_64`) header block, request-line, reason-phrase, lazy-head, and URI scanners.
+1. **x86-64 AVX-512** (`avx512f` + `avx512bw` + `avx512vl` + `avx2` + `bmi1` + `bmi2`): 64-byte masked vector loads/compares (`_mm512_cmpeq_epu8_mask`, etc. — reason for MSRV 1.89; AVX-512 parity fixed in PR `#814`).
+2. **x86-64 / x86 AVX2 + BMI1 + BMI2**: 32-byte (`__m256i`) and unrolled 64-byte (`HeaderIndexAvx2_64`) header block, native AVX2 fused secure kernel (PR `#806`), request-line, reason-phrase, lazy-head, range, and URI scanners (PR `#814`).
 3. **x86-64 / x86 SSE4.2 (implies SSSE3)**: 16-byte `pshufb` LUT validation.
-4. **x86-64 SSE2 baseline**: 16-byte baseline loads (`load16_sse2`, `host_valid_fast_sse2`, `build_header_index_sse2`, `has_folded_line_sse2`).
-5. **AArch64 NEON**: 16-byte `vqtbl1q_u8` / `vceqq_u8` kernels.
-6. **Portable SWAR / scalar**: 8-byte `u64` bit-hacks (`path_stop_mask`, `find_etag_stop`, `marbhttp_header_secure::_swar`).
+4. **x86-64 SSE2 baseline**: 16-byte baseline loads (`load16_ptr`, `host_valid_fast_sse2`, `build_header_index_sse2`, `has_folded_line_sse2`, `load_range_masks_sse2`).
+5. **AArch64 NEON**: 16-byte `vqtbl1q_u8` / `vceqq_u8` kernels (NEON parity hardened in PR `#806`, `#814`).
+6. **Portable SWAR / scalar** (`src/scalar.rs`): 8-byte `u64` bit-hacks (`path_stop_mask`, `find_etag_stop`, `swar_name_scan`, `swar_value_scan`, `swar_parse_headers_partial`, `build_header_index_swar`).
 
-#### `unsafe` Safety Invariants (225 `unsafe` occurrences in `simd.rs`, 9 in `span.rs`, 5 in `lib.rs`)
-Every `unsafe` block is guarded by `#![deny(unsafe_op_in_unsafe_fn)]`, verified under Miri with `-Zmiri-strict-provenance` (PR `#784`), and adheres to four invariants:
+#### `unsafe` Hardening, Deduplicated Range SIMD & Shift Guards (PR `#817`)
+Every `unsafe` block is guarded by `#![deny(unsafe_op_in_unsafe_fn)]`, verified under Miri with `-Zmiri-strict-provenance` (`STRICT_PROVENANCE=1`, 0 ptr-to-int casts in `marbhttp-header/src/`), and backed by 8 Kani proofs in `src/kani_proofs.rs`:
 1. **Target-feature soundness**: Functions with `#[target_feature(enable = "...")]` are only called after compile-time `#[cfg(target_feature = "...")]` or runtime `feature_bits()` verification (`def_avx2_fn!`, `def_sse42_fn!`, `simd_cfg_dispatch!`).
-2. **In-bounds vector loads & strict provenance**: Every `_mm_loadu_si128` / `_mm256_loadu_si256` / `_mm512_loadu_si512` is preceded by explicit remaining-length checks (`off + 16/32/64 <= len`), with scalar/SWAR tail loops handling the final bytes and `.addr()` used where pointer addresses are inspected. No out-of-bounds page-crossing loads (PR `#772`, `#784`).
-3. **Single-mask CTL core & deduplicated scanners (PR `#784`)**: Secure AVX2 request/response header scanning routes through a unified single-mask CTL/delimiter core (`simd.rs`), eliminating duplicated scanner loops across normal vs secure tiers while preserving identical rejection semantics.
+2. **Consolidated safe-offset helpers & shift guards (PR `#817`)**:
+   - Pointer loads route through audited helpers (`load16_ptr`, `read_unaligned_ptr`, `uninit_headers_from_raw`, `write_header_len`, `write_header_at`).
+   - Range SIMD parsing is deduplicated across SSE2 and AVX2 (`load_range_masks_sse2`, `load_range_masks_avx2`, `parse_byte_ranges_x86_body!`), with explicit shift-bound helpers (`range_tail_shift`, `range_pair_shift`, `shift_range_tail`, `merge_range_pair`, `range_dec_shift32`, `range_dec_shift64`, `range_ows_span_clean`) guaranteeing all shifts stay strictly `< 32` / `< 64`.
+   - Native AVX2 CTL-first tail planning uses explicit total/offset window structs (`Avx2CtlTailPlan` via `avx2_ctl_tail_plan`, and `hdr_tail_window`) proven in-bounds by Kani.
+3. **Single-mask CTL core & native AVX2 fused secure kernel (PRs `#784`, `#806`)**: Secure AVX2 request/response header scanning routes through a unified single-mask CTL/delimiter core, eliminating duplicated scanner loops across normal vs secure tiers while preserving identical rejection semantics.
 4. **In-place `Header` expansion (`parse_compat_in_place`) & Validated UTF-8/ASCII**: Compile-time `const { assert!(size_of::<crate::Header>() >= size_of::<span::Header>() && align_of::<crate::Header>() >= align_of::<span::Header>()) }` expands `span::Header` (`16` bytes) into `crate::Header<'b>` (`32` bytes on 64-bit) **backwards** from `count - 1` down to `0`; `ascii_str_unchecked` / `span_str_unchecked` are only invoked after SIMD/SWAR proved every byte in the span is ASCII (`<= 0x7e`).
 
 ---
 
-### 4. `src/lazy.rs` (217 lines) — On-Demand Lazy Head Parser
+### 4. `src/scalar.rs` (858 lines) — Portable SWAR & Scalar Core
+- **Bit-packed result codecs** (`scalar.rs:31–103`): `pack_fused`, `pack_fused_err`, `unpack_fused`, `unpack_fused_err`, `unpack_parse_res`, `unpack_parse_res_ascii`, `pack_compat_err`, `pack_lazy_head_ok`, `pack_lazy_head_err`.
+- **SWAR & scalar scanners** (`scalar.rs:115–443`): `path_stop_mask`, `path_scan_swar_tail`, `ascii_or_empty`, `eq_ci`, `fold_byte`, `find_etag_stop`, `scan_token_end`, `scan_quoted_string_end`, `is_ows_trim`, `trim_ows`, `consume_eol`, `swar_name_scan`, `swar_value_scan`, `swar_parse_headers_partial`, `for_each_checked_header_swar`, `swar_eol_mask`, `pack_swar_bits`, `blank_search_scalar_tail`, `advance_eol_idx`, `record_known_header_slot`, `build_header_index_swar`, `parse_header_block_swar`.
+- **Rationale**: Keeps all portable, zero-`unsafe` SWAR/scalar logic cleanly separated from ISA-specific intrinsics in `simd.rs` so Miri (`-Zmiri-strict-provenance`) and `no_std` scalar tiers exercise the exact same tail/fallback core.
+
+---
+
+### 5. `src/kani_proofs.rs` (275 lines, `#[cfg(kani)]`, PR `#817`) — Bounded SIMD Shift & Pointer-Bounds Proofs
+Included inside `simd.rs` under `#[cfg(kani)]`, declaring **8** `#[kani::proof]` harnesses on `x86_64` (bringing total workspace Kani proofs to **69** alongside `61` in `bench/src/kani_proofs.rs`):
+1. `kani_range_tail_shift_and_window_bounds` (`kani_proofs.rs:19`) — proves `range_tail_shift` / `shift_range_tail` stay `< 32` and within `[0..len)` for 16B SSE2 and 32B AVX2.
+2. `kani_range_pair_shift_and_window_bounds` (`kani_proofs.rs:49`) — proves `range_pair_shift` / `merge_range_pair` stay in `1..64` and both overlapping loads stay within `[base..base + rem]`.
+3. `kani_range_dec_shift_and_backward_read_bounds` (`kani_proofs.rs:83`) — proves `range_dec_shift32`, `range_dec_shift64`, and backward SWAR decimal reads stay strictly in-bounds.
+4. `kani_range_ows_span_and_chunk_shifts_in_bounds` (`kani_proofs.rs:127`) — proves `range_ows_span_clean` and chunk separator bitmasks never overflow a 64-bit shift.
+5. `kani_avx2_ctl_main_loop_pointer_bounds` (`kani_proofs.rs:155`) — proves all 32B/16B/4B/2B unaligned loads in the native AVX2 CTL-first main loop stay strictly within `0..total`.
+6. `kani_avx2_ctl_tail_window_pointer_and_shift_bounds` (`kani_proofs.rs:195`) — proves `avx2_ctl_tail_plan` (`Full64`, `Tail32`, `Overlap64`) offsets and shifts stay strictly in-bounds.
+7. `kani_hdr_tail_window_pointer_and_shift_bounds` (`kani_proofs.rs:226`) — proves `hdr_tail_window` 16B loads stay within `0..total` with shift `< 16`.
+8. `kani_avx2_native_short_and_med_bounds` (`kani_proofs.rs:242`) — proves pointer and shift bounds for native AVX2 short (`rem <= 64`) and medium (`68..=96`) request fast paths.
+
+---
+
+### 6. `src/lazy.rs` (223 lines) — On-Demand Lazy Head Parser
 
 - **`LazyHead`** (`lazy.rs:17–28`): `{ method: Span, path: Span, version: u8, headers_start: u32, headers_end: u32 }`.
 - **`parse_head`** (`lazy.rs:42`): Parses only the request line and locates the `\r\n\r\n` terminator without eagerly parsing header lines (bit-packed `(w0, w1)` return on non-native tiers; `parse_lazy_head_native` on AVX2+BMI).
@@ -151,7 +185,7 @@ Every `unsafe` block is guarded by `#![deny(unsafe_op_in_unsafe_fn)]`, verified 
 
 ---
 
-### 5. `src/cache.rs` (2,014 lines) — RFC 9111 HTTP Caching
+### 7. `src/cache.rs` (2,014 lines) — RFC 9111 HTTP Caching
 
 - **Two-tier `no_std` / `alloc` design**:
   - `CachePolicyMeta` (`cache.rs:1060`, core-only): Evaluates storability, `calculate_age`, `calculate_freshness_lifetime` (explicit `s-maxage`/`max-age`/`Expires` + heuristic `10%` of `Date - Last-Modified`), `stale`, `time_to_live`, `is_immutable`, `stale_while_revalidate`, `stale_if_error`, `satisfies_freshness`.
@@ -160,7 +194,7 @@ Every `unsafe` block is guarded by `#![deny(unsafe_op_in_unsafe_fn)]`, verified 
 
 ---
 
-### 6. `src/media.rs` (2,086 lines) — Content Negotiation & Media Types
+### 8. `src/media.rs` (2,086 lines) — Content Negotiation & Media Types
 
 - **`ContentCoding` & `AcceptEncoding`** (`media.rs:26–203`): Bitmask/q-value parser and `ByteSink` encoder for `gzip`, `deflate`, `br`, `zstd`, `identity`, `*` (`CODING_BYTES`/`CODING_OFFS` compact table).
 - **`ContentEncoding<'a>`** (`media.rs:1841–1901`): Zero-copy `Content-Encoding` token list parser, iterator, and encoder.
@@ -169,6 +203,7 @@ Every `unsafe` block is guarded by `#![deny(unsafe_op_in_unsafe_fn)]`, verified 
 
 ---
 
-### Audit & Maintenance Notes
-- `simd.rs` (5,662 lines) concentrates all 6 ISA tiers (AVX-512, AVX2+BMI, SSE4.2, SSE2, NEON, SWAR) in a single file; macro-generated tier kernels and the PR `#784` unified single-mask CTL core keep behavior aligned across tiers, verified by `tests/simd_parity.rs` and `tests/simd_cliffs_regression.rs` across all 5 x86-64 target feature combinations in `.githooks/pre-push`.
+### Bloat, Redundancy & Maintenance Audit
+- `simd.rs` (`6,189` lines) still concentrates all 5 hardware ISA tiers (AVX-512, AVX2+BMI, SSE4.2, SSE2, NEON) in one file; extracting `scalar.rs` (`858` lines), deduplicating range SIMD (`parse_byte_ranges_x86_body!`, PR `#817`), and unifying the AVX2 single-mask CTL core (PR `#784`) substantially reduced duplication, verified by `tests/cases/simd_parity.rs` and `tests/cases/simd_cliffs_regression.rs` across all 5 x86-64 target feature combinations in `.githooks/pre-push`.
+- **Remaining simplification candidate**: Splitting `simd.rs` into per-ISA submodules (`simd/avx512.rs`, `simd/avx2.rs`, `simd/sse.rs`, `simd/neon.rs`, `simd/range.rs`) would improve readability and compile locality without altering generated assembly.
 - `marbhttp-header/fuzz/fuzz_targets/fuzz_all.rs` is maintained as a standalone Cargo package (locked `Cargo.lock`) and checked by `.githooks/pre-commit` and `.githooks/pre-push`.

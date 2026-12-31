@@ -531,13 +531,13 @@ pub mod sfv {
         }
     }
     #[inline(always)]
-    fn write_wrapped<S: ByteSink + ?Sized>(pre: &[u8], body: &[u8], suf: u8, out: &mut S) -> Result<(), SfvError> {
+    fn write_wrapped(pre: &[u8], body: &[u8], suf: u8, out: &mut dyn ByteSink) -> Result<(), SfvError> {
         out.try_extend_from_slice(pre)?;
         out.try_extend_from_slice(body)?;
         Ok(out.try_push(suf)?)
     }
     #[inline]
-    fn write_bare_item_impl<const TRUSTED: bool, S: ByteSink + ?Sized>(bare: BareItem<'_>, out: &mut S) -> Result<(), SfvError> {
+    fn write_bare_item_impl<const TRUSTED: bool>(bare: BareItem<'_>, out: &mut dyn ByteSink) -> Result<(), SfvError> {
         match bare {
             BareItem::Integer(n) => {
                 if !TRUSTED {
@@ -610,20 +610,20 @@ pub mod sfv {
         Ok(())
     }
     #[inline(always)]
-    fn write_bare_item<S: ByteSink + ?Sized>(bare: BareItem<'_>, out: &mut S) -> Result<(), SfvError> {
-        write_bare_item_impl::<false, S>(bare, out)
+    fn write_bare_item(bare: BareItem<'_>, out: &mut dyn ByteSink) -> Result<(), SfvError> {
+        write_bare_item_impl::<false>(bare, out)
     }
     #[inline]
-    fn write_param_kv<const TRUSTED: bool, S: ByteSink + ?Sized>(k: &[u8], v: BareItem<'_>, out: &mut S) -> Result<(), SfvError> {
+    fn write_param_kv<const TRUSTED: bool>(k: &[u8], v: BareItem<'_>, out: &mut dyn ByteSink) -> Result<(), SfvError> {
         out.try_push(b';')?;
         out.try_extend_from_slice(k)?;
         if v != BareItem::Boolean(true) {
             out.try_push(b'=')?;
-            write_bare_item_impl::<TRUSTED, S>(v, out)?;
+            write_bare_item_impl::<TRUSTED>(v, out)?;
         }
         Ok(())
     }
-    #[inline(always)]
+    #[inline]
     fn hash_key(k: &[u8], seed: u64) -> usize {
         if k.len() <= 8 {
             let mut b = [0u8; 8];
@@ -640,8 +640,8 @@ pub mod sfv {
     #[cfg(feature = "alloc")]
     #[cold]
     #[inline(never)]
-    fn write_dedup_alloc<'a, V: Copy, S: ByteSink + ?Sized>(
-        init: &[(&'a [u8], V)], rest: impl Iterator<Item = Result<(&'a [u8], V), SfvError>>, mut emit: impl FnMut(usize, &'a [u8], V, &mut S) -> Result<(), SfvError>, out: &mut S,
+    fn write_dedup_alloc<'a, V: Copy>(
+        init: &[(&'a [u8], V)], rest: impl Iterator<Item = Result<(&'a [u8], V), SfvError>>, mut emit: impl FnMut(usize, &'a [u8], V, &mut dyn ByteSink) -> Result<(), SfvError>, out: &mut dyn ByteSink,
     ) -> Result<(), SfvError> {
         let (seed, mut entries) = (_swar::next_intmap_seed(), alloc::vec::Vec::with_capacity(init.len() * 2));
         entries.extend_from_slice(init);
@@ -662,8 +662,14 @@ pub mod sfv {
         }
         Ok(())
     }
-    type DedupSpillFn<'a, V, S> =
-        fn(&[(&'a [u8], V)], (&'a [u8], V), &mut dyn Iterator<Item = Result<(&'a [u8], V), SfvError>>, V, &mut dyn FnMut(usize, &'a [u8], V, &mut S) -> Result<(), SfvError>, &mut S) -> Result<(), SfvError>;
+    type DedupSpillFn<'a, V> = fn(
+        &[(&'a [u8], V)],
+        (&'a [u8], V),
+        &mut dyn Iterator<Item = Result<(&'a [u8], V), SfvError>>,
+        V,
+        &mut dyn FnMut(usize, &'a [u8], V, &mut dyn ByteSink) -> Result<(), SfvError>,
+        &mut dyn ByteSink,
+    ) -> Result<(), SfvError>;
     trait DedupIdx: Copy + Eq {
         const ZERO: Self;
         fn from_index(n: usize) -> Self;
@@ -694,9 +700,9 @@ pub mod sfv {
     }
     #[cold]
     #[inline(never)]
-    fn dedup_stack_table<'a, T: DedupIdx, const CAP: usize, const TAB: usize, V: Copy, S: ByteSink + ?Sized>(
-        seed: u64, init: &[(&'a [u8], V)], mut iter: impl Iterator<Item = Result<(&'a [u8], V), SfvError>>, default_v: V, mut emit: impl FnMut(usize, &'a [u8], V, &mut S) -> Result<(), SfvError>, out: &mut S,
-        on_spill: DedupSpillFn<'a, V, S>,
+    fn dedup_stack_table<'a, T: DedupIdx, const CAP: usize, const TAB: usize, V: Copy>(
+        seed: u64, init: &[(&'a [u8], V)], mut iter: impl Iterator<Item = Result<(&'a [u8], V), SfvError>>, default_v: V, mut emit: impl FnMut(usize, &'a [u8], V, &mut dyn ByteSink) -> Result<(), SfvError>,
+        out: &mut dyn ByteSink, on_spill: DedupSpillFn<'a, V>,
     ) -> Result<(), SfvError> {
         let (mask, mut entries, mut tab, mut len, mut spill) = (TAB - 1, [(&[][..], default_v); CAP], [T::ZERO; TAB], 0usize, None);
         for item in init.iter().map(|&x| Ok(x)).chain(&mut iter) {
@@ -733,10 +739,10 @@ pub mod sfv {
     }
     #[cold]
     #[inline(never)]
-    fn try_dedup_32<'a, V: Copy, S: ByteSink + ?Sized>(
-        init: &[(&'a [u8], V)], iter: impl Iterator<Item = Result<(&'a [u8], V), SfvError>>, default_v: V, emit: impl FnMut(usize, &'a [u8], V, &mut S) -> Result<(), SfvError>, out: &mut S,
+    fn try_dedup_32<'a, V: Copy>(
+        init: &[(&'a [u8], V)], iter: impl Iterator<Item = Result<(&'a [u8], V), SfvError>>, default_v: V, emit: impl FnMut(usize, &'a [u8], V, &mut dyn ByteSink) -> Result<(), SfvError>, out: &mut dyn ByteSink,
     ) -> Result<(), SfvError> {
-        dedup_stack_table::<u8, 32, 64, V, S>(_swar::next_intmap_seed(), init, iter, default_v, emit, out, |entries, first, rest, dv, em, o| {
+        dedup_stack_table::<u8, 32, 64, V>(_swar::next_intmap_seed(), init, iter, default_v, emit, out, |entries, first, rest, dv, em, o| {
             #[cfg(feature = "alloc")]
             {
                 let _ = dv;
@@ -744,15 +750,15 @@ pub mod sfv {
             }
             #[cfg(not(feature = "alloc"))]
             {
-                dedup_stack_table::<u8, 64, 128, V, S>(_swar::next_intmap_seed(), entries, core::iter::once(Ok(first)).chain(rest), dv, em, o, |e64, f64, r64, dv64, em64, o64| {
-                    dedup_stack_table::<u16, 256, 512, V, S>(_swar::next_intmap_seed(), e64, core::iter::once(Ok(f64)).chain(r64), dv64, em64, o64, |_, _, _, _, _, _| Err(SfvError::Overflow))
+                dedup_stack_table::<u8, 64, 128, V>(_swar::next_intmap_seed(), entries, core::iter::once(Ok(first)).chain(rest), dv, em, o, |e64, f64, r64, dv64, em64, o64| {
+                    dedup_stack_table::<u16, 256, 512, V>(_swar::next_intmap_seed(), e64, core::iter::once(Ok(f64)).chain(r64), dv64, em64, o64, |_, _, _, _, _, _| Err(SfvError::Overflow))
                 })
             }
         })
     }
     #[inline]
-    fn try_dedup_small<'a, V: Copy, S: ByteSink + ?Sized>(
-        init: &[(&'a [u8], V)], mut iter: impl Iterator<Item = Result<(&'a [u8], V), SfvError>>, default_v: V, mut emit: impl FnMut(usize, &'a [u8], V, &mut S) -> Result<(), SfvError>, out: &mut S,
+    fn try_dedup_small<'a, V: Copy>(
+        init: &[(&'a [u8], V)], mut iter: impl Iterator<Item = Result<(&'a [u8], V), SfvError>>, default_v: V, mut emit: impl FnMut(usize, &'a [u8], V, &mut dyn ByteSink) -> Result<(), SfvError>, out: &mut dyn ByteSink,
     ) -> Result<(), SfvError> {
         let (mut entries, mut len, mut spill) = ([(&[][..], default_v); 8], 0usize, None);
         for item in init.iter().map(|&x| Ok(x)).chain(&mut iter) {
@@ -776,8 +782,8 @@ pub mod sfv {
         Ok(())
     }
     #[inline]
-    pub(crate) fn write_dedup_iter<'a, V: Copy, S: ByteSink + ?Sized>(
-        mut iter: impl Iterator<Item = Result<(&'a [u8], V), SfvError>>, default_v: V, mut emit: impl FnMut(usize, &'a [u8], V, &mut S) -> Result<(), SfvError>, out: &mut S,
+    pub(crate) fn write_dedup_iter<'a, V: Copy>(
+        mut iter: impl Iterator<Item = Result<(&'a [u8], V), SfvError>>, default_v: V, mut emit: impl FnMut(usize, &'a [u8], V, &mut dyn ByteSink) -> Result<(), SfvError>, out: &mut dyn ByteSink,
     ) -> Result<(), SfvError> {
         let Some(e0) = iter.next().transpose()? else {
             return Ok(());
@@ -788,12 +794,12 @@ pub mod sfv {
         try_dedup_small(&[e0, e1], iter, default_v, emit, out)
     }
     #[inline(never)]
-    fn write_params<S: ByteSink + ?Sized>(params: &[ParamEntry<'_>], out: &mut S) -> Result<(), SfvError> {
+    fn write_params(params: &[ParamEntry<'_>], out: &mut dyn ByteSink) -> Result<(), SfvError> {
         match params {
             [] => Ok(()),
             [p0] => {
                 ensure!(is_valid_key(p0.0), SfvError::InvalidKey);
-                write_param_kv::<false, S>(p0.0, p0.1, out)
+                write_param_kv::<false>(p0.0, p0.1, out)
             }
             _ => try_dedup_small(
                 &[],
@@ -802,20 +808,20 @@ pub mod sfv {
                     Ok((k, i))
                 }),
                 0usize,
-                |_, k, i, o| write_param_kv::<false, S>(k, params[i].1, o),
+                |_, k, i, o| write_param_kv::<false>(k, params[i].1, o),
                 out,
             ),
         }
     }
     #[inline(never)]
-    fn write_parsed_params<S: ByteSink + ?Sized>(params: &Params<'_>, out: &mut S) -> Result<(), SfvError> {
+    fn write_parsed_params(params: &Params<'_>, out: &mut dyn ByteSink) -> Result<(), SfvError> {
         if params.is_empty() {
             return Ok(());
         }
-        write_dedup_iter(params.iter().map(|(k, v)| Ok((k, as_parsed_bare(v)))), BareItem::Boolean(true), |_, k, v, o| write_param_kv::<true, S>(k, v, o), out)
+        write_dedup_iter(params.iter().map(|(k, v)| Ok((k, as_parsed_bare(v)))), BareItem::Boolean(true), |_, k, v, o| write_param_kv::<true>(k, v, o), out)
     }
     #[inline]
-    fn write_inner_list_entries<S: ByteSink + ?Sized>(items: &[ItemEntry<'_>], params: &[ParamEntry<'_>], out: &mut S) -> Result<(), SfvError> {
+    fn write_inner_list_entries(items: &[ItemEntry<'_>], params: &[ParamEntry<'_>], out: &mut dyn ByteSink) -> Result<(), SfvError> {
         out.try_push(b'(')?;
         for (idx, &(bare, iparams)) in items.iter().enumerate() {
             if idx > 0 {
@@ -833,7 +839,7 @@ pub mod sfv {
         Ok(())
     }
     #[inline]
-    fn write_member_entry<S: ByteSink + ?Sized>(m: MemberEntry<'_>, out: &mut S) -> Result<(), SfvError> {
+    fn write_member_entry(m: MemberEntry<'_>, out: &mut dyn ByteSink) -> Result<(), SfvError> {
         match m {
             MemberEntry::Item(bare, params) => {
                 write_bare_item(bare, out)?;
@@ -917,7 +923,7 @@ pub mod sfv {
             if self.is_empty() {
                 return Ok(0);
             }
-            write_atomic(out, |s| write_parsed_params(self, s))
+            write_atomic(&mut crate::sink::DynSinkRef(out), |s| write_parsed_params(self, s))
         }
     }
     impl<'a> Iterator for ParamsIter<'a> {
@@ -946,16 +952,15 @@ pub mod sfv {
         pub const fn iter(&self) -> InnerListIter<'a> {
             InnerListIter { raw: self.inner, pos: 0 }
         }
-        #[doc = "Transactionally serializes this parsed [`InnerList`] in canonical RFC 9651 form without double-escaping strings."]
-        #[inline]
-        pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SfvError> {
+        #[inline(never)]
+        fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, SfvError> {
             write_atomic(out, |s| {
                 s.try_push(b'(')?;
                 for (idx, it) in self.iter().enumerate() {
                     if idx > 0 {
                         s.try_push(b' ')?;
                     }
-                    write_bare_item_impl::<true, S>(as_parsed_bare(it.bare), s)?;
+                    write_bare_item_impl::<true>(as_parsed_bare(it.bare), s)?;
                     if !it.params.is_empty() {
                         write_parsed_params(&it.params, s)?;
                     }
@@ -966,6 +971,11 @@ pub mod sfv {
                 }
                 Ok(())
             })
+        }
+        #[doc = "Transactionally serializes this parsed [`InnerList`] in canonical RFC 9651 form without double-escaping strings."]
+        #[inline]
+        pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SfvError> {
+            self.encode_dyn(&mut crate::sink::DynSinkRef(out))
         }
     }
     impl<'a> Iterator for InnerListIter<'a> {
@@ -984,7 +994,7 @@ pub mod sfv {
         #[doc = "Transactionally serializes this [`BareItem`] into `out`."]
         #[inline]
         pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SfvError> {
-            write_atomic(out, |s| write_bare_item(*self, s))
+            write_atomic(&mut crate::sink::DynSinkRef(out), |s| write_bare_item(*self, s))
         }
     }
     impl<'a> Item<'a> {
@@ -999,8 +1009,8 @@ pub mod sfv {
             ensure!(i == input.len(), SfvError::InvalidSyntax);
             Ok(Self { bare, params })
         }
-        #[inline]
-        fn encode_impl<const PARSED: bool, S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SfvError> {
+        #[inline(never)]
+        fn encode_impl<const PARSED: bool>(&self, out: &mut dyn ByteSink) -> Result<usize, SfvError> {
             write_atomic(out, |s| {
                 write_bare_item(if PARSED { as_parsed_bare(self.bare) } else { self.bare }, s)?;
                 if !self.params.is_empty() {
@@ -1012,12 +1022,12 @@ pub mod sfv {
         #[doc = "Transactionally serializes this [`Item`] (escaping [`BareItem::String`]) and its canonical parameters into `out`."]
         #[inline]
         pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SfvError> {
-            self.encode_impl::<false, S>(out)
+            self.encode_impl::<false>(&mut crate::sink::DynSinkRef(out))
         }
         #[doc = "Transactionally serializes a parsed [`Item`] in canonical RFC 9651 form without double-escaping [`BareItem::String`]."]
         #[inline]
         pub fn encode_parsed<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SfvError> {
-            self.encode_impl::<true, S>(out)
+            self.encode_impl::<true>(&mut crate::sink::DynSinkRef(out))
         }
     }
     impl ListMember<'_> {
@@ -1115,7 +1125,7 @@ pub mod sfv {
         write_atomic(out, |s| walk_raw_string(raw, true, SfvError::InvalidSyntax, |seg| Ok(s.try_extend_from_slice(seg)?)))
     }
     #[inline]
-    fn write_comma_items<T, S: ByteSink + ?Sized>(items: &[T], out: &mut S, mut f: impl FnMut(&T, &mut S) -> Result<(), SfvError>) -> Result<usize, SfvError> {
+    fn write_comma_items<T>(items: &[T], out: &mut dyn ByteSink, mut f: impl FnMut(&T, &mut dyn ByteSink) -> Result<(), SfvError>) -> Result<usize, SfvError> {
         if out.is_unbounded() && !items.is_empty() {
             out.reserve(items.len() * 8);
         }
@@ -1130,7 +1140,7 @@ pub mod sfv {
         })
     }
     #[inline]
-    fn write_dict_kv<S: ByteSink + ?Sized>(idx: usize, k: &[u8], m: MemberEntry<'_>, s: &mut S) -> Result<(), SfvError> {
+    fn write_dict_kv(idx: usize, k: &[u8], m: MemberEntry<'_>, s: &mut dyn ByteSink) -> Result<(), SfvError> {
         if idx > 0 {
             s.try_extend_from_slice(b", ")?;
         }
@@ -1154,12 +1164,12 @@ pub mod sfv {
         if params.is_empty() {
             return Ok(0);
         }
-        write_atomic(out, |s| write_params(params, s))
+        write_atomic(&mut crate::sink::DynSinkRef(out), |s| write_params(params, s))
     }
     #[doc = "Transactionally serializes an RFC 9651 Item (`bare` + `params`) into `out`."]
     #[inline]
     pub fn encode_item<S: ByteSink + ?Sized>(bare: BareItem<'_>, params: &[ParamEntry<'_>], out: &mut S) -> Result<usize, SfvError> {
-        write_atomic(out, |s| {
+        write_atomic(&mut crate::sink::DynSinkRef(out), |s| {
             write_bare_item(bare, s)?;
             if !params.is_empty() {
                 write_params(params, s)?;
@@ -1170,12 +1180,12 @@ pub mod sfv {
     #[doc = "Transactionally serializes an RFC 9651 Inner List into `out`."]
     #[inline]
     pub fn encode_inner_list<S: ByteSink + ?Sized>(items: &[ItemEntry<'_>], params: &[ParamEntry<'_>], out: &mut S) -> Result<usize, SfvError> {
-        write_atomic(out, |s| write_inner_list_entries(items, params, s))
+        write_atomic(&mut crate::sink::DynSinkRef(out), |s| write_inner_list_entries(items, params, s))
     }
     #[doc = "Transactionally serializes an RFC 9651 List of items into `out`."]
     #[inline]
     pub fn encode_list<S: ByteSink + ?Sized>(items: &[ItemEntry<'_>], out: &mut S) -> Result<usize, SfvError> {
-        write_comma_items(items, out, |&(bare, params), s| {
+        write_comma_items(items, &mut crate::sink::DynSinkRef(out), |&(bare, params), s| {
             write_bare_item(bare, s)?;
             if !params.is_empty() {
                 write_params(params, s)?;
@@ -1186,10 +1196,10 @@ pub mod sfv {
     #[doc = "Transactionally serializes an RFC 9651 List of items and/or inner lists into `out`."]
     #[inline]
     pub fn encode_list_members<S: ByteSink + ?Sized>(members: &[MemberEntry<'_>], out: &mut S) -> Result<usize, SfvError> {
-        write_comma_items(members, out, |&m, s| write_member_entry(m, s))
+        write_comma_items(members, &mut crate::sink::DynSinkRef(out), |&m, s| write_member_entry(m, s))
     }
     #[inline]
-    fn encode_dict_slice<T, S: ByteSink + ?Sized>(entries: &[T], out: &mut S, get_kv: impl Fn(&T) -> (&[u8], MemberEntry<'_>)) -> Result<usize, SfvError> {
+    fn encode_dict_slice<T>(entries: &[T], out: &mut dyn ByteSink, get_kv: impl Fn(&T) -> (&[u8], MemberEntry<'_>)) -> Result<usize, SfvError> {
         if out.is_unbounded() && !entries.is_empty() {
             out.reserve(entries.len() * 12);
         }
@@ -1209,12 +1219,12 @@ pub mod sfv {
     #[doc = "Transactionally serializes an RFC 9651 Dictionary of `(key, bare, params)` entries into `out` (deduplicating duplicate keys per RFC 9651 §3.2 last-write-wins)."]
     #[inline]
     pub fn encode_dict<S: ByteSink + ?Sized>(entries: &[DictEntry<'_>], out: &mut S) -> Result<usize, SfvError> {
-        encode_dict_slice(entries, out, |&(k, b, p)| (k, MemberEntry::Item(b, p)))
+        encode_dict_slice(entries, &mut crate::sink::DynSinkRef(out), |&(k, b, p)| (k, MemberEntry::Item(b, p)))
     }
     #[doc = "Transactionally serializes an RFC 9651 Dictionary supporting both items and inner lists into `out` (deduplicating duplicate keys per RFC 9651 §3.2 last-write-wins)."]
     #[inline]
     pub fn encode_dict_members<S: ByteSink + ?Sized>(entries: &[DictMemberEntry<'_>], out: &mut S) -> Result<usize, SfvError> {
-        encode_dict_slice(entries, out, |&(k, m)| (k, m))
+        encode_dict_slice(entries, &mut crate::sink::DynSinkRef(out), |&(k, m)| (k, m))
     }
 }
 

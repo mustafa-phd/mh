@@ -26,10 +26,20 @@ if grep -rnE '#!?\[(allow|ignore|rustfmt::skip)' "${CODECS_DIR}/src"; then
 fi
 pass "codecs harness has zero forbidden attributes"
 
-# 3. Verify run_codecs.sh syntax and --help output
-bash -n "${SCRIPT_DIR}/run_codecs.sh" || fail "bash -n failed for run_codecs.sh"
-bash "${SCRIPT_DIR}/run_codecs.sh" --help | grep -q 'mimalloc' || fail "run_codecs.sh --help missing mimalloc"
-pass "run_codecs.sh syntax and --help verified"
+# 3. Verify run_codecs.sh syntax, --help output, and shared native_rustflags() SIMD contract
+bash -n "${SCRIPT_DIR}/common.sh" "${SCRIPT_DIR}/run_codecs.sh" || fail "bash -n failed for common.sh/run_codecs.sh"
+help_out="$(bash "${SCRIPT_DIR}/run_codecs.sh" --help)"
+for token in mimalloc --corpus --c-zlib-ng --c-brotli; do
+    echo "${help_out}" | grep -q -- "${token}" || fail "run_codecs.sh --help missing ${token}"
+done
+(
+    source "${SCRIPT_DIR}/run_codecs.sh"
+    [[ "$(native_rustflags "")" == "-C target-cpu=native" ]] || fail "native_rustflags('') mismatch"
+    [[ "$(native_rustflags "-D warnings")" == "-D warnings -C target-cpu=native" ]] || fail "native_rustflags('-D warnings') mismatch"
+    [[ "$(native_rustflags "-C target-cpu=x86-64-v3")" == "-C target-cpu=x86-64-v3" ]] || fail "native_rustflags target-cpu override mismatch"
+    [[ "$(native_rustflags "-C target-feature=+avx2")" == "-C target-feature=+avx2" ]] || fail "native_rustflags target-feature override mismatch"
+) || fail "run_codecs.sh native_rustflags contract check failed"
+pass "run_codecs.sh syntax, --help, and native_rustflags() verified"
 
 # 4. Offline compile and smoke run against local marbhttp-body crate (zero crates.io access needed)
 BUILD_META="$(cd "${REPO_ROOT}" && cargo build --offline -p marbhttp-body --message-format=json 2>/dev/null | python3 -B -c '
@@ -92,4 +102,12 @@ assert len(lines) == 21, f"expected header + 20 TSV rows, got {len(lines)}"
 assert lines[0].startswith("allocator\tcodec\tengine\t")
 ' || fail "codecs offline TSV smoke run failed"
 
-pass "codecs offline build & 20-row JSON/TSV smoke run verified"
+"${TMP_BIN}" --self-test --corpus web --json | python3 -B -c '
+import json, sys
+doc = json.load(sys.stdin)
+assert doc["schema_version"] == 1
+assert doc["corpus"] == "web"
+assert len(doc["results"]) == 20
+' || fail "codecs offline web corpus JSON smoke run failed"
+
+pass "codecs offline build & 20-row JSON/TSV + web corpus smoke run verified"

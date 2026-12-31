@@ -25,6 +25,9 @@ mod hash_util;
 #[path = "../../marbhttp-body/tests/common/io_err.rs"]
 mod io_err;
 mod mp_common;
+#[cfg(feature = "std")]
+#[path = "../../marbhttp-body/tests/common/scripted_reader.rs"]
+mod scripted_reader;
 #[path = "../../marbhttp-body/tests/common/test_sink.rs"]
 mod test_sink;
 

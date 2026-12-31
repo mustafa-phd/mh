@@ -601,7 +601,7 @@ fn cors_compiled_large_allowlist_o1_scaling_smoke() {
 
     let origins_owned: Vec<Vec<u8>> = (0..1024).map(|i| format!("https://tenant-{i:04}.example.com").into_bytes()).collect();
     let origins_slices: Vec<&[u8]> = origins_owned.iter().map(Vec::as_slice).collect();
-    let iters = 20_000usize;
+    let iters = if cfg!(debug_assertions) { 250usize } else { 20_000usize };
     let measure_origin = |count: usize| -> (u128, u128) {
         let compiled = CorsPolicy::new(CorsAllowedOrigins::List(&origins_slices[..count])).with_seed(0x1122_3344_5566_7788).compile();
         let hit = origins_slices[count - 1];

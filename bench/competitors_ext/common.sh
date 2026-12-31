@@ -1,5 +1,21 @@
 #!/usr/bin/env bash
-# Shared helper functions for bench/competitors_ext/run_all.sh, run_h2_h3.sh, and offline tests.
+# Shared helper functions for bench/competitors_ext/run_*.sh and offline tests.
+
+native_rustflags() {
+    local base="${1:-}"
+    case " ${base} " in
+        *"target-cpu="*|*"target-feature="*)
+            printf '%s' "${base}"
+            ;;
+        *)
+            if [[ -n "${base}" ]]; then
+                printf '%s -C target-cpu=native' "${base}"
+            else
+                printf '%s' "-C target-cpu=native"
+            fi
+            ;;
+    esac
+}
 
 normalize_sha256() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 

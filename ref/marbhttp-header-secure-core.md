@@ -1,6 +1,6 @@
 # `marbhttp-header-secure` (Core 14 Modules) — Technical Reference
 
-`marbhttp-header-secure` is the zero-dependency, `#![forbid(unsafe_code)]`, `#![no_std]`-capable security and protocol foundation shared by all other crates in `mustafa-phd/mh`. See [`ref/marbhttp-header-secure.md`](./marbhttp-header-secure.md) for the crate-wide overview and Wave 99-3 consolidations. This document covers its **14 core modules** (strict RFC 9110/9112 head validation, anti-smuggling, O(1) header dispatch, `HeaderMap`/arena, `RequestHead`/`ResponseHead`, `ByteSink`/`StackSpillBuf`/`OffsetVecSink`, `TypedHeader`, `uri`, `http1_encode`, `trailer_allowlist`, and `range`). For the remaining 24 security, extension, and codec modules, see [`ref/marbhttp-header-secure-ext.md`](./marbhttp-header-secure-ext.md).
+`marbhttp-header-secure` is the zero-dependency, `#![forbid(unsafe_code)]`, `#![no_std]`-capable security and protocol foundation shared by all other crates in `mustafa-phd/mh`. See [`ref/marbhttp-header-secure.md`](./marbhttp-header-secure.md) for the crate-wide overview. This document covers its **14 core modules** (strict RFC 9110/9112 head validation, anti-smuggling, O(1) header dispatch, `HeaderMap`/arena, `RequestHead`/`ResponseHead`, `ByteSink`/`StageSink`/`StackSpillBuf`/`OffsetVecSink`, `TypedHeader`, `uri`, `http1_encode`, `trailer_allowlist`, and `range`). For the remaining 28 security, extension, pool, crypto, and codec modules, see [`ref/marbhttp-header-secure-ext.md`](./marbhttp-header-secure-ext.md).
 
 - **Crate root**: `marbhttp-header-secure/src/lib.rs`
 - **Safety & Attributes**: `#![cfg_attr(not(feature = "std"), no_std)]`, `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`
@@ -15,18 +15,18 @@
 
 | # | File | Lines | Feature Gate | Responsibility |
 |---|---|---|---|---|
-| 1 | `src/lib.rs` | 2,012 | core | Root re-exports, `_swar` bit-parallel helpers, `CHAR_FLAGS` / `TE_TOKEN_CHARS` LUTs, shared macros (`ensure!`, `bail_if!`, `define_capsule_reader!`), `parse_content_length`, `host_valid`, `te_chunked`, `trim_ows`, `value_control_free` |
-| 2 | `src/types.rs` | 304 | core | `Span`, `Header`, `HeadMeta`, `SecureConfig`, `SecureError`, `SecureMetadata`, `SecureOutcome`, `SecureResponseOutcome`, `ResponseFraming`, `ConnectionSignals`, `ParseError` |
-| 3 | `src/validate.rs` | 1,471 | core | `FramingState`, `FusedScan`, `validate_request_headers_strict`, `validate_response_headers`, `validate_preparsed_*`, `validate_method`, `is_forbidden_trailer_*`, `matches_obfuscated_header` |
+| 1 | `src/lib.rs` | 2,079 | core | Root re-exports, `_swar` bit-parallel helpers, shared static `.rodata` `CHAR_FLAGS` / `TE_TOKEN_CHARS` LUTs (PR `#810`), shared macros (`ensure!`, `bail_if!`, `define_capsule_reader!`), `parse_content_length`, `host_valid`, `te_chunked`, `trim_ows`, `value_control_free` |
+| 2 | `src/types.rs` | 306 | core | `Span`, `Header`, `HeadMeta`, `SecureConfig` (PR `#819` strict defaults), `SecureError`, `SecureMetadata`, `SecureOutcome`, `SecureResponseOutcome`, `ResponseFraming`, `ConnectionSignals`, `ParseError` |
+| 3 | `src/validate.rs` | 1,514 | core | `FramingState`, `FusedScan`, `validate_request_headers_strict`, `validate_response_headers`, `validate_preparsed_*`, `validate_method`, `is_forbidden_trailer_*`, `matches_obfuscated_header` |
 | 4 | `src/known_header.rs` | 417 | core | 70-variant `KnownHeader`, compile-time PHF `classify_known_header`, stack-allocated `HeaderIndex`, hop-by-hop & protected forwarding classification |
 | 5 | `src/header_map.rs` | 2,100 | `alloc` | Keyed hash-flood-resistant `HeaderMap` (backed by `KeyValTable<(u32, u32)>`), `HeaderKey`, `Entry`/`OccupiedEntry`/`VacantEntry`, indexing/sensitive flags, iterators |
 | 6 | `src/arena.rs` | 2,707 | `alloc` | Compact inline-or-heap byte arena (`FieldBlock`, `ArenaEntry`, `FieldBlockInlineParts`, unified `KeyValTable<V>` & `IntMap` keyed tables) backing `HeaderMap`, `Extensions`, `CookieJar`, HPACK/QPACK |
 | 7 | `src/head.rs` | 472 | `alloc` | `RequestHead`, `ResponseHead` (using `sink::StackSpillBuf`), `sanitize_hop_by_hop`, typed-header & `Extensions` accessors |
 | 8 | `src/extensions.rs` | 408 | `alloc` | Type-erased `Extensions` map (`SMALL_CAP` inline fast path + `KeyValTable<ExtSlot>` keyed lookup) |
-| 9 | `src/sink.rs` | 617 | core (+`alloc`) | `ByteSink`, `SliceSink`, `BoundedVecSink`, `OffsetVecSink`, `StackSpillBuf<N>`, `SinkOverflow`, `DynSinkRef`, `write_atomic`, percent-encoding helper |
+| 9 | `src/sink.rs` | 705 | core (+`alloc`) | `ByteSink`, `SliceSink`, `BoundedVecSink`, `OffsetVecSink`, `StackSpillBuf<N>`, `StageSink` (PR `#807`), `SinkOverflow`, `DynSinkRef`, `write_atomic`, percent-encoding helper |
 | 10 | `src/typed.rs` | 521 | core | `TypedHeader`, `CombinableTypedHeader`, `TypedHeaderName`, `TypedInsertError`, `decode_combined`, standard typed headers (`Host`, `ContentLength`, `TransferEncoding`, `Connection`, etc.) |
 | 11 | `src/uri.rs` | 3,148 | core (+`alloc`) | RFC 3986 target/authority/host/IPv4/IPv6/port/path/query parser, percent-decoding (`Decoded`), path normalization (`MAX_NORMALIZE_DEPTH`), `UriBuilder` |
-| 12 | `src/http1_encode.rs` | 547 | core (+`alloc`) | Safe HTTP/1.1 head encoder (`encode_http1_*`), `canonical_reason`, CRLF-injection prevention, `H1Stage` stack staging buffer |
+| 12 | `src/http1_encode.rs` | 582 | core (+`alloc`) | Safe HTTP/1.1 head encoder (`encode_http1_*`), `canonical_reason`, CRLF-injection prevention, `H1Stage` stack staging buffer |
 | 13 | `src/trailer_allowlist.rs` | 428 | core | `TrailerAllowlist` (`MAX_CUSTOM_ALLOWLIST`), `KnownHeader` bitmask + inline custom hash slots, `from_trailer_header` |
 | 14 | `src/range.rs` | 256 | core | `ContentRange`, `ResolvedByteRange`, `RangeError`, `parse_content_range`, `format_content_range`, SWAR decimal helpers |
 
@@ -44,7 +44,7 @@ marbhttp-header-secure (core)
 
 ## Part 2: Module-by-Module Deep Reference
 
-### 1. `src/lib.rs` (1,970 lines) — Root, `_swar`, & Character LUTs
+### 1. `src/lib.rs` (2,079 lines) — Root, `_swar`, & Character LUTs
 - **Character & Token LUTs**:
   - `CHAR_FLAGS_CONST` / `CHAR_FLAGS: [u16; 256]` (`lib.rs:777–779`): Single-byte bitmask table classifying `tchar`, `vchar`, `pchar`, `unreserved`, `sub-delims`, `ows`, `hex`, `digit`, etc., enabling branchless validation across all crates.
   - `TE_TOKEN_CHARS` / `TE_TOKEN_CHARS_STATIC` (`lib.rs:1098–1106`): Valid `Transfer-Encoding` token characters.
@@ -54,12 +54,12 @@ marbhttp-header-secure (core)
 - **Hash Seeding (`no_std` vs `std`)**: Under `std`, keyed tables seed from `std::collections::hash_map::RandomState`. Under `no_std + alloc`, `INTMAP_SEED` + `INTMAP_COUNTER` (`lib.rs:259–260`) mix stack/static addresses with an atomic counter; embedded callers without ASLR should use `HeaderMap::with_seed`.
 - **Shared Macros**: `ensure!`, `bail_if!`, `doc_struct!`, `doc_enum!`, `doc_struct_enum!`, `pub_consts!`, `impl_default!`, `pub_getters!`, `define_capsule_reader!` (reused by `marbhttp-h2` and `marbhttp-h3`).
 
-### 2. `src/types.rs` (304 lines) — Core Data Types, Limits & Error Taxonomy
+### 2. `src/types.rs` (306 lines) — Core Data Types, Limits & Error Taxonomy
 - **Wire Spans**: `#[repr(C)] pub struct Span { pub off: u32, pub len: u32 }` (8 bytes) and `#[repr(C)] pub struct Header { pub name: Span, pub value: Span }` (16 bytes). `Span::get` uses `checked_add`; `Span::as_range` uses `saturating_add` (panic-free).
 - **`HeadMeta`** (`types.rs:18–43`): Compact parser-to-validator handoff (`known_method: 0..=9`, `strict_crlf: bool`, `leading_empty_lines: u16`).
-- **`ConnectionSignals(u8)`** (`types.rs:86–135`): 3-bit bitfield (`keep-alive = 1`, `close = 2`, `upgrade = 4`) with `persists(version)`.
+- **`ConnectionSignals(u8)`** (`types.rs:87–135`): 3-bit bitfield (`keep-alive = 1`, `close = 2`, `upgrade = 4`) with `persists(version)`.
 - **`ResponseFraming`** (`types.rs:79–83`): `NoBody | ContentLength(u64) | Chunked | CloseDelimited` determined by `is_no_body_response` (`HEAD`, `1xx`, `204`, `304`, `2xx CONNECT`).
-- **`SecureConfig` Fail-Closed Defaults** (`types.rs:281–291`):
+- **`SecureConfig` Fail-Closed Defaults** (`types.rs:282–293`, hardened in PR `#819`):
 
 | Field | Default | Security Role |
 |---|---|---|
@@ -69,7 +69,9 @@ marbhttp-header-secure (core)
 | `strict_no_underscores` | `true` | Blocks CGI/proxy header-name confusion (`X_Forwarded_For`) |
 | `allow_te_list` | `false` | Rejects multi-coding TE chains unless explicitly enabled |
 | `strict_crlf` | `true` | Rejects bare `\n` / `\r` smuggling |
-| `max_leading_empty_lines` | `1` | Bounds RFC 9112 §2.2 leading CRLF tolerance |
+| `max_leading_empty_lines` | `0` | Fail-closed by default (PR `#819`); opt in via `with_allow_leading_empty_crlf(true)` or non-zero cap |
+| `allow_leading_empty_crlf` | `false` | Opt-in RFC 9112 §2.2 single leading empty CRLF tolerance (PR `#819`) |
+| `allow_missing_reason_sp` | `false` | Opt-in RFC 9112 §4 status-line without SP after 3-digit code (PR `#819`) |
 | `max_content_length` | `i64::MAX as u64` | Bounds body length against overflow |
 | `allow_any_method` | `false` | Restricts to the 9 standard RFC 9110/5789 methods |
 | `max_target` | `65_536` | Bounds request-target length |
@@ -77,9 +79,9 @@ marbhttp-header-secure (core)
 | `allow_extended_connect` | `false` | RFC 8441/9220 `:protocol` opt-in for H2/H3 |
 | `require_authority_or_host` | `false` | Enforces `:authority` or `host` in binary HTTP |
 
-- **`SecureError` Taxonomy** (`types.rs:292–304`): `Parse(ParseError)`, `TooLarge`, `DuplicateContentLength`, `DuplicateTransferEncoding`, `ContentLengthAndTransferEncoding`, `DuplicateHost`, `MissingHost`, `UnknownMethod`, `MalformedMethod`, `HostAuthorityMismatch`, `UnderscoreInHeaderName`, `MalformedContentLength`, `ContentLengthTooLarge`, `MalformedTransferEncoding`, `MalformedHost`, `MalformedRequestTarget`, `MalformedHeaderName`, `MalformedHeaderValue`, `BareLineEnding`, `UnexpectedBody`, `TooManyLeadingEmptyLines`, `ConnectionListsFramingHeader`, `TargetTooLarge`.
+- **`SecureError` Taxonomy** (`types.rs:294–306`): `Parse(ParseError)`, `TooLarge`, `DuplicateContentLength`, `DuplicateTransferEncoding`, `ContentLengthAndTransferEncoding`, `DuplicateHost`, `MissingHost`, `UnknownMethod`, `MalformedMethod`, `HostAuthorityMismatch`, `UnderscoreInHeaderName`, `MalformedContentLength`, `ContentLengthTooLarge`, `MalformedTransferEncoding`, `MalformedHost`, `MalformedRequestTarget`, `MalformedHeaderName`, `MalformedHeaderValue`, `BareLineEnding`, `UnexpectedBody`, `TooManyLeadingEmptyLines`, `ConnectionListsFramingHeader`, `TargetTooLarge`.
 
-### 3. `src/validate.rs` (1,471 lines) — Anti-Smuggling & Framing Validation
+### 3. `src/validate.rs` (1,514 lines) — Anti-Smuggling & Framing Validation
 - **`FramingState`** (`validate.rs:91+`): Incremental bitflag state machine (`FS_RESP`, `FS_NO_US`, `FS_TE_LIST`, `FS_BR`, `FS_CRLF`, `FS_CL`, `FS_TE`, `FS_HOST`, `FS_CHUNK`, `FS_H2`, `FS_H2C`, `FS_UPG`, etc.) enforcing RFC 9110/9112 request/response framing invariants:
   - Rejects **CL + TE** simultaneously (`ContentLengthAndTransferEncoding`).
   - Rejects **duplicate `Content-Length`** (even identical values unless strictly single) and **duplicate `Transfer-Encoding`** (unless `allow_te_list` is enabled and ends in a single `chunked`).
@@ -114,8 +116,8 @@ marbhttp-header-secure (core)
 ### 8. `src/extensions.rs` (408 lines, `alloc`) — Type-Map `Extensions`
 - **`Extensions`**: `Clone + Send + Sync + 'static` type-keyed extension map with inline small-buffer optimization (`SMALL_CAP`) before spilling to `KeyValTable<ExtSlot>` (`with_seed`).
 
-### 9. `src/sink.rs` (617 lines) — Zero-Alloc `ByteSink`, `StackSpillBuf` & `OffsetVecSink`
-- **`ByteSink` trait** (`sink.rs:20`): Unified write sink (`try_push`, `try_extend_from_slice`, `len`, `truncate`) implemented for `SliceSink<'a>`, `BoundedVecSink<'a>` (`alloc`), `Vec<u8>` (`alloc`), `OffsetVecSink<'a>` (`sink.rs:282`, writes relative to a `base` offset in a backing `Vec<u8>`), `StackSpillBuf<const N: usize>` (`sink.rs:327`, inline stack buffer spilling to heap `Vec<u8>`), and `DynSinkRef<'a, S>` (`sink.rs:505`, `as_dyn_sink`).
+### 9. `src/sink.rs` (705 lines) — Zero-Alloc `ByteSink`, `StageSink`, `StackSpillBuf` & `OffsetVecSink`
+- **`ByteSink` trait** (`sink.rs:20`): Unified write sink (`try_push`, `try_extend_from_slice`, `len`, `truncate`) implemented for `SliceSink<'a>`, `BoundedVecSink<'a>` (`alloc`), `Vec<u8>` (`alloc`), `OffsetVecSink<'a>` (writes relative to a `base` offset in a backing `Vec<u8>`), `StackSpillBuf<const N: usize>` (inline stack buffer spilling to heap `Vec<u8>`), `StageSink` (PR `#807` stack-buffered batching sink reducing virtual call overhead), and `DynSinkRef<'a, S>` (`as_dyn_sink`).
 - **`SinkOverflow`** (`sink.rs:7`): Zero-sized overflow error returned when a fixed or bounded buffer is full.
 - **`write_atomic`** (`sink.rs:494`): Rolls back partial writes via `truncate(start)` if an encoder closure fails mid-write, guaranteeing atomic encoding without extra scratch buffers.
 
@@ -124,12 +126,12 @@ marbhttp-header-secure (core)
 - **`decode_combined`** (`typed.rs:98`): Combines up to `MAX_COMBINED_LINES` repeated header lines.
 - **Built-in typed headers**: `Host` (`.authority()`), `ContentLength`, `TransferEncoding`, `Connection`, `LastModified`, `Expires`, `IfModifiedSince`, `IfUnmodifiedSince`, `ProxyAuthorization`, `AccessControlAllowCredentials`, `AccessControlMaxAge`, `AccessControlExposeHeaders`, `AcceptRanges`, `Location`, `Referer`, `UserAgent`, `Server`, `MaxForwards`.
 
-### 11. `src/uri.rs` (3,190 lines) — RFC 3986 URI, Authority & Path Normalization
+### 11. `src/uri.rs` (3,148 lines) — RFC 3986 URI, Authority & Path Normalization
 - **Fast validation primitives**: `swar_bad_path_fast8`, `_swar_bad_pchar8`, `parse_port_u16`, `_fast_canonical_ipv4`, `is_bare_ipv6`, `host_valid_impl`, `origin_target_fast`, `validate_target`.
 - **Zero-copy parsers**: `parse_authority`, `parse_authority_bytes`, `parse_target`, `parse_target_with_browser`, `parse_target_bytes`, `parse_path_and_query`, `QueryIter`.
 - **Percent-decoding & normalization**: `Decoded<'a>` (borrowed when no `%` escapes exist, owned otherwise), dot-segment removal bounded by `MAX_NORMALIZE_DEPTH`, `ENCODE_SAFE_MASK`, and `UriBuilder` for safe URI construction.
 
-### 12. `src/http1_encode.rs` (544 lines) — Injection-Safe HTTP/1.1 Encoder
+### 12. `src/http1_encode.rs` (582 lines) — Injection-Safe HTTP/1.1 Encoder
 - **`canonical_reason(u16)`** (`http1_encode.rs:115`): Standard RFC 9110 status reason phrases.
 - **`H1Stage<'a, S>`** (`http1_encode.rs:195`, `H1_STAGE_CAP`): Stack staging buffer reducing virtual/sink write calls.
 - **Encoders**: `encode_http1_request_head`, `encode_http1_request_head_version`, `encode_http1_response_head`, `encode_http1_response_head_version`, plus `*_map` / `*_map_version` (`alloc`) variants taking `HeaderMap`. Strictly rejects CR/LF/NUL in method, target, reason, header names, and values (`Http1EncodeError`).

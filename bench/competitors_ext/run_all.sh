@@ -61,10 +61,12 @@ main() {
     rm -f "$RESULT_DIR"/*.tsv
 
     local native_target="${BUILD_DIR}/marb-native-target"
+    local native_rf
+    native_rf="$(native_rustflags "${RUSTFLAGS:-}")"
     echo "[step] Building bench/competitors (-C target-cpu=native) and exporting payloads to ${PAYLOAD_DIR}..." >&2
     local CARGO_FLAGS=(--release --bin competitors -p bench --manifest-path "${REPO_ROOT}/Cargo.toml")
     [[ $OFFLINE -eq 1 ]] && CARGO_FLAGS+=(--offline)
-    CARGO_TARGET_DIR="${native_target}" RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C target-cpu=native" \
+    CARGO_TARGET_DIR="${native_target}" RUSTFLAGS="${native_rf}" \
         cargo build "${CARGO_FLAGS[@]}" >&2
     COMPETITORS_BIN="${native_target}/release/competitors"
     "${COMPETITORS_BIN}" --export-payloads "${PAYLOAD_DIR}"
@@ -206,7 +208,7 @@ code = "#![allow(dead_code, clippy::missing_safety_doc)]\n" + code.replace("use 
 with open(sys.argv[2], "w", encoding="utf-8") as fh:
     fh.write(code)
 PY
-                CARGO_TARGET_DIR="${BUILD_DIR}/faf-target" RUSTFLAGS="-C target-cpu=native" \
+                CARGO_TARGET_DIR="${BUILD_DIR}/faf-target" RUSTFLAGS="${native_rf}" \
                     cargo build --release --offline --manifest-path "${FAF_PROJ}/Cargo.toml" >&2
                 echo "[run]   faf..." >&2
                 "${BUILD_DIR}/faf-target/release/faf-bench" "${PAYLOAD_DIR}" > "${out_tsv}"

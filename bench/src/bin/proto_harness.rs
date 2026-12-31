@@ -205,6 +205,34 @@ items! {
         let seeds: [(&str, &[u8]); 8] = [("h1_valid.bin", b"GET /v1/items?a=1 HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive\r\n\r\n"), ("h1_smug_cl_te.bin", b"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"), ("h1_smug_h2c.bin", b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQCAAAAAAIAAAAA\r\n\r\n"), ("chunked_valid.bin", b"4;ext=1\r\nWiki\r\n0\r\nX-Sig: ok\r\n\r\n"), ("uri_ipv6.bin", b"https://[2001:db8::1]:8443/v1/items?a=1&b=2"), ("range_multi.bin", b"bytes=0-499, 500-999, -200"), ("h2_headers_frame.bin", &h2_f), ("h3_headers_frame.bin", &h3_f)];
         for (n, b) in seeds { fs::write(dir.join(n), b).map_err(|e| format!("write {n}: {e}"))?; } Ok(seeds.len())
     }
+    fn verify_h1_qpack_wire_diff() -> Result<(), String> {
+        let h1_valid = b"GET /diff/oracle?x=1 HTTP/1.1\r\nHost: oracle.example\r\nAccept: application/json\r\n\r\n";
+        let mut mh_req = marbhttp_header::span::Request::default();
+        let mh_ok = matches!(marbhttp_header::span::parse_request_secure_default(h1_valid, &mut mh_req), Ok(marbhttp_header::span::SecureStatus::Complete(_)));
+        let mut hp_hdrs = [httparse::EMPTY_HEADER; 32];
+        let mut hp_req = httparse::Request::new(&mut hp_hdrs);
+        let hp_ok = matches!(hp_req.parse(h1_valid), Ok(httparse::Status::Complete(_)));
+        let mut ntex_req = ntex_httparse::Request::default();
+        let ntex_ok = matches!(ntex_req.parse(h1_valid), Ok(ntex_httparse::Status::Complete(_)));
+        if !(mh_ok && hp_ok && ntex_ok) {
+            return Err("H1 wire diff oracle failed on valid request".into());
+        }
+        let mut qenc = QpackEncoder::new(4096, true);
+        let (mut enc_stream, mut field_sec) = (Vec::new(), Vec::new());
+        qenc.encode_field_section(
+            &[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/diff"), (b":authority", b"oracle.example"), (b"x-wire-diff", b"marbhttp-qpack")],
+            &mut field_sec,
+            Some(&mut enc_stream),
+        );
+        let mut qdec = QpackDecoder::new(4096, 16);
+        let mut qsc = QpackScratch::new();
+        qdec.feed_encoder_stream(&enc_stream).map_err(|e| format!("qpack encoder stream: {e:?}"))?;
+        qdec.decode_field_section(&field_sec, &mut qsc, 65_536).map_err(|e| format!("qpack decode: {e:?}"))?;
+        if !qsc.iter().any(|(n, v)| n == b"x-wire-diff" && v == b"marbhttp-qpack") {
+            return Err("QPACK dynamic wire diff mismatch".into());
+        }
+        Ok(())
+    }
     fn run_self_test() -> Result<(), String> {
         assert!(handle_stdin_mode("h1", b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n").is_ok() && handle_stdin_mode("h1", b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n").is_err() && handle_stdin_mode("uri", b"https://api.example.com:8443/v1?x=1").is_ok() && handle_stdin_mode("uri", b"http://evil.com\\@good.com/").is_err());
         assert_eq!((handle_stdin_mode("range", b"bytes=0-499, 500-999"), handle_stdin_mode("chunked", b"4\r\nWiki\r\n0\r\n\r\n")), (Ok(2), Ok(4)));
@@ -213,11 +241,12 @@ items! {
         verify_h3_udp_loopback()?;
         verify_h3_wt_udp_loopback()?;
         verify_httpbin_loopback()?;
+        verify_h1_qpack_wire_diff()?;
         let tmp = std::env::temp_dir().join(format!("marbhttp_proto_harness_{}", std::process::id())); let _ = fs::remove_dir_all(&tmp);
         let seeds = dump_grammar_seeds(&tmp.join("seeds"))?;
         assert_eq!((handle_stdin_mode("h2", &fs::read(tmp.join("seeds/h2_headers_frame.bin")).map_err(|e| e.to_string())?), handle_stdin_mode("h3", &fs::read(tmp.join("seeds/h3_headers_frame.bin")).map_err(|e| e.to_string())?)), (Ok(4), Ok(4)));
         let qlog_bytes = emit_qlog_trace(&tmp.join("trace.sqlog"))?; assert!(qlog_bytes > 100); let _ = fs::remove_dir_all(&tmp);
-        println!("proto_harness: PASS (stdin=6 modes, loopback_h1=4/4, loopback_h2c=4/4, loopback_h3_udp=2/2, loopback_h3_wt_udp=10/10, loopback_httpbin=4/4, grammar_seeds={seeds}, qlog_bytes={qlog_bytes})"); Ok(())
+        println!("proto_harness: PASS (stdin=6 modes, loopback_h1=4/4, loopback_h2c=4/4, loopback_h3_udp=2/2, loopback_h3_wt_udp=10/10, loopback_httpbin=4/4, wire_diff=h1+qpack, grammar_seeds={seeds}, qlog_bytes={qlog_bytes})"); Ok(())
     }
     #[derive(Debug, Clone, PartialEq, Eq)] enum ProtoCmd { Help, SelfTest, Stdin(String), TcpServer(String), H2TcpServer(String), H3UdpServer(String), HttpbinServer(String), EmitQlog(PathBuf), DumpGrammarSeeds(PathBuf) }
     fn parse_cli_args<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<ProtoCmd, String> {

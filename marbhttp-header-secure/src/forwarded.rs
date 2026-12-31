@@ -11,7 +11,7 @@
 use crate::{
     _swar, bail_if, doc_enum, ensure, eq_ascii_4, impl_error_display, is_all_vchar_sp, is_ctl_byte, is_tchar, is_tchar_byte, read_le_u64, scan_quoted_checked, scan_tchar_end,
     sink::write_atomic,
-    skip_ows, split_byte_swar, swar_bad_vchar8, trim_ows, unescape_quoted_to_sink,
+    skip_ows, split_byte_swar, trim_ows, unescape_quoted_to_sink,
     uri::{self, Authority},
     write_quoted_escaped, write_raw_quoted, write_u64_sink, ByteSink, Span, StreamCursor,
 };
@@ -591,10 +591,10 @@ impl<'a> ForwardedElement<'a> {
     pub fn parse(raw: &'a [u8]) -> Result<Self, ForwardedError> {
         parse_forwarded_step(raw, false).map(|(el, _)| el)
     }
-    #[inline]
-    fn encode_into<S: ByteSink + ?Sized>(&self, s: &mut S) -> Result<(), ForwardedError> {
+    #[inline(never)]
+    fn encode_into(&self, s: &mut dyn ByteSink) -> Result<(), ForwardedError> {
         let mut wrote = false;
-        let mut sep = |s: &mut S| -> Result<(), ForwardedError> {
+        let mut sep = |s: &mut dyn ByteSink| -> Result<(), ForwardedError> {
             if wrote {
                 s.try_push(b';')?;
             }
@@ -649,11 +649,11 @@ impl<'a> ForwardedElement<'a> {
         if out.is_unbounded() {
             out.reserve(32 + self.host.map_or(0, <[u8]>::len) + self.proto.map_or(0, <[u8]>::len) + self.extension_count as usize * 16);
         }
-        write_atomic(out, |s| self.encode_into(s))
+        write_atomic(&mut crate::sink::DynSinkRef(out), |s| self.encode_into(s))
     }
 }
 #[inline]
-fn encode_raw_quoted<S: ByteSink + ?Sized>(val: &[u8], out: &mut S) -> Result<(), ForwardedError> {
+fn encode_raw_quoted(val: &[u8], out: &mut dyn ByteSink) -> Result<(), ForwardedError> {
     write_raw_quoted(val, is_bad_ascii_qbyte, ForwardedError::InvalidSyntax, ForwardedError::InvalidSyntax, out)
 }
 #[doc = "Unescapes a parsed RFC 7239 quoted-string extension value (`quoted-pair`) into `out` without heap allocation."]
@@ -662,7 +662,7 @@ pub fn unescape_quoted<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S) -> Result<
     unescape_quoted_to_sink(raw, is_bad_ascii_qbyte, ForwardedError::InvalidSyntax, ForwardedError::InvalidSyntax, out)
 }
 #[inline]
-fn encode_param_val<S: ByteSink + ?Sized>(val: &[u8], out: &mut S) -> Result<(), ForwardedError> {
+fn encode_param_val(val: &[u8], out: &mut dyn ByteSink) -> Result<(), ForwardedError> {
     if is_tchar(val) {
         Ok(out.try_extend_from_slice(val)?)
     } else {
@@ -670,7 +670,7 @@ fn encode_param_val<S: ByteSink + ?Sized>(val: &[u8], out: &mut S) -> Result<(),
     }
 }
 #[inline]
-fn encode_node<S: ByteSink + ?Sized>(node: Node<'_>, out: &mut S) -> Result<(), ForwardedError> {
+fn encode_node(node: Node<'_>, out: &mut dyn ByteSink) -> Result<(), ForwardedError> {
     let needs_quote = matches!(node.id, NodeId::Ipv6(_)) || node.port.is_some();
     if needs_quote {
         out.try_push(b'"')?;
@@ -708,8 +708,8 @@ fn encode_node<S: ByteSink + ?Sized>(node: Node<'_>, out: &mut S) -> Result<(), 
     Ok(())
 }
 #[inline]
-fn append_with_existing<'a, S: ByteSink + ?Sized>(
-    existing: Option<&'a [u8]>, out: &mut S, mut step: impl FnMut(&'a [u8]) -> Result<Option<&'a [u8]>, ForwardedError>, write_new: impl FnOnce(&mut S) -> Result<(), ForwardedError>,
+fn append_with_existing<'a>(
+    existing: Option<&'a [u8]>, out: &mut dyn ByteSink, mut step: impl FnMut(&'a [u8]) -> Result<Option<&'a [u8]>, ForwardedError>, write_new: impl FnOnce(&mut dyn ByteSink) -> Result<(), ForwardedError>,
 ) -> Result<usize, ForwardedError> {
     let valid_existing = if let Some(trimmed) = existing.map(trim_ows).filter(|e| !e.is_empty()) {
         let mut rem = trimmed;
@@ -747,9 +747,9 @@ pub const fn parse_forwarded(input: &[u8]) -> ForwardedIter<'_> {
 #[doc = "Transactionally formats or appends a [`ForwardedElement`] hop onto an optional existing `Forwarded` value."]
 #[inline]
 pub fn append_forwarded<S: ByteSink + ?Sized>(existing: Option<&[u8]>, hop: &ForwardedElement<'_>, out: &mut S) -> Result<usize, ForwardedError> {
-    append_with_existing(existing, out, |r| parse_forwarded_step(r, true).map(|(_, nx)| nx), |s| hop.encode_into(s))
+    append_with_existing(existing, &mut crate::sink::DynSinkRef(out), |r| parse_forwarded_step(r, true).map(|(_, nx)| nx), |s| hop.encode_into(s))
 }
-#[inline(always)]
+#[inline]
 fn rsplit_byte_swar(s: &[u8], delim: u8) -> (&[u8], Option<&[u8]>) {
     let mut i = s.len();
     while i >= 8 {
@@ -890,6 +890,15 @@ where
     Ok(last_untrusted)
 }
 
+#[inline(always)]
+fn is_unescaped_quote(s: &[u8], i: usize) -> bool {
+    let (mut bs, mut j) = (0usize, i);
+    while j > 0 && s[j - 1] == b'\\' {
+        bs += 1;
+        j -= 1;
+    }
+    (bs & 1) == 0
+}
 #[inline]
 fn rsplit_forwarded_comma(s: &[u8]) -> (&[u8], Option<&[u8]>) {
     let mut i = s.len();
@@ -904,13 +913,7 @@ fn rsplit_forwarded_comma(s: &[u8]) -> (&[u8], Option<&[u8]>) {
                     if s[i] == b',' {
                         return (&s[i + 1..], Some(&s[..i]));
                     }
-                    let mut bs = 0usize;
-                    let mut j = i;
-                    while j > 0 && s[j - 1] == b'\\' {
-                        bs += 1;
-                        j -= 1;
-                    }
-                    if (bs & 1) == 0 {
+                    if is_unescaped_quote(s, i) {
                         in_quote = true;
                     }
                     break;
@@ -924,13 +927,7 @@ fn rsplit_forwarded_comma(s: &[u8]) -> (&[u8], Option<&[u8]>) {
         i -= 1;
         let b = s[i];
         if b == b'"' {
-            let mut bs = 0usize;
-            let mut j = i;
-            while j > 0 && s[j - 1] == b'\\' {
-                bs += 1;
-                j -= 1;
-            }
-            if (bs & 1) == 0 {
+            if is_unescaped_quote(s, i) {
                 in_quote = !in_quote;
             }
         } else if b == b',' && !in_quote {
@@ -1096,7 +1093,7 @@ pub fn append_x_forwarded_for<S: ByteSink + ?Sized>(existing: Option<&[u8]>, ip:
     ensure!(is_valid_xff_ip(ip), ForwardedError::InvalidNode);
     append_with_existing(
         existing,
-        out,
+        &mut crate::sink::DynSinkRef(out),
         |r| {
             ensure!(!r.is_empty(), ForwardedError::Empty);
             let (seg, nx) = split_byte_swar(r, b',');
@@ -1139,23 +1136,8 @@ pub fn encode_x_forwarded_host<S: ByteSink + ?Sized>(host: &[u8], out: &mut S) -
     write_atomic(out, |o| Ok(o.try_extend_from_slice(s)?))
 }
 #[inline(always)]
-fn scan_clean_comment(s: &[u8], mut i: usize) -> usize {
-    while i + 8 <= s.len() {
-        let w = read_le_u64(s, i);
-        let m = swar_bad_vchar8(w) | _swar::word_has_mask(w, b'(') | _swar::word_has_mask(w, b')') | _swar::word_has_mask(w, b'\\');
-        if m != 0 {
-            return i + (m.trailing_zeros() >> 3) as usize;
-        }
-        i += 8;
-    }
-    while i < s.len() {
-        let b = s[i];
-        if !(0x20..=0x7e).contains(&b) || matches!(b, b'(' | b')' | b'\\') {
-            break;
-        }
-        i += 1;
-    }
-    i
+fn scan_clean_comment(s: &[u8], i: usize) -> usize {
+    crate::scan_clean_vchar_sp_3::<b'(', b')', b'\\'>(s, i)
 }
 fn scan_comment(s: &[u8], start: usize) -> Result<usize, ForwardedError> {
     ensure!(s.get(start) == Some(&b'('), ForwardedError::InvalidVia);
@@ -1238,8 +1220,8 @@ impl<'a> ViaHop<'a> {
     pub fn parse(raw: &'a [u8]) -> Result<Self, ForwardedError> {
         parse_via_step(raw, false).map(|(hop, _)| hop)
     }
-    #[inline]
-    fn encode_into<S: ByteSink + ?Sized>(&self, s: &mut S) -> Result<(), ForwardedError> {
+    #[inline(never)]
+    fn encode_into(&self, s: &mut dyn ByteSink) -> Result<(), ForwardedError> {
         if let Some(pn) = self.protocol_name {
             ensure!(is_tchar(pn), ForwardedError::InvalidVia);
             s.try_extend_from_slice(pn)?;
@@ -1263,7 +1245,7 @@ impl<'a> ViaHop<'a> {
         if out.is_unbounded() {
             out.reserve(self.protocol_name.map_or(0, |p| p.len() + 1) + self.protocol_version.len() + 1 + self.received_by.len() + self.comment.map_or(0, |c| c.len() + 1));
         }
-        write_atomic(out, |s| self.encode_into(s))
+        write_atomic(&mut crate::sink::DynSinkRef(out), |s| self.encode_into(s))
     }
 }
 impl<'a> Iterator for ViaIter<'a> {
@@ -1282,5 +1264,5 @@ pub const fn parse_via(input: &[u8]) -> ViaIter<'_> {
 #[doc = "Transactionally formats or appends a [`ViaHop`] onto an optional existing `Via` value."]
 #[inline]
 pub fn append_via<S: ByteSink + ?Sized>(existing: Option<&[u8]>, hop: &ViaHop<'_>, out: &mut S) -> Result<usize, ForwardedError> {
-    append_with_existing(existing, out, |r| parse_via_step(r, true).map(|(_, nx)| nx), |s| hop.encode_into(s))
+    append_with_existing(existing, &mut crate::sink::DynSinkRef(out), |r| parse_via_step(r, true).map(|(_, nx)| nx), |s| hop.encode_into(s))
 }

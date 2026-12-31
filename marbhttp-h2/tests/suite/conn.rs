@@ -1690,39 +1690,7 @@ fn wave91d_priority_update_field_cap_and_self_dependency_scopes() {
     assert_eq!(collect_frames(&out_prio), vec![Frame::RstStream { stream_id: sid, error_code: ErrorCode::ProtocolError }]);
 }
 
-struct NonContiguousBoundedSink {
-    buf: Vec<u8>,
-    cap: usize,
-}
-
-impl NonContiguousBoundedSink {
-    fn new(cap: usize) -> Self {
-        Self { buf: Vec::new(), cap }
-    }
-}
-
-impl marbhttp_h2::ByteSink for NonContiguousBoundedSink {
-    fn len(&self) -> usize {
-        self.buf.len()
-    }
-    fn truncate(&mut self, len: usize) {
-        self.buf.truncate(len);
-    }
-    fn try_push(&mut self, byte: u8) -> Result<(), marbhttp_h2::SinkOverflow> {
-        if self.buf.len() >= self.cap {
-            return Err(marbhttp_h2::SinkOverflow);
-        }
-        self.buf.push(byte);
-        Ok(())
-    }
-    fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), marbhttp_h2::SinkOverflow> {
-        if self.buf.len().saturating_add(bytes.len()) > self.cap {
-            return Err(marbhttp_h2::SinkOverflow);
-        }
-        self.buf.extend_from_slice(bytes);
-        Ok(())
-    }
-}
+use super::common::NoClaimSink as NonContiguousBoundedSink;
 
 #[test]
 fn queued_goaway_under_backpressure_deduplicates_and_never_wedges() {

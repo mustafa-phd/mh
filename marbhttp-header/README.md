@@ -140,7 +140,7 @@ secure mode.
   required for HTTP/1.1 requests only, absolute/CONNECT authority ==
   Host (absolute-form with the scheme default port stripped; CONNECT
   literal), target forms, tchar-minus-underscore, strict CRLF, leading
-  empty lines capped at 1 by default, header cap (`Request` /
+  empty lines capped at 0 by default, header cap (`Request` /
   `Response`, 48 by default; `RequestN<N>` / `ResponseN<N>` for other
   capacities) mapped to `TooLarge`. Secure is slower because it adds
   framing validation to the parse. Framing always runs in a single
@@ -195,12 +195,16 @@ secure mode.
 
 ## Tests
 
-Strict API tests, plus span/lazy/secure/cache/range/cond/media/URI/resume/builder/SIMD-parity
-tests authored across `tests/suite.rs`, `tests/api_and_perf.rs`,
-`tests/cache_policy.rs`, `tests/cache_policy_alloc.rs`,
-`tests/content_and_preconditions.rs`, `tests/hot_path_opt_tests.rs`,
-`tests/lenient_simd_tests.rs`, `tests/parsers_uri_resume.rs`, `tests/builders.rs`, and `tests/simd_parity.rs`
-(run `cargo test --release -p marbhttp-header` and `cargo test --doc -p marbhttp-header`). Span API correctness is covered by
+Strict API tests, plus span/lazy/secure/batch/cache/range/cond/media/URI/resume/builder/SIMD-parity
+tests are consolidated via `tests/integration.rs` across `tests/cases/suite.rs`,
+`tests/cases/api_and_perf.rs`, `tests/cases/avx2_uri_range_security_parity.rs`,
+`tests/cases/batch_and_simd_opt.rs`, `tests/cases/builders.rs`,
+`tests/cases/cache_policy.rs`, `tests/cases/cache_policy_alloc.rs`,
+`tests/cases/content_and_preconditions.rs`, `tests/cases/fused_secure_and_errors_parity.rs`,
+`tests/cases/hot_path_opt_tests.rs`, `tests/cases/parsers_uri_resume.rs`,
+`tests/cases/perf_security_opt.rs`, `tests/cases/simd_cliffs_regression.rs`, and
+`tests/cases/simd_parity.rs` (plus 8 bounded Kani harnesses in `src/kani_proofs.rs`;
+run `cargo test --release -p marbhttp-header` and `cargo test --doc -p marbhttp-header`). Span API correctness is covered by
 differential tests (tight == scalar on method/path/headers,
 truncations, empty names at <64/=64/>64 bytes, CONNECT/Host/
 IPv6/framing cases, TRUST vs full validation), not only by

@@ -17,21 +17,53 @@ run_step() {
 check_lockfile() {
     cargo metadata --locked --format-version 1 >/dev/null
     cargo metadata --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --format-version 1 >/dev/null
+    cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 >/dev/null
+}
+
+check_standards_compliance() {
+    for doc in \
+        ref/standards/README.md \
+        ref/standards/certifications-and-security.md \
+        ref/standards/perf-and-simd-tech.md \
+        ref/standards/test-suites-and-corpora.md
+    do
+        if [ ! -s "$doc" ]; then
+            printf '[pre-push] FAILED: required standards compliance doc missing or empty: %s\n' "$doc" >&2
+            return 1
+        fi
+    done
+    bash scripts/verify_guardrails.sh --strict-provenance
 }
 
 check_rustfmt_fuzz() {
     rustfmt --config-path rustfmt.toml --check marbhttp-header/fuzz/fuzz_targets/*.rs
+    rustfmt --config-path rustfmt.toml --edition 2024 --check fuzz/fuzz_targets/*.rs
+}
+
+check_build_fuzz() {
+    cargo check --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --target-dir "${TARGET_DIR}/fuzz" --all-targets
+    cargo check --manifest-path fuzz/Cargo.toml --locked --target-dir "${TARGET_DIR}/fuzz" --all-targets
 }
 
 check_clippy_fuzz() {
     cargo clippy --no-deps --locked --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir "${TARGET_DIR}/fuzz" --all-targets -- -D warnings
+    cargo clippy --no-deps --locked --manifest-path fuzz/Cargo.toml --target-dir "${TARGET_DIR}/fuzz" --all-targets -- -D warnings
 }
 
 run_step check_lockfile
+run_step check_standards_compliance
 run_step cargo test --workspace --lib --tests --bins
 run_step bash scripts/test_debug_fast.sh --doc-only
 run_step cargo test --release --workspace --lib --tests --bins
-run_step cargo run --release -p bench --bin rfc_conformance
+if [ -n "${MH_CORPORA_DIR:-}" ]; then
+    if [ ! -d "${MH_CORPORA_DIR}" ]; then
+        printf '[pre-push] FAILED: MH_CORPORA_DIR=%s does not exist\n' "${MH_CORPORA_DIR}" >&2
+        exit 1
+    fi
+    run_step cargo run --release -p bench --bin rfc_conformance -- --corpora-dir "${MH_CORPORA_DIR}" --strict
+else
+    run_step cargo run --release -p bench --bin rfc_conformance
+fi
 run_step cargo run --release -p bench --bin sec_diff
 run_step cargo run --release -p bench --bin difffuzz -- --iters 2000
 run_step cargo run --release -p bench --bin fuzz_all -- --iters 500
@@ -79,7 +111,6 @@ if [ -z "$missing_quiche_tools" ]; then
 else
     printf '[pre-push] SKIP: marbhttp-h3 --features tokio-quiche clippy/tests (missing build tools: %s)\n' "$missing_quiche_tools"
 fi
-run_step bash scripts/verify_guardrails.sh
 competitor_test_count=0
 for s in bench/competitors_ext/test_*.sh; do
     if [ -f "$s" ]; then
@@ -93,5 +124,5 @@ if [ "$competitor_test_count" -eq 0 ]; then
 fi
 run_step python3 -B -m unittest bench/competitors_ext/test_merge_report.py
 run_step check_rustfmt_fuzz
-run_step cargo check --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --target-dir "${TARGET_DIR}/fuzz" --all-targets
+run_step check_build_fuzz
 run_step check_clippy_fuzz
