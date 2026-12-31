@@ -95,11 +95,76 @@ class TestRattleBenchmarkTools(unittest.TestCase):
             self.assertEqual(srv["get_open_latency_ms"]["p95_ms"], 0.27)
             self.assertEqual(srv["get_open_latency_ms"]["p999_ms"], 1.2)
             self.assertEqual(srv["get_open_latency_ms"]["max_ms"], 2.6)
+            self.assertEqual(srv["open_latency_ms"]["get"]["p95_ms"], 0.27)
+            self.assertEqual(srv["open_latency_ms"]["bytes"]["p50_ms"], 0.19)
+            self.assertEqual(srv["open_latency_ms"]["bytes"]["p95_ms"], 0.37)
+            self.assertEqual(srv["open_latency_ms"]["bytes"]["p99_ms"], 0.62)
+            self.assertEqual(srv["cpu_ms_per_request_get_400rps"], 0.009)
+            self.assertEqual(srv["cpu_ms_per_request"]["bytes"], 0.013)
             tail_out = out["tail_64k_1000rps"]["httpbin_mh"]
             self.assertEqual(tail_out["p95_ms"], 1.5)
             self.assertEqual(tail_out["p9999_ms"], 5.6)
             self.assertEqual(tail_out["max_ms"], 8.0)
             self.assertEqual(tail_out["pss_mb_after"], 6.4)
+
+    def test_results_parameterizes_open_rate_and_all_workloads(self):
+        bench_data = {
+            "meta": {"open_rate_rps": 1000},
+            "runs": [
+                {
+                    "variant": "httpbin_mh",
+                    "idle": {"rss_mb": 4.0, "pss_mb": 2.0, "footprint_mb": 2.0, "processes": 1},
+                    "peak": {"rss_mb": 8.0, "pss_mb": 5.0, "footprint_mb": 5.0},
+                    "workloads": {
+                        "get": {
+                            "closed": {"rps": 100000.0},
+                            "open": {"p50_ms": 0.10, "p95_ms": 0.20, "p99_ms": 0.40, "cpu_s_per_1k": 0.011},
+                        },
+                        "post-json": {
+                            "closed": {"rps": 75000.0},
+                            "open": {"p50_ms": 0.22, "p95_ms": 0.44, "p99_ms": 0.88, "cpu_s_per_1k": 0.019},
+                        },
+                        "gzip": {
+                            "closed": {"rps": 60000.0},
+                            "open": {"p50_ms": 0.30, "p95_ms": 0.55, "p99_ms": 0.95, "cpu_s_per_1k": 0.025},
+                        },
+                    },
+                }
+            ],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "bench.json").write_text(json.dumps(bench_data))
+            proc = subprocess.run(
+                [sys.executable, str(TOOLS_DIR / "results.py"), "--data", str(d)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            out = json.loads(proc.stdout)
+            srv = out["servers"]["httpbin_mh"]
+            self.assertEqual(srv["open_rate_rps"], 1000)
+            self.assertIn("cpu_ms_per_request_get_1000rps", srv)
+            self.assertEqual(srv["cpu_ms_per_request_get_1000rps"], 0.011)
+            self.assertNotIn("cpu_ms_per_request_get_400rps", srv)
+            self.assertEqual(set(srv["open_latency_ms"].keys()), {"get", "post-json", "gzip"})
+            self.assertEqual(srv["open_latency_ms"]["post-json"]["p95_ms"], 0.44)
+            self.assertEqual(srv["open_latency_ms"]["gzip"]["p99_ms"], 0.95)
+            self.assertEqual(srv["cpu_ms_per_request"]["gzip"], 0.025)
+
+    def test_bench_detect_linux_machine_arm64_fallbacks(self):
+        x86_cpuinfo = "processor\t: 0\nmodel name\t: AMD EPYC 9654\n"
+        self.assertEqual(bench.detect_linux_machine(x86_cpuinfo), "AMD EPYC 9654")
+
+        arm64_hw = "processor\t: 0\nBogoMIPS\t: 48.00\nCPU implementer\t: 0x41\nCPU part\t: 0xd0c\nHardware\t: AWS Graviton2\n"
+        self.assertEqual(bench.detect_linux_machine(arm64_hw), "AWS Graviton2")
+
+        arm64_part_only = "processor\t: 0\nBogoMIPS\t: 100.00\nCPU implementer\t: 0x41\nCPU part\t: 0xd40\n"
+        self.assertEqual(bench.detect_linux_machine(arm64_part_only), "0xd40")
+
+        with mock.patch.object(bench.platform, "processor", return_value=""), \
+             mock.patch.object(bench.platform, "machine", return_value="aarch64"):
+            self.assertEqual(bench.detect_linux_machine(""), "aarch64")
 
     def test_oha_nonzero_returncode_raises_runtime_error(self):
         failed = subprocess.CompletedProcess(args=["oha"], returncode=1, stdout="", stderr="connection refused")

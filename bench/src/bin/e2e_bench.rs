@@ -215,7 +215,7 @@ fn summarize(ctx: MetricContext, mut samples_ns: Vec<u64>, wall: Duration) -> Be
     }
 }
 
-fn validate_http1_status_2xx(head_str: &str) -> Result<u16, String> {
+fn validate_http1_status_any(head_str: &str) -> Result<u16, String> {
     let first = head_str.lines().next().unwrap_or("");
     let mut parts = first.split_whitespace();
     let ver = parts.next().unwrap_or("");
@@ -224,14 +224,50 @@ fn validate_http1_status_2xx(head_str: &str) -> Result<u16, String> {
         return Err(format!("invalid HTTP version in status line: {first}"));
     }
     let code = code_str.parse::<u16>().map_err(|_| format!("invalid status code in line: {first}"))?;
+    if !(100..600).contains(&code) {
+        return Err(format!("out-of-range HTTP status {code}: {first}"));
+    }
+    Ok(code)
+}
+
+fn validate_http1_status_2xx(head_str: &str) -> Result<u16, String> {
+    let code = validate_http1_status_any(head_str)?;
     if !(200..300).contains(&code) {
+        let first = head_str.lines().next().unwrap_or("");
         return Err(format!("non-2xx HTTP status {code}: {first}"));
     }
     Ok(code)
 }
 
-fn read_http1_response(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Result<(), String> {
+fn read_until_pos<R: Read>(stream: &mut R, buf: &mut Vec<u8>, tmp: &mut [u8], need: usize, ctx: &str) -> Result<(), String> {
+    while buf.len() < need {
+        let n = stream.read(tmp).map_err(|e| format!("{ctx}: {e}"))?;
+        if n == 0 {
+            return Err(format!("unexpected EOF during {ctx}"));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    Ok(())
+}
+
+fn find_crlf_from<R: Read>(stream: &mut R, buf: &mut Vec<u8>, tmp: &mut [u8], start: usize, ctx: &str) -> Result<usize, String> {
+    loop {
+        if let Some(rel) = buf[start..].windows(2).position(|w| w == b"\r\n") {
+            return Ok(start + rel);
+        }
+        let n = stream.read(tmp).map_err(|e| format!("{ctx}: {e}"))?;
+        if n == 0 {
+            return Err(format!("unexpected EOF during {ctx}"));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+}
+
+fn read_http1_response_from<R: Read>(stream: &mut R, buf: &mut Vec<u8>, is_head: bool, require_2xx: bool, mut decoded_body: Option<&mut Vec<u8>>) -> Result<(u16, bool), String> {
     buf.clear();
+    if let Some(out) = decoded_body.as_deref_mut() {
+        out.clear();
+    }
     let mut tmp = [0u8; 4096];
     let head_end;
     loop {
@@ -246,24 +282,72 @@ fn read_http1_response(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Result<(), 
         }
     }
     let head_str = std::str::from_utf8(&buf[..head_end]).map_err(|_| "non-utf8 response head")?;
-    let _status = validate_http1_status_2xx(head_str)?;
-    let mut content_len = 0usize;
+    let status = if require_2xx { validate_http1_status_2xx(head_str)? } else { validate_http1_status_any(head_str)? };
+    let mut content_len: Option<usize> = None;
+    let mut is_chunked = false;
+    let mut conn_close = false;
     for line in head_str.lines().skip(1) {
-        if let Some((k, v)) = line.split_once(':')
-            && k.trim().eq_ignore_ascii_case("content-length")
-        {
-            content_len = v.trim().parse::<usize>().map_err(|_| "bad content-length")?;
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            if key.eq_ignore_ascii_case("content-length") {
+                content_len = Some(v.trim().parse::<usize>().map_err(|_| "bad content-length")?);
+            } else if key.eq_ignore_ascii_case("transfer-encoding") {
+                if v.split(',').any(|tok| tok.trim().eq_ignore_ascii_case("chunked")) {
+                    is_chunked = true;
+                }
+            } else if key.eq_ignore_ascii_case("connection") && v.split(',').any(|tok| tok.trim().eq_ignore_ascii_case("close")) {
+                conn_close = true;
+            }
         }
     }
-    let total = head_end + content_len;
-    while buf.len() < total {
-        let n = stream.read(&mut tmp).map_err(|e| format!("read body: {e}"))?;
-        if n == 0 {
-            return Err("unexpected EOF reading response body".into());
-        }
-        buf.extend_from_slice(&tmp[..n]);
+    if is_head || (100..200).contains(&status) || status == 204 || status == 304 {
+        return Ok((status, conn_close));
     }
-    Ok(())
+    if is_chunked {
+        let mut cursor = head_end;
+        loop {
+            let line_end = find_crlf_from(stream, buf, &mut tmp, cursor, "read chunk size")?;
+            let size_line = std::str::from_utf8(&buf[cursor..line_end]).map_err(|_| "non-utf8 chunk size line")?;
+            let size_hex = size_line.split(';').next().unwrap_or("").trim();
+            if size_hex.is_empty() {
+                return Err("empty chunk size".into());
+            }
+            let chunk_size = usize::from_str_radix(size_hex, 16).map_err(|_| format!("invalid chunk size '{size_hex}'"))?;
+            cursor = line_end + 2;
+            if chunk_size == 0 {
+                loop {
+                    let tr_end = find_crlf_from(stream, buf, &mut tmp, cursor, "read chunk trailer")?;
+                    let empty = tr_end == cursor;
+                    cursor = tr_end + 2;
+                    if empty {
+                        break;
+                    }
+                }
+                break;
+            }
+            let chunk_end = cursor.checked_add(chunk_size).and_then(|v| v.checked_add(2)).ok_or("chunk size overflow")?;
+            read_until_pos(stream, buf, &mut tmp, chunk_end, "read chunk data")?;
+            if &buf[cursor + chunk_size..chunk_end] != b"\r\n" {
+                return Err("missing CRLF after chunk payload".into());
+            }
+            if let Some(out) = decoded_body.as_deref_mut() {
+                out.extend_from_slice(&buf[cursor..cursor + chunk_size]);
+            }
+            cursor = chunk_end;
+        }
+        return Ok((status, conn_close));
+    }
+    let body_len = content_len.unwrap_or(0);
+    let total = head_end.checked_add(body_len).ok_or("content-length overflow")?;
+    read_until_pos(stream, buf, &mut tmp, total, "read response body")?;
+    if let Some(out) = decoded_body {
+        out.extend_from_slice(&buf[head_end..total]);
+    }
+    Ok((status, conn_close))
+}
+
+fn read_http1_response(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Result<(), String> {
+    read_http1_response_from(stream, buf, false, true, None).map(|_| ())
 }
 
 fn paced_start(worker_start: Instant, worker_idx: usize, iter_idx: usize, concurrency: usize, target_rps: usize) -> Instant {
@@ -948,41 +1032,116 @@ fn run_httpbin_case(addr: SocketAddr, name: &'static str, req: &'static [u8], op
     Ok(summarize(MetricContext { name, protocol: "httpbin_mh", load_mode: if opts.target_rps > 0 { "open-loop" } else { "closed-loop" }, isolation: opts.isolation, server_pid: opts.server_pid }, all_samples, wall))
 }
 
-fn load_rattle_corpus_requests(corpus_path: &Path, limit: usize) -> Vec<Vec<u8>> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CorpusRequest {
+    family: String,
+    raw: Vec<u8>,
+    is_head: bool,
+}
+
+fn is_valid_http_method(method: &str) -> bool {
+    !method.is_empty() && method.bytes().all(|b| b.is_ascii_uppercase() || b == b'-')
+}
+
+fn load_rattle_corpus_requests(corpus_path: &Path, limit: usize) -> Vec<CorpusRequest> {
     let Ok(raw) = std::fs::read_to_string(corpus_path) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
+    let mut family_index: HashMap<String, usize> = HashMap::new();
+    let mut buckets: Vec<Vec<CorpusRequest>> = Vec::new();
     for line in raw.lines() {
-        if out.len() >= limit {
-            break;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
         }
-        let Ok(JVal::Obj(fields)) = parse_json_value(line) else {
+        let Ok(JVal::Obj(fields)) = parse_json_value(trimmed) else {
             continue;
         };
         let get_str = |k: &str| fields.iter().find(|(fk, _)| fk == k).and_then(|(_, v)| v.as_str());
+        let family = get_str("family").unwrap_or("unknown").to_string();
         let method = get_str("method").unwrap_or("GET");
         let path = get_str("path").unwrap_or("/get");
         let body = get_str("body").unwrap_or("");
-        if !matches!(method, "GET" | "POST" | "PUT" | "DELETE" | "PATCH") || !path.starts_with('/') {
+        if !is_valid_http_method(method) || !path.starts_with('/') || path.contains('\r') || path.contains('\n') {
             continue;
         }
-        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n");
+        let mut req = format!("{method} {path} HTTP/1.1\r\n");
+        let mut has_host = false;
+        if let Some(hdrs) = fields.iter().find(|(fk, _)| fk == "headers").and_then(|(_, v)| v.as_arr()) {
+            for entry in hdrs {
+                let Some(pair) = entry.as_arr() else { continue };
+                if pair.len() != 2 {
+                    continue;
+                }
+                let (Some(name), Some(val)) = (pair[0].as_str(), pair[1].as_str()) else { continue };
+                if name.is_empty() || name.contains('\r') || name.contains('\n') || val.contains('\r') || val.contains('\n') {
+                    continue;
+                }
+                if name.eq_ignore_ascii_case("connection") {
+                    continue;
+                }
+                if !body.is_empty() && name.eq_ignore_ascii_case("content-length") {
+                    continue;
+                }
+                if name.eq_ignore_ascii_case("host") {
+                    has_host = true;
+                }
+                let _ = write!(req, "{name}: {val}\r\n");
+            }
+        }
+        if !has_host {
+            req.push_str("Host: 127.0.0.1\r\n");
+        }
+        req.push_str("Connection: keep-alive\r\n");
         if !body.is_empty() {
-            let _ = write!(req, "Content-Length: {}\r\nContent-Type: text/plain\r\n", body.len());
+            let _ = write!(req, "Content-Length: {}\r\n", body.len());
         }
         req.push_str("\r\n");
         req.push_str(body);
-        out.push(req.into_bytes());
+        let item = CorpusRequest { family: family.clone(), raw: req.into_bytes(), is_head: method == "HEAD" };
+        if let Some(&idx) = family_index.get(&family) {
+            buckets[idx].push(item);
+        } else {
+            let idx = buckets.len();
+            family_index.insert(family, idx);
+            buckets.push(vec![item]);
+        }
+    }
+    let total: usize = buckets.iter().map(Vec::len).sum();
+    let cap = if limit == 0 { total } else { limit.min(total) };
+    let mut out = Vec::with_capacity(cap);
+    let mut round = 0usize;
+    while out.len() < cap {
+        let mut added = false;
+        for bucket in &buckets {
+            if let Some(item) = bucket.get(round) {
+                out.push(item.clone());
+                added = true;
+                if out.len() >= cap {
+                    break;
+                }
+            }
+        }
+        if !added {
+            break;
+        }
+        round += 1;
     }
     out
 }
 
+fn connect_rattle_stream(addr: SocketAddr) -> Result<TcpStream, String> {
+    let st = TcpStream::connect(addr).map_err(|e| format!("rattle connect: {e}"))?;
+    let _ = st.set_nodelay(true);
+    let _ = st.set_read_timeout(Some(Duration::from_secs(5)));
+    Ok(st)
+}
+
 fn run_rattle_corpus_case(addr: SocketAddr, opts: LoadOpts) -> Result<BenchMetric, String> {
     let corpus_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("rattle-benchmark").join("corpus.jsonl");
-    let mut reqs = load_rattle_corpus_requests(&corpus_path, 32);
+    let mut reqs = load_rattle_corpus_requests(&corpus_path, usize::MAX);
     if reqs.is_empty() {
-        reqs.push(b"GET /get?rattle=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n".to_vec());
+        reqs.push(CorpusRequest { family: "get".to_string(), raw: b"GET /get?rattle=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n".to_vec(), is_head: false });
     }
     let reqs = Arc::new(reqs);
     let gate = Arc::new(SyncGate::new(opts.concurrency + 1));
@@ -991,21 +1150,32 @@ fn run_rattle_corpus_case(addr: SocketAddr, opts: LoadOpts) -> Result<BenchMetri
         let reqs_w = Arc::clone(&reqs);
         let gate_w = Arc::clone(&gate);
         handles.push(thread::spawn(move || -> Result<Vec<u64>, String> {
-            let mut st = match TcpStream::connect(addr) {
+            let mut st = match connect_rattle_stream(addr) {
                 Ok(s) => s,
                 Err(e) => {
                     gate_w.abort();
-                    return Err(format!("rattle connect: {e}"));
+                    return Err(e);
                 }
             };
-            let _ = st.set_nodelay(true);
-            let _ = st.set_read_timeout(Some(Duration::from_secs(5)));
             let mut rbuf = Vec::with_capacity(8192);
             for w in 0..opts.warmup {
                 let req = &reqs_w[(worker_id + w) % reqs_w.len()];
-                if let Err(e) = st.write_all(req).map_err(|e| e.to_string()).and_then(|()| read_http1_response(&mut st, &mut rbuf)) {
-                    gate_w.abort();
-                    return Err(e);
+                match st.write_all(&req.raw).map_err(|e| e.to_string()).and_then(|()| read_http1_response_from(&mut st, &mut rbuf, req.is_head, false, None)) {
+                    Ok((_, conn_close)) => {
+                        if conn_close {
+                            st = match connect_rattle_stream(addr) {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    gate_w.abort();
+                                    return Err(e);
+                                }
+                            };
+                        }
+                    }
+                    Err(e) => {
+                        gate_w.abort();
+                        return Err(format!("rattle warmup ({}): {e}", req.family));
+                    }
                 }
             }
             if !gate_w.arrive() {
@@ -1016,9 +1186,12 @@ fn run_rattle_corpus_case(addr: SocketAddr, opts: LoadOpts) -> Result<BenchMetri
             for i in 0..opts.iters {
                 let req = &reqs_w[(worker_id + i) % reqs_w.len()];
                 let t0 = paced_start(worker_start, worker_id, i, opts.concurrency, opts.target_rps);
-                st.write_all(req).map_err(|e| e.to_string())?;
-                read_http1_response(&mut st, &mut rbuf)?;
+                st.write_all(&req.raw).map_err(|e| e.to_string())?;
+                let (_, conn_close) = read_http1_response_from(&mut st, &mut rbuf, req.is_head, false, None).map_err(|e| format!("rattle ({}): {e}", req.family))?;
                 samples.push(t0.elapsed().as_nanos() as u64);
+                if conn_close {
+                    st = connect_rattle_stream(addr)?;
+                }
             }
             Ok(samples)
         }));
@@ -1137,6 +1310,23 @@ fn format_json(cli: &E2eCli, metrics: &[BenchMetric]) -> String {
     out
 }
 
+fn format_table(metrics: &[BenchMetric]) -> String {
+    let mut out = String::with_capacity(1024);
+    let _ = writeln!(
+        out,
+        "{:<24} {:<14} {:<11} {:>8} {:>11} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9}",
+        "benchmark", "protocol", "mode", "reqs", "rps", "p50_us", "p95_us", "p99_us", "p999_us", "max_us", "srv_rss", "srv_pss", "cli_rss"
+    );
+    for m in metrics {
+        let _ = writeln!(
+            out,
+            "{:<24} {:<14} {:<11} {:>8} {:>11.1} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9} {:>9} {:>9}",
+            m.name, m.protocol, m.load_mode, m.requests, m.rps, m.p50_us, m.p95_us, m.p99_us, m.p999_us, m.max_us, m.server_rss_kib, m.server_pss_kib, m.client_rss_kib
+        );
+    }
+    out
+}
+
 fn main() -> ExitCode {
     let cli = parse_cli(std::env::args().skip(1)).unwrap_or_else(die_arg);
     if cli.help {
@@ -1154,16 +1344,7 @@ fn main() -> ExitCode {
             if cli.json {
                 println!("{}", format_json(&cli, &metrics));
             } else {
-                println!(
-                    "{:<24} {:<14} {:<11} {:>8} {:>11} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9}",
-                    "benchmark", "protocol", "mode", "reqs", "rps", "p50_us", "p95_us", "p99_us", "p999_us", "max_us", "srv_rss", "cli_rss"
-                );
-                for m in &metrics {
-                    println!(
-                        "{:<24} {:<14} {:<11} {:>8} {:>11.1} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9} {:>9}",
-                        m.name, m.protocol, m.load_mode, m.requests, m.rps, m.p50_us, m.p95_us, m.p99_us, m.p999_us, m.max_us, m.server_rss_kib, m.client_rss_kib
-                    );
-                }
+                print!("{}", format_table(&metrics));
             }
             ExitCode::SUCCESS
         }
@@ -1233,5 +1414,66 @@ mod tests {
         assert!(root.iter().any(|(k, _)| k == "server_threads"));
         let benches = root.iter().find(|(k, _)| k == "benchmarks").map(|(_, v)| v);
         assert!(matches!(benches, Some(JVal::Arr(arr)) if arr.len() == 8));
+        let table = format_table(&metrics);
+        assert!(table.contains("srv_pss"), "table output must include srv_pss column: {table}");
+    }
+
+    #[test]
+    fn rattle_corpus_loads_all_46_families_and_preserves_headers() {
+        use std::collections::HashSet;
+        let corpus_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("rattle-benchmark").join("corpus.jsonl");
+        let reqs = load_rattle_corpus_requests(&corpus_path, usize::MAX);
+        assert_eq!(reqs.len(), 505, "expected all 505 corpus entries");
+        let first_46_families: HashSet<&str> = reqs.iter().take(46).map(|r| r.family.as_str()).collect();
+        assert_eq!(first_46_families.len(), 46, "first 46 stratified requests must cover all 46 families");
+
+        // Verify real corpus headers are preserved instead of dropped
+        let first_get = std::str::from_utf8(&reqs[0].raw).expect("utf8 req");
+        assert!(first_get.contains("Host: httpbin.test\r\n"), "missing corpus Host header: {first_get}");
+        assert!(first_get.contains("User-Agent: judge/1.0\r\n"), "missing corpus User-Agent header: {first_get}");
+        assert!(first_get.contains("X-Forwarded-For: 203.0.113.9\r\n"), "missing corpus X-Forwarded-For header: {first_get}");
+        assert!(first_get.contains("Connection: keep-alive\r\n"), "missing keep-alive header: {first_get}");
+
+        // Verify POST body preserves real Content-Type rather than forcing text/plain
+        let post_req = reqs.iter().find(|r| r.family == "post").expect("post family");
+        let post_str = std::str::from_utf8(&post_req.raw).expect("utf8 post");
+        assert!(post_str.contains("Content-Type: "), "missing corpus Content-Type: {post_str}");
+        assert!(post_str.contains("Content-Length: "), "missing Content-Length: {post_str}");
+        assert!(reqs.iter().any(|r| r.family == "head" && r.is_head), "HEAD family must set is_head=true");
+    }
+
+    #[test]
+    fn http1_response_decodes_chunked_and_head_and_rejects_malformed_chunks() {
+        let mut buf = Vec::new();
+        let mut body = Vec::new();
+
+        // Multi-chunk with chunk extension and trailer headers
+        let wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: ok\r\n\r\n";
+        let mut cursor = std::io::Cursor::new(&wire[..]);
+        let (status, close) = read_http1_response_from(&mut cursor, &mut buf, false, true, Some(&mut body)).expect("chunked decode");
+        assert_eq!(status, 200);
+        assert!(!close);
+        assert_eq!(body, b"hello world");
+
+        // HEAD response with Content-Length must not read body bytes
+        let head_wire = b"HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n";
+        let mut cursor = std::io::Cursor::new(&head_wire[..]);
+        let (status, _) = read_http1_response_from(&mut cursor, &mut buf, true, true, Some(&mut body)).expect("head decode");
+        assert_eq!(status, 200);
+        assert!(body.is_empty());
+
+        // Non-2xx accepted when require_2xx=false (e.g. corpus 302/404/405), rejected when true
+        let redirect_wire = b"HTTP/1.1 302 Found\r\nLocation: /get\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let mut cursor = std::io::Cursor::new(&redirect_wire[..]);
+        let (status, close) = read_http1_response_from(&mut cursor, &mut buf, false, false, Some(&mut body)).expect("302 corpus decode");
+        assert_eq!(status, 302);
+        assert!(close);
+        let mut cursor = std::io::Cursor::new(&redirect_wire[..]);
+        assert!(read_http1_response_from(&mut cursor, &mut buf, false, true, None).is_err());
+
+        // Malformed chunk missing CRLF after payload must error
+        let bad_chunk = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcdXX0\r\n\r\n";
+        let mut cursor = std::io::Cursor::new(&bad_chunk[..]);
+        assert!(read_http1_response_from(&mut cursor, &mut buf, false, true, None).is_err());
     }
 }

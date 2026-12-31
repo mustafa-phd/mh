@@ -263,6 +263,25 @@ def version(cmd):
         return None
 
 
+def detect_linux_machine(cpuinfo_text=None):
+    """Return CPU model string from /proc/cpuinfo with safe ARM64 Linux fallbacks."""
+    if cpuinfo_text is None:
+        try:
+            cpuinfo_text = Path("/proc/cpuinfo").read_text()
+        except OSError:
+            cpuinfo_text = ""
+    for pattern in (
+        r"^model name\s*:\s*(.+)$",
+        r"^Model\s*:\s*(.+)$",
+        r"^Hardware\s*:\s*(.+)$",
+        r"^CPU part\s*:\s*(.+)$",
+    ):
+        m = re.search(pattern, cpuinfo_text, re.M)
+        if m and m.group(1).strip():
+            return m.group(1).strip()
+    return platform.processor() or platform.machine() or "unknown"
+
+
 def measure(variant, duration, rate, concurrency):
     p, proc = start(variant)
     try:
@@ -309,7 +328,7 @@ def main():
     load = os.getloadavg()
     meta = {
         "date": datetime.datetime.now().isoformat(timespec="seconds"),
-        "machine": (re.search(r"model name\s*: (.+)", Path("/proc/cpuinfo").read_text()).group(1) if LINUX
+        "machine": (detect_linux_machine() if LINUX
                     else version(["sysctl", "-n", "machdep.cpu.brand_string"])),
         "memory_gb": (os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") // 2**30 if LINUX
                       else int(version(["sysctl", "-n", "hw.memsize"]) or 0) // 2**30),

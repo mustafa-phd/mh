@@ -10,21 +10,27 @@ usage() {
     cat <<'EOF'
 Usage: run_e2e.sh [OPTIONS]
 
-Runs end-to-end loopback benchmarks for marbhttp (bench::e2e_bench) and optional
-external server stacks (axum, xitca-web, pingora, pingora-proxy, uWebSockets,
-quiche) under bench/competitors_ext/.
+Runs live end-to-end loopback benchmarks:
+  - Always runs marbhttp's live loopback suites via bench::e2e_bench
+    (HTTP/1.1 keep-alive, HTTP/2 h2c multiplexed, QUIC/H3 UDP frame roundtrip,
+    and httpbin_mh).
+  - Optionally runs live Rust competitor servers via --features
+    (axum, xitca-web, pingora + pingora-proxy upstream forwarding).
+  - Optionally runs live external C++/BoringSSL servers (--uwebsockets, --quiche)
+    when their pre-built binaries or build toolchains are available; otherwise
+    emits a [SKIP] diagnostic to stderr without substituting parser microbenchmarks.
 
 Options:
-  --iters <N>         Requests per worker (default: 200)
+  --iters <N>         Requests per worker (default: 200; 32 with --self-test unless overridden)
   --warmup <N>        Unmeasured warmup requests per worker (forwarded when specified)
-  --concurrency <N>   Concurrent workers (default: 4)
+  --concurrency <N>   Concurrent workers (default: 4; 2 with --self-test unless overridden)
   --target-rps <N>    Enable open-loop pacing at positive target RPS (forwarded to e2e_bench & e2e_servers)
   --features <LIST>   Comma-separated Cargo features for e2e_servers (e.g. axum,xitca-web,pingora)
   --rattle-benchmark  Also replay bench/rattle-benchmark/corpus.jsonl against httpbin_mh
-  --uwebsockets       Run live C++ uWebSockets HTTP/1.1 E2E server benchmark if built/present
-  --quiche            Run live Cloudflare quiche QUIC/HTTP/3 E2E server benchmark if built/present
+  --uwebsockets       Run live C++ uWebSockets HTTP/1.1 E2E server benchmark (skips if unavailable)
+  --quiche            Run live Cloudflare quiche QUIC/HTTP/3 E2E server benchmark (skips if unavailable)
   --offline           Do not fetch or build missing external C/C++/BoringSSL servers
-  --json              Emit JSON output
+  --json              Emit a single valid JSON document to stdout (merges multi-runner outputs into {"schema_version":1,"runs":[...]})
   --self-test         Run fast deterministic self-test
   -h, --help          Show this help message
 EOF
@@ -161,6 +167,7 @@ run_e2e_main() {
                 shift
                 ;;
             --features) features="${2:?missing value for --features}"; shift 2 ;;
+            --features=*) features="${1#--features=}"; shift ;;
             --rattle-benchmark) rattle_flag="--rattle-corpus"; shift ;;
             --uwebsockets) run_uws=1; shift ;;
             --quiche) run_quiche=1; shift ;;
@@ -199,8 +206,6 @@ run_e2e_main() {
     local rustflags
     rustflags="$(gate_native_rustflags "${RUSTFLAGS:-}")"
 
-    (cd "${REPO_ROOT}" && RUSTFLAGS="${rustflags}" cargo run --release -p bench --bin e2e_bench -- "${mh_args[@]}")
-
     local ext_iters="${iters}"
     local ext_concurrency="${concurrency}"
     if [[ -n "${self_test_flag}" && "${iters_set}" == "0" ]]; then
@@ -210,21 +215,91 @@ run_e2e_main() {
         ext_concurrency="2"
     fi
 
+    if [[ -z "${json_flag}" ]]; then
+        (cd "${REPO_ROOT}" && RUSTFLAGS="${rustflags}" cargo run --release -p bench --bin e2e_bench -- "${mh_args[@]}")
+
+        if [[ -n "${features}" ]]; then
+            local ext_args=(--iters "${ext_iters}" --concurrency "${ext_concurrency}")
+            [[ "${warmup_set}" == "1" ]] && ext_args+=(--warmup "${warmup}")
+            [[ -n "${target_rps}" ]] && ext_args+=(--target-rps "${target_rps}")
+            (cd "${E2E_EXT_DIR}" && RUSTFLAGS="${rustflags}" cargo run --release --features "${features}" -- "${ext_args[@]}")
+        fi
+
+        if [[ "${run_uws}" -eq 1 ]]; then
+            run_uwebsockets_e2e "${ext_iters}" "${warmup}" "${ext_concurrency}" "${target_rps}" "" "${offline}" "${rustflags}"
+        fi
+
+        if [[ "${run_quiche}" -eq 1 ]]; then
+            run_quiche_e2e "${ext_iters}" "${warmup}" "${ext_concurrency}" "${target_rps}" "" "${offline}"
+        fi
+        return 0
+    fi
+
+    local json_tmp_dir
+    json_tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/run_e2e_json.XXXXXX")"
+    local json_parts=()
+    local rc=0
+
+    local mh_out="${json_tmp_dir}/01_e2e_bench.json"
+    (cd "${REPO_ROOT}" && RUSTFLAGS="${rustflags}" cargo run --release -p bench --bin e2e_bench -- "${mh_args[@]}") > "${mh_out}" || rc=$?
+    if [[ "${rc}" -ne 0 ]]; then
+        rm -rf "${json_tmp_dir}"
+        return "${rc}"
+    fi
+    json_parts+=("${mh_out}")
+
     if [[ -n "${features}" ]]; then
         local ext_args=(--iters "${ext_iters}" --concurrency "${ext_concurrency}")
         [[ "${warmup_set}" == "1" ]] && ext_args+=(--warmup "${warmup}")
         [[ -n "${target_rps}" ]] && ext_args+=(--target-rps "${target_rps}")
-        [[ -n "${json_flag}" ]] && ext_args+=("${json_flag}")
-        (cd "${E2E_EXT_DIR}" && RUSTFLAGS="${rustflags}" cargo run --release --features "${features}" -- "${ext_args[@]}")
+        ext_args+=("${json_flag}")
+        local ext_out="${json_tmp_dir}/02_e2e_servers.json"
+        (cd "${E2E_EXT_DIR}" && RUSTFLAGS="${rustflags}" cargo run --release --features "${features}" -- "${ext_args[@]}") > "${ext_out}" || rc=$?
+        if [[ "${rc}" -ne 0 ]]; then
+            rm -rf "${json_tmp_dir}"
+            return "${rc}"
+        fi
+        json_parts+=("${ext_out}")
     fi
 
     if [[ "${run_uws}" -eq 1 ]]; then
-        run_uwebsockets_e2e "${ext_iters}" "${warmup}" "${ext_concurrency}" "${target_rps}" "${json_flag}" "${offline}" "${rustflags}"
+        local uws_out="${json_tmp_dir}/03_uwebsockets.json"
+        run_uwebsockets_e2e "${ext_iters}" "${warmup}" "${ext_concurrency}" "${target_rps}" "${json_flag}" "${offline}" "${rustflags}" > "${uws_out}" || rc=$?
+        if [[ "${rc}" -ne 0 ]]; then
+            rm -rf "${json_tmp_dir}"
+            return "${rc}"
+        fi
+        json_parts+=("${uws_out}")
     fi
 
     if [[ "${run_quiche}" -eq 1 ]]; then
-        run_quiche_e2e "${ext_iters}" "${warmup}" "${ext_concurrency}" "${target_rps}" "${json_flag}" "${offline}"
+        local quiche_out="${json_tmp_dir}/04_quiche.json"
+        run_quiche_e2e "${ext_iters}" "${warmup}" "${ext_concurrency}" "${target_rps}" "${json_flag}" "${offline}" > "${quiche_out}" || rc=$?
+        if [[ "${rc}" -ne 0 ]]; then
+            rm -rf "${json_tmp_dir}"
+            return "${rc}"
+        fi
+        json_parts+=("${quiche_out}")
     fi
+
+    python3 -B - "${json_parts[@]}" <<'PY' || rc=$?
+import json, sys
+
+docs = []
+for path in sys.argv[1:]:
+    with open(path, "r", encoding="utf-8") as fh:
+        raw = fh.read().strip()
+    if not raw:
+        continue
+    docs.append(json.loads(raw))
+
+if len(docs) == 1:
+    print(json.dumps(docs[0]))
+else:
+    print(json.dumps({"schema_version": 1, "runs": docs}))
+PY
+    rm -rf "${json_tmp_dir}"
+    return "${rc}"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
