@@ -1788,36 +1788,50 @@ const fn swar_bad_ascii_range8<const LO: u8, const SPAN: u8>(w: u64) -> u64 {
     (w | w.wrapping_sub(lo8) | w.wrapping_add(hi8)) & 0x8080_8080_8080_8080
 }
 #[inline(always)]
+fn is_zero_32(a: [u8; 32]) -> bool {
+    let mut any = 0u8;
+    for &x in &a {
+        any |= x;
+    }
+    any == 0
+}
+#[inline(always)]
+fn or_bad_range_32<const LO: u8, const SPAN: u8>(mut acc: [u8; 32], c: &[u8; 32]) -> [u8; 32] {
+    for i in 0..32 {
+        acc[i] |= c[i].wrapping_sub(LO).saturating_sub(SPAN);
+    }
+    acc
+}
+#[inline(always)]
 fn chunk32_pair_in_range<const LO: u8, const SPAN: u8>(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut bad = [0u8; 32];
     for i in 0..32 {
         bad[i] = a[i].wrapping_sub(LO).max(b[i].wrapping_sub(LO)).saturating_sub(SPAN);
     }
-    let mut any = 0u8;
-    for &x in &bad {
-        any |= x;
-    }
-    any == 0
+    is_zero_32(bad)
 }
 #[inline(never)]
 fn is_all_ascii_range_gt64<const LO: u8, const SPAN: u8>(value: &[u8]) -> bool {
-    let (chunks, rem) = value.as_chunks::<64>();
+    let (mut a0, mut a1, (chunks, rem)) = ([0u8; 32], [0u8; 32], value.as_chunks::<64>());
     for ch in chunks {
-        if let (Some(c0), Some(c1)) = (ch.first_chunk::<32>(), ch.last_chunk::<32>())
-            && !chunk32_pair_in_range::<LO, SPAN>(c0, c1)
-        {
-            return false;
+        if let (Some(c0), Some(c1)) = (ch.first_chunk::<32>(), ch.last_chunk::<32>()) {
+            a0 = or_bad_range_32::<LO, SPAN>(a0, c0);
+            a1 = or_bad_range_32::<LO, SPAN>(a1, c1);
         }
     }
-    if rem.is_empty() {
-        return true;
+    if !rem.is_empty() {
+        if let Some(r0) = rem.first_chunk::<32>() {
+            a0 = or_bad_range_32::<LO, SPAN>(a0, r0);
+        }
+        if let Some(tail) = value.last_chunk::<32>() {
+            a1 = or_bad_range_32::<LO, SPAN>(a1, tail);
+        }
     }
-    let tail = value.last_chunk::<32>();
-    match (rem.first_chunk::<32>(), tail) {
-        (Some(r0), Some(t)) => chunk32_pair_in_range::<LO, SPAN>(r0, t),
-        (None, Some(t)) => chunk32_pair_in_range::<LO, SPAN>(t, t),
-        _ => false,
+    let mut bad = [0u8; 32];
+    for i in 0..32 {
+        bad[i] = a0[i] | a1[i];
     }
+    is_zero_32(bad)
 }
 #[inline(always)]
 pub(crate) fn is_all_ascii_range<const LO: u8, const SPAN: u8>(value: &[u8]) -> bool {
@@ -1868,30 +1882,35 @@ pub(crate) fn value_uri_ref_free(value: &[u8]) -> bool {
     is_all_ascii_range::<0x21, 0x5d>(value) || value_uri_ref_free_slow(value)
 }
 #[inline(always)]
-fn chunk32_pair_relaxed_free(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut bad = 0u8;
+fn or_bad_relaxed_32(mut acc: [u8; 32], c: &[u8; 32]) -> [u8; 32] {
     for i in 0..32 {
-        let (x, y) = (a[i], b[i]);
-        bad |= u8::from(x == 0 || x == b'\r' || x == b'\n' || y == 0 || y == b'\r' || y == b'\n');
+        let b = c[i];
+        acc[i] |= u8::from(b == 0) | u8::from(b == b'\r') | u8::from(b == b'\n');
     }
-    bad == 0
+    acc
 }
 #[inline(never)]
 fn value_relaxed_free_ge32(value: &[u8]) -> bool {
-    let (chunks, rem) = value.as_chunks::<64>();
+    let (mut a0, mut a1, (chunks, rem)) = ([0u8; 32], [0u8; 32], value.as_chunks::<64>());
     for ch in chunks {
-        if let (Some(c0), Some(c1)) = (ch.first_chunk::<32>(), ch.last_chunk::<32>())
-            && !chunk32_pair_relaxed_free(c0, c1)
-        {
-            return false;
+        if let (Some(c0), Some(c1)) = (ch.first_chunk::<32>(), ch.last_chunk::<32>()) {
+            a0 = or_bad_relaxed_32(a0, c0);
+            a1 = or_bad_relaxed_32(a1, c1);
         }
     }
-    if !rem.is_empty()
-        && let (Some(a), Some(b)) = (rem.first_chunk::<32>().or_else(|| value.last_chunk::<32>()), value.last_chunk::<32>())
-    {
-        return chunk32_pair_relaxed_free(a, b);
+    if !rem.is_empty() {
+        if let Some(r0) = rem.first_chunk::<32>() {
+            a0 = or_bad_relaxed_32(a0, r0);
+        }
+        if let Some(tail) = value.last_chunk::<32>() {
+            a1 = or_bad_relaxed_32(a1, tail);
+        }
     }
-    true
+    let mut bad = [0u8; 32];
+    for i in 0..32 {
+        bad[i] = a0[i] | a1[i];
+    }
+    is_zero_32(bad)
 }
 /// True when `value` contains no NUL (`0x00`), CR (`\r`), or LF (`\n`) bytes (SIMD/SWAR).
 #[inline(always)]

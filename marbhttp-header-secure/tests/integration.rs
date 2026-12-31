@@ -46,3 +46,5 @@ mod wave110_vectored_pool_perf;
 mod wave111a_perf_compaction;
 #[path = "cases/wave112d_pool_altsvc_transcode.rs"]
 mod wave112d_pool_altsvc_transcode;
+#[path = "cases/wave112i_pool_security_and_simd.rs"]
+mod wave112i_pool_security_and_simd;
