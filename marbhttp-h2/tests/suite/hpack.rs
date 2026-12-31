@@ -2231,3 +2231,121 @@ fn hpack_warm_huffman_disabled_and_cache_clear_generation_safety() {
     dec.decode_into(&wire_plain, &mut sc, 16_384).unwrap();
     assert_eq!(sc.iter().collect::<Vec<_>>(), req_b);
 }
+
+#[test]
+fn hpack_varied_pair_early_exit_and_error_preserve_prefix_hygiene() {
+    let mut enc = HpackEncoder::new(0);
+    enc.set_use_huffman(false);
+    let mut dec = HpackDecoder::new(4096);
+    let mut sc_a = HeaderBlockScratch::new();
+    let mut sc_b = HeaderBlockScratch::new();
+
+    let mid_pad = "m".repeat(140);
+    let slot_a_hdrs: [(&[u8], &[u8]); 6] =
+        [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"same-pfx.example.com"), (b":path", b"/route-alpha-01"), (b"x-marker", mid_pad.as_bytes()), (b"x-tail", b"tail-a")];
+    let slot_b_hdrs: [(&[u8], &[u8]); 6] =
+        [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"same-pfx.example.com"), (b":path", b"/route-beta-02"), (b"x-marker", mid_pad.as_bytes()), (b"x-tail", b"tail-b")];
+
+    let mut wire_a = Vec::new();
+    let mut wire_b = Vec::new();
+    enc.encode_into(&slot_a_hdrs, &mut wire_a);
+    enc.encode_into(&slot_b_hdrs, &mut wire_b);
+
+    // Admit both slot_B and slot_A into DecCache.
+    for _ in 0..2 {
+        dec.decode_into(&wire_b, &mut sc_b, 16_384).unwrap();
+    }
+    for _ in 0..2 {
+        dec.decode_into(&wire_a, &mut sc_a, 16_384).unwrap();
+    }
+
+    let prime_a_with_b_mru = |dec: &mut HpackDecoder, sc_a: &mut HeaderBlockScratch, sc_b: &mut HeaderBlockScratch| {
+        dec.decode_into(&wire_a, sc_a, 16_384).unwrap();
+        assert_scratch_eq(sc_a, &slot_a_hdrs);
+        dec.decode_into(&wire_b, sc_b, 16_384).unwrap();
+        assert_scratch_eq(sc_b, &slot_b_hdrs);
+    };
+
+    let mut wire_a_tail = Vec::new();
+    let slot_a_tail_hdrs: [(&[u8], &[u8]); 6] =
+        [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"same-pfx.example.com"), (b":path", b"/route-alpha-01"), (b"x-marker", mid_pad.as_bytes()), (b"x-tail", b"tail-a-varied")];
+    enc.encode_into(&slot_a_tail_hdrs, &mut wire_a_tail);
+
+    // Case 1: try_decode_varied_pair hits v1 inline-overflow early Ok(false), new_vstart2 > 512 early Ok(false),
+    // and v2 inline-overflow early Ok(false) on slot_B while sc_a carries slot_A's block_stamp.
+    for (v1_len, v2_len) in [(500usize, 10usize), (360usize, 10usize), (200usize, 200usize)] {
+        prime_a_with_b_mru(&mut dec, &mut sc_a, &mut sc_b);
+        let p1 = format!("/{}", "p".repeat(v1_len));
+        let t2 = "t".repeat(v2_len);
+        let big_hdrs: [(&[u8], &[u8]); 6] =
+            [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"same-pfx.example.com"), (b":path", p1.as_bytes()), (b"x-marker", mid_pad.as_bytes()), (b"x-tail", t2.as_bytes())];
+        let mut wire_big = Vec::new();
+        enc.encode_into(&big_hdrs, &mut wire_big);
+        dec.decode_into(&wire_big, &mut sc_a, 16_384).unwrap();
+        assert_scratch_eq(&sc_a, &big_hdrs);
+
+        // Now decode a tail-varied slot_A block and verify zero prefix corruption.
+        dec.decode_into(&wire_a_tail, &mut sc_a, 16_384).unwrap();
+        assert_scratch_eq(&sc_a, &slot_a_tail_hdrs);
+    }
+
+    // Case 2: try_decode_varied_pair hits ? error (InvalidHuffman) on v1 and on v2 after mutating inline scratch,
+    // then a tail-varied slot_A block is decoded via try_decode_varied_at.
+    let build_bad_huff_pair = |bad_v1: bool| -> Vec<u8> {
+        let mut w = vec![0x82, 0x87];
+        // :authority literal without indexing (static idx 1)
+        w.push(0x01);
+        let auth = b"same-pfx.example.com";
+        encode_int(auth.len(), 7, 0x00, &mut w);
+        w.extend_from_slice(auth);
+        // :path literal without indexing (static idx 4)
+        w.push(0x04);
+        if bad_v1 {
+            // Invalid Huffman padding (0x00 is not all-1s EOS padding).
+            w.extend_from_slice(&[0x81, 0x00]);
+        } else {
+            let p = b"/route-gamma-03";
+            encode_int(p.len(), 7, 0x00, &mut w);
+            w.extend_from_slice(p);
+        }
+        // x-marker literal without indexing (exact match with slot_B)
+        enc_lit_hdr(0x00, b"x-marker", mid_pad.as_bytes(), &mut w);
+        // x-tail literal without indexing
+        w.push(0x00);
+        let tn = b"x-tail";
+        encode_int(tn.len(), 7, 0x00, &mut w);
+        w.extend_from_slice(tn);
+        if bad_v1 {
+            let tv = b"tail-c";
+            encode_int(tv.len(), 7, 0x00, &mut w);
+            w.extend_from_slice(tv);
+        } else {
+            w.extend_from_slice(&[0x81, 0x00]);
+        }
+        w
+    };
+
+    for bad_v1 in [true, false] {
+        prime_a_with_b_mru(&mut dec, &mut sc_a, &mut sc_b);
+        let bad_wire = build_bad_huff_pair(bad_v1);
+        assert_eq!(dec.decode_into(&bad_wire, &mut sc_a, 16_384), Err(H2Error::InvalidHuffman));
+        assert!(sc_a.is_empty());
+
+        dec.decode_into(&wire_a_tail, &mut sc_a, 16_384).unwrap();
+        assert_scratch_eq(&sc_a, &slot_a_tail_hdrs);
+    }
+
+    // Case 3: try_decode_varied_at spills to try_decode_varied_heap_verified and rejects via max_list,
+    // followed by a valid tail-varied slot_A block.
+    prime_a_with_b_mru(&mut dec, &mut sc_a, &mut sc_b);
+    let long_tail = "z".repeat(450);
+    let over_hdrs: [(&[u8], &[u8]); 6] =
+        [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"same-pfx.example.com"), (b":path", b"/route-beta-02"), (b"x-marker", mid_pad.as_bytes()), (b"x-tail", long_tail.as_bytes())];
+    let mut wire_over = Vec::new();
+    enc.encode_into(&over_hdrs, &mut wire_over);
+    assert_eq!(dec.decode_into(&wire_over, &mut sc_a, 600), Err(H2Error::HeaderListTooLarge));
+    assert!(sc_a.is_empty());
+
+    dec.decode_into(&wire_a_tail, &mut sc_a, 16_384).unwrap();
+    assert_scratch_eq(&sc_a, &slot_a_tail_hdrs);
+}

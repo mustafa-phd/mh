@@ -845,9 +845,7 @@ impl H2Connection {
     fn reset_for_upgrade(&mut self, config: &H2Config, clear_scratch: bool) {
         self.config = *config;
         let (enc_cap, flags) = Self::normalize_config_in_place(&mut self.config);
-        if self.hpack.dynamic_table().max_size() != self.config.header_table_size || !self.hpack.dynamic_table().is_empty() {
-            self.hpack.reset_for_upgrade(self.config.header_table_size);
-        }
+        self.hpack.reset_for_upgrade(self.config.header_table_size);
         if clear_scratch {
             self.scratch.clear();
         }
