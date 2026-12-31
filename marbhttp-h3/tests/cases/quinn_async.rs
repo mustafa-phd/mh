@@ -132,20 +132,25 @@ async fn quinn_loopback_h3_datagram_roundtrip() {
     let mut s_s4 = server.accept_request_stream().await.unwrap();
     assert!(matches!(s_s4.recv_frame().await.unwrap(), Some(QuinnH3StreamFrame::RequestHeaders(_))));
 
-    // Oversized datagram must be rejected with FrameTooLarge before allocation.
-    let max_payload = client.max_datagram_payload_size(1).unwrap();
-    assert!(matches!(client.send_datagram(1, &vec![0u8; max_payload + 1]), Err(QuinnH3Error::H3(H3Error::FrameTooLarge))));
+    // Non-client-bidi stream IDs (e.g. 1, 2, 3) must be rejected with IdError.
+    assert!(client.max_datagram_payload_size(1).is_none());
+    assert!(matches!(client.send_datagram(1, b"bad-id"), Err(QuinnH3Error::H3(H3Error::IdError))));
 
-    // quarter_stream_id = 0 -> stream_id = 0, quarter_stream_id = 1 -> stream_id = 4.
+    // Oversized datagram must be rejected with FrameTooLarge before allocation.
+    let max_payload = client.max_datagram_payload_size(4).unwrap();
+    assert!(matches!(client.send_datagram(4, &vec![0u8; max_payload + 1]), Err(QuinnH3Error::H3(H3Error::FrameTooLarge))));
+
+    // Full client-initiated bidi stream IDs (0 and 4) are used consistently across send_datagram and recv_datagram.
     client.send_datagram(0, b"h3-dgram-payload").unwrap();
     let (sid, payload) = tokio::time::timeout(Duration::from_secs(5), server.recv_datagram()).await.unwrap().unwrap();
     assert_eq!((sid, payload.as_slice()), (0, b"h3-dgram-payload".as_slice()));
 
-    client.send_datagram(1, b"h3-dgram-stream-4").unwrap();
+    client.send_datagram(4, b"h3-dgram-stream-4").unwrap();
     let (sid4, payload4) = tokio::time::timeout(Duration::from_secs(5), server.recv_datagram()).await.unwrap().unwrap();
     assert_eq!((sid4, payload4.as_slice()), (4, b"h3-dgram-stream-4".as_slice()));
 
-    server.send_datagram(1, b"h3-dgram-ack-4").unwrap();
+    // Echoing back using the stream_id returned by recv_datagram() directly must work seamlessly.
+    server.send_datagram(sid4, b"h3-dgram-ack-4").unwrap();
     let (sid2, payload2) = tokio::time::timeout(Duration::from_secs(5), client.recv_datagram()).await.unwrap().unwrap();
     assert_eq!((sid2, payload2.as_slice()), (4, b"h3-dgram-ack-4".as_slice()));
 
@@ -1107,5 +1112,294 @@ async fn quinn_wt_stream_credit_replenishment() {
         u.finish().unwrap();
     }
     srv_handle.await.unwrap();
+    pair.close_and_join().await;
+}
+
+#[tokio::test]
+async fn wave112b_wt_per_session_demux_isolation_and_split_control_replenishment() {
+    use marbhttp_h3::webtransport::{webtransport_request_headers, webtransport_response_headers};
+
+    let wt_cfg = H3Config::new()
+        .with_enable_connect_protocol(true)
+        .with_enable_h3_datagram(true)
+        .with_enable_webtransport(true)
+        .with_webtransport_max_sessions(4)
+        .with_wt_enabled(true)
+        .with_max_uni_streams(128)
+        .with_wt_max_buffered_streams(16)
+        .with_wt_initial_max_data(4096)
+        .with_wt_initial_max_streams_uni(128)
+        .with_wt_initial_max_streams_bidi(128);
+    let pair = QuinnH3Pair::established(wt_cfg, wt_cfg, true).await;
+    let client = pair.client.clone();
+    let server = pair.server.clone();
+
+    let srv_handle = tokio::spawn(async move {
+        let mut sess_a = server.accept_request_stream().await.unwrap();
+        let _ = sess_a.recv_frame().await.unwrap().unwrap();
+        sess_a.send_response(&webtransport_response_headers(), false).await.unwrap();
+        let sid_a = sess_a.stream_id();
+
+        let mut sess_b = server.accept_request_stream().await.unwrap();
+        let _ = sess_b.recv_frame().await.unwrap().unwrap();
+        sess_b.send_response(&webtransport_response_headers(), false).await.unwrap();
+        let sid_b = sess_b.stream_id();
+
+        // Do NOT accept from session A at all while session B accepts its uni & bidi streams via per-session demux.
+        let mut b_uni = tokio::time::timeout(Duration::from_secs(5), server.accept_webtransport_uni_for_session(sid_b)).await.unwrap().unwrap().expect("session B uni stream must not be starved by session A");
+        assert_eq!(b_uni.session_id(), sid_b);
+        let mut buf = [0u8; 64];
+        let mut got_uni = Vec::new();
+        while let Some(n) = b_uni.read(&mut buf).await.unwrap() {
+            got_uni.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(got_uni, b"hello-b-uni");
+
+        // Test QuinnH3WebTransportBidiStream::split() on session B.
+        let b_bidi = tokio::time::timeout(Duration::from_secs(5), server.accept_webtransport_bidi_for_session(sid_b)).await.unwrap().unwrap();
+        assert_eq!(b_bidi.session_id(), sid_b);
+        let (mut b_send, mut b_recv) = b_bidi.split();
+        let mut got_bidi = Vec::new();
+        while let Some(n) = b_recv.read(&mut buf).await.unwrap() {
+            got_bidi.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(got_bidi, b"hello-b-bidi");
+        b_send.write(b"ack-b-bidi").await.unwrap();
+        b_send.finish().unwrap();
+
+        // Verify session A still has buffered streams waiting independently.
+        let a_uni = tokio::time::timeout(Duration::from_secs(5), server.accept_webtransport_uni_for_session(sid_a)).await.unwrap().unwrap().expect("session A should still have its queued streams");
+        assert_eq!(a_uni.session_id(), sid_a);
+
+        sess_a.close_webtransport_session(0, b"a-done").await.unwrap();
+        sess_b.close_webtransport_session(0, b"b-done").await.unwrap();
+    });
+
+    let mut c_sess_a = client.open_request_stream().await.unwrap();
+    let sid_a = c_sess_a.stream_id();
+    c_sess_a.send_request(&webtransport_request_headers(b"wt.example", b"/a"), false).await.unwrap();
+    assert!(matches!(c_sess_a.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::ResponseHeaders(r) if r.status == 200));
+
+    let mut c_sess_b = client.open_request_stream().await.unwrap();
+    let sid_b = c_sess_b.stream_id();
+    c_sess_b.send_request(&webtransport_request_headers(b"wt.example", b"/b"), false).await.unwrap();
+    assert!(matches!(c_sess_b.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::ResponseHeaders(r) if r.status == 200));
+
+    // Flood session A beyond per-session queue capacity (16) without server accepting session A.
+    for _ in 0..24 {
+        let mut u = client.open_webtransport_uni(sid_a).await.unwrap();
+        let _ = u.write(b"flood-a").await;
+        let _ = u.finish();
+    }
+
+    // Session B must remain completely isolated and responsive.
+    let mut u_b = client.open_webtransport_uni(sid_b).await.unwrap();
+    u_b.write(b"hello-b-uni").await.unwrap();
+    u_b.finish().unwrap();
+
+    let b_b = client.open_webtransport_bidi(sid_b).await.unwrap();
+    let (mut b_send, mut b_recv) = b_b.split();
+    b_send.write(b"hello-b-bidi").await.unwrap();
+    b_send.finish().unwrap();
+    let mut ack = Vec::new();
+    let mut buf = [0u8; 64];
+    while let Some(n) = b_recv.read(&mut buf).await.unwrap() {
+        ack.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(ack, b"ack-b-bidi");
+
+    srv_handle.await.unwrap();
+    pair.close_and_join().await;
+}
+
+#[tokio::test]
+async fn wave112b_wt_async_flow_control_backpressure_and_split_session_control() {
+    use marbhttp_h3::webtransport::{webtransport_request_headers, webtransport_response_headers};
+
+    // Tight flow-control windows: 64 bytes data, 1 uni stream, 1 bidi stream.
+    let wt_cfg = H3Config::new()
+        .with_enable_connect_protocol(true)
+        .with_enable_h3_datagram(true)
+        .with_enable_webtransport(true)
+        .with_webtransport_max_sessions(4)
+        .with_wt_enabled(true)
+        .with_wt_initial_max_data(64)
+        .with_wt_initial_max_streams_uni(1)
+        .with_wt_initial_max_streams_bidi(1);
+    let pair = QuinnH3Pair::established(wt_cfg, wt_cfg, true).await;
+    let client = pair.client.clone();
+    let server = pair.server.clone();
+
+    let srv_handle = tokio::spawn(async move {
+        let mut sess = server.accept_request_stream().await.unwrap();
+        let _ = sess.recv_frame().await.unwrap().unwrap();
+        sess.send_response(&webtransport_response_headers(), false).await.unwrap();
+
+        // Split the session control stream! recv_capsules() must automatically flush WT_MAX_DATA / WT_MAX_STREAMS_*!
+        let (mut ctrl_send, mut ctrl_recv) = sess.split();
+        let cap_pump = tokio::spawn(async move { while matches!(ctrl_recv.recv_capsules().await, Ok(Some(_))) {} });
+
+        // Accept first uni stream and consume 128 bytes (exceeding initial 64-byte window, requiring WT_MAX_DATA replenishment).
+        let mut u1 = server.accept_webtransport_uni().await.unwrap().unwrap();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 32];
+        while let Some(n) = u1.read(&mut buf).await.unwrap() {
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(got.len(), 128);
+        drop(u1);
+
+        // Dropping u1 replenishes WT_MAX_STREAMS_UNI; accept the 2nd uni stream that was waiting in open_webtransport_uni().
+        let mut u2 = tokio::time::timeout(Duration::from_secs(5), server.accept_webtransport_uni()).await.unwrap().unwrap().unwrap();
+        let mut got2 = Vec::new();
+        while let Some(n) = u2.read(&mut buf).await.unwrap() {
+            got2.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(got2, b"second-uni");
+        drop(u2);
+
+        ctrl_send.close_webtransport_session(0, b"ok").await.unwrap();
+        cap_pump.abort();
+        let _ = cap_pump.await;
+    });
+
+    let mut c_sess = client.open_request_stream().await.unwrap();
+    let sid = c_sess.stream_id();
+    c_sess.send_request(&webtransport_request_headers(b"wt.example", b"/bp"), false).await.unwrap();
+    assert!(matches!(c_sess.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::ResponseHeaders(r) if r.status == 200));
+
+    // Pump incoming WT_MAX_DATA / WT_MAX_STREAMS_* capsules on client control stream.
+    let (_c_send, mut c_recv) = c_sess.split();
+    let c_cap_pump = tokio::spawn(async move { while matches!(c_recv.recv_capsules().await, Ok(Some(_))) {} });
+
+    // Open 1st uni stream; 2nd non-blocking try_open_webtransport_uni must immediately fail with MaxConcurrentStreamsExceeded.
+    let mut u1 = client.try_open_webtransport_uni(sid).await.unwrap();
+    assert!(matches!(client.try_open_webtransport_uni(sid).await, Err(QuinnH3Error::H3(H3Error::MaxConcurrentStreamsExceeded))));
+
+    // Exhaust the 64-byte WT_MAX_DATA window using try_write, then verify next try_write returns BodyTooLarge.
+    let chunk = [b'x'; 64];
+    u1.try_write(&chunk).await.unwrap();
+    assert!(matches!(u1.try_write(b"more").await, Err(QuinnH3Error::H3(H3Error::BodyTooLarge))));
+
+    // Async write() must wait for WT_MAX_DATA replenishment (flushed automatically by server's split recv_capsules) and succeed!
+    tokio::time::timeout(Duration::from_secs(5), u1.write(&chunk)).await.unwrap().unwrap();
+    u1.finish().unwrap();
+    drop(u1);
+
+    // Async open_webtransport_uni() must wait for WT_MAX_STREAMS_UNI replenishment and succeed!
+    let mut u2 = tokio::time::timeout(Duration::from_secs(5), client.open_webtransport_uni(sid)).await.unwrap().unwrap();
+    u2.write(b"second-uni").await.unwrap();
+    u2.finish().unwrap();
+
+    srv_handle.await.unwrap();
+    let _ = c_cap_pump.await;
+    pair.close_and_join().await;
+}
+
+#[tokio::test]
+async fn wave112b_rfc9297_datagram_drop_masque_and_0rtt_safety() {
+    use marbhttp_h3::masque::{AssignedAddress, IpAddressRange, IpCapsule, RequestedAddress};
+    use std::net::Ipv4Addr;
+
+    let cfg = H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true);
+    let pair = QuinnH3Pair::established(cfg, cfg, true).await;
+    let client = pair.client.clone();
+    let server = pair.server.clone();
+
+    // 1. RFC 9297 §2.1: raw datagram for unknown stream (stream_id = 40 -> quarter_id = 10) is silently dropped by recv_datagram.
+    let mut unknown_dg = Vec::new();
+    marbhttp_h3::encode_h3_datagram(40, b"stale-unknown", &mut unknown_dg).unwrap();
+    client.quic_connection().send_datagram(bytes::Bytes::from(unknown_dg)).unwrap();
+
+    // 2. MASQUE connect-udp + connect-ip roundtrip over QuinnH3Connection.
+    let srv_handle = tokio::spawn(async move {
+        // Accept connect-udp stream.
+        let mut udp_s = server.accept_request_stream().await.unwrap();
+        let udp_req = match udp_s.recv_frame().await.unwrap().unwrap() {
+            QuinnH3StreamFrame::RequestHeaders(r) => r,
+            other => panic!("expected connect-udp request, got {other:?}"),
+        };
+        assert_eq!(udp_req.protocol.as_deref(), Some(b"connect-udp".as_slice()));
+        udp_s.send_masque_response().await.unwrap();
+
+        // Receive MASQUE UDP datagram (the earlier unknown stream datagram must have been silently dropped).
+        let (dg_sid, ctx_id, payload) = tokio::time::timeout(Duration::from_secs(5), server.recv_masque_datagram()).await.unwrap().unwrap();
+        assert_eq!(dg_sid, udp_s.stream_id());
+        assert_eq!(ctx_id, 0);
+        assert_eq!(payload, b"udp-packet");
+        server.send_masque_datagram(dg_sid, 0, b"udp-reply").unwrap();
+
+        // Accept connect-ip stream and exchange IP capsules.
+        let mut ip_s = server.accept_request_stream().await.unwrap();
+        let ip_req = match ip_s.recv_frame().await.unwrap().unwrap() {
+            QuinnH3StreamFrame::RequestHeaders(r) => r,
+            other => panic!("expected connect-ip request, got {other:?}"),
+        };
+        assert_eq!(ip_req.protocol.as_deref(), Some(b"connect-ip".as_slice()));
+        ip_s.send_masque_response().await.unwrap();
+
+        let caps = ip_s.recv_capsules().await.unwrap().unwrap();
+        let ip_cap = caps[0].as_ip_capsule().unwrap();
+        assert!(matches!(ip_cap, IpCapsule::AddressRequest(_)));
+
+        let assign = [AssignedAddress { request_id: 1, addr: std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), prefix_len: 32 }];
+        ip_s.send_masque_address_assign(&assign, false).await.unwrap();
+        let route = [IpAddressRange { start: std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), end: std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 255)), ip_protocol: 0 }];
+        ip_s.send_masque_route_advertisement(&route, true).await.unwrap();
+    });
+
+    let mut udp_c = client.open_connect_udp(b"proxy.example", b"/.well-known/masque/udp/192.0.2.1/443/").await.unwrap();
+    assert!(matches!(udp_c.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::ResponseHeaders(r) if r.status == 200));
+    assert!(client.max_masque_datagram_payload_size(udp_c.stream_id(), 0).is_some());
+    client.send_masque_datagram(udp_c.stream_id(), 0, b"udp-packet").unwrap();
+    let (r_sid, r_ctx, r_pay) = tokio::time::timeout(Duration::from_secs(5), client.recv_masque_datagram()).await.unwrap().unwrap();
+    assert_eq!((r_sid, r_ctx, r_pay.as_slice()), (udp_c.stream_id(), 0, b"udp-reply".as_slice()));
+
+    let mut ip_c = client.open_connect_ip(b"proxy.example", b"/.well-known/masque/ip/*/*/").await.unwrap();
+    assert!(matches!(ip_c.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::ResponseHeaders(r) if r.status == 200));
+    let req_addr = [RequestedAddress { request_id: 1, addr: std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED), prefix_len: 0 }];
+    ip_c.send_masque_address_request(&req_addr, false).await.unwrap();
+    let mut saw_assign = false;
+    let mut saw_route = false;
+    while let Some(caps) = ip_c.recv_capsules().await.unwrap() {
+        for c in caps {
+            match c.as_ip_capsule().unwrap() {
+                IpCapsule::AddressAssign(_) => saw_assign = true,
+                IpCapsule::RouteAdvertisement(_) => saw_route = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_assign && saw_route);
+
+    srv_handle.await.unwrap();
+
+    // 3. Test 0-RTT confirmation race safety & rejection recovery on a fresh 0-RTT-marked connection.
+    let (_cep, _sep, c_raw, s_raw) = make_quinn_pair(b"h3", false).await;
+    let z_cfg = H3Config::new().with_zero_rtt_policy(marbhttp_h3::ZeroRttPolicy::AllowAll);
+    let c0 = QuinnH3Connection::from_0rtt(c_raw, z_cfg, H3Role::Client, 1).unwrap();
+    let s0 = QuinnH3Connection::new_server(s_raw, z_cfg).unwrap();
+    let _c0_ctrl = c0.open_control_streams().await.unwrap();
+    let _s0_ctrl = s0.open_control_streams().await.unwrap();
+    let c0_uni = spawn_uni(&c0);
+    let s0_uni = spawn_uni(&s0);
+
+    // Stream opened while 0-RTT is active snapshots is_early_data() == true across complete_0rtt().
+    let early_stream = c0.open_request_stream().await.unwrap();
+    assert!(early_stream.is_early_data());
+    let (e_send, e_recv) = early_stream.split();
+    assert!(e_send.is_early_data() && e_recv.is_early_data());
+
+    // Simulate 0-RTT rejection: complete_0rtt(false) confirms 1-RTT and cleanly reopens local control & QPACK streams.
+    c0.complete_0rtt(false).await.unwrap();
+    assert!(!c0.is_in_early_data());
+    // Previously snapshotted stream retains its true early_data value; newly opened 1-RTT stream sees false.
+    assert!(e_send.is_early_data() && e_recv.is_early_data());
+    let late_stream = c0.open_request_stream().await.unwrap();
+    assert!(!late_stream.is_early_data());
+
+    c0.close(H3ErrorCode::NoError, b"done");
+    join_driver(c0_uni).await;
+    join_driver(s0_uni).await;
     pair.close_and_join().await;
 }
