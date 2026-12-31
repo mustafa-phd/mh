@@ -31,7 +31,7 @@ use marbhttp_header_secure::{
     _swar::write_u64_slice,
     base64,
     binary_http::as_dyn_sink,
-    sfv::{self, BareItem, ListMember, SfvError},
+    sfv::{self, BareItem, ListMember, ParamEntry, SfvError},
     uri::{percent_decode_cow, percent_encode_cow, EncodeSet},
     ByteSink,
 };
@@ -1542,9 +1542,13 @@ fn encode_proxy_status_entry_into(entry: &ProxyStatusEntry<'_>, sink: &mut dyn B
         ProxyId::Token(s) => BareItem::Token(s.as_bytes()),
         ProxyId::String(s) => BareItem::String(s.as_bytes()),
     };
-    let (mut stack_b64, mut heap_b64) = ([0u8; 64], Vec::new());
-    let (mut params, mut n_params) = ([(b"".as_slice(), BareItem::Boolean(false)); 6], 0usize);
-    let mut push = |k, v| {
+
+    let mut stack_b64 = [0u8; 64];
+    let mut heap_b64 = Vec::new();
+    let mut params: [ParamEntry<'_>; 6] = [(b"", BareItem::Boolean(false)); 6];
+    let mut n_params = 0usize;
+
+    let mut push = |k: &'static [u8], v| {
         params[n_params] = (k, v);
         n_params += 1;
     };
@@ -1559,12 +1563,13 @@ fn encode_proxy_status_entry_into(entry: &ProxyStatusEntry<'_>, sink: &mut dyn B
         let b64_slice: &[u8] = if raw.is_empty() {
             b""
         } else if raw.len() <= 48 {
-            let n = base64::encode_standard(raw, &mut stack_b64);
-            &stack_b64[..n]
+            let written = base64::encode_standard(raw, &mut stack_b64);
+            &stack_b64[..written]
         } else {
-            heap_b64.resize(raw.len().div_ceil(3).checked_mul(4).ok_or(H3Error::InvalidHeaderValue)?, 0);
-            let n = base64::encode_standard(raw, &mut heap_b64);
-            &heap_b64[..n]
+            let b64_len = raw.len().div_ceil(3).checked_mul(4).ok_or(H3Error::InvalidHeaderValue)?;
+            heap_b64.resize(b64_len, 0);
+            let written = base64::encode_standard(raw, &mut heap_b64);
+            &heap_b64[..written]
         };
         push(b"next-protocol", BareItem::ByteSequence(b64_slice));
     }
@@ -1578,6 +1583,7 @@ fn encode_proxy_status_entry_into(entry: &ProxyStatusEntry<'_>, sink: &mut dyn B
     if let Some(ref rcode) = entry.rcode {
         push(b"rcode", BareItem::String(rcode.as_bytes()));
     }
+
     sfv::encode_item(bare, &params[..n_params], sink).map_err(map_proxy_status_sfv_err)?;
     Ok(())
 }
@@ -1617,17 +1623,11 @@ fn unescape_sfv_str<'a>(raw: &'a [u8]) -> Result<Cow<'a, str>, H3Error> {
     if raw.contains(&b'\\') {
         let mut buf = Vec::with_capacity(raw.len());
         sfv::unescape_string(raw, &mut buf).map_err(map_proxy_status_sfv_err)?;
-        Ok(Cow::Owned(String::from_utf8(buf).map_err(|_| H3Error::InvalidHeaderValue)?))
+        let s = String::from_utf8(buf).map_err(|_| H3Error::InvalidHeaderValue)?;
+        Ok(Cow::Owned(s))
     } else {
-        Ok(Cow::Borrowed(core::str::from_utf8(raw).map_err(|_| H3Error::InvalidHeaderValue)?))
-    }
-}
-
-fn parse_sfv_str_param<'a>(val: BareItem<'a>, allow_token: bool) -> Result<Cow<'a, str>, H3Error> {
-    match val {
-        BareItem::String(raw) => unescape_sfv_str(raw),
-        BareItem::Token(raw) if allow_token => Ok(Cow::Borrowed(core::str::from_utf8(raw).map_err(|_| H3Error::InvalidHeaderValue)?)),
-        _ => Err(H3Error::InvalidHeaderValue),
+        let s = core::str::from_utf8(raw).map_err(|_| H3Error::InvalidHeaderValue)?;
+        Ok(Cow::Borrowed(s))
     }
 }
 
@@ -1635,7 +1635,8 @@ fn parse_sfv_str_param<'a>(val: BareItem<'a>, allow_token: bool) -> Result<Cow<'
 pub fn parse_proxy_status(header_value: &[u8]) -> Result<Vec<ProxyStatusEntry<'_>>, H3Error> {
     let mut entries = Vec::new();
     for member in sfv::parse_list(header_value) {
-        let ListMember::Item(item) = member.map_err(map_proxy_status_sfv_err)? else {
+        let member = member.map_err(map_proxy_status_sfv_err)?;
+        let ListMember::Item(item) = member else {
             return Err(H3Error::InvalidHeaderValue);
         };
         let proxy = match item.bare {
@@ -1646,29 +1647,47 @@ pub fn parse_proxy_status(header_value: &[u8]) -> Result<Vec<ProxyStatusEntry<'_
         let mut entry = ProxyStatusEntry::from_id(proxy);
         for (key, val) in item.params.iter() {
             match key {
-                b"error" => match val {
-                    BareItem::Token(tok) => entry.error = ProxyErrorType::from_token(tok),
+                b"error" => {
+                    let BareItem::Token(tok) = val else {
+                        return Err(H3Error::InvalidHeaderValue);
+                    };
+                    entry.error = ProxyErrorType::from_token(tok);
+                }
+                b"next-hop" => match val {
+                    BareItem::String(raw) => entry.next_hop = Some(unescape_sfv_str(raw)?),
+                    BareItem::Token(raw) => entry.next_hop = Some(Cow::Borrowed(core::str::from_utf8(raw).map_err(|_| H3Error::InvalidHeaderValue)?)),
                     _ => return Err(H3Error::InvalidHeaderValue),
                 },
-                b"next-hop" => entry.next_hop = Some(parse_sfv_str_param(val, true)?),
                 b"next-protocol" => match val {
                     BareItem::Token(raw) => entry.next_protocol = Some(Cow::Borrowed(raw)),
-                    BareItem::ByteSequence([]) => entry.next_protocol = Some(Cow::Borrowed(&[])),
                     BareItem::ByteSequence(raw) => {
-                        let mut decoded = alloc::vec![0u8; (raw.len() / 4) * 3];
-                        let (dec_len, bad) = base64::decode_standard_ct(raw, &mut decoded).ok_or(H3Error::InvalidHeaderValue)?;
-                        bail_if!(bad != 0, H3Error::InvalidHeaderValue);
-                        decoded.truncate(dec_len);
-                        entry.next_protocol = Some(Cow::Owned(decoded));
+                        if raw.is_empty() {
+                            entry.next_protocol = Some(Cow::Borrowed(&[]));
+                        } else {
+                            let max_len = (raw.len() / 4) * 3;
+                            let mut decoded = alloc::vec![0u8; max_len];
+                            let (dec_len, bad) = base64::decode_standard_ct(raw, &mut decoded).ok_or(H3Error::InvalidHeaderValue)?;
+                            bail_if!(bad != 0, H3Error::InvalidHeaderValue);
+                            decoded.truncate(dec_len);
+                            entry.next_protocol = Some(Cow::Owned(decoded));
+                        }
                     }
                     _ => return Err(H3Error::InvalidHeaderValue),
                 },
-                b"received-status" => match val {
-                    BareItem::Integer(code) if (100..=999).contains(&code) => entry.received_status = Some(code as u16),
-                    _ => return Err(H3Error::InvalidHeaderValue),
-                },
-                b"details" => entry.details = Some(parse_sfv_str_param(val, false)?),
-                b"rcode" => entry.rcode = Some(parse_sfv_str_param(val, false)?),
+                b"received-status" => {
+                    let BareItem::Integer(code) = val else {
+                        return Err(H3Error::InvalidHeaderValue);
+                    };
+                    bail_if!(!(100..=999).contains(&code), H3Error::InvalidHeaderValue);
+                    entry.received_status = Some(code as u16);
+                }
+                b"details" | b"rcode" => {
+                    let BareItem::String(raw) = val else {
+                        return Err(H3Error::InvalidHeaderValue);
+                    };
+                    let target = if key == b"details" { &mut entry.details } else { &mut entry.rcode };
+                    *target = Some(unescape_sfv_str(raw)?);
+                }
                 _ => {}
             }
         }
