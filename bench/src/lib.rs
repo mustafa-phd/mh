@@ -1303,6 +1303,384 @@ pub mod loopback {
         ensure!(res == (true, true, true, true), "h2c loopback mismatch: {res:?}");
         srv.join().map_err(|_| "h2 tcp server thread panicked".to_string())
     }
+
+    /// Result summary of the live UDP loopback HTTP/3 + WebTransport + RFC 9297 conformance exchange.
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub struct H3WtLoopbackOutcome {
+        pub quic_settings_exchanged: bool,
+        pub h3_get_ok: bool,
+        pub h3_post_trailers_ok: bool,
+        pub wt_session_open: bool,
+        pub wt_uni_echo: bool,
+        pub wt_bidi_echo: bool,
+        pub rfc9297_datagram_echo: bool,
+        pub rfc9297_capsule_echo: bool,
+        pub wt_drain_and_close: bool,
+        pub server_clean_exit: bool,
+    }
+
+    impl H3WtLoopbackOutcome {
+        pub const fn all_passed(&self) -> bool {
+            self.quic_settings_exchanged
+                && self.h3_get_ok
+                && self.h3_post_trailers_ok
+                && self.wt_session_open
+                && self.wt_uni_echo
+                && self.wt_bidi_echo
+                && self.rfc9297_datagram_echo
+                && self.rfc9297_capsule_echo
+                && self.wt_drain_and_close
+                && self.server_clean_exit
+        }
+    }
+
+    const UDP_QUIC_DCID: [u8; 8] = *b"mh3wt001";
+    const UDP_ENV_UNI: u8 = 1;
+    const UDP_ENV_BIDI: u8 = 2;
+    const UDP_ENV_DGRAM: u8 = 3;
+    const UDP_ENV_CLOSE: u8 = 4;
+
+    struct UdpQuicTransport {
+        sock: std::net::UdpSocket,
+        peer: SocketAddr,
+        tx_buf: Vec<u8>,
+    }
+
+    impl UdpQuicTransport {
+        fn new(sock: std::net::UdpSocket, peer: SocketAddr) -> Self {
+            Self { sock, peer, tx_buf: Vec::with_capacity(2048) }
+        }
+        fn send_envelope(&mut self, kind: u8, sid: Option<u64>, fin: Option<bool>, payload: &[u8]) -> Result<usize, String> {
+            use marbhttp_h3::{encode_quic_packet_header, QuicPacketHeader};
+            self.tx_buf.clear();
+            let hdr = QuicPacketHeader::ShortOneRtt { spin_bit: false, key_phase: false, pn_len: 1, dcid: &UDP_QUIC_DCID };
+            dbg(encode_quic_packet_header(&hdr, &mut self.tx_buf))?;
+            self.tx_buf.push(kind);
+            if let Some(s) = sid {
+                self.tx_buf.extend_from_slice(&s.to_be_bytes());
+            }
+            if let Some(f) = fin {
+                self.tx_buf.push(u8::from(f));
+            }
+            self.tx_buf.extend_from_slice(payload);
+            self.sock.send_to(&self.tx_buf, self.peer).map_err(|e| format!("udp send_to: {e}"))?;
+            Ok(payload.len())
+        }
+    }
+
+    impl marbhttp_h3::transport::QuicTransport for UdpQuicTransport {
+        type Error = String;
+        fn send_uni_stream(&mut self, stream_id: u64, data: &[u8]) -> Result<usize, String> {
+            self.send_envelope(UDP_ENV_UNI, Some(stream_id), Some(false), data)
+        }
+        fn send_uni_stream_fin(&mut self, stream_id: u64, data: &[u8], fin: bool) -> Result<usize, String> {
+            self.send_envelope(UDP_ENV_UNI, Some(stream_id), Some(fin), data)
+        }
+        fn send_bidi_stream(&mut self, stream_id: u64, data: &[u8], fin: bool) -> Result<usize, String> {
+            self.send_envelope(UDP_ENV_BIDI, Some(stream_id), Some(fin), data)
+        }
+        fn close_connection(&mut self, error_code: marbhttp_h3::H3ErrorCode, reason: &[u8]) -> Result<(), String> {
+            let _ = self.send_envelope(UDP_ENV_CLOSE, Some(error_code.as_u64()), None, reason)?;
+            Ok(())
+        }
+        fn send_datagram(&mut self, data: &[u8]) -> Result<usize, String> {
+            self.send_envelope(UDP_ENV_DGRAM, None, None, data)
+        }
+        fn max_datagram_size(&self) -> Option<usize> {
+            Some(1200)
+        }
+    }
+
+    enum UdpPacket {
+        Uni { stream_id: u64, fin: bool, data: Vec<u8> },
+        Bidi { stream_id: u64, fin: bool, data: Vec<u8> },
+        Datagram(Vec<u8>),
+        Close,
+    }
+
+    fn decode_udp_quic_packet(raw: &[u8]) -> Result<UdpPacket, String> {
+        use marbhttp_h3::{parse_quic_packet_header, QuicPacketHeader};
+        let (hdr, off) = dbg(parse_quic_packet_header(raw, UDP_QUIC_DCID.len()))?;
+        ensure!(matches!(hdr, QuicPacketHeader::ShortOneRtt { dcid, .. } if dcid == UDP_QUIC_DCID), "unexpected QUIC packet header on loopback UDP");
+        let body = raw.get(off..).ok_or("missing envelope body")?;
+        let (&kind, rest) = body.split_first().ok_or("empty envelope")?;
+        match kind {
+            UDP_ENV_UNI | UDP_ENV_BIDI => {
+                ensure!(rest.len() >= 9, "truncated stream envelope");
+                let stream_id = u64::from_be_bytes(rest[..8].try_into().map_err(|_| "sid bytes")?);
+                let fin = rest[8] != 0;
+                let data = rest[9..].to_vec();
+                Ok(if kind == UDP_ENV_UNI { UdpPacket::Uni { stream_id, fin, data } } else { UdpPacket::Bidi { stream_id, fin, data } })
+            }
+            UDP_ENV_DGRAM => Ok(UdpPacket::Datagram(rest.to_vec())),
+            UDP_ENV_CLOSE => Ok(UdpPacket::Close),
+            _ => Err(format!("unknown UDP envelope kind {kind}")),
+        }
+    }
+
+    fn h3_wt_loopback_cfg(role: marbhttp_h3::H3Role) -> marbhttp_h3::H3Config {
+        marbhttp_h3::H3Config::new().with_role(role).with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_enable_webtransport(true).with_wt_enabled(true)
+    }
+
+    fn step<T, E: core::fmt::Debug>(tag: &str, r: Result<T, E>) -> Result<T, String> {
+        r.map_err(|e| format!("{tag}: {e:?}"))
+    }
+
+    /// Runs a live UDP loopback HTTP/3 + WebTransport + RFC 9297 datagram/capsule conformance session.
+    pub fn run_h3_wt_udp_loopback() -> Result<H3WtLoopbackOutcome, String> {
+        use marbhttp_h3::{
+            decode_capsule,
+            transport::{H3TransportDriver, TransportEvent},
+            Capsule, H3Connection, H3Event, H3Role,
+        };
+        let srv_sock = std::net::UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("h3 wt udp srv bind: {e}"))?;
+        let cli_sock = std::net::UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("h3 wt udp cli bind: {e}"))?;
+        let srv_addr = srv_sock.local_addr().map_err(|e| e.to_string())?;
+        let cli_addr = cli_sock.local_addr().map_err(|e| e.to_string())?;
+        srv_sock.set_read_timeout(Some(Duration::from_secs(2))).map_err(|e| e.to_string())?;
+        cli_sock.set_read_timeout(Some(Duration::from_secs(2))).map_err(|e| e.to_string())?;
+
+        let srv_handle = thread::spawn(move || -> Result<(bool, bool, bool), String> {
+            let mut tx = UdpQuicTransport::new(srv_sock, cli_addr);
+            let mut srv = H3TransportDriver::new(H3Connection::new(h3_wt_loopback_cfg(H3Role::Server)));
+            step("srv alpn", srv.process_event(&mut tx, TransportEvent::HandshakeAlpn { alpn: b"h3" }, |_, _| {}))?;
+            step("srv confirm", srv.process_event(&mut tx, TransportEvent::HandshakeConfirmed, |_, _| {}))?;
+            step("srv ctrl", srv.open_local_control_stream(&mut tx, 3))?;
+            let (mut rbuf, mut post_bodies, mut wt_uni_buf, mut wt_bidi_buf) = ([0u8; 4096], HashMap::<u64, Vec<u8>>::new(), Vec::new(), Vec::new());
+            let (mut saw_drain, mut saw_close, mut wt_uni_sent) = (false, false, false);
+            for _ in 0..64 {
+                let (n, _) = tx.sock.recv_from(&mut rbuf).map_err(|e| format!("srv udp recv: {e}"))?;
+                let pkt = decode_udp_quic_packet(&rbuf[..n])?;
+                let mut actions: Vec<(u8, u64, Vec<u8>)> = Vec::new();
+                let mut on_ev = |ev: H3Event<'_>, conn: &H3Connection| match ev {
+                    H3Event::RequestHeaders { stream_id, head, fin, .. } => {
+                        if head.method(conn.header_scratch()) == b"CONNECT" {
+                            actions.push((1, stream_id, Vec::new()));
+                        } else if fin {
+                            actions.push((2, stream_id, b"ok-marbhttp-h3".to_vec()));
+                        } else {
+                            post_bodies.insert(stream_id, Vec::new());
+                        }
+                    }
+                    H3Event::Data { stream_id, data, fin } => {
+                        if conn.is_webtransport_session(stream_id) {
+                            if let Ok((Capsule::Datagram { payload }, _)) = decode_capsule(data, 65_536) {
+                                actions.push((6, stream_id, payload.to_vec()));
+                            }
+                        } else {
+                            if let Some(b) = post_bodies.get_mut(&stream_id) {
+                                b.extend_from_slice(data);
+                            }
+                            if fin && let Some(body) = post_bodies.remove(&stream_id) {
+                                actions.push((2, stream_id, body));
+                            }
+                        }
+                    }
+                    H3Event::Trailers { stream_id } => {
+                        if let Some(body) = post_bodies.remove(&stream_id) {
+                            actions.push((2, stream_id, body));
+                        }
+                    }
+                    H3Event::WebTransportUniData { session_id, data, fin, .. } => {
+                        wt_uni_buf.extend_from_slice(data);
+                        if fin {
+                            actions.push((3, session_id, std::mem::take(&mut wt_uni_buf)));
+                        }
+                    }
+                    H3Event::WebTransportBidiData { stream_id, data, fin, .. } => {
+                        wt_bidi_buf.extend_from_slice(data);
+                        if fin {
+                            actions.push((4, stream_id, std::mem::take(&mut wt_bidi_buf)));
+                        }
+                    }
+                    H3Event::Datagram { stream_id, payload } => actions.push((5, stream_id, payload.to_vec())),
+                    H3Event::Capsule { stream_id, capsule: Capsule::Datagram { payload } } => actions.push((6, stream_id, payload.to_vec())),
+                    H3Event::WebTransportSessionDrain { session_id: 8 } => saw_drain = true,
+                    H3Event::WebTransportSessionClose { session_id: 8, error_code: 42, message: b"bye" } => saw_close = true,
+                    _ => {}
+                };
+                match pkt {
+                    UdpPacket::Uni { stream_id, fin, data } => {
+                        step("srv uni", srv.process_event(&mut tx, TransportEvent::UniStreamData { stream_id, data: &data, fin }, &mut on_ev))?;
+                    }
+                    UdpPacket::Bidi { stream_id, fin, data } => {
+                        step("srv bidi", srv.process_event(&mut tx, TransportEvent::BidiStreamData { stream_id, data: &data, fin }, &mut on_ev))?;
+                    }
+                    UdpPacket::Datagram(data) => {
+                        step("srv dgram", srv.process_event(&mut tx, TransportEvent::Datagram { data: &data }, &mut on_ev))?;
+                    }
+                    UdpPacket::Close => break,
+                }
+                for (act, id, payload) in actions {
+                    match act {
+                        1 => {
+                            step("srv resp wt", srv.send_response(&mut tx, id, &[(b":status", b"200")], None, false))?;
+                        }
+                        2 => {
+                            step("srv resp http", srv.send_response(&mut tx, id, &[(b":status", b"200")], Some(&payload), true))?;
+                        }
+                        3 => {
+                            if !wt_uni_sent {
+                                step("srv wt uni open", srv.open_webtransport_uni_stream(&mut tx, 7, id))?;
+                                wt_uni_sent = true;
+                            }
+                            step("srv wt uni data", srv.send_webtransport_uni_data(&mut tx, 7, &payload, true))?;
+                        }
+                        4 => {
+                            step("srv wt bidi data", srv.send_webtransport_bidi_data(&mut tx, id, &payload, true))?;
+                        }
+                        5 => {
+                            step("srv dgram send", srv.send_datagram(&mut tx, id, &payload))?;
+                        }
+                        6 => {
+                            step("srv capsule send", srv.send_capsule(&mut tx, id, &Capsule::Datagram { payload: &payload }, false))?;
+                        }
+                        _ => {}
+                    }
+                }
+                if saw_drain && saw_close {
+                    break;
+                }
+            }
+            Ok((saw_drain, saw_close, srv.buffered_stream_bytes() == 0))
+        });
+
+        let mut cli_tx = UdpQuicTransport::new(cli_sock, srv_addr);
+        let mut cli = H3TransportDriver::new(H3Connection::new(h3_wt_loopback_cfg(H3Role::Client)));
+        step("cli alpn", cli.process_event(&mut cli_tx, TransportEvent::HandshakeAlpn { alpn: b"h3" }, |_, _| {}))?;
+        step("cli confirm", cli.process_event(&mut cli_tx, TransportEvent::HandshakeConfirmed, |_, _| {}))?;
+        step("cli ctrl", cli.open_local_control_stream(&mut cli_tx, 2))?;
+
+        let mut out = H3WtLoopbackOutcome::default();
+        let mut rbuf = [0u8; 4096];
+        fn recv_one(cli: &mut H3TransportDriver, cli_tx: &mut UdpQuicTransport, rbuf: &mut [u8], mut on_ev: impl FnMut(H3Event<'_>, &H3Connection)) -> Result<(), String> {
+            let (n, _) = cli_tx.sock.recv_from(rbuf).map_err(|e| format!("cli udp recv: {e}"))?;
+            match decode_udp_quic_packet(&rbuf[..n])? {
+                UdpPacket::Uni { stream_id, fin, data } => step("cli uni", cli.process_event(cli_tx, TransportEvent::UniStreamData { stream_id, data: &data, fin }, &mut on_ev)),
+                UdpPacket::Bidi { stream_id, fin, data } => step("cli bidi", cli.process_event(cli_tx, TransportEvent::BidiStreamData { stream_id, data: &data, fin }, &mut on_ev)),
+                UdpPacket::Datagram(data) => step("cli dgram", cli.process_event(cli_tx, TransportEvent::Datagram { data: &data }, &mut on_ev)),
+                UdpPacket::Close => Ok(()),
+            }
+        }
+
+        // 1. Wait for server SETTINGS on control stream.
+        while !out.quic_settings_exchanged {
+            recv_one(&mut cli, &mut cli_tx, &mut rbuf, |ev, _| {
+                if matches!(ev, H3Event::Settings(_)) {
+                    out.quic_settings_exchanged = true;
+                }
+            })?;
+        }
+
+        // 2. HTTP/3 GET on stream 0 + POST with trailers on stream 4.
+        let get_hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"localhost"), (b":path", b"/health")];
+        let post_hdrs: &[(&[u8], &[u8])] = &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"localhost"), (b":path", b"/echo")];
+        step("cli get", cli.send_request(&mut cli_tx, 0, get_hdrs, None, true))?;
+        step("cli post", cli.send_request(&mut cli_tx, 4, post_hdrs, Some(b"h3-loopback-body"), false))?;
+        step("cli trailers", cli.send_trailers(&mut cli_tx, 4, &[(b"x-digest", b"ok")]))?;
+
+        let (mut get_status, mut get_body, mut post_status, mut post_body) = (0u16, Vec::new(), 0u16, Vec::new());
+        let (mut get_done, mut post_done) = (false, false);
+        while !(get_done && post_done) {
+            recv_one(&mut cli, &mut cli_tx, &mut rbuf, |ev, _| match ev {
+                H3Event::Response { stream_id: 0, head, .. } => get_status = head.status,
+                H3Event::Data { stream_id: 0, data, fin } => {
+                    get_body.extend_from_slice(data);
+                    get_done |= fin;
+                }
+                H3Event::Response { stream_id: 4, head, .. } => post_status = head.status,
+                H3Event::Data { stream_id: 4, data, fin } => {
+                    post_body.extend_from_slice(data);
+                    post_done |= fin;
+                }
+                _ => {}
+            })?;
+        }
+        out.h3_get_ok = get_status == 200 && get_body == b"ok-marbhttp-h3";
+        out.h3_post_trailers_ok = post_status == 200 && post_body == b"h3-loopback-body";
+
+        // 3. Open WebTransport session on bidi stream 8 via Extended CONNECT.
+        let wt_req: &[(&[u8], &[u8])] = &[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"localhost"), (b":path", b"/wt")];
+        step("cli wt connect", cli.send_request(&mut cli_tx, 8, wt_req, None, false))?;
+        while !out.wt_session_open {
+            recv_one(&mut cli, &mut cli_tx, &mut rbuf, |ev, conn| {
+                if matches!(ev, H3Event::Response { stream_id: 8, head, .. } if head.status == 200) && conn.is_webtransport_session(8) {
+                    out.wt_session_open = true;
+                }
+            })?;
+        }
+
+        // 4. WebTransport unidirectional stream echo.
+        step("cli wt uni open", cli.open_webtransport_uni_stream(&mut cli_tx, 6, 8))?;
+        step("cli wt uni data", cli.send_webtransport_uni_data(&mut cli_tx, 6, b"wt-uni-hello", true))?;
+        let (mut got_uni, mut uni_done) = (Vec::new(), false);
+        while !uni_done {
+            recv_one(&mut cli, &mut cli_tx, &mut rbuf, |ev, _| {
+                if let H3Event::WebTransportUniData { session_id: 8, data, fin, .. } = ev {
+                    got_uni.extend_from_slice(data);
+                    uni_done |= fin;
+                }
+            })?;
+        }
+        out.wt_uni_echo = got_uni == b"wt-uni-hello";
+
+        // 5. WebTransport bidirectional stream echo.
+        step("cli wt bidi open", cli.open_webtransport_bidi_stream(&mut cli_tx, 12, 8))?;
+        step("cli wt bidi data", cli.send_webtransport_bidi_data(&mut cli_tx, 12, b"wt-bidi-ping", true))?;
+        let (mut got_bidi, mut bidi_done) = (Vec::new(), false);
+        while !bidi_done {
+            recv_one(&mut cli, &mut cli_tx, &mut rbuf, |ev, _| {
+                if let H3Event::WebTransportBidiData { stream_id: 12, session_id: 8, data, fin } = ev {
+                    got_bidi.extend_from_slice(data);
+                    bidi_done |= fin;
+                }
+            })?;
+        }
+        out.wt_bidi_echo = got_bidi == b"wt-bidi-ping";
+
+        // 6. RFC 9297 HTTP/3 datagram echo.
+        step("cli dgram", cli.send_datagram(&mut cli_tx, 8, b"rfc9297-dgram"))?;
+        let mut got_dg = Vec::new();
+        while got_dg.is_empty() {
+            recv_one(&mut cli, &mut cli_tx, &mut rbuf, |ev, _| {
+                if let H3Event::Datagram { stream_id: 8, payload } = ev {
+                    got_dg.extend_from_slice(payload);
+                }
+            })?;
+        }
+        out.rfc9297_datagram_echo = got_dg == b"rfc9297-dgram";
+
+        // 7. RFC 9297 Capsule::Datagram echo on WebTransport session stream 8.
+        step("cli capsule dgram", cli.send_capsule(&mut cli_tx, 8, &Capsule::Datagram { payload: b"rfc9297-capsule" }, false))?;
+        let mut got_cap = Vec::new();
+        while got_cap.is_empty() {
+            recv_one(&mut cli, &mut cli_tx, &mut rbuf, |ev, _| match ev {
+                H3Event::Capsule { stream_id: 8, capsule: Capsule::Datagram { payload } } => got_cap.extend_from_slice(payload),
+                H3Event::Data { stream_id: 8, data, .. } => {
+                    if let Ok((Capsule::Datagram { payload }, _)) = decode_capsule(data, 65_536) {
+                        got_cap.extend_from_slice(payload);
+                    }
+                }
+                _ => {}
+            })?;
+        }
+        out.rfc9297_capsule_echo = got_cap == b"rfc9297-capsule";
+
+        // 8. WebTransport DRAIN + CLOSE capsules & clean server exit.
+        step("cli capsule drain", cli.send_capsule(&mut cli_tx, 8, &Capsule::DrainWebTransportSession, false))?;
+        step("cli capsule close", cli.send_capsule(&mut cli_tx, 8, &Capsule::CloseWebTransportSession { error_code: 42, message: b"bye" }, true))?;
+        let (saw_drain, saw_close, srv_clean_buf) = srv_handle.join().map_err(|_| "h3 wt udp server panicked".to_string())??;
+        out.wt_drain_and_close = saw_drain && saw_close;
+        out.server_clean_exit = srv_clean_buf && cli.buffered_stream_bytes() == 0;
+        Ok(out)
+    }
+
+    /// Verifies that every check in [`run_h3_wt_udp_loopback`] succeeded.
+    pub fn verify_h3_wt_udp_loopback() -> Result<(), String> {
+        let out = run_h3_wt_udp_loopback()?;
+        ensure!(out.all_passed(), "h3/wt udp loopback mismatch: {out:?}");
+        Ok(())
+    }
 }
 
 pub mod diff_oracle {
