@@ -97,6 +97,47 @@ fn sha512_fips_180_4_vectors_and_streaming() {
 }
 
 #[test]
+fn sha256_and_sha512_oneshot_matches_streaming_boundaries_and_large_payloads() {
+    let mut payload = [0u8; 65_536];
+    for (i, b) in payload.iter_mut().enumerate() {
+        *b = (i.wrapping_mul(131).wrapping_add(17) & 0xff) as u8;
+    }
+
+    // Exhaustive lengths 0..=260 cover every SHA-256 (55/56/63/64/65/119/120/128)
+    // and SHA-512 (111/112/127/128/129/239/240/256) block and padding boundary.
+    for len in 0..=260usize {
+        let slice = &payload[..len];
+        let mut h256 = Sha256::new();
+        for chunk in slice.chunks(19) {
+            h256.update(chunk);
+        }
+        assert_eq!(Sha256::digest(slice), h256.finalize(), "sha256 mismatch at len={len}");
+
+        let mut h512 = Sha512::new();
+        for chunk in slice.chunks(29) {
+            h512.update(chunk);
+        }
+        assert_eq!(Sha512::digest(slice), h512.finalize(), "sha512 mismatch at len={len}");
+    }
+
+    // Multi-kilobyte through 65,536-byte payloads with irregular streaming chunk sizes.
+    for &len in &[511usize, 512, 1023, 1024, 1025, 4095, 4096, 16_383, 16_384, 16_385, 65_535, 65_536] {
+        let slice = &payload[..len];
+        let mut h256 = Sha256::new();
+        for chunk in slice.chunks(97) {
+            h256.update(chunk);
+        }
+        assert_eq!(Sha256::digest(slice), h256.finalize(), "sha256 mismatch at len={len}");
+
+        let mut h512 = Sha512::new();
+        for chunk in slice.chunks(193) {
+            h512.update(chunk);
+        }
+        assert_eq!(Sha512::digest(slice), h512.finalize(), "sha512 mismatch at len={len}");
+    }
+}
+
+#[test]
 fn rfc9530_sfv_formatting_and_want_negotiation_no_std() {
     // RFC 9530 §2 example: b"{\"hello\": [42, 42]}"
     let payload = b"{\"hello\": [42, 42]}";
