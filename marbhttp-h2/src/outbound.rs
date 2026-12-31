@@ -2,7 +2,7 @@
 
 use crate::{
     error::H2Error,
-    frame::{encode_frame, Frame},
+    frame::{encode_frame, Frame, StreamPriority},
     hpack::{HpackEncoder, IndexingMode},
     validate::map_err,
 };
@@ -11,6 +11,46 @@ use marbhttp_header_secure::{
     binary_http::{write_atomic, OutboundHeaderValidator, OutboundMode, RequestMethod},
     ByteSink, HeaderMap, SecureConfig, SecureError,
 };
+
+const PRIO_HAS_URGENCY: u8 = 1 << 3;
+const PRIO_INCREMENTAL: u8 = 1 << 4;
+const PRIO_HAS_INCREMENTAL: u8 = 1 << 5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OutboundPriority(u8);
+
+impl OutboundPriority {
+    pub(crate) const EMPTY: Self = Self(0);
+
+    #[inline(always)]
+    pub(crate) const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline(always)]
+    pub(crate) const fn apply(self, base: StreamPriority) -> StreamPriority {
+        let urgency = if (self.0 & PRIO_HAS_URGENCY) != 0 { self.0 & 0x07 } else { base.urgency };
+        let incremental = if (self.0 & PRIO_HAS_INCREMENTAL) != 0 { (self.0 & PRIO_INCREMENTAL) != 0 } else { base.incremental };
+        StreamPriority::new(urgency, incremental)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn merge_field(&mut self, value: &[u8]) {
+        let mut lo = StreamPriority::new(0, false);
+        if lo.merge(value).is_none() {
+            return;
+        }
+        let mut hi = StreamPriority::new(7, true);
+        let _ = hi.merge(value);
+        if lo.urgency == hi.urgency {
+            self.0 = (self.0 & !0x07) | (lo.urgency & 0x07) | PRIO_HAS_URGENCY;
+        }
+        if lo.incremental == hi.incremental {
+            self.0 = (self.0 & !PRIO_INCREMENTAL) | if lo.incremental { PRIO_INCREMENTAL } else { 0 } | PRIO_HAS_INCREMENTAL;
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct OutboundEncoder {
@@ -54,11 +94,12 @@ pub(crate) struct H2OutboundMeta {
     pub(crate) status: u16,
     pub(crate) content_length: Option<u64>,
     pub(crate) is_ext_connect: bool,
+    pub(crate) priority: OutboundPriority,
     pub(crate) total_list_size: u32,
 }
 
 impl H2OutboundMeta {
-    pub(crate) const EMPTY: Self = Self { method: RequestMethod::Other, status: 0, content_length: None, is_ext_connect: false, total_list_size: 0 };
+    pub(crate) const EMPTY: Self = Self { method: RequestMethod::Other, status: 0, content_length: None, is_ext_connect: false, priority: OutboundPriority::EMPTY, total_list_size: 0 };
 }
 
 pub(crate) struct H2OutboundValidator<'a, 'c> {
@@ -66,6 +107,7 @@ pub(crate) struct H2OutboundValidator<'a, 'c> {
     kind: H2OutboundKind,
     cfg: &'c SecureConfig,
     max_list: Option<u32>,
+    priority: OutboundPriority,
 }
 
 impl<'a, 'c> H2OutboundValidator<'a, 'c> {
@@ -81,7 +123,7 @@ impl<'a, 'c> H2OutboundValidator<'a, 'c> {
             Some(allow) => OutboundHeaderValidator::new(mode).with_allow_extended_connect(allow),
             None => OutboundHeaderValidator::new(mode),
         };
-        Self { inner, kind, cfg, max_list }
+        Self { inner, kind, cfg, max_list, priority: OutboundPriority::EMPTY }
     }
     #[inline]
     pub(crate) fn push(&mut self, name: &[u8], value: &'a [u8]) -> Result<(), H2Error> {
@@ -93,7 +135,11 @@ impl<'a, 'c> H2OutboundValidator<'a, 'c> {
             }
             return self.inner.push(name, value, self.cfg).map_err(map_err);
         }
-        self.inner.push_regular(name, value, false, false, self.cfg).map_err(map_err)
+        self.inner.push_regular(name, value, false, false, self.cfg).map_err(map_err)?;
+        if name == b"priority" && !matches!(self.kind, H2OutboundKind::Trailers | H2OutboundKind::Response { informational: true, .. }) {
+            self.priority.merge_field(value);
+        }
+        Ok(())
     }
     #[inline]
     pub(crate) fn finish(&self) -> Result<H2OutboundMeta, H2Error> {
@@ -101,18 +147,20 @@ impl<'a, 'c> H2OutboundValidator<'a, 'c> {
         ensure!(self.max_list.is_none_or(|lim| s.total_list_size <= lim as usize), H2Error::HeaderListTooLarge);
         let total_list_size = s.total_list_size.min(u32::MAX as usize) as u32;
         match self.kind {
-            H2OutboundKind::Request { .. } => Ok(H2OutboundMeta { method: s.method.unwrap_or(RequestMethod::Other), status: 0, content_length: s.content_length, is_ext_connect: s.is_extended_connect, total_list_size }),
+            H2OutboundKind::Request { .. } => {
+                Ok(H2OutboundMeta { method: s.method.unwrap_or(RequestMethod::Other), status: 0, content_length: s.content_length, is_ext_connect: s.is_extended_connect, priority: self.priority, total_list_size })
+            }
             H2OutboundKind::PushPromise => {
                 ensure!(s.content_length.is_none(), H2Error::ProtocolError);
-                Ok(H2OutboundMeta { method: s.method.unwrap_or(RequestMethod::Other), status: 0, content_length: None, is_ext_connect: false, total_list_size })
+                Ok(H2OutboundMeta { method: s.method.unwrap_or(RequestMethod::Other), status: 0, content_length: None, is_ext_connect: false, priority: self.priority, total_list_size })
             }
             H2OutboundKind::Response { informational, is_connect } => {
                 let status = s.status.unwrap_or(0);
                 ensure!(if informational { status < 200 } else { status >= 200 }, H2Error::InvalidPseudoHeader);
                 ensure!(!(is_connect && status < 300 && s.content_length.is_some()), H2Error::HeaderSecurity(SecureError::UnexpectedBody));
-                Ok(H2OutboundMeta { method: RequestMethod::Other, status, content_length: s.content_length, is_ext_connect: false, total_list_size })
+                Ok(H2OutboundMeta { method: RequestMethod::Other, status, content_length: s.content_length, is_ext_connect: false, priority: self.priority, total_list_size })
             }
-            H2OutboundKind::Trailers => Ok(H2OutboundMeta { method: RequestMethod::Other, status: 0, content_length: None, is_ext_connect: false, total_list_size }),
+            H2OutboundKind::Trailers => Ok(H2OutboundMeta { method: RequestMethod::Other, status: 0, content_length: None, is_ext_connect: false, priority: OutboundPriority::EMPTY, total_list_size }),
         }
     }
 }
