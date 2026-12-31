@@ -303,7 +303,7 @@ impl SecWebSocketKey {
         Self(out)
     }
 }
-static WS_GUID_WORDS: [u32; 10] = {
+static WS_GUID_WORDS: crate::Aligned64<[u32; 10]> = crate::Aligned64({
     let mut w = [0u32; 10];
     let mut i = 0usize;
     while i < 9 {
@@ -312,7 +312,7 @@ static WS_GUID_WORDS: [u32; 10] = {
     }
     w[9] = 0x8000_0000;
     w
-};
+});
 static WS_ACCEPT_W1_K: crate::Aligned64<[u32; 80]> = crate::Aligned64({
     let mut w = [0u32; 80];
     w[15] = 0x0000_01E0;
@@ -420,7 +420,7 @@ fn sha1_ws_accept_digest(key: &[u8; 24]) -> [u8; 20] {
     for i in 0..6 {
         w0[i] = u32::from_be_bytes([key[i * 4], key[i * 4 + 1], key[i * 4 + 2], key[i * 4 + 3]]);
     }
-    w0[6..16].copy_from_slice(&WS_GUID_WORDS);
+    w0[6..16].copy_from_slice(&WS_GUID_WORDS.0);
     let mut state = [0x6745_2301u32, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
     sha1_compress_block0(&mut state, &mut w0);
     sha1_compress_precomputed(&mut state, &WS_ACCEPT_W1_K);

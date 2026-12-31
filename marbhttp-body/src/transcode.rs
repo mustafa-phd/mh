@@ -249,21 +249,8 @@ pub fn is_compressible_content_type(content_type: &[u8]) -> bool {
         return !(sub.eq_ignore_ascii_case(b"woff") || sub.eq_ignore_ascii_case(b"woff2"));
     }
     if ty.eq_ignore_ascii_case(b"application") {
-        if sub.eq_ignore_ascii_case(b"octet-stream")
-            || sub.eq_ignore_ascii_case(b"pdf")
-            || sub.eq_ignore_ascii_case(b"zip")
-            || sub.eq_ignore_ascii_case(b"gzip")
-            || sub.eq_ignore_ascii_case(b"x-gzip")
-            || sub.eq_ignore_ascii_case(b"zstd")
-            || sub.eq_ignore_ascii_case(b"br")
-            || sub.eq_ignore_ascii_case(b"x-rar-compressed")
-            || sub.eq_ignore_ascii_case(b"x-7z-compressed")
-            || sub.eq_ignore_ascii_case(b"x-bzip2")
-            || sub.eq_ignore_ascii_case(b"x-xz")
-        {
-            return false;
-        }
-        return true;
+        const INCOMPRESSIBLE_APP: &[&[u8]] = &[b"octet-stream", b"pdf", b"zip", b"gzip", b"x-gzip", b"zstd", b"br", b"x-rar-compressed", b"x-7z-compressed", b"x-bzip2", b"x-xz"];
+        return !INCOMPRESSIBLE_APP.iter().any(|s| sub.eq_ignore_ascii_case(s));
     }
     true
 }
@@ -420,6 +407,9 @@ pub fn negotiate_transcoding(origin: ContentEncoding, accept_encoding: Option<&[
         Some(hdr) => AcceptEncoding::parse(hdr)?,
         None => AcceptEncoding::identity_only(),
     };
+    let plan = |target: ContentEncoding, action, vary, changed| {
+        Ok(TranscodePlan { origin, target, action, headers: HeaderUpdates { content_encoding: target.header_value(), add_vary_accept_encoding: vary, remove_content_length: changed, weaken_etag: changed } })
+    };
     if origin == ContentEncoding::Identity {
         let too_small = content_length.is_some_and(|n| n < policy.min_compress_bytes);
         let incompressible = policy.skip_incompressible_types && content_type.is_some_and(|ct| !is_compressible_content_type(ct));
@@ -427,62 +417,24 @@ pub fn negotiate_transcoding(origin: ContentEncoding, accept_encoding: Option<&[
             if !policy.allowed_client.allows(ContentEncoding::Identity) || !accept.accepts(ContentEncoding::Identity) {
                 return Err(CE::UnsupportedEncoding);
             }
-            return Ok(TranscodePlan {
-                origin,
-                target: ContentEncoding::Identity,
-                action: TranscodeAction::PassThrough(ContentEncoding::Identity),
-                headers: HeaderUpdates { content_encoding: None, add_vary_accept_encoding: false, remove_content_length: false, weaken_etag: false },
-            });
+            return plan(ContentEncoding::Identity, TranscodeAction::PassThrough(ContentEncoding::Identity), false, false);
         }
         let target = accept.select(&policy.preference, policy.allowed_client).ok_or(CE::UnsupportedEncoding)?;
-        if target == ContentEncoding::Identity {
-            return Ok(TranscodePlan {
-                origin,
-                target,
-                action: TranscodeAction::PassThrough(ContentEncoding::Identity),
-                headers: HeaderUpdates { content_encoding: None, add_vary_accept_encoding: true, remove_content_length: false, weaken_etag: false },
-            });
-        }
-        return Ok(TranscodePlan {
-            origin,
-            target,
-            action: TranscodeAction::Encode(target),
-            headers: HeaderUpdates { content_encoding: target.header_value(), add_vary_accept_encoding: true, remove_content_length: true, weaken_etag: true },
-        });
+        return if target == ContentEncoding::Identity { plan(target, TranscodeAction::PassThrough(ContentEncoding::Identity), true, false) } else { plan(target, TranscodeAction::Encode(target), true, true) };
     }
 
     // Origin is already compressed.
     if policy.prefer_pass_through && policy.allowed_client.allows(origin) && accept.accepts(origin) {
-        return Ok(TranscodePlan {
-            origin,
-            target: origin,
-            action: TranscodeAction::PassThrough(origin),
-            headers: HeaderUpdates { content_encoding: origin.header_value(), add_vary_accept_encoding: true, remove_content_length: false, weaken_etag: false },
-        });
+        return plan(origin, TranscodeAction::PassThrough(origin), true, false);
     }
     let target = accept.select(&policy.preference, policy.allowed_client).ok_or(CE::UnsupportedEncoding)?;
     if target == origin {
-        return Ok(TranscodePlan {
-            origin,
-            target,
-            action: TranscodeAction::PassThrough(origin),
-            headers: HeaderUpdates { content_encoding: origin.header_value(), add_vary_accept_encoding: true, remove_content_length: false, weaken_etag: false },
-        });
+        plan(target, TranscodeAction::PassThrough(origin), true, false)
+    } else if target == ContentEncoding::Identity {
+        plan(target, TranscodeAction::Decode(origin), true, true)
+    } else {
+        plan(target, TranscodeAction::Transcode { from: origin, to: target }, true, true)
     }
-    if target == ContentEncoding::Identity {
-        return Ok(TranscodePlan {
-            origin,
-            target,
-            action: TranscodeAction::Decode(origin),
-            headers: HeaderUpdates { content_encoding: None, add_vary_accept_encoding: true, remove_content_length: true, weaken_etag: true },
-        });
-    }
-    Ok(TranscodePlan {
-        origin,
-        target,
-        action: TranscodeAction::Transcode { from: origin, to: target },
-        headers: HeaderUpdates { content_encoding: target.header_value(), add_vary_accept_encoding: true, remove_content_length: true, weaken_etag: true },
-    })
 }
 
 #[cfg(feature = "alloc")]

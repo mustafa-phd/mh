@@ -326,7 +326,7 @@ pub fn finish_value_span_len(vs: usize, ve: usize, len: usize) -> usize
     ve - vs
 }
 
-/// Models `marbhttp-header/src/scalar.rs::check_host_dots_u32`:
+/// Models `marbhttp-header/src/simd.rs::scan_abs_http_avx2`:
 /// enforces RFC 1035 DNS label length `dp - last_ls <= 63` and advances `last_ls = dp + 1`.
 #[total]
 pub fn host_dot_label_len_ok(dp: usize, last_ls: usize, len: usize) -> Option<usize>

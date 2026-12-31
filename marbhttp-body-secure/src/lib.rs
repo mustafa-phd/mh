@@ -1081,11 +1081,16 @@ impl SecureDecompressionConfig {
     pub const fn wrap<C>(self, codec: C) -> marbhttp_body::codec::BoundedDecoder<C> {
         marbhttp_body::codec::BoundedDecoder::new(codec, self.inner)
     }
+    #[cfg(feature = "std")]
+    #[inline(always)]
+    fn wrap_reader<R, C>(self, reader: R, codec: C) -> marbhttp_body::codec::CodecReader<R, marbhttp_body::codec::BoundedDecoder<C>> {
+        marbhttp_body::codec::CodecReader::new(reader, self.wrap(codec))
+    }
     #[cfg(feature = "alloc")]
     #[doc = "Parses `content_encoding` and builds a decompression-bomb-guarded [`marbhttp_body::codec::ContentEncodingDecoder`] enforcing `self.allowed_encodings`, `self.max_encoding_depth`, `self.max_gzip_header_bytes`, `self.max_zstd_window_bytes`, `self.max_brotli_window_bytes`, and `self.inner` across both individual layers and the full stacked chain."]
     #[inline]
     pub fn decoder_for_encoding(self, content_encoding: &[u8]) -> Result<marbhttp_body::codec::BoundedDecoder<marbhttp_body::codec::ContentEncodingDecoder>, marbhttp_body::codec::CodecError> {
-        let dec = marbhttp_body::codec::ContentEncodingDecoder::from_header_outer_guarded_with_policy(
+        Ok(self.wrap(marbhttp_body::codec::ContentEncodingDecoder::from_header_outer_guarded_with_policy(
             content_encoding,
             self.max_encoding_depth,
             self.inner,
@@ -1093,8 +1098,7 @@ impl SecureDecompressionConfig {
             self.max_gzip_header_bytes,
             self.max_zstd_window_bytes,
             self.max_brotli_window_bytes,
-        )?;
-        Ok(self.wrap(dec))
+        )?))
     }
     #[cfg(feature = "alloc")]
     #[doc = "Builds a decompression-bomb-guarded [`marbhttp_body::codec::ContentEncodingDecoder`] directly from a typed [`marbhttp_body::codec::ContentEncoding`] without header reparsing."]
@@ -1102,7 +1106,7 @@ impl SecureDecompressionConfig {
     pub fn decoder_for_typed_encoding(
         self, encoding: marbhttp_body::codec::ContentEncoding,
     ) -> Result<marbhttp_body::codec::BoundedDecoder<marbhttp_body::codec::ContentEncodingDecoder>, marbhttp_body::codec::CodecError> {
-        let dec = marbhttp_body::codec::ContentEncodingDecoder::from_encoding_outer_guarded_with_policy(
+        Ok(self.wrap(marbhttp_body::codec::ContentEncodingDecoder::from_encoding_outer_guarded_with_policy(
             encoding,
             self.max_encoding_depth,
             self.inner,
@@ -1110,8 +1114,7 @@ impl SecureDecompressionConfig {
             self.max_gzip_header_bytes,
             self.max_zstd_window_bytes,
             self.max_brotli_window_bytes,
-        )?;
-        Ok(self.wrap(dec))
+        )?))
     }
     #[cfg(feature = "alloc")]
     #[doc = "Wraps `body` in a decompression-bomb-guarded [`marbhttp_body::codec::CodecBody`] dispatched from `content_encoding`."]
@@ -1133,31 +1136,31 @@ impl SecureDecompressionConfig {
     #[doc = "Wraps `reader` in a decompression-bomb-guarded gzip [`marbhttp_body::codec::CodecReader`] enforcing `self.max_gzip_header_bytes` and `self.inner`."]
     #[inline]
     pub fn gzip_reader<R>(self, reader: R) -> marbhttp_body::codec::CodecReader<R, marbhttp_body::codec::BoundedDecoder<marbhttp_body::codec::GzipDecoder>> {
-        marbhttp_body::codec::CodecReader::new(reader, self.wrap(marbhttp_body::codec::GzipDecoder::new().with_max_header_bytes(self.max_gzip_header_bytes)))
+        self.wrap_reader(reader, marbhttp_body::codec::GzipDecoder::new().with_max_header_bytes(self.max_gzip_header_bytes))
     }
     #[cfg(feature = "std")]
     #[doc = "Wraps `reader` in a decompression-bomb-guarded zlib [`marbhttp_body::codec::CodecReader`]."]
     #[inline]
     pub fn zlib_reader<R>(self, reader: R) -> marbhttp_body::codec::CodecReader<R, marbhttp_body::codec::BoundedDecoder<marbhttp_body::codec::ZlibDecoder>> {
-        marbhttp_body::codec::CodecReader::new(reader, self.wrap(marbhttp_body::codec::ZlibDecoder::new()))
+        self.wrap_reader(reader, marbhttp_body::codec::ZlibDecoder::new())
     }
     #[cfg(feature = "std")]
     #[doc = "Wraps `reader` in a decompression-bomb-guarded raw deflate [`marbhttp_body::codec::CodecReader`]."]
     #[inline]
     pub fn deflate_reader<R>(self, reader: R) -> marbhttp_body::codec::CodecReader<R, marbhttp_body::codec::BoundedDecoder<marbhttp_body::codec::DeflateDecoder>> {
-        marbhttp_body::codec::CodecReader::new(reader, self.wrap(marbhttp_body::codec::DeflateDecoder::new()))
+        self.wrap_reader(reader, marbhttp_body::codec::DeflateDecoder::new())
     }
     #[cfg(feature = "std")]
     #[doc = "Wraps `reader` in a decompression-bomb-guarded RFC 8878 Zstandard [`marbhttp_body::codec::CodecReader`] enforcing `self.max_zstd_window_bytes` and `self.inner`."]
     #[inline]
     pub fn zstd_reader<R>(self, reader: R) -> marbhttp_body::codec::CodecReader<R, marbhttp_body::codec::BoundedDecoder<marbhttp_body::codec::ZstdDecoder>> {
-        marbhttp_body::codec::CodecReader::new(reader, self.wrap(marbhttp_body::codec::ZstdDecoder::with_max_window_bytes(self.max_zstd_window_bytes)))
+        self.wrap_reader(reader, marbhttp_body::codec::ZstdDecoder::with_max_window_bytes(self.max_zstd_window_bytes))
     }
     #[cfg(feature = "std")]
     #[doc = "Wraps `reader` in a decompression-bomb-guarded RFC 7932 Brotli [`marbhttp_body::codec::CodecReader`] enforcing `self.max_brotli_window_bytes` and `self.inner`."]
     #[inline]
     pub fn br_reader<R>(self, reader: R) -> marbhttp_body::codec::CodecReader<R, marbhttp_body::codec::BoundedDecoder<marbhttp_body::codec::BrotliDecoder>> {
-        marbhttp_body::codec::CodecReader::new(reader, self.wrap(marbhttp_body::codec::BrotliDecoder::with_max_window_bytes(self.max_brotli_window_bytes)))
+        self.wrap_reader(reader, marbhttp_body::codec::BrotliDecoder::with_max_window_bytes(self.max_brotli_window_bytes))
     }
 }
 

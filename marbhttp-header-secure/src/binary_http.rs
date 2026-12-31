@@ -592,7 +592,7 @@ fn validate_connect_request((scheme, authority, path, protocol): PseudoParts<'_>
     }
     Ok(())
 }
-#[inline(always)]
+#[inline]
 fn validate_request_pseudos_final(
     method_sl: &[u8], pseudos: PseudoParts<'_>, has_host: bool, content_length: Option<u64>, (path_pchar_clean, check_path_value, allow_options_star_no_host): (bool, bool, bool), cfg: &SecureConfig,
 ) -> Result<(), BinaryHttpError> {
@@ -648,7 +648,7 @@ fn validate_host_header(buf: &[u8], value: &[u8], h_val: Span, is_sv: bool, auth
     st.host = Some(h_val);
     Ok(())
 }
-#[inline(always)]
+#[inline]
 fn walk_reg_slow(
     headers: &[Header], buf: &[u8], prov: ValidationProvenance, static_masks: bool, shift: usize, cfg: &SecureConfig, mut on_hdr: impl FnMut(&[u8], &[u8], Span, bool, bool) -> Result<(), BinaryHttpError>,
 ) -> Result<(), BinaryHttpError> {
@@ -734,7 +734,7 @@ fn check_host_auth_mismatch(a: &[u8], h: &[u8]) -> Result<(), BinaryHttpError> {
     bail_if!(!eq_ascii_ci_fast(a, h), BinaryHttpError::HeaderSecurity(SecureError::HostAuthorityMismatch));
     Ok(())
 }
-#[inline(always)]
+#[inline]
 fn walk_clean_fast(headers: &[Header], buf: &[u8], cfg: &SecureConfig, len_mask: u32, mut on_match: impl FnMut(&[u8], &[u8], Span) -> Result<(), BinaryHttpError>) -> Result<bool, BinaryHttpError> {
     let (blen, mn, mv, mut bad) = (buf.len() as u64, cfg.max_name as u64, cfg.max_value as u64, false);
     for &h in headers {
@@ -1798,7 +1798,7 @@ impl FastReqCache {
         Self { method: z, scheme: z, authority: z, path: z, cl_val: 0, max_name_len: 0, max_val_bound, regular_start: 0, has_cl: false, is_head: false }
     }
     /// Converts this cached request into a [`BinaryRequestHead`] if within `cfg` limits.
-    #[inline(always)]
+    #[inline]
     pub fn to_head(self, hdr_len: usize, cfg: &SecureConfig) -> Option<BinaryRequestHead> {
         if (hdr_len > cfg.max_headers)
             | ((self.max_name_len as usize) > cfg.max_name)

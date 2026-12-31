@@ -922,11 +922,9 @@ pub fn validate_h2c_upgrade_response(raw: &[u8], cfg: &SecureConfig) -> Result<u
         ensure!(ctrl_free, H2Error::HeaderSecurity(SecureError::MalformedHeaderValue));
         match classify_h2c_hdr(name) {
             H2cHdr::Upgrade => {
-                if value == b"h2c" {
-                    has_upgrade_h2c = true;
-                } else {
-                    parse_upgrade_slow(value, &mut has_upgrade_h2c)?;
-                }
+                ensure!(!has_upgrade_h2c, H2Error::InvalidH2cUpgrade);
+                ensure!(trim_ows(value).eq_ignore_ascii_case(b"h2c"), H2Error::InvalidH2cUpgrade);
+                has_upgrade_h2c = true;
             }
             H2cHdr::Conn => {
                 for t in value.split(|&b| b == b',').map(trim_ows).filter(|t| !t.is_empty()) {
@@ -937,7 +935,7 @@ pub fn validate_h2c_upgrade_response(raw: &[u8], cfg: &SecureConfig) -> Result<u
                     }
                 }
             }
-            H2cHdr::ContentLength | H2cHdr::TransferEncoding => return Err(H2Error::InvalidH2cUpgrade),
+            H2cHdr::ContentLength | H2cHdr::TransferEncoding | H2cHdr::Settings => return Err(H2Error::InvalidH2cUpgrade),
             _ => {}
         }
         pos = eol + 2;

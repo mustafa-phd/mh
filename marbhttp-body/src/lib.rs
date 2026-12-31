@@ -2708,14 +2708,20 @@ impl UniformChunkMatcher {
         rem
     }
     #[inline(always)]
+    fn copy_n<const N: usize>(buf: &mut [u8], mut de: usize, mut w: usize, p0: usize, step: usize, sz: usize) -> (usize, usize) {
+        for _ in 0..N {
+            buf.copy_within(de + p0..de + step, w);
+            (w, de) = (w + sz, de + step);
+        }
+        (de, w)
+    }
+    #[inline(always)]
     fn scan_uniform_run_in_place<const CHECK_LIMIT: bool>(self, buf: &mut [u8], mut de: usize, mut w: usize, sz: usize, rem_max: &mut u64) -> (usize, usize) {
         let (ch, cmask, p0, step) = (self.ch, self.cmask, self.p0, self.step);
         if !self.valid_step(sz) {
             return (de, w);
         }
-        let len = buf.len();
-        let (step2, step4, step8) = (step * 2, step * 4, step * 8);
-        let sz64 = sz as u64;
+        let (len, (step2, step4, step8), sz64) = (buf.len(), (step * 2, step * 4, step * 8), sz as u64);
         while len - de >= step8 + 2 && (!CHECK_LIMIT || sz64 * 8 <= *rem_max) {
             let (lo, hi) = buf[de..de + step8].split_at(step4);
             let (a, b) = (Self::split4(lo, step), Self::split4(hi, step));
@@ -2723,39 +2729,25 @@ impl UniformChunkMatcher {
                 break;
             }
             *rem_max -= sz64 * 8;
-            for _ in 0..8 {
-                buf.copy_within(de + p0..de + step, w);
-                w += sz;
-                de += step;
-            }
+            (de, w) = Self::copy_n::<8>(buf, de, w, p0, step, sz);
         }
         if len - de >= step4 + 2 && (!CHECK_LIMIT || sz64 * 4 <= *rem_max) {
             let a = Self::split4(&buf[de..de + step4], step);
             if (Self::xor4_chunks(a, ch) & cmask) == 0 {
                 *rem_max -= sz64 * 4;
-                for _ in 0..4 {
-                    buf.copy_within(de + p0..de + step, w);
-                    w += sz;
-                    de += step;
-                }
+                (de, w) = Self::copy_n::<4>(buf, de, w, p0, step, sz);
             }
         }
         if len - de >= step2 + 2 && (!CHECK_LIMIT || sz64 * 2 <= *rem_max) {
             let (c0, c1) = buf[de..de + step2].split_at(step);
             if ((hdr_xor0(c0, ch) | hdr_xor0(c1, ch)) & cmask) == 0 {
                 *rem_max -= sz64 * 2;
-                for _ in 0..2 {
-                    buf.copy_within(de + p0..de + step, w);
-                    w += sz;
-                    de += step;
-                }
+                (de, w) = Self::copy_n::<2>(buf, de, w, p0, step, sz);
             }
         }
         if len - de >= step + 2 && (!CHECK_LIMIT || sz64 <= *rem_max) && (hdr_xor0(&buf[de..de + step], ch) & cmask) == 0 {
             *rem_max -= sz64;
-            buf.copy_within(de + p0..de + step, w);
-            w += sz;
-            de += step;
+            (de, w) = Self::copy_n::<1>(buf, de, w, p0, step, sz);
         }
         (de, w)
     }
@@ -2975,13 +2967,13 @@ impl ChunkedPullCore {
     }
     #[inline(always)]
     fn step_fast_data<'a>(&mut self, buf: &'a [u8]) -> Option<Step<'a>> {
-        let len = buf.len();
-        if len == 0 {
-            return Some(Step::Incomplete { consumed: 0 });
-        }
         let (total, read) = (self.total, self.read);
         if read - total >= 102_390 {
             return None;
+        }
+        let len = buf.len();
+        if len == 0 {
+            return Some(Step::Incomplete { consumed: 0 });
         }
         let want = self.remaining;
         if (len as u64) < want {
@@ -3248,12 +3240,9 @@ impl ChunkedPullCore {
             Some(Step::Incomplete { consumed: buf.len() })
         }
     }
-    #[cold]
     #[inline(never)]
     fn step_slow_size<'a, const STREAM: bool, P: BodyPolicy, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], policy: &P, on_trailer: F) -> Result<Step<'a>, P::Error> {
-        if self.state == PS::SizeCached {
-            self.flush_cached_read();
-        }
+        self.flush_cached_read();
         let (total, read) = (self.total, self.read);
         if read - total < 102_390 {
             if buf.is_empty() && matches!(self.state, PS::Size | PS::DataCrlf) {
@@ -3490,21 +3479,11 @@ impl ChunkedPullCore {
                     return Ok(InPlaceLoopOut::Step(InPlaceStep::End { written: w, consumed: end, trailers_start: ts, trailers_end: ts }));
                 }
             }
-            if starts_with_crlf(&buf[de..]) {
-                read = de + 2;
-                if CHK && overhead_exceeded(base + read as u64, mb - rem_max) {
-                    set!(read = base + read as u64, total = mb - rem_max);
-                    return Err(P::Error::from(BE::OverheadTooLarge));
-                }
+            read = if starts_with_crlf(&buf[de..]) {
+                de + 2
             } else {
                 match consume_crlf_slow(&buf[de..], st) {
-                    Ok(next) => {
-                        read = len - next.len();
-                        if CHK && overhead_exceeded(base + read as u64, mb - rem_max) {
-                            set!(read = base + read as u64, total = mb - rem_max);
-                            return Err(P::Error::from(BE::OverheadTooLarge));
-                        }
-                    }
+                    Ok(next) => len - next.len(),
                     Err(inc) => {
                         let tot = mb - rem_max;
                         set!(remaining = 0, read = base + de as u64, total = tot, state = PS::DataCrlf);
@@ -3514,6 +3493,10 @@ impl ChunkedPullCore {
                         return if ONESHOT { Err(P::Error::from(BE::Incomplete)) } else { Ok(InPlaceLoopOut::Step(InPlaceStep::Incomplete { written: w, consumed: de })) };
                     }
                 }
+            };
+            if CHK && overhead_exceeded(base + read as u64, mb - rem_max) {
+                set!(read = base + read as u64, total = mb - rem_max);
+                return Err(P::Error::from(BE::OverheadTooLarge));
             }
         }
     }
@@ -3805,7 +3788,7 @@ impl<P: BodyPolicy> ClDecoder<P> {
 #[derive(Clone, Debug)]
 pub struct CloseDelimitedDecoder<P = BodyConfig> {
     max_body: u64,
-    total: u64,
+    remaining: u64,
     state: CloseState,
     _policy: PhantomData<P>,
 }
@@ -3813,12 +3796,13 @@ impl<P: BodyPolicy> CloseDelimitedDecoder<P> {
     #[doc = "Creates a new close-delimited decoder under `config`."]
     #[inline(always)]
     pub fn new(config: P) -> Self {
-        Self { max_body: config.max_body(), total: 0, state: CloseState::Active, _policy: PhantomData }
+        let max_body = config.max_body();
+        Self { max_body, remaining: max_body, state: CloseState::Active, _policy: PhantomData }
     }
     #[doc = "Resets the decoder to its initial state while preserving `max_body`."]
     #[inline(always)]
     pub fn reset(&mut self) {
-        (self.total, self.state) = (0, CloseState::Active);
+        (self.remaining, self.state) = (self.max_body, CloseState::Active);
     }
     #[doc = "Marks the close-delimited body complete on connection EOF."]
     #[inline(always)]
@@ -3831,13 +3815,14 @@ impl<P: BodyPolicy> CloseDelimitedDecoder<P> {
     #[inline(always)]
     pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<Step<'a>, P::Error> {
         match self.state {
-            CloseState::Active if (buf.len() as u64) <= self.max_body - self.total => {
-                self.total += buf.len() as u64;
-                Ok(if buf.is_empty() { Step::Incomplete { consumed: 0 } } else { Step::Data { data: buf, consumed: buf.len() } })
-            }
             CloseState::Active => {
-                self.state = CloseState::Errored;
-                Err(P::Error::from(BE::BodyTooLarge))
+                if let Some(rem) = self.remaining.checked_sub(buf.len() as u64) {
+                    self.remaining = rem;
+                    Ok(if buf.is_empty() { Step::Incomplete { consumed: 0 } } else { Step::Data { data: buf, consumed: buf.len() } })
+                } else {
+                    self.state = CloseState::Errored;
+                    Err(P::Error::from(BE::BodyTooLarge))
+                }
             }
             CloseState::Done => Ok(Step::End { trailers: &[], consumed: 0 }),
             CloseState::Errored => Err(P::Error::from(BE::BodyTooLarge)),
@@ -3846,12 +3831,12 @@ impl<P: BodyPolicy> CloseDelimitedDecoder<P> {
     #[doc = "Returns total decoded payload bytes emitted so far."]
     #[inline(always)]
     pub const fn total_decoded(&self) -> u64 {
-        self.total
+        self.max_body - self.remaining
     }
     #[doc = "Returns total wire bytes consumed so far."]
     #[inline(always)]
     pub const fn wire_read(&self) -> u64 {
-        self.total
+        self.max_body - self.remaining
     }
     #[doc = "Returns `true` after [`Self::finish_eof`] has been called."]
     #[inline(always)]
@@ -3864,7 +3849,7 @@ impl<P: BodyPolicy> CloseDelimitedDecoder<P> {
         if matches!(self.state, CloseState::Done) {
             SizeHint::with_exact(0)
         } else {
-            SizeHint::new(0, Some(self.max_body.saturating_sub(self.total)))
+            SizeHint::new(0, Some(self.remaining))
         }
     }
 }

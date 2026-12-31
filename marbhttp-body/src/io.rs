@@ -1094,12 +1094,10 @@ impl<W: Write, P: EncodePolicy> BodyWriter<W, P> {
             let (mut batch, mut pos) = ([0u8; 512], 3usize);
             batch[..3].copy_from_slice(b"0\r\n");
             for &(name, value) in list {
-                batch[pos..pos + name.len()].copy_from_slice(name);
-                batch[pos + name.len()..pos + name.len() + 2].copy_from_slice(b": ");
-                let vp = pos + name.len() + 2;
-                batch[vp..vp + value.len()].copy_from_slice(value);
-                batch[vp + value.len()..vp + value.len() + 2].copy_from_slice(b"\r\n");
-                pos = vp + value.len() + 2;
+                for s in [name, b": ", value, b"\r\n"] {
+                    batch[pos..pos + s.len()].copy_from_slice(s);
+                    pos += s.len();
+                }
             }
             batch[pos..pos + 2].copy_from_slice(b"\r\n");
             self.inner.write_all(&batch[..pos + 2])?;
@@ -1234,22 +1232,14 @@ impl<W: Write, P: EncodePolicy> Write for BodyWriter<W, P> {
         let mut iov = [IoSlice::new(b""); 32];
         iov[0] = IoSlice::new(hdr_slice);
         let mut cnt = 1usize;
-        for b in bufs {
-            if !b.is_empty() {
-                if cnt == iov.len() {
-                    write_all_io_slices(&mut self.inner, &iov)?;
-                    cnt = 0;
-                }
-                iov[cnt] = IoSlice::new(b);
-                cnt += 1;
+        for s in bufs.iter().map(|b| &**b).filter(|s| !s.is_empty()).chain(core::iter::once(b"\r\n".as_slice())) {
+            if cnt == iov.len() {
+                write_all_io_slices(&mut self.inner, &iov)?;
+                cnt = 0;
             }
+            iov[cnt] = IoSlice::new(s);
+            cnt += 1;
         }
-        if cnt == iov.len() {
-            write_all_io_slices(&mut self.inner, &iov)?;
-            cnt = 0;
-        }
-        iov[cnt] = IoSlice::new(b"\r\n");
-        cnt += 1;
         write_all_io_slices(&mut self.inner, &iov[..cnt])?;
         Ok(total_len)
     }

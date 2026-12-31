@@ -2540,41 +2540,36 @@ impl<P: MultipartEncodePolicy> MultipartEncoder<P> {
         self.finish_part(total, budget).map(Some)
     }
     #[inline]
-    fn write_safe_q_escaped<const CHECK_CTL: bool>(fb: &[u8], pref: usize, mut push_slice: impl FnMut(&[u8]) -> Result<(), ME>) -> Result<(), ME> {
+    fn write_escaped_runs(
+        fb: &[u8], pref: usize, is_safe: impl Fn(u8) -> bool, mut push_slice: impl FnMut(&[u8]) -> Result<(), ME>, mut on_escape: impl FnMut(u8, &mut dyn FnMut(&[u8]) -> Result<(), ME>) -> Result<(), ME>,
+    ) -> Result<(), ME> {
         let mut i = pref;
         while i < fb.len() {
             let s = i;
-            while i < fb.len() && is_safe_q(fb[i]) {
+            while i < fb.len() && is_safe(fb[i]) {
                 i += 1;
             }
             if i > s {
                 push_slice(&fb[s..i])?;
             }
             let Some(&c) = fb.get(i) else { break };
-            if CHECK_CTL {
-                bail_if!(is_strict_ctl(c), ME::InvalidField);
-            }
-            push_slice(b"_")?;
+            on_escape(c, &mut push_slice)?;
             i += 1;
         }
         Ok(())
     }
     #[inline]
-    fn write_rfc8187_pct_encoded(fb: &[u8], pref: usize, mut push_slice: impl FnMut(&[u8]) -> Result<(), ME>) -> Result<(), ME> {
-        let mut j = pref;
-        while j < fb.len() {
-            let s = j;
-            while j < fb.len() && is_attr_char(fb[j]) {
-                j += 1;
+    fn write_safe_q_escaped<const CHECK_CTL: bool>(fb: &[u8], pref: usize, push_slice: impl FnMut(&[u8]) -> Result<(), ME>) -> Result<(), ME> {
+        Self::write_escaped_runs(fb, pref, is_safe_q, push_slice, |c, push| {
+            if CHECK_CTL {
+                bail_if!(is_strict_ctl(c), ME::InvalidField);
             }
-            if j > s {
-                push_slice(&fb[s..j])?;
-            }
-            let Some(&c) = fb.get(j) else { break };
-            push_slice(&[b'%', HEX_UPPER_STATIC[(c >> 4) as usize], HEX_UPPER_STATIC[(c & 0xF) as usize]])?;
-            j += 1;
-        }
-        Ok(())
+            push(b"_")
+        })
+    }
+    #[inline]
+    fn write_rfc8187_pct_encoded(fb: &[u8], pref: usize, push_slice: impl FnMut(&[u8]) -> Result<(), ME>) -> Result<(), ME> {
+        Self::write_escaped_runs(fb, pref, is_attr_char, push_slice, |c, push| push(&[b'%', HEX_UPPER_STATIC[(c >> 4) as usize], HEX_UPPER_STATIC[(c & 0xF) as usize]]))
     }
     #[inline]
     fn write_utf8_filename_params(fb: &[u8], pref: usize, b: &mut BatchSink<'_>) -> Result<(), ME> {
@@ -2808,52 +2803,67 @@ pub trait MultipartStreamDecoder {
         collect_multipart_inner(self, input, max_total_bytes, |d, b| d.step_with_rules(b, rules))
     }
 }
+macro_rules! delegate_multipart_decoder_common {
+    (|$s:ident| $d:expr) => {
+        #[inline]
+        fn step_with_rules<'a>(&mut self, buf: &'a [u8], rules: &MultipartFieldRules<'_>) -> Result<MS<'a>, ME> {
+            let $s = self;
+            MultipartDecoder::step_with_rules($d, buf, rules)
+        }
+        #[cfg(feature = "alloc")]
+        #[inline]
+        fn step_with_constraints<'a>(&mut self, buf: &'a [u8], constraints: &MultipartConstraints) -> Result<MS<'a>, ME> {
+            let $s = self;
+            MultipartDecoder::step_with_constraints($d, buf, constraints)
+        }
+        #[inline]
+        fn finish_eof(&mut self) -> Result<(), ME> {
+            let $s = self;
+            MultipartDecoder::finish_eof($d)
+        }
+        #[inline(always)]
+        fn is_done(&self) -> bool {
+            let $s = self;
+            MultipartDecoder::is_done($d)
+        }
+        #[inline(always)]
+        fn boundary(&self) -> &[u8] {
+            let $s = self;
+            MultipartDecoder::boundary($d)
+        }
+        #[inline(always)]
+        fn part_count(&self) -> usize {
+            let $s = self;
+            MultipartDecoder::part_count($d)
+        }
+        #[inline(always)]
+        fn total_body_bytes(&self) -> u64 {
+            let $s = self;
+            MultipartDecoder::total_body_bytes($d)
+        }
+        #[inline(always)]
+        fn max_buffered_bytes(&self) -> usize {
+            let $s = self;
+            ($d).config.config().max_part_header_line.saturating_add(8).max(MAX_DELIM_LEN + MAX_TRANSPORT_PAD + 8)
+        }
+        #[inline(always)]
+        fn last_parsed_cd<'a>(&self, value: &'a [u8]) -> Option<ContentDisposition<'a>> {
+            let $s = self;
+            ($d).last_cd.restore(value)
+        }
+        #[inline(always)]
+        fn last_parsed_cd_flags(&self) -> u8 {
+            let $s = self;
+            ($d).flags & (MP_FLG_CD_NAME_NO_ESC | MP_FLG_CD_FN_NO_ESC)
+        }
+    };
+}
 impl<P: MultipartPolicy> MultipartStreamDecoder for MultipartDecoder<P> {
     #[inline]
     fn step<'a>(&mut self, buf: &'a [u8]) -> Result<MS<'a>, ME> {
         MultipartDecoder::step(self, buf)
     }
-    #[inline]
-    fn step_with_rules<'a>(&mut self, buf: &'a [u8], rules: &MultipartFieldRules<'_>) -> Result<MS<'a>, ME> {
-        MultipartDecoder::step_with_rules(self, buf, rules)
-    }
-    #[cfg(feature = "alloc")]
-    #[inline]
-    fn step_with_constraints<'a>(&mut self, buf: &'a [u8], constraints: &MultipartConstraints) -> Result<MS<'a>, ME> {
-        MultipartDecoder::step_with_constraints(self, buf, constraints)
-    }
-    #[inline]
-    fn finish_eof(&mut self) -> Result<(), ME> {
-        MultipartDecoder::finish_eof(self)
-    }
-    #[inline(always)]
-    fn is_done(&self) -> bool {
-        MultipartDecoder::is_done(self)
-    }
-    #[inline(always)]
-    fn boundary(&self) -> &[u8] {
-        MultipartDecoder::boundary(self)
-    }
-    #[inline(always)]
-    fn part_count(&self) -> usize {
-        MultipartDecoder::part_count(self)
-    }
-    #[inline(always)]
-    fn total_body_bytes(&self) -> u64 {
-        MultipartDecoder::total_body_bytes(self)
-    }
-    #[inline(always)]
-    fn max_buffered_bytes(&self) -> usize {
-        self.config.config().max_part_header_line.saturating_add(8).max(MAX_DELIM_LEN + MAX_TRANSPORT_PAD + 8)
-    }
-    #[inline(always)]
-    fn last_parsed_cd<'a>(&self, value: &'a [u8]) -> Option<ContentDisposition<'a>> {
-        self.last_cd.restore(value)
-    }
-    #[inline(always)]
-    fn last_parsed_cd_flags(&self) -> u8 {
-        self.flags & (MP_FLG_CD_NAME_NO_ESC | MP_FLG_CD_FN_NO_ESC)
-    }
+    delegate_multipart_decoder_common!(|s| s);
     #[cfg(feature = "alloc")]
     #[inline]
     fn collect_with_field_rules(&mut self, input: &[u8], max_total_bytes: usize, rules: &MultipartFieldRules<'_>) -> Result<alloc::vec::Vec<CollectedPart>, ME> {
@@ -2866,47 +2876,7 @@ impl<P: MultipartPolicy> MultipartStreamDecoder for MultipartRuleSession<'_, '_,
     fn step<'a>(&mut self, buf: &'a [u8]) -> Result<MS<'a>, ME> {
         MultipartRuleSession::step(self, buf)
     }
-    #[inline]
-    fn step_with_rules<'a>(&mut self, buf: &'a [u8], rules: &MultipartFieldRules<'_>) -> Result<MS<'a>, ME> {
-        self.decoder.step_with_rules(buf, rules)
-    }
-    #[cfg(feature = "alloc")]
-    #[inline]
-    fn step_with_constraints<'a>(&mut self, buf: &'a [u8], constraints: &MultipartConstraints) -> Result<MS<'a>, ME> {
-        self.decoder.step_with_constraints(buf, constraints)
-    }
-    #[inline]
-    fn finish_eof(&mut self) -> Result<(), ME> {
-        self.decoder.finish_eof()
-    }
-    #[inline(always)]
-    fn is_done(&self) -> bool {
-        self.decoder.is_done()
-    }
-    #[inline(always)]
-    fn boundary(&self) -> &[u8] {
-        self.decoder.boundary()
-    }
-    #[inline(always)]
-    fn part_count(&self) -> usize {
-        self.decoder.part_count()
-    }
-    #[inline(always)]
-    fn total_body_bytes(&self) -> u64 {
-        self.decoder.total_body_bytes()
-    }
-    #[inline(always)]
-    fn max_buffered_bytes(&self) -> usize {
-        MultipartStreamDecoder::max_buffered_bytes(self.decoder)
-    }
-    #[inline(always)]
-    fn last_parsed_cd<'a>(&self, value: &'a [u8]) -> Option<ContentDisposition<'a>> {
-        MultipartStreamDecoder::last_parsed_cd(self.decoder, value)
-    }
-    #[inline(always)]
-    fn last_parsed_cd_flags(&self) -> u8 {
-        MultipartStreamDecoder::last_parsed_cd_flags(self.decoder)
-    }
+    delegate_multipart_decoder_common!(|s| s.decoder);
 }
 #[cfg(feature = "alloc")]
 type OwnedCdFields = (Option<alloc::vec::Vec<u8>>, Option<alloc::vec::Vec<u8>>);

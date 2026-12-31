@@ -310,7 +310,7 @@ fn hash_component_id(c: &ComponentId<'_>, seed: u64) -> u64 {
     }
     h
 }
-#[inline(always)]
+#[inline]
 fn hash_sig_params(p: &SignatureParams<'_>) -> u64 {
     const SEED: u64 = 0x243f_6a88_85a3_08d3;
     let mut h = SEED;

@@ -322,150 +322,90 @@ impl_sha_hasher!(
     word: u32, word_bytes: 4, block_len: 64, pad_limit: 56, digest_len: 32, total_ty: u64, init: SHA256_INIT
 );
 
-impl Sha256 {
-    #[inline]
-    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
-        let mut w = [0u32; 64];
-        for (slot, chunk) in w[..16].iter_mut().zip(block.as_chunks::<4>().0) {
-            *slot = u32::from_be_bytes(*chunk);
-        }
-        let mut i = 16usize;
-        while i < 64 {
-            let mut t = [0u32; 4];
-            for (j, slot) in t.iter_mut().enumerate() {
-                let x = w[i + j - 15];
-                let s0 = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
-                *slot = w[i + j - 16].wrapping_add(s0).wrapping_add(w[i + j - 7]);
+macro_rules! impl_sha_compress {
+    (
+        $ty:ident, $word:ty, $word_bytes:literal, $block_len:literal, $rounds:literal, $k:ident,
+        s0_sched: ($ss0:literal, $ss1:literal, $ss2:literal),
+        s1_sched: ($st0:literal, $st1:literal, $st2:literal),
+        s0_round: ($ra0:literal, $ra1:literal, $ra2:literal),
+        s1_round: ($re0:literal, $re1:literal, $re2:literal)
+    ) => {
+        impl $ty {
+            #[inline]
+            fn compress(state: &mut [$word; 8], block: &[u8; $block_len]) {
+                let mut w = [0 as $word; $rounds];
+                for (slot, chunk) in w[..16].iter_mut().zip(block.as_chunks::<$word_bytes>().0) {
+                    *slot = <$word>::from_be_bytes(*chunk);
+                }
+                let sigma1 = |x: $word| x.rotate_right($st0) ^ x.rotate_right($st1) ^ (x >> $st2);
+                let mut i = 16usize;
+                while i < $rounds {
+                    let mut t = [0 as $word; 4];
+                    for (j, slot) in t.iter_mut().enumerate() {
+                        let x = w[i + j - 15];
+                        let s0 = x.rotate_right($ss0) ^ x.rotate_right($ss1) ^ (x >> $ss2);
+                        *slot = w[i + j - 16].wrapping_add(s0).wrapping_add(w[i + j - 7]);
+                    }
+                    let w0 = t[0].wrapping_add(sigma1(w[i - 2]));
+                    let w1 = t[1].wrapping_add(sigma1(w[i - 1]));
+                    let w2 = t[2].wrapping_add(sigma1(w0));
+                    let w3 = t[3].wrapping_add(sigma1(w1));
+                    w[i..i + 4].copy_from_slice(&[w0, w1, w2, w3]);
+                    i += 4;
+                }
+                let mut wk = [0 as $word; $rounds];
+                for ((dst, &wi), &ki) in wk.iter_mut().zip(&w).zip(&$k.0) {
+                    *dst = wi.wrapping_add(ki);
+                }
+
+                let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+                macro_rules! round {
+                    ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $idx:expr) => {{
+                        let s1 = $e.rotate_right($re0) ^ $e.rotate_right($re1) ^ $e.rotate_right($re2);
+                        let ch = ($e & $f) ^ ((!$e) & $g);
+                        let t1 = $h.wrapping_add(s1).wrapping_add(ch).wrapping_add(wk[$idx]);
+                        let s0 = $a.rotate_right($ra0) ^ $a.rotate_right($ra1) ^ $a.rotate_right($ra2);
+                        let maj = ($a & $b) ^ ($a & $c) ^ ($b & $c);
+                        $d = $d.wrapping_add(t1);
+                        $h = t1.wrapping_add(s0).wrapping_add(maj);
+                    }};
+                }
+                let mut i = 0usize;
+                while i < $rounds {
+                    round!(a, b, c, d, e, f, g, h, i);
+                    round!(h, a, b, c, d, e, f, g, i + 1);
+                    round!(g, h, a, b, c, d, e, f, i + 2);
+                    round!(f, g, h, a, b, c, d, e, i + 3);
+                    round!(e, f, g, h, a, b, c, d, i + 4);
+                    round!(d, e, f, g, h, a, b, c, i + 5);
+                    round!(c, d, e, f, g, h, a, b, i + 6);
+                    round!(b, c, d, e, f, g, h, a, i + 7);
+                    i += 8;
+                }
+                for (s, v) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+                    *s = s.wrapping_add(v);
+                }
             }
-            let x0 = w[i - 2];
-            let s1_0 = x0.rotate_right(17) ^ x0.rotate_right(19) ^ (x0 >> 10);
-            let w0 = t[0].wrapping_add(s1_0);
-            let x1 = w[i - 1];
-            let s1_1 = x1.rotate_right(17) ^ x1.rotate_right(19) ^ (x1 >> 10);
-            let w1 = t[1].wrapping_add(s1_1);
-            let s1_2 = w0.rotate_right(17) ^ w0.rotate_right(19) ^ (w0 >> 10);
-            let w2 = t[2].wrapping_add(s1_2);
-            let s1_3 = w1.rotate_right(17) ^ w1.rotate_right(19) ^ (w1 >> 10);
-            let w3 = t[3].wrapping_add(s1_3);
-            w[i] = w0;
-            w[i + 1] = w1;
-            w[i + 2] = w2;
-            w[i + 3] = w3;
-            i += 4;
         }
-        let mut wk = [0u32; 64];
-        for ((dst, &wi), &ki) in wk.iter_mut().zip(&w).zip(&SHA256_K.0) {
-            *dst = wi.wrapping_add(ki);
-        }
-
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-        macro_rules! round256 {
-            ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $idx:expr) => {{
-                let s1 = $e.rotate_right(6) ^ $e.rotate_right(11) ^ $e.rotate_right(25);
-                let ch = ($e & $f) ^ ((!$e) & $g);
-                let t1 = $h.wrapping_add(s1).wrapping_add(ch).wrapping_add(wk[$idx]);
-                let s0 = $a.rotate_right(2) ^ $a.rotate_right(13) ^ $a.rotate_right(22);
-                let maj = ($a & $b) ^ ($a & $c) ^ ($b & $c);
-                $d = $d.wrapping_add(t1);
-                $h = t1.wrapping_add(s0).wrapping_add(maj);
-            }};
-        }
-        let mut i = 0usize;
-        while i < 64 {
-            round256!(a, b, c, d, e, f, g, h, i);
-            round256!(h, a, b, c, d, e, f, g, i + 1);
-            round256!(g, h, a, b, c, d, e, f, i + 2);
-            round256!(f, g, h, a, b, c, d, e, i + 3);
-            round256!(e, f, g, h, a, b, c, d, i + 4);
-            round256!(d, e, f, g, h, a, b, c, i + 5);
-            round256!(c, d, e, f, g, h, a, b, i + 6);
-            round256!(b, c, d, e, f, g, h, a, i + 7);
-            i += 8;
-        }
-
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
-        state[5] = state[5].wrapping_add(f);
-        state[6] = state[6].wrapping_add(g);
-        state[7] = state[7].wrapping_add(h);
-    }
+    };
 }
+
+impl_sha_compress!(
+    Sha256, u32, 4, 64, 64, SHA256_K,
+    s0_sched: (7, 18, 3), s1_sched: (17, 19, 10),
+    s0_round: (2, 13, 22), s1_round: (6, 11, 25)
+);
 
 impl_sha_hasher!(
     Sha512, "Pure-safe, `no_std` FIPS 180-4 SHA-512 streaming hasher.", "SHA-512",
     word: u64, word_bytes: 8, block_len: 128, pad_limit: 112, digest_len: 64, total_ty: u128, init: SHA512_INIT
 );
 
-impl Sha512 {
-    #[inline]
-    fn compress(state: &mut [u64; 8], block: &[u8; 128]) {
-        let mut w = [0u64; 80];
-        for (slot, chunk) in w[..16].iter_mut().zip(block.as_chunks::<8>().0) {
-            *slot = u64::from_be_bytes(*chunk);
-        }
-        let mut i = 16usize;
-        while i < 80 {
-            let mut t = [0u64; 4];
-            for (j, slot) in t.iter_mut().enumerate() {
-                let x = w[i + j - 15];
-                let s0 = x.rotate_right(1) ^ x.rotate_right(8) ^ (x >> 7);
-                *slot = w[i + j - 16].wrapping_add(s0).wrapping_add(w[i + j - 7]);
-            }
-            let x0 = w[i - 2];
-            let s1_0 = x0.rotate_right(19) ^ x0.rotate_right(61) ^ (x0 >> 6);
-            let w0 = t[0].wrapping_add(s1_0);
-            let x1 = w[i - 1];
-            let s1_1 = x1.rotate_right(19) ^ x1.rotate_right(61) ^ (x1 >> 6);
-            let w1 = t[1].wrapping_add(s1_1);
-            let s1_2 = w0.rotate_right(19) ^ w0.rotate_right(61) ^ (w0 >> 6);
-            let w2 = t[2].wrapping_add(s1_2);
-            let s1_3 = w1.rotate_right(19) ^ w1.rotate_right(61) ^ (w1 >> 6);
-            let w3 = t[3].wrapping_add(s1_3);
-            w[i] = w0;
-            w[i + 1] = w1;
-            w[i + 2] = w2;
-            w[i + 3] = w3;
-            i += 4;
-        }
-
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-        macro_rules! round512 {
-            ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $idx:expr) => {{
-                let s1 = $e.rotate_right(14) ^ $e.rotate_right(18) ^ $e.rotate_right(41);
-                let ch = ($e & $f) ^ ((!$e) & $g);
-                let t1 = $h.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA512_K.0[$idx]).wrapping_add(w[$idx]);
-                let s0 = $a.rotate_right(28) ^ $a.rotate_right(34) ^ $a.rotate_right(39);
-                let maj = ($a & $b) ^ ($a & $c) ^ ($b & $c);
-                $d = $d.wrapping_add(t1);
-                $h = t1.wrapping_add(s0).wrapping_add(maj);
-            }};
-        }
-        let mut i = 0usize;
-        while i < 80 {
-            round512!(a, b, c, d, e, f, g, h, i);
-            round512!(h, a, b, c, d, e, f, g, i + 1);
-            round512!(g, h, a, b, c, d, e, f, i + 2);
-            round512!(f, g, h, a, b, c, d, e, i + 3);
-            round512!(e, f, g, h, a, b, c, d, i + 4);
-            round512!(d, e, f, g, h, a, b, c, i + 5);
-            round512!(c, d, e, f, g, h, a, b, i + 6);
-            round512!(b, c, d, e, f, g, h, a, i + 7);
-            i += 8;
-        }
-
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
-        state[5] = state[5].wrapping_add(f);
-        state[6] = state[6].wrapping_add(g);
-        state[7] = state[7].wrapping_add(h);
-    }
-}
+impl_sha_compress!(
+    Sha512, u64, 8, 128, 80, SHA512_K,
+    s0_sched: (1, 8, 7), s1_sched: (19, 61, 6),
+    s0_round: (28, 34, 39), s1_round: (14, 18, 41)
+);
 
 /// Supported RFC 9530 cryptographic hash algorithms.
 #[non_exhaustive]

@@ -313,7 +313,7 @@ pub(crate) fn fast_unpadded_stream_payload(raw: RawHeader, rest: &[u8], max_fram
     }
 }
 #[inline(always)]
-fn parse_frame_fast<const VALIDATE_SETTINGS: bool>(raw: RawHeader, rest: &[u8], max_frame_size: u32) -> Option<(Frame<'_>, usize)> {
+fn parse_frame_inline<const VALIDATE_SETTINGS: bool>(raw: RawHeader, rest: &[u8], max_frame_size: u32) -> Result<(Frame<'_>, usize), H2Error> {
     let (length, ty) = (raw.length(), raw.ty());
     let len = length as usize;
     if length <= max_frame_size && len <= rest.len() {
@@ -321,7 +321,7 @@ fn parse_frame_fast<const VALIDATE_SETTINGS: bool>(raw: RawHeader, rest: &[u8], 
         if ty <= 1 {
             if raw.sid != 0 && (raw.flags & (FrameFlags::PADDED | (ty << 5))) == 0 {
                 if ty == 1 {
-                    return Some((
+                    return Ok((
                         Frame::Headers {
                             stream_id: raw.sid,
                             end_stream: (raw.flags & FrameFlags::END_STREAM) != 0,
@@ -333,22 +333,22 @@ fn parse_frame_fast<const VALIDATE_SETTINGS: bool>(raw: RawHeader, rest: &[u8], 
                         end,
                     ));
                 }
-                return Some((Frame::Data { stream_id: raw.sid, end_stream: (raw.flags & FrameFlags::END_STREAM) != 0, data: payload, pad_len: 0 }, end));
+                return Ok((Frame::Data { stream_id: raw.sid, end_stream: (raw.flags & FrameFlags::END_STREAM) != 0, data: payload, pad_len: 0 }, end));
             }
         } else if raw.w0 == 0x0000_0c04 && (((raw.flags & FrameFlags::ACK) as u32) | raw.sid) == 0 && (!VALIDATE_SETTINGS || payload.first_chunk::<12>().is_some_and(setting_ok_12)) {
-            return Some((Frame::Settings { ack: false, payload }, FRAME_HEADER_LEN + 12));
+            return Ok((Frame::Settings { ack: false, payload }, FRAME_HEADER_LEN + 12));
         } else if raw.w0 == 0x0000_0408
             && let Some(&b) = payload.first_chunk::<4>()
         {
             let inc = u32::from_be_bytes(b) & STREAM_ID_MASK;
             if inc != 0 {
-                return Some((Frame::WindowUpdate { stream_id: raw.sid, increment: inc }, FRAME_HEADER_LEN + 4));
+                return Ok((Frame::WindowUpdate { stream_id: raw.sid, increment: inc }, FRAME_HEADER_LEN + 4));
             }
         } else if !VALIDATE_SETTINGS && raw.w0 == 0x0000_0004 && (raw.flags & FrameFlags::ACK) != 0 && raw.sid == 0 {
-            return Some((Frame::Settings { ack: true, payload }, FRAME_HEADER_LEN));
+            return Ok((Frame::Settings { ack: true, payload }, FRAME_HEADER_LEN));
         }
     }
-    None
+    parse_frame_slow_raw(raw, rest, max_frame_size, VALIDATE_SETTINGS)
 }
 #[doc = "Parses a single HTTP/2 frame from `buf`, enforcing `max_frame_size` and RFC 9113 / RFC 9218 framing rules."]
 #[inline(always)]
@@ -390,13 +390,6 @@ pub fn parse_frame(buf: &[u8], max_frame_size: u32) -> Result<(Frame<'_>, usize)
     }
     parse_frame_slow(buf, max_frame_size, true)
 }
-#[inline(always)]
-pub(crate) fn parse_frame_for_conn_raw(raw: RawHeader, rest: &[u8], max_frame_size: u32) -> Result<(Frame<'_>, usize), H2Error> {
-    if let Some(v) = parse_frame_fast::<false>(raw, rest, max_frame_size) {
-        return Ok(v);
-    }
-    parse_frame_slow_raw(raw, rest, max_frame_size, false)
-}
 #[cold]
 #[inline(never)]
 fn parse_frame_slow(buf: &[u8], max_frame_size: u32, validate_settings: bool) -> Result<(Frame<'_>, usize), H2Error> {
@@ -404,6 +397,10 @@ fn parse_frame_slow(buf: &[u8], max_frame_size: u32, validate_settings: bool) ->
         return Err(H2Error::Incomplete);
     };
     parse_frame_slow_raw(decode_raw_header(hdr), rest, max_frame_size, validate_settings)
+}
+#[inline(always)]
+pub(crate) fn parse_frame_for_conn_raw(raw: RawHeader, rest: &[u8], max_frame_size: u32) -> Result<(Frame<'_>, usize), H2Error> {
+    parse_frame_inline::<false>(raw, rest, max_frame_size)
 }
 #[cold]
 #[inline(never)]
@@ -605,7 +602,7 @@ fn write_padded(frame_type: FrameType, flags: u8, sid: u32, prefix: &[u8], body:
     write_frame_parts(&hdr, &hp[FRAME_HEADER_LEN..n], body, pad_len as usize, out)
 }
 #[inline]
-fn encode_frame_inner(frame: &Frame<'_>, out: &mut dyn ByteSink) -> Result<(), H2Error> {
+pub(crate) fn encode_frame_inner(frame: &Frame<'_>, out: &mut dyn ByteSink) -> Result<(), H2Error> {
     match *frame {
         Frame::Data { stream_id, end_stream, data, pad_len } => {
             check_sid!(stream_id);
@@ -742,14 +739,10 @@ pub fn encode_frames_batch(frames: &[Frame<'_>], out: &mut (impl ByteSink + ?Siz
 pub fn decode_frames_batch<'a>(buf: &'a [u8], max_frame_size: u32, mut on_frame: impl FnMut(Frame<'a>) -> Result<(), H2Error>) -> Result<(usize, usize), H2Error> {
     let (mut pos, mut count) = (0usize, 0usize);
     while let Some((hdr, rest)) = buf[pos..].split_first_chunk::<FRAME_HEADER_LEN>() {
-        let raw = decode_raw_header(hdr);
-        let (frame, consumed) = match parse_frame_fast::<true>(raw, rest, max_frame_size) {
-            Some(v) => v,
-            None => match parse_frame_slow_raw(raw, rest, max_frame_size, true) {
-                Ok(v) => v,
-                Err(H2Error::Incomplete) => break,
-                Err(e) => return Err(e),
-            },
+        let (frame, consumed) = match parse_frame_inline::<true>(decode_raw_header(hdr), rest, max_frame_size) {
+            Ok(v) => v,
+            Err(H2Error::Incomplete) => break,
+            Err(e) => return Err(e),
         };
         on_frame(frame)?;
         pos += consumed;
