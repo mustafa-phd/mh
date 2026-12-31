@@ -617,6 +617,12 @@ struct QpackUnblockState {
     closed: bool,
 }
 
+struct QpackEncoderStep {
+    consumed: Result<usize, H3Error>,
+    unblocked: Vec<(u64, Result<QuinnH3StreamFrame, H3Error>)>,
+    conn_err: Option<H3Error>,
+}
+
 struct QpackEncoderExitGuard<'a>(&'a QuinnH3Shared);
 
 impl Drop for QpackEncoderExitGuard<'_> {
@@ -840,19 +846,18 @@ fn abort_bidi_pair(send: &mut quinn::SendStream, recv: &mut quinn::RecvStream, c
     let _ = recv.stop(raw);
 }
 
-async fn read_varint_with_timeout(recv: &mut quinn::RecvStream, buf: &mut Vec<u8>, tmp: &mut [u8], max_bytes: usize) -> Result<(u64, usize, bool), H3Error> {
+async fn read_varint_with_timeout(recv: &mut quinn::RecvStream, buf: &mut Vec<u8>, tmp: &mut [u8], max_bytes: usize) -> Result<(u64, usize), H3Error> {
     loop {
         if !buf.is_empty() {
             match decode_varint(buf) {
-                Ok((val, used)) => return Ok((val, used, false)),
+                Ok(parsed) => return Ok(parsed),
                 Err(H3Error::Incomplete) if buf.len() < max_bytes => {}
                 Err(err) => return Err(err),
             }
         }
         match tokio::time::timeout(UNI_TYPE_READ_TIMEOUT, recv.read(tmp)).await {
             Ok(Ok(Some(n))) => buf.extend_from_slice(&tmp[..n]),
-            Ok(Ok(None)) => return Err(H3Error::Incomplete),
-            Err(_) => return Err(H3Error::Incomplete),
+            Ok(Ok(None)) | Err(_) => return Err(H3Error::Incomplete),
             Ok(Err(_)) => return Err(H3Error::StreamCreationError),
         }
     }
@@ -1217,6 +1222,44 @@ impl QuinnH3Connection {
         }))
     }
 
+    fn step_qpack_encoder(&self, data: &[u8]) -> QpackEncoderStep {
+        let mut h3 = self.shared.lock_h3();
+        let consumed = h3.feed_qpack_encoder_stream(data);
+        let mut unblocked = Vec::new();
+        let mut conn_err = None;
+        if consumed.is_ok() {
+            while let Some((bsid, ev_res)) = h3.poll_unblocked_with_stream() {
+                match ev_res {
+                    Ok(ev) => {
+                        if let Some(frame) = map_h3_event(ev, &h3) {
+                            unblocked.push((bsid, Ok(frame)));
+                        }
+                    }
+                    Err(err) if err.is_connection_error() => {
+                        conn_err = Some(err);
+                        break;
+                    }
+                    Err(err) => unblocked.push((bsid, Err(err))),
+                }
+            }
+            h3.emit_qpack_insert_count_increment();
+        }
+        QpackEncoderStep { consumed, unblocked, conn_err }
+    }
+
+    fn apply_uni_consume(&self, buf: &mut CursorBuf, res: Result<usize, H3Error>) -> Result<bool, QuinnH3Error> {
+        match res {
+            Ok(consumed) => {
+                if consumed > 0 {
+                    buf.consume(consumed);
+                }
+                Ok(true)
+            }
+            Err(H3Error::Incomplete) => Ok(false),
+            Err(err) => Err(self.shared.propagate_conn_error(err)),
+        }
+    }
+
     async fn drive_critical_uni_stream(&self, kind: CriticalUniKind, stream_id: u64, mut recv: quinn::RecvStream, buffered: Vec<u8>) -> Result<(), QuinnH3Error> {
         let (max_buf, chunk_size, overflow_err) = match kind {
             CriticalUniKind::Control => (self.shared.lock_h3().config().max_frame_payload_size.saturating_add(FRAME_HEADER_OVERHEAD), CONTROL_READ_CHUNK_SIZE, H3Error::FrameTooLarge),
@@ -1233,67 +1276,26 @@ impl QuinnH3Connection {
                 CriticalUniKind::Control => {
                     while !buf.is_empty() {
                         let step = self.shared.lock_h3().feed_control_frame(buf.as_slice()).map(|(_, consumed)| consumed);
-                        match step {
-                            Ok(consumed) => buf.consume(consumed),
-                            Err(H3Error::Incomplete) => break,
-                            Err(err) => return Err(self.shared.propagate_conn_error(err)),
+                        if !self.apply_uni_consume(&mut buf, step)? {
+                            break;
                         }
                     }
                 }
                 CriticalUniKind::QpackEncoder => {
                     if !buf.is_empty() {
-                        let (consumed_res, unblocked, conn_err) = {
-                            let mut h3 = self.shared.lock_h3();
-                            let res = h3.feed_qpack_encoder_stream(buf.as_slice());
-                            let mut unblocked = Vec::new();
-                            let mut conn_err = None;
-                            if res.is_ok() {
-                                while let Some((bsid, ev_res)) = h3.poll_unblocked_with_stream() {
-                                    match ev_res {
-                                        Ok(ev) => {
-                                            if let Some(frame) = map_h3_event(ev, &h3) {
-                                                unblocked.push((bsid, Ok(frame)));
-                                            }
-                                        }
-                                        Err(err) if err.is_connection_error() => {
-                                            conn_err = Some(err);
-                                            break;
-                                        }
-                                        Err(err) => unblocked.push((bsid, Err(err))),
-                                    }
-                                }
-                                h3.emit_qpack_insert_count_increment();
-                            }
-                            (res, unblocked, conn_err)
-                        };
-                        self.shared.deliver_unblocked_frames(unblocked);
+                        let step = self.step_qpack_encoder(buf.as_slice());
+                        self.shared.deliver_unblocked_frames(step.unblocked);
                         self.shared.flush_qpack_decoder().await?;
-                        if let Some(err) = conn_err {
+                        if let Some(err) = step.conn_err {
                             return Err(self.shared.propagate_conn_error(err));
                         }
-                        match consumed_res {
-                            Ok(consumed) => {
-                                if consumed > 0 {
-                                    buf.consume(consumed);
-                                }
-                            }
-                            Err(H3Error::Incomplete) => {}
-                            Err(err) => return Err(self.shared.propagate_conn_error(err)),
-                        }
+                        self.apply_uni_consume(&mut buf, step.consumed)?;
                     }
                 }
                 CriticalUniKind::QpackDecoder => {
                     if !buf.is_empty() {
                         let res = self.shared.lock_h3().feed_qpack_decoder_stream(buf.as_slice());
-                        match res {
-                            Ok(consumed) => {
-                                if consumed > 0 {
-                                    buf.consume(consumed);
-                                }
-                            }
-                            Err(H3Error::Incomplete) => {}
-                            Err(err) => return Err(self.shared.propagate_conn_error(err)),
-                        }
+                        self.apply_uni_consume(&mut buf, res)?;
                     }
                 }
             }
@@ -1367,24 +1369,26 @@ impl QuinnH3Connection {
                         drop(permit);
                         let _ = conn.drive_critical_uni_stream(kind, stream_id, recv, buffered).await;
                     }
-                    Ok(Some(QuinnH3UniStream::ExtensionOrUnknown { stream_id, mut recv, .. })) => {
-                        let _ = recv.stop(QuinnH3Shared::varint(H3ErrorCode::NoError.as_u64()));
-                        conn.shared.lock_h3().release_uni_stream_state(stream_id);
-                    }
-                    Ok(Some(QuinnH3UniStream::Push { stream_id, mut recv, .. })) => {
-                        let _ = recv.stop(QuinnH3Shared::varint(H3ErrorCode::RequestRejected.as_u64()));
+                    Ok(Some(stream @ (QuinnH3UniStream::ExtensionOrUnknown { .. } | QuinnH3UniStream::Push { .. }))) => {
+                        let (stream_id, mut recv, code) = match stream {
+                            QuinnH3UniStream::ExtensionOrUnknown { stream_id, recv, .. } => (stream_id, recv, H3ErrorCode::NoError),
+                            QuinnH3UniStream::Push { stream_id, recv, .. } => (stream_id, recv, H3ErrorCode::RequestRejected),
+                            _ => return,
+                        };
+                        let _ = recv.stop(QuinnH3Shared::varint(code.as_u64()));
                         conn.shared.lock_h3().release_uni_stream_state(stream_id);
                     }
                     Ok(Some(QuinnH3UniStream::WebTransport { stream_id, mut recv, mut buffered })) => {
                         let mut tmp = [0u8; 16];
-                        let session_res = read_varint_with_timeout(&mut recv, &mut buffered, &mut tmp, 8).await.and_then(|(session_id, used, _)| {
+                        let session_res = read_varint_with_timeout(&mut recv, &mut buffered, &mut tmp, 8).await.and_then(|(session_id, used)| {
                             conn.shared.lock_h3().bind_webtransport_uni_session(stream_id, session_id)?;
                             Ok((session_id, used))
                         });
                         match session_res {
                             Ok((session_id, used)) => {
                                 let wt_stream = QuinnH3WebTransportUniStream { shared: Arc::clone(&conn.shared), stream_id, session_id, recv, buf: cursor_from_vec_offset(buffered, used), released: false };
-                                if let Err(mpsc::error::TrySendError::Full(mut rejected) | mpsc::error::TrySendError::Closed(mut rejected)) = conn.shared.wt_uni_tx.try_send(wt_stream) {
+                                if let Err(err) = conn.shared.wt_uni_tx.try_send(wt_stream) {
+                                    let mut rejected = err.into_inner();
                                     let _ = rejected.recv.stop(QuinnH3Shared::varint(WT_BUFFERED_STREAM_REJECTED));
                                     rejected.release_state();
                                 }
@@ -1474,7 +1478,8 @@ impl QuinnH3Connection {
                     }
                     let wt_stream =
                         QuinnH3WebTransportBidiStream { shared: Arc::clone(&self.shared), stream_id, session_id, send, recv, buf: cursor_from_vec_offset(buf, used), send_done: false, recv_done: eof, released: false };
-                    if let Err(mpsc::error::TrySendError::Full(mut rejected) | mpsc::error::TrySendError::Closed(mut rejected)) = self.shared.wt_bidi_tx.try_send(wt_stream) {
+                    if let Err(err) = self.shared.wt_bidi_tx.try_send(wt_stream) {
+                        let mut rejected = err.into_inner();
                         abort_bidi_pair(&mut rejected.send, &mut rejected.recv, H3ErrorCode::from_u64(WT_BUFFERED_STREAM_REJECTED));
                         rejected.release_all();
                     }
@@ -1487,7 +1492,8 @@ impl QuinnH3Connection {
         }
 
         let h3_stream = QuinnH3BidiStream::with_buffered(Arc::clone(&self.shared), send, recv, cursor_from_vec_offset(buf, 0), eof);
-        if let Err(mpsc::error::TrySendError::Full(mut rejected) | mpsc::error::TrySendError::Closed(mut rejected)) = self.shared.h3_bidi_tx.try_send(h3_stream) {
+        if let Err(err) = self.shared.h3_bidi_tx.try_send(h3_stream) {
+            let mut rejected = err.into_inner();
             let _ = rejected.reset(H3ErrorCode::RequestRejected);
             let _ = rejected.stop(H3ErrorCode::RequestRejected);
         }
@@ -1662,11 +1668,7 @@ impl QuinnH3Connection {
             encode(&mut h3, &mut buf)?;
             buf
         };
-        if let Err(err) = stream.write_all(&wire).await {
-            self.shared.close_with_h3_code(H3ErrorCode::ClosedCriticalStream, b"control stream write failed");
-            return Err(QuinnH3Error::Write(err));
-        }
-        Ok(())
+        self.shared.write_critical_chunk(stream, &wire, b"control stream write failed").await
     }
 
     /// Sends a `GOAWAY` frame with explicit `id` on the local Control stream.
