@@ -1,28 +1,36 @@
-#!/bin/bash
-# Build times of the two-function Rattle proof example (default: ~/proof-demo,
-# override with PROOF_DIR=/path/to/proof-demo). Three rounds of: the right code
-# after an edit, the i += 2 bug and the <= bug. Each edit also changes a comment,
-# so Bazel can't answer from its cache.
+#!/usr/bin/env bash
+set -euo pipefail
+# Build times of Rattle verification proofs (defaults to repo-relative
+# verification/rattle and //:all_contracts; override via PROOF_DIR and
+# PROOF_TARGET). Copies PROOF_DIR into an isolated temporary workspace so the
+# repository working tree is never mutated in place.
 #
 # For mustafa-phd/mh's own formal verification proofs, see:
 #   antt check --no-cache verification/antt/src
 #   bash verification/rattle/setup_rattle.sh
-PROOF_DIR="${PROOF_DIR:-$HOME/proof-demo}"
-cd "$PROOF_DIR" || exit 1
-cp src/lib.rt /tmp/lib.rt.good
-trap 'cp /tmp/lib.rt.good src/lib.rt' EXIT
-bazel build //:sift >/dev/null 2>&1
-for round in 1 2 3; do
-  for kind in good skip lessequal; do
-    cp /tmp/lib.rt.good src/lib.rt
-    case $kind in
-      skip) sed -i 's/i += 1;/i += 2;/' src/lib.rt ;;
-      lessequal) sed -i 's/if x < limit/if x <= limit/' src/lib.rt ;;
-    esac
-    echo "// round $round $(date +%s%N)" >> src/lib.rt
-    start=$(date +%s.%N)
-    bazel build //:sift >/tmp/proof-$kind-$round.log 2>&1
-    code=$?
-    echo "{\"round\": $round, \"kind\": \"$kind\", \"exit\": $code, \"seconds\": $(echo "$(date +%s.%N) - $start" | bc)}"
-  done
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
+PROOF_DIR="${PROOF_DIR:-${REPO_ROOT}/verification/rattle}"
+PROOF_TARGET="${PROOF_TARGET:-//:all_contracts}"
+ROUNDS="${ROUNDS:-3}"
+
+if [[ ! -d "${PROOF_DIR}" ]]; then
+    echo "error: PROOF_DIR not found: ${PROOF_DIR}" >&2
+    exit 1
+fi
+
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mh-proofs-bench.XXXXXX")"
+trap 'rm -rf "${WORK_DIR}"' EXIT
+cp -R "${PROOF_DIR}/." "${WORK_DIR}/"
+cd "${WORK_DIR}"
+
+bazel build "${PROOF_TARGET}" >/dev/null 2>&1
+for round in $(seq 1 "${ROUNDS}"); do
+    log_file="${WORK_DIR}/proof-round-${round}.log"
+    start_ns="$(python3 -B -c 'import time; print(time.perf_counter_ns())')"
+    code=0
+    bazel build --nocache_test_results "${PROOF_TARGET}" >"${log_file}" 2>&1 || code=$?
+    end_ns="$(python3 -B -c 'import time; print(time.perf_counter_ns())')"
+    secs="$(python3 -B -c 'import sys; print(f"{(int(sys.argv[2]) - int(sys.argv[1])) / 1e9:.4f}")' "${start_ns}" "${end_ns}")"
+    printf '{"round": %s, "target": "%s", "exit": %s, "seconds": %s}\n' "${round}" "${PROOF_TARGET}" "${code}" "${secs}"
 done

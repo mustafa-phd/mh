@@ -400,6 +400,45 @@ fn run_serve_mode(stack: &str) -> ExitCode {
     }
 }
 
+fn collect_stack_runs<F>(stacks: &[&'static str], mut run_stack: F) -> (Vec<BenchResult>, Vec<&'static str>)
+where
+    F: FnMut(&'static str) -> Result<BenchResult, String>,
+{
+    let mut results = Vec::with_capacity(stacks.len());
+    let mut failed = Vec::new();
+    for &stack in stacks {
+        match run_stack(stack) {
+            Ok(r) => results.push(r),
+            Err(e) => {
+                eprintln!("{stack} failed: {e}");
+                failed.push(stack);
+            }
+        }
+    }
+    (results, failed)
+}
+
+fn exit_code_for_failures(failed: &[&'static str]) -> ExitCode {
+    if failed.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        eprintln!("e2e_servers failed stacks: {}", failed.join(", "));
+        ExitCode::FAILURE
+    }
+}
+
+fn enabled_stacks() -> &'static [&'static str] {
+    &[
+        "std-tcp-baseline",
+        #[cfg(feature = "axum")]
+        "axum",
+        #[cfg(feature = "xitca-web")]
+        "xitca-web",
+        #[cfg(feature = "pingora")]
+        "pingora",
+    ]
+}
+
 fn main() -> ExitCode {
     let mut iters = 200usize;
     let mut concurrency = 4usize;
@@ -456,40 +495,69 @@ fn main() -> ExitCode {
         return run_serve_mode(&stack);
     }
 
-    let mut results = Vec::new();
-    match bench_isolated_stack("std-tcp-baseline", iters, concurrency, target_rps) {
-        Ok(r) => results.push(r),
-        Err(e) => {
-            eprintln!("std-tcp-baseline failed: {e}");
-            return ExitCode::FAILURE;
+    let stacks = enabled_stacks();
+    let (results, failed) = collect_stack_runs(stacks, |stack| bench_isolated_stack(stack, iters, concurrency, target_rps));
+
+    if !results.is_empty() {
+        if json {
+            println!("{}", format_json(&results));
+        } else {
+            println!("{:<18} {:<11} {:>8} {:>11} {:>9} {:>9} {:>9} {:>9} {:>9} {:>10} {:>10} {:>10}", "stack", "mode", "reqs", "rps", "p50_us", "p95_us", "p99_us", "p999_us", "max_us", "srv_rss", "srv_pss", "cli_rss");
+            for r in &results {
+                println!(
+                    "{:<18} {:<11} {:>8} {:>11.1} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>10} {:>10} {:>10}",
+                    r.stack, r.load_mode, r.requests, r.rps, r.p50_us, r.p95_us, r.p99_us, r.p999_us, r.max_us, r.server_rss_kib, r.server_pss_kib, r.client_rss_kib
+                );
+            }
         }
     }
-    #[cfg(feature = "axum")]
-    match bench_isolated_stack("axum", iters, concurrency, target_rps) {
-        Ok(r) => results.push(r),
-        Err(e) => eprintln!("axum failed: {e}"),
-    }
-    #[cfg(feature = "xitca-web")]
-    match bench_isolated_stack("xitca-web", iters, concurrency, target_rps) {
-        Ok(r) => results.push(r),
-        Err(e) => eprintln!("xitca-web failed: {e}"),
-    }
-    #[cfg(feature = "pingora")]
-    match bench_isolated_stack("pingora", iters, concurrency, target_rps) {
-        Ok(r) => results.push(r),
-        Err(e) => eprintln!("pingora failed: {e}"),
+    exit_code_for_failures(&failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_result(stack: &'static str) -> BenchResult {
+        BenchResult {
+            stack,
+            load_mode: "open-loop",
+            isolation: "subprocess",
+            requests: 8,
+            elapsed_ms: 10.0,
+            rps: 800.0,
+            p50_us: 100.0,
+            p95_us: 150.0,
+            p99_us: 200.0,
+            p999_us: 250.0,
+            max_us: 300.0,
+            server_rss_kib: 4096,
+            server_pss_kib: 2048,
+            client_rss_kib: 4096,
+            client_pss_kib: 2048,
+        }
     }
 
-    if json {
-        println!("{}", format_json(&results));
-    } else {
-        println!("{:<18} {:<11} {:>8} {:>11} {:>9} {:>9} {:>9} {:>9} {:>9} {:>10} {:>10} {:>10}", "stack", "mode", "reqs", "rps", "p50_us", "p95_us", "p99_us", "p999_us", "max_us", "srv_rss", "srv_pss", "cli_rss");
-        for r in &results {
-            println!(
-                "{:<18} {:<11} {:>8} {:>11.1} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>10} {:>10} {:>10}",
-                r.stack, r.load_mode, r.requests, r.rps, r.p50_us, r.p95_us, r.p99_us, r.p999_us, r.max_us, r.server_rss_kib, r.server_pss_kib, r.client_rss_kib
-            );
-        }
+    #[test]
+    fn collect_stack_runs_succeeds_when_all_stacks_pass() {
+        let stacks = ["std-tcp-baseline", "axum", "xitca-web", "pingora"];
+        let (results, failed) = collect_stack_runs(&stacks, |s| Ok(sample_result(s)));
+        assert_eq!(results.len(), 4);
+        assert!(failed.is_empty());
+        assert_eq!(exit_code_for_failures(&failed), ExitCode::SUCCESS);
     }
-    ExitCode::SUCCESS
+
+    #[test]
+    fn collect_stack_runs_propagates_competitor_failures() {
+        let stacks = ["std-tcp-baseline", "axum", "xitca-web", "pingora"];
+        let (results, failed) = collect_stack_runs(&stacks, |s| match s {
+            "axum" => Err("axum bind error".to_string()),
+            "pingora" => Err("pingora startup timeout".to_string()),
+            ok => Ok(sample_result(ok)),
+        });
+        let ok_names: Vec<&str> = results.iter().map(|r| r.stack).collect();
+        assert_eq!(ok_names, vec!["std-tcp-baseline", "xitca-web"]);
+        assert_eq!(failed, vec!["axum", "pingora"]);
+        assert_eq!(exit_code_for_failures(&failed), ExitCode::FAILURE);
+    }
 }

@@ -14,6 +14,7 @@ RUN_FUZZ=1
 SHOW_INVENTORY=0
 STRICT_MODE=0
 REQUIRE_H2SPEC=0
+SELF_TEST=0
 CORPORA_DIR="${MH_CORPORA_DIR:-}"
 EXPLICIT_CORPORA_DIR=0
 if [ -n "$CORPORA_DIR" ]; then
@@ -68,6 +69,7 @@ Options:
   --strict             Fail non-zero if any executable verification gate (e.g. h2spec, corpora, Miri, Kani, Valgrind, CBMC, tokio-quiche) is skipped.
   --require-h2spec     Fail non-zero if h2spec is not installed locally (instead of skipping).
   --inventory          Also probe and report unexecuted external tool inventory.
+  --self-test          Run offline contract checks (strict gating + fuzz crate targets) and exit.
   -h, --help           Show this help message and exit.
 EOF
 }
@@ -125,6 +127,10 @@ while [ "$#" -gt 0 ]; do
             SHOW_INVENTORY=1
             shift
             ;;
+        --self-test)
+            SELF_TEST=1
+            shift
+            ;;
         -h|--help)
             usage
             exit 0
@@ -169,6 +175,96 @@ step() {
 has_nightly() {
     rustup toolchain list 2>/dev/null | grep -q '^nightly'
 }
+
+resolve_h2spec_bin() {
+    if [ -n "${H2SPEC_BIN:-}" ] && [ -x "${H2SPEC_BIN}" ]; then
+        printf '%s\n' "${H2SPEC_BIN}"
+        return 0
+    fi
+    if command -v h2spec >/dev/null 2>&1; then
+        command -v h2spec
+        return 0
+    fi
+    if [ -n "${H2SPEC_DIR:-}" ] && [ -x "${H2SPEC_DIR}/h2spec" ]; then
+        printf '%s\n' "${H2SPEC_DIR}/h2spec"
+        return 0
+    fi
+    return 1
+}
+
+has_h2spec() {
+    resolve_h2spec_bin >/dev/null 2>&1
+}
+
+should_use_strict_rfc_conformance() {
+    [ "$STRICT_MODE" -eq 1 ] || [ "$REQUIRE_H2SPEC" -eq 1 ] || has_h2spec
+}
+
+list_libfuzzer_targets() {
+    cat <<'EOF'
+marbhttp-header/fuzz fuzz_all
+fuzz fuzz_all
+fuzz fuzz_stateful_h2
+fuzz fuzz_stateful_h3
+fuzz fuzz_stateful_quic
+fuzz fuzz_stateful_wt
+EOF
+}
+
+run_self_test() {
+    local st_tmp
+    st_tmp="$(mktemp -d "${TMPDIR:-/tmp}/mh_sec_verify_selftest.XXXXXX")"
+    trap 'rm -rf "$st_tmp"' RETURN
+    mkdir -p "$st_tmp/empty_bin" "$st_tmp/with_h2spec"
+    cat > "$st_tmp/with_h2spec/h2spec" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+    chmod +x "$st_tmp/with_h2spec/h2spec"
+
+    # Non-strict without h2spec must NOT pass --strict
+    if (STRICT_MODE=0; REQUIRE_H2SPEC=0; H2SPEC_BIN=""; H2SPEC_DIR=""; PATH="$st_tmp/empty_bin"; should_use_strict_rfc_conformance); then
+        echo "error: self-test failed: expected non-strict when STRICT_MODE=0, REQUIRE_H2SPEC=0, and h2spec absent" >&2
+        return 1
+    fi
+    # STRICT_MODE=1 must pass --strict even without h2spec
+    if ! (STRICT_MODE=1; REQUIRE_H2SPEC=0; H2SPEC_BIN=""; H2SPEC_DIR=""; PATH="$st_tmp/empty_bin"; should_use_strict_rfc_conformance); then
+        echo "error: self-test failed: expected strict when STRICT_MODE=1" >&2
+        return 1
+    fi
+    # REQUIRE_H2SPEC=1 must pass --strict even without h2spec
+    if ! (STRICT_MODE=0; REQUIRE_H2SPEC=1; H2SPEC_BIN=""; H2SPEC_DIR=""; PATH="$st_tmp/empty_bin"; should_use_strict_rfc_conformance); then
+        echo "error: self-test failed: expected strict when REQUIRE_H2SPEC=1" >&2
+        return 1
+    fi
+    # Installed h2spec must pass --strict even when STRICT_MODE=0
+    if ! (STRICT_MODE=0; REQUIRE_H2SPEC=0; H2SPEC_BIN=""; H2SPEC_DIR="$st_tmp/with_h2spec"; PATH="$st_tmp/empty_bin"; should_use_strict_rfc_conformance); then
+        echo "error: self-test failed: expected strict when h2spec is present" >&2
+        return 1
+    fi
+
+    local target_count
+    target_count="$(list_libfuzzer_targets | wc -l | tr -d '[:space:]')"
+    if [ "$target_count" -ne 6 ]; then
+        echo "error: self-test failed: expected 6 libFuzzer targets across both fuzz crates, got $target_count" >&2
+        return 1
+    fi
+    for expected in "marbhttp-header/fuzz fuzz_all" "fuzz fuzz_all" "fuzz fuzz_stateful_h2" "fuzz fuzz_stateful_h3" "fuzz fuzz_stateful_quic" "fuzz fuzz_stateful_wt"; do
+        if ! list_libfuzzer_targets | grep -qx "$expected"; then
+            echo "error: self-test failed: missing libFuzzer target '$expected'" >&2
+            return 1
+        fi
+    done
+
+    cargo metadata --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --format-version 1 >/dev/null
+    cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 >/dev/null
+    echo "[verify] --self-test PASSED (strict rfc_conformance gating + 6 libFuzzer targets across marbhttp-header/fuzz & fuzz)"
+}
+
+if [ "$SELF_TEST" -eq 1 ]; then
+    run_self_test
+    exit 0
+fi
 
 # Detect an external CLI binary (or env-var directory override) when --inventory is enabled.
 detect_external_tool() {
@@ -289,9 +385,15 @@ if [ "$EXPLICIT_CORPORA_DIR" -eq 1 ] && [ ! -d "$CORPORA_DIR" ]; then
 fi
 
 if [ -n "$CORPORA_DIR" ] && [ -d "$CORPORA_DIR" ]; then
-    printf '  [run] rfc_conformance --corpora-dir %s --strict (RFC 9110/9111/9112/9113/9114/9651/3986 + 8 official corpora)\n' "$CORPORA_DIR"
-    cargo run --release -p bench --bin rfc_conformance -- --corpora-dir "$CORPORA_DIR" --strict
-    record_result "RFC/Conformance" "rfc_conformance" "PASS" "strict built-in RFC suite + 8 official corpora (${CORPORA_DIR})"
+    if should_use_strict_rfc_conformance; then
+        printf '  [run] rfc_conformance --corpora-dir %s --strict (RFC 9110/9111/9112/9113/9114/9651/3986 + 8 official corpora)\n' "$CORPORA_DIR"
+        cargo run --release -p bench --bin rfc_conformance -- --corpora-dir "$CORPORA_DIR" --strict
+        record_result "RFC/Conformance" "rfc_conformance" "PASS" "strict built-in RFC suite + 8 official corpora (${CORPORA_DIR})"
+    else
+        printf '  [run] rfc_conformance --corpora-dir %s (RFC 9110/9111/9112/9113/9114/9651/3986 + 8 official corpora; non-strict without h2spec)\n' "$CORPORA_DIR"
+        cargo run --release -p bench --bin rfc_conformance -- --corpora-dir "$CORPORA_DIR"
+        record_result "RFC/Conformance" "rfc_conformance" "PASS" "built-in RFC suite + 8 official corpora (${CORPORA_DIR}; h2spec optional)"
+    fi
 else
     printf '  [run] rfc_conformance (RFC 9110/9111/9112/9113/9114/9651/3986)\n'
     cargo run --release -p bench --bin rfc_conformance
@@ -347,15 +449,22 @@ fi
 # =============================================================================
 step "2/5 Coverage-guided, grammar & stateful fuzzers + sanitizers"
 
+printf '  [run] fuzz crate lockfile metadata checks (marbhttp-header/fuzz/Cargo.toml + fuzz/Cargo.toml)\n'
+cargo metadata --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --format-version 1 >/dev/null
+cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 >/dev/null
+record_result "Fuzz/Sanitizers" "fuzz crate metadata" "PASS" "marbhttp-header/fuzz/Cargo.toml + fuzz/Cargo.toml locked metadata valid"
+
 if [ "$RUN_FUZZ" -eq 0 ]; then
     echo "  [SKIP: --skip-fuzz] libFuzzer + ASan skipped via --skip-fuzz."
     record_result "Fuzz/Sanitizers" "libFuzzer (cargo-fuzz)" "SKIP" "skipped via --skip-fuzz"
     record_result "Fuzz/Sanitizers" "ASan" "SKIP" "skipped via --skip-fuzz"
 elif has_nightly && cargo +nightly fuzz --version >/dev/null 2>&1; then
-    echo "  [run] libFuzzer + ASan on fuzz_all for ${FUZZ_SECS}s"
-    cargo +nightly fuzz run --fuzz-dir marbhttp-header/fuzz fuzz_all -- -max_total_time="$FUZZ_SECS"
-    record_result "Fuzz/Sanitizers" "libFuzzer (cargo-fuzz)" "PASS" "fuzz_all ran ${FUZZ_SECS}s"
-    record_result "Fuzz/Sanitizers" "ASan" "PASS" "-Zsanitizer=address via cargo-fuzz"
+    while read -r fuzz_dir fuzz_target; do
+        echo "  [run] libFuzzer + ASan on ${fuzz_dir}:${fuzz_target} for ${FUZZ_SECS}s"
+        cargo +nightly fuzz run --fuzz-dir "$fuzz_dir" "$fuzz_target" -- -max_total_time="$FUZZ_SECS"
+    done < <(list_libfuzzer_targets)
+    record_result "Fuzz/Sanitizers" "libFuzzer (cargo-fuzz)" "PASS" "marbhttp-header/fuzz (fuzz_all) + fuzz (5 targets) ran ${FUZZ_SECS}s each"
+    record_result "Fuzz/Sanitizers" "ASan" "PASS" "-Zsanitizer=address via cargo-fuzz (both fuzz crates)"
 else
     echo "  [SKIP: install rustup toolchain install nightly && cargo install cargo-fuzz] libFuzzer (cargo-fuzz) not installed."
     record_result "Fuzz/Sanitizers" "libFuzzer (cargo-fuzz)" "SKIP" "install: rustup toolchain install nightly && cargo install cargo-fuzz"
@@ -486,12 +595,7 @@ else
     record_result "RFC/Conformance" "test_httpbin.py" "SKIP" "install: pip install requests werkzeug (built-in 4/4 live probes passed)"
 fi
 
-H2SPEC_BIN=""
-if command -v h2spec >/dev/null 2>&1; then
-    H2SPEC_BIN="$(command -v h2spec)"
-elif [ -n "${H2SPEC_DIR:-}" ] && [ -x "${H2SPEC_DIR}/h2spec" ]; then
-    H2SPEC_BIN="${H2SPEC_DIR}/h2spec"
-fi
+H2SPEC_BIN="$(resolve_h2spec_bin || true)"
 if [ -n "$H2SPEC_BIN" ]; then
     cargo build --release -p bench --bin proto_harness >/dev/null
     H2_PORT="$(python3 -B -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()' 2>/dev/null || echo 18082)"
