@@ -108,7 +108,7 @@ impl_error_display!(CookieError {
 crate::impl_from_sink_overflow!(CookieError => Overflow);
 #[inline(always)]
 fn bad_cookie_octet16(c: &[u8; 16]) -> [u8; 16] {
-    crate::map_arr(c, |b| b.wrapping_sub(0x21).saturating_sub(0x5d) | u8::from(matches!(b, b'"' | b',' | b';' | b'\\')))
+    crate::map_bytes(c, |b| b.wrapping_sub(0x21).saturating_sub(0x5d) | u8::from(matches!(b, b'"' | b',' | b';' | b'\\')))
 }
 #[inline(always)]
 const fn swar_bad_cookie8(w: u64) -> u64 {
@@ -289,7 +289,7 @@ const fn swar_bad_av8(w: u64) -> u64 {
 }
 #[inline(always)]
 fn bad_av_no_semi16(c: &[u8; 16]) -> [u8; 16] {
-    crate::map_arr(c, |b| b.wrapping_sub(0x20).saturating_sub(0x5e) | u8::from(b == b';'))
+    crate::map_bytes(c, |b| b.wrapping_sub(0x20).saturating_sub(0x5e) | u8::from(b == b';'))
 }
 #[inline(never)]
 fn is_valid_av_no_semi(val: &[u8]) -> bool {
@@ -366,16 +366,19 @@ impl<'a> SetCookie<'a> {
         s.try_extend_from_slice(self.name)?;
         s.try_push(b'=')?;
         s.try_extend_from_slice(self.value)?;
-        for (pfx, val) in [(b"; Expires=".as_slice(), self.expires), (b"; Max-Age=".as_slice(), (!ma_slice.is_empty()).then_some(ma_slice)), (b"; Domain=".as_slice(), self.domain), (b"; Path=".as_slice(), self.path)] {
-            if let Some(v) = val {
-                s.try_extend_from_slice(pfx)?;
+        for (prefix, value) in
+            [(b"; Expires=".as_slice(), self.expires), (b"; Max-Age=".as_slice(), (!ma_slice.is_empty()).then_some(ma_slice)), (b"; Domain=".as_slice(), self.domain), (b"; Path=".as_slice(), self.path)]
+        {
+            if let Some(v) = value {
+                s.try_extend_from_slice(prefix)?;
                 s.try_extend_from_slice(v)?;
             }
         }
-        for (on, flag) in [(self.secure, b"; Secure".as_slice()), (self.http_only, b"; HttpOnly".as_slice())] {
-            if on {
-                s.try_extend_from_slice(flag)?;
-            }
+        if self.secure {
+            s.try_extend_from_slice(b"; Secure")?;
+        }
+        if self.http_only {
+            s.try_extend_from_slice(b"; HttpOnly")?;
         }
         if let Some(ss) = self.same_site {
             s.try_extend_from_slice(same_site_attr(ss))?;
@@ -590,11 +593,21 @@ impl<'a> Cookies<'a> {
     pub fn iter(&self) -> CookiesIter<'_, 'a> {
         CookiesIter { parts: self.parts.iter(), current: None }
     }
-    crate::pub_getters!(
-        #[inline(always)] headers(&self) -> &[Cookie<'a>] => &self.parts, "Returns the underlying validated [`Cookie`] header slices.";
-        #[inline(always)] header_count(&self) -> usize => self.parts.len(), "Returns the number of `Cookie` header lines combined in this collection.";
-        #[inline(always)] is_empty(&self) -> bool => self.parts.is_empty(), "Returns `true` if this collection contains no `Cookie` headers.";
-    );
+    #[doc = "Returns the underlying validated [`Cookie`] header slices."]
+    #[inline(always)]
+    pub fn headers(&self) -> &[Cookie<'a>] {
+        &self.parts
+    }
+    #[doc = "Returns the number of `Cookie` header lines combined in this collection."]
+    #[inline(always)]
+    pub fn header_count(&self) -> usize {
+        self.parts.len()
+    }
+    #[doc = "Returns `true` if this collection contains no `Cookie` headers."]
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.parts.is_empty()
+    }
     #[cold]
     #[inline(never)]
     fn encode_dyn(&self, total: usize, out: &mut dyn ByteSink) -> Result<usize, CookieError> {
@@ -1100,7 +1113,7 @@ mod jar {
 
     #[inline(always)]
     fn bad_host_chunk16(c: &[u8; 16]) -> [u8; 16] {
-        crate::map_arr(c, |b| b.wrapping_sub(0x21).saturating_sub(0x5d) | u8::from(matches!(b, b'/' | b'?' | b'#' | b';' | b'\\' | b'"')))
+        crate::map_bytes(c, |b| b.wrapping_sub(0x21).saturating_sub(0x5d) | u8::from(matches!(b, b'/' | b'?' | b'#' | b';' | b'\\' | b'"')))
     }
 
     #[inline(always)]
@@ -1332,15 +1345,16 @@ mod jar {
             let norm_bytes = norm.as_slice();
             let off = u32::try_from(self.buf.len()).map_err(|_| CookieError::Overflow)?;
             let len = u32::try_from(norm_bytes.len()).map_err(|_| CookieError::Overflow)?;
-            let sp = Span { off, len };
+            let span = Span { off, len };
             let idx = if let Some(reused) = self.free_list.pop() {
                 let idx = reused as usize;
-                (self.spans[idx], self.refcounts[idx]) = (sp, 1);
+                self.spans[idx] = span;
+                self.refcounts[idx] = 1;
                 idx
             } else {
                 ensure!(self.spans.len() < u16::MAX as usize, CookieError::Overflow);
                 let idx = self.spans.len();
-                self.spans.push(sp);
+                self.spans.push(span);
                 self.refcounts.push(1);
                 idx
             };
@@ -1763,13 +1777,35 @@ mod jar {
             Self::from_table(KeyValTable::with_seed(seed), limits)
         }
 
-        crate::pub_getters!(
-            #[inline(always)] const limits(&self) -> CookieJarLimits => self.limits, "Returns the configured [`CookieJarLimits`].";
-            #[inline(always)] const len(&self) -> usize => self.len as usize, "Returns the number of currently stored cookies.";
-            #[inline(always)] const is_empty(&self) -> bool => self.len == 0, "Returns `true` if no cookies are stored.";
-            #[inline(always)] const live_bytes(&self) -> usize => self.live_bytes as usize, "Returns the total live byte size (`name + value + domain + path`) of stored cookies.";
-            #[inline(always)] const domain_count(&self) -> usize => self.domains.len(), "Returns the number of distinct domain keys currently indexed.";
-        );
+        /// Returns the configured [`CookieJarLimits`].
+        #[inline(always)]
+        pub const fn limits(&self) -> CookieJarLimits {
+            self.limits
+        }
+
+        /// Returns the number of currently stored cookies.
+        #[inline(always)]
+        pub const fn len(&self) -> usize {
+            self.len as usize
+        }
+
+        /// Returns `true` if no cookies are stored.
+        #[inline(always)]
+        pub const fn is_empty(&self) -> bool {
+            self.len == 0
+        }
+
+        /// Returns the total live byte size (`name + value + domain + path`) of stored cookies.
+        #[inline(always)]
+        pub const fn live_bytes(&self) -> usize {
+            self.live_bytes as usize
+        }
+
+        /// Returns the number of distinct domain keys currently indexed.
+        #[inline(always)]
+        pub const fn domain_count(&self) -> usize {
+            self.domains.len()
+        }
 
         #[inline]
         fn find_domain_bucket(&self, domain: &[u8]) -> Option<usize> {

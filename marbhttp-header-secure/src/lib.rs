@@ -387,7 +387,7 @@ pub mod _swar {
     }
     #[inline(always)]
     fn has_ascii_upper16(c: &[u8; 16]) -> bool {
-        super::is_nonzero16(super::map_arr(c, |b| 1u8.saturating_sub(b.wrapping_sub(b'A').saturating_sub(25))))
+        super::is_nonzero16(super::map_bytes(c, |b| 1u8.saturating_sub(b.wrapping_sub(b'A').saturating_sub(25))))
     }
     #[doc = "Returns `true` if `s` contains any ASCII uppercase letter (`A..=Z`) using 16-byte SIMD / 8-byte SWAR."]
     #[inline(always)]
@@ -945,16 +945,16 @@ pub(crate) fn read_le_u64(s: &[u8], off: usize) -> u64 {
     s.get(off..).and_then(<[u8]>::first_chunk::<8>).map_or(0, |&c| u64::from_le_bytes(c))
 }
 #[inline(always)]
-pub(crate) fn map_arr<const N: usize>(c: &[u8; N], f: impl Fn(u8) -> u8) -> [u8; N] {
-    let mut r = [0u8; N];
+pub(crate) fn map_bytes<const N: usize>(chunk: &[u8; N], f: impl Fn(u8) -> u8) -> [u8; N] {
+    let mut out = [0u8; N];
     for i in 0..N {
-        r[i] = f(c[i]);
+        out[i] = f(chunk[i]);
     }
-    r
+    out
 }
 #[inline(always)]
 pub(crate) fn bad_b64_16(c: &[u8; 16]) -> [u8; 16] {
-    map_arr(c, |b| (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'0').saturating_sub(9)).min(b ^ b'+').min(b ^ b'/'))
+    map_bytes(c, |b| (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'0').saturating_sub(9)).min(b ^ b'+').min(b ^ b'/'))
 }
 #[inline(always)]
 pub(crate) fn chunk16(s: &[u8], off: usize) -> &[u8; 16] {
@@ -965,20 +965,20 @@ pub(crate) fn is_nonzero16(a: [u8; 16]) -> bool {
     u128::from_ne_bytes(a) != 0
 }
 #[inline(always)]
-pub(crate) fn zip_arr16(a: [u8; 16], b: [u8; 16], f: impl Fn(u8, u8) -> u8) -> [u8; 16] {
-    let mut r = [0u8; 16];
+pub(crate) fn zip_bytes16(a: [u8; 16], b: [u8; 16], f: impl Fn(u8, u8) -> u8) -> [u8; 16] {
+    let mut out = [0u8; 16];
     for i in 0..16 {
-        r[i] = f(a[i], b[i]);
+        out[i] = f(a[i], b[i]);
     }
-    r
+    out
 }
 #[inline(always)]
 pub(crate) fn or16(a: [u8; 16], b: [u8; 16]) -> [u8; 16] {
-    zip_arr16(a, b, |x, y| x | y)
+    zip_bytes16(a, b, |x, y| x | y)
 }
 #[inline(always)]
 pub(crate) fn masked_nonzero16(a: [u8; 16], len: usize) -> bool {
-    is_nonzero16(zip_arr16(a, LEN_MASK[len], |x, y| x & y))
+    is_nonzero16(zip_bytes16(a, LEN_MASK[len], |x, y| x & y))
 }
 #[inline(always)]
 pub(crate) fn eq_ascii_7(s: &[u8], a: &[u8; 4], b: &[u8; 4]) -> bool {
@@ -1544,7 +1544,7 @@ const fn swar_bad_alnum4(w: u32) -> u32 {
 }
 #[inline(always)]
 pub(crate) fn bad_alnum(c: &[u8; 16]) -> [u8; 16] {
-    map_arr(c, |b| (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'0').saturating_sub(9)).min(b ^ b'-'))
+    map_bytes(c, |b| (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'0').saturating_sub(9)).min(b ^ b'-'))
 }
 #[inline(always)]
 pub(crate) const fn swar_bad_vchar8(w: u64) -> u64 {
@@ -1556,23 +1556,23 @@ fn bad_val_byte(b: u8) -> u8 {
 }
 #[inline(always)]
 pub(crate) fn bad_val(c: &[u8; 16]) -> [u8; 16] {
-    map_arr(c, bad_val_byte)
+    map_bytes(c, bad_val_byte)
 }
 #[inline(always)]
 pub(crate) fn bad_relaxed(c: &[u8; 16]) -> [u8; 16] {
-    map_arr(c, |b| u8::from(b == 0) | u8::from(b == b'\r') | u8::from(b == b'\n'))
+    map_bytes(c, |b| u8::from(b == 0) | u8::from(b == b'\r') | u8::from(b == b'\n'))
 }
 #[inline(always)]
 pub(crate) fn bad_val_fast(c: &[u8; 16]) -> [u8; 16] {
-    map_arr(c, |b| b.wrapping_sub(0x20).saturating_sub(0x5e))
+    map_bytes(c, |b| b.wrapping_sub(0x20).saturating_sub(0x5e))
 }
 #[inline(always)]
 pub(crate) fn bad_alnum_mask16(c: &[u8; 16], mask: &[u8; 16]) -> [u8; 16] {
-    zip_arr16(bad_alnum(c), *mask, |x, y| x & y)
+    zip_bytes16(bad_alnum(c), *mask, |x, y| x & y)
 }
 #[inline(always)]
 pub(crate) fn us16(c: &[u8; 16]) -> [u8; 16] {
-    map_arr(c, |b| if b == b'_' { 0xff } else { 0 })
+    map_bytes(c, |b| if b == b'_' { 0xff } else { 0 })
 }
 #[inline(always)]
 pub(crate) fn has_us_le16(c: &[u8; 16], nl: usize) -> bool {
@@ -1968,7 +1968,7 @@ const fn swar_bad_lower_alnum4(w: u32) -> u32 {
 }
 #[inline(always)]
 fn bad_lower_alnum16(c: &[u8; 16]) -> [u8; 16] {
-    map_arr(c, |b| b.wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'0').saturating_sub(9)).min(b ^ b'-'))
+    map_bytes(c, |b| b.wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'0').saturating_sub(9)).min(b ^ b'-'))
 }
 #[cold]
 #[inline(never)]

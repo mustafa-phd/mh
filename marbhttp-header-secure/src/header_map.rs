@@ -217,91 +217,56 @@ impl core::fmt::Debug for HeaderMap {
         dm.finish()
     }
 }
-macro_rules! def_order_iter {
-    ($(#[$m:meta])* $ty:ident $(<$lt:lifetime>)?, $map_ty:ty, $item:ty, |$e:ident, $buf:ident| $proj:expr) => {
-        $(#[$m])*
-        pub struct $ty $(<$lt>)? {
-            map: $map_ty,
-            cur: u32,
-            rem: usize,
-        }
-        impl $(<$lt>)? Iterator for $ty $(<$lt>)? {
-            type Item = $item;
-            #[inline]
-            fn next(&mut self) -> Option<Self::Item> {
-                if self.cur == ORDER_NONE {
-                    return None;
-                }
-                let ($e, $buf) = (self.map.entries[self.cur as usize], &self.map.buf);
-                (self.cur, self.rem) = ($e.order.next, self.rem - 1);
-                Some($proj)
-            }
-            #[inline(always)]
-            fn size_hint(&self) -> (usize, Option<usize>) {
-                (self.rem, Some(self.rem))
-            }
-        }
-        impl $(<$lt>)? ExactSizeIterator for $ty $(<$lt>)? {
-            #[inline(always)]
-            fn len(&self) -> usize {
-                self.rem
-            }
-        }
-        impl $(<$lt>)? core::iter::FusedIterator for $ty $(<$lt>)? {}
-    };
+#[doc = "Insertion-order iterator yielding `(name, value)` byte slices from a [`HeaderMap`]."]
+#[derive(Clone, Debug)]
+pub struct HeaderMapIter<'a> {
+    map: &'a HeaderMap,
+    cur: u32,
+    rem: usize,
 }
-def_order_iter!(
-    #[doc = "Insertion-order iterator yielding `(name, value)` byte slices from a [`HeaderMap`]."]
-    #[derive(Clone, Debug)]
-    HeaderMapIter<'a>, &'a HeaderMap, (&'a [u8], &'a [u8]), |e, buf| (e.name.as_slice(buf), e.value.as_slice(buf))
-);
-def_order_iter!(
-    #[doc = "Insertion-order iterator yielding `(name, value, sensitive)` tuples from a [`HeaderMap`]."]
-    #[derive(Clone, Debug)]
-    HeaderMapFlagsIter<'a>, &'a HeaderMap, (&'a [u8], &'a [u8], bool), |e, buf| (e.name.as_slice(buf), e.value.as_slice(buf), e.is_sensitive())
-);
-def_order_iter!(
-    #[doc = "Insertion-order iterator yielding `(name, value, IndexingMode)` tuples from a [`HeaderMap`]."]
-    #[derive(Clone, Debug)]
-    HeaderMapIndexingIter<'a>, &'a HeaderMap, (&'a [u8], &'a [u8], crate::codec::IndexingMode), |e, buf| (
-        e.name.as_slice(buf),
-        e.value.as_slice(buf),
-        if e.is_sensitive() { crate::codec::IndexingMode::NeverIndexed } else { crate::codec::IndexingMode::Indexed }
-    )
-);
-def_order_iter!(
-    #[doc = "Insertion-order outbound iterator yielding `(name, value, Option<KnownHeader>, sensitive)` tuples where known header names are canonical lowercase."]
-    #[doc(hidden)]
-    #[derive(Clone, Debug)]
-    HeaderMapOutboundIter<'a>, &'a HeaderMap, (&'a [u8], &'a [u8], Option<KnownHeader>, bool), |e, buf| {
-        let kid = e.known_id() as usize;
-        let (name, known) = if kid < KnownHeader::COUNT {
-            let kh = KnownHeader::ALL[kid];
-            (kh.as_bytes(), Some(kh))
-        } else {
-            (e.name.as_slice(buf), None)
-        };
-        (name, e.value.as_slice(buf), known, e.is_sensitive())
-    }
-);
-def_order_iter!(
-    #[doc = "Draining insertion-order iterator yielding owned `(name, value)` byte vectors from a [`HeaderMap`] and clearing the map on drop while retaining allocated capacity."]
-    #[derive(Debug)]
-    HeaderMapDrain<'a>, &'a mut HeaderMap, (Vec<u8>, Vec<u8>), |e, buf| (e.name.as_slice(buf).to_vec(), e.value.as_slice(buf).to_vec())
-);
-def_order_iter!(
-    #[doc = "Owning insertion-order iterator yielding `(name, value)` byte vectors from a consumed [`HeaderMap`]."]
-    #[derive(Debug)]
-    HeaderMapIntoIter,
-    HeaderMap,
-    (Vec<u8>, Vec<u8>),
-    |e, buf| (e.name.as_slice(buf).to_vec(), e.value.as_slice(buf).to_vec())
-);
-def_order_iter!(
-    #[doc = "Insertion-order iterator yielding all value byte slices from a [`HeaderMap`]."]
-    #[derive(Clone, Debug)]
-    HeaderMapAllValues<'a>, &'a HeaderMap, &'a [u8], |e, buf| e.value.as_slice(buf)
-);
+#[doc = "Insertion-order iterator yielding `(name, value, sensitive)` tuples from a [`HeaderMap`]."]
+#[derive(Clone, Debug)]
+pub struct HeaderMapFlagsIter<'a> {
+    map: &'a HeaderMap,
+    cur: u32,
+    rem: usize,
+}
+#[doc = "Insertion-order iterator yielding `(name, value, IndexingMode)` tuples from a [`HeaderMap`]."]
+#[derive(Clone, Debug)]
+pub struct HeaderMapIndexingIter<'a> {
+    map: &'a HeaderMap,
+    cur: u32,
+    rem: usize,
+}
+#[doc = "Insertion-order outbound iterator yielding `(name, value, Option<KnownHeader>, sensitive)` tuples where known header names are canonical lowercase."]
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct HeaderMapOutboundIter<'a> {
+    map: &'a HeaderMap,
+    cur: u32,
+    rem: usize,
+}
+#[doc = "Draining insertion-order iterator yielding owned `(name, value)` byte vectors from a [`HeaderMap`] and clearing the map on drop while retaining allocated capacity."]
+#[derive(Debug)]
+pub struct HeaderMapDrain<'a> {
+    map: &'a mut HeaderMap,
+    cur: u32,
+    rem: usize,
+}
+#[doc = "Owning insertion-order iterator yielding `(name, value)` byte vectors from a consumed [`HeaderMap`]."]
+#[derive(Debug)]
+pub struct HeaderMapIntoIter {
+    map: HeaderMap,
+    cur: u32,
+    rem: usize,
+}
+#[doc = "Insertion-order iterator yielding all value byte slices from a [`HeaderMap`]."]
+#[derive(Clone, Debug)]
+pub struct HeaderMapAllValues<'a> {
+    map: &'a HeaderMap,
+    cur: u32,
+    rem: usize,
+}
 #[doc = "Insertion-order iterator yielding all value byte slices for a header key in a [`HeaderMap`]."]
 #[derive(Clone, Debug)]
 pub struct HeaderMapValues<'a> {
@@ -714,23 +679,23 @@ impl HeaderMap {
         self.buf.len().checked_add(extra_a).and_then(|s| s.checked_add(extra_b)).is_some_and(|s| s <= u32::MAX as usize)
     }
     #[inline(always)]
-    fn has_slot_cap(&self) -> bool {
+    fn has_slot_capacity(&self) -> bool {
         self.free_head != SLOT_NONE || self.entries.len() < SLOT_NONE as usize
     }
     #[inline(always)]
-    fn register_known_self(&mut self, ki: usize) -> (EntryLoc, bool) {
-        let mut sm = self.sec_mask;
-        let res = self.register_known(ki, &mut sm);
-        self.sec_mask = sm;
+    fn register_known_self(&mut self, known_index: usize) -> (EntryLoc, bool) {
+        let mut sec_mask = self.sec_mask;
+        let res = self.register_known(known_index, &mut sec_mask);
+        self.sec_mask = sec_mask;
         res
     }
     #[doc = "Appends a single pre-validated `(name, value)` entry carrying its [`KnownHeader`] classification, underscore flag, and sensitivity bit without re-running header syntax validation."]
     #[doc(hidden)]
     #[inline]
     pub fn _push_prevalidated(&mut self, name: &[u8], value: &[u8], known: Option<KnownHeader>, has_underscore: bool, sensitive: bool) -> Result<(), SecureError> {
-        if !self.fits_bytes(name.len(), value.len()) || !self.has_slot_cap() {
+        if !self.fits_bytes(name.len(), value.len()) || !self.has_slot_capacity() {
             self.compact();
-            ensure!(self.fits_bytes(name.len(), value.len()) && self.has_slot_cap(), SecureError::TooLarge);
+            ensure!(self.fits_bytes(name.len(), value.len()) && self.has_slot_capacity(), SecureError::TooLarge);
         }
         self.may_have_underscore |= has_underscore;
         if known.is_none() {
@@ -750,7 +715,7 @@ impl HeaderMap {
         let mut guard = self.extend_guard();
         for (n, v, known, us, sens) in it {
             let map = &mut *guard.map;
-            ensure!(map.fits_bytes(n.len(), v.len()) && map.has_slot_cap(), SecureError::TooLarge);
+            ensure!(map.fits_bytes(n.len(), v.len()) && map.has_slot_capacity(), SecureError::TooLarge);
             map.may_have_underscore |= us;
             if known.is_none() {
                 map.may_have_custom_uppercase |= has_ascii_upper(n);
@@ -816,11 +781,21 @@ impl HeaderMap {
     }
 }
 impl HeaderMap {
-    crate::pub_getters!(
-        #[inline(always)] const len(&self) -> usize => self.len, "Returns the total number of header entries (including multi-value occurrences).";
-        #[inline(always)] const is_empty(&self) -> bool => self.len == 0, "Returns `true` if this map contains no header entries.";
-        #[inline(always)] capacity(&self) -> usize => self.entries.capacity(), "Returns the number of header entries this map can hold without reallocating its slot table.";
-    );
+    #[doc = "Returns the total number of header entries (including multi-value occurrences)."]
+    #[inline(always)]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+    #[doc = "Returns `true` if this map contains no header entries."]
+    #[inline(always)]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    #[doc = "Returns the number of header entries this map can hold without reallocating its slot table."]
+    #[inline(always)]
+    pub fn capacity(&self) -> usize {
+        self.entries.capacity()
+    }
     #[doc = "Reserves capacity for at least `additional` more header entries."]
     #[inline]
     pub fn reserve(&mut self, additional: usize) {
@@ -1298,11 +1273,11 @@ impl HeaderMap {
         if !replace {
             self.entries[tail as usize].set_next_same(idx);
         }
-        if let Some(c) = chain {
+        if let Some(chain) = chain {
             if replace {
-                *c = (idx, idx);
+                *chain = (idx, idx);
             } else {
-                c.1 = idx;
+                chain.1 = idx;
             }
         }
     }
@@ -1349,12 +1324,12 @@ impl HeaderMap {
             EntryLoc::Known(kh) => known.as_deref_mut().map(|k| &mut k[kh.index()]),
             EntryLoc::Custom(s) => Some(&mut custom_chains[s]),
         };
-        if let Some(c) = chain {
+        if let Some(chain) = chain {
             if !existed {
-                *c = (idx, idx);
+                *chain = (idx, idx);
             } else {
-                entries[c.1 as usize].set_next_same(idx);
-                c.1 = idx;
+                entries[chain.1 as usize].set_next_same(idx);
+                chain.1 = idx;
             }
         } else if existed && let EntryLoc::Known(kh) = loc {
             let mut tail = Self::scan_known_head(&entries[..idx as usize], kh.index());
@@ -1424,14 +1399,14 @@ impl HeaderMap {
     #[inline]
     pub(crate) fn insert_known_prevalidated_no_compact(&mut self, key: KnownHeader, value: &[u8], replace: bool) -> Result<(), SecureError> {
         let name = key.as_bytes();
-        ensure!(self.fits_bytes(name.len(), value.len()) && self.has_slot_cap(), SecureError::TooLarge);
+        ensure!(self.fits_bytes(name.len(), value.len()) && self.has_slot_capacity(), SecureError::TooLarge);
         self.push_validated(Some(key), name, value, replace, false);
         Ok(())
     }
     #[inline]
     pub(crate) fn insert_known_staged_no_compact(&mut self, key: KnownHeader, value_span: Span, replace: bool) -> Result<(), SecureError> {
         let name = key.as_bytes();
-        ensure!(self.fits_bytes(name.len(), 0) && self.has_slot_cap(), SecureError::TooLarge);
+        ensure!(self.fits_bytes(name.len(), 0) && self.has_slot_capacity(), SecureError::TooLarge);
         let (loc, existed, known_id, tail) = self.prepare_chain(Some(key), name, replace);
         let is_head = replace || !existed;
         let noff = self.buf.len() as u32;
@@ -1455,7 +1430,7 @@ impl HeaderMap {
             compacted = true;
             ensure!(self.fits_bytes(raw_name.len(), value.len()), SecureError::TooLarge);
         }
-        ensure!(self.has_slot_cap(), SecureError::TooLarge);
+        ensure!(self.has_slot_capacity(), SecureError::TooLarge);
         self.may_have_underscore |= has_us;
         self.may_have_custom_uppercase |= has_up;
         Ok(compacted)
@@ -1792,10 +1767,10 @@ impl<'a> OccupiedEntry<'a> {
     #[inline]
     fn mutate_val(&mut self, value: &[u8], replace: bool, sensitive: bool) -> Result<(), SecureError> {
         ensure!(value_control_free(value), SecureError::MalformedHeaderValue);
-        if !self.map.fits_bytes(value.len(), 0) || !self.map.has_slot_cap() {
+        if !self.map.fits_bytes(value.len(), 0) || !self.map.has_slot_capacity() {
             let head = self.chain().0;
             self.compact_preserving_loc(head);
-            ensure!(self.map.fits_bytes(value.len(), 0) && self.map.has_slot_cap(), SecureError::TooLarge);
+            ensure!(self.map.fits_bytes(value.len(), 0) && self.map.has_slot_capacity(), SecureError::TooLarge);
         }
         let (head, tail) = self.chain();
         let name_span = self.map.entries[head as usize].name;
@@ -1903,6 +1878,33 @@ impl<'a, K: HeaderKey> VacantEntry<'a, K> {
         Ok(())
     }
 }
+macro_rules! impl_order_iter {
+    ($ty:ident $(<$lt:lifetime>)?, $item:ty, |$e:ident, $buf:ident| $proj:expr) => {
+        impl $(<$lt>)? Iterator for $ty $(<$lt>)? {
+            type Item = $item;
+            #[inline]
+            fn next(&mut self) -> Option<Self::Item> {
+                if self.cur == ORDER_NONE {
+                    return None;
+                }
+                let ($e, $buf) = (self.map.entries[self.cur as usize], &self.map.buf);
+                (self.cur, self.rem) = ($e.order.next, self.rem - 1);
+                Some($proj)
+            }
+            #[inline(always)]
+            fn size_hint(&self) -> (usize, Option<usize>) {
+                (self.rem, Some(self.rem))
+            }
+        }
+        impl $(<$lt>)? ExactSizeIterator for $ty $(<$lt>)? {
+            #[inline(always)]
+            fn len(&self) -> usize {
+                self.rem
+            }
+        }
+        impl $(<$lt>)? core::iter::FusedIterator for $ty $(<$lt>)? {}
+    };
+}
 impl<'a> IntoIterator for &'a HeaderMap {
     type Item = (&'a [u8], &'a [u8]);
     type IntoIter = HeaderMapIter<'a>;
@@ -1920,6 +1922,7 @@ impl IntoIterator for HeaderMap {
         HeaderMapIntoIter { map: self, cur, rem }
     }
 }
+impl_order_iter!(HeaderMapIntoIter, (Vec<u8>, Vec<u8>), |e, buf| (e.name.as_slice(buf).to_vec(), e.value.as_slice(buf).to_vec()));
 impl<K: HeaderKey, V: AsRef<[u8]>> core::iter::Extend<(K, V)> for HeaderMap {
     #[doc = "Appends all valid `(name, value)` pairs from `iter` in order, skipping any entry that fails header validation.\n\nUse [`HeaderMap::try_extend`] when you need fallible, atomic error reporting on invalid entries."]
     fn extend<T: IntoIterator<Item = (K, V)>>(&mut self, iter: T) {
@@ -1941,6 +1944,25 @@ impl<K: HeaderKey, V: AsRef<[u8]>> core::iter::FromIterator<(K, V)> for HeaderMa
         map
     }
 }
+impl_order_iter!(HeaderMapIter<'a>, (&'a [u8], &'a [u8]), |e, buf| (e.name.as_slice(buf), e.value.as_slice(buf)));
+impl_order_iter!(HeaderMapFlagsIter<'a>, (&'a [u8], &'a [u8], bool), |e, buf| (e.name.as_slice(buf), e.value.as_slice(buf), e.is_sensitive()));
+impl_order_iter!(HeaderMapIndexingIter<'a>, (&'a [u8], &'a [u8], crate::codec::IndexingMode), |e, buf| (
+    e.name.as_slice(buf),
+    e.value.as_slice(buf),
+    if e.is_sensitive() { crate::codec::IndexingMode::NeverIndexed } else { crate::codec::IndexingMode::Indexed }
+));
+impl_order_iter!(HeaderMapOutboundIter<'a>, (&'a [u8], &'a [u8], Option<KnownHeader>, bool), |e, buf| {
+    let kid = e.known_id() as usize;
+    let (name, known) = if kid < KnownHeader::COUNT {
+        let kh = KnownHeader::ALL[kid];
+        (kh.as_bytes(), Some(kh))
+    } else {
+        (e.name.as_slice(buf), None)
+    };
+    (name, e.value.as_slice(buf), known, e.is_sensitive())
+});
+impl_order_iter!(HeaderMapAllValues<'a>, &'a [u8], |e, buf| e.value.as_slice(buf));
+impl_order_iter!(HeaderMapDrain<'a>, (Vec<u8>, Vec<u8>), |e, buf| (e.name.as_slice(buf).to_vec(), e.value.as_slice(buf).to_vec()));
 impl Drop for HeaderMapDrain<'_> {
     #[inline]
     fn drop(&mut self) {
