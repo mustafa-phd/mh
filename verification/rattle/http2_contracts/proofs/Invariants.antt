@@ -1,9 +1,11 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.http2_contracts.crate.given use apply_window_updates_batch-given
+from Rattle.http2_contracts.crate.given use
+    apply_window_updates_batch-given,
+    scan_h2_frames_batch_count-given
 from Rattle.http2_contracts.specs use apply_window_updates_spec
-from RattleGenerated.Prelude use drop, length, ◌-◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use drop, length, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌
 
 abbrev pub apply_window_updates_batch {𝓁} : apply_window_updates_batch-given {𝓁, _}
 apply_window_updates_batch = record {
@@ -14,4 +16,13 @@ apply_window_updates_batch = record {
     × (apply_window_updates_spec now.cur (drop now.i now.incs.now)
         ≡ apply_window_updates_spec now.initial_cur now.incs.now);
   loop-i-measure = λ now. length now.incs - now.i;
+}
+
+abbrev pub scan_h2_frames_batch_count {𝓁} : scan_h2_frames_batch_count-given {𝓁, _}
+scan_h2_frames_batch_count = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.count ≤ now.pos);
+  loop-pos-measure = λ now. length now.buf - now.pos;
 }

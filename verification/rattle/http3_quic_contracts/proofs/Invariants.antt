@@ -3,7 +3,9 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.http3_quic_contracts.crate.given use
     decode_capsule_header_slice-given,
+    decode_h3_frame_header_slice-given,
     h3_datagram_batch_admit-given,
+    h3_settings_pair_stream_valid-given,
     masque_validate_ip_capsule_entries-given,
     scan_capsule_stream_count-given,
     validate_goaway_sequence-given,
@@ -95,4 +97,38 @@ h3_datagram_batch_admit = record {
     × (now.i ≤ now.n)
     × (now.ok_count ≤ now.i);
   loop-i-measure = λ now. length now.payload_lens - now.i;
+}
+
+abbrev pub decode_h3_frame_header_slice {𝓁} : decode_h3_frame_header_slice-given {𝓁, _}
+decode_h3_frame_header_slice = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (1 ≤ now.len0)
+    × (now.len0 ≤ 8)
+    × (now.len0 < now.n)
+    × (1 ≤ now.i)
+    × (now.i ≤ now.len0)
+    × (now.ty < 64 * (256 ^ (now.i - 1)));
+  loop-i-measure = λ now. now.len0 - now.i;
+  loop-j = λ now.
+    (now.n ≡ length now.buf.now)
+    × (1 ≤ now.len0)
+    × (now.len0 ≤ 8)
+    × (1 ≤ now.len1)
+    × (now.len1 ≤ 8)
+    × (now.len0 + now.len1 ≤ now.n)
+    × (1 ≤ now.j)
+    × (now.j ≤ now.len1)
+    × (now.plen < 64 * (256 ^ (now.j - 1)));
+  loop-j-measure = λ now. now.len1 - now.j;
+}
+
+abbrev pub h3_settings_pair_stream_valid {𝓁} : h3_settings_pair_stream_valid-given {𝓁, _}
+h3_settings_pair_stream_valid = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.count ≤ now.max_pairs)
+    × (now.count ≤ now.pos);
+  loop-pos-measure = λ now. length now.buf - now.pos;
 }

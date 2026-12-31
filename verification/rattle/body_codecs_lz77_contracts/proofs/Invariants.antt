@@ -4,6 +4,7 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 from Rattle.body_codecs_lz77_contracts.crate.given use
     brotli_metablock_window_advance-given,
     find_multipart_dash_dash-given,
+    gzip_header_skip_bounds-given,
     lz77_match_extend_len-given,
     scan_zstd_blocks_in_window-given,
     validate_lz77_backref_sequence-given
@@ -57,4 +58,20 @@ brotli_metablock_window_advance = record {
     × (now.i ≤ now.n)
     × (now.total_out ≤ now.max_out);
   loop-i-measure = λ now. length now.cmd_lens - now.i;
+}
+
+abbrev pub gzip_header_skip_bounds {𝓁} : gzip_header_skip_bounds-given {𝓁, _}
+gzip_header_skip_bounds = record {
+  loop-fn_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (10 ≤ now.pos)
+    × (now.pos ≤ now.fn_i)
+    × (now.fn_i ≤ now.n);
+  loop-fn_i-measure = λ now. length now.buf - now.fn_i;
+  loop-fc_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (10 ≤ now.pos)
+    × (now.pos ≤ now.fc_i)
+    × (now.fc_i ≤ now.n);
+  loop-fc_i-measure = λ now. length now.buf - now.fc_i;
 }

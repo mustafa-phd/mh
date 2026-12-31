@@ -3,9 +3,11 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.header_secure_auth_sig_contracts.crate.given use
     constant_time_eq_prefix_diff-given,
+    count_auth_challenges-given,
     count_digest_auth_params-given,
     count_http_sig_inner_list_components-given,
     find_basic_colon-given,
+    http_sig_base_total_len-given,
     is_valid_token68_slice-given,
     scan_auth_param_name_eq-given,
     scan_auth_quoted_string_end-given,
@@ -15,18 +17,29 @@ from Rattle.header_secure_auth_sig_contracts.crate.given use
     scan_http_sig_param_keys-given,
     skip_auth_ows-given,
     skip_auth_ows_comma-given,
+    validate_auth_param_name_slice-given,
     validate_base64_alphabet_slice-given,
     validate_basic_no_ctl_slice-given,
+    validate_basic_user_no_colon-given,
     validate_http_sig_base_lines-given,
     validate_http_sig_covered_ids-given,
+    validate_http_sig_derived_component-given,
+    validate_http_sig_keyid_slice-given,
     validate_percent_encoding_slice-given
 from Rattle.header_secure_auth_sig_contracts.specs use
     all_distinct_spec,
     all_non_ctl_bytes,
+    all_sig_keyid_bytes,
     all_t68_body,
+    all_tchar_bytes,
+    all_valid_basic_user_bytes,
     elem_not_in,
     find_colon_go,
     find_colon_spec,
+    is_sig_keyid_byte_spec,
+    is_tchar_spec,
+    is_valid_sig_keyid_spec,
+    is_valid_tchar_token_spec,
     is_valid_token68_spec,
     scan_tchar_end_go,
     scan_tchar_end_spec,
@@ -37,7 +50,7 @@ from Rattle.header_secure_auth_sig_contracts.specs use
     valid_http_sig_ids_spec,
     valid_percent_encoding_spec,
     xor_or_fold_spec
-from RattleGenerated.Prelude use Some, bit_or, drop, length, take, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
+from RattleGenerated.Prelude use Some, bit_or, drop, length, take, true, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
 from native.List use get_elem?
 
 abbrev pub validate_percent_encoding_slice {𝓁} : validate_percent_encoding_slice-given {𝓁, _}
@@ -238,5 +251,80 @@ validate_http_sig_base_lines = record {
     (now.n ≡ length now.buf.now)
     × (now.i ≤ now.n)
     × (now.lines ≤ now.i);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub count_auth_challenges {𝓁} : count_auth_challenges-given {𝓁, _}
+count_auth_challenges = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.n)
+    × (now.count ≤ now.i);
+  loop-i-measure = λ now. length now.buf - now.i;
+  loop-se = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.se)
+    × (now.se ≤ now.n);
+  loop-se-measure = λ now. length now.buf - now.se;
+  loop-p = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.se ≤ now.p)
+    × (now.p ≤ now.n);
+  loop-p-measure = λ now. length now.buf - now.p;
+}
+
+abbrev pub validate_basic_user_no_colon {𝓁} : validate_basic_user_no_colon-given {𝓁, _}
+validate_basic_user_no_colon = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.n)
+    × (all_valid_basic_user_bytes (drop now.i now.buf.now) ≡ all_valid_basic_user_bytes now.buf.now)
+    × ((j : ℕ) → j < now.i → (b : ℕ) → get_elem? now.buf.now j ≡ Some b
+        → (32 ≤ b) × (b ≢ 58) × (b ≢ 127));
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub validate_auth_param_name_slice {𝓁} : validate_auth_param_name_slice-given {𝓁, _}
+validate_auth_param_name_slice = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (1 ≤ now.n)
+    × (now.i ≤ now.n)
+    × (all_tchar_bytes (drop now.i now.buf.now) ≡ is_valid_tchar_token_spec now.buf.now)
+    × ((j : ℕ) → j < now.i → (b : ℕ) → get_elem? now.buf.now j ≡ Some b → is_tchar_spec b ≡ true);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub validate_http_sig_derived_component {𝓁} : validate_http_sig_derived_component-given {𝓁, _}
+validate_http_sig_derived_component = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (2 ≤ now.n)
+    × (now.n ≤ 32)
+    × (1 ≤ now.i)
+    × (now.i ≤ now.n);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub http_sig_base_total_len {𝓁} : http_sig_base_total_len-given {𝓁, _}
+http_sig_base_total_len = record {
+  loop-i = λ now.
+    (now.n ≡ length now.component_line_lens.now)
+    × (now.i ≤ now.n)
+    × (now.tail ≡ 21 + now.sig_params_len)
+    × (now.tail ≤ now.max_out)
+    × (now.budget ≡ now.max_out - now.tail)
+    × (now.used ≤ now.budget);
+  loop-i-measure = λ now. length now.component_line_lens - now.i;
+}
+
+abbrev pub validate_http_sig_keyid_slice {𝓁} : validate_http_sig_keyid_slice-given {𝓁, _}
+validate_http_sig_keyid_slice = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (1 ≤ now.n)
+    × (now.i ≤ now.n)
+    × (all_sig_keyid_bytes (drop now.i now.buf.now) ≡ is_valid_sig_keyid_spec now.buf.now)
+    × ((j : ℕ) → j < now.i → (b : ℕ) → get_elem? now.buf.now j ≡ Some b → is_sig_keyid_byte_spec b ≡ true);
   loop-i-measure = λ now. length now.buf - now.i;
 }

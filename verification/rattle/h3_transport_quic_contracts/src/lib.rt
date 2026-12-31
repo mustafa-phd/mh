@@ -441,3 +441,108 @@ pub fn quic_gso_cap_batch_bytes(
         rem as usize
     }
 }
+
+/// Decodes the fixed portion of an RFC 9000 §17.2 QUIC Long Header:
+/// `(packet_type, version, dcid_len, scid_len)` enforcing `header_form == 1`,
+/// `dcid_len <= 20`, `scid_len <= 20`, and `7 + dcid_len + scid_len <= buf.len()`,
+/// matching `marbhttp-h3/src/quic.rs::parse_quic_packet_header`.
+#[total]
+pub fn decode_quic_long_header_fixed(buf: &[u8]) -> Option<(u8, u32, usize, usize)>
+    ensures { length buf.now < 7 → result ≡ None }
+    ensures {
+        (pty ver dl sl : _) → result ≡ Some (pty, ver, dl, sl)
+        → (pty ≤ 3) × (dl ≤ 20) × (sl ≤ 20) × (7 + dl + sl ≤ length buf.now)
+    }
+{
+    let n = buf.len();
+    if n < 7 {
+        return None;
+    }
+    let first = buf[0];
+    if (first & 128) == 0 {
+        return None;
+    }
+    let pty = (first >> 4) & 3;
+    let ver: u32 = ((buf[1] as u32) << 24)
+        | ((buf[2] as u32) << 16)
+        | ((buf[3] as u32) << 8)
+        | (buf[4] as u32);
+    let dcid_len = buf[5] as usize;
+    if dcid_len > 20 || 6 + dcid_len >= n {
+        return None;
+    }
+    let scid_len = buf[6 + dcid_len] as usize;
+    if scid_len > 20 || 7 + dcid_len + scid_len > n {
+        return None;
+    }
+    Some((pty, ver, dcid_len, scid_len))
+}
+
+/// Extracts the RFC 9000 §17.2 QUIC packet-number length (`1..=4` bytes) from the low two bits
+/// of the first unprotected header byte, matching `marbhttp-h3/src/quic.rs::parse_quic_packet_header`.
+#[total]
+pub fn quic_pn_len_from_first_byte(first: u8) -> usize
+    ensures { (1 ≤ result) × (result ≤ 4) }
+    ensures { result ≡ bit_and first 3 + 1 }
+{
+    ((first & 3) as usize) + 1
+}
+
+/// Validates whether a decoded RFC 9000 §16 QUIC variable-length integer used its canonical
+/// minimal wire encoding length (`1`, `2`, `4`, or `8` bytes),
+/// matching `marbhttp-h3/src/quic.rs::parse_quic_packet_header`.
+#[total]
+pub fn quic_varint_min_encoded_check(val: u64, wire_len: usize) -> bool
+    ensures { val > 4611686018427387903 → result ≡ false }
+{
+    match encode_quic_varint_len(val) {
+        Some(min_len) => wire_len == min_len,
+        None => false,
+    }
+}
+
+/// Stateful RFC 9000 §19.8 QUIC `STREAM` frame header varint decoder parsing
+/// `(stream_id, offset, length, consumed)` with optional `OFF` (`has_off`) and `LEN` (`has_len`)
+/// varints, guaranteeing `1 <= consumed <= buf.len()`,
+/// matching `marbhttp-h3/src/quic.rs::parse_quic_packet_header`.
+#[total]
+pub fn quic_frame_stream_header_bounds(
+    buf: &[u8],
+    has_off: bool,
+    has_len: bool,
+) -> Option<(u64, u64, u64, usize)>
+    ensures { length buf.now ≡ 0 → result ≡ None }
+    ensures {
+        (sid off len consumed : _) → result ≡ Some (sid, off, len, consumed)
+        → (1 ≤ consumed) × (consumed ≤ length buf.now)
+    }
+{
+    let n = buf.len();
+    let (sid, c0) = match decode_quic_varint_slice(buf) {
+        Some(pair) => pair,
+        None => return None,
+    };
+    let mut pos = c0;
+    let off = if has_off {
+        let (v, c1) = match decode_quic_varint_slice(&buf[pos..n]) {
+            Some(pair) => pair,
+            None => return None,
+        };
+        pos += c1;
+        v
+    } else {
+        0
+    };
+    let flen = if has_len {
+        let (v, c2) = match decode_quic_varint_slice(&buf[pos..n]) {
+            Some(pair) => pair,
+            None => return None,
+        };
+        pos += c2;
+        v
+    } else {
+        (n - pos) as u64
+    };
+    Some((sid, off, flen, pos))
+}
+
