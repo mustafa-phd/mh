@@ -1244,12 +1244,7 @@ impl<'a> Signature<'a> {
 fn encode_signature_b64_dyn(label: &[u8], b64: &[u8], out: &mut dyn ByteSink) -> Result<usize, HttpSigError> {
     ensure!(crate::sfv::is_valid_key(label), HttpSigError::InvalidLabel);
     ensure!(base64::is_valid_standard(b64, true), HttpSigError::InvalidSignature);
-    stage_atomic::<256, _>(out, label.len().saturating_add(b64.len()).saturating_add(3), |st| {
-        st.try_extend_from_slice(label)?;
-        st.try_extend_from_slice(b"=:")?;
-        st.try_extend_from_slice(b64)?;
-        Ok(st.try_push(b':')?)
-    })
+    write_atomic(out, |s| Ok(crate::sink::write_slices::<256>(s, &[label, b"=:", b64, b":"])?))
 }
 
 /// Validates and transactionally encodes a `Signature` dictionary member (`label=:b64:`) from pre-encoded standard Base64 bytes.
@@ -1276,11 +1271,7 @@ fn encode_signature_dyn(label: &[u8], raw_sig: &[u8], out: &mut dyn ByteSink) ->
         dst[kl + 2 + b64_len] = b':';
         return Ok(total);
     }
-    if out.is_unbounded() {
-        out.reserve(total);
-    }
-    write_atomic(out, |s| {
-        let mut st = crate::sink::StageSink::<256>::new(s);
+    stage_atomic::<256, _>(out, total, |st| {
         st.try_extend_from_slice(label)?;
         st.try_extend_from_slice(b"=:")?;
         let mut chunk = [0u8; 64];
@@ -1294,9 +1285,7 @@ fn encode_signature_dyn(label: &[u8], raw_sig: &[u8], out: &mut dyn ByteSink) ->
             let n = base64::encode_standard(rem, &mut chunk);
             st.try_extend_from_slice(&chunk[..n])?;
         }
-        st.try_push(b':')?;
-        st.finish()?;
-        Ok(())
+        Ok(st.try_push(b':')?)
     })
 }
 

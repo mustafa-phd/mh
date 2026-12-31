@@ -71,12 +71,6 @@ impl Default for PoolConfig {
     }
 }
 
-macro_rules! pool_setters {
-    ($($(#[$doc:meta])* $fn_name:ident($arg:ident: $ty:ty) => $field:ident;)*) => {
-        $($(#[$doc])* #[inline(always)] pub const fn $fn_name(mut self, $arg: $ty) -> Self { self.$field = $arg; self })*
-    };
-}
-
 impl PoolConfig {
     /// Constructs a [`PoolConfig`] with balanced defaults.
     #[inline(always)]
@@ -84,17 +78,17 @@ impl PoolConfig {
         Self { max_idle_per_origin: 8, max_active_per_origin: 32, max_total_idle: 256, idle_timeout_secs: 90, reuse_order: ReuseOrder::Lifo }
     }
 
-    pool_setters! {
+    crate::const_setters! {
         /// Sets the maximum idle connections retained per origin.
-        with_max_idle_per_origin(max: usize) => max_idle_per_origin;
+        with_max_idle_per_origin(max: usize) => max_idle_per_origin = max,
         /// Sets the maximum concurrent active (leased) connections per origin.
-        with_max_active_per_origin(max: usize) => max_active_per_origin;
+        with_max_active_per_origin(max: usize) => max_active_per_origin = max,
         /// Sets the global cap on idle connections across all origins.
-        with_max_total_idle(max: usize) => max_total_idle;
+        with_max_total_idle(max: usize) => max_total_idle = max,
         /// Sets the idle connection TTL in monotonic seconds.
-        with_idle_timeout_secs(secs: u64) => idle_timeout_secs;
+        with_idle_timeout_secs(secs: u64) => idle_timeout_secs = secs,
         /// Sets the idle reuse order ([`ReuseOrder::Lifo`] or [`ReuseOrder::Fifo`]).
-        with_reuse_order(order: ReuseOrder) => reuse_order;
+        with_reuse_order(order: ReuseOrder) => reuse_order = order,
     }
 }
 

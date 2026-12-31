@@ -799,30 +799,10 @@ pub fn encode_basic<S: ByteSink + ?Sized>(user_id: &[u8], password: &[u8], out: 
     }
     encode_basic_sink(user_id, password, &mut crate::sink::DynSinkRef(out))
 }
-#[inline(never)]
-fn encode_bearer_dyn(token: &[u8], out: &mut dyn ByteSink) -> Result<usize, AuthError> {
-    if !is_valid_token68(token) {
-        return Err(ctl_or(token, AuthError::InvalidToken68));
-    }
-    let out_len = 7usize.checked_add(token.len()).ok_or(AuthError::BufferTooSmall)?;
-    if !out.claim_is_zero_fill()
-        && let Some(dst) = out.try_claim_slice(out_len)
-    {
-        dst[..7].copy_from_slice(b"Bearer ");
-        dst[7..].copy_from_slice(token);
-        return Ok(out_len);
-    }
-    out.reserve(out_len);
-    write_atomic(out, |s| {
-        s.try_extend_from_slice(b"Bearer ")?;
-        s.try_extend_from_slice(token)?;
-        Ok(())
-    })
-}
 #[doc = "Transactionally encodes a `Bearer` `Authorization` header value (`Bearer <token>`)."]
 #[inline(always)]
 pub fn encode_bearer<S: ByteSink + ?Sized>(token: &[u8], out: &mut S) -> Result<usize, AuthError> {
-    encode_bearer_dyn(token, &mut crate::sink::DynSinkRef(out))
+    encode_challenge_token68_dyn(AuthScheme::Bearer, token, &mut crate::sink::DynSinkRef(out))
 }
 #[inline]
 fn write_challenge(scheme: AuthScheme<'_>, out: &mut dyn ByteSink, body: impl FnOnce(&mut dyn ByteSink) -> Result<(), AuthError>) -> Result<usize, AuthError> {
@@ -865,23 +845,8 @@ fn encode_challenge_token68_dyn(scheme: AuthScheme<'_>, token68: &[u8], out: &mu
         return Err(ctl_or(token68, AuthError::InvalidToken68));
     }
     let sb = scheme.as_bytes();
-    let total = sb.len().checked_add(1).and_then(|n| n.checked_add(token68.len())).ok_or(AuthError::BufferTooSmall)?;
-    if !out.claim_is_zero_fill()
-        && let Some(dst) = out.try_claim_slice(total)
-    {
-        dst[..sb.len()].copy_from_slice(sb);
-        dst[sb.len()] = b' ';
-        dst[sb.len() + 1..].copy_from_slice(token68);
-        return Ok(total);
-    }
-    if out.is_unbounded() {
-        out.reserve(total);
-    }
-    write_atomic(out, |s| {
-        s.try_extend_from_slice(sb)?;
-        s.try_push(b' ')?;
-        Ok(s.try_extend_from_slice(token68)?)
-    })
+    let _ = sb.len().checked_add(1).and_then(|n| n.checked_add(token68.len())).ok_or(AuthError::BufferTooSmall)?;
+    write_atomic(out, |s| Ok(crate::sink::write_slices::<128>(s, &[sb, b" ", token68])?))
 }
 #[doc = "Transactionally encodes an RFC 9110 challenge carrying a `token68` payload."]
 #[inline(always)]

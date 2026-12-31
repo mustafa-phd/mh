@@ -420,13 +420,6 @@ impl<'a> SetCookie<'a> {
         Ok(())
     }
     #[inline(never)]
-    fn write_staged_cookie(&self, ma_slice: &[u8], total: usize, sink: &mut dyn ByteSink) -> Result<usize, CookieError> {
-        let mut buf = [0u8; 256];
-        let _ = self.write_attrs(ma_slice, &mut crate::SliceSink::new(&mut buf[..total]));
-        sink.try_extend_from_slice(&buf[..total])?;
-        Ok(total)
-    }
-    #[inline(never)]
     fn write_to_dyn(&self, sink: &mut dyn ByteSink) -> Result<usize, CookieError> {
         ensure!(!self.name.is_empty(), CookieError::EmptyName);
         ensure!(tchar_name_valid(self.name), CookieError::InvalidName);
@@ -461,13 +454,7 @@ impl<'a> SetCookie<'a> {
             let _ = self.write_attrs(ma_slice, &mut crate::SliceSink::new(dst));
             return Ok(total);
         }
-        if total <= 256 {
-            return self.write_staged_cookie(ma_slice, total, sink);
-        }
-        if sink.is_unbounded() {
-            sink.reserve(total);
-        }
-        write_atomic(sink, |s| Ok(self.write_attrs(ma_slice, s)?))
+        crate::sink::stage_atomic::<256, _>(sink, total, |st| Ok(self.write_attrs(ma_slice, st)?))
     }
     #[doc = "Transactionally validates and serializes this [`SetCookie`] into `sink` without heap allocation."]
     #[inline(always)]
@@ -1279,25 +1266,13 @@ impl CookieJarLimits {
         Self::DEFAULT
     }
 
-    /// Sets the maximum total number of stored cookies.
-    #[inline(always)]
-    pub const fn with_max_cookies(mut self, max_cookies: usize) -> Self {
-        self.max_cookies = max_cookies;
-        self
-    }
-
-    /// Sets the maximum number of cookies per domain key.
-    #[inline(always)]
-    pub const fn with_max_per_domain(mut self, max_per_domain: usize) -> Self {
-        self.max_per_domain = max_per_domain;
-        self
-    }
-
-    /// Sets the maximum total live byte size of stored cookies.
-    #[inline(always)]
-    pub const fn with_max_bytes(mut self, max_bytes: usize) -> Self {
-        self.max_bytes = max_bytes;
-        self
+    crate::const_setters! {
+        /// Sets the maximum total number of stored cookies.
+        with_max_cookies(max_cookies: usize) => max_cookies = max_cookies,
+        /// Sets the maximum number of cookies per domain key.
+        with_max_per_domain(max_per_domain: usize) => max_per_domain = max_per_domain,
+        /// Sets the maximum total live byte size of stored cookies.
+        with_max_bytes(max_bytes: usize) => max_bytes = max_bytes,
     }
 }
 
@@ -1351,32 +1326,15 @@ impl<'a> CookieRequestContext<'a> {
         Self::CROSS_SITE_TOP_LEVEL_NAVIGATION
     }
 
-    /// Sets whether the request is same-site with the target origin.
-    #[inline(always)]
-    pub const fn with_same_site(mut self, same_site: bool) -> Self {
-        self.same_site = same_site;
-        self
-    }
-
-    /// Sets whether the request is a top-level safe navigation (`GET`/`HEAD`).
-    #[inline(always)]
-    pub const fn with_top_level_safe_navigation(mut self, top_level_safe_navigation: bool) -> Self {
-        self.top_level_safe_navigation = top_level_safe_navigation;
-        self
-    }
-
-    /// Sets whether `HttpOnly` cookies are visible (`true` for HTTP requests, `false` for non-HTTP APIs).
-    #[inline(always)]
-    pub const fn with_http_api(mut self, is_http_api: bool) -> Self {
-        self.is_http_api = is_http_api;
-        self
-    }
-
-    /// Sets the top-level site partition key for CHIPS (`Partitioned`) cookies.
-    #[inline(always)]
-    pub const fn with_partition_key(mut self, partition_key: &'a [u8]) -> Self {
-        self.partition_key = Some(partition_key);
-        self
+    crate::const_setters! {
+        /// Sets whether the request is same-site with the target origin.
+        with_same_site(same_site: bool) => same_site = same_site,
+        /// Sets whether the request is a top-level safe navigation (`GET`/`HEAD`).
+        with_top_level_safe_navigation(top_level_safe_navigation: bool) => top_level_safe_navigation = top_level_safe_navigation,
+        /// Sets whether `HttpOnly` cookies are visible (`true` for HTTP requests, `false` for non-HTTP APIs).
+        with_http_api(is_http_api: bool) => is_http_api = is_http_api,
+        /// Sets the top-level site partition key for CHIPS (`Partitioned`) cookies.
+        with_partition_key(partition_key: &'a [u8]) => partition_key = Some(partition_key),
     }
 
     /// Clears the CHIPS partition key.

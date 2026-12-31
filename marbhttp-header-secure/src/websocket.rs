@@ -358,119 +358,119 @@ macro_rules! sha1_r2 {
         $b = $b.rotate_left(30);
     };
 }
+macro_rules! sha1_step5 {
+    ($r:ident, $a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $w0:expr, $w1:expr, $w2:expr, $w3:expr, $w4:expr) => {
+        $r!($a, $b, $c, $d, $e, $w0);
+        $r!($e, $a, $b, $c, $d, $w1);
+        $r!($d, $e, $a, $b, $c, $w2);
+        $r!($c, $d, $e, $a, $b, $w3);
+        $r!($b, $c, $d, $e, $a, $w4);
+    };
+}
+#[inline]
+fn sha1_add_state(state: &mut [u32; 5], vals: [u32; 5]) {
+    for (s, v) in state.iter_mut().zip(vals) {
+        *s = s.wrapping_add(v);
+    }
+}
 #[inline]
 fn sha1_compress_block0(state: &mut [u32; 5], w: &mut [u32; 16]) {
-    const K0: u32 = 0x5A82_7999;
-    const K1: u32 = 0x6ED9_EBA1;
-    const K2: u32 = 0x8F1B_BCDC;
-    const K3: u32 = 0xCA62_C1D6;
+    const K: [u32; 4] = [0x5A82_7999, 0x6ED9_EBA1, 0x8F1B_BCDC, 0xCA62_C1D6];
     let [mut a, mut b, mut c, mut d, mut e] = *state;
-    let mut i = 0usize;
-    while i < 15 {
-        sha1_r0!(a, b, c, d, e, w[i].wrapping_add(K0));
-        sha1_r0!(e, a, b, c, d, w[i + 1].wrapping_add(K0));
-        sha1_r0!(d, e, a, b, c, w[i + 2].wrapping_add(K0));
-        sha1_r0!(c, d, e, a, b, w[i + 3].wrapping_add(K0));
-        sha1_r0!(b, c, d, e, a, w[i + 4].wrapping_add(K0));
-        i += 5;
+    for i in (0..15).step_by(5) {
+        sha1_step5!(sha1_r0, a, b, c, d, e, w[i].wrapping_add(K[0]), w[i + 1].wrapping_add(K[0]), w[i + 2].wrapping_add(K[0]), w[i + 3].wrapping_add(K[0]), w[i + 4].wrapping_add(K[0]));
     }
-    sha1_r0!(a, b, c, d, e, w[15].wrapping_add(K0));
-    sha1_r0!(e, a, b, c, d, sha1_sched!(w, 16).wrapping_add(K0));
-    sha1_r0!(d, e, a, b, c, sha1_sched!(w, 17).wrapping_add(K0));
-    sha1_r0!(c, d, e, a, b, sha1_sched!(w, 18).wrapping_add(K0));
-    sha1_r0!(b, c, d, e, a, sha1_sched!(w, 19).wrapping_add(K0));
-    i = 20;
-    while i < 40 {
-        sha1_r1!(a, b, c, d, e, sha1_sched!(w, i).wrapping_add(K1));
-        sha1_r1!(e, a, b, c, d, sha1_sched!(w, i + 1).wrapping_add(K1));
-        sha1_r1!(d, e, a, b, c, sha1_sched!(w, i + 2).wrapping_add(K1));
-        sha1_r1!(c, d, e, a, b, sha1_sched!(w, i + 3).wrapping_add(K1));
-        sha1_r1!(b, c, d, e, a, sha1_sched!(w, i + 4).wrapping_add(K1));
-        i += 5;
+    sha1_step5!(
+        sha1_r0,
+        a,
+        b,
+        c,
+        d,
+        e,
+        w[15].wrapping_add(K[0]),
+        sha1_sched!(w, 16).wrapping_add(K[0]),
+        sha1_sched!(w, 17).wrapping_add(K[0]),
+        sha1_sched!(w, 18).wrapping_add(K[0]),
+        sha1_sched!(w, 19).wrapping_add(K[0])
+    );
+    for i in (20..40).step_by(5) {
+        sha1_step5!(
+            sha1_r1,
+            a,
+            b,
+            c,
+            d,
+            e,
+            sha1_sched!(w, i).wrapping_add(K[1]),
+            sha1_sched!(w, i + 1).wrapping_add(K[1]),
+            sha1_sched!(w, i + 2).wrapping_add(K[1]),
+            sha1_sched!(w, i + 3).wrapping_add(K[1]),
+            sha1_sched!(w, i + 4).wrapping_add(K[1])
+        );
     }
-    while i < 60 {
-        sha1_r2!(a, b, c, d, e, sha1_sched!(w, i).wrapping_add(K2));
-        sha1_r2!(e, a, b, c, d, sha1_sched!(w, i + 1).wrapping_add(K2));
-        sha1_r2!(d, e, a, b, c, sha1_sched!(w, i + 2).wrapping_add(K2));
-        sha1_r2!(c, d, e, a, b, sha1_sched!(w, i + 3).wrapping_add(K2));
-        sha1_r2!(b, c, d, e, a, sha1_sched!(w, i + 4).wrapping_add(K2));
-        i += 5;
+    for i in (40..60).step_by(5) {
+        sha1_step5!(
+            sha1_r2,
+            a,
+            b,
+            c,
+            d,
+            e,
+            sha1_sched!(w, i).wrapping_add(K[2]),
+            sha1_sched!(w, i + 1).wrapping_add(K[2]),
+            sha1_sched!(w, i + 2).wrapping_add(K[2]),
+            sha1_sched!(w, i + 3).wrapping_add(K[2]),
+            sha1_sched!(w, i + 4).wrapping_add(K[2])
+        );
     }
-    while i < 80 {
-        sha1_r1!(a, b, c, d, e, sha1_sched!(w, i).wrapping_add(K3));
-        sha1_r1!(e, a, b, c, d, sha1_sched!(w, i + 1).wrapping_add(K3));
-        sha1_r1!(d, e, a, b, c, sha1_sched!(w, i + 2).wrapping_add(K3));
-        sha1_r1!(c, d, e, a, b, sha1_sched!(w, i + 3).wrapping_add(K3));
-        sha1_r1!(b, c, d, e, a, sha1_sched!(w, i + 4).wrapping_add(K3));
-        i += 5;
+    for i in (60..80).step_by(5) {
+        sha1_step5!(
+            sha1_r1,
+            a,
+            b,
+            c,
+            d,
+            e,
+            sha1_sched!(w, i).wrapping_add(K[3]),
+            sha1_sched!(w, i + 1).wrapping_add(K[3]),
+            sha1_sched!(w, i + 2).wrapping_add(K[3]),
+            sha1_sched!(w, i + 3).wrapping_add(K[3]),
+            sha1_sched!(w, i + 4).wrapping_add(K[3])
+        );
     }
-    state[0] = state[0].wrapping_add(a);
-    state[1] = state[1].wrapping_add(b);
-    state[2] = state[2].wrapping_add(c);
-    state[3] = state[3].wrapping_add(d);
-    state[4] = state[4].wrapping_add(e);
+    sha1_add_state(state, [a, b, c, d, e]);
 }
 #[inline]
 fn sha1_compress_precomputed(state: &mut [u32; 5], wk: &[u32; 80]) {
     let [mut a, mut b, mut c, mut d, mut e] = *state;
-    let mut i = 0usize;
-    while i < 20 {
-        sha1_r0!(a, b, c, d, e, wk[i]);
-        sha1_r0!(e, a, b, c, d, wk[i + 1]);
-        sha1_r0!(d, e, a, b, c, wk[i + 2]);
-        sha1_r0!(c, d, e, a, b, wk[i + 3]);
-        sha1_r0!(b, c, d, e, a, wk[i + 4]);
-        i += 5;
+    for i in (0..20).step_by(5) {
+        sha1_step5!(sha1_r0, a, b, c, d, e, wk[i], wk[i + 1], wk[i + 2], wk[i + 3], wk[i + 4]);
     }
-    while i < 40 {
-        sha1_r1!(a, b, c, d, e, wk[i]);
-        sha1_r1!(e, a, b, c, d, wk[i + 1]);
-        sha1_r1!(d, e, a, b, c, wk[i + 2]);
-        sha1_r1!(c, d, e, a, b, wk[i + 3]);
-        sha1_r1!(b, c, d, e, a, wk[i + 4]);
-        i += 5;
+    for i in (20..40).step_by(5) {
+        sha1_step5!(sha1_r1, a, b, c, d, e, wk[i], wk[i + 1], wk[i + 2], wk[i + 3], wk[i + 4]);
     }
-    while i < 60 {
-        sha1_r2!(a, b, c, d, e, wk[i]);
-        sha1_r2!(e, a, b, c, d, wk[i + 1]);
-        sha1_r2!(d, e, a, b, c, wk[i + 2]);
-        sha1_r2!(c, d, e, a, b, wk[i + 3]);
-        sha1_r2!(b, c, d, e, a, wk[i + 4]);
-        i += 5;
+    for i in (40..60).step_by(5) {
+        sha1_step5!(sha1_r2, a, b, c, d, e, wk[i], wk[i + 1], wk[i + 2], wk[i + 3], wk[i + 4]);
     }
-    while i < 80 {
-        sha1_r1!(a, b, c, d, e, wk[i]);
-        sha1_r1!(e, a, b, c, d, wk[i + 1]);
-        sha1_r1!(d, e, a, b, c, wk[i + 2]);
-        sha1_r1!(c, d, e, a, b, wk[i + 3]);
-        sha1_r1!(b, c, d, e, a, wk[i + 4]);
-        i += 5;
+    for i in (60..80).step_by(5) {
+        sha1_step5!(sha1_r1, a, b, c, d, e, wk[i], wk[i + 1], wk[i + 2], wk[i + 3], wk[i + 4]);
     }
-    state[0] = state[0].wrapping_add(a);
-    state[1] = state[1].wrapping_add(b);
-    state[2] = state[2].wrapping_add(c);
-    state[3] = state[3].wrapping_add(d);
-    state[4] = state[4].wrapping_add(e);
+    sha1_add_state(state, [a, b, c, d, e]);
 }
 #[inline]
 fn sha1_ws_accept_digest(key: &[u8; 24]) -> [u8; 20] {
     let mut w0 = [0u32; 16];
-    w0[0] = u32::from_be_bytes([key[0], key[1], key[2], key[3]]);
-    w0[1] = u32::from_be_bytes([key[4], key[5], key[6], key[7]]);
-    w0[2] = u32::from_be_bytes([key[8], key[9], key[10], key[11]]);
-    w0[3] = u32::from_be_bytes([key[12], key[13], key[14], key[15]]);
-    w0[4] = u32::from_be_bytes([key[16], key[17], key[18], key[19]]);
-    w0[5] = u32::from_be_bytes([key[20], key[21], key[22], key[23]]);
+    for i in 0..6 {
+        w0[i] = u32::from_be_bytes([key[i * 4], key[i * 4 + 1], key[i * 4 + 2], key[i * 4 + 3]]);
+    }
     w0[6..16].copy_from_slice(&WS_GUID_WORDS);
     let mut state = [0x6745_2301u32, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
     sha1_compress_block0(&mut state, &mut w0);
     sha1_compress_precomputed(&mut state, &WS_ACCEPT_W1_K);
     let mut digest = [0u8; 20];
-    digest[0..4].copy_from_slice(&state[0].to_be_bytes());
-    digest[4..8].copy_from_slice(&state[1].to_be_bytes());
-    digest[8..12].copy_from_slice(&state[2].to_be_bytes());
-    digest[12..16].copy_from_slice(&state[3].to_be_bytes());
-    digest[16..20].copy_from_slice(&state[4].to_be_bytes());
+    for i in 0..5 {
+        digest[i * 4..i * 4 + 4].copy_from_slice(&state[i].to_be_bytes());
+    }
     digest
 }
 def_ws_b64!(
@@ -596,65 +596,44 @@ impl<'a> SecWebSocketProtocol<'a> {
     pub fn contains(&self, protocol: &[u8]) -> bool {
         self.iter().any(|p| p == protocol)
     }
+    #[inline]
+    fn negotiate_stack<const N: usize, T: Copy + Into<usize>>(&self, supported: &[&[u8]], seed: u64, mut tab: [T; N], pack: fn(usize) -> T) -> Option<&'a [u8]> {
+        let mask = N - 1;
+        for (idx, &proto) in supported.iter().enumerate() {
+            let mut slot = (crate::hash_bytes_wy::<false>(proto, seed) as usize) & mask;
+            loop {
+                let cur: usize = tab[slot].into();
+                if cur == 0 {
+                    tab[slot] = pack(idx + 1);
+                    break;
+                } else if supported[cur - 1] == proto {
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+        self.iter().find(|&p| {
+            let mut slot = (crate::hash_bytes_wy::<false>(p, seed) as usize) & mask;
+            loop {
+                let cur: usize = tab[slot].into();
+                if cur == 0 {
+                    return false;
+                } else if supported[cur - 1] == p {
+                    return true;
+                }
+                slot = (slot + 1) & mask;
+            }
+        })
+    }
     #[cold]
     #[inline(never)]
     fn negotiate_indexed(&self, supported: &[&[u8]]) -> Option<&'a [u8]> {
         let seed = crate::_swar::next_intmap_seed();
         if supported.len() <= 64 {
-            let mut tab = [0u8; 128];
-            for (idx, &proto) in supported.iter().enumerate() {
-                let mut slot = (crate::hash_bytes_wy::<false>(proto, seed) as usize) & 127;
-                loop {
-                    let cur = tab[slot];
-                    if cur == 0 {
-                        tab[slot] = (idx + 1) as u8;
-                        break;
-                    } else if supported[(cur - 1) as usize] == proto {
-                        break;
-                    }
-                    slot = (slot + 1) & 127;
-                }
-            }
-            return self.iter().find(|&p| {
-                let mut slot = (crate::hash_bytes_wy::<false>(p, seed) as usize) & 127;
-                loop {
-                    let cur = tab[slot];
-                    if cur == 0 {
-                        return false;
-                    } else if supported[(cur - 1) as usize] == p {
-                        return true;
-                    }
-                    slot = (slot + 1) & 127;
-                }
-            });
+            return self.negotiate_stack(supported, seed, [0u8; 128], |i| i as u8);
         }
         if supported.len() <= 256 {
-            let mut tab = [0u16; 512];
-            for (idx, &proto) in supported.iter().enumerate() {
-                let mut slot = (crate::hash_bytes_wy::<false>(proto, seed) as usize) & 511;
-                loop {
-                    let cur = tab[slot];
-                    if cur == 0 {
-                        tab[slot] = (idx + 1) as u16;
-                        break;
-                    } else if supported[(cur - 1) as usize] == proto {
-                        break;
-                    }
-                    slot = (slot + 1) & 511;
-                }
-            }
-            return self.iter().find(|&p| {
-                let mut slot = (crate::hash_bytes_wy::<false>(p, seed) as usize) & 511;
-                loop {
-                    let cur = tab[slot];
-                    if cur == 0 {
-                        return false;
-                    } else if supported[(cur - 1) as usize] == p {
-                        return true;
-                    }
-                    slot = (slot + 1) & 511;
-                }
-            });
+            return self.negotiate_stack(supported, seed, [0u16; 512], |i| i as u16);
         }
         #[cfg(feature = "alloc")]
         {
