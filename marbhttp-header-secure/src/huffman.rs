@@ -90,7 +90,7 @@ const FAST_MASK: usize = FAST_SIZE - 1;
 const FAST_SHIFT: u32 = 64 - FAST_BITS;
 const CC_SHIFT: u32 = 12;
 const CC_OWS: u32 = crate::CF_CC_OWS as u32;
-static CC_TO_FLAGS: [u8; 32] = {
+static CC_TO_FLAGS: crate::Aligned64<[u8; 32]> = crate::Aligned64({
     let (mut t, mut i) = ([0u8; 32], 0);
     while i < 32 {
         let (not_lt, has_us, has_ows, not_pc, clean_v) = ((i & 1) != 0, (i & 2) != 0, (i & 4) != 0, (i & 8) != 0, (i & 16) != 0);
@@ -98,7 +98,7 @@ static CC_TO_FLAGS: [u8; 32] = {
         i += 1;
     }
     t
-};
+});
 const SLOW_MIN_BITS: usize = (FAST_SINGLE_MAX_BITS as usize) + 1;
 const SLOW_LENS: usize = 31 - SLOW_MIN_BITS;
 const SLOW_SYMS_COUNT: usize = {

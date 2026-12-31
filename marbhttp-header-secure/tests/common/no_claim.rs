@@ -5,6 +5,12 @@ pub struct NoClaimSink {
     pub cap: usize,
 }
 
+impl NoClaimSink {
+    pub const fn new(cap: usize) -> Self {
+        Self { buf: Vec::new(), cap }
+    }
+}
+
 impl ByteSink for NoClaimSink {
     fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> {
         if self.buf.len() >= self.cap {

@@ -755,16 +755,19 @@ impl HeaderMap {
         if reg.is_empty() {
             return Ok(());
         }
-        if headers.len() <= 64 {
-            let reg_mask = if reg.len() == 64 { u64::MAX } else { ((1u64 << reg.len()) - 1) << reg_start };
-            if (prevalidated_mask & reg_mask) == reg_mask {
-                return self.extend_spans_inner::<true>(buf, reg, |j, h| {
+        if !reg.iter().any(|h| h.name.get(buf).is_some_and(|n| n.starts_with(b":"))) {
+            return self.extend_spans_inner::<true>(buf, reg, |j, h| {
+                let idx = reg_start + j;
+                if idx < 64 && ((prevalidated_mask >> idx) & 1) != 0 {
                     let (n, v) = (h.name.as_slice(buf), h.value.as_slice(buf));
                     let known = classify_known_header(n);
                     let up = known.is_none() && has_ascii_upper(n);
-                    Ok((n, v, known, false, up, is_sensitive(reg_start + j)))
-                });
-            }
+                    Ok((n, v, known, false, up, is_sensitive(idx)))
+                } else {
+                    let (n, v, known, us, up) = Self::validate_hdr_span(buf, h)?;
+                    Ok((n, v, known, us, up, is_sensitive(idx)))
+                }
+            });
         }
         for (i, h) in reg.iter().enumerate() {
             let idx = reg_start + i;
@@ -2041,18 +2044,68 @@ impl PartialEq for HeaderMap {
         if self.len != other.len || self.wire_bytes != other.wire_bytes || self.keys_len() != other.keys_len() || self.known_mask != other.known_mask {
             return false;
         }
+        if self.len == 0 {
+            return true;
+        }
+        if self.contiguous && other.contiguous && self.entries.len() == self.len && other.entries.len() == other.len {
+            let mut same_order = true;
+            for (a, b) in self.entries.iter().zip(other.entries.iter()) {
+                if a.known_id() != b.known_id()
+                    || a.value.as_slice(&self.buf) != b.value.as_slice(&other.buf)
+                    || (a.known_id() >= KnownHeader::COUNT as u8 && !eq_ascii_ci_fast(a.name.as_slice(&self.buf), b.name.as_slice(&other.buf)))
+                {
+                    same_order = false;
+                    break;
+                }
+            }
+            if same_order {
+                return true;
+            }
+        }
         if (self.known_mask[0] | self.known_mask[1]) != 0 {
-            for (word_idx, &word) in self.known_mask.iter().enumerate() {
-                let mut m = word;
-                while m != 0 {
-                    let bit = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    let ki = (word_idx << 6) + bit;
-                    let a = HeaderMapValues { map: self, cur: self.known_head(ki) };
-                    let b = HeaderMapValues { map: other, cur: other.known_head(ki) };
-                    if !a.eq(b) {
-                        return false;
+            if let (Some(sk), Some(ok)) = (self.known.as_deref(), other.known.as_deref()) {
+                for (word_idx, &word) in self.known_mask.iter().enumerate() {
+                    let mut m = word;
+                    while m != 0 {
+                        let bit = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        let ki = (word_idx << 6) + bit;
+                        let a = HeaderMapValues { map: self, cur: sk[ki].0 };
+                        let b = HeaderMapValues { map: other, cur: ok[ki].0 };
+                        if !a.eq(b) {
+                            return false;
+                        }
                     }
+                }
+            } else {
+                let mut other_heads = [SLOT_NONE; KnownHeader::COUNT];
+                if let Some(ok) = other.known.as_deref() {
+                    for (dst, &(head, _)) in other_heads.iter_mut().zip(ok.iter()) {
+                        *dst = head;
+                    }
+                } else {
+                    let mut cur = other.order.head().unwrap_or(ORDER_NONE);
+                    while cur != ORDER_NONE {
+                        let e = other.entries[cur as usize];
+                        let kid = e.known_id() as usize;
+                        if kid < KnownHeader::COUNT && e.is_head() {
+                            other_heads[kid] = cur;
+                        }
+                        cur = e.order.next;
+                    }
+                }
+                let mut cur = self.order.head().unwrap_or(ORDER_NONE);
+                while cur != ORDER_NONE {
+                    let e = self.entries[cur as usize];
+                    let kid = e.known_id() as usize;
+                    if kid < KnownHeader::COUNT && e.is_head() {
+                        let a = HeaderMapValues { map: self, cur };
+                        let b = HeaderMapValues { map: other, cur: other_heads[kid] };
+                        if !a.eq(b) {
+                            return false;
+                        }
+                    }
+                    cur = e.order.next;
                 }
             }
         }

@@ -728,7 +728,8 @@ pub(crate) type PriorityTable = InactiveLruTable<H3Priority>;
 pub(crate) type MethodTable = InactiveLruTable<RequestMethod>;
 
 const FAST_STREAMS: usize = 64;
-const PROBE_LEN: usize = 4;
+const PROBE_LEN: usize = 8;
+const DISPLACED_PROBE_MASK: u64 = (1u64 << PROBE_LEN) - 2;
 const NO_SINGLE_ID: u64 = u64::MAX;
 const SLOW_STREAMS: u8 = 1;
 const SLOW_BLOCKED: u8 = 2;
@@ -1379,7 +1380,7 @@ impl StreamRegistry {
     #[inline(always)]
     const fn slot_idx_mul(id: u64, mul: u64, seed: u64) -> usize {
         let x = id >> 2;
-        (((x ^ seed).wrapping_mul(mul)) >> (64 - 6)) as usize
+        (((x ^ (x >> 6) ^ (x >> 7) ^ seed).wrapping_mul(mul)) & (FAST_STREAMS as u64 - 1)) as usize
     }
     #[inline(always)]
     fn find_slot(&self, id: u64) -> Option<usize> {
@@ -1392,7 +1393,7 @@ impl StreamRegistry {
         if (mask & (1u64 << base)) != 0 && fast.slots[base].0 == id {
             return Some(base);
         }
-        if (self.slow_flags & SLOW_DISPLACED) != 0 && (mask & 0x0eu64.rotate_left(base as u32)) != 0 {
+        if (self.slow_flags & SLOW_DISPLACED) != 0 && (mask & DISPLACED_PROBE_MASK.rotate_left(base as u32)) != 0 {
             for d in 1..PROBE_LEN {
                 let i = (base + d) & (FAST_STREAMS - 1);
                 if (mask & (1u64 << i)) != 0 && fast.slots[i].0 == id {
@@ -1485,7 +1486,11 @@ impl StreamRegistry {
             self.slow.as_deref().map_or(RequestMethod::Other, |s| s.request_methods.get_or(id, RequestMethod::Other))
         }
     }
-    #[inline]
+    #[inline(always)]
+    pub(crate) const fn has_slow_priorities(&self) -> bool {
+        (self.slow_flags & SLOW_PRIOS) != 0
+    }
+    #[inline(always)]
     pub(crate) fn stream_priority(&self, id: u64) -> H3Priority {
         if (self.slow_flags & SLOW_PRIOS) == 0 {
             H3Priority::DEFAULT
@@ -1628,6 +1633,7 @@ impl StreamRegistry {
             self.single_state = state;
         }
         self.active_count = 1;
+        self.mark_meta_active(id);
         Ok(())
     }
     #[inline(always)]
@@ -1635,7 +1641,7 @@ impl StreamRegistry {
         let base = Self::slot_idx_mul(id, fast.slot_mul, self.hash_seed);
         let bit = 1u64 << base;
         if (self.active_mask & bit) == 0 {
-            if (self.slow_flags & SLOW_DISPLACED) != 0 && (self.active_mask & 0x0eu64.rotate_left(base as u32)) != 0 {
+            if (self.slow_flags & SLOW_DISPLACED) != 0 && (self.active_mask & DISPLACED_PROBE_MASK.rotate_left(base as u32)) != 0 {
                 for d in 1..PROBE_LEN {
                     let i = (base + d) & (FAST_STREAMS - 1);
                     if (self.active_mask & (1u64 << i)) != 0 && fast.slots[i].0 == id {
@@ -1703,11 +1709,23 @@ impl StreamRegistry {
     }
     #[inline(always)]
     pub(crate) fn try_insert_new_prechecked(&mut self, id: u64, max_concurrent: usize, expected_body: Option<u64>, max_body: u64) -> Option<()> {
-        if self.active_count == 0 && (self.slow_flags & !SLOW_DISPLACED) == 0 && self.fast.is_none() && max_concurrent > 0 {
-            self.single_id = id;
-            self.single_state = RequestStreamState::from_prechecked(expected_body, max_body);
-            self.active_count = 1;
-            return Some(());
+        if (self.slow_flags & !SLOW_DISPLACED) == 0 && (self.active_count as usize) < max_concurrent {
+            if self.active_count == 0 && self.fast.is_none() {
+                self.single_id = id;
+                self.single_state = RequestStreamState::from_prechecked(expected_body, max_body);
+                self.active_count = 1;
+                return Some(());
+            }
+            if let Some(fast) = self.fast.as_deref_mut() {
+                let base = Self::slot_idx_mul(id, fast.slot_mul, self.hash_seed);
+                let bit = 1u64 << base;
+                if (self.active_mask & bit) == 0 && (self.slow_flags & SLOW_DISPLACED) == 0 {
+                    fast.slots[base] = (id, RequestStreamState::from_prechecked(expected_body, max_body));
+                    self.active_mask |= bit;
+                    self.active_count += 1;
+                    return Some(());
+                }
+            }
         }
         if self.try_insert_new_inline(id, max_concurrent, || Ok(RequestStreamState::from_prechecked(expected_body, max_body))).is_some() {
             return Some(());
@@ -1865,6 +1883,27 @@ impl StreamRegistry {
                         self.active_mask &= !bit;
                         self.active_count -= 1;
                         return Some(Self::check_fin_body(st, data_len));
+                    }
+                }
+                if (self.slow_flags & SLOW_DISPLACED) != 0 && (self.active_mask & DISPLACED_PROBE_MASK.rotate_left(base as u32)) != 0 {
+                    for d in 1..PROBE_LEN {
+                        let i = (base + d) & (FAST_STREAMS - 1);
+                        let ibit = 1u64 << i;
+                        if (self.active_mask & ibit) != 0 {
+                            let (sid, st) = fast.slots[i];
+                            if sid == id {
+                                if (st.flags & !ST_HAS_CL) != 0 {
+                                    return None;
+                                }
+                                self.active_mask &= !ibit;
+                                self.active_count -= 1;
+                                if self.active_mask == 0 {
+                                    self.displaced_count = 0;
+                                    self.slow_flags &= !SLOW_DISPLACED;
+                                }
+                                return Some(Self::check_fin_body(st, data_len));
+                            }
+                        }
                     }
                 }
             }

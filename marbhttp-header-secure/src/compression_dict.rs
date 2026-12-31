@@ -25,7 +25,7 @@ use crate::{
     base64, doc_err_enum, ensure,
     sfv::{self, BareItem, InnerList, InnerListIter, ListMember, SfvError},
     sink::write_atomic,
-    trim_ows, ByteSink, TypedHeader, TypedHeaderName,
+    trim_ows, ByteSink, TypedHeaderName,
 };
 
 /// Maximum `id` string length permitted by RFC 9842 §2.1.3 / §2.3 (1024 bytes).
@@ -225,22 +225,6 @@ impl<'a> UseAsDictionary<'a> {
     }
 }
 
-impl<'a> TypedHeader<'a> for UseAsDictionary<'a> {
-    type DecodeError = CompressionDictError;
-    type EncodeError = CompressionDictError;
-    const NAME: TypedHeaderName = TypedHeaderName::Custom(b"use-as-dictionary");
-
-    #[inline]
-    fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> {
-        Self::parse(value)
-    }
-
-    #[inline]
-    fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> {
-        Self::encode(self, out)
-    }
-}
-
 /// Zero-copy parsed RFC 9842 §2.2 `Available-Dictionary` header (32-byte SHA-256 SFV Byte Sequence).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AvailableDictionary<'a> {
@@ -294,25 +278,8 @@ impl<'a> AvailableDictionary<'a> {
         write_atomic(out, |s| {
             s.try_push(b':')?;
             s.try_extend_from_slice(self.hash_b64)?;
-            s.try_push(b':')?;
-            Ok(())
+            Ok(s.try_push(b':')?)
         })
-    }
-}
-
-impl<'a> TypedHeader<'a> for AvailableDictionary<'a> {
-    type DecodeError = CompressionDictError;
-    type EncodeError = CompressionDictError;
-    const NAME: TypedHeaderName = TypedHeaderName::Custom(b"available-dictionary");
-
-    #[inline]
-    fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> {
-        Self::parse(value)
-    }
-
-    #[inline]
-    fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> {
-        Self::encode(self, out)
     }
 }
 
@@ -356,18 +323,8 @@ impl<'a> DictionaryId<'a> {
     }
 }
 
-impl<'a> TypedHeader<'a> for DictionaryId<'a> {
-    type DecodeError = CompressionDictError;
-    type EncodeError = CompressionDictError;
-    const NAME: TypedHeaderName = TypedHeaderName::Custom(b"dictionary-id");
-
-    #[inline]
-    fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> {
-        Self::parse(value)
-    }
-
-    #[inline]
-    fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> {
-        Self::encode(self, out)
-    }
+crate::typed::impl_typed_headers! {
+    UseAsDictionary<'a> => (TypedHeaderName::Custom(b"use-as-dictionary"), CompressionDictError, CompressionDictError, Self::parse, Self::encode);
+    AvailableDictionary<'a> => (TypedHeaderName::Custom(b"available-dictionary"), CompressionDictError, CompressionDictError, Self::parse, Self::encode);
+    DictionaryId<'a> => (TypedHeaderName::Custom(b"dictionary-id"), CompressionDictError, CompressionDictError, Self::parse, Self::encode);
 }

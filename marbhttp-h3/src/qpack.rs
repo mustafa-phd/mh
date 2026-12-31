@@ -97,8 +97,17 @@ const fn build_static_blob() -> [u8; STATIC_BLOB_LEN + FIELD_BLOCK_INLINE_PAD] {
     }
     blob
 }
+#[repr(align(64))]
+struct AlignedStaticBlob([u8; STATIC_BLOB_LEN + FIELD_BLOCK_INLINE_PAD]);
+impl core::ops::Deref for AlignedStaticBlob {
+    type Target = [u8];
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 const STATIC_BLOB_CONST: &[u8; STATIC_BLOB_LEN + FIELD_BLOCK_INLINE_PAD] = &build_static_blob();
-static STATIC_BLOB: [u8; STATIC_BLOB_LEN + FIELD_BLOCK_INLINE_PAD] = build_static_blob();
+static STATIC_BLOB: AlignedStaticBlob = AlignedStaticBlob(build_static_blob());
 const QPACK_STATIC_LEN: usize = STATIC_RAW.len();
 pub(crate) const STATIC_SENSITIVE_MASK: u128 = {
     let (mut m, mut i) = (0u128, 0usize);
@@ -165,7 +174,7 @@ const fn unpack_static_hdr(p: u32) -> SpanHeader {
 #[inline(always)]
 fn static_pair(idx: usize) -> (&'static [u8], &'static [u8]) {
     let (off, nl, vl) = unpack_static_span(STATIC.spans[idx]);
-    (&STATIC_BLOB[off..off + nl], &STATIC_BLOB[off + nl..off + nl + vl])
+    (&STATIC_BLOB.0[off..off + nl], &STATIC_BLOB.0[off + nl..off + nl + vl])
 }
 #[inline(always)]
 const fn const_eq(a: &[u8], b: &[u8]) -> bool {
@@ -596,6 +605,19 @@ impl FastCacheMeta {
     }
     #[inline(always)]
     fn eq_wire_eqlen(a: &[u8], b: &[u8]) -> bool {
+        let len = a.len();
+        if len > 32 && len <= 128 {
+            if len <= 64 {
+                let (Some(fa), Some(fb), Some(la), Some(lb)) = (a.first_chunk::<32>(), b.first_chunk::<32>(), a.last_chunk::<32>(), b.last_chunk::<32>()) else {
+                    return false;
+                };
+                return core::array::from_fn::<u8, 32, _>(|i| (fa[i] ^ fb[i]) | (la[i] ^ lb[i])) == [0u8; 32];
+            }
+            let (Some(fa), Some(fb), Some(la), Some(lb)) = (a.first_chunk::<64>(), b.first_chunk::<64>(), a.last_chunk::<64>(), b.last_chunk::<64>()) else {
+                return false;
+            };
+            return core::array::from_fn::<u8, 32, _>(|i| (fa[i] ^ fb[i]) | (fa[32 + i] ^ fb[32 + i]) | (la[i] ^ lb[i]) | (la[32 + i] ^ lb[32 + i])) == [0u8; 32];
+        }
         eq_bytes_fast(a, b)
     }
     #[cold]
@@ -608,6 +630,9 @@ impl FastCacheMeta {
     fn last_wire_eq(&self, block: &[u8]) -> bool {
         let len = block.len();
         if len <= LAST_WIRE_INLINE {
+            if len > 0 && self.last_wire_inline[len - 1] != block[len - 1] {
+                return false;
+            }
             Self::eq_wire_eqlen(&self.last_wire_inline[..len], block)
         } else {
             self.last_wire_eq_overflow(block)

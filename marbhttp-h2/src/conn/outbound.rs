@@ -832,8 +832,7 @@ impl H2Connection {
     }
 
     #[inline]
-    fn finish_data_write(&mut self, slot: u32, flow_len: usize, body_len: usize, end_stream: bool) {
-        self.mark_ping_strikes_reset();
+    fn finish_data_write_core(&mut self, slot: u32, flow_len: usize, body_len: usize, end_stream: bool) {
         if flow_len > 0 {
             let flow = flow_len as i32;
             self.conn_send_window -= flow;
@@ -855,6 +854,12 @@ impl H2Connection {
         if end_stream {
             self.close_stream_side_slot(slot, StreamState::HalfClosedRemote, StreamState::HalfClosedLocal);
         }
+    }
+
+    #[inline]
+    fn finish_data_write(&mut self, slot: u32, flow_len: usize, body_len: usize, end_stream: bool) {
+        self.mark_ping_strikes_reset();
+        self.finish_data_write_core(slot, flow_len, body_len, end_stream);
     }
 
     #[inline]
@@ -882,26 +887,26 @@ impl H2Connection {
         self.write_data_parts(stream_id, slot, data, &[], end_stream, out)
     }
 
-    /// Encodes as much of `data` as fits in available send windows, returning `(payload_bytes_sent, wire_bytes_written)`.
-    #[inline(always)]
-    pub fn send_data_partial(&mut self, stream_id: u32, data: &[u8], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<(usize, usize), H2Error> {
-        self.send_data_partial_dyn(stream_id, data, end_stream, &mut as_dyn_sink(out))
-    }
     #[inline(never)]
-    fn send_data_partial_dyn(&mut self, stream_id: u32, data: &[u8], end_stream: bool, out: &mut dyn ByteSink) -> Result<(usize, usize), H2Error> {
+    fn send_data_slices_partial_dyn(&mut self, stream_id: u32, chunks: &[&[u8]], total: usize, end_stream: bool, out: &mut dyn ByteSink) -> Result<(usize, usize), H2Error> {
         let slot = self.writable_stream_slot(stream_id, true)?;
-        let e = self.streams.get_slot(slot);
-        self.check_stream_out_body(slot, stream_id, data.len(), end_stream)?;
-        let send_win = e.send_window;
-        if data.is_empty() {
-            return self.write_data_parts(stream_id, slot, &[], &[], end_stream, out).map(|w| (0, w));
+        let send_win = self.streams.get_slot(slot).send_window;
+        self.check_stream_out_body(slot, stream_id, total, end_stream)?;
+        if total == 0 {
+            return self.write_data_slices(stream_id, slot, &[], 0, end_stream, out).map(|w| (0, w));
         }
         let avail = self.conn_send_window.min(send_win).max(0) as usize;
         if avail == 0 {
             return Ok((0, 0));
         }
-        let n = data.len().min(avail);
-        Ok((n, self.write_data_parts(stream_id, slot, &data[..n], &[], end_stream && n == data.len(), out)?))
+        let n = total.min(avail);
+        Ok((n, self.write_data_slices(stream_id, slot, chunks, n, end_stream && n == total, out)?))
+    }
+
+    /// Encodes as much of `data` as fits in available send windows, returning `(payload_bytes_sent, wire_bytes_written)`.
+    #[inline(always)]
+    pub fn send_data_partial(&mut self, stream_id: u32, data: &[u8], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<(usize, usize), H2Error> {
+        self.send_data_slices_partial_dyn(stream_id, &[data], data.len(), end_stream, &mut as_dyn_sink(out))
     }
 
     #[inline]
@@ -1042,6 +1047,24 @@ impl H2Connection {
     pub fn send_data_batch(&mut self, items: &[(u32, &[u8], bool)], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
         self.send_data_batch_dyn(items, &mut as_dyn_sink(out))
     }
+    #[inline]
+    fn write_unpadded_data_chunk(stream_id: u32, chunk: &[u8], end_stream: bool, out: &mut dyn ByteSink) -> Result<(), H2Error> {
+        let mut hdr = [0u8; FRAME_HEADER_LEN];
+        FrameHeader { length: chunk.len() as u32, frame_type: FrameType::Data, flags: if end_stream { FrameFlags::END_STREAM } else { 0 }, stream_id }.encode(&mut hdr)?;
+        if let Some(dst) = out.try_claim_slice(FRAME_HEADER_LEN + chunk.len()) {
+            dst[..FRAME_HEADER_LEN].copy_from_slice(&hdr);
+            if !chunk.is_empty() {
+                dst[FRAME_HEADER_LEN..].copy_from_slice(chunk);
+            }
+            return Ok(());
+        }
+        out.try_extend_from_slice(&hdr)?;
+        if !chunk.is_empty() {
+            out.try_extend_from_slice(chunk)?;
+        }
+        Ok(())
+    }
+
     #[inline(never)]
     fn send_data_batch_dyn(&mut self, items: &[(u32, &[u8], bool)], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         if items.is_empty() {
@@ -1055,8 +1078,31 @@ impl H2Connection {
         }
         out.reserve(est);
         let mut written = 0usize;
+        if self.config.outbound_padding != H2PaddingPolicy::Disabled {
+            for &(stream_id, data, end_stream) in items {
+                written += self.send_data_dyn(stream_id, data, end_stream, out)?;
+            }
+            return Ok(written);
+        }
         for &(stream_id, data, end_stream) in items {
-            written += self.send_data_dyn(stream_id, data, end_stream, out)?;
+            let slot = self.check_send_data_slot(stream_id, data.len(), end_stream)?;
+            let item_w = write_atomic(out, |out| -> Result<(), H2Error> {
+                if data.len() <= max_f {
+                    return Self::write_unpadded_data_chunk(stream_id, data, end_stream, out);
+                }
+                let mut rem = data;
+                while !rem.is_empty() {
+                    let (chunk, rest) = rem.split_at(rem.len().min(max_f));
+                    Self::write_unpadded_data_chunk(stream_id, chunk, end_stream && rest.is_empty(), out)?;
+                    rem = rest;
+                }
+                Ok(())
+            })?;
+            if written == 0 {
+                self.mark_ping_strikes_reset();
+            }
+            self.finish_data_write_core(slot, data.len(), data.len(), end_stream);
+            written += item_w;
         }
         Ok(written)
     }
@@ -1070,24 +1116,8 @@ impl H2Connection {
     /// Encodes as much of the disjoint slice chain `chunks` as fits in available send windows without intermediate allocations, setting `END_STREAM` only when all payload bytes are sent and returning `(payload_bytes_sent, wire_bytes_written)`.
     #[inline(always)]
     pub fn send_data_vectored_partial(&mut self, stream_id: u32, chunks: &[&[u8]], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<(usize, usize), H2Error> {
-        self.send_data_vectored_partial_dyn(stream_id, chunks, end_stream, &mut as_dyn_sink(out))
-    }
-    #[inline(never)]
-    fn send_data_vectored_partial_dyn(&mut self, stream_id: u32, chunks: &[&[u8]], end_stream: bool, out: &mut dyn ByteSink) -> Result<(usize, usize), H2Error> {
         let total = Self::checked_chunks_len(chunks)?;
-        let slot = self.writable_stream_slot(stream_id, true)?;
-        let e = self.streams.get_slot(slot);
-        self.check_stream_out_body(slot, stream_id, total, end_stream)?;
-        let send_win = e.send_window;
-        if total == 0 {
-            return self.write_data_slices(stream_id, slot, &[], 0, end_stream, out).map(|w| (0, w));
-        }
-        let avail = self.conn_send_window.min(send_win).max(0) as usize;
-        if avail == 0 {
-            return Ok((0, 0));
-        }
-        let n = total.min(avail);
-        Ok((n, self.write_data_slices(stream_id, slot, chunks, n, end_stream && n == total, out)?))
+        self.send_data_slices_partial_dyn(stream_id, chunks, total, end_stream, &mut as_dyn_sink(out))
     }
 
     /// Encodes an RFC 9297 [`Capsule`] directly as `DATA` frame(s) on an active Extended CONNECT `stream_id` with zero intermediate heap allocations.

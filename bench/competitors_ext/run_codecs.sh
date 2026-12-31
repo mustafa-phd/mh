@@ -2,6 +2,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 CODECS_DIR="${SCRIPT_DIR}/codecs"
 
 usage() {
@@ -25,6 +26,9 @@ Options:
   -h, --help          Show this help message
 EOF
 }
+
+# shellcheck source=scripts/_bench_gate_common.sh
+source "${REPO_ROOT}/scripts/_bench_gate_common.sh"
 
 run_codecs_main() {
     local iters="100"
@@ -74,7 +78,9 @@ run_codecs_main() {
     [[ -n "${out_flag}" ]] && cargo_args+=("${out_flag}")
     [[ -n "${self_test_flag}" ]] && cargo_args+=("${self_test_flag}")
 
-    (cd "${CODECS_DIR}" && cargo "${cargo_args[@]}")
+    local rustflags
+    rustflags="$(gate_native_rustflags "${RUSTFLAGS:-}")"
+    (cd "${CODECS_DIR}" && RUSTFLAGS="${rustflags}" cargo "${cargo_args[@]}")
 
     if [[ "${c_brotli}" == "1" ]]; then
         if command -v brotli >/dev/null 2>&1; then

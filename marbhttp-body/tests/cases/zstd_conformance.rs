@@ -197,39 +197,9 @@ mod alloc_zstd_tests {
         }
     }
 
-    /// Forward LSB-first bit writer for FSE distribution table headers.
-    struct FwdBitWriter {
-        bytes: Vec<u8>,
-        bit_pos: usize,
-    }
-
-    impl FwdBitWriter {
-        fn new() -> Self {
-            Self { bytes: Vec::new(), bit_pos: 0 }
-        }
-
-        fn push_bits(&mut self, val: u32, n: u8) {
-            for i in 0..n {
-                let byte_idx = self.bit_pos / 8;
-                let bit_off = self.bit_pos % 8;
-                if byte_idx >= self.bytes.len() {
-                    self.bytes.push(0);
-                }
-                if ((val >> i) & 1) != 0 {
-                    self.bytes[byte_idx] |= 1u8 << bit_off;
-                }
-                self.bit_pos += 1;
-            }
-        }
-
-        fn finish(self) -> Vec<u8> {
-            self.bytes
-        }
-    }
-
     fn encode_fse_header(accuracy_log: u8, probs: &[i16]) -> Vec<u8> {
-        let mut bw = FwdBitWriter::new();
-        bw.push_bits(u32::from(accuracy_log - 5), 4);
+        let mut bw = crate::bit_writer::LsbBitWriter::new();
+        bw.put(u64::from(accuracy_log - 5), 4);
         let mut remaining = (1i32 << accuracy_log) + 1;
         let mut threshold = 1i32 << accuracy_log;
         let mut nb_bits = accuracy_log + 1;
@@ -239,10 +209,10 @@ mod alloc_zstd_tests {
             let count = (prob + 1) as u32;
             let max_small = (2 * threshold - 1 - remaining) as u32;
             if count < max_small {
-                bw.push_bits(count, nb_bits - 1);
+                bw.put(u64::from(count), u32::from(nb_bits - 1));
             } else {
                 let encoded = if count >= threshold as u32 { count + max_small } else { count };
-                bw.push_bits(encoded, nb_bits);
+                bw.put(u64::from(encoded), u32::from(nb_bits));
             }
             remaining -= if prob < 0 { 1 } else { i32::from(prob) };
             while remaining < threshold {
@@ -258,7 +228,7 @@ mod alloc_zstd_tests {
                 }
                 loop {
                     let chunk = zeros.min(3);
-                    bw.push_bits(chunk as u32, 2);
+                    bw.put(chunk as u64, 2);
                     if chunk < 3 {
                         break;
                     }

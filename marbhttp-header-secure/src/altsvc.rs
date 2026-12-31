@@ -16,7 +16,7 @@
 
 use crate::{
     _swar, doc_err_enum, ensure, eq_ascii_ci_fast, is_ctl_byte, is_tchar, parse_u64_decimal, scan_quoted_checked, scan_tchar_end, sink::write_atomic, skip_ows, trim_ows, uri::parse_authority_bytes, write_u64_sink,
-    ByteSink, KnownHeader, SinkOverflow, TypedHeader, TypedHeaderName,
+    ByteSink, KnownHeader, SinkOverflow, TypedHeaderName,
 };
 
 doc_err_enum! {
@@ -330,20 +330,8 @@ impl<'a> AltSvc<'a> {
     }
 }
 
-impl<'a> TypedHeader<'a> for AltSvc<'a> {
-    type DecodeError = AltSvcError;
-    type EncodeError = SinkOverflow;
-    const NAME: TypedHeaderName = TypedHeaderName::Known(KnownHeader::AltSvc);
-
-    #[inline]
-    fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> {
-        Self::parse(value)
-    }
-
-    #[inline]
-    fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> {
-        Self::encode(self, out)
-    }
+crate::typed::impl_typed_headers! {
+    AltSvc<'a> => (TypedHeaderName::Known(KnownHeader::AltSvc), AltSvcError, SinkOverflow, Self::parse, Self::encode);
 }
 
 #[inline(never)]
@@ -375,8 +363,21 @@ pub fn encode_entries<S: ByteSink + ?Sized>(entries: &[AltSvcEntry<'_>], out: &m
 #[cfg(feature = "alloc")]
 mod cache {
     use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
+    use core::borrow::Borrow;
+    use core::cmp::Ordering;
 
     use super::{AltSvc, AltSvcError};
+
+    #[inline]
+    fn cmp_ascii_lower(a: &[u8], b: &[u8]) -> Ordering {
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            let ord = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        a.len().cmp(&b.len())
+    }
 
     #[inline]
     fn to_ascii_lower_box(bytes: &[u8]) -> Box<[u8]> {
@@ -538,6 +539,65 @@ mod cache {
         port: u16,
     }
 
+    trait BrokenKeyLike {
+        fn parts(&self) -> (&OriginKey, &[u8], &[u8], u16);
+    }
+
+    impl BrokenKeyLike for BrokenKey {
+        #[inline(always)]
+        fn parts(&self) -> (&OriginKey, &[u8], &[u8], u16) {
+            (&self.origin, &self.protocol_id, &self.host, self.port)
+        }
+    }
+
+    struct BrokenKeyRef<'a> {
+        origin: &'a OriginKey,
+        protocol_id: &'a [u8],
+        host: &'a [u8],
+        port: u16,
+    }
+
+    impl BrokenKeyLike for BrokenKeyRef<'_> {
+        #[inline(always)]
+        fn parts(&self) -> (&OriginKey, &[u8], &[u8], u16) {
+            (self.origin, self.protocol_id, self.host, self.port)
+        }
+    }
+
+    impl<'a> Borrow<dyn BrokenKeyLike + 'a> for BrokenKey {
+        #[inline(always)]
+        fn borrow(&self) -> &(dyn BrokenKeyLike + 'a) {
+            self
+        }
+    }
+
+    impl PartialEq for dyn BrokenKeyLike + '_ {
+        #[inline]
+        fn eq(&self, other: &Self) -> bool {
+            let (o1, p1, h1, pt1) = self.parts();
+            let (o2, p2, h2, pt2) = other.parts();
+            o1 == o2 && p1 == p2 && pt1 == pt2 && crate::eq_ascii_ci_fast(h1, h2)
+        }
+    }
+
+    impl Eq for dyn BrokenKeyLike + '_ {}
+
+    impl PartialOrd for dyn BrokenKeyLike + '_ {
+        #[inline]
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    impl Ord for dyn BrokenKeyLike + '_ {
+        #[inline]
+        fn cmp(&self, other: &Self) -> Ordering {
+            let (o1, p1, h1, pt1) = self.parts();
+            let (o2, p2, h2, pt2) = other.parts();
+            o1.cmp(o2).then_with(|| p1.cmp(p2)).then_with(|| cmp_ascii_lower(h1, h2)).then_with(|| pt1.cmp(&pt2))
+        }
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct BrokenState {
         failures: u32,
@@ -588,19 +648,23 @@ mod cache {
         }
 
         #[inline]
-        fn compute_backoff(&self, failures: u32) -> u64 {
+        fn backoff_secs(cfg: AltSvcCacheConfig, failures: u32) -> u64 {
             let shift = failures.saturating_sub(1).min(30);
-            let factor = 1u64 << shift;
-            self.config.initial_broken_backoff_secs.saturating_mul(factor).min(self.config.max_broken_backoff_secs)
+            cfg.initial_broken_backoff_secs.saturating_mul(1u64 << shift).min(cfg.max_broken_backoff_secs)
+        }
+
+        #[inline]
+        fn is_broken_key(&self, origin: &OriginKey, protocol_id: &[u8], host: &[u8], port: u16, now_secs: u64) -> bool {
+            if self.broken_alts.is_empty() {
+                return false;
+            }
+            let key = BrokenKeyRef { origin, protocol_id, host, port };
+            self.broken_alts.get(&key as &dyn BrokenKeyLike).is_some_and(|st| now_secs < st.broken_until)
         }
 
         #[inline]
         fn is_alt_broken_at(&self, origin: &OriginKey, alt: &CachedAltSvc, now_secs: u64) -> bool {
-            if alt.is_h3() && self.is_h3_broken(origin, now_secs) {
-                return true;
-            }
-            let key = BrokenKey { origin: origin.clone(), protocol_id: alt.protocol_id.clone(), host: to_ascii_lower_box(alt.effective_host(origin.host())), port: alt.port };
-            self.broken_alts.get(&key).is_some_and(|st| now_secs < st.broken_until)
+            (alt.is_h3() && self.is_h3_broken(origin, now_secs)) || self.is_broken_key(origin, &alt.protocol_id, alt.effective_host(origin.host()), alt.port, now_secs)
         }
 
         fn evict_one_origin(&mut self, now_secs: u64) {
@@ -684,31 +748,43 @@ mod cache {
         /// Marks a specific alternative `(protocol_id, host, port)` for `origin` as broken at `now_secs`,
         /// applying exponential backoff cooldown. Returns the monotonic timestamp until which it is cooled down.
         pub fn mark_broken(&mut self, origin: &OriginKey, protocol_id: &[u8], host: Option<&[u8]>, port: u16, now_secs: u64) -> u64 {
-            let key = BrokenKey { origin: origin.clone(), protocol_id: Box::from(protocol_id), host: to_ascii_lower_box(host.unwrap_or(origin.host())), port };
-            let failures = self.broken_alts.get(&key).map_or(1, |st| st.failures.saturating_add(1));
-            let until = now_secs.saturating_add(self.compute_backoff(failures));
-            self.broken_alts.insert(key, BrokenState { failures, broken_until: until });
+            let (cfg, eff_host) = (self.config, host.unwrap_or(origin.host()));
+            let key_ref = BrokenKeyRef { origin, protocol_id, host: eff_host, port };
+            if let Some(st) = self.broken_alts.get_mut(&key_ref as &dyn BrokenKeyLike) {
+                st.failures = st.failures.saturating_add(1);
+                st.broken_until = now_secs.saturating_add(Self::backoff_secs(cfg, st.failures));
+                return st.broken_until;
+            }
+            let until = now_secs.saturating_add(Self::backoff_secs(cfg, 1));
+            let key = BrokenKey { origin: origin.clone(), protocol_id: Box::from(protocol_id), host: to_ascii_lower_box(eff_host), port };
+            self.broken_alts.insert(key, BrokenState { failures: 1, broken_until: until });
             until
         }
 
         /// Marks a specific alternative for `origin` as healthy, clearing any broken backoff state.
         pub fn mark_healthy(&mut self, origin: &OriginKey, protocol_id: &[u8], host: Option<&[u8]>, port: u16) {
-            let key = BrokenKey { origin: origin.clone(), protocol_id: Box::from(protocol_id), host: to_ascii_lower_box(host.unwrap_or(origin.host())), port };
-            self.broken_alts.remove(&key);
+            if !self.broken_alts.is_empty() {
+                let key = BrokenKeyRef { origin, protocol_id, host: host.unwrap_or(origin.host()), port };
+                self.broken_alts.remove(&key as &dyn BrokenKeyLike);
+            }
         }
 
         /// Returns `true` if the specific alternative `(protocol_id, host, port)` is currently in broken cooldown.
         pub fn is_broken(&self, origin: &OriginKey, protocol_id: &[u8], host: Option<&[u8]>, port: u16, now_secs: u64) -> bool {
-            let key = BrokenKey { origin: origin.clone(), protocol_id: Box::from(protocol_id), host: to_ascii_lower_box(host.unwrap_or(origin.host())), port };
-            self.broken_alts.get(&key).is_some_and(|st| now_secs < st.broken_until)
+            self.is_broken_key(origin, protocol_id, host.unwrap_or(origin.host()), port, now_secs)
         }
 
         /// Marks HTTP/3 as broken for `origin` at `now_secs` with exponential backoff cooldown,
         /// causing all `h3` / `h3-*` alternatives for `origin` to be skipped until cooldown expires.
         pub fn mark_h3_broken(&mut self, origin: &OriginKey, now_secs: u64) -> u64 {
-            let failures = self.broken_h3_origins.get(origin).map_or(1, |st| st.failures.saturating_add(1));
-            let until = now_secs.saturating_add(self.compute_backoff(failures));
-            self.broken_h3_origins.insert(origin.clone(), BrokenState { failures, broken_until: until });
+            let cfg = self.config;
+            if let Some(st) = self.broken_h3_origins.get_mut(origin) {
+                st.failures = st.failures.saturating_add(1);
+                st.broken_until = now_secs.saturating_add(Self::backoff_secs(cfg, st.failures));
+                return st.broken_until;
+            }
+            let until = now_secs.saturating_add(Self::backoff_secs(cfg, 1));
+            self.broken_h3_origins.insert(origin.clone(), BrokenState { failures: 1, broken_until: until });
             until
         }
 
@@ -725,16 +801,10 @@ mod cache {
         /// Handles a client network change per RFC 7838 §3.1: removes all cached alternatives where
         /// `persist == false`, retaining only `persist=1` entries, and clears transient broken cooldowns.
         pub fn on_network_change(&mut self) {
-            let mut empty_origins = Vec::new();
-            for (origin, entry) in &mut self.origins {
+            self.origins.retain(|_, entry| {
                 entry.alternatives.retain(|alt| alt.persist);
-                if entry.alternatives.is_empty() {
-                    empty_origins.push(origin.clone());
-                }
-            }
-            for origin in empty_origins {
-                self.origins.remove(&origin);
-            }
+                !entry.alternatives.is_empty()
+            });
             self.broken_alts.clear();
             self.broken_h3_origins.clear();
         }
@@ -744,18 +814,12 @@ mod cache {
         /// Returns the number of expired alternative entries removed.
         pub fn prune_expired(&mut self, now_secs: u64) -> usize {
             let mut removed = 0usize;
-            let mut empty_origins = Vec::new();
-            for (origin, entry) in &mut self.origins {
+            self.origins.retain(|_, entry| {
                 let before = entry.alternatives.len();
                 entry.alternatives.retain(|alt| !alt.is_expired(now_secs));
                 removed += before - entry.alternatives.len();
-                if entry.alternatives.is_empty() {
-                    empty_origins.push(origin.clone());
-                }
-            }
-            for origin in empty_origins {
-                self.origins.remove(&origin);
-            }
+                !entry.alternatives.is_empty()
+            });
             self.broken_alts.retain(|_, st| now_secs < st.broken_until);
             self.broken_h3_origins.retain(|_, st| now_secs < st.broken_until);
             removed

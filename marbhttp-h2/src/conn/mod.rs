@@ -985,12 +985,19 @@ impl H2Connection {
     }
     #[inline(always)]
     pub(super) fn sync_fast_ready(&mut self) {
-        self.set_flag(F_FAST_READY, (!self.config.require_preface || (self.has_flag(F_REM_SETTINGS_RECV) && (self.config.role != H2Role::Server || self.has_flag(F_PREFACE_RECV)))) && !self.has_continuation());
+        self.set_flag(
+            F_FAST_READY,
+            (!self.config.require_preface || (self.has_flag(F_REM_SETTINGS_RECV) && (self.config.role != H2Role::Server || self.has_flag(F_PREFACE_RECV)))) && self.cold.is_none() && self.last_stream_error.is_none(),
+        );
     }
     /// Consumes and returns the most recent stream-level [`StreamErrorContext`], if any.
     #[inline]
     pub fn take_last_stream_error(&mut self) -> Option<StreamErrorContext> {
-        self.last_stream_error.take().map(|(stream_id, error)| StreamErrorContext { stream_id, error_code: error.error_code(), error })
+        let res = self.last_stream_error.take().map(|(stream_id, error)| StreamErrorContext { stream_id, error_code: error.error_code(), error });
+        if res.is_some() {
+            self.sync_fast_ready();
+        }
+        res
     }
     /// Updates the RFC 9218 [`StreamPriority`] of an active stream, returning `true` if active.
     #[inline]
@@ -1223,6 +1230,7 @@ impl H2Connection {
     #[cold]
     #[inline(never)]
     pub(crate) fn cold_mut(&mut self) -> &mut ColdQueues {
+        self.flags &= !F_FAST_READY;
         let seed = self.stream_hash_seed();
         crate::get_or_alloc_boxed(&mut self.cold, || ColdQueues::new_with_seed(seed))
     }
@@ -1486,6 +1494,7 @@ impl H2Connection {
     #[inline(never)]
     pub(super) fn record_stream_error(&mut self, stream_id: u32, err: H2Error) -> H2Error {
         self.last_stream_error = Some((stream_id, err));
+        self.flags &= !F_FAST_READY;
         if stream_id != 0 && !matches!(err, H2Error::StreamClosed | H2Error::RefusedStream | H2Error::MaxConcurrentStreamsExceeded) {
             self.record_peer_reset(stream_id);
         }
@@ -1636,7 +1645,7 @@ impl H2Connection {
     fn finish_h2c_upgrade_prechecked(&mut self, raw: &[u8], pre: H2cPreLine) -> Result<(H2RequestHead, usize), H2Error> {
         let eff_enc_hts = self.config.encoder_header_table_size.unwrap_or(self.config.header_table_size);
         let parsed = parse_h2c_upgrade_into_scratch(raw, &self.config, self.hpack.hash_seed(), &mut self.scratch, pre)?;
-        let st = decode_h2c_settings_state(parsed.settings_raw, self.active_max_frame_size(), self.config.max_settings_entries, eff_enc_hts, |id, val| self.record_remote_ext_setting_cold(id, val))?;
+        let st = decode_h2c_settings_state(parsed.settings_raw, self.config.max_frame_size, self.config.max_settings_entries, eff_enc_hts, |id, val| self.record_remote_ext_setting_cold(id, val))?;
         self.last_remote_stream_id = 1;
         let iws = st.iws;
         self.commit_remote_settings(st);
@@ -1644,7 +1653,7 @@ impl H2Connection {
         self.remote_open_streams = 1;
         let (entry, large) = StreamEntry::new_fast(
             1,
-            self.active_initial_window_size(),
+            self.config.initial_window_size,
             iws,
             self.config.max_body,
             StreamInit { state: StreamState::HalfClosedRemote, expected: parsed.head.content_length, out_expected: None, headers_received: true, local_headers_sent: false, method, priority: parsed.priority },
@@ -1673,6 +1682,7 @@ impl H2Connection {
         self.finish_h2c_upgrade_prechecked(raw, pre).inspect_err(|_| {
             self.scratch.clear();
             self.cold = None;
+            self.sync_fast_ready();
         })
     }
     #[inline(always)]

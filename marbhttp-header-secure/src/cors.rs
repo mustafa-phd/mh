@@ -152,7 +152,7 @@ fn parse_comma_list<'a>(mut rest: &'a [u8], mut on_tok: impl FnMut(&'a [u8]) -> 
     }
 }
 #[inline]
-fn write_comma_list<T, S: ByteSink + ?Sized>(items: impl IntoIterator<Item = T>, out: &mut S, mut write_one: impl FnMut(T, &mut S) -> Result<(), CorsError>) -> Result<usize, CorsError> {
+fn write_comma_list<T>(items: impl IntoIterator<Item = T>, out: &mut dyn ByteSink, mut write_one: impl FnMut(T, &mut dyn ByteSink) -> Result<(), CorsError>) -> Result<usize, CorsError> {
     write_atomic(out, |s| {
         let mut first = true;
         for item in items {
@@ -194,7 +194,7 @@ impl<'a> Origin<'a> {
         Self::parse_trimmed(trim_ows(input))
     }
     #[inline]
-    fn write_tuple_bytes<S: ByteSink + ?Sized>(scheme: &[u8], host: &[u8], port: Option<u16>, s: &mut S) -> Result<(), CorsError> {
+    fn write_tuple_bytes(scheme: &[u8], host: &[u8], port: Option<u16>, s: &mut dyn ByteSink) -> Result<(), CorsError> {
         let mut pbuf = [0u8; 6];
         let plen = if let Some(p) = port {
             pbuf[0] = b':';
@@ -239,7 +239,7 @@ impl<'a> Origin<'a> {
         Ok(())
     }
     #[inline]
-    fn write_into<S: ByteSink + ?Sized>(&self, s: &mut S) -> Result<(), CorsError> {
+    fn write_into(&self, s: &mut dyn ByteSink) -> Result<(), CorsError> {
         match *self {
             Self::Null => Ok(s.try_extend_from_slice(b"null")?),
             Self::Tuple { scheme, host, host_kind, port } => {
@@ -257,7 +257,7 @@ impl<'a> Origin<'a> {
     #[doc = "Transactionally serializes this [`Origin`] into `out`."]
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> {
-        write_atomic(out, |s| self.write_into(s))
+        write_atomic(&mut crate::sink::DynSinkRef(out), |s| self.write_into(s))
     }
 }
 #[doc = "Parses an RFC 6454 / Fetch `Origin` header value."]
@@ -282,7 +282,7 @@ impl<'a> AccessControlAllowOrigin<'a> {
     #[doc = "Transactionally serializes this `Access-Control-Allow-Origin` value into `out`."]
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> {
-        write_atomic(out, |s| match *self {
+        write_atomic(&mut crate::sink::DynSinkRef(out), |s| match *self {
             Self::Any => Ok(s.try_push(b'*')?),
             Self::Null => Ok(s.try_extend_from_slice(b"null")?),
             Self::Origin(orig) => orig.write_into(s),
@@ -321,7 +321,7 @@ pub fn encode_max_age<S: ByteSink + ?Sized>(seconds: u64, out: &mut S) -> Result
     write_atomic(out, |s| Ok(write_u64_sink(seconds, s)?))
 }
 impl<'a> CorsMethod<'a> {
-    #[inline(always)]
+    #[inline]
     fn classify_token(s: &'a [u8]) -> Self {
         match s {
             b"GET" => Self::Get,
@@ -348,7 +348,7 @@ impl<'a> CorsMethod<'a> {
         Ok(m)
     }
     #[doc = "Returns the wire byte representation of this method."]
-    #[inline(always)]
+    #[inline]
     pub const fn as_bytes(&self) -> &'a [u8] {
         match *self {
             Self::Get => b"GET",
@@ -364,7 +364,7 @@ impl<'a> CorsMethod<'a> {
         }
     }
     #[doc = "Returns the single-bit mask for standard methods, or `0` for [`Self::Other`]."]
-    #[inline(always)]
+    #[inline]
     pub const fn bit(&self) -> u16 {
         match *self {
             Self::Get => 1,
@@ -482,7 +482,7 @@ impl<'a> CorsMethods<'a> {
                 if out.is_unbounded() {
                     out.reserve(raw.len());
                 }
-                write_comma_list(self.iter(), out, |m, s| {
+                write_comma_list(self.iter(), &mut crate::sink::DynSinkRef(out), |m, s| {
                     bail_if!(matches!(m, CorsMethod::Other(b"*")), CorsError::InvalidMethod);
                     m.encode(s)?;
                     Ok(())
@@ -502,7 +502,7 @@ pub fn encode_allow_methods<S: ByteSink + ?Sized>(methods: &[CorsMethod<'_>], ou
     if out.is_unbounded() && !methods.is_empty() {
         out.reserve(methods.iter().map(|m| m.as_bytes().len() + 2).sum());
     }
-    write_comma_list(methods, out, |m, s| {
+    write_comma_list(methods, &mut crate::sink::DynSinkRef(out), |m, s| {
         bail_if!(matches!(*m, CorsMethod::Other(b"*")) && methods.len() > 1, CorsError::InvalidMethod);
         m.encode(s)?;
         Ok(())
@@ -602,7 +602,7 @@ impl<'a> CorsRequestHeaders<'a> {
         if out.is_unbounded() {
             out.reserve(self.raw.len());
         }
-        write_comma_list(self.iter(), out, |h, s| Ok(s.try_extend_from_slice(h)?))
+        write_comma_list(self.iter(), &mut crate::sink::DynSinkRef(out), |h, s| Ok(s.try_extend_from_slice(h)?))
     }
 }
 #[doc = "Parses an `Access-Control-Request-Headers` header value."]
@@ -674,7 +674,7 @@ pub fn encode_header_names<S: ByteSink + ?Sized>(names: &[&[u8]], out: &mut S) -
     if out.is_unbounded() && !names.is_empty() {
         out.reserve(names.iter().map(|n| n.len() + 2).sum());
     }
-    write_comma_list(names, out, |&name, s| {
+    write_comma_list(names, &mut crate::sink::DynSinkRef(out), |&name, s| {
         ensure!(is_tchar(name) && !(name == b"*" && names.len() > 1), CorsError::InvalidHeaderName);
         Ok(s.try_extend_from_slice(name)?)
     })

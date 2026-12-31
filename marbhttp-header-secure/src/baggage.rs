@@ -22,7 +22,7 @@
 //! assert_eq!(sink.as_slice(), b"k1=v1;p=1, k2=v2");
 //! ```
 
-use crate::{_swar, bail_if, doc_err_enum, ensure, is_tchar, sink::write_atomic, split_byte_swar, trim_ows, ByteSink, StreamCursor, TypedHeader, TypedHeaderName};
+use crate::{bail_if, doc_err_enum, ensure, is_tchar, sink::write_atomic, split_byte_swar, trim_ows, ByteSink, StreamCursor, TypedHeaderName};
 
 doc_err_enum! {
     /// Error returned when parsing or encoding a W3C `baggage` header.
@@ -49,6 +49,9 @@ pub const fn is_baggage_octet(b: u8) -> bool {
 /// Returns `true` if every byte in `val` is a valid W3C Baggage `baggage-octet`.
 #[inline]
 pub fn is_valid_baggage_value(val: &[u8]) -> bool {
+    if val.len() < 8 {
+        return val.iter().all(|&b| is_baggage_octet(b));
+    }
     crate::cookie::is_cookie_octets(val)
 }
 
@@ -157,7 +160,16 @@ impl<'a> BaggageMember<'a> {
     #[cold]
     #[inline(never)]
     fn encode_into_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, BaggageError> {
-        write_atomic(out, |s| self.encode_into(s))
+        if out.is_unbounded() {
+            let est = self.key.len().saturating_add(1).saturating_add(self.value.len()).saturating_add(self.raw_properties.len()).saturating_add(usize::from(!self.raw_properties.is_empty()));
+            out.reserve(est);
+        }
+        write_atomic(out, |s| {
+            let mut st = crate::sink::StageSink::<256>::new(s);
+            self.encode_into(&mut st)?;
+            st.finish()?;
+            Ok(())
+        })
     }
 
     #[inline(never)]
@@ -270,13 +282,22 @@ pub fn find_baggage<'a>(input: &'a [u8], key: &[u8]) -> Result<Option<BaggageMem
 #[cold]
 #[inline(never)]
 fn encode_baggage_dyn(members: &[BaggageMember<'_>], out: &mut dyn ByteSink) -> Result<usize, BaggageError> {
+    if out.is_unbounded() {
+        let mut est = members.len().saturating_sub(1).saturating_mul(2);
+        for m in members {
+            est = est.saturating_add(m.key.len() + 1 + m.value.len() + m.raw_properties.len() + usize::from(!m.raw_properties.is_empty()));
+        }
+        out.reserve(est);
+    }
     write_atomic(out, |s| {
+        let mut st = crate::sink::StageSink::<256>::new(s);
         for (i, m) in members.iter().enumerate() {
             if i > 0 {
-                s.try_extend_from_slice(b", ")?;
+                st.try_extend_from_slice(b", ")?;
             }
-            m.encode_into(s)?;
+            m.encode_into(&mut st)?;
         }
+        st.finish()?;
         Ok(())
     })
 }
@@ -324,19 +345,24 @@ pub fn encode_baggage<S: ByteSink + ?Sized>(members: &[BaggageMember<'_>], out: 
 
 #[cold]
 #[inline(never)]
-fn encode_member_with_props_dyn(key: &[u8], value: &[u8], properties: &[BaggageProperty<'_>], out: &mut dyn ByteSink) -> Result<usize, BaggageError> {
+fn encode_member_with_props_dyn(key: &[u8], value: &[u8], properties: &[BaggageProperty<'_>], total: usize, out: &mut dyn ByteSink) -> Result<usize, BaggageError> {
+    if out.is_unbounded() {
+        out.reserve(total);
+    }
     write_atomic(out, |s| {
-        s.try_extend_from_slice(key)?;
-        s.try_push(b'=')?;
-        s.try_extend_from_slice(value)?;
+        let mut st = crate::sink::StageSink::<256>::new(s);
+        st.try_extend_from_slice(key)?;
+        st.try_push(b'=')?;
+        st.try_extend_from_slice(value)?;
         for prop in properties {
-            s.try_push(b';')?;
-            s.try_extend_from_slice(prop.key)?;
+            st.try_push(b';')?;
+            st.try_extend_from_slice(prop.key)?;
             if let Some(v) = prop.value {
-                s.try_push(b'=')?;
-                s.try_extend_from_slice(v)?;
+                st.try_push(b'=')?;
+                st.try_extend_from_slice(v)?;
             }
         }
+        st.finish()?;
         Ok(())
     })
 }
@@ -379,10 +405,10 @@ pub fn encode_baggage_member_with_properties<S: ByteSink + ?Sized>(key: &[u8], v
         }
         return Ok(total);
     }
-    encode_member_with_props_dyn(key, value, properties, &mut crate::sink::DynSinkRef(out))
+    encode_member_with_props_dyn(key, value, properties, total, &mut crate::sink::DynSinkRef(out))
 }
 
-/// Zero-copy validated W3C `baggage` header wrapper implementing [`TypedHeader`].
+/// Zero-copy validated W3C `baggage` header wrapper implementing [`crate::TypedHeader`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Baggage<'a> {
     raw: &'a [u8],
@@ -441,23 +467,10 @@ impl<'a> Baggage<'a> {
     /// Transactionally encodes this validated `baggage` header into `out`.
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, BaggageError> {
-        ensure!(!self.raw.is_empty() && _swar::find_byte_swar(self.raw, b'\r').is_none() && _swar::find_byte_swar(self.raw, b'\n').is_none(), BaggageError::InvalidValue);
         write_atomic(out, |s| Ok(s.try_extend_from_slice(self.raw)?))
     }
 }
 
-impl<'a> TypedHeader<'a> for Baggage<'a> {
-    type DecodeError = BaggageError;
-    type EncodeError = BaggageError;
-    const NAME: TypedHeaderName = TypedHeaderName::Custom(b"baggage");
-
-    #[inline]
-    fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> {
-        Self::parse(value)
-    }
-
-    #[inline]
-    fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> {
-        Self::encode(self, out)
-    }
+crate::typed::impl_typed_headers! {
+    Baggage<'a> => (TypedHeaderName::Custom(b"baggage"), BaggageError, BaggageError, Self::parse, Self::encode);
 }

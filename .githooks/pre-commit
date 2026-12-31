@@ -1,4 +1,15 @@
 #!/bin/sh
 set -eu
 
-exec bash scripts/verify_guardrails.sh --pre-commit "$@"
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+# shellcheck source=scripts/_compliance_common.sh
+. "${SCRIPT_DIR}/../scripts/_compliance_common.sh"
+
+TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+
+mh_check_standards_docs pre-commit
+bash scripts/verify_guardrails.sh --pre-commit --strict-provenance "$@"
+
+cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 >/dev/null
+rustfmt --config-path rustfmt.toml --edition 2024 --check fuzz/fuzz_targets/*.rs
+cargo clippy --no-deps --locked --manifest-path fuzz/Cargo.toml --target-dir "${TARGET_DIR}/fuzz" --all-targets -- -D warnings
