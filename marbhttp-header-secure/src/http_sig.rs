@@ -50,7 +50,6 @@ use crate::{
     sink::{stage_atomic, write_atomic, write_atomic_slice, write_separated},
     trim_ows, write_i64_sink, ByteSink, SinkOverflow, TypedHeader, TypedHeaderName,
 };
-
 /// RFC 9421 §6.2 registered HTTP Signature Algorithms.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -68,7 +67,6 @@ pub enum SignatureAlgorithm {
     /// `ed25519` (RFC 9421 §3.3.6)
     Ed25519,
 }
-
 impl SignatureAlgorithm {
     /// Parses an RFC 9421 §6.2 registered `alg` identifier string.
     #[inline]
@@ -84,7 +82,6 @@ impl SignatureAlgorithm {
             _ => None,
         }
     }
-
     /// Returns the canonical lowercase RFC 9421 §6.2 algorithm identifier bytes.
     #[inline(always)]
     pub const fn as_bytes(self) -> &'static [u8] {
@@ -98,13 +95,10 @@ impl SignatureAlgorithm {
         }
     }
 }
-
 const SFV_INT_MAX: i64 = 999_999_999_999_999;
 const SFV_INT_MIN: i64 = -999_999_999_999_999;
-
 /// Maximum number of covered components accepted in a single signature base calculation.
 pub const MAX_COVERED_COMPONENTS: usize = 64;
-
 doc_err_enum! {
     /// Error returned when parsing or encoding RFC 9421 HTTP Message Signature headers or signature bases.
     #[non_exhaustive]
@@ -121,9 +115,7 @@ doc_err_enum! {
         Overflow => "Destination [`ByteSink`] or caller buffer overflowed.", "HTTP signature sink overflow";
     }
 }
-
 crate::impl_from_sink_overflow!(HttpSigError => Overflow);
-
 impl From<SfvError> for HttpSigError {
     #[inline]
     fn from(e: SfvError) -> Self {
@@ -135,7 +127,6 @@ impl From<SfvError> for HttpSigError {
         }
     }
 }
-
 /// Standard RFC 9421 §2.2 derived component identifiers.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -159,7 +150,6 @@ pub enum DerivedComponent {
     /// `@status` (RFC 9421 §2.2.9)
     Status,
 }
-
 impl DerivedComponent {
     /// Parses a standard RFC 9421 §2.2 derived component identifier string.
     #[inline]
@@ -180,7 +170,6 @@ impl DerivedComponent {
             _ => None,
         }
     }
-
     /// Returns the canonical lowercase wire bytes for this derived component identifier.
     #[inline(always)]
     pub const fn as_bytes(self) -> &'static [u8] {
@@ -197,12 +186,10 @@ impl DerivedComponent {
         }
     }
 }
-
 #[inline(always)]
 fn is_valid_field_component_name(name: &[u8]) -> bool {
     crate::is_lower_tchar_name(name)
 }
-
 #[inline]
 fn is_valid_component_name(name: &[u8]) -> bool {
     if name.starts_with(b"@") {
@@ -211,7 +198,6 @@ fn is_valid_component_name(name: &[u8]) -> bool {
         is_valid_field_component_name(name)
     }
 }
-
 #[inline(always)]
 fn slice_within(sub: &[u8], raw: Option<sfv::Params<'_>>) -> bool {
     let Some(parent) = raw.map(|p| p.as_bytes()) else {
@@ -221,24 +207,20 @@ fn slice_within(sub: &[u8], raw: Option<sfv::Params<'_>>) -> bool {
     let p = sub.as_ptr().addr();
     p >= base && p.saturating_add(sub.len()) <= base.saturating_add(parent.len())
 }
-
 #[inline]
 fn encode_sfv_str(val: &[u8], raw_params: Option<sfv::Params<'_>>, s: &mut dyn ByteSink) -> Result<(), HttpSigError> {
     let bare = if slice_within(val, raw_params) { BareItem::RawString(val) } else { BareItem::String(val) };
     let _ = sfv::encode_item(bare, &[], s)?;
     Ok(())
 }
-
 #[inline(always)]
 fn contains_crlf(bytes: &[u8]) -> bool {
     crate::_swar::find_eol_swar(bytes, 0).is_some()
 }
-
 struct NoCrLfSink<'a> {
     inner: &'a mut dyn ByteSink,
     saw_crlf: bool,
 }
-
 impl ByteSink for NoCrLfSink<'_> {
     #[inline(always)]
     fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> {
@@ -248,7 +230,6 @@ impl ByteSink for NoCrLfSink<'_> {
         }
         self.inner.try_push(byte)
     }
-
     #[inline(always)]
     fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> {
         if contains_crlf(bytes) {
@@ -257,33 +238,27 @@ impl ByteSink for NoCrLfSink<'_> {
         }
         self.inner.try_extend_from_slice(bytes)
     }
-
     #[inline(always)]
     fn len(&self) -> usize {
         self.inner.len()
     }
-
     #[inline(always)]
     fn truncate(&mut self, len: usize) {
         self.inner.truncate(len);
     }
-
     #[inline(always)]
     fn reserve(&mut self, additional: usize) {
         self.inner.reserve(additional);
     }
-
     #[inline(always)]
     fn is_unbounded(&self) -> bool {
         self.inner.is_unbounded()
     }
-
     #[inline(always)]
     fn try_extend_zeros(&mut self, count: usize) -> Result<(), SinkOverflow> {
         self.inner.try_extend_zeros(count)
     }
 }
-
 macro_rules! dirty_setters {
     ($($(#[$doc:meta])* $fn_name:ident($arg:ident: $ty:ty) => $field:ident = $val:expr;)*) => {
         $(
@@ -297,7 +272,6 @@ macro_rules! dirty_setters {
         )*
     };
 }
-
 /// Zero-copy RFC 9421 §2.1 covered component identifier (`"name";params`).
 #[derive(Clone, Copy, Debug)]
 pub struct ComponentId<'a> {
@@ -319,7 +293,6 @@ pub struct ComponentId<'a> {
     orig_hash: u64,
     raw_dirty: bool,
 }
-
 #[inline(always)]
 fn hash_opt_slice(h: u64, s: Option<&[u8]>, salt: u64) -> u64 {
     match s {
@@ -327,7 +300,6 @@ fn hash_opt_slice(h: u64, s: Option<&[u8]>, salt: u64) -> u64 {
         None => crate::_swar::splitmix64(h ^ salt),
     }
 }
-
 #[inline(always)]
 fn hash_component_id(c: &ComponentId<'_>, seed: u64) -> u64 {
     let flags = u64::from(c.sf) | (u64::from(c.bs) << 1) | (u64::from(c.req) << 2) | (u64::from(c.tr) << 3);
@@ -338,7 +310,6 @@ fn hash_component_id(c: &ComponentId<'_>, seed: u64) -> u64 {
     }
     h
 }
-
 #[inline(always)]
 fn hash_sig_params(p: &SignatureParams<'_>) -> u64 {
     const SEED: u64 = 0x243f_6a88_85a3_08d3;
@@ -355,16 +326,13 @@ fn hash_sig_params(p: &SignatureParams<'_>) -> u64 {
     h = hash_opt_slice(h, p.tag, 0x6666_6666_6666_6666);
     h
 }
-
 impl PartialEq for ComponentId<'_> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
         self.name == other.name && self.sf == other.sf && self.key == other.key && self.bs == other.bs && self.req == other.req && self.tr == other.tr && self.query_param_name == other.query_param_name
     }
 }
-
 impl Eq for ComponentId<'_> {}
-
 impl core::hash::Hash for ComponentId<'_> {
     #[inline]
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
@@ -377,26 +345,22 @@ impl core::hash::Hash for ComponentId<'_> {
         self.query_param_name.hash(state);
     }
 }
-
 impl<'a> ComponentId<'a> {
     /// Creates an HTTP field [`ComponentId`] with `name` (must be lowercase `tchar`).
     #[inline(always)]
     pub const fn field(name: &'a [u8]) -> Self {
         Self { name, sf: false, key: None, bs: false, req: false, tr: false, query_param_name: None, raw_params: None, orig_hash: 0, raw_dirty: false }
     }
-
     /// Creates a derived [`ComponentId`] from a [`DerivedComponent`].
     #[inline(always)]
     pub const fn derived(kind: DerivedComponent) -> Self {
         Self::field(kind.as_bytes())
     }
-
     /// Creates a `@query-param;name="..."` [`ComponentId`].
     #[inline(always)]
     pub const fn query_param(param_name: &'a [u8]) -> Self {
         Self { name: b"@query-param", sf: false, key: None, bs: false, req: false, tr: false, query_param_name: Some(param_name), raw_params: None, orig_hash: 0, raw_dirty: false }
     }
-
     dirty_setters! {
         /// Sets `;sf`.
         with_sf(sf: bool) => sf = sf;
@@ -409,19 +373,16 @@ impl<'a> ComponentId<'a> {
         /// Sets `;tr`.
         with_tr(tr: bool) => tr = tr;
     }
-
     /// Returns `true` if this component is an `@`-prefixed derived component.
     #[inline(always)]
     pub const fn is_derived(&self) -> bool {
         !self.name.is_empty() && self.name[0] == b'@'
     }
-
     /// Classifies this component as a standard [`DerivedComponent`], if applicable.
     #[inline]
     pub fn derived_kind(&self) -> Option<DerivedComponent> {
         DerivedComponent::from_bytes(self.name)
     }
-
     /// Validates invariants of this [`ComponentId`] per RFC 9421 §2.
     pub fn validate(&self) -> Result<(), HttpSigError> {
         ensure!(is_valid_component_name(self.name), HttpSigError::InvalidComponent);
@@ -438,7 +399,6 @@ impl<'a> ComponentId<'a> {
         }
         Ok(())
     }
-
     #[inline]
     fn from_sfv_item_inner<const VALIDATE: bool, const COMPUTE_HASH: bool>(item: sfv::Item<'a>) -> Result<Self, HttpSigError> {
         let BareItem::String(name) = item.bare else {
@@ -467,22 +427,18 @@ impl<'a> ComponentId<'a> {
         }
         Ok(comp)
     }
-
     #[inline]
     fn from_sfv_item(item: sfv::Item<'a>) -> Result<Self, HttpSigError> {
         Self::from_sfv_item_inner::<true, true>(item)
     }
-
     #[inline]
     fn from_sfv_item_validate(item: sfv::Item<'a>) -> Result<Self, HttpSigError> {
         Self::from_sfv_item_inner::<true, false>(item)
     }
-
     #[inline]
     fn from_sfv_item_trusted(item: sfv::Item<'a>) -> Result<Self, HttpSigError> {
         Self::from_sfv_item_inner::<false, false>(item)
     }
-
     fn encode_into_validated(&self, s: &mut dyn ByteSink) -> Result<(), HttpSigError> {
         s.try_push(b'"')?;
         s.try_extend_from_slice(self.name)?;
@@ -503,14 +459,10 @@ impl<'a> ComponentId<'a> {
             s.try_extend_from_slice(b";key=")?;
             encode_sfv_str(k, self.raw_params, s)?;
         }
-        if self.bs {
-            s.try_extend_from_slice(b";bs")?;
-        }
-        if self.req {
-            s.try_extend_from_slice(b";req")?;
-        }
-        if self.tr {
-            s.try_extend_from_slice(b";tr")?;
+        for (flag, tag) in [(self.bs, b";bs".as_slice()), (self.req, b";req"), (self.tr, b";tr")] {
+            if flag {
+                s.try_extend_from_slice(tag)?;
+            }
         }
         if let Some(n) = self.query_param_name {
             s.try_extend_from_slice(b";name=")?;
@@ -518,20 +470,17 @@ impl<'a> ComponentId<'a> {
         }
         Ok(())
     }
-
     #[inline(never)]
     fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, HttpSigError> {
         self.validate()?;
         stage_atomic::<256, _>(out, 0, |st| self.encode_into_validated(st))
     }
-
     /// Transactionally validates and serializes this [`ComponentId`] into `out`.
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, HttpSigError> {
         self.encode_dyn(&mut crate::sink::DynSinkRef(out))
     }
 }
-
 /// Zero-copy RFC 9421 §2.3 signature metadata parameters.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SignatureParams<'a> {
@@ -551,16 +500,13 @@ pub struct SignatureParams<'a> {
     orig_hash: u64,
     raw_dirty: bool,
 }
-
 impl PartialEq for SignatureParams<'_> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
         self.created == other.created && self.expires == other.expires && self.nonce == other.nonce && self.alg == other.alg && self.keyid == other.keyid && self.tag == other.tag
     }
 }
-
 impl Eq for SignatureParams<'_> {}
-
 impl core::hash::Hash for SignatureParams<'_> {
     #[inline]
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
@@ -572,14 +518,12 @@ impl core::hash::Hash for SignatureParams<'_> {
         self.tag.hash(state);
     }
 }
-
 impl<'a> SignatureParams<'a> {
     /// Creates an empty [`SignatureParams`].
     #[inline(always)]
     pub const fn new() -> Self {
         Self { created: None, expires: None, nonce: None, alg: None, keyid: None, tag: None, raw_params: None, orig_hash: 0, raw_dirty: false }
     }
-
     /// Returns the original parsed RFC 9651 [`sfv::Params`] (preserving parameter order and any extension parameters),
     /// if parsed from wire bytes and not subsequently mutated.
     #[inline]
@@ -590,7 +534,6 @@ impl<'a> SignatureParams<'a> {
         let raw = self.raw_params?;
         (hash_sig_params(self) == self.orig_hash).then_some(raw)
     }
-
     dirty_setters! {
         /// Sets `;created=<unix-timestamp>`.
         with_created(created: i64) => created = Some(created);
@@ -605,7 +548,6 @@ impl<'a> SignatureParams<'a> {
         /// Sets `;tag="..."`.
         with_tag(tag: &'a [u8]) => tag = Some(tag);
     }
-
     /// Validates `;alg="..."` (if present) against the RFC 9421 §6.2 HTTP Signature Algorithms registry.
     #[inline]
     pub fn validate_alg(&self) -> Result<Option<SignatureAlgorithm>, HttpSigError> {
@@ -614,7 +556,6 @@ impl<'a> SignatureParams<'a> {
             Some(alg) => SignatureAlgorithm::from_bytes(alg).map(Some).ok_or(HttpSigError::InvalidParam),
         }
     }
-
     fn from_sfv_params_inner<const COMPUTE_HASH: bool>(params: sfv::Params<'a>) -> Result<Self, HttpSigError> {
         let mut out = Self::new();
         let bad = HttpSigError::InvalidParam;
@@ -638,12 +579,10 @@ impl<'a> SignatureParams<'a> {
         }
         Ok(out)
     }
-
     #[inline]
     fn from_sfv_params(params: sfv::Params<'a>) -> Result<Self, HttpSigError> {
         Self::from_sfv_params_inner::<true>(params)
     }
-
     fn encode_into(&self, s: &mut dyn ByteSink) -> Result<(), HttpSigError> {
         if let Some(raw) = self.raw_params() {
             let _ = raw.encode(s)?;
@@ -665,24 +604,19 @@ impl<'a> SignatureParams<'a> {
         Ok(())
     }
 }
-
 /// Zero-copy iterator over covered [`ComponentId`] entries of a [`SignatureInputEntry`].
 #[derive(Clone, Debug)]
 pub struct ComponentIter<'a> {
     inner: sfv::InnerListIter<'a>,
 }
-
 impl<'a> Iterator for ComponentIter<'a> {
     type Item = Result<ComponentId<'a>, HttpSigError>;
-
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         self.inner.next().map(ComponentId::from_sfv_item)
     }
 }
-
 impl core::iter::FusedIterator for ComponentIter<'_> {}
-
 /// Zero-copy parsed RFC 9421 §4.1 `Signature-Input` dictionary entry (`label=(components);params`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SignatureInputEntry<'a> {
@@ -692,7 +626,6 @@ pub struct SignatureInputEntry<'a> {
     /// Parsed RFC 9421 §2.3 signature metadata parameters.
     pub params: SignatureParams<'a>,
 }
-
 #[inline(always)]
 fn write_parsed_comp_id(item: sfv::Item<'_>, s: &mut dyn ByteSink) -> Result<(), HttpSigError> {
     if item.params.is_empty()
@@ -706,7 +639,6 @@ fn write_parsed_comp_id(item: sfv::Item<'_>, s: &mut dyn ByteSink) -> Result<(),
     let _ = item.encode_parsed(s)?;
     Ok(())
 }
-
 #[cold]
 #[inline(never)]
 fn verify_dup_in_prefix<'a>(list: InnerList<'a>, count: usize, comp: &ComponentId<'a>) -> Result<(), HttpSigError> {
@@ -716,26 +648,22 @@ fn verify_dup_in_prefix<'a>(list: InnerList<'a>, count: usize, comp: &ComponentI
     }
     Ok(())
 }
-
 impl<'a> SignatureInputEntry<'a> {
     /// Returns a zero-copy iterator over all covered [`ComponentId`] entries.
     #[inline(always)]
     pub const fn components(&self) -> ComponentIter<'a> {
         ComponentIter { inner: self.list.iter() }
     }
-
     /// Validates this entry's `;alg` parameter (if present) against RFC 9421 §6.2 registered algorithms.
     #[inline]
     pub fn validate_alg(&self) -> Result<Option<SignatureAlgorithm>, HttpSigError> {
         self.params.validate_alg()
     }
-
     /// Returns the parsed RFC 9651 [`InnerList`] backing this signature input entry (preserving parameter order and extension parameters).
     #[inline(always)]
     pub const fn inner_list(&self) -> InnerList<'a> {
         self.list
     }
-
     fn encode_signature_params_into(&self, s: &mut dyn ByteSink) -> Result<(), HttpSigError> {
         s.try_push(b'(')?;
         write_separated(s, self.list.iter(), b" ", write_parsed_comp_id)?;
@@ -748,12 +676,10 @@ impl<'a> SignatureInputEntry<'a> {
         }
         self.params.encode_into(s)
     }
-
     #[inline(never)]
     fn encode_signature_params_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, HttpSigError> {
         stage_atomic::<256, _>(out, self.list.params.as_bytes().len().saturating_add(64), |st| self.encode_signature_params_into(st))
     }
-
     /// Transactionally serializes the canonical `@signature-params` value for this entry into `out`,
     /// preserving original parameter order, unknown extension parameters, and wire-escaped strings without double-escaping
     /// when `self.params` is unmodified, or serializing the updated canonical parameters after mutation.
@@ -761,7 +687,6 @@ impl<'a> SignatureInputEntry<'a> {
     pub fn encode_signature_params<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, HttpSigError> {
         self.encode_signature_params_dyn(&mut crate::sink::DynSinkRef(out))
     }
-
     #[inline(never)]
     fn encode_signature_base_with_dyn(&self, resolve_into: &mut dyn FnMut(&ComponentId<'_>, &mut dyn ByteSink) -> Result<(), HttpSigError>, out: &mut dyn ByteSink) -> Result<usize, HttpSigError> {
         stage_atomic::<512, _>(out, self.list.params.as_bytes().len().saturating_add(128), |st| {
@@ -773,7 +698,6 @@ impl<'a> SignatureInputEntry<'a> {
             self.encode_signature_params_into(st)
         })
     }
-
     /// Canonicalizes and transactionally writes an RFC 9421 §2.5 signature base for this parsed entry into `out`,
     /// invoking `resolve_into` to stream each covered component's value.
     ///
@@ -786,46 +710,36 @@ impl<'a> SignatureInputEntry<'a> {
     {
         self.encode_signature_base_with_dyn(&mut resolve_into, &mut crate::sink::DynSinkRef(out))
     }
-
     /// Canonicalizes and transactionally writes an RFC 9421 §2.5 signature base for this parsed entry into `out`,
     /// resolving each covered component's value via `resolve`.
     #[inline]
     pub fn encode_signature_base<'v, S: ByteSink + ?Sized>(&self, mut resolve: impl FnMut(&ComponentId<'_>) -> Option<&'v [u8]>, out: &mut S) -> Result<usize, HttpSigError> {
         self.encode_signature_base_with(|c, s| write_resolved_slice(resolve(c), s), out)
     }
-
     fn from_validated_dict_entry(label: &'a [u8], member: ListMember<'a>) -> Result<Self, HttpSigError> {
         let list = member.as_inner_list().ok_or(HttpSigError::InvalidSyntax)?;
         let params = SignatureParams::from_sfv_params(list.params)?;
         Ok(Self { label, list, params })
     }
-
     fn validate_components_list(list: InnerList<'a>) -> Result<(), HttpSigError> {
         const FAST_SEED: u64 = 0xa076_1d64_78bd_642f;
         let mut hashes8 = [0u64; 8];
         let mut count = 0usize;
         let mut it = list.iter();
         while let Some(item) = it.next() {
-            if count == 8 {
-                let comp8 = ComponentId::from_sfv_item_validate(item)?;
-                let h8 = hash_component_id(&comp8, FAST_SEED);
-                if hashes8.contains(&h8) {
-                    verify_dup_in_prefix(list, 8, &comp8)?;
-                }
-                check_dups_large_from_9(list, &comp8, it)?;
-                break;
-            }
             let comp = ComponentId::from_sfv_item_validate(item)?;
             let h = hash_component_id(&comp, FAST_SEED);
             if hashes8[..count].contains(&h) {
                 verify_dup_in_prefix(list, count, &comp)?;
+            }
+            if count == 8 {
+                return check_dups_large_from_9(list, &comp, it);
             }
             hashes8[count] = h;
             count += 1;
         }
         Ok(())
     }
-
     fn from_dict_entry(label: &'a [u8], member: ListMember<'a>) -> Result<Self, HttpSigError> {
         let list = member.as_inner_list().ok_or(HttpSigError::InvalidSyntax)?;
         Self::validate_components_list(list)?;
@@ -833,19 +747,16 @@ impl<'a> SignatureInputEntry<'a> {
         Ok(Self { label, list, params })
     }
 }
-
 struct LargeDupTable {
     seed: u64,
     tab: [u8; 128],
     hashes: [u64; MAX_COVERED_COMPONENTS],
 }
-
 impl LargeDupTable {
     #[inline]
     fn new() -> Self {
         Self { seed: crate::_swar::next_intmap_seed(), tab: [0xFF; 128], hashes: [0; MAX_COVERED_COMPONENTS] }
     }
-
     #[inline]
     fn insert_unchecked(&mut self, idx: usize, comp: &ComponentId<'_>) {
         let h = hash_component_id(comp, self.seed);
@@ -855,7 +766,6 @@ impl LargeDupTable {
         }
         (self.hashes[idx], self.tab[slot]) = (h, idx as u8);
     }
-
     #[inline]
     fn check_and_insert(&mut self, idx: usize, comp: &ComponentId<'_>, mut eq_at: impl FnMut(usize) -> Result<bool, HttpSigError>) -> Result<(), HttpSigError> {
         let h = hash_component_id(comp, self.seed);
@@ -871,7 +781,6 @@ impl LargeDupTable {
         Ok(())
     }
 }
-
 #[cold]
 #[inline(never)]
 fn check_dups_large_from_9<'a>(list: InnerList<'a>, comp8: &ComponentId<'a>, mut it: sfv::InnerListIter<'a>) -> Result<(), HttpSigError> {
@@ -890,17 +799,14 @@ fn check_dups_large_from_9<'a>(list: InnerList<'a>, comp8: &ComponentId<'a>, mut
     }
     Ok(())
 }
-
 /// Zero-copy streaming iterator over RFC 9421 §4.1 `Signature-Input` entries.
 #[derive(Clone, Debug)]
 pub struct SignatureInputIter<'a> {
     inner: sfv::DictIter<'a>,
     validated: bool,
 }
-
 impl<'a> Iterator for SignatureInputIter<'a> {
     type Item = Result<SignatureInputEntry<'a>, HttpSigError>;
-
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         let res = self.inner.next()?;
@@ -908,20 +814,16 @@ impl<'a> Iterator for SignatureInputIter<'a> {
         Some(res.map_err(HttpSigError::from).and_then(|(k, m)| if validated { SignatureInputEntry::from_validated_dict_entry(k, m) } else { SignatureInputEntry::from_dict_entry(k, m) }))
     }
 }
-
 impl core::iter::FusedIterator for SignatureInputIter<'_> {}
-
 /// Parses an RFC 9421 §4.1 `Signature-Input` Structured Field Dictionary into a zero-copy [`SignatureInputIter`].
 #[inline(always)]
 pub const fn parse_signature_input(input: &[u8]) -> SignatureInputIter<'_> {
     SignatureInputIter { inner: sfv::parse_dict(input), validated: false }
 }
-
 #[inline(always)]
 const fn parse_signature_input_validated(input: &[u8]) -> SignatureInputIter<'_> {
     SignatureInputIter { inner: sfv::parse_dict(input), validated: true }
 }
-
 macro_rules! define_sig_dict_header {
     (
         $(#[$meta:meta])*
@@ -941,32 +843,27 @@ macro_rules! define_sig_dict_header {
             raw: &'a [u8],
             count: usize,
         }
-
         impl<'a> $name<'a> {
             #[doc = $len_doc]
             #[inline(always)]
             pub const fn len(&self) -> usize {
                 self.count
             }
-
             /// Returns `true` if this header contains zero entries.
             #[inline(always)]
             pub const fn is_empty(&self) -> bool {
                 self.count == 0
             }
-
             /// Returns the validated raw header bytes.
             #[inline(always)]
             pub const fn as_bytes(&self) -> &'a [u8] {
                 self.raw
             }
-
             #[doc = concat!("Returns a zero-copy iterator over all validated [`", $entry_doc, "`] items.")]
             #[inline(always)]
             pub const fn iter(&self) -> $iter<'a> {
                 $iter_fn(self.raw)
             }
-
             #[doc = concat!("Looks up the last [`", $entry_doc, "`] matching `label` (RFC 9651 §4.2.2 last-wins semantics).")]
             #[inline]
             pub fn get(&self, label: &[u8]) -> Option<$entry<'a>> {
@@ -979,24 +876,20 @@ macro_rules! define_sig_dict_header {
                 let (k, m) = last?;
                 $from_member(k, m).ok()
             }
-
             #[doc = concat!("Transactionally encodes this validated `", $header_doc, "` header into `out`.")]
             #[inline]
             pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, HttpSigError> {
                 write_atomic_slice(out, self.raw)
             }
         }
-
         impl<'a> TypedHeader<'a> for $name<'a> {
             type DecodeError = HttpSigError;
             type EncodeError = HttpSigError;
             const NAME: TypedHeaderName = TypedHeaderName::Custom($header_name);
-
             #[inline]
             fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> {
                 Self::parse(value)
             }
-
             #[inline]
             fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> {
                 Self::encode(self, out)
@@ -1004,7 +897,6 @@ macro_rules! define_sig_dict_header {
         }
     };
 }
-
 define_sig_dict_header! {
     /// Zero-copy validated RFC 9421 §4.1 `Signature-Input` header wrapper implementing [`TypedHeader`].
     SignatureInput,
@@ -1017,13 +909,11 @@ define_sig_dict_header! {
     iter_fn: parse_signature_input_validated,
     from_member: SignatureInputEntry::from_validated_dict_entry,
 }
-
 impl<'a> SignatureInput<'a> {
     /// Validates a complete `Signature-Input` header value in a single zero-allocation pass.
     pub fn parse(input: &'a [u8]) -> Result<Self, HttpSigError> {
         Self::parse_inner::<false>(input)
     }
-
     #[inline]
     fn parse_inner<const STRICT: bool>(input: &'a [u8]) -> Result<Self, HttpSigError> {
         let s = trim_ows(input);
@@ -1050,14 +940,12 @@ impl<'a> SignatureInput<'a> {
         }
         Ok(Self { raw: s, count })
     }
-
     /// Validates a complete `Signature-Input` header in a single pass and additionally verifies that
     /// every entry's `;alg` parameter (if present) is an RFC 9421 §6.2 registered algorithm identifier.
     pub fn parse_strict(input: &'a [u8]) -> Result<Self, HttpSigError> {
         Self::parse_inner::<true>(input)
     }
 }
-
 fn validate_components(components: &[ComponentId<'_>]) -> Result<(), HttpSigError> {
     ensure!(components.len() <= MAX_COVERED_COMPONENTS, HttpSigError::InvalidComponent);
     if components.len() <= 8 {
@@ -1076,7 +964,6 @@ fn validate_components(components: &[ComponentId<'_>]) -> Result<(), HttpSigErro
     }
     Ok(())
 }
-
 fn write_component_line(
     comp: &ComponentId<'_>, write_id: impl FnOnce(&mut dyn ByteSink) -> Result<(), HttpSigError>, resolve_into: &mut dyn FnMut(&ComponentId<'_>, &mut dyn ByteSink) -> Result<(), HttpSigError>, s: &mut dyn ByteSink,
 ) -> Result<(), HttpSigError> {
@@ -1091,21 +978,18 @@ fn write_component_line(
     s.try_push(b'\n')?;
     Ok(())
 }
-
 #[inline]
 fn write_resolved_slice(val: Option<&[u8]>, s: &mut dyn ByteSink) -> Result<(), HttpSigError> {
     let val = val.ok_or(HttpSigError::MissingComponent)?;
     s.try_extend_from_slice(val)?;
     Ok(())
 }
-
 fn write_sig_params_value(components: &[ComponentId<'_>], params: &SignatureParams<'_>, s: &mut dyn ByteSink) -> Result<(), HttpSigError> {
     s.try_push(b'(')?;
     write_separated(s, components, b" ", |c, dst| c.encode_into_validated(dst))?;
     s.try_push(b')')?;
     params.encode_into(s)
 }
-
 #[inline(never)]
 fn encode_signature_input_dyn(label: &[u8], components: &[ComponentId<'_>], params: &SignatureParams<'_>, out: &mut dyn ByteSink) -> Result<usize, HttpSigError> {
     ensure!(crate::sfv::is_valid_key(label), HttpSigError::InvalidLabel);
@@ -1116,13 +1000,11 @@ fn encode_signature_input_dyn(label: &[u8], components: &[ComponentId<'_>], para
         write_sig_params_value(components, params, st)
     })
 }
-
 /// Validates and transactionally encodes a single `Signature-Input` dictionary member (`label=(components);params`) into `out`.
 #[inline]
 pub fn encode_signature_input<S: ByteSink + ?Sized>(label: &[u8], components: &[ComponentId<'_>], params: &SignatureParams<'_>, out: &mut S) -> Result<usize, HttpSigError> {
     encode_signature_input_dyn(label, components, params, &mut crate::sink::DynSinkRef(out))
 }
-
 /// Zero-copy parsed RFC 9421 §4.2 `Signature` dictionary entry (`label=:base64:`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SignatureEntry<'a> {
@@ -1131,7 +1013,6 @@ pub struct SignatureEntry<'a> {
     /// Validated standard Base64 bytes inside `:...:`.
     pub value_b64: &'a [u8],
 }
-
 impl<'a> SignatureEntry<'a> {
     /// Constant-time decodes the signature byte sequence into `dst`, returning bytes written.
     #[inline]
@@ -1151,31 +1032,25 @@ impl<'a> SignatureEntry<'a> {
         Ok(SignatureEntry { label, value_b64 })
     }
 }
-
 /// Zero-copy streaming iterator over RFC 9421 §4.2 `Signature` entries.
 #[derive(Clone, Debug)]
 pub struct SignatureIter<'a> {
     inner: sfv::DictIter<'a>,
 }
-
 impl<'a> Iterator for SignatureIter<'a> {
     type Item = Result<SignatureEntry<'a>, HttpSigError>;
-
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         let res = self.inner.next()?;
         Some(res.map_err(HttpSigError::from).and_then(|(label, member)| SignatureEntry::from_dict_entry(label, member)))
     }
 }
-
 impl core::iter::FusedIterator for SignatureIter<'_> {}
-
 /// Parses an RFC 9421 §4.2 `Signature` Structured Field Dictionary into a zero-copy [`SignatureIter`].
 #[inline(always)]
 pub const fn parse_signature(input: &[u8]) -> SignatureIter<'_> {
     SignatureIter { inner: sfv::parse_dict(input) }
 }
-
 define_sig_dict_header! {
     /// Zero-copy validated RFC 9421 §4.2 `Signature` header wrapper implementing [`TypedHeader`].
     Signature,
@@ -1188,7 +1063,6 @@ define_sig_dict_header! {
     iter_fn: parse_signature,
     from_member: SignatureEntry::from_dict_entry,
 }
-
 impl<'a> Signature<'a> {
     /// Validates a complete `Signature` header value in a single zero-allocation pass.
     pub fn parse(input: &'a [u8]) -> Result<Self, HttpSigError> {
@@ -1203,20 +1077,17 @@ impl<'a> Signature<'a> {
         Ok(Self { raw: s, count })
     }
 }
-
 #[inline(never)]
 fn encode_signature_b64_dyn(label: &[u8], b64: &[u8], out: &mut dyn ByteSink) -> Result<usize, HttpSigError> {
     ensure!(crate::sfv::is_valid_key(label), HttpSigError::InvalidLabel);
     ensure!(base64::is_valid_standard(b64, true), HttpSigError::InvalidSignature);
     write_atomic(out, |s| Ok(crate::sink::write_slices::<256>(s, &[label, b"=:", b64, b":"])?))
 }
-
 /// Validates and transactionally encodes a `Signature` dictionary member (`label=:b64:`) from pre-encoded standard Base64 bytes.
 #[inline]
 pub fn encode_signature_b64<S: ByteSink + ?Sized>(label: &[u8], b64: &[u8], out: &mut S) -> Result<usize, HttpSigError> {
     encode_signature_b64_dyn(label, b64, &mut crate::sink::DynSinkRef(out))
 }
-
 #[inline(never)]
 fn encode_signature_dyn(label: &[u8], raw_sig: &[u8], out: &mut dyn ByteSink) -> Result<usize, HttpSigError> {
     ensure!(crate::sfv::is_valid_key(label), HttpSigError::InvalidLabel);
@@ -1252,13 +1123,11 @@ fn encode_signature_dyn(label: &[u8], raw_sig: &[u8], out: &mut dyn ByteSink) ->
         Ok(st.try_push(b':')?)
     })
 }
-
 /// Validates and transactionally encodes raw signature bytes as a `Signature` dictionary member (`label=:base64:`) in constant time.
 #[inline]
 pub fn encode_signature<S: ByteSink + ?Sized>(label: &[u8], raw_sig: &[u8], out: &mut S) -> Result<usize, HttpSigError> {
     encode_signature_dyn(label, raw_sig, &mut crate::sink::DynSinkRef(out))
 }
-
 #[inline(never)]
 fn encode_signature_base_with_dyn(
     components: &[ComponentId<'_>], params: &SignatureParams<'_>, resolve_into: &mut dyn FnMut(&ComponentId<'_>, &mut dyn ByteSink) -> Result<(), HttpSigError>, out: &mut dyn ByteSink,
@@ -1272,7 +1141,6 @@ fn encode_signature_base_with_dyn(
         write_sig_params_value(components, params, st)
     })
 }
-
 /// Canonicalizes and transactionally writes an RFC 9421 §2.5 signature base into `out`,
 /// invoking `resolve_into` to stream each covered component's canonical value directly into the sink.
 ///
@@ -1284,7 +1152,6 @@ where
 {
     encode_signature_base_with_dyn(components, params, &mut resolve_into, &mut crate::sink::DynSinkRef(out))
 }
-
 /// Canonicalizes and transactionally writes an RFC 9421 §2.5 signature base into `out`,
 /// resolving each covered component's canonical value via `resolve`.
 ///

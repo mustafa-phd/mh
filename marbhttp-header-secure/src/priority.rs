@@ -887,24 +887,7 @@ pub mod sfv {
                         found_val_pos = Some(Some(pos));
                     }
                     pos = match s.get(pos).copied() {
-                        Some(b'"') => {
-                            let mut p = pos + 1;
-                            while p < s.len() {
-                                p = crate::scan_clean_quoted(s, p);
-                                if p >= s.len() {
-                                    break;
-                                }
-                                if s[p] == b'\\' {
-                                    p = (p + 2).min(s.len());
-                                } else if s[p] == b'"' {
-                                    p += 1;
-                                    break;
-                                } else {
-                                    p += 1;
-                                }
-                            }
-                            p
-                        }
+                        Some(b'"') => crate::_swar::scan_quoted_end(s, pos + 1).map_or(s.len(), |e| e + 1),
                         Some(b'%') if s.get(pos + 1) == Some(&b'"') => (crate::find_byte_from(s, pos + 2, b'"') + 1).min(s.len()),
                         _ => crate::find_byte_from(s, pos, b';'),
                     };
