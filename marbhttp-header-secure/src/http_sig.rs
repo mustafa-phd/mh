@@ -546,11 +546,21 @@ impl<'a> ComponentId<'a> {
         Ok(())
     }
 
+    #[inline(never)]
+    fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, HttpSigError> {
+        self.validate()?;
+        write_atomic(out, |s| {
+            let mut st = crate::sink::StageSink::<256>::new(s);
+            self.encode_into_validated(&mut st)?;
+            st.finish()?;
+            Ok(())
+        })
+    }
+
     /// Transactionally validates and serializes this [`ComponentId`] into `out`.
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, HttpSigError> {
-        self.validate()?;
-        write_atomic(&mut crate::sink::DynSinkRef(out), |s| self.encode_into_validated(s))
+        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
     }
 }
 
@@ -834,7 +844,15 @@ impl<'a> SignatureInputEntry<'a> {
 
     #[inline(never)]
     fn encode_signature_params_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, HttpSigError> {
-        write_atomic(out, |s| self.encode_signature_params_into(s))
+        if out.is_unbounded() {
+            out.reserve(self.list.params.as_bytes().len().saturating_add(64));
+        }
+        write_atomic(out, |s| {
+            let mut st = crate::sink::StageSink::<256>::new(s);
+            self.encode_signature_params_into(&mut st)?;
+            st.finish()?;
+            Ok(())
+        })
     }
 
     /// Transactionally serializes the canonical `@signature-params` value for this entry into `out`,
@@ -851,12 +869,15 @@ impl<'a> SignatureInputEntry<'a> {
             out.reserve(self.list.params.as_bytes().len().saturating_add(128));
         }
         write_atomic(out, |s| {
+            let mut st = crate::sink::StageSink::<512>::new(s);
             for item in self.list.iter() {
                 let comp = ComponentId::from_sfv_item_trusted(item)?;
-                write_component_line(&comp, |dst| write_parsed_comp_id(item, dst), resolve_into, s)?;
+                write_component_line(&comp, |dst| write_parsed_comp_id(item, dst), resolve_into, &mut st)?;
             }
-            s.try_extend_from_slice(b"\"@signature-params\": ")?;
-            self.encode_signature_params_into(s)
+            st.try_extend_from_slice(b"\"@signature-params\": ")?;
+            self.encode_signature_params_into(&mut st)?;
+            st.finish()?;
+            Ok(())
         })
     }
 
@@ -1193,9 +1214,12 @@ fn encode_signature_input_dyn(label: &[u8], components: &[ComponentId<'_>], para
         out.reserve(label.len().saturating_add(components.len() * 16).saturating_add(64));
     }
     write_atomic(out, |s| {
-        s.try_extend_from_slice(label)?;
-        s.try_push(b'=')?;
-        write_sig_params_value(components, params, s)
+        let mut st = crate::sink::StageSink::<256>::new(s);
+        st.try_extend_from_slice(label)?;
+        st.try_push(b'=')?;
+        write_sig_params_value(components, params, &mut st)?;
+        st.finish()?;
+        Ok(())
     })
 }
 
@@ -1285,10 +1309,12 @@ fn encode_signature_b64_dyn(label: &[u8], b64: &[u8], out: &mut dyn ByteSink) ->
         out.reserve(label.len().saturating_add(b64.len()).saturating_add(3));
     }
     write_atomic(out, |s| {
-        s.try_extend_from_slice(label)?;
-        s.try_extend_from_slice(b"=:")?;
-        s.try_extend_from_slice(b64)?;
-        s.try_push(b':')?;
+        let mut st = crate::sink::StageSink::<256>::new(s);
+        st.try_extend_from_slice(label)?;
+        st.try_extend_from_slice(b"=:")?;
+        st.try_extend_from_slice(b64)?;
+        st.try_push(b':')?;
+        st.finish()?;
         Ok(())
     })
 }
@@ -1317,21 +1343,26 @@ fn encode_signature_dyn(label: &[u8], raw_sig: &[u8], out: &mut dyn ByteSink) ->
         dst[kl + 2 + b64_len] = b':';
         return Ok(total);
     }
+    if out.is_unbounded() {
+        out.reserve(total);
+    }
     write_atomic(out, |s| {
-        s.try_extend_from_slice(label)?;
-        s.try_extend_from_slice(b"=:")?;
+        let mut st = crate::sink::StageSink::<256>::new(s);
+        st.try_extend_from_slice(label)?;
+        st.try_extend_from_slice(b"=:")?;
         let mut chunk = [0u8; 64];
         let mut rem = raw_sig;
         while rem.len() >= 48 {
             let _ = base64::encode_slice(&rem[..48], &mut chunk);
-            s.try_extend_from_slice(&chunk)?;
+            st.try_extend_from_slice(&chunk)?;
             rem = &rem[48..];
         }
         if !rem.is_empty() {
             let n = base64::encode_standard(rem, &mut chunk);
-            s.try_extend_from_slice(&chunk[..n])?;
+            st.try_extend_from_slice(&chunk[..n])?;
         }
-        s.try_push(b':')?;
+        st.try_push(b':')?;
+        st.finish()?;
         Ok(())
     })
 }
@@ -1351,11 +1382,14 @@ fn encode_signature_base_with_dyn(
         out.reserve(components.len().saturating_mul(48).saturating_add(96));
     }
     write_atomic(out, |s| {
+        let mut st = crate::sink::StageSink::<512>::new(s);
         for c in components {
-            write_component_line(c, |dst| c.encode_into_validated(dst), resolve_into, s)?;
+            write_component_line(c, |dst| c.encode_into_validated(dst), resolve_into, &mut st)?;
         }
-        s.try_extend_from_slice(b"\"@signature-params\": ")?;
-        write_sig_params_value(components, params, s)
+        st.try_extend_from_slice(b"\"@signature-params\": ")?;
+        write_sig_params_value(components, params, &mut st)?;
+        st.finish()?;
+        Ok(())
     })
 }
 

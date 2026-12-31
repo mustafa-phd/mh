@@ -21,6 +21,33 @@ doc_err_enum! { /// Error returned when parsing or encoding a browser security o
 crate::impl_from_sink_overflow!(BrowserSecError => Overflow);
 macro_rules! def_browser_sec_header {
         (@parse $s:ident, false, $($var:ident => $wire:literal),+) => { match $s { $($wire => Ok(Self::$var),)+ _ => Err(BrowserSecError::InvalidValue) } };
+        (@parse $s:ident, fetch_dest, $($var:ident => $wire:literal),+) => { def_browser_sec_header!(@parse_fetch_dest $s) };
+        (@parse_fetch_dest $s:ident) => {
+            match ($s.len(), $s[0]) {
+                (4, b'f') if $s == b"font" => Ok(Self::Font),
+                (4, b'x') if $s == b"xslt" => Ok(Self::Xslt),
+                (5, b'a') if $s == b"audio" => Ok(Self::Audio),
+                (5, b'e') if $s == b"embed" => Ok(Self::Embed),
+                (5, b'e') if $s == b"empty" => Ok(Self::Empty),
+                (5, b'f') if $s == b"frame" => Ok(Self::Frame),
+                (5, b'i') if $s == b"image" => Ok(Self::Image),
+                (5, b's') if $s == b"style" => Ok(Self::Style),
+                (5, b't') if $s == b"track" => Ok(Self::Track),
+                (5, b'v') if $s == b"video" => Ok(Self::Video),
+                (6, b'i') if $s == b"iframe" => Ok(Self::Iframe),
+                (6, b'o') if $s == b"object" => Ok(Self::Object),
+                (6, b'r') if $s == b"report" => Ok(Self::Report),
+                (6, b's') if $s == b"script" => Ok(Self::Script),
+                (6, b'w') if $s == b"worker" => Ok(Self::Worker),
+                (8, b'd') if $s == b"document" => Ok(Self::Document),
+                (8, b'm') if $s == b"manifest" => Ok(Self::Manifest),
+                (12, b'a') if $s == b"audioworklet" => Ok(Self::Audioworklet),
+                (12, b'p') if $s == b"paintworklet" => Ok(Self::Paintworklet),
+                (12, b's') if $s == b"sharedworker" => Ok(Self::Sharedworker),
+                (13, b's') if $s == b"serviceworker" => Ok(Self::Serviceworker),
+                _ => Err(BrowserSecError::InvalidValue),
+            }
+        };
         (@parse $s:ident, true, $($var:ident => $wire:literal),+) => {{ $(if $s.eq_ignore_ascii_case($wire) { return Ok(Self::$var); })+ Err(BrowserSecError::InvalidValue) }};
         (@parse $s:ident, referrer, $($var:ident => $wire:literal),+) => { def_browser_sec_header!(@parse_referrer $s) };
         (@parse_referrer $s:ident) => {{
@@ -83,7 +110,7 @@ pub enum SecFetchSite (b"sec-fetch-site", false) { CrossSite => (b"cross-site", 
 def_browser_sec_header! { /// W3C Fetch Metadata `Sec-Fetch-Mode` request header value.
 pub enum SecFetchMode (b"sec-fetch-mode", false) { Cors => (b"cors", "`cors`"), Navigate => (b"navigate", "`navigate`"), NoCors => (b"no-cors", "`no-cors`"), SameOrigin => (b"same-origin", "`same-origin`"), Websocket => (b"websocket", "`websocket`") } }
 def_browser_sec_header! { /// W3C Fetch Metadata `Sec-Fetch-Dest` request header value.
-pub enum SecFetchDest (b"sec-fetch-dest", false) {
+pub enum SecFetchDest (b"sec-fetch-dest", fetch_dest) {
     Audio => (b"audio", "`audio`"), Audioworklet => (b"audioworklet", "`audioworklet`"), Document => (b"document", "`document`"), Embed => (b"embed", "`embed`"), Empty => (b"empty", "`empty`"), Font => (b"font", "`font`"), Frame => (b"frame", "`frame`"),
     Iframe => (b"iframe", "`iframe`"), Image => (b"image", "`image`"), Manifest => (b"manifest", "`manifest`"), Object => (b"object", "`object`"), Paintworklet => (b"paintworklet", "`paintworklet`"), Report => (b"report", "`report`"), Script => (b"script", "`script`"),
     Serviceworker => (b"serviceworker", "`serviceworker`"), Sharedworker => (b"sharedworker", "`sharedworker`"), Style => (b"style", "`style`"), Track => (b"track", "`track`"), Video => (b"video", "`video`"), Worker => (b"worker", "`worker`"), Xslt => (b"xslt", "`xslt`"),

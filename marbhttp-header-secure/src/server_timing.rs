@@ -202,26 +202,44 @@ impl<'a> ServerTimingMetric<'a> {
             let est = self.name.len().saturating_add(self.dur.map_or(0, |d| d.len() + 5)).saturating_add(self.desc.map_or(0, |d| d.len() + 8));
             out.reserve(est);
         }
-        write_atomic(out, |s| self.write_validated(s))
+        write_atomic(out, |s| {
+            let mut st = crate::sink::StageSink::<256>::new(s);
+            self.write_validated(&mut st)?;
+            st.finish()?;
+            Ok(())
+        })
     }
 
     /// Validates and transactionally encodes this [`ServerTimingMetric`] into `out`.
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, ServerTimingError> {
         self.validate_head()?;
-        if self.desc.is_none() && !out.claim_is_zero_fill() {
+        if self.desc.is_none() {
             let dur_extra = match self.dur {
                 Some(d) => 5usize.checked_add(d.len()).ok_or(ServerTimingError::Overflow)?,
                 None => 0,
             };
             let total = self.name.len().checked_add(dur_extra).ok_or(ServerTimingError::Overflow)?;
-            if let Some(dst) = out.try_claim_slice(total) {
+            if !out.claim_is_zero_fill()
+                && let Some(dst) = out.try_claim_slice(total)
+            {
                 dst[..self.name.len()].copy_from_slice(self.name);
                 if let Some(d) = self.dur {
                     let off = self.name.len();
                     dst[off..off + 5].copy_from_slice(b";dur=");
                     dst[off + 5..].copy_from_slice(d);
                 }
+                return Ok(total);
+            }
+            if total <= 128 {
+                let mut stage = [0u8; 128];
+                stage[..self.name.len()].copy_from_slice(self.name);
+                if let Some(d) = self.dur {
+                    let off = self.name.len();
+                    stage[off..off + 5].copy_from_slice(b";dur=");
+                    stage[off + 5..total].copy_from_slice(d);
+                }
+                out.try_extend_from_slice(&stage[..total])?;
                 return Ok(total);
             }
         }
@@ -341,13 +359,15 @@ fn encode_server_timing_dyn(metrics: &[ServerTimingMetric<'_>], out: &mut dyn By
         out.reserve(est);
     }
     write_atomic(out, |s| {
+        let mut st = crate::sink::StageSink::<256>::new(s);
         for (idx, m) in metrics.iter().enumerate() {
             m.validate_head()?;
             if idx > 0 {
-                s.try_extend_from_slice(b", ")?;
+                st.try_extend_from_slice(b", ")?;
             }
-            m.write_validated(s)?;
+            m.write_validated(&mut st)?;
         }
+        st.finish()?;
         Ok(())
     })
 }
