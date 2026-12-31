@@ -1587,28 +1587,28 @@ fn fast_parse_content_length(pre_n: &[u8], init: &[Header], cli: usize, max_cl: 
     (cl <= max_cl).then_some(cl)
 }
 #[inline(always)]
-fn finish_secure_req_fast_meta(b: &[u8], pre: &[u8], pre_n: &[u8], init: &[Header], sec_mask: u64, (ver, strict_crlf): (u8, bool), g: &SecureConfig) -> Option<Result<SecureMetadata, SecureError>> {
+fn finish_secure_req_fast_meta(b: &[u8], pre: &[u8], pre_n: &[u8], init: &[Header], sec_mask: u64, (ver, strict_crlf, host0_valid): (u8, bool, bool), g: &SecureConfig) -> Option<Result<SecureMetadata, SecureError>> {
     if sec_mask != 0 {
         let (hi, ci) = split_two_sec_slots(sec_mask, init, 4);
         if let Some(h0) = init.get(hi)
-            && h0.name.len == 4
-            && (h0.name.off as usize) + 4 <= pre_n.len()
-            && marbhttp_header_secure::_swar::is_host_w4(crate::simd::read_le_u32(pre_n, h0.name.off as usize) | 0x2020_2020)
+            && ((host0_valid && hi == 0)
+                || (h0.name.len == 4 && (h0.name.off as usize) + 4 <= pre_n.len() && marbhttp_header_secure::_swar::is_host_w4(crate::simd::read_le_u32(pre_n, h0.name.off as usize) | 0x2020_2020)))
         {
+            let h_ok = |v| (host0_valid && hi == 0) || crate::simd::host_valid_fast(pre, v);
             if let Some(conn) = fast_connection_signal(pre_n, init, ci) {
-                if !crate::simd::host_valid_fast(pre, h0.value) {
+                if !h_ok(h0.value) {
                     return Some(Err(SecureError::MalformedHost));
                 }
                 return Some(Ok(SecureMetadata::_new(None, false, Some(h0.value), None, false, conn)));
             }
             if let Some(cl) = fast_parse_content_length(pre_n, init, ci, g.max_content_length) {
-                if !crate::simd::host_valid_fast(pre, h0.value) {
+                if !h_ok(h0.value) {
                     return Some(Err(SecureError::MalformedHost));
                 }
                 return Some(Ok(SecureMetadata::_new(Some(cl), false, Some(h0.value), None, false, ConnectionSignals::default())));
             }
             if fast_parse_transfer_encoding_chunked(pre_n, init, ci, ver) {
-                if !crate::simd::host_valid_fast(pre, h0.value) {
+                if !h_ok(h0.value) {
                     return Some(Err(SecureError::MalformedHost));
                 }
                 return Some(Ok(SecureMetadata::_new(None, true, Some(h0.value), None, false, ConnectionSignals::default())));
@@ -1708,7 +1708,7 @@ fn finish_secure_req(b: &[u8], pre: &[u8], h: &RequestHead, init: &[Header], (pa
         && init.len() <= 64
         && (path_ok || origin_target_fast_fallback(pre, h.path.off as usize, h.path.len as usize))
         && let Some(pre_n) = pre.get(..n)
-        && let Some(res) = finish_secure_req_fast_meta(b, pre, pre_n, init, sec_mask, (h.version, meta.strict_crlf), g)
+        && let Some(res) = finish_secure_req_fast_meta(b, pre, pre_n, init, sec_mask, (h.version, meta.strict_crlf, false), g)
     {
         return res.map(|m| SecureStatus::Complete(SecureOutcome::_from_meta(n, h.method, h.path, h.version, h.count, m)));
     }
@@ -1749,10 +1749,27 @@ fn try_secure_req_native<const N: usize>(b: &[u8], o: &mut RequestN<N>, g: &Secu
         return None;
     }
     let (end, cnt, mlen, pe, ver) = ((packed & 0x1_ffff) as usize, ((packed >> 17) & 0xff) as usize, ((packed >> 25) & 7) as usize, ((packed >> 28) & 0xffff) as usize, ((packed >> 44) & 1) as u8);
+    let host0_valid = (packed & crate::simd::SEC_NATIVE_HOST0_VALID_BIT) != 0;
     let (ps, plen) = (mlen + 1, pe - (mlen + 1));
     if end <= mh && end <= g.max_value && g.max_name >= 63 && cnt <= g.max_headers && plen <= g.max_target {
+        if host0_valid {
+            let rest = sec_mask & !1;
+            let conn = if rest == 0 {
+                Some(ConnectionSignals::default())
+            } else if rest.is_power_of_two() {
+                fast_connection_signal(&pre[..end], &o.headers[..cnt], rest.trailing_zeros() as usize)
+            } else {
+                None
+            };
+            if let Some(conn) = conn {
+                let (method, path, host) = (Span { off: 0, len: mlen as u32 }, Span { off: ps as u32, len: plen as u32 }, o.headers[0].value);
+                (o.method, o.path, o.version, o.count) = (method, path, ver, cnt);
+                clear_tail_if(&mut o.headers, cnt, prev);
+                return Some(Ok(SecureStatus::Complete(SecureOutcome::_from_meta(end, method, path, ver, cnt, SecureMetadata::_new(None, false, Some(host), None, false, conn)))));
+            }
+        }
         let pre_n = &pre[..end];
-        if let Some(res) = finish_secure_req_fast_meta(b, pre, pre_n, &o.headers[..cnt], sec_mask, (ver, true), g) {
+        if let Some(res) = finish_secure_req_fast_meta(b, pre, pre_n, &o.headers[..cnt], sec_mask, (ver, true, host0_valid), g) {
             return Some(match res {
                 Ok(m) => {
                     let (method, path) = (Span { off: 0, len: mlen as u32 }, Span { off: ps as u32, len: plen as u32 });

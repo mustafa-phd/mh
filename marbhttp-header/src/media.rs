@@ -927,10 +927,9 @@ fn match_params_noalloc_tail<'a>(first_entries: &[ParamPair<'a>], first_tab: &[u
         }
     }
 }
-#[cold]
-#[inline(never)]
-fn match_params_hash(ov: Overflow4<'_>, range_len: usize, cand_params: &[u8]) -> bool {
-    let seed = param_hash_seed(range_len, cand_params.len());
+#[inline]
+fn with_hashed_params(ov: Overflow4<'_>, range_len: usize, extra_mix: usize, run: impl FnOnce(&mut dyn FnMut(&[u8]) -> bool)) {
+    let seed = param_hash_seed(range_len, extra_mix);
     let mut entries = [(b"".as_slice(), b"".as_slice()); 64];
     let mut tab = [0u8; 128];
     entries[..4].copy_from_slice(&ov.init);
@@ -938,23 +937,25 @@ fn match_params_hash(ov: Overflow4<'_>, range_len: usize, cand_params: &[u8]) ->
     index_unique_entries(&entries[..5], &mut tab, seed);
     let mut iter = MediaParamsIter { rest: ov.rest };
     match fill_params_batch(&mut iter, &mut entries, 5, &mut tab, seed) {
-        Fill64::Conflict => false,
-        Fill64::Done(rn) => match_cand_u64(&entries[..rn], &tab, cand_params, seed),
+        Fill64::Conflict => {}
+        Fill64::Done(rn) => run(&mut |cp| match_cand_u64(&entries[..rn], &tab, cp, seed)),
         Fill64::Overflow { extra, rest } => {
             #[cfg(feature = "alloc")]
-            {
-                let Some(heap) = HeapParamTable::build(&entries, extra, rest, seed) else {
-                    return false;
-                };
+            if let Some(heap) = HeapParamTable::build(&entries, extra, rest, seed) {
                 let mut matched = alloc::vec![0u64; heap.entries.len().div_ceil(64)];
-                heap.matches(cand_params, &mut matched)
+                run(&mut |cp| heap.matches(cp, &mut matched));
             }
             #[cfg(not(feature = "alloc"))]
-            {
-                match_params_noalloc_tail(&entries, &tab, extra, rest, cand_params, seed)
-            }
+            run(&mut |cp| match_params_noalloc_tail(&entries, &tab, extra, rest, cp, seed));
         }
     }
+}
+#[cold]
+#[inline(never)]
+fn match_params_hash(ov: Overflow4<'_>, range_len: usize, cand_params: &[u8]) -> bool {
+    let mut matched = false;
+    with_hashed_params(ov, range_len, cand_params.len(), |f| matched = f(cand_params));
+    matched
 }
 #[inline(never)]
 fn match_params_slow(range_params: &[u8], cand_params: &[u8]) -> bool {
@@ -1010,10 +1011,10 @@ fn parse_chunk<'b, const CAP: usize, P: Copy>(chunk: &[&'b [u8]], parse: &mut im
     n
 }
 #[inline(always)]
-fn pick_best<'b>(chunk: &[&'b [u8]], orig: &[u8], scores: &[(u16, u16)], best: &mut Option<&'b [u8]>, bsc: &mut (u16, u16)) {
-    for (&idx, &(sp, q)) in orig.iter().zip(scores.iter()) {
+fn pick_best_from<'b>(scores: &[(u16, u16)], mut raw_at: impl FnMut(usize) -> &'b [u8], best: &mut Option<&'b [u8]>, bsc: &mut (u16, u16)) {
+    for (i, &(sp, q)) in scores.iter().enumerate() {
         if sp != 0 && q != 0 && q != u16::MAX && (q, sp) > *bsc {
-            (*bsc, *best) = ((q, sp), Some(chunk[idx as usize]));
+            (*bsc, *best) = ((q, sp), Some(raw_at(i)));
         }
     }
 }
@@ -1040,29 +1041,20 @@ impl CandBuckets {
         let mut b = Self { head: [0xFF; 32], next: [0xFF; 32], seed, indexed: true };
         for i in 0..len {
             let slot = hash(i, seed) & 31;
-            let prev = b.head[slot];
-            b.next[i] = prev;
+            b.next[i] = b.head[slot];
             b.head[slot] = i as u8;
         }
         b
-    }
-    #[inline(always)]
-    fn head_at(&self, slot: usize) -> u8 {
-        self.head[slot & 31]
-    }
-    #[inline(always)]
-    fn next_at(&self, i: usize) -> u8 {
-        self.next[i]
     }
 }
 impl BucketIndex for CandBuckets {
     #[inline(always)]
     fn for_each_cand(&self, hash: impl FnOnce(u64) -> usize, scores: &mut [(u16, u16)], mut f: impl FnMut(usize, &mut (u16, u16))) {
         if self.indexed {
-            let mut cur = self.head_at(hash(self.seed));
+            let mut cur = self.head[hash(self.seed) & 31];
             while cur != 0xFF {
                 let i = cur as usize;
-                cur = self.next_at(i);
+                cur = self.next[i];
                 f(i, &mut scores[i]);
             }
         } else {
@@ -1305,7 +1297,7 @@ fn negotiate_chunk_into<'b, 'r, const CAP: usize, O: NegotiateOps<'b, 'r>, I: It
     for item in ranges_iter {
         O::score_range(&item, ps, &idx, ss);
     }
-    pick_best(offered, os, ss, best, bsc);
+    pick_best_from(ss, |i| offered[os[i] as usize], best, bsc);
 }
 #[inline]
 fn negotiate_single_chunk<'b, 'r, const CAP: usize, O: NegotiateOps<'b, 'r>, I: Iterator<Item = O::Range>>(offered: &[&'b [u8]], ranges_iter: I) -> Option<&'b [u8]> {
@@ -1338,11 +1330,7 @@ fn negotiate_core_large<'b, 'r, O: NegotiateOps<'b, 'r>, I: Iterator<Item = O::R
             O::score_range(&item, &parsed, &idx, &mut scores);
         }
         let (mut best, mut bsc) = (None, (0u16, 0u16));
-        for (&oi, &(sp, q)) in orig.iter().zip(scores.iter()) {
-            if sp != 0 && q != 0 && q != u16::MAX && (q, sp) > bsc {
-                (bsc, best) = ((q, sp), Some(offered[oi]));
-            }
-        }
+        pick_best_from(&scores, |i| offered[orig[i]], &mut best, &mut bsc);
         best
     }
     #[cfg(not(feature = "alloc"))]
@@ -1411,34 +1399,9 @@ fn score_media_core<'a, B: BucketIndex>(mr: &MediaRange<'_>, buckets: &B, scores
 #[cold]
 #[inline(never)]
 fn score_media_many_params<'a, B: BucketIndex>(mr: &MediaRange<'_>, buckets: &B, scores: &mut [(u16, u16)], ms: MediaScore, get: impl Fn(usize) -> (&'a [u8], &'a [u8], &'a [u8]), ov: Overflow4<'_>) {
-    let seed = param_hash_seed(mr.params.len(), scores.len());
-    let mut entries = [(b"".as_slice(), b"".as_slice()); 64];
-    let mut tab = [0u8; 128];
-    entries[..4].copy_from_slice(&ov.init);
-    entries[4] = ov.extra;
-    index_unique_entries(&entries[..5], &mut tab, seed);
-    let mut iter = MediaParamsIter { rest: ov.rest };
-    match fill_params_batch(&mut iter, &mut entries, 5, &mut tab, seed) {
-        Fill64::Conflict => {}
-        Fill64::Done(rn) => {
-            let entries = &entries[..rn];
-            score_media_core(mr, buckets, scores, ms, get, |cp| !cp.is_empty() && (mr.params == cp || match_cand_u64(entries, &tab, cp, seed)));
-        }
-        Fill64::Overflow { extra, rest } => {
-            #[cfg(feature = "alloc")]
-            {
-                let Some(heap) = HeapParamTable::build(&entries, extra, rest, seed) else {
-                    return;
-                };
-                let mut matched = alloc::vec![0u64; heap.entries.len().div_ceil(64)];
-                score_media_core(mr, buckets, scores, ms, get, |cp| !cp.is_empty() && (mr.params == cp || heap.matches(cp, &mut matched)));
-            }
-            #[cfg(not(feature = "alloc"))]
-            {
-                score_media_core(mr, buckets, scores, ms, get, |cp| !cp.is_empty() && (mr.params == cp || match_params_noalloc_tail(&entries, &tab, extra, rest, cp, seed)));
-            }
-        }
-    }
+    with_hashed_params(ov, mr.params.len(), scores.len(), |f| {
+        score_media_core(mr, buckets, scores, ms, &get, |cp| !cp.is_empty() && (mr.params == cp || f(cp)));
+    });
 }
 #[inline(always)]
 fn match_single_param(ek: &[u8], ev: &[u8], cand_params: &[u8]) -> bool {
@@ -1704,11 +1667,7 @@ macro_rules! def_negotiated_header {
                     ($score_offered)(&item, offered, ss);
                 }
                 let (mut best, mut bsc) = (None, (0u16, 0u16));
-                for (i, &(sp, q)) in ss.iter().enumerate() {
-                    if sp != 0 && q != 0 && q != u16::MAX && (q, sp) > bsc {
-                        (bsc, best) = ((q, sp), Some(offered.raw[i]));
-                    }
-                }
+                pick_best_from(ss, |i| offered.raw[i], &mut best, &mut bsc);
                 best
             }
             #[doc = "Selects the highest-ranked value from a pre-parsed, O(1)-indexed offered set without reparsing offered items."]

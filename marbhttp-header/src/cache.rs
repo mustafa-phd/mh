@@ -447,50 +447,13 @@ fn eq_normalized_multi_pair(field_name: &[u8], a_headers: &[(&[u8], &[u8])], b_h
 #[cfg(feature = "alloc")]
 #[inline]
 fn eq_normalized_multi(field_name: &[u8], headers: &[(&[u8], &[u8])], expected: &[u8]) -> bool {
+    let mut it = NormalizedChunkIter::new(field_name, headers);
     let mut pos = 0usize;
-    let mut first = true;
-    for &(name, val) in headers {
-        if !crate::simd::eq_ci(name, field_name) {
-            continue;
+    while let Some(chunk) = it.next_chunk() {
+        if expected.get(pos..pos + chunk.len()) != Some(chunk) {
+            return false;
         }
-        if !first {
-            if expected.get(pos..pos + 2) != Some(b", ".as_slice()) {
-                return false;
-            }
-            pos += 2;
-        }
-        first = false;
-        let trimmed = trim_ows(val);
-        let len = trimmed.len();
-        let (mut run_start, mut i) = (0usize, 0usize);
-        while i < len {
-            let b = trimmed[i];
-            if b == b'\t' || (b == b' ' && i + 1 < len && is_ows(trimmed[i + 1])) {
-                let chunk = &trimmed[run_start..i];
-                if expected.get(pos..pos + chunk.len()) != Some(chunk) {
-                    return false;
-                }
-                pos += chunk.len();
-                if expected.get(pos) != Some(&b' ') {
-                    return false;
-                }
-                pos += 1;
-                i += 1;
-                while i < len && is_ows(trimmed[i]) {
-                    i += 1;
-                }
-                run_start = i;
-            } else {
-                i += 1;
-            }
-        }
-        if run_start < len {
-            let tail = &trimmed[run_start..];
-            if expected.get(pos..pos + tail.len()) != Some(tail) {
-                return false;
-            }
-            pos += tail.len();
-        }
+        pos += chunk.len();
     }
     pos == expected.len()
 }
@@ -590,14 +553,19 @@ fn parse_vary_header_masked<'a>(val: &'a [u8], fields: &mut [&'a [u8]], count: &
     saw_any
 }
 
+#[inline(always)]
+fn add_vary_mask(field: &[u8], len_mask: &mut u64, first_mask: &mut u32) {
+    if !field.is_empty() {
+        *len_mask |= 1u64 << field.len().min(63);
+        *first_mask |= 1u32 << (field[0] & 31);
+    }
+}
+
 #[inline]
 fn parse_vary_header<'a>(val: &'a [u8], fields: &mut [&'a [u8]], count: &mut usize) -> bool {
     let (mut lm, mut fm) = (0u64, 0u32);
     for &f in &fields[..*count] {
-        if !f.is_empty() {
-            lm |= 1u64 << f.len().min(63);
-            fm |= 1u32 << (f[0] & 31);
-        }
+        add_vary_mask(f, &mut lm, &mut fm);
     }
     parse_vary_header_masked(val, fields, count, &mut lm, &mut fm)
 }
@@ -689,14 +657,11 @@ fn lookup_vary_slot<'a>(slots: &[u8; VARY_SLOT_MAP_LEN], name: &[u8], mut field_
 #[cfg(feature = "alloc")]
 #[inline(always)]
 fn vary_masks(fields: &[&[u8]]) -> (u64, u32) {
-    let (mut len_mask, mut first_mask) = (0u64, 0u32);
+    let (mut lm, mut fm) = (0u64, 0u32);
     for &field in fields {
-        if !field.is_empty() {
-            len_mask |= 1u64 << field.len().min(63);
-            first_mask |= 1u32 << (field[0] & 31);
-        }
+        add_vary_mask(field, &mut lm, &mut fm);
     }
-    (len_mask, first_mask)
+    (lm, fm)
 }
 
 /// Indexes `headers` in a single pass against `fields`, recording the first matching header index
@@ -859,6 +824,13 @@ impl<'a> ScannedRequest<'a> {
             },
             _ => {}
         }
+    }
+
+    #[cfg(feature = "alloc")]
+    #[inline(always)]
+    fn feed_checked(&mut self, name: &[u8], val: &'a [u8], parse_cc: bool, reject_no_cache: bool) -> bool {
+        self.feed(name, val, parse_cc);
+        !(self.invalid_cc || (reject_no_cache && self.cc.no_cache()))
     }
 
     #[inline]
@@ -1556,10 +1528,7 @@ fn pack_policy_arena(meta: CachePolicyMeta, method_bytes: &[u8], uri_bytes: &[u8
                 if buf.len().checked_add(field.len())? > max_buf_len {
                     return None;
                 }
-                if !field.is_empty() {
-                    vary_len_mask |= 1u64 << field.len().min(63);
-                    vary_first_mask |= 1u32 << (field[0] & 31);
-                }
+                add_vary_mask(field, &mut vary_len_mask, &mut vary_first_mask);
                 let name = push_exact(&mut buf, field);
                 let value = if first_idx[k] == u32::MAX {
                     RANGE_NONE
@@ -1575,10 +1544,7 @@ fn pack_policy_arena(meta: CachePolicyMeta, method_bytes: &[u8], uri_bytes: &[u8
             for k in 0..count {
                 let entry = read_vary_entry(old_buf, k);
                 let name_bytes = entry.name.get(old_buf);
-                if !name_bytes.is_empty() {
-                    vary_len_mask |= 1u64 << name_bytes.len().min(63);
-                    vary_first_mask |= 1u32 << (name_bytes[0] & 31);
-                }
+                add_vary_mask(name_bytes, &mut vary_len_mask, &mut vary_first_mask);
                 let name = push_exact(&mut buf, name_bytes);
                 let value = if entry.is_present() { push_exact(&mut buf, entry.value.get(old_buf)) } else { RANGE_NONE };
                 write_vary_entry(&mut buf, k, VaryEntry { name, value });
@@ -1767,8 +1733,7 @@ impl CachePolicy {
         let vary_count = self.vary_count as usize;
         if vary_count == 0 {
             for &(name, val) in req.headers {
-                sreq.feed(name, val, parse_cc);
-                if sreq.invalid_cc || (reject_no_cache && sreq.cc.no_cache()) {
+                if !sreq.feed_checked(name, val, parse_cc, reject_no_cache) {
                     return None;
                 }
             }
@@ -1780,8 +1745,7 @@ impl CachePolicy {
             let vname = entry.name.get(&self.buf);
             let (mut first_i, mut multi) = (usize::MAX, false);
             for (hdr_i, &(name, val)) in req.headers.iter().enumerate() {
-                sreq.feed(name, val, parse_cc);
-                if sreq.invalid_cc || (reject_no_cache && sreq.cc.no_cache()) {
+                if !sreq.feed_checked(name, val, parse_cc, reject_no_cache) {
                     return None;
                 }
                 if crate::simd::eq_ci(name, vname) {
@@ -1799,15 +1763,14 @@ impl CachePolicy {
             let mut first_idx = [u32::MAX; MAX_VARY_FIELDS];
             let mut multi_mask = 0u16;
             let (len_mask, first_mask) = (self.vary_len_mask, self.vary_first_mask);
-            let slot_map: Option<&[u8; VARY_SLOT_MAP_LEN]> = if vary_count > 4 {
-                let sm_off = vary_count * VARY_ENTRY_BYTES;
-                self.buf.get(sm_off..sm_off + VARY_SLOT_MAP_LEN).and_then(|s| s.try_into().ok())
-            } else {
-                None
-            };
+            let slot_map: Option<&[u8; VARY_SLOT_MAP_LEN]> = (vary_count > 4)
+                .then(|| {
+                    let sm_off = vary_count * VARY_ENTRY_BYTES;
+                    self.buf.get(sm_off..sm_off + VARY_SLOT_MAP_LEN).and_then(|s| s.try_into().ok())
+                })
+                .flatten();
             for (hdr_i, &(name, val)) in req.headers.iter().enumerate() {
-                sreq.feed(name, val, parse_cc);
-                if sreq.invalid_cc || (reject_no_cache && sreq.cc.no_cache()) {
+                if !sreq.feed_checked(name, val, parse_cc, reject_no_cache) {
                     return None;
                 }
                 if name.is_empty() || (len_mask & (1u64 << name.len().min(63))) == 0 || (first_mask & (1u32 << (name[0] & 31))) == 0 {
@@ -1817,14 +1780,8 @@ impl CachePolicy {
                     if let Some(k) = lookup_vary_slot(slots, name, |i| read_vary_entry(&self.buf, i).name.get(&self.buf)) {
                         record_vary_hit(&mut first_idx, &mut multi_mask, k, hdr_i);
                     }
-                } else {
-                    for k in 0..vary_count {
-                        let entry = read_vary_entry(&self.buf, k);
-                        if crate::simd::eq_ci(name, entry.name.get(&self.buf)) {
-                            record_vary_hit(&mut first_idx, &mut multi_mask, k, hdr_i);
-                            break;
-                        }
-                    }
+                } else if let Some(k) = (0..vary_count).find(|&k| crate::simd::eq_ci(name, read_vary_entry(&self.buf, k).name.get(&self.buf))) {
+                    record_vary_hit(&mut first_idx, &mut multi_mask, k, hdr_i);
                 }
             }
             if !self.host_matches(sreq.host) {
@@ -2001,20 +1958,9 @@ impl CachePolicy {
         }
         let etag_unchanged = sresp.etag.is_none_or(|new| old_etag == Some(new));
         if !sresp.has(SRESP_SAW_VARY) && etag_unchanged {
-            return RevalidationResult {
-                policy: Self {
-                    meta: make_meta(true, self.meta.vary_any()),
-                    buf: self.buf.clone(),
-                    vary_len_mask: self.vary_len_mask,
-                    vary_first_mask: self.vary_first_mask,
-                    method: self.method,
-                    uri: self.uri,
-                    host: self.host,
-                    etag: self.etag,
-                    vary_count: self.vary_count,
-                },
-                modified: false,
-            };
+            let mut policy = self.clone();
+            policy.meta = make_meta(true, self.meta.vary_any());
+            return RevalidationResult { policy, modified: false };
         }
         let (stored_uri, stored_host, merged_etag) = (self.uri.get(&self.buf), self.host.is_some().then(|| self.host.get(&self.buf)), sresp.etag.or(old_etag));
         let policy = if !sresp.has(SRESP_SAW_VARY) {
