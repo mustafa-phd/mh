@@ -622,6 +622,41 @@ fn range_simd_multi_dash_and_malformed_parity() {
 }
 
 #[test]
+fn range_simd_edge_length_shift_guard_regression() {
+    with_all_tiers("range_simd_edge_length_shift_guard", || {
+        // Sweep every exact length 0..=80 covering <16, 16, 22/23 (16B SSE2 boundary),
+        // 31/32 (32B AVX2 boundary), 38/39 (single-range cap), and 69/70/71 (rem >= 64 shift boundary).
+        for total_len in 0usize..=80 {
+            // 1. Multi-range valid/near-valid payloads of exact length `total_len`
+            let mut multi = Vec::with_capacity(total_len);
+            let prefix = b"bytes=";
+            multi.extend_from_slice(&prefix[..total_len.min(prefix.len())]);
+            while multi.len() < total_len {
+                let rem = total_len - multi.len();
+                if multi.len() > 6 && rem >= 4 {
+                    multi.extend_from_slice(b",0-1");
+                } else if multi.len() == 6 && rem >= 3 {
+                    multi.extend_from_slice(b"0-9");
+                } else {
+                    multi.push(b'0');
+                }
+            }
+            assert_eq!(multi.len(), total_len);
+            assert_range_simd_scalar_parity(&multi, 32);
+
+            // 2. Single-range payloads of exact length `total_len` (exercises single-range SIMD shift guards)
+            if total_len >= 9 {
+                let mut single = b"bytes=0-".to_vec();
+                single.resize(total_len, b'0');
+                single[8] = b'1';
+                assert_eq!(single.len(), total_len);
+                assert_range_simd_scalar_parity(&single, 8);
+            }
+        }
+    });
+}
+
+#[test]
 fn response_secure_max_content_length_enforced_on_fast_path() {
     with_all_tiers("response_secure_max_content_length", || {
         let cfg = span::SecureConfig::new().with_max_content_length(100);
