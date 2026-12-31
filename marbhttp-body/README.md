@@ -81,7 +81,7 @@ yields).
   `Incomplete`, never a truncated body; over `max_body` is
   `BodyTooLarge` before any byte is returned.
 - `decode_chunked_with(buf, config, f)` / `decode_chunked_with_trailers(buf, config, f)`:
-  buffered chunked decode, one zero-copy data slice per `f` call, returning total
+  buffered chunked decode (including split-buffer chunked decoding), one zero-copy data slice per `f` call, returning total
   consumed (and raw trailer slice for `_with_trailers`).
 - `decode_chunked_in_place(buf, config)` / `InPlaceChunkedDecoder`:
   zero-allocation in-place chunked decoders compacting payloads into `&buf[..decoded_len]`
