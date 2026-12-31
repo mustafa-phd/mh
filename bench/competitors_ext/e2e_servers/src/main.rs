@@ -1,14 +1,14 @@
 use std::fmt::Write as _;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::process::{Command, ExitCode, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 struct BenchResult {
     stack: &'static str,
+    load_mode: &'static str,
+    isolation: &'static str,
     requests: usize,
     elapsed_ms: f64,
     rps: f64,
@@ -17,19 +17,25 @@ struct BenchResult {
     p99_us: f64,
     p999_us: f64,
     max_us: f64,
-    rss_kib: u64,
-    pss_kib: u64,
+    server_rss_kib: u64,
+    server_pss_kib: u64,
+    client_rss_kib: u64,
+    client_pss_kib: u64,
 }
 
-fn read_rss_kib() -> u64 {
+fn read_proc_rss_kib(pid: Option<u32>) -> u64 {
     #[cfg(target_os = "linux")]
     {
-        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        let path = match pid {
+            Some(p) => format!("/proc/{p}/status"),
+            None => "/proc/self/status".to_string(),
+        };
+        if let Ok(status) = std::fs::read_to_string(path) {
             for line in status.lines() {
-                if let Some(rest) = line.strip_prefix("VmRSS:") {
-                    if let Ok(kib) = rest.split_whitespace().next().unwrap_or("0").parse::<u64>() {
-                        return kib;
-                    }
+                if let Some(rest) = line.strip_prefix("VmRSS:")
+                    && let Ok(kib) = rest.split_whitespace().next().unwrap_or("0").parse::<u64>()
+                {
+                    return kib;
                 }
             }
         }
@@ -37,29 +43,34 @@ fn read_rss_kib() -> u64 {
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = pid;
         0
     }
 }
 
-fn read_pss_kib() -> u64 {
+fn read_proc_pss_kib(pid: Option<u32>) -> u64 {
     #[cfg(target_os = "linux")]
     {
-        if let Ok(rollup) = std::fs::read_to_string("/proc/self/smaps_rollup") {
+        let (rollup_path, smaps_path) = match pid {
+            Some(p) => (format!("/proc/{p}/smaps_rollup"), format!("/proc/{p}/smaps")),
+            None => ("/proc/self/smaps_rollup".to_string(), "/proc/self/smaps".to_string()),
+        };
+        if let Ok(rollup) = std::fs::read_to_string(rollup_path) {
             for line in rollup.lines() {
-                if let Some(rest) = line.strip_prefix("Pss:") {
-                    if let Ok(kib) = rest.split_whitespace().next().unwrap_or("0").parse::<u64>() {
-                        return kib;
-                    }
+                if let Some(rest) = line.strip_prefix("Pss:")
+                    && let Ok(kib) = rest.split_whitespace().next().unwrap_or("0").parse::<u64>()
+                {
+                    return kib;
                 }
             }
         }
-        if let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps") {
+        if let Ok(smaps) = std::fs::read_to_string(smaps_path) {
             let mut sum = 0u64;
             for line in smaps.lines() {
-                if let Some(rest) = line.strip_prefix("Pss:") {
-                    if let Ok(kib) = rest.split_whitespace().next().unwrap_or("0").parse::<u64>() {
-                        sum = sum.saturating_add(kib);
-                    }
+                if let Some(rest) = line.strip_prefix("Pss:")
+                    && let Ok(kib) = rest.split_whitespace().next().unwrap_or("0").parse::<u64>()
+                {
+                    sum = sum.saturating_add(kib);
                 }
             }
             if sum > 0 {
@@ -70,6 +81,7 @@ fn read_pss_kib() -> u64 {
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = pid;
         0
     }
 }
@@ -80,6 +92,21 @@ fn percentile_us(sorted_ns: &[u64], pct: f64) -> f64 {
     }
     let idx = (((sorted_ns.len() - 1) as f64) * pct).round() as usize;
     sorted_ns[idx.min(sorted_ns.len() - 1)] as f64 / 1_000.0
+}
+
+fn validate_http1_status_2xx(head: &str) -> Result<u16, String> {
+    let status_line = head.lines().next().unwrap_or("");
+    let mut parts = status_line.split_whitespace();
+    let version = parts.next().unwrap_or("");
+    let code_str = parts.next().unwrap_or("");
+    if !version.starts_with("HTTP/1.") {
+        return Err(format!("invalid HTTP version in status line: '{status_line}'"));
+    }
+    let code = code_str.parse::<u16>().map_err(|_| format!("non-numeric HTTP status in '{status_line}'"))?;
+    if !(200..300).contains(&code) {
+        return Err(format!("non-2xx HTTP status {code} in '{status_line}'"));
+    }
+    Ok(code)
 }
 
 fn read_http1_ok(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Result<(), String> {
@@ -98,12 +125,13 @@ fn read_http1_ok(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Result<(), String
         }
     }
     let head = std::str::from_utf8(&buf[..head_end]).map_err(|_| "non-utf8 head")?;
+    let _status = validate_http1_status_2xx(head)?;
     let mut cl = 0usize;
     for line in head.lines().skip(1) {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                cl = v.trim().parse::<usize>().unwrap_or(0);
-            }
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length")
+        {
+            cl = v.trim().parse::<usize>().map_err(|_| format!("invalid content-length header: '{}'", v.trim()))?;
         }
     }
     while buf.len() < head_end + cl {
@@ -116,10 +144,16 @@ fn read_http1_ok(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Result<(), String
     Ok(())
 }
 
-fn drive_load(addr: SocketAddr, stack: &'static str, iters: usize, concurrency: usize) -> Result<BenchResult, String> {
+fn drive_load(addr: SocketAddr, iters: usize, concurrency: usize, target_rps: usize) -> Result<(Vec<u64>, Duration), String> {
     let start = Instant::now();
+    let per_worker_interval = if target_rps > 0 {
+        let worker_rps = ((target_rps as f64) / (concurrency.max(1) as f64)).max(1.0);
+        Some(Duration::from_secs_f64(1.0 / worker_rps))
+    } else {
+        None
+    };
     let mut handles = Vec::with_capacity(concurrency);
-    for _ in 0..concurrency {
+    for worker_idx in 0..concurrency {
         handles.push(thread::spawn(move || -> Result<Vec<u64>, String> {
             let mut st = TcpStream::connect(addr).map_err(|e| e.to_string())?;
             let _ = st.set_nodelay(true);
@@ -127,8 +161,19 @@ fn drive_load(addr: SocketAddr, stack: &'static str, iters: usize, concurrency: 
             let req = b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n";
             let mut rbuf = Vec::with_capacity(512);
             let mut samples = Vec::with_capacity(iters);
-            for _ in 0..iters {
-                let t0 = Instant::now();
+            let worker_start = Instant::now();
+            let stagger = per_worker_interval.map(|iv| iv.mul_f64((worker_idx as f64) / (concurrency.max(1) as f64)));
+            for i in 0..iters {
+                let t0 = if let Some(iv) = per_worker_interval {
+                    let scheduled = worker_start + stagger.unwrap_or(Duration::ZERO) + iv.saturating_mul(i as u32);
+                    let now = Instant::now();
+                    if scheduled > now {
+                        thread::sleep(scheduled - now);
+                    }
+                    scheduled
+                } else {
+                    Instant::now()
+                };
                 st.write_all(req).map_err(|e| e.to_string())?;
                 read_http1_ok(&mut st, &mut rbuf)?;
                 samples.push(t0.elapsed().as_nanos() as u64);
@@ -142,100 +187,64 @@ fn drive_load(addr: SocketAddr, stack: &'static str, iters: usize, concurrency: 
     }
     let wall = start.elapsed();
     all.sort_unstable();
-    let elapsed_s = wall.as_secs_f64().max(1e-9);
-    Ok(BenchResult {
-        stack,
-        requests: all.len(),
-        elapsed_ms: elapsed_s * 1_000.0,
-        rps: (all.len() as f64) / elapsed_s,
-        p50_us: percentile_us(&all, 0.50),
-        p95_us: percentile_us(&all, 0.95),
-        p99_us: percentile_us(&all, 0.99),
-        p999_us: percentile_us(&all, 0.999),
-        max_us: all.last().copied().unwrap_or(0) as f64 / 1_000.0,
-        rss_kib: read_rss_kib(),
-        pss_kib: read_pss_kib(),
-    })
+    Ok((all, wall))
 }
 
-fn bench_std_tcp(iters: usize, concurrency: usize) -> Result<BenchResult, String> {
+fn serve_std_tcp() -> Result<(), String> {
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
-    let stop = Arc::new(AtomicBool::new(false));
-    let s_stop = Arc::clone(&stop);
-    let srv = thread::spawn(move || {
-        let mut workers = Vec::new();
-        while !s_stop.load(Ordering::Acquire) {
-            let Ok((mut st, _)) = listener.accept() else { break };
-            if s_stop.load(Ordering::Acquire) {
-                break;
-            }
-            let _ = st.set_nodelay(true);
-            workers.push(thread::spawn(move || {
-                let mut rbuf = Vec::with_capacity(4096);
-                let mut tmp = [0u8; 4096];
-                let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
-                loop {
-                    match st.read(&mut tmp) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => rbuf.extend_from_slice(&tmp[..n]),
-                    }
-                    while let Some(pos) = rbuf.windows(4).position(|w| w == b"\r\n\r\n") {
-                        rbuf.drain(..pos + 4);
-                        if st.write_all(resp).is_err() {
-                            return;
-                        }
+    println!("READY {addr}");
+    let _ = std::io::stdout().flush();
+    for stream in listener.incoming() {
+        let Ok(mut st) = stream else { break };
+        let _ = st.set_nodelay(true);
+        thread::spawn(move || {
+            let mut rbuf = Vec::with_capacity(4096);
+            let mut tmp = [0u8; 4096];
+            let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+            loop {
+                match st.read(&mut tmp) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => rbuf.extend_from_slice(&tmp[..n]),
+                }
+                while let Some(pos) = rbuf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    rbuf.drain(..pos + 4);
+                    if st.write_all(resp).is_err() {
+                        return;
                     }
                 }
-            }));
-        }
-        for w in workers {
-            let _ = w.join();
-        }
-    });
-    let res = drive_load(addr, "std-tcp-baseline", iters, concurrency);
-    stop.store(true, Ordering::Release);
-    let _ = TcpStream::connect(addr);
-    let _ = srv.join();
-    res
+            }
+        });
+    }
+    Ok(())
 }
 
 #[cfg(feature = "axum")]
-fn bench_axum(iters: usize, concurrency: usize) -> Result<BenchResult, String> {
+fn serve_axum() -> Result<(), String> {
     use axum::{routing::get, Router};
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
-    let (tx, rx) = std::sync::mpsc::channel::<SocketAddr>();
-    let srv = thread::spawn(move || {
-        rt.block_on(async move {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("axum bind");
-            let addr = listener.local_addr().expect("axum addr");
-            let _ = tx.send(addr);
-            let app = Router::new().route("/health", get(|| async { "ok" }));
-            let _ = axum::serve(listener, app).await;
-        });
-    });
-    let addr = rx.recv().map_err(|e| e.to_string())?;
-    let res = drive_load(addr, "axum", iters, concurrency);
-    drop(srv);
-    res
+    rt.block_on(async move {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.map_err(|e| e.to_string())?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        println!("READY {addr}");
+        let _ = std::io::stdout().flush();
+        let app = Router::new().route("/health", get(|| async { "ok" }));
+        axum::serve(listener, app).await.map_err(|e| e.to_string())
+    })
 }
 
 #[cfg(feature = "xitca-web")]
-fn bench_xitca(iters: usize, concurrency: usize) -> Result<BenchResult, String> {
+fn serve_xitca() -> Result<(), String> {
     use xitca_web::{handler::handler_service, route::get, App};
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
-    let srv = thread::spawn(move || {
-        let _ = App::new().at("/health", get(handler_service(|| async { "ok" }))).serve().listen(listener).expect("xitca listen").run().wait();
-    });
-    thread::sleep(Duration::from_millis(50));
-    let res = drive_load(addr, "xitca-web", iters, concurrency);
-    drop(srv);
-    res
+    println!("READY {addr}");
+    let _ = std::io::stdout().flush();
+    App::new().at("/health", get(handler_service(|| async { "ok" }))).serve().listen(listener).map_err(|e| e.to_string())?.run().wait().map_err(|e| e.to_string())
 }
 
 #[cfg(feature = "pingora")]
-fn bench_pingora(iters: usize, concurrency: usize) -> Result<BenchResult, String> {
+fn serve_pingora() -> Result<(), String> {
     use async_trait::async_trait;
     use http::{header::CONTENT_LENGTH, Response, StatusCode};
     use pingora_core::apps::http_app::ServeHttp;
@@ -247,33 +256,99 @@ fn bench_pingora(iters: usize, concurrency: usize) -> Result<BenchResult, String
     #[async_trait]
     impl ServeHttp for HealthApp {
         async fn response(&self, _session: &mut ServerSession) -> Response<Vec<u8>> {
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(CONTENT_LENGTH, "2")
-                .body(b"ok".to_vec())
-                .expect("pingora response")
+            Response::builder().status(StatusCode::OK).header(CONTENT_LENGTH, "2").body(b"ok".to_vec()).expect("pingora response")
         }
     }
 
     let probe = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     let addr = probe.local_addr().map_err(|e| e.to_string())?;
     drop(probe);
-    let srv = thread::spawn(move || {
-        let mut server = Server::new(None).expect("pingora server");
-        server.bootstrap();
-        let mut svc = Service::new("pingora-e2e".to_string(), HealthApp);
-        svc.add_tcp(&addr.to_string());
-        server.add_service(svc);
-        server.run_forever();
-    });
-    thread::sleep(Duration::from_millis(150));
-    let res = drive_load(addr, "pingora", iters, concurrency);
-    drop(srv);
-    res
+    let mut server = Server::new(None).map_err(|e| e.to_string())?;
+    server.bootstrap();
+    let mut svc = Service::new("pingora-e2e".to_string(), HealthApp);
+    svc.add_tcp(&addr.to_string());
+    server.add_service(svc);
+    println!("READY {addr}");
+    let _ = std::io::stdout().flush();
+    server.run_forever();
+}
+
+fn wait_tcp_ready(addr: SocketAddr) -> Result<(), String> {
+    for _ in 0..100 {
+        if let Ok(st) = TcpStream::connect_timeout(&addr, Duration::from_millis(50)) {
+            drop(st);
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Err(format!("timed out waiting for server on {addr}"))
+}
+
+fn bench_isolated_stack(stack: &'static str, iters: usize, concurrency: usize, target_rps: usize) -> Result<BenchResult, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let mut child = Command::new(exe).arg("--serve").arg(stack).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().map_err(|e| format!("spawn {stack}: {e}"))?;
+    let child_pid = child.id();
+    let stdout = child.stdout.take().ok_or_else(|| format!("missing stdout for {stack}"))?;
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let read_res = reader.read_line(&mut line);
+    let addr = match read_res {
+        Ok(0) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("{stack} server exited before printing READY"));
+        }
+        Ok(_) => match line.trim().strip_prefix("READY ").and_then(|s| s.parse::<SocketAddr>().ok()) {
+            Some(a) => a,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{stack} invalid READY line: '{}'", line.trim()));
+            }
+        },
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("{stack} read READY failed: {e}"));
+        }
+    };
+    if let Err(e) = wait_tcp_ready(addr) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("{stack}: {e}"));
+    }
+
+    let load_res = drive_load(addr, iters, concurrency, target_rps);
+    let server_rss_kib = read_proc_rss_kib(Some(child_pid));
+    let server_pss_kib = read_proc_pss_kib(Some(child_pid));
+    let client_rss_kib = read_proc_rss_kib(None);
+    let client_pss_kib = read_proc_pss_kib(None);
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let (all, wall) = load_res?;
+    let elapsed_s = wall.as_secs_f64().max(1e-9);
+    Ok(BenchResult {
+        stack,
+        load_mode: if target_rps > 0 { "open-loop" } else { "closed-loop" },
+        isolation: "subprocess",
+        requests: all.len(),
+        elapsed_ms: elapsed_s * 1_000.0,
+        rps: (all.len() as f64) / elapsed_s,
+        p50_us: percentile_us(&all, 0.50),
+        p95_us: percentile_us(&all, 0.95),
+        p99_us: percentile_us(&all, 0.99),
+        p999_us: percentile_us(&all, 0.999),
+        max_us: all.last().copied().unwrap_or(0) as f64 / 1_000.0,
+        server_rss_kib,
+        server_pss_kib,
+        client_rss_kib,
+        client_pss_kib,
+    })
 }
 
 fn format_json(results: &[BenchResult]) -> String {
-    let mut out = String::with_capacity(512);
+    let mut out = String::with_capacity(768);
     out.push_str("{\"schema_version\":1,\"stacks\":[");
     for (i, r) in results.iter().enumerate() {
         if i > 0 {
@@ -281,18 +356,56 @@ fn format_json(results: &[BenchResult]) -> String {
         }
         let _ = write!(
             out,
-            "{{\"stack\":\"{}\",\"requests\":{},\"elapsed_ms\":{:.3},\"rps\":{:.1},\"p50_us\":{:.2},\"p95_us\":{:.2},\"p99_us\":{:.2},\"p999_us\":{:.2},\"max_us\":{:.2},\"rss_kib\":{},\"pss_kib\":{}}}",
-            r.stack, r.requests, r.elapsed_ms, r.rps, r.p50_us, r.p95_us, r.p99_us, r.p999_us, r.max_us, r.rss_kib, r.pss_kib
+            "{{\"stack\":\"{}\",\"load_mode\":\"{}\",\"isolation\":\"{}\",\"requests\":{},\"elapsed_ms\":{:.3},\"rps\":{:.1},\"p50_us\":{:.2},\"p95_us\":{:.2},\"p99_us\":{:.2},\"p999_us\":{:.2},\"max_us\":{:.2},\"rss_kib\":{},\"pss_kib\":{},\"server_rss_kib\":{},\"server_pss_kib\":{},\"client_rss_kib\":{},\"client_pss_kib\":{}}}",
+            r.stack,
+            r.load_mode,
+            r.isolation,
+            r.requests,
+            r.elapsed_ms,
+            r.rps,
+            r.p50_us,
+            r.p95_us,
+            r.p99_us,
+            r.p999_us,
+            r.max_us,
+            r.server_rss_kib,
+            r.server_pss_kib,
+            r.server_rss_kib,
+            r.server_pss_kib,
+            r.client_rss_kib,
+            r.client_pss_kib
         );
     }
     out.push_str("]}");
     out
 }
 
+fn run_serve_mode(stack: &str) -> ExitCode {
+    let res = match stack {
+        "std-tcp-baseline" => serve_std_tcp(),
+        #[cfg(feature = "axum")]
+        "axum" => serve_axum(),
+        #[cfg(feature = "xitca-web")]
+        "xitca-web" => serve_xitca(),
+        #[cfg(feature = "pingora")]
+        "pingora" => serve_pingora(),
+        other => Err(format!("unsupported server stack '{other}'")),
+    };
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("serve error ({stack}): {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let mut iters = 200usize;
     let mut concurrency = 4usize;
+    let mut target_rps = 0usize;
     let mut json = false;
+    let mut serve_stack: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -300,15 +413,37 @@ fn main() -> ExitCode {
             "--iters" => {
                 if let Some(v) = args.next().and_then(|s| s.parse::<usize>().ok()) {
                     iters = v.max(1);
+                } else {
+                    eprintln!("invalid --iters value");
+                    return ExitCode::FAILURE;
                 }
             }
             "--concurrency" => {
                 if let Some(v) = args.next().and_then(|s| s.parse::<usize>().ok()) {
                     concurrency = v.max(1);
+                } else {
+                    eprintln!("invalid --concurrency value");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--target-rps" => {
+                if let Some(v) = args.next().and_then(|s| s.parse::<usize>().ok()) {
+                    target_rps = v;
+                } else {
+                    eprintln!("invalid --target-rps value");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--serve" => {
+                if let Some(stack) = args.next() {
+                    serve_stack = Some(stack);
+                } else {
+                    eprintln!("missing value for --serve");
+                    return ExitCode::FAILURE;
                 }
             }
             "-h" | "--help" => {
-                println!("Usage: e2e-servers-ext [--iters N] [--concurrency N] [--json]");
+                println!("Usage: e2e-servers-ext [--iters N] [--concurrency N] [--target-rps N] [--json] [--serve <stack>]");
                 return ExitCode::SUCCESS;
             }
             other => {
@@ -317,8 +452,12 @@ fn main() -> ExitCode {
             }
         }
     }
+    if let Some(stack) = serve_stack {
+        return run_serve_mode(&stack);
+    }
+
     let mut results = Vec::new();
-    match bench_std_tcp(iters, concurrency) {
+    match bench_isolated_stack("std-tcp-baseline", iters, concurrency, target_rps) {
         Ok(r) => results.push(r),
         Err(e) => {
             eprintln!("std-tcp-baseline failed: {e}");
@@ -326,17 +465,17 @@ fn main() -> ExitCode {
         }
     }
     #[cfg(feature = "axum")]
-    match bench_axum(iters, concurrency) {
+    match bench_isolated_stack("axum", iters, concurrency, target_rps) {
         Ok(r) => results.push(r),
         Err(e) => eprintln!("axum failed: {e}"),
     }
     #[cfg(feature = "xitca-web")]
-    match bench_xitca(iters, concurrency) {
+    match bench_isolated_stack("xitca-web", iters, concurrency, target_rps) {
         Ok(r) => results.push(r),
         Err(e) => eprintln!("xitca-web failed: {e}"),
     }
     #[cfg(feature = "pingora")]
-    match bench_pingora(iters, concurrency) {
+    match bench_isolated_stack("pingora", iters, concurrency, target_rps) {
         Ok(r) => results.push(r),
         Err(e) => eprintln!("pingora failed: {e}"),
     }
@@ -344,9 +483,12 @@ fn main() -> ExitCode {
     if json {
         println!("{}", format_json(&results));
     } else {
-        println!("{:<20} {:>8} {:>11} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9}", "stack", "reqs", "rps", "p50_us", "p95_us", "p99_us", "p999_us", "max_us", "rss_kib", "pss_kib");
+        println!("{:<18} {:<11} {:>8} {:>11} {:>9} {:>9} {:>9} {:>9} {:>9} {:>10} {:>10} {:>10}", "stack", "mode", "reqs", "rps", "p50_us", "p95_us", "p99_us", "p999_us", "max_us", "srv_rss", "srv_pss", "cli_rss");
         for r in &results {
-            println!("{:<20} {:>8} {:>11.1} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9} {:>9}", r.stack, r.requests, r.rps, r.p50_us, r.p95_us, r.p99_us, r.p999_us, r.max_us, r.rss_kib, r.pss_kib);
+            println!(
+                "{:<18} {:<11} {:>8} {:>11.1} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>10} {:>10} {:>10}",
+                r.stack, r.load_mode, r.requests, r.rps, r.p50_us, r.p95_us, r.p99_us, r.p999_us, r.max_us, r.server_rss_kib, r.server_pss_kib, r.client_rss_kib
+            );
         }
     }
     ExitCode::SUCCESS

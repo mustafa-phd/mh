@@ -250,6 +250,39 @@
       "language": "c",
       "capabilities": ["quic-varint", "quic-header"],
       "notes": "Microsoft MsQuic pure-C QUIC varint & packet header parser (src/inc/quic_var_int.h + extracted packet.c validators, zero CMake/TLS deps) from مصادر3.txt."
+    },
+    {
+      "name": "zlib-ng",
+      "protocol": "codec",
+      "repo": "zlib-ng/zlib-ng",
+      "url": "https://github.com/zlib-ng/zlib-ng.git",
+      "ref": "a77d3fdf14f01c9077e031e6a4088ba995c9837d",
+      "fetch_mode": "git",
+      "language": "c",
+      "capabilities": ["deflate", "zlib", "gzip"],
+      "notes": "SIMD-accelerated C zlib-ng reference codec baseline (wired via codecs/ flate2-zlib-ng feature)."
+    },
+    {
+      "name": "brotli",
+      "protocol": "codec",
+      "repo": "google/brotli",
+      "url": "https://github.com/google/brotli.git",
+      "ref": "ed738e842d2fbdf2d6459e39267a633c4a9b2f5d",
+      "fetch_mode": "git",
+      "language": "c",
+      "capabilities": ["brotli"],
+      "notes": "Google reference C Brotli encoder/decoder baseline (v1.1.0, wired via run_codecs.sh --c-brotli and codecs/ brotli-ext)."
+    },
+    {
+      "name": "zstd",
+      "protocol": "codec",
+      "repo": "facebook/zstd",
+      "url": "https://github.com/facebook/zstd.git",
+      "ref": "9943ea1f2693dc150750b9b90ab728544431091d",
+      "fetch_mode": "git",
+      "language": "c",
+      "capabilities": ["zstd"],
+      "notes": "Meta reference C Zstandard encoder/decoder baseline (wired via codecs/ zstd-ext feature)."
     }
   ],
   "deferred_competitors": [

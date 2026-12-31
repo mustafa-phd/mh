@@ -2,6 +2,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.h3_transport_quic_contracts.crate.given use
+    decode_quic_packet_number-given,
     decode_quic_varint_slice-given,
     decode_quic_varint_stream_count-given,
     quic_gro_drain_segments-given,
@@ -60,4 +61,14 @@ quic_gso_batch_queue_loop = record {
     × (now.queued ≤ now.max_segments)
     × (now.total_bytes ≤ now.amp_budget);
   loop-i-measure = λ now. length now.pkt_lens - now.i;
+}
+
+abbrev pub decode_quic_packet_number {𝓁} : decode_quic_packet_number-given {𝓁, _}
+decode_quic_packet_number = record {
+  loop-i = λ now.
+    (1 ≤ now.pn_len)
+    × (now.pn_len ≤ 4)
+    × (now.pn_len ≤ length now.buf.now)
+    × (now.i ≤ now.pn_len);
+  loop-i-measure = λ now. now.pn_len - now.i;
 }

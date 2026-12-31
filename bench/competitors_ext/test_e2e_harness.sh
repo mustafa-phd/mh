@@ -2,7 +2,37 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 E2E_DIR="${SCRIPT_DIR}/e2e_servers"
+
+CHECK_FEATURES=0
+CHECK_FEATURES_LIST="axum,xitca-web,pingora"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --check-features)
+            CHECK_FEATURES=1
+            if [[ $# -ge 2 && "$2" != -* ]]; then
+                CHECK_FEATURES_LIST="$2"
+                shift 2
+            else
+                shift
+            fi
+            ;;
+        --check-features=*)
+            CHECK_FEATURES=1
+            CHECK_FEATURES_LIST="${1#--check-features=}"
+            shift
+            ;;
+        -h|--help)
+            echo "Usage: test_e2e_harness.sh [--check-features [feat1,feat2,...]]"
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            exit 2
+            ;;
+    esac
+done
 
 pass() { echo "[PASS] $*"; }
 fail() { echo "[FAIL] $*" >&2; exit 1; }
@@ -17,11 +47,15 @@ for feat in axum xitca-web pingora; do
     grep -q "^${feat} = " "${E2E_DIR}/Cargo.toml" || fail "e2e_servers/Cargo.toml missing feature: ${feat}"
     grep -q "feature = \"${feat}\"" "${E2E_DIR}/src/main.rs" || fail "e2e_servers/src/main.rs missing cfg for: ${feat}"
 done
+grep -q '^pingora-core = { version = "0\.9"' "${E2E_DIR}/Cargo.toml" || fail "e2e_servers/Cargo.toml must pin http-1 compatible pingora-core 0.9"
+if grep -qE '^(pingora-http|bytes)\s*=' "${E2E_DIR}/Cargo.toml"; then
+    fail "e2e_servers/Cargo.toml must not declare unused pingora-http or bytes dependencies"
+fi
 grep -q 'Response<Vec<u8>>' "${E2E_DIR}/src/main.rs" || fail "e2e_servers pingora ServeHttp must return http::Response<Vec<u8>>"
 if grep -q 'fn response_body' "${E2E_DIR}/src/main.rs"; then
     fail "e2e_servers pingora must not implement nonexistent ServeHttp::response_body"
 fi
-pass "e2e_servers standalone crate declares [workspace], axum/xitca-web/pingora features, and valid Pingora 0.4 ServeHttp"
+pass "e2e_servers standalone crate declares [workspace], axum/xitca-web/pingora features, and valid Pingora 0.9 ServeHttp"
 
 # 2. Verify zero forbidden lint/test-suppression attributes
 if grep -rnE '#!?\[(allow|ignore|rustfmt::skip)' "${E2E_DIR}/src"; then
@@ -29,24 +63,59 @@ if grep -rnE '#!?\[(allow|ignore|rustfmt::skip)' "${E2E_DIR}/src"; then
 fi
 pass "e2e_servers has zero forbidden attributes"
 
-# 3. Verify run_e2e.sh syntax, --help output, and shared native_rustflags() SIMD contract
-bash -n "${SCRIPT_DIR}/common.sh" "${SCRIPT_DIR}/run_e2e.sh" || fail "bash -n failed for common.sh/run_e2e.sh"
+# 3. Verify run_e2e.sh syntax, --help output, and shared gate_native_rustflags() SIMD contract
+bash -n "${REPO_ROOT}/scripts/_bench_gate_common.sh" "${SCRIPT_DIR}/common.sh" "${SCRIPT_DIR}/run_e2e.sh" || fail "bash -n failed for gate/common/run_e2e.sh"
+grep -q '_bench_gate_common\.sh' "${SCRIPT_DIR}/run_e2e.sh" || fail "run_e2e.sh must source scripts/_bench_gate_common.sh"
+grep -q 'gate_native_rustflags' "${SCRIPT_DIR}/run_e2e.sh" || fail "run_e2e.sh must reuse gate_native_rustflags"
 help_out="$(bash "${SCRIPT_DIR}/run_e2e.sh" --help)"
 for token in e2e_bench --rattle-benchmark --uwebsockets --quiche; do
     echo "${help_out}" | grep -q -- "${token}" || fail "run_e2e.sh --help missing ${token}"
 done
 (
     source "${SCRIPT_DIR}/run_e2e.sh"
-    [[ "$(native_rustflags "")" == "-C target-cpu=native" ]] || fail "native_rustflags('') mismatch"
-    [[ "$(native_rustflags "-D warnings")" == "-D warnings -C target-cpu=native" ]] || fail "native_rustflags('-D warnings') mismatch"
-    [[ "$(native_rustflags "-C target-cpu=x86-64-v3")" == "-C target-cpu=x86-64-v3" ]] || fail "native_rustflags target-cpu override mismatch"
-    [[ "$(native_rustflags "-C target-feature=+avx2")" == "-C target-feature=+avx2" ]] || fail "native_rustflags target-feature override mismatch"
-) || fail "run_e2e.sh native_rustflags contract check failed"
-pass "run_e2e.sh syntax, --help, and native_rustflags() verified"
+    [[ "$(gate_native_rustflags "")" == "-C target-cpu=native" ]] || fail "gate_native_rustflags('') mismatch"
+    [[ "$(gate_native_rustflags "-D warnings")" == "-D warnings -C target-cpu=native" ]] || fail "gate_native_rustflags('-D warnings') mismatch"
+    [[ "$(gate_native_rustflags "-C target-cpu=x86-64-v3")" == "-C target-cpu=x86-64-v3" ]] || fail "gate_native_rustflags target-cpu override mismatch"
+    [[ "$(gate_native_rustflags "-C target-feature=+avx2")" == "-C target-feature=+avx2" ]] || fail "gate_native_rustflags target-feature override mismatch"
+) || fail "run_e2e.sh gate_native_rustflags contract check failed"
+pass "run_e2e.sh syntax, --help, and gate_native_rustflags() verified"
 
-# 4. Offline compile and smoke run of default std-tcp-baseline target (zero external crates needed)
-TMP_BIN="$(mktemp /tmp/e2e_servers_ext_XXXXXX)"
-trap 'rm -f "${TMP_BIN}"' EXIT
+# 4. Offline stub-cargo RUSTFLAGS propagation test for run_e2e.sh
+TMP_WORK="$(mktemp -d /tmp/e2e_harness_test_XXXXXX)"
+TMP_BIN="${TMP_WORK}/e2e_servers_ext"
+cleanup_all() { rm -rf "${TMP_WORK}"; }
+trap cleanup_all EXIT
+
+mkdir -p "${TMP_WORK}/bin"
+cat > "${TMP_WORK}/bin/cargo" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\t%s\t%s\n' "$PWD" "${RUSTFLAGS:-}" "$*" >> "${STUB_CARGO_LOG}"
+EOF
+chmod +x "${TMP_WORK}/bin/cargo"
+
+check_e2e_rustflags() {
+    local in_rf="$1" expected_rf="$2"
+    local log_file="${TMP_WORK}/cargo.log"
+    : > "${log_file}"
+    STUB_CARGO_LOG="${log_file}" PATH="${TMP_WORK}/bin:${PATH}" RUSTFLAGS="${in_rf}" \
+        bash "${SCRIPT_DIR}/run_e2e.sh" --iters 2 --concurrency 1 --features pingora >/dev/null
+    local line_count
+    line_count="$(wc -l < "${log_file}" | tr -d '[:space:]')"
+    [[ "${line_count}" == "2" ]] || fail "expected 2 stub cargo calls for run_e2e.sh, got ${line_count}"
+    local line1 line2
+    line1="$(sed -n '1p' "${log_file}")"
+    line2="$(sed -n '2p' "${log_file}")"
+    [[ "${line1}" == "${REPO_ROOT}"$'\t'"${expected_rf}"$'\t'*e2e_bench* ]] || fail "run_e2e.sh e2e_bench RUSTFLAGS mismatch: got '${line1}', expected '${expected_rf}'"
+    [[ "${line2}" == "${E2E_DIR}"$'\t'"${expected_rf}"$'\t'*--features\ pingora* ]] || fail "run_e2e.sh e2e_servers RUSTFLAGS mismatch: got '${line2}', expected '${expected_rf}'"
+}
+
+check_e2e_rustflags "" "-C target-cpu=native"
+check_e2e_rustflags "-D warnings" "-D warnings -C target-cpu=native"
+check_e2e_rustflags "-C target-cpu=x86-64-v3" "-C target-cpu=x86-64-v3"
+check_e2e_rustflags "-C target-feature=+avx2" "-C target-feature=+avx2"
+pass "run_e2e.sh offline stub-cargo RUSTFLAGS propagation verified"
+
+# 5. Offline compile and smoke run of default std-tcp-baseline target (zero external crates needed)
 rustc --edition 2024 -O "${E2E_DIR}/src/main.rs" -o "${TMP_BIN}" || fail "rustc offline compile failed for e2e_servers/src/main.rs"
 "${TMP_BIN}" --iters 4 --concurrency 2 --json | python3 -B -c '
 import json, sys
@@ -55,9 +124,46 @@ assert doc["schema_version"] == 1
 assert len(doc["stacks"]) == 1
 s = doc["stacks"][0]
 assert s["stack"] == "std-tcp-baseline"
+assert s["load_mode"] == "closed-loop"
+assert s["isolation"] == "subprocess"
 assert s["requests"] == 8
 assert s["rps"] > 0
 assert "pss_kib" in s and "p999_us" in s and "max_us" in s
+assert "server_rss_kib" in s and "server_pss_kib" in s
+assert "client_rss_kib" in s and "client_pss_kib" in s
 assert s["max_us"] >= s["p999_us"] >= s["p99_us"]
 ' || fail "e2e_servers offline smoke run failed"
-pass "e2e_servers offline build & JSON output verified"
+"${TMP_BIN}" --iters 4 --concurrency 2 --target-rps 200 --json | python3 -B -c '
+import json, sys
+doc = json.load(sys.stdin)
+s = doc["stacks"][0]
+assert s["load_mode"] == "open-loop"
+assert s["isolation"] == "subprocess"
+assert s["requests"] == 8
+assert s["max_us"] >= s["p999_us"] >= s["p99_us"] >= s["p95_us"]
+' || fail "e2e_servers open-loop smoke run failed"
+python3 -B - "${SCRIPT_DIR}/sources.json" <<'PY' || fail "sources.json missing required server/codec competitor pins"
+import json, re, sys
+data = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+by_name = {c["name"]: c for c in data.get("competitors", [])}
+for req in ("uWebSockets", "quiche", "zlib-ng", "brotli", "zstd"):
+    assert req in by_name, f"missing competitor in sources.json: {req}"
+    assert re.fullmatch(r"[0-9a-f]{40}", by_name[req].get("ref", "")), f"invalid sha for {req}"
+PY
+pass "e2e_servers offline build, subprocess isolation, open-loop latency, and sources.json pins verified"
+
+# 6. Optional online/cached feature compile check (--check-features)
+if [[ "${CHECK_FEATURES}" -eq 1 ]]; then
+    had_lock=0
+    [[ -f "${E2E_DIR}/Cargo.lock" ]] && had_lock=1
+    IFS=',' read -r -a feats <<< "${CHECK_FEATURES_LIST}"
+    for feat in "${feats[@]}"; do
+        [[ -n "${feat}" ]] || continue
+        (cd "${E2E_DIR}" && cargo check --target-dir "${TMP_WORK}/target" --features "${feat}") || {
+            [[ "${had_lock}" -eq 0 ]] && rm -f "${E2E_DIR}/Cargo.lock"
+            fail "cargo check --features ${feat} failed for e2e_servers"
+        }
+        pass "e2e_servers --check-features verified: ${feat}"
+    done
+    [[ "${had_lock}" -eq 0 ]] && rm -f "${E2E_DIR}/Cargo.lock"
+fi

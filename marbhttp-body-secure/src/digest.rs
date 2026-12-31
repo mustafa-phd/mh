@@ -401,4 +401,46 @@ impl<R: std::io::Read> std::io::Read for VerifyDigestReader<R> {
         }
         Ok(0)
     }
+
+    fn read_vectored(&mut self, bufs: &mut [std::io::IoSliceMut<'_>]) -> std::io::Result<usize> {
+        if let Some(e) = self.latched_err {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e));
+        }
+        if bufs.iter().all(|b| b.is_empty()) {
+            return Ok(0);
+        }
+        let n = match self.inner.read_vectored(bufs) {
+            Ok(n) => n,
+            Err(e) => {
+                if !matches!(e.kind(), std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock) {
+                    self.verifier = None;
+                    self.latched_err = Some(DigestVerifyError::StreamAborted);
+                }
+                return Err(e);
+            }
+        };
+        if n > 0 {
+            if let Some(ref mut v) = self.verifier {
+                let mut rem = n;
+                for b in bufs.iter() {
+                    if rem == 0 {
+                        break;
+                    }
+                    let take = rem.min(b.len());
+                    if take > 0 {
+                        v.update(&b[..take]);
+                        rem -= take;
+                    }
+                }
+            }
+            return Ok(n);
+        }
+        if let Some(v) = self.verifier.take()
+            && let Err(e) = v.verify()
+        {
+            self.latched_err = Some(e);
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e));
+        }
+        Ok(0)
+    }
 }

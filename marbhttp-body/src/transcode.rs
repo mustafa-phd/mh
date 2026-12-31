@@ -618,7 +618,7 @@ mod alloc_transcode {
                     let (mut in_pos, mut out_pos) = (0usize, 0usize);
                     loop {
                         // 1. Drain any decoded bytes from `mid` into `enc` -> `output`.
-                        if !mid.is_empty() || *dec_done {
+                        while !mid.is_empty() || *dec_done {
                             let ep = enc.process(mid.readable(), &mut output[out_pos..], *dec_done).inspect_err(|&e| *err = Some(e))?;
                             mid.consume(ep.consumed);
                             out_pos += ep.produced;
@@ -629,14 +629,8 @@ mod alloc_transcode {
                                 }
                                 return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: true });
                             }
-                            if out_pos == output.len() || (!mid.is_empty() && ep.consumed == 0 && ep.produced == 0) {
+                            if out_pos == output.len() || (ep.consumed == 0 && ep.produced == 0) {
                                 return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: false });
-                            }
-                            if *dec_done {
-                                if ep.consumed == 0 && ep.produced == 0 {
-                                    return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: false });
-                                }
-                                continue;
                             }
                         }
 
@@ -705,8 +699,7 @@ mod alloc_transcode {
                 TranscoderMode::Pipeline { dec, enc, mid, dec_done, err } => {
                     dec.reset();
                     enc.reset();
-                    mid.pos = 0;
-                    mid.filled = 0;
+                    mid.reset();
                     *dec_done = false;
                     *err = None;
                 }

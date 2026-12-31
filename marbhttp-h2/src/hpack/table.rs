@@ -518,11 +518,6 @@ impl HeaderBlockScratch {
         Some(parts)
     }
 
-    #[inline(always)]
-    pub(crate) fn h2c_try_inline_parts_mut(&mut self) -> Option<FieldBlockInlineParts<'_>> {
-        self.block.try_inline_parts_mut()
-    }
-
     #[cold]
     #[inline(never)]
     pub(crate) fn promote_h2c_to_heap(&mut self, buf_len: usize, hdr_len: usize, extra_buf: usize, extra_hdrs: usize) {

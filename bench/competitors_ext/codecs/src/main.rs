@@ -1,6 +1,7 @@
 use marbhttp_body::codec::{BrotliDecoder, BrotliEncoder, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, StreamCodec, ZlibDecoder, ZlibEncoder, ZstdDecoder, ZstdEncoder};
 use std::fmt::Write as _;
 use std::hint::black_box;
+use std::io::Write as _;
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -31,6 +32,7 @@ struct Row {
 enum CorpusKind {
     Json,
     Web,
+    Mixed,
 }
 
 impl CorpusKind {
@@ -38,25 +40,40 @@ impl CorpusKind {
         match self {
             Self::Json => "json",
             Self::Web => "web",
+            Self::Mixed => "mixed",
         }
     }
 }
 
 fn make_payload(target_len: usize, corpus: CorpusKind) -> Vec<u8> {
-    const JSON_SAMPLE: &[u8] = br#"{"id":1042,"method":"GET","path":"/api/v2/items","status":200,"headers":{"content-type":"application/json","cache-control":"public, max-age=3600","etag":"\"v1-9f8e7d6c\""},"items":[{"sku":"MH-001","qty":3,"price_cents":1999,"tags":["http","fast","zero-alloc"]},{"sku":"MH-002","qty":1,"price_cents":499,"tags":["zstd","brotli","gzip"]}]}\n"#;
-    const WEB_SAMPLE: &[u8] = br#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>marbhttp web response</title><style>:root{--fg:#111;--bg:#fff}body{color:var(--fg);background:var(--bg);font:16px/1.5 system-ui}.grid{display:grid;gap:12px}</style></head><body><section class="grid"><article data-id="1042"><h2>HTTP Content-Encoding Benchmark</h2><p>Mixed HTML markup, inline CSS rules, script metadata, and JSON API payloads representative of real web traffic.</p><script type="application/json">{"status":200,"cache":"public, max-age=3600","codecs":["gzip","br","zstd"]}</script></article></section></body></html>\n"#;
-    let sample = match corpus {
-        CorpusKind::Json => JSON_SAMPLE,
-        CorpusKind::Web => WEB_SAMPLE,
+    const JSON_BLOCKS: &[&[u8]] = &[
+        br#"{"id":1042,"method":"GET","path":"/api/v2/items","status":200,"headers":{"content-type":"application/json","cache-control":"public, max-age=3600","etag":"\"v1-9f8e7d6c\""},"items":[{"sku":"MH-001","qty":3,"price_cents":1999,"tags":["http","fast","zero-alloc"]},{"sku":"MH-002","qty":1,"price_cents":499,"tags":["zstd","brotli","gzip"]}]}"#,
+        br#"{"event":"order.updated","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","region":"us-west-2","latency_ms":14.72,"currency":"USD","totals":{"subtotal":4890,"tax":412,"shipping":0,"grand":5302},"flags":{"express":true,"verified":true,"retryable":false}}"#,
+        br#"{"metrics":{"p50_us":82.4,"p95_us":194.1,"p99_us":412.8,"rss_kib":18432,"active_streams":128},"nodes":["edge-iad-01","edge-fra-04","edge-nrt-02"],"window_sec":60}"#,
+    ];
+    const WEB_HTML: &[u8] = br#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>marbhttp Edge Gateway Dashboard</title><link rel="preload" as="style" href="/assets/app.css"></head><body><header class="topbar"><nav aria-label="Primary"><a href="/overview">Overview</a><a href="/routes">Routes</a><a href="/telemetry">Telemetry</a></nav></header><main class="grid"><article data-region="us-east-1"><h1>HTTP Content-Encoding Pipeline</h1><p>Streaming RFC 9110 framing with bounded decompression guards, zero-copy span parsing, and adaptive SIMD scanning across x86-64 and AArch64 targets.</p></article></main></body></html>"#;
+    const WEB_CSS: &[u8] = br#":root{--fg:#0f172a;--bg:#f8fafc;--accent:#2563eb;--muted:#64748b;--radius:10px}*{box-sizing:border-box}body{margin:0;color:var(--fg);background:var(--bg);font:15px/1.55 ui-sans-serif,system-ui,-apple-system,sans-serif}.topbar{display:flex;align-items:center;justify-content:space-between;padding:12px 20px;border-bottom:1px solid #e2e8f0}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px;padding:24px}@media(prefers-color-scheme:dark){:root{--fg:#e2e8f0;--bg:#0b1120}}"#;
+    const WEB_JS: &[u8] = br#"export async function fetchMetrics(endpoint,opts={}){const ctrl=new AbortController();const timer=setTimeout(()=>ctrl.abort(),opts.timeoutMs??4000);try{const res=await fetch(endpoint,{headers:{"accept":"application/json","x-client-rev":"2026.12"},signal:ctrl.signal});if(!res.ok)throw new Error(`HTTP ${res.status}`);const body=await res.json();return Object.freeze({ts:Date.now(),items:body.items??[],etag:res.headers.get("etag")});}finally{clearTimeout(timer);}}"#;
+    const HTTP_WIRE_BLOCK: &[u8] = br#"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: public, max-age=300, stale-while-revalidate=60\r\nCDN-Cache-Control: max-age=1200\r\nVary: Accept-Encoding, Origin\r\nStrict-Transport-Security: max-age=63072000; includeSubDomains; preload\r\nX-Request-Id: req-7f9c2a1b4d8e\r\n\r\n"#;
+
+    let blocks: &[&[u8]] = match corpus {
+        CorpusKind::Json => JSON_BLOCKS,
+        CorpusKind::Web => &[WEB_HTML, WEB_CSS, WEB_JS, JSON_BLOCKS[0]],
+        CorpusKind::Mixed => &[HTTP_WIRE_BLOCK, WEB_HTML, WEB_CSS, WEB_JS, JSON_BLOCKS[0], JSON_BLOCKS[1], JSON_BLOCKS[2]],
     };
     let mut out = Vec::with_capacity(target_len);
     let mut idx = 0usize;
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
     while out.len() < target_len {
-        let take = (target_len - out.len()).min(sample.len());
-        out.extend_from_slice(&sample[..take]);
-        if out.len() + 8 <= target_len {
-            let tag = format!("{idx:08}");
-            out.extend_from_slice(tag.as_bytes());
+        let block = blocks[idx % blocks.len()];
+        let take = (target_len - out.len()).min(block.len());
+        out.extend_from_slice(&block[..take]);
+        if out.len() + 20 <= target_len {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            let mixed = state.wrapping_mul(0x2545_f491_4f6c_dd1d);
+            let _ = write!(out, "\n/*blk={idx:04x}:{mixed:08x}*/\n");
         }
         idx += 1;
     }
@@ -249,8 +266,9 @@ fn main() -> ExitCode {
             "--corpus" => match args.next().as_deref() {
                 Some("json") => corpus = CorpusKind::Json,
                 Some("web") => corpus = CorpusKind::Web,
+                Some("mixed") => corpus = CorpusKind::Mixed,
                 other => {
-                    eprintln!("invalid --corpus value: {other:?} (expected json|web)");
+                    eprintln!("invalid --corpus value: {other:?} (expected json|web|mixed)");
                     return ExitCode::FAILURE;
                 }
             },
@@ -264,7 +282,7 @@ fn main() -> ExitCode {
                 }
             }
             "-h" | "--help" => {
-                println!("Usage: codecs-ext-bench [--iters N] [--corpus json|web] [--self-test] [--json | --tsv]");
+                println!("Usage: codecs-ext-bench [--iters N] [--corpus json|web|mixed] [--self-test] [--json | --tsv]");
                 return ExitCode::SUCCESS;
             }
             other => {

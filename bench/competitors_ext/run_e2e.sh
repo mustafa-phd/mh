@@ -26,8 +26,8 @@ Options:
 EOF
 }
 
-# shellcheck source=bench/competitors_ext/common.sh
-source "${SCRIPT_DIR}/common.sh"
+# shellcheck source=scripts/_bench_gate_common.sh
+source "${REPO_ROOT}/scripts/_bench_gate_common.sh"
 
 run_e2e_main() {
     local iters="200"
@@ -60,7 +60,7 @@ run_e2e_main() {
     [[ -n "${rattle_flag}" ]] && mh_args+=("${rattle_flag}")
 
     local rustflags
-    rustflags="$(native_rustflags "${RUSTFLAGS:-}")"
+    rustflags="$(gate_native_rustflags "${RUSTFLAGS:-}")"
 
     (cd "${REPO_ROOT}" && RUSTFLAGS="${rustflags}" cargo run --release -p bench --bin e2e_bench -- "${mh_args[@]}")
 
@@ -71,8 +71,8 @@ run_e2e_main() {
     fi
 
     if [[ "${run_uws}" -eq 1 ]]; then
-        if [[ -x "${SCRIPT_DIR}/run_c_competitors.sh" ]]; then
-            bash "${SCRIPT_DIR}/run_c_competitors.sh" --only uWebSockets
+        if [[ -x "${SCRIPT_DIR}/run_all.sh" ]]; then
+            bash "${SCRIPT_DIR}/run_all.sh" --only uWebSockets
         else
             echo "[SKIP] uWebSockets runner not available" >&2
         fi

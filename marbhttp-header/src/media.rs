@@ -1437,6 +1437,15 @@ fn score_media_many_params<'a, B: BucketIndex>(mr: &MediaRange<'_>, buckets: &B,
     }
 }
 #[inline(always)]
+fn match_single_param(ek: &[u8], ev: &[u8], cand_params: &[u8]) -> bool {
+    for (ck, cv) in (MediaParamsIter { rest: cand_params }) {
+        if eq_ci(ek, ck) {
+            return param_val_eq(cv, ev);
+        }
+    }
+    false
+}
+#[inline(always)]
 fn score_media_dispatch<'a, B: BucketIndex>(mr: &MediaRange<'_>, buckets: &B, scores: &mut [(u16, u16)], get: impl Fn(usize) -> (&'a [u8], &'a [u8], &'a [u8])) {
     let (rsp, rq) = (mr.specificity + 1, mr.q);
     let ms = MediaScore { rsp, rq, new_q: if rq == 0 { u16::MAX } else { rq } };
@@ -1445,6 +1454,10 @@ fn score_media_dispatch<'a, B: BucketIndex>(mr: &MediaRange<'_>, buckets: &B, sc
     } else {
         match parse_params_small4(mr.params) {
             SmallParams::Conflict => {}
+            SmallParams::Inline { entries, len: 1 } => {
+                let (ek, ev) = entries[0];
+                score_media_core(mr, buckets, scores, ms, get, |cp| !cp.is_empty() && (mr.params == cp || match_single_param(ek, ev, cp)));
+            }
             SmallParams::Inline { entries, len } => {
                 let entries = &entries[..len];
                 score_media_core(mr, buckets, scores, ms, get, |cp| !cp.is_empty() && (mr.params == cp || match_small4(entries, cp)));
@@ -1502,7 +1515,7 @@ fn score_lang_range_offered(lr: &LanguageRange<'_>, offered: &OfferedLanguages<'
 }
 #[derive(Copy, Clone, Debug)]
 struct MediaRangeSpan {
-    /// Bits 0..12: `ty_off` (0..4095), bits 12..16: `p_cnt` (0..7) | `base_spec` (2 bits) packed across w0/w1/w2.
+    /// Packed 48-bit span: `ty_off` (11b), `ty_len` (5b), `sub_len` (6b), `q` (10b), `base_spec` (2b), `p_cnt` (4b), `params_len` (7b), `params_delta` (3b).
     w0: u16,
     w1: u16,
     w2: u16,
@@ -1528,31 +1541,31 @@ impl MediaRangeSpan {
             }
             d - 1
         };
-        if ty_off >= 4096 || ty_len >= 64 || sub_len >= 128 || params_len >= 32 || p_cnt >= 8 || r.q > 1000 {
+        if ty_off >= 2048 || ty_len >= 32 || sub_len >= 64 || params_len >= 128 || p_cnt >= 16 || r.q > 1000 {
             return None;
         }
-        // w0 (16b): ty_off (12b) | base_spec (2b) | p_cnt_lo (2b)
-        // w1 (16b): q (10b) | ty_len (6b)
-        // w2 (16b): sub_len (7b) | params_len (5b) | params_delta (3b) | p_cnt_hi (1b)
-        let w0 = (ty_off as u16) | ((base_spec as u16) << 12) | (((p_cnt & 3) as u16) << 14);
-        let w1 = r.q | ((ty_len as u16) << 10);
-        let w2 = (sub_len as u16) | ((params_len as u16) << 7) | ((params_delta as u16) << 12) | (((p_cnt >> 2) as u16) << 15);
+        // w0 (16b): ty_off (11b) | base_spec (2b) | p_cnt_lo (3b)
+        // w1 (16b): q (10b) | ty_len (5b) | p_cnt_hi (1b)
+        // w2 (16b): sub_len (6b) | params_len (7b) | params_delta (3b)
+        let w0 = (ty_off as u16) | ((base_spec as u16) << 11) | (((p_cnt & 7) as u16) << 13);
+        let w1 = r.q | ((ty_len as u16) << 10) | (((p_cnt >> 3) as u16) << 15);
+        let w2 = (sub_len as u16) | ((params_len as u16) << 6) | ((params_delta as u16) << 13);
         Some(Self { w0, w1, w2 })
     }
     #[inline(always)]
     fn resolve<'a>(&self, raw: &'a [u8]) -> MediaRange<'a> {
-        let to = (self.w0 & 0x0FFF) as usize;
-        let base_spec = (self.w0 >> 12) & 3;
-        let p_cnt = ((self.w0 >> 14) & 3) | ((self.w2 >> 15) << 2);
+        let to = (self.w0 & 0x07FF) as usize;
+        let base_spec = (self.w0 >> 11) & 3;
+        let p_cnt = ((self.w0 >> 13) & 7) | ((self.w1 >> 15) << 3);
         let q = self.w1 & 0x03FF;
-        let tl = (self.w1 >> 10) as usize;
-        let sl = (self.w2 & 0x7F) as usize;
-        let pl = ((self.w2 >> 7) & 0x1F) as usize;
+        let tl = ((self.w1 >> 10) & 0x1F) as usize;
+        let sl = (self.w2 & 0x3F) as usize;
+        let pl = ((self.w2 >> 6) & 0x7F) as usize;
         let so = to + tl + 1;
         let params = if pl == 0 {
             b"".as_slice()
         } else {
-            let po = so + sl + (((self.w2 >> 12) & 7) as usize) + 1;
+            let po = so + sl + (((self.w2 >> 13) & 7) as usize) + 1;
             &raw[po..po + pl]
         };
         MediaRange { ty: &raw[to..to + tl], subtype: &raw[so..so + sl], q, params, specificity: (base_spec << 8) | p_cnt }
