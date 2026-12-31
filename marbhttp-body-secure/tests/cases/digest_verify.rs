@@ -323,18 +323,12 @@ fn digest_verifier_rejects_oversized_invalid_base64_as_invalid_base64() {
 #[test]
 fn secure_sse_body_and_body_sse_compose_with_timeout_and_verify_digest() {
     extern crate alloc;
+    use crate::clock::CountingClock;
     use alloc::vec;
     use alloc::vec::Vec;
     use core::time::Duration;
     use marbhttp_body_secure::sse::{SecureBodySse, SecureSseBody, SecureSseConfig, SecureSseEncoder, SecureSseEventDecoder};
-    use marbhttp_body_secure::{BodyClock, BodyTimeoutConfig, DigestBody, SseBodyItem, TimeoutBody};
-
-    struct FixedClock(u64);
-    impl BodyClock for FixedClock {
-        fn now(&self) -> Duration {
-            Duration::from_millis(self.0)
-        }
-    }
+    use marbhttp_body_secure::{BodyTimeoutConfig, DigestBody, SseBodyItem, TimeoutBody};
 
     let items = vec![SseBodyItem::keep_alive(), SseBodyItem::data(b"secure-msg")];
     let enc = SecureSseEncoder::new(SecureSseConfig::new());
@@ -350,7 +344,9 @@ fn secure_sse_body_and_body_sse_compose_with_timeout_and_verify_digest() {
     }
     let cd = ContentDigest::parse(&cd_hdr).unwrap();
     let verified = VerifyDigestBody::from_content_digest(Full::new(wire.as_slice()), &cd).unwrap();
-    let timed = TimeoutBody::new(verified, BodyTimeoutConfig::new(), FixedClock(100));
+    let clk = CountingClock::new(0);
+    clk.advance(Duration::from_millis(100));
+    let timed = TimeoutBody::new(verified, BodyTimeoutConfig::new(), &clk);
     let mut dec = SecureBodySse::new(timed, SecureSseEventDecoder::new(SecureSseConfig::new()));
     let ev = dec.next_event().unwrap().unwrap();
     assert_eq!(ev.data, b"secure-msg");

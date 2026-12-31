@@ -1,20 +1,9 @@
 //! HeaderMap and RFC 9651 Structured Field Values integration tests.
 
+use crate::common::mk_pairs as pack_hdrs;
 use crate::enc;
 
 use enc::enc_with;
-
-fn pack_hdrs(pairs: &[(&[u8], &[u8])]) -> (Vec<u8>, Vec<marbhttp_header_secure::Header>) {
-    let (mut raw, mut hs) = (Vec::new(), Vec::with_capacity(pairs.len()));
-    for &(k, v) in pairs {
-        let no = raw.len() as u32;
-        raw.extend_from_slice(k);
-        let vo = raw.len() as u32;
-        raw.extend_from_slice(v);
-        hs.push(marbhttp_header_secure::Header { name: marbhttp_header_secure::Span { off: no, len: k.len() as u32 }, value: marbhttp_header_secure::Span { off: vo, len: v.len() as u32 } });
-    }
-    (raw, hs)
-}
 
 type ReqSpans = (marbhttp_header_secure::Span, Option<marbhttp_header_secure::Span>, Option<marbhttp_header_secure::Span>, Option<marbhttp_header_secure::Span>);
 

@@ -5,6 +5,10 @@ use crate::io_err;
 #[cfg(feature = "std")]
 use crate::scripted_reader;
 
+#[cfg(feature = "std")]
+use crate::io_err::read_to_vec;
+#[cfg(feature = "std")]
+use crate::std_helpers::{bw, mk_br};
 use common::*;
 use hash_util::assert_hash_eq;
 #[cfg(feature = "std")]
@@ -34,14 +38,6 @@ fn build_chunks(sizes: &[usize], fill: impl Fn(usize, usize) -> u8, ext: impl Fn
     (wire, expected)
 }
 #[cfg(feature = "std")]
-fn bw<W: Write>(w: W, f: Framing) -> BodyWriter<W> {
-    BodyWriter::new(w, BodyEncoder::new(f))
-}
-#[cfg(feature = "std")]
-fn mk_br<R: Read, const N: usize>(r: R, f: Framing, cfg: BodyConfig) -> BodyReader<R, BodyConfig, N> {
-    BodyReader::new(r, bd(f, cfg))
-}
-#[cfg(feature = "std")]
 fn mk_br_pre<const N: usize>(r: &'static [u8], f: Framing, pre: &[u8]) -> BodyReader<Cursor<&'static [u8]>, BodyConfig, N> {
     BodyReader::with_prefill(Cursor::new(r), bd(f, BodyConfig::new()), pre)
 }
@@ -52,22 +48,12 @@ fn collect_remaining<R: Read, P: BodyPolicy, const BUF: usize>(reader: BodyReade
     rem
 }
 #[cfg(feature = "std")]
-fn read_to_vec(r: &mut impl Read) -> Vec<u8> {
-    let mut out = Vec::new();
-    r.read_to_end(&mut out).unwrap();
-    out
-}
-#[cfg(feature = "std")]
 fn read_all(r: &mut dyn Read, buf: &mut [u8]) -> Vec<u8> {
     let mut dst = Vec::new();
     while let Ok(n @ 1..) = r.read(buf) {
         dst.extend_from_slice(&buf[..n]);
     }
     dst
-}
-#[cfg(feature = "std")]
-fn drip_reader(data: &[u8], step: usize) -> ScriptedReader {
-    ScriptedReader::new(data.chunks(step).map(|c| Ok(c.to_vec())).collect::<Vec<_>>())
 }
 #[cfg(feature = "std")]
 fn flaky_reader(data: &[u8], chunk_size: usize) -> ScriptedReader {
@@ -77,22 +63,6 @@ fn flaky_reader(data: &[u8], chunk_size: usize) -> ScriptedReader {
         steps.push(Ok(c.to_vec()));
     }
     ScriptedReader::new(steps)
-}
-#[cfg(feature = "std")]
-struct ShortWriter {
-    out: Vec<u8>,
-    max_write: usize,
-}
-#[cfg(feature = "std")]
-impl Write for ShortWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let n = buf.len().min(self.max_write);
-        self.out.extend_from_slice(&buf[..n]);
-        Ok(n)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 fn parse_raw_http_head(raw: &[u8]) -> (u8, u16, Vec<SpanHeader>, usize) {
@@ -811,7 +781,7 @@ fn atomic_resumable_split_trailers_inplace_and_expect100() {
 #[test]
 fn body_reader_preserves_trailers_and_take_trailers() {
     let wire = b"5\r\nhello\r\n0\r\nX-Digest: sha256=abc\r\nServer-Timing: db;dur=5\r\n\r\nGET /next HTTP/1.1\r\n";
-    let mut reader = mk_br::<_, 4096>(drip_reader(wire, 7), F::Chunked, BodyConfig::new());
+    let mut reader = mk_br::<_, 4096>(ScriptedReader::drip(wire, 7), F::Chunked, BodyConfig::new());
     assert_eq!(read_to_vec(&mut reader), b"hello");
     assert_eq!(reader.trailers(), &[(b"X-Digest".to_vec(), b"sha256=abc".to_vec()), (b"Server-Timing".to_vec(), b"db;dur=5".to_vec())]);
     assert!(reader.take_trailers().len() == 2 && reader.trailers().is_empty() && collect_remaining(reader) == b"GET /next HTTP/1.1\r\n");
@@ -851,7 +821,7 @@ fn body_reader_with_prefill_le_and_gt_buf_preserves_order() {
 #[test]
 fn body_reader_drain_keep_alive_pipelined_and_edge_cases() {
     let wire = b"5\r\nhello\r\n5\r\nworld\r\n0\r\nX-T: 1\r\n\r\nGET /keepalive HTTP/1.1\r\n";
-    let mut reader = mk_br::<_, 4096>(drip_reader(wire, 9), F::Chunked, BodyConfig::new());
+    let mut reader = mk_br::<_, 4096>(ScriptedReader::drip(wire, 9), F::Chunked, BodyConfig::new());
     let mut first = [0u8; 3];
     assert_eq!((reader.read(&mut first).unwrap(), &first), (3, b"hel"));
     assert!(reader.drain(128).unwrap() && reader.decoder().can_keep_alive() && collect_remaining(reader) == b"GET /keepalive HTTP/1.1\r\n");
@@ -974,7 +944,7 @@ fn body_reader_chunked_cl_close_delimited_pipelining_and_tiny_reads() {
 #[cfg(feature = "std")]
 #[test]
 fn body_writer_chunked_cl_short_writes_and_trailers() {
-    let mut w = bw(ShortWriter { out: Vec::new(), max_write: 3 }, F::Chunked);
+    let mut w = bw(crate::short_writer::ShortWriter::new(3), F::Chunked);
     w.write_all(b"hello").unwrap();
     w.write_all(b" world").unwrap();
     w.flush().unwrap();
@@ -1277,7 +1247,7 @@ fn decode_chunked_truncated_oversized_chunk_under_100kib_returns_body_too_large(
 #[test]
 fn body_reader_next_frame_coalesces_buffered_chunks_and_handles_spill_cap() {
     let wire = b"1\r\na\r\n1\r\nb\r\n1\r\nc\r\n1\r\nd\r\n1\r\ne\r\n0\r\nX-T: ok\r\n\r\n";
-    let mut reader = mk_br::<_, 64>(drip_reader(wire, usize::MAX), F::Chunked, BodyConfig::new());
+    let mut reader = mk_br::<_, 64>(ScriptedReader::drip(wire, usize::MAX), F::Chunked, BodyConfig::new());
     assert_eq!(
         (reader.next_frame().unwrap(), reader.next_frame().unwrap(), reader.next_frame().unwrap(), reader.into_inner().0.calls),
         (Some(BodyFrame::Data(b"abcde".to_vec())), Some(BodyFrame::Trailers(vec![(b"X-T".to_vec(), b"ok".to_vec())])), None, 1)

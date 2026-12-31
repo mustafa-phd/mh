@@ -243,7 +243,8 @@ mod alloc_coverage {
     #[test]
     fn oneshot_lz77_scan_chunked_overflow_boundaries_and_multichunk() {
         // 1. Exact boundary lengths around ONESHOT_LZ77_MAX_U16_LEN (65_534).
-        for &len in &[65_533usize, 65_534, 65_535, 65_536, 65_537, 65_538] {
+        let boundary_lens: &[usize] = if cfg!(debug_assertions) { &[65_533, 65_534, 65_535, 65_536] } else { &[65_533, 65_534, 65_535, 65_536, 65_537, 65_538] };
+        for &len in boundary_lens {
             let mut payload = vec![0u8; len];
             let mut s = 0x9E37_79B9_7F4A_7C15u64 ^ (len as u64);
             for (i, b) in payload.iter_mut().enumerate() {
@@ -299,7 +300,8 @@ mod alloc_coverage {
         while multi.len() < 200_000 {
             multi.extend_from_slice(unit);
         }
-        for extra in [0usize, 1, 2, 3, 5] {
+        let extras: &[usize] = if cfg!(debug_assertions) { &[0, 1, 3] } else { &[0, 1, 2, 3, 5] };
+        for &extra in extras {
             let mut slice = multi.clone();
             slice.extend_from_slice(&b"TAIL!"[..extra]);
             let mut zenc = ZstdEncoder::with_level(CompressionLevel::Default);

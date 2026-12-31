@@ -1,9 +1,17 @@
+#[path = "../../../marbhttp-header-secure/tests/common/no_claim.rs"]
+mod no_claim;
+pub use no_claim::NoClaimSink;
+
 use marbhttp_h2::*;
 
 pub const STATUS_200: &[(&[u8], &[u8])] = &[(b":status", b"200")];
 
 pub fn srv() -> H2Connection {
     H2Connection::new(H2Config::new())
+}
+
+pub fn srv_max_streams(max_streams: u32) -> H2Connection {
+    H2Connection::new(H2Config::new().with_max_concurrent_streams(max_streams))
 }
 
 pub fn cli() -> H2Connection {

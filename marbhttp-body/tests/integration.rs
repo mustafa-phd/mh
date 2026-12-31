@@ -2,12 +2,17 @@
 extern crate alloc;
 
 #[cfg(feature = "alloc")]
+#[path = "common/bit_writer.rs"]
+mod bit_writer;
+#[cfg(feature = "alloc")]
 #[path = "common/body_drain.rs"]
 mod body_drain;
 #[cfg(feature = "alloc")]
 #[path = "common/codec_driver.rs"]
 mod codec_driver;
 mod common;
+#[path = "../../marbhttp-header-secure/tests/common/counting_sink.rs"]
+mod counting_sink;
 #[cfg(feature = "std")]
 #[path = "common/counting_writer.rs"]
 mod counting_writer;
@@ -31,6 +36,12 @@ mod mp_common;
 #[cfg(feature = "std")]
 #[path = "common/scripted_reader.rs"]
 mod scripted_reader;
+#[cfg(feature = "std")]
+#[path = "common/short_writer.rs"]
+mod short_writer;
+#[cfg(feature = "std")]
+#[path = "common/std_helpers.rs"]
+mod std_helpers;
 #[path = "common/test_sink.rs"]
 mod test_sink;
 
