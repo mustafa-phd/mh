@@ -470,3 +470,194 @@ fn http_sig_rfc9421_parse_encode_and_signature_base() {
     assert_eq!(parse_signature(b"sig1=\"not-bytes\"").next().unwrap(), Err(HttpSigError::InvalidSignature));
     assert!(parse_signature_input(b"sig1=42").next().unwrap().is_err());
 }
+
+#[test]
+fn http_sig_duplicate_label_last_wins() {
+    let raw_inp = b"sig1=(\"@method\");created=100;keyid=\"old\", sig2=(\"host\");created=200, sig1=(\"@method\" \"host\");created=300;keyid=\"new\"";
+    let inp = SignatureInput::parse(raw_inp).unwrap();
+    assert_eq!(inp.len(), 3);
+    let sig1 = inp.get(b"sig1").unwrap();
+    assert_eq!(sig1.params.created, Some(300));
+    assert_eq!(sig1.params.keyid, Some(b"new".as_slice()));
+    let comps: Vec<_> = sig1.components().collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(comps, [ComponentId::derived(DerivedComponent::Method), ComponentId::field(b"host")]);
+    assert_eq!(inp.get(b"sig2").unwrap().params.created, Some(200));
+    assert!(inp.get(b"missing").is_none());
+
+    let raw_sig = b"sig1=:AQID:, sig2=:BAUG:, sig1=:BwgJ:, sig1=:CgsM:";
+    let sig = Signature::parse(raw_sig).unwrap();
+    assert_eq!(sig.len(), 4);
+    let s1 = sig.get(b"sig1").unwrap();
+    let mut out = [0u8; 8];
+    let n = s1.decode_bytes_into(&mut out).unwrap();
+    assert_eq!(&out[..n], b"\x0a\x0b\x0c");
+    let s2 = sig.get(b"sig2").unwrap();
+    let n2 = s2.decode_bytes_into(&mut out).unwrap();
+    assert_eq!(&out[..n2], b"\x04\x05\x06");
+}
+
+#[test]
+fn http_sig_parsed_sfv_strings_no_double_escape_and_param_order_preservation() {
+    // Non-canonical parameter order, unknown extension parameters, and escaped quotes/backslashes in both component and signature params.
+    let raw_inp = br#"sig1=("@query-param";name="a\"b\\c" "example-dict";req;key="k\"1\\2");keyid="kid\"1\\2";ext="v\"x\\y";created=1618884473;custom=42;flag;nonce="n\"1";alg="ed\"25519";tag="t\\1""#;
+    let parsed = SignatureInput::parse(raw_inp).unwrap();
+    let entry = parsed.get(b"sig1").unwrap();
+    let comps: Vec<_> = entry.components().collect::<Result<Vec<_>, _>>().unwrap();
+
+    // Individual ComponentId::encode must preserve parameter order and avoid double-escaping.
+    let mut cbuf = [0u8; 128];
+    let mut csink = SliceSink::new(&mut cbuf);
+    comps[0].encode(&mut csink).unwrap();
+    assert_eq!(csink.as_slice(), br#""@query-param";name="a\"b\\c""#);
+
+    csink.clear();
+    comps[1].encode(&mut csink).unwrap();
+    assert_eq!(csink.as_slice(), br#""example-dict";req;key="k\"1\\2""#);
+
+    // encode_signature_input with parsed comps + entry.params must round-trip verbatim.
+    let mut ibuf = [0u8; 512];
+    let mut isink = SliceSink::new(&mut ibuf);
+    encode_signature_input(entry.label, &comps, &entry.params, &mut isink).unwrap();
+    assert_eq!(isink.as_slice(), raw_inp);
+
+    // SignatureInputEntry::encode_signature_params must match the exact @signature-params value.
+    let expected_sig_params = &raw_inp[b"sig1=".len()..];
+    let mut pbuf = [0u8; 512];
+    let mut psink = SliceSink::new(&mut pbuf);
+    entry.encode_signature_params(&mut psink).unwrap();
+    assert_eq!(psink.as_slice(), expected_sig_params);
+
+    // Both encode_signature_base(&comps, &entry.params, ...) and entry.encode_signature_base(...) must produce the exact RFC 9421 §2.5 signature base.
+    let expected_base = br#""@query-param";name="a\"b\\c": val1
+"example-dict";req;key="k\"1\\2": val2
+"@signature-params": ("@query-param";name="a\"b\\c" "example-dict";req;key="k\"1\\2");keyid="kid\"1\\2";ext="v\"x\\y";created=1618884473;custom=42;flag;nonce="n\"1";alg="ed\"25519";tag="t\\1""#;
+
+    let resolver = |c: &ComponentId<'_>| match c.name {
+        b"@query-param" => Some(b"val1".as_slice()),
+        b"example-dict" => Some(b"val2".as_slice()),
+        _ => None,
+    };
+
+    let mut bbuf1 = [0u8; 512];
+    let mut bsink1 = SliceSink::new(&mut bbuf1);
+    encode_signature_base(&comps, &entry.params, resolver, &mut bsink1).unwrap();
+    assert_eq!(bsink1.as_slice(), expected_base);
+
+    let mut bbuf2 = [0u8; 512];
+    let mut bsink2 = SliceSink::new(&mut bbuf2);
+    entry.encode_signature_base(resolver, &mut bsink2).unwrap();
+    assert_eq!(bsink2.as_slice(), expected_base);
+
+    // Programmatically constructed unescaped strings still escape cleanly.
+    let prog_comps = [ComponentId::query_param(br#"a"b\c"#), ComponentId::field(b"example-dict").with_key(br#"k"1\2"#).with_req(true)];
+    let prog_params = SignatureParams::new().with_keyid(br#"kid"1\2"#).with_nonce(br#"n"1"#);
+    let mut prog_buf = [0u8; 256];
+    let mut prog_sink = SliceSink::new(&mut prog_buf);
+    encode_signature_input(b"sig1", &prog_comps, &prog_params, &mut prog_sink).unwrap();
+    assert_eq!(prog_sink.as_slice(), br#"sig1=("@query-param";name="a\"b\\c" "example-dict";key="k\"1\\2";req);nonce="n\"1";keyid="kid\"1\\2""#);
+
+    // Mutating one field on a parsed SignatureParams still avoids double-escaping untouched parsed fields while escaping newly assigned ones.
+    let mut mutated_params = entry.params;
+    mutated_params.tag = Some(br#"fresh"tag"#);
+    let mut mbuf = [0u8; 256];
+    let mut msink = SliceSink::new(&mut mbuf);
+    encode_signature_input(b"sig1", &[ComponentId::derived(DerivedComponent::Method)], &mutated_params, &mut msink).unwrap();
+    assert_eq!(msink.as_slice(), br#"sig1=("@method");created=1618884473;nonce="n\"1";alg="ed\"25519";keyid="kid\"1\\2";tag="fresh\"tag""#);
+}
+
+#[test]
+fn http_sig_rejects_crlf_injection_in_resolved_values() {
+    let comps = [ComponentId::derived(DerivedComponent::Method), ComponentId::field(b"host")];
+    let params = SignatureParams::new().with_created(1_618_884_473);
+    let entry = SignatureInput::parse(b"sig1=(\"@method\" \"host\");created=1618884473").unwrap().get(b"sig1").unwrap();
+
+    for bad_val in [b"evil.com\n\"@authority\": spoof".as_slice(), b"evil.com\rspoof".as_slice(), b"evil.com\r\n\"@status\": 200".as_slice()] {
+        let mut buf = [0u8; 256];
+        let mut sink = SliceSink::new(&mut buf);
+        let res = encode_signature_base(
+            &comps,
+            &params,
+            |c| match c.name {
+                b"@method" => Some(b"GET".as_slice()),
+                b"host" => Some(bad_val),
+                _ => None,
+            },
+            &mut sink,
+        );
+        assert_eq!(res, Err(HttpSigError::InvalidComponent));
+        assert!(sink.as_slice().is_empty(), "failed encode_signature_base must roll back sink atomically");
+
+        let res_entry = entry.encode_signature_base(
+            |c| match c.name {
+                b"@method" => Some(b"GET".as_slice()),
+                b"host" => Some(bad_val),
+                _ => None,
+            },
+            &mut sink,
+        );
+        assert_eq!(res_entry, Err(HttpSigError::InvalidComponent));
+        assert!(sink.as_slice().is_empty());
+    }
+
+    // Also test single-byte try_push('\r') and try_push('\n') through encode_signature_base_with.
+    for bad_byte in *b"\r\n" {
+        let mut buf = [0u8; 256];
+        let mut sink = SliceSink::new(&mut buf);
+        let res = encode_signature_base_with(
+            &comps,
+            &params,
+            |c, s| {
+                if c.name == b"@method" {
+                    s.try_extend_from_slice(b"GET")?;
+                } else {
+                    s.try_extend_from_slice(b"example.com")?;
+                    s.try_push(bad_byte)?;
+                }
+                Ok(())
+            },
+            &mut sink,
+        );
+        assert_eq!(res, Err(HttpSigError::InvalidComponent));
+        assert!(sink.as_slice().is_empty());
+    }
+}
+
+#[test]
+fn server_timing_quoted_desc_round_trip_no_double_escape() {
+    // Parsed quoted desc containing escaped quotes and backslashes must round-trip identically without double-escaping.
+    for wire in [br#"db;desc="cache \"miss\"""#.as_slice(), br#"db;dur=12.5;desc="a\\b \"c\"""#.as_slice(), br#"db;desc="token""#.as_slice(), br#"db;desc="""#.as_slice()] {
+        let m = parse_server_timing(wire).next().unwrap().unwrap();
+        assert!(m.desc_quoted);
+        let mut buf = [0u8; 128];
+        let mut sink = SliceSink::new(&mut buf);
+        m.encode(&mut sink).unwrap();
+        assert_eq!(sink.as_slice(), wire);
+
+        // Also via encode_server_timing.
+        sink.clear();
+        encode_server_timing(&[m], &mut sink).unwrap();
+        assert_eq!(sink.as_slice(), wire);
+    }
+
+    // Programmatically constructed unescaped desc must still escape quotes and backslashes cleanly.
+    let prog = ServerTimingMetric::new(b"db").with_desc(br#"cache "miss" \x"#);
+    assert!(!prog.desc_quoted);
+    let mut buf = [0u8; 128];
+    let mut sink = SliceSink::new(&mut buf);
+    prog.encode(&mut sink).unwrap();
+    assert_eq!(sink.as_slice(), br#"db;desc="cache \"miss\" \\x""#);
+
+    // Re-parsing and re-encoding the programmatic output must be idempotent.
+    let reparsed = parse_server_timing(sink.as_slice()).next().unwrap().unwrap();
+    let mut buf2 = [0u8; 128];
+    let mut sink2 = SliceSink::new(&mut buf2);
+    reparsed.encode(&mut sink2).unwrap();
+    assert_eq!(sink2.as_slice(), sink.as_slice());
+
+    // Invalid unescaped quote when desc_quoted is true must be rejected.
+    let bad = ServerTimingMetric { name: b"db", dur: None, desc: Some(br#"unescaped "quote""#), desc_quoted: true };
+    let mut buf3 = [0u8; 64];
+    let mut sink3 = SliceSink::new(&mut buf3);
+    assert_eq!(bad.encode(&mut sink3), Err(ServerTimingError::InvalidParam));
+    assert!(sink3.as_slice().is_empty());
+}
