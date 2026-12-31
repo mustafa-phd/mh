@@ -862,4 +862,295 @@ pub fn qpack_dynamic_table_capacity_valid(
     new_cap <= max_table_cap && referenced_bytes <= new_cap
 }
 
+/// Decodes an RFC 7541 §5.2 HPACK string literal header `(is_huffman, hdr_len, str_len)`
+/// using a 7-bit prefix and verifying `hdr_len + str_len <= buf.len()`,
+/// matching `marbhttp-h2/src/hpack/decode.rs::HpackDecoder`.
+#[total]
+pub fn decode_hpack_string_header_slice(buf: &[u8]) -> Option<(bool, usize, usize)>
+    ensures { length buf.now ≡ 0 → result ≡ None }
+    ensures {
+        (huff hdr slen : _) → result ≡ Some (huff, hdr, slen)
+        → (1 ≤ hdr) × (hdr + slen ≤ length buf.now)
+    }
+{
+    let n = buf.len();
+    if n == 0 {
+        return None;
+    }
+    let huff = (buf[0] & 128) != 0;
+    let (slen_u64, hdr) = match decode_prefixed_int_slice(buf, 7) {
+        Some(pair) => pair,
+        None => return None,
+    };
+    if slen_u64 > (n - hdr) as u64 {
+        None
+    } else {
+        Some((huff, hdr, slen_u64 as usize))
+    }
+}
+
+/// Decodes an RFC 7541 §6.1 HPACK Indexed Header Field (`1xxxxxxx`, 7-bit prefix),
+/// rejecting index `0` or `idx > 61 + dyn_len` and returning `(index, consumed)`,
+/// matching `marbhttp-h2/src/hpack/decode.rs::HpackDecoder`.
+#[total]
+pub fn hpack_indexed_field_bounds(buf: &[u8], dyn_len: usize) -> Option<(usize, usize)>
+    requires { dyn_len ≤ 1048576 }
+    ensures { length buf.now ≡ 0 → result ≡ None }
+    ensures {
+        (idx consumed : ℕ) → result ≡ Some (idx, consumed)
+        → (1 ≤ idx) × (idx ≤ 61 + dyn_len) × (1 ≤ consumed) × (consumed ≤ length buf.now)
+    }
+{
+    if buf.len() == 0 || (buf[0] & 128) == 0 {
+        return None;
+    }
+    let (idx_u64, consumed) = match decode_prefixed_int_slice(buf, 7) {
+        Some(pair) => pair,
+        None => return None,
+    };
+    let limit: u64 = (61 + dyn_len) as u64;
+    if idx_u64 == 0 || idx_u64 > limit {
+        None
+    } else {
+        Some((idx_u64 as usize, consumed))
+    }
+}
+
+/// Decodes an RFC 7541 §6.3 HPACK Dynamic Table Size Update (`001xxxxx`, 5-bit prefix),
+/// enforcing `new_size <= max_allowed` and returning `(new_size, consumed)`,
+/// matching `marbhttp-h2/src/hpack/decode.rs::HpackDecoder`.
+#[total]
+pub fn hpack_size_update_decode(buf: &[u8], max_allowed: usize) -> Option<(usize, usize)>
+    ensures { length buf.now ≡ 0 → result ≡ None }
+    ensures {
+        (sz consumed : ℕ) → result ≡ Some (sz, consumed)
+        → (sz ≤ max_allowed) × (1 ≤ consumed) × (consumed ≤ length buf.now)
+    }
+{
+    if buf.len() == 0 || (buf[0] & 224) != 32 {
+        return None;
+    }
+    let (sz_u64, consumed) = match decode_prefixed_int_slice(buf, 5) {
+        Some(pair) => pair,
+        None => return None,
+    };
+    if sz_u64 > max_allowed as u64 {
+        None
+    } else {
+        Some((sz_u64 as usize, consumed))
+    }
+}
+
+/// Returns the RFC 7541 §6.2 HPACK literal name-index prefix bit width (`6` for incremental
+/// indexing `01xxxxxx`, `4` for without/never indexing `0000xxxx`/`0001xxxx`, `None` otherwise),
+/// matching `marbhttp-h2/src/hpack/decode.rs::HpackDecoder`.
+#[total]
+pub fn hpack_literal_prefix_bits(b0: u8) -> Option<u8>
+    ensures { 128 ≤ b0 → result ≡ None }
+    ensures { 64 ≤ b0 → b0 < 128 → result ≡ Some 6 }
+    ensures { 32 ≤ b0 → b0 < 64 → result ≡ None }
+    ensures { b0 < 32 → result ≡ Some 4 }
+{
+    if (b0 & 128) != 0 {
+        None
+    } else if (b0 & 64) != 0 {
+        Some(6)
+    } else if (b0 & 32) != 0 {
+        None
+    } else {
+        Some(4)
+    }
+}
+
+/// Stateful RFC 7541 §6 HPACK header-block framing loop scanning indexed, size-update, and
+/// literal field representations across `buf`, enforcing `fields <= max_headers` and exact
+/// slice bounds on every string literal, matching `marbhttp-h2/src/hpack/decode.rs::HpackDecoder`.
+#[total]
+pub fn scan_hpack_field_block_count(buf: &[u8], max_headers: usize) -> Option<usize>
+    ensures { (cnt : ℕ) → result ≡ Some cnt → (cnt ≤ max_headers) × (cnt ≤ length buf.now) }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut fields: usize = 0;
+    while pos < n {
+        let b0 = buf[pos];
+        if (b0 & 128) != 0 {
+            if fields >= max_headers {
+                return None;
+            }
+            let (idx, consumed) = match decode_prefixed_int_slice(&buf[pos..n], 7) {
+                Some(pair) => pair,
+                None => return None,
+            };
+            if idx == 0 {
+                return None;
+            }
+            pos += consumed;
+            fields += 1;
+        } else if (b0 & 224) == 32 {
+            let (_, consumed) = match decode_prefixed_int_slice(&buf[pos..n], 5) {
+                Some(pair) => pair,
+                None => return None,
+            };
+            pos += consumed;
+        } else {
+            if fields >= max_headers {
+                return None;
+            }
+            let pb: u8 = if (b0 & 64) != 0 { 6 } else { 4 };
+            let (name_idx, c1) = match decode_prefixed_int_slice(&buf[pos..n], pb) {
+                Some(pair) => pair,
+                None => return None,
+            };
+            pos += c1;
+            if name_idx == 0 {
+                let (_, nhdr, nlen) = match decode_hpack_string_header_slice(&buf[pos..n]) {
+                    Some(triple) => triple,
+                    None => return None,
+                };
+                pos += nhdr + nlen;
+            }
+            let (_, vhdr, vlen) = match decode_hpack_string_header_slice(&buf[pos..n]) {
+                Some(triple) => triple,
+                None => return None,
+            };
+            pos += vhdr + vlen;
+            fields += 1;
+        }
+    }
+    Some(fields)
+}
+
+/// Decodes an RFC 9204 §4.1.2 QPACK prefixed string header `(is_huffman, hdr_len, str_len)`
+/// for `prefix_bits` in `1..=7` (e.g., 3-bit literal name, 5-bit encoder insert, 7-bit value),
+/// matching `marbhttp-h3/src/qpack.rs::QpackDecoder`.
+#[total]
+pub fn decode_qpack_string_header_slice(buf: &[u8], prefix_bits: u8) -> Option<(bool, usize, usize)>
+    ensures { ((prefix_bits ≡ 0) ⊎ (prefix_bits > 7)) → result ≡ None }
+    ensures { length buf.now ≡ 0 → result ≡ None }
+    ensures {
+        (huff hdr slen : _) → result ≡ Some (huff, hdr, slen)
+        → (1 ≤ hdr) × (hdr + slen ≤ length buf.now)
+    }
+{
+    let n = buf.len();
+    if prefix_bits == 0 || prefix_bits > 7 || n == 0 {
+        return None;
+    }
+    let hbit: u8 = 1u8 << (prefix_bits as u32);
+    let huff = (buf[0] & hbit) != 0;
+    let (slen_u64, hdr) = match decode_prefixed_int_slice(buf, prefix_bits) {
+        Some(pair) => pair,
+        None => return None,
+    };
+    if slen_u64 > (n - hdr) as u64 {
+        None
+    } else {
+        Some((huff, hdr, slen_u64 as usize))
+    }
+}
+
+/// Classifies an RFC 9204 §4.5.2–§4.5.6 QPACK field-line representation byte:
+/// `1 = Indexed (1xxxxxxx)`, `2 = LiteralNameRef (01xxxxxx)`, `3 = LiteralWithName (001xxxxx)`,
+/// `4 = IndexedPostBase (0001xxxx)`, `5 = LiteralPostBaseNameRef (0000xxxx)`,
+/// matching `marbhttp-h3/src/qpack.rs::QpackDecoder`.
+#[total]
+pub fn qpack_classify_field_line_byte(b0: u8) -> u8
+    ensures { (1 ≤ result) × (result ≤ 5) }
+    ensures { 128 ≤ b0 → result ≡ 1 }
+    ensures { 64 ≤ b0 → b0 < 128 → result ≡ 2 }
+    ensures { 32 ≤ b0 → b0 < 64 → result ≡ 3 }
+    ensures { 16 ≤ b0 → b0 < 32 → result ≡ 4 }
+    ensures { b0 < 16 → result ≡ 5 }
+{
+    if (b0 & 128) != 0 {
+        1
+    } else if (b0 & 64) != 0 {
+        2
+    } else if (b0 & 32) != 0 {
+        3
+    } else if (b0 & 16) != 0 {
+        4
+    } else {
+        5
+    }
+}
+
+/// Decodes an RFC 9204 §4.5.1 QPACK Encoded Field Section Prefix `(ric, base, consumed)`
+/// from `buf` (8-bit `encoded_ric` + sign bit + 7-bit `delta_base`),
+/// matching `marbhttp-h3/src/qpack.rs::QpackDecoder`.
+#[total]
+pub fn decode_qpack_field_section_prefix(
+    buf: &[u8],
+    max_table_cap: usize,
+    total_inserts: u64,
+) -> Option<(u64, u64, usize)>
+    requires { max_table_cap ≤ 1073741824 }
+    requires { total_inserts ≤ 4611686018427387903 }
+    ensures { length buf.now < 2 → result ≡ None }
+    ensures {
+        (ric base consumed : ℕ) → result ≡ Some (ric, base, consumed)
+        → (2 ≤ consumed) × (consumed ≤ length buf.now)
+    }
+{
+    let n = buf.len();
+    if n < 2 {
+        return None;
+    }
+    let (enc_ric, n1) = match decode_prefixed_int_slice(buf, 8) {
+        Some(pair) => pair,
+        None => return None,
+    };
+    if n1 >= n {
+        return None;
+    }
+    let ric = match decode_required_insert_count_kernel(enc_ric, max_table_cap, total_inserts) {
+        Some(v) => v,
+        None => return None,
+    };
+    let sign = (buf[n1] & 128) != 0;
+    let (delta_base, n2) = match decode_prefixed_int_slice(&buf[n1..n], 7) {
+        Some(pair) => pair,
+        None => return None,
+    };
+    let base = match qpack_delta_base_resolve(ric, sign, delta_base) {
+        Some(b) => b,
+        None => return None,
+    };
+    Some((ric, base, n1 + n2))
+}
+
+/// Validates an RFC 9204 §4.5.2/§4.5.4 static (`idx < 99`) or pre-base dynamic field-line index
+/// against `(base, dropped, total_inserts)`, matching `marbhttp-h3/src/qpack.rs::QpackDecoder`.
+#[total]
+pub fn qpack_field_line_index_valid(
+    is_static: bool,
+    idx: u64,
+    base: u64,
+    dropped: u64,
+    total_inserts: u64,
+) -> bool
+    ensures { is_static ≡ true → result ≡ ltb idx 99 }
+    ensures { is_static ≡ false → base ≤ idx → result ≡ false }
+{
+    if is_static {
+        idx < 99
+    } else if idx >= base {
+        false
+    } else {
+        let abs_idx = base - 1 - idx;
+        abs_idx >= dropped && abs_idx < total_inserts
+    }
+}
+
+/// Validates an RFC 9204 §4.5.3/§4.5.5 QPACK post-base index (`base + idx < ric`),
+/// rejecting overflow and out-of-range references, matching `marbhttp-h3/src/qpack.rs::QpackDecoder`.
+#[total]
+pub fn qpack_post_base_index_valid(idx: u64, base: u64, ric: u64) -> bool
+    ensures { ric ≤ base → result ≡ false }
+    ensures { base < ric → result ≡ ltb idx (ric - base) }
+{
+    base < ric && idx < ric - base
+}
+
 
