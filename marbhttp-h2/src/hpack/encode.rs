@@ -16,15 +16,15 @@ use marbhttp_header_secure::{
         as_dyn_sink, copy_short_inline, encode_string_prefixed, encode_string_prefixed_vec, eq_bytes_swar, is_sensitive_header, is_valid_strict_header_value, is_valid_strict_pchar, should_skip_head_entry, IndexingMode,
         Lru4ArenaSlot, Lru4SectionArena, StageBufN,
     },
-    impl_default, prefixed_int, ByteSink, KnownHeader, SecureConfig, SinkOverflow, SliceSink,
+    impl_default, prefixed_int, ByteSink, KnownHeader, SecureConfig, SinkOverflow,
 };
 
 pub(crate) const ENC_SEC_HDR_MAX: usize = 64;
 const ENC_SEC_KV_MAX: usize = 8192;
 const ENC_SEC_WIRE_MAX: usize = 4096;
-const ENC_POOL_MAX: usize = 24 * 1024;
+const ENC_POOL_MAX: usize = 12 * 1024;
 const ENC_AUX_MAX: usize = CACHE_SLOTS * 8;
-const ENC_SHAPE_IDX_LEN: usize = 128;
+const ENC_SHAPE_IDX_LEN: usize = 64;
 
 #[derive(Clone, Copy)]
 pub(crate) enum OutboundCacheMatch<'a> {
@@ -45,6 +45,7 @@ type WireMetaEntry = (u16, u16, u8);
 type OutboundPreSigs = (u64, u64, usize);
 type OutboundProbeResult<'a> = (Option<(usize, OutboundEncHit<'a>)>, Option<OutboundPreSigs>);
 type OutboundSinkEmit = Result<usize, Option<OutboundPreSigs>>;
+type VariedFrameOut = (usize, Option<u32>, Option<u32>);
 
 #[inline(always)]
 const fn mode_to_u8(m: IndexingMode) -> u8 {
@@ -318,11 +319,13 @@ impl EncSecSlot {
 super::impl_lru4_arena_slot!(EncSecSlot, is_live: |s| s.meta != 0, invalidate: |s| { s.meta = 0; s.out_kind = 0; }, aux_len: entry_len);
 
 #[derive(Clone, Debug)]
-#[repr(C)]
+#[repr(C, align(64))]
 struct EncCache {
     mru_slot: u8,
     live_count: u8,
     live_gen_count: u8,
+    mru4: [u8; 4],
+    _pad0: u8,
     live_gen: u64,
     arena: Lru4SectionArena<EncSecSlot, EncHdrEntry, CACHE_SETS, CACHE_SLOTS>,
     shape_idx: [u8; ENC_SHAPE_IDX_LEN],
@@ -332,16 +335,67 @@ struct EncCache {
 
 impl EncCache {
     fn new() -> Self {
-        Self { mru_slot: 0, live_count: 0, live_gen_count: 0, live_gen: 0, arena: Lru4SectionArena::new(), shape_idx: [0; ENC_SHAPE_IDX_LEN], recent_exact: [0; CACHE_RECENT_LEN], recent_shape: [0; CACHE_RECENT_LEN] }
+        Self {
+            mru_slot: 0,
+            live_count: 0,
+            live_gen_count: 0,
+            mru4: [u8::MAX; 4],
+            _pad0: 0,
+            live_gen: 0,
+            arena: Lru4SectionArena::new(),
+            shape_idx: [0; ENC_SHAPE_IDX_LEN],
+            recent_exact: [0; CACHE_RECENT_LEN],
+            recent_shape: [0; CACHE_RECENT_LEN],
+        }
+    }
+
+    #[inline(always)]
+    fn live_count_for(&self, flags: u8, dyn_gen: u64) -> u8 {
+        if (flags & 2) != 0 {
+            if self.live_gen == dyn_gen {
+                self.live_gen_count
+            } else {
+                0
+            }
+        } else {
+            self.live_count
+        }
     }
 
     #[inline(always)]
     fn single_live(&self, flags: u8, dyn_gen: u64) -> bool {
-        if (flags & 2) != 0 {
-            self.live_gen == dyn_gen && self.live_gen_count <= 1
-        } else {
-            self.live_count <= 1
+        self.live_count_for(flags, dyn_gen) <= 1
+    }
+
+    #[inline(always)]
+    fn touch_mru(&mut self, slot_idx: usize) {
+        let s = slot_idx as u8;
+        self.mru_slot = s;
+        if self.mru4[0] == s {
+            return;
         }
+        let m = self.mru4;
+        if m[1] == s {
+            self.mru4 = [s, m[0], m[2], m[3]];
+        } else if m[2] == s {
+            self.mru4 = [s, m[0], m[1], m[3]];
+        } else {
+            self.mru4 = [s, m[0], m[1], m[2]];
+        }
+    }
+
+    #[inline]
+    fn evict_mru4(&mut self, slot_idx: usize) {
+        let s = slot_idx as u8;
+        let mut out = [u8::MAX; 4];
+        let mut n = 0usize;
+        for &x in &self.mru4 {
+            if x != s && x != u8::MAX {
+                out[n] = x;
+                n += 1;
+            }
+        }
+        self.mru4 = out;
     }
 
     #[inline(always)]
@@ -437,7 +491,7 @@ impl EncCache {
                 let sec = &self.arena.slots[idx];
                 if sec.sig == sig && matches_slot(self, sec) {
                     self.arena.promote(set, ord);
-                    self.mru_slot = idx as u8;
+                    self.touch_mru(idx);
                     return Some(idx);
                 }
             }
@@ -452,6 +506,7 @@ impl EncCache {
         self.live_count = 0;
         self.live_gen_count = 0;
         self.live_gen = 0;
+        self.mru4 = [u8::MAX; 4];
         if reset_meta {
             self.mru_slot = 0;
             self.recent_exact.fill(0);
@@ -1141,11 +1196,13 @@ impl HpackEncoder {
             }
             ec.live_count = live;
             ec.live_gen_count = gen_live;
+            ec.mru4 = [u8::MAX; 4];
         } else if was_live {
             ec.live_count = ec.live_count.saturating_sub(1);
             if was_cur_gen {
                 ec.live_gen_count = ec.live_gen_count.saturating_sub(1);
             }
+            ec.evict_mru4(victim);
         }
         ok.then_some((set, victim, ec.arena.buf.len(), ec.arena.aux.len()))
     }
@@ -1184,7 +1241,7 @@ impl HpackEncoder {
         };
         ec.arena.set_tag(victim, sig);
         ec.arena.promote_victim(set);
-        ec.mru_slot = victim as u8;
+        ec.touch_mru(victim);
         ec.live_count = ec.live_count.saturating_add(1).min(CACHE_SLOTS as u8);
         if (flags & 2) != 0 {
             if ec.live_gen == dyn_gen {
@@ -1360,6 +1417,35 @@ impl HpackEncoder {
         if ec.single_live(flags, dyn_gen) {
             return (varied, None);
         }
+        let mru4 = ec.mru4;
+        for &s in &mru4[1..] {
+            if s == u8::MAX {
+                break;
+            }
+            let idx = (s as usize) & (CACHE_SLOTS - 1);
+            if idx == mru_idx {
+                continue;
+            }
+            let sec = &ec.arena.slots[idx];
+            if (kind_tag == 0 || sec.out_kind == kind_tag) && sec.meta != 0 {
+                match Self::enc_sec_check_outbound(ec, sec, headers, flags, dyn_gen) {
+                    OutboundEncHit::Exact => {
+                        ec.touch_mru(idx);
+                        return (Some((idx, OutboundEncHit::Exact)), None);
+                    }
+                    OutboundEncHit::VariedVal(k, lv) if varied.is_none() => {
+                        varied = Some((idx, OutboundEncHit::VariedVal(k, lv)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if ec.live_count_for(flags, dyn_gen) <= 4 {
+            if let Some((slot, _)) = varied {
+                ec.touch_mru(slot);
+            }
+            return (varied, None);
+        }
         let (sig, shape_sig, n) = outbound_headers_sigs(headers, flags, seed);
         if n.wrapping_sub(1) >= ENC_SEC_HDR_MAX {
             return (varied, None);
@@ -1449,7 +1535,7 @@ impl HpackEncoder {
     #[inline(never)]
     fn splice_varied_slot_into_sink(&mut self, slot: usize, idx: usize, lv: &[u8], out: &mut dyn ByteSink) -> Option<(Option<u32>, Option<u32>)> {
         let flags = self.fast_flags;
-        self.enc_cache.as_deref_mut()?.mru_slot = slot as u8;
+        self.enc_cache.as_deref_mut()?.touch_mru(slot);
         let ec = self.enc_cache.as_deref()?;
         let sec = &ec.arena.slots[slot];
         let (woff, val_start, hflags, suf_start, wlen, nh, val_mask) = ec.varied_slot_span(sec, idx);
@@ -1487,10 +1573,72 @@ impl HpackEncoder {
     }
 
     #[inline(never)]
-    pub(crate) fn try_splice_varied_outbound(&mut self, slot: usize, idx: usize, lv: &[u8], dst: &mut [u8]) -> Option<(usize, Option<u32>, Option<u32>)> {
-        let mut sink = SliceSink::new(dst);
-        let (dyn_fp, path_fp) = self.splice_varied_slot_into_sink(slot, idx, lv, &mut sink)?;
-        Some((sink.len(), dyn_fp, path_fp))
+    pub(crate) fn try_splice_varied_outbound_frame(&mut self, slot: usize, idx: usize, lv: &[u8], (stream_id, end_stream, max_f): (u32, bool, u32), out: &mut dyn ByteSink) -> Result<Option<VariedFrameOut>, H2Error> {
+        let flags = self.fast_flags;
+        let Some(ec) = self.enc_cache.as_deref_mut() else { return Ok(None) };
+        ec.touch_mru(slot);
+        let Some(ec) = self.enc_cache.as_deref() else { return Ok(None) };
+        let sec = &ec.arena.slots[slot];
+        let (woff, val_start, hflags, suf_start, wlen, nh, val_mask) = ec.varied_slot_span(sec, idx);
+        let (indexed, dyn_fp, path_fp) = if flags <= 1 || (hflags & EHF_STATIC_NON_INS) != 0 {
+            (None, None, None)
+        } else if (hflags & EHF_DYN_NON_INS) != 0 && self.hash_seed != 0 {
+            let h = ec.slot_entries(sec, sec.entry_len as usize)[idx];
+            let off = h.kv_off as usize;
+            let cached_lk = &ec.slot_buf(sec)[off..off + h.nlen()];
+            let Some(r) = self.resolve_varied_dyn((hflags & EHF_PATH_NON_INS) != 0, nh, val_mask, (cached_lk, lv)) else { return Ok(None) };
+            r
+        } else {
+            return Ok(None);
+        };
+        let mut val_buf = [0u8; 136];
+        let (prefix_len, val_len) = if let Some(didx) = indexed {
+            let mut s = marbhttp_header_secure::SliceSink::new(&mut val_buf);
+            if emit_indexed(didx, &mut s).is_err() {
+                return Ok(None);
+            }
+            (woff, s.len())
+        } else if lv.len() < 127 {
+            let len = lv.len();
+            if self.use_huffman
+                && len > 2
+                && let Some(hlen) = marbhttp_header_secure::huffman::huffman_encode_into_slice(lv, &mut val_buf[1..len])
+            {
+                val_buf[0] = 0x80 | (hlen as u8);
+                (val_start, 1 + hlen)
+            } else {
+                val_buf[0] = len as u8;
+                val_buf[1..1 + len].copy_from_slice(lv);
+                (val_start, 1 + len)
+            }
+        } else {
+            return Ok(None);
+        };
+        let suf_len = wlen.saturating_sub(suf_start);
+        let plen = prefix_len + val_len + suf_len;
+        if plen > max_f as usize {
+            return Ok(None);
+        }
+        let total = crate::frame::FRAME_HEADER_LEN + plen;
+        let Some(dst) = out.try_claim_slice(total) else {
+            return Ok(None);
+        };
+        let Some(ec) = self.enc_cache.as_deref() else { return Ok(None) };
+        let wire = ec.slot_wire(&ec.arena.slots[slot]);
+        let mut hdr = [0u8; crate::frame::FRAME_HEADER_LEN];
+        crate::frame::FrameHeader { length: plen as u32, frame_type: crate::frame::FrameType::Headers, flags: 0x04 | u8::from(end_stream), stream_id }.encode(&mut hdr)?;
+        dst[..crate::frame::FRAME_HEADER_LEN].copy_from_slice(&hdr);
+        let mut off = crate::frame::FRAME_HEADER_LEN;
+        if prefix_len > 0 {
+            copy_short_inline(&mut dst[off..off + prefix_len], &wire[..prefix_len]);
+            off += prefix_len;
+        }
+        copy_short_inline(&mut dst[off..off + val_len], &val_buf[..val_len]);
+        off += val_len;
+        if suf_len > 0 {
+            copy_short_inline(&mut dst[off..off + suf_len], &wire[suf_start..wlen]);
+        }
+        Ok(Some((total, dyn_fp, path_fp)))
     }
 
     #[cold]
@@ -1926,6 +2074,80 @@ impl HpackEncoder {
                         rec_wm(&mut wmeta, idx, woff, vp, hf);
                     }
                     idx += 1;
+                }
+            }
+        }
+        Ok(log)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn encode_validated_crumbled_deferred<'a>(
+        &mut self, headers: crate::outbound::OutboundHeaders<'a>, val: &mut crate::outbound::H2OutboundValidator<'a, '_>, out: &mut Vec<u8>,
+    ) -> Result<TxPendingLog<'a>, H2Error> {
+        self.peek_pending_size_updates(out);
+        let seed = self.seed();
+        let (allow_insert, mut log) = (self.dynamic.max_size() > 0, TxPendingLog::new(self.dynamic.size(), seed));
+        let emit_cookie = |v: &'a [u8], mode: IndexingMode, val: &mut crate::outbound::H2OutboundValidator<'a, '_>, log: &mut TxPendingLog<'a>, out: &mut Vec<u8>| -> Result<(), H2Error> {
+            ensure!(crate::conn::is_valid_h2_field_value(v), H2Error::InvalidHeaderValue);
+            let mut emitted = false;
+            for part in v.split(|&b| b == b';') {
+                let (mut s, mut e) = (0usize, part.len());
+                while s < e && matches!(part[s], b' ' | b'\t') {
+                    s += 1;
+                }
+                while e > s && matches!(part[e - 1], b' ' | b'\t') {
+                    e -= 1;
+                }
+                if s < e {
+                    emitted = true;
+                    self.push_and_encode_deferred((b"cookie", &part[s..e]), mode, allow_insert, val, log, out)?;
+                }
+            }
+            if !emitted {
+                self.push_and_encode_deferred((b"cookie", b""), mode, allow_insert, val, log, out)?;
+            }
+            Ok(())
+        };
+        match headers {
+            crate::outbound::OutboundHeaders::Pairs(h) => {
+                out.reserve(h.len() + 4);
+                for &(n, v) in h {
+                    if n == b"cookie" && v.contains(&b';') {
+                        emit_cookie(v, IndexingMode::Indexed, val, &mut log, out)?;
+                    } else {
+                        self.push_and_encode_deferred((n, v), IndexingMode::Indexed, allow_insert, val, &mut log, out)?;
+                    }
+                }
+            }
+            crate::outbound::OutboundHeaders::Modes(h) => {
+                out.reserve(h.len() + 4);
+                for &(n, v, mode) in h {
+                    if n == b"cookie" && v.contains(&b';') {
+                        emit_cookie(v, mode, val, &mut log, out)?;
+                    } else {
+                        self.push_and_encode_deferred((n, v), mode, allow_insert, val, &mut log, out)?;
+                    }
+                }
+            }
+            crate::outbound::OutboundHeaders::Head { prefix, headers, skip_host, skip_protocol } => {
+                out.reserve(prefix.len() + headers.len() + 4);
+                for &(n, v) in prefix {
+                    self.push_and_encode_deferred((n, v), IndexingMode::Indexed, allow_insert, val, &mut log, out)?;
+                }
+                let all_custom_lower = headers._all_custom_names_lowercase();
+                for (name, value, known, sens) in headers._iter_outbound() {
+                    if should_skip_head_entry(skip_host, skip_protocol, name, known) {
+                        continue;
+                    }
+                    let mode = if sens { IndexingMode::NeverIndexed } else { IndexingMode::Indexed };
+                    if name.eq_ignore_ascii_case(b"cookie") && value.contains(&b';') {
+                        emit_cookie(value, mode, val, &mut log, out)?;
+                    } else if let Some(first_up) = first_custom_upper(name, known, all_custom_lower) {
+                        self.push_and_encode_lowered_deferred((name, first_up, value), (mode, allow_insert), val, &mut log, out)?;
+                    } else {
+                        self.push_and_encode_deferred((name, value), mode, allow_insert, val, &mut log, out)?;
+                    }
                 }
             }
         }
@@ -2436,7 +2658,7 @@ impl HpackEncoder {
             self.encode_slice_miss(EncSlice::Pairs(headers), None, out);
             return;
         };
-        ec.mru_slot = slot as u8;
+        ec.touch_mru(slot);
         let sec = &ec.arena.slots[slot];
         if let EncHit::VariedPair(k1, k2) = hit {
             if self.try_emit_varied_pair(slot, headers, k1 as usize, k2 as usize, flags, out) {
@@ -2470,7 +2692,7 @@ impl HpackEncoder {
 
     #[inline(never)]
     fn encode_into_other_slots(&mut self, headers: &[(&[u8], &[u8])], want_meta: u16, mru_hit: EncHit, out: &mut Vec<u8>) {
-        let (flags, seed) = (self.fast_flags, self.hash_seed);
+        let (flags, seed, dyn_gen) = (self.fast_flags, self.hash_seed, self.dyn_gen);
         let mut pre_sigs = None;
         if let Some(ec) = self.enc_cache.as_deref_mut() {
             let mru_idx = (ec.mru_slot as usize) & (CACHE_SLOTS - 1);
@@ -2478,7 +2700,34 @@ impl HpackEncoder {
                 EncHit::Miss | EncHit::Exact => None,
                 h => Some((mru_idx, h)),
             };
-            let (dyn_gen, (sig, shape_sig)) = (self.dyn_gen, pairs_sigs(headers, flags, seed));
+            let mru4 = ec.mru4;
+            for &s in &mru4[1..] {
+                if s == u8::MAX {
+                    break;
+                }
+                let idx = (s as usize) & (CACHE_SLOTS - 1);
+                if idx == mru_idx {
+                    continue;
+                }
+                let ssec = &ec.arena.slots[idx];
+                match Self::enc_sec_check(ec, ssec, headers, want_meta, dyn_gen) {
+                    EncHit::Exact => {
+                        push_slot_wire_fast(ec, ssec, ssec.wire_len as usize, out);
+                        ec.touch_mru(idx);
+                        return;
+                    }
+                    EncHit::Miss => {}
+                    h if varied.is_none() => varied = Some((idx, h)),
+                    _ => {}
+                }
+            }
+            if ec.live_count_for(flags, dyn_gen) <= 4
+                && let Some((slot, hit)) = varied
+            {
+                self.encode_into_varied_hit(slot, headers, hit, out);
+                return;
+            }
+            let (sig, shape_sig) = pairs_sigs(headers, flags, seed);
             pre_sigs = Some((sig, shape_sig));
             if let Some(idx) = ec.probe_exact_set(sig, |ec, sec| sec.meta == want_meta && matches!(Self::enc_sec_check(ec, sec, headers, want_meta, dyn_gen), EncHit::Exact)) {
                 let sec = &ec.arena.slots[idx];
@@ -2493,7 +2742,7 @@ impl HpackEncoder {
                 if matches!(hit, EncHit::Exact) {
                     let sec = &ec.arena.slots[idx];
                     push_slot_wire_fast(ec, sec, sec.wire_len as usize, out);
-                    ec.mru_slot = idx as u8;
+                    ec.touch_mru(idx);
                     return;
                 }
                 varied = Some((idx, hit));

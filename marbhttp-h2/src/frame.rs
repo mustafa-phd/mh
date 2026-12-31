@@ -503,8 +503,8 @@ pub(crate) fn write_frame_parts(hdr: &[u8; FRAME_HEADER_LEN], p0: &[u8], p1: &[u
         copy_frame_parts(dst, hdr, p0, p1, pad_zeros);
         return Ok(());
     }
-    if total <= 512 {
-        let mut buf = [0u8; 512];
+    if total <= 128 {
+        let mut buf = [0u8; 128];
         copy_frame_parts(&mut buf[..total], hdr, p0, p1, pad_zeros);
         out.try_extend_from_slice(&buf[..total])?;
         return Ok(());
