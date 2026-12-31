@@ -539,7 +539,14 @@ impl<'a> ContentDisposition<'a> {
     }
     #[cfg(feature = "alloc")]
     fn push_quoted_param_to_string(val: &[u8], quoted: bool, out: &mut String) -> Result<(), DispositionError> {
-        let mut tmp = Vec::new();
+        if crate::scan_clean_quoted(val, 0) == val.len() {
+            out.reserve(val.len() + 2);
+            out.push('"');
+            Self::push_ascii_bytes(out, val);
+            out.push('"');
+            return Ok(());
+        }
+        let mut tmp = Vec::with_capacity(val.len() + 4);
         if quoted {
             write_raw_quoted(val, is_encode_ctl, DispositionError::ControlChar, DispositionError::InvalidQuotedString, &mut tmp)?;
         } else {

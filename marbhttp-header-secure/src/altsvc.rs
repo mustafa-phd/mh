@@ -237,7 +237,12 @@ impl<'a> AltSvcEntry<'a> {
         if out.is_unbounded() {
             out.reserve(self.estimated_len());
         }
-        write_atomic(out, |s| self.write_into(s))
+        write_atomic(out, |s| {
+            let mut st = crate::sink::StageSink::<256>::new(s);
+            self.write_into(&mut st)?;
+            st.finish()?;
+            Ok(())
+        })
     }
 
     /// Transactionally encodes this single `Alt-Svc` entry into `out`.
@@ -362,12 +367,14 @@ fn encode_entries_dyn(entries: &[AltSvcEntry<'_>], out: &mut dyn ByteSink) -> Re
         out.reserve(est);
     }
     write_atomic(out, |s| {
+        let mut st = crate::sink::StageSink::<256>::new(s);
         for (idx, entry) in entries.iter().enumerate() {
             if idx > 0 {
-                s.try_extend_from_slice(b", ")?;
+                st.try_extend_from_slice(b", ")?;
             }
-            entry.write_into(s)?;
+            entry.write_into(&mut st)?;
         }
+        st.finish()?;
         Ok(())
     })
 }

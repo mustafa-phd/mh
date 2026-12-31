@@ -557,6 +557,94 @@ impl<S: ByteSink + ?Sized> ByteSink for DynSinkRef<'_, S> {
         self.0.try_extend_zeros(c)
     }
 }
+/// Stack-staged [`ByteSink`] batching small writes into an inline `[u8; N]` buffer before flushing to `&mut dyn ByteSink`.
+pub(crate) struct StageSink<'a, const N: usize> {
+    inner: &'a mut dyn ByteSink,
+    buf: [u8; N],
+    pos: usize,
+}
+impl<'a, const N: usize> StageSink<'a, N> {
+    #[inline(always)]
+    pub(crate) fn new(inner: &'a mut dyn ByteSink) -> Self {
+        Self { inner, buf: [0u8; N], pos: 0 }
+    }
+    #[cold]
+    #[inline(never)]
+    fn flush_inner(&mut self) -> Result<(), SinkOverflow> {
+        if self.pos > 0 {
+            self.inner.try_extend_from_slice(&self.buf[..self.pos])?;
+            self.pos = 0;
+        }
+        Ok(())
+    }
+    #[inline(always)]
+    pub(crate) fn finish(self) -> Result<(), SinkOverflow> {
+        if self.pos > 0 {
+            self.inner.try_extend_from_slice(&self.buf[..self.pos])?;
+        }
+        Ok(())
+    }
+}
+impl<const N: usize> ByteSink for StageSink<'_, N> {
+    #[inline(always)]
+    fn try_push(&mut self, b: u8) -> Result<(), SinkOverflow> {
+        if self.pos == N {
+            self.flush_inner()?;
+        }
+        self.buf[self.pos] = b;
+        self.pos += 1;
+        Ok(())
+    }
+    #[inline(always)]
+    fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> {
+        let len = bytes.len();
+        if self.pos + len <= N {
+            codec::copy_short_inline(&mut self.buf[self.pos..self.pos + len], bytes);
+            self.pos += len;
+            return Ok(());
+        }
+        self.flush_inner()?;
+        if len <= N {
+            codec::copy_short_inline(&mut self.buf[..len], bytes);
+            self.pos = len;
+            Ok(())
+        } else {
+            self.inner.try_extend_from_slice(bytes)
+        }
+    }
+    #[inline(always)]
+    fn try_claim_slice(&mut self, len: usize) -> Option<&mut [u8]> {
+        let end = self.pos.checked_add(len).filter(|&e| e <= N)?;
+        let start = self.pos;
+        self.pos = end;
+        Some(&mut self.buf[start..end])
+    }
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.inner.len() + self.pos
+    }
+    #[inline(always)]
+    fn truncate(&mut self, len: usize) {
+        let inner_len = self.inner.len();
+        if len >= inner_len {
+            let keep = len - inner_len;
+            if keep < self.pos {
+                self.pos = keep;
+            }
+        } else {
+            self.pos = 0;
+            self.inner.truncate(len);
+        }
+    }
+    #[inline(always)]
+    fn reserve(&mut self, additional: usize) {
+        self.inner.reserve(additional);
+    }
+    #[inline(always)]
+    fn is_unbounded(&self) -> bool {
+        self.inner.is_unbounded()
+    }
+}
 #[inline]
 pub(crate) fn write_percent_encoded_from<const REJECT_CTL: bool, S: ByteSink + ?Sized, E: From<SinkOverflow>>(input: &[u8], start: usize, out: &mut S, safe_table: &[u8; 256], safe_mask: u8, ctl_err: E) -> Result<(), E> {
     let (len, mut run, mut i) = (input.len(), 0usize, start);
