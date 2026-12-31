@@ -10,7 +10,8 @@ usage() {
     cat <<'EOF'
 Usage: scripts/miri_verify.sh [--quick | --full | --check-targets]
 
-Runs Miri undefined-behavior verification across the marbhttp workspace crates.
+Runs Miri undefined-behavior verification across the marbhttp workspace crates
+with strict pointer provenance (-Zmiri-strict-provenance) enforced by default.
 Never silently discards errors and fails if any Miri invocation executes 0 tests.
 
 Options:
@@ -51,6 +52,12 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
+case " ${MIRIFLAGS:-} " in
+    *" -Zmiri-strict-provenance "*) ;;
+    *) MIRIFLAGS="${MIRIFLAGS:+${MIRIFLAGS} }-Zmiri-strict-provenance" ;;
+esac
+export MIRIFLAGS
+
 if [ "$MODE" != "check-targets" ]; then
     if ! rustup toolchain list 2>/dev/null | grep -q '^nightly'; then
         printf '[miri] ERROR: nightly toolchain is not installed (run: rustup toolchain install nightly --component miri rust-src)\n' >&2
@@ -61,6 +68,8 @@ if [ "$MODE" != "check-targets" ]; then
         printf '[miri] ERROR: cargo-miri is not installed for nightly (run: rustup component add --toolchain nightly miri rust-src)\n' >&2
         exit 1
     fi
+
+    printf '[miri] Enforcing strict provenance: MIRIFLAGS="%s"\n' "$MIRIFLAGS"
 fi
 
 TOTAL_PASSED=0

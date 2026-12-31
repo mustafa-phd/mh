@@ -1,0 +1,361 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT_DIR"
+
+DEFAULT_BINS="allbench,bodybench,h2bench,h3bench"
+BINS_CSV="$DEFAULT_BINS"
+WORKDIR="${CARGO_TARGET_DIR:-target}/pgo-bolt"
+BOLT_MODE="auto"
+STRICT=0
+STRICT_BOLT=0
+CHECK_ONLY=0
+OUT_JSON=""
+MAX_REG_PCT="5.0"
+MIN_DELTA_NS="1.5"
+
+usage() {
+    cat <<'EOF'
+Usage: scripts/pgo_bolt_gate.sh [options]
+
+Runs an isolated multi-stage Profile-Guided Optimization (PGO) and optional
+post-link BOLT (`llvm-bolt`) build & latency comparison pipeline across hot
+marbhttp benchmark binaries (`allbench`, `bodybench`, `h2bench`, `h3bench`):
+  1. Build baseline `--release` binaries and capture baseline JSON timings.
+  2. Build instrumented binaries (`-Cprofile-generate`) into an isolated target dir.
+  3. Execute training workloads across selected H1/H2/H3/body benchmarks.
+  4. Merge `.profraw` profiles via `llvm-profdata merge`.
+  5. Build PGO binaries (`-Cprofile-use`) into an isolated target dir.
+  6. Optionally optimize PGO binaries with `llvm-bolt` when installed.
+  7. Compare PGO (and BOLT) latency against baseline and emit a summary report.
+
+Options:
+  --bins <csv>                 Comma-separated subset of allbench,bodybench,h2bench,h3bench
+                               (default: allbench,bodybench,h2bench,h3bench).
+  --workdir <dir>              Isolated build/profile directory (default: target/pgo-bolt).
+  --bolt                       Enable optional BOLT stage if toolchain is present (default: auto).
+  --no-bolt                    Skip the post-link BOLT stage even if `llvm-bolt` is installed.
+  --out-json <path>            Write structured comparison summary JSON to <path>.
+  --max-regression-pct <f64>   Max allowed regression % when comparing PGO/BOLT vs baseline (default: 5.0).
+  --min-delta-ns <f64>         Min absolute ns floor for regressions (default: 1.5).
+  --strict                     Fail non-zero if `llvm-profdata` is unavailable.
+  --strict-bolt                Fail non-zero if `llvm-bolt` / `perf` are unavailable.
+  --check                      Check PGO/BOLT toolchain availability and exit without building.
+  -h, --help                   Show this help message and exit.
+EOF
+}
+
+require_val() {
+    if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        printf '[pgo-bolt] ERROR: %s requires a non-empty value\n' "$1" >&2
+        exit 2
+    fi
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --bins)
+            require_val "$1" "${2:-}"
+            BINS_CSV="$2"
+            shift 2
+            ;;
+        --bins=*)
+            BINS_CSV="${1#*=}"
+            shift
+            ;;
+        --workdir)
+            require_val "$1" "${2:-}"
+            WORKDIR="$2"
+            shift 2
+            ;;
+        --workdir=*)
+            WORKDIR="${1#*=}"
+            shift
+            ;;
+        --bolt)
+            BOLT_MODE="on"
+            shift
+            ;;
+        --no-bolt)
+            BOLT_MODE="off"
+            shift
+            ;;
+        --out-json)
+            require_val "$1" "${2:-}"
+            OUT_JSON="$2"
+            shift 2
+            ;;
+        --out-json=*)
+            OUT_JSON="${1#*=}"
+            shift
+            ;;
+        --max-regression-pct)
+            require_val "$1" "${2:-}"
+            MAX_REG_PCT="$2"
+            shift 2
+            ;;
+        --max-regression-pct=*)
+            MAX_REG_PCT="${1#*=}"
+            shift
+            ;;
+        --min-delta-ns)
+            require_val "$1" "${2:-}"
+            MIN_DELTA_NS="$2"
+            shift 2
+            ;;
+        --min-delta-ns=*)
+            MIN_DELTA_NS="${1#*=}"
+            shift
+            ;;
+        --strict)
+            STRICT=1
+            shift
+            ;;
+        --strict-bolt)
+            STRICT_BOLT=1
+            BOLT_MODE="on"
+            shift
+            ;;
+        --check)
+            CHECK_ONLY=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            printf '[pgo-bolt] ERROR: unknown argument: %s\n' "$1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+IFS=',' read -r -a BINS <<< "$BINS_CSV"
+if [ "${#BINS[@]}" -eq 0 ]; then
+    printf '[pgo-bolt] ERROR: --bins cannot be empty\n' >&2
+    exit 2
+fi
+for b in "${BINS[@]}"; do
+    case "$b" in
+        allbench|bodybench|h2bench|h3bench) ;;
+        *)
+            printf '[pgo-bolt] ERROR: unsupported benchmark binary: %s (expected one of %s)\n' "$b" "$DEFAULT_BINS" >&2
+            exit 2
+            ;;
+    esac
+done
+
+resolve_llvm_profdata() {
+    if [ -n "${LLVM_PROFDATA:-}" ] && [ -x "$LLVM_PROFDATA" ]; then
+        printf '%s\n' "$LLVM_PROFDATA"
+        return 0
+    fi
+    if command -v llvm-profdata >/dev/null 2>&1; then
+        command -v llvm-profdata
+        return 0
+    fi
+    local sysroot host candidate
+    sysroot="$(rustc --print sysroot 2>/dev/null || true)"
+    host="$(rustc -vV 2>/dev/null | awk '/^host:/ {print $2}' || true)"
+    if [ -n "$sysroot" ] && [ -n "$host" ]; then
+        candidate="${sysroot}/lib/rustlib/${host}/bin/llvm-profdata"
+        if [ -x "$candidate" ]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+LLVM_PROFDATA_BIN=""
+LLVM_PROFDATA_BIN="$(resolve_llvm_profdata || true)"
+LLVM_BOLT_BIN="$(command -v llvm-bolt 2>/dev/null || true)"
+PERF2BOLT_BIN="$(command -v perf2bolt 2>/dev/null || true)"
+PERF_BIN="$(command -v perf 2>/dev/null || true)"
+
+BOLT_AVAILABLE=0
+if [ "$BOLT_MODE" != "off" ] && [ -n "$LLVM_BOLT_BIN" ] && [ -n "$PERF2BOLT_BIN" ] && [ -n "$PERF_BIN" ]; then
+    if "$PERF_BIN" record -o /dev/null -- true >/dev/null 2>&1; then
+        BOLT_AVAILABLE=1
+    fi
+fi
+
+if [ "$CHECK_ONLY" -eq 1 ]; then
+    printf '[pgo-bolt] Toolchain probe (bins=%s):\n' "$BINS_CSV"
+    printf '  llvm-profdata: %s\n' "${LLVM_PROFDATA_BIN:-MISSING (install via: rustup component add llvm-tools-preview)}"
+    printf '  llvm-bolt:     %s\n' "${LLVM_BOLT_BIN:-not installed}"
+    printf '  perf2bolt:     %s\n' "${PERF2BOLT_BIN:-not installed}"
+    printf '  perf:          %s\n' "${PERF_BIN:-not installed}"
+    printf '  bolt-ready:    %s\n' "$( [ "$BOLT_AVAILABLE" -eq 1 ] && printf 'yes' || printf 'no' )"
+    if [ -z "$LLVM_PROFDATA_BIN" ] && [ "$STRICT" -eq 1 ]; then
+        exit 1
+    fi
+    if [ "$BOLT_AVAILABLE" -eq 0 ] && [ "$STRICT_BOLT" -eq 1 ]; then
+        exit 1
+    fi
+    exit 0
+fi
+
+if [ -z "$LLVM_PROFDATA_BIN" ]; then
+    printf '[pgo-bolt] UNAVAILABLE: `llvm-profdata` not found on PATH or in rustc sysroot.\n' >&2
+    printf '[pgo-bolt] Hint: install via `rustup component add llvm-tools-preview` or apt/brew LLVM tools.\n' >&2
+    if [ "$STRICT" -eq 1 ]; then
+        exit 1
+    fi
+    printf '[pgo-bolt] SKIP: PGO/BOLT gate degraded gracefully (pass --strict to require llvm-profdata).\n'
+    exit 0
+fi
+
+if [ "$BOLT_AVAILABLE" -eq 0 ] && [ "$STRICT_BOLT" -eq 1 ]; then
+    printf '[pgo-bolt] ERROR: --strict-bolt requested but llvm-bolt/perf2bolt/perf are unavailable or perf record is blocked.\n' >&2
+    exit 1
+fi
+
+ABS_WORKDIR="$(mkdir -p "$WORKDIR" && cd "$WORKDIR" && pwd)"
+BASE_TARGET="${ABS_WORKDIR}/target-base"
+GEN_TARGET="${ABS_WORKDIR}/target-pgo-gen"
+USE_TARGET="${ABS_WORKDIR}/target-pgo-use"
+PROF_DIR="${ABS_WORKDIR}/profiles"
+MERGED_PROF="${ABS_WORKDIR}/merged.profdata"
+RES_DIR="${ABS_WORKDIR}/results"
+BOLT_DIR="${ABS_WORKDIR}/bolt"
+
+rm -rf "$PROF_DIR" "$RES_DIR" "$BOLT_DIR"
+mkdir -p "$PROF_DIR" "$RES_DIR" "$BOLT_DIR"
+
+BIN_ARGS=()
+for b in "${BINS[@]}"; do
+    BIN_ARGS+=(--bin "$b")
+done
+
+printf '[pgo-bolt] [1/5] Building baseline release binaries (%s)...\n' "$BINS_CSV"
+cargo build --release -p bench "${BIN_ARGS[@]}" --target-dir "$BASE_TARGET"
+for b in "${BINS[@]}"; do
+    "${BASE_TARGET}/release/${b}" --save-baseline "${RES_DIR}/${b}.base.json" >/dev/null
+done
+
+printf '[pgo-bolt] [2/5] Building instrumented binaries (-Cprofile-generate)...\n'
+RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-Cprofile-generate=${PROF_DIR}" \
+    cargo build --release -p bench "${BIN_ARGS[@]}" --target-dir "$GEN_TARGET"
+
+printf '[pgo-bolt] [3/5] Running training workloads across %s...\n' "$BINS_CSV"
+for b in "${BINS[@]}"; do
+    LLVM_PROFILE_FILE="${PROF_DIR}/${b}-%p-%m.profraw" \
+        "${GEN_TARGET}/release/${b}" --json >/dev/null
+done
+
+printf '[pgo-bolt] [4/5] Merging profiles via %s...\n' "$LLVM_PROFDATA_BIN"
+"$LLVM_PROFDATA_BIN" merge -o "$MERGED_PROF" "$PROF_DIR"/*.profraw
+
+PGO_RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-Cprofile-use=${MERGED_PROF} -Cllvm-args=-pgo-warn-missing-function"
+if [ "$BOLT_AVAILABLE" -eq 1 ]; then
+    PGO_RUSTFLAGS="${PGO_RUSTFLAGS} -Clink-arg=-Wl,--emit-relocs"
+fi
+
+printf '[pgo-bolt] [5/5] Building PGO-optimized binaries (-Cprofile-use)...\n'
+RUSTFLAGS="$PGO_RUSTFLAGS" \
+    cargo build --release -p bench "${BIN_ARGS[@]}" --target-dir "$USE_TARGET"
+
+for b in "${BINS[@]}"; do
+    "${USE_TARGET}/release/${b}" --save-baseline "${RES_DIR}/${b}.pgo.json" >/dev/null
+done
+
+if [ "$BOLT_AVAILABLE" -eq 1 ]; then
+    printf '[pgo-bolt] [BOLT] Collecting perf profile and running llvm-bolt...\n'
+    for b in "${BINS[@]}"; do
+        PGO_BIN="${USE_TARGET}/release/${b}"
+        PERF_DATA="${BOLT_DIR}/${b}.perf.data"
+        BOLT_FDATA="${BOLT_DIR}/${b}.fdata"
+        BOLT_BIN="${BOLT_DIR}/${b}.bolt"
+        "$PERF_BIN" record -e cycles:u -j any,u -o "$PERF_DATA" -- "$PGO_BIN" --json >/dev/null 2>&1 || \
+            "$PERF_BIN" record -e cycles:u -o "$PERF_DATA" -- "$PGO_BIN" --json >/dev/null
+        "$PERF2BOLT_BIN" -p "$PERF_DATA" -o "$BOLT_FDATA" "$PGO_BIN" >/dev/null
+        "$LLVM_BOLT_BIN" "$PGO_BIN" -o "$BOLT_BIN" -data="$BOLT_FDATA" \
+            -reorder-blocks=ext-tsp -reorder-functions=hfsort -split-functions -dyno-stats >/dev/null
+        "$BOLT_BIN" --save-baseline "${RES_DIR}/${b}.bolt.json" >/dev/null
+    done
+elif [ "$BOLT_MODE" != "off" ]; then
+    printf '[pgo-bolt] SKIP: optional BOLT stage (llvm-bolt/perf2bolt/perf not available or perf record blocked).\n'
+fi
+
+python3 -B - "$RES_DIR" "$BINS_CSV" "$MAX_REG_PCT" "$MIN_DELTA_NS" "$OUT_JSON" <<'PY'
+import json
+import math
+import os
+import sys
+
+res_dir = sys.argv[1]
+bins = sys.argv[2].split(",")
+max_reg_pct = float(sys.argv[3])
+min_delta_ns = float(sys.argv[4])
+out_json = sys.argv[5]
+
+def load_map(path):
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    return {e["key"]: e for e in data.get("results", [])}
+
+summary = {"schema_version": 1, "tool": "pgo_bolt_gate", "benchmarks": {}}
+regressions = []
+
+print(f"\n{'binary':<10} {'stage':<6} {'workloads':>9} {'geomean_speedup':>16} {'median_delta%':>14} {'regressions':>12}")
+print("-" * 74)
+
+for b in bins:
+    base = load_map(os.path.join(res_dir, f"{b}.base.json"))
+    summary["benchmarks"][b] = {}
+    for stage in ("pgo", "bolt"):
+        p = os.path.join(res_dir, f"{b}.{stage}.json")
+        if not os.path.isfile(p):
+            continue
+        cur = load_map(p)
+        ratios = []
+        deltas = []
+        stage_regs = []
+        for k, be in base.items():
+            if be.get("role") != "gated":
+                continue
+            ce = cur.get(k)
+            if not ce:
+                continue
+            b_ns = float(be["ns_per_iter"])
+            c_ns = float(ce["ns_per_iter"])
+            if b_ns > 0 and c_ns > 0:
+                ratios.append(b_ns / c_ns)
+                d_ns = c_ns - b_ns
+                d_pct = (d_ns / b_ns) * 100.0
+                deltas.append(d_pct)
+                if d_pct > max_reg_pct and d_ns > min_delta_ns:
+                    stage_regs.append({"key": k, "base_ns": b_ns, "opt_ns": c_ns, "delta_pct": round(d_pct, 2)})
+        geomean = math.exp(sum(math.log(r) for r in ratios) / len(ratios)) if ratios else 1.0
+        deltas.sort()
+        med = deltas[len(deltas) // 2] if deltas else 0.0
+        summary["benchmarks"][b][stage] = {
+            "workloads": len(ratios),
+            "geomean_speedup": round(geomean, 4),
+            "median_delta_pct": round(med, 2),
+            "regressions": stage_regs,
+        }
+        print(f"{b:<10} {stage:<6} {len(ratios):>9} {geomean:>15.3f}x {med:>+13.2f}% {len(stage_regs):>12}")
+        for r in stage_regs:
+            regressions.append(f"{b}/{stage}::{r['key']} regressed {r['delta_pct']:+.2f}% ({r['base_ns']:.2f} -> {r['opt_ns']:.2f} ns)")
+
+if out_json:
+    parent = os.path.dirname(out_json)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(out_json, "w", encoding="utf-8") as fh:
+        json.dump(summary, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    print(f"[pgo-bolt] Saved summary to {out_json}")
+
+if regressions:
+    sys.stderr.write("[pgo-bolt] FAILED: PGO/BOLT regression(s) exceeded threshold:\n")
+    for r in regressions:
+        sys.stderr.write(f"  - {r}\n")
+    sys.exit(1)
+print("[pgo-bolt] OK: PGO/BOLT build and comparison gate passed.")
+PY

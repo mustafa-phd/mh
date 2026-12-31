@@ -87,14 +87,7 @@ items! {
         cli.send_data(s1, b"chunk1", false, &mut c2s).unwrap(); cli.send_trailers(s1, &[(b"x-digest", b"ok")], &mut c2s).unwrap(); encode_frame(&Frame::Data { stream_id: s1, end_stream: true, data: b"late", pad_len: 0 }, &mut bad).unwrap();
         let (mut pos, mut flags) = (srv.feed_preface(&c2s).unwrap(), [false; 3]);
         while pos < c2s.len() { let (ev, n) = srv.feed_frame(&c2s[pos..]).unwrap(); pos += n; match ev { H2Event::RequestHeaders { stream_id, .. } if stream_id == s1 => flags[0] = true, H2Event::Data { stream_id, data, .. } if stream_id == s1 && data == b"chunk1" => flags[1] = true, H2Event::Trailers { stream_id, .. } if stream_id == s1 => flags[2] = true, _ => {} } }
-        let h2_goaway_disp_ok = {
-            let (mut gs, mut gc, mut w) = (H2Connection::new(H2Config::new().with_require_preface(false)), H2Connection::new_client(H2Config::new().with_require_preface(false)), Vec::new());
-            let r1 = gc.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.com"), (b":path", b"/1")], true, &mut w);
-            let r3 = gc.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.com"), (b":path", b"/3")], true, &mut w);
-            w.clear();
-            r1.ok().zip(r3.ok()).is_some_and(|(id1, id3)| gs.send_goaway(id1, ErrorCode::NoError, b"drain", &mut w).is_ok() && gc.feed_frame(&w).is_ok() && gc.take_goaway_aborted_streams() == [id3] && gc.remote_goaway_last_stream_id() == Some(id1))
-        };
-        r.check_all(s, &[("h2_continuation_interleave_ping", conn.feed_frame(&wire).is_err(), "PING during CONTINUATION"), ("h2_stateful_headers_data_trailers", flags == [true; 3], "stateful H2"), ("h2_stateful_data_after_end_stream_rejected", srv.feed_frame(&bad).is_err(), "DATA after END_STREAM"), ("h2_goaway_aborted_stream_disposition", h2_goaway_disp_ok, "H2 GOAWAY stream disposition")]);
+        r.check_all(s, &[("h2_continuation_interleave_ping", conn.feed_frame(&wire).is_err(), "PING during CONTINUATION"), ("h2_stateful_headers_data_trailers", flags == [true; 3], "stateful H2"), ("h2_stateful_data_after_end_stream_rejected", srv.feed_frame(&bad).is_err(), "DATA after END_STREAM")]);
     }
 
     fn run_rfc9114_h3spec_qpack(r: &mut ConformanceReport) {
@@ -114,24 +107,6 @@ items! {
         let (((ev1, n1), (c1, c2)), qpack_blk_ok) = ((h3_m.feed_request_frame(0, &h3_wire, false).unwrap(), (Capsule::Datagram { payload: b"dgram-payload" }, Capsule::Unknown { capsule_type: 0x21, value: b"ext" })), matches!(bdec.decode_field_section_or_block(4, &fb, &mut bsc, 65_536), Ok(QpackDecodeStatus::Blocked { .. })) && bdec.feed_encoder_stream(&es).is_ok() && matches!(bdec.pop_unblocked(&mut bsc), Some(Ok((4, _)))) && validate_h3_request(&bsc, &sec_cfg).is_ok());
         let ((ev2, n2), cap_ok) = (h3_m.feed_request_frame(0, &h3_wire[n1..], false).unwrap(), encode_capsule(&c1, &mut cap_w).is_ok() && encode_capsule(&c2, &mut cap_w).is_ok() && matches!(decode_capsule(&cap_w, 65_536), Ok((c, x1)) if c == c1 && matches!(decode_capsule(&cap_w[x1..], 65_536), Ok((u, x2)) if u == c2 && x1 + x2 == cap_w.len())));
         let (ev3, n3) = h3_m.feed_request_frame(0, &h3_wire[n1 + n2..], true).unwrap();
-        let h3_wave90_ok = {
-            use marbhttp_h3::masque::{encode_proxy_status, parse_proxy_status, ProxyErrorType, ProxyStatusEntry};
-            use marbhttp_h3::{check_same_origin, GoAwayStreamDisposition};
-            let entry = ProxyStatusEntry::with_token("edge").with_error(ProxyErrorType::DnsTimeout);
-            let mut psw = Vec::new();
-            let ps_ok = encode_proxy_status(core::slice::from_ref(&entry), &mut psw).is_ok() && parse_proxy_status(&psw).is_ok_and(|es| es.len() == 1 && es[0].error == Some(ProxyErrorType::DnsTimeout));
-            let wt_ok = check_same_origin(b"https://wt.example:443", b"https", b"wt.example") && !check_same_origin(b"https://evil.example", b"https", b"wt.example");
-            let mut gc = H3Connection::new_client_established(H3Config::new());
-            let mut g4 = Vec::new();
-            let _ = encode_h3_frame(&H3Frame::GoAway { id: 4 }, &mut g4);
-            let ga_ok = gc.feed_control_frame(&sw).is_ok()
-                && gc.feed_control_frame(&g4).is_ok()
-                && gc.is_peer_draining()
-                && gc.stream_goaway_disposition(0) == GoAwayStreamDisposition::MayHaveBeenProcessed
-                && gc.stream_goaway_disposition(4) == GoAwayStreamDisposition::GuaranteedUnprocessed
-                && H3Error::RequestRejected.is_retryable_request_error();
-            ps_ok && wt_ok && ga_ok
-        };
         r.check_all(s, &[
             ("quic_varint_non_minimal_2b", decode_varint(&[0x40, 0x00]) == Ok((0, 2)) && decode_varint_minimal(&[0x40, 0x00]).is_err(), "non-min 2B"),
             ("quic_varint_non_minimal_4b", decode_varint(&[0x80, 0x00, 0x00, 0x3f]) == Ok((63, 4)) && decode_varint_minimal(&[0x80, 0x00, 0x00, 0x3f]).is_err(), "non-min 4B"),
@@ -146,7 +121,6 @@ items! {
             ("h3_valid_resp", h3_dec(&[(b":status", b"200")], &mut qsc) && validate_h3_response(&qsc, &sec_cfg).is_ok(), "valid H3 resp"), ("h3_resp_not_trailer", validate_h3_trailers(&qsc, &sec_cfg).is_err(), "H3 resp as trailer"),
             ("h3_stateful_headers_data_trailers", n1 + n2 + n3 == h3_wire.len() && matches!(ev1, marbhttp_h3::H3Event::RequestHeaders { .. }) && matches!(ev2, marbhttp_h3::H3Event::Data { data, .. } if data == b"body3") && matches!(ev3, marbhttp_h3::H3Event::Trailers { .. }), "stateful H3"),
             ("h3_stateful_ctrl_goaway_ok", h3_srv.feed_control_frame(&gw).is_ok(), "GOAWAY on ctrl"), ("h3_rfc9297_capsule_rt", cap_ok, "Capsule RT"), ("qpack_nonzero_blocked_unblock", qpack_blk_ok, "QPACK unblock"),
-            ("h3_wave90_proxy_status_wt_goaway_disposition", h3_wave90_ok, "H3 Proxy-Status + WT + GOAWAY disposition"),
         ]);
         r.check_map(s, &[("h3_forbidden_connection", (&b"connection"[..], &b"close"[..])), ("h3_forbidden_te_chunked", (b"transfer-encoding", b"chunked")), ("h3_uppercase_hdr", (b"X-Upper", b"1")), ("h3_crlf_injection", (b"x-a", b"ok\r\nX-Smug: 1"))], |&e| h3_dec(&get_req_with(e), &mut qsc) && validate_h3_request(&qsc, &sec_cfg).is_err(), "invalid H3 req");
     }

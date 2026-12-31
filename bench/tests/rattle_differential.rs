@@ -4,6 +4,7 @@
 //! under `verification/rattle/` against the live `marbhttp-*` Rust crates across
 //! deterministic edge cases and seeded PRNG randomized inputs.
 
+use bench::diff_oracle::Rng;
 use marbhttp_body::codec::{DecompressionGuard, DecompressionGuardConfig};
 use marbhttp_body::{BodyConfig, ChunkedDecoder, MultipartConfig, MultipartDecoder, Step};
 use marbhttp_body_secure::{SecureBodyConfig, SecureChunkedDecoder};
@@ -18,28 +19,6 @@ use marbhttp_header_secure::forwarded::{parse_ipv4_addr, parse_ipv6_addr};
 use marbhttp_header_secure::http_sig::{encode_signature_base, encode_signature_input, parse_signature_input, ComponentId, SignatureParams};
 use marbhttp_header_secure::range::{parse_content_range, ContentRange};
 use marbhttp_header_secure::uri::{form_decode_cow, normalize_path_cow, parse_authority_bytes};
-
-/// Deterministic xorshift64 PRNG for reproducible randomized differential suites.
-struct Rng(u64);
-
-impl Rng {
-    const fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.0 = x;
-        x
-    }
-
-    fn next_usize(&mut self, bound: usize) -> usize {
-        (self.next_u64() as usize) % bound
-    }
-}
 
 /// Rattle kernel mirror (`anti_smuggling_contracts`):
 /// `validate_cl_te_exclusive`, `validate_response_status_body`, `validate_request_host_count`,

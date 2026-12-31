@@ -47,7 +47,18 @@ case "$(uname -m)" in
 esac
 run_step bash scripts/miri_verify.sh --check-targets
 if rustup toolchain list 2>/dev/null | grep -q '^nightly' && cargo +nightly miri --version >/dev/null 2>&1; then
-    run_step bash scripts/miri_verify.sh --quick
+    case " ${MIRIFLAGS:-} " in
+        *" -Zmiri-strict-provenance "*) miri_flags="${MIRIFLAGS}" ;;
+        *) miri_flags="${MIRIFLAGS:+${MIRIFLAGS} }-Zmiri-strict-provenance" ;;
+    esac
+    run_step env MIRIFLAGS="$miri_flags" bash scripts/miri_verify.sh --quick
+fi
+if [ "${STRICT_KANI:-0}" = "1" ]; then
+    run_step bash scripts/verify_guardrails.sh --verify-kani
+elif cargo kani --version >/dev/null 2>&1; then
+    run_step cargo kani -p bench
+else
+    printf '[pre-push] SKIP: cargo kani -p bench (cargo-kani not installed; install via `cargo install --locked kani-verifier && cargo kani setup`, or set STRICT_KANI=1 to enforce)\n'
 fi
 missing_quiche_tools=""
 for tool in cmake clang perl go; do

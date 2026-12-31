@@ -1,43 +1,9 @@
 use bench::{
     die_arg,
-    diff_oracle::{all_oracle_seeds, log_capped, mutate_bytes, parse_fuzz_cli, verify_static_protocol_invariants, Rng, MODE_H3, ORACLE_MODES, ORACLE_MODE_COUNT},
+    diff_oracle::{all_oracle_seeds, log_capped, mutate_bytes, parse_fuzz_cli, verify_static_protocol_invariants, Rng, MODE_H3, MUT_TOKS_ALL, ORACLE_MODES, ORACLE_MODE_COUNT},
     kani_proofs, DiffReport,
 };
 use std::process::ExitCode;
-
-const TOKS: &[&[u8]] = &[
-    b"\r\n",
-    b"\n",
-    b"\x00",
-    b": ",
-    b";",
-    b"&",
-    b"=",
-    b"%",
-    b"\x01\x00",
-    b"\x03\x01\x00",
-    b"\x05\x06\x00\x00\x00\xd1\xd7\xc1",
-    b"\x0d\x01\x02",
-    b"\x41\x00",
-    b"\x54\x00",
-    b"\x40\x41\x00",
-    b"\x68\x43\x04\x00\x00\x00\x00",
-    b"\xb8\xae\x00",
-    b"0\r\n\r\n",
-    b"data: ",
-    b"--bnd\r\n",
-    b"\x28\xb5\x2f\xfd",
-    b"\x0b\x00\x80hi\x03",
-    b"\x1f\x8b\x08\x1e",
-    b"; Partitioned",
-    b"/24",
-    b"; error=connection_timeout",
-    b"sha-256=:",
-    b"; hit; ttl=45",
-    b"userId=alice;p=1",
-    b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-    b"http://a.example/",
-];
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct FuzzAllReport {
@@ -75,7 +41,7 @@ fn run_fuzz_all(iters: usize, seed: u64) -> FuzzAllReport {
             buf.extend((0..len).map(|_| rng.next_u64() as u8));
         } else {
             buf.extend_from_slice(rng.pick(seeds[mode]));
-            mutate_bytes(&mut rng, &mut buf, TOKS, 256);
+            mutate_bytes(&mut rng, &mut buf, MUT_TOKS_ALL, 256);
         }
         r.totals[mode] += 1;
         if let Err(e) = (spec.verify)(&buf) {
