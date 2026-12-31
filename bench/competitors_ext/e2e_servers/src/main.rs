@@ -623,100 +623,120 @@ fn enabled_stacks() -> &'static [&'static str] {
     ]
 }
 
-fn main() -> ExitCode {
-    let mut iters = 200usize;
-    let mut warmup = 16usize;
-    let mut concurrency = 4usize;
-    let mut target_rps = 0usize;
-    let mut json = false;
-    let mut serve_stack: Option<String> = None;
-    let mut bench_addr: Option<SocketAddr> = None;
-    let mut stack_name = "external".to_string();
-    let mut server_pid: Option<u32> = None;
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--json" => json = true,
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CliArgs {
+    help: bool,
+    iters: usize,
+    warmup: usize,
+    concurrency: usize,
+    target_rps: usize,
+    json: bool,
+    serve_stack: Option<String>,
+    bench_addr: Option<SocketAddr>,
+    stack_name: String,
+    server_pid: Option<u32>,
+}
+
+impl Default for CliArgs {
+    fn default() -> Self {
+        Self { help: false, iters: 200, warmup: 16, concurrency: 4, target_rps: 0, json: false, serve_stack: None, bench_addr: None, stack_name: "external".to_string(), server_pid: None }
+    }
+}
+
+fn take_value<'a>(flag: &str, inline: Option<&'a str>, args: &'a [String], idx: &mut usize) -> Result<&'a str, String> {
+    if let Some(v) = inline {
+        if v.is_empty() {
+            return Err(format!("missing value for {flag}"));
+        }
+        return Ok(v);
+    }
+    *idx += 1;
+    args.get(*idx).map(String::as_str).ok_or_else(|| format!("missing value for {flag}"))
+}
+
+fn parse_usize_min(flag: &str, raw: &str, min: usize) -> Result<usize, String> {
+    let val = raw.parse::<usize>().map_err(|_| format!("invalid {flag} value '{raw}'"))?;
+    if val < min {
+        return Err(format!("{flag} must be >= {min}, got {val}"));
+    }
+    Ok(val)
+}
+
+fn parse_cli<I: IntoIterator<Item = S>, S: AsRef<str>>(iter: I) -> Result<CliArgs, String> {
+    let args: Vec<String> = iter.into_iter().map(|s| s.as_ref().to_string()).collect();
+    let mut cli = CliArgs::default();
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let raw = args[idx].as_str();
+        let (flag, inline) = match raw.split_once('=') {
+            Some((f, v)) => (f, Some(v)),
+            None => (raw, None),
+        };
+        match flag {
+            "-h" | "--help" if inline.is_none() => cli.help = true,
+            "--json" if inline.is_none() => cli.json = true,
             "--iters" => {
-                if let Some(v) = args.next().and_then(|s| s.parse::<usize>().ok()) {
-                    iters = v.max(1);
-                } else {
-                    eprintln!("invalid --iters value");
-                    return ExitCode::FAILURE;
-                }
+                let v = take_value(flag, inline, &args, &mut idx)?;
+                cli.iters = parse_usize_min(flag, v, 1)?;
             }
             "--warmup" => {
-                if let Some(v) = args.next().and_then(|s| s.parse::<usize>().ok()) {
-                    warmup = v;
-                } else {
-                    eprintln!("invalid --warmup value");
-                    return ExitCode::FAILURE;
-                }
+                let v = take_value(flag, inline, &args, &mut idx)?;
+                cli.warmup = parse_usize_min(flag, v, 0)?;
             }
             "--concurrency" => {
-                if let Some(v) = args.next().and_then(|s| s.parse::<usize>().ok()) {
-                    concurrency = v.max(1);
-                } else {
-                    eprintln!("invalid --concurrency value");
-                    return ExitCode::FAILURE;
-                }
+                let v = take_value(flag, inline, &args, &mut idx)?;
+                cli.concurrency = parse_usize_min(flag, v, 1)?;
             }
             "--target-rps" => {
-                if let Some(v) = args.next().and_then(|s| s.parse::<usize>().ok()) {
-                    target_rps = v;
-                } else {
-                    eprintln!("invalid --target-rps value");
-                    return ExitCode::FAILURE;
-                }
+                let v = take_value(flag, inline, &args, &mut idx)?;
+                cli.target_rps = parse_usize_min(flag, v, 1)?;
             }
             "--serve" => {
-                if let Some(stack) = args.next() {
-                    serve_stack = Some(stack);
-                } else {
-                    eprintln!("missing value for --serve");
-                    return ExitCode::FAILURE;
-                }
+                let v = take_value(flag, inline, &args, &mut idx)?;
+                cli.serve_stack = Some(v.to_string());
             }
             "--bench-addr" => {
-                if let Some(addr) = args.next().and_then(|s| s.parse::<SocketAddr>().ok()) {
-                    bench_addr = Some(addr);
-                } else {
-                    eprintln!("invalid --bench-addr value (expected host:port)");
-                    return ExitCode::FAILURE;
-                }
+                let v = take_value(flag, inline, &args, &mut idx)?;
+                let addr = v.parse::<SocketAddr>().map_err(|_| format!("invalid --bench-addr value '{v}' (expected host:port)"))?;
+                cli.bench_addr = Some(addr);
             }
             "--stack-name" => {
-                if let Some(name) = args.next() {
-                    stack_name = name;
-                } else {
-                    eprintln!("missing value for --stack-name");
-                    return ExitCode::FAILURE;
-                }
+                let v = take_value(flag, inline, &args, &mut idx)?;
+                cli.stack_name = v.to_string();
             }
             "--server-pid" => {
-                if let Some(pid) = args.next().and_then(|s| s.parse::<u32>().ok()) {
-                    server_pid = Some(pid);
-                } else {
-                    eprintln!("invalid --server-pid value");
-                    return ExitCode::FAILURE;
+                let v = take_value(flag, inline, &args, &mut idx)?;
+                let pid = v.parse::<u32>().map_err(|_| format!("invalid --server-pid value '{v}'"))?;
+                if pid == 0 {
+                    return Err("--server-pid must be >= 1, got 0".into());
                 }
+                cli.server_pid = Some(pid);
             }
-            "-h" | "--help" => {
-                println!("Usage: e2e-servers-ext [--iters N] [--warmup N] [--concurrency N] [--target-rps N] [--json] [--serve <stack>] [--bench-addr <host:port> --stack-name <name> [--server-pid <pid>]]");
-                return ExitCode::SUCCESS;
-            }
-            other => {
-                eprintln!("unknown argument: {other}");
-                return ExitCode::FAILURE;
-            }
+            _ => return Err(format!("unknown argument: {raw}")),
         }
+        idx += 1;
     }
-    if let Some(stack) = serve_stack {
+    Ok(cli)
+}
+
+fn main() -> ExitCode {
+    let cli = match parse_cli(std::env::args().skip(1)) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if cli.help {
+        println!("Usage: e2e-servers-ext [--iters N] [--warmup N] [--concurrency N] [--target-rps N] [--json] [--serve <stack>] [--bench-addr <host:port> --stack-name <name> [--server-pid <pid>]]");
+        return ExitCode::SUCCESS;
+    }
+    if let Some(stack) = cli.serve_stack {
         return run_serve_mode(&stack);
     }
 
-    let (results, failed) = if let Some(addr) = bench_addr {
-        match bench_external_addr(stack_name, addr, server_pid, "external", iters, warmup, concurrency, target_rps) {
+    let (results, failed) = if let Some(addr) = cli.bench_addr {
+        match bench_external_addr(cli.stack_name, addr, cli.server_pid, "external", cli.iters, cli.warmup, cli.concurrency, cli.target_rps) {
             Ok(r) => (vec![r], Vec::new()),
             Err(e) => {
                 eprintln!("external server benchmark failed: {e}");
@@ -725,11 +745,11 @@ fn main() -> ExitCode {
         }
     } else {
         let stacks = enabled_stacks();
-        collect_stack_runs(stacks, |stack| bench_isolated_stack(stack, iters, warmup, concurrency, target_rps))
+        collect_stack_runs(stacks, |stack| bench_isolated_stack(stack, cli.iters, cli.warmup, cli.concurrency, cli.target_rps))
     };
 
     if !results.is_empty() {
-        if json {
+        if cli.json {
             println!("{}", format_json(&results));
         } else {
             println!("{:<18} {:<11} {:>8} {:>11} {:>9} {:>9} {:>9} {:>9} {:>9} {:>10} {:>10} {:>10}", "stack", "mode", "reqs", "rps", "p50_us", "p95_us", "p99_us", "p999_us", "max_us", "srv_rss", "srv_pss", "cli_rss");
@@ -765,6 +785,35 @@ mod tests {
             server_pss_kib: 2048,
             client_rss_kib: 4096,
             client_pss_kib: 2048,
+        }
+    }
+
+    #[test]
+    fn cli_supports_equals_syntax_and_rejects_zero_values() {
+        assert_eq!(parse_cli::<[&str; 0], _>([]).unwrap(), CliArgs::default());
+        let parsed =
+            parse_cli(["--iters=64", "--warmup=0", "--concurrency=3", "--target-rps=500", "--json", "--bench-addr=127.0.0.1:8080", "--stack-name=uwebsockets", "--server-pid=1234"]).expect("valid --flag=value args");
+        assert_eq!(parsed.iters, 64);
+        assert_eq!(parsed.warmup, 0);
+        assert_eq!(parsed.concurrency, 3);
+        assert_eq!(parsed.target_rps, 500);
+        assert!(parsed.json);
+        assert_eq!(parsed.bench_addr, Some("127.0.0.1:8080".parse().unwrap()));
+        assert_eq!(parsed.stack_name, "uwebsockets");
+        assert_eq!(parsed.server_pid, Some(1234));
+
+        for bad in [
+            vec!["--iters", "0"],
+            vec!["--iters=0"],
+            vec!["--concurrency", "0"],
+            vec!["--concurrency=0"],
+            vec!["--target-rps", "0"],
+            vec!["--target-rps=0"],
+            vec!["--server-pid=0"],
+            vec!["--json=true"],
+            vec!["--unknown"],
+        ] {
+            assert!(parse_cli(bad.clone()).is_err(), "expected error for {bad:?}");
         }
     }
 

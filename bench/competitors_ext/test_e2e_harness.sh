@@ -186,7 +186,7 @@ assert "server_rss_kib" in s and "server_pss_kib" in s
 assert "client_rss_kib" in s and "client_pss_kib" in s
 assert s["max_us"] >= s["p999_us"] >= s["p99_us"]
 ' || fail "e2e_servers offline smoke run failed"
-"${TMP_BIN}" --iters 4 --concurrency 2 --target-rps 200 --json | python3 -B -c '
+"${TMP_BIN}" --iters=4 --concurrency=2 --target-rps=200 --json | python3 -B -c '
 import json, sys
 doc = json.load(sys.stdin)
 s = doc["stacks"][0]
@@ -194,7 +194,13 @@ assert s["load_mode"] == "open-loop"
 assert s["isolation"] == "subprocess"
 assert s["requests"] == 8
 assert s["max_us"] >= s["p999_us"] >= s["p99_us"] >= s["p95_us"]
-' || fail "e2e_servers open-loop smoke run failed"
+' || fail "e2e_servers open-loop --flag=value smoke run failed"
+for bad_args in "--iters 0" "--iters=0" "--concurrency 0" "--concurrency=0" "--target-rps 0" "--target-rps=0"; do
+    rc=0
+    # shellcheck disable=SC2086
+    "${TMP_BIN}" ${bad_args} >/dev/null 2>&1 || rc=$?
+    [[ "${rc}" -ne 0 ]] || fail "e2e_servers must reject '${bad_args}' with non-zero exit"
+done
 python3 -B - "${SCRIPT_DIR}/sources.json" <<'PY' || fail "sources.json missing required server/codec competitor pins"
 import json, re, sys
 data = json.load(open(sys.argv[1], "r", encoding="utf-8"))
@@ -233,10 +239,13 @@ live_out="$(STUB_CARGO_LOG="${uws_skip_log}" PATH="${TMP_WORK}/bin:${PATH}" \
     QUICHE_E2E_BIN="${TMP_WORK}/bin/stub_quiche_e2e" \
     E2E_SERVERS_BIN="${TMP_BIN}" \
     bash "${SCRIPT_DIR}/run_e2e.sh" --iters 4 --warmup 2 --concurrency 2 --uwebsockets --quiche --json)"
+echo "${live_out}" | python3 -B -m json.tool >/dev/null || fail "run_e2e.sh --json --uwebsockets --quiche did not emit a single valid JSON document: ${live_out}"
 echo "${live_out}" | python3 -B -c '
 import json, sys
-docs = [json.loads(line) for line in sys.stdin if line.strip().startswith("{")]
-assert len(docs) == 2, f"expected 2 JSON docs (uwebsockets + quiche), got {len(docs)}"
+doc = json.load(sys.stdin)
+assert doc["schema_version"] == 1, doc
+docs = doc["runs"]
+assert len(docs) == 2, f"expected 2 merged JSON runs (uwebsockets + quiche), got {len(docs)}"
 uws = docs[0]["stacks"][0]
 assert uws["stack"] == "uwebsockets", uws
 assert uws["isolation"] == "external", uws
@@ -245,7 +254,29 @@ assert uws["rps"] > 0, uws
 assert docs[1]["stack"] == "quiche-h3-e2e", docs[1]
 assert "--iters 4" in docs[1]["args"] and "--warmup 2" in docs[1]["args"], docs[1]
 ' || fail "live uWebSockets/quiche E2E runner verification failed: ${live_out}"
-pass "run_e2e.sh live uWebSockets/quiche E2E runners and offline [SKIP] diagnostics verified"
+
+# 5c. Verify run_e2e.sh --json --features merges e2e_bench + e2e_servers into a single valid JSON document
+mkdir -p "${TMP_WORK}/bin_json"
+cat > "${TMP_WORK}/bin_json/cargo" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$*" == *"e2e_bench"* ]]; then
+    echo '{"schema_version":1,"benchmarks":[{"name":"h1_keepalive_get","rps":1000.0}]}'
+else
+    echo '{"schema_version":1,"stacks":[{"stack":"pingora","rps":900.0}]}'
+fi
+EOF
+chmod +x "${TMP_WORK}/bin_json/cargo"
+merged_json_out="$(PATH="${TMP_WORK}/bin_json:${PATH}" bash "${SCRIPT_DIR}/run_e2e.sh" --self-test --features pingora --json)"
+echo "${merged_json_out}" | python3 -B -m json.tool >/dev/null || fail "run_e2e.sh --json --features did not emit a single valid JSON document: ${merged_json_out}"
+echo "${merged_json_out}" | python3 -B -c '
+import json, sys
+doc = json.load(sys.stdin)
+assert doc["schema_version"] == 1, doc
+assert len(doc["runs"]) == 2, doc
+assert doc["runs"][0]["benchmarks"][0]["name"] == "h1_keepalive_get", doc
+assert doc["runs"][1]["stacks"][0]["stack"] == "pingora", doc
+' || fail "run_e2e.sh --json --features merged JSON content mismatch: ${merged_json_out}"
+pass "run_e2e.sh live uWebSockets/quiche E2E runners, merged single-JSON output, and offline [SKIP] diagnostics verified"
 
 # 6. Optional online/cached feature compile check (--check-features)
 if [[ "${CHECK_FEATURES}" -eq 1 ]]; then

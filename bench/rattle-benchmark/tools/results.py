@@ -26,27 +26,45 @@ def main():
     )
 
     servers, latency = {}, {}
+    open_rate = bench.get("meta", {}).get("open_rate_rps", 400)
     for name in dict.fromkeys(r["variant"] for r in bench.get("runs", [])):
         runs = [r for r in bench["runs"] if r["variant"] == name]
         med = lambda f: median(f(r) for r in runs)
         idle_pss_vals = [r["idle"]["pss_mb"] for r in runs if r["idle"].get("pss_mb") is not None]
         peak_pss_vals = [r["peak"]["pss_mb"] for r in runs if r.get("peak", {}).get("pss_mb") is not None]
-        get_open = [r["workloads"]["get"]["open"] for r in runs if "get" in r.get("workloads", {})]
+        workload_names = list(dict.fromkeys(w for r in runs for w in r.get("workloads", {})))
+        open_latency_ms = {}
+        cpu_ms_per_request = {}
+        for w in workload_names:
+            w_open = [r["workloads"][w]["open"] for r in runs if w in r.get("workloads", {}) and "open" in r["workloads"][w]]
+            if not w_open:
+                continue
+            lat_map = {
+                k: round(median(o[k] for o in w_open if k in o), 3)
+                for k in ("p50_ms", "p95_ms", "p99_ms", "p999_ms", "max_ms")
+                if any(k in o for o in w_open)
+            }
+            if lat_map:
+                open_latency_ms[w] = lat_map
+            cpu_vals = [o["cpu_s_per_1k"] for o in w_open if "cpu_s_per_1k" in o]
+            if cpu_vals:
+                cpu_ms_per_request[w] = round(median(cpu_vals), 3)
         entry = {
             "rounds": len(runs),
+            "open_rate_rps": open_rate,
             "idle_mb": round(med(lambda r: r["idle"]["footprint_mb"]), 2),
             "idle_pss_mb": round(median(idle_pss_vals), 2) if idle_pss_vals else round(med(lambda r: r["idle"]["footprint_mb"]), 2),
             "peak_pss_mb": round(median(peak_pss_vals), 2) if peak_pss_vals else round(med(lambda r: r.get("peak", {}).get("footprint_mb", 0.0)), 2),
-            "max_rps": {w: round(med(lambda r: r["workloads"][w]["closed"]["rps"])) for w in runs[0]["workloads"]},
-            "rps_range": {w: [round(f(r["workloads"][w]["closed"]["rps"] for r in runs)) for f in (min, max)] for w in runs[0]["workloads"]},
-            "cpu_ms_per_request_get_400rps": round(med(lambda r: r["workloads"]["get"]["open"]["cpu_s_per_1k"]), 3),
+            "max_rps": {w: round(median(r["workloads"][w]["closed"]["rps"] for r in runs if w in r.get("workloads", {}))) for w in workload_names},
+            "rps_range": {w: [round(f(r["workloads"][w]["closed"]["rps"] for r in runs if w in r.get("workloads", {}))) for f in (min, max)] for w in workload_names},
+            "cpu_ms_per_request": cpu_ms_per_request,
         }
-        if get_open:
-            entry["get_open_latency_ms"] = {
-                k: round(median(o[k] for o in get_open if k in o), 3)
-                for k in ("p50_ms", "p95_ms", "p99_ms", "p999_ms", "max_ms")
-                if any(k in o for o in get_open)
-            }
+        if "get" in cpu_ms_per_request:
+            entry[f"cpu_ms_per_request_get_{open_rate}rps"] = cpu_ms_per_request["get"]
+        if open_latency_ms:
+            entry["open_latency_ms"] = open_latency_ms
+        if "get" in open_latency_ms:
+            entry["get_open_latency_ms"] = open_latency_ms["get"]
         servers[name] = entry
     for name in dict.fromkeys(r["variant"] for r in tail.get("runs", [])):
         runs = [r for r in tail["runs"] if r["variant"] == name]
