@@ -54,6 +54,16 @@ pub mod webtransport;
 pub(crate) fn default_hash_seed() -> u64 {
     marbhttp_header_secure::_swar::next_intmap_seed()
 }
+#[inline(always)]
+pub(crate) const fn swar_match_u16x4(word: u64, tag: u16) -> u64 {
+    let diff = word ^ ((tag as u64).wrapping_mul(0x0001_0001_0001_0001));
+    !(diff | ((diff & 0x7fff_7fff_7fff_7fff) + 0x7fff_7fff_7fff_7fff)) & 0x8000_8000_8000_8000
+}
+#[inline(always)]
+pub(crate) fn swar_set_u16x4(word: &mut u64, way: usize, tag: u16) {
+    let shift = way * 16;
+    *word = (*word & !(0xffffu64 << shift)) | ((tag as u64) << shift);
+}
 pub(crate) use marbhttp_header_secure::binary_http::{alloc_boxed_cold, alloc_boxed_slice_cold, write_atomic};
 
 macro_rules! define_u64_enum {
@@ -746,8 +756,7 @@ pub mod frame {
     fn parse_h3_frame_fast<const REQ_ONLY: bool>(buf: &[u8], max_payload_len: usize, allow_push: bool) -> Result<(H3Frame<'_>, usize), H3Error> {
         macro_rules! finish_fast {
             ($pl:expr, $hl:expr, |$p:ident| $frame:expr) => {{
-                let pl = $pl;
-                let hl = $hl;
+                let (pl, hl) = ($pl, $hl);
                 if pl <= max_payload_len.min(buf.len() - hl) {
                     let total = hl + pl;
                     let $p = &buf[hl..total];

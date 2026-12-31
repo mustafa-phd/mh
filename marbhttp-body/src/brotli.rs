@@ -1970,6 +1970,7 @@ impl BrotliDecInner {
         Ok((BrDecState::CompressedCmd, false))
     }
 
+
     #[cold]
     #[inline(never)]
     fn resolve_dict_word(dist: usize, max_dist: usize, clen: usize, meta_rem: usize, tmp: &mut [u8; 64]) -> Result<usize, CE> {

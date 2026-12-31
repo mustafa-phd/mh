@@ -335,7 +335,7 @@ fn parse_frame_fast<const VALIDATE_SETTINGS: bool>(raw: RawHeader, rest: &[u8], 
                 }
                 return Some((Frame::Data { stream_id: raw.sid, end_stream: (raw.flags & FrameFlags::END_STREAM) != 0, data: payload, pad_len: 0 }, end));
             }
-        } else if raw.w0 == 0x0000_0c04 && (((raw.flags & FrameFlags::ACK) as u32) | raw.sid) == 0 && (!VALIDATE_SETTINGS || payload.first_chunk::<12>().is_some_and(setting_ok_12)) {
+        } else if raw.w0 == 0x0000_0c04 && (raw.flags & FrameFlags::ACK) == 0 && raw.sid == 0 && (!VALIDATE_SETTINGS || payload.first_chunk::<12>().is_some_and(setting_ok_12)) {
             return Some((Frame::Settings { ack: false, payload }, FRAME_HEADER_LEN + 12));
         } else if raw.w0 == 0x0000_0408
             && let Some(&b) = payload.first_chunk::<4>()
@@ -538,23 +538,41 @@ fn write_small<const N: usize>(frame_type: FrameType, flags: u8, sid: u32, body:
     Ok(())
 }
 #[inline]
-fn write_padded(frame_type: FrameType, flags: u8, sid: u32, prefix: &[u8], body: &[u8], pad_len: u8, out: &mut dyn ByteSink) -> Result<(), H2Error> {
-    let payload_len = prefix.len().checked_add(body.len()).and_then(|n| n.checked_add(if pad_len > 0 { 1 + pad_len as usize } else { 0 })).ok_or(H2Error::FrameSizeError)?;
+fn encode_priority_opt(stream_id: u32, priority: Option<PrioritySpec>) -> Result<Option<[u8; 5]>, H2Error> {
+    match priority {
+        Some(p) => {
+            ensure!(p.dependency != stream_id, H2Error::ProtocolError);
+            Ok(Some(p.to_bytes()?))
+        }
+        None => Ok(None),
+    }
+}
+#[inline]
+fn build_padded_header(frame_type: FrameType, flags: u8, sid: u32, prefix: &[u8], body_len: usize, pad_len: u8) -> Result<([u8; 18], usize), H2Error> {
+    let pad_overhead = if pad_len > 0 { 1 + pad_len as usize } else { 0 };
+    let payload_len = prefix.len().checked_add(body_len).and_then(|n| n.checked_add(pad_overhead)).ok_or(H2Error::FrameSizeError)?;
     ensure!(payload_len <= MAX_MAX_FRAME_SIZE as usize, H2Error::FrameSizeError);
     let mut hdr = [0u8; FRAME_HEADER_LEN];
     FrameHeader { length: payload_len as u32, frame_type, flags: flags | flag_if!(pad_len > 0, FrameFlags::PADDED), stream_id: sid }.encode(&mut hdr)?;
-    debug_assert!(prefix.len() <= 8);
-    let mut pre = [0u8; 9];
-    let mut pn = 0usize;
+    let mut out = [0u8; 18];
+    out[..FRAME_HEADER_LEN].copy_from_slice(&hdr);
+    let mut n = FRAME_HEADER_LEN;
     if pad_len > 0 {
-        pre[0] = pad_len;
-        pn = 1;
+        out[n] = pad_len;
+        n += 1;
     }
     if !prefix.is_empty() {
-        pre[pn..pn + prefix.len()].copy_from_slice(prefix);
-        pn += prefix.len();
+        out[n..n + prefix.len()].copy_from_slice(prefix);
+        n += prefix.len();
     }
-    write_frame_parts(&hdr, &pre[..pn], body, pad_len as usize, out)
+    Ok((out, n))
+}
+#[inline]
+fn write_padded(frame_type: FrameType, flags: u8, sid: u32, prefix: &[u8], body: &[u8], pad_len: u8, out: &mut dyn ByteSink) -> Result<(), H2Error> {
+    let (hp, n) = build_padded_header(frame_type, flags, sid, prefix, body.len(), pad_len)?;
+    let mut hdr = [0u8; FRAME_HEADER_LEN];
+    hdr.copy_from_slice(&hp[..FRAME_HEADER_LEN]);
+    write_frame_parts(&hdr, &hp[FRAME_HEADER_LEN..n], body, pad_len as usize, out)
 }
 #[inline(never)]
 fn encode_frame_dyn(frame: &Frame<'_>, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
@@ -565,13 +583,7 @@ fn encode_frame_dyn(frame: &Frame<'_>, out: &mut dyn ByteSink) -> Result<usize, 
         }
         Frame::Headers { stream_id, end_stream, end_headers, priority, header_block, pad_len } => {
             check_sid!(stream_id);
-            let pbuf = match priority {
-                Some(p) => {
-                    ensure!(p.dependency != stream_id, H2Error::ProtocolError);
-                    Some(p.to_bytes()?)
-                }
-                None => None,
-            };
+            let pbuf = encode_priority_opt(stream_id, priority)?;
             write_padded(
                 FrameType::Headers,
                 flag_if!(end_stream, FrameFlags::END_STREAM) | flag_if!(end_headers, FrameFlags::END_HEADERS) | flag_if!(pbuf.is_some(), FrameFlags::PRIORITY),
@@ -742,22 +754,7 @@ pub struct FrameSegments<'a> {
 impl<'a> FrameSegments<'a> {
     #[inline]
     fn build(frame_type: FrameType, flags: u8, stream_id: u32, prefix: &[u8], payload: &'a [u8], pad_len: u8) -> Result<Self, H2Error> {
-        let pad_overhead = if pad_len > 0 { 1 + pad_len as usize } else { 0 };
-        let wire_payload_len = prefix.len().checked_add(payload.len()).and_then(|n| n.checked_add(pad_overhead)).ok_or(H2Error::FrameSizeError)?;
-        ensure!(wire_payload_len <= MAX_MAX_FRAME_SIZE as usize, H2Error::FrameSizeError);
-        let mut header_and_prefix = [0u8; 18];
-        let mut hdr = [0u8; FRAME_HEADER_LEN];
-        FrameHeader { length: wire_payload_len as u32, frame_type, flags: flags | flag_if!(pad_len > 0, FrameFlags::PADDED), stream_id }.encode(&mut hdr)?;
-        header_and_prefix[..FRAME_HEADER_LEN].copy_from_slice(&hdr);
-        let mut header_len = FRAME_HEADER_LEN;
-        if pad_len > 0 {
-            header_and_prefix[header_len] = pad_len;
-            header_len += 1;
-        }
-        if !prefix.is_empty() {
-            header_and_prefix[header_len..header_len + prefix.len()].copy_from_slice(prefix);
-            header_len += prefix.len();
-        }
+        let (header_and_prefix, header_len) = build_padded_header(frame_type, flags, stream_id, prefix, payload.len(), pad_len)?;
         Ok(Self { header_and_prefix, header_len: header_len as u8, payload, pad_len })
     }
 
@@ -772,13 +769,7 @@ impl<'a> FrameSegments<'a> {
     #[inline]
     pub fn encode_headers(stream_id: u32, end_stream: bool, end_headers: bool, priority: Option<PrioritySpec>, header_block: &'a [u8], pad_len: u8) -> Result<Self, H2Error> {
         check_sid!(stream_id);
-        let pbuf = match priority {
-            Some(p) => {
-                ensure!(p.dependency != stream_id, H2Error::ProtocolError);
-                Some(p.to_bytes()?)
-            }
-            None => None,
-        };
+        let pbuf = encode_priority_opt(stream_id, priority)?;
         let flags = flag_if!(end_stream, FrameFlags::END_STREAM) | flag_if!(end_headers, FrameFlags::END_HEADERS) | flag_if!(pbuf.is_some(), FrameFlags::PRIORITY);
         Self::build(FrameType::Headers, flags, stream_id, pbuf.as_ref().map_or(&[][..], |b| &b[..]), header_block, pad_len)
     }
@@ -790,28 +781,11 @@ impl<'a> FrameSegments<'a> {
         Self::build(FrameType::Continuation, flag_if!(end_headers, FrameFlags::END_HEADERS), stream_id, &[], header_block, 0)
     }
 
-    /// Returns the total encoded wire length in bytes across all segments.
-    #[inline(always)]
-    pub const fn wire_len(&self) -> usize {
-        self.header_len as usize + self.payload.len() + self.pad_len as usize
-    }
-
-    /// Returns the encoded 9-byte HTTP/2 frame header plus any pad-length/priority prefix bytes.
-    #[inline(always)]
-    pub fn header_segment(&self) -> &[u8] {
-        &self.header_and_prefix[..self.header_len as usize]
-    }
-
-    /// Returns the borrowed payload slice (`DATA` payload or HPACK header block fragment).
-    #[inline(always)]
-    pub const fn payload_segment(&self) -> &'a [u8] {
-        self.payload
-    }
-
-    /// Returns the trailing zero-padding slice (empty when `pad_len == 0`).
-    #[inline(always)]
-    pub fn padding_segment(&self) -> &'static [u8] {
-        &ZERO_PAD[..self.pad_len as usize]
+    pub_getters! {
+        #[inline(always)] const wire_len(&self) -> usize => self.header_len as usize + self.payload.len() + self.pad_len as usize, "Returns the total encoded wire length in bytes across all segments.";
+        #[inline(always)] header_segment(&self) -> &[u8] => &self.header_and_prefix[..self.header_len as usize], "Returns the encoded 9-byte HTTP/2 frame header plus any pad-length/priority prefix bytes.";
+        #[inline(always)] const payload_segment(&self) -> &'a [u8] => self.payload, "Returns the borrowed payload slice (`DATA` payload or HPACK header block fragment).";
+        #[inline(always)] padding_segment(&self) -> &'static [u8] => &ZERO_PAD[..self.pad_len as usize], "Returns the trailing zero-padding slice (empty when `pad_len == 0`).";
     }
 
     /// Returns up to 3 non-empty wire segments and the active segment count (`1..=3`) for `#![no_std]` vectored output.

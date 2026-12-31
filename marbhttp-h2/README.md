@@ -9,7 +9,8 @@ with `marbhttp-header-secure`.
 - `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]` (Cargo features: `default = ["std"]`, `alloc`, `std`; `alloc` is also always enabled in `--no-default-features` mode)
 - Zero third-party runtime dependencies (depends only on `marbhttp-header-secure`), MSRV 1.89
 - **`frame`**: Zero-copy RFC 9113 frame parser/encoder (`parse_frame`,
-  `encode_frame`, `encode_settings`, `SettingsIter`, `CLIENT_PREFACE`).
+  `encode_frame`, `encode_settings`, `SettingsIter`, `CLIENT_PREFACE`), plus
+  `FrameSegments` vectored `IoSlice` framing and batch frame encode/decode APIs.
 - **`hpack` & `huffman`**: O(1) indexed HPACK encoder (`HpackEncoder`,
   `IndexingMode`, `encode_int` / `encode_int_into`), flat-arena `HeaderBlockScratch`
   decoder (`HpackDecoder`), and 13-bit 2-symbol static Huffman codec (`huffman_encode` /
@@ -21,7 +22,8 @@ with `marbhttp-header-secure`.
   `to_verified_http1`), including RFC 3986 `:path` checks, underscore-obscured
   security header rejection, `CONNECT` port enforcement, RFC 8441 `:protocol`
   validation, and RFC 9113 §8.2.3 `cookie` folding.
-- **`conn`**: Hardened bidirectional connection state machine (`H2Connection`)
+- **`conn`**: Hardened bidirectional connection state machine (`H2Connection`,
+  including `H2Config::secure()` preset)
   supporting both **`H2Role::Server`** (`H2Connection::new`) and
   **`H2Role::Client`** (`H2Connection::new_client` / `with_role`):
   - Full client/server outbound framing (`write_client_preface`, `send_request`,
@@ -84,6 +86,8 @@ with `marbhttp-header-secure`.
     bounded RFC 9113 §5.1 local-reset stream grace tracking (`max_local_reset_streams`),
     per-frame `SETTINGS` / `HTTP2-Settings` parameter limits (`max_settings_entries`),
     and leak-free rejected-stream handling.
+- **`webtransport`**: `draft-ietf-webtrans-http2` WebTransport over HTTP/2 session,
+  stream, capsule, and flow-control state machine.
 - **`h2c`**: Cleartext `h2c` prior-knowledge detection (`detect_cleartext_protocol`),
   `ByteSink`-generic `encode_base64url_no_pad_into` / `decode_base64url_no_pad` /
   `decode_base64url_no_pad_into` / `encode_http2_settings` /
@@ -163,7 +167,8 @@ assert_eq!((info.status, resp.status, end_stream), (103, 200, false));
 Integration suites live in `tests/suite/api_gaps.rs`, `tests/suite/capsule.rs`,
 `tests/suite/conn.rs`, `tests/suite/extensions.rs`, `tests/suite/h2c.rs`,
 `tests/suite/hardening_and_rfc.rs`, `tests/suite/hpack.rs`, `tests/suite/lifecycle.rs`,
-`tests/suite/parity.rs`, `tests/suite/sched.rs`, `tests/suite/server_push.rs`, and `tests/suite/main.rs` (run
+`tests/suite/parity.rs`, `tests/suite/sched.rs`, `tests/suite/server_push.rs`,
+`tests/suite/webtransport.rs`, and `tests/suite/main.rs` (run
 `cargo test -p marbhttp-h2`,
 `cargo test --no-default-features --features alloc -p marbhttp-h2`, and
 `cargo test --no-default-features -p marbhttp-h2`).

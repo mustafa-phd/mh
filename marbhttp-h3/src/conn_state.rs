@@ -1703,6 +1703,12 @@ impl StreamRegistry {
     }
     #[inline(always)]
     pub(crate) fn try_insert_new_prechecked(&mut self, id: u64, max_concurrent: usize, expected_body: Option<u64>, max_body: u64) -> Option<()> {
+        if self.active_count == 0 && (self.slow_flags & !SLOW_DISPLACED) == 0 && self.fast.is_none() && max_concurrent > 0 {
+            self.single_id = id;
+            self.single_state = RequestStreamState::from_prechecked(expected_body, max_body);
+            self.active_count = 1;
+            return Some(());
+        }
         if self.try_insert_new_inline(id, max_concurrent, || Ok(RequestStreamState::from_prechecked(expected_body, max_body))).is_some() {
             return Some(());
         }

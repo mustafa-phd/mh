@@ -137,9 +137,9 @@ a `Connection` header listing `Content-Length`,
 a proxy honoring the token would strip the framing header
 while the backend still frames on it), request-
 target forms, tchar-minus-underscore names, strict CRLF
-(span-based, O(headers)), leading empty lines capped at
-`max_leading_empty_lines` (default 1: RFC 9112 says a server
-SHOULD ignore at least one empty line, not unlimited),
+(span-based, O(headers)), leading empty lines rejected by default
+(`max_leading_empty_lines` default 0; opt-in via
+`allow_leading_empty_crlf` for RFC 9112 §2.2 or a non-zero cap),
 48-header cap mapped to `TooLarge` in secure mode, by the
 parser itself, not by a post-hoc recount: the parser
 returns an internal `TooManyHeaders` signal exactly when
