@@ -144,5 +144,29 @@ abbrev pub is_valid_hex_token_spec : List ℕ → Bool
 is_valid_hex_token_spec [] = false
 is_valid_hex_token_spec (b ∷ rest) = cond (is_hex_byte b) (all_hex_bytes rest) false
 
+abbrev pub is_lower_tchar_spec : ℕ → Bool
+is_lower_tchar_spec b =
+  (leb 48 b && leb b 57)
+    || (leb 97 b && leb b 122)
+    || eqb b 33 || eqb b 35 || eqb b 36 || eqb b 37 || eqb b 38 || eqb b 39
+    || eqb b 42 || eqb b 43 || eqb b 45 || eqb b 46
+    || eqb b 94 || eqb b 95 || eqb b 96 || eqb b 124 || eqb b 126
+
+abbrev pub all_lower_tchar_bytes : List ℕ → Bool
+all_lower_tchar_bytes [] = true
+all_lower_tchar_bytes (b ∷ rest) = cond (is_lower_tchar_spec b) (all_lower_tchar_bytes rest) false
+
+abbrev pub is_valid_lower_tchar_spec : List ℕ → Bool
+is_valid_lower_tchar_spec [] = false
+is_valid_lower_tchar_spec (b ∷ rest) = cond (is_lower_tchar_spec b) (all_lower_tchar_bytes rest) false
+
+abbrev pub is_not_crlf_spec : ℕ → Bool
+is_not_crlf_spec b = not (eqb b 13) && not (eqb b 10)
+
+abbrev pub all_no_crlf_bytes : List ℕ → Bool
+all_no_crlf_bytes [] = true
+all_no_crlf_bytes (b ∷ rest) = cond (is_not_crlf_spec b) (all_no_crlf_bytes rest) false
+
+
 
 

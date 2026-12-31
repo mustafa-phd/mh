@@ -606,3 +606,355 @@ pub fn multipart_streaming_holdback_split(avail: usize, boundary_len: usize) -> 
     }
 }
 
+/// Classifies an RFC 6266 / RFC 7578 `Content-Disposition` type token ASCII case-insensitively:
+/// `1 = inline`, `2 = attachment`, `3 = form-data`, `0 = Other`,
+/// matching `marbhttp-header-secure/src/content_disposition.rs::DispositionType`.
+#[total]
+pub fn classify_disposition_type_tag(buf: &[u8]) -> u8
+    ensures { result ≤ 3 }
+    ensures { length buf.now < 6 → result ≡ 0 }
+    ensures { length buf.now > 10 → result ≡ 0 }
+{
+    let n = buf.len();
+    if n == 6
+        && (buf[0] | 32) == 105
+        && (buf[1] | 32) == 110
+        && (buf[2] | 32) == 108
+        && (buf[3] | 32) == 105
+        && (buf[4] | 32) == 110
+        && (buf[5] | 32) == 101
+    {
+        1
+    } else if n == 10
+        && (buf[0] | 32) == 97
+        && (buf[1] | 32) == 116
+        && (buf[2] | 32) == 116
+        && (buf[3] | 32) == 97
+        && (buf[4] | 32) == 99
+        && (buf[5] | 32) == 104
+        && (buf[6] | 32) == 109
+        && (buf[7] | 32) == 101
+        && (buf[8] | 32) == 110
+        && (buf[9] | 32) == 116
+    {
+        2
+    } else if n == 9
+        && (buf[0] | 32) == 102
+        && (buf[1] | 32) == 111
+        && (buf[2] | 32) == 114
+        && (buf[3] | 32) == 109
+        && buf[4] == 45
+        && (buf[5] | 32) == 100
+        && (buf[6] | 32) == 97
+        && (buf[7] | 32) == 116
+        && (buf[8] | 32) == 97
+    {
+        3
+    } else {
+        0
+    }
+}
+
+/// Validates a single RFC 8187 / BCP 47 language-tag character (`ALPHA / DIGIT / '-'`),
+/// matching `marbhttp-header-secure/src/content_disposition.rs::is_lang_char`.
+#[total]
+pub fn is_rfc8187_lang_char(b: u8) -> bool
+    ensures { b < 45 → result ≡ false }
+    ensures { b > 122 → result ≡ false }
+{
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45
+}
+
+/// Validates an RFC 8187 BCP-47 language tag slice: empty is valid; non-empty must not begin or
+/// end with `'-'` and every byte must satisfy `is_rfc8187_lang_char`,
+/// matching `marbhttp-header-secure/src/content_disposition.rs::ExtValue`.
+#[total]
+pub fn validate_rfc8187_lang_tag_slice(buf: &[u8]) -> bool
+    ensures { length buf.now ≡ 0 → result ≡ true }
+{
+    let n = buf.len();
+    if n == 0 {
+        return true;
+    }
+    if buf[0] == 45 || buf[n - 1] == 45 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n {
+        if !is_rfc8187_lang_char(buf[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Splits an RFC 8187 `charset'lang'value` extended parameter slice into its two single-quote
+/// delimiter positions `(q1, q2)` with non-empty charset (`0 < q1 < q2 < buf.len()`),
+/// matching `marbhttp-header-secure/src/content_disposition.rs::ExtValue`.
+#[total]
+pub fn parse_rfc8187_ext_delimiters(buf: &[u8]) -> Option<(usize, usize)>
+    ensures {
+        (q1 q2 : ℕ) → result ≡ Some (q1, q2)
+        → (1 ≤ q1) × (q1 < q2) × (q2 < length buf.now)
+    }
+{
+    let n = buf.len();
+    let mut i: usize = 0;
+    while i < n && buf[i] != 39 {
+        if buf[i] < 32 || buf[i] == 127 {
+            return None;
+        }
+        i += 1;
+    }
+    if i == 0 || i >= n {
+        return None;
+    }
+    let q1 = i;
+    let mut j: usize = q1 + 1;
+    while j < n && buf[j] != 39 {
+        if buf[j] < 32 || buf[j] == 127 {
+            return None;
+        }
+        j += 1;
+    }
+    if j >= n {
+        None
+    } else {
+        Some((q1, j))
+    }
+}
+
+/// Validates RFC 8187 `value-chars` (`attr-char` or `%HH` where decoded byte is not a strict CTL),
+/// matching `marbhttp-header-secure/src/content_disposition.rs::scan_ext_val`.
+#[total]
+pub fn validate_rfc8187_ext_value_slice(buf: &[u8]) -> bool
+    ensures { length buf.now ≡ 0 → result ≡ true }
+{
+    let n = buf.len();
+    let mut i: usize = 0;
+    while i < n {
+        let b = buf[i];
+        if b == 37 {
+            if i + 2 >= n {
+                return false;
+            }
+            let h0 = buf[i + 1];
+            let h1 = buf[i + 2];
+            let hi: u8 = if h0 >= 48 && h0 <= 57 {
+                h0 - 48
+            } else if h0 >= 65 && h0 <= 70 {
+                h0 - 55
+            } else if h0 >= 97 && h0 <= 102 {
+                h0 - 87
+            } else {
+                255
+            };
+            let lo: u8 = if h1 >= 48 && h1 <= 57 {
+                h1 - 48
+            } else if h1 >= 65 && h1 <= 70 {
+                h1 - 55
+            } else if h1 >= 97 && h1 <= 102 {
+                h1 - 87
+            } else {
+                255
+            };
+            if hi >= 16 || lo >= 16 {
+                return false;
+            }
+            let dec = (hi << 4) | lo;
+            if dec < 32 || dec == 127 {
+                return false;
+            }
+            i += 3;
+        } else if !is_multipart_attr_char(b) {
+            return false;
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
+/// Models duplicate parameter detection bitmask (`bit 0 = name`, `bit 1 = filename`,
+/// `bit 2 = filename*`) in `marbhttp-header-secure/src/content_disposition.rs::parse_disposition_inner`.
+#[total]
+pub fn disposition_param_dup_mask_update(mask: u8, param_kind: u8) -> Option<u8>
+    ensures { param_kind ≥ 3 → result ≡ Some mask }
+    ensures { (m : ℕ) → result ≡ Some m → mask ≤ m }
+{
+    if param_kind >= 3 {
+        return Some(mask);
+    }
+    let bit: u8 = 1u8 << param_kind;
+    if (mask & bit) != 0 {
+        None
+    } else {
+        Some(mask | bit)
+    }
+}
+
+/// Models strict `Content-Disposition` control-byte predicate (`b < 0x20 || b == 0x7f`, rejecting
+/// HTAB in strict mode), matching `marbhttp-header-secure/src/content_disposition.rs::is_encode_ctl`.
+#[total]
+pub fn disposition_strict_ctl_byte(b: u8) -> bool
+    ensures { b < 32 → result ≡ true }
+    ensures { b ≡ 127 → result ≡ true }
+    ensures { 32 ≤ b → b ≤ 126 → result ≡ false }
+{
+    b < 32 || b == 127
+}
+
+/// Enforces `MultipartConfig::max_preamble_bytes` (default `4096`) during preamble scanning,
+/// matching `marbhttp-body/src/multipart.rs::MultipartConfig`.
+#[total]
+pub fn multipart_preamble_budget_step(seen: usize, add: usize, max_preamble: usize) -> Option<usize>
+    requires { seen ≤ max_preamble }
+    ensures { (nx : ℕ) → result ≡ Some nx → (nx ≡ seen + add) × (nx ≤ max_preamble) }
+{
+    if add > max_preamble - seen {
+        None
+    } else {
+        Some(seen + add)
+    }
+}
+
+/// Enforces `MultipartConfig::max_epilogue_bytes` (default `4096`) after closing boundary,
+/// matching `marbhttp-body/src/multipart.rs::MultipartConfig`.
+#[total]
+pub fn multipart_epilogue_budget_step(seen: usize, add: usize, max_epilogue: usize) -> Option<usize>
+    requires { seen ≤ max_epilogue }
+    ensures { (nx : ℕ) → result ≡ Some nx → (nx ≡ seen + add) × (nx ≤ max_epilogue) }
+{
+    if add > max_epilogue - seen {
+        None
+    } else {
+        Some(seen + add)
+    }
+}
+
+/// Enforces `MultipartConfig::max_parts` (default `1024`) on each `PartStart`,
+/// matching `marbhttp-body/src/multipart.rs::MultipartConfig`.
+#[total]
+pub fn multipart_part_count_step(parts_seen: usize, max_parts: usize) -> Option<usize>
+    requires { parts_seen ≤ max_parts }
+    ensures { parts_seen ≡ max_parts → result ≡ None }
+    ensures { (nx : ℕ) → result ≡ Some nx → (nx ≡ parts_seen + 1) × (nx ≤ max_parts) }
+{
+    if parts_seen >= max_parts {
+        None
+    } else {
+        Some(parts_seen + 1)
+    }
+}
+
+/// Enforces both per-part (`max_per_part`) and cumulative (`max_total`) multipart header byte
+/// budgets simultaneously, matching `marbhttp-body/src/multipart.rs::MultipartConfig`.
+#[total]
+pub fn multipart_header_bytes_budget_step(
+    part_bytes: usize,
+    total_bytes: usize,
+    line_len: usize,
+    max_per_part: usize,
+    max_total: usize,
+) -> Option<(usize, usize)>
+    requires { part_bytes ≤ max_per_part }
+    requires { total_bytes ≤ max_total }
+    ensures {
+        (np nt : ℕ) → result ≡ Some (np, nt)
+        → (np ≡ part_bytes + line_len) × (np ≤ max_per_part)
+        × (nt ≡ total_bytes + line_len) × (nt ≤ max_total)
+    }
+{
+    if line_len > max_per_part - part_bytes || line_len > max_total - total_bytes {
+        None
+    } else {
+        Some((part_bytes + line_len, total_bytes + line_len))
+    }
+}
+
+/// Models `inline_rule_slot_and_tag` hash slot (`0..32`) and non-zero 4-bit shifted tag
+/// (`0x10..=0xF0`) for `MultipartFieldRules`,
+/// matching `marbhttp-body/src/multipart.rs::inline_rule_slot_and_tag`.
+#[total]
+pub fn multipart_field_rule_slot_and_tag(h: u32) -> (usize, u8)
+    ensures { result.0 < 32 }
+    ensures { (16 ≤ result.1) × (result.1 ≤ 240) }
+{
+    let slot = (h as usize) & 31;
+    let raw_tag = ((h >> 24) as u8) & 15;
+    let tag = if raw_tag == 0 { 1 } else { raw_tag };
+    (slot, tag << 4)
+}
+
+/// Models `MultipartFieldRules` allowlist and per-field `max_body` clamping decision:
+/// returns `None` if `allowlist_only && !matched`, else `Some(effective_limit)` where
+/// `effective_limit <= config_max_part_body`,
+/// matching `marbhttp-body/src/multipart.rs::MultipartFieldRules`.
+#[total]
+pub fn multipart_field_rule_decision(
+    allowlist_only: bool,
+    matched: bool,
+    has_rule_cap: bool,
+    rule_cap: u64,
+    config_max_part_body: u64,
+) -> Option<u64>
+    ensures { allowlist_only ≡ true → matched ≡ false → result ≡ None }
+    ensures { (lim : ℕ) → result ≡ Some lim → lim ≤ config_max_part_body }
+{
+    if allowlist_only && !matched {
+        None
+    } else if matched && has_rule_cap && rule_cap < config_max_part_body {
+        Some(rule_cap)
+    } else {
+        Some(config_max_part_body)
+    }
+}
+
+/// Verifies whether an interior `\r\n--<boundary>` delimiter matches at `pos` in `buf`,
+/// matching `marbhttp-body/src/multipart.rs::MultipartDecoder`.
+#[total]
+pub fn multipart_crlf_boundary_match_at(buf: &[u8], pos: usize, boundary: &[u8]) -> bool
+    requires { pos ≤ length buf.now }
+    ensures { length buf.now < pos + 4 + length boundary.now → result ≡ false }
+{
+    let n = buf.len();
+    let blen = boundary.len();
+    if blen == 0 || blen > 70 || n < pos + 4 || n - (pos + 4) < blen {
+        return false;
+    }
+    if buf[pos] != 13 || buf[pos + 1] != 10 || buf[pos + 2] != 45 || buf[pos + 3] != 45 {
+        return false;
+    }
+    match_boundary_at(buf, pos + 4, boundary)
+}
+
+/// Computes exact RFC 2046 closing delimiter wire length (`--` + `boundary_len` + `--` + `\r\n` = `boundary_len + 6`),
+/// matching `marbhttp-body/src/multipart.rs::MultipartDecoder`.
+#[total]
+pub fn multipart_closing_delim_wire_len(boundary_len: usize) -> Option<usize>
+    ensures { boundary_len ≡ 0 → result ≡ None }
+    ensures { boundary_len > 70 → result ≡ None }
+    ensures { (w : ℕ) → result ≡ Some w → (w ≡ boundary_len + 6) × (7 ≤ w) × (w ≤ 76) }
+{
+    if boundary_len == 0 || boundary_len > 70 {
+        None
+    } else {
+        Some(boundary_len + 6)
+    }
+}
+
+/// Validates RFC 2046 `MultipartConfig::max_boundary_len` clamping to `MAX_BOUNDARY_LEN` (`70`),
+/// matching `marbhttp-body/src/multipart.rs::MAX_BOUNDARY_LEN`.
+#[total]
+pub fn multipart_effective_max_boundary_len(configured_max: usize) -> usize
+    ensures { result ≤ 70 }
+    ensures { result ≤ configured_max }
+{
+    if configured_max < 70 {
+        configured_max
+    } else {
+        70
+    }
+}
+
