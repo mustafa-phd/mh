@@ -14,6 +14,11 @@ from unittest import mock
 
 TOOLS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS_DIR))
+_shadowed_bench = sys.modules.get("bench")
+if _shadowed_bench is not None and getattr(_shadowed_bench, "__file__", None) != str(TOOLS_DIR / "bench.py"):
+    del sys.modules["bench"]
+else:
+    _shadowed_bench = None
 
 if "psutil" not in sys.modules:
     stub_psutil = types.ModuleType("psutil")
@@ -25,6 +30,9 @@ import bench  # noqa: E402
 import builds  # noqa: E402
 import judge  # noqa: E402
 import tail  # noqa: E402
+
+if _shadowed_bench is not None:
+    sys.modules["bench"] = _shadowed_bench
 
 
 class TestRattleBenchmarkTools(unittest.TestCase):

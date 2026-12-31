@@ -11,7 +11,7 @@ use crate::{
 };
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 pub(crate) use marbhttp_header_secure::binary_http::CursorBuf;
-use marbhttp_header_secure::binary_http::{slot_mul_from_seed, BoundedIdSet, IntMap, IntSet, IntrusiveLink, IntrusiveList, SlabPriorityScheduler};
+use marbhttp_header_secure::binary_http::{BoundedIdSet, IntMap, IntSet, IntrusiveLink, IntrusiveList, SlabPriorityScheduler};
 
 pub(crate) trait CursorBufExt {
     fn append(&mut self, data: &[u8], max_buf: usize) -> Result<(), H3Error>;
@@ -34,39 +34,34 @@ pub(crate) struct PushStreamState {
     pub(crate) req: RequestStreamState,
 }
 const _: () = assert!(core::mem::size_of::<PushStreamState>() == 24);
+macro_rules! fwd_state {
+    (@ref $($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty = |$s:ident| $body:expr;)*) => {$(
+        #[inline(always)] pub(crate) fn $name(&self $(, $arg: $ty)*) -> $ret { let $s = self; $body }
+    )*};
+    (@const $($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty = |$s:ident| $body:expr;)*) => {$(
+        #[inline(always)] pub(crate) const fn $name(&self $(, $arg: $ty)*) -> $ret { let $s = self; $body }
+    )*};
+    (@mut $($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty = |$s:ident| $body:expr;)*) => {$(
+        #[inline(always)] pub(crate) fn $name(&mut self $(, $arg: $ty)*) -> $ret { let $s = self; $body }
+    )*};
+}
 impl PushStreamState {
     #[inline(always)]
     pub(crate) const fn new(push_id: u64, max_body: u64, flags: u8) -> Self {
         Self { push_id, req: RequestStreamState { body_remaining: max_body, informational_count: 0, flags } }
     }
-    #[inline(always)]
-    pub(crate) const fn headers_received(&self) -> bool {
-        (self.req.flags & PUSH_HDRS_RECV) != 0
+    fwd_state! {
+        @const
+        headers_received() -> bool = |s| (s.req.flags & PUSH_HDRS_RECV) != 0;
+        awaiting_final_response() -> bool = |s| (s.req.flags & PUSH_AWAIT_FINAL) != 0;
+        trailers_received() -> bool = |s| (s.req.flags & PUSH_TRAILERS_RECV) != 0;
+        trailers_pending() -> bool = |s| (s.req.flags & PUSH_TRAILERS_PEND) != 0;
+        finish_body() -> Result<(), H3Error> = |s| s.req.finish_body();
     }
-    #[inline(always)]
-    pub(crate) const fn awaiting_final_response(&self) -> bool {
-        (self.req.flags & PUSH_AWAIT_FINAL) != 0
-    }
-    #[inline(always)]
-    pub(crate) const fn trailers_received(&self) -> bool {
-        (self.req.flags & PUSH_TRAILERS_RECV) != 0
-    }
-    #[inline(always)]
-    pub(crate) const fn trailers_pending(&self) -> bool {
-        (self.req.flags & PUSH_TRAILERS_PEND) != 0
-    }
-    #[inline(always)]
-    pub(crate) fn set_body(&mut self, expected: Option<u64>, max_body: u64) -> Result<(), H3Error> {
-        self.req = RequestStreamState::new(expected, max_body, self.req.flags, self.req.informational_count)?;
-        Ok(())
-    }
-    #[inline(always)]
-    pub(crate) fn push_body(&mut self, len: usize) -> Result<(), H3Error> {
-        self.req.push_body(len)
-    }
-    #[inline(always)]
-    pub(crate) const fn finish_body(&self) -> Result<(), H3Error> {
-        self.req.finish_body()
+    fwd_state! {
+        @mut
+        set_body(expected: Option<u64>, max_body: u64) -> Result<(), H3Error> = |s| { s.req = RequestStreamState::new(expected, max_body, s.req.flags, s.req.informational_count)?; Ok(()) };
+        push_body(len: usize) -> Result<(), H3Error> = |s| s.req.push_body(len);
     }
 }
 #[derive(Clone, Copy, Debug)]
@@ -358,25 +353,13 @@ impl ExtConnState {
     pub(crate) fn alloc_boxed(seed: u64) -> Box<Self> {
         crate::alloc_boxed_cold(|| Self::with_seed(seed))
     }
-    #[inline]
-    pub(crate) fn wt_has_state(&self, id: u64, mask: u8) -> bool {
-        self.wt_session_states.get(id).is_some_and(|&f| (f & mask) != 0)
-    }
-    #[inline(always)]
-    pub(crate) fn wt_active_count(&self) -> usize {
-        self.wt_counts[0] as usize
-    }
-    #[inline(always)]
-    pub(crate) fn wt_pending_client_count(&self) -> usize {
-        self.wt_counts[1] as usize
-    }
-    #[inline(always)]
-    pub(crate) fn wt_pending_server_count(&self) -> usize {
-        self.wt_counts[2] as usize
-    }
-    #[inline(always)]
-    pub(crate) fn ext_connect_pending_count(&self) -> usize {
-        self.wt_counts[3] as usize
+    fwd_state! {
+        @ref
+        wt_has_state(id: u64, mask: u8) -> bool = |s| s.wt_session_states.get(id).is_some_and(|&f| (f & mask) != 0);
+        wt_active_count() -> usize = |s| s.wt_counts[0] as usize;
+        wt_pending_client_count() -> usize = |s| s.wt_counts[1] as usize;
+        wt_pending_server_count() -> usize = |s| s.wt_counts[2] as usize;
+        ext_connect_pending_count() -> usize = |s| s.wt_counts[3] as usize;
     }
     #[inline]
     fn adj_wt_count(&mut self, bits: u8, add: bool) {
@@ -785,41 +768,22 @@ impl OutStreamQueue {
     pub(crate) fn with_seed(seed: u64) -> Self {
         Self { entries: IntMap::with_seed(seed), sched: H3PriorityScheduler::with_seed(seed), stalled: Vec::new(), total_bytes: 0 }
     }
-    #[inline(always)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+    fwd_state! { @const total_bytes() -> usize = |s| s.total_bytes; }
+    fwd_state! {
+        @ref
+        is_empty() -> bool = |s| s.entries.is_empty();
+        len() -> usize = |s| s.entries.len();
+        contains(sid: u64) -> bool = |s| s.entries.contains_key(sid);
+        has_queued_fin(sid: u64) -> bool = |s| s.entries.get(sid).is_some_and(|e| e.fin);
+        has_active() -> bool = |s| s.sched.active_len() > 0;
     }
-    #[inline(always)]
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
-    }
-    #[inline(always)]
-    pub(crate) const fn total_bytes(&self) -> usize {
-        self.total_bytes
-    }
-    #[inline(always)]
-    pub(crate) fn contains(&self, sid: u64) -> bool {
-        self.entries.contains_key(sid)
-    }
-    #[inline(always)]
-    pub(crate) fn has_queued_fin(&self, sid: u64) -> bool {
-        self.entries.get(sid).is_some_and(|e| e.fin)
-    }
-    #[inline(always)]
-    pub(crate) fn has_active(&self) -> bool {
-        self.sched.active_len() > 0
-    }
-    #[inline(always)]
-    pub(crate) fn next_scheduled(&mut self) -> Option<(u64, H3Priority)> {
-        self.sched.next_stream()
-    }
-    #[inline(always)]
-    pub(crate) fn get_mut(&mut self, sid: u64) -> Option<&mut PendingOutEntry> {
-        self.entries.get_mut(sid)
-    }
-    #[inline(always)]
-    pub(crate) fn sub_bytes(&mut self, consumed: usize) {
-        self.total_bytes = self.total_bytes.saturating_sub(consumed);
+    fwd_state! {
+        @mut
+        next_scheduled() -> Option<(u64, H3Priority)> = |s| s.sched.next_stream();
+        get_mut(sid: u64) -> Option<&mut PendingOutEntry> = |s| s.entries.get_mut(sid);
+        sub_bytes(consumed: usize) -> () = |s| s.total_bytes = s.total_bytes.saturating_sub(consumed);
+        remove(sid: u64) -> () = |s| { let _ = s.take_entry(sid); };
+        reprioritize(sid: u64, prio: H3Priority) -> () = |s| s.sched.reprioritize(sid, prio);
     }
     #[inline]
     fn remove_stalled_at(&mut self, pos: u32) {
@@ -844,10 +808,6 @@ impl OutStreamQueue {
         Some(e)
     }
     #[inline]
-    pub(crate) fn remove(&mut self, sid: u64) {
-        let _ = self.take_entry(sid);
-    }
-    #[inline]
     pub(crate) fn insert_and_enqueue(&mut self, sid: u64, entry: PendingOutEntry, prio: H3Priority) {
         self.total_bytes = self.total_bytes.saturating_add(entry.buf.len());
         if let Some(prev) = self.entries.insert(sid, entry) {
@@ -857,10 +817,6 @@ impl OutStreamQueue {
             }
         }
         self.sched.push(sid, prio);
-    }
-    #[inline]
-    pub(crate) fn reprioritize(&mut self, sid: u64, prio: H3Priority) {
-        self.sched.reprioritize(sid, prio);
     }
     #[inline]
     pub(crate) fn mark_stalled(&mut self, sid: u64) {
@@ -936,45 +892,24 @@ impl TransportBidiState {
     fn active_link_mut(m: &mut IntMap<BidiStreamEntry>, k: u64) -> Option<&mut IntrusiveLink<u64>> {
         m.get_mut(k).and_then(|e| e.out_state.as_mut().map(|o| &mut o.link))
     }
-    #[inline(always)]
-    pub(crate) const fn in_empty(&self) -> bool {
-        self.in_count == 0
+    fwd_state! {
+        @const
+        in_empty() -> bool = |s| s.in_count == 0;
+        unstarted_in_count() -> usize = |s| s.unstarted_in;
     }
-    #[inline(always)]
-    pub(crate) const fn unstarted_in_count(&self) -> usize {
-        self.unstarted_in
+    fwd_state! {
+        @ref
+        buffered_bytes() -> usize = |s| s.in_bytes.saturating_add(s.out_queue.as_deref().map_or(0, OutStreamQueue::total_bytes));
+        out_queue_is_empty() -> bool = |s| s.out_queue.as_deref().is_none_or(OutStreamQueue::is_empty);
+        out_queue_len() -> usize = |s| s.out_queue.as_deref().map_or(0, OutStreamQueue::len);
+        in_contains(sid: u64) -> bool = |s| s.in_count > 0 && s.streams.get(sid).is_some_and(|e| e.in_state.is_some());
+        out_queue_contains(sid: u64) -> bool = |s| s.out_queue.as_deref().is_some_and(|q| q.contains(sid));
+        has_queued_fin(sid: u64) -> bool = |s| s.out_queue.as_deref().is_some_and(|q| q.has_queued_fin(sid));
     }
-    #[inline(always)]
-    pub(crate) fn buffered_bytes(&self) -> usize {
-        self.in_bytes.saturating_add(self.out_queue.as_deref().map_or(0, OutStreamQueue::total_bytes))
-    }
-    #[inline(always)]
-    pub(crate) fn out_queue_is_empty(&self) -> bool {
-        self.out_queue.as_deref().is_none_or(OutStreamQueue::is_empty)
-    }
-    #[inline(always)]
-    pub(crate) fn out_queue_len(&self) -> usize {
-        self.out_queue.as_deref().map_or(0, OutStreamQueue::len)
-    }
-    #[inline(always)]
-    pub(crate) fn in_contains(&self, sid: u64) -> bool {
-        self.in_count > 0 && self.streams.get(sid).is_some_and(|e| e.in_state.is_some())
-    }
-    #[inline(always)]
-    pub(crate) fn out_queue_contains(&self, sid: u64) -> bool {
-        self.out_queue.as_deref().is_some_and(|q| q.contains(sid))
-    }
-    #[inline(always)]
-    pub(crate) fn has_queued_fin(&self, sid: u64) -> bool {
-        self.out_queue.as_deref().is_some_and(|q| q.has_queued_fin(sid))
-    }
-    #[inline(always)]
-    pub(crate) fn take_out_queue(&mut self) -> Option<Box<OutStreamQueue>> {
-        self.out_queue.take()
-    }
-    #[inline(always)]
-    pub(crate) fn restore_out_queue(&mut self, q: Box<OutStreamQueue>) {
-        self.out_queue = Some(q);
+    fwd_state! {
+        @mut
+        take_out_queue() -> Option<Box<OutStreamQueue>> = |s| s.out_queue.take();
+        restore_out_queue(q: Box<OutStreamQueue>) -> () = |s| s.out_queue = Some(q);
     }
     #[inline(always)]
     pub(crate) fn get_out_state(&self, sid: u64) -> OutStreamState {
@@ -1158,11 +1093,42 @@ impl TransportBidiState {
     }
 }
 
+const SLOT_HAS_CL: u64 = 1u64 << 62;
+const SLOT_SLOW_META: u64 = 1u64 << 63;
+
 #[repr(C, align(64))]
 #[derive(Clone, Debug)]
 struct FastStreamSlots {
-    slot_mul: u64,
-    slots: [(u64, RequestStreamState); FAST_STREAMS],
+    slots: [(u64, u64); FAST_STREAMS],
+    meta: [(u32, u8); FAST_STREAMS],
+}
+impl FastStreamSlots {
+    #[inline(always)]
+    const fn slot_id(&self, i: usize) -> u64 {
+        self.slots[i].0 & crate::varint::MAX_VARINT
+    }
+    #[inline(always)]
+    fn write(&mut self, i: usize, id: u64, st: RequestStreamState) {
+        let slow = (st.flags & !ST_HAS_CL) != 0 || st.informational_count != 0;
+        let packed = id | if (st.flags & ST_HAS_CL) != 0 { SLOT_HAS_CL } else { 0 } | if slow { SLOT_SLOW_META } else { 0 };
+        self.slots[i] = (packed, st.body_remaining);
+        if slow {
+            self.meta[i] = (st.informational_count, st.flags);
+        }
+    }
+    #[inline(always)]
+    fn write_prechecked(&mut self, i: usize, id: u64, expected_body: Option<u64>, max_body: u64) {
+        self.slots[i] = match expected_body {
+            Some(cl) => (id | SLOT_HAS_CL, cl),
+            None => (id, max_body),
+        };
+    }
+    #[inline(always)]
+    const fn read(&self, i: usize) -> RequestStreamState {
+        let (packed, body_remaining) = self.slots[i];
+        let (informational_count, flags) = if (packed & SLOT_SLOW_META) != 0 { self.meta[i] } else { (0, if (packed & SLOT_HAS_CL) != 0 { ST_HAS_CL } else { 0 }) };
+        RequestStreamState { body_remaining, informational_count, flags }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1219,40 +1185,28 @@ impl StreamRegistry {
             hash_seed: non_zero_seed,
         }
     }
-    #[inline]
-    pub(crate) const fn hash_seed(&self) -> u64 {
-        self.hash_seed
+    fwd_state! {
+        @const
+        hash_seed() -> u64 = |s| s.hash_seed;
+        is_idle() -> bool = |s| s.active_count == 0 && (s.slow_flags & (SLOW_STREAMS | SLOW_BLOCKED)) == 0;
+        blocked_unstarted_count() -> usize = |s| s.blocked_unstarted as usize;
     }
-    #[inline(always)]
-    pub(crate) fn transport(&self) -> Option<&TransportBidiState> {
-        self.transport.as_deref()
-    }
-    #[inline(always)]
-    pub(crate) fn transport_mut(&mut self) -> &mut TransportBidiState {
-        let seed = self.hash_seed;
-        self.transport.get_or_insert_with(|| TransportBidiState::alloc_boxed(seed))
-    }
-    #[inline(always)]
-    pub(crate) fn transport_opt_mut(&mut self) -> Option<&mut TransportBidiState> {
-        self.transport.as_deref_mut()
-    }
-    #[inline(always)]
-    pub(crate) fn take_transport(&mut self) -> Option<Box<TransportBidiState>> {
-        self.transport.take()
-    }
-    #[inline(always)]
-    pub(crate) fn restore_transport(&mut self, tb: Box<TransportBidiState>) {
-        self.transport = Some(tb);
+    fwd_state! { @ref transport() -> Option<&TransportBidiState> = |s| s.transport.as_deref(); }
+    fwd_state! {
+        @mut
+        transport_mut() -> &mut TransportBidiState = |s| { let seed = s.hash_seed; s.transport.get_or_insert_with(|| TransportBidiState::alloc_boxed(seed)) };
+        transport_opt_mut() -> Option<&mut TransportBidiState> = |s| s.transport.as_deref_mut();
+        take_transport() -> Option<Box<TransportBidiState>> = |s| s.transport.take();
+        restore_transport(tb: Box<TransportBidiState>) -> () = |s| s.transport = Some(tb);
     }
     #[cold]
     #[inline(never)]
-    fn alloc_fast(seed: u64) -> Box<FastStreamSlots> {
-        Box::new(FastStreamSlots { slot_mul: slot_mul_from_seed(seed), slots: [(0, EMPTY_REQ_STATE); FAST_STREAMS] })
+    fn alloc_fast() -> Box<FastStreamSlots> {
+        Box::new(FastStreamSlots { slots: [(0, 0); FAST_STREAMS], meta: [(0, 0); FAST_STREAMS] })
     }
     #[inline(always)]
     fn fast_mut(&mut self) -> &mut FastStreamSlots {
-        let seed = self.hash_seed;
-        self.fast.get_or_insert_with(|| Self::alloc_fast(seed))
+        self.fast.get_or_insert_with(Self::alloc_fast)
     }
     #[cold]
     #[inline(never)]
@@ -1277,17 +1231,9 @@ impl StreamRegistry {
         }
     }
     #[inline(always)]
-    pub(crate) const fn is_idle(&self) -> bool {
-        self.active_count == 0 && (self.slow_flags & (SLOW_STREAMS | SLOW_BLOCKED)) == 0
-    }
-    #[inline(always)]
-    pub(crate) const fn blocked_unstarted_count(&self) -> usize {
-        self.blocked_unstarted as usize
-    }
-    #[inline(always)]
-    const fn slot_idx_mul(id: u64, mul: u64, seed: u64) -> usize {
+    const fn slot_idx(id: u64, seed: u64) -> usize {
         let x = id >> 2;
-        (((x ^ (x >> 6) ^ (x >> 7) ^ seed).wrapping_mul(mul)) & (FAST_STREAMS as u64 - 1)) as usize
+        ((x ^ (x >> 6) ^ seed) & (FAST_STREAMS as u64 - 1)) as usize
     }
     #[inline(always)]
     fn find_slot(&self, id: u64) -> Option<usize> {
@@ -1296,14 +1242,14 @@ impl StreamRegistry {
             return None;
         }
         let fast = self.fast.as_deref()?;
-        let base = Self::slot_idx_mul(id, fast.slot_mul, self.hash_seed);
-        if (mask & (1u64 << base)) != 0 && fast.slots[base].0 == id {
+        let base = Self::slot_idx(id, self.hash_seed);
+        if (mask & (1u64 << base)) != 0 && fast.slot_id(base) == id {
             return Some(base);
         }
         if (self.slow_flags & SLOW_DISPLACED) != 0 && (mask & DISPLACED_PROBE_MASK.rotate_left(base as u32)) != 0 {
             for d in 1..PROBE_LEN {
                 let i = (base + d) & (FAST_STREAMS - 1);
-                if (mask & (1u64 << i)) != 0 && fast.slots[i].0 == id {
+                if (mask & (1u64 << i)) != 0 && fast.slot_id(i) == id {
                     return Some(i);
                 }
             }
@@ -1332,46 +1278,51 @@ impl StreamRegistry {
     #[cold]
     #[inline(never)]
     fn spill_single(&mut self) {
-        let sid = self.single_id;
-        let st = self.single_state;
+        let (sid, st, seed) = (self.single_id, self.single_state, self.hash_seed);
         self.single_id = NO_SINGLE_ID;
-        let seed = self.hash_seed;
-        let fast = self.fast_mut();
-        let base = Self::slot_idx_mul(sid, fast.slot_mul, seed);
-        fast.slots[base] = (sid, st);
+        let base = Self::slot_idx(sid, seed);
+        self.fast_mut().write(base, sid, st);
         self.active_mask = 1u64 << base;
     }
     #[inline(always)]
-    pub(crate) fn get(&self, id: u64) -> Option<&RequestStreamState> {
+    pub(crate) fn get(&self, id: u64) -> Option<RequestStreamState> {
         if self.single_id == id {
-            Some(&self.single_state)
+            Some(self.single_state)
         } else if let Some(i) = self.find_slot(id) {
-            self.fast.as_deref().map(|f| &f.slots[i].1)
+            self.fast.as_deref().map(|f| f.read(i))
         } else if (self.slow_flags & SLOW_STREAMS) == 0 {
             None
         } else {
-            self.slow.as_deref().and_then(|s| s.streams.get(id))
+            self.slow.as_deref().and_then(|s| s.streams.get(id).copied())
         }
     }
-    #[inline(always)]
-    pub(crate) fn get_mut(&mut self, id: u64) -> Option<&mut RequestStreamState> {
+    #[inline]
+    pub(crate) fn update<R>(&mut self, id: u64, f: impl FnOnce(&mut RequestStreamState) -> R) -> Option<R> {
         if self.single_id == id {
-            Some(&mut self.single_state)
+            Some(f(&mut self.single_state))
         } else if let Some(i) = self.find_slot(id) {
-            self.fast.as_deref_mut().map(|f| &mut f.slots[i].1)
+            let fast = self.fast.as_deref_mut()?;
+            let mut st = fast.read(i);
+            let res = f(&mut st);
+            fast.write(i, id, st);
+            Some(res)
         } else if (self.slow_flags & SLOW_STREAMS) == 0 {
             None
         } else {
-            self.slow.as_deref_mut().and_then(|s| s.streams.get_mut(id))
+            self.slow.as_deref_mut().and_then(|s| s.streams.get_mut(id)).map(f)
         }
     }
-    #[inline(always)]
-    pub(crate) fn has_active(&self, id: u64) -> bool {
-        self.single_id == id || self.find_slot(id).is_some() || ((self.slow_flags & SLOW_STREAMS) != 0 && self.slow.as_deref().is_some_and(|s| s.streams.contains_key(id)))
+    fwd_state! {
+        @const
+        has_slow_methods() -> bool = |s| (s.slow_flags & SLOW_METHODS) != 0;
+        has_slow_priorities() -> bool = |s| (s.slow_flags & SLOW_PRIOS) != 0;
     }
-    #[inline(always)]
-    pub(crate) fn has_blocked(&self, id: u64) -> bool {
-        (self.slow_flags & SLOW_BLOCKED) != 0 && self.slow.as_deref().is_some_and(|s| s.blocked_meta.contains_key(id))
+    fwd_state! {
+        @ref
+        has_active(id: u64) -> bool = |s| s.find_slot(id).is_some() || s.single_id == id || ((s.slow_flags & SLOW_STREAMS) != 0 && s.slow.as_deref().is_some_and(|m| m.streams.contains_key(id)));
+        has_blocked(id: u64) -> bool = |s| (s.slow_flags & SLOW_BLOCKED) != 0 && s.slow.as_deref().is_some_and(|m| m.blocked_meta.contains_key(id));
+        request_method(id: u64) -> RequestMethod = |s| if (s.slow_flags & SLOW_METHODS) == 0 { RequestMethod::Other } else { s.slow.as_deref().map_or(RequestMethod::Other, |m| m.request_methods.get_or(id, RequestMethod::Other)) };
+        stream_priority(id: u64) -> H3Priority = |s| if (s.slow_flags & SLOW_PRIOS) == 0 { H3Priority::DEFAULT } else { s.slow.as_deref().map_or(H3Priority::DEFAULT, |m| m.priorities.get_or(id, H3Priority::DEFAULT)) };
     }
     #[cold]
     #[inline(never)]
@@ -1380,30 +1331,6 @@ impl StreamRegistry {
             return None;
         }
         self.slow.as_deref()?.blocked_meta.get(id).map(|b| b.q.closed_or_has_trailers(|m| m.fin))
-    }
-    #[inline(always)]
-    pub(crate) const fn has_slow_methods(&self) -> bool {
-        (self.slow_flags & SLOW_METHODS) != 0
-    }
-    #[inline]
-    pub(crate) fn request_method(&self, id: u64) -> RequestMethod {
-        if (self.slow_flags & SLOW_METHODS) == 0 {
-            RequestMethod::Other
-        } else {
-            self.slow.as_deref().map_or(RequestMethod::Other, |s| s.request_methods.get_or(id, RequestMethod::Other))
-        }
-    }
-    #[inline(always)]
-    pub(crate) const fn has_slow_priorities(&self) -> bool {
-        (self.slow_flags & SLOW_PRIOS) != 0
-    }
-    #[inline(always)]
-    pub(crate) fn stream_priority(&self, id: u64) -> H3Priority {
-        if (self.slow_flags & SLOW_PRIOS) == 0 {
-            H3Priority::DEFAULT
-        } else {
-            self.slow.as_deref().map_or(H3Priority::DEFAULT, |s| s.priorities.get_or(id, H3Priority::DEFAULT))
-        }
     }
     #[cold]
     #[inline(never)]
@@ -1478,10 +1405,7 @@ impl StreamRegistry {
     fn clear_fast_slot(&mut self, i: usize, id: u64) {
         self.active_mask &= !(1u64 << i);
         self.active_count -= 1;
-        if (self.slow_flags & SLOW_DISPLACED) != 0
-            && let Some(fast) = self.fast.as_deref()
-            && i != Self::slot_idx_mul(id, fast.slot_mul, self.hash_seed)
-        {
+        if (self.slow_flags & SLOW_DISPLACED) != 0 && i != Self::slot_idx(id, self.hash_seed) {
             self.displaced_count = self.displaced_count.saturating_sub(1);
             if self.displaced_count == 0 {
                 self.slow_flags &= !SLOW_DISPLACED;
@@ -1500,13 +1424,11 @@ impl StreamRegistry {
         if self.single_id != NO_SINGLE_ID {
             self.spill_single();
         }
-        let seed = self.hash_seed;
-        let fast = self.fast_mut();
-        let base = Self::slot_idx_mul(id, fast.slot_mul, seed);
+        let base = Self::slot_idx(id, self.hash_seed);
         if let Some(i) = self.find_free_slot(base) {
             self.active_mask |= 1u64 << i;
             self.active_count += 1;
-            self.fast_mut().slots[i] = (id, state);
+            self.fast_mut().write(i, id, state);
             if i != base {
                 self.displaced_count += 1;
                 self.slow_flags |= SLOW_DISPLACED;
@@ -1531,9 +1453,10 @@ impl StreamRegistry {
     #[inline(always)]
     pub(crate) fn insert_idle_fast(&mut self, id: u64, expected_body: Option<u64>, max_body: u64) -> Result<(), H3Error> {
         let state = RequestStreamState::new(expected_body, max_body, 0, 0)?;
+        let seed = self.hash_seed;
         if let Some(fast) = self.fast.as_deref_mut() {
-            let base = Self::slot_idx_mul(id, fast.slot_mul, self.hash_seed);
-            fast.slots[base] = (id, state);
+            let base = Self::slot_idx(id, seed);
+            fast.write(base, id, state);
             self.active_mask = 1u64 << base;
         } else {
             self.single_id = id;
@@ -1544,11 +1467,11 @@ impl StreamRegistry {
         Ok(())
     }
     #[inline(never)]
-    fn find_fast_insert_slot_displaced(&self, fast: &FastStreamSlots, base: usize, id: u64, base_empty: bool) -> Option<(usize, usize)> {
+    fn find_fast_insert_slot_displaced(active_mask: u64, fast: &FastStreamSlots, base: usize, id: u64, base_empty: bool) -> Option<(usize, usize)> {
         if base_empty {
             for d in 1..PROBE_LEN {
                 let i = (base + d) & (FAST_STREAMS - 1);
-                if (self.active_mask & (1u64 << i)) != 0 && fast.slots[i].0 == id {
+                if (active_mask & (1u64 << i)) != 0 && fast.slot_id(i) == id {
                     return None;
                 }
             }
@@ -1557,30 +1480,30 @@ impl StreamRegistry {
         let mut free = usize::MAX;
         for d in 1..PROBE_LEN {
             let i = (base + d) & (FAST_STREAMS - 1);
-            if (self.active_mask & (1u64 << i)) == 0 {
+            if (active_mask & (1u64 << i)) == 0 {
                 if free == usize::MAX {
                     free = i;
                 }
-            } else if fast.slots[i].0 == id {
+            } else if fast.slot_id(i) == id {
                 return None;
             }
         }
         (free != usize::MAX).then_some((base, free))
     }
     #[inline(always)]
-    fn find_fast_insert_slot(&self, fast: &FastStreamSlots, id: u64) -> Option<(usize, usize)> {
-        let base = Self::slot_idx_mul(id, fast.slot_mul, self.hash_seed);
+    fn find_fast_insert_slot_raw(active_mask: u64, slow_flags: u8, hash_seed: u64, fast: &FastStreamSlots, id: u64) -> Option<(usize, usize)> {
+        let base = Self::slot_idx(id, hash_seed);
         let bit = 1u64 << base;
-        if (self.active_mask & bit) == 0 {
-            if (self.slow_flags & SLOW_DISPLACED) != 0 && (self.active_mask & DISPLACED_PROBE_MASK.rotate_left(base as u32)) != 0 {
-                return self.find_fast_insert_slot_displaced(fast, base, id, true);
+        if (active_mask & bit) == 0 {
+            if (slow_flags & SLOW_DISPLACED) != 0 && (active_mask & DISPLACED_PROBE_MASK.rotate_left(base as u32)) != 0 {
+                return Self::find_fast_insert_slot_displaced(active_mask, fast, base, id, true);
             }
             return Some((base, base));
         }
-        if fast.slots[base].0 == id {
+        if fast.slot_id(base) == id {
             return None;
         }
-        self.find_fast_insert_slot_displaced(fast, base, id, false)
+        Self::find_fast_insert_slot_displaced(active_mask, fast, base, id, false)
     }
     #[inline(always)]
     pub(crate) fn try_prepare_new_fast(&self, id: u64, max_concurrent: usize) -> Option<(usize, usize)> {
@@ -1589,7 +1512,7 @@ impl StreamRegistry {
                 return Some((usize::MAX, usize::MAX));
             }
             if let Some(fast) = self.fast.as_deref() {
-                return self.find_fast_insert_slot(fast, id);
+                return Self::find_fast_insert_slot_raw(self.active_mask, self.slow_flags, self.hash_seed, fast, id);
             }
         }
         None
@@ -1602,7 +1525,7 @@ impl StreamRegistry {
             self.active_count = 1;
         } else {
             if let Some(fast) = self.fast.as_deref_mut() {
-                fast.slots[target] = (id, state);
+                fast.write(target, id, state);
             }
             self.active_mask |= 1u64 << target;
             self.active_count += 1;
@@ -1613,35 +1536,40 @@ impl StreamRegistry {
         }
     }
     #[inline(always)]
-    fn try_insert_new_inline<F: FnOnce() -> Result<RequestStreamState, H3Error>>(&mut self, id: u64, max_concurrent: usize, make_state: F) -> Option<Result<(), H3Error>> {
-        let prepared = self.try_prepare_new_fast(id, max_concurrent)?;
-        let state = match make_state() {
-            Ok(s) => s,
-            Err(e) => return Some(Err(e)),
-        };
-        self.insert_prepared_fast(id, prepared, state);
-        Some(Ok(()))
-    }
-    #[inline(always)]
     pub(crate) fn try_insert_new_prechecked(&mut self, id: u64, max_concurrent: usize, expected_body: Option<u64>, max_body: u64) -> Option<()> {
-        if (self.active_count | (self.slow_flags & !SLOW_DISPLACED)) == 0 && self.fast.is_none() && max_concurrent > 0 {
-            self.single_id = id;
-            self.single_state = RequestStreamState::from_prechecked(expected_body, max_body);
-            self.active_count = 1;
-            return Some(());
+        if (self.slow_flags & !SLOW_DISPLACED) == 0 && (self.active_count as usize) < max_concurrent {
+            if self.active_count == 0 && self.fast.is_none() {
+                self.single_id = id;
+                self.single_state = RequestStreamState::from_prechecked(expected_body, max_body);
+                self.active_count = 1;
+                return Some(());
+            }
+            let (seed, active_mask, slow_flags) = (self.hash_seed, self.active_mask, self.slow_flags);
+            if let Some(fast) = self.fast.as_deref_mut() {
+                let base = Self::slot_idx(id, seed);
+                let bit = 1u64 << base;
+                if (active_mask & bit) == 0 && (slow_flags & SLOW_DISPLACED) == 0 {
+                    fast.write_prechecked(base, id, expected_body, max_body);
+                    self.active_mask |= bit;
+                    self.active_count += 1;
+                    return Some(());
+                }
+                let (_, target) = Self::find_fast_insert_slot_raw(active_mask, slow_flags, seed, fast, id)?;
+                self.insert_prepared_fast(id, (base, target), RequestStreamState::from_prechecked(expected_body, max_body));
+                return Some(());
+            }
         }
-        if self.try_insert_new_inline(id, max_concurrent, || Ok(RequestStreamState::from_prechecked(expected_body, max_body))).is_some() {
-            return Some(());
-        }
-        match self.try_insert_new_slow(id, max_concurrent, expected_body, max_body) {
-            Some(Ok(())) => Some(()),
-            _ => None,
-        }
+        matches!(self.try_insert_new_slow(id, max_concurrent, expected_body, max_body), Some(Ok(()))).then_some(())
     }
     #[inline(always)]
     pub(crate) fn try_insert_new_fast(&mut self, id: u64, max_concurrent: usize, expected_body: Option<u64>, max_body: u64) -> Option<Result<(), H3Error>> {
-        if let Some(res) = self.try_insert_new_inline(id, max_concurrent, || RequestStreamState::new(expected_body, max_body, 0, 0)) {
-            return Some(res);
+        if let Some(prepared) = self.try_prepare_new_fast(id, max_concurrent) {
+            let state = match RequestStreamState::new(expected_body, max_body, 0, 0) {
+                Ok(s) => s,
+                Err(e) => return Some(Err(e)),
+            };
+            self.insert_prepared_fast(id, prepared, state);
+            return Some(Ok(()));
         }
         self.try_insert_new_slow(id, max_concurrent, expected_body, max_body)
     }
@@ -1655,11 +1583,11 @@ impl StreamRegistry {
             bm.counted_unstarted = false;
             self.blocked_unstarted = self.blocked_unstarted.saturating_sub(1);
         }
-        if self.single_id == id {
-            self.single_state = state;
+        if let Some(i) = self.find_slot(id) {
+            self.fast_mut().write(i, id, state);
             self.mark_meta_active(id);
-        } else if let Some(i) = self.find_slot(id) {
-            self.fast_mut().slots[i].1 = state;
+        } else if self.single_id == id {
+            self.single_state = state;
             self.mark_meta_active(id);
         } else if (self.slow_flags & SLOW_STREAMS) != 0 && self.slow.as_deref().is_some_and(|s| s.streams.contains_key(id)) {
             self.insert_overflow(id, state);
@@ -1705,22 +1633,34 @@ impl StreamRegistry {
         self.finish_or_release_meta(id, is_err, false, true);
     }
     #[inline(always)]
-    const fn check_fin_body(st: RequestStreamState, data_len: usize) -> Result<(), H3Error> {
+    const fn check_fin_packed(packed: u64, rem: u64, data_len: usize) -> Result<(), H3Error> {
         let n = data_len as u64;
-        if (st.flags & ST_HAS_CL) != 0 {
-            if n == st.body_remaining {
+        if (packed & SLOT_HAS_CL) != 0 {
+            if n == rem {
                 Ok(())
             } else {
                 Err(H3Error::ContentLengthMismatch)
             }
-        } else if n <= st.body_remaining {
+        } else if n <= rem {
             Ok(())
         } else {
             Err(H3Error::BodyTooLarge)
         }
     }
+    #[inline(always)]
+    const fn check_fin_body(st: RequestStreamState, data_len: usize) -> Result<(), H3Error> {
+        Self::check_fin_packed(if (st.flags & ST_HAS_CL) != 0 { SLOT_HAS_CL } else { 0 }, st.body_remaining, data_len)
+    }
     #[inline]
     fn take_stream_if(&mut self, id: u64, pred: impl FnOnce(RequestStreamState) -> bool) -> Option<RequestStreamState> {
+        if let Some(i) = self.find_slot(id) {
+            let st = self.fast.as_deref()?.read(i);
+            if !pred(st) {
+                return None;
+            }
+            self.clear_fast_slot(i, id);
+            return Some(st);
+        }
         if self.single_id == id {
             let st = self.single_state;
             if !pred(st) {
@@ -1728,14 +1668,6 @@ impl StreamRegistry {
             }
             self.single_id = NO_SINGLE_ID;
             self.active_count = 0;
-            return Some(st);
-        }
-        if let Some(i) = self.find_slot(id) {
-            let st = self.fast.as_deref()?.slots[i].1;
-            if !pred(st) {
-                return None;
-            }
-            self.clear_fast_slot(i, id);
             return Some(st);
         }
         if (self.slow_flags & SLOW_STREAMS) == 0 {
@@ -1766,18 +1698,13 @@ impl StreamRegistry {
         for d in 1..PROBE_LEN {
             let i = (base + d) & (FAST_STREAMS - 1);
             if (self.active_mask & (1u64 << i)) != 0 {
-                let (sid, st) = fast.slots[i];
-                if sid == id {
-                    if (st.flags & !ST_HAS_CL) != 0 {
-                        return None;
-                    }
-                    self.active_mask &= !(1u64 << i);
-                    self.active_count -= 1;
-                    self.displaced_count = self.displaced_count.saturating_sub(1);
-                    if self.displaced_count == 0 {
-                        self.slow_flags &= !SLOW_DISPLACED;
-                    }
-                    return Some(Self::check_fin_body(st, data_len));
+                let (packed, rem) = fast.slots[i];
+                if ((packed ^ id) & !SLOT_HAS_CL) == 0 {
+                    self.clear_fast_slot(i, id);
+                    return Some(Self::check_fin_packed(packed, rem, data_len));
+                }
+                if (packed & crate::varint::MAX_VARINT) == id {
+                    return None;
                 }
             }
         }
@@ -1795,20 +1722,20 @@ impl StreamRegistry {
             return self.finish_fast_data_server_slow(id, data_len);
         }
         if (self.slow_flags & (SLOW_PRIOS | SLOW_METHODS)) == 0 {
-            if let Some(fast) = self.fast.as_deref()
-                && self.active_mask != 0
+            if self.active_mask != 0
+                && let Some(fast) = self.fast.as_deref()
             {
-                let base = Self::slot_idx_mul(id, fast.slot_mul, self.hash_seed);
+                let base = Self::slot_idx(id, self.hash_seed);
                 let bit = 1u64 << base;
                 if (self.active_mask & bit) != 0 {
-                    let (sid, st) = fast.slots[base];
-                    if sid == id {
-                        if (st.flags & !ST_HAS_CL) != 0 {
-                            return None;
-                        }
+                    let (packed, rem) = fast.slots[base];
+                    if ((packed ^ id) & !SLOT_HAS_CL) == 0 {
                         self.active_mask &= !bit;
                         self.active_count -= 1;
-                        return Some(Self::check_fin_body(st, data_len));
+                        return Some(Self::check_fin_packed(packed, rem, data_len));
+                    }
+                    if (packed & crate::varint::MAX_VARINT) == id {
+                        return None;
                     }
                 }
                 if (self.slow_flags & SLOW_DISPLACED) != 0

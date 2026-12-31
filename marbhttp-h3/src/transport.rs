@@ -44,7 +44,8 @@ const MAX_OUT_ERR_RETRIES: u8 = 2;
 type ExtUniPrefix<'a, R> = Option<(Option<R>, &'a [u8])>;
 type CheckedHdrOut = (usize, Option<u64>, bool, Option<H3Priority>);
 type SendHdrEncodeFn<'a> = &'a mut dyn FnMut(&mut H3Connection, &mut BoundedVecSink<'_>, Option<&mut Vec<u8>>) -> Result<CheckedHdrOut, H3Error>;
-type EncodedHdrBody<'a> = (&'a [u8], Option<u64>, bool, Option<H3Priority>);
+type SendHdrOpts<'a> = ((bool, bool), Option<H3Priority>, Option<&'a [(&'a [u8], &'a [u8])]>);
+type EncodedHdrBody<'a> = (usize, &'a [u8], Option<u64>, bool, Option<H3Priority>);
 struct RestoreGuard<'a, T, V, F: FnOnce(&mut T, V)> {
     target: &'a mut T,
     val: Option<V>,
@@ -328,18 +329,6 @@ pub enum TransportEvent<'a> {
     #[doc = "Verified QUIC Stateless Reset received from peer."]
     StatelessReset,
 }
-macro_rules! define_send_hdr_methods {
-    ($($doc:literal => $fn_name:ident($(@push $is_push:expr,)? $(@role $role:ident,)? $(@merge_prio $merge:expr,)? $(@prio $prio:ident,)? $(@fast_pairs $fp:tt,)? $($arg:ident: $ty:ty),+) => ($body_expr:expr, $fin_expr:expr, $is_trl:expr, $enc_m:ident, $hdr_arg:ident);)*) => {
-        $(#[doc = $doc] #[inline] pub fn $fn_name<T: QuicTransport>(&mut self, transport: &mut T, stream_id: u64, $($arg: $ty),+) -> Result<usize, H3Error> { $(bail_if!(self.conn.role() != H3Role::$role, H3Error::FrameUnexpected);)? const MERGE_PRIO: bool = define_send_hdr_methods!(@flag $($merge)?); let (body, fin) = ($body_expr, $fin_expr); let blen = body.map_or(0, <[u8]>::len); $(define_send_hdr_methods!(@try_fast $fp, self, transport, stream_id, $hdr_arg, body, fin, MERGE_PRIO);)? self.send_headers_common::<{ define_send_hdr_methods!(@flag $($is_push)?) }, MERGE_PRIO, T, _>(transport, stream_id, body, (fin, $is_trl), define_send_hdr_methods!(@opt $($prio)?), |c, w, e| c.$enc_m(stream_id, $hdr_arg, blen, fin, w, e.map(|v| v as &mut dyn marbhttp_header_secure::ByteSink))) })*
-    };
-    (@try_fast yes, $self:ident, $tr:ident, $sid:ident, $hdrs:ident, $body:ident, $fin:ident, $merge:expr) => {
-        if let Some(res) = $self.try_send_headers_cached_fast::<$merge, T>($tr, $sid, $hdrs, $body, $fin) {
-            return res;
-        }
-    };
-    (@flag) => { false }; (@flag $b:expr) => { $b };
-    (@opt) => { None }; (@opt $p:ident) => { Some($p) };
-}
 
 #[doc = "Zero-dependency abstraction over a QUIC transport (e.g. `tokio-quiche`, `quiche`, or in-memory mock)."]
 pub trait QuicTransport {
@@ -481,10 +470,12 @@ struct OutPushState {
 }
 use crate::conn::id_opt;
 const NO_ID: u64 = u64::MAX;
-const FINISHED_MASK: u64 = (1u64 << 61) - 1;
+const FINISHED_MASK: u64 = (1u64 << 60) - 1;
+const TX_HDR_CACHE_VALID: u64 = 1u64 << 60;
 const EXPLICIT_WRITABLE: u64 = 1u64 << 61;
 const LOCAL_ENC_OPENED: u64 = 1u64 << 62;
 const LOCAL_DEC_OPENED: u64 = 1u64 << 63;
+const TX_HDR_CACHE_HDR_LEN: usize = 24;
 #[derive(Clone, Debug)]
 struct BufferedWtStream {
     session_id: u64,
@@ -645,6 +636,9 @@ pub struct H3TransportDriver {
 const _: () = assert!(core::mem::size_of::<H3TransportDriver>() <= 1024);
 
 macro_rules! fwd_driver {
+    (@const $($doc:literal => $fn_name:ident() -> $ret:ty => |$s:ident| $body:expr;)*) => {
+        $(#[doc = $doc] #[inline] pub const fn $fn_name(&self) -> $ret { let $s = self; $body })*
+    };
     ($($doc:literal => $fn_name:ident($($arg:ident: $ty:ty),*) -> $ret:ty => |$s:ident| $body:expr;)*) => {
         $(#[doc = $doc] #[inline] pub fn $fn_name(&self $(, $arg: $ty)*) -> $ret { let $s = self; $body })*
     };
@@ -666,25 +660,11 @@ impl H3TransportDriver {
         let ext = if seed == conn.hash_seed() { None } else { Some(ExtTransportState::alloc_boxed(seed)) };
         Self { conn, tx_wire_buf: Vec::new(), local_control_stream_id: NO_ID, local_qpack_encoder_stream_id: NO_ID, local_qpack_decoder_stream_id: NO_ID, ext, finished_contiguous: 0 }
     }
-    #[doc = "Returns a shared reference to the underlying [`H3Connection`]."]
-    #[inline]
-    pub const fn connection(&self) -> &H3Connection {
-        &self.conn
-    }
-    #[doc = "Returns the configured local Control stream ID, if set."]
-    #[inline]
-    pub const fn local_control_stream_id(&self) -> Option<u64> {
-        id_opt(self.local_control_stream_id)
-    }
-    #[doc = "Returns the configured local QPACK encoder stream ID, if set."]
-    #[inline]
-    pub const fn local_qpack_encoder_stream_id(&self) -> Option<u64> {
-        id_opt(self.local_qpack_encoder_stream_id)
-    }
-    #[doc = "Returns the configured local QPACK decoder stream ID, if set."]
-    #[inline]
-    pub const fn local_qpack_decoder_stream_id(&self) -> Option<u64> {
-        id_opt(self.local_qpack_decoder_stream_id)
+    fwd_driver! { @const
+        "Returns a shared reference to the underlying [`H3Connection`]." => connection() -> &H3Connection => |s| &s.conn;
+        "Returns the configured local Control stream ID, if set." => local_control_stream_id() -> Option<u64> => |s| id_opt(s.local_control_stream_id);
+        "Returns the configured local QPACK encoder stream ID, if set." => local_qpack_encoder_stream_id() -> Option<u64> => |s| id_opt(s.local_qpack_encoder_stream_id);
+        "Returns the configured local QPACK decoder stream ID, if set." => local_qpack_decoder_stream_id() -> Option<u64> => |s| id_opt(s.local_qpack_decoder_stream_id);
     }
     #[inline(always)]
     fn get_bidi_out_state(&self, sid: u64) -> OutStreamState {
@@ -1094,11 +1074,6 @@ impl H3TransportDriver {
         }
         Ok(())
     }
-    #[doc = "Closes an active WebTransport session locally and resets/stops all of its active child uni/bidi streams with `WT_SESSION_GONE` (`0x170d7b68`) and any buffered early streams with `WT_BUFFERED_STREAM_REJECTED` (`0x3994bd84`)."]
-    #[inline(always)]
-    pub fn close_webtransport_session<T: QuicTransport>(&mut self, transport: &mut T, session_id: u64) {
-        self.close_webtransport_session_dyn(&mut DynTransportRef(transport), session_id);
-    }
     #[inline(never)]
     fn close_webtransport_session_dyn(&mut self, transport: &mut DynTransportRef<'_>, session_id: u64) {
         self.conn.close_webtransport_session(session_id);
@@ -1215,35 +1190,6 @@ impl H3TransportDriver {
     fn send_parts_tracked<T: QuicTransport, const IS_UNI: bool>(&mut self, transport: &mut T, sid: u64, head: &[u8], tail: &[u8], fin: bool, err0: bool) -> Result<usize, (H3Error, bool)> {
         self.send_parts_inner::<T, IS_UNI>(transport, sid, (head, tail), fin, err0, false)
     }
-    #[cold]
-    #[inline(never)]
-    fn queue_clean_bidi_remainder(&mut self, sid: u64, rem_head: &[u8], rem_tail: &[u8], fin: bool) -> Result<(), H3Error> {
-        let (max_q, mut q) = (self.max_total_stream_buf(), CursorBuf::default());
-        if !rem_head.is_empty() {
-            q.append(rem_head, max_q)?;
-        }
-        if !rem_tail.is_empty() {
-            q.append(rem_tail, max_q)?;
-        }
-        let prio = self.conn.stream_priority(sid);
-        self.conn.transport_bidi_mut().insert_and_enqueue_out(sid, PendingOutEntry { buf: q, fin, ..PendingOutEntry::default() }, prio);
-        Ok(())
-    }
-    #[cold]
-    #[inline(never)]
-    fn handle_clean_bidi_tx_err<T: QuicTransport>(&mut self, transport: &mut T, sid: u64, err: H3Error, sent: usize, cancel_untransmitted: bool, rem: (&[u8], &[u8], bool)) -> (H3Error, bool) {
-        if err.is_stream_error() {
-            self.on_bidi_stream_stopped(transport, sid);
-            if sent == 0 && cancel_untransmitted {
-                let _ = self.conn.encoder_mut().apply_decoder_instruction(QpackDecoderInstruction::StreamCancellation(sid));
-            }
-            (err, false)
-        } else if sent > 0 {
-            (err, self.queue_clean_bidi_remainder(sid, rem.0, rem.1, rem.2).is_ok())
-        } else {
-            (err, false)
-        }
-    }
     #[inline(always)]
     fn tx_two_parts<'a, const IS_UNI: bool, T: QuicTransport>(transport: &mut T, sid: u64, (head, tail): (&'a [u8], &'a [u8]), fin: bool) -> (usize, Option<TxPartsRem<'a>>) {
         let mut sent = 0usize;
@@ -1263,52 +1209,9 @@ impl H3TransportDriver {
         }
         (sent, None)
     }
-    #[inline]
-    fn send_parts_clean_bidi<T: QuicTransport>(&mut self, transport: &mut T, sid: u64, (head, tail): (&[u8], &[u8]), fin: bool, cancel_untransmitted: bool, avail: usize) -> Result<usize, (H3Error, bool)> {
-        let total_len = head.len().saturating_add(tail.len());
-        bail_if!(total_len > avail, (H3Error::FrameTooLarge, false));
-        if total_len == 0 {
-            if !fin {
-                return Ok(0);
-            }
-            return match transport.send_bidi_fin(sid) {
-                Ok(true) => {
-                    self.conn.clear_stream_priority(sid);
-                    Ok(0)
-                }
-                Ok(false) => {
-                    self.queue_clean_bidi_remainder(sid, &[], &[], true).map_err(|e| (e, false))?;
-                    Ok(0)
-                }
-                Err(e) => {
-                    let err = OutStreamQueue::map_tx_err(transport, e);
-                    Err(self.handle_clean_bidi_tx_err(transport, sid, err, 0, cancel_untransmitted, (&[], &[], true)))
-                }
-            };
-        }
-        let (sent, rem) = Self::tx_two_parts::<false, T>(transport, sid, (head, tail), fin);
-        if let Some((rem_h, rem_t, err)) = rem {
-            return match err {
-                Some(err) => Err(self.handle_clean_bidi_tx_err(transport, sid, err, sent, cancel_untransmitted, (rem_h, rem_t, fin))),
-                None => {
-                    self.queue_clean_bidi_remainder(sid, rem_h, rem_t, fin).map_err(|e| (e, false))?;
-                    Ok(sent)
-                }
-            };
-        }
-        if fin {
-            self.conn.clear_stream_priority(sid);
-        }
-        Ok(sent)
-    }
     #[inline(never)]
     fn send_parts_inner<T: QuicTransport, const IS_UNI: bool>(&mut self, transport: &mut T, sid: u64, (head, tail): (&[u8], &[u8]), fin: bool, err0: bool, cancel_untransmitted: bool) -> Result<usize, (H3Error, bool)> {
         let (max_q, total_len, mut prior) = (self.max_total_stream_buf(), head.len().saturating_add(tail.len()), 0usize);
-        if !IS_UNI && self.bidi_out_empty() && !err0 {
-            bail_if!(self.conn.metadata_cap() == 0, (H3Error::MaxConcurrentStreamsExceeded, false));
-            let avail = max_q.saturating_sub(self.buffered_stream_bytes());
-            return self.send_parts_clean_bidi(transport, sid, (head, tail), fin, cancel_untransmitted, avail);
-        }
         let prio = if IS_UNI { self.ext.as_deref().and_then(|e| e.out_push_state.get(sid)).map_or(H3Priority::new(0, false), |pst| self.conn.push_priority(pst.push_id)) } else { self.conn.stream_priority(sid) };
         let existing = if IS_UNI {
             self.ext.as_deref_mut().and_then(|e| e.out_uni.take_entry(sid)).map(|e| (e.buf, e.fin))
@@ -1432,11 +1335,6 @@ impl H3TransportDriver {
             self.conn.clear_stream_priority(sid);
         }
         Ok(prior + sent)
-    }
-    #[doc = "Flushes all outbound bytes queued under QUIC flow-control backpressure across Control, QPACK, bidirectional, push, and WebTransport streams."]
-    #[inline(always)]
-    pub fn flush_pending<T: QuicTransport>(&mut self, transport: &mut T) -> Result<usize, H3Error> {
-        self.flush_pending_dyn(&mut DynTransportRef(transport))
     }
     #[inline(never)]
     fn flush_pending_dyn(&mut self, transport: &mut DynTransportRef<'_>) -> Result<usize, H3Error> {
@@ -1974,19 +1872,15 @@ impl H3TransportDriver {
         if self.ext.as_deref().is_some_and(|e| e.wt_buffered_streams.contains_key(sid)) {
             return self.append_buffered_wt_stream::<true, T>(transport, sid, rem, fin, on_event);
         }
-        if let Some(prev) = self.ext.as_deref_mut().and_then(|e| e.take_pending_uni(sid, PendingUniKind::WtUni)) {
-            let (hdr, prev_len, total) = accum_prefix(prev, rem);
-            let (session_id, consumed) = match decode_varint(&hdr[..total]) {
-                Ok(v) => v,
-                Err(H3Error::Incomplete) if !fin => {
-                    self.ext_mut().set_pending_uni(sid, PendingUniKind::WtUni, hdr, total as u8);
-                    return Ok(());
-                }
-                Err(H3Error::Incomplete) => return Err(H3Error::FrameError),
-                Err(e) => return Err(e),
-            };
+        let Some((parsed, tail)) = self.resolve_ext_uni_prefix(sid, rem, fin, PendingUniKind::WtUni, |_, _, b| {
+            let (session_id, consumed) = decode_varint(b)?;
             bail_if!((session_id & 0x03) != 0 || session_id > MAX_VARINT, H3Error::IdError);
-            let tail = &rem[consumed.saturating_sub(prev_len)..];
+            Ok((session_id, consumed))
+        })?
+        else {
+            return Ok(());
+        };
+        if let Some(session_id) = parsed {
             if self.conn.is_webtransport_session(session_id) {
                 self.conn.bind_webtransport_uni_session(sid, session_id)?;
                 return self.deliver_wt_in_data::<true, T>(transport, sid, session_id, tail, fin, on_event);
@@ -1995,7 +1889,7 @@ impl H3TransportDriver {
             return Ok(());
         }
         let session_id = self.conn.webtransport_uni_session(sid).ok_or(H3Error::IdError)?;
-        self.deliver_wt_in_data::<true, T>(transport, sid, session_id, rem, fin, on_event)
+        self.deliver_wt_in_data::<true, T>(transport, sid, session_id, tail, fin, on_event)
     }
     #[inline]
     fn check_bidi_in_admit(&self, sid: u64) -> Result<(), H3Error> {
@@ -2449,11 +2343,6 @@ impl H3TransportDriver {
         }
         self.process_event_other_cold(&mut DynTransportRef(transport), event, &mut on_event)
     }
-    #[doc = "Sends `STOP_SENDING` for a non-critical peer unidirectional stream and releases its tracked slot."]
-    #[inline(always)]
-    pub fn stop_sending_uni_stream<T: QuicTransport>(&mut self, transport: &mut T, sid: u64, code: H3ErrorCode) -> Result<(), H3Error> {
-        self.stop_sending_uni_stream_dyn(&mut DynTransportRef(transport), sid, code)
-    }
     #[inline(never)]
     fn stop_sending_uni_stream_dyn(&mut self, transport: &mut DynTransportRef<'_>, sid: u64, code: H3ErrorCode) -> Result<(), H3Error> {
         bail_if!(sid > MAX_VARINT, H3Error::IdError);
@@ -2468,27 +2357,16 @@ impl H3TransportDriver {
         {
             return Self::send_or_queue_uni(transport, sid, &mut e.pending_control_out, &self.tx_wire_buf, max_buf);
         }
-        let mut sent = 0usize;
-        while sent < self.tx_wire_buf.len() {
-            match transport.send_uni_stream(sid, &self.tx_wire_buf[sent..]) {
-                Ok(0) => {
-                    Self::ensure_ext(&mut self.ext, self.conn.hash_seed()).pending_control_out.append(&self.tx_wire_buf[sent..], max_buf)?;
-                    break;
-                }
-                Ok(n) => sent += n.min(self.tx_wire_buf.len() - sent),
-                Err(e) => return Err(if transport.is_stream_error(&e) { H3Error::ClosedCriticalStream } else { H3Error::ConnectionClosed }),
-            }
+        let sent = Self::send_uni_slice(transport, sid, &self.tx_wire_buf)?;
+        if sent < self.tx_wire_buf.len() {
+            Self::ensure_ext(&mut self.ext, self.conn.hash_seed()).pending_control_out.append(&self.tx_wire_buf[sent..], max_buf)?;
         }
         Ok(sent)
-    }
-    #[doc = "Opens the local HTTP/3 Control unidirectional stream (`stream_id`) and sends the initial `SETTINGS` frame."]
-    #[inline(always)]
-    pub fn open_local_control_stream<T: QuicTransport>(&mut self, transport: &mut T, sid: u64) -> Result<usize, H3Error> {
-        self.open_local_control_stream_dyn(&mut DynTransportRef(transport), sid)
     }
     #[inline(never)]
     fn open_local_control_stream_dyn(&mut self, transport: &mut DynTransportRef<'_>, sid: u64) -> Result<usize, H3Error> {
         bail_if!(sid > MAX_VARINT, H3Error::IdError);
+        self.finished_contiguous &= !TX_HDR_CACHE_VALID;
         self.tx_wire_buf.clear();
         self.conn.encode_local_control_stream(&mut self.tx_wire_buf)?;
         let settings_payload_len = self.tx_wire_buf.get(1..).and_then(|b| crate::frame::H3FrameHeader::decode(b).ok()).map_or(0, |(h, _)| h.length);
@@ -2501,6 +2379,7 @@ impl H3TransportDriver {
     fn send_control_frame(&mut self, transport: &mut DynTransportRef<'_>, frame_type: u64, is_extension: bool, encode: impl FnOnce(&mut H3Connection, &mut Vec<u8>) -> Result<usize, H3Error>) -> Result<usize, H3Error> {
         self.conn.ensure_app_data()?;
         let ctrl_id = id_opt(self.local_control_stream_id).ok_or(H3Error::IdError)?;
+        self.finished_contiguous &= !TX_HDR_CACHE_VALID;
         self.tx_wire_buf.clear();
         let written = encode(&mut self.conn, &mut self.tx_wire_buf)?;
         if is_extension {
@@ -2512,6 +2391,10 @@ impl H3TransportDriver {
         self.send_or_queue_control(transport, ctrl_id, max_buf)
     }
     fwd_driver! { @dyn
+        "Closes an active WebTransport session locally and resets/stops all of its active child uni/bidi streams with `WT_SESSION_GONE` (`0x170d7b68`) and any buffered early streams with `WT_BUFFERED_STREAM_REJECTED` (`0x3994bd84`)." => close_webtransport_session(session_id: u64) -> () => |s, tr| s.close_webtransport_session_dyn(tr, session_id);
+        "Flushes all outbound bytes queued under QUIC flow-control backpressure across Control, QPACK, bidirectional, push, and WebTransport streams." => flush_pending() -> Result<usize, H3Error> => |s, tr| s.flush_pending_dyn(tr);
+        "Sends `STOP_SENDING` for a non-critical peer unidirectional stream and releases its tracked slot." => stop_sending_uni_stream(sid: u64, code: H3ErrorCode) -> Result<(), H3Error> => |s, tr| s.stop_sending_uni_stream_dyn(tr, sid, code);
+        "Opens the local HTTP/3 Control unidirectional stream (`stream_id`) and sends the initial `SETTINGS` frame." => open_local_control_stream(sid: u64) -> Result<usize, H3Error> => |s, tr| s.open_local_control_stream_dyn(tr, sid);
         "Sends a graceful `GOAWAY` frame on the local Control stream, enforcing monotonic IDs." => send_goaway(id: u64) -> Result<usize, H3Error> => |s, tr| s.send_control_frame(tr, 0x07, false, |c, b| c.encode_goaway(id, b));
         "Sends RFC 9114 §5.2 Phase-1 graceful `GOAWAY` on the local Control stream." => send_graceful_goaway_initial() -> Result<usize, H3Error> => |s, tr| s.send_control_frame(tr, 0x07, false, |c, b| c.encode_graceful_goaway_initial(b));
         "Sends RFC 9114 §5.2 Phase-2 graceful `GOAWAY` on the local Control stream." => send_graceful_goaway_final() -> Result<usize, H3Error> => |s, tr| s.send_control_frame(tr, 0x07, false, |c, b| c.encode_graceful_goaway_final(b));
@@ -2520,6 +2403,8 @@ impl H3TransportDriver {
         "Sends a `MAX_PUSH_ID` frame on the local Control stream (client role only)." => send_max_push_id(push_id: u64) -> Result<usize, H3Error> => |s, tr| s.send_control_frame(tr, 0x0d, false, |c, b| c.encode_max_push_id(push_id, b));
         "Sends a `CANCEL_PUSH` frame on the local Control stream, enforcing `MAX_PUSH_ID` bounds." => send_cancel_push(push_id: u64) -> Result<usize, H3Error> => |s, tr| s.send_cancel_push_dyn(tr, push_id);
         "Encodes and sends an opt-in HTTP/3 extension frame on the local Control stream (rejects built-in HTTP/3 and reserved HTTP/2 frame types)." => send_control_extension_frame(frame_type: u64, payload: &[u8]) -> Result<usize, H3Error> => |s, tr| s.send_control_frame(tr, frame_type, true, |c, b| c.encode_extension_frame(frame_type, payload, b));
+        "Encodes and sends an opt-in HTTP/3 extension frame on bidirectional request `stream_id` (rejects built-in HTTP/3, reserved HTTP/2, and WebTransport `0x41` frame types, as well as finished/WebTransport streams, queued FINs, Content-Length mismatches, and metadata/buffer cap violations)." => send_extension_frame(stream_id: u64, frame_type: u64, payload: &[u8], fin: bool) -> Result<usize, H3Error> => |s, tr| s.send_extension_frame_dyn(tr, stream_id, frame_type, payload, fin);
+        "Sends a streaming `DATA` frame chunk (auto-chunked to `max_frame_payload_size`) on opened push stream `uni_stream_id`, optionally terminating with `FIN` (server role only)." => send_push_data(uni_stream_id: u64, payload: &[u8], fin: bool) -> Result<usize, H3Error> => |s, tr| s.send_data_common::<true, DynTransportRef<'_>>(tr, uni_stream_id, payload, fin);
     }
     #[inline(never)]
     fn send_cancel_push_dyn(&mut self, transport: &mut DynTransportRef<'_>, push_id: u64) -> Result<usize, H3Error> {
@@ -2530,11 +2415,6 @@ impl H3TransportDriver {
     #[inline]
     fn is_wt_bidi_stream(&self, stream_id: u64) -> bool {
         self.conn.has_wt_bidi_stream(stream_id) || self.ext.as_deref().is_some_and(|e| e.pending_wt_bidi.contains_key(stream_id) || e.aborted_wt_bidi.contains(stream_id))
-    }
-    #[doc = "Encodes and sends an opt-in HTTP/3 extension frame on bidirectional request `stream_id` (rejects built-in HTTP/3, reserved HTTP/2, and WebTransport `0x41` frame types, as well as finished/WebTransport streams, queued FINs, Content-Length mismatches, and metadata/buffer cap violations)."]
-    #[inline(always)]
-    pub fn send_extension_frame<T: QuicTransport>(&mut self, transport: &mut T, stream_id: u64, frame_type: u64, payload: &[u8], fin: bool) -> Result<usize, H3Error> {
-        self.send_extension_frame_dyn(&mut DynTransportRef(transport), stream_id, frame_type, payload, fin)
     }
     #[inline(never)]
     fn send_extension_frame_dyn(&mut self, transport: &mut DynTransportRef<'_>, stream_id: u64, frame_type: u64, payload: &[u8], fin: bool) -> Result<usize, H3Error> {
@@ -2552,6 +2432,7 @@ impl H3TransportDriver {
         }
         self.check_bidi_out_admit(stream_id, self.bidi_out_empty())?;
         let avail = self.max_total_stream_buf().saturating_sub(self.buffered_stream_bytes());
+        self.finished_contiguous &= !TX_HDR_CACHE_VALID;
         self.tx_wire_buf.clear();
         {
             let mut sink = BoundedVecSink::new(&mut self.tx_wire_buf, avail);
@@ -2572,6 +2453,7 @@ impl H3TransportDriver {
     fn encode_with_qpack_stream<T: QuicTransport, R, F: FnOnce(&mut H3Connection, &mut BoundedVecSink<'_>, Option<&mut Vec<u8>>) -> Result<R, H3Error>>(
         &mut self, transport: &mut T, limit: usize, encode: F,
     ) -> Result<R, H3Error> {
+        self.finished_contiguous &= !TX_HDR_CACHE_VALID;
         self.tx_wire_buf.clear();
         if self.local_qpack_encoder_stream_id == NO_ID {
             let mut sink = BoundedVecSink::new(&mut self.tx_wire_buf, limit);
@@ -2618,6 +2500,7 @@ impl H3TransportDriver {
     }
     #[inline(always)]
     fn with_tx_wire<R>(&mut self, f: impl FnOnce(&mut Self, &[u8]) -> R) -> R {
+        self.finished_contiguous &= !TX_HDR_CACHE_VALID;
         let wire = core::mem::take(&mut self.tx_wire_buf);
         let mut guard = RestoreGuard::new(self, wire, |this, w| this.tx_wire_buf = w);
         let (this, wire) = guard.parts_mut();
@@ -2692,7 +2575,7 @@ impl H3TransportDriver {
         let (body_len, max_payload) = (body.map_or(0, <[u8]>::len), self.conn.config().max_frame_payload_size);
         let data_wire_len = Self::data_frames_wire_len(body_len, max_payload)?;
         bail_if!(data_wire_len > avail, H3Error::FrameTooLarge);
-        let (_, expected_body, is_info, merged_prio) = self.encode_with_qpack_stream(transport, avail - data_wire_len, encode)?;
+        let (hlen, expected_body, is_info, merged_prio) = self.encode_with_qpack_stream(transport, avail - data_wire_len, encode)?;
         let tail = match body.filter(|p| !p.is_empty()) {
             Some(p) if p.len() <= SMALL_COALESCE_LIMIT && p.len() <= max_payload => {
                 let plen = p.len();
@@ -2718,7 +2601,7 @@ impl H3TransportDriver {
             }
             None => &[],
         };
-        Ok((tail, expected_body, is_info, merged_prio))
+        Ok((hlen, tail, expected_body, is_info, merged_prio))
     }
     #[inline]
     fn send_data_framed<const IS_PUSH: bool, T: QuicTransport>(&mut self, transport: &mut T, sid: u64, payload: &[u8], fin: bool) -> Result<usize, (H3Error, bool)> {
@@ -2728,6 +2611,7 @@ impl H3TransportDriver {
             self.send_parts_tracked::<T, IS_PUSH>(transport, sid, &[], &[], fin, false)
         } else if payload.len() > max_payload {
             bail_if!(Self::data_frames_wire_len(payload.len(), max_payload).map_err(|e| (e, false))? > self.max_total_stream_buf().saturating_sub(self.buffered_stream_bytes()), (H3Error::FrameTooLarge, false));
+            self.finished_contiguous &= !TX_HDR_CACHE_VALID;
             self.tx_wire_buf.clear();
             self.conn.encode_data(payload, &mut self.tx_wire_buf).map_err(|e| (e, false))?;
             self.with_tx_wire(|this, wire| this.send_parts_tracked::<T, IS_PUSH>(transport, sid, wire, &[], fin, true))
@@ -2836,8 +2720,65 @@ impl H3TransportDriver {
         self.commit_out_stream::<IS_PUSH>(sid, push_id, st);
     }
     #[inline(always)]
-    fn try_send_headers_cached_fast<const MERGE_PRIO: bool, T: QuicTransport>(&mut self, transport: &mut T, sid: u64, headers: &[(&[u8], &[u8])], body: Option<&[u8]>, fin: bool) -> Option<Result<usize, H3Error>> {
-        if self.conn.has_ext() || !self.bidi_out_empty() {
+    fn inline_tx_hdr_matches(buf: &[u8], hdr_count: usize, wire_off: usize, headers: &[(&[u8], &[u8])]) -> bool {
+        let meta_end = TX_HDR_CACHE_HDR_LEN + hdr_count * 2;
+        if buf.len() < wire_off || meta_end > wire_off {
+            return false;
+        }
+        let mut off = meta_end;
+        let mut diff = 0u64;
+        for (i, &(name, val)) in headers.iter().enumerate() {
+            let (nl, vl) = (buf[TX_HDR_CACHE_HDR_LEN + i * 2] as usize, buf[TX_HDR_CACHE_HDR_LEN + i * 2 + 1] as usize);
+            if ((name.len() ^ nl) | (val.len() ^ vl)) != 0 || off + nl + vl > wire_off {
+                return false;
+            }
+            diff |= marbhttp_header_secure::binary_http::eq_diff_eqlen::<false>(&buf[off..off + nl], name) | marbhttp_header_secure::binary_http::eq_diff_eqlen::<true>(&buf[off + nl..off + nl + vl], val);
+            off += nl + vl;
+        }
+        off == wire_off && diff == 0
+    }
+    #[cold]
+    #[inline(never)]
+    fn store_inline_tx_hdr_cache(&mut self, headers: &[(&[u8], &[u8])], hlen: usize, expected_body: Option<u64>) {
+        if headers.is_empty() || headers.len() > 8 || hlen > 256 {
+            return;
+        }
+        let mut kv_len = headers.len() * 2;
+        for &(n, v) in headers {
+            if n.len() > 255 || v.len() > 255 {
+                return;
+            }
+            kv_len += n.len() + v.len();
+        }
+        let wire_off = TX_HDR_CACHE_HDR_LEN + kv_len;
+        if kv_len > 256 || wire_off + hlen > 536 {
+            return;
+        }
+        let total = wire_off + hlen;
+        if self.tx_wire_buf.len() < total {
+            self.tx_wire_buf.resize(total, 0);
+        }
+        self.tx_wire_buf.copy_within(0..hlen, wire_off);
+        self.tx_wire_buf[0..8].copy_from_slice(&expected_body.unwrap_or(0).to_le_bytes());
+        self.tx_wire_buf[8..16].copy_from_slice(&self.conn.peer_settings().max_field_section_size.unwrap_or(u64::MAX).to_le_bytes());
+        self.tx_wire_buf[16..18].copy_from_slice(&(wire_off as u16).to_le_bytes());
+        self.tx_wire_buf[18..20].copy_from_slice(&(hlen as u16).to_le_bytes());
+        self.tx_wire_buf[20] = headers.len() as u8;
+        self.tx_wire_buf[21] = u8::from(expected_body.is_some());
+        let mut off = TX_HDR_CACHE_HDR_LEN + headers.len() * 2;
+        for (i, &(n, v)) in headers.iter().enumerate() {
+            self.tx_wire_buf[TX_HDR_CACHE_HDR_LEN + i * 2] = n.len() as u8;
+            self.tx_wire_buf[TX_HDR_CACHE_HDR_LEN + i * 2 + 1] = v.len() as u8;
+            self.tx_wire_buf[off..off + n.len()].copy_from_slice(n);
+            off += n.len();
+            self.tx_wire_buf[off..off + v.len()].copy_from_slice(v);
+            off += v.len();
+        }
+        self.finished_contiguous |= TX_HDR_CACHE_VALID;
+    }
+    #[inline(always)]
+    fn try_send_headers_cached_fast<T: QuicTransport>(&mut self, transport: &mut T, sid: u64, headers: &[(&[u8], &[u8])], body: Option<&[u8]>, fin: bool) -> Option<Result<usize, H3Error>> {
+        if (self.finished_contiguous & TX_HDR_CACHE_VALID) == 0 || self.tx_wire_buf.len() < TX_HDR_CACHE_HDR_LEN || self.conn.has_ext() || !self.bidi_out_empty() {
             return None;
         }
         let body_len = body.map_or(0, <[u8]>::len);
@@ -2874,40 +2815,34 @@ impl H3TransportDriver {
         } else {
             3 + body_len
         };
-        if data_wire_len > avail {
+        let hdr_count = self.tx_wire_buf[20] as usize;
+        let wire_off = u16::from_le_bytes([self.tx_wire_buf[16], self.tx_wire_buf[17]]) as usize;
+        let hlen = u16::from_le_bytes([self.tx_wire_buf[18], self.tx_wire_buf[19]]) as usize;
+        let max_fs = u64::from_le_bytes(self.tx_wire_buf[8..16].try_into().unwrap_or([0; 8]));
+        if headers.len() != hdr_count || hlen + data_wire_len > avail || !self.conn.can_use_inline_tx_hdr_cache(max_fs) || !Self::inline_tx_hdr_matches(&self.tx_wire_buf, hdr_count, wire_off, headers) {
             return None;
         }
-        let max_hdr = 256usize.min(avail - data_wire_len);
-        if self.tx_wire_buf.len() < max_hdr {
-            self.tx_wire_buf.resize(max_hdr, 0);
+        let has_cl = self.tx_wire_buf[21] != 0;
+        let expected_body_val = u64::from_le_bytes(self.tx_wire_buf[0..8].try_into().unwrap_or([0; 8]));
+        let cl_ok = !has_cl || if fin { body_len as u64 == expected_body_val } else { body_len as u64 <= expected_body_val };
+        if !cl_ok {
+            return None;
         }
-        let track_prio = self.conn.role() == H3Role::Server && (sid & 0x03) == 0;
-        let cap = self.conn.metadata_cap();
-        let (hlen, expected_body, is_info) = match self.conn.try_encode_headers_cached_into_slice(sid, headers, (body_len, fin, track_prio, MERGE_PRIO), &mut self.tx_wire_buf[..max_hdr]) {
-            Ok(Some(v)) => v,
-            Ok(None) => return None,
-            Err(e) => return Some(Err(e)),
-        };
-        let mut total = hlen;
+        let total = hlen + data_wire_len;
+        let end = wire_off + total;
+        if self.tx_wire_buf.len() < end {
+            self.tx_wire_buf.resize(end, 0);
+        }
         if let Some(p) = body.filter(|p| !p.is_empty()) {
-            let (plen, need) = (p.len(), hlen + data_wire_len);
-            let hdr = if plen < 64 { &[0x00, plen as u8][..] } else { &[0x00, 0x40 | ((plen >> 8) as u8), (plen & 0xff) as u8][..] };
-            let wire = &mut self.tx_wire_buf;
-            if wire.len() >= need {
-                wire[total..total + hdr.len()].copy_from_slice(hdr);
-                total += hdr.len();
-                marbhttp_header_secure::binary_http::copy_short_inline(&mut wire[total..total + plen], p);
-                total += plen;
-            } else {
-                wire.truncate(hlen);
-                wire.reserve(data_wire_len);
-                wire.extend_from_slice(hdr);
-                wire.extend_from_slice(p);
-                total = need;
-            }
-            self.conn.note_data_sent_fast(plen);
+            let hdr: &[u8] = if body_len < 64 { &[0x00, body_len as u8] } else { &[0x00, 0x40 | ((body_len >> 8) as u8), (body_len & 0xff) as u8] };
+            let pos = wire_off + hlen;
+            self.tx_wire_buf[pos..pos + hdr.len()].copy_from_slice(hdr);
+            marbhttp_header_secure::binary_http::copy_short_inline(&mut self.tx_wire_buf[pos + hdr.len()..end], p);
         }
-        match transport.send_bidi_stream(sid, &self.tx_wire_buf[..total], fin) {
+        self.conn.note_cached_headers_and_data_sent(hlen, body_len);
+        let cap = self.conn.metadata_cap();
+        let expected_body = has_cl.then_some(expected_body_val);
+        Some(match transport.send_bidi_stream(sid, &self.tx_wire_buf[wire_off..end], fin) {
             Ok(n) if n >= total => {
                 if fin {
                     if self.conn.has_non_default_priorities() || self.conn.transport_bidi().is_some() {
@@ -2915,17 +2850,21 @@ impl H3TransportDriver {
                     }
                     self.record_finished_bidi_out(sid, cap);
                 } else {
-                    self.commit_out_stream::<false>(sid, 0, Self::next_out_state(false, false, is_info, expected_body, body));
+                    self.commit_out_stream::<false>(sid, 0, Self::next_out_state(false, false, false, expected_body, body));
                 }
-                Some(Ok(total))
+                Ok(total)
             }
-            res => Some(self.finish_send_headers_cached_slow(transport, sid, (total, avail, cap), (fin, Self::next_out_state(fin, false, is_info, expected_body, body)), res)),
-        }
+            res => {
+                self.finished_contiguous &= !TX_HDR_CACHE_VALID;
+                self.tx_wire_buf.copy_within(wire_off..end, 0);
+                self.finish_send_headers_cached_slow(transport, sid, (total, cap), (fin, Self::next_out_state(fin, false, false, expected_body, body)), res)
+            }
+        })
     }
     #[cold]
     #[inline(never)]
     fn finish_send_headers_cached_slow<T: QuicTransport>(
-        &mut self, transport: &mut T, sid: u64, (total, avail, cap): (usize, usize, usize), (fin, next_st): (bool, OutStreamState), res: Result<usize, T::Error>,
+        &mut self, transport: &mut T, sid: u64, (total, cap): (usize, usize), (fin, next_st): (bool, OutStreamState), res: Result<usize, T::Error>,
     ) -> Result<usize, H3Error> {
         let commit = |this: &mut Self| {
             if fin {
@@ -2936,12 +2875,15 @@ impl H3TransportDriver {
         };
         match res {
             Ok(0) => {
-                self.with_tx_wire(|this, wire| this.queue_clean_bidi_remainder(sid, &wire[..total], &[], fin))?;
+                let mut q = CursorBuf::default();
+                q.append(&self.tx_wire_buf[..total], self.max_total_stream_buf())?;
+                let prio = self.conn.stream_priority(sid);
+                self.conn.transport_bidi_mut().insert_and_enqueue_out(sid, PendingOutEntry { buf: q, fin, ..PendingOutEntry::default() }, prio);
                 commit(self);
                 Ok(0)
             }
             Ok(n) => {
-                let (sent, send_err) = self.with_tx_wire(|this, wire| match this.send_parts_clean_bidi(transport, sid, (&wire[n..total], &[]), fin, false, avail - n) {
+                let (sent, send_err) = self.with_tx_wire(|this, wire| match this.send_parts_inner::<T, false>(transport, sid, (&wire[n..total], &[]), fin, false, false) {
                     Ok(m) => (n + m, None),
                     Err((e, _)) => (n, Some(e)),
                 });
@@ -2950,24 +2892,23 @@ impl H3TransportDriver {
             }
             Err(e) => {
                 let err = OutStreamQueue::map_tx_err(transport, e);
-                let (e, committed) = self.with_tx_wire(|this, wire| this.handle_clean_bidi_tx_err(transport, sid, err, 0, fin, (&wire[..total], &[], fin)));
-                if committed {
-                    commit(self);
+                if err.is_stream_error() {
+                    self.on_bidi_stream_stopped(transport, sid);
                 }
-                Err(e)
+                Err(err)
             }
         }
     }
     #[inline]
     fn send_headers_common<const IS_PUSH: bool, const MERGE_PRIO: bool, T: QuicTransport, F: FnOnce(&mut H3Connection, &mut BoundedVecSink<'_>, Option<&mut Vec<u8>>) -> Result<CheckedHdrOut, H3Error>>(
-        &mut self, transport: &mut T, sid: u64, body: Option<&[u8]>, flags: (bool, bool), override_prio: Option<H3Priority>, encode: F,
+        &mut self, transport: &mut T, sid: u64, body: Option<&[u8]>, opts: SendHdrOpts<'_>, encode: F,
     ) -> Result<usize, H3Error> {
         let mut encode = Some(encode);
-        self.send_headers_common_dyn::<IS_PUSH, MERGE_PRIO>(&mut DynTransportRef(transport), sid, body, flags, override_prio, &mut |c, w, e| encode.take().map_or(Err(H3Error::FrameUnexpected), |f| f(c, w, e)))
+        self.send_headers_common_dyn::<IS_PUSH, MERGE_PRIO>(&mut DynTransportRef(transport), sid, body, opts, &mut |c, w, e| encode.take().map_or(Err(H3Error::FrameUnexpected), |f| f(c, w, e)))
     }
     #[inline(never)]
     fn send_headers_common_dyn<const IS_PUSH: bool, const MERGE_PRIO: bool>(
-        &mut self, transport: &mut DynTransportRef<'_>, sid: u64, body: Option<&[u8]>, (fin, is_trailers): (bool, bool), override_prio: Option<H3Priority>, encode: SendHdrEncodeFn<'_>,
+        &mut self, transport: &mut DynTransportRef<'_>, sid: u64, body: Option<&[u8]>, ((fin, is_trailers), override_prio, cache_headers): SendHdrOpts<'_>, encode: SendHdrEncodeFn<'_>,
     ) -> Result<usize, H3Error> {
         let (st, push_id) = self.begin_out_stream::<IS_PUSH>(sid)?;
         Self::check_out_hdr_phase(st, is_trailers)?;
@@ -2976,7 +2917,7 @@ impl H3TransportDriver {
             self.check_bidi_out_admit(sid, clean_bidi)?;
         }
         let avail = self.max_total_stream_buf().saturating_sub(self.buffered_stream_bytes());
-        let (tail, expected_body, is_info, merged_prio) = self.encode_hdr_body_wire(transport, body, avail, encode)?;
+        let (hlen, tail, expected_body, is_info, merged_prio) = self.encode_hdr_body_wire(transport, body, avail, encode)?;
         if let Some(p) = body.filter(|p| !p.is_empty()) {
             self.conn.note_data_sent(sid, p.len());
         }
@@ -2986,13 +2927,8 @@ impl H3TransportDriver {
             self.set_stream_priority(sid, p);
             let _ = transport.set_stream_priority(sid, p);
         }
-        let res = self.with_tx_wire(|this, wire| {
-            if clean_bidi && st.phase() == 0 {
-                this.send_parts_clean_bidi(transport, sid, (wire, tail), fin, true, avail)
-            } else {
-                this.send_parts_inner::<DynTransportRef<'_>, IS_PUSH>(transport, sid, (wire, tail), fin, false, !IS_PUSH && st.phase() == 0)
-            }
-        });
+        let wire_len = self.tx_wire_buf.len();
+        let res = self.with_tx_wire(|this, wire| this.send_parts_inner::<DynTransportRef<'_>, IS_PUSH>(transport, sid, (wire, tail), fin, false, !IS_PUSH && st.phase() == 0));
         let (sent, send_err) = match res {
             Ok(n) => (n, None),
             Err((e, true)) => {
@@ -3025,6 +2961,19 @@ impl H3TransportDriver {
         if self.local_qpack_encoder_stream_id != NO_ID {
             self.flush_qpack_encoder_stream(transport)?;
         }
+        if let Some(hdrs) = cache_headers
+            && !IS_PUSH
+            && !is_trailers
+            && override_prio.is_none()
+            && clean_bidi
+            && st.phase() == 0
+            && tail.is_empty()
+            && sent == wire_len
+            && self.conn.can_cache_inline_tx_hdr(is_info, merged_prio)
+            && hdrs.iter().any(|&(k, v)| k == b":status" && v.len() == 3 && v[0] == b'2')
+        {
+            self.store_inline_tx_hdr_cache(hdrs, hlen, expected_body);
+        }
         Ok(sent)
     }
     #[inline]
@@ -3047,11 +2996,6 @@ impl H3TransportDriver {
     #[inline]
     fn send_data_common<const IS_PUSH: bool, T: QuicTransport>(&mut self, transport: &mut T, sid: u64, payload: &[u8], fin: bool) -> Result<usize, H3Error> {
         self.send_data_common_tracked::<IS_PUSH, T>(transport, sid, payload, fin).map_err(|(e, _)| e)
-    }
-    #[doc = "Sends a streaming `DATA` frame chunk (auto-chunked to `max_frame_payload_size`) on opened push stream `uni_stream_id`, optionally terminating with `FIN` (server role only)."]
-    #[inline(always)]
-    pub fn send_push_data<T: QuicTransport>(&mut self, transport: &mut T, uni_stream_id: u64, payload: &[u8], fin: bool) -> Result<usize, H3Error> {
-        self.send_data_common::<true, DynTransportRef<'_>>(&mut DynTransportRef(transport), uni_stream_id, payload, fin)
     }
     fn open_webtransport_stream_common<const IS_UNI: bool>(&mut self, transport: &mut DynTransportRef<'_>, stream_id: u64, session_id: u64) -> Result<usize, H3Error> {
         self.conn.ensure_app_data()?;
@@ -3162,6 +3106,7 @@ impl H3TransportDriver {
             let r = self.send_parts_tracked::<DynTransportRef<'_>, false>(transport, stream_id, sink.as_slice(), payload, fin, true);
             self.commit_sent_body_result::<false>(stream_id, 0, st, next_sent, fin, r)
         } else {
+            self.finished_contiguous &= !TX_HDR_CACHE_VALID;
             let mut buf = core::mem::take(&mut self.tx_wire_buf);
             buf.clear();
             let mut guard = RestoreGuard::new(self, buf, |this, b| {
@@ -3255,31 +3200,129 @@ impl H3TransportDriver {
         }
         Ok(())
     }
-    define_send_hdr_methods! {
-        "Encodes and sends a server Push response (`HEADERS` plus optional `DATA`) on opened push stream `uni_stream_id` (server role only)." => send_push_response(@push true, headers: &[(&[u8], &[u8])], body: Option<&[u8]>, fin: bool) => (body, fin, false, encode_push_headers_checked, headers);
-        "Encodes and sends a server Push response with per-header [`IndexingMode`] controls on opened push stream `uni_stream_id` (server role only)." => send_push_response_with_modes(@push true, headers: &[(&[u8], &[u8], IndexingMode)], body: Option<&[u8]>, fin: bool) => (body, fin, false, encode_push_headers_with_modes_checked, headers);
-        "Sends trailing `HEADERS` with `FIN = true` on opened push stream `uni_stream_id` (server role only)." => send_push_trailers(@push true, trailers: &[(&[u8], &[u8])]) => (None, true, true, encode_push_trailers_checked, trailers);
-        "Encodes and sends a `HEADERS` frame on bidirectional `stream_id`." => send_headers(@fast_pairs yes, headers: &[(&[u8], &[u8])], fin: bool) => (None, fin, false, encode_headers_checked, headers);
-        "Encodes and sends a `HEADERS` frame on bidirectional `stream_id` with per-header [`IndexingMode`] controls." => send_headers_with_modes(headers: &[(&[u8], &[u8], IndexingMode)], fin: bool) => (None, fin, false, encode_headers_with_modes_checked, headers);
-        "Encodes an HTTP/3 request (`HEADERS` frame plus optional `DATA` frame) and sends it on `stream_id` (client role only)." => send_request(@role Client, @fast_pairs yes, headers: &[(&[u8], &[u8])], body: Option<&[u8]>, fin: bool) => (body, fin, false, encode_headers_checked, headers);
-        "Encodes an HTTP/3 request with per-header [`IndexingMode`] controls and sends it on `stream_id` (client role only)." => send_request_with_modes(@role Client, headers: &[(&[u8], &[u8], IndexingMode)], body: Option<&[u8]>, fin: bool) => (body, fin, false, encode_headers_with_modes_checked, headers);
-        "Sends a trailing `HEADERS` frame on `stream_id` with `FIN = true`." => send_trailers(trailers: &[(&[u8], &[u8])]) => (None, true, true, encode_trailers_checked, trailers);
-        "Sends a trailing `HEADERS` frame on `stream_id` with per-header [`IndexingMode`] controls and `FIN = true`." => send_trailers_with_modes(trailers: &[(&[u8], &[u8], IndexingMode)]) => (None, true, true, encode_trailers_with_modes_checked, trailers);
-        "Encodes an HTTP/3 response (`HEADERS` frame plus optional `DATA` frame) and sends it on `stream_id` (server role only), merging any valid outbound `priority` response headers per RFC 9218 §8." => send_response(@role Server, @merge_prio true, @fast_pairs yes, headers: &[(&[u8], &[u8])], body: Option<&[u8]>, fin: bool) => (body, fin, false, encode_headers_checked, headers);
-        "Encodes an HTTP/3 response with per-header [`IndexingMode`] controls and sends it on `stream_id` (server role only), merging any valid outbound `priority` response headers per RFC 9218 §8." => send_response_with_modes(@role Server, @merge_prio true, headers: &[(&[u8], &[u8], IndexingMode)], body: Option<&[u8]>, fin: bool) => (body, fin, false, encode_headers_with_modes_checked, headers);
-        "Encodes and sends an HTTP/3 response on `stream_id` (server role only) with an explicit RFC 9218 [`H3Priority`] override (the explicit `priority` argument takes precedence over any `priority` response header)." => send_response_with_priority(@role Server, @prio priority, headers: &[(&[u8], &[u8])], body: Option<&[u8]>, fin: bool, priority: H3Priority) => (body, fin, false, encode_headers_checked, headers);
-        "Encodes and sends an HTTP/3 response with per-header [`IndexingMode`] controls on `stream_id` (server role only) with an explicit RFC 9218 [`H3Priority`] override (the explicit `priority` argument takes precedence over any `priority` response header)." => send_response_with_modes_and_priority(@role Server, @prio priority, headers: &[(&[u8], &[u8], IndexingMode)], body: Option<&[u8]>, fin: bool, priority: H3Priority) => (body, fin, false, encode_headers_with_modes_checked, headers);
+    /// Encodes and sends a server Push response (`HEADERS` plus optional `DATA`) on opened push stream `uni_stream_id` (server role only).
+    #[inline]
+    pub fn send_push_response<T: QuicTransport>(&mut self, transport: &mut T, stream_id: u64, headers: &[(&[u8], &[u8])], body: Option<&[u8]>, fin: bool) -> Result<usize, H3Error> {
+        let blen = body.map_or(0, <[u8]>::len);
+        self.send_headers_common::<true, false, T, _>(transport, stream_id, body, ((fin, false), None, None), |c, w, e| {
+            c.encode_push_headers_checked(stream_id, headers, blen, fin, w, e.map(|v| v as &mut dyn marbhttp_header_secure::ByteSink))
+        })
+    }
+    /// Encodes and sends a server Push response with per-header [`IndexingMode`] controls on opened push stream `uni_stream_id` (server role only).
+    #[inline]
+    pub fn send_push_response_with_modes<T: QuicTransport>(&mut self, transport: &mut T, stream_id: u64, headers: &[(&[u8], &[u8], IndexingMode)], body: Option<&[u8]>, fin: bool) -> Result<usize, H3Error> {
+        let blen = body.map_or(0, <[u8]>::len);
+        self.send_headers_common::<true, false, T, _>(transport, stream_id, body, ((fin, false), None, None), |c, w, e| {
+            c.encode_push_headers_with_modes_checked(stream_id, headers, blen, fin, w, e.map(|v| v as &mut dyn marbhttp_header_secure::ByteSink))
+        })
+    }
+    /// Sends trailing `HEADERS` with `FIN = true` on opened push stream `uni_stream_id` (server role only).
+    #[inline]
+    pub fn send_push_trailers<T: QuicTransport>(&mut self, transport: &mut T, stream_id: u64, trailers: &[(&[u8], &[u8])]) -> Result<usize, H3Error> {
+        self.send_headers_common::<true, false, T, _>(transport, stream_id, None, ((true, true), None, None), |c, w, e| {
+            c.encode_push_trailers_checked(stream_id, trailers, 0, true, w, e.map(|v| v as &mut dyn marbhttp_header_secure::ByteSink))
+        })
+    }
+    /// Encodes and sends a `HEADERS` frame on bidirectional `stream_id`.
+    #[inline]
+    pub fn send_headers<T: QuicTransport>(&mut self, transport: &mut T, stream_id: u64, headers: &[(&[u8], &[u8])], fin: bool) -> Result<usize, H3Error> {
+        if let Some(res) = self.try_send_headers_cached_fast(transport, stream_id, headers, None, fin) {
+            return res;
+        }
+        self.send_headers_common::<false, false, T, _>(transport, stream_id, None, ((fin, false), None, Some(headers)), |c, w, e| {
+            c.encode_headers_checked(stream_id, headers, 0, fin, w, e.map(|v| v as &mut dyn marbhttp_header_secure::ByteSink))
+        })
+    }
+    /// Encodes and sends a `HEADERS` frame on bidirectional `stream_id` with per-header [`IndexingMode`] controls.
+    #[inline]
+    pub fn send_headers_with_modes<T: QuicTransport>(&mut self, transport: &mut T, stream_id: u64, headers: &[(&[u8], &[u8], IndexingMode)], fin: bool) -> Result<usize, H3Error> {
+        self.send_headers_common::<false, false, T, _>(transport, stream_id, None, ((fin, false), None, None), |c, w, e| {
+            c.encode_headers_with_modes_checked(stream_id, headers, 0, fin, w, e.map(|v| v as &mut dyn marbhttp_header_secure::ByteSink))
+        })
+    }
+    /// Encodes an HTTP/3 request (`HEADERS` frame plus optional `DATA` frame) and sends it on `stream_id` (client role only).
+    #[inline]
+    pub fn send_request<T: QuicTransport>(&mut self, transport: &mut T, stream_id: u64, headers: &[(&[u8], &[u8])], body: Option<&[u8]>, fin: bool) -> Result<usize, H3Error> {
+        bail_if!(self.conn.role() != H3Role::Client, H3Error::FrameUnexpected);
+        let blen = body.map_or(0, <[u8]>::len);
+        self.send_headers_common::<false, false, T, _>(transport, stream_id, body, ((fin, false), None, None), |c, w, e| {
+            c.encode_headers_checked(stream_id, headers, blen, fin, w, e.map(|v| v as &mut dyn marbhttp_header_secure::ByteSink))
+        })
+    }
+    /// Encodes an HTTP/3 request with per-header [`IndexingMode`] controls and sends it on `stream_id` (client role only).
+    #[inline]
+    pub fn send_request_with_modes<T: QuicTransport>(&mut self, transport: &mut T, stream_id: u64, headers: &[(&[u8], &[u8], IndexingMode)], body: Option<&[u8]>, fin: bool) -> Result<usize, H3Error> {
+        bail_if!(self.conn.role() != H3Role::Client, H3Error::FrameUnexpected);
+        let blen = body.map_or(0, <[u8]>::len);
+        self.send_headers_common::<false, false, T, _>(transport, stream_id, body, ((fin, false), None, None), |c, w, e| {
+            c.encode_headers_with_modes_checked(stream_id, headers, blen, fin, w, e.map(|v| v as &mut dyn marbhttp_header_secure::ByteSink))
+        })
+    }
+    /// Sends a trailing `HEADERS` frame on `stream_id` with `FIN = true`.
+    #[inline]
+    pub fn send_trailers<T: QuicTransport>(&mut self, transport: &mut T, stream_id: u64, trailers: &[(&[u8], &[u8])]) -> Result<usize, H3Error> {
+        self.send_headers_common::<false, false, T, _>(transport, stream_id, None, ((true, true), None, None), |c, w, e| {
+            c.encode_trailers_checked(stream_id, trailers, 0, true, w, e.map(|v| v as &mut dyn marbhttp_header_secure::ByteSink))
+        })
+    }
+    /// Sends a trailing `HEADERS` frame on `stream_id` with per-header [`IndexingMode`] controls and `FIN = true`.
+    #[inline]
+    pub fn send_trailers_with_modes<T: QuicTransport>(&mut self, transport: &mut T, stream_id: u64, trailers: &[(&[u8], &[u8], IndexingMode)]) -> Result<usize, H3Error> {
+        self.send_headers_common::<false, false, T, _>(transport, stream_id, None, ((true, true), None, None), |c, w, e| {
+            c.encode_trailers_with_modes_checked(stream_id, trailers, 0, true, w, e.map(|v| v as &mut dyn marbhttp_header_secure::ByteSink))
+        })
+    }
+    /// Encodes an HTTP/3 response (`HEADERS` frame plus optional `DATA` frame) and sends it on `stream_id` (server role only), merging any valid outbound `priority` response headers per RFC 9218 §8.
+    #[inline]
+    pub fn send_response<T: QuicTransport>(&mut self, transport: &mut T, stream_id: u64, headers: &[(&[u8], &[u8])], body: Option<&[u8]>, fin: bool) -> Result<usize, H3Error> {
+        bail_if!(self.conn.role() != H3Role::Server, H3Error::FrameUnexpected);
+        if let Some(res) = self.try_send_headers_cached_fast(transport, stream_id, headers, body, fin) {
+            return res;
+        }
+        let blen = body.map_or(0, <[u8]>::len);
+        self.send_headers_common::<false, true, T, _>(transport, stream_id, body, ((fin, false), None, Some(headers)), |c, w, e| {
+            c.encode_headers_checked(stream_id, headers, blen, fin, w, e.map(|v| v as &mut dyn marbhttp_header_secure::ByteSink))
+        })
+    }
+    /// Encodes an HTTP/3 response with per-header [`IndexingMode`] controls and sends it on `stream_id` (server role only), merging any valid outbound `priority` response headers per RFC 9218 §8.
+    #[inline]
+    pub fn send_response_with_modes<T: QuicTransport>(&mut self, transport: &mut T, stream_id: u64, headers: &[(&[u8], &[u8], IndexingMode)], body: Option<&[u8]>, fin: bool) -> Result<usize, H3Error> {
+        bail_if!(self.conn.role() != H3Role::Server, H3Error::FrameUnexpected);
+        let blen = body.map_or(0, <[u8]>::len);
+        self.send_headers_common::<false, true, T, _>(transport, stream_id, body, ((fin, false), None, None), |c, w, e| {
+            c.encode_headers_with_modes_checked(stream_id, headers, blen, fin, w, e.map(|v| v as &mut dyn marbhttp_header_secure::ByteSink))
+        })
+    }
+    /// Encodes and sends an HTTP/3 response on `stream_id` (server role only) with an explicit RFC 9218 [`H3Priority`] override (the explicit `priority` argument takes precedence over any `priority` response header).
+    #[inline]
+    pub fn send_response_with_priority<T: QuicTransport>(&mut self, transport: &mut T, stream_id: u64, headers: &[(&[u8], &[u8])], body: Option<&[u8]>, fin: bool, priority: H3Priority) -> Result<usize, H3Error> {
+        bail_if!(self.conn.role() != H3Role::Server, H3Error::FrameUnexpected);
+        let blen = body.map_or(0, <[u8]>::len);
+        self.send_headers_common::<false, false, T, _>(transport, stream_id, body, ((fin, false), Some(priority), None), |c, w, e| {
+            c.encode_headers_checked(stream_id, headers, blen, fin, w, e.map(|v| v as &mut dyn marbhttp_header_secure::ByteSink))
+        })
+    }
+    /// Encodes and sends an HTTP/3 response with per-header [`IndexingMode`] controls on `stream_id` (server role only) with an explicit RFC 9218 [`H3Priority`] override (the explicit `priority` argument takes precedence over any `priority` response header).
+    #[inline]
+    pub fn send_response_with_modes_and_priority<T: QuicTransport>(
+        &mut self, transport: &mut T, stream_id: u64, headers: &[(&[u8], &[u8], IndexingMode)], body: Option<&[u8]>, fin: bool, priority: H3Priority,
+    ) -> Result<usize, H3Error> {
+        bail_if!(self.conn.role() != H3Role::Server, H3Error::FrameUnexpected);
+        let blen = body.map_or(0, <[u8]>::len);
+        self.send_headers_common::<false, false, T, _>(transport, stream_id, body, ((fin, false), Some(priority), None), |c, w, e| {
+            c.encode_headers_with_modes_checked(stream_id, headers, blen, fin, w, e.map(|v| v as &mut dyn marbhttp_header_secure::ByteSink))
+        })
     }
     #[doc = "Encodes and sends an HTTP/3 request `HEADERS` frame from a [`marbhttp_header_secure::RequestHead`] on `stream_id` (client role only)."]
     pub fn send_request_head<T: QuicTransport>(&mut self, transport: &mut T, stream_id: u64, head: &marbhttp_header_secure::RequestHead, scheme: &[u8], authority: Option<&[u8]>, fin: bool) -> Result<usize, H3Error> {
         bail_if!(self.conn.role() != H3Role::Client, H3Error::FrameUnexpected);
-        self.send_headers_common::<false, false, T, _>(transport, stream_id, None, (fin, false), None, |c, w, e| c.encode_request_head_checked(stream_id, head, (scheme, authority), (0, fin), w, e))
+        self.send_headers_common::<false, false, T, _>(transport, stream_id, None, ((fin, false), None, None), |c, w, e| c.encode_request_head_checked(stream_id, head, (scheme, authority), (0, fin), w, e))
     }
     #[doc = "Encodes and sends an HTTP/3 response from a [`marbhttp_header_secure::ResponseHead`] plus optional `DATA` frame on `stream_id` (server role only)."]
     pub fn send_response_head<T: QuicTransport>(&mut self, transport: &mut T, stream_id: u64, head: &marbhttp_header_secure::ResponseHead, body: Option<&[u8]>, fin: bool) -> Result<usize, H3Error> {
         bail_if!(self.conn.role() != H3Role::Server, H3Error::FrameUnexpected);
         let blen = body.map_or(0, <[u8]>::len);
-        self.send_headers_common::<false, true, T, _>(transport, stream_id, body, (fin, false), None, |c, w, e| c.encode_response_head_checked(stream_id, head, blen, fin, w, e))
+        self.send_headers_common::<false, true, T, _>(transport, stream_id, body, ((fin, false), None, None), |c, w, e| c.encode_response_head_checked(stream_id, head, blen, fin, w, e))
     }
     #[doc = "Sends a streaming `DATA` frame chunk (auto-chunked to `max_frame_payload_size`) on `stream_id` without copying single-frame payloads into an intermediate heap staging buffer."]
     #[inline]
@@ -3341,6 +3384,12 @@ impl H3TransportDriver {
             Err(e) => Err(e),
         }
     }
+    fn finish_stream_abort_dyn(&mut self, transport: &mut DynTransportRef<'_>, sid: u64, code: H3ErrorCode, is_reset: bool) -> Result<(), H3Error> {
+        self.maybe_flush_aborted_wt_children(transport);
+        self.flush_decoder_out(transport)?;
+        let res = if is_reset { transport.reset_stream(sid, code) } else { transport.stop_sending(sid, code) };
+        res.map_err(|_| H3Error::ConnectionClosed)
+    }
     #[inline(never)]
     fn reset_stream_dyn(&mut self, transport: &mut DynTransportRef<'_>, sid: u64, code: H3ErrorCode) -> Result<(), H3Error> {
         bail_if!(sid > MAX_VARINT, H3Error::IdError);
@@ -3352,9 +3401,7 @@ impl H3TransportDriver {
         } else {
             self.reset_bidi_stream(sid);
         }
-        self.maybe_flush_aborted_wt_children(transport);
-        self.flush_decoder_out(transport)?;
-        transport.reset_stream(sid, code).map_err(|_| H3Error::ConnectionClosed)
+        self.finish_stream_abort_dyn(transport, sid, code, true)
     }
     #[inline(never)]
     fn stop_sending_bidi_stream_dyn(&mut self, transport: &mut DynTransportRef<'_>, sid: u64, code: H3ErrorCode) -> Result<(), H3Error> {
@@ -3367,9 +3414,7 @@ impl H3TransportDriver {
             e.aborted_wt_bidi.remove(sid);
         }
         self.conn.reset_request_stream(sid);
-        self.maybe_flush_aborted_wt_children(transport);
-        self.flush_decoder_out(transport)?;
-        transport.stop_sending(sid, code).map_err(|_| H3Error::ConnectionClosed)
+        self.finish_stream_abort_dyn(transport, sid, code, false)
     }
     #[inline(never)]
     fn stop_sending_webtransport_stream_dyn(&mut self, transport: &mut DynTransportRef<'_>, stream_id: u64, error_code: u32) -> Result<(), H3Error> {
@@ -3385,9 +3430,7 @@ impl H3TransportDriver {
                 H3Error::ClosedCriticalStream
             );
             self.close_non_critical_uni(stream_id)?;
-            self.maybe_flush_aborted_wt_children(transport);
-            self.flush_decoder_out(transport)?;
-            return transport.stop_sending(stream_id, code).map_err(|_| H3Error::ConnectionClosed);
+            return self.finish_stream_abort_dyn(transport, stream_id, code, false);
         }
         self.stop_sending_bidi_stream_dyn(transport, stream_id, code)
     }
@@ -3409,17 +3452,19 @@ impl H3TransportDriver {
             }
             if attempt == 0 {
                 flushed = self.flush_gso_batch(transport)?;
+                if self.ext.as_deref().is_some_and(|e| !e.gso_batcher.is_empty()) {
+                    return Err(H3Error::BufferTooSmall);
+                }
             }
         }
         Err(H3Error::AntiAmplificationLimit)
     }
-    #[doc = "Flushes any queued UDP GSO packet batch through `transport`, enforcing RFC 9000 §8.1 anti-amplification accounting before transmitting."]
+    #[doc = "Flushes any queued UDP GSO packet batch through `transport`, enforcing RFC 9000 §8.1 anti-amplification accounting for actually transmitted bytes."]
     pub fn flush_gso_batch<T: QuicTransport>(&mut self, transport: &mut T) -> Result<usize, H3Error> {
         let Some(ext) = self.ext.as_deref_mut().filter(|e| !e.gso_batcher.is_empty()) else {
             return Ok(0);
         };
-        let sent = ext.gso_batcher.drain_with(Some(self.conn.lifecycle_mut()), |seg| transport.send_packet_batch(seg.data, seg.segment_size).map_err(|_| H3Error::ConnectionClosed))?;
-        Ok(sent.unwrap_or(0))
+        ext.gso_batcher.drain_bytes_with(Some(self.conn.lifecycle_mut()), |seg| transport.send_packet_batch(seg.data, seg.segment_size).map_err(|_| H3Error::ConnectionClosed))
     }
     #[doc = "Splits a UDP GRO coalesced receive buffer into individual datagrams, crediting RFC 9000 §8.1 anti-amplification bytes before invoking `on_datagram` for each datagram."]
     pub fn process_gro_datagrams<F: FnMut(&[u8], &mut H3Connection) -> Result<(), H3Error>>(&mut self, buf: &[u8], segment_size: usize, mut on_datagram: F) -> Result<usize, H3Error> {
@@ -4060,11 +4105,6 @@ impl<'a> QuinnProtoTransport<'a> {
         }
     }
     #[inline]
-    fn finish_stream_id(&mut self, sid: u64) -> Result<bool, QuinnProtoError> {
-        let id = Self::stream_id(sid)?;
-        self.finish_stream(sid, id)
-    }
-    #[inline]
     fn write_stream(&mut self, sid: u64, data: &[u8], fin: bool) -> Result<usize, QuinnProtoError> {
         let id = Self::stream_id(sid)?;
         if data.is_empty() {
@@ -4107,7 +4147,8 @@ impl QuicTransport for QuinnProtoTransport<'_> {
     }
     #[inline]
     fn send_uni_fin(&mut self, sid: u64) -> Result<bool, QuinnProtoError> {
-        self.finish_stream_id(sid)
+        let id = Self::stream_id(sid)?;
+        self.finish_stream(sid, id)
     }
     #[inline]
     fn send_bidi_stream(&mut self, sid: u64, data: &[u8], fin: bool) -> Result<usize, QuinnProtoError> {
@@ -4115,7 +4156,8 @@ impl QuicTransport for QuinnProtoTransport<'_> {
     }
     #[inline]
     fn send_bidi_fin(&mut self, sid: u64) -> Result<bool, QuinnProtoError> {
-        self.finish_stream_id(sid)
+        let id = Self::stream_id(sid)?;
+        self.finish_stream(sid, id)
     }
     #[inline]
     fn close_connection(&mut self, code: H3ErrorCode, reason: &[u8]) -> Result<(), QuinnProtoError> {
@@ -4149,14 +4191,21 @@ impl QuicTransport for QuinnProtoTransport<'_> {
     #[inline]
     fn set_stream_priority(&mut self, sid: u64, priority: H3Priority) -> Result<(), QuinnProtoError> {
         let id = Self::stream_id(sid)?;
-        let quinn_prio = i32::from(7u8.saturating_sub(priority.urgency.min(7)));
-        let _ = self.conn.send_stream(id).set_priority(quinn_prio);
+        let _ = self.conn.send_stream(id).set_priority(h3_priority_to_quinn(priority));
         Ok(())
     }
     #[inline]
     fn max_gso_segments(&self) -> usize {
         crate::quic::DEFAULT_GSO_MAX_SEGMENTS
     }
+}
+
+/// Maps RFC 9218 urgency (`0..=7`) to `quinn` stream priority (`7` highest .. `0` lowest).
+#[cfg(any(feature = "quinn-proto", feature = "quinn"))]
+#[inline]
+pub(crate) const fn h3_priority_to_quinn(priority: H3Priority) -> i32 {
+    let urgency = if priority.urgency > 7 { 7 } else { priority.urgency };
+    (7 - urgency) as i32
 }
 
 #[cfg(any(feature = "quinn-proto", feature = "quinn"))]

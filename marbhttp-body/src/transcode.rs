@@ -18,14 +18,11 @@ use super::{BoundedDecoder, CodecBody, CodecProgress, CompressionLevel, ContentE
 use crate::body::{Body, BodyFrame};
 #[cfg(feature = "alloc")]
 use crate::SizeHint;
-
 /// Default server preference order for `Accept-Encoding` tie-breaking:
 /// `zstd`, `br`, `gzip`, `deflate`, `identity`.
 pub const DEFAULT_ENCODING_PREFERENCE: [ContentEncoding; 5] = [ContentEncoding::Zstd, ContentEncoding::Br, ContentEncoding::Gzip, ContentEncoding::Deflate, ContentEncoding::Identity];
-
 /// Default minimum body size in bytes before compressing an `identity` origin response (`1024` bytes).
 pub const DEFAULT_MIN_COMPRESS_BYTES: u64 = 1024;
-
 #[inline(always)]
 const fn enc_idx(enc: ContentEncoding) -> usize {
     match enc {
@@ -36,12 +33,10 @@ const fn enc_idx(enc: ContentEncoding) -> usize {
         ContentEncoding::Br => 4,
     }
 }
-
 #[inline(always)]
 const fn enc_bit(enc: ContentEncoding) -> u8 {
     1u8 << enc_idx(enc)
 }
-
 /// Parses an RFC 9110 §12.4.2 qvalue (`0`, `1`, `0.0..0.999`, `1.0..1.000`) into fixed-point thousandths (`0..=1000`).
 fn parse_qvalue(raw: &[u8]) -> Result<u16, CE> {
     let s = trim_ows(raw);
@@ -96,7 +91,6 @@ pub struct AcceptEncoding {
     /// Optional `*` wildcard q-value (`0..=1000`).
     wildcard: Option<u16>,
 }
-
 marbhttp_header_secure::impl_default!(AcceptEncoding => Self::identity_only());
 
 impl AcceptEncoding {
@@ -105,7 +99,6 @@ impl AcceptEncoding {
     pub const fn identity_only() -> Self {
         Self { q: [1000, 0, 0, 0, 0], explicit: 0, wildcard: None }
     }
-
     /// Parses an RFC 9110 §12.5.3 `Accept-Encoding` header value with zero heap allocations.
     pub fn parse(header: &[u8]) -> Result<Self, CE> {
         let mut out = Self { q: [0; 5], explicit: 0, wildcard: None };
@@ -161,7 +154,6 @@ impl AcceptEncoding {
         }
         Ok(out)
     }
-
     /// Returns the effective q-value (`0..=1000`) for `enc`.
     ///
     /// Per RFC 9110 §12.5.3, `identity` defaults to `1000` unless explicitly excluded (`identity;q=0`)
@@ -181,13 +173,11 @@ impl AcceptEncoding {
             0
         }
     }
-
     /// Returns `true` if `enc` is acceptable (`quality(enc) > 0`).
     #[inline(always)]
     pub const fn accepts(self, enc: ContentEncoding) -> bool {
         self.quality(enc) > 0
     }
-
     /// Selects the highest-quality acceptable encoding allowed by `allowed`, breaking ties by order in `preference`.
     pub fn select(self, preference: &[ContentEncoding], allowed: AllowedEncodings) -> Option<ContentEncoding> {
         let mut best: Option<(ContentEncoding, u16)> = None;
@@ -206,7 +196,6 @@ impl AcceptEncoding {
         best.map(|(e, _)| e)
     }
 }
-
 /// Returns `true` if `content_type` is a media type that typically benefits from HTTP compression.
 ///
 /// Strips `;parameters` and OWS case-insensitively. Returns `false` for already-compressed formats
@@ -255,81 +244,17 @@ pub fn is_compressible_content_type(content_type: &[u8]) -> bool {
     true
 }
 
-/// Policy controlling HTTP `Content-Encoding` negotiation and transcoding decisions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct TranscodePolicy {
-    /// Encodings permitted to emit toward the client.
-    pub allowed_client: AllowedEncodings,
-    /// Encodings permitted to accept from the origin.
-    pub allowed_origin: AllowedEncodings,
-    /// Minimum known body size in bytes before compressing an `identity` origin body (default: `1024`).
-    pub min_compress_bytes: u64,
-    /// When `true` (default), pass through an already-compressed origin body unchanged if the client accepts it.
-    pub prefer_pass_through: bool,
-    /// When `true` (default), skip compressing `identity` bodies whose `Content-Type` is incompressible.
-    pub skip_incompressible_types: bool,
-    /// Server preference order used to break q-value ties.
-    pub preference: [ContentEncoding; 5],
-}
-
-marbhttp_header_secure::impl_default!(TranscodePolicy => Self::new());
-
-impl TranscodePolicy {
-    /// Creates a new [`TranscodePolicy`] with sensible proxy defaults.
-    #[inline(always)]
-    pub const fn new() -> Self {
-        Self {
-            allowed_client: AllowedEncodings::all(),
-            allowed_origin: AllowedEncodings::all(),
-            min_compress_bytes: DEFAULT_MIN_COMPRESS_BYTES,
-            prefer_pass_through: true,
-            skip_incompressible_types: true,
-            preference: DEFAULT_ENCODING_PREFERENCE,
-        }
+define_config_builders!(
+    /// Policy controlling HTTP `Content-Encoding` negotiation and transcoding decisions.
+    TranscodePolicy {
+        allowed_client: AllowedEncodings = AllowedEncodings::all() => with_allowed_client : "Encodings permitted to emit toward the client.",
+        allowed_origin: AllowedEncodings = AllowedEncodings::all() => with_allowed_origin : "Encodings permitted to accept from the origin.",
+        min_compress_bytes: u64 = DEFAULT_MIN_COMPRESS_BYTES => with_min_compress_bytes : "Minimum known body size in bytes before compressing an `identity` origin body (default: `1024`).",
+        prefer_pass_through: bool = true => with_prefer_pass_through : "When `true` (default), pass through an already-compressed origin body unchanged if the client accepts it.",
+        skip_incompressible_types: bool = true => with_skip_incompressible_types : "When `true` (default), skip compressing `identity` bodies whose `Content-Type` is incompressible.",
+        preference: [ContentEncoding; 5] = DEFAULT_ENCODING_PREFERENCE => with_preference : "Server preference order used to break q-value ties.",
     }
-
-    /// Sets the encodings permitted to emit toward the client.
-    #[inline(always)]
-    pub const fn with_allowed_client(mut self, allowed_client: AllowedEncodings) -> Self {
-        self.allowed_client = allowed_client;
-        self
-    }
-
-    /// Sets the encodings permitted to accept from the origin.
-    #[inline(always)]
-    pub const fn with_allowed_origin(mut self, allowed_origin: AllowedEncodings) -> Self {
-        self.allowed_origin = allowed_origin;
-        self
-    }
-
-    /// Sets the minimum known body size in bytes before compressing an `identity` origin body.
-    #[inline(always)]
-    pub const fn with_min_compress_bytes(mut self, min_compress_bytes: u64) -> Self {
-        self.min_compress_bytes = min_compress_bytes;
-        self
-    }
-
-    /// Configures whether already-compressed origin bodies accepted by the client are passed through zero-copy.
-    #[inline(always)]
-    pub const fn with_prefer_pass_through(mut self, prefer_pass_through: bool) -> Self {
-        self.prefer_pass_through = prefer_pass_through;
-        self
-    }
-
-    /// Configures whether incompressible `Content-Type` responses skip compression.
-    #[inline(always)]
-    pub const fn with_skip_incompressible_types(mut self, skip_incompressible_types: bool) -> Self {
-        self.skip_incompressible_types = skip_incompressible_types;
-        self
-    }
-
-    /// Sets the tie-breaking server preference order.
-    #[inline(always)]
-    pub const fn with_preference(mut self, preference: [ContentEncoding; 5]) -> Self {
-        self.preference = preference;
-        self
-    }
-}
+);
 
 /// Action selected by [`negotiate_transcoding`].
 #[non_exhaustive]
@@ -383,7 +308,6 @@ impl TranscodePlan {
         matches!(self.action, TranscodeAction::PassThrough(_))
     }
 }
-
 /// Negotiates a [`TranscodePlan`] from origin `Content-Encoding`, client `Accept-Encoding`,
 /// optional `Content-Type` and `Content-Length`, and [`TranscodePolicy`].
 ///
@@ -422,7 +346,6 @@ pub fn negotiate_transcoding(origin: ContentEncoding, accept_encoding: Option<&[
         let target = accept.select(&policy.preference, policy.allowed_client).ok_or(CE::UnsupportedEncoding)?;
         return if target == ContentEncoding::Identity { plan(target, TranscodeAction::PassThrough(ContentEncoding::Identity), true, false) } else { plan(target, TranscodeAction::Encode(target), true, true) };
     }
-
     // Origin is already compressed.
     if policy.prefer_pass_through && policy.allowed_client.allows(origin) && accept.accepts(origin) {
         return plan(origin, TranscodeAction::PassThrough(origin), true, false);
@@ -440,7 +363,6 @@ pub fn negotiate_transcoding(origin: ContentEncoding, accept_encoding: Option<&[
 #[cfg(feature = "alloc")]
 mod alloc_transcode {
     use super::*;
-
     #[derive(Clone, Debug)]
     enum TranscoderMode {
         PassThrough(IdentityCodec),
@@ -448,7 +370,6 @@ mod alloc_transcode {
         Decode(BoundedDecoder<ContentEncodingDecoder>),
         Pipeline { dec: BoundedDecoder<ContentEncodingDecoder>, enc: ContentEncodingEncoder, mid: SpillBuf<8192>, dec_done: bool, err: Option<CE> },
     }
-
     /// Single-pipeline streaming `Content-Encoding` transcoder implementing [`StreamCodec`].
     ///
     /// Handles zero-copy pass-through, encode, decode, or bounded-memory decode-then-encode transcoding
@@ -459,32 +380,28 @@ mod alloc_transcode {
         target: ContentEncoding,
         mode: TranscoderMode,
     }
-
     impl ContentTranscoder {
         /// Builds a [`ContentTranscoder`] from a negotiated [`TranscodePlan`] using default decompression limits.
         #[inline]
         pub fn from_plan(plan: &TranscodePlan, level: CompressionLevel) -> Result<Self, CE> {
             Self::from_plan_with_guard(plan, level, DecompressionGuardConfig::new())
         }
-
         /// Builds a [`ContentTranscoder`] from a negotiated [`TranscodePlan`] with explicit [`DecompressionGuardConfig`].
         pub fn from_plan_with_guard(plan: &TranscodePlan, level: CompressionLevel, guard: DecompressionGuardConfig) -> Result<Self, CE> {
             match plan.action {
                 TranscodeAction::PassThrough(_) => Ok(Self { origin: plan.origin, target: plan.target, mode: TranscoderMode::PassThrough(IdentityCodec::new()) }),
                 TranscodeAction::Encode(to) => Ok(Self { origin: plan.origin, target: plan.target, mode: TranscoderMode::Encode(ContentEncodingEncoder::with_level(to, level)) }),
                 TranscodeAction::Decode(from) | TranscodeAction::Transcode { from, .. } => {
-                    let dec = ContentEncodingDecoder::from_header(from.as_str().as_bytes())?;
+                    let dec = ContentEncodingDecoder::from_encoding(from);
                     Ok(Self::from_guarded_decoder(from, BoundedDecoder::new(dec, guard), plan.target, level))
                 }
             }
         }
-
         /// Builds a [`ContentTranscoder`] directly from `from` and `to` encodings using default decompression limits.
         #[inline]
         pub fn from_encodings(from: ContentEncoding, to: ContentEncoding, level: CompressionLevel) -> Result<Self, CE> {
             Self::from_encodings_with_guard(from, to, level, DecompressionGuardConfig::new())
         }
-
         /// Builds a [`ContentTranscoder`] directly from `from` and `to` encodings with explicit [`DecompressionGuardConfig`].
         pub fn from_encodings_with_guard(from: ContentEncoding, to: ContentEncoding, level: CompressionLevel, guard: DecompressionGuardConfig) -> Result<Self, CE> {
             let action = if from == to {
@@ -504,7 +421,6 @@ mod alloc_transcode {
             };
             Self::from_plan_with_guard(&plan, level, guard)
         }
-
         /// Builds a [`ContentTranscoder`] from a prebuilt [`BoundedDecoder<ContentEncodingDecoder>`] and target encoding.
         pub fn from_guarded_decoder(origin: ContentEncoding, dec: BoundedDecoder<ContentEncodingDecoder>, to: ContentEncoding, level: CompressionLevel) -> Self {
             let mode = if to == ContentEncoding::Identity {
@@ -515,26 +431,22 @@ mod alloc_transcode {
             };
             Self { origin, target: to, mode }
         }
-
         /// Returns `true` if this transcoder operates in pass-through mode.
         #[inline(always)]
         pub const fn is_pass_through(&self) -> bool {
             matches!(self.mode, TranscoderMode::PassThrough(_))
         }
-
         /// Returns the origin [`ContentEncoding`].
         #[inline(always)]
         pub const fn origin(&self) -> ContentEncoding {
             self.origin
         }
-
         /// Returns the target [`ContentEncoding`].
         #[inline(always)]
         pub const fn target(&self) -> ContentEncoding {
             self.target
         }
     }
-
     macro_rules! dispatch_transcoder {
         ($mode:expr, $c:ident => $single:expr, $pipe_pat:pat => $pipe:expr) => {
             match $mode {
@@ -545,7 +457,6 @@ mod alloc_transcode {
             }
         };
     }
-
     impl StreamCodec for ContentTranscoder {
         fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
             dispatch_transcoder!(
@@ -577,7 +488,6 @@ mod alloc_transcode {
                                 return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: false });
                             }
                         }
-
                         // 2. Decode more bytes from `input` into `mid`.
                         let dst = mid.writable();
                         if dst.is_empty() {
@@ -600,7 +510,6 @@ mod alloc_transcode {
                 }
             )
         }
-
         fn sync_flush(&mut self, output: &mut [u8]) -> Result<CodecProgress, CE> {
             dispatch_transcoder!(
                 &mut self.mode,
@@ -623,12 +532,10 @@ mod alloc_transcode {
                 }
             )
         }
-
         #[inline]
         fn is_finished(&self) -> bool {
             dispatch_transcoder!(&self.mode, c => c.is_finished(), TranscoderMode::Pipeline { enc, .. } => enc.is_finished())
         }
-
         fn reset(&mut self) {
             dispatch_transcoder!(
                 &mut self.mode,
@@ -643,7 +550,6 @@ mod alloc_transcode {
             );
         }
     }
-
     /// Data frame yielded by [`TranscodeBody`], preserving zero-copy pass-through frames.
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum TranscodeData<D> {
@@ -652,7 +558,6 @@ mod alloc_transcode {
         /// Transformed bytes emitted by the streaming transcoder.
         Transcoded(Vec<u8>),
     }
-
     impl<D: AsRef<[u8]>> AsRef<[u8]> for TranscodeData<D> {
         #[inline(always)]
         fn as_ref(&self) -> &[u8] {
@@ -662,26 +567,21 @@ mod alloc_transcode {
             }
         }
     }
-
     impl<D: AsRef<[u8]>> core::ops::Deref for TranscodeData<D> {
         type Target = [u8];
-
         #[inline(always)]
         fn deref(&self) -> &[u8] {
             self.as_ref()
         }
     }
-
     enum TranscodeBodyInner<B: Body, C, const OUT: usize> {
         PassThrough(B),
         Coded(CodecBody<B, C, OUT>),
     }
-
     /// Streaming [`Body`] adapter performing zero-copy pass-through or single-pipeline `Content-Encoding` transcoding.
     pub struct TranscodeBody<B: Body, C = ContentTranscoder, const OUT: usize = 8192> {
         inner: TranscodeBodyInner<B, C, OUT>,
     }
-
     impl<B, C, const OUT: usize> core::fmt::Debug for TranscodeBody<B, C, OUT>
     where
         B: Body + core::fmt::Debug,
@@ -696,28 +596,23 @@ mod alloc_transcode {
             }
         }
     }
-
     type TranscodeFrameRes<B> = Result<Option<BodyFrame<TranscodeData<<B as Body>::Data>, <B as Body>::Trailers>>, crate::codec::CodecBodyError<<B as Body>::Error>>;
-
     impl<B: Body, C, const OUT: usize> TranscodeBody<B, C, OUT> {
         /// Wraps `inner` in zero-copy pass-through mode.
         #[inline(always)]
         pub const fn pass_through(inner: B) -> Self {
             Self { inner: TranscodeBodyInner::PassThrough(inner) }
         }
-
         /// Wraps `inner` with an explicit streaming codec `codec`.
         #[inline]
         pub fn with_codec(inner: B, codec: C) -> Self {
             Self { inner: TranscodeBodyInner::Coded(CodecBody::new(inner, codec)) }
         }
-
         /// Returns `true` if this body adapter is forwarding frames zero-copy.
         #[inline(always)]
         pub const fn is_pass_through(&self) -> bool {
             matches!(self.inner, TranscodeBodyInner::PassThrough(_))
         }
-
         /// Wraps this [`TranscodeBody`] in [`FallibleTranscodeBody`] so any fallible inner body error
         /// `B::Error` is preserved as [`crate::codec::CodecBodyError<B::Error>`] without requiring a
         /// [`crate::codec::CodecBodyErrorMap`] impl.
@@ -725,7 +620,6 @@ mod alloc_transcode {
         pub const fn into_fallible(self) -> FallibleTranscodeBody<B, C, OUT> {
             FallibleTranscodeBody(self)
         }
-
         /// Pulls the next frame, preserving any fallible inner body error as [`crate::codec::CodecBodyError<B::Error>`].
         pub fn next_frame_fallible(&mut self) -> TranscodeFrameRes<B>
         where
@@ -752,7 +646,6 @@ mod alloc_transcode {
                 TranscodeBodyInner::Coded(cb) => cb.is_done(),
             }
         }
-
         #[inline(always)]
         fn size_hint_inner(&self) -> SizeHint {
             match &self.inner {
@@ -767,14 +660,12 @@ mod alloc_transcode {
             }
         }
     }
-
     impl<B: Body> TranscodeBody<B, ContentTranscoder, 8192> {
         /// Builds a [`TranscodeBody`] from a negotiated [`TranscodePlan`] using default decompression limits.
         #[inline]
         pub fn from_plan(inner: B, plan: &TranscodePlan, level: CompressionLevel) -> Result<Self, CE> {
             Self::from_plan_with_guard(inner, plan, level, DecompressionGuardConfig::new())
         }
-
         /// Builds a [`TranscodeBody`] from a negotiated [`TranscodePlan`] with explicit [`DecompressionGuardConfig`].
         pub fn from_plan_with_guard(inner: B, plan: &TranscodePlan, level: CompressionLevel, guard: DecompressionGuardConfig) -> Result<Self, CE> {
             if plan.is_pass_through() {
@@ -784,7 +675,6 @@ mod alloc_transcode {
             Ok(Self::with_codec(inner, transcoder))
         }
     }
-
     impl<B, C, const OUT: usize> Body for TranscodeBody<B, C, OUT>
     where
         B: Body,
@@ -795,26 +685,21 @@ mod alloc_transcode {
         type Data = TranscodeData<B::Data>;
         type Trailers = B::Trailers;
         type Error = <B::Error as crate::codec::CodecBodyErrorMap>::Error;
-
         fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
             self.next_frame_fallible().map_err(crate::codec::CodecBody::<B, C, OUT>::map_body_err)
         }
-
         #[inline(always)]
         fn is_end_stream(&self) -> bool {
             self.is_done_inner()
         }
-
         #[inline(always)]
         fn size_hint(&self) -> SizeHint {
             self.size_hint_inner()
         }
     }
-
     /// Zero-cost wrapper around [`TranscodeBody`] that implements [`Body`] with
     /// [`crate::codec::CodecBodyError<B::Error>`] for any inner body error type `B::Error`.
     pub struct FallibleTranscodeBody<B: Body, C = ContentTranscoder, const OUT: usize = 8192>(TranscodeBody<B, C, OUT>);
-
     crate::codec::inflate::impl_fallible_body_wrapper!(FallibleTranscodeBody, TranscodeBody, TranscodeData<B::Data>, TranscodeBody::is_done_inner, TranscodeBody::size_hint_inner);
 }
 

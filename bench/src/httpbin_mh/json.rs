@@ -114,8 +114,7 @@ pub fn write_json_str(out: &mut Vec<u8>, s: &str) {
                 i += 1;
             }
             0x00..=0x1f => {
-                const HEX: &[u8; 16] = b"0123456789abcdef";
-                out.extend_from_slice(&[b'\\', b'u', b'0', b'0', HEX[(b >> 4) as usize], HEX[(b & 0x0f) as usize]]);
+                write_u4_escape(out, u16::from(b));
                 i += 1;
             }
             _ => {
@@ -145,8 +144,9 @@ pub fn write_json_str(out: &mut Vec<u8>, s: &str) {
 
 #[inline]
 fn write_u4_escape(out: &mut Vec<u8>, v: u16) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    out.extend_from_slice(&[b'\\', b'u', HEX[((v >> 12) & 0xf) as usize], HEX[((v >> 8) & 0xf) as usize], HEX[((v >> 4) & 0xf) as usize], HEX[(v & 0xf) as usize]]);
+    let [h0, h1] = crate::hex_pair_lower((v >> 8) as u8);
+    let [h2, h3] = crate::hex_pair_lower(v as u8);
+    out.extend_from_slice(&[b'\\', b'u', h0, h1, h2, h3]);
 }
 
 /// Appends `2 * depth` ASCII space bytes to `out`.

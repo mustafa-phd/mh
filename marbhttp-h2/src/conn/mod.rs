@@ -366,14 +366,13 @@ impl ExtState {
         ((frame_type >> 6) as usize, 1u64 << (frame_type & 63))
     }
     #[inline(always)]
-    fn set_ext_frame(&mut self, frame_type: u8) {
+    fn set_ext_frame(&mut self, frame_type: u8, set: bool) {
         let (word, bit) = Self::ext_frame_bit(frame_type);
-        self.extension_frame_mask[word] |= bit;
-    }
-    #[inline(always)]
-    fn clear_ext_frame(&mut self, frame_type: u8) {
-        let (word, bit) = Self::ext_frame_bit(frame_type);
-        self.extension_frame_mask[word] &= !bit;
+        if set {
+            self.extension_frame_mask[word] |= bit;
+        } else {
+            self.extension_frame_mask[word] &= !bit;
+        }
     }
     #[inline(always)]
     const fn has_ext_frame(&self, frame_type: u8) -> bool {
@@ -507,14 +506,6 @@ impl ColdQueues {
             ext.remote_ext_settings.insert(id as u64, value);
             ext.remote_ext_setting_ids.push(id);
         }
-    }
-    #[inline]
-    pub(super) fn record_pending_eof_capsule(&mut self, sid: u32) {
-        self.capsules_mut().record_pending_eof(sid);
-    }
-    #[inline]
-    pub(super) fn take_pending_eof_capsule(&mut self, sid: u32) -> bool {
-        self.capsules.as_deref_mut().is_some_and(|cap| cap.take_pending_eof(sid))
     }
     #[inline]
     pub(super) fn record_window_unblocked(&mut self, sid: u32, cap: usize) {
@@ -717,18 +708,13 @@ impl H2Connection {
     }
     #[inline(always)]
     pub(super) fn set_flag(&mut self, f: u16, v: bool) {
-        if v {
-            self.flags |= f;
-        } else {
-            self.flags &= !f;
-        }
+        self.flags = if v { self.flags | f } else { self.flags & !f };
     }
     #[inline(always)]
     pub(super) const fn opt_bool_flag(&self, set_bit: u16, val_bit: u16) -> Option<bool> {
-        if (self.flags & set_bit) != 0 {
-            Some((self.flags & val_bit) != 0)
-        } else {
-            None
+        match self.flags & set_bit {
+            0 => None,
+            _ => Some((self.flags & val_bit) != 0),
         }
     }
     #[inline(always)]
@@ -740,10 +726,9 @@ impl H2Connection {
     }
     #[inline(always)]
     const fn goaway_opt(v: u32) -> Option<u32> {
-        if v == GOAWAY_NONE {
-            None
-        } else {
-            Some(v - 1)
+        match v {
+            GOAWAY_NONE => None,
+            n => Some(n - 1),
         }
     }
     #[inline(always)]
@@ -756,14 +741,10 @@ impl H2Connection {
     }
     #[inline(always)]
     pub(super) const fn next_local_stream_id(&self) -> u32 {
-        if self.last_local_stream_id == 0 {
-            if matches!(self.config.role, H2Role::Client) {
-                1
-            } else {
-                2
-            }
-        } else {
-            self.last_local_stream_id.saturating_add(2)
+        match (self.last_local_stream_id, self.config.role) {
+            (0, H2Role::Client) => 1,
+            (0, H2Role::Server) => 2,
+            (n, _) => n.saturating_add(2),
         }
     }
     #[inline(always)]
@@ -773,25 +754,19 @@ impl H2Connection {
     /// Returns the effective maximum outbound frame payload size in bytes (`min(remote_max_frame_size, config.max_send_frame_size)` when non-zero).
     #[inline(always)]
     pub const fn effective_max_send_frame_size(&self) -> u32 {
-        let cap = self.config.max_send_frame_size;
-        if cap != 0 && cap < self.remote_max_frame_size {
-            cap
-        } else {
-            self.remote_max_frame_size
+        match self.config.max_send_frame_size {
+            cap if cap != 0 && cap < self.remote_max_frame_size => cap,
+            _ => self.remote_max_frame_size,
         }
     }
     #[inline(always)]
     pub(crate) const fn effective_data_frame_budget(&self) -> u32 {
         match self.config.data_frame_budget {
             Some(v) => v,
-            None => {
-                let half = self.config.initial_connection_window_size / 2;
-                if half > DEFAULT_MIN_DATA_FRAME_BUDGET {
-                    half
-                } else {
-                    DEFAULT_MIN_DATA_FRAME_BUDGET
-                }
-            }
+            None => match self.config.initial_connection_window_size / 2 {
+                h if h > DEFAULT_MIN_DATA_FRAME_BUDGET => h,
+                _ => DEFAULT_MIN_DATA_FRAME_BUDGET,
+            },
         }
     }
     #[inline(always)]
@@ -853,33 +828,21 @@ impl H2Connection {
         }
     }
     #[inline]
-    pub(crate) fn normalize_config_in_place(config: &mut H2Config) -> (usize, u16) {
-        (
-            config.max_frame_size,
-            config.max_send_frame_size,
-            config.max_settings_entries,
-            config.initial_window_size,
-            config.initial_connection_window_size,
-            config.window_update_threshold,
-            config.bdp_max_window_size,
-            config.header_security.allow_extended_connect,
-            config.outbound_padding,
-        ) = (
-            config.max_frame_size.clamp(MIN_MAX_FRAME_SIZE, MAX_MAX_FRAME_SIZE),
-            if config.max_send_frame_size == 0 { 0 } else { config.max_send_frame_size.clamp(64, MAX_MAX_FRAME_SIZE) },
-            config.max_settings_entries.min(MAX_SETTINGS_ENTRIES_LIMIT),
-            config.initial_window_size.min(MAX_WINDOW_SIZE),
-            config.initial_connection_window_size.clamp(DEFAULT_INITIAL_WINDOW_SIZE, MAX_WINDOW_SIZE),
-            config.window_update_threshold.min(MAX_WINDOW_SIZE),
-            config.bdp_max_window_size.min(MAX_WINDOW_SIZE),
-            config.enable_connect_protocol,
-            config.outbound_padding.normalize(),
-        );
-        let enc_cap = config.encoder_header_table_size.unwrap_or(config.header_table_size);
-        let flags = (u16::from(!config.require_preface) * F_FAST_READY)
-            | (u16::from(config.initial_connection_window_size == DEFAULT_INITIAL_WINDOW_SIZE) * F_CONN_WIN_ANNOUNCED)
-            | (u16::from(config.role == H2Role::Server) * F_SERVER)
-            | (u16::from(config.recombine_cookies) * F_RECOMBINE_COOKIES);
+    pub(crate) fn normalize_config_in_place(c: &mut H2Config) -> (usize, u16) {
+        c.max_frame_size = c.max_frame_size.clamp(MIN_MAX_FRAME_SIZE, MAX_MAX_FRAME_SIZE);
+        c.max_send_frame_size = if c.max_send_frame_size == 0 { 0 } else { c.max_send_frame_size.clamp(64, MAX_MAX_FRAME_SIZE) };
+        c.max_settings_entries = c.max_settings_entries.min(MAX_SETTINGS_ENTRIES_LIMIT);
+        c.initial_window_size = c.initial_window_size.min(MAX_WINDOW_SIZE);
+        c.initial_connection_window_size = c.initial_connection_window_size.clamp(DEFAULT_INITIAL_WINDOW_SIZE, MAX_WINDOW_SIZE);
+        c.window_update_threshold = c.window_update_threshold.min(MAX_WINDOW_SIZE);
+        c.bdp_max_window_size = c.bdp_max_window_size.min(MAX_WINDOW_SIZE);
+        c.header_security.allow_extended_connect = c.enable_connect_protocol;
+        c.outbound_padding = c.outbound_padding.normalize();
+        let enc_cap = c.encoder_header_table_size.unwrap_or(c.header_table_size);
+        let flags = (u16::from(!c.require_preface) * F_FAST_READY)
+            | (u16::from(c.initial_connection_window_size == DEFAULT_INITIAL_WINDOW_SIZE) * F_CONN_WIN_ANNOUNCED)
+            | (u16::from(c.role == H2Role::Server) * F_SERVER)
+            | (u16::from(c.recombine_cookies) * F_RECOMBINE_COOKIES);
         (enc_cap, flags)
     }
     #[inline]
@@ -895,31 +858,14 @@ impl H2Connection {
         if clear_scratch {
             self.scratch.clear();
         }
-        if self.outbound.is_some() {
-            self.outbound = None;
-        }
+        (self.outbound, self.cold) = (None, None);
         self.streams.reset_for_upgrade(self.config.max_concurrent_streams);
         self.queues.reset();
-        if self.cold.is_some() {
-            self.cold = None;
-        }
-        self.last_remote_stream_id = 0;
-        self.last_local_stream_id = 0;
-        self.remote_open_streams = 0;
-        self.conn_recv_window = self.config.initial_connection_window_size as i32;
-        self.conn_send_window = DEFAULT_INITIAL_WINDOW_SIZE as i32;
-        self.last_data_flow_len = 0;
-        self.last_consumed_frame_len = 0;
-        self.remote_initial_window_size = DEFAULT_INITIAL_WINDOW_SIZE;
-        self.remote_max_frame_size = MIN_MAX_FRAME_SIZE;
-        self.remote_max_header_list_size = 0;
-        self.remote_header_table_size = DEFAULT_HEADER_TABLE_SIZE.min(enc_cap) as u32;
-        self.remote_max_concurrent_streams = 0;
-        self.local_goaway_last_stream_id = GOAWAY_NONE;
-        self.remote_goaway_last_stream_id = GOAWAY_NONE;
-        self.rst_stream_count = 0;
-        self.last_stream_error = None;
-        self.flags = flags;
+        (self.last_remote_stream_id, self.last_local_stream_id, self.remote_open_streams, self.last_data_flow_len, self.last_consumed_frame_len, self.rst_stream_count) = (0, 0, 0, 0, 0, 0);
+        (self.conn_recv_window, self.conn_send_window) = (self.config.initial_connection_window_size as i32, DEFAULT_INITIAL_WINDOW_SIZE as i32);
+        (self.remote_initial_window_size, self.remote_max_frame_size, self.remote_max_header_list_size, self.remote_header_table_size, self.remote_max_concurrent_streams) =
+            (DEFAULT_INITIAL_WINDOW_SIZE, MIN_MAX_FRAME_SIZE, 0, DEFAULT_HEADER_TABLE_SIZE.min(enc_cap) as u32, 0);
+        (self.local_goaway_last_stream_id, self.remote_goaway_last_stream_id, self.last_stream_error, self.flags) = (GOAWAY_NONE, GOAWAY_NONE, None, flags);
     }
     #[inline]
     fn new_inner(config: H2Config, hpack: HpackDecoder) -> Self {
@@ -1043,14 +989,14 @@ impl H2Connection {
     /// Registers an HTTP/2 extension frame type to be delivered as [`H2Event::ExtensionFrame`] instead of [`H2Event::Ignored`]. Rejects core RFC 9113 (`0x00..=0x09`) and built-in handled (`0x0a`, `0x0c`, `0x10`, `0x11`) frame types.
     pub fn register_extension_frame_type(&mut self, frame_type: u8) -> Result<(), H2Error> {
         ensure!(!is_builtin_frame_type(frame_type), H2Error::ProtocolError);
-        self.cold_mut().ext_mut().set_ext_frame(frame_type);
+        self.cold_mut().ext_mut().set_ext_frame(frame_type, true);
         Ok(())
     }
     /// Unregisters a previously registered HTTP/2 extension frame type so future frames revert to [`H2Event::Ignored`].
     #[inline]
     pub fn unregister_extension_frame_type(&mut self, frame_type: u8) {
         if let Some(e) = self.cold.as_deref_mut().and_then(|c| c.ext.as_deref_mut()) {
-            e.clear_ext_frame(frame_type);
+            e.set_ext_frame(frame_type, false);
         }
     }
     #[inline]
@@ -1071,14 +1017,10 @@ impl H2Connection {
     }
     #[inline(always)]
     pub(crate) fn effective_local_goaway_encoded(&self) -> u32 {
-        let a = self.local_goaway_last_stream_id;
-        let b = self.cold.as_deref().map_or(GOAWAY_NONE, |c| c.queued_goaway_last_stream_id);
-        if a == GOAWAY_NONE {
-            b
-        } else if b == GOAWAY_NONE {
-            a
-        } else {
-            a.min(b)
+        match (self.local_goaway_last_stream_id, self.cold.as_deref().map_or(GOAWAY_NONE, |c| c.queued_goaway_last_stream_id)) {
+            (GOAWAY_NONE, b) => b,
+            (a, GOAWAY_NONE) => a,
+            (a, b) => a.min(b),
         }
     }
     #[inline(always)]
@@ -1096,29 +1038,36 @@ impl H2Connection {
     }
     #[cold]
     #[inline(never)]
-    pub(super) fn clear_stream_recv_window_cold(&mut self, sid: u32) {
-        if let Some(c) = self.cold.as_deref_mut() {
-            if !c.stream_recv_windows.is_empty() {
-                c.stream_recv_windows.remove(sid as u64);
+    pub(super) fn clear_stream_cold(&mut self, sid: u32, keep_capsules: bool) {
+        let c = if keep_capsules {
+            self.cold_mut()
+        } else {
+            let Some(c) = self.cold.as_deref_mut() else { return };
+            c
+        };
+        let k = sid as u64;
+        if !c.stream_recv_windows.is_empty() {
+            c.stream_recv_windows.remove(k);
+        }
+        if !c.stream_pending_release.is_empty() {
+            c.stream_pending_release.remove(k);
+        }
+        if !c.out_body_remaining.is_empty() {
+            c.out_body_remaining.remove(k);
+        }
+        if !c.large_in_bodies.is_empty() {
+            c.large_in_bodies.remove(k);
+        }
+        if keep_capsules {
+            c.capsules_mut().record_pending_eof(sid);
+        } else if let Some(cap) = c.capsules.as_deref_mut() {
+            if !cap.capsule_readers.is_empty()
+                && let Some(r) = cap.capsule_readers.remove(k)
+            {
+                cap.capsule_buffered_bytes = cap.capsule_buffered_bytes.saturating_sub(r.buffered_len());
             }
-            if !c.stream_pending_release.is_empty() {
-                c.stream_pending_release.remove(sid as u64);
-            }
-            if !c.out_body_remaining.is_empty() {
-                c.out_body_remaining.remove(sid as u64);
-            }
-            if !c.large_in_bodies.is_empty() {
-                c.large_in_bodies.remove(sid as u64);
-            }
-            if let Some(cap) = c.capsules.as_deref_mut() {
-                if !cap.capsule_readers.is_empty()
-                    && let Some(r) = cap.capsule_readers.remove(sid as u64)
-                {
-                    cap.capsule_buffered_bytes = cap.capsule_buffered_bytes.saturating_sub(r.buffered_len());
-                }
-                if !cap.pending_eof_capsules.is_empty() {
-                    cap.take_pending_eof(sid);
-                }
+            if !cap.pending_eof_capsules.is_empty() {
+                cap.take_pending_eof(sid);
             }
         }
     }
@@ -1172,19 +1121,14 @@ impl H2Connection {
         self.cold.as_deref().map_or(0, |c| c.reserved_remote_streams)
     }
     #[inline(always)]
-    pub(super) fn dec_reserved_remote_stream(&mut self) {
-        if let Some(c) = self.cold.as_deref_mut() {
-            c.reserved_remote_streams = c.reserved_remote_streams.saturating_sub(1);
-        }
-    }
-    #[inline(always)]
     pub(super) fn reserved_local_streams(&self) -> u32 {
         self.cold.as_deref().map_or(0, |c| c.reserved_local_streams)
     }
     #[inline(always)]
-    pub(super) fn dec_reserved_local_stream(&mut self) {
+    pub(super) fn dec_reserved_stream(&mut self, remote: bool) {
         if let Some(c) = self.cold.as_deref_mut() {
-            c.reserved_local_streams = c.reserved_local_streams.saturating_sub(1);
+            let cnt = if remote { &mut c.reserved_remote_streams } else { &mut c.reserved_local_streams };
+            *cnt = cnt.saturating_sub(1);
         }
     }
     #[inline(always)]
@@ -1197,23 +1141,25 @@ impl H2Connection {
         }
     }
     #[inline]
-    pub(super) fn remove_stream_slot(&mut self, slot: u32) {
+    pub(super) fn remove_stream_slot_inner(&mut self, slot: u32, keep_capsules: bool) {
         let e = self.streams.get_slot(slot);
         let (sid, state) = (e.sid, e.state);
         if state.is_counted_active() {
             self.dec_open_stream(sid);
-        } else if state == StreamState::ReservedRemote {
-            self.dec_reserved_remote_stream();
-        } else if state == StreamState::ReservedLocal {
-            self.dec_reserved_local_stream();
+        } else if matches!(state, StreamState::ReservedRemote | StreamState::ReservedLocal) {
+            self.dec_reserved_stream(state == StreamState::ReservedRemote);
         }
         self.queues.remove_slot(&mut self.streams, slot);
-        if self.cold.is_some() {
-            self.clear_stream_recv_window_cold(sid);
+        if keep_capsules || self.cold.is_some() {
+            self.clear_stream_cold(sid, keep_capsules);
             if self.streams.is_empty() {
                 self.on_streams_empty_cold();
             }
         }
+    }
+    #[inline(always)]
+    pub(super) fn remove_stream_slot(&mut self, slot: u32) {
+        self.remove_stream_slot_inner(slot, false);
     }
     #[inline(always)]
     pub(super) fn remove_stream(&mut self, sid: u32) -> bool {
@@ -1241,7 +1187,7 @@ impl H2Connection {
     }
     #[inline(always)]
     pub(super) fn set_stream_out_body_expected(&mut self, slot: u32, sid: u32, expected: Option<u64>) {
-        self.streams.get_slot_mut(slot).set_out_cl_flag(expected.is_some());
+        self.streams.get_slot_mut(slot).set_flag(crate::sched::FLAG_HAS_OUT_CL, expected.is_some());
         if let Some(cl) = expected {
             self.cold_mut().out_body_remaining.insert(sid as u64, cl);
         } else if let Some(c) = self.cold.as_deref_mut()
@@ -1252,7 +1198,7 @@ impl H2Connection {
     }
     #[inline(always)]
     pub(super) fn check_stream_out_body(&self, slot: u32, sid: u32, len: usize, end_stream: bool) -> Result<(), H2Error> {
-        if self.streams.get_slot(slot).has_out_cl() {
+        if self.streams.get_slot(slot).has_flag(crate::sched::FLAG_HAS_OUT_CL) {
             let rem = self.cold.as_deref().and_then(|c| c.out_body_remaining.get(sid as u64).copied()).unwrap_or(0);
             let n = len as u64;
             ensure!(n <= rem, H2Error::ContentLengthMismatch);
@@ -1262,7 +1208,7 @@ impl H2Connection {
     }
     #[inline(always)]
     pub(super) fn advance_stream_out_body(&mut self, slot: u32, sid: u32, len: usize) {
-        if self.streams.get_slot(slot).has_out_cl()
+        if self.streams.get_slot(slot).has_flag(crate::sched::FLAG_HAS_OUT_CL)
             && let Some(rem) = self.cold.as_deref_mut().and_then(|c| c.out_body_remaining.get_mut(sid as u64))
         {
             *rem -= len as u64;
@@ -1270,7 +1216,7 @@ impl H2Connection {
     }
     #[inline(always)]
     pub(super) fn finish_stream_out_body(&self, slot: u32, sid: u32) -> Result<(), H2Error> {
-        if self.streams.get_slot(slot).has_out_cl() {
+        if self.streams.get_slot(slot).has_flag(crate::sched::FLAG_HAS_OUT_CL) {
             let rem = self.cold.as_deref().and_then(|c| c.out_body_remaining.get(sid as u64).copied()).unwrap_or(0);
             ensure!(rem == 0, H2Error::ContentLengthMismatch);
         }
@@ -1282,16 +1228,7 @@ impl H2Connection {
         if !e.is_large_in_body() {
             return e.push_body_inline(len);
         }
-        self.push_stream_in_body_cold(sid, len)
-    }
-    #[cold]
-    #[inline(never)]
-    fn push_stream_in_body_cold(&mut self, sid: u32, len: usize) -> Result<(), H2Error> {
-        if let Some(bt) = self.cold.as_deref_mut().and_then(|c| c.large_in_bodies.get_mut(sid as u64)) {
-            bt.push(len).map_err(H2Error::from)
-        } else {
-            Ok(())
-        }
+        self.cold.as_deref_mut().and_then(|c| c.large_in_bodies.get_mut(sid as u64)).map_or(Ok(()), |bt| bt.push(len).map_err(H2Error::from))
     }
     #[inline(always)]
     pub(super) fn finish_stream_in_body(&self, slot: u32, sid: u32) -> Result<(), H2Error> {
@@ -1299,15 +1236,7 @@ impl H2Connection {
         if !e.is_large_in_body() {
             return e.finish_body_inline();
         }
-        if let Some(bt) = self.cold.as_deref().and_then(|c| c.large_in_bodies.get(sid as u64)) {
-            if bt.finish().is_ok() {
-                Ok(())
-            } else {
-                Err(H2Error::ContentLengthMismatch)
-            }
-        } else {
-            Ok(())
-        }
+        self.cold.as_deref().and_then(|c| c.large_in_bodies.get(sid as u64)).map_or(Ok(()), |bt| bt.finish().map_err(|_| H2Error::ContentLengthMismatch))
     }
     #[inline(always)]
     pub(super) fn set_stream_in_body_expected(&mut self, slot: u32, sid: u32, expected: Option<u64>, max_body: u64) -> Result<(), H2Error> {
@@ -1335,21 +1264,13 @@ impl H2Connection {
     }
     #[cold]
     #[inline(never)]
-    pub(super) fn record_local_reset(&mut self, sid: u32) {
-        let cap = self.config.max_local_reset_streams;
+    pub(crate) fn record_reset(&mut self, sid: u32, local: bool) {
+        let cap = if local { self.config.max_local_reset_streams } else { self.config.max_peer_reset_streams };
         if sid == 0 || cap == 0 {
             return;
         }
-        self.cold_mut().local_reset_streams.insert(sid as u64, cap);
-    }
-    #[cold]
-    #[inline(never)]
-    pub(super) fn record_peer_reset(&mut self, sid: u32) {
-        let cap = self.config.max_peer_reset_streams;
-        if sid == 0 || cap == 0 {
-            return;
-        }
-        self.cold_mut().peer_reset_streams.insert(sid as u64, cap);
+        let c = self.cold_mut();
+        (if local { &mut c.local_reset_streams } else { &mut c.peer_reset_streams }).insert(sid as u64, cap);
     }
     #[inline]
     pub(super) fn is_locally_reset(&self, sid: u32) -> bool {
@@ -1501,7 +1422,7 @@ impl H2Connection {
         self.last_stream_error = Some((stream_id, err));
         self.flags &= !F_FAST_READY;
         if stream_id != 0 && !matches!(err, H2Error::StreamClosed | H2Error::RefusedStream | H2Error::MaxConcurrentStreamsExceeded) {
-            self.record_peer_reset(stream_id);
+            self.record_reset(stream_id, false);
         }
         self.record_rst_event().err().or_else(|| self.record_control_frame().err()).unwrap_or(err)
     }
@@ -1534,11 +1455,8 @@ impl H2Connection {
         true
     }
     #[inline(always)]
-    pub(super) const fn effective_encoder_header_table_size(&self) -> usize {
-        match self.config.encoder_header_table_size {
-            Some(v) => v,
-            None => self.config.header_table_size,
-        }
+    pub(super) fn effective_encoder_header_table_size(&self) -> usize {
+        self.config.encoder_header_table_size.unwrap_or(self.config.header_table_size)
     }
     #[inline(always)]
     pub(super) fn advance_last_remote_stream_id(&mut self, sid: u32, inclusive: bool) {
@@ -1641,16 +1559,11 @@ impl H2Connection {
         ensure!(e.local_headers_sent() == expect_headers_sent, H2Error::ProtocolError);
         Ok(slot)
     }
-    #[cold]
-    #[inline(never)]
-    fn record_remote_ext_setting_cold(&mut self, id: u16, val: u32) {
-        self.cold_mut().record_remote_ext_setting(id, val);
-    }
     #[inline]
     fn finish_h2c_upgrade_prechecked(&mut self, raw: &[u8], pre: H2cPreLine) -> Result<(H2RequestHead, usize), H2Error> {
-        let eff_enc_hts = self.config.encoder_header_table_size.unwrap_or(self.config.header_table_size);
+        let eff_enc_hts = self.effective_encoder_header_table_size();
         let parsed = parse_h2c_upgrade_into_scratch(raw, &self.config, self.hpack.hash_seed(), &mut self.scratch, pre)?;
-        let st = decode_h2c_settings_state(parsed.settings_raw, self.config.max_frame_size, self.config.max_settings_entries, eff_enc_hts, |id, val| self.record_remote_ext_setting_cold(id, val))?;
+        let st = decode_h2c_settings_state(parsed.settings_raw, self.config.max_frame_size, self.config.max_settings_entries, eff_enc_hts, |id, val| self.cold_mut().record_remote_ext_setting(id, val))?;
         self.last_remote_stream_id = 1;
         let iws = st.iws;
         self.commit_remote_settings(st);
@@ -1669,17 +1582,12 @@ impl H2Connection {
         }
         Ok((parsed.head, parsed.consumed))
     }
-    #[cold]
-    #[inline(never)]
-    fn reset_for_upgrade_err(&mut self, config: &H2Config) {
-        self.reset_for_upgrade(config, true);
-    }
     /// Accepts a cleartext HTTP/1.1 `Upgrade: h2c` request from raw wire bytes into an existing pooled [`H2Connection`], reusing its retained header scratch capacity without heap allocation (RFC 7540 §3.2). On error, `self` is left cleanly reset.
     pub fn from_h2c_upgrade_into(&mut self, config: H2Config, raw: &[u8]) -> Result<(H2RequestHead, usize), H2Error> {
         let pre = match precheck_h2c_upgrade(&config, raw) {
             Ok(p) => p,
             Err(e) => {
-                self.reset_for_upgrade_err(&config);
+                self.reset_for_upgrade(&config, true);
                 return Err(e);
             }
         };
@@ -1692,9 +1600,10 @@ impl H2Connection {
     }
     #[inline(always)]
     fn new_maybe_seeded(config: H2Config, seed: Option<u64>) -> Self {
-        match seed {
-            Some(s) => Self::with_seed(config, s),
-            None => Self::new(config),
+        if let Some(s) = seed {
+            Self::with_seed(config, s)
+        } else {
+            Self::new(config)
         }
     }
     #[inline(always)]

@@ -17,14 +17,11 @@
 //! assert_eq!(guard.check(Duration::from_secs(10)), Err(BodyTimeoutError::IdleTimeout));
 //! ```
 
-use core::time::Duration;
-
-use marbhttp_body::{Body, BodyFrame, Framing, SizeHint};
-
 #[cfg(feature = "std")]
 use crate::SecureBodyReader;
 use crate::{SecureBodyConfig, SecureBodyDecoder, SecureBodyError};
-
+use core::time::Duration;
+use marbhttp_body::{Body, BodyFrame, Framing, SizeHint};
 /// Monotonic clock source for [`BodyTimeoutGuard`] and [`TimeoutBody`].
 ///
 /// Implementations must return non-decreasing [`Duration`] values measured from a fixed epoch.
@@ -32,21 +29,18 @@ pub trait BodyClock {
     /// Returns the monotonic elapsed duration since the clock's epoch.
     fn now(&self) -> Duration;
 }
-
 impl<C: BodyClock + ?Sized> BodyClock for &C {
     #[inline(always)]
     fn now(&self) -> Duration {
         (**self).now()
     }
 }
-
 /// Monotonic [`BodyClock`] backed by [`std::time::Instant`].
 #[cfg(feature = "std")]
 #[derive(Clone, Copy, Debug)]
 pub struct StdMonotonicClock {
     origin: std::time::Instant,
 }
-
 #[cfg(feature = "std")]
 impl StdMonotonicClock {
     /// Creates a new monotonic clock anchored at `Instant::now()`.
@@ -55,10 +49,8 @@ impl StdMonotonicClock {
         Self { origin: std::time::Instant::now() }
     }
 }
-
 #[cfg(feature = "std")]
 marbhttp_header_secure::impl_default!(StdMonotonicClock => Self::new());
-
 #[cfg(feature = "std")]
 impl BodyClock for StdMonotonicClock {
     #[inline]
@@ -66,7 +58,6 @@ impl BodyClock for StdMonotonicClock {
         self.origin.elapsed()
     }
 }
-
 marbhttp_body::define_body_error!(
     #[doc = "Errors returned by [`BodyTimeoutGuard`] and [`TimeoutBody`] when a slow-body or trickle-read policy is violated."]
     BodyTimeoutError {
@@ -75,7 +66,6 @@ marbhttp_body::define_body_error!(
         ThroughputTooLow => "body read throughput fell below minimum bytes per second",
     }
 );
-
 marbhttp_body::define_config_builders!(
     #[doc = "Slow-body and trickle-read protection policy enforcing idle timeouts, total deadlines, and minimum throughput."]
     BodyTimeoutConfig {
@@ -85,22 +75,18 @@ marbhttp_body::define_config_builders!(
         throughput_grace: Duration = Duration::from_secs(5) => with_throughput_grace : "Initial grace period before `min_bytes_per_sec` is enforced (default: 5 seconds).",
     }
 );
-
 impl BodyTimeoutConfig {
     /// Creates a configuration with all timeout and throughput checks disabled.
     #[inline(always)]
     pub const fn disabled() -> Self {
         Self { idle_timeout: None, total_deadline: None, min_bytes_per_sec: 0, throughput_grace: Duration::ZERO }
     }
-
     #[inline(always)]
     const fn is_disabled(&self) -> bool {
         self.idle_timeout.is_none() && self.total_deadline.is_none() && self.min_bytes_per_sec == 0
     }
 }
-
 const UNINIT_SUBSEC: u32 = u32::MAX;
-
 #[inline(always)]
 const fn sub_ts(now_s: u64, now_ns: u32, start_s: u64, start_ns: u32) -> (u64, u32) {
     if now_s < start_s || (now_s == start_s && now_ns <= start_ns) {
@@ -111,13 +97,11 @@ const fn sub_ts(now_s: u64, now_ns: u32, start_s: u64, start_ns: u32) -> (u64, u
         (now_s - start_s - 1, now_ns + 1_000_000_000 - start_ns)
     }
 }
-
 #[inline(always)]
 const fn exceeds_duration(elapsed_s: u64, elapsed_ns: u32, limit: Duration) -> bool {
     let ls = limit.as_secs();
     elapsed_s > ls || (elapsed_s == ls && elapsed_ns > limit.subsec_nanos())
 }
-
 /// Stateful, zero-allocation guard enforcing [`BodyTimeoutConfig`] against slow-body and trickle-read attacks.
 ///
 /// Once a timeout or throughput violation triggers, the error is latched so subsequent calls immediately return
@@ -142,47 +126,39 @@ pub struct BodyTimeoutGuard {
     last_progress_subsec_ns: u32,
     latched: Option<BodyTimeoutError>,
 }
-
 const _: () = assert!(core::mem::size_of::<BodyTimeoutGuard>() <= 96);
-
 impl BodyTimeoutGuard {
     /// Creates a new timeout guard enforcing `config`.
     #[inline(always)]
     pub const fn new(config: BodyTimeoutConfig) -> Self {
         Self { config, started_secs: 0, last_progress_secs: 0, bytes_received: 0, started_subsec_ns: UNINIT_SUBSEC, last_progress_subsec_ns: UNINIT_SUBSEC, latched: None }
     }
-
     /// Returns a copy of the guard's [`BodyTimeoutConfig`].
     #[inline(always)]
     pub const fn config(&self) -> BodyTimeoutConfig {
         self.config
     }
-
     /// Returns cumulative body bytes recorded so far.
     #[inline(always)]
     pub const fn bytes_received(&self) -> u64 {
         self.bytes_received
     }
-
     /// Returns the latched [`BodyTimeoutError`] if this guard has previously rejected the stream.
     #[inline(always)]
     pub const fn latched_error(&self) -> Option<BodyTimeoutError> {
         self.latched
     }
-
     /// Resets timestamps, byte counters, and any latched error while preserving configuration.
     #[inline(always)]
     pub fn reset(&mut self) {
         *self = Self::new(self.config);
     }
-
     #[cold]
     #[inline(never)]
     fn fail(&mut self, err: BodyTimeoutError) -> Result<(), BodyTimeoutError> {
         self.latched = Some(err);
         Err(err)
     }
-
     #[cold]
     #[inline(never)]
     fn check_throughput_u128(&mut self, elapsed_s: u64, elapsed_ns: u32) -> Result<(), BodyTimeoutError> {
@@ -194,7 +170,6 @@ impl BodyTimeoutGuard {
         }
         Ok(())
     }
-
     #[inline(always)]
     fn init_at(&mut self, now_s: u64, now_ns: u32) {
         self.started_secs = now_s;
@@ -202,7 +177,6 @@ impl BodyTimeoutGuard {
         self.last_progress_secs = now_s;
         self.last_progress_subsec_ns = now_ns;
     }
-
     #[inline]
     fn check_deadlines(&mut self, now_s: u64, now_ns: u32) -> Result<(u64, u32), BodyTimeoutError> {
         if self.started_subsec_ns == UNINIT_SUBSEC {
@@ -223,7 +197,6 @@ impl BodyTimeoutGuard {
         }
         Ok(total_elapsed)
     }
-
     #[inline(always)]
     fn record_progress_unchecked(&mut self, bytes: usize, now: Duration) -> Result<(), BodyTimeoutError> {
         let (now_s, now_ns) = (now.as_secs(), now.subsec_nanos());
@@ -244,7 +217,6 @@ impl BodyTimeoutGuard {
         }
         Ok(())
     }
-
     #[inline]
     fn run_guarded<T, E, C: BodyClock>(&mut self, clock: &C, op: impl FnOnce() -> Result<T, E>, bytes_of: impl FnOnce(&T) -> usize, map_timeout: impl Fn(BodyTimeoutError) -> E) -> Result<T, E> {
         if let Some(err) = self.latched {
@@ -262,13 +234,11 @@ impl BodyTimeoutGuard {
         self.record_progress_unchecked(bytes, clock.now()).map_err(&map_timeout)?;
         res
     }
-
     /// Checks total deadline, idle timeout, and minimum throughput at monotonic timestamp `now` without recording new bytes.
     #[inline(always)]
     pub fn check(&mut self, now: Duration) -> Result<(), BodyTimeoutError> {
         self.record_progress(0, now)
     }
-
     /// Records `bytes` received at monotonic timestamp `now`, validating total deadline, idle timeout, and minimum throughput.
     ///
     /// Deadlines and idle timeout are checked before resetting the idle timer so late chunks arriving after an idle
@@ -285,7 +255,6 @@ impl BodyTimeoutGuard {
         self.record_progress_unchecked(bytes, now)
     }
 }
-
 /// Error returned by [`TimeoutBody`], distinguishing inner body errors from slow-body timeout violations.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -295,10 +264,8 @@ pub enum TimeoutBodyError<E> {
     /// Slow-body or trickle-read policy violation from [`BodyTimeoutGuard`].
     Timeout(BodyTimeoutError),
 }
-
 marbhttp_body::impl_two_variant_error!(TimeoutBodyError, Body, Timeout(BodyTimeoutError));
 marbhttp_body::impl_fallible_codec_body_err!(<E> TimeoutBodyError<E>);
-
 /// Streaming [`Body`] adapter enforcing [`BodyTimeoutConfig`] using an injectable [`BodyClock`].
 ///
 /// ```rust
@@ -326,7 +293,6 @@ pub struct TimeoutBody<B, C> {
     guard: BodyTimeoutGuard,
     clock: C,
 }
-
 macro_rules! impl_timeout_accessors {
     ($inner_ty:ident, $ref_fn:ident, $mut_fn:ident, $noun:literal) => {
         #[doc = concat!("Returns a shared reference to the wrapped ", $noun, ".")]
@@ -334,25 +300,21 @@ macro_rules! impl_timeout_accessors {
         pub const fn $ref_fn(&self) -> &$inner_ty {
             &self.inner
         }
-
         #[doc = concat!("Returns a mutable reference to the wrapped ", $noun, ".")]
         #[inline(always)]
         pub const fn $mut_fn(&mut self) -> &mut $inner_ty {
             &mut self.inner
         }
-
         /// Returns a shared reference to the [`BodyTimeoutGuard`].
         #[inline(always)]
         pub const fn guard(&self) -> &BodyTimeoutGuard {
             &self.guard
         }
-
         /// Returns a shared reference to the [`BodyClock`].
         #[inline(always)]
         pub const fn clock(&self) -> &C {
             &self.clock
         }
-
         #[doc = concat!("Consumes this adapter and returns the wrapped ", $noun, ".")]
         #[inline]
         pub fn into_inner(self) -> $inner_ty {
@@ -360,17 +322,14 @@ macro_rules! impl_timeout_accessors {
         }
     };
 }
-
 impl<B, C> TimeoutBody<B, C> {
     /// Wraps `inner` with a [`BodyTimeoutGuard`] driven by `clock`.
     #[inline(always)]
     pub const fn new(inner: B, config: BodyTimeoutConfig, clock: C) -> Self {
         Self { inner, guard: BodyTimeoutGuard::new(config), clock }
     }
-
     impl_timeout_accessors!(B, inner, inner_mut, "body");
 }
-
 #[cfg(feature = "std")]
 impl<B> TimeoutBody<B, StdMonotonicClock> {
     /// Wraps `inner` with a [`BodyTimeoutGuard`] driven by [`StdMonotonicClock`].
@@ -379,7 +338,6 @@ impl<B> TimeoutBody<B, StdMonotonicClock> {
         Self::new(inner, config, StdMonotonicClock::new())
     }
 }
-
 impl<B, C> Body for TimeoutBody<B, C>
 where
     B: Body,
@@ -389,7 +347,6 @@ where
     type Data = B::Data;
     type Trailers = B::Trailers;
     type Error = TimeoutBodyError<B::Error>;
-
     #[inline]
     fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
         self.guard.run_guarded(
@@ -402,18 +359,15 @@ where
             TimeoutBodyError::Timeout,
         )
     }
-
     #[inline(always)]
     fn is_end_stream(&self) -> bool {
         self.guard.latched_error().is_none() && self.inner.is_end_stream()
     }
-
     #[inline(always)]
     fn size_hint(&self) -> SizeHint {
         self.inner.size_hint()
     }
 }
-
 /// Streaming [`std::io::Read`] adapter enforcing [`BodyTimeoutConfig`] directly on `Read::read`
 /// without per-chunk allocation or [`Body`] round-tripping.
 ///
@@ -426,7 +380,6 @@ pub struct TimeoutReader<R, C = StdMonotonicClock> {
     guard: BodyTimeoutGuard,
     clock: C,
 }
-
 #[cfg(feature = "std")]
 impl<R> TimeoutReader<R, StdMonotonicClock> {
     /// Wraps `inner` with a [`BodyTimeoutGuard`] driven by [`StdMonotonicClock`].
@@ -435,7 +388,6 @@ impl<R> TimeoutReader<R, StdMonotonicClock> {
         Self::with_clock(inner, config, StdMonotonicClock::new())
     }
 }
-
 #[cfg(feature = "std")]
 impl<R, C> TimeoutReader<R, C> {
     /// Wraps `inner` with a [`BodyTimeoutGuard`] driven by an injectable `clock`.
@@ -443,30 +395,25 @@ impl<R, C> TimeoutReader<R, C> {
     pub const fn with_clock(inner: R, config: BodyTimeoutConfig, clock: C) -> Self {
         Self { inner, guard: BodyTimeoutGuard::new(config), clock }
     }
-
     impl_timeout_accessors!(R, get_ref, get_mut, "reader");
 }
-
 #[cfg(feature = "std")]
 #[cold]
 #[inline(never)]
 fn timeout_to_io(err: BodyTimeoutError) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::TimedOut, err)
 }
-
 #[cfg(feature = "std")]
 impl<R: std::io::Read, C: BodyClock> std::io::Read for TimeoutReader<R, C> {
     #[inline]
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.guard.run_guarded(&self.clock, || self.inner.read(buf), |&n| n, timeout_to_io)
     }
-
     #[inline]
     fn read_vectored(&mut self, bufs: &mut [std::io::IoSliceMut<'_>]) -> std::io::Result<usize> {
         self.guard.run_guarded(&self.clock, || self.inner.read_vectored(bufs), |&n| n, timeout_to_io)
     }
 }
-
 /// Combined [`SecureBodyConfig`] and [`BodyTimeoutConfig`] pairing structural body limits with slow-body timeout enforcement.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -476,60 +423,51 @@ pub struct SecureTimeoutConfig {
     /// Slow-body / trickle-read timeout limits.
     pub timeout: BodyTimeoutConfig,
 }
-
 impl SecureTimeoutConfig {
     /// Pairs `body` limits with `timeout` limits.
     #[inline(always)]
     pub const fn new(body: SecureBodyConfig, timeout: BodyTimeoutConfig) -> Self {
         Self { body, timeout }
     }
-
     /// Creates a new [`BodyTimeoutGuard`] configured with `self.timeout`.
     #[inline(always)]
     pub const fn guard(&self) -> BodyTimeoutGuard {
         BodyTimeoutGuard::new(self.timeout)
     }
-
     /// Wraps `body` in a [`TimeoutBody`] using `self.timeout` and an injectable `clock`.
     #[inline(always)]
     pub const fn wrap_body<B, C>(&self, body: B, clock: C) -> TimeoutBody<B, C> {
         TimeoutBody::new(body, self.timeout, clock)
     }
-
     /// Wraps `body` in a [`TimeoutBody`] using `self.timeout` and [`StdMonotonicClock`].
     #[cfg(feature = "std")]
     #[inline]
     pub fn wrap_body_std<B>(&self, body: B) -> TimeoutBody<B, StdMonotonicClock> {
         TimeoutBody::with_std_clock(body, self.timeout)
     }
-
     /// Wraps `reader` in a [`TimeoutReader`] using `self.timeout` and [`StdMonotonicClock`].
     #[cfg(feature = "std")]
     #[inline]
     pub fn wrap_reader<R>(&self, reader: R) -> TimeoutReader<R, StdMonotonicClock> {
         TimeoutReader::new(reader, self.timeout)
     }
-
     /// Wraps `reader` in a [`TimeoutReader`] using `self.timeout` and an injectable `clock`.
     #[cfg(feature = "std")]
     #[inline(always)]
     pub const fn wrap_reader_with_clock<R, C>(&self, reader: R, clock: C) -> TimeoutReader<R, C> {
         TimeoutReader::with_clock(reader, self.timeout, clock)
     }
-
     /// Creates a [`SecureBodyDecoder`] for `framing` enforcing `self.body`.
     #[inline]
     pub fn body_decoder(&self, framing: Framing) -> Result<SecureBodyDecoder, SecureBodyError> {
         SecureBodyDecoder::new(framing, self.body)
     }
-
     /// Wraps `reader` in a [`SecureBodyReader`] backed by [`TimeoutReader`] enforcing both `self.body` and `self.timeout` with [`StdMonotonicClock`].
     #[cfg(feature = "std")]
     #[inline]
     pub fn body_reader<R>(&self, reader: R, framing: Framing) -> Result<SecureBodyReader<TimeoutReader<R, StdMonotonicClock>>, SecureBodyError> {
         Ok(SecureBodyReader::new(self.wrap_reader(reader), self.body_decoder(framing)?))
     }
-
     /// Wraps `reader` in a [`SecureBodyReader`] backed by [`TimeoutReader`] enforcing both `self.body` and `self.timeout` with an injectable `clock`.
     #[cfg(feature = "std")]
     #[inline]
@@ -537,9 +475,7 @@ impl SecureTimeoutConfig {
         Ok(SecureBodyReader::new(self.wrap_reader_with_clock(reader, clock), self.body_decoder(framing)?))
     }
 }
-
 marbhttp_header_secure::impl_default!(SecureTimeoutConfig => Self::new(SecureBodyConfig::new(), BodyTimeoutConfig::new()));
-
 impl SecureBodyConfig {
     /// Pairs this [`SecureBodyConfig`] with a slow-body / trickle-read [`BodyTimeoutConfig`].
     #[inline(always)]

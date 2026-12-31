@@ -232,10 +232,7 @@ fn check_allowlist_origin<'a>(origin: Option<&[u8]>, mut allowed: impl Iterator<
 }
 
 pub(crate) fn validate_wt_origin_header(head: &H3RequestHead, scratch: &QpackScratch, policy: &H3OriginPolicy) -> Result<(), H3Error> {
-    if matches!(policy, H3OriginPolicy::AllowAny) {
-        return Ok(());
-    }
-    let scheme = head.scheme(scratch).filter(|s| !s.is_empty()).ok_or(H3Error::InvalidPseudoHeader)?;
+    let scheme = head.scheme(scratch).filter(|s| *s == b"https").ok_or(H3Error::InvalidPseudoHeader)?;
     let authority = head.authority(scratch).filter(|a| !a.is_empty()).ok_or(H3Error::InvalidPseudoHeader)?;
     let parsed_auth = parse_authority_bytes(authority).map_err(|_| H3Error::InvalidPseudoHeader)?;
     let buf = scratch.buffer();
@@ -271,7 +268,7 @@ pub struct WebTransportRequest<'a, 'b> {
 #[doc = "Server-side WebTransport over HTTP/3 Extended CONNECT request validator.\n\nValidates `:method = CONNECT`, `:protocol = webtransport`, non-empty `:scheme`, valid non-empty `:authority`, and non-empty `:path`, enforces `origin_policy` against the `Origin` header (rejecting duplicate `Origin` headers with [`H3Error::InvalidHeaderValue`] and disallowed origins with [`H3Error::RequestRejected`]), and negotiates an optional subprotocol from `WT-Available-Protocols` via [`negotiate_wt_protocol`]."]
 pub fn parse_webtransport_request<'a, 'b>(head: &H3RequestHead, scratch: &'a QpackScratch, origin_policy: OriginPolicy<'_>, supported_protocols: &[&'b [u8]]) -> Result<WebTransportRequest<'a, 'b>, H3Error> {
     bail_if!(head.method(scratch) != b"CONNECT" || head.protocol(scratch) != Some(PROTOCOL_WEBTRANSPORT), H3Error::InvalidPseudoHeader);
-    let scheme = head.scheme(scratch).filter(|s| !s.is_empty()).ok_or(H3Error::InvalidPseudoHeader)?;
+    let scheme = head.scheme(scratch).filter(|s| *s == b"https").ok_or(H3Error::InvalidPseudoHeader)?;
     let authority = head.authority(scratch).filter(|a| !a.is_empty()).ok_or(H3Error::InvalidPseudoHeader)?;
     let path = head.path(scratch).filter(|p| !p.is_empty()).ok_or(H3Error::InvalidPseudoHeader)?;
     let parsed_auth = parse_authority_bytes(authority).map_err(|_| H3Error::InvalidPseudoHeader)?;

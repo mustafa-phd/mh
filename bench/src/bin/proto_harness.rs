@@ -315,25 +315,13 @@ mod h3_quic {
         concat!("MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg6r7HVPuKgxlzkTQH", "GBzoBrwFp3QT/y8ldnHhfKPLKMShRANCAASzNv1TKMC+nXwmfTTm04FotdES0mgn", "XFXy4npjKsRRiFelcurHfJRg9IcEVMUzA7EPP0gJX/SumsRPX9VjFAW1");
 
     fn decode_b64(input: &str) -> Result<Vec<u8>, String> {
-        let mut out = Vec::with_capacity(input.len() * 3 / 4);
-        let (mut buf, mut bits) = (0u32, 0u8);
-        for b in input.bytes() {
-            let val = match b {
-                b'A'..=b'Z' => b - b'A',
-                b'a'..=b'z' => b - b'a' + 26,
-                b'0'..=b'9' => b - b'0' + 52,
-                b'+' => 62,
-                b'/' => 63,
-                b'=' | b'\n' | b'\r' | b' ' => continue,
-                other => return Err(format!("unexpected base64 byte {other}")),
-            };
-            buf = (buf << 6) | u32::from(val);
-            bits += 6;
-            if bits >= 8 {
-                bits -= 8;
-                out.push((buf >> bits) as u8);
-            }
+        let cleaned: Vec<u8> = input.bytes().filter(|b| !matches!(b, b'\n' | b'\r' | b' ')).collect();
+        let mut out = vec![0u8; (cleaned.len() / 4) * 3];
+        let (n, bad) = marbhttp_header_secure::base64::decode_standard_ct(&cleaned, &mut out).ok_or_else(|| "invalid base64 length/padding".to_string())?;
+        if bad != 0 {
+            return Err("invalid base64 byte".to_string());
         }
+        out.truncate(n);
         Ok(out)
     }
 

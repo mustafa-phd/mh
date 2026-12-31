@@ -2,7 +2,8 @@
 set -euo pipefail
 
 CORPORA_DIR="${MH_CORPORA_DIR:-}"
-CACHE_TESTS_SHA="${MH_CACHE_TESTS_SHA:-}"
+DEFAULT_CACHE_TESTS_SHA="39450150029596b5da5bb4a380d91e06c9844faa"
+CACHE_TESTS_SHA="${MH_CACHE_TESTS_SHA:-$DEFAULT_CACHE_TESTS_SHA}"
 REFRESH=0
 STAGE_DIR=""
 FETCHED=0
@@ -13,12 +14,12 @@ usage() {
     cat <<'EOF'
 Usage: bench/verify/fetch_official_corpora.sh [OPTIONS]
 
-Idempotently downloads pinned official upstream HTTP/HPACK/QPACK/Structured-Field/URL/Smuggling
-test corpora into a private user-owned local cache directory
-(default: $MH_CORPORA_DIR or ${XDG_CACHE_HOME:-$HOME/.cache}/mh_corpora)
+Idempotently downloads all 12 pinned official upstream HTTP/HPACK/QPACK/Structured-Field/
+URL/Smuggling/Cookie/CORS/Cache/Fetch test corpora into a private user-owned local cache
+directory (default: $MH_CORPORA_DIR or ${XDG_CACHE_HOME:-$HOME/.cache}/mh_corpora)
 without ever dirtying the git working tree.
 
-Fetched corpora (pinned to verified commit SHAs / SHA-256 digests):
+Fetched corpora (12 suites, all pinned to verified commit SHAs / SHA-256 digests):
   1. http2jp/hpack-test-case       (RFC 7541 HPACK wire test vectors)
   2. httpwg/structured-field-tests (RFC 9651 / RFC 9218 Priority structured fields)
   3. WPT urltestdata.json          (WHATWG / RFC 3986 URI/URL edge cases)
@@ -27,8 +28,10 @@ Fetched corpora (pinned to verified commit SHAs / SHA-256 digests):
   6. nodejs/llhttp                 (HTTP/1.1 request & response parser fixtures)
   7. WPT eventsource/resources     (WHATWG Server-Sent Events test fixtures)
   8. kazu-yamamoto/h3spec          (RFC 9114 / RFC 9204 HTTP/3 conformance vectors)
-  9. WPT cookies/ & cors/          (WPT RFC 6265bis Cookie & Fetch CORS fixtures)
- 10. http-tests/cache-tests        (RFC 9111 HTTP cache suite; optional via --cache-tests-sha or MH_CACHE_TESTS_SHA)
+  9. WPT cookies/                  (WPT RFC 6265bis Cookie fixtures, via wpt-cookies-cors)
+ 10. WPT cors/                     (WPT Fetch CORS fixtures, via wpt-cookies-cors)
+ 11. http-tests/cache-tests        (RFC 9111 HTTP cache suite; pinned by default, override via --cache-tests-sha)
+ 12. WPT fetch/api/headers/        (WPT Fetch HTTP header validation fixtures, via wpt-fetch-headers)
 
 Note: Built-in offline vectors for RFC 9111 Cache, WPT Cookie/CORS, RFC 9421
 HTTP Message Signatures, and RFC 9530 Digest always run inside rfc_conformance
@@ -36,7 +39,7 @@ without requiring network access.
 
 Options:
   --dir <path>             Destination cache directory (default: $MH_CORPORA_DIR or ${XDG_CACHE_HOME:-$HOME/.cache}/mh_corpora).
-  --cache-tests-sha <sha>  Optional pinned 40-hex commit SHA for http-tests/cache-tests (or set MH_CACHE_TESTS_SHA).
+  --cache-tests-sha <sha>  Override pinned 40-hex commit SHA for http-tests/cache-tests (or set MH_CACHE_TESTS_SHA).
   --refresh                Re-fetch corpora even if already cached.
   -h, --help               Show this help message and exit.
 EOF
@@ -392,11 +395,13 @@ main() {
         "https://github.com/web-platform-tests/wpt.git" \
         "078ddfbdf50e1444e3de9f3f47de93bee84e28c0" \
         "cookies/ cors/"
-    if [[ -n "$CACHE_TESTS_SHA" ]]; then
-        fetch_git_repo "cache-tests" \
-            "https://github.com/http-tests/cache-tests.git" \
-            "$CACHE_TESTS_SHA"
-    fi
+    fetch_git_repo "cache-tests" \
+        "https://github.com/http-tests/cache-tests.git" \
+        "$CACHE_TESTS_SHA"
+    fetch_git_repo "wpt-fetch-headers" \
+        "https://github.com/web-platform-tests/wpt.git" \
+        "078ddfbdf50e1444e3de9f3f47de93bee84e28c0" \
+        "fetch/api/headers/"
 
     printf '[corpora] Summary: dir=%s fetched=%d cached=%d failed=%d\n' "$CORPORA_DIR" "$FETCHED" "$CACHED" "$FAILED"
     printf '[corpora] Run with: cargo run --release -p bench --bin rfc_conformance -- --corpora-dir %s\n' "$CORPORA_DIR"

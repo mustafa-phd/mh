@@ -1802,3 +1802,132 @@ fn outbound_options_varied_path_never_bypasses_host_validation() {
     assert_eq!(err, H2Error::HeaderSecurity(SecureError::MissingHost));
     assert!(out.is_empty());
 }
+
+#[test]
+fn extended_connect_finish_data_remove_cleans_stream_pending_release_no_leak() {
+    let cfg = H2Config::new().with_require_preface(false).with_enable_connect_protocol(true).with_window_update_threshold(32_768);
+    let mut s = H2Connection::new(cfg);
+    let mut c = H2Connection::new_client(cfg);
+    let mut wire = Vec::new();
+    s.send_settings(&[Setting { id: SettingId::EnableConnectProtocol, value: 1 }], &mut wire).unwrap();
+    c.feed_frame(&wire).unwrap();
+    let ext_req = [(b":method".as_slice(), b"CONNECT".as_slice()), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/session")];
+    let mut out = Vec::new();
+    for _ in 0..1_200u32 {
+        wire.clear();
+        let sid = c.send_request(&ext_req, false, &mut wire).unwrap();
+        let (ev, _) = s.feed_frame(&wire).unwrap();
+        assert!(matches!(ev, H2Event::RequestHeaders { stream_id, .. } if stream_id == sid));
+        assert!(s.is_extended_connect_stream(sid));
+
+        // Server responds 200 with END_STREAM -> stream transitions to HalfClosedLocal.
+        out.clear();
+        s.send_response(sid, &[(b":status", b"200")], true, &mut out).unwrap();
+        assert_eq!(s.stream_state(sid), StreamState::HalfClosedLocal);
+        c.feed_frame(&out).unwrap();
+        c.close_local(sid);
+
+        // Client sends first DATA chunk; server releases capacity below threshold (populates stream_pending_release).
+        let d1 = data_f(sid, false, &[0xAB; 64]);
+        let (ev, _) = s.feed_frame(&d1).unwrap();
+        assert!(matches!(ev, H2Event::Data { stream_id, end_stream: false, .. } if stream_id == sid));
+        out.clear();
+        let _ = s.release_capacity(sid, 64, &mut out).unwrap();
+
+        // Client closes stream with padded DATA + END_STREAM -> triggers finish_data_remove.
+        wire.clear();
+        encode_frame(&Frame::Data { stream_id: sid, end_stream: true, data: b"bye", pad_len: 4 }, &mut wire).unwrap();
+        let (ev, _) = s.feed_frame(&wire).unwrap();
+        assert!(matches!(ev, H2Event::Data { stream_id, end_stream: true, data } if stream_id == sid && data == b"bye"));
+        assert_eq!(s.stream_state(sid), StreamState::Closed);
+        assert_eq!(s.active_stream_count(), 0);
+
+        // Flushing window updates for the closed stream MUST NOT emit a stream-level WINDOW_UPDATE.
+        out.clear();
+        let _ = s.flush_window_updates(Some(sid), &mut out).unwrap();
+        for f in collect_frames(&out) {
+            if let Frame::WindowUpdate { stream_id, .. } = f {
+                assert_eq!(stream_id, 0, "stale stream WINDOW_UPDATE emitted for closed Extended CONNECT stream {sid}");
+            }
+        }
+    }
+}
+
+#[test]
+fn send_data_batch_segments_zero_copy_vectored_equivalence_and_partial_io() {
+    let cfg = H2Config::new().with_require_preface(false).with_max_send_frame_size(64).with_outbound_padding(H2PaddingPolicy::Fixed(5));
+    let mut c_flat = H2Connection::new_client(cfg);
+    let mut c_seg = H2Connection::new_client(cfg);
+    let mut tmp = Vec::new();
+    let req = post5(b"batch.example", b"/upload", b"x-mode", b"batch");
+    let (s1, s3, s5) = (c_flat.send_request(&req, false, &mut tmp).unwrap(), c_flat.send_request(&req, false, &mut tmp).unwrap(), c_flat.send_request(&req, false, &mut tmp).unwrap());
+    tmp.clear();
+    assert_eq!(c_seg.send_request(&req, false, &mut tmp).unwrap(), s1);
+    assert_eq!(c_seg.send_request(&req, false, &mut tmp).unwrap(), s3);
+    assert_eq!(c_seg.send_request(&req, false, &mut tmp).unwrap(), s5);
+
+    let p1 = [0x11u8; 150]; // Splits across 3 DATA frames with max_send_frame_size = 64.
+    let p3 = b"short-payload";
+    let p5: &[u8] = &[];
+    let items = [(s1, p1.as_slice(), false), (s3, p3.as_slice(), true), (s5, p5, true)];
+
+    let mut flat_wire = Vec::new();
+    let flat_n = c_flat.send_data_batch(&items, &mut flat_wire).unwrap();
+
+    let mut segs = Vec::new();
+    let seg_n = c_seg.send_data_batch_segments(&items, &mut segs).unwrap();
+    assert_eq!(seg_n, flat_n);
+    assert_eq!(FrameSegments::batch_wire_len(&segs), flat_wire.len());
+    assert_eq!(segs.len(), 5); // 3 chunks for p1 + 1 for p3 + 1 empty FIN for p5.
+    assert_eq!(segs[0].payload_segment().as_ptr(), p1.as_ptr());
+    assert_eq!(segs[1].payload_segment().as_ptr(), p1[64..].as_ptr());
+    assert_eq!(segs[2].payload_segment().as_ptr(), p1[128..].as_ptr());
+    assert_eq!(segs[3].payload_segment().as_ptr(), p3.as_ptr());
+
+    let mut gathered = Vec::new();
+    FrameSegments::for_each_batch_slice(&segs, |s| gathered.extend_from_slice(s));
+    assert_eq!(gathered, flat_wire);
+    assert_eq!(c_seg.conn_send_window(), c_flat.conn_send_window());
+    assert_eq!(c_seg.stream_state(s1), StreamState::Open);
+    assert_eq!(c_seg.stream_state(s3), StreamState::HalfClosedLocal);
+    assert_eq!(c_seg.stream_state(s5), StreamState::HalfClosedLocal);
+
+    #[cfg(feature = "std")]
+    {
+        use std::io::{self, IoSlice, Write};
+        struct TrickleWriter {
+            out: Vec<u8>,
+            calls: usize,
+        }
+        impl Write for TrickleWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.write_vectored(&[IoSlice::new(buf)])
+            }
+            fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+                self.calls += 1;
+                if self.calls.is_multiple_of(3) {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "simulated EINTR"));
+                }
+                let mut left = 7usize;
+                let mut wrote = 0usize;
+                for s in bufs {
+                    if left == 0 {
+                        break;
+                    }
+                    let take = s.len().min(left);
+                    self.out.extend_from_slice(&s[..take]);
+                    left -= take;
+                    wrote += take;
+                }
+                Ok(wrote)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut tw = TrickleWriter { out: Vec::new(), calls: 0 };
+        let written = FrameSegments::write_batch_vectored_all(&segs, &mut tw).unwrap();
+        assert_eq!(written, flat_wire.len());
+        assert_eq!(tw.out, flat_wire);
+    }
+}

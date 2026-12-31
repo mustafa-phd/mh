@@ -1819,21 +1819,14 @@ fn scan_seg_delim_swar(path: &[u8], mut i: usize) -> Result<usize, UriNormalizeE
     Ok(path.len())
 }
 #[inline(always)]
-fn begin_dot_segment<const CAP: usize, const LEADING_SLASH: bool, S: ByteSink + ?Sized>(seg_starts: &mut [u32; CAP], depth: &mut usize, start: usize, has_leading: bool, out: &mut S) -> Result<bool, UriNormalizeError> {
-    if *depth >= CAP {
-        bail_if!(CAP >= MAX_NORMALIZE_DEPTH, UriNormalizeError::PathTooDeep);
-        return Ok(false);
-    }
+fn begin_dot_segment<const LEADING_SLASH: bool, S: ByteSink + ?Sized>(seg_starts: &mut [u32; MAX_NORMALIZE_DEPTH], depth: &mut usize, start: usize, has_leading: bool, out: &mut S) -> Result<(), UriNormalizeError> {
+    bail_if!(*depth >= MAX_NORMALIZE_DEPTH, UriNormalizeError::PathTooDeep);
     seg_starts[*depth] = u32::try_from(out.len() - start).map_err(|_| UriNormalizeError::BufferTooSmall)?;
     if (LEADING_SLASH && has_leading) || *depth > 0 {
         out.try_push(b'/')?;
     }
     *depth += 1;
-    Ok(true)
-}
-#[inline(always)]
-fn begin_segment<const CAP: usize, S: ByteSink + ?Sized>(seg_starts: &mut [u32; CAP], depth: &mut usize, start: usize, out: &mut S) -> Result<bool, UriNormalizeError> {
-    begin_dot_segment::<CAP, false, S>(seg_starts, depth, start, false, out)
+    Ok(())
 }
 #[inline(always)]
 fn finish_segment_body(path: &[u8], i: &mut usize, trailing_slash: &mut bool, cur: &mut Option<u8>, o: &mut dyn ByteSink) -> Result<(), UriNormalizeError> {
@@ -1867,25 +1860,16 @@ fn finish_segment_body(path: &[u8], i: &mut usize, trailing_slash: &mut bool, cu
     }
 }
 #[inline]
-fn normalize_main_loop<const CAP: usize>(
-    path: &[u8], seg_starts: &mut [u32; CAP], (depth, start): (&mut usize, usize), i: &mut usize, trailing_slash: &mut bool, mut cur: Option<u8>, o: &mut dyn ByteSink,
-) -> Result<Option<([u8; 3], u8)>, UriNormalizeError> {
-    macro_rules! start_seg {
-        ($bytes:expr) => {{
-            let sl: &[u8] = $bytes;
-            if !begin_segment(seg_starts, depth, start, o)? {
-                let mut buf = [0u8; 3];
-                buf[..sl.len()].copy_from_slice(sl);
-                return Ok(Some((buf, sl.len() as u8)));
-            }
-            o.try_extend_from_slice(sl)?;
-        }};
-    }
+fn normalize_main_loop(
+    path: &[u8], seg_starts: &mut [u32; MAX_NORMALIZE_DEPTH], (depth, start): (&mut usize, usize), i: &mut usize, trailing_slash: &mut bool, mut cur: Option<u8>, o: &mut dyn ByteSink,
+) -> Result<(), UriNormalizeError> {
     while let Some(b) = cur {
         if b == b'/' {
             (*trailing_slash, cur) = (true, next_decoded_byte(path, i)?);
             continue;
         }
+        let mut head = [b, 0, 0];
+        let mut head_len = 1usize;
         if b == b'.' {
             match next_decoded_byte(path, i)? {
                 None => {
@@ -1908,44 +1892,18 @@ fn normalize_main_loop<const CAP: usize>(
                         cur = next_decoded_byte(path, i)?;
                         continue;
                     }
-                    Some(c) => start_seg!(&[b'.', b'.', c]),
+                    Some(c) => (head, head_len) = ([b'.', b'.', c], 3),
                 },
-                Some(c) => start_seg!(&[b'.', c]),
+                Some(c) => (head, head_len) = ([b'.', c, 0], 2),
             }
-        } else {
-            start_seg!(&[b]);
         }
+        begin_dot_segment::<false, _>(seg_starts, depth, start, false, o)?;
+        o.try_extend_from_slice(&head[..head_len])?;
         finish_segment_body(path, i, trailing_slash, &mut cur, o)?;
     }
     if *trailing_slash && *depth > 0 {
         o.try_push(b'/')?;
     }
-    Ok(None)
-}
-#[cold]
-#[inline(never)]
-fn normalize_resume_deep(path: &[u8], init_segs: &[u32; 64], start: usize, mut i: usize, pending: Option<&[u8]>, last_sl: Option<usize>, o: &mut dyn ByteSink) -> Result<(), UriNormalizeError> {
-    let (mut seg_starts, mut depth) = ([0u32; MAX_NORMALIZE_DEPTH], 64usize);
-    seg_starts[..64].copy_from_slice(init_segs);
-    let (mut trailing_slash, cur) = if let Some(lsl) = last_sl {
-        while i < lsl {
-            if path[i] == b'/' {
-                bail_if!(depth >= MAX_NORMALIZE_DEPTH, UriNormalizeError::PathTooDeep);
-                (seg_starts[depth], depth) = (u32::try_from(i).map_err(|_| UriNormalizeError::BufferTooSmall)?, depth + 1);
-            }
-            i += 1;
-        }
-        o.try_extend_from_slice(&path[..lsl])?;
-        i = lsl + 1;
-        (true, next_decoded_byte(path, &mut i)?)
-    } else {
-        let _ = begin_segment(&mut seg_starts, &mut depth, start, o)?;
-        o.try_extend_from_slice(pending.unwrap_or(b""))?;
-        let (mut ts, mut c) = (false, None);
-        finish_segment_body(path, &mut i, &mut ts, &mut c, o)?;
-        (ts, c)
-    };
-    let _ = normalize_main_loop::<MAX_NORMALIZE_DEPTH>(path, &mut seg_starts, (&mut depth, start), &mut i, &mut trailing_slash, cur, o)?;
     Ok(())
 }
 #[cold]
@@ -1954,33 +1912,18 @@ fn normalize_path_slow(path: &[u8], dirty: usize, out: &mut dyn ByteSink) -> Res
     out.reserve(path.len());
     let start = out.len();
     write_atomic(out, |o| {
-        let (mut seg_starts, mut depth) = ([0u32; 64], 0usize);
+        let (mut seg_starts, mut depth) = ([0u32; MAX_NORMALIZE_DEPTH], 0usize);
         let (mut i, mut trailing_slash, cur) = if let Some(last_sl) = path[..dirty].iter().rposition(|&b| b == b'/') {
             if last_sl == 0 {
                 o.try_push(b'/')?;
             } else {
                 (seg_starts[0], depth) = (u32::from(path[0] == b'/'), 1);
                 let mut p = 1usize;
-                while p + 16 <= last_sl {
-                    let mut m = byte_mask_16(chunk16(path, p), b'/');
-                    while m != 0 {
-                        let sl_off = p + m.trailing_zeros() as usize;
-                        if depth >= 64 {
-                            return normalize_resume_deep(path, &seg_starts, start, sl_off, None, Some(last_sl), o);
-                        }
-                        (seg_starts[depth], depth) = (u32::try_from(sl_off).map_err(|_| UriNormalizeError::BufferTooSmall)?, depth + 1);
-                        m &= m - 1;
-                    }
-                    p += 16;
-                }
-                while p < last_sl {
-                    if path[p] == b'/' {
-                        if depth >= 64 {
-                            return normalize_resume_deep(path, &seg_starts, start, p, None, Some(last_sl), o);
-                        }
-                        (seg_starts[depth], depth) = (u32::try_from(p).map_err(|_| UriNormalizeError::BufferTooSmall)?, depth + 1);
-                    }
-                    p += 1;
+                while let Some(rel) = _swar::find_byte_swar(&path[p..last_sl], b'/') {
+                    let sl_off = p + rel;
+                    bail_if!(depth >= MAX_NORMALIZE_DEPTH, UriNormalizeError::PathTooDeep);
+                    (seg_starts[depth], depth) = (u32::try_from(sl_off).map_err(|_| UriNormalizeError::BufferTooSmall)?, depth + 1);
+                    p = sl_off + 1;
                 }
                 o.try_extend_from_slice(&path[..last_sl])?;
             }
@@ -1997,10 +1940,7 @@ fn normalize_path_slow(path: &[u8], dirty: usize, out: &mut dyn ByteSink) -> Res
             let c = if ls { next_decoded_byte(path, &mut idx)? } else { Some(first) };
             (idx, ls, c)
         };
-        if let Some((buf, len)) = normalize_main_loop::<64>(path, &mut seg_starts, (&mut depth, start), &mut i, &mut trailing_slash, cur, o)? {
-            return normalize_resume_deep(path, &seg_starts, start, i, Some(&buf[..len as usize]), None, o);
-        }
-        Ok(())
+        normalize_main_loop(path, &mut seg_starts, (&mut depth, start), &mut i, &mut trailing_slash, cur, o)
     })
 }
 #[doc = "Normalizes an RFC 3986 URI path with percent-decoding and §5.2.4 dot-segment resolution."]
@@ -2525,10 +2465,10 @@ fn slice_has_dot_segment(a: &[u8]) -> bool {
     }
     false
 }
-#[inline]
-fn remove_dot_segments_pair_inner<const CAP: usize>(a: &[u8], b: &[u8], base_out: usize, seg_starts: &mut [u32; CAP], out: &mut dyn ByteSink) -> Result<bool, UriResolveError> {
-    let total = a.len().saturating_add(b.len());
-    let mut depth = 0usize;
+#[cold]
+#[inline(never)]
+fn remove_dot_segments_pair_slow(a: &[u8], b: &[u8], out: &mut dyn ByteSink) -> Result<(), UriResolveError> {
+    let (base_out, total, mut seg_starts, mut depth) = (out.len(), a.len().saturating_add(b.len()), [0u32; MAX_NORMALIZE_DEPTH], 0usize);
     let has_leading = pair_byte(a, b, 0) == b'/';
     let mut i = usize::from(has_leading);
     let mut trailing_slash = has_leading && total == 1;
@@ -2558,13 +2498,10 @@ fn remove_dot_segments_pair_inner<const CAP: usize>(a: &[u8], b: &[u8], base_out
             trailing_slash = true;
             break;
         }
-        let ok = begin_dot_segment::<CAP, true, _>(seg_starts, &mut depth, base_out, has_leading, out).map_err(|e| match e {
+        begin_dot_segment::<true, _>(&mut seg_starts, &mut depth, base_out, has_leading, out).map_err(|e| match e {
             UriNormalizeError::PathTooDeep => UriResolveError::PathTooDeep,
             _ => UriResolveError::BufferTooSmall,
         })?;
-        if !ok {
-            return Ok(false);
-        }
         if seg_len > 0 {
             write_pair_range(a, b, start, start + seg_len, out)?;
         }
@@ -2572,18 +2509,6 @@ fn remove_dot_segments_pair_inner<const CAP: usize>(a: &[u8], b: &[u8], base_out
     }
     if trailing_slash && (depth > 0 || has_leading) {
         out.try_push(b'/')?;
-    }
-    Ok(true)
-}
-#[cold]
-#[inline(never)]
-fn remove_dot_segments_pair_slow(a: &[u8], b: &[u8], out: &mut dyn ByteSink) -> Result<(), UriResolveError> {
-    let base_out = out.len();
-    let mut seg_starts = [0u32; 64];
-    if !remove_dot_segments_pair_inner::<64>(a, b, base_out, &mut seg_starts, out)? {
-        out.truncate(base_out);
-        let mut deep = [0u32; MAX_NORMALIZE_DEPTH];
-        let _ = remove_dot_segments_pair_inner::<MAX_NORMALIZE_DEPTH>(a, b, base_out, &mut deep, out)?;
     }
     Ok(())
 }

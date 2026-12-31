@@ -23,7 +23,6 @@ use marbhttp_body::digest::{BodyDigestHasher, DigestAlgorithm, DigestAlgorithms}
 use marbhttp_body::SizeHint;
 use marbhttp_header_secure::base64;
 use marbhttp_header_secure::digest::{ContentDigest, DigestEntry, ReprDigest};
-
 marbhttp_body::define_body_error!(
     #[doc = "Errors returned when parsing expected RFC 9530 digests or verifying a streamed body."]
     DigestVerifyError {
@@ -34,7 +33,6 @@ marbhttp_body::define_body_error!(
         StreamAborted => "underlying body stream aborted before RFC 9530 digest verification completed",
     }
 );
-
 /// Constant-time byte-slice equality comparison (no early exit on mismatch).
 #[inline(never)]
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -47,7 +45,6 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     }
     core::hint::black_box(diff) == 0
 }
-
 fn decode_fixed_digest<const N: usize>(b64: &[u8]) -> Result<[u8; N], DigestVerifyError> {
     if b64.is_empty() {
         return Err(DigestVerifyError::InvalidDigestLength);
@@ -74,7 +71,6 @@ fn decode_fixed_digest<const N: usize>(b64: &[u8]) -> Result<[u8; N], DigestVeri
     }
     Ok(out)
 }
-
 /// Constant-time, `no_std` streaming RFC 9530 body digest verifier supporting `sha-256` and `sha-512`.
 #[derive(Clone, Debug)]
 pub struct DigestVerifier {
@@ -82,20 +78,17 @@ pub struct DigestVerifier {
     expected_sha512: Option<[u8; 64]>,
     hasher: BodyDigestHasher,
 }
-
 impl DigestVerifier {
     /// Builds a verifier from a parsed RFC 9530 `Content-Digest` header.
     #[inline]
     pub fn from_content_digest(header: &ContentDigest<'_>) -> Result<Self, DigestVerifyError> {
         Self::from_entries(header.iter())
     }
-
     /// Builds a verifier from a parsed RFC 9530 `Repr-Digest` header.
     #[inline]
     pub fn from_repr_digest(header: &ReprDigest<'_>) -> Result<Self, DigestVerifyError> {
         Self::from_entries(header.iter())
     }
-
     /// Builds a verifier from an iterator of [`DigestEntry`] items.
     ///
     /// Follows RFC 9651 §3.2 dictionary semantics (the last entry for a repeated key wins).
@@ -125,25 +118,21 @@ impl DigestVerifier {
         }
         Ok(Self { expected_sha256, expected_sha512, hasher: BodyDigestHasher::new(algs) })
     }
-
     /// Returns the set of algorithms being verified.
     #[inline(always)]
     pub const fn algorithms(&self) -> DigestAlgorithms {
         self.hasher.algorithms()
     }
-
     /// Feeds streamed payload bytes into every active verifier hasher.
     #[inline]
     pub fn update(&mut self, data: &[u8]) {
         self.hasher.update(data);
     }
-
     /// Resets the internal streaming hashers while preserving the expected digest values.
     #[inline]
     pub fn reset(&mut self) {
         self.hasher.reset();
     }
-
     /// Finalizes all active hashers and compares computed digests against expected values in constant time.
     pub fn verify(self) -> Result<(), DigestVerifyError> {
         let computed = self.hasher.finalize();
@@ -161,7 +150,6 @@ impl DigestVerifier {
         }
     }
 }
-
 /// Error returned by [`VerifyDigestBody`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum VerifyDigestBodyError<E> {
@@ -170,10 +158,8 @@ pub enum VerifyDigestBodyError<E> {
     /// Constant-time RFC 9530 digest verification failure at EOF.
     Digest(DigestVerifyError),
 }
-
 marbhttp_body::impl_two_variant_error!(VerifyDigestBodyError, Inner, Digest(DigestVerifyError));
 marbhttp_body::impl_fallible_codec_body_err!(<E> VerifyDigestBodyError<E>);
-
 macro_rules! impl_verify_digest_common {
     ($name:ident<$t:ident>, $noun:literal, $bytes:literal) => {
         impl<$t> $name<$t> {
@@ -205,7 +191,6 @@ macro_rules! impl_verify_digest_common {
         }
     };
 }
-
 /// Streaming, `no_std` [`Body`] combinator verifying streamed data chunks in constant time against
 /// an RFC 9530 `Content-Digest` or `Repr-Digest` header at EOF.
 #[derive(Clone, Debug)]
@@ -215,7 +200,6 @@ pub struct VerifyDigestBody<B> {
     done: bool,
     latched_err: Option<DigestVerifyError>,
 }
-
 impl<B> VerifyDigestBody<B> {
     /// Wraps `inner` with a pre-built [`DigestVerifier`].
     #[inline(always)]
@@ -224,7 +208,6 @@ impl<B> VerifyDigestBody<B> {
     }
 }
 impl_verify_digest_common!(VerifyDigestBody<B>, "body", "streamed bytes");
-
 impl<B> Body for VerifyDigestBody<B>
 where
     B: Body,
@@ -233,7 +216,6 @@ where
     type Data = B::Data;
     type Trailers = B::Trailers;
     type Error = VerifyDigestBodyError<B::Error>;
-
     #[inline]
     fn next_frame(&mut self) -> NextFrame<Self::Data, Self::Trailers, Self::Error> {
         if let Some(e) = self.latched_err {
@@ -268,12 +250,10 @@ where
             }
         }
     }
-
     #[inline(always)]
     fn is_end_stream(&self) -> bool {
         self.done && self.latched_err.is_none()
     }
-
     #[inline(always)]
     fn size_hint(&self) -> SizeHint {
         if self.done {
@@ -283,7 +263,6 @@ where
         }
     }
 }
-
 /// Streaming `std::io::Read` adapter verifying all read bytes in constant time against an RFC 9530
 /// `Content-Digest` or `Repr-Digest` header upon reaching EOF.
 #[cfg(feature = "std")]
@@ -293,7 +272,6 @@ pub struct VerifyDigestReader<R> {
     verifier: Option<DigestVerifier>,
     latched_err: Option<DigestVerifyError>,
 }
-
 #[cfg(feature = "std")]
 impl<R> VerifyDigestReader<R> {
     /// Wraps `inner` with a pre-built [`DigestVerifier`].
@@ -304,7 +282,6 @@ impl<R> VerifyDigestReader<R> {
 }
 #[cfg(feature = "std")]
 impl_verify_digest_common!(VerifyDigestReader<R>, "reader", "read bytes");
-
 #[cfg(feature = "std")]
 impl<R: std::io::Read> VerifyDigestReader<R> {
     fn finish_read(&mut self, res: std::io::Result<usize>, feed: impl FnOnce(&mut DigestVerifier, usize)) -> std::io::Result<usize> {
@@ -333,7 +310,6 @@ impl<R: std::io::Read> VerifyDigestReader<R> {
         Ok(0)
     }
 }
-
 #[cfg(feature = "std")]
 impl<R: std::io::Read> std::io::Read for VerifyDigestReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -346,7 +322,6 @@ impl<R: std::io::Read> std::io::Read for VerifyDigestReader<R> {
         let res = self.inner.read(buf);
         self.finish_read(res, |v, n| v.update(&buf[..n]))
     }
-
     fn read_vectored(&mut self, bufs: &mut [std::io::IoSliceMut<'_>]) -> std::io::Result<usize> {
         if let Some(e) = self.latched_err {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e));

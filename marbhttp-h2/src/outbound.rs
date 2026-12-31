@@ -143,35 +143,27 @@ impl<'a, 'c> H2OutboundValidator<'a, 'c> {
 }
 
 #[inline]
-fn write_continuation_chunks(stream_id: u32, mut rem: &[u8], max_f: usize, out: &mut dyn ByteSink) -> Result<(), H2Error> {
-    while !rem.is_empty() {
-        let (chunk, next) = rem.split_at(rem.len().min(max_f));
-        encode_frame_inner(&Frame::Continuation { stream_id, end_headers: next.is_empty(), header_block: chunk }, out)?;
-        rem = next;
-    }
-    Ok(())
+fn write_header_block_frames(stream_id: u32, block: &[u8], max_frame_size: u32, pad_len: u8, fixed_prefix: usize, out: &mut dyn ByteSink, first_frame: impl FnOnce(&[u8], bool) -> Frame<'_>) -> Result<usize, H2Error> {
+    let max_f = max_frame_size as usize;
+    let first_max = max_f.saturating_sub(fixed_prefix + if pad_len > 0 { 1 + pad_len as usize } else { 0 });
+    write_atomic(out, |out| {
+        let (first, mut rem) = block.split_at(block.len().min(first_max));
+        encode_frame_inner(&first_frame(first, rem.is_empty()), out)?;
+        while !rem.is_empty() {
+            let (chunk, next) = rem.split_at(rem.len().min(max_f));
+            encode_frame_inner(&Frame::Continuation { stream_id, end_headers: next.is_empty(), header_block: chunk }, out)?;
+            rem = next;
+        }
+        Ok(())
+    })
 }
 
 #[inline]
 pub(crate) fn write_header_frames(stream_id: u32, end_stream: bool, block: &[u8], max_frame_size: u32, pad_len: u8, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
-    let max_f = max_frame_size as usize;
-    let pad_overhead = if pad_len > 0 { 1 + pad_len as usize } else { 0 };
-    let first_max = max_f.saturating_sub(pad_overhead);
-    write_atomic(out, |out| {
-        let (first, rem) = block.split_at(block.len().min(first_max));
-        encode_frame_inner(&Frame::Headers { stream_id, end_stream, end_headers: rem.is_empty(), priority: None, header_block: first, pad_len }, out)?;
-        write_continuation_chunks(stream_id, rem, max_f, out)
-    })
+    write_header_block_frames(stream_id, block, max_frame_size, pad_len, 0, out, |header_block, end_headers| Frame::Headers { stream_id, end_stream, end_headers, priority: None, header_block, pad_len })
 }
 
 #[inline]
 pub(crate) fn write_push_promise_frames(stream_id: u32, promised_stream_id: u32, block: &[u8], max_frame_size: u32, pad_len: u8, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
-    let max_f = max_frame_size as usize;
-    let pad_overhead = if pad_len > 0 { 1 + pad_len as usize } else { 0 };
-    let first_max = max_f.saturating_sub(4 + pad_overhead);
-    write_atomic(out, |out| {
-        let (first, rem) = block.split_at(block.len().min(first_max));
-        encode_frame_inner(&Frame::PushPromise { stream_id, end_headers: rem.is_empty(), promised_stream_id, header_block: first, pad_len }, out)?;
-        write_continuation_chunks(stream_id, rem, max_f, out)
-    })
+    write_header_block_frames(stream_id, block, max_frame_size, pad_len, 4, out, |header_block, end_headers| Frame::PushPromise { stream_id, end_headers, promised_stream_id, header_block, pad_len })
 }

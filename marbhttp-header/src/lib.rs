@@ -525,7 +525,7 @@ macro_rules! def_parser_config { ($($doc:literal, $s:ident / $w:ident / $g:ident
             } }; }
 for_each_compat_leniency_flag!(def_parser_config);
 macro_rules! def_strict_msg {
-        ($doc:literal, $ty:ident, $Head:ty, $disp:ident, $is_resp:expr, ($($fdoc:literal, $f:ident : $ft:ty),*), |$ns:ident, $nb:ident, $no:ident| $native:expr, |$fs:ident, $fb:ident, $fc:ident, $fh:ident, $fa:ident| $fast:expr, |$s:ident, $b:ident, $c:ident| $line:expr) => {
+        ($doc:literal, $ty:ident, $Head:ty, $disp:ident, $is_resp:expr, ($($fdoc:literal, $f:ident : $ft:ty),*), |$ns:ident, $nb:ident, $no:ident, $nr:ident| $native:expr, |$fs:ident, $fb:ident, $fc:ident, $fh:ident, $fa:ident| $fast:expr, |$s:ident, $b:ident, $c:ident| $line:expr) => {
             #[doc = $doc] #[derive(Debug, Eq, PartialEq)] pub struct $ty<'headers, 'buf> { $(#[doc = $fdoc] pub $f: Option<$ft>,)* #[doc = "Slice of parsed headers referencing `buf`."] pub headers: &'headers mut [Header<'buf>] } impl<'h, 'b> $ty<'h, 'b> {
                 #[doc = "Creates a new message backed by `headers`."] #[inline] pub fn new(headers: &'h mut [Header<'b>]) -> Self { Self { $($f: None,)* headers } }
                 #[cold] #[inline(never)] fn parse_core_slow(&mut self, $b: &'b [u8], $c: &span::SpanConfig, dst: &mut simd::InitBuf<'_, Header<'b>>) -> Result<(usize, usize)> { $(self.$f = None;)* dst.clear(); let ($s, mut sink) = (self, CompatSliceSink(dst));
@@ -537,24 +537,41 @@ macro_rules! def_strict_msg {
                         Ok(Status::Complete((pos, c))) => { self.headers = &mut o[..c]; Ok(Status::Complete(pos)) } r => { self.headers = o; r.map(|_| Status::Partial) } } }
                 #[inline] fn parse_uninit_cfg(&mut self, buf: &'b [u8], cfg: &span::SpanConfig, h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> { let mut ib = simd::InitBuf::new(h); match self.parse_core::<false>(buf, cfg, &mut ib)? {
                         Status::Complete((pos, _)) => { self.headers = ib.into_init_mut(); Ok(Status::Complete(pos)) } Status::Partial => Ok(Status::Partial), } }
+                #[cold] #[inline(never)] fn parse_slow_slice(&mut self, buf: &'b [u8], orig: &'h mut [Header<'b>]) -> Result<usize> {
+                    let mut ib = simd::InitBuf::from_slice(orig);
+                    match self.parse_core_slow(buf, &span::SpanConfig::new(), &mut ib) {
+                        Ok(Status::Complete((pos, c))) => { self.headers = &mut orig[..c]; Ok(Status::Complete(pos)) }
+                        r => { self.headers = orig; r.map(|_| Status::Partial) }
+                    }
+                }
+                #[cold] #[inline(never)] fn parse_slow_uninit(&mut self, buf: &'b [u8], h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> {
+                    let mut ib = simd::InitBuf::new(h);
+                    match self.parse_core_slow(buf, &span::SpanConfig::new(), &mut ib)? {
+                        Status::Complete((pos, _)) => { self.headers = ib.into_init_mut(); Ok(Status::Complete(pos)) }
+                        Status::Partial => Ok(Status::Partial),
+                    }
+                }
                 #[doc = "Parses an HTTP/1.x message from `buf` using default strict rules."] #[inline] pub fn parse(&mut self, $nb: &'b [u8]) -> Result<usize> {
                     let orig = core::mem::take(&mut self.headers);
-                    let $ns = self;
-                    let $no = simd::slice_as_uninit_mut(orig);
-                    if let Some((pos, c)) = $native {
-                        $ns.headers = &mut orig[..c];
-                        return Ok(Status::Complete(pos));
+                    let ($ns, $no) = (self, simd::slice_as_uninit_mut(orig));
+                    const $nr: bool = true;
+                    match $native {
+                        Some(Ok((pos, c))) => { $ns.headers = &mut orig[..c]; return Ok(Status::Complete(pos)); }
+                        Some(Err(span::Error::Incomplete)) => { $($ns.$f = None;)* $ns.headers = orig; return Ok(Status::Partial); }
+                        Some(Err(_)) => return $ns.parse_slow_slice($nb, orig),
+                        None => {}
                     }
                     $ns.headers = orig;
                     $ns.parse_cfg($nb, &span::SpanConfig::new())
                 }
                 #[doc = "Parses an HTTP/1.x message into uninitialized header storage using default strict rules."] #[inline] pub fn parse_with_uninit_headers(&mut self, $nb: &'b [u8], $no: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> {
                     let $ns = self;
-                    if let Some((pos, c)) = $native {
-                        let mut ib = simd::InitBuf::new($no);
-                        ib.set_init(c);
-                        $ns.headers = ib.into_init_mut();
-                        return Ok(Status::Complete(pos));
+                    const $nr: bool = false;
+                    match $native {
+                        Some(Ok((pos, c))) => { let mut ib = simd::InitBuf::new($no); ib.set_init(c); $ns.headers = ib.into_init_mut(); return Ok(Status::Complete(pos)); }
+                        Some(Err(span::Error::Incomplete)) => { $($ns.$f = None;)* return Ok(Status::Partial); }
+                        Some(Err(_)) => return $ns.parse_slow_uninit($nb, $no),
+                        None => {}
                     }
                     $ns.parse_uninit_cfg($nb, &span::SpanConfig::new(), $no)
                 }
@@ -569,7 +586,7 @@ fn dispatch_resp_compat<'b, const RESTORE_ON_ERR: bool>(b: &'b [u8], h: &mut spa
 }
 def_strict_msg!( "Parsed HTTP/1.x request referencing slices of the input buffer.", Request, span::RequestHead, dispatch_req_compat, false,
     ("Parsed HTTP request method (e.g. `\"GET\"`).", method: &'buf str, "Parsed HTTP request target/path.", path: &'buf str, "HTTP/1.x minor version (`0` or `1`).", version: u8),
-    |r, b, o| simd::try_parse_request_compat_native(b, o).map(|(m, p, v, pos, c)| { (r.method, r.path, r.version) = (Some(m), Some(p), Some(v)); (pos, c) }),
+    |r, b, o, R| simd::try_parse_request_compat_native::<R>(b, o).map(|res| res.map(|(m, p, v, pos, c)| { (r.method, r.path, r.version) = (Some(m), Some(p), Some(v)); (pos, c) })),
     |r, _b, _c, h, mp| {
         let (method, path) = mp;
         (r.method, r.path, r.version) = (Some(method), Some(path), Some(h.version)); },
@@ -577,7 +594,7 @@ def_strict_msg!( "Parsed HTTP/1.x request referencing slices of the input buffer
 );
 def_strict_msg!( "Parsed HTTP/1.x response referencing slices of the input buffer.", Response, span::ResponseHead, dispatch_resp_compat, true,
         ("HTTP/1.x minor version (`0` or `1`).", version: u8, "Three-digit HTTP status code (e.g. `200`).", code: u16, "ASCII reason phrase (empty if non-ASCII).", reason: &'buf str),
-        |r, b, o| simd::try_parse_response_compat_native(b, o).map(|(v, code, rs, pos, c)| { (r.version, r.code, r.reason) = (Some(v), Some(code), Some(rs)); (pos, c) }),
+        |r, b, o, R| simd::try_parse_response_compat_native::<R>(b, o).map(|res| res.map(|(v, code, rs, pos, c)| { (r.version, r.code, r.reason) = (Some(v), Some(code), Some(rs)); (pos, c) })),
         |r, _b, c, h, reason_in| { let mut reason = reason_in;
             if c.allow_multiple_spaces_in_response_status_delimiters { while let Some(rest) = reason.strip_prefix(' ') { reason = rest; } }
             (r.version, r.code, r.reason) = (Some(h.version), Some(h.code), Some(reason)); },

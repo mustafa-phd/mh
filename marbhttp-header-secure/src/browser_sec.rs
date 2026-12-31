@@ -394,13 +394,12 @@ fn encode_permissions_policy_dyn(directives: &[(&[u8], PermissionsAllowlist<'_>)
                 Ok((feat, allowlist))
             }),
             PermissionsAllowlist::None,
-            |idx, feat, allowlist, dst| {
-                write_permissions_directive(dst, idx > 0, feat, allowlist).map_err(|e| match e {
+            |idx, feat, allowlist| {
+                write_permissions_directive(s, idx > 0, feat, allowlist).map_err(|e| match e {
                     BrowserSecError::Overflow => sfv::SfvError::Overflow,
                     _ => sfv::SfvError::InvalidValue,
                 })
             },
-            s,
         )
         .map_err(|e| match e {
             sfv::SfvError::Overflow => BrowserSecError::Overflow,
@@ -646,11 +645,7 @@ impl<'a> HardenedResponseHeaders<'a> {
             return Ok(total);
         }
         out.reserve(total);
-        write_atomic(out, |s| {
-            let mut st = crate::http1_encode::H1Stage::new(s);
-            self.visit_headers_with_csd(csd, |name, val| st.push_hdr(name, val, name.len() + val.len() + 4))?;
-            st.flush()
-        })
+        crate::sink::stage_atomic::<512, SinkOverflow>(&mut crate::sink::DynSinkRef(out), 0, |st| self.visit_headers_with_csd(csd, |name, val| st.push_hdr(name, val, name.len() + val.len() + 4)))
     }
     /// Inserts or replaces all configured security headers into `headers` using [`crate::HeaderMap::insert`].
     #[cfg(feature = "alloc")]

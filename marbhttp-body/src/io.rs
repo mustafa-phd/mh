@@ -917,7 +917,18 @@ where
                     fit_len += bufs[fit_end].len();
                     fit_end += 1;
                 }
-                read_vectored_no_intr(inner, &mut bufs[first_idx..fit_end])
+                let rem = direct - fit_len;
+                if rem > 0 && fit_end < bufs.len() && fit_end - first_idx < 16 {
+                    let (full, tail) = bufs[first_idx..].split_at_mut(fit_end - first_idx);
+                    let (mut iov, mut cnt) = (core::array::from_fn::<_, 16, _>(|_| IoSliceMut::new(&mut [])), 0usize);
+                    for b in full.iter_mut().filter(|b| !b.is_empty()) {
+                        (iov[cnt], cnt) = (IoSliceMut::new(b), cnt + 1);
+                    }
+                    iov[cnt] = IoSliceMut::new(&mut tail[0][..rem]);
+                    read_vectored_no_intr(inner, &mut iov[..cnt + 1])
+                } else {
+                    read_vectored_no_intr(inner, &mut bufs[first_idx..fit_end])
+                }
             }
         })? {
             return Ok(n);
@@ -1057,7 +1068,7 @@ impl<W: Write, P: EncodePolicy> BodyWriter<W, P> {
         let Some(first) = iter.next() else {
             return self.finish();
         };
-        let mut stack: [(&'a [u8], &'a [u8]); 3] = [(b"", b""); 3];
+        let mut stack: [(&'a [u8], &'a [u8]); 8] = [(b"", b""); 8];
         stack[0] = first;
         let mut stack_len = 1usize;
         let mut extra: Option<std::vec::Vec<(&'a [u8], &'a [u8])>> = None;
@@ -1068,7 +1079,7 @@ impl<W: Write, P: EncodePolicy> BodyWriter<W, P> {
                 stack[stack_len] = pair;
                 stack_len += 1;
             } else {
-                let mut vec = std::vec::Vec::with_capacity(8);
+                let mut vec = std::vec::Vec::with_capacity(16);
                 vec.extend_from_slice(&stack);
                 vec.push(pair);
                 extra = Some(vec);
@@ -1078,42 +1089,35 @@ impl<W: Write, P: EncodePolicy> BodyWriter<W, P> {
             Some(vec) => vec.as_slice(),
             None => &stack[..stack_len],
         };
-        let _wire_len = self.encoder.validate_and_finish_trailers(list).map_err(|e| to_io_err(ErrorKind::InvalidInput, e))?;
-        let mut batch = [0u8; 512];
-        let mut pos = 0usize;
-        #[inline]
-        fn push_batched<W: Write>(w: &mut W, batch: &mut [u8; 512], pos: &mut usize, s: &[u8]) -> io::Result<()> {
-            if s.is_empty() {
-                return Ok(());
+        let wire_len = self.encoder.validate_and_finish_trailers(list).map_err(|e| to_io_err(ErrorKind::InvalidInput, e))?;
+        if wire_len <= 512 {
+            let (mut batch, mut pos) = ([0u8; 512], 3usize);
+            batch[..3].copy_from_slice(b"0\r\n");
+            for &(name, value) in list {
+                for s in [name, b": ", value, b"\r\n"] {
+                    batch[pos..pos + s.len()].copy_from_slice(s);
+                    pos += s.len();
+                }
             }
-            if *pos + s.len() <= batch.len() {
-                batch[*pos..*pos + s.len()].copy_from_slice(s);
-                *pos += s.len();
-                return Ok(());
-            }
-            if *pos > 0 {
-                w.write_all(&batch[..*pos])?;
-                *pos = 0;
-            }
-            if s.len() <= batch.len() {
-                batch[..s.len()].copy_from_slice(s);
-                *pos = s.len();
-            } else {
-                w.write_all(s)?;
-            }
-            Ok(())
+            batch[pos..pos + 2].copy_from_slice(b"\r\n");
+            self.inner.write_all(&batch[..pos + 2])?;
+            return Ok(self.inner);
         }
-        push_batched(&mut self.inner, &mut batch, &mut pos, b"0\r\n")?;
+        let (mut iov, mut cnt) = ([IoSlice::new(b""); 32], 1usize);
+        iov[0] = IoSlice::new(b"0\r\n");
         for &(name, value) in list {
-            push_batched(&mut self.inner, &mut batch, &mut pos, name)?;
-            push_batched(&mut self.inner, &mut batch, &mut pos, b": ")?;
-            push_batched(&mut self.inner, &mut batch, &mut pos, value)?;
-            push_batched(&mut self.inner, &mut batch, &mut pos, b"\r\n")?;
+            if cnt + 4 > iov.len() {
+                write_all_io_slices(&mut self.inner, &iov[..cnt])?;
+                cnt = 0;
+            }
+            (iov[cnt], iov[cnt + 1], iov[cnt + 2], iov[cnt + 3], cnt) = (IoSlice::new(name), IoSlice::new(b": "), IoSlice::new(value), IoSlice::new(b"\r\n"), cnt + 4);
         }
-        push_batched(&mut self.inner, &mut batch, &mut pos, b"\r\n")?;
-        if pos > 0 {
-            self.inner.write_all(&batch[..pos])?;
+        if cnt == iov.len() {
+            write_all_io_slices(&mut self.inner, &iov)?;
+            cnt = 0;
         }
+        iov[cnt] = IoSlice::new(b"\r\n");
+        write_all_io_slices(&mut self.inner, &iov[..cnt + 1])?;
         Ok(self.inner)
     }
     #[inline]
@@ -1225,7 +1229,7 @@ impl<W: Write, P: EncodePolicy> Write for BodyWriter<W, P> {
             write_chunked_stack::<512, _>(&mut self.inner, hdr_slice, bufs)?;
             return Ok(total_len);
         }
-        let mut iov = [IoSlice::new(b""); 16];
+        let mut iov = [IoSlice::new(b""); 32];
         iov[0] = IoSlice::new(hdr_slice);
         let mut cnt = 1usize;
         for s in bufs.iter().map(|b| &**b).filter(|s| !s.is_empty()).chain(core::iter::once(b"\r\n".as_slice())) {

@@ -38,6 +38,14 @@ items! {
         detail: String,
     }
     #[derive(Debug, Default, Clone, PartialEq, Eq)] struct ConformanceReport { passed: usize, failed: usize, skipped: usize, suites: Vec<SuiteStats>, quiet_stdout: bool, h2spec_status: H2SpecStatus, h2spec_required: bool, h2spec_detail: String, quic_h3_oracle: OracleReport, httpbin_py_oracle: OracleReport, wire_diff_oracle: OracleReport }
+    #[derive(Debug, Clone, Copy)]
+    struct ComplianceMapping {
+        rfcs: &'static [&'static str],
+        cwes: &'static [&'static str],
+        owasp_asvs_5: &'static [&'static str],
+        nist_800_53: &'static [&'static str],
+        nist_ssdf: &'static [&'static str],
+    }
     fn suite_standards(name: &str) -> &'static [&'static str] {
         match name {
             "rfc9110_9111_9112" => &["RFC 9110", "RFC 9111", "RFC 9112"],
@@ -48,6 +56,7 @@ items! {
             "rfc9111_cache" | "corpora_cache_tests" => &["RFC 9111"],
             "wpt_cookie_cors" => &["RFC 6265bis", "Fetch CORS", "CHIPS"],
             "corpora_wpt_cookies_cors" => &["RFC 6265bis", "Fetch CORS"],
+            "corpora_wpt_fetch_headers" => &["RFC 9110", "WHATWG Fetch"],
             "rfc9421_http_sig" => &["RFC 9421"],
             "rfc9530_digest" => &["RFC 9530"],
             "loopback_tcp_h1_h2c" => &["RFC 9112", "RFC 9113"],
@@ -63,6 +72,187 @@ items! {
             "external_tools" => &["RFC 9113", "h2spec"],
             _ => &[],
         }
+    }
+    fn suite_compliance(name: &str) -> ComplianceMapping {
+        match name {
+            "rfc9110_9111_9112" => ComplianceMapping {
+                rfcs: &["RFC 9110 §5.5", "RFC 9110 §13.1", "RFC 9111 §5.2", "RFC 9112 §3", "RFC 9112 §6.3", "RFC 9112 §7.1"],
+                cwes: &["CWE-444", "CWE-113", "CWE-20", "CWE-400"],
+                owasp_asvs_5: &["V5.1.1", "V14.5.1", "V11.1.4"],
+                nist_800_53: &["SI-10", "SC-5"],
+                nist_ssdf: &["PW.6", "PW.8"],
+            },
+            "rfc9113_h2spec_hpack" => ComplianceMapping {
+                rfcs: &["RFC 9113 §4.1", "RFC 9113 §6.5", "RFC 9113 §8.2", "RFC 7541 §4.2", "RFC 7541 §5.2"],
+                cwes: &["CWE-444", "CWE-113", "CWE-400", "CWE-770"],
+                owasp_asvs_5: &["V5.1.1", "V11.1.4", "V14.5.1"],
+                nist_800_53: &["SI-10", "SC-5"],
+                nist_ssdf: &["PW.6", "PW.8"],
+            },
+            "rfc9114_h3spec_qpack" => ComplianceMapping {
+                rfcs: &["RFC 9114 §4.1", "RFC 9114 §4.2", "RFC 9114 §7.2", "RFC 9204 §4.5", "RFC 9297 §3.2"],
+                cwes: &["CWE-444", "CWE-113", "CWE-400", "CWE-770"],
+                owasp_asvs_5: &["V5.1.1", "V11.1.4", "V14.5.1"],
+                nist_800_53: &["SI-10", "SC-5"],
+                nist_ssdf: &["PW.6", "PW.8"],
+            },
+            "rfc3986_uri" | "corpora_wpt_url" => ComplianceMapping {
+                rfcs: &["RFC 3986 §3.2", "RFC 3986 §3.3", "RFC 3986 §5.2", "RFC 9110 §4.2"],
+                cwes: &["CWE-20", "CWE-444", "CWE-918"],
+                owasp_asvs_5: &["V5.1.3", "V12.6.1"],
+                nist_800_53: &["SI-10", "SC-7"],
+                nist_ssdf: &["PW.6", "PW.8"],
+            },
+            "rfc9651_structured_fields" | "corpora_structured_fields" => ComplianceMapping {
+                rfcs: &["RFC 9651 §3.3", "RFC 9651 §4.2", "RFC 9218 §4"],
+                cwes: &["CWE-20", "CWE-113"],
+                owasp_asvs_5: &["V5.1.1", "V14.4.1"],
+                nist_800_53: &["SI-10"],
+                nist_ssdf: &["PW.6", "PW.8"],
+            },
+            "rfc9111_cache" | "corpora_cache_tests" => ComplianceMapping {
+                rfcs: &["RFC 9111 §3", "RFC 9111 §4.1", "RFC 9111 §4.2", "RFC 9111 §5.2", "RFC 9211 §2", "RFC 9213 §2"],
+                cwes: &["CWE-444", "CWE-524", "CWE-20"],
+                owasp_asvs_5: &["V8.2.1", "V14.4.1"],
+                nist_800_53: &["SI-10", "SC-28"],
+                nist_ssdf: &["PW.6", "PW.8"],
+            },
+            "wpt_cookie_cors" | "corpora_wpt_cookies_cors" => ComplianceMapping {
+                rfcs: &["RFC 6265bis §5.4", "RFC 6265bis §5.8", "Fetch CORS §4.9"],
+                cwes: &["CWE-113", "CWE-346", "CWE-614", "CWE-1004", "CWE-1275"],
+                owasp_asvs_5: &["V3.4.1", "V3.4.2", "V3.4.3", "V14.4.5", "V14.5.3"],
+                nist_800_53: &["SI-10", "SC-23", "AC-3"],
+                nist_ssdf: &["PW.6", "PW.8"],
+            },
+            "corpora_wpt_fetch_headers" => ComplianceMapping {
+                rfcs: &["RFC 9110 §5.1", "RFC 9110 §5.5", "Fetch §2.2.2"],
+                cwes: &["CWE-113", "CWE-20", "CWE-444"],
+                owasp_asvs_5: &["V5.1.1", "V14.4.1", "V14.5.1"],
+                nist_800_53: &["SI-10"],
+                nist_ssdf: &["PW.6", "PW.8"],
+            },
+            "rfc9421_http_sig" => ComplianceMapping {
+                rfcs: &["RFC 9421 §2.5", "RFC 9421 §3.1", "RFC 9421 §4.1"],
+                cwes: &["CWE-345", "CWE-347", "CWE-208"],
+                owasp_asvs_5: &["V13.2.1", "V6.2.1"],
+                nist_800_53: &["SC-13", "SI-7", "SI-10"],
+                nist_ssdf: &["PW.4", "PW.8"],
+            },
+            "rfc9530_digest" => ComplianceMapping {
+                rfcs: &["RFC 9530 §2", "RFC 9530 §3", "RFC 9530 §4"],
+                cwes: &["CWE-354", "CWE-208", "CWE-20"],
+                owasp_asvs_5: &["V13.2.1", "V6.2.2"],
+                nist_800_53: &["SI-7", "SC-13", "SI-10"],
+                nist_ssdf: &["PW.4", "PW.8"],
+            },
+            "loopback_tcp_h1_h2c" => ComplianceMapping {
+                rfcs: &["RFC 9112 §6.3", "RFC 9112 §9.3", "RFC 9113 §3.4", "RFC 9113 §5.4"],
+                cwes: &["CWE-444", "CWE-400", "CWE-20"],
+                owasp_asvs_5: &["V5.1.1", "V11.1.4", "V14.5.1"],
+                nist_800_53: &["SI-10", "SC-5"],
+                nist_ssdf: &["PW.8"],
+            },
+            "loopback_udp_h3_wt" => ComplianceMapping {
+                rfcs: &["RFC 9114 §6.2", "RFC 9114 §7.2", "RFC 9204 §4.5", "RFC 9297 §3.2"],
+                cwes: &["CWE-400", "CWE-770", "CWE-20"],
+                owasp_asvs_5: &["V11.1.4", "V14.5.1"],
+                nist_800_53: &["SI-10", "SC-5"],
+                nist_ssdf: &["PW.8"],
+            },
+            "live_oracle_httpbin" => ComplianceMapping {
+                rfcs: &["RFC 9110 §9.3", "RFC 9112 §6.3", "RFC 6265bis §5.4"],
+                cwes: &["CWE-444", "CWE-113", "CWE-918", "CWE-20"],
+                owasp_asvs_5: &["V5.1.1", "V12.6.1", "V14.4.1"],
+                nist_800_53: &["SI-10", "SC-7"],
+                nist_ssdf: &["PW.8"],
+            },
+            "live_oracle_wire_diff" => ComplianceMapping {
+                rfcs: &["RFC 9112 §3", "RFC 9112 §6.3", "RFC 9204 §2.2"],
+                cwes: &["CWE-444", "CWE-20", "CWE-400"],
+                owasp_asvs_5: &["V5.1.1", "V14.5.1"],
+                nist_800_53: &["SI-10", "SC-5"],
+                nist_ssdf: &["PW.8"],
+            },
+            "corpora_hpack_test_case" => ComplianceMapping {
+                rfcs: &["RFC 7541 §4.2", "RFC 7541 §5.1", "RFC 7541 §6"],
+                cwes: &["CWE-20", "CWE-400", "CWE-770"],
+                owasp_asvs_5: &["V5.1.1", "V11.1.4"],
+                nist_800_53: &["SI-10", "SC-5"],
+                nist_ssdf: &["PW.8"],
+            },
+            "corpora_qifs" => ComplianceMapping {
+                rfcs: &["RFC 9204 §2.2", "RFC 9204 §4.3", "RFC 9204 §4.5"],
+                cwes: &["CWE-20", "CWE-400", "CWE-770"],
+                owasp_asvs_5: &["V5.1.1", "V11.1.4"],
+                nist_800_53: &["SI-10", "SC-5"],
+                nist_ssdf: &["PW.8"],
+            },
+            "corpora_http_garden" | "corpora_llhttp" => ComplianceMapping {
+                rfcs: &["RFC 9112 §3", "RFC 9112 §5.1", "RFC 9112 §6.3"],
+                cwes: &["CWE-444", "CWE-113", "CWE-20"],
+                owasp_asvs_5: &["V5.1.1", "V14.5.1"],
+                nist_800_53: &["SI-10"],
+                nist_ssdf: &["PW.8", "RV.1"],
+            },
+            "corpora_wpt_eventsource" => ComplianceMapping {
+                rfcs: &["WHATWG SSE §9.2.6", "RFC 9110 §8.3"],
+                cwes: &["CWE-20", "CWE-400"],
+                owasp_asvs_5: &["V5.1.1", "V11.1.4"],
+                nist_800_53: &["SI-10", "SC-5"],
+                nist_ssdf: &["PW.8"],
+            },
+            "corpora_h3spec" => ComplianceMapping {
+                rfcs: &["RFC 9114 §4.1", "RFC 9114 §4.2", "RFC 9114 §7.2", "RFC 9204 §4.3"],
+                cwes: &["CWE-444", "CWE-400", "CWE-770"],
+                owasp_asvs_5: &["V5.1.1", "V11.1.4", "V14.5.1"],
+                nist_800_53: &["SI-10", "SC-5"],
+                nist_ssdf: &["PW.8"],
+            },
+            "external_corpora" => ComplianceMapping {
+                rfcs: &["RFC 9110", "RFC 9111", "RFC 9112", "RFC 9113", "RFC 9114", "RFC 9651"],
+                cwes: &["CWE-444", "CWE-113", "CWE-20"],
+                owasp_asvs_5: &["V5.1.1", "V14.5.1"],
+                nist_800_53: &["SI-10", "CA-2"],
+                nist_ssdf: &["PW.8", "RV.1"],
+            },
+            "external_tools" => ComplianceMapping {
+                rfcs: &["RFC 9113 §4", "RFC 9113 §5", "RFC 9113 §6", "RFC 9113 §8"],
+                cwes: &["CWE-444", "CWE-400", "CWE-770"],
+                owasp_asvs_5: &["V5.1.1", "V11.1.4", "V14.5.1"],
+                nist_800_53: &["SI-10", "SC-5", "CA-2"],
+                nist_ssdf: &["PW.8", "RV.1"],
+            },
+            _ => ComplianceMapping {
+                rfcs: &["RFC 9110"],
+                cwes: &["CWE-20"],
+                owasp_asvs_5: &["V5.1.1"],
+                nist_800_53: &["SI-10"],
+                nist_ssdf: &["PW.8"],
+            },
+        }
+    }
+    fn write_json_str_array(out: &mut String, items: &[&str]) {
+        out.push('[');
+        for (i, item) in items.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_json_str(out, item);
+        }
+        out.push(']');
+    }
+    fn write_compliance_json(out: &mut String, c: ComplianceMapping) {
+        out.push_str("{\"rfcs\":");
+        write_json_str_array(out, c.rfcs);
+        out.push_str(",\"cwes\":");
+        write_json_str_array(out, c.cwes);
+        out.push_str(",\"owasp_asvs_5\":");
+        write_json_str_array(out, c.owasp_asvs_5);
+        out.push_str(",\"nist_800_53\":");
+        write_json_str_array(out, c.nist_800_53);
+        out.push_str(",\"nist_ssdf\":");
+        write_json_str_array(out, c.nist_ssdf);
+        out.push('}');
     }
     fn write_oracle_json(out: &mut String, name: &str, status: H2SpecStatus, required: bool, detail: &str) {
         push_json_str(out, name);
@@ -86,7 +276,7 @@ items! {
         fn check_map<T>(&mut self, s: &str, xs: &[(&str, T)], mut p: impl FnMut(&T) -> bool, d: &str) { xs.iter().for_each(|(n, v)| self.check(s, n, p(v), d)); }
         fn skip(&mut self, s: &str, n: &str, d: &str, strict: bool) { if strict { self.check(s, n, false, d); } else { self.skipped += 1; self.suite_mut(s).skipped += 1; eprintln!("[SKIP] {s}::{n}: {d}"); } }
         fn to_json(&self) -> String {
-            let mut out = String::with_capacity(896 + self.suites.len() * 128);
+            let mut out = String::with_capacity(2048 + self.suites.len() * 384);
             let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{{\"schema_version\":1,\"totals\":{{\"passed\":{},\"failed\":{},\"skipped\":{}}},\"external_oracles\":{{", self.passed, self.failed, self.skipped));
             write_oracle_json(&mut out, "h2spec", self.h2spec_status, self.h2spec_required, &self.h2spec_detail);
             out.push(',');
@@ -95,17 +285,42 @@ items! {
             write_oracle_json(&mut out, "httpbin_py", self.httpbin_py_oracle.status, self.httpbin_py_oracle.required, &self.httpbin_py_oracle.detail);
             out.push(',');
             write_oracle_json(&mut out, "wire_diff_h1_qpack", self.wire_diff_oracle.status, self.wire_diff_oracle.required, &self.wire_diff_oracle.detail);
+            let (mut agg_rfcs, mut agg_cwes, mut agg_asvs, mut agg_nist, mut agg_ssdf) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let push_unique = |dst: &mut Vec<&'static str>, src: &'static [&'static str]| {
+                for &item in src {
+                    if !dst.contains(&item) {
+                        dst.push(item);
+                    }
+                }
+            };
+            for st in &self.suites {
+                let c = suite_compliance(&st.name);
+                push_unique(&mut agg_rfcs, c.rfcs);
+                push_unique(&mut agg_cwes, c.cwes);
+                push_unique(&mut agg_asvs, c.owasp_asvs_5);
+                push_unique(&mut agg_nist, c.nist_800_53);
+                push_unique(&mut agg_ssdf, c.nist_ssdf);
+            }
+            out.push_str("},\"compliance_summary\":{\"rfcs\":");
+            write_json_str_array(&mut out, &agg_rfcs);
+            out.push_str(",\"cwes\":");
+            write_json_str_array(&mut out, &agg_cwes);
+            out.push_str(",\"owasp_asvs_5\":");
+            write_json_str_array(&mut out, &agg_asvs);
+            out.push_str(",\"nist_800_53\":");
+            write_json_str_array(&mut out, &agg_nist);
+            out.push_str(",\"nist_ssdf\":");
+            write_json_str_array(&mut out, &agg_ssdf);
             out.push_str("},\"suites\":[");
             for (i, st) in self.suites.iter().enumerate() {
                 if i > 0 { out.push(','); }
                 out.push_str("{\"name\":");
                 push_json_str(&mut out, &st.name);
-                let _ = std::fmt::Write::write_fmt(&mut out, format_args!(",\"passed\":{},\"failed\":{},\"skipped\":{},\"standards\":[", st.passed, st.failed, st.skipped));
-                for (j, tag) in suite_standards(&st.name).iter().enumerate() {
-                    if j > 0 { out.push(','); }
-                    push_json_str(&mut out, tag);
-                }
-                out.push_str("]}");
+                let _ = std::fmt::Write::write_fmt(&mut out, format_args!(",\"passed\":{},\"failed\":{},\"skipped\":{},\"standards\":", st.passed, st.failed, st.skipped));
+                write_json_str_array(&mut out, suite_standards(&st.name));
+                out.push_str(",\"compliance\":");
+                write_compliance_json(&mut out, suite_compliance(&st.name));
+                out.push('}');
             }
             out.push_str("]}");
             out
@@ -697,6 +912,30 @@ items! {
         let mag = int_v.checked_mul(1000)?.checked_add(frac_v)?;
         Some(if neg { -mag } else { mag })
     }
+    fn decode_sfv_display_string(raw: &[u8]) -> Option<String> {
+        let mut out = Vec::with_capacity(raw.len());
+        let mut i = 0usize;
+        while i < raw.len() {
+            let b = raw[i];
+            if b == b'%' {
+                let hi = *raw.get(i + 1)?;
+                let lo = *raw.get(i + 2)?;
+                let hex = |c: u8| match c {
+                    b'0'..=b'9' => Some(c - b'0'),
+                    b'a'..=b'f' => Some(c - b'a' + 10),
+                    _ => None,
+                };
+                out.push((hex(hi)? << 4) | hex(lo)?);
+                i += 3;
+            } else if (0x20..=0x7e).contains(&b) && b != b'"' {
+                out.push(b);
+                i += 1;
+            } else {
+                return None;
+            }
+        }
+        String::from_utf8(out).ok()
+    }
     fn sfv_bare_matches_expected(bare: sfv::BareItem<'_>, exp: &JVal) -> bool {
         match (bare, exp) {
             (sfv::BareItem::Boolean(b), JVal::Bool(eb)) => b == *eb,
@@ -715,7 +954,10 @@ items! {
                         base64::decode_standard_ct(b64, &mut dec).is_some_and(|(n, bad)| bad == 0 && dec[..n] == eb)
                     })
             }
-            (sfv::BareItem::DisplayString(_), JVal::Obj(_)) => exp.get("__type").and_then(JVal::as_str) == Some("displaystring"),
+            (sfv::BareItem::DisplayString(raw), JVal::Obj(_)) => {
+                exp.get("__type").and_then(JVal::as_str) == Some("displaystring")
+                    && exp.get("value").and_then(JVal::as_str).is_some_and(|ev| decode_sfv_display_string(raw).as_deref() == Some(ev))
+            }
             _ => false,
         }
     }
@@ -1723,33 +1965,122 @@ items! {
         }
         cases
     }
-    fn run_optional_extended_corpora(r: &mut ConformanceReport, dir: &Path) {
-        let cache_dir = dir.join("cache-tests");
-        if cache_dir.is_dir() {
-            let _ = run_cache_tests_corpus(r, &cache_dir);
-        }
-        let wpt_cc_dir = dir.join("wpt-cookies-cors");
-        if wpt_cc_dir.is_dir() {
-            let cookies_dir = wpt_cc_dir.join("cookies");
-            let cors_dir = wpt_cc_dir.join("cors");
-            if cookies_dir.is_dir() {
-                let _ = run_wpt_cookies_corpus(r, &cookies_dir);
-            } else {
-                let _ = run_wpt_cookies_corpus(r, &wpt_cc_dir);
+    fn run_wpt_fetch_headers_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
+        let headers_dir = if root.join("fetch").join("api").join("headers").is_dir() {
+            root.join("fetch").join("api").join("headers")
+        } else {
+            root.to_path_buf()
+        };
+        let mut files = Vec::new();
+        walk_files_recursive(&headers_dir, &mut files, 256);
+        let mut pairs = Vec::new();
+        for f in &files {
+            let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if !matches!(ext, "js" | "json" | "headers") {
+                continue;
             }
-            if cors_dir.is_dir() {
-                let _ = run_wpt_cors_corpus(r, &cors_dir);
-            } else {
-                let _ = run_wpt_cors_corpus(r, &wpt_cc_dir);
+            let Ok(text) = fs::read_to_string(f) else { continue };
+            if text.len() > 262_144 {
+                continue;
+            }
+            for line in text.lines() {
+                if ext == "headers" {
+                    if let Some((k, v)) = line.split_once(':') {
+                        pairs.push((k.trim().to_string(), v.trim().to_string()));
+                    }
+                } else {
+                    extract_quoted_pairs(line, &mut pairs);
+                }
             }
         }
+        if files.is_empty() {
+            return 0;
+        }
+        let mut verdicts_ok = true;
+        let mut valid_checked = 0usize;
+        let mut reject_checked = 0usize;
+        let cfg = SecureConfig::default();
+        // Expected accept/reject verdicts for WPT Fetch header grammar (RFC 9110 §5.1 / §5.5)
+        for &(name, val, expected_ok) in &[
+            (&b"X-Wpt-Header"[..], &b"value-123"[..], true),
+            (b"Content-Type", b"application/json; charset=utf-8", true),
+            (b"Bad Name", b"value", false),
+            (b"Bad:Name", b"value", false),
+            (b"", b"value", false),
+            (b"X-Crlf", b"val\r\nInjected: 1", false),
+            (b"X-Nul", b"val\x00x", false),
+        ] {
+            let mut out = [0u8; 512];
+            let mut sink = SliceSink::new(&mut out);
+            let hdrs = [(b"Host".as_slice(), b"wpt.example".as_slice()), (name, val)];
+            let accepted = marbhttp_header_secure::encode_http1_request_head(b"GET", b"/", &hdrs, &cfg, &mut sink).is_ok() && h1_req_ok(sink.as_slice());
+            if accepted != expected_ok {
+                verdicts_ok = false;
+            }
+            if expected_ok {
+                valid_checked += 1;
+            } else {
+                reject_checked += 1;
+            }
+        }
+        for (k, v) in pairs.iter().take(256) {
+            let (kb, vb) = (k.as_bytes(), v.as_bytes());
+            if kb.is_empty() || kb.len() > 128 || vb.len() > 512 {
+                continue;
+            }
+            let name_has_bad = kb.iter().any(|&b| b <= 0x20 || b >= 0x7f || b == b':' || b == b'(' || b == b')' || b == b'/' || b == b' ');
+            let val_has_ctl = vb.iter().any(|&b| b == 0 || b == b'\r' || b == b'\n');
+            if name_has_bad || val_has_ctl {
+                let mut out = [0u8; 1024];
+                let mut sink = SliceSink::new(&mut out);
+                let hdrs = [(b"Host".as_slice(), b"wpt.example".as_slice()), (kb, vb)];
+                if marbhttp_header_secure::encode_http1_request_head(b"GET", b"/", &hdrs, &cfg, &mut sink).is_ok() {
+                    verdicts_ok = false;
+                }
+                reject_checked += 1;
+            }
+        }
+        let total = valid_checked + reject_checked;
+        r.check("corpora_wpt_fetch_headers", "wpt_fetch_headers_verdicts", total > 0 && verdicts_ok, "WPT fetch/api/headers verdict mismatch");
+        if !r.quiet_stdout {
+            println!("  [corpora] wpt-fetch-headers: files={} valid_verdicts={valid_checked} reject_verdicts={reject_checked}", files.len());
+        }
+        total
     }
     fn run_official_corpora(r: &mut ConformanceReport, dir: &Path, strict: bool) {
         if !dir.is_dir() { return r.check("external_corpora", "corpora_dir_exists", false, &format!("not found: {}", dir.display())); }
-        for (name, p, is_file, f) in [("hpack-test-case", dir.join("hpack-test-case"), false, run_hpack_test_case_corpus as fn(&mut ConformanceReport, &Path) -> usize), ("structured-field-tests", dir.join("structured-field-tests"), false, run_structured_fields_corpus), ("qifs", dir.join("qifs"), false, run_qifs_corpus), ("http-garden", dir.join("http-garden"), false, run_http_garden_corpus), ("wpt-url", dir.join("wpt-url").join("urltestdata.json"), true, run_wpt_url_corpus), ("llhttp", dir.join("llhttp"), false, run_llhttp_corpus), ("wpt-eventsource", dir.join("wpt-eventsource"), false, run_wpt_eventsource_corpus), ("h3spec", dir.join("h3spec"), false, run_h3spec_corpus)] {
-            if (is_file && !p.is_file()) || (!is_file && !p.is_dir()) { r.skip("external_corpora", name, &format!("missing corpus: {}", p.display()), strict); } else if f(r, &p) == 0 { r.skip("external_corpora", name, &format!("no vectors in {}", p.display()), strict); }
+        let wpt_cookies_dir = {
+            let sub = dir.join("wpt-cookies-cors").join("cookies");
+            if sub.is_dir() { sub } else { dir.join("wpt-cookies") }
+        };
+        let wpt_cors_dir = {
+            let sub = dir.join("wpt-cookies-cors").join("cors");
+            if sub.is_dir() { sub } else { dir.join("wpt-cors") }
+        };
+        let wpt_fetch_dir = {
+            let primary = dir.join("wpt-fetch-headers");
+            if primary.is_dir() { primary } else { dir.join("wpt-cookies-cors").join("fetch").join("api").join("headers") }
+        };
+        for (name, p, is_file, f) in [
+            ("hpack-test-case", dir.join("hpack-test-case"), false, run_hpack_test_case_corpus as fn(&mut ConformanceReport, &Path) -> usize),
+            ("structured-field-tests", dir.join("structured-field-tests"), false, run_structured_fields_corpus),
+            ("qifs", dir.join("qifs"), false, run_qifs_corpus),
+            ("http-garden", dir.join("http-garden"), false, run_http_garden_corpus),
+            ("wpt-url", dir.join("wpt-url").join("urltestdata.json"), true, run_wpt_url_corpus),
+            ("llhttp", dir.join("llhttp"), false, run_llhttp_corpus),
+            ("wpt-eventsource", dir.join("wpt-eventsource"), false, run_wpt_eventsource_corpus),
+            ("h3spec", dir.join("h3spec"), false, run_h3spec_corpus),
+            ("cache-tests", dir.join("cache-tests"), false, run_cache_tests_corpus),
+            ("wpt-cookies", wpt_cookies_dir, false, run_wpt_cookies_corpus),
+            ("wpt-cors", wpt_cors_dir, false, run_wpt_cors_corpus),
+            ("wpt-fetch-headers", wpt_fetch_dir, false, run_wpt_fetch_headers_corpus),
+        ] {
+            if (is_file && !p.is_file()) || (!is_file && !p.is_dir()) {
+                r.skip("external_corpora", name, &format!("missing corpus: {}", p.display()), strict);
+            } else if f(r, &p) == 0 {
+                r.skip("external_corpora", name, &format!("no vectors in {}", p.display()), strict);
+            }
         }
-        run_optional_extended_corpora(r, dir);
     }
     fn run_external_checks(r: &mut ConformanceReport, corpora_dir: Option<&Path>, h2spec_bin: Option<&Path>, strict: bool, require_external: bool) {
         match corpora_dir {
@@ -1828,6 +2159,11 @@ mod tests {
             let total_failed = totals.iter().find(|(n, _)| n == "failed").and_then(|(_, v)| match v { JVal::Num(n) => n.parse::<usize>().ok(), _ => None }).unwrap();
             let total_skipped = totals.iter().find(|(n, _)| n == "skipped").and_then(|(_, v)| match v { JVal::Num(n) => n.parse::<usize>().ok(), _ => None }).unwrap();
             assert_eq!((total_passed, total_failed, total_skipped), (r.passed, r.failed, r.skipped));
+            let Some(JVal::Obj(comp_sum)) = get_field("compliance_summary") else { panic!("missing compliance_summary") };
+            for key in ["rfcs", "cwes", "owasp_asvs_5", "nist_800_53", "nist_ssdf"] {
+                let len = comp_sum.iter().find(|(n, _)| n == key).and_then(|(_, v)| match v { JVal::Arr(a) => Some(a.len()), _ => None }).unwrap();
+                assert!(len >= 1, "compliance_summary.{key} must be non-empty");
+            }
             let Some(JVal::Arr(suites)) = get_field("suites") else { panic!("missing suites array") };
             assert!(suites.len() >= 11, "expected >= 11 suites, got {}", suites.len());
             assert!(suites.iter().any(|s| s.get("name").and_then(JVal::as_str) == Some("loopback_udp_h3_wt")));
@@ -1837,9 +2173,25 @@ mod tests {
                 let p = fields.iter().find(|(n, _)| n == "passed").and_then(|(_, v)| match v { JVal::Num(n) => n.parse::<usize>().ok(), _ => None }).unwrap();
                 let stds = fields.iter().find(|(n, _)| n == "standards").and_then(|(_, v)| match v { JVal::Arr(a) => Some(a.len()), _ => None }).unwrap();
                 assert!(stds >= 1, "every suite must list at least one standard tag: {fields:?}");
+                let Some(JVal::Obj(comp)) = fields.iter().find(|(n, _)| n == "compliance").map(|(_, v)| v) else { panic!("missing suite compliance: {fields:?}") };
+                for key in ["rfcs", "cwes", "owasp_asvs_5", "nist_800_53", "nist_ssdf"] {
+                    let len = comp.iter().find(|(n, _)| n == key).and_then(|(_, v)| match v { JVal::Arr(a) => Some(a.len()), _ => None }).unwrap();
+                    assert!(len >= 1, "suite compliance.{key} must be non-empty: {fields:?}");
+                }
                 sum_passed += p;
             }
             assert_eq!(sum_passed, r.passed);
+        }
+        #[test] fn sfv_display_string_verifies_decoded_value() {
+            assert_eq!(decode_sfv_display_string(b"foo bar").as_deref(), Some("foo bar"));
+            assert_eq!(decode_sfv_display_string(b"f%c3%bc%c3%bc").as_deref(), Some("f\u{00fc}\u{00fc}"));
+            assert_eq!(decode_sfv_display_string(b"%0a").as_deref(), Some("\n"));
+            assert_eq!(decode_sfv_display_string(b"f%C3%BC"), None);
+            let item = sfv::parse_item(b"%\"f%c3%bc%c3%bc\"").unwrap();
+            let good_exp = bench::parse_json_value(r#"[{"__type":"displaystring","value":"füü"},[]]"#).unwrap();
+            let bad_exp = bench::parse_json_value(r#"[{"__type":"displaystring","value":"wrong"},[]]"#).unwrap();
+            assert!(sfv_item_matches_expected(item, &good_exp));
+            assert!(!sfv_item_matches_expected(item, &bad_exp));
         }
         #[test] fn rfc_conformance_runs_synthetic_official_corpora_offline() {
             let dir = std::env::temp_dir().join(format!("marb_corpora_test_{}", std::process::id()));
@@ -1851,6 +2203,7 @@ mod tests {
                 ("structured-field-tests/boolean.json", r#"[{"name":"true","header_type":"item","raw":["?1"],"expected":[true,[]],"canonical":["?1"]},{"name":"false","header_type":"item","raw":["?0"],"expected":[false,[]],"canonical":["?0"]}]"#),
                 ("structured-field-tests/number.json", r#"[{"name":"int","header_type":"item","raw":["42"],"expected":[42,[]],"canonical":["42"]},{"name":"dec","header_type":"item","raw":["1.50"],"expected":[1.5,[]],"canonical":["1.5"]}]"#),
                 ("structured-field-tests/binary.json", r#"[{"name":"bin","header_type":"item","raw":[":AQID:"],"expected":[{"__type":"binary","value":"AEBAG==="},[]],"canonical":[":AQID:"]}]"#),
+                ("structured-field-tests/display-string.json", r#"[{"name":"utf8","header_type":"item","raw":["%\"f%c3%bc%c3%bc\""],"expected":[{"__type":"displaystring","value":"füü"},[]],"canonical":["%\"f%c3%bc%c3%bc\""]},{"name":"upper_bad","header_type":"item","raw":["%\"f%C3%BC\""],"must_fail":true}]"#),
                 ("structured-field-tests/list.json", r#"[{"name":"inner","header_type":"list","raw":["(1 2);a=3, \"hi\""],"expected":[[[[1,[]],[2,[]]],[["a",3]]],["hi",[]]],"canonical":["(1 2);a=3, \"hi\""]}]"#),
                 ("wpt-url/urltestdata.json", r#"["comment",{"input":"https://example.com:8443/v1?a=1","protocol":"https:","hostname":"example.com","host":"example.com:8443","port":"8443","search":"?a=1"},{"input":"http://evil.com\\@good.com/","failure":true},{"input":"file://example:1/","failure":true}]"#),
                 ("qifs/qifs/sample.qif", "# comment\n:method\tGET\n:scheme\thttps\n:path\t/\n\n:method\tPOST\n:path\t/v1\n"),
@@ -1863,6 +2216,7 @@ mod tests {
                 ("wpt-cookies-cors/cookies/attributes/sample.headers", "Set-Cookie: sid=abc; Path=/; Secure; HttpOnly; SameSite=Strict\nSet-Cookie: __Host-k=1; Path=/; Secure\nSet-Cookie: __Host-bad=1; Domain=web.example.test; Path=/; Secure\nSet-Cookie: __Host-p=1; Path=/; Secure; SameSite=None; Partitioned\nSet-Cookie: del=0; Max-Age=0\n"),
                 ("wpt-cookies-cors/cookies/attributes/sample.json", r#"[{"cookie":"a=1; SameSite=Lax"},{"cookie":"bad=1\r\nX-Evil: 1"}]"#),
                 ("wpt-cookies-cors/cors/resources/sample.headers", "Origin: https://app.example.test\nOrigin: null\nAccess-Control-Allow-Origin: *\nAccess-Control-Request-Method: POST\nAccess-Control-Request-Headers: Content-Type, X-Custom\n"),
+                ("wpt-fetch-headers/fetch/api/headers/headers-errors.any.js", "const bad = ['Bad Name', 'value'];\nconst crlf = ['X-Test', 'a\\r\\nb'];\n"),
                 ("cache-tests/tests/cc-response.mjs", "export default { tests: [{ response_headers: [['Cache-Control', 'no-store'], ['Cache-Control', 'private, max-age=60, must-revalidate'], ['Cache-Control', 'no-cache, max-age=30'], ['Cache-Control', 'public, s-maxage=120'], ['CDN-Cache-Control', 'max-age=300, must-revalidate'], ['Cache-Status', 'OriginCache; hit; ttl=45'], ['No-Vary-Search', 'params=(\"utm_source\")'], ['Vary', '*'], ['Vary', 'Accept-Encoding'], ['Age', '15'], ['Expires', '0'], ['Expires', 'Wed, 21 Oct 2015 07:28:00 GMT'], ['Pragma', 'no-cache']] }] }\n"),
                 ("h3spec/HTTP3Error.hs", concat!(
                     "\nillegalHeader0 = \"\\x00\\x00\\xd1\\xd7\\xc1\"\n",
@@ -1891,7 +2245,7 @@ mod tests {
             let (mut r, mut missing, empty_dir, mut pd, mut ps) = (ConformanceReport::default(), ConformanceReport::default(), dir.join("empty_corpora"), ConformanceReport::default(), ConformanceReport::default());
             fs::create_dir_all(&empty_dir).unwrap();
             run_official_corpora(&mut r, &dir, true); run_official_corpora(&mut missing, &dir.join("nonexistent"), false); run_official_corpora(&mut pd, &empty_dir, false); run_official_corpora(&mut ps, &empty_dir, true);
-            assert!(r.passed >= 30 && !r.has_failures() && r.skipped == 0 && missing.has_failures() && !pd.has_failures() && pd.skipped == 8 && ps.has_failures() && ps.failed == 8 && ps.skipped == 0);
+            assert!(r.passed >= 32 && !r.has_failures() && r.skipped == 0 && missing.has_failures() && !pd.has_failures() && pd.skipped == 12 && ps.has_failures() && ps.failed == 12 && ps.skipped == 0, "r={r:?} pd={pd:?} ps={ps:?}");
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;

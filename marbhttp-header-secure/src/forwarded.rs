@@ -9,9 +9,8 @@
 //! ```
 
 use crate::{
-    _swar, bail_if, doc_enum, ensure, eq_ascii_4, impl_error_display, is_all_vchar_sp, is_ctl_byte, is_tchar, is_tchar_byte, read_le_u64, scan_quoted_checked, scan_tchar_end,
-    sink::write_atomic,
-    skip_ows, split_byte_swar, trim_ows, unescape_quoted_to_sink,
+    _swar, bail_if, doc_enum, ensure, eq_ascii_4, impl_error_display, is_all_vchar_sp, is_ctl_byte, is_tchar, is_tchar_byte, read_le_u64, scan_quoted_checked, scan_tchar_end, skip_ows, split_byte_swar, trim_ows,
+    unescape_quoted_to_sink,
     uri::{self, Authority},
     write_quoted_escaped, write_raw_quoted, write_u64_sink, ByteSink, Span, StreamCursor,
 };
@@ -247,10 +246,98 @@ pub fn parse_ipv4_addr(s: &[u8]) -> Option<core::net::Ipv4Addr> {
 /// Parses a bare (unbracketed) RFC 3986 / RFC 5952 IPv6 byte slice (including embedded IPv4 tails) into a [`core::net::Ipv6Addr`].
 #[inline]
 pub fn parse_ipv6_addr(s: &[u8]) -> Option<core::net::Ipv6Addr> {
-    if !(2..=45).contains(&s.len()) {
+    let len = s.len();
+    if !(2..=45).contains(&len) {
         return None;
     }
-    core::str::from_utf8(s).ok()?.parse::<core::net::Ipv6Addr>().ok()
+    let mut groups = [0u16; 8];
+    let (mut head_len, mut tail_start, mut i) = (0usize, None::<usize>, 0usize);
+    if s[0] == b':' {
+        if s[1] != b':' {
+            return None;
+        }
+        tail_start = Some(0);
+        i = 2;
+        if i == len {
+            return Some(core::net::Ipv6Addr::from(groups));
+        }
+    }
+    while i < len {
+        if head_len == 8 {
+            return None;
+        }
+        let seg_start = i;
+        let (mut val, mut digits) = (0u16, 0usize);
+        while i < len {
+            let b = s[i];
+            let d = match b {
+                b'0'..=b'9' => b - b'0',
+                b'a'..=b'f' => b - b'a' + 10,
+                b'A'..=b'F' => b - b'A' + 10,
+                _ => break,
+            };
+            digits += 1;
+            if digits > 4 {
+                return None;
+            }
+            val = (val << 4) | u16::from(d);
+            i += 1;
+        }
+        if i < len && s[i] == b'.' {
+            if digits == 0 || head_len > 6 {
+                return None;
+            }
+            let (oct, end) = crate::uri::parse_ipv4_prefix(s, seg_start)?;
+            if end != len {
+                return None;
+            }
+            groups[head_len] = u16::from_be_bytes([oct[0], oct[1]]);
+            groups[head_len + 1] = u16::from_be_bytes([oct[2], oct[3]]);
+            head_len += 2;
+            break;
+        }
+        if digits == 0 {
+            return None;
+        }
+        groups[head_len] = val;
+        head_len += 1;
+        if i == len {
+            break;
+        }
+        if s[i] != b':' {
+            return None;
+        }
+        i += 1;
+        if i == len {
+            return None;
+        }
+        if s[i] == b':' {
+            if tail_start.is_some() {
+                return None;
+            }
+            tail_start = Some(head_len);
+            i += 1;
+            if i == len {
+                break;
+            }
+            if s[i] == b':' {
+                return None;
+            }
+        }
+    }
+    match tail_start {
+        None => (head_len == 8).then(|| core::net::Ipv6Addr::from(groups)),
+        Some(ts) => {
+            if head_len >= 8 {
+                return None;
+            }
+            let tail_len = head_len - ts;
+            let dst = 8 - tail_len;
+            groups.copy_within(ts..head_len, dst);
+            groups[ts..dst].fill(0);
+            Some(core::net::Ipv6Addr::from(groups))
+        }
+    }
 }
 
 /// Parses a validated IPv4 or IPv6 byte slice (accepting optional `[...]` brackets for IPv6) into a [`core::net::IpAddr`].
@@ -437,10 +524,10 @@ impl<'a> ForwardedElement<'a> {
     pub fn parse(raw: &'a [u8]) -> Result<Self, ForwardedError> {
         parse_forwarded_step(raw, false).map(|(el, _)| el)
     }
-    #[inline(never)]
-    fn encode_into(&self, s: &mut dyn ByteSink) -> Result<(), ForwardedError> {
+    #[inline]
+    fn encode_into<S: ByteSink + ?Sized>(&self, s: &mut S) -> Result<(), ForwardedError> {
         let mut wrote = false;
-        let mut sep = |s: &mut dyn ByteSink| -> Result<(), ForwardedError> {
+        let mut sep = |s: &mut S| -> Result<(), ForwardedError> {
             if wrote {
                 s.try_push(b';')?;
             }
@@ -492,14 +579,12 @@ impl<'a> ForwardedElement<'a> {
     #[doc = "Transactionally formats this [`ForwardedElement`] into `out`, automatically quoting IPv6/port/host values without double-escaping parsed extensions."]
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, ForwardedError> {
-        if out.is_unbounded() {
-            out.reserve(32 + self.host.map_or(0, <[u8]>::len) + self.proto.map_or(0, <[u8]>::len) + self.extension_count as usize * 16);
-        }
-        write_atomic(&mut crate::sink::DynSinkRef(out), |s| self.encode_into(s))
+        let est = 32 + self.host.map_or(0, <[u8]>::len) + self.proto.map_or(0, <[u8]>::len) + self.extension_count as usize * 16;
+        crate::sink::stage_atomic::<128, _>(&mut crate::sink::DynSinkRef(out), est, |s| self.encode_into(s))
     }
 }
 #[inline]
-fn encode_raw_quoted(val: &[u8], out: &mut dyn ByteSink) -> Result<(), ForwardedError> {
+fn encode_raw_quoted<S: ByteSink + ?Sized>(val: &[u8], out: &mut S) -> Result<(), ForwardedError> {
     write_raw_quoted(val, is_bad_ascii_qbyte, ForwardedError::InvalidSyntax, ForwardedError::InvalidSyntax, out)
 }
 #[doc = "Unescapes a parsed RFC 7239 quoted-string extension value (`quoted-pair`) into `out` without heap allocation."]
@@ -508,7 +593,7 @@ pub fn unescape_quoted<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S) -> Result<
     unescape_quoted_to_sink(raw, is_bad_ascii_qbyte, ForwardedError::InvalidSyntax, ForwardedError::InvalidSyntax, out)
 }
 #[inline]
-fn encode_param_val(val: &[u8], out: &mut dyn ByteSink) -> Result<(), ForwardedError> {
+fn encode_param_val<S: ByteSink + ?Sized>(val: &[u8], out: &mut S) -> Result<(), ForwardedError> {
     if is_tchar(val) {
         Ok(out.try_extend_from_slice(val)?)
     } else {
@@ -516,7 +601,7 @@ fn encode_param_val(val: &[u8], out: &mut dyn ByteSink) -> Result<(), ForwardedE
     }
 }
 #[inline]
-fn encode_node(node: Node<'_>, out: &mut dyn ByteSink) -> Result<(), ForwardedError> {
+fn encode_node<S: ByteSink + ?Sized>(node: Node<'_>, out: &mut S) -> Result<(), ForwardedError> {
     let needs_quote = matches!(node.id, NodeId::Ipv6(_)) || node.port.is_some();
     if needs_quote {
         out.try_push(b'"')?;
@@ -566,10 +651,7 @@ fn append_with_existing<'a>(
     } else {
         None
     };
-    if out.is_unbounded() {
-        out.reserve(valid_existing.map_or(0, |e| e.len() + 2) + 32);
-    }
-    write_atomic(out, |s| {
+    crate::sink::stage_atomic::<128, _>(out, valid_existing.map_or(0, |e| e.len() + 2) + 32, |s| {
         if let Some(trimmed) = valid_existing {
             s.try_extend_from_slice(trimmed)?;
             s.try_extend_from_slice(b", ")?;
@@ -997,8 +1079,8 @@ impl<'a> ViaHop<'a> {
     pub fn parse(raw: &'a [u8]) -> Result<Self, ForwardedError> {
         parse_via_step(raw, false).map(|(hop, _)| hop)
     }
-    #[inline(never)]
-    fn encode_into(&self, s: &mut dyn ByteSink) -> Result<(), ForwardedError> {
+    #[inline]
+    fn encode_into<S: ByteSink + ?Sized>(&self, s: &mut S) -> Result<(), ForwardedError> {
         if let Some(pn) = self.protocol_name {
             ensure!(is_tchar(pn), ForwardedError::InvalidVia);
             s.try_extend_from_slice(pn)?;
@@ -1019,10 +1101,8 @@ impl<'a> ViaHop<'a> {
     #[doc = "Transactionally encodes this [`ViaHop`] into `out`."]
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, ForwardedError> {
-        if out.is_unbounded() {
-            out.reserve(self.protocol_name.map_or(0, |p| p.len() + 1) + self.protocol_version.len() + 1 + self.received_by.len() + self.comment.map_or(0, |c| c.len() + 1));
-        }
-        write_atomic(&mut crate::sink::DynSinkRef(out), |s| self.encode_into(s))
+        let est = self.protocol_name.map_or(0, |p| p.len() + 1) + self.protocol_version.len() + 1 + self.received_by.len() + self.comment.map_or(0, |c| c.len() + 1);
+        crate::sink::stage_atomic::<128, _>(&mut crate::sink::DynSinkRef(out), est, |s| self.encode_into(s))
     }
 }
 impl<'a> Iterator for ViaIter<'a> {
