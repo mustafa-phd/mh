@@ -227,6 +227,69 @@ fn body_timeout_guard_and_timeout_body_no_std_and_clock_reads() {
     assert_eq!((ig.record_progress(600, Duration::from_secs(0)), ig.record_progress(600, Duration::new(5, 1))), (Ok(()), Err(BodyTimeoutError::IdleTimeout)));
 }
 
+#[test]
+fn body_timeout_guard_throughput_u64_fast_path_boundaries_and_overflow() {
+    let cfg = timeout_cfg(None, None, 100).with_throughput_grace(Duration::from_secs(2));
+
+    // elapsed_ns == 0: exact whole-second threshold passes via fast path; 1 byte short fails via fallback.
+    let mut exact_ok = BodyTimeoutGuard::new(cfg);
+    assert_eq!(exact_ok.record_progress(300, Duration::ZERO), Ok(()));
+    assert_eq!(exact_ok.check(Duration::new(3, 0)), Ok(()));
+    let mut exact_fail = BodyTimeoutGuard::new(cfg);
+    assert_eq!(exact_fail.record_progress(299, Duration::ZERO), Ok(()));
+    assert_eq!(exact_fail.check(Duration::new(3, 0)), Err(BodyTimeoutError::ThroughputTooLow));
+
+    // 1ns over exact threshold: 300 bytes at 3s+1ns falls back to u128 and rejects.
+    assert_eq!(exact_ok.check(Duration::new(3, 1)), Err(BodyTimeoutError::ThroughputTooLow));
+
+    // 1ns over grace period: exact grace (2s+0ns) is exempt; 2s+1ns requires >200 bytes.
+    let mut grace_fail = BodyTimeoutGuard::new(cfg);
+    assert_eq!(grace_fail.record_progress(200, Duration::ZERO), Ok(()));
+    assert_eq!(grace_fail.check(Duration::new(2, 0)), Ok(()));
+    assert_eq!(grace_fail.check(Duration::new(2, 1)), Err(BodyTimeoutError::ThroughputTooLow));
+    let mut grace_borderline_ok = BodyTimeoutGuard::new(cfg);
+    assert_eq!(grace_borderline_ok.record_progress(201, Duration::ZERO), Ok(()));
+    assert_eq!(grace_borderline_ok.check(Duration::new(2, 1)), Ok(()));
+
+    // Half-second borderline pass/fail at 2.5s (required = 250 B, ceil_s * min_bps = 300 B).
+    let mut half_ok = BodyTimeoutGuard::new(cfg);
+    assert_eq!(half_ok.record_progress(250, Duration::ZERO), Ok(()));
+    assert_eq!(half_ok.check(Duration::new(2, 500_000_000)), Ok(()));
+    let mut half_fail = BodyTimeoutGuard::new(cfg);
+    assert_eq!(half_fail.record_progress(249, Duration::ZERO), Ok(()));
+    assert_eq!(half_fail.check(Duration::new(2, 500_000_000)), Err(BodyTimeoutError::ThroughputTooLow));
+
+    // Fast-path pass on fractional and multi-step healthy stream (bytes_received >= ceil_s * min_bps).
+    let mut fast = BodyTimeoutGuard::new(cfg);
+    assert_eq!(fast.record_progress(300, Duration::ZERO), Ok(()));
+    assert_eq!(fast.check(Duration::new(2, 500_000_000)), Ok(()));
+    assert_eq!(fast.record_progress(100, Duration::new(3, 999_999_999)), Ok(()));
+    assert_eq!(fast.record_progress(200, Duration::new(5, 250_000_000)), Ok(()));
+
+    // u64 overflow fallback: ceil_s * min_bytes_per_sec overflows u64, falling back to exact u128.
+    let ovf_mul_cfg = timeout_cfg(None, None, 1u64 << 63).with_throughput_grace(Duration::ZERO);
+    let mut ovf_mul_fail = BodyTimeoutGuard::new(ovf_mul_cfg);
+    assert_eq!(ovf_mul_fail.record_progress(1024, Duration::ZERO), Ok(()));
+    assert_eq!(ovf_mul_fail.check(Duration::new(2, 0)), Err(BodyTimeoutError::ThroughputTooLow));
+    // At 1.5s, ceil_s = 2 overflows 2 * (1 << 63), while exact requirement 1.5 * (1 << 63) fits in u64.
+    let exact_1_5s = (1u64 << 63) + (1u64 << 62);
+    if let Ok(pass_bytes) = usize::try_from(exact_1_5s) {
+        let mut ovf_pass = BodyTimeoutGuard::new(ovf_mul_cfg);
+        assert_eq!(ovf_pass.record_progress(pass_bytes, Duration::ZERO), Ok(()));
+        assert_eq!(ovf_pass.check(Duration::new(1, 500_000_000)), Ok(()));
+
+        let mut ovf_short = BodyTimeoutGuard::new(ovf_mul_cfg);
+        assert_eq!(ovf_short.record_progress(pass_bytes - 1, Duration::ZERO), Ok(()));
+        assert_eq!(ovf_short.check(Duration::new(1, 500_000_000)), Err(BodyTimeoutError::ThroughputTooLow));
+    }
+
+    // u64 overflow fallback: ceil_s = u64::MAX.checked_add(1) overflows u64, falling back to exact u128.
+    let ovf_ceil_cfg = timeout_cfg(None, None, 1).with_throughput_grace(Duration::ZERO);
+    let mut ovf_ceil = BodyTimeoutGuard::new(ovf_ceil_cfg);
+    assert_eq!(ovf_ceil.record_progress(1024, Duration::ZERO), Ok(()));
+    assert_eq!(ovf_ceil.check(Duration::new(u64::MAX, 1)), Err(BodyTimeoutError::ThroughputTooLow));
+}
+
 #[cfg(feature = "alloc")]
 #[test]
 fn secure_multipart_body_builder_reexport_works() {
