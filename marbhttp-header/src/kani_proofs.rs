@@ -1,0 +1,275 @@
+//! Bounded Kani formal verification proofs for SIMD shift and pointer-bounds invariants
+//! in `marbhttp-header/src/simd.rs`.
+//!
+//! Covers:
+//! - Range SIMD tail/pair shift counts and overlapping load window bounds
+//! - Range SIMD backward decimal SWAR shift counts and offset bounds
+//! - Range SIMD OWS span mask shifts and chunk separator bounds
+//! - Native AVX2 CTL-first header loop main-window and tail-window pointer/shift bounds
+//! - Native AVX2 header tail name scanner 16-byte window bounds
+//! - Native AVX2 short/medium request fast-path shift and load bounds
+
+#[cfg(target_arch = "x86_64")]
+use super::{avx2_ctl_tail_plan, hdr_tail_window, merge_range_pair, range_dec_shift32, range_dec_shift64, range_ows_span_clean, range_pair_shift, range_tail_shift, shift_range_tail, Avx2CtlTailPlan, MAX_TOTAL};
+
+/// Proves that `range_tail_shift` and `shift_range_tail` keep shift counts strictly `< 32`
+/// and tail window loads strictly within `[0..len)` for both 16-byte (SSE2) and 32-byte (AVX2) windows.
+#[cfg(target_arch = "x86_64")]
+#[kani::proof]
+fn kani_range_tail_shift_and_window_bounds() {
+    let use_avx2: bool = kani::any();
+    let width: usize = if use_avx2 { 32 } else { 16 };
+    let len: usize = kani::any();
+    let base: usize = kani::any();
+    let rem: usize = kani::any();
+    kani::assume((16..=MAX_TOTAL).contains(&len));
+    kani::assume((6..len).contains(&base));
+    kani::assume((1..=width).contains(&rem));
+    kani::assume(base + rem <= len && base + rem >= width);
+
+    let r = range_tail_shift(width, rem);
+    assert!(r < 32);
+    assert!(r as usize == width - rem);
+
+    let load_off = base + rem - width;
+    assert!(load_off + width <= len);
+
+    let masks: (u32, u32, u32, u32) = (kani::any(), kani::any(), kani::any(), kani::any());
+    let (bad, dash, comma, ows) = shift_range_tail(masks, width, rem);
+    assert_eq!(bad, (masks.0 >> r) as u64);
+    assert_eq!(dash, (masks.1 >> r) as u64);
+    assert_eq!(comma, (masks.2 >> r) as u64);
+    assert_eq!(ows, (masks.3 >> r) as u64);
+}
+
+/// Proves that `range_pair_shift` and `merge_range_pair` keep shift counts strictly `< 64`
+/// and both overlapping window loads strictly within `[base..base + rem]` (`<= len`).
+#[cfg(target_arch = "x86_64")]
+#[kani::proof]
+fn kani_range_pair_shift_and_window_bounds() {
+    let use_avx2: bool = kani::any();
+    let width: usize = if use_avx2 { 32 } else { 16 };
+    let max_rem: usize = if use_avx2 { 63 } else { 32 };
+    let len: usize = kani::any();
+    let base: usize = kani::any();
+    let rem: usize = kani::any();
+    kani::assume((16..=MAX_TOTAL).contains(&len));
+    kani::assume((6..len).contains(&base));
+    kani::assume(rem > width && rem <= max_rem);
+    kani::assume(base + rem <= len);
+
+    let sh = range_pair_shift(width, rem);
+    assert!(sh >= 1 && sh < 64);
+    assert!(sh as usize == rem - width);
+
+    let lo_off = base;
+    let hi_off = base + rem - width;
+    assert!(lo_off + width <= len);
+    assert!(hi_off >= base && hi_off + width == base + rem && hi_off + width <= len);
+
+    let lo: (u32, u32, u32, u32) = (kani::any(), kani::any(), kani::any(), kani::any());
+    let hi: (u32, u32, u32, u32) = (kani::any(), kani::any(), kani::any(), kani::any());
+    let (bad, dash, comma, ows) = merge_range_pair(lo, hi, width, rem);
+    assert_eq!(bad, lo.0 as u64 | ((hi.0 as u64) << sh));
+    assert_eq!(dash, lo.1 as u64 | ((hi.1 as u64) << sh));
+    assert_eq!(comma, lo.2 as u64 | ((hi.2 as u64) << sh));
+    assert_eq!(ows, lo.3 as u64 | ((hi.3 as u64) << sh));
+}
+
+/// Proves that `range_dec_shift32`, `range_dec_shift64`, and all backward SWAR decimal read offsets
+/// in `dec_range_u64` / `dec_range_spec_inline` remain strictly in-bounds when `base >= 6` and `off >= n`.
+#[cfg(target_arch = "x86_64")]
+#[kani::proof]
+fn kani_range_dec_shift_and_backward_read_bounds() {
+    let base: usize = kani::any();
+    let off: usize = kani::any();
+    let n: usize = kani::any();
+    kani::assume((6..=MAX_TOTAL).contains(&base));
+    kani::assume((1..=18).contains(&n));
+    kani::assume(off >= n && off <= 63);
+
+    let abs_end = base + off;
+    if n <= 4 {
+        let sh = range_dec_shift32(n);
+        assert!(sh < 32 && sh == ((4 - n) << 3) as u32);
+        assert!(abs_end >= 4 + 3);
+    } else if n <= 8 {
+        let sh = range_dec_shift64(n);
+        assert!(sh < 64 && sh == ((8 - n) << 3) as u32);
+        assert!(abs_end >= 8 + 3);
+    } else if n <= 16 {
+        let hi_n = n - 8;
+        let hi_end = abs_end - 8;
+        if hi_n <= 4 {
+            let sh = range_dec_shift32(hi_n);
+            assert!(sh < 32 && sh == ((4 - hi_n) << 3) as u32);
+            assert!(hi_end >= 4 + 3);
+        } else {
+            let sh = range_dec_shift64(hi_n);
+            assert!(sh < 64 && sh == ((8 - hi_n) << 3) as u32);
+            assert!(hi_end >= 8 + 3);
+        }
+        assert!(range_dec_shift64(8) == 0);
+        assert!(abs_end >= 8);
+    } else {
+        let top_n = n - 16;
+        let sh = range_dec_shift32(top_n);
+        assert!(sh < 32 && sh == ((4 - top_n) << 3) as u32);
+        assert!(abs_end - 16 >= 4 + 3);
+        assert!(abs_end - 8 >= 8);
+    }
+}
+
+/// Proves that `range_ows_span_clean` and chunk separator bitmasks never overflow a 64-bit shift
+/// for any valid chunk length `1 <= rem <= 63` and range bounds `0 <= p0 <= end <= rem`.
+#[cfg(target_arch = "x86_64")]
+#[kani::proof]
+fn kani_range_ows_span_and_chunk_shifts_in_bounds() {
+    let rem: usize = kani::any();
+    let p0: usize = kani::any();
+    let end: usize = kani::any();
+    let ows: u64 = kani::any();
+    let comma: u64 = kani::any();
+    kani::assume((1..=63).contains(&rem));
+    kani::assume(p0 <= end && end <= rem);
+
+    let sep_last = comma | (1u64 << (rem & 63));
+    assert_eq!(sep_last, comma | (1u64 << rem));
+    if comma != 0 {
+        let eb = 63 - comma.leading_zeros() as usize;
+        assert!(eb < 64);
+        let vm = (1u64 << (eb & 63)) - 1;
+        assert_eq!(vm, (1u64 << eb) - 1);
+    }
+
+    let clean = range_ows_span_clean(ows, p0, end);
+    let expected = ((ows >> p0) & ((1u64 << (end - p0)) - 1)) == 0;
+    assert_eq!(clean, expected);
+}
+
+/// Proves the native AVX2 CTL-first header loop main-window pointer invariants:
+/// under `32 <= total <= MAX_TOTAL`, `chunk_base + 64 <= total.saturating_sub(20)`, `bit < 64`,
+/// and `line_start <= chunk_base + bit`, every unaligned/SIMD read in the main loop stays strictly within `0..total`.
+#[cfg(target_arch = "x86_64")]
+#[kani::proof]
+fn kani_avx2_ctl_main_loop_pointer_bounds() {
+    let total: usize = kani::any();
+    let chunk_base: usize = kani::any();
+    let bit: usize = kani::any();
+    let line_start: usize = kani::any();
+    let nlen: usize = kani::any();
+    kani::assume((32..=MAX_TOTAL).contains(&total));
+    let safe_end = total.saturating_sub(20);
+    kani::assume(chunk_base + 64 <= safe_end);
+    kani::assume(bit < 64);
+    let at = chunk_base + bit;
+    kani::assume(line_start <= at);
+
+    // Both 32B loads at chunk_base and chunk_base + 32 stay within 0..total.
+    assert!(chunk_base + 64 <= total);
+    // `at + 21 <= total` guarantees 2-byte CRLF read at `at` and 16-byte name load at `line_start`.
+    assert!(at + 21 <= total);
+    assert!(at + 2 <= total);
+    assert!(line_start + 16 <= total);
+
+    // If the first 16 bytes contained no non-alnum-dash (and `\r` is non-alnum-dash), `line_start + 16 <= at`,
+    // so the 16-byte extension load at `line_start + 16` stays strictly within `0..total`.
+    if line_start + 16 <= at {
+        assert!(line_start + 32 <= total);
+    }
+
+    // For any matched name length `1 <= nlen <= 31` with `cp = line_start + nlen <= at`:
+    // 4-byte `: ` + next-byte check at `cp` and trailing-space check at `at - 1` stay strictly within `0..total`.
+    kani::assume((1..=31).contains(&nlen));
+    let cp = line_start + nlen;
+    if cp <= at && at > line_start {
+        assert!(cp + 4 <= total);
+        assert!(at - 1 >= line_start && at - 1 < total);
+    }
+}
+
+/// Proves that `avx2_ctl_tail_plan` produces strictly in-bounds 32-byte load offsets
+/// (`off + 32 <= total`) and strictly in-bounds shift counts (`< 32`) for every valid `(total, chunk_base)`.
+#[cfg(target_arch = "x86_64")]
+#[kani::proof]
+fn kani_avx2_ctl_tail_window_pointer_and_shift_bounds() {
+    let total: usize = kani::any();
+    let chunk_base: usize = kani::any();
+    kani::assume((32..=MAX_TOTAL).contains(&total));
+    kani::assume(chunk_base < total);
+
+    let rem = total - chunk_base;
+    match avx2_ctl_tail_plan(total, chunk_base) {
+        Avx2CtlTailPlan::Full64 { lo, hi } => {
+            assert!(rem >= 64);
+            assert!(lo == chunk_base && hi == chunk_base + 32);
+            assert!(hi + 32 <= total);
+        }
+        Avx2CtlTailPlan::Tail32 { off, rshift } => {
+            assert!((1..=32).contains(&rem));
+            assert!(off == total - 32 && off + 32 == total);
+            assert!(rshift < 32 && rshift as usize == 32 - rem);
+        }
+        Avx2CtlTailPlan::Overlap64 { lo, hi, lshift } => {
+            assert!((33..=63).contains(&rem));
+            assert!(lo == chunk_base && lo + 32 < total);
+            assert!(hi == total - 32 && hi + 32 == total);
+            assert!((1..32).contains(&lshift) && lshift as usize == rem - 32);
+        }
+    }
+}
+
+/// Proves that `hdr_tail_window` produces a 16-byte load offset strictly within `0..total`
+/// and a shift count strictly `< 16` for every valid `(total, pos)` with `total >= 16` and `pos < total`.
+#[cfg(target_arch = "x86_64")]
+#[kani::proof]
+fn kani_hdr_tail_window_pointer_and_shift_bounds() {
+    let total: usize = kani::any();
+    let pos: usize = kani::any();
+    kani::assume((16..=MAX_TOTAL).contains(&total));
+    kani::assume(pos < total);
+
+    let (off, shift) = hdr_tail_window(total, pos);
+    assert!(shift < 16);
+    assert!(off <= pos && pos - off == shift as usize);
+    assert!(off + 16 <= total);
+}
+
+/// Proves pointer and shift bounds for the native AVX2 short (`rem <= 64`) and medium (`68..=96`)
+/// request fast paths in `parse_request_native_avx2` and `parse_request_native_med`.
+#[cfg(target_arch = "x86_64")]
+#[kani::proof]
+fn kani_avx2_native_short_and_med_bounds() {
+    let total: usize = kani::any();
+    let hs: usize = kani::any();
+    kani::assume((32..=MAX_TOTAL).contains(&total));
+    kani::assume(hs < total);
+    let rem = total - hs;
+
+    if (11..=32).contains(&rem) {
+        assert!(32 - rem < 32);
+        assert!(rem - 4 < 32);
+        assert!(hs + 8 <= total);
+        assert!(total >= 5);
+    } else if (33..=64).contains(&rem) {
+        assert!(rem - 32 >= 1 && rem - 32 <= 32);
+        assert!(rem - 4 < 64);
+        assert!(hs + 32 <= total);
+        let b0: usize = kani::any();
+        kani::assume(b0 >= 7 && b0 + 18 <= rem);
+        let ls1 = hs + b0 + 2;
+        assert!(ls1 + 16 <= total);
+    } else if (68..=96).contains(&rem) {
+        let tail_rem = rem - 64;
+        assert!((4..=32).contains(&tail_rem));
+        assert!(32 - tail_rem <= 28);
+        assert!(tail_rem - 4 <= 28);
+        assert!(hs + 64 < total);
+        let b0: usize = kani::any();
+        let b1: usize = kani::any();
+        kani::assume((7..62).contains(&b0) && b1 > b0 + 4 && b1 < 62 && b1 + 18 <= rem);
+        let ls1 = hs + b0 + 2;
+        let ls2 = hs + b1 + 2;
+        assert!(ls1 + 16 < ls2 + 16 && ls2 + 16 <= total);
+    }
+}

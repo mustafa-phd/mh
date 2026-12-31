@@ -30,3 +30,6 @@ marbhttp-header-secure = { path = "../marbhttp-header-secure", version = "0.1", 
 
 [lib]
 bench = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

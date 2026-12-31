@@ -5,9 +5,11 @@ from Rattle.header_compression_contracts.crate.given use
     count_prefixed_int_continuations-given,
     decode_prefixed_int_sequence-given,
     decode_prefixed_int_slice-given,
+    hpack_encode_prefixed_int_len-given,
     hpack_evict_fifo_count-given,
     hpack_header_block_field_budget-given,
     hpack_lookup_bounds_batch-given,
+    hpack_table_evict_for_insert-given,
     hpack_validate_size_updates_prefix-given,
     huffman_bitstream_step_count-given,
     huffman_encoded_bit_budget-given,
@@ -180,4 +182,22 @@ qpack_blocked_streams_remaining = record {
     × (now.blocked + count_blocked_spec (drop now.i now.stream_rics.now) now.known_received_count
         ≡ count_blocked_spec now.stream_rics.now now.known_received_count);
   loop-i-measure = λ now. length now.stream_rics - now.i;
+}
+
+abbrev pub hpack_encode_prefixed_int_len {𝓁} : hpack_encode_prefixed_int_len-given {𝓁, _}
+hpack_encode_prefixed_int_len = record {
+  loop-rem = λ now.
+    (2 ≤ now.len)
+    × (now.len ≤ 11);
+  loop-rem-measure = λ now. 11 - now.len;
+}
+
+abbrev pub hpack_table_evict_for_insert {𝓁} : hpack_table_evict_for_insert-given {𝓁, _}
+hpack_table_evict_for_insert = record {
+  loop-i = λ now.
+    (now.n ≡ length now.entry_sizes.now)
+    × (now.i ≤ now.n)
+    × (now.target ≡ now.max_size - now.new_entry_size)
+    × (now.size ≤ now.current_size);
+  loop-i-measure = λ now. length now.entry_sizes - now.i;
 }

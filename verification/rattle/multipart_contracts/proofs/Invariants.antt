@@ -5,7 +5,10 @@ from Rattle.multipart_contracts.crate.given use
     classify_multipart_delimiter_tail-given,
     count_multipart_boundaries-given,
     find_multipart_boundary_pos-given,
+    find_multipart_part_headers_end-given,
     match_boundary_at-given,
+    multipart_content_disposition_param_end-given,
+    scan_multipart_parts_bounds-given,
     skip_multipart_transport_padding-given,
     validate_boundary_slice-given
 from Rattle.multipart_contracts.specs use all_bchars, is_bchar_spec, is_valid_boundary_spec
@@ -73,5 +76,37 @@ count_multipart_boundaries = record {
     (now.n ≡ length now.buf.now)
     × (now.i ≤ now.n)
     × (now.count ≤ now.i);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub find_multipart_part_headers_end {𝓁} : find_multipart_part_headers_end-given {𝓁, _}
+find_multipart_part_headers_end = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.start ≤ now.i)
+    × (now.i ≤ now.limit + 1)
+    × (now.limit + 4 ≡ now.start + now.window)
+    × (now.window ≤ now.max_header_bytes)
+    × (now.start + now.window ≤ now.n);
+  loop-i-measure = λ now. (now.limit + 1) - now.i;
+}
+
+abbrev pub scan_multipart_parts_bounds {𝓁} : scan_multipart_parts_bounds-given {𝓁, _}
+scan_multipart_parts_bounds = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.blen ≡ length now.boundary.now)
+    × (now.pos ≤ now.n)
+    × (now.parts ≤ now.max_parts)
+    × (now.parts ≤ now.pos);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub multipart_content_disposition_param_end {𝓁} : multipart_content_disposition_param_end-given {𝓁, _}
+multipart_content_disposition_param_end = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.start + 1 ≤ now.i)
+    × (now.i ≤ now.n);
   loop-i-measure = λ now. length now.buf - now.i;
 }

@@ -1,4 +1,4 @@
-mod driver;
+pub mod driver;
 
 use marbhttp_body::multipart::{MultipartConfig, MultipartDecoder, MultipartError, MultipartFieldRules};
 
