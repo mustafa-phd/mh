@@ -303,7 +303,7 @@ fn p1_webtransport_zero_max_sessions_pending_cap_and_large_capsule() {
     let mut conn = srv_cfg(H3Config::new().with_enable_connect_protocol(true).with_webtransport_max_sessions(0));
     assert_eq!(conn.register_webtransport_session(0), Err(H3Error::MaxConcurrentStreamsExceeded));
     let mut c = cli_cfg(H3Config::new().with_enable_connect_protocol(true).with_webtransport_max_sessions(2));
-    c.feed_control_frame(&mk_settings(&[setting(H3SettingId::WebTransportMaxSessions, 2)])).unwrap();
+    c.feed_control_frame(&mk_settings(&[setting(H3SettingId::EnableConnectProtocol, 1), setting(H3SettingId::WebTransportMaxSessions, 2)])).unwrap();
     let req = wt_req(b"wt.example", b"/session");
     let mut out = Vec::new();
     for i in 0..2u64 {
@@ -314,7 +314,7 @@ fn p1_webtransport_zero_max_sessions_pending_cap_and_large_capsule() {
     assert_eq!(c.encode_headers(8, &req, &mut out, None), Err(H3Error::MaxConcurrentStreamsExceeded));
 
     let mut cli2 = cli_cfg(H3Config::new().with_enable_connect_protocol(true).with_webtransport_max_sessions(4));
-    cli2.feed_control_frame(&mk_settings(&[setting(H3SettingId::WebTransportMaxSessions, 4)])).unwrap();
+    cli2.feed_control_frame(&mk_settings(&[setting(H3SettingId::EnableConnectProtocol, 1), setting(H3SettingId::WebTransportMaxSessions, 4)])).unwrap();
     let (mut drv, mut tr) = drv_tr(cli2);
     drv.send_request(&mut tr, 0, &req, None, false).unwrap();
     feed_bidi_ok(&mut drv, &mut tr, 0, &mk_st(b"200"), false).unwrap();
@@ -337,7 +337,7 @@ fn p1_extended_connect_wt_settings_gating_and_options_star() {
     c.feed_control_frame(&mk_settings(&[setting(H3SettingId::WebTransportMaxSessions, 4)])).unwrap();
     let ws_req: &[(&[u8], &[u8])] = &[(b":method", b"CONNECT"), (b":protocol", b"websocket"), (b":scheme", b"https"), (b":authority", b"ws.example"), (b":path", b"/ws")];
     let mut out = Vec::new();
-    assert!(c.encode_headers(0, &wt_req(b"wt.example", b"/wt"), &mut out, None).is_ok());
+    assert_eq!(c.encode_headers(0, &wt_req(b"wt.example", b"/wt"), &mut out, None), Err(H3Error::InvalidPseudoHeader));
     out.clear();
     assert_eq!(c.encode_headers(4, ws_req, &mut out, None), Err(H3Error::InvalidPseudoHeader));
     let mut s = srv();
@@ -2243,6 +2243,30 @@ mod quinn_proto_integration {
         let sent = ctr.send_datagram_parts(&[0x00, 0x00], &large_payload).unwrap();
         assert_eq!(sent, 702);
     }
+
+    #[test]
+    fn wave99_quinn_proto_gso_and_gro_helpers() {
+        let mut gro_out = Vec::new();
+        let count = QuinnProtoTransport::handle_gro_datagrams(b"AAAABBBBCC", 4, |d| gro_out.push(d.to_vec()));
+        assert_eq!(count, 3);
+        assert_eq!(gro_out, vec![b"AAAA".to_vec(), b"BBBB".to_vec(), b"CC".to_vec()]);
+
+        let (mut pair, mut cdrv, _sdrv) = QuinnPair::established(H3Config::new());
+        let mut ctr = pair.c_tr();
+        let sid = ctr.open_stream(Dir::Bi).unwrap();
+        let big = vec![0x5au8; 8192];
+        cdrv.send_request(&mut ctr, sid, &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/gso")], Some(&big), true).unwrap();
+        let mut tx_buf = Vec::new();
+        let tx = ctr.poll_transmit_gso(8, &mut tx_buf).expect("transmit expected after 8KB stream write");
+        assert!(tx.size > 0);
+        assert_eq!(tx_buf.len(), tx.size);
+        if let Some(seg) = tx.segment_size {
+            assert!(seg > 0 && seg <= tx.size);
+            let mut segs = 0usize;
+            QuinnProtoTransport::handle_gro_datagrams(&tx_buf, seg, |_| segs += 1);
+            assert!(segs >= 1);
+        }
+    }
 }
 
 #[test]
@@ -3000,4 +3024,90 @@ fn drain_bidi_state_split_header_preserves_trailing_buffered_data() {
             assert!(saw_fin);
         }
     }
+}
+
+#[test]
+fn wave99_quic_gso_gro_and_coalesced_packets() {
+    // 1. GSO batching: equal-sized 1-RTT segments + trailing short segment, then FlushRequired.
+    let mut batcher = QuicGsoBatcher::with_capacity(4, 1200);
+    let p1 = vec![0x41u8; 1200];
+    let p2 = vec![0x42u8; 1200];
+    let p3_short = vec![0x43u8; 500];
+    let p4 = vec![0x44u8; 1200];
+
+    assert_eq!(batcher.try_push(&p1, EncryptionLevel::OneRtt, false, None).unwrap(), QuicGsoPushOutcome::Queued);
+    assert_eq!(batcher.try_push(&p2, EncryptionLevel::OneRtt, false, None).unwrap(), QuicGsoPushOutcome::Queued);
+    assert_eq!(batcher.try_push(&p3_short, EncryptionLevel::OneRtt, false, None).unwrap(), QuicGsoPushOutcome::Queued);
+    // After a short tail segment, UDP GSO forbids appending any further segment.
+    assert_eq!(batcher.try_push(&p4, EncryptionLevel::OneRtt, false, None).unwrap(), QuicGsoPushOutcome::FlushRequired);
+
+    let flushed = batcher
+        .drain_with(None, |seg| {
+            assert_eq!(seg.segment_size, 1200);
+            assert_eq!(seg.packet_count, 3);
+            assert_eq!(seg.level, EncryptionLevel::OneRtt);
+            assert!(!seg.key_phase);
+            assert_eq!(seg.data.len(), 1200 + 1200 + 500);
+            // Verify GRO round-trip splitting of the GSO buffer.
+            let gro: Vec<&[u8]> = split_gro_datagrams(seg.data, seg.segment_size).collect();
+            assert_eq!(gro.len(), 3);
+            assert_eq!(gro[0], p1.as_slice());
+            assert_eq!(gro[1], p2.as_slice());
+            assert_eq!(gro[2], p3_short.as_slice());
+            Ok(seg.packet_count)
+        })
+        .unwrap();
+    assert_eq!(flushed, Some(3));
+    assert!(batcher.is_empty());
+
+    // 2. Encryption-level boundary (0-RTT -> 1-RTT) and 1-RTT key-phase flip force batch split.
+    assert_eq!(batcher.try_push(&p1, EncryptionLevel::ZeroRtt, false, None).unwrap(), QuicGsoPushOutcome::Queued);
+    assert_eq!(batcher.try_push(&p2, EncryptionLevel::OneRtt, false, None).unwrap(), QuicGsoPushOutcome::FlushRequired);
+    batcher.clear();
+
+    assert_eq!(batcher.try_push(&p1, EncryptionLevel::OneRtt, false, None).unwrap(), QuicGsoPushOutcome::Queued);
+    assert_eq!(batcher.try_push(&p2, EncryptionLevel::OneRtt, true, None).unwrap(), QuicGsoPushOutcome::FlushRequired);
+    batcher.clear();
+
+    // 3. Anti-amplification budget capping (RFC 9000 §8.1 3x limit before address validation).
+    let mut lc = QuicLifecycle::new(ZeroRttPolicy::RejectNonIdempotent);
+    lc.record_received_bytes(1200); // 3x budget = 3600 bytes.
+    assert_eq!(lc.cap_gso_batch_bytes(4800), 3600);
+    assert!(lc.can_coalesce_in_gso_batch(EncryptionLevel::OneRtt, false, EncryptionLevel::OneRtt, false));
+    assert!(!lc.can_coalesce_in_gso_batch(EncryptionLevel::OneRtt, false, EncryptionLevel::OneRtt, true));
+    assert!(!lc.can_coalesce_in_gso_batch(EncryptionLevel::ZeroRtt, false, EncryptionLevel::OneRtt, false));
+
+    assert_eq!(batcher.try_push(&p1, EncryptionLevel::ZeroRtt, false, Some(&lc)).unwrap(), QuicGsoPushOutcome::Queued);
+    assert_eq!(batcher.try_push(&p2, EncryptionLevel::ZeroRtt, false, Some(&lc)).unwrap(), QuicGsoPushOutcome::Queued);
+    assert_eq!(batcher.try_push(&p4, EncryptionLevel::ZeroRtt, false, Some(&lc)).unwrap(), QuicGsoPushOutcome::Queued);
+    // 4th 1200B packet would exceed 3600B anti-amplification budget.
+    assert_eq!(batcher.try_push(&p1, EncryptionLevel::ZeroRtt, false, Some(&lc)).unwrap(), QuicGsoPushOutcome::FlushRequired);
+    batcher.drain_with(Some(&mut lc), |seg| Ok(seg.data.len())).unwrap();
+    assert_eq!(lc.remaining_amplification_budget(), 0);
+    assert_eq!(batcher.try_push(&p1, EncryptionLevel::ZeroRtt, false, Some(&lc)), Err(H3Error::AntiAmplificationLimit));
+    lc.validate_address();
+    assert_eq!(lc.cap_gso_batch_bytes(65536), 65536);
+
+    // 4. Coalesced QUIC datagram iteration (Initial + 0-RTT + trailing Short 1-RTT per RFC 9000 §12.2).
+    let mut coalesced = Vec::new();
+    let init_hdr = QuicPacketHeader::Initial { version: QUIC_VERSION_1, dcid: b"\x01\x02\x03\x04", scid: b"\x05\x06", token: b"", payload_len: 4, pn_len: 1 };
+    encode_quic_packet_header(&init_hdr, &mut coalesced).unwrap();
+    coalesced.extend_from_slice(b"INIT");
+    let zrtt_hdr = QuicPacketHeader::ZeroRtt { version: QUIC_VERSION_1, dcid: b"\x01\x02\x03\x04", scid: b"\x05\x06", payload_len: 4, pn_len: 1 };
+    encode_quic_packet_header(&zrtt_hdr, &mut coalesced).unwrap();
+    coalesced.extend_from_slice(b"0RTT");
+    let short_hdr = QuicPacketHeader::ShortOneRtt { spin_bit: false, key_phase: true, pn_len: 1, dcid: b"\x01\x02\x03\x04" };
+    encode_quic_packet_header(&short_hdr, &mut coalesced).unwrap();
+    coalesced.extend_from_slice(b"1RTT-TAIL");
+
+    let pkts: Vec<CoalescedQuicPacket<'_>> = iter_coalesced_quic_packets(&coalesced, 4).map(Result::unwrap).collect();
+    assert_eq!(pkts.len(), 3);
+    assert_eq!(pkts[0].header, init_hdr);
+    assert_eq!(pkts[1].header, zrtt_hdr);
+    assert_eq!(pkts[2].header, short_hdr);
+    assert!(pkts[2].raw.ends_with(b"1RTT-TAIL"));
+
+    // GRO with segment_size == 0 yields the full buffer as a single datagram.
+    let single: Vec<&[u8]> = split_gro_datagrams(b"single-dgram", 0).collect();
+    assert_eq!(single, vec![b"single-dgram".as_slice()]);
 }

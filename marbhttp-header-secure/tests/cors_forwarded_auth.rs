@@ -408,6 +408,36 @@ fn auth_simd_token68_and_chunked_basic_boundaries() {
     assert_eq!(&dec[..3], &[0, 0, 0]);
 }
 #[test]
+fn auth_basic_bridge_61_to_96_byte_credentials_regression() {
+    let (mut wire, mut dec) = ([0u8; 256], [0u8; 128]);
+    // Exhaustively cover total credential lengths 61..=96 (the bridge-buffer window inside
+    // encode_basic_into and encode_basic_sink's enc_len <= 128 path) across all ulen % 3
+    // residues as well as empty-password tail cases (blen = 1, 2, 3).
+    for total in 61usize..=96 {
+        for &plen in &[0usize, 1, 2, 3, total / 2, total - 1] {
+            let ulen = total - 1 - plen;
+            let user: Vec<u8> = (0..ulen).map(|i| b'a' + (i % 26) as u8).collect();
+            let pass: Vec<u8> = (0..plen).map(|i| b'!' + (i % 90) as u8).collect();
+            let mut sink = SliceSink::new(&mut wire);
+            let n = encode_basic(&user, &pass, &mut sink).unwrap();
+            let expected_len = 6 + total.div_ceil(3) * 4;
+            assert_eq!((n, sink.as_slice().len()), (expected_len, expected_len), "total={total}, ulen={ulen}, plen={plen}");
+            let Credentials::Basic(b64) = parse_authorization(sink.as_slice()).unwrap() else { panic!("expected Basic") };
+            let pair = decode_basic_into(b64, &mut dec).unwrap();
+            assert_eq!((pair.user_id, pair.password), (user.as_slice(), pass.as_slice()));
+            #[cfg(feature = "alloc")]
+            {
+                let mut vsink = Vec::new();
+                assert_eq!((encode_basic(&user, &pass, &mut vsink).unwrap(), vsink.as_slice()), (n, sink.as_slice()));
+            }
+            let mut short = [0u8; 256];
+            let mut short_sink = SliceSink::new(&mut short[..expected_len - 1]);
+            short_sink.try_extend_from_slice(b"keep").unwrap();
+            assert_eq!((encode_basic(&user, &pass, &mut short_sink), short_sink.as_slice()), (Err(AuthError::BufferTooSmall), b"keep".as_slice()));
+        }
+    }
+}
+#[test]
 fn proxy_header_appenders_reject_malformed_existing() {
     let (mut hop, via_hop, mut buf) = (ForwardedElement::empty(), ViaHop { protocol_name: Some(b"HTTP"), protocol_version: b"2", received_by: b"edge1", comment: None }, [0u8; 128]);
     hop.for_node = Some(Node { id: NodeId::Ipv4(b"10.0.0.1"), port: None });

@@ -1,6 +1,6 @@
 from Prim.Native.Nat use suc
 from RattleGenerated.Prelude use
-    List, None, Option, Some, [], cond, drop, leb, length, ltb, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌/◌, ◌∷◌
+    List, None, Option, Some, [], cond, leb, length, ltb, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌∷◌
 
 abbrev pub quic_varint_len_from_byte : ℕ → ℕ
 quic_varint_len_from_byte b =

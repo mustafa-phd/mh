@@ -130,3 +130,169 @@ pub fn count_prefixed_int_continuations(buf: &[u8]) -> Option<usize>
     }
     None
 }
+
+/// Decodes a full RFC 7541 §5.1 / RFC 9204 §4.1.1 prefixed integer with `prefix_bits` in `1..=8`,
+/// matching `marbhttp-header-secure/src/codec.rs::prefixed_int::decode`.
+#[total]
+pub fn decode_prefixed_int_slice(buf: &[u8], prefix_bits: u8) -> Option<(u64, usize)>
+    ensures { ((prefix_bits ≡ 0) ⊎ (prefix_bits > 8)) → result ≡ None }
+    ensures { length buf.now ≡ 0 → result ≡ None }
+    ensures { (v pos : ℕ) → result ≡ Some (v, pos) → (1 ≤ pos) × (pos ≤ length buf.now) × (pos ≤ 11) }
+{
+    if prefix_bits == 0 || prefix_bits > 8 || buf.len() == 0 {
+        return None;
+    }
+    let mask: u8 = ((1u16 << (prefix_bits as u32)) - 1) as u8;
+    let initial: u64 = (buf[0] & mask) as u64;
+    if initial < (mask as u64) {
+        return Some((initial, 1));
+    }
+    let mut val: u64 = initial;
+    let mut shift: u32 = 0;
+    let mut pos: usize = 1;
+    while pos < buf.len() {
+        if shift >= 64 {
+            return None;
+        }
+        let b = buf[pos];
+        pos += 1;
+        let chunk: u64 = (b & 127) as u64;
+        if shift >= 57 && (chunk >> (64 - shift)) != 0 {
+            return None;
+        }
+        let add: u64 = chunk << shift;
+        if add > u64::MAX - val {
+            return None;
+        }
+        val += add;
+        if (b & 128) == 0 {
+            return Some((val, pos));
+        }
+        shift += 7;
+    }
+    None
+}
+
+/// Models RFC 9204 §4.5.1.1 `encode_required_insert_count` matching
+/// `marbhttp-h3/src/qpack.rs::encode_required_insert_count`.
+#[total]
+pub fn encode_required_insert_count_kernel(ric: u64, max_table_capacity: usize) -> u64
+    requires { max_table_capacity ≤ 1073741824 }
+    ensures { ric ≡ 0 → result ≡ 0 }
+    ensures { max_table_capacity / 32 ≡ 0 → result ≡ 0 }
+    ensures {
+        0 < ric → 0 < max_table_capacity / 32
+        → (1 ≤ result) × (result ≤ 2 * (max_table_capacity / 32))
+    }
+{
+    let max_entries: u64 = (max_table_capacity / 32) as u64;
+    if ric == 0 || max_entries == 0 {
+        0
+    } else {
+        let full_range = max_entries * 2;
+        (ric % full_range) + 1
+    }
+}
+
+/// Models RFC 9204 §4.5.1.1 `decode_required_insert_count` matching
+/// `marbhttp-h3/src/qpack.rs::decode_required_insert_count`.
+#[total]
+pub fn decode_required_insert_count_kernel(
+    encoded_ric: u64,
+    max_table_capacity: usize,
+    total_inserts: u64,
+) -> Option<u64>
+    requires { max_table_capacity ≤ 1073741824 }
+    requires { total_inserts ≤ 4611686018427387903 }
+    ensures { encoded_ric ≡ 0 → result ≡ Some 0 }
+    ensures { 0 < encoded_ric → max_table_capacity / 32 ≡ 0 → result ≡ None }
+    ensures { 0 < encoded_ric → encoded_ric > 2 * (max_table_capacity / 32) → result ≡ None }
+    ensures { (ric : ℕ) → 0 < encoded_ric → result ≡ Some ric → (1 ≤ ric) × (ric ≤ total_inserts + max_table_capacity / 32) }
+{
+    if encoded_ric == 0 {
+        return Some(0);
+    }
+    let max_entries: u64 = (max_table_capacity / 32) as u64;
+    let full_range: u64 = max_entries * 2;
+    if full_range == 0 || encoded_ric > full_range {
+        return None;
+    }
+    let max_value: u64 = total_inserts + max_entries;
+    let max_wrapped: u64 = if max_value < full_range {
+        0
+    } else {
+        (max_value / full_range) * full_range
+    };
+    let mut ric: u64 = max_wrapped + encoded_ric - 1;
+    if ric > max_value {
+        if ric <= full_range {
+            return None;
+        }
+        ric -= full_range;
+    }
+    if ric == 0 {
+        None
+    } else {
+        Some(ric)
+    }
+}
+
+/// Validates HPACK dynamic-table size after inserting an entry of size `entry_sz`
+/// once old entries have been evicted down to `evicted_size <= max_size - entry_sz`,
+/// matching `marbhttp-h2/src/hpack/table.rs::DynamicTable`.
+#[total]
+pub fn hpack_table_post_insert_size(evicted_size: usize, entry_sz: usize, max_size: usize) -> Option<usize>
+    requires { evicted_size ≤ max_size }
+    ensures { entry_sz > max_size → result ≡ None }
+    ensures { entry_sz ≤ max_size → evicted_size > max_size - entry_sz → result ≡ None }
+    ensures { entry_sz ≤ max_size → evicted_size ≤ max_size - entry_sz → result ≡ Some (evicted_size + entry_sz) }
+{
+    if entry_sz > max_size || evicted_size > max_size - entry_sz {
+        None
+    } else {
+        Some(evicted_size + entry_sz)
+    }
+}
+
+/// Models `marbhttp-h3/src/qpack.rs::static_entry` RFC 9204 Appendix A static table bound (`idx < 99`).
+#[total]
+pub fn qpack_static_index_valid(idx: u64) -> bool
+    ensures { idx < 99 → result ≡ true }
+    ensures { 99 ≤ idx → result ≡ false }
+{
+    idx < 99
+}
+
+/// Models RFC 9204 §3.2.2 `MaxEntries = floor(MaxTableCapacity / 32)` for QPACK dynamic tables.
+#[total]
+pub fn qpack_max_entries_from_capacity(capacity: usize) -> usize
+    ensures { result ≡ capacity / 32 }
+    ensures { result * 32 ≤ capacity }
+{
+    capacity / 32
+}
+
+/// Models RFC 9204 §3.2.6 QPACK post-base index translation:
+/// `abs = base + post_base_idx` is valid iff `abs < insert_count` without `u64` overflow.
+#[total]
+pub fn qpack_post_base_to_abs(base: u64, post_base_idx: u64, insert_count: u64) -> Option<u64>
+    requires { base ≤ insert_count }
+    ensures { post_base_idx ≥ insert_count - base → result ≡ None }
+    ensures { post_base_idx < insert_count - base → result ≡ Some (base + post_base_idx) }
+{
+    if post_base_idx >= insert_count - base {
+        None
+    } else {
+        Some(base + post_base_idx)
+    }
+}
+
+/// Enforces RFC 7541 §6.3 HPACK dynamic table size update bound (`new_size <= max_allowed`).
+#[total]
+pub fn hpack_table_resize_valid(new_size: usize, max_allowed: usize) -> bool
+    ensures { new_size ≤ max_allowed → result ≡ true }
+    ensures { max_allowed < new_size → result ≡ false }
+{
+    new_size <= max_allowed
+}
+

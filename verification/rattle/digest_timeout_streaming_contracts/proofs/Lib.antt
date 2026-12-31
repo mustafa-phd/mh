@@ -1,0 +1,75 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, has_some
+from Rattle.digest_timeout_streaming_contracts.crate.needs use
+    constant_time_eq_slice-returns-clause-eq_all-goal,
+    constant_time_eq_slice-returns-clause-exact-goal,
+    find_line_feed_slice-returns-clause-exact-goal,
+    find_line_feed_slice-returns-clause-stop_or_end-goal
+from Rattle.digest_timeout_streaming_contracts.specs use bytes_eq_spec, find_lf_go
+from RattleGenerated.Prelude use List, Some, drop, false, length, ℕ, ◌<◌, ◌≡◌, ◌≢◌
+from native.List use elements, get_elem?, lengths
+
+pub find_lf_step_hit :
+    (xs : List ℕ) (i : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some 10
+    → find_lf_go i (drop i xs) ≡ i
+find_lf_step_hit xs i hlt hget = grind (drop_next xs i 10 hget)
+
+pub find_lf_step_miss :
+    (xs : List ℕ) (i b : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some b
+    → b ≢ 10
+    → find_lf_go i (drop i xs) ≡ find_lf_go (suc i) (drop (suc i) xs)
+find_lf_step_miss xs i b hlt hget hne = grind (drop_next xs i b hget, hne)
+
+pub bytes_eq_step_eq :
+    (xs ys : List ℕ) (i v : ℕ)
+    → i < length xs
+    → i < length ys
+    → get_elem? xs i ≡ Some v
+    → get_elem? ys i ≡ Some v
+    → bytes_eq_spec (drop i xs) (drop i ys) ≡ bytes_eq_spec (drop (suc i) xs) (drop (suc i) ys)
+bytes_eq_step_eq xs ys i v hlt1 hlt2 hg1 hg2 =
+  grind (drop_next xs i v hg1, drop_next ys i v hg2)
+
+pub bytes_eq_step_ne :
+    (xs ys : List ℕ) (i x y : ℕ)
+    → i < length xs
+    → i < length ys
+    → get_elem? xs i ≡ Some x
+    → get_elem? ys i ≡ Some y
+    → x ≢ y
+    → bytes_eq_spec (drop i xs) (drop i ys) ≡ false
+bytes_eq_step_ne xs ys i x y hlt1 hlt2 hg1 hg2 hne =
+  grind (drop_next xs i x hg1, drop_next ys i y hg2, hne)
+
+pub ruleset default_tactic = (
+    auto, with_elements, with_lists, elements, lengths, at_bound, drop_next, has_some,
+    find_lf_step_hit, find_lf_step_miss, bytes_eq_step_eq, bytes_eq_step_ne
+)
+
+pub find_line_feed_slice-returns-clause-stop_or_end {𝓁} :
+    find_line_feed_slice-returns-clause-stop_or_end-goal {𝓁}
+find_line_feed_slice-returns-clause-stop_or_end known =
+  grind (elements, lengths, known.loop-i.invariant)
+
+pub find_line_feed_slice-returns-clause-exact {𝓁} :
+    find_line_feed_slice-returns-clause-exact-goal {𝓁}
+find_line_feed_slice-returns-clause-exact known =
+  grind (default_tactic, known.loop-i.invariant)
+
+pub constant_time_eq_slice-returns-clause-eq_all {𝓁} :
+    constant_time_eq_slice-returns-clause-eq_all-goal {𝓁}
+constant_time_eq_slice-returns-clause-eq_all known heq j hlt =
+  grind (elements, lengths, known.loop-i.invariant.4 (grind heq) j hlt)
+
+pub constant_time_eq_slice-returns-clause-exact {𝓁} :
+    constant_time_eq_slice-returns-clause-exact-goal {𝓁}
+constant_time_eq_slice-returns-clause-exact known =
+  grind (default_tactic, known.loop-i.invariant)

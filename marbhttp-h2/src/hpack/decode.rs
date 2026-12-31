@@ -1,7 +1,7 @@
 //! RFC 7541 HPACK decoder with HPACK-bomb defense, prefix/tail block caching, and inline-first scratch decoding.
 
 use super::{
-    admit_or_init_sig, decode_int, decode_int_fast, eq_same_len_block, next_seed64, split_hpack_str_at, static_entry_meta, static_span_header,
+    decode_int, decode_int_fast, eq_same_len_block, next_seed64, split_hpack_str_at, static_entry_meta, static_span_header,
     table::{DynamicTable, HeaderBlockScratch, EMPTY_FAST_REQ},
     BLOCK_HDR_MAX, CACHE_RECENT_LEN, CACHE_WAYS, DEC_CACHE_SETS, DEC_CACHE_SLOTS, DEFAULT_HEADER_TABLE_SIZE, DYN_META_IS_PRIORITY, HPACK_ENTRY_OVERHEAD, NO_REQ_TABLE_SIZE_UPDATE, RK_AUTH, RK_CL, RK_METHOD, RK_OTHER,
     RK_PATH, RK_REG, RK_SCHEME, SPAN_NONE, STATIC_FAST_CAP, STATIC_LEN, STATIC_META_U32, STATIC_PACKED_BUF,
@@ -22,7 +22,7 @@ use marbhttp_header_secure::{
 
 const BLOCK_WIRE_MAX: usize = 4096;
 const BLOCK_DEC_MAX: usize = 8192;
-const DEC_POOL_MAX: usize = 32 * 1024;
+const DEC_POOL_MAX: usize = 16 * 1024;
 const DEC_AUX_MAX: usize = DEC_CACHE_SLOTS * 8;
 const BF_REQ_VALID: u8 = 1;
 const BF_TAIL_REG: u8 = 2;
@@ -113,12 +113,12 @@ fn wire_exact_sig(block: &[u8], seed: u64) -> u64 {
 
 #[inline(always)]
 fn tail4_bucket(tail4: u32, seed: u64) -> usize {
-    (((tail4 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ seed) >> 58) as usize
+    ((((tail4 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ seed) >> 58) as usize) & (DEC_CACHE_SLOTS - 1)
 }
 
 #[inline(always)]
 fn pfx_bucket(pfx: &[u8], seed: u64) -> usize {
-    (hash_bytes_wy::<false>(pfx, seed) >> 58) as usize
+    ((hash_bytes_wy::<false>(pfx, seed) >> 58) as usize) & (DEC_CACHE_SLOTS - 1)
 }
 
 #[inline(always)]
@@ -236,7 +236,7 @@ struct DecAuxEntry {
     meta: DecHdrMeta,
 }
 
-#[repr(C)]
+#[repr(C, align(64))]
 #[derive(Clone, Copy, Debug)]
 struct BlockSlot {
     stamp: u64,
@@ -328,7 +328,7 @@ impl MruHdr {
 }
 
 #[derive(Clone, Debug)]
-#[repr(C)]
+#[repr(C, align(64))]
 struct DecCache {
     mru: MruHdr,
     last_replace_gen: u64,
@@ -515,7 +515,6 @@ pub struct HpackDecoder {
     protocol_max_table_size: u32,
     required_table_size_update: u32,
     dyn_gen: u64,
-    last_dec_sig: u64,
     hash_seed: u64,
     cache: Option<Box<DecCache>>,
 }
@@ -541,7 +540,7 @@ impl HpackDecoder {
     #[inline]
     pub const fn new(protocol_max_table_size: usize) -> Self {
         let cap = Self::clamp_table_size_u32(protocol_max_table_size);
-        Self { dynamic: DynamicTable::new(cap as usize), protocol_max_table_size: cap, required_table_size_update: NO_REQ_TABLE_SIZE_UPDATE, dyn_gen: 0, last_dec_sig: 0, hash_seed: 0, cache: None }
+        Self { dynamic: DynamicTable::new(cap as usize), protocol_max_table_size: cap, required_table_size_update: NO_REQ_TABLE_SIZE_UPDATE, dyn_gen: 0, hash_seed: 0, cache: None }
     }
 
     /// Creates a new HPACK decoder with an explicit `no_std` CSPRNG hash seed for HashDoS resistance parity with [`marbhttp_header_secure::HeaderMap::with_seed`].
@@ -569,7 +568,6 @@ impl HpackDecoder {
         self.protocol_max_table_size = cap;
         self.required_table_size_update = NO_REQ_TABLE_SIZE_UPDATE;
         self.dyn_gen = self.dyn_gen.wrapping_add(1);
-        self.last_dec_sig = 0;
         if let Some(c) = self.cache.as_deref_mut() {
             c.clear_slots(true);
         }
@@ -720,7 +718,7 @@ impl HpackDecoder {
         if (meta & DYN_META_IS_PRIORITY) != 0
             && let Some(h) = scratch.block.headers().last()
         {
-            record_priority_span(&mut scratch.priority_val, h.value);
+            scratch.record_priority_span(h.value);
         }
         Ok((nlen, meta & 0x0F, rk))
     }
@@ -752,7 +750,7 @@ impl HpackDecoder {
         }
         if ok {
             (*parts.buf_len, *parts.hdr_len, *parts.prov_packed) = (0, len, 0);
-            (scratch.block_stamp, scratch.static_key, scratch.priority_val, scratch.never_indexed_mask) = (0, key, SPAN_NONE, 0);
+            (scratch.block_stamp, scratch.static_key, scratch.priority_off, scratch.priority_len, scratch.never_indexed_mask) = (0, key, u32::MAX, 0, 0);
             scratch.reset_fast_meta();
             return true;
         }
@@ -839,7 +837,7 @@ impl HpackDecoder {
             scratch.never_indexed_mask |= 1u64 << hpos;
         }
         if is_prio {
-            record_priority_span(&mut scratch.priority_val, val_span);
+            scratch.record_priority_span(val_span);
         }
         if mode == 2 {
             Self::insert_dyn_cold(
@@ -1007,8 +1005,8 @@ impl HpackDecoder {
             hhdrs.extend(saux.iter().map(|a| a.hdr));
             scratch.slow_dirty = true;
         }
-        (scratch.block_stamp, scratch.static_key, scratch.priority_val, scratch.never_indexed_mask, scratch.fast_req, scratch.fast_req_valid) =
-            (slot.stamp, 0, slot.priority_val, slot.never_indexed_mask, slot.fast_req, (slot.flags & BF_REQ_VALID) != 0);
+        (scratch.block_stamp, scratch.static_key, scratch.never_indexed_mask, scratch.fast_req, scratch.fast_req_valid) = (slot.stamp, 0, slot.never_indexed_mask, slot.fast_req, (slot.flags & BF_REQ_VALID) != 0);
+        scratch.set_priority_span(slot.priority_val);
     }
 
     #[cold]
@@ -1056,7 +1054,8 @@ impl HpackDecoder {
             prio_val.off = (prio_val.off as i32 + delta) as u32;
         }
         let _ = (new_bpos, prov);
-        (scratch.block_stamp, scratch.static_key, scratch.priority_val, scratch.never_indexed_mask) = (if is_tail && use_inline { slot.stamp | 1 } else { 0 }, 0, prio_val, slot.never_indexed_mask);
+        (scratch.block_stamp, scratch.static_key, scratch.never_indexed_mask) = (if is_tail && use_inline { slot.stamp | 1 } else { 0 }, 0, slot.never_indexed_mask);
+        scratch.set_priority_span(prio_val);
         if fast_ok {
             if !same_prefix || !scratch.fast_req_valid {
                 let mut fr = slot.fast_req;
@@ -1400,7 +1399,8 @@ impl HpackDecoder {
                 prio_val.off = (prio_val.off as i32 + delta1) as u32;
             }
         }
-        (scratch.block_stamp, scratch.static_key, scratch.priority_val, scratch.never_indexed_mask) = (0, 0, prio_val, slot.never_indexed_mask);
+        (scratch.block_stamp, scratch.static_key, scratch.never_indexed_mask) = (0, 0, slot.never_indexed_mask);
+        scratch.set_priority_span(prio_val);
         if c1.2 && c2.2 {
             let mut fr = slot.fast_req;
             for s in [&mut fr.method, &mut fr.scheme, &mut fr.authority, &mut fr.path] {
@@ -1594,7 +1594,7 @@ impl HpackDecoder {
         }
     }
 
-    #[inline(never)]
+    #[inline(always)]
     fn try_decode_mru_tail_fast(cache: &DecCache, m: &MruHdr, block: &[u8], tv: usize, max_list: usize, scratch: &mut HeaderBlockScratch) -> Result<bool, H2Error> {
         if (m.flags & BF_TAIL_REG) != 0 && (scratch.block_stamp & !3) == m.stamp && ((m.flags & BF_REQ_VALID) == 0 || scratch.fast_req_valid) {
             let lb = block[tv];
@@ -1786,7 +1786,7 @@ impl HpackDecoder {
             }
             if let Some(parts) = scratch.block.inline_parts_mut() {
                 let (ibuf, ihdrs, mut reads_dyn, mut ins_mask, mut ni_mask, mut prio_val) = (parts.buf, parts.headers, false, 0u64, 0u64, SPAN_NONE);
-                let Self { dynamic, cache, dyn_gen, last_dec_sig, hash_seed, .. } = self;
+                let Self { dynamic, cache, dyn_gen, hash_seed, .. } = self;
                 let res: Result<(), H2Error> = (|| {
                     while pos < block.len() && hpos < max_fast_hdrs {
                         let bx = block[pos];
@@ -1867,14 +1867,15 @@ impl HpackDecoder {
                     return Err(Self::clear_err(scratch, e));
                 }
                 (*parts.buf_len, *parts.hdr_len, *parts.prov_packed) = (bpos, hpos, fm.prov);
-                (scratch.block_stamp, scratch.static_key, scratch.never_indexed_mask, scratch.priority_val) = (0, 0, ni_mask, prio_val);
+                (scratch.block_stamp, scratch.static_key, scratch.never_indexed_mask) = (0, 0, ni_mask);
+                (scratch.priority_off, scratch.priority_len) = (prio_val.off, prio_val.len as u16);
                 if pos == block.len() {
                     let prov = fm.prov;
                     let (freq, freq_ok) = fm.finish(&ibuf[..bpos], hpos);
                     (scratch.fast_req, scratch.fast_req_valid) = (freq, freq_ok);
                     if can_cache && hpos <= BLOCK_HDR_MAX && bpos <= BLOCK_DEC_MAX && !(reads_dyn && ins_mask != 0) {
                         scratch.block_stamp = Self::maybe_cache_decoded(
-                            (cache, hash_seed, last_dec_sig),
+                            (cache, hash_seed),
                             pre_wsig,
                             (block, &ibuf[..bpos], &ihdrs[..hpos]),
                             (*dyn_gen, prov, prio_val, scratch.fast_req),
@@ -1978,7 +1979,7 @@ impl HpackDecoder {
                 hdr_meta[hpos] = meta;
             }
             if is_prio {
-                record_priority_span(&mut scratch.priority_val, val_span);
+                scratch.record_priority_span(val_span);
             }
             if mode == 2 {
                 if hpos < BLOCK_HDR_MAX {
@@ -2007,10 +2008,10 @@ impl HpackDecoder {
                 }
             }
             let stamp = Self::maybe_cache_decoded(
-                (&mut self.cache, &mut self.hash_seed, &mut self.last_dec_sig),
+                (&mut self.cache, &mut self.hash_seed),
                 pre_wsig,
                 (block, scratch.buffer(), scratch.headers()),
-                (self.dyn_gen, prov, scratch.priority_val, scratch.fast_req),
+                (self.dyn_gen, prov, scratch.priority_span(), scratch.fast_req),
                 (reads_dyn, freq_ok, ni_mask, ins_mask, prev_pos),
                 (&hdr_wire_off[..hl], &hdr_name_wlen[..hl], &hdr_meta[..hl]),
             );
@@ -2024,14 +2025,14 @@ impl HpackDecoder {
 
     #[inline]
     fn maybe_cache_decoded(
-        (cache, hash_seed, last_dec_sig): (&mut Option<Box<DecCache>>, &mut u64, &mut u64), pre_wsig: Option<u64>, (block, ibuf, ihdrs): (&[u8], &[u8], &[SpanHeader]),
-        (dyn_gen, prov, prio_val, fast_req): (u64, u64, Span, FastReqCache), (reads_dyn, freq_ok, ni_mask, ins_mask, prev_pos): (bool, bool, u64, u64, usize), hdr_meta: (&[u16], &[u16], &[u8]),
+        (cache, hash_seed): (&mut Option<Box<DecCache>>, &mut u64), pre_wsig: Option<u64>, (block, ibuf, ihdrs): (&[u8], &[u8], &[SpanHeader]), (dyn_gen, prov, prio_val, fast_req): (u64, u64, Span, FastReqCache),
+        (reads_dyn, freq_ok, ni_mask, ins_mask, prev_pos): (bool, bool, u64, u64, usize), hdr_meta: (&[u16], &[u16], &[u8]),
     ) -> u64 {
         let hpos = ihdrs.len();
         let sig_slice = if hpos > 1 && prev_pos > 0 { &block[..prev_pos] } else { block };
         let exact_pre = if !reads_dyn && sig_slice.len() == block.len() { pre_wsig } else { None };
         let ssig_fn = |dkey, seed| if hpos > 1 && ins_mask == 0 { shape_sig(block, hpos, hdr_meta.0, hdr_meta.1, dkey, seed) } else { 0 };
-        if Self::try_admit_cache(cache, hash_seed, last_dec_sig, (dyn_gen, reads_dyn), sig_slice, exact_pre, ssig_fn) {
+        if Self::try_admit_cache(cache, hash_seed, (dyn_gen, reads_dyn), sig_slice, exact_pre, ssig_fn) {
             Self::cache_block_slot(cache, *hash_seed, pre_wsig, (block, ibuf, ihdrs), (dyn_gen, prov, prio_val, fast_req), (reads_dyn, freq_ok, ni_mask, ins_mask), Some(hdr_meta))
         } else {
             0
@@ -2039,14 +2040,16 @@ impl HpackDecoder {
     }
 
     #[inline]
-    fn try_admit_cache(
-        cache: &mut Option<Box<DecCache>>, hash_seed: &mut u64, last_dec_sig: &mut u64, (dyn_gen, reads_dyn): (u64, bool), sig_slice: &[u8], exact_pre: Option<u64>, ssig_fn: impl FnOnce(u64, u64) -> u64,
-    ) -> bool {
+    fn try_admit_cache(cache: &mut Option<Box<DecCache>>, hash_seed: &mut u64, (dyn_gen, reads_dyn): (u64, bool), sig_slice: &[u8], exact_pre: Option<u64>, ssig_fn: impl FnOnce(u64, u64) -> u64) -> bool {
         if *hash_seed == 0 {
             *hash_seed = next_seed64();
         }
         let (dkey, seed) = (if reads_dyn { dyn_gen } else { 0 }, *hash_seed);
         let sig = exact_pre.unwrap_or_else(|| wire_sig(sig_slice, dkey, seed));
-        admit_or_init_sig(cache, last_dec_sig, sig, ssig_fn(dkey, seed), |c| crate::get_or_alloc_boxed(c, || DecCache::new(seed)), |dc| (&mut dc.recent_exact, &mut dc.recent_shape))
+        let dc = crate::get_or_alloc_boxed(cache, || DecCache::new(seed));
+        let ssig = ssig_fn(dkey, seed);
+        let exact_hit = super::check_or_insert_recent(&mut dc.recent_exact, sig);
+        let shape_hit = ssig != 0 && super::check_or_insert_recent(&mut dc.recent_shape, ssig);
+        exact_hit || shape_hit
     }
 }

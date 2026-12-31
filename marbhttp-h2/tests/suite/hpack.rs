@@ -2349,3 +2349,50 @@ fn hpack_varied_pair_early_exit_and_error_preserve_prefix_hygiene() {
     dec.decode_into(&wire_a_tail, &mut sc_a, 16_384).unwrap();
     assert_scratch_eq(&sc_a, &slot_a_tail_hdrs);
 }
+
+#[test]
+fn hpack_encoder_mru4_multishape_exact_and_varied_splice_roundtrip() {
+    let (mut enc, mut dec, mut sc) = enc_dec_sc(4096);
+    let shapes: [(&[u8], &[u8]); 4] = [(b"application/json", b"no-store"), (b"text/html; charset=utf-8", b"public, max-age=60"), (b"text/plain", b"private"), (b"application/octet-stream", b"max-age=3600")];
+    let mut wire = Vec::new();
+    // Warm 4 alternating shapes and verify both exact hits and varied tail splices across 4 rounds.
+    for round in 0..4u32 {
+        for (i, &(ct, cc)) in shapes.iter().enumerate() {
+            let rid = format!("req-mru4-{i}-{round:02}");
+            let hdrs: [(&[u8], &[u8]); 4] = [(b":status", b"200"), (b"content-type", ct), (b"cache-control", cc), (b"x-request-id", rid.as_bytes())];
+            wire.clear();
+            enc.encode_into(&hdrs, &mut wire);
+            dec.decode_into(&wire, &mut sc, 16_384).unwrap();
+            assert_scratch_eq(&sc, &hdrs);
+        }
+    }
+
+    // Exercise H2Connection direct-claim varied outbound frame splice across 4 alternating response shapes + bounded SliceSink rollback.
+    let mut srv = H2Connection::new(H2Config::new().with_require_preface(false));
+    let mut out = Vec::new();
+    let mut sid = 1u32;
+    for round in 0..4u32 {
+        for (i, &(ct, cc)) in shapes.iter().enumerate() {
+            srv.feed_frame(&crate::req_f(sid, b"GET", b"/mru4", true)).unwrap();
+            let rid = format!("resp-mru4-{i}-{round:02}");
+            let resp: [(&[u8], &[u8]); 4] = [(b":status", b"200"), (b"content-type", ct), (b"cache-control", cc), (b"x-request-id", rid.as_bytes())];
+            out.clear();
+            let n = srv.send_response(sid, &resp, true, &mut out).unwrap();
+            assert_eq!(n, out.len());
+            // Also verify bounded SliceSink rollback on a tiny buffer when varied splice is hot.
+            if round == 3 && i == 0 {
+                let next_sid = sid + 2;
+                srv.feed_frame(&crate::req_f(next_sid, b"GET", b"/mru4", true)).unwrap();
+                let mut tiny = [0u8; 8];
+                let mut sink = SliceSink::new(&mut tiny);
+                assert_eq!(srv.send_response(next_sid, &resp, true, &mut sink), Err(H2Error::BufferTooSmall));
+                assert_eq!(sink.len(), 0);
+                let mut exact = vec![0u8; n];
+                let mut ok_sink = SliceSink::new(&mut exact);
+                assert_eq!(srv.send_response(next_sid, &resp, true, &mut ok_sink), Ok(n));
+                sid = next_sid;
+            }
+            sid += 2;
+        }
+    }
+}

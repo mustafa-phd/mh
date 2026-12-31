@@ -2,6 +2,7 @@
 -- Stage 1 proofs model protocol invariants in AnTT only; Rust/Rattle code
 -- parity requires Stage 2 verified .rt compilation under verification/rattle/.
 
+pub mod Prelude
 pub mod AntiSmuggling
 pub mod BodyCodecsLz77
 pub mod BodyDecompression

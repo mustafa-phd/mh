@@ -3,14 +3,14 @@
 //! An empty [`Extensions`] container occupies a single pointer word (`Option<Box<...>>`) and performs
 //! zero heap allocations until the first extension value is inserted.
 
-use alloc::{boxed::Box, vec::Vec};
+use alloc::boxed::Box;
 use core::{
     any::{Any, TypeId},
     fmt,
     hash::{Hash, Hasher},
 };
 
-use crate::arena::{find_empty_slot, KeyTable, INTMAP_EMPTY};
+use crate::arena::{find_empty_slot, KeyValTable, INTMAP_EMPTY};
 
 trait AnyClone: Any + Send + Sync {
     fn clone_box(&self) -> Box<dyn AnyClone>;
@@ -70,13 +70,13 @@ type ExtSlot = Option<(TypeId, Box<dyn AnyClone>)>;
 
 enum ExtensionsInner {
     Small { entries: [ExtSlot; SMALL_CAP], len: u8, seed: u64 },
-    Map { table: KeyTable<false>, entries: Vec<ExtSlot> },
+    Map(KeyValTable<ExtSlot>),
 }
 impl Clone for ExtensionsInner {
     fn clone(&self) -> Self {
         match self {
             Self::Small { entries, len, seed } => Self::Small { entries: core::array::from_fn(|i| entries[i].as_ref().map(|(tid, val)| (*tid, val.as_ref().clone_box()))), len: *len, seed: *seed },
-            Self::Map { table, entries } => Self::Map { table: table.clone(), entries: entries.iter().map(|s| s.as_ref().map(|(tid, val)| (*tid, val.as_ref().clone_box()))).collect() },
+            Self::Map(kv) => Self::Map(KeyValTable { table: kv.table.clone(), vals: kv.vals.iter().map(|s| s.as_ref().map(|(tid, val)| (*tid, val.as_ref().clone_box()))).collect() }),
         }
     }
 }
@@ -93,76 +93,57 @@ impl ExtensionsInner {
     fn len(&self) -> usize {
         match self {
             Self::Small { len, .. } => *len as usize,
-            Self::Map { table, .. } => table.len,
+            Self::Map(kv) => kv.len(),
         }
     }
     #[cold]
     #[inline(never)]
-    fn build_promoted_map(taken: &mut [ExtSlot; SMALL_CAP], seed: u64) -> (KeyTable<false>, Vec<ExtSlot>) {
-        let mut table = if seed != 0 { KeyTable::<false>::with_seed(seed) } else { KeyTable::<false>::new() };
-        let cap = 16usize;
-        let actual_seed = table.ensure_seed();
-        table.keys.resize(cap, INTMAP_EMPTY);
-        let mut map_entries: Vec<ExtSlot> = Vec::with_capacity(cap);
-        map_entries.resize_with(cap, || None);
+    fn build_promoted_map(taken: &mut [ExtSlot; SMALL_CAP], seed: u64) -> KeyValTable<ExtSlot> {
+        let mut kv = KeyValTable::with_capacity_with(16, seed, || None);
+        let actual_seed = kv.seed();
         for item in taken.iter_mut() {
             if let Some((tid, val)) = item.take() {
                 let h = hash_type_id(tid, actual_seed);
-                let slot = find_empty_slot::<false>(&table.keys, actual_seed, h);
-                table.keys[slot] = h;
-                table.len += 1;
-                map_entries[slot] = Some((tid, val));
+                let slot = find_empty_slot::<false>(&kv.table.keys, actual_seed, h);
+                kv.table.keys[slot] = h;
+                kv.table.len += 1;
+                kv.vals[slot] = Some((tid, val));
             }
         }
-        (table, map_entries)
+        kv
     }
     #[inline]
-    fn map_insert(table: &mut KeyTable<false>, entries: &mut Vec<ExtSlot>, tid: TypeId, val: Box<dyn AnyClone>) -> Option<Box<dyn AnyClone>> {
-        let (h, slot, existed) = Self::map_probe_or_grow(table, entries, tid);
+    fn map_insert(kv: &mut KeyValTable<ExtSlot>, tid: TypeId, val: Box<dyn AnyClone>) -> Option<Box<dyn AnyClone>> {
+        let (h, slot, existed) = Self::map_probe_or_grow(kv, tid);
         if existed {
-            entries[slot].replace((tid, val)).map(|(_, prev)| prev)
+            kv.vals[slot].replace((tid, val)).map(|(_, prev)| prev)
         } else {
-            table.keys[slot] = h;
-            table.len += 1;
-            entries[slot] = Some((tid, val));
+            kv.table.keys[slot] = h;
+            kv.table.len += 1;
+            kv.vals[slot] = Some((tid, val));
             None
         }
     }
-    #[cold]
-    #[inline(never)]
-    fn grow_map(table: &mut KeyTable<false>, entries: &mut Vec<Option<(TypeId, Box<dyn AnyClone>)>>) {
-        let new_cap = (table.keys.len() * 2).max(16);
-        let mut next_entries = Vec::with_capacity(new_cap);
-        next_entries.resize_with(new_cap, || None);
-        table.rehash_keys(|old_i, new_i| next_entries[new_i] = entries[old_i].take());
-        *entries = next_entries;
-    }
     #[inline(always)]
-    fn map_find(table: &KeyTable<false>, entries: &[Option<(TypeId, Box<dyn AnyClone>)>], tid: TypeId) -> Option<usize> {
-        if table.len == 0 {
+    fn map_find(kv: &KeyValTable<ExtSlot>, tid: TypeId) -> Option<usize> {
+        if kv.len() == 0 {
             return None;
         }
-        table.find_by(hash_type_id(tid, table.seed), |i| entries[i].as_ref().is_some_and(|e| e.0 == tid))
+        kv.find_by(hash_type_id(tid, kv.seed()), |e| e.as_ref().is_some_and(|e| e.0 == tid))
     }
     #[inline(always)]
-    fn map_probe_or_grow(table: &mut KeyTable<false>, entries: &mut Vec<Option<(TypeId, Box<dyn AnyClone>)>>, tid: TypeId) -> (u64, usize, bool) {
-        let h = hash_type_id(tid, table.ensure_seed());
-        let (slot, existed) = match table.probe_insert_by(h, |i| entries[i].as_ref().is_some_and(|e| e.0 == tid)) {
-            Some(found) => found,
-            None => {
-                Self::grow_map(table, entries);
-                (find_empty_slot::<false>(&table.keys, table.seed, h), false)
-            }
-        };
+    fn map_probe_or_grow(kv: &mut KeyValTable<ExtSlot>, tid: TypeId) -> (u64, usize, bool) {
+        let h = hash_type_id(tid, kv.ensure_seed());
+        let (slot, existed) = kv.probe_or_grow_with(h, || None, |src, dst, next| next[dst] = src.take(), |e| e.as_ref().is_some_and(|e| e.0 == tid));
         (h, slot, existed)
     }
     #[inline]
     fn get_any(&self, tid: TypeId) -> Option<&dyn Any> {
         match self {
             Self::Small { entries, len, .. } => entries[..*len as usize].iter().find_map(|s| s.as_ref().filter(|(id, _)| *id == tid).map(|(_, v)| v.as_ref().as_any())),
-            Self::Map { table, entries } => {
-                let i = Self::map_find(table, entries, tid)?;
-                entries[i].as_ref().map(|(_, v)| v.as_ref().as_any())
+            Self::Map(kv) => {
+                let i = Self::map_find(kv, tid)?;
+                kv.vals[i].as_ref().map(|(_, v)| v.as_ref().as_any())
             }
         }
     }
@@ -170,9 +151,9 @@ impl ExtensionsInner {
     fn get_any_mut(&mut self, tid: TypeId) -> Option<&mut dyn Any> {
         match self {
             Self::Small { entries, len, .. } => entries[..*len as usize].iter_mut().find_map(|s| s.as_mut().filter(|(id, _)| *id == tid).map(|(_, v)| v.as_mut().as_any_mut())),
-            Self::Map { table, entries } => {
-                let i = Self::map_find(table, entries, tid)?;
-                entries[i].as_mut().map(|(_, v)| v.as_mut().as_any_mut())
+            Self::Map(kv) => {
+                let i = Self::map_find(kv, tid)?;
+                kv.vals[i].as_mut().map(|(_, v)| v.as_mut().as_any_mut())
             }
         }
     }
@@ -180,7 +161,7 @@ impl ExtensionsInner {
     fn contains(&self, tid: TypeId) -> bool {
         match self {
             Self::Small { entries, len, .. } => entries[..*len as usize].iter().any(|s| s.as_ref().is_some_and(|(id, _)| *id == tid)),
-            Self::Map { table, entries } => Self::map_find(table, entries, tid).is_some(),
+            Self::Map(kv) => Self::map_find(kv, tid).is_some(),
         }
     }
     #[inline]
@@ -203,12 +184,12 @@ impl ExtensionsInner {
                 let s = *seed;
                 *len = 0;
                 let mut taken = core::mem::take(entries);
-                let (mut table, mut map_entries) = Self::build_promoted_map(&mut taken, s);
-                let prev = Self::map_insert(&mut table, &mut map_entries, tid, val);
-                *self = Self::Map { table, entries: map_entries };
+                let mut kv = Self::build_promoted_map(&mut taken, s);
+                let prev = Self::map_insert(&mut kv, tid, val);
+                *self = Self::Map(kv);
                 prev
             }
-            Self::Map { table, entries } => Self::map_insert(table, entries, tid, val),
+            Self::Map(kv) => Self::map_insert(kv, tid, val),
         }
     }
     #[inline]
@@ -219,8 +200,7 @@ impl ExtensionsInner {
                 let s = *seed;
                 *len = 0;
                 let mut taken = core::mem::take(entries);
-                let (table, map_entries) = Self::build_promoted_map(&mut taken, s);
-                *self = Self::Map { table, entries: map_entries };
+                *self = Self::Map(Self::build_promoted_map(&mut taken, s));
             }
         }
         match self {
@@ -237,16 +217,16 @@ impl ExtensionsInner {
                     val.as_mut().as_any_mut()
                 }
             }
-            Self::Map { table, entries } => {
-                let (h, slot, existed) = Self::map_probe_or_grow(table, entries, tid);
+            Self::Map(kv) => {
+                let (h, slot, existed) = Self::map_probe_or_grow(kv, tid);
                 if existed {
-                    let (_, val) = entries[slot].get_or_insert_with(|| (tid, make()));
+                    let (_, val) = kv.vals[slot].get_or_insert_with(|| (tid, make()));
                     val.as_mut().as_any_mut()
                 } else {
                     let val = make();
-                    let (_, val) = entries[slot].insert((tid, val));
-                    table.keys[slot] = h;
-                    table.len += 1;
+                    let (_, val) = kv.vals[slot].insert((tid, val));
+                    kv.table.keys[slot] = h;
+                    kv.table.len += 1;
                     val.as_mut().as_any_mut()
                 }
             }
@@ -274,10 +254,10 @@ impl ExtensionsInner {
                 }
                 None
             }
-            Self::Map { table, entries } => {
-                let i = Self::map_find(table, entries, tid)?;
-                let removed = entries[i].take().map(|(_, v)| v);
-                table.delete_at(i, |dst, src| entries[dst] = entries[src].take());
+            Self::Map(kv) => {
+                let i = Self::map_find(kv, tid)?;
+                let removed = kv.vals[i].take().map(|(_, v)| v);
+                kv.delete_at_take(i);
                 removed
             }
         }
@@ -292,11 +272,11 @@ impl ExtensionsInner {
                     drop(taken);
                 }
             }
-            Self::Map { table, entries } => {
-                if table.len > 0 {
-                    table.keys.fill(INTMAP_EMPTY);
-                    table.len = 0;
-                    for slot in entries.iter_mut() {
+            Self::Map(kv) => {
+                if kv.len() > 0 {
+                    kv.table.keys.fill(INTMAP_EMPTY);
+                    kv.table.len = 0;
+                    for slot in kv.vals.iter_mut() {
                         let _ = slot.take();
                     }
                 }
@@ -418,8 +398,8 @@ impl Extensions {
                     let _ = inner.insert_boxed(entry.0, entry.1);
                 }
             }
-            ExtensionsInner::Map { entries, .. } => {
-                for entry in entries.into_iter().flatten() {
+            ExtensionsInner::Map(kv) => {
+                for entry in kv.vals.into_iter().flatten() {
                     let _ = inner.insert_boxed(entry.0, entry.1);
                 }
             }

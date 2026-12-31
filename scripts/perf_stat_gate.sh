@@ -4,7 +4,9 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
-DEFAULT_BINS="allbench,bodybench,h2bench,h3bench"
+# shellcheck source=scripts/_bench_gate_common.sh
+. "${ROOT_DIR}/scripts/_bench_gate_common.sh"
+
 BINS_CSV="$DEFAULT_BINS"
 SAVE_BASELINE=""
 COMPARE_BASELINE=""
@@ -45,17 +47,10 @@ Options:
 EOF
 }
 
-require_val() {
-    if [ "$#" -lt 2 ] || [ -z "$2" ]; then
-        printf '[perf-stat] ERROR: %s requires a non-empty value\n' "$1" >&2
-        exit 2
-    fi
-}
-
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --bins)
-            require_val "$1" "${2:-}"
+            gate_require_val "perf-stat" "$1" "${2:-}"
             BINS_CSV="$2"
             shift 2
             ;;
@@ -64,7 +59,7 @@ while [ "$#" -gt 0 ]; do
             shift
             ;;
         --save-baseline)
-            require_val "$1" "${2:-}"
+            gate_require_val "perf-stat" "$1" "${2:-}"
             SAVE_BASELINE="$2"
             shift 2
             ;;
@@ -73,7 +68,7 @@ while [ "$#" -gt 0 ]; do
             shift
             ;;
         --compare-baseline)
-            require_val "$1" "${2:-}"
+            gate_require_val "perf-stat" "$1" "${2:-}"
             COMPARE_BASELINE="$2"
             shift 2
             ;;
@@ -82,7 +77,7 @@ while [ "$#" -gt 0 ]; do
             shift
             ;;
         --max-cycles-regression-pct)
-            require_val "$1" "${2:-}"
+            gate_require_val "perf-stat" "$1" "${2:-}"
             MAX_CYCLES_REG_PCT="$2"
             shift 2
             ;;
@@ -91,7 +86,7 @@ while [ "$#" -gt 0 ]; do
             shift
             ;;
         --max-miss-regression-pct)
-            require_val "$1" "${2:-}"
+            gate_require_val "perf-stat" "$1" "${2:-}"
             MAX_MISS_REG_PCT="$2"
             shift 2
             ;;
@@ -100,7 +95,7 @@ while [ "$#" -gt 0 ]; do
             shift
             ;;
         --min-ipc-drop-pct)
-            require_val "$1" "${2:-}"
+            gate_require_val "perf-stat" "$1" "${2:-}"
             MIN_IPC_DROP_PCT="$2"
             shift 2
             ;;
@@ -109,7 +104,7 @@ while [ "$#" -gt 0 ]; do
             shift
             ;;
         --repeat)
-            require_val "$1" "${2:-}"
+            gate_require_val "perf-stat" "$1" "${2:-}"
             REPEAT="$2"
             shift 2
             ;;
@@ -137,20 +132,7 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-IFS=',' read -r -a BINS <<< "$BINS_CSV"
-if [ "${#BINS[@]}" -eq 0 ]; then
-    printf '[perf-stat] ERROR: --bins cannot be empty\n' >&2
-    exit 2
-fi
-for b in "${BINS[@]}"; do
-    case "$b" in
-        allbench|bodybench|h2bench|h3bench) ;;
-        *)
-            printf '[perf-stat] ERROR: unsupported benchmark binary: %s (expected one of %s)\n' "$b" "$DEFAULT_BINS" >&2
-            exit 2
-            ;;
-    esac
-done
+gate_parse_bins "perf-stat" "$BINS_CSV"
 
 if [ -n "$COMPARE_BASELINE" ] && [ ! -f "$COMPARE_BASELINE" ]; then
     printf '[perf-stat] ERROR: baseline file not found: %s\n' "$COMPARE_BASELINE" >&2

@@ -1026,11 +1026,159 @@ impl<const MIX: bool> KeyTable<MIX> {
         self.delete_at_dyn(i, &mut on_shift);
     }
 }
-/// Seeded open-addressed index table backed by [`KeyTable<false>`] mapping 64-bit hashes to `u32` entry indices.
+/// Seeded open-addressed key-value slot table backed by [`KeyTable<false>`] and a parallel `Vec<V>`.
+#[derive(Clone, Debug)]
+pub(crate) struct KeyValTable<V> {
+    pub(crate) table: KeyTable<false>,
+    pub(crate) vals: Vec<V>,
+}
+impl<V> Default for KeyValTable<V> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl<V> KeyValTable<V> {
+    #[inline(always)]
+    pub(crate) const fn new() -> Self {
+        Self { table: KeyTable::new(), vals: Vec::new() }
+    }
+    #[inline(always)]
+    pub(crate) const fn with_seed(seed: u64) -> Self {
+        Self { table: KeyTable::with_seed(seed), vals: Vec::new() }
+    }
+    #[inline(always)]
+    pub(crate) const fn from_raw_seed(seed: u64) -> Self {
+        Self { table: KeyTable { keys: Vec::new(), len: 0, seed }, vals: Vec::new() }
+    }
+    #[inline]
+    pub(crate) fn with_capacity_fill(min_cap: usize, seed: u64, init: V) -> Self
+    where
+        V: Clone,
+    {
+        let cap = min_cap.next_power_of_two().max(16);
+        Self { table: KeyTable { keys: vec![INTMAP_EMPTY; cap], len: 0, seed }, vals: vec![init; cap] }
+    }
+    #[inline]
+    pub(crate) fn with_capacity_with(min_cap: usize, seed: u64, mut init: impl FnMut() -> V) -> Self {
+        let cap = min_cap.next_power_of_two().max(16);
+        let mut table = if seed != 0 { KeyTable::<false>::with_seed(seed) } else { KeyTable::<false>::new() };
+        let _ = table.ensure_seed();
+        table.keys.resize(cap, INTMAP_EMPTY);
+        let mut vals = Vec::with_capacity(cap);
+        vals.resize_with(cap, &mut init);
+        Self { table, vals }
+    }
+    #[inline(always)]
+    pub(crate) const fn len(&self) -> usize {
+        self.table.len
+    }
+    #[inline(always)]
+    pub(crate) const fn seed(&self) -> u64 {
+        self.table.seed
+    }
+    #[inline(always)]
+    pub(crate) fn ensure_seed(&mut self) -> u64 {
+        self.table.ensure_seed()
+    }
+    #[inline(always)]
+    pub(crate) fn is_unallocated(&self) -> bool {
+        self.table.keys.is_empty()
+    }
+    #[inline(always)]
+    pub(crate) fn find_by(&self, key: u64, mut eq: impl FnMut(&V) -> bool) -> Option<usize> {
+        let vals = &self.vals;
+        self.table.find_by(key, |slot| eq(&vals[slot]))
+    }
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn grow_fill(&mut self, empty: V)
+    where
+        V: Copy,
+    {
+        let mut next = vec![empty; (self.table.keys.len() * 2).max(16)];
+        let old = &self.vals;
+        self.table.rehash_keys(|old_i, new_i| next[new_i] = old[old_i]);
+        self.vals = next;
+    }
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn grow_with(&mut self, mut empty: impl FnMut() -> V, mut move_val: impl FnMut(&mut V, usize, &mut [V])) {
+        let new_cap = (self.table.keys.len() * 2).max(16);
+        let mut next = Vec::with_capacity(new_cap);
+        next.resize_with(new_cap, &mut empty);
+        let old = &mut self.vals;
+        self.table.rehash_keys(|old_i, new_i| move_val(&mut old[old_i], new_i, &mut next));
+        self.vals = next;
+    }
+    #[inline(always)]
+    pub(crate) fn probe_or_grow_fill(&mut self, key: u64, empty: V, mut eq: impl FnMut(&V) -> bool) -> (usize, bool)
+    where
+        V: Copy,
+    {
+        let vals = &self.vals;
+        match self.table.probe_insert_by(key, |s| eq(&vals[s])) {
+            Some(found) => found,
+            None => {
+                self.grow_fill(empty);
+                (find_empty_slot::<false>(&self.table.keys, self.table.seed, key), false)
+            }
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn probe_or_grow_with(&mut self, key: u64, empty: impl FnMut() -> V, move_val: impl FnMut(&mut V, usize, &mut [V]), mut eq: impl FnMut(&V) -> bool) -> (usize, bool) {
+        let vals = &self.vals;
+        match self.table.probe_insert_by(key, |s| eq(&vals[s])) {
+            Some(found) => found,
+            None => {
+                self.grow_with(empty, move_val);
+                (find_empty_slot::<false>(&self.table.keys, self.table.seed, key), false)
+            }
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn insert_new_fill(&mut self, key: u64, val: V, empty: V) -> usize
+    where
+        V: Copy,
+    {
+        let (slot, _) = self.probe_or_grow_fill(key, empty, |_| false);
+        self.table.keys[slot] = key;
+        self.table.len += 1;
+        self.vals[slot] = val;
+        slot
+    }
+    #[inline(always)]
+    pub(crate) fn delete_at_copy(&mut self, bucket: usize)
+    where
+        V: Copy,
+    {
+        let vals = &mut self.vals;
+        self.table.delete_at(bucket, |dst, src| vals[dst] = vals[src]);
+    }
+    #[inline(always)]
+    pub(crate) fn delete_at_take(&mut self, bucket: usize)
+    where
+        V: Default,
+    {
+        let vals = &mut self.vals;
+        self.table.delete_at(bucket, |dst, src| vals[dst] = core::mem::take(&mut vals[src]));
+    }
+    #[inline]
+    pub(crate) fn clear_fill(&mut self, empty: V)
+    where
+        V: Copy,
+    {
+        if self.table.len > 0 {
+            self.table.keys.fill(INTMAP_EMPTY);
+            self.table.len = 0;
+            self.vals.fill(empty);
+        }
+    }
+}
+/// Seeded open-addressed index table backed by [`KeyValTable<u32>`] mapping 64-bit hashes to `u32` entry indices.
 #[derive(Clone, Debug)]
 pub(crate) struct IndexTable {
-    table: KeyTable<false>,
-    indices: Vec<u32>,
+    inner: KeyValTable<u32>,
 }
 impl IndexTable {
     #[inline(always)]
@@ -1043,46 +1191,35 @@ impl IndexTable {
     }
     #[inline]
     pub(crate) fn new_seeded(seed: u64) -> Self {
-        Self { table: KeyTable { keys: Vec::new(), len: 0, seed }, indices: Vec::new() }
+        Self { inner: KeyValTable::from_raw_seed(seed) }
     }
     #[inline]
     pub(crate) fn with_capacity(min_cap: usize, seed: u64) -> Self {
-        let cap = min_cap.next_power_of_two().max(16);
-        Self { table: KeyTable { keys: vec![INTMAP_EMPTY; cap], len: 0, seed }, indices: vec![0u32; cap] }
+        Self { inner: KeyValTable::with_capacity_fill(min_cap, seed, 0u32) }
     }
     #[inline(always)]
     pub(crate) const fn seed(&self) -> u64 {
-        self.table.seed
+        self.inner.seed()
     }
     #[inline(always)]
     pub(crate) fn is_empty(&self) -> bool {
-        self.table.keys.is_empty()
+        self.inner.is_unallocated()
     }
     #[inline]
     pub(crate) fn find(&self, hash: u64, mut eq: impl FnMut(usize) -> bool) -> Option<usize> {
         let k = Self::sanitize_key(hash);
-        self.table.find_by(k, |slot| eq(self.indices[slot] as usize)).map(|slot| self.indices[slot] as usize)
+        self.inner.find_by(k, |&v| eq(v as usize)).map(|slot| self.inner.vals[slot] as usize)
     }
     #[inline]
     pub(crate) fn insert(&mut self, hash: u64, idx: usize, mut eq: impl FnMut(usize) -> bool) -> Result<usize, usize> {
         let k = Self::sanitize_key(hash);
-        let (slot, existed) = match self.table.probe_insert_by(k, |s| eq(self.indices[s] as usize)) {
-            Some(found) => found,
-            None => {
-                let mut next_indices = vec![0u32; (self.table.keys.len() * 2).max(16)];
-                let old_indices = &self.indices;
-                self.table.rehash_keys(|old_i, new_i| next_indices[new_i] = old_indices[old_i]);
-                self.indices = next_indices;
-                let s = find_empty_slot::<false>(&self.table.keys, self.table.seed, k);
-                (s, false)
-            }
-        };
+        let (slot, existed) = self.inner.probe_or_grow_fill(k, 0u32, |&v| eq(v as usize));
         if existed {
-            Ok(self.indices[slot] as usize)
+            Ok(self.inner.vals[slot] as usize)
         } else {
-            self.table.keys[slot] = k;
-            self.table.len += 1;
-            self.indices[slot] = idx as u32;
+            self.inner.table.keys[slot] = k;
+            self.inner.table.len += 1;
+            self.inner.vals[slot] = idx as u32;
             Err(idx)
         }
     }
@@ -2545,11 +2682,9 @@ impl<S: Lru4ArenaSlot, A: Copy, const SETS: usize, const SLOTS: usize> Lru4Secti
         }
         compact_vec_in_place(&mut self.buf, &mut buf_spans[..live]);
         compact_vec_in_place(&mut self.aux, &mut aux_spans[..live]);
-        for sp in &buf_spans[..live] {
-            self.slots[sp.idx as usize].set_buf_off(sp.off as usize);
-        }
-        for sp in &aux_spans[..live] {
-            self.slots[sp.idx as usize].set_aux_off(sp.off as usize);
+        for (bsp, asp) in buf_spans[..live].iter().zip(&aux_spans[..live]) {
+            self.slots[bsp.idx as usize].set_buf_off(bsp.off as usize);
+            self.slots[asp.idx as usize].set_aux_off(asp.off as usize);
         }
     }
     /// Ensures `need_bytes` and `need_aux` fit within `max_bytes`/`max_aux`, compacting if needed.

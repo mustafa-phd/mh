@@ -137,13 +137,28 @@ fn parse_cl_fast(vs: &[u8], max_cl: u64) -> Option<u64> {
     (vs.len().wrapping_sub(1) < 19).then(|| parse_cl_le19(vs).filter(|&v| v <= max_cl)).flatten()
 }
 #[inline(always)]
-fn match_conn_fast(v: &[u8]) -> u32 {
+fn match_conn_known(v: &[u8]) -> u32 {
     match v.len() {
         10 if (read_le_u64(v, 0) | 0x2020_2000_2020_2020) == _swar::pack8(b"keep-ali", 0) && (read_le_u16(v, 8) | 0x2020) == u16::from_le_bytes(*b"ve") => FS_KA,
         7 if eq_ascii_4(v, 0, b"upgr") && eq_ascii_4(v, 3, b"rade") => FS_CUPG,
         5 if (read_le_u32(v, 0) | 0x2020_2020) == u32::from_le_bytes(*b"clos") && (v[4] | 0x20) == b'e' => FS_CLOSE,
         _ => 0,
     }
+}
+#[inline(always)]
+fn match_conn_fast(v: &[u8]) -> Option<u32> {
+    let known = match_conn_known(v);
+    if known != 0 {
+        return Some(known);
+    }
+    match v.len() {
+        0 => return None,
+        4 if is_host_name_4(v, 0) => return None,
+        14 if _swar::is_content_length_14(v) => return None,
+        17 if _swar::is_transfer_encoding_17(v) => return None,
+        _ => {}
+    }
+    tchar_name_valid(v).then_some(0)
 }
 impl FramingState {
     #[doc = "Creates a request framing validator from `cfg`."]
@@ -202,11 +217,13 @@ impl FramingState {
                 }
                 true
             }
-            Connection => {
-                let b = match_conn_fast(vb);
-                self.flags |= b;
-                b != 0
-            }
+            Connection => match match_conn_fast(vb) {
+                Some(b) => {
+                    self.flags |= b;
+                    true
+                }
+                None => false,
+            },
             ContentLength => {
                 (self.flags & FS_CL) == 0
                     && (1..=19).contains(&vb.len())
@@ -468,9 +485,10 @@ impl FramingState {
             }
             10 => {
                 if pre.len() >= no + 10 && is_connection_name_10(pre, no) {
-                    let cb = (match_conn_fast(hdr.value.get(pre)?) >> 13) as u8;
-                    if (cb & FusedScan::FL_CONN_MASK) != 0 {
-                        scan.flags |= cb;
+                    if let Some(b) = match_conn_fast(hdr.value.get(pre)?)
+                        && (b & FS_CUPG) == 0
+                    {
+                        scan.flags |= (b >> 13) as u8;
                     } else {
                         scan.rem |= 1u64 << idx;
                     }
@@ -634,7 +652,7 @@ impl FramingState {
                         !crate::classify_known_header(t).is_some_and(|kh| matches!(kh, crate::KnownHeader::Host | crate::KnownHeader::ContentLength | crate::KnownHeader::TransferEncoding)),
                         ConnectionListsFramingHeader
                     );
-                    self.flags |= match_conn_fast(t);
+                    self.flags |= match_conn_known(t);
                 }
             }
             Upgrade => {
@@ -923,11 +941,10 @@ fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs
                     }
                 } else if nl == 10 {
                     if is_connection_name_10(c, 0) {
-                        let b = match_conn_fast(&buf[vo..ve]);
-                        if b == 0 {
+                        let Some(b) = match_conn_fast(&buf[vo..ve]) else {
                             bail_idx = idx;
                             break;
-                        }
+                        };
                         flags |= b;
                     }
                 } else {
@@ -957,7 +974,7 @@ fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs
                 } else {
                     let (c0, c1) = (chunk16(buf, no), chunk16(buf, no + nl - 16));
                     if TRUSTED {
-                        line_bad_acc |= (byte_mask_16(c0, b'_') | byte_mask_16(c1, b'_')) as u32;
+                        line_bad_acc |= u32::from(is_nonzero16(or16(us16(c0), us16(c1))));
                     } else {
                         name_bad_acc = or16(name_bad_acc, or16(bad_alnum(c0), bad_alnum(c1)));
                     }
@@ -1082,12 +1099,12 @@ fn scan_trusted_headers<const RESP: bool>(buf: &[u8], hs: &[Header], fr: &mut Fr
                 (fr.flags, fr.host_span) = (fr.flags | FS_HOST | FS_HOST_U, h.value);
                 continue;
             }
-            if nl == 10 && is_connection_name_10(buf, no) {
-                let b = match_conn_fast(&buf[vo..ve]);
-                if b != 0 {
-                    fr.flags |= b;
-                    continue;
-                }
+            if nl == 10
+                && is_connection_name_10(buf, no)
+                && let Some(b) = match_conn_fast(&buf[vo..ve])
+            {
+                fr.flags |= b;
+                continue;
             }
         }
         if crlf_bad {
@@ -1236,8 +1253,8 @@ pub(crate) fn finish_short_secure_headers(buf: &[u8], hdrs: &[Header], host: Opt
             10 => {
                 let no = h.name.off as usize;
                 if is_connection_name_10(buf, no) {
-                    let b = match_conn_fast(h.value.as_slice(buf));
-                    if (b & (FS_KA | FS_CLOSE)) == 0 {
+                    let b = match_conn_fast(h.value.as_slice(buf))?;
+                    if (b & FS_CUPG) != 0 {
                         return None;
                     }
                     flags |= b;

@@ -1,0 +1,36 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.web_security_cache_contracts.crate.given use
+    validate_csp_directive_name_slice-given,
+    validate_csp_wire_slice-given
+from Rattle.web_security_cache_contracts.specs use
+    all_csp_name_bytes,
+    all_csp_wire_bytes,
+    is_csp_name_byte_spec,
+    valid_csp_name_spec
+from RattleGenerated.Prelude use Some, drop, length, true, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?
+
+abbrev pub validate_csp_wire_slice {𝓁} : validate_csp_wire_slice-given {𝓁, _}
+validate_csp_wire_slice = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.n)
+    × (all_csp_wire_bytes (drop now.i now.buf.now) ≡ all_csp_wire_bytes now.buf.now)
+    × ((j : ℕ) → j < now.i → (b : ℕ) → get_elem? now.buf.now j ≡ Some b
+        → ((32 ≤ b) × (b ≤ 126)) ⊎ (b ≡ 9));
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub validate_csp_directive_name_slice {𝓁} : validate_csp_directive_name_slice-given {𝓁, _}
+validate_csp_directive_name_slice = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (1 ≤ now.n)
+    × (now.i ≤ now.n)
+    × (all_csp_name_bytes (drop now.i now.buf.now) ≡ valid_csp_name_spec now.buf.now)
+    × ((j : ℕ) → j < now.i → (b : ℕ) → get_elem? now.buf.now j ≡ Some b
+        → is_csp_name_byte_spec b ≡ true);
+  loop-i-measure = λ now. length now.buf - now.i;
+}

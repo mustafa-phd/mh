@@ -1,0 +1,9 @@
+from RattleGenerated.Prelude use Bool, List, [], cond, eqb, false, true, ℕ, ◌∷◌
+
+abbrev pub all_eq_to : ℕ → List ℕ → Bool
+all_eq_to _ [] = true
+all_eq_to v (x ∷ rest) = cond (eqb x v) (all_eq_to v rest) false
+
+abbrev pub all_equal_spec : List ℕ → Bool
+all_equal_spec [] = true
+all_equal_spec (x ∷ rest) = all_eq_to x rest

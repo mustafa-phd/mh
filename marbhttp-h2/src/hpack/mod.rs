@@ -71,8 +71,20 @@ const fn build_static_packed_buf() -> [u8; STATIC_ARENA_LEN + FIELD_BLOCK_INLINE
     }
     buf
 }
-pub(super) const STATIC_PACKED_BUF: &[u8; STATIC_ARENA_LEN + FIELD_BLOCK_INLINE_PAD] = &build_static_packed_buf();
-pub(super) static STATIC_META_U32: [u32; 64] = {
+#[repr(C, align(64))]
+pub(super) struct Aligned64<T>(pub(super) T);
+
+impl<T> core::ops::Deref for Aligned64<T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+const STATIC_PACKED_ALIGNED: Aligned64<[u8; STATIC_ARENA_LEN + FIELD_BLOCK_INLINE_PAD]> = Aligned64(build_static_packed_buf());
+pub(super) const STATIC_PACKED_BUF: &[u8; STATIC_ARENA_LEN + FIELD_BLOCK_INLINE_PAD] = &STATIC_PACKED_ALIGNED.0;
+pub(super) static STATIC_META_U32: Aligned64<[u32; 64]> = Aligned64({
     let (mut m, mut off, mut i) = ([0u32; 64], 0usize, 1usize);
     while i <= STATIC_RAW.len() {
         let (k, v) = STATIC_RAW[i - 1];
@@ -92,7 +104,7 @@ pub(super) static STATIC_META_U32: [u32; 64] = {
         i += 1;
     }
     m
-};
+});
 /// All 61 RFC 7541 Appendix A static table entries (1-based index `i` maps to `STATIC_TABLE[i - 1]`).
 pub const STATIC_TABLE: [(&[u8], &[u8]); 61] = {
     let (mut t, mut off, mut i) = ([(&[] as &[u8], &[] as &[u8]); 61], 0usize, 0usize);
@@ -243,7 +255,7 @@ const fn static_name_slot(name: &[u8]) -> usize {
     (((((name[0] as u32) | ((name[1] as u32) << 8) | ((name[l - 2] as u32) << 16) | ((name[l - 1] as u32) << 24)) ^ ((l as u32) << 5)).wrapping_mul(1429) >> 14) & 127) as usize
 }
 
-static STATIC_NAME_HASH: [u8; 128] = {
+static STATIC_NAME_HASH: Aligned64<[u8; 128]> = Aligned64({
     let (mut t, mut i) = ([0u8; 128], 14usize);
     while i < STATIC_LEN {
         let s = static_name_slot(STATIC_RAW[i].0);
@@ -252,7 +264,7 @@ static STATIC_NAME_HASH: [u8; 128] = {
         i += 1;
     }
     t
-};
+});
 
 #[inline]
 fn find_static_pseudo(name: &[u8], value: &[u8]) -> Option<(usize, bool)> {
@@ -362,15 +374,15 @@ macro_rules! impl_lru4_arena_slot {
 pub(super) use impl_lru4_arena_slot;
 
 pub(super) const BLOCK_HDR_MAX: usize = 64;
-pub(super) const CACHE_SETS: usize = 16;
+pub(super) const CACHE_SETS: usize = 8;
 pub(super) const CACHE_WAYS: usize = 4;
 pub(super) const CACHE_SLOTS: usize = CACHE_SETS * CACHE_WAYS;
 pub(super) const DEC_CACHE_SETS: usize = CACHE_SETS;
 pub(super) const DEC_CACHE_SLOTS: usize = DEC_CACHE_SETS * CACHE_WAYS;
-pub(super) const CACHE_RECENT_LEN: usize = 128;
+pub(super) const CACHE_RECENT_LEN: usize = 64;
 
 #[inline(always)]
-fn check_or_insert_recent(table: &mut [u16; CACHE_RECENT_LEN], sig: u64) -> bool {
+pub(super) fn check_or_insert_recent(table: &mut [u16; CACHE_RECENT_LEN], sig: u64) -> bool {
     let tag = ((sig ^ (sig >> 32)) as u16) | 1;
     let base = (((sig >> 16) as usize) & ((CACHE_RECENT_LEN / 2) - 1)) * 2;
     if table[base] == tag || table[base + 1] == tag {

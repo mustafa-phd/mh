@@ -1160,3 +1160,43 @@ fn vec_flush_sink_atomic_rollback_and_failed_flush_no_stale_bytes() {
     sw.comment(b"fresh").unwrap();
     assert_eq!(sw.into_inner().out, b": fresh\n");
 }
+
+#[cfg(feature = "alloc")]
+#[test]
+fn codec_body_multi_frame_reuse_and_trailers() {
+    use marbhttp_body::{
+        Body, BodyFrame, BrotliDecoder, BrotliEncoder, CodecBody, CompressionLevel, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, IterBody, ZlibDecoder, ZlibEncoder, ZstdDecoder, ZstdEncoder,
+    };
+
+    let payload: Vec<u8> = (0..4096usize).map(|i| ((i.wrapping_mul(37) ^ (i >> 3)) & 0xFF) as u8).collect();
+    let chunks: Vec<Result<BodyFrame<Vec<u8>, &'static str>, core::convert::Infallible>> =
+        payload.chunks(113).map(|c| Ok(BodyFrame::Data(c.to_vec()))).chain(core::iter::once(Ok(BodyFrame::Trailers("x-trailer=ok")))).collect();
+
+    fn roundtrip<E: marbhttp_body::StreamCodec, D: marbhttp_body::StreamCodec>(chunks: &[Result<BodyFrame<Vec<u8>, &'static str>, core::convert::Infallible>], enc: E, dec: D, expected: &[u8]) {
+        let enc_body = CodecBody::<_, _, 64>::new(IterBody::new(chunks.iter().cloned()), enc);
+        let mut dec_body = CodecBody::<_, _, 64>::new(enc_body, dec);
+        let mut out = Vec::new();
+        let mut data_frames = 0usize;
+        let mut trailers = Vec::new();
+        while let Some(frame) = dec_body.next_frame().unwrap() {
+            match frame {
+                BodyFrame::Data(d) => {
+                    assert!(!d.is_empty());
+                    data_frames += 1;
+                    out.extend_from_slice(&d);
+                }
+                BodyFrame::Trailers(t) => trailers.push(t),
+            }
+        }
+        assert!(dec_body.is_end_stream());
+        assert!(data_frames > 10, "expected multi-frame streaming with OUT=64, got {data_frames}");
+        assert_eq!(out, expected);
+        assert_eq!(trailers, vec!["x-trailer=ok"]);
+    }
+
+    roundtrip(&chunks, GzipEncoder::new(), GzipDecoder::new(), &payload);
+    roundtrip(&chunks, DeflateEncoder::new(), DeflateDecoder::new(), &payload);
+    roundtrip(&chunks, ZlibEncoder::new(), ZlibDecoder::new(), &payload);
+    roundtrip(&chunks, BrotliEncoder::with_level(CompressionLevel::Default), BrotliDecoder::new(), &payload);
+    roundtrip(&chunks, ZstdEncoder::new(), ZstdDecoder::new(), &payload);
+}

@@ -1,0 +1,6 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "http1_framing_contracts",
+    visibility = ["//visibility:public"],
+)

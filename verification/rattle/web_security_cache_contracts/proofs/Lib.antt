@@ -1,0 +1,75 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, has_some
+from Rattle.web_security_cache_contracts.crate.needs use
+    validate_csp_directive_name_slice-returns-clause-clean-goal,
+    validate_csp_directive_name_slice-returns-clause-exact-goal,
+    validate_csp_wire_slice-returns-clause-clean-goal,
+    validate_csp_wire_slice-returns-clause-exact-goal
+from Rattle.web_security_cache_contracts.specs use
+    all_csp_name_bytes,
+    all_csp_wire_bytes,
+    is_csp_name_byte_spec,
+    is_csp_wire_byte
+from RattleGenerated.Prelude use List, Some, drop, false, length, true, ℕ, ◌<◌, ◌≡◌
+from native.List use elements, get_elem?, lengths
+
+pub csp_wire_step_ok :
+    (xs : List ℕ) (i b : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some b
+    → is_csp_wire_byte b ≡ true
+    → all_csp_wire_bytes (drop i xs) ≡ all_csp_wire_bytes (drop (suc i) xs)
+csp_wire_step_ok xs i b hlt hget hok = grind (drop_next xs i b hget, hok)
+
+pub csp_wire_step_bad :
+    (xs : List ℕ) (i b : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some b
+    → is_csp_wire_byte b ≡ false
+    → all_csp_wire_bytes (drop i xs) ≡ false
+csp_wire_step_bad xs i b hlt hget hbad = grind (drop_next xs i b hget, hbad)
+
+pub csp_name_step_ok :
+    (xs : List ℕ) (i b : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some b
+    → is_csp_name_byte_spec b ≡ true
+    → all_csp_name_bytes (drop i xs) ≡ all_csp_name_bytes (drop (suc i) xs)
+csp_name_step_ok xs i b hlt hget hok = grind (drop_next xs i b hget, hok)
+
+pub csp_name_step_bad :
+    (xs : List ℕ) (i b : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some b
+    → is_csp_name_byte_spec b ≡ false
+    → all_csp_name_bytes (drop i xs) ≡ false
+csp_name_step_bad xs i b hlt hget hbad = grind (drop_next xs i b hget, hbad)
+
+pub ruleset default_tactic = (
+    auto, with_elements, with_lists, elements, lengths, at_bound, drop_next, has_some,
+    csp_wire_step_ok, csp_wire_step_bad, csp_name_step_ok, csp_name_step_bad
+)
+
+pub validate_csp_wire_slice-returns-clause-clean {𝓁} :
+    validate_csp_wire_slice-returns-clause-clean-goal {𝓁}
+validate_csp_wire_slice-returns-clause-clean known _ j hlt b hget =
+  grind (elements, lengths, known.loop-i.invariant.3 j hlt b hget)
+
+pub validate_csp_wire_slice-returns-clause-exact {𝓁} :
+    validate_csp_wire_slice-returns-clause-exact-goal {𝓁}
+validate_csp_wire_slice-returns-clause-exact known =
+  grind (default_tactic, known.loop-i.invariant)
+
+pub validate_csp_directive_name_slice-returns-clause-clean {𝓁} :
+    validate_csp_directive_name_slice-returns-clause-clean-goal {𝓁}
+validate_csp_directive_name_slice-returns-clause-clean known _ j hlt b hget =
+  grind (elements, lengths, known.loop-i.invariant.4 j hlt b hget)
+
+pub validate_csp_directive_name_slice-returns-clause-exact {𝓁} :
+    validate_csp_directive_name_slice-returns-clause-exact-goal {𝓁}
+validate_csp_directive_name_slice-returns-clause-exact known =
+  grind (default_tactic, known.loop-i.invariant)

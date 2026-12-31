@@ -100,3 +100,63 @@ pub fn apply_window_updates_batch(initial_cur: u32, incs: &[u32]) -> Option<u32>
     }
     Some(cur)
 }
+
+/// Models `marbhttp-h2/src/frame.rs::STREAM_ID_MASK` (`1..=0x7FFF_FFFF` non-zero 31-bit stream ID).
+#[total]
+pub fn is_valid_h2_stream_id(stream_id: u32) -> bool
+    ensures { stream_id ≡ 0 → result ≡ false }
+    ensures { 2147483647 < stream_id → result ≡ false }
+    ensures { 1 ≤ stream_id → stream_id ≤ 2147483647 → result ≡ true }
+{
+    stream_id >= 1 && stream_id <= 2147483647
+}
+
+/// Enforces RFC 9113 §6.5.2 `SETTINGS_MAX_FRAME_SIZE` bounds (`16_384..=16_777_215`).
+#[total]
+pub fn is_valid_h2_max_frame_size(val: u32) -> bool
+    ensures { val < 16384 → result ≡ false }
+    ensures { 16777215 < val → result ≡ false }
+    ensures { 16384 ≤ val → val ≤ 16777215 → result ≡ true }
+{
+    val >= 16384 && val <= 16777215
+}
+
+/// Enforces RFC 9113 §6.5.2 `SETTINGS_INITIAL_WINDOW_SIZE` upper bound (`<= 2^31 - 1`).
+#[total]
+pub fn is_valid_h2_initial_window_size(val: u32) -> bool
+    ensures { val ≤ 2147483647 → result ≡ true }
+    ensures { 2147483647 < val → result ≡ false }
+{
+    val <= 2147483647
+}
+
+/// Models `marbhttp-h2/src/conn/settings.rs::update_connect_protocol` (RFC 8441 §3):
+/// value must be `0` or `1`, and once enabled cannot transition back to `0`.
+#[total]
+pub fn update_h2_connect_protocol(already_enabled: bool, val: u32) -> Option<bool>
+    ensures { 1 < val → result ≡ None }
+    ensures { already_enabled ≡ true → val ≡ 0 → result ≡ None }
+    ensures { val ≡ 1 → result ≡ Some true }
+    ensures { already_enabled ≡ false → val ≡ 0 → result ≡ Some false }
+{
+    if val > 1 || (val == 0 && already_enabled) {
+        None
+    } else {
+        Some(already_enabled || val == 1)
+    }
+}
+
+/// Enforces RFC 9113 §5.1.2 `SETTINGS_MAX_CONCURRENT_STREAMS` admission (`active < max_concurrent`).
+#[total]
+pub fn h2_stream_cap_admit(active: u32, max_concurrent: u32) -> Option<u32>
+    requires { active ≤ max_concurrent }
+    ensures { active ≡ max_concurrent → result ≡ None }
+    ensures { active < max_concurrent → result ≡ Some (active + 1) }
+{
+    if active == max_concurrent {
+        None
+    } else {
+        Some(active + 1)
+    }
+}
+

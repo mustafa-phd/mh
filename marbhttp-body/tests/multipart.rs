@@ -1635,3 +1635,92 @@ fn multipart_body_latches_error_and_reports_not_end_stream() {
     assert!(matches!(err2, MultipartBodyError::Multipart(MultipartError::InvalidRange)));
     assert!(!body.is_end_stream());
 }
+
+#[test]
+fn utf8_filename_single_pass_boundaries_and_rollback() {
+    use marbhttp_body::SliceSink;
+
+    fn expected_utf8_header(boundary: &[u8], name: &[u8], filename: &str) -> Vec<u8> {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let mut out = Vec::new();
+        out.extend_from_slice(b"--");
+        out.extend_from_slice(boundary);
+        out.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"");
+        out.extend_from_slice(name);
+        out.extend_from_slice(b"\"; filename=\"");
+        for &b in filename.as_bytes() {
+            out.push(if matches!(b, 0x20..=0x7E) && b != b'"' && b != b'\\' { b } else { b'_' });
+        }
+        out.extend_from_slice(b"\"; filename*=UTF-8''");
+        for &b in filename.as_bytes() {
+            let attr = b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~');
+            if attr {
+                out.push(b);
+            } else {
+                out.push(b'%');
+                out.push(HEX[(b >> 4) as usize]);
+                out.push(HEX[(b & 0x0F) as usize]);
+            }
+        }
+        out.extend_from_slice(b"\r\n\r\n");
+        out
+    }
+
+    let boundary = b"utf8-sp-bnd";
+    let exact_256 = format!("pre_{}{}", "é", "a".repeat(254)); // suffix after "pre_" is 2 + 254 = 256 bytes
+    let over_256 = format!("pre_{}{}", "é", "a".repeat(255)); // suffix after "pre_" is 2 + 255 = 257 bytes
+    let long_utf8 = format!("p_{}", "€".repeat(120)); // suffix is 360 bytes (> 256)
+    let cases = ["plain-ascii.txt", "café.txt", "prefix_café \"a\"\\b€🎉.pdf", exact_256.as_str(), over_256.as_str(), long_utf8.as_str()];
+
+    for &fname in &cases {
+        let expected = expected_utf8_header(boundary, b"file", fname);
+
+        // 1. TestSink matches reference byte-for-byte.
+        let mut enc = MultipartEncoder::new(boundary).unwrap();
+        let mut wire = TestSink(Vec::new());
+        let n = enc.start_form_part_utf8(b"file", Some(fname), None, [], &mut wire).unwrap();
+        assert_eq!(n, expected.len());
+        assert_eq!(wire.0.as_slice(), expected.as_slice(), "mismatch for filename len={}", fname.len());
+
+        // 2. Exact-capacity SliceSink succeeds, 1-byte-short SliceSink rolls back atomically.
+        let mut exact_buf = vec![0u8; expected.len()];
+        let mut enc_exact = MultipartEncoder::new(boundary).unwrap();
+        let n2 = enc_exact.start_form_part_utf8(b"file", Some(fname), None, [], &mut SliceSink::new(&mut exact_buf)).unwrap();
+        assert_eq!(n2, expected.len());
+        assert_eq!(exact_buf, expected);
+
+        let mut short_buf = vec![0u8; expected.len() - 1];
+        let mut enc_short = MultipartEncoder::new(boundary).unwrap();
+        let err = enc_short.start_form_part_utf8(b"file", Some(fname), None, [], &mut SliceSink::new(&mut short_buf));
+        assert_eq!(err, Err(MultipartError::SinkOverflow));
+        assert_eq!(enc_short.wire_written(), 0);
+    }
+
+    // 3. CTL bytes in filename are rejected cleanly on both short and long filenames.
+    for bad in ["bad\rname.txt", "bad\nname.txt", "bad\0name.txt", "bad\x7fname.txt", &format!("{}é\r\n", "a".repeat(300))] {
+        let mut enc = MultipartEncoder::new(boundary).unwrap();
+        assert_eq!(enc.start_form_part_utf8(b"f", Some(bad), None, [], &mut TestSink(Vec::new())), Err(MultipartError::InvalidField));
+        assert_eq!(enc.wire_written(), 0);
+    }
+
+    // 4. Round-trip encoded UTF-8 parts through BodyMultipart::collect_all and MultipartReader::collect_all.
+    #[cfg(feature = "std")]
+    {
+        use marbhttp_body::{BodyMultipart, Full, MultipartReader};
+        let mut enc = MultipartEncoder::new(boundary).unwrap();
+        let mut full_wire = Vec::new();
+        for &fname in &["café.txt", long_utf8.as_str()] {
+            enc.start_form_part_utf8(b"upload", Some(fname), Some(b"application/octet-stream"), [], &mut full_wire).unwrap();
+            enc.write_body(b"payload", &mut full_wire).unwrap();
+        }
+        enc.finish(&mut full_wire).unwrap();
+
+        let from_body = BodyMultipart::<_, _, 64>::from_boundary(Full::new(full_wire.as_slice()), boundary, MultipartConfig::new()).unwrap().collect_all(16 * 1024).unwrap();
+        let from_reader = MultipartReader::<_, _, 64>::from_boundary(std::io::Cursor::new(full_wire.as_slice()), boundary, MultipartConfig::new()).unwrap().collect_all(16 * 1024).unwrap();
+        assert_eq!(from_body.len(), 2);
+        assert_eq!(from_body, from_reader);
+        assert_eq!(from_body[0].filename_str(), Some("café.txt"));
+        assert_eq!(from_body[1].filename_str(), Some(long_utf8.as_str()));
+        assert_eq!(from_body[1].body, b"payload");
+    }
+}

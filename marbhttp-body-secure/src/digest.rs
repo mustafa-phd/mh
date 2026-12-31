@@ -26,35 +26,16 @@ use marbhttp_body::SizeHint;
 use marbhttp_header_secure::base64;
 use marbhttp_header_secure::digest::{ContentDigest, DigestEntry, ReprDigest};
 
-/// Errors returned when parsing expected RFC 9530 digests or verifying a streamed body.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum DigestVerifyError {
-    /// Header contained no supported cryptographic digest algorithm (`sha-256` or `sha-512`).
-    NoSupportedAlgorithm,
-    /// Base64 value in the RFC 9530 digest header was malformed.
-    InvalidBase64,
-    /// Decoded digest byte length did not match the algorithm's required output size.
-    InvalidDigestLength,
-    /// Computed body digest did not match the expected RFC 9530 header value.
-    DigestMismatch,
-    /// Underlying body stream errored before RFC 9530 digest verification could complete at EOF.
-    StreamAborted,
-}
-
-impl fmt::Display for DigestVerifyError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match *self {
-            Self::NoSupportedAlgorithm => "RFC 9530 digest header contains no supported algorithm (sha-256 or sha-512)",
-            Self::InvalidBase64 => "RFC 9530 digest header contains invalid Base64",
-            Self::InvalidDigestLength => "RFC 9530 digest value length does not match algorithm",
-            Self::DigestMismatch => "computed body digest does not match RFC 9530 digest header",
-            Self::StreamAborted => "underlying body stream aborted before RFC 9530 digest verification completed",
-        })
+marbhttp_body::define_body_error!(
+    #[doc = "Errors returned when parsing expected RFC 9530 digests or verifying a streamed body."]
+    DigestVerifyError {
+        NoSupportedAlgorithm => "RFC 9530 digest header contains no supported algorithm (sha-256 or sha-512)",
+        InvalidBase64 => "RFC 9530 digest header contains invalid Base64",
+        InvalidDigestLength => "RFC 9530 digest value length does not match algorithm",
+        DigestMismatch => "computed body digest does not match RFC 9530 digest header",
+        StreamAborted => "underlying body stream aborted before RFC 9530 digest verification completed",
     }
-}
-
-impl core::error::Error for DigestVerifyError {}
+);
 
 /// Constant-time byte-slice equality comparison (no early exit on mismatch).
 #[inline(never)]

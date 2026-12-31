@@ -135,24 +135,41 @@ impl RedirectSanitizeConfig {
     }
 }
 
-#[inline(always)]
-fn default_port_for_scheme(scheme: &[u8]) -> Option<u16> {
-    if eq_ascii_ci_fast(scheme, b"http") || eq_ascii_ci_fast(scheme, b"ws") {
-        Some(80)
-    } else if eq_ascii_ci_fast(scheme, b"https") || eq_ascii_ci_fast(scheme, b"wss") {
-        Some(443)
-    } else {
-        None
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SchemeKind {
+    Http,
+    Https,
+    Other,
+}
+
+impl SchemeKind {
+    #[inline(always)]
+    fn classify(scheme: &[u8]) -> Self {
+        match scheme.len() {
+            2 if eq_ascii_ci_fast(scheme, b"ws") => Self::Http,
+            3 if eq_ascii_ci_fast(scheme, b"wss") => Self::Https,
+            4 if eq_ascii_ci_fast(scheme, b"http") => Self::Http,
+            5 if eq_ascii_ci_fast(scheme, b"https") => Self::Https,
+            _ => Self::Other,
+        }
+    }
+
+    #[inline(always)]
+    const fn default_port(self) -> Option<u16> {
+        match self {
+            Self::Http => Some(80),
+            Self::Https => Some(443),
+            Self::Other => None,
+        }
+    }
+
+    #[inline(always)]
+    const fn is_secure(self) -> bool {
+        matches!(self, Self::Https)
     }
 }
 
-#[inline(always)]
-fn is_secure_scheme(scheme: &[u8]) -> bool {
-    eq_ascii_ci_fast(scheme, b"https") || eq_ascii_ci_fast(scheme, b"wss")
-}
-
-/// Extracts the normalized [`UriOrigin`] (`scheme`, `host`, effective `port`) from an absolute URI byte slice.
-pub fn parse_uri_origin(raw: &[u8]) -> Result<UriOrigin<'_>, RedirectError> {
+fn parse_uri_origin_with_kind(raw: &[u8]) -> Result<(UriOrigin<'_>, SchemeKind), RedirectError> {
     ensure!(!raw.is_empty(), RedirectError::EmptyUri);
     let colon = crate::_swar::find_byte_swar(raw, b':').ok_or(RedirectError::MissingScheme)?;
     let scheme = &raw[..colon];
@@ -165,17 +182,24 @@ pub fn parse_uri_origin(raw: &[u8]) -> Result<UriOrigin<'_>, RedirectError> {
             auth_end = i;
             break;
         }
+        // Reject userinfo (`user:pass@host`) in redirect origin comparison in the same pass.
+        ensure!(b != b'@', RedirectError::InvalidUri);
     }
     let auth_raw = &after[..auth_end];
     ensure!(!auth_raw.is_empty(), RedirectError::InvalidUri);
-    // Reject userinfo (`user:pass@host`) in redirect origin comparison to prevent credential confusion.
-    ensure!(crate::_swar::find_byte_swar(auth_raw, b'@').is_none(), RedirectError::InvalidUri);
     // Reject control bytes (including CR, LF, NUL, DEL) and ASCII space in the URI tail (path/query/fragment).
-    ensure!(!after[auth_end..].iter().any(|&b| b <= 0x20 || b == 0x7F), RedirectError::InvalidUri);
+    ensure!(crate::value_uri_ref_free(&after[auth_end..]), RedirectError::InvalidUri);
     let auth = uri::parse_authority_bytes(auth_raw).map_err(|_| RedirectError::InvalidUri)?;
     let host = auth.host.as_slice(auth_raw);
-    let port = auth.port.or_else(|| default_port_for_scheme(scheme));
-    Ok(UriOrigin { scheme, host, port })
+    let kind = SchemeKind::classify(scheme);
+    let port = auth.port.or_else(|| kind.default_port());
+    Ok((UriOrigin { scheme, host, port }, kind))
+}
+
+/// Extracts the normalized [`UriOrigin`] (`scheme`, `host`, effective `port`) from an absolute URI byte slice.
+#[inline]
+pub fn parse_uri_origin(raw: &[u8]) -> Result<UriOrigin<'_>, RedirectError> {
+    parse_uri_origin_with_kind(raw).map(|(origin, _)| origin)
 }
 
 /// Returns `true` if `from_uri` and `to_uri` share the exact same RFC 6454 origin (scheme, host, and effective port).
@@ -192,9 +216,9 @@ pub fn is_scheme_downgrade(from_uri: &[u8], to_uri: &[u8]) -> Result<bool, Redir
 
 /// Classifies the security relationship between `from_uri` and `to_uri`.
 pub fn classify_redirect(from_uri: &[u8], to_uri: &[u8]) -> Result<RedirectRelation, RedirectError> {
-    let from = parse_uri_origin(from_uri)?;
-    let to = parse_uri_origin(to_uri)?;
-    if is_secure_scheme(from.scheme) && !is_secure_scheme(to.scheme) {
+    let (from, from_kind) = parse_uri_origin_with_kind(from_uri)?;
+    let (to, to_kind) = parse_uri_origin_with_kind(to_uri)?;
+    if from_kind.is_secure() && !to_kind.is_secure() {
         return Ok(RedirectRelation::SchemeDowngrade);
     }
     if eq_ascii_ci_fast(from.scheme, to.scheme) && eq_ascii_ci_fast(from.host, to.host) && from.port == to.port {
@@ -241,8 +265,11 @@ pub fn strip_redirect_body_headers(headers: &mut HeaderMap) {
 /// Formats the RFC 9110 §7.2 `Host` header value for `to_uri` into `out`, omitting default ports
 /// (`80` for `http`/`ws`, `443` for `https`/`wss`).
 pub fn format_host_for_uri<S: ByteSink + ?Sized>(to_uri: &[u8], out: &mut S) -> Result<usize, RedirectError> {
-    let origin = parse_uri_origin(to_uri)?;
-    let explicit_port = origin.port.filter(|&p| Some(p) != default_port_for_scheme(origin.scheme));
+    let (origin, kind) = parse_uri_origin_with_kind(to_uri)?;
+    let explicit_port = origin.port.filter(|&p| Some(p) != kind.default_port());
+    if out.is_unbounded() {
+        out.reserve(origin.host.len().saturating_add(6));
+    }
     write_atomic(out, |s| {
         s.try_extend_from_slice(origin.host)?;
         if let Some(port) = explicit_port {
@@ -256,8 +283,8 @@ pub fn format_host_for_uri<S: ByteSink + ?Sized>(to_uri: &[u8], out: &mut S) -> 
 /// Replaces the `Host` header in `headers` with the authority derived from `to_uri` (omitting default ports).
 #[cfg(feature = "alloc")]
 pub fn update_redirect_host_header(headers: &mut HeaderMap, to_uri: &[u8]) -> Result<(), RedirectError> {
-    let origin = parse_uri_origin(to_uri)?;
-    let explicit_port = origin.port.filter(|&p| Some(p) != default_port_for_scheme(origin.scheme));
+    let (origin, kind) = parse_uri_origin_with_kind(to_uri)?;
+    let explicit_port = origin.port.filter(|&p| Some(p) != kind.default_port());
     if let Some(port) = explicit_port {
         let mut stack = [0u8; 264];
         let mut sink = crate::SliceSink::new(&mut stack);

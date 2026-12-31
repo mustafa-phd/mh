@@ -2,8 +2,8 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.multipart_contracts.crate.given use validate_boundary_slice-given
-from Rattle.multipart_contracts.specs use all_printable_ascii, is_valid_boundary_spec
-from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
+from Rattle.multipart_contracts.specs use all_bchars, is_bchar_spec, is_valid_boundary_spec
+from RattleGenerated.Prelude use Some, drop, length, true, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
 from native.List use get_elem?
 
 abbrev pub validate_boundary_slice {𝓁} : validate_boundary_slice-given {𝓁, _}
@@ -14,8 +14,8 @@ validate_boundary_slice = record {
     × (now.n ≤ 70)
     × (now.i ≤ now.n)
     × (get_elem? now.boundary.now (now.n - 1) ≢ Some 32)
-    × (all_printable_ascii (drop now.i now.boundary.now) ≡ is_valid_boundary_spec now.boundary.now)
+    × (all_bchars (drop now.i now.boundary.now) ≡ is_valid_boundary_spec now.boundary.now)
     × ((j : ℕ) → j < now.i →
-        (b : ℕ) → get_elem? now.boundary.now j ≡ Some b → (32 ≤ b) × (b ≤ 126));
+        (b : ℕ) → get_elem? now.boundary.now j ≡ Some b → is_bchar_spec b ≡ true);
   loop-i-measure = λ now. length now.boundary - now.i;
 }

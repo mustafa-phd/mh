@@ -856,8 +856,8 @@ impl SecureOutboundPolicy for SecureEncodePolicy {
         check_outbound_trailer_dual(count, total_bytes, name, value, has_us, self.limits, [Some(allowlist), self.allowlist_ref()])
     }
 }
-macro_rules! impl_secure_encoder { ($name:ident, $alias:ident, $inner:ident, $doc:literal, const_fns: [ $($cf:ident($($cp:ident: $ct:ty),*) -> $cr:ty : $cdoc:literal => $cb:expr;)* ] methods: [ $($mf:ident $([$($mg:tt)*])? (&mut $ms:ident $(, $mp:ident: $mt:ty)*) -> $mr:ty : $mdoc:literal => $mb:expr;)* ] $(extra: { $($extra:tt)* })?) => {
-        #[doc = $doc] #[repr(transparent)] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct $name<P = SC>(marbhttp_body::$inner<P>); #[doc = "Alias for [`Self`]."] pub type $alias<P = SC> = $name<P>;
+macro_rules! impl_secure_encoder { ($name:ident, $alias:ident, $doc:literal, const_fns: [ $($cf:ident($($cp:ident: $ct:ty),*) -> $cr:ty : $cdoc:literal => $cb:expr;)* ] methods: [ $($mf:ident $([$($mg:tt)*])? (&mut $ms:ident $(, $mp:ident: $mt:ty)*) -> $mr:ty : $mdoc:literal => $mb:expr;)* ] $(extra: { $($extra:tt)* })?) => {
+        #[doc = $doc] #[repr(transparent)] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct $name<P = SC>(marbhttp_body::$name<P>); #[doc = "Alias for [`Self`]."] pub type $alias<P = SC> = $name<P>;
         impl $name<SC> {
             $(#[doc = $cdoc] #[inline(always)] pub const fn $cf($($cp: $ct),*) -> $cr { $cb })*
             #[doc = "Restricts emitted trailer names (case-insensitively) to `allowlist`, returning `Err(EncodeError::ForbiddenTrailer)` if more than [`MAX_CUSTOM_ALLOWLIST`] (16) custom names are supplied."]
@@ -901,10 +901,10 @@ macro_rules! impl_secure_encoder { ($name:ident, $alias:ident, $inner:ident, $do
             }
             #[doc = "Transitions this encoder into finished state and returns a policy-enforcing [`ResumableTrailerEncoder`]."] #[inline] pub fn resumable_trailers<'a>(&mut self, trailers: &'a [(&'a [u8], &'a [u8])]) -> Result<ResumableTrailerEncoder<'a, P>, EncodeError> { self.0.resumable_trailers(trailers) }
             $(#[doc = $mdoc] #[inline] pub fn $mf $(<$($mg)*>)? (&mut $ms $(, $mp: $mt)*) -> $mr { $mb })* $($($extra)*)? } }; }
-impl_secure_encoder!(ChunkedEncoder, SecureChunkedEncoder, ChunkedEncoder, "Stateful, zero-allocation secure HTTP/1.1 chunked encoder enforcing RFC 9110 §6.5.1 forbidden trailer checks and optional allowlist.",
+impl_secure_encoder!(ChunkedEncoder, SecureChunkedEncoder, "Stateful, zero-allocation secure HTTP/1.1 chunked encoder enforcing RFC 9110 §6.5.1 forbidden trailer checks and optional allowlist.",
         const_fns: [ new() -> Self : "Creates a new secure chunked encoder with default [`SecureBodyConfig`]." => Self::with_config(SC::new()); with_config(config: SC) -> Self : "Creates a new secure chunked encoder enforcing `config`." => Self(marbhttp_body::ChunkedEncoder::with_policy(config)); ]
         methods: [ reset(&mut self) -> () : "Resets the encoder for reuse on a new message while preserving config and allowlist." => self.0.reset(); write_chunk[S: ByteSink + ?Sized](&mut self, data: &[u8], out: &mut S) -> Result<usize, EncodeError> : "Encodes `data` as one chunk frame into `out`, returning wire bytes written." => self.0.write_chunk(data, out); ]);
-impl_secure_encoder!(BodyEncoder, SecureBodyEncoder, BodyEncoder, "Unified, stack-allocated secure outbound HTTP/1.1 body encoder enforcing RFC 9110 §6.5.1 trailer policy and optional allowlist.",
+impl_secure_encoder!(BodyEncoder, SecureBodyEncoder, "Unified, stack-allocated secure outbound HTTP/1.1 body encoder enforcing RFC 9110 §6.5.1 trailer policy and optional allowlist.",
         const_fns: [
             new(framing: Framing) -> Self : "Creates a new unified secure body encoder for `framing` with default [`SecureBodyConfig`]." => Self::with_config(framing, SC::new()); with_config(framing: Framing, config: SC) -> Self : "Creates a new unified secure body encoder for `framing` enforcing `config`." => Self(marbhttp_body::BodyEncoder::with_policy(framing, config));
             for_response(version: u8, status: u16, method: RequestMethod, content_length: Option<u64>) -> Result<Self, EncodeError> : "Derives RFC 9112 outbound response framing and constructs a secure [`BodyEncoder`] with default config." => Self::for_response_with_config(version, status, method, content_length, SC::new()); for_response_with_config(version: u8, status: u16, method: RequestMethod, content_length: Option<u64>, config: SC) -> Result<Self, EncodeError> : "Derives RFC 9112 outbound response framing and constructs a secure [`BodyEncoder`] enforcing `config`." => match marbhttp_body::BodyEncoder::for_response_with_policy(version, status, method, content_length, config) { Ok(enc) => Ok(Self(enc)), Err(e) => Err(e) };

@@ -281,151 +281,7 @@ pub fn sanitize_hop_by_hop(headers: &mut HeaderMap, keep_te_trailers: bool) {
         headers.maybe_compact();
     }
 }
-#[derive(Clone, Debug)]
-enum SmallBytes<const N: usize> {
-    Inline { buf: [u8; N], len: u8 },
-    Heap(Vec<u8>),
-}
-impl<const N: usize> SmallBytes<N> {
-    #[inline(always)]
-    fn from_slice(s: &[u8]) -> Self {
-        if s.len() <= N {
-            let mut buf = [0u8; N];
-            buf[..s.len()].copy_from_slice(s);
-            Self::Inline { buf, len: s.len() as u8 }
-        } else {
-            Self::Heap(s.to_vec())
-        }
-    }
-    #[inline(always)]
-    fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Inline { buf, len } => &buf[..*len as usize],
-            Self::Heap(v) => v,
-        }
-    }
-    #[inline(always)]
-    fn set(&mut self, s: &[u8]) {
-        if s.len() <= N {
-            match self {
-                Self::Inline { buf, len } => {
-                    buf[..s.len()].copy_from_slice(s);
-                    *len = s.len() as u8;
-                }
-                Self::Heap(_) => *self = Self::from_slice(s),
-            }
-        } else if let Self::Heap(v) = self {
-            v.clear();
-            v.extend_from_slice(s);
-        } else {
-            *self = Self::Heap(s.to_vec());
-        }
-    }
-}
-impl<const N: usize> PartialEq for SmallBytes<N> {
-    #[inline(always)]
-    fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}
-impl<const N: usize> Eq for SmallBytes<N> {}
-struct SmallBytesSink<const N: usize>(SmallBytes<N>);
-impl<const N: usize> SmallBytesSink<N> {
-    #[inline(always)]
-    fn new() -> Self {
-        Self(SmallBytes::Inline { buf: [0u8; N], len: 0 })
-    }
-    #[inline(always)]
-    fn into_inner(self) -> SmallBytes<N> {
-        self.0
-    }
-    #[cold]
-    #[inline(never)]
-    fn spill_with(&mut self, extra: usize, s: &[u8]) {
-        match &mut self.0 {
-            SmallBytes::Heap(v) => {
-                if extra > s.len() {
-                    v.reserve(extra);
-                }
-                v.extend_from_slice(s);
-            }
-            SmallBytes::Inline { buf, len } => {
-                let cur = *len as usize;
-                let mut v = Vec::with_capacity(cur.saturating_add(extra.max(s.len())).max(N * 2));
-                v.extend_from_slice(&buf[..cur]);
-                v.extend_from_slice(s);
-                self.0 = SmallBytes::Heap(v);
-            }
-        }
-    }
-}
-impl<const N: usize> ByteSink for SmallBytesSink<N> {
-    #[inline(always)]
-    fn try_push(&mut self, b: u8) -> Result<(), crate::SinkOverflow> {
-        match &mut self.0 {
-            SmallBytes::Inline { buf, len } if (*len as usize) < N => {
-                buf[*len as usize] = b;
-                *len += 1;
-            }
-            SmallBytes::Heap(v) => v.push(b),
-            _ => self.spill_with(1, &[b]),
-        }
-        Ok(())
-    }
-    #[inline(always)]
-    fn try_extend_from_slice(&mut self, s: &[u8]) -> Result<(), crate::SinkOverflow> {
-        match &mut self.0 {
-            SmallBytes::Inline { buf, len } if (*len as usize) + s.len() <= N => {
-                let l = *len as usize;
-                buf[l..l + s.len()].copy_from_slice(s);
-                *len = (l + s.len()) as u8;
-            }
-            SmallBytes::Heap(v) => v.extend_from_slice(s),
-            _ => self.spill_with(s.len(), s),
-        }
-        Ok(())
-    }
-    #[inline(always)]
-    fn try_claim_slice(&mut self, extra: usize) -> Option<&mut [u8]> {
-        match &mut self.0 {
-            SmallBytes::Inline { buf, len } if (*len as usize).saturating_add(extra) <= N => {
-                let s = *len as usize;
-                *len = (s + extra) as u8;
-                Some(&mut buf[s..s + extra])
-            }
-            _ => None,
-        }
-    }
-    #[inline(always)]
-    fn len(&self) -> usize {
-        self.0.as_slice().len()
-    }
-    #[inline(always)]
-    fn truncate(&mut self, new_len: usize) {
-        match &mut self.0 {
-            SmallBytes::Inline { len, .. } => {
-                if new_len < *len as usize {
-                    *len = new_len as u8;
-                }
-            }
-            SmallBytes::Heap(v) => v.truncate(new_len),
-        }
-    }
-    #[inline(always)]
-    fn is_unbounded(&self) -> bool {
-        true
-    }
-    #[inline(always)]
-    fn reserve(&mut self, additional: usize) {
-        match &mut self.0 {
-            SmallBytes::Inline { len, .. } if (*len as usize).saturating_add(additional) > N => {
-                self.spill_with(additional, b"");
-            }
-            SmallBytes::Heap(v) => v.reserve(additional),
-            _ => {}
-        }
-    }
-}
+type SmallBytes<const N: usize> = crate::sink::StackSpillBuf<N>;
 #[doc = "Owned HTTP/1.x request head builder backed by [`HeaderMap`] and lazily boxed [`Extensions`]."]
 #[derive(Clone, Debug)]
 pub struct RequestHead {
@@ -456,7 +312,7 @@ impl RequestHead {
     }
     #[inline]
     fn build_target_from_uri(method: &[u8], builder: &UriBuilder<'_>, cfg: &SecureConfig) -> Result<SmallBytes<64>, SecureError> {
-        let mut sink = SmallBytesSink::<64>::new();
+        let mut sink = SmallBytes::<64>::new();
         let (len, form) = builder.write_into_with_form(&mut sink).map_err(|_| SecureError::MalformedRequestTarget)?;
         ensure!(len <= cfg.max_target && u32::try_from(len).is_ok(), SecureError::TargetTooLarge);
         let form_ok = match form {
@@ -465,7 +321,7 @@ impl RequestHead {
             crate::uri::TargetForm::Asterisk => method == b"OPTIONS",
         };
         ensure!(form_ok, SecureError::MalformedRequestTarget);
-        Ok(sink.into_inner())
+        Ok(sink)
     }
     #[doc = "Creates a new HTTP/1.1 request head from `method` and a validated [`UriBuilder`]."]
     #[inline]
@@ -521,10 +377,9 @@ impl RequestHead {
     #[doc = "Resolves an RFC 3986 §5.2 redirect `location` against the current request target, validates it against `cfg`, and updates this request head's target atomically."]
     pub fn resolve_redirect_target(&mut self, location: &[u8], cfg: &SecureConfig) -> Result<(), SecureError> {
         let cur = self.target.as_slice();
-        let mut sink = SmallBytesSink::<64>::new();
-        if cur.first() == Some(&b'/') { crate::uri::resolve_origin_redirect_into(cur, location, &mut sink) } else { crate::uri::resolve_reference_into(cur, location, &mut sink) }
+        let mut resolved = SmallBytes::<64>::new();
+        if cur.first() == Some(&b'/') { crate::uri::resolve_origin_redirect_into(cur, location, &mut resolved) } else { crate::uri::resolve_reference_into(cur, location, &mut resolved) }
             .map_err(|_| SecureError::MalformedRequestTarget)?;
-        let resolved = sink.into_inner();
         Self::validate_req_target(self.method.as_slice(), resolved.as_slice(), cfg)?;
         self.target = resolved;
         Ok(())

@@ -1225,12 +1225,15 @@ pub use qlog::*;
 pub use qpack::*;
 pub use quic::*;
 #[cfg(feature = "quinn")]
-pub use quinn_async::{QuinnH3BidiStream, QuinnH3Connection, QuinnH3Error, QuinnH3RecvStream, QuinnH3RequestHeaders, QuinnH3ResponseHeaders, QuinnH3SendStream, QuinnH3StreamFrame, QuinnH3UniStream};
+pub use quinn_async::{
+    QuinnH3BidiStream, QuinnH3Capsule, QuinnH3Connection, QuinnH3Error, QuinnH3RecvStream, QuinnH3RequestHeaders, QuinnH3ResponseHeaders, QuinnH3SendStream, QuinnH3StreamFrame, QuinnH3UniStream,
+    QuinnH3WebTransportBidiStream, QuinnH3WebTransportUniSendStream, QuinnH3WebTransportUniStream,
+};
 #[cfg(feature = "tokio-quiche")]
 pub use transport::TokioQuicheTransport;
 pub use transport::{H3TransportDriver, QuicTransport, TransportEvent};
 #[cfg(feature = "quinn-proto")]
-pub use transport::{QuinnProtoError, QuinnProtoTransport};
+pub use transport::{QuinnProtoError, QuinnProtoTransmit, QuinnProtoTransport};
 pub use validate::{validate_h3_request, validate_h3_response, validate_h3_response_with_priority, validate_h3_trailers, validate_h3_trailers_allowlist, Framing, H3RequestHead, H3ResponseHead, RequestMethod};
 pub use varint::*;
 pub use webtransport::*;

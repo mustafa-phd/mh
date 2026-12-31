@@ -492,12 +492,12 @@ fn parse_node(s: &[u8]) -> Result<Node<'_>, ForwardedError> {
     }
     parse_node_ipv4_slow(s)
 }
-fn parse_forwarded_step<'a>(s: &'a [u8], allow_comma: bool) -> Result<(ForwardedElement<'a>, Option<&'a [u8]>), ForwardedError> {
+#[inline(always)]
+fn scan_forwarded_params<'a>(s: &'a [u8], allow_comma: bool, mut on_param: impl FnMut(&'a [u8], &'a [u8], bool) -> Result<(), ForwardedError>) -> Result<Option<&'a [u8]>, ForwardedError> {
     let mut i = skip_ows(s, 0);
     if i == s.len() || (allow_comma && s[i] == b',') {
         return Err(ForwardedError::Empty);
     }
-    let mut el = ForwardedElement::empty();
     loop {
         i = skip_ows(s, i);
         let ks = i;
@@ -516,6 +516,22 @@ fn parse_forwarded_step<'a>(s: &'a [u8], allow_comma: bool) -> Result<(Forwarded
             ensure!(i > vs, ForwardedError::InvalidSyntax);
             (&s[vs..i], false)
         };
+        on_param(key, val, had_esc)?;
+        i = skip_ows(s, i);
+        if i == s.len() {
+            return Ok(None);
+        }
+        if allow_comma && s[i] == b',' {
+            return Ok(Some(&s[i + 1..]));
+        }
+        ensure!(s[i] == b';', ForwardedError::InvalidSyntax);
+        i += 1;
+        ensure!(i < s.len(), ForwardedError::InvalidSyntax);
+    }
+}
+fn parse_forwarded_step<'a>(s: &'a [u8], allow_comma: bool) -> Result<(ForwardedElement<'a>, Option<&'a [u8]>), ForwardedError> {
+    let mut el = ForwardedElement::empty();
+    let rest = scan_forwarded_params(s, allow_comma, |key, val, had_esc| {
         match (key.len(), key[0] | 0x20) {
             (2, b'b') if (key[1] | 0x20) == b'y' => {
                 bail_if!(el.by.is_some() || had_esc, ForwardedError::InvalidSyntax);
@@ -545,17 +561,9 @@ fn parse_forwarded_step<'a>(s: &'a [u8], allow_comma: bool) -> Result<(Forwarded
                 el.extension_count += 1;
             }
         }
-        i = skip_ows(s, i);
-        if i == s.len() {
-            return Ok((el, None));
-        }
-        if allow_comma && s[i] == b',' {
-            return Ok((el, Some(&s[i + 1..])));
-        }
-        ensure!(s[i] == b';', ForwardedError::InvalidSyntax);
-        i += 1;
-        ensure!(i < s.len(), ForwardedError::InvalidSyntax);
-    }
+        Ok(())
+    })?;
+    Ok((el, rest))
 }
 impl<'a> ForwardedElement<'a> {
     #[doc = "Creates an empty [`ForwardedElement`] for builder-style construction before encoding."]
@@ -969,30 +977,9 @@ fn parse_node_with_ip(s: &[u8]) -> Result<(Node<'_>, Option<core::net::IpAddr>),
 }
 
 fn parse_forwarded_elem_for_ip(s: &[u8]) -> Result<(Option<NodeId<'_>>, Option<core::net::IpAddr>), ForwardedError> {
-    let mut i = skip_ows(s, 0);
-    if i == s.len() {
-        return Err(ForwardedError::Empty);
-    }
     let (mut has_by, mut has_host, mut has_proto, mut ext_cnt) = (false, false, false, 0usize);
     let (mut for_id, mut for_ip) = (None, None);
-    loop {
-        i = skip_ows(s, i);
-        let ks = i;
-        i = scan_tchar_end(s, i);
-        ensure!(i > ks && i < s.len() && s[i] == b'=', ForwardedError::InvalidSyntax);
-        let key = &s[ks..i];
-        i += 1;
-        ensure!(i < s.len(), ForwardedError::InvalidSyntax);
-        let (val, had_esc) = if s[i] == b'"' {
-            let (inner, next, esc) = scan_quoted_checked(s, i + 1, is_bad_ascii_qbyte, ForwardedError::InvalidSyntax, ForwardedError::InvalidSyntax)?;
-            i = next;
-            (inner, esc)
-        } else {
-            let vs = i;
-            i = scan_tchar_end(s, i);
-            ensure!(i > vs, ForwardedError::InvalidSyntax);
-            (&s[vs..i], false)
-        };
+    let _ = scan_forwarded_params(s, false, |key, val, had_esc| {
         match (key.len(), key[0] | 0x20) {
             (2, b'b') if (key[1] | 0x20) == b'y' => {
                 bail_if!(has_by || had_esc, ForwardedError::InvalidSyntax);
@@ -1020,14 +1007,9 @@ fn parse_forwarded_elem_for_ip(s: &[u8]) -> Result<(Option<NodeId<'_>>, Option<c
                 ext_cnt += 1;
             }
         }
-        i = skip_ows(s, i);
-        if i == s.len() {
-            return Ok((for_id, for_ip));
-        }
-        ensure!(s[i] == b';', ForwardedError::InvalidSyntax);
-        i += 1;
-        ensure!(i < s.len(), ForwardedError::InvalidSyntax);
-    }
+        Ok(())
+    })?;
+    Ok((for_id, for_ip))
 }
 
 /// Validates all elements across multiple RFC 7239 `Forwarded` header values in a single zero-allocation pass

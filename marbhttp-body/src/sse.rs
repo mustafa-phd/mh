@@ -843,48 +843,35 @@ pub trait SseStreamEncoder {
     #[doc = "Resets the encoder for a new stream."]
     fn reset(&mut self);
 }
-impl<P: SseEncodePolicy> SseStreamEncoder for SseEncoder<P> {
-    #[inline]
-    fn data<S: ByteSink + ?Sized>(&mut self, d: &[u8], o: &mut S) -> Result<usize, SE> {
-        SseEncoder::data(self, d, o)
-    }
-    #[inline]
-    fn event<S: ByteSink + ?Sized>(&mut self, t: &[u8], o: &mut S) -> Result<usize, SE> {
-        SseEncoder::event(self, t, o)
-    }
-    #[inline]
-    fn id<S: ByteSink + ?Sized>(&mut self, i: &[u8], o: &mut S) -> Result<usize, SE> {
-        SseEncoder::id(self, i, o)
-    }
-    #[inline]
-    fn retry<S: ByteSink + ?Sized>(&mut self, m: u64, o: &mut S) -> Result<usize, SE> {
-        SseEncoder::retry(self, m, o)
-    }
-    #[inline]
-    fn comment<S: ByteSink + ?Sized>(&mut self, t: &[u8], o: &mut S) -> Result<usize, SE> {
-        SseEncoder::comment(self, t, o)
-    }
-    #[inline]
-    fn keep_alive<S: ByteSink + ?Sized>(&mut self, o: &mut S) -> Result<usize, SE> {
-        SseEncoder::keep_alive(self, o)
-    }
-    #[inline]
-    fn end_event<S: ByteSink + ?Sized>(&mut self, o: &mut S) -> Result<usize, SE> {
-        SseEncoder::end_event(self, o)
-    }
-    #[inline]
-    fn encode_event<S: ByteSink + ?Sized>(&mut self, e: &SseEvent<'_>, o: &mut S) -> Result<usize, SE> {
-        SseEncoder::encode_event(self, e, o)
-    }
-    #[inline(always)]
-    fn wire_written(&self) -> u64 {
-        SseEncoder::wire_written(self)
-    }
-    #[inline(always)]
-    fn reset(&mut self) {
-        SseEncoder::reset(self)
-    }
+#[doc(hidden)]
+#[macro_export]
+macro_rules! impl_sse_stream_encoder {
+    (impl $(<$($g:ident $(: $b:path)?),*>)? for $ty:ty => |$s:ident| $target:expr) => {
+        impl $(<$($g $(: $b)?),*>)? $crate::sse::SseStreamEncoder for $ty {
+            #[inline(always)]
+            fn data<S: $crate::ByteSink + ?Sized>(&mut self, payload: &[u8], out: &mut S) -> Result<usize, $crate::sse::SseError> { let $s = self; $target.data(payload, out) }
+            #[inline(always)]
+            fn event<S: $crate::ByteSink + ?Sized>(&mut self, name: &[u8], out: &mut S) -> Result<usize, $crate::sse::SseError> { let $s = self; $target.event(name, out) }
+            #[inline(always)]
+            fn id<S: $crate::ByteSink + ?Sized>(&mut self, id: &[u8], out: &mut S) -> Result<usize, $crate::sse::SseError> { let $s = self; $target.id(id, out) }
+            #[inline(always)]
+            fn retry<S: $crate::ByteSink + ?Sized>(&mut self, ms: u64, out: &mut S) -> Result<usize, $crate::sse::SseError> { let $s = self; $target.retry(ms, out) }
+            #[inline(always)]
+            fn comment<S: $crate::ByteSink + ?Sized>(&mut self, text: &[u8], out: &mut S) -> Result<usize, $crate::sse::SseError> { let $s = self; $target.comment(text, out) }
+            #[inline(always)]
+            fn keep_alive<S: $crate::ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, $crate::sse::SseError> { let $s = self; $target.keep_alive(out) }
+            #[inline(always)]
+            fn end_event<S: $crate::ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, $crate::sse::SseError> { let $s = self; $target.end_event(out) }
+            #[inline(always)]
+            fn encode_event<S: $crate::ByteSink + ?Sized>(&mut self, event: &$crate::sse::SseEvent<'_>, out: &mut S) -> Result<usize, $crate::sse::SseError> { let $s = self; $target.encode_event(event, out) }
+            #[inline(always)]
+            fn wire_written(&self) -> u64 { let $s = self; $target.wire_written() }
+            #[inline(always)]
+            fn reset(&mut self) { let $s = self; $target.reset() }
+        }
+    };
 }
+impl_sse_stream_encoder!(impl<P: SseEncodePolicy> for SseEncoder<P> => |s| s);
 #[cfg(feature = "alloc")]
 #[doc = "Owned WHATWG §9.2 Server-Sent Event assembled by [`SseEventDecoder`]."]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -1261,13 +1248,75 @@ impl<R, D: SseStreamDecoder, const BUF: usize> SseReader<R, D, BUF> {
         self.decoder.retry()
     }
 }
+#[cfg(feature = "alloc")]
+trait SsePullSource {
+    type Error: From<SE>;
+    fn maybe_reset(&mut self) {}
+    fn buffered(&self) -> &[u8];
+    fn advance(&mut self, n: usize);
+    fn refill(&mut self, cap: usize) -> Result<bool, Self::Error>;
+}
+#[cfg(feature = "alloc")]
+fn sse_next_event_into<S: SsePullSource, D: SseStreamDecoder>(src: &mut S, decoder: &mut D, done: &mut bool, out: &mut OwnedSseEvent) -> Result<bool, S::Error> {
+    if *done {
+        return Ok(false);
+    }
+    let cap = decoder.config().max_line_bytes.saturating_add(4);
+    loop {
+        src.maybe_reset();
+        let (dispatched, consumed) = decoder.step_into(src.buffered(), out)?;
+        src.advance(consumed);
+        if dispatched {
+            return Ok(true);
+        }
+        if !src.refill(cap)? {
+            decoder.finish_eof()?;
+            *done = true;
+            return Ok(false);
+        }
+    }
+}
+#[cfg(feature = "std")]
+impl<R: std::io::Read, const BUF: usize> SsePullSource for crate::io::BufferedReaderCore<R, BUF> {
+    type Error = SseReadError;
+    #[inline(always)]
+    fn maybe_reset(&mut self) {
+        crate::io::BufferedReaderCore::maybe_reset(self);
+    }
+    #[inline(always)]
+    fn buffered(&self) -> &[u8] {
+        crate::io::BufferedReaderCore::buffered(self)
+    }
+    #[inline(always)]
+    fn advance(&mut self, n: usize) {
+        crate::io::BufferedReaderCore::advance(self, n, true);
+    }
+    #[inline]
+    fn refill(&mut self, cap: usize) -> Result<bool, Self::Error> {
+        crate::io::BufferedReaderCore::refill(self, cap, SseReadError::Io, || SseReadError::Sse(SE::LineTooLong))
+    }
+}
+#[cfg(feature = "alloc")]
+impl<B: crate::Body> SsePullSource for crate::body::BodyPullBuf<B> {
+    type Error = BodySseError<B::Error>;
+    #[inline(always)]
+    fn buffered(&self) -> &[u8] {
+        self.active_slice()
+    }
+    #[inline(always)]
+    fn advance(&mut self, n: usize) {
+        crate::body::BodyPullBuf::advance(self, n, true);
+    }
+    #[inline]
+    fn refill(&mut self, cap: usize) -> Result<bool, Self::Error> {
+        crate::body::BodyPullBuf::refill(self, cap, 0).map_err(|e| match e {
+            crate::body::PullRefillError::Body(e) => BodySseError::Body(e),
+            crate::body::PullRefillError::BufferFull => BodySseError::Sse(SE::LineTooLong),
+        })
+    }
+}
 #[cfg(feature = "std")]
 impl<R: std::io::Read, D: SseStreamDecoder, const BUF: usize> SseReader<R, D, BUF> {
-    #[inline]
-    fn refill(&mut self) -> Result<bool, SseReadError> {
-        let cap = self.decoder.config().max_line_bytes.saturating_add(4);
-        self.io.refill(cap, SseReadError::Io, || SseReadError::Sse(SE::LineTooLong))
-    }
     #[doc = "Reads and returns the next complete WHATWG §9.2 [`OwnedSseEvent`], or `Ok(None)` on EOF."]
     pub fn next_event(&mut self) -> Result<Option<OwnedSseEvent>, SseReadError> {
         let mut event = OwnedSseEvent::default();
@@ -1275,22 +1324,7 @@ impl<R: std::io::Read, D: SseStreamDecoder, const BUF: usize> SseReader<R, D, BU
     }
     #[doc = "Reads the next complete WHATWG §9.2 event into `out` (reusing its buffers), returning `Ok(true)` if an event was written or `Ok(false)` on EOF."]
     pub fn next_event_into(&mut self, out: &mut OwnedSseEvent) -> Result<bool, SseReadError> {
-        if self.done {
-            return Ok(false);
-        }
-        loop {
-            self.io.maybe_reset();
-            let (dispatched, consumed) = self.decoder.step_into(self.io.buffered(), out)?;
-            self.io.advance(consumed, true);
-            if dispatched {
-                return Ok(true);
-            }
-            if !self.refill()? {
-                self.decoder.finish_eof()?;
-                self.done = true;
-                return Ok(false);
-            }
-        }
+        sse_next_event_into(&mut self.io, &mut self.decoder, &mut self.done, out)
     }
 }
 #[cfg(feature = "std")]
@@ -1406,14 +1440,6 @@ impl<B: crate::Body, D: SseStreamDecoder> BodySse<B, D> {
     pub fn retry(&self) -> Option<u64> {
         self.decoder.retry()
     }
-    #[inline]
-    fn refill(&mut self) -> Result<bool, BodySseError<B::Error>> {
-        let cap = self.decoder.config().max_line_bytes.saturating_add(4);
-        self.pull.refill(cap, 0).map_err(|e| match e {
-            crate::body::PullRefillError::Body(e) => BodySseError::Body(e),
-            crate::body::PullRefillError::BufferFull => BodySseError::Sse(SE::LineTooLong),
-        })
-    }
     /// Reads and returns the next complete WHATWG §9.2 [`OwnedSseEvent`], or `Ok(None)` on EOF.
     pub fn next_event(&mut self) -> Result<Option<OwnedSseEvent>, BodySseError<B::Error>> {
         let mut event = OwnedSseEvent::default();
@@ -1421,21 +1447,7 @@ impl<B: crate::Body, D: SseStreamDecoder> BodySse<B, D> {
     }
     /// Reads the next complete WHATWG §9.2 event into `out` (reusing its buffers), returning `Ok(true)` if an event was written or `Ok(false)` on EOF.
     pub fn next_event_into(&mut self, out: &mut OwnedSseEvent) -> Result<bool, BodySseError<B::Error>> {
-        if self.done {
-            return Ok(false);
-        }
-        loop {
-            let (dispatched, consumed) = self.decoder.step_into(self.pull.active_slice(), out)?;
-            self.pull.advance(consumed, true);
-            if dispatched {
-                return Ok(true);
-            }
-            if !self.refill()? {
-                self.decoder.finish_eof()?;
-                self.done = true;
-                return Ok(false);
-            }
-        }
+        sse_next_event_into(&mut self.pull, &mut self.decoder, &mut self.done, out)
     }
 }
 #[cfg(feature = "alloc")]

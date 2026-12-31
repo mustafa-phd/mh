@@ -198,6 +198,10 @@ impl<'a> ServerTimingMetric<'a> {
     #[cold]
     #[inline(never)]
     fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, ServerTimingError> {
+        if out.is_unbounded() {
+            let est = self.name.len().saturating_add(self.dur.map_or(0, |d| d.len() + 5)).saturating_add(self.desc.map_or(0, |d| d.len() + 8));
+            out.reserve(est);
+        }
         write_atomic(out, |s| self.write_validated(s))
     }
 
@@ -228,9 +232,7 @@ impl<'a> ServerTimingMetric<'a> {
 fn scan_metric<'a>(s: &'a [u8], mut i: usize) -> Result<(ServerTimingMetric<'a>, usize), ServerTimingError> {
     let len = s.len();
     let name_start = i;
-    while i < len && crate::is_tchar_byte(s[i]) {
-        i += 1;
-    }
+    i = crate::scan_tchar_end(s, i);
     ensure!(i > name_start, ServerTimingError::InvalidName);
     let name = &s[name_start..i];
     let mut dur: Option<&'a [u8]> = None;
@@ -244,9 +246,7 @@ fn scan_metric<'a>(s: &'a [u8], mut i: usize) -> Result<(ServerTimingMetric<'a>,
         ensure!(s[i] == b';', ServerTimingError::InvalidParam);
         i = skip_ows(s, i + 1);
         let pk_start = i;
-        while i < len && crate::is_tchar_byte(s[i]) {
-            i += 1;
-        }
+        i = crate::scan_tchar_end(s, i);
         ensure!(i > pk_start, ServerTimingError::InvalidParam);
         let pk = &s[pk_start..i];
         i = skip_ows(s, i);
@@ -259,9 +259,7 @@ fn scan_metric<'a>(s: &'a [u8], mut i: usize) -> Result<(ServerTimingMetric<'a>,
             (inner, true)
         } else {
             let pv_start = i;
-            while i < len && crate::is_tchar_byte(s[i]) {
-                i += 1;
-            }
+            i = crate::scan_tchar_end(s, i);
             ensure!(i > pv_start, ServerTimingError::InvalidParam);
             (&s[pv_start..i], false)
         };
@@ -338,6 +336,10 @@ pub const fn parse_server_timing(input: &[u8]) -> ServerTimingIter<'_> {
 #[inline(never)]
 fn encode_server_timing_dyn(metrics: &[ServerTimingMetric<'_>], out: &mut dyn ByteSink) -> Result<usize, ServerTimingError> {
     ensure!(!metrics.is_empty(), ServerTimingError::Empty);
+    if out.is_unbounded() {
+        let est: usize = metrics.iter().map(|m| m.name.len() + m.dur.map_or(0, |d| d.len() + 5) + m.desc.map_or(0, |d| d.len() + 8) + 2).sum();
+        out.reserve(est);
+    }
     write_atomic(out, |s| {
         for (idx, m) in metrics.iter().enumerate() {
             m.validate_head()?;
@@ -545,6 +547,10 @@ impl<'a> TypedHeader<'a> for TimingAllowOrigin<'a> {
 #[inline(never)]
 fn encode_timing_allow_origin_dyn(origins: &[&[u8]], out: &mut dyn ByteSink) -> Result<usize, ServerTimingError> {
     ensure!(!origins.is_empty(), ServerTimingError::Empty);
+    if out.is_unbounded() {
+        let est: usize = origins.iter().map(|o| o.len() + 2).sum();
+        out.reserve(est);
+    }
     write_atomic(out, |s| {
         for (i, &orig) in origins.iter().enumerate() {
             if orig != b"*" {

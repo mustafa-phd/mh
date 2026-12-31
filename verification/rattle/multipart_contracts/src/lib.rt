@@ -84,8 +84,50 @@ pub fn check_secure_part_header_policy(
     name_len <= max_header_name && ctl_ok && !(has_underscore && strict_no_underscores)
 }
 
+/// Exact RFC 2046 §5.1.1 `bchar` predicate matching `marbhttp-body/src/multipart.rs::is_bchar`.
+#[total]
+pub fn is_bchar(b: u8) -> bool
+    ensures { result ≡ specs.is_bchar_spec b }
+{
+    (b >= 48 && b <= 57)
+        || (b >= 65 && b <= 90)
+        || (b >= 97 && b <= 122)
+        || (b >= 39 && b <= 41)
+        || (b >= 43 && b <= 47)
+        || b == 32
+        || b == 58
+        || b == 61
+        || b == 63
+        || b == 95
+}
+
+/// Computes the multipart search needle length `"\r\n--" ++ boundary` (`len + 4 <= 74`)
+/// matching `marbhttp-body/src/multipart.rs::MAX_DELIM_LEN`.
+#[total]
+pub fn multipart_needle_len(boundary_len: usize) -> Option<usize>
+    ensures { boundary_len ≡ 0 → result ≡ None }
+    ensures { boundary_len > 70 → result ≡ None }
+    ensures { 1 ≤ boundary_len → boundary_len ≤ 70 → result ≡ Some (boundary_len + 4) }
+{
+    if boundary_len == 0 || boundary_len > 70 {
+        None
+    } else {
+        Some(boundary_len + 4)
+    }
+}
+
+/// Enforces `marbhttp-body/src/multipart.rs::MAX_TRANSPORT_PAD` (`64` bytes) transport padding cap.
+#[total]
+pub fn multipart_transport_pad_valid(pad_len: usize) -> bool
+    ensures { pad_len > 64 → result ≡ false }
+    ensures { pad_len ≤ 64 → result ≡ true }
+{
+    pad_len <= 64
+}
+
 /// Validates a multipart boundary byte slice against RFC 2046 §5.1.1 length (`1..=70`),
-/// no trailing space (`0x20`), and printable ASCII (`0x20..=0x7e`) constraints.
+/// no trailing space (`0x20`), and exact `is_bchar` constraints matching
+/// `marbhttp-body/src/multipart.rs::validate_boundary`.
 #[total]
 pub fn validate_boundary_slice(boundary: &[u8]) -> bool
     ensures exact { result ≡ specs.is_valid_boundary_spec boundary.now }
@@ -94,9 +136,9 @@ pub fn validate_boundary_slice(boundary: &[u8]) -> bool
     ensures no_trailing_space {
         result ≡ true → item_at boundary.now (length boundary.now - 1) ≢ Some 32
     }
-    ensures printable {
+    ensures bchars_only {
         result ≡ true → (j : ℕ) → j < length boundary.now
-        → (b : ℕ) → item_at boundary.now j ≡ Some b → (32 ≤ b) × (b ≤ 126)
+        → (b : ℕ) → item_at boundary.now j ≡ Some b → specs.is_bchar_spec b ≡ true
     }
 {
     let n = boundary.len();
@@ -108,8 +150,7 @@ pub fn validate_boundary_slice(boundary: &[u8]) -> bool
     }
     let mut i = 0;
     while i < n {
-        let b = boundary[i];
-        if b < 32 || b > 126 {
+        if !is_bchar(boundary[i]) {
             return false;
         }
         i += 1;

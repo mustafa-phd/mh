@@ -182,3 +182,196 @@ pub fn find_colon_or_eol(buf: &[u8], start: usize) -> usize
     }
     i
 }
+
+/// Validates AVX2 `parse_request_native_avx2` short-path mask shift `rem - 4` (`11 <= rem <= 32`),
+/// guaranteeing `7 <= rem - 4 <= 28 < 32` so `0xFu32 << (rem - 4)` never overflows `u32`,
+/// matching `marbhttp-header/src/simd.rs::parse_request_native_avx2`.
+#[total]
+pub fn avx2_short_header_mask_shift_safe(rem: usize) -> usize
+    requires { 11 ≤ rem }
+    requires { rem ≤ 32 }
+    ensures { result ≡ rem - 4 }
+    ensures { 7 ≤ result }
+    ensures { result ≤ 28 }
+{
+    rem - 4
+}
+
+/// Validates AVX2 `parse_request_native_med` 3-header fast-path 16-byte load bounds:
+/// `7 <= b0 < 62`, `b0 + 4 < b1 < 62`, `b1 + 18 <= rem0`, `hs + rem0 == total`
+/// guarantees `ls1 + 16 < ls2 + 16 <= total` (both `_mm_loadu_si128` strictly in-bounds),
+/// matching `marbhttp-header/src/simd.rs::parse_request_native_med`.
+#[total]
+pub fn avx2_med_header_loads_in_bounds(
+    hs: usize,
+    b0: usize,
+    b1: usize,
+    rem0: usize,
+    total: usize,
+) -> bool
+    requires { hs + rem0 ≡ total }
+    requires { 68 ≤ rem0 }
+    requires { rem0 ≤ 96 }
+    ensures {
+        7 ≤ b0 → b0 < 62 → b0 + 4 < b1 → b1 < 62 → b1 + 18 ≤ rem0
+        → (result ≡ true) × (hs + b0 + 18 < hs + b1 + 18) × (hs + b1 + 18 ≤ total)
+    }
+{
+    b0 >= 7 && b0 < 62 && b1 > b0 + 4 && b1 < 62 && b1 + 18 <= rem0
+}
+
+/// Validates AVX2 `parse_byte_ranges_avx2` overlapping pair-load shift `rem - 32`
+/// when `32 < rem <= 63`, guaranteeing `1 <= result <= 31 < 64` and both 32-byte loads
+/// at `base` and `base + rem - 32` stay within `len`,
+/// matching `marbhttp-header/src/simd.rs::parse_byte_ranges_avx2`.
+#[total]
+pub fn avx2_range_pair_shift_safe(base: usize, rem: usize, len: usize) -> usize
+    requires { base + rem ≤ len }
+    requires { 33 ≤ rem }
+    requires { rem ≤ 63 }
+    ensures { result ≡ rem - 32 }
+    ensures { 1 ≤ result }
+    ensures { result ≤ 31 }
+    ensures { base + 32 ≤ len }
+    ensures { (base + rem - 32) + 32 ≤ len }
+{
+    rem - 32
+}
+
+/// Validates AVX2 `parse_byte_ranges_avx2` and `parse_byte_ranges_avx2_single` 32B tail-load
+/// right-shift `32 - rem` when `1 <= rem <= 32` and `base + rem >= 32`,
+/// guaranteeing `0 <= result <= 31 < 32` and `(base + rem - 32) + 32 <= len`,
+/// matching `marbhttp-header/src/simd.rs::parse_byte_ranges_avx2_single`.
+#[total]
+pub fn avx2_range_tail_shift_safe(base: usize, rem: usize, len: usize) -> usize
+    requires { base + rem ≤ len }
+    requires { 32 ≤ base + rem }
+    requires { 1 ≤ rem }
+    requires { rem ≤ 32 }
+    ensures { result ≡ 32 - rem }
+    ensures { result < 32 }
+    ensures { (base + rem - 32) + 32 ≤ len }
+{
+    32 - rem
+}
+
+/// Validates `marbhttp-header/src/simd.rs::dec_range_spec_inline` SWAR 4-digit mask shift
+/// `(4 - n) << 3` for `1 <= n <= 4`, guaranteeing `result <= 24 < 32` (never overflows `u32`).
+#[total]
+pub fn avx2_range_dec4_shift_safe(n: usize) -> usize
+    requires { 1 ≤ n }
+    requires { n ≤ 4 }
+    ensures { result ≡ (4 - n) * 8 }
+    ensures { result ≤ 24 }
+{
+    (4 - n) * 8
+}
+
+/// Validates `marbhttp-header/src/simd.rs::parse_byte_ranges_avx2` sentinel bit shift
+/// `1u64 << rem` when `rem <= 63`, guaranteeing `rem < 64` (never overflows `u64`).
+#[total]
+pub fn avx2_range_sentinel_shift_safe(rem: usize) -> bool
+    ensures { rem ≤ 63 → result ≡ true }
+    ensures { 64 ≤ rem → result ≡ false }
+{
+    rem <= 63
+}
+
+/// Models `marbhttp-header/src/simd.rs::consume_eol`:
+/// advances past LF (`eol + 1`) or CRLF (`eol + 2`), rejecting lone CR or truncated CR at EOF.
+#[total]
+pub fn consume_eol_advance(eol: usize, cr: bool, has_lf: bool, len: usize) -> Option<usize>
+    requires { eol < len }
+    ensures { cr ≡ false → result ≡ Some (eol + 1) }
+    ensures { cr ≡ true → eol + 1 ≥ len → result ≡ None }
+    ensures { cr ≡ true → has_lf ≡ false → result ≡ None }
+    ensures { cr ≡ true → eol + 1 < len → has_lf ≡ true → result ≡ Some (eol + 2) }
+{
+    if !cr {
+        Some(eol + 1)
+    } else if eol + 1 < len && has_lf {
+        Some(eol + 2)
+    } else {
+        None
+    }
+}
+
+/// Models `marbhttp-header/src/simd.rs::trim_ows`:
+/// trimming `lead` leading and `trail` trailing OWS bytes from `[s..e]` preserves `s <= ns <= ne <= e <= len`.
+#[total]
+pub fn trim_ows_bounds(s: usize, e: usize, lead: usize, trail: usize, len: usize) -> (usize, usize)
+    requires { s ≤ e }
+    requires { e ≤ len }
+    requires { lead ≤ e - s }
+    requires { trail ≤ (e - s) - lead }
+    ensures { s ≤ result.0 }
+    ensures { result.0 ≤ result.1 }
+    ensures { result.1 ≤ e }
+    ensures { result.1 ≤ len }
+    ensures { result.0 ≡ s + lead }
+    ensures { result.1 ≡ e - trail }
+{
+    (s + lead, e - trail)
+}
+
+/// Models `marbhttp-header/src/simd.rs::finish_value_span`:
+/// computes the trimmed header value span length `ve - vs` with `vs + result <= len`.
+#[total]
+pub fn finish_value_span_len(vs: usize, ve: usize, len: usize) -> usize
+    requires { vs ≤ ve }
+    requires { ve ≤ len }
+    ensures { result ≡ ve - vs }
+    ensures { vs + result ≤ len }
+{
+    ve - vs
+}
+
+/// Models `marbhttp-header/src/simd.rs::check_host_dots_u32`:
+/// enforces RFC 1035 DNS label length `dp - last_ls <= 63` and advances `last_ls = dp + 1`.
+#[total]
+pub fn host_dot_label_len_ok(dp: usize, last_ls: usize, len: usize) -> Option<usize>
+    requires { last_ls ≤ dp }
+    requires { dp < len }
+    ensures { dp - last_ls > 63 → result ≡ None }
+    ensures { dp - last_ls ≤ 63 → result ≡ Some (dp + 1) }
+{
+    if dp - last_ls > 63 {
+        None
+    } else {
+        Some(dp + 1)
+    }
+}
+
+/// Models `marbhttp-header/src/simd.rs::find_colon_or_eol_swar_slice`:
+/// validates an 8-byte SWAR load window `p + 8 <= end` without `usize` overflow.
+#[total]
+pub fn swar_chunk8_in_bounds(p: usize, end: usize) -> bool
+    requires { p ≤ end }
+    ensures { result ≡ true → p + 8 ≤ end }
+    ensures { result ≡ false → end - p < 8 }
+    ensures { p + 8 ≤ end → result ≡ true }
+{
+    end - p >= 8
+}
+
+/// Models `marbhttp-header/src/simd.rs::parse_headers_with` incremental resume cursor validation:
+/// phase `0` (start), phase `1` (`pos <= hs <= tot`), or phase `2` (`pos < ha < hs <= tot`).
+#[total]
+pub fn parse_resume_cursor_valid(phase: u8, pos: usize, hs: usize, ha: usize, tot: usize) -> bool
+    requires { pos ≤ tot }
+    ensures { phase > 2 → result ≡ false }
+    ensures { phase ≡ 0 → result ≡ true }
+    ensures { phase ≡ 1 → pos ≤ hs → hs ≤ tot → result ≡ true }
+    ensures { phase ≡ 2 → pos < ha → ha < tot → ha < hs → hs ≤ tot → result ≡ true }
+{
+    if phase == 0 {
+        true
+    } else if phase == 1 {
+        hs >= pos && hs <= tot
+    } else if phase == 2 {
+        ha > pos && ha < tot && hs > ha && hs <= tot
+    } else {
+        false
+    }
+}
+

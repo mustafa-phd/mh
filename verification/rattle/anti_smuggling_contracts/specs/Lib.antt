@@ -1,6 +1,6 @@
-from Prim.Native.Nat use suc, zero
+from Prim.Native.Nat use suc
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, eqb, ℕ, ◌+◌, ◌||◌, ◌∷◌
+    Bool, List, None, Option, Some, [], cond, eqb, ℕ, ◌||◌, ◌∷◌
 
 abbrev pub is_crlf_or_nul : ℕ → Bool
 is_crlf_or_nul b = eqb b 0 || eqb b 10 || eqb b 13

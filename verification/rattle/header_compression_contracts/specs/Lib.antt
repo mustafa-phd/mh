@@ -1,6 +1,6 @@
 from Prim.Native.Nat use suc
 from RattleGenerated.Prelude use
-    List, None, Option, Some, [], bit_and, cond, drop, eqb, ltb, ℕ, ◌+◌, ◌∷◌
+    List, None, Option, Some, [], bit_and, cond, eqb, ltb, ℕ, ◌+◌, ◌∷◌
 
 abbrev pub count_cont_go : ℕ → ℕ → List ℕ → Option ℕ
 count_cont_go _ _ [] = None

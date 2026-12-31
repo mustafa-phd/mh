@@ -3833,40 +3833,6 @@ mod inflate {
 
         #[doc(hidden)]
         #[inline]
-        pub fn from_header_outer_guarded_with_max_zstd_window(content_encoding: &[u8], max_depth: usize, guard: DecompressionGuardConfig, max_zstd_window_bytes: usize) -> Result<Self, CE> {
-            Self::from_header_inner(
-                content_encoding,
-                DecoderPolicy {
-                    max_depth,
-                    guard_cfg: Some(guard),
-                    allowed: AllowedEncodings::all(),
-                    max_gzip_header_bytes: DEFAULT_MAX_GZIP_HEADER_BYTES,
-                    max_zstd_window_bytes,
-                    max_brotli_window_bytes: super::DEFAULT_MAX_BROTLI_WINDOW_BYTES,
-                    outer_guarded: true,
-                },
-            )
-        }
-
-        #[doc(hidden)]
-        #[inline]
-        pub fn from_header_outer_guarded_with_windows(content_encoding: &[u8], max_depth: usize, guard: DecompressionGuardConfig, max_zstd_window_bytes: usize, max_brotli_window_bytes: usize) -> Result<Self, CE> {
-            Self::from_header_inner(
-                content_encoding,
-                DecoderPolicy {
-                    max_depth,
-                    guard_cfg: Some(guard),
-                    allowed: AllowedEncodings::all(),
-                    max_gzip_header_bytes: DEFAULT_MAX_GZIP_HEADER_BYTES,
-                    max_zstd_window_bytes,
-                    max_brotli_window_bytes,
-                    outer_guarded: true,
-                },
-            )
-        }
-
-        #[doc(hidden)]
-        #[inline]
         pub fn from_header_outer_guarded_with_policy(
             content_encoding: &[u8], max_depth: usize, guard: DecompressionGuardConfig, allowed: AllowedEncodings, max_gzip_header_bytes: usize, max_zstd_window_bytes: usize, max_brotli_window_bytes: usize,
         ) -> Result<Self, CE> {

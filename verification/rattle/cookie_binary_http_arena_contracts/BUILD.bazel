@@ -1,0 +1,6 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "cookie_binary_http_arena_contracts",
+    visibility = ["//visibility:public"],
+)

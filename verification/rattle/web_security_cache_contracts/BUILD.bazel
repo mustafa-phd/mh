@@ -1,0 +1,6 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "web_security_cache_contracts",
+    visibility = ["//visibility:public"],
+)

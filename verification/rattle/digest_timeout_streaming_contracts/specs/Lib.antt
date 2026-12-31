@@ -1,0 +1,16 @@
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use Bool, List, [], cond, drop, eqb, false, true, ℕ, ◌∷◌
+
+abbrev pub find_lf_go : ℕ → List ℕ → ℕ
+find_lf_go idx [] = idx
+find_lf_go idx (b ∷ rest) = cond (eqb b 10) idx (find_lf_go (suc idx) rest)
+
+abbrev pub find_lf_spec : List ℕ → ℕ → ℕ
+find_lf_spec xs start = find_lf_go start (drop start xs)
+
+abbrev pub bytes_eq_spec : List ℕ → List ℕ → Bool
+bytes_eq_spec [] [] = true
+bytes_eq_spec [] (_ ∷ _) = false
+bytes_eq_spec (_ ∷ _) [] = false
+bytes_eq_spec (x ∷ xs) (y ∷ ys) = cond (eqb x y) (bytes_eq_spec xs ys) false
+

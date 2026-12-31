@@ -1,0 +1,34 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.cookie_binary_http_arena_contracts.crate.given use
+    bhttp_validate_zero_padding-given,
+    validate_cookie_av_slice-given
+from Rattle.cookie_binary_http_arena_contracts.specs use
+    all_cookie_av_bytes,
+    all_zero_bytes,
+    valid_cookie_av_spec
+from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
+from native.List use get_elem?
+
+abbrev pub bhttp_validate_zero_padding {𝓁} : bhttp_validate_zero_padding-given {𝓁, _}
+bhttp_validate_zero_padding = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.n)
+    × (all_zero_bytes (drop now.i now.buf.now) ≡ all_zero_bytes now.buf.now)
+    × ((j : ℕ) → j < now.i → get_elem? now.buf.now j ≡ Some 0);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub validate_cookie_av_slice {𝓁} : validate_cookie_av_slice-given {𝓁, _}
+validate_cookie_av_slice = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (1 ≤ now.n)
+    × (now.i ≤ now.n)
+    × (all_cookie_av_bytes (drop now.i now.buf.now) ≡ valid_cookie_av_spec now.buf.now)
+    × ((j : ℕ) → j < now.i → (b : ℕ) → get_elem? now.buf.now j ≡ Some b
+        → (32 ≤ b) × (b ≤ 126) × (b ≢ 59));
+  loop-i-measure = λ now. length now.buf - now.i;
+}

@@ -1,0 +1,42 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, has_some
+from Rattle.http1_framing_contracts.crate.needs use
+    all_content_lengths_equal-returns-clause-agreed-goal,
+    all_content_lengths_equal-returns-clause-exact-goal
+from Rattle.http1_framing_contracts.specs use all_eq_to
+from RattleGenerated.Prelude use List, Some, drop, false, length, ℕ, ◌<◌, ◌≡◌, ◌≢◌
+from native.List use elements, get_elem?, lengths
+
+pub all_eq_step_ok :
+    (xs : List ℕ) (i v : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some v
+    → all_eq_to v (drop i xs) ≡ all_eq_to v (drop (suc i) xs)
+all_eq_step_ok xs i v hlt hget = grind (drop_next xs i v hget)
+
+pub all_eq_step_bad :
+    (xs : List ℕ) (i v x : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some x
+    → x ≢ v
+    → all_eq_to v (drop i xs) ≡ false
+all_eq_step_bad xs i v x hlt hget hne = grind (drop_next xs i x hget, hne)
+
+pub ruleset default_tactic = (
+    auto, with_elements, with_lists, elements, lengths, at_bound, drop_next, has_some,
+    all_eq_step_ok, all_eq_step_bad
+)
+
+pub all_content_lengths_equal-returns-clause-agreed {𝓁} :
+    all_content_lengths_equal-returns-clause-agreed-goal {𝓁}
+all_content_lengths_equal-returns-clause-agreed known _ j hlt =
+  grind (elements, lengths, known.loop-i.invariant.5 j hlt)
+
+pub all_content_lengths_equal-returns-clause-exact {𝓁} :
+    all_content_lengths_equal-returns-clause-exact-goal {𝓁}
+all_content_lengths_equal-returns-clause-exact known =
+  grind (default_tactic, known.loop-i.invariant)

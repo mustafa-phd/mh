@@ -5,12 +5,16 @@ from Prim.Native.Nat use suc
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, has_some
 from Rattle.header_secure_auth_sig_contracts.crate.needs use
+    validate_basic_no_ctl_slice-returns-clause-clean-goal,
+    validate_basic_no_ctl_slice-returns-clause-exact-goal,
     validate_http_sig_covered_ids-returns-clause-distinct-goal,
     validate_http_sig_covered_ids-returns-clause-exact-goal,
     validate_percent_encoding_slice-returns-clause-exact-goal
 from Rattle.header_secure_auth_sig_contracts.specs use
     all_distinct_spec,
+    all_non_ctl_bytes,
     elem_not_in,
+    is_ctl_byte_spec,
     is_hex_byte,
     valid_percent_encoding_spec
 from RattleGenerated.Prelude use List, Some, drop, false, length, true, ℕ, ◌+◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
@@ -54,9 +58,26 @@ pub elem_not_in_step_eq :
 elem_not_in_step_eq xs j cur hlt hget =
   grind (drop_next xs j cur hget)
 
+pub non_ctl_step_ok :
+    (xs : List ℕ) (i b : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some b
+    → is_ctl_byte_spec b ≡ false
+    → all_non_ctl_bytes (drop i xs) ≡ all_non_ctl_bytes (drop (suc i) xs)
+non_ctl_step_ok xs i b hlt hget hok = grind (drop_next xs i b hget, hok)
+
+pub non_ctl_step_bad :
+    (xs : List ℕ) (i b : ℕ)
+    → i < length xs
+    → get_elem? xs i ≡ Some b
+    → is_ctl_byte_spec b ≡ true
+    → all_non_ctl_bytes (drop i xs) ≡ false
+non_ctl_step_bad xs i b hlt hget hbad = grind (drop_next xs i b hget, hbad)
+
 pub ruleset default_tactic = (
     auto, with_elements, with_lists, elements, lengths, at_bound, drop_next, has_some,
-    percent_step_plain, percent_step_hex_ok, elem_not_in_step_ne, elem_not_in_step_eq
+    percent_step_plain, percent_step_hex_ok, elem_not_in_step_ne, elem_not_in_step_eq,
+    non_ctl_step_ok, non_ctl_step_bad
 )
 
 pub validate_percent_encoding_slice-returns-clause-exact {𝓁} :
@@ -67,9 +88,19 @@ validate_percent_encoding_slice-returns-clause-exact known =
 pub validate_http_sig_covered_ids-returns-clause-distinct {𝓁} :
     validate_http_sig_covered_ids-returns-clause-distinct-goal {𝓁}
 validate_http_sig_covered_ids-returns-clause-distinct known _ i j hlt hhi =
-  grind (elements, lengths, known.loop-i.invariant.4 i j hlt hlt hhi)
+  grind (elements, lengths, known.loop-i.invariant.4 i j omega hlt hhi)
 
 pub validate_http_sig_covered_ids-returns-clause-exact {𝓁} :
     validate_http_sig_covered_ids-returns-clause-exact-goal {𝓁}
 validate_http_sig_covered_ids-returns-clause-exact known =
+  grind (default_tactic, known.loop-i.invariant)
+
+pub validate_basic_no_ctl_slice-returns-clause-clean {𝓁} :
+    validate_basic_no_ctl_slice-returns-clause-clean-goal {𝓁}
+validate_basic_no_ctl_slice-returns-clause-clean known _ j hlt b hget =
+  grind (elements, lengths, known.loop-i.invariant.3 j hlt b hget)
+
+pub validate_basic_no_ctl_slice-returns-clause-exact {𝓁} :
+    validate_basic_no_ctl_slice-returns-clause-exact-goal {𝓁}
+validate_basic_no_ctl_slice-returns-clause-exact known =
   grind (default_tactic, known.loop-i.invariant)

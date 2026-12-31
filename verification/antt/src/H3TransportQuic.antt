@@ -12,25 +12,7 @@
 --   - marbhttp-h3/src/qpack.rs::QpackDecoder
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
-
-infix 4 ◌≡◌
-abbrev pub ◌≡◌ {ℓ} : {A : Type ℓ} → A → A → Type ℓ
-◌≡◌ {A = A} a b = (i : 𝕀) → A [ i = 0 ↦ a | i = 1 ↦ b ]
-
-abbrev pub refl {ℓ} : {A : Type ℓ} {a : A} → a ≡ a
-refl {a = a} = λ _. a
-
-pub data Bool : Type 0 where
-  false true : Bool
-
-abbrev pub not : Bool → Bool
-not true = false
-not false = true
-
-infixl 35 ◌&&◌
-abbrev pub ◌&&◌ : Bool → Bool → Bool
-true && b = b
-false && b = false
+from mh_verify.Prelude use Bool, false, not, refl, true, ◌&&◌, ◌||◌, ◌≡◌
 
 abbrev pub MAX_VARINT : ℕ
 MAX_VARINT = 4611686018427387903

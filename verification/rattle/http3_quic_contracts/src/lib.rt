@@ -117,3 +117,62 @@ pub fn validate_goaway_sequence(ids: &[u64]) -> bool
     }
     true
 }
+
+/// Models `marbhttp-h3/src/conn.rs::H3Connection` concurrent request-stream admission:
+/// guarantees `max_streams == 0` rejects the very first stream and `active < max_streams` otherwise.
+#[total]
+pub fn h3_max_concurrent_streams_admit(active: u64, max_streams: u64) -> Option<u64>
+    requires { active ≤ max_streams }
+    ensures { max_streams ≡ 0 → result ≡ None }
+    ensures { active ≡ max_streams → result ≡ None }
+    ensures { active < max_streams → result ≡ Some (active + 1) }
+{
+    if active == max_streams {
+        None
+    } else {
+        Some(active + 1)
+    }
+}
+
+/// Models `marbhttp-h3/src/conn.rs::H3Config` WebTransport concurrent session cap
+/// (`SETTINGS_WT_MAX_SESSIONS` / `SETTINGS_WEBTRANSPORT_MAX_SESSIONS`).
+#[total]
+pub fn wt_session_cap_admit(active_sessions: u64, max_sessions: u64) -> Option<u64>
+    requires { active_sessions ≤ max_sessions }
+    ensures { max_sessions ≡ 0 → result ≡ None }
+    ensures { active_sessions ≡ max_sessions → result ≡ None }
+    ensures { active_sessions < max_sessions → result ≡ Some (active_sessions + 1) }
+{
+    if active_sessions == max_sessions {
+        None
+    } else {
+        Some(active_sessions + 1)
+    }
+}
+
+/// Enforces RFC 9297 HTTP/3 datagram frame size bound (`quarter_id_len + payload_len <= max_dgram`)
+/// without `usize` overflow.
+#[total]
+pub fn h3_datagram_payload_fits(quarter_id_len: usize, payload_len: usize, max_dgram: usize) -> bool
+    ensures { max_dgram < quarter_id_len → result ≡ false }
+    ensures { quarter_id_len ≤ max_dgram → payload_len > max_dgram - quarter_id_len → result ≡ false }
+    ensures { quarter_id_len ≤ max_dgram → payload_len ≤ max_dgram - quarter_id_len → result ≡ true }
+{
+    quarter_id_len <= max_dgram && payload_len <= max_dgram - quarter_id_len
+}
+
+/// Enforces RFC 9114 §4.2.2 `SETTINGS_MAX_FIELD_SECTION_SIZE` cumulative header admission
+/// without `usize` overflow.
+#[total]
+pub fn h3_field_section_size_admit(used: usize, entry_size: usize, max_size: usize) -> Option<usize>
+    requires { used ≤ max_size }
+    ensures { entry_size > max_size - used → result ≡ None }
+    ensures { entry_size ≤ max_size - used → result ≡ Some (used + entry_size) }
+{
+    if entry_size > max_size - used {
+        None
+    } else {
+        Some(used + entry_size)
+    }
+}
+

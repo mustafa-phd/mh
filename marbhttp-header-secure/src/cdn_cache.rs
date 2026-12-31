@@ -75,6 +75,10 @@ pub struct CdnCacheControl {
     pub public: bool,
     /// `must-revalidate` boolean directive.
     pub must_revalidate: bool,
+    /// `must-understand` boolean directive (RFC 9111 §5.2.2.3).
+    pub must_understand: bool,
+    /// `only-if-cached` boolean directive (RFC 9111 §5.2.1.7).
+    pub only_if_cached: bool,
     /// `proxy-revalidate` boolean directive.
     pub proxy_revalidate: bool,
     /// `stale-while-revalidate=<seconds>` non-negative window in seconds.
@@ -109,7 +113,20 @@ impl CdnCacheControl {
     /// Creates an empty [`CdnCacheControl`] with all directives unset.
     #[inline(always)]
     pub const fn new() -> Self {
-        Self { max_age: None, s_maxage: None, no_cache: false, no_store: false, private: false, public: false, must_revalidate: false, proxy_revalidate: false, stale_while_revalidate: None, stale_if_error: None }
+        Self {
+            max_age: None,
+            s_maxage: None,
+            no_cache: false,
+            no_store: false,
+            private: false,
+            public: false,
+            must_revalidate: false,
+            must_understand: false,
+            only_if_cached: false,
+            proxy_revalidate: false,
+            stale_while_revalidate: None,
+            stale_if_error: None,
+        }
     }
 
     /// Sets `max-age` in seconds.
@@ -161,6 +178,20 @@ impl CdnCacheControl {
         self
     }
 
+    /// Sets `must-understand` (RFC 9111 §5.2.2.3).
+    #[inline(always)]
+    pub const fn with_must_understand(mut self, enabled: bool) -> Self {
+        self.must_understand = enabled;
+        self
+    }
+
+    /// Sets `only-if-cached` (RFC 9111 §5.2.1.7).
+    #[inline(always)]
+    pub const fn with_only_if_cached(mut self, enabled: bool) -> Self {
+        self.only_if_cached = enabled;
+        self
+    }
+
     /// Sets `proxy-revalidate`.
     #[inline(always)]
     pub const fn with_proxy_revalidate(mut self, enabled: bool) -> Self {
@@ -191,17 +222,22 @@ impl CdnCacheControl {
         let mut out = Self::new();
         for entry in sfv::parse_dict(s) {
             let (key, member) = entry?;
-            match key {
-                b"max-age" => out.max_age = Some(expect_nonneg_int(member)?),
-                b"s-maxage" => out.s_maxage = Some(expect_nonneg_int(member)?),
-                b"no-cache" => out.no_cache = expect_bool_directive(member)?,
-                b"no-store" => out.no_store = expect_bool_directive(member)?,
-                b"private" => out.private = expect_bool_directive(member)?,
-                b"public" => out.public = expect_bool_directive(member)?,
-                b"must-revalidate" => out.must_revalidate = expect_bool_directive(member)?,
-                b"proxy-revalidate" => out.proxy_revalidate = expect_bool_directive(member)?,
-                b"stale-while-revalidate" => out.stale_while_revalidate = Some(expect_nonneg_int(member)?),
-                b"stale-if-error" => out.stale_if_error = Some(expect_nonneg_int(member)?),
+            let Some(&first) = key.first() else {
+                continue;
+            };
+            match (key.len(), first) {
+                (6, b'p') if key == b"public" => out.public = expect_bool_directive(member)?,
+                (7, b'm') if key == b"max-age" => out.max_age = Some(expect_nonneg_int(member)?),
+                (7, b'p') if key == b"private" => out.private = expect_bool_directive(member)?,
+                (8, b's') if key == b"s-maxage" => out.s_maxage = Some(expect_nonneg_int(member)?),
+                (8, b'n') if key == b"no-cache" => out.no_cache = expect_bool_directive(member)?,
+                (8, b'n') if key == b"no-store" => out.no_store = expect_bool_directive(member)?,
+                (14, b's') if key == b"stale-if-error" => out.stale_if_error = Some(expect_nonneg_int(member)?),
+                (14, b'o') if key == b"only-if-cached" => out.only_if_cached = expect_bool_directive(member)?,
+                (15, b'm') if key == b"must-revalidate" => out.must_revalidate = expect_bool_directive(member)?,
+                (15, b'm') if key == b"must-understand" => out.must_understand = expect_bool_directive(member)?,
+                (16, b'p') if key == b"proxy-revalidate" => out.proxy_revalidate = expect_bool_directive(member)?,
+                (22, b's') if key == b"stale-while-revalidate" => out.stale_while_revalidate = Some(expect_nonneg_int(member)?),
                 _ => {}
             }
         }
@@ -220,10 +256,15 @@ impl CdnCacheControl {
             || self.private
             || self.public
             || self.must_revalidate
+            || self.must_understand
+            || self.only_if_cached
             || self.proxy_revalidate
             || self.stale_while_revalidate.is_some()
             || self.stale_if_error.is_some();
         ensure!(has_any, CdnCacheError::Empty);
+        if out.is_unbounded() {
+            out.reserve(64);
+        }
         write_atomic(out, |s| {
             let mut first = true;
             let mut sep = |s: &mut dyn ByteSink| -> Result<(), CdnCacheError> {
@@ -249,6 +290,8 @@ impl CdnCacheControl {
                 (b"private", self.private),
                 (b"public", self.public),
                 (b"must-revalidate", self.must_revalidate),
+                (b"must-understand", self.must_understand),
+                (b"only-if-cached", self.only_if_cached),
                 (b"proxy-revalidate", self.proxy_revalidate),
             ] {
                 if flag {
@@ -327,15 +370,16 @@ impl CacheStatusForward {
     /// Parses a standard RFC 9211 §2.2 `fwd` token.
     #[inline]
     pub fn from_token(tok: &[u8]) -> Option<Self> {
-        match tok {
-            b"bypass" => Some(Self::Bypass),
-            b"method" => Some(Self::Method),
-            b"uri-miss" => Some(Self::UriMiss),
-            b"vary-miss" => Some(Self::VaryMiss),
-            b"miss" => Some(Self::Miss),
-            b"request" => Some(Self::Request),
-            b"stale" => Some(Self::Stale),
-            b"partial" => Some(Self::Partial),
+        let &first = tok.first()?;
+        match (tok.len(), first) {
+            (4, b'm') if tok == b"miss" => Some(Self::Miss),
+            (5, b's') if tok == b"stale" => Some(Self::Stale),
+            (6, b'b') if tok == b"bypass" => Some(Self::Bypass),
+            (6, b'm') if tok == b"method" => Some(Self::Method),
+            (7, b'r') if tok == b"request" => Some(Self::Request),
+            (7, b'p') if tok == b"partial" => Some(Self::Partial),
+            (8, b'u') if tok == b"uri-miss" => Some(Self::UriMiss),
+            (9, b'v') if tok == b"vary-miss" => Some(Self::VaryMiss),
             _ => None,
         }
     }
@@ -477,36 +521,31 @@ impl<'a> CacheStatusEntry<'a> {
         };
         let mut entry = Self::new(cache);
         for (pk, pv) in item.params.iter() {
-            match pk {
-                b"hit" => match pv {
+            let Some(&first) = pk.first() else {
+                continue;
+            };
+            match (pk.len(), first) {
+                (3, b'h') if pk == b"hit" => match pv {
                     BareItem::Boolean(b) => entry.hit = b,
                     _ => return Err(CdnCacheError::InvalidDirective),
                 },
-                b"fwd" => match pv {
+                (3, b'f') if pk == b"fwd" => match pv {
                     BareItem::Token(t) => entry.fwd = Some(CacheStatusForward::from_token(t).ok_or(CdnCacheError::InvalidDirective)?),
                     _ => return Err(CdnCacheError::InvalidDirective),
                 },
-                b"fwd-status" => match pv {
-                    BareItem::Integer(v) if (100..=999).contains(&v) => entry.fwd_status = Some(v as u16),
-                    _ => return Err(CdnCacheError::InvalidDirective),
-                },
-                b"ttl" => match pv {
+                (3, b't') if pk == b"ttl" => match pv {
                     BareItem::Integer(v) => entry.ttl = Some(v),
                     _ => return Err(CdnCacheError::InvalidDirective),
                 },
-                b"stored" => match pv {
-                    BareItem::Boolean(b) => entry.stored = Some(b),
-                    _ => return Err(CdnCacheError::InvalidDirective),
-                },
-                b"collapsed" => match pv {
-                    BareItem::Boolean(b) => entry.collapsed = Some(b),
-                    _ => return Err(CdnCacheError::InvalidDirective),
-                },
-                b"key" => match pv {
+                (3, b'k') if pk == b"key" => match pv {
                     BareItem::String(s) => entry.key = Some(s),
                     _ => return Err(CdnCacheError::InvalidDirective),
                 },
-                b"detail" => match pv {
+                (6, b's') if pk == b"stored" => match pv {
+                    BareItem::Boolean(b) => entry.stored = Some(b),
+                    _ => return Err(CdnCacheError::InvalidDirective),
+                },
+                (6, b'd') if pk == b"detail" => match pv {
                     BareItem::String(s) => {
                         entry.detail = Some(s);
                         entry.detail_is_token = false;
@@ -515,6 +554,14 @@ impl<'a> CacheStatusEntry<'a> {
                         entry.detail = Some(t);
                         entry.detail_is_token = true;
                     }
+                    _ => return Err(CdnCacheError::InvalidDirective),
+                },
+                (9, b'c') if pk == b"collapsed" => match pv {
+                    BareItem::Boolean(b) => entry.collapsed = Some(b),
+                    _ => return Err(CdnCacheError::InvalidDirective),
+                },
+                (10, b'f') if pk == b"fwd-status" => match pv {
+                    BareItem::Integer(v) if (100..=999).contains(&v) => entry.fwd_status = Some(v as u16),
                     _ => return Err(CdnCacheError::InvalidDirective),
                 },
                 _ => {}

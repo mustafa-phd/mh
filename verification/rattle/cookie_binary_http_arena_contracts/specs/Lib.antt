@@ -1,0 +1,17 @@
+from RattleGenerated.Prelude use Bool, List, [], cond, eqb, false, leb, not, true, ℕ, ◌&&◌, ◌∷◌
+
+abbrev pub all_zero_bytes : List ℕ → Bool
+all_zero_bytes [] = true
+all_zero_bytes (b ∷ rest) = cond (eqb b 0) (all_zero_bytes rest) false
+
+abbrev pub is_cookie_av_byte : ℕ → Bool
+is_cookie_av_byte b = leb 32 b && leb b 126 && not (eqb b 59)
+
+abbrev pub all_cookie_av_bytes : List ℕ → Bool
+all_cookie_av_bytes [] = true
+all_cookie_av_bytes (b ∷ rest) = cond (is_cookie_av_byte b) (all_cookie_av_bytes rest) false
+
+abbrev pub valid_cookie_av_spec : List ℕ → Bool
+valid_cookie_av_spec [] = false
+valid_cookie_av_spec (b ∷ rest) = cond (is_cookie_av_byte b) (all_cookie_av_bytes rest) false
+

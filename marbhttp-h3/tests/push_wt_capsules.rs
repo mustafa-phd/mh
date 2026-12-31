@@ -1587,6 +1587,7 @@ mod security_dos_and_uni_isolation {
 
         let cfg = wt_cfg(32).with_wt_enabled(true).with_wt_max_sessions(32).with_max_concurrent_streams(32);
         let (mut cli, mut srv, mut cc, mut sc) = (cli_cfg(cfg), srv_cfg(cfg), Vec::new(), Vec::new());
+        srv.set_wt_origin_policy(H3OriginPolicy::AllowAny);
         cli.encode_local_control_stream(&mut cc).unwrap();
         srv.encode_local_control_stream(&mut sc).unwrap();
         srv.feed_control_frame(&cc[1..]).unwrap();
@@ -1925,5 +1926,88 @@ mod security_dos_and_uni_isolation {
         p.s.reset_webtransport_stream(&mut p.st, 4, 101).unwrap();
         p.s.reset_webtransport_stream(&mut p.st, 1, 102).unwrap();
         assert_eq!(p.st.resets, vec![(7, wt_error_to_h3(100)), (4, wt_error_to_h3(101)), (1, wt_error_to_h3(102))]);
+    }
+
+    #[test]
+    fn wave99_wt_datagram_rfc_security_bounds() {
+        // 1. RFC 9220 Extended CONNECT must be explicitly negotiated before accepting WebTransport CONNECT.
+        let mut srv_no_ext = srv_cfg(H3Config::new().with_enable_webtransport(true).with_wt_enabled(true));
+        let wt_req_wire = mk_hdrs(&webtransport_request_headers(b"wt.example", b"/s"));
+        assert_eq!(srv_no_ext.feed_request_frame(0, &wt_req_wire, false), Err(H3Error::InvalidPseudoHeader));
+        let mut cli_no_ext = cli_cfg(H3Config::new().with_enable_connect_protocol(true).with_enable_webtransport(true));
+        cli_no_ext.feed_control_frame(&mk_settings(&[setting(H3SettingId::EnableWebTransport, 1), setting(H3SettingId::WebTransportMaxSessions, 4)])).unwrap();
+        assert_eq!(cli_no_ext.encode_headers(0, &webtransport_request_headers(b"wt.example", b"/s"), &mut Vec::new(), None), Err(H3Error::InvalidPseudoHeader));
+
+        // 2. RFC 9297 H3 Datagram requires negotiated SETTINGS and an active client-initiated bidi stream.
+        let mut srv_dg = srv_cfg(H3Config::new().with_enable_h3_datagram(true));
+        let mut dg0 = Vec::new();
+        encode_h3_datagram(0, b"hello", &mut dg0).unwrap();
+        assert_eq!(srv_dg.feed_datagram(&dg0), Err(H3Error::SettingsError));
+        srv_dg.feed_control_frame(&mk_settings(&[setting(H3SettingId::H3Datagram, 1)])).unwrap();
+        assert_eq!(srv_dg.feed_datagram(&dg0), Err(H3Error::RequestRejected));
+        srv_dg.feed_request_frame(0, &mk_hdrs(&req4(b"GET", b"dg.example", b"/")), false).unwrap();
+        assert_eq!(srv_dg.feed_datagram(&dg0).unwrap(), H3Event::Datagram { stream_id: 0, payload: b"hello" });
+        srv_dg.encode_headers(0, &[(b":status", b"200")], &mut Vec::new(), None).unwrap();
+        srv_dg.reset_request_stream(0);
+        assert_eq!(srv_dg.feed_datagram(&dg0), Err(H3Error::RequestRejected));
+
+        // 3. WebTransport draft-15 zero initial limits strictly enforce 0 (never default to unlimited).
+        let zero_fc_cfg = wt_cfg(4).with_wt_enabled(true).with_wt_initial_max_data(0).with_wt_initial_max_streams_uni(0).with_wt_initial_max_streams_bidi(0);
+        let mut p_fc = DriverPair::new(zero_fc_cfg);
+        p_fc.c.send_request(&mut p_fc.ct, 0, &wt_req_hdrs(b"wt.example", b"/zero"), None, false).unwrap();
+        p_fc.c2s_bidi(0, false);
+        p_fc.s.send_response(&mut p_fc.st, 0, &[(b":status", b"200")], None, false).unwrap();
+        let fc = p_fc.s.connection().webtransport_flow_control(0).unwrap();
+        assert!(fc.is_local_data_enforced() && fc.is_local_streams_bidi_enforced() && fc.is_local_streams_uni_enforced());
+        assert_eq!((fc.local_max_data, fc.local_max_streams_bidi, fc.local_max_streams_uni), (0, 0, 0));
+        assert_eq!(feed_uni_ok(&mut p_fc.s, &mut p_fc.st, 6, &crate::mk_wt_uni(0, b"x"), false), Err(H3Error::RequestRejected));
+        let mut p_fc_data = DriverPair::new(wt_cfg(4).with_wt_enabled(true).with_wt_initial_max_data(0).with_wt_initial_max_streams_uni(2).with_wt_initial_max_streams_bidi(2));
+        p_fc_data.c.send_request(&mut p_fc_data.ct, 0, &wt_req_hdrs(b"wt.example", b"/zero-data"), None, false).unwrap();
+        p_fc_data.c2s_bidi(0, false);
+        p_fc_data.s.send_response(&mut p_fc_data.st, 0, &[(b":status", b"200")], None, false).unwrap();
+        assert_eq!(feed_uni_ok(&mut p_fc_data.s, &mut p_fc_data.st, 6, &crate::mk_wt_uni(0, b"1"), false), Err(H3Error::BodyTooLarge));
+
+        // 4. RFC 9297 capsule flood bounds against control-frame streaks.
+        let mut srv_cap = srv_cfg(wt_cfg(4).with_max_control_frames(4));
+        srv_cap.feed_request_frame(0, &wt_req_wire, false).unwrap();
+        srv_cap.encode_headers(0, &[(b":status", b"200")], &mut Vec::new(), None).unwrap();
+        let mut burst = Vec::new();
+        for _ in 0..5 {
+            encode_capsule(&Capsule::Unknown { capsule_type: 0x21, value: b"" }, &mut burst).unwrap();
+        }
+        assert_eq!(srv_cap.feed_capsule_data(0, &burst, false, |_, _| {}), Err(H3Error::ControlFrameLimitExceeded));
+
+        // 5. Early stream buffering restricted to WT-eligible sessions with per-session caps and non-WT rejection.
+        let wt_rej = H3ErrorCode::Unknown(WT_BUFFERED_STREAM_REJECTED);
+        let (mut no_wt_drv, mut no_wt_tr) = drv_tr(srv_cfg(H3Config::new()));
+        assert_eq!(feed_uni_ok(&mut no_wt_drv, &mut no_wt_tr, 6, &crate::mk_wt_uni(0, b"nope"), false), Err(H3Error::StreamCreationError));
+        assert_eq!(no_wt_drv.buffered_webtransport_stream_count(), 0);
+        let (mut no_ext_drv, mut no_ext_tr) = drv_tr(srv_cfg(H3Config::new().with_enable_webtransport(true)));
+        feed_uni_ok(&mut no_ext_drv, &mut no_ext_tr, 6, &crate::mk_wt_uni(0, b"nope"), false).unwrap();
+        assert_eq!(no_ext_drv.buffered_webtransport_stream_count(), 0);
+        assert!(no_ext_tr.stopped.contains(&(6, wt_rej)));
+
+        let mut p_buf = DriverPair::new(wt_cfg(4).with_wt_max_buffered_streams(8).with_wt_max_buffered_streams_per_session(2));
+        feed_uni_ok(&mut p_buf.s, &mut p_buf.st, 6, &crate::mk_wt_uni(0, b"a"), false).unwrap();
+        feed_uni_ok(&mut p_buf.s, &mut p_buf.st, 10, &crate::mk_wt_uni(0, b"b"), false).unwrap();
+        feed_uni_ok(&mut p_buf.s, &mut p_buf.st, 14, &crate::mk_wt_uni(0, b"c"), false).unwrap();
+        assert_eq!(p_buf.s.buffered_webtransport_stream_count_for_session(0), 2);
+        assert!(p_buf.st.stopped.contains(&(14, wt_rej)));
+        // Sending a regular non-WT GET on stream 0 immediately rejects buffered early WT streams for stream 0.
+        p_buf.c.send_request(&mut p_buf.ct, 0, &req4(b"GET", b"wt.example", b"/plain"), None, false).unwrap();
+        p_buf.c2s_bidi(0, false);
+        assert_eq!(p_buf.s.buffered_webtransport_stream_count_for_session(0), 0);
+        assert!(p_buf.st.stopped.contains(&(6, wt_rej)) && p_buf.st.stopped.contains(&(10, wt_rej)));
+
+        // 6. H3Connection built-in H3OriginPolicy enforcement (SameOrigin default, AllowList, AllowAny).
+        let mut srv_orig = srv_cfg(wt_cfg(4));
+        let cross_origin_hdrs: &[(&[u8], &[u8])] =
+            &[(b":method", b"CONNECT"), (b":protocol", PROTOCOL_WEBTRANSPORT), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/session"), (ORIGIN_HEADER, b"https://evil.example")];
+        assert_eq!(srv_orig.feed_request_frame(0, &mk_hdrs(cross_origin_hdrs), false), Err(H3Error::RequestRejected));
+        srv_orig.set_wt_origin_policy(H3OriginPolicy::AllowList(vec![b"https://partner.example".to_vec()]));
+        assert_eq!(srv_orig.feed_request_frame(4, &mk_hdrs(cross_origin_hdrs), false), Err(H3Error::RequestRejected));
+        let partner_hdrs: &[(&[u8], &[u8])] =
+            &[(b":method", b"CONNECT"), (b":protocol", PROTOCOL_WEBTRANSPORT), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/session"), (ORIGIN_HEADER, b"https://partner.example:443")];
+        assert!(srv_orig.feed_request_frame(8, &mk_hdrs(partner_hdrs), false).is_ok());
     }
 }

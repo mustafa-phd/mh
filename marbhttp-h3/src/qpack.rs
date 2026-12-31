@@ -97,7 +97,8 @@ const fn build_static_blob() -> [u8; STATIC_BLOB_LEN + FIELD_BLOCK_INLINE_PAD] {
     }
     blob
 }
-const STATIC_BLOB: &[u8; STATIC_BLOB_LEN + FIELD_BLOCK_INLINE_PAD] = &build_static_blob();
+const STATIC_BLOB_CONST: &[u8; STATIC_BLOB_LEN + FIELD_BLOCK_INLINE_PAD] = &build_static_blob();
+static STATIC_BLOB: [u8; STATIC_BLOB_LEN + FIELD_BLOCK_INLINE_PAD] = build_static_blob();
 const QPACK_STATIC_LEN: usize = STATIC_RAW.len();
 pub(crate) const STATIC_SENSITIVE_MASK: u128 = {
     let (mut m, mut i) = (0u128, 0usize);
@@ -115,7 +116,7 @@ pub const QPACK_STATIC_TABLE: [(&[u8], &[u8]); 99] = {
     while i < 99 {
         let (n, v) = STATIC_RAW[i];
         let (nl, vl) = (n.len(), v.len());
-        t[i] = (STATIC_BLOB.split_at(off).1.split_at(nl).0, STATIC_BLOB.split_at(off + nl).1.split_at(vl).0);
+        t[i] = (STATIC_BLOB_CONST.split_at(off).1.split_at(nl).0, STATIC_BLOB_CONST.split_at(off + nl).1.split_at(vl).0);
         off += nl + vl;
         i += 1;
     }
@@ -812,7 +813,7 @@ impl QpackScratch {
         let b = self.block_mut();
         for (i, &h) in saved[..len].iter().enumerate() {
             b.push_packed_pair_padded(
-                STATIC_BLOB,
+                &STATIC_BLOB,
                 h.name.off as usize,
                 (h.name.len + h.value.len) as usize,
                 h.name.len as usize,
@@ -1780,8 +1781,8 @@ impl RicTracker {
     }
 }
 
-const FIELD_SETS: usize = 64;
-const FIELD_WAYS: usize = 4;
+const FIELD_SETS: usize = 128;
+const FIELD_WAYS: usize = 2;
 const FIELD_WIRE_MAX: usize = 48;
 const FIELD_DEC_MAX: usize = 64;
 const DEC_SEC_SETS: usize = 4;
@@ -2529,7 +2530,7 @@ impl QpackDecoder {
     #[inline(always)]
     fn push_packed_static(idx: usize, scratch: &mut QpackScratch) -> (usize, usize) {
         let ((off, nl, vl), sf) = (unpack_static_span(STATIC.spans[idx]), STATIC.flags[idx]);
-        scratch.push_packed_pair(STATIC_BLOB, off, nl + vl, nl, PROV_VALID_VALUE | if (sf & SM_REG) != 0 { PROV_VALID_NAME | PROV_NON_FORBIDDEN } else { 0 } | if (sf & SM_PCHAR) != 0 { PROV_VALID_PCHAR } else { 0 });
+        scratch.push_packed_pair(&STATIC_BLOB, off, nl + vl, nl, PROV_VALID_VALUE | if (sf & SM_REG) != 0 { PROV_VALID_NAME | PROV_NON_FORBIDDEN } else { 0 } | if (sf & SM_PCHAR) != 0 { PROV_VALID_PCHAR } else { 0 });
         (nl, vl)
     }
     #[cold]
@@ -2918,16 +2919,32 @@ impl QpackDecoder {
         d == 0
     }
     #[inline(always)]
-    fn decode_str_into(raw: &[u8], is_huff: bool, dst: &mut [u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD], buf_len: usize) -> Result<Option<(usize, u8)>, H3Error> {
+    fn classify_raw_str_flags<const IS_NAME: bool>(raw: &[u8]) -> u8 {
+        if IS_NAME {
+            if is_valid_strict_header_name(raw) {
+                HF_NAME
+            } else {
+                0
+            }
+        } else if raw.is_empty() {
+            HF_VAL | HF_PCHAR
+        } else if is_valid_strict_header_value(raw) {
+            HF_VAL | if is_valid_strict_pchar(raw) { HF_PCHAR } else { 0 }
+        } else {
+            0
+        }
+    }
+    #[inline(always)]
+    fn decode_str_into<const IS_NAME: bool>(raw: &[u8], is_huff: bool, dst: &mut [u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD], buf_len: usize) -> Result<Option<(usize, u8)>, H3Error> {
         if !is_huff {
             if buf_len + raw.len() > FIELD_BLOCK_INLINE_BUF {
                 return Ok(None);
             }
             dst[buf_len..buf_len + raw.len()].copy_from_slice(raw);
-            return Ok(Some((raw.len(), 0)));
+            return Ok(Some((raw.len(), Self::classify_raw_str_flags::<IS_NAME>(raw))));
         }
         if raw.is_empty() {
-            return Ok(Some((0, HF_VAL | HF_PCHAR)));
+            return Ok(Some((0, if IS_NAME { 0 } else { HF_VAL | HF_PCHAR })));
         }
         match huffman_decode_into_slice_checked(raw, &mut dst[buf_len..FIELD_BLOCK_INLINE_BUF]) {
             Ok((dlen, rf)) => Ok(Some((dlen, rf & 0x07))),
@@ -2942,7 +2959,7 @@ impl QpackDecoder {
         if buf_len + total > FIELD_BLOCK_INLINE_BUF {
             return None;
         }
-        copy_short_padded(dst, buf_len, STATIC_BLOB, off, total);
+        copy_short_padded(dst, buf_len, &STATIC_BLOB, off, total);
         Some((SpanHeader { name: Span { off: buf_len as u32, len: nl as u32 }, value: Span { off: (buf_len + nl) as u32, len: vl as u32 } }, total))
     }
     #[inline(always)]
@@ -3004,7 +3021,7 @@ impl QpackDecoder {
             if buf_len + nl > FIELD_BLOCK_INLINE_BUF {
                 return Ok(None);
             }
-            copy_short_padded(dst, buf_len, STATIC_BLOB, off, nl);
+            copy_short_padded(dst, buf_len, &STATIC_BLOB, off, nl);
             (Span { off: buf_len as u32, len: nl as u32 }, n1, if (sf & SM_REG) != 0 { HF_NAME as u16 | HF_SAFE_REG_NAME } else { 0 }, sf & SM_KIND_MASK, buf_len + nl, false, never_idx)
         } else if (b & 0xe0) == 0x20 {
             let never_idx = (b & 0x10) != 0;
@@ -3038,7 +3055,7 @@ impl QpackDecoder {
                 dst[buf_len..buf_len + nlen].copy_from_slice(&ns.dec[..nlen]);
                 (Span { off: buf_len as u32, len: nlen as u32 }, n_end, ns.flags, ns.kind, buf_len + nlen, ns.is_cap, false)
             } else {
-                let Some((nlen, nrf)) = Self::decode_str_into(raw_n, is_huff, dst, buf_len)? else {
+                let Some((nlen, nrf)) = Self::decode_str_into::<true>(raw_n, is_huff, dst, buf_len)? else {
                     return Ok(None);
                 };
                 let (fl, k, is_cap) = Self::classify_lit_name(&dst[buf_len..buf_len + nlen], nrf);
@@ -3071,7 +3088,7 @@ impl QpackDecoder {
             }
         };
         let wlen = vpos + v_end;
-        let Some((vlen, vrf)) = Self::decode_str_into(raw_v, v_huff, dst, dec_start)? else {
+        let Some((vlen, vrf)) = Self::decode_str_into::<false>(raw_v, v_huff, dst, dec_start)? else {
             return Ok(None);
         };
         let val_slice = &dst[dec_start..dec_start + vlen];
@@ -3120,7 +3137,7 @@ impl QpackDecoder {
             let sbase = field_set_idx(c.seed, f8, l8, wlen) * FIELD_WAYS;
             let set = &mut c.slots[sbase..sbase + FIELD_WAYS];
             for s in set.iter_mut() {
-                if s.last8 == l8 && s.first8 == f8 && (s.wire_len as usize) == wlen && (wlen <= 16 || Self::wire_mid_eq(&s.mid, &cur[..wlen])) {
+                if (s.wire_len as usize) == wlen && s.last8 == l8 && s.first8 == f8 && (wlen <= 16 || Self::wire_mid_eq(&s.mid, &cur[..wlen])) {
                     if (s.flags & FL_HOT) == 0 {
                         s.flags |= FL_HOT;
                     }
@@ -3421,7 +3438,6 @@ impl QpackDecoder {
         *hdr_i += 1;
         Ok(Some((n, idx_u64)))
     }
-    #[cold]
     #[inline(never)]
     fn decode_dyn_nameref_inline(
         &self, cur: &[u8], (base, ric): (u64, u64), parts: &mut FieldBlockInlineParts<'_>, req: &mut FastReqCache, acc: &mut FastReqAcc,
@@ -3435,7 +3451,7 @@ impl QpackDecoder {
         }
         let (raw_v, v_end, v_huff) = split_prefixed_string(&cur[n1..], 7, 0x80).map_err(|err| map_str_err(err, H3Error::QpackDecompressionFailed))?;
         copy_short_padded(parts.buf, *buf_len, dyn_padded, off, nl);
-        let Some((vlen, vrf)) = Self::decode_str_into(raw_v, v_huff, parts.buf, *buf_len + nl)? else {
+        let Some((vlen, vrf)) = Self::decode_str_into::<false>(raw_v, v_huff, parts.buf, *buf_len + nl)? else {
             return Ok(None);
         };
         *min_idx = (*min_idx).min(idx_u64);
@@ -3572,6 +3588,15 @@ impl QpackDecoder {
                     }
                     Self::commit_lit_inline(&mut parts, &mut fast.req, &mut acc, (&mut prov, &mut has_cap, &mut hdr_i, &mut buf_len), (hdr, dtotal, fl, pflags));
                     pos += wlen;
+                }
+            } else if IS_DYN && (b & 0xd0) == 0x40 {
+                let never_idx = (b & 0x20) != 0;
+                let idx_before = hdr_i;
+                if let Some((n, _)) = self.decode_dyn_nameref_inline(cur, (base, ric), &mut parts, &mut fast.req, &mut acc, (&mut prov, &mut has_cap, &mut hdr_i, &mut buf_len, &mut min_idx))? {
+                    if never_idx {
+                        ni_mask |= 1u64 << idx_before;
+                    }
+                    pos += n;
                 }
             }
         }
@@ -3781,7 +3806,7 @@ impl QpackDecoder {
                 bail_if!(idx >= QPACK_STATIC_LEN as u64, H3Error::QpackDecompressionFailed);
                 let ((off, nl, _), sf) = (unpack_static_span(STATIC.spans[idx as usize]), STATIC.flags[idx as usize]);
                 pos += Self::decode_named_literal_padded(
-                    STATIC_BLOB,
+                    &STATIC_BLOB,
                     (off, nl),
                     (if (sf & SM_REG) != 0 { PROV_VALID_NAME | PROV_NON_FORBIDDEN } else { 0 } | if (b & 0x20) != 0 { PROV_NEVER_INDEXED } else { 0 }, false),
                     &block[pos..],

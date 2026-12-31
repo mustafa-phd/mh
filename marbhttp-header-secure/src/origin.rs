@@ -16,7 +16,55 @@
 
 use core::fmt;
 
-use crate::{sink::write_atomic, ByteSink};
+use crate::{impl_error_display, sink::write_atomic, ByteSink};
+
+/// Error returned while iterating a 16-bit big-endian length-prefixed RFC 8336 / RFC 9412 `ORIGIN` frame payload.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OriginPayloadError {
+    /// Payload ended mid-length prefix or before the declared origin bytes completed.
+    Truncated,
+}
+impl_error_display!(OriginPayloadError { Truncated => "truncated ORIGIN frame payload" });
+
+/// Zero-copy iterator over 16-bit big-endian length-prefixed origin entries in an RFC 8336 / RFC 9412 `ORIGIN` frame payload.
+#[derive(Clone, Copy, Debug)]
+pub struct OriginPayloadIter<'a> {
+    rest: &'a [u8],
+}
+impl<'a> OriginPayloadIter<'a> {
+    /// Creates a new [`OriginPayloadIter`] over `payload`.
+    #[inline(always)]
+    pub const fn new(payload: &'a [u8]) -> Self {
+        Self { rest: payload }
+    }
+    /// Returns the remaining unparsed bytes of the payload.
+    #[inline(always)]
+    pub const fn remaining(&self) -> &'a [u8] {
+        self.rest
+    }
+}
+impl<'a> Iterator for OriginPayloadIter<'a> {
+    type Item = Result<&'a [u8], OriginPayloadError>;
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.rest.is_empty() {
+            return None;
+        }
+        let Some((&hdr, tail)) = self.rest.split_first_chunk::<2>() else {
+            self.rest = b"";
+            return Some(Err(OriginPayloadError::Truncated));
+        };
+        let len = u16::from_be_bytes(hdr) as usize;
+        let Some((origin, next)) = tail.split_at_checked(len) else {
+            self.rest = b"";
+            return Some(Err(OriginPayloadError::Truncated));
+        };
+        self.rest = next;
+        Some(Ok(origin))
+    }
+}
+impl core::iter::FusedIterator for OriginPayloadIter<'_> {}
 
 /// Error returned while validating or encoding an RFC 8336 / RFC 9412 `ORIGIN` payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

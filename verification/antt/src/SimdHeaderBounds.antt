@@ -18,25 +18,7 @@
 --       * RequestN<N> / MaybeUninit<Header> initialized-prefix capacity & monotonicity (`written <= max_headers`)
 
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
-
-infix 4 ◌≡◌
-abbrev pub ◌≡◌ {ℓ} : {A : Type ℓ} → A → A → Type ℓ
-◌≡◌ {A = A} a b = (i : 𝕀) → A [ i = 0 ↦ a | i = 1 ↦ b ]
-
-abbrev pub refl {ℓ} : {A : Type ℓ} {a : A} → a ≡ a
-refl {a = a} = λ _. a
-
-infixr 20 ◌⊎◌
-pub data ◌⊎◌ (A B : Type 0) : Type 0 where
-  inl : A → A ⊎ B
-  inr : B → A ⊎ B
-
-pub data Bool : Type 0 where
-  false true : Bool
-
-abbrev pub cond {ℓ} : {A : Type ℓ} → Bool → A → A → A
-cond true x y = x
-cond false x y = y
+from mh_verify.Prelude use inl, inr, refl, ◌≡◌, ◌⊎◌
 
 -- ---------------------------------------------------------------------------
 -- 1. Remaining-Length (`rem`) Window Preconditions for 16B/32B/64B/128B Loads
@@ -397,3 +379,88 @@ pub scan_abs_http_avx2_trailing_dot_short_circuit_bounds :
     → (auth_start + last_ls < len) × (last_ls + 1 ≤ avail)
 scan_abs_http_avx2_trailing_dot_short_circuit_bounds auth_start avail last_ls len hav hlen hls =
   (omega, omega)
+
+-- ---------------------------------------------------------------------------
+-- 6. AVX2 Header & Byte-Range Scanning Shift-Safety & Load Bounds
+--    (`marbhttp-header/src/simd.rs::parse_request_native_avx2`,
+--     `parse_request_native_med`, `parse_byte_ranges_avx2`,
+--     `parse_byte_ranges_avx2_single`, `dec_range_spec_inline`)
+-- ---------------------------------------------------------------------------
+
+-- Theorem 21 (`marbhttp-header/src/simd.rs::parse_request_native_avx2`):
+-- In the short 1-header AVX2 fast path (`11 <= rem <= 32`, `total >= 32`), both
+-- right-shift `32 - rem` (`0..=21`) and mask left-shift `rem - 4` (`7..=28`) are
+-- strictly `< 32`, and `total - 32 + 32 == total`.
+pub avx2_short_header_shifts_safe :
+    (rem total : ℕ)
+    → 32 ≤ total
+    → 11 ≤ rem
+    → rem ≤ 32
+    → (32 - rem < 32) × (7 ≤ rem - 4) × (rem - 4 ≤ 28) × ((total - 32) + 32 ≡ total)
+avx2_short_header_shifts_safe rem total htot hlo hhi = (omega, omega, omega, omega)
+
+-- Theorem 22 (`marbhttp-header/src/simd.rs::parse_request_native_med`):
+-- In the medium 3-header AVX2 fast path (`68 <= rem0 <= 96`, `hs + rem0 == total`),
+-- `tail_rem = rem0 - 64` satisfies `4 <= tail_rem <= 32`, both shifts `32 - tail_rem`
+-- and `tail_rem - 4` are in `0..=28`, and when `7 <= b0 < 62`, `b0 + 4 < b1 < 62`,
+-- `b1 + 18 <= rem0`, both 16-byte loads at `ls1 = hs + b0 + 2` and `ls2 = hs + b1 + 2`
+-- satisfy `ls1 + 16 < ls2 + 16 <= total`.
+pub avx2_med_header_bounds_and_shifts_safe :
+    (hs rem0 total b0 b1 : ℕ)
+    → hs + rem0 ≡ total
+    → 68 ≤ rem0
+    → rem0 ≤ 96
+    → 7 ≤ b0
+    → b0 < 62
+    → b0 + 4 < b1
+    → b1 < 62
+    → b1 + 18 ≤ rem0
+    → (32 - (rem0 - 64) ≤ 28)
+      × ((rem0 - 64) - 4 ≤ 28)
+      × ((hs + b0 + 2) + 16 < (hs + b1 + 2) + 16)
+      × ((hs + b1 + 2) + 16 ≤ total)
+avx2_med_header_bounds_and_shifts_safe hs rem0 total b0 b1 hsum hlo hhi hb0lo hb0hi hb1lo hb1hi hb1end =
+  (omega, omega, omega, omega)
+
+-- Theorem 23 (`marbhttp-header/src/simd.rs::parse_byte_ranges_avx2`):
+-- In the AVX2 overlapping pair-load branch (`33 <= rem <= 63`, `base + rem <= len`),
+-- shift `sh = rem - 32` is in `1..=31 < 64`, both 32-byte loads `[base, base+32)` and
+-- `[base+rem-32, base+rem)` are in bounds, and sentinel bit `1u64 << rem` has `rem < 64`.
+pub avx2_range_pair_load_and_shift_safe :
+    (base rem len : ℕ)
+    → base + rem ≤ len
+    → 33 ≤ rem
+    → rem ≤ 63
+    → (1 ≤ rem - 32)
+      × (rem - 32 ≤ 31)
+      × (base + 32 ≤ len)
+      × ((base + rem - 32) + 32 ≤ len)
+      × (rem < 64)
+avx2_range_pair_load_and_shift_safe base rem len hlen hlo hhi =
+  (omega, omega, omega, omega, omega)
+
+-- Theorem 24 (`marbhttp-header/src/simd.rs::parse_byte_ranges_avx2_single`):
+-- In the AVX2 32-byte tail-load branch (`1 <= rem <= 32`, `32 <= base + rem <= len`),
+-- right-shift `r = 32 - rem` is in `0..=31 < 32` and load `[base+rem-32, base+rem)` is in bounds.
+pub avx2_range_tail_load_and_shift_safe :
+    (base rem len : ℕ)
+    → base + rem ≤ len
+    → 32 ≤ base + rem
+    → 1 ≤ rem
+    → rem ≤ 32
+    → (32 - rem < 32) × ((base + rem - 32) + 32 ≤ len)
+avx2_range_tail_load_and_shift_safe base rem len hlen h32 hlo hhi = (omega, omega)
+
+-- Theorem 25 (`marbhttp-header/src/simd.rs::dec_range_spec_inline`):
+-- For `1 <= n <= 4`, the SWAR 4-digit mask shift `(4 - n) * 8` is at most `24 < 32`,
+-- and when `base >= 6` with `d1 >= n`, the 4-byte unaligned load at `base + d1 - 4`
+-- starts at `>= 2` (never underflows below buffer start).
+pub avx2_range_dec4_shift_and_load_safe :
+    (base d1 n : ℕ)
+    → 6 ≤ base
+    → 1 ≤ n
+    → n ≤ 4
+    → n ≤ d1
+    → ((4 - n) + (4 - n) + (4 - n) + (4 - n) + (4 - n) + (4 - n) + (4 - n) + (4 - n) ≤ 24)
+      × (4 ≤ base + d1)
+avx2_range_dec4_shift_and_load_safe base d1 n hb hn1 hn4 hd1 = (omega, omega)

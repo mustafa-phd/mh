@@ -368,9 +368,7 @@ pub fn push_str_slice(buf: &mut [u8], pos: &mut usize, input: &[u8], (mask, h_bi
 #[doc(hidden)]
 #[cfg(feature = "alloc")]
 pub struct StageBufN<const N: usize> {
-    stack: [u8; N],
-    pos: usize,
-    spilled: Vec<u8>,
+    buf: crate::sink::StackSpillBuf<N>,
 }
 #[doc = "Default 256-byte stack-backed [`StageBufN`] staging buffer."]
 #[doc(hidden)]
@@ -381,46 +379,27 @@ impl<const N: usize> StageBufN<N> {
     #[doc = "Creates a new [`StageBuf`] with `reserve` leading bytes reserved for a later prefix."]
     #[inline(always)]
     pub fn new(reserve: usize) -> Self {
-        if reserve <= N {
-            Self { stack: [0u8; N], pos: reserve, spilled: Vec::new() }
-        } else {
-            Self { stack: [0u8; N], pos: 0, spilled: alloc::vec![0u8; reserve] }
-        }
-    }
-    #[cold]
-    #[inline(never)]
-    fn spill(&mut self, extra: usize) {
-        self.spilled.reserve(self.pos + extra);
-        self.spilled.extend_from_slice(&self.stack[..self.pos]);
+        Self { buf: crate::sink::StackSpillBuf::with_zeroed(reserve) }
     }
     #[doc = "Returns `true` if the staged bytes still reside in the inline stack buffer."]
     #[inline(always)]
     pub fn is_inline(&self) -> bool {
-        self.spilled.is_empty()
+        self.buf.is_inline()
     }
     #[doc = "Returns mutable access to the inline stack buffer and current write cursor if not yet spilled."]
     #[inline(always)]
     pub fn inline_slice_mut(&mut self) -> Option<(&mut [u8; N], usize)> {
-        self.spilled.is_empty().then_some((&mut self.stack, self.pos))
+        self.buf.inline_slice_mut()
     }
     #[doc = "Returns the staged bytes starting at `start`."]
     #[inline(always)]
     pub fn payload_from(&self, start: usize) -> &[u8] {
-        if self.spilled.is_empty() {
-            &self.stack[start..self.pos]
-        } else {
-            &self.spilled[start..]
-        }
+        &self.buf.as_slice()[start..]
     }
     #[doc = "Appends a single byte to the staging buffer."]
     #[inline(always)]
     pub fn push_byte(&mut self, b: u8) {
-        if self.spilled.is_empty() && self.pos < N {
-            self.stack[self.pos] = b;
-            self.pos += 1;
-        } else {
-            let _ = self.try_push(b);
-        }
+        let _ = self.buf.try_push(b);
     }
     #[doc = "Appends an RFC 7541/9204 prefixed integer to the staging buffer."]
     #[inline(always)]
@@ -436,8 +415,12 @@ impl<const N: usize> StageBufN<N> {
     #[inline(always)]
     pub fn push_str_prefixed(&mut self, s: &[u8], (pb, h, p): (u8, u8, u8), use_huff: bool) {
         let mask = ((1u16 << pb) - 1) as usize;
-        if self.spilled.is_empty() && push_str_slice(&mut self.stack, &mut self.pos, s, (mask, h, p), use_huff) {
-            return;
+        if let Some((buf, len)) = self.buf.inline_buf_and_len_mut() {
+            let mut pos = *len as usize;
+            if push_str_slice(buf, &mut pos, s, (mask, h, p), use_huff) {
+                *len = pos as u16;
+                return;
+            }
         }
         let _ = encode_string_prefixed(s, pb, h, p, use_huff, self);
     }
@@ -446,44 +429,31 @@ impl<const N: usize> StageBufN<N> {
 impl<const N: usize> ByteSink for StageBufN<N> {
     #[inline(always)]
     fn len(&self) -> usize {
-        if self.spilled.is_empty() {
-            self.pos
-        } else {
-            self.spilled.len()
-        }
+        self.buf.len()
     }
     #[inline(never)]
     fn try_push(&mut self, b: u8) -> Result<(), SinkOverflow> {
-        if self.spilled.is_empty() && self.pos < N {
-            self.stack[self.pos] = b;
-            self.pos += 1;
-        } else {
-            if self.spilled.is_empty() {
-                self.spill(64);
-            }
-            self.spilled.push(b);
-        }
-        Ok(())
+        self.buf.try_push(b)
     }
     #[inline(never)]
     fn try_extend_from_slice(&mut self, s: &[u8]) -> Result<(), SinkOverflow> {
-        if self.spilled.is_empty() && self.pos + s.len() <= N {
-            self.stack[self.pos..self.pos + s.len()].copy_from_slice(s);
-            self.pos += s.len();
-        } else {
-            if self.spilled.is_empty() {
-                self.spill(s.len());
-            }
-            self.spilled.extend_from_slice(s);
-        }
-        Ok(())
+        self.buf.try_extend_from_slice(s)
+    }
+    #[inline(always)]
+    fn try_claim_slice(&mut self, extra: usize) -> Option<&mut [u8]> {
+        self.buf.try_claim_slice(extra)
     }
     #[inline(always)]
     fn truncate(&mut self, len: usize) {
-        self.pos = self.pos.min(len);
-        if !self.spilled.is_empty() {
-            self.spilled.truncate(len);
-        }
+        self.buf.truncate(len);
+    }
+    #[inline(always)]
+    fn is_unbounded(&self) -> bool {
+        true
+    }
+    #[inline(always)]
+    fn reserve(&mut self, additional: usize) {
+        self.buf.reserve(additional);
     }
 }
 #[doc = "Splits an RFC 7541/9204 prefixed string from `buf`, returning `(payload, bytes_consumed, is_huffman)`."]
@@ -533,52 +503,7 @@ pub fn decode_string_prefixed(buf: &[u8], prefix_bits: u8, h_bit_mask: u8, out: 
     }
     Ok(end)
 }
-/// Error returned while iterating a 16-bit big-endian length-prefixed RFC 8336 / RFC 9412 `ORIGIN` frame payload.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum OriginPayloadError {
-    /// Payload ended mid-length prefix or before the declared origin bytes completed.
-    Truncated,
-}
-impl_error_display!(OriginPayloadError { Truncated => "truncated ORIGIN frame payload" });
-/// Zero-copy iterator over 16-bit big-endian length-prefixed origin entries in an RFC 8336 / RFC 9412 `ORIGIN` frame payload.
-#[derive(Clone, Copy, Debug)]
-pub struct OriginPayloadIter<'a> {
-    rest: &'a [u8],
-}
-impl<'a> OriginPayloadIter<'a> {
-    /// Creates a new [`OriginPayloadIter`] over `payload`.
-    #[inline(always)]
-    pub const fn new(payload: &'a [u8]) -> Self {
-        Self { rest: payload }
-    }
-    /// Returns the remaining unparsed bytes of the payload.
-    #[inline(always)]
-    pub const fn remaining(&self) -> &'a [u8] {
-        self.rest
-    }
-}
-impl<'a> Iterator for OriginPayloadIter<'a> {
-    type Item = Result<&'a [u8], OriginPayloadError>;
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.rest.is_empty() {
-            return None;
-        }
-        let Some((&hdr, tail)) = self.rest.split_first_chunk::<2>() else {
-            self.rest = b"";
-            return Some(Err(OriginPayloadError::Truncated));
-        };
-        let len = u16::from_be_bytes(hdr) as usize;
-        let Some((origin, next)) = tail.split_at_checked(len) else {
-            self.rest = b"";
-            return Some(Err(OriginPayloadError::Truncated));
-        };
-        self.rest = next;
-        Some(Ok(origin))
-    }
-}
-impl core::iter::FusedIterator for OriginPayloadIter<'_> {}
+pub use crate::origin::{OriginPayloadError, OriginPayloadIter};
 #[doc = "Fast non-cryptographic 64-bit hash over a byte slice for HPACK/QPACK lookup tables."]
 #[inline(always)]
 pub const fn fast_hash_slice(s: &[u8]) -> u64 {

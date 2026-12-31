@@ -144,3 +144,70 @@ pub fn decode_quic_varint_slice(buf: &[u8]) -> Option<(u64, usize)>
     }
     Some((acc, need))
 }
+
+/// Computes the minimal RFC 9000 §16 QUIC varint encoded byte length (`1`, `2`, `4`, or `8`),
+/// rejecting values exceeding `2^62 - 1`.
+#[total]
+pub fn encode_quic_varint_len(value: u64) -> Option<usize>
+    ensures { value > 4611686018427387903 → result ≡ None }
+    ensures { value ≤ 63 → result ≡ Some 1 }
+    ensures { 64 ≤ value → value ≤ 16383 → result ≡ Some 2 }
+    ensures { 16384 ≤ value → value ≤ 1073741823 → result ≡ Some 4 }
+    ensures { 1073741824 ≤ value → value ≤ 4611686018427387903 → result ≡ Some 8 }
+{
+    if value <= 63 {
+        Some(1)
+    } else if value <= 16383 {
+        Some(2)
+    } else if value <= 1073741823 {
+        Some(4)
+    } else if value <= 4611686018427387903 {
+        Some(8)
+    } else {
+        None
+    }
+}
+
+/// Classifies an RFC 9000 §2.1 QUIC stream ID as bidirectional (`(sid & 2) == 0`).
+#[total]
+pub fn quic_stream_is_bidi(sid: u64) -> bool
+    requires { sid ≤ 4611686018427387903 }
+    ensures { result ≡ ltb (sid % 4) 2 }
+{
+    (sid % 4) < 2
+}
+
+/// Classifies an RFC 9000 §2.1 QUIC stream ID as client-initiated (`(sid & 1) == 0`).
+#[total]
+pub fn quic_stream_is_client_initiated(sid: u64) -> bool
+    requires { sid ≤ 4611686018427387903 }
+    ensures { result ≡ eqb (sid % 2) 0 }
+{
+    (sid % 2) == 0
+}
+
+/// Validates RFC 9000 §17.3.1 Short 1-RTT header bounds matching
+/// `marbhttp-h3/src/quic.rs::parse_quic_packet_header` (`dcid_len <= 20` and `1 + dcid_len <= buf_len`).
+#[total]
+pub fn quic_short_header_len(expected_dcid_len: usize, buf_len: usize) -> Option<usize>
+    ensures { expected_dcid_len > 20 → result ≡ None }
+    ensures { buf_len ≤ expected_dcid_len → result ≡ None }
+    ensures { expected_dcid_len ≤ 20 → expected_dcid_len < buf_len → result ≡ Some (1 + expected_dcid_len) }
+{
+    if expected_dcid_len <= 20 && expected_dcid_len < buf_len {
+        Some(1 + expected_dcid_len)
+    } else {
+        None
+    }
+}
+
+/// Validates `marbhttp-h3/src/transport.rs::stop_sending_bidi_stream_dyn`:
+/// requires `sid <= MAX_VARINT` and bidirectional (`(sid & 2) == 0`).
+#[total]
+pub fn quic_stop_sending_bidi_allowed(sid: u64) -> bool
+    ensures { sid > 4611686018427387903 → result ≡ false }
+    ensures { 2 ≤ sid % 4 → result ≡ false }
+    ensures { sid ≤ 4611686018427387903 → sid % 4 < 2 → result ≡ true }
+{
+    sid <= 4611686018427387903 && (sid % 4) < 2
+}

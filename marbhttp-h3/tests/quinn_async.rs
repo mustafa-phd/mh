@@ -274,15 +274,63 @@ async fn quinn_loopback_h3_datagram_roundtrip() {
     assert!(client.max_datagram_size().is_some());
     assert!(server.max_datagram_size().is_some());
 
+    // Pre-SETTINGS datagrams must be rejected with SettingsError before wire allocation.
+    assert!(matches!(client.send_datagram(0, b"too-early"), Err(QuinnH3Error::H3(H3Error::SettingsError))));
+    assert!(matches!(server.recv_datagram().await, Err(QuinnH3Error::H3(H3Error::SettingsError))));
+
+    client.open_control_streams().await.unwrap();
+    server.open_control_streams().await.unwrap();
+    let c_uni = tokio::spawn({
+        let c = client.clone();
+        async move { c.drive_uni_streams().await }
+    });
+    let s_uni = tokio::spawn({
+        let s = server.clone();
+        async move { s.drive_uni_streams().await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !(client.peer_settings_received() && server.peer_settings_received()) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Inactive stream IDs must be rejected with RequestRejected.
+    assert!(matches!(client.send_datagram(0, b"no-stream"), Err(QuinnH3Error::H3(H3Error::RequestRejected))));
+
+    // Open two request streams (0 and 4 -> quarter_stream_id 0 and 1) to verify no double-shift bug.
+    let mut c_s0 = client.open_request_stream().await.unwrap();
+    c_s0.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"dg.example"), (b":path", b"/0")], false).await.unwrap();
+    let mut s_s0 = server.accept_request_stream().await.unwrap();
+    assert!(matches!(s_s0.recv_frame().await.unwrap(), Some(QuinnH3StreamFrame::RequestHeaders(_))));
+
+    let mut c_s4 = client.open_request_stream().await.unwrap();
+    assert_eq!(c_s4.stream_id(), 4);
+    c_s4.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"dg.example"), (b":path", b"/4")], false).await.unwrap();
+    let mut s_s4 = server.accept_request_stream().await.unwrap();
+    assert!(matches!(s_s4.recv_frame().await.unwrap(), Some(QuinnH3StreamFrame::RequestHeaders(_))));
+
+    // Oversized datagram must be rejected with FrameTooLarge before allocation.
+    let max_payload = client.max_datagram_payload_size(1).unwrap();
+    assert!(matches!(client.send_datagram(1, &vec![0u8; max_payload + 1]), Err(QuinnH3Error::H3(H3Error::FrameTooLarge))));
+
+    // quarter_stream_id = 0 -> stream_id = 0, quarter_stream_id = 1 -> stream_id = 4.
     client.send_datagram(0, b"h3-dgram-payload").unwrap();
     let (sid, payload) = tokio::time::timeout(Duration::from_secs(5), server.recv_datagram()).await.unwrap().unwrap();
     assert_eq!((sid, payload.as_slice()), (0, b"h3-dgram-payload".as_slice()));
 
-    server.send_datagram(0, b"h3-dgram-ack").unwrap();
+    client.send_datagram(1, b"h3-dgram-stream-4").unwrap();
+    let (sid4, payload4) = tokio::time::timeout(Duration::from_secs(5), server.recv_datagram()).await.unwrap().unwrap();
+    assert_eq!((sid4, payload4.as_slice()), (4, b"h3-dgram-stream-4".as_slice()));
+
+    server.send_datagram(1, b"h3-dgram-ack-4").unwrap();
     let (sid2, payload2) = tokio::time::timeout(Duration::from_secs(5), client.recv_datagram()).await.unwrap().unwrap();
-    assert_eq!((sid2, payload2.as_slice()), (0, b"h3-dgram-ack".as_slice()));
+    assert_eq!((sid2, payload2.as_slice()), (4, b"h3-dgram-ack-4".as_slice()));
 
     client.close(H3ErrorCode::NoError, b"done");
+    let _ = tokio::time::timeout(Duration::from_secs(2), c_uni).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), s_uni).await;
 }
 
 #[tokio::test]
@@ -469,5 +517,81 @@ async fn quinn_uni_empty_fin_before_type_does_not_abort_connection() {
     assert!(!s_uni.is_finished());
 
     server.close(H3ErrorCode::NoError, b"done");
+    let _ = tokio::time::timeout(Duration::from_secs(2), s_uni).await;
+}
+
+#[tokio::test]
+async fn quinn_loopback_webtransport_uni_bidi_and_capsules() {
+    let (_cep, _sep, c_raw, s_raw) = make_quinn_pair(b"h3", true).await;
+    let cfg = H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_enable_webtransport(true).with_wt_enabled(true);
+    let client = QuinnH3Connection::new_client(c_raw, cfg).unwrap();
+    let server = QuinnH3Connection::new_server(s_raw, cfg).unwrap();
+
+    client.open_control_streams().await.unwrap();
+    server.open_control_streams().await.unwrap();
+    let c_uni = tokio::spawn({
+        let c = client.clone();
+        async move { c.drive_uni_streams().await }
+    });
+    let s_uni = tokio::spawn({
+        let s = server.clone();
+        async move { s.drive_uni_streams().await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !(client.peer_settings_received() && server.peer_settings_received()) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Establish WebTransport session on stream 0 via Extended CONNECT.
+    let mut c_sess = client.open_request_stream().await.unwrap();
+    let session_id = c_sess.stream_id();
+    c_sess.send_request(&marbhttp_h3::webtransport_request_headers(b"wt.example", b"/wt"), false).await.unwrap();
+
+    let mut s_sess = server.accept_request_stream().await.unwrap();
+    let req = s_sess.recv_frame().await.unwrap().unwrap();
+    assert!(matches!(req, QuinnH3StreamFrame::RequestHeaders(ref h) if h.protocol.as_deref() == Some(b"webtransport")));
+    s_sess.send_response(&[(b":status", b"200")], false).await.unwrap();
+    let resp = c_sess.recv_frame().await.unwrap().unwrap();
+    assert!(matches!(resp, QuinnH3StreamFrame::ResponseHeaders(ref r) if r.status == 200));
+
+    // 1. WebTransport unidirectional stream: client -> server via drive_uni_streams + accept_webtransport_uni.
+    let mut c_wt_uni = client.open_webtransport_uni(session_id).await.unwrap();
+    c_wt_uni.write(b"hello-wt-uni").await.unwrap();
+    c_wt_uni.finish().unwrap();
+    let mut s_wt_uni = tokio::time::timeout(Duration::from_secs(5), server.accept_webtransport_uni()).await.unwrap().unwrap().unwrap();
+    assert_eq!(s_wt_uni.session_id(), session_id);
+    let mut uni_buf = vec![0u8; 64];
+    let n = s_wt_uni.read(&mut uni_buf).await.unwrap().unwrap();
+    assert_eq!(&uni_buf[..n], b"hello-wt-uni");
+    assert_eq!(s_wt_uni.read(&mut uni_buf).await.unwrap(), None);
+
+    // 2. WebTransport bidirectional stream: client <-> server.
+    let mut c_wt_bidi = client.open_webtransport_bidi(session_id).await.unwrap();
+    c_wt_bidi.write(b"wt-bidi-ping").await.unwrap();
+    c_wt_bidi.finish().unwrap();
+    let mut s_wt_bidi = tokio::time::timeout(Duration::from_secs(5), server.accept_webtransport_bidi()).await.unwrap().unwrap();
+    assert_eq!(s_wt_bidi.session_id(), session_id);
+    let mut bidi_buf = vec![0u8; 64];
+    let bn = s_wt_bidi.read(&mut bidi_buf).await.unwrap().unwrap();
+    assert_eq!(&bidi_buf[..bn], b"wt-bidi-ping");
+    s_wt_bidi.write(b"wt-bidi-pong").await.unwrap();
+    s_wt_bidi.finish().unwrap();
+    let rn = c_wt_bidi.read(&mut bidi_buf).await.unwrap().unwrap();
+    assert_eq!(&bidi_buf[..rn], b"wt-bidi-pong");
+
+    // 3. WebTransport capsules on the session stream.
+    c_sess.send_capsule(&marbhttp_h3::Capsule::DrainWebTransportSession, false).await.unwrap();
+    let caps = tokio::time::timeout(Duration::from_secs(5), s_sess.recv_capsules()).await.unwrap().unwrap().unwrap();
+    assert_eq!(caps, vec![marbhttp_h3::QuinnH3Capsule::DrainWebTransportSession]);
+
+    s_sess.send_capsule(&marbhttp_h3::Capsule::CloseWebTransportSession { error_code: 42, message: b"bye" }, true).await.unwrap();
+    let close_caps = tokio::time::timeout(Duration::from_secs(5), c_sess.recv_capsules()).await.unwrap().unwrap().unwrap();
+    assert_eq!(close_caps, vec![marbhttp_h3::QuinnH3Capsule::CloseWebTransportSession { error_code: 42, message: b"bye".to_vec() }]);
+
+    client.close(H3ErrorCode::NoError, b"done");
+    let _ = tokio::time::timeout(Duration::from_secs(2), c_uni).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), s_uni).await;
 }

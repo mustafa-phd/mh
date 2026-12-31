@@ -571,3 +571,27 @@ fn stream_table_four_concurrent_middle_close_churn_stays_bounded() {
     close_all(&mut conn, expected);
     assert_eq!((conn.active_stream_count(), conn.active_streams().count()), (0, 0));
 }
+
+#[test]
+fn stream_table_four_inline_streams_no_overflow_and_fifth_overflows() {
+    let mut srv = H2Connection::new(H2Config::new().with_require_preface(false));
+    for sid in [1u32, 3, 5, 7] {
+        srv.feed_frame(&crate::req_f(sid, b"POST", b"/inline", false)).unwrap();
+    }
+    assert_eq!(srv.active_stream_count(), 4);
+    assert!(!srv.has_stream_overflow());
+    // Close middle inline stream and open a replacement: still no overflow.
+    srv.feed_frame(&rst_f(3)).unwrap();
+    srv.feed_frame(&crate::req_f(9, b"POST", b"/inline-replace", false)).unwrap();
+    assert_eq!(srv.active_stream_count(), 4);
+    assert!(!srv.has_stream_overflow());
+    // Opening a 5th concurrent stream triggers overflow cleanly and preserves lookup for all 5 streams.
+    srv.feed_frame(&crate::req_f(11, b"POST", b"/overflow", false)).unwrap();
+    assert_eq!(srv.active_stream_count(), 5);
+    assert!(srv.has_stream_overflow());
+    for sid in [1u32, 5, 7, 9, 11] {
+        let df = data_f(sid, true, b"ok");
+        let (ev, _) = srv.feed_frame(&df).unwrap();
+        assert!(matches!(ev, H2Event::Data { stream_id, data: b"ok", end_stream: true } if stream_id == sid));
+    }
+}
