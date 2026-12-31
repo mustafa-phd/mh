@@ -52,10 +52,16 @@ if grep -qE '^(pingora-http|bytes)\s*=' "${E2E_DIR}/Cargo.toml"; then
     fail "e2e_servers/Cargo.toml must not declare unused pingora-http or bytes dependencies"
 fi
 grep -q 'Response<Vec<u8>>' "${E2E_DIR}/src/main.rs" || fail "e2e_servers pingora ServeHttp must return http::Response<Vec<u8>>"
+grep -q '"pingora-proxy"' "${E2E_DIR}/src/main.rs" || fail "e2e_servers missing realistic pingora-proxy upstream workload"
+grep -q 'fn serve_pingora_proxy' "${E2E_DIR}/src/main.rs" || fail "e2e_servers missing serve_pingora_proxy implementation"
+[[ -f "${SCRIPT_DIR}/uWebSockets/e2e_server.cpp" ]] || fail "missing live uWebSockets/e2e_server.cpp harness"
 if grep -q 'fn response_body' "${E2E_DIR}/src/main.rs"; then
     fail "e2e_servers pingora must not implement nonexistent ServeHttp::response_body"
 fi
-pass "e2e_servers standalone crate declares [workspace], axum/xitca-web/pingora features, and valid Pingora 0.9 ServeHttp"
+if grep -qE 'run_all\.sh.*uWebSockets|run_h2_h3\.sh.*quiche' "${SCRIPT_DIR}/run_e2e.sh"; then
+    fail "run_e2e.sh must never substitute parser microbenchmarks for live uWebSockets or quiche E2E servers"
+fi
+pass "e2e_servers standalone crate declares [workspace], axum/xitca-web/pingora/pingora-proxy features, valid Pingora 0.9 ServeHttp, and live uWebSockets harness"
 
 # 2. Verify zero forbidden lint/test-suppression attributes
 if grep -rnE '#!?\[(allow|ignore|rustfmt::skip)' "${E2E_DIR}/src"; then
@@ -198,6 +204,48 @@ for req in ("uWebSockets", "quiche", "zlib-ng", "brotli", "zstd"):
     assert re.fullmatch(r"[0-9a-f]{40}", by_name[req].get("ref", "")), f"invalid sha for {req}"
 PY
 pass "e2e_servers offline build, subprocess isolation, open-loop latency, and sources.json pins verified"
+
+# 5b. Verify live/SKIP uWebSockets & quiche E2E modes (never substituting parser microbenchmarks)
+uws_skip_log="${TMP_WORK}/uws_skip_cargo.log"
+: > "${uws_skip_log}"
+uws_skip_err="$(STUB_CARGO_LOG="${uws_skip_log}" PATH="${TMP_WORK}/bin:${PATH}" \
+    COMPETITORS_CACHE_DIR="${TMP_WORK}/empty_cache" \
+    bash "${SCRIPT_DIR}/run_e2e.sh" --self-test --offline --uwebsockets --quiche 2>&1 >/dev/null)"
+echo "${uws_skip_err}" | grep -q '\[SKIP\] uWebSockets live E2E server unavailable' || fail "missing uWebSockets offline [SKIP] diagnostic: ${uws_skip_err}"
+echo "${uws_skip_err}" | grep -q 'refusing to substitute parser microbench' || fail "uWebSockets [SKIP] missing parser-microbench refusal"
+echo "${uws_skip_err}" | grep -q '\[SKIP\] quiche live HTTP/3 E2E server unavailable' || fail "missing quiche offline [SKIP] diagnostic: ${uws_skip_err}"
+
+# Verify live uWebSockets E2E path using a real loopback HTTP/1.1 server stub + compiled e2e_servers client
+cat > "${TMP_WORK}/bin/stub_uws_server" <<EOF
+#!/usr/bin/env bash
+exec "${TMP_BIN}" --serve std-tcp-baseline
+EOF
+chmod +x "${TMP_WORK}/bin/stub_uws_server"
+
+cat > "${TMP_WORK}/bin/stub_quiche_e2e" <<'EOF'
+#!/usr/bin/env bash
+echo "{\"schema_version\":1,\"stack\":\"quiche-h3-e2e\",\"args\":\"$*\"}"
+EOF
+chmod +x "${TMP_WORK}/bin/stub_quiche_e2e"
+
+live_out="$(STUB_CARGO_LOG="${uws_skip_log}" PATH="${TMP_WORK}/bin:${PATH}" \
+    UWS_E2E_BIN="${TMP_WORK}/bin/stub_uws_server" \
+    QUICHE_E2E_BIN="${TMP_WORK}/bin/stub_quiche_e2e" \
+    E2E_SERVERS_BIN="${TMP_BIN}" \
+    bash "${SCRIPT_DIR}/run_e2e.sh" --iters 4 --warmup 2 --concurrency 2 --uwebsockets --quiche --json)"
+echo "${live_out}" | python3 -B -c '
+import json, sys
+docs = [json.loads(line) for line in sys.stdin if line.strip().startswith("{")]
+assert len(docs) == 2, f"expected 2 JSON docs (uwebsockets + quiche), got {len(docs)}"
+uws = docs[0]["stacks"][0]
+assert uws["stack"] == "uwebsockets", uws
+assert uws["isolation"] == "external", uws
+assert uws["requests"] == 8, uws
+assert uws["rps"] > 0, uws
+assert docs[1]["stack"] == "quiche-h3-e2e", docs[1]
+assert "--iters 4" in docs[1]["args"] and "--warmup 2" in docs[1]["args"], docs[1]
+' || fail "live uWebSockets/quiche E2E runner verification failed: ${live_out}"
+pass "run_e2e.sh live uWebSockets/quiche E2E runners and offline [SKIP] diagnostics verified"
 
 # 6. Optional online/cached feature compile check (--check-features)
 if [[ "${CHECK_FEATURES}" -eq 1 ]]; then

@@ -10,95 +10,87 @@ usage() {
 Usage: run_codecs.sh [OPTIONS]
 
 Benchmarks marbhttp-body compression codecs (Deflate, Zlib, Gzip, Zstd, Brotli)
-at 4 KiB and 64 KiB encode/decode against external Rust/C codec libraries
-(flate2/zlib-ng, zstd, brotli) with optional mimalloc global allocator.
+across oneshot and streaming chunked workloads against external Rust/C codec
+libraries (flate2/zlib-ng, zstd, brotli, in-process C libbrotli) with optional
+mimalloc global allocator and baseline regression gating.
 
 Options:
-  --iters <N>         Iterations per codec/size pair (default: 100)
-  --corpus <TYPE>     Payload corpus: json (default), web (HTML/CSS/JS/JSON), or mixed (HTTP wire + web + JSON)
-  --features <LIST>   Cargo features (e.g. all-competitors, flate2-zlib-ng,zstd-ext,brotli-ext)
-  --c-zlib-ng         Enable C zlib-ng competitor baseline (flate2-zlib-ng feature)
-  --c-brotli          Run optional C google/brotli CLI baseline if `brotli` is installed
-  --mimalloc          Enable optional mimalloc global allocator feature
-  --json              Emit JSON output
-  --tsv               Emit TSV output
-  --self-test         Fast deterministic smoke run
-  -h, --help          Show this help message
+  --iters <N>                 Iterations per codec/size pair (default: 100)
+  --corpus <TYPE>             Payload corpus: json (default), web (HTML/CSS/JS/JSON), or mixed (HTTP wire + web + JSON)
+  --mode <MODE>               Workload mode: oneshot (default), streaming, or all
+  --chunk-size <N>            Chunk size in bytes for streaming mode (default: 1024)
+  --sizes <CSV>               Comma-separated payload sizes in bytes (default: 4096,65536)
+  --features <LIST>           Cargo features (e.g. all-competitors, flate2-zlib-ng,zstd-ext,brotli-ext)
+  --c-zlib-ng                 Enable C zlib-ng competitor baseline (flate2-zlib-ng feature)
+  --c-brotli                  Run in-process C libbrotli baseline (zero subprocess/disk I/O per iteration)
+  --mimalloc                  Enable optional mimalloc global allocator feature
+  --save-baseline <FILE>      Save JSON results to <FILE> for future regression gating
+  --compare-baseline <FILE>   Compare against baseline JSON (exit 1 on regression)
+  --max-regression-pct <PCT>  Regression percentage threshold (default: 10.0)
+  --min-delta-ns <NS>         Minimum ns/iter delta threshold (default: 50.0)
+  --json                      Emit JSON output
+  --tsv                       Emit TSV output
+  --self-test                 Fast deterministic smoke run
+  -h, --help                  Show this help message
 EOF
 }
 
 # shellcheck source=scripts/_bench_gate_common.sh
 source "${REPO_ROOT}/scripts/_bench_gate_common.sh"
 
-run_c_brotli_cli() {
+run_c_brotli_inproc() {
     local target_dir="$1"
     local rustflags="$2"
     local corpus="$3"
     local c_iters="$4"
+    local mode="$5"
+    local chunk_size="$6"
+    local sizes="$7"
 
-    if ! command -v brotli >/dev/null 2>&1; then
-        echo "[SKIP] google/brotli CLI not installed (install: apt install brotli)" >&2
-        return 0
+    local c_bin="${C_BROTLI_BIN:-${target_dir}/c_brotli_bench}"
+    if [[ ! -x "${c_bin}" ]]; then
+        local cc_bin=""
+        if [[ -n "${CC:-}" ]]; then cc_bin="${CC}"
+        elif command -v gcc >/dev/null 2>&1; then cc_bin="gcc"
+        elif command -v clang >/dev/null 2>&1; then cc_bin="clang"
+        fi
+        if [[ -z "${cc_bin}" ]]; then
+            echo "[SKIP] in-process C libbrotli unavailable (no C compiler found)" >&2
+            return 0
+        fi
+        local cflags="" libs="-lbrotlienc -lbrotlidec"
+        if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libbrotlienc libbrotlidec 2>/dev/null; then
+            cflags="$(pkg-config --cflags libbrotlienc libbrotlidec)"
+            libs="$(pkg-config --libs libbrotlienc libbrotlidec)"
+        fi
+        mkdir -p "${target_dir}"
+        # shellcheck disable=SC2086
+        if ! "${cc_bin}" -std=c11 -O3 -march=native ${cflags} \
+            "${CODECS_DIR}/c_brotli_bench.c" ${libs} -o "${c_bin}" 2>/dev/null; then
+            echo "[SKIP] in-process C libbrotli headers/libraries not installed (install: apt install libbrotli-dev)" >&2
+            return 0
+        fi
     fi
-
-    local brotli_bin
-    brotli_bin="$(command -v brotli)"
-    local brotli_ver
-    brotli_ver="$(brotli --version 2>&1 | head -n 1 || true)"
-    echo "[c-brotli] google/brotli CLI detected: ${brotli_bin} (${brotli_ver}); note: CLI timings reflect external brotli process execution rather than in-process FFI" >&2
 
     (
         local tmp_dir
         tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/c_brotli_bench.XXXXXX")"
         trap 'rm -rf "${tmp_dir}"' EXIT
 
+        local dump_args=(--corpus "${corpus}" --dump-corpus "${tmp_dir}")
+        [[ -n "${sizes}" ]] && dump_args+=(--sizes "${sizes}")
         local bin_path="${target_dir}/release/codecs-ext-bench"
         if [[ -x "${bin_path}" ]]; then
-            "${bin_path}" --corpus "${corpus}" --dump-corpus "${tmp_dir}"
+            "${bin_path}" "${dump_args[@]}"
         else
-            (cd "${CODECS_DIR}" && CARGO_TARGET_DIR="${target_dir}" RUSTFLAGS="${rustflags}" cargo run --release -- --corpus "${corpus}" --dump-corpus "${tmp_dir}")
+            (cd "${CODECS_DIR}" && CARGO_TARGET_DIR="${target_dir}" RUSTFLAGS="${rustflags}" cargo run --release -- "${dump_args[@]}")
         fi
 
-        python3 -B - "${brotli_bin}" "${tmp_dir}" "${c_iters}" <<'PY' >&2
-import os
-import subprocess
-import sys
-import time
-
-brotli_bin, tmp_dir, iters_str = sys.argv[1], sys.argv[2], sys.argv[3]
-iters = max(1, int(iters_str))
-
-for size in (4096, 65536):
-    in_path = os.path.join(tmp_dir, f"payload_{size}.bin")
-    br_path = os.path.join(tmp_dir, f"payload_{size}.br")
-    dec_path = os.path.join(tmp_dir, f"payload_{size}.dec")
-    with open(in_path, "rb") as f:
-        raw = f.read()
-
-    # Warm-up encode & decode + roundtrip verification
-    subprocess.run([brotli_bin, "-q", "4", "-f", "-o", br_path, in_path], check=True)
-    subprocess.run([brotli_bin, "-d", "-f", "-o", dec_path, br_path], check=True)
-    with open(dec_path, "rb") as f:
-        if f.read() != raw:
-            raise RuntimeError(f"c-brotli roundtrip mismatch for size={size}")
-    comp_size = os.path.getsize(br_path)
-    ratio = comp_size / max(len(raw), 1)
-
-    t0 = time.perf_counter_ns()
-    for _ in range(iters):
-        subprocess.run([brotli_bin, "-q", "4", "-f", "-o", br_path, in_path], check=True)
-    enc_ns = max(1.0, (time.perf_counter_ns() - t0) / iters)
-    enc_mib = (len(raw) / (1024.0 * 1024.0)) / (enc_ns / 1_000_000_000.0)
-
-    t0 = time.perf_counter_ns()
-    for _ in range(iters):
-        subprocess.run([brotli_bin, "-d", "-f", "-o", dec_path, br_path], check=True)
-    dec_ns = max(1.0, (time.perf_counter_ns() - t0) / iters)
-    dec_mib = (len(raw) / (1024.0 * 1024.0)) / (dec_ns / 1_000_000_000.0)
-
-    print(f"[c-brotli] brotli c-brotli-cli encode size={len(raw)} comp={comp_size} ratio={ratio:.4f} ns/iter={enc_ns:.1f} MiB/s={enc_mib:.2f}")
-    print(f"[c-brotli] brotli c-brotli-cli decode size={len(raw)} comp={comp_size} ratio={ratio:.4f} ns/iter={dec_ns:.1f} MiB/s={dec_mib:.2f}")
-PY
+        local bench_args=(--corpus-dir "${tmp_dir}" --iters "${c_iters}")
+        [[ -n "${mode}" ]] && bench_args+=(--mode "${mode}")
+        [[ -n "${chunk_size}" ]] && bench_args+=(--chunk-size "${chunk_size}")
+        [[ -n "${sizes}" ]] && bench_args+=(--sizes "${sizes}")
+        "${c_bin}" "${bench_args[@]}"
     )
 }
 
@@ -106,22 +98,36 @@ run_codecs_main() {
     local iters="100"
     local iters_set="0"
     local corpus="json"
+    local mode=""
+    local chunk_size=""
+    local sizes=""
     local features=""
     local mimalloc="0"
     local c_zlib_ng="0"
     local c_brotli="0"
     local out_flag=""
     local self_test_flag=""
+    local save_baseline=""
+    local compare_baseline=""
+    local max_regression_pct=""
+    local min_delta_ns=""
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --iters) iters="${2:?missing value for --iters}"; iters_set="1"; shift 2 ;;
             --iters=*) iters="${1#--iters=}"; iters_set="1"; shift ;;
             --corpus) corpus="${2:?missing value for --corpus}"; shift 2 ;;
+            --mode) mode="${2:?missing value for --mode}"; shift 2 ;;
+            --chunk-size) chunk_size="${2:?missing value for --chunk-size}"; shift 2 ;;
+            --sizes) sizes="${2:?missing value for --sizes}"; shift 2 ;;
             --features) features="${2:?missing value for --features}"; shift 2 ;;
             --c-zlib-ng) c_zlib_ng="1"; shift ;;
             --c-brotli) c_brotli="1"; shift ;;
             --mimalloc) mimalloc="1"; shift ;;
+            --save-baseline) save_baseline="${2:?missing value for --save-baseline}"; shift 2 ;;
+            --compare-baseline) compare_baseline="${2:?missing value for --compare-baseline}"; shift 2 ;;
+            --max-regression-pct) max_regression_pct="${2:?missing value for --max-regression-pct}"; shift 2 ;;
+            --min-delta-ns) min_delta_ns="${2:?missing value for --min-delta-ns}"; shift 2 ;;
             --json) out_flag="--json"; shift ;;
             --tsv) out_flag="--tsv"; shift ;;
             --self-test) self_test_flag="--self-test"; shift ;;
@@ -153,6 +159,13 @@ run_codecs_main() {
         cargo_args+=(--iters "${iters}")
     fi
     cargo_args+=(--corpus "${corpus}")
+    [[ -n "${mode}" ]] && cargo_args+=(--mode "${mode}")
+    [[ -n "${chunk_size}" ]] && cargo_args+=(--chunk-size "${chunk_size}")
+    [[ -n "${sizes}" ]] && cargo_args+=(--sizes "${sizes}")
+    [[ -n "${save_baseline}" ]] && cargo_args+=(--save-baseline "${save_baseline}")
+    [[ -n "${compare_baseline}" ]] && cargo_args+=(--compare-baseline "${compare_baseline}")
+    [[ -n "${max_regression_pct}" ]] && cargo_args+=(--max-regression-pct "${max_regression_pct}")
+    [[ -n "${min_delta_ns}" ]] && cargo_args+=(--min-delta-ns "${min_delta_ns}")
     [[ -n "${out_flag}" ]] && cargo_args+=("${out_flag}")
     [[ -n "${self_test_flag}" ]] && cargo_args+=("${self_test_flag}")
 
@@ -166,7 +179,7 @@ run_codecs_main() {
         if [[ -n "${self_test_flag}" && "${iters_set}" == "0" ]]; then
             c_iters="4"
         fi
-        run_c_brotli_cli "${target_dir}" "${rustflags}" "${corpus}" "${c_iters}"
+        run_c_brotli_inproc "${target_dir}" "${rustflags}" "${corpus}" "${c_iters}" "${mode}" "${chunk_size}" "${sizes}"
     fi
 }
 

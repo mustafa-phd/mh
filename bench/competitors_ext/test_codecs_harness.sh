@@ -10,8 +10,13 @@ fail() { echo "[FAIL] $*" >&2; exit 1; }
 
 # 1. Verify standalone workspace isolation, marbhttp-body path dep, and competitor/allocator features
 [[ -f "${CODECS_DIR}/Cargo.toml" ]] || fail "missing ${CODECS_DIR}/Cargo.toml"
+[[ -f "${CODECS_DIR}/Cargo.lock" ]] || fail "missing pinned ${CODECS_DIR}/Cargo.lock"
 [[ -f "${CODECS_DIR}/src/main.rs" ]] || fail "missing ${CODECS_DIR}/src/main.rs"
+[[ -f "${CODECS_DIR}/c_brotli_bench.c" ]] || fail "missing in-process ${CODECS_DIR}/c_brotli_bench.c"
 [[ -f "${SCRIPT_DIR}/run_codecs.sh" ]] || fail "missing ${SCRIPT_DIR}/run_codecs.sh"
+if grep -q 'subprocess\.run' "${SCRIPT_DIR}/run_codecs.sh"; then
+    fail "run_codecs.sh must not invoke subprocess brotli CLI"
+fi
 
 grep -q '^\[workspace\]' "${CODECS_DIR}/Cargo.toml" || fail "codecs/Cargo.toml must declare [workspace]"
 grep -q 'marbhttp-body = { path = "../../../marbhttp-body" }' "${CODECS_DIR}/Cargo.toml" || fail "codecs/Cargo.toml missing marbhttp-body path dep"
@@ -36,7 +41,7 @@ bash -n "${REPO_ROOT}/scripts/_bench_gate_common.sh" "${SCRIPT_DIR}/common.sh" "
 grep -q '_bench_gate_common\.sh' "${SCRIPT_DIR}/run_codecs.sh" || fail "run_codecs.sh must source scripts/_bench_gate_common.sh"
 grep -q 'gate_native_rustflags' "${SCRIPT_DIR}/run_codecs.sh" || fail "run_codecs.sh must reuse gate_native_rustflags"
 help_out="$(bash "${SCRIPT_DIR}/run_codecs.sh" --help)"
-for token in mimalloc --corpus mixed --c-zlib-ng --c-brotli; do
+for token in mimalloc --corpus mixed --c-zlib-ng --c-brotli --mode --chunk-size --save-baseline --compare-baseline; do
     echo "${help_out}" | grep -q -- "${token}" || fail "run_codecs.sh --help missing ${token}"
 done
 (
@@ -90,45 +95,39 @@ check_codecs_rustflags "-C target-cpu=x86-64-v3" "-C target-cpu=x86-64-v3" "${TM
 check_codecs_rustflags "-C target-feature=+avx2" "-C target-feature=+avx2" "" "${DEFAULT_CODECS_TD}"
 pass "run_codecs.sh offline stub-cargo RUSTFLAGS and CARGO_TARGET_DIR propagation verified"
 
-# 4b. Offline --c-brotli stub execution and missing-binary [SKIP] checks
-cat > "${TMP_WORK}/bin/brotli" <<'EOF'
-#!/usr/bin/env bash
-if [[ "${1:-}" == "--version" ]]; then
-    echo "brotli 1.1.0-stub"
-    exit 0
-fi
-out=""
-in_file=""
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-        -o) out="$2"; shift 2 ;;
-        -q) shift 2 ;;
-        -f|-d) shift ;;
-        *) in_file="$1"; shift ;;
-    esac
-done
-cp "${in_file}" "${out}"
-EOF
-chmod +x "${TMP_WORK}/bin/brotli"
-
+# 4b. Offline --c-brotli in-process execution and missing-toolchain [SKIP] checks
 c_brotli_log="${TMP_WORK}/c_brotli_cargo.log"
 : > "${c_brotli_log}"
-c_brotli_err="$(STUB_CARGO_LOG="${c_brotli_log}" PATH="${TMP_WORK}/bin:${PATH}" CARGO_TARGET_DIR="${TMP_WORK}/stub_td" \
-    bash "${SCRIPT_DIR}/run_codecs.sh" --iters 2 --corpus mixed --c-brotli 2>&1 >/dev/null)"
-echo "${c_brotli_err}" | grep -q 'external brotli process execution' || fail "--c-brotli output missing process-execution note"
-echo "${c_brotli_err}" | grep -q '\[c-brotli\] brotli c-brotli-cli encode size=4096 ' || fail "--c-brotli missing 4096 encode timing"
-echo "${c_brotli_err}" | grep -q '\[c-brotli\] brotli c-brotli-cli decode size=65536 ' || fail "--c-brotli missing 65536 decode timing"
+if command -v gcc >/dev/null 2>&1 && pkg-config --exists libbrotlienc libbrotlidec 2>/dev/null; then
+    c_brotli_err="$(STUB_CARGO_LOG="${c_brotli_log}" PATH="${TMP_WORK}/bin:${PATH}" CARGO_TARGET_DIR="${TMP_WORK}/stub_td" \
+        bash "${SCRIPT_DIR}/run_codecs.sh" --iters 2 --corpus mixed --mode all --c-brotli 2>&1 >/dev/null)"
+    echo "${c_brotli_err}" | grep -q 'in-process libbrotli' || fail "--c-brotli output missing in-process libbrotli header: ${c_brotli_err}"
+    echo "${c_brotli_err}" | grep -q '\[c-brotli\] brotli c-libbrotli oneshot encode size=4096 ' || fail "--c-brotli missing 4096 oneshot encode timing"
+    echo "${c_brotli_err}" | grep -q '\[c-brotli\] brotli c-libbrotli streaming decode size=65536 ' || fail "--c-brotli missing 65536 streaming decode timing"
+else
+    cat > "${TMP_WORK}/bin/stub_c_brotli" <<'EOF'
+#!/usr/bin/env bash
+echo "[c-brotli] in-process libbrotli 1.1.0-stub (reused arena/state, zero subprocess/disk I/O)" >&2
+echo "[c-brotli] brotli c-libbrotli oneshot encode size=4096 comp=1024 ratio=0.2500 ns/iter=100.0 MiB/s=39.06" >&2
+echo "[c-brotli] brotli c-libbrotli streaming decode size=65536 comp=16384 ratio=0.2500 ns/iter=200.0 MiB/s=312.50" >&2
+EOF
+    chmod +x "${TMP_WORK}/bin/stub_c_brotli"
+    c_brotli_err="$(STUB_CARGO_LOG="${c_brotli_log}" PATH="${TMP_WORK}/bin:${PATH}" CARGO_TARGET_DIR="${TMP_WORK}/stub_td" \
+        C_BROTLI_BIN="${TMP_WORK}/bin/stub_c_brotli" \
+        bash "${SCRIPT_DIR}/run_codecs.sh" --iters 2 --corpus mixed --mode all --c-brotli 2>&1 >/dev/null)"
+    echo "${c_brotli_err}" | grep -q 'in-process libbrotli' || fail "--c-brotli stub output missing in-process header"
+fi
 
-mkdir -p "${TMP_WORK}/no_brotli_bin"
-ln -sf "${TMP_WORK}/bin/cargo" "${TMP_WORK}/no_brotli_bin/cargo"
+mkdir -p "${TMP_WORK}/no_cc_bin"
+ln -sf "${TMP_WORK}/bin/cargo" "${TMP_WORK}/no_cc_bin/cargo"
 for cmd in bash cat cmp cp date dirname env head mkdir mktemp printf python3 rm sed sh tr wc; do
     cmd_path="$(command -v "${cmd}" || true)"
-    [[ -n "${cmd_path}" ]] && ln -sf "${cmd_path}" "${TMP_WORK}/no_brotli_bin/${cmd}"
+    [[ -n "${cmd_path}" ]] && ln -sf "${cmd_path}" "${TMP_WORK}/no_cc_bin/${cmd}"
 done
-skip_err="$(STUB_CARGO_LOG="${c_brotli_log}" PATH="${TMP_WORK}/no_brotli_bin" CARGO_TARGET_DIR="${TMP_WORK}/stub_td" \
+skip_err="$(STUB_CARGO_LOG="${c_brotli_log}" PATH="${TMP_WORK}/no_cc_bin" CARGO_TARGET_DIR="${TMP_WORK}/stub_td_nocc" \
     bash "${SCRIPT_DIR}/run_codecs.sh" --iters 2 --c-brotli 2>&1 >/dev/null)"
-echo "${skip_err}" | grep -q '\[SKIP\] google/brotli CLI not installed' || fail "--c-brotli missing-binary [SKIP] not emitted"
-pass "run_codecs.sh --c-brotli stub encode/decode timing and missing-binary [SKIP] verified"
+echo "${skip_err}" | grep -q '\[SKIP\] in-process C libbrotli unavailable' || fail "--c-brotli missing-compiler [SKIP] not emitted: ${skip_err}"
+pass "run_codecs.sh --c-brotli in-process encode/decode timing and missing-toolchain [SKIP] verified"
 
 # 4c. Verify --self-test without explicit --iters omits full-run default --iters 100
 st_codecs_log="${TMP_WORK}/selftest_codecs.log"
@@ -225,4 +224,33 @@ assert len(doc["results"]) == 20
 [[ "$(wc -c < "${TMP_WORK}/dumped/payload_4096.bin" | tr -d '[:space:]')" == "4096" ]] || fail "--dump-corpus payload_4096.bin size mismatch"
 [[ "$(wc -c < "${TMP_WORK}/dumped/payload_65536.bin" | tr -d '[:space:]')" == "65536" ]] || fail "--dump-corpus payload_65536.bin size mismatch"
 
-pass "codecs offline build & 20-row JSON/TSV + web/mixed multi-block corpus + --dump-corpus smoke run verified"
+# 6. Verify streaming chunked workloads, custom sizes, and baseline regression gate
+"${TMP_BIN}" --self-test --corpus web --mode all --chunk-size 1024 --sizes 4096,16384 --json | python3 -B -c '
+import json, sys
+doc = json.load(sys.stdin)
+assert doc["mode"] == "all" and doc["chunk_size"] == 1024
+rows = doc["results"]
+assert len(rows) == 40, f"expected 40 rows (5 codecs x 2 modes x 2 dirs x 2 sizes), got {len(rows)}"
+modes = {r["mode"] for r in rows}
+assert modes == {"oneshot", "streaming"}, modes
+sizes = {r["size_bytes"] for r in rows}
+assert sizes == {4096, 16384}, sizes
+' || fail "codecs streaming + custom sizes smoke run failed"
+
+BASE_JSON="${TMP_WORK}/codecs_baseline.json"
+"${TMP_BIN}" --self-test --corpus web --mode streaming --save-baseline "${BASE_JSON}" --json >/dev/null || fail "codecs --save-baseline failed"
+"${TMP_BIN}" --self-test --corpus web --mode streaming --compare-baseline "${BASE_JSON}" --max-regression-pct 500.0 --min-delta-ns 1000000.0 --json >/dev/null || fail "codecs --compare-baseline pass gate failed"
+
+python3 -B - "${BASE_JSON}" "${TMP_WORK}/codecs_regressed.json" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+for r in doc["results"]:
+    r["ns_per_iter"] = 1.0
+with open(sys.argv[2], "w", encoding="utf-8") as fh:
+    json.dump(doc, fh, separators=(",", ":"))
+PY
+reg_rc=0
+"${TMP_BIN}" --self-test --corpus web --mode streaming --compare-baseline "${TMP_WORK}/codecs_regressed.json" --max-regression-pct 1.0 --min-delta-ns 1.0 --json >/dev/null 2>&1 || reg_rc=$?
+[[ "${reg_rc}" -eq 1 ]] || fail "codecs --compare-baseline expected exit 1 on regression, got ${reg_rc}"
+
+pass "codecs offline build & 20-row JSON/TSV + web/mixed/streaming corpus + regression gate + --dump-corpus verified"

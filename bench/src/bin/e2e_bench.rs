@@ -6,13 +6,14 @@ use marbhttp_h3::{
     decode_varint, encode_h3_frame, encode_quic_packet_header, encode_varint_into, parse_quic_packet_header, H3Config, H3Connection, H3Event, H3Frame, QpackDecoder, QpackEncoder, QpackScratch, QuicPacketHeader,
 };
 use marbhttp_header::span::{parse_request_secure_default, Request as SpanReq, SecureStatus};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::Path;
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -25,21 +26,27 @@ struct E2eCli {
     self_test: bool,
     rattle_corpus: bool,
     iters: usize,
+    warmup: usize,
     concurrency: usize,
+    h2_in_flight: usize,
+    server_threads: usize,
     target_rps: usize,
     serve: Option<String>,
 }
 
 impl Default for E2eCli {
     fn default() -> Self {
-        Self { help: false, json: false, self_test: false, rattle_corpus: false, iters: 200, concurrency: 4, target_rps: 0, serve: None }
+        Self { help: false, json: false, self_test: false, rattle_corpus: false, iters: 200, warmup: 32, concurrency: 4, h2_in_flight: 8, server_threads: 2, target_rps: 0, serve: None }
     }
 }
 
 fn parse_cli<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<E2eCli, String> {
     let mut cli = E2eCli::default();
     let mut iters_set = false;
+    let mut warmup_set = false;
     let mut conc_set = false;
+    let mut h2_inflight_set = false;
+    let mut srv_threads_set = false;
     parse_flags(args, |a, i, fl, inl| match fl {
         "-h" | "--help" if inl.is_none() => {
             cli.help = true;
@@ -62,9 +69,24 @@ fn parse_cli<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<E2eCli
             iters_set = true;
             Ok(())
         }
+        "--warmup" => {
+            cli.warmup = parse_usize_flag(a, i, fl, inl, 0)?;
+            warmup_set = true;
+            Ok(())
+        }
         "--concurrency" => {
             cli.concurrency = parse_usize_flag(a, i, fl, inl, 1)?;
             conc_set = true;
+            Ok(())
+        }
+        "--h2-in-flight" => {
+            cli.h2_in_flight = parse_usize_flag(a, i, fl, inl, 1)?;
+            h2_inflight_set = true;
+            Ok(())
+        }
+        "--server-threads" => {
+            cli.server_threads = parse_usize_flag(a, i, fl, inl, 1)?;
+            srv_threads_set = true;
             Ok(())
         }
         "--target-rps" => {
@@ -81,11 +103,54 @@ fn parse_cli<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<E2eCli
         if !iters_set {
             cli.iters = 32;
         }
+        if !warmup_set {
+            cli.warmup = 4;
+        }
         if !conc_set {
             cli.concurrency = 2;
         }
+        if !h2_inflight_set {
+            cli.h2_in_flight = 4;
+        }
+        if !srv_threads_set {
+            cli.server_threads = 2;
+        }
     }
     Ok(cli)
+}
+
+struct SyncGate {
+    target: usize,
+    state: Mutex<(usize, bool)>,
+    cvar: Condvar,
+}
+
+impl SyncGate {
+    fn new(target: usize) -> Self {
+        Self { target: target.max(1), state: Mutex::new((0, false)), cvar: Condvar::new() }
+    }
+
+    fn arrive(&self) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.1 {
+            return false;
+        }
+        guard.0 += 1;
+        if guard.0 >= self.target {
+            self.cvar.notify_all();
+            return true;
+        }
+        while guard.0 < self.target && !guard.1 {
+            guard = self.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        !guard.1
+    }
+
+    fn abort(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.1 = true;
+        self.cvar.notify_all();
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -241,9 +306,17 @@ fn decode_quic_h3_datagram(datagram: &[u8]) -> Result<(u8, u64, &[u8]), String> 
     Ok((pn, stream_id, &datagram[payload_off..]))
 }
 
-fn spawn_isolated_server(mode: &str) -> Result<(Child, SocketAddr), String> {
+fn spawn_isolated_server(mode: &str, server_threads: usize) -> Result<(Child, SocketAddr), String> {
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-    let mut child = Command::new(exe).arg("--serve").arg(mode).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().map_err(|e| format!("spawn --serve {mode}: {e}"))?;
+    let mut child = Command::new(exe)
+        .arg("--serve")
+        .arg(mode)
+        .arg("--server-threads")
+        .arg(server_threads.max(1).to_string())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|e| format!("spawn --serve {mode}: {e}"))?;
     let stdout = child.stdout.take().ok_or_else(|| format!("missing stdout for --serve {mode}"))?;
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
@@ -269,8 +342,34 @@ fn spawn_isolated_server(mode: &str) -> Result<(Child, SocketAddr), String> {
     }
 }
 
-fn serve_h1_loop(listener: TcpListener, stop: Option<Arc<AtomicBool>>) {
-    serve_tcp_loop(listener, stop, |mut st| {
+fn serve_tcp_multithreaded(listener: TcpListener, server_threads: usize, stop: Option<Arc<AtomicBool>>, handler: impl Fn(TcpStream) + Send + Sync + 'static) {
+    let threads = server_threads.max(1);
+    if threads == 1 {
+        serve_tcp_loop(listener, stop, handler);
+        return;
+    }
+    let handler = Arc::new(handler);
+    let mut handles = Vec::with_capacity(threads);
+    for _ in 0..threads {
+        let Ok(l) = listener.try_clone() else { continue };
+        let h = Arc::clone(&handler);
+        let s = stop.as_ref().map(Arc::clone);
+        handles.push(thread::spawn(move || serve_tcp_loop(l, s, move |st| h(st))));
+    }
+    drop(listener);
+    for handle in handles {
+        let _ = handle.join();
+    }
+}
+
+fn wake_tcp_listeners(addr: SocketAddr, server_threads: usize) {
+    for _ in 0..server_threads.max(1) {
+        let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(50));
+    }
+}
+
+fn serve_h1_loop(listener: TcpListener, server_threads: usize, stop: Option<Arc<AtomicBool>>) {
+    serve_tcp_multithreaded(listener, server_threads, stop, |mut st| {
         let _ = st.set_read_timeout(Some(Duration::from_secs(5)));
         let mut rbuf = Vec::with_capacity(4096);
         let mut tmp = [0u8; 4096];
@@ -297,24 +396,44 @@ fn serve_h1_loop(listener: TcpListener, stop: Option<Arc<AtomicBool>>) {
     });
 }
 
-fn serve_h2c_loop(listener: TcpListener, stop: Option<Arc<AtomicBool>>) {
-    serve_tcp_loop(listener, stop, |st| serve_h2_conn(st, b"ok-h2", b"e2e"));
+fn serve_h2c_loop(listener: TcpListener, server_threads: usize, stop: Option<Arc<AtomicBool>>) {
+    serve_tcp_multithreaded(listener, server_threads, stop, |st| serve_h2_conn(st, b"ok-h2", b"e2e"));
 }
 
-fn serve_h3_quic_udp_loop(srv_sock: UdpSocket, stop: Option<Arc<AtomicBool>>) {
-    let _ = srv_sock.set_read_timeout(Some(Duration::from_millis(200)));
+fn serve_httpbin_loop(listener: TcpListener, server_threads: usize, stop: Option<Arc<AtomicBool>>) {
+    let threads = server_threads.max(1);
+    if threads == 1 {
+        let _ = serve_listener(listener, stop);
+        return;
+    }
+    let mut handles = Vec::with_capacity(threads);
+    for _ in 0..threads {
+        let Ok(cloned) = listener.try_clone() else { continue };
+        let s = stop.as_ref().map(Arc::clone);
+        handles.push(thread::spawn(move || {
+            let _ = serve_listener(cloned, s);
+        }));
+    }
+    drop(listener);
+    for h in handles {
+        let _ = h.join();
+    }
+}
+
+fn serve_h3_quic_udp_worker(srv_sock: UdpSocket, stop: Option<Arc<AtomicBool>>, stream_stride: u64, stream_offset: u64) {
+    let _ = srv_sock.set_read_timeout(Some(Duration::from_millis(50)));
     let mut rbuf = [0u8; 4096];
     let mut resp_hdr = Vec::with_capacity(64);
     let mut resp_h3 = Vec::with_capacity(128);
     let mut resp_pkt = Vec::with_capacity(160);
     let mut qenc = QpackEncoder::new(0, false);
     let mut h3_srv = H3Connection::new_established(H3Config::new());
-    let mut next_stream_id = 0u64;
+    let mut next_stream_id = stream_offset * 4;
     while stop.as_ref().is_none_or(|s| !s.load(Ordering::Acquire)) {
         let Ok((n, peer)) = srv_sock.recv_from(&mut rbuf) else { continue };
         let Ok((pn, _client_sid, h3_payload)) = decode_quic_h3_datagram(&rbuf[..n]) else { continue };
         let sid = next_stream_id;
-        next_stream_id += 4;
+        next_stream_id += stream_stride * 4;
         if let Ok((H3Event::RequestHeaders { .. }, _)) = h3_srv.feed_request_frame(sid, h3_payload, true) {
             resp_hdr.clear();
             qenc.encode_field_section(&[(b":status", b"200")], &mut resp_hdr, None);
@@ -328,23 +447,41 @@ fn serve_h3_quic_udp_loop(srv_sock: UdpSocket, stop: Option<Arc<AtomicBool>>) {
     }
 }
 
+fn serve_h3_quic_udp_loop(srv_sock: UdpSocket, server_threads: usize, stop: Option<Arc<AtomicBool>>) {
+    let threads = server_threads.max(1);
+    if threads == 1 {
+        serve_h3_quic_udp_worker(srv_sock, stop, 1, 0);
+        return;
+    }
+    let mut handles = Vec::with_capacity(threads);
+    for idx in 0..threads {
+        let Ok(cloned) = srv_sock.try_clone() else { continue };
+        let s = stop.as_ref().map(Arc::clone);
+        let stride = threads as u64;
+        let offset = idx as u64;
+        handles.push(thread::spawn(move || serve_h3_quic_udp_worker(cloned, s, stride, offset)));
+    }
+    drop(srv_sock);
+    for h in handles {
+        let _ = h.join();
+    }
+}
+
 fn announce_ready(addr: SocketAddr) {
     println!("READY {addr}");
     let _ = std::io::stdout().flush();
 }
 
-fn run_serve_mode(mode: &str) -> ExitCode {
+fn run_serve_mode(mode: &str, server_threads: usize) -> ExitCode {
     match mode {
         "h1" | "h2c" | "httpbin" => {
             let Ok(listener) = TcpListener::bind("127.0.0.1:0") else { return ExitCode::FAILURE };
             let Ok(addr) = listener.local_addr() else { return ExitCode::FAILURE };
             announce_ready(addr);
             match mode {
-                "h1" => serve_h1_loop(listener, None),
-                "h2c" => serve_h2c_loop(listener, None),
-                _ => {
-                    let _ = serve_listener(listener, None);
-                }
+                "h1" => serve_h1_loop(listener, server_threads, None),
+                "h2c" => serve_h2c_loop(listener, server_threads, None),
+                _ => serve_httpbin_loop(listener, server_threads, None),
             }
             ExitCode::SUCCESS
         }
@@ -352,7 +489,7 @@ fn run_serve_mode(mode: &str) -> ExitCode {
             let Ok(sock) = UdpSocket::bind("127.0.0.1:0") else { return ExitCode::FAILURE };
             let Ok(addr) = sock.local_addr() else { return ExitCode::FAILURE };
             announce_ready(addr);
-            serve_h3_quic_udp_loop(sock, None);
+            serve_h3_quic_udp_loop(sock, server_threads, None);
             ExitCode::SUCCESS
         }
         other => {
@@ -362,11 +499,22 @@ fn run_serve_mode(mode: &str) -> ExitCode {
     }
 }
 
-fn run_h1_keepalive_bench(iters: usize, concurrency: usize, target_rps: usize, isolate: bool) -> Result<BenchMetric, String> {
+#[derive(Clone, Copy)]
+struct RunCfg {
+    iters: usize,
+    warmup: usize,
+    concurrency: usize,
+    h2_in_flight: usize,
+    server_threads: usize,
+    target_rps: usize,
+    isolate: bool,
+}
+
+fn run_h1_keepalive_bench(cfg: RunCfg) -> Result<BenchMetric, String> {
     let mut child_guard: Option<Child> = None;
     let mut inproc_guard: Option<(Arc<AtomicBool>, thread::JoinHandle<()>)> = None;
-    let (addr, server_pid, isolation) = if isolate {
-        let (child, addr) = spawn_isolated_server("h1")?;
+    let (addr, server_pid, isolation) = if cfg.isolate {
+        let (child, addr) = spawn_isolated_server("h1", cfg.server_threads)?;
         let pid = child.id();
         child_guard = Some(child);
         (addr, Some(pid), "subprocess")
@@ -375,24 +523,41 @@ fn run_h1_keepalive_bench(iters: usize, concurrency: usize, target_rps: usize, i
         let addr = listener.local_addr().map_err(|e| e.to_string())?;
         let stop = Arc::new(AtomicBool::new(false));
         let srv_stop = Arc::clone(&stop);
-        let srv = thread::spawn(move || serve_h1_loop(listener, Some(srv_stop)));
+        let srv_threads = cfg.server_threads;
+        let srv = thread::spawn(move || serve_h1_loop(listener, srv_threads, Some(srv_stop)));
         inproc_guard = Some((stop, srv));
         (addr, None, "in-process")
     };
 
-    let start = Instant::now();
-    let mut handles = Vec::with_capacity(concurrency);
-    for worker_idx in 0..concurrency {
+    let gate = Arc::new(SyncGate::new(cfg.concurrency + 1));
+    let mut handles = Vec::with_capacity(cfg.concurrency);
+    for worker_idx in 0..cfg.concurrency {
+        let gate_w = Arc::clone(&gate);
         handles.push(thread::spawn(move || -> Result<Vec<u64>, String> {
-            let mut st = TcpStream::connect(addr).map_err(|e| format!("h1 connect: {e}"))?;
+            let mut st = match TcpStream::connect(addr) {
+                Ok(s) => s,
+                Err(e) => {
+                    gate_w.abort();
+                    return Err(format!("h1 connect: {e}"));
+                }
+            };
             let _ = st.set_nodelay(true);
             let _ = st.set_read_timeout(Some(Duration::from_secs(5)));
             let req = b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n";
             let mut rbuf = Vec::with_capacity(256);
-            let mut samples = Vec::with_capacity(iters);
+            for _ in 0..cfg.warmup {
+                if let Err(e) = st.write_all(req).map_err(|e| e.to_string()).and_then(|()| read_http1_response(&mut st, &mut rbuf)) {
+                    gate_w.abort();
+                    return Err(e);
+                }
+            }
+            if !gate_w.arrive() {
+                return Err("h1 warmup aborted by sibling worker".into());
+            }
+            let mut samples = Vec::with_capacity(cfg.iters);
             let worker_start = Instant::now();
-            for i in 0..iters {
-                let t0 = paced_start(worker_start, worker_idx, i, concurrency, target_rps);
+            for i in 0..cfg.iters {
+                let t0 = paced_start(worker_start, worker_idx, i, cfg.concurrency, cfg.target_rps);
                 st.write_all(req).map_err(|e| e.to_string())?;
                 read_http1_response(&mut st, &mut rbuf)?;
                 samples.push(t0.elapsed().as_nanos() as u64);
@@ -400,7 +565,9 @@ fn run_h1_keepalive_bench(iters: usize, concurrency: usize, target_rps: usize, i
             Ok(samples)
         }));
     }
-    let mut all_samples = Vec::with_capacity(iters * concurrency);
+    let _ = gate.arrive();
+    let start = Instant::now();
+    let mut all_samples = Vec::with_capacity(cfg.iters * cfg.concurrency);
     let mut err: Option<String> = None;
     for h in handles {
         match h.join() {
@@ -411,14 +578,14 @@ fn run_h1_keepalive_bench(iters: usize, concurrency: usize, target_rps: usize, i
         }
     }
     let wall = start.elapsed();
-    let metric = summarize(MetricContext { name: "h1_keepalive_get", protocol: "http/1.1", load_mode: if target_rps > 0 { "open-loop" } else { "closed-loop" }, isolation, server_pid }, all_samples, wall);
+    let metric = summarize(MetricContext { name: "h1_keepalive_get", protocol: "http/1.1", load_mode: if cfg.target_rps > 0 { "open-loop" } else { "closed-loop" }, isolation, server_pid }, all_samples, wall);
     if let Some(mut c) = child_guard {
         let _ = c.kill();
         let _ = c.wait();
     }
     if let Some((stop, srv)) = inproc_guard {
         stop.store(true, Ordering::Release);
-        let _ = TcpStream::connect(addr);
+        wake_tcp_listeners(addr, cfg.server_threads);
         let _ = srv.join();
     }
     if let Some(e) = err {
@@ -427,11 +594,47 @@ fn run_h1_keepalive_bench(iters: usize, concurrency: usize, target_rps: usize, i
     Ok(metric)
 }
 
-fn run_h2c_bench(iters: usize, concurrency: usize, target_rps: usize, isolate: bool) -> Result<BenchMetric, String> {
+fn h2_drain_one_response(st: &mut TcpStream, cli: &mut marbhttp_h2::H2Connection, rbuf: &mut Vec<u8>, in_flight: &mut HashMap<u32, (Instant, bool)>, samples: Option<&mut Vec<u64>>) -> Result<(), String> {
+    loop {
+        read_h2_frame(st, rbuf)?;
+        let (ev, _) = cli.feed_frame(rbuf).map_err(|e| format!("h2 feed_frame: {e:?}"))?;
+        match ev {
+            H2Event::Response { stream_id, head, end_stream } => {
+                if !(200..300).contains(&head.status) {
+                    return Err(format!("h2 non-2xx status: {}", head.status));
+                }
+                if let Some(entry) = in_flight.get_mut(&stream_id) {
+                    entry.1 = true;
+                    if end_stream {
+                        let (t0, _) = in_flight.remove(&stream_id).ok_or("h2 missing stream")?;
+                        if let Some(out) = samples {
+                            out.push(t0.elapsed().as_nanos() as u64);
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            H2Event::Data { stream_id, end_stream: true, .. } => {
+                if let Some((t0, got_2xx)) = in_flight.remove(&stream_id) {
+                    if !got_2xx {
+                        return Err("h2 stream ended without 2xx response headers".into());
+                    }
+                    if let Some(out) = samples {
+                        out.push(t0.elapsed().as_nanos() as u64);
+                    }
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn run_h2c_bench(cfg: RunCfg) -> Result<BenchMetric, String> {
     let mut child_guard: Option<Child> = None;
     let mut inproc_guard: Option<(Arc<AtomicBool>, thread::JoinHandle<()>)> = None;
-    let (addr, server_pid, isolation) = if isolate {
-        let (child, addr) = spawn_isolated_server("h2c")?;
+    let (addr, server_pid, isolation) = if cfg.isolate {
+        let (child, addr) = spawn_isolated_server("h2c", cfg.server_threads)?;
         let pid = child.id();
         child_guard = Some(child);
         (addr, Some(pid), "subprocess")
@@ -440,53 +643,90 @@ fn run_h2c_bench(iters: usize, concurrency: usize, target_rps: usize, isolate: b
         let addr = listener.local_addr().map_err(|e| e.to_string())?;
         let stop = Arc::new(AtomicBool::new(false));
         let srv_stop = Arc::clone(&stop);
-        let srv = thread::spawn(move || serve_h2c_loop(listener, Some(srv_stop)));
+        let srv_threads = cfg.server_threads;
+        let srv = thread::spawn(move || serve_h2c_loop(listener, srv_threads, Some(srv_stop)));
         inproc_guard = Some((stop, srv));
         (addr, None, "in-process")
     };
 
-    let start = Instant::now();
-    let mut handles = Vec::with_capacity(concurrency);
-    for worker_idx in 0..concurrency {
+    let max_in_flight = cfg.h2_in_flight.clamp(1, 64);
+    let gate = Arc::new(SyncGate::new(cfg.concurrency + 1));
+    let mut handles = Vec::with_capacity(cfg.concurrency);
+    for worker_idx in 0..cfg.concurrency {
+        let gate_w = Arc::clone(&gate);
         handles.push(thread::spawn(move || -> Result<Vec<u64>, String> {
-            let (mut st, mut cli, mut wbuf, mut rbuf) = h2_connect_and_handshake(addr)?;
+            let (mut st, mut cli, mut wbuf, mut rbuf) = match h2_connect_and_handshake(addr) {
+                Ok(v) => v,
+                Err(e) => {
+                    gate_w.abort();
+                    return Err(e);
+                }
+            };
             let _ = st.set_nodelay(true);
-            let mut samples = Vec::with_capacity(iters);
             let hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"http"), (b":authority", b"127.0.0.1"), (b":path", b"/")];
-            let worker_start = Instant::now();
-            for i in 0..iters {
-                let t0 = paced_start(worker_start, worker_idx, i, concurrency, target_rps);
+            let mut in_flight: HashMap<u32, (Instant, bool)> = HashMap::with_capacity(max_in_flight);
+
+            // Warmup phase (unmeasured, respects h2_in_flight multiplexing)
+            let mut warm_sent = 0usize;
+            while warm_sent < cfg.warmup || !in_flight.is_empty() {
                 wbuf.clear();
-                let sid = cli.send_request(hdrs, true, &mut wbuf).map_err(|e| format!("h2 send_request: {e:?}"))?;
-                st.write_all(&wbuf).map_err(|e| e.to_string())?;
-                let mut got_status_2xx = false;
-                let mut got_end = false;
-                while !got_end {
-                    read_h2_frame(&mut st, &mut rbuf)?;
-                    let (ev, _) = cli.feed_frame(&rbuf).map_err(|e| format!("h2 feed_frame: {e:?}"))?;
-                    match ev {
-                        H2Event::Response { stream_id, head, end_stream } if stream_id == sid => {
-                            if !(200..300).contains(&head.status) {
-                                return Err(format!("h2 non-2xx status: {}", head.status));
-                            }
-                            got_status_2xx = true;
-                            if end_stream {
-                                got_end = true;
-                            }
+                while warm_sent < cfg.warmup && in_flight.len() < max_in_flight {
+                    match cli.send_request(hdrs, true, &mut wbuf) {
+                        Ok(sid) => {
+                            in_flight.insert(sid, (Instant::now(), false));
+                            warm_sent += 1;
                         }
-                        H2Event::Data { stream_id, end_stream, .. } if stream_id == sid && end_stream => got_end = true,
-                        _ => {}
+                        Err(e) => {
+                            gate_w.abort();
+                            return Err(format!("h2 warmup send_request: {e:?}"));
+                        }
                     }
                 }
-                if !got_status_2xx {
-                    return Err("h2 stream ended without 2xx response headers".into());
+                if !wbuf.is_empty()
+                    && let Err(e) = st.write_all(&wbuf)
+                {
+                    gate_w.abort();
+                    return Err(e.to_string());
                 }
-                samples.push(t0.elapsed().as_nanos() as u64);
+                if !in_flight.is_empty()
+                    && let Err(e) = h2_drain_one_response(&mut st, &mut cli, &mut rbuf, &mut in_flight, None)
+                {
+                    gate_w.abort();
+                    return Err(e);
+                }
+            }
+
+            if !gate_w.arrive() {
+                return Err("h2 warmup aborted by sibling worker".into());
+            }
+
+            let mut samples = Vec::with_capacity(cfg.iters);
+            let worker_start = Instant::now();
+            let mut sent = 0usize;
+            while sent < cfg.iters || !in_flight.is_empty() {
+                wbuf.clear();
+                while sent < cfg.iters && in_flight.len() < max_in_flight {
+                    let t0 = paced_start(worker_start, worker_idx, sent, cfg.concurrency, cfg.target_rps);
+                    let sid = cli.send_request(hdrs, true, &mut wbuf).map_err(|e| format!("h2 send_request: {e:?}"))?;
+                    in_flight.insert(sid, (t0, false));
+                    sent += 1;
+                    if cfg.target_rps > 0 {
+                        break;
+                    }
+                }
+                if !wbuf.is_empty() {
+                    st.write_all(&wbuf).map_err(|e| e.to_string())?;
+                }
+                if !in_flight.is_empty() {
+                    h2_drain_one_response(&mut st, &mut cli, &mut rbuf, &mut in_flight, Some(&mut samples))?;
+                }
             }
             Ok(samples)
         }));
     }
-    let mut all_samples = Vec::with_capacity(iters * concurrency);
+    let _ = gate.arrive();
+    let start = Instant::now();
+    let mut all_samples = Vec::with_capacity(cfg.iters * cfg.concurrency);
     let mut err: Option<String> = None;
     for h in handles {
         match h.join() {
@@ -497,14 +737,14 @@ fn run_h2c_bench(iters: usize, concurrency: usize, target_rps: usize, isolate: b
         }
     }
     let wall = start.elapsed();
-    let metric = summarize(MetricContext { name: "h2c_multiplexed_get", protocol: "http/2", load_mode: if target_rps > 0 { "open-loop" } else { "closed-loop" }, isolation, server_pid }, all_samples, wall);
+    let metric = summarize(MetricContext { name: "h2c_multiplexed_get", protocol: "http/2", load_mode: if cfg.target_rps > 0 { "open-loop" } else { "closed-loop" }, isolation, server_pid }, all_samples, wall);
     if let Some(mut c) = child_guard {
         let _ = c.kill();
         let _ = c.wait();
     }
     if let Some((stop, srv)) = inproc_guard {
         stop.store(true, Ordering::Release);
-        let _ = TcpStream::connect(addr);
+        wake_tcp_listeners(addr, cfg.server_threads);
         let _ = srv.join();
     }
     if let Some(e) = err {
@@ -513,11 +753,63 @@ fn run_h2c_bench(iters: usize, concurrency: usize, target_rps: usize, isolate: b
     Ok(metric)
 }
 
-fn run_h3_quic_udp_bench(iters: usize, concurrency: usize, target_rps: usize, isolate: bool) -> Result<BenchMetric, String> {
+struct H3UdpClientState {
+    qenc: QpackEncoder,
+    qdec: QpackDecoder,
+    qsc: QpackScratch,
+    hdr_buf: Vec<u8>,
+    req_h3: Vec<u8>,
+    req_pkt: Vec<u8>,
+    rbuf: [u8; 4096],
+}
+
+impl H3UdpClientState {
+    fn new() -> Self {
+        Self {
+            qenc: QpackEncoder::new(0, false),
+            qdec: QpackDecoder::new(0, 0),
+            qsc: QpackScratch::new(),
+            hdr_buf: Vec::with_capacity(128),
+            req_h3: Vec::with_capacity(160),
+            req_pkt: Vec::with_capacity(192),
+            rbuf: [0u8; 4096],
+        }
+    }
+
+    fn roundtrip(&mut self, sock: &UdpSocket, pn: u8, sid: u64) -> Result<(), String> {
+        self.hdr_buf.clear();
+        self.qenc.encode_field_section(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"127.0.0.1"), (b":path", b"/")], &mut self.hdr_buf, None);
+        self.req_h3.clear();
+        encode_h3_frame(&H3Frame::Headers { encoded_field_section: &self.hdr_buf }, &mut self.req_h3).map_err(|e| format!("h3 enc: {e:?}"))?;
+        encode_quic_h3_datagram(pn, sid, &self.req_h3, &mut self.req_pkt)?;
+        sock.send(&self.req_pkt).map_err(|e| e.to_string())?;
+        let n = sock.recv(&mut self.rbuf).map_err(|e| e.to_string())?;
+        let (resp_pn, _resp_sid, h3_resp) = decode_quic_h3_datagram(&self.rbuf[..n])?;
+        if resp_pn != pn {
+            return Err(format!("quic pn mismatch: expected {pn}, got {resp_pn}"));
+        }
+        let (frame, used) = marbhttp_h3::parse_h3_frame(h3_resp, 65_536).map_err(|e| format!("h3 dec hdr: {e:?}"))?;
+        let H3Frame::Headers { encoded_field_section } = frame else {
+            return Err("expected H3 HEADERS frame".into());
+        };
+        self.qdec.decode_field_section(encoded_field_section, &mut self.qsc, 65_536).map_err(|e| format!("qpack dec: {e:?}"))?;
+        let status_2xx = self.qsc.iter().find(|(k, _)| *k == b":status").and_then(|(_, v)| std::str::from_utf8(v).ok()).and_then(|s| s.parse::<u16>().ok()).is_some_and(|code| (200..300).contains(&code));
+        if !status_2xx {
+            return Err("h3 response missing 2xx :status".into());
+        }
+        let (data_frame, _) = marbhttp_h3::parse_h3_frame(&h3_resp[used..], 65_536).map_err(|e| format!("h3 dec data: {e:?}"))?;
+        if !matches!(data_frame, H3Frame::Data { .. }) {
+            return Err("expected H3 DATA frame".into());
+        }
+        Ok(())
+    }
+}
+
+fn run_h3_quic_udp_bench(cfg: RunCfg) -> Result<BenchMetric, String> {
     let mut child_guard: Option<Child> = None;
     let mut inproc_guard: Option<(Arc<AtomicBool>, thread::JoinHandle<()>)> = None;
-    let (addr, server_pid, isolation) = if isolate {
-        let (child, addr) = spawn_isolated_server("h3-quic-udp")?;
+    let (addr, server_pid, isolation) = if cfg.isolate {
+        let (child, addr) = spawn_isolated_server("h3-quic-udp", cfg.server_threads)?;
         let pid = child.id();
         child_guard = Some(child);
         (addr, Some(pid), "subprocess")
@@ -526,60 +818,54 @@ fn run_h3_quic_udp_bench(iters: usize, concurrency: usize, target_rps: usize, is
         let addr = srv_sock.local_addr().map_err(|e| e.to_string())?;
         let stop = Arc::new(AtomicBool::new(false));
         let srv_stop = Arc::clone(&stop);
-        let srv = thread::spawn(move || serve_h3_quic_udp_loop(srv_sock, Some(srv_stop)));
+        let srv_threads = cfg.server_threads;
+        let srv = thread::spawn(move || serve_h3_quic_udp_loop(srv_sock, srv_threads, Some(srv_stop)));
         inproc_guard = Some((stop, srv));
         (addr, None, "in-process")
     };
 
-    let start = Instant::now();
-    let mut handles = Vec::with_capacity(concurrency);
-    for worker_idx in 0..concurrency {
+    let gate = Arc::new(SyncGate::new(cfg.concurrency + 1));
+    let mut handles = Vec::with_capacity(cfg.concurrency);
+    for worker_idx in 0..cfg.concurrency {
+        let gate_w = Arc::clone(&gate);
         handles.push(thread::spawn(move || -> Result<Vec<u64>, String> {
-            let sock = UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("h3 client bind: {e}"))?;
-            sock.connect(addr).map_err(|e| e.to_string())?;
+            let sock = match UdpSocket::bind("127.0.0.1:0") {
+                Ok(s) => s,
+                Err(e) => {
+                    gate_w.abort();
+                    return Err(format!("h3 client bind: {e}"));
+                }
+            };
+            if let Err(e) = sock.connect(addr) {
+                gate_w.abort();
+                return Err(e.to_string());
+            }
             let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
-            let mut qenc = QpackEncoder::new(0, false);
-            let mut qdec = QpackDecoder::new(0, 0);
-            let mut qsc = QpackScratch::new();
-            let mut hdr_buf = Vec::with_capacity(128);
-            let mut req_h3 = Vec::with_capacity(160);
-            let mut req_pkt = Vec::with_capacity(192);
-            let mut rbuf = [0u8; 4096];
-            let mut samples = Vec::with_capacity(iters);
+            let mut state = H3UdpClientState::new();
+            for w in 0..cfg.warmup {
+                let pn = (w & 0xff) as u8;
+                if let Err(e) = state.roundtrip(&sock, pn, (w as u64) * 4) {
+                    gate_w.abort();
+                    return Err(e);
+                }
+            }
+            if !gate_w.arrive() {
+                return Err("h3 warmup aborted by sibling worker".into());
+            }
+            let mut samples = Vec::with_capacity(cfg.iters);
             let worker_start = Instant::now();
-            for i in 0..iters {
-                let t0 = paced_start(worker_start, worker_idx, i, concurrency, target_rps);
-                let pn = (i & 0xff) as u8;
-                hdr_buf.clear();
-                qenc.encode_field_section(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"127.0.0.1"), (b":path", b"/")], &mut hdr_buf, None);
-                req_h3.clear();
-                encode_h3_frame(&H3Frame::Headers { encoded_field_section: &hdr_buf }, &mut req_h3).map_err(|e| format!("h3 enc: {e:?}"))?;
-                encode_quic_h3_datagram(pn, (i as u64) * 4, &req_h3, &mut req_pkt)?;
-                sock.send(&req_pkt).map_err(|e| e.to_string())?;
-                let n = sock.recv(&mut rbuf).map_err(|e| e.to_string())?;
-                let (resp_pn, _resp_sid, h3_resp) = decode_quic_h3_datagram(&rbuf[..n])?;
-                if resp_pn != pn {
-                    return Err(format!("quic pn mismatch: expected {pn}, got {resp_pn}"));
-                }
-                let (frame, used) = marbhttp_h3::parse_h3_frame(h3_resp, 65_536).map_err(|e| format!("h3 dec hdr: {e:?}"))?;
-                let H3Frame::Headers { encoded_field_section } = frame else {
-                    return Err("expected H3 HEADERS frame".into());
-                };
-                qdec.decode_field_section(encoded_field_section, &mut qsc, 65_536).map_err(|e| format!("qpack dec: {e:?}"))?;
-                let status_2xx = qsc.iter().find(|(k, _)| *k == b":status").and_then(|(_, v)| std::str::from_utf8(v).ok()).and_then(|s| s.parse::<u16>().ok()).is_some_and(|code| (200..300).contains(&code));
-                if !status_2xx {
-                    return Err("h3 response missing 2xx :status".into());
-                }
-                let (data_frame, _) = marbhttp_h3::parse_h3_frame(&h3_resp[used..], 65_536).map_err(|e| format!("h3 dec data: {e:?}"))?;
-                if !matches!(data_frame, H3Frame::Data { .. }) {
-                    return Err("expected H3 DATA frame".into());
-                }
+            for i in 0..cfg.iters {
+                let t0 = paced_start(worker_start, worker_idx, i, cfg.concurrency, cfg.target_rps);
+                let pn = ((cfg.warmup + i) & 0xff) as u8;
+                state.roundtrip(&sock, pn, ((cfg.warmup + i) as u64) * 4)?;
                 samples.push(t0.elapsed().as_nanos() as u64);
             }
             Ok(samples)
         }));
     }
-    let mut all_samples = Vec::with_capacity(iters * concurrency);
+    let _ = gate.arrive();
+    let start = Instant::now();
+    let mut all_samples = Vec::with_capacity(cfg.iters * cfg.concurrency);
     let mut err: Option<String> = None;
     for h in handles {
         match h.join() {
@@ -590,7 +876,7 @@ fn run_h3_quic_udp_bench(iters: usize, concurrency: usize, target_rps: usize, is
         }
     }
     let wall = start.elapsed();
-    let metric = summarize(MetricContext { name: "h3_udp_frame_roundtrip", protocol: "quic-h3-frame", load_mode: if target_rps > 0 { "open-loop" } else { "closed-loop" }, isolation, server_pid }, all_samples, wall);
+    let metric = summarize(MetricContext { name: "h3_udp_frame_roundtrip", protocol: "quic-h3-frame", load_mode: if cfg.target_rps > 0 { "open-loop" } else { "closed-loop" }, isolation, server_pid }, all_samples, wall);
     if let Some(mut c) = child_guard {
         let _ = c.kill();
         let _ = c.wait();
@@ -608,6 +894,7 @@ fn run_h3_quic_udp_bench(iters: usize, concurrency: usize, target_rps: usize, is
 #[derive(Clone, Copy)]
 struct LoadOpts {
     iters: usize,
+    warmup: usize,
     concurrency: usize,
     target_rps: usize,
     server_pid: Option<u32>,
@@ -615,14 +902,30 @@ struct LoadOpts {
 }
 
 fn run_httpbin_case(addr: SocketAddr, name: &'static str, req: &'static [u8], opts: LoadOpts) -> Result<BenchMetric, String> {
-    let start = Instant::now();
+    let gate = Arc::new(SyncGate::new(opts.concurrency + 1));
     let mut handles = Vec::with_capacity(opts.concurrency);
     for worker_idx in 0..opts.concurrency {
+        let gate_w = Arc::clone(&gate);
         handles.push(thread::spawn(move || -> Result<Vec<u64>, String> {
-            let mut st = TcpStream::connect(addr).map_err(|e| format!("httpbin connect: {e}"))?;
+            let mut st = match TcpStream::connect(addr) {
+                Ok(s) => s,
+                Err(e) => {
+                    gate_w.abort();
+                    return Err(format!("httpbin connect: {e}"));
+                }
+            };
             let _ = st.set_nodelay(true);
             let _ = st.set_read_timeout(Some(Duration::from_secs(5)));
             let mut rbuf = Vec::with_capacity(8192);
+            for _ in 0..opts.warmup {
+                if let Err(e) = st.write_all(req).map_err(|e| e.to_string()).and_then(|()| read_http1_response(&mut st, &mut rbuf)) {
+                    gate_w.abort();
+                    return Err(e);
+                }
+            }
+            if !gate_w.arrive() {
+                return Err("httpbin warmup aborted by sibling worker".into());
+            }
             let mut samples = Vec::with_capacity(opts.iters);
             let worker_start = Instant::now();
             for i in 0..opts.iters {
@@ -634,6 +937,8 @@ fn run_httpbin_case(addr: SocketAddr, name: &'static str, req: &'static [u8], op
             Ok(samples)
         }));
     }
+    let _ = gate.arrive();
+    let start = Instant::now();
     let mut all_samples = Vec::with_capacity(opts.iters * opts.concurrency);
     for h in handles {
         let s = h.join().map_err(|_| "httpbin worker panicked".to_string())??;
@@ -680,15 +985,32 @@ fn run_rattle_corpus_case(addr: SocketAddr, opts: LoadOpts) -> Result<BenchMetri
         reqs.push(b"GET /get?rattle=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n".to_vec());
     }
     let reqs = Arc::new(reqs);
-    let start = Instant::now();
+    let gate = Arc::new(SyncGate::new(opts.concurrency + 1));
     let mut handles = Vec::with_capacity(opts.concurrency);
     for worker_id in 0..opts.concurrency {
         let reqs_w = Arc::clone(&reqs);
+        let gate_w = Arc::clone(&gate);
         handles.push(thread::spawn(move || -> Result<Vec<u64>, String> {
-            let mut st = TcpStream::connect(addr).map_err(|e| format!("rattle connect: {e}"))?;
+            let mut st = match TcpStream::connect(addr) {
+                Ok(s) => s,
+                Err(e) => {
+                    gate_w.abort();
+                    return Err(format!("rattle connect: {e}"));
+                }
+            };
             let _ = st.set_nodelay(true);
             let _ = st.set_read_timeout(Some(Duration::from_secs(5)));
             let mut rbuf = Vec::with_capacity(8192);
+            for w in 0..opts.warmup {
+                let req = &reqs_w[(worker_id + w) % reqs_w.len()];
+                if let Err(e) = st.write_all(req).map_err(|e| e.to_string()).and_then(|()| read_http1_response(&mut st, &mut rbuf)) {
+                    gate_w.abort();
+                    return Err(e);
+                }
+            }
+            if !gate_w.arrive() {
+                return Err("rattle warmup aborted by sibling worker".into());
+            }
             let mut samples = Vec::with_capacity(opts.iters);
             let worker_start = Instant::now();
             for i in 0..opts.iters {
@@ -701,6 +1023,8 @@ fn run_rattle_corpus_case(addr: SocketAddr, opts: LoadOpts) -> Result<BenchMetri
             Ok(samples)
         }));
     }
+    let _ = gate.arrive();
+    let start = Instant::now();
     let mut all_samples = Vec::with_capacity(opts.iters * opts.concurrency);
     for h in handles {
         let s = h.join().map_err(|_| "rattle worker panicked".to_string())??;
@@ -714,16 +1038,16 @@ fn run_rattle_corpus_case(addr: SocketAddr, opts: LoadOpts) -> Result<BenchMetri
     ))
 }
 
-fn run_all(iters: usize, concurrency: usize, rattle_corpus: bool, target_rps: usize, isolate: bool) -> Result<Vec<BenchMetric>, String> {
+fn run_all(cfg: RunCfg, rattle_corpus: bool) -> Result<Vec<BenchMetric>, String> {
     let mut metrics = Vec::with_capacity(8);
-    metrics.push(run_h1_keepalive_bench(iters, concurrency, target_rps, isolate)?);
-    metrics.push(run_h2c_bench(iters, concurrency, target_rps, isolate)?);
-    metrics.push(run_h3_quic_udp_bench(iters, concurrency, target_rps, isolate)?);
+    metrics.push(run_h1_keepalive_bench(cfg)?);
+    metrics.push(run_h2c_bench(cfg)?);
+    metrics.push(run_h3_quic_udp_bench(cfg)?);
 
     let mut child_guard: Option<Child> = None;
     let mut inproc_guard: Option<(Arc<AtomicBool>, thread::JoinHandle<()>)> = None;
-    let (addr, server_pid, isolation) = if isolate {
-        let (child, addr) = spawn_isolated_server("httpbin")?;
+    let (addr, server_pid, isolation) = if cfg.isolate {
+        let (child, addr) = spawn_isolated_server("httpbin", cfg.server_threads)?;
         let pid = child.id();
         child_guard = Some(child);
         (addr, Some(pid), "subprocess")
@@ -732,14 +1056,13 @@ fn run_all(iters: usize, concurrency: usize, rattle_corpus: bool, target_rps: us
         let addr = listener.local_addr().map_err(|e| e.to_string())?;
         let stop = Arc::new(AtomicBool::new(false));
         let srv_stop = Arc::clone(&stop);
-        let srv = thread::spawn(move || {
-            let _ = serve_listener(listener, Some(srv_stop));
-        });
+        let srv_threads = cfg.server_threads;
+        let srv = thread::spawn(move || serve_httpbin_loop(listener, srv_threads, Some(srv_stop)));
         inproc_guard = Some((stop, srv));
         (addr, None, "in-process")
     };
 
-    let load_opts = LoadOpts { iters, concurrency, target_rps, server_pid, isolation };
+    let load_opts = LoadOpts { iters: cfg.iters, warmup: cfg.warmup, concurrency: cfg.concurrency, target_rps: cfg.target_rps, server_pid, isolation };
     let httpbin_res = (|| -> Result<(), String> {
         metrics.push(run_httpbin_case(addr, "httpbin_mh_get", b"GET /get?bench=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n", load_opts)?);
         metrics.push(run_httpbin_case(
@@ -762,7 +1085,7 @@ fn run_all(iters: usize, concurrency: usize, rattle_corpus: bool, target_rps: us
     }
     if let Some((stop, srv)) = inproc_guard {
         stop.store(true, Ordering::Release);
-        let _ = TcpStream::connect(addr);
+        wake_tcp_listeners(addr, cfg.server_threads);
         let _ = srv.join();
     }
     httpbin_res?;
@@ -771,8 +1094,18 @@ fn run_all(iters: usize, concurrency: usize, rattle_corpus: bool, target_rps: us
 
 fn format_json(cli: &E2eCli, metrics: &[BenchMetric]) -> String {
     let mut out = String::with_capacity(1536);
-    let _ =
-        write!(out, "{{\"schema_version\":1,\"iters\":{},\"concurrency\":{},\"target_rps\":{},\"rss_kib\":{},\"pss_kib\":{},\"benchmarks\":[", cli.iters, cli.concurrency, cli.target_rps, read_rss_kib(), read_pss_kib());
+    let _ = write!(
+        out,
+        "{{\"schema_version\":1,\"iters\":{},\"warmup\":{},\"concurrency\":{},\"h2_in_flight\":{},\"server_threads\":{},\"target_rps\":{},\"rss_kib\":{},\"pss_kib\":{},\"benchmarks\":[",
+        cli.iters,
+        cli.warmup,
+        cli.concurrency,
+        cli.h2_in_flight,
+        cli.server_threads,
+        cli.target_rps,
+        read_rss_kib(),
+        read_pss_kib()
+    );
     for (i, m) in metrics.iter().enumerate() {
         if i > 0 {
             out.push(',');
@@ -808,14 +1141,15 @@ fn main() -> ExitCode {
     let cli = parse_cli(std::env::args().skip(1)).unwrap_or_else(die_arg);
     if cli.help {
         println!(
-            "Usage: e2e_bench [OPTIONS]\n\nOptions:\n  --iters <N>         Requests per worker (default: 200; 32 with --self-test).\n  --concurrency <N>   Concurrent client workers (default: 4; 2 with --self-test).\n  --target-rps <N>    Enable open-loop pacing at target RPS (measures queueing latency).\n  --rattle-corpus     Also replay bench/rattle-benchmark/corpus.jsonl against httpbin_mh.\n  --self-test         Fast deterministic smoke run verifying all E2E loops.\n  --json              Emit machine-readable JSON report to stdout.\n  --serve <MODE>      Internal isolated server subprocess mode (h1|h2c|h3-quic-udp|httpbin).\n  -h, --help          Print this help message and exit."
+            "Usage: e2e_bench [OPTIONS]\n\nOptions:\n  --iters <N>           Requests per worker (default: 200; 32 with --self-test).\n  --warmup <N>          Unmeasured warmup requests per worker before timing (default: 32; 4 with --self-test).\n  --concurrency <N>     Concurrent client workers (default: 4; 2 with --self-test).\n  --h2-in-flight <N>    Max concurrent multiplexed HTTP/2 streams per worker (default: 8; 4 with --self-test).\n  --server-threads <N>  Multi-threaded server listener/worker threads (default: 2).\n  --target-rps <N>      Enable open-loop pacing at target RPS (measures queueing latency).\n  --rattle-corpus       Also replay bench/rattle-benchmark/corpus.jsonl against httpbin_mh.\n  --self-test           Fast deterministic smoke run verifying all E2E loops.\n  --json                Emit machine-readable JSON report to stdout.\n  --serve <MODE>        Internal isolated server subprocess mode (h1|h2c|h3-quic-udp|httpbin).\n  -h, --help            Print this help message and exit."
         );
         return ExitCode::SUCCESS;
     }
     if let Some(mode) = cli.serve.as_deref() {
-        return run_serve_mode(mode);
+        return run_serve_mode(mode, cli.server_threads);
     }
-    match run_all(cli.iters, cli.concurrency, cli.rattle_corpus, cli.target_rps, true) {
+    let cfg = RunCfg { iters: cli.iters, warmup: cli.warmup, concurrency: cli.concurrency, h2_in_flight: cli.h2_in_flight, server_threads: cli.server_threads, target_rps: cli.target_rps, isolate: true };
+    match run_all(cfg, cli.rattle_corpus) {
         Ok(metrics) => {
             if cli.json {
                 println!("{}", format_json(&cli, &metrics));
@@ -847,13 +1181,18 @@ mod tests {
     #[test]
     fn e2e_cli_parsing_and_percentiles() {
         assert_eq!(parse_cli::<[&str; 0], _>([]).unwrap(), E2eCli::default());
-        assert_eq!(parse_cli(["--self-test", "--json", "--rattle-corpus"]).unwrap(), E2eCli { help: false, json: true, self_test: true, rattle_corpus: true, iters: 32, concurrency: 2, target_rps: 0, serve: None });
         assert_eq!(
-            parse_cli(["--iters", "50", "--concurrency=3", "--target-rps", "500"]).unwrap(),
-            E2eCli { help: false, json: false, self_test: false, rattle_corpus: false, iters: 50, concurrency: 3, target_rps: 500, serve: None }
+            parse_cli(["--self-test", "--json", "--rattle-corpus"]).unwrap(),
+            E2eCli { help: false, json: true, self_test: true, rattle_corpus: true, iters: 32, warmup: 4, concurrency: 2, h2_in_flight: 4, server_threads: 2, target_rps: 0, serve: None }
+        );
+        assert_eq!(
+            parse_cli(["--iters", "50", "--warmup", "0", "--concurrency=3", "--h2-in-flight=16", "--server-threads", "4", "--target-rps", "500"]).unwrap(),
+            E2eCli { help: false, json: false, self_test: false, rattle_corpus: false, iters: 50, warmup: 0, concurrency: 3, h2_in_flight: 16, server_threads: 4, target_rps: 500, serve: None }
         );
         assert!(parse_cli(["--iters", "0"]).is_err());
         assert!(parse_cli(["--concurrency", "0"]).is_err());
+        assert!(parse_cli(["--h2-in-flight", "0"]).is_err());
+        assert!(parse_cli(["--server-threads", "0"]).is_err());
         assert!(parse_cli(["--target-rps", "0"]).is_err());
         assert!(parse_cli(["--unknown"]).is_err());
         assert!((percentile_us(&[1000, 2000, 3000, 4000, 10_000], 0.50) - 3.0).abs() < 1e-6);
@@ -874,8 +1213,9 @@ mod tests {
 
     #[test]
     fn e2e_self_test_emits_valid_json() {
-        let cli = parse_cli(["--self-test", "--json", "--rattle-corpus", "--iters", "8", "--concurrency", "2"]).unwrap();
-        let metrics = run_all(cli.iters, cli.concurrency, cli.rattle_corpus, cli.target_rps, false).expect("e2e self-test should pass");
+        let cli = parse_cli(["--self-test", "--json", "--rattle-corpus", "--iters", "8", "--warmup", "4", "--concurrency", "2", "--h2-in-flight", "4", "--server-threads", "2"]).unwrap();
+        let cfg = RunCfg { iters: cli.iters, warmup: cli.warmup, concurrency: cli.concurrency, h2_in_flight: cli.h2_in_flight, server_threads: cli.server_threads, target_rps: cli.target_rps, isolate: false };
+        let metrics = run_all(cfg, cli.rattle_corpus).expect("e2e self-test should pass");
         assert_eq!(metrics.len(), 8);
         assert!(metrics.iter().any(|m| m.name == "h3_udp_frame_roundtrip" && m.protocol == "quic-h3-frame"));
         assert!(!metrics.iter().any(|m| m.protocol == "http/3"));
@@ -888,6 +1228,9 @@ mod tests {
         let parsed = parse_json_value(&json).expect("valid JSON");
         let JVal::Obj(root) = parsed else { panic!("expected JSON object") };
         assert!(root.iter().any(|(k, _)| k == "pss_kib"));
+        assert!(root.iter().any(|(k, _)| k == "warmup"));
+        assert!(root.iter().any(|(k, _)| k == "h2_in_flight"));
+        assert!(root.iter().any(|(k, _)| k == "server_threads"));
         let benches = root.iter().find(|(k, _)| k == "benchmarks").map(|(_, v)| v);
         assert!(matches!(benches, Some(JVal::Arr(arr)) if arr.len() == 8));
     }
