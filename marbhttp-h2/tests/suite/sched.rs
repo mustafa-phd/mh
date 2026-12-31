@@ -725,3 +725,47 @@ fn priority_scheduler_next_streams_batch_128_streams_and_bulk_unblock() {
     all.sort_unstable();
     assert_eq!(all, sids);
 }
+
+#[test]
+fn priority_scheduler_separates_non_incremental_and_incremental_and_sends_vectored_segments() {
+    let mut conn = srv(256);
+    let mut sched = PriorityScheduler::new();
+    // Mix 128 streams at urgency 3: odd indices incremental, even indices non-incremental.
+    for i in 0..128u32 {
+        let sid = i * 2 + 1;
+        let prio = StreamPriority::new(3, (i & 1) != 0);
+        open_prio(&mut conn, &mut sched, sid, b"GET", b"/", true, prio);
+    }
+    // Non-incremental streams at urgency 3 are served sequentially before incremental streams.
+    for i in 0..64u32 {
+        let expected = (i * 2) * 2 + 1;
+        assert_eq!(sched.next_stream(&conn, false), Some(expected));
+    }
+    // Incremental streams at urgency 3 then round-robin fairly without starvation.
+    let mut seen_inc = Vec::new();
+    for _ in 0..64 {
+        seen_inc.push(sched.next_stream(&conn, true).unwrap());
+    }
+    assert_eq!(seen_inc.len(), 64);
+    assert!(seen_inc.iter().all(|&sid| conn.stream_priority(sid).incremental));
+
+    // Verify H2Connection::send_data_segments & send_data_segments_partial zero-copy vectored emission.
+    let mut out = Vec::new();
+    conn.send_response(1, STATUS_200, false, &mut out).unwrap();
+    let payload = b"zero-copy-vectored-payload";
+    let segs = conn.send_data_segments(1, payload, false).unwrap();
+    assert_eq!(segs.payload_segment().as_ptr(), payload.as_ptr());
+    let mut wire = Vec::new();
+    segs.write_to_sink(&mut wire).unwrap();
+    let (frame, consumed) = marbhttp_h2::parse_frame(&wire, 16_384).unwrap();
+    assert_eq!(consumed, wire.len());
+    assert_eq!(frame, marbhttp_h2::Frame::Data { stream_id: 1, end_stream: false, data: payload, pad_len: 0 });
+
+    let (segs2, sent) = conn.send_data_segments_partial(1, b"fin", true).unwrap();
+    assert_eq!(sent, 3);
+    assert_eq!(conn.stream_state(1), StreamState::Closed);
+    wire.clear();
+    segs2.write_to_sink(&mut wire).unwrap();
+    let (frame2, _) = marbhttp_h2::parse_frame(&wire, 16_384).unwrap();
+    assert_eq!(frame2, marbhttp_h2::Frame::Data { stream_id: 1, end_stream: true, data: b"fin", pad_len: 0 });
+}

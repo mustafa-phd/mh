@@ -23,7 +23,7 @@ use marbhttp_header_secure::{
 const BLOCK_WIRE_MAX: usize = 4096;
 const DEC_POOL_MAX: usize = 16 * 1024;
 const DEC_AUX_MAX: usize = DEC_CACHE_SLOTS * 8;
-const WIRE_INLINE_MAX: usize = 128;
+const WIRE_INLINE_MAX: usize = 256;
 const BF_REQ_VALID: u8 = 1;
 const BF_TAIL_REG: u8 = 2;
 const BF_PRIO_MULTI: u8 = 4;
@@ -897,7 +897,7 @@ impl HpackDecoder {
                 && ((m.dyn_gen ^ self.dyn_gen) & m.dyn_gen_mask) == 0
                 && self.required_table_size_update == NO_REQ_TABLE_SIZE_UPDATE
                 && let (Some(mw), Some(bw)) = (cache.mru_wire.get(..tv), block.get(..tv))
-                && eq_bounded::<0, 128>(mw, bw)
+                && eq_bounded::<0, 256>(mw, bw)
                 && Self::try_decode_mru_tail_fast(cache, m, block, tv, max_list, scratch).map_err(|e| Self::clear_err(scratch, e))?
             {
                 return Ok(());
@@ -917,7 +917,7 @@ impl HpackDecoder {
             && (!CHECK_LAST || w.last_chunk::<4>() == block.last_chunk::<4>())
             && ((m.dyn_gen ^ self.dyn_gen) & m.dyn_gen_mask) == 0
             && max_list >= (m.list_size as usize)
-            && eq_bounded::<0, 128>(w, block)
+            && eq_bounded::<0, 256>(w, block)
         {
             let need_copy = scratch.block_stamp != m.stamp;
             let need_replay = (((cache.last_replace_gen ^ self.dyn_gen) | (cache.last_replace_key ^ m.stamp)) & m.ins_replay_mask) != 0;

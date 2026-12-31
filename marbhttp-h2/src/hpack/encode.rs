@@ -35,16 +35,25 @@ fn push_slot_wire_fast(ec: &EncCache, sec: &EncSecSlot, len: usize, out: &mut Ve
     out.extend_from_slice(&ec.slot_wire(sec)[..len]);
 }
 
-#[inline(never)]
+#[inline]
 fn encode_str_hpack_vec_fast(input: &[u8], use_huffman: bool, out: &mut Vec<u8>) {
     let len = input.len();
     if len < 127 {
         if use_huffman && len > 2 {
-            let mut tmp = [0u8; 128];
-            if let Some(hlen) = marbhttp_header_secure::huffman::huffman_encode_into_slice(input, &mut tmp[1..len]) {
-                tmp[0] = 0x80 | (hlen as u8);
-                out.extend_from_slice(&tmp[..1 + hlen]);
-                return;
+            if len <= 64 {
+                let mut tmp = [0u8; 64];
+                if let Some(hlen) = marbhttp_header_secure::huffman::huffman_encode_into_slice(input, &mut tmp[1..len]) {
+                    tmp[0] = 0x80 | (hlen as u8);
+                    out.extend_from_slice(&tmp[..1 + hlen]);
+                    return;
+                }
+            } else {
+                let mut tmp = [0u8; 128];
+                if let Some(hlen) = marbhttp_header_secure::huffman::huffman_encode_into_slice(input, &mut tmp[1..len]) {
+                    tmp[0] = 0x80 | (hlen as u8);
+                    out.extend_from_slice(&tmp[..1 + hlen]);
+                    return;
+                }
             }
         }
         out.reserve(1 + len);

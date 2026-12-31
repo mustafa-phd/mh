@@ -166,7 +166,7 @@ fn eq_chunks_diff<const N: usize>(a: &[u8], b: &[u8]) -> u64 {
 #[inline(always)]
 pub(super) fn eq_bounded_diff<const MIN: usize, const MAX: usize>(a: &[u8], b: &[u8]) -> u64 {
     let n = a.len();
-    if MAX > 64 && MAX <= 128 && n >= 64 {
+    if MAX > 64 && MAX <= 256 && (64..=128).contains(&n) {
         return eq_chunks_diff::<64>(a, b);
     }
     if MAX <= 16 || n <= 16 {
@@ -188,6 +188,8 @@ pub(super) fn eq_bounded_diff<const MIN: usize, const MAX: usize>(a: &[u8], b: &
         eq_chunks_diff::<32>(a, b)
     } else if MAX <= 128 || n <= 128 {
         eq_chunks_diff::<64>(a, b)
+    } else if MAX <= 256 || n <= 256 {
+        eq_chunks_diff::<128>(a, b)
     } else {
         u64::from(!eq_bytes_swar(a, b))
     }
