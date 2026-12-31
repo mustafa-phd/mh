@@ -548,7 +548,7 @@ fn eq_normalized_pair(a: &[u8], b: &[u8]) -> bool {
 ///
 /// Returns `false` if `val` is invalid, contains `*`, is empty, or exceeds `fields.len()`.
 #[inline]
-fn parse_vary_header<'a>(val: &'a [u8], fields: &mut [&'a [u8]], count: &mut usize) -> bool {
+fn parse_vary_header_masked<'a>(val: &'a [u8], fields: &mut [&'a [u8]], count: &mut usize, len_mask: &mut u64, first_mask: &mut u32) -> bool {
     let b = trim_ows(val);
     let mut i = 0usize;
     let mut saw_any = false;
@@ -574,15 +574,32 @@ fn parse_vary_header<'a>(val: &'a [u8], fields: &mut [&'a [u8]], count: &mut usi
             }
             i += 1;
         }
-        if !fields[..*count].iter().any(|&f| crate::simd::eq_ci(f, field)) {
+        let lb = 1u64 << field.len().min(63);
+        let fb = 1u32 << (field[0] & 31);
+        let maybe_dup = (*len_mask & lb) != 0 && (*first_mask & fb) != 0;
+        if !maybe_dup || !fields[..*count].iter().any(|&f| crate::simd::eq_ci(f, field)) {
             if *count >= fields.len() {
                 return false;
             }
             fields[*count] = field;
             *count += 1;
+            *len_mask |= lb;
+            *first_mask |= fb;
         }
     }
     saw_any
+}
+
+#[inline]
+fn parse_vary_header<'a>(val: &'a [u8], fields: &mut [&'a [u8]], count: &mut usize) -> bool {
+    let (mut lm, mut fm) = (0u64, 0u32);
+    for &f in &fields[..*count] {
+        if !f.is_empty() {
+            lm |= 1u64 << f.len().min(63);
+            fm |= 1u32 << (f[0] & 31);
+        }
+    }
+    parse_vary_header_masked(val, fields, count, &mut lm, &mut fm)
 }
 
 /// Fast single-token check for the common `Vary: Accept-Encoding` / `Vary: *` case.
@@ -669,6 +686,7 @@ fn lookup_vary_slot<'a>(slots: &[u8; VARY_SLOT_MAP_LEN], name: &[u8], mut field_
 }
 
 /// Computes O(1) length and first-byte bitmasks over Vary field names for fast header rejection.
+#[cfg(feature = "alloc")]
 #[inline(always)]
 fn vary_masks(fields: &[&[u8]]) -> (u64, u32) {
     let (mut len_mask, mut first_mask) = (0u64, 0u32);
@@ -756,9 +774,10 @@ pub fn vary_matches(vary_headers: &[&[u8]], stored_req_headers: &[(&[u8], &[u8])
 
     let mut seen: [&[u8]; MAX_VARY_FIELDS] = [b""; MAX_VARY_FIELDS];
     let mut seen_len = 0usize;
+    let (mut len_mask, mut first_mask) = (0u64, 0u32);
 
     for &raw_vary in vary_headers {
-        if !parse_vary_header(raw_vary, &mut seen, &mut seen_len) {
+        if !parse_vary_header_masked(raw_vary, &mut seen, &mut seen_len, &mut len_mask, &mut first_mask) {
             return false;
         }
     }
@@ -766,9 +785,23 @@ pub fn vary_matches(vary_headers: &[&[u8]], stored_req_headers: &[(&[u8], &[u8])
     if seen_len == 0 {
         return true;
     }
+    if seen_len == 1 {
+        let field = seen[0];
+        let (a_first, a_multi) = find_single_vary_header(field, stored_req_headers);
+        let (b_first, b_multi) = find_single_vary_header(field, incoming_req_headers);
+        if (a_first == usize::MAX) != (b_first == usize::MAX) {
+            return false;
+        }
+        if a_first == usize::MAX {
+            return true;
+        }
+        if !a_multi && !b_multi {
+            return eq_normalized_pair(stored_req_headers[a_first].1, incoming_req_headers[b_first].1);
+        }
+        return eq_normalized_multi_pair(field, &stored_req_headers[a_first..], &incoming_req_headers[b_first..]);
+    }
 
     let fields = &seen[..seen_len];
-    let (len_mask, first_mask) = vary_masks(fields);
     let slot_map = (seen_len > 4).then(|| build_vary_slot_map(fields));
     let mut stored_first = [u32::MAX; MAX_VARY_FIELDS];
     let stored_multi = index_vary_headers(fields, len_mask, first_mask, slot_map.as_ref(), stored_req_headers, &mut stored_first);
