@@ -564,6 +564,11 @@ if [ "$REQUIRE_KANI" -eq 1 ]; then
     printf '[guardrails] OK: Kani verification passed.\n'
 fi
 
+# 6e. Offline syntax & contract self-tests for perf/PGO benchmark gate scripts
+bash -n scripts/_bench_gate_common.sh scripts/perf_stat_gate.sh scripts/pgo_bolt_gate.sh
+bash scripts/perf_stat_gate.sh --self-test
+bash scripts/pgo_bolt_gate.sh --self-test
+
 if [ "$RUN_FEATURE_MATRIX" -eq 1 ]; then
     printf '[guardrails] Running feature matrix (--no-default-features, --alloc, --all-features)...\n'
     bash scripts/test_debug_fast.sh --no-default-features

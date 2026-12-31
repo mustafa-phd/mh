@@ -23,10 +23,14 @@ FETCH_CORPORA=0
 ORACLE_TMP_DIR=""
 ORACLE_BIN=""
 H2_SRV_PID=""
+HTTPBIN_SRV_PID=""
 
 cleanup() {
     if [ -n "${H2_SRV_PID:-}" ]; then
         kill "$H2_SRV_PID" 2>/dev/null || true
+    fi
+    if [ -n "${HTTPBIN_SRV_PID:-}" ]; then
+        kill "$HTTPBIN_SRV_PID" 2>/dev/null || true
     fi
     if [ -n "${ORACLE_TMP_DIR:-}" ] && [ -d "$ORACLE_TMP_DIR" ]; then
         rm -rf "$ORACLE_TMP_DIR"
@@ -300,9 +304,9 @@ printf '  [run] fuzz_all --iters %s (all-API deterministic corpus fuzzer)\n' "$I
 cargo run --release -p bench --bin fuzz_all -- --iters "$ITERS"
 record_result "Fuzz/Sanitizers" "fuzz_all" "PASS" "all-API deterministic corpus fuzzer (${ITERS} iters)"
 
-printf '  [run] proto_harness --self-test (stdin/loopback TCP/grammar seeds/qlog)\n'
+printf '  [run] proto_harness --self-test (stdin/loopback TCP H1+h2c+httpbin_mh/UDP H3/grammar seeds/qlog)\n'
 cargo run --release -p bench --bin proto_harness -- --self-test
-record_result "Core" "proto_harness" "PASS" "stdin/TCP/grammar-seeds/qlog self-test passed"
+record_result "Core" "proto_harness" "PASS" "stdin/TCP(H1+h2c+httpbin_mh)/UDP-H3/grammar-seeds/qlog self-test passed"
 
 if [ ! -s bench/verify/http_grammar.abnf ]; then
     echo "error: missing bench/verify/http_grammar.abnf" >&2
@@ -416,6 +420,51 @@ fi
 # 3. RFC & Conformance Suites (RFC 9110/9111/9112/9113/9114/9651/3986)
 # =============================================================================
 step "3/5 RFC & conformance suites"
+
+cargo build --release -p bench --bin httpbin_mh >/dev/null
+HTTPBIN_PORT="$(python3 -B -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()' 2>/dev/null || echo 18084)"
+BIND="127.0.0.1:${HTTPBIN_PORT}" "${TARGET_DIR}/release/httpbin_mh" >/dev/null 2>&1 &
+HTTPBIN_SRV_PID=$!
+sleep 0.25
+printf '  [run] live HTTP/1.1 oracle against httpbin_mh on 127.0.0.1:%s\n' "$HTTPBIN_PORT"
+httpbin_rc=0
+python3 -B - "$HTTPBIN_PORT" <<'PY' || httpbin_rc=$?
+import socket, sys
+
+port = int(sys.argv[1])
+
+def roundtrip(raw: bytes) -> bytes:
+    with socket.create_connection(("127.0.0.1", port), timeout=3.0) as s:
+        s.sendall(raw)
+        chunks = []
+        while True:
+            buf = s.recv(4096)
+            if not buf:
+                break
+            chunks.append(buf)
+        return b"".join(chunks)
+
+r1 = roundtrip(b"GET /get?oracle=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+assert r1.startswith(b"HTTP/1.1 200 ") and b'"oracle": "1"' in r1, f"/get failed: {r1[:200]!r}"
+
+r2 = roundtrip(b"GET /status/204 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+assert r2.startswith(b"HTTP/1.1 204 "), f"/status/204 failed: {r2[:120]!r}"
+
+r3 = roundtrip(b"GET /gzip HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+hdr, sep, body = r3.partition(b"\r\n\r\n")
+assert sep and hdr.lower().startswith(b"http/1.1 200 ") and b"content-encoding: gzip" in hdr.lower() and body[:2] == b"\x1f\x8b", "/gzip failed"
+
+r4 = roundtrip(b"POST /anything HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n")
+assert r4.startswith(b"HTTP/1.1 400 "), f"CL+TE smuggling probe not rejected with 400: {r4[:120]!r}"
+PY
+kill "$HTTPBIN_SRV_PID" 2>/dev/null || true
+wait "$HTTPBIN_SRV_PID" 2>/dev/null || true
+HTTPBIN_SRV_PID=""
+if [ "$httpbin_rc" -ne 0 ]; then
+    echo "error: live httpbin_mh HTTP/1.1 oracle failed (exit $httpbin_rc)" >&2
+    exit "$httpbin_rc"
+fi
+record_result "RFC/Conformance" "httpbin_mh (live H1 oracle)" "PASS" "4/4 live HTTP/1.1 probes passed (/get, /status/204, /gzip, CL+TE 400) on port ${HTTPBIN_PORT}"
 
 H2SPEC_BIN=""
 if command -v h2spec >/dev/null 2>&1; then

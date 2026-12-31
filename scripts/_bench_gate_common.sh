@@ -36,3 +36,22 @@ gate_parse_bins() {
         esac
     done
 }
+
+# Ensures `-C target-cpu=native` is enabled for hardware/PGO benchmark builds
+# unless the caller already supplied an explicit `target-cpu=` or
+# `target-feature=` flag in RUSTFLAGS.
+gate_native_rustflags() {
+    local base="${1:-}"
+    case " $base " in
+        *"target-cpu="*|*"target-feature="*)
+            printf '%s\n' "$base"
+            ;;
+        *)
+            if [ -n "$base" ]; then
+                printf '%s -C target-cpu=native\n' "$base"
+            else
+                printf '%s\n' "-C target-cpu=native"
+            fi
+            ;;
+    esac
+}

@@ -32,6 +32,20 @@ items! {
         lower_quartile(&mut samples)
     }
     pub fn bench_ns_per_iter<F: FnMut() -> usize>(warmup: Duration, round_dur: Duration, rounds: usize, batch_size: usize, f: F) -> f64 { bench_ns_checked(warmup, round_dur, rounds, batch_size, None, f) }
+    pub fn bench_fixed_iters<F: FnMut() -> usize>(iters: u64, mut f: F) -> f64 {
+        assert!(iters >= 1, "iters must be at least 1");
+        let warm = iters.min(64);
+        for _ in 0..warm {
+            black_box(f());
+        }
+        let (mut acc, start) = (0usize, Instant::now());
+        for _ in 0..iters {
+            acc = acc.wrapping_add(black_box(f()));
+        }
+        let elapsed = start.elapsed();
+        black_box(acc);
+        elapsed.as_secs_f64() / iters as f64 * 1e9
+    }
     pub fn load_manifest(dir: &Path) -> Vec<ExtPayload> {
         std::fs::read_to_string(dir.join("manifest.tsv")).expect("read manifest.tsv").lines().skip(1).filter(|l| !l.is_empty()).map(|l| {
             let c: Vec<&str> = l.split('\t').collect(); assert!(c.len() >= 5, "malformed manifest line: {l}");
