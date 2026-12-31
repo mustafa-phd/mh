@@ -1,27 +1,5 @@
-//! WebTransport over HTTP/3 subprotocol negotiation (`WT-Available-Protocols`, `WT-Protocol`)
-//! and Extended `CONNECT` header builders.
-//!
-//! Reuses `marbhttp_header_secure::sfv` for allocation-free RFC 9651 Structured Field
-//! serialization and parsing.
-//!
-//! ```
-//! use marbhttp_h3::webtransport::{
-//!     decode_wt_protocol, encode_wt_available_protocols, encode_wt_protocol, negotiate_wt_protocol,
-//!     webtransport_request_headers_with_protocols, webtransport_response_headers_with_protocol,
-//! };
-//! let mut offered = Vec::new();
-//! encode_wt_available_protocols(&[b"chat-v2", b"chat-v1"], &mut offered).unwrap();
-//! assert_eq!(offered, br#""chat-v2", "chat-v1""#);
-//! let chosen = negotiate_wt_protocol(&offered, &[b"chat-v1", b"chat-v2"]).unwrap();
-//! assert_eq!(chosen, Some(b"chat-v2".as_slice()));
-//! let mut selected = Vec::new();
-//! encode_wt_protocol(chosen.unwrap(), &mut selected).unwrap();
-//! assert_eq!(decode_wt_protocol(&selected).unwrap(), b"chat-v2");
-//! let req = webtransport_request_headers_with_protocols(b"wt.example", b"/session", &offered);
-//! assert_eq!(req.len(), 6);
-//! let resp = webtransport_response_headers_with_protocol(&selected);
-//! assert_eq!(resp.len(), 2);
-//! ```
+//! WebTransport over HTTP/3 subprotocol negotiation (`WT-Available-Protocols`, `WT-Protocol`) and Extended `CONNECT` header builders.
+//! Reuses `marbhttp_header_secure::sfv` for allocation-free RFC 9651 Structured Field serialization and parsing.
 
 use crate::{error::H3Error, qpack::QpackScratch, validate::H3RequestHead, write_atomic};
 use alloc::vec::Vec;
@@ -51,10 +29,10 @@ const fn map_sfv_err(err: SfvError) -> H3Error {
     }
 }
 
-#[inline(never)]
-fn encode_wt_available_protocols_dyn(protocols: &[&[u8]], out: &mut dyn ByteSink) -> Result<usize, H3Error> {
+#[doc = "Transactionally encodes a non-empty list of WebTransport subprotocols as an RFC 9651 Structured Field List of Strings for the `WT-Available-Protocols` header."]
+pub fn encode_wt_available_protocols<S: ByteSink + ?Sized>(protocols: &[&[u8]], out: &mut S) -> Result<usize, H3Error> {
     bail_if!(protocols.is_empty(), H3Error::InvalidHeaderValue);
-    write_atomic(out, |sink| {
+    write_atomic(&mut as_dyn_sink(out), |sink| {
         for (idx, &proto) in protocols.iter().enumerate() {
             if idx > 0 {
                 sink.try_extend_from_slice(b", ")?;
@@ -65,24 +43,12 @@ fn encode_wt_available_protocols_dyn(protocols: &[&[u8]], out: &mut dyn ByteSink
     })
 }
 
-#[doc = "Transactionally encodes a non-empty list of WebTransport subprotocols as an RFC 9651 Structured Field List of Strings for the `WT-Available-Protocols` header."]
-#[inline(always)]
-pub fn encode_wt_available_protocols<S: ByteSink + ?Sized>(protocols: &[&[u8]], out: &mut S) -> Result<usize, H3Error> {
-    encode_wt_available_protocols_dyn(protocols, &mut as_dyn_sink(out))
-}
-
-#[inline(never)]
-fn encode_wt_protocol_dyn(protocol: &[u8], out: &mut dyn ByteSink) -> Result<usize, H3Error> {
-    write_atomic(out, |sink| {
+#[doc = "Transactionally encodes a single selected WebTransport subprotocol as an RFC 9651 Structured Field String for the `WT-Protocol` header."]
+pub fn encode_wt_protocol<S: ByteSink + ?Sized>(protocol: &[u8], out: &mut S) -> Result<usize, H3Error> {
+    write_atomic(&mut as_dyn_sink(out), |sink| {
         sfv::encode_item(BareItem::String(protocol), &[], sink).map_err(map_sfv_err)?;
         Ok(())
     })
-}
-
-#[doc = "Transactionally encodes a single selected WebTransport subprotocol as an RFC 9651 Structured Field String for the `WT-Protocol` header."]
-#[inline(always)]
-pub fn encode_wt_protocol<S: ByteSink + ?Sized>(protocol: &[u8], out: &mut S) -> Result<usize, H3Error> {
-    encode_wt_protocol_dyn(protocol, &mut as_dyn_sink(out))
 }
 
 fn for_each_wt_protocol_raw(header_value: &[u8], mut f: impl FnMut(&[u8]) -> Result<(), H3Error>) -> Result<(), H3Error> {
@@ -204,7 +170,7 @@ pub fn check_same_origin(origin: &[u8], request_scheme: &[u8], request_authority
 }
 
 #[doc = "Policy for validating the HTTP `Origin` header on incoming WebTransport Extended CONNECT requests.\n\nDefaults to [`Self::SameOrigin`] to protect against Cross-Site WebTransport Hijacking."]
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub enum OriginPolicy<'a> {
     #[doc = "Requires any present `Origin` header to match the request's `(:scheme, :authority)` via [`check_same_origin`] (permits non-browser clients that omit `Origin`)."]
     #[default]
@@ -216,15 +182,6 @@ pub enum OriginPolicy<'a> {
     #[doc = "Accepts any request regardless of `Origin` (use only when authentication is enforced out-of-band)."]
     AllowAny,
 }
-
-impl Clone for OriginPolicy<'_> {
-    #[inline]
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl Copy for OriginPolicy<'_> {}
 
 impl fmt::Debug for OriginPolicy<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -249,6 +206,31 @@ pub enum H3OriginPolicy {
     AllowAny,
 }
 
+type OriginTuple<'a> = (&'a [u8], &'a [u8], Option<u16>);
+
+fn parse_origin_tuple(raw_origin: &[u8]) -> Result<OriginTuple<'_>, H3Error> {
+    let Origin::Tuple { scheme, host, port, .. } = parse_origin(raw_origin).map_err(|_| H3Error::InvalidHeaderValue)? else {
+        return Err(H3Error::RequestRejected);
+    };
+    Ok((scheme, host, port))
+}
+
+fn check_same_origin_opt(origin: Option<&[u8]>, scheme: &[u8], host: &[u8], port: Option<u16>) -> Result<(), H3Error> {
+    if let Some(raw_origin) = origin {
+        let (os, oh, op) = parse_origin_tuple(raw_origin)?;
+        bail_if!(!origins_match_tuple(os, oh, op, scheme, host, port), H3Error::RequestRejected);
+    }
+    Ok(())
+}
+
+fn check_allowlist_origin<'a>(origin: Option<&[u8]>, mut allowed: impl Iterator<Item = &'a [u8]>) -> Result<(), H3Error> {
+    let raw_origin = origin.ok_or(H3Error::RequestRejected)?;
+    let (os, oh, op) = parse_origin_tuple(raw_origin)?;
+    let matched = allowed.any(|cand| matches!(parse_origin(cand), Ok(Origin::Tuple { scheme: cs, host: ch, port: cp, .. }) if origins_match_tuple(os, oh, op, cs, ch, cp)));
+    bail_if!(!matched, H3Error::RequestRejected);
+    Ok(())
+}
+
 pub(crate) fn validate_wt_origin_header(head: &H3RequestHead, scratch: &QpackScratch, policy: &H3OriginPolicy) -> Result<(), H3Error> {
     if matches!(policy, H3OriginPolicy::AllowAny) {
         return Ok(());
@@ -265,32 +247,10 @@ pub(crate) fn validate_wt_origin_header(head: &H3RequestHead, scratch: &QpackScr
         }
     }
     match policy {
-        H3OriginPolicy::SameOrigin => {
-            if let Some(raw_origin) = origin {
-                let parsed_origin = parse_origin(raw_origin).map_err(|_| H3Error::InvalidHeaderValue)?;
-                let Origin::Tuple { scheme: orig_scheme, host: orig_host, port: orig_port, .. } = parsed_origin else {
-                    return Err(H3Error::RequestRejected);
-                };
-                bail_if!(!origins_match_tuple(orig_scheme, orig_host, orig_port, scheme, parsed_auth.host_slice(authority), parsed_auth.port()), H3Error::RequestRejected);
-            }
-        }
-        H3OriginPolicy::AllowList(allowed) => {
-            let raw_origin = origin.ok_or(H3Error::RequestRejected)?;
-            let parsed_origin = parse_origin(raw_origin).map_err(|_| H3Error::InvalidHeaderValue)?;
-            let Origin::Tuple { scheme: orig_scheme, host: orig_host, port: orig_port, .. } = parsed_origin else {
-                return Err(H3Error::RequestRejected);
-            };
-            let matched = allowed.iter().any(|cand| {
-                matches!(
-                    parse_origin(cand.as_slice()),
-                    Ok(Origin::Tuple { scheme: cs, host: ch, port: cp, .. }) if origins_match_tuple(orig_scheme, orig_host, orig_port, cs, ch, cp)
-                )
-            });
-            bail_if!(!matched, H3Error::RequestRejected);
-        }
-        H3OriginPolicy::AllowAny => {}
+        H3OriginPolicy::SameOrigin => check_same_origin_opt(origin, scheme, parsed_auth.host_slice(authority), parsed_auth.port()),
+        H3OriginPolicy::AllowList(allowed) => check_allowlist_origin(origin, allowed.iter().map(Vec::as_slice)),
+        H3OriginPolicy::AllowAny => Ok(()),
     }
-    Ok(())
 }
 
 #[doc = "Validated server-side WebTransport over HTTP/3 Extended CONNECT request metadata."]
@@ -315,54 +275,26 @@ pub fn parse_webtransport_request<'a, 'b>(head: &H3RequestHead, scratch: &'a Qpa
     let authority = head.authority(scratch).filter(|a| !a.is_empty()).ok_or(H3Error::InvalidPseudoHeader)?;
     let path = head.path(scratch).filter(|p| !p.is_empty()).ok_or(H3Error::InvalidPseudoHeader)?;
     let parsed_auth = parse_authority_bytes(authority).map_err(|_| H3Error::InvalidPseudoHeader)?;
-
     let buf = scratch.buffer();
     let mut origin: Option<&'a [u8]> = None;
     let mut negotiated_protocol: Option<&'b [u8]> = None;
-
     for hdr in scratch.headers() {
         let name = hdr.name.as_slice(buf);
         if name == ORIGIN_HEADER {
             bail_if!(origin.is_some(), H3Error::InvalidHeaderValue);
             origin = Some(hdr.value.as_slice(buf));
         } else if name == WT_AVAILABLE_PROTOCOLS_HEADER {
-            let val = hdr.value.as_slice(buf);
-            let matched = negotiate_wt_protocol(val, supported_protocols)?;
+            let matched = negotiate_wt_protocol(hdr.value.as_slice(buf), supported_protocols)?;
             if negotiated_protocol.is_none() {
                 negotiated_protocol = matched;
             }
         }
     }
-
     match origin_policy {
-        OriginPolicy::SameOrigin => {
-            if let Some(raw_origin) = origin {
-                let parsed_origin = parse_origin(raw_origin).map_err(|_| H3Error::InvalidHeaderValue)?;
-                let Origin::Tuple { scheme: orig_scheme, host: orig_host, port: orig_port, .. } = parsed_origin else {
-                    return Err(H3Error::RequestRejected);
-                };
-                bail_if!(!origins_match_tuple(orig_scheme, orig_host, orig_port, scheme, parsed_auth.host_slice(authority), parsed_auth.port()), H3Error::RequestRejected);
-            }
-        }
-        OriginPolicy::AllowList(allowed) => {
-            let raw_origin = origin.ok_or(H3Error::RequestRejected)?;
-            let parsed_origin = parse_origin(raw_origin).map_err(|_| H3Error::InvalidHeaderValue)?;
-            let Origin::Tuple { scheme: orig_scheme, host: orig_host, port: orig_port, .. } = parsed_origin else {
-                return Err(H3Error::RequestRejected);
-            };
-            let matched = allowed.iter().any(|&cand| {
-                matches!(
-                    parse_origin(cand),
-                    Ok(Origin::Tuple { scheme: cs, host: ch, port: cp, .. }) if origins_match_tuple(orig_scheme, orig_host, orig_port, cs, ch, cp)
-                )
-            });
-            bail_if!(!matched, H3Error::RequestRejected);
-        }
-        OriginPolicy::Custom(pred) => {
-            bail_if!(!pred(origin), H3Error::RequestRejected);
-        }
+        OriginPolicy::SameOrigin => check_same_origin_opt(origin, scheme, parsed_auth.host_slice(authority), parsed_auth.port())?,
+        OriginPolicy::AllowList(allowed) => check_allowlist_origin(origin, allowed.iter().copied())?,
+        OriginPolicy::Custom(pred) => bail_if!(!pred(origin), H3Error::RequestRejected),
         OriginPolicy::AllowAny => {}
     }
-
     Ok(WebTransportRequest { scheme, authority, path, origin, negotiated_protocol })
 }
