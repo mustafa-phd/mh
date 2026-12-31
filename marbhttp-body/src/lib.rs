@@ -3200,6 +3200,7 @@ impl ChunkedPullCore {
             Some(Step::Incomplete { consumed: buf.len() })
         }
     }
+    #[cold]
     #[inline(never)]
     fn step_slow_size<'a, const STREAM: bool, P: BodyPolicy, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], policy: &P, on_trailer: F) -> Result<Step<'a>, P::Error> {
         self.flush_cached_read();
@@ -3212,12 +3213,6 @@ impl ChunkedPullCore {
                 PS::Size => (0usize, buf),
                 PS::DataCrlf => {
                     if let [b'\r', b'\n', rest @ ..] = buf {
-                        if rest.is_empty() {
-                            self.state = PS::Size;
-                            self.trailer_cursor = 0;
-                            self.read = read + 2;
-                            return Ok(Step::Incomplete { consumed: 2 });
-                        }
                         (2, rest)
                     } else {
                         return self.step_slow_rare::<STREAM, P, F>(buf, policy, on_trailer);
@@ -4105,100 +4100,6 @@ impl<P: BodyPolicy> BodyDecoder<P> {
             } else {
                 DrainStep::Incomplete { consumed: take }
             });
-        }
-        if self.core.state == PS::Data && pos < limit {
-            let take = self.core.remaining.min((limit - pos) as u64) as usize;
-            let next_read = self.core.read.saturating_add(take as u64);
-            let next_total = self.core.total.saturating_add(take as u64);
-            if overhead_exceeded(next_read, next_total) {
-                return Err(self.core.latch_if_needed::<P>(P::Error::from(BE::OverheadTooLarge)));
-            }
-            pos += take;
-            self.core.remaining -= take as u64;
-            self.core.read = next_read;
-            self.core.total = next_total;
-            if self.core.remaining == 0 {
-                self.core.state = PS::DataCrlf;
-            }
-        }
-        if self.core.state == PS::DataCrlf && limit - pos >= 2 && starts_with_crlf(&buf[pos..limit]) {
-            let next_read = self.core.read.saturating_add(2);
-            if overhead_exceeded(next_read, self.core.total) {
-                return Err(self.core.latch_if_needed::<P>(P::Error::from(BE::OverheadTooLarge)));
-            }
-            pos += 2;
-            self.core.read = next_read;
-            self.core.state = PS::Size;
-        }
-        self.core.flush_cached_read();
-        if self.core.state == PS::Size {
-            let (mb, me, _) = self.config.limits();
-            let max_ext_total = self.config.total_budgets().0;
-            let mut rem_max = mb.saturating_sub(self.core.total);
-            let mut rem_ext = max_ext_total.saturating_sub(self.core.budget_bytes as usize);
-            while pos < limit {
-                let rem = &buf[pos..limit];
-                if is_zero_chunk_end(rem) {
-                    let next_read = self.core.read.saturating_add(5);
-                    if overhead_exceeded(next_read, self.core.total) {
-                        return Err(self.core.latch_if_needed::<P>(P::Error::from(BE::OverheadTooLarge)));
-                    }
-                    self.core.finish_done(next_read);
-                    return Ok(DrainStep::Done { consumed: pos + 5 });
-                }
-                let Some((sz, hdr, n_hex, ext_used)) = parse_chunk_hdr_fast(rem, me.min(rem_ext)) else { break };
-                let (end, step) = (hdr + sz, hdr + sz + 2);
-                if step > rem.len() || (sz as u64) > rem_max {
-                    break;
-                }
-                if let Some(m) = UniformChunkMatcher::try_new::<true>(rem, n_hex, sz, self.core.read, self.core.total) {
-                    let start_rem_max = rem_max;
-                    rem_max -= sz as u64;
-                    let tail = m.scan_uniform_run::<true, true>(&rem[end..], sz, &mut rem_max, |_| {});
-                    let adv = rem.len() - end - tail.len();
-                    let wire_before_tail = (end + adv) as u64;
-                    let total_added = start_rem_max - rem_max;
-                    let next_read = self.core.read.saturating_add(wire_before_tail);
-                    let next_total = self.core.total.saturating_add(total_added);
-                    if UniformChunkMatcher::match_crlf_zero_end::<true, P::Error>(tail, next_read, next_total).map_err(|e| self.core.latch_if_needed::<P>(e))? {
-                        self.core.total = next_total;
-                        self.core.finish_done(next_read.saturating_add(7));
-                        return Ok(DrainStep::Done { consumed: pos + end + adv + 7 });
-                    }
-                    if !starts_with_crlf(tail) {
-                        pos += end + adv;
-                        self.core.read = next_read;
-                        self.core.total = next_total;
-                        self.core.remaining = 0;
-                        self.core.state = PS::DataCrlf;
-                        break;
-                    }
-                    pos += end + adv + 2;
-                    self.core.read = next_read.saturating_add(2);
-                    self.core.total = next_total;
-                    if ext_used != 0 {
-                        rem_ext -= ext_used;
-                        self.core.budget_bytes = self.core.budget_bytes.saturating_add(ext_used.min(u32::MAX as usize) as u32);
-                    }
-                    continue;
-                }
-                if !starts_with_crlf(&rem[end..]) {
-                    break;
-                }
-                let next_read = self.core.read.saturating_add(step as u64);
-                let next_total = self.core.total.saturating_add(sz as u64);
-                if overhead_exceeded(next_read, next_total) {
-                    return Err(self.core.latch_if_needed::<P>(P::Error::from(BE::OverheadTooLarge)));
-                }
-                pos += step;
-                self.core.read = next_read;
-                self.core.total = next_total;
-                rem_max -= sz as u64;
-                if ext_used != 0 {
-                    rem_ext -= ext_used;
-                    self.core.budget_bytes = self.core.budget_bytes.saturating_add(ext_used.min(u32::MAX as usize) as u32);
-                }
-            }
         }
         loop {
             match self.core.step_with_trailers(&buf[pos..limit], &self.config, |_| {})? {
