@@ -334,7 +334,7 @@ impl DecodePrefixCache {
         }
         let mut pfx_h = total_hdrs - 1;
         let plen = self.prev_len as usize;
-        if plen > 0 && plen <= SEC_WIRE_MAX {
+        if plen > 0 && plen <= SEC_WIRE_MAX && self.is_dyn == is_dyn {
             let prev = &self.wire[..plen];
             let min_len = plen.min(body.len());
             let mut diff_lo = 0usize;
@@ -1430,7 +1430,8 @@ pub fn decode_decoder_instruction(buf: &[u8]) -> Result<(QpackDecoderInstruction
         Ok((QpackDecoderInstruction::InsertCountIncrement(inc), n))
     }
 }
-#[inline]
+#[cold]
+#[inline(never)]
 pub(crate) fn drain_decoder_stream<F: FnMut(QpackDecoderInstruction) -> Result<(), H3Error>>(buf: &[u8], mut on_inst: F) -> Result<usize, H3Error> {
     let mut pos = 0;
     while pos < buf.len() {

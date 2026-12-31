@@ -1548,13 +1548,15 @@ fn encode_proxy_status_entry_into(entry: &ProxyStatusEntry<'_>, sink: &mut dyn B
     let mut params: [ParamEntry<'_>; 6] = [(b"", BareItem::Boolean(false)); 6];
     let mut n_params = 0usize;
 
-    if let Some(err) = entry.error {
-        params[n_params] = (b"error", BareItem::Token(err.as_bytes()));
+    let mut push = |k: &'static [u8], v| {
+        params[n_params] = (k, v);
         n_params += 1;
+    };
+    if let Some(err) = entry.error {
+        push(b"error", BareItem::Token(err.as_bytes()));
     }
     if let Some(ref next_hop) = entry.next_hop {
-        params[n_params] = (b"next-hop", BareItem::String(next_hop.as_bytes()));
-        n_params += 1;
+        push(b"next-hop", BareItem::String(next_hop.as_bytes()));
     }
     if let Some(ref next_proto) = entry.next_protocol {
         let raw = next_proto.as_ref();
@@ -1569,21 +1571,17 @@ fn encode_proxy_status_entry_into(entry: &ProxyStatusEntry<'_>, sink: &mut dyn B
             let written = base64::encode_standard(raw, &mut heap_b64);
             &heap_b64[..written]
         };
-        params[n_params] = (b"next-protocol", BareItem::ByteSequence(b64_slice));
-        n_params += 1;
+        push(b"next-protocol", BareItem::ByteSequence(b64_slice));
     }
     if let Some(status) = entry.received_status {
         bail_if!(!(100..=999).contains(&status), H3Error::InvalidHeaderValue);
-        params[n_params] = (b"received-status", BareItem::Integer(status as i64));
-        n_params += 1;
+        push(b"received-status", BareItem::Integer(status as i64));
     }
     if let Some(ref details) = entry.details {
-        params[n_params] = (b"details", BareItem::String(details.as_bytes()));
-        n_params += 1;
+        push(b"details", BareItem::String(details.as_bytes()));
     }
     if let Some(ref rcode) = entry.rcode {
-        params[n_params] = (b"rcode", BareItem::String(rcode.as_bytes()));
-        n_params += 1;
+        push(b"rcode", BareItem::String(rcode.as_bytes()));
     }
 
     sfv::encode_item(bare, &params[..n_params], sink).map_err(map_proxy_status_sfv_err)?;
@@ -1683,17 +1681,12 @@ pub fn parse_proxy_status(header_value: &[u8]) -> Result<Vec<ProxyStatusEntry<'_
                     bail_if!(!(100..=999).contains(&code), H3Error::InvalidHeaderValue);
                     entry.received_status = Some(code as u16);
                 }
-                b"details" => {
+                b"details" | b"rcode" => {
                     let BareItem::String(raw) = val else {
                         return Err(H3Error::InvalidHeaderValue);
                     };
-                    entry.details = Some(unescape_sfv_str(raw)?);
-                }
-                b"rcode" => {
-                    let BareItem::String(raw) = val else {
-                        return Err(H3Error::InvalidHeaderValue);
-                    };
-                    entry.rcode = Some(unescape_sfv_str(raw)?);
+                    let target = if key == b"details" { &mut entry.details } else { &mut entry.rcode };
+                    *target = Some(unescape_sfv_str(raw)?);
                 }
                 _ => {}
             }

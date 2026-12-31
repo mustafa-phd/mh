@@ -2156,6 +2156,16 @@ impl QpackEncoder {
             }
         }
     }
+    #[cold]
+    #[inline(never)]
+    fn record_dyn_mru_hit_slow(&mut self, sid: u64, slot_idx: usize, ric: u64, refs_len: usize) {
+        let Some(refs) = self.dyn_sec.as_deref().and_then(|c| c.refs.get(slot_idx).copied()) else {
+            return;
+        };
+        if !(refs_len <= INLINE_SECTION_REFS && self.try_record_inline(sid, ric, &refs.ref_abs[..refs_len])) {
+            self.record_section_refs_slow(sid, ric, SectionRef::from_refs(ric, refs.ref_rels[..refs_len].iter().map(|&rel| ric - 1 - (rel as u64))));
+        }
+    }
     #[inline(always)]
     fn record_dyn_mru_hit(&mut self, sid: u64, slot_idx: usize) {
         let Some(extra) = self.dyn_sec.as_deref().and_then(|c| c.arena.slots.get(slot_idx).map(|s| s.extra)) else {
@@ -2171,13 +2181,7 @@ impl QpackEncoder {
             }
             return;
         }
-        let Some(refs) = self.dyn_sec.as_deref().and_then(|c| c.refs.get(slot_idx).copied()) else {
-            return;
-        };
-        if refs_len <= INLINE_SECTION_REFS && self.try_record_inline(sid, ric, &refs.ref_abs[..refs_len]) {
-            return;
-        }
-        self.record_section_refs_slow(sid, ric, SectionRef::from_refs(ric, refs.ref_rels[..refs_len].iter().map(|&rel| ric - 1 - (rel as u64))));
+        self.record_dyn_mru_hit_slow(sid, slot_idx, ric, refs_len);
     }
     #[inline(always)]
     fn can_use_dyn_mru(&self, stream_id: Option<u64>, ric: u64) -> bool {
@@ -2990,14 +2994,10 @@ impl QpackEncoder {
             }
             return Ok(None);
         };
-        if !self.can_use_dyn_mru(Some(stream_id), ric) {
-            return Ok(None);
-        }
-        let Some(res) = check_meta(out_meta)? else {
+        let Some(res) = self.can_use_dyn_mru(Some(stream_id), ric).then(|| check_meta(out_meta)).transpose()?.flatten() else {
             return Ok(None);
         };
-        let total = self.emit_dyn_sec_slot((idx, ric, promote), headers, true, Some(stream_id), out)?;
-        Ok(Some((total, res)))
+        Ok(Some((self.emit_dyn_sec_slot((idx, ric, promote), headers, true, Some(stream_id), out)?, res)))
     }
     #[inline(never)]
     pub(crate) fn encode_framed_static_fused_miss<'a, V: OutboundValidator<'a>>(
