@@ -62,12 +62,18 @@ doc_struct! {
 pub type StreamPriority = ExtensiblePriority;
 
 wire_enum! {
-    /// HTTP/2 `SETTINGS` parameter identifiers (RFC 9113 §6.5.2, RFC 8441 §3, RFC 9218 §5).
+    /// HTTP/2 `SETTINGS` parameter identifiers (RFC 9113 §6.5.2, RFC 8441 §3, RFC 9218 §5, draft-ietf-webtrans-http2).
     pub enum SettingId(u16, from_u16, as_u16, "Unknown extension setting identifier (ignored per RFC 9113 §6.5.2).") {
         HeaderTableSize = 0x1, "`0x1`: `SETTINGS_HEADER_TABLE_SIZE`."; EnablePush = 0x2, "`0x2`: `SETTINGS_ENABLE_PUSH`.";
         MaxConcurrentStreams = 0x3, "`0x3`: `SETTINGS_MAX_CONCURRENT_STREAMS`."; InitialWindowSize = 0x4, "`0x4`: `SETTINGS_INITIAL_WINDOW_SIZE`.";
         MaxFrameSize = 0x5, "`0x5`: `SETTINGS_MAX_FRAME_SIZE`."; MaxHeaderListSize = 0x6, "`0x6`: `SETTINGS_MAX_HEADER_LIST_SIZE`.";
         EnableConnectProtocol = 0x8, "`0x8`: `SETTINGS_ENABLE_CONNECT_PROTOCOL` (RFC 8441)."; NoRfc7540Priorities = 0x9, "`0x9`: `SETTINGS_NO_RFC7540_PRIORITIES` (RFC 9218).";
+        WtMaxSessions = 0x2b60, "`0x2b60`: `SETTINGS_WT_MAX_SESSIONS` (draft-ietf-webtrans-http2).";
+        WtInitialMaxData = 0x2b61, "`0x2b61`: `SETTINGS_WT_INITIAL_MAX_DATA` (draft-ietf-webtrans-http2).";
+        WtInitialMaxStreamDataUni = 0x2b62, "`0x2b62`: `SETTINGS_WT_INITIAL_MAX_STREAM_DATA_UNI` (draft-ietf-webtrans-http2).";
+        WtInitialMaxStreamDataBidi = 0x2b63, "`0x2b63`: `SETTINGS_WT_INITIAL_MAX_STREAM_DATA_BIDI` (draft-ietf-webtrans-http2).";
+        WtInitialMaxStreamsUni = 0x2b64, "`0x2b64`: `SETTINGS_WT_INITIAL_MAX_STREAMS_UNI` (draft-ietf-webtrans-http2).";
+        WtInitialMaxStreamsBidi = 0x2b65, "`0x2b65`: `SETTINGS_WT_INITIAL_MAX_STREAMS_BIDI` (draft-ietf-webtrans-http2).";
     }
 }
 doc_struct! {
