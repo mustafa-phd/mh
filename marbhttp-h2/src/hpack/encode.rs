@@ -1,7 +1,7 @@
 //! RFC 7541 HPACK encoder with O(1) seeded dynamic-table indexing, prefix/tail block caching, and single-pass Huffman compression.
 
 use super::{
-    admit_or_init_sig, eq_same_len_short, find_static, mix_val_hash, next_seed64, pack_exact_fp, static_name_at, static_name_hash,
+    admit_or_init_sig, eq_4_16, eq_4_16_diff, eq_le64, eq_le64_diff, eq_same_len_short, find_static, mix_val_hash, next_seed64, pack_exact_fp, static_name_at, static_name_hash,
     table::{probe_find, DynIndex, DynamicTable},
     CACHE_RECENT_LEN, CACHE_SETS, CACHE_SLOTS, CACHE_WAYS, DEFAULT_HEADER_TABLE_SIZE, HASH_MAX_PROBE, HPACK_ENTRY_OVERHEAD, STATIC_LEN,
 };
@@ -287,7 +287,9 @@ struct EncSecSlot {
     tail_hflags: u8,
     out_kind: u8,
     entry_len: u8,
-    _cl0_pad: [u8; 3],
+    has_long_kv: u8,
+    _cl0_pad: [u8; 2],
+    nl_vl_12: [u16; 12],
     shape_sig: u64,
     out_meta: H2OutboundMeta,
 }
@@ -316,7 +318,9 @@ impl EncSecSlot {
         tail_hflags: 0,
         out_kind: 0,
         entry_len: 0,
-        _cl0_pad: [0; 3],
+        has_long_kv: 0,
+        _cl0_pad: [0; 2],
+        nl_vl_12: [0; 12],
         shape_sig: 0,
         out_meta: H2OutboundMeta::EMPTY,
     };
@@ -991,44 +995,31 @@ impl HpackEncoder {
         i8::from(eq_same_len_short(&kv[..nl], k) & eq_same_len_short(&kv[nl..], v))
     }
 
-    #[inline]
-    fn enc_sec_check(ec: &EncCache, sec: &EncSecSlot, headers: &[(&[u8], &[u8])], want_meta: u16, dyn_gen: u64) -> EncHit {
-        if sec.meta != want_meta || ((sec.dyn_gen ^ dyn_gen) & sec.dyn_gen_mask) != 0 {
-            return EncHit::Miss;
+    #[inline(always)]
+    fn enc_sec_check_one_le64(nl_vl: u16, k: &[u8], v: &[u8], rest: &mut &[u8]) -> i8 {
+        let (nl, vl) = (k.len(), v.len());
+        if ((nl as u32) | ((vl as u32) << 8)) != (nl_vl as u32) {
+            return 0;
         }
+        let Some((kv, tail)) = rest.split_at_checked(nl + vl) else { return -1 };
+        *rest = tail;
+        i8::from(eq_4_16(&kv[..nl], k) & eq_le64(&kv[nl..], v))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn enc_sec_check_long(ec: &EncCache, sec: &EncSecSlot, headers: &[(&[u8], &[u8])]) -> EncHit {
         let n = headers.len();
         let entries = ec.slot_entries(sec, n);
         let buf = ec.slot_buf(sec);
         let Some(mut rest) = buf.get(..sec.wire_off as usize) else { return EncHit::Miss };
         let prefix_n = n - 1;
-        let mut i = 0usize;
-        if prefix_n >= 8 {
-            let (e8, h8) = (&entries[..8], &headers[..8]);
-            macro_rules! step {
-                ($idx:expr) => {
-                    let r = Self::enc_sec_check_one(e8[$idx], h8[$idx].0, h8[$idx].1, &mut rest);
-                    if r <= 0 {
-                        return if r < 0 { EncHit::Miss } else { Self::enc_sec_check_prefix_mismatch(ec, sec, buf, headers, $idx) };
-                    }
-                };
-            }
-            step!(0);
-            step!(1);
-            step!(2);
-            step!(3);
-            step!(4);
-            step!(5);
-            step!(6);
-            step!(7);
-            i = 8;
-        }
-        while i < prefix_n {
+        for i in 0..prefix_n {
             let (k, v) = headers[i];
             let r = Self::enc_sec_check_one(entries[i], k, v, &mut rest);
             if r <= 0 {
-                return if r < 0 { EncHit::Miss } else { Self::enc_sec_check_prefix_mismatch(ec, sec, buf, headers, i) };
+                return if r < 0 { EncHit::Miss } else { Self::enc_sec_check_prefix_mismatch(ec, sec, headers, i) };
             }
-            i += 1;
         }
         let ((lk, lv), lnv) = (headers[prefix_n], entries[prefix_n].nl_vl);
         let (nl, vl) = ((lnv & 0xFFFF) as usize, (lnv >> 16) as usize);
@@ -1048,9 +1039,80 @@ impl HpackEncoder {
         }
     }
 
+    #[inline]
+    fn enc_sec_check(ec: &EncCache, sec: &EncSecSlot, headers: &[(&[u8], &[u8])], want_meta: u16, dyn_gen: u64) -> EncHit {
+        if sec.meta != want_meta || ((sec.dyn_gen ^ dyn_gen) & sec.dyn_gen_mask) != 0 {
+            return EncHit::Miss;
+        }
+        if sec.has_long_kv != 0 {
+            return Self::enc_sec_check_long(ec, sec, headers);
+        }
+        let n = headers.len();
+        let buf = ec.slot_buf(sec);
+        let Some(mut rest) = buf.get(..sec.wire_off as usize) else { return EncHit::Miss };
+        let prefix_n = n - 1;
+        if prefix_n == 8 {
+            let h8 = &headers[..8];
+            let lv8 = &sec.nl_vl_12[..8];
+            let mut len_bad = 0usize;
+            for i in 0..8 {
+                let (enl, evl) = ((lv8[i] & 0xFF) as usize, (lv8[i] >> 8) as usize);
+                len_bad |= (h8[i].0.len() ^ enl) | (h8[i].1.len() ^ evl);
+            }
+            if len_bad != 0 {
+                return Self::enc_sec_check_prefix_mismatch(ec, sec, headers, 0);
+            }
+            let mut diff = 0u64;
+            macro_rules! cmp_step {
+                ($idx:expr) => {
+                    let (k, v) = h8[$idx];
+                    let (nl, vl) = (k.len(), v.len());
+                    let Some((kv, tail)) = rest.split_at_checked(nl + vl) else { return EncHit::Miss };
+                    rest = tail;
+                    diff |= eq_4_16_diff(&kv[..nl], k) | eq_le64_diff(&kv[nl..], v);
+                };
+            }
+            cmp_step!(0);
+            cmp_step!(1);
+            cmp_step!(2);
+            cmp_step!(3);
+            cmp_step!(4);
+            cmp_step!(5);
+            cmp_step!(6);
+            cmp_step!(7);
+            if diff != 0 {
+                return Self::enc_sec_check_prefix_mismatch(ec, sec, headers, 0);
+            }
+        } else {
+            for (i, &(k, v)) in headers[..prefix_n].iter().enumerate() {
+                let r = Self::enc_sec_check_one_le64(sec.nl_vl_12[i], k, v, &mut rest);
+                if r <= 0 {
+                    return if r < 0 { EncHit::Miss } else { Self::enc_sec_check_prefix_mismatch(ec, sec, headers, i) };
+                }
+            }
+        }
+        let ((lk, lv), lnv) = (headers[prefix_n], sec.nl_vl_12[prefix_n]);
+        let (nl, vl) = ((lnv & 0xFF) as usize, (lnv >> 8) as usize);
+        if nl + vl == rest.len() && lk.len() == nl && eq_4_16(&rest[..nl], lk) {
+            let val = &rest[nl..];
+            if lv.len() == vl && (vl == 0 || lv[vl - 1] == val[vl - 1]) && eq_le64(val, lv) {
+                return EncHit::Exact;
+            }
+            if sec.tail_val_start > sec.tail_woff {
+                return EncHit::VariedVal(prefix_n as u8);
+            }
+        }
+        if n >= 2 && sec.tail_woff > 0 {
+            EncHit::VariedTail
+        } else {
+            EncHit::Miss
+        }
+    }
+
     #[cold]
     #[inline(never)]
-    fn enc_sec_check_prefix_mismatch(ec: &EncCache, sec: &EncSecSlot, buf: &[u8], headers: &[(&[u8], &[u8])], start: usize) -> EncHit {
+    fn enc_sec_check_prefix_mismatch(ec: &EncCache, sec: &EncSecSlot, headers: &[(&[u8], &[u8])], start: usize) -> EncHit {
+        let buf = ec.slot_buf(sec);
         let entries = ec.slot_entries(sec, headers.len());
         for i in start..headers.len() - 1 {
             let (e, (k, v)) = (entries[i], headers[i]);
@@ -1263,6 +1325,18 @@ impl HpackEncoder {
         let wire_off = (ec.arena.buf.len() - buf_off) as u16;
         ec.arena.buf.extend_from_slice(wire);
         let buf_len = ec.arena.buf.len() - buf_off;
+        let mut nl_vl_12 = [0u16; 12];
+        let mut has_long_kv = u8::from(entry_len > 12);
+        if has_long_kv == 0 {
+            for (i, e) in ec.arena.aux[aux_off..aux_off + entry_len].iter().enumerate() {
+                let (nl, vl) = (e.nlen(), e.vlen());
+                if !(4..=16).contains(&nl) || vl > 64 {
+                    has_long_kv = 1;
+                    break;
+                }
+                nl_vl_12[i] = (nl as u16) | ((vl as u16) << 8);
+            }
+        }
         ec.arena.slots[victim] = EncSecSlot {
             sig,
             dyn_gen,
@@ -1280,7 +1354,9 @@ impl HpackEncoder {
             tail_hflags: lh.flags,
             out_kind,
             entry_len: entry_len as u8,
-            _cl0_pad: [0; 3],
+            has_long_kv,
+            _cl0_pad: [0; 2],
+            nl_vl_12,
             shape_sig,
             out_meta,
         };
