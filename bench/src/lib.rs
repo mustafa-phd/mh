@@ -11,6 +11,7 @@ use std::{
 };
 
 pub mod bytesink_mono;
+pub mod httpbin_mh;
 pub mod kani_proofs;
 pub mod parser_competitors;
 pub mod timing;

@@ -1,0 +1,325 @@
+//! End-to-end integration tests for `httpbin_mh` covering all core routes,
+//! compression codecs, exact CPython MT19937 parity, auth, cookies, ranges,
+//! chunked bodies, keep-alive reuse, and CWE-444 malformed request rejection.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use bench::httpbin_mh::mt19937::Mt19937;
+use bench::httpbin_mh::serve_listener;
+use marbhttp_body::codec::{BrotliDecoder, GzipDecoder, StreamCodec, ZlibDecoder, ZstdDecoder};
+
+struct TestServer {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl TestServer {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("local_addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            let _ = serve_listener(listener, Some(stop_clone));
+        });
+        Self { addr, stop, handle: Some(handle) }
+    }
+
+    fn send_raw(&self, req: &[u8]) -> (u16, Vec<(String, String)>, Vec<u8>) {
+        let mut stream = TcpStream::connect(self.addr).expect("connect");
+        stream.set_read_timeout(Some(Duration::from_secs(3))).expect("timeout");
+        stream.write_all(req).expect("write");
+        read_http_response(&mut stream)
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn read_http_response(stream: &mut TcpStream) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let head_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        let n = stream.read(&mut tmp).expect("read head");
+        assert!(n > 0, "unexpected EOF before header end");
+        buf.extend_from_slice(&tmp[..n]);
+    };
+
+    let head_str = std::str::from_utf8(&buf[..head_end - 4]).expect("utf8 head");
+    let mut lines = head_str.split("\r\n");
+    let status_line = lines.next().expect("status line");
+    let status: u16 = status_line.split_whitespace().nth(1).expect("status code").parse().expect("u16 status");
+    let mut headers = Vec::new();
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            let vt = v.trim().to_owned();
+            if kl == "content-length" {
+                content_length = vt.parse().ok();
+            } else if kl == "transfer-encoding" && vt.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
+            }
+            headers.push((kl, vt));
+        }
+    }
+
+    let mut body = buf[head_end..].to_vec();
+    if status == 204 || status == 304 || (100..200).contains(&status) {
+        return (status, headers, Vec::new());
+    }
+    if is_chunked {
+        loop {
+            if body.windows(5).any(|w| w == b"0\r\n\r\n") || body.starts_with(b"0\r\n\r\n") {
+                break;
+            }
+            let n = stream.read(&mut tmp).expect("read chunked");
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        let decoded = decode_chunked_simple(&body);
+        return (status, headers, decoded);
+    }
+    if let Some(cl) = content_length {
+        while body.len() < cl {
+            let n = stream.read(&mut tmp).expect("read cl body");
+            assert!(n > 0, "unexpected EOF reading CL body");
+            body.extend_from_slice(&tmp[..n]);
+        }
+        body.truncate(cl);
+    }
+    (status, headers, body)
+}
+
+fn decode_chunked_simple(wire: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < wire.len() {
+        let crlf = wire[pos..].windows(2).position(|w| w == b"\r\n").expect("chunk size crlf");
+        let sz_str = std::str::from_utf8(&wire[pos..pos + crlf]).expect("chunk size utf8").trim();
+        let sz = usize::from_str_radix(sz_str, 16).expect("hex size");
+        pos += crlf + 2;
+        if sz == 0 {
+            break;
+        }
+        out.extend_from_slice(&wire[pos..pos + sz]);
+        pos += sz + 2;
+    }
+    out
+}
+
+fn decompress_all<C: StreamCodec>(mut dec: C, wire: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; 64 * 1024];
+    let (mut in_pos, mut out_pos) = (0usize, 0usize);
+    loop {
+        let p = dec.process(&wire[in_pos..], &mut out[out_pos..], true).expect("decompress");
+        in_pos += p.consumed;
+        out_pos += p.produced;
+        if p.finished {
+            out.truncate(out_pos);
+            return out;
+        }
+    }
+}
+
+fn get_hdr<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+}
+
+#[test]
+fn mt19937_matches_cpython_exact_vectors() {
+    let expected: &[(&str, [u8; 16])] = &[
+        ("0", [197, 215, 20, 132, 248, 207, 155, 244, 183, 111, 71, 144, 71, 48, 128, 75]),
+        ("1", [68, 32, 130, 60, 253, 230, 241, 194, 107, 48, 249, 14, 199, 221, 1, 228]),
+        ("42", [57, 12, 140, 125, 114, 71, 52, 44, 216, 16, 15, 47, 111, 119, 13, 101]),
+        ("-42", [57, 12, 140, 125, 114, 71, 52, 44, 216, 16, 15, 47, 111, 119, 13, 101]),
+        ("12345678901234567890", [229, 167, 181, 117, 244, 186, 66, 38, 89, 31, 232, 240, 2, 181, 243, 58]),
+    ];
+    for &(seed, want) in expected {
+        let mut rng = Mt19937::from_decimal_seed(seed).expect("seed");
+        let mut got = [0u8; 16];
+        rng.fill_py_bytes(&mut got);
+        assert_eq!(got, want, "MT19937 mismatch for seed={seed}");
+    }
+}
+
+#[test]
+fn httpbin_mh_core_routes_smoke() {
+    let srv = TestServer::start();
+
+    // /get with query params & custom header
+    let (status, hdrs, body) = srv.send_raw(b"GET /get?b=2&a=1&a=3 HTTP/1.1\r\nHost: localhost\r\nX-Test: hello\r\nConnection: close\r\n\r\n");
+    assert_eq!(status, 200);
+    assert_eq!(get_hdr(&hdrs, "content-type"), Some("application/json"));
+    assert_eq!(get_hdr(&hdrs, "access-control-allow-origin"), Some("*"));
+    let text = String::from_utf8(body).expect("utf8");
+    assert!(text.contains("\"a\": [\n      \"1\",\n      \"3\"\n    ]"), "body={text}");
+    assert!(text.contains("\"b\": \"2\""), "body={text}");
+    assert!(text.contains("\"X-Test\": \"hello\""), "body={text}");
+    assert!(text.ends_with("\n}\n"));
+
+    // /headers
+    let (status, _, body) = srv.send_raw(b"GET /headers HTTP/1.1\r\nHost: example.com\r\nUser-Agent: mh-test/1.0\r\nConnection: close\r\n\r\n");
+    assert_eq!(status, 200);
+    let text = String::from_utf8(body).expect("utf8");
+    assert!(text.contains("\"User-Agent\": \"mh-test/1.0\""));
+
+    // /ip & /user-agent
+    let (status, _, body) = srv.send_raw(b"GET /ip HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 203.0.113.7\r\nConnection: close\r\n\r\n");
+    assert_eq!(status, 200);
+    assert!(String::from_utf8_lossy(&body).contains("\"origin\": \"203.0.113.7\""));
+
+    let (status, _, body) = srv.send_raw(b"GET /user-agent HTTP/1.1\r\nHost: localhost\r\nUser-Agent: custom-ua\r\nConnection: close\r\n\r\n");
+    assert_eq!(status, 200);
+    assert!(String::from_utf8_lossy(&body).contains("\"user-agent\": \"custom-ua\""));
+
+    // /post with JSON body (sorted keys check)
+    let payload = br#"{"z":1,"a":[true,null,"hi"]}"#;
+    let req = format!("POST /post HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", payload.len());
+    let mut full = req.into_bytes();
+    full.extend_from_slice(payload);
+    let (status, _, body) = srv.send_raw(&full);
+    assert_eq!(status, 200);
+    let text = String::from_utf8(body).expect("utf8");
+    assert!(text.contains("\"json\": {\n    \"a\": ["), "body={text}");
+    assert!(text.contains("\"z\": 1"), "body={text}");
+
+    // /post with chunked Transfer-Encoding
+    let (status, _, body) = srv.send_raw(b"POST /post HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n");
+    assert_eq!(status, 200);
+    assert!(String::from_utf8_lossy(&body).contains("\"data\": \"hello world\""));
+
+    // /bytes/4096?seed=42
+    let (status, hdrs, body) = srv.send_raw(b"GET /bytes/4096?seed=42 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    assert_eq!(status, 200);
+    assert_eq!(get_hdr(&hdrs, "content-type"), Some("application/octet-stream"));
+    assert_eq!(body.len(), 4096);
+    assert_eq!(&body[..16], &[57, 12, 140, 125, 114, 71, 52, 44, 216, 16, 15, 47, 111, 119, 13, 101]);
+
+    // /stream-bytes/64?seed=42&chunk_size=16
+    let (status, _, body) = srv.send_raw(b"GET /stream-bytes/64?seed=42&chunk_size=16 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    assert_eq!(status, 200);
+    assert_eq!(body.len(), 64);
+    assert_eq!(&body[..16], &[57, 12, 140, 125, 114, 71, 52, 44, 216, 16, 15, 47, 111, 119, 13, 101]);
+
+    // /status/418 & /status/204
+    let (status, hdrs, body) = srv.send_raw(b"GET /status/418 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    assert_eq!(status, 418);
+    assert_eq!(get_hdr(&hdrs, "x-more-info"), Some("http://tools.ietf.org/html/rfc2324"));
+    assert!(String::from_utf8_lossy(&body).contains("teapot"));
+
+    let (status, _, body) = srv.send_raw(b"GET /status/204 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    assert_eq!(status, 204);
+    assert!(body.is_empty());
+
+    // /uuid
+    let (status, _, body) = srv.send_raw(b"GET /uuid HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    assert_eq!(status, 200);
+    let text = String::from_utf8(body).expect("utf8");
+    assert!(text.contains("\"uuid\": \""));
+    assert_eq!(text.len(), "{\n  \"uuid\": \"00000000-0000-4000-8000-000000000000\"\n}\n".len());
+}
+
+#[test]
+fn httpbin_mh_compression_codecs_roundtrip() {
+    let srv = TestServer::start();
+
+    let (st, hdrs, body) = srv.send_raw(b"GET /gzip HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    assert_eq!((st, get_hdr(&hdrs, "content-encoding")), (200, Some("gzip")));
+    let plain = decompress_all(GzipDecoder::new(), &body);
+    assert!(String::from_utf8_lossy(&plain).contains("\"gzipped\": true"));
+
+    let (st, hdrs, body) = srv.send_raw(b"GET /deflate HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    assert_eq!((st, get_hdr(&hdrs, "content-encoding")), (200, Some("deflate")));
+    let plain = decompress_all(ZlibDecoder::new(), &body);
+    assert!(String::from_utf8_lossy(&plain).contains("\"deflated\": true"));
+
+    let (st, hdrs, body) = srv.send_raw(b"GET /brotli HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    assert_eq!((st, get_hdr(&hdrs, "content-encoding")), (200, Some("br")));
+    let plain = decompress_all(BrotliDecoder::new(), &body);
+    assert!(String::from_utf8_lossy(&plain).contains("\"brotli\": true"));
+
+    let (st, hdrs, body) = srv.send_raw(b"GET /zstd HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    assert_eq!((st, get_hdr(&hdrs, "content-encoding")), (200, Some("zstd")));
+    let plain = decompress_all(ZstdDecoder::new(), &body);
+    assert!(String::from_utf8_lossy(&plain).contains("\"zstd\": true"));
+}
+
+#[test]
+fn httpbin_mh_auth_cookies_range_redirects_and_security() {
+    let srv = TestServer::start();
+
+    // Basic Auth: 401 then 200
+    let (st, hdrs, _) = srv.send_raw(b"GET /basic-auth/user/passwd HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    assert_eq!(st, 401);
+    assert!(get_hdr(&hdrs, "www-authenticate").unwrap_or("").starts_with("Basic"));
+
+    let (st, _, body) = srv.send_raw(b"GET /basic-auth/user/passwd HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic dXNlcjpwYXNzd2Q=\r\nConnection: close\r\n\r\n");
+    assert_eq!(st, 200);
+    assert!(String::from_utf8_lossy(&body).contains("\"authenticated\": true"));
+
+    // Hidden Basic Auth -> 404
+    let (st, _, _) = srv.send_raw(b"GET /hidden-basic-auth/user/passwd HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    assert_eq!(st, 404);
+
+    // Bearer Auth
+    let (st, _, body) = srv.send_raw(b"GET /bearer HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret123\r\nConnection: close\r\n\r\n");
+    assert_eq!(st, 200);
+    assert!(String::from_utf8_lossy(&body).contains("\"token\": \"secret123\""));
+
+    // Cookies
+    let (st, _, body) = srv.send_raw(b"GET /cookies HTTP/1.1\r\nHost: localhost\r\nCookie: k1=v1; k2=v2\r\nConnection: close\r\n\r\n");
+    assert_eq!(st, 200);
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains("\"k1\": \"v1\"") && text.contains("\"k2\": \"v2\""));
+
+    // Range 206 & 416
+    let (st, hdrs, body) = srv.send_raw(b"GET /range/26 HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-4\r\nConnection: close\r\n\r\n");
+    assert_eq!(st, 206);
+    assert_eq!(get_hdr(&hdrs, "content-range"), Some("bytes 0-4/26"));
+    assert_eq!(body, b"abcde");
+
+    let (st, hdrs, _) = srv.send_raw(b"GET /range/26 HTTP/1.1\r\nHost: localhost\r\nRange: bytes=100-200\r\nConnection: close\r\n\r\n");
+    assert_eq!(st, 416);
+    assert_eq!(get_hdr(&hdrs, "content-range"), Some("bytes */26"));
+
+    // Base64
+    let (st, _, body) = srv.send_raw(b"GET /base64/SFRUUEJJTiBpcyBhd2Vzb21l HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    assert_eq!(st, 200);
+    assert_eq!(body, b"HTTPBIN is awesome");
+
+    // Redirects
+    let (st, hdrs, _) = srv.send_raw(b"GET /redirect/3 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    assert_eq!((st, get_hdr(&hdrs, "location")), (302, Some("/relative-redirect/2")));
+
+    // Keep-alive reuse across 2 requests on one TCP connection
+    let mut stream = TcpStream::connect(srv.addr).expect("connect ka");
+    stream.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+    stream.write_all(b"GET /ip HTTP/1.1\r\nHost: localhost\r\n\r\n").expect("req1");
+    let (st1, _, _) = read_http_response(&mut stream);
+    stream.write_all(b"GET /uuid HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").expect("req2");
+    let (st2, _, _) = read_http_response(&mut stream);
+    assert_eq!((st1, st2), (200, 200));
+
+    // CWE-444 CL+TE request smuggling rejected with 400 by marbhttp_header_secure
+    let (st, _, _) = srv.send_raw(b"POST /post HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n");
+    assert_eq!(st, 400);
+}
