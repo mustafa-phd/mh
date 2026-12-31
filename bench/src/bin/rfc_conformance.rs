@@ -1,7 +1,7 @@
 use bench::items;
 
 items! {
-    use bench::{die_arg, diff_oracle::{check_monotonic_secure, drive_sse, trim_ows, RequestOracle, ResponseOracle}, loopback::{h1_exchange, h2_connect_and_handshake, h2c_client_roundtrip, read_h2_frame, serve_h2_conn, spawn_h1_loopback, spawn_h2_loopback, H1_LOOPBACK_CASES}, parse_flags, parse_json_value, take_flag_val, DiffReport, JVal};
+    use bench::{die_arg, diff_oracle::{check_monotonic_secure, drive_sse, trim_ows, RequestOracle, ResponseOracle}, loopback::{h1_exchange, h2_connect_and_handshake, h2c_client_roundtrip, read_h2_frame, run_h3_wt_udp_loopback, serve_h2_conn, spawn_h1_loopback, spawn_h2_loopback, H1_LOOPBACK_CASES}, parse_flags, parse_json_value, take_flag_val, DiffReport, JVal};
     use marbhttp_body::{decode_chunked_with_trailers, BodyConfig};
     use marbhttp_body_secure::{decode_secure_chunked_with_trailers, SecureBodyConfig};
     use marbhttp_h2::{encode_frame, huffman_decode, huffman_encode, parse_frame, validate_h2_request, validate_h2_response, validate_h2_trailers, ErrorCode, Frame, FrameHeader, FrameType, H2Config, H2Connection, H2Event, HeaderBlockScratch, HpackDecoder, HpackEncoder, StreamPriority, CLIENT_PREFACE, MIN_MAX_FRAME_SIZE};
@@ -10,8 +10,28 @@ items! {
     use marbhttp_header_secure::{base64, cookie::{domain_matches, path_matches, parse_cookies, parse_set_cookie, CookieJar, CookieJarLimits, CookieRequestContext, SameSite}, cors::{AccessControlAllowOrigin, CorsAllowedOrigins, CorsPolicy, CorsRejectReason}, digest::{encode_digests, encode_want_digests, ContentDigest, DigestEntry, DigestPreference, ReprDigest, WantContentDigest, WantReprDigest}, http_sig::{encode_signature, encode_signature_base, encode_signature_input, parse_signature, parse_signature_input, ComponentId, DerivedComponent, HttpSigError, SignatureParams}, sfv, SliceSink, Span};
     use std::{collections::HashMap, fs, io::Write, net::{TcpListener, TcpStream}, path::{Path, PathBuf}, process::{Command, ExitCode}, sync::{atomic::{AtomicBool, Ordering}, Arc}, thread};
     type HeaderList<'a> = &'a [(&'a [u8], &'a [u8])];
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    enum H2SpecStatus {
+        #[default]
+        NotRun,
+        Passed,
+        Failed,
+        MissingSkipped,
+        MissingFailed,
+    }
+    impl H2SpecStatus {
+        const fn as_str(self) -> &'static str {
+            match self {
+                Self::NotRun => "not_run",
+                Self::Passed => "passed",
+                Self::Failed => "failed",
+                Self::MissingSkipped => "missing_skipped",
+                Self::MissingFailed => "missing_failed",
+            }
+        }
+    }
     #[derive(Debug, Clone, PartialEq, Eq)] struct SuiteStats { name: String, passed: usize, failed: usize, skipped: usize }
-    #[derive(Debug, Default, Clone, PartialEq, Eq)] struct ConformanceReport { passed: usize, failed: usize, skipped: usize, suites: Vec<SuiteStats>, quiet_stdout: bool }
+    #[derive(Debug, Default, Clone, PartialEq, Eq)] struct ConformanceReport { passed: usize, failed: usize, skipped: usize, suites: Vec<SuiteStats>, quiet_stdout: bool, h2spec_status: H2SpecStatus, h2spec_required: bool, h2spec_detail: String }
     fn suite_standards(name: &str) -> &'static [&'static str] {
         match name {
             "rfc9110_9111_9112" => &["RFC 9110", "RFC 9111", "RFC 9112"],
@@ -25,6 +45,7 @@ items! {
             "rfc9421_http_sig" => &["RFC 9421"],
             "rfc9530_digest" => &["RFC 9530"],
             "loopback_tcp_h1_h2c" => &["RFC 9112", "RFC 9113"],
+            "loopback_udp_h3_wt" => &["RFC 9114", "RFC 9204", "RFC 9297", "WebTransport"],
             "corpora_hpack_test_case" => &["RFC 7541"],
             "corpora_qifs" => &["RFC 9204"],
             "corpora_http_garden" | "corpora_llhttp" => &["RFC 9112"],
@@ -64,8 +85,12 @@ items! {
         fn check_map<T>(&mut self, s: &str, xs: &[(&str, T)], mut p: impl FnMut(&T) -> bool, d: &str) { xs.iter().for_each(|(n, v)| self.check(s, n, p(v), d)); }
         fn skip(&mut self, s: &str, n: &str, d: &str, strict: bool) { if strict { self.check(s, n, false, d); } else { self.skipped += 1; self.suite_mut(s).skipped += 1; eprintln!("[SKIP] {s}::{n}: {d}"); } }
         fn to_json(&self) -> String {
-            let mut out = String::with_capacity(512 + self.suites.len() * 128);
-            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{{\"schema_version\":1,\"totals\":{{\"passed\":{},\"failed\":{},\"skipped\":{}}},\"suites\":[", self.passed, self.failed, self.skipped));
+            let mut out = String::with_capacity(640 + self.suites.len() * 128);
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{{\"schema_version\":1,\"totals\":{{\"passed\":{},\"failed\":{},\"skipped\":{}}},\"external_oracles\":{{\"h2spec\":{{\"status\":", self.passed, self.failed, self.skipped));
+            json_escape_str(&mut out, self.h2spec_status.as_str());
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!(",\"required\":{},\"detail\":", self.h2spec_required));
+            json_escape_str(&mut out, &self.h2spec_detail);
+            out.push_str("}},\"suites\":[");
             for (i, st) in self.suites.iter().enumerate() {
                 if i > 0 { out.push(','); }
                 out.push_str("{\"name\":");
@@ -399,8 +424,26 @@ items! {
             ("h2c_loopback_server_clean_exit", h2_srv.join().is_ok(), "H2 server panicked"),
         ]);
     }
-    #[derive(Debug, Clone, Default, PartialEq, Eq)] struct ConformanceCli { help: bool, strict: bool, json: bool, corpora_dir: Option<PathBuf> }
-    fn parse_cli<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<ConformanceCli, String> { let mut cli = ConformanceCli::default(); parse_flags(args, |a, i, fl, inl| match fl { "-h" | "--help" if inl.is_none() => { cli.help = true; Ok(()) } "--strict" if inl.is_none() => { cli.strict = true; Ok(()) } "--json" if inl.is_none() => { cli.json = true; Ok(()) } "--corpora-dir" => { cli.corpora_dir = Some(PathBuf::from(take_flag_val(a, i, fl, inl)?)); Ok(()) } _ => Err(format!("unknown argument '{}'", a[*i])) })?; Ok(cli) }
+    fn run_loopback_h3_wt_conformance(r: &mut ConformanceReport) {
+        let s = "loopback_udp_h3_wt";
+        match run_h3_wt_udp_loopback() {
+            Ok(out) => r.check_all(s, &[
+                ("h3_wt_udp_quic_settings", out.quic_settings_exchanged, "H3 UDP SETTINGS exchange"),
+                ("h3_wt_udp_get_roundtrip", out.h3_get_ok, "H3 UDP GET roundtrip"),
+                ("h3_wt_udp_post_trailers_roundtrip", out.h3_post_trailers_ok, "H3 UDP POST + trailers roundtrip"),
+                ("h3_wt_udp_session_open", out.wt_session_open, "WebTransport Extended CONNECT session open"),
+                ("h3_wt_udp_uni_stream_echo", out.wt_uni_echo, "WebTransport uni stream echo"),
+                ("h3_wt_udp_bidi_stream_echo", out.wt_bidi_echo, "WebTransport bidi stream echo"),
+                ("h3_wt_udp_rfc9297_datagram_echo", out.rfc9297_datagram_echo, "RFC 9297 H3 datagram echo"),
+                ("h3_wt_udp_rfc9297_capsule_echo", out.rfc9297_capsule_echo, "RFC 9297 capsule echo"),
+                ("h3_wt_udp_drain_and_close", out.wt_drain_and_close, "WebTransport DRAIN + CLOSE capsules"),
+                ("h3_wt_udp_server_clean_exit", out.server_clean_exit, "H3/WT UDP server clean exit"),
+            ]),
+            Err(e) => r.check(s, "h3_wt_udp_loopback_exchange", false, &e),
+        }
+    }
+    #[derive(Debug, Clone, Default, PartialEq, Eq)] struct ConformanceCli { help: bool, strict: bool, require_external: bool, json: bool, corpora_dir: Option<PathBuf> }
+    fn parse_cli<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<ConformanceCli, String> { let mut cli = ConformanceCli::default(); parse_flags(args, |a, i, fl, inl| match fl { "-h" | "--help" if inl.is_none() => { cli.help = true; Ok(()) } "--strict" if inl.is_none() => { cli.strict = true; Ok(()) } "--require-external" if inl.is_none() => { cli.require_external = true; Ok(()) } "--json" if inl.is_none() => { cli.json = true; Ok(()) } "--corpora-dir" => { cli.corpora_dir = Some(PathBuf::from(take_flag_val(a, i, fl, inl)?)); Ok(()) } _ => Err(format!("unknown argument '{}'", a[*i])) })?; Ok(cli) }
     fn parse_json_bytes(raw: &[u8]) -> Result<JVal, String> { parse_json_value(std::str::from_utf8(raw).map_err(|_| "utf8")?) }
     fn fname_str(p: &Path) -> &str { p.file_name().and_then(|n| n.to_str()).unwrap_or("") }
     fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
@@ -963,15 +1006,32 @@ items! {
     }
     fn is_executable_file(p: &Path) -> bool { #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; p.is_file() && fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o111 != 0) } #[cfg(not(unix))] { p.is_file() } }
     fn find_h2spec_bin() -> Option<PathBuf> { std::env::var_os("H2SPEC_DIR").filter(|v| !v.is_empty()).map(|d| PathBuf::from(d).join("h2spec")).filter(|p| is_executable_file(p)).or_else(|| std::env::var_os("PATH").and_then(|ps| std::env::split_paths(&ps).map(|d| d.join("h2spec")).find(|p| is_executable_file(p)))) }
-    fn run_external_h2spec(r: &mut ConformanceReport, h2spec_bin: Option<&Path>, strict: bool) {
-        let Some(bin) = h2spec_bin else { return r.skip("external_tools", "h2spec", "binary not found in PATH or H2SPEC_DIR (install: go install github.com/summerwind/h2spec/cmd/h2spec@latest)", strict); };
-        let Ok(listener) = TcpListener::bind("127.0.0.1:0") else { return r.check("external_tools", "h2spec", false, "bind H2 failed"); };
-        let Ok(addr) = listener.local_addr() else { return r.check("external_tools", "h2spec", false, "local_addr failed"); };
+    fn run_external_h2spec(r: &mut ConformanceReport, h2spec_bin: Option<&Path>, require_external: bool) {
+        r.h2spec_required = require_external;
+        let Some(bin) = h2spec_bin else {
+            let msg = "binary not found in PATH or H2SPEC_DIR (install: go install github.com/summerwind/h2spec/cmd/h2spec@latest)";
+            r.h2spec_status = if require_external { H2SpecStatus::MissingFailed } else { H2SpecStatus::MissingSkipped };
+            r.h2spec_detail = msg.to_string();
+            return r.skip("external_tools", "h2spec", msg, require_external);
+        };
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+            r.h2spec_status = H2SpecStatus::Failed;
+            r.h2spec_detail = "bind H2 failed".to_string();
+            return r.check("external_tools", "h2spec", false, "bind H2 failed");
+        };
+        let Ok(addr) = listener.local_addr() else {
+            r.h2spec_status = H2SpecStatus::Failed;
+            r.h2spec_detail = "local_addr failed".to_string();
+            return r.check("external_tools", "h2spec", false, "local_addr failed");
+        };
         let (stop, srv_stop) = { let s = Arc::new(AtomicBool::new(false)); (Arc::clone(&s), s) };
         let srv = thread::spawn(move || { while !srv_stop.load(Ordering::SeqCst) { let Ok((st, _)) = listener.accept() else { break }; if srv_stop.load(Ordering::SeqCst) { break; } thread::spawn(move || serve_h2_conn(st, b"ok-marbhttp-h2", b"proto")); } });
         let status = Command::new(bin).args(["-h", "127.0.0.1", "-p", &addr.port().to_string(), "-o", "2"]).status();
         stop.store(true, Ordering::SeqCst); let _ = (TcpStream::connect(addr), srv.join());
-        r.check("external_tools", "h2spec", status.as_ref().is_ok_and(|s| s.success()), &format!("h2spec failed: {status:?}"));
+        let ok = status.as_ref().is_ok_and(|s| s.success());
+        r.h2spec_status = if ok { H2SpecStatus::Passed } else { H2SpecStatus::Failed };
+        r.h2spec_detail = if ok { format!("executed {}", bin.display()) } else { format!("h2spec failed: {status:?}") };
+        r.check("external_tools", "h2spec", ok, &format!("h2spec failed: {status:?}"));
     }
     fn run_optional_extended_corpora(r: &mut ConformanceReport, dir: &Path) {
         let cache_dir = dir.join("cache-tests");
@@ -1007,15 +1067,43 @@ items! {
         }
         run_optional_extended_corpora(r, dir);
     }
-    fn run_external_checks(r: &mut ConformanceReport, corpora_dir: Option<&Path>, h2spec_bin: Option<&Path>, strict: bool) { match corpora_dir { Some(dir) => run_official_corpora(r, dir, strict), None => r.skip("external_corpora", "corpora_dir", "not configured (pass --corpora-dir or set MH_CORPORA_DIR)", strict) } run_external_h2spec(r, h2spec_bin, strict); }
+    fn run_external_checks(r: &mut ConformanceReport, corpora_dir: Option<&Path>, h2spec_bin: Option<&Path>, strict: bool, require_external: bool) {
+        match corpora_dir {
+            Some(dir) => run_official_corpora(r, dir, strict || require_external),
+            None => r.skip("external_corpora", "corpora_dir", "not configured (pass --corpora-dir or set MH_CORPORA_DIR)", strict),
+        }
+        run_external_h2spec(r, h2spec_bin, strict || require_external);
+    }
     #[cfg(test)]
-    fn run_all_conformance_with(corpora_dir: Option<&Path>, h2spec_bin: Option<&Path>, strict: bool) -> ConformanceReport { run_all_conformance_with_mode(corpora_dir, h2spec_bin, strict, false) }
-    fn run_all_conformance_with_mode(corpora_dir: Option<&Path>, h2spec_bin: Option<&Path>, strict: bool, json: bool) -> ConformanceReport { let mut r = ConformanceReport { quiet_stdout: json, ..ConformanceReport::default() }; run_rfc9110_9111_9112_h1spec(&mut r); run_rfc9113_h2spec_hpack(&mut r); run_rfc9114_h3spec_qpack(&mut r); run_rfc3986_and_rfc9651(&mut r); run_rfc9111_cache_conformance(&mut r); run_wpt_cookie_cors_conformance(&mut r); run_rfc9421_http_sig_conformance(&mut r); run_rfc9530_digest_conformance(&mut r); run_loopback_tcp_conformance(&mut r); run_external_checks(&mut r, corpora_dir, h2spec_bin, strict); if json { println!("{}", r.to_json()); } else { println!("rfc_conformance passed={} failed={} skipped={}", r.passed, r.failed, r.skipped); } r }
+    fn run_all_conformance_with(corpora_dir: Option<&Path>, h2spec_bin: Option<&Path>, strict: bool) -> ConformanceReport { run_all_conformance_with_mode(corpora_dir, h2spec_bin, strict, false, false) }
+    fn run_all_conformance_with_mode(corpora_dir: Option<&Path>, h2spec_bin: Option<&Path>, strict: bool, require_external: bool, json: bool) -> ConformanceReport {
+        let mut r = ConformanceReport { quiet_stdout: json, ..ConformanceReport::default() };
+        run_rfc9110_9111_9112_h1spec(&mut r);
+        run_rfc9113_h2spec_hpack(&mut r);
+        run_rfc9114_h3spec_qpack(&mut r);
+        run_rfc3986_and_rfc9651(&mut r);
+        run_rfc9111_cache_conformance(&mut r);
+        run_wpt_cookie_cors_conformance(&mut r);
+        run_rfc9421_http_sig_conformance(&mut r);
+        run_rfc9530_digest_conformance(&mut r);
+        run_loopback_tcp_conformance(&mut r);
+        run_loopback_h3_wt_conformance(&mut r);
+        run_external_checks(&mut r, corpora_dir, h2spec_bin, strict, require_external);
+        if json {
+            println!("{}", r.to_json());
+        } else {
+            println!("rfc_conformance passed={} failed={} skipped={} h2spec={}", r.passed, r.failed, r.skipped, r.h2spec_status.as_str());
+        }
+        r
+    }
     fn main() -> ExitCode {
         let cli = parse_cli(std::env::args().skip(1)).unwrap_or_else(die_arg);
-        if cli.help { println!("Usage: rfc_conformance [OPTIONS]\n\nOptions:\n  --corpora-dir <path>   Run official upstream corpora cached at <path> (or set MH_CORPORA_DIR).\n  --strict               Fail (non-zero exit) if any external corpus or external tool (h2spec) is missing.\n  --json                 Emit machine-readable JSON compliance report to stdout.\n  -h, --help             Print this help message and exit."); return ExitCode::SUCCESS; }
+        if cli.help {
+            println!("Usage: rfc_conformance [OPTIONS]\n\nOptions:\n  --corpora-dir <path>   Run official upstream corpora cached at <path> (or set MH_CORPORA_DIR).\n  --strict               Fail (non-zero exit) if any external corpus or external tool (h2spec) is missing.\n  --require-external     Fail (non-zero exit) if external oracle h2spec (or any configured corpus) is missing.\n  --json                 Emit machine-readable JSON compliance report to stdout.\n  -h, --help             Print this help message and exit.");
+            return ExitCode::SUCCESS;
+        }
         let corpora_dir = cli.corpora_dir.or_else(|| std::env::var_os("MH_CORPORA_DIR").filter(|v| !v.is_empty()).map(PathBuf::from));
-        run_all_conformance_with_mode(corpora_dir.as_deref(), find_h2spec_bin().as_deref(), cli.strict, cli.json).exit_code()
+        run_all_conformance_with_mode(corpora_dir.as_deref(), find_h2spec_bin().as_deref(), cli.strict, cli.require_external, cli.json).exit_code()
     }
 }
 
@@ -1024,28 +1112,35 @@ mod tests {
     use super::*;
     items! {
         #[test] fn rfc_conformance_all_vectors_pass() {
-            let (r, mut r_strict) = (run_all_conformance_with(None, None, false), ConformanceReport::default());
-            assert!(r.passed >= 80 && !r.has_failures() && r.skipped == 2 && r.exit_code() == ExitCode::SUCCESS, "conformance: {r:?}");
-            run_external_checks(&mut r_strict, None, None, true);
-            assert!(r_strict.has_failures() && r_strict.failed == 2 && r_strict.skipped == 0 && r_strict.exit_code() == ExitCode::FAILURE, "strict: {r_strict:?}");
-            assert_eq!((parse_cli(["--help"]).unwrap(), parse_cli(["-h"]).unwrap(), parse_cli::<[&str; 0], _>([]).unwrap()), (ConformanceCli { help: true, strict: false, json: false, corpora_dir: None }, ConformanceCli { help: true, strict: false, json: false, corpora_dir: None }, ConformanceCli { help: false, strict: false, json: false, corpora_dir: None }));
-            assert_eq!((parse_cli(["--corpora-dir", "/tmp/c", "--strict", "--json"]).unwrap(), parse_cli(["--corpora-dir=/tmp/c2"]).unwrap()), (ConformanceCli { help: false, strict: true, json: true, corpora_dir: Some("/tmp/c".into()) }, ConformanceCli { help: false, strict: false, json: false, corpora_dir: Some("/tmp/c2".into()) }));
-            [&["--unknown"][..], &["--corpora-dir"], &["--corpora-dir="], &["--help=1"], &["--strict=1"], &["--json=1"]].iter().for_each(|bad| assert!(parse_cli(bad.iter().copied()).is_err(), "{bad:?}"));
+            let (r, mut r_strict, mut r_req_ext) = (run_all_conformance_with(None, None, false), ConformanceReport::default(), ConformanceReport::default());
+            assert!(r.passed >= 90 && !r.has_failures() && r.skipped == 2 && r.h2spec_status == H2SpecStatus::MissingSkipped && !r.h2spec_required && r.exit_code() == ExitCode::SUCCESS, "conformance: {r:?}");
+            run_external_checks(&mut r_strict, None, None, true, false);
+            assert!(r_strict.has_failures() && r_strict.failed == 2 && r_strict.skipped == 0 && r_strict.h2spec_status == H2SpecStatus::MissingFailed && r_strict.h2spec_required && r_strict.exit_code() == ExitCode::FAILURE, "strict: {r_strict:?}");
+            run_external_checks(&mut r_req_ext, None, None, false, true);
+            assert!(r_req_ext.has_failures() && r_req_ext.failed == 1 && r_req_ext.skipped == 1 && r_req_ext.h2spec_status == H2SpecStatus::MissingFailed && r_req_ext.h2spec_required && r_req_ext.exit_code() == ExitCode::FAILURE, "require_external: {r_req_ext:?}");
+            assert_eq!((parse_cli(["--help"]).unwrap(), parse_cli(["-h"]).unwrap(), parse_cli::<[&str; 0], _>([]).unwrap()), (ConformanceCli { help: true, strict: false, require_external: false, json: false, corpora_dir: None }, ConformanceCli { help: true, strict: false, require_external: false, json: false, corpora_dir: None }, ConformanceCli { help: false, strict: false, require_external: false, json: false, corpora_dir: None }));
+            assert_eq!((parse_cli(["--corpora-dir", "/tmp/c", "--strict", "--require-external", "--json"]).unwrap(), parse_cli(["--corpora-dir=/tmp/c2"]).unwrap()), (ConformanceCli { help: false, strict: true, require_external: true, json: true, corpora_dir: Some("/tmp/c".into()) }, ConformanceCli { help: false, strict: false, require_external: false, json: false, corpora_dir: Some("/tmp/c2".into()) }));
+            [&["--unknown"][..], &["--corpora-dir"], &["--corpora-dir="], &["--help=1"], &["--strict=1"], &["--require-external=1"], &["--json=1"]].iter().for_each(|bad| assert!(parse_cli(bad.iter().copied()).is_err(), "{bad:?}"));
         }
         #[test] fn rfc_conformance_json_output_is_valid() {
-            let r = run_all_conformance_with_mode(None, None, false, true);
+            let r = run_all_conformance_with_mode(None, None, false, false, true);
             let raw = r.to_json();
             let parsed = parse_json_value(&raw).expect("valid JSON report");
             let JVal::Obj(root) = parsed else { panic!("expected JSON object") };
             let get_field = |k: &str| root.iter().find(|(n, _)| n == k).map(|(_, v)| v);
             assert!(matches!(get_field("schema_version"), Some(JVal::Num(n)) if n == "1"));
+            let Some(JVal::Obj(ext_oracles)) = get_field("external_oracles") else { panic!("missing external_oracles") };
+            let Some(JVal::Obj(h2spec_obj)) = ext_oracles.iter().find(|(n, _)| n == "h2spec").map(|(_, v)| v) else { panic!("missing external_oracles.h2spec") };
+            assert!(h2spec_obj.iter().any(|(n, v)| n == "status" && v.as_str() == Some("missing_skipped")));
+            assert!(h2spec_obj.iter().any(|(n, v)| n == "required" && v.as_bool() == Some(false)));
             let Some(JVal::Obj(totals)) = get_field("totals") else { panic!("missing totals") };
             let total_passed = totals.iter().find(|(n, _)| n == "passed").and_then(|(_, v)| match v { JVal::Num(n) => n.parse::<usize>().ok(), _ => None }).unwrap();
             let total_failed = totals.iter().find(|(n, _)| n == "failed").and_then(|(_, v)| match v { JVal::Num(n) => n.parse::<usize>().ok(), _ => None }).unwrap();
             let total_skipped = totals.iter().find(|(n, _)| n == "skipped").and_then(|(_, v)| match v { JVal::Num(n) => n.parse::<usize>().ok(), _ => None }).unwrap();
             assert_eq!((total_passed, total_failed, total_skipped), (r.passed, r.failed, r.skipped));
             let Some(JVal::Arr(suites)) = get_field("suites") else { panic!("missing suites array") };
-            assert!(suites.len() >= 10, "expected >= 10 suites, got {}", suites.len());
+            assert!(suites.len() >= 11, "expected >= 11 suites, got {}", suites.len());
+            assert!(suites.iter().any(|s| s.get("name").and_then(JVal::as_str) == Some("loopback_udp_h3_wt")));
             let mut sum_passed = 0usize;
             for item in suites {
                 let JVal::Obj(fields) = item else { panic!("suite item must be object") };
@@ -1108,8 +1203,8 @@ mod tests {
                 use std::os::unix::fs::PermissionsExt;
                 let (mock_ok, mock_fail, mut fs_rep, mut fh_rep) = (dir.join("mock_h2spec_ok.sh"), dir.join("mock_h2spec_fail.sh"), ConformanceReport::default(), ConformanceReport::default());
                 for (p, code) in [(&mock_ok, 0), (&mock_fail, 1)] { fs::write(p, format!("#!/bin/sh\nexit {code}\n")).unwrap(); fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap(); }
-                run_external_checks(&mut fs_rep, Some(&dir), Some(&mock_ok), true); run_external_h2spec(&mut fh_rep, Some(&mock_fail), true);
-                assert!(!fs_rep.has_failures() && fs_rep.skipped == 0 && fs_rep.exit_code() == ExitCode::SUCCESS && fh_rep.has_failures());
+                run_external_checks(&mut fs_rep, Some(&dir), Some(&mock_ok), true, true); run_external_h2spec(&mut fh_rep, Some(&mock_fail), true);
+                assert!(!fs_rep.has_failures() && fs_rep.skipped == 0 && fs_rep.h2spec_status == H2SpecStatus::Passed && fs_rep.exit_code() == ExitCode::SUCCESS && fh_rep.has_failures() && fh_rep.h2spec_status == H2SpecStatus::Failed);
             }
             let _ = fs::remove_dir_all(&dir);
         }
