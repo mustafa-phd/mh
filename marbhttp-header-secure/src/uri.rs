@@ -1621,7 +1621,7 @@ const fn is_encode_safe_flags(b: u8, f: u16, set: EncodeSet) -> bool {
         EncodeSet::Userinfo => (f & CF_PCHAR_MASK) == 1 && b != b'?' && b != b'/' && b != b'@',
     }
 }
-static ENCODE_SAFE_MASK: [u8; 256] = {
+static ENCODE_SAFE_MASK: crate::Aligned64<[u8; 256]> = crate::Aligned64({
     let (mut t, mut i) = ([0u8; 256], 0usize);
     while i < 256 {
         let b = i as u8;
@@ -1645,7 +1645,7 @@ static ENCODE_SAFE_MASK: [u8; 256] = {
         i += 1;
     }
     t
-};
+});
 #[inline(always)]
 fn is_encode_safe(b: u8, set: EncodeSet) -> bool {
     (ENCODE_SAFE_MASK[b as usize] & (set as u8)) != 0
@@ -2723,7 +2723,7 @@ fn check_pair_depth(a: &[u8], b: &[u8]) -> Result<(), UriResolveError> {
     Ok(())
 }
 #[inline]
-fn remove_dot_segments_pair<S: ByteSink + ?Sized>(a: &[u8], b: &[u8], b_has_dot_seg: bool, out: &mut S) -> Result<(), UriResolveError> {
+fn remove_dot_segments_pair(a: &[u8], b: &[u8], b_has_dot_seg: bool, out: &mut dyn ByteSink) -> Result<(), UriResolveError> {
     let total = a.len().saturating_add(b.len());
     if total == 0 {
         return Ok(());
@@ -2736,10 +2736,10 @@ fn remove_dot_segments_pair<S: ByteSink + ?Sized>(a: &[u8], b: &[u8], b_has_dot_
         out.try_extend_from_slice(b)?;
         return Ok(());
     }
-    remove_dot_segments_pair_slow(a, b, &mut crate::sink::DynSinkRef(out))
+    remove_dot_segments_pair_slow(a, b, out)
 }
 #[inline]
-fn write_resolved_pq<S: ByteSink + ?Sized>(pq: &[u8], s: &mut S) -> Result<(), UriResolveError> {
+fn write_resolved_pq(pq: &[u8], s: &mut dyn ByteSink) -> Result<(), UriResolveError> {
     let (r_path, r_query, has_dot_seg) = scan_ref_pq_single_pass(pq, 0)?;
     remove_dot_segments_pair(b"", r_path, has_dot_seg, s)?;
     if let Some(q) = r_query {
@@ -2749,7 +2749,7 @@ fn write_resolved_pq<S: ByteSink + ?Sized>(pq: &[u8], s: &mut S) -> Result<(), U
     Ok(())
 }
 #[inline]
-fn write_resolved_auth_pq<S: ByteSink + ?Sized>(rest: &[u8], s: &mut S) -> Result<(), UriResolveError> {
+fn write_resolved_auth_pq(rest: &[u8], s: &mut dyn ByteSink) -> Result<(), UriResolveError> {
     let a_end = find_auth_end_swar(rest);
     let auth = &rest[..a_end];
     ensure!(parse_host_parts(auth).is_some(), UriResolveError::InvalidReference);
@@ -2757,7 +2757,7 @@ fn write_resolved_auth_pq<S: ByteSink + ?Sized>(rest: &[u8], s: &mut S) -> Resul
     write_resolved_pq(&rest[a_end..], s)
 }
 #[inline]
-fn write_scheme_ref<S: ByteSink + ?Sized>(r_scheme: &[u8], after_colon: &[u8], s: &mut S) -> Result<(), UriResolveError> {
+fn write_scheme_ref(r_scheme: &[u8], after_colon: &[u8], s: &mut dyn ByteSink) -> Result<(), UriResolveError> {
     s.try_extend_from_slice(r_scheme)?;
     s.try_push(b':')?;
     if let Some(rest) = after_colon.strip_prefix(b"//") {
@@ -2767,7 +2767,7 @@ fn write_scheme_ref<S: ByteSink + ?Sized>(r_scheme: &[u8], after_colon: &[u8], s
     write_resolved_pq(after_colon, s)
 }
 #[inline]
-fn write_merged_relative_pq<S: ByteSink + ?Sized>(base_path: &[u8], base_query: Option<&[u8]>, r_path: &[u8], r_query: Option<&[u8]>, r_has_dot_seg: bool, force_slash: bool, s: &mut S) -> Result<(), UriResolveError> {
+fn write_merged_relative_pq(base_path: &[u8], base_query: Option<&[u8]>, r_path: &[u8], r_query: Option<&[u8]>, r_has_dot_seg: bool, force_slash: bool, s: &mut dyn ByteSink) -> Result<(), UriResolveError> {
     if r_path.is_empty() {
         if force_slash && base_path.is_empty() {
             s.try_push(b'/')?;
@@ -2822,7 +2822,7 @@ pub fn resolve_parsed_reference<S: ByteSink + ?Sized>(base: ParsedTarget, base_b
     let base_path = base.path_slice(base_buf).unwrap_or(b"");
     let base_query = base.query_slice(base_buf);
     let parsed_ref = parse_ref_single_pass(reference)?;
-    write_atomic(out, |s| match parsed_ref {
+    write_atomic(&mut crate::sink::DynSinkRef(out), |s| match parsed_ref {
         ParsedRef::Scheme(r_scheme, after_colon) => write_scheme_ref(r_scheme, after_colon, s),
         ParsedRef::Network(rest) => {
             s.try_extend_from_slice(base_scheme)?;
@@ -2925,7 +2925,7 @@ fn write_query_entry<S: ByteSink + ?Sized>(sep: Option<u8>, key: &[u8], value: O
 }
 #[cold]
 #[inline(never)]
-fn encode_query_component_slow<S: ByteSink + ?Sized>(input: &[u8], first: usize, out: &mut S) -> Result<usize, UriBuildError> {
+fn encode_query_component_slow(input: &[u8], first: usize, out: &mut dyn ByteSink) -> Result<usize, UriBuildError> {
     if out.is_unbounded() {
         out.reserve(input.len().saturating_add(16));
     }
@@ -2939,7 +2939,7 @@ pub fn encode_query_component<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -
             out.try_extend_from_slice(input)?;
             Ok(input.len())
         }
-        Some(first) => encode_query_component_slow(input, first, out),
+        Some(first) => encode_query_component_slow(input, first, &mut crate::sink::DynSinkRef(out)),
     }
 }
 #[doc = "Transactionally encodes `(key, value)` pairs as an `&`-delimited RFC 3986 query string (`k1=v1&k2=v2`) into `out`.\n\nRejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) in any key or value with [`UriBuildError::InvalidControlByte`]."]

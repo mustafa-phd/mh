@@ -1128,15 +1128,26 @@ define_sig_dict_header! {
 }
 
 impl<'a> SignatureInput<'a> {
-    /// Validates a complete `Signature-Input` header and additionally verifies that every entry's
-    /// `;alg` parameter (if present) is an RFC 9421 §6.2 registered algorithm identifier.
+    /// Validates a complete `Signature-Input` header in a single pass and additionally verifies that
+    /// every entry's `;alg` parameter (if present) is an RFC 9421 §6.2 registered algorithm identifier.
     pub fn parse_strict(input: &'a [u8]) -> Result<Self, HttpSigError> {
-        let parsed = Self::parse(input)?;
-        for entry in parsed.iter() {
-            let entry = entry?;
-            let _ = entry.validate_alg()?;
+        let s = trim_ows(input);
+        ensure!(!s.is_empty(), HttpSigError::Empty);
+        let (mut count, mut alg_err) = (0usize, None);
+        for res in parse_signature_input(s) {
+            let entry = res?;
+            if alg_err.is_none()
+                && let Err(e) = entry.validate_alg()
+            {
+                alg_err = Some(e);
+            }
+            count += 1;
         }
-        Ok(parsed)
+        ensure!(count > 0, HttpSigError::Empty);
+        if let Some(e) = alg_err {
+            return Err(e);
+        }
+        Ok(Self { raw: s, count })
     }
 }
 

@@ -309,7 +309,7 @@ static WS_GUID_WORDS: [u32; 10] = {
     w[9] = 0x8000_0000;
     w
 };
-static WS_ACCEPT_W1_K: [u32; 80] = {
+static WS_ACCEPT_W1_K: crate::Aligned64<[u32; 80]> = crate::Aligned64({
     let mut w = [0u32; 80];
     w[15] = 0x0000_01E0;
     let mut i = 16usize;
@@ -332,7 +332,7 @@ static WS_ACCEPT_W1_K: [u32; 80] = {
         j += 1;
     }
     w
-};
+});
 macro_rules! sha1_sched {
     ($w:ident, $i:expr) => {{
         let t = ($w[($i + 13) & 15] ^ $w[($i + 8) & 15] ^ $w[($i + 2) & 15] ^ $w[$i & 15]).rotate_left(1);
