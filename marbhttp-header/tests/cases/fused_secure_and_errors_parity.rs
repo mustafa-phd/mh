@@ -503,3 +503,96 @@ fn comprehensive_error_variant_coverage_all_simd_tiers() {
         assert_eq!(uri::normalize_path(&deep, &mut big_pbuf), Err(PathNormError::PathTooDeep));
     });
 }
+
+#[test]
+fn secure_parser_over_64k_head_and_target_no_packed_overflow() {
+    with_all_tiers("secure_over_64k", || {
+        // Regression for 979880d9: when max_head > 65_536, 16-bit/17-bit packed native AVX2 fields
+        // must never overflow `pe` into `ver` (version flipping / path truncation / OOB panic) or
+        // `end` into `cnt` (smuggling / header count corruption).
+        let cfg = SecureConfig::new().with_max_head(160 * 1024).with_max_target(100 * 1024).with_max_value(160 * 1024).with_max_headers(64);
+
+        // 1. Long paths > 65_536 bytes for both HTTP/1.0 and HTTP/1.1 (previously overflowed 16-bit `pe` into `ver`)
+        for &(ver_bytes, expected_ver) in &[(&b"HTTP/1.0"[..], 0u8), (&b"HTTP/1.1"[..], 1u8)] {
+            for &path_len in &[65_536usize, 70_000usize] {
+                let mut raw = Vec::with_capacity(path_len + 128);
+                raw.extend_from_slice(b"GET /");
+                raw.resize(4 + path_len, b'a');
+                raw.extend_from_slice(b" ");
+                raw.extend_from_slice(ver_bytes);
+                raw.extend_from_slice(b"\r\nHost: example.com\r\nContent-Length: 5\r\n\r\n");
+                let head_len = raw.len();
+                raw.extend_from_slice(b"hello");
+
+                let mut req = RequestN::<16>::default();
+                let st = span::parse_request_secure(&raw, &mut req, &cfg).expect("parse_request_secure must succeed for >64 KiB target");
+                let SecureStatus::Complete(out) = st else {
+                    panic!("expected Complete for path_len={path_len}, ver={expected_ver}");
+                };
+                assert_eq!(out.consumed, head_len);
+                assert_eq!(out.version, expected_ver, "version must not flip on >64 KiB target");
+                assert_eq!(out.header_count, 2);
+                assert_eq!(out.content_length, Some(5));
+                assert_eq!(out.path.len as usize, path_len, "path must not truncate");
+                assert_eq!(req.path_slice(&raw).len(), path_len);
+                assert_eq!(req.headers_slice().len(), 2);
+                assert_secure_req_parity::<16>(&raw, &cfg, false);
+            }
+        }
+
+        // 2. Large request header block > 131_072 bytes (previously overflowed 17-bit `end` into `cnt`)
+        {
+            let mut raw = Vec::with_capacity(140 * 1024);
+            raw.extend_from_slice(b"GET /items HTTP/1.1\r\nHost: example.com\r\n");
+            let val = vec![b'x'; 4096];
+            for i in 0..33u8 {
+                raw.extend_from_slice(format!("X-Pad-{i:02}: ").as_bytes());
+                raw.extend_from_slice(&val);
+                raw.extend_from_slice(b"\r\n");
+            }
+            raw.extend_from_slice(b"Content-Length: 0\r\n\r\n");
+            let head_len = raw.len();
+            assert!(head_len > 131_072 && head_len < 160 * 1024);
+
+            let mut req = RequestN::<64>::default();
+            let st = span::parse_request_secure(&raw, &mut req, &cfg).expect("parse_request_secure must succeed for >128 KiB head");
+            let SecureStatus::Complete(out) = st else {
+                panic!("expected Complete for >128 KiB request head");
+            };
+            assert_eq!(out.consumed, head_len);
+            assert_eq!(out.version, 1);
+            assert_eq!(out.header_count, 35);
+            assert_eq!(out.content_length, Some(0));
+            assert_secure_req_parity::<64>(&raw, &cfg, false);
+        }
+
+        // 3. Large response heads (70 KiB and >131_072 bytes) with trailing body bytes
+        for &pad_headers in &[18usize, 33usize] {
+            let mut raw = Vec::with_capacity(140 * 1024);
+            raw.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n");
+            let val = vec![b'y'; 4096];
+            for i in 0..pad_headers {
+                raw.extend_from_slice(format!("X-Resp-{i:02}: ").as_bytes());
+                raw.extend_from_slice(&val);
+                raw.extend_from_slice(b"\r\n");
+            }
+            raw.extend_from_slice(b"\r\n");
+            let head_len = raw.len();
+            assert!(head_len > 65_536 && head_len < 160 * 1024);
+            raw.extend_from_slice(b"body");
+
+            let mut resp = ResponseN::<64>::default();
+            let st = span::parse_response_secure(&raw, &mut resp, &cfg).expect("parse_response_secure must succeed for >64 KiB head");
+            let SecureResponseStatus::Complete(out) = st else {
+                panic!("expected Complete for >64 KiB response head");
+            };
+            assert_eq!(out.consumed, head_len);
+            assert_eq!(out.version, 1);
+            assert_eq!(out.code, 200);
+            assert_eq!(out.reason.as_slice(&raw), b"OK");
+            assert_eq!(out.header_count, pad_headers + 1);
+            assert_eq!(out.content_length, Some(4));
+            assert_secure_resp_parity::<64>(&raw, &cfg, false);
+        }
+    });
+}
